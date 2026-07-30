@@ -2,7 +2,7 @@
 
 公司 Ubuntu 不能访问镜像仓库，因此镜像包必须在独立的 Docker-enabled 构建环境生成，再通过公司工作机传输。
 
-实施和验收范围见 `docs/tasks/DEV-001-IMG-Phase1离线镜像包.md`。
+实施和验收范围见 `docs/tasks/DEV-001-IMG-Phase1-offline-images.md`。
 
 ## 当前镜像清单与责任边界
 
