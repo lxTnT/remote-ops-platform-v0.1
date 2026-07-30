@@ -5,7 +5,7 @@ from app.core.config import get_settings
 
 
 def create_database_engine(database_url: str | None = None) -> Engine:
-    url = database_url or get_settings().database_url
+    url = database_url or get_settings().database_url.get_secret_value()
     engine = create_engine(url, pool_pre_ping=True)
 
     if engine.dialect.name == "mysql":

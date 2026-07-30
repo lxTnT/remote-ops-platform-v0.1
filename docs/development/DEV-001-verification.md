@@ -26,6 +26,7 @@
 - 可复现的 MySQL 8.4 版本/配置查询、Alembic 往返迁移以及 `mysqldump` 备份恢复命令。
 
 因此本件已完成 8.4 代码与配置基线调整，但不把未执行的实例测试报告为 PASS。应在具备 Docker 的受控开发/验收机上补跑 MySQL 8.4 迁移与备份恢复步骤。
+真实 MySQL 8.4 空库升级、回滚、再升级和备份恢复是 DEV-001 的保留验收门禁；在该门禁完成前，DEV-001 **不能完整验收**。
 
 ### 与原 8.0 开发配置的差异
 
@@ -34,14 +35,40 @@
 - SQLAlchemy 2、PyMySQL DSN、`utf8mb4`、InnoDB、UTC 会话配置和 Alembic 迁移脚本无需修改；离线 MySQL dialect SQL 生成结果不变。
 - 实例级差异尚未在本机验证，需以实际 `SELECT VERSION()`、迁移和恢复结果补齐事实。
 
+## 完整修改文件与模块清单
+
+| 范围 | 文件/模块 | 用途 |
+|---|---|---|
+| 根目录 | `.env.example`、`.gitignore`、`README.md` | 无真实密钥的配置模板、生成物忽略和开发入口 |
+| 后端构建 | `backend/pyproject.toml`、`backend/README.md` | 依赖、质量工具与从 `app.__version__` 读取的动态版本 |
+| 后端入口 | `backend/app/__init__.py`、`backend/app/main.py` | 唯一版本源、FastAPI 工厂和 CORS |
+| API | `backend/app/api/__init__.py`、`errors.py`、`health.py` | 统一错误响应和 `/health` |
+| 配置/日志 | `backend/app/core/__init__.py`、`config.py`、`logging.py` | 必填 `APP_DATABASE_URL` 密文配置和结构化日志 |
+| 数据库 | `backend/app/db/__init__.py`、`base.py`、`session.py` | SQLAlchemy 2、PyMySQL、InnoDB、utf8mb4 和 UTC 会话 |
+| Alembic | `backend/alembic.ini`、`backend/alembic/env.py`、`script.py.mako`、`versions/20260730_0001_foundation_baseline.py` | 可回滚的空基线迁移 |
+| 后端测试 | `backend/tests/conftest.py`、`test_database_config.py`、`test_errors.py`、`test_health.py` | 显式测试 DSN、8.4 静态约束、错误响应、健康和单一版本源 |
+| 前端构建 | `frontend/package.json`、`package-lock.json`、`tsconfig*.json`、`vite.config.ts`、`vitest.config.ts`、`eslint.config.js`、`.prettierrc.json`、`.prettierignore` | Vue 3、TypeScript、Vite、Vitest、ESLint 和 Prettier 基线 |
+| 前端应用 | `frontend/index.html`、`src/main.ts`、`src/App.vue`、`src/App.test.ts`、`src/api/health.ts`、`src/env.d.ts`、`src/styles.css`、`frontend/README.md` | 最小首页、API 健康展示和测试 |
+| 本地数据库 | `deploy/dev/docker-compose.yml`、`deploy/dev/README.md` | 默认 MySQL 8.4 LTS 隔离开发服务 |
+| 开发文档 | `docs/development/README.md`、`DEV-001-verification.md` | PowerShell 5.1 启停/验证手册和事实报告 |
+| 权威基线 | `a974681` 原样 cherry-pick 为 `dd07621` | 包含 `AGENTS.md`、ADR-0025、DEV-001 任务书及相关 V0.2/架构/知识库/项目状态文档；修正提交未另行改写 `docs/project` |
+
+## 决策与风险影响
+
+- 决策：实现已遵循 ADR-0025 和 D-020 `ACCEPTED`，V1 业务库默认为 MySQL 8.4 LTS；D-008 的 MySQL 8.0 部分已被替代。本任务没有产生新的架构或范围决策，无需新增 ADR。
+- 凭据风险：代码不再包含固定数据库 URL/口令；`APP_DATABASE_URL` 必须从环境或未跟踪 `.env` 注入，并以 `SecretStr` 减少意外回显，降低 R-008 相关泄漏风险。
+- 协作风险：持续使用独立 worktree/分支，权威文档以 patch-equivalent cherry-pick 整合，未改写历史，降低 R-012。
+- 剩余门禁：本机无 Docker/MySQL，真实 MySQL 8.4 迁移与备份恢复仍未验证；这是完整验收阻断项，不得以离线 SQL 或静态检查替代。
+- P0 边界：Guacamole 隔离 POC 的 MySQL 8.0 配置和数据未修改，不将 8.0 数据目录挂载给 8.4。
+
 ## 执行结果
 
 | 验证项 | 结果 | 事实 |
 |---|---|---|
-| 后端单元测试 | PASS | `pytest backend`：9 passed，覆盖率 96% |
+| 后端单元测试 | PASS | `pytest backend`：11 passed，覆盖率 96% |
 | 后端 Ruff 检查/格式 | PASS | `ruff check backend` 与 `ruff format --check backend` |
 | 后端 mypy | PASS | `mypy backend/app`：11 个源文件无问题 |
-| API 进程启动 | PASS | Uvicorn 绑定 `127.0.0.1:8000`，完成请求后已停止 |
+| API 进程启动 | PASS | 显式注入测试 `APP_DATABASE_URL` 后，Uvicorn 在临时端口 `127.0.0.1:8011` 启动，完成请求后已停止 |
 | `GET /health` | PASS | 返回 `status=ok`、`service=remote-ops-api`、`version=0.1.0` 和 UTC 时间 |
 | Alembic 离线升级 SQL | PASS | `upgrade head --sql` 生成基线版本表和 `20260730_0001` 版本写入 |
 | Alembic 离线回滚 SQL | PASS | `downgrade 20260730_0001:base --sql` 生成版本删除与基线表回滚 SQL |
@@ -55,3 +82,18 @@
 | MySQL 8.4 备份恢复 | 未执行 | 已提供隔离开发库的可复现命令；本机无 Docker/MySQL |
 
 后端测试还报告 1 条上游 `StarletteDeprecationWarning`：FastAPI 导出的 `TestClient` 对 `httpx` 的支持将转向 `httpx2`。当前测试全部通过，不影响运行时；后续升级 FastAPI/Starlette 测试栈时应复核。
+
+## 交付物定位
+
+最终修正提交后，从该 commit 重新生成以下本地交付物：
+
+- ZIP：`artifacts/DEV-001-Phase1-foundation-v0.1.0-r2.zip`
+- 逐文件 SHA-256：`artifacts/DEV-001-Phase1-foundation-v0.1.0-r2.manifest.sha256`
+- ZIP SHA-256：`artifacts/DEV-001-Phase1-foundation-v0.1.0-r2.zip.sha256`
+- 操作手册：ZIP 内 `docs/development/README.md`
+
+`artifacts/` 已被 `.gitignore` 忽略，交付二进制文件和校验清单不提交 Git。
+
+## 验收结论
+
+代码、配置、单元测试、静态检查、前端构建和 Alembic 离线 SQL 基线可供项目经理复审。但由于真实 MySQL 8.4 空库升级/回滚/再升级及备份恢复未执行，DEV-001 当前结论是 **代码修正完成，不具备完整验收条件**。

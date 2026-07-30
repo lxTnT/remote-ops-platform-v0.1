@@ -1,6 +1,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app import __version__
 from app.api.errors import register_error_handlers
 from app.api.health import router as health_router
 from app.core.config import get_settings
@@ -11,7 +12,7 @@ def create_app() -> FastAPI:
     settings = get_settings()
     configure_logging(settings.log_level)
 
-    application = FastAPI(title=settings.name, version="0.1.0")
+    application = FastAPI(title=settings.name, version=__version__)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=[str(origin).rstrip("/") for origin in settings.cors_origins],

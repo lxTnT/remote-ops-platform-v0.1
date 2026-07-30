@@ -21,6 +21,7 @@ npm --prefix frontend ci
 ```
 
 `.env.example` 只包含本地示例值。真实环境密码、Token、IP 或医院信息不得写入该文件或 Git。
+`APP_DATABASE_URL` 是必填配置，只能通过环境变量或未跟踪的 `.env` 注入；代码中没有默认数据库口令，缺少该值时应用和 Alembic 会直接拒绝启动。pytest 则在 `backend/tests/conftest.py` 中显式注入仅用于测试的虚拟 URL。
 
 ## 启动与停止
 

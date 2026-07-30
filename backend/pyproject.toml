@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "remote-ops-platform-backend"
-version = "0.1.0"
+dynamic = ["version"]
 description = "FastAPI foundation for the hospital remote operations platform"
 requires-python = ">=3.10"
 dependencies = [
@@ -27,6 +27,9 @@ dev = [
 
 [tool.setuptools.packages.find]
 include = ["app*"]
+
+[tool.setuptools.dynamic]
+version = { attr = "app.__version__" }
 
 [tool.pytest.ini_options]
 addopts = "--strict-markers --cov=app --cov-report=term-missing"

@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import AnyHttpUrl
+from pydantic import AnyHttpUrl, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -15,10 +15,7 @@ class Settings(BaseSettings):
     name: str = "Hospital Remote Operations Platform"
     environment: str = "development"
     log_level: str = "INFO"
-    database_url: str = (
-        "mysql+pymysql://remote_ops:local-development-only@127.0.0.1:3306/"
-        "remote_ops?charset=utf8mb4"
-    )
+    database_url: SecretStr
     cors_origins: list[AnyHttpUrl] = [
         AnyHttpUrl("http://localhost:5173"),
         AnyHttpUrl("http://127.0.0.1:5173"),
@@ -27,4 +24,5 @@ class Settings(BaseSettings):
 
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    # Required values are supplied by pydantic-settings from the environment or .env.
+    return Settings()  # type: ignore[call-arg]

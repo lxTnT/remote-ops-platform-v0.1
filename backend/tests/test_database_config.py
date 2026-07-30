@@ -1,9 +1,12 @@
 from pathlib import Path
 
+import pytest
+from pydantic import ValidationError
 from sqlalchemy import Column, Integer, MetaData, Table
 from sqlalchemy.dialects import mysql
 from sqlalchemy.schema import CreateTable
 
+from app.core.config import Settings
 from app.db.base import Base
 from app.db.session import create_database_engine
 
@@ -12,6 +15,13 @@ class FoundationProbe(Base):
     __tablename__ = "foundation_probe"
 
     id = Column(Integer, primary_key=True)
+
+
+def test_database_url_is_required(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("APP_DATABASE_URL")
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
 
 
 def test_mysql_table_defaults_to_innodb_and_utf8mb4() -> None:
