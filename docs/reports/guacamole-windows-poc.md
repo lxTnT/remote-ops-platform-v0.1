@@ -1,6 +1,6 @@
 # Guacamole 与 Windows 工作空间 POC 报告
 
-状态：CONDITIONAL PASS
+状态：PASS（P0-002 执行项；Phase 0 总体结论见 [phase-0-poc-result.md](phase-0-poc-result.md)）
 报告日期：2026-07-30
 任务：P0-002
 
@@ -56,8 +56,8 @@
 
 | 验收项 | 状态 | 脱敏证据 |
 |---|---|---|
-| Ubuntu 部署预检 | PASS WITH PENDING | 操作员确认除时间同步外无阻断项；不得表述为完整 `PASS` |
-| 时间同步 | WAIVED（仅限 Phase 0 POC） | 公司尚未确定统一可信时间源，技术状态仍为 `PENDING`，未通过 |
+| Ubuntu 部署预检 | PASS | 现场重新执行取得完整 `RESULT: PASS` |
+| 时间同步 | PASS | PVE 上游、Ubuntu/Windows 持续时间源、T0/24h/重启/暂停恢复均通过 |
 | Guacamole 服务启动与回环绑定 | PASS | 操作员回传 `deploy.sh` 健康、`verify.sh` 全项 PASS；三服务运行，MySQL healthy，Guacamole 仅 IPv4 回环发布，MySQL/guacd 无主机端口 |
 | Windows VM-1 浏览器 RDP | PASS（POC 条件） | 操作员确认浏览器进入 VM-1；因现有 RDP 证书无法通过校验，仅对该已核对目标的 POC 连接启用忽略证书 |
 | Windows VM-2 浏览器 RDP | PASS | 操作员确认浏览器进入 VM-2 且目标未串用 |
@@ -89,10 +89,8 @@ Phase 0 验证 Guacamole 原生虚拟磁盘和上传/下载方向开关。租约
 
 ## 当前结论
 
-公司内网的 Guacamole 部署、两台 Windows 浏览器 RDP、交互体验、会话持续性、最小权限以及 D-015 文件传输方向控制和目录隔离均已由操作员确认通过，临时测试材料也已清理。由于公司尚未确定统一可信时间源，时间同步按 ADR-0021 提案记为 `WAIVED（仅限 Phase 0 POC）`，技术状态仍为 `PENDING`，不得写为通过；Phase 0 状态为 `CONDITIONAL PASS`。
+公司内网的 Guacamole 部署、两台 Windows 浏览器 RDP、交互体验、会话持续性、最小权限、D-015 文件传输方向控制和目录隔离均已由操作员确认通过，临时测试材料也已清理。时间同步已完成 PVE 上游、Ubuntu/Windows 持续时间源、T0/24h/重启/暂停恢复验证，Ubuntu 预检取得完整 `RESULT: PASS`。P0-002 执行项为 `PASS`；Phase 0 总体结论为 `PASS WITH FOLLOW-UP`，详见 `phase-0-poc-result.md`。
 
-豁免仅适用于不连接医院环境的隔离 POC。已知风险包括日志时间无法可靠关联、审计时间不可信、证书有效期判断错误，以及未来 AD/Kerberos、Token、Cookie 或会话认证受时钟偏差影响。该豁免不得关闭或降低相关风险。
-
-进入 Phase 1 联调、连接医院环境或生产部署前，必须确定可信 NTP，完成 PVE、Ubuntu 和 Windows 同步，保存脱敏证据，并重新取得 Ubuntu 预检完整 `RESULT: PASS`。RDP 证书忽略仍为 POC 例外，不能作为生产配置接受。
+历史上需手机热点的医院链路尚未在当前测试网段验证，R-001 保持 OPEN。正式上架换 IP 后必须重新核对 NTP、RDP、Guacamole 连接、VPN/堡垒机链路和网络权限。RDP 证书忽略仍为 POC 例外，不能作为生产配置接受。
 
 建议项目经理持续跟踪“个人电脑开发与公司内网人工执行之间的交接错误”风险；本执行包通过白名单打包、SHA-256、逐 Gate 手册和脱敏模板降低该风险，但不能消除人工执行依赖。
