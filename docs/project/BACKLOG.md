@@ -19,14 +19,14 @@
 | POC-005 | P0 | 创建Windows测试VM并确认授权/兼容版本 | 基础设施开发任务 | IN_PROGRESS | 10台Windows 10 VM已创建；授权和VPN兼容性待确认 |
 | POC-006A | P0 | 在个人电脑生成Guacamole POC执行包、配置模板和回滚手册 | Phase 0开发任务 | DONE | 版本化ZIP、离线镜像、清单和SHA-256已生成 |
 | POC-006B | P0 | 在公司工作机执行Guacamole部署并验证浏览器RDP | 用户/公司执行会话 | DONE | 两台Windows RDP、权限、交互、会话和D-015均通过；时间同步豁免 |
-| POC-007 | P0 | 验证代表性医院VPN和堡垒机链路 | 运维团队/公司执行会话 | TODO | 仅在公司环境执行；依赖POC-003/005/006B |
-| POC-008 | P0 | 进行8小时稳定性和断线重连测试 | 运维团队 | TODO | 依赖 POC-007 |
+| POC-007 | P0 | 验证代表性医院VPN和堡垒机链路 | 运维团队/公司执行会话 | BLOCKED | D-021不适用于医院网络；必须先完成TIME-001/P0-003 |
+| POC-008 | P0 | 进行8小时稳定性和断线重连测试 | 运维团队 | BLOCKED | 依赖 POC-007 |
 | POC-009 | P0 | 输出兼容矩阵、网络放行与POC结论 | 项目经理会话 | TODO | 汇总 POC-001～008 |
 | INFRA-001 | P0 | 安装Ubuntu全量基础包并记录版本 | 用户/公司执行会话 | TODO | 依据全量组件规划，不安装业务服务 |
 | INFRA-002 | P0 | 配置Docker日志轮转、磁盘和QEMU Agent | 用户/公司执行会话 | TODO | 依赖INFRA-001 |
 | INFRA-003 | P0 | 完成Ubuntu和Windows黄金快照/模板 | 用户/IT | TODO | 不包含真实医院账号和Secret |
 | INFRA-004 | P1 | 确认正式监控、日志和备份方案 | 项目经理/IT | TODO | 优先复用公司现有平台 |
-| TIME-001 | P0 | 确定公司统一可信时间源并同步PVE/Ubuntu/Windows | 项目经理/IT | BLOCKED | D-021仅允许Phase 0豁免；进入Phase 1前必须完成 |
+| TIME-001 | P0 | 按ADR-0023同步PVE/Ubuntu/Windows并完成验收 | 项目经理/IT | IN_PROGRESS | PVE作为内部入口；仍待IT批准可信上游及执行P0-003 |
 | ADR-001 | P0 | 确认Windows工作空间Edition、Build、生命周期和授权 | 用户/IT | TODO | 安装大量VPN客户端和制作模板前完成 |
 | ADR-004 | P1 | 验证并确认MySQL 8.4 LTS | 后端/Phase 0任务 | TODO | 替代当前8.0正式基线前需验证 |
 | ADR-002 | P1 | 确认MySQL UUID存储形式 | 后端开发任务 | TODO | Phase 1 前完成 |

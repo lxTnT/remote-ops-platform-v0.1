@@ -2,7 +2,7 @@
 
 ## 当前遗留问题
 
-- 公司统一可信时间源尚未确定。
+- PVE 已确定为 VM 的内部 NTP 入口，但公司批准的可信上游、责任人和 UDP/123 范围尚未落实。
 - Windows 工作空间的 Edition、Build、生命周期及授权证据需要形成正式记录。
 - 代表性医院 VPN、MFA、Web 堡垒机和公司出口兼容性尚未验证。
 - 共享 VM 的清理、还原和隔离策略尚未作出最终决策。
@@ -30,3 +30,4 @@
 - `docs/project/BACKLOG.md`
 - `docs/project/RISKS.md`
 - `docs/adr/ADR-0021-Phase0时间同步临时豁免.md`
+- `docs/adr/ADR-0023-PVE作为虚拟机内部时间入口.md`
