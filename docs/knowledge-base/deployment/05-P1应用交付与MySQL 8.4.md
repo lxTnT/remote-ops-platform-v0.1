@@ -1,0 +1,41 @@
+# 05 P1应用交付与MySQL 8.4
+
+最后验证：2026-07-30
+
+状态：代码与离线检查完成；真实MySQL 8.4运行时验收待完成
+
+## 交付内容
+
+Phase 1基础工程包含Vue 3前端、FastAPI后端、SQLAlchemy 2、Alembic、PyMySQL和MySQL 8.4 Compose开发服务。个人电脑生成r4版本化ZIP、Manifest、SHA-256和HEAD文件，公司工作机校验后传输到Ubuntu 24.04 VM。
+
+## Ubuntu执行顺序
+
+1. 校验ZIP和Manifest。
+2. 在公司Ubuntu创建权限为600的`.env`，不带回个人电脑。
+3. 准备Python虚拟环境、后端依赖和npm依赖。
+4. 执行Ubuntu前置检查。
+5. 启动MySQL 8.4容器。
+6. 执行版本、InnoDB、utf8mb4和UTC检查。
+7. 执行Alembic升级→回滚→再升级。
+8. 执行mysqldump备份、重建隔离开发库、恢复并再次检查revision。
+9. 保存脱敏结果；失败时保留具体错误，不手工改成PASS。
+
+## 当前已验证
+
+个人电脑上的后端11项测试、96%覆盖率、Ruff、mypy、前端测试、ESLint、类型检查、格式检查、生产构建、npm audit和Alembic离线SQL均通过。该结果不等于公司Ubuntu上的真实MySQL兼容性通过。
+
+## 当前门禁
+
+`DEV-001-DB`仍需在公司Ubuntu 24.04 VM上完成真实MySQL 8.4空库迁移、回滚、再升级和备份恢复。完成前DEV-001不能最终关闭。
+
+## 关键经验
+
+代码交付包必须以公司Ubuntu执行端为目标，不能只提供Windows本地开发说明。r3曾遗漏Ubuntu执行手册和脚本，已在r4补齐；后续所有交付包都必须检查目标OS、安装命令、回滚步骤、结果采集和离线物料边界。
+
+## 权威入口
+
+- `deploy/dev/UBUNTU-24.04-RUNBOOK.md`
+- `deploy/dev/scripts/ubuntu-preflight.sh`
+- `deploy/dev/scripts/ubuntu-validate.sh`
+- `docs/tasks/DEV-001-Phase1基础工程初始化.md`
+- `docs/development/DEV-001-verification.md`
