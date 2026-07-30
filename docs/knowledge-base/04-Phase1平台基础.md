@@ -7,6 +7,8 @@ Phase 0已按D-024退出，Phase 1基础开发已启动。
 
 公司侧交付规则已调整为每个阶段只接收一个总 ZIP；总包内附部署、校验、回滚和结果回传说明，详见 `docs/delivery/DELIVERY-TO-COMPANY.md` 与 Git 决策 D-028。
 
+DEV-001-PKG 已完成个人环境构建：总包内直接包含 `code/`、根级 `deploy/`、镜像 TAR、Manifest/SHA 和公司交付说明；最终 handoff 目录只保留一个总 ZIP及必要的非压缩校验/报告文件。公司 Ubuntu 导入、Compose运行和真实MySQL 8.4验收仍待执行。
+
 ## 候选范围
 
 - 初始化Vue 3、FastAPI和MySQL 8.4 LTS项目骨架。

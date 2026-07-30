@@ -2,11 +2,11 @@
 
 最后验证：2026-07-31
 
-状态：代码与离线检查完成；真实MySQL 8.4运行时验收待完成
+状态：代码、离线镜像和单一总交付包检查完成；真实MySQL 8.4运行时验收待完成
 
 ## 交付内容
 
-Phase 1基础工程包含Vue 3前端、FastAPI后端、SQLAlchemy 2、Alembic、PyMySQL和MySQL 8.4 Compose开发服务。个人电脑使用 Docker Desktop 构建脱敏的 `backend-validator` 镜像，最终对公司只生成一个总交付 ZIP；代码、离线镜像物料、部署说明、Manifest 和 SHA-256 均包含在总包内。代码 ZIP 和镜像 ZIP只能作为构建中间物料。
+Phase 1基础工程包含Vue 3前端、FastAPI后端、SQLAlchemy 2、Alembic、PyMySQL和MySQL 8.4 Compose开发服务。个人电脑使用 Docker Desktop 构建脱敏的 `backend-validator` 镜像，最终对公司只生成一个总交付 ZIP；代码、离线镜像物料、部署说明、Manifest 和 SHA-256 均包含在总包内。代码 ZIP 和镜像 ZIP只能作为构建中间物料，不作为公司最终交付物。
 
 ## Ubuntu执行顺序
 

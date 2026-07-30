@@ -36,9 +36,10 @@
 - DEV-001前后端基础工程已通过项目经理代码审查并合入`main`：Vue 3、FastAPI、MySQL 8.4配置、Alembic迁移及测试基线已建立。
 - 已发现并纠正r3交付包未覆盖Ubuntu 24.04执行端的问题；r4已加入Ubuntu执行手册、前置检查和MySQL 8.4运行时验收脚本。
 - DEV-001-IMG已登记：公司Ubuntu不下载镜像，需从独立Docker构建环境离线交付`linux/amd64`镜像包后再执行DEV-001-DB。
-- DEV-001-IMG的构建脚本和导入手册已准备；个人电脑Docker构建环境已就绪，但实际镜像ZIP尚未生成，不得将其写成已交付。
+- DEV-001-IMG个人Docker构建、`linux/amd64`镜像导出、Manifest/SHA/revision校验已完成；公司Ubuntu导入和运行验收仍待执行。
+- DEV-001-PKG已生成单一总交付ZIP，包内直接包含代码、根级`deploy/`、离线镜像TAR、Manifest/SHA、源码绑定和公司交付说明；公司工作机不再接收多个最终压缩包。
 - 2026-07-31已完成公司Ubuntu Docker Hub网络检查：DNS可解析，但Registry HTTPS被重置、Auth HTTPS超时；在线拉取方案确认不可用，记录见`docs/development/DEV-001-IMG-network-check-20260731.md`。
-- DEV-001尚未最终验收；真实MySQL 8.4空库迁移、回滚及备份恢复验收单列为DEV-001-DB，完成后方可关闭DEV-001。
+- DEV-001尚未最终验收；公司Ubuntu离线导入、Compose运行以及真实MySQL 8.4空库迁移、回滚和备份恢复验收单列为DEV-001-DB，完成后方可关闭DEV-001。
 - 准备10家试点医院兼容矩阵和正式上架网络复验资料。
 - 跟踪正式上架换IP后的网络准入、热点医院验证及全量Windows授权。
 
