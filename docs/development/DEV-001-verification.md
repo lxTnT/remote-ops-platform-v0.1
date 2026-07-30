@@ -2,6 +2,8 @@
 
 验证日期：2026-07-30
 环境：用户个人电脑，Windows PowerShell 5.1
+第三轮复验起始 HEAD：`9ca79b0a4f48814df70d663a5ef05cd555309f9c`
+第三轮最终 HEAD：由修正提交后生成的 `artifacts/DEV-001-Phase1-foundation-v0.1.0-r3.head.txt` 记录，并与最终回传值一致。
 
 ## 依赖盘点
 
@@ -50,7 +52,7 @@
 | 前端构建 | `frontend/package.json`、`package-lock.json`、`tsconfig*.json`、`vite.config.ts`、`vitest.config.ts`、`eslint.config.js`、`.prettierrc.json`、`.prettierignore` | Vue 3、TypeScript、Vite、Vitest、ESLint 和 Prettier 基线 |
 | 前端应用 | `frontend/index.html`、`src/main.ts`、`src/App.vue`、`src/App.test.ts`、`src/api/health.ts`、`src/env.d.ts`、`src/styles.css`、`frontend/README.md` | 最小首页、API 健康展示和测试 |
 | 本地数据库 | `deploy/dev/docker-compose.yml`、`deploy/dev/README.md` | 默认 MySQL 8.4 LTS 隔离开发服务 |
-| 开发文档 | `docs/development/README.md`、`DEV-001-verification.md` | PowerShell 5.1 启停/验证手册和事实报告 |
+| 开发文档 | `docs/development/README.md`、`DEV-001-verification.md`、`DEV-001-r3-validation-output.txt` | PowerShell 5.1 启停/验证手册、事实报告和 r3 完整命令输出 |
 | 权威基线 | `a974681` 原样 cherry-pick 为 `dd07621` | 包含 `AGENTS.md`、ADR-0025、DEV-001 任务书及相关 V0.2/架构/知识库/项目状态文档；修正提交未另行改写 `docs/project` |
 
 ## 决策与风险影响
@@ -67,7 +69,7 @@
 |---|---|---|
 | 后端单元测试 | PASS | `pytest backend`：11 passed，覆盖率 96% |
 | 后端 Ruff 检查/格式 | PASS | `ruff check backend` 与 `ruff format --check backend` |
-| 后端 mypy | PASS | `mypy backend/app`：11 个源文件无问题 |
+| 后端 mypy | PASS | 在 `backend` 目录执行 `.\.venv\Scripts\python.exe -m mypy app`：`Success: no issues found in 11 source files` |
 | API 进程启动 | PASS | 显式注入测试 `APP_DATABASE_URL` 后，Uvicorn 在临时端口 `127.0.0.1:8011` 启动，完成请求后已停止 |
 | `GET /health` | PASS | 返回 `status=ok`、`service=remote-ops-api`、`version=0.1.0` 和 UTC 时间 |
 | Alembic 离线升级 SQL | PASS | `upgrade head --sql` 生成基线版本表和 `20260730_0001` 版本写入 |
@@ -83,13 +85,16 @@
 
 后端测试还报告 1 条上游 `StarletteDeprecationWarning`：FastAPI 导出的 `TestClient` 对 `httpx` 的支持将转向 `httpx2`。当前测试全部通过，不影响运行时；后续升级 FastAPI/Starlette 测试栈时应复核。
 
+第三轮复验的完整 stdout、stderr、命令和退出码已保存在 `docs/development/DEV-001-r3-validation-output.txt`。
+
 ## 交付物定位
 
 最终修正提交后，从该 commit 重新生成以下本地交付物：
 
-- ZIP：`artifacts/DEV-001-Phase1-foundation-v0.1.0-r2.zip`
-- 逐文件 SHA-256：`artifacts/DEV-001-Phase1-foundation-v0.1.0-r2.manifest.sha256`
-- ZIP SHA-256：`artifacts/DEV-001-Phase1-foundation-v0.1.0-r2.zip.sha256`
+- ZIP：`artifacts/DEV-001-Phase1-foundation-v0.1.0-r3.zip`
+- 逐文件 SHA-256：`artifacts/DEV-001-Phase1-foundation-v0.1.0-r3.manifest.sha256`
+- ZIP SHA-256：`artifacts/DEV-001-Phase1-foundation-v0.1.0-r3.zip.sha256`
+- 最终 HEAD：`artifacts/DEV-001-Phase1-foundation-v0.1.0-r3.head.txt`
 - 操作手册：ZIP 内 `docs/development/README.md`
 
 `artifacts/` 已被 `.gitignore` 忽略，交付二进制文件和校验清单不提交 Git。

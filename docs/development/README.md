@@ -60,7 +60,7 @@ docker compose --env-file .env -f deploy/dev/docker-compose.yml down
 backend\.venv\Scripts\python.exe -m pytest backend
 backend\.venv\Scripts\python.exe -m ruff check backend
 backend\.venv\Scripts\python.exe -m ruff format --check backend
-backend\.venv\Scripts\python.exe -m mypy backend/app
+backend\.venv\Scripts\python.exe -m mypy --config-file backend/pyproject.toml backend/app
 
 npm --prefix frontend run test
 npm --prefix frontend run lint

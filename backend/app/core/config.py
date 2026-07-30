@@ -25,4 +25,4 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     # Required values are supplied by pydantic-settings from the environment or .env.
-    return Settings()  # type: ignore[call-arg]
+    return Settings()
