@@ -1,6 +1,6 @@
 # Guacamole 与 Windows 工作空间 POC 报告
 
-状态：PASS（P0-002 执行项；Phase 0 总体结论见 [phase-0-poc-result.md](phase-0-poc-result.md)）
+状态：PASS（P0-002 技术执行项；Phase 0 最终阶段状态待项目经理按 D-024 裁决，详见 [phase-0-poc-result.md](phase-0-poc-result.md)）
 报告日期：2026-07-30
 任务：P0-002
 
@@ -89,8 +89,8 @@ Phase 0 验证 Guacamole 原生虚拟磁盘和上传/下载方向开关。租约
 
 ## 当前结论
 
-公司内网的 Guacamole 部署、两台 Windows 浏览器 RDP、交互体验、会话持续性、最小权限、D-015 文件传输方向控制和目录隔离均已由操作员确认通过，临时测试材料也已清理。时间同步已完成 PVE 上游、Ubuntu/Windows 持续时间源、T0/24h/重启/暂停恢复验证，Ubuntu 预检取得完整 `RESULT: PASS`。P0-002 执行项为 `PASS`；Phase 0 总体结论为 `PASS WITH FOLLOW-UP`，详见 `phase-0-poc-result.md`。
+公司内网的 Guacamole 部署、两台 Windows 浏览器 RDP、交互体验、会话持续性、最小权限、D-015 文件传输方向控制和目录隔离均已由操作员确认通过，临时测试材料也已清理。时间同步已完成 PVE 上游、Ubuntu/Windows 持续时间源、T0/24h/重启/暂停恢复验证，Ubuntu 预检取得完整 `RESULT: PASS`。P0-002 技术执行项为 `PASS`；Phase 0 最终阶段状态由项目经理按 D-024 裁决，执行会话建议为 `PASS WITH FOLLOW-UP`。
 
-历史上需手机热点的医院链路尚未在当前测试网段验证，R-001 保持 OPEN。正式上架换 IP 后必须重新核对 NTP、RDP、Guacamole 连接、VPN/堡垒机链路和网络权限。RDP 证书忽略仍为 POC 例外，不能作为生产配置接受。
+历史上需手机热点的医院链路尚未在当前测试网段验证，R-001 保持 OPEN。正式上架换 IP 后的网络权限、医院端到端链路和 30 分钟/2 小时/8 小时稳定性采样均为 FOLLOW-UP，必须重新核对 NTP、RDP、Guacamole 连接、VPN/堡垒机链路和网络权限。RDP 证书忽略仍为 POC 例外，不能作为生产配置接受。
 
 建议项目经理持续跟踪“个人电脑开发与公司内网人工执行之间的交接错误”风险；本执行包通过白名单打包、SHA-256、逐 Gate 手册和脱敏模板降低该风险，但不能消除人工执行依赖。
