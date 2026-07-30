@@ -22,6 +22,7 @@
 | R-014 | 10台Windows 10 VM的具体版本或授权不满足2026年长期运行要求 | 高 | 高 | `winver`显示普通22H2/已结束支持版本，或授权渠道不明确 | 安装VPN前登记Edition/Build/授权；确认LTSC/ESU支持期或迁移到受支持Windows版本 | OPEN |
 | R-015 | PVE、Ubuntu与Windows未使用统一可信时间源 | 高 | 高 | 时间同步检查为PENDING；日志、证书或认证时间出现偏差 | 已按ADR-0023完成可信上游、VM持续同步、24小时/重启/恢复和完整预检；证据索引EV-TIME-001/EV-STAB-001 | CLOSED |
 | R-016 | Git与飞书知识库内容漂移或敏感信息误同步 | 中 | 中 | 两端结论不同、飞书出现过期状态或连接敏感信息 | Git保持权威；使用`docs/knowledge-base/`镜像；里程碑同步并检查日期；两端执行同一脱敏边界 | OPEN |
+| R-017 | 开发验证包与公司Ubuntu执行包目标不一致 | 中 | 高 | ZIP只有Windows本地命令，Ubuntu无法按包完成验收 | 交付验收同时检查目标OS；包内必须有Ubuntu runbook、前置检查、运行时验收、回滚和结果回传；D-025已确定，r4已补齐 | MITIGATED |
 
 ## 风险评审规则
 
