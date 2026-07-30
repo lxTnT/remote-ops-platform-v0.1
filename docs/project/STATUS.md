@@ -36,6 +36,7 @@
 - 已发现并纠正r3交付包未覆盖Ubuntu 24.04执行端的问题；r4已加入Ubuntu执行手册、前置检查和MySQL 8.4运行时验收脚本。
 - DEV-001-IMG已登记：公司Ubuntu不下载镜像，需从独立Docker构建环境离线交付`linux/amd64`镜像包后再执行DEV-001-DB。
 - DEV-001-IMG的构建脚本和导入手册已准备；当前个人电脑没有Docker，实际镜像ZIP尚未生成，不得将其写成已交付。
+- 2026-07-31已完成公司Ubuntu Docker Hub网络检查：DNS可解析，但Registry HTTPS被重置、Auth HTTPS超时；在线拉取方案确认不可用，记录见`docs/development/DEV-001-IMG-network-check-20260731.md`。
 - DEV-001尚未最终验收；真实MySQL 8.4空库迁移、回滚及备份恢复验收单列为DEV-001-DB，完成后方可关闭DEV-001。
 - 准备10家试点医院兼容矩阵和正式上架网络复验资料。
 - 跟踪正式上架换IP后的网络准入、热点医院验证及全量Windows授权。
