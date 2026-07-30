@@ -1,0 +1,4 @@
+# Create /etc/remote-ops-poc/targets.conf on Ubuntu with mode 0600.
+# Use internal DNS names or addresses. Do not commit the populated file.
+WIN_VM1_HOST=replace-with-company-internal-host
+WIN_VM2_HOST=replace-with-company-internal-host

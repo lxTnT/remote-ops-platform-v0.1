@@ -1,0 +1,82 @@
+name: ${COMPOSE_PROJECT_NAME:-guacamole-poc}
+
+services:
+  mysql:
+    image: mysql:${MYSQL_VERSION:-8.0}
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:?set MYSQL_DATABASE in .env}
+      MYSQL_USER: ${MYSQL_USER:?set MYSQL_USER in .env}
+      MYSQL_PASSWORD_FILE: /run/secrets/mysql_password
+      MYSQL_ROOT_PASSWORD_FILE: /run/secrets/mysql_root_password
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./runtime/initdb:/docker-entrypoint-initdb.d:ro
+    networks:
+      - guac-backend
+    secrets:
+      - mysql_password
+      - mysql_root_password
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "--silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+
+  guacd:
+    image: guacamole/guacd:${GUACAMOLE_VERSION:-1.6.0}
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: info
+    volumes:
+      - ./runtime/transfer:/transfer
+    networks:
+      - guac-backend
+      - rdp-egress
+    security_opt:
+      - no-new-privileges:true
+
+  guacamole:
+    image: guacamole/guacamole:${GUACAMOLE_VERSION:-1.6.0}
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      guacd:
+        condition: service_started
+    environment:
+      GUACD_HOSTNAME: guacd
+      MYSQL_HOSTNAME: mysql
+      MYSQL_DATABASE: ${MYSQL_DATABASE:?set MYSQL_DATABASE in .env}
+      MYSQL_USERNAME: ${MYSQL_USER:?set MYSQL_USER in .env}
+      MYSQL_PASSWORD_FILE: /run/secrets/mysql_password
+      WEBAPP_CONTEXT: guacamole
+    ports:
+      - "${GUAC_BIND_ADDRESS:-127.0.0.1}:${GUAC_PORT:-8080}:8080"
+    networks:
+      - guac-backend
+      - operator-ingress
+    security_opt:
+      - no-new-privileges:true
+    secrets:
+      - mysql_password
+
+volumes:
+  mysql-data:
+
+networks:
+  guac-backend:
+    internal: true
+  operator-ingress:
+    driver: bridge
+  rdp-egress:
+
+secrets:
+  mysql_password:
+    file: ./runtime/secrets/mysql_password
+  mysql_root_password:
+    file: ./runtime/secrets/mysql_root_password

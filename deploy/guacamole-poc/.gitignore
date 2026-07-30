@@ -1,0 +1,6 @@
+.env
+runtime/
+evidence/
+dist/
+offline-images/
+*.local
