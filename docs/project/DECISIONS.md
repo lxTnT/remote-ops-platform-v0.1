@@ -1,0 +1,36 @@
+# 项目决策记录
+
+更新时间：2026-07-30
+
+状态：`ACCEPTED` / `PROVISIONAL` / `SUPERSEDED`
+
+| ID | 状态 | 决策 | 理由/影响 |
+|---|---|---|---|
+| D-001 | ACCEPTED | 当前主会话作为项目经理/产品负责人会话 | 维护范围、任务、风险、验收和跨会话协作，不被大块实现细节淹没 |
+| D-002 | ACCEPTED | V1定位为远程工作空间平台 | 不替代VPN和医院堡垒机，不做资产级代理 |
+| D-003 | ACCEPTED | 首期选择10家医院试点 | 先验证价值与兼容性，再扩展至100家 |
+| D-004 | ACCEPTED | 首期部署于公司机房单物理服务器 | 物理机和Proxmox已交付；具体医院VPN可达性继续通过POC验证 |
+| D-005 | ACCEPTED | 虚拟化优先使用Proxmox VE | 从零建设、成本和API能力匹配MVP |
+| D-006 | ACCEPTED | 工作空间使用Windows VM | 医院VPN客户端主要支持Windows |
+| D-007 | ACCEPTED | 使用Apache Guacamole提供浏览器RDP | 工程师无需在个人电脑安装远程客户端 |
+| D-008 | ACCEPTED | 应用栈使用Vue 3 + FastAPI + MySQL 8.0 | 适合内部工具和Codex协作，MySQL更符合维护经验 |
+| D-009 | ACCEPTED | 用户使用飞书身份登录 | 复用现有企业身份，不新建独立账号体系 |
+| D-010 | ACCEPTED | 医院主数据从飞书多维表格单向同步 | 飞书是主数据源，医院业务唯一标识用于关联 |
+| D-011 | ACCEPTED | V1使用管理员/普通用户两级角色 | 当前所有运维均可访问已接入医院，不做医院级授权 |
+| D-012 | ACCEPTED | 工作空间通过租约独占 | VPN账号多为单用户，避免多人互踢和状态不透明 |
+| D-013 | PROVISIONAL | 同时验证固定VM和共享池 | 共享条件不能只按VPN品牌判断，必须经过兼容与清理验证 |
+| D-014 | ACCEPTED | V1不做VPN自动登录、MFA自动化和SSH代理 | 控制复杂度并保留医院原安全链路 |
+| D-015 | ACCEPTED | V1增加工作电脑与Windows VM之间的受控文件上传、下载 | 使用Guacamole RDP虚拟磁盘；上传/下载独立授权、租约级隔离、审计和自动清理；不负责绕过堡垒机向医院资产传输 |
+| D-016 | ACCEPTED | Phase 0复用现有1台Ubuntu 20.04 VM和10台Windows 10 VM | 不重建基础设施；Ubuntu作为Guacamole/POC管理节点，Windows VM用于VPN兼容与远程桌面验证 |
+
+## 待决策事项
+
+- Windows 工作空间的具体版本和授权方式。
+- 物理机最终配置、存储冗余和备份方式。
+- Ubuntu 20.04是否仅用于POC，正式环境是否升级至公司支持的长期维护版本。
+- 共享 VM 的清理/还原策略，或是否全面退回固定 VM。
+- VPN/堡垒机共享凭据的密钥管理方案。
+- MySQL UUID 使用 `BINARY(16)` 还是固定长度字符串。
+- Guacamole 会话事件同步采用轮询、扩展事件还是其他机制。
+
+新决策应追加 ID，不直接改写历史结论；被替代的决策标为 `SUPERSEDED` 并注明替代 ID。
