@@ -5,6 +5,8 @@
 执行位置：公司环境  
 执行人：用户/公司执行会话
 
+本清单是当前可执行安装步骤。Phase 0至V1的完整组件边界见[全量组件与离线准备规划](../architecture/全量组件与离线准备规划.md)。
+
 ## 1. 安装原则
 
 - 当前只建设Guacamole Phase 0 POC，不安装完整业务平台。
@@ -61,6 +63,10 @@ dpkg -l | grep -E 'docker|containerd|podman|runc' || true
 | `curl` | 健康检查 |
 | `openssl` | 生成本地数据库Secret |
 | `unzip` | 解压受控交付包 |
+| `zip`、`rsync` | 打包脱敏结果和受控本地同步 |
+| `jq` | 处理脱敏JSON检查结果 |
+| `netcat-openbsd` | 受控端口连通性检查 |
+| `qemu-guest-agent` | 与Proxmox安全交换VM状态和关机信息 |
 | `systemd-timesyncd` | 时间同步；已安装时不会重复安装 |
 
 执行：
@@ -76,10 +82,16 @@ sudo apt install -y --no-install-recommends \
   curl \
   openssl \
   unzip \
+  zip \
+  rsync \
+  jq \
+  netcat-openbsd \
+  qemu-guest-agent \
   systemd-timesyncd
 
 sudo systemctl enable --now docker
 sudo systemctl enable --now ssh
+sudo systemctl enable --now qemu-guest-agent
 sudo systemctl enable --now systemd-timesyncd
 ```
 
@@ -96,6 +108,7 @@ sudo docker version
 sudo docker compose version
 systemctl is-active docker
 systemctl is-active ssh
+systemctl is-active qemu-guest-agent
 timedatectl show -p NTPSynchronized
 ```
 

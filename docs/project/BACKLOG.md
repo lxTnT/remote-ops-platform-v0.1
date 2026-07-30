@@ -21,7 +21,12 @@
 | POC-007 | P0 | 验证代表性医院VPN和堡垒机链路 | 运维团队/公司执行会话 | TODO | 仅在公司环境执行；依赖POC-003/005/006B |
 | POC-008 | P0 | 进行8小时稳定性和断线重连测试 | 运维团队 | TODO | 依赖 POC-007 |
 | POC-009 | P0 | 输出兼容矩阵、网络放行与POC结论 | 项目经理会话 | TODO | 汇总 POC-001～008 |
-| ADR-001 | P1 | 确认Windows工作空间版本和授权 | 用户/IT | TODO | POC结果输入 |
+| INFRA-001 | P0 | 安装Ubuntu全量基础包并记录版本 | 用户/公司执行会话 | TODO | 依据全量组件规划，不安装业务服务 |
+| INFRA-002 | P0 | 配置Docker日志轮转、磁盘和QEMU Agent | 用户/公司执行会话 | TODO | 依赖INFRA-001 |
+| INFRA-003 | P0 | 完成Ubuntu和Windows黄金快照/模板 | 用户/IT | TODO | 不包含真实医院账号和Secret |
+| INFRA-004 | P1 | 确认正式监控、日志和备份方案 | 项目经理/IT | TODO | 优先复用公司现有平台 |
+| ADR-001 | P0 | 确认Windows工作空间Edition、Build、生命周期和授权 | 用户/IT | TODO | 安装大量VPN客户端和制作模板前完成 |
+| ADR-004 | P1 | 验证并确认MySQL 8.4 LTS | 后端/Phase 0任务 | TODO | 替代当前8.0正式基线前需验证 |
 | ADR-002 | P1 | 确认MySQL UUID存储形式 | 后端开发任务 | TODO | Phase 1 前完成 |
 | ADR-003 | P1 | 确认凭据加密/密钥管理方案 | 用户/安全/后端 | TODO | 上线前必须完成 |
 

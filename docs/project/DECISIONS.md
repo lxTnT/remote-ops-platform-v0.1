@@ -24,6 +24,8 @@
 | D-016 | ACCEPTED | Phase 0复用现有1台Ubuntu 24.04 VM和10台Windows 10 VM | 不重建基础设施；Ubuntu作为Guacamole/POC管理节点，Windows VM用于VPN兼容与远程桌面验证 |
 | D-017 | ACCEPTED | 采用“个人电脑开发、公司工作机执行、Proxmox承载”的环境分离模式 | 当前Codex位于个人电脑，只生成代码和执行包；公司工作机负责部署、采集脱敏结果和回传；个人电脑不直连公司及医院环境 |
 | D-018 | ACCEPTED | 个人电脑与公司工作机之间采用受控文件传输 | 个人电脑生成版本化ZIP、文件清单和SHA-256校验值；公司工作机校验后解压执行；真实配置和Secret只在公司环境创建 |
+| D-019 | ACCEPTED | 平台业务组件统一容器化，当前外网窗口只预装稳定基础能力 | Proxmox宿主机不装业务组件；Ubuntu安装Docker、SSH、QEMU Agent及基础工具后制作基线快照；自研服务按版本离线交付 |
+| D-020 | PROVISIONAL | V1正式数据库优先评估MySQL 8.4 LTS | 当前Guacamole POC包仍为MySQL 8.0；开发前验证Guacamole、驱动和备份恢复后再转为ACCEPTED |
 
 ## 待决策事项
 
@@ -33,6 +35,7 @@
 - 共享 VM 的清理/还原策略，或是否全面退回固定 VM。
 - VPN/堡垒机共享凭据的密钥管理方案。
 - MySQL UUID 使用 `BINARY(16)` 还是固定长度字符串。
+- MySQL 8.4 LTS兼容验证及正式版本决策（D-020）。
 - Guacamole 会话事件同步采用轮询、扩展事件还是其他机制。
 
 新决策应追加 ID，不直接改写历史结论；被替代的决策标为 `SUPERSEDED` 并注明替代 ID。
