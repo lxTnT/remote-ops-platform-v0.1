@@ -8,6 +8,8 @@
 
 项目推进信息位于 [docs/project/STATUS.md](docs/project/STATUS.md)，路线图和待办分别见 [docs/project/ROADMAP.md](docs/project/ROADMAP.md) 与 [docs/project/BACKLOG.md](docs/project/BACKLOG.md)。
 
+飞书个人知识库的版本化内容镜像位于 [docs/knowledge-base/README.md](docs/knowledge-base/README.md)。技术规格仍以 V0.2、项目管理文档、ADR、脚本和验收报告为权威来源。
+
 ## 项目定位
 
 医院远程运维接入平台不是替代医院VPN或堡垒机，而是建设统一远程运维入口，将医院远程访问环境集中管理。
