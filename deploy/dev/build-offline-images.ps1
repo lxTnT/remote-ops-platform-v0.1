@@ -37,8 +37,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Failed to pull mysql:8.4' }
     & docker build --platform linux/amd64 --file $dockerfilePath --label "org.opencontainers.image.revision=$sourceCommit" --tag $backendImage $repoRoot
     if ($LASTEXITCODE -ne 0) { throw "Failed to build $backendImage" }
-    $imageRevision = (& docker image inspect $backendImage --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}').Trim()
-    if ($LASTEXITCODE -ne 0 -or $imageRevision -ne $sourceCommit) {
+    $imageInspectJson = & docker image inspect $backendImage
+    if ($LASTEXITCODE -ne 0) { throw "Failed to inspect $backendImage" }
+    $imageDetails = $imageInspectJson | ConvertFrom-Json
+    $imageRevision = [string]$imageDetails[0].Config.Labels.'org.opencontainers.image.revision'
+    if ($imageRevision -ne $sourceCommit) {
         throw "Unexpected source revision label for ${backendImage}: $imageRevision"
     }
 
