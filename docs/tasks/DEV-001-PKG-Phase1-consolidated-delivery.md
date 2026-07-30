@@ -40,7 +40,7 @@ DEV-001-Phase1-consolidated-v0.1.0-r4.zip
 ├── SOURCE-COMMIT.txt
 ├── docs/delivery/DELIVERY-TO-COMPANY.md
 ├── code/                         # 直接展开的代码和脚本，不含代码 ZIP
-├── deploy/                       # Compose、Ubuntu 手册和执行脚本
+├── deploy/                       # 根级 Compose、Ubuntu 手册和执行脚本
 └── images/                       # mysql-8.4.tar、backend-validator TAR、镜像清单/SHA
 ```
 

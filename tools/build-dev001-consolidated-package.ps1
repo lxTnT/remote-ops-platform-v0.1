@@ -42,7 +42,8 @@ try {
     $codeTarget = Join-Path $finalStage 'code'
     $imageTarget = Join-Path $finalStage 'images'
     New-Item -ItemType Directory -Force -Path $codeTarget, $imageTarget | Out-Null
-    Copy-Item -Path (Join-Path $codeExtract '*') -Destination $codeTarget -Recurse -Force
+    Get-ChildItem -LiteralPath $codeExtract | Where-Object { $_.Name -ne 'deploy' } | Copy-Item -Destination $codeTarget -Recurse -Force
+    Copy-Item -Path (Join-Path $codeExtract 'deploy') -Destination (Join-Path $finalStage 'deploy') -Recurse -Force
     Copy-Item -LiteralPath (Join-Path $imageExtract 'mysql-8.4.tar') -Destination $imageTarget -Force
     Copy-Item -LiteralPath (Join-Path $imageExtract 'backend-validator-0.1.0-r4.tar') -Destination $imageTarget -Force
     Copy-Item -LiteralPath (Join-Path $imageExtract 'IMAGE-BUNDLE-MANIFEST.md') -Destination $imageTarget -Force
