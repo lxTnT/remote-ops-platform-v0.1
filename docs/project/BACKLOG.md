@@ -28,7 +28,7 @@
 | INFRA-004 | P1 | 确认正式监控、日志和备份方案 | 项目经理/IT | TODO | 优先复用公司现有平台 |
 | TIME-001 | P0 | 按ADR-0023同步PVE/Ubuntu/Windows并完成验收 | P0执行会话/IT | DONE | EV-TIME-001/EV-STAB-001；持续源、24小时/重启/恢复和完整预检均PASS |
 | ADR-001 | P1 | 确认全部Windows工作空间Edition、Build、生命周期和授权 | 用户/IT | FOLLOW_UP | 代表性POC范围已检查；正式模板和医院联调前完成全量盘点 |
-| ADR-004 | P1 | 验证并确认MySQL 8.4 LTS | 项目经理/DEV-001 | DONE | D-020/ADR-0025已确定正式基线；DEV-001继续完成驱动、迁移和备份恢复验证 |
+| ADR-004 | P1 | 确认V1业务数据库采用MySQL 8.4 LTS | 项目经理 | DONE | D-020/ADR-0025已确定正式版本基线 |
 | ADR-002 | P1 | 确认MySQL UUID存储形式 | 后端开发任务 | TODO | Phase 1 前完成 |
 | ADR-003 | P1 | 确认凭据加密/密钥管理方案 | 用户/安全/后端 | TODO | 上线前必须完成 |
 
@@ -39,6 +39,7 @@ Phase 0已按D-024退出：
 | ID | 优先级 | 任务 | 负责人 | 状态 | 依赖/说明 |
 |---|---|---|---|---|---|
 | DEV-001 | P0 | 初始化Vue 3、FastAPI、MySQL项目骨架 | Phase 1开发任务 | IN_PROGRESS | 任务书：`docs/tasks/DEV-001-Phase1基础工程初始化.md` |
+| DEV-001-DB | P0 | MySQL 8.4空库迁移、回滚与备份恢复验收 | 公司执行环境/DEV-001 | IN_PROGRESS | 本机无Docker/MySQL；静态与离线检查通过，真实实例验收未执行 |
 | DEV-002 | P0 | 数据库迁移与核心领域模型 | 后端开发任务 | TODO | 依赖DEV-001及ADR-002 |
 | INT-001 | P1 | 飞书OAuth登录 | 集成开发任务 | TODO | 依赖DEV-001 |
 | INT-002 | P1 | 飞书多维表格医院主数据同步 | 集成开发任务 | TODO | 依赖DEV-001、DEV-002 |
