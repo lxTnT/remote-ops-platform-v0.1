@@ -1,6 +1,6 @@
 # ADR-0021：Phase 0 隔离 POC 临时时间同步豁免
 
-状态：ACCEPTED（项目经理已确认，仅限 Phase 0 隔离 POC）
+状态：SUPERSEDED（已由ADR-0023完成实施并取代）
 日期：2026-07-30
 
 ## 背景

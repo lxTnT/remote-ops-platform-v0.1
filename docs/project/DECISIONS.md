@@ -26,9 +26,10 @@
 | D-018 | ACCEPTED | 个人电脑与公司工作机之间采用受控文件传输 | 个人电脑生成版本化ZIP、文件清单和SHA-256校验值；公司工作机校验后解压执行；真实配置和Secret只在公司环境创建 |
 | D-019 | ACCEPTED | 平台业务组件统一容器化，当前外网窗口只预装稳定基础能力 | Proxmox宿主机不装业务组件；Ubuntu安装Docker、SSH、QEMU Agent及基础工具后制作基线快照；自研服务按版本离线交付 |
 | D-020 | PROVISIONAL | V1正式数据库优先评估MySQL 8.4 LTS | 当前Guacamole POC包仍为MySQL 8.0；开发前验证Guacamole、驱动和备份恢复后再转为ACCEPTED |
-| D-021 | ACCEPTED | Phase 0隔离POC临时豁免统一可信时间源要求 | 仅允许Phase 0记为`CONDITIONAL PASS`；时间同步记为`WAIVED`但技术状态保持`PENDING`；进入Phase 1、医院网络、预生产或生产前自动失效 |
+| D-021 | SUPERSEDED | Phase 0隔离POC临时豁免统一可信时间源要求 | 时间同步已按D-023完成并验收；历史豁免不再适用 |
 | D-022 | ACCEPTED | Git与飞书知识库采用双层知识管理 | Git是技术规格、任务、ADR、脚本和报告的权威来源；个人飞书知识库用于项目全景、阶段总结、执行过程、踩坑和复盘；按里程碑单向同步摘要，不自动反向覆盖Git |
 | D-023 | ACCEPTED | PVE作为Ubuntu与Windows VM的内部NTP入口 | PVE必须先同步到公司批准的可信上游；Ubuntu使用timesyncd、Windows使用W32Time持续同步；Guest Agent不替代NTP |
+| D-024 | ACCEPTED | Phase 0以`PASS WITH FOLLOW-UP`退出并进入Phase 1基础开发 | 代表性医院链路及核心技术POC已通过；热点医院、换IP复验、医院链路分段稳定性和全量Windows授权转为强制FOLLOW-UP，不阻断P1本地基础开发，但阻断正式医院联调和生产化 |
 
 ## 待决策事项
 
@@ -39,7 +40,6 @@
 - VPN/堡垒机共享凭据的密钥管理方案。
 - MySQL UUID 使用 `BINARY(16)` 还是固定长度字符串。
 - MySQL 8.4 LTS兼容验证及正式版本决策（D-020）。
-- 公司批准的PVE上游NTP地址、责任人及UDP/123放行范围；完成后按P0-003实施和验收。
 - Guacamole 会话事件同步采用轮询、扩展事件还是其他机制。
 
 新决策应追加 ID，不直接改写历史结论；被替代的决策标为 `SUPERSEDED` 并注明替代 ID。
