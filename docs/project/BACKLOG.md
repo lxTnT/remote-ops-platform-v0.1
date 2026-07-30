@@ -26,7 +26,7 @@
 | INFRA-002 | P0 | 配置Docker日志轮转、磁盘和QEMU Agent | 用户/公司执行会话 | TODO | 依赖INFRA-001 |
 | INFRA-003 | P0 | 完成Ubuntu和Windows黄金快照/模板 | 用户/IT | TODO | 不包含真实医院账号和Secret |
 | INFRA-004 | P1 | 确认正式监控、日志和备份方案 | 项目经理/IT | TODO | 优先复用公司现有平台 |
-| TIME-001 | P0 | 按ADR-0023同步PVE/Ubuntu/Windows并完成验收 | 项目经理/IT | IN_PROGRESS | PVE作为内部入口；仍待IT批准可信上游及执行P0-003 |
+| TIME-001 | P0 | 按ADR-0023同步PVE/Ubuntu/Windows并完成验收 | P0执行会话/IT | IN_PROGRESS | PVE上游同步已解决；剩余VM同步、24小时/重启/恢复验证和完整预检 |
 | ADR-001 | P0 | 确认Windows工作空间Edition、Build、生命周期和授权 | 用户/IT | TODO | 安装大量VPN客户端和制作模板前完成 |
 | ADR-004 | P1 | 验证并确认MySQL 8.4 LTS | 后端/Phase 0任务 | TODO | 替代当前8.0正式基线前需验证 |
 | ADR-002 | P1 | 确认MySQL UUID存储形式 | 后端开发任务 | TODO | Phase 1 前完成 |
