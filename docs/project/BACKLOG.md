@@ -39,7 +39,7 @@ Phase 0已按D-024退出：
 | ID | 优先级 | 任务 | 负责人 | 状态 | 依赖/说明 |
 |---|---|---|---|---|---|
 | DEV-001 | P0 | 初始化Vue 3、FastAPI、MySQL项目骨架 | Phase 1开发任务 | IN_PROGRESS | 代码基线已审查并合入`main`；r4已补齐Ubuntu 24.04执行包；等待DEV-001-DB后最终验收 |
-| DEV-001-IMG | P0 | 制作Phase 1 linux/amd64离线镜像包 | 独立Docker构建环境/项目经理 | IN_PROGRESS | 至少包含`mysql:8.4`、`python:3.12-slim`及后续自研验证镜像；公司Ubuntu不得执行镜像下载 |
+| DEV-001-IMG | P0 | 制作Phase 1 linux/amd64离线镜像包 | 独立Docker构建环境/项目经理 | IN_PROGRESS | 交付`mysql:8.4`官方运行时镜像和自研`backend-validator`镜像；`python:3.12-slim`仅为构建基础层，不单独交付；公司Ubuntu不得执行镜像下载 |
 | DEV-001-DB | P0 | MySQL 8.4空库迁移、回滚与备份恢复验收 | 公司执行环境/DEV-001 | IN_PROGRESS | 本机无Docker/MySQL；静态与离线检查通过，真实实例验收未执行 |
 | DEV-002 | P0 | 数据库迁移与核心领域模型 | 后端开发任务 | TODO | 依赖DEV-001及ADR-002 |
 | INT-001 | P1 | 飞书OAuth登录 | 集成开发任务 | TODO | 依赖DEV-001 |

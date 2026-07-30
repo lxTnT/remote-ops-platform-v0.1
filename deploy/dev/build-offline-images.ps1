@@ -65,7 +65,7 @@ try {
     $bundlePath = Join-Path $outputRoot $bundleName
     Compress-Archive -Path (Join-Path $stageRoot '*') -DestinationPath $bundlePath -CompressionLevel NoCompression -Force
     $bundleHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $bundlePath).Hash.ToLowerInvariant()
-    [System.IO.File]::WriteAllText((Join-Path $outputRoot 'IMAGE-BUNDLE-SHA256SUM.txt'), "$bundleHash  $bundleName`n", $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $outputRoot 'IMAGE-BUNDLE-SHA256SUMS.txt'), "$bundleHash  $bundleName`n", $utf8NoBom)
     [System.IO.File]::WriteAllText((Join-Path $outputRoot 'IMAGE-BUNDLE-MANIFEST.md'), $manifest, $utf8NoBom)
 
     Write-Output "BUNDLE=$bundlePath"

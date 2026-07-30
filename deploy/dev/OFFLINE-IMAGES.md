@@ -2,12 +2,26 @@
 
 公司 Ubuntu 不能访问镜像仓库，因此镜像包必须在独立的 Docker-enabled 构建环境生成，再通过公司工作机传输。
 
+## 当前镜像清单与责任边界
+
+| 镜像 | 类型 | 用途 | 是否交付到 Ubuntu |
+|---|---|---|---|
+| `mysql:8.4` | 官方运行时镜像 | Phase 1 MySQL 8.4 数据库 | 是，导入 `mysql-8.4.tar` |
+| `python:3.12-slim` | 官方构建基础镜像 | 构建后端验证镜像的 `FROM` 层 | 否，不单独运行或导入 |
+| `remote-ops/backend-validator:<version>` | 项目自研镜像 | 在容器内执行 Alembic/Pytest 验证 | 是，导入对应 `backend-validator-<version>.tar` |
+
+当前 `deploy/dev/docker-compose.yml` 没有前端运行时镜像；Vue 前端仍属于本地开发/验证范围。Guacamole、guacd 及其 MySQL 8.0 镜像属于 Phase 0 独立交付物，不与本 Phase 1 镜像包混用。
+
+`python:3.12-slim` 和 Python 依赖会在在线构建环境构建 `backend-validator` 时被吸收到自研镜像层中。Ubuntu 执行端不需要访问 Docker Hub、PyPI，也不需要安装 Python。
+
 ## 构建环境要求
 
 - Docker Engine/CLI 可用。
 - 能访问镜像仓库。
 - 构建平台可生成 `linux/amd64` 镜像。
 - 已检出与代码 ZIP 相同的 Git 提交。
+
+在具备 Docker 和外网的构建环境执行。个人电脑若未安装 Docker，不能直接运行此脚本；此时应使用公司批准的独立在线构建机，不得把构建过程改到离线 Ubuntu 上。
 
 在仓库根目录执行：
 
@@ -26,8 +40,15 @@ powershell -ExecutionPolicy Bypass -File .\deploy\dev\build-offline-images.ps1 -
 deploy/dev/offline-images/dist/
 ├── remote-ops-platform-phase1-images-v0.1.0-r4-linux-amd64.zip
 ├── IMAGE-BUNDLE-MANIFEST.md
-└── IMAGE-BUNDLE-SHA256SUM.txt
+└── IMAGE-BUNDLE-SHA256SUMS.txt
 ```
+
+脚本会在构建环境中完成以下动作：
+
+1. 下载官方 `mysql:8.4`（固定为 `linux/amd64`）。
+2. 下载 `python:3.12-slim` 及构建所需依赖。
+3. 使用仓库中的 `backend/Dockerfile` 构建自研验证镜像。
+4. 对两个最终运行时镜像执行 `docker save`、平台检查和 SHA-256 校验。
 
 镜像包必须与代码 ZIP 独立传输。不得把镜像 TAR、`.env`、Secret、日志或运行数据提交 Git。
 
@@ -37,7 +58,7 @@ deploy/dev/offline-images/dist/
 
 ```bash
 cd /srv/transfer/phase1-images
-sha256sum -c IMAGE-BUNDLE-SHA256SUM.txt
+sha256sum -c IMAGE-BUNDLE-SHA256SUMS.txt
 unzip -q remote-ops-platform-phase1-images-v0.1.0-r4-linux-amd64.zip -d /tmp/phase1-images
 cd /tmp/phase1-images
 sha256sum -c /tmp/phase1-images/IMAGE-BUNDLE-SHA256SUMS.txt
