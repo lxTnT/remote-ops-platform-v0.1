@@ -26,6 +26,7 @@
 | D-018 | ACCEPTED | 个人电脑与公司工作机之间采用受控文件传输 | 个人电脑生成版本化ZIP、文件清单和SHA-256校验值；公司工作机校验后解压执行；真实配置和Secret只在公司环境创建 |
 | D-019 | ACCEPTED | 平台业务组件统一容器化，当前外网窗口只预装稳定基础能力 | Proxmox宿主机不装业务组件；Ubuntu安装Docker、SSH、QEMU Agent及基础工具后制作基线快照；自研服务按版本离线交付 |
 | D-020 | PROVISIONAL | V1正式数据库优先评估MySQL 8.4 LTS | 当前Guacamole POC包仍为MySQL 8.0；开发前验证Guacamole、驱动和备份恢复后再转为ACCEPTED |
+| D-021 | ACCEPTED | Phase 0隔离POC临时豁免统一可信时间源要求 | 仅允许Phase 0记为`CONDITIONAL PASS`；时间同步记为`WAIVED`但技术状态保持`PENDING`；进入Phase 1、医院网络、预生产或生产前自动失效 |
 
 ## 待决策事项
 
@@ -36,6 +37,7 @@
 - VPN/堡垒机共享凭据的密钥管理方案。
 - MySQL UUID 使用 `BINARY(16)` 还是固定长度字符串。
 - MySQL 8.4 LTS兼容验证及正式版本决策（D-020）。
+- 公司统一可信时间源及PVE/Ubuntu/Windows全链路同步方案；D-021关闭前必须完成。
 - Guacamole 会话事件同步采用轮询、扩展事件还是其他机制。
 
 新决策应追加 ID，不直接改写历史结论；被替代的决策标为 `SUPERSEDED` 并注明替代 ID。
