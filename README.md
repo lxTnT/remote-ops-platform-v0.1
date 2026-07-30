@@ -29,7 +29,7 @@
 -   远程访问：Apache Guacamole
 -   后端：FastAPI（建议）
 -   前端：Vue3
--   数据库：MySQL 8.0
+-   数据库：MySQL 8.4 LTS
 
 ## 当前边界
 

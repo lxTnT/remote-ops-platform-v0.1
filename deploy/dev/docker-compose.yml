@@ -1,44 +1,31 @@
 name: remote-ops-dev
 
-x-mysql-common: &mysql-common
-  restart: unless-stopped
-  env_file:
-    - ../../.env
-  command:
-    - --character-set-server=utf8mb4
-    - --collation-server=utf8mb4_0900_ai_ci
-    - --default-storage-engine=InnoDB
-    - --default-time-zone=+00:00
-  environment:
-    MYSQL_DATABASE: ${MYSQL_DATABASE:-remote_ops}
-    MYSQL_USER: ${MYSQL_USER:-remote_ops}
-    MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set MYSQL_PASSWORD in .env}
-    MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD in .env}
-  healthcheck:
-    test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
-    interval: 5s
-    timeout: 5s
-    retries: 20
-    start_period: 20s
-
 services:
-  mysql80:
-    <<: *mysql-common
-    image: mysql:8.0
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    env_file:
+      - ../../.env
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --default-storage-engine=InnoDB
+      - --default-time-zone=+00:00
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-remote_ops}
+      MYSQL_USER: ${MYSQL_USER:-remote_ops}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set MYSQL_PASSWORD in .env}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD in .env}
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
     ports:
       - "127.0.0.1:3306:3306"
-    volumes:
-      - mysql80-data:/var/lib/mysql
-
-  mysql84:
-    <<: *mysql-common
-    image: mysql:8.4
-    profiles: ["mysql84"]
-    ports:
-      - "127.0.0.1:3307:3306"
     volumes:
       - mysql84-data:/var/lib/mysql
 
 volumes:
-  mysql80-data:
   mysql84-data:

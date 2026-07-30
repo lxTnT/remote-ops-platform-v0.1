@@ -24,10 +24,10 @@ npm --prefix frontend ci
 
 ## 启动与停止
 
-启动当前正式基线 MySQL 8.0：
+启动 V1 新建业务数据库基线 MySQL 8.4 LTS：
 
 ```powershell
-docker compose --env-file .env -f deploy/dev/docker-compose.yml up -d mysql80
+docker compose --env-file .env -f deploy/dev/docker-compose.yml up -d mysql
 docker compose --env-file .env -f deploy/dev/docker-compose.yml ps
 ```
 
@@ -70,7 +70,7 @@ npm --prefix frontend run build
 
 ## Alembic 迁移
 
-MySQL 8.0 升级、回滚和再升级：
+MySQL 8.4 LTS 升级、回滚和再升级：
 
 ```powershell
 backend\.venv\Scripts\alembic.exe -c backend/alembic.ini upgrade head
@@ -85,21 +85,37 @@ backend\.venv\Scripts\alembic.exe -c backend/alembic.ini upgrade head --sql
 backend\.venv\Scripts\alembic.exe -c backend/alembic.ini downgrade 20260730_0001:base --sql
 ```
 
-## MySQL 8.4 候选兼容验证
+## MySQL 8.4 LTS 实例与备份恢复验证
 
-8.4 服务绑定到本机 `3307`，不改动 8.0 正式基线：
+先确认运行版本、引擎、字符集、排序规则和时区：
 
 ```powershell
-docker compose --env-file .env -f deploy/dev/docker-compose.yml --profile mysql84 up -d mysql84
+docker compose --env-file .env -f deploy/dev/docker-compose.yml up -d mysql
+docker compose --env-file .env -f deploy/dev/docker-compose.yml exec mysql sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e "SELECT VERSION(), @@default_storage_engine, @@character_set_server, @@collation_server, @@session.time_zone;"'
+```
 
-$previousDatabaseUrl = $env:APP_DATABASE_URL
-$env:APP_DATABASE_URL = "mysql+pymysql://remote_ops:local-development-only@127.0.0.1:3307/remote_ops?charset=utf8mb4"
+执行 SQLAlchemy/PyMySQL 连接与 Alembic 往返迁移：
+
+```powershell
 backend\.venv\Scripts\alembic.exe -c backend/alembic.ini upgrade head
 backend\.venv\Scripts\alembic.exe -c backend/alembic.ini downgrade base
 backend\.venv\Scripts\alembic.exe -c backend/alembic.ini upgrade head
-$env:APP_DATABASE_URL = $previousDatabaseUrl
-
-docker compose --env-file .env -f deploy/dev/docker-compose.yml --profile mysql84 down
+backend\.venv\Scripts\alembic.exe -c backend/alembic.ini current
 ```
 
-验证时应记录 `SELECT VERSION()`、三次迁移命令结果，并执行应用测试。D-020 还需 Guacamole 和备份恢复事实，不能仅根据本基础工程的 Alembic 结果改变数据库正式版本。
+以下步骤会删除并重建 `deploy/dev/docker-compose.yml` 创建的本地开发库，只能在确认其中没有需要保留的数据后执行。备份文件仅写入该隔离开发容器的 `/tmp`，不会访问 P0 Guacamole 数据库：
+
+```powershell
+docker compose --env-file .env -f deploy/dev/docker-compose.yml exec mysql sh -c 'mysqldump --single-transaction --routines --triggers --events --set-gtid-purged=OFF -uroot -p"$MYSQL_ROOT_PASSWORD" "$MYSQL_DATABASE" > /tmp/remote_ops.sql'
+docker compose --env-file .env -f deploy/dev/docker-compose.yml exec mysql sh -c 'mysqladmin -uroot -p"$MYSQL_ROOT_PASSWORD" --force drop "$MYSQL_DATABASE" && mysqladmin -uroot -p"$MYSQL_ROOT_PASSWORD" --default-character-set=utf8mb4 create "$MYSQL_DATABASE" && mysql -uroot -p"$MYSQL_ROOT_PASSWORD" "$MYSQL_DATABASE" < /tmp/remote_ops.sql'
+backend\.venv\Scripts\alembic.exe -c backend/alembic.ini current
+backend\.venv\Scripts\python.exe -m pytest backend
+```
+
+验证结束后停止服务，默认保留开发数据卷：
+
+```powershell
+docker compose --env-file .env -f deploy/dev/docker-compose.yml down
+```
+
+验证记录应包含 `SELECT VERSION()` 结果、三次迁移命令、恢复后的 Alembic revision 和应用测试结果。MySQL 8.0 仅属于 P0 Guacamole 已有隔离 POC 的暂存版本，不是 V1 业务平台基线，本任务不对其做升级或数据操作。
