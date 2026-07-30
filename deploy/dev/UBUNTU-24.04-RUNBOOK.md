@@ -60,7 +60,21 @@ MYSQL_ROOT_PASSWORD=<根密码>
 
 不得保留 `local-development-only` 或 `local-root-development-only`。不要把 `.env` 复制回个人电脑或提交 Git。
 
-## 5. 运行自动化验收
+## 5. 准备应用依赖
+
+在 Ubuntu 当前具备公司批准外网或已准备离线依赖物料时执行：
+
+```bash
+cd /opt/remote-ops-platform/phase1
+python3 -m venv backend/.venv
+backend/.venv/bin/python -m pip install --upgrade pip
+backend/.venv/bin/python -m pip install -e 'backend[dev]'
+npm --prefix frontend ci
+```
+
+如果网络权限不足，必须使用已审批的 Python wheelhouse、npm 缓存或离线依赖包替代上面的下载步骤，并在执行记录中写明物料版本和校验值。依赖未准备完成时不得继续报告 DEV-001-DB 通过。
+
+## 6. 运行自动化验收
 
 先执行前置检查：
 
@@ -78,7 +92,7 @@ bash deploy/dev/scripts/ubuntu-validate.sh
 
 脚本输出必须保存为脱敏执行记录，并包含最终 `RESULT: PASS` 或具体失败项。不要手工修改结果为 PASS。
 
-## 6. 可选启动开发服务
+## 7. 可选启动开发服务
 
 验收通过后，如需在 Ubuntu VM 上启动 Phase 1 开发服务：
 
@@ -90,7 +104,7 @@ backend/.venv/bin/uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port
 
 前端生产构建产物位于 `frontend/dist`。V1 正式门户的反向代理、TLS、身份认证和开机自启不属于 DEV-001，须由后续任务单明确规定后实施。
 
-## 7. 停止与回滚
+## 8. 停止与回滚
 
 ```bash
 cd /opt/remote-ops-platform/phase1
