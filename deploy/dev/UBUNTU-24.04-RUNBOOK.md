@@ -6,7 +6,7 @@
 
 个人电脑只生成并审查版本化 ZIP、Manifest 和 SHA-256；公司工作机先校验 ZIP，再传输到 Ubuntu VM。真实 `.env`、数据库密码、Token、医院地址和运行证据只在公司环境创建。
 
-本包是 Phase 1 基础工程和 MySQL 8.4 验收包，不包含 Docker 镜像、真实凭据或医院配置。网络权限不足时，Python/npm 依赖和 MySQL 8.4 镜像必须提前准备为公司批准的离线物料；不得把未下载成功报告为部署成功。
+本包是 Phase 1 基础工程和 MySQL 8.4 验收包，不包含 Docker 镜像、真实凭据或医院配置。网络权限不足时，MySQL 8.4 和 `python:3.12-slim` 镜像必须提前准备为公司批准的离线物料；不得把未下载成功报告为部署成功。
 
 ## 2. 安装 Ubuntu 基础组件
 
@@ -16,7 +16,7 @@
 dpkg --print-architecture
 ```
 
-安装系统基础包、Docker、Compose、Python 虚拟环境和 Proxmox Guest Agent：
+安装系统基础包、Docker、Compose 和 Proxmox Guest Agent：
 
 ```bash
 sudo apt update
@@ -26,7 +26,6 @@ sudo apt install -y --no-install-recommends \
   openssh-server \
   ca-certificates \
   curl \
-  gnupg \
   openssl \
   unzip \
   zip \
@@ -34,12 +33,7 @@ sudo apt install -y --no-install-recommends \
   jq \
   netcat-openbsd \
   qemu-guest-agent \
-  systemd-timesyncd \
-  python3 \
-  python3-venv \
-  python3-pip \
-  python3-dev \
-  build-essential
+  systemd-timesyncd
 
 sudo systemctl enable --now docker
 sudo systemctl enable --now ssh
@@ -49,32 +43,9 @@ sudo systemctl enable --now systemd-timesyncd
 
 不要安装原生 `mysql-server`、MariaDB、Guacamole 或 guacd；MySQL 8.4 通过 Compose 容器运行，Guacamole 使用 P0 的独立 Compose 项目。
 
-### 2.1 安装 Node.js 22（需要构建前端）
+### 2.1 宿主机不安装 Python/Node
 
-项目要求 Node.js `>=20.19.0`。如果公司已有批准的 Node.js 22 离线包，优先使用离线包；外网窗口可按以下方式配置 NodeSource 的签名仓库：
-
-```bash
-sudo install -d -m 0755 /usr/share/keyrings
-curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
-  | sudo gpg --dearmor --yes -o /usr/share/keyrings/nodesource.gpg
-sudo chmod 0644 /usr/share/keyrings/nodesource.gpg
-
-sudo tee /etc/apt/sources.list.d/nodesource.sources >/dev/null <<'EOF'
-Types: deb
-URIs: https://deb.nodesource.com/node_22.x
-Suites: nodistro
-Components: main
-Architectures: amd64
-Signed-By: /usr/share/keyrings/nodesource.gpg
-EOF
-
-sudo apt update
-sudo apt install -y nodejs
-node --version
-npm --version
-```
-
-若无法访问外网，不要执行上述下载命令；改用已审批的 `.deb` 或 Node.js 二进制离线物料，并记录版本及 SHA-256。
+Python、Node.js、npm 以及前端/后端构建工具属于应用构建环境，不加入 Ubuntu 宿主机基线。后端验收由 `backend-validator` 容器执行；正式前端和后端镜像在后续任务中构建后离线交付。
 
 ### 2.2 预拉取 MySQL 8.4 镜像
 
@@ -82,15 +53,17 @@ npm --version
 
 ```bash
 sudo docker pull mysql:8.4
+sudo docker pull python:3.12-slim
 sudo docker image inspect mysql:8.4 --format '{{.RepoTags}} {{.Id}}'
-sudo docker save --output /var/tmp/mysql-8.4.tar mysql:8.4
-sha256sum /var/tmp/mysql-8.4.tar
+sudo docker image inspect python:3.12-slim --format '{{.RepoTags}} {{.Id}}'
+sudo docker save --output /var/tmp/phase1-runtime-images.tar mysql:8.4 python:3.12-slim
+sha256sum /var/tmp/phase1-runtime-images.tar
 ```
 
 离线恢复时：
 
 ```bash
-sudo docker load --input /var/tmp/mysql-8.4.tar
+sudo docker load --input /var/tmp/phase1-runtime-images.tar
 sudo docker image inspect mysql:8.4 --format '{{.RepoTags}} {{.Id}}'
 ```
 
@@ -104,13 +77,10 @@ sudo docker image inspect mysql:8.4 --format '{{.RepoTags}} {{.Id}}'
 cat /etc/os-release
 docker --version
 docker compose version
-python3 --version
-node --version
-npm --version
 sha256sum --version
 ```
 
-必须具备 Ubuntu 24.04、Docker Engine/Compose、Python 3.10+、Node.js 20.19+、npm 和 `sha256sum`。若缺少依赖，先按公司批准的 Ubuntu 基线或离线物料安装，不在本手册中临时切换未知软件源。
+必须具备 Ubuntu 24.04、Docker Engine/Compose、`unzip` 和 `sha256sum`。若缺少依赖，先按公司批准的 Ubuntu 基线或离线物料安装，不在本手册中临时切换未知软件源。
 
 ## 4. 解包与完整性校验
 
@@ -148,19 +118,9 @@ MYSQL_ROOT_PASSWORD=<根密码>
 
 不得保留 `local-development-only` 或 `local-root-development-only`。不要把 `.env` 复制回个人电脑或提交 Git。
 
-## 6. 准备应用依赖
+## 6. 应用验证方式
 
-在 Ubuntu 当前具备公司批准外网或已准备离线依赖物料时执行：
-
-```bash
-cd /opt/remote-ops-platform/phase1
-python3 -m venv backend/.venv
-backend/.venv/bin/python -m pip install --upgrade pip
-backend/.venv/bin/python -m pip install -e 'backend[dev]'
-npm --prefix frontend ci
-```
-
-如果网络权限不足，必须使用已审批的 Python wheelhouse、npm 缓存或离线依赖包替代上面的下载步骤，并在执行记录中写明物料版本和校验值。依赖未准备完成时不得继续报告 DEV-001-DB 通过。
+Ubuntu 宿主机不创建 Python 虚拟环境，也不执行 `npm ci`。`ubuntu-validate.sh` 会使用 Compose 的 `backend-validator` 服务构建一次性 Python 验证镜像，并在容器内执行 Alembic 和后端测试。构建依赖由 `python:3.12-slim` 镜像提供；网络收紧时必须提前保存并校验该镜像。
 
 ## 7. 运行自动化验收
 
@@ -170,7 +130,7 @@ npm --prefix frontend ci
 bash deploy/dev/scripts/ubuntu-preflight.sh
 ```
 
-完成 Python/npm 依赖准备后，执行 MySQL 8.4 运行时验收：
+执行 MySQL 8.4 运行时验收：
 
 ```bash
 bash deploy/dev/scripts/ubuntu-validate.sh
@@ -180,17 +140,9 @@ bash deploy/dev/scripts/ubuntu-validate.sh
 
 脚本输出必须保存为脱敏执行记录，并包含最终 `RESULT: PASS` 或具体失败项。不要手工修改结果为 PASS。
 
-## 8. 可选启动开发服务
+## 8. 运行服务边界
 
-验收通过后，如需在 Ubuntu VM 上启动 Phase 1 开发服务：
-
-```bash
-cd /opt/remote-ops-platform/phase1
-docker compose --env-file .env -f deploy/dev/docker-compose.yml up -d mysql
-backend/.venv/bin/uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
-```
-
-前端生产构建产物位于 `frontend/dist`。V1 正式门户的反向代理、TLS、身份认证和开机自启不属于 DEV-001，须由后续任务单明确规定后实施。
+DEV-001 只提供 MySQL 8.4 开发容器和一次性后端验证容器，不在 Ubuntu 宿主机直接启动 Python API 或执行 npm 构建。V1 正式前端/后端镜像、反向代理、TLS、身份认证和开机自启须由后续任务单明确规定后实施。
 
 ## 9. 停止与回滚
 

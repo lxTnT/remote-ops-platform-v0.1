@@ -44,7 +44,7 @@
 | 范围 | 文件/模块 | 用途 |
 |---|---|---|
 | 根目录 | `.env.example`、`.gitignore`、`README.md` | 无真实密钥的配置模板、生成物忽略和开发入口 |
-| 后端构建 | `backend/pyproject.toml`、`backend/README.md` | 依赖、质量工具与从 `app.__version__` 读取的动态版本 |
+| 后端构建 | `backend/pyproject.toml`、`backend/Dockerfile`、`backend/README.md` | 依赖、质量工具、容器化验证镜像与从 `app.__version__` 读取的动态版本 |
 | 后端入口 | `backend/app/__init__.py`、`backend/app/main.py` | 唯一版本源、FastAPI 工厂和 CORS |
 | API | `backend/app/api/__init__.py`、`errors.py`、`health.py` | 统一错误响应和 `/health` |
 | 配置/日志 | `backend/app/core/__init__.py`、`config.py`、`logging.py` | 必填 `APP_DATABASE_URL` 密文配置和结构化日志 |
@@ -53,7 +53,7 @@
 | 后端测试 | `backend/tests/conftest.py`、`test_database_config.py`、`test_errors.py`、`test_health.py` | 显式测试 DSN、8.4 静态约束、错误响应、健康和单一版本源 |
 | 前端构建 | `frontend/package.json`、`package-lock.json`、`tsconfig*.json`、`vite.config.ts`、`vitest.config.ts`、`eslint.config.js`、`.prettierrc.json`、`.prettierignore` | Vue 3、TypeScript、Vite、Vitest、ESLint 和 Prettier 基线 |
 | 前端应用 | `frontend/index.html`、`src/main.ts`、`src/App.vue`、`src/App.test.ts`、`src/api/health.ts`、`src/env.d.ts`、`src/styles.css`、`frontend/README.md` | 最小首页、API 健康展示和测试 |
-| 本地数据库 | `deploy/dev/docker-compose.yml`、`deploy/dev/README.md` | 默认 MySQL 8.4 LTS 隔离开发服务 |
+| 本地数据库 | `deploy/dev/docker-compose.yml`、`deploy/dev/README.md` | 默认 MySQL 8.4 LTS 隔离开发服务及一次性后端验证服务 |
 | 开发文档 | `docs/development/README.md`、`deploy/dev/UBUNTU-24.04-RUNBOOK.md`、`deploy/dev/scripts/`、`DEV-001-verification.md`、`DEV-001-r3-validation-output.txt` | PowerShell 本地验证手册、Ubuntu 24.04 执行手册、运行时验收脚本、事实报告和 r3 完整命令输出 |
 | 权威基线 | `a974681` 原样 cherry-pick 为 `dd07621` | 包含 `AGENTS.md`、ADR-0025、DEV-001 任务书及相关 V0.2/架构/知识库/项目状态文档；修正提交未另行改写 `docs/project` |
 

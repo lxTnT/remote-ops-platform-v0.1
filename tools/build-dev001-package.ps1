@@ -20,6 +20,7 @@ $paths = @(
     }
 )
 $paths += @(
+    'backend/Dockerfile',
     'deploy/dev/UBUNTU-24.04-RUNBOOK.md',
     'deploy/dev/scripts/ubuntu-preflight.sh',
     'deploy/dev/scripts/ubuntu-validate.sh'

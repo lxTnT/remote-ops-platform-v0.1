@@ -32,11 +32,11 @@ grep -q '^8\.4' /tmp/remote-ops-mysql-version.txt || fail 'MySQL is not 8.4'
 grep -q 'InnoDB' /tmp/remote-ops-mysql-version.txt || fail 'default storage engine is not InnoDB'
 grep -q 'utf8mb4' /tmp/remote-ops-mysql-version.txt || fail 'server character set is not utf8mb4'
 
-[[ -x backend/.venv/bin/alembic ]] || fail 'backend/.venv/bin/alembic is missing; install backend dependencies first'
-backend/.venv/bin/alembic -c backend/alembic.ini upgrade head
-backend/.venv/bin/alembic -c backend/alembic.ini downgrade base
-backend/.venv/bin/alembic -c backend/alembic.ini upgrade head
-backend/.venv/bin/alembic -c backend/alembic.ini current
+docker compose --profile validation --env-file .env -f deploy/dev/docker-compose.yml build backend-validator
+docker compose --profile validation --env-file .env -f deploy/dev/docker-compose.yml run --rm backend-validator alembic -c alembic.ini upgrade head
+docker compose --profile validation --env-file .env -f deploy/dev/docker-compose.yml run --rm backend-validator alembic -c alembic.ini downgrade base
+docker compose --profile validation --env-file .env -f deploy/dev/docker-compose.yml run --rm backend-validator alembic -c alembic.ini upgrade head
+docker compose --profile validation --env-file .env -f deploy/dev/docker-compose.yml run --rm backend-validator alembic -c alembic.ini current
 
 backup_file="/tmp/remote-ops-dev-$(date -u +%Y%m%dT%H%M%SZ).sql"
 docker compose --env-file .env -f deploy/dev/docker-compose.yml exec -T mysql sh -c \
@@ -46,7 +46,7 @@ docker compose --env-file .env -f deploy/dev/docker-compose.yml exec -T mysql sh
   'mysqladmin -uroot -p"$MYSQL_ROOT_PASSWORD" --force drop "$MYSQL_DATABASE" && mysqladmin -uroot -p"$MYSQL_ROOT_PASSWORD" --default-character-set=utf8mb4 create "$MYSQL_DATABASE"'
 docker compose --env-file .env -f deploy/dev/docker-compose.yml exec -T mysql sh -c \
   'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" "$MYSQL_DATABASE"' < "$backup_file"
-backend/.venv/bin/alembic -c backend/alembic.ini current
-backend/.venv/bin/python -m pytest backend
+docker compose --profile validation --env-file .env -f deploy/dev/docker-compose.yml run --rm backend-validator alembic -c alembic.ini current
+docker compose --profile validation --env-file .env -f deploy/dev/docker-compose.yml run --rm backend-validator pytest
 rm -f -- "$backup_file" /tmp/remote-ops-mysql-version.txt
 printf 'RESULT: PASS\n'
