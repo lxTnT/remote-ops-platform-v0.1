@@ -21,6 +21,8 @@ $paths = @(
 )
 $paths += @(
     'backend/Dockerfile',
+    'deploy/dev/OFFLINE-IMAGES.md',
+    'deploy/dev/build-offline-images.ps1',
     'deploy/dev/UBUNTU-24.04-RUNBOOK.md',
     'deploy/dev/scripts/ubuntu-preflight.sh',
     'deploy/dev/scripts/ubuntu-validate.sh'

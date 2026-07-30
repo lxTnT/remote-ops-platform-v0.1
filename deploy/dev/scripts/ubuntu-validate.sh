@@ -32,7 +32,6 @@ grep -q '^8\.4' /tmp/remote-ops-mysql-version.txt || fail 'MySQL is not 8.4'
 grep -q 'InnoDB' /tmp/remote-ops-mysql-version.txt || fail 'default storage engine is not InnoDB'
 grep -q 'utf8mb4' /tmp/remote-ops-mysql-version.txt || fail 'server character set is not utf8mb4'
 
-docker compose --profile validation --env-file .env -f deploy/dev/docker-compose.yml build backend-validator
 docker compose --profile validation --env-file .env -f deploy/dev/docker-compose.yml run --rm backend-validator alembic -c alembic.ini upgrade head
 docker compose --profile validation --env-file .env -f deploy/dev/docker-compose.yml run --rm backend-validator alembic -c alembic.ini downgrade base
 docker compose --profile validation --env-file .env -f deploy/dev/docker-compose.yml run --rm backend-validator alembic -c alembic.ini upgrade head

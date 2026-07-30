@@ -28,9 +28,7 @@ services:
       - mysql84-data:/var/lib/mysql
 
   backend-validator:
-    build:
-      context: ../..
-      dockerfile: backend/Dockerfile
+    image: ${BACKEND_VALIDATOR_IMAGE:?set BACKEND_VALIDATOR_IMAGE in .env}
     profiles: ["validation"]
     env_file:
       - ../../.env

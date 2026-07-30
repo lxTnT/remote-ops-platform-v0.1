@@ -6,7 +6,7 @@
 
 个人电脑只生成并审查版本化 ZIP、Manifest 和 SHA-256；公司工作机先校验 ZIP，再传输到 Ubuntu VM。真实 `.env`、数据库密码、Token、医院地址和运行证据只在公司环境创建。
 
-本包是 Phase 1 基础工程和 MySQL 8.4 验收包，不包含 Docker 镜像、真实凭据或医院配置。网络权限不足时，MySQL 8.4 和 `python:3.12-slim` 镜像必须提前准备为公司批准的离线物料；不得把未下载成功报告为部署成功。
+本包是 Phase 1 基础工程和 MySQL 8.4 验收包，不包含 Docker 镜像、真实凭据或医院配置。公司 Ubuntu 不执行镜像下载；`mysql:8.4` 和 `remote-ops/backend-validator:0.1.0-r4` 必须由独立 Docker 构建环境制作离线镜像包后传入。
 
 ## 2. 安装 Ubuntu 基础组件
 
@@ -47,27 +47,22 @@ sudo systemctl enable --now systemd-timesyncd
 
 Python、Node.js、npm 以及前端/后端构建工具属于应用构建环境，不加入 Ubuntu 宿主机基线。后端验收由 `backend-validator` 容器执行；正式前端和后端镜像在后续任务中构建后离线交付。
 
-### 2.2 预拉取 MySQL 8.4 镜像
+### 2.2 导入 Phase 1 离线镜像包
 
-当前网络可用时提前拉取并记录镜像信息；后续网络收紧时可通过受控镜像包恢复：
-
-```bash
-sudo docker pull mysql:8.4
-sudo docker pull python:3.12-slim
-sudo docker image inspect mysql:8.4 --format '{{.RepoTags}} {{.Id}}'
-sudo docker image inspect python:3.12-slim --format '{{.RepoTags}} {{.Id}}'
-sudo docker save --output /var/tmp/phase1-runtime-images.tar mysql:8.4 python:3.12-slim
-sha256sum /var/tmp/phase1-runtime-images.tar
-```
-
-离线恢复时：
+不要在 Ubuntu 执行 `docker pull`。先由 `DEV-001-IMG` 在有 Docker 和外网的独立构建环境制作镜像包，再通过公司工作机传输到 Ubuntu。导入命令以实际镜像包中的 `IMAGE-BUNDLE-MANIFEST.md` 和 `IMAGE-BUNDLE-SHA256SUMS.txt` 为准，基本流程如下：
 
 ```bash
-sudo docker load --input /var/tmp/phase1-runtime-images.tar
+cd /srv/transfer/phase1-images
+sha256sum -c IMAGE-BUNDLE-SHA256SUMS.txt
+unzip -q remote-ops-platform-phase1-images-v<版本>-linux-amd64.zip -d /tmp/phase1-images
+cd /tmp/phase1-images
+sudo docker load --input /tmp/phase1-images/mysql-8.4.tar
+sudo docker load --input /tmp/phase1-images/backend-validator-0.1.0-r4.tar
 sudo docker image inspect mysql:8.4 --format '{{.RepoTags}} {{.Id}}'
+sudo docker image inspect remote-ops/backend-validator:0.1.0-r4 --format '{{.RepoTags}} {{.Id}}'
 ```
 
-不要把镜像 TAR 或真实运行数据提交 Git；交付时单独使用版本、Manifest 和 SHA-256 管理。
+SHA 校验失败、镜像标签或平台不符合 Manifest 时立即停止。镜像 TAR 不提交 Git，也不与代码 ZIP 混合交付。
 
 ## 3. Ubuntu 前置条件
 
@@ -114,13 +109,14 @@ MYSQL_DATABASE=remote_ops
 MYSQL_USER=remote_ops
 MYSQL_PASSWORD=<业务库密码>
 MYSQL_ROOT_PASSWORD=<根密码>
+BACKEND_VALIDATOR_IMAGE=remote-ops/backend-validator:0.1.0-r4
 ```
 
 不得保留 `local-development-only` 或 `local-root-development-only`。不要把 `.env` 复制回个人电脑或提交 Git。
 
 ## 6. 应用验证方式
 
-Ubuntu 宿主机不创建 Python 虚拟环境，也不执行 `npm ci`。`ubuntu-validate.sh` 会使用 Compose 的 `backend-validator` 服务构建一次性 Python 验证镜像，并在容器内执行 Alembic 和后端测试。构建依赖由 `python:3.12-slim` 镜像提供；网络收紧时必须提前保存并校验该镜像。
+Ubuntu 宿主机不创建 Python 虚拟环境，也不执行 `npm ci`。`ubuntu-validate.sh` 会使用已导入的 `backend-validator` 镜像，在容器内执行 Alembic 和后端测试。
 
 ## 7. 运行自动化验收
 

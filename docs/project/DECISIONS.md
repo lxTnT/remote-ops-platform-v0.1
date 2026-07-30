@@ -31,6 +31,7 @@
 | D-023 | ACCEPTED | PVE作为Ubuntu与Windows VM的内部NTP入口 | PVE必须先同步到公司批准的可信上游；Ubuntu使用timesyncd、Windows使用W32Time持续同步；Guest Agent不替代NTP |
 | D-024 | ACCEPTED | Phase 0以`PASS WITH FOLLOW-UP`退出并进入Phase 1基础开发 | 代表性医院链路及核心技术POC已通过；热点医院、换IP复验、医院链路分段稳定性和全量Windows授权转为强制FOLLOW-UP，不阻断P1本地基础开发，但阻断正式医院联调和生产化 |
 | D-025 | ACCEPTED | Phase 1交付包必须以公司Ubuntu 24.04 VM为实际执行目标 | Windows PowerShell仅用于个人电脑本地开发验证；交付包必须包含Ubuntu前置检查、MySQL 8.4运行时验收、备份恢复、回滚和脱敏结果回传说明；r3缺失该部分，已由r4补齐 |
+| D-026 | ACCEPTED | 公司Ubuntu不下载容器镜像，所有镜像通过独立构建环境离线交付 | 镜像包必须固定`linux/amd64`平台、版本/摘要、逐镜像SHA-256和整包校验；Ubuntu只执行校验、`docker load`和本地启动 |
 
 ## 待决策事项
 
