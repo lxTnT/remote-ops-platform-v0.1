@@ -57,7 +57,7 @@ docs/development/
 - Alembic能够在空数据库上执行升级；迁移具备可回滚基线。
 - MySQL连接明确使用`utf8mb4`，表默认使用InnoDB。
 - 本地开发配置不含真实Secret，仓库忽略规则覆盖运行配置和生成物。
-- README包含Windows PowerShell 5.1可执行的启动、测试和停止步骤。
+- README包含Windows PowerShell 5.1可执行的本地启动、测试和停止步骤；交付包另须包含可在公司Ubuntu 24.04 VM执行的校验、启动、迁移、备份恢复和停止手册。
 - 交付报告列出修改文件、验证结果、未解决问题、MySQL 8.4兼容验证结果及对决策/风险的影响。
 
 ## Git与交付要求

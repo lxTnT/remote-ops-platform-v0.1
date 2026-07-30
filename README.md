@@ -42,4 +42,4 @@
 
 ## 本地开发
 
-Phase 1 基础工程位于 `backend/`、`frontend/` 和 `deploy/dev/`。完整的 Windows PowerShell 5.1 安装、启动、测试、迁移与停止步骤见 [docs/development/README.md](docs/development/README.md)。
+Phase 1 基础工程位于 `backend/`、`frontend/` 和 `deploy/dev/`。个人电脑本地验证步骤见 [docs/development/README.md](docs/development/README.md)；公司 Ubuntu 24.04 VM 的交付、MySQL 8.4 运行时验收和回滚步骤见 [deploy/dev/UBUNTU-24.04-RUNBOOK.md](deploy/dev/UBUNTU-24.04-RUNBOOK.md)。

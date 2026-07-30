@@ -1,5 +1,7 @@
 # DEV-001 验证记录
 
+> 交付修正：r3 仅覆盖个人电脑 Windows PowerShell 本地验证。根据项目的公司执行环境约束，r4 增加 Ubuntu 24.04 执行手册和 MySQL 8.4 运行时验收脚本；r4 才是面向公司 Ubuntu VM 的交付包。
+
 验证日期：2026-07-30
 环境：用户个人电脑，Windows PowerShell 5.1
 第三轮复验起始 HEAD：`9ca79b0a4f48814df70d663a5ef05cd555309f9c`
@@ -52,7 +54,7 @@
 | 前端构建 | `frontend/package.json`、`package-lock.json`、`tsconfig*.json`、`vite.config.ts`、`vitest.config.ts`、`eslint.config.js`、`.prettierrc.json`、`.prettierignore` | Vue 3、TypeScript、Vite、Vitest、ESLint 和 Prettier 基线 |
 | 前端应用 | `frontend/index.html`、`src/main.ts`、`src/App.vue`、`src/App.test.ts`、`src/api/health.ts`、`src/env.d.ts`、`src/styles.css`、`frontend/README.md` | 最小首页、API 健康展示和测试 |
 | 本地数据库 | `deploy/dev/docker-compose.yml`、`deploy/dev/README.md` | 默认 MySQL 8.4 LTS 隔离开发服务 |
-| 开发文档 | `docs/development/README.md`、`DEV-001-verification.md`、`DEV-001-r3-validation-output.txt` | PowerShell 5.1 启停/验证手册、事实报告和 r3 完整命令输出 |
+| 开发文档 | `docs/development/README.md`、`deploy/dev/UBUNTU-24.04-RUNBOOK.md`、`deploy/dev/scripts/`、`DEV-001-verification.md`、`DEV-001-r3-validation-output.txt` | PowerShell 本地验证手册、Ubuntu 24.04 执行手册、运行时验收脚本、事实报告和 r3 完整命令输出 |
 | 权威基线 | `a974681` 原样 cherry-pick 为 `dd07621` | 包含 `AGENTS.md`、ADR-0025、DEV-001 任务书及相关 V0.2/架构/知识库/项目状态文档；修正提交未另行改写 `docs/project` |
 
 ## 决策与风险影响
@@ -91,11 +93,12 @@
 
 最终修正提交后，从该 commit 重新生成以下本地交付物：
 
-- ZIP：`artifacts/DEV-001-Phase1-foundation-v0.1.0-r3.zip`
-- 逐文件 SHA-256：`artifacts/DEV-001-Phase1-foundation-v0.1.0-r3.manifest.sha256`
-- ZIP SHA-256：`artifacts/DEV-001-Phase1-foundation-v0.1.0-r3.zip.sha256`
-- 最终 HEAD：`artifacts/DEV-001-Phase1-foundation-v0.1.0-r3.head.txt`
-- 操作手册：ZIP 内 `docs/development/README.md`
+- ZIP：`artifacts/DEV-001-Phase1-foundation-v0.1.0-r4.zip`
+- 逐文件 SHA-256：`artifacts/DEV-001-Phase1-foundation-v0.1.0-r4.manifest.sha256`
+- ZIP SHA-256：`artifacts/DEV-001-Phase1-foundation-v0.1.0-r4.zip.sha256`
+- 最终 HEAD：`artifacts/DEV-001-Phase1-foundation-v0.1.0-r4.head.txt`
+- Ubuntu 执行手册：ZIP 内 `deploy/dev/UBUNTU-24.04-RUNBOOK.md`
+- Ubuntu 脚本：ZIP 内 `deploy/dev/scripts/ubuntu-preflight.sh`、`deploy/dev/scripts/ubuntu-validate.sh`
 
 `artifacts/` 已被 `.gitignore` 忽略，交付二进制文件和校验清单不提交 Git。
 
