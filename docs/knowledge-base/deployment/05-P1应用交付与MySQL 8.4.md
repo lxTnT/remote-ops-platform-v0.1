@@ -6,7 +6,7 @@
 
 ## 交付内容
 
-Phase 1基础工程包含Vue 3前端、FastAPI后端、SQLAlchemy 2、Alembic、PyMySQL和MySQL 8.4 Compose开发服务。个人电脑使用 Docker Desktop 构建脱敏的 `backend-validator` 镜像，并生成代码 ZIP、镜像 ZIP、Manifest、SHA-256和HEAD文件，公司工作机校验后传输到Ubuntu 24.04 VM。
+Phase 1基础工程包含Vue 3前端、FastAPI后端、SQLAlchemy 2、Alembic、PyMySQL和MySQL 8.4 Compose开发服务。个人电脑使用 Docker Desktop 构建脱敏的 `backend-validator` 镜像，最终对公司只生成一个总交付 ZIP；代码、离线镜像物料、部署说明、Manifest 和 SHA-256 均包含在总包内。代码 ZIP 和镜像 ZIP只能作为构建中间物料。
 
 ## Ubuntu执行顺序
 

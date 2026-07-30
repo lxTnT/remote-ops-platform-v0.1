@@ -5,6 +5,8 @@ Phase 0已按D-024退出，Phase 1基础开发已启动。
 
 个人电脑 Docker Desktop 构建环境已就绪并通过 WSL2、Linux containers 和 `linux/amd64` 验证；公司 Ubuntu 仍只接收离线镜像包并执行导入、启动和验收。
 
+公司侧交付规则已调整为每个阶段只接收一个总 ZIP；总包内附部署、校验、回滚和结果回传说明，详见 `docs/delivery/DELIVERY-TO-COMPANY.md` 与 Git 决策 D-028。
+
 ## 候选范围
 
 - 初始化Vue 3、FastAPI和MySQL 8.4 LTS项目骨架。
