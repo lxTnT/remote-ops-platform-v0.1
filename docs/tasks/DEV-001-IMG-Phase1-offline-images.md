@@ -2,7 +2,7 @@
 
 ## 状态与目标
 
-- 状态：进行中；当前个人电脑没有 Docker，真实镜像包尚未生成。
+- 状态：构建交付已完成；公司 Ubuntu 导入和运行验证待执行。
 - 目标：在公司批准的独立在线 Docker 构建环境生成可供 Ubuntu 24.04 `linux/amd64` 执行端离线导入的 Phase 1 镜像包。
 - 执行边界：公司 Ubuntu 只校验、`docker load` 和运行验证，不执行 `docker pull`、`docker build`、Python 或 Node.js 安装。
 
@@ -75,4 +75,4 @@ IMAGE-BUNDLE-SOURCE-COMMIT.txt
 4. Ubuntu 仅使用离线物料完成 `docker load`，不发生 pull/build 或宿主机 Python/Node 安装。
 5. `ubuntu-validate.sh` 在真实 MySQL 8.4 上完成迁移升级、回滚、再升级、备份恢复和后端测试并输出真实结果。
 
-当前个人电脑只能完成脚本语法与内容边界检查。真实 Docker 构建、镜像导出、Ubuntu 导入和 MySQL 8.4 验证均是未执行的验收门禁，不得伪造 PASS。
+个人 Docker 构建、镜像导出、Manifest/SHA 和平台/revision 校验已完成。Ubuntu 导入和真实 MySQL 8.4 空库迁移、回滚、备份恢复仍是未执行的验收门禁，不得伪造 PASS。

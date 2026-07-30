@@ -13,7 +13,7 @@
 |---|---|
 | Git | 可用 |
 | Windows PowerShell 5.1 | 可用 |
-| Docker Engine/CLI | 不可用 |
+| Docker Engine/CLI | 已恢复并验证 |
 | Bash / sh | 不可用 |
 | 后端 Python 虚拟环境 | 可用；实际为 Python 3.10.9，正式镜像仍以 `python:3.12-slim` 构建 |
 | 前端 Node 依赖 | 可用 |
@@ -33,17 +33,17 @@
 | 前端测试 | PASS | 1 个测试文件、2 个测试通过 |
 | 前端 lint/typecheck/format/build | PASS | 全部通过；Vite 构建成功 |
 | npm audit | PASS | 0 vulnerabilities |
+| Docker Desktop / Buildx / context | PASS | Docker 29.6.2、Buildx 0.35.0、`desktop-linux`、BuildKit 支持 `linux/amd64` |
+| 镜像构建与导出 | PASS | 已生成 MySQL 8.4 和 backend-validator r4 TAR、ZIP、Manifest、SHA-256 |
+| 镜像 SHA/平台/revision | PASS | 两个镜像均 `linux/amd64`；backend revision 与代码 ZIP HEAD 一致 |
 
 ## 尚未执行的验收门禁
 
-由于当前个人电脑没有 Docker，以下项目未执行，不能标记 PASS：
+以下公司执行端门禁仍未执行，不能标记 PASS：
 
-- 拉取并检查 `mysql:8.4` 的真实 `linux/amd64` 镜像。
-- 使用当前源码构建 `remote-ops/backend-validator:0.1.0-r4`。
-- 生成两个镜像 TAR、镜像 ZIP、Manifest 和 SHA-256 交付文件。
 - 在公司 Ubuntu 上校验、`docker load` 和执行 `ubuntu-validate.sh`。
 - 针对真实 MySQL 8.4 空库执行 Alembic 升级、回滚、再升级及 `mysqldump` 备份恢复。
 
-因此 DEV-001-IMG 和 DEV-001 的真实 MySQL 8.4 运行验收仍未完成。下一步须在满足任务书要求的独立联网 Docker 构建环境运行 `deploy/dev/build-offline-images.ps1`，再由公司 Ubuntu 执行端完成离线导入和运行验证。
+因此 DEV-001-IMG 的个人构建交付门禁已完成；DEV-001 的真实 MySQL 8.4 运行验收仍未完成。下一步由公司 Ubuntu 执行端完成离线导入和运行验证。
 
-优先可在本个人 Windows 电脑安装 Docker Desktop（WSL2、Linux containers）后完成构建；若设备策略或资源不允许，则使用独立在线 Docker 构建机。Docker Desktop 不进入 Ubuntu 交付清单。
+Docker Desktop 仅作为个人构建环境，不进入 Ubuntu 交付清单。
