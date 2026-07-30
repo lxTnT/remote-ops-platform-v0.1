@@ -54,15 +54,19 @@ Python、Node.js、npm 以及前端/后端构建工具属于应用构建环境�
 ```bash
 cd /srv/transfer/phase1-images
 sha256sum -c IMAGE-BUNDLE-SHA256SUMS.txt
+cat IMAGE-BUNDLE-SOURCE-COMMIT.txt
 unzip -q remote-ops-platform-phase1-images-v<版本>-linux-amd64.zip -d /tmp/phase1-images
 cd /tmp/phase1-images
+sha256sum -c IMAGE-BUNDLE-SHA256SUMS.txt
+cmp IMAGE-BUNDLE-SOURCE-COMMIT.txt /srv/transfer/phase1-images/IMAGE-BUNDLE-SOURCE-COMMIT.txt
 sudo docker load --input /tmp/phase1-images/mysql-8.4.tar
 sudo docker load --input /tmp/phase1-images/backend-validator-0.1.0-r4.tar
 sudo docker image inspect mysql:8.4 --format '{{.RepoTags}} {{.Id}}'
 sudo docker image inspect remote-ops/backend-validator:0.1.0-r4 --format '{{.RepoTags}} {{.Id}}'
+sudo docker image inspect remote-ops/backend-validator:0.1.0-r4 --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}'
 ```
 
-SHA 校验失败、镜像标签或平台不符合 Manifest 时立即停止。镜像 TAR 不提交 Git，也不与代码 ZIP 混合交付。
+SHA 校验失败、镜像标签或平台不符合 Manifest，或 revision 标签与代码包 `.head.txt` 不一致时立即停止。镜像 TAR 不提交 Git，也不与代码 ZIP 混合交付。
 
 ## 3. Ubuntu 前置条件
 
