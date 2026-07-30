@@ -2,7 +2,7 @@
 
 ## 状态与目标
 
-- 状态：进行中；个人 Docker 构建和镜像包已完成，公司 Ubuntu 导入与真实 MySQL 8.4 验收待执行。
+- 状态：DONE（个人交付包构建完成）；公司 Ubuntu 导入与真实 MySQL 8.4 验收仍由 DEV-001-DB 负责。
 - 目标：将 DEV-001 代码、离线镜像 TAR、部署说明、Manifest、SHA-256 和源码绑定组装为公司侧唯一总 ZIP。
 - 依据：D-028（公司侧每阶段只接收一个总交付 ZIP）及 `docs/delivery/DELIVERY-TO-COMPANY.md`。
 
@@ -49,5 +49,5 @@ DEV-001-Phase1-consolidated-v0.1.0-r4.zip
 ## 当前门禁
 
 - 个人 Docker 构建、镜像导出、平台/revision/SHA 校验：已完成。
-- 单一总 ZIP 构建和校验：待本任务完成。
+- 单一总 ZIP 构建和校验：已完成；最终 handoff 目录仅保留一个总 ZIP及必要的非压缩校验/报告文件。
 - 公司 Ubuntu 离线导入、Compose 启动、真实 MySQL 8.4 空库迁移/回滚/备份恢复：未执行，必须保持“待验证”。
