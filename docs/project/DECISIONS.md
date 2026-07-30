@@ -21,7 +21,7 @@
 | D-013 | PROVISIONAL | 同时验证固定VM和共享池 | 共享条件不能只按VPN品牌判断，必须经过兼容与清理验证 |
 | D-014 | ACCEPTED | V1不做VPN自动登录、MFA自动化和SSH代理 | 控制复杂度并保留医院原安全链路 |
 | D-015 | ACCEPTED | V1增加工作电脑与Windows VM之间的受控文件上传、下载 | 使用Guacamole RDP虚拟磁盘；上传/下载独立授权、租约级隔离、审计和自动清理；不负责绕过堡垒机向医院资产传输 |
-| D-016 | ACCEPTED | Phase 0复用现有1台Ubuntu 20.04 VM和10台Windows 10 VM | 不重建基础设施；Ubuntu作为Guacamole/POC管理节点，Windows VM用于VPN兼容与远程桌面验证 |
+| D-016 | ACCEPTED | Phase 0复用现有1台Ubuntu 24.04 VM和10台Windows 10 VM | 不重建基础设施；Ubuntu作为Guacamole/POC管理节点，Windows VM用于VPN兼容与远程桌面验证 |
 | D-017 | ACCEPTED | 采用“个人电脑开发、公司工作机执行、Proxmox承载”的环境分离模式 | 当前Codex位于个人电脑，只生成代码和执行包；公司工作机负责部署、采集脱敏结果和回传；个人电脑不直连公司及医院环境 |
 | D-018 | ACCEPTED | 个人电脑与公司工作机之间采用受控文件传输 | 个人电脑生成版本化ZIP、文件清单和SHA-256校验值；公司工作机校验后解压执行；真实配置和Secret只在公司环境创建 |
 
@@ -29,7 +29,7 @@
 
 - Windows 工作空间的具体版本和授权方式。
 - 物理机最终配置、存储冗余和备份方式。
-- Ubuntu 20.04是否仅用于POC，正式环境是否升级至公司支持的长期维护版本。
+- Ubuntu 24.04宿主机的公司补丁、备份和基线加固策略。
 - 共享 VM 的清理/还原策略，或是否全面退回固定 VM。
 - VPN/堡垒机共享凭据的密钥管理方案。
 - MySQL UUID 使用 `BINARY(16)` 还是固定长度字符串。

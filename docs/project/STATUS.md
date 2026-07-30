@@ -15,10 +15,11 @@
 - 已初始化 Git `main` 分支、项目级 Codex 协作约束和首次基线提交。
 - 已生成基础设施与网络 POC 任务书及信息收集模板。
 - 公司机房物理机已安装Proxmox。
-- Proxmox上已创建1台Ubuntu 20.04 VM和10台Windows 10 VM。
+- Proxmox上已创建1台Ubuntu 24.04 VM和10台Windows 10 VM。
 - 基础网络可用。
 - 已确认环境分工：个人电脑本地开发，公司工作机受控执行，Proxmox承载POC环境。
 - 已确认个人电脑到公司工作机采用受控文件传输，交付物使用版本化ZIP和SHA-256校验。
+- 已确认Ubuntu 24.04宿主机最小组件清单；Guacamole、guacd和MySQL均采用离线容器镜像。
 
 ## 正在进行
 
