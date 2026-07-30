@@ -8,12 +8,20 @@
 ## 1. 安装原则
 
 - 当前只建设Guacamole Phase 0 POC，不安装完整业务平台。
-- 宿主机只安装容器运行时、SSH、校验和基础诊断工具。
+- Ubuntu管理VM只安装容器运行时、SSH、校验和基础诊断工具。
 - Guacamole、guacd和MySQL均在容器内运行。
 - 个人电脑生成离线镜像包；公司Ubuntu校验后执行`docker load`。
 - Guacamole Web端口只绑定Ubuntu回环地址，通过公司工作机SSH隧道访问；不直接开放8080到公司网络或公网。
 
 Ubuntu 24.04是当前Docker支持的Ubuntu LTS版本。当前POC选择Ubuntu仓库提供的`docker.io`和`docker-compose-v2`，避免额外配置Docker软件源。不要同时混装Docker官方仓库的`docker-ce`系列软件包。
+
+环境术语：
+
+```text
+Proxmox物理机：虚拟化宿主机
+├── Ubuntu 24.04 VM：管理/应用VM，安装Docker和Guacamole容器
+└── Windows 10 VM：远程工作空间VM
+```
 
 ## 2. 安装前检查
 
@@ -42,7 +50,7 @@ dpkg -l | grep -E 'docker|containerd|podman|runc' || true
 
 新系统预期没有相关软件。如果已有组件，先停止安装并确认来源，不直接卸载。
 
-## 3. 宿主机必须安装
+## 3. Ubuntu管理VM必须安装
 
 | 软件包 | 用途 |
 |---|---|
@@ -110,11 +118,11 @@ timedatectl show -p NTPSynchronized
 | `guacamole/guacd:1.6.0` | RDP/VNC/SSH协议代理，本POC主要验证RDP |
 | `mysql:8.0` | Guacamole账户、连接和配置数据库 |
 
-Apache Guacamole官方容器化部署本身就是Guacamole Web、guacd和数据库三个独立容器。guacd和MySQL不得映射到宿主机端口。
+Apache Guacamole官方容器化部署本身就是Guacamole Web、guacd和数据库三个独立容器。guacd和MySQL不得映射到Ubuntu管理VM的对外监听端口。
 
 ## 6. 暂不安装
 
-Ubuntu宿主机不需要安装：
+Ubuntu管理VM不需要安装：
 
 - Java/JDK
 - Tomcat
@@ -139,4 +147,3 @@ Ubuntu宿主机不需要安装：
 7. 执行预检、部署和验证脚本。
 
 具体命令以Phase 0交付包中的`COMPANY-RUNBOOK.md`和`OFFLINE-IMAGES.md`为准。
-
