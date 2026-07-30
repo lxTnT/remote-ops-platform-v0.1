@@ -39,3 +39,7 @@
 - SSH代理
 - 替代医院堡垒机
 - 自动MFA处理
+
+## 本地开发
+
+Phase 1 基础工程位于 `backend/`、`frontend/` 和 `deploy/dev/`。完整的 Windows PowerShell 5.1 安装、启动、测试、迁移与停止步骤见 [docs/development/README.md](docs/development/README.md)。
