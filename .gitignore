@@ -33,6 +33,7 @@ coverage/
 htmlcov/
 data/
 backups/
+artifacts/
 
 # Local tooling and generated reports
 *.tsbuildinfo
