@@ -28,7 +28,7 @@
 | INFRA-004 | P1 | 确认正式监控、日志和备份方案 | 项目经理/IT | TODO | 优先复用公司现有平台 |
 | TIME-001 | P0 | 按ADR-0023同步PVE/Ubuntu/Windows并完成验收 | P0执行会话/IT | DONE | EV-TIME-001/EV-STAB-001；持续源、24小时/重启/恢复和完整预检均PASS |
 | ADR-001 | P1 | 确认全部Windows工作空间Edition、Build、生命周期和授权 | 用户/IT | FOLLOW_UP | 代表性POC范围已检查；正式模板和医院联调前完成全量盘点 |
-| ADR-004 | P1 | 验证并确认MySQL 8.4 LTS | 后端/Phase 0任务 | TODO | 替代当前8.0正式基线前需验证 |
+| ADR-004 | P1 | 验证并确认MySQL 8.4 LTS | 项目经理/DEV-001 | DONE | D-020/ADR-0025已确定正式基线；DEV-001继续完成驱动、迁移和备份恢复验证 |
 | ADR-002 | P1 | 确认MySQL UUID存储形式 | 后端开发任务 | TODO | Phase 1 前完成 |
 | ADR-003 | P1 | 确认凭据加密/密钥管理方案 | 用户/安全/后端 | TODO | 上线前必须完成 |
 

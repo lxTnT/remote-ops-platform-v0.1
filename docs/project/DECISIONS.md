@@ -13,7 +13,7 @@
 | D-005 | ACCEPTED | 虚拟化优先使用Proxmox VE | 从零建设、成本和API能力匹配MVP |
 | D-006 | ACCEPTED | 工作空间使用Windows VM | 医院VPN客户端主要支持Windows |
 | D-007 | ACCEPTED | 使用Apache Guacamole提供浏览器RDP | 工程师无需在个人电脑安装远程客户端 |
-| D-008 | ACCEPTED | 应用栈使用Vue 3 + FastAPI + MySQL 8.0 | 适合内部工具和Codex协作，MySQL更符合维护经验 |
+| D-008 | SUPERSEDED | 应用栈使用Vue 3 + FastAPI + MySQL 8.0 | Vue 3与FastAPI继续有效；MySQL 8.0部分由D-020/ADR-0025替代 |
 | D-009 | ACCEPTED | 用户使用飞书身份登录 | 复用现有企业身份，不新建独立账号体系 |
 | D-010 | ACCEPTED | 医院主数据从飞书多维表格单向同步 | 飞书是主数据源，医院业务唯一标识用于关联 |
 | D-011 | ACCEPTED | V1使用管理员/普通用户两级角色 | 当前所有运维均可访问已接入医院，不做医院级授权 |
@@ -25,7 +25,7 @@
 | D-017 | ACCEPTED | 采用“个人电脑开发、公司工作机执行、Proxmox承载”的环境分离模式 | 当前Codex位于个人电脑，只生成代码和执行包；公司工作机负责部署、采集脱敏结果和回传；个人电脑不直连公司及医院环境 |
 | D-018 | ACCEPTED | 个人电脑与公司工作机之间采用受控文件传输 | 个人电脑生成版本化ZIP、文件清单和SHA-256校验值；公司工作机校验后解压执行；真实配置和Secret只在公司环境创建 |
 | D-019 | ACCEPTED | 平台业务组件统一容器化，当前外网窗口只预装稳定基础能力 | Proxmox宿主机不装业务组件；Ubuntu安装Docker、SSH、QEMU Agent及基础工具后制作基线快照；自研服务按版本离线交付 |
-| D-020 | PROVISIONAL | V1正式数据库优先评估MySQL 8.4 LTS | 当前Guacamole POC包仍为MySQL 8.0；开发前验证Guacamole、驱动和备份恢复后再转为ACCEPTED |
+| D-020 | ACCEPTED | V1业务数据库采用MySQL 8.4 LTS | 新建业务库直接使用8.4；Guacamole POC的独立MySQL 8.0暂不升级，正式生产化前单独验证，详见ADR-0025 |
 | D-021 | SUPERSEDED | Phase 0隔离POC临时豁免统一可信时间源要求 | 时间同步已按D-023完成并验收；历史豁免不再适用 |
 | D-022 | ACCEPTED | Git与飞书知识库采用双层知识管理 | Git是技术规格、任务、ADR、脚本和报告的权威来源；个人飞书知识库用于项目全景、阶段总结、执行过程、踩坑和复盘；按里程碑单向同步摘要，不自动反向覆盖Git |
 | D-023 | ACCEPTED | PVE作为Ubuntu与Windows VM的内部NTP入口 | PVE必须先同步到公司批准的可信上游；Ubuntu使用timesyncd、Windows使用W32Time持续同步；Guest Agent不替代NTP |
@@ -39,7 +39,6 @@
 - 共享 VM 的清理/还原策略，或是否全面退回固定 VM。
 - VPN/堡垒机共享凭据的密钥管理方案。
 - MySQL UUID 使用 `BINARY(16)` 还是固定长度字符串。
-- MySQL 8.4 LTS兼容验证及正式版本决策（D-020）。
 - Guacamole 会话事件同步采用轮询、扩展事件还是其他机制。
 
 新决策应追加 ID，不直接改写历史结论；被替代的决策标为 `SUPERSEDED` 并注明替代 ID。

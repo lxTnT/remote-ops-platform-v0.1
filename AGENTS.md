@@ -15,7 +15,7 @@ V0.1仅为历史归档。发生冲突时，以V0.2及更新的决策记录为准
 - 不绕过或替代医院堡垒机。
 - 不实现V1范围外的SSH/RDP资产代理。
 - 医院主数据仅从飞书多维表格同步，不在平台创建第二套医院主数据。
-- 数据库使用MySQL 8.0、InnoDB、utf8mb4和Alembic迁移。
+- V1业务数据库使用MySQL 8.4 LTS、InnoDB、utf8mb4和Alembic迁移；Guacamole Phase 0 POC的独立MySQL 8.0不代表正式基线。
 - 任何真实凭据、Token、密钥、医院敏感信息不得进入Git。
 
 ## 多会话协作

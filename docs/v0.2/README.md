@@ -22,7 +22,7 @@
 - 虚拟化优先采用 Proxmox VE，工作空间采用 Windows VM。
 - Apache Guacamole 提供浏览器内远程桌面。
 - V1通过 Guacamole 受控文件中转支持工程师工作电脑与 Windows VM 之间的上传、下载。
-- 应用建议采用 Vue 3、FastAPI、MySQL 8.0。
+- 应用采用Vue 3、FastAPI和MySQL 8.4 LTS；Guacamole Phase 0 POC的独立MySQL 8.0不代表正式基线。
 - 用户通过飞书登录；医院主数据由飞书多维表格单向同步。
 - V1 同时验证固定工作空间和共享工作空间池。
 - V1 不实现 VPN 自动登录、MFA 自动化、SSH 代理或堡垒机替代。
