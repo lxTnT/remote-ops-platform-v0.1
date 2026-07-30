@@ -16,7 +16,7 @@
 | POC-003 | P0 | 明确公司机房测试网段、出口和放行流程 | 用户/IT | IN_PROGRESS | 基础网络可用；具体医院VPN可达性仍需逐家验证 |
 | POC-004 | P0 | 安装Proxmox并完成基础网络配置 | 用户/IT | DONE | Proxmox已安装并可创建VM |
 | POC-005 | P0 | 创建Windows测试VM并确认授权/兼容版本 | 基础设施开发任务 | IN_PROGRESS | 10台Windows 10 VM已创建；授权和VPN兼容性待确认 |
-| POC-006A | P0 | 在个人电脑生成Guacamole POC执行包、配置模板和回滚手册 | Phase 0开发任务 | IN_PROGRESS | 不访问公司环境，不包含真实凭据 |
+| POC-006A | P0 | 在个人电脑生成Guacamole POC执行包、配置模板和回滚手册 | Phase 0开发任务 | IN_PROGRESS | 交付为版本化ZIP+清单+SHA-256，不包含真实凭据 |
 | POC-006B | P0 | 在公司工作机执行Guacamole部署并验证浏览器RDP | 用户/公司执行会话 | TODO | 依赖POC-006A；执行于公司环境 |
 | POC-007 | P0 | 验证代表性医院VPN和堡垒机链路 | 运维团队/公司执行会话 | TODO | 仅在公司环境执行；依赖POC-003/005/006B |
 | POC-008 | P0 | 进行8小时稳定性和断线重连测试 | 运维团队 | TODO | 依赖 POC-007 |
@@ -42,4 +42,3 @@
 - 物理机 CPU、内存、存储、网卡和 Proxmox 版本信息。
 - Ubuntu/Windows VM 的 CPU、内存、磁盘、IP规划及Windows授权情况。
 - 飞书医院主数据表的字段清单；无需立即提供真实密钥。
-- 公司批准的“个人电脑 → 公司工作机”代码/执行包交付渠道。
