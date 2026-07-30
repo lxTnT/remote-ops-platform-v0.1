@@ -1,6 +1,6 @@
 # 项目决策记录
 
-更新时间：2026-07-30
+更新时间：2026-07-31
 
 状态：`ACCEPTED` / `PROVISIONAL` / `SUPERSEDED`
 
@@ -32,6 +32,7 @@
 | D-024 | ACCEPTED | Phase 0以`PASS WITH FOLLOW-UP`退出并进入Phase 1基础开发 | 代表性医院链路及核心技术POC已通过；热点医院、换IP复验、医院链路分段稳定性和全量Windows授权转为强制FOLLOW-UP，不阻断P1本地基础开发，但阻断正式医院联调和生产化 |
 | D-025 | ACCEPTED | Phase 1交付包必须以公司Ubuntu 24.04 VM为实际执行目标 | Windows PowerShell仅用于个人电脑本地开发验证；交付包必须包含Ubuntu前置检查、MySQL 8.4运行时验收、备份恢复、回滚和脱敏结果回传说明；r3缺失该部分，已由r4补齐 |
 | D-026 | ACCEPTED | 公司Ubuntu不下载容器镜像，所有镜像通过独立构建环境离线交付 | 镜像包必须固定`linux/amd64`平台、版本/摘要、逐镜像SHA-256和整包校验；Ubuntu只执行校验、`docker load`和本地启动 |
+| D-027 | ACCEPTED | 个人电脑Docker Desktop作为Phase 1受控镜像构建与本地容器验证环境 | Docker Desktop 4.84.0、Docker Engine 29.6.2、Buildx 0.35.0、WSL2/Linux containers和`linux/amd64`能力已验证；仅使用脱敏代码和测试数据，不连接公司/医院网络；构建产物仍须通过版本化镜像ZIP、Manifest和SHA-256交付，公司Ubuntu只导入运行 |
 
 ## 待决策事项
 

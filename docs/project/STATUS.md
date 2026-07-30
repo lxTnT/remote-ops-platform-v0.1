@@ -1,6 +1,6 @@
 # 项目状态
 
-更新时间：2026-07-30  
+更新时间：2026-07-31
 总体状态：Phase 0 PASS WITH FOLLOW-UP（已退出）
 当前阶段：Phase 1 — 平台基础
 健康度：黄色（允许基础开发；正式医院联调仍有网络、稳定性和授权门禁）
@@ -19,6 +19,7 @@
 - 基础网络可用。
 - 已确认环境分工：个人电脑本地开发，公司工作机受控执行，Proxmox承载POC环境。
 - 已确认个人电脑到公司工作机采用受控文件传输，交付物使用版本化ZIP和SHA-256校验。
+- 个人电脑已安装并验证Docker Desktop 4.84.0、Docker Engine 29.6.2、Buildx 0.35.0、WSL2/Linux containers和`linux/amd64`构建能力；仅用于脱敏代码的镜像构建与本地验证。
 - 已确认Ubuntu 24.04管理VM最小组件清单；Guacamole、guacd和MySQL均采用离线容器镜像。
 - 已形成Phase 0至V1全量组件、离线准备和黄金镜像规划。
 - Ubuntu 24.04上的Guacamole、guacd和MySQL离线部署已通过。
@@ -35,7 +36,7 @@
 - DEV-001前后端基础工程已通过项目经理代码审查并合入`main`：Vue 3、FastAPI、MySQL 8.4配置、Alembic迁移及测试基线已建立。
 - 已发现并纠正r3交付包未覆盖Ubuntu 24.04执行端的问题；r4已加入Ubuntu执行手册、前置检查和MySQL 8.4运行时验收脚本。
 - DEV-001-IMG已登记：公司Ubuntu不下载镜像，需从独立Docker构建环境离线交付`linux/amd64`镜像包后再执行DEV-001-DB。
-- DEV-001-IMG的构建脚本和导入手册已准备；当前个人电脑没有Docker，实际镜像ZIP尚未生成，不得将其写成已交付。
+- DEV-001-IMG的构建脚本和导入手册已准备；个人电脑Docker构建环境已就绪，但实际镜像ZIP尚未生成，不得将其写成已交付。
 - 2026-07-31已完成公司Ubuntu Docker Hub网络检查：DNS可解析，但Registry HTTPS被重置、Auth HTTPS超时；在线拉取方案确认不可用，记录见`docs/development/DEV-001-IMG-network-check-20260731.md`。
 - DEV-001尚未最终验收；真实MySQL 8.4空库迁移、回滚及备份恢复验收单列为DEV-001-DB，完成后方可关闭DEV-001。
 - 准备10家试点医院兼容矩阵和正式上架网络复验资料。

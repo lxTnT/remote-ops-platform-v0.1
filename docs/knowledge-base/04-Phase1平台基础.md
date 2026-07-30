@@ -1,7 +1,9 @@
 > 状态：已启动
-> 最后同步：2026-07-30
+> 最后同步：2026-07-31
 
 Phase 0已按D-024退出，Phase 1基础开发已启动。
+
+个人电脑 Docker Desktop 构建环境已就绪并通过 WSL2、Linux containers 和 `linux/amd64` 验证；公司 Ubuntu 仍只接收离线镜像包并执行导入、启动和验收。
 
 ## 候选范围
 
