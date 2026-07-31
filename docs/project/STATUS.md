@@ -50,7 +50,7 @@
 - INT-003 已完成本地实现并合入 `main`（`f0d0b44`、`ce84493`）：远程环境详情、列表、管理员创建/修改、同步缓存边界、状态过滤、审计、敏感字段不回显和并发写入校验已完成；主线门禁为44 passed、6 skipped，Ruff、format和mypy通过。
 - FE-001 已完成本地实现并合入 `main`（`cbbc6a0`、`89c3f9b`、`bdad8b5`、`17ff6ad`）：医院目录、详情、管理员扩展配置、分页错误恢复、401会话处理及PATCH契约回验已完成；主线门禁为17 tests passed，typecheck、lint和build通过。真实飞书配置、公司环境联调仍待验证。
 - QA-001 已完成本地质量基线并合入 `main`（`5d906b5`）：状态枚举、租约时间/占用槽位保护、现有认证/同步/远程环境门禁矩阵和运行手册已建立；主线门禁为48 passed、6 skipped，Ruff、format和mypy通过；个人电脑 Docker MySQL 8.4 运行时探针追加验证为6 passed。公司Ubuntu运行时双连接竞争仍为PENDING，Phase 2租约 API 行为尚未实现。
-- 最新 QA-001 r5 验证包发现严重交付缺陷：Windows 打包后的 Ubuntu Shell 脚本为 CRLF，导致入口报 `set: pipefail`；随后发现 r6/r7 的 Compose YAML 同样为 CRLF，导致隔离校验误判；r5/r6/r7 均作废，已扩展打包器和最终包门禁覆盖全部部署文本。
+- 最新 QA-001 r5 验证包发现严重交付缺陷：Windows 打包后的 Ubuntu Shell 脚本为 CRLF，导致入口报 `set: pipefail`；随后发现 r6/r7 的 Compose YAML 同样为 CRLF，导致隔离校验误判；r5/r6/r7 均作废。提交`8fd0fb6`已扩展打包器和最终包门禁覆盖全部部署文本；r8（`DEV-002-MySQL84-runtime-v0.2.0-r8.zip`，外层SHA `878db0cdfa6aff3547749a537af413c938f60d86d5df0b0e7ee704ff42bf8fb7`）已在公司Ubuntu完成部署、验证和状态检查，R-022关闭。
 - 准备10家试点医院兼容矩阵和正式上架网络复验资料。
 - 跟踪正式上架换IP后的网络准入、热点医院验证及全量Windows授权。
 
@@ -75,7 +75,7 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - 热点医院链路以及代表性医院30分钟/2小时/8小时稳定性验证。
 - 全部目标Windows工作空间的版本生命周期和授权盘点。
 - QA-001 公司Ubuntu MySQL运行时双连接竞争测试尚未执行；个人电脑本地运行时已通过；Phase 2工作空间/租约 API 流程仍待后续实现。
-- QA-001 r5/r6/r7 交付包因部署文本 CRLF 缺陷不得继续执行，必须使用最终文本门禁通过且重新绑定主线的包。
+- r5/r6/r7 交付包已作废并保留失败记录；后续必须使用带完整部署文本门禁、Manifest/SHA和源码绑定的最终包。r8已通过该门禁和公司Ubuntu验收。
 
 ## 本周建议结果
 

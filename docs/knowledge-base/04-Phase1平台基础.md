@@ -11,7 +11,7 @@ DEV-001-PKG 已完成并在公司 Ubuntu 验收：修复后总包内直接包含
 
 DEV-001-DEPLOY 已补齐 Ubuntu 单节点统一 Bash 入口 `deploy/dev/scripts/ubuntu-deploy.sh`；`deploy` 负责前置检查、离线镜像校验/导入、Compose 配置和 MySQL 启动，`validate` 才执行迁移、回滚和备份恢复。当前不引入 Ansible。
 
-DEV-002 已完成数据库领域模型开发并合入 `main`（`50642d3`）。Alembic revision 为 `20260731_0002`，包含 9 张核心表、MySQL `BINARY(16)` UUID、固定/池化归属约束、租约唯一占用槽位和审计模型。本地 Docker MySQL 8.4 已通过表属性、外键、索引、UTC、双连接并发、迁移往返和备份恢复探针；用户确认公司 Ubuntu 已按 r4 完成运行时验收，当前状态为“已完成”。
+DEV-002 已完成数据库领域模型开发并合入 `main`（`50642d3`）。Alembic revision 为 `20260731_0002`，包含 9 张核心表、MySQL `BINARY(16)` UUID、固定/池化归属约束、租约唯一占用槽位和审计模型。本地 Docker MySQL 8.4 已通过表属性、外键、索引、UTC、双连接并发、迁移往返和备份恢复探针；r8 已在公司 Ubuntu 完成运行时验收，当前状态为“已完成”。
 
 ## 候选范围
 
@@ -26,7 +26,7 @@ DEV-002 已完成数据库领域模型开发并合入 `main`（`50642d3`）。Al
 ## 前置决策
 
 - 保留公司 Ubuntu 的 DEV-002 验收结论；原始运行数据不回传个人仓库。
-- DEV-002 r4 单一交付包：`DEV-002-MySQL84-runtime-v0.2.0-r4.zip`；源码/镜像/Manifest 绑定 `de0cc7b`，外层 SHA-256 为 `7ff68636ef9ae0d167d2fabde2101f731be45be2d638c2abe2577e72f0b7a7d9`。
+- DEV-002 r8 单一交付包：`DEV-002-MySQL84-runtime-v0.2.0-r8.zip`；源码绑定 `8fd0fb6`，外层 SHA-256 为 `878db0cdfa6aff3547749a537af413c938f60d86d5df0b0e7ee704ff42bf8fb7`，已在公司 Ubuntu 完成部署、验证和状态检查。r4及后续r5/r6/r7仅保留为历史记录，其中r5/r6/r7作废。
 - 凭据加密与密钥管理方案。
 - Guacamole 会话事件同步方式。
 - Windows 正式版本与授权方式。
@@ -64,7 +64,7 @@ FE-001 已完成本地实现和契约回验（`cbbc6a0`、`89c3f9b`、`bdad8b5`�
 
 QA-001 已完成本地质量基线并合入 `main`（`5d906b5`）：新增状态/租约持久化保护测试、测试矩阵和运行手册；全量后端门禁为 48 passed、6 skipped，Ruff、format、mypy 通过；个人电脑临时 Docker MySQL 8.4 运行时探针追加验证为 6 passed。公司 Ubuntu 运行时双连接竞争仍为 PENDING，工作空间获取/续用/释放/强制释放等 Phase 2 API 尚未实现，不能用本地模型或本地数据库测试代替现场流程验收。
 
-2026-07-31 交付复盘：r5 在公司 Ubuntu 入口因 Shell 脚本 CRLF 失败，r6/r7 又发现 Compose YAML CRLF 导致隔离校验误判，r5/r6/r7 均作废。后续打包器必须将最终 ZIP 内 Shell、Compose YAML 和配置模板统一转换并断言为 LF，并在 Ubuntu 入口预检前完成完整字节级检查。
+2026-07-31 交付复盘：r5 在公司 Ubuntu 入口因 Shell 脚本 CRLF 失败，r6/r7 又发现 Compose YAML CRLF 导致隔离校验误判，r5/r6/r7 均作废。提交`8fd0fb6`后，打包器已将最终 ZIP 内 Shell、Compose YAML 和配置模板统一转换并断言为 LF；r8完成完整字节级检查和公司Ubuntu验收，R-022已关闭。
 
 本地脱敏门禁：`36 passed、6 skipped`；Ruff 和 mypy 通过。尚未执行真实飞书配置、权限、回调/定时部署或公司受控环境联调，当前状态为“本地实现完成，受控验证待执行”，不得写成现场验收通过。
 

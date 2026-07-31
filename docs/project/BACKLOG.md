@@ -43,7 +43,7 @@ Phase 0已按D-024退出：
 | DEV-001-PKG | P0 | 将DEV-001代码与镜像物料组装为单一公司交付ZIP | Phase 1开发任务/项目经理 | DONE | 修复后唯一总包已通过SHA、Manifest、源码绑定和无嵌套ZIP校验，并在公司Ubuntu验证 |
 | DEV-001-DEPLOY | P0 | 增加Ubuntu单节点统一部署入口 | Phase 1开发任务/项目经理 | DONE | profile检查缺陷已修复；精确新包默认`deploy`已在公司Ubuntu验证通过 |
 | DEV-001-DB | P0 | MySQL 8.4空库迁移、回滚与备份恢复验收 | 公司执行环境/DEV-001 | DONE | 精确新包`validate`已在公司Ubuntu完成迁移往返、备份恢复、后端测试和状态检查 |
-| DEV-002 | P0 | 数据库迁移与核心领域模型 | 后端开发任务 | DONE | 修复已合入`50642d3`、交付包r4绑定`de0cc7b`；用户确认公司Ubuntu技术验收通过 |
+| DEV-002 | P0 | 数据库迁移与核心领域模型 | 后端开发任务 | DONE | 修复已合入`50642d3`；最终交付包r8绑定`8fd0fb6`并已在公司Ubuntu完成验证 |
 | INT-001 | P1 | 飞书OAuth登录 | 集成开发任务 | IN_PROGRESS | 本地实现与脱敏自动化验证完成；待公司受控环境注入配置并验收；依赖DEV-001、DEV-002；禁止真实凭据入库 |
 | INT-002 | P1 | 飞书多维表格医院主数据同步 | 集成开发任务 | IN_PROGRESS | 本地实现已合入`main`（`b7ea038`、`7707f4b`、`7a8bdf1`），36 passed、6 skipped；待真实飞书配置、权限、定时部署和受控环境联调；飞书为唯一主数据源 |
 | INT-003 | P1 | 远程环境配置接口 | 后端集成开发任务 | DONE | `f0d0b44`、`ce84493`已合入；44 passed、6 skipped，Ruff/format/mypy通过；未执行受控环境联调 |

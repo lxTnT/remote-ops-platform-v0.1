@@ -25,7 +25,7 @@ Phase 1基础工程包含Vue 3前端、FastAPI后端、SQLAlchemy 2、Alembic、
 
 旧包曾在公司Ubuntu使用一次性`COMPOSE_PROFILES=validation` workaround；修复后的精确新包已无需该变量，并完成默认`deploy`、`validate`和`status`验收。原始脱敏执行证据保留在公司环境。
 
-DEV-002已合入主线（`50642d3`），新增Alembic revision `20260731_0002`及9张核心领域表；本地 Docker MySQL 8.4 的表属性、外键、索引、UTC、双连接并发、迁移往返和备份恢复均通过。用户确认公司 Ubuntu 已按 r4 完成技术验收，DEV-002 已完成。r4单一交付包源码绑定`de0cc7b`，外层SHA-256为 `7ff68636ef9ae0d167d2fabde2101f731be45be2d638c2abe2577e72f0b7a7d9`。
+DEV-002已合入主线（`50642d3`），新增Alembic revision `20260731_0002`及9张核心领域表；本地 Docker MySQL 8.4 的表属性、外键、索引、UTC、双连接并发、迁移往返和备份恢复均通过。r8单一交付包已在公司 Ubuntu 完成技术验收，源码绑定`8fd0fb6`，外层SHA-256为 `878db0cdfa6aff3547749a537af413c938f60d86d5df0b0e7ee704ff42bf8fb7`。r5/r6/r7因部署文本CRLF作废。
 
 ## 关键经验
 
