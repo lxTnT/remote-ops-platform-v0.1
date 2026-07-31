@@ -75,8 +75,10 @@ load_offline_images() {
   [[ -f "$images_dir/IMAGE-BUNDLE-MANIFEST.md" ]] || fail 'missing IMAGE-BUNDLE-MANIFEST.md'
   [[ -f "$images_dir/IMAGE-BUNDLE-SHA256SUMS.txt" ]] || fail 'missing IMAGE-BUNDLE-SHA256SUMS.txt'
   [[ -f "$images_dir/IMAGE-BUNDLE-SOURCE-COMMIT.txt" ]] || fail 'missing IMAGE-BUNDLE-SOURCE-COMMIT.txt'
+  [[ -f "$root_dir/SOURCE-COMMIT.txt" ]] || fail 'missing root SOURCE-COMMIT.txt'
   [[ -f "$images_dir/mysql-8.4.tar" ]] || fail 'missing mysql-8.4.tar'
   [[ -f "$images_dir/backend-validator-0.1.0-r4.tar" ]] || fail 'missing backend-validator-0.1.0-r4.tar'
+  cmp -s "$images_dir/IMAGE-BUNDLE-SOURCE-COMMIT.txt" "$root_dir/SOURCE-COMMIT.txt" || fail 'image and package source commits differ'
 
   (cd "$images_dir" && sha256sum -c IMAGE-BUNDLE-SHA256SUMS.txt)
   docker load --input "$images_dir/mysql-8.4.tar"
