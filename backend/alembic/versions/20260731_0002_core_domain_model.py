@@ -26,6 +26,14 @@ def _datetime() -> sa.types.TypeEngine[object]:
     return mysql.DATETIME(fsp=6)
 
 
+def _current_timestamp_default() -> sa.TextClause:
+    """Match timestamp precision on MySQL while keeping SQLite checks portable."""
+
+    dialect_name = op.get_bind().dialect.name
+    expression = "CURRENT_TIMESTAMP(6)" if dialect_name == "mysql" else "CURRENT_TIMESTAMP"
+    return sa.text(expression)
+
+
 def _enum(*values: str, name: str) -> sa.Enum:
     return sa.Enum(*values, name=name, native_enum=True, create_constraint=True)
 
@@ -44,10 +52,10 @@ def upgrade() -> None:
         sa.Column("status", _enum("ACTIVE", "DISABLED", name="user_status"), nullable=False),
         sa.Column("last_login_at", _datetime(), nullable=True),
         sa.Column(
-            "created_at", _datetime(), server_default=sa.text("CURRENT_TIMESTAMP"), nullable=False
+            "created_at", _datetime(), server_default=_current_timestamp_default(), nullable=False
         ),
         sa.Column(
-            "updated_at", _datetime(), server_default=sa.text("CURRENT_TIMESTAMP"), nullable=False
+            "updated_at", _datetime(), server_default=_current_timestamp_default(), nullable=False
         ),
         sa.PrimaryKeyConstraint("id", name="pk_users"),
         sa.UniqueConstraint("feishu_user_id", name="uq_users_feishu_user_id"),
@@ -67,10 +75,10 @@ def upgrade() -> None:
         sa.Column("source_updated_at", _datetime(), nullable=True),
         sa.Column("last_synced_at", _datetime(), nullable=True),
         sa.Column(
-            "created_at", _datetime(), server_default=sa.text("CURRENT_TIMESTAMP"), nullable=False
+            "created_at", _datetime(), server_default=_current_timestamp_default(), nullable=False
         ),
         sa.Column(
-            "updated_at", _datetime(), server_default=sa.text("CURRENT_TIMESTAMP"), nullable=False
+            "updated_at", _datetime(), server_default=_current_timestamp_default(), nullable=False
         ),
         sa.PrimaryKeyConstraint("id", name="pk_hospitals"),
         sa.UniqueConstraint("external_hospital_id", name="uq_hospitals_external_hospital_id"),
@@ -88,10 +96,10 @@ def upgrade() -> None:
         sa.Column("compatibility_key", sa.String(length=255), nullable=True),
         sa.Column("enabled", sa.Boolean(), server_default=sa.text("1"), nullable=False),
         sa.Column(
-            "created_at", _datetime(), server_default=sa.text("CURRENT_TIMESTAMP"), nullable=False
+            "created_at", _datetime(), server_default=_current_timestamp_default(), nullable=False
         ),
         sa.Column(
-            "updated_at", _datetime(), server_default=sa.text("CURRENT_TIMESTAMP"), nullable=False
+            "updated_at", _datetime(), server_default=_current_timestamp_default(), nullable=False
         ),
         sa.PrimaryKeyConstraint("id", name="pk_workspace_pools"),
         sa.UniqueConstraint("name", name="uq_workspace_pools_name"),
@@ -138,10 +146,10 @@ def upgrade() -> None:
         ),
         sa.Column("instructions", sa.Text(), nullable=True),
         sa.Column(
-            "created_at", _datetime(), server_default=sa.text("CURRENT_TIMESTAMP"), nullable=False
+            "created_at", _datetime(), server_default=_current_timestamp_default(), nullable=False
         ),
         sa.Column(
-            "updated_at", _datetime(), server_default=sa.text("CURRENT_TIMESTAMP"), nullable=False
+            "updated_at", _datetime(), server_default=_current_timestamp_default(), nullable=False
         ),
         sa.CheckConstraint(
             "(workspace_policy = 'POOL' AND workspace_pool_id IS NOT NULL) OR "
@@ -205,10 +213,10 @@ def upgrade() -> None:
         ),
         sa.Column("last_heartbeat_at", _datetime(), nullable=True),
         sa.Column(
-            "created_at", _datetime(), server_default=sa.text("CURRENT_TIMESTAMP"), nullable=False
+            "created_at", _datetime(), server_default=_current_timestamp_default(), nullable=False
         ),
         sa.Column(
-            "updated_at", _datetime(), server_default=sa.text("CURRENT_TIMESTAMP"), nullable=False
+            "updated_at", _datetime(), server_default=_current_timestamp_default(), nullable=False
         ),
         sa.CheckConstraint(
             "(pool_id IS NULL AND dedicated_environment_id IS NOT NULL) OR "
@@ -277,10 +285,10 @@ def upgrade() -> None:
         sa.Column("release_reason", sa.String(length=500), nullable=True),
         sa.Column("version", sa.Integer(), server_default=sa.text("1"), nullable=False),
         sa.Column(
-            "created_at", _datetime(), server_default=sa.text("CURRENT_TIMESTAMP"), nullable=False
+            "created_at", _datetime(), server_default=_current_timestamp_default(), nullable=False
         ),
         sa.Column(
-            "updated_at", _datetime(), server_default=sa.text("CURRENT_TIMESTAMP"), nullable=False
+            "updated_at", _datetime(), server_default=_current_timestamp_default(), nullable=False
         ),
         sa.CheckConstraint(
             "expected_end_at >= started_at", name="ck_workspace_leases_expected_end"
@@ -331,7 +339,7 @@ def upgrade() -> None:
         sa.Column("workspace_instance_id", _uuid(), nullable=False),
         sa.Column("lease_id", _uuid(), nullable=False),
         sa.Column(
-            "created_at", _datetime(), server_default=sa.text("CURRENT_TIMESTAMP"), nullable=False
+            "created_at", _datetime(), server_default=_current_timestamp_default(), nullable=False
         ),
         sa.ForeignKeyConstraint(
             ["workspace_instance_id"],
@@ -362,7 +370,7 @@ def upgrade() -> None:
         sa.Column("disconnected_at", _datetime(), nullable=True),
         sa.Column("disconnect_reason", sa.String(length=500), nullable=True),
         sa.Column(
-            "created_at", _datetime(), server_default=sa.text("CURRENT_TIMESTAMP"), nullable=False
+            "created_at", _datetime(), server_default=_current_timestamp_default(), nullable=False
         ),
         sa.CheckConstraint(
             "disconnected_at IS NULL OR disconnected_at >= connected_at",
@@ -394,7 +402,7 @@ def upgrade() -> None:
         sa.Column("source_ip", sa.String(length=45), nullable=True),
         sa.Column("change_summary", sa.JSON(), nullable=True),
         sa.Column(
-            "occurred_at", _datetime(), server_default=sa.text("CURRENT_TIMESTAMP"), nullable=False
+            "occurred_at", _datetime(), server_default=_current_timestamp_default(), nullable=False
         ),
         sa.ForeignKeyConstraint(
             ["actor_user_id"], ["users.id"], name="fk_audit_logs_actor_user", ondelete="SET NULL"
