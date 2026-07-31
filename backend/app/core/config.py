@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     feishu_sync_page_size: int = Field(default=100, ge=1, le=500)
     feishu_sync_timeout_seconds: float = Field(default=8.0, gt=0, le=60)
     feishu_sync_max_retries: int = Field(default=2, ge=0, le=5)
+    feishu_sync_interval_seconds: int = Field(default=3600, ge=60, le=86_400)
     feishu_allowed_tenant_keys: list[str] = []
     auth_state_ttl_seconds: int = 600
     auth_session_ttl_seconds: int = 28800

@@ -1,0 +1,21 @@
+# INT-001/INT-002 application runtime controlled runbook
+
+适用环境：公司 Ubuntu 24.04 / amd64。个人电脑只负责脱敏镜像构建、静态检查和交付包生成；本手册不得被理解为公司现场通过证据。
+
+## 运行时组成
+
+- `mysql:8.4`：V1 业务数据库，独立命名卷 `app-mysql84-data`。
+- `remote-ops/api:<version>`：FastAPI、Alembic、INT-001/INT-002 API。
+- 同一 API 镜像的 `sync-worker`：每小时调用 `python -m app.tasks.feishu_sync`，真实失败不会覆盖最近成功缓存。
+
+## 受控配置
+
+真实 `APP_FEISHU_*`、数据库口令和回调地址只写入 Ubuntu 的 mode 600 `.env`；不得回传、提交或打印完整 `.env`。字段和权限要求以 `docs/development/INT-002-controlled-runbook.md` 为准。
+
+## 判定
+
+本机测试/镜像导出 = `PASS (local/offline only)`；Ubuntu 无真实配置时仅能判 `PENDING`。部署入口的 `validate` 只证明 API 存活、MySQL 健康和 Alembic 当前版本，不声称真实飞书联调通过。
+
+## 回滚
+
+先备份并停止 `api`、`sync-worker`，再由项目经理批准后显式设置 `ROLLBACK_TARGET` 执行 `ubuntu-deploy.sh rollback`。不删除 `app-mysql84-data`。
