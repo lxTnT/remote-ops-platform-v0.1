@@ -419,44 +419,23 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_index("ix_audit_logs_action_result", table_name="audit_logs")
-    op.drop_index("ix_audit_logs_occurred_at", table_name="audit_logs")
-    op.drop_index("ix_audit_logs_object", table_name="audit_logs")
-    op.drop_index("ix_audit_logs_actor_user_id", table_name="audit_logs")
+    # Dropping each table also removes its indexes.  Explicitly dropping
+    # indexes first is not MySQL-safe when InnoDB uses one as the supporting
+    # index for a foreign key (error 1553).
     op.drop_table("audit_logs")
 
-    op.drop_index("ix_remote_sessions_connected_at", table_name="remote_sessions")
-    op.drop_index("ix_remote_sessions_lease_id", table_name="remote_sessions")
     op.drop_table("remote_sessions")
 
-    op.drop_index("ix_workspace_lease_slots_lease_id", table_name="workspace_lease_slots")
     op.drop_table("workspace_lease_slots")
 
-    op.drop_index("ix_workspace_leases_expected_end_at", table_name="workspace_leases")
-    op.drop_index("ix_workspace_leases_remote_environment_id", table_name="workspace_leases")
-    op.drop_index("ix_workspace_leases_user_status", table_name="workspace_leases")
-    op.drop_index("ix_workspace_leases_workspace_instance_status", table_name="workspace_leases")
     op.drop_table("workspace_leases")
 
-    op.drop_index("ix_workspace_instances_status", table_name="workspace_instances")
-    op.drop_index(
-        "ix_workspace_instances_dedicated_environment_id", table_name="workspace_instances"
-    )
-    op.drop_index("ix_workspace_instances_pool_id", table_name="workspace_instances")
     op.drop_table("workspace_instances")
 
-    op.drop_index("ix_remote_environments_status", table_name="remote_environments")
-    op.drop_index("ix_remote_environments_workspace_pool_id", table_name="remote_environments")
-    op.drop_index("ix_remote_environments_hospital_id", table_name="remote_environments")
     op.drop_table("remote_environments")
 
-    op.drop_index("ix_workspace_pools_compatibility_key", table_name="workspace_pools")
-    op.drop_index("ix_workspace_pools_enabled", table_name="workspace_pools")
     op.drop_table("workspace_pools")
 
-    op.drop_index("ix_hospitals_source_status", table_name="hospitals")
-    op.drop_index("ix_hospitals_enabled", table_name="hospitals")
     op.drop_table("hospitals")
 
-    op.drop_index("ix_users_status", table_name="users")
     op.drop_table("users")
