@@ -45,6 +45,7 @@
 - 2026-07-31已完成公司Ubuntu Docker Hub网络检查：DNS可解析，但Registry HTTPS被重置、Auth HTTPS超时；在线拉取方案确认不可用，记录见`docs/development/DEV-001-IMG-network-check-20260731.md`。
 - DEV-001已最终验收；旧包曾使用一次性`COMPOSE_PROFILES=validation` workaround，修复后的精确新包已无需该变量并通过默认`deploy`和`validate`。
 - DEV-002关闭后已启动下一批 P1 基础能力：INT-001 飞书 OAuth、INT-002 医院主数据同步、FE-001 医院目录/远程环境页面、QA-001 状态机/权限/幂等/并发测试基线。四项任务书已建立，当前均为 `IN_PROGRESS`；本批不进入 Proxmox/Guacamole 工作空间闭环。
+- INT-001 已完成本地实现并合入 `main`（`770d07f`）：OAuth provider、state 校验、用户幂等映射、禁用用户拒绝、服务端会话、登出、审计和脱敏测试已完成；本地门禁为 25 passed、6 skipped。真实飞书应用配置、回调地址和受控环境联调尚未执行，不视为现场验收通过。
 - 准备10家试点医院兼容矩阵和正式上架网络复验资料。
 - 跟踪正式上架换IP后的网络准入、热点医院验证及全量Windows授权。
 
