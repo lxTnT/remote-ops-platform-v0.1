@@ -79,6 +79,15 @@ try {
         [System.IO.File]::WriteAllText($shellScript.FullName, $content.Replace("`r`n", "`n").Replace("`r", "`n"), [System.Text.UTF8Encoding]::new($false))
     }
 
+    foreach ($shellScript in @(Get-ChildItem -LiteralPath $stageRoot -Recurse -File -Filter '*.sh')) {
+        $bytes = [System.IO.File]::ReadAllBytes($shellScript.FullName)
+        for ($index = 1; $index -lt $bytes.Length; $index++) {
+            if ($bytes[$index] -eq 10 -and $bytes[$index - 1] -eq 13) {
+                throw "Shell script contains CRLF line endings: $($shellScript.FullName)"
+            }
+        }
+    }
+
     $generatedAt = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
     $fileLines = ($allowList | Sort-Object | ForEach-Object { "- ``$_``" }) -join [Environment]::NewLine
     $manifestLines = @(

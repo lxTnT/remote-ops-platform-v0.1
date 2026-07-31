@@ -31,6 +31,7 @@
 - 每个阶段只生成一个最终 ZIP，另附一个外层 SHA-256 校验文件。
 - ZIP 中的 `SOURCE-COMMIT.txt`、镜像源提交、Manifest 和外层 SHA 必须对应同一个冻结提交。
 - 自动检查 ZIP 不含嵌套 ZIP、真实凭据、敏感环境数据、其他阶段目录或 `docs/project`。
+- 自动解包扫描最终 ZIP 内所有 `*.sh`：必须为 LF（Unix）换行，并执行 `tools/validate-delivery-package.ps1`；任何 CRLF、`set: pipefail` 或 `invalid option name` 风险都必须在个人电脑阶段阻断。
 - 自动检查阶段入口、Ubuntu 手册、部署脚本、回滚说明和结果回传说明完整存在。
 - 交付包生成后再次验证主线没有新提交；有新提交则包作废。
 

@@ -17,6 +17,19 @@ $imageExtract = Join-Path $stageRoot 'image-extract'
 $finalStage = Join-Path $stageRoot 'final'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
+function Assert-ShellScriptsUseLf {
+    param([string]$Root)
+
+    foreach ($shellScript in @(Get-ChildItem -LiteralPath $Root -Recurse -File -Filter '*.sh')) {
+        $bytes = [System.IO.File]::ReadAllBytes($shellScript.FullName)
+        for ($index = 1; $index -lt $bytes.Length; $index++) {
+            if ($bytes[$index] -eq 10 -and $bytes[$index - 1] -eq 13) {
+                throw "Shell script contains CRLF line endings: $($shellScript.FullName)"
+            }
+        }
+    }
+}
+
 New-Item -ItemType Directory -Force -Path $outputRoot, $codeExtract, $imageExtract, $finalStage | Out-Null
 try {
     $sourceCommit = (& git -C $repoRoot rev-parse HEAD).Trim()
@@ -63,6 +76,7 @@ try {
         $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
         "$hash  $relative"
     }
+    Assert-ShellScriptsUseLf $finalStage
     [System.IO.File]::WriteAllLines($manifestPath, ($manifestRows | Sort-Object), $utf8NoBom)
     $bundleName = "DEV-001-Phase1-consolidated-v$Version.zip"
     $bundlePath = Join-Path $outputRoot $bundleName
