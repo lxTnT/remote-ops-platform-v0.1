@@ -25,6 +25,8 @@ Phase 1基础工程包含Vue 3前端、FastAPI后端、SQLAlchemy 2、Alembic、
 
 旧包曾在公司Ubuntu使用一次性`COMPOSE_PROFILES=validation` workaround；修复后的精确新包已无需该变量，并完成默认`deploy`、`validate`和`status`验收。原始脱敏执行证据保留在公司环境。
 
+DEV-002已合入主线（`5c57b09`），新增Alembic revision `20260731_0002`及9张核心领域表；本地/离线检查通过，但真实公司MySQL 8.4的迁移往返、约束和备份恢复仍需单独执行，不得以DEV-001运行时验收替代。
+
 ## 关键经验
 
 代码交付包必须以公司Ubuntu执行端为目标，不能只提供Windows本地开发说明。r3曾遗漏Ubuntu执行手册和脚本，已在r4补齐；后续所有交付包都必须检查目标OS、安装命令、回滚步骤、结果采集和离线物料边界。

@@ -34,6 +34,7 @@
 | D-026 | ACCEPTED | 公司Ubuntu不下载容器镜像，所有镜像通过独立构建环境离线交付 | 镜像包必须固定`linux/amd64`平台、版本/摘要、逐镜像SHA-256和整包校验；Ubuntu只执行校验、`docker load`和本地启动 |
 | D-027 | ACCEPTED | 个人电脑Docker Desktop作为Phase 1受控镜像构建与本地容器验证环境 | Docker Desktop 4.84.0、Docker Engine 29.6.2、Buildx 0.35.0、WSL2/Linux containers和`linux/amd64`能力已验证；仅使用脱敏代码和测试数据，不连接公司/医院网络；构建产物仍须通过版本化镜像ZIP、Manifest和SHA-256交付，公司Ubuntu只导入运行 |
 | D-028 | ACCEPTED | 公司侧每个阶段只接收一个总交付ZIP | 总ZIP内包含代码、离线镜像物料、部署/校验/回滚说明、Manifest和SHA-256；个人电脑与公司工作机之间不再并行传输多个代码/镜像压缩包，Ubuntu仍只执行离线导入和运行验收 |
+| D-029 | ACCEPTED | V1业务库UUID统一使用MySQL `BINARY(16)` | ADR-0026已确定应用层使用Python `uuid.UUID`，迁移、外键、索引和审计对象ID保持同一物理类型；任何改为字符串必须另行ADR和数据迁移 |
 
 ## 待决策事项
 
@@ -42,7 +43,6 @@
 - Ubuntu 24.04管理VM的公司补丁、备份和基线加固策略。
 - 共享 VM 的清理/还原策略，或是否全面退回固定 VM。
 - VPN/堡垒机共享凭据的密钥管理方案。
-- MySQL UUID 使用 `BINARY(16)` 还是固定长度字符串。
 - Guacamole 会话事件同步采用轮询、扩展事件还是其他机制。
 
 新决策应追加 ID，不直接改写历史结论；被替代的决策标为 `SUPERSEDED` 并注明替代 ID。

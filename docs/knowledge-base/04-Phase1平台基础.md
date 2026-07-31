@@ -11,6 +11,8 @@ DEV-001-PKG 已完成并在公司 Ubuntu 验收：修复后总包内直接包含
 
 DEV-001-DEPLOY 已补齐 Ubuntu 单节点统一 Bash 入口 `deploy/dev/scripts/ubuntu-deploy.sh`；`deploy` 负责前置检查、离线镜像校验/导入、Compose 配置和 MySQL 启动，`validate` 才执行迁移、回滚和备份恢复。当前不引入 Ansible。
 
+DEV-002 已完成数据库领域模型开发并合入 `main`（`5c57b09`）。Alembic revision 为 `20260731_0002`，包含 9 张核心表、MySQL `BINARY(16)` UUID、固定/池化归属约束、租约唯一占用槽位和审计模型。真实公司 MySQL 8.4 运行时迁移尚未执行，当前状态为“开发完成、运行时待验收”。
+
 ## 候选范围
 
 - 初始化Vue 3、FastAPI和MySQL 8.4 LTS项目骨架。
@@ -23,7 +25,7 @@ DEV-001-DEPLOY 已补齐 Ubuntu 单节点统一 Bash 入口 `deploy/dev/scripts/
 
 ## 前置决策
 
-- MySQL UUID 存储形式。
+- 公司 Ubuntu 上执行 DEV-002 的真实 MySQL 8.4 迁移、回滚、并发约束和备份恢复。
 - 凭据加密与密钥管理方案。
 - Guacamole 会话事件同步方式。
 - Windows 正式版本与授权方式。

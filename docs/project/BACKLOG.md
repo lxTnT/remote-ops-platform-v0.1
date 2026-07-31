@@ -29,7 +29,7 @@
 | TIME-001 | P0 | 按ADR-0023同步PVE/Ubuntu/Windows并完成验收 | P0执行会话/IT | DONE | EV-TIME-001/EV-STAB-001；持续源、24小时/重启/恢复和完整预检均PASS |
 | ADR-001 | P1 | 确认全部Windows工作空间Edition、Build、生命周期和授权 | 用户/IT | FOLLOW_UP | 代表性POC范围已检查；正式模板和医院联调前完成全量盘点 |
 | ADR-004 | P1 | 确认V1业务数据库采用MySQL 8.4 LTS | 项目经理 | DONE | D-020/ADR-0025已确定正式版本基线 |
-| ADR-002 | P1 | 确认MySQL UUID存储形式 | 后端开发任务 | TODO | Phase 1 前完成 |
+| ADR-002 | P1 | 确认MySQL UUID存储形式 | 后端开发任务 | DONE | ADR-0026已接受，统一使用MySQL `BINARY(16)` |
 | ADR-003 | P1 | 确认凭据加密/密钥管理方案 | 用户/安全/后端 | TODO | 上线前必须完成 |
 
 ## Phase 1任务
@@ -43,7 +43,7 @@ Phase 0已按D-024退出：
 | DEV-001-PKG | P0 | 将DEV-001代码与镜像物料组装为单一公司交付ZIP | Phase 1开发任务/项目经理 | DONE | 修复后唯一总包已通过SHA、Manifest、源码绑定和无嵌套ZIP校验，并在公司Ubuntu验证 |
 | DEV-001-DEPLOY | P0 | 增加Ubuntu单节点统一部署入口 | Phase 1开发任务/项目经理 | DONE | profile检查缺陷已修复；精确新包默认`deploy`已在公司Ubuntu验证通过 |
 | DEV-001-DB | P0 | MySQL 8.4空库迁移、回滚与备份恢复验收 | 公司执行环境/DEV-001 | DONE | 精确新包`validate`已在公司Ubuntu完成迁移往返、备份恢复、后端测试和状态检查 |
-| DEV-002 | P0 | 数据库迁移与核心领域模型 | 后端开发任务 | TODO | 依赖DEV-001及ADR-002 |
+| DEV-002 | P0 | 数据库迁移与核心领域模型 | 后端开发任务 | IN_PROGRESS | 代码已合入`5c57b09`、revision `20260731_0002`；本地/离线检查通过，待公司MySQL 8.4运行时验收 |
 | INT-001 | P1 | 飞书OAuth登录 | 集成开发任务 | TODO | 依赖DEV-001 |
 | INT-002 | P1 | 飞书多维表格医院主数据同步 | 集成开发任务 | TODO | 依赖DEV-001、DEV-002 |
 | FE-001 | P1 | 医院目录和远程环境页面 | 前端开发任务 | TODO | 依赖DEV-001、DEV-002 |
