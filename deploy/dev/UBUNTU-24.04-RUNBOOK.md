@@ -57,7 +57,7 @@ bash deploy/dev/scripts/ubuntu-deploy.sh help
 bash deploy/dev/scripts/ubuntu-deploy.sh deploy
 ```
 
-失败时记录 `RESULT: FAIL` 和 `REASON`，修复问题后从 `deploy` 重新执行。`deploy` 不执行迁移、回滚或备份恢复。
+直接使用以上正式命令，不需要设置 `COMPOSE_PROFILES`。入口只在 Compose 配置检查时显式展开 `validation` profile，以核对验证镜像；`deploy` 的启动目标仍只有 `mysql`，不会启动一次性 `backend-validator`。失败时记录 `RESULT: FAIL` 和 `REASON`，修复问题后从 `deploy` 重新执行。`deploy` 不执行迁移、回滚或备份恢复。
 
 ## 3. Ubuntu 前置条件
 
@@ -78,9 +78,9 @@ sha256sum --version
 
 ```bash
 cd /srv/transfer
-sha256sum -c DEV-001-Phase1-foundation-v0.1.0-r4.zip.sha256
+sha256sum -c DEV-001-Phase1-consolidated-v0.1.0-r4.zip.sha256
 mkdir -p /opt/remote-ops-platform/phase1
-unzip -q DEV-001-Phase1-foundation-v0.1.0-r4.zip -d /opt/remote-ops-platform/phase1
+unzip -q DEV-001-Phase1-consolidated-v0.1.0-r4.zip -d /opt/remote-ops-platform/phase1
 cd /opt/remote-ops-platform/phase1
 sha256sum -c MANIFEST-SHA256.txt
 ```

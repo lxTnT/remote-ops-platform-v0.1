@@ -56,9 +56,9 @@ compose() {
 }
 
 check_compose_config() {
-  compose config --quiet
+  compose --profile validation config --quiet
   local configured_images
-  configured_images="$(compose config --images)"
+  configured_images="$(compose --profile validation config --images)"
   grep -Fxq "$mysql_image" <<<"$configured_images" || fail "Compose does not select $mysql_image"
   grep -Fxq "$backend_image" <<<"$configured_images" || fail "Compose does not select $backend_image"
 }

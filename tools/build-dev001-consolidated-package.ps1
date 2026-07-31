@@ -54,7 +54,7 @@ try {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $deliveryDoc) | Out-Null
     Copy-Item -LiteralPath (Join-Path $repoRoot 'docs\delivery\DELIVERY-TO-COMPANY.md') -Destination $deliveryDoc -Force
     $packageReadme = Join-Path $finalStage 'DELIVERY-README.md'
-    [System.IO.File]::WriteAllText($packageReadme, "DEV-001 consolidated delivery v$Version`nSource Git commit: $sourceCommit`nPersonal Docker/image validation: PASS`nCompany Ubuntu import and real MySQL 8.4 acceptance: PENDING`n", $utf8NoBom)
+    [System.IO.File]::WriteAllText($packageReadme, "DEV-001 consolidated delivery v$Version`nSource Git commit: $sourceCommit`nPersonal Docker/image validation: PASS`nPrior package company Ubuntu acceptance: PASS with temporary COMPOSE_PROFILES workaround`nThis exact package default deploy command on company Ubuntu: PENDING`n", $utf8NoBom)
     [System.IO.File]::WriteAllText((Join-Path $finalStage 'SOURCE-COMMIT.txt'), "$sourceCommit`n", $utf8NoBom)
 
     $manifestPath = Join-Path $finalStage 'MANIFEST-SHA256.txt'

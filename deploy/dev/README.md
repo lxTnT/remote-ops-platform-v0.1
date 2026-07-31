@@ -14,7 +14,7 @@ bash deploy/dev/scripts/ubuntu-deploy.sh help
 bash deploy/dev/scripts/ubuntu-deploy.sh deploy
 ```
 
-`deploy` 会按固定顺序执行 Ubuntu 24.04 前置检查、`.env` 权限/示例密码检查、离线镜像 Manifest/SHA 校验、两个镜像 `docker load`、Compose 配置检查、MySQL 8.4 启动和健康检查。它不下载或构建镜像，也不执行数据库迁移、回滚、删除或备份恢复。
+`deploy` 会按固定顺序执行 Ubuntu 24.04 前置检查、`.env` 权限/示例密码检查、离线镜像 Manifest/SHA 校验、两个镜像 `docker load`、Compose 配置检查、MySQL 8.4 启动和健康检查。Compose 检查会在脚本内部显式展开 `validation` profile，以确认一次性后端验证镜像配置；正式命令不需要设置 `COMPOSE_PROFILES`。启动命令仍明确指定 `mysql`，不会在 `deploy` 阶段启动 `backend-validator`。它不下载或构建镜像，也不执行数据库迁移、回滚、删除或备份恢复。
 
 需要执行真实数据库验收时，显式运行：
 
