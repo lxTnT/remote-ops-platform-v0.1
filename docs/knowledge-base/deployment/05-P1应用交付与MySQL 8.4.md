@@ -25,7 +25,7 @@ Phase 1基础工程包含Vue 3前端、FastAPI后端、SQLAlchemy 2、Alembic、
 
 旧包曾在公司Ubuntu使用一次性`COMPOSE_PROFILES=validation` workaround；修复后的精确新包已无需该变量，并完成默认`deploy`、`validate`和`status`验收。原始脱敏执行证据保留在公司环境。
 
-DEV-002已合入主线（`5c57b09`），新增Alembic revision `20260731_0002`及9张核心领域表；本地/离线检查通过，但真实公司MySQL 8.4的迁移往返、约束和备份恢复仍需单独执行，不得以DEV-001运行时验收替代。
+DEV-002已合入主线（`50642d3`），新增Alembic revision `20260731_0002`及9张核心领域表；本地 Docker MySQL 8.4 的表属性、外键、索引、UTC、双连接并发、迁移往返和备份恢复均通过。真实公司MySQL 8.4仍需单独执行，不得以DEV-001运行时验收替代。r2单一交付包外层SHA-256为 `01bdabcbd350ad7b2dc9bc97c1e30fd53af33b14ce3232df14af69c5a5303705`。
 
 ## 关键经验
 

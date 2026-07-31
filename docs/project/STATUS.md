@@ -39,7 +39,8 @@
 - DEV-001-IMG个人Docker构建、`linux/amd64`镜像导出、Manifest/SHA/revision校验已完成；公司Ubuntu导入和运行验收已完成。
 - DEV-001-PKG已生成修复后的单一总交付ZIP，包内直接包含代码、根级`deploy/`、离线镜像TAR、Manifest/SHA、源码绑定和公司交付说明；公司工作机不再接收多个最终压缩包。
 - DEV-001-DEPLOY统一入口已完成并纳入总包：`ubuntu-deploy.sh`在Compose检查时显式展开`validation` profile，但启动目标仍只有MySQL；`validate`才执行迁移、回滚和备份恢复。精确新包已在公司Ubuntu按默认命令复验通过。
-- DEV-002数据库领域模型开发已完成并合入`main`（`5c57b09`）：Alembic revision `20260731_0002`，包含9张核心表、UUID `BINARY(16)`、固定/池化归属约束、租约占用槽位约束和审计模型；本地 SQLite、离线 MySQL 方言编译及自动化检查通过。
+- DEV-002数据库领域模型开发已完成并合入`main`（`50642d3`）：Alembic revision `20260731_0002`，包含9张核心表、UUID `BINARY(16)`、固定/池化归属约束、租约占用槽位约束和审计模型；本地 Docker MySQL 8.4 已通过表属性、外键、索引、UTC、双连接并发、迁移往返和备份恢复检查。
+- DEV-002修复后单一交付包已生成：`DEV-002-MySQL84-runtime-v0.2.0-r2.zip`；源码、镜像和Manifest绑定主线 `50642d3`，外层SHA为 `01bdabcbd350ad7b2dc9bc97c1e30fd53af33b14ce3232df14af69c5a5303705`。
 - DEV-002当前仍待公司 Ubuntu 的真实 MySQL 8.4 运行时验收；在 `upgrade → downgrade → upgrade`、并发约束和备份恢复取得脱敏证据前，不关闭任务或宣称运行时通过。
 - 2026-07-31已完成公司Ubuntu Docker Hub网络检查：DNS可解析，但Registry HTTPS被重置、Auth HTTPS超时；在线拉取方案确认不可用，记录见`docs/development/DEV-001-IMG-network-check-20260731.md`。
 - DEV-001已最终验收；旧包曾使用一次性`COMPOSE_PROFILES=validation` workaround，修复后的精确新包已无需该变量并通过默认`deploy`和`validate`。
