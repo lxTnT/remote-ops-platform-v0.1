@@ -18,3 +18,13 @@ Set `APP_FEISHU_APP_ID`, `APP_FEISHU_APP_SECRET`, and
 real values out of `.env.example`, Git, tests, and delivery packages. The
 allowed tenant and initial administrator ID lists are optional controlled
 configuration; login never promotes an existing user to administrator.
+
+## Hospital master-data sync
+
+`POST /api/v1/sync/feishu` is an administrator-only, one-way sync from the
+configured Feishu Base table. `GET /api/v1/hospitals` and
+`GET /api/v1/hospitals/{id}` expose the local read-only cache; there is no
+hospital master-data CRUD API. Configure the Base app/table IDs and the JSON
+field mapping through controlled environment variables. The scheduled entry
+point is `python -m app.tasks.feishu_sync`, intended for an hourly cron or
+systemd timer. Provider tokens and source field values are never logged.

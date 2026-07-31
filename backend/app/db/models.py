@@ -137,6 +137,14 @@ class WorkspaceLeaseStatus(str, Enum):
     FORCE_RELEASED = "FORCE_RELEASED"
 
 
+class SyncRunStatus(str, Enum):
+    RUNNING = "RUNNING"
+    SUCCEEDED = "SUCCEEDED"
+    PARTIAL = "PARTIAL"
+    SOURCE_UNAVAILABLE = "SOURCE_UNAVAILABLE"
+    FAILED = "FAILED"
+
+
 class User(TimestampMixin, Base):
     __tablename__ = "users"
     __table_args__ = table_args(
@@ -184,6 +192,70 @@ class Hospital(TimestampMixin, Base):
     last_synced_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
 
     remote_environments: Mapped[list[RemoteEnvironment]] = relationship(back_populates="hospital")
+
+
+class SyncRun(Base):
+    __tablename__ = "sync_runs"
+    __table_args__ = table_args(
+        Index("ix_sync_runs_provider_started_at", "provider", "started_at"),
+        Index("ix_sync_runs_status", "status"),
+    )
+
+    id = uuid_column()
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    trigger: Mapped[str] = mapped_column(String(32), nullable=False, default="manual")
+    status: Mapped[SyncRunStatus] = mapped_column(
+        SAEnum(SyncRunStatus, name="sync_run_status", native_enum=True, create_constraint=True),
+        nullable=False,
+        default=SyncRunStatus.RUNNING,
+    )
+    started_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False, default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    records_read: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    records_created: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    records_updated: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    records_deactivated: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    records_failed: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    last_page_token: Mapped[str | None] = mapped_column(Text)
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    errors: Mapped[list[SyncError]] = relationship(
+        back_populates="sync_run", cascade="all, delete-orphan"
+    )
+
+
+class SyncError(Base):
+    __tablename__ = "sync_errors"
+    __table_args__ = table_args(
+        Index("ix_sync_errors_sync_run_id", "sync_run_id"),
+        Index("ix_sync_errors_created_at", "created_at"),
+    )
+
+    id = uuid_column()
+    sync_run_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey("sync_runs.id", name="fk_sync_errors_sync_run", ondelete="CASCADE"),
+        nullable=False,
+    )
+    feishu_record_id: Mapped[str | None] = mapped_column(String(128))
+    external_hospital_id: Mapped[str | None] = mapped_column(String(128))
+    field_name: Mapped[str | None] = mapped_column(String(64))
+    error_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    message: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=CurrentTimestamp6()
+    )
+
+    sync_run: Mapped[SyncRun] = relationship(back_populates="errors")
 
 
 class WorkspacePool(TimestampMixin, Base):
@@ -524,6 +596,9 @@ __all__ = [
     "RemoteEnvironment",
     "RemoteEnvironmentStatus",
     "RemoteSession",
+    "SyncError",
+    "SyncRun",
+    "SyncRunStatus",
     "User",
     "UserRole",
     "UserStatus",

@@ -37,11 +37,13 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
             "audit_logs",
             "oauth_states",
             "auth_sessions",
+            "sync_runs",
+            "sync_errors",
         } <= tables
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "20260731_0003"
+                == "20260731_0004"
             )
     finally:
         engine.dispose()

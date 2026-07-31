@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import AnyHttpUrl, SecretStr
+from pydantic import AnyHttpUrl, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,6 +20,22 @@ class Settings(BaseSettings):
     feishu_app_secret: SecretStr | None = None
     feishu_redirect_uri: str | None = None
     feishu_api_base_url: AnyHttpUrl = AnyHttpUrl("https://open.feishu.cn")
+    feishu_base_app_token: SecretStr | None = None
+    feishu_base_table_id: str | None = None
+    feishu_base_view_id: str | None = None
+    feishu_base_field_mapping: dict[str, str] = Field(
+        default_factory=lambda: {
+            "record_id": "record_id",
+            "external_hospital_id": "external_hospital_id",
+            "name": "name",
+            "region": "region",
+            "source_status": "source_status",
+            "source_updated_at": "source_updated_at",
+        }
+    )
+    feishu_sync_page_size: int = Field(default=100, ge=1, le=500)
+    feishu_sync_timeout_seconds: float = Field(default=8.0, gt=0, le=60)
+    feishu_sync_max_retries: int = Field(default=2, ge=0, le=5)
     feishu_allowed_tenant_keys: list[str] = []
     auth_state_ttl_seconds: int = 600
     auth_session_ttl_seconds: int = 28800

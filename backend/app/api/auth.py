@@ -369,9 +369,23 @@ def _current_user(session: Session, request: Request) -> tuple[AuthSession, User
     return auth_session, user
 
 
+def get_current_user(request: Request, session: DBSession) -> User:
+    """Dependency for protected routes outside the authentication router."""
+
+    _session, user = _current_user(session, request)
+    return user
+
+
+def require_admin(request: Request, session: DBSession) -> User:
+    user = get_current_user(request, session)
+    if user.role != UserRole.ADMIN:
+        raise AppError("FORBIDDEN", "Administrator permission required", status_code=403)
+    return user
+
+
 @router.get("/me", response_model=CurrentUserResponse, summary="Get current platform user")
 def current_user(request: Request, session: DBSession) -> CurrentUserResponse:
-    _session, user = _current_user(session, request)
+    user = get_current_user(request, session)
     return _user_response(user)
 
 
