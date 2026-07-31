@@ -27,6 +27,6 @@ bash deploy/dev/scripts/ubuntu-deploy.sh help
 
 ## 当前验证门禁
 
-- 本机 Bash 语法、路径边界、镜像 SHA 校验逻辑和禁止下载/构建静态检查：待本任务完成。
+- 本机 Bash 语法、路径边界、镜像 SHA 校验逻辑和禁止下载/构建静态检查：已完成。
 - 个人 Docker 镜像构建和容器测试：已完成。
 - 公司 Ubuntu 导入、启动和真实 MySQL 8.4 验收：未执行，必须保持“待验证”。
