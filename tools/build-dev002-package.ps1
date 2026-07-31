@@ -58,17 +58,13 @@ try {
     }
 
     Copy-TrackedTree 'backend'
+    Copy-TrackedTree 'deploy/dev002'
     @(
-        'deploy/dev/docker-compose.yml',
-        'deploy/dev/DEV-002-MYSQL84-RUNBOOK.md',
-        'deploy/dev/scripts/ubuntu-preflight.sh',
-        'deploy/dev/scripts/ubuntu-validate.sh',
-        'deploy/dev/scripts/ubuntu-deploy.sh',
         'docs/adr/ADR-0026-MySQLUUID存储形式.md',
         'docs/delivery/DELIVERY-TO-COMPANY.md',
-        'docs/tasks/DEV-002-数据库迁移与核心领域模型.md',
-        '.env.example'
+        'docs/tasks/DEV-002-数据库迁移与核心领域模型.md'
     ) | ForEach-Object { Copy-TrackedFile $_ }
+    Copy-Item -LiteralPath (Join-Path $stageRoot 'deploy/dev002/.env.example') -Destination (Join-Path $stageRoot '.env.example') -Force
 
     $imageHashFile = Join-Path (Split-Path -Parent $imageZip) 'IMAGE-BUNDLE-SHA256SUMS.txt'
     if (-not (Test-Path -LiteralPath $imageHashFile -PathType Leaf)) {
@@ -101,10 +97,11 @@ try {
         throw "Image bundle source commit $imageSourceCommit does not match $sourceCommit"
     }
 
-    $envExamplePath = Join-Path $stageRoot '.env.example'
+    $envExamplePath = Join-Path $stageRoot 'deploy/dev002/.env.example'
     $envExample = Get-Content -Raw -LiteralPath $envExamplePath -Encoding UTF8
     $envExample = [regex]::Replace($envExample, '(?m)^BACKEND_VALIDATOR_IMAGE=.*$', "BACKEND_VALIDATOR_IMAGE=remote-ops/backend-validator:$Version")
     [System.IO.File]::WriteAllText($envExamplePath, $envExample, $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $stageRoot '.env.example'), $envExample, $utf8NoBom)
 
     [System.IO.File]::WriteAllText((Join-Path $stageRoot 'SOURCE-COMMIT.txt'), "$sourceCommit`n", $utf8NoBom)
     $readme = @(
@@ -119,7 +116,7 @@ try {
         'Local Docker MySQL 8.4 and offline validation: PASS (offline machine only)',
         'Company Ubuntu MySQL 8.4 runtime validation: PENDING',
         '',
-        'Run `bash deploy/dev/scripts/ubuntu-deploy.sh deploy` then `bash deploy/dev/scripts/ubuntu-deploy.sh validate` on the company Ubuntu VM.',
+        'Run `bash deploy/dev002/scripts/ubuntu-deploy.sh deploy` then `bash deploy/dev002/scripts/ubuntu-deploy.sh validate` on the company Ubuntu VM.',
         'Do not add real credentials, hospital data, IPs, tokens, or runtime evidence to this package or Git.'
     ) -join [Environment]::NewLine
     [System.IO.File]::WriteAllText((Join-Path $stageRoot 'DEV-002-DELIVERY-README.md'), $readme, $utf8NoBom)

@@ -9,10 +9,7 @@ images_dir="$root_dir/images"
 preflight_script="$script_dir/ubuntu-preflight.sh"
 validate_script="$script_dir/ubuntu-validate.sh"
 mysql_image='mysql:8.4'
-backend_image=''
-backend_image_tar=''
-expected_project=''
-expected_database=''
+backend_image='remote-ops/backend-validator:0.1.0-r4'
 
 fail() {
   printf 'RESULT: FAIL\nREASON: %s\n' "$1" >&2
@@ -52,27 +49,6 @@ check_env() {
   if grep -Eq 'local-development-only|local-root-development-only|<业务库密码>|<根密码>|<密码>|CHANGE_ME|change-me' "$env_file"; then
     fail 'example or placeholder passwords remain in .env'
   fi
-  check_dev002_isolation
-}
-
-env_value() {
-  local key="$1"
-  awk -F= -v key="$key" '$1 == key {sub(/^[^=]*=/, ""); print; exit}' "$env_file"
-}
-
-check_dev002_isolation() {
-  local app_database_url configured_volume
-  expected_project="${COMPOSE_PROJECT_NAME:-$(env_value COMPOSE_PROJECT_NAME)}"
-  expected_project="${expected_project:-remote-ops-dev002}"
-  expected_database="${MYSQL_DATABASE:-$(env_value MYSQL_DATABASE)}"
-  expected_database="${expected_database:-remote_ops_dev002}"
-  app_database_url="${APP_DATABASE_URL:-$(env_value APP_DATABASE_URL)}"
-  configured_volume="$(env_value MYSQL_VOLUME_NAME)"
-
-  [[ "$expected_project" != 'remote-ops-dev' ]] || fail 'refusing the P1 Compose project remote-ops-dev'
-  [[ "$expected_database" != 'remote_ops' ]] || fail 'refusing the P1 database remote_ops'
-  [[ "$configured_volume" != 'mysql84-data' ]] || fail 'refusing the P1 volume mysql84-data'
-  [[ ! "$app_database_url" =~ /remote_ops([?]|$) ]] || fail 'refusing an APP_DATABASE_URL for remote_ops'
 }
 
 compose() {
@@ -82,16 +58,9 @@ compose() {
 check_compose_config() {
   compose --profile validation config --quiet
   local configured_images
-  local configured_volumes
   configured_images="$(compose --profile validation config --images)"
-  configured_volumes="$(compose --profile validation config --volumes)"
-  grep -Fxq 'dev002-mysql84-data' <<<"$configured_volumes" || fail 'Compose does not select dev002-mysql84-data'
-  ! grep -Fxq 'mysql84-data' <<<"$configured_volumes" || fail 'Compose selected the P1 volume mysql84-data'
   grep -Fxq "$mysql_image" <<<"$configured_images" || fail "Compose does not select $mysql_image"
-  backend_image="$(awk '/^remote-ops\/backend-validator:/ {print; exit}' <<<"$configured_images")"
-  [[ -n "$backend_image" ]] || fail 'Compose does not select a backend-validator image'
   grep -Fxq "$backend_image" <<<"$configured_images" || fail "Compose does not select $backend_image"
-  backend_image_tar="backend-validator-${backend_image##*:}.tar"
 }
 
 check_image_platform() {
@@ -102,19 +71,18 @@ check_image_platform() {
 }
 
 load_offline_images() {
-  [[ -n "$backend_image" && -n "$backend_image_tar" ]] || fail 'backend image was not resolved from Compose'
   [[ -d "$images_dir" ]] || fail "missing offline images directory: $images_dir"
   [[ -f "$images_dir/IMAGE-BUNDLE-MANIFEST.md" ]] || fail 'missing IMAGE-BUNDLE-MANIFEST.md'
   [[ -f "$images_dir/IMAGE-BUNDLE-SHA256SUMS.txt" ]] || fail 'missing IMAGE-BUNDLE-SHA256SUMS.txt'
   [[ -f "$images_dir/IMAGE-BUNDLE-SOURCE-COMMIT.txt" ]] || fail 'missing IMAGE-BUNDLE-SOURCE-COMMIT.txt'
   [[ -f "$root_dir/SOURCE-COMMIT.txt" ]] || fail 'missing root SOURCE-COMMIT.txt'
   [[ -f "$images_dir/mysql-8.4.tar" ]] || fail 'missing mysql-8.4.tar'
-  [[ -f "$images_dir/$backend_image_tar" ]] || fail "missing $backend_image_tar"
+  [[ -f "$images_dir/backend-validator-0.1.0-r4.tar" ]] || fail 'missing backend-validator-0.1.0-r4.tar'
   cmp -s "$images_dir/IMAGE-BUNDLE-SOURCE-COMMIT.txt" "$root_dir/SOURCE-COMMIT.txt" || fail 'image and package source commits differ'
 
   (cd "$images_dir" && sha256sum -c IMAGE-BUNDLE-SHA256SUMS.txt)
   docker load --input "$images_dir/mysql-8.4.tar"
-  docker load --input "$images_dir/$backend_image_tar"
+  docker load --input "$images_dir/backend-validator-0.1.0-r4.tar"
   check_image_platform "$mysql_image"
   check_image_platform "$backend_image"
 }
@@ -123,10 +91,6 @@ wait_for_mysql() {
   local container_id health
   container_id="$(compose ps -q mysql)"
   [[ -n "$container_id" ]] || fail 'MySQL container was not created'
-  local actual_project
-  actual_project="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "$container_id")"
-  [[ "$actual_project" == "$expected_project" ]] || fail "unexpected Compose project: $actual_project"
-  [[ "$actual_project" != 'remote-ops-dev' ]] || fail 'refusing the P1 Compose project remote-ops-dev'
   health='starting'
   for _ in $(seq 1 60); do
     health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}starting{{end}}' "$container_id")"
@@ -139,8 +103,8 @@ wait_for_mysql() {
 deploy() {
   run_preflight
   check_env
-  check_compose_config
   load_offline_images
+  check_compose_config
   compose up -d mysql
   wait_for_mysql
   printf 'ACTION: deploy\nRESULT: PASS\n'
@@ -165,7 +129,7 @@ down() {
   run_preflight
   check_env
   compose down
-  printf 'ACTION: down\nRESULT: PASS\nNOTE: dev002-mysql84-data volume was preserved\n'
+  printf 'ACTION: down\nRESULT: PASS\nNOTE: mysql84-data volume was preserved\n'
 }
 
 case "${1:-deploy}" in

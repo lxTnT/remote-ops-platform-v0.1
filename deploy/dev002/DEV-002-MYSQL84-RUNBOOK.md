@@ -44,9 +44,9 @@ BACKEND_VALIDATOR_IMAGE=remote-ops/backend-validator:0.2.0-r1
 ## 运行时验收
 
 ```bash
-bash deploy/dev/scripts/ubuntu-deploy.sh deploy
-bash deploy/dev/scripts/ubuntu-deploy.sh validate
-bash deploy/dev/scripts/ubuntu-deploy.sh status
+bash deploy/dev002/scripts/ubuntu-deploy.sh deploy
+bash deploy/dev002/scripts/ubuntu-deploy.sh validate
+bash deploy/dev002/scripts/ubuntu-deploy.sh status
 ```
 
 `deploy` 执行 Ubuntu/ Docker/离线镜像前置检查、镜像 SHA 校验、镜像导入、Compose 配置检查和 MySQL 8.4 健康启动；不执行迁移或破坏性操作。
@@ -65,8 +65,8 @@ bash deploy/dev/scripts/ubuntu-deploy.sh status
 ## 回滚与未解决风险
 
 ```bash
-bash deploy/dev/scripts/ubuntu-deploy.sh status
-bash deploy/dev/scripts/ubuntu-deploy.sh down
+bash deploy/dev002/scripts/ubuntu-deploy.sh status
+bash deploy/dev002/scripts/ubuntu-deploy.sh down
 ```
 
 `down` 默认保留 `dev002-mysql84-data` 数据卷。生产/共享环境不得直接执行本验收包的 drop/recreate 流程。真实 MySQL 8.4 的字符集、CHECK 行为、并发约束和备份恢复在取得脱敏证据前均为待验证风险；验收期间不要将医院数据或真实配置回传 Git。

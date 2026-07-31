@@ -25,8 +25,8 @@
 
 1. 从公司工作机将总包解包到新的版本目录，不覆盖旧版本和旧执行结果。
 2. 在 Ubuntu 上按总包 `MANIFEST-SHA256.txt` 再次校验全部文件。
-3. 进入总包根目录直接执行 `bash deploy/dev/scripts/ubuntu-deploy.sh deploy`，不设置 `COMPOSE_PROFILES`；入口会在配置检查时显式展开 `validation` profile，但启动目标仍只有 MySQL。
-4. 需要执行迁移、回滚、备份恢复时，再显式执行 `bash deploy/dev/scripts/ubuntu-deploy.sh validate`。
+3. 进入总包根目录直接执行 `bash deploy/dev002/scripts/ubuntu-deploy.sh deploy`，不设置 `COMPOSE_PROFILES`；入口会在配置检查时显式展开 `validation` profile，但启动目标仍只有 MySQL。
+4. 需要执行迁移、回滚、备份恢复时，再显式执行 `bash deploy/dev002/scripts/ubuntu-deploy.sh validate`。
 5. 查看状态或停止服务使用 `status`/`down`；`down` 默认保留数据卷。
 6. 将脱敏的命令结果、版本、状态和失败信息保存到公司执行结果目录。
 

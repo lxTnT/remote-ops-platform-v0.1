@@ -1,4 +1,4 @@
-name: remote-ops-dev002
+name: remote-ops-dev
 
 services:
   mysql:
@@ -12,8 +12,8 @@ services:
       - --default-storage-engine=InnoDB
       - --default-time-zone=+00:00
     environment:
-      MYSQL_DATABASE: ${MYSQL_DATABASE:-remote_ops_dev002}
-      MYSQL_USER: ${MYSQL_USER:-remote_ops_dev002}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-remote_ops}
+      MYSQL_USER: ${MYSQL_USER:-remote_ops}
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set MYSQL_PASSWORD in .env}
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD in .env}
     healthcheck:
@@ -22,8 +22,10 @@ services:
       timeout: 5s
       retries: 20
       start_period: 20s
+    ports:
+      - "127.0.0.1:3306:3306"
     volumes:
-      - dev002-mysql84-data:/var/lib/mysql
+      - mysql84-data:/var/lib/mysql
 
   backend-validator:
     image: ${BACKEND_VALIDATOR_IMAGE:?set BACKEND_VALIDATOR_IMAGE in .env}
@@ -37,4 +39,4 @@ services:
         condition: service_healthy
 
 volumes:
-  dev002-mysql84-data:
+  mysql84-data:
