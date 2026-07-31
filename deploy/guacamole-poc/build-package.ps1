@@ -74,6 +74,11 @@ try {
         Copy-Item -LiteralPath (Join-Path $sourceRoot $relativePath) -Destination $destinationPath
     }
 
+    foreach ($shellScript in @(Get-ChildItem -LiteralPath $stageRoot -Recurse -File -Filter '*.sh')) {
+        $content = [System.IO.File]::ReadAllText($shellScript.FullName)
+        [System.IO.File]::WriteAllText($shellScript.FullName, $content.Replace("`r`n", "`n").Replace("`r", "`n"), [System.Text.UTF8Encoding]::new($false))
+    }
+
     $generatedAt = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
     $fileLines = ($allowList | Sort-Object | ForEach-Object { "- ``$_``" }) -join [Environment]::NewLine
     $manifestLines = @(

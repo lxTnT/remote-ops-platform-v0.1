@@ -13,6 +13,7 @@ New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
 
 $stageRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('dev001-package-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 $paths = @(
     Get-Content -LiteralPath $manifestSource -Encoding UTF8 | ForEach-Object {
@@ -46,7 +47,11 @@ foreach ($relativePath in $paths) {
     Copy-Item -LiteralPath $sourcePath -Destination $destinationPath -Force
 }
 
-$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+foreach ($shellScript in @(Get-ChildItem -LiteralPath $stageRoot -Recurse -File -Filter '*.sh')) {
+    $content = [System.IO.File]::ReadAllText($shellScript.FullName)
+    [System.IO.File]::WriteAllText($shellScript.FullName, $content.Replace("`r`n", "`n").Replace("`r", "`n"), $utf8NoBom)
+}
+
 $zipName = "DEV-001-Phase1-foundation-v$Version.zip"
 $manifestName = "DEV-001-Phase1-foundation-v$Version.manifest.sha256"
 $headName = "DEV-001-Phase1-foundation-v$Version.head.txt"

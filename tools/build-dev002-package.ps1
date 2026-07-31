@@ -45,6 +45,29 @@ function Copy-TrackedFile {
     Copy-Item -LiteralPath $sourcePath -Destination $destinationPath -Force
 }
 
+function Normalize-ShellScriptsToLf {
+    param([string]$Root)
+
+    foreach ($shellScript in @(Get-ChildItem -LiteralPath $Root -Recurse -File -Filter '*.sh')) {
+        $content = [System.IO.File]::ReadAllText($shellScript.FullName)
+        $normalized = $content.Replace("`r`n", "`n").Replace("`r", "`n")
+        [System.IO.File]::WriteAllText($shellScript.FullName, $normalized, $utf8NoBom)
+    }
+}
+
+function Assert-ShellScriptsUseLf {
+    param([string]$Root)
+
+    foreach ($shellScript in @(Get-ChildItem -LiteralPath $Root -Recurse -File -Filter '*.sh')) {
+        $bytes = [System.IO.File]::ReadAllBytes($shellScript.FullName)
+        for ($index = 1; $index -lt $bytes.Length; $index++) {
+            if ($bytes[$index] -eq 10 -and $bytes[$index - 1] -eq 13) {
+                throw "Shell script contains CRLF line endings: $($shellScript.FullName)"
+            }
+        }
+    }
+}
+
 New-Item -ItemType Directory -Force -Path $outputRoot, $stageRoot, $imageExtract | Out-Null
 try {
     $sourceCommit = (git -C $repoRoot rev-parse HEAD).Trim()
@@ -59,6 +82,8 @@ try {
 
     Copy-TrackedTree 'backend'
     Copy-TrackedTree 'deploy/dev002'
+    Normalize-ShellScriptsToLf $stageRoot
+    Assert-ShellScriptsUseLf $stageRoot
     @(
         'docs/adr/ADR-0026-MySQLUUID存储形式.md',
         'docs/delivery/DELIVERY-TO-COMPANY.md',
