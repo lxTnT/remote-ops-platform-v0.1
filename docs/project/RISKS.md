@@ -24,7 +24,7 @@
 | R-016 | Git与飞书知识库内容漂移或敏感信息误同步 | 中 | 中 | 两端结论不同、飞书出现过期状态或连接敏感信息 | Git保持权威；使用`docs/knowledge-base/`镜像；里程碑同步并检查日期；两端执行同一脱敏边界 | OPEN |
 | R-017 | 开发验证包与公司Ubuntu执行包目标不一致 | 中 | 高 | ZIP只有Windows本地命令，Ubuntu无法按包完成验收 | 交付验收同时检查目标OS；包内必须有Ubuntu runbook、前置检查、运行时验收、回滚和结果回传；D-025已确定，r4已补齐 | MITIGATED |
 | R-018 | Phase 1镜像未形成可校验的linux/amd64离线包 | 高 | 高 | 公司Ubuntu DNS可用但Registry HTTPS被重置、Auth HTTPS超时，无法拉取镜像 | 独立Docker构建环境制作镜像ZIP、Manifest和SHA-256；DEV-001-IMG完成前不宣称运行时验收通过 | CONFIRMED |
-| R-019 | DEV-002尚未在公司MySQL 8.4运行时执行真实迁移 | 中 | 高 | 本地/离线检查通过，但公司数据库升级、回滚或并发约束失败 | 使用单独验证数据库执行`upgrade → downgrade → upgrade`、约束检查和备份恢复；完成脱敏证据后关闭 | OPEN |
+| R-019 | DEV-002尚未在公司MySQL 8.4运行时执行真实迁移 | 中 | 高 | 本地/离线检查通过，但公司数据库升级、回滚或并发约束失败 | 已按r4在公司Ubuntu完成真实迁移、回滚、约束和备份恢复验收；用户于本会话确认通过，原始数据不回传个人仓库 | CLOSED |
 
 ## 风险评审规则
 

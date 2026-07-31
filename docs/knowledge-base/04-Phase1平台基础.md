@@ -11,7 +11,7 @@ DEV-001-PKG 已完成并在公司 Ubuntu 验收：修复后总包内直接包含
 
 DEV-001-DEPLOY 已补齐 Ubuntu 单节点统一 Bash 入口 `deploy/dev/scripts/ubuntu-deploy.sh`；`deploy` 负责前置检查、离线镜像校验/导入、Compose 配置和 MySQL 启动，`validate` 才执行迁移、回滚和备份恢复。当前不引入 Ansible。
 
-DEV-002 已完成数据库领域模型开发并合入 `main`（`50642d3`）。Alembic revision 为 `20260731_0002`，包含 9 张核心表、MySQL `BINARY(16)` UUID、固定/池化归属约束、租约唯一占用槽位和审计模型。本地 Docker MySQL 8.4 已通过表属性、外键、索引、UTC、双连接并发、迁移往返和备份恢复探针；用户反馈公司 Ubuntu 已按 r4 完成运行时验收，当前状态为“技术通过、脱敏证据待归档”。
+DEV-002 已完成数据库领域模型开发并合入 `main`（`50642d3`）。Alembic revision 为 `20260731_0002`，包含 9 张核心表、MySQL `BINARY(16)` UUID、固定/池化归属约束、租约唯一占用槽位和审计模型。本地 Docker MySQL 8.4 已通过表属性、外键、索引、UTC、双连接并发、迁移往返和备份恢复探针；用户确认公司 Ubuntu 已按 r4 完成运行时验收，当前状态为“已完成”。
 
 ## 候选范围
 
@@ -25,7 +25,7 @@ DEV-002 已完成数据库领域模型开发并合入 `main`（`50642d3`）。Al
 
 ## 前置决策
 
-- 归档公司 Ubuntu 的 DEV-002 脱敏 MySQL 8.4 迁移、回滚、并发约束和备份恢复证据。
+- 保留公司 Ubuntu 的 DEV-002 验收结论；原始运行数据不回传个人仓库。
 - DEV-002 r4 单一交付包：`DEV-002-MySQL84-runtime-v0.2.0-r4.zip`；源码/镜像/Manifest 绑定 `de0cc7b`，外层 SHA-256 为 `7ff68636ef9ae0d167d2fabde2101f731be45be2d638c2abe2577e72f0b7a7d9`。
 - 凭据加密与密钥管理方案。
 - Guacamole 会话事件同步方式。

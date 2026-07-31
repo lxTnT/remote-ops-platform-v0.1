@@ -41,7 +41,7 @@
 - DEV-001-DEPLOY统一入口已完成并纳入总包：`ubuntu-deploy.sh`在Compose检查时显式展开`validation` profile，但启动目标仍只有MySQL；`validate`才执行迁移、回滚和备份恢复。精确新包已在公司Ubuntu按默认命令复验通过。
 - DEV-002数据库领域模型开发已完成并合入`main`（`50642d3`）：Alembic revision `20260731_0002`，包含9张核心表、UUID `BINARY(16)`、固定/池化归属约束、租约占用槽位约束和审计模型；本地 Docker MySQL 8.4 已通过表属性、外键、索引、UTC、双连接并发、迁移往返和备份恢复检查。
 - DEV-002最终单一交付包为 `DEV-002-MySQL84-runtime-v0.2.0-r4.zip`；源码、镜像和Manifest绑定主线 `de0cc7b`，外层SHA为 `7ff68636ef9ae0d167d2fabde2101f731be45be2d638c2abe2577e72f0b7a7d9`。
-- 用户反馈 r4 已在公司 Ubuntu 完成真实 MySQL 8.4 迁移、回滚、并发约束和备份恢复验收；技术状态通过，但脱敏执行证据尚未回传，R-019 暂不关闭。
+- 用户确认 r4 已在公司 Ubuntu 完成真实 MySQL 8.4 迁移、回滚、并发约束和备份恢复验收；DEV-002 技术验收通过，R-019 已关闭。原始运行数据不回传个人仓库，仅保留脱敏结论。
 - 2026-07-31已完成公司Ubuntu Docker Hub网络检查：DNS可解析，但Registry HTTPS被重置、Auth HTTPS超时；在线拉取方案确认不可用，记录见`docs/development/DEV-001-IMG-network-check-20260731.md`。
 - DEV-001已最终验收；旧包曾使用一次性`COMPOSE_PROFILES=validation` workaround，修复后的精确新包已无需该变量并通过默认`deploy`和`validate`。
 - 准备10家试点医院兼容矩阵和正式上架网络复验资料。
@@ -50,8 +50,7 @@
 ## 下一步
 
 1. 归档DEV-001公司脱敏验收证据并完成本地知识库/飞书状态同步。
-2. 回传并归档 DEV-002 公司 Ubuntu 脱敏验收证据，关闭 R-019。
-3. 正式上架后按最终报告第9节执行换IP强制复验。
+2. 正式上架后按最终报告第9节执行换IP强制复验。
 4. 医院联调前关闭D-024所列FOLLOW_UP门禁。
 
 ## 当前阻塞
@@ -67,5 +66,5 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 ## 本周建议结果
 
 - 在公司环境完成MySQL 8.4 LTS运行时迁移、回滚和备份恢复验证。
-- DEV-002代码开发和公司 Ubuntu 技术验收已完成；待脱敏证据归档后关闭任务，再决定是否启动 INT-001/INT-002、FE-001 和 QA-001 的并行实现。
+- DEV-002代码开发和公司 Ubuntu 技术验收已完成；任务已关闭，可决定是否启动 INT-001/INT-002、FE-001 和 QA-001 的并行实现。
 - 建立D-024 FOLLOW-UP跟踪清单。
