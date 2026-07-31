@@ -37,6 +37,11 @@ def run_migrations_online() -> None:
     )
     with connectable.connect() as connection:
         if connection.dialect.name == "mysql":
+            # MySQL 8.4 implicitly commits DDL.  Run the migration connection
+            # in autocommit mode so Alembic's version-table writes cannot be
+            # rolled back when the connection closes after non-transactional
+            # DDL has completed.
+            connection = connection.execution_options(isolation_level="AUTOCOMMIT")
             connection.exec_driver_sql("SET time_zone = '+00:00'")
         context.configure(
             connection=connection,
