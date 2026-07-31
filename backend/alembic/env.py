@@ -23,6 +23,7 @@ def run_migrations_offline() -> None:
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
         compare_type=True,
+        transaction_per_migration=True,
     )
     with context.begin_transaction():
         context.run_migrations()
@@ -37,7 +38,12 @@ def run_migrations_online() -> None:
     with connectable.connect() as connection:
         if connection.dialect.name == "mysql":
             connection.exec_driver_sql("SET time_zone = '+00:00'")
-        context.configure(connection=connection, target_metadata=target_metadata, compare_type=True)
+        context.configure(
+            connection=connection,
+            target_metadata=target_metadata,
+            compare_type=True,
+            transaction_per_migration=True,
+        )
         with context.begin_transaction():
             context.run_migrations()
 
