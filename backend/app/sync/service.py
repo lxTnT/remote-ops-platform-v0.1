@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import threading
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -19,6 +21,8 @@ from app.sync.provider import (
     FeishuBaseProviderError,
     FeishuBaseRecord,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class FeishuHospitalFieldMapping(BaseModel):
@@ -126,6 +130,7 @@ class FeishuHospitalSyncService:
         lock = _SyncExecutionLock(self.session)
         if not lock.acquire():
             raise SyncAlreadyRunning()
+        run: SyncRun | None = None
         try:
             active_run = self.session.scalar(
                 select(SyncRun.id).where(SyncRun.status == SyncRunStatus.RUNNING).limit(1)
@@ -174,6 +179,12 @@ class FeishuHospitalSyncService:
             self._audit(run, actor_user_id, result=run.status.value)
             self.session.commit()
             return self._result(run)
+        except (SyncAlreadyRunning, SyncSourceUnavailable):
+            raise
+        except Exception as exc:
+            if run is not None:
+                self._finish_failed(run, actor_user_id, _sync_failure_code(exc))
+            raise
         finally:
             lock.release()
 
@@ -311,6 +322,39 @@ class FeishuHospitalSyncService:
         self._audit(
             run, actor_user_id, result=SyncRunStatus.SOURCE_UNAVAILABLE.value, reason=reason
         )
+        self.session.commit()
+
+    def _finish_failed(self, run: SyncRun, actor_user_id: Any, error_code: str) -> None:
+        """Persist a terminal failed run in a fresh transaction after rollback."""
+
+        try:
+            self.session.rollback()
+            run_id = getattr(run, "id", None) or uuid.uuid4()
+            stored_run = self.session.get(SyncRun, run_id)
+            if stored_run is None:
+                stored_run = SyncRun(
+                    id=run_id,
+                    provider=self.provider_name,
+                    trigger=run.trigger,
+                    started_at=getattr(run, "started_at", None) or utcnow(),
+                    status=SyncRunStatus.FAILED,
+                )
+                self.session.add(stored_run)
+            stored_run.status = SyncRunStatus.FAILED
+            stored_run.error_code = error_code
+            stored_run.finished_at = utcnow()
+            self.session.add(
+                SyncError(
+                    sync_run_id=stored_run.id,
+                    error_code=error_code,
+                    message="Sync failed before completion",
+                )
+            )
+            self._audit(stored_run, actor_user_id, result=SyncRunStatus.FAILED.value)
+            self.session.commit()
+        except Exception:
+            self.session.rollback()
+            logger.error("unable to persist failed Feishu sync state")
 
     def _audit(
         self,
@@ -408,6 +452,10 @@ def _parse_source_datetime(value: Any) -> datetime | None:
 
 def _status_enabled(status: str) -> bool:
     return status not in {"DISABLED", "INACTIVE", "ARCHIVED", "DELETED", "0", "FALSE", "停用"}
+
+
+def _sync_failure_code(exc: Exception) -> str:
+    return "SYNC_DATABASE_ERROR" if isinstance(exc, SQLAlchemyError) else "SYNC_FAILED"
 
 
 def get_sync_service(session: Session, provider: FeishuBaseProvider) -> FeishuHospitalSyncService:

@@ -7,6 +7,7 @@ from urllib.error import URLError
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -161,15 +162,21 @@ def test_source_unavailable_keeps_last_successful_cache(sync_context) -> None:
         FeishuHospitalSyncService(session, _provider([_record(1)]), settings=settings).sync()
 
     unavailable = FakeFeishuBaseProvider([], error=FeishuBaseProviderError("provider_unavailable"))
+    with session_factory() as session, pytest.raises(SyncSourceUnavailable):
+        FeishuHospitalSyncService(session, unavailable, settings=settings).sync()
+
     with session_factory() as session:
-        with pytest.raises(SyncSourceUnavailable):
-            FeishuHospitalSyncService(session, unavailable, settings=settings).sync()
         hospital = session.scalar(
             select(Hospital).where(Hospital.external_hospital_id == "hospital-redacted-1")
         )
         run = session.scalar(select(SyncRun).order_by(SyncRun.started_at.desc()))
+        errors = list(
+            session.scalars(select(SyncError).where(SyncError.sync_run_id == run.id)).all()
+        )
         assert hospital is not None and hospital.enabled is True
         assert run is not None and run.status == SyncRunStatus.SOURCE_UNAVAILABLE
+        assert run.finished_at is not None
+        assert errors and errors[0].error_code == "SYNC_SOURCE_UNAVAILABLE"
 
 
 def test_duplicate_trigger_is_rejected_without_creating_a_bad_run(sync_context) -> None:
@@ -187,6 +194,38 @@ def test_duplicate_trigger_is_rejected_without_creating_a_bad_run(sync_context) 
         with pytest.raises(SyncAlreadyRunning):
             FeishuHospitalSyncService(session, _provider([_record(1)]), settings=settings).sync()
         assert session.scalar(select(func.count(SyncRun.id))) == 1
+
+
+def test_unexpected_failure_is_persisted_as_failed_and_lock_is_released(
+    sync_context, monkeypatch
+) -> None:
+    session_factory, settings = sync_context
+    with session_factory() as session:
+        service = FeishuHospitalSyncService(session, _provider([_record(1)]), settings=settings)
+
+        def fail_deactivation(_run: SyncRun, _seen: set[str]) -> None:
+            raise SQLAlchemyError("synthetic database failure")
+
+        monkeypatch.setattr(service, "_deactivate_missing", fail_deactivation)
+        with pytest.raises(SQLAlchemyError):
+            service.sync()
+
+    with session_factory() as session:
+        run = session.scalar(select(SyncRun).order_by(SyncRun.started_at.desc()))
+        assert run is not None
+        errors = list(
+            session.scalars(select(SyncError).where(SyncError.sync_run_id == run.id)).all()
+        )
+        assert run.status == SyncRunStatus.FAILED
+        assert run.error_code == "SYNC_DATABASE_ERROR"
+        assert run.finished_at is not None
+        assert errors and errors[0].error_code == "SYNC_DATABASE_ERROR"
+
+    with session_factory() as session:
+        result = FeishuHospitalSyncService(
+            session, _provider([_record(1)]), settings=settings
+        ).sync()
+        assert result.status == SyncRunStatus.SUCCEEDED
 
 
 def test_configured_field_mapping_is_used(sync_context) -> None:

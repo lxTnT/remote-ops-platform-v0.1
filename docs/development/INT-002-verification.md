@@ -15,7 +15,7 @@ python -m mypy --config-file backend/pyproject.toml backend/app
 
 ## 结果
 
-- pytest：34 passed，6 skipped；跳过项为未提供的本地 MySQL 8.4 运行时检查。
+- pytest：36 passed，6 skipped；跳过项为未提供的本地 MySQL 8.4 运行时检查。
 - Ruff check：通过。
 - Ruff format check：通过。
 - mypy：通过，检查 23 个后端源文件。
