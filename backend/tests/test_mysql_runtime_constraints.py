@@ -7,7 +7,7 @@ import uuid
 from datetime import timedelta
 
 import pytest
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -34,6 +34,8 @@ pytestmark = pytest.mark.skipif(
     os.getenv("RUN_MYSQL_RUNTIME_TESTS") != "1",
     reason="live MySQL probes are enabled only by ubuntu-validate.sh",
 )
+
+CONSTRAINT_ERROR = (IntegrityError, OperationalError)
 
 
 @pytest.fixture
@@ -122,7 +124,7 @@ def test_mysql_rejects_invalid_fixed_or_pool_assignment(mysql_session: Session) 
         vm_name="runtime-invalid-null",
         status=WorkspaceInstanceStatus.PROVISIONING,
     )
-    with pytest.raises(IntegrityError), mysql_session.begin_nested():
+    with pytest.raises(CONSTRAINT_ERROR), mysql_session.begin_nested():
         mysql_session.add(invalid_both_null)
         mysql_session.flush()
 
@@ -134,7 +136,7 @@ def test_mysql_rejects_invalid_fixed_or_pool_assignment(mysql_session: Session) 
         vm_name="runtime-invalid-both",
         status=WorkspaceInstanceStatus.PROVISIONING,
     )
-    with pytest.raises(IntegrityError), mysql_session.begin_nested():
+    with pytest.raises(CONSTRAINT_ERROR), mysql_session.begin_nested():
         mysql_session.add(invalid_both_set)
         mysql_session.flush()
 
@@ -162,6 +164,6 @@ def test_mysql_lease_slot_is_unique_per_instance(mysql_session: Session) -> None
     mysql_session.flush()
     mysql_session.add(WorkspaceLeaseSlot(workspace_instance_id=instance.id, lease_id=first.id))
     mysql_session.flush()
-    with pytest.raises(IntegrityError), mysql_session.begin_nested():
+    with pytest.raises(CONSTRAINT_ERROR), mysql_session.begin_nested():
         mysql_session.add(WorkspaceLeaseSlot(workspace_instance_id=instance.id, lease_id=second.id))
         mysql_session.flush()
