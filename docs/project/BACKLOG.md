@@ -43,7 +43,7 @@ Phase 0已按D-024退出：
 | DEV-001-PKG | P0 | 将DEV-001代码与镜像物料组装为单一公司交付ZIP | Phase 1开发任务/项目经理 | DONE | 修复后唯一总包已通过SHA、Manifest、源码绑定和无嵌套ZIP校验，并在公司Ubuntu验证 |
 | DEV-001-DEPLOY | P0 | 增加Ubuntu单节点统一部署入口 | Phase 1开发任务/项目经理 | DONE | profile检查缺陷已修复；精确新包默认`deploy`已在公司Ubuntu验证通过 |
 | DEV-001-DB | P0 | MySQL 8.4空库迁移、回滚与备份恢复验收 | 公司执行环境/DEV-001 | DONE | 精确新包`validate`已在公司Ubuntu完成迁移往返、备份恢复、后端测试和状态检查 |
-| DEV-002 | P0 | 数据库迁移与核心领域模型 | 后端开发任务 | IN_PROGRESS | 修复已合入`50642d3`、revision `20260731_0002`；本地MySQL 8.4运行时探针和r2交付包已通过，待公司MySQL 8.4运行时验收 |
+| DEV-002 | P0 | 数据库迁移与核心领域模型 | 后端开发任务 | IN_PROGRESS | 修复已合入`50642d3`、交付包r4绑定`de0cc7b`；公司Ubuntu技术验收已通过（用户反馈），待脱敏证据归档后关闭 |
 | INT-001 | P1 | 飞书OAuth登录 | 集成开发任务 | TODO | 依赖DEV-001 |
 | INT-002 | P1 | 飞书多维表格医院主数据同步 | 集成开发任务 | TODO | 依赖DEV-001、DEV-002 |
 | FE-001 | P1 | 医院目录和远程环境页面 | 前端开发任务 | TODO | 依赖DEV-001、DEV-002 |
