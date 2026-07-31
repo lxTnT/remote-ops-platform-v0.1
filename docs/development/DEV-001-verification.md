@@ -8,7 +8,7 @@
 - 正式修复仅在配置检查中显式展开 `validation` profile；`deploy` 仍执行 `docker compose up -d mysql`，不会启动 validator，正式命令不再需要临时环境变量。
 - 个人 Docker 29.6.2 复验：默认 `config --images` 只返回 `mysql:8.4`；显式 `--profile validation config --images` 同时返回 `mysql:8.4` 和 `remote-ops/backend-validator:0.1.0-r4`。三个 Ubuntu Bash 脚本语法、LF 行尾、禁止 pull/build 及 mysql-only 启动路径检查均通过。
 - 修复回归验证：后端 pytest 11 passed/覆盖率 96%，Ruff check/format、mypy、Alembic 离线升级/回滚均通过；前端测试 2 passed，lint/typecheck/format/build 和两次 npm audit 均通过且为 0 vulnerabilities。Ubuntu 验收容器统一使用 `python -m pytest`，确保覆盖率采集指向镜像工作目录中的源码而不是已安装副本。
-- 上述公司证据属于旧包运行事实。修复后重新生成的精确总包仍需在公司 Ubuntu 使用默认命令复验，不能将 workaround 结果写成新包 PASS。
+- 2026-07-31 用户确认：修复后的精确总包已在公司 Ubuntu 使用默认命令 `deploy`、`validate` 和 `status` 验收通过，不再设置 `COMPOSE_PROFILES`。原始脱敏日志保留在公司环境，未带回个人电脑。
 
 > 交付修正：r3 仅覆盖个人电脑 Windows PowerShell 本地验证。根据项目的公司执行环境约束，r4 增加 Ubuntu 24.04 执行手册和 MySQL 8.4 运行时验收脚本；r4 才是面向公司 Ubuntu VM 的交付包。
 
@@ -40,7 +40,7 @@
 - 可复现的 MySQL 8.4 版本/配置查询、Alembic 往返迁移以及 `mysqldump` 备份恢复命令。
 
 因此本件已完成 8.4 代码与配置基线调整，但不把未执行的实例测试报告为 PASS。应在具备 Docker 的受控开发/验收机上补跑 MySQL 8.4 迁移与备份恢复步骤。
-真实 MySQL 8.4 空库升级、回滚、再升级和备份恢复是 DEV-001 的保留验收门禁；在该门禁完成前，DEV-001 **不能完整验收**。
+真实 MySQL 8.4 空库升级、回滚、再升级和备份恢复已由公司执行环境完成；DEV-001 运行时验收门禁关闭。
 
 ### 与原 8.0 开发配置的差异
 
@@ -114,4 +114,4 @@
 
 ## 验收结论
 
-代码、配置、单元测试、静态检查、前端构建和 Alembic 离线 SQL 基线可供项目经理复审。但由于真实 MySQL 8.4 空库升级/回滚/再升级及备份恢复未执行，DEV-001 当前结论是 **代码修正完成，不具备完整验收条件**。
+代码、配置、单元测试、静态检查、前端构建、Alembic 离线 SQL 及公司 Ubuntu 真实 MySQL 8.4 运行时验证均已完成。DEV-001 当前结论为 **PASS**；旧包 profile workaround 仅作为缺陷定位记录，修复后精确总包已按默认命令通过。

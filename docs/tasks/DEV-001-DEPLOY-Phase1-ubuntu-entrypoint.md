@@ -2,7 +2,7 @@
 
 ## 状态与目标
 
-- 状态：公司 Ubuntu 已完成旧包运行验收；默认命令 profile 缺陷已修复，新总包待公司侧按原命令复验。
+- 状态：DONE；修复后的精确总包已在公司 Ubuntu 按默认命令复验通过。
 - 目标：让公司执行人员通过一个安全、幂等、可审查的 Bash 入口完成 Phase 1 前置检查、离线镜像导入、Compose 配置检查和 MySQL 8.4 启动。
 - 范围：只操作总 ZIP 解包后的 Phase 1 目录，不连接医院网络，不操作 P0 Guacamole MySQL 8.0。
 - 运维形态：本任务只实现 Ubuntu 24.04 单节点、可审查、幂等的 Bash 入口；不引入 Ansible，也不要求 Ubuntu 安装 Python/Ansible。Ansible 作为未来多节点/多环境运维阶段候选，不纳入本总包。
@@ -32,4 +32,4 @@ bash deploy/dev/scripts/ubuntu-deploy.sh help
 - 本机 Bash 语法、路径边界、镜像 SHA 校验逻辑、Compose profile 展开和禁止下载/构建静态检查：已完成。
 - 个人 Docker 镜像构建和容器测试：已完成。
 - 公司 Ubuntu 旧包证据：Ubuntu 24.04.4、Docker 29.1.3、Compose 2.40.3；临时设置 `COMPOSE_PROFILES=validation` 后，离线镜像导入、MySQL 8.4 启动、迁移/回滚/再升级、备份恢复、后端测试及状态检查均由执行人员报告 PASS。
-- 修复后的新总包：默认命令不再需要临时变量；精确新包在公司 Ubuntu 的再次执行仍待完成，不得把旧包 workaround 记录为新包 PASS。
+- 修复后的新总包：默认命令不需要临时变量，已在公司 Ubuntu 完成 `deploy`、`validate` 和 `status` 验证。旧包 workaround 仅作为缺陷定位证据保留。

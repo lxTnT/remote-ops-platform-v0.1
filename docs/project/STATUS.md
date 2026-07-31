@@ -33,21 +33,21 @@
 
 ## Phase 1正在进行
 
-- DEV-001前后端基础工程已通过项目经理代码审查并合入`main`：Vue 3、FastAPI、MySQL 8.4配置、Alembic迁移及测试基线已建立。
+- DEV-001前后端基础工程已通过项目经理代码审查并合入`main`：Vue 3、FastAPI、MySQL 8.4配置、Alembic迁移及测试基线已建立；精确新总包已在公司Ubuntu完成默认命令验收。
 - 已发现并纠正r3交付包未覆盖Ubuntu 24.04执行端的问题；r4已加入Ubuntu执行手册、前置检查和MySQL 8.4运行时验收脚本。
 - DEV-001-IMG已登记：公司Ubuntu不下载镜像，需从独立Docker构建环境离线交付`linux/amd64`镜像包后再执行DEV-001-DB。
-- DEV-001-IMG个人Docker构建、`linux/amd64`镜像导出、Manifest/SHA/revision校验已完成；公司Ubuntu导入和运行验收仍待执行。
-- DEV-001-PKG已生成单一总交付ZIP，包内直接包含代码、根级`deploy/`、离线镜像TAR、Manifest/SHA、源码绑定和公司交付说明；公司工作机不再接收多个最终压缩包。
-- DEV-001-DEPLOY统一入口已完成并纳入总包：`ubuntu-deploy.sh`在Compose检查时显式展开`validation` profile，但启动目标仍只有MySQL；`validate`才执行迁移、回滚和备份恢复。修复后精确新包需在公司Ubuntu按默认命令复验。
+- DEV-001-IMG个人Docker构建、`linux/amd64`镜像导出、Manifest/SHA/revision校验已完成；公司Ubuntu导入和运行验收已完成。
+- DEV-001-PKG已生成修复后的单一总交付ZIP，包内直接包含代码、根级`deploy/`、离线镜像TAR、Manifest/SHA、源码绑定和公司交付说明；公司工作机不再接收多个最终压缩包。
+- DEV-001-DEPLOY统一入口已完成并纳入总包：`ubuntu-deploy.sh`在Compose检查时显式展开`validation` profile，但启动目标仍只有MySQL；`validate`才执行迁移、回滚和备份恢复。精确新包已在公司Ubuntu按默认命令复验通过。
 - 2026-07-31已完成公司Ubuntu Docker Hub网络检查：DNS可解析，但Registry HTTPS被重置、Auth HTTPS超时；在线拉取方案确认不可用，记录见`docs/development/DEV-001-IMG-network-check-20260731.md`。
-- DEV-001尚未最终验收；旧包公司验收使用过一次性`COMPOSE_PROFILES=validation` workaround，修复后精确新包的默认`deploy`和`validate`结果仍需回传，完成后方可关闭DEV-001。
+- DEV-001已最终验收；旧包曾使用一次性`COMPOSE_PROFILES=validation` workaround，修复后的精确新包已无需该变量并通过默认`deploy`和`validate`。
 - 准备10家试点医院兼容矩阵和正式上架网络复验资料。
 - 跟踪正式上架换IP后的网络准入、热点医院验证及全量Windows授权。
 
 ## 下一步
 
-1. 在公司执行环境完成DEV-001-DB：MySQL 8.4空库迁移、回滚与备份恢复验证。
-2. 验收DEV-001并启动DEV-002数据库迁移与核心领域模型。
+1. 归档DEV-001公司脱敏验收证据并完成本地知识库/飞书状态同步。
+2. 启动DEV-002数据库迁移与核心领域模型。
 3. 正式上架后按最终报告第9节执行换IP强制复验。
 4. 医院联调前关闭D-024所列FOLLOW_UP门禁。
 

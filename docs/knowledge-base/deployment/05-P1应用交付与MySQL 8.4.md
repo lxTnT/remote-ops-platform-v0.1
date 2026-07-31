@@ -2,7 +2,7 @@
 
 最后验证：2026-07-31
 
-状态：代码、离线镜像和修复后单一总交付包检查完成；旧包运行时已验收，修复后精确新包仍待公司Ubuntu默认命令复验
+状态：代码、离线镜像和修复后单一总交付包检查完成；精确新包已在公司Ubuntu默认命令验收通过
 
 ## 交付内容
 
@@ -23,7 +23,7 @@ Phase 1基础工程包含Vue 3前端、FastAPI后端、SQLAlchemy 2、Alembic、
 
 ## 当前门禁
 
-旧包已在公司Ubuntu完成真实MySQL 8.4验收，但`deploy`使用过一次性`COMPOSE_PROFILES=validation` workaround。修复后精确新包仍需在公司Ubuntu按默认命令执行`deploy`和`validate`；完成前DEV-001不能最终关闭。
+旧包曾在公司Ubuntu使用一次性`COMPOSE_PROFILES=validation` workaround；修复后的精确新包已无需该变量，并完成默认`deploy`、`validate`和`status`验收。原始脱敏执行证据保留在公司环境。
 
 ## 关键经验
 
