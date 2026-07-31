@@ -47,7 +47,7 @@ Phase 0已按D-024退出：
 | INT-001 | P1 | 飞书OAuth登录 | 集成开发任务 | IN_PROGRESS | 本地实现与脱敏自动化验证完成；待公司受控环境注入配置并验收；依赖DEV-001、DEV-002；禁止真实凭据入库 |
 | INT-002 | P1 | 飞书多维表格医院主数据同步 | 集成开发任务 | IN_PROGRESS | 本地实现已合入`main`（`b7ea038`、`7707f4b`、`7a8bdf1`），36 passed、6 skipped；待真实飞书配置、权限、定时部署和受控环境联调；飞书为唯一主数据源 |
 | INT-003 | P1 | 远程环境配置接口 | 后端集成开发任务 | DONE | `f0d0b44`、`ce84493`已合入；44 passed、6 skipped，Ruff/format/mypy通过；未执行受控环境联调 |
-| FE-001 | P1 | 医院目录和远程环境页面 | 前端开发任务 | IN_PROGRESS | 前端本地门禁已通过；INT-003已合入，需移除PATCH旧`hospital_id`字段并完成前后端联调回验 |
+| FE-001 | P1 | 医院目录和远程环境页面 | 前端开发任务 | DONE | `cbbc6a0`、`89c3f9b`、`bdad8b5`、`17ff6ad`已合入；17 tests、typecheck、lint、build通过；受控环境联调待后续阶段 |
 | QA-001 | P1 | 状态机、权限、幂等和并发测试基线 | 测试开发任务 | IN_PROGRESS | 任务书已建立；随INT-001/INT-002并行建立质量门禁 |
 
 ## 待用户提供
