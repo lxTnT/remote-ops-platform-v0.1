@@ -23,11 +23,12 @@
 
 ## 3. 传输到 Ubuntu VM
 
-1. 从公司工作机将总包内的 Ubuntu 执行目录传输到目标 Ubuntu VM。
-2. 在 Ubuntu 上再次校验总包内 Manifest 和 SHA-256。
-3. 对离线镜像执行 `docker load`；不得执行 `docker pull` 或 `docker build`。
-4. 按执行手册启动、迁移、备份恢复和回滚验证。
-5. 将脱敏的命令结果、版本、状态和失败信息保存到公司执行结果目录。
+1. 从公司工作机将总包解包到新的版本目录，不覆盖旧版本和旧执行结果。
+2. 在 Ubuntu 上按总包 `MANIFEST-SHA256.txt` 再次校验全部文件。
+3. 进入总包根目录执行 `bash deploy/dev/scripts/ubuntu-deploy.sh deploy`；入口负责前置检查、`.env` 检查、离线镜像校验/导入、Compose 配置检查和 MySQL 启动。
+4. 需要执行迁移、回滚、备份恢复时，再显式执行 `bash deploy/dev/scripts/ubuntu-deploy.sh validate`。
+5. 查看状态或停止服务使用 `status`/`down`；`down` 默认保留数据卷。
+6. 将脱敏的命令结果、版本、状态和失败信息保存到公司执行结果目录。
 
 ## 4. 交付门禁
 
@@ -35,3 +36,4 @@
 - 未在 Ubuntu 执行的项目必须标记为“待验证”。
 - 真实凭据和医院环境数据只在公司环境创建和保存，不回传个人电脑或 Git。
 - 总 ZIP、外层校验值、版本和源码提交必须一一绑定。
+- 统一入口禁止 `docker pull`、`docker build`，且不会自动执行破坏性数据库操作。

@@ -11,6 +11,7 @@
 - 公司工作机只接收一个总 ZIP，可附带一个外层 `.sha256` 文件。
 - 代码 ZIP 和镜像 ZIP仅作为本机构建中间物料，不进入最终总包，也不放入最终 handoff 目录。
 - 总包内直接包含代码目录、Ubuntu 执行目录、镜像 TAR、镜像 Manifest/SHA/SOURCE-COMMIT、交付说明和总包逐文件 Manifest。
+- 总包内的 `deploy/dev/scripts/ubuntu-deploy.sh` 是公司侧统一部署入口，负责前置检查、`.env` 检查、镜像校验/导入、Compose 配置和 MySQL 启动。
 - 镜像仅包括 `mysql:8.4` 与 `remote-ops/backend-validator:0.1.0-r4`，目标平台为 `linux/amd64`。
 - 不包含独立 `python:3.12-slim`、前端运行时、Guacamole、guacd、P0 MySQL 8.0、真实 `.env` 或任何 Secret。
 

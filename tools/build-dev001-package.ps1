@@ -26,10 +26,12 @@ $paths += @(
     'deploy/dev/UBUNTU-24.04-RUNBOOK.md',
     'deploy/dev/scripts/ubuntu-preflight.sh',
     'deploy/dev/scripts/ubuntu-validate.sh',
+    'deploy/dev/scripts/ubuntu-deploy.sh',
     'docs/tasks/DEV-001-IMG-Phase1-offline-images.md',
     'docs/development/DEV-001-IMG-static-validation-20260731.md',
     'docs/delivery/DELIVERY-TO-COMPANY.md',
     'docs/tasks/DEV-001-PKG-Phase1-consolidated-delivery.md',
+    'docs/tasks/DEV-001-DEPLOY-Phase1-ubuntu-entrypoint.md',
     'tools/build-dev001-consolidated-package.ps1'
 )
 $paths = $paths | Sort-Object -Unique

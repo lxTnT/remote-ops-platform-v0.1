@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+root_dir="$(cd "$script_dir/../../.." && pwd)"
+compose_file="$root_dir/deploy/dev/docker-compose.yml"
+env_file="$root_dir/.env"
+images_dir="$root_dir/images"
+preflight_script="$script_dir/ubuntu-preflight.sh"
+validate_script="$script_dir/ubuntu-validate.sh"
+mysql_image='mysql:8.4'
+backend_image='remote-ops/backend-validator:0.1.0-r4'
+
+fail() {
+  printf 'RESULT: FAIL\nREASON: %s\n' "$1" >&2
+  exit 1
+}
+
+on_error() {
+  local status=$?
+  printf 'RESULT: FAIL\nREASON: command failed with exit %s\n' "$status" >&2
+  exit "$status"
+}
+
+trap on_error ERR
+
+usage() {
+  cat <<'EOF'
+Usage: ubuntu-deploy.sh [deploy|validate|status|down|help]
+
+deploy    Run Ubuntu preflight, validate .env and offline images, load images,
+          check Compose configuration, start MySQL 8.4 and wait for health.
+validate  Run Ubuntu preflight and the explicit MySQL migration/rollback/
+          backup-restore validation script.
+status    Show Compose service status without changing data.
+down      Stop the Compose project and preserve the MySQL data volume.
+help      Show this help.
+EOF
+}
+
+run_preflight() {
+  [[ -x "$preflight_script" || -f "$preflight_script" ]] || fail "missing preflight script: $preflight_script"
+  bash "$preflight_script"
+}
+
+check_env() {
+  [[ -f "$env_file" ]] || fail '.env is missing; create it with company-only values and mode 600'
+  [[ "$(stat -c '%a' "$env_file")" == '600' ]] || fail '.env must have mode 600'
+  if grep -Eq 'local-development-only|local-root-development-only|<业务库密码>|<根密码>|<密码>|CHANGE_ME|change-me' "$env_file"; then
+    fail 'example or placeholder passwords remain in .env'
+  fi
+}
+
+compose() {
+  docker compose --env-file "$env_file" -f "$compose_file" "$@"
+}
+
+check_compose_config() {
+  compose config --quiet
+  local configured_images
+  configured_images="$(compose config --images)"
+  grep -Fxq "$mysql_image" <<<"$configured_images" || fail "Compose does not select $mysql_image"
+  grep -Fxq "$backend_image" <<<"$configured_images" || fail "Compose does not select $backend_image"
+}
+
+check_image_platform() {
+  local image="$1"
+  local platform
+  platform="$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')"
+  [[ "$platform" == 'linux/amd64' ]] || fail "$image platform is $platform, expected linux/amd64"
+}
+
+load_offline_images() {
+  [[ -d "$images_dir" ]] || fail "missing offline images directory: $images_dir"
+  [[ -f "$images_dir/IMAGE-BUNDLE-MANIFEST.md" ]] || fail 'missing IMAGE-BUNDLE-MANIFEST.md'
+  [[ -f "$images_dir/IMAGE-BUNDLE-SHA256SUMS.txt" ]] || fail 'missing IMAGE-BUNDLE-SHA256SUMS.txt'
+  [[ -f "$images_dir/IMAGE-BUNDLE-SOURCE-COMMIT.txt" ]] || fail 'missing IMAGE-BUNDLE-SOURCE-COMMIT.txt'
+  [[ -f "$images_dir/mysql-8.4.tar" ]] || fail 'missing mysql-8.4.tar'
+  [[ -f "$images_dir/backend-validator-0.1.0-r4.tar" ]] || fail 'missing backend-validator-0.1.0-r4.tar'
+
+  (cd "$images_dir" && sha256sum -c IMAGE-BUNDLE-SHA256SUMS.txt)
+  docker load --input "$images_dir/mysql-8.4.tar"
+  docker load --input "$images_dir/backend-validator-0.1.0-r4.tar"
+  check_image_platform "$mysql_image"
+  check_image_platform "$backend_image"
+}
+
+wait_for_mysql() {
+  local container_id health
+  container_id="$(compose ps -q mysql)"
+  [[ -n "$container_id" ]] || fail 'MySQL container was not created'
+  health='starting'
+  for _ in $(seq 1 60); do
+    health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}starting{{end}}' "$container_id")"
+    [[ "$health" == 'healthy' ]] && return 0
+    sleep 2
+  done
+  fail "MySQL healthcheck did not reach healthy: $health"
+}
+
+deploy() {
+  run_preflight
+  check_env
+  load_offline_images
+  check_compose_config
+  compose up -d mysql
+  wait_for_mysql
+  printf 'ACTION: deploy\nRESULT: PASS\n'
+}
+
+validate() {
+  run_preflight
+  check_env
+  [[ -x "$validate_script" || -f "$validate_script" ]] || fail "missing validation script: $validate_script"
+  bash "$validate_script"
+  printf 'ACTION: validate\nRESULT: PASS\n'
+}
+
+status() {
+  run_preflight
+  check_env
+  compose ps
+  printf 'ACTION: status\nRESULT: PASS\n'
+}
+
+down() {
+  run_preflight
+  check_env
+  compose down
+  printf 'ACTION: down\nRESULT: PASS\nNOTE: mysql84-data volume was preserved\n'
+}
+
+case "${1:-deploy}" in
+  deploy) deploy ;;
+  validate) validate ;;
+  status) status ;;
+  down) down ;;
+  help|-h|--help) usage ;;
+  *) fail "unknown subcommand: $1 (use help)" ;;
+esac

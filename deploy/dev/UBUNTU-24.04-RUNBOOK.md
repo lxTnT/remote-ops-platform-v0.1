@@ -6,7 +6,7 @@
 
 个人电脑只生成并审查版本化 ZIP、Manifest 和 SHA-256；公司工作机先校验 ZIP，再传输到 Ubuntu VM。真实 `.env`、数据库密码、Token、医院地址和运行证据只在公司环境创建。
 
-本包是 Phase 1 基础工程和 MySQL 8.4 验收包，不包含 Docker 镜像、真实凭据或医院配置。公司 Ubuntu 不执行镜像下载；`mysql:8.4` 和 `remote-ops/backend-validator:0.1.0-r4` 必须由独立 Docker 构建环境制作离线镜像包后传入。
+本包是 Phase 1 基础工程和 MySQL 8.4 验收包，包含离线镜像 TAR、真实凭据或医院配置以外的全部执行物料。公司 Ubuntu 不执行镜像下载或构建；`mysql:8.4` 和 `remote-ops/backend-validator:0.1.0-r4` 已由独立 Docker 构建环境制作并随唯一总 ZIP 传入。
 
 ## 2. 安装 Ubuntu 基础组件
 
@@ -47,26 +47,17 @@ sudo systemctl enable --now systemd-timesyncd
 
 Python、Node.js、npm 以及前端/后端构建工具属于应用构建环境，不加入 Ubuntu 宿主机基线。后端验收由 `backend-validator` 容器执行；正式前端和后端镜像在后续任务中构建后离线交付。
 
-### 2.2 导入 Phase 1 离线镜像包
+### 2.2 使用统一部署入口
 
-不要在 Ubuntu 执行 `docker pull`。先由 `DEV-001-IMG` 在有 Docker 和外网的独立构建环境制作镜像包，再通过公司工作机传输到 Ubuntu。导入命令以实际镜像包中的 `IMAGE-BUNDLE-MANIFEST.md` 和 `IMAGE-BUNDLE-SHA256SUMS.txt` 为准，基本流程如下：
+总 ZIP 解包后，不要手工判断步骤，也不要在 Ubuntu 执行 `docker pull` 或 `docker build`。统一入口会完成前置检查、`.env` 检查、镜像 Manifest/SHA 校验、`docker load`、Compose 配置检查、MySQL 启动和健康检查：
 
 ```bash
-cd /srv/transfer/phase1-images
-sha256sum -c IMAGE-BUNDLE-SHA256SUMS.txt
-cat IMAGE-BUNDLE-SOURCE-COMMIT.txt
-unzip -q remote-ops-platform-phase1-images-v<版本>-linux-amd64.zip -d /tmp/phase1-images
-cd /tmp/phase1-images
-sha256sum -c IMAGE-BUNDLE-SHA256SUMS.txt
-cmp IMAGE-BUNDLE-SOURCE-COMMIT.txt /srv/transfer/phase1-images/IMAGE-BUNDLE-SOURCE-COMMIT.txt
-sudo docker load --input /tmp/phase1-images/mysql-8.4.tar
-sudo docker load --input /tmp/phase1-images/backend-validator-0.1.0-r4.tar
-sudo docker image inspect mysql:8.4 --format '{{.RepoTags}} {{.Id}}'
-sudo docker image inspect remote-ops/backend-validator:0.1.0-r4 --format '{{.RepoTags}} {{.Id}}'
-sudo docker image inspect remote-ops/backend-validator:0.1.0-r4 --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}'
+cd /opt/remote-ops-platform/phase1
+bash deploy/dev/scripts/ubuntu-deploy.sh help
+bash deploy/dev/scripts/ubuntu-deploy.sh deploy
 ```
 
-SHA 校验失败、镜像标签或平台不符合 Manifest，或 revision 标签与代码包 `.head.txt` 不一致时立即停止。镜像 TAR 不提交 Git，也不与代码 ZIP 混合交付。
+失败时记录 `RESULT: FAIL` 和 `REASON`，修复问题后从 `deploy` 重新执行。`deploy` 不执行迁移、回滚或备份恢复。
 
 ## 3. Ubuntu 前置条件
 
@@ -91,7 +82,7 @@ sha256sum -c DEV-001-Phase1-foundation-v0.1.0-r4.zip.sha256
 mkdir -p /opt/remote-ops-platform/phase1
 unzip -q DEV-001-Phase1-foundation-v0.1.0-r4.zip -d /opt/remote-ops-platform/phase1
 cd /opt/remote-ops-platform/phase1
-sha256sum -c DEV-001-Phase1-foundation-v0.1.0-r4.manifest.sha256
+sha256sum -c MANIFEST-SHA256.txt
 ```
 
 校验失败立即停止，不解包、不启动服务，并将脱敏错误信息回传。
@@ -124,16 +115,10 @@ Ubuntu 宿主机不创建 Python 虚拟环境，也不执行 `npm ci`。`ubuntu-
 
 ## 7. 运行自动化验收
 
-先执行前置检查：
+执行 MySQL 8.4 运行时验收（显式子命令）：
 
 ```bash
-bash deploy/dev/scripts/ubuntu-preflight.sh
-```
-
-执行 MySQL 8.4 运行时验收：
-
-```bash
-bash deploy/dev/scripts/ubuntu-validate.sh
+bash deploy/dev/scripts/ubuntu-deploy.sh validate
 ```
 
 脚本会验证 Compose 配置、MySQL 版本/引擎/字符集/时区、Alembic 升级→回滚→再升级、mysqldump 备份恢复和后端测试。脚本只操作 `remote-ops-dev` Compose 项目的业务开发库，不操作 P0 Guacamole MySQL 8.0。
@@ -148,7 +133,8 @@ DEV-001 只提供 MySQL 8.4 开发容器和一次性后端验证容器，不在 
 
 ```bash
 cd /opt/remote-ops-platform/phase1
-docker compose --env-file .env -f deploy/dev/docker-compose.yml down
+bash deploy/dev/scripts/ubuntu-deploy.sh status
+bash deploy/dev/scripts/ubuntu-deploy.sh down
 ```
 
-`down` 默认保留 `mysql84-data` 卷。删除数据库卷、恢复快照或覆盖安装前，必须由项目经理确认备份和回滚证据已保存。P0 Guacamole 使用独立 Compose 项目和数据卷，禁止在本任务中操作。
+`down` 默认保留 `mysql84-data` 卷，不删除数据。删除数据库卷、恢复快照或覆盖安装前，必须由项目经理确认备份和回滚证据已保存。P0 Guacamole 使用独立 Compose 项目和数据卷，禁止在本任务中操作。
