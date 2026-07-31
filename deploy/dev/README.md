@@ -1,8 +1,9 @@
 # 本地 MySQL 8.4 LTS 开发环境
 
-- `mysql` 是 V1 新建业务数据库的默认开发服务，使用 MySQL 8.4 LTS 版本系列。
-- 服务只绑定本机回环地址，并显式使用 InnoDB、`utf8mb4` 和 UTC。
-- 密码只从未跟踪的仓库根目录 `.env` 注入。
+- `mysql` 是 DEV-002 新建业务数据库的隔离开发服务，使用 MySQL 8.4 LTS 版本系列。
+- 默认 Compose 项目为 `remote-ops-dev002`，数据库为 `remote_ops_dev002`，卷为 `dev002-mysql84-data`；不发布宿主机端口，验证器通过 Compose 网络访问 MySQL。
+- 服务显式使用 InnoDB、`utf8mb4` 和 UTC，并拒绝复用 P1 的 `remote-ops-dev`、`mysql84-data` 或 `remote_ops`。
+- 密码只从未跟踪的仓库根目录 `.env` 注入；项目名和数据库名可显式设置，但不能指向 P1 或 Guacamole POC。
 - 本配置不连接、升级或备份 P0 Guacamole 的隔离 MySQL 8.0 实例。
 
 ## 公司 Ubuntu 统一入口
@@ -29,4 +30,4 @@ bash deploy/dev/scripts/ubuntu-deploy.sh status
 bash deploy/dev/scripts/ubuntu-deploy.sh down
 ```
 
-`down` 默认保留 `mysql84-data` 数据卷。所有子命令失败均输出 `RESULT: FAIL` 与 `REASON`；成功输出 `RESULT: PASS`。公司 Ubuntu 不执行 `docker pull` 或 `docker build`。
+`down` 默认保留 `dev002-mysql84-data` 数据卷。所有子命令失败均输出 `RESULT: FAIL` 与 `REASON`；成功输出 `RESULT: PASS`。公司 Ubuntu 不执行 `docker pull` 或 `docker build`。

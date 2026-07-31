@@ -30,6 +30,8 @@
 5. 查看状态或停止服务使用 `status`/`down`；`down` 默认保留数据卷。
 6. 将脱敏的命令结果、版本、状态和失败信息保存到公司执行结果目录。
 
+DEV-002 的默认 Compose 项目、卷和数据库分别为 `remote-ops-dev002`、`dev002-mysql84-data` 和 `remote_ops_dev002`。入口脚本拒绝显式复用 P1 的 `remote-ops-dev`、`mysql84-data` 或 `remote_ops`，也不得连接 Guacamole POC 数据库。
+
 ## 4. 交付门禁
 
 - 个人构建通过不等于公司 Ubuntu 验收通过。
