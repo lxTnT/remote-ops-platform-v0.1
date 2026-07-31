@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from fastapi.testclient import TestClient
@@ -236,7 +237,14 @@ def test_validation_conflict_pool_and_operator_permissions(remote_context) -> No
             json={"hospital_id": str(different_hospital)},
         )
         assert changed.status_code == 422
-        assert changed.json()["error"]["code"] == "REMOTE_ENVIRONMENT_HOSPITAL_IMMUTABLE"
+        assert changed.json()["error"]["code"] == "VALIDATION_ERROR"
+
+        null_status = client.patch(
+            f"/api/v1/remote-environments/{first.json()['id']}",
+            json={"status": None},
+        )
+        assert null_status.status_code == 422
+        assert null_status.json()["error"]["code"] == "VALIDATION_ERROR"
 
     with _client(factory, user=operator) as client:
         denied_create = client.post("/api/v1/remote-environments", json=_payload(hospital.id))
@@ -301,3 +309,79 @@ def test_validation_error_does_not_echo_write_only_values(remote_context) -> Non
         assert response.status_code == 422
         assert secret_url not in response.text
         assert "redacted.invalid" not in response.text
+
+
+def test_unsynced_hospital_is_not_readable_or_configurable(remote_context) -> None:
+    factory, _hospital, _operator, admin = remote_context
+    manual_hospital = Hospital(
+        id=uuid.uuid4(),
+        external_hospital_id="manual-hospital-redacted",
+        feishu_record_id=None,
+        name="脱敏手工医院",
+        source_status="ACTIVE",
+        enabled=True,
+    )
+    with factory() as session:
+        session.add(manual_hospital)
+        session.commit()
+
+    with _client(factory, user=admin, admin=admin) as client:
+        detail = client.get(f"/api/v1/hospitals/{manual_hospital.id}")
+        assert detail.status_code == 404
+        assert detail.json()["error"]["code"] == "REMOTE_ENVIRONMENT_NOT_FOUND"
+        listing = client.get(
+            "/api/v1/remote-environments", params={"hospital_id": str(manual_hospital.id)}
+        )
+        assert listing.status_code == 404
+        assert listing.json()["error"]["code"] == "REMOTE_ENVIRONMENT_NOT_FOUND"
+        create = client.post("/api/v1/remote-environments", json=_payload(manual_hospital.id))
+        assert create.status_code == 404
+        assert create.json()["error"]["code"] == "REMOTE_ENVIRONMENT_NOT_FOUND"
+
+
+def test_concurrent_same_name_api_writes_have_one_winner(tmp_path) -> None:
+    database_file = tmp_path / "remote-environment-concurrency.sqlite3"
+    engine = create_engine(
+        f"sqlite:///{database_file}",
+        connect_args={"check_same_thread": False, "timeout": 30},
+    )
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
+    hospital = Hospital(
+        id=uuid.uuid4(),
+        external_hospital_id="concurrent-hospital-redacted",
+        feishu_record_id="concurrent-record-redacted",
+        name="脱敏并发医院",
+        source_status="ACTIVE",
+        enabled=True,
+    )
+    admin = User(
+        id=uuid.uuid4(),
+        feishu_user_id="concurrent-admin-redacted",
+        name="脱敏并发管理员",
+        role=UserRole.ADMIN,
+    )
+    with factory() as session:
+        session.add_all([hospital, admin])
+        session.commit()
+
+    def write(client: TestClient) -> int:
+        return client.post(
+            "/api/v1/remote-environments",
+            json=_payload(hospital.id, name="并发环境"),
+        ).status_code
+
+    try:
+        with (
+            _client(factory, user=admin, admin=admin) as first_client,
+            _client(factory, user=admin, admin=admin) as second_client,
+            ThreadPoolExecutor(max_workers=2) as executor,
+        ):
+            statuses = list(executor.map(write, [first_client, second_client]))
+        assert sorted(statuses) == [201, 409]
+        with factory() as session:
+            assert session.query(RemoteEnvironment).count() == 1
+            assert session.query(AuditLog).count() == 1
+    finally:
+        Base.metadata.drop_all(engine)
+        engine.dispose()

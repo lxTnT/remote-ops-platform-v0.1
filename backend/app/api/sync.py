@@ -69,6 +69,9 @@ class HospitalResponse(BaseModel):
     remote_status: DirectoryRemoteStatus = DirectoryRemoteStatus.UNCONFIGURED
     source_updated_at: datetime | None
     last_synced_at: datetime | None
+
+
+class HospitalDetailResponse(HospitalResponse):
     remote_environments: list[RemoteEnvironmentResponse] = Field(default_factory=list)
 
 
@@ -130,7 +133,6 @@ def _remote_status_expression() -> ColumnElement[str]:
 def _hospital_response(
     hospital: Hospital,
     remote_status: str,
-    remote_environments: list[RemoteEnvironmentResponse] | None = None,
 ) -> HospitalResponse:
     return HospitalResponse(
         id=hospital.id,
@@ -143,7 +145,6 @@ def _hospital_response(
         remote_status=DirectoryRemoteStatus(remote_status),
         source_updated_at=hospital.source_updated_at,
         last_synced_at=hospital.last_synced_at,
-        remote_environments=remote_environments or [],
     )
 
 
@@ -168,6 +169,7 @@ def list_hospitals(
     query = select(Hospital, status_expression.label("remote_status")).order_by(
         Hospital.name, Hospital.external_hospital_id
     )
+    query = query.where(Hospital.feishu_record_id.is_not(None))
     if q:
         pattern = f"%{q.strip()}%"
         query = query.where(
@@ -186,11 +188,15 @@ def list_hospitals(
 
 
 @router.get(
-    "/hospitals/{hospital_id}", response_model=HospitalResponse, summary="Get cached hospital"
+    "/hospitals/{hospital_id}",
+    response_model=HospitalDetailResponse,
+    summary="Get cached hospital",
 )
-def get_hospital(hospital_id: UUID, session: DBSession, user: CurrentUser) -> HospitalResponse:
+def get_hospital(
+    hospital_id: UUID, session: DBSession, user: CurrentUser
+) -> HospitalDetailResponse:
     query = select(Hospital, _remote_status_expression().label("remote_status")).where(
-        Hospital.id == hospital_id
+        Hospital.id == hospital_id, Hospital.feishu_record_id.is_not(None)
     )
     if user.role != UserRole.ADMIN:
         query = query.where(
@@ -198,13 +204,17 @@ def get_hospital(hospital_id: UUID, session: DBSession, user: CurrentUser) -> Ho
         )
     row = session.execute(query).one_or_none()
     if row is None:
-        raise AppError("HOSPITAL_NOT_FOUND", "Hospital not found", status_code=404)
+        raise AppError(
+            "REMOTE_ENVIRONMENT_NOT_FOUND", "Remote environment not found", status_code=404
+        )
     hospital, remote_status = row
     environments = visible_environments(session, hospital_id=hospital.id, user=user)
-    return _hospital_response(
-        hospital,
-        remote_status,
-        [remote_environment_response(environment) for environment in environments],
+    base = _hospital_response(hospital, remote_status)
+    return HospitalDetailResponse(
+        **base.model_dump(),
+        remote_environments=[
+            remote_environment_response(environment) for environment in environments
+        ],
     )
 
 

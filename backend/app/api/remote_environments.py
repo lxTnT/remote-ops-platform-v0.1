@@ -12,7 +12,7 @@ from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Query, Request
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -83,9 +83,6 @@ class RemoteEnvironmentCreate(BaseModel):
 class RemoteEnvironmentPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    # Accepted only as an identity assertion from current frontend clients;
-    # this endpoint never changes the owning hospital.
-    hospital_id: UUID | None = None
     name: str | None = Field(default=None, min_length=1, max_length=255)
     environment_type: EnvironmentType | None = None
     vpn_vendor: str | None = Field(default=None, max_length=128)
@@ -104,6 +101,13 @@ class RemoteEnvironmentPatch(BaseModel):
         if not value:
             raise ValueError("name must not be blank")
         return value
+
+    @model_validator(mode="after")
+    def reject_null_for_non_nullable_fields(self) -> RemoteEnvironmentPatch:
+        for field_name in ("name", "environment_type", "workspace_policy", "status"):
+            if field_name in self.model_fields_set and getattr(self, field_name) is None:
+                raise ValueError(f"{field_name} cannot be null")
+        return self
 
 
 def _source_ip(request: Request) -> str | None:
@@ -203,9 +207,16 @@ def visible_environments(
 ) -> list[RemoteEnvironment]:
     """Return environments under the same visibility rule as INT-002."""
 
-    query = select(RemoteEnvironment).where(RemoteEnvironment.hospital_id == hospital_id)
+    query = (
+        select(RemoteEnvironment)
+        .join(Hospital, Hospital.id == RemoteEnvironment.hospital_id)
+        .where(
+            Hospital.feishu_record_id.is_not(None),
+            RemoteEnvironment.hospital_id == hospital_id,
+        )
+    )
     if user.role.value != "ADMIN":
-        query = query.join(Hospital, Hospital.id == RemoteEnvironment.hospital_id).where(
+        query = query.where(
             Hospital.enabled.is_(True), RemoteEnvironment.status == RemoteEnvironmentStatus.ENABLED
         )
     if status is not None:
@@ -226,7 +237,32 @@ def list_remote_environments(
     offset: int = Query(default=0, ge=0, le=100_000),
     limit: int = Query(default=50, ge=1, le=100),
 ) -> list[RemoteEnvironmentResponse]:
-    query = select(RemoteEnvironment).join(Hospital, Hospital.id == RemoteEnvironment.hospital_id)
+    query = (
+        select(RemoteEnvironment)
+        .join(Hospital, Hospital.id == RemoteEnvironment.hospital_id)
+        .where(Hospital.feishu_record_id.is_not(None))
+    )
+    if hospital_id is not None:
+        hospital = session.get(Hospital, hospital_id)
+        if hospital is None or hospital.feishu_record_id is None:
+            raise AppError(
+                "REMOTE_ENVIRONMENT_NOT_FOUND",
+                "Remote environment not found",
+                status_code=404,
+            )
+        if user.role.value != "ADMIN":
+            visible = session.scalar(
+                select(RemoteEnvironment.id).where(
+                    RemoteEnvironment.hospital_id == hospital_id,
+                    RemoteEnvironment.status == RemoteEnvironmentStatus.ENABLED,
+                )
+            )
+            if not hospital.enabled or visible is None:
+                raise AppError(
+                    "REMOTE_ENVIRONMENT_NOT_FOUND",
+                    "Remote environment not found",
+                    status_code=404,
+                )
     if user.role.value != "ADMIN":
         query = query.where(
             Hospital.enabled.is_(True), RemoteEnvironment.status == RemoteEnvironmentStatus.ENABLED
@@ -254,8 +290,8 @@ def create_remote_environment(
     admin: AdminUser,
 ) -> RemoteEnvironmentResponse:
     hospital = session.get(Hospital, payload.hospital_id)
-    if hospital is None:
-        raise AppError("HOSPITAL_NOT_FOUND", "Hospital not found", status_code=404)
+    if hospital is None or hospital.feishu_record_id is None:
+        raise AppError("REMOTE_ENVIRONMENT_NOT_FOUND", "Remote environment not found", 404)
     _validate_workspace_assignment(
         session, policy=payload.workspace_policy, pool_id=payload.workspace_pool_id
     )
@@ -300,14 +336,12 @@ def update_remote_environment(
         raise AppError(
             "REMOTE_ENVIRONMENT_NOT_FOUND", "Remote environment not found", status_code=404
         )
-    if "hospital_id" in payload.model_fields_set and payload.hospital_id != environment.hospital_id:
+    if environment.hospital is None or environment.hospital.feishu_record_id is None:
         raise AppError(
-            "REMOTE_ENVIRONMENT_HOSPITAL_IMMUTABLE",
-            "Remote environment hospital cannot be changed",
-            status_code=422,
+            "REMOTE_ENVIRONMENT_NOT_FOUND", "Remote environment not found", status_code=404
         )
 
-    updates: dict[str, Any] = payload.model_dump(exclude_unset=True, exclude={"hospital_id"})
+    updates: dict[str, Any] = payload.model_dump(exclude_unset=True)
     policy = updates.get("workspace_policy", environment.workspace_policy)
     pool_id = updates.get("workspace_pool_id", environment.workspace_pool_id)
     _validate_workspace_assignment(session, policy=policy, pool_id=pool_id)

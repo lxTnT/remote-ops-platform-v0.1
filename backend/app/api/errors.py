@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -26,7 +27,9 @@ def _error_response(status_code: int, code: str, message: str, details: Any = No
     )
 
 
-def _safe_validation_details(errors: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _safe_validation_details(
+    errors: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
     """Remove submitted values from validation errors before returning them."""
 
     return [
