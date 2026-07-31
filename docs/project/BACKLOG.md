@@ -41,8 +41,8 @@ Phase 0已按D-024退出：
 | DEV-001 | P0 | 初始化Vue 3、FastAPI、MySQL项目骨架 | Phase 1开发任务 | IN_PROGRESS | 代码基线已审查并合入`main`；r4已补齐Ubuntu 24.04执行包；等待DEV-001-DB后最终验收 |
 | DEV-001-IMG | P0 | 制作Phase 1 linux/amd64离线镜像包 | 独立Docker构建环境/项目经理 | DONE | 个人Docker构建、TAR/Manifest/SHA/revision校验完成；公司Ubuntu不得执行镜像下载，导入运行仍由DEV-001-DB验收 |
 | DEV-001-PKG | P0 | 将DEV-001代码与镜像物料组装为单一公司交付ZIP | Phase 1开发任务/项目经理 | DONE | 单一总包已生成并通过外层/内层SHA及无嵌套ZIP校验；公司Ubuntu执行仍待DEV-001-DB |
-| DEV-001-DEPLOY | P0 | 增加Ubuntu单节点统一部署入口 | Phase 1开发任务/项目经理 | DONE | `ubuntu-deploy.sh`已纳入总包；公司Ubuntu实际执行仍待DEV-001-DB |
-| DEV-001-DB | P0 | MySQL 8.4空库迁移、回滚与备份恢复验收 | 公司执行环境/DEV-001 | IN_PROGRESS | 个人电脑仅用于容器构建与本地验证；公司Ubuntu真实实例验收尚未执行 |
+| DEV-001-DEPLOY | P0 | 增加Ubuntu单节点统一部署入口 | Phase 1开发任务/项目经理 | DONE | profile检查缺陷已修复并重新生成总包；精确新包在公司Ubuntu按默认命令复验仍由DEV-001-DB负责 |
+| DEV-001-DB | P0 | MySQL 8.4空库迁移、回滚与备份恢复验收 | 公司执行环境/DEV-001 | IN_PROGRESS | 旧包已通过一次性profile workaround；精确新包需按默认`deploy`复验后再关闭 |
 | DEV-002 | P0 | 数据库迁移与核心领域模型 | 后端开发任务 | TODO | 依赖DEV-001及ADR-002 |
 | INT-001 | P1 | 飞书OAuth登录 | 集成开发任务 | TODO | 依赖DEV-001 |
 | INT-002 | P1 | 飞书多维表格医院主数据同步 | 集成开发任务 | TODO | 依赖DEV-001、DEV-002 |

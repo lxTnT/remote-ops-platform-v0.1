@@ -2,7 +2,7 @@
 
 最后验证：2026-07-31
 
-状态：代码、离线镜像和单一总交付包检查完成；真实MySQL 8.4运行时验收待完成
+状态：代码、离线镜像和修复后单一总交付包检查完成；旧包运行时已验收，修复后精确新包仍待公司Ubuntu默认命令复验
 
 ## 交付内容
 
@@ -12,7 +12,7 @@ Phase 1基础工程包含Vue 3前端、FastAPI后端、SQLAlchemy 2、Alembic、
 
 1. 校验ZIP和Manifest。
 2. 在公司Ubuntu创建权限为600的`.env`，不带回个人电脑。
-3. 执行统一入口：`bash deploy/dev/scripts/ubuntu-deploy.sh deploy`；不在宿主机安装Python、Node.js或npm。
+3. 执行统一入口：`bash deploy/dev/scripts/ubuntu-deploy.sh deploy`；脚本内部会展开`validation` profile，不需要设置`COMPOSE_PROFILES`；不在宿主机安装Python、Node.js或npm。
 4. 需要真实数据库验收时显式执行：`bash deploy/dev/scripts/ubuntu-deploy.sh validate`。
 5. `validate`执行版本、InnoDB、utf8mb4、UTC、Alembic升级→回滚→再升级、mysqldump备份恢复及后端测试。
 6. 保存脱敏结果；失败时保留具体错误，不手工改成PASS。
@@ -23,7 +23,7 @@ Phase 1基础工程包含Vue 3前端、FastAPI后端、SQLAlchemy 2、Alembic、
 
 ## 当前门禁
 
-`DEV-001-DB`仍需在公司Ubuntu 24.04 VM上完成真实MySQL 8.4空库迁移、回滚、再升级和备份恢复。完成前DEV-001不能最终关闭。
+旧包已在公司Ubuntu完成真实MySQL 8.4验收，但`deploy`使用过一次性`COMPOSE_PROFILES=validation` workaround。修复后精确新包仍需在公司Ubuntu按默认命令执行`deploy`和`validate`；完成前DEV-001不能最终关闭。
 
 ## 关键经验
 
