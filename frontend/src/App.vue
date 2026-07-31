@@ -1,67 +1,124 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { onMounted, ref } from 'vue'
 
-import { fetchHealth } from '@/api/health'
+import {
+  getLoginUrl,
+  isAuthenticationError,
+  platformApi,
+  type CurrentUser,
+} from '@/api/platform'
+import HospitalDetail from '@/components/HospitalDetail.vue'
+import HospitalDirectory from '@/components/HospitalDirectory.vue'
+import StatePanel from '@/components/StatePanel.vue'
+import SyncAdmin from '@/components/SyncAdmin.vue'
+import { navigate, useRouter } from '@/router'
 
-type ViewState = 'loading' | 'online' | 'offline'
+const user = ref<CurrentUser | null>(null)
+const authState = ref<'loading' | 'ready' | 'signed-out' | 'error'>('loading')
+const authError = ref('')
+const route = useRouter()
 
-const state = ref<ViewState>('loading')
-const serviceVersion = ref('')
-const checkedAt = ref('')
-const controller = new AbortController()
-
-async function refreshHealth() {
-  state.value = 'loading'
+async function loadSession() {
+  authState.value = 'loading'
   try {
-    const health = await fetchHealth(controller.signal)
-    state.value = health.status === 'ok' ? 'online' : 'offline'
-    serviceVersion.value = health.version
-    checkedAt.value = new Date(health.timestamp).toLocaleString('zh-CN')
-  } catch {
-    state.value = 'offline'
-    serviceVersion.value = ''
-    checkedAt.value = ''
+    user.value = await platformApi.getCurrentUser()
+    authState.value = 'ready'
+  } catch (error) {
+    if (isAuthenticationError(error)) {
+      authState.value = 'signed-out'
+      window.location.assign(getLoginUrl())
+      return
+    }
+    authError.value = error instanceof Error ? error.message : '登录态读取失败'
+    authState.value = 'error'
   }
 }
 
-onMounted(refreshHealth)
-onBeforeUnmount(() => controller.abort())
+function routeLabel(): string {
+  if (route.value.name === 'hospital') return '医院详情'
+  if (route.value.name === 'sync') return '同步状态'
+  return '医院目录'
+}
+
+onMounted(loadSession)
 </script>
 
 <template>
-  <main class="page-shell">
-    <section class="hero" aria-labelledby="page-title">
-      <p class="eyebrow">Phase 1 · 基础工程</p>
-      <h1 id="page-title">医院远程运维接入平台</h1>
-      <p class="description">
-        统一的医院远程工作空间入口，保留医院现有 VPN、MFA 和堡垒机安全链路。
-      </p>
-
-      <div class="status-card" aria-live="polite">
-        <div>
-          <span class="status-label">API 健康状态</span>
-          <strong :class="['status-value', `status-${state}`]">
-            {{
-              state === 'loading'
-                ? '检查中'
-                : state === 'online'
-                  ? '正常'
-                  : '不可达'
-            }}
-          </strong>
-        </div>
-        <div v-if="serviceVersion" class="status-meta">
-          <span>API v{{ serviceVersion }}</span>
-          <span>{{ checkedAt }}</span>
-        </div>
+  <div class="app-shell">
+    <header class="app-header">
+      <button
+        class="brand"
+        type="button"
+        @click="navigate({ name: 'directory' })"
+      >
+        <span class="brand-mark">远</span>
+        <span><strong>医院远程运维</strong><small>受控工作空间入口</small></span>
+      </button>
+      <nav
+        v-if="authState === 'ready' && user"
+        class="main-nav"
+        aria-label="主导航"
+      >
         <button
+          :class="['nav-link', { active: route.name === 'directory' }]"
           type="button"
-          :disabled="state === 'loading'"
-          @click="refreshHealth"
+          @click="navigate({ name: 'directory' })"
         >
-          重新检查
+          医院目录
         </button>
+        <button
+          v-if="user.role === 'ADMIN'"
+          :class="['nav-link', { active: route.name === 'sync' }]"
+          type="button"
+          @click="navigate({ name: 'sync' })"
+        >
+          同步状态
+        </button>
+      </nav>
+      <div v-if="authState === 'ready' && user" class="user-chip">
+        <span>{{ user.name }}</span>
+        <small>{{ user.role === 'ADMIN' ? '管理员' : '运维人员' }}</small>
       </div>
-    </section>
-  </main>
+    </header>
+
+    <main class="main-content">
+      <div v-if="authState === 'ready' && user" class="breadcrumb">
+        远程运维平台 <span>/</span> {{ routeLabel() }}
+      </div>
+      <StatePanel
+        v-if="authState === 'loading'"
+        title="正在确认登录状态"
+        message="请稍候，正在读取飞书登录态。"
+      />
+      <StatePanel
+        v-else-if="authState === 'error'"
+        title="登录态读取失败"
+        :message="authError"
+        action-label="重试"
+        @retry="loadSession"
+      />
+      <section v-else-if="authState === 'signed-out'" class="signed-out-panel">
+        <p class="eyebrow">需要登录</p>
+        <h1>正在跳转到飞书登录</h1>
+        <p class="muted">如果页面没有自动跳转，请重新打开登录入口。</p>
+        <a class="primary-button inline-button" :href="getLoginUrl()">打开飞书登录</a>
+      </section>
+      <HospitalDirectory
+        v-else-if="user && route.name === 'directory'"
+        :api="platformApi"
+        :user="user"
+      />
+      <HospitalDetail
+        v-else-if="user && route.name === 'hospital'"
+        :id="route.id"
+        :api="platformApi"
+        :user="user"
+      />
+      <SyncAdmin
+        v-else-if="user && route.name === 'sync'"
+        :api="platformApi"
+        :user="user"
+      />
+    </main>
+  </div>
 </template>

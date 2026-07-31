@@ -1,3 +1,21 @@
 # Frontend
 
-Vue 3、TypeScript、Vite 基础工程，首页显示 FastAPI `/health` 状态。完整命令见 `docs/development/README.md`。
+Vue 3、TypeScript、Vite 医院目录与远程环境页面。
+
+## 页面入口
+
+- `/`：医院目录。普通用户由服务端返回已启用远程环境医院；管理员可按远程接入状态筛选全部同步医院。
+- `/hospitals/:id`：医院只读主数据、远程环境脱敏状态，以及管理员扩展配置入口。
+- `/admin/sync`：管理员查看最近飞书同步批次和失败明细，并触发手动同步。
+
+页面通过 `/api/v1/auth/me` 获取当前登录态；未登录时跳转 `/api/v1/auth/feishu/login`。当前后端主线已提供登录、医院目录/详情和同步接口，但医院详情尚未返回 `remote_environments` 扩展字段，远程环境 CRUD 端点也尚未合入；页面会显示待接入提示，不会把失败请求伪装成保存成功。
+
+开发命令：
+
+```text
+npm ci
+npm run test
+npm run typecheck
+npm run lint
+npm run build
+```

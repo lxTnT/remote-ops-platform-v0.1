@@ -1,0 +1,111 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { describe, expect, it, vi } from 'vitest'
+
+import { ApiError, type PlatformApi } from '@/api/platform'
+
+import HospitalDirectory from './HospitalDirectory.vue'
+
+const user = {
+  id: 'operator-redacted',
+  name: '脱敏运维',
+  role: 'OPERATOR' as const,
+  status: 'ACTIVE' as const,
+}
+
+function apiWith(listHospitals: PlatformApi['listHospitals']): PlatformApi {
+  return {
+    getCurrentUser: vi.fn(),
+    listHospitals,
+    getHospital: vi.fn(),
+    listSyncRuns: vi.fn(),
+    listSyncErrors: vi.fn(),
+    triggerSync: vi.fn(),
+    createRemoteEnvironment: vi.fn(),
+    updateRemoteEnvironment: vi.fn(),
+  }
+}
+
+describe('HospitalDirectory', () => {
+  it('renders only the server-provided operator results and paginates', async () => {
+    const listHospitals = vi.fn().mockResolvedValue([
+      {
+        id: 'hospital-redacted-1',
+        external_hospital_id: 'external-redacted-1',
+        feishu_record_id: 'record-redacted-1',
+        name: '脱敏医院-一',
+        region: '测试区域',
+        source_status: 'ACTIVE',
+        enabled: true,
+        remote_status: 'ENABLED',
+        source_updated_at: null,
+        last_synced_at: '2026-07-31T00:00:00Z',
+      },
+    ])
+    const wrapper = mount(HospitalDirectory, {
+      props: { api: apiWith(listHospitals), user },
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('脱敏医院-一')
+    expect(listHospitals).toHaveBeenCalledWith(
+      expect.objectContaining({ offset: 0, limit: 8 }),
+    )
+    expect(wrapper.find('button').exists()).toBe(true)
+  })
+
+  it('passes search criteria to the API and requests the next page', async () => {
+    const page = Array.from({ length: 8 }, (_, index) => ({
+      id: `hospital-redacted-${index}`,
+      external_hospital_id: `external-redacted-${index}`,
+      feishu_record_id: `record-redacted-${index}`,
+      name: `脱敏医院-${index}`,
+      region: '测试区域',
+      source_status: 'ACTIVE',
+      enabled: true,
+      remote_status: 'ENABLED' as const,
+      source_updated_at: null,
+      last_synced_at: null,
+    }))
+    const listHospitals = vi.fn().mockResolvedValue(page)
+    const wrapper = mount(HospitalDirectory, { props: { api: apiWith(listHospitals), user } })
+    await flushPromises()
+
+    await wrapper.get('input[type="search"]').setValue('医院关键词')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(listHospitals).toHaveBeenLastCalledWith(
+      expect.objectContaining({ q: '医院关键词', offset: 0, limit: 8 }),
+    )
+
+    await wrapper.get('.pagination button:last-child').trigger('click')
+    await flushPromises()
+    expect(listHospitals).toHaveBeenLastCalledWith(
+      expect.objectContaining({ q: '医院关键词', offset: 8, limit: 8 }),
+    )
+  })
+
+  it('shows empty, error, and permission states with retry', async () => {
+    const listHospitals = vi
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new Error('服务暂不可用'))
+    const wrapper = mount(HospitalDirectory, {
+      props: { api: apiWith(listHospitals), user },
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('没有匹配的医院')
+
+    await wrapper.find('.state-panel button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('医院目录加载失败')
+
+    const forbiddenApi = apiWith(
+      vi.fn().mockRejectedValue(new ApiError(403, 'FORBIDDEN', '无权限')),
+    )
+    const forbidden = mount(HospitalDirectory, {
+      props: { api: forbiddenApi, user },
+    })
+    await flushPromises()
+    expect(forbidden.text()).toContain('暂无目录权限')
+  })
+})

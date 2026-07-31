@@ -1,0 +1,177 @@
+<script setup lang="ts">
+import { ref } from 'vue'
+
+import {
+  type CurrentUser,
+  type PlatformApi,
+  type SyncError,
+  type SyncRun,
+  isPermissionError,
+} from '@/api/platform'
+
+import StatePanel from './StatePanel.vue'
+
+const props = defineProps<{
+  api: PlatformApi
+  user: CurrentUser
+}>()
+
+const runs = ref<SyncRun[]>([])
+const errors = ref<SyncError[]>([])
+const state = ref<'loading' | 'ready' | 'error' | 'forbidden'>('loading')
+const errorMessage = ref('')
+const triggering = ref(false)
+const triggerMessage = ref('')
+
+const statusLabels: Record<SyncRun['status'], string> = {
+  RUNNING: '运行中',
+  SUCCEEDED: '成功',
+  PARTIAL: '部分成功',
+  SOURCE_UNAVAILABLE: '源不可用',
+  FAILED: '失败',
+}
+
+function formatDate(value: string | null): string {
+  return value ? new Date(value).toLocaleString('zh-CN') : '进行中'
+}
+
+async function load() {
+  if (props.user.role !== 'ADMIN') {
+    state.value = 'forbidden'
+    return
+  }
+  state.value = 'loading'
+  errorMessage.value = ''
+  try {
+    const [runResult, errorResult] = await Promise.all([
+      props.api.listSyncRuns(),
+      props.api.listSyncErrors(),
+    ])
+    runs.value = runResult
+    errors.value = errorResult
+    state.value = 'ready'
+  } catch (error) {
+    state.value = isPermissionError(error) ? 'forbidden' : 'error'
+    errorMessage.value =
+      error instanceof Error ? error.message : '同步状态加载失败'
+  }
+}
+
+async function triggerSync() {
+  triggering.value = true
+  triggerMessage.value = ''
+  try {
+    const result = await props.api.triggerSync()
+    triggerMessage.value = `同步任务已创建：${statusLabels[result.run.status]}`
+    await load()
+  } catch (error) {
+    triggerMessage.value =
+      error instanceof Error ? error.message : '同步触发失败，请稍后重试。'
+  } finally {
+    triggering.value = false
+  }
+}
+
+void load()
+</script>
+
+<template>
+  <section class="content-section" aria-labelledby="sync-title">
+    <div class="section-heading">
+      <div>
+        <p class="eyebrow">管理员</p>
+        <h1 id="sync-title">飞书同步状态</h1>
+        <p class="muted">查看医院主数据同步批次与脱敏失败原因。</p>
+      </div>
+      <button
+        class="primary-button"
+        type="button"
+        :disabled="triggering"
+        @click="triggerSync"
+      >
+        {{ triggering ? '同步中…' : '手动触发同步' }}
+      </button>
+    </div>
+
+    <p v-if="triggerMessage" class="notice" role="status">
+      {{ triggerMessage }}
+    </p>
+    <StatePanel v-if="state === 'loading'" title="正在加载同步状态" />
+    <StatePanel
+      v-else-if="state === 'forbidden'"
+      title="无权查看同步状态"
+      message="仅管理员可以查看同步批次和触发同步。"
+      action-label="重试"
+      @retry="load"
+    />
+    <StatePanel
+      v-else-if="state === 'error'"
+      title="同步状态加载失败"
+      :message="errorMessage"
+      action-label="重试"
+      @retry="load"
+    />
+    <template v-else>
+      <section class="panel" aria-labelledby="run-list-title">
+        <div class="panel-heading">
+          <h2 id="run-list-title">最近同步批次</h2>
+          <span class="source-state">{{ runs.length }} 条</span>
+        </div>
+        <StatePanel
+          v-if="runs.length === 0"
+          title="暂无同步记录"
+          message="系统尚未记录同步批次。"
+        />
+        <div v-else class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>开始时间</th>
+                <th>触发方式</th>
+                <th>状态</th>
+                <th>读取</th>
+                <th>新增/更新</th>
+                <th>停用</th>
+                <th>失败</th>
+                <th>错误码</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="run in runs" :key="run.id">
+                <td>{{ formatDate(run.started_at) }}</td>
+                <td>{{ run.trigger === 'manual' ? '手动' : '定时' }}</td>
+                <td>
+                  <span class="status-pill">{{
+                    statusLabels[run.status]
+                  }}</span>
+                </td>
+                <td>{{ run.records_read }}</td>
+                <td>{{ run.records_created }} / {{ run.records_updated }}</td>
+                <td>{{ run.records_deactivated }}</td>
+                <td>{{ run.records_failed }}</td>
+                <td>{{ run.error_code || '—' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="error-list-title">
+        <div class="panel-heading">
+          <h2 id="error-list-title">最近失败明细</h2>
+          <span class="source-state">{{ errors.length }} 条</span>
+        </div>
+        <StatePanel
+          v-if="errors.length === 0"
+          title="暂无失败明细"
+          message="最近同步没有记录逐条失败。"
+        />
+        <ul v-else class="error-list">
+          <li v-for="item in errors" :key="item.id">
+            <strong>{{ item.error_code }}</strong><span>{{ item.message }}</span><small>{{ formatDate(item.created_at) }}</small>
+          </li>
+        </ul>
+      </section>
+    </template>
+  </section>
+</template>

@@ -1,0 +1,406 @@
+<script setup lang="ts">
+import { computed, reactive, ref, watch } from 'vue'
+
+import {
+  type CurrentUser,
+  type EnvironmentType,
+  type HospitalDetailsResponse,
+  type PlatformApi,
+  type RemoteEnvironment,
+  type RemoteEnvironmentInput,
+  type RemoteEnvironmentStatus,
+  isPermissionError,
+} from '@/api/platform'
+import { navigate } from '@/router'
+
+import StatePanel from './StatePanel.vue'
+
+const props = defineProps<{
+  api: PlatformApi
+  user: CurrentUser
+  id: string
+}>()
+
+const hospital = ref<HospitalDetailsResponse | null>(null)
+const environments = ref<RemoteEnvironment[]>([])
+const state = ref<'loading' | 'ready' | 'error' | 'forbidden'>('loading')
+const errorMessage = ref('')
+const editing = ref<RemoteEnvironment | null>(null)
+const formOpen = ref(false)
+const saving = ref(false)
+const saveError = ref('')
+const contractAvailable = ref(true)
+
+const emptyForm = (): RemoteEnvironmentInput => ({
+  hospital_id: props.id,
+  name: '',
+  environment_type: 'PRODUCTION',
+  vpn_vendor: null,
+  vpn_auth_type: null,
+  workspace_policy: 'DEDICATED',
+  status: 'CONFIGURING',
+  instructions: null,
+})
+
+const form = reactive<RemoteEnvironmentInput>(emptyForm())
+const isEditing = computed(() => editing.value !== null)
+
+const environmentTypeLabels: Record<EnvironmentType, string> = {
+  PRODUCTION: '生产',
+  TEST: '测试',
+  DISASTER_RECOVERY: '灾备',
+  OTHER: '其他',
+}
+const statusLabels: Record<RemoteEnvironmentStatus, string> = {
+  CONFIGURING: '配置中',
+  ENABLED: '已启用',
+  MAINTENANCE: '维护中',
+  DISABLED: '停用',
+}
+
+function formatDate(value: string | null | undefined): string {
+  return value ? new Date(value).toLocaleString('zh-CN') : '暂无记录'
+}
+
+function resetForm(environment?: RemoteEnvironment) {
+  const next = environment
+    ? {
+        hospital_id: props.id,
+        name: environment.name,
+        environment_type: environment.environment_type,
+        vpn_vendor: environment.vpn_vendor,
+        vpn_auth_type: environment.vpn_auth_type,
+        workspace_policy: environment.workspace_policy,
+        status: environment.status,
+        instructions: environment.instructions,
+      }
+    : emptyForm()
+  Object.assign(form, next)
+}
+
+function openCreate() {
+  editing.value = null
+  resetForm()
+  saveError.value = ''
+  formOpen.value = true
+}
+
+function openEdit(environment: RemoteEnvironment) {
+  editing.value = environment
+  resetForm(environment)
+  saveError.value = ''
+  formOpen.value = true
+}
+
+function closeForm() {
+  formOpen.value = false
+  editing.value = null
+  saveError.value = ''
+}
+
+async function saveEnvironment() {
+  if (!form.name.trim()) {
+    saveError.value = '请填写远程环境名称。'
+    return
+  }
+  saving.value = true
+  saveError.value = ''
+  try {
+    const saved = editing.value
+      ? await props.api.updateRemoteEnvironment(editing.value.id, {
+          ...form,
+          name: form.name.trim(),
+        })
+      : await props.api.createRemoteEnvironment({
+          ...form,
+          name: form.name.trim(),
+        })
+    environments.value = editing.value
+      ? environments.value.map((item) => (item.id === saved.id ? saved : item))
+      : [...environments.value, saved]
+    closeForm()
+    contractAvailable.value = true
+  } catch (error) {
+    saveError.value =
+      error instanceof Error
+        ? error.message
+        : '远程环境保存失败。请确认后端配置接口已部署后重试。'
+  } finally {
+    saving.value = false
+  }
+}
+
+async function load() {
+  state.value = 'loading'
+  errorMessage.value = ''
+  try {
+    const result = await props.api.getHospital(props.id)
+    hospital.value = result
+    environments.value = result.remote_environments ?? []
+    contractAvailable.value = result.remote_environments !== undefined
+    state.value = 'ready'
+  } catch (error) {
+    state.value = isPermissionError(error) ? 'forbidden' : 'error'
+    errorMessage.value =
+      error instanceof Error ? error.message : '医院详情加载失败'
+  }
+}
+
+watch(
+  () => props.id,
+  () => void load(),
+  { immediate: true },
+)
+</script>
+
+<template>
+  <section class="content-section" aria-labelledby="detail-title">
+    <button
+      class="back-link"
+      type="button"
+      @click="navigate({ name: 'directory' })"
+    >
+      ← 返回医院目录
+    </button>
+
+    <StatePanel
+      v-if="state === 'loading'"
+      title="正在加载医院详情"
+      message="正在读取医院主数据与远程环境信息。"
+    />
+    <StatePanel
+      v-else-if="state === 'forbidden'"
+      title="无权查看该医院"
+      message="服务端拒绝了当前账号的医院详情请求。"
+      action-label="重试"
+      @retry="load"
+    />
+    <StatePanel
+      v-else-if="state === 'error'"
+      title="医院详情加载失败"
+      :message="errorMessage"
+      action-label="重试"
+      @retry="load"
+    />
+
+    <template v-else-if="hospital">
+      <div class="section-heading detail-heading">
+        <div>
+          <p class="eyebrow">医院详情</p>
+          <h1 id="detail-title">{{ hospital.name }}</h1>
+          <p class="muted">
+            医院主数据只读，名称和唯一标识由飞书同步结果决定。
+          </p>
+        </div>
+        <span
+          :class="[
+            'status-pill',
+            `status-${hospital.remote_status.toLowerCase()}`,
+          ]"
+        >
+          {{
+            hospital.remote_status === 'ENABLED'
+              ? '已接入'
+              : hospital.remote_status === 'CONFIGURING'
+                ? '配置中'
+                : hospital.remote_status === 'PAUSED'
+                  ? '已暂停'
+                  : '未接入'
+          }}
+        </span>
+      </div>
+
+      <div class="detail-grid">
+        <section class="panel" aria-labelledby="master-data-title">
+          <div class="panel-heading">
+            <div>
+              <h2 id="master-data-title">医院主数据</h2>
+              <p class="muted">仅展示同步缓存，不提供新增、改名或删除操作。</p>
+            </div>
+          </div>
+          <dl class="data-list">
+            <div>
+              <dt>唯一标识</dt>
+              <dd>{{ hospital.external_hospital_id }}</dd>
+            </div>
+            <div>
+              <dt>飞书记录标识</dt>
+              <dd>{{ hospital.feishu_record_id || '未提供' }}</dd>
+            </div>
+            <div>
+              <dt>区域</dt>
+              <dd>{{ hospital.region || '未提供' }}</dd>
+            </div>
+            <div>
+              <dt>源状态</dt>
+              <dd>{{ hospital.source_status }}</dd>
+            </div>
+            <div>
+              <dt>最近同步</dt>
+              <dd>{{ formatDate(hospital.last_synced_at) }}</dd>
+            </div>
+          </dl>
+        </section>
+
+        <section class="panel" aria-labelledby="environment-title">
+          <div class="panel-heading">
+            <div>
+              <h2 id="environment-title">远程环境</h2>
+              <p class="muted">VPN、堡垒机和凭据字段只显示脱敏状态。</p>
+            </div>
+            <button
+              v-if="user.role === 'ADMIN'"
+              class="primary-button compact-button"
+              type="button"
+              :disabled="!contractAvailable"
+              @click="openCreate"
+            >
+              新建远程环境
+            </button>
+          </div>
+
+          <div
+            v-if="user.role === 'ADMIN' && !contractAvailable"
+            class="notice warning-notice"
+          >
+            当前后端详情接口尚未返回远程环境扩展字段，配置入口将在契约合入后启用；可安全重试读取。
+          </div>
+          <StatePanel
+            v-if="environments.length === 0"
+            title="暂无远程环境"
+            message="该医院当前没有可展示的远程环境扩展配置。"
+          />
+          <div v-else class="environment-list">
+            <article
+              v-for="environment in environments"
+              :key="environment.id"
+              class="environment-card"
+            >
+              <div class="card-topline">
+                <span class="status-pill">{{
+                  statusLabels[environment.status]
+                }}</span>
+                <span class="source-state">{{
+                  environmentTypeLabels[environment.environment_type]
+                }}</span>
+              </div>
+              <h3>{{ environment.name }}</h3>
+              <dl class="compact-details">
+                <div>
+                  <dt>VPN 厂商</dt>
+                  <dd>{{ environment.vpn_vendor || '未配置' }}</dd>
+                </div>
+                <div>
+                  <dt>认证方式</dt>
+                  <dd>{{ environment.vpn_auth_type || '未配置' }}</dd>
+                </div>
+                <div>
+                  <dt>工作空间策略</dt>
+                  <dd>
+                    {{
+                      environment.workspace_policy === 'POOL'
+                        ? '共享池'
+                        : '固定工作空间'
+                    }}
+                  </dd>
+                </div>
+                <div>
+                  <dt>VPN 入口</dt>
+                  <dd>已配置</dd>
+                </div>
+                <div>
+                  <dt>堡垒机入口</dt>
+                  <dd>已配置</dd>
+                </div>
+                <div>
+                  <dt>认证凭据</dt>
+                  <dd>已配置</dd>
+                </div>
+              </dl>
+              <p v-if="environment.instructions" class="instructions">
+                {{ environment.instructions }}
+              </p>
+              <button
+                v-if="user.role === 'ADMIN'"
+                class="secondary-button"
+                type="button"
+                @click="openEdit(environment)"
+              >
+                编辑扩展配置
+              </button>
+            </article>
+          </div>
+        </section>
+      </div>
+
+      <div v-if="formOpen" class="modal-backdrop" role="presentation">
+        <section
+          class="modal-card"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="environment-form-title"
+        >
+          <div class="panel-heading">
+            <div>
+              <h2 id="environment-form-title">
+                {{ isEditing ? '编辑远程环境' : '新建远程环境' }}
+              </h2>
+              <p class="muted">只维护运维扩展元数据；秘密值由受控后端管理。</p>
+            </div>
+            <button
+              class="icon-button"
+              type="button"
+              aria-label="关闭"
+              @click="closeForm"
+            >
+              ×
+            </button>
+          </div>
+          <form class="environment-form" @submit.prevent="saveEnvironment">
+            <label>环境名称<input v-model="form.name" required maxlength="255"></label>
+            <label>环境类型<select v-model="form.environment_type">
+              <option value="PRODUCTION">生产</option>
+              <option value="TEST">测试</option>
+              <option value="DISASTER_RECOVERY">灾备</option>
+              <option value="OTHER">其他</option>
+            </select></label>
+            <label>VPN 厂商（元数据）<input
+              v-model="form.vpn_vendor"
+              maxlength="128"
+            ></label>
+            <label>认证方式（元数据）<input
+              v-model="form.vpn_auth_type"
+              maxlength="128"
+            ></label>
+            <label>工作空间策略<select v-model="form.workspace_policy">
+              <option value="DEDICATED">固定工作空间</option>
+              <option value="POOL">共享池</option>
+            </select></label>
+            <label>状态<select v-model="form.status">
+              <option value="CONFIGURING">配置中</option>
+              <option value="ENABLED">已启用</option>
+              <option value="MAINTENANCE">维护中</option>
+              <option value="DISABLED">停用</option>
+            </select></label>
+            <label class="full-width">使用说明<textarea
+              v-model="form.instructions"
+              rows="4"
+              maxlength="2000"
+            />
+            </label>
+            <p v-if="saveError" class="form-error" role="alert">
+              {{ saveError }}
+            </p>
+            <div class="form-actions">
+              <button class="secondary-button" type="button" @click="closeForm">
+                取消
+              </button><button class="primary-button" type="submit" :disabled="saving">
+                {{ saving ? '保存中…' : '保存扩展配置' }}
+              </button>
+            </div>
+          </form>
+        </section>
+      </div>
+    </template>
+  </section>
+</template>

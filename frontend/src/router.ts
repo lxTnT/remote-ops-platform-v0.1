@@ -1,0 +1,34 @@
+import { onBeforeUnmount, onMounted, ref, type Ref } from 'vue'
+
+export type Route =
+  { name: 'directory' } | { name: 'hospital'; id: string } | { name: 'sync' }
+
+export function parseRoute(pathname = window.location.pathname): Route {
+  const normalized = pathname.replace(/\/+$/, '') || '/'
+  const hospitalMatch = normalized.match(/^\/hospitals\/([^/]+)$/)
+  if (hospitalMatch?.[1])
+    return { name: 'hospital', id: decodeURIComponent(hospitalMatch[1]) }
+  if (normalized === '/admin/sync') return { name: 'sync' }
+  return { name: 'directory' }
+}
+
+export function navigate(route: Route): void {
+  const path =
+    route.name === 'directory'
+      ? '/'
+      : route.name === 'sync'
+        ? '/admin/sync'
+        : `/hospitals/${encodeURIComponent(route.id)}`
+  window.history.pushState({}, '', path)
+  window.dispatchEvent(new PopStateEvent('popstate'))
+}
+
+export function useRouter(): Ref<Route> {
+  const route = ref<Route>(parseRoute())
+  const update = () => {
+    route.value = parseRoute()
+  }
+  onMounted(() => window.addEventListener('popstate', update))
+  onBeforeUnmount(() => window.removeEventListener('popstate', update))
+  return route
+}
