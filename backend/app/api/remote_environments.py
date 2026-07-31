@@ -1,0 +1,352 @@
+"""Remote-environment read and administrator configuration APIs.
+
+The endpoint deliberately treats VPN and bastion values as write-only fields:
+they may be accepted by an administrator request, but response models expose
+only whether a value is configured.  Hospital master data remains owned by
+the Feishu sync module.
+"""
+
+from __future__ import annotations
+
+from typing import Annotated, Any
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Path, Query, Request
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.api.auth import get_current_user, require_admin
+from app.api.dependencies import get_db
+from app.api.errors import AppError
+from app.db.models import (
+    AuditLog,
+    EnvironmentType,
+    Hospital,
+    RemoteEnvironment,
+    RemoteEnvironmentStatus,
+    User,
+    WorkspacePolicy,
+    WorkspacePool,
+)
+
+router = APIRouter(prefix="/api/v1", tags=["remote-environments"])
+DBSession = Annotated[Session, Depends(get_db)]
+CurrentUser = Annotated[User, Depends(get_current_user)]
+AdminUser = Annotated[User, Depends(require_admin)]
+
+
+class RemoteEnvironmentResponse(BaseModel):
+    """Safe response shape with no VPN, bastion, or credential value."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    hospital_id: UUID
+    name: str
+    environment_type: EnvironmentType
+    vpn_vendor: str | None
+    vpn_auth_type: str | None
+    workspace_policy: WorkspacePolicy
+    workspace_pool_id: UUID | None
+    status: RemoteEnvironmentStatus
+    instructions: str | None
+    vpn_entry_configured: bool
+    bastion_configured: bool
+
+
+class RemoteEnvironmentCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    hospital_id: UUID
+    name: str = Field(min_length=1, max_length=255)
+    environment_type: EnvironmentType
+    vpn_vendor: str | None = Field(default=None, max_length=128)
+    vpn_auth_type: str | None = Field(default=None, max_length=128)
+    vpn_entry: str | None = Field(default=None, max_length=512)
+    bastion_url: str | None = Field(default=None, max_length=2048)
+    workspace_policy: WorkspacePolicy
+    workspace_pool_id: UUID | None = None
+    status: RemoteEnvironmentStatus
+    instructions: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("name")
+    @classmethod
+    def normalize_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("name must not be blank")
+        return value
+
+
+class RemoteEnvironmentPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # Accepted only as an identity assertion from current frontend clients;
+    # this endpoint never changes the owning hospital.
+    hospital_id: UUID | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=255)
+    environment_type: EnvironmentType | None = None
+    vpn_vendor: str | None = Field(default=None, max_length=128)
+    vpn_auth_type: str | None = Field(default=None, max_length=128)
+    vpn_entry: str | None = Field(default=None, max_length=512)
+    bastion_url: str | None = Field(default=None, max_length=2048)
+    workspace_policy: WorkspacePolicy | None = None
+    workspace_pool_id: UUID | None = None
+    status: RemoteEnvironmentStatus | None = None
+    instructions: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("name")
+    @classmethod
+    def normalize_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("name must not be blank")
+        return value
+
+
+def _source_ip(request: Request) -> str | None:
+    return request.client.host if request.client is not None else None
+
+
+def remote_environment_response(environment: RemoteEnvironment) -> RemoteEnvironmentResponse:
+    return RemoteEnvironmentResponse(
+        id=environment.id,
+        hospital_id=environment.hospital_id,
+        name=environment.name,
+        environment_type=environment.environment_type,
+        vpn_vendor=environment.vpn_vendor,
+        vpn_auth_type=environment.vpn_auth_type,
+        workspace_policy=environment.workspace_policy,
+        workspace_pool_id=environment.workspace_pool_id,
+        status=environment.status,
+        instructions=environment.instructions,
+        vpn_entry_configured=bool(environment.vpn_entry),
+        bastion_configured=bool(environment.bastion_url),
+    )
+
+
+def _audit(
+    session: Session,
+    request: Request,
+    *,
+    actor_user_id: UUID,
+    action: str,
+    object_id: UUID,
+    fields: list[str],
+) -> None:
+    # Keep the summary field-name-only.  Never record write-only values.
+    session.add(
+        AuditLog(
+            actor_user_id=actor_user_id,
+            action=action,
+            object_type="REMOTE_ENVIRONMENT",
+            object_id=object_id,
+            result="SUCCESS",
+            source_ip=_source_ip(request),
+            change_summary={"fields": sorted(fields)},
+        )
+    )
+
+
+def _validate_workspace_assignment(
+    session: Session,
+    *,
+    policy: WorkspacePolicy,
+    pool_id: UUID | None,
+) -> WorkspacePool | None:
+    if policy == WorkspacePolicy.DEDICATED:
+        if pool_id is not None:
+            raise AppError(
+                "WORKSPACE_POOL_INVALID",
+                "Dedicated environments cannot reference a workspace pool",
+                status_code=422,
+            )
+        return None
+
+    if pool_id is None:
+        raise AppError(
+            "WORKSPACE_POOL_INVALID",
+            "Pool environments must reference a workspace pool",
+            status_code=422,
+        )
+    pool = session.get(WorkspacePool, pool_id)
+    if pool is None or not pool.enabled:
+        raise AppError("WORKSPACE_POOL_INVALID", "Workspace pool is unavailable", status_code=422)
+    return pool
+
+
+def _check_name_conflict(
+    session: Session, *, hospital_id: UUID, name: str, exclude_id: UUID | None = None
+) -> None:
+    query = select(RemoteEnvironment.id).where(
+        RemoteEnvironment.hospital_id == hospital_id,
+        RemoteEnvironment.name == name,
+    )
+    if exclude_id is not None:
+        query = query.where(RemoteEnvironment.id != exclude_id)
+    if session.scalar(query) is not None:
+        raise AppError(
+            "REMOTE_ENVIRONMENT_CONFLICT",
+            "Remote environment name already exists for this hospital",
+            status_code=409,
+        )
+
+
+def visible_environments(
+    session: Session,
+    *,
+    hospital_id: UUID,
+    user: User,
+    status: RemoteEnvironmentStatus | None = None,
+) -> list[RemoteEnvironment]:
+    """Return environments under the same visibility rule as INT-002."""
+
+    query = select(RemoteEnvironment).where(RemoteEnvironment.hospital_id == hospital_id)
+    if user.role.value != "ADMIN":
+        query = query.join(Hospital, Hospital.id == RemoteEnvironment.hospital_id).where(
+            Hospital.enabled.is_(True), RemoteEnvironment.status == RemoteEnvironmentStatus.ENABLED
+        )
+    if status is not None:
+        query = query.where(RemoteEnvironment.status == status)
+    return list(session.scalars(query.order_by(RemoteEnvironment.name, RemoteEnvironment.id)).all())
+
+
+@router.get(
+    "/remote-environments",
+    response_model=list[RemoteEnvironmentResponse],
+    summary="List remote environments",
+)
+def list_remote_environments(
+    session: DBSession,
+    user: CurrentUser,
+    hospital_id: UUID | None = None,
+    status: RemoteEnvironmentStatus | None = None,
+    offset: int = Query(default=0, ge=0, le=100_000),
+    limit: int = Query(default=50, ge=1, le=100),
+) -> list[RemoteEnvironmentResponse]:
+    query = select(RemoteEnvironment).join(Hospital, Hospital.id == RemoteEnvironment.hospital_id)
+    if user.role.value != "ADMIN":
+        query = query.where(
+            Hospital.enabled.is_(True), RemoteEnvironment.status == RemoteEnvironmentStatus.ENABLED
+        )
+    if hospital_id is not None:
+        query = query.where(RemoteEnvironment.hospital_id == hospital_id)
+    if status is not None:
+        query = query.where(RemoteEnvironment.status == status)
+    environments = session.scalars(
+        query.order_by(RemoteEnvironment.name, RemoteEnvironment.id).offset(offset).limit(limit)
+    ).all()
+    return [remote_environment_response(environment) for environment in environments]
+
+
+@router.post(
+    "/remote-environments",
+    response_model=RemoteEnvironmentResponse,
+    status_code=201,
+    summary="Create a remote environment",
+)
+def create_remote_environment(
+    payload: RemoteEnvironmentCreate,
+    request: Request,
+    session: DBSession,
+    admin: AdminUser,
+) -> RemoteEnvironmentResponse:
+    hospital = session.get(Hospital, payload.hospital_id)
+    if hospital is None:
+        raise AppError("HOSPITAL_NOT_FOUND", "Hospital not found", status_code=404)
+    _validate_workspace_assignment(
+        session, policy=payload.workspace_policy, pool_id=payload.workspace_pool_id
+    )
+    _check_name_conflict(session, hospital_id=payload.hospital_id, name=payload.name)
+    environment = RemoteEnvironment(**payload.model_dump())
+    session.add(environment)
+    try:
+        session.flush()
+        _audit(
+            session,
+            request,
+            actor_user_id=admin.id,
+            action="REMOTE_ENVIRONMENT_CREATED",
+            object_id=environment.id,
+            fields=list(payload.model_fields_set),
+        )
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        raise AppError(
+            "REMOTE_ENVIRONMENT_CONFLICT",
+            "Remote environment could not be created",
+            status_code=409,
+        ) from exc
+    return remote_environment_response(environment)
+
+
+@router.patch(
+    "/remote-environments/{environment_id}",
+    response_model=RemoteEnvironmentResponse,
+    summary="Update a remote environment",
+)
+def update_remote_environment(
+    payload: RemoteEnvironmentPatch,
+    request: Request,
+    environment_id: Annotated[UUID, Path()],
+    session: DBSession,
+    admin: AdminUser,
+) -> RemoteEnvironmentResponse:
+    environment = session.get(RemoteEnvironment, environment_id)
+    if environment is None:
+        raise AppError(
+            "REMOTE_ENVIRONMENT_NOT_FOUND", "Remote environment not found", status_code=404
+        )
+    if "hospital_id" in payload.model_fields_set and payload.hospital_id != environment.hospital_id:
+        raise AppError(
+            "REMOTE_ENVIRONMENT_HOSPITAL_IMMUTABLE",
+            "Remote environment hospital cannot be changed",
+            status_code=422,
+        )
+
+    updates: dict[str, Any] = payload.model_dump(exclude_unset=True, exclude={"hospital_id"})
+    policy = updates.get("workspace_policy", environment.workspace_policy)
+    pool_id = updates.get("workspace_pool_id", environment.workspace_pool_id)
+    _validate_workspace_assignment(session, policy=policy, pool_id=pool_id)
+    if "name" in updates:
+        _check_name_conflict(
+            session,
+            hospital_id=environment.hospital_id,
+            name=updates["name"],
+            exclude_id=environment.id,
+        )
+    fields = sorted(updates)
+    for key, value in updates.items():
+        setattr(environment, key, value)
+    try:
+        session.flush()
+        _audit(
+            session,
+            request,
+            actor_user_id=admin.id,
+            action="REMOTE_ENVIRONMENT_UPDATED",
+            object_id=environment.id,
+            fields=fields,
+        )
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        raise AppError(
+            "REMOTE_ENVIRONMENT_CONFLICT",
+            "Remote environment could not be updated",
+            status_code=409,
+        ) from exc
+    return remote_environment_response(environment)
+
+
+__all__ = [
+    "RemoteEnvironmentCreate",
+    "RemoteEnvironmentPatch",
+    "RemoteEnvironmentResponse",
+    "remote_environment_response",
+    "router",
+    "visible_environments",
+]

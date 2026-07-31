@@ -1,0 +1,303 @@
+from __future__ import annotations
+
+import uuid
+from collections.abc import Generator
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.api.auth import get_current_user, require_admin
+from app.api.dependencies import get_db
+from app.api.errors import AppError
+from app.db.base import Base
+from app.db.models import (
+    AuditLog,
+    EnvironmentType,
+    Hospital,
+    RemoteEnvironment,
+    RemoteEnvironmentStatus,
+    User,
+    UserRole,
+    WorkspacePolicy,
+    WorkspacePool,
+)
+from app.main import create_app
+
+
+@pytest.fixture
+def remote_context() -> Generator[tuple[sessionmaker[Session], Hospital, User, User], None, None]:
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
+    hospital = Hospital(
+        id=uuid.uuid4(),
+        external_hospital_id="hospital-redacted-1",
+        feishu_record_id="rec-redacted-1",
+        name="脱敏医院-接口",
+        region="测试区域",
+        source_status="ACTIVE",
+        enabled=True,
+    )
+    operator = User(
+        id=uuid.uuid4(),
+        feishu_user_id="ou-redacted-operator",
+        name="脱敏运维",
+        role=UserRole.OPERATOR,
+    )
+    admin = User(
+        id=uuid.uuid4(),
+        feishu_user_id="ou-redacted-admin",
+        name="脱敏管理员",
+        role=UserRole.ADMIN,
+    )
+    with factory() as session:
+        session.add_all([hospital, operator, admin])
+        session.commit()
+    try:
+        yield factory, hospital, operator, admin
+    finally:
+        Base.metadata.drop_all(engine)
+        engine.dispose()
+
+
+def _client(factory: sessionmaker[Session], *, user: User, admin: User | None = None) -> TestClient:
+    application = create_app()
+
+    def override_db() -> Generator[Session, None, None]:
+        with factory() as session:
+            yield session
+
+    application.dependency_overrides[get_db] = override_db
+    application.dependency_overrides[get_current_user] = lambda: user
+    if admin is not None:
+        application.dependency_overrides[require_admin] = lambda: admin
+    else:
+
+        def forbidden_admin() -> User:
+            raise AppError("FORBIDDEN", "Administrator permission required", status_code=403)
+
+        application.dependency_overrides[require_admin] = forbidden_admin
+    return TestClient(application)
+
+
+def _payload(hospital_id: uuid.UUID, **overrides: object) -> dict[str, object]:
+    result: dict[str, object] = {
+        "hospital_id": str(hospital_id),
+        "name": "生产远程环境",
+        "environment_type": "PRODUCTION",
+        "vpn_vendor": "脱敏厂商",
+        "vpn_auth_type": "MANUAL",
+        "vpn_entry": "https://redacted.invalid/vpn",
+        "bastion_url": "https://redacted.invalid/bastion",
+        "workspace_policy": "DEDICATED",
+        "status": "ENABLED",
+        "instructions": "脱敏说明",
+    }
+    result.update(overrides)
+    return result
+
+
+def test_admin_detail_and_list_are_safe_and_filterable(remote_context) -> None:
+    factory, hospital, operator, admin = remote_context
+    disabled_hospital = Hospital(
+        id=uuid.uuid4(),
+        external_hospital_id="hospital-redacted-disabled",
+        feishu_record_id="rec-redacted-disabled",
+        name="脱敏医院-已停用",
+        region="测试区域",
+        source_status="DISABLED",
+        enabled=False,
+    )
+    with factory() as session:
+        session.add(disabled_hospital)
+        session.add_all(
+            [
+                RemoteEnvironment(
+                    hospital_id=hospital.id,
+                    name="已启用环境",
+                    environment_type=EnvironmentType.PRODUCTION,
+                    workspace_policy=WorkspacePolicy.DEDICATED,
+                    status=RemoteEnvironmentStatus.ENABLED,
+                    vpn_entry="https://redacted.invalid/vpn",
+                    bastion_url="https://redacted.invalid/bastion",
+                ),
+                RemoteEnvironment(
+                    hospital_id=hospital.id,
+                    name="维护环境",
+                    environment_type=EnvironmentType.TEST,
+                    workspace_policy=WorkspacePolicy.DEDICATED,
+                    status=RemoteEnvironmentStatus.MAINTENANCE,
+                ),
+            ]
+        )
+        session.add(
+            RemoteEnvironment(
+                hospital_id=disabled_hospital.id,
+                name="已停用环境",
+                environment_type=EnvironmentType.PRODUCTION,
+                workspace_policy=WorkspacePolicy.DEDICATED,
+                status=RemoteEnvironmentStatus.ENABLED,
+            )
+        )
+        session.commit()
+
+    with _client(factory, user=admin, admin=admin) as client:
+        detail = client.get(f"/api/v1/hospitals/{hospital.id}")
+        assert detail.status_code == 200
+        body = detail.json()
+        assert {item["name"] for item in body["remote_environments"]} == {
+            "已启用环境",
+            "维护环境",
+        }
+        assert body["remote_environments"][0]["vpn_entry_configured"] is True
+        assert body["remote_environments"][0]["bastion_configured"] is True
+        assert "https://redacted.invalid" not in detail.text
+        assert '"vpn_entry":' not in detail.text
+        assert '"bastion_url":' not in detail.text
+
+        filtered = client.get(
+            "/api/v1/remote-environments",
+            params={"hospital_id": str(hospital.id), "status": "MAINTENANCE"},
+        )
+        assert filtered.status_code == 200
+        assert [item["name"] for item in filtered.json()] == ["维护环境"]
+
+    with _client(factory, user=operator, admin=admin) as client:
+        hospitals = client.get("/api/v1/hospitals")
+        assert hospitals.status_code == 200
+        assert "脱敏医院-已停用" not in {item["name"] for item in hospitals.json()}
+        assert client.get(f"/api/v1/hospitals/{disabled_hospital.id}").status_code == 404
+        response = client.get(
+            "/api/v1/remote-environments", params={"hospital_id": str(hospital.id)}
+        )
+        assert response.status_code == 200
+        assert [item["name"] for item in response.json()] == ["已启用环境"]
+
+
+def test_admin_create_patch_audit_and_write_only_fields(remote_context) -> None:
+    factory, hospital, operator, admin = remote_context
+    with _client(factory, user=admin, admin=admin) as client:
+        created = client.post("/api/v1/remote-environments", json=_payload(hospital.id))
+        assert created.status_code == 201
+        body = created.json()
+        environment_id = body["id"]
+        assert body["vpn_entry_configured"] is True
+        assert body["bastion_configured"] is True
+        assert "https://redacted.invalid" not in created.text
+
+        patched = client.patch(
+            f"/api/v1/remote-environments/{environment_id}",
+            json={"name": "生产远程环境-修改", "status": "MAINTENANCE"},
+        )
+        assert patched.status_code == 200
+        assert patched.json()["name"] == "生产远程环境-修改"
+        assert patched.json()["status"] == "MAINTENANCE"
+        assert patched.json()["vpn_entry_configured"] is True
+
+    with factory() as session:
+        audit = list(
+            session.scalars(
+                select(AuditLog).where(AuditLog.object_type == "REMOTE_ENVIRONMENT")
+            ).all()
+        )
+        assert {item.action for item in audit} == {
+            "REMOTE_ENVIRONMENT_CREATED",
+            "REMOTE_ENVIRONMENT_UPDATED",
+        }
+        assert all("redacted.invalid" not in str(item.change_summary) for item in audit)
+
+
+def test_validation_conflict_pool_and_operator_permissions(remote_context) -> None:
+    factory, hospital, operator, admin = remote_context
+    with _client(factory, user=admin, admin=admin) as client:
+        first = client.post("/api/v1/remote-environments", json=_payload(hospital.id))
+        assert first.status_code == 201
+        duplicate = client.post("/api/v1/remote-environments", json=_payload(hospital.id))
+        assert duplicate.status_code == 409
+        assert duplicate.json()["error"]["code"] == "REMOTE_ENVIRONMENT_CONFLICT"
+
+        missing_pool = client.post(
+            "/api/v1/remote-environments",
+            json=_payload(hospital.id, name="共享环境", workspace_policy="POOL"),
+        )
+        assert missing_pool.status_code == 422
+        assert missing_pool.json()["error"]["code"] == "WORKSPACE_POOL_INVALID"
+
+        different_hospital = uuid.uuid4()
+        changed = client.patch(
+            f"/api/v1/remote-environments/{first.json()['id']}",
+            json={"hospital_id": str(different_hospital)},
+        )
+        assert changed.status_code == 422
+        assert changed.json()["error"]["code"] == "REMOTE_ENVIRONMENT_HOSPITAL_IMMUTABLE"
+
+    with _client(factory, user=operator) as client:
+        denied_create = client.post("/api/v1/remote-environments", json=_payload(hospital.id))
+        assert denied_create.status_code == 403
+        assert denied_create.json()["error"]["code"] == "FORBIDDEN"
+
+        denied_patch = client.patch(
+            f"/api/v1/remote-environments/{uuid.uuid4()}",
+            json={"name": "不应写入"},
+        )
+        assert denied_patch.status_code == 403
+        assert denied_patch.json()["error"]["code"] == "FORBIDDEN"
+
+
+def test_pool_assignment_requires_enabled_existing_pool(remote_context) -> None:
+    factory, hospital, _operator, admin = remote_context
+    with factory() as session:
+        disabled_pool = WorkspacePool(
+            name="脱敏禁用池", pool_type="SHARED", enabled=False, compatibility_key="脱敏"
+        )
+        session.add(disabled_pool)
+        session.commit()
+        pool_id = disabled_pool.id
+
+    with _client(factory, user=admin, admin=admin) as client:
+        response = client.post(
+            "/api/v1/remote-environments",
+            json=_payload(
+                hospital.id,
+                name="共享环境",
+                workspace_policy="POOL",
+                workspace_pool_id=str(pool_id),
+            ),
+        )
+        assert response.status_code == 422
+        assert response.json()["error"]["code"] == "WORKSPACE_POOL_INVALID"
+
+
+def test_cors_allows_patch_for_frontend_configuration(remote_context) -> None:
+    factory, _hospital, _operator, admin = remote_context
+    with _client(factory, user=admin, admin=admin) as client:
+        response = client.options(
+            "/api/v1/remote-environments/redacted-id",
+            headers={
+                "Origin": "http://localhost:5173",
+                "Access-Control-Request-Method": "PATCH",
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+        assert response.status_code == 200
+        assert "PATCH" in response.headers["access-control-allow-methods"]
+
+
+def test_validation_error_does_not_echo_write_only_values(remote_context) -> None:
+    factory, hospital, _operator, admin = remote_context
+    secret_url = "https://redacted.invalid/" + ("x" * 600)
+    with _client(factory, user=admin, admin=admin) as client:
+        response = client.post(
+            "/api/v1/remote-environments",
+            json=_payload(hospital.id, vpn_entry=secret_url),
+        )
+        assert response.status_code == 422
+        assert secret_url not in response.text
+        assert "redacted.invalid" not in response.text

@@ -26,6 +26,15 @@ def _error_response(status_code: int, code: str, message: str, details: Any = No
     )
 
 
+def _safe_validation_details(errors: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Remove submitted values from validation errors before returning them."""
+
+    return [
+        {key: value for key, value in error.items() if key not in {"input", "ctx"}}
+        for error in errors
+    ]
+
+
 def register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppError)
     async def handle_app_error(_request: Request, exc: AppError) -> JSONResponse:
@@ -35,7 +44,12 @@ def register_error_handlers(app: FastAPI) -> None:
     async def handle_validation_error(
         _request: Request, exc: RequestValidationError
     ) -> JSONResponse:
-        return _error_response(422, "VALIDATION_ERROR", "Request validation failed", exc.errors())
+        return _error_response(
+            422,
+            "VALIDATION_ERROR",
+            "Request validation failed",
+            _safe_validation_details(exc.errors()),
+        )
 
     @app.exception_handler(StarletteHTTPException)
     async def handle_http_error(_request: Request, exc: StarletteHTTPException) -> JSONResponse:
