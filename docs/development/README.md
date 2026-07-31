@@ -1,6 +1,6 @@
 # Phase 1 基础工程本地开发
 
-本文档的命令以 Windows PowerShell 5.1 为基线，适用于个人电脑本地开发与静态验证。本地环境不访问公司内网、Proxmox、Windows VM 或医院网络。公司 Ubuntu 24.04 VM 的实际交付和运行时验收必须按 [`deploy/dev/UBUNTU-24.04-RUNBOOK.md`](../../deploy/dev/UBUNTU-24.04-RUNBOOK.md) 执行。
+本文档的命令以 Windows PowerShell 5.1 为基线，适用于个人电脑本地开发与静态验证。本地环境不访问公司内网、Proxmox、Windows VM 或医院网络。公司 Ubuntu 24.04 VM 的实际交付和运行时验收必须按 [`deploy/dev/UBUNTU-24.04-RUNBOOK.md`](../../deploy/dev/UBUNTU-24.04-RUNBOOK.md) 执行。飞书医院主数据的受控联调另见 [`INT-002-controlled-runbook.md`](INT-002-controlled-runbook.md)。
 
 ## 前置依赖
 
