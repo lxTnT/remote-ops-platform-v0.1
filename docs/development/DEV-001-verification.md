@@ -7,7 +7,7 @@
 - 使用一次性 `COMPOSE_PROFILES=validation` workaround 后，旧包 `deploy`、`validate` 和 `status` 均由公司执行人员报告 PASS；其中 `validate` 覆盖真实 MySQL 8.4 迁移升级、回滚、再升级、备份恢复和后端测试。
 - 正式修复仅在配置检查中显式展开 `validation` profile；`deploy` 仍执行 `docker compose up -d mysql`，不会启动 validator，正式命令不再需要临时环境变量。
 - 个人 Docker 29.6.2 复验：默认 `config --images` 只返回 `mysql:8.4`；显式 `--profile validation config --images` 同时返回 `mysql:8.4` 和 `remote-ops/backend-validator:0.1.0-r4`。三个 Ubuntu Bash 脚本语法、LF 行尾、禁止 pull/build 及 mysql-only 启动路径检查均通过。
-- 修复回归验证：后端 pytest 11 passed/覆盖率 96%，Ruff check/format、mypy、Alembic 离线升级/回滚均通过；前端测试 2 passed，lint/typecheck/format/build 和两次 npm audit 均通过且为 0 vulnerabilities。
+- 修复回归验证：后端 pytest 11 passed/覆盖率 96%，Ruff check/format、mypy、Alembic 离线升级/回滚均通过；前端测试 2 passed，lint/typecheck/format/build 和两次 npm audit 均通过且为 0 vulnerabilities。Ubuntu 验收容器统一使用 `python -m pytest`，确保覆盖率采集指向镜像工作目录中的源码而不是已安装副本。
 - 上述公司证据属于旧包运行事实。修复后重新生成的精确总包仍需在公司 Ubuntu 使用默认命令复验，不能将 workaround 结果写成新包 PASS。
 
 > 交付修正：r3 仅覆盖个人电脑 Windows PowerShell 本地验证。根据项目的公司执行环境约束，r4 增加 Ubuntu 24.04 执行手册和 MySQL 8.4 运行时验收脚本；r4 才是面向公司 Ubuntu VM 的交付包。
