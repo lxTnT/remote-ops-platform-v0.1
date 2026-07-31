@@ -103,6 +103,14 @@ export interface RemoteEnvironmentInput {
   instructions: string | null
 }
 
+/** Fields accepted by the partial update endpoint. The hospital relationship
+ * is immutable and is identified by the resource URL, not by the PATCH body.
+ */
+export type RemoteEnvironmentPatchInput = Omit<
+  RemoteEnvironmentInput,
+  'hospital_id'
+>
+
 export class ApiError extends Error {
   readonly status: number
   readonly code: string
@@ -178,7 +186,7 @@ export interface PlatformApi {
   ): Promise<RemoteEnvironment>
   updateRemoteEnvironment(
     id: string,
-    input: RemoteEnvironmentInput,
+    input: RemoteEnvironmentPatchInput,
   ): Promise<RemoteEnvironment>
 }
 

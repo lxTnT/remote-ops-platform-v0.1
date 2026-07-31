@@ -105,4 +105,67 @@ describe('HospitalDetail', () => {
       wrapper.find('button.primary-button').attributes('disabled'),
     ).toBeDefined()
   })
+
+  it('does not send hospital_id when updating an existing environment', async () => {
+    const getHospital = vi.fn().mockResolvedValue({
+      id: 'hospital-redacted-3',
+      external_hospital_id: 'external-redacted-3',
+      feishu_record_id: null,
+      name: '脱敏医院-三',
+      region: null,
+      source_status: 'ACTIVE',
+      enabled: true,
+      remote_status: 'ENABLED',
+      source_updated_at: null,
+      last_synced_at: null,
+      remote_environments: [
+        {
+          id: 'environment-redacted-3',
+          name: '脱敏环境-生产',
+          environment_type: 'PRODUCTION',
+          vpn_vendor: '脱敏厂商',
+          vpn_auth_type: '人工认证',
+          workspace_policy: 'DEDICATED',
+          status: 'ENABLED',
+          instructions: null,
+          vpn_entry_configured: false,
+          bastion_configured: false,
+          credential_configured: false,
+        },
+      ],
+    })
+    const updateRemoteEnvironment = vi.fn().mockResolvedValue({
+      id: 'environment-redacted-3',
+      name: '修改后的环境',
+      environment_type: 'PRODUCTION',
+      vpn_vendor: '脱敏厂商',
+      vpn_auth_type: '人工认证',
+      workspace_policy: 'DEDICATED',
+      status: 'ENABLED',
+      instructions: null,
+      vpn_entry_configured: false,
+      bastion_configured: false,
+      credential_configured: false,
+    })
+    const api = apiWith(getHospital)
+    api.updateRemoteEnvironment = updateRemoteEnvironment
+    const wrapper = mount(HospitalDetail, {
+      props: {
+        api,
+        user: admin,
+        id: 'hospital-redacted-3',
+      },
+    })
+    await flushPromises()
+
+    await wrapper.get('button.secondary-button').trigger('click')
+    await wrapper.get('input').setValue('修改后的环境')
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateRemoteEnvironment).toHaveBeenCalledOnce()
+    const [, payload] = updateRemoteEnvironment.mock.calls[0]
+    expect(payload).not.toHaveProperty('hospital_id')
+    expect(payload).toMatchObject({ name: '修改后的环境' })
+  })
 })

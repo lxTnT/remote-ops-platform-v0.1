@@ -8,6 +8,7 @@ import {
   type PlatformApi,
   type RemoteEnvironment,
   type RemoteEnvironmentInput,
+  type RemoteEnvironmentPatchInput,
   type RemoteEnvironmentStatus,
   isPermissionError,
 } from '@/api/platform'
@@ -31,8 +32,9 @@ const saving = ref(false)
 const saveError = ref('')
 const contractAvailable = ref(false)
 
-const emptyForm = (): RemoteEnvironmentInput => ({
-  hospital_id: props.id,
+type RemoteEnvironmentForm = Omit<RemoteEnvironmentInput, 'hospital_id'>
+
+const emptyForm = (): RemoteEnvironmentForm => ({
   name: '',
   environment_type: 'PRODUCTION',
   vpn_vendor: null,
@@ -42,7 +44,7 @@ const emptyForm = (): RemoteEnvironmentInput => ({
   instructions: null,
 })
 
-const form = reactive<RemoteEnvironmentInput>(emptyForm())
+const form = reactive<RemoteEnvironmentForm>(emptyForm())
 const isEditing = computed(() => editing.value !== null)
 
 const environmentTypeLabels: Record<EnvironmentType, string> = {
@@ -71,7 +73,6 @@ function configuredLabel(value: boolean | null | undefined): string {
 function resetForm(environment?: RemoteEnvironment) {
   const next = environment
     ? {
-        hospital_id: props.id,
         name: environment.name,
         environment_type: environment.environment_type,
         vpn_vendor: environment.vpn_vendor,
@@ -116,9 +117,10 @@ async function saveEnvironment() {
       ? await props.api.updateRemoteEnvironment(editing.value.id, {
           ...form,
           name: form.name.trim(),
-        })
+        } satisfies RemoteEnvironmentPatchInput)
       : await props.api.createRemoteEnvironment({
           ...form,
+          hospital_id: props.id,
           name: form.name.trim(),
         })
     environments.value = editing.value
