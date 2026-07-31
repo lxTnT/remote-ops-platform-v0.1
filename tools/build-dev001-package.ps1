@@ -47,9 +47,11 @@ foreach ($relativePath in $paths) {
     Copy-Item -LiteralPath $sourcePath -Destination $destinationPath -Force
 }
 
-foreach ($shellScript in @(Get-ChildItem -LiteralPath $stageRoot -Recurse -File -Filter '*.sh')) {
-    $content = [System.IO.File]::ReadAllText($shellScript.FullName)
-    [System.IO.File]::WriteAllText($shellScript.FullName, $content.Replace("`r`n", "`n").Replace("`r", "`n"), $utf8NoBom)
+foreach ($file in @(Get-ChildItem -LiteralPath $stageRoot -Recurse -File | Where-Object {
+    $_.Extension -in @('.sh', '.yml', '.yaml', '.conf') -or $_.Name -eq '.env.example'
+})) {
+    $content = [System.IO.File]::ReadAllText($file.FullName)
+    [System.IO.File]::WriteAllText($file.FullName, $content.Replace("`r`n", "`n").Replace("`r", "`n"), $utf8NoBom)
 }
 
 $zipName = "DEV-001-Phase1-foundation-v$Version.zip"

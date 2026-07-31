@@ -20,11 +20,13 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 function Assert-ShellScriptsUseLf {
     param([string]$Root)
 
-    foreach ($shellScript in @(Get-ChildItem -LiteralPath $Root -Recurse -File -Filter '*.sh')) {
-        $bytes = [System.IO.File]::ReadAllBytes($shellScript.FullName)
+    foreach ($file in @(Get-ChildItem -LiteralPath $Root -Recurse -File | Where-Object {
+        $_.Extension -in @('.sh', '.yml', '.yaml', '.conf') -or $_.Name -eq '.env.example'
+    })) {
+        $bytes = [System.IO.File]::ReadAllBytes($file.FullName)
         for ($index = 1; $index -lt $bytes.Length; $index++) {
             if ($bytes[$index] -eq 10 -and $bytes[$index - 1] -eq 13) {
-                throw "Shell script contains CRLF line endings: $($shellScript.FullName)"
+                throw "Deployment text file contains CRLF line endings: $($file.FullName)"
             }
         }
     }

@@ -49,7 +49,7 @@ DEV-001-Phase1-consolidated-v0.1.0-r4.zip
 
 ## 当前门禁
 
-- 交付硬门禁：最终 ZIP 内所有 `*.sh` 必须为 LF；组包器会转换并断言，组包后还必须运行 `tools/validate-delivery-package.ps1`。不得在 Ubuntu 手工改脚本后继续验收。
+- 交付硬门禁：最终 ZIP 内所有部署文本（`*.sh`、Compose YAML、配置模板）必须为 LF；组包器会转换并断言，组包后还必须运行 `tools/validate-delivery-package.ps1`。不得在 Ubuntu 手工改脚本后继续验收。
 - 个人 Docker 构建、镜像导出、平台/revision/SHA 校验：已完成。
 - 单一总 ZIP 构建和校验：已完成；最终总包内无代码 ZIP或镜像 ZIP嵌套物料。
 - 公司 Ubuntu 旧包曾使用一次性 `COMPOSE_PROFILES=validation` workaround；修复后的唯一总包已按默认 `deploy`、`validate` 和 `status` 完成验收，不再需要该变量。

@@ -27,7 +27,7 @@
 | R-019 | DEV-002尚未在公司MySQL 8.4运行时执行真实迁移 | 中 | 高 | 本地/离线检查通过，但公司数据库升级、回滚或并发约束失败 | 已按r4在公司Ubuntu完成真实迁移、回滚、约束和备份恢复验收；用户于本会话确认通过，原始数据不回传个人仓库 | CLOSED |
 | R-020 | 远程环境接口与前端客户端尚未完成联调 | 中 | 中 | 前端仍向PATCH请求发送已废弃的`hospital_id`字段，或详情/CRUD联调失败 | INT-003与FE-001已完成本地契约回验；17项前端测试、44项后端测试及静态门禁通过；受控环境联调仍按阶段计划执行 | CLOSED |
 | R-021 | QA-001 公司Ubuntu MySQL运行时并发与事务门禁尚未执行 | 中 | 高 | 个人电脑 Docker MySQL 8.4 已通过，但公司Ubuntu精确运行时证据尚未取得，或双连接竞争可能失败 | 在公司Ubuntu受控数据库执行精确测试并回传脱敏结论；本地PASS不能关闭现场风险 | OPEN |
-| R-022 | Windows打包导致Ubuntu Shell脚本CRLF | 高 | 高 | r5包在Ubuntu执行入口时报`set: pipefail`，脚本换行被解析为参数；当前r5包立即作废 | 打包器统一将最终ZIP内所有`*.sh`转换并断言为LF；重包后执行字节级检查和Ubuntu入口预检 | OPEN |
+| R-022 | Windows打包导致Ubuntu部署文本CRLF | 高 | 高 | r5入口脚本、r6/r7 Compose YAML均受CRLF影响，Ubuntu可能报`set: pipefail`或误判Compose隔离；r5/r6/r7均作废 | 打包器统一将最终ZIP内Shell、Compose YAML和配置模板转换并断言为LF；重包后执行完整字节级检查和Ubuntu入口预检 | OPEN |
 
 ## 风险评审规则
 

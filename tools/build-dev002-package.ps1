@@ -55,6 +55,18 @@ function Normalize-ShellScriptsToLf {
     }
 }
 
+function Normalize-DeploymentTextFilesToLf {
+    param([string]$Root)
+
+    $files = @(Get-ChildItem -LiteralPath $Root -Recurse -File | Where-Object {
+        $_.Extension -in @('.sh', '.yml', '.yaml', '.conf') -or $_.Name -eq '.env.example'
+    })
+    foreach ($file in $files) {
+        $content = [System.IO.File]::ReadAllText($file.FullName)
+        [System.IO.File]::WriteAllText($file.FullName, $content.Replace("`r`n", "`n").Replace("`r", "`n"), $utf8NoBom)
+    }
+}
+
 function Assert-ShellScriptsUseLf {
     param([string]$Root)
 
@@ -82,7 +94,7 @@ try {
 
     Copy-TrackedTree 'backend'
     Copy-TrackedTree 'deploy/dev002'
-    Normalize-ShellScriptsToLf $stageRoot
+    Normalize-DeploymentTextFilesToLf $stageRoot
     Assert-ShellScriptsUseLf $stageRoot
     @(
         'docs/adr/ADR-0026-MySQLUUID存储形式.md',

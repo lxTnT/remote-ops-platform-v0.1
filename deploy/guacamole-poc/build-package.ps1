@@ -74,9 +74,11 @@ try {
         Copy-Item -LiteralPath (Join-Path $sourceRoot $relativePath) -Destination $destinationPath
     }
 
-    foreach ($shellScript in @(Get-ChildItem -LiteralPath $stageRoot -Recurse -File -Filter '*.sh')) {
-        $content = [System.IO.File]::ReadAllText($shellScript.FullName)
-        [System.IO.File]::WriteAllText($shellScript.FullName, $content.Replace("`r`n", "`n").Replace("`r", "`n"), [System.Text.UTF8Encoding]::new($false))
+    foreach ($file in @(Get-ChildItem -LiteralPath $stageRoot -Recurse -File | Where-Object {
+        $_.Extension -in @('.sh', '.yml', '.yaml', '.conf') -or $_.Name -eq '.env.example'
+    })) {
+        $content = [System.IO.File]::ReadAllText($file.FullName)
+        [System.IO.File]::WriteAllText($file.FullName, $content.Replace("`r`n", "`n").Replace("`r", "`n"), [System.Text.UTF8Encoding]::new($false))
     }
 
     foreach ($shellScript in @(Get-ChildItem -LiteralPath $stageRoot -Recurse -File -Filter '*.sh')) {
