@@ -1,0 +1,146 @@
+[CmdletBinding()]
+param(
+    [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+$')]
+    [string]$Version = '0.2.0-r1',
+    [string]$ImagePackage = '',
+    [string]$OutputDirectory = '.\artifacts'
+)
+
+$ErrorActionPreference = 'Stop'
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$outputRoot = [System.IO.Path]::GetFullPath((Join-Path $repoRoot $OutputDirectory))
+$stageRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('dev002-package-' + [guid]::NewGuid().ToString('N'))
+$imageExtract = Join-Path $stageRoot 'image-extract'
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+if ([string]::IsNullOrWhiteSpace($ImagePackage)) {
+    $ImagePackage = ".\deploy\dev\offline-images\dist\remote-ops-platform-phase1-images-v$Version-linux-amd64.zip"
+}
+$imageZip = (Resolve-Path (Join-Path $repoRoot $ImagePackage)).Path
+
+function Copy-TrackedTree {
+    param([string]$RelativeRoot)
+
+    $trackedFiles = @(git -C $repoRoot ls-files -- $RelativeRoot)
+    if ($LASTEXITCODE -ne 0 -or $trackedFiles.Count -eq 0) {
+        throw "No tracked package files found under $RelativeRoot"
+    }
+    foreach ($relativePath in $trackedFiles) {
+        $sourcePath = Join-Path $repoRoot $relativePath
+        $destinationPath = Join-Path $stageRoot $relativePath
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destinationPath) | Out-Null
+        Copy-Item -LiteralPath $sourcePath -Destination $destinationPath -Force
+    }
+}
+
+function Copy-TrackedFile {
+    param([string]$RelativePath)
+
+    $sourcePath = Join-Path $repoRoot $RelativePath
+    if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
+        throw "Missing package entry: $RelativePath"
+    }
+    $destinationPath = Join-Path $stageRoot $RelativePath
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destinationPath) | Out-Null
+    Copy-Item -LiteralPath $sourcePath -Destination $destinationPath -Force
+}
+
+New-Item -ItemType Directory -Force -Path $outputRoot, $stageRoot, $imageExtract | Out-Null
+try {
+    $sourceCommit = (git -C $repoRoot rev-parse HEAD).Trim()
+    if ($LASTEXITCODE -ne 0 -or $sourceCommit -notmatch '^[0-9a-f]{40}$') {
+        throw 'Unable to resolve source Git commit'
+    }
+    $trackedChanges = @(git -C $repoRoot status --porcelain --untracked-files=no)
+    if ($LASTEXITCODE -ne 0) { throw 'Unable to inspect source Git worktree' }
+    if ($trackedChanges.Count -ne 0) {
+        throw 'Tracked source changes are present; commit them before packaging'
+    }
+
+    Copy-TrackedTree 'backend'
+    @(
+        'deploy/dev/docker-compose.yml',
+        'deploy/dev/DEV-002-MYSQL84-RUNBOOK.md',
+        'deploy/dev/scripts/ubuntu-preflight.sh',
+        'deploy/dev/scripts/ubuntu-validate.sh',
+        'deploy/dev/scripts/ubuntu-deploy.sh',
+        'docs/adr/ADR-0026-MySQLUUID存储形式.md',
+        'docs/delivery/DELIVERY-TO-COMPANY.md',
+        'docs/tasks/DEV-002-数据库迁移与核心领域模型.md',
+        '.env.example'
+    ) | ForEach-Object { Copy-TrackedFile $_ }
+
+    $imageHashFile = Join-Path (Split-Path -Parent $imageZip) 'IMAGE-BUNDLE-SHA256SUMS.txt'
+    if (-not (Test-Path -LiteralPath $imageHashFile -PathType Leaf)) {
+        throw "Missing image bundle SHA-256 file: $imageHashFile"
+    }
+    $imageHashLine = @(Get-Content -LiteralPath $imageHashFile -Encoding UTF8 | Where-Object { $_ -match [regex]::Escape((Split-Path -Leaf $imageZip)) }) | Select-Object -First 1
+    if (-not $imageHashLine) { throw 'Image bundle SHA-256 entry is missing' }
+    $imageHashExpected = (($imageHashLine -split '\s+', 2)[0]).ToLowerInvariant()
+    $imageHashActual = (Get-FileHash -Algorithm SHA256 -LiteralPath $imageZip).Hash.ToLowerInvariant()
+    if ($imageHashExpected -ne $imageHashActual) { throw 'Image bundle SHA-256 mismatch' }
+
+    Expand-Archive -LiteralPath $imageZip -DestinationPath $imageExtract
+    $imageStage = Join-Path $stageRoot 'images'
+    New-Item -ItemType Directory -Force -Path $imageStage | Out-Null
+    @(
+        'mysql-8.4.tar',
+        "backend-validator-$Version.tar",
+        'IMAGE-BUNDLE-MANIFEST.md',
+        'IMAGE-BUNDLE-SHA256SUMS.txt',
+        'IMAGE-BUNDLE-SOURCE-COMMIT.txt'
+    ) | ForEach-Object {
+        $imagePath = Join-Path $imageExtract $_
+        if (-not (Test-Path -LiteralPath $imagePath -PathType Leaf)) {
+            throw "Missing image bundle entry: $_"
+        }
+        Copy-Item -LiteralPath $imagePath -Destination (Join-Path $imageStage $_) -Force
+    }
+    $imageSourceCommit = (Get-Content -Raw -LiteralPath (Join-Path $imageStage 'IMAGE-BUNDLE-SOURCE-COMMIT.txt')).Trim()
+    if ($imageSourceCommit -ne $sourceCommit) {
+        throw "Image bundle source commit $imageSourceCommit does not match $sourceCommit"
+    }
+
+    $envExamplePath = Join-Path $stageRoot '.env.example'
+    $envExample = Get-Content -Raw -LiteralPath $envExamplePath -Encoding UTF8
+    $envExample = [regex]::Replace($envExample, '(?m)^BACKEND_VALIDATOR_IMAGE=.*$', "BACKEND_VALIDATOR_IMAGE=remote-ops/backend-validator:$Version")
+    [System.IO.File]::WriteAllText($envExamplePath, $envExample, $utf8NoBom)
+
+    [System.IO.File]::WriteAllText((Join-Path $stageRoot 'SOURCE-COMMIT.txt'), "$sourceCommit`n", $utf8NoBom)
+    $readme = @(
+        "# DEV-002 MySQL 8.4 runtime delivery v$Version",
+        '',
+        "Source Git commit: $sourceCommit",
+        'Alembic revision: 20260731_0002 (down revision: 20260730_0001)',
+        'Local/SQLite and offline MySQL dialect validation: PASS',
+        'Company Ubuntu MySQL 8.4 runtime validation: PENDING',
+        '',
+        'Run `bash deploy/dev/scripts/ubuntu-deploy.sh deploy` then `bash deploy/dev/scripts/ubuntu-deploy.sh validate` on the company Ubuntu VM.',
+        'Do not add real credentials, hospital data, IPs, tokens, or runtime evidence to this package or Git.'
+    ) -join [Environment]::NewLine
+    [System.IO.File]::WriteAllText((Join-Path $stageRoot 'DEV-002-DELIVERY-README.md'), $readme, $utf8NoBom)
+
+    $manifestPath = Join-Path $stageRoot 'MANIFEST-SHA256.txt'
+    $manifestRows = Get-ChildItem -LiteralPath $stageRoot -File -Recurse |
+        Where-Object { $_.FullName -ne $manifestPath } |
+        ForEach-Object {
+            $relative = $_.FullName.Substring($stageRoot.Length + 1).Replace('\', '/')
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+            "$hash  $relative"
+        } | Sort-Object
+    [System.IO.File]::WriteAllLines($manifestPath, $manifestRows, $utf8NoBom)
+
+    $bundleName = "DEV-002-MySQL84-runtime-v$Version.zip"
+    $bundlePath = Join-Path $outputRoot $bundleName
+    Compress-Archive -Path (Join-Path $stageRoot '*') -DestinationPath $bundlePath -CompressionLevel Optimal -Force
+    $bundleHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $bundlePath).Hash.ToLowerInvariant()
+    [System.IO.File]::WriteAllText("$bundlePath.sha256", "$bundleHash  $bundleName`n", $utf8NoBom)
+    Write-Output "BUNDLE=$bundlePath"
+    Write-Output "SHA256=$bundleHash"
+    Write-Output "SOURCE_COMMIT=$sourceCommit"
+    Write-Output "MANIFEST_ENTRIES=$($manifestRows.Count)"
+} finally {
+    if (Test-Path -LiteralPath $stageRoot) {
+        Remove-Item -LiteralPath $stageRoot -Recurse -Force
+    }
+}

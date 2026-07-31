@@ -46,6 +46,7 @@ docker compose --env-file .env -f deploy/dev/docker-compose.yml exec -T mysql sh
 docker compose --env-file .env -f deploy/dev/docker-compose.yml exec -T mysql sh -c \
   'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" "$MYSQL_DATABASE"' < "$backup_file"
 docker compose --profile validation --env-file .env -f deploy/dev/docker-compose.yml run --rm backend-validator alembic -c alembic.ini current
-docker compose --profile validation --env-file .env -f deploy/dev/docker-compose.yml run --rm backend-validator python -m pytest
+docker compose --profile validation --env-file .env -f deploy/dev/docker-compose.yml run --rm \
+  -e RUN_MYSQL_RUNTIME_TESTS=1 backend-validator python -m pytest
 rm -f -- "$backup_file" /tmp/remote-ops-mysql-version.txt
 printf 'RESULT: PASS\n'

@@ -9,7 +9,8 @@ images_dir="$root_dir/images"
 preflight_script="$script_dir/ubuntu-preflight.sh"
 validate_script="$script_dir/ubuntu-validate.sh"
 mysql_image='mysql:8.4'
-backend_image='remote-ops/backend-validator:0.1.0-r4'
+backend_image=''
+backend_image_tar=''
 
 fail() {
   printf 'RESULT: FAIL\nREASON: %s\n' "$1" >&2
@@ -60,7 +61,10 @@ check_compose_config() {
   local configured_images
   configured_images="$(compose --profile validation config --images)"
   grep -Fxq "$mysql_image" <<<"$configured_images" || fail "Compose does not select $mysql_image"
+  backend_image="$(awk '/^remote-ops\/backend-validator:/ {print; exit}' <<<"$configured_images")"
+  [[ -n "$backend_image" ]] || fail 'Compose does not select a backend-validator image'
   grep -Fxq "$backend_image" <<<"$configured_images" || fail "Compose does not select $backend_image"
+  backend_image_tar="backend-validator-${backend_image##*:}.tar"
 }
 
 check_image_platform() {
@@ -71,18 +75,19 @@ check_image_platform() {
 }
 
 load_offline_images() {
+  [[ -n "$backend_image" && -n "$backend_image_tar" ]] || fail 'backend image was not resolved from Compose'
   [[ -d "$images_dir" ]] || fail "missing offline images directory: $images_dir"
   [[ -f "$images_dir/IMAGE-BUNDLE-MANIFEST.md" ]] || fail 'missing IMAGE-BUNDLE-MANIFEST.md'
   [[ -f "$images_dir/IMAGE-BUNDLE-SHA256SUMS.txt" ]] || fail 'missing IMAGE-BUNDLE-SHA256SUMS.txt'
   [[ -f "$images_dir/IMAGE-BUNDLE-SOURCE-COMMIT.txt" ]] || fail 'missing IMAGE-BUNDLE-SOURCE-COMMIT.txt'
   [[ -f "$root_dir/SOURCE-COMMIT.txt" ]] || fail 'missing root SOURCE-COMMIT.txt'
   [[ -f "$images_dir/mysql-8.4.tar" ]] || fail 'missing mysql-8.4.tar'
-  [[ -f "$images_dir/backend-validator-0.1.0-r4.tar" ]] || fail 'missing backend-validator-0.1.0-r4.tar'
+  [[ -f "$images_dir/$backend_image_tar" ]] || fail "missing $backend_image_tar"
   cmp -s "$images_dir/IMAGE-BUNDLE-SOURCE-COMMIT.txt" "$root_dir/SOURCE-COMMIT.txt" || fail 'image and package source commits differ'
 
   (cd "$images_dir" && sha256sum -c IMAGE-BUNDLE-SHA256SUMS.txt)
   docker load --input "$images_dir/mysql-8.4.tar"
-  docker load --input "$images_dir/backend-validator-0.1.0-r4.tar"
+  docker load --input "$images_dir/$backend_image_tar"
   check_image_platform "$mysql_image"
   check_image_platform "$backend_image"
 }
@@ -103,8 +108,8 @@ wait_for_mysql() {
 deploy() {
   run_preflight
   check_env
-  load_offline_images
   check_compose_config
+  load_offline_images
   compose up -d mysql
   wait_for_mysql
   printf 'ACTION: deploy\nRESULT: PASS\n'
