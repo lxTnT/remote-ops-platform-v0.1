@@ -12,13 +12,10 @@ Phase 1基础工程包含Vue 3前端、FastAPI后端、SQLAlchemy 2、Alembic、
 
 1. 校验ZIP和Manifest。
 2. 在公司Ubuntu创建权限为600的`.env`，不带回个人电脑。
-3. 执行Ubuntu前置检查；不在宿主机安装Python、Node.js或npm。
-4. 校验并导入离线镜像：`mysql:8.4`和自研`backend-validator`。
-5. 启动MySQL 8.4容器。
-6. 执行版本、InnoDB、utf8mb4和UTC检查。
-7. 使用已导入的验证镜像执行Alembic升级→回滚→再升级。
-8. 执行mysqldump备份、重建隔离开发库、恢复并再次检查revision。
-9. 保存脱敏结果；失败时保留具体错误，不手工改成PASS。
+3. 执行统一入口：`bash deploy/dev/scripts/ubuntu-deploy.sh deploy`；不在宿主机安装Python、Node.js或npm。
+4. 需要真实数据库验收时显式执行：`bash deploy/dev/scripts/ubuntu-deploy.sh validate`。
+5. `validate`执行版本、InnoDB、utf8mb4、UTC、Alembic升级→回滚→再升级、mysqldump备份恢复及后端测试。
+6. 保存脱敏结果；失败时保留具体错误，不手工改成PASS。
 
 ## 当前已验证
 
