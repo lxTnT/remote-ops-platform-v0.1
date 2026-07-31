@@ -16,6 +16,15 @@ class Settings(BaseSettings):
     environment: str = "development"
     log_level: str = "INFO"
     database_url: SecretStr
+    feishu_app_id: str | None = None
+    feishu_app_secret: SecretStr | None = None
+    feishu_redirect_uri: str | None = None
+    feishu_api_base_url: AnyHttpUrl = AnyHttpUrl("https://open.feishu.cn")
+    feishu_allowed_tenant_keys: list[str] = []
+    auth_state_ttl_seconds: int = 600
+    auth_session_ttl_seconds: int = 28800
+    auth_cookie_secure: bool = True
+    admin_feishu_user_ids: list[str] = []
     cors_origins: list[AnyHttpUrl] = [
         AnyHttpUrl("http://localhost:5173"),
         AnyHttpUrl("http://127.0.0.1:5173"),

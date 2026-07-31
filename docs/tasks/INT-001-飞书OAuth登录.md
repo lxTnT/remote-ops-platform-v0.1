@@ -2,7 +2,7 @@
 
 ## 状态
 
-`IN_PROGRESS`（P1 集成批次）
+`IN_PROGRESS`（本地实现完成，待公司受控环境注入配置并验收）
 
 ## 目标
 
@@ -46,4 +46,21 @@
 - 后端认证模块、provider adapter、迁移（如需）和自动化测试。
 - 不含秘密的配置模板及本地开发说明。
 - API 错误码和验收记录。
+
+## 本地实现记录（2026-07-31）
+
+- 已实现 `GET /api/v1/auth/feishu/login`、`GET /api/v1/auth/feishu/callback`、
+  `GET /api/v1/auth/me` 和 `POST /api/v1/auth/logout`。
+- 已增加 `oauth_states` 一次性状态表和 `auth_sessions` 服务端会话表；数据库只保存
+  state/session 的 SHA-256 哈希，不保存授权码、access token 或 refresh token。
+- 已增加 `HttpFeishuProvider` 与无凭据 `FakeFeishuProvider`，生产配置仅从受控环境注入。
+  当前 adapter 使用飞书 OAuth v2 token 接口和 user_info 接口；允许租户、初始管理员 ID
+  均为受控配置，登录不会把已有用户提升为管理员。
+- 稳定错误码：`AUTH_STATE_INVALID`、`AUTH_CODE_INVALID`、`AUTH_PROVIDER_DENIED`、
+  `AUTH_PROVIDER_UNAVAILABLE`、`AUTH_TENANT_MISMATCH`、`AUTH_USER_DISABLED`、
+  `AUTHENTICATION_REQUIRED`、`AUTH_PROVIDER_NOT_CONFIGURED`。
+- 本地脱敏验证：Fake provider 覆盖成功、重复登录幂等、state 不匹配、provider 失败、
+  禁用用户、登出后重新认证和敏感信息不落响应/日志；未使用真实飞书凭据，未执行公司环境操作。
+- 待后续受控验收：公司飞书应用回调地址/租户配置、真实授权成功、禁用状态联动和生产
+  `Secure` Cookie 配置；完成前不得把本任务视为公司环境验收通过。
 

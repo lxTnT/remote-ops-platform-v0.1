@@ -161,6 +161,7 @@ class User(TimestampMixin, Base):
 
     leases: Mapped[list[WorkspaceLease]] = relationship(back_populates="user")
     audit_logs: Mapped[list[AuditLog]] = relationship(back_populates="actor_user")
+    auth_sessions: Mapped[list[AuthSession]] = relationship(back_populates="user")
 
 
 class Hospital(TimestampMixin, Base):
@@ -475,8 +476,49 @@ class AuditLog(Base):
     actor_user: Mapped[User | None] = relationship(back_populates="audit_logs")
 
 
+class OAuthState(Base):
+    __tablename__ = "oauth_states"
+    __table_args__ = table_args(
+        UniqueConstraint("state_hash", name="uq_oauth_states_state_hash"),
+        Index("ix_oauth_states_expires_at", "expires_at"),
+    )
+
+    id = uuid_column()
+    state_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    created_at: Mapped[datetime] = mapped_column(
+        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=CurrentTimestamp6()
+    )
+
+
+class AuthSession(Base):
+    __tablename__ = "auth_sessions"
+    __table_args__ = table_args(
+        UniqueConstraint("token_hash", name="uq_auth_sessions_token_hash"),
+        Index("ix_auth_sessions_user_id", "user_id"),
+        Index("ix_auth_sessions_expires_at", "expires_at"),
+    )
+
+    id = uuid_column()
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey("users.id", name="fk_auth_sessions_user", ondelete="CASCADE"),
+        nullable=False,
+    )
+    expires_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    created_at: Mapped[datetime] = mapped_column(
+        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=CurrentTimestamp6()
+    )
+
+    user: Mapped[User] = relationship(back_populates="auth_sessions")
+
+
 __all__ = [
     "AuditLog",
+    "AuthSession",
     "EnvironmentType",
     "Hospital",
     "RemoteEnvironment",
@@ -485,6 +527,7 @@ __all__ = [
     "User",
     "UserRole",
     "UserStatus",
+    "OAuthState",
     "WorkspaceInstance",
     "WorkspaceInstanceStatus",
     "WorkspaceLease",
