@@ -21,10 +21,14 @@ const pageSize = 8
 const query = ref('')
 const selectedStatus = ref<DirectoryRemoteStatus | ''>('')
 const offset = ref(0)
+const lastRequestedOffset = ref(0)
 const hospitals = ref<Hospital[]>([])
 const state = ref<'loading' | 'ready' | 'error' | 'forbidden'>('loading')
 const errorMessage = ref('')
 const hasNextPage = ref(false)
+const pageLoading = ref(false)
+const pageError = ref('')
+const pageNotice = ref('')
 
 const statusLabels: Record<DirectoryRemoteStatus, string> = {
   UNCONFIGURED: '未接入',
@@ -41,9 +45,13 @@ function statusLabel(status: DirectoryRemoteStatus): string {
   return statusLabels[status]
 }
 
-async function load() {
-  state.value = 'loading'
-  errorMessage.value = ''
+async function load(requestedOffset = offset.value) {
+  lastRequestedOffset.value = requestedOffset
+  const hasVisiblePage = hospitals.value.length > 0
+  if (!hasVisiblePage && requestedOffset === 0) state.value = 'loading'
+  pageLoading.value = true
+  pageError.value = ''
+  pageNotice.value = ''
   try {
     const result = await props.api.listHospitals({
       q: query.value.trim() || undefined,
@@ -51,27 +59,39 @@ async function load() {
         props.user.role === 'ADMIN' && selectedStatus.value
           ? selectedStatus.value
           : undefined,
-      offset: offset.value,
+      offset: requestedOffset,
       limit: pageSize,
     })
+    if (requestedOffset > 0 && result.length === 0) {
+      hasNextPage.value = false
+      pageNotice.value = '已到目录最后一页，当前页数据已保留。'
+      state.value = 'ready'
+      return
+    }
+    offset.value = requestedOffset
     hospitals.value = result
     hasNextPage.value = result.length === pageSize
     state.value = 'ready'
   } catch (error) {
-    state.value = isPermissionError(error) ? 'forbidden' : 'error'
-    errorMessage.value =
-      error instanceof Error ? error.message : '医院目录加载失败'
+    const message = error instanceof Error ? error.message : '医院目录加载失败'
+    if (hasVisiblePage) {
+      pageError.value = message
+      state.value = 'ready'
+    } else {
+      state.value = isPermissionError(error) ? 'forbidden' : 'error'
+      errorMessage.value = message
+    }
+  } finally {
+    pageLoading.value = false
   }
 }
 
 function search() {
-  offset.value = 0
-  void load()
+  void load(0)
 }
 
 function changePage(delta: number) {
-  offset.value = Math.max(0, offset.value + delta * pageSize)
-  void load()
+  void load(Math.max(0, offset.value + delta * pageSize))
 }
 
 void load()
@@ -117,6 +137,12 @@ void load()
       </label>
       <button class="primary-button" type="submit">搜索</button>
     </form>
+
+    <div v-if="pageError" class="notice error-notice" role="alert">
+      <span>{{ pageError }}</span>
+      <button class="secondary-button" type="button" @click="load(lastRequestedOffset)">重试当前页</button>
+    </div>
+    <div v-if="pageNotice" class="notice" role="status">{{ pageNotice }}</div>
 
     <StatePanel
       v-if="state === 'loading'"
@@ -199,7 +225,7 @@ void load()
         <button
           class="secondary-button"
           type="button"
-          :disabled="offset === 0"
+          :disabled="offset === 0 || pageLoading"
           @click="changePage(-1)"
         >
           上一页
@@ -207,7 +233,7 @@ void load()
         <button
           class="secondary-button"
           type="button"
-          :disabled="!hasNextPage"
+          :disabled="!hasNextPage || pageLoading"
           @click="changePage(1)"
         >
           下一页

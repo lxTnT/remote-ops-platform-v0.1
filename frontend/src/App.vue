@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 
 import {
   getLoginUrl,
@@ -7,6 +7,7 @@ import {
   isDisabledUserError,
   isPermissionError,
   platformApi,
+  setSessionExpiredHandler,
   type CurrentUser,
 } from '@/api/platform'
 import HospitalDetail from '@/components/HospitalDetail.vue'
@@ -29,8 +30,7 @@ async function loadSession() {
     authState.value = 'ready'
   } catch (error) {
     if (isAuthenticationError(error)) {
-      authState.value = 'signed-out'
-      window.location.assign(getLoginUrl())
+      handleSessionExpired()
       return
     }
     if (isDisabledUserError(error)) {
@@ -46,6 +46,12 @@ async function loadSession() {
   }
 }
 
+function handleSessionExpired() {
+  if (authState.value === 'signed-out') return
+  authState.value = 'signed-out'
+  window.location.assign(getLoginUrl())
+}
+
 function routeLabel(): string {
   if (route.value.name === 'hospital') return '医院详情'
   if (route.value.name === 'sync') return '同步状态'
@@ -53,6 +59,8 @@ function routeLabel(): string {
 }
 
 onMounted(loadSession)
+setSessionExpiredHandler(handleSessionExpired)
+onBeforeUnmount(() => setSessionExpiredHandler(null))
 </script>
 
 <template>

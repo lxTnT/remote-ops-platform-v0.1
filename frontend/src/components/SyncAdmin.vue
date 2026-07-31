@@ -18,10 +18,18 @@ const props = defineProps<{
 
 const runs = ref<SyncRun[]>([])
 const errors = ref<SyncError[]>([])
+const runOffset = ref(0)
+const runPageSize = 20
+const hasNextRuns = ref(false)
+const runPageLoading = ref(false)
+const runPageError = ref('')
+const runRetryOffset = ref(0)
 const errorOffset = ref(0)
 const errorPageSize = 8
 const hasNextErrors = ref(false)
 const errorPageLoading = ref(false)
+const errorPageError = ref('')
+const errorRetryOffset = ref(0)
 const state = ref<'loading' | 'ready' | 'error' | 'forbidden'>('loading')
 const errorMessage = ref('')
 const triggering = ref(false)
@@ -47,12 +55,16 @@ async function load() {
   state.value = 'loading'
   errorMessage.value = ''
   try {
+    runOffset.value = 0
     errorOffset.value = 0
+    runPageError.value = ''
+    errorPageError.value = ''
     const [runResult, errorResult] = await Promise.all([
-      props.api.listSyncRuns(),
+      props.api.listSyncRuns(runOffset.value, runPageSize),
       props.api.listSyncErrors(undefined, errorOffset.value, errorPageSize),
     ])
     runs.value = runResult
+    hasNextRuns.value = runResult.length === runPageSize
     errors.value = errorResult
     hasNextErrors.value = errorResult.length === errorPageSize
     state.value = 'ready'
@@ -63,24 +75,68 @@ async function load() {
   }
 }
 
-async function changeErrorPage(delta: number) {
-  const nextOffset = Math.max(0, errorOffset.value + delta * errorPageSize)
+async function changeRunPage(delta: number) {
+  const nextOffset = Math.max(0, runOffset.value + delta * runPageSize)
+  runRetryOffset.value = nextOffset
+  runPageLoading.value = true
+  runPageError.value = ''
+  try {
+    const result = await props.api.listSyncRuns(nextOffset, runPageSize)
+    if (result.length === 0) {
+      hasNextRuns.value = false
+      runPageError.value = '已到同步批次最后一页，当前页数据已保留。'
+      return
+    }
+    runs.value = result
+    runOffset.value = nextOffset
+    hasNextRuns.value = result.length === runPageSize
+  } catch (error) {
+    runPageError.value =
+      error instanceof Error ? error.message : '同步批次加载失败'
+  } finally {
+    runPageLoading.value = false
+  }
+}
+
+function retryRunPage() {
+  const delta = runRetryOffset.value >= runOffset.value ? 1 : -1
+  void changeRunPage(delta)
+}
+
+async function loadErrorPage(requestedOffset: number) {
+  errorRetryOffset.value = requestedOffset
   errorPageLoading.value = true
+  errorPageError.value = ''
   try {
     const result = await props.api.listSyncErrors(
       undefined,
-      nextOffset,
+      requestedOffset,
       errorPageSize,
     )
+    if (requestedOffset > 0 && result.length === 0) {
+      hasNextErrors.value = false
+      errorPageError.value = '已到失败明细最后一页，当前页数据已保留。'
+      return
+    }
     errors.value = result
-    errorOffset.value = nextOffset
+    errorOffset.value = requestedOffset
     hasNextErrors.value = result.length === errorPageSize
   } catch (error) {
-    errorMessage.value =
+    errorPageError.value =
       error instanceof Error ? error.message : '失败明细加载失败'
   } finally {
     errorPageLoading.value = false
   }
+}
+
+function changeErrorPage(delta: number) {
+  void loadErrorPage(
+    Math.max(0, errorOffset.value + delta * errorPageSize),
+  )
+}
+
+function retryErrorPage() {
+  void loadErrorPage(errorRetryOffset.value)
 }
 
 async function triggerSync() {
@@ -147,7 +203,11 @@ void load()
         <section class="panel" aria-labelledby="run-list-title">
           <div class="panel-heading">
             <h2 id="run-list-title">最近同步批次</h2>
-            <span class="source-state">{{ runs.length }} 条</span>
+            <span class="source-state">第 {{ Math.floor(runOffset / runPageSize) + 1 }} 页</span>
+          </div>
+          <div v-if="runPageError" class="notice error-notice" role="alert">
+            <span>{{ runPageError }}</span>
+            <button class="secondary-button" type="button" @click="retryRunPage">重试当前页</button>
           </div>
           <StatePanel
             v-if="runs.length === 0"
@@ -186,12 +246,37 @@ void load()
               </tbody>
             </table>
           </div>
+          <nav v-if="runs.length > 0" class="pagination" aria-label="同步批次分页">
+            <span>每页 {{ runPageSize }} 条</span>
+            <div>
+              <button
+                class="secondary-button"
+                type="button"
+                :disabled="runOffset === 0 || runPageLoading"
+                @click="changeRunPage(-1)"
+              >
+                上一页
+              </button>
+              <button
+                class="secondary-button"
+                type="button"
+                :disabled="!hasNextRuns || runPageLoading"
+                @click="changeRunPage(1)"
+              >
+                下一页
+              </button>
+            </div>
+          </nav>
         </section>
 
         <section class="panel" aria-labelledby="error-list-title">
           <div class="panel-heading">
             <h2 id="error-list-title">最近失败明细</h2>
             <span class="source-state">第 {{ Math.floor(errorOffset / errorPageSize) + 1 }} 页</span>
+          </div>
+          <div v-if="errorPageError" class="notice error-notice" role="alert">
+            <span>{{ errorPageError }}</span>
+            <button class="secondary-button" type="button" @click="retryErrorPage">重试当前页</button>
           </div>
           <StatePanel
             v-if="errors.length === 0"

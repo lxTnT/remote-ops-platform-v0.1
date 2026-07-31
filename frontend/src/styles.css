@@ -426,6 +426,16 @@ h3 {
   color: #23655e;
   background: #eef8f6;
 }
+.error-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+  color: #8f3c35;
+  border-color: #efd1ce;
+  background: #fff1ef;
+}
 .warning-notice {
   margin-bottom: 16px;
   color: #7c5e20;

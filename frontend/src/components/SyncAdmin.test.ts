@@ -90,4 +90,74 @@ describe('SyncAdmin', () => {
     await flushPromises()
     expect(listSyncErrors).toHaveBeenLastCalledWith(undefined, 8, 8)
   })
+
+  it('keeps the current error page and shows a retry after a page request fails', async () => {
+    const firstPage = Array.from({ length: 8 }, (_, index) => ({
+      id: `error-redacted-${index + 1}`,
+      sync_run_id: 'run-redacted-1',
+      feishu_record_id: `record-redacted-${index + 1}`,
+      external_hospital_id: `hospital-redacted-${index + 1}`,
+      field_name: 'name',
+      error_code: 'HOSPITAL_NAME_REQUIRED',
+      message: 'Invalid source record',
+      created_at: '2026-07-31T00:00:00Z',
+    }))
+    const listSyncErrors = vi
+      .fn()
+      .mockResolvedValueOnce(firstPage)
+      .mockRejectedValueOnce(new Error('分页请求失败'))
+      .mockResolvedValueOnce(firstPage)
+    const wrapper = mount(SyncAdmin, {
+      props: { api: baseApi({ listSyncErrors }), user: admin },
+    })
+    await flushPromises()
+
+    await wrapper
+      .get('[aria-label="同步错误分页"] button:last-child')
+      .trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('分页请求失败')
+    expect(wrapper.text()).toContain('重试当前页')
+    expect(wrapper.text()).toContain('record-redacted-1')
+
+    await wrapper.get('.error-notice button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('分页请求失败')
+    expect(listSyncErrors).toHaveBeenLastCalledWith(undefined, 8, 8)
+  })
+
+  it('paginates sync runs without dropping the full last page', async () => {
+    const firstPage = Array.from({ length: 20 }, (_, index) => ({
+      id: `run-redacted-${index}`,
+      provider: 'feishu_base',
+      trigger: 'scheduled',
+      status: 'SUCCEEDED' as const,
+      started_at: '2026-07-31T00:00:00Z',
+      finished_at: '2026-07-31T00:01:00Z',
+      records_read: 1,
+      records_created: 1,
+      records_updated: 0,
+      records_deactivated: 0,
+      records_failed: 0,
+      error_code: null,
+    }))
+    const listSyncRuns = vi.fn().mockResolvedValueOnce(firstPage).mockResolvedValueOnce([])
+    const wrapper = mount(SyncAdmin, {
+      props: { api: baseApi({ listSyncRuns }), user: admin },
+    })
+    await flushPromises()
+
+    await wrapper
+      .get('[aria-label="同步批次分页"] button:last-child')
+      .trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('已到同步批次最后一页')
+    expect(wrapper.findAll('table tbody tr')).toHaveLength(20)
+    expect(
+      wrapper
+        .get('[aria-label="同步批次分页"] button:last-child')
+        .attributes('disabled'),
+    ).toBeDefined()
+  })
 })

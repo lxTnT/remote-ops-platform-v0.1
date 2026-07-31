@@ -84,6 +84,31 @@ describe('HospitalDirectory', () => {
     )
   })
 
+  it('keeps a full last page when the next-page probe returns an empty array', async () => {
+    const page = Array.from({ length: 8 }, (_, index) => ({
+      id: `hospital-redacted-${index}`,
+      external_hospital_id: `external-redacted-${index}`,
+      feishu_record_id: `record-redacted-${index}`,
+      name: `脱敏医院-${index}`,
+      region: '测试区域',
+      source_status: 'ACTIVE',
+      enabled: true,
+      remote_status: 'ENABLED' as const,
+      source_updated_at: null,
+      last_synced_at: null,
+    }))
+    const listHospitals = vi.fn().mockResolvedValueOnce(page).mockResolvedValueOnce([])
+    const wrapper = mount(HospitalDirectory, { props: { api: apiWith(listHospitals), user } })
+    await flushPromises()
+
+    await wrapper.get('.pagination button:last-child').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('已到目录最后一页')
+    expect(wrapper.text()).toContain('脱敏医院-0')
+    expect(wrapper.get('.pagination button:last-child').attributes('disabled')).toBeDefined()
+  })
+
   it('shows empty, error, and permission states with retry', async () => {
     const listHospitals = vi
       .fn()
