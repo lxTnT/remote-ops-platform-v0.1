@@ -1,0 +1,472 @@
+"""Core DEV-002 domain models.
+
+The module intentionally contains persistence models only. Integrations and API
+workflows are implemented by later tasks and must use these constraints rather
+than maintaining a second copy of the domain state.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Any
+
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    CheckConstraint,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
+from sqlalchemy import (
+    Enum as SAEnum,
+)
+from sqlalchemy.dialects.mysql import DATETIME
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.db.base import Base
+from app.db.types import UUIDBinary
+
+
+def utcnow() -> datetime:
+    """Return a naive UTC datetime suitable for MySQL DATETIME columns."""
+
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def uuid_column() -> Mapped[uuid.UUID]:
+    return mapped_column(UUIDBinary(), primary_key=True, default=uuid.uuid4)
+
+
+class TimestampMixin:
+    created_at: Mapped[datetime] = mapped_column(
+        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=func.current_timestamp()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DATETIME(fsp=6),
+        nullable=False,
+        default=utcnow,
+        onupdate=utcnow,
+        server_default=func.current_timestamp(),
+    )
+
+
+def table_args(*constraints: Any, **kwargs: Any) -> tuple[Any, ...]:
+    """Apply named constraints and the project-wide MySQL table defaults."""
+
+    return (*constraints, {"mysql_engine": "InnoDB", "mysql_charset": "utf8mb4", **kwargs})
+
+
+class UserRole(str, Enum):
+    ADMIN = "ADMIN"
+    OPERATOR = "OPERATOR"
+
+
+class UserStatus(str, Enum):
+    ACTIVE = "ACTIVE"
+    DISABLED = "DISABLED"
+
+
+class EnvironmentType(str, Enum):
+    PRODUCTION = "PRODUCTION"
+    TEST = "TEST"
+    DISASTER_RECOVERY = "DISASTER_RECOVERY"
+    OTHER = "OTHER"
+
+
+class WorkspacePolicy(str, Enum):
+    DEDICATED = "DEDICATED"
+    POOL = "POOL"
+
+
+class RemoteEnvironmentStatus(str, Enum):
+    CONFIGURING = "CONFIGURING"
+    ENABLED = "ENABLED"
+    MAINTENANCE = "MAINTENANCE"
+    DISABLED = "DISABLED"
+
+
+class WorkspaceInstanceStatus(str, Enum):
+    PROVISIONING = "PROVISIONING"
+    AVAILABLE = "AVAILABLE"
+    LEASED = "LEASED"
+    IN_USE = "IN_USE"
+    DISCONNECTED = "DISCONNECTED"
+    RELEASING = "RELEASING"
+    MAINTENANCE = "MAINTENANCE"
+    OFFLINE = "OFFLINE"
+    ERROR = "ERROR"
+
+
+class WorkspaceLeaseStatus(str, Enum):
+    ACTIVE = "ACTIVE"
+    DISCONNECTED = "DISCONNECTED"
+    RELEASING = "RELEASING"
+    RELEASED = "RELEASED"
+    EXPIRED = "EXPIRED"
+    FORCE_RELEASED = "FORCE_RELEASED"
+
+
+class User(TimestampMixin, Base):
+    __tablename__ = "users"
+    __table_args__ = table_args(
+        UniqueConstraint("feishu_user_id", name="uq_users_feishu_user_id"),
+        Index("ix_users_status", "status"),
+    )
+
+    id = uuid_column()
+    feishu_user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    role: Mapped[UserRole] = mapped_column(
+        SAEnum(UserRole, name="user_role", native_enum=True, create_constraint=True),
+        nullable=False,
+        default=UserRole.OPERATOR,
+    )
+    status: Mapped[UserStatus] = mapped_column(
+        SAEnum(UserStatus, name="user_status", native_enum=True, create_constraint=True),
+        nullable=False,
+        default=UserStatus.ACTIVE,
+    )
+    last_login_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+
+    leases: Mapped[list[WorkspaceLease]] = relationship(back_populates="user")
+    audit_logs: Mapped[list[AuditLog]] = relationship(back_populates="actor_user")
+
+
+class Hospital(TimestampMixin, Base):
+    __tablename__ = "hospitals"
+    __table_args__ = table_args(
+        UniqueConstraint("external_hospital_id", name="uq_hospitals_external_hospital_id"),
+        UniqueConstraint("feishu_record_id", name="uq_hospitals_feishu_record_id"),
+        Index("ix_hospitals_enabled", "enabled"),
+        Index("ix_hospitals_source_status", "source_status"),
+    )
+
+    id = uuid_column()
+    external_hospital_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    feishu_record_id: Mapped[str | None] = mapped_column(String(128))
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    region: Mapped[str | None] = mapped_column(String(128))
+    source_status: Mapped[str] = mapped_column(String(32), nullable=False, default="ACTIVE")
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="1")
+    source_updated_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    last_synced_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+
+    remote_environments: Mapped[list[RemoteEnvironment]] = relationship(back_populates="hospital")
+
+
+class WorkspacePool(TimestampMixin, Base):
+    __tablename__ = "workspace_pools"
+    __table_args__ = table_args(
+        UniqueConstraint("name", name="uq_workspace_pools_name"),
+        Index("ix_workspace_pools_enabled", "enabled"),
+        Index("ix_workspace_pools_compatibility_key", "compatibility_key"),
+    )
+
+    id = uuid_column()
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    pool_type: Mapped[str] = mapped_column(String(32), nullable=False, default="SHARED")
+    compatibility_key: Mapped[str | None] = mapped_column(String(255))
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="1")
+
+    remote_environments: Mapped[list[RemoteEnvironment]] = relationship(
+        back_populates="workspace_pool"
+    )
+    instances: Mapped[list[WorkspaceInstance]] = relationship(back_populates="pool")
+
+
+class RemoteEnvironment(TimestampMixin, Base):
+    __tablename__ = "remote_environments"
+    __table_args__ = table_args(
+        UniqueConstraint("hospital_id", "name", name="uq_remote_environments_hospital_name"),
+        CheckConstraint(
+            "(workspace_policy = 'POOL' AND workspace_pool_id IS NOT NULL) OR "
+            "(workspace_policy = 'DEDICATED' AND workspace_pool_id IS NULL)",
+            name="ck_remote_environments_policy_pool",
+        ),
+        Index("ix_remote_environments_hospital_id", "hospital_id"),
+        Index("ix_remote_environments_workspace_pool_id", "workspace_pool_id"),
+        Index("ix_remote_environments_status", "status"),
+    )
+
+    id = uuid_column()
+    hospital_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey("hospitals.id", name="fk_remote_environments_hospital", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    environment_type: Mapped[EnvironmentType] = mapped_column(
+        SAEnum(EnvironmentType, name="environment_type", native_enum=True, create_constraint=True),
+        nullable=False,
+    )
+    vpn_vendor: Mapped[str | None] = mapped_column(String(128))
+    vpn_entry: Mapped[str | None] = mapped_column(String(512))
+    vpn_auth_type: Mapped[str | None] = mapped_column(String(128))
+    bastion_url: Mapped[str | None] = mapped_column(String(2048))
+    workspace_policy: Mapped[WorkspacePolicy] = mapped_column(
+        SAEnum(WorkspacePolicy, name="workspace_policy", native_enum=True, create_constraint=True),
+        nullable=False,
+    )
+    workspace_pool_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDBinary(),
+        ForeignKey(
+            "workspace_pools.id", name="fk_remote_environments_workspace_pool", ondelete="RESTRICT"
+        ),
+    )
+    status: Mapped[RemoteEnvironmentStatus] = mapped_column(
+        SAEnum(
+            RemoteEnvironmentStatus,
+            name="remote_environment_status",
+            native_enum=True,
+            create_constraint=True,
+        ),
+        nullable=False,
+        default=RemoteEnvironmentStatus.CONFIGURING,
+    )
+    instructions: Mapped[str | None] = mapped_column(Text)
+
+    hospital: Mapped[Hospital] = relationship(back_populates="remote_environments")
+    workspace_pool: Mapped[WorkspacePool | None] = relationship(
+        back_populates="remote_environments"
+    )
+    dedicated_instances: Mapped[list[WorkspaceInstance]] = relationship(
+        back_populates="dedicated_environment"
+    )
+    leases: Mapped[list[WorkspaceLease]] = relationship(back_populates="remote_environment")
+
+
+class WorkspaceInstance(TimestampMixin, Base):
+    __tablename__ = "workspace_instances"
+    __table_args__ = table_args(
+        UniqueConstraint("proxmox_node", "proxmox_vm_id", name="uq_workspace_instances_proxmox_vm"),
+        UniqueConstraint(
+            "guacamole_connection_id", name="uq_workspace_instances_guacamole_connection"
+        ),
+        CheckConstraint(
+            "(pool_id IS NULL AND dedicated_environment_id IS NOT NULL) OR "
+            "(pool_id IS NOT NULL AND dedicated_environment_id IS NULL)",
+            name="ck_workspace_instances_assignment_xor",
+        ),
+        Index("ix_workspace_instances_pool_id", "pool_id"),
+        Index("ix_workspace_instances_dedicated_environment_id", "dedicated_environment_id"),
+        Index("ix_workspace_instances_status", "status"),
+    )
+
+    id = uuid_column()
+    pool_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDBinary(),
+        ForeignKey("workspace_pools.id", name="fk_workspace_instances_pool", ondelete="RESTRICT"),
+    )
+    dedicated_environment_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDBinary(),
+        ForeignKey(
+            "remote_environments.id",
+            name="fk_workspace_instances_dedicated_environment",
+            ondelete="RESTRICT",
+        ),
+    )
+    proxmox_node: Mapped[str] = mapped_column(String(128), nullable=False)
+    proxmox_vm_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    vm_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    vm_ip: Mapped[str | None] = mapped_column(String(45))
+    guacamole_connection_id: Mapped[str | None] = mapped_column(String(255))
+    status: Mapped[WorkspaceInstanceStatus] = mapped_column(
+        SAEnum(
+            WorkspaceInstanceStatus,
+            name="workspace_instance_status",
+            native_enum=True,
+            create_constraint=True,
+        ),
+        nullable=False,
+        default=WorkspaceInstanceStatus.PROVISIONING,
+    )
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+
+    pool: Mapped[WorkspacePool | None] = relationship(back_populates="instances")
+    dedicated_environment: Mapped[RemoteEnvironment | None] = relationship(
+        back_populates="dedicated_instances"
+    )
+    leases: Mapped[list[WorkspaceLease]] = relationship(back_populates="workspace_instance")
+    lease_slot: Mapped[WorkspaceLeaseSlot | None] = relationship(
+        back_populates="workspace_instance", uselist=False
+    )
+
+
+class WorkspaceLease(TimestampMixin, Base):
+    __tablename__ = "workspace_leases"
+    __table_args__ = table_args(
+        CheckConstraint("expected_end_at >= started_at", name="ck_workspace_leases_expected_end"),
+        CheckConstraint(
+            "released_at IS NULL OR released_at >= started_at",
+            name="ck_workspace_leases_released_at",
+        ),
+        Index("ix_workspace_leases_workspace_instance_status", "workspace_instance_id", "status"),
+        Index("ix_workspace_leases_user_status", "user_id", "status"),
+        Index("ix_workspace_leases_remote_environment_id", "remote_environment_id"),
+        Index("ix_workspace_leases_expected_end_at", "expected_end_at"),
+    )
+
+    id = uuid_column()
+    workspace_instance_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey(
+            "workspace_instances.id",
+            name="fk_workspace_leases_workspace_instance",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    remote_environment_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey(
+            "remote_environments.id",
+            name="fk_workspace_leases_remote_environment",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey("users.id", name="fk_workspace_leases_user", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    status: Mapped[WorkspaceLeaseStatus] = mapped_column(
+        SAEnum(
+            WorkspaceLeaseStatus,
+            name="workspace_lease_status",
+            native_enum=True,
+            create_constraint=True,
+        ),
+        nullable=False,
+        default=WorkspaceLeaseStatus.ACTIVE,
+    )
+    reason: Mapped[str | None] = mapped_column(String(500))
+    ticket_no: Mapped[str | None] = mapped_column(String(128))
+    started_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False, default=utcnow)
+    expected_end_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
+    last_activity_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    released_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    release_reason: Mapped[str | None] = mapped_column(String(500))
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+
+    workspace_instance: Mapped[WorkspaceInstance] = relationship(back_populates="leases")
+    remote_environment: Mapped[RemoteEnvironment] = relationship(back_populates="leases")
+    user: Mapped[User] = relationship(back_populates="leases")
+    lease_slot: Mapped[WorkspaceLeaseSlot | None] = relationship(
+        back_populates="lease", uselist=False
+    )
+    remote_sessions: Mapped[list[RemoteSession]] = relationship(back_populates="lease")
+
+
+class WorkspaceLeaseSlot(Base):
+    __tablename__ = "workspace_lease_slots"
+    __table_args__ = table_args(
+        UniqueConstraint("lease_id", name="uq_workspace_lease_slots_lease_id"),
+        Index("ix_workspace_lease_slots_lease_id", "lease_id"),
+    )
+
+    workspace_instance_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey(
+            "workspace_instances.id",
+            name="fk_workspace_lease_slots_workspace_instance",
+            ondelete="CASCADE",
+        ),
+        primary_key=True,
+    )
+    lease_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey(
+            "workspace_leases.id", name="fk_workspace_lease_slots_lease", ondelete="CASCADE"
+        ),
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=func.current_timestamp()
+    )
+
+    workspace_instance: Mapped[WorkspaceInstance] = relationship(back_populates="lease_slot")
+    lease: Mapped[WorkspaceLease] = relationship(back_populates="lease_slot")
+
+
+class RemoteSession(Base):
+    __tablename__ = "remote_sessions"
+    __table_args__ = table_args(
+        UniqueConstraint("guacamole_session_id", name="uq_remote_sessions_guacamole_session_id"),
+        CheckConstraint(
+            "disconnected_at IS NULL OR disconnected_at >= connected_at",
+            name="ck_remote_sessions_disconnected_at",
+        ),
+        Index("ix_remote_sessions_lease_id", "lease_id"),
+        Index("ix_remote_sessions_connected_at", "connected_at"),
+    )
+
+    id = uuid_column()
+    lease_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey("workspace_leases.id", name="fk_remote_sessions_lease", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    guacamole_session_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    connected_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False, default=utcnow)
+    disconnected_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    disconnect_reason: Mapped[str | None] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(
+        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=func.current_timestamp()
+    )
+
+    lease: Mapped[WorkspaceLease] = relationship(back_populates="remote_sessions")
+
+
+class AuditLog(Base):
+    __tablename__ = "audit_logs"
+    __table_args__ = table_args(
+        Index("ix_audit_logs_actor_user_id", "actor_user_id"),
+        Index("ix_audit_logs_object", "object_type", "object_id"),
+        Index("ix_audit_logs_occurred_at", "occurred_at"),
+        Index("ix_audit_logs_action_result", "action", "result"),
+    )
+
+    id = uuid_column()
+    actor_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDBinary(), ForeignKey("users.id", name="fk_audit_logs_actor_user", ondelete="SET NULL")
+    )
+    action: Mapped[str] = mapped_column(String(128), nullable=False)
+    object_type: Mapped[str] = mapped_column(String(128), nullable=False)
+    object_id: Mapped[uuid.UUID | None] = mapped_column(UUIDBinary())
+    result: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_ip: Mapped[str | None] = mapped_column(String(45))
+    change_summary: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    occurred_at: Mapped[datetime] = mapped_column(
+        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=func.current_timestamp()
+    )
+
+    actor_user: Mapped[User | None] = relationship(back_populates="audit_logs")
+
+
+__all__ = [
+    "AuditLog",
+    "EnvironmentType",
+    "Hospital",
+    "RemoteEnvironment",
+    "RemoteEnvironmentStatus",
+    "RemoteSession",
+    "User",
+    "UserRole",
+    "UserStatus",
+    "WorkspaceInstance",
+    "WorkspaceInstanceStatus",
+    "WorkspaceLease",
+    "WorkspaceLeaseSlot",
+    "WorkspaceLeaseStatus",
+    "WorkspacePool",
+    "WorkspacePolicy",
+    "utcnow",
+]
