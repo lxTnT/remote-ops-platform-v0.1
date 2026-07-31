@@ -5,6 +5,7 @@
 - 状态：开发完成，待公司 Ubuntu 执行验收。
 - 目标：让公司执行人员通过一个安全、幂等、可审查的 Bash 入口完成 Phase 1 前置检查、离线镜像导入、Compose 配置检查和 MySQL 8.4 启动。
 - 范围：只操作总 ZIP 解包后的 Phase 1 目录，不连接医院网络，不操作 P0 Guacamole MySQL 8.0。
+- 运维形态：本任务只实现 Ubuntu 24.04 单节点、可审查、幂等的 Bash 入口；不引入 Ansible，也不要求 Ubuntu 安装 Python/Ansible。Ansible 作为未来多节点/多环境运维阶段候选，不纳入本总包。
 
 ## 入口与子命令
 
