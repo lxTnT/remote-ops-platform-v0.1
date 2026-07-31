@@ -10,12 +10,23 @@ from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.api.auth import require_admin
+from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
 from app.api.sync import get_feishu_base_provider
 from app.core.config import Settings
 from app.db.base import Base
-from app.db.models import Hospital, SyncError, SyncRun, SyncRunStatus, User, UserRole
+from app.db.models import (
+    EnvironmentType,
+    Hospital,
+    RemoteEnvironment,
+    RemoteEnvironmentStatus,
+    SyncError,
+    SyncRun,
+    SyncRunStatus,
+    User,
+    UserRole,
+    WorkspacePolicy,
+)
 from app.main import create_app
 from app.sync.provider import (
     FakeFeishuBaseProvider,
@@ -272,3 +283,145 @@ def test_manual_api_is_admin_only_and_returns_run(sync_context) -> None:
     assert response.status_code == 200
     assert response.json()["run"]["records_created"] == 1
     assert "脱敏医院-1" not in response.text
+
+
+def test_hospital_directory_visibility_and_derived_remote_status(sync_context) -> None:
+    session_factory, _settings = sync_context
+    with session_factory() as session:
+        unconfigured = Hospital(
+            external_hospital_id="hospital-redacted-unconfigured",
+            feishu_record_id="rec-redacted-unconfigured",
+            name="脱敏医院-未配置",
+            source_status="ACTIVE",
+        )
+        configuring = Hospital(
+            external_hospital_id="hospital-redacted-configuring",
+            feishu_record_id="rec-redacted-configuring",
+            name="脱敏医院-配置中",
+            source_status="ACTIVE",
+        )
+        enabled = Hospital(
+            external_hospital_id="hospital-redacted-enabled",
+            feishu_record_id="rec-redacted-enabled",
+            name="脱敏医院-已启用",
+            source_status="ACTIVE",
+        )
+        paused = Hospital(
+            external_hospital_id="hospital-redacted-paused",
+            feishu_record_id="rec-redacted-paused",
+            name="脱敏医院-已暂停",
+            source_status="ACTIVE",
+        )
+        mixed = Hospital(
+            external_hospital_id="hospital-redacted-mixed",
+            feishu_record_id="rec-redacted-mixed",
+            name="脱敏医院-多环境",
+            source_status="ACTIVE",
+        )
+        session.add_all([unconfigured, configuring, enabled, paused, mixed])
+        session.flush()
+        session.add_all(
+            [
+                RemoteEnvironment(
+                    hospital_id=configuring.id,
+                    name="脱敏环境-配置中",
+                    environment_type=EnvironmentType.TEST,
+                    workspace_policy=WorkspacePolicy.DEDICATED,
+                    status=RemoteEnvironmentStatus.CONFIGURING,
+                ),
+                RemoteEnvironment(
+                    hospital_id=enabled.id,
+                    name="脱敏环境-启用",
+                    environment_type=EnvironmentType.TEST,
+                    workspace_policy=WorkspacePolicy.DEDICATED,
+                    status=RemoteEnvironmentStatus.ENABLED,
+                ),
+                RemoteEnvironment(
+                    hospital_id=paused.id,
+                    name="脱敏环境-维护",
+                    environment_type=EnvironmentType.TEST,
+                    workspace_policy=WorkspacePolicy.DEDICATED,
+                    status=RemoteEnvironmentStatus.MAINTENANCE,
+                ),
+                RemoteEnvironment(
+                    hospital_id=mixed.id,
+                    name="脱敏环境-维护",
+                    environment_type=EnvironmentType.TEST,
+                    workspace_policy=WorkspacePolicy.DEDICATED,
+                    status=RemoteEnvironmentStatus.MAINTENANCE,
+                ),
+                RemoteEnvironment(
+                    hospital_id=mixed.id,
+                    name="脱敏环境-启用",
+                    environment_type=EnvironmentType.TEST,
+                    workspace_policy=WorkspacePolicy.DEDICATED,
+                    status=RemoteEnvironmentStatus.ENABLED,
+                ),
+            ]
+        )
+        session.commit()
+
+    ordinary = User(
+        id=uuid.uuid4(),
+        feishu_user_id="ou-redacted-operator",
+        name="脱敏运维",
+        role=UserRole.OPERATOR,
+    )
+    admin = User(
+        id=uuid.uuid4(),
+        feishu_user_id="ou-redacted-admin-directory",
+        name="脱敏管理员",
+        role=UserRole.ADMIN,
+    )
+    application = create_app()
+
+    def override_db() -> Generator[Session, None, None]:
+        with session_factory() as session:
+            yield session
+
+    application.dependency_overrides[get_db] = override_db
+    application.dependency_overrides[get_current_user] = lambda: ordinary
+    with TestClient(application) as client:
+        ordinary_response = client.get("/api/v1/hospitals")
+        assert ordinary_response.status_code == 200
+        ordinary_items = ordinary_response.json()
+        assert {item["name"] for item in ordinary_items} == {"脱敏医院-已启用", "脱敏医院-多环境"}
+        assert {item["remote_status"] for item in ordinary_items} == {"ENABLED"}
+        hidden_detail = client.get(f"/api/v1/hospitals/{unconfigured.id}")
+        assert hidden_detail.status_code == 404
+
+        application.dependency_overrides[get_current_user] = lambda: admin
+        all_response = client.get("/api/v1/hospitals")
+        assert all_response.status_code == 200
+        all_items = all_response.json()
+        assert {item["name"] for item in all_items} == {
+            "脱敏医院-未配置",
+            "脱敏医院-配置中",
+            "脱敏医院-已启用",
+            "脱敏医院-已暂停",
+            "脱敏医院-多环境",
+        }
+        status_by_name = {item["name"]: item["remote_status"] for item in all_items}
+        assert status_by_name == {
+            "脱敏医院-未配置": "UNCONFIGURED",
+            "脱敏医院-配置中": "CONFIGURING",
+            "脱敏医院-已启用": "ENABLED",
+            "脱敏医院-已暂停": "PAUSED",
+            "脱敏医院-多环境": "ENABLED",
+        }
+        visible_detail = client.get(f"/api/v1/hospitals/{unconfigured.id}")
+        assert visible_detail.status_code == 200
+        assert visible_detail.json()["remote_status"] == "UNCONFIGURED"
+        for status, expected_name in (
+            ("UNCONFIGURED", "脱敏医院-未配置"),
+            ("CONFIGURING", "脱敏医院-配置中"),
+            ("ENABLED", "脱敏医院-已启用"),
+            ("PAUSED", "脱敏医院-已暂停"),
+        ):
+            filtered = client.get("/api/v1/hospitals", params={"remote_status": status})
+            assert filtered.status_code == 200
+            assert {item["name"] for item in filtered.json()} == {expected_name} | (
+                {"脱敏医院-多环境"} if status == "ENABLED" else set()
+            )
+
+    assert "remote_enabled" not in Hospital.__table__.columns

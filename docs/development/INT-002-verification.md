@@ -34,6 +34,9 @@ python -m mypy --config-file backend/pyproject.toml backend/app
 | 重复触发 | PASS；不产生重叠运行 |
 | HTTP 重试与超时 | PASS；使用合成传输失败替身 |
 | 手动 API | PASS；管理员触发，医院主数据无 CRUD 写接口 |
+| 普通用户医院目录 | PASS；仅显示至少有一个 `ENABLED` 远程环境的医院 |
+| 管理员医院目录 | PASS；显示全部医院，支持未配置/配置中/已启用/已暂停筛选 |
+| 接入状态来源 | PASS；由 `remote_environments.status` 聚合派生，`hospitals` 无 `remote_enabled` 字段 |
 
 ## 待受控环境确认
 

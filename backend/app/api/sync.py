@@ -3,19 +3,30 @@
 from __future__ import annotations
 
 from datetime import datetime
+from enum import Enum
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
+from sqlalchemy import case, exists, select
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.core.config import get_settings
-from app.db.models import Hospital, SyncError, SyncRun, SyncRunStatus, User
+from app.db.models import (
+    Hospital,
+    RemoteEnvironment,
+    RemoteEnvironmentStatus,
+    SyncError,
+    SyncRun,
+    SyncRunStatus,
+    User,
+    UserRole,
+)
 from app.sync.provider import (
     FeishuBaseProvider,
     FeishuBaseProviderError,
@@ -33,6 +44,13 @@ CurrentUser = Annotated[User, Depends(get_current_user)]
 AdminUser = Annotated[User, Depends(require_admin)]
 
 
+class DirectoryRemoteStatus(str, Enum):
+    UNCONFIGURED = "UNCONFIGURED"
+    CONFIGURING = "CONFIGURING"
+    ENABLED = "ENABLED"
+    PAUSED = "PAUSED"
+
+
 class HospitalResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -43,6 +61,7 @@ class HospitalResponse(BaseModel):
     region: str | None
     source_status: str
     enabled: bool
+    remote_status: DirectoryRemoteStatus = DirectoryRemoteStatus.UNCONFIGURED
     source_updated_at: datetime | None
     last_synced_at: datetime | None
 
@@ -81,6 +100,33 @@ class SyncTriggerResponse(BaseModel):
     run: SyncRunResponse
 
 
+def _has_remote_environment(
+    status: RemoteEnvironmentStatus | None = None,
+) -> ColumnElement[bool]:
+    predicates = [RemoteEnvironment.hospital_id == Hospital.id]
+    if status is not None:
+        predicates.append(RemoteEnvironment.status == status)
+    return exists(select(RemoteEnvironment.id).where(*predicates))
+
+
+def _remote_status_expression() -> ColumnElement[str]:
+    enabled = _has_remote_environment(RemoteEnvironmentStatus.ENABLED)
+    configuring = _has_remote_environment(RemoteEnvironmentStatus.CONFIGURING)
+    any_environment = _has_remote_environment()
+    return case(
+        (enabled, DirectoryRemoteStatus.ENABLED.value),
+        (configuring, DirectoryRemoteStatus.CONFIGURING.value),
+        (any_environment, DirectoryRemoteStatus.PAUSED.value),
+        else_=DirectoryRemoteStatus.UNCONFIGURED.value,
+    )
+
+
+def _hospital_response(hospital: Hospital, remote_status: str) -> HospitalResponse:
+    return HospitalResponse.model_validate(hospital).model_copy(
+        update={"remote_status": DirectoryRemoteStatus(remote_status)}
+    )
+
+
 def get_feishu_base_provider() -> FeishuBaseProvider:
     return HttpFeishuBaseProvider(get_settings())
 
@@ -91,13 +137,17 @@ BaseProviderDependency = Annotated[FeishuBaseProvider, Depends(get_feishu_base_p
 @router.get("/hospitals", response_model=list[HospitalResponse], summary="List cached hospitals")
 def list_hospitals(
     session: DBSession,
-    _user: CurrentUser,
+    user: CurrentUser,
     q: str | None = Query(default=None, max_length=128),
     enabled: bool | None = None,
+    remote_status: DirectoryRemoteStatus | None = None,
     offset: int = Query(default=0, ge=0, le=100_000),
     limit: int = Query(default=50, ge=1, le=100),
-) -> list[Hospital]:
-    query = select(Hospital).order_by(Hospital.name, Hospital.external_hospital_id)
+) -> list[HospitalResponse]:
+    status_expression = _remote_status_expression()
+    query = select(Hospital, status_expression.label("remote_status")).order_by(
+        Hospital.name, Hospital.external_hospital_id
+    )
     if q:
         pattern = f"%{q.strip()}%"
         query = query.where(
@@ -105,17 +155,28 @@ def list_hospitals(
         )
     if enabled is not None:
         query = query.where(Hospital.enabled.is_(enabled))
-    return list(session.scalars(query.offset(offset).limit(limit)).all())
+    if user.role != UserRole.ADMIN:
+        query = query.where(_has_remote_environment(RemoteEnvironmentStatus.ENABLED))
+    if remote_status is not None:
+        query = query.where(status_expression == remote_status.value)
+    rows = session.execute(query.offset(offset).limit(limit)).all()
+    return [_hospital_response(hospital, status) for hospital, status in rows]
 
 
 @router.get(
     "/hospitals/{hospital_id}", response_model=HospitalResponse, summary="Get cached hospital"
 )
-def get_hospital(hospital_id: UUID, session: DBSession, _user: CurrentUser) -> Hospital:
-    hospital = session.get(Hospital, hospital_id)
-    if hospital is None:
+def get_hospital(hospital_id: UUID, session: DBSession, user: CurrentUser) -> HospitalResponse:
+    query = select(Hospital, _remote_status_expression().label("remote_status")).where(
+        Hospital.id == hospital_id
+    )
+    if user.role != UserRole.ADMIN:
+        query = query.where(_has_remote_environment(RemoteEnvironmentStatus.ENABLED))
+    row = session.execute(query).one_or_none()
+    if row is None:
         raise AppError("HOSPITAL_NOT_FOUND", "Hospital not found", status_code=404)
-    return hospital
+    hospital, remote_status = row
+    return _hospital_response(hospital, remote_status)
 
 
 @router.post("/sync/feishu", response_model=SyncTriggerResponse, summary="Trigger Feishu sync")

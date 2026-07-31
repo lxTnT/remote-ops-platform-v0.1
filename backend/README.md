@@ -27,4 +27,7 @@ configured Feishu Base table. `GET /api/v1/hospitals` and
 hospital master-data CRUD API. Configure the Base app/table IDs and the JSON
 field mapping through controlled environment variables. The scheduled entry
 point is `python -m app.tasks.feishu_sync`, intended for an hourly cron or
-systemd timer. Provider tokens and source field values are never logged.
+systemd timer. Ordinary users only see hospitals with at least one enabled
+remote environment; administrators can see all cached hospitals and filter
+the derived remote status. Provider tokens and source field values are never
+logged.
