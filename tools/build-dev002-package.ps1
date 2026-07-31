@@ -10,7 +10,7 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $outputRoot = [System.IO.Path]::GetFullPath((Join-Path $repoRoot $OutputDirectory))
 $stageRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('dev002-package-' + [guid]::NewGuid().ToString('N'))
-$imageExtract = Join-Path $stageRoot 'image-extract'
+$imageExtract = "$stageRoot-image-extract"
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 if ([string]::IsNullOrWhiteSpace($ImagePackage)) {
@@ -142,5 +142,8 @@ try {
 } finally {
     if (Test-Path -LiteralPath $stageRoot) {
         Remove-Item -LiteralPath $stageRoot -Recurse -Force
+    }
+    if (Test-Path -LiteralPath $imageExtract) {
+        Remove-Item -LiteralPath $imageExtract -Recurse -Force
     }
 }
