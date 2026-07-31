@@ -4,6 +4,8 @@ import { onMounted, ref } from 'vue'
 import {
   getLoginUrl,
   isAuthenticationError,
+  isDisabledUserError,
+  isPermissionError,
   platformApi,
   type CurrentUser,
 } from '@/api/platform'
@@ -14,7 +16,9 @@ import SyncAdmin from '@/components/SyncAdmin.vue'
 import { navigate, useRouter } from '@/router'
 
 const user = ref<CurrentUser | null>(null)
-const authState = ref<'loading' | 'ready' | 'signed-out' | 'error'>('loading')
+const authState = ref<
+  'loading' | 'ready' | 'signed-out' | 'disabled' | 'forbidden' | 'error'
+>('loading')
 const authError = ref('')
 const route = useRouter()
 
@@ -27,6 +31,14 @@ async function loadSession() {
     if (isAuthenticationError(error)) {
       authState.value = 'signed-out'
       window.location.assign(getLoginUrl())
+      return
+    }
+    if (isDisabledUserError(error)) {
+      authState.value = 'disabled'
+      return
+    }
+    if (isPermissionError(error)) {
+      authState.value = 'forbidden'
       return
     }
     authError.value = error instanceof Error ? error.message : '登录态读取失败'
@@ -94,6 +106,18 @@ onMounted(loadSession)
         v-else-if="authState === 'error'"
         title="登录态读取失败"
         :message="authError"
+        action-label="重试"
+        @retry="loadSession"
+      />
+      <StatePanel
+        v-else-if="authState === 'disabled'"
+        title="账号已被禁用"
+        message="当前飞书账号已被平台禁用，请联系管理员处理。"
+      />
+      <StatePanel
+        v-else-if="authState === 'forbidden'"
+        title="当前账号无访问权限"
+        message="登录身份已确认，但平台拒绝了当前账号的访问请求。"
         action-label="重试"
         @retry="loadSession"
       />

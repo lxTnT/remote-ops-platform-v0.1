@@ -29,7 +29,7 @@ const editing = ref<RemoteEnvironment | null>(null)
 const formOpen = ref(false)
 const saving = ref(false)
 const saveError = ref('')
-const contractAvailable = ref(true)
+const contractAvailable = ref(false)
 
 const emptyForm = (): RemoteEnvironmentInput => ({
   hospital_id: props.id,
@@ -60,6 +60,12 @@ const statusLabels: Record<RemoteEnvironmentStatus, string> = {
 
 function formatDate(value: string | null | undefined): string {
   return value ? new Date(value).toLocaleString('zh-CN') : '暂无记录'
+}
+
+function configuredLabel(value: boolean | null | undefined): string {
+  if (value === true) return '已配置'
+  if (value === false) return '未配置'
+  return '待后端返回'
 }
 
 function resetForm(environment?: RemoteEnvironment) {
@@ -255,7 +261,7 @@ watch(
               :disabled="!contractAvailable"
               @click="openCreate"
             >
-              新建远程环境
+              {{ contractAvailable ? '新建远程环境' : '配置入口待后端契约' }}
             </button>
           </div>
 
@@ -263,12 +269,17 @@ watch(
             v-if="user.role === 'ADMIN' && !contractAvailable"
             class="notice warning-notice"
           >
-            当前后端详情接口尚未返回远程环境扩展字段，配置入口将在契约合入后启用；可安全重试读取。
+            当前后端详情接口尚未返回远程环境扩展字段，VPN 入口和堡垒机 URL 字段也待后端契约明确；配置入口将在契约合入后启用，不会回显原始地址。
           </div>
           <StatePanel
-            v-if="environments.length === 0"
+            v-if="!contractAvailable"
+            title="远程环境数据待后端契约"
+            message="当前详情接口没有返回 remote_environments，不能判断该医院是否存在远程环境；这不是确认过的空列表。"
+          />
+          <StatePanel
+            v-else-if="environments.length === 0"
             title="暂无远程环境"
-            message="该医院当前没有可展示的远程环境扩展配置。"
+            message="后端已返回远程环境列表，当前列表为空。"
           />
           <div v-else class="environment-list">
             <article
@@ -306,15 +317,15 @@ watch(
                 </div>
                 <div>
                   <dt>VPN 入口</dt>
-                  <dd>已配置</dd>
+                  <dd>{{ configuredLabel(environment.vpn_entry_configured) }}</dd>
                 </div>
                 <div>
-                  <dt>堡垒机入口</dt>
-                  <dd>已配置</dd>
+                  <dt>堡垒机 URL（仅状态）</dt>
+                  <dd>{{ configuredLabel(environment.bastion_configured) }}</dd>
                 </div>
                 <div>
                   <dt>认证凭据</dt>
-                  <dd>已配置</dd>
+                  <dd>{{ configuredLabel(environment.credential_configured) }}</dd>
                 </div>
               </dl>
               <p v-if="environment.instructions" class="instructions">

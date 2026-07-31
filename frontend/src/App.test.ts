@@ -66,4 +66,36 @@ describe('App', () => {
     expect(wrapper.text()).not.toContain('password')
     expect(wrapper.text()).not.toContain('token')
   })
+
+  it('distinguishes disabled and forbidden authenticated sessions', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        response(
+          { error: { code: 'AUTH_USER_DISABLED', message: 'Authentication failed' } },
+          false,
+          403,
+        ),
+      ),
+    )
+
+    const disabled = mount(App)
+    await flushPromises()
+    expect(disabled.text()).toContain('账号已被禁用')
+    expect(disabled.text()).not.toContain('登录态读取失败')
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        response(
+          { error: { code: 'FORBIDDEN', message: 'Administrator permission required' } },
+          false,
+          403,
+        ),
+      ),
+    )
+    const forbidden = mount(App)
+    await flushPromises()
+    expect(forbidden.text()).toContain('当前账号无访问权限')
+  })
 })

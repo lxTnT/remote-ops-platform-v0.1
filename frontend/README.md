@@ -8,7 +8,7 @@ Vue 3、TypeScript、Vite 医院目录与远程环境页面。
 - `/hospitals/:id`：医院只读主数据、远程环境脱敏状态，以及管理员扩展配置入口。
 - `/admin/sync`：管理员查看最近飞书同步批次和失败明细，并触发手动同步。
 
-页面通过 `/api/v1/auth/me` 获取当前登录态；未登录时跳转 `/api/v1/auth/feishu/login`。当前后端主线已提供登录、医院目录/详情和同步接口，但医院详情尚未返回 `remote_environments` 扩展字段，远程环境 CRUD 端点也尚未合入；页面会显示待接入提示，不会把失败请求伪装成保存成功。
+页面通过 `/api/v1/auth/me` 获取当前登录态；未登录时跳转 `/api/v1/auth/feishu/login`。当前后端主线已提供登录、医院目录/详情和同步接口，但医院详情尚未返回 `remote_environments` 扩展字段，远程环境 CRUD 端点也尚未合入；`vpn_entry`、`bastion_url` 及其配置状态因此保持待后端契约，页面不回显原始地址。页面会显示待接入提示，不会把失败请求伪装成保存成功。
 
 开发命令：
 

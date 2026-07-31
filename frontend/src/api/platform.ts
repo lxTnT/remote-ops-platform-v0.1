@@ -40,12 +40,15 @@ export interface RemoteEnvironment {
   environment_type: EnvironmentType
   vpn_vendor: string | null
   vpn_auth_type: string | null
+  /** Future backend contract fields; values are never rendered as raw URLs. */
+  vpn_entry?: string | null
+  bastion_url?: string | null
   workspace_policy: WorkspacePolicy
   status: RemoteEnvironmentStatus
   instructions: string | null
-  vpn_entry_configured: boolean
-  bastion_configured: boolean
-  credential_configured: boolean
+  vpn_entry_configured?: boolean | null
+  bastion_configured?: boolean | null
+  credential_configured?: boolean | null
 }
 
 export interface HospitalDetailsResponse extends Hospital {
@@ -92,6 +95,9 @@ export interface RemoteEnvironmentInput {
   environment_type: EnvironmentType
   vpn_vendor: string | null
   vpn_auth_type: string | null
+  /** Accepted only after the backend remote-environment contract is available. */
+  vpn_entry?: string | null
+  bastion_url?: string | null
   workspace_policy: WorkspacePolicy
   status: RemoteEnvironmentStatus
   instructions: string | null
@@ -159,7 +165,7 @@ export interface PlatformApi {
   listHospitals(query: HospitalQuery): Promise<Hospital[]>
   getHospital(id: string): Promise<HospitalDetailsResponse>
   listSyncRuns(offset?: number, limit?: number): Promise<SyncRun[]>
-  listSyncErrors(runId?: string): Promise<SyncError[]>
+  listSyncErrors(runId?: string, offset?: number, limit?: number): Promise<SyncError[]>
   triggerSync(): Promise<{ run: SyncRun }>
   createRemoteEnvironment(
     input: RemoteEnvironmentInput,
@@ -192,9 +198,13 @@ export const platformApi: PlatformApi = {
   listSyncRuns: (offset = 0, limit = 20) =>
     request<SyncRun[]>(pathWithQuery('/api/v1/sync/runs', { offset, limit })),
 
-  listSyncErrors: (runId) =>
+  listSyncErrors: (runId, offset = 0, limit = 20) =>
     request<SyncError[]>(
-      pathWithQuery('/api/v1/sync/errors', { run_id: runId, limit: 100 }),
+      pathWithQuery('/api/v1/sync/errors', {
+        run_id: runId,
+        offset,
+        limit,
+      }),
     ),
 
   triggerSync: () =>
@@ -228,6 +238,10 @@ export function isPermissionError(error: unknown): boolean {
     error instanceof ApiError &&
     (error.status === 403 || error.code === 'FORBIDDEN')
   )
+}
+
+export function isDisabledUserError(error: unknown): boolean {
+  return error instanceof ApiError && error.code === 'AUTH_USER_DISABLED'
 }
 
 export function getLoginUrl(): string {

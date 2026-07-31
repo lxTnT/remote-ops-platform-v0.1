@@ -49,8 +49,7 @@ describe('HospitalDetail', () => {
           status: 'ENABLED',
           instructions: '请按受控流程完成人工认证。',
           vpn_entry_configured: true,
-          bastion_configured: true,
-          credential_configured: true,
+          bastion_configured: false,
         },
       ],
     })
@@ -65,6 +64,10 @@ describe('HospitalDetail', () => {
 
     expect(wrapper.text()).toContain('脱敏医院-一')
     expect(wrapper.text()).toContain('已配置')
+    expect(wrapper.text()).toContain('未配置')
+    expect(wrapper.text()).toContain('待后端返回')
+    expect(wrapper.text()).toContain('VPN 入口')
+    expect(wrapper.text()).toContain('堡垒机 URL（仅状态）')
     expect(wrapper.text()).not.toContain('password-redacted')
     expect(wrapper.text()).not.toContain('token-redacted')
     expect(wrapper.find('input').exists()).toBe(false)
@@ -96,7 +99,8 @@ describe('HospitalDetail', () => {
     })
     await flushPromises()
 
-    expect(wrapper.text()).toContain('后端详情接口尚未返回远程环境扩展字段')
+    expect(wrapper.text()).toContain('远程环境数据待后端契约')
+    expect(wrapper.text()).not.toContain('暂无远程环境')
     expect(
       wrapper.find('button.primary-button').attributes('disabled'),
     ).toBeDefined()
