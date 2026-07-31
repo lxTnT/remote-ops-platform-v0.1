@@ -63,7 +63,65 @@ try {
     $env = [IO.File]::ReadAllText($envPath).Replace('<VERSION>', $Version).Replace("`r`n", "`n").Replace("`r", "`n")
     [IO.File]::WriteAllText($envPath, $env, $utf8NoBom); [IO.File]::WriteAllText((Join-Path $stageRoot '.env.example'), $env, $utf8NoBom)
     [IO.File]::WriteAllText((Join-Path $stageRoot 'SOURCE-COMMIT.txt'), "$sourceCommit`n", $utf8NoBom)
-    $readme = "# Application runtime delivery v$Version`n`nSource Git commit: $sourceCommit`nAPI image: remote-ops/api:$Version`nMySQL: 8.4`nAlembic head: 20260731_0004`nCompany Ubuntu validation: PENDING until controlled evidence is returned.`n"
+    $readme = @"
+# INT-001/INT-002 应用运行时交付包 v$Version
+
+## 1. 交付物
+
+- 外层 ZIP：本文件所在交付目录中的 `INT-001-INT-002-AppRuntime-v$Version.zip`
+- 外层校验文件：同名 `.sha256`
+- 源码提交：`$sourceCommit`
+- API 镜像：`remote-ops/api:$Version`
+- MySQL：8.4
+- Alembic head：`20260731_0004`
+
+只向公司工作机传输外层 ZIP 和 `.sha256`。不要传输 `.env`、真实凭据或个人电脑上的临时文件。
+
+## 2. 公司工作机传输与 Ubuntu 解压
+
+将 ZIP 和 `.sha256` 放到公司工作机临时目录，再传到 Ubuntu。以下命令中的 `/path/to/transfer` 替换为实际传输目录；不要把真实路径、IP 或凭据回传到个人仓库。
+
+```bash
+cd /opt/remote-ops-platform
+mkdir -p app-runtime-v$Version
+cp /path/to/transfer/INT-001-INT-002-AppRuntime-v$Version.zip .
+cp /path/to/transfer/INT-001-INT-002-AppRuntime-v$Version.zip.sha256 .
+sha256sum -c INT-001-INT-002-AppRuntime-v$Version.zip.sha256
+unzip -q INT-001-INT-002-AppRuntime-v$Version.zip -d app-runtime-v$Version
+cd /opt/remote-ops-platform/app-runtime-v$Version
+sha256sum -c MANIFEST-SHA256.txt
+```
+
+不要覆盖已有 `dev002-*` 目录，也不要使用 DEV-002 的 `.env`。本包使用独立 Compose 项目 `remote-ops-app` 和数据卷 `app-mysql84-data`。
+
+## 3. 创建受控环境配置
+
+```bash
+cd /opt/remote-ops-platform/app-runtime-v$Version
+cp deploy/app-runtime/.env.example .env
+chmod 600 .env
+```
+
+仅在 Ubuntu 的 `.env` 中填写受控环境值，包括数据库密码、飞书应用、Base、表、回调地址和 CORS。不得打印、提交或回传完整 `.env`。
+
+## 4. 执行顺序
+
+```bash
+bash deploy/app-runtime/scripts/ubuntu-deploy.sh preflight
+bash deploy/app-runtime/scripts/ubuntu-deploy.sh deploy
+bash deploy/app-runtime/scripts/ubuntu-deploy.sh validate
+bash deploy/app-runtime/scripts/ubuntu-deploy.sh status
+```
+
+`validate` 只验证 API、MySQL 和 Alembic 运行状态；真实飞书 OAuth/Base 联调必须按 `docs/development/APP-RUNTIME-CONTROLLED-RUNBOOK.md` 和 `docs/development/INT-002-controlled-runbook.md` 逐项执行。
+
+## 5. 禁止事项与结果回传
+
+- 不执行 `docker pull`、`docker build`、宿主机 Python/Node 安装或手工启动 API。
+- 不执行 `down -v`，保留 `app-mysql84-data`。
+- 回传仅包含脱敏的命令结果、版本、状态、错误码和证据文件名；不得包含 Token、Secret、Cookie、IP、域名、医院名称或完整配置。
+- Ubuntu 现场验证完成前，本包状态为 `PENDING`，不能写成现场通过。
+"@
     [IO.File]::WriteAllText((Join-Path $stageRoot 'APP-RUNTIME-DELIVERY-README.md'), $readme, $utf8NoBom)
     $manifestPath = Join-Path $stageRoot 'MANIFEST-SHA256.txt'
     $rows = Get-ChildItem -LiteralPath $stageRoot -Recurse -File | Where-Object { $_.FullName -ne $manifestPath } | ForEach-Object { "$((Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant())  $($_.FullName.Substring($stageRoot.Length + 1).Replace('\','/'))" } | Sort-Object
