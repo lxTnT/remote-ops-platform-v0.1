@@ -25,6 +25,8 @@ mypy app
 
 当前基线预期：全量 pytest 为 `48 passed, 6 skipped`（环境依赖和版本更新可能改变测试数量；以实际输出为准），Ruff 和 mypy 无错误。
 
+个人电脑临时 Docker MySQL 8.4 运行时探针已验证 `6 passed`；该结果仅作为本地证据，不关闭公司 Ubuntu 运行时门禁。
+
 ## 只运行 QA-001 新增保护性测试
 
 ```powershell

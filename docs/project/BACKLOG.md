@@ -48,7 +48,7 @@ Phase 0已按D-024退出：
 | INT-002 | P1 | 飞书多维表格医院主数据同步 | 集成开发任务 | IN_PROGRESS | 本地实现已合入`main`（`b7ea038`、`7707f4b`、`7a8bdf1`），36 passed、6 skipped；待真实飞书配置、权限、定时部署和受控环境联调；飞书为唯一主数据源 |
 | INT-003 | P1 | 远程环境配置接口 | 后端集成开发任务 | DONE | `f0d0b44`、`ce84493`已合入；44 passed、6 skipped，Ruff/format/mypy通过；未执行受控环境联调 |
 | FE-001 | P1 | 医院目录和远程环境页面 | 前端开发任务 | DONE | `cbbc6a0`、`89c3f9b`、`bdad8b5`、`17ff6ad`已合入；17 tests、typecheck、lint、build通过；受控环境联调待后续阶段 |
-| QA-001 | P1 | 状态机、权限、幂等和并发测试基线 | 测试开发任务 | IN_PROGRESS | 本地基线已合入`5d906b5`，48 passed、6 skipped；MySQL运行时并发和Phase 2租约API行为保持PENDING，待受控环境/后续工作空间闭环 |
+| QA-001 | P1 | 状态机、权限、幂等和并发测试基线 | 测试开发任务 | IN_PROGRESS | 本地基线已合入`5d906b5`，SQLite全量48 passed、6 skipped，临时Docker MySQL 8.4运行时6 passed；公司Ubuntu运行时和Phase 2租约API行为保持PENDING |
 
 ## 待用户提供
 
