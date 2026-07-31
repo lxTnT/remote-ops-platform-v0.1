@@ -105,6 +105,7 @@ def test_core_tables_use_binary_uuid_and_mysql_defaults() -> None:
     assert "BINARY(16)" in ddl
     assert "ENGINE=InnoDB" in ddl
     assert "CHARSET=utf8mb4" in ddl
+    assert "CURRENT_TIMESTAMP(6)" in ddl
 
 
 def test_every_core_table_uses_innodb_and_utf8mb4() -> None:

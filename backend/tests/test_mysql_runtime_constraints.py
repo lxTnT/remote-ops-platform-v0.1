@@ -3,19 +3,26 @@
 from __future__ import annotations
 
 import os
+import threading
 import uuid
-from datetime import timedelta
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 
 import pytest
+from sqlalchemy import bindparam, delete, func, select, text
+from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.db.base import Base
 from app.db.models import (
+    AuditLog,
     EnvironmentType,
     Hospital,
     RemoteEnvironment,
     RemoteEnvironmentStatus,
+    RemoteSession,
     User,
     UserRole,
     UserStatus,
@@ -36,21 +43,50 @@ pytestmark = pytest.mark.skipif(
 )
 
 CONSTRAINT_ERROR = (IntegrityError, OperationalError)
+CORE_TABLES = (
+    "users",
+    "hospitals",
+    "remote_environments",
+    "workspace_pools",
+    "workspace_instances",
+    "workspace_leases",
+    "workspace_lease_slots",
+    "remote_sessions",
+    "audit_logs",
+)
+TIMESTAMP_COLUMNS = {
+    "users": {"created_at", "updated_at"},
+    "hospitals": {"created_at", "updated_at"},
+    "remote_environments": {"created_at", "updated_at"},
+    "workspace_pools": {"created_at", "updated_at"},
+    "workspace_instances": {"created_at", "updated_at"},
+    "workspace_leases": {"created_at", "updated_at"},
+    "workspace_lease_slots": {"created_at"},
+    "remote_sessions": {"created_at"},
+    "audit_logs": {"occurred_at"},
+}
 
 
 @pytest.fixture
-def mysql_session():
+def mysql_engine() -> Engine:
     database_url = get_settings().database_url.get_secret_value()
     engine = create_database_engine(database_url)
     if engine.dialect.name != "mysql":
         engine.dispose()
         pytest.skip("live MySQL probes require a MySQL database URL")
-    with Session(engine) as session:
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture
+def mysql_session(mysql_engine: Engine):
+    with Session(mysql_engine) as session:
         try:
             yield session
         finally:
             session.rollback()
-            engine.dispose()
 
 
 def _seed_runtime_rows(
@@ -92,6 +128,169 @@ def _seed_runtime_rows(
     session.add(instance)
     session.flush()
     return user, hospital, pool, environment, instance
+
+
+def test_mysql_core_schema_metadata_indexes_and_timestamp_defaults(mysql_engine: Engine) -> None:
+    with mysql_engine.connect() as connection:
+        tables = connection.execute(
+            text(
+                """
+                SELECT TABLE_NAME AS table_name, ENGINE AS engine,
+                       TABLE_COLLATION AS table_collation
+                FROM information_schema.tables
+                WHERE table_schema = DATABASE()
+                  AND table_name IN :table_names
+                """
+            ).bindparams(bindparam("table_names", expanding=True, value=CORE_TABLES))
+        ).mappings()
+        table_rows = {row["table_name"]: row for row in tables}
+        assert set(table_rows) == set(CORE_TABLES)
+        assert all(row["engine"] == "InnoDB" for row in table_rows.values())
+        assert all(
+            str(row["table_collation"]).lower().startswith("utf8mb4_")
+            for row in table_rows.values()
+        )
+
+        timestamp_rows = connection.execute(
+            text(
+                """
+                SELECT TABLE_NAME AS table_name, COLUMN_NAME AS column_name,
+                       COLUMN_DEFAULT AS column_default
+                FROM information_schema.columns
+                WHERE table_schema = DATABASE()
+                  AND table_name IN :table_names
+                """
+            ).bindparams(bindparam("table_names", expanding=True, value=CORE_TABLES))
+        ).mappings()
+        defaults = {
+            (row["table_name"], row["column_name"]): str(row["column_default"]).upper()
+            for row in timestamp_rows
+            if row["column_name"] in TIMESTAMP_COLUMNS.get(row["table_name"], set())
+        }
+        assert set(defaults) == {
+            (table_name, column_name)
+            for table_name, column_names in TIMESTAMP_COLUMNS.items()
+            for column_name in column_names
+        }
+        assert all("CURRENT_TIMESTAMP(6)" in value for value in defaults.values())
+
+        index_rows = connection.execute(
+            text(
+                """
+                SELECT DISTINCT TABLE_NAME AS table_name, INDEX_NAME AS index_name
+                FROM information_schema.statistics
+                WHERE table_schema = DATABASE()
+                  AND table_name IN :table_names
+                """
+            ).bindparams(bindparam("table_names", expanding=True, value=CORE_TABLES))
+        ).mappings()
+        actual_indexes: dict[str, set[str]] = {table_name: set() for table_name in CORE_TABLES}
+        for row in index_rows:
+            actual_indexes[row["table_name"]].add(row["index_name"])
+        for table_name in CORE_TABLES:
+            table = Base.metadata.tables[table_name]
+            expected_indexes = {index.name for index in table.indexes}
+            expected_indexes.update(
+                constraint.name
+                for constraint in table.constraints
+                if constraint.name and constraint.__class__.__name__ == "UniqueConstraint"
+            )
+            assert expected_indexes <= actual_indexes[table_name], table_name
+
+
+def test_mysql_rejects_invalid_foreign_key_references(mysql_session: Session) -> None:
+    user, hospital, pool, environment, instance = _seed_runtime_rows(mysql_session)
+
+    invalid_environment_hospital = RemoteEnvironment(
+        hospital_id=uuid.uuid4(),
+        name=f"invalid-hospital-{uuid.uuid4().hex}",
+        environment_type=EnvironmentType.TEST,
+        workspace_policy=WorkspacePolicy.DEDICATED,
+        status=RemoteEnvironmentStatus.ENABLED,
+    )
+    with pytest.raises(CONSTRAINT_ERROR), mysql_session.begin_nested():
+        mysql_session.add(invalid_environment_hospital)
+        mysql_session.flush()
+
+    invalid_environment_pool = RemoteEnvironment(
+        hospital_id=hospital.id,
+        name=f"invalid-pool-{uuid.uuid4().hex}",
+        environment_type=EnvironmentType.TEST,
+        workspace_policy=WorkspacePolicy.POOL,
+        workspace_pool_id=uuid.uuid4(),
+        status=RemoteEnvironmentStatus.ENABLED,
+    )
+    with pytest.raises(CONSTRAINT_ERROR), mysql_session.begin_nested():
+        mysql_session.add(invalid_environment_pool)
+        mysql_session.flush()
+
+    invalid_instance_pool = WorkspaceInstance(
+        pool_id=uuid.uuid4(),
+        proxmox_node="runtime-node",
+        proxmox_vm_id=20_010,
+        vm_name=f"invalid-instance-pool-{uuid.uuid4().hex}",
+        status=WorkspaceInstanceStatus.PROVISIONING,
+    )
+    with pytest.raises(CONSTRAINT_ERROR), mysql_session.begin_nested():
+        mysql_session.add(invalid_instance_pool)
+        mysql_session.flush()
+
+    invalid_instance_environment = WorkspaceInstance(
+        dedicated_environment_id=uuid.uuid4(),
+        proxmox_node="runtime-node",
+        proxmox_vm_id=20_011,
+        vm_name=f"invalid-instance-environment-{uuid.uuid4().hex}",
+        status=WorkspaceInstanceStatus.PROVISIONING,
+    )
+    with pytest.raises(CONSTRAINT_ERROR), mysql_session.begin_nested():
+        mysql_session.add(invalid_instance_environment)
+        mysql_session.flush()
+
+    valid_lease = WorkspaceLease(
+        workspace_instance_id=instance.id,
+        remote_environment_id=environment.id,
+        user_id=user.id,
+        status=WorkspaceLeaseStatus.ACTIVE,
+        started_at=utcnow(),
+        expected_end_at=utcnow() + timedelta(hours=4),
+    )
+    mysql_session.add(valid_lease)
+    mysql_session.flush()
+    invalid_lease_instance = WorkspaceLease(
+        workspace_instance_id=uuid.uuid4(),
+        remote_environment_id=environment.id,
+        user_id=user.id,
+        status=WorkspaceLeaseStatus.ACTIVE,
+        started_at=utcnow(),
+        expected_end_at=utcnow() + timedelta(hours=4),
+    )
+    with pytest.raises(CONSTRAINT_ERROR), mysql_session.begin_nested():
+        mysql_session.add(invalid_lease_instance)
+        mysql_session.flush()
+
+    invalid_slot = WorkspaceLeaseSlot(workspace_instance_id=uuid.uuid4(), lease_id=valid_lease.id)
+    with pytest.raises(CONSTRAINT_ERROR), mysql_session.begin_nested():
+        mysql_session.add(invalid_slot)
+        mysql_session.flush()
+
+    invalid_session = RemoteSession(
+        lease_id=uuid.uuid4(),
+        guacamole_session_id=f"invalid-session-{uuid.uuid4().hex}",
+        connected_at=utcnow(),
+    )
+    with pytest.raises(CONSTRAINT_ERROR), mysql_session.begin_nested():
+        mysql_session.add(invalid_session)
+        mysql_session.flush()
+
+    invalid_audit = AuditLog(
+        actor_user_id=uuid.uuid4(),
+        action="RUNTIME_TEST",
+        object_type="runtime",
+        result="REJECTED",
+    )
+    with pytest.raises(CONSTRAINT_ERROR), mysql_session.begin_nested():
+        mysql_session.add(invalid_audit)
+        mysql_session.flush()
 
 
 def test_mysql_rejects_invalid_fixed_or_pool_assignment(mysql_session: Session) -> None:
@@ -167,3 +366,136 @@ def test_mysql_lease_slot_is_unique_per_instance(mysql_session: Session) -> None
     with pytest.raises(CONSTRAINT_ERROR), mysql_session.begin_nested():
         mysql_session.add(WorkspaceLeaseSlot(workspace_instance_id=instance.id, lease_id=second.id))
         mysql_session.flush()
+
+
+def test_mysql_actual_insert_and_session_timezone_are_utc(mysql_engine: Engine) -> None:
+    suffix = uuid.uuid4().hex
+    user_id = str(uuid.uuid4())
+    with mysql_engine.connect() as connection:
+        transaction = connection.begin()
+        try:
+            session_timezone = connection.execute(text("SELECT @@session.time_zone")).scalar_one()
+            assert session_timezone == "+00:00"
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO users (id, feishu_user_id, name, role, status)
+                    VALUES (UUID_TO_BIN(:user_id), :feishu_user_id, :name, 'OPERATOR', 'ACTIVE')
+                    """
+                ),
+                {
+                    "user_id": user_id,
+                    "feishu_user_id": f"runtime-server-default-{suffix}",
+                    "name": "Runtime Server Default",
+                },
+            )
+            row = (
+                connection.execute(
+                    text(
+                        """
+                    SELECT created_at, updated_at, UTC_TIMESTAMP(6) AS utc_now
+                    FROM users
+                    WHERE id = UUID_TO_BIN(:user_id)
+                    """
+                    ),
+                    {"user_id": user_id},
+                )
+                .mappings()
+                .one()
+            )
+            assert row["created_at"] is not None
+            assert row["updated_at"] is not None
+            for column_name in ("created_at", "updated_at"):
+                inserted_at = row[column_name]
+                delta = abs((inserted_at - row["utc_now"]).total_seconds())
+                assert delta < 5, (column_name, inserted_at, row["utc_now"])
+                assert inserted_at.tzinfo is None
+                assert inserted_at <= datetime.now(timezone.utc).replace(tzinfo=None)
+        finally:
+            transaction.rollback()
+
+
+def test_mysql_lease_slot_concurrent_insert_has_one_winner(mysql_engine: Engine) -> None:
+    seed_session = Session(mysql_engine)
+    user, hospital, pool, environment, instance = _seed_runtime_rows(seed_session)
+    started = utcnow()
+    first = WorkspaceLease(
+        workspace_instance_id=instance.id,
+        remote_environment_id=environment.id,
+        user_id=user.id,
+        status=WorkspaceLeaseStatus.ACTIVE,
+        started_at=started,
+        expected_end_at=started + timedelta(hours=4),
+    )
+    second = WorkspaceLease(
+        workspace_instance_id=instance.id,
+        remote_environment_id=environment.id,
+        user_id=user.id,
+        status=WorkspaceLeaseStatus.ACTIVE,
+        started_at=started,
+        expected_end_at=started + timedelta(hours=4),
+    )
+    seed_session.add_all([first, second])
+    seed_session.flush()
+    user_id = user.id
+    hospital_id = hospital.id
+    pool_id = pool.id
+    environment_id = environment.id
+    instance_id = instance.id
+    first_id = first.id
+    second_id = second.id
+    seed_session.commit()
+    seed_session.close()
+
+    barrier = threading.Barrier(2)
+    connection_ids: list[int] = []
+    connection_ids_lock = threading.Lock()
+
+    def attempt(lease_id: uuid.UUID) -> str:
+        with Session(mysql_engine) as session:
+            try:
+                with session.begin():
+                    session.execute(text("SET SESSION innodb_lock_wait_timeout = 10"))
+                    connection_id = int(
+                        session.execute(text("SELECT CONNECTION_ID()")).scalar_one()
+                    )
+                    with connection_ids_lock:
+                        connection_ids.append(connection_id)
+                    barrier.wait(timeout=15)
+                    session.add(
+                        WorkspaceLeaseSlot(workspace_instance_id=instance_id, lease_id=lease_id)
+                    )
+                    session.flush()
+                return "won"
+            except CONSTRAINT_ERROR:
+                session.rollback()
+                return "conflict"
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            outcomes = list(executor.map(attempt, (first_id, second_id)))
+        assert len(set(connection_ids)) == 2
+        assert sorted(outcomes) == ["conflict", "won"]
+        with Session(mysql_engine) as verify_session:
+            count = verify_session.scalar(
+                select(func.count())
+                .select_from(WorkspaceLeaseSlot)
+                .where(WorkspaceLeaseSlot.workspace_instance_id == instance_id)
+            )
+            assert count == 1
+    finally:
+        with Session(mysql_engine) as cleanup:
+            cleanup.execute(
+                delete(WorkspaceLeaseSlot).where(
+                    WorkspaceLeaseSlot.workspace_instance_id == instance_id
+                )
+            )
+            cleanup.execute(
+                delete(WorkspaceLease).where(WorkspaceLease.id.in_([first_id, second_id]))
+            )
+            cleanup.execute(delete(WorkspaceInstance).where(WorkspaceInstance.id == instance_id))
+            cleanup.execute(delete(RemoteEnvironment).where(RemoteEnvironment.id == environment_id))
+            cleanup.execute(delete(WorkspacePool).where(WorkspacePool.id == pool_id))
+            cleanup.execute(delete(Hospital).where(Hospital.id == hospital_id))
+            cleanup.execute(delete(User).where(User.id == user_id))
+            cleanup.commit()

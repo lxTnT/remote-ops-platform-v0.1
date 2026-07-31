@@ -31,3 +31,5 @@ bash deploy/dev002/scripts/ubuntu-deploy.sh down
 ```
 
 `down` 默认保留 `dev002-mysql84-data` 数据卷。所有子命令失败均输出 `RESULT: FAIL` 与 `REASON`；成功输出 `RESULT: PASS`。公司 Ubuntu 不执行 `docker pull` 或 `docker build`。
+
+运行时探针还会读取 9 张核心表的实际 InnoDB/utf8mb4 元数据，检查关键外键和索引，验证 `CURRENT_TIMESTAMP(6)` 与 session UTC 行为，并使用两个独立 SQLAlchemy 连接/事务竞争同一租约槽位；这些检查均在公司 Ubuntu 执行后才可标记为现场通过。

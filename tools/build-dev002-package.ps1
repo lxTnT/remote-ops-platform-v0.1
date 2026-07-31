@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+$')]
-    [string]$Version = '0.2.0-r1',
+    [string]$Version = '0.2.0-r2',
     [string]$ImagePackage = '',
     [string]$OutputDirectory = '.\artifacts'
 )
@@ -14,7 +14,7 @@ $imageExtract = "$stageRoot-image-extract"
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 if ([string]::IsNullOrWhiteSpace($ImagePackage)) {
-    $ImagePackage = ".\deploy\dev\offline-images\dist\remote-ops-platform-phase1-images-v$Version-linux-amd64.zip"
+    throw "DEV-002 packaging requires an explicit -ImagePackage path for the linux/amd64 image bundle; no default is used to prevent accidental reuse of a P1 image package."
 }
 $imageZip = (Resolve-Path (Join-Path $repoRoot $ImagePackage)).Path
 
@@ -113,6 +113,7 @@ try {
         'Default MySQL volume: dev002-mysql84-data',
         'Default MySQL database: remote_ops_dev002',
         'P1/Guacamole reuse guard: enabled',
+        'Runtime probes: InnoDB/utf8mb4 metadata, foreign keys, indexes, CURRENT_TIMESTAMP(6), UTC session/insert, and two-connection lease-slot contention',
         'Local Docker MySQL 8.4 and offline validation: PASS (offline machine only)',
         'Company Ubuntu MySQL 8.4 runtime validation: PENDING',
         '',

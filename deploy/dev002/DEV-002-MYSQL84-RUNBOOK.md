@@ -13,9 +13,9 @@
 ## 解包与校验
 
 ```bash
-sha256sum -c DEV-002-MySQL84-runtime-v0.2.0-r1.zip.sha256
+sha256sum -c DEV-002-MySQL84-runtime-v0.2.0-r2.zip.sha256
 mkdir -p /opt/remote-ops-platform/dev002
-unzip -q DEV-002-MySQL84-runtime-v0.2.0-r1.zip -d /opt/remote-ops-platform/dev002
+unzip -q DEV-002-MySQL84-runtime-v0.2.0-r2.zip -d /opt/remote-ops-platform/dev002
 cd /opt/remote-ops-platform/dev002
 sha256sum -c MANIFEST-SHA256.txt
 ```
@@ -38,7 +38,7 @@ MYSQL_DATABASE=remote_ops_dev002
 MYSQL_USER=remote_ops_dev002
 MYSQL_PASSWORD=<业务库密码>
 MYSQL_ROOT_PASSWORD=<根密码>
-BACKEND_VALIDATOR_IMAGE=remote-ops/backend-validator:0.2.0-r1
+BACKEND_VALIDATOR_IMAGE=remote-ops/backend-validator:0.2.0-r2
 ```
 
 ## 运行时验收
@@ -54,11 +54,13 @@ bash deploy/dev002/scripts/ubuntu-deploy.sh status
 `validate` 在隔离的 `remote_ops_dev002` 数据库中执行：
 
 1. MySQL 版本、InnoDB、utf8mb4，并实际断言 session `time_zone` 为 `+00:00`；
-2. `upgrade → downgrade → upgrade` 及 Alembic revision 检查；
-3. live MySQL 固定绑定/资源池二选一 CHECK 约束测试；
-4. `workspace_lease_slots` 同一实例唯一占用测试；
-5. `mysqldump` 备份、空库重建、恢复和 revision 检查；
-6. 后端自动化测试和运行时约束探针。
+2. 9 张核心表实际 `ENGINE=InnoDB`、`TABLE_COLLATION=utf8mb4_*`，关键外键拒绝非法引用，且模型声明的唯一/查询索引实际存在；
+3. `CURRENT_TIMESTAMP(6)` server default、实际插入时间和连接 session UTC 行为检查；
+4. `upgrade → downgrade → upgrade` 及 Alembic revision 检查；
+5. live MySQL 固定绑定/资源池二选一 CHECK 约束测试；
+6. 两个独立 SQLAlchemy 连接/事务并发争用同一 `workspace_instance_id`，证明租约槽位只有一个成功占用者；
+7. `mysqldump` 备份、空库重建、恢复和 revision 检查；
+8. 后端自动化测试和运行时约束探针。
 
 脚本会删除并重建该隔离 Compose 数据库，不得指向 P1 `remote-ops-dev`、`mysql84-data`、`remote_ops` 或 Guacamole POC 数据库。保存脱敏 stdout/stderr 和最终 `RESULT: PASS`；失败时保留具体错误，不手工改写结果。
 

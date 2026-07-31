@@ -22,13 +22,14 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
-    func,
 )
 from sqlalchemy import (
     Enum as SAEnum,
 )
 from sqlalchemy.dialects.mysql import DATETIME
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.sql.functions import FunctionElement
 
 from app.db.base import Base
 from app.db.types import UUIDBinary
@@ -44,16 +45,39 @@ def uuid_column() -> Mapped[uuid.UUID]:
     return mapped_column(UUIDBinary(), primary_key=True, default=uuid.uuid4)
 
 
+class CurrentTimestamp6(FunctionElement):  # type: ignore[type-arg]
+    """Render a portable timestamp default with MySQL microsecond precision."""
+
+    type = DATETIME(fsp=6)
+    inherit_cache = True
+
+
+@compiles(CurrentTimestamp6, "mysql")
+def _compile_mysql_current_timestamp6(
+    element: CurrentTimestamp6, compiler: object, **kw: object
+) -> str:
+    del element, compiler, kw
+    return "CURRENT_TIMESTAMP(6)"
+
+
+@compiles(CurrentTimestamp6)
+def _compile_default_current_timestamp6(
+    element: CurrentTimestamp6, compiler: object, **kw: object
+) -> str:
+    del element, compiler, kw
+    return "CURRENT_TIMESTAMP"
+
+
 class TimestampMixin:
     created_at: Mapped[datetime] = mapped_column(
-        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=func.current_timestamp()
+        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=CurrentTimestamp6()
     )
     updated_at: Mapped[datetime] = mapped_column(
         DATETIME(fsp=6),
         nullable=False,
         default=utcnow,
         onupdate=utcnow,
-        server_default=func.current_timestamp(),
+        server_default=CurrentTimestamp6(),
     )
 
 
@@ -389,7 +413,7 @@ class WorkspaceLeaseSlot(Base):
         nullable=False,
     )
     created_at: Mapped[datetime] = mapped_column(
-        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=func.current_timestamp()
+        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=CurrentTimestamp6()
     )
 
     workspace_instance: Mapped[WorkspaceInstance] = relationship(back_populates="lease_slot")
@@ -419,7 +443,7 @@ class RemoteSession(Base):
     disconnected_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
     disconnect_reason: Mapped[str | None] = mapped_column(String(500))
     created_at: Mapped[datetime] = mapped_column(
-        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=func.current_timestamp()
+        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=CurrentTimestamp6()
     )
 
     lease: Mapped[WorkspaceLease] = relationship(back_populates="remote_sessions")
@@ -445,7 +469,7 @@ class AuditLog(Base):
     source_ip: Mapped[str | None] = mapped_column(String(45))
     change_summary: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     occurred_at: Mapped[datetime] = mapped_column(
-        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=func.current_timestamp()
+        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=CurrentTimestamp6()
     )
 
     actor_user: Mapped[User | None] = relationship(back_populates="audit_logs")

@@ -25,12 +25,12 @@
 
 1. 从公司工作机将总包解包到新的版本目录，不覆盖旧版本和旧执行结果。
 2. 在 Ubuntu 上按总包 `MANIFEST-SHA256.txt` 再次校验全部文件。
-3. 进入总包根目录直接执行 `bash deploy/dev002/scripts/ubuntu-deploy.sh deploy`，不设置 `COMPOSE_PROFILES`；入口会在配置检查时显式展开 `validation` profile，但启动目标仍只有 MySQL。
-4. 需要执行迁移、回滚、备份恢复时，再显式执行 `bash deploy/dev002/scripts/ubuntu-deploy.sh validate`。
-5. 查看状态或停止服务使用 `status`/`down`；`down` 默认保留数据卷。
+3. 阅读总包内本阶段专用的 Ubuntu README/运行手册，确认本阶段入口、目标 VM、依赖、权限和回滚点；不要根据本文档猜测目录或脚本名称。
+4. 在总包根目录执行本阶段手册指定的 `deploy` 入口，再按手册要求显式执行迁移、回滚、备份恢复或其他有状态 `validate` 步骤。
+5. 查看状态或停止服务使用本阶段手册指定的 `status`/`down` 入口；停止操作默认应保留数据卷，除非本阶段手册明确要求清理隔离环境。
 6. 将脱敏的命令结果、版本、状态和失败信息保存到公司执行结果目录。
 
-DEV-002 的默认 Compose 项目、卷和数据库分别为 `remote-ops-dev002`、`dev002-mysql84-data` 和 `remote_ops_dev002`。入口脚本拒绝显式复用 P1 的 `remote-ops-dev`、`mysql84-data` 或 `remote_ops`，也不得连接 Guacamole POC 数据库。
+各阶段入口必须声明独立的 Compose 项目、卷和数据库命名，并拒绝明显复用既有阶段或 Guacamole POC 资源。阶段专用的默认值、禁止复用项和具体命令只写在该阶段 README、运行手册和总包专用 README 中。
 
 ## 4. 交付门禁
 
