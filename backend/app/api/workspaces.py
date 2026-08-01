@@ -1,0 +1,394 @@
+"""Safe workspace-instance and lease APIs for P2-001."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Annotated, Any
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Path, Query, Request
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.api.auth import get_current_user, require_admin
+from app.api.dependencies import get_db
+from app.api.errors import AppError
+from app.db.models import (
+    AuditLog,
+    RemoteEnvironment,
+    User,
+    WorkspaceInstance,
+    WorkspaceInstanceStatus,
+    WorkspaceLease,
+    WorkspaceLeaseStatus,
+    WorkspacePool,
+)
+from app.workspaces.service import acquire_lease, release_lease, renew_lease
+
+router = APIRouter(prefix="/api/v1", tags=["workspaces"])
+DBSession = Annotated[Session, Depends(get_db)]
+CurrentUser = Annotated[User, Depends(get_current_user)]
+AdminUser = Annotated[User, Depends(require_admin)]
+
+
+class WorkspaceInstanceResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    pool_id: UUID | None
+    dedicated_environment_id: UUID | None
+    vm_name: str
+    status: WorkspaceInstanceStatus
+    last_heartbeat_at: datetime | None
+    proxmox_configured: bool
+    vm_ip_configured: bool
+    guacamole_configured: bool
+
+
+class WorkspaceInstanceCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pool_id: UUID | None = None
+    dedicated_environment_id: UUID | None = None
+    proxmox_node: str = Field(min_length=1, max_length=128)
+    proxmox_vm_id: int = Field(ge=0)
+    vm_name: str = Field(min_length=1, max_length=255)
+    vm_ip: str | None = Field(default=None, max_length=45)
+    guacamole_connection_id: str | None = Field(default=None, max_length=255)
+    status: WorkspaceInstanceStatus = WorkspaceInstanceStatus.PROVISIONING
+
+    @model_validator(mode="after")
+    def validate_assignment(self) -> WorkspaceInstanceCreate:
+        if (self.pool_id is None) == (self.dedicated_environment_id is None):
+            raise ValueError("exactly one of pool_id or dedicated_environment_id is required")
+        return self
+
+
+class WorkspaceInstancePatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pool_id: UUID | None = None
+    dedicated_environment_id: UUID | None = None
+    proxmox_node: str | None = Field(default=None, min_length=1, max_length=128)
+    proxmox_vm_id: int | None = Field(default=None, ge=0)
+    vm_name: str | None = Field(default=None, min_length=1, max_length=255)
+    vm_ip: str | None = Field(default=None, max_length=45)
+    guacamole_connection_id: str | None = Field(default=None, max_length=255)
+    status: WorkspaceInstanceStatus | None = None
+
+
+class LeaseAcquireRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    duration_minutes: int = Field(default=240, ge=1, le=2880)
+    reason: str | None = Field(default=None, max_length=500)
+    ticket_no: str | None = Field(default=None, max_length=128)
+
+
+class LeaseRenewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    duration_minutes: int = Field(default=240, ge=1, le=2880)
+    expected_end_at: datetime | None = None
+
+
+class ForceReleaseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=1, max_length=500)
+    confirmed: bool = False
+
+    @model_validator(mode="after")
+    def require_confirmation(self) -> ForceReleaseRequest:
+        if not self.confirmed:
+            raise ValueError("confirmed must be true for force release")
+        return self
+
+
+class WorkspaceLeaseResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    workspace_instance_id: UUID
+    remote_environment_id: UUID
+    user_id: UUID
+    status: WorkspaceLeaseStatus
+    reason: str | None
+    ticket_no: str | None
+    started_at: datetime
+    expected_end_at: datetime
+    last_activity_at: datetime | None
+    released_at: datetime | None
+    release_reason: str | None
+    version: int
+
+
+def _source_ip(request: Request) -> str | None:
+    return request.client.host if request.client is not None else None
+
+
+def _instance_response(instance: WorkspaceInstance) -> WorkspaceInstanceResponse:
+    return WorkspaceInstanceResponse(
+        id=instance.id,
+        pool_id=instance.pool_id,
+        dedicated_environment_id=instance.dedicated_environment_id,
+        vm_name=instance.vm_name,
+        status=instance.status,
+        last_heartbeat_at=instance.last_heartbeat_at,
+        proxmox_configured=bool(instance.proxmox_node and instance.proxmox_vm_id is not None),
+        vm_ip_configured=bool(instance.vm_ip),
+        guacamole_configured=bool(instance.guacamole_connection_id),
+    )
+
+
+def _lease_response(lease: WorkspaceLease) -> WorkspaceLeaseResponse:
+    return WorkspaceLeaseResponse.model_validate(lease)
+
+
+def _audit_instance(
+    session: Session,
+    *,
+    actor: User,
+    action: str,
+    instance_id: UUID,
+    fields: list[str],
+    source_ip: str | None = None,
+) -> None:
+    session.add(
+        AuditLog(
+            actor_user_id=actor.id,
+            action=action,
+            object_type="WORKSPACE_INSTANCE",
+            object_id=instance_id,
+            result="SUCCESS",
+            source_ip=source_ip,
+            change_summary={"fields": sorted(fields)},
+        )
+    )
+
+
+def _validate_assignment(
+    session: Session, *, pool_id: UUID | None, environment_id: UUID | None
+) -> None:
+    if (pool_id is None) == (environment_id is None):
+        raise AppError(
+            "WORKSPACE_ASSIGNMENT_INVALID", "Exactly one workspace assignment is required", 422
+        )
+    if pool_id is not None:
+        pool = session.get(WorkspacePool, pool_id)
+        if pool is None or not pool.enabled:
+            raise AppError("WORKSPACE_POOL_INVALID", "Workspace pool is unavailable", 422)
+    else:
+        if session.get(RemoteEnvironment, environment_id) is None:
+            raise AppError("REMOTE_ENVIRONMENT_NOT_FOUND", "Remote environment not found", 404)
+
+
+@router.get("/workspace-instances", response_model=list[WorkspaceInstanceResponse])
+def list_workspace_instances(
+    session: DBSession,
+    _user: CurrentUser,
+    status: WorkspaceInstanceStatus | None = None,
+    pool_id: UUID | None = None,
+    dedicated_environment_id: UUID | None = None,
+    offset: int = Query(default=0, ge=0, le=100_000),
+    limit: int = Query(default=50, ge=1, le=100),
+) -> list[WorkspaceInstanceResponse]:
+    query = select(WorkspaceInstance)
+    if status is not None:
+        query = query.where(WorkspaceInstance.status == status)
+    if pool_id is not None:
+        query = query.where(WorkspaceInstance.pool_id == pool_id)
+    if dedicated_environment_id is not None:
+        query = query.where(WorkspaceInstance.dedicated_environment_id == dedicated_environment_id)
+    instances = session.scalars(
+        query.order_by(WorkspaceInstance.id).offset(offset).limit(limit)
+    ).all()
+    return [_instance_response(item) for item in instances]
+
+
+@router.get("/workspace-instances/{instance_id}", response_model=WorkspaceInstanceResponse)
+def get_workspace_instance(
+    instance_id: Annotated[UUID, Path()], session: DBSession, _user: CurrentUser
+) -> WorkspaceInstanceResponse:
+    instance = session.get(WorkspaceInstance, instance_id)
+    if instance is None:
+        raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
+    return _instance_response(instance)
+
+
+@router.post("/workspace-instances", response_model=WorkspaceInstanceResponse, status_code=201)
+def create_workspace_instance(
+    payload: WorkspaceInstanceCreate, request: Request, session: DBSession, admin: AdminUser
+) -> WorkspaceInstanceResponse:
+    _validate_assignment(
+        session, pool_id=payload.pool_id, environment_id=payload.dedicated_environment_id
+    )
+    instance = WorkspaceInstance(**payload.model_dump())
+    session.add(instance)
+    try:
+        session.flush()
+        _audit_instance(
+            session,
+            actor=admin,
+            action="WORKSPACE_INSTANCE_CREATED",
+            instance_id=instance.id,
+            fields=list(payload.model_fields_set),
+            source_ip=_source_ip(request),
+        )
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        raise AppError(
+            "WORKSPACE_INSTANCE_CONFLICT",
+            "Workspace instance conflicts with an existing instance",
+            409,
+        ) from exc
+    return _instance_response(instance)
+
+
+@router.patch("/workspace-instances/{instance_id}", response_model=WorkspaceInstanceResponse)
+def update_workspace_instance(
+    payload: WorkspaceInstancePatch,
+    instance_id: Annotated[UUID, Path()],
+    request: Request,
+    session: DBSession,
+    admin: AdminUser,
+) -> WorkspaceInstanceResponse:
+    instance = session.get(WorkspaceInstance, instance_id)
+    if instance is None:
+        raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
+    if instance.lease_slot is not None:
+        changed_assignment = (
+            "pool_id" in payload.model_fields_set
+            or "dedicated_environment_id" in payload.model_fields_set
+        )
+        if changed_assignment or "status" in payload.model_fields_set:
+            raise AppError("WORKSPACE_IN_USE", "Workspace instance has an active lease", 409)
+    updates: dict[str, Any] = payload.model_dump(exclude_unset=True)
+    pool_id = updates.get("pool_id", instance.pool_id)
+    environment_id = updates.get("dedicated_environment_id", instance.dedicated_environment_id)
+    _validate_assignment(session, pool_id=pool_id, environment_id=environment_id)
+    for key, value in updates.items():
+        setattr(instance, key, value)
+    try:
+        session.flush()
+        _audit_instance(
+            session,
+            actor=admin,
+            action="WORKSPACE_INSTANCE_UPDATED",
+            instance_id=instance.id,
+            fields=list(updates),
+            source_ip=_source_ip(request),
+        )
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        raise AppError(
+            "WORKSPACE_INSTANCE_CONFLICT", "Workspace instance could not be updated", 409
+        ) from exc
+    return _instance_response(instance)
+
+
+PROTECTED_STATUSES = {
+    WorkspaceInstanceStatus.MAINTENANCE,
+    WorkspaceInstanceStatus.OFFLINE,
+    WorkspaceInstanceStatus.ERROR,
+}
+
+
+@router.post(
+    "/remote-environments/{environment_id}/leases",
+    response_model=WorkspaceLeaseResponse,
+    status_code=201,
+)
+def create_lease(
+    payload: LeaseAcquireRequest,
+    environment_id: Annotated[UUID, Path()],
+    request: Request,
+    session: DBSession,
+    user: CurrentUser,
+) -> WorkspaceLeaseResponse:
+    lease = acquire_lease(
+        session,
+        environment_id=environment_id,
+        user_id=user.id,
+        duration_minutes=payload.duration_minutes,
+        reason=payload.reason,
+        ticket_no=payload.ticket_no,
+        source_ip=_source_ip(request),
+    )
+    return _lease_response(lease)
+
+
+@router.get("/leases/mine", response_model=list[WorkspaceLeaseResponse])
+def list_my_leases(
+    session: DBSession,
+    user: CurrentUser,
+    offset: int = Query(default=0, ge=0, le=100_000),
+    limit: int = Query(default=50, ge=1, le=100),
+) -> list[WorkspaceLeaseResponse]:
+    leases = session.scalars(
+        select(WorkspaceLease)
+        .where(WorkspaceLease.user_id == user.id)
+        .order_by(WorkspaceLease.started_at.desc(), WorkspaceLease.id)
+        .offset(offset)
+        .limit(limit)
+    ).all()
+    return [_lease_response(lease) for lease in leases]
+
+
+@router.post("/leases/{lease_id}/renew", response_model=WorkspaceLeaseResponse)
+def renew(
+    payload: LeaseRenewRequest,
+    lease_id: Annotated[UUID, Path()],
+    request: Request,
+    session: DBSession,
+    user: CurrentUser,
+) -> WorkspaceLeaseResponse:
+    return _lease_response(
+        renew_lease(
+            session,
+            lease_id=lease_id,
+            user_id=user.id,
+            duration_minutes=payload.duration_minutes,
+            expected_end_at=payload.expected_end_at,
+            source_ip=_source_ip(request),
+        )
+    )
+
+
+@router.post("/leases/{lease_id}/release", response_model=WorkspaceLeaseResponse)
+def release(
+    lease_id: Annotated[UUID, Path()],
+    request: Request,
+    session: DBSession,
+    user: CurrentUser,
+) -> WorkspaceLeaseResponse:
+    return _lease_response(
+        release_lease(session, lease_id=lease_id, user_id=user.id, source_ip=_source_ip(request))
+    )
+
+
+@router.post("/leases/{lease_id}/force-release", response_model=WorkspaceLeaseResponse)
+def force_release(
+    payload: ForceReleaseRequest,
+    lease_id: Annotated[UUID, Path()],
+    request: Request,
+    session: DBSession,
+    admin: AdminUser,
+) -> WorkspaceLeaseResponse:
+    return _lease_response(
+        release_lease(
+            session,
+            lease_id=lease_id,
+            user_id=admin.id,
+            force=True,
+            release_reason=payload.reason,
+            source_ip=_source_ip(request),
+        )
+    )
+
+
+__all__ = ["router"]

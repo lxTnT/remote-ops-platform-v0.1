@@ -126,7 +126,8 @@ def test_workspace_and_lease_state_contract_matches_scheduler_design() -> None:
         "ERROR",
     }
     assert {state.value for state in WorkspaceLeaseStatus} == {
-        "ACTIVE",
+        "LEASED",
+        "IN_USE",
         "DISCONNECTED",
         "RELEASING",
         "RELEASED",

@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     auth_session_ttl_seconds: int = 28800
     auth_cookie_secure: bool = True
     admin_feishu_user_ids: list[str] = []
+    workspace_lease_ttl_seconds: int = Field(default=14_400, ge=60, le=86_400)
+    workspace_disconnect_grace_seconds: int = Field(default=900, ge=60, le=86_400)
+    workspace_renewal_max_seconds: int = Field(default=86_400, ge=60, le=172_800)
     cors_origins: list[AnyHttpUrl] = [
         AnyHttpUrl("http://localhost:5173"),
         AnyHttpUrl("http://127.0.0.1:5173"),

@@ -129,7 +129,11 @@ class WorkspaceInstanceStatus(str, Enum):
 
 
 class WorkspaceLeaseStatus(str, Enum):
-    ACTIVE = "ACTIVE"
+    LEASED = "LEASED"
+    # Compatibility alias for DEV-002 callers.  New persistence values are
+    # always LEASED; the old ACTIVE spelling was the pre-Phase-2 name.
+    ACTIVE = "LEASED"
+    IN_USE = "IN_USE"
     DISCONNECTED = "DISCONNECTED"
     RELEASING = "RELEASING"
     RELEASED = "RELEASED"
