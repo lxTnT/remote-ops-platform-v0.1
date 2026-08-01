@@ -1,10 +1,13 @@
 ﻿[CmdletBinding()]
 param(
     [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+$')]
-    [string]$Version = '0.2.0-r1',
+    [string]$Version = '0.3.0-r1',
     [Parameter(Mandatory = $true)]
     [string]$ImagePackage,
-    [string]$OutputDirectory = '.\artifacts'
+    [string]$OutputDirectory = '.\artifacts',
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9.-]+$')]
+    [string]$PackageName = 'P2-Phase2-AppRuntime',
+    [string]$AlembicHead = '20260801_0009'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -45,7 +48,17 @@ try {
     $tracked = @(git -C $repoRoot status --porcelain --untracked-files=no)
     if ($tracked.Count -ne 0) { throw 'Tracked source changes are present; commit before packaging' }
     Copy-TrackedTree 'backend'; Copy-TrackedTree 'deploy/app-runtime'
-    @('docs/development/APP-RUNTIME-CONTROLLED-RUNBOOK.md','docs/development/INT-002-controlled-runbook.md','docs/tasks/INT-001-飞书OAuth登录.md','docs/tasks/INT-002-飞书医院主数据同步.md') | ForEach-Object { Copy-TrackedFile $_ }
+    @(
+        'docs/development/APP-RUNTIME-CONTROLLED-RUNBOOK.md',
+        'docs/development/INT-002-controlled-runbook.md',
+        'docs/development/P2-002-PROXMOX-CONTROLLED-RUNBOOK.md',
+        'docs/development/P2-003-Guacamole-controlled-runbook.md',
+        'docs/development/P2-CONTROLLED-VALIDATION-PLAN.md',
+        'docs/tasks/INT-001-飞书OAuth登录.md',
+        'docs/tasks/INT-002-飞书医院主数据同步.md',
+        'docs/tasks/P2-002-Proxmox-VM状态适配器.md',
+        'docs/tasks/P2-003-Guacamole连接映射与会话适配器.md'
+    ) | ForEach-Object { Copy-TrackedFile $_ }
     Normalize-DeploymentText $stageRoot
     Expand-Archive -LiteralPath $imageZip -DestinationPath $imageExtract
     $imageHashFile = Join-Path (Split-Path -Parent $imageZip) 'APP-IMAGE-BUNDLE-SHA256SUMS.txt'
@@ -64,16 +77,16 @@ try {
     [IO.File]::WriteAllText($envPath, $env, $utf8NoBom); [IO.File]::WriteAllText((Join-Path $stageRoot '.env.example'), $env, $utf8NoBom)
     [IO.File]::WriteAllText((Join-Path $stageRoot 'SOURCE-COMMIT.txt'), "$sourceCommit`n", $utf8NoBom)
     $readmeLines = @(
-        "# INT-001/INT-002 应用运行时交付包 v$Version",
+        "# $PackageName 交付包 v$Version",
         '',
         '## 1. 交付物',
         '',
-        "- 外层 ZIP：本文件所在交付目录中的 ``INT-001-INT-002-AppRuntime-v$Version.zip``",
+        "- 外层 ZIP：本文件所在交付目录中的 ``$PackageName-v$Version.zip``",
         '- 外层校验文件：同名 `.sha256`',
         "- 源码提交：``$sourceCommit``",
         "- API 镜像：``remote-ops/api:$Version``",
         '- MySQL：8.4',
-        '- Alembic head：`20260731_0004`',
+        "- Alembic head：``$AlembicHead``",
         '',
         '只向公司工作机传输外层 ZIP 和 `.sha256`。不要传输 `.env`、真实凭据或个人电脑上的临时文件。',
         '',
@@ -84,10 +97,10 @@ try {
         '```bash',
         'cd /opt/remote-ops-platform',
         "mkdir -p app-runtime-v$Version",
-        "cp /path/to/transfer/INT-001-INT-002-AppRuntime-v$Version.zip .",
-        "cp /path/to/transfer/INT-001-INT-002-AppRuntime-v$Version.zip.sha256 .",
-        "sha256sum -c INT-001-INT-002-AppRuntime-v$Version.zip.sha256",
-        "unzip -q INT-001-INT-002-AppRuntime-v$Version.zip -d app-runtime-v$Version",
+        "cp /path/to/transfer/$PackageName-v$Version.zip .",
+        "cp /path/to/transfer/$PackageName-v$Version.zip.sha256 .",
+        "sha256sum -c $PackageName-v$Version.zip.sha256",
+        "unzip -q $PackageName-v$Version.zip -d app-runtime-v$Version",
         "cd /opt/remote-ops-platform/app-runtime-v$Version",
         'sha256sum -c MANIFEST-SHA256.txt',
         '```',
@@ -113,7 +126,7 @@ try {
         'bash deploy/app-runtime/scripts/ubuntu-deploy.sh status',
         '```',
         '',
-        '`validate` 只验证 API、MySQL 和 Alembic 运行状态；OAuth人工登录按D-030延期，真实 Base 同步必须按 `docs/development/APP-RUNTIME-CONTROLLED-RUNBOOK.md` 和 `docs/development/INT-002-controlled-runbook.md` 逐项执行。',
+        '`validate` 只验证 API、MySQL 和 Alembic 运行状态；OAuth人工登录按D-030延期，真实 Base 同步、P2-002 和 P2-003 受控验证必须按包内对应手册逐项执行。',
         '',
         '## 5. 禁止事项与结果回传',
         '',
@@ -127,7 +140,7 @@ try {
     $manifestPath = Join-Path $stageRoot 'MANIFEST-SHA256.txt'
     $rows = Get-ChildItem -LiteralPath $stageRoot -Recurse -File | Where-Object { $_.FullName -ne $manifestPath } | ForEach-Object { "$((Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant())  $($_.FullName.Substring($stageRoot.Length + 1).Replace('\','/'))" } | Sort-Object
     [IO.File]::WriteAllLines($manifestPath, $rows, $utf8NoBom)
-    $bundleName = "INT-001-INT-002-AppRuntime-v$Version.zip"; $bundlePath = Join-Path $outputRoot $bundleName
+    $bundleName = "$PackageName-v$Version.zip"; $bundlePath = Join-Path $outputRoot $bundleName
     Compress-Archive -Path (Join-Path $stageRoot '*') -DestinationPath $bundlePath -CompressionLevel Optimal -Force
     $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $bundlePath).Hash.ToLowerInvariant(); [IO.File]::WriteAllText("$bundlePath.sha256", "$hash  $bundleName`n", $utf8NoBom)
     Write-Output "BUNDLE=$bundlePath"; Write-Output "SHA256=$hash"; Write-Output "SOURCE_COMMIT=$sourceCommit"; Write-Output "MANIFEST_ENTRIES=$($rows.Count)"

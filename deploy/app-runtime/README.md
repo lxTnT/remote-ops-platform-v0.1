@@ -1,7 +1,9 @@
-# Phase 1 application runtime
+# Phase 2 application runtime
 
-This package provides the controlled Ubuntu 24.04 runtime for INT-001 and
-INT-002: MySQL 8.4, FastAPI API and a single long-running Feishu sync worker.
+This package provides the controlled Ubuntu 24.04 runtime for Phase 2 and the
+previous INT-001/INT-002 capabilities: MySQL 8.4, FastAPI API, a single
+long-running Feishu sync worker, Proxmox read-only status gates, and the
+Guacamole launch/session boundary.
 It does not contain real Feishu credentials, hospital data, VPN configuration,
 Guacamole assets or a frontend. The worker uses the existing sync service and
 keeps the last successful local cache when the source is unavailable.
@@ -25,12 +27,14 @@ Do not run `docker pull`, `docker build`, or install Python/Node on Ubuntu.
 The package imports its `linux/amd64` image TARs. Do not run `down -v`; the
 `app-mysql84-data` volume is preserved. Per D-030, real Feishu OAuth login is
 deferred; controlled Base synchronization remains in scope and is `PENDING`
-until the controlled values and network evidence are supplied.
+until the controlled values and network evidence are supplied. Proxmox and
+Guacamole real-provider checks remain `FOLLOW_UP` until their controlled
+environment evidence is collected.
 
 Rollback is intentionally explicit and destructive to schema state:
 
 ```bash
-ROLLBACK_TARGET=20260731_0003 bash deploy/app-runtime/scripts/ubuntu-deploy.sh rollback
+ROLLBACK_TARGET=20260801_0007 bash deploy/app-runtime/scripts/ubuntu-deploy.sh rollback
 ```
 
 Take a controlled database backup and obtain project-manager approval before a
