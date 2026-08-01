@@ -3,7 +3,7 @@
 更新时间：2026-08-01
 总体状态：Phase 0 PASS WITH FOLLOW-UP（已退出）
 当前阶段：Phase 2 — 工作空间闭环
-健康度：黄色（P2-001 本地实现已合入主线；公司 MySQL 8.4 运行时和外部适配器门禁仍待执行）
+健康度：黄色（P2-001 MySQL 8.4 运行时门禁已通过；P2-002/P2-003 外部适配器门禁仍待执行）
 
 ## 已完成
 
@@ -60,10 +60,9 @@
 
 ## 下一步
 
-1. 在公司 Ubuntu/受控 MySQL 8.4 上执行 P2-001 双连接竞争和迁移回归，保存脱敏证据后再关闭 P2-001 FOLLOW_UP。
-2. 在公司 Ubuntu/受控环境执行 P2-002 的 Proxmox 只读 Token、HTTPS 证书/网络、单 VM 刷新和 fail-closed 现场验证。
-3. 在公司 Ubuntu/受控环境执行 P2-003 Guacamole 连接映射与会话适配器的真实网关联调，覆盖连接、断开、重复连接、租约释放和失败重试；本地实现已合入主线 `3ba3ab6`，不得绕过医院堡垒机或实现资产级代理。
-4. 正式上架后按最终报告第9节执行换IP强制复验，并在医院联调前关闭D-024所列FOLLOW_UP门禁。
+1. 在公司 Ubuntu/受控环境执行 P2-002 的 Proxmox 只读 Token、HTTPS 证书/网络、单 VM 刷新和 fail-closed 现场验证。
+2. 在公司 Ubuntu/受控环境执行 P2-003 Guacamole 连接映射与会话适配器的真实网关联调，覆盖连接、断开、重复连接、租约释放和失败重试；本地实现已合入主线 `3ba3ab6`，不得绕过医院堡垒机或实现资产级代理。
+3. 正式上架后按最终报告第9节执行换IP强制复验，并在医院联调前关闭D-024所列FOLLOW_UP门禁。
 
 本轮验证安排已固化到 `docs/development/P2-CONTROLLED-VALIDATION-PLAN.md`，执行顺序为：交付包/数据库 → Proxmox只读状态 → Guacamole会话闭环。当前默认 Guacamole provider 未接入受控 gateway 时必须保持 fail-closed，不能把无配置或 Fake 结果写成真实连接通过。
 
@@ -77,7 +76,7 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - 正式上架换IP后的NTP、RDP、Guacamole和网络权限复验。
 - 热点医院链路以及代表性医院30分钟/2小时/8小时稳定性验证。
 - 全部目标Windows工作空间的版本生命周期和授权盘点。
-- P2-001 公司Ubuntu MySQL 8.4运行时双连接竞争测试尚未执行；个人电脑本地行为门禁已通过，因此 P2-001 仍为 FOLLOW_UP，不得标记最终完成。
+- P2-001 公司 Ubuntu MySQL 8.4 运行时双连接竞争、迁移回归和状态检查已由用户回传 PASS；原始运行日志不回传个人仓库，保留脱敏结论和包绑定信息。
 - P2-002 本地只读实现已合入主线 `6efb353`；公司 Proxmox Token、网络/证书、MySQL 8.4 迁移门禁和医院网络仍无 Phase 2 现场证据。
 - 主线 `mypy backend/app` 仍有两个既有基线类型错误（`app/core/config.py` 的 `Settings` 构造、`app/api/sync.py` 的响应类型）；本次 P2-001 未引入，需单独修复后再恢复全量类型门禁。
 - r5/r6/r7 交付包已作废并保留失败记录；后续必须使用带完整部署文本门禁、Manifest/SHA和源码绑定的最终r9包。r8的验收结果保留为证据，但不作为最新主线交付包。
@@ -86,13 +85,13 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 ## Phase 2正在推进
 
 - P2-001 工作空间调度与租约闭环已实现并合入主线，合并提交为 `c76b985`；范围包括工作空间状态机、固定/池化候选选择、租约获取/续用/主动释放/管理员强制释放、断线宽限、脱敏审计、持久化幂等和 AVAILABLE 实例孤立活跃会话保护。
-- P2-001 本地门禁已通过：定向测试 19 passed；全量后端测试 65 passed、7 skipped；Ruff 和格式检查通过。该结果不等同于公司 Ubuntu 或 MySQL 8.4 现场通过。
-- P2-001 保留 FOLLOW_UP：公司 Ubuntu MySQL 8.4 双连接竞争测试尚未执行；Proxmox 和 Guacamole 真实适配器属于后续 P2-002/P2-003，不在本任务中静默混入。
+- P2-001 本地门禁已通过：定向测试 19 passed；全量后端测试 65 passed、7 skipped；Ruff 和格式检查通过。2026-08-01用户回传 DEV-002 修复包 v0.3.0-r2 在公司 Ubuntu 上 `validate` 与 `status` 均为 PASS，覆盖 MySQL 8.4 迁移回归、运行时并发/约束和状态检查；P2-001 关闭为 DONE。
+- P2-001 已完成公司 Ubuntu MySQL 8.4 运行时门禁；Proxmox 和 Guacamole 真实适配器属于后续 P2-002/P2-003，不在本任务中静默混入。
 - P2-002 保留 FOLLOW_UP：仅最近 RUNNING 快照允许新分配；公司 Proxmox 只读 Token、TLS/网络和真实单 VM 刷新尚未验证。
 - P2-003 本地实现已合入主线 `3ba3ab6`（候选修复 `9deb986`）；定向16 passed、Guacamole+迁移19 passed、全量95 passed/7 skipped，Ruff/format/mypy通过。任务保留 FOLLOW_UP，真实 Guacamole/Ubuntu/MySQL 8.4 受控证据仍待取得。
 
 ## 本周建议结果
 
-- 完成 P2-001 本地实现、审查与自动化验证，并保留公司 MySQL 8.4 现场门禁。
+- 完成 P2-001 本地实现、审查、自动化验证及公司 MySQL 8.4 现场门禁。
 - 在公司受控环境完成 P2-003 真实 Guacamole 联调，并同步推进 P2-001/P2-002 的现场门禁；随后再启动 P2-004 管理员看板与审计查询任务。
 - 持续维护 D-024 FOLLOW-UP、P2-001 MySQL 门禁和正式上架网络复验清单。

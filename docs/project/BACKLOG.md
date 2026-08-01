@@ -54,7 +54,7 @@ Phase 0已按D-024退出：
 
 | ID | 优先级 | 任务 | 负责人 | 状态 | 依赖/说明 |
 |---|---|---|---|---|---|
-| P2-001 | P0 | 工作空间调度与租约闭环 | Phase 2开发任务 | FOLLOW_UP | 已合入主线 `c76b985`；本地定向19 passed、全量65 passed/7 skipped；公司 Ubuntu MySQL 8.4 双连接竞争待执行后关闭，Proxmox/Guacamole真实适配器另列任务 |
+| P2-001 | P0 | 工作空间调度与租约闭环 | Phase 2开发任务 | DONE | 已合入主线 `c76b985`；修复迁移回退顺序后，DEV-002 v0.3.0-r2 公司 Ubuntu `validate`、`status` 均 PASS；Proxmox/Guacamole真实适配器另列任务 |
 | P2-002 | P1 | Proxmox VM状态适配器 | Phase 2集成开发任务 | FOLLOW_UP | 已合入主线 `6efb353`；本地全量79 passed/7 skipped，已实现只读状态、外部快照、管理员刷新和 fail-closed 分配门禁；公司只读 Token、网络/证书及 MySQL 8.4 现场验证待执行 |
 | P2-003 | P1 | Guacamole连接映射与会话适配器 | Phase 2集成开发任务 | FOLLOW_UP | 本地实现已合入主线 `3ba3ab6`（候选修复 `9deb986`）；定向16 passed、Guacamole+迁移19 passed、全量95 passed/7 skipped，Ruff/format/mypy通过；公司 Ubuntu/Guacamole/MySQL 8.4 受控联调和真实网关证据待执行，不得提前标记 DONE |
 | P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | TODO | 依赖P2-001状态和P2-002/P2-003状态来源 |
