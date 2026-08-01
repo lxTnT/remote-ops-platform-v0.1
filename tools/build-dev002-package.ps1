@@ -3,7 +3,8 @@ param(
     [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+$')]
     [string]$Version = '0.2.0-r2',
     [string]$ImagePackage = '',
-    [string]$OutputDirectory = '.\artifacts'
+    [string]$OutputDirectory = '.\artifacts',
+    [string]$AlembicHead = '20260801_0009'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -145,7 +146,7 @@ try {
         "# DEV-002 MySQL 8.4 runtime delivery v$Version",
         '',
         "Source Git commit: $sourceCommit",
-        'Alembic revision: 20260731_0002 (down revision: 20260730_0001)',
+        "Current Alembic head: $AlembicHead (includes DEV-002 and current Phase 2 migrations)",
         'Default Compose project: remote-ops-dev002',
         'Default MySQL volume: dev002-mysql84-data',
         'Default MySQL database: remote_ops_dev002',
