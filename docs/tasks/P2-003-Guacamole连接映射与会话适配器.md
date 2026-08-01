@@ -130,3 +130,12 @@
 - Guacamole 多版本 API/认证差异必须通过 provider 隔离，不能把版本细节泄露到业务层。
 - P2-001 的 MySQL 8.4 双连接竞争和 P2-002 的 Proxmox 只读现场验证仍是独立门禁；本任务不得用本地 Fake 结果替代。
 - 真实医院网络、VPN、堡垒机和长期会话稳定性仍属于受控环境/正式上架后的后续验证。
+
+## 当前实现与验证记录
+
+- 本地实现已增加 `app/guacamole/provider.py` 的窄协议、`FakeGuacamoleProvider` 和默认 fail-closed provider；业务层没有任意 URL/method passthrough、Guacamole 管理控制台或长期凭据字段。
+- 已增加 `POST /api/v1/leases/{id}/launch`：仅租约持有者可启动，使用 `WorkspaceInstance.guacamole_connection_id`，启动返回平台内部 `remote-session:<UUID>` 引用，不回显 Guacamole session ID、Token、密码或原始响应。
+- 已增加受控内部事件边界 `POST /api/v1/guacamole/events/connect`、`POST /api/v1/guacamole/events/disconnect`，使用 `X-Guacamole-Event-Key` 校验；连接/断开、重复事件、越权、冲突、外部不可用和 Proxmox 外部状态不安全均有稳定错误码及脱敏审计。
+- 已复用 P2-001 的 `mark_in_use`、`mark_disconnected`、`complete_release`：活动 `RemoteSession` 阻止普通释放，断开后进入宽限状态；`RELEASING` 租约在最后一个活动会话断开后完成释放。
+- 本地定向测试：`tests/test_guacamole_adapter.py` 6 passed；Ruff 检查/格式和定向 mypy 通过。主线全量测试与既有类型基线需在合并后复验。
+- 当前默认 provider 仍 fail-closed；未在个人电脑连接公司 Ubuntu、Guacamole、Proxmox 或医院网络。真实 Guacamole provider/gateway 配置、连接/断开受控联调、MySQL 8.4 运行时证据待公司环境执行，任务保持 `FOLLOW_UP`。

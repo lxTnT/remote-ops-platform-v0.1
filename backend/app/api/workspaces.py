@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 from datetime import datetime
 from typing import Annotated, Any
 from uuid import UUID
@@ -26,6 +27,14 @@ from app.db.models import (
     WorkspaceLeaseStatus,
     WorkspacePool,
 )
+from app.guacamole import GuacamoleProvider, UnavailableGuacamoleProvider
+from app.guacamole.service import (
+    GuacamoleDisconnectResult,
+    GuacamoleLaunchResult,
+    launch_lease,
+    record_connect_event,
+    record_disconnect_event,
+)
 from app.proxmox.provider import ProxmoxProvider
 from app.proxmox.service import refresh_workspace_instance
 from app.workspaces.service import acquire_lease, release_lease, renew_lease
@@ -46,6 +55,15 @@ def get_proxmox_provider() -> ProxmoxProvider:
 
 
 ProxmoxProviderDependency = Annotated[ProxmoxProvider, Depends(get_proxmox_provider)]
+
+
+def get_guacamole_provider() -> GuacamoleProvider:
+    """Return the fail-closed provider until a controlled gateway is configured."""
+
+    return UnavailableGuacamoleProvider()
+
+
+GuacamoleProviderDependency = Annotated[GuacamoleProvider, Depends(get_guacamole_provider)]
 ADMIN_MANAGEABLE_INSTANCE_STATUSES = {
     WorkspaceInstanceStatus.PROVISIONING,
     WorkspaceInstanceStatus.AVAILABLE,
@@ -200,6 +218,31 @@ class WorkspaceLeaseResponse(BaseModel):
     version: int
 
 
+class GuacamoleLaunchResponse(BaseModel):
+    lease_id: UUID
+    workspace_instance_id: UUID
+    remote_session_id: UUID
+    launch_reference: str
+    status: WorkspaceLeaseStatus
+    expires_at: datetime
+
+
+class GuacamoleConnectEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    lease_id: UUID
+    connection_id: str = Field(min_length=1, max_length=255)
+    guacamole_session_id: str = Field(min_length=1, max_length=255)
+
+
+class GuacamoleDisconnectEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    lease_id: UUID
+    guacamole_session_id: str = Field(min_length=1, max_length=255)
+    disconnect_reason: str | None = Field(default=None, max_length=64)
+
+
 def _source_ip(request: Request) -> str | None:
     return request.client.host if request.client is not None else None
 
@@ -226,6 +269,30 @@ def _instance_response(instance: WorkspaceInstance) -> WorkspaceInstanceResponse
 
 def _lease_response(lease: WorkspaceLease) -> WorkspaceLeaseResponse:
     return WorkspaceLeaseResponse.model_validate(lease)
+
+
+def _launch_response(result: GuacamoleLaunchResult) -> GuacamoleLaunchResponse:
+    return GuacamoleLaunchResponse(
+        lease_id=result.lease.id,
+        workspace_instance_id=result.lease.workspace_instance_id,
+        remote_session_id=result.remote_session.id,
+        launch_reference=result.launch_reference,
+        status=result.lease.status,
+        expires_at=result.lease.expected_end_at,
+    )
+
+
+def require_guacamole_event(request: Request) -> None:
+    """Require the controlled internal event key; reject anonymous webhooks."""
+
+    from app.core.config import get_settings
+
+    configured = get_settings().guacamole_event_key
+    supplied = request.headers.get("X-Guacamole-Event-Key")
+    if configured is None or supplied is None:
+        raise AppError("REMOTE_EVENT_UNAUTHORIZED", "Remote event is not authorized", 401)
+    if not secrets.compare_digest(supplied, configured.get_secret_value()):
+        raise AppError("REMOTE_EVENT_UNAUTHORIZED", "Remote event is not authorized", 401)
 
 
 def _audit_instance(
@@ -489,6 +556,73 @@ def release(
 ) -> WorkspaceLeaseResponse:
     return _lease_response(
         release_lease(session, lease_id=lease_id, user_id=user.id, source_ip=_source_ip(request))
+    )
+
+
+@router.post("/leases/{lease_id}/launch", response_model=GuacamoleLaunchResponse)
+def launch(
+    lease_id: Annotated[UUID, Path()],
+    request: Request,
+    session: DBSession,
+    user: CurrentUser,
+    provider: GuacamoleProviderDependency,
+) -> GuacamoleLaunchResponse:
+    return _launch_response(
+        launch_lease(
+            session,
+            lease_id=lease_id,
+            user_id=user.id,
+            provider=provider,
+            source_ip=_source_ip(request),
+        )
+    )
+
+
+@router.post(
+    "/guacamole/events/connect",
+    response_model=GuacamoleLaunchResponse,
+    dependencies=[Depends(require_guacamole_event)],
+)
+def guacamole_connect_event(
+    payload: GuacamoleConnectEvent,
+    request: Request,
+    session: DBSession,
+) -> GuacamoleLaunchResponse:
+    return _launch_response(
+        record_connect_event(
+            session,
+            lease_id=payload.lease_id,
+            connection_id=payload.connection_id,
+            guacamole_session_id=payload.guacamole_session_id,
+            source_ip=_source_ip(request),
+        )
+    )
+
+
+@router.post(
+    "/guacamole/events/disconnect",
+    response_model=GuacamoleLaunchResponse,
+    dependencies=[Depends(require_guacamole_event)],
+)
+def guacamole_disconnect_event(
+    payload: GuacamoleDisconnectEvent,
+    request: Request,
+    session: DBSession,
+) -> GuacamoleLaunchResponse:
+    result: GuacamoleDisconnectResult = record_disconnect_event(
+        session,
+        lease_id=payload.lease_id,
+        guacamole_session_id=payload.guacamole_session_id,
+        disconnect_reason=payload.disconnect_reason,
+        source_ip=_source_ip(request),
+    )
+    return GuacamoleLaunchResponse(
+        lease_id=result.lease.id,
+        workspace_instance_id=result.lease.workspace_instance_id,
+        remote_session_id=result.remote_session.id,
+        launch_reference=f"remote-session:{result.remote_session.id}",
+        status=result.lease.status,
+        expires_at=result.lease.expected_end_at,
     )
 
 
