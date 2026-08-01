@@ -4,19 +4,19 @@
 
 ## 交付边界
 
-包内包含 DEV-002 后端源码、Alembic revision `20260731_0002`、MySQL 8.4 与后端验证镜像离线物料、Ubuntu 入口、运行时约束测试、备份恢复步骤、Manifest、SHA-256 和源码 revision 绑定。包内不含真实 `.env`、密码、Token、医院信息、公司 IP 或运行证据。
+包内包含 DEV-002 后端源码、当前 Alembic head、MySQL 8.4 与后端验证镜像离线物料、Ubuntu 入口、运行时约束测试、备份恢复步骤、Manifest、SHA-256 和源码 revision 绑定。包内不含真实 `.env`、密码、Token、医院信息、公司 IP 或运行证据。
 
-默认安全边界：Compose 项目为 `remote-ops-dev002`，逻辑卷为 `dev002-mysql84-data`，数据库为 `remote_ops_dev002`；项目名和数据库名可在 `.env` 显式设置，但入口会拒绝明显复用 P1 的 `remote-ops-dev`、`mysql84-data` 或 `remote_ops`。本包不连接 P1 或 Guacamole 数据库。
+默认安全边界：Compose 项目为 `remote-ops-dev002`，逻辑卷为 `dev002-mysql84-data`，数据库为 `remote_ops_dev002`；项目名和数据库名可在 `.env` 显式设置，但入口会拒绝明显复用 P1 的 `remote-ops-dev`、`mysql84-data` 或 `remote_ops`。如果旧的 DEV-002 项目仍在运行，必须为本包设置新的 `COMPOSE_PROJECT_NAME`（例如 `remote-ops-dev002-v0.3.0-r1`）后再执行，避免复用旧容器和卷。本包不连接 P1 或 Guacamole 数据库。
 
 本地 Docker MySQL 8.4、pytest、Ruff、mypy、SQLite 迁移往返和 MySQL 方言离线编译通过；真实公司 Ubuntu MySQL 8.4 运行时仍以公司脱敏结果为准，当前不得标记为已通过。
 
 ## 解包与校验
 
 ```bash
-sha256sum -c DEV-002-MySQL84-runtime-v0.2.0-r2.zip.sha256
-mkdir -p /opt/remote-ops-platform/dev002
-unzip -q DEV-002-MySQL84-runtime-v0.2.0-r2.zip -d /opt/remote-ops-platform/dev002
-cd /opt/remote-ops-platform/dev002
+sha256sum -c DEV-002-MySQL84-runtime-v<PACKAGE_VERSION>.zip.sha256
+mkdir -p /opt/remote-ops-platform/dev002-v<PACKAGE_VERSION>
+unzip -q DEV-002-MySQL84-runtime-v<PACKAGE_VERSION>.zip -d /opt/remote-ops-platform/dev002-v<PACKAGE_VERSION>
+cd /opt/remote-ops-platform/dev002-v<PACKAGE_VERSION>
 sha256sum -c MANIFEST-SHA256.txt
 ```
 
@@ -33,12 +33,12 @@ chmod 600 .env
 至少填写以下变量，并将示例值替换为公司环境真实值；`.env` 只留在公司工作机/Ubuntu：
 
 ```dotenv
-COMPOSE_PROJECT_NAME=remote-ops-dev002
+COMPOSE_PROJECT_NAME=remote-ops-dev002-v<PACKAGE_VERSION>
 MYSQL_DATABASE=remote_ops_dev002
 MYSQL_USER=remote_ops_dev002
 MYSQL_PASSWORD=<业务库密码>
 MYSQL_ROOT_PASSWORD=<根密码>
-BACKEND_VALIDATOR_IMAGE=remote-ops/backend-validator:0.2.0-r2
+BACKEND_VALIDATOR_IMAGE=remote-ops/backend-validator:<PACKAGE_VERSION>
 ```
 
 ## 运行时验收

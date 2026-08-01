@@ -115,6 +115,10 @@ try {
     Copy-TrackedFileByNameTo 'ADR-0026-MySQLUUID*.md' 'docs/adr/ADR-0026-MySQLUUID.md'
     Copy-TrackedFile 'docs/delivery/DELIVERY-TO-COMPANY.md'
     Copy-TrackedFileByNameTo 'DEV-002-*.md' 'docs/tasks/DEV-002.md'
+    $runbookPath = Join-Path $stageRoot 'deploy/dev002/DEV-002-MYSQL84-RUNBOOK.md'
+    $runbook = Get-Content -Raw -LiteralPath $runbookPath -Encoding UTF8
+    $runbook = $runbook.Replace('<PACKAGE_VERSION>', $Version)
+    [System.IO.File]::WriteAllText($runbookPath, $runbook, $utf8NoBom)
     Copy-Item -LiteralPath (Join-Path $stageRoot 'deploy/dev002/.env.example') -Destination (Join-Path $stageRoot '.env.example') -Force
 
     $imageHashFile = Join-Path (Split-Path -Parent $imageZip) 'IMAGE-BUNDLE-SHA256SUMS.txt'
@@ -164,6 +168,7 @@ try {
         'Default MySQL volume: dev002-mysql84-data',
         'Default MySQL database: remote_ops_dev002',
         'P1/Guacamole reuse guard: enabled',
+        'If an older remote-ops-dev002 project is still running, set a unique COMPOSE_PROJECT_NAME in .env before deploy.',
         'Runtime probes: InnoDB/utf8mb4 metadata, foreign keys, indexes, CURRENT_TIMESTAMP(6), UTC session/insert, and two-connection lease-slot contention',
         'Local Docker MySQL 8.4 and offline validation: PASS (offline machine only)',
         'Company Ubuntu MySQL 8.4 runtime validation: PENDING',
