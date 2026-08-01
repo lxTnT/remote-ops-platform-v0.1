@@ -152,6 +152,13 @@ class WorkspaceLeaseStatus(str, Enum):
     FORCE_RELEASED = "FORCE_RELEASED"
 
 
+class GuacamoleLaunchIntentStatus(str, Enum):
+    PENDING = "PENDING"
+    CONNECTED = "CONNECTED"
+    FAILED = "FAILED"
+    EXPIRED = "EXPIRED"
+
+
 class SyncRunStatus(str, Enum):
     RUNNING = "RUNNING"
     SUCCEEDED = "SUCCEEDED"
@@ -499,6 +506,9 @@ class WorkspaceLease(TimestampMixin, Base):
         back_populates="lease", uselist=False
     )
     remote_sessions: Mapped[list[RemoteSession]] = relationship(back_populates="lease")
+    guacamole_launch_intents: Mapped[list[GuacamoleLaunchIntent]] = relationship(
+        back_populates="lease"
+    )
     renewal_records: Mapped[list[WorkspaceLeaseRenewal]] = relationship(back_populates="lease")
 
 
@@ -597,6 +607,50 @@ class WorkspaceLeaseAcquisition(Base):
     created_at: Mapped[datetime] = mapped_column(
         DATETIME(fsp=6), nullable=False, default=utcnow, server_default=CurrentTimestamp6()
     )
+
+
+class GuacamoleLaunchIntent(TimestampMixin, Base):
+    """Persistent idempotency/compensation record for a pending launch."""
+
+    __tablename__ = "guacamole_launch_intents"
+    __table_args__ = table_args(
+        UniqueConstraint(
+            "lease_id", "idempotency_key_hash", name="uq_guacamole_launch_intents_key"
+        ),
+        UniqueConstraint("launch_reference", name="uq_guacamole_launch_intents_reference"),
+        Index("ix_guacamole_launch_intents_lease_status", "lease_id", "status"),
+        Index("ix_guacamole_launch_intents_expires_at", "expires_at"),
+    )
+
+    id = uuid_column()
+    lease_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey(
+            "workspace_leases.id",
+            name="fk_guacamole_launch_intents_lease",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    idempotency_key_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    request_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    connection_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    launch_reference: Mapped[str] = mapped_column(String(255), nullable=False)
+    status: Mapped[GuacamoleLaunchIntentStatus] = mapped_column(
+        SAEnum(
+            GuacamoleLaunchIntentStatus,
+            name="guacamole_launch_intent_status",
+            native_enum=True,
+            create_constraint=True,
+        ),
+        nullable=False,
+        default=GuacamoleLaunchIntentStatus.PENDING,
+    )
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    expires_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
+    last_error_code: Mapped[str | None] = mapped_column(String(64))
+
+    lease: Mapped[WorkspaceLease] = relationship(back_populates="guacamole_launch_intents")
 
 
 class RemoteSession(Base):
@@ -698,6 +752,8 @@ __all__ = [
     "AuditLog",
     "AuthSession",
     "EnvironmentType",
+    "GuacamoleLaunchIntent",
+    "GuacamoleLaunchIntentStatus",
     "ProxmoxStatus",
     "Hospital",
     "RemoteEnvironment",

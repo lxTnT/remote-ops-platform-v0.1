@@ -36,6 +36,7 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
             "workspace_lease_slots",
             "workspace_lease_renewals",
             "workspace_lease_acquisitions",
+            "guacamole_launch_intents",
             "remote_sessions",
             "audit_logs",
             "oauth_states",
@@ -56,7 +57,7 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "20260801_0008"
+                == "20260801_0009"
             )
     finally:
         engine.dispose()
@@ -71,7 +72,10 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
     command.upgrade(config, "head")
     engine = create_engine(database_url)
     try:
-        assert "workspace_lease_slots" in inspect(engine).get_table_names()
+        assert {
+            "workspace_lease_slots",
+            "guacamole_launch_intents",
+        } <= set(inspect(engine).get_table_names())
     finally:
         engine.dispose()
         get_settings.cache_clear()
