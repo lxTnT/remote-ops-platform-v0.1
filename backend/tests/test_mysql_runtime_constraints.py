@@ -29,6 +29,7 @@ from app.db.models import (
     WorkspaceInstance,
     WorkspaceInstanceStatus,
     WorkspaceLease,
+    WorkspaceLeaseAcquisition,
     WorkspaceLeaseSlot,
     WorkspaceLeaseStatus,
     WorkspacePolicy,
@@ -53,6 +54,7 @@ CORE_TABLES = (
     "workspace_leases",
     "workspace_lease_slots",
     "workspace_lease_renewals",
+    "workspace_lease_acquisitions",
     "remote_sessions",
     "audit_logs",
 )
@@ -65,6 +67,7 @@ TIMESTAMP_COLUMNS = {
     "workspace_leases": {"created_at", "updated_at"},
     "workspace_lease_slots": {"created_at"},
     "workspace_lease_renewals": {"created_at"},
+    "workspace_lease_acquisitions": {"created_at"},
     "remote_sessions": {"created_at"},
     "audit_logs": {"occurred_at"},
 }
@@ -519,7 +522,7 @@ def test_mysql_acquire_service_two_connections_has_one_winner(mysql_engine: Engi
     seed_session.close()
     barrier = threading.Barrier(2)
 
-    def attempt() -> str:
+    def attempt(idempotency_key: str) -> str:
         with Session(mysql_engine) as session:
             try:
                 barrier.wait(timeout=15)
@@ -529,6 +532,7 @@ def test_mysql_acquire_service_two_connections_has_one_winner(mysql_engine: Engi
                     user_id=user_id,
                     duration_minutes=60,
                     reason="synthetic MySQL race",
+                    idempotency_key=idempotency_key,
                 )
                 return str(lease.id)
             except Exception as exc:
@@ -539,7 +543,7 @@ def test_mysql_acquire_service_two_connections_has_one_winner(mysql_engine: Engi
 
     try:
         with ThreadPoolExecutor(max_workers=2) as executor:
-            outcomes = list(executor.map(lambda _value: attempt(), (1, 2)))
+            outcomes = list(executor.map(attempt, ("mysql-race-1", "mysql-race-2")))
         assert sum(item == "WORKSPACE_BUSY" for item in outcomes) == 1
         assert next(item for item in outcomes if item != "WORKSPACE_BUSY")
         with Session(mysql_engine) as verify_session:
@@ -571,6 +575,11 @@ def test_mysql_acquire_service_two_connections_has_one_winner(mysql_engine: Engi
             cleanup.execute(
                 delete(WorkspaceLeaseSlot).where(
                     WorkspaceLeaseSlot.workspace_instance_id == instance_id
+                )
+            )
+            cleanup.execute(
+                delete(WorkspaceLeaseAcquisition).where(
+                    WorkspaceLeaseAcquisition.user_id == user_id
                 )
             )
             cleanup.execute(delete(WorkspaceLease).where(WorkspaceLease.id.in_(lease_ids)))

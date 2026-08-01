@@ -104,8 +104,17 @@ class LeaseAcquireRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     duration_minutes: int = Field(default=240, ge=1, le=2880)
+    idempotency_key: str = Field(min_length=1, max_length=128)
     reason: str = Field(min_length=1, max_length=500)
     ticket_no: str | None = Field(default=None, max_length=128)
+
+    @field_validator("idempotency_key")
+    @classmethod
+    def normalize_idempotency_key(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("idempotency_key must not be blank")
+        return value
 
     @field_validator("reason")
     @classmethod
@@ -379,6 +388,7 @@ def create_lease(
         user_id=user.id,
         duration_minutes=payload.duration_minutes,
         reason=payload.reason,
+        idempotency_key=payload.idempotency_key,
         ticket_no=payload.ticket_no,
         source_ip=_source_ip(request),
     )

@@ -534,6 +534,40 @@ class WorkspaceLeaseRenewal(Base):
     lease: Mapped[WorkspaceLease] = relationship(back_populates="renewal_records")
 
 
+class WorkspaceLeaseAcquisition(Base):
+    """Persisted first outcomes for idempotent lease-acquisition requests."""
+
+    __tablename__ = "workspace_lease_acquisitions"
+    __table_args__ = table_args(
+        UniqueConstraint(
+            "user_id", "idempotency_key_hash", name="uq_workspace_lease_acquisitions_key"
+        ),
+        Index("ix_workspace_lease_acquisitions_user_id", "user_id"),
+        Index("ix_workspace_lease_acquisitions_lease_id", "lease_id"),
+        Index("ix_workspace_lease_acquisitions_created_at", "created_at"),
+    )
+
+    id = uuid_column()
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey("users.id", name="fk_workspace_lease_acquisitions_user", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    idempotency_key_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    request_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    lease_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDBinary(),
+        ForeignKey(
+            "workspace_leases.id", name="fk_workspace_lease_acquisitions_lease", ondelete="RESTRICT"
+        ),
+    )
+    result_error_code: Mapped[str | None] = mapped_column(String(64))
+    result_status_code: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(
+        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=CurrentTimestamp6()
+    )
+
+
 class RemoteSession(Base):
     __tablename__ = "remote_sessions"
     __table_args__ = table_args(
@@ -646,6 +680,7 @@ __all__ = [
     "OAuthState",
     "WorkspaceInstance",
     "WorkspaceInstanceStatus",
+    "WorkspaceLeaseAcquisition",
     "WorkspaceLease",
     "WorkspaceLeaseRenewal",
     "WorkspaceLeaseSlot",

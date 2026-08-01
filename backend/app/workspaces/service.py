@@ -7,6 +7,7 @@ intentionally absent; later adapters may call the state-transition helpers.
 from __future__ import annotations
 
 import hashlib
+import json
 from datetime import datetime, timedelta, timezone
 from typing import Any, NoReturn
 from uuid import UUID
@@ -28,6 +29,7 @@ from app.db.models import (
     WorkspaceInstance,
     WorkspaceInstanceStatus,
     WorkspaceLease,
+    WorkspaceLeaseAcquisition,
     WorkspaceLeaseRenewal,
     WorkspaceLeaseSlot,
     WorkspaceLeaseStatus,
@@ -50,6 +52,16 @@ RENEWABLE_LEASE_STATUSES = {
     WorkspaceLeaseStatus.LEASED,
     WorkspaceLeaseStatus.IN_USE,
     WorkspaceLeaseStatus.DISCONNECTED,
+}
+ACQUISITION_ERROR_MESSAGES = {
+    "REMOTE_ENVIRONMENT_NOT_FOUND": "Remote environment is not available",
+    "WORKSPACE_POOL_INVALID": "Workspace pool is unavailable",
+    "WORKSPACE_COMPATIBILITY_UNAVAILABLE": "Workspace pool compatibility is not configured",
+    "WORKSPACE_INCOMPATIBLE": "No compatible workspace instance is configured",
+    "WORKSPACE_BUSY": "No workspace instance is currently available",
+    "VM_OFFLINE": "No workspace instance is currently available",
+    "WORKSPACE_SESSION_INCONSISTENT": "Workspace session state requires administrator review",
+    "LEASE_STORAGE_ERROR": "Lease storage is temporarily unavailable",
 }
 
 
@@ -110,6 +122,50 @@ def _hash_idempotency_key(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def _acquisition_fingerprint(
+    *, environment_id: UUID, duration_minutes: int, reason: str, ticket_no: str | None
+) -> str:
+    payload = {
+        "duration_minutes": duration_minutes,
+        "environment_id": str(environment_id),
+        "reason": reason,
+        "ticket_no": ticket_no,
+    }
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return _hash_idempotency_key(canonical)
+
+
+def _acquisition_error(record: WorkspaceLeaseAcquisition) -> AppError:
+    code = record.result_error_code or "LEASE_ACQUISITION_IN_PROGRESS"
+    status_code = record.result_status_code or 409
+    message = ACQUISITION_ERROR_MESSAGES.get(code, "Lease acquisition did not complete")
+    return AppError(code, message, status_code)
+
+
+def _is_acquisition_idempotency_conflict(error: IntegrityError) -> bool:
+    message = f"{error.orig} {error.statement or ''}".lower()
+    return "workspace_lease_acquisitions" in message and (
+        "duplicate" in message or "unique" in message or "primary" in message
+    )
+
+
+def _active_sessions_on_instances(
+    session: Session, instances: list[WorkspaceInstance]
+) -> list[tuple[RemoteSession, WorkspaceLease]]:
+    instance_ids = [instance.id for instance in instances]
+    if not instance_ids:
+        return []
+    rows = session.execute(
+        select(RemoteSession, WorkspaceLease)
+        .join(WorkspaceLease, WorkspaceLease.id == RemoteSession.lease_id)
+        .where(
+            WorkspaceLease.workspace_instance_id.in_(instance_ids),
+            RemoteSession.disconnected_at.is_(None),
+        )
+    )
+    return [(row[0], row[1]) for row in rows]
+
+
 def _reason_summary(reason: str | None) -> dict[str, Any]:
     normalized = (reason or "").strip()
     return {
@@ -136,6 +192,26 @@ def _is_lease_slot_conflict(error: IntegrityError) -> bool:
     return "workspace_lease_slots" in message and (
         "duplicate" in message or "unique" in message or "primary" in message
     )
+
+
+def _replay_acquisition(
+    session: Session,
+    record: WorkspaceLeaseAcquisition,
+    request_fingerprint: str,
+) -> WorkspaceLease:
+    if record.request_fingerprint != request_fingerprint:
+        raise AppError(
+            "LEASE_ACQUISITION_IDEMPOTENCY_KEY_REUSED",
+            "Acquisition idempotency key was used with different parameters",
+            status_code=409,
+        )
+    if record.lease_id is not None:
+        lease = session.get(WorkspaceLease, record.lease_id)
+        if lease is None:
+            raise AppError("LEASE_STORAGE_ERROR", "Lease storage is temporarily unavailable", 503)
+        session.commit()
+        return lease
+    raise _acquisition_error(record)
 
 
 def _normalize_end(value: datetime) -> datetime:
@@ -233,6 +309,7 @@ def acquire_lease(
     user_id: UUID,
     duration_minutes: int | None = None,
     reason: str | None,
+    idempotency_key: str,
     ticket_no: str | None = None,
     source_ip: str | None = None,
 ) -> WorkspaceLease:
@@ -243,14 +320,94 @@ def acquire_lease(
     minutes = (
         settings.workspace_lease_ttl_seconds // 60 if duration_minutes is None else duration_minutes
     )
+    acquisition_record: WorkspaceLeaseAcquisition | None = None
+    acquisition_record_new = False
+    acquisition_outcome_committed = False
+    pending_inconsistency_audits: list[tuple[UUID, dict[str, Any]]] = []
     try:
         reason = (reason or "").strip()
         if not reason:
             raise AppError("LEASE_REASON_REQUIRED", "Lease reason is required", status_code=422)
+        idempotency_key = idempotency_key.strip()
+        if not idempotency_key:
+            raise AppError(
+                "LEASE_IDEMPOTENCY_KEY_REQUIRED",
+                "Acquisition idempotency key is required",
+                status_code=422,
+            )
         if minutes < 1 or minutes * 60 > settings.workspace_renewal_max_seconds:
             raise AppError("LEASE_DURATION_INVALID", "Lease duration is invalid", status_code=422)
+        key_hash = _hash_idempotency_key(idempotency_key)
+        request_fingerprint = _acquisition_fingerprint(
+            environment_id=environment_id,
+            duration_minutes=minutes,
+            reason=reason,
+            ticket_no=ticket_no,
+        )
+        acquisition_record = session.scalar(
+            select(WorkspaceLeaseAcquisition)
+            .where(
+                WorkspaceLeaseAcquisition.user_id == user_id,
+                WorkspaceLeaseAcquisition.idempotency_key_hash == key_hash,
+            )
+            .with_for_update()
+        )
+        if acquisition_record is not None:
+            return _replay_acquisition(session, acquisition_record, request_fingerprint)
+        acquisition_record = WorkspaceLeaseAcquisition(
+            user_id=user_id,
+            idempotency_key_hash=key_hash,
+            request_fingerprint=request_fingerprint,
+        )
+        session.add(acquisition_record)
+        try:
+            session.flush()
+        except IntegrityError as exc:
+            if not _is_acquisition_idempotency_conflict(exc):
+                raise
+            session.rollback()
+            existing = session.scalar(
+                select(WorkspaceLeaseAcquisition)
+                .where(
+                    WorkspaceLeaseAcquisition.user_id == user_id,
+                    WorkspaceLeaseAcquisition.idempotency_key_hash == key_hash,
+                )
+                .with_for_update()
+            )
+            if existing is None:
+                raise AppError(
+                    "LEASE_STORAGE_ERROR", "Lease storage is temporarily unavailable", 503
+                ) from exc
+            return _replay_acquisition(session, existing, request_fingerprint)
+        acquisition_record_new = True
         environment = _environment_for_acquisition(session, environment_id)
         candidates = _candidate_instances(session, environment)
+        instances_by_id = {candidate.id: candidate for candidate in candidates}
+        orphan_sessions = _active_sessions_on_instances(session, candidates)
+        if orphan_sessions:
+            inconsistent: dict[UUID, dict[str, Any]] = {}
+            for remote_session, lease in orphan_sessions:
+                summary = inconsistent.setdefault(
+                    lease.workspace_instance_id,
+                    {
+                        "reason": "active_remote_session_on_available_instance",
+                        "lease_ids": [],
+                        "lease_statuses": [],
+                        "remote_session_ids": [],
+                    },
+                )
+                summary["lease_ids"].append(str(lease.id))
+                summary["lease_statuses"].append(lease.status.value)
+                summary["remote_session_ids"].append(str(remote_session.id))
+            for instance_id, summary in inconsistent.items():
+                instance = instances_by_id[instance_id]
+                instance.status = WorkspaceInstanceStatus.ERROR
+                pending_inconsistency_audits.append((instance_id, summary))
+            raise AppError(
+                "WORKSPACE_SESSION_INCONSISTENT",
+                "Workspace session state requires administrator review",
+                status_code=409,
+            )
         selected = None
         for candidate in candidates:
             if (
@@ -293,11 +450,44 @@ def acquire_lease(
             expected_end_at=now + timedelta(minutes=minutes),
             last_activity_at=now,
         )
-        session.add(lease)
-        session.flush()
-        selected.status = WorkspaceInstanceStatus.LEASED
-        session.add(WorkspaceLeaseSlot(workspace_instance_id=selected.id, lease_id=lease.id))
-        session.flush()
+        try:
+            with session.begin_nested():
+                session.add(lease)
+                session.flush()
+                selected.status = WorkspaceInstanceStatus.LEASED
+                session.add(
+                    WorkspaceLeaseSlot(workspace_instance_id=selected.id, lease_id=lease.id)
+                )
+                session.flush()
+        except IntegrityError as exc:
+            is_slot_conflict = _is_lease_slot_conflict(exc)
+            error_code = "WORKSPACE_BUSY" if is_slot_conflict else "LEASE_STORAGE_ERROR"
+            status_code = 409 if is_slot_conflict else 503
+            error = AppError(
+                error_code,
+                (
+                    "No workspace instance is currently available"
+                    if is_slot_conflict
+                    else "Lease storage is temporarily unavailable"
+                ),
+                status_code,
+            )
+            acquisition_record.result_error_code = error.code
+            acquisition_record.result_status_code = error.status_code
+            _audit(
+                session,
+                actor_user_id=user_id,
+                action="LEASE_ACQUIRE_FAILED",
+                object_type="REMOTE_ENVIRONMENT",
+                object_id=environment_id,
+                result="FAILURE",
+                source_ip=source_ip,
+                summary={"error_code": error.code, "slot_conflict": is_slot_conflict},
+            )
+            session.commit()
+            acquisition_outcome_committed = True
+            raise error from exc
+        acquisition_record.lease_id = lease.id
         _audit(
             session,
             actor_user_id=user_id,
@@ -313,6 +503,34 @@ def acquire_lease(
         session.commit()
         return lease
     except AppError as error:
+        if acquisition_outcome_committed:
+            raise
+        if acquisition_record_new and acquisition_record is not None:
+            for instance_id, summary in pending_inconsistency_audits:
+                _audit(
+                    session,
+                    actor_user_id=user_id,
+                    action="WORKSPACE_SESSION_INCONSISTENT",
+                    object_type="WORKSPACE_INSTANCE",
+                    object_id=instance_id,
+                    result="FAILURE",
+                    source_ip=source_ip,
+                    summary=summary,
+                )
+            acquisition_record.result_error_code = error.code
+            acquisition_record.result_status_code = error.status_code
+            _audit(
+                session,
+                actor_user_id=user_id,
+                action="LEASE_ACQUIRE_FAILED",
+                object_type="REMOTE_ENVIRONMENT",
+                object_id=environment_id,
+                result="FAILURE",
+                source_ip=source_ip,
+                summary={"error_code": error.code},
+            )
+            session.commit()
+            raise
         _fail_with_audit(
             session,
             actor_user_id=user_id,

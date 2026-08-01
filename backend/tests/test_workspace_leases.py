@@ -28,6 +28,7 @@ from app.db.models import (
     WorkspaceInstance,
     WorkspaceInstanceStatus,
     WorkspaceLease,
+    WorkspaceLeaseAcquisition,
     WorkspaceLeaseSlot,
     WorkspaceLeaseStatus,
     WorkspacePolicy,
@@ -134,12 +135,22 @@ def test_fixed_acquire_and_safe_instance_response(workspace_db) -> None:
     operator, admin, environment, instance, _ = _seed(workspace_db)
     with _client(workspace_db, user=operator, admin=admin) as client:
         missing_reason = client.post(
-            f"/api/v1/remote-environments/{environment.id}/leases", json={}
+            f"/api/v1/remote-environments/{environment.id}/leases",
+            json={"idempotency_key": "missing-reason"},
         )
         assert missing_reason.status_code == 422
+        missing_key = client.post(
+            f"/api/v1/remote-environments/{environment.id}/leases",
+            json={"reason": "synthetic missing key"},
+        )
+        assert missing_key.status_code == 422
         response = client.post(
             f"/api/v1/remote-environments/{environment.id}/leases",
-            json={"reason": "synthetic test", "duration_minutes": 60},
+            json={
+                "idempotency_key": "fixed-acquire-1",
+                "reason": "synthetic test",
+                "duration_minutes": 60,
+            },
         )
         assert response.status_code == 201
         lease = response.json()
@@ -160,6 +171,51 @@ def test_fixed_acquire_and_safe_instance_response(workspace_db) -> None:
         loaded = session.get(WorkspaceInstance, instance.id)
         assert loaded is not None
         assert loaded.status == WorkspaceInstanceStatus.LEASED
+
+
+def test_acquire_is_idempotent_and_replays_first_lease(workspace_db) -> None:
+    operator, admin, environment, instance, _ = _seed(workspace_db)
+    payload = {
+        "idempotency_key": "acquire-replay-1",
+        "reason": "synthetic acquisition retry",
+        "duration_minutes": 60,
+    }
+    with _client(workspace_db, user=operator, admin=admin) as client:
+        first = client.post(f"/api/v1/remote-environments/{environment.id}/leases", json=payload)
+        assert first.status_code == 201
+        second = client.post(f"/api/v1/remote-environments/{environment.id}/leases", json=payload)
+        assert second.status_code == 201
+        assert second.json()["id"] == first.json()["id"]
+        reused = client.post(
+            f"/api/v1/remote-environments/{environment.id}/leases",
+            json={**payload, "duration_minutes": 120},
+        )
+        assert reused.status_code == 409
+        assert reused.json()["error"]["code"] == "LEASE_ACQUISITION_IDEMPOTENCY_KEY_REUSED"
+        first_lease_id = uuid.UUID(first.json()["id"])
+    with workspace_db() as session:
+        assert (
+            session.scalar(
+                select(WorkspaceLeaseAcquisition).where(
+                    WorkspaceLeaseAcquisition.user_id == operator.id,
+                    WorkspaceLeaseAcquisition.lease_id == first_lease_id,
+                )
+            )
+            is not None
+        )
+        acquisition = session.scalar(
+            select(WorkspaceLeaseAcquisition).where(
+                WorkspaceLeaseAcquisition.user_id == operator.id
+            )
+        )
+        assert acquisition is not None
+        assert acquisition.lease_id == first_lease_id
+        leases = list(
+            session.scalars(
+                select(WorkspaceLease).where(WorkspaceLease.workspace_instance_id == instance.id)
+            )
+        )
+        assert len(leases) == 1
 
 
 def test_instance_maintenance_is_admin_only_and_write_only(workspace_db) -> None:
@@ -220,7 +276,10 @@ def test_shared_pool_rejects_incompatible_instances(workspace_db) -> None:
     with _client(workspace_db, user=operator, admin=admin) as client:
         response = client.post(
             f"/api/v1/remote-environments/{environment.id}/leases",
-            json={"reason": "synthetic compatibility check"},
+            json={
+                "idempotency_key": "incompatible-acquire-1",
+                "reason": "synthetic compatibility check",
+            },
         )
         assert response.status_code == 409
         assert response.json()["error"]["code"] == "WORKSPACE_INCOMPATIBLE"
@@ -229,6 +288,62 @@ def test_shared_pool_rejects_incompatible_instances(workspace_db) -> None:
         assert audit is not None
         assert audit.object_type == "REMOTE_ENVIRONMENT"
         assert audit.object_id == environment.id
+
+
+def test_acquire_rejects_orphan_active_session_and_marks_instance_error(workspace_db) -> None:
+    operator, admin, environment, instance, _ = _seed(workspace_db)
+    with workspace_db() as session:
+        started_at = utcnow() - timedelta(hours=2)
+        lease = WorkspaceLease(
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.RELEASED,
+            started_at=started_at,
+            expected_end_at=started_at + timedelta(hours=1),
+            released_at=started_at + timedelta(minutes=30),
+        )
+        session.add(lease)
+        session.flush()
+        session.add(
+            RemoteSession(lease_id=lease.id, guacamole_session_id="synthetic-orphan-session")
+        )
+        instance.status = WorkspaceInstanceStatus.AVAILABLE
+        session.commit()
+        orphan_lease_id = lease.id
+    with _client(workspace_db, user=operator, admin=admin) as client:
+        payload = {
+            "idempotency_key": "orphan-session-acquire-1",
+            "reason": "synthetic orphan session check",
+        }
+        first = client.post(f"/api/v1/remote-environments/{environment.id}/leases", json=payload)
+        assert first.status_code == 409
+        assert first.json()["error"]["code"] == "WORKSPACE_SESSION_INCONSISTENT"
+        repeated = client.post(f"/api/v1/remote-environments/{environment.id}/leases", json=payload)
+        assert repeated.status_code == 409
+        assert repeated.json()["error"]["code"] == "WORKSPACE_SESSION_INCONSISTENT"
+    with workspace_db() as session:
+        loaded_instance = session.get(WorkspaceInstance, instance.id)
+        assert loaded_instance is not None
+        assert loaded_instance.status == WorkspaceInstanceStatus.ERROR
+        assert session.scalar(select(WorkspaceLease).where(WorkspaceLease.id == orphan_lease_id))
+        audit = session.scalar(
+            select(AuditLog).where(
+                AuditLog.action == "WORKSPACE_SESSION_INCONSISTENT",
+                AuditLog.object_id == instance.id,
+            )
+        )
+        assert audit is not None
+        assert audit.object_type == "WORKSPACE_INSTANCE"
+        assert audit.result == "FAILURE"
+        assert "synthetic-orphan-session" not in str(audit.change_summary)
+        acquisition = session.scalar(
+            select(WorkspaceLeaseAcquisition).where(
+                WorkspaceLeaseAcquisition.user_id == operator.id
+            )
+        )
+        assert acquisition is not None
+        assert acquisition.result_error_code == "WORKSPACE_SESSION_INCONSISTENT"
 
 
 def test_acquire_integrity_error_classification_is_slot_specific() -> None:
@@ -247,7 +362,7 @@ def test_renew_returns_stable_lease_shape_and_offline_is_not_allocated(workspace
     with _client(workspace_db, user=operator, admin=admin) as client:
         acquired = client.post(
             f"/api/v1/remote-environments/{environment.id}/leases",
-            json={"reason": "synthetic renewal"},
+            json={"idempotency_key": "renew-acquire-1", "reason": "synthetic renewal"},
         )
         assert acquired.status_code == 201
         lease = acquired.json()
@@ -299,7 +414,7 @@ def test_renew_returns_stable_lease_shape_and_offline_is_not_allocated(workspace
         )
         unavailable = client.post(
             f"/api/v1/remote-environments/{environment.id}/leases",
-            json={"reason": "synthetic offline check"},
+            json={"idempotency_key": "offline-acquire-1", "reason": "synthetic offline check"},
         )
         assert unavailable.status_code == 409
         assert unavailable.json()["error"]["code"] == "VM_OFFLINE"
@@ -323,20 +438,26 @@ def test_shared_pool_uses_available_candidate_and_reports_busy(workspace_db) -> 
     with _client(workspace_db, user=operator, admin=admin) as client:
         first_response = client.post(
             f"/api/v1/remote-environments/{environment.id}/leases",
-            json={"reason": "synthetic pool check"},
+            json={"idempotency_key": "pool-acquire-1", "reason": "synthetic pool check"},
         )
         assert first_response.status_code == 201
         second_response = client.post(
             f"/api/v1/remote-environments/{environment.id}/leases",
-            json={"reason": "synthetic pool check"},
+            json={"idempotency_key": "pool-acquire-2", "reason": "synthetic pool check"},
         )
         assert second_response.status_code == 201
         busy = client.post(
             f"/api/v1/remote-environments/{environment.id}/leases",
-            json={"reason": "synthetic pool check"},
+            json={"idempotency_key": "pool-acquire-3", "reason": "synthetic pool check"},
         )
         assert busy.status_code == 409
         assert busy.json()["error"]["code"] == "WORKSPACE_BUSY"
+        busy_retry = client.post(
+            f"/api/v1/remote-environments/{environment.id}/leases",
+            json={"idempotency_key": "pool-acquire-3", "reason": "synthetic pool check"},
+        )
+        assert busy_retry.status_code == 409
+        assert busy_retry.json()["error"]["code"] == "WORKSPACE_BUSY"
 
 
 def test_release_is_idempotent_and_other_user_cannot_release(workspace_db) -> None:
@@ -348,7 +469,7 @@ def test_release_is_idempotent_and_other_user_cannot_release(workspace_db) -> No
     with _client(workspace_db, user=operator, admin=admin) as client:
         lease_response = client.post(
             f"/api/v1/remote-environments/{environment.id}/leases",
-            json={"reason": "synthetic release check"},
+            json={"idempotency_key": "release-acquire-1", "reason": "synthetic release check"},
         )
         lease_id = lease_response.json()["id"]
     with _client(workspace_db, user=other, admin=admin) as client:
@@ -370,7 +491,10 @@ def test_force_release_requires_reason_and_is_admin_only(workspace_db) -> None:
     with _client(workspace_db, user=operator, admin=admin) as client:
         lease_id = client.post(
             f"/api/v1/remote-environments/{environment.id}/leases",
-            json={"reason": "synthetic force release check"},
+            json={
+                "idempotency_key": "force-acquire-1",
+                "reason": "synthetic force release check",
+            },
         ).json()["id"]
     with _client(workspace_db, user=operator) as client:
         forbidden = client.post(f"/api/v1/leases/{lease_id}/force-release", json={"reason": "x"})
@@ -495,7 +619,10 @@ def test_release_with_active_session_waits_in_releasing(workspace_db) -> None:
     with _client(workspace_db, user=operator, admin=admin) as client:
         acquired = client.post(
             f"/api/v1/remote-environments/{environment.id}/leases",
-            json={"reason": "synthetic active session release"},
+            json={
+                "idempotency_key": "active-release-acquire-1",
+                "reason": "synthetic active session release",
+            },
         )
         lease_id = acquired.json()["id"]
     with workspace_db() as session:
@@ -520,7 +647,10 @@ def test_release_with_active_session_waits_in_releasing(workspace_db) -> None:
         assert releasing.json()["status"] == "RELEASING"
         blocked = client.post(
             f"/api/v1/remote-environments/{environment.id}/leases",
-            json={"reason": "synthetic competing request"},
+            json={
+                "idempotency_key": "active-release-competing-1",
+                "reason": "synthetic competing request",
+            },
         )
         assert blocked.status_code == 409
         assert blocked.json()["error"]["code"] == "WORKSPACE_BUSY"
@@ -534,7 +664,10 @@ def test_release_with_active_session_waits_in_releasing(workspace_db) -> None:
     with _client(workspace_db, user=operator, admin=admin) as client:
         acquired_again = client.post(
             f"/api/v1/remote-environments/{environment.id}/leases",
-            json={"reason": "synthetic after cleanup"},
+            json={
+                "idempotency_key": "active-release-after-1",
+                "reason": "synthetic after cleanup",
+            },
         )
         assert acquired_again.status_code == 201
 
