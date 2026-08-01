@@ -87,6 +87,7 @@ try {
         "- API 镜像：``remote-ops/api:$Version``",
         '- MySQL：8.4',
         "- Alembic head：``$AlembicHead``",
+        '- P2-001 MySQL 专用验证：使用独立的 DEV-002 验收包/Compose，不与本包共享 `.env` 或数据卷。',
         '',
         '只向公司工作机传输外层 ZIP 和 `.sha256`。不要传输 `.env`、真实凭据或个人电脑上的临时文件。',
         '',
