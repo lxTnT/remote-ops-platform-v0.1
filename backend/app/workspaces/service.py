@@ -6,6 +6,7 @@ intentionally absent; later adapters may call the state-transition helpers.
 
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime, timedelta, timezone
 from typing import Any, NoReturn
 from uuid import UUID
@@ -22,9 +23,12 @@ from app.db.models import (
     RemoteEnvironment,
     RemoteEnvironmentStatus,
     RemoteSession,
+    User,
+    UserRole,
     WorkspaceInstance,
     WorkspaceInstanceStatus,
     WorkspaceLease,
+    WorkspaceLeaseRenewal,
     WorkspaceLeaseSlot,
     WorkspaceLeaseStatus,
     WorkspacePolicy,
@@ -42,6 +46,11 @@ PROTECTED_INSTANCE_STATUSES = {
     WorkspaceInstanceStatus.OFFLINE,
     WorkspaceInstanceStatus.ERROR,
 }
+RENEWABLE_LEASE_STATUSES = {
+    WorkspaceLeaseStatus.LEASED,
+    WorkspaceLeaseStatus.IN_USE,
+    WorkspaceLeaseStatus.DISCONNECTED,
+}
 
 
 def _now() -> datetime:
@@ -53,6 +62,7 @@ def _audit(
     *,
     actor_user_id: UUID | None,
     action: str,
+    object_type: str,
     object_id: UUID | None,
     result: str = "SUCCESS",
     source_ip: str | None = None,
@@ -62,7 +72,7 @@ def _audit(
         AuditLog(
             actor_user_id=actor_user_id,
             action=action,
-            object_type="WORKSPACE_LEASE" if object_id is not None else "WORKSPACE",
+            object_type=object_type,
             object_id=object_id,
             result=result,
             source_ip=source_ip,
@@ -76,6 +86,7 @@ def _fail_with_audit(
     *,
     actor_user_id: UUID,
     action: str,
+    object_type: str,
     object_id: UUID | None,
     source_ip: str | None,
     error: AppError,
@@ -85,6 +96,7 @@ def _fail_with_audit(
         session,
         actor_user_id=actor_user_id,
         action=action,
+        object_type=object_type,
         object_id=object_id,
         result="FAILURE",
         source_ip=source_ip,
@@ -92,6 +104,38 @@ def _fail_with_audit(
     )
     session.commit()
     raise error
+
+
+def _hash_idempotency_key(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _reason_summary(reason: str | None) -> dict[str, Any]:
+    normalized = (reason or "").strip()
+    return {
+        "reason_present": bool(normalized),
+        "reason_length": len(normalized),
+        "reason_sha256": hashlib.sha256(normalized.encode("utf-8")).hexdigest(),
+    }
+
+
+def _active_session_exists(session: Session, lease_id: UUID) -> bool:
+    return (
+        session.scalar(
+            select(RemoteSession.id).where(
+                RemoteSession.lease_id == lease_id,
+                RemoteSession.disconnected_at.is_(None),
+            )
+        )
+        is not None
+    )
+
+
+def _is_lease_slot_conflict(error: IntegrityError) -> bool:
+    message = f"{error.orig} {error.statement or ''}".lower()
+    return "workspace_lease_slots" in message and (
+        "duplicate" in message or "unique" in message or "primary" in message
+    )
 
 
 def _normalize_end(value: datetime) -> datetime:
@@ -125,6 +169,12 @@ def _environment_for_acquisition(session: Session, environment_id: UUID) -> Remo
             raise AppError(
                 "WORKSPACE_POOL_INVALID", "Workspace pool is unavailable", status_code=422
             )
+        if not pool.compatibility_key:
+            raise AppError(
+                "WORKSPACE_COMPATIBILITY_UNAVAILABLE",
+                "Workspace pool compatibility is not configured",
+                status_code=422,
+            )
     return environment
 
 
@@ -140,7 +190,11 @@ def _candidate_instances(
         query = (
             query.where(WorkspaceInstance.pool_id == environment.workspace_pool_id)
             .join(WorkspacePool, WorkspacePool.id == WorkspaceInstance.pool_id)
-            .where(WorkspacePool.enabled.is_(True))
+            .where(
+                WorkspacePool.enabled.is_(True),
+                WorkspacePool.compatibility_key.is_not(None),
+                WorkspaceInstance.compatibility_key == WorkspacePool.compatibility_key,
+            )
         )
     # The row lock is part of the same transaction as lease and slot writes.
     return list(session.scalars(query.order_by(WorkspaceInstance.id).with_for_update()).all())
@@ -153,7 +207,14 @@ def _matching_instances(
     if environment.workspace_policy == WorkspacePolicy.DEDICATED:
         query = query.where(WorkspaceInstance.dedicated_environment_id == environment.id)
     else:
-        query = query.where(WorkspaceInstance.pool_id == environment.workspace_pool_id)
+        query = (
+            query.where(WorkspaceInstance.pool_id == environment.workspace_pool_id)
+            .join(WorkspacePool, WorkspacePool.id == WorkspaceInstance.pool_id)
+            .where(
+                WorkspacePool.compatibility_key.is_not(None),
+                WorkspaceInstance.compatibility_key == WorkspacePool.compatibility_key,
+            )
+        )
     return list(session.scalars(query).all())
 
 
@@ -171,7 +232,7 @@ def acquire_lease(
     environment_id: UUID,
     user_id: UUID,
     duration_minutes: int | None = None,
-    reason: str | None = None,
+    reason: str | None,
     ticket_no: str | None = None,
     source_ip: str | None = None,
 ) -> WorkspaceLease:
@@ -179,10 +240,15 @@ def acquire_lease(
 
     now = _now()
     settings = get_settings()
-    minutes = duration_minutes or settings.workspace_lease_ttl_seconds // 60
-    if minutes < 1 or minutes * 60 > settings.workspace_renewal_max_seconds:
-        raise AppError("LEASE_DURATION_INVALID", "Lease duration is invalid", status_code=422)
+    minutes = (
+        settings.workspace_lease_ttl_seconds // 60 if duration_minutes is None else duration_minutes
+    )
     try:
+        reason = (reason or "").strip()
+        if not reason:
+            raise AppError("LEASE_REASON_REQUIRED", "Lease reason is required", status_code=422)
+        if minutes < 1 or minutes * 60 > settings.workspace_renewal_max_seconds:
+            raise AppError("LEASE_DURATION_INVALID", "Lease duration is invalid", status_code=422)
         environment = _environment_for_acquisition(session, environment_id)
         candidates = _candidate_instances(session, environment)
         selected = None
@@ -199,21 +265,22 @@ def acquire_lease(
                 break
         if selected is None:
             matching = _matching_instances(session, environment)
-            code = (
-                "VM_OFFLINE"
-                if matching
-                and all(item.status == WorkspaceInstanceStatus.OFFLINE for item in matching)
-                else "WORKSPACE_BUSY"
-            )
-            error = AppError(code, "No workspace instance is currently available", status_code=409)
-            _fail_with_audit(
-                session,
-                actor_user_id=user_id,
-                action="LEASE_ACQUIRE_FAILED",
-                object_id=environment_id,
-                source_ip=source_ip,
-                error=error,
-            )
+            if not matching:
+                error = AppError(
+                    "WORKSPACE_INCOMPATIBLE",
+                    "No compatible workspace instance is configured",
+                    status_code=409,
+                )
+            else:
+                code = (
+                    "VM_OFFLINE"
+                    if all(item.status == WorkspaceInstanceStatus.OFFLINE for item in matching)
+                    else "WORKSPACE_BUSY"
+                )
+                error = AppError(
+                    code, "No workspace instance is currently available", status_code=409
+                )
+            raise error
 
         lease = WorkspaceLease(
             workspace_instance_id=selected.id,
@@ -235,6 +302,7 @@ def acquire_lease(
             session,
             actor_user_id=user_id,
             action="LEASE_ACQUIRED",
+            object_type="WORKSPACE_LEASE",
             object_id=lease.id,
             source_ip=source_ip,
             summary={
@@ -244,23 +312,39 @@ def acquire_lease(
         )
         session.commit()
         return lease
-    except AppError:
-        raise
+    except AppError as error:
+        _fail_with_audit(
+            session,
+            actor_user_id=user_id,
+            action="LEASE_ACQUIRE_FAILED",
+            object_type="REMOTE_ENVIRONMENT",
+            object_id=environment_id,
+            source_ip=source_ip,
+            error=error,
+        )
+        raise AssertionError("unreachable") from error
     except IntegrityError as exc:
         session.rollback()
+        is_slot_conflict = _is_lease_slot_conflict(exc)
+        error_code = "WORKSPACE_BUSY" if is_slot_conflict else "LEASE_STORAGE_ERROR"
+        status_code = 409 if is_slot_conflict else 503
         _audit(
             session,
             actor_user_id=user_id,
             action="LEASE_ACQUIRE_FAILED",
+            object_type="REMOTE_ENVIRONMENT",
             object_id=environment_id,
             result="FAILURE",
             source_ip=source_ip,
-            summary={"error_code": "WORKSPACE_BUSY"},
+            summary={"error_code": error_code, "slot_conflict": is_slot_conflict},
         )
         session.commit()
-        raise AppError(
-            "WORKSPACE_BUSY", "No workspace instance is currently available", 409
-        ) from exc
+        message = (
+            "No workspace instance is currently available"
+            if is_slot_conflict
+            else "Lease storage is temporarily unavailable"
+        )
+        raise AppError(error_code, message, status_code) from exc
 
 
 def _locked_lease(session: Session, lease_id: UUID) -> WorkspaceLease:
@@ -286,6 +370,7 @@ def renew_lease(
     lease_id: UUID,
     user_id: UUID,
     duration_minutes: int,
+    idempotency_key: str,
     expected_end_at: datetime | None = None,
     source_ip: str | None = None,
 ) -> WorkspaceLease:
@@ -293,14 +378,51 @@ def renew_lease(
         lease = _locked_lease(session, lease_id)
         if lease.user_id != user_id:
             raise AppError("LEASE_FORBIDDEN", "Lease belongs to another user", status_code=403)
+        idempotency_key = idempotency_key.strip()
+        if not idempotency_key:
+            raise AppError(
+                "LEASE_IDEMPOTENCY_KEY_REQUIRED",
+                "Renewal idempotency key is required",
+                status_code=422,
+            )
+        key_hash = _hash_idempotency_key(idempotency_key)
+        existing = session.scalar(
+            select(WorkspaceLeaseRenewal)
+            .where(
+                WorkspaceLeaseRenewal.lease_id == lease.id,
+                WorkspaceLeaseRenewal.idempotency_key_hash == key_hash,
+            )
+            .with_for_update()
+        )
+        requested_end = _normalize_end(expected_end_at) if expected_end_at is not None else None
+        if existing is not None:
+            if (
+                existing.requested_duration_minutes != duration_minutes
+                or existing.requested_end_at != requested_end
+            ):
+                raise AppError(
+                    "LEASE_IDEMPOTENCY_KEY_REUSED",
+                    "Renewal idempotency key was used with different parameters",
+                    status_code=409,
+                )
+            session.commit()
+            return lease
         if lease.status in TERMINAL_LEASE_STATUSES:
             raise AppError("LEASE_NOT_ACTIVE", "Lease is no longer active", status_code=409)
+        if lease.status not in {
+            WorkspaceLeaseStatus.LEASED,
+            WorkspaceLeaseStatus.IN_USE,
+            WorkspaceLeaseStatus.DISCONNECTED,
+        }:
+            raise AppError(
+                "LEASE_STATE_CONFLICT", "Lease cannot be renewed in its current state", 409
+            )
         settings = get_settings()
         if duration_minutes < 1 or duration_minutes * 60 > settings.workspace_renewal_max_seconds:
             raise AppError("LEASE_DURATION_INVALID", "Lease duration is invalid", status_code=422)
         now = _now()
         if expected_end_at is not None:
-            requested_end = _normalize_end(expected_end_at)
+            assert requested_end is not None
             if requested_end <= now or requested_end > now + timedelta(
                 seconds=settings.workspace_renewal_max_seconds
             ):
@@ -315,13 +437,24 @@ def renew_lease(
             )
         lease.last_activity_at = now
         lease.version += 1
+        session.add(
+            WorkspaceLeaseRenewal(
+                lease_id=lease.id,
+                idempotency_key_hash=key_hash,
+                requested_duration_minutes=duration_minutes,
+                requested_end_at=requested_end,
+                result_expected_end_at=lease.expected_end_at,
+                result_version=lease.version,
+            )
+        )
         _audit(
             session,
             actor_user_id=user_id,
             action="LEASE_RENEWED",
+            object_type="WORKSPACE_LEASE",
             object_id=lease.id,
             source_ip=source_ip,
-            summary={"status": lease.status.value},
+            summary={"status": lease.status.value, "idempotency_key_hash": key_hash},
         )
         session.commit()
         return lease
@@ -330,6 +463,7 @@ def renew_lease(
             session,
             actor_user_id=user_id,
             action="LEASE_RENEW_FAILED",
+            object_type="WORKSPACE_LEASE",
             object_id=lease_id,
             source_ip=source_ip,
             error=error,
@@ -348,30 +482,76 @@ def release_lease(
 ) -> WorkspaceLease:
     try:
         lease = _locked_lease(session, lease_id)
+        if force:
+            actor = session.get(User, user_id)
+            if actor is None or actor.role != UserRole.ADMIN:
+                raise AppError("FORBIDDEN", "Administrator permission required", status_code=403)
         if not force and lease.user_id != user_id:
             raise AppError("LEASE_FORBIDDEN", "Lease belongs to another user", status_code=403)
         if lease.status in TERMINAL_LEASE_STATUSES:
             return lease
+        if lease.status == WorkspaceLeaseStatus.RELEASING:
+            return lease
+        if force and not (release_reason or "").strip():
+            raise AppError(
+                "LEASE_RELEASE_REASON_REQUIRED",
+                "Force release reason is required",
+                status_code=422,
+            )
+        if lease.status not in RENEWABLE_LEASE_STATUSES:
+            raise AppError(
+                "LEASE_STATE_CONFLICT", "Lease cannot be released in its current state", 409
+            )
         instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
         assert instance is not None
         previous_status = lease.status
-        lease.status = (
-            WorkspaceLeaseStatus.FORCE_RELEASED if force else WorkspaceLeaseStatus.RELEASED
-        )
-        lease.released_at = _now()
+        now = _now()
         lease.release_reason = release_reason or (
             "admin_force_release" if force else "user_release"
         )
-        lease.last_activity_at = lease.released_at
+        lease.force_release_requested = force
+        lease.last_activity_at = now
         lease.version += 1
-        _free_instance(session, instance)
+        active_session = _active_session_exists(session, lease.id)
+        if active_session:
+            lease.status = WorkspaceLeaseStatus.RELEASING
+            instance.status = WorkspaceInstanceStatus.RELEASING
+            action = "LEASE_FORCE_RELEASE_REQUESTED" if force else "LEASE_RELEASE_REQUESTED"
+            summary = {
+                "from_status": previous_status.value,
+                "workspace_instance_id": str(instance.id),
+                "remote_environment_id": str(lease.remote_environment_id),
+                "owner_user_id": str(lease.user_id),
+                "active_session": True,
+                "force_requested": force,
+                **_reason_summary(lease.release_reason),
+            }
+        else:
+            lease.status = WorkspaceLeaseStatus.RELEASING
+            instance.status = WorkspaceInstanceStatus.RELEASING
+            lease.released_at = now
+            lease.status = (
+                WorkspaceLeaseStatus.FORCE_RELEASED if force else WorkspaceLeaseStatus.RELEASED
+            )
+            _free_instance(session, instance)
+            action = "LEASE_FORCE_RELEASED" if force else "LEASE_RELEASED"
+            summary = {
+                "from_status": previous_status.value,
+                "workspace_instance_id": str(instance.id),
+                "remote_environment_id": str(lease.remote_environment_id),
+                "owner_user_id": str(lease.user_id),
+                "active_session": False,
+                "force_requested": force,
+                **_reason_summary(lease.release_reason),
+            }
         _audit(
             session,
             actor_user_id=user_id,
-            action="LEASE_FORCE_RELEASED" if force else "LEASE_RELEASED",
+            action=action,
+            object_type="WORKSPACE_LEASE",
             object_id=lease.id,
             source_ip=source_ip,
-            summary={"from_status": previous_status.value, "reason_present": bool(release_reason)},
+            summary=summary,
         )
         session.commit()
         return lease
@@ -380,6 +560,7 @@ def release_lease(
             session,
             actor_user_id=user_id,
             action="LEASE_RELEASE_FAILED",
+            object_type="WORKSPACE_LEASE",
             object_id=lease_id,
             source_ip=source_ip,
             error=error,
@@ -387,10 +568,71 @@ def release_lease(
         raise AssertionError("unreachable") from error
 
 
+def complete_release(
+    session: Session,
+    lease_id: UUID,
+    *,
+    actor_user_id: UUID | None = None,
+    source_ip: str | None = None,
+) -> WorkspaceLease:
+    """Finish a RELEASING lease after the external session is gone."""
+
+    lease = _locked_lease(session, lease_id)
+    if lease.status in TERMINAL_LEASE_STATUSES:
+        return lease
+    if lease.status != WorkspaceLeaseStatus.RELEASING:
+        raise AppError("LEASE_STATE_CONFLICT", "Lease is not waiting for release", status_code=409)
+    if _active_session_exists(session, lease.id):
+        raise AppError(
+            "LEASE_SESSIONS_ACTIVE", "Lease still has an active remote session", status_code=409
+        )
+    instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
+    assert instance is not None
+    previous_status = lease.status
+    now = _now()
+    lease.status = (
+        WorkspaceLeaseStatus.FORCE_RELEASED
+        if lease.force_release_requested
+        else WorkspaceLeaseStatus.RELEASED
+    )
+    lease.released_at = now
+    lease.last_activity_at = now
+    lease.version += 1
+    _free_instance(session, instance)
+    _audit(
+        session,
+        actor_user_id=actor_user_id,
+        action=("LEASE_FORCE_RELEASED" if lease.force_release_requested else "LEASE_RELEASED"),
+        object_type="WORKSPACE_LEASE",
+        object_id=lease.id,
+        source_ip=source_ip,
+        summary={
+            "from_status": previous_status.value,
+            "workspace_instance_id": str(instance.id),
+            "remote_environment_id": str(lease.remote_environment_id),
+            "owner_user_id": str(lease.user_id),
+            "active_session": False,
+            "force_requested": lease.force_release_requested,
+            **_reason_summary(lease.release_reason),
+        },
+    )
+    session.commit()
+    return lease
+
+
 def mark_in_use(session: Session, lease_id: UUID, *, actor_user_id: UUID) -> WorkspaceLease:
     lease = _locked_lease(session, lease_id)
     if lease.status in TERMINAL_LEASE_STATUSES:
         raise AppError("LEASE_NOT_ACTIVE", "Lease is no longer active", status_code=409)
+    if (
+        lease.status
+        not in {
+            WorkspaceLeaseStatus.LEASED,
+            WorkspaceLeaseStatus.DISCONNECTED,
+        }
+        and lease.status != WorkspaceLeaseStatus.IN_USE
+    ):
+        raise AppError("LEASE_STATE_CONFLICT", "Lease cannot enter use from its current state", 409)
     instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
     assert instance is not None
     if lease.status != WorkspaceLeaseStatus.IN_USE:
@@ -399,7 +641,11 @@ def mark_in_use(session: Session, lease_id: UUID, *, actor_user_id: UUID) -> Wor
         lease.version += 1
         instance.status = WorkspaceInstanceStatus.IN_USE
         _audit(
-            session, actor_user_id=actor_user_id, action="LEASE_MARKED_IN_USE", object_id=lease.id
+            session,
+            actor_user_id=actor_user_id,
+            action="LEASE_MARKED_IN_USE",
+            object_type="WORKSPACE_LEASE",
+            object_id=lease.id,
         )
         session.commit()
     return lease
@@ -409,6 +655,12 @@ def mark_disconnected(session: Session, lease_id: UUID, *, actor_user_id: UUID) 
     lease = _locked_lease(session, lease_id)
     if lease.status in TERMINAL_LEASE_STATUSES:
         return lease
+    if lease.status not in {WorkspaceLeaseStatus.IN_USE, WorkspaceLeaseStatus.DISCONNECTED}:
+        raise AppError(
+            "LEASE_STATE_CONFLICT",
+            "Lease can only disconnect from an active session",
+            status_code=409,
+        )
     instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
     assert instance is not None
     if lease.status != WorkspaceLeaseStatus.DISCONNECTED:
@@ -417,7 +669,11 @@ def mark_disconnected(session: Session, lease_id: UUID, *, actor_user_id: UUID) 
         lease.version += 1
         instance.status = WorkspaceInstanceStatus.DISCONNECTED
         _audit(
-            session, actor_user_id=actor_user_id, action="LEASE_DISCONNECTED", object_id=lease.id
+            session,
+            actor_user_id=actor_user_id,
+            action="LEASE_DISCONNECTED",
+            object_type="WORKSPACE_LEASE",
+            object_id=lease.id,
         )
         session.commit()
     return lease
@@ -439,19 +695,23 @@ def expire_due_leases(session: Session, *, now: datetime | None = None) -> int:
     expired = 0
     for lease_id in lease_ids:
         lease = _locked_lease(session, lease_id)
+        # The initial query is only a worklist.  Renewal or a state transition
+        # may have committed while this lease waited for its row lock.
+        if (
+            lease.status
+            not in {
+                WorkspaceLeaseStatus.LEASED,
+                WorkspaceLeaseStatus.DISCONNECTED,
+            }
+            or lease.expected_end_at > now
+        ):
+            continue
         if lease.status == WorkspaceLeaseStatus.DISCONNECTED and (
             lease.last_activity_at is None
             or lease.last_activity_at + timedelta(seconds=grace) > now
         ):
             continue
-        if (
-            session.scalar(
-                select(RemoteSession.id).where(
-                    RemoteSession.lease_id == lease.id, RemoteSession.disconnected_at.is_(None)
-                )
-            )
-            is not None
-        ):
+        if _active_session_exists(session, lease.id):
             continue
         instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
         assert instance is not None
@@ -465,8 +725,14 @@ def expire_due_leases(session: Session, *, now: datetime | None = None) -> int:
             session,
             actor_user_id=None,
             action="LEASE_EXPIRED",
+            object_type="WORKSPACE_LEASE",
             object_id=lease.id,
-            summary={"reason": "lease_expired"},
+            summary={
+                "reason": "lease_expired",
+                "workspace_instance_id": str(instance.id),
+                "remote_environment_id": str(lease.remote_environment_id),
+                "owner_user_id": str(lease.user_id),
+            },
         )
         expired += 1
     session.commit()
@@ -475,6 +741,7 @@ def expire_due_leases(session: Session, *, now: datetime | None = None) -> int:
 
 __all__ = [
     "acquire_lease",
+    "complete_release",
     "expire_due_leases",
     "mark_disconnected",
     "mark_in_use",

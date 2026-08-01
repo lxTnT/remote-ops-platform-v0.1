@@ -7,7 +7,7 @@ from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Query, Request
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -31,6 +31,13 @@ router = APIRouter(prefix="/api/v1", tags=["workspaces"])
 DBSession = Annotated[Session, Depends(get_db)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
 AdminUser = Annotated[User, Depends(require_admin)]
+ADMIN_MANAGEABLE_INSTANCE_STATUSES = {
+    WorkspaceInstanceStatus.PROVISIONING,
+    WorkspaceInstanceStatus.AVAILABLE,
+    WorkspaceInstanceStatus.MAINTENANCE,
+    WorkspaceInstanceStatus.OFFLINE,
+    WorkspaceInstanceStatus.ERROR,
+}
 
 
 class WorkspaceInstanceResponse(BaseModel):
@@ -42,6 +49,7 @@ class WorkspaceInstanceResponse(BaseModel):
     vm_name: str
     status: WorkspaceInstanceStatus
     last_heartbeat_at: datetime | None
+    compatibility_configured: bool
     proxmox_configured: bool
     vm_ip_configured: bool
     guacamole_configured: bool
@@ -55,6 +63,7 @@ class WorkspaceInstanceCreate(BaseModel):
     proxmox_node: str = Field(min_length=1, max_length=128)
     proxmox_vm_id: int = Field(ge=0)
     vm_name: str = Field(min_length=1, max_length=255)
+    compatibility_key: str | None = Field(default=None, max_length=255)
     vm_ip: str | None = Field(default=None, max_length=45)
     guacamole_connection_id: str | None = Field(default=None, max_length=255)
     status: WorkspaceInstanceStatus = WorkspaceInstanceStatus.PROVISIONING
@@ -63,6 +72,8 @@ class WorkspaceInstanceCreate(BaseModel):
     def validate_assignment(self) -> WorkspaceInstanceCreate:
         if (self.pool_id is None) == (self.dedicated_environment_id is None):
             raise ValueError("exactly one of pool_id or dedicated_environment_id is required")
+        if self.status not in ADMIN_MANAGEABLE_INSTANCE_STATUSES:
+            raise ValueError("runtime lease states are not administrator-maintainable")
         return self
 
 
@@ -74,24 +85,51 @@ class WorkspaceInstancePatch(BaseModel):
     proxmox_node: str | None = Field(default=None, min_length=1, max_length=128)
     proxmox_vm_id: int | None = Field(default=None, ge=0)
     vm_name: str | None = Field(default=None, min_length=1, max_length=255)
+    compatibility_key: str | None = Field(default=None, max_length=255)
     vm_ip: str | None = Field(default=None, max_length=45)
     guacamole_connection_id: str | None = Field(default=None, max_length=255)
     status: WorkspaceInstanceStatus | None = None
+
+    @model_validator(mode="after")
+    def validate_status(self) -> WorkspaceInstancePatch:
+        if "status" in self.model_fields_set:
+            if self.status is None:
+                raise ValueError("status cannot be null")
+            if self.status not in ADMIN_MANAGEABLE_INSTANCE_STATUSES:
+                raise ValueError("runtime lease states are not administrator-maintainable")
+        return self
 
 
 class LeaseAcquireRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     duration_minutes: int = Field(default=240, ge=1, le=2880)
-    reason: str | None = Field(default=None, max_length=500)
+    reason: str = Field(min_length=1, max_length=500)
     ticket_no: str | None = Field(default=None, max_length=128)
+
+    @field_validator("reason")
+    @classmethod
+    def normalize_reason(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("reason must not be blank")
+        return value
 
 
 class LeaseRenewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     duration_minutes: int = Field(default=240, ge=1, le=2880)
+    idempotency_key: str = Field(min_length=1, max_length=128)
     expected_end_at: datetime | None = None
+
+    @field_validator("idempotency_key")
+    @classmethod
+    def normalize_idempotency_key(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("idempotency_key must not be blank")
+        return value
 
 
 class ForceReleaseRequest(BaseModel):
@@ -99,6 +137,14 @@ class ForceReleaseRequest(BaseModel):
 
     reason: str = Field(min_length=1, max_length=500)
     confirmed: bool = False
+
+    @field_validator("reason")
+    @classmethod
+    def normalize_reason(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("reason must not be blank")
+        return value
 
     @model_validator(mode="after")
     def require_confirmation(self) -> ForceReleaseRequest:
@@ -137,6 +183,7 @@ def _instance_response(instance: WorkspaceInstance) -> WorkspaceInstanceResponse
         vm_name=instance.vm_name,
         status=instance.status,
         last_heartbeat_at=instance.last_heartbeat_at,
+        compatibility_configured=bool(instance.compatibility_key),
         proxmox_configured=bool(instance.proxmox_node and instance.proxmox_vm_id is not None),
         vm_ip_configured=bool(instance.vm_ip),
         guacamole_configured=bool(instance.guacamole_connection_id),
@@ -170,7 +217,11 @@ def _audit_instance(
 
 
 def _validate_assignment(
-    session: Session, *, pool_id: UUID | None, environment_id: UUID | None
+    session: Session,
+    *,
+    pool_id: UUID | None,
+    environment_id: UUID | None,
+    compatibility_key: str | None,
 ) -> None:
     if (pool_id is None) == (environment_id is None):
         raise AppError(
@@ -180,6 +231,18 @@ def _validate_assignment(
         pool = session.get(WorkspacePool, pool_id)
         if pool is None or not pool.enabled:
             raise AppError("WORKSPACE_POOL_INVALID", "Workspace pool is unavailable", 422)
+        if not pool.compatibility_key:
+            raise AppError(
+                "WORKSPACE_COMPATIBILITY_UNAVAILABLE",
+                "Workspace pool compatibility is not configured",
+                422,
+            )
+        if compatibility_key != pool.compatibility_key:
+            raise AppError(
+                "WORKSPACE_COMPATIBILITY_INVALID",
+                "Workspace instance compatibility does not match its pool",
+                422,
+            )
     else:
         if session.get(RemoteEnvironment, environment_id) is None:
             raise AppError("REMOTE_ENVIRONMENT_NOT_FOUND", "Remote environment not found", 404)
@@ -223,7 +286,10 @@ def create_workspace_instance(
     payload: WorkspaceInstanceCreate, request: Request, session: DBSession, admin: AdminUser
 ) -> WorkspaceInstanceResponse:
     _validate_assignment(
-        session, pool_id=payload.pool_id, environment_id=payload.dedicated_environment_id
+        session,
+        pool_id=payload.pool_id,
+        environment_id=payload.dedicated_environment_id,
+        compatibility_key=payload.compatibility_key,
     )
     instance = WorkspaceInstance(**payload.model_dump())
     session.add(instance)
@@ -256,20 +322,24 @@ def update_workspace_instance(
     session: DBSession,
     admin: AdminUser,
 ) -> WorkspaceInstanceResponse:
-    instance = session.get(WorkspaceInstance, instance_id)
+    # Serialize maintenance with acquisition/release before checking the slot.
+    instance = session.scalar(
+        select(WorkspaceInstance).where(WorkspaceInstance.id == instance_id).with_for_update()
+    )
     if instance is None:
         raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
-    if instance.lease_slot is not None:
-        changed_assignment = (
-            "pool_id" in payload.model_fields_set
-            or "dedicated_environment_id" in payload.model_fields_set
-        )
-        if changed_assignment or "status" in payload.model_fields_set:
-            raise AppError("WORKSPACE_IN_USE", "Workspace instance has an active lease", 409)
     updates: dict[str, Any] = payload.model_dump(exclude_unset=True)
+    if instance.lease_slot is not None and updates:
+        raise AppError("WORKSPACE_IN_USE", "Workspace instance has an active lease", 409)
     pool_id = updates.get("pool_id", instance.pool_id)
     environment_id = updates.get("dedicated_environment_id", instance.dedicated_environment_id)
-    _validate_assignment(session, pool_id=pool_id, environment_id=environment_id)
+    compatibility_key = updates.get("compatibility_key", instance.compatibility_key)
+    _validate_assignment(
+        session,
+        pool_id=pool_id,
+        environment_id=environment_id,
+        compatibility_key=compatibility_key,
+    )
     for key, value in updates.items():
         setattr(instance, key, value)
     try:
@@ -289,13 +359,6 @@ def update_workspace_instance(
             "WORKSPACE_INSTANCE_CONFLICT", "Workspace instance could not be updated", 409
         ) from exc
     return _instance_response(instance)
-
-
-PROTECTED_STATUSES = {
-    WorkspaceInstanceStatus.MAINTENANCE,
-    WorkspaceInstanceStatus.OFFLINE,
-    WorkspaceInstanceStatus.ERROR,
-}
 
 
 @router.post(
@@ -353,6 +416,7 @@ def renew(
             lease_id=lease_id,
             user_id=user.id,
             duration_minutes=payload.duration_minutes,
+            idempotency_key=payload.idempotency_key,
             expected_end_at=payload.expected_end_at,
             source_ip=_source_ip(request),
         )

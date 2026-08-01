@@ -52,6 +52,7 @@ CORE_TABLES = (
     "workspace_instances",
     "workspace_leases",
     "workspace_lease_slots",
+    "workspace_lease_renewals",
     "remote_sessions",
     "audit_logs",
 )
@@ -63,6 +64,7 @@ TIMESTAMP_COLUMNS = {
     "workspace_instances": {"created_at", "updated_at"},
     "workspace_leases": {"created_at", "updated_at"},
     "workspace_lease_slots": {"created_at"},
+    "workspace_lease_renewals": {"created_at"},
     "remote_sessions": {"created_at"},
     "audit_logs": {"occurred_at"},
 }
@@ -102,6 +104,7 @@ def _seed_runtime_rows(
     )
     hospital = Hospital(
         external_hospital_id=f"runtime-hospital-{suffix}",
+        feishu_record_id=f"runtime-record-{suffix}",
         name="Runtime Test Hospital",
         source_status="ACTIVE",
     )
@@ -525,6 +528,7 @@ def test_mysql_acquire_service_two_connections_has_one_winner(mysql_engine: Engi
                     environment_id=environment_id,
                     user_id=user_id,
                     duration_minutes=60,
+                    reason="synthetic MySQL race",
                 )
                 return str(lease.id)
             except Exception as exc:

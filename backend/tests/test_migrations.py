@@ -34,6 +34,7 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
             "workspace_instances",
             "workspace_leases",
             "workspace_lease_slots",
+            "workspace_lease_renewals",
             "remote_sessions",
             "audit_logs",
             "oauth_states",
@@ -44,7 +45,7 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "20260801_0005"
+                == "20260801_0006"
             )
     finally:
         engine.dispose()

@@ -376,6 +376,7 @@ class WorkspaceInstance(TimestampMixin, Base):
     proxmox_node: Mapped[str] = mapped_column(String(128), nullable=False)
     proxmox_vm_id: Mapped[int] = mapped_column(Integer, nullable=False)
     vm_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    compatibility_key: Mapped[str | None] = mapped_column(String(255))
     vm_ip: Mapped[str | None] = mapped_column(String(45))
     guacamole_connection_id: Mapped[str | None] = mapped_column(String(255))
     status: Mapped[WorkspaceInstanceStatus] = mapped_column(
@@ -455,6 +456,9 @@ class WorkspaceLease(TimestampMixin, Base):
     last_activity_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
     released_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
     release_reason: Mapped[str | None] = mapped_column(String(500))
+    force_release_requested: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
 
     workspace_instance: Mapped[WorkspaceInstance] = relationship(back_populates="leases")
@@ -464,6 +468,7 @@ class WorkspaceLease(TimestampMixin, Base):
         back_populates="lease", uselist=False
     )
     remote_sessions: Mapped[list[RemoteSession]] = relationship(back_populates="lease")
+    renewal_records: Mapped[list[WorkspaceLeaseRenewal]] = relationship(back_populates="lease")
 
 
 class WorkspaceLeaseSlot(Base):
@@ -495,6 +500,38 @@ class WorkspaceLeaseSlot(Base):
 
     workspace_instance: Mapped[WorkspaceInstance] = relationship(back_populates="lease_slot")
     lease: Mapped[WorkspaceLease] = relationship(back_populates="lease_slot")
+
+
+class WorkspaceLeaseRenewal(Base):
+    """Persisted idempotency records for lease renewal requests."""
+
+    __tablename__ = "workspace_lease_renewals"
+    __table_args__ = table_args(
+        UniqueConstraint(
+            "lease_id", "idempotency_key_hash", name="uq_workspace_lease_renewals_key"
+        ),
+        Index("ix_workspace_lease_renewals_lease_id", "lease_id"),
+        Index("ix_workspace_lease_renewals_created_at", "created_at"),
+    )
+
+    id = uuid_column()
+    lease_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey(
+            "workspace_leases.id", name="fk_workspace_lease_renewals_lease", ondelete="RESTRICT"
+        ),
+        nullable=False,
+    )
+    idempotency_key_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    requested_duration_minutes: Mapped[int | None] = mapped_column(Integer)
+    requested_end_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    result_expected_end_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
+    result_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=CurrentTimestamp6()
+    )
+
+    lease: Mapped[WorkspaceLease] = relationship(back_populates="renewal_records")
 
 
 class RemoteSession(Base):
@@ -610,6 +647,7 @@ __all__ = [
     "WorkspaceInstance",
     "WorkspaceInstanceStatus",
     "WorkspaceLease",
+    "WorkspaceLeaseRenewal",
     "WorkspaceLeaseSlot",
     "WorkspaceLeaseStatus",
     "WorkspacePool",

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import uuid
 from collections.abc import Generator
 from datetime import datetime, timedelta
@@ -7,10 +8,13 @@ from datetime import datetime, timedelta
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
+import app.workspaces.service as workspace_service
 from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
+from app.api.errors import AppError
 from app.db.base import Base
 from app.db.models import (
     AuditLog,
@@ -32,6 +36,7 @@ from app.db.models import (
 )
 from app.main import create_app
 from app.workspaces.service import (
+    complete_release,
     expire_due_leases,
     mark_disconnected,
     mark_in_use,
@@ -85,6 +90,7 @@ def _seed(
             vm_name="redacted-workspace",
             vm_ip="192.0.2.10",
             guacamole_connection_id="redacted-guacamole-id",
+            compatibility_key="synthetic-compatible" if pooled else None,
             status=WorkspaceInstanceStatus.AVAILABLE,
         )
         second = None
@@ -94,6 +100,7 @@ def _seed(
                 proxmox_node="redacted-node",
                 proxmox_vm_id=2000 + int(uuid.uuid4().hex[:4], 16),
                 vm_name="redacted-workspace-2",
+                compatibility_key="synthetic-compatible",
                 status=WorkspaceInstanceStatus.AVAILABLE,
             )
         session.add_all([instance] + ([second] if second else []))
@@ -126,6 +133,10 @@ def _client(factory: sessionmaker[Session], *, user: User, admin: User | None = 
 def test_fixed_acquire_and_safe_instance_response(workspace_db) -> None:
     operator, admin, environment, instance, _ = _seed(workspace_db)
     with _client(workspace_db, user=operator, admin=admin) as client:
+        missing_reason = client.post(
+            f"/api/v1/remote-environments/{environment.id}/leases", json={}
+        )
+        assert missing_reason.status_code == 422
         response = client.post(
             f"/api/v1/remote-environments/{environment.id}/leases",
             json={"reason": "synthetic test", "duration_minutes": 60},
@@ -179,25 +190,103 @@ def test_instance_maintenance_is_admin_only_and_write_only(workspace_db) -> None
         assert audit.change_summary == {"fields": ["guacamole_connection_id", "status", "vm_ip"]}
 
 
+def test_admin_cannot_create_or_update_runtime_lease_states(workspace_db) -> None:
+    operator, admin, environment, instance, _ = _seed(workspace_db)
+    runtime_payload = {
+        "dedicated_environment_id": str(environment.id),
+        "proxmox_node": "redacted-node-2",
+        "proxmox_vm_id": 4242,
+        "vm_name": "redacted-runtime-state",
+        "status": "LEASED",
+    }
+    with _client(workspace_db, user=operator, admin=admin) as client:
+        created = client.post("/api/v1/workspace-instances", json=runtime_payload)
+        assert created.status_code == 422
+        patched = client.patch(
+            f"/api/v1/workspace-instances/{instance.id}", json={"status": "IN_USE"}
+        )
+        assert patched.status_code == 422
+
+
+def test_shared_pool_rejects_incompatible_instances(workspace_db) -> None:
+    operator, admin, environment, first, second = _seed(workspace_db, pooled=True)
+    assert second is not None
+    with workspace_db() as session:
+        for pooled_instance in session.scalars(
+            select(WorkspaceInstance).where(WorkspaceInstance.pool_id == first.pool_id)
+        ):
+            pooled_instance.compatibility_key = "different-compatibility"
+        session.commit()
+    with _client(workspace_db, user=operator, admin=admin) as client:
+        response = client.post(
+            f"/api/v1/remote-environments/{environment.id}/leases",
+            json={"reason": "synthetic compatibility check"},
+        )
+        assert response.status_code == 409
+        assert response.json()["error"]["code"] == "WORKSPACE_INCOMPATIBLE"
+    with workspace_db() as session:
+        audit = session.scalar(select(AuditLog).where(AuditLog.action == "LEASE_ACQUIRE_FAILED"))
+        assert audit is not None
+        assert audit.object_type == "REMOTE_ENVIRONMENT"
+        assert audit.object_id == environment.id
+
+
+def test_acquire_integrity_error_classification_is_slot_specific() -> None:
+    slot_error = IntegrityError(
+        "INSERT INTO workspace_lease_slots ...", {}, ValueError("Duplicate entry")
+    )
+    other_error = IntegrityError(
+        "INSERT INTO workspace_leases ...", {}, ValueError("Duplicate entry")
+    )
+    assert workspace_service._is_lease_slot_conflict(slot_error) is True
+    assert workspace_service._is_lease_slot_conflict(other_error) is False
+
+
 def test_renew_returns_stable_lease_shape_and_offline_is_not_allocated(workspace_db) -> None:
     operator, admin, environment, instance, _ = _seed(workspace_db)
     with _client(workspace_db, user=operator, admin=admin) as client:
-        acquired = client.post(f"/api/v1/remote-environments/{environment.id}/leases", json={})
+        acquired = client.post(
+            f"/api/v1/remote-environments/{environment.id}/leases",
+            json={"reason": "synthetic renewal"},
+        )
         assert acquired.status_code == 201
         lease = acquired.json()
         requested_end = (
             datetime.fromisoformat(lease["expected_end_at"]) + timedelta(hours=1)
         ).isoformat()
         renewed = client.post(
-            f"/api/v1/leases/{lease['id']}/renew", json={"expected_end_at": requested_end}
+            f"/api/v1/leases/{lease['id']}/renew",
+            json={"expected_end_at": requested_end, "idempotency_key": "renew-1"},
         )
         assert renewed.status_code == 200
         assert renewed.json()["expected_end_at"] > lease["expected_end_at"]
         repeated = client.post(
-            f"/api/v1/leases/{lease['id']}/renew", json={"expected_end_at": requested_end}
+            f"/api/v1/leases/{lease['id']}/renew",
+            json={"expected_end_at": requested_end, "idempotency_key": "renew-1"},
         )
         assert repeated.status_code == 200
         assert repeated.json()["expected_end_at"] == renewed.json()["expected_end_at"]
+        reused = client.post(
+            f"/api/v1/leases/{lease['id']}/renew",
+            json={
+                "duration_minutes": 30,
+                "expected_end_at": requested_end,
+                "idempotency_key": "renew-1",
+            },
+        )
+        assert reused.status_code == 409
+        assert reused.json()["error"]["code"] == "LEASE_IDEMPOTENCY_KEY_REUSED"
+        relative = client.post(
+            f"/api/v1/leases/{lease['id']}/renew",
+            json={"duration_minutes": 30, "idempotency_key": "renew-relative-1"},
+        )
+        assert relative.status_code == 200
+        relative_retry = client.post(
+            f"/api/v1/leases/{lease['id']}/renew",
+            json={"duration_minutes": 30, "idempotency_key": "renew-relative-1"},
+        )
+        assert relative_retry.status_code == 200
+        assert relative_retry.json()["expected_end_at"] == relative.json()["expected_end_at"]
     with _client(workspace_db, user=operator, admin=admin) as client:
         # The active lease is released first; the administrator then marks the
         # VM offline, which must never be selected by a subsequent acquisition.
@@ -208,7 +297,10 @@ def test_renew_returns_stable_lease_shape_and_offline_is_not_allocated(workspace
             ).status_code
             == 200
         )
-        unavailable = client.post(f"/api/v1/remote-environments/{environment.id}/leases", json={})
+        unavailable = client.post(
+            f"/api/v1/remote-environments/{environment.id}/leases",
+            json={"reason": "synthetic offline check"},
+        )
         assert unavailable.status_code == 409
         assert unavailable.json()["error"]["code"] == "VM_OFFLINE"
 
@@ -223,20 +315,26 @@ def test_shared_pool_uses_available_candidate_and_reports_busy(workspace_db) -> 
                 proxmox_node="redacted-node",
                 proxmox_vm_id=3000,
                 vm_name="redacted-workspace-3",
+                compatibility_key="synthetic-compatible",
                 status=WorkspaceInstanceStatus.MAINTENANCE,
             )
         )
         session.commit()
     with _client(workspace_db, user=operator, admin=admin) as client:
         first_response = client.post(
-            f"/api/v1/remote-environments/{environment.id}/leases", json={}
+            f"/api/v1/remote-environments/{environment.id}/leases",
+            json={"reason": "synthetic pool check"},
         )
         assert first_response.status_code == 201
         second_response = client.post(
-            f"/api/v1/remote-environments/{environment.id}/leases", json={}
+            f"/api/v1/remote-environments/{environment.id}/leases",
+            json={"reason": "synthetic pool check"},
         )
         assert second_response.status_code == 201
-        busy = client.post(f"/api/v1/remote-environments/{environment.id}/leases", json={})
+        busy = client.post(
+            f"/api/v1/remote-environments/{environment.id}/leases",
+            json={"reason": "synthetic pool check"},
+        )
         assert busy.status_code == 409
         assert busy.json()["error"]["code"] == "WORKSPACE_BUSY"
 
@@ -249,7 +347,8 @@ def test_release_is_idempotent_and_other_user_cannot_release(workspace_db) -> No
         session.commit()
     with _client(workspace_db, user=operator, admin=admin) as client:
         lease_response = client.post(
-            f"/api/v1/remote-environments/{environment.id}/leases", json={}
+            f"/api/v1/remote-environments/{environment.id}/leases",
+            json={"reason": "synthetic release check"},
         )
         lease_id = lease_response.json()["id"]
     with _client(workspace_db, user=other, admin=admin) as client:
@@ -270,7 +369,8 @@ def test_force_release_requires_reason_and_is_admin_only(workspace_db) -> None:
     operator, admin, environment, instance, _ = _seed(workspace_db)
     with _client(workspace_db, user=operator, admin=admin) as client:
         lease_id = client.post(
-            f"/api/v1/remote-environments/{environment.id}/leases", json={}
+            f"/api/v1/remote-environments/{environment.id}/leases",
+            json={"reason": "synthetic force release check"},
         ).json()["id"]
     with _client(workspace_db, user=operator) as client:
         forbidden = client.post(f"/api/v1/leases/{lease_id}/force-release", json={"reason": "x"})
@@ -297,7 +397,20 @@ def test_force_release_requires_reason_and_is_admin_only(workspace_db) -> None:
             )
         )
         assert audit is not None
-        assert audit.change_summary == {"from_status": "LEASED", "reason_present": True}
+        assert audit.object_type == "WORKSPACE_LEASE"
+        assert audit.object_id == lease.id
+        assert audit.actor_user_id == admin.id
+        assert audit.occurred_at is not None
+        assert audit.change_summary["from_status"] == "LEASED"
+        assert audit.change_summary["workspace_instance_id"] == str(instance.id)
+        assert audit.change_summary["remote_environment_id"] == str(environment.id)
+        assert audit.change_summary["owner_user_id"] == str(operator.id)
+        assert (
+            audit.change_summary["reason_sha256"]
+            == hashlib.sha256(b"synthetic incident").hexdigest()
+        )
+        assert audit.change_summary["reason_length"] == len("synthetic incident")
+        assert "synthetic incident" not in str(audit.change_summary)
 
 
 def test_active_session_is_not_expired_and_disconnect_grace_is_enforced(workspace_db) -> None:
@@ -338,6 +451,94 @@ def test_active_session_is_not_expired_and_disconnect_grace_is_enforced(workspac
         assert session.get(WorkspaceLease, lease_id).status == WorkspaceLeaseStatus.EXPIRED
 
 
+def test_expire_rechecks_expected_end_after_lease_lock(workspace_db, monkeypatch) -> None:
+    operator, _admin, environment, instance, _ = _seed(workspace_db)
+    with workspace_db() as session:
+        lease = WorkspaceLease(
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.LEASED,
+            started_at=utcnow() - timedelta(hours=2),
+            expected_end_at=utcnow() - timedelta(minutes=1),
+        )
+        session.add(lease)
+        session.flush()
+        session.add(WorkspaceLeaseSlot(workspace_instance_id=instance.id, lease_id=lease.id))
+        instance.status = WorkspaceInstanceStatus.LEASED
+        session.commit()
+        lease_id = lease.id
+
+    original_locked_lease = workspace_service._locked_lease
+
+    def simulate_renewal_after_snapshot(
+        session: Session, candidate_id: uuid.UUID
+    ) -> WorkspaceLease:
+        candidate = session.get(WorkspaceLease, candidate_id)
+        assert candidate is not None
+        candidate.expected_end_at = utcnow() + timedelta(hours=1)
+        session.flush()
+        return original_locked_lease(session, candidate_id)
+
+    monkeypatch.setattr(workspace_service, "_locked_lease", simulate_renewal_after_snapshot)
+    with workspace_db() as session:
+        assert expire_due_leases(session) == 0
+        session.commit()
+        lease = session.get(WorkspaceLease, lease_id)
+        assert lease is not None
+        assert lease.status == WorkspaceLeaseStatus.LEASED
+        assert session.get(WorkspaceLeaseSlot, instance.id) is not None
+
+
+def test_release_with_active_session_waits_in_releasing(workspace_db) -> None:
+    operator, admin, environment, instance, _ = _seed(workspace_db)
+    with _client(workspace_db, user=operator, admin=admin) as client:
+        acquired = client.post(
+            f"/api/v1/remote-environments/{environment.id}/leases",
+            json={"reason": "synthetic active session release"},
+        )
+        lease_id = acquired.json()["id"]
+    with workspace_db() as session:
+        lease = session.get(WorkspaceLease, uuid.UUID(lease_id))
+        assert lease is not None
+        lease.status = WorkspaceLeaseStatus.IN_USE
+        instance = session.get(WorkspaceInstance, instance.id)
+        assert instance is not None
+        instance.status = WorkspaceInstanceStatus.IN_USE
+        session.add(
+            RemoteSession(lease_id=lease.id, guacamole_session_id="synthetic-active-session")
+        )
+        session.commit()
+    with _client(workspace_db, user=operator, admin=admin) as client:
+        cannot_maintain_active = client.patch(
+            f"/api/v1/workspace-instances/{instance.id}", json={"status": "OFFLINE"}
+        )
+        assert cannot_maintain_active.status_code == 409
+        assert cannot_maintain_active.json()["error"]["code"] == "WORKSPACE_IN_USE"
+        releasing = client.post(f"/api/v1/leases/{lease_id}/release", json={})
+        assert releasing.status_code == 200
+        assert releasing.json()["status"] == "RELEASING"
+        blocked = client.post(
+            f"/api/v1/remote-environments/{environment.id}/leases",
+            json={"reason": "synthetic competing request"},
+        )
+        assert blocked.status_code == 409
+        assert blocked.json()["error"]["code"] == "WORKSPACE_BUSY"
+    with workspace_db() as session:
+        active_session = session.scalar(select(RemoteSession))
+        assert active_session is not None
+        active_session.disconnected_at = utcnow()
+        completed = complete_release(session, uuid.UUID(lease_id), actor_user_id=admin.id)
+        assert completed.status == WorkspaceLeaseStatus.RELEASED
+        assert session.get(WorkspaceLeaseSlot, instance.id) is None
+    with _client(workspace_db, user=operator, admin=admin) as client:
+        acquired_again = client.post(
+            f"/api/v1/remote-environments/{environment.id}/leases",
+            json={"reason": "synthetic after cleanup"},
+        )
+        assert acquired_again.status_code == 201
+
+
 def test_service_state_transitions_are_idempotent(workspace_db) -> None:
     operator, admin, environment, instance, _ = _seed(workspace_db)
     del admin
@@ -373,3 +574,28 @@ def test_service_state_transitions_are_idempotent(workspace_db) -> None:
             == WorkspaceLeaseStatus.DISCONNECTED
         )
         session.rollback()
+
+
+def test_releasing_lease_cannot_reenter_session_states(workspace_db) -> None:
+    operator, _admin, environment, instance, _ = _seed(workspace_db)
+    with workspace_db() as session:
+        lease = WorkspaceLease(
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.RELEASING,
+            started_at=utcnow(),
+            expected_end_at=utcnow() + timedelta(hours=1),
+        )
+        session.add(lease)
+        session.flush()
+        session.add(WorkspaceLeaseSlot(workspace_instance_id=instance.id, lease_id=lease.id))
+        instance.status = WorkspaceInstanceStatus.RELEASING
+        session.commit()
+        lease_id = lease.id
+    with workspace_db() as session:
+        with pytest.raises(AppError, match="Lease cannot enter use"):
+            mark_in_use(session, lease_id, actor_user_id=operator.id)
+        session.rollback()
+        with pytest.raises(AppError, match="can only disconnect"):
+            mark_disconnected(session, lease_id, actor_user_id=operator.id)
