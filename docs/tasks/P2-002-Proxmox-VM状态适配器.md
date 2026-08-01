@@ -2,7 +2,7 @@
 
 ## 状态
 
-`IN_PROGRESS`（P2-001 本地闭环已合入主线；本任务独立实现只读 Proxmox 状态适配）
+`FOLLOW_UP`（本地只读实现已完成；公司 Proxmox 只读 Token、网络和证书验证待执行）
 
 ## 目标
 
@@ -59,3 +59,13 @@
 - Alembic 迁移及 MySQL 8.4 兼容验证。
 - 无真实凭据的 `.env.example`、公司执行手册和回滚说明。
 - 变更说明、测试证据和未执行项；不包含最终交付 ZIP。
+
+## 当前实现与本地验证记录
+
+- provider/service/API 已隔离：`HttpProxmoxProvider` 仅构造 HTTPS GET 状态读取；`FakeProxmoxProvider` 用于脱敏本地验证。
+- `workspace_instances` 增加 Proxmox 外部状态快照字段和 `20260801_0008` Alembic 迁移；快照不覆盖业务 `status`、租约或占用槽位。
+- 成功刷新记录状态、健康字段和最近成功时间；失败只记录最近失败时间/错误类别，保留上一成功快照并写脱敏审计。
+- 管理员刷新接口：`POST /api/v1/workspace-instances/{instance_id}/proxmox-refresh`；普通用户由服务端角色依赖拒绝。响应不回显 Token、完整 API URL、原始响应或外部凭据。
+- 本地验证：P2-002 定向测试 7 passed（含 running/stopped/unknown、超时、TLS、malformed、失败快照保留、权限和 HTTP GET）；全量后端测试 72 passed、7 skipped；Ruff 与格式检查通过。
+- `mypy backend/app` 仍报告主线既有的 2 个基线错误（`core/config.py` Settings 构造、`api/sync.py` 响应类型），本任务未新增错误。
+- 待现场验证：公司 Ubuntu 上使用受控只读 Token 完成单 VM 刷新、证书/网络最小权限和失败保留证据；未取得证据前保持 `FOLLOW_UP`。

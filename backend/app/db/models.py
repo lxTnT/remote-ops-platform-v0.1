@@ -14,6 +14,7 @@ from typing import Any
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     CheckConstraint,
     ForeignKey,
@@ -125,6 +126,16 @@ class WorkspaceInstanceStatus(str, Enum):
     RELEASING = "RELEASING"
     MAINTENANCE = "MAINTENANCE"
     OFFLINE = "OFFLINE"
+    ERROR = "ERROR"
+
+
+class ProxmoxStatus(str, Enum):
+    """The last status observed from the read-only Proxmox API."""
+
+    RUNNING = "RUNNING"
+    STOPPED = "STOPPED"
+    PAUSED = "PAUSED"
+    UNKNOWN = "UNKNOWN"
     ERROR = "ERROR"
 
 
@@ -358,6 +369,7 @@ class WorkspaceInstance(TimestampMixin, Base):
         Index("ix_workspace_instances_pool_id", "pool_id"),
         Index("ix_workspace_instances_dedicated_environment_id", "dedicated_environment_id"),
         Index("ix_workspace_instances_status", "status"),
+        Index("ix_workspace_instances_proxmox_status", "proxmox_status"),
     )
 
     id = uuid_column()
@@ -390,6 +402,25 @@ class WorkspaceInstance(TimestampMixin, Base):
         default=WorkspaceInstanceStatus.PROVISIONING,
     )
     last_heartbeat_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    # These fields are an external observation cache.  They are deliberately
+    # separate from ``status``, which remains owned by the lease state machine.
+    proxmox_status: Mapped[ProxmoxStatus | None] = mapped_column(
+        SAEnum(
+            ProxmoxStatus,
+            name="proxmox_status",
+            native_enum=True,
+            create_constraint=True,
+        )
+    )
+    proxmox_status_reason: Mapped[str | None] = mapped_column(String(128))
+    proxmox_observed_name: Mapped[str | None] = mapped_column(String(255))
+    proxmox_uptime_seconds: Mapped[int | None] = mapped_column(Integer)
+    proxmox_cpu_usage: Mapped[float | None] = mapped_column()
+    proxmox_memory_used_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    proxmox_memory_max_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    proxmox_last_synced_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    proxmox_last_error_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    proxmox_last_error_code: Mapped[str | None] = mapped_column(String(64))
 
     pool: Mapped[WorkspacePool | None] = relationship(back_populates="instances")
     dedicated_environment: Mapped[RemoteEnvironment | None] = relationship(
@@ -667,6 +698,7 @@ __all__ = [
     "AuditLog",
     "AuthSession",
     "EnvironmentType",
+    "ProxmoxStatus",
     "Hospital",
     "RemoteEnvironment",
     "RemoteEnvironmentStatus",

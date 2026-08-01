@@ -17,6 +17,7 @@ from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.db.models import (
     AuditLog,
+    ProxmoxStatus,
     RemoteEnvironment,
     User,
     WorkspaceInstance,
@@ -25,12 +26,26 @@ from app.db.models import (
     WorkspaceLeaseStatus,
     WorkspacePool,
 )
+from app.proxmox.provider import ProxmoxProvider
+from app.proxmox.service import refresh_workspace_instance
 from app.workspaces.service import acquire_lease, release_lease, renew_lease
 
 router = APIRouter(prefix="/api/v1", tags=["workspaces"])
 DBSession = Annotated[Session, Depends(get_db)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
 AdminUser = Annotated[User, Depends(require_admin)]
+
+
+def get_proxmox_provider() -> ProxmoxProvider:
+    """Build the configured read-only provider for an administrator refresh."""
+
+    from app.core.config import get_settings
+    from app.proxmox.provider import HttpProxmoxProvider
+
+    return HttpProxmoxProvider(get_settings())
+
+
+ProxmoxProviderDependency = Annotated[ProxmoxProvider, Depends(get_proxmox_provider)]
 ADMIN_MANAGEABLE_INSTANCE_STATUSES = {
     WorkspaceInstanceStatus.PROVISIONING,
     WorkspaceInstanceStatus.AVAILABLE,
@@ -53,6 +68,11 @@ class WorkspaceInstanceResponse(BaseModel):
     proxmox_configured: bool
     vm_ip_configured: bool
     guacamole_configured: bool
+    proxmox_status: ProxmoxStatus | None
+    proxmox_status_reason: str | None
+    proxmox_last_synced_at: datetime | None
+    proxmox_last_error_at: datetime | None
+    proxmox_last_error_code: str | None
 
 
 class WorkspaceInstanceCreate(BaseModel):
@@ -196,6 +216,11 @@ def _instance_response(instance: WorkspaceInstance) -> WorkspaceInstanceResponse
         proxmox_configured=bool(instance.proxmox_node and instance.proxmox_vm_id is not None),
         vm_ip_configured=bool(instance.vm_ip),
         guacamole_configured=bool(instance.guacamole_connection_id),
+        proxmox_status=instance.proxmox_status,
+        proxmox_status_reason=instance.proxmox_status_reason,
+        proxmox_last_synced_at=instance.proxmox_last_synced_at,
+        proxmox_last_error_at=instance.proxmox_last_error_at,
+        proxmox_last_error_code=instance.proxmox_last_error_code,
     )
 
 
@@ -367,6 +392,28 @@ def update_workspace_instance(
         raise AppError(
             "WORKSPACE_INSTANCE_CONFLICT", "Workspace instance could not be updated", 409
         ) from exc
+    return _instance_response(instance)
+
+
+@router.post(
+    "/workspace-instances/{instance_id}/proxmox-refresh",
+    response_model=WorkspaceInstanceResponse,
+    summary="Refresh a workspace instance's Proxmox status",
+)
+def refresh_proxmox_status(
+    instance_id: Annotated[UUID, Path()],
+    request: Request,
+    session: DBSession,
+    admin: AdminUser,
+    provider: ProxmoxProviderDependency,
+) -> WorkspaceInstanceResponse:
+    instance = refresh_workspace_instance(
+        session,
+        instance_id=instance_id,
+        actor_user_id=admin.id,
+        provider=provider,
+        source_ip=_source_ip(request),
+    )
     return _instance_response(instance)
 
 

@@ -43,10 +43,20 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
             "sync_runs",
             "sync_errors",
         } <= tables
+        workspace_columns = {
+            column["name"] for column in inspect(engine).get_columns("workspace_instances")
+        }
+        assert {
+            "proxmox_status",
+            "proxmox_status_reason",
+            "proxmox_last_synced_at",
+            "proxmox_last_error_at",
+            "proxmox_last_error_code",
+        } <= workspace_columns
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "20260801_0007"
+                == "20260801_0008"
             )
     finally:
         engine.dispose()
