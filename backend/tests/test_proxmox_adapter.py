@@ -29,6 +29,7 @@ from app.db.models import (
     WorkspaceInstance,
     WorkspaceInstanceStatus,
     WorkspaceLease,
+    WorkspaceLeaseSlot,
     WorkspaceLeaseStatus,
     WorkspacePolicy,
 )
@@ -198,6 +199,52 @@ def test_refresh_never_releases_an_active_lease(proxmox_db) -> None:
         assert (
             session.scalar(select(WorkspaceLease).where(WorkspaceLease.id == lease.id)) is not None
         )
+
+
+def test_failed_refresh_preserves_active_lease_slot_and_business_state(proxmox_db) -> None:
+    operator, admin, instance = _seed(proxmox_db)
+    with proxmox_db() as session:
+        environment = session.scalar(select(RemoteEnvironment))
+        assert environment is not None
+        loaded_instance = session.get(WorkspaceInstance, instance.id)
+        assert loaded_instance is not None
+        lease = WorkspaceLease(
+            workspace_instance_id=loaded_instance.id,
+            remote_environment_id=environment.id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.IN_USE,
+            started_at=datetime(2026, 8, 1, 0, 0, 0),
+            expected_end_at=datetime(2026, 8, 1, 4, 0, 0),
+        )
+        loaded_instance.status = WorkspaceInstanceStatus.IN_USE
+        session.add(lease)
+        session.flush()
+        session.add(WorkspaceLeaseSlot(workspace_instance_id=loaded_instance.id, lease_id=lease.id))
+        session.commit()
+
+    failed = FakeProxmoxProvider(failures={("redacted-node", 100): ProxmoxFailureReason.TIMEOUT})
+    with proxmox_db() as session:
+        with pytest.raises(AppError) as error:
+            refresh_workspace_instance(
+                session,
+                instance_id=instance.id,
+                actor_user_id=admin.id,
+                provider=failed,
+            )
+        assert error.value.code == "PROXMOX_UNAVAILABLE"
+        loaded_instance = session.get(WorkspaceInstance, instance.id)
+        assert loaded_instance is not None
+        assert loaded_instance.status == WorkspaceInstanceStatus.IN_USE
+        loaded_lease = session.get(WorkspaceLease, lease.id)
+        assert loaded_lease is not None
+        assert loaded_lease.status == WorkspaceLeaseStatus.IN_USE
+        slot = session.scalar(
+            select(WorkspaceLeaseSlot).where(
+                WorkspaceLeaseSlot.workspace_instance_id == instance.id
+            )
+        )
+        assert slot is not None
+        assert slot.lease_id == lease.id
 
 
 class _Response:
