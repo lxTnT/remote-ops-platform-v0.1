@@ -18,6 +18,7 @@
 APP_PROXMOX_API_BASE_URL=https://<company-controlled-proxmox-host>:8006/api2/json
 APP_PROXMOX_API_TOKEN=<company-controlled-read-only-pve-token>
 APP_PROXMOX_TIMEOUT_SECONDS=5
+APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS=900
 ```
 
 执行：
@@ -39,7 +40,8 @@ bash deploy/app-runtime/scripts/ubuntu-deploy.sh validate
    - 上一次成功的 `proxmox_status`、`proxmox_last_synced_at` 和健康字段仍保留；
    - `proxmox_last_error_at` 与脱敏错误类别已记录；
    - `WorkspaceInstance.status`、租约和占用槽位未被刷新流程改变。
-6. 保存脱敏结果：命令、时间、软件/包版本、状态码、错误类别和审计动作；不得保存真实地址、名称或凭据。
+6. 在刷新失败、`STOPPED`、`UNKNOWN`、无快照或超过 `APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS` 时尝试新租约，确认返回稳定错误码 `VM_EXTERNAL_STATUS_UNSAFE`，且不创建租约、不释放已有租约。
+7. 保存脱敏结果：命令、时间、软件/包版本、状态码、错误类别和审计动作；不得保存真实地址、名称或凭据。
 
 ## 回滚
 
@@ -59,5 +61,11 @@ bash deploy/app-runtime/scripts/ubuntu-deploy.sh deploy
 ## 当前状态
 
 - 本地 Fake/SQLite 验证：已完成。
-- 本地 MySQL 8.4 迁移兼容性：随项目 MySQL 迁移门禁验证。
+- MySQL 8.4 迁移/约束门禁：不要将 SQLite 结果当作 MySQL 通过。`app-runtime` 的 `validate` 只检查应用运行状态，不代表 MySQL 运行时通过；应在公司使用当前 DEV-002 验收包的 MySQL 专用入口执行：
+
+  ```bash
+  bash deploy/dev002/scripts/ubuntu-validate.sh
+  ```
+
+  需要保留脱敏的 `RESULT`、迁移 head、MySQL 版本和测试摘要；若当前交付包未包含该入口，状态保持 `PENDING`，不得以 SQLite 或 `app-runtime validate` 替代。
 - 公司 Proxmox 只读 Token、网络、证书和最小权限验证：待公司执行会话完成后再关闭 FOLLOW_UP。

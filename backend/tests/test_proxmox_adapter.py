@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Generator
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -41,6 +41,7 @@ from app.proxmox.provider import (
     ProxmoxVmSnapshot,
 )
 from app.proxmox.service import refresh_workspace_instance
+from app.workspaces.service import acquire_lease
 
 
 @pytest.fixture
@@ -88,6 +89,9 @@ def _seed(factory: sessionmaker[Session]) -> tuple[User, User, WorkspaceInstance
         return operator, admin, instance
 
 
+_SNAPSHOT_COLLECTED_AT = datetime.now(timezone.utc).replace(tzinfo=None)
+
+
 def _snapshot(*, status: ProxmoxStatus = ProxmoxStatus.RUNNING) -> ProxmoxVmSnapshot:
     return ProxmoxVmSnapshot(
         node="redacted-node",
@@ -98,7 +102,7 @@ def _snapshot(*, status: ProxmoxStatus = ProxmoxStatus.RUNNING) -> ProxmoxVmSnap
         cpu_usage=0.25,
         memory_used_bytes=1024,
         memory_max_bytes=2048,
-        collected_at=datetime(2026, 8, 1, 1, 2, 3),
+        collected_at=_SNAPSHOT_COLLECTED_AT,
     )
 
 
@@ -286,6 +290,142 @@ def test_fake_provider_covers_unknown_and_stable_failure_categories() -> None:
     with pytest.raises(ProxmoxProviderError) as tls:
         provider.get_vm_status(node="tls-node", vm_id=2)
     assert tls.value.reason == ProxmoxFailureReason.TLS_ERROR
+
+
+@pytest.mark.parametrize(
+    ("status", "synced_at"),
+    [
+        (None, None),
+        (ProxmoxStatus.STOPPED, datetime.now(timezone.utc).replace(tzinfo=None)),
+        (ProxmoxStatus.UNKNOWN, datetime.now(timezone.utc).replace(tzinfo=None)),
+        (
+            ProxmoxStatus.RUNNING,
+            datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=1),
+        ),
+    ],
+    ids=["no-snapshot", "stopped", "unknown", "stale"],
+)
+def test_acquisition_fails_closed_for_unsafe_proxmox_snapshot(
+    proxmox_db, status: ProxmoxStatus | None, synced_at: datetime | None
+) -> None:
+    operator, _admin, instance = _seed(proxmox_db)
+    with proxmox_db() as session:
+        environment = session.scalar(select(RemoteEnvironment))
+        assert environment is not None
+        loaded = session.get(WorkspaceInstance, instance.id)
+        assert loaded is not None
+        loaded.proxmox_status = status
+        loaded.proxmox_last_synced_at = synced_at
+        session.commit()
+        environment_id = environment.id
+
+    with proxmox_db() as session:
+        with pytest.raises(AppError) as error:
+            acquire_lease(
+                session,
+                environment_id=environment_id,
+                user_id=operator.id,
+                reason="synthetic unsafe snapshot",
+                duration_minutes=30,
+                idempotency_key=f"unsafe-{uuid.uuid4().hex}",
+            )
+        assert error.value.code == "VM_EXTERNAL_STATUS_UNSAFE"
+        assert (
+            session.scalar(
+                select(WorkspaceLease).where(WorkspaceLease.workspace_instance_id == instance.id)
+            )
+            is None
+        )
+        loaded = session.get(WorkspaceInstance, instance.id)
+        assert loaded is not None
+        assert loaded.status == WorkspaceInstanceStatus.AVAILABLE
+        audit = session.scalar(
+            select(AuditLog).where(
+                AuditLog.action == "LEASE_ACQUIRE_FAILED",
+                AuditLog.object_id == environment_id,
+            )
+        )
+        assert audit is not None
+        assert audit.change_summary == {"error_code": "VM_EXTERNAL_STATUS_UNSAFE"}
+
+
+def test_refresh_failure_after_running_snapshot_blocks_new_acquisition(proxmox_db) -> None:
+    operator, admin, instance = _seed(proxmox_db)
+    with proxmox_db() as session:
+        environment = session.scalar(select(RemoteEnvironment))
+        assert environment is not None
+        environment_id = environment.id
+        refresh_workspace_instance(
+            session,
+            instance_id=instance.id,
+            actor_user_id=admin.id,
+            provider=FakeProxmoxProvider({("redacted-node", 100): _snapshot()}),
+        )
+    with proxmox_db() as session:
+        with pytest.raises(AppError) as error:
+            refresh_workspace_instance(
+                session,
+                instance_id=instance.id,
+                actor_user_id=admin.id,
+                provider=FakeProxmoxProvider(
+                    failures={("redacted-node", 100): ProxmoxFailureReason.TIMEOUT}
+                ),
+            )
+        assert error.value.code == "PROXMOX_UNAVAILABLE"
+    with proxmox_db() as session:
+        with pytest.raises(AppError) as error:
+            acquire_lease(
+                session,
+                environment_id=environment_id,
+                user_id=operator.id,
+                reason="synthetic refresh failure",
+                duration_minutes=30,
+                idempotency_key=f"refresh-failure-{uuid.uuid4().hex}",
+            )
+        assert error.value.code == "VM_EXTERNAL_STATUS_UNSAFE"
+        assert (
+            session.scalar(
+                select(WorkspaceLease).where(WorkspaceLease.workspace_instance_id == instance.id)
+            )
+            is None
+        )
+
+
+def test_http_provider_has_only_get_read_path() -> None:
+    import ast
+    import inspect
+
+    from app.proxmox import provider as provider_module
+
+    tree = ast.parse(inspect.getsource(provider_module))
+    provider_classes = {"HttpProxmoxProvider", "FakeProxmoxProvider"}
+    forbidden_method_names = {"start", "stop", "shutdown", "delete", "clone", "config"}
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef) or node.name not in provider_classes:
+            continue
+        methods = {
+            item.name
+            for item in node.body
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        assert not methods.intersection(forbidden_method_names)
+    request_calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "Request"
+    ]
+    assert request_calls
+    assert all(
+        any(
+            keyword.arg == "method"
+            and isinstance(keyword.value, ast.Constant)
+            and keyword.value.value == "GET"
+            for keyword in call.keywords
+        )
+        for call in request_calls
+    )
 
 
 def test_admin_refresh_route_and_user_denial(proxmox_db) -> None:

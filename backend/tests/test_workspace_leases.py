@@ -20,6 +20,7 @@ from app.db.models import (
     AuditLog,
     EnvironmentType,
     Hospital,
+    ProxmoxStatus,
     RemoteEnvironment,
     RemoteEnvironmentStatus,
     RemoteSession,
@@ -93,6 +94,8 @@ def _seed(
             guacamole_connection_id="redacted-guacamole-id",
             compatibility_key="synthetic-compatible" if pooled else None,
             status=WorkspaceInstanceStatus.AVAILABLE,
+            proxmox_status=ProxmoxStatus.RUNNING,
+            proxmox_last_synced_at=utcnow(),
         )
         second = None
         if pooled:
@@ -103,6 +106,8 @@ def _seed(
                 vm_name="redacted-workspace-2",
                 compatibility_key="synthetic-compatible",
                 status=WorkspaceInstanceStatus.AVAILABLE,
+                proxmox_status=ProxmoxStatus.RUNNING,
+                proxmox_last_synced_at=utcnow(),
             )
         session.add_all([instance] + ([second] if second else []))
         session.commit()
@@ -432,6 +437,8 @@ def test_shared_pool_uses_available_candidate_and_reports_busy(workspace_db) -> 
                 vm_name="redacted-workspace-3",
                 compatibility_key="synthetic-compatible",
                 status=WorkspaceInstanceStatus.MAINTENANCE,
+                proxmox_status=ProxmoxStatus.RUNNING,
+                proxmox_last_synced_at=utcnow(),
             )
         )
         session.commit()
