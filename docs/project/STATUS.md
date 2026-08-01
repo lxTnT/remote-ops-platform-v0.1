@@ -62,7 +62,7 @@
 
 1. 在公司 Ubuntu/受控 MySQL 8.4 上执行 P2-001 双连接竞争和迁移回归，保存脱敏证据后再关闭 P2-001 FOLLOW_UP。
 2. 在公司 Ubuntu/受控环境执行 P2-002 的 Proxmox 只读 Token、HTTPS 证书/网络、单 VM 刷新和 fail-closed 现场验证。
-3. 启动 P2-003 Guacamole 连接映射与会话适配器；不得绕过医院堡垒机或实现资产级代理。
+3. P2-003 Guacamole 连接映射与会话适配器已启动；当前先执行本地契约/Fake/租约联动，后续再进入公司 Guacamole 受控联调；不得绕过医院堡垒机或实现资产级代理。
 4. 正式上架后按最终报告第9节执行换IP强制复验，并在医院联调前关闭D-024所列FOLLOW_UP门禁。
 
 ## 当前阻塞
@@ -87,6 +87,7 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - P2-001 本地门禁已通过：定向测试 19 passed；全量后端测试 65 passed、7 skipped；Ruff 和格式检查通过。该结果不等同于公司 Ubuntu 或 MySQL 8.4 现场通过。
 - P2-001 保留 FOLLOW_UP：公司 Ubuntu MySQL 8.4 双连接竞争测试尚未执行；Proxmox 和 Guacamole 真实适配器属于后续 P2-002/P2-003，不在本任务中静默混入。
 - P2-002 保留 FOLLOW_UP：仅最近 RUNNING 快照允许新分配；公司 Proxmox 只读 Token、TLS/网络和真实单 VM 刷新尚未验证。
+- P2-003 已建立任务书并进入 IN_PROGRESS；执行范围限定为 Guacamole 连接映射、会话生命周期和租约联动，真实 Guacamole/Ubuntu 证据仍待取得。
 
 ## 本周建议结果
 

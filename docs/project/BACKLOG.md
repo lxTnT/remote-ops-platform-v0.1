@@ -56,7 +56,7 @@ Phase 0已按D-024退出：
 |---|---|---|---|---|---|
 | P2-001 | P0 | 工作空间调度与租约闭环 | Phase 2开发任务 | FOLLOW_UP | 已合入主线 `c76b985`；本地定向19 passed、全量65 passed/7 skipped；公司 Ubuntu MySQL 8.4 双连接竞争待执行后关闭，Proxmox/Guacamole真实适配器另列任务 |
 | P2-002 | P1 | Proxmox VM状态适配器 | Phase 2集成开发任务 | FOLLOW_UP | 已合入主线 `6efb353`；本地全量79 passed/7 skipped，已实现只读状态、外部快照、管理员刷新和 fail-closed 分配门禁；公司只读 Token、网络/证书及 MySQL 8.4 现场验证待执行 |
-| P2-003 | P1 | Guacamole连接映射与会话适配器 | Phase 2集成开发任务 | TODO | 依赖P2-001租约；不得绕过医院堡垒机或实现资产级代理 |
+| P2-003 | P1 | Guacamole连接映射与会话适配器 | Phase 2集成开发任务 | IN_PROGRESS | 任务书已建立并分配独立执行会话；依赖P2-001租约和P2-002外部状态门禁；不得绕过医院堡垒机或实现资产级代理 |
 | P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | TODO | 依赖P2-001状态和P2-002/P2-003状态来源 |
 
 ## 待用户提供
