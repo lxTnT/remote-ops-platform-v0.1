@@ -45,6 +45,10 @@ class Settings(BaseSettings):
     workspace_lease_ttl_seconds: int = Field(default=14_400, ge=60, le=86_400)
     workspace_disconnect_grace_seconds: int = Field(default=900, ge=60, le=86_400)
     workspace_renewal_max_seconds: int = Field(default=86_400, ge=60, le=172_800)
+    proxmox_api_base_url: AnyHttpUrl | None = None
+    proxmox_api_token: SecretStr | None = None
+    proxmox_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
+    proxmox_snapshot_max_age_seconds: int = Field(default=900, ge=1, le=86_400)
     cors_origins: list[AnyHttpUrl] = [
         AnyHttpUrl("http://localhost:5173"),
         AnyHttpUrl("http://127.0.0.1:5173"),

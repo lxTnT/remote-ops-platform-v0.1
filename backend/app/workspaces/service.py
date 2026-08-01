@@ -21,6 +21,7 @@ from app.core.config import get_settings
 from app.db.models import (
     AuditLog,
     Hospital,
+    ProxmoxStatus,
     RemoteEnvironment,
     RemoteEnvironmentStatus,
     RemoteSession,
@@ -60,6 +61,7 @@ ACQUISITION_ERROR_MESSAGES = {
     "WORKSPACE_INCOMPATIBLE": "No compatible workspace instance is configured",
     "WORKSPACE_BUSY": "No workspace instance is currently available",
     "VM_OFFLINE": "No workspace instance is currently available",
+    "VM_EXTERNAL_STATUS_UNSAFE": "Workspace external status is not currently safe",
     "WORKSPACE_SESSION_INCONSISTENT": "Workspace session state requires administrator review",
     "LEASE_STORAGE_ERROR": "Lease storage is temporarily unavailable",
 }
@@ -254,6 +256,24 @@ def _environment_for_acquisition(session: Session, environment_id: UUID) -> Remo
     return environment
 
 
+def _proxmox_status_is_allocatable(
+    instance: WorkspaceInstance, *, now: datetime, max_age_seconds: int
+) -> bool:
+    """Fail closed unless a recent, successful RUNNING snapshot is present.
+
+    This gate deliberately does not change the business state or release an
+    existing lease.  A failed/unknown refresh remains visible as external
+    evidence and only prevents a new acquisition from selecting the instance.
+    """
+
+    synced_at = instance.proxmox_last_synced_at
+    if instance.proxmox_status != ProxmoxStatus.RUNNING or synced_at is None:
+        return False
+    if instance.proxmox_last_error_at is not None and instance.proxmox_last_error_at > synced_at:
+        return False
+    return synced_at >= now - timedelta(seconds=max_age_seconds)
+
+
 def _candidate_instances(
     session: Session, environment: RemoteEnvironment
 ) -> list[WorkspaceInstance]:
@@ -408,8 +428,17 @@ def acquire_lease(
                 "Workspace session state requires administrator review",
                 status_code=409,
             )
+        safe_candidates = [
+            candidate
+            for candidate in candidates
+            if _proxmox_status_is_allocatable(
+                candidate,
+                now=now,
+                max_age_seconds=settings.proxmox_snapshot_max_age_seconds,
+            )
+        ]
         selected = None
-        for candidate in candidates:
+        for candidate in safe_candidates:
             if (
                 session.scalar(
                     select(WorkspaceLeaseSlot.workspace_instance_id).where(
@@ -421,6 +450,12 @@ def acquire_lease(
                 selected = candidate
                 break
         if selected is None:
+            if candidates and not safe_candidates:
+                raise AppError(
+                    "VM_EXTERNAL_STATUS_UNSAFE",
+                    "Workspace external status is not currently safe",
+                    status_code=409,
+                )
             matching = _matching_instances(session, environment)
             if not matching:
                 error = AppError(

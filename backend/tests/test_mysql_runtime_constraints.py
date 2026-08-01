@@ -20,6 +20,7 @@ from app.db.models import (
     AuditLog,
     EnvironmentType,
     Hospital,
+    ProxmoxStatus,
     RemoteEnvironment,
     RemoteEnvironmentStatus,
     RemoteSession,
@@ -131,6 +132,8 @@ def _seed_runtime_rows(
         proxmox_vm_id=10_000 + int(suffix[:4], 16),
         vm_name=f"runtime-vm-{suffix}",
         status=WorkspaceInstanceStatus.AVAILABLE,
+        proxmox_status=ProxmoxStatus.RUNNING,
+        proxmox_last_synced_at=utcnow(),
     )
     session.add(instance)
     session.flush()

@@ -2,7 +2,7 @@
 
 ## 状态
 
-`IN_PROGRESS`（P2-001 本地闭环已合入主线；本任务独立实现只读 Proxmox 状态适配）
+`FOLLOW_UP`（本地只读实现已完成；公司 Proxmox 只读 Token、网络和证书验证待执行）
 
 ## 目标
 
@@ -21,8 +21,9 @@
 3. 为 `workspace_instances` 增加外部状态快照字段及 Alembic 迁移；快照与业务租约状态分离，不能用外部状态覆盖 `LEASED`、`IN_USE`、`DISCONNECTED` 或 `RELEASING`。
 4. 提供管理员触发单实例刷新或等价的受控服务边界；普通用户不能触发外部刷新，响应不得回显 Token、完整 API URL 或医院敏感信息。
 5. Proxmox 不可用、超时、证书失败或返回异常时：保留最后成功快照，记录脱敏审计和明确错误码，不把未知状态误写成 `AVAILABLE`。
-6. 使用 HTTPS、证书校验、最小权限 Token、连接和读取超时；日志只记录节点/VM ID 的非敏感摘要和错误类别，不记录 Token。
-7. 只读限制必须由代码和测试同时保证：不得实现 start、stop、shutdown、delete、clone 或修改配置调用。
+6. P2-001 新租约分配必须 fail-closed：仅允许存在最近的 `RUNNING` 快照且没有更新的刷新失败证据的实例；无快照、`STOPPED`、`UNKNOWN`、过期快照或刷新失败均拒绝新分配并记录 `VM_EXTERNAL_STATUS_UNSAFE`，不释放或修改已有租约。
+7. 使用 HTTPS、证书校验、最小权限 Token、连接和读取超时；日志只记录节点/VM ID 的非敏感摘要和错误类别，不记录 Token。
+8. 只读限制必须由代码和测试同时保证：不得实现 start、stop、shutdown、delete、clone 或修改配置调用。
 
 ## 明确不做
 
@@ -49,6 +50,7 @@
 - 成功刷新保存快照和采集时间；失败刷新保留上一份成功快照并产生稳定错误码/脱敏审计。
 - 管理员刷新边界通过认证与角色检查；普通用户被拒绝。
 - 业务状态与外部状态分离；有活动租约的实例不会因外部刷新被错误释放或重新分配。
+- P2-001 新租约分配对无快照、`STOPPED`、`UNKNOWN`、过期快照和刷新失败均 fail-closed；错误码稳定，已有租约不受影响。
 - 测试确认不存在任何写 Proxmox API 方法或启停路径；请求方法仅允许 GET。
 - 本地后端测试、Ruff、格式检查和敏感信息扫描通过；不得把个人电脑本地结果写成公司 Proxmox 验收通过。
 - 公司执行会话另行使用受控只读 Token 做最小单 VM 刷新验证，回传脱敏结果；在此证据取得前任务保持 `FOLLOW_UP`。
@@ -59,3 +61,14 @@
 - Alembic 迁移及 MySQL 8.4 兼容验证。
 - 无真实凭据的 `.env.example`、公司执行手册和回滚说明。
 - 变更说明、测试证据和未执行项；不包含最终交付 ZIP。
+
+## 当前实现与本地验证记录
+
+- provider/service/API 已隔离：`HttpProxmoxProvider` 仅构造 HTTPS GET 状态读取；`FakeProxmoxProvider` 用于脱敏本地验证。
+- `workspace_instances` 增加 Proxmox 外部状态快照字段和 `20260801_0008` Alembic 迁移；快照不覆盖业务 `status`、租约或占用槽位。
+- 成功刷新记录状态、健康字段和最近成功时间；失败只记录最近失败时间/错误类别，保留上一成功快照并写脱敏审计。
+- 管理员刷新接口：`POST /api/v1/workspace-instances/{instance_id}/proxmox-refresh`；普通用户由服务端角色依赖拒绝。响应不回显 Token、完整 API URL、原始响应或外部凭据。
+- 本地验证：P2-002 定向测试覆盖只读 HTTP、快照保留、管理员权限、无快照/停止/未知/过期/刷新失败分配拒绝及静态负向检查；全量后端测试与 MySQL 现场门禁结果以本提交验证记录为准。
+- MySQL 8.4 迁移/约束验证不能由 SQLite 代替；个人电脑未连接公司 MySQL 时保持 `PENDING`，由公司 Ubuntu 执行 `RUN_MYSQL_RUNTIME_TESTS=1` 的真实 MySQL 门禁并回传脱敏结果。
+- `mypy backend/app` 仍报告主线既有的 2 个基线错误（`core/config.py` Settings 构造、`api/sync.py` 响应类型），本任务未新增错误。
+- 待现场验证：公司 Ubuntu 上使用受控只读 Token 完成单 VM 刷新、证书/网络最小权限和失败保留证据；未取得证据前保持 `FOLLOW_UP`。
