@@ -59,7 +59,7 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "20260801_0009"
+                == "20260801_0010"
             )
     finally:
         engine.dispose()
@@ -118,7 +118,7 @@ def test_upgrade_downgrade_and_reupgrade_on_live_mysql() -> None:
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "20260801_0009"
+                == "20260801_0010"
             )
     finally:
         engine.dispose()

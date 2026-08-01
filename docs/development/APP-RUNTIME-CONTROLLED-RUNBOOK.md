@@ -14,7 +14,18 @@
 
 ## 判定
 
-本机测试/镜像导出 = `PASS (local/offline only)`；Ubuntu 无真实 Base 配置时只能判 `PENDING`。按D-030，OAuth人工登录延期，不作为本包现场门禁；首版现场门禁是 API 存活、MySQL 健康、Alembic 当前版本和真实 Base 同步结果，不得把部署入口 `validate` 单独写成真实飞书同步通过。
+本机测试/镜像导出 = `PASS (local/offline only)`；Ubuntu 无真实 Base 配置时只能判 `PENDING`。按D-031，首版使用本地账号密码登录；真实飞书 OAuth 和域账号登录延期，不作为本包现场门禁。首版现场门禁是 API 存活、MySQL 健康、Alembic 当前版本、真实 Base 同步结果和本地管理员登录验证，不得把部署入口 `validate` 单独写成真实飞书同步通过。
+
+## 首次管理员引导
+
+迁移和服务启动成功后，仅在空库执行一次：
+
+```bash
+docker compose --env-file .env -f deploy/app-runtime/docker-compose.yml \
+  exec -it api python -m app.cli bootstrap-admin --username admin
+```
+
+命令交互式读取两次密码；密码不得写入命令行、`.env`、日志或证据。首次登录后必须修改临时密码。管理员用户管理 API 只允许管理员访问；管理员不能禁用或降级系统最后一个有效管理员。
 
 ## 回滚
 

@@ -98,4 +98,48 @@ describe('App', () => {
     await flushPromises()
     expect(forbidden.text()).toContain('当前账号无访问权限')
   })
+
+  it('shows local login and submits credentials instead of redirecting to Feishu', async () => {
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/auth/me')) {
+        return Promise.resolve(
+          response(
+            { error: { code: 'AUTHENTICATION_REQUIRED', message: 'Authentication required' } },
+            false,
+            401,
+          ),
+        )
+      }
+      if (url.includes('/auth/local/login')) {
+        expect(init?.body).toContain('admin')
+        return Promise.resolve(
+          response({
+            authenticated: true,
+            user: {
+              id: 'admin-redacted',
+              name: '脱敏管理员',
+              role: 'ADMIN',
+              status: 'ACTIVE',
+              password_change_required: false,
+            },
+          }),
+        )
+      }
+      return Promise.resolve(response([]))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const wrapper = mount(App)
+    await flushPromises()
+    expect(wrapper.text()).toContain('本地账号登录')
+    await wrapper.get('input[autocomplete="username"]').setValue('admin')
+    await wrapper.get('input[autocomplete="current-password"]').setValue('Admin-Password-123!')
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining('/api/v1/auth/local/login'),
+      expect.objectContaining({ method: 'POST' }),
+    )
+  })
 })

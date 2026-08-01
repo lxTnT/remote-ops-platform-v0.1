@@ -23,7 +23,7 @@
 - Apache Guacamole 提供浏览器内远程桌面。
 - V1通过 Guacamole 受控文件中转支持工程师工作电脑与 Windows VM 之间的上传、下载。
 - 应用采用Vue 3、FastAPI和MySQL 8.4 LTS；Guacamole Phase 0 POC的独立MySQL 8.0不代表正式基线。
-- 用户通过飞书登录；医院主数据由飞书多维表格单向同步。
+- 按 D-031，首版默认使用本地账号密码登录；飞书 OAuth/OIDC 保留架构但延期真实接入。医院主数据仍由飞书多维表格单向同步，二者不是同一条能力。
 - V1 同时验证固定工作空间和共享工作空间池。
 - V1 不实现 VPN 自动登录、MFA 自动化、SSH 代理或堡垒机替代。
 - 个人电脑 Docker Desktop 是受控的脱敏镜像构建与本地容器验证环境；镜像目标固定为 `linux/amd64`。

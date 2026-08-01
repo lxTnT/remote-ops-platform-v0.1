@@ -98,6 +98,12 @@ class UserStatus(str, Enum):
     DISABLED = "DISABLED"
 
 
+class UserIdentityProvider(str, Enum):
+    LOCAL = "LOCAL"
+    FEISHU = "FEISHU"
+    LDAP = "LDAP"
+
+
 class EnvironmentType(str, Enum):
     PRODUCTION = "PRODUCTION"
     TEST = "TEST"
@@ -175,7 +181,10 @@ class User(TimestampMixin, Base):
     )
 
     id = uuid_column()
-    feishu_user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    # Kept for backwards compatibility with the original OAuth mapping. New
+    # provider mappings belong in ``user_identities`` and local users leave
+    # this legacy column NULL.
+    feishu_user_id: Mapped[str | None] = mapped_column(String(128))
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     role: Mapped[UserRole] = mapped_column(
         SAEnum(UserRole, name="user_role", native_enum=True, create_constraint=True),
@@ -192,6 +201,70 @@ class User(TimestampMixin, Base):
     leases: Mapped[list[WorkspaceLease]] = relationship(back_populates="user")
     audit_logs: Mapped[list[AuditLog]] = relationship(back_populates="actor_user")
     auth_sessions: Mapped[list[AuthSession]] = relationship(back_populates="user")
+    identities: Mapped[list[UserIdentity]] = relationship(
+        back_populates="user", cascade="all, delete-orphan"
+    )
+    local_credentials: Mapped[LocalCredential | None] = relationship(
+        back_populates="user", uselist=False, cascade="all, delete-orphan"
+    )
+
+
+class UserIdentity(TimestampMixin, Base):
+    """A provider-specific identity attached explicitly to a platform user."""
+
+    __tablename__ = "user_identities"
+    __table_args__ = table_args(
+        UniqueConstraint("provider", "external_id", name="uq_user_identities_provider_external"),
+        UniqueConstraint("user_id", "provider", name="uq_user_identities_user_provider"),
+        Index("ix_user_identities_user_id", "user_id"),
+    )
+
+    id = uuid_column()
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey("users.id", name="fk_user_identities_user", ondelete="CASCADE"),
+        nullable=False,
+    )
+    provider: Mapped[UserIdentityProvider] = mapped_column(
+        SAEnum(
+            UserIdentityProvider,
+            name="user_identity_provider",
+            native_enum=True,
+            create_constraint=True,
+        ),
+        nullable=False,
+    )
+    external_id: Mapped[str] = mapped_column(String(255), nullable=False)
+
+    user: Mapped[User] = relationship(back_populates="identities")
+
+
+class LocalCredential(TimestampMixin, Base):
+    """Password material and lockout state for a local platform user."""
+
+    __tablename__ = "local_credentials"
+    __table_args__ = table_args(
+        UniqueConstraint("username", name="uq_local_credentials_username"),
+        Index("ix_local_credentials_locked_until", "locked_until"),
+    )
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey("users.id", name="fk_local_credentials_user", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    username: Mapped[str] = mapped_column(String(128), nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(512), nullable=False)
+    password_must_change: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    failed_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    locked_until: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    last_password_changed_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+
+    user: Mapped[User] = relationship(back_populates="local_credentials")
 
 
 class Hospital(TimestampMixin, Base):
@@ -739,6 +812,17 @@ class AuthSession(Base):
         ForeignKey("users.id", name="fk_auth_sessions_user", ondelete="CASCADE"),
         nullable=False,
     )
+    provider: Mapped[UserIdentityProvider] = mapped_column(
+        SAEnum(
+            UserIdentityProvider,
+            name="auth_session_provider",
+            native_enum=True,
+            create_constraint=True,
+        ),
+        nullable=False,
+        default=UserIdentityProvider.FEISHU,
+        server_default="FEISHU",
+    )
     expires_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
     created_at: Mapped[datetime] = mapped_column(
@@ -751,6 +835,7 @@ class AuthSession(Base):
 __all__ = [
     "AuditLog",
     "AuthSession",
+    "LocalCredential",
     "EnvironmentType",
     "GuacamoleLaunchIntent",
     "GuacamoleLaunchIntentStatus",
@@ -763,6 +848,8 @@ __all__ = [
     "SyncRun",
     "SyncRunStatus",
     "User",
+    "UserIdentity",
+    "UserIdentityProvider",
     "UserRole",
     "UserStatus",
     "OAuthState",

@@ -28,6 +28,7 @@
 | R-020 | 远程环境接口与前端客户端尚未完成联调 | 中 | 中 | 前端仍向PATCH请求发送已废弃的`hospital_id`字段，或详情/CRUD联调失败 | INT-003与FE-001已完成本地契约回验；17项前端测试、44项后端测试及静态门禁通过；受控环境联调仍按阶段计划执行 | CLOSED |
 | R-021 | QA-001 公司Ubuntu MySQL运行时并发与事务门禁尚未执行 | 中 | 高 | 个人电脑 Docker MySQL 8.4 已通过，但公司Ubuntu精确运行时证据尚未取得，或双连接竞争可能失败 | 在公司Ubuntu受控数据库执行精确测试并回传脱敏结论；本地PASS不能关闭现场风险 | OPEN |
 | R-022 | Windows打包导致Ubuntu部署文本CRLF | 高 | 高 | r5入口脚本、r6/r7 Compose YAML均受CRLF影响，Ubuntu可能报`set: pipefail`或误判Compose隔离；r5/r6/r7均作废 | 已在提交`8fd0fb6`中统一规范Shell、Compose YAML和配置模板为LF；r8完成字节级、Manifest/SHA和公司Ubuntu入口/部署/验证验收；最终r9按最新冻结提交重包 | CLOSED |
+| R-023 | P2-002管理员刷新接口缺少可用的受控登录会话 | 高 | 高 | 公司Ubuntu `validate`/`status`通过但真实管理员API返回401；首版真实Feishu OAuth延期且没有本地账号入口 | 由INT-004提供一次性管理员引导、本地登录、用户管理和审计；INT-004现场验证通过前，P2-002业务路径保持PENDING，不用401替代Proxmox证据 | MITIGATED_BY_PLAN |
 
 ## 风险评审规则
 

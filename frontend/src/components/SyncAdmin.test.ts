@@ -22,6 +22,8 @@ const operator = {
 function baseApi(overrides: Partial<PlatformApi> = {}): PlatformApi {
   return {
     getCurrentUser: vi.fn(),
+    loginLocal: vi.fn(),
+    changePassword: vi.fn(),
     listHospitals: vi.fn(),
     getHospital: vi.fn(),
     listSyncRuns: vi.fn().mockResolvedValue([]),

@@ -15,6 +15,8 @@ const user = {
 function apiWith(listHospitals: PlatformApi['listHospitals']): PlatformApi {
   return {
     getCurrentUser: vi.fn(),
+    loginLocal: vi.fn(),
+    changePassword: vi.fn(),
     listHospitals,
     getHospital: vi.fn(),
     listSyncRuns: vi.fn(),

@@ -2,7 +2,7 @@
 
 更新时间：2026-08-01
 总体状态：Phase 0 PASS WITH FOLLOW-UP（已退出）
-当前阶段：Phase 2 — 工作空间闭环
+当前阶段：Phase 2 — 工作空间闭环（INT-004认证前置补齐中）
 健康度：黄色（P2-001 MySQL 8.4 运行时门禁已通过；P2-002/P2-003 外部适配器门禁仍待执行）
 
 ## 已完成
@@ -11,6 +11,7 @@
 - 形成 V0.2 产品、架构、调度、集成、安全和验收文档。
 - V1业务数据库已按D-020/ADR-0025确定为MySQL 8.4 LTS；Guacamole POC独立MySQL 8.0暂时保留。
 - 当前主会话确定为项目经理/产品负责人会话。
+- 按D-031启动INT-004：首版先提供本地账号密码登录和后台用户管理；飞书OAuth真实登录、域账号登录延期，不改变飞书医院主数据同步。
 - 建立路线图、待办、决策和风险管理机制。
 - 已初始化 Git `main` 分支、项目级 Codex 协作约束和首次基线提交。
 - 已生成基础设施与网络 POC 任务书及信息收集模板。
@@ -44,8 +45,8 @@
 - 用户确认 r4 已在公司 Ubuntu 完成真实 MySQL 8.4 迁移、回滚、并发约束和备份恢复验收；DEV-002 技术验收通过，R-019 已关闭。原始运行数据不回传个人仓库，仅保留脱敏结论。
 - 2026-07-31已完成公司Ubuntu Docker Hub网络检查：DNS可解析，但Registry HTTPS被重置、Auth HTTPS超时；在线拉取方案确认不可用，记录见`docs/development/DEV-001-IMG-network-check-20260731.md`。
 - DEV-001已最终验收；旧包曾使用一次性`COMPOSE_PROFILES=validation` workaround，修复后的精确新包已无需该变量并通过默认`deploy`和`validate`。
-- DEV-002关闭后已完成 P1 基础能力批次：INT-002已完成公司 Ubuntu 真实 Base 同步，INT-001真实OAuth按D-030延期，FE-001与INT-003本地实现完成，QA-001本地质量基线转为P2门禁；本批不进入 Proxmox/Guacamole 工作空间闭环。
-- INT-001 已完成本地实现并合入 `main`（`770d07f`）：OAuth provider、state 校验、用户幂等映射、禁用用户拒绝、服务端会话、登出、审计和脱敏测试已完成；本地门禁为 25 passed、6 skipped。按D-030，真实OAuth登录延期，个人电脑继续使用Fake provider验证业务，公司Ubuntu首版不进行人工登录。
+- DEV-002关闭后已完成 P1 基础能力批次：INT-002已完成公司 Ubuntu 真实 Base 同步，INT-001真实OAuth按D-031延期，FE-001与INT-003本地实现完成，QA-001本地质量基线转为P2门禁；本批不进入 Proxmox/Guacamole 工作空间闭环。
+- INT-001 已完成本地实现并合入 `main`（`770d07f`）：OAuth provider、state 校验、用户幂等映射、禁用用户拒绝、服务端会话、登出、审计和脱敏测试已完成；本地门禁为 25 passed、6 skipped。按D-031，真实OAuth登录延期，首版先使用本地账号，个人电脑可继续使用Fake provider验证OAuth架构。
 - INT-002 已完成本地实现并合入 `main`（`b7ea038`、`7707f4b`、`7a8bdf1`），并于2026-08-01完成公司 Ubuntu 受控联调：飞书 Base 全量读取4373条，首次新增4373条，重复同步更新4373条，失败均为0，状态均为 `SUCCEEDED`；主线门禁为36 passed、6 skipped，Ruff和mypy通过。按D-030，首版保留真实Base同步，sync-worker启动即执行并每小时执行，不提供需要登录的手动同步入口。
 - INT-003 已完成本地实现并合入 `main`（`f0d0b44`、`ce84493`）：远程环境详情、列表、管理员创建/修改、同步缓存边界、状态过滤、审计、敏感字段不回显和并发写入校验已完成；主线门禁为44 passed、6 skipped，Ruff、format和mypy通过。
 - FE-001 已完成本地实现并合入 `main`（`cbbc6a0`、`89c3f9b`、`bdad8b5`、`17ff6ad`）：医院目录、详情、管理员扩展配置、分页错误恢复、401会话处理及PATCH契约回验已完成；主线门禁为17 tests passed，typecheck、lint和build通过。真实飞书配置、公司环境联调仍待验证。
@@ -60,7 +61,8 @@
 
 ## 下一步
 
-1. 在公司 Ubuntu/受控环境执行 P2-002 的 Proxmox 只读 Token、HTTPS 证书/网络、单 VM 刷新和 fail-closed 现场验证。
+1. 完成 INT-004 本地账号认证与用户管理，并在公司 Ubuntu 以脱敏管理员账号完成登录/管理员API验证。
+2. 在公司 Ubuntu/受控环境执行 P2-002 的 Proxmox 只读 Token、HTTPS 证书/网络、单 VM 刷新和 fail-closed 现场验证。
 2. 在公司 Ubuntu/受控环境执行 P2-003 Guacamole 连接映射与会话适配器的真实网关联调，覆盖连接、断开、重复连接、租约释放和失败重试；本地实现已合入主线 `3ba3ab6`，不得绕过医院堡垒机或实现资产级代理。
 3. 正式上架后按最终报告第9节执行换IP强制复验，并在医院联调前关闭D-024所列FOLLOW_UP门禁。
 
@@ -80,7 +82,7 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - P2-002 本地只读实现已合入主线 `6efb353`；公司 Proxmox Token、网络/证书、MySQL 8.4 迁移门禁和医院网络仍无 Phase 2 现场证据。
 - 主线 `mypy backend/app` 仍有两个既有基线类型错误（`app/core/config.py` 的 `Settings` 构造、`app/api/sync.py` 的响应类型）；本次 P2-001 未引入，需单独修复后再恢复全量类型门禁。
 - r5/r6/r7 交付包已作废并保留失败记录；后续必须使用带完整部署文本门禁、Manifest/SHA和源码绑定的最终r9包。r8的验收结果保留为证据，但不作为最新主线交付包。
-- 首版认证边界已按D-030确认：不新增本地密码认证；OAuth保留架构但延期，真实Base同步仍为首版受控验收范围。
+- 首版认证边界已按D-031更新：本地账号密码登录为首版可用入口；飞书OAuth真实登录和域账号登录延期；真实Base同步仍为首版受控验收范围。
 
 ## Phase 2正在推进
 

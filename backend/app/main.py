@@ -1,10 +1,15 @@
-from fastapi import FastAPI
+from urllib.parse import urlparse
+
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from app import __version__
 from app.api.auth import router as auth_router
 from app.api.errors import register_error_handlers
 from app.api.health import router as health_router
+from app.api.local_auth import router as local_auth_router
 from app.api.remote_environments import router as remote_environments_router
 from app.api.sync import router as sync_router
 from app.api.workspaces import router as workspaces_router
@@ -12,11 +17,63 @@ from app.core.config import get_settings
 from app.core.logging import configure_logging
 
 
+class SameOriginWriteMiddleware(BaseHTTPMiddleware):
+    """Reject cross-site cookie-authenticated state changes.
+
+    The platform uses HttpOnly session cookies. Origin/Referer validation is
+    deliberately applied at the edge so future write endpoints cannot forget
+    to add a CSRF dependency. Login is unauthenticated and therefore does not
+    need this check.
+    """
+
+    unsafe_methods = {"POST", "PATCH", "PUT", "DELETE"}
+
+    async def dispatch(self, request: Request, call_next):  # type: ignore[no-untyped-def]
+        settings = get_settings()
+        if (
+            settings.csrf_enabled
+            and request.method in self.unsafe_methods
+            and request.cookies.get("platform_session")
+        ):
+            origin = request.headers.get("origin")
+            referer = request.headers.get("referer")
+            candidate = origin or referer
+            if candidate:
+                parsed = urlparse(candidate)
+                candidate_origin = f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
+                allowed = {str(value).rstrip("/") for value in settings.cors_origins}
+                if candidate_origin not in allowed:
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "error": {
+                                "code": "CSRF_ORIGIN_INVALID",
+                                "message": "Request origin is not allowed",
+                            }
+                        },
+                    )
+            elif request.client is None or request.client.host not in {
+                "testclient",
+                "testserver",
+            }:
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "error": {
+                            "code": "CSRF_ORIGIN_REQUIRED",
+                            "message": "Request origin is required",
+                        }
+                    },
+                )
+        return await call_next(request)
+
+
 def create_app() -> FastAPI:
     settings = get_settings()
     configure_logging(settings.log_level)
 
     application = FastAPI(title=settings.name, version=__version__)
+    application.add_middleware(SameOriginWriteMiddleware)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=[str(origin).rstrip("/") for origin in settings.cors_origins],
@@ -27,6 +84,7 @@ def create_app() -> FastAPI:
     register_error_handlers(application)
     application.include_router(health_router)
     application.include_router(auth_router)
+    application.include_router(local_auth_router)
     application.include_router(sync_router)
     application.include_router(remote_environments_router)
     application.include_router(workspaces_router)

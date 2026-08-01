@@ -7,7 +7,7 @@ param(
     [string]$OutputDirectory = '.\artifacts',
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9.-]+$')]
     [string]$PackageName = 'P2-Phase2-AppRuntime',
-    [string]$AlembicHead = '20260801_0009'
+    [string]$AlembicHead = '20260801_0010'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -50,12 +50,14 @@ try {
     Copy-TrackedTree 'backend'; Copy-TrackedTree 'deploy/app-runtime'
     @(
         'docs/development/APP-RUNTIME-CONTROLLED-RUNBOOK.md',
+        'docs/development/INT-004-controlled-runbook.md',
         'docs/development/INT-002-controlled-runbook.md',
         'docs/development/P2-002-PROXMOX-CONTROLLED-RUNBOOK.md',
         'docs/development/P2-003-Guacamole-controlled-runbook.md',
         'docs/development/P2-CONTROLLED-VALIDATION-PLAN.md',
         'docs/tasks/INT-001-飞书OAuth登录.md',
         'docs/tasks/INT-002-飞书医院主数据同步.md',
+        'docs/tasks/INT-004-本地账号认证与用户管理.md',
         'docs/tasks/P2-002-Proxmox-VM状态适配器.md',
         'docs/tasks/P2-003-Guacamole连接映射与会话适配器.md'
     ) | ForEach-Object { Copy-TrackedFile $_ }
@@ -127,14 +129,14 @@ try {
         'bash deploy/app-runtime/scripts/ubuntu-deploy.sh status',
         '```',
         '',
-        '`validate` 只验证 API、MySQL 和 Alembic 运行状态；OAuth人工登录按D-030延期，真实 Base 同步、P2-002 和 P2-003 受控验证必须按包内对应手册逐项执行。',
+        '`validate` 只验证 API、MySQL 和 Alembic 运行状态；首版本地账号首次管理员引导和登录按D-031执行，详细步骤见 `docs/development/INT-004-controlled-runbook.md`；真实 OAuth/域账号登录延期；真实 Base 同步、P2-002 和 P2-003 受控验证必须按包内对应手册逐项执行。',
         '',
         '## 5. 禁止事项与结果回传',
         '',
         '- 不执行 `docker pull`、`docker build`、宿主机 Python/Node 安装或手工启动 API。',
         '- 不执行 `down -v`，保留 `app-mysql84-data`。',
         '- 回传仅包含脱敏的命令结果、版本、状态、错误码和证据文件名；不得包含 Token、Secret、Cookie、IP、域名、医院名称或完整配置。',
-        '- OAuth人工登录按D-030延期；Ubuntu现场 Base 同步完成前，本包状态为 `PENDING`，不能写成现场通过。'
+        '- 真实飞书 OAuth/域账号登录按D-031延期；Ubuntu现场 Base 同步完成前，本包状态为 `PENDING`，不能写成现场通过。'
     )
     $readme = ($readmeLines -join "`n") + "`n"
     [IO.File]::WriteAllText((Join-Path $stageRoot 'APP-RUNTIME-DELIVERY-README.md'), $readme, $utf8NoBom)

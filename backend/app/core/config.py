@@ -39,8 +39,17 @@ class Settings(BaseSettings):
     feishu_sync_interval_seconds: int = Field(default=3600, ge=60, le=86_400)
     feishu_allowed_tenant_keys: list[str] = []
     auth_state_ttl_seconds: int = 600
-    auth_session_ttl_seconds: int = 28800
+    auth_session_ttl_seconds: int = 86_400
     auth_cookie_secure: bool = True
+    local_password_enabled: bool = True
+    # Kept enabled for the existing Fake provider tests; controlled/company
+    # deployments set APP_FEISHU_OAUTH_ENABLED=false until real OAuth is ready.
+    feishu_oauth_enabled: bool = True
+    ldap_enabled: bool = False
+    local_password_min_length: int = Field(default=12, ge=12, le=128)
+    local_login_max_attempts: int = Field(default=5, ge=1, le=20)
+    local_login_lock_seconds: int = Field(default=900, ge=60, le=86_400)
+    csrf_enabled: bool = True
     admin_feishu_user_ids: list[str] = []
     workspace_lease_ttl_seconds: int = Field(default=14_400, ge=60, le=86_400)
     workspace_disconnect_grace_seconds: int = Field(default=900, ge=60, le=86_400)

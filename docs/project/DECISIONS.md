@@ -35,7 +35,8 @@
 | D-027 | ACCEPTED | 个人电脑Docker Desktop作为Phase 1受控镜像构建与本地容器验证环境 | Docker Desktop 4.84.0、Docker Engine 29.6.2、Buildx 0.35.0、WSL2/Linux containers和`linux/amd64`能力已验证；仅使用脱敏代码和测试数据，不连接公司/医院网络；构建产物仍须通过版本化镜像ZIP、Manifest和SHA-256交付，公司Ubuntu只导入运行 |
 | D-028 | ACCEPTED | 公司侧每个阶段只接收一个总交付ZIP | 总ZIP内包含代码、离线镜像物料、部署/校验/回滚说明、Manifest和SHA-256；个人电脑与公司工作机之间不再并行传输多个代码/镜像压缩包，Ubuntu仍只执行离线导入和运行验收 |
 | D-029 | ACCEPTED | V1业务库UUID统一使用MySQL `BINARY(16)` | ADR-0026已确定应用层使用Python `uuid.UUID`，迁移、外键、索引和审计对象ID保持同一物理类型；任何改为字符串必须另行ADR和数据迁移 |
-| D-030 | ACCEPTED | 首版保留飞书OAuth架构但延期真实登录联调；保留真实Base医院同步 | 首批仅需验证业务和同步链路；个人电脑使用Fake provider验证登录后业务，公司Ubuntu不启用人工登录；Base同步使用受控应用凭据，容器启动立即同步并每小时同步，不提供需要登录的手动同步入口；不新增本地密码账号体系 |
+| D-030 | SUPERSEDED | 首版保留飞书OAuth架构但延期真实登录联调；保留真实Base医院同步 | 认证入口部分由D-031替代；真实Base同步仍保留，按D-030的受控应用凭据、启动同步和周期同步规则执行 |
+| D-031 | ACCEPTED | V1首版采用本地账号密码登录，保留飞书OAuth/域账号登录架构但延期真实接入 | 首批用户不超过10人且受控域名/域账号暂不可用；先用后台创建的本地账号验证业务与P2管理员流程。默认管理员通过空库一次性CLI引导创建，不使用固定默认密码；密码Argon2id哈希、最小12字符、绝对会话24小时不滑动续期、5次失败锁定15分钟；管理员可创建/禁用/解锁/重置用户，系统始终保留至少一个有效管理员。身份模型使用users + user_identities + local_credentials，不自动合并外部身份；Cookie写操作启用Origin/Referer CSRF校验。飞书医院主数据同步不受本决策影响 |
 
 ## 待决策事项
 

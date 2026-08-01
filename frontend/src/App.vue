@@ -2,7 +2,6 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 
 import {
-  getLoginUrl,
   isAuthenticationError,
   isDisabledUserError,
   isPermissionError,
@@ -21,6 +20,14 @@ const authState = ref<
   'loading' | 'ready' | 'signed-out' | 'disabled' | 'forbidden' | 'error'
 >('loading')
 const authError = ref('')
+const loginUsername = ref('')
+const loginPassword = ref('')
+const loginSubmitting = ref(false)
+const loginError = ref('')
+const currentPassword = ref('')
+const newPassword = ref('')
+const passwordSubmitting = ref(false)
+const passwordError = ref('')
 const route = useRouter()
 
 async function loadSession() {
@@ -49,7 +56,36 @@ async function loadSession() {
 function handleSessionExpired() {
   if (authState.value === 'signed-out') return
   authState.value = 'signed-out'
-  window.location.assign(getLoginUrl())
+  user.value = null
+}
+
+async function submitLocalLogin() {
+  loginSubmitting.value = true
+  loginError.value = ''
+  try {
+    await platformApi.loginLocal(loginUsername.value, loginPassword.value)
+    loginPassword.value = ''
+    await loadSession()
+  } catch (error) {
+    loginError.value = error instanceof Error ? error.message : '登录失败'
+  } finally {
+    loginSubmitting.value = false
+  }
+}
+
+async function submitPasswordChange() {
+  passwordSubmitting.value = true
+  passwordError.value = ''
+  try {
+    await platformApi.changePassword(currentPassword.value, newPassword.value)
+    currentPassword.value = ''
+    newPassword.value = ''
+    await loadSession()
+  } catch (error) {
+    passwordError.value = error instanceof Error ? error.message : '修改密码失败'
+  } finally {
+    passwordSubmitting.value = false
+  }
 }
 
 function routeLabel(): string {
@@ -108,7 +144,7 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
       <StatePanel
         v-if="authState === 'loading'"
         title="正在确认登录状态"
-        message="请稍候，正在读取飞书登录态。"
+        message="请稍候，正在读取平台登录态。"
       />
       <StatePanel
         v-else-if="authState === 'error'"
@@ -130,10 +166,54 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
         @retry="loadSession"
       />
       <section v-else-if="authState === 'signed-out'" class="signed-out-panel">
-        <p class="eyebrow">需要登录</p>
-        <h1>正在跳转到飞书登录</h1>
-        <p class="muted">如果页面没有自动跳转，请重新打开登录入口。</p>
-        <a class="primary-button inline-button" :href="getLoginUrl()">打开飞书登录</a>
+        <p class="eyebrow">本地账号登录</p>
+        <h1>进入远程运维平台</h1>
+        <p class="muted">使用管理员创建的本地账号登录。飞书 OAuth 和域账号将在后续版本接入。</p>
+        <form class="environment-form" @submit.prevent="submitLocalLogin">
+          <label class="full-width">
+            用户名
+            <input v-model="loginUsername" autocomplete="username" required>
+          </label>
+          <label class="full-width">
+            密码
+            <input
+              v-model="loginPassword"
+              type="password"
+              autocomplete="current-password"
+              required
+            >
+          </label>
+          <p v-if="loginError" class="form-error">{{ loginError }}</p>
+          <div class="form-actions">
+            <button class="primary-button" type="submit" :disabled="loginSubmitting">
+              {{ loginSubmitting ? '登录中…' : '账号密码登录' }}
+            </button>
+          </div>
+        </form>
+      </section>
+      <section
+        v-else-if="authState === 'ready' && user && user.password_change_required"
+        class="signed-out-panel"
+      >
+        <p class="eyebrow">首次登录</p>
+        <h1>请先修改密码</h1>
+        <p class="muted">管理员初始化或重置密码后，必须先设置新的个人密码。</p>
+        <form class="environment-form" @submit.prevent="submitPasswordChange">
+          <label class="full-width">
+            当前密码
+            <input v-model="currentPassword" type="password" autocomplete="current-password" required>
+          </label>
+          <label class="full-width">
+            新密码
+            <input v-model="newPassword" type="password" autocomplete="new-password" required>
+          </label>
+          <p v-if="passwordError" class="form-error">{{ passwordError }}</p>
+          <div class="form-actions">
+            <button class="primary-button" type="submit" :disabled="passwordSubmitting">
+              {{ passwordSubmitting ? '保存中…' : '保存新密码' }}
+            </button>
+          </div>
+        </form>
       </section>
       <HospitalDirectory
         v-else-if="user && route.name === 'directory'"

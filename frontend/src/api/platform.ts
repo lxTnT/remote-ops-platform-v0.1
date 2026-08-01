@@ -19,6 +19,8 @@ export interface CurrentUser {
   name: string
   role: UserRole
   status: UserStatus
+  auth_provider?: 'LOCAL' | 'FEISHU' | 'LDAP' | null
+  password_change_required?: boolean
 }
 
 export interface Hospital {
@@ -176,6 +178,8 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export interface PlatformApi {
   getCurrentUser(): Promise<CurrentUser>
+  loginLocal(username: string, password: string): Promise<CurrentUser>
+  changePassword(currentPassword: string, newPassword: string): Promise<void>
   listHospitals(query: HospitalQuery): Promise<Hospital[]>
   getHospital(id: string): Promise<HospitalDetailsResponse>
   listSyncRuns(offset?: number, limit?: number): Promise<SyncRun[]>
@@ -192,6 +196,27 @@ export interface PlatformApi {
 
 export const platformApi: PlatformApi = {
   getCurrentUser: () => request<CurrentUser>('/api/v1/auth/me'),
+
+  loginLocal: async (username, password) => {
+    const result = await request<{ authenticated: boolean; user: CurrentUser }>(
+      '/api/v1/auth/local/login',
+      {
+        method: 'POST',
+        body: JSON.stringify({ username, password }),
+      },
+    )
+    return result.user
+  },
+
+  changePassword: async (currentPassword, newPassword) => {
+    await request<{ changed: boolean }>('/api/v1/auth/local/change-password', {
+      method: 'POST',
+      body: JSON.stringify({
+        current_password: currentPassword,
+        new_password: newPassword,
+      }),
+    })
+  },
 
   listHospitals: (query) =>
     request<Hospital[]>(

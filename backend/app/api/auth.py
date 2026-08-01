@@ -23,7 +23,16 @@ from app.auth.provider import (
     HttpFeishuProvider,
 )
 from app.core.config import Settings, get_settings
-from app.db.models import AuditLog, AuthSession, OAuthState, User, UserRole, UserStatus
+from app.db.models import (
+    AuditLog,
+    AuthSession,
+    OAuthState,
+    User,
+    UserIdentity,
+    UserIdentityProvider,
+    UserRole,
+    UserStatus,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +48,8 @@ class CurrentUserResponse(BaseModel):
     name: str
     role: UserRole
     status: UserStatus
+    auth_provider: UserIdentityProvider | None = None
+    password_change_required: bool = False
 
 
 class LogoutResponse(BaseModel):
@@ -73,10 +84,11 @@ def _audit(
     actor_user_id: object | None = None,
     object_id: object | None = None,
     reason: str | None = None,
+    provider: str = "feishu",
 ) -> None:
     """Write only fixed event metadata; never write OAuth inputs or provider tokens."""
 
-    summary = {"provider": "feishu"}
+    summary = {"provider": provider}
     if reason is not None:
         summary["reason"] = reason
     session.add(
@@ -100,6 +112,7 @@ def _fail(
     status_code: int,
     reason: str,
     actor_user_id: object | None = None,
+    provider: str = "feishu",
 ) -> NoReturn:
     session.rollback()
     try:
@@ -110,6 +123,7 @@ def _fail(
             result="FAILURE",
             actor_user_id=actor_user_id,
             reason=reason,
+            provider=provider,
         )
         session.commit()
     except Exception:
@@ -143,12 +157,18 @@ def _set_session_cookie(response: Response, token: str, settings: Settings) -> N
     )
 
 
-def _user_response(user: User) -> CurrentUserResponse:
+def _user_response(
+    user: User, *, auth_provider: UserIdentityProvider | None = None
+) -> CurrentUserResponse:
     return CurrentUserResponse(
         id=str(user.id),
         name=user.name,
         role=user.role,
         status=user.status,
+        auth_provider=auth_provider,
+        password_change_required=bool(
+            user.local_credentials is not None and user.local_credentials.password_must_change
+        ),
     )
 
 
@@ -159,6 +179,8 @@ def feishu_login(
     provider: ProviderDependency,
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> RedirectResponse:
+    if not settings.feishu_oauth_enabled:
+        raise AppError("AUTH_PROVIDER_DISABLED", "Authentication provider is disabled", 404)
     state = secrets.token_urlsafe(32)
     try:
         authorization_url = provider.authorization_url(state)
@@ -208,6 +230,8 @@ def feishu_callback(
     code: Annotated[str | None, Query(max_length=4096)] = None,
     error: Annotated[str | None, Query(max_length=128)] = None,
 ) -> JSONResponse:
+    if not settings.feishu_oauth_enabled:
+        raise AppError("AUTH_PROVIDER_DISABLED", "Authentication provider is disabled", 404)
     state_cookie = request.cookies.get(OAUTH_STATE_COOKIE)
     if not state or not state_cookie or not secrets.compare_digest(state, state_cookie):
         _fail(
@@ -285,6 +309,15 @@ def feishu_callback(
         select(User).where(User.feishu_user_id == identity.feishu_user_id).with_for_update()
     )
     if user is None:
+        identity_user_id = session.scalar(
+            select(UserIdentity.user_id).where(
+                UserIdentity.provider == UserIdentityProvider.FEISHU,
+                UserIdentity.external_id == identity.feishu_user_id,
+            )
+        )
+        if identity_user_id is not None:
+            user = session.scalar(select(User).where(User.id == identity_user_id).with_for_update())
+    if user is None:
         role = (
             UserRole.ADMIN
             if identity.feishu_user_id in set(settings.admin_feishu_user_ids)
@@ -298,6 +331,13 @@ def feishu_callback(
         )
         session.add(user)
         session.flush()
+        session.add(
+            UserIdentity(
+                user_id=user.id,
+                provider=UserIdentityProvider.FEISHU,
+                external_id=identity.feishu_user_id,
+            )
+        )
     elif user.status == UserStatus.DISABLED:
         _fail(
             session,
@@ -309,12 +349,27 @@ def feishu_callback(
         )
     else:
         user.name = identity.name
+        if not session.scalar(
+            select(UserIdentity.id).where(
+                UserIdentity.user_id == user.id,
+                UserIdentity.provider == UserIdentityProvider.FEISHU,
+                UserIdentity.external_id == identity.feishu_user_id,
+            )
+        ):
+            session.add(
+                UserIdentity(
+                    user_id=user.id,
+                    provider=UserIdentityProvider.FEISHU,
+                    external_id=identity.feishu_user_id,
+                )
+            )
 
     user.last_login_at = _now()
     raw_session_token = secrets.token_urlsafe(48)
     auth_session = AuthSession(
         token_hash=_hash_secret(raw_session_token),
         user_id=user.id,
+        provider=UserIdentityProvider.FEISHU,
         expires_at=_now() + timedelta(seconds=settings.auth_session_ttl_seconds),
     )
     session.add(auth_session)
@@ -336,7 +391,9 @@ def feishu_callback(
     json_response = JSONResponse(
         status_code=200,
         content={
-            "user": _user_response(user).model_dump(mode="json"),
+            "user": _user_response(user, auth_provider=UserIdentityProvider.FEISHU).model_dump(
+                mode="json"
+            ),
             "authenticated": True,
         },
         headers={"Cache-Control": "no-store"},
@@ -373,6 +430,21 @@ def get_current_user(request: Request, session: DBSession) -> User:
     """Dependency for protected routes outside the authentication router."""
 
     _session, user = _current_user(session, request)
+    if (
+        user.local_credentials is not None
+        and user.local_credentials.password_must_change
+        and request.url.path
+        not in {
+            "/api/v1/auth/me",
+            "/api/v1/auth/local/change-password",
+            "/api/v1/auth/logout",
+        }
+    ):
+        raise AppError(
+            "PASSWORD_CHANGE_REQUIRED",
+            "Password change is required",
+            status_code=403,
+        )
     return user
 
 
@@ -385,8 +457,8 @@ def require_admin(request: Request, session: DBSession) -> User:
 
 @router.get("/me", response_model=CurrentUserResponse, summary="Get current platform user")
 def current_user(request: Request, session: DBSession) -> CurrentUserResponse:
-    user = get_current_user(request, session)
-    return _user_response(user)
+    auth_session, user = _current_user(session, request)
+    return _user_response(user, auth_provider=auth_session.provider)
 
 
 @router.post("/logout", response_model=LogoutResponse, summary="End current platform session")

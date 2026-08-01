@@ -25,11 +25,24 @@ bash deploy/app-runtime/scripts/ubuntu-deploy.sh status
 
 Do not run `docker pull`, `docker build`, or install Python/Node on Ubuntu.
 The package imports its `linux/amd64` image TARs. Do not run `down -v`; the
-`app-mysql84-data` volume is preserved. Per D-030, real Feishu OAuth login is
-deferred; controlled Base synchronization remains in scope and is `PENDING`
+`app-mysql84-data` volume is preserved. Per D-031, local account login is the
+initial authentication path; real Feishu OAuth and domain login are deferred.
+Controlled Base synchronization remains in scope and is `PENDING`
 until the controlled values and network evidence are supplied. Proxmox and
 Guacamole real-provider checks remain `FOLLOW_UP` until their controlled
 environment evidence is collected.
+
+After the first successful deployment and migration, create the first admin
+only on an empty database. The command prompts for the password twice and
+never prints or stores it in the package:
+
+```bash
+docker compose --env-file .env -f deploy/app-runtime/docker-compose.yml \
+  exec -it api python -m app.cli bootstrap-admin --username admin
+```
+
+The first login must change the temporary password. Do not put a password in
+`.env`, shell history, Git, or returned evidence.
 
 Rollback is intentionally explicit and destructive to schema state:
 

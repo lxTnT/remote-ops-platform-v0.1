@@ -16,13 +16,14 @@ trap on_error ERR
 
 usage() {
   cat <<'EOF'
-Usage: ubuntu-deploy.sh [preflight|deploy|migrate|validate|status|rollback|down|help]
+Usage: ubuntu-deploy.sh [preflight|deploy|migrate|validate|status|bootstrap-admin|rollback|down|help]
 
 preflight  Check Ubuntu, Docker, Compose, protected .env and package boundaries.
 deploy     Verify/load offline images, start MySQL, migrate, then start API/sync.
 migrate    Apply Alembic head without changing application service state.
 validate   Check service health, API liveness and Alembic current revision.
 status     Show service status (read-only).
+bootstrap-admin  Interactively create the first admin on an empty database.
 rollback   Stop API/sync and downgrade only when ROLLBACK_TARGET is explicitly set.
 down       Stop services and preserve app-mysql84-data.
 EOF
@@ -98,6 +99,11 @@ validate() {
 
 status() { run_preflight; compose ps; printf 'ACTION: status\nRESULT: PASS\n'; }
 
+bootstrap_admin() {
+  run_preflight
+  compose exec api python -m app.cli bootstrap-admin --username admin
+}
+
 rollback() {
   run_preflight
   [[ -n "${ROLLBACK_TARGET:-}" ]] || fail 'set ROLLBACK_TARGET explicitly; no destructive downgrade is performed by default'
@@ -114,6 +120,7 @@ case "${1:-deploy}" in
   migrate) run_preflight; check_compose; migrate; printf 'ACTION: migrate\nRESULT: PASS\n' ;;
   validate) validate ;;
   status) status ;;
+  bootstrap-admin) bootstrap_admin ;;
   rollback) rollback ;;
   down) down ;;
   help|-h|--help) usage ;;
