@@ -29,6 +29,7 @@ from app.db.models import (
     WorkspaceInstance,
     WorkspaceInstanceStatus,
     WorkspaceLease,
+    WorkspaceLeaseAcquisition,
     WorkspaceLeaseSlot,
     WorkspaceLeaseStatus,
     WorkspacePolicy,
@@ -36,6 +37,7 @@ from app.db.models import (
     utcnow,
 )
 from app.db.session import create_database_engine
+from app.workspaces.service import acquire_lease
 
 pytestmark = pytest.mark.skipif(
     os.getenv("RUN_MYSQL_RUNTIME_TESTS") != "1",
@@ -51,6 +53,8 @@ CORE_TABLES = (
     "workspace_instances",
     "workspace_leases",
     "workspace_lease_slots",
+    "workspace_lease_renewals",
+    "workspace_lease_acquisitions",
     "remote_sessions",
     "audit_logs",
 )
@@ -62,6 +66,8 @@ TIMESTAMP_COLUMNS = {
     "workspace_instances": {"created_at", "updated_at"},
     "workspace_leases": {"created_at", "updated_at"},
     "workspace_lease_slots": {"created_at"},
+    "workspace_lease_renewals": {"created_at"},
+    "workspace_lease_acquisitions": {"created_at"},
     "remote_sessions": {"created_at"},
     "audit_logs": {"occurred_at"},
 }
@@ -101,6 +107,7 @@ def _seed_runtime_rows(
     )
     hospital = Hospital(
         external_hospital_id=f"runtime-hospital-{suffix}",
+        feishu_record_id=f"runtime-record-{suffix}",
         name="Runtime Test Hospital",
         source_status="ACTIVE",
     )
@@ -493,6 +500,90 @@ def test_mysql_lease_slot_concurrent_insert_has_one_winner(mysql_engine: Engine)
             cleanup.execute(
                 delete(WorkspaceLease).where(WorkspaceLease.id.in_([first_id, second_id]))
             )
+            cleanup.execute(delete(WorkspaceInstance).where(WorkspaceInstance.id == instance_id))
+            cleanup.execute(delete(RemoteEnvironment).where(RemoteEnvironment.id == environment_id))
+            cleanup.execute(delete(WorkspacePool).where(WorkspacePool.id == pool_id))
+            cleanup.execute(delete(Hospital).where(Hospital.id == hospital_id))
+            cleanup.execute(delete(User).where(User.id == user_id))
+            cleanup.commit()
+
+
+def test_mysql_acquire_service_two_connections_has_one_winner(mysql_engine: Engine) -> None:
+    """Prove the real scheduler transaction, not only the slot table, races safely."""
+
+    seed_session = Session(mysql_engine)
+    user, hospital, pool, environment, instance = _seed_runtime_rows(seed_session)
+    user_id = user.id
+    hospital_id = hospital.id
+    pool_id = pool.id
+    environment_id = environment.id
+    instance_id = instance.id
+    seed_session.commit()
+    seed_session.close()
+    barrier = threading.Barrier(2)
+
+    def attempt(idempotency_key: str) -> str:
+        with Session(mysql_engine) as session:
+            try:
+                barrier.wait(timeout=15)
+                lease = acquire_lease(
+                    session,
+                    environment_id=environment_id,
+                    user_id=user_id,
+                    duration_minutes=60,
+                    reason="synthetic MySQL race",
+                    idempotency_key=idempotency_key,
+                )
+                return str(lease.id)
+            except Exception as exc:
+                session.rollback()
+                if isinstance(exc, Exception) and getattr(exc, "code", None) == "WORKSPACE_BUSY":
+                    return "WORKSPACE_BUSY"
+                raise
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            outcomes = list(executor.map(attempt, ("mysql-race-1", "mysql-race-2")))
+        assert sum(item == "WORKSPACE_BUSY" for item in outcomes) == 1
+        assert next(item for item in outcomes if item != "WORKSPACE_BUSY")
+        with Session(mysql_engine) as verify_session:
+            assert (
+                verify_session.scalar(
+                    select(func.count())
+                    .select_from(WorkspaceLeaseSlot)
+                    .where(WorkspaceLeaseSlot.workspace_instance_id == instance_id)
+                )
+                == 1
+            )
+            assert (
+                verify_session.scalar(
+                    select(func.count())
+                    .select_from(WorkspaceLease)
+                    .where(WorkspaceLease.workspace_instance_id == instance_id)
+                )
+                == 1
+            )
+    finally:
+        with Session(mysql_engine) as cleanup:
+            lease_ids = list(
+                cleanup.scalars(
+                    select(WorkspaceLease.id).where(
+                        WorkspaceLease.workspace_instance_id == instance_id
+                    )
+                ).all()
+            )
+            cleanup.execute(
+                delete(WorkspaceLeaseSlot).where(
+                    WorkspaceLeaseSlot.workspace_instance_id == instance_id
+                )
+            )
+            cleanup.execute(
+                delete(WorkspaceLeaseAcquisition).where(
+                    WorkspaceLeaseAcquisition.user_id == user_id
+                )
+            )
+            cleanup.execute(delete(WorkspaceLease).where(WorkspaceLease.id.in_(lease_ids)))
+            cleanup.execute(delete(AuditLog).where(AuditLog.actor_user_id == user_id))
             cleanup.execute(delete(WorkspaceInstance).where(WorkspaceInstance.id == instance_id))
             cleanup.execute(delete(RemoteEnvironment).where(RemoteEnvironment.id == environment_id))
             cleanup.execute(delete(WorkspacePool).where(WorkspacePool.id == pool_id))

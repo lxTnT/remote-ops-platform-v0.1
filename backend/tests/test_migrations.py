@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import uuid
 from pathlib import Path
 
 from alembic.config import Config
@@ -33,6 +34,8 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
             "workspace_instances",
             "workspace_leases",
             "workspace_lease_slots",
+            "workspace_lease_renewals",
+            "workspace_lease_acquisitions",
             "remote_sessions",
             "audit_logs",
             "oauth_states",
@@ -43,7 +46,7 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "20260731_0004"
+                == "20260801_0007"
             )
     finally:
         engine.dispose()
@@ -73,3 +76,41 @@ def test_migration_config_uses_utc_session_for_mysql(monkeypatch) -> None:
     get_settings.cache_clear()
     assert get_settings().database_url.get_secret_value().endswith("charset=utf8mb4")
     get_settings.cache_clear()
+
+
+def test_lease_status_migration_translates_legacy_active_rows(tmp_path, monkeypatch) -> None:
+    database_url = f"sqlite:///{(tmp_path / 'legacy-lease.db').as_posix()}"
+    monkeypatch.setenv("APP_DATABASE_URL", database_url)
+    get_settings.cache_clear()
+    config = _alembic_config(database_url)
+    command.upgrade(config, "20260731_0004")
+    lease_id = uuid.uuid4().bytes
+    with create_engine(database_url).begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO workspace_leases "
+                "(id, workspace_instance_id, remote_environment_id, user_id, status, "
+                "started_at, expected_end_at) "
+                "VALUES (:id, :instance_id, :environment_id, :user_id, 'ACTIVE', "
+                "'2026-08-01 00:00:00', '2026-08-01 04:00:00')"
+            ),
+            {
+                "id": lease_id,
+                "instance_id": uuid.uuid4().bytes,
+                "environment_id": uuid.uuid4().bytes,
+                "user_id": uuid.uuid4().bytes,
+            },
+        )
+    command.upgrade(config, "head")
+    engine = create_engine(database_url)
+    try:
+        with engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT status FROM workspace_leases WHERE id = :id"), {"id": lease_id}
+                ).scalar_one()
+                == "LEASED"
+            )
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()
