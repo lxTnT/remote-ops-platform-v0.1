@@ -23,8 +23,9 @@ bash deploy/app-runtime/scripts/ubuntu-deploy.sh status
 
 Do not run `docker pull`, `docker build`, or install Python/Node on Ubuntu.
 The package imports its `linux/amd64` image TARs. Do not run `down -v`; the
-`app-mysql84-data` volume is preserved. Real Feishu OAuth/Base verification is
-`PENDING` until the controlled values and network evidence are supplied.
+`app-mysql84-data` volume is preserved. Per D-030, real Feishu OAuth login is
+deferred; controlled Base synchronization remains in scope and is `PENDING`
+until the controlled values and network evidence are supplied.
 
 Rollback is intentionally explicit and destructive to schema state:
 

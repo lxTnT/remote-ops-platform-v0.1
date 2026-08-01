@@ -113,14 +113,14 @@ bash deploy/app-runtime/scripts/ubuntu-deploy.sh validate
 bash deploy/app-runtime/scripts/ubuntu-deploy.sh status
 ```
 
-`validate` 只验证 API、MySQL 和 Alembic 运行状态；真实飞书 OAuth/Base 联调必须按 `docs/development/APP-RUNTIME-CONTROLLED-RUNBOOK.md` 和 `docs/development/INT-002-controlled-runbook.md` 逐项执行。
+`validate` 只验证 API、MySQL 和 Alembic 运行状态；OAuth人工登录按D-030延期，真实 Base 同步必须按 `docs/development/APP-RUNTIME-CONTROLLED-RUNBOOK.md` 和 `docs/development/INT-002-controlled-runbook.md` 逐项执行。
 
 ## 5. 禁止事项与结果回传
 
 - 不执行 `docker pull`、`docker build`、宿主机 Python/Node 安装或手工启动 API。
 - 不执行 `down -v`，保留 `app-mysql84-data`。
 - 回传仅包含脱敏的命令结果、版本、状态、错误码和证据文件名；不得包含 Token、Secret、Cookie、IP、域名、医院名称或完整配置。
-- Ubuntu 现场验证完成前，本包状态为 `PENDING`，不能写成现场通过。
+- OAuth人工登录按D-030延期；Ubuntu现场 Base 同步完成前，本包状态为 `PENDING`，不能写成现场通过。
 "@
     [IO.File]::WriteAllText((Join-Path $stageRoot 'APP-RUNTIME-DELIVERY-README.md'), $readme, $utf8NoBom)
     $manifestPath = Join-Path $stageRoot 'MANIFEST-SHA256.txt'

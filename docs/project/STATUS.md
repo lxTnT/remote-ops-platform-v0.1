@@ -1,6 +1,6 @@
 # 项目状态
 
-更新时间：2026-07-31
+更新时间：2026-08-01
 总体状态：Phase 0 PASS WITH FOLLOW-UP（已退出）
 当前阶段：Phase 1 — 平台基础
 健康度：黄色（允许基础开发；正式医院联调仍有网络、稳定性和授权门禁）
@@ -45,8 +45,8 @@
 - 2026-07-31已完成公司Ubuntu Docker Hub网络检查：DNS可解析，但Registry HTTPS被重置、Auth HTTPS超时；在线拉取方案确认不可用，记录见`docs/development/DEV-001-IMG-network-check-20260731.md`。
 - DEV-001已最终验收；旧包曾使用一次性`COMPOSE_PROFILES=validation` workaround，修复后的精确新包已无需该变量并通过默认`deploy`和`validate`。
 - DEV-002关闭后已启动下一批 P1 基础能力：INT-001 飞书 OAuth、INT-002 医院主数据同步、FE-001 医院目录/远程环境页面、QA-001 状态机/权限/幂等/并发测试基线。INT-003与FE-001本地实现已完成；INT-001、INT-002和QA-001仍为 `IN_PROGRESS`；本批不进入 Proxmox/Guacamole 工作空间闭环。
-- INT-001 已完成本地实现并合入 `main`（`770d07f`）：OAuth provider、state 校验、用户幂等映射、禁用用户拒绝、服务端会话、登出、审计和脱敏测试已完成；本地门禁为 25 passed、6 skipped。真实飞书应用配置、回调地址和受控环境联调尚未执行，不视为现场验收通过。
-- INT-002 已完成本地实现并合入 `main`（`b7ea038`、`7707f4b`、`7a8bdf1`）：飞书 Base 分页/映射/重试、医院缓存幂等同步、软停用、同步审计、普通用户远程接入可见性、管理员状态筛选及失败收尾已完成；主线门禁为 36 passed、6 skipped，Ruff 和 mypy 通过。真实飞书配置、权限、定时部署和受控环境联调仍待验证，不视为现场验收通过。
+- INT-001 已完成本地实现并合入 `main`（`770d07f`）：OAuth provider、state 校验、用户幂等映射、禁用用户拒绝、服务端会话、登出、审计和脱敏测试已完成；本地门禁为 25 passed、6 skipped。按D-030，真实OAuth登录延期，个人电脑继续使用Fake provider验证业务，公司Ubuntu首版不进行人工登录。
+- INT-002 已完成本地实现并合入 `main`（`b7ea038`、`7707f4b`、`7a8bdf1`）：飞书 Base 分页/映射/重试、医院缓存幂等同步、软停用、同步审计、普通用户远程接入可见性、管理员状态筛选及失败收尾已完成；主线门禁为 36 passed、6 skipped，Ruff 和 mypy 通过。按D-030，首版保留真实Base同步，sync-worker启动即执行并每小时执行，不提供需要登录的手动同步入口。
 - INT-003 已完成本地实现并合入 `main`（`f0d0b44`、`ce84493`）：远程环境详情、列表、管理员创建/修改、同步缓存边界、状态过滤、审计、敏感字段不回显和并发写入校验已完成；主线门禁为44 passed、6 skipped，Ruff、format和mypy通过。
 - FE-001 已完成本地实现并合入 `main`（`cbbc6a0`、`89c3f9b`、`bdad8b5`、`17ff6ad`）：医院目录、详情、管理员扩展配置、分页错误恢复、401会话处理及PATCH契约回验已完成；主线门禁为17 tests passed，typecheck、lint和build通过。真实飞书配置、公司环境联调仍待验证。
 - QA-001 已完成本地质量基线并合入 `main`（`5d906b5`）：状态枚举、租约时间/占用槽位保护、现有认证/同步/远程环境门禁矩阵和运行手册已建立；主线门禁为48 passed、6 skipped，Ruff、format和mypy通过；个人电脑 Docker MySQL 8.4 运行时探针追加验证为6 passed。公司Ubuntu运行时双连接竞争仍为PENDING，Phase 2租约 API 行为尚未实现。
@@ -60,7 +60,7 @@
 
 ## 下一步
 
-1. 在公司Ubuntu受控数据库执行 QA-001 MySQL 运行时并发/事务门禁，并推进 INT-001/INT-002 受控环境联调准备。
+1. 在公司Ubuntu执行应用运行时包：完成MySQL/API/sync-worker健康、迁移和真实Base同步受控验收；OAuth人工登录保持延期。
 2. 正式上架后按最终报告第9节执行换IP强制复验。
 3. 医院联调前关闭D-024所列FOLLOW_UP门禁。
 
@@ -76,6 +76,7 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - 全部目标Windows工作空间的版本生命周期和授权盘点。
 - QA-001 公司Ubuntu MySQL运行时双连接竞争测试尚未执行；个人电脑本地运行时已通过；Phase 2工作空间/租约 API 流程仍待后续实现。
 - r5/r6/r7 交付包已作废并保留失败记录；后续必须使用带完整部署文本门禁、Manifest/SHA和源码绑定的最终r9包。r8的验收结果保留为证据，但不作为最新主线交付包。
+- 首版认证边界已按D-030确认：不新增本地密码认证；OAuth保留架构但延期，真实Base同步仍为首版受控验收范围。
 
 ## 本周建议结果
 

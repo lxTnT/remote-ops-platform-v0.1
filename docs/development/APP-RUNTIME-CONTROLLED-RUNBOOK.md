@@ -14,7 +14,7 @@
 
 ## 判定
 
-本机测试/镜像导出 = `PASS (local/offline only)`；Ubuntu 无真实配置时仅能判 `PENDING`。部署入口的 `validate` 只证明 API 存活、MySQL 健康和 Alembic 当前版本，不声称真实飞书联调通过。
+本机测试/镜像导出 = `PASS (local/offline only)`；Ubuntu 无真实 Base 配置时只能判 `PENDING`。按D-030，OAuth人工登录延期，不作为本包现场门禁；首版现场门禁是 API 存活、MySQL 健康、Alembic 当前版本和真实 Base 同步结果，不得把部署入口 `validate` 单独写成真实飞书同步通过。
 
 ## 回滚
 
