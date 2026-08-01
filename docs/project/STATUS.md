@@ -44,12 +44,12 @@
 - 用户确认 r4 已在公司 Ubuntu 完成真实 MySQL 8.4 迁移、回滚、并发约束和备份恢复验收；DEV-002 技术验收通过，R-019 已关闭。原始运行数据不回传个人仓库，仅保留脱敏结论。
 - 2026-07-31已完成公司Ubuntu Docker Hub网络检查：DNS可解析，但Registry HTTPS被重置、Auth HTTPS超时；在线拉取方案确认不可用，记录见`docs/development/DEV-001-IMG-network-check-20260731.md`。
 - DEV-001已最终验收；旧包曾使用一次性`COMPOSE_PROFILES=validation` workaround，修复后的精确新包已无需该变量并通过默认`deploy`和`validate`。
-- DEV-002关闭后已启动下一批 P1 基础能力：INT-001 飞书 OAuth、INT-002 医院主数据同步、FE-001 医院目录/远程环境页面、QA-001 状态机/权限/幂等/并发测试基线。INT-003与FE-001本地实现已完成；INT-001、INT-002和QA-001仍为 `IN_PROGRESS`；本批不进入 Proxmox/Guacamole 工作空间闭环。
+- DEV-002关闭后已完成 P1 基础能力批次：INT-002已完成公司 Ubuntu 真实 Base 同步，INT-001真实OAuth按D-030延期，FE-001与INT-003本地实现完成，QA-001本地质量基线转为P2门禁；本批不进入 Proxmox/Guacamole 工作空间闭环。
 - INT-001 已完成本地实现并合入 `main`（`770d07f`）：OAuth provider、state 校验、用户幂等映射、禁用用户拒绝、服务端会话、登出、审计和脱敏测试已完成；本地门禁为 25 passed、6 skipped。按D-030，真实OAuth登录延期，个人电脑继续使用Fake provider验证业务，公司Ubuntu首版不进行人工登录。
-- INT-002 已完成本地实现并合入 `main`（`b7ea038`、`7707f4b`、`7a8bdf1`）：飞书 Base 分页/映射/重试、医院缓存幂等同步、软停用、同步审计、普通用户远程接入可见性、管理员状态筛选及失败收尾已完成；主线门禁为 36 passed、6 skipped，Ruff 和 mypy 通过。按D-030，首版保留真实Base同步，sync-worker启动即执行并每小时执行，不提供需要登录的手动同步入口。
+- INT-002 已完成本地实现并合入 `main`（`b7ea038`、`7707f4b`、`7a8bdf1`），并于2026-08-01完成公司 Ubuntu 受控联调：飞书 Base 全量读取4373条，首次新增4373条，重复同步更新4373条，失败均为0，状态均为 `SUCCEEDED`；主线门禁为36 passed、6 skipped，Ruff和mypy通过。按D-030，首版保留真实Base同步，sync-worker启动即执行并每小时执行，不提供需要登录的手动同步入口。
 - INT-003 已完成本地实现并合入 `main`（`f0d0b44`、`ce84493`）：远程环境详情、列表、管理员创建/修改、同步缓存边界、状态过滤、审计、敏感字段不回显和并发写入校验已完成；主线门禁为44 passed、6 skipped，Ruff、format和mypy通过。
 - FE-001 已完成本地实现并合入 `main`（`cbbc6a0`、`89c3f9b`、`bdad8b5`、`17ff6ad`）：医院目录、详情、管理员扩展配置、分页错误恢复、401会话处理及PATCH契约回验已完成；主线门禁为17 tests passed，typecheck、lint和build通过。真实飞书配置、公司环境联调仍待验证。
-- QA-001 已完成本地质量基线并合入 `main`（`5d906b5`）：状态枚举、租约时间/占用槽位保护、现有认证/同步/远程环境门禁矩阵和运行手册已建立；主线门禁为48 passed、6 skipped，Ruff、format和mypy通过；个人电脑 Docker MySQL 8.4 运行时探针追加验证为6 passed。公司Ubuntu运行时双连接竞争仍为PENDING，Phase 2租约 API 行为尚未实现。
+- QA-001 已完成本地质量基线并合入 `main`（`5d906b5`）：状态枚举、租约时间/占用槽位保护、现有认证/同步/远程环境门禁矩阵和运行手册已建立；主线门禁为48 passed、6 skipped，Ruff、format和mypy通过；个人电脑 Docker MySQL 8.4 运行时探针追加验证为6 passed。公司Ubuntu双连接竞争和Phase 2租约 API转为P2门禁，QA-001保留FOLLOW_UP。
 - 最新 QA-001 r5 验证包发现严重交付缺陷：Windows 打包后的 Ubuntu Shell 脚本为 CRLF，导致入口报 `set: pipefail`；随后发现 r6/r7 的 Compose YAML 同样为 CRLF，导致隔离校验误判；r5/r6/r7 均作废。提交`8fd0fb6`已扩展打包器和最终包门禁覆盖全部部署文本；r8已在公司Ubuntu完成部署、验证和状态检查。由于之后新增了项目台账提交，按发布门禁重新生成最终r9包，R-022关闭。
 - 准备10家试点医院兼容矩阵和正式上架网络复验资料。
 - 跟踪正式上架换IP后的网络准入、热点医院验证及全量Windows授权。
@@ -60,7 +60,7 @@
 
 ## 下一步
 
-1. 在公司Ubuntu执行应用运行时包：完成MySQL/API/sync-worker健康、迁移和真实Base同步受控验收；OAuth人工登录保持延期。
+1. 启动P2-001：实现工作空间调度与租约闭环，先完成事务、状态机、并发保护和审计，再接入外部适配器。
 2. 正式上架后按最终报告第9节执行换IP强制复验。
 3. 医院联调前关闭D-024所列FOLLOW_UP门禁。
 
