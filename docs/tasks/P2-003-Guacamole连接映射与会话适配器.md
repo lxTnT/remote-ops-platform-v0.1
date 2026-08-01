@@ -2,9 +2,9 @@
 
 ## 状态
 
-`IN_PROGRESS`
+`FOLLOW_UP`
 
-本任务负责把已存在的工作空间实例、租约和 `RemoteSession` 模型接到受控的 Guacamole 适配边界。个人电脑本地自动化验证不等同于公司 Ubuntu、Guacamole、Proxmox 或医院网络现场验收；真实联调证据取得前，任务不得标记 `DONE`。
+本地实现已合入主线 `3ba3ab6`（实现候选 `9deb986`），负责把已存在的工作空间实例、租约和 `RemoteSession` 模型接到受控的 Guacamole 适配边界。个人电脑本地自动化验证不等同于公司 Ubuntu、Guacamole、Proxmox 或医院网络现场验收；真实联调证据取得前，任务不得标记 `DONE`。
 
 ## 目标
 
