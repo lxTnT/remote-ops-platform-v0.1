@@ -25,9 +25,9 @@ class GuacamoleFailureReason(str, Enum):
 
 @dataclass(frozen=True)
 class GuacamoleLaunch:
-    """Normalized launch result; no Guacamole token or password is exposed."""
+    """Normalized pending-entry result; no session ID/token is exposed."""
 
-    guacamole_session_id: str
+    launch_reference: str
 
 
 class GuacamoleProviderError(Exception):
@@ -40,18 +40,32 @@ class GuacamoleProviderError(Exception):
 
 class GuacamoleProvider(Protocol):
     def launch(
-        self, *, connection_id: str, lease_id: UUID, expires_at: datetime
+        self,
+        *,
+        connection_id: str,
+        lease_id: UUID,
+        launch_reference: str,
+        expires_at: datetime,
     ) -> GuacamoleLaunch:
-        """Create a constrained, short-lived entry for an existing connection."""
+        """Create/replay a constrained, short-lived pending entry.
+
+        ``launch_reference`` is the provider idempotency reference. A gateway
+        must treat retries with the same reference as the same entry.
+        """
 
 
 class UnavailableGuacamoleProvider:
     """Default provider until a controlled Guacamole gateway is configured."""
 
     def launch(
-        self, *, connection_id: str, lease_id: UUID, expires_at: datetime
+        self,
+        *,
+        connection_id: str,
+        lease_id: UUID,
+        launch_reference: str,
+        expires_at: datetime,
     ) -> GuacamoleLaunch:
-        del connection_id, lease_id, expires_at
+        del connection_id, lease_id, launch_reference, expires_at
         raise GuacamoleProviderError(GuacamoleFailureReason.UNAVAILABLE)
 
 
@@ -65,13 +79,18 @@ class FakeGuacamoleProvider:
     ) -> None:
         self.launches = dict(launches or {})
         self.failures = dict(failures or {})
-        self.calls: list[tuple[str, UUID, datetime]] = []
+        self.calls: list[tuple[str, UUID, str, datetime]] = []
         self._sequence = 0
 
     def launch(
-        self, *, connection_id: str, lease_id: UUID, expires_at: datetime
+        self,
+        *,
+        connection_id: str,
+        lease_id: UUID,
+        launch_reference: str,
+        expires_at: datetime,
     ) -> GuacamoleLaunch:
-        self.calls.append((connection_id, lease_id, expires_at))
+        self.calls.append((connection_id, lease_id, launch_reference, expires_at))
         reason = self.failures.get(connection_id)
         if reason is not None:
             raise GuacamoleProviderError(reason)
@@ -79,7 +98,7 @@ class FakeGuacamoleProvider:
         if configured is not None:
             return configured
         self._sequence += 1
-        return GuacamoleLaunch(guacamole_session_id=f"synthetic-guac-session-{self._sequence}")
+        return GuacamoleLaunch(launch_reference=launch_reference)
 
 
 __all__ = [

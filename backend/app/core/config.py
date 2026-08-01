@@ -50,6 +50,8 @@ class Settings(BaseSettings):
     proxmox_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
     proxmox_snapshot_max_age_seconds: int = Field(default=900, ge=1, le=86_400)
     guacamole_event_key: SecretStr | None = None
+    guacamole_launch_ttl_seconds: int = Field(default=300, ge=60, le=3600)
+    guacamole_launch_max_attempts: int = Field(default=3, ge=1, le=5)
     cors_origins: list[AnyHttpUrl] = [
         AnyHttpUrl("http://localhost:5173"),
         AnyHttpUrl("http://127.0.0.1:5173"),

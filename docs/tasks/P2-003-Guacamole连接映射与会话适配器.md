@@ -36,7 +36,9 @@
 - 使用 `WorkspaceInstance.guacamole_connection_id` 作为已有 Guacamole 连接映射；不存在或已停用时拒绝启动并返回稳定错误码。
 - 启动请求必须绑定一个当前用户拥有的有效租约，并校验租约对应的远程环境、工作空间实例和 Proxmox 外部状态门禁。
 - 不创建医院资产目录，不绕过医院堡垒机，不直接代理医院服务器的 SSH/RDP；Guacamole 工作空间内部仍由运维人员按医院现有流程访问 VPN 和 Web 堡垒机。
-- 启动操作必须幂等：同一租约的重复请求不能创建重复平台会话；不同租约不能复用同一活动 Guacamole 会话。
+- 启动操作必须幂等：同一租约和幂等键只创建一条持久化启动意图；不同租约不能复用同一活动 Guacamole 会话。
+- 启动成功只表示受控 provider 已接受可重试的短期启动引用；只有收到并认证的 connect 事件后，才创建 `RemoteSession` 和进入 `IN_USE`。
+- 启动意图必须在 provider 调用前持久化，重试必须复用同一 `launch_reference`；provider 成功但本地后续失败时不得创建第二个外部入口。
 
 ### 3. 会话生命周期
 
@@ -58,6 +60,7 @@
 
 - Guacamole 超时、网络错误、证书失败或非预期响应时，不创建 `RemoteSession`，不把租约标为 `IN_USE`，不释放或重新分配已获取的实例；返回 `GUACAMOLE_UNAVAILABLE` 并保留租约在可重试的当前状态。
 - 失败重试必须有明确上限和幂等键；不得因重试产生多个连接入口或多个 `RemoteSession`。
+- `FAILED` 启动意图在未过期且未达到 `guacamole_launch_max_attempts` 时属于可重试状态；同一幂等键复用原 `launch_reference`，换新幂等键不得绕过该失败意图。达到上限或过期后稳定拒绝。
 - 断线通知缺失时，仍由 P2-001 的续用/释放/过期规则兜底；不得依赖内存状态作为唯一事实来源。
 
 ## 明确不做
@@ -85,6 +88,8 @@
 
 不得返回：Guacamole 管理 Token、连接密码、医院 VPN 凭据、原始 Guacamole 响应。
 
+启动响应不返回 `remote_session_id`；该字段只允许出现在受控内部 connect/disconnect 事件确认中。
+
 ### `RemoteSession`
 
 优先复用现有字段：
@@ -103,7 +108,9 @@
 
 - Fake provider 覆盖成功、未配置、超时、不可用、非预期响应、重复启动、重复连接、断开和伪造事件。
 - `launch` 只允许当前租约持有者，租约不存在、归属不符、已释放/过期/RELEASING 时稳定拒绝。
-- 启动成功只创建一条对应 `RemoteSession` 并使租约进入 `IN_USE`；重复调用不重复创建。
+- 启动成功只创建一条持久化启动意图并保持租约 `LEASED`；只有认证 connect 事件才创建一条对应 `RemoteSession` 并使租约进入 `IN_USE`；重复调用不重复创建 provider 入口或平台启动意图。
+- `CONFIGURING`、`MAINTENANCE`、`DISABLED` 等非 `ENABLED` 远程环境在 launch/connect 两条路径均稳定拒绝，且不改变租约、启动意图或会话状态。
+- 启动请求缺少幂等键、复用幂等键但参数不一致、超过重试上限时稳定拒绝；provider 失败将启动意图标记失败但保留租约可重试状态。
 - 连接/断开事件能正确调用现有 `mark_in_use`、`mark_disconnected` 和 `complete_release` 边界；活动会话阻止普通释放。
 - 同一 `guacamole_session_id` 对应不同租约时拒绝；未知或未授权事件不修改业务状态。
 - 外部不可用时不创建会话、不把租约改成 `IN_USE`、不释放实例、不破坏已有租约/槽位。
@@ -134,8 +141,13 @@
 ## 当前实现与验证记录
 
 - 本地实现已增加 `app/guacamole/provider.py` 的窄协议、`FakeGuacamoleProvider` 和默认 fail-closed provider；业务层没有任意 URL/method passthrough、Guacamole 管理控制台或长期凭据字段。
-- 已增加 `POST /api/v1/leases/{id}/launch`：仅租约持有者可启动，使用 `WorkspaceInstance.guacamole_connection_id`，启动返回平台内部 `remote-session:<UUID>` 引用，不回显 Guacamole session ID、Token、密码或原始响应。
+- 已增加持久化 `guacamole_launch_intents`（MySQL 8.4 Alembic `20260801_0009`）：provider 调用前写入幂等键、请求指纹、短期 `launch_reference` 和重试状态；重试复用同一引用。
+- 已增加 `POST /api/v1/leases/{id}/launch`：仅租约持有者可启动，使用 `WorkspaceInstance.guacamole_connection_id`，启动返回 `PENDING` 的平台内部引用，不回显 `remote_session_id`、Guacamole Token、密码或原始响应；收到 connect 事件前不会创建 `RemoteSession` 或进入 `IN_USE`。
 - 已增加受控内部事件边界 `POST /api/v1/guacamole/events/connect`、`POST /api/v1/guacamole/events/disconnect`，使用 `X-Guacamole-Event-Key` 校验；连接/断开、重复事件、越权、冲突、外部不可用和 Proxmox 外部状态不安全均有稳定错误码及脱敏审计。
+- 缺失或错误事件密钥在 API 层写入 `GUACAMOLE_EVENT_AUTH_REJECTED` 脱敏审计；不记录密钥或请求原文。
 - 已复用 P2-001 的 `mark_in_use`、`mark_disconnected`、`complete_release`：活动 `RemoteSession` 阻止普通释放，断开后进入宽限状态；`RELEASING` 租约在最后一个活动会话断开后完成释放。
-- 本地定向测试：`tests/test_guacamole_adapter.py` 6 passed；Ruff 检查/格式和定向 mypy 通过。主线全量测试与既有类型基线需在合并后复验。
+- provider 失败/超时不会丢弃启动意图：未过期且未达上限时，同一幂等键复用同一个 `launch_reference` 重试；达到上限或意图过期后稳定拒绝。换新幂等键不会绕过可重试失败意图，避免产生第二个外部入口。`FAILED` 表示上次 provider 调用失败，但在上述条件满足时仍是可重试状态。
+- 过期 `FAILED` 意图会先标记为 `EXPIRED` 并写审计，然后立即返回 `GUACAMOLE_LAUNCH_EXPIRED`；即使换用新幂等键也不会创建新意图或调用 provider。
+- 未配置 `guacamole_connection_id` 的启动返回 `GUACAMOLE_NOT_CONFIGURED`，并写入不含密钥/原始响应的脱敏拒绝审计。
+- 本地定向测试：`python -m pytest --import-mode=importlib tests/test_guacamole_adapter.py -q` 为 `16 passed, 1 warning`；Guacamole+迁移定向为 `19 passed, 3 warnings`；全量为 `95 passed, 7 skipped, 3 warnings`。Ruff 检查/格式和 `mypy app` 通过。SQLite 迁移测试覆盖新表，但 MySQL 8.4 运行时证据仍需公司环境复验。
 - 当前默认 provider 仍 fail-closed；未在个人电脑连接公司 Ubuntu、Guacamole、Proxmox 或医院网络。真实 Guacamole provider/gateway 配置、连接/断开受控联调、MySQL 8.4 运行时证据待公司环境执行，任务保持 `FOLLOW_UP`。
