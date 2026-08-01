@@ -46,15 +46,19 @@ function Copy-TrackedFile {
     Copy-Item -LiteralPath $sourcePath -Destination $destinationPath -Force
 }
 
-function Copy-TrackedFileByName {
-    param([string]$NamePattern)
+function Copy-TrackedFileByNameTo {
+    param(
+        [string]$NamePattern,
+        [string]$DestinationRelativePath
+    )
 
     $matches = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'docs') -Recurse -File | Where-Object { $_.Name -like $NamePattern })
     if ($matches.Count -ne 1) {
         throw "Expected exactly one tracked documentation file matching $NamePattern; found $($matches.Count)"
     }
-    $relativePath = $matches[0].FullName.Substring($repoRoot.Length + 1).Replace('\', '/')
-    Copy-TrackedFile $relativePath
+    $destinationPath = Join-Path $stageRoot $DestinationRelativePath
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destinationPath) | Out-Null
+    Copy-Item -LiteralPath $matches[0].FullName -Destination $destinationPath -Force
 }
 
 function Normalize-ShellScriptsToLf {
@@ -108,9 +112,9 @@ try {
     Copy-TrackedTree 'deploy/dev002'
     Normalize-DeploymentTextFilesToLf $stageRoot
     Assert-ShellScriptsUseLf $stageRoot
-    Copy-TrackedFileByName 'ADR-0026-MySQLUUID*.md'
+    Copy-TrackedFileByNameTo 'ADR-0026-MySQLUUID*.md' 'docs/adr/ADR-0026-MySQLUUID.md'
     Copy-TrackedFile 'docs/delivery/DELIVERY-TO-COMPANY.md'
-    Copy-TrackedFileByName 'DEV-002-*.md'
+    Copy-TrackedFileByNameTo 'DEV-002-*.md' 'docs/tasks/DEV-002.md'
     Copy-Item -LiteralPath (Join-Path $stageRoot 'deploy/dev002/.env.example') -Destination (Join-Path $stageRoot '.env.example') -Force
 
     $imageHashFile = Join-Path (Split-Path -Parent $imageZip) 'IMAGE-BUNDLE-SHA256SUMS.txt'
