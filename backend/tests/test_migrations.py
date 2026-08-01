@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import os
 import uuid
 from pathlib import Path
 
+import pytest
 from alembic.config import Config
 from sqlalchemy import create_engine, inspect, text
 
@@ -76,6 +78,48 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
             "workspace_lease_slots",
             "guacamole_launch_intents",
         } <= set(inspect(engine).get_table_names())
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()
+
+
+@pytest.mark.skipif(
+    os.getenv("RUN_MYSQL_RUNTIME_TESTS") != "1",
+    reason="live MySQL migration probes are enabled only by ubuntu-validate.sh",
+)
+def test_upgrade_downgrade_and_reupgrade_on_live_mysql() -> None:
+    """Keep the MySQL 8.4 FK/index downgrade path covered.
+
+    SQLite allows an index that backs a foreign key to be dropped directly;
+    MySQL rejects that operation with errno 1553.  The controlled validation
+    database is disposable, so exercise the exact head -> base -> head cycle
+    against the configured live MySQL instance and leave it at head for the
+    following runtime probes.
+    """
+
+    database_url = get_settings().database_url.get_secret_value()
+    engine = create_engine(database_url)
+    try:
+        if engine.dialect.name != "mysql":
+            pytest.skip("live migration regression requires a MySQL database URL")
+        with engine.connect() as connection:
+            version = str(connection.execute(text("SELECT VERSION()")).scalar_one())
+        assert version.startswith("8.4"), version
+    finally:
+        engine.dispose()
+
+    config = _alembic_config(database_url)
+    command.upgrade(config, "head")
+    command.downgrade(config, "base")
+    command.upgrade(config, "head")
+
+    engine = create_engine(database_url)
+    try:
+        with engine.connect() as connection:
+            assert (
+                connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "20260801_0009"
+            )
     finally:
         engine.dispose()
         get_settings.cache_clear()

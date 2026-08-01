@@ -94,6 +94,17 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # MySQL refuses to drop an index while it is backing a foreign key
+    # (error 1553).  ``lease_id`` is the leading column of an explicit index,
+    # so remove the foreign key before dropping indexes.  SQLite permits the
+    # existing index-first order and does not support ``drop_constraint``
+    # outside a batch operation; retain that path for the SQLite tests.
+    if op.get_bind().dialect.name == "mysql":
+        op.drop_constraint(
+            "fk_guacamole_launch_intents_lease",
+            "guacamole_launch_intents",
+            type_="foreignkey",
+        )
     op.drop_index(
         "ix_guacamole_launch_intents_expires_at", table_name="guacamole_launch_intents"
     )

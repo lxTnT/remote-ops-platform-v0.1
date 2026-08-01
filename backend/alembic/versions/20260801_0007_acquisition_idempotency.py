@@ -84,6 +84,20 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # MySQL refuses to drop an index while it is backing a foreign key
+    # (error 1553).  Drop both constraints first; SQLite's dialect does not
+    # support ``drop_constraint`` directly, so it keeps the original path.
+    if op.get_bind().dialect.name == "mysql":
+        op.drop_constraint(
+            "fk_workspace_lease_acquisitions_lease",
+            "workspace_lease_acquisitions",
+            type_="foreignkey",
+        )
+        op.drop_constraint(
+            "fk_workspace_lease_acquisitions_user",
+            "workspace_lease_acquisitions",
+            type_="foreignkey",
+        )
     op.drop_index(
         "ix_workspace_lease_acquisitions_created_at",
         table_name="workspace_lease_acquisitions",
