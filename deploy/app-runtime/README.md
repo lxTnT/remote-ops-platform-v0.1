@@ -8,6 +8,39 @@ It does not contain real Feishu credentials, hospital data, VPN configuration,
 Guacamole assets or a frontend. The worker uses the existing sync service and
 keeps the last successful local cache when the source is unavailable.
 
+## Guacamole gateway boundary
+
+The application does not call the Guacamole administration API. When both
+`APP_GUACAMOLE_GATEWAY_URL` and `APP_GUACAMOLE_GATEWAY_KEY` are configured, the
+API calls one fixed HTTPS endpoint, `/v1/launches`, with `POST` and a narrow
+JSON contract:
+
+```json
+{
+  "connection_id": "<configured-connection-id>",
+  "lease_id": "<lease-uuid>",
+  "launch_reference": "remote-launch:<intent-uuid>",
+  "expires_at": "<utc-iso8601>"
+}
+```
+
+The gateway must return exactly `{"launch_reference":"<same-reference>"}`.
+It is responsible for mapping the configured connection to the already
+deployed Guacamole workspace and for calling the authenticated connect and
+disconnect event endpoints. The API does not accept caller-selected URLs or
+methods, expose Guacamole tokens, or proxy the Guacamole console. A missing
+gateway configuration keeps the default provider fail-closed.
+
+The gateway is a separate controlled component and is not provided by the P0
+Guacamole Compose project. It must be reviewed and deployed by the company
+infrastructure owner before P2-003 field validation.
+
+For a private gateway certificate, set
+`GUACAMOLE_GATEWAY_CA_CERT_HOST_PATH` to a protected host-side CA bundle. The
+API reads the read-only mount at
+`/run/secrets/guacamole-gateway-ca-bundle.crt`; the sync worker does not receive
+this mount.
+
 ## Proxmox CA injection
 
 The API container reads the Proxmox CA bundle from the fixed container path

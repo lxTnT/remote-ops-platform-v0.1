@@ -64,6 +64,12 @@ class Settings(BaseSettings):
     proxmox_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
     proxmox_snapshot_max_age_seconds: int = Field(default=900, ge=1, le=86_400)
     guacamole_event_key: SecretStr | None = None
+    # The gateway URL is an exact, fixed launch endpoint.  The provider never
+    # accepts a caller-supplied URL or method.
+    guacamole_gateway_url: AnyHttpUrl | None = None
+    guacamole_gateway_key: SecretStr | None = None
+    guacamole_gateway_ca_cert_file: str | None = None
+    guacamole_gateway_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
     guacamole_launch_ttl_seconds: int = Field(default=300, ge=60, le=3600)
     guacamole_launch_max_attempts: int = Field(default=3, ge=1, le=5)
     cors_origins: list[AnyHttpUrl] = [

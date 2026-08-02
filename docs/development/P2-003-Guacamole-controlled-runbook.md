@@ -10,20 +10,38 @@
 
 ```text
 APP_GUACAMOLE_EVENT_KEY=<受控内部事件密钥>
+APP_GUACAMOLE_GATEWAY_URL=https://<受控网关地址>/v1/launches
+APP_GUACAMOLE_GATEWAY_KEY=<受控网关密钥>
+APP_GUACAMOLE_GATEWAY_TIMEOUT_SECONDS=5
+GUACAMOLE_GATEWAY_CA_CERT_HOST_PATH=/etc/ssl/certs/ca-certificates.crt
 APP_PROXMOX_API_BASE_URL=https://<受控PVE地址>:8006/api2/json
 APP_PROXMOX_API_TOKEN=<只读Token>
 APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS=900
 ```
 
-P2-003 当前默认 provider 在未接入受控 gateway 时 fail-closed，启动请求应返回 `GUACAMOLE_UNAVAILABLE`，不得为了验收临时写入 Token、密码或真实医院连接信息。受控 gateway 适配必须实现 `GuacamoleProvider.launch` 的窄协议，不得向业务层暴露 Guacamole 管理 API。
+`APP_GUACAMOLE_GATEWAY_URL` 必须是固定的 HTTPS `/v1/launches` 端点。API
+只使用 `POST`，请求体仅包含已配置的 `connection_id`、租约 UUID、短期
+`launch_reference` 和过期时间，并要求网关原样返回 `launch_reference`。网关
+必须通过受控内部调用向 API 发送 connect/disconnect 事件，使用
+`APP_GUACAMOLE_EVENT_KEY`；不得把 P0 的 Guacamole Compose 项目直接当作此
+gateway。不得配置任意 URL、任意 method、Guacamole 管理 Token、密码或医院
+资产代理。网关 CA 通过 `GUACAMOLE_GATEWAY_CA_CERT_HOST_PATH` 只读挂载到
+容器固定路径，不能把 PEM 内容写入 `.env`、Git 或镜像。
+
+未同时配置网关 URL 和网关密钥时，默认 provider 保持 fail-closed，启动请求
+应返回 `GUACAMOLE_UNAVAILABLE`；不得为了验收临时写入 Token、密码或真实医院
+连接信息。
 
 ## 2. 本地验证（个人电脑）
 
 ```powershell
 Set-Location backend
 python -m pytest --import-mode=importlib tests/test_guacamole_adapter.py -q
+python -m pytest --import-mode=importlib tests/test_guacamole_provider.py -q
 python -m ruff check app/guacamole app/api/workspaces.py app/core/config.py tests/test_guacamole_adapter.py
+python -m ruff check app/guacamole app/api/workspaces.py app/core/config.py tests/test_guacamole_provider.py
 python -m ruff format --check app/guacamole app/api/workspaces.py app/core/config.py tests/test_guacamole_adapter.py
+python -m ruff format --check app/guacamole app/api/workspaces.py app/core/config.py tests/test_guacamole_provider.py
 python -m mypy app/guacamole app/api/workspaces.py app/core/config.py
 ```
 
@@ -34,7 +52,7 @@ python -m mypy app/guacamole app/api/workspaces.py app/core/config.py
 1. 在公司工作机校验交付包 Manifest/SHA 与源码版本；确认 Ubuntu/Compose/Guacamole 版本并保存脱敏证据。
 2. 先用已验证的 Proxmox 只读刷新建立近期 `RUNNING` 外部快照；没有快照、状态不安全或刷新失败时不进行新租约分配。
 3. 创建一个脱敏工作空间环境和租约，调用 `POST /api/v1/leases/{id}/launch`，确认返回仅含平台内部引用。
-4. 在受控 gateway 触发一次连接事件和一次重复连接事件，确认只存在一条活动 `RemoteSession`、租约为 `IN_USE`。
+4. 先用 gateway 合同验证固定 HTTPS `POST /v1/launches` 的请求/响应，再触发一次连接事件和一次重复连接事件，确认只存在一条活动 `RemoteSession`、租约为 `IN_USE`。
 5. 触发断开事件，确认会话记录断开原因、租约进入 `DISCONNECTED`；先请求普通释放验证活动会话阻止完成，再在断开后完成释放并归还实例。
 6. 注入 gateway 超时/不可用，确认返回 `GUACAMOLE_UNAVAILABLE`，租约仍可重试且没有 `RemoteSession`、`IN_USE` 或实例释放。
 7. 使用错误事件密钥、错误租约、错误连接映射和不同租约复用 session ID，确认稳定拒绝且业务状态不变。

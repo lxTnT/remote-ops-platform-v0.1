@@ -28,7 +28,11 @@ from app.db.models import (
     WorkspaceLeaseStatus,
     WorkspacePool,
 )
-from app.guacamole import GuacamoleProvider, UnavailableGuacamoleProvider
+from app.guacamole import (
+    GuacamoleProvider,
+    HttpGuacamoleGatewayProvider,
+    UnavailableGuacamoleProvider,
+)
 from app.guacamole.service import (
     GuacamoleDisconnectResult,
     GuacamoleLaunchResult,
@@ -59,8 +63,13 @@ ProxmoxProviderDependency = Annotated[ProxmoxProvider, Depends(get_proxmox_provi
 
 
 def get_guacamole_provider() -> GuacamoleProvider:
-    """Return the fail-closed provider until a controlled gateway is configured."""
+    """Build the controlled gateway provider, or remain fail-closed."""
 
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    if settings.guacamole_gateway_url is not None and settings.guacamole_gateway_key is not None:
+        return HttpGuacamoleGatewayProvider(settings)
     return UnavailableGuacamoleProvider()
 
 

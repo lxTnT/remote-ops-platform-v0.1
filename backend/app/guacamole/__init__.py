@@ -6,6 +6,7 @@ from .provider import (
     GuacamoleLaunch,
     GuacamoleProvider,
     GuacamoleProviderError,
+    HttpGuacamoleGatewayProvider,
     UnavailableGuacamoleProvider,
 )
 
@@ -15,5 +16,6 @@ __all__ = [
     "GuacamoleLaunch",
     "GuacamoleProvider",
     "GuacamoleProviderError",
+    "HttpGuacamoleGatewayProvider",
     "UnavailableGuacamoleProvider",
 ]
