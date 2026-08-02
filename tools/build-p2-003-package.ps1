@@ -173,6 +173,7 @@ try {
     $validator = Join-Path $repoRoot 'tools/validate-delivery-package.ps1'
     if (Get-Command pwsh -ErrorAction SilentlyContinue) {
         & pwsh -NoProfile -File $validator -ZipPath $bundlePath
+        if ($LASTEXITCODE -ne 0) { throw "Delivery package validation failed with exit code $LASTEXITCODE" }
     }
     Write-Output "RESULT: PASS"
     Write-Output "BUNDLE=$bundlePath"

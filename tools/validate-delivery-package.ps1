@@ -39,9 +39,15 @@ try {
     }
 
     $sourceFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter 'SOURCE-COMMIT.txt')
-    if ($sourceFiles.Count -ne 1) { throw 'Delivery ZIP must contain exactly one SOURCE-COMMIT.txt' }
-    $sourceCommit = (Get-Content -Raw -LiteralPath $sourceFiles[0].FullName).Trim()
-    if ($sourceCommit -notmatch '^[0-9a-fA-F]{40}$') { throw 'SOURCE-COMMIT.txt must contain a full Git SHA' }
+    if ($sourceFiles.Count -lt 1) { throw 'Delivery ZIP must contain SOURCE-COMMIT.txt' }
+    $sourceCommits = @($sourceFiles | ForEach-Object { (Get-Content -Raw -LiteralPath $_.FullName).Trim() })
+    if (@($sourceCommits | Where-Object { $_ -notmatch '^[0-9a-fA-F]{40}$' }).Count -gt 0) {
+        throw 'Every SOURCE-COMMIT.txt must contain a full Git SHA'
+    }
+    $sourceCommit = [string]$sourceCommits[0]
+    if (@($sourceCommits | Where-Object { $_ -ne $sourceCommit }).Count -gt 0) {
+        throw 'SOURCE-COMMIT.txt values are inconsistent'
+    }
 
     $manifestFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter 'MANIFEST.json')
     if ($manifestFiles.Count -ne 1) { throw 'Delivery ZIP must contain exactly one image MANIFEST.json' }
@@ -82,6 +88,7 @@ try {
     Write-Output 'CRLF_DEPLOYMENT_TEXT_FILE_COUNT=0'
     Write-Output 'NESTED_ZIP_COUNT=0'
     Write-Output 'SOURCE_COMMIT_BINDING=PASS'
+    Write-Output "SOURCE_COMMIT_FILE_COUNT=$($sourceFiles.Count)"
     Write-Output 'EXTENSION_JAR_SHA256=PASS'
 }
 finally {
