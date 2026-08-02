@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "remote-ops-guacamole-gateway"
+version = "0.1.0"
+description = "Controlled, non-proxy browser handoff gateway for Remote Ops"
+requires-python = ">=3.10"
+dependencies = [
+  "alembic==1.18.5",
+  "fastapi==0.141.1",
+  "pydantic-settings==2.13.1",
+  "PyMySQL==1.2.0",
+  "SQLAlchemy==2.0.51",
+  "uvicorn[standard]==0.41.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "httpx==0.28.1",
+  "pytest==9.0.2",
+  "ruff==0.15.6",
+  "mypy==1.19.1",
+]
+
+[project.scripts]
+remote-ops-guacamole-gateway-worker = "app.worker:main"
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true

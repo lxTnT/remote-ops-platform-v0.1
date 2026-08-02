@@ -105,10 +105,6 @@ def downgrade() -> None:
             "guacamole_launch_intents",
             type_="foreignkey",
         )
-    op.drop_index(
-        "ix_guacamole_launch_intents_expires_at", table_name="guacamole_launch_intents"
-    )
-    op.drop_index(
-        "ix_guacamole_launch_intents_lease_status", table_name="guacamole_launch_intents"
-    )
+    op.drop_index("ix_guacamole_launch_intents_expires_at", table_name="guacamole_launch_intents")
+    op.drop_index("ix_guacamole_launch_intents_lease_status", table_name="guacamole_launch_intents")
     op.drop_table("guacamole_launch_intents")

@@ -16,8 +16,10 @@ from app.api.errors import AppError
 from app.core.config import get_settings
 from app.db.models import (
     AuditLog,
+    GuacamoleLaunchClaim,
     GuacamoleLaunchIntent,
     GuacamoleLaunchIntentStatus,
+    GuacamoleRevokeOutbox,
     RemoteEnvironment,
     RemoteEnvironmentStatus,
     RemoteSession,
@@ -46,6 +48,7 @@ ACTIVE_LEASE_STATUSES = {
     WorkspaceLeaseStatus.DISCONNECTED,
 }
 EVENT_DISCONNECT_REASONS = {"client", "server", "timeout", "network", "unknown"}
+CLAIM_OPERATIONS = {"INITIAL_REDEEM", "RECONNECT"}
 
 
 @dataclass(frozen=True)
@@ -65,6 +68,13 @@ class GuacamoleEventResult:
 class GuacamoleDisconnectResult:
     lease: WorkspaceLease
     remote_session: RemoteSession
+
+
+@dataclass(frozen=True)
+class GuacamoleAuthorizationResult:
+    claim: GuacamoleLaunchClaim
+    lease: WorkspaceLease
+    intent: GuacamoleLaunchIntent
 
 
 def _now() -> datetime:
@@ -202,6 +212,105 @@ def _launch_expiry(lease: WorkspaceLease) -> datetime:
     )
 
 
+def _queue_revoke(
+    session: Session,
+    *,
+    lease_id: UUID,
+    launch_reference: str,
+    reason: str,
+    force_requeue: bool = False,
+) -> None:
+    """Insert one post-commit Gateway revoke command for a launch reference."""
+
+    existing = session.scalar(
+        select(GuacamoleRevokeOutbox)
+        .where(
+            GuacamoleRevokeOutbox.lease_id == lease_id,
+            GuacamoleRevokeOutbox.launch_reference == launch_reference,
+        )
+        .with_for_update()
+    )
+    if existing is None:
+        session.add(
+            GuacamoleRevokeOutbox(
+                lease_id=lease_id,
+                launch_reference=launch_reference,
+                reason=reason,
+                status="READY",
+                attempts=0,
+                next_attempt_at=_now(),
+            )
+        )
+    elif force_requeue:
+        # A release worker may have delivered the first revoke while the
+        # provider launch call was still in flight.  Reset the durable command
+        # with owner fencing so the post-launch compensation is delivered too.
+        existing.status = "READY"
+        existing.lease_owner = None
+        existing.lease_expires_at = None
+        existing.next_attempt_at = _now()
+        existing.last_error_code = None
+
+
+def has_pending_launch_claims(session: Session, lease_id: UUID) -> bool:
+    """Return whether an unconsumed Gateway claim blocks ordinary release."""
+
+    claim = session.scalar(
+        select(GuacamoleLaunchClaim.id)
+        .where(
+            GuacamoleLaunchClaim.lease_id == lease_id,
+            GuacamoleLaunchClaim.state.in_(("AUTHORIZED", "COMMITTED")),
+            GuacamoleLaunchClaim.claim_expires_at > _now(),
+        )
+        .with_for_update()
+    )
+    return claim is not None
+
+
+def cancel_guacamole_facts(
+    session: Session,
+    *,
+    lease_id: UUID,
+    reason: str,
+    cancel_connected: bool = False,
+) -> None:
+    """Cancel claims/intents and queue Gateway revokes in the caller transaction.
+
+    The caller must already hold the lease row lock.  No network call is made
+    here; the outbox is delivered after commit by a dedicated worker.
+    """
+
+    claims = session.scalars(
+        select(GuacamoleLaunchClaim)
+        .where(GuacamoleLaunchClaim.lease_id == lease_id)
+        .with_for_update()
+    ).all()
+    intent_rows = session.scalars(
+        select(GuacamoleLaunchIntent)
+        .where(GuacamoleLaunchIntent.lease_id == lease_id)
+        .with_for_update()
+    ).all()
+    references: set[str] = set()
+    for claim in claims:
+        if claim.state in {"AUTHORIZED", "COMMITTED"}:
+            claim.state = "CANCELLED"
+            references.add(claim.launch_reference)
+    for intent in intent_rows:
+        if intent.status in {
+            GuacamoleLaunchIntentStatus.PENDING,
+            GuacamoleLaunchIntentStatus.FAILED,
+        } or (cancel_connected and intent.status == GuacamoleLaunchIntentStatus.CONNECTED):
+            intent.status = GuacamoleLaunchIntentStatus.EXPIRED
+            references.add(intent.launch_reference)
+    for reference in references:
+        _queue_revoke(
+            session,
+            lease_id=lease_id,
+            launch_reference=reference,
+            reason=reason,
+        )
+
+
 def _intent_result(lease: WorkspaceLease, intent: GuacamoleLaunchIntent) -> GuacamoleLaunchResult:
     return GuacamoleLaunchResult(lease=lease, intent=intent)
 
@@ -315,24 +424,34 @@ def _execute_provider_launch(
 
     session.rollback()
     persisted = session.get(GuacamoleLaunchIntent, intent.id)
-    if persisted is None or persisted.status not in {
-        GuacamoleLaunchIntentStatus.PENDING,
-        GuacamoleLaunchIntentStatus.CONNECTED,
-    }:
-        raise AppError("GUACAMOLE_LAUNCH_STATE_LOST", "Guacamole launch state is unavailable", 503)
-    if persisted.expires_at <= _now():
-        persisted.status = GuacamoleLaunchIntentStatus.EXPIRED
-        _audit(
-            session,
-            actor_user_id=user_id,
-            action="GUACAMOLE_LAUNCH_EXPIRED",
-            object_type="GUACAMOLE_LAUNCH_INTENT",
-            object_id=persisted.id,
-            source_ip=source_ip,
-            summary={"lease_id": str(lease.id)},
-        )
+    lease_state = session.get(WorkspaceLease, lease.id)
+    should_revoke = (
+        persisted is None
+        or lease_state is None
+        or lease_state.status
+        in {
+            WorkspaceLeaseStatus.RELEASING,
+            WorkspaceLeaseStatus.RELEASED,
+            WorkspaceLeaseStatus.FORCE_RELEASED,
+            WorkspaceLeaseStatus.EXPIRED,
+        }
+        or persisted.status == GuacamoleLaunchIntentStatus.EXPIRED
+        or (persisted is not None and persisted.expires_at <= _now())
+    )
+    if should_revoke:
+        if persisted is not None:
+            persisted.status = GuacamoleLaunchIntentStatus.EXPIRED
+            _queue_revoke(
+                session,
+                lease_id=lease.id,
+                launch_reference=persisted.launch_reference,
+                reason="FORCE_RELEASED",
+                force_requeue=True,
+            )
         session.commit()
         raise AppError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
+    if persisted is None or persisted.status != GuacamoleLaunchIntentStatus.PENDING:
+        raise AppError("GUACAMOLE_LAUNCH_STATE_LOST", "Guacamole launch state is unavailable", 503)
     _audit(
         session,
         actor_user_id=user_id,
@@ -481,6 +600,19 @@ def launch_lease(
                 source_ip=source_ip,
             )
 
+        if lease.status == WorkspaceLeaseStatus.DISCONNECTED and latest_connected is not None:
+            # A disconnected lease remains within the same browser session's
+            # grace window.  Do not let a fresh idempotency key create a second
+            # external launch; callers must reconnect using the original
+            # launch reference and browser cookie.
+            return _replay_intent(
+                session,
+                lease=lease,
+                intent=latest_connected,
+                user_id=user_id,
+                source_ip=source_ip,
+            )
+
         pending = session.scalar(
             select(GuacamoleLaunchIntent)
             .where(
@@ -580,6 +712,176 @@ def launch_lease(
         raise
 
 
+def authorize_launch_claim(
+    session: Session,
+    *,
+    lease_id: UUID,
+    launch_reference: str,
+    redeem_attempt_id: UUID,
+    operation: str,
+) -> GuacamoleAuthorizationResult:
+    """Issue an API-owned one-time Gateway control claim.
+
+    This endpoint is internal to the Gateway/API control plane.  It deliberately
+    does not return connection credentials or browser tickets; the Gateway owns
+    those opaque handoff values.
+    """
+
+    if operation not in CLAIM_OPERATIONS:
+        raise AppError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+    lease = _locked_lease(session, lease_id)
+    instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
+    if instance is None:
+        raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
+    _validate_lease_mapping(session, lease=lease, instance=instance)
+    intent = session.scalar(
+        select(GuacamoleLaunchIntent)
+        .where(
+            GuacamoleLaunchIntent.lease_id == lease.id,
+            GuacamoleLaunchIntent.launch_reference == launch_reference,
+        )
+        .with_for_update()
+    )
+    if intent is None or intent.expires_at <= _now():
+        raise AppError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
+    expected_intent_status = (
+        GuacamoleLaunchIntentStatus.PENDING
+        if operation == "INITIAL_REDEEM"
+        else GuacamoleLaunchIntentStatus.CONNECTED
+    )
+    expected_lease_status = (
+        {WorkspaceLeaseStatus.LEASED}
+        if operation == "INITIAL_REDEEM"
+        else {WorkspaceLeaseStatus.DISCONNECTED}
+    )
+    if intent.status != expected_intent_status or lease.status not in expected_lease_status:
+        raise AppError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+    if operation == "RECONNECT":
+        active_session = session.scalar(
+            select(RemoteSession.id)
+            .where(
+                RemoteSession.lease_id == lease.id,
+                RemoteSession.disconnected_at.is_(None),
+            )
+            .with_for_update()
+        )
+        if active_session is not None:
+            raise AppError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+
+    existing = session.scalar(
+        select(GuacamoleLaunchClaim)
+        .where(
+            GuacamoleLaunchClaim.launch_reference == launch_reference,
+            GuacamoleLaunchClaim.redeem_attempt_id == redeem_attempt_id,
+            GuacamoleLaunchClaim.operation == operation,
+        )
+        .with_for_update()
+    )
+    if existing is not None:
+        if existing.lease_id != lease.id:
+            raise AppError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+        if existing.claim_expires_at <= _now() or existing.state not in {
+            "AUTHORIZED",
+            "COMMITTED",
+        }:
+            raise AppError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
+        return GuacamoleAuthorizationResult(claim=existing, lease=lease, intent=intent)
+
+    active_claim = session.scalar(
+        select(GuacamoleLaunchClaim)
+        .where(
+            GuacamoleLaunchClaim.launch_reference == launch_reference,
+            GuacamoleLaunchClaim.operation == operation,
+            GuacamoleLaunchClaim.state.in_(("AUTHORIZED", "COMMITTED")),
+            GuacamoleLaunchClaim.claim_expires_at > _now(),
+        )
+        .with_for_update()
+    )
+    if active_claim is not None:
+        raise AppError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+    settings = get_settings()
+    claim = GuacamoleLaunchClaim(
+        lease_id=lease.id,
+        launch_reference=launch_reference,
+        redeem_attempt_id=redeem_attempt_id,
+        operation=operation,
+        state="AUTHORIZED",
+        claim_expires_at=min(
+            intent.expires_at,
+            _now() + timedelta(seconds=settings.guacamole_redeem_claim_ttl_seconds),
+        ),
+    )
+    session.add(claim)
+    session.flush()
+    _audit(
+        session,
+        actor_user_id=None,
+        action="GUACAMOLE_CLAIM_AUTHORIZED",
+        object_type="GUACAMOLE_LAUNCH_CLAIM",
+        object_id=claim.id,
+        summary={"lease_id": str(lease.id), "operation": operation},
+    )
+    session.commit()
+    return GuacamoleAuthorizationResult(claim=claim, lease=lease, intent=intent)
+
+
+def commit_launch_claim(
+    session: Session,
+    *,
+    authorization_id: UUID,
+    lease_id: UUID,
+    launch_reference: str,
+    browser_session_digest: str,
+) -> GuacamoleAuthorizationResult:
+    """Commit exactly one Gateway-created browser session digest."""
+
+    lease = _locked_lease(session, lease_id)
+    intent = session.scalar(
+        select(GuacamoleLaunchIntent)
+        .where(
+            GuacamoleLaunchIntent.lease_id == lease.id,
+            GuacamoleLaunchIntent.launch_reference == launch_reference,
+        )
+        .with_for_update()
+    )
+    claim = session.scalar(
+        select(GuacamoleLaunchClaim)
+        .where(GuacamoleLaunchClaim.id == authorization_id)
+        .with_for_update()
+    )
+    if (
+        intent is None
+        or claim is None
+        or claim.lease_id != lease.id
+        or claim.launch_reference != launch_reference
+    ):
+        raise AppError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
+    if claim.state == "COMMITTED":
+        if claim.browser_session_digest != browser_session_digest:
+            raise AppError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+        session.commit()
+        return GuacamoleAuthorizationResult(claim=claim, lease=lease, intent=intent)
+    if (
+        claim.state != "AUTHORIZED"
+        or claim.claim_expires_at <= _now()
+        or intent.expires_at <= _now()
+        or lease.status not in {WorkspaceLeaseStatus.LEASED, WorkspaceLeaseStatus.DISCONNECTED}
+    ):
+        raise AppError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
+    claim.state = "COMMITTED"
+    claim.browser_session_digest = browser_session_digest
+    _audit(
+        session,
+        actor_user_id=None,
+        action="GUACAMOLE_CLAIM_COMMITTED",
+        object_type="GUACAMOLE_LAUNCH_CLAIM",
+        object_id=claim.id,
+        summary={"lease_id": str(lease.id)},
+    )
+    session.commit()
+    return GuacamoleAuthorizationResult(claim=claim, lease=lease, intent=intent)
+
+
 def record_connect_event(
     session: Session,
     *,
@@ -617,6 +919,39 @@ def record_connect_event(
         )
         if intent is None or intent.connection_id != connection_id:
             raise AppError("REMOTE_EVENT_UNAUTHORIZED", "Remote event is not authorized", 401)
+        authorized_claim = session.scalar(
+            select(GuacamoleLaunchClaim)
+            .where(
+                GuacamoleLaunchClaim.lease_id == lease.id,
+                GuacamoleLaunchClaim.launch_reference == launch_reference,
+                GuacamoleLaunchClaim.state == "COMMITTED",
+            )
+            .order_by(GuacamoleLaunchClaim.created_at.desc())
+            .with_for_update()
+        )
+        if authorized_claim is None and intent.status == GuacamoleLaunchIntentStatus.CONNECTED:
+            replay = session.scalar(
+                select(RemoteSession).where(
+                    RemoteSession.lease_id == lease.id,
+                    RemoteSession.guacamole_session_id == guacamole_session_id,
+                )
+            )
+            if replay is not None:
+                _audit(
+                    session,
+                    actor_user_id=actor_user_id,
+                    action="GUACAMOLE_CONNECT_EVENT_REPLAYED",
+                    object_type="REMOTE_SESSION",
+                    object_id=replay.id,
+                    source_ip=source_ip,
+                    summary={"lease_id": str(lease.id)},
+                )
+                session.commit()
+                return GuacamoleEventResult(lease=lease, intent=intent, remote_session=replay)
+        if authorized_claim is None:
+            raise AppError("REMOTE_EVENT_UNAUTHORIZED", "Remote event is not authorized", 401)
+        if authorized_claim.claim_expires_at <= _now():
+            raise AppError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
         reconnecting = False
         if intent.status == GuacamoleLaunchIntentStatus.CONNECTED:
             existing = session.scalar(
@@ -626,6 +961,28 @@ def record_connect_event(
                 )
             )
             if existing is not None:
+                if authorized_claim.operation == "RECONNECT":
+                    # A reconnect claim must create a new remote-session
+                    # identity.  Reusing a disconnected tunnel ID would
+                    # replay the old session while leaving the new claim
+                    # COMMITTED and its lease state unchanged.
+                    authorized_claim.state = "CANCELLED"
+                    _audit(
+                        session,
+                        actor_user_id=actor_user_id,
+                        action="GUACAMOLE_RECONNECT_SESSION_ID_REUSED",
+                        object_type="GUACAMOLE_LAUNCH_CLAIM",
+                        object_id=authorized_claim.id,
+                        source_ip=source_ip,
+                        result="FAILURE",
+                        summary={"lease_id": str(lease.id)},
+                    )
+                    session.commit()
+                    raise AppError(
+                        "GUACAMOLE_SESSION_CONFLICT",
+                        "Guacamole session conflicts",
+                        409,
+                    )
                 _audit(
                     session,
                     actor_user_id=actor_user_id,
@@ -681,6 +1038,7 @@ def record_connect_event(
             connected_at=_now(),
         )
         intent.status = GuacamoleLaunchIntentStatus.CONNECTED
+        authorized_claim.state = "CONSUMED"
         session.add(remote_session)
         try:
             session.flush()
@@ -806,9 +1164,12 @@ def record_disconnect_event(
 
 
 __all__ = [
+    "GuacamoleAuthorizationResult",
     "GuacamoleDisconnectResult",
     "GuacamoleEventResult",
     "GuacamoleLaunchResult",
+    "authorize_launch_claim",
+    "commit_launch_claim",
     "launch_lease",
     "record_connect_event",
     "record_disconnect_event",

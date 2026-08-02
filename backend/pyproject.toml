@@ -26,6 +26,9 @@ dev = [
   "ruff==0.15.6",
 ]
 
+[project.scripts]
+remote-ops-guacamole-revoke-worker = "app.tasks.guacamole_revoke:main"
+
 [tool.setuptools.packages.find]
 include = ["app*"]
 

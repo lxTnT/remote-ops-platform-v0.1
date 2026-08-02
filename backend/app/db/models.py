@@ -726,6 +726,80 @@ class GuacamoleLaunchIntent(TimestampMixin, Base):
     lease: Mapped[WorkspaceLease] = relationship(back_populates="guacamole_launch_intents")
 
 
+class GuacamoleLaunchClaim(Base):
+    """One-time Gateway control claim issued by the API."""
+
+    __tablename__ = "guacamole_launch_claims"
+    __table_args__ = table_args(
+        UniqueConstraint(
+            "launch_reference",
+            "redeem_attempt_id",
+            "operation",
+            name="uq_guacamole_launch_claim_attempt",
+        ),
+        Index("ix_guacamole_launch_claims_launch_status", "launch_reference", "state"),
+        Index("ix_guacamole_launch_claims_expires_at", "claim_expires_at"),
+    )
+
+    id = uuid_column()
+    lease_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey(
+            "workspace_leases.id", name="fk_guacamole_launch_claims_lease", ondelete="RESTRICT"
+        ),
+        nullable=False,
+    )
+    launch_reference: Mapped[str] = mapped_column(String(255), nullable=False)
+    redeem_attempt_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
+    operation: Mapped[str] = mapped_column(String(20), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="AUTHORIZED")
+    claim_expires_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
+    browser_session_digest: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(
+        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=CurrentTimestamp6()
+    )
+
+
+class GuacamoleRevokeOutbox(Base):
+    """Durable post-commit revoke command for the Gateway.
+
+    Lease terminal transitions write this row in the same MySQL transaction as
+    claim/intent cancellation.  A separate delivery worker may retry the
+    fixed Gateway revoke endpoint without re-running the lease transition.
+    """
+
+    __tablename__ = "guacamole_revoke_outbox"
+    __table_args__ = table_args(
+        UniqueConstraint(
+            "lease_id", "launch_reference", name="uq_guacamole_revoke_outbox_reference"
+        ),
+        Index("ix_guacamole_revoke_outbox_status_next", "status", "next_attempt_at"),
+    )
+
+    id = uuid_column()
+    lease_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey(
+            "workspace_leases.id", name="fk_guacamole_revoke_outbox_lease", ondelete="RESTRICT"
+        ),
+        nullable=False,
+    )
+    launch_reference: Mapped[str] = mapped_column(String(255), nullable=False)
+    reason: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="READY")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=CurrentTimestamp6()
+    )
+    lease_owner: Mapped[str | None] = mapped_column(String(128))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    last_error_code: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(
+        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=CurrentTimestamp6()
+    )
+    delivered_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+
+
 class RemoteSession(Base):
     __tablename__ = "remote_sessions"
     __table_args__ = table_args(
@@ -839,6 +913,8 @@ __all__ = [
     "EnvironmentType",
     "GuacamoleLaunchIntent",
     "GuacamoleLaunchIntentStatus",
+    "GuacamoleLaunchClaim",
+    "GuacamoleRevokeOutbox",
     "ProxmoxStatus",
     "Hospital",
     "RemoteEnvironment",

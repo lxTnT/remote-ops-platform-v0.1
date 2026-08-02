@@ -762,10 +762,29 @@ def release_lease(
         lease.release_reason = release_reason or (
             "admin_force_release" if force else "user_release"
         )
+        revoke_reason = "FORCE_RELEASED" if force else "LEASE_RELEASED"
         lease.force_release_requested = force
         lease.last_activity_at = now
         lease.version += 1
         active_session = _active_session_exists(session, lease.id)
+        if not force:
+            from app.guacamole.service import has_pending_launch_claims
+
+            if has_pending_launch_claims(session, lease.id):
+                raise AppError(
+                    "LEASE_STATE_CONFLICT",
+                    "Lease has an unconsumed Guacamole launch claim",
+                    status_code=409,
+                )
+        if force:
+            from app.guacamole.service import cancel_guacamole_facts
+
+            cancel_guacamole_facts(
+                session,
+                lease_id=lease.id,
+                reason=revoke_reason,
+                cancel_connected=True,
+            )
         if active_session:
             lease.status = WorkspaceLeaseStatus.RELEASING
             instance.status = WorkspaceInstanceStatus.RELEASING
@@ -787,6 +806,14 @@ def release_lease(
                 WorkspaceLeaseStatus.FORCE_RELEASED if force else WorkspaceLeaseStatus.RELEASED
             )
             _free_instance(session, instance)
+            from app.guacamole.service import cancel_guacamole_facts
+
+            cancel_guacamole_facts(
+                session,
+                lease_id=lease.id,
+                reason=revoke_reason,
+                cancel_connected=True,
+            )
             action = "LEASE_FORCE_RELEASED" if force else "LEASE_RELEASED"
             summary = {
                 "from_status": previous_status.value,
@@ -852,6 +879,14 @@ def complete_release(
     lease.last_activity_at = now
     lease.version += 1
     _free_instance(session, instance)
+    from app.guacamole.service import cancel_guacamole_facts
+
+    cancel_guacamole_facts(
+        session,
+        lease_id=lease.id,
+        reason=("FORCE_RELEASED" if lease.force_release_requested else "LEASE_RELEASED"),
+        cancel_connected=True,
+    )
     _audit(
         session,
         actor_user_id=actor_user_id,
@@ -974,6 +1009,14 @@ def expire_due_leases(session: Session, *, now: datetime | None = None) -> int:
         lease.last_activity_at = now
         lease.version += 1
         _free_instance(session, instance)
+        from app.guacamole.service import cancel_guacamole_facts
+
+        cancel_guacamole_facts(
+            session,
+            lease_id=lease.id,
+            reason="LEASE_EXPIRED",
+            cancel_connected=True,
+        )
         _audit(
             session,
             actor_user_id=None,

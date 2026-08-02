@@ -1,0 +1,115 @@
+from __future__ import annotations
+
+import logging
+from collections.abc import Generator
+from datetime import timedelta
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from pydantic import SecretStr
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.core.config import Settings
+from app.db.base import Base
+from app.db.models import GuacamoleRevokeOutbox, utcnow
+from app.guacamole.provider import FakeGuacamoleProvider, GuacamoleFailureReason
+from app.tasks import guacamole_revoke as revoke_worker
+from app.tasks.guacamole_revoke import DEAD_LETTER, RETRYABLE, SUCCEEDED, run_revoke_once
+
+
+@pytest.fixture
+def revoke_db(tmp_path: Path) -> Generator[sessionmaker[Session], None, None]:
+    engine = create_engine(f"sqlite:///{(tmp_path / 'revoke.db').as_posix()}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
+    try:
+        yield factory
+    finally:
+        engine.dispose()
+
+
+def _settings() -> Settings:
+    return Settings(database_url=SecretStr("sqlite:///ignored"), guacamole_revoke_retry_seconds=1)
+
+
+def _enqueue(factory: sessionmaker[Session], *, reason: str, reference: str) -> None:
+    with factory() as session:
+        session.add(
+            GuacamoleRevokeOutbox(
+                lease_id=uuid4(),
+                launch_reference=reference,
+                reason=reason,
+                next_attempt_at=utcnow(),
+            )
+        )
+        session.commit()
+
+
+@pytest.mark.parametrize("reason", ["LEASE_RELEASED", "LEASE_EXPIRED", "FORCE_RELEASED"])
+def test_worker_delivers_all_contract_revoke_reasons(revoke_db, reason: str) -> None:
+    reference = f"remote-launch:{uuid4()}"
+    _enqueue(revoke_db, reason=reason, reference=reference)
+
+    with revoke_db() as session:
+        run_revoke_once(session, FakeGuacamoleProvider(), settings=_settings())
+
+    with revoke_db() as session:
+        row = session.scalar(
+            select(GuacamoleRevokeOutbox).where(GuacamoleRevokeOutbox.launch_reference == reference)
+        )
+        assert row is not None
+        assert row.reason == reason
+        assert row.status == SUCCEEDED
+
+
+def test_worker_dead_letters_permanent_provider_failure(revoke_db) -> None:
+    reference = f"remote-launch:{uuid4()}"
+    _enqueue(revoke_db, reason="LEASE_RELEASED", reference=reference)
+    provider = FakeGuacamoleProvider(failures={reference: GuacamoleFailureReason.CONFLICT})
+
+    with revoke_db() as session:
+        run_revoke_once(session, provider, settings=_settings())
+
+    with revoke_db() as session:
+        row = session.scalar(
+            select(GuacamoleRevokeOutbox).where(GuacamoleRevokeOutbox.launch_reference == reference)
+        )
+        assert row is not None
+        assert row.status == DEAD_LETTER
+        assert row.last_error_code == GuacamoleFailureReason.CONFLICT.value
+
+
+def test_worker_retries_network_provider_failure(revoke_db) -> None:
+    reference = f"remote-launch:{uuid4()}"
+    _enqueue(revoke_db, reason="LEASE_EXPIRED", reference=reference)
+    provider = FakeGuacamoleProvider(failures={reference: GuacamoleFailureReason.UNAVAILABLE})
+
+    with revoke_db() as session:
+        run_revoke_once(session, provider, settings=_settings())
+
+    with revoke_db() as session:
+        row = session.scalar(
+            select(GuacamoleRevokeOutbox).where(GuacamoleRevokeOutbox.launch_reference == reference)
+        )
+        assert row is not None
+        assert row.status == RETRYABLE
+        assert row.next_attempt_at >= utcnow() - timedelta(seconds=1)
+
+
+def test_scheduled_worker_survives_iteration_failures(monkeypatch, caplog) -> None:
+    caplog.set_level(logging.ERROR)
+
+    def fail_settings():
+        raise RuntimeError("secret configuration detail")
+
+    def stop_after_retry(_seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(revoke_worker, "get_settings", fail_settings)
+    monkeypatch.setattr(revoke_worker.time, "sleep", stop_after_retry)
+    with pytest.raises(KeyboardInterrupt):
+        revoke_worker.run_scheduled_revoke_worker()
+    assert "secret configuration detail" not in caplog.text
+    assert "RuntimeError" in caplog.text

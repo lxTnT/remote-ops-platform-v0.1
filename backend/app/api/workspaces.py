@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Path, Query, Request
+from fastapi import APIRouter, Depends, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -34,8 +34,11 @@ from app.guacamole import (
     UnavailableGuacamoleProvider,
 )
 from app.guacamole.service import (
+    GuacamoleAuthorizationResult,
     GuacamoleDisconnectResult,
     GuacamoleLaunchResult,
+    authorize_launch_claim,
+    commit_launch_claim,
     launch_lease,
     record_connect_event,
     record_disconnect_event,
@@ -68,7 +71,12 @@ def get_guacamole_provider() -> GuacamoleProvider:
     from app.core.config import get_settings
 
     settings = get_settings()
-    if settings.guacamole_gateway_url is not None and settings.guacamole_gateway_key is not None:
+    if (
+        settings.guacamole_gateway_url is not None
+        and settings.guacamole_gateway_key is not None
+        and settings.guacamole_control_key is not None
+        and settings.guacamole_event_key is not None
+    ):
         return HttpGuacamoleGatewayProvider(settings)
     return UnavailableGuacamoleProvider()
 
@@ -286,6 +294,41 @@ class GuacamoleDisconnectEvent(BaseModel):
     disconnect_reason: str | None = Field(default=None, max_length=64)
 
 
+class GuacamoleAuthorizeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    lease_id: UUID
+    launch_reference: str = Field(min_length=1, max_length=255)
+    redeem_attempt_id: UUID
+    operation: str = Field(pattern="^(INITIAL_REDEEM|RECONNECT)$")
+
+
+class GuacamoleAuthorizeResponse(BaseModel):
+    authorization_id: UUID
+    lease_id: UUID
+    launch_reference: str
+    operation: str
+    lease_status: WorkspaceLeaseStatus
+    expires_at: datetime
+    claim_expires_at: datetime
+
+
+class GuacamoleCommitRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    lease_id: UUID
+    launch_reference: str = Field(min_length=1, max_length=255)
+    browser_session_digest: str = Field(pattern="^[0-9a-f]{64}$")
+
+
+class GuacamoleCommitResponse(BaseModel):
+    authorization_id: UUID
+    lease_id: UUID
+    launch_reference: str
+    status: str
+    expires_at: datetime
+
+
 def _source_ip(request: Request) -> str | None:
     return request.client.host if request.client is not None else None
 
@@ -335,6 +378,14 @@ def _event_response(result: Any) -> GuacamoleEventResponse:
     )
 
 
+def _no_store(response: Response) -> None:
+    """Prevent credentials, launch claims, and lifecycle data from caching."""
+
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+
+
 def require_guacamole_event(request: Request, session: DBSession) -> None:
     """Require the controlled internal event key; reject anonymous webhooks."""
 
@@ -370,6 +421,33 @@ def require_guacamole_event(request: Request, session: DBSession) -> None:
         )
         session.commit()
         raise AppError("REMOTE_EVENT_UNAUTHORIZED", "Remote event is not authorized", 401)
+
+
+def require_guacamole_control(request: Request, session: DBSession) -> None:
+    """Require the separate Gateway authorize/commit control secret."""
+
+    from app.core.config import get_settings
+
+    configured = get_settings().guacamole_control_key
+    supplied = request.headers.get("X-Guacamole-Control-Key")
+    if (
+        configured is None
+        or supplied is None
+        or not secrets.compare_digest(supplied, configured.get_secret_value())
+    ):
+        session.add(
+            AuditLog(
+                actor_user_id=None,
+                action="GUACAMOLE_CONTROL_AUTH_REJECTED",
+                object_type="GUACAMOLE_CONTROL",
+                object_id=None,
+                result="FAILURE",
+                source_ip=_source_ip(request),
+                change_summary={"error_code": "GUACAMOLE_CONTROL_UNAUTHORIZED"},
+            )
+        )
+        session.commit()
+        raise AppError("GUACAMOLE_CONTROL_UNAUTHORIZED", "Gateway control is unauthorized", 401)
 
 
 def _audit_instance(
@@ -641,11 +719,12 @@ def launch(
     payload: GuacamoleLaunchRequest,
     lease_id: Annotated[UUID, Path()],
     request: Request,
+    response: Response,
     session: DBSession,
     user: CurrentUser,
     provider: GuacamoleProviderDependency,
 ) -> GuacamoleLaunchResponse:
-    return _launch_response(
+    result = _launch_response(
         launch_lease(
             session,
             lease_id=lease_id,
@@ -655,6 +734,8 @@ def launch(
             source_ip=_source_ip(request),
         )
     )
+    _no_store(response)
+    return result
 
 
 @router.post(
@@ -665,9 +746,10 @@ def launch(
 def guacamole_connect_event(
     payload: GuacamoleConnectEvent,
     request: Request,
+    response: Response,
     session: DBSession,
 ) -> GuacamoleEventResponse:
-    return _event_response(
+    result = _event_response(
         record_connect_event(
             session,
             lease_id=payload.lease_id,
@@ -677,6 +759,67 @@ def guacamole_connect_event(
             source_ip=_source_ip(request),
         )
     )
+    _no_store(response)
+    return result
+
+
+@router.post(
+    "/guacamole/launch-authorizations",
+    response_model=GuacamoleAuthorizeResponse,
+    dependencies=[Depends(require_guacamole_control)],
+)
+def guacamole_authorize(
+    payload: GuacamoleAuthorizeRequest,
+    response: Response,
+    session: DBSession,
+) -> GuacamoleAuthorizeResponse:
+    authorization_result: GuacamoleAuthorizationResult = authorize_launch_claim(
+        session,
+        lease_id=payload.lease_id,
+        launch_reference=payload.launch_reference,
+        redeem_attempt_id=payload.redeem_attempt_id,
+        operation=payload.operation,
+    )
+    response_model = GuacamoleAuthorizeResponse(
+        authorization_id=authorization_result.claim.id,
+        lease_id=authorization_result.lease.id,
+        launch_reference=authorization_result.intent.launch_reference,
+        operation=authorization_result.claim.operation,
+        lease_status=authorization_result.lease.status,
+        expires_at=authorization_result.intent.expires_at,
+        claim_expires_at=authorization_result.claim.claim_expires_at,
+    )
+    _no_store(response)
+    return response_model
+
+
+@router.post(
+    "/guacamole/launch-authorizations/{authorization_id}/commit",
+    response_model=GuacamoleCommitResponse,
+    dependencies=[Depends(require_guacamole_control)],
+)
+def guacamole_commit(
+    payload: GuacamoleCommitRequest,
+    authorization_id: Annotated[UUID, Path()],
+    response: Response,
+    session: DBSession,
+) -> GuacamoleCommitResponse:
+    result: GuacamoleAuthorizationResult = commit_launch_claim(
+        session,
+        authorization_id=authorization_id,
+        lease_id=payload.lease_id,
+        launch_reference=payload.launch_reference,
+        browser_session_digest=payload.browser_session_digest,
+    )
+    response_model = GuacamoleCommitResponse(
+        authorization_id=result.claim.id,
+        lease_id=result.lease.id,
+        launch_reference=result.intent.launch_reference,
+        status=result.claim.state,
+        expires_at=result.intent.expires_at,
+    )
+    _no_store(response)
+    return response_model
 
 
 @router.post(
@@ -687,6 +830,7 @@ def guacamole_connect_event(
 def guacamole_disconnect_event(
     payload: GuacamoleDisconnectEvent,
     request: Request,
+    response: Response,
     session: DBSession,
 ) -> GuacamoleDisconnectResponse:
     result: GuacamoleDisconnectResult = record_disconnect_event(
@@ -696,13 +840,15 @@ def guacamole_disconnect_event(
         disconnect_reason=payload.disconnect_reason,
         source_ip=_source_ip(request),
     )
-    return GuacamoleDisconnectResponse(
+    response_model = GuacamoleDisconnectResponse(
         lease_id=result.lease.id,
         workspace_instance_id=result.lease.workspace_instance_id,
         remote_session_id=result.remote_session.id,
         status=result.lease.status,
         expires_at=result.lease.expected_end_at,
     )
+    _no_store(response)
+    return response_model
 
 
 @router.post("/leases/{lease_id}/force-release", response_model=WorkspaceLeaseResponse)
