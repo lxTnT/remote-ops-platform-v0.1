@@ -1,0 +1,11 @@
+{
+    "guacamoleVersion" : "1.6.0",
+    "name"             : "Remote Ops controlled Guacamole extension",
+    "namespace"        : "remote-ops-controlled",
+    "authProviders"    : [
+        "org.apache.guacamole.remoteops.ProductionAuthenticationProvider"
+    ],
+    "listeners"        : [
+        "org.apache.guacamole.remoteops.ProductionTunnelEventListener"
+    ]
+}

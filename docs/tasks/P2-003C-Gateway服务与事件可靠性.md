@@ -33,11 +33,11 @@
 - 可独立停止 Gateway；应用回退为 Unavailable Provider。
 - 代码、测试、镜像和配置模板只进入最终 P2-003 总 ZIP。
 
-## 本地实现与证据（2026-08-02）
+## 本地实现与证据（2026-08-03）
 
 本地实现已提交 `4b6bf00`。已覆盖独立 Gateway、短期票据、同 attempt 幂等兑换、授权/提交握手、断线重连 claim、事件 outbox、canonical body、重试/死信、SQLStore 恢复、撤销墓碑、错误安全头和 fail-closed handoff allowlist。
 
-本地门禁：Gateway 21 passed；backend 135 passed、10 skipped；Gateway/backend Ruff、format、mypy 和 compileall 通过；Gateway Alembic SQLite upgrade/downgrade/reupgrade 通过。
+本地门禁：Gateway 27 passed；backend 135 passed、10 skipped；Gateway/backend Ruff、format、mypy 和 compileall 通过；Gateway Alembic SQLite upgrade/downgrade/reupgrade 通过。新增扩展 redeem/event HTTP 合同、HttpOnly ticket Cookie 和连接事件幂等测试。
 
 上述仅为个人电脑本地证据，不代表公司环境或真实 Guacamole 现场通过。MySQL 8.4 双连接并发、Gateway/Worker Compose 与重启、真实浏览器 handoff 路径、Guacamole tunnel 生命周期及公司 Ubuntu 脱敏证据转入 P2-003D/E；取得前保持 `FOLLOW_UP`。
 

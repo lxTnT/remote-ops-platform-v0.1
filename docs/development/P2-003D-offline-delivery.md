@@ -21,8 +21,10 @@
 
 - 根级 `deploy/p2-003/`；
 - `offline-images/*.tar`、Manifest、逐镜像SHA和`SOURCE-COMMIT.txt`；
+- `extensions/remote-ops-guacamole.jar` 及其 SHA（由冻结提交构建，非真实凭据）；
 - Ubuntu前置检查、部署、状态、验证和回滚脚本；
 - 传输/解压/校验/结果回传手册；
-- 不包含真实Secret、CA、证书私钥、扩展JAR、医院数据或嵌套ZIP。
+- 不包含真实Secret、CA、证书私钥、医院数据或嵌套ZIP；扩展JAR本身不含公司配置，
+  由冻结源码构建并在公司 preflight 中以 SHA 校验。
 
 包生成后主线若有任何提交，原包立即作废并必须重打包。

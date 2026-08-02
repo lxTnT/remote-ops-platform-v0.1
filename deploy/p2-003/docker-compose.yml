@@ -150,9 +150,9 @@ services:
       GATEWAY_API_BASE_URL: https://api:8443
       GATEWAY_BROWSER_ALLOWED_ORIGINS: ${GATEWAY_BROWSER_ALLOWED_ORIGINS:-[]}
       GATEWAY_HANDOFF_ALLOWED_PATHS: ${GATEWAY_HANDOFF_ALLOWED_PATHS:-[]}
-    secrets: [gateway_db_password, gateway_key, control_key, event_key, api_tls_ca]
+    secrets: [gateway_db_password]
     depends_on: [gateway-db]
-    networks: [gateway-db, remote-ops-control]
+    networks: [gateway-db]
     command: ["alembic", "upgrade", "head"]
 
   gateway:
@@ -171,10 +171,10 @@ services:
       GATEWAY_BROWSER_COOKIE_SECURE: "true"
       GATEWAY_TLS_CERT_FILE: /run/secrets/gateway_tls_cert
       GATEWAY_TLS_KEY_FILE: /run/secrets/gateway_tls_key
-    secrets: [gateway_db_password, gateway_key, control_key, event_key, api_tls_ca, gateway_tls_cert, gateway_tls_key]
+    secrets: [gateway_db_password, gateway_key, control_key, event_key, extension_key, api_tls_ca, gateway_tls_cert, gateway_tls_key]
     depends_on:
       gateway-migrate: {condition: service_completed_successfully}
-    networks: [gateway-db, remote-ops-control]
+    networks: [gateway-db, remote-ops-control, guac-extension-control]
     ports: ["127.0.0.1:${GATEWAY_BIND_PORT:-8090}:8443"]
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8443"]
     healthcheck:
@@ -261,10 +261,16 @@ services:
       MYSQL_USERNAME: ${GUACAMOLE_MYSQL_USER:?set GUACAMOLE_MYSQL_USER}
       MYSQL_PASSWORD_FILE: /run/secrets/guac_db_password
       WEBAPP_CONTEXT: guacamole
-    secrets: [guac_db_password]
+      REMOTE_OPS_GATEWAY_URL: https://gateway:8443
+      REMOTE_OPS_EXTENSION_KEY_FILE: /run/secrets/extension_key
+      REMOTE_OPS_GATEWAY_CA_FILE: /run/secrets/gateway_tls_ca
+      REMOTE_OPS_CONNECTION_CATALOG_FILE: /run/secrets/guac_connection_catalog
+      REMOTE_OPS_TICKET_COOKIE_NAME: remote_ops_guacamole_ticket
+      REMOTE_OPS_SESSION_COOKIE_NAME: remote_ops_browser_session
+    secrets: [guac_db_password, extension_key, gateway_tls_ca, guac_connection_catalog]
     volumes:
       - ${GUACAMOLE_EXTENSION_JAR_HOST_PATH:?set GUACAMOLE_EXTENSION_JAR_HOST_PATH}:/etc/guacamole/extensions/remote-ops-guacamole.jar:ro
-    networks: [guac-backend, operator-ingress]
+    networks: [guac-backend, operator-ingress, guac-extension-control]
     depends_on:
       guac-db-init: {condition: service_completed_successfully}
       guacd: {condition: service_started}
@@ -287,6 +293,7 @@ networks:
   app-db: {internal: true}
   gateway-db: {internal: true}
   remote-ops-control: {internal: true}
+  guac-extension-control: {internal: true}
   guac-backend: {internal: true}
   operator-ingress: {}
   rdp-egress: {internal: true}
@@ -308,9 +315,11 @@ secrets:
   gateway_key: {file: "${APP_GATEWAY_KEY_FILE:?set APP_GATEWAY_KEY_FILE}"}
   control_key: {file: "${APP_CONTROL_KEY_FILE:?set APP_CONTROL_KEY_FILE}"}
   event_key: {file: "${APP_EVENT_KEY_FILE:?set APP_EVENT_KEY_FILE}"}
+  extension_key: {file: "${GATEWAY_EXTENSION_KEY_FILE:?set GATEWAY_EXTENSION_KEY_FILE}"}
   gateway_db_password: {file: "${GATEWAY_DB_PASSWORD_FILE:?set GATEWAY_DB_PASSWORD_FILE}"}
   gateway_db_root_password: {file: "${GATEWAY_DB_ROOT_PASSWORD_FILE:?set GATEWAY_DB_ROOT_PASSWORD_FILE}"}
   guac_db_password: {file: "${GUAC_DB_PASSWORD_FILE:?set GUAC_DB_PASSWORD_FILE}"}
   guac_db_root_password: {file: "${GUAC_DB_ROOT_PASSWORD_FILE:?set GUAC_DB_ROOT_PASSWORD_FILE}"}
+  guac_connection_catalog: {file: "${GUACAMOLE_CONNECTION_CATALOG_HOST_PATH:?set GUACAMOLE_CONNECTION_CATALOG_HOST_PATH}"}
   feishu_app_secret: {file: "${APP_FEISHU_APP_SECRET_FILE:?set APP_FEISHU_APP_SECRET_FILE}"}
   feishu_base_app_token: {file: "${APP_FEISHU_BASE_APP_TOKEN_FILE:?set APP_FEISHU_BASE_APP_TOKEN_FILE}"}

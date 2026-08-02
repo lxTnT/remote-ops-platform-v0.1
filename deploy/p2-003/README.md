@@ -1,4 +1,4 @@
-# P2-003D controlled runtime (temporary pre-freeze implementation)
+# P2-003 controlled runtime (pre-freeze implementation)
 
 This directory is the **pre-freeze** implementation of the P2-003 runtime. It is
 not an approved company delivery package yet. Do not copy it to the company
@@ -15,11 +15,16 @@ Ubuntu host until the final single ZIP is generated from a frozen commit.
   (`event_key`).
 - Gateway joins only the controlled `remote-ops-control` plane and its private
   `gateway-db` data plane; it never joins `guac-backend`, `rdp-egress`, or any
-  Guacamole backend network. This realization is tracked by ADR-0035.
+  Guacamole backend network. This realization is frozen by accepted ADR-0035 and
+  remains subject to company runtime verification.
 - Guacamole and guacd have no published host ports except the loopback-only
   operator port for the web application; database and guacd ports are internal.
-- `GATEWAY_HANDOFF_ALLOWED_PATHS=[]` is the default fail-closed value. A real
-  path may be entered only after P2-003B production extension evidence freezes it.
+- `GATEWAY_HANDOFF_ALLOWED_PATHS=[]` is the default fail-closed value. The company
+  `.env` may set only the approved `/guacamole/` path after the extension JAR,
+  reverse-proxy route and browser evidence are reviewed.
+- `guac-extension-control` is an internal network containing only Gateway and
+  Guacamole. The extension key, Gateway CA and connection catalog are mounted
+  read-only only into those two services.
 
 ## Controlled inputs
 
@@ -48,7 +53,8 @@ containers and networks but retains named volumes.
 
 ## Current limitation
 
-P2-003C still uses `DeferredGuacamoleAdapter` and P2-003B currently contains a
-source-only POC. Therefore this temporary runtime can prove Compose, secret,
-network, migration and worker boundaries, but it cannot be called a real browser
-handoff until the production extension/adapter and company evidence are complete.
+The production extension source and Gateway extension endpoints are included in
+the pre-freeze branch, but the approved JAR, real company CA/catalog and browser
+closure evidence are controlled inputs. Therefore local tests can prove the
+contract and build, but P2-003 remains `FOLLOW_UP` until P2-003E produces
+脱敏的公司 Ubuntu/Guacamole evidence.

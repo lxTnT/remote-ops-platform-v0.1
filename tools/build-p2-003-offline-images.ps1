@@ -2,6 +2,7 @@
 param(
     [string]$OutputDirectory,
     [string]$ImageTag = 'p2-003d',
+    [string]$SourceCommit,
     [switch]$NoPull,
     [switch]$ForcePull
 )
@@ -13,6 +14,12 @@ $repo = (Resolve-Path (Join-Path $scriptRoot '..')).Path
 $out = [IO.Path]::GetFullPath($OutputDirectory)
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 
+if ([string]::IsNullOrWhiteSpace($SourceCommit)) {
+    $SourceCommit = (& git -C $repo rev-parse HEAD).Trim()
+    if ($LASTEXITCODE -ne 0) { throw 'unable to resolve the current source commit' }
+}
+if ($SourceCommit -notmatch '^[0-9a-fA-F]{40}$') { throw 'SourceCommit must be a full 40-character commit SHA' }
+
 function Run([string]$File, [string[]]$Arguments) {
     & $File @Arguments
     if ($LASTEXITCODE -ne 0) { throw "command failed: $File $($Arguments -join ' ')" }
@@ -23,8 +30,8 @@ function Test-ImagePresent([string]$Image) {
     return ($LASTEXITCODE -eq 0)
 }
 
-Run 'docker' @('buildx','build','--platform','linux/amd64','--file','deploy/p2-003/Dockerfile.app','--tag',"remote-ops/api:$ImageTag",'--load','.')
-Run 'docker' @('buildx','build','--platform','linux/amd64','--file','deploy/p2-003/Dockerfile.gateway','--tag',"remote-ops/gateway:$ImageTag",'--load','.')
+Run 'docker' @('buildx','build','--platform','linux/amd64','--file',(Join-Path $repo 'deploy/p2-003/Dockerfile.app'),'--build-arg',"SOURCE_COMMIT=$SourceCommit",'--tag',"remote-ops/api:$ImageTag",'--load',$repo)
+Run 'docker' @('buildx','build','--platform','linux/amd64','--file',(Join-Path $repo 'deploy/p2-003/Dockerfile.gateway'),'--build-arg',"SOURCE_COMMIT=$SourceCommit",'--tag',"remote-ops/gateway:$ImageTag",'--load',$repo)
 
 $images = @(
     "remote-ops/api:$ImageTag",
@@ -55,11 +62,18 @@ $manifest = @()
 foreach ($image in $images) {
     $inspect = docker image inspect --format '{{json .}}' $image | ConvertFrom-Json
     $repoDigest = @($inspect.RepoDigests) | Select-Object -First 1
-    if ([string]::IsNullOrWhiteSpace([string]$repoDigest)) { $repoDigest = 'local-build-bound-to-source-commit' }
+    if ($image -like 'remote-ops/*') {
+        $imageSource = [string]$inspect.Config.Labels.'org.opencontainers.image.revision'
+        if ($imageSource -ne $SourceCommit) { throw "custom image source label mismatch: $image ($imageSource)" }
+    }
+    else {
+        $imageSource = [string]$repoDigest
+        if ([string]::IsNullOrWhiteSpace($imageSource)) { throw "official image has no immutable repo digest: $image" }
+    }
     $safe = $image.Replace('/','_').Replace(':','_')
     $archive = Join-Path $out "$safe-linux-amd64.tar"
     $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
-    $manifest += [ordered]@{ image=$image; platform='linux/amd64'; repo_digest=[string]$repoDigest; archive=(Split-Path $archive -Leaf); sha256=$sha }
+    $manifest += [ordered]@{ image=$image; platform='linux/amd64'; source_commit=$SourceCommit; repo_digest=[string]$repoDigest; archive=(Split-Path $archive -Leaf); sha256=$sha }
 }
 $manifestPath = Join-Path $out 'MANIFEST.json'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -71,6 +85,8 @@ $archiveLines = foreach ($entry in $manifest) {
     "$($entry.sha256)  $($entry.archive)"
 }
 [IO.File]::WriteAllText((Join-Path $out 'ARCHIVES.sha256'), (($archiveLines -join "`n") + "`n"), [Text.Encoding]::ASCII)
+[IO.File]::WriteAllText((Join-Path $out 'SOURCE-COMMIT.txt'), "$SourceCommit`n", [Text.Encoding]::ASCII)
 if (-not (Test-Path (Join-Path $out 'ARCHIVES.sha256'))) { throw 'failed to write ARCHIVES.sha256' }
 Write-Output "RESULT: PASS"
 Write-Output "OUTPUT: $out"
+Write-Output "SOURCE-COMMIT: $SourceCommit"

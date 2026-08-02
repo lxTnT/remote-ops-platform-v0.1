@@ -1,12 +1,13 @@
-# P2-003B：Guacamole 1.6.0 认证与 Listener 扩展 POC
+# P2-003B：Guacamole 1.6.0 认证与 Listener 扩展实施报告
 
-状态：**部分证明（本地、脱敏、不可作为现场通过）**
+状态：**本机生产扩展实现完成；公司现场闭环待验证**
 适用环境：个人电脑 + Docker Desktop；未访问公司 Ubuntu、Proxmox、Guacamole、guacd、医院网络或真实凭据。
-最后验证：2026-08-02
+最后验证：2026-08-03
 
 ## 1. 结论
 
-本 POC 证明了 Guacamole 1.6.0 的公开扩展 API 可以完成以下最小动作：
+本报告保留原始 POC 证据，并记录在其基础上形成的生产扩展实现。原始 POC 证明了
+Guacamole 1.6.0 的公开扩展 API 可以完成以下最小动作：
 
 - `AuthenticationProvider` 可以从 `Credentials.getParameter(...)` 读取受控短声明，并仅向该声明暴露一个合成 RDP connection；错误租约或错误 connection 映射被拒绝。
 - `Listener` 可以接收 `TunnelConnectEvent`/`TunnelCloseEvent`，从 `event.getTunnel().getUUID()` 取得稳定的 Guacamole tunnel UUID，并从事件携带的 `Credentials` 读取由认证提供方保留下来的声明。
@@ -19,7 +20,19 @@
 - listener 没有 durable outbox。listener 抛出 `GuacamoleException` 会停止后续 listener；connect 会被 veto，close 会被 veto 并保持连接。因此“发送失败后的重试/关闭语义”不能凭扩展 API 推断，必须由 P2-003C 明确。
 - 浏览器 ticket、一次性兑换、Guacamole Web 路径/fragment、真实 guacd/RDP 连接和公司现场部署未验证。
 
-因此 P2-003B 不能标记完整通过；P2-003C 只能基于本 POC 的公开 API 证据继续实现，不能假设存在私有 connection-ID 或 close-reason API。
+因此原始 POC 不能单独标记完整通过；生产实现通过受控 Cookie、Gateway redeem/event
+协议和运行时 connection catalog 补齐了这些缺口，但仍不能把本机测试写成公司现场通过。
+
+当前结论：
+
+- Guacamole 1.6.0 生产扩展源码已在 `gateway/guacamole-extension/production/` 实现。
+- Docker Maven `test` 和 `package` 已通过，产物为 `remote-ops-guacamole-extension-0.1.0.jar`。
+- Gateway 端 `/v1/extension/redeem` 和 `/v1/extension/events`、HttpOnly ticket Cookie、
+  独立扩展密钥、`guac-extension-control` internal 网络和只读 catalog 已形成配套合同。
+- 生产扩展只接受固定 HTTPS Gateway origin、严格 TLS/CA、窄响应字段和固定 catalog；
+  缺 Cookie、key、CA、catalog、映射或 Gateway 响应时 fail-closed。
+- 真实 Guacamole 容器加载 JAR、浏览器 redeem、connect/disconnect、断线重连、租约释放、
+  重试恢复和公司 Ubuntu 脱敏证据仍为 `PENDING`，因此 P2-003B/P2-003 仍不能关闭。
 
 ## 2. 版本、源码和校验值
 
@@ -28,10 +41,13 @@
 | Guacamole 版本 | `1.6.0` |
 | 官方 client 源码包 | `https://archive.apache.org/dist/guacamole/1.6.0/source/guacamole-client-1.6.0.tar.gz` |
 | 官方 SHA-256 | `81f9fd5a7b4377fb0ee295d0d4fec92e9667f2aafaa3d0ed8937f535deabdee4` |
-| 官方 Maven API 依赖 | `org.apache.guacamole:guacamole-ext:1.6.0`（`gateway/guacamole-extension/poc/pom.xml`） |
-| POC 源码 | `gateway/guacamole-extension/poc/src/main/java/org/apache/guacamole/p2_003b/` |
-| POC 测试 | `gateway/guacamole-extension/poc/src/test/java/org/apache/guacamole/p2_003b/` |
-| Manifest | `gateway/guacamole-extension/poc/src/main/resources/guac-manifest.json` |
+| 官方 Maven API 依赖 | `org.apache.guacamole:guacamole-ext:1.6.0`（`gateway/guacamole-extension/production/pom.xml`） |
+| 历史 POC 源码 | `gateway/guacamole-extension/poc/src/main/java/org/apache/guacamole/p2_003b/` |
+| 历史 POC 测试 | `gateway/guacamole-extension/poc/src/test/java/org/apache/guacamole/p2_003b/` |
+| 生产扩展源码 | `gateway/guacamole-extension/production/src/main/java/org/apache/guacamole/remoteops/` |
+| 生产扩展测试 | `gateway/guacamole-extension/production/src/test/java/org/apache/guacamole/remoteops/` |
+| 生产 Manifest | `gateway/guacamole-extension/production/src/main/resources/guac-manifest.json` |
+| 生产 JAR | 最终冻结 ZIP 的 `extensions/remote-ops-guacamole.jar`（当前未发布） |
 | 源码探针 | `deploy/guacamole-poc/p2-003b-source-probe.ps1` |
 
 Apache 1.6.0 source index 提供 `.sha256` 文件；本 POC 没有把不存在的官方 SHA-512 当作版本证据。Git tag 证据为 `1.6.0`（tag object `bb2af05a8286fe64de66ed9e762f7e66ec1ab178`，dereferenced source commit `0537c89cd783681b986ff8f8c4e0b97ec6873371`）。
@@ -78,6 +94,19 @@ docker run --rm --mount "type=bind,source=$((Get-Location).Path)\gateway\guacamo
 
 结果：`Tests run: 7, Failures: 0, Errors: 0`。输出只有无 SLF4J provider 的提示，不影响测试；没有生成或安装 Guacamole JAR。
 
+### 3.3 编译生产扩展
+
+生产扩展使用 Java 8 兼容的 Guacamole 1.6.0 扩展 API。个人电脑通过 Docker Maven
+执行：
+
+```powershell
+docker run --rm --mount "type=bind,source=$((Get-Location).Path)\gateway\guacamole-extension\production,target=/workspace" -w /workspace maven:3.9-eclipse-temurin-8 mvn -B -q test package
+```
+
+结果：`mvn test` 和 `mvn package` 均退出码 0；Java 单元测试通过，JAR 可构建。
+该结果只证明源码、依赖和辅助组件可构建，不证明公司 Guacamole 容器已加载或真实浏览器
+连接成功。正式 JAR 由冻结提交对应的最终 P2-003 ZIP 重新构建并计算 SHA-256。
+
 ## 4. POC 行为和证据
 
 ### 4.1 认证和 connection 映射
@@ -119,6 +148,9 @@ docker run --rm --mount "type=bind,source=$((Get-Location).Path)\gateway\guacamo
 
 ## 5. 对 P2-003A / P2-003C 的影响
 
+下表的“需要 C 或后续任务明确”是原始 POC 完成时的设计约束；P2-003C 已在本机实现
+对应的 Gateway/数据库边界，但公司运行时证据仍需 P2-003D/E 补齐。
+
 | 合同/字段 | 当前证据 | 需要 C 或后续任务明确 |
 | --- | --- | --- |
 | `launch_reference` | 可作为认证阶段的自定义 `Credentials` 参数保留；POC 可读取 | Gateway 必须生成、签名/不可伪造、TTL、一次性兑换并决定参数/claim 传递方式；Guacamole 扩展不负责这些安全属性 |
@@ -135,6 +167,6 @@ docker run --rm --mount "type=bind,source=$((Get-Location).Path)\gateway\guacamo
 1. **connection ID 不能从事件直接得到。** 原因是 `TunnelRequestService` 的 `GUAC_ID` 没有进入事件对象；当前只能由认证 claim 或 provider 自己的 server-side mapping 携带。下一步是 C 先冻结 claim/mapping 数据结构，再写 contract adapter 测试。
 2. **disconnect reason 未被证明。** 原因是 `TunnelCloseEvent` 的公开构造器和字段没有 reason。下一步是 A/C 记录明确 fallback；如必须区分网络、用户关闭、管理员释放，需要另一个有证据的 hook，不得猜私有 API。
 3. **重试/持久化未被扩展证明。** 原因是 Listener API 只有同步 `handleEvent(Object)`，且异常会停止事件链；POC 故意把 sink 设为外部边界。下一步是 C 用持久 outbox + 独立 event key 实现重试、重启恢复和去重。
-4. **真实链路尚未执行。** 需要 P2-003C/D 完成且冻结后，由 P2-003E 在公司 Ubuntu 的 Guacamole/guacd 1.6.0 上验证浏览器、RDP connect/disconnect、重复事件、租约释放和回滚。当前不得生成正式离线 ZIP。
+4. **真实链路尚未执行。** ADR-0035/0036 已接受；仍必须冻结 A～D、重建绑定冻结 SHA 的镜像和 JAR，并只生成一个最终离线 ZIP；随后由 P2-003E 在公司 Ubuntu 的 Guacamole/guacd 1.6.0 上验证浏览器、RDP connect/disconnect、重复事件、租约释放和回滚。
 
 回滚边界：本 POC 只产生源码、测试和文档；删除/停用 POC 文件不会改变 P2-001/P2-002 数据。现场扩展回滚必须先停用受控 provider/Gateway 配置，再移除扩展，保留业务租约、会话和审计历史。

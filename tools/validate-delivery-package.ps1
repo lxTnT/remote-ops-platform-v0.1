@@ -11,7 +11,7 @@ New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 try {
     Expand-Archive -LiteralPath $zip -DestinationPath $tmp
     $textFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File | Where-Object {
-        $_.Extension -in @('.sh', '.yml', '.yaml', '.conf') -or $_.Name -eq '.env.example'
+        $_.Extension -in @('.sh', '.yml', '.yaml', '.conf', '.ps1') -or $_.Name -eq '.env.example'
     })
     $crlfFiles = @()
     foreach ($textFile in $textFiles) {
@@ -30,10 +30,59 @@ try {
     if ($nestedZips.Count -gt 0) {
         throw "Delivery ZIP contains nested ZIP files: $($nestedZips.FullName -join ', ')"
     }
+
+    $forbiddenProjectDocs = @(Get-ChildItem -LiteralPath $tmp -Recurse -File | Where-Object {
+        $_.FullName.Substring($tmp.Length + 1).Replace('\', '/') -like 'docs/project/*'
+    })
+    if ($forbiddenProjectDocs.Count -gt 0) {
+        throw "Delivery ZIP contains forbidden docs/project files: $($forbiddenProjectDocs.Name -join ', ')"
+    }
+
+    $sourceFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter 'SOURCE-COMMIT.txt')
+    if ($sourceFiles.Count -ne 1) { throw 'Delivery ZIP must contain exactly one SOURCE-COMMIT.txt' }
+    $sourceCommit = (Get-Content -Raw -LiteralPath $sourceFiles[0].FullName).Trim()
+    if ($sourceCommit -notmatch '^[0-9a-fA-F]{40}$') { throw 'SOURCE-COMMIT.txt must contain a full Git SHA' }
+
+    $manifestFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter 'MANIFEST.json')
+    if ($manifestFiles.Count -ne 1) { throw 'Delivery ZIP must contain exactly one image MANIFEST.json' }
+    $imageManifest = Get-Content -Raw -LiteralPath $manifestFiles[0].FullName | ConvertFrom-Json
+    $expectedImages = @(
+        'remote-ops/api:p2-003d',
+        'remote-ops/gateway:p2-003d',
+        'mysql:8.4',
+        'mysql:8.0',
+        'guacamole/guacamole:1.6.0',
+        'guacamole/guacd:1.6.0'
+    )
+    $actualImages = @($imageManifest | ForEach-Object { [string]$_.image })
+    if ((Compare-Object $expectedImages $actualImages).Count -ne 0) {
+        throw 'Delivery ZIP image Manifest set mismatch'
+    }
+    foreach ($entry in $imageManifest) {
+        if ([string]$entry.source_commit -ne $sourceCommit) {
+            throw "Image Manifest source commit mismatch for $($entry.image)"
+        }
+        $archive = Join-Path $manifestFiles[0].DirectoryName ([string]$entry.archive)
+        if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) {
+            throw "Image archive missing from Delivery ZIP: $($entry.archive)"
+        }
+    }
+
+    $jarFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter 'remote-ops-guacamole.jar')
+    $jarHashFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter 'remote-ops-guacamole.jar.sha256')
+    if ($jarFiles.Count -ne 1 -or $jarHashFiles.Count -ne 1) {
+        throw 'Delivery ZIP must contain the extension JAR and its SHA-256 file'
+    }
+    $declaredJarHash = ((Get-Content -Raw -LiteralPath $jarHashFiles[0].FullName).Trim() -split '\s+')[0].ToLowerInvariant()
+    $actualJarHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $jarFiles[0].FullName).Hash.ToLowerInvariant()
+    if ($declaredJarHash -ne $actualJarHash) { throw 'Guacamole extension JAR checksum mismatch' }
+
     Write-Output "RESULT: PASS"
     Write-Output "DEPLOYMENT_TEXT_FILE_COUNT=$($textFiles.Count)"
     Write-Output 'CRLF_DEPLOYMENT_TEXT_FILE_COUNT=0'
     Write-Output 'NESTED_ZIP_COUNT=0'
+    Write-Output 'SOURCE_COMMIT_BINDING=PASS'
+    Write-Output 'EXTENSION_JAR_SHA256=PASS'
 }
 finally {
     Remove-Item -LiteralPath $tmp -Recurse -Force

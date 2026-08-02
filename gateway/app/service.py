@@ -158,6 +158,17 @@ class BrowserRedirect:
     browser_cookie_max_age: int
 
 
+@dataclass(frozen=True)
+class ExtensionRedeem:
+    """Server-side connection mapping returned to the Guacamole extension."""
+
+    connection_id: str
+    lease_id: UUID
+    launch_reference: str
+    operation: Operation
+    expires_at: datetime
+
+
 def _canonical_hash(payload: Mapping[str, object]) -> str:
     return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
 
@@ -566,6 +577,92 @@ class GatewayService:
                 return latest.handoff_location
             raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
         return handoff.location
+
+    def _extension_context(
+        self, *, raw_ticket: str, browser_session: str
+    ) -> tuple[BrowserTicket, BrowserSession, LaunchRecord]:
+        """Resolve an already-consumed browser ticket without exposing internals.
+
+        The extension has both opaque browser bearers, but does not have a
+        database connection or the control/event keys.  This helper is the
+        single public-service seam used by redeem and lifecycle events.
+        """
+
+        ticket = self.store.find_ticket(digest(raw_ticket))
+        if ticket is None:
+            raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+        session = self.store.get_session(ticket.session_id)
+        if (
+            session is None
+            or not browser_session
+            or digest(browser_session) != session.session_digest
+        ):
+            raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+        if ticket.state != TicketState.CONSUMED or not ticket.handoff_location:
+            raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+        launch = self.store.get_launch(ticket.launch_reference)
+        if launch is None:
+            raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+        try:
+            Operation(ticket.operation)
+        except ValueError as exc:
+            raise GatewayError(
+                "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
+            ) from exc
+        # Keep the operation validation at the service seam.  The caller can
+        # safely use the typed value without trusting database text.
+        return ticket, session, launch
+
+    def extension_redeem(self, *, raw_ticket: str, browser_session: str) -> ExtensionRedeem:
+        """Return one controlled connection mapping to the Guacamole extension."""
+
+        ticket, _session, launch = self._extension_context(
+            raw_ticket=raw_ticket, browser_session=browser_session
+        )
+        if launch.state != LaunchState.ISSUED or launch.expires_at <= utcnow():
+            raise GatewayError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
+        return ExtensionRedeem(
+            connection_id=launch.connection_id,
+            lease_id=launch.lease_id,
+            launch_reference=launch.launch_reference,
+            operation=Operation(ticket.operation),
+            expires_at=_utc(launch.expires_at),
+        )
+
+    def extension_event(
+        self,
+        *,
+        raw_ticket: str,
+        browser_session: str,
+        event_type: str,
+        guacamole_session_id: str,
+        disconnect_reason: str | None = None,
+    ) -> OutboxEvent:
+        """Resolve an extension event and enqueue it durably after validation."""
+
+        _ticket, _session, launch = self._extension_context(
+            raw_ticket=raw_ticket, browser_session=browser_session
+        )
+        if event_type == "connect":
+            if launch.state != LaunchState.ISSUED or launch.expires_at <= utcnow():
+                raise GatewayError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
+            return self.receive_connect(
+                ConnectEvent(
+                    lease_id=launch.lease_id,
+                    connection_id=launch.connection_id,
+                    launch_reference=launch.launch_reference,
+                    guacamole_session_id=guacamole_session_id,
+                )
+            )
+        if event_type == "disconnect":
+            return self.receive_disconnect(
+                DisconnectEvent(
+                    lease_id=launch.lease_id,
+                    guacamole_session_id=guacamole_session_id,
+                    disconnect_reason=disconnect_reason,
+                )
+            )
+        raise GatewayError("VALIDATION_ERROR", "Request validation failed", 422)
 
     def receive_connect(self, event: ConnectEvent) -> OutboxEvent:
         payload = event.model_dump(mode="json")

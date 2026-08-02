@@ -1,6 +1,6 @@
 # 项目待办
 
-更新时间：2026-08-02
+更新时间：2026-08-03
 
 状态：`TODO` / `IN_PROGRESS` / `BLOCKED` / `FOLLOW_UP` / `DONE`
 优先级：`P0` / `P1` / `P2`
@@ -57,11 +57,11 @@ Phase 0已按D-024退出：
 |---|---|---|---|---|---|
 | P2-001 | P0 | 工作空间调度与租约闭环 | Phase 2开发任务 | DONE | 已合入主线 `c76b985`；修复迁移回退顺序后，DEV-002 v0.3.0-r2 公司 Ubuntu `validate`、`status` 均 PASS；Proxmox/Guacamole真实适配器另列任务 |
 | P2-002 | P1 | Proxmox VM状态适配器 | Phase 2集成开发任务 | FOLLOW_UP | CA 注入修复已合入主线 `331aabd`、`eb07c5c`；API 仅以只读方式挂载受控 CA，容器内严格 TLS 校验并 fail-closed；需重新生成交付包并完成容器内 HTTPS、公司只读 Token、网络/证书及 MySQL 8.4 现场验证 |
-| P2-003 | P1 | Guacamole连接映射与会话适配器 | Phase 2集成开发任务 | IN_PROGRESS | 按D-034拆分为P2-003A～E；P2-003C本地实现已提交 `4b6bf00`，真实Gateway/Guacamole闭环、交付和现场门禁仍待D/E |
-| P2-003A | P1 | Gateway浏览器入口与启动合同 | 架构评审 | IN_PROGRESS | 设计合同已冻结并合入主线 `63d56ad`；实现、扩展兼容和现场门禁仍待P2-003C～E；不得生成正式包 |
-| P2-003B | P1 | Guacamole 1.6.0认证与Listener扩展POC | Guacamole扩展开发 | IN_PROGRESS | POC已合入 `5cbf009`，Docker Maven 7/7通过；已证明tunnel UUID/认证凭据，connection ID、launch reference和断开原因需由P2-003C适配，真实现场仍待P2-003E |
-| P2-003C | P1 | Gateway服务与事件可靠性 | 后端开发 | FOLLOW_UP | 本地实现已提交 `4b6bf00`；Gateway 21 passed、backend 135 passed/10 skipped，Ruff、format、mypy和SQLite迁移往返通过；MySQL 8.4、真实Gateway/Guacamole和公司Ubuntu证据仍待D/E |
-| P2-003D | P1 | Compose网络、Secret隔离与离线交付 | 交付/基础设施开发 | IN_PROGRESS | 已在 C 本地门禁后启动；需接入 Gateway/API/Guacamole/Worker、三类 Secret/CA 只读挂载、迁移启动、linux/amd64离线物料和单一最终ZIP；范围冻结前不生成正式包 |
+| P2-003 | P1 | Guacamole连接映射与会话适配器 | Phase 2集成开发任务 | IN_PROGRESS | 按D-034拆分为P2-003A～E；Gateway、生产扩展和交付门禁已形成本机实现，真实Gateway/Guacamole闭环、最终交付和现场门禁仍待D/E |
+| P2-003A | P1 | Gateway浏览器入口与启动合同 | 架构评审 | IN_PROGRESS | 设计合同已冻结；Gateway票据、Cookie、redeem/event本机实现已补齐，真实浏览器和公司环境门禁仍待P2-003D/E；不得生成正式包 |
+| P2-003B | P1 | Guacamole 1.6.0认证与Listener扩展POC | Guacamole扩展开发 | IN_PROGRESS | 历史POC已证明公开API边界；生产扩展源码、Java测试/打包和受控catalog契约已完成本机验证，真实JAR加载、浏览器连接和生命周期仍待P2-003E |
+| P2-003C | P1 | Gateway服务与事件可靠性 | 后端开发 | FOLLOW_UP | Gateway 27 passed、backend 135 passed/10 skipped，Ruff、format、mypy和SQLite迁移往返通过；MySQL 8.4 Compose运行时、重启恢复、真实Gateway/Guacamole和公司Ubuntu证据仍待D/E |
+| P2-003D | P1 | Compose网络、Secret隔离与离线交付 | 交付/基础设施开发 | IN_PROGRESS | Compose网络、Secret/CA/JAR/catalog挂载、来源绑定构建器和单一ZIP校验器已形成；ADR-0035/0036已接受，仍需重建绑定冻结SHA的镜像/JAR并冻结后生成唯一包 |
 | P2-003E | P1 | 公司Ubuntu真实Guacamole闭环验收 | 公司执行会话/项目经理 | TODO | 真实连接、断开、重复事件、租约释放和失败重试；取得证据后才能关闭P2-003 |
 | P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | TODO | 依赖P2-001状态和P2-002/P2-003状态来源 |
 

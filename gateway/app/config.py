@@ -24,9 +24,13 @@ class Settings(BaseSettings):
     gateway_key: SecretStr = Field(min_length=16)
     control_key: SecretStr = Field(min_length=16)
     event_key: SecretStr = Field(min_length=16)
+    # A fourth direction key is only available to the Guacamole extension.
+    # ``None`` is intentionally fail-closed for the pre-production scaffold.
+    extension_key: SecretStr | None = None
     browser_allowed_origins: list[AnyHttpUrl] = Field(default_factory=list)
     browser_cookie_secure: bool = True
     browser_cookie_name: str = "remote_ops_browser_session"
+    guacamole_ticket_cookie_name: str = "remote_ops_guacamole_ticket"
     # P2-003B must set the concrete Guacamole browser path after its 1.6.0
     # extension evidence is frozen.  Empty is fail-closed for the C contract.
     handoff_allowed_paths: list[str] = Field(default_factory=list)
@@ -46,6 +50,13 @@ class Settings(BaseSettings):
     def validate_secret(cls, value: SecretStr) -> SecretStr:
         if len(value.get_secret_value().strip()) < 16:
             raise ValueError("gateway/control/event secrets must contain at least 16 characters")
+        return value
+
+    @field_validator("extension_key")
+    @classmethod
+    def validate_extension_secret(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None and len(value.get_secret_value().strip()) < 16:
+            raise ValueError("extension secret must contain at least 16 characters")
         return value
 
     @field_validator("backoff_seconds")
@@ -79,8 +90,11 @@ class Settings(BaseSettings):
             self.control_key.get_secret_value(),
             self.event_key.get_secret_value(),
         }
-        if len(values) != 3:
-            raise ValueError("gateway/control/event secrets must be distinct")
+        if self.extension_key is not None:
+            values.add(self.extension_key.get_secret_value())
+        expected = 4 if self.extension_key is not None else 3
+        if len(values) != expected:
+            raise ValueError("configured gateway/control/event/extension secrets must be distinct")
         return self
 
     @model_validator(mode="after")

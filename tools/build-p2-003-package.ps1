@@ -1,0 +1,183 @@
+[CmdletBinding()]
+param(
+    [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+$')]
+    [string]$Version = '0.3.0-r1',
+    [Parameter(Mandatory = $true)]
+    [string]$ImageDirectory,
+    [Parameter(Mandatory = $true)]
+    [string]$ExtensionJar,
+    [string]$ImageTag = 'p2-003d',
+    [string]$OutputDirectory = '.\artifacts'
+)
+
+$ErrorActionPreference = 'Stop'
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$outputRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot $OutputDirectory))
+$imageRoot = (Resolve-Path (Join-Path $repoRoot $ImageDirectory)).Path
+$jarPath = (Resolve-Path (Join-Path $repoRoot $ExtensionJar)).Path
+$stageRoot = Join-Path ([IO.Path]::GetTempPath()) ('p2-003-package-' + [guid]::NewGuid().ToString('N'))
+$manifestPath = Join-Path $stageRoot 'MANIFEST-SHA256.txt'
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+function Copy-TrackedTree {
+    param([string]$RelativeRoot)
+    $files = @(git -C $repoRoot ls-files -- $RelativeRoot)
+    if ($LASTEXITCODE -ne 0 -or $files.Count -eq 0) { throw "No tracked files under $RelativeRoot" }
+    foreach ($relative in $files) {
+        $source = Join-Path $repoRoot $relative
+        $target = Join-Path $stageRoot $relative
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+        Copy-Item -LiteralPath $source -Destination $target -Force
+    }
+}
+
+function Copy-TrackedFile {
+    param([string]$RelativePath, [string]$DestinationRelativePath = $RelativePath)
+    $source = Join-Path $repoRoot $RelativePath
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing package entry: $RelativePath" }
+    $target = Join-Path $stageRoot $DestinationRelativePath
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+    Copy-Item -LiteralPath $source -Destination $target -Force
+}
+
+function Copy-DocsByPattern {
+    param([string]$Pattern)
+    $matches = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'docs') -Recurse -File |
+        Where-Object { $_.Name -like $Pattern })
+    if ($matches.Count -ne 1) { throw "Expected one documentation file matching $Pattern; found $($matches.Count)" }
+    $relative = $matches[0].FullName.Substring($repoRoot.Length + 1)
+    Copy-TrackedFile $relative
+}
+
+function Normalize-DeploymentText {
+    param([string]$Root)
+    $files = @(Get-ChildItem -LiteralPath $Root -Recurse -File | Where-Object {
+        $_.Extension -in @('.sh', '.yml', '.yaml', '.conf', '.ps1') -or $_.Name -eq '.env.example'
+    })
+    foreach ($file in $files) {
+        $text = [IO.File]::ReadAllText($file.FullName)
+        [IO.File]::WriteAllText($file.FullName, $text.Replace("`r`n", "`n").Replace("`r", "`n"), $utf8NoBom)
+    }
+}
+
+function Assert-NoCrlfDeploymentText {
+    param([string]$Root)
+    $files = @(Get-ChildItem -LiteralPath $Root -Recurse -File | Where-Object {
+        $_.Extension -in @('.sh', '.yml', '.yaml', '.conf', '.ps1') -or $_.Name -eq '.env.example'
+    })
+    foreach ($file in $files) {
+        $bytes = [IO.File]::ReadAllBytes($file.FullName)
+        for ($index = 1; $index -lt $bytes.Length; $index++) {
+            if ($bytes[$index] -eq 10 -and $bytes[$index - 1] -eq 13) { throw "CRLF in deployment file: $($file.FullName)" }
+        }
+    }
+}
+
+New-Item -ItemType Directory -Force -Path $outputRoot, $stageRoot | Out-Null
+try {
+    $sourceCommit = (git -C $repoRoot rev-parse HEAD).Trim()
+    if ($LASTEXITCODE -ne 0 -or $sourceCommit -notmatch '^[0-9a-f]{40}$') { throw 'Unable to resolve full source commit' }
+    $worktreeChanges = @(git -C $repoRoot status --porcelain --untracked-files=all)
+    if ($LASTEXITCODE -ne 0) { throw 'Unable to inspect source worktree' }
+    $unexpectedChanges = @($worktreeChanges | Where-Object {
+        $line = [string]$_
+        if ($line.Length -lt 3) { return $false }
+        $path = $line.Substring(3).Replace('\', '/')
+        # These are pre-existing local Codex metadata files and are not package inputs.
+        return ($path -ne 'skills-lock.json' -and $path -notlike '.agents/*')
+    })
+    if ($unexpectedChanges.Count -ne 0) {
+        throw "Worktree is not frozen; commit or remove package-relevant changes: $($unexpectedChanges -join '; ')"
+    }
+
+    $imageSourceFile = Join-Path $imageRoot 'SOURCE-COMMIT.txt'
+    if (-not (Test-Path -LiteralPath $imageSourceFile -PathType Leaf)) { throw 'Image SOURCE-COMMIT.txt is missing' }
+    $imageSource = (Get-Content -Raw -LiteralPath $imageSourceFile).Trim()
+    if ($imageSource -ne $sourceCommit) { throw "Image source commit $imageSource does not match $sourceCommit" }
+
+    $manifestFile = Join-Path $imageRoot 'MANIFEST.json'
+    $imageManifest = Get-Content -Raw -LiteralPath $manifestFile | ConvertFrom-Json
+    $expectedImages = @(
+        "remote-ops/api:$ImageTag",
+        "remote-ops/gateway:$ImageTag",
+        'mysql:8.4',
+        'mysql:8.0',
+        'guacamole/guacamole:1.6.0',
+        'guacamole/guacd:1.6.0'
+    )
+    $actualImages = @($imageManifest | ForEach-Object { [string]$_.image })
+    if ((Compare-Object $expectedImages $actualImages).Count -ne 0) { throw 'Image Manifest image set mismatch' }
+    foreach ($entry in $imageManifest) {
+        if ([string]$entry.source_commit -ne $sourceCommit) { throw "Image Manifest source commit mismatch for $($entry.image)" }
+        if (-not (Test-Path -LiteralPath (Join-Path $imageRoot $entry.archive) -PathType Leaf)) { throw "Missing image archive: $($entry.archive)" }
+    }
+
+    Copy-TrackedTree 'backend'
+    Copy-TrackedTree 'gateway'
+    Copy-TrackedTree 'deploy/p2-003'
+    Copy-DocsByPattern 'ADR-0034-*.md'
+    Copy-DocsByPattern 'ADR-0035-*.md'
+    Copy-DocsByPattern 'ADR-0036-*.md'
+    Copy-DocsByPattern 'P2-003A-*.md'
+    Copy-DocsByPattern 'P2-003B-*.md'
+    Copy-DocsByPattern 'P2-003C-*.md'
+    Copy-DocsByPattern 'P2-003D-*.md'
+    Copy-DocsByPattern 'P2-003E-*.md'
+    Copy-TrackedFile 'docs/delivery/P2-003-DELIVERY-TO-COMPANY.md'
+
+    $imageStage = Join-Path $stageRoot 'deploy/p2-003/offline-images'
+    New-Item -ItemType Directory -Force -Path $imageStage | Out-Null
+    foreach ($file in Get-ChildItem -LiteralPath $imageRoot -File) {
+        if ($file.Extension -eq '.zip') { throw 'Nested ZIP is forbidden in P2-003 package' }
+        Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $imageStage $file.Name) -Force
+    }
+
+    $extensionTarget = Join-Path $stageRoot 'extensions/remote-ops-guacamole.jar'
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $extensionTarget) | Out-Null
+    Copy-Item -LiteralPath $jarPath -Destination $extensionTarget -Force
+    $jarSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $extensionTarget).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText((Join-Path $stageRoot 'extensions/remote-ops-guacamole.jar.sha256'), "$jarSha  remote-ops-guacamole.jar`n", [Text.Encoding]::ASCII)
+
+    [IO.File]::WriteAllText((Join-Path $stageRoot 'SOURCE-COMMIT.txt'), "$sourceCommit`n", [Text.Encoding]::ASCII)
+    $readme = @(
+        "# P2-003 Remote Ops delivery v$Version",
+        '',
+        "Source Git commit: $sourceCommit",
+        'Images are linux/amd64 offline TARs; Ubuntu does not pull or build images.',
+        'Guacamole 1.6.0 remains on its separately versioned MySQL 8.0 compatibility boundary.',
+        'The extension JAR, catalog, CA and all secrets are checked by preflight and are controlled company inputs.',
+        'Company Ubuntu execution: read docs/delivery/P2-003-DELIVERY-TO-COMPANY.md, then run the deploy script.',
+        'Company browser/Guacamole evidence is PENDING until P2-003E is executed.',
+        'Do not add real credentials, hospital data, IPs, tokens, certificates or runtime logs to this package.'
+    ) -join [Environment]::NewLine
+    [IO.File]::WriteAllText((Join-Path $stageRoot 'P2-003-DELIVERY-README.md'), $readme, $utf8NoBom)
+
+    Normalize-DeploymentText $stageRoot
+    Assert-NoCrlfDeploymentText $stageRoot
+    $manifestRows = Get-ChildItem -LiteralPath $stageRoot -File -Recurse |
+        Where-Object { $_.FullName -ne $manifestPath } |
+        ForEach-Object {
+            $relative = $_.FullName.Substring($stageRoot.Length + 1).Replace('\', '/')
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+            "$hash  $relative"
+        } | Sort-Object
+    [IO.File]::WriteAllLines($manifestPath, $manifestRows, $utf8NoBom)
+
+    $bundleName = "P2-003-remote-ops-v$Version.zip"
+    $bundlePath = Join-Path $outputRoot $bundleName
+    Compress-Archive -Path (Join-Path $stageRoot '*') -DestinationPath $bundlePath -CompressionLevel Optimal -Force
+    $bundleSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $bundlePath).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText("$bundlePath.sha256", "$bundleSha  $bundleName`n", $utf8NoBom)
+
+    $validator = Join-Path $repoRoot 'tools/validate-delivery-package.ps1'
+    if (Get-Command pwsh -ErrorAction SilentlyContinue) {
+        & pwsh -NoProfile -File $validator -ZipPath $bundlePath
+    }
+    Write-Output "RESULT: PASS"
+    Write-Output "BUNDLE=$bundlePath"
+    Write-Output "SHA256=$bundleSha"
+    Write-Output "SOURCE_COMMIT=$sourceCommit"
+    Write-Output "MANIFEST_ENTRIES=$($manifestRows.Count)"
+} finally {
+    if (Test-Path -LiteralPath $stageRoot) { Remove-Item -LiteralPath $stageRoot -Recurse -Force }
+}

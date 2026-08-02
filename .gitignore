@@ -15,6 +15,7 @@ __pycache__/
 .ruff_cache/
 .coverage
 *.egg-info/
+**/target/
 
 # Node
 node_modules/

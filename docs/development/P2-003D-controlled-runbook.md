@@ -13,22 +13,25 @@
 | 服务 | 允许网络 | 禁止项 |
 |---|---|---|
 | API | `app-db`、`remote-ops-control` | Guacamole DB、guacd、公开控制端口 |
-| Gateway | `remote-ops-control` + private `gateway-db` | `guac-backend`、`rdp-egress`、Guacamole DB、guacd |
+| Gateway | `remote-ops-control` + private `gateway-db` + `guac-extension-control` | `guac-backend`、`rdp-egress`、Guacamole DB、guacd |
 | sync-worker | `app-db` | Gateway、Guacamole |
 | revoke-worker | `app-db`、`remote-ops-control` | Guacamole DB、guacd |
-| Guacamole | `guac-backend`、`operator-ingress` | Gateway 内部控制网 |
+| Guacamole | `guac-backend`、`operator-ingress`、`guac-extension-control` | Gateway 数据库网、`rdp-egress` |
 | guacd | `guac-backend`、`rdp-egress` | 主机端口 |
 
 所有密钥通过 Compose secret 文件只读注入；不得使用 `env_file` 传递密钥。
 
 网络实现说明：Gateway 通过 `remote-ops-control` 访问 API 控制面，并通过独立
-internal `gateway-db` 网络访问自己的 MySQL 8.4 持久化库；该实现待 ADR-0035
-在发布冻结前确认，不得把它误写为加入 Guacamole 后端网络。
+internal `gateway-db` 网络访问自己的 MySQL 8.4 持久化库；该实现已由 ADR-0035
+冻结，但仍需在公司运行时验证实际网络集合和 Secret 作用域，不得把它误写为加入
+Guacamole 后端网络。
 
 ## 执行顺序
 
 1. 校验总包外层 SHA、内层 Manifest 和源码绑定。
-2. 创建 `.env`、Secret、TLS/CA、受控扩展 JAR；校验 JAR SHA 和文件权限。
+2. 创建 `.env`、Secret、TLS/CA、受控 connection catalog；从最终 ZIP 的
+   `extensions/remote-ops-guacamole.jar` 复制扩展 JAR 到 `.env` 指定的受控路径，
+   校验 JAR SHA 和文件权限。
    `api.crt` 的 SAN 必须包含内部 Compose DNS 名 `api`，`gateway.crt` 的 SAN
    必须包含 `gateway`；分别使用 `API_TLS_CA_FILE`/`GATEWAY_TLS_CA_FILE` 验证
    证书链和有效期。不得用关闭校验或 `--insecure` 代替。

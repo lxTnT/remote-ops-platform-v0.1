@@ -2,9 +2,12 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.store import EventState
 
 
 class StrictModel(BaseModel):
@@ -84,3 +87,33 @@ class DisconnectEvent(StrictModel):
     lease_id: UUID
     guacamole_session_id: str = Field(min_length=1, max_length=255)
     disconnect_reason: str | None = Field(default=None, max_length=64)
+
+
+class ExtensionRedeemRequest(StrictModel):
+    """Opaque browser bearers submitted by the Guacamole extension only."""
+
+    browser_ticket: str = Field(min_length=1, max_length=512)
+    browser_session: str = Field(min_length=1, max_length=512)
+
+
+class ExtensionRedeemResponse(StrictModel):
+    connection_id: str = Field(min_length=1, max_length=255)
+    lease_id: UUID
+    launch_reference: str = Field(min_length=1, max_length=255)
+    operation: Operation
+    expires_at: datetime
+
+
+class ExtensionEventRequest(StrictModel):
+    """Lifecycle event envelope accepted from the production extension."""
+
+    browser_ticket: str = Field(min_length=1, max_length=512)
+    browser_session: str = Field(min_length=1, max_length=512)
+    event_type: Literal["connect", "disconnect"]
+    guacamole_session_id: str = Field(min_length=1, max_length=255)
+    disconnect_reason: str | None = Field(default=None, max_length=64)
+
+
+class ExtensionEventResponse(StrictModel):
+    event_id: UUID
+    status: EventState

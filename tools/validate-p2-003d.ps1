@@ -36,9 +36,16 @@ if ($composeText -match '(?m)^\s+-\s*["'']?[^"'']*:4822:') { Fail 'guacd host po
 $gatewayBlock = [regex]::Match($composeText, '(?ms)^  gateway:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
 if ([string]::IsNullOrWhiteSpace($gatewayBlock)) { Fail 'gateway service block is missing' }
 if ($gatewayBlock -match 'guac-backend') { Fail 'gateway joins guac-backend' }
-if ($gatewayBlock -notmatch 'remote-ops-control') { Fail 'gateway is not on remote-ops-control' }
+if ($gatewayBlock -notmatch 'networks:\s*\[gateway-db, remote-ops-control, guac-extension-control\]') { Fail 'gateway network set is not exact' }
+$guacamoleBlock = [regex]::Match($composeText, '(?ms)^  guacamole:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
+if ([string]::IsNullOrWhiteSpace($guacamoleBlock)) { Fail 'guacamole service block is missing' }
+if ($guacamoleBlock -notmatch 'networks:\s*\[guac-backend, operator-ingress, guac-extension-control\]') { Fail 'guacamole network set is not exact' }
+if ($guacamoleBlock -match 'app_db_password|gateway_db_password|gateway_key|control_key|event_key|api_tls_ca') { Fail 'guacamole receives an out-of-scope secret' }
+$migrationBlock = [regex]::Match($composeText, '(?ms)^  gateway-migrate:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
+if ($migrationBlock -match 'remote-ops-control|extension_key|gateway_key|control_key|event_key|api_tls_ca') { Fail 'gateway-migrate has excessive network or secrets' }
+if ($composeText -notmatch '(?m)^\s+guac-extension-control:\s*\{internal:\s*true\}') { Fail 'extension control network is not internal' }
 
-foreach ($needle in @('app_db_password','gateway_key','control_key','event_key','api_tls_ca','gateway_tls_ca')) {
+foreach ($needle in @('app_db_password','gateway_key','control_key','event_key','extension_key','api_tls_ca','gateway_tls_ca','guac_connection_catalog')) {
     if ($composeText -notmatch [regex]::Escape($needle)) { Fail "required secret is missing: $needle" }
 }
 

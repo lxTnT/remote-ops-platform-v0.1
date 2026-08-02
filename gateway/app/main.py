@@ -3,12 +3,16 @@ from __future__ import annotations
 from fastapi import FastAPI, Header, Request, Response
 from fastapi.responses import RedirectResponse
 
-from app.adapters import DeferredGuacamoleAdapter
+from app.adapters import DeferredGuacamoleAdapter, FixedPathGuacamoleAdapter, GuacamoleAdapter
 from app.config import Settings, get_settings
 from app.errors import GatewayError, register_error_handlers
 from app.schemas import (
     ConnectEvent,
     DisconnectEvent,
+    ExtensionEventRequest,
+    ExtensionEventResponse,
+    ExtensionRedeemRequest,
+    ExtensionRedeemResponse,
     LaunchRequest,
     LaunchResponse,
     ReconnectRequest,
@@ -30,7 +34,7 @@ def create_app(
     runtime_service = configured_service or GatewayService(
         runtime_settings,
         store=SqlAlchemyStore(runtime_settings.database_url.get_secret_value()),
-        adapter=DeferredGuacamoleAdapter(),
+        adapter=_default_adapter(runtime_settings),
     )
     application = FastAPI(title=runtime_settings.name, version="0.1.0")
     register_error_handlers(application)
@@ -39,9 +43,15 @@ def create_app(
     return application
 
 
-def require_key(supplied: str | None, expected: str, code: str) -> None:
-    if not constant_time_equals(supplied, expected):
+def require_key(supplied: str | None, expected: str | None, code: str) -> None:
+    if expected is None or not constant_time_equals(supplied, expected):
         raise GatewayError(code, "Gateway authentication failed", 401)
+
+
+def _default_adapter(settings: Settings) -> GuacamoleAdapter:
+    if len(settings.handoff_allowed_paths) == 1:
+        return FixedPathGuacamoleAdapter(settings.handoff_allowed_paths[0])
+    return DeferredGuacamoleAdapter()
 
 
 def no_store(response: Response) -> None:
@@ -115,6 +125,15 @@ def _register_routes(application: FastAPI, settings: Settings, service: GatewayS
             browser_cookie=request.cookies.get(settings.browser_cookie_name),
         )
         redirect = RedirectResponse(location, status_code=303)
+        redirect.set_cookie(
+            settings.guacamole_ticket_cookie_name,
+            browser_ticket,
+            secure=settings.browser_cookie_secure,
+            httponly=True,
+            samesite="strict",
+            max_age=settings.browser_ticket_ttl_seconds,
+            path="/",
+        )
         no_store(redirect)
         return redirect
 
@@ -159,12 +178,67 @@ def _register_routes(application: FastAPI, settings: Settings, service: GatewayS
         no_store(response)
         return {"event_id": str(event.event_id), "status": event.status.value}
 
+    @application.post("/v1/extension/redeem", response_model=ExtensionRedeemResponse)
+    def extension_redeem(
+        payload: ExtensionRedeemRequest,
+        response: Response,
+        x_guacamole_extension_key: str | None = Header(default=None),
+    ) -> ExtensionRedeemResponse:
+        expected = (
+            settings.extension_key.get_secret_value()
+            if settings.extension_key is not None
+            else None
+        )
+        require_key(
+            x_guacamole_extension_key,
+            expected,
+            "GUACAMOLE_EXTENSION_UNAUTHORIZED",
+        )
+        result = service.extension_redeem(
+            raw_ticket=payload.browser_ticket,
+            browser_session=payload.browser_session,
+        )
+        no_store(response)
+        return ExtensionRedeemResponse(
+            connection_id=result.connection_id,
+            lease_id=result.lease_id,
+            launch_reference=result.launch_reference,
+            operation=result.operation,
+            expires_at=result.expires_at,
+        )
+
+    @application.post("/v1/extension/events", response_model=ExtensionEventResponse)
+    def extension_event(
+        payload: ExtensionEventRequest,
+        response: Response,
+        x_guacamole_extension_key: str | None = Header(default=None),
+    ) -> ExtensionEventResponse:
+        expected = (
+            settings.extension_key.get_secret_value()
+            if settings.extension_key is not None
+            else None
+        )
+        require_key(
+            x_guacamole_extension_key,
+            expected,
+            "GUACAMOLE_EXTENSION_UNAUTHORIZED",
+        )
+        event = service.extension_event(
+            raw_ticket=payload.browser_ticket,
+            browser_session=payload.browser_session,
+            event_type=payload.event_type,
+            guacamole_session_id=payload.guacamole_session_id,
+            disconnect_reason=payload.disconnect_reason,
+        )
+        no_store(response)
+        return ExtensionEventResponse(event_id=event.event_id, status=event.status)
+
 
 settings = get_settings()
 service = GatewayService(
     settings,
     store=SqlAlchemyStore(settings.database_url.get_secret_value()),
-    adapter=DeferredGuacamoleAdapter(),
+    adapter=_default_adapter(settings),
 )
 app = create_app(settings, configured_service=service)
 

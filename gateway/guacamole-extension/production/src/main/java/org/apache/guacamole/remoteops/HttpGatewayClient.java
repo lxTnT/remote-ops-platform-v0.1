@@ -1,0 +1,214 @@
+package org.apache.guacamole.remoteops;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+
+/** HTTPS client for the two fixed internal extension endpoints. */
+public final class HttpGatewayClient implements ExtensionGateway {
+
+    private static final int MAX_RESPONSE_BYTES = 64 * 1024;
+    private final String baseUrl;
+    private final String extensionKey;
+    private final SSLContext sslContext;
+    private final int timeoutMillis;
+
+    public HttpGatewayClient(
+            String baseUrl, String extensionKey, SSLContext sslContext, int timeoutMillis) {
+        if (baseUrl == null || !baseUrl.startsWith("https://"))
+            throw new IllegalArgumentException("Gateway URL must use HTTPS");
+        this.baseUrl = stripTrailingSlash(baseUrl);
+        try {
+            URL parsed = new URL(this.baseUrl);
+            if (parsed.getHost().trim().isEmpty()
+                    || (parsed.getPath() != null && !parsed.getPath().isEmpty()
+                        && !"/".equals(parsed.getPath()))
+                    || parsed.getQuery() != null
+                    || parsed.getRef() != null
+                    || parsed.getUserInfo() != null) {
+                throw new IllegalArgumentException("Gateway URL must be a fixed HTTPS origin");
+            }
+        }
+        catch (IOException exception) {
+            throw new IllegalArgumentException("Gateway URL is invalid", exception);
+        }
+        this.extensionKey = require(extensionKey, "extension key");
+        if (sslContext == null)
+            throw new IllegalArgumentException("SSL context is required");
+        this.sslContext = sslContext;
+        if (timeoutMillis <= 0)
+            throw new IllegalArgumentException("timeout must be positive");
+        this.timeoutMillis = timeoutMillis;
+    }
+
+    @Override
+    public RedeemResult redeem(String ticket, String browserSession) throws Exception {
+        String body = JsonCodec.object(
+                "browser_ticket", require(ticket, "ticket"),
+                "browser_session", require(browserSession, "browser session"));
+        Map<String, String> response = post("/v1/extension/redeem", body);
+        requireExactKeys(response, "connection_id", "lease_id", "launch_reference",
+                "operation", "expires_at");
+        String operation = response.get("operation");
+        if (!"INITIAL_REDEEM".equals(operation) && !"RECONNECT".equals(operation))
+            throw new IllegalArgumentException("Gateway operation is invalid");
+        Instant expiresAt = Instant.parse(response.get("expires_at"));
+        if (!expiresAt.isAfter(Instant.now()))
+            throw new IllegalArgumentException("Gateway launch has expired");
+        return new RedeemResult(
+                response.get("connection_id"),
+                UUID.fromString(response.get("lease_id")),
+                response.get("launch_reference"),
+                operation,
+                expiresAt);
+    }
+
+    @Override
+    public void sendEvent(
+            String ticket,
+            String browserSession,
+            String eventType,
+            UUID guacamoleSessionId,
+            String disconnectReason) throws Exception {
+        String body = JsonCodec.object(
+                "browser_ticket", require(ticket, "ticket"),
+                "browser_session", require(browserSession, "browser session"),
+                "event_type", require(eventType, "event type"),
+                "guacamole_session_id", String.valueOf(guacamoleSessionId),
+                "disconnect_reason", disconnectReason == null ? "" : disconnectReason);
+        Map<String, String> response = post("/v1/extension/events", body);
+        requireExactKeys(response, "event_id", "status");
+        UUID.fromString(response.get("event_id"));
+        require(response.get("status"), "event status");
+    }
+
+    private Map<String, String> post(String path, String body) throws Exception {
+        Exception last = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            try {
+                return postOnce(path, body);
+            }
+            catch (HttpStatusException exception) {
+                if (!exception.isRetryable() || attempt == 2)
+                    throw exception;
+                last = exception;
+            }
+            catch (IOException exception) {
+                if (attempt == 2)
+                    throw exception;
+                last = exception;
+            }
+            try {
+                Thread.sleep(50L * (attempt + 1));
+            }
+            catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                throw exception;
+            }
+        }
+        throw last == null ? new IOException("Gateway request failed") : last;
+    }
+
+    private Map<String, String> postOnce(String path, String body) throws Exception {
+        URL url = new URL(baseUrl + path);
+        HttpURLConnection rawConnection = (HttpURLConnection) url.openConnection();
+        if (!(rawConnection instanceof HttpsURLConnection))
+            throw new IOException("Gateway connection is not HTTPS");
+        HttpsURLConnection connection = (HttpsURLConnection) rawConnection;
+        connection.setSSLSocketFactory(sslContext.getSocketFactory());
+        connection.setInstanceFollowRedirects(false);
+        connection.setRequestMethod("POST");
+        connection.setConnectTimeout(timeoutMillis);
+        connection.setReadTimeout(timeoutMillis);
+        connection.setDoOutput(true);
+        connection.setRequestProperty("Accept", "application/json");
+        connection.setRequestProperty("Content-Type", "application/json");
+        connection.setRequestProperty("Cache-Control", "no-store");
+        connection.setRequestProperty("X-Guacamole-Extension-Key", extensionKey);
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        try {
+            OutputStream output = connection.getOutputStream();
+            try {
+                output.write(bytes);
+            }
+            finally {
+                output.close();
+            }
+            int status = connection.getResponseCode();
+            String response = readResponse(connection, status);
+            if (status < 200 || status >= 300)
+                throw new HttpStatusException(status);
+            return JsonCodec.parseObject(response);
+        }
+        finally {
+            connection.disconnect();
+        }
+    }
+
+    private static String readResponse(HttpURLConnection connection, int status)
+            throws IOException {
+        InputStream input = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
+        if (input == null)
+            return "{}";
+        try {
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            byte[] buffer = new byte[4096];
+            int total = 0;
+            int read;
+            while ((read = input.read(buffer)) != -1) {
+                total += read;
+                if (total > MAX_RESPONSE_BYTES)
+                    throw new IOException("Gateway response is too large");
+                output.write(buffer, 0, read);
+            }
+            return new String(output.toByteArray(), StandardCharsets.UTF_8);
+        }
+        finally {
+            input.close();
+        }
+    }
+
+    private static void requireExactKeys(Map<String, String> values, String... keys) {
+        Set<String> expected = new HashSet<String>(Arrays.asList(keys));
+        if (!values.keySet().equals(expected))
+            throw new IllegalArgumentException("Gateway response envelope is invalid");
+    }
+
+    private static String stripTrailingSlash(String value) {
+        String normalized = value.trim();
+        while (normalized.endsWith("/"))
+            normalized = normalized.substring(0, normalized.length() - 1);
+        return normalized;
+    }
+
+    private static String require(String value, String name) {
+        if (value == null || value.trim().isEmpty())
+            throw new IllegalArgumentException(name + " is required");
+        return value;
+    }
+
+    private static final class HttpStatusException extends IOException {
+        private final int status;
+
+        private HttpStatusException(int status) {
+            super("Gateway returned HTTP status " + status);
+            this.status = status;
+        }
+
+        private boolean isRetryable() {
+            return status == 408 || status == 429 || status >= 500;
+        }
+    }
+}

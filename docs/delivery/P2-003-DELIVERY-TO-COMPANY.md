@@ -1,0 +1,95 @@
+# P2-003 公司交付与执行说明
+
+状态：`模板；待范围冻结后由打包脚本注入版本和源码提交`
+
+本文只说明把**一个最终 ZIP**从个人开发电脑传到公司工作机，再在公司 Ubuntu
+24.04 VM 上执行的方式。真实密码、Token、CA、证书、连接目录和医院信息只在公司
+受控环境创建，不写入 ZIP、Git 或回传日志。
+
+## 1. 个人电脑侧冻结与生成
+
+1. 先完成 P2-003A～D 的代码、测试、Compose、生产扩展、脚本和文档审查。
+2. 由项目经理冻结主线提交；冻结后不得再修改会进入包的文件。
+3. 在同一冻结提交构建 `linux/amd64` 镜像 TAR、生产扩展 JAR 和最终 ZIP。
+4. 只传输以下两个文件：
+
+   ```text
+   P2-003-remote-ops-v<版本>.zip
+   P2-003-remote-ops-v<版本>.zip.sha256
+   ```
+
+ZIP 内已经包含镜像 TAR、Manifest、内层 SHA、`SOURCE-COMMIT.txt`、部署脚本、回滚
+说明、扩展 JAR 和本手册；不得再单独传输第二个镜像 ZIP。
+
+## 2. 公司工作机传输与校验
+
+把两个文件复制到公司工作机的受控传输目录，例如 `/srv/transfer/p2-003/`。在公司
+工作机执行：
+
+```bash
+cd /srv/transfer/p2-003
+sha256sum -c P2-003-remote-ops-v<版本>.zip.sha256
+unzip -q P2-003-remote-ops-v<版本>.zip -d /opt/remote-ops-platform/p2-003-v<版本>
+cd /opt/remote-ops-platform/p2-003-v<版本>
+```
+
+校验失败时停止，不解压、不部署；保留原包供项目经理审查。
+
+## 3. 创建公司侧受控输入
+
+复制 `.env.example` 为 `.env`，然后只在公司主机填写路径和非敏感标识。按照包内
+`deploy/p2-003/README.md` 创建下列文件：
+
+- API/Gateway/数据库方向 Secret；
+- Gateway 扩展专用 Secret（`GATEWAY_EXTENSION_KEY_FILE`）；
+- API/Gateway TLS 证书和 CA；
+- PVE CA 和 Token；
+- Feishu Base 标识及同步 Secret（如启用）；
+- `GUACAMOLE_CONNECTION_CATALOG_HOST_PATH` 指向的只读连接目录；
+- `/etc/remote-ops/p2-003/extensions/remote-ops-guacamole.jar`。
+
+从 ZIP 的 `extensions/remote-ops-guacamole.jar` 复制扩展 JAR 到上述受控路径，并用
+包内提供的 SHA 记录回填 `GUACAMOLE_EXTENSION_JAR_SHA256`。连接目录只允许填写
+受控的 connection ID 和必要连接参数；不得把密码、医院名称、IP 或 Token 写入
+Git 或回传材料。
+
+所有 Secret/私钥/连接目录文件权限至少限制为 `600` 或公司批准的 `640`。扩展控制
+网络只连接 Gateway 与 Guacamole；Gateway 不得连接 `guac-backend` 或 `rdp-egress`。
+
+## 4. Ubuntu 执行顺序
+
+在包根目录执行，脚本不会在线拉取镜像或在 Ubuntu 构建镜像：
+
+```bash
+bash deploy/p2-003/scripts/ubuntu-deploy.sh preflight
+bash deploy/p2-003/scripts/ubuntu-deploy.sh load-images
+bash deploy/p2-003/scripts/ubuntu-deploy.sh deploy
+bash deploy/p2-003/scripts/ubuntu-deploy.sh status
+bash deploy/p2-003/scripts/ubuntu-deploy.sh validate
+```
+
+每一步都必须看到 `RESULT: PASS`。任一步失败，停止并回传脱敏的 `RESULT`、错误
+分类、包版本和源码提交；不得自行修改 Compose、镜像或脚本来绕过门禁。
+
+## 5. 现场证据与回滚
+
+只回传脱敏结果：
+
+```bash
+bash deploy/p2-003/scripts/ubuntu-deploy.sh status > runtime/results/status.txt
+bash deploy/p2-003/scripts/ubuntu-deploy.sh validate > runtime/results/validate.txt
+docker compose ps --format json > runtime/results/compose-ps-redacted.json
+```
+
+日志中不得出现真实 URL、IP、医院、账号、密码、Token、手机号、验证码或证书内容。
+真实浏览器兑换、connect/disconnect、重复事件、断线重连和释放闭环按 P2-003E 手册
+逐项执行；没有公司证据时，P2-003 保持 `FOLLOW_UP`。
+
+回滚只停止并移除当前项目容器和网络，保留命名卷：
+
+```bash
+bash deploy/p2-003/scripts/ubuntu-deploy.sh rollback
+```
+
+恢复前一份已批准包后重新执行 `preflight` 和 `deploy`。不得删除数据库卷或覆盖上一
+个已验证版本的目录。
