@@ -34,7 +34,7 @@
 
 | 依赖 | 本任务冻结的边界 | 依赖任务决定的内容 |
 |---|---|---|
-| ADR-0034 | Gateway 独立于 `guac-backend`，只提供受控入口；API/Gateway/控制握手/事件使用不同 Secret | Compose 网络、运行时 Secret 和离线交付由 P2-003D 实现 |
+| ADR-0034 | Gateway 独立于 `guac-backend`，只提供受控入口；launch/revoke、control、event 三类方向使用不同 Secret | Compose 网络、运行时 Secret 和离线交付由 P2-003D 实现 |
 | P2-001 | 租约持有人、租约锁、断线宽限和释放规则是业务事实来源；释放与 redeem claim 使用同一锁序 | 既有状态服务实现和 MySQL 运行时门禁不由本任务修改 |
 | P2-003 当前 Provider | 现有 launch 仍固定 `POST /v1/launches`，请求四个字段，响应只回显 `launch_reference` | Gateway 票据、授权 claim、撤销、事件 outbox 由 P2-003C 实现 |
 | P2-003B | 扩展必须能提供 connection ID、launch reference、tunnel/session ID | 1.6.0 Listener 取得字段的具体 API、认证声明和跳转参数必须由 P2-003B POC 证明 |
@@ -532,7 +532,7 @@ connect 必须校验当前租约对应的环境/实例映射；disconnect 可在
 
 - 浏览器只访问 allowlist Origin/path；不得接受任意 redirect、任意 URL/method、管理
   API、Guacamole MySQL 或 guacd 网络连接。
-- launch/revoke/control/event 四个方向的 Secret 分离，使用常量时间比较；事件 key
+- launch/revoke、control、event 三类方向使用三把互不相同的 Secret（launch 与 revoke 共用 Gateway key），使用常量时间比较；事件 key
   缺失时 Provider 入口 fail-closed。
 - browser session Cookie 使用 `Secure; HttpOnly; SameSite=Strict`，票据和响应
   `no-store`；日志只允许哈希/错误分类，不记录 bearer 值。

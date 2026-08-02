@@ -31,6 +31,7 @@
 | R-023 | P2-002管理员刷新接口缺少可用的受控登录会话 | 高 | 高 | 公司Ubuntu `validate`/`status`通过但真实管理员API返回401；首版真实Feishu OAuth延期且没有本地账号入口 | 由INT-004提供一次性管理员引导、本地登录、用户管理和审计；INT-004现场验证通过前，P2-002业务路径保持PENDING，不用401替代Proxmox证据 | MITIGATED_BY_PLAN |
 | R-024 | P2-002 API 容器未信任受控 PVE CA，宿主机 TLS 成功但容器刷新失败 | 中 | 高 | 宿主机 `curl --cacert` 可到达 HTTP 层，但 API 容器出现证书校验失败或 `PROXMOX_UNAVAILABLE` | 由提交 `331aabd`/`eb07c5c` 增加 API 只读 CA 注入、严格 TLS context、容器内 HTTPS GET 门禁；公司 Ubuntu 重新部署并取得真实只读 Token 刷新和快照证据前保持 OPEN | OPEN |
 | R-025 | Guacamole 1.6.0扩展无法稳定传递短期声明或生命周期字段 | 中 | 高 | P2-003B已证明tunnel UUID和认证凭据，但未证明原生connection ID、launch reference、断开原因或持久恢复 | 由P2-003C通过受控claim/mapping和外部持久outbox补齐；缺少证据时降级为拒绝连接，不采用共享service account或臆测私有API；P2-003E现场前保持OPEN | OPEN |
+| R-026 | P2-003C本地实现与公司运行时行为存在差异 | 中 | 高 | 本地SQLite/ Fake/离线测试通过，但MySQL 8.4锁竞争、Compose网络、Worker重启或真实Guacamole路径失败 | P2-003D建立完整运行时与单一离线包；P2-003E在公司Ubuntu取得脱敏MySQL、Gateway、Guacamole和重试恢复证据；现场证据前保持OPEN | OPEN |
 
 ## 风险评审规则
 
