@@ -1,0 +1,316 @@
+name: ${COMPOSE_PROJECT_NAME:-remote-ops-p2-003}
+
+services:
+  app-mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${APP_MYSQL_DATABASE:?set APP_MYSQL_DATABASE}
+      MYSQL_USER: ${APP_MYSQL_USER:?set APP_MYSQL_USER}
+      MYSQL_PASSWORD_FILE: /run/secrets/app_db_password
+      MYSQL_ROOT_PASSWORD_FILE: /run/secrets/app_db_root_password
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --default-storage-engine=InnoDB
+      - --default-time-zone=+00:00
+    secrets: [app_db_password, app_db_root_password]
+    volumes: [app-mysql-data:/var/lib/mysql]
+    networks: [app-db]
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$(cat /run/secrets/app_db_root_password)\" --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  app-migrate:
+    image: ${API_IMAGE:?set API_IMAGE}
+    restart: "no"
+    environment:
+      APP_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
+      APP_DATABASE_HOST: app-mysql
+      APP_DATABASE_PORT: "3306"
+      APP_DATABASE_NAME: ${APP_MYSQL_DATABASE:?set APP_MYSQL_DATABASE}
+      APP_DATABASE_USER: ${APP_MYSQL_USER:?set APP_MYSQL_USER}
+    secrets: [app_db_password]
+    depends_on:
+      app-mysql: {condition: service_healthy}
+    networks: [app-db]
+    command: ["alembic", "upgrade", "head"]
+
+  api:
+    image: ${API_IMAGE:?set API_IMAGE}
+    restart: unless-stopped
+    environment:
+      APP_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
+      APP_LOG_LEVEL: ${APP_LOG_LEVEL:-INFO}
+      APP_DATABASE_HOST: app-mysql
+      APP_DATABASE_PORT: "3306"
+      APP_DATABASE_NAME: ${APP_MYSQL_DATABASE:?set APP_MYSQL_DATABASE}
+      APP_DATABASE_USER: ${APP_MYSQL_USER:?set APP_MYSQL_USER}
+      APP_PROXMOX_API_BASE_URL: ${APP_PROXMOX_API_BASE_URL:-}
+      APP_PROXMOX_CA_CERT_FILE: /run/secrets/proxmox_ca_bundle.crt
+      APP_GUACAMOLE_GATEWAY_URL: https://gateway:8443/v1/launches
+      APP_GUACAMOLE_GATEWAY_CA_CERT_FILE: /run/secrets/gateway_tls_ca
+      APP_CORS_ORIGINS: ${APP_CORS_ORIGINS:-[]}
+      APP_FEISHU_OAUTH_ENABLED: ${APP_FEISHU_OAUTH_ENABLED:-false}
+      APP_LOCAL_PASSWORD_ENABLED: ${APP_LOCAL_PASSWORD_ENABLED:-true}
+      APP_API_TLS_CERT_FILE: /run/secrets/api_tls_cert
+      APP_API_TLS_KEY_FILE: /run/secrets/api_tls_key
+    secrets:
+      - app_db_password
+      - app_gateway_key
+      - app_control_key
+      - app_event_key
+      - proxmox_api_token
+      - proxmox_ca_bundle.crt
+      - gateway_tls_ca
+      - api_tls_cert
+      - api_tls_key
+    depends_on:
+      app-migrate: {condition: service_completed_successfully}
+    networks: [app-db, remote-ops-control]
+    ports: ["127.0.0.1:${API_BIND_PORT:-8010}:8443"]
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8443"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import ssl,urllib.request; urllib.request.urlopen('https://127.0.0.1:8443/health', context=ssl._create_unverified_context(), timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+  sync-worker:
+    image: ${API_IMAGE:?set API_IMAGE}
+    restart: unless-stopped
+    environment:
+      APP_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
+      APP_DATABASE_HOST: app-mysql
+      APP_DATABASE_PORT: "3306"
+      APP_DATABASE_NAME: ${APP_MYSQL_DATABASE:?set APP_MYSQL_DATABASE}
+      APP_DATABASE_USER: ${APP_MYSQL_USER:?set APP_MYSQL_USER}
+      APP_FEISHU_APP_ID: ${APP_FEISHU_APP_ID:-}
+      APP_FEISHU_BASE_TABLE_ID: ${APP_FEISHU_BASE_TABLE_ID:-}
+      APP_FEISHU_BASE_VIEW_ID: ${APP_FEISHU_BASE_VIEW_ID:-}
+      APP_FEISHU_APP_SECRET_FILE: /run/secrets/feishu_app_secret
+      APP_FEISHU_BASE_APP_TOKEN_FILE: /run/secrets/feishu_base_app_token
+    secrets: [app_db_password, feishu_app_secret, feishu_base_app_token]
+    depends_on:
+      app-migrate: {condition: service_completed_successfully}
+    networks: [app-db]
+    command: ["python", "-m", "app.tasks.feishu_sync_scheduler"]
+
+  revoke-worker:
+    image: ${API_IMAGE:?set API_IMAGE}
+    restart: unless-stopped
+    environment:
+      APP_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
+      APP_DATABASE_HOST: app-mysql
+      APP_DATABASE_PORT: "3306"
+      APP_DATABASE_NAME: ${APP_MYSQL_DATABASE:?set APP_MYSQL_DATABASE}
+      APP_DATABASE_USER: ${APP_MYSQL_USER:?set APP_MYSQL_USER}
+      APP_GUACAMOLE_GATEWAY_URL: https://gateway:8443/v1/launches
+      APP_GUACAMOLE_GATEWAY_CA_CERT_FILE: /run/secrets/gateway_tls_ca
+      APP_GUACAMOLE_REVOKE_MAX_ATTEMPTS: ${APP_GUACAMOLE_REVOKE_MAX_ATTEMPTS:-10}
+    secrets: [app_db_password, app_gateway_key, gateway_tls_ca]
+    depends_on:
+      app-migrate: {condition: service_completed_successfully}
+      gateway: {condition: service_healthy}
+    networks: [app-db, remote-ops-control]
+    command: ["remote-ops-guacamole-revoke-worker"]
+
+  gateway-db:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${GATEWAY_MYSQL_DATABASE:?set GATEWAY_MYSQL_DATABASE}
+      MYSQL_USER: ${GATEWAY_MYSQL_USER:?set GATEWAY_MYSQL_USER}
+      MYSQL_PASSWORD_FILE: /run/secrets/gateway_db_password
+      MYSQL_ROOT_PASSWORD_FILE: /run/secrets/gateway_db_root_password
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_0900_ai_ci", "--default-storage-engine=InnoDB", "--default-time-zone=+00:00"]
+    secrets: [gateway_db_password, gateway_db_root_password]
+    volumes: [gateway-mysql-data:/var/lib/mysql]
+    networks: [gateway-db]
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$(cat /run/secrets/gateway_db_root_password)\" --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  gateway-migrate:
+    image: ${GATEWAY_IMAGE:?set GATEWAY_IMAGE}
+    restart: "no"
+    environment:
+      GATEWAY_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
+      GATEWAY_DATABASE_HOST: gateway-db
+      GATEWAY_DATABASE_PORT: "3306"
+      GATEWAY_DATABASE_NAME: ${GATEWAY_MYSQL_DATABASE:?set GATEWAY_MYSQL_DATABASE}
+      GATEWAY_DATABASE_USER: ${GATEWAY_MYSQL_USER:?set GATEWAY_MYSQL_USER}
+      GATEWAY_API_BASE_URL: https://api:8443
+      GATEWAY_BROWSER_ALLOWED_ORIGINS: ${GATEWAY_BROWSER_ALLOWED_ORIGINS:-[]}
+      GATEWAY_HANDOFF_ALLOWED_PATHS: ${GATEWAY_HANDOFF_ALLOWED_PATHS:-[]}
+    secrets: [gateway_db_password, gateway_key, control_key, event_key, api_tls_ca]
+    depends_on: [gateway-db]
+    networks: [gateway-db, remote-ops-control]
+    command: ["alembic", "upgrade", "head"]
+
+  gateway:
+    image: ${GATEWAY_IMAGE:?set GATEWAY_IMAGE}
+    restart: unless-stopped
+    environment:
+      GATEWAY_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
+      GATEWAY_LOG_LEVEL: ${GATEWAY_LOG_LEVEL:-INFO}
+      GATEWAY_DATABASE_HOST: gateway-db
+      GATEWAY_DATABASE_PORT: "3306"
+      GATEWAY_DATABASE_NAME: ${GATEWAY_MYSQL_DATABASE:?set GATEWAY_MYSQL_DATABASE}
+      GATEWAY_DATABASE_USER: ${GATEWAY_MYSQL_USER:?set GATEWAY_MYSQL_USER}
+      GATEWAY_API_BASE_URL: https://api:8443
+      GATEWAY_BROWSER_ALLOWED_ORIGINS: ${GATEWAY_BROWSER_ALLOWED_ORIGINS:-[]}
+      GATEWAY_HANDOFF_ALLOWED_PATHS: ${GATEWAY_HANDOFF_ALLOWED_PATHS:-[]}
+      GATEWAY_BROWSER_COOKIE_SECURE: "true"
+      GATEWAY_TLS_CERT_FILE: /run/secrets/gateway_tls_cert
+      GATEWAY_TLS_KEY_FILE: /run/secrets/gateway_tls_key
+    secrets: [gateway_db_password, gateway_key, control_key, event_key, api_tls_ca, gateway_tls_cert, gateway_tls_key]
+    depends_on:
+      gateway-migrate: {condition: service_completed_successfully}
+    networks: [gateway-db, remote-ops-control]
+    ports: ["127.0.0.1:${GATEWAY_BIND_PORT:-8090}:8443"]
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8443"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import ssl,urllib.request; urllib.request.urlopen('https://127.0.0.1:8443/health', context=ssl._create_unverified_context(), timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+  gateway-worker:
+    image: ${GATEWAY_IMAGE:?set GATEWAY_IMAGE}
+    restart: unless-stopped
+    environment:
+      GATEWAY_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
+      GATEWAY_DATABASE_HOST: gateway-db
+      GATEWAY_DATABASE_PORT: "3306"
+      GATEWAY_DATABASE_NAME: ${GATEWAY_MYSQL_DATABASE:?set GATEWAY_MYSQL_DATABASE}
+      GATEWAY_DATABASE_USER: ${GATEWAY_MYSQL_USER:?set GATEWAY_MYSQL_USER}
+      GATEWAY_API_BASE_URL: https://api:8443
+      GATEWAY_BROWSER_ALLOWED_ORIGINS: ${GATEWAY_BROWSER_ALLOWED_ORIGINS:-[]}
+      GATEWAY_HANDOFF_ALLOWED_PATHS: ${GATEWAY_HANDOFF_ALLOWED_PATHS:-[]}
+    secrets: [gateway_db_password, gateway_key, control_key, event_key, api_tls_ca]
+    depends_on:
+      gateway-migrate: {condition: service_completed_successfully}
+      api: {condition: service_healthy}
+    networks: [gateway-db, remote-ops-control]
+    command: ["python", "-m", "app.worker"]
+
+  guac-db:
+    image: mysql:8.0
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${GUACAMOLE_MYSQL_DATABASE:?set GUACAMOLE_MYSQL_DATABASE}
+      MYSQL_USER: ${GUACAMOLE_MYSQL_USER:?set GUACAMOLE_MYSQL_USER}
+      MYSQL_PASSWORD_FILE: /run/secrets/guac_db_password
+      MYSQL_ROOT_PASSWORD_FILE: /run/secrets/guac_db_root_password
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci", "--default-storage-engine=InnoDB"]
+    secrets: [guac_db_password, guac_db_root_password]
+    volumes: [guac-mysql-data:/var/lib/mysql]
+    networks: [guac-backend]
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$(cat /run/secrets/guac_db_root_password)\" --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  guac-schema:
+    image: guacamole/guacamole:1.6.0
+    restart: "no"
+    command: ["sh", "-ec", "if [ ! -s /schema/initdb.sql ]; then /opt/guacamole/bin/initdb.sh --mysql > /schema/initdb.sql; fi"]
+    volumes: [guac-schema:/schema]
+
+  guac-db-init:
+    image: mysql:8.0
+    restart: "no"
+    environment:
+      MYSQL_DATABASE: ${GUACAMOLE_MYSQL_DATABASE:?set GUACAMOLE_MYSQL_DATABASE}
+      MYSQL_USER: ${GUACAMOLE_MYSQL_USER:?set GUACAMOLE_MYSQL_USER}
+      MYSQL_HOST: guac-db
+    secrets: [guac_db_password]
+    volumes: [guac-schema:/schema:ro]
+    networks: [guac-backend]
+    depends_on:
+      guac-db: {condition: service_healthy}
+      guac-schema: {condition: service_completed_successfully}
+    command: ["sh", "-ec", "if mysql -h \"$$MYSQL_HOST\" -u\"$$MYSQL_USER\" -p\"$$(cat /run/secrets/guac_db_password)\" \"$$MYSQL_DATABASE\" -e \"SHOW TABLES LIKE 'guacamole_connection';\" | grep -q guacamole_connection; then exit 0; fi; mysql -h \"$$MYSQL_HOST\" -u\"$$MYSQL_USER\" -p\"$$(cat /run/secrets/guac_db_password)\" \"$$MYSQL_DATABASE\" < /schema/initdb.sql"]
+
+  guacd:
+    image: guacamole/guacd:1.6.0
+    restart: unless-stopped
+    environment: {LOG_LEVEL: info}
+    networks: [guac-backend, rdp-egress]
+    volumes: [guac-transfer:/transfer]
+    security_opt: [no-new-privileges:true]
+
+  guacamole:
+    image: guacamole/guacamole:1.6.0
+    restart: unless-stopped
+    environment:
+      GUACD_HOSTNAME: guacd
+      MYSQL_HOSTNAME: guac-db
+      MYSQL_DATABASE: ${GUACAMOLE_MYSQL_DATABASE:?set GUACAMOLE_MYSQL_DATABASE}
+      MYSQL_USERNAME: ${GUACAMOLE_MYSQL_USER:?set GUACAMOLE_MYSQL_USER}
+      MYSQL_PASSWORD_FILE: /run/secrets/guac_db_password
+      WEBAPP_CONTEXT: guacamole
+    secrets: [guac_db_password]
+    volumes:
+      - ${GUACAMOLE_EXTENSION_JAR_HOST_PATH:?set GUACAMOLE_EXTENSION_JAR_HOST_PATH}:/etc/guacamole/extensions/remote-ops-guacamole.jar:ro
+    networks: [guac-backend, operator-ingress]
+    depends_on:
+      guac-db-init: {condition: service_completed_successfully}
+      guacd: {condition: service_started}
+    ports: ["127.0.0.1:${GUACAMOLE_BIND_PORT:-8180}:8080"]
+    security_opt: [no-new-privileges:true]
+
+volumes:
+  app-mysql-data:
+    name: "${APP_MYSQL_VOLUME_NAME:-remote-ops-p2-003-app-mysql84}"
+  gateway-mysql-data:
+    name: "${GATEWAY_MYSQL_VOLUME_NAME:-remote-ops-p2-003-gateway-mysql84}"
+  guac-mysql-data:
+    name: "${GUAC_MYSQL_VOLUME_NAME:-remote-ops-p2-003-guac-mysql80}"
+  guac-schema:
+    name: "${GUAC_SCHEMA_VOLUME_NAME:-remote-ops-p2-003-guac-schema}"
+  guac-transfer:
+    name: "${GUAC_TRANSFER_VOLUME_NAME:-remote-ops-p2-003-guac-transfer}"
+
+networks:
+  app-db: {internal: true}
+  gateway-db: {internal: true}
+  remote-ops-control: {internal: true}
+  guac-backend: {internal: true}
+  operator-ingress: {}
+  rdp-egress: {internal: true}
+
+secrets:
+  app_db_password: {file: "${APP_DB_PASSWORD_FILE:?set APP_DB_PASSWORD_FILE}"}
+  app_db_root_password: {file: "${APP_DB_ROOT_PASSWORD_FILE:?set APP_DB_ROOT_PASSWORD_FILE}"}
+  app_gateway_key: {file: "${APP_GATEWAY_KEY_FILE:?set APP_GATEWAY_KEY_FILE}"}
+  app_control_key: {file: "${APP_CONTROL_KEY_FILE:?set APP_CONTROL_KEY_FILE}"}
+  app_event_key: {file: "${APP_EVENT_KEY_FILE:?set APP_EVENT_KEY_FILE}"}
+  proxmox_api_token: {file: "${PROXMOX_API_TOKEN_FILE:?set PROXMOX_API_TOKEN_FILE}"}
+  proxmox_ca_bundle.crt: {file: "${PROXMOX_CA_CERT_HOST_PATH:?set PROXMOX_CA_CERT_HOST_PATH}"}
+  api_tls_ca: {file: "${API_TLS_CA_FILE:?set API_TLS_CA_FILE}"}
+  gateway_tls_ca: {file: "${GATEWAY_TLS_CA_FILE:?set GATEWAY_TLS_CA_FILE}"}
+  api_tls_cert: {file: "${API_TLS_CERT_FILE:?set API_TLS_CERT_FILE}"}
+  api_tls_key: {file: "${API_TLS_KEY_FILE:?set API_TLS_KEY_FILE}"}
+  gateway_tls_cert: {file: "${GATEWAY_TLS_CERT_FILE:?set GATEWAY_TLS_CERT_FILE}"}
+  gateway_tls_key: {file: "${GATEWAY_TLS_KEY_FILE:?set GATEWAY_TLS_KEY_FILE}"}
+  gateway_key: {file: "${APP_GATEWAY_KEY_FILE:?set APP_GATEWAY_KEY_FILE}"}
+  control_key: {file: "${APP_CONTROL_KEY_FILE:?set APP_CONTROL_KEY_FILE}"}
+  event_key: {file: "${APP_EVENT_KEY_FILE:?set APP_EVENT_KEY_FILE}"}
+  gateway_db_password: {file: "${GATEWAY_DB_PASSWORD_FILE:?set GATEWAY_DB_PASSWORD_FILE}"}
+  gateway_db_root_password: {file: "${GATEWAY_DB_ROOT_PASSWORD_FILE:?set GATEWAY_DB_ROOT_PASSWORD_FILE}"}
+  guac_db_password: {file: "${GUAC_DB_PASSWORD_FILE:?set GUAC_DB_PASSWORD_FILE}"}
+  guac_db_root_password: {file: "${GUAC_DB_ROOT_PASSWORD_FILE:?set GUAC_DB_ROOT_PASSWORD_FILE}"}
+  feishu_app_secret: {file: "${APP_FEISHU_APP_SECRET_FILE:?set APP_FEISHU_APP_SECRET_FILE}"}
+  feishu_base_app_token: {file: "${APP_FEISHU_BASE_APP_TOKEN_FILE:?set APP_FEISHU_BASE_APP_TOKEN_FILE}"}

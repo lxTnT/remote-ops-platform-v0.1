@@ -1,0 +1,11 @@
+.env
+runtime/secrets/*
+runtime/certs/*
+runtime/results/*
+runtime/schema/*
+dist/*
+offline-images/*
+!runtime/secrets/.gitkeep
+!runtime/certs/.gitkeep
+!runtime/results/.gitkeep
+!runtime/schema/.gitkeep

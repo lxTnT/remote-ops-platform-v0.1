@@ -51,7 +51,7 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
 - P2-001 本地工作空间调度与租约闭环已实现并合入主线 `c76b985`，覆盖事务、状态机、并发保护、持久化幂等、孤立会话保护和审计。
 - P2-001 的公司 Ubuntu MySQL 8.4 双连接竞争、迁移回归和状态检查已通过，任务关闭；P2-002 Proxmox 状态适配器和 P2-003 Guacamole 会话适配器按独立任务推进，不在 P2-001 中静默混入。
 - P2-002 Proxmox 只读状态适配器已合入主线 `6efb353`，覆盖外部快照、管理员刷新、失败保留和新租约 fail-closed 门禁；公司 Proxmox 只读 Token、网络/证书和 MySQL 8.4 现场验证仍为 FOLLOW_UP。
-- P2-003 已按D-034拆分为P2-003A～E：应用侧窄协议 provider 已合入主线 `415e4b8`，P2-003A合同已冻结并合入 `63d56ad`；当前进入Guacamole扩展POC和Gateway实现前置验证，真实公司 Ubuntu/Guacamole/MySQL 8.4 受控证据仍为 FOLLOW_UP。
+- P2-003 已按D-034拆分为P2-003A～E：应用侧窄协议 provider 已合入主线 `415e4b8`，P2-003A合同已冻结并合入 `63d56ad`，P2-003C本地实现已完成；P2-003D已形成临时Compose/Secret/离线物料实现并通过个人电脑静态门禁，当前待D-036/ADR-0035确认、范围冻结和单一ZIP生成。真实公司 Ubuntu/Guacamole/MySQL 8.4 受控证据仍为 FOLLOW_UP。
 
 ## 阶段控制原则
 

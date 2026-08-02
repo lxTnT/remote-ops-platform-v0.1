@@ -1,0 +1,18 @@
+FROM python:3.12-slim
+
+WORKDIR /workspace/gateway
+
+COPY gateway/pyproject.toml ./
+COPY gateway/app ./app
+COPY gateway/alembic.ini ./alembic.ini
+COPY gateway/alembic ./alembic
+COPY deploy/p2-003/scripts/gateway-entrypoint.sh /usr/local/bin/remote-ops-gateway-entrypoint
+
+RUN apt-get update \
+    && apt-get install --no-install-recommends -y ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && python -m pip install --no-cache-dir --upgrade pip \
+    && python -m pip install --no-cache-dir . \
+    && chmod 0555 /usr/local/bin/remote-ops-gateway-entrypoint
+
+ENTRYPOINT ["/usr/local/bin/remote-ops-gateway-entrypoint"]

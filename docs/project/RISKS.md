@@ -32,6 +32,7 @@
 | R-024 | P2-002 API 容器未信任受控 PVE CA，宿主机 TLS 成功但容器刷新失败 | 中 | 高 | 宿主机 `curl --cacert` 可到达 HTTP 层，但 API 容器出现证书校验失败或 `PROXMOX_UNAVAILABLE` | 由提交 `331aabd`/`eb07c5c` 增加 API 只读 CA 注入、严格 TLS context、容器内 HTTPS GET 门禁；公司 Ubuntu 重新部署并取得真实只读 Token 刷新和快照证据前保持 OPEN | OPEN |
 | R-025 | Guacamole 1.6.0扩展无法稳定传递短期声明或生命周期字段 | 中 | 高 | P2-003B已证明tunnel UUID和认证凭据，但未证明原生connection ID、launch reference、断开原因或持久恢复 | 由P2-003C通过受控claim/mapping和外部持久outbox补齐；缺少证据时降级为拒绝连接，不采用共享service account或臆测私有API；P2-003E现场前保持OPEN | OPEN |
 | R-026 | P2-003C本地实现与公司运行时行为存在差异 | 中 | 高 | 本地SQLite/ Fake/离线测试通过，但MySQL 8.4锁竞争、Compose网络、Worker重启或真实Guacamole路径失败 | P2-003D建立完整运行时与单一离线包；P2-003E在公司Ubuntu取得脱敏MySQL、Gateway、Guacamole和重试恢复证据；现场证据前保持OPEN | OPEN |
+| R-027 | ADR-0034的“Gateway only remote-ops-control”文字与Gateway自有持久化数据库的最小网络实现存在歧义 | 中 | 高 | 评审要求Gateway只能加入单一控制网络，或发现API/worker通过控制网可达Gateway数据库 | 采用专用`gateway-db` internal网络并与控制网分离；发布冻结前接受ADR-0035，运行时验证Gateway不在`guac-backend`/`rdp-egress`，Secret作用域和网络集合均通过门禁 | OPEN |
 
 ## 风险评审规则
 

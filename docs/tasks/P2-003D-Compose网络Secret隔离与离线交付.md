@@ -1,6 +1,6 @@
 # P2-003D：Compose 网络、Secret 隔离与离线交付
 
-状态：`TODO`
+状态：`IN_PROGRESS`
 负责人：交付/基础设施开发
 
 ## 范围
@@ -8,6 +8,8 @@
 - 为 API、Gateway、Guacamole、guacd、MySQL 设计明确网络边界。
 - 修复 `env_file` 造成的非必要 Secret 注入；服务只接收所需配置。
 - 增加 CA/Secret 只读挂载、权限检查、固定端口和安全不变量检查。
+- 为 Gateway 的控制网络与专用数据库网络形成可审查的 Compose 实现；网络解释待
+  `ADR-0035` 在发布冻结前确认。
 - 设计单一 ZIP、linux/amd64 镜像 TAR、Manifest、内层 SHA、外层 SHA、部署、
   回滚和结果回传说明。
 
@@ -28,6 +30,17 @@
   Gateway 不加入 `guac-backend`。
 - Secret 作用域检查通过，CA/扩展 JAR 只读且 checksum 可回验。
 - 单一 ZIP 通过 LF、无嵌套 ZIP、Manifest/SHA、源码绑定和回滚检查。
+
+## 当前本地进展（2026-08-02）
+
+- 已完成 API、Gateway、两个 worker、三套数据库、Guacamole/guacd 的 Compose
+  草案，以及 `env_file` 禁止、端口隔离、三方向 Secret、CA 只读挂载和 JAR SHA
+  前置检查。
+- 已完成离线镜像构建脚本，覆盖两个自研 `linux/amd64` 镜像和四个官方镜像；
+  构建脚本在本地发现并修复了缺失镜像 `[]` 误判问题。
+- 本地已通过 Compose config、LF/安全静态门禁、Bash/PowerShell 语法、Gateway
+  21 项测试、Backend 135 项测试/10 skipped、Ruff；离线物料尚未绑定冻结提交，
+  不能生成正式 ZIP。
 
 ## 允许修改目录
 
