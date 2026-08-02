@@ -47,7 +47,7 @@ Guacamole 1.6.0 的公开扩展 API 可以完成以下最小动作：
 | 生产扩展源码 | `gateway/guacamole-extension/production/src/main/java/org/apache/guacamole/remoteops/` |
 | 生产扩展测试 | `gateway/guacamole-extension/production/src/test/java/org/apache/guacamole/remoteops/` |
 | 生产 Manifest | `gateway/guacamole-extension/production/src/main/resources/guac-manifest.json` |
-| 生产 JAR | 最终冻结 ZIP 的 `extensions/remote-ops-guacamole.jar`（当前未发布） |
+| 生产 JAR | 当前冻结候选 ZIP 的 `extensions/remote-ops-guacamole.jar`（待公司现场验收） |
 | 源码探针 | `deploy/guacamole-poc/p2-003b-source-probe.ps1` |
 
 Apache 1.6.0 source index 提供 `.sha256` 文件；本 POC 没有把不存在的官方 SHA-512 当作版本证据。Git tag 证据为 `1.6.0`（tag object `bb2af05a8286fe64de66ed9e762f7e66ec1ab178`，dereferenced source commit `0537c89cd783681b986ff8f8c4e0b97ec6873371`）。
@@ -105,7 +105,7 @@ docker run --rm --mount "type=bind,source=$((Get-Location).Path)\gateway\guacamo
 
 结果：`mvn test` 和 `mvn package` 均退出码 0；Java 单元测试通过，JAR 可构建。
 该结果只证明源码、依赖和辅助组件可构建，不证明公司 Guacamole 容器已加载或真实浏览器
-连接成功。正式 JAR 由冻结提交对应的最终 P2-003 ZIP 重新构建并计算 SHA-256。
+连接成功。当前生产 JAR 已由冻结提交对应的候选 P2-003 ZIP 构建并计算 SHA-256；公司现场仍需按 P2-003E 手册验证真实加载和连接闭环。
 
 ## 4. POC 行为和证据
 
