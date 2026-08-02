@@ -1,0 +1,37 @@
+# P2-003D：Compose 网络、Secret 隔离与离线交付
+
+状态：`TODO`
+负责人：交付/基础设施开发
+
+## 范围
+
+- 为 API、Gateway、Guacamole、guacd、MySQL 设计明确网络边界。
+- 修复 `env_file` 造成的非必要 Secret 注入；服务只接收所需配置。
+- 增加 CA/Secret 只读挂载、权限检查、固定端口和安全不变量检查。
+- 设计单一 ZIP、linux/amd64 镜像 TAR、Manifest、内层 SHA、外层 SHA、部署、
+  回滚和结果回传说明。
+
+## 非范围
+
+- Ubuntu 不在线下载或构建镜像。
+- 不把真实 CA、Token、账号、密码或医院数据放入 Git/镜像/ZIP。
+- 不在范围冻结前生成正式交付 ZIP。
+
+## 依赖
+
+- P2-003A～C 全部冻结并完成实现。
+- 个人电脑 Docker Desktop linux/amd64 构建能力。
+
+## 验收
+
+- Compose 配置检查通过：无 guacd/MySQL 宿主暴露，Gateway 控制面不公网暴露，
+  Gateway 不加入 `guac-backend`。
+- Secret 作用域检查通过，CA/扩展 JAR 只读且 checksum 可回验。
+- 单一 ZIP 通过 LF、无嵌套 ZIP、Manifest/SHA、源码绑定和回滚检查。
+
+## 允许修改目录
+
+- `deploy/`
+- `tools/`
+- `docs/development/`
+- `docs/project/`

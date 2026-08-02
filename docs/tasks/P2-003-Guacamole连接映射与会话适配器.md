@@ -6,6 +6,16 @@
 
 本地实现已合入主线 `3ba3ab6`（实现候选 `9deb986`），负责把已存在的工作空间实例、租约和 `RemoteSession` 模型接到受控的 Guacamole 适配边界。个人电脑本地自动化验证不等同于公司 Ubuntu、Guacamole、Proxmox 或医院网络现场验收；真实联调证据取得前，任务不得标记 `DONE`。
 
+2026-08-02 按 D-034 拆分为：
+
+- `P2-003A`：浏览器入口与启动合同；
+- `P2-003B`：Guacamole 1.6.0 认证/Listener 扩展 POC；
+- `P2-003C`：Gateway 服务、幂等票据与事件可靠性；
+- `P2-003D`：Compose 网络、Secret 隔离与离线交付；
+- `P2-003E`：公司 Ubuntu 真实 Guacamole 闭环验收。
+
+在 A～D 完成并冻结前，不得生成正式交付 ZIP；Provider 已实现但 Gateway、浏览器入口或扩展未实现时不得进入最终包。
+
 ## 目标
 
 在不绕过医院 VPN/医院堡垒机、不实现资产级 SSH/RDP 代理的前提下，实现：
@@ -131,6 +141,18 @@
 - 必要时的 MySQL 8.4 Alembic 迁移、迁移回滚说明和脱敏验证脚本。
 - 无真实凭据的 `.env.example`、公司 Ubuntu 执行手册、事件/回滚说明。
 - 变更说明、测试证据、未执行项和风险影响；不包含最终交付 ZIP。
+
+## 允许修改目录
+
+- `backend/app/guacamole/`
+- `backend/app/api/`
+- `backend/tests/`
+- `gateway/`
+- `deploy/`
+- `tools/`
+- `docs/`
+
+跨阶段目录、共享项目台账和发布脚本必须按 `RELEASE-CHECKLIST.md` 单独审查。
 
 ## 风险与后续门禁
 

@@ -90,7 +90,7 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - P2-001 本地门禁已通过：定向测试 19 passed；全量后端测试 65 passed、7 skipped；Ruff 和格式检查通过。2026-08-01用户回传 DEV-002 修复包 v0.3.0-r2 在公司 Ubuntu 上 `validate` 与 `status` 均为 PASS，覆盖 MySQL 8.4 迁移回归、运行时并发/约束和状态检查；P2-001 关闭为 DONE。
 - P2-001 已完成公司 Ubuntu MySQL 8.4 运行时门禁；Proxmox 和 Guacamole 真实适配器属于后续 P2-002/P2-003，不在本任务中静默混入。
 - P2-002 保留 FOLLOW_UP：仅最近 RUNNING 快照允许新分配；公司 Proxmox 只读 Token、TLS/网络和真实单 VM 刷新尚未验证。
-- P2-003 本地实现及受控 gateway provider 已合入主线 `415e4b8`；provider 定向15 passed、后端全量117 passed/10 skipped，Ruff/format/mypy通过。当前只完成应用侧窄协议和 fail-closed 接入，真实 gateway 部署、Guacamole 连接/断开及 Ubuntu/MySQL 8.4 受控证据仍待取得，任务保留 FOLLOW_UP。
+- P2-003 按D-034进入设计冻结和任务拆分：应用侧受控 gateway provider 已合入主线 `415e4b8`，provider 定向15 passed、后端全量117 passed/10 skipped，Ruff/format/mypy通过；P2-003A～E分别覆盖浏览器合同、Guacamole扩展、Gateway服务、离线交付和公司闭环验收。真实 gateway 部署、Guacamole 连接/断开及 Ubuntu/MySQL 8.4 受控证据仍待取得，任务保持 FOLLOW_UP。
 
 ## 本周建议结果
 
