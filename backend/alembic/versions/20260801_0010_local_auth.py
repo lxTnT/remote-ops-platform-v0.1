@@ -57,7 +57,9 @@ def upgrade() -> None:
         sa.Column(
             "provider",
             sa.Enum(
-                "LOCAL", "FEISHU", "LDAP",
+                "LOCAL",
+                "FEISHU",
+                "LDAP",
                 name="user_identity_provider",
                 native_enum=True,
                 create_constraint=True,
@@ -75,9 +77,7 @@ def upgrade() -> None:
             ["user_id"], ["users.id"], name="fk_user_identities_user", ondelete="CASCADE"
         ),
         sa.PrimaryKeyConstraint("id", name="pk_user_identities"),
-        sa.UniqueConstraint(
-            "provider", "external_id", name="uq_user_identities_provider_external"
-        ),
+        sa.UniqueConstraint("provider", "external_id", name="uq_user_identities_provider_external"),
         sa.UniqueConstraint("user_id", "provider", name="uq_user_identities_user_provider"),
         **_common_table_options(),
     )
@@ -88,7 +88,9 @@ def upgrade() -> None:
         sa.Column("user_id", UUIDBinary(), nullable=False),
         sa.Column("username", sa.String(length=128), nullable=False),
         sa.Column("password_hash", sa.String(length=512), nullable=False),
-        sa.Column("password_must_change", sa.Boolean(), server_default=sa.text("0"), nullable=False),
+        sa.Column(
+            "password_must_change", sa.Boolean(), server_default=sa.text("0"), nullable=False
+        ),
         sa.Column("failed_attempts", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column("locked_until", _datetime(), nullable=True),
         sa.Column("last_password_changed_at", _datetime(), nullable=True),
@@ -114,7 +116,9 @@ def upgrade() -> None:
         sa.Column(
             "provider",
             sa.Enum(
-                "LOCAL", "FEISHU", "LDAP",
+                "LOCAL",
+                "FEISHU",
+                "LDAP",
                 name="auth_session_provider",
                 native_enum=True,
                 create_constraint=True,

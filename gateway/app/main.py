@@ -1,0 +1,175 @@
+from __future__ import annotations
+
+from fastapi import FastAPI, Header, Request, Response
+from fastapi.responses import RedirectResponse
+
+from app.adapters import DeferredGuacamoleAdapter
+from app.config import Settings, get_settings
+from app.errors import GatewayError, register_error_handlers
+from app.schemas import (
+    ConnectEvent,
+    DisconnectEvent,
+    LaunchRequest,
+    LaunchResponse,
+    ReconnectRequest,
+    RedeemRequest,
+    RevokeRequest,
+    RevokeResponse,
+)
+from app.security import constant_time_equals
+from app.service import GatewayService
+from app.sql_store import SqlAlchemyStore
+
+
+def create_app(
+    configured_settings: Settings | None = None,
+    *,
+    configured_service: GatewayService | None = None,
+) -> FastAPI:
+    runtime_settings = configured_settings or get_settings()
+    runtime_service = configured_service or GatewayService(
+        runtime_settings,
+        store=SqlAlchemyStore(runtime_settings.database_url.get_secret_value()),
+        adapter=DeferredGuacamoleAdapter(),
+    )
+    application = FastAPI(title=runtime_settings.name, version="0.1.0")
+    register_error_handlers(application)
+
+    _register_routes(application, runtime_settings, runtime_service)
+    return application
+
+
+def require_key(supplied: str | None, expected: str, code: str) -> None:
+    if not constant_time_equals(supplied, expected):
+        raise GatewayError(code, "Gateway authentication failed", 401)
+
+
+def no_store(response: Response) -> None:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+
+
+def _register_routes(application: FastAPI, settings: Settings, service: GatewayService) -> None:
+    @application.get("/health")
+    def health(response: Response) -> dict[str, str]:
+        no_store(response)
+        return {"status": "ok"}
+
+    @application.post("/v1/launches", response_model=LaunchResponse)
+    def launch(
+        payload: LaunchRequest,
+        response: Response,
+        x_remote_ops_gateway_key: str | None = Header(default=None),
+    ) -> LaunchResponse:
+        require_key(
+            x_remote_ops_gateway_key,
+            settings.gateway_key.get_secret_value(),
+            "GATEWAY_UNAUTHORIZED",
+        )
+        row = service.issue_launch(**payload.model_dump())
+        no_store(response)
+        return LaunchResponse(launch_reference=row.launch_reference)
+
+    @application.post("/v1/launches/revoke", response_model=RevokeResponse)
+    def revoke(
+        payload: RevokeRequest,
+        response: Response,
+        x_remote_ops_gateway_key: str | None = Header(default=None),
+    ) -> RevokeResponse:
+        require_key(
+            x_remote_ops_gateway_key,
+            settings.gateway_key.get_secret_value(),
+            "GATEWAY_UNAUTHORIZED",
+        )
+        service.revoke_launch(**payload.model_dump())
+        no_store(response)
+        return RevokeResponse(launch_reference=payload.launch_reference, status="REVOKED")
+
+    @application.post("/v1/browser/redeem")
+    def redeem(
+        payload: RedeemRequest,
+        request: Request,
+    ) -> RedirectResponse:
+        result = service.redeem(
+            launch_reference=payload.launch_reference,
+            attempt_id=payload.redeem_attempt_id,
+            origin=request.headers.get("origin"),
+        )
+        redirect = RedirectResponse(result.location, status_code=303)
+        redirect.set_cookie(
+            settings.browser_cookie_name,
+            result.browser_session,
+            secure=settings.browser_cookie_secure,
+            httponly=True,
+            samesite="strict",
+            max_age=result.browser_cookie_max_age,
+        )
+        no_store(redirect)
+        return redirect
+
+    @application.get("/v1/browser/sessions/{browser_ticket}")
+    def browser_session(browser_ticket: str, request: Request) -> RedirectResponse:
+        location = service.consume_ticket(
+            raw_ticket=browser_ticket,
+            browser_cookie=request.cookies.get(settings.browser_cookie_name),
+        )
+        redirect = RedirectResponse(location, status_code=303)
+        no_store(redirect)
+        return redirect
+
+    @application.post("/v1/browser/sessions/reconnect")
+    def reconnect(payload: ReconnectRequest, request: Request) -> RedirectResponse:
+        result = service.reconnect(
+            browser_cookie=request.cookies.get(settings.browser_cookie_name),
+            attempt_id=payload.reconnect_attempt_id,
+            origin=request.headers.get("origin"),
+        )
+        redirect = RedirectResponse(result.location, status_code=303)
+        no_store(redirect)
+        return redirect
+
+    @application.post("/v1/events/connect")
+    def receive_connect(
+        payload: ConnectEvent,
+        response: Response,
+        x_guacamole_event_key: str | None = Header(default=None),
+    ) -> dict[str, str]:
+        require_key(
+            x_guacamole_event_key,
+            settings.event_key.get_secret_value(),
+            "REMOTE_EVENT_UNAUTHORIZED",
+        )
+        event = service.receive_connect(payload)
+        no_store(response)
+        return {"event_id": str(event.event_id), "status": event.status.value}
+
+    @application.post("/v1/events/disconnect")
+    def receive_disconnect(
+        payload: DisconnectEvent,
+        response: Response,
+        x_guacamole_event_key: str | None = Header(default=None),
+    ) -> dict[str, str]:
+        require_key(
+            x_guacamole_event_key,
+            settings.event_key.get_secret_value(),
+            "REMOTE_EVENT_UNAUTHORIZED",
+        )
+        event = service.receive_disconnect(payload)
+        no_store(response)
+        return {"event_id": str(event.event_id), "status": event.status.value}
+
+
+settings = get_settings()
+service = GatewayService(
+    settings,
+    store=SqlAlchemyStore(settings.database_url.get_secret_value()),
+    adapter=DeferredGuacamoleAdapter(),
+)
+app = create_app(settings, configured_service=service)
+
+
+def _legacy_health(response: Response) -> dict[str, str]:
+    """Kept below app construction only to make the route factory easy to scan."""
+    no_store(response)
+    return {"status": "ok"}

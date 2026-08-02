@@ -16,6 +16,7 @@ from app.db.base import Base
 from app.db.models import (
     AuditLog,
     EnvironmentType,
+    GuacamoleLaunchClaim,
     GuacamoleLaunchIntent,
     GuacamoleLaunchIntentStatus,
     Hospital,
@@ -33,6 +34,7 @@ from app.db.models import (
     utcnow,
 )
 from app.guacamole import FakeGuacamoleProvider, GuacamoleFailureReason, GuacamoleLaunch
+from app.guacamole.service import authorize_launch_claim, commit_launch_claim
 from app.main import create_app
 
 
@@ -107,6 +109,7 @@ def _app(
         application.dependency_overrides[get_guacamole_provider] = lambda: provider
     if event_authorized:
         application.dependency_overrides[require_guacamole_event] = lambda: None
+    application.state.guacamole_test_factory = factory
     return TestClient(application)
 
 
@@ -120,10 +123,27 @@ def _acquire(client: TestClient, environment_id: uuid.UUID) -> dict[str, object]
 
 
 def _launch(client: TestClient, lease_id: str, key: str | None = None):
-    return client.post(
+    response = client.post(
         f"/api/v1/leases/{lease_id}/launch",
         json={"idempotency_key": key or uuid.uuid4().hex},
     )
+    if response.status_code == 200:
+        payload = response.json()
+        factory = getattr(client.app.state, "guacamole_test_factory", None)
+        if factory is not None:
+            with factory() as session:
+                session.add(
+                    GuacamoleLaunchClaim(
+                        lease_id=uuid.UUID(str(payload["lease_id"])),
+                        launch_reference=payload["launch_reference"],
+                        redeem_attempt_id=uuid.uuid4(),
+                        operation="INITIAL_REDEEM",
+                        state="COMMITTED",
+                        claim_expires_at=utcnow() + timedelta(minutes=5),
+                    )
+                )
+                session.commit()
+    return response
 
 
 def _connect(client: TestClient, launch: dict[str, object], connection_id: str, session_id: str):
@@ -174,6 +194,9 @@ def test_connect_event_creates_session_and_marks_in_use(guacamole_db) -> None:
             client, launch, instance.guacamole_connection_id, "synthetic-event-session"
         )
         assert connected.status_code == 200, connected.text
+        assert connected.headers["cache-control"] == "no-store"
+        assert connected.headers["x-content-type-options"] == "nosniff"
+        assert connected.headers["referrer-policy"] == "no-referrer"
         body = connected.json()
         assert body["status"] == "IN_USE"
         assert body["remote_session_id"]
@@ -420,7 +443,10 @@ def test_disconnect_grace_allows_reconnect_with_same_launch_intent(guacamole_db)
         )
         assert disconnected.status_code == 200
         assert disconnected.json()["status"] == "DISCONNECTED"
-        replayed_launch = _launch(client, str(lease["id"]), "reconnect-key")
+        # A fresh idempotency key during the disconnect grace window must
+        # replay the same connected launch reference, not create a second
+        # external entry.
+        replayed_launch = _launch(client, str(lease["id"]), "reconnect-key-2")
         assert replayed_launch.status_code == 200
         assert replayed_launch.json()["launch_reference"] == launch["launch_reference"]
         second = _connect(client, launch, instance.guacamole_connection_id, "session-two")
@@ -428,6 +454,49 @@ def test_disconnect_grace_allows_reconnect_with_same_launch_intent(guacamole_db)
         assert second.json()["status"] == "IN_USE"
     with guacamole_db() as session:
         assert len(session.scalars(select(RemoteSession)).all()) == 2
+
+
+def test_reconnect_claim_cannot_reuse_old_tunnel_id(guacamole_db) -> None:
+    operator, _other, _admin, environment, instance = _seed(guacamole_db)
+    with _app(
+        guacamole_db, user=operator, provider=FakeGuacamoleProvider(), event_authorized=True
+    ) as client:
+        lease = _acquire(client, environment.id)
+        launch = _launch(client, str(lease["id"]), "reconnect-old-id").json()
+        first = _connect(client, launch, instance.guacamole_connection_id, "old-tunnel")
+        assert first.status_code == 200
+        disconnected = client.post(
+            "/api/v1/guacamole/events/disconnect",
+            json={"lease_id": lease["id"], "guacamole_session_id": "old-tunnel"},
+        )
+        assert disconnected.status_code == 200
+
+        reconnect_attempt = uuid.uuid4()
+        with guacamole_db() as session:
+            authorization = authorize_launch_claim(
+                session,
+                lease_id=uuid.UUID(str(lease["id"])),
+                launch_reference=str(launch["launch_reference"]),
+                redeem_attempt_id=reconnect_attempt,
+                operation="RECONNECT",
+            )
+            commit_launch_claim(
+                session,
+                authorization_id=authorization.claim.id,
+                lease_id=uuid.UUID(str(lease["id"])),
+                launch_reference=str(launch["launch_reference"]),
+                browser_session_digest="reconnect-session-digest",
+            )
+
+        rejected = _connect(client, launch, instance.guacamole_connection_id, "old-tunnel")
+        assert rejected.status_code == 409
+        assert rejected.json()["error"]["code"] == "GUACAMOLE_SESSION_CONFLICT"
+
+    with guacamole_db() as session:
+        claims = session.scalars(select(GuacamoleLaunchClaim)).all()
+        reconnect_claim = next(item for item in claims if item.operation == "RECONNECT")
+        assert reconnect_claim.state == "CANCELLED"
+        assert len(session.scalars(select(RemoteSession)).all()) == 1
 
 
 def test_disconnect_then_release_completes_releasing_lease(guacamole_db) -> None:
@@ -452,6 +521,7 @@ def test_disconnect_then_release_completes_releasing_lease(guacamole_db) -> None
             },
         )
         assert disconnected.status_code == 200, disconnected.text
+        assert disconnected.headers["cache-control"] == "no-store"
         assert disconnected.json()["status"] == "RELEASED"
         replay = client.post(
             "/api/v1/guacamole/events/disconnect",

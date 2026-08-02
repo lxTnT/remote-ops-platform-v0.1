@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -37,7 +39,8 @@ def test_validation_error_uses_stable_envelope() -> None:
     assert response.json()["error"]["code"] == "VALIDATION_ERROR"
 
 
-def test_unexpected_error_does_not_expose_internal_detail() -> None:
+def test_unexpected_error_does_not_expose_internal_detail(caplog) -> None:
+    caplog.set_level(logging.ERROR)
     response = client.get("/unexpected")
     assert response.status_code == 500
     assert response.json() == {
@@ -48,3 +51,4 @@ def test_unexpected_error_does_not_expose_internal_detail() -> None:
         }
     }
     assert "sensitive internal detail" not in response.text
+    assert "sensitive internal detail" not in caplog.text

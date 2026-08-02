@@ -1,0 +1,848 @@
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from typing import Any, cast
+from uuid import UUID
+
+from sqlalchemy import create_engine, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.canonical import canonical_json_text
+from app.errors import GatewayError
+from app.models import (
+    Base,
+    BrowserSessionRow,
+    BrowserTicketRow,
+    ClaimRow,
+    EventRow,
+    LaunchRow,
+)
+from app.store import (
+    BrowserSession,
+    BrowserTicket,
+    ClaimRecord,
+    EventState,
+    LaunchRecord,
+    LaunchState,
+    OutboxEvent,
+    TicketState,
+    utcnow,
+)
+
+
+def _naive(value: datetime) -> datetime:
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _aware(value: datetime) -> datetime:
+    return value.replace(tzinfo=timezone.utc)
+
+
+class SqlAlchemyStore:
+    """MySQL 8.4/InnoDB production store for Gateway facts.
+
+    A new session is used per operation.  Locking is done with ``FOR UPDATE``
+    inside the operation transaction; this is deliberately not an in-memory or
+    SQLite compatibility implementation.
+    """
+
+    def __init__(self, database_url: str) -> None:
+        self.engine = create_engine(database_url, pool_pre_ping=True)
+        self.sessions = sessionmaker(bind=self.engine, class_=Session, expire_on_commit=False)
+
+    def initialize_schema(self) -> None:
+        Base.metadata.create_all(self.engine)
+
+    @staticmethod
+    def _launch(row: LaunchRow) -> LaunchRecord:
+        return LaunchRecord(
+            launch_reference=row.launch_reference,
+            lease_id=row.lease_id,
+            connection_id=row.connection_id,
+            expires_at=_aware(row.expires_at),
+            fingerprint=row.fingerprint,
+            state=LaunchState(row.state),
+            created_at=_aware(row.created_at),
+        )
+
+    def issue_launch(
+        self,
+        *,
+        launch_reference: str,
+        lease_id: UUID,
+        connection_id: str,
+        expires_at: datetime,
+        fingerprint: str,
+    ) -> LaunchRecord:
+        with self.sessions() as session:
+            now = utcnow()
+            row = session.scalar(
+                select(LaunchRow)
+                .where(LaunchRow.launch_reference == launch_reference)
+                .with_for_update()
+            )
+            if row:
+                if row.state == LaunchState.REVOKED.value:
+                    if _aware(row.expires_at) <= now:
+                        row.lease_id = lease_id
+                        row.connection_id = connection_id
+                        row.expires_at = _naive(expires_at)
+                        row.fingerprint = fingerprint
+                        row.state = LaunchState.ISSUED.value
+                        row.created_at = _naive(now)
+                        session.commit()
+                        return self._launch(row)
+                    raise GatewayError(
+                        "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
+                    )
+                if row.state == LaunchState.ISSUED.value and _aware(row.expires_at) <= now:
+                    row.state = LaunchState.EXPIRED.value
+                    session.commit()
+                    raise GatewayError(
+                        "GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409
+                    )
+                if any(
+                    [
+                        row.lease_id != lease_id,
+                        row.connection_id != connection_id,
+                        _aware(row.expires_at) != expires_at,
+                        row.fingerprint != fingerprint,
+                    ]
+                ):
+                    raise GatewayError(
+                        "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
+                    )
+                return self._launch(row)
+            row = LaunchRow(
+                launch_reference=launch_reference,
+                lease_id=lease_id,
+                connection_id=connection_id,
+                expires_at=_naive(expires_at),
+                fingerprint=fingerprint,
+                created_at=_naive(utcnow()),
+            )
+            session.add(row)
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()
+                existing = session.scalar(
+                    select(LaunchRow)
+                    .where(LaunchRow.launch_reference == launch_reference)
+                    .with_for_update()
+                )
+                if existing is None:
+                    raise
+                if existing.state == LaunchState.REVOKED.value:
+                    if _aware(existing.expires_at) <= now:
+                        existing.lease_id = lease_id
+                        existing.connection_id = connection_id
+                        existing.expires_at = _naive(expires_at)
+                        existing.fingerprint = fingerprint
+                        existing.state = LaunchState.ISSUED.value
+                        existing.created_at = _naive(now)
+                        session.commit()
+                        return self._launch(existing)
+                    raise GatewayError(
+                        "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
+                    ) from None
+                if (
+                    existing.state == LaunchState.ISSUED.value
+                    and _aware(existing.expires_at) <= now
+                ):
+                    existing.state = LaunchState.EXPIRED.value
+                    session.commit()
+                    raise GatewayError(
+                        "GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409
+                    ) from None
+                if any(
+                    [
+                        existing.lease_id != lease_id,
+                        existing.connection_id != connection_id,
+                        _aware(existing.expires_at) != expires_at,
+                        existing.fingerprint != fingerprint,
+                    ]
+                ):
+                    raise GatewayError(
+                        "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
+                    ) from None
+                session.commit()
+                return self._launch(existing)
+            return self._launch(row)
+
+    def revoke_launch(self, *, launch_reference: str, lease_id: UUID, expires_at: datetime) -> None:
+        with self.sessions() as session:
+            row = session.scalar(
+                select(LaunchRow)
+                .where(LaunchRow.launch_reference == launch_reference)
+                .with_for_update()
+            )
+            if row and row.lease_id != lease_id:
+                raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+            if row is None:
+                row = LaunchRow(
+                    launch_reference=launch_reference,
+                    lease_id=lease_id,
+                    connection_id="",
+                    expires_at=_naive(expires_at),
+                    fingerprint="",
+                    state=LaunchState.REVOKED.value,
+                    created_at=_naive(utcnow()),
+                )
+                session.add(row)
+                try:
+                    session.flush()
+                except IntegrityError:
+                    session.rollback()
+                    row = session.scalar(
+                        select(LaunchRow)
+                        .where(LaunchRow.launch_reference == launch_reference)
+                        .with_for_update()
+                    )
+                    if row is None:
+                        raise
+                    if row.lease_id != lease_id:
+                        raise GatewayError(
+                            "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
+                        ) from None
+            row.state = LaunchState.REVOKED.value
+            if _aware(row.expires_at) < expires_at:
+                row.expires_at = _naive(expires_at)
+            session.query(BrowserTicketRow).filter(
+                BrowserTicketRow.launch_reference == row.launch_reference
+            ).update({"state": TicketState.REVOKED.value})
+            session.commit()
+
+    def get_launch(self, reference: str) -> LaunchRecord | None:
+        with self.sessions() as session:
+            row = session.get(LaunchRow, reference)
+            return self._launch(row) if row else None
+
+    @staticmethod
+    def _session(row: BrowserSessionRow) -> BrowserSession:
+        return BrowserSession(
+            id=row.id,
+            lease_id=row.lease_id,
+            launch_reference=row.launch_reference,
+            session_digest=row.session_digest,
+            expires_at=_aware(row.expires_at),
+            handoff_location=row.handoff_location,
+            active=bool(row.active),
+            created_at=_aware(row.created_at),
+        )
+
+    def get_session(self, session_id: UUID) -> BrowserSession | None:
+        with self.sessions() as session:
+            row = session.get(BrowserSessionRow, session_id)
+            return self._session(row) if row else None
+
+    def find_session_by_digest(self, session_digest: str) -> BrowserSession | None:
+        with self.sessions() as session:
+            row = session.scalar(
+                select(BrowserSessionRow).where(BrowserSessionRow.session_digest == session_digest)
+            )
+            return self._session(row) if row else None
+
+    @staticmethod
+    def _ticket(row: BrowserTicketRow) -> BrowserTicket:
+        return BrowserTicket(
+            id=row.id,
+            session_id=row.session_id,
+            launch_reference=row.launch_reference,
+            ticket_digest=row.ticket_digest,
+            attempt_id=row.attempt_id,
+            operation=row.operation,
+            expires_at=_aware(row.expires_at),
+            state=TicketState(row.state),
+            handoff_location=row.handoff_location,
+            handoff_claim_expires_at=(
+                _aware(row.handoff_claim_expires_at) if row.handoff_claim_expires_at else None
+            ),
+            authorization_id=row.authorization_id,
+        )
+
+    def find_ticket(self, ticket_digest: str) -> BrowserTicket | None:
+        with self.sessions() as session:
+            row = session.get(BrowserTicketRow, ticket_digest)
+            return self._ticket(row) if row else None
+
+    def find_ticket_by_attempt(self, attempt_id: UUID, operation: str) -> BrowserTicket | None:
+        with self.sessions() as session:
+            row = session.scalar(
+                select(BrowserTicketRow).where(
+                    BrowserTicketRow.attempt_id == attempt_id,
+                    BrowserTicketRow.operation == operation,
+                )
+            )
+            return self._ticket(row) if row else None
+
+    def create_session(self, item: BrowserSession) -> None:
+        with self.sessions() as session:
+            existing = session.get(BrowserSessionRow, item.id)
+            if existing is not None:
+                if (
+                    existing.session_digest != item.session_digest
+                    or existing.lease_id != item.lease_id
+                    or existing.launch_reference != item.launch_reference
+                ):
+                    raise GatewayError(
+                        "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
+                    )
+                return
+            session.add(
+                BrowserSessionRow(
+                    id=item.id,
+                    lease_id=item.lease_id,
+                    launch_reference=item.launch_reference,
+                    session_digest=item.session_digest,
+                    expires_at=_naive(item.expires_at),
+                    active=1,
+                    created_at=_naive(item.created_at),
+                )
+            )
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()
+                existing = session.get(BrowserSessionRow, item.id)
+                if existing is None or existing.session_digest != item.session_digest:
+                    raise GatewayError(
+                        "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
+                    ) from None
+
+    def create_session_and_ticket(
+        self, session_item: BrowserSession, ticket_item: BrowserTicket
+    ) -> None:
+        """Persist the browser session and pending ticket atomically."""
+
+        with self.sessions() as session:
+            existing_session = session.get(BrowserSessionRow, session_item.id)
+            if existing_session is None:
+                session.add(
+                    BrowserSessionRow(
+                        id=session_item.id,
+                        lease_id=session_item.lease_id,
+                        launch_reference=session_item.launch_reference,
+                        session_digest=session_item.session_digest,
+                        expires_at=_naive(session_item.expires_at),
+                        active=1,
+                        created_at=_naive(session_item.created_at),
+                    )
+                )
+            elif (
+                existing_session.session_digest != session_item.session_digest
+                or existing_session.lease_id != session_item.lease_id
+                or existing_session.launch_reference != session_item.launch_reference
+            ):
+                raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+
+            existing_ticket = session.get(BrowserTicketRow, ticket_item.ticket_digest)
+            if existing_ticket is None:
+                existing_ticket = session.scalar(
+                    select(BrowserTicketRow).where(
+                        BrowserTicketRow.attempt_id == ticket_item.attempt_id,
+                        BrowserTicketRow.operation == ticket_item.operation,
+                    )
+                )
+            if existing_ticket is None:
+                session.add(
+                    BrowserTicketRow(
+                        ticket_digest=ticket_item.ticket_digest,
+                        id=ticket_item.id,
+                        session_id=ticket_item.session_id,
+                        launch_reference=ticket_item.launch_reference,
+                        attempt_id=ticket_item.attempt_id,
+                        operation=ticket_item.operation,
+                        authorization_id=ticket_item.authorization_id,
+                        expires_at=_naive(ticket_item.expires_at),
+                        state=ticket_item.state.value,
+                    )
+                )
+            elif (
+                existing_ticket.session_id != ticket_item.session_id
+                or existing_ticket.launch_reference != ticket_item.launch_reference
+                or existing_ticket.authorization_id != ticket_item.authorization_id
+            ):
+                raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()
+                existing_session = session.get(BrowserSessionRow, session_item.id)
+                existing_ticket = session.scalar(
+                    select(BrowserTicketRow).where(
+                        BrowserTicketRow.attempt_id == ticket_item.attempt_id,
+                        BrowserTicketRow.operation == ticket_item.operation,
+                    )
+                )
+                if (
+                    existing_session is None
+                    or existing_ticket is None
+                    or existing_session.session_digest != session_item.session_digest
+                    or existing_ticket.session_id != ticket_item.session_id
+                    or existing_ticket.authorization_id != ticket_item.authorization_id
+                ):
+                    raise GatewayError(
+                        "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
+                    ) from None
+                session.commit()
+
+    def create_ticket(self, item: BrowserTicket) -> None:
+        with self.sessions() as session:
+            existing = session.get(BrowserTicketRow, item.ticket_digest)
+            if existing is not None:
+                if (
+                    existing.session_id != item.session_id
+                    or existing.attempt_id != item.attempt_id
+                    or existing.operation != item.operation
+                ):
+                    raise GatewayError(
+                        "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
+                    )
+                return
+            session.add(
+                BrowserTicketRow(
+                    ticket_digest=item.ticket_digest,
+                    id=item.id,
+                    session_id=item.session_id,
+                    launch_reference=item.launch_reference,
+                    attempt_id=item.attempt_id,
+                    operation=item.operation,
+                    authorization_id=item.authorization_id,
+                    expires_at=_naive(item.expires_at),
+                    state=item.state.value,
+                    handoff_claim_expires_at=(
+                        _naive(item.handoff_claim_expires_at)
+                        if item.handoff_claim_expires_at
+                        else None
+                    ),
+                )
+            )
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()
+                existing = session.get(BrowserTicketRow, item.ticket_digest)
+                if existing is None:
+                    existing = session.scalar(
+                        select(BrowserTicketRow).where(
+                            BrowserTicketRow.attempt_id == item.attempt_id,
+                            BrowserTicketRow.operation == item.operation,
+                        )
+                    )
+                if (
+                    existing is None
+                    or existing.session_id != item.session_id
+                    or existing.launch_reference != item.launch_reference
+                    or existing.authorization_id != item.authorization_id
+                ):
+                    raise GatewayError(
+                        "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
+                    ) from None
+
+    def revoke_ticket(self, ticket_digest: str) -> None:
+        with self.sessions() as session:
+            session.query(BrowserTicketRow).filter(
+                BrowserTicketRow.ticket_digest == ticket_digest
+            ).update({"state": TicketState.REVOKED.value})
+            session.commit()
+
+    def set_ticket_consumed(self, ticket_digest: str, location: str) -> bool:
+        with self.sessions() as session:
+            row = session.scalar(
+                select(BrowserTicketRow)
+                .where(
+                    BrowserTicketRow.ticket_digest == ticket_digest,
+                    BrowserTicketRow.state == TicketState.CONSUMING.value,
+                )
+                .with_for_update()
+            )
+            if row is None:
+                session.commit()
+                return False
+            row.state = TicketState.CONSUMED.value
+            row.handoff_location = location
+            row.handoff_claim_expires_at = None
+            session.query(BrowserSessionRow).filter(BrowserSessionRow.id == row.session_id).update(
+                {"handoff_location": location}
+            )
+            session.commit()
+            return True
+
+    def set_ticket_ready(self, ticket_digest: str) -> bool:
+        with self.sessions() as session:
+            row = session.scalar(
+                select(BrowserTicketRow)
+                .where(BrowserTicketRow.ticket_digest == ticket_digest)
+                .with_for_update()
+            )
+            if row is None:
+                session.commit()
+                return False
+            if row.state == TicketState.PENDING.value:
+                row.state = TicketState.READY.value
+                session.commit()
+                return True
+            session.commit()
+            return row.state in {TicketState.READY.value, TicketState.CONSUMED.value}
+
+    def claim_ticket_handoff(
+        self, ticket_digest: str, *, now: datetime, lease_seconds: int
+    ) -> BrowserTicket | None:
+        with self.sessions() as session:
+            row = session.scalar(
+                select(BrowserTicketRow)
+                .where(BrowserTicketRow.ticket_digest == ticket_digest)
+                .with_for_update()
+            )
+            if row is None:
+                return None
+            if (
+                row.state == TicketState.CONSUMING.value
+                and row.handoff_claim_expires_at is not None
+                and row.handoff_claim_expires_at <= _naive(now)
+            ):
+                row.state = TicketState.READY.value
+                row.handoff_claim_expires_at = None
+            if row.state != TicketState.READY.value:
+                return None
+            row.state = TicketState.CONSUMING.value
+            row.handoff_claim_expires_at = _naive(now + timedelta(seconds=lease_seconds))
+            item = self._ticket(row)
+            session.commit()
+            return item
+
+    def release_ticket_handoff(self, ticket_digest: str) -> None:
+        with self.sessions() as session:
+            session.query(BrowserTicketRow).filter(
+                BrowserTicketRow.ticket_digest == ticket_digest,
+                BrowserTicketRow.state == TicketState.CONSUMING.value,
+            ).update(
+                {
+                    "state": TicketState.READY.value,
+                    "handoff_claim_expires_at": None,
+                }
+            )
+            session.commit()
+
+    def deactivate_session(self, session_id: UUID) -> None:
+        with self.sessions() as session:
+            session.query(BrowserSessionRow).filter(BrowserSessionRow.id == session_id).update(
+                {"active": 0}
+            )
+            session.commit()
+
+    def find_connect_event_key(self, *, lease_id: UUID, guacamole_session_id: str) -> str | None:
+        with self.sessions() as session:
+            row = session.scalar(
+                select(EventRow.event_key).where(
+                    EventRow.event_type == "connect",
+                    EventRow.lease_id == lease_id,
+                    EventRow.guacamole_session_id == guacamole_session_id,
+                )
+            )
+            return row
+
+    @staticmethod
+    def _claim(row: ClaimRow) -> ClaimRecord:
+        return ClaimRecord(
+            authorization_id=row.authorization_id,
+            lease_id=row.lease_id,
+            launch_reference=row.launch_reference,
+            attempt_id=row.attempt_id,
+            operation=row.operation,
+            expires_at=_aware(row.expires_at),
+            state=row.state,
+            browser_session_digest=row.browser_session_digest,
+        )
+
+    def find_claim(
+        self, launch_reference: str, attempt_id: UUID, operation: str
+    ) -> ClaimRecord | None:
+        with self.sessions() as session:
+            row = session.scalar(
+                select(ClaimRow).where(
+                    ClaimRow.launch_reference == launch_reference,
+                    ClaimRow.attempt_id == attempt_id,
+                    ClaimRow.operation == operation,
+                )
+            )
+            return self._claim(row) if row else None
+
+    def find_claim_by_id(self, claim_id: UUID) -> ClaimRecord | None:
+        with self.sessions() as session:
+            row = session.get(ClaimRow, claim_id)
+            return self._claim(row) if row else None
+
+    def create_claim(self, item: ClaimRecord) -> None:
+        with self.sessions() as session:
+            session.add(
+                ClaimRow(
+                    authorization_id=item.authorization_id,
+                    lease_id=item.lease_id,
+                    launch_reference=item.launch_reference,
+                    attempt_id=item.attempt_id,
+                    operation=item.operation,
+                    expires_at=_naive(item.expires_at),
+                    state=item.state,
+                )
+            )
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()
+                existing = session.scalar(
+                    select(ClaimRow)
+                    .where(
+                        ClaimRow.launch_reference == item.launch_reference,
+                        ClaimRow.attempt_id == item.attempt_id,
+                        ClaimRow.operation == item.operation,
+                    )
+                    .with_for_update()
+                )
+                if (
+                    existing is None
+                    or existing.authorization_id != item.authorization_id
+                    or existing.lease_id != item.lease_id
+                ):
+                    raise GatewayError(
+                        "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
+                    ) from None
+                session.commit()
+
+    def commit_claim(self, claim_id: UUID, session_digest: str) -> None:
+        with self.sessions() as session:
+            row = session.scalar(
+                select(ClaimRow).where(ClaimRow.authorization_id == claim_id).with_for_update()
+            )
+            if row is None or row.expires_at <= _naive(utcnow()):
+                raise GatewayError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
+            if row.state == "COMMITTED" and row.browser_session_digest != session_digest:
+                raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+            if row.state not in {"AUTHORIZED", "COMMITTED"}:
+                raise GatewayError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
+            row.state = "COMMITTED"
+            row.browser_session_digest = session_digest
+            session.commit()
+
+    def enqueue_event(self, item: OutboxEvent) -> OutboxEvent:
+        with self.sessions() as session:
+            row = session.scalar(
+                select(EventRow).where(EventRow.event_key == item.event_key).with_for_update()
+            )
+            if row:
+                if row.body_sha256 != item.body_sha256:
+                    row.status = EventState.DEAD_LETTER.value
+                    row.last_error_class = "EVENT_PAYLOAD_CONFLICT"
+                    row.lease_owner = None
+                    row.lease_expires_at = None
+                    session.commit()
+                    raise GatewayError("EVENT_PAYLOAD_CONFLICT", "Event payload conflicts", 409)
+                return self._event(row)
+            session.add(
+                EventRow(
+                    event_id=item.event_id,
+                    event_key=item.event_key,
+                    event_type=item.event_type,
+                    lease_id=item.lease_id,
+                    launch_reference=item.launch_reference,
+                    guacamole_session_id=item.guacamole_session_id,
+                    body=canonical_json_text(item.body),
+                    body_sha256=item.body_sha256,
+                    status=item.status.value,
+                    attempts=0,
+                    next_attempt_at=_naive(item.next_attempt_at),
+                    created_at=_naive(item.created_at),
+                    predecessor_key=item.predecessor_key,
+                )
+            )
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()
+                row = session.scalar(
+                    select(EventRow).where(EventRow.event_key == item.event_key).with_for_update()
+                )
+                if row is None:
+                    raise
+                if row.body_sha256 != item.body_sha256:
+                    row.status = EventState.DEAD_LETTER.value
+                    row.last_error_class = "EVENT_PAYLOAD_CONFLICT"
+                    row.lease_owner = None
+                    row.lease_expires_at = None
+                    session.commit()
+                    raise GatewayError(
+                        "EVENT_PAYLOAD_CONFLICT", "Event payload conflicts", 409
+                    ) from None
+                session.commit()
+                return self._event(row)
+            return item
+
+    @staticmethod
+    def _event(row: EventRow) -> OutboxEvent:
+        return OutboxEvent(
+            event_id=row.event_id,
+            event_key=row.event_key,
+            event_type=row.event_type,
+            lease_id=row.lease_id,
+            launch_reference=row.launch_reference,
+            guacamole_session_id=row.guacamole_session_id,
+            body=json.loads(row.body),
+            body_sha256=row.body_sha256,
+            status=EventState(row.status),
+            attempts=row.attempts,
+            next_attempt_at=_aware(row.next_attempt_at),
+            lease_owner=row.lease_owner,
+            lease_expires_at=_aware(row.lease_expires_at) if row.lease_expires_at else None,
+            last_error_class=row.last_error_class,
+            created_at=_aware(row.created_at),
+            delivered_at=_aware(row.delivered_at) if row.delivered_at else None,
+            predecessor_key=row.predecessor_key,
+        )
+
+    def claim_event(
+        self,
+        *,
+        owner: str,
+        now: datetime,
+        lease_seconds: int,
+        deadline_seconds: int = 86400,
+    ) -> OutboxEvent | None:
+        with self.sessions() as session:
+            expired = (
+                session.query(EventRow)
+                .filter(
+                    EventRow.status == EventState.IN_FLIGHT.value,
+                    EventRow.lease_expires_at <= _naive(now),
+                )
+                .update(
+                    {
+                        "status": EventState.RETRYABLE.value,
+                        "lease_owner": None,
+                        "lease_expires_at": None,
+                    }
+                )
+            )
+            del expired
+            candidates = session.scalars(
+                select(EventRow)
+                .where(
+                    EventRow.status.in_((EventState.READY.value, EventState.RETRYABLE.value)),
+                    EventRow.next_attempt_at <= _naive(now),
+                )
+                .order_by(EventRow.created_at)
+                .with_for_update(skip_locked=True)
+            ).all()
+            for row in candidates:
+                if row.predecessor_key:
+                    if row.predecessor_key.startswith("connect-pending|"):
+                        _, lease_text, session_id = row.predecessor_key.split("|", 2)
+                        try:
+                            predecessor = session.scalar(
+                                select(EventRow.status).where(
+                                    EventRow.event_type == "connect",
+                                    EventRow.lease_id == UUID(lease_text),
+                                    EventRow.guacamole_session_id == session_id,
+                                )
+                            )
+                        except ValueError:
+                            predecessor = None
+                    else:
+                        predecessor = session.scalar(
+                            select(EventRow.status).where(EventRow.event_key == row.predecessor_key)
+                        )
+                    if predecessor != EventState.DELIVERED.value:
+                        if row.predecessor_key.startswith("connect-pending|") and now - _aware(
+                            row.created_at
+                        ) >= timedelta(seconds=deadline_seconds):
+                            row.status = EventState.DEAD_LETTER.value
+                            row.last_error_class = "CONNECT_PREDECESSOR_EXPIRED"
+                        continue
+                row.status = EventState.IN_FLIGHT.value
+                row.lease_owner = owner
+                row.lease_expires_at = _naive(now + timedelta(seconds=lease_seconds))
+                row.attempts += 1
+                item = self._event(row)
+                session.commit()
+                return item
+            session.commit()
+            return None
+
+    def _update_event(self, event_id: UUID, *, owner: str, values: dict[str, Any]) -> bool:
+        with self.sessions() as session:
+            updated = (
+                session.query(EventRow)
+                .filter(
+                    EventRow.event_id == event_id,
+                    EventRow.status == EventState.IN_FLIGHT.value,
+                    EventRow.lease_owner == owner,
+                )
+                .update(cast(Any, values), synchronize_session=False)
+            )
+            session.commit()
+            return bool(updated)
+
+    def mark_delivered(self, event_id: UUID, *, now: datetime, owner: str) -> None:
+        self._update_event(
+            event_id,
+            owner=owner,
+            values={
+                "status": EventState.DELIVERED.value,
+                "delivered_at": _naive(now),
+                "lease_owner": None,
+                "lease_expires_at": None,
+            },
+        )
+
+    def mark_retryable(
+        self,
+        event_id: UUID,
+        *,
+        now: datetime,
+        next_attempt: datetime,
+        error_class: str,
+        owner: str,
+    ) -> None:
+        del now
+        self._update_event(
+            event_id,
+            owner=owner,
+            values={
+                "status": EventState.RETRYABLE.value,
+                "next_attempt_at": _naive(next_attempt),
+                "last_error_class": error_class,
+                "lease_owner": None,
+                "lease_expires_at": None,
+            },
+        )
+
+    def mark_dead_letter(self, event_id: UUID, *, error_class: str, owner: str) -> bool:
+        return self._update_event(
+            event_id,
+            owner=owner,
+            values={
+                "status": EventState.DEAD_LETTER.value,
+                "last_error_class": error_class,
+                "lease_owner": None,
+                "lease_expires_at": None,
+            },
+        )
+
+    def invalidate_connect_context(self, event: OutboxEvent) -> None:
+        if event.event_type != "connect":
+            return
+        with self.sessions() as session:
+            session.query(LaunchRow).filter(
+                LaunchRow.launch_reference == event.launch_reference,
+                LaunchRow.lease_id == event.lease_id,
+            ).update({"state": LaunchState.REVOKED.value})
+            session.query(BrowserSessionRow).filter(
+                BrowserSessionRow.lease_id == event.lease_id,
+                BrowserSessionRow.launch_reference == event.launch_reference,
+            ).update({"active": 0})
+            session.query(BrowserTicketRow).filter(
+                BrowserTicketRow.launch_reference == event.launch_reference
+            ).update({"state": TicketState.REVOKED.value})
+            session.commit()

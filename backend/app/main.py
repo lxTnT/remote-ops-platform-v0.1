@@ -2,12 +2,11 @@ from urllib.parse import urlparse
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from app import __version__
 from app.api.auth import router as auth_router
-from app.api.errors import register_error_handlers
+from app.api.errors import error_response, register_error_handlers
 from app.api.health import router as health_router
 from app.api.local_auth import router as local_auth_router
 from app.api.remote_environments import router as remote_environments_router
@@ -43,28 +42,14 @@ class SameOriginWriteMiddleware(BaseHTTPMiddleware):
                 candidate_origin = f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
                 allowed = {str(value).rstrip("/") for value in settings.cors_origins}
                 if candidate_origin not in allowed:
-                    return JSONResponse(
-                        status_code=403,
-                        content={
-                            "error": {
-                                "code": "CSRF_ORIGIN_INVALID",
-                                "message": "Request origin is not allowed",
-                            }
-                        },
+                    return error_response(
+                        403, "CSRF_ORIGIN_INVALID", "Request origin is not allowed"
                     )
             elif request.client is None or request.client.host not in {
                 "testclient",
                 "testserver",
             }:
-                return JSONResponse(
-                    status_code=403,
-                    content={
-                        "error": {
-                            "code": "CSRF_ORIGIN_REQUIRED",
-                            "message": "Request origin is required",
-                        }
-                    },
-                )
+                return error_response(403, "CSRF_ORIGIN_REQUIRED", "Request origin is required")
         return await call_next(request)
 
 

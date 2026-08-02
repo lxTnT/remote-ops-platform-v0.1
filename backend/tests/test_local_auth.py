@@ -175,6 +175,10 @@ def test_cookie_authenticated_cross_origin_write_is_rejected(local_context) -> N
     )
     assert response.status_code == 403
     assert response.json()["error"]["code"] == "CSRF_ORIGIN_INVALID"
+    assert response.json()["error"]["details"] is None
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["referrer-policy"] == "no-referrer"
 
 
 def test_bootstrap_admin_is_one_time(monkeypatch, tmp_path, capsys) -> None:

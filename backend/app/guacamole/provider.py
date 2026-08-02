@@ -64,6 +64,15 @@ class GuacamoleProvider(Protocol):
         must treat retries with the same reference as the same entry.
         """
 
+    def revoke(
+        self,
+        *,
+        lease_id: UUID,
+        launch_reference: str,
+        reason: str,
+    ) -> None:
+        """Revoke one previously issued launch reference."""
+
 
 class UnavailableGuacamoleProvider:
     """Default provider until a controlled Guacamole gateway is configured."""
@@ -77,6 +86,10 @@ class UnavailableGuacamoleProvider:
         expires_at: datetime,
     ) -> GuacamoleLaunch:
         del connection_id, lease_id, launch_reference, expires_at
+        raise GuacamoleProviderError(GuacamoleFailureReason.UNAVAILABLE)
+
+    def revoke(self, *, lease_id: UUID, launch_reference: str, reason: str) -> None:
+        del lease_id, launch_reference, reason
         raise GuacamoleProviderError(GuacamoleFailureReason.UNAVAILABLE)
 
 
@@ -117,6 +130,26 @@ def _safe_gateway_url(value: object) -> str:
     ):
         raise GuacamoleProviderError(GuacamoleFailureReason.NOT_CONFIGURED)
     return urlunsplit(("https", parsed.netloc, "/v1/launches", "", ""))
+
+
+def _safe_gateway_revoke_url(value: object) -> str:
+    raw = str(value).strip()
+    parsed = urlsplit(raw)
+    try:
+        hostname = parsed.hostname
+    except ValueError as exc:
+        raise GuacamoleProviderError(GuacamoleFailureReason.NOT_CONFIGURED) from exc
+    if (
+        parsed.scheme.lower() != "https"
+        or not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.path.rstrip("/") != "/v1/launches"
+    ):
+        raise GuacamoleProviderError(GuacamoleFailureReason.NOT_CONFIGURED)
+    return urlunsplit(("https", parsed.netloc, "/v1/launches/revoke", "", ""))
 
 
 class HttpGuacamoleGatewayProvider:
@@ -222,7 +255,7 @@ class HttpGuacamoleGatewayProvider:
         except HTTPError as exc:
             reason = (
                 GuacamoleFailureReason.CONFLICT
-                if exc.code == 409
+                if 400 <= exc.code < 500 and exc.code not in {408, 429}
                 else GuacamoleFailureReason.UNAVAILABLE
             )
             raise GuacamoleProviderError(reason) from exc
@@ -239,7 +272,9 @@ class HttpGuacamoleGatewayProvider:
                 else GuacamoleFailureReason.UNAVAILABLE
             )
             raise GuacamoleProviderError(reason) from exc
-        except (OSError, UnicodeError, ValueError) as exc:
+        except OSError as exc:
+            raise GuacamoleProviderError(GuacamoleFailureReason.UNAVAILABLE) from exc
+        except (UnicodeError, ValueError) as exc:
             raise GuacamoleProviderError(GuacamoleFailureReason.MALFORMED_RESPONSE) from exc
         except Exception as exc:
             # Keep the external boundary fail-closed even if an injected
@@ -253,6 +288,76 @@ class HttpGuacamoleGatewayProvider:
         if returned_reference != launch_reference:
             raise GuacamoleProviderError(GuacamoleFailureReason.MALFORMED_RESPONSE)
         return GuacamoleLaunch(launch_reference=launch_reference)
+
+    def revoke(self, *, lease_id: UUID, launch_reference: str, reason: str) -> None:
+        if not launch_reference.strip() or len(launch_reference) > 255:
+            raise GuacamoleProviderError(GuacamoleFailureReason.MALFORMED_RESPONSE)
+        gateway_url = self._settings.guacamole_gateway_url
+        gateway_key = self._settings.guacamole_gateway_key
+        if gateway_url is None or gateway_key is None:
+            raise GuacamoleProviderError(GuacamoleFailureReason.NOT_CONFIGURED)
+        endpoint = _safe_gateway_revoke_url(gateway_url)
+        context = self._configured_ssl_context()
+        request = Request(
+            endpoint,
+            data=json.dumps(
+                {
+                    "lease_id": str(lease_id),
+                    "launch_reference": launch_reference,
+                    "reason": reason,
+                },
+                separators=(",", ":"),
+            ).encode("utf-8"),
+            method="POST",
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "X-Remote-Ops-Gateway-Key": gateway_key.get_secret_value(),
+            },
+        )
+        try:
+            with self._opener(
+                request,
+                timeout=self._settings.guacamole_gateway_timeout_seconds,
+                context=context,
+            ) as response:
+                payload_bytes = response.read(self._max_response_bytes + 1)
+            if len(payload_bytes) > self._max_response_bytes:
+                raise GuacamoleProviderError(GuacamoleFailureReason.MALFORMED_RESPONSE)
+            payload = json.loads(payload_bytes.decode("utf-8"))
+        except GuacamoleProviderError:
+            raise
+        except HTTPError as exc:
+            reason_value = (
+                GuacamoleFailureReason.CONFLICT
+                if 400 <= exc.code < 500 and exc.code not in {408, 429}
+                else GuacamoleFailureReason.UNAVAILABLE
+            )
+            raise GuacamoleProviderError(reason_value) from exc
+        except TimeoutError as exc:
+            raise GuacamoleProviderError(GuacamoleFailureReason.TIMEOUT) from exc
+        except ssl.SSLError as exc:
+            raise GuacamoleProviderError(GuacamoleFailureReason.TLS_ERROR) from exc
+        except URLError as exc:
+            reason_value = (
+                GuacamoleFailureReason.TIMEOUT
+                if isinstance(exc.reason, (TimeoutError, socket.timeout))
+                else GuacamoleFailureReason.TLS_ERROR
+                if isinstance(exc.reason, ssl.SSLError)
+                else GuacamoleFailureReason.UNAVAILABLE
+            )
+            raise GuacamoleProviderError(reason_value) from exc
+        except OSError as exc:
+            raise GuacamoleProviderError(GuacamoleFailureReason.UNAVAILABLE) from exc
+        except (UnicodeError, ValueError) as exc:
+            raise GuacamoleProviderError(GuacamoleFailureReason.MALFORMED_RESPONSE) from exc
+        if (
+            not isinstance(payload, Mapping)
+            or set(payload) != {"launch_reference", "status"}
+            or payload.get("launch_reference") != launch_reference
+            or payload.get("status") != "REVOKED"
+        ):
+            raise GuacamoleProviderError(GuacamoleFailureReason.MALFORMED_RESPONSE)
 
 
 class FakeGuacamoleProvider:
@@ -285,6 +390,11 @@ class FakeGuacamoleProvider:
             return configured
         self._sequence += 1
         return GuacamoleLaunch(launch_reference=launch_reference)
+
+    def revoke(self, *, lease_id: UUID, launch_reference: str, reason: str) -> None:
+        del lease_id, reason
+        if launch_reference in self.failures:
+            raise GuacamoleProviderError(self.failures[launch_reference])
 
 
 __all__ = [

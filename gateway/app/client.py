@@ -1,0 +1,148 @@
+from __future__ import annotations
+
+import json
+import ssl
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from http.client import HTTPResponse
+from typing import cast
+from urllib.error import HTTPError, URLError
+from urllib.parse import urljoin
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+from uuid import UUID
+
+from app.canonical import canonical_json_bytes
+from app.config import Settings
+from app.errors import GatewayError
+from app.schemas import AuthorizeResponse, CommitResponse, Operation
+
+
+@dataclass(frozen=True)
+class EventSendResult:
+    status_code: int
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    """Fail closed if the internal control API asks us to change hosts."""
+
+    def redirect_request(self, *args: object, **kwargs: object) -> None:
+        del args, kwargs
+        return None
+
+
+def _open_without_redirect(request: Request, *, timeout: float) -> HTTPResponse:
+    """Open one control request without following a 3xx response."""
+
+    return cast(HTTPResponse, build_opener(_NoRedirectHandler()).open(request, timeout=timeout))
+
+
+class ControlClient:
+    """Narrow API client for control and lifecycle endpoints."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        opener: Callable[..., HTTPResponse] | None = None,
+    ) -> None:
+        self.settings = settings
+        self._opener = opener or _open_without_redirect
+
+    def _json(
+        self,
+        path: str,
+        payload: Mapping[str, object],
+        *,
+        key: str,
+        canonical: bool = False,
+    ) -> dict[str, object]:
+        endpoint = urljoin(str(self.settings.api_base_url).rstrip("/") + "/", path.lstrip("/"))
+        request = Request(
+            endpoint,
+            data=canonical_json_bytes(payload)
+            if canonical
+            else json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+            method="POST",
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                key: self.settings.control_key.get_secret_value()
+                if key == "X-Guacamole-Control-Key"
+                else self.settings.event_key.get_secret_value(),
+            },
+        )
+        try:
+            with self._opener(request, timeout=self.settings.api_timeout_seconds) as response:
+                body = json.loads(response.read(64 * 1024).decode("utf-8"))
+                if not isinstance(body, dict):
+                    raise ValueError("control API response is not an object")
+                return body
+        except HTTPError as exc:
+            if 300 <= exc.code < 400:
+                raise GatewayError(
+                    "CONTROL_API_REDIRECT", "Control API redirect was rejected", 503
+                ) from exc
+            status = 409 if exc.code == 409 else 503 if exc.code >= 500 else exc.code
+            if key == "X-Guacamole-Control-Key" and exc.code == 401:
+                raise GatewayError(
+                    "GUACAMOLE_CONTROL_UNAUTHORIZED", "Gateway control is unauthorized", 401
+                ) from exc
+            raise GatewayError(
+                "CONTROL_API_UNAVAILABLE", "Control API request failed", status
+            ) from exc
+        except TimeoutError as exc:
+            raise GatewayError(
+                "CONTROL_API_UNAVAILABLE", "Control API request failed", 503
+            ) from exc
+        except (URLError, ssl.SSLError, OSError, ValueError, UnicodeError) as exc:
+            raise GatewayError(
+                "CONTROL_API_UNAVAILABLE", "Control API request failed", 503
+            ) from exc
+
+    def authorize(
+        self,
+        *,
+        lease_id: UUID,
+        launch_reference: str,
+        redeem_attempt_id: UUID,
+        operation: Operation,
+    ) -> AuthorizeResponse:
+        payload = {
+            "lease_id": str(lease_id),
+            "launch_reference": launch_reference,
+            "redeem_attempt_id": str(redeem_attempt_id),
+            "operation": operation.value,
+        }
+        return AuthorizeResponse.model_validate(
+            self._json(
+                "/api/v1/guacamole/launch-authorizations", payload, key="X-Guacamole-Control-Key"
+            )
+        )
+
+    def commit(
+        self,
+        *,
+        authorization_id: UUID,
+        lease_id: UUID,
+        launch_reference: str,
+        browser_session_digest: str,
+    ) -> CommitResponse:
+        payload = {
+            "lease_id": str(lease_id),
+            "launch_reference": launch_reference,
+            "browser_session_digest": browser_session_digest,
+        }
+        return CommitResponse.model_validate(
+            self._json(
+                f"/api/v1/guacamole/launch-authorizations/{authorization_id}/commit",
+                payload,
+                key="X-Guacamole-Control-Key",
+            )
+        )
+
+    def send_event(self, *, event_type: str, payload: dict[str, object]) -> EventSendResult:
+        path = f"/api/v1/guacamole/events/{event_type}"
+        body = self._json(path, payload, key="X-Guacamole-Event-Key", canonical=True)
+        if not isinstance(body, dict):
+            raise GatewayError("CONTROL_API_UNAVAILABLE", "Control API request failed", 503)
+        return EventSendResult(status_code=200)

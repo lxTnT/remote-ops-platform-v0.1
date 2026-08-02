@@ -1,0 +1,105 @@
+from __future__ import annotations
+
+import ipaddress
+from functools import lru_cache
+from urllib.parse import urlsplit
+
+from pydantic import AnyHttpUrl, Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_prefix="GATEWAY_",
+        extra="ignore",
+    )
+
+    name: str = "Remote Ops Guacamole Gateway"
+    environment: str = "development"
+    log_level: str = "INFO"
+    database_url: SecretStr
+    api_base_url: AnyHttpUrl
+    gateway_key: SecretStr = Field(min_length=16)
+    control_key: SecretStr = Field(min_length=16)
+    event_key: SecretStr = Field(min_length=16)
+    browser_allowed_origins: list[AnyHttpUrl] = Field(default_factory=list)
+    browser_cookie_secure: bool = True
+    browser_cookie_name: str = "remote_ops_browser_session"
+    # P2-003B must set the concrete Guacamole browser path after its 1.6.0
+    # extension evidence is frozen.  Empty is fail-closed for the C contract.
+    handoff_allowed_paths: list[str] = Field(default_factory=list)
+    launch_ttl_seconds: int = Field(default=300, ge=60, le=3600)
+    browser_ticket_ttl_seconds: int = Field(default=60, ge=15, le=300)
+    handoff_claim_ttl_seconds: int = Field(default=30, ge=5, le=300)
+    redeem_claim_ttl_seconds: int = Field(default=30, ge=5, le=120)
+    event_retry_deadline_seconds: int = Field(default=86400, ge=3600, le=172800)
+    event_worker_lease_seconds: int = Field(default=30, ge=5, le=300)
+    api_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
+    max_event_attempts: int = Field(default=10, ge=1, le=100)
+    backoff_seconds: list[int] = Field(default_factory=lambda: [1, 2, 4, 8, 15])
+    guacamole_browser_origin: AnyHttpUrl | None = None
+
+    @field_validator("gateway_key", "control_key", "event_key")
+    @classmethod
+    def validate_secret(cls, value: SecretStr) -> SecretStr:
+        if len(value.get_secret_value().strip()) < 16:
+            raise ValueError("gateway/control/event secrets must contain at least 16 characters")
+        return value
+
+    @field_validator("backoff_seconds")
+    @classmethod
+    def validate_backoff(cls, value: list[int]) -> list[int]:
+        if not value or any(item <= 0 for item in value):
+            raise ValueError("backoff_seconds must contain positive values")
+        return value
+
+    @field_validator("handoff_allowed_paths")
+    @classmethod
+    def validate_handoff_paths(cls, value: list[str]) -> list[str]:
+        normalized = list(dict.fromkeys(item.strip() for item in value))
+        if any(
+            not item
+            or not item.startswith("/")
+            or item.startswith("//")
+            or "\\" in item
+            or "?" in item
+            or "#" in item
+            or "://" in item
+            for item in normalized
+        ):
+            raise ValueError("handoff paths must be fixed same-origin paths")
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_secret_separation(self) -> Settings:
+        values = {
+            self.gateway_key.get_secret_value(),
+            self.control_key.get_secret_value(),
+            self.event_key.get_secret_value(),
+        }
+        if len(values) != 3:
+            raise ValueError("gateway/control/event secrets must be distinct")
+        return self
+
+    @model_validator(mode="after")
+    def validate_api_transport(self) -> Settings:
+        parsed = urlsplit(str(self.api_base_url))
+        if parsed.scheme.lower() == "https":
+            return self
+        hostname = (parsed.hostname or "").strip().lower()
+        is_loopback = hostname == "localhost"
+        if not is_loopback:
+            try:
+                is_loopback = ipaddress.ip_address(hostname).is_loopback
+            except ValueError:
+                is_loopback = False
+        if parsed.scheme.lower() != "http" or not is_loopback:
+            raise ValueError("api_base_url must use HTTPS except for loopback development URLs")
+        return self
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()  # type: ignore[call-arg]

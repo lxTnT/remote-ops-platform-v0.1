@@ -64,6 +64,9 @@ class Settings(BaseSettings):
     proxmox_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
     proxmox_snapshot_max_age_seconds: int = Field(default=900, ge=1, le=86_400)
     guacamole_event_key: SecretStr | None = None
+    # Gateway->API authorize/commit control-plane secret.  It is deliberately
+    # distinct from launch and lifecycle-event keys.
+    guacamole_control_key: SecretStr | None = None
     # The gateway URL is an exact, fixed launch endpoint.  The provider never
     # accepts a caller-supplied URL or method.
     guacamole_gateway_url: AnyHttpUrl | None = None
@@ -71,7 +74,11 @@ class Settings(BaseSettings):
     guacamole_gateway_ca_cert_file: str | None = None
     guacamole_gateway_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
     guacamole_launch_ttl_seconds: int = Field(default=300, ge=60, le=3600)
+    guacamole_redeem_claim_ttl_seconds: int = Field(default=30, ge=5, le=120)
     guacamole_launch_max_attempts: int = Field(default=3, ge=1, le=5)
+    guacamole_revoke_max_attempts: int = Field(default=10, ge=1, le=100)
+    guacamole_revoke_retry_seconds: int = Field(default=15, ge=1, le=3600)
+    guacamole_revoke_lease_seconds: int = Field(default=30, ge=5, le=300)
     cors_origins: list[AnyHttpUrl] = [
         AnyHttpUrl("http://localhost:5173"),
         AnyHttpUrl("http://127.0.0.1:5173"),

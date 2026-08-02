@@ -1,0 +1,699 @@
+from __future__ import annotations
+
+import hashlib
+import logging
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Protocol
+from uuid import UUID, uuid4
+
+from app.adapters import GuacamoleAdapter, GuacamoleAdapterError, HandoffRequest
+from app.canonical import canonical_json_bytes
+from app.client import ControlClient, EventSendResult
+from app.config import Settings
+from app.errors import GatewayError
+from app.schemas import (
+    AuthorizeResponse,
+    CommitResponse,
+    ConnectEvent,
+    DisconnectEvent,
+    Operation,
+)
+from app.security import derived_opaque, digest
+from app.store import (
+    BrowserSession,
+    BrowserTicket,
+    ClaimRecord,
+    LaunchRecord,
+    LaunchState,
+    MemoryStore,
+    OutboxEvent,
+    TicketState,
+    pending_connect_key,
+    utcnow,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class GatewayStore(Protocol):
+    def issue_launch(
+        self,
+        *,
+        launch_reference: str,
+        lease_id: UUID,
+        connection_id: str,
+        expires_at: datetime,
+        fingerprint: str,
+    ) -> LaunchRecord: ...
+
+    def revoke_launch(
+        self, *, launch_reference: str, lease_id: UUID, expires_at: datetime
+    ) -> None: ...
+
+    def get_launch(self, reference: str) -> LaunchRecord | None: ...
+
+    def get_session(self, session_id: UUID) -> BrowserSession | None: ...
+
+    def find_session_by_digest(self, session_digest: str) -> BrowserSession | None: ...
+
+    def find_ticket(self, ticket_digest: str) -> BrowserTicket | None: ...
+
+    def find_ticket_by_attempt(self, attempt_id: UUID, operation: str) -> BrowserTicket | None: ...
+
+    def create_session(self, session: BrowserSession) -> None: ...
+
+    def create_session_and_ticket(self, session: BrowserSession, ticket: BrowserTicket) -> None: ...
+
+    def create_ticket(self, ticket: BrowserTicket) -> None: ...
+
+    def revoke_ticket(self, ticket_digest: str) -> None: ...
+
+    def set_ticket_consumed(self, ticket_digest: str, location: str) -> bool: ...
+
+    def set_ticket_ready(self, ticket_digest: str) -> bool: ...
+
+    def claim_ticket_handoff(
+        self, ticket_digest: str, *, now: datetime, lease_seconds: int
+    ) -> BrowserTicket | None: ...
+
+    def release_ticket_handoff(self, ticket_digest: str) -> None: ...
+
+    def deactivate_session(self, session_id: UUID) -> None: ...
+
+    def find_connect_event_key(
+        self, *, lease_id: UUID, guacamole_session_id: str
+    ) -> str | None: ...
+
+    def find_claim(
+        self, launch_reference: str, attempt_id: UUID, operation: str
+    ) -> ClaimRecord | None: ...
+
+    def find_claim_by_id(self, claim_id: UUID) -> ClaimRecord | None: ...
+
+    def create_claim(self, claim: ClaimRecord) -> None: ...
+
+    def commit_claim(self, claim_id: UUID, session_digest: str) -> None: ...
+
+    def enqueue_event(self, event: OutboxEvent) -> OutboxEvent: ...
+
+    def claim_event(
+        self,
+        *,
+        owner: str,
+        now: datetime,
+        lease_seconds: int,
+        deadline_seconds: int = 86400,
+    ) -> OutboxEvent | None: ...
+
+    def mark_delivered(self, event_id: UUID, *, now: datetime, owner: str) -> None: ...
+
+    def mark_retryable(
+        self,
+        event_id: UUID,
+        *,
+        now: datetime,
+        next_attempt: datetime,
+        error_class: str,
+        owner: str,
+    ) -> None: ...
+
+    def mark_dead_letter(self, event_id: UUID, *, error_class: str, owner: str) -> bool: ...
+
+    def invalidate_connect_context(self, event: OutboxEvent) -> None: ...
+
+
+class ControlPort(Protocol):
+    def authorize(
+        self,
+        *,
+        lease_id: UUID,
+        launch_reference: str,
+        redeem_attempt_id: UUID,
+        operation: Operation,
+    ) -> AuthorizeResponse: ...
+
+    def commit(
+        self,
+        *,
+        authorization_id: UUID,
+        lease_id: UUID,
+        launch_reference: str,
+        browser_session_digest: str,
+    ) -> CommitResponse: ...
+
+    def send_event(self, *, event_type: str, payload: dict[str, object]) -> EventSendResult: ...
+
+
+def _opaque(settings: Settings, label: str) -> str:
+    return derived_opaque(settings.gateway_key.get_secret_value(), label)
+
+
+@dataclass(frozen=True)
+class BrowserRedirect:
+    location: str
+    ticket: str
+    browser_session: str
+    browser_cookie_max_age: int
+
+
+def _canonical_hash(payload: Mapping[str, object]) -> str:
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+
+
+def _utc(value: datetime) -> datetime:
+    return (
+        value.replace(tzinfo=timezone.utc)
+        if value.tzinfo is None
+        else value.astimezone(timezone.utc)
+    )
+
+
+def _validate_commit_response(
+    response: CommitResponse,
+    *,
+    authorization_id: UUID,
+    lease_id: UUID,
+    launch: LaunchRecord,
+) -> None:
+    """Bind the control commit response to the exact pending launch claim."""
+
+    expires_at = _utc(response.expires_at)
+    if (
+        response.authorization_id != authorization_id
+        or response.lease_id != lease_id
+        or response.launch_reference != launch.launch_reference
+        or response.status != "COMMITTED"
+        or expires_at <= utcnow()
+        or expires_at > _utc(launch.expires_at) + timedelta(seconds=2)
+    ):
+        raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+
+
+def _validate_authorize_response(
+    response: AuthorizeResponse,
+    *,
+    launch: LaunchRecord,
+    operation: Operation,
+) -> None:
+    """Bind API authorization facts to the exact launch being redeemed."""
+
+    expected_status = "LEASED" if operation == Operation.INITIAL_REDEEM else "DISCONNECTED"
+    expires_at = _utc(response.expires_at)
+    claim_expires_at = _utc(response.claim_expires_at)
+    launch_expires_at = _utc(launch.expires_at)
+    if (
+        response.lease_id != launch.lease_id
+        or response.launch_reference != launch.launch_reference
+        or response.operation != operation
+        or response.lease_status != expected_status
+        or expires_at <= utcnow()
+        or expires_at > launch_expires_at + timedelta(seconds=2)
+        or claim_expires_at <= utcnow()
+        or claim_expires_at > expires_at
+    ):
+        raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+
+
+class GatewayService:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        store: GatewayStore | None = None,
+        control: ControlPort | None = None,
+        adapter: GuacamoleAdapter | None = None,
+    ) -> None:
+        self.settings = settings
+        self.store = store or MemoryStore()
+        self.control = control or ControlClient(settings)
+        self.adapter = adapter
+
+    def issue_launch(
+        self,
+        *,
+        connection_id: str,
+        lease_id: UUID,
+        launch_reference: str,
+        expires_at: datetime,
+    ) -> LaunchRecord:
+        now = utcnow()
+        expiry = _utc(expires_at)
+        if expiry <= now or expiry > now + timedelta(seconds=self.settings.launch_ttl_seconds + 2):
+            raise GatewayError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
+        payload = {
+            "connection_id": connection_id,
+            "lease_id": str(lease_id),
+            "launch_reference": launch_reference,
+            "expires_at": expiry.isoformat().replace("+00:00", "Z"),
+        }
+        return self.store.issue_launch(
+            launch_reference=launch_reference,
+            lease_id=lease_id,
+            connection_id=connection_id,
+            expires_at=expiry,
+            fingerprint=_canonical_hash(payload),
+        )
+
+    def revoke_launch(self, *, launch_reference: str, lease_id: UUID) -> None:
+        self.store.revoke_launch(
+            launch_reference=launch_reference,
+            lease_id=lease_id,
+            expires_at=utcnow() + timedelta(seconds=self.settings.launch_ttl_seconds),
+        )
+
+    def _check_browser_origin(self, origin: str | None) -> None:
+        allowed = {str(item).rstrip("/") for item in self.settings.browser_allowed_origins}
+        if origin is None or origin.rstrip("/") not in allowed:
+            raise GatewayError("BROWSER_ORIGIN_FORBIDDEN", "Browser origin is not allowed", 403)
+
+    def _launch_for_redeem(self, reference: str) -> LaunchRecord:
+        launch = self.store.get_launch(reference)
+        if launch is None or launch.state != LaunchState.ISSUED or launch.expires_at <= utcnow():
+            raise GatewayError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
+        return launch
+
+    def _authorize_and_commit(
+        self,
+        *,
+        launch: LaunchRecord,
+        attempt_id: UUID,
+        operation: Operation,
+        session: BrowserSession,
+        authorization: AuthorizeResponse | None = None,
+    ) -> BrowserRedirect:
+        existing_ticket = self.store.find_ticket_by_attempt(attempt_id, operation.value)
+        if existing_ticket is not None:
+            if (
+                existing_ticket.session_id != session.id
+                or existing_ticket.launch_reference != launch.launch_reference
+                or existing_ticket.expires_at <= utcnow()
+                or existing_ticket.state in {TicketState.REVOKED, TicketState.EXPIRED}
+            ):
+                raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+            existing_claim = (
+                self.store.find_claim_by_id(existing_ticket.authorization_id)
+                if existing_ticket.authorization_id
+                else None
+            )
+            if existing_claim is None:
+                raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+            if existing_claim.expires_at <= utcnow() or existing_claim.state not in {
+                "AUTHORIZED",
+                "COMMITTED",
+            }:
+                raise GatewayError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
+            if existing_claim.state != "COMMITTED":
+                commit_response = self.control.commit(
+                    authorization_id=existing_claim.authorization_id,
+                    lease_id=launch.lease_id,
+                    launch_reference=launch.launch_reference,
+                    browser_session_digest=session.session_digest,
+                )
+                _validate_commit_response(
+                    commit_response,
+                    authorization_id=existing_claim.authorization_id,
+                    lease_id=launch.lease_id,
+                    launch=launch,
+                )
+                self.store.commit_claim(existing_claim.authorization_id, session.session_digest)
+            if not self.store.set_ticket_ready(existing_ticket.ticket_digest):
+                raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+            ticket = _opaque(self.settings, f"ticket:{existing_ticket.authorization_id}")
+            return BrowserRedirect(
+                location=f"/v1/browser/sessions/{ticket}",
+                ticket=ticket,
+                browser_session=_opaque(self.settings, f"session:{session.id}"),
+                browser_cookie_max_age=max(
+                    1, int((_utc(existing_ticket.expires_at) - utcnow()).total_seconds())
+                ),
+            )
+        claim_response = authorization or self.control.authorize(
+            lease_id=launch.lease_id,
+            launch_reference=launch.launch_reference,
+            redeem_attempt_id=attempt_id,
+            operation=operation,
+        )
+        _validate_authorize_response(claim_response, launch=launch, operation=operation)
+        claim = self.store.find_claim_by_id(claim_response.authorization_id)
+        if claim is None:
+            claim = ClaimRecord(
+                authorization_id=claim_response.authorization_id,
+                lease_id=launch.lease_id,
+                launch_reference=launch.launch_reference,
+                attempt_id=attempt_id,
+                operation=operation.value,
+                expires_at=_utc(claim_response.claim_expires_at),
+            )
+            self.store.create_claim(claim)
+        raw_ticket = _opaque(self.settings, f"ticket:{claim_response.authorization_id}")
+        ticket_digest = digest(raw_ticket)
+        ticket_row = BrowserTicket(
+            id=uuid4(),
+            session_id=session.id,
+            launch_reference=launch.launch_reference,
+            ticket_digest=ticket_digest,
+            attempt_id=attempt_id,
+            operation=operation.value,
+            expires_at=min(
+                launch.expires_at,
+                utcnow() + timedelta(seconds=self.settings.browser_ticket_ttl_seconds),
+            ),
+            authorization_id=claim.authorization_id,
+            state=TicketState.PENDING,
+        )
+        try:
+            self.store.create_session_and_ticket(session, ticket_row)
+        except GatewayError:
+            # Two initial redeems for the same attempt can both pass the
+            # read-before-authorize check.  The losing request must recover the
+            # winner's durable ticket instead of returning a spurious 409.
+            recovered_ticket = self.store.find_ticket_by_attempt(attempt_id, operation.value)
+            recovered_session = (
+                self.store.get_session(recovered_ticket.session_id)
+                if recovered_ticket is not None
+                else None
+            )
+            if (
+                recovered_ticket is None
+                or recovered_session is None
+                or recovered_ticket.launch_reference != launch.launch_reference
+                or recovered_session.launch_reference != launch.launch_reference
+                or recovered_session.lease_id != launch.lease_id
+            ):
+                raise
+            return self._authorize_and_commit(
+                launch=launch,
+                attempt_id=attempt_id,
+                operation=operation,
+                session=recovered_session,
+            )
+        try:
+            commit_response = self.control.commit(
+                authorization_id=claim.authorization_id,
+                lease_id=launch.lease_id,
+                launch_reference=launch.launch_reference,
+                browser_session_digest=session.session_digest,
+            )
+            _validate_commit_response(
+                commit_response,
+                authorization_id=claim.authorization_id,
+                lease_id=launch.lease_id,
+                launch=launch,
+            )
+            self.store.commit_claim(claim.authorization_id, session.session_digest)
+        except Exception:
+            # The control commit may have succeeded before the local database
+            # write failed.  Keep the PENDING ticket/session and retry the same
+            # attempt; the existing-ticket path will reconcile the claim and
+            # move the ticket to READY without losing the committed digest.
+            logger.exception("Gateway local commit reconciliation pending")
+            raise
+        if not self.store.set_ticket_ready(ticket_digest):
+            raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+        return BrowserRedirect(
+            location=f"/v1/browser/sessions/{raw_ticket}",
+            ticket=raw_ticket,
+            browser_session=_opaque(self.settings, f"session:{session.id}"),
+            browser_cookie_max_age=max(1, int((ticket_row.expires_at - utcnow()).total_seconds())),
+        )
+
+    def redeem(
+        self,
+        *,
+        launch_reference: str,
+        attempt_id: UUID,
+        origin: str | None,
+    ) -> BrowserRedirect:
+        self._check_browser_origin(origin)
+        launch = self._launch_for_redeem(launch_reference)
+        existing_ticket = self.store.find_ticket_by_attempt(
+            attempt_id, Operation.INITIAL_REDEEM.value
+        )
+        if existing_ticket is not None:
+            existing_session = self.store.get_session(existing_ticket.session_id)
+            if (
+                existing_session is None
+                or existing_session.launch_reference != launch.launch_reference
+                or existing_session.lease_id != launch.lease_id
+                or not existing_session.active
+            ):
+                raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+            raw_session = _opaque(self.settings, f"session:{existing_session.id}")
+            if digest(raw_session) != existing_session.session_digest:
+                raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+            result = self._authorize_and_commit(
+                launch=launch,
+                attempt_id=attempt_id,
+                operation=Operation.INITIAL_REDEEM,
+                session=existing_session,
+            )
+            return result
+        claim_response = self.control.authorize(
+            lease_id=launch.lease_id,
+            launch_reference=launch.launch_reference,
+            redeem_attempt_id=attempt_id,
+            operation=Operation.INITIAL_REDEEM,
+        )
+        session_id = uuid4()
+        raw_session = _opaque(self.settings, f"session:{session_id}")
+        session = BrowserSession(
+            id=session_id,
+            lease_id=launch.lease_id,
+            launch_reference=launch.launch_reference,
+            session_digest=digest(raw_session),
+            expires_at=launch.expires_at,
+        )
+        return self._authorize_and_commit(
+            launch=launch,
+            attempt_id=attempt_id,
+            operation=Operation.INITIAL_REDEEM,
+            session=session,
+            authorization=claim_response,
+        )
+
+    def reconnect(
+        self, *, browser_cookie: str | None, attempt_id: UUID, origin: str | None
+    ) -> BrowserRedirect:
+        self._check_browser_origin(origin)
+        if not browser_cookie:
+            raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+        session = self.store.find_session_by_digest(digest(browser_cookie))
+        if session is None or not session.active or session.expires_at <= utcnow():
+            raise GatewayError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
+        launch = self._launch_for_redeem(session.launch_reference)
+        existing_ticket = self.store.find_ticket_by_attempt(attempt_id, Operation.RECONNECT.value)
+        if existing_ticket is not None:
+            if (
+                existing_ticket.session_id != session.id
+                or existing_ticket.launch_reference != session.launch_reference
+            ):
+                raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+            return self._authorize_and_commit(
+                launch=launch,
+                attempt_id=attempt_id,
+                operation=Operation.RECONNECT,
+                session=session,
+            )
+        result = self._authorize_and_commit(
+            launch=launch, attempt_id=attempt_id, operation=Operation.RECONNECT, session=session
+        )
+        return BrowserRedirect(
+            result.location,
+            result.ticket,
+            browser_cookie,
+            result.browser_cookie_max_age,
+        )
+
+    def consume_ticket(self, *, raw_ticket: str, browser_cookie: str | None) -> str:
+        ticket = self.store.find_ticket(digest(raw_ticket))
+        if ticket is None:
+            raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+        session = self.store.get_session(ticket.session_id)
+        if (
+            session is None
+            or browser_cookie is None
+            or digest(browser_cookie) != session.session_digest
+        ):
+            raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+        if ticket.expires_at <= utcnow() or session.expires_at <= utcnow():
+            raise GatewayError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
+        if ticket.state == TicketState.CONSUMED and ticket.handoff_location:
+            return ticket.handoff_location
+        if ticket.state != TicketState.READY:
+            raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+        ticket = self.store.claim_ticket_handoff(
+            ticket.ticket_digest,
+            now=utcnow(),
+            lease_seconds=self.settings.handoff_claim_ttl_seconds,
+        )
+        if ticket is None:
+            raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+        try:
+            launch = self._launch_for_redeem(ticket.launch_reference)
+            if self.adapter is None:
+                raise GuacamoleAdapterError("adapter_not_ready")
+            handoff = self.adapter.handoff(
+                HandoffRequest(
+                    connection_id=launch.connection_id,
+                    lease_id=launch.lease_id,
+                    launch_reference=launch.launch_reference,
+                    browser_session_id=session.id,
+                    operation=ticket.operation,
+                )
+            )
+        except GuacamoleAdapterError as exc:
+            self.store.release_ticket_handoff(ticket.ticket_digest)
+            raise GatewayError(
+                "GUACAMOLE_UNAVAILABLE", "Guacamole gateway is unavailable", 503
+            ) from exc
+        except Exception as exc:
+            self.store.release_ticket_handoff(ticket.ticket_digest)
+            raise GatewayError(
+                "GUACAMOLE_UNAVAILABLE", "Guacamole gateway is unavailable", 503
+            ) from exc
+        if handoff.location not in set(self.settings.handoff_allowed_paths):
+            self.store.release_ticket_handoff(ticket.ticket_digest)
+            raise GatewayError("GUACAMOLE_UNAVAILABLE", "Guacamole gateway is unavailable", 503)
+        if not self.store.set_ticket_consumed(ticket.ticket_digest, handoff.location):
+            latest = self.store.find_ticket(ticket.ticket_digest)
+            if (
+                latest is not None
+                and latest.state == TicketState.CONSUMED
+                and latest.handoff_location
+            ):
+                return latest.handoff_location
+            raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+        return handoff.location
+
+    def receive_connect(self, event: ConnectEvent) -> OutboxEvent:
+        payload = event.model_dump(mode="json")
+        key = f"connect|{event.lease_id}|{event.launch_reference}|{event.guacamole_session_id}"
+        event_row = OutboxEvent(
+            event_id=uuid4(),
+            event_key=key,
+            event_type="connect",
+            lease_id=event.lease_id,
+            launch_reference=event.launch_reference,
+            guacamole_session_id=event.guacamole_session_id,
+            body=payload,
+            body_sha256=_canonical_hash(payload),
+        )
+        return self.store.enqueue_event(event_row)
+
+    def receive_disconnect(self, event: DisconnectEvent) -> OutboxEvent:
+        reason = (event.disconnect_reason or "unknown").strip().lower()
+        if reason not in {"client", "server", "timeout", "network", "unknown"}:
+            reason = "unknown"
+        payload = {**event.model_dump(mode="json"), "disconnect_reason": reason}
+        key = f"disconnect|{event.lease_id}|{event.guacamole_session_id}"
+        predecessor = self.store.find_connect_event_key(
+            lease_id=event.lease_id, guacamole_session_id=event.guacamole_session_id
+        )
+        if predecessor is None:
+            predecessor = pending_connect_key(event.lease_id, event.guacamole_session_id)
+        event_row = OutboxEvent(
+            event_id=uuid4(),
+            event_key=key,
+            event_type="disconnect",
+            lease_id=event.lease_id,
+            launch_reference="",
+            guacamole_session_id=event.guacamole_session_id,
+            body=payload,
+            body_sha256=_canonical_hash(payload),
+            predecessor_key=predecessor,
+        )
+        return self.store.enqueue_event(event_row)
+
+
+class EventWorker:
+    def __init__(self, settings: Settings, store: GatewayStore, control: ControlPort) -> None:
+        self.settings = settings
+        self.store = store
+        self.control = control
+        self.owner = str(uuid4())
+
+    def run_once(self, *, now: datetime | None = None) -> OutboxEvent | None:
+        current = now or utcnow()
+        try:
+            event = self.store.claim_event(
+                owner=self.owner,
+                now=current,
+                lease_seconds=self.settings.event_worker_lease_seconds,
+                deadline_seconds=self.settings.event_retry_deadline_seconds,
+            )
+        except Exception:
+            # A transient database failure must not terminate the long-running
+            # worker.  The next iteration will retry after the supervisor's
+            # delay, while the lease on any prior row eventually expires.
+            logger.exception("gateway event claim failed")
+            return None
+        if event is None:
+            return None
+        try:
+            self.control.send_event(event_type=event.event_type, payload=event.body)
+        except GatewayError as exc:
+            retryable = exc.status_code in {408, 429} or exc.status_code >= 500
+            if (
+                retryable
+                and current - event.created_at
+                < timedelta(seconds=self.settings.event_retry_deadline_seconds)
+                and event.attempts < self.settings.max_event_attempts
+            ):
+                index = min(event.attempts - 1, len(self.settings.backoff_seconds) - 1)
+                try:
+                    self.store.mark_retryable(
+                        event.event_id,
+                        now=current,
+                        next_attempt=current
+                        + timedelta(seconds=self.settings.backoff_seconds[index]),
+                        error_class=exc.code,
+                        owner=self.owner,
+                    )
+                except Exception:
+                    logger.exception("gateway event retry state update failed")
+            else:
+                try:
+                    marked = self.store.mark_dead_letter(
+                        event.event_id, error_class=exc.code, owner=self.owner
+                    )
+                    if marked and event.event_type == "connect":
+                        self.store.invalidate_connect_context(event)
+                except Exception:
+                    logger.exception("gateway event dead-letter state update failed")
+        except Exception:
+            # Treat an unexpected transport/provider exception like a transient
+            # 503.  This keeps the worker alive and preserves retry semantics.
+            try:
+                if (
+                    current - event.created_at
+                    < timedelta(seconds=self.settings.event_retry_deadline_seconds)
+                    and event.attempts < self.settings.max_event_attempts
+                ):
+                    index = min(event.attempts - 1, len(self.settings.backoff_seconds) - 1)
+                    self.store.mark_retryable(
+                        event.event_id,
+                        now=current,
+                        next_attempt=current
+                        + timedelta(seconds=self.settings.backoff_seconds[index]),
+                        error_class="CONTROL_API_UNAVAILABLE",
+                        owner=self.owner,
+                    )
+                else:
+                    marked = self.store.mark_dead_letter(
+                        event.event_id,
+                        error_class="CONTROL_API_UNAVAILABLE",
+                        owner=self.owner,
+                    )
+                    if marked and event.event_type == "connect":
+                        self.store.invalidate_connect_context(event)
+            except Exception:
+                logger.exception("gateway event unexpected failure state update failed")
+        else:
+            try:
+                self.store.mark_delivered(event.event_id, now=current, owner=self.owner)
+            except Exception:
+                # Leave the row leased; expiry recovery makes it retryable.
+                logger.exception("gateway event delivered state update failed")
+        return event

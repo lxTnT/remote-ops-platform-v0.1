@@ -216,6 +216,66 @@ def test_http_gateway_provider_maps_http_failures_without_leaking_response(tmp_p
     assert "synthetic" not in str(error.value)
 
 
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 409])
+def test_revoke_http_client_errors_are_permanent(tmp_path: Path, status: int) -> None:
+    from urllib.error import HTTPError
+
+    def opener(*args, **kwargs):
+        raise HTTPError(
+            "https://gateway.invalid/v1/launches/revoke",
+            status,
+            "synthetic response",
+            hdrs=None,
+            fp=None,
+        )
+
+    provider = HttpGuacamoleGatewayProvider(_settings(tmp_path), opener=opener)
+    with pytest.raises(GuacamoleProviderError) as error:
+        provider.revoke(
+            lease_id=uuid.uuid4(),
+            launch_reference="remote-launch:one",
+            reason="LEASE_RELEASED",
+        )
+    assert error.value.reason == GuacamoleFailureReason.CONFLICT
+
+
+@pytest.mark.parametrize("status", [408, 429, 500, 503])
+def test_revoke_rate_limit_and_server_errors_are_retryable(tmp_path: Path, status: int) -> None:
+    from urllib.error import HTTPError
+
+    def opener(*args, **kwargs):
+        raise HTTPError(
+            "https://gateway.invalid/v1/launches/revoke",
+            status,
+            "synthetic response",
+            hdrs=None,
+            fp=None,
+        )
+
+    provider = HttpGuacamoleGatewayProvider(_settings(tmp_path), opener=opener)
+    with pytest.raises(GuacamoleProviderError) as error:
+        provider.revoke(
+            lease_id=uuid.uuid4(),
+            launch_reference="remote-launch:one",
+            reason="LEASE_RELEASED",
+        )
+    assert error.value.reason == GuacamoleFailureReason.UNAVAILABLE
+
+
+def test_revoke_oserror_is_retryable_transport_failure(tmp_path: Path) -> None:
+    provider = HttpGuacamoleGatewayProvider(
+        _settings(tmp_path),
+        opener=lambda *args, **kwargs: (_ for _ in ()).throw(OSError("synthetic reset")),
+    )
+    with pytest.raises(GuacamoleProviderError) as error:
+        provider.revoke(
+            lease_id=uuid.uuid4(),
+            launch_reference="remote-launch:one",
+            reason="LEASE_RELEASED",
+        )
+    assert error.value.reason == GuacamoleFailureReason.UNAVAILABLE
+
+
 def test_http_gateway_provider_maps_unexpected_transport_errors_to_unavailable(
     tmp_path: Path,
 ) -> None:
@@ -248,6 +308,8 @@ def test_provider_factory_is_configured_only_when_both_gateway_values_exist(monk
         database_url=SecretStr("sqlite:///ignored"),
         guacamole_gateway_url="https://gateway.invalid/v1/launches",
         guacamole_gateway_key=SecretStr("synthetic-gateway-key"),
+        guacamole_control_key=SecretStr("synthetic-control-key"),
+        guacamole_event_key=SecretStr("synthetic-event-key"),
     )
     monkeypatch.setattr("app.core.config.get_settings", lambda: configured)
     assert isinstance(workspaces_api.get_guacamole_provider(), HttpGuacamoleGatewayProvider)

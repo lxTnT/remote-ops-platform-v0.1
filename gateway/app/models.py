@@ -1,0 +1,112 @@
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy.dialects.mysql import BINARY, DATETIME
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.types import TypeDecorator
+
+
+class UUIDBinary(TypeDecorator[uuid.UUID]):
+    impl = BINARY(16)
+    cache_ok = True
+
+    def process_bind_param(self, value: uuid.UUID | str | None, dialect: Any) -> bytes | None:
+        if value is None:
+            return None
+        return (value if isinstance(value, uuid.UUID) else uuid.UUID(str(value))).bytes
+
+    def process_result_value(self, value: bytes | None, dialect: Any) -> uuid.UUID | None:
+        return uuid.UUID(bytes=value) if value is not None else None
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class LaunchRow(Base):
+    __tablename__ = "gateway_launches"
+    launch_reference: Mapped[str] = mapped_column(String(255), primary_key=True)
+    lease_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
+    connection_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="ISSUED")
+    created_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
+    __table_args__ = (Index("ix_gateway_launches_lease_id", "lease_id"),)
+
+
+class BrowserSessionRow(Base):
+    __tablename__ = "gateway_browser_sessions"
+    id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), primary_key=True)
+    lease_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
+    launch_reference: Mapped[str] = mapped_column(String(255), nullable=False)
+    session_digest: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    expires_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
+    handoff_location: Mapped[str | None] = mapped_column(String(1024))
+    active: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
+    __table_args__ = (Index("ix_gateway_browser_sessions_launch", "launch_reference"),)
+
+
+class BrowserTicketRow(Base):
+    __tablename__ = "gateway_browser_tickets"
+    ticket_digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False, unique=True)
+    session_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
+    launch_reference: Mapped[str] = mapped_column(String(255), nullable=False)
+    attempt_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
+    operation: Mapped[str] = mapped_column(String(20), nullable=False)
+    authorization_id: Mapped[uuid.UUID | None] = mapped_column(UUIDBinary())
+    expires_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="READY")
+    handoff_location: Mapped[str | None] = mapped_column(String(1024))
+    handoff_claim_expires_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    __table_args__ = (
+        UniqueConstraint("attempt_id", "operation", name="uq_gateway_ticket_attempt"),
+    )
+
+
+class ClaimRow(Base):
+    __tablename__ = "gateway_claims"
+    authorization_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), primary_key=True)
+    lease_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
+    launch_reference: Mapped[str] = mapped_column(String(255), nullable=False)
+    attempt_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
+    operation: Mapped[str] = mapped_column(String(20), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="AUTHORIZED")
+    browser_session_digest: Mapped[str | None] = mapped_column(String(64))
+    __table_args__ = (
+        UniqueConstraint(
+            "launch_reference", "attempt_id", "operation", name="uq_gateway_claim_attempt"
+        ),
+    )
+
+
+class EventRow(Base):
+    __tablename__ = "gateway_event_outbox"
+    event_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), primary_key=True)
+    event_key: Mapped[str] = mapped_column(String(768), nullable=False, unique=True)
+    event_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    lease_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
+    launch_reference: Mapped[str] = mapped_column(String(255), nullable=False)
+    guacamole_session_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    body_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="READY")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_attempt_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
+    lease_owner: Mapped[str | None] = mapped_column(String(128))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    last_error_class: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
+    delivered_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    predecessor_key: Mapped[str | None] = mapped_column(String(768))
+    __table_args__ = (
+        Index("ix_gateway_event_outbox_ready", "status", "next_attempt_at"),
+        Index("ix_gateway_event_outbox_predecessor", "predecessor_key"),
+    )

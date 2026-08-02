@@ -1,0 +1,698 @@
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
+from email.message import Message
+from http.client import HTTPResponse
+from pathlib import Path
+from typing import NoReturn, cast
+from urllib.error import HTTPError
+from urllib.request import Request
+from uuid import UUID, uuid4
+
+import pytest
+from pydantic import AnyHttpUrl, SecretStr
+
+from app.adapters import FakeGuacamoleAdapter, GuacamoleAdapter, HandoffRequest, HandoffResult
+from app.canonical import canonical_json_bytes
+from app.client import ControlClient, EventSendResult
+from app.config import Settings
+from app.errors import GatewayError
+from app.models import LaunchRow
+from app.schemas import AuthorizeResponse, CommitResponse, ConnectEvent, DisconnectEvent, Operation
+from app.service import EventWorker, GatewayService
+from app.sql_store import SqlAlchemyStore
+from app.store import EventState, MemoryStore
+
+
+class FakeControl:
+    def __init__(self) -> None:
+        self.authorizations: list[dict[str, object]] = []
+        self.commits: list[dict[str, object]] = []
+        self.events: list[dict[str, object]] = []
+        self.fail_events = 0
+        self.fail_event_status = 503
+
+    def authorize(
+        self,
+        *,
+        lease_id: UUID,
+        launch_reference: str,
+        redeem_attempt_id: UUID,
+        operation: Operation,
+    ) -> AuthorizeResponse:
+        self.authorizations.append(
+            {
+                "lease_id": lease_id,
+                "launch_reference": launch_reference,
+                "redeem_attempt_id": redeem_attempt_id,
+                "operation": operation,
+            }
+        )
+        return AuthorizeResponse(
+            authorization_id=uuid4(),
+            lease_id=lease_id,
+            launch_reference=launch_reference,
+            operation=operation,
+            lease_status="LEASED" if operation == Operation.INITIAL_REDEEM else "DISCONNECTED",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            claim_expires_at=datetime.now(timezone.utc) + timedelta(seconds=30),
+        )
+
+    def commit(
+        self,
+        *,
+        authorization_id: UUID,
+        lease_id: UUID,
+        launch_reference: str,
+        browser_session_digest: str,
+    ) -> CommitResponse:
+        self.commits.append(
+            {
+                "authorization_id": authorization_id,
+                "lease_id": lease_id,
+                "launch_reference": launch_reference,
+                "browser_session_digest": browser_session_digest,
+            }
+        )
+        return CommitResponse(
+            authorization_id=authorization_id,
+            lease_id=lease_id,
+            launch_reference=launch_reference,
+            status="COMMITTED",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+    def send_event(self, *, event_type: str, payload: dict[str, object]) -> EventSendResult:
+        if self.fail_events:
+            self.fail_events -= 1
+            raise GatewayError(
+                "CONTROL_API_UNAVAILABLE", "Control API request failed", self.fail_event_status
+            )
+        self.events.append({"event_type": event_type, "payload": payload})
+        return EventSendResult(status_code=200)
+
+
+class CollisionStore(MemoryStore):
+    """Insert the winner and make the current request observe a uniqueness race."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.raced = False
+
+    def create_session_and_ticket(self, session, ticket) -> None:  # type: ignore[no-untyped-def]
+        if not self.raced:
+            self.raced = True
+            super().create_session_and_ticket(session, ticket)
+            raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "session conflict", 409)
+        super().create_session_and_ticket(session, ticket)
+
+
+class FlakyCommitStore(MemoryStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fail_next_commit = True
+
+    def commit_claim(self, claim_id: UUID, session_digest: str) -> None:
+        if self.fail_next_commit:
+            self.fail_next_commit = False
+            raise RuntimeError("synthetic local persistence failure")
+        super().commit_claim(claim_id, session_digest)
+
+
+class InvalidHandoffAdapter:
+    def handoff(self, request: HandoffRequest) -> HandoffResult:
+        del request
+        return HandoffResult(location="/guacamole/#/evil")
+
+
+class MismatchedCommitControl(FakeControl):
+    def commit(
+        self,
+        *,
+        authorization_id: UUID,
+        lease_id: UUID,
+        launch_reference: str,
+        browser_session_digest: str,
+    ) -> CommitResponse:
+        response = super().commit(
+            authorization_id=authorization_id,
+            lease_id=lease_id,
+            launch_reference=launch_reference,
+            browser_session_digest=browser_session_digest,
+        )
+        return response.model_copy(update={"launch_reference": "remote-launch:other"})
+
+
+class InvalidAuthorizeControl(FakeControl):
+    def __init__(self, *, lease_status: str | None = None, expired: bool = False) -> None:
+        super().__init__()
+        self.lease_status = lease_status
+        self.expired = expired
+
+    def authorize(
+        self,
+        *,
+        lease_id: UUID,
+        launch_reference: str,
+        redeem_attempt_id: UUID,
+        operation: Operation,
+    ) -> AuthorizeResponse:
+        response = super().authorize(
+            lease_id=lease_id,
+            launch_reference=launch_reference,
+            redeem_attempt_id=redeem_attempt_id,
+            operation=operation,
+        )
+        updates: dict[str, object] = {}
+        if self.lease_status is not None:
+            updates["lease_status"] = self.lease_status
+        if self.expired:
+            updates["expires_at"] = datetime.now(timezone.utc) - timedelta(seconds=1)
+        return response.model_copy(update=updates)
+
+
+def make_service(
+    *, adapter: FakeGuacamoleAdapter | None = None
+) -> tuple[GatewayService, MemoryStore, FakeControl]:
+    settings = Settings(
+        database_url=SecretStr("mysql+pymysql://gateway:secret@mysql:3306/gateway?charset=utf8mb4"),
+        api_base_url=AnyHttpUrl("https://api.test"),
+        gateway_key=SecretStr("gateway-secret-test-01"),
+        control_key=SecretStr("control-secret-test-02"),
+        event_key=SecretStr("event-secret-test-03"),
+        browser_allowed_origins=[AnyHttpUrl("https://ops.test")],
+        handoff_allowed_paths=["/guacamole/"],
+        browser_cookie_secure=False,
+    )
+    store = MemoryStore()
+    control = FakeControl()
+    return GatewayService(settings, store=store, control=control, adapter=adapter), store, control
+
+
+def make_custom_service(
+    store: MemoryStore,
+    *,
+    adapter: GuacamoleAdapter | None = None,
+    control: FakeControl | None = None,
+) -> tuple[GatewayService, MemoryStore, FakeControl]:
+    settings = Settings(
+        database_url=SecretStr("mysql+pymysql://gateway:secret@mysql:3306/gateway?charset=utf8mb4"),
+        api_base_url=AnyHttpUrl("https://api.test"),
+        gateway_key=SecretStr("gateway-secret-test-01"),
+        control_key=SecretStr("control-secret-test-02"),
+        event_key=SecretStr("event-secret-test-03"),
+        browser_allowed_origins=[AnyHttpUrl("https://ops.test")],
+        handoff_allowed_paths=["/guacamole/"],
+        browser_cookie_secure=False,
+    )
+    configured_control = control or FakeControl()
+    return (
+        GatewayService(settings, store=store, control=configured_control, adapter=adapter),
+        store,
+        configured_control,
+    )
+
+
+def issue(service: GatewayService) -> tuple[UUID, str]:
+    lease_id = uuid4()
+    reference = f"remote-launch:{uuid4()}"
+    service.issue_launch(
+        connection_id="conn-1",
+        lease_id=lease_id,
+        launch_reference=reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+    )
+    return lease_id, reference
+
+
+def test_launch_is_idempotent_and_conflicts_on_fingerprint() -> None:
+    service, store, _ = make_service()
+    lease_id, reference = issue(service)
+    launch = store.get_launch(reference)
+    assert launch is not None
+    first = service.issue_launch(
+        connection_id="conn-1",
+        lease_id=lease_id,
+        launch_reference=reference,
+        expires_at=launch.expires_at,
+    )
+    assert first.launch_reference == reference
+    with pytest.raises(GatewayError, match="conflicts"):
+        service.issue_launch(
+            connection_id="different",
+            lease_id=lease_id,
+            launch_reference=reference,
+            expires_at=first.expires_at,
+        )
+
+
+def test_unknown_revoke_persists_tombstone_until_launch_ttl() -> None:
+    service, store, _ = make_service()
+    lease_id = uuid4()
+    reference = f"remote-launch:{uuid4()}"
+
+    service.revoke_launch(launch_reference=reference, lease_id=lease_id)
+    tombstone = store.get_launch(reference)
+    assert tombstone is not None
+    assert tombstone.state.value == "REVOKED"
+
+    with pytest.raises(GatewayError, match="conflicts"):
+        service.issue_launch(
+            connection_id="conn-1",
+            lease_id=lease_id,
+            launch_reference=reference,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+    tombstone.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    issued = service.issue_launch(
+        connection_id="conn-1",
+        lease_id=lease_id,
+        launch_reference=reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+    )
+    assert issued.state.value == "ISSUED"
+
+
+def test_expired_issued_reference_cannot_be_reused() -> None:
+    service, store, _ = make_service()
+    lease_id, reference = issue(service)
+    existing = store.get_launch(reference)
+    assert existing is not None
+    existing.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+
+    with pytest.raises(GatewayError) as error:
+        service.issue_launch(
+            connection_id="conn-1",
+            lease_id=lease_id,
+            launch_reference=reference,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+    assert error.value.code == "GUACAMOLE_LAUNCH_EXPIRED"
+    assert existing.state.value == "EXPIRED"
+
+
+def test_redeem_commit_and_ticket_handoff_are_one_time_and_replayable() -> None:
+    adapter = FakeGuacamoleAdapter("/guacamole/")
+    service, store, control = make_service(adapter=adapter)
+    lease_id, reference = issue(service)
+    attempt = uuid4()
+    redirect = service.redeem(
+        launch_reference=reference, attempt_id=attempt, origin="https://ops.test"
+    )
+    assert redirect.location.startswith("/v1/browser/sessions/")
+    assert len(control.authorizations) == 1
+    assert len(control.commits) == 1
+    location = service.consume_ticket(
+        raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session
+    )
+    assert location == "/guacamole/"
+    replay = service.consume_ticket(
+        raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session
+    )
+    assert replay == location
+    assert len(adapter.calls) == 1
+    # Retry of the same attempt derives the same opaque ticket and browser cookie;
+    # the persisted store contains only digests.
+    retry = service.redeem(
+        launch_reference=reference, attempt_id=attempt, origin="https://ops.test"
+    )
+    assert retry.ticket == redirect.ticket
+    assert retry.browser_session == redirect.browser_session
+    assert len(control.authorizations) == 1
+    assert store.find_ticket_by_attempt(attempt, Operation.INITIAL_REDEEM.value) is not None
+
+
+def test_same_attempt_uniqueness_race_recovers_the_winner_ticket() -> None:
+    store = CollisionStore()
+    service, _, control = make_custom_service(store)
+    _, reference = issue(service)
+
+    redirect = service.redeem(
+        launch_reference=reference, attempt_id=uuid4(), origin="https://ops.test"
+    )
+
+    assert redirect.location.startswith("/v1/browser/sessions/")
+    assert len(control.authorizations) == 1
+    assert len(control.commits) == 1
+
+
+def test_commit_local_persistence_failure_is_recoverable() -> None:
+    store = FlakyCommitStore()
+    service, _, control = make_custom_service(store)
+    _, reference = issue(service)
+    attempt = uuid4()
+
+    with pytest.raises(RuntimeError, match="local persistence"):
+        service.redeem(launch_reference=reference, attempt_id=attempt, origin="https://ops.test")
+
+    retry = service.redeem(
+        launch_reference=reference, attempt_id=attempt, origin="https://ops.test"
+    )
+    assert retry.location.startswith("/v1/browser/sessions/")
+    assert len(control.authorizations) == 1
+    assert len(control.commits) == 2
+
+
+def test_handoff_must_be_the_fixed_guacamole_path() -> None:
+    service, _, _ = make_custom_service(MemoryStore(), adapter=InvalidHandoffAdapter())
+    _, reference = issue(service)
+    redirect = service.redeem(
+        launch_reference=reference, attempt_id=uuid4(), origin="https://ops.test"
+    )
+
+    with pytest.raises(GatewayError) as error:
+        service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+    assert error.value.code == "GUACAMOLE_UNAVAILABLE"
+
+
+def test_commit_response_must_match_the_pending_claim() -> None:
+    control = MismatchedCommitControl()
+    service, store, _ = make_custom_service(MemoryStore(), control=control)
+    _, reference = issue(service)
+
+    with pytest.raises(GatewayError) as error:
+        service.redeem(launch_reference=reference, attempt_id=uuid4(), origin="https://ops.test")
+
+    assert error.value.code == "GUACAMOLE_SESSION_CONFLICT"
+    ticket = next(iter(store.tickets.values()))
+    assert ticket.state.value == "PENDING"
+
+
+@pytest.mark.parametrize(
+    "control",
+    [
+        InvalidAuthorizeControl(lease_status="RELEASED"),
+        InvalidAuthorizeControl(expired=True),
+    ],
+    ids=["lease-status", "expired"],
+)
+def test_authorize_response_must_bind_lease_and_expiry(control: InvalidAuthorizeControl) -> None:
+    service, _, _ = make_custom_service(MemoryStore(), control=control)
+    _, reference = issue(service)
+
+    with pytest.raises(GatewayError) as error:
+        service.redeem(launch_reference=reference, attempt_id=uuid4(), origin="https://ops.test")
+    assert error.value.code == "GUACAMOLE_SESSION_CONFLICT"
+
+
+def test_redeem_origin_and_missing_cookie_fail_closed() -> None:
+    service, _, _ = make_service()
+    _, reference = issue(service)
+    with pytest.raises(GatewayError) as origin_error:
+        service.redeem(launch_reference=reference, attempt_id=uuid4(), origin="https://evil.test")
+    assert origin_error.value.code == "BROWSER_ORIGIN_FORBIDDEN"
+    with pytest.raises(GatewayError) as cookie_error:
+        service.reconnect(browser_cookie=None, attempt_id=uuid4(), origin="https://ops.test")
+    assert cookie_error.value.code == "GUACAMOLE_SESSION_CONFLICT"
+
+
+def test_event_outbox_is_idempotent_and_disconnect_waits_for_connect() -> None:
+    service, store, control = make_service()
+    lease_id, reference = issue(service)
+    session_id = "tunnel-1"
+    connect = ConnectEvent(
+        lease_id=lease_id,
+        connection_id="conn-1",
+        launch_reference=reference,
+        guacamole_session_id=session_id,
+    )
+    first = service.receive_connect(connect)
+    second = service.receive_connect(connect)
+    assert first.event_id == second.event_id
+    disconnect = service.receive_disconnect(
+        DisconnectEvent(
+            lease_id=lease_id, guacamole_session_id=session_id, disconnect_reason="client"
+        )
+    )
+    assert disconnect.predecessor_key == first.event_key
+    worker = EventWorker(service.settings, store, control)
+    worker.run_once()
+    worker.run_once()
+    assert [item["event_type"] for item in control.events] == ["connect", "disconnect"]
+    assert {event.status for event in store.all_events()} == {EventState.DELIVERED}
+
+
+def test_disconnect_arriving_before_connect_waits_for_the_connect_event() -> None:
+    service, store, control = make_service()
+    lease_id, reference = issue(service)
+    disconnect = service.receive_disconnect(
+        DisconnectEvent(lease_id=lease_id, guacamole_session_id="tunnel-first")
+    )
+    worker = EventWorker(service.settings, store, control)
+    assert worker.run_once() is None
+    service.receive_connect(
+        ConnectEvent(
+            lease_id=lease_id,
+            connection_id="conn-1",
+            launch_reference=reference,
+            guacamole_session_id="tunnel-first",
+        )
+    )
+    worker.run_once()
+    worker.run_once()
+    assert [item["event_type"] for item in control.events] == ["connect", "disconnect"]
+    assert store.events[disconnect.event_key].status == EventState.DELIVERED
+
+
+def test_event_payload_conflict_preserves_existing_event_state() -> None:
+    service, store, _ = make_service()
+    lease_id, reference = issue(service)
+    event = ConnectEvent(
+        lease_id=lease_id,
+        connection_id="conn-1",
+        launch_reference=reference,
+        guacamole_session_id="tunnel-1",
+    )
+    first = service.receive_connect(event)
+    conflict = ConnectEvent(
+        lease_id=lease_id,
+        connection_id="conn-2",
+        launch_reference=reference,
+        guacamole_session_id="tunnel-1",
+    )
+    with pytest.raises(GatewayError) as error:
+        service.receive_connect(conflict)
+    assert error.value.code == "EVENT_PAYLOAD_CONFLICT"
+    assert store.events[first.event_key].status == EventState.DEAD_LETTER
+    assert store.events[first.event_key].last_error_class == "EVENT_PAYLOAD_CONFLICT"
+
+
+def test_event_payload_conflict_does_not_rewrite_delivered_terminal_state() -> None:
+    service, store, control = make_service()
+    lease_id, reference = issue(service)
+    event = service.receive_connect(
+        ConnectEvent(
+            lease_id=lease_id,
+            connection_id="conn-1",
+            launch_reference=reference,
+            guacamole_session_id="tunnel-terminal",
+        )
+    )
+    worker = EventWorker(service.settings, store, control)
+    worker.run_once()
+    with pytest.raises(GatewayError, match="conflicts"):
+        service.receive_connect(
+            ConnectEvent(
+                lease_id=lease_id,
+                connection_id="conn-2",
+                launch_reference=reference,
+                guacamole_session_id="tunnel-terminal",
+            )
+        )
+    assert store.events[event.event_key].status == EventState.DEAD_LETTER
+    assert store.events[event.event_key].last_error_class == "EVENT_PAYLOAD_CONFLICT"
+
+
+def test_control_client_rejects_redirect_response() -> None:
+    service, _, _ = make_service()
+
+    def redirecting_opener(*args: object, **kwargs: object) -> NoReturn:
+        del args, kwargs
+        raise HTTPError("https://api.test/api", 302, "redirect", Message(), None)
+
+    client = ControlClient(service.settings, opener=redirecting_opener)
+    with pytest.raises(GatewayError) as error:
+        client.authorize(
+            lease_id=uuid4(),
+            launch_reference="remote-launch:test",
+            redeem_attempt_id=uuid4(),
+            operation=Operation.INITIAL_REDEEM,
+        )
+    assert error.value.code == "CONTROL_API_REDIRECT"
+
+
+def test_sql_outbox_restart_sends_the_persisted_canonical_bytes(tmp_path: Path) -> None:
+    database_url = f"sqlite+pysqlite:///{(tmp_path / 'gateway.db').as_posix()}"
+    settings = make_service()[0].settings
+    first_store = SqlAlchemyStore(database_url)
+    first_store.initialize_schema()
+    first_service = GatewayService(
+        settings,
+        store=first_store,
+        control=FakeControl(),
+        adapter=FakeGuacamoleAdapter(),
+    )
+    event = first_service.receive_connect(
+        ConnectEvent(
+            lease_id=uuid4(),
+            connection_id="conn-restart",
+            launch_reference="remote-launch:restart",
+            guacamole_session_id="tunnel-restart",
+        )
+    )
+
+    restarted_store = SqlAlchemyStore(database_url)
+    recovered = restarted_store.claim_event(
+        owner="restarted-worker",
+        now=datetime.now(timezone.utc),
+        lease_seconds=30,
+    )
+    assert recovered is not None
+    assert recovered.event_id == event.event_id
+    assert recovered.body_sha256 == hashlib.sha256(canonical_json_bytes(recovered.body)).hexdigest()
+
+    captured: dict[str, bytes] = {}
+
+    class Response:
+        def __enter__(self) -> Response:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            del args
+
+        def read(self, _limit: int) -> bytes:
+            return b"{}"
+
+    def opener(request: Request, *, timeout: float) -> Response:
+        del timeout
+        body = request.data
+        assert body is not None
+        captured["body"] = cast(bytes, body)
+        return Response()
+
+    ControlClient(settings, opener=cast(Callable[..., HTTPResponse], opener)).send_event(
+        event_type=recovered.event_type,
+        payload=recovered.body,
+    )
+    assert captured["body"] == canonical_json_bytes(recovered.body)
+
+
+def test_sql_launch_tombstone_and_expiry_rules_match_memory_store(tmp_path: Path) -> None:
+    database_url = f"sqlite+pysqlite:///{(tmp_path / 'gateway-launches.db').as_posix()}"
+    settings = make_service()[0].settings
+    store = SqlAlchemyStore(database_url)
+    store.initialize_schema()
+    service = GatewayService(
+        settings,
+        store=store,
+        control=FakeControl(),
+        adapter=FakeGuacamoleAdapter(),
+    )
+    lease_id = uuid4()
+    reference = f"remote-launch:{uuid4()}"
+
+    service.revoke_launch(launch_reference=reference, lease_id=lease_id)
+    with pytest.raises(GatewayError, match="conflicts"):
+        service.issue_launch(
+            connection_id="conn-1",
+            lease_id=lease_id,
+            launch_reference=reference,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+    with store.sessions() as session:
+        row = session.get(LaunchRow, reference)
+        assert row is not None
+        row.expires_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=1)
+        session.commit()
+    issued = service.issue_launch(
+        connection_id="conn-1",
+        lease_id=lease_id,
+        launch_reference=reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+    )
+    assert issued.state.value == "ISSUED"
+
+    issued_reference = f"remote-launch:{uuid4()}"
+    service.issue_launch(
+        connection_id="conn-2",
+        lease_id=lease_id,
+        launch_reference=issued_reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+    )
+    with store.sessions() as session:
+        row = session.get(LaunchRow, issued_reference)
+        assert row is not None
+        row.expires_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=1)
+        session.commit()
+    with pytest.raises(GatewayError, match="expired"):
+        service.issue_launch(
+            connection_id="conn-2",
+            lease_id=lease_id,
+            launch_reference=issued_reference,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+    assert store.get_launch(issued_reference).state.value == "EXPIRED"  # type: ignore[union-attr]
+
+
+def test_worker_retries_transient_failure_without_new_event_id() -> None:
+    service, store, control = make_service()
+    lease_id, reference = issue(service)
+    event = service.receive_connect(
+        ConnectEvent(
+            lease_id=lease_id,
+            connection_id="conn-1",
+            launch_reference=reference,
+            guacamole_session_id="tunnel-1",
+        )
+    )
+    control.fail_events = 1
+    worker = EventWorker(service.settings, store, control)
+    now = datetime.now(timezone.utc)
+    worker.run_once(now=now)
+    assert store.events[event.event_key].status == EventState.RETRYABLE
+    worker.run_once(now=now + timedelta(seconds=2))
+    assert store.events[event.event_key].status == EventState.DELIVERED
+    assert store.events[event.event_key].event_id == event.event_id
+
+
+def test_worker_retries_request_timeout_without_new_event_id() -> None:
+    service, store, control = make_service()
+    lease_id, reference = issue(service)
+    event = service.receive_connect(
+        ConnectEvent(
+            lease_id=lease_id,
+            connection_id="conn-1",
+            launch_reference=reference,
+            guacamole_session_id="tunnel-timeout",
+        )
+    )
+    control.fail_events = 1
+    control.fail_event_status = 408
+    worker = EventWorker(service.settings, store, control)
+    now = datetime.now(timezone.utc)
+    worker.run_once(now=now)
+    assert store.events[event.event_key].status == EventState.RETRYABLE
+
+
+def test_expired_worker_cannot_overwrite_new_event_owner() -> None:
+    service, store, _ = make_service()
+    lease_id, reference = issue(service)
+    event = service.receive_connect(
+        ConnectEvent(
+            lease_id=lease_id,
+            connection_id="conn-1",
+            launch_reference=reference,
+            guacamole_session_id="tunnel-1",
+        )
+    )
+    now = datetime.now(timezone.utc)
+    first = store.claim_event(owner="worker-1", now=now, lease_seconds=5)
+    assert first is not None
+    second = store.claim_event(owner="worker-2", now=now + timedelta(seconds=6), lease_seconds=5)
+    assert second is not None
+    store.mark_delivered(second.event_id, now=now + timedelta(seconds=6), owner="worker-2")
+    store.mark_dead_letter(second.event_id, error_class="stale", owner="worker-1")
+    assert store.events[event.event_key].status == EventState.DELIVERED

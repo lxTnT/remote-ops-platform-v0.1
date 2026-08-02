@@ -40,6 +40,7 @@
 | D-032 | ACCEPTED | P2-002 的 Proxmox CA 采用运行时只读注入，API 容器内强制校验证书 | PVE CA 不进入 Git、镜像或交付包；公司 Ubuntu 受控 CA 文件通过 `PROXMOX_CA_CERT_HOST_PATH` 只读挂载到固定容器路径，应用使用 `CERT_REQUIRED` 和主机名校验；CA 缺失/无效时 fail-closed。必须分别通过容器 CA 加载、容器内 HTTPS GET、只读 Token 刷新和快照写入门禁后，才能关闭 P2-002 |
 | D-033 | ACCEPTED | 所有新设计和功能先完成项目经理范围评估与冻结，再生成唯一最终交付包 | 开始实现前必须明确范围、非范围、依赖、验收、现场门禁、回滚和交付边界；设计或功能仍在变化时只允许使用临时构建物，不得写入正式 `artifacts/` 或传输到公司；代码、测试、任务书、项目台账和本地知识库镜像全部冻结后，每个阶段只生成一个绑定同一冻结提交的最终 ZIP。 |
 | D-034 | ACCEPTED | P2-003采用独立受控 Gateway、一次性浏览器入口和Guacamole 1.6.0认证/Listener扩展 | 应用侧Provider不等于可用Gateway。Gateway不得访问Guacamole MySQL/guacd后端网络或暴露管理API；connect/disconnect事件必须受控认证并可靠转发；API、Gateway、sync-worker、MySQL和Guacamole按最小权限隔离Secret。具体合同、扩展POC、Gateway实现、离线交付和公司闭环验收拆为P2-003A～E，全部完成后才生成唯一最终ZIP，详见ADR-0034。 |
+| D-035 | ACCEPTED | P2-003运行时使用三把方向密钥，浏览器handoff路径在真实Guacamole证据前保持空配置并fail-closed | `X-Remote-Ops-Gateway-Key` 同时保护 API→Gateway 的 launch/revoke；`X-Guacamole-Control-Key` 保护 Gateway→API 授权/提交；`X-Guacamole-Event-Key` 保护 Gateway→API 生命周期事件；三者必须互不相同且不进入浏览器。P2-003B尚未证明最终Web路径、fragment和票据放置方式，Gateway默认不允许任何handoff path，P2-003D/E取得证据后再写入公司配置；不把猜测路径写进正式交付。 |
 
 ## 待决策事项
 

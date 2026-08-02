@@ -1,0 +1,179 @@
+"""Durable Gateway revoke-outbox delivery worker.
+
+Lease transitions enqueue rows before commit; this module is the only place
+that performs the post-commit network call to the fixed Gateway revoke
+endpoint.  It is intentionally injectable for deterministic tests.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from datetime import datetime, timedelta
+from uuid import uuid4
+
+from sqlalchemy import select, update
+from sqlalchemy.orm import Session
+
+from app.core.config import Settings, get_settings
+from app.db.models import GuacamoleRevokeOutbox, utcnow
+from app.db.session import SessionLocal
+from app.guacamole.provider import (
+    GuacamoleFailureReason,
+    GuacamoleProvider,
+    GuacamoleProviderError,
+    HttpGuacamoleGatewayProvider,
+)
+
+READY = "READY"
+IN_FLIGHT = "IN_FLIGHT"
+SUCCEEDED = "SUCCEEDED"
+RETRYABLE = "RETRYABLE"
+DEAD_LETTER = "DEAD_LETTER"
+
+logger = logging.getLogger(__name__)
+
+
+def run_revoke_once(
+    session: Session,
+    provider: GuacamoleProvider,
+    *,
+    settings: Settings,
+    now: datetime | None = None,
+    owner: str | None = None,
+) -> GuacamoleRevokeOutbox | None:
+    """Claim, deliver and persist one revoke command.
+
+    The network call occurs after the claim transaction commits.  An expired
+    in-flight claim is returned to the retryable queue, so a crashed worker
+    cannot permanently strand a revoke.
+    """
+
+    current = now or utcnow()
+    worker_owner = owner or str(uuid4())
+    with session.begin():
+        session.execute(
+            update(GuacamoleRevokeOutbox)
+            .where(
+                GuacamoleRevokeOutbox.status == IN_FLIGHT,
+                GuacamoleRevokeOutbox.lease_expires_at <= current,
+            )
+            .values(status=RETRYABLE, lease_owner=None, lease_expires_at=None)
+        )
+        row = session.scalar(
+            select(GuacamoleRevokeOutbox)
+            .where(
+                GuacamoleRevokeOutbox.status.in_((READY, RETRYABLE)),
+                GuacamoleRevokeOutbox.next_attempt_at <= current,
+            )
+            .order_by(GuacamoleRevokeOutbox.created_at)
+            .with_for_update(skip_locked=True)
+        )
+        if row is None:
+            return None
+        row.status = IN_FLIGHT
+        row.lease_owner = worker_owner
+        row.lease_expires_at = current + timedelta(seconds=settings.guacamole_revoke_lease_seconds)
+        row.attempts += 1
+        command_id = row.id
+
+    try:
+        provider.revoke(
+            lease_id=row.lease_id,
+            launch_reference=row.launch_reference,
+            reason=row.reason,
+        )
+    except GuacamoleProviderError as exc:
+        with session.begin():
+            persisted = session.scalar(
+                select(GuacamoleRevokeOutbox).where(
+                    GuacamoleRevokeOutbox.id == command_id,
+                    GuacamoleRevokeOutbox.status == IN_FLIGHT,
+                    GuacamoleRevokeOutbox.lease_owner == worker_owner,
+                    GuacamoleRevokeOutbox.lease_expires_at > utcnow(),
+                )
+            )
+            if persisted is not None:
+                persisted.last_error_code = exc.reason.value
+                persisted.lease_owner = None
+                persisted.lease_expires_at = None
+                if (
+                    exc.reason
+                    in {
+                        GuacamoleFailureReason.CONFLICT,
+                        GuacamoleFailureReason.MALFORMED_RESPONSE,
+                        GuacamoleFailureReason.NOT_CONFIGURED,
+                    }
+                    or persisted.attempts >= settings.guacamole_revoke_max_attempts
+                ):
+                    persisted.status = DEAD_LETTER
+                else:
+                    persisted.status = RETRYABLE
+                    persisted.next_attempt_at = current + timedelta(
+                        seconds=settings.guacamole_revoke_retry_seconds
+                    )
+        return row
+    except Exception:
+        with session.begin():
+            persisted = session.scalar(
+                select(GuacamoleRevokeOutbox).where(
+                    GuacamoleRevokeOutbox.id == command_id,
+                    GuacamoleRevokeOutbox.status == IN_FLIGHT,
+                    GuacamoleRevokeOutbox.lease_owner == worker_owner,
+                    GuacamoleRevokeOutbox.lease_expires_at > utcnow(),
+                )
+            )
+            if persisted is not None:
+                persisted.last_error_code = "unexpected"
+                persisted.lease_owner = None
+                persisted.lease_expires_at = None
+                if persisted.attempts >= settings.guacamole_revoke_max_attempts:
+                    persisted.status = DEAD_LETTER
+                else:
+                    persisted.status = RETRYABLE
+                    persisted.next_attempt_at = current + timedelta(
+                        seconds=settings.guacamole_revoke_retry_seconds
+                    )
+        return row
+    else:
+        with session.begin():
+            persisted = session.scalar(
+                select(GuacamoleRevokeOutbox).where(
+                    GuacamoleRevokeOutbox.id == command_id,
+                    GuacamoleRevokeOutbox.status == IN_FLIGHT,
+                    GuacamoleRevokeOutbox.lease_owner == worker_owner,
+                    GuacamoleRevokeOutbox.lease_expires_at > utcnow(),
+                )
+            )
+            if persisted is not None:
+                persisted.status = SUCCEEDED
+                persisted.delivered_at = current
+                persisted.lease_owner = None
+                persisted.lease_expires_at = None
+        return row
+
+
+def run_scheduled_revoke_worker() -> None:
+    """Run the production worker until terminated by the process supervisor."""
+
+    while True:
+        try:
+            settings = get_settings()
+            provider = HttpGuacamoleGatewayProvider(settings)
+            with SessionLocal() as session:
+                run_revoke_once(session, provider, settings=settings)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:
+            # A transient DB/config/provider construction failure must not
+            # terminate the supervisor process.  Keep details out of logs.
+            logger.error("Guacamole revoke worker iteration failed type=%s", type(exc).__name__)
+        time.sleep(1)
+
+
+def main() -> None:
+    run_scheduled_revoke_worker()
+
+
+if __name__ == "__main__":
+    main()

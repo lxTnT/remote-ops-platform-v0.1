@@ -236,7 +236,7 @@ def trigger_feishu_sync(
     run = session.get(SyncRun, UUID(result.run_id))
     if run is None:
         raise AppError("SYNC_RUN_NOT_FOUND", "Sync run not found", 500)
-    return SyncTriggerResponse(run=run)
+    return SyncTriggerResponse(run=SyncRunResponse.model_validate(run))
 
 
 @router.get("/sync/runs", response_model=list[SyncRunResponse], summary="List sync runs")

@@ -20,11 +20,15 @@ class AppError(Exception):
         self.status_code = status_code
 
 
-def _error_response(status_code: int, code: str, message: str, details: Any = None) -> JSONResponse:
-    return JSONResponse(
+def error_response(status_code: int, code: str, message: str, details: Any = None) -> JSONResponse:
+    response = JSONResponse(
         status_code=status_code,
         content={"error": {"code": code, "message": message, "details": details}},
     )
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
 
 def _safe_validation_details(
@@ -41,13 +45,13 @@ def _safe_validation_details(
 def register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppError)
     async def handle_app_error(_request: Request, exc: AppError) -> JSONResponse:
-        return _error_response(exc.status_code, exc.code, exc.message)
+        return error_response(exc.status_code, exc.code, exc.message)
 
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(
         _request: Request, exc: RequestValidationError
     ) -> JSONResponse:
-        return _error_response(
+        return error_response(
             422,
             "VALIDATION_ERROR",
             "Request validation failed",
@@ -57,9 +61,16 @@ def register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(StarletteHTTPException)
     async def handle_http_error(_request: Request, exc: StarletteHTTPException) -> JSONResponse:
         code = "NOT_FOUND" if exc.status_code == 404 else "HTTP_ERROR"
-        return _error_response(exc.status_code, code, str(exc.detail))
+        return error_response(exc.status_code, code, str(exc.detail))
 
     @app.exception_handler(Exception)
     async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
-        logger.exception("Unhandled error while processing %s", request.url.path, exc_info=exc)
-        return _error_response(500, "INTERNAL_ERROR", "An unexpected error occurred")
+        del request
+        # Keep provider/SQL/URL details out of production logs.  Debug mode
+        # may opt into a traceback locally, but the default record is only a
+        # stable exception class for correlation without secret leakage.
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.exception("Unhandled API exception type=%s", type(exc).__name__)
+        else:
+            logger.error("Unhandled API exception type=%s", type(exc).__name__)
+        return error_response(500, "INTERNAL_ERROR", "An unexpected error occurred")
