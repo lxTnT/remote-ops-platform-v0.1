@@ -63,8 +63,8 @@
 
 1. 完成 INT-004 本地账号认证与用户管理，并在公司 Ubuntu 以脱敏管理员账号完成登录/管理员API验证。
 2. 基于最新主线提交重新生成 P2-002 交付包；在公司 Ubuntu/受控环境执行容器 CA 加载、容器内 HTTPS、Proxmox 只读 Token、单 VM 刷新和 fail-closed 现场验证。
-2. 在公司 Ubuntu/受控环境执行 P2-003 Guacamole 连接映射与会话适配器的真实网关联调，覆盖连接、断开、重复连接、租约释放和失败重试；本地实现已合入主线 `3ba3ab6`，不得绕过医院堡垒机或实现资产级代理。
-3. 正式上架后按最终报告第9节执行换IP强制复验，并在医院联调前关闭D-024所列FOLLOW_UP门禁。
+3. 完成 P2-003D Compose、Secret、离线交付设计和最终范围冻结；随后在公司 Ubuntu/受控环境执行 P2-003E Guacamole 真实闭环，覆盖连接、断开、重复连接、租约释放和失败重试。
+4. 正式上架后按最终报告第9节执行换IP强制复验，并在医院联调前关闭D-024所列FOLLOW_UP门禁。
 
 本轮验证安排已固化到 `docs/development/P2-CONTROLLED-VALIDATION-PLAN.md`，执行顺序为：交付包/数据库 → Proxmox只读状态 → Guacamole会话闭环。当前默认 Guacamole provider 未接入受控 gateway 时必须保持 fail-closed，不能把无配置或 Fake 结果写成真实连接通过。
 

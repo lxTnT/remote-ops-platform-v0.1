@@ -61,7 +61,7 @@ Phase 0已按D-024退出：
 | P2-003A | P1 | Gateway浏览器入口与启动合同 | 架构评审 | IN_PROGRESS | 设计合同已冻结并合入主线 `63d56ad`；实现、扩展兼容和现场门禁仍待P2-003C～E；不得生成正式包 |
 | P2-003B | P1 | Guacamole 1.6.0认证与Listener扩展POC | Guacamole扩展开发 | IN_PROGRESS | POC已合入 `5cbf009`，Docker Maven 7/7通过；已证明tunnel UUID/认证凭据，connection ID、launch reference和断开原因需由P2-003C适配，真实现场仍待P2-003E |
 | P2-003C | P1 | Gateway服务与事件可靠性 | 后端开发 | FOLLOW_UP | 本地实现已提交 `4b6bf00`；Gateway 21 passed、backend 135 passed/10 skipped，Ruff、format、mypy和SQLite迁移往返通过；MySQL 8.4、真实Gateway/Guacamole和公司Ubuntu证据仍待D/E |
-| P2-003D | P1 | Compose网络、Secret隔离与离线交付 | 交付/基础设施开发 | TODO | 最小权限网络、单一ZIP、镜像Manifest/SHA和回滚说明 |
+| P2-003D | P1 | Compose网络、Secret隔离与离线交付 | 交付/基础设施开发 | IN_PROGRESS | 已在 C 本地门禁后启动；需接入 Gateway/API/Guacamole/Worker、三类 Secret/CA 只读挂载、迁移启动、linux/amd64离线物料和单一最终ZIP；范围冻结前不生成正式包 |
 | P2-003E | P1 | 公司Ubuntu真实Guacamole闭环验收 | 公司执行会话/项目经理 | TODO | 真实连接、断开、重复事件、租约释放和失败重试；取得证据后才能关闭P2-003 |
 | P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | TODO | 依赖P2-001状态和P2-002/P2-003状态来源 |
 
