@@ -41,8 +41,9 @@ function Copy-TrackedFile {
 }
 
 function Copy-DocsByPattern {
-    param([string]$Pattern)
-    $matches = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'docs') -Recurse -File |
+    param([string]$RelativeRoot, [string]$Pattern)
+    $root = Join-Path $repoRoot $RelativeRoot
+    $matches = @(Get-ChildItem -LiteralPath $root -Recurse -File |
         Where-Object { $_.Name -like $Pattern })
     if ($matches.Count -ne 1) { throw "Expected one documentation file matching $Pattern; found $($matches.Count)" }
     $relative = $matches[0].FullName.Substring($repoRoot.Length + 1)
@@ -115,14 +116,14 @@ try {
     Copy-TrackedTree 'backend'
     Copy-TrackedTree 'gateway'
     Copy-TrackedTree 'deploy/p2-003'
-    Copy-DocsByPattern 'ADR-0034-*.md'
-    Copy-DocsByPattern 'ADR-0035-*.md'
-    Copy-DocsByPattern 'ADR-0036-*.md'
-    Copy-DocsByPattern 'P2-003A-*.md'
-    Copy-DocsByPattern 'P2-003B-*.md'
-    Copy-DocsByPattern 'P2-003C-*.md'
-    Copy-DocsByPattern 'P2-003D-*.md'
-    Copy-DocsByPattern 'P2-003E-*.md'
+    Copy-DocsByPattern 'docs/adr' 'ADR-0034-*.md'
+    Copy-DocsByPattern 'docs/adr' 'ADR-0035-*.md'
+    Copy-DocsByPattern 'docs/adr' 'ADR-0036-*.md'
+    Copy-DocsByPattern 'docs/tasks' 'P2-003A-*.md'
+    Copy-DocsByPattern 'docs/tasks' 'P2-003B-*.md'
+    Copy-DocsByPattern 'docs/tasks' 'P2-003C-*.md'
+    Copy-DocsByPattern 'docs/tasks' 'P2-003D-*.md'
+    Copy-DocsByPattern 'docs/tasks' 'P2-003E-*.md'
     Copy-TrackedFile 'docs/delivery/P2-003-DELIVERY-TO-COMPANY.md'
 
     $imageStage = Join-Path $stageRoot 'deploy/p2-003/offline-images'
