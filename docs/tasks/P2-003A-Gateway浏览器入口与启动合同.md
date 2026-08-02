@@ -339,6 +339,22 @@ Token；其 TTL 使用 4.1 的配置值且不超过剩余 launch TTL。Guacamole
 
 ### 4.4 redeem 重放、断线宽限重连和回收
 
+断线重连使用固定的浏览器入口，不把 launch/reference 放入 URL：
+
+```http
+POST /v1/browser/sessions/reconnect HTTP/1.1
+Cookie: remote_ops_browser_session=<opaque>
+Content-Type: application/json
+
+{"reconnect_attempt_id":"<UUIDv4>"}
+```
+
+Gateway 由 Cookie 查找逻辑 browser session，生成新的 `operation=RECONNECT` claim，
+并按 authorize→本地 ticket→commit 顺序返回新的
+`Location: /v1/browser/sessions/<reconnect-ticket>`。相同 Cookie + 相同
+`reconnect_attempt_id` 重试返回同一 redirect；不同 attempt、缺 Cookie 或 Cookie
+已过期均不创建新 launch。
+
 | 场景 | 处理 | 稳定结果 |
 |---|---|---|
 | 首次 reference + 新 attempt | authorize→commit→创建一个逻辑 browser session | 303；仅一个初始 ticket |
