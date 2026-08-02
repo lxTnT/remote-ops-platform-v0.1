@@ -167,6 +167,6 @@ docker run --rm --mount "type=bind,source=$((Get-Location).Path)\gateway\guacamo
 1. **connection ID 不能从事件直接得到。** 原因是 `TunnelRequestService` 的 `GUAC_ID` 没有进入事件对象；当前只能由认证 claim 或 provider 自己的 server-side mapping 携带。下一步是 C 先冻结 claim/mapping 数据结构，再写 contract adapter 测试。
 2. **disconnect reason 未被证明。** 原因是 `TunnelCloseEvent` 的公开构造器和字段没有 reason。下一步是 A/C 记录明确 fallback；如必须区分网络、用户关闭、管理员释放，需要另一个有证据的 hook，不得猜私有 API。
 3. **重试/持久化未被扩展证明。** 原因是 Listener API 只有同步 `handleEvent(Object)`，且异常会停止事件链；POC 故意把 sink 设为外部边界。下一步是 C 用持久 outbox + 独立 event key 实现重试、重启恢复和去重。
-4. **真实链路尚未执行。** ADR-0035/0036 已接受；仍必须冻结 A～D、重建绑定冻结 SHA 的镜像和 JAR，并只生成一个最终离线 ZIP；随后由 P2-003E 在公司 Ubuntu 的 Guacamole/guacd 1.6.0 上验证浏览器、RDP connect/disconnect、重复事件、租约释放和回滚。
+4. **真实链路尚未执行。** ADR-0035/0036 已接受，A～D已冻结并生成唯一离线交付候选；随后由 P2-003E 在公司 Ubuntu 的 Guacamole/guacd 1.6.0 上验证浏览器、RDP connect/disconnect、重复事件、租约释放和回滚。
 
 回滚边界：本 POC 只产生源码、测试和文档；删除/停用 POC 文件不会改变 P2-001/P2-002 数据。现场扩展回滚必须先停用受控 provider/Gateway 配置，再移除扩展，保留业务租约、会话和审计历史。

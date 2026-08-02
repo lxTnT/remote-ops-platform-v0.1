@@ -41,7 +41,9 @@
 - 已更新离线镜像构建脚本，覆盖两个自研 `linux/amd64` 镜像和四个官方镜像；
   自研镜像通过 `org.opencontainers.image.revision` 绑定完整源码 SHA，Manifest
   和 `SOURCE-COMMIT.txt` 必须一致。
-- 已加入单一最终 ZIP 构建脚本，但当前范围仍未冻结，不能生成或传输正式 ZIP。
+- A～D范围已冻结候选；单一最终 ZIP 构建脚本已实际生成并通过外层SHA、内层Manifest、
+  双份一致的`SOURCE-COMMIT.txt`、扩展JAR SHA、LF、无嵌套ZIP和部署文本检查。该包只
+  证明本机交付门禁通过，仍需公司P2-003E现场证据后才能关闭P2-003。
 - 本地已通过 Compose 静态安全门禁、Gateway 27 项测试、Backend 135 项测试/10
   skipped、Gateway Ruff/mypy、Java 扩展 Docker Maven 测试/打包；公司 Ubuntu 网络、
   实际 Secret/CA/catalog、镜像导入和浏览器闭环仍为 `PENDING`。

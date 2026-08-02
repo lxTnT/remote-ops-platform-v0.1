@@ -1,8 +1,9 @@
-# P2-003 controlled runtime (pre-freeze implementation)
+# P2-003 controlled runtime (frozen delivery candidate)
 
-This directory is the **pre-freeze** implementation of the P2-003 runtime. It is
-not an approved company delivery package yet. Do not copy it to the company
-Ubuntu host until the final single ZIP is generated from a frozen commit.
+This directory is the source tree included in the single P2-003 delivery
+candidate. The ZIP is bound to one frozen Git commit and passes local package
+checks; it is not evidence of company acceptance. Transfer and execute it only
+through `docs/delivery/P2-003-DELIVERY-TO-COMPANY.md`.
 
 ## Runtime boundaries
 
@@ -54,7 +55,7 @@ containers and networks but retains named volumes.
 ## Current limitation
 
 The production extension source and Gateway extension endpoints are included in
-the pre-freeze branch, but the approved JAR, real company CA/catalog and browser
-closure evidence are controlled inputs. Therefore local tests can prove the
-contract and build, but P2-003 remains `FOLLOW_UP` until P2-003E produces
-脱敏的公司 Ubuntu/Guacamole evidence.
+the frozen candidate. The JAR in the ZIP is checksum-bound; real company
+CA/catalog and browser closure evidence remain controlled inputs. Therefore
+local tests can prove the contract and build, but P2-003 remains `FOLLOW_UP`
+until P2-003E produces 脱敏的公司 Ubuntu/Guacamole evidence.

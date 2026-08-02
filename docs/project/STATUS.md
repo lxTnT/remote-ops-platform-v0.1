@@ -63,7 +63,7 @@
 
 1. 完成 INT-004 本地账号认证与用户管理，并在公司 Ubuntu 以脱敏管理员账号完成登录/管理员API验证。
 2. 基于最新主线提交重新生成 P2-002 交付包；在公司 Ubuntu/受控环境执行容器 CA 加载、容器内 HTTPS、Proxmox 只读 Token、单 VM 刷新和 fail-closed 现场验证。
-3. D-036/D-037及ADR-0035/0036已完成规格接受；下一步冻结A～D范围、重建绑定完整源码SHA的镜像/JAR并生成单一最终ZIP，随后在公司 Ubuntu/受控环境执行 P2-003E Guacamole 真实闭环，覆盖连接、断开、重复连接、租约释放和失败重试。
+3. D-036/D-037及ADR-0035/0036已完成规格接受；A～D本机范围已冻结并生成唯一交付候选ZIP，下一步在公司 Ubuntu/受控环境执行 P2-003E Guacamole 真实闭环，覆盖连接、断开、重复连接、租约释放和失败重试。
 4. 正式上架后按最终报告第9节执行换IP强制复验，并在医院联调前关闭D-024所列FOLLOW_UP门禁。
 
 本轮验证安排已固化到 `docs/development/P2-CONTROLLED-VALIDATION-PLAN.md`，执行顺序为：交付包/数据库 → Proxmox只读状态 → Guacamole会话闭环。当前默认 Guacamole provider 未接入受控 gateway 时必须保持 fail-closed，不能把无配置或 Fake 结果写成真实连接通过。
@@ -91,10 +91,10 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - P2-001 已完成公司 Ubuntu MySQL 8.4 运行时门禁；Proxmox 和 Guacamole 真实适配器属于后续 P2-002/P2-003，不在本任务中静默混入。
 - P2-002 保留 FOLLOW_UP：仅最近 RUNNING 快照允许新分配；公司 Proxmox 只读 Token、TLS/网络和真实单 VM 刷新尚未验证。
 - P2-003 按D-034进入设计冻结和任务拆分：应用侧受控 gateway provider 已合入主线 `415e4b8`；P2-003A合同已在 `63d56ad` 修订并合入主线，明确授权/撤销握手、一次性票据消费、断线重连、事件 outbox 和验收映射。P2-003B POC已合入 `5cbf009`，Guacamole 1.6.0源码SHA和Docker Maven 7/7证据已记录，但原生事件不提供connection ID、launch reference或断开原因。P2-003C本地实现已提交 `4b6bf00`：独立Gateway、短期票据、幂等兑换、授权/提交、事件outbox、重试/死信、SQLStore恢复和fail-closed边界已实现；Gateway 21 passed、backend 135 passed/10 skipped，Ruff/format/mypy和SQLite迁移往返通过。C仅为本地实现完成，MySQL 8.4运行时、Gateway HTTP/Worker重启、Guacamole浏览器handoff路径及公司Ubuntu真实闭环仍待P2-003D/E，P2-003总体保持 FOLLOW_UP。
-- P2-003A～D已进入本机实现与交付审查：Gateway票据/扩展redeem-event合同、Guacamole 1.6.0生产扩展、Compose Secret/CA/JAR/catalog只读注入、三套数据库隔离、Ubuntu preflight/deploy/validate/rollback、linux/amd64离线镜像和单一ZIP构建脚本已形成。个人电脑已通过 Gateway 27 passed、backend 135 passed/10 skipped、Java Maven test/package、Compose config、P2-003D静态门禁和PowerShell/Bash语法；D-036/D-037及ADR-0035/0036已接受，但现有离线物料尚未绑定冻结提交，未生成正式ZIP。
+- P2-003A～D本机范围已冻结并生成唯一交付候选：Gateway票据/扩展redeem-event合同、Guacamole 1.6.0生产扩展、Compose Secret/CA/JAR/catalog只读注入、三套数据库隔离、Ubuntu preflight/deploy/validate/rollback、linux/amd64离线镜像和单一ZIP均已形成。个人电脑已通过 Gateway 27 passed、backend 135 passed/10 skipped、Java Maven test/package、Compose config、P2-003D静态门禁、PowerShell/Bash语法和ZIP复核；D-036/D-037及ADR-0035/0036已接受。公司Ubuntu/P2-003E仍待执行。
 
 ## 本周建议结果
 
 - 完成 P2-001 本地实现、审查、自动化验证及公司 MySQL 8.4 现场门禁。
-- 已完成P2-003D/生产扩展规格审查、最终ZIP校验器修正和D-036/D-037对应ADR接受；现在冻结A～D范围，重建绑定完整源码SHA的镜像/JAR并生成唯一最终ZIP；随后在公司受控环境完成P2-003E真实Guacamole联调，并推进P2-002现场门禁，再启动P2-004管理员看板与审计查询任务。
+- 已完成P2-003D/生产扩展规格审查、最终ZIP校验器修正、D-036/D-037对应ADR接受、A～D冻结和唯一交付候选生成；当前转入公司P2-003E真实Guacamole联调，并推进P2-002现场门禁，再启动P2-004管理员看板与审计查询任务。
 - 持续维护 D-024 FOLLOW-UP、P2-002/P2-003 外部适配器门禁和正式上架网络复验清单。
