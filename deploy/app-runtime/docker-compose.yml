@@ -32,9 +32,10 @@ services:
       - ../../.env
     environment:
       APP_DATABASE_URL: mysql+pymysql://${MYSQL_USER}:${MYSQL_PASSWORD}@mysql:3306/${MYSQL_DATABASE}?charset=utf8mb4
-      # The application always reads this fixed path inside the container.
-      # PROXMOX_CA_CERT_HOST_PATH below is the only host-side path input.
+      # The application always reads fixed paths inside the container. The
+      # host-side CA paths below are the only certificate inputs.
       APP_PROXMOX_CA_CERT_FILE: /run/secrets/proxmox-ca-bundle.crt
+      APP_GUACAMOLE_GATEWAY_CA_CERT_FILE: /run/secrets/guacamole-gateway-ca-bundle.crt
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
     depends_on:
       mysql:
@@ -46,6 +47,7 @@ services:
       # provider.  A controlled PVE CA bundle can replace the host path via
       # PROXMOX_CA_CERT_HOST_PATH; the file is never copied into the image.
       - ${PROXMOX_CA_CERT_HOST_PATH:-/etc/ssl/certs/ca-certificates.crt}:/run/secrets/proxmox-ca-bundle.crt:ro
+      - ${GUACAMOLE_GATEWAY_CA_CERT_HOST_PATH:-/etc/ssl/certs/ca-certificates.crt}:/run/secrets/guacamole-gateway-ca-bundle.crt:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
       interval: 10s

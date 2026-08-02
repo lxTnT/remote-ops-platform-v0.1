@@ -1,0 +1,236 @@
+from __future__ import annotations
+
+import json
+import ssl
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+from pydantic import SecretStr
+
+from app.core.config import Settings
+from app.guacamole.provider import (
+    GuacamoleFailureReason,
+    GuacamoleProviderError,
+    HttpGuacamoleGatewayProvider,
+)
+
+
+class _Response:
+    def __init__(self, body: bytes) -> None:
+        self.body = body
+
+    def __enter__(self) -> _Response:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+    def read(self, size: int = -1) -> bytes:
+        return self.body if size < 0 else self.body[:size]
+
+
+def _settings(tmp_path: Path, *, url: str = "https://gateway.invalid/v1/launches") -> Settings:
+    return Settings(
+        database_url=SecretStr("sqlite:///ignored"),
+        guacamole_gateway_url=url,
+        guacamole_gateway_key=SecretStr("synthetic-gateway-key"),
+        guacamole_gateway_timeout_seconds=7.0,
+    )
+
+
+def test_http_gateway_provider_sends_only_fixed_post_contract(tmp_path: Path) -> None:
+    calls: list[object] = []
+    lease_id = uuid.uuid4()
+    expires_at = datetime(2026, 8, 2, 1, 2, 3)
+
+    def opener(request, *, timeout, context):  # type: ignore[no-untyped-def]
+        calls.append((request, timeout, context))
+        return _Response(json.dumps({"launch_reference": "remote-launch:one"}).encode())
+
+    provider = HttpGuacamoleGatewayProvider(_settings(tmp_path), opener=opener)
+    result = provider.launch(
+        connection_id="synthetic-connection",
+        lease_id=lease_id,
+        launch_reference="remote-launch:one",
+        expires_at=expires_at,
+    )
+
+    request, timeout, context = calls[0]
+    assert result.launch_reference == "remote-launch:one"
+    assert request.full_url == "https://gateway.invalid/v1/launches"
+    assert request.get_method() == "POST"
+    assert request.get_header("X-remote-ops-gateway-key") == "synthetic-gateway-key"
+    assert request.get_header("Authorization") is None
+    assert timeout == 7.0
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname is True
+    assert json.loads(request.data) == {
+        "connection_id": "synthetic-connection",
+        "lease_id": str(lease_id),
+        "launch_reference": "remote-launch:one",
+        "expires_at": "2026-08-02T01:02:03Z",
+    }
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://gateway.invalid/v1/launches",
+        "https://gateway.invalid/other",
+        "https://gateway.invalid/v1/launches?token=secret",
+        "https://user:password@gateway.invalid/v1/launches",
+    ],
+)
+def test_http_gateway_provider_rejects_non_fixed_endpoint_before_network(
+    tmp_path: Path, url: str
+) -> None:
+    provider = HttpGuacamoleGatewayProvider(
+        _settings(tmp_path, url=url),
+        opener=lambda **_: (_ for _ in ()).throw(AssertionError("network must not be called")),
+    )
+    with pytest.raises(GuacamoleProviderError) as error:
+        provider.launch(
+            connection_id="synthetic-connection",
+            lease_id=uuid.uuid4(),
+            launch_reference="remote-launch:one",
+            expires_at=datetime.now(timezone.utc),
+        )
+    assert error.value.reason == GuacamoleFailureReason.NOT_CONFIGURED
+
+
+def test_http_gateway_provider_requires_key_and_keeps_unconfigured_fail_closed(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    settings.guacamole_gateway_key = None
+    provider = HttpGuacamoleGatewayProvider(
+        settings,
+        opener=lambda **_: (_ for _ in ()).throw(AssertionError("network must not be called")),
+    )
+    with pytest.raises(GuacamoleProviderError) as error:
+        provider.launch(
+            connection_id="synthetic-connection",
+            lease_id=uuid.uuid4(),
+            launch_reference="remote-launch:one",
+            expires_at=datetime.now(timezone.utc),
+        )
+    assert error.value.reason == GuacamoleFailureReason.NOT_CONFIGURED
+
+
+def test_http_gateway_provider_fails_closed_for_missing_custom_ca(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    settings.guacamole_gateway_ca_cert_file = str(tmp_path / "missing-ca.pem")
+    provider = HttpGuacamoleGatewayProvider(
+        settings,
+        opener=lambda **_: (_ for _ in ()).throw(AssertionError("network must not be called")),
+    )
+    with pytest.raises(GuacamoleProviderError) as error:
+        provider.launch(
+            connection_id="synthetic-connection",
+            lease_id=uuid.uuid4(),
+            launch_reference="remote-launch:one",
+            expires_at=datetime.now(timezone.utc),
+        )
+    assert error.value.reason == GuacamoleFailureReason.NOT_CONFIGURED
+
+
+def test_http_gateway_provider_uses_configured_custom_ca(tmp_path: Path, monkeypatch) -> None:
+    ca_file = tmp_path / "gateway-ca.pem"
+    ca_file.write_text("synthetic-ca-bundle", encoding="ascii")
+    settings = _settings(tmp_path)
+    settings.guacamole_gateway_ca_cert_file = str(ca_file)
+    configured_cafiles: list[str | None] = []
+
+    from app.guacamole import provider as provider_module
+
+    original_create_context = provider_module.ssl.create_default_context
+
+    def recording_create_context(*args, **kwargs):  # type: ignore[no-untyped-def]
+        configured_cafiles.append(kwargs.get("cafile"))
+        return original_create_context()
+
+    monkeypatch.setattr(provider_module.ssl, "create_default_context", recording_create_context)
+    provider = HttpGuacamoleGatewayProvider(
+        settings,
+        opener=lambda *args, **kwargs: _Response(b'{"launch_reference":"remote-launch:one"}'),
+    )
+    provider.launch(
+        connection_id="synthetic-connection",
+        lease_id=uuid.uuid4(),
+        launch_reference="remote-launch:one",
+        expires_at=datetime.now(timezone.utc),
+    )
+    assert configured_cafiles == [str(ca_file)]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"{}",
+        b'{"launch_reference":"other"}',
+        b'{"launch_reference":"remote-launch:one","token":"secret"}',
+        b"not-json",
+    ],
+)
+def test_http_gateway_provider_rejects_malformed_or_sensitive_response(
+    tmp_path: Path, body: bytes
+) -> None:
+    provider = HttpGuacamoleGatewayProvider(
+        _settings(tmp_path),
+        opener=lambda *args, **kwargs: _Response(body),
+    )
+    with pytest.raises(GuacamoleProviderError) as error:
+        provider.launch(
+            connection_id="synthetic-connection",
+            lease_id=uuid.uuid4(),
+            launch_reference="remote-launch:one",
+            expires_at=datetime.now(timezone.utc),
+        )
+    assert error.value.reason == GuacamoleFailureReason.MALFORMED_RESPONSE
+    assert "secret" not in str(error.value)
+
+
+def test_http_gateway_provider_maps_http_failures_without_leaking_response(tmp_path: Path) -> None:
+    from urllib.error import HTTPError
+
+    def opener(*args, **kwargs):
+        raise HTTPError(
+            "https://gateway.invalid/v1/launches",
+            409,
+            "synthetic conflict body",
+            hdrs=None,
+            fp=None,
+        )
+
+    provider = HttpGuacamoleGatewayProvider(_settings(tmp_path), opener=opener)
+    with pytest.raises(GuacamoleProviderError) as error:
+        provider.launch(
+            connection_id="synthetic-connection",
+            lease_id=uuid.uuid4(),
+            launch_reference="remote-launch:one",
+            expires_at=datetime.now(timezone.utc),
+        )
+    assert error.value.reason == GuacamoleFailureReason.CONFLICT
+    assert "synthetic" not in str(error.value)
+
+
+def test_http_gateway_provider_maps_unexpected_transport_errors_to_unavailable(
+    tmp_path: Path,
+) -> None:
+    provider = HttpGuacamoleGatewayProvider(
+        _settings(tmp_path),
+        opener=lambda *args, **kwargs: (_ for _ in ()).throw(
+            RuntimeError("secret transport detail")
+        ),
+    )
+    with pytest.raises(GuacamoleProviderError) as error:
+        provider.launch(
+            connection_id="synthetic-connection",
+            lease_id=uuid.uuid4(),
+            launch_reference="remote-launch:one",
+            expires_at=datetime.now(timezone.utc),
+        )
+    assert error.value.reason == GuacamoleFailureReason.UNAVAILABLE
+    assert "secret" not in str(error.value)
