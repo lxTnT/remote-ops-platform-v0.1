@@ -1,6 +1,6 @@
 # 项目待办
 
-更新时间：2026-08-01
+更新时间：2026-08-02
 
 状态：`TODO` / `IN_PROGRESS` / `BLOCKED` / `FOLLOW_UP` / `DONE`
 优先级：`P0` / `P1` / `P2`
@@ -58,7 +58,7 @@ Phase 0已按D-024退出：
 | P2-001 | P0 | 工作空间调度与租约闭环 | Phase 2开发任务 | DONE | 已合入主线 `c76b985`；修复迁移回退顺序后，DEV-002 v0.3.0-r2 公司 Ubuntu `validate`、`status` 均 PASS；Proxmox/Guacamole真实适配器另列任务 |
 | P2-002 | P1 | Proxmox VM状态适配器 | Phase 2集成开发任务 | FOLLOW_UP | CA 注入修复已合入主线 `331aabd`、`eb07c5c`；API 仅以只读方式挂载受控 CA，容器内严格 TLS 校验并 fail-closed；需重新生成交付包并完成容器内 HTTPS、公司只读 Token、网络/证书及 MySQL 8.4 现场验证 |
 | P2-003 | P1 | Guacamole连接映射与会话适配器 | Phase 2集成开发任务 | IN_PROGRESS | 按D-034拆分为P2-003A～E；应用侧窄协议 provider 已合入主线 `415e4b8`，真实Gateway和Guacamole闭环仍待完成 |
-| P2-003A | P1 | Gateway浏览器入口与启动合同 | 架构评审 | IN_PROGRESS | 冻结一次性入口、TTL、幂等、兑换、事件字段和错误语义；不得生成正式包 |
+| P2-003A | P1 | Gateway浏览器入口与启动合同 | 架构评审 | IN_PROGRESS | 设计合同已冻结并合入主线 `63d56ad`；实现、扩展兼容和现场门禁仍待P2-003C～E；不得生成正式包 |
 | P2-003B | P1 | Guacamole 1.6.0认证与Listener扩展POC | Guacamole扩展开发 | TODO | 证明短期声明、connection ID、launch reference和tunnel UUID可稳定映射 |
 | P2-003C | P1 | Gateway服务与事件可靠性 | 后端开发 | TODO | 独立Gateway、票据、兑换、事件转发、重试和fail-closed |
 | P2-003D | P1 | Compose网络、Secret隔离与离线交付 | 交付/基础设施开发 | TODO | 最小权限网络、单一ZIP、镜像Manifest/SHA和回滚说明 |
