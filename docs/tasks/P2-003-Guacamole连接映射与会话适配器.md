@@ -140,7 +140,8 @@
 
 ## 当前实现与验证记录
 
-- 本地实现已增加 `app/guacamole/provider.py` 的窄协议、`FakeGuacamoleProvider` 和默认 fail-closed provider；业务层没有任意 URL/method passthrough、Guacamole 管理控制台或长期凭据字段。
+- 本地实现已增加 `app/guacamole/provider.py` 的窄协议、`FakeGuacamoleProvider`、受控 HTTPS gateway provider 和默认 fail-closed provider；业务层没有任意 URL/method passthrough、Guacamole 管理控制台或长期凭据字段。
+- 受控 gateway 合同固定为 HTTPS `POST /v1/launches`：只发送已配置连接 ID、租约 UUID、短期启动引用和过期时间，要求网关原样返回启动引用；应用侧支持受控 CA 只读挂载、超时、禁止重定向和脱敏失败分类。P0 Guacamole Compose 不等同于该 gateway。
 - 已增加持久化 `guacamole_launch_intents`（MySQL 8.4 Alembic `20260801_0009`）：provider 调用前写入幂等键、请求指纹、短期 `launch_reference` 和重试状态；重试复用同一引用。
 - 已增加 `POST /api/v1/leases/{id}/launch`：仅租约持有者可启动，使用 `WorkspaceInstance.guacamole_connection_id`，启动返回 `PENDING` 的平台内部引用，不回显 `remote_session_id`、Guacamole Token、密码或原始响应；收到 connect 事件前不会创建 `RemoteSession` 或进入 `IN_USE`。
 - 已增加受控内部事件边界 `POST /api/v1/guacamole/events/connect`、`POST /api/v1/guacamole/events/disconnect`，使用 `X-Guacamole-Event-Key` 校验；连接/断开、重复事件、越权、冲突、外部不可用和 Proxmox 外部状态不安全均有稳定错误码及脱敏审计。
@@ -149,5 +150,5 @@
 - provider 失败/超时不会丢弃启动意图：未过期且未达上限时，同一幂等键复用同一个 `launch_reference` 重试；达到上限或意图过期后稳定拒绝。换新幂等键不会绕过可重试失败意图，避免产生第二个外部入口。`FAILED` 表示上次 provider 调用失败，但在上述条件满足时仍是可重试状态。
 - 过期 `FAILED` 意图会先标记为 `EXPIRED` 并写审计，然后立即返回 `GUACAMOLE_LAUNCH_EXPIRED`；即使换用新幂等键也不会创建新意图或调用 provider。
 - 未配置 `guacamole_connection_id` 的启动返回 `GUACAMOLE_NOT_CONFIGURED`，并写入不含密钥/原始响应的脱敏拒绝审计。
-- 本地定向测试：`python -m pytest --import-mode=importlib tests/test_guacamole_adapter.py -q` 为 `16 passed, 1 warning`；Guacamole+迁移定向为 `19 passed, 3 warnings`；全量为 `95 passed, 7 skipped, 3 warnings`。Ruff 检查/格式和 `mypy app` 通过。SQLite 迁移测试覆盖新表，但 MySQL 8.4 运行时证据仍需公司环境复验。
-- 当前默认 provider 仍 fail-closed；未在个人电脑连接公司 Ubuntu、Guacamole、Proxmox 或医院网络。真实 Guacamole provider/gateway 配置、连接/断开受控联调、MySQL 8.4 运行时证据待公司环境执行，任务保持 `FOLLOW_UP`。
+- 本地定向测试：provider 15 passed；Guacamole 适配器与 provider 组合 28 passed；后端全量 117 passed、10 skipped；Ruff、格式和目标模块 `mypy` 通过。SQLite 迁移测试覆盖新表，但 MySQL 8.4 运行时证据仍需公司环境复验。
+- 默认未配置 gateway 时仍 fail-closed；未在个人电脑连接公司 Ubuntu、Guacamole、Proxmox 或医院网络。真实 gateway 部署、Guacamole 连接/断开受控联调和 MySQL 8.4 运行时证据待公司环境执行，任务保持 `FOLLOW_UP`。
