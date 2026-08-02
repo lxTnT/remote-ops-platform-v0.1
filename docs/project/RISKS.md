@@ -30,7 +30,7 @@
 | R-022 | Windows打包导致Ubuntu部署文本CRLF | 高 | 高 | r5入口脚本、r6/r7 Compose YAML均受CRLF影响，Ubuntu可能报`set: pipefail`或误判Compose隔离；r5/r6/r7均作废 | 已在提交`8fd0fb6`中统一规范Shell、Compose YAML和配置模板为LF；r8完成字节级、Manifest/SHA和公司Ubuntu入口/部署/验证验收；最终r9按最新冻结提交重包 | CLOSED |
 | R-023 | P2-002管理员刷新接口缺少可用的受控登录会话 | 高 | 高 | 公司Ubuntu `validate`/`status`通过但真实管理员API返回401；首版真实Feishu OAuth延期且没有本地账号入口 | 由INT-004提供一次性管理员引导、本地登录、用户管理和审计；INT-004现场验证通过前，P2-002业务路径保持PENDING，不用401替代Proxmox证据 | MITIGATED_BY_PLAN |
 | R-024 | P2-002 API 容器未信任受控 PVE CA，宿主机 TLS 成功但容器刷新失败 | 中 | 高 | 宿主机 `curl --cacert` 可到达 HTTP 层，但 API 容器出现证书校验失败或 `PROXMOX_UNAVAILABLE` | 由提交 `331aabd`/`eb07c5c` 增加 API 只读 CA 注入、严格 TLS context、容器内 HTTPS GET 门禁；公司 Ubuntu 重新部署并取得真实只读 Token 刷新和快照证据前保持 OPEN | OPEN |
-| R-025 | Guacamole 1.6.0扩展无法稳定传递短期声明或生命周期字段 | 中 | 高 | P2-003B POC无法证明 connection ID、launch reference、tunnel/session ID、断开原因或重启恢复 | 先完成版本固定、源码/构建证据和最小扩展POC；证明失败时降级为拒绝连接，不采用共享service account或臆测私有API；P2-003C不得先行锁死实现 | OPEN |
+| R-025 | Guacamole 1.6.0扩展无法稳定传递短期声明或生命周期字段 | 中 | 高 | P2-003B已证明tunnel UUID和认证凭据，但未证明原生connection ID、launch reference、断开原因或持久恢复 | 由P2-003C通过受控claim/mapping和外部持久outbox补齐；缺少证据时降级为拒绝连接，不采用共享service account或臆测私有API；P2-003E现场前保持OPEN | OPEN |
 
 ## 风险评审规则
 
