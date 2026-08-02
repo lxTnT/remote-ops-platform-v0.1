@@ -1,0 +1,11 @@
+{
+    "guacamoleVersion" : "1.6.0",
+    "name"             : "P2-003B local extension POC (not production)",
+    "namespace"        : "remote-ops-p2-003b-poc",
+    "authProviders"    : [
+        "org.apache.guacamole.p2_003b.ControlledClaimAuthenticationProvider"
+    ],
+    "listeners"        : [
+        "org.apache.guacamole.p2_003b.ControlledTunnelEventListener"
+    ]
+}
