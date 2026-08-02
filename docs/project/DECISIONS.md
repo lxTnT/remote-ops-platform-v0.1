@@ -1,6 +1,6 @@
 # 项目决策记录
 
-更新时间：2026-08-01
+更新时间：2026-08-02
 
 状态：`ACCEPTED` / `PROVISIONAL` / `SUPERSEDED`
 
@@ -37,6 +37,7 @@
 | D-029 | ACCEPTED | V1业务库UUID统一使用MySQL `BINARY(16)` | ADR-0026已确定应用层使用Python `uuid.UUID`，迁移、外键、索引和审计对象ID保持同一物理类型；任何改为字符串必须另行ADR和数据迁移 |
 | D-030 | SUPERSEDED | 首版保留飞书OAuth架构但延期真实登录联调；保留真实Base医院同步 | 认证入口部分由D-031替代；真实Base同步仍保留，按D-030的受控应用凭据、启动同步和周期同步规则执行 |
 | D-031 | ACCEPTED | V1首版采用本地账号密码登录，保留飞书OAuth/域账号登录架构但延期真实接入 | 首批用户不超过10人且受控域名/域账号暂不可用；先用后台创建的本地账号验证业务与P2管理员流程。默认管理员通过空库一次性CLI引导创建，不使用固定默认密码；密码Argon2id哈希、最小12字符、绝对会话24小时不滑动续期、5次失败锁定15分钟；管理员可创建/禁用/解锁/重置用户，系统始终保留至少一个有效管理员。身份模型使用users + user_identities + local_credentials，不自动合并外部身份；Cookie写操作启用Origin/Referer CSRF校验。飞书医院主数据同步不受本决策影响 |
+| D-032 | ACCEPTED | P2-002 的 Proxmox CA 采用运行时只读注入，API 容器内强制校验证书 | PVE CA 不进入 Git、镜像或交付包；公司 Ubuntu 受控 CA 文件通过 `PROXMOX_CA_CERT_HOST_PATH` 只读挂载到固定容器路径，应用使用 `CERT_REQUIRED` 和主机名校验；CA 缺失/无效时 fail-closed。必须分别通过容器 CA 加载、容器内 HTTPS GET、只读 Token 刷新和快照写入门禁后，才能关闭 P2-002 |
 
 ## 待决策事项
 
