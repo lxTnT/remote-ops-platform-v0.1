@@ -54,14 +54,31 @@ bash deploy/app-runtime/scripts/ubuntu-deploy.sh validate
 
 ```bash
 docker compose --env-file .env -f deploy/app-runtime/docker-compose.yml \
-  exec -T api python -c 'import os,ssl; p=os.environ["APP_PROXMOX_CA_CERT_FILE"]; c=ssl.create_default_context(cafile=p); print(f"RESULT: PASS\\nCA_FILE_PRESENT={os.path.isfile(p)}\\nVERIFY_MODE={c.verify_mode}\\nCHECK_HOSTNAME={c.check_hostname}")'
+  exec -T api python -c 'import os,ssl; p=os.environ["APP_PROXMOX_CA_CERT_FILE"]; c=ssl.create_default_context(cafile=p); print(f"RESULT: PASS\nCA_FILE_PRESENT={os.path.isfile(p)}\nVERIFY_MODE={c.verify_mode}\nCHECK_HOSTNAME={c.check_hostname}")'
 ```
 
 预期 `CA_FILE_PRESENT=True`、`VERIFY_MODE=2`（`CERT_REQUIRED`）和
-`CHECK_HOSTNAME=True`。随后在同一容器内对 Proxmox API 的 HTTPS `GET`
-最小端点执行网络/TLS 检查；只记录 HTTP 状态码和错误类别，不记录 URL、
-Token 或响应正文。任意 HTTP 响应（包括 401/403）都说明已越过 TLS；
-`CERTIFICATE_VERIFY_FAILED`、`tls_error` 或连接超时均表示该门禁失败。
+`CHECK_HOSTNAME=True`。这一步只验证容器内 CA 文件可读且能构造严格校验
+的 TLS context，并不验证容器到 PVE 的实际网络链路。随后执行下面的
+脱敏 HTTPS `GET` 检查；命令从容器环境读取地址，不打印 URL、Token 或响应正文：
+
+```bash
+docker compose --env-file .env -f deploy/app-runtime/docker-compose.yml \
+  exec -T api python -c 'import os,ssl,urllib.error,urllib.request; base=os.environ["APP_PROXMOX_API_BASE_URL"].rstrip("/"); ca=os.environ["APP_PROXMOX_CA_CERT_FILE"]; ctx=ssl.create_default_context(cafile=ca); req=urllib.request.Request(base+"/version", method="GET"); status=None;
+try:
+  with urllib.request.urlopen(req, context=ctx, timeout=5) as response: status=response.status
+except urllib.error.HTTPError as error:
+  status=error.code
+except (ssl.SSLError, urllib.error.URLError, TimeoutError, OSError):
+  print("TLS_RESULT: FAIL\nREASON: TLS_OR_NETWORK_ERROR"); raise SystemExit(1)
+print(f"TLS_RESULT: PASS\nHTTP_STATUS: {status}")'
+```
+
+`TLS_RESULT: PASS` 且 HTTP 状态为 200、401 或 403 均表示请求已完成
+TLS 校验并到达 HTTP 层；401/403 只说明本次无 Token 或权限未通过，不能
+替代后续带只读 Token 的业务刷新验证。`CERTIFICATE_VERIFY_FAILED`、
+`tls_error`、连接超时或 DNS/连接错误均表示该实际 TLS/网络门禁失败。
+这一步与前面的 CA 文件加载检查是两个独立门禁，必须分别记录结果。
 
 最后必须通过管理员刷新接口完成真实业务验证，并检查数据库快照字段。
 只有“API 容器内 TLS 成功 + 只读 Token 访问成功 + 快照写入成功”全部满足，
