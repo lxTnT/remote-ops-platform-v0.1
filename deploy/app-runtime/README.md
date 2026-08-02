@@ -8,6 +8,23 @@ It does not contain real Feishu credentials, hospital data, VPN configuration,
 Guacamole assets or a frontend. The worker uses the existing sync service and
 keeps the last successful local cache when the source is unavailable.
 
+## Proxmox CA injection
+
+The API container reads the Proxmox CA bundle from the fixed container path
+`/run/secrets/proxmox-ca-bundle.crt`. The Compose file mounts the host-side
+path from `PROXMOX_CA_CERT_HOST_PATH` read-only. The default path is the Ubuntu
+system bundle (`/etc/ssl/certs/ca-certificates.crt`), which is suitable only
+when the controlled PVE CA has been installed into that bundle through the
+company's approved certificate procedure. Alternatively, set
+`PROXMOX_CA_CERT_HOST_PATH` to a protected, host-local bundle that contains the
+PVE CA. Only the path belongs in `.env`; never paste PEM content, a private key,
+or a real CA into this package, Git, or the image.
+
+The sync worker does not use Proxmox and does not receive this mount. A missing
+or invalid CA fails closed when a configured Proxmox refresh is attempted; the
+provider never falls back to disabled certificate verification. If Proxmox is
+not configured, ordinary application startup remains available.
+
 ## Company Ubuntu execution
 
 Copy the outer delivery ZIP to the company work machine, verify its outer

@@ -56,6 +56,11 @@ class Settings(BaseSettings):
     workspace_renewal_max_seconds: int = Field(default=86_400, ge=60, le=172_800)
     proxmox_api_base_url: AnyHttpUrl | None = None
     proxmox_api_token: SecretStr | None = None
+    # The controlled runtime injects the PVE CA bundle as a read-only file.
+    # Keep this unset by default so an unconfigured Proxmox provider remains a
+    # harmless no-op; a configured provider fails closed when the file is
+    # missing or unreadable.
+    proxmox_ca_cert_file: str | None = None
     proxmox_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
     proxmox_snapshot_max_age_seconds: int = Field(default=900, ge=1, le=86_400)
     guacamole_event_key: SecretStr | None = None

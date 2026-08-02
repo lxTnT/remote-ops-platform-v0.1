@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import ssl
 import uuid
 from collections.abc import Generator
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -261,8 +263,31 @@ class _Response:
         return self.body
 
 
-def test_http_provider_uses_https_get_and_normalizes_payload() -> None:
+def _system_ca_bundle(tmp_path: Path) -> Path:
+    source = ssl.get_default_verify_paths().cafile
+    if source is None or not Path(source).is_file():
+        pytest.skip("test runtime does not expose a CA bundle file")
+    target = tmp_path / "synthetic-ca-bundle.pem"
+    target.write_bytes(Path(source).read_bytes())
+    return target
+
+
+def test_http_provider_uses_configured_ca_for_https_get_and_normalizes_payload(
+    tmp_path, monkeypatch
+) -> None:
     calls: list[object] = []
+    ca_file = _system_ca_bundle(tmp_path)
+    configured_cafiles: list[str | None] = []
+
+    from app.proxmox import provider as provider_module
+
+    original_create_context = provider_module.ssl.create_default_context
+
+    def recording_create_context(*args, **kwargs):
+        configured_cafiles.append(kwargs.get("cafile"))
+        return original_create_context(*args, **kwargs)
+
+    monkeypatch.setattr(provider_module.ssl, "create_default_context", recording_create_context)
 
     def opener(request, *, timeout, context):
         calls.append((request, timeout, context))
@@ -285,6 +310,7 @@ def test_http_provider_uses_https_get_and_normalizes_payload() -> None:
         database_url=SecretStr("sqlite:///ignored"),
         proxmox_api_base_url="https://pve.invalid/api2/json",
         proxmox_api_token=SecretStr("synthetic-secret"),
+        proxmox_ca_cert_file=str(ca_file),
     )
     snapshot = HttpProxmoxProvider(settings, opener=opener).get_vm_status(
         node="redacted node", vm_id=100
@@ -296,11 +322,13 @@ def test_http_provider_uses_https_get_and_normalizes_payload() -> None:
     )
     assert request.get_header("Authorization") == "PVEAPIToken=synthetic-secret"
     assert timeout == 5.0
+    assert configured_cafiles == [str(ca_file)]
+    assert context.verify_mode == ssl.CERT_REQUIRED
     assert context.check_hostname is True
     assert snapshot.status == ProxmoxStatus.RUNNING
 
 
-def test_http_provider_rejects_non_https_and_malformed_payload() -> None:
+def test_http_provider_rejects_non_https_and_malformed_payload(tmp_path) -> None:
     settings = Settings(
         database_url=SecretStr("sqlite:///ignored"),
         proxmox_api_base_url="http://pve.invalid/api2/json",
@@ -314,11 +342,80 @@ def test_http_provider_rejects_non_https_and_malformed_payload() -> None:
         database_url=SecretStr("sqlite:///ignored"),
         proxmox_api_base_url="https://pve.invalid/api2/json",
         proxmox_api_token=SecretStr("synthetic-secret"),
+        proxmox_ca_cert_file=str(_system_ca_bundle(tmp_path)),
     )
     provider = HttpProxmoxProvider(settings, opener=lambda *args, **kwargs: _Response(b"{}"))
     with pytest.raises(ProxmoxProviderError) as error:
         provider.get_vm_status(node="node", vm_id=1)
     assert error.value.reason == ProxmoxFailureReason.MALFORMED_RESPONSE
+
+
+def test_unconfigured_proxmox_does_not_require_a_ca_file() -> None:
+    settings = Settings(database_url=SecretStr("sqlite:///ignored"))
+    provider = HttpProxmoxProvider(
+        settings,
+        opener=lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("unconfigured provider must not open a network request")
+        ),
+    )
+    with pytest.raises(ProxmoxProviderError) as error:
+        provider.get_vm_status(node="node", vm_id=1)
+    assert error.value.reason == ProxmoxFailureReason.NOT_CONFIGURED
+
+
+@pytest.mark.parametrize("ca_value", [None, "missing-ca.pem"])
+def test_http_provider_fails_closed_when_ca_is_missing(tmp_path, ca_value) -> None:
+    settings = Settings(
+        database_url=SecretStr("sqlite:///ignored"),
+        proxmox_api_base_url="https://pve.invalid/api2/json",
+        proxmox_api_token=SecretStr("synthetic-secret"),
+        proxmox_ca_cert_file=None if ca_value is None else str(tmp_path / ca_value),
+    )
+    opener_called = False
+
+    def opener(*args, **kwargs):
+        nonlocal opener_called
+        opener_called = True
+        raise AssertionError("the provider must fail before opening a network request")
+
+    with pytest.raises(ProxmoxProviderError) as error:
+        HttpProxmoxProvider(settings, opener=opener).get_vm_status(node="node", vm_id=1)
+    assert error.value.reason == ProxmoxFailureReason.NOT_CONFIGURED
+    assert opener_called is False
+
+
+def test_http_provider_fails_closed_when_ca_path_is_not_a_readable_file(tmp_path) -> None:
+    ca_directory = tmp_path / "ca-directory"
+    ca_directory.mkdir()
+    settings = Settings(
+        database_url=SecretStr("sqlite:///ignored"),
+        proxmox_api_base_url="https://pve.invalid/api2/json",
+        proxmox_api_token=SecretStr("synthetic-secret"),
+        proxmox_ca_cert_file=str(ca_directory),
+    )
+
+    with pytest.raises(ProxmoxProviderError) as error:
+        HttpProxmoxProvider(settings, opener=lambda *args, **kwargs: None).get_vm_status(
+            node="node", vm_id=1
+        )
+    assert error.value.reason == ProxmoxFailureReason.NOT_CONFIGURED
+
+
+def test_http_provider_fails_closed_when_ca_file_is_invalid(tmp_path) -> None:
+    invalid_ca = tmp_path / "invalid-ca.pem"
+    invalid_ca.write_text("not-a-certificate", encoding="ascii")
+    settings = Settings(
+        database_url=SecretStr("sqlite:///ignored"),
+        proxmox_api_base_url="https://pve.invalid/api2/json",
+        proxmox_api_token=SecretStr("synthetic-secret"),
+        proxmox_ca_cert_file=str(invalid_ca),
+    )
+
+    with pytest.raises(ProxmoxProviderError) as error:
+        HttpProxmoxProvider(settings, opener=lambda *args, **kwargs: None).get_vm_status(
+            node="node", vm_id=1
+        )
+    assert error.value.reason == ProxmoxFailureReason.TLS_ERROR
 
 
 def test_fake_provider_covers_unknown_and_stable_failure_categories() -> None:

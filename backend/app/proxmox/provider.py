@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import socket
 import ssl
 from collections.abc import Callable, Mapping
@@ -16,6 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from http.client import HTTPResponse
+from pathlib import Path
 from typing import Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -126,13 +128,49 @@ class HttpProxmoxProvider:
     ) -> None:
         self._settings = settings
         self._opener = opener or urlopen
-        self._ssl_context = ssl.create_default_context()
+        self._ssl_context: ssl.SSLContext | None = None
+
+    def _configured_ssl_context(self) -> ssl.SSLContext:
+        """Build the verified TLS context from the controlled CA file.
+
+        The PVE CA is deliberately supplied as a runtime file, not as an
+        environment variable or image asset.  Missing, unreadable, or invalid
+        files fail closed; there is no fallback to the process default bundle
+        or to an unverified context.
+        """
+
+        if self._ssl_context is not None:
+            return self._ssl_context
+
+        configured_path = self._settings.proxmox_ca_cert_file
+        if not configured_path:
+            raise ProxmoxProviderError(ProxmoxFailureReason.NOT_CONFIGURED)
+
+        ca_path = Path(configured_path)
+        try:
+            if not ca_path.is_file() or not os.access(ca_path, os.R_OK):
+                raise ProxmoxProviderError(ProxmoxFailureReason.NOT_CONFIGURED)
+            context = ssl.create_default_context(cafile=os.fspath(ca_path))
+        except ProxmoxProviderError:
+            raise
+        except ssl.SSLError as exc:
+            raise ProxmoxProviderError(ProxmoxFailureReason.TLS_ERROR) from exc
+        except OSError as exc:
+            raise ProxmoxProviderError(ProxmoxFailureReason.NOT_CONFIGURED) from exc
+
+        # Keep these invariants explicit even if the SSL library defaults ever
+        # change.  A PVE CA must never become a reason to disable verification.
+        context.verify_mode = ssl.CERT_REQUIRED
+        context.check_hostname = True
+        self._ssl_context = context
+        return context
 
     def get_vm_status(self, node: str, vm_id: int) -> ProxmoxVmSnapshot:
         if not node or vm_id < 0:
             raise ProxmoxProviderError(ProxmoxFailureReason.MALFORMED_RESPONSE)
         if self._settings.proxmox_api_base_url is None or self._settings.proxmox_api_token is None:
             raise ProxmoxProviderError(ProxmoxFailureReason.NOT_CONFIGURED)
+        ssl_context = self._configured_ssl_context()
         base = _safe_base_url(self._settings.proxmox_api_base_url)
         path = (
             f"{urlsplit(base).path.rstrip('/')}/nodes/{quote(node, safe='')}/"
@@ -154,7 +192,7 @@ class HttpProxmoxProvider:
             with self._opener(
                 request,
                 timeout=self._settings.proxmox_timeout_seconds,
-                context=self._ssl_context,
+                context=ssl_context,
             ) as response:
                 payload = json.loads(response.read().decode("utf-8"))
         except HTTPError as exc:

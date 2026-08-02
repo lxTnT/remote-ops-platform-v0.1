@@ -15,11 +15,28 @@
 将 `deploy/app-runtime/.env.example` 复制为公司 Ubuntu 受控目录中的 `.env`，只填写以下占位项：
 
 ```text
+# Host-side CA bundle path only; do not paste PEM content.
+PROXMOX_CA_CERT_HOST_PATH=/etc/ssl/certs/ca-certificates.crt
 APP_PROXMOX_API_BASE_URL=https://<company-controlled-proxmox-host>:8006/api2/json
 APP_PROXMOX_API_TOKEN=<company-controlled-read-only-pve-token>
 APP_PROXMOX_TIMEOUT_SECONDS=5
 APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS=900
 ```
+
+`PROXMOX_CA_CERT_HOST_PATH` is resolved on the Ubuntu Docker host and is
+mounted read-only into the API container as the fixed path
+`/run/secrets/proxmox-ca-bundle.crt`. The default Ubuntu bundle is valid only
+if the approved PVE CA has already been installed into it. Otherwise place a
+protected CA bundle on the host and set the host path to that file. Do not
+copy the CA into the delivery package, commit it, bake it into the image, or
+put PEM text in `.env`. The sync-worker does not receive this mount.
+
+The application reads the mounted path through `APP_PROXMOX_CA_CERT_FILE`,
+which is set by Compose and must not be changed to a host path. When Proxmox
+is configured, a missing, unreadable, or invalid CA fails closed; certificate
+verification remains `CERT_REQUIRED` with hostname checking enabled. When
+Proxmox is not configured, the CA mount is harmless and ordinary app-runtime
+startup is not blocked.
 
 执行：
 
@@ -29,6 +46,26 @@ bash deploy/app-runtime/scripts/ubuntu-deploy.sh validate
 ```
 
 不得在终端回显 `.env`、Token 或带查询参数的完整 URL。
+
+## 容器内 CA/TLS 门禁
+
+宿主机执行 `curl --cacert` 成功不等于 API 容器成功。宿主机和容器拥有
+不同的文件系统与 CA 信任库，必须从 API 容器验证：
+
+```bash
+docker compose --env-file .env -f deploy/app-runtime/docker-compose.yml \
+  exec -T api python -c 'import os,ssl; p=os.environ["APP_PROXMOX_CA_CERT_FILE"]; c=ssl.create_default_context(cafile=p); print(f"RESULT: PASS\\nCA_FILE_PRESENT={os.path.isfile(p)}\\nVERIFY_MODE={c.verify_mode}\\nCHECK_HOSTNAME={c.check_hostname}")'
+```
+
+预期 `CA_FILE_PRESENT=True`、`VERIFY_MODE=2`（`CERT_REQUIRED`）和
+`CHECK_HOSTNAME=True`。随后在同一容器内对 Proxmox API 的 HTTPS `GET`
+最小端点执行网络/TLS 检查；只记录 HTTP 状态码和错误类别，不记录 URL、
+Token 或响应正文。任意 HTTP 响应（包括 401/403）都说明已越过 TLS；
+`CERTIFICATE_VERIFY_FAILED`、`tls_error` 或连接超时均表示该门禁失败。
+
+最后必须通过管理员刷新接口完成真实业务验证，并检查数据库快照字段。
+只有“API 容器内 TLS 成功 + 只读 Token 访问成功 + 快照写入成功”全部满足，
+P2-002 才能标记现场通过。
 
 ## 受控验证步骤
 

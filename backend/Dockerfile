@@ -9,7 +9,10 @@ COPY backend/alembic ./alembic
 COPY backend/tests ./tests
 COPY deploy/dev/docker-compose.yml /workspace/deploy/dev/docker-compose.yml
 
-RUN python -m pip install --no-cache-dir --upgrade pip \
+RUN apt-get update \
+    && apt-get install --no-install-recommends -y ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && python -m pip install --no-cache-dir --upgrade pip \
     && python -m pip install --no-cache-dir '.[dev]'
 
 ENTRYPOINT []
