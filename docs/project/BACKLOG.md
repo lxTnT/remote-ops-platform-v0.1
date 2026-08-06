@@ -61,7 +61,7 @@ Phase 0已按D-024退出：
 | P2-003A | P1 | Gateway浏览器入口与启动合同 | 架构评审 | IN_PROGRESS | 设计合同已冻结；Gateway票据、Cookie、redeem/event本机实现已补齐，真实浏览器和公司环境门禁仍待P2-003D/E；不得生成正式包 |
 | P2-003B | P1 | Guacamole 1.6.0认证与Listener扩展POC | Guacamole扩展开发 | IN_PROGRESS | 历史POC已证明公开API边界；生产扩展源码、Java测试/打包和受控catalog契约已完成本机验证，真实JAR加载、浏览器连接和生命周期仍待P2-003E |
 | P2-003C | P1 | Gateway服务与事件可靠性 | 后端开发 | FOLLOW_UP | Gateway 27 passed、backend 135 passed/10 skipped，Ruff、format、mypy和SQLite迁移往返通过；MySQL 8.4 Compose运行时、重启恢复、真实Gateway/Guacamole和公司Ubuntu证据仍待D/E |
-| P2-003D | P1 | Compose网络、Secret隔离与离线交付 | 交付/基础设施开发 | FOLLOW_UP | ADR-0035/0036已接受；A～D已冻结并生成唯一交付候选ZIP，本机门禁通过；公司Ubuntu导入、preflight和现场闭环仍待P2-003E |
+| P2-003D | P1 | Compose网络、Secret隔离与离线交付 | 交付/基础设施开发 | IN_PROGRESS | 公司Ubuntu暴露宿主端口未监听、gateway-migrate Secret不完整、guac-schema初始化权限和验证器实际门禁缺陷；按ADR-0038修复Ingress options/成员、最小Secret、schema和实际端口门禁。本机隔离真实容器回归已通过，但不替代公司Ubuntu `preflight`/`validate`或R-030现场防火墙/无外联证据；旧包和现场临时修改作废，需先冻结最新主线并只生成一个唯一正式包，完成现场门禁后才可进入P2-003E |
 | P2-003E | P1 | 公司Ubuntu真实Guacamole闭环验收 | 公司执行会话/项目经理 | TODO | 真实连接、断开、重复事件、租约释放和失败重试；取得证据后才能关闭P2-003 |
 | P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | TODO | 依赖P2-001状态和P2-002/P2-003状态来源 |
 

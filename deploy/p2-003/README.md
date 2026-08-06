@@ -1,9 +1,11 @@
-# P2-003 controlled runtime (frozen delivery candidate)
+# P2-003 controlled runtime
 
-This directory is the source tree included in the single P2-003 delivery
-candidate. The ZIP is bound to one frozen Git commit and passes local package
-checks; it is not evidence of company acceptance. Transfer and execute it only
-through `docs/delivery/P2-003-DELIVERY-TO-COMPANY.md`.
+This directory contains the repaired implementation after the previous company
+execution exposed runtime defects. The previous ZIP and any company-side
+temporary Compose edits are invalid evidence. ADR-0038/D-038 is accepted and
+local gates have passed. The project manager freezes a commit and generates the
+single final ZIP only after the release checklist is complete; this README is
+the runtime reference included in that package.
 
 ## Runtime boundaries
 
@@ -14,10 +16,16 @@ through `docs/delivery/P2-003-DELIVERY-TO-COMPANY.md`.
 - Gateway and gateway-worker use the three distinct direction keys:
   launch/revoke (`gateway_key`), control (`control_key`) and lifecycle events
   (`event_key`).
-- Gateway joins only the controlled `remote-ops-control` plane and its private
-  `gateway-db` data plane; it never joins `guac-backend`, `rdp-egress`, or any
-  Guacamole backend network. This realization is frozen by accepted ADR-0035 and
-  remains subject to company runtime verification.
+- Gateway joins the controlled `remote-ops-control` plane, its private
+  `gateway-db` data plane and its dedicated `gateway-ingress` host-entry network;
+  it never joins `operator-ingress`, `guac-backend`, `rdp-egress`, or any
+  Guacamole backend network. API similarly uses a dedicated `api-ingress` network.
+  These ingress networks (API, Gateway and Guacamole operator) are single-service,
+  non-internal Docker bridges solely
+  to make loopback-only host publishing observable. Their bridge options disable
+  IP masquerading and ICC, but non-internal Docker networks are not automatically
+  no-egress boundaries; company host firewall/DOCKER-USER evidence is still required.
+  The design is proposed in ADR-0038 and remains subject to company runtime verification.
 - Guacamole and guacd have no published host ports except the loopback-only
   operator port for the web application; database and guacd ports are internal.
 - `GATEWAY_HANDOFF_ALLOWED_PATHS=[]` is the default fail-closed value. The company
@@ -26,6 +34,11 @@ through `docs/delivery/P2-003-DELIVERY-TO-COMPANY.md`.
 - `guac-extension-control` is an internal network containing only Gateway and
   Guacamole. The extension key, Gateway CA and connection catalog are mounted
   read-only only into those two services.
+- `gateway-migrate` receives the minimum database and direction Secret set required
+  by the Gateway image entrypoint and waits for a healthy Gateway database. The
+  one-shot `guac-schema` service uses `network_mode: none`, initializes its named
+  volume deterministically and is consumed read-only by `guac-db-init`; no manual
+  Compose edits are allowed.
 
 ## Controlled inputs
 

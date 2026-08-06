@@ -1,6 +1,7 @@
-# P2-003D Compose/Secret/离线交付执行手册（临时实现）
+# P2-003D Compose/Secret/离线交付执行手册（冻结前）
 
-状态：`READY_FOR_COMPANY_P2-003E`，本机范围已冻结并生成唯一交付候选ZIP；公司现场验收仍未完成。
+状态：`IN_PROGRESS`，公司现场已暴露缺陷；旧候选ZIP和现场临时修改均作废，修复范围
+按 ADR-0038 完成审查、回归和重新冻结后才能生成新的唯一候选ZIP。
 
 ## 适用环境
 
@@ -12,8 +13,8 @@
 
 | 服务 | 允许网络 | 禁止项 |
 |---|---|---|
-| API | `app-db`、`remote-ops-control` | Guacamole DB、guacd、公开控制端口 |
-| Gateway | `remote-ops-control` + private `gateway-db` + `guac-extension-control` | `guac-backend`、`rdp-egress`、Guacamole DB、guacd |
+| API | `app-db`、`remote-ops-control` + 仅连接 API 的 `api-ingress` | Guacamole DB、guacd、公开控制端口、其他服务加入 `api-ingress` |
+| Gateway | `remote-ops-control` + private `gateway-db` + `guac-extension-control` + 仅连接 Gateway 的 `gateway-ingress` | `guac-backend`、`rdp-egress`、`operator-ingress`、Guacamole DB、guacd |
 | sync-worker | `app-db` | Gateway、Guacamole |
 | revoke-worker | `app-db`、`remote-ops-control` | Guacamole DB、guacd |
 | Guacamole | `guac-backend`、`operator-ingress`、`guac-extension-control` | Gateway 数据库网、`rdp-egress` |
@@ -21,10 +22,51 @@
 
 所有密钥通过 Compose secret 文件只读注入；不得使用 `env_file` 传递密钥。
 
-网络实现说明：Gateway 通过 `remote-ops-control` 访问 API 控制面，并通过独立
+网络实现说明：API/Gateway/Guacamole 的专用 ingress 网络必须是非 internal，但只允许对应服务
+加入；宿主机端口仍仅绑定 `127.0.0.1`。这是为了让 Docker 引擎实际创建端口发布，
+不等于向公司网络或 Guacamole 网络开放控制面。非 internal bridge 默认可能启用 NAT
+并允许容器外联，因此 Compose 固定 `com.docker.network.bridge.enable_ip_masquerade=false`
+和 `com.docker.network.bridge.enable_icc=false`；这不是主机防火墙替代品，也不能单凭
+回环绑定宣称无外联。Gateway 通过 `remote-ops-control` 访问 API 控制面，并通过独立
 internal `gateway-db` 网络访问自己的 MySQL 8.4 持久化库；该实现已由 ADR-0035
 冻结，但仍需在公司运行时验证实际网络集合和 Secret 作用域，不得把它误写为加入
 Guacamole 后端网络。
+
+入口网络现场门禁：`validate` 检查实际 bridge options 和成员（`api-ingress` 仅 API、
+`gateway-ingress` 仅 Gateway、`operator-ingress` 仅 Guacamole）；此外必须保存 IT 批准的无外联探针结果或
+DOCKER-USER/主机防火墙规则证据。没有该证据时风险 R-030 保持 OPEN，P2-003D 不得
+标记为现场通过。
+
+可脱敏记录的检查命令示例（网络名从 `docker network ls` 实际结果取得，不要手填真实
+地址）：
+
+```bash
+for key in api-ingress gateway-ingress operator-ingress; do
+  name="$(docker network ls --filter "label=com.docker.compose.network=${key}" --format '{{.Name}}' | head -n1)"
+  docker network inspect "$name" \
+    --format "${key} options={{json .Options}} members={{json .Containers}}"
+done
+sudo iptables -S DOCKER-USER  # 或公司批准的 nftables/防火墙审计命令
+```
+
+无外联探针必须由 IT 预先指定目标、协议和结果口径；不能用任意公网地址或一次成功/失败
+的探测替代规则证据。回传时只保留规则命中、目标类别和 `PASS/FAIL`，不回传真实地址。
+在执行最终 `validate` 前，按 `.env` 中 `P2_003_INGRESS_EGRESS_EVIDENCE_FILE` 创建
+公司受控文件（不进 ZIP/Git），最小脱敏内容为：
+
+```text
+RESULT: PASS
+METHOD: IT_APPROVED_FIREWALL
+```
+
+若使用 IT 批准的探针，将 `METHOD` 改为 `IT_APPROVED_PROBE`；缺少该文件或方法不在
+白名单内时，`validate` 必须失败。
+
+一次性 `guac-schema` 服务使用 `network_mode: none`。不得改回 `networks: []`，
+因为 Compose 可能把空网络声明渲染为隐式 `default` 网络；preflight 和 validate
+会分别检查渲染配置及容器实际网络模式。Docker 对合法的 `network_mode: none`
+可能在 `NetworkSettings.Networks` 中显示一个隐式 `none` 键；validate 允许空值或唯一
+的该键，但任何项目 bridge/自定义网络都会失败。
 
 ## 执行顺序
 
@@ -37,7 +79,9 @@ Guacamole 后端网络。
    证书链和有效期。不得用关闭校验或 `--insecure` 代替。
 3. 执行 `ubuntu-deploy.sh preflight`，失败时停止，不启动部分服务。
 4. 执行 `load-images` 和 `deploy`；禁止 `docker compose pull`、`docker build`。
-5. 执行 `status`、`validate`，保存脱敏输出。
+5. 执行 `status`、`validate`，保存脱敏输出。`validate` 必须同时证明 API/Gateway
+   的 `docker compose port`、Docker 实际 HostPort、宿主机 `ss` 回环监听和使用服务名
+   解析的 CA 校验 HTTPS `/health`；只有容器内部健康不能通过。
 6. 只有P2-003B生产扩展和handoff路径冻结后，才在受控配置中填写
    `GATEWAY_HANDOFF_ALLOWED_PATHS`，并重新执行全套门禁。
 

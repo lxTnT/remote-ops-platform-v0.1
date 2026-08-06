@@ -54,7 +54,24 @@ cd /opt/remote-ops-platform/p2-003-v<版本>
 Git 或回传材料。
 
 所有 Secret/私钥/连接目录文件权限至少限制为 `600` 或公司批准的 `640`。扩展控制
-网络只连接 Gateway 与 Guacamole；Gateway 不得连接 `guac-backend` 或 `rdp-egress`。
+网络只连接 Gateway 与 Guacamole；Gateway 不得连接 `operator-ingress`、`guac-backend`
+或 `rdp-egress`。API、Gateway 和 Guacamole 各自使用只连接自身的专用 ingress 网络；网络为
+非 internal 仅用于让 Docker 创建回环宿主端口，实际发布地址仍必须是 `127.0.0.1`。
+Compose 同时固定 `com.docker.network.bridge.enable_ip_masquerade=false` 和
+`com.docker.network.bridge.enable_icc=false`，但非 internal bridge 默认语义不能被
+解释为“无外联”；现场必须检查三个入口网络的实际 options、单服务成员，并取得 IT 批准的无外联探针
+或 DOCKER-USER/主机防火墙证据。
+
+最终 `validate` 前，在 `.env` 的 `P2_003_INGRESS_EGRESS_EVIDENCE_FILE` 路径创建公司
+受控、脱敏的门禁文件（不进 ZIP/Git）：
+
+```text
+RESULT: PASS
+METHOD: IT_APPROVED_FIREWALL
+```
+
+若采用批准的探针，`METHOD` 使用 `IT_APPROVED_PROBE`。文件缺失或方法不在白名单内时，
+`ubuntu-validate.sh` 会失败。
 
 ## 4. Ubuntu 执行顺序
 
@@ -68,7 +85,11 @@ bash deploy/p2-003/scripts/ubuntu-deploy.sh status
 bash deploy/p2-003/scripts/ubuntu-deploy.sh validate
 ```
 
-每一步都必须看到 `RESULT: PASS`。任一步失败，停止并回传脱敏的 `RESULT`、错误
+每一步都必须看到 `RESULT: PASS`。`validate` 还必须证明 API/Gateway 的实际 Docker
+HostPort、`ss` 回环监听、带 CA 的服务名 HTTPS `/health` 请求，以及三个入口 bridge 的
+options/成员；仅有容器内部健康不能通过。无外联证据仍由公司 IT 门禁单独确认，不能由
+静态 Compose 检查替代。
+任一步失败，停止并回传脱敏的 `RESULT`、错误
 分类、包版本和源码提交；不得自行修改 Compose、镜像或脚本来绕过门禁。
 
 ## 5. 现场证据与回滚

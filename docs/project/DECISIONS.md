@@ -43,6 +43,7 @@
 | D-035 | ACCEPTED | P2-003运行时使用三把方向密钥，浏览器handoff路径在真实Guacamole证据前保持空配置并fail-closed | `X-Remote-Ops-Gateway-Key` 同时保护 API→Gateway 的 launch/revoke；`X-Guacamole-Control-Key` 保护 Gateway→API 授权/提交；`X-Guacamole-Event-Key` 保护 Gateway→API 生命周期事件；三者必须互不相同且不进入浏览器。P2-003B尚未证明最终Web路径、fragment和票据放置方式，Gateway默认不允许任何handoff path，P2-003D/E取得证据后再写入公司配置；不把猜测路径写进正式交付。 |
 | D-036 | ACCEPTED | P2-003D将Gateway拆为受控控制面和专用数据库面 | Gateway 需要自己的MySQL 8.4持久化库，但不得加入Guacamole后端网络；Compose中Gateway加入internal的`remote-ops-control`、`gateway-db`和扩展控制网，API/同步worker不加入`gateway-db`；详见已接受ADR-0035。该接受不等于公司现场通过。 |
 | D-037 | ACCEPTED | P2-003B生产扩展使用独立的`guac-extension-control`网络和第四把扩展密钥 | 该internal网络仅连接Gateway与Guacamole；扩展从HttpOnly ticket Cookie读取短期票据，通过受控redeem/event接口与Gateway通信；不进入`guac-backend`/`rdp-egress`，不把票据或目标信息放入URL；详见已接受ADR-0036。该接受不等于真实浏览器闭环通过。 |
+| D-038 | ACCEPTED | P2-003D采用单服务专用Ingress网络、最小迁移Secret和可重复Schema初始化 | API/Gateway/Guacamole分别加入仅连接自身的非internal `api-ingress`/`gateway-ingress`/`operator-ingress`，宿主端口仍只绑定127.0.0.1；Ingress bridge显式关闭IP masquerade/ICC，但不把非internal网络当作无外联边界，现场仍需IT批准的无外联或主机防火墙证据；Gateway迁移接收最小方向Secret并等待健康数据库；Guacamole schema一次性root初始化并由消费方只读挂载；验证器检查 API/Gateway/Guacamole 实际 HostConfig/NetworkSettings/Compose/`ss` 端口、网络options/成员和 CA HTTPS 健康。2026-08-07本机审查与隔离真实容器回归通过；接受不等于公司 Ubuntu/IT 无外联或P2-003E现场通过，详见ADR-0038。 |
 
 ## 待决策事项
 

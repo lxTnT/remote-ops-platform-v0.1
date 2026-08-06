@@ -11,6 +11,8 @@ command -v docker >/dev/null 2>&1 || fail "docker is not installed"
 docker compose version >/dev/null 2>&1 || fail "docker compose plugin is not installed"
 command -v openssl >/dev/null 2>&1 || fail "openssl is not installed"
 command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is not installed"
+command -v curl >/dev/null 2>&1 || fail "curl is not installed"
+command -v ss >/dev/null 2>&1 || fail "ss is not installed"
 [[ -f .env ]] || fail ".env is missing; copy .env.example and fill controlled paths"
 [[ -f docker-compose.yml ]] || fail "docker-compose.yml is missing"
 
@@ -30,6 +32,9 @@ env_value() {
   value="${value%$'\r'}"
   printf '%s' "$value"
 }
+
+egress_evidence_value="$(env_value P2_003_INGRESS_EGRESS_EVIDENCE_FILE)"
+[[ -n "$egress_evidence_value" ]] || fail "P2_003_INGRESS_EGRESS_EVIDENCE_FILE is empty in .env"
 
 resolve_path() {
   local value="$1"
@@ -87,7 +92,9 @@ verify_cert() {
 verify_cert API_TLS_CERT_FILE API_TLS_CA_FILE api
 verify_cert GATEWAY_TLS_CERT_FILE GATEWAY_TLS_CA_FILE gateway
 
-docker compose config --quiet || fail "Compose configuration is invalid"
+COMPOSE=(docker compose --project-directory "$ROOT_DIR" --env-file "$ROOT_DIR/.env" -f "$ROOT_DIR/docker-compose.yml")
+"${COMPOSE[@]}" config --quiet || fail "Compose configuration is invalid"
+compose_config="$("${COMPOSE[@]}" config)" || fail "Compose configuration cannot be rendered"
 
 image_dir="${OFFLINE_IMAGE_DIR:-$ROOT_DIR/offline-images}"
 manifest="$image_dir/MANIFEST.json"
@@ -120,13 +127,89 @@ fi
 if awk '/^  gateway:/{flag=1} /^  [a-zA-Z0-9_-]+:/{if ($1 != "gateway:") flag=0} flag' docker-compose.yml | grep -q 'guac-backend'; then
   fail "Gateway must not join guac-backend"
 fi
-gateway_networks="$(awk '/^  gateway:/{flag=1; next} /^  [a-zA-Z0-9_-]+:/{if (flag) exit} flag && /networks:/{print}' docker-compose.yml)"
-grep -q 'gateway-db' <<<"$gateway_networks" || fail "Gateway must join gateway-db"
-grep -q 'remote-ops-control' <<<"$gateway_networks" || fail "Gateway must join remote-ops-control"
-grep -q 'guac-extension-control' <<<"$gateway_networks" || fail "Gateway must join guac-extension-control"
-if grep -q 'rdp-egress' <<<"$gateway_networks"; then fail "Gateway must not join rdp-egress"; fi
-extension_networks="$(awk '/^  guac-extension-control:/{flag=1; next} /^  [a-zA-Z0-9_-]+:/{if (flag) exit} flag' docker-compose.yml)"
-grep -q 'internal: true' <<<"$extension_networks" || fail "extension control network must be internal"
+service_block() {
+  local service="$1"
+  awk -v service="$service" '
+    $0 == "  " service ":" { flag=1; print; next }
+    flag && $0 ~ /^  [A-Za-z0-9_.-]+:/ { exit }
+    flag { print }
+  ' <<<"$compose_config"
+}
+
+network_block() {
+  local network="$1"
+  awk -v network="$network" '
+    $0 == "  " network ":" { flag=1; print; next }
+    flag && $0 ~ /^  [A-Za-z0-9_.-]+:/ { exit }
+    flag { print }
+  ' <<<"$compose_config"
+}
+
+has_service_network() {
+  local network="$1" block="$2"
+  grep -Eq "^[[:space:]]*(-[[:space:]]*)?${network}([[:space:]]*:[[:space:]]*(null)?[[:space:]]*)?$" <<<"$block"
+}
+
+gateway_networks="$(service_block gateway)"
+has_service_network gateway-db "$gateway_networks" || fail "Gateway must join gateway-db"
+has_service_network remote-ops-control "$gateway_networks" || fail "Gateway must join remote-ops-control"
+has_service_network guac-extension-control "$gateway_networks" || fail "Gateway must join guac-extension-control"
+has_service_network gateway-ingress "$gateway_networks" || fail "Gateway must join gateway-ingress"
+if has_service_network guac-backend "$gateway_networks" || has_service_network rdp-egress "$gateway_networks" || has_service_network operator-ingress "$gateway_networks"; then fail "Gateway must not join Guacamole/operator networks"; fi
+api_networks="$(service_block api)"
+has_service_network app-db "$api_networks" || fail "API must join app-db"
+has_service_network remote-ops-control "$api_networks" || fail "API must join remote-ops-control"
+has_service_network api-ingress "$api_networks" || fail "API must join api-ingress"
+if has_service_network guac-backend "$api_networks" || has_service_network rdp-egress "$api_networks" || has_service_network operator-ingress "$api_networks"; then fail "API must not join Guacamole/operator networks"; fi
+guacamole_networks="$(service_block guacamole)"
+has_service_network guac-backend "$guacamole_networks" || fail "Guacamole must join guac-backend"
+has_service_network operator-ingress "$guacamole_networks" || fail "Guacamole must join operator-ingress"
+has_service_network guac-extension-control "$guacamole_networks" || fail "Guacamole must join guac-extension-control"
+if has_service_network api-ingress "$guacamole_networks" || has_service_network gateway-ingress "$guacamole_networks" || has_service_network rdp-egress "$guacamole_networks"; then fail "Guacamole must not join API/Gateway/RDP networks"; fi
+gateway_migrate_block="$(service_block gateway-migrate)"
+has_service_network gateway-db "$gateway_migrate_block" || fail "gateway-migrate must join gateway-db"
+grep -Eq '^[[:space:]]+gateway-db:[[:space:]]*$' <<<"$gateway_migrate_block" \
+  || fail "gateway-migrate must depend on gateway-db"
+grep -Eq '^[[:space:]]+condition:[[:space:]]*service_healthy[[:space:]]*$' <<<"$gateway_migrate_block" \
+  || fail "gateway-migrate must wait for healthy gateway-db"
+for secret in gateway_db_password gateway_key control_key event_key; do
+  grep -Eq "^[[:space:]]*(-[[:space:]]*)?${secret}([[:space:]]*:|[[:space:]]*$)|^[[:space:]]*-[[:space:]]*source:[[:space:]]*${secret}[[:space:]]*$" <<<"$gateway_migrate_block" \
+    || fail "gateway-migrate is missing required Secret: $secret"
+done
+for forbidden_secret in remote-ops-control extension_key api_tls_ca gateway_tls_ca api_tls_cert api_tls_key proxmox_api_token proxmox_ca_bundle.crt guac_db_password guac_db_root_password feishu_app_secret feishu_base_app_token; do
+  if grep -Eq "^[[:space:]]*(-[[:space:]]*)?${forbidden_secret}([[:space:]]*:|[[:space:]]*$)|^[[:space:]]*-[[:space:]]*source:[[:space:]]*${forbidden_secret}[[:space:]]*$" <<<"$gateway_migrate_block"; then
+    fail "gateway-migrate receives forbidden Secret: $forbidden_secret"
+  fi
+done
+schema_block="$(service_block guac-schema)"
+grep -Eq "^[[:space:]]+user:[[:space:]]*['\"]?0:0['\"]?[[:space:]]*$" <<<"$schema_block" \
+  || fail "guac-schema must run as root for deterministic initialization"
+grep -Eq '^[[:space:]]+network_mode:[[:space:]]*none[[:space:]]*$' <<<"$schema_block" \
+  || fail "guac-schema must use network_mode: none"
+if grep -Eq '^[[:space:]]+networks:' <<<"$schema_block"; then
+  fail "guac-schema must not declare a Docker network"
+fi
+extension_networks="$(network_block guac-extension-control)"
+grep -Eq '^[[:space:]]*internal:[[:space:]]*true[[:space:]]*$' <<<"$extension_networks" || fail "extension control network must be internal"
+network_option() {
+  local block="$1" key="$2" value
+  value="$(sed -n "s/^[[:space:]]*${key}:[[:space:]]*//p" <<<"$block" | head -n 1)"
+  value="${value%$'\r'}"
+  value="${value//\"/}"
+  value="${value//\'/}"
+  value="${value//[[:space:]]/}"
+  printf '%s' "$value"
+}
+for network in api-ingress gateway-ingress operator-ingress; do
+  ingress_networks="$(network_block "$network")"
+  if grep -Eq '^[[:space:]]*internal:[[:space:]]*true[[:space:]]*$' <<<"$ingress_networks"; then
+    fail "$network must be non-internal for host port publishing"
+  fi
+  [[ "$(network_option "$ingress_networks" com.docker.network.bridge.enable_ip_masquerade)" == false ]] \
+    || fail "$network must disable bridge IP masquerading"
+  [[ "$(network_option "$ingress_networks" com.docker.network.bridge.enable_icc)" == false ]] \
+    || fail "$network must disable bridge inter-container connectivity"
+done
 if grep -nE '^[[:space:]]+-[[:space:]]*[^" ]*:3306:|^[[:space:]]+-[[:space:]]*[^" ]*:4822:' docker-compose.yml >/dev/null; then
   fail "database/guacd host port is forbidden"
 fi

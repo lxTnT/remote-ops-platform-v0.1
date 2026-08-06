@@ -18,6 +18,9 @@ function Fail([string]$Reason) {
 }
 
 if (-not (Test-Path $compose)) { Fail 'compose file is missing' }
+if (-not (Test-Path $EnvFile)) { Fail 'environment template is missing' }
+$envText = Get-Content -Raw -LiteralPath (Resolve-Path $EnvFile)
+if ($envText -notmatch '(?m)^P2_003_INGRESS_EGRESS_EVIDENCE_FILE=') { Fail 'egress evidence file variable is missing from the environment template' }
 $composeText = Get-Content -Raw -LiteralPath $compose
 $textExtensions = @('.yml', '.yaml', '.env', '.example', '.sh', '.ps1', '.md', '.json', '.txt')
 $allFiles = Get-ChildItem -LiteralPath $deployDir -Recurse -File | Where-Object {
@@ -36,14 +39,41 @@ if ($composeText -match '(?m)^\s+-\s*["'']?[^"'']*:4822:') { Fail 'guacd host po
 $gatewayBlock = [regex]::Match($composeText, '(?ms)^  gateway:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
 if ([string]::IsNullOrWhiteSpace($gatewayBlock)) { Fail 'gateway service block is missing' }
 if ($gatewayBlock -match 'guac-backend') { Fail 'gateway joins guac-backend' }
-if ($gatewayBlock -notmatch 'networks:\s*\[gateway-db, remote-ops-control, guac-extension-control\]') { Fail 'gateway network set is not exact' }
+if ($gatewayBlock -notmatch 'networks:\s*\[gateway-db, remote-ops-control, guac-extension-control, gateway-ingress\]') { Fail 'gateway network set is not exact' }
+$apiBlock = [regex]::Match($composeText, '(?ms)^  api:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^  sync-worker:)').Value
+if ([string]::IsNullOrWhiteSpace($apiBlock)) { Fail 'api service block is missing' }
+if ($apiBlock -notmatch 'networks:\s*\[app-db, remote-ops-control, api-ingress\]') { Fail 'api network set is not exact' }
 $guacamoleBlock = [regex]::Match($composeText, '(?ms)^  guacamole:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
 if ([string]::IsNullOrWhiteSpace($guacamoleBlock)) { Fail 'guacamole service block is missing' }
 if ($guacamoleBlock -notmatch 'networks:\s*\[guac-backend, operator-ingress, guac-extension-control\]') { Fail 'guacamole network set is not exact' }
 if ($guacamoleBlock -match 'app_db_password|gateway_db_password|gateway_key|control_key|event_key|api_tls_ca') { Fail 'guacamole receives an out-of-scope secret' }
 $migrationBlock = [regex]::Match($composeText, '(?ms)^  gateway-migrate:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
-if ($migrationBlock -match 'remote-ops-control|extension_key|gateway_key|control_key|event_key|api_tls_ca') { Fail 'gateway-migrate has excessive network or secrets' }
-if ($composeText -notmatch '(?m)^\s+guac-extension-control:\s*\{internal:\s*true\}') { Fail 'extension control network is not internal' }
+foreach ($forbiddenSecret in @('remote-ops-control','extension_key','api_tls_ca','gateway_tls_ca','api_tls_cert','api_tls_key','proxmox_api_token','proxmox_ca_bundle.crt','guac_db_password','guac_db_root_password','feishu_app_secret','feishu_base_app_token')) {
+    if ($migrationBlock -match [regex]::Escape($forbiddenSecret)) { Fail "gateway-migrate has forbidden network or secret: $forbiddenSecret" }
+}
+if ($migrationBlock -notmatch 'gateway_db_password|gateway_key|control_key|event_key') { Fail 'gateway-migrate is missing required Gateway migration secrets' }
+if ($composeText -notmatch '(?m)^  guac-extension-control:\s*\{[^}\r\n]*internal:\s*true[^}\r\n]*\}\s*$') { Fail 'extension control network is not internal' }
+foreach ($networkName in @('api-ingress', 'gateway-ingress', 'operator-ingress')) {
+    $networkBlock = [regex]::Match($composeText, "(?ms)^  ${networkName}:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:|^secrets:)").Value
+    if ([string]::IsNullOrWhiteSpace($networkBlock)) { Fail "$networkName network definition is missing" }
+    if ($networkBlock -match '(?m)^\s+internal:\s*true\s*$') { Fail "$networkName must be non-internal" }
+    if ($networkBlock -notmatch '(?m)^\s+com\.docker\.network\.bridge\.enable_ip_masquerade:\s*["'']?false["'']?\s*$') { Fail "$networkName must disable bridge IP masquerading" }
+    if ($networkBlock -notmatch '(?m)^\s+com\.docker\.network\.bridge\.enable_icc:\s*["'']?false["'']?\s*$') { Fail "$networkName must disable bridge inter-container connectivity" }
+}
+if ($apiBlock -notmatch 'ports:\s*\["127\.0\.0\.1:\$\{API_BIND_PORT:-8010\}:8443"\]') { Fail 'api must publish loopback-only host port' }
+if ($gatewayBlock -notmatch 'ports:\s*\["127\.0\.0\.1:\$\{GATEWAY_BIND_PORT:-8090\}:8443"\]') { Fail 'gateway must publish loopback-only host port' }
+if ($guacamoleBlock -notmatch 'ports:\s*\["127\.0\.0\.1:\$\{GUACAMOLE_BIND_PORT:-8180\}:8080"\]') { Fail 'guacamole must publish loopback-only host port' }
+$schemaBlock = [regex]::Match($composeText, '(?ms)^  guac-schema:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
+if ([string]::IsNullOrWhiteSpace($schemaBlock)) { Fail 'guac-schema service block is missing' }
+if ($schemaBlock -notmatch '(?m)^\s+user:\s*["'']?0:0') { Fail 'guac-schema must run as root for deterministic schema initialization' }
+if ($schemaBlock -notmatch '(?m)^\s+network_mode:\s*none') { Fail 'guac-schema must use network_mode: none' }
+if ($schemaBlock -match '(?m)^\s+networks:') { Fail 'guac-schema must not declare a Docker network' }
+$gatewayEntrypoint = Join-Path $deployDir 'scripts\gateway-entrypoint.sh'
+if (-not (Test-Path -LiteralPath $gatewayEntrypoint)) { Fail 'gateway entrypoint is missing' }
+$gatewayEntrypointText = Get-Content -Raw -LiteralPath $gatewayEntrypoint
+foreach ($secretName in @('gateway_key','control_key','event_key')) {
+    if ($gatewayEntrypointText -notmatch "read_secret /run/secrets/$secretName") { Fail "gateway entrypoint does not export migration secret: $secretName" }
+}
 
 foreach ($needle in @('app_db_password','gateway_key','control_key','event_key','extension_key','api_tls_ca','gateway_tls_ca','guac_connection_catalog')) {
     if ($composeText -notmatch [regex]::Escape($needle)) { Fail "required secret is missing: $needle" }
@@ -60,8 +90,19 @@ if ($composeText -match '(?i)(password|token|private[_-]?key)\s*:\s*[^$\r\n]+') 
 }
 
 if (Get-Command docker -ErrorAction SilentlyContinue) {
-    & docker compose --project-directory $deployDir --env-file $EnvFile -f $compose config --quiet
+    $renderedComposeText = (& docker compose --project-directory $deployDir --env-file $EnvFile -f $compose config 2>&1 | Out-String)
     if ($LASTEXITCODE -ne 0) { Fail 'docker compose config failed' }
+    $renderedSchemaBlock = [regex]::Match($renderedComposeText, '(?ms)^  guac-schema:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
+    if ([string]::IsNullOrWhiteSpace($renderedSchemaBlock)) { Fail 'rendered guac-schema service block is missing' }
+    if ($renderedSchemaBlock -notmatch '(?m)^\s+network_mode:\s*none') { Fail 'rendered guac-schema must use network_mode: none' }
+    if ($renderedSchemaBlock -match '(?m)^\s+networks:') { Fail 'rendered guac-schema must not declare a Docker network' }
+    foreach ($networkName in @('api-ingress', 'gateway-ingress', 'operator-ingress')) {
+        $renderedNetworkBlock = [regex]::Match($renderedComposeText, "(?ms)^  ${networkName}:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:|^secrets:)").Value
+        if ([string]::IsNullOrWhiteSpace($renderedNetworkBlock)) { Fail "rendered $networkName network definition is missing" }
+        if ($renderedNetworkBlock -match '(?m)^\s+internal:\s*true\s*$') { Fail "rendered $networkName must be non-internal" }
+        if ($renderedNetworkBlock -notmatch '(?m)^\s+com\.docker\.network\.bridge\.enable_ip_masquerade:\s*["'']?false["'']?\s*$') { Fail "rendered $networkName must disable bridge IP masquerading" }
+        if ($renderedNetworkBlock -notmatch '(?m)^\s+com\.docker\.network\.bridge\.enable_icc:\s*["'']?false["'']?\s*$') { Fail "rendered $networkName must disable bridge inter-container connectivity" }
+    }
 }
 
 Write-Output 'RESULT: PASS'

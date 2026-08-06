@@ -70,7 +70,7 @@ services:
       - api_tls_key
     depends_on:
       app-migrate: {condition: service_completed_successfully}
-    networks: [app-db, remote-ops-control]
+    networks: [app-db, remote-ops-control, api-ingress]
     ports: ["127.0.0.1:${API_BIND_PORT:-8010}:8443"]
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8443"]
     healthcheck:
@@ -150,8 +150,9 @@ services:
       GATEWAY_API_BASE_URL: https://api:8443
       GATEWAY_BROWSER_ALLOWED_ORIGINS: ${GATEWAY_BROWSER_ALLOWED_ORIGINS:-[]}
       GATEWAY_HANDOFF_ALLOWED_PATHS: ${GATEWAY_HANDOFF_ALLOWED_PATHS:-[]}
-    secrets: [gateway_db_password]
-    depends_on: [gateway-db]
+    secrets: [gateway_db_password, gateway_key, control_key, event_key]
+    depends_on:
+      gateway-db: {condition: service_healthy}
     networks: [gateway-db]
     command: ["alembic", "upgrade", "head"]
 
@@ -174,7 +175,7 @@ services:
     secrets: [gateway_db_password, gateway_key, control_key, event_key, extension_key, api_tls_ca, gateway_tls_cert, gateway_tls_key]
     depends_on:
       gateway-migrate: {condition: service_completed_successfully}
-    networks: [gateway-db, remote-ops-control, guac-extension-control]
+    networks: [gateway-db, remote-ops-control, guac-extension-control, gateway-ingress]
     ports: ["127.0.0.1:${GATEWAY_BIND_PORT:-8090}:8443"]
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8443"]
     healthcheck:
@@ -225,6 +226,8 @@ services:
   guac-schema:
     image: guacamole/guacamole:1.6.0
     restart: "no"
+    user: "0:0"
+    network_mode: none
     command: ["sh", "-ec", "if [ ! -s /schema/initdb.sql ]; then /opt/guacamole/bin/initdb.sh --mysql > /schema/initdb.sql; fi"]
     volumes: [guac-schema:/schema]
 
@@ -295,7 +298,29 @@ networks:
   remote-ops-control: {internal: true}
   guac-extension-control: {internal: true}
   guac-backend: {internal: true}
-  operator-ingress: {}
+  # The Guacamole operator host port also requires a non-internal bridge.
+  # Disable default NAT/ICC here as defense-in-depth; the company host
+  # firewall/DOCKER-USER policy remains the final egress gate.
+  operator-ingress:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+      com.docker.network.bridge.enable_icc: "false"
+  # Dedicated non-internal bridge networks are used only for loopback-published
+  # API/Gateway host ingress. They are intentionally separate from the
+  # Guacamole operator and backend networks. Masquerading and ICC are disabled
+  # as defense-in-depth; company host firewall/DOCKER-USER evidence is still
+  # required because non-internal does not mean no-egress.
+  api-ingress:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+      com.docker.network.bridge.enable_icc: "false"
+  gateway-ingress:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+      com.docker.network.bridge.enable_icc: "false"
   rdp-egress: {internal: true}
 
 secrets:

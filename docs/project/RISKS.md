@@ -1,6 +1,6 @@
 # 项目风险登记册
 
-更新时间：2026-08-02
+更新时间：2026-08-07
 
 概率/影响：高、中、低
 
@@ -34,6 +34,8 @@
 | R-026 | P2-003C本地实现与公司运行时行为存在差异 | 中 | 高 | 本地SQLite/ Fake/离线测试通过，但MySQL 8.4锁竞争、Compose网络、Worker重启或真实Guacamole路径失败 | P2-003D建立完整运行时与单一离线包；P2-003E在公司Ubuntu取得脱敏MySQL、Gateway、Guacamole和重试恢复证据；现场证据前保持OPEN | OPEN |
 | R-027 | ADR-0034的“Gateway only remote-ops-control”文字与Gateway自有持久化数据库的最小网络实现存在歧义 | 中 | 高 | ADR-0035已接受并冻结专用`gateway-db`与控制面分离；公司运行时网络集合、Secret作用域和重启行为尚未取得脱敏证据 | 在P2-003E/P2-003D现场执行中验证Gateway不在`guac-backend`/`rdp-egress`、网络集合恰当、Secret最小权限和迁移/重启恢复；证据前保持OPEN | OPEN |
 | R-028 | 生产扩展与Gateway之间的handoff/事件控制面在公司运行时尚未证明 | 高 | 高 | 本机已具备生产JAR、ticket Cookie、扩展兑换接口、事件接口和受控catalog；仍没有真实JAR加载、浏览器连接和生命周期闭环 | ADR-0036已接受；由P2-003E验证真实 redeem/connect/disconnect、重复事件、重连、重试和释放；现场证据前保持OPEN | OPEN |
+| R-029 | P2-003冻结候选在公司运行时暴露宿主入口、迁移初始化和验证器缺陷 | 高 | 高 | API/Gateway容器内健康但主机无8010/8090监听；现场需手工补Gateway Secret、Schema权限和脚本解析逻辑后才能继续 | 按ADR-0038修复专用Ingress、最小迁移Secret、可重复Schema初始化和实际运行时门禁；本机隔离真实容器回归已通过但不关闭现场风险；旧包及现场临时修改作废，修复完成并重包前保持OPEN | OPEN |
+| R-030 | API/Gateway/Guacamole专用Ingress为非internal bridge，默认Docker NAT可能扩大容器外联 | 高 | 高 | 非internal bridge为宿主端口发布所需；默认`enable_ip_masquerade=true`时容器可能经宿主机外联，单服务成员和回环HostPort不能证明无外联 | Compose固定三个入口网络`enable_ip_masquerade=false`、`enable_icc=false`；现场检查实际网络options和单成员，并取得IT批准的DOCKER-USER/主机防火墙或无外联探针证据；证据前保持OPEN | OPEN |
 
 ## 风险评审规则
 

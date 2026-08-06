@@ -1,6 +1,6 @@
 # 项目路线图
 
-更新时间：2026-08-03
+更新时间：2026-08-07
 项目阶段：Phase 2 — 工作空间闭环
 
 ## 总体目标
@@ -51,7 +51,7 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
 - P2-001 本地工作空间调度与租约闭环已实现并合入主线 `c76b985`，覆盖事务、状态机、并发保护、持久化幂等、孤立会话保护和审计。
 - P2-001 的公司 Ubuntu MySQL 8.4 双连接竞争、迁移回归和状态检查已通过，任务关闭；P2-002 Proxmox 状态适配器和 P2-003 Guacamole 会话适配器按独立任务推进，不在 P2-001 中静默混入。
 - P2-002 Proxmox 只读状态适配器已合入主线 `6efb353`，覆盖外部快照、管理员刷新、失败保留和新租约 fail-closed 门禁；公司 Proxmox 只读 Token、网络/证书和 MySQL 8.4 现场验证仍为 FOLLOW_UP。
-- P2-003 已按D-034拆分为P2-003A～E：应用侧窄协议 provider、Gateway票据/事件服务、Guacamole 1.6.0生产扩展和Compose/离线交付门禁已形成并通过个人电脑验证；Gateway 27 passed、backend 135 passed/10 skipped、Java Maven test/package和P2-003D静态门禁通过。D-036/D-037及ADR-0035/0036已接受；A～D范围已冻结，镜像/JAR/Manifest和唯一ZIP已绑定同一完整源码SHA。真实公司 Ubuntu/Guacamole/MySQL 8.4 受控证据仍为 FOLLOW_UP。
+- P2-003 已按D-034拆分为P2-003A～E：应用侧窄协议 provider、Gateway票据/事件服务、Guacamole 1.6.0生产扩展和Compose/离线交付门禁已形成并通过个人电脑验证；Gateway 27 passed、backend 135 passed/10 skipped、Java Maven test/package和P2-003D静态门禁通过。公司 Ubuntu 执行冻结候选时暴露 API/Gateway 宿主入口未监听、迁移 Secret/schema 初始化和实际验证器门禁缺陷；修复范围登记 ADR-0038/D-038，三个非internal ingress bridge的潜在外联另记 R-030，旧候选及现场临时修改作废。2026-08-07本机隔离真实容器回归已通过（干净启动、迁移、schema隔离、三入口 options/成员、回环端口及宿主/容器TLS）；该结果不替代公司 Ubuntu `validate`、IT 无外联证据或正式包验收。修复代码、台账和任务书仍需冻结并只生成一个最终ZIP，完成公司门禁后才可进入 P2-003E。
 
 ## 阶段控制原则
 
