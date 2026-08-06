@@ -18,6 +18,9 @@ resolve_path() {
   if [[ "$value" = /* ]]; then printf '%s' "$value"; else printf '%s/%s' "$ROOT_DIR" "$value"; fi
 }
 
+project_name="$(env_value COMPOSE_PROJECT_NAME)"
+project_name="${project_name:-$(basename "$ROOT_DIR")}"
+
 "${COMPOSE[@]}" config --quiet || fail "Compose configuration is invalid"
 "${COMPOSE[@]}" ps -a
 
@@ -50,6 +53,20 @@ case "$schema_networks" in
   ""|none) ;;
   *) fail "guac-schema unexpectedly has Docker networks: $schema_networks" ;;
 esac
+schema_volume="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/schema"}}{{.Name}}{{end}}{{end}}' "$schema_id" | tr -d '\r')"
+[[ -n "$schema_volume" ]] || fail "guac-schema schema volume is missing"
+docker run --rm --network none -v "${schema_volume}:/schema:ro" --entrypoint sh guacamole/guacamole:1.6.0 \
+  -ec 'test -s /schema/initdb.sql' \
+  || fail "guac-schema initdb.sql is missing or empty"
+# Restart the completed one-shot container to prove the existing valid schema
+# path is idempotent, rather than only proving an empty-volume initialization.
+docker start -a "$schema_id" >/dev/null \
+  || fail "guac-schema did not exit successfully on an existing schema volume"
+schema_exit_code="$(docker inspect -f '{{.State.ExitCode}}' "$schema_id")"
+[[ "$schema_exit_code" == 0 ]] || fail "guac-schema rerun failed (exit $schema_exit_code)"
+docker run --rm --network none -v "${schema_volume}:/schema:ro" --entrypoint sh guacamole/guacamole:1.6.0 \
+  -ec 'test -s /schema/initdb.sql' \
+  || fail "guac-schema initdb.sql became empty after idempotent rerun"
 
 # Network invariants are checked from Docker's actual container metadata.
 api_id="$("${COMPOSE[@]}" ps -q api)"
@@ -57,15 +74,23 @@ gateway_id="$("${COMPOSE[@]}" ps -q gateway)"
 guacamole_id="$("${COMPOSE[@]}" ps -q guacamole)"
 
 network_suffixes() {
-  docker inspect -f '{{range $name, $value := .NetworkSettings.Networks}}{{printf "%s\n" $name}}{{end}}' "$1" \
-    | sed 's/\r$//' | sed '/^[[:space:]]*$/d' | sed -E 's/^[^_]+_//' | sort -u
+  local network
+  while IFS= read -r network; do
+    network="${network%$'\r'}"
+    [[ -n "$network" ]] || continue
+    if [[ "$network" == "${project_name}_"* ]]; then
+      printf '%s\n' "${network#${project_name}_}"
+    else
+      printf '%s\n' "$network"
+    fi
+  done < <(docker inspect -f '{{range $name, $value := .NetworkSettings.Networks}}{{printf "%s\n" $name}}{{end}}' "$1") | sort -u
 }
 
 assert_network_set() {
   local service="$1" id expected actual
   shift
-  id="$("${COMPOSE[@]}" ps -q "$service")"
-  [[ -n "$id" ]] || fail "service has no running container: $service"
+  id="$("${COMPOSE[@]}" ps -aq "$service" | head -n 1)"
+  [[ -n "$id" ]] || fail "service has no container: $service"
   expected="$(printf '%s\n' "$@" | sed 's/\r$//' | sed '/^[[:space:]]*$/d' | sort -u)"
   actual="$(network_suffixes "$id")"
   [[ "$actual" == "$expected" ]] || fail "$service network set mismatch (expected: $expected; actual: $actual)"
