@@ -1,6 +1,6 @@
 # P2-003 公司交付与执行说明
 
-状态：`模板；待范围冻结后由打包脚本注入版本和源码提交`
+状态：`随冻结包发布；版本、源码提交和外层SHA以包根级文件为准`
 
 本文只说明把**一个最终 ZIP**从个人开发电脑传到公司工作机，再在公司 Ubuntu
 24.04 VM 上执行的方式。真实密码、Token、CA、证书、连接目录和医院信息只在公司
@@ -85,9 +85,10 @@ bash deploy/p2-003/scripts/ubuntu-deploy.sh status
 bash deploy/p2-003/scripts/ubuntu-deploy.sh validate
 ```
 
-每一步都必须看到 `RESULT: PASS`。`validate` 还必须证明 API/Gateway 的实际 Docker
-HostPort、`ss` 回环监听、带 CA 的服务名 HTTPS `/health` 请求，以及三个入口 bridge 的
-options/成员；仅有容器内部健康不能通过。无外联证据仍由公司 IT 门禁单独确认，不能由
+每一步都必须看到 `RESULT: PASS`。`validate` 还必须证明 API 8443→8010、Gateway
+8443→8090、Guacamole 8080→8180 的实际 Docker HostConfig/NetworkSettings 绑定、
+`docker compose port` 和 `ss` 回环监听，带 CA 的 API/Gateway 服务名 HTTPS `/health`
+请求，以及三个入口 bridge 的 options/成员；仅有容器内部健康不能通过。无外联证据仍由公司 IT 门禁单独确认，不能由
 静态 Compose 检查替代。
 任一步失败，停止并回传脱敏的 `RESULT`、错误
 分类、包版本和源码提交；不得自行修改 Compose、镜像或脚本来绕过门禁。
