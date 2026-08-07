@@ -32,6 +32,17 @@ foreach ($file in $allFiles) {
     if ($bytes -contains 13) { Fail "CRLF detected in $($file.FullName)" }
 }
 
+$runtimeValidateScript = Join-Path $deployDir 'scripts\ubuntu-validate.sh'
+if (-not (Test-Path -LiteralPath $runtimeValidateScript)) { Fail 'runtime validate script is missing' }
+$runtimeValidateText = Get-Content -Raw -LiteralPath $runtimeValidateScript
+$extensionMembersLine = [regex]::Match($runtimeValidateText, '(?m)^extension_members=.*$').Value
+$expectedMembersLine = [regex]::Match($runtimeValidateText, '(?m)^expected_members=.*$').Value
+foreach ($line in @($extensionMembersLine, $expectedMembersLine)) {
+    if ($line -notmatch "sed 's/\\r\$//'" -or $line -notmatch "sed '/\^\[\[:space:\]\]\*\$/d'" -or $line -notmatch 'sort -u') {
+        Fail 'extension control member comparison must normalize CRLF, blank lines, and ordering'
+    }
+}
+
 if ($composeText -match '(?m)^\s+env_file\s*:') { Fail 'env_file is forbidden' }
 if ($composeText -match '(?m)^\s+-\s*["'']?[^"'']*:3306:') { Fail 'database host port is published' }
 if ($composeText -match '(?m)^\s+-\s*["'']?[^"'']*:4822:') { Fail 'guacd host port is published' }

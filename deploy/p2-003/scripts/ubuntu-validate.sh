@@ -103,8 +103,8 @@ assert_network_set gateway-migrate gateway-db
 
 extension_network="$(docker network ls --filter label=com.docker.compose.network=guac-extension-control --format '{{.Name}}' | head -n 1)"
 [[ -n "$extension_network" ]] || fail "guac-extension-control network is missing"
-extension_members="$(docker network inspect -f '{{range $id, $container := .Containers}}{{printf "%s\n" $id}}{{end}}' "$extension_network" | sort)"
-expected_members="$(printf '%s\n' "$gateway_id" "$guacamole_id" | sort)"
+extension_members="$(docker network inspect -f '{{range $id, $container := .Containers}}{{printf "%s\n" $id}}{{end}}' "$extension_network" | sed 's/\r$//' | sed '/^[[:space:]]*$/d' | sort -u)"
+expected_members="$(printf '%s\n' "$gateway_id" "$guacamole_id" | sed 's/\r$//' | sed '/^[[:space:]]*$/d' | sort -u)"
 [[ "$extension_members" == "$expected_members" ]] || fail "extension control network has unexpected members"
 
 assert_ingress_network() {
