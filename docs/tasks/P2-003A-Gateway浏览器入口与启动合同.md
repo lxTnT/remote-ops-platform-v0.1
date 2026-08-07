@@ -312,25 +312,28 @@ connection ID 或 API key。初次兑换流程如下：
 3. Gateway 调用 4.2.1 authorize；成功后在本地事务中创建随机
    `browser_session_id`（只存摘要）和 `browser_ticket`（只存摘要），把本地 launch
    置为 `REDEEM_PENDING`，再调用 4.2.2 commit。commit 成功后将 ticket 置为 `READY`，
-   以 `Secure; HttpOnly; SameSite=Strict` Cookie 绑定浏览器 session，并返回：
+   以 `Secure; HttpOnly; SameSite=Strict` Cookie 分别绑定逻辑 browser session 和短期
+   ticket，并返回：
 
    ```http
    303 See Other
-   Location: /v1/browser/sessions/<opaque-browser-ticket>
+   Location: /v1/browser/handoff
    Cache-Control: no-store
    ```
 
-   commit 之前任何 ticket 都不能出现在响应、日志或 redirect 中。
+   ticket 不得出现在响应 body、日志、URL、redirect path 或 fragment；commit之前更不得
+   产生或写入浏览器可用 ticket。
 
-4. 浏览器 `GET /v1/browser/sessions/{browser_ticket}`。Gateway 在固定锁内把 `READY`
-   ticket 原子标记为 `CONSUMED`，然后跳转到固定 allowlist 的 Guacamole 浏览器入口。
+4. 浏览器 `GET /v1/browser/handoff`。Gateway 从两个 HttpOnly Cookie 查找逻辑 session
+   和 ticket，在固定锁内把 `READY` ticket 原子标记为 `CONSUMED`，然后跳转到固定
+   allowlist 的 Guacamole 浏览器入口。
    消费时机是“已通过 API commit 且 Gateway 首次决定交给 Guacamole 时”；不会因浏览器
    尚未收到 303 响应而重新生成连接。`CONSUMED` 记录必须保留 browser session 绑定和
    固定 handoff 结果摘要，以支持同 Cookie 的 GET 恢复。
 
-5. 如果 GET 响应丢失，持有相同 HttpOnly browser-session Cookie 的同一浏览器重试
-   同一 ticket，在 ticket TTL 内可重放**同一个固定跳转**；该重放不创建第二个
-   browser session 或 tunnel。无 Cookie、不同 Cookie、不同 ticket 均返回
+5. 如果 GET 响应丢失，持有相同 HttpOnly session/ticket Cookie 的同一浏览器重试
+   固定 handoff path，在 ticket TTL 内可重放**同一个固定跳转**；该重放不创建第二个
+   browser session 或 tunnel。无 Cookie、不同 Cookie 均返回
    `GUACAMOLE_SESSION_CONFLICT`，不泄露 ticket 是否存在。
 
 `browser_ticket` 是 Gateway 生成的短期 handoff bearer，不等同于 Guacamole 管理
@@ -350,20 +353,20 @@ Content-Type: application/json
 ```
 
 Gateway 由 Cookie 查找逻辑 browser session，生成新的 `operation=RECONNECT` claim，
-并按 authorize→本地 ticket→commit 顺序返回新的
-`Location: /v1/browser/sessions/<reconnect-ticket>`。相同 Cookie + 相同
+并按 authorize→本地 ticket→commit 顺序把新短期 ticket 写入 HttpOnly Cookie，再返回
+固定 `Location: /v1/browser/handoff`。相同 Cookie + 相同
 `reconnect_attempt_id` 重试返回同一 redirect；不同 attempt、缺 Cookie 或 Cookie
 已过期均不创建新 launch。
 
 | 场景 | 处理 | 稳定结果 |
 |---|---|---|
 | 首次 reference + 新 attempt | authorize→commit→创建一个逻辑 browser session | 303；仅一个初始 ticket |
-| 同 reference + 同 attempt 重试（POST 响应丢失） | 返回原 authorization/同一 ticket redirect，不新建 claim/session | 303；安全恢复 |
+| 同 reference + 同 attempt 重试（POST 响应丢失） | 返回原 authorization/更新同一 ticket Cookie并固定redirect，不新建claim/session | 303；安全恢复 |
 | 同 reference + 不同 attempt | 不再发新 ticket，不触发第二个 tunnel | 409 `GUACAMOLE_SESSION_CONFLICT` |
-| ticket GET 首次成功 | `READY→CONSUMED`，交给固定 Guacamole 入口 | 仅一次逻辑 handoff |
-| ticket GET 响应丢失 | 同 Cookie、同 ticket 重放原固定 redirect | 200/303；不新建 tunnel |
+| 固定 handoff 首次成功 | `READY→CONSUMED`，交给固定 Guacamole入口 | 仅一次逻辑handoff |
+| handoff 响应丢失 | 同 Cookie重放原固定redirect | 200/303；不新建tunnel |
 | ticket 过期、claim 过期或 API 已撤销 | 不创建/不返回 ticket | 409 `GUACAMOLE_LAUNCH_EXPIRED` |
-| redeem/GET 来源不在 allowlist 或含 redirect 参数 | 拒绝并审计 | 403 `BROWSER_ORIGIN_FORBIDDEN` |
+| redeem/handoff来源不在allowlist或含redirect参数 | 拒绝并审计 | 403 `BROWSER_ORIGIN_FORBIDDEN` |
 | connect 后断开，仍在 P2-001 grace 内 | **同一 launch_reference、同一逻辑 browser session**；生成新的短期 reconnect ticket 和新的 Guacamole tunnel/session ID，不再调用 INITIAL_REDEEM | 由 API `operation=RECONNECT` 授权；租约 `DISCONNECTED→IN_USE` |
 | 断线 grace 内浏览器 Cookie 丢失 | 不接受新 attempt，不把 launch 当成新入口 | 409 `GUACAMOLE_SESSION_CONFLICT`；按受控释放/重新获取处理 |
 | grace 或 launch TTL 已过 | 不允许 reconnect；不延长 launch/reference | 409 `GUACAMOLE_LAUNCH_EXPIRED` |
@@ -476,8 +479,8 @@ browser session，并告警，不得留下 API 不知情的可用 tunnel。
 | 已获取租约，尚未 launch | 无 | 无 | 无 | `LEASED` | 仅持有人可 launch；不能从 Gateway 事件直接创建会话 |
 | API 已持久化并接受 launch | `PENDING` | 无/`ISSUED` | 无 | `LEASED` | 可用原 key/reference 重放或受限重试；不标 `IN_USE` |
 | API 授权但未 commit | `PENDING` | `AUTHORIZED` | 无 | `LEASED`/`DISCONNECTED` | claim 未过期前普通 release 被锁序保护；commit 失败即取消 |
-| commit 成功、尚未 GET | `PENDING` | `COMMITTED`；ticket `READY` | 无 | `LEASED`/`DISCONNECTED` | 票据可一次 handoff；释放必须取消/等待 claim，不得释放后跳转 |
-| ticket 首次 GET | `PENDING` | ticket `CONSUMED` | 无 | `LEASED`/`DISCONNECTED` | 仅固定 Guacamole 入口；connect 事件前不进入 `IN_USE` |
+| commit成功、尚未handoff | `PENDING` | `COMMITTED`；ticket `READY`且仅在HttpOnly Cookie | 无 | `LEASED`/`DISCONNECTED` | ticket可一次handoff；释放必须取消/等待claim，不得释放后跳转 |
+| 固定handoff首次GET | `PENDING` | ticket `CONSUMED` | 无 | `LEASED`/`DISCONNECTED` | 仅固定Guacamole入口；connect事件前不进入`IN_USE` |
 | 认证 connect 首次到达 | `CONNECTED` | claim `CONSUMED` | 新建且未断开 | `IN_USE` | `mark_in_use` 同事务；活动会话阻止普通 release |
 | 连接断开 | `CONNECTED` | 逻辑 browser session 保留 | 设置 `disconnected_at`/脱敏 reason | `DISCONNECTED` | 进入 P2-001 grace；同 reference 新 reconnect ticket 可重新 connect |
 | 用户 release 且仍有活动会话 | `CONNECTED` | claim/session 保留 | 仍活动 | `RELEASING` | 等 disconnect；普通 release 不得删除活动会话 |
@@ -571,7 +574,7 @@ Guacamole 私有 API、HTTP 管理端点或 Token 字段写入生产代码或交
 | P2-003A-AUTH-001 | control key 缺失/错误、authorize 字段和响应 | 计划 `gateway/tests/test_launch_authorization.py::test_control_auth`; 本地 `tools/p2-003a-contract-check.ps1`（计划） | 401 `GUACAMOLE_CONTROL_UNAUTHORIZED`；无 claim |
 | P2-003A-RACE-001 | authorize/commit 与普通 release、force-release、过期并发 | 计划 `gateway/tests/test_launch_authorization_races.py`; 计划 MySQL 双连接脚本 `tools/p2-003a-mysql-concurrency.ps1` | 锁序一致；只出现“commit 成功未释放”或“释放成功且 commit 过期” |
 | P2-003A-REDEEM-001 | 首次 redeem、不同 attempt、重复 POST | 计划 `gateway/tests/test_browser_redeem.py::test_single_redeem`; 计划 `tools/p2-003a-contract-check.ps1` | 一个 claim/session/ticket；409 统一为 conflict |
-| P2-003A-GET-001 | ticket 首次 GET 消费、GET 响应丢失后同 Cookie 重放 | 计划 `gateway/tests/test_browser_ticket_recovery.py`; 计划 `curl -i` 固定占位端点 | `READY→CONSUMED` 一次；重放同 redirect，不新建 tunnel |
+| P2-003A-GET-001 | 固定 handoff 首次 GET 消费、响应丢失后同 Cookie 重放 | 计划 `gateway/tests/test_browser_ticket_recovery.py`; 计划 `curl -i` 固定 handoff端点 | `READY→CONSUMED` 一次；重放同 redirect，不新建 tunnel |
 | P2-003A-RECONNECT-001 | `DISCONNECTED` grace 内同逻辑 session 重连 | 计划 `gateway/tests/test_browser_reconnect.py`; 现有 `docs/development/P2-003-Guacamole-controlled-runbook.md` 第 3 节 | 新 reconnect ticket/tunnel/session ID；同 launch/reference；租约回 `IN_USE` |
 | P2-003A-RECONNECT-002 | grace/launch TTL 后重连、Cookie 丢失 | 计划 `gateway/tests/test_browser_reconnect.py` | 409 统一为 `GUACAMOLE_LAUNCH_EXPIRED` 或 conflict；不产生新 launch |
 | P2-003A-OUTBOX-001 | 唯一 event key、同 key body hash 冲突、原子入队 | 计划 `gateway/tests/test_event_outbox.py::test_unique_event_key`; 计划 MySQL schema/约束脚本 | 一个 event_id；body 冲突进入 dead-letter/告警 |

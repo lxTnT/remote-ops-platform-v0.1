@@ -59,11 +59,22 @@ case "${1:-}" in
     run_preflight
     bash "$ROOT_DIR/scripts/p2-003e-precheck.sh"
     ;;
+  bootstrap-admin)
+    run_preflight
+    "${COMPOSE[@]}" --profile admin run --rm admin-cli
+    ;;
+  sync-now)
+    run_preflight
+    "${COMPOSE[@]}" restart sync-worker
+    echo "RESULT: PASS"
+    echo "ACTION: sync-now"
+    echo "NOTE: inspect sync-worker through the controlled status API or redacted company logs; do not copy source payloads or credentials"
+    ;;
   rollback)
     bash "$ROOT_DIR/scripts/rollback.sh"
     ;;
   *)
-    echo "Usage: $0 {preflight|config|load-images|deploy|status|logs [N]|validate|p2-003e-precheck|rollback}"
+    echo "Usage: $0 {preflight|config|load-images|deploy|status|logs [N]|validate|p2-003e-precheck|bootstrap-admin|sync-now|rollback}"
     exit 2
     ;;
 esac

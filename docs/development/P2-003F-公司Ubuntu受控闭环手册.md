@@ -1,0 +1,422 @@
+# P2-003F 公司 Ubuntu 受控闭环手册
+
+状态：`PENDING_COMPANY_EXECUTION`
+适用环境：公司 Ubuntu 24.04、公司工作机浏览器、当前 P2-003 Compose 项目
+最后本地验证：待 P2-003F 主线复审完成后更新
+前置任务：P2-003D / P2-003E 已标记 `BLOCKED_BY_P2_003F`
+
+本手册定义从**空的 P2-003 `app-mysql`**到一次真实、可审计的 Guacamole
+浏览器闭环的唯一操作路径。它不允许复制其他 Compose 项目的数据卷，也不允许
+直接写 `hospitals` 或其他业务表。真实医院、地址、证书、账号、密码、Token、目录
+参数和原始响应只留在公司受控环境，不得回传个人开发电脑。
+
+本手册不会生成或传输交付包。只有 P2-003F 代码、测试、台账和审查全部冻结后，才可
+按发布清单生成**唯一**正式 ZIP，并将本手册随包交付。
+
+## 0. 角色、边界与预期结果
+
+| 角色 | 允许操作 | 不允许操作 |
+| --- | --- | --- |
+| 公司 IT/安全 | 批准并实施最小 Feishu HTTPS、Windows RDP 和浏览器入口规则；出具脱敏证据 | 把真实规则、目标或代理凭据写入 Git/包/回传日志 |
+| 平台管理员 | 通过平台 CLI/API 创建本地账号、测试环境、实例和操作员；执行只读 PVE refresh | 手工写医院主数据、复制旧 MySQL 卷、绕过预检 |
+| 测试操作员 | 从工作机浏览器登录受控页面、完成首次改密、执行真实 connect/disconnect | 使用管理员账号做浏览器连接、把 ticket/密码放入 URL |
+| 项目经理 | 审查脱敏 PASS/FAIL 证据、决定是否关闭 P2-003E | 将本机/离线结果表述为公司现场通过 |
+
+只有下列链路全部成立，P2-003E 才可以开始：
+
+```text
+Feishu Base → sync-worker → P2-003 app-mysql
+管理员本地安全登录 → API → TEST/DEDICATED/ENABLED 环境和 AVAILABLE 实例
+API → 只读 Proxmox refresh → 当前 RUNNING 快照
+工作机浏览器 HTTPS → Nginx → API / Gateway / Guacamole → guacd → 已批准 Windows RDP
+```
+
+## 1. 首次部署与受控网络输入
+
+在最终包解压目录执行。以下示例只使用本地变量，不会打印公司敏感输入：
+
+```bash
+export P2_ROOT=/opt/remote-ops-platform/p2-003-v<最终版本>
+cd "$P2_ROOT"
+install -d -m 700 deploy/p2-003/runtime/acceptance deploy/p2-003/runtime/results
+```
+
+先按 `deploy/p2-003/README.md` 和 `docs/delivery/P2-003-DELIVERY-TO-COMPANY.md`
+完成离线镜像、Secret、内部 TLS、PVE CA/Token、扩展 JAR 和连接目录准备。再确认
+`.env` 中下列值的**来源、放置和失败处理**：
+
+| 配置 | 来源/填写者 | 作用 | 验证与失败处理 |
+| --- | --- | --- | --- |
+| `APP_FEISHU_BASE_FIELD_MAPPING` | 飞书 Base 管理员：左侧为平台固定 canonical key，右侧为当前 Base 字段名 | sync-worker 解释医院记录 | 缺 `record_id`、`external_hospital_id`、`name`、`region`、`source_status`、`source_updated_at` 时 readiness FAIL；修改后重启 `sync-worker` 并再次检查同步状态。 |
+| `APP_FEISHU_SYNC_PAGE_SIZE` / `TIMEOUT_SECONDS` / `MAX_RETRIES` / `INTERVAL_SECONDS` | 平台管理员，按受控测试确定 | 同步分页、超时、重试和周期 | 非法配置由 Compose/应用拒绝；来源不可用时保留最后成功缓存，不直接修改医院表。 |
+| `P2_003_FEISHU_EGRESS_EVIDENCE_FILE` | 公司 IT/安全 | 证明仅 sync-worker 可走获批 Feishu HTTPS 出口 | 文件缺失或非 PASS，`validate` 必须失败。 |
+| `P2_003_RDP_EGRESS_EVIDENCE_FILE` | 公司 IT/安全 | 证明仅 guacd 可到获批 Windows RDP 目标 | 文件缺失或非 PASS，`validate` 必须失败。 |
+| `P2_003_INGRESS_EGRESS_EVIDENCE_FILE` | 公司 IT/安全 | 证明三个 loopback ingress bridge 未被扩大为任意外联 | 文件缺失或非 PASS，`validate` 必须失败。 |
+| `APP_CORS_ORIGINS`、`GATEWAY_BROWSER_ALLOWED_ORIGINS`、`GATEWAY_GUACAMOLE_BROWSER_ORIGIN` | 平台管理员，取自本手册第 2 节 Nginx HTTPS origin | Cookie 写操作 CSRF、Gateway browser redeem 和 Guacamole redirect 的同源边界 | 三者必须为同一个精确 `https://` origin；不一致会 403/拒绝 handoff，不得关闭 CSRF 或 Secure Cookie。 |
+| `GATEWAY_HANDOFF_ALLOWED_PATHS` | 平台管理员 | 固定 Gateway handoff 目标 | P2-003E 仅允许 `["/guacamole/"]`。 |
+| `APP_P2_003E_ACCEPTANCE_UI_ENABLED` | 平台管理员 | 只在现场验收期间开启受控登录/浏览器页 | 默认为 `false`；验收结束后设回 `false` 并重建 API。 |
+
+公司 IT/安全先在三个 `.env` 指定路径创建脱敏证据文件。可从下列模板复制，保留
+`RESULT`、`METHOD` 和无敏感内容的 `APPROVAL_REF` 三行；真实防火墙规则、代理地址、
+目标、IP、Token 和日志不进入这些文件：
+
+```bash
+install -m 600 deploy/p2-003/runtime-results/ingress-egress-gate.txt.example \
+  deploy/p2-003/runtime/results/ingress-egress-gate.txt
+install -m 600 deploy/p2-003/runtime-results/feishu-egress-gate.txt.example \
+  deploy/p2-003/runtime/results/feishu-egress-gate.txt
+install -m 600 deploy/p2-003/runtime-results/rdp-egress-gate.txt.example \
+  deploy/p2-003/runtime/results/rdp-egress-gate.txt
+```
+
+`feishu-egress` 只允许 `sync-worker` 作为成员，`rdp-egress` 只允许 `guacd` 作为成员。
+Docker 只限制成员，并**不**构成目标 allowlist；公司侧必须以批准的主机防火墙、
+`DOCKER-USER` 或等效批准代理控制目标。禁止让 API、Gateway、Guacamole 或数据库
+加入这两张网络，也禁止把 Feishu Secret 注入这些服务。
+
+启动前执行：
+
+```bash
+bash deploy/p2-003/scripts/ubuntu-deploy.sh preflight
+bash deploy/p2-003/scripts/ubuntu-deploy.sh load-images
+bash deploy/p2-003/scripts/ubuntu-deploy.sh deploy
+bash deploy/p2-003/scripts/ubuntu-deploy.sh status
+bash deploy/p2-003/scripts/ubuntu-deploy.sh validate
+```
+
+每一步必须显示 `RESULT: PASS`。任一步失败时停止，回传仅脱敏的错误类别、包版本和
+时间；不得改 Compose、开放 `0.0.0.0` 端口或跳过验证器。
+
+## 2. 公司工作机浏览器 HTTPS 入口
+
+将 `deploy/p2-003/nginx/remote-ops-p2-003.conf.template` 复制到公司 Ubuntu 的
+`/etc/nginx/conf.d/remote-ops-p2-003.conf`，仅在公司环境替换所有
+`__UPPERCASE_PLACEHOLDER__`。详见同目录 `README.md` 的证书来源、路径、Nginx
+WebSocket 和失败分支。
+
+Nginx 通过本机回环访问：API `8010`、Gateway `8090`、Guacamole `8180`（端口以
+`.env` 为准）。它必须验证 API/Gateway 的内部 CA，浏览器必须信任浏览器证书的 CA。
+容器端口仍只能为 `127.0.0.1`，禁止把 API/Gateway/Guacamole 直接暴露给工作机。
+
+配置完成后：
+
+```bash
+sudo nginx -t
+sudo systemctl reload nginx
+sudo ss -lntp | grep ':443'
+```
+
+在工作机浏览器中访问批准的 HTTPS origin 加 `/p2-003e/acceptance`。未显式设置
+`APP_P2_003E_ACCEPTANCE_UI_ENABLED=true` 时必须返回 404；这证明测试辅助页不会在
+常态下暴露。
+
+## 3. 建立管理员的安全 API 会话
+
+此节只在本 P2-003 `app-mysql` 没有用户时执行一次。首次密码通过交互式 TTY 输入，
+不会写进 shell history、`.env` 或 Docker 环境变量：
+
+```bash
+bash deploy/p2-003/scripts/ubuntu-deploy.sh bootstrap-admin
+```
+
+准备公司主机本地、权限为 600 的请求文件；用受控编辑器填写，不要把它上传或回传：
+
+```bash
+install -m 600 /dev/null deploy/p2-003/runtime/acceptance/admin-login.json
+install -m 600 /dev/null deploy/p2-003/runtime/acceptance/admin-change-password.json
+editor deploy/p2-003/runtime/acceptance/admin-login.json
+editor deploy/p2-003/runtime/acceptance/admin-change-password.json
+```
+
+文件格式如下，仅示意字段，不能使用示例密码：
+
+```json
+{"username":"admin","password":"<公司侧一次性密码>"}
+```
+
+```json
+{"current_password":"<公司侧一次性密码>","new_password":"<符合12字符策略的新密码>"}
+```
+
+定义本机 HTTPS API helper。它始终使用 API 服务名 SNI、内部 CA、`127.0.0.1` resolve、
+Secure Cookie jar 和批准的浏览器 Origin；不会把 Token 或密码放在 URL：
+
+```bash
+export API_PORT="$(awk -F= '$1=="API_BIND_PORT"{print $2;exit}' deploy/p2-003/.env)"
+export API_PORT="${API_PORT:-8010}"
+export API_CA="$(awk -F= '$1=="API_TLS_CA_FILE"{print $2;exit}' deploy/p2-003/.env)"
+case "$API_CA" in /*) ;; *) API_CA="$P2_ROOT/deploy/p2-003/${API_CA#./}";; esac
+export BROWSER_ORIGIN='https://<已批准浏览器入口>'
+export ADMIN_COOKIE="$P2_ROOT/deploy/p2-003/runtime/acceptance/admin.cookies"
+
+api_post() {
+  local path="$1" payload="$2" output="$3"
+  curl --fail --silent --show-error --cacert "$API_CA" \
+    --resolve "api:${API_PORT}:127.0.0.1" \
+    -H "Origin: ${BROWSER_ORIGIN}" -H 'Content-Type: application/json' \
+    -b "$ADMIN_COOKIE" -c "$ADMIN_COOKIE" \
+    --data-binary "@${payload}" \
+    "https://api:${API_PORT}${path}" > "$output"
+}
+api_get() {
+  local path="$1" output="$2"
+  curl --fail --silent --show-error --cacert "$API_CA" \
+    --resolve "api:${API_PORT}:127.0.0.1" -b "$ADMIN_COOKIE" \
+    "https://api:${API_PORT}${path}" > "$output"
+}
+```
+
+登录、完成管理员首次改密，并只检查成功标记：
+
+```bash
+api_post /api/v1/auth/local/login \
+  deploy/p2-003/runtime/acceptance/admin-login.json \
+  deploy/p2-003/runtime/acceptance/admin-login-response.json
+api_post /api/v1/auth/local/change-password \
+  deploy/p2-003/runtime/acceptance/admin-change-password.json \
+  deploy/p2-003/runtime/acceptance/admin-change-response.json
+python3 - <<'PY'
+import json
+for file_name, key in [
+    ('deploy/p2-003/runtime/acceptance/admin-login-response.json', 'authenticated'),
+    ('deploy/p2-003/runtime/acceptance/admin-change-response.json', 'changed'),
+]:
+    if not json.load(open(file_name, encoding='utf-8')).get(key):
+        raise SystemExit('RESULT: FAIL')
+print('RESULT: PASS')
+print('CHECK: local-admin-session-and-first-password-change')
+PY
+```
+
+401 表示密码/账号不正确；403 `CSRF_ORIGIN_*` 表示 `BROWSER_ORIGIN` 与
+`APP_CORS_ORIGINS` 不一致；TLS 错误表示 CA/SAN/loopback proxy 不正确。三者都不得
+通过关闭 Secure Cookie、关闭 CSRF 或改用 HTTP 规避。
+
+## 4. 同步医院主数据到当前 P2-003 库
+
+确认本 Compose 项目的 `sync-worker` 只使用 `app-db` 和 `feishu-egress` 网络后，触发
+一次受控同步：
+
+```bash
+bash deploy/p2-003/scripts/ubuntu-deploy.sh sync-now
+```
+
+等待该次 worker 执行结束后，读取管理员 API 的最近同步摘要；不读取或回传医院列表：
+
+```bash
+api_get '/api/v1/sync/runs?limit=1' deploy/p2-003/runtime/acceptance/latest-sync-run.json
+python3 - <<'PY'
+import json
+rows = json.load(open('deploy/p2-003/runtime/acceptance/latest-sync-run.json', encoding='utf-8'))
+if len(rows) != 1 or rows[0].get('status') != 'SUCCEEDED' or rows[0].get('records_failed') != 0:
+    raise SystemExit('RESULT: FAIL\nCHECK: feishu-sync-current-app-mysql')
+print('RESULT: PASS')
+print('CHECK: feishu-sync-current-app-mysql')
+PY
+```
+
+若没有最近成功记录、状态不是 `SUCCEEDED` 或失败数非零，停止。检查 Base token、表/视图
+ID、字段映射、公司批准的 Feishu HTTPS 出口和来源权限；保留最后成功缓存，不要直接
+插入 `hospitals`，也不要复制其他 Compose 卷。
+
+管理员可在公司主机仅本地保存候选 JSON 以选择一个已同步的脱敏测试医院；该文件不得
+回传开发电脑：
+
+```bash
+api_get '/api/v1/hospitals?enabled=true&limit=50' \
+  deploy/p2-003/runtime/acceptance/synced-test-hospital-candidates.json
+```
+
+用受控编辑器从该文件选择一个 UUID；不要把该内容粘贴到聊天或 Git。
+
+## 5. 仅经平台 API 建立 TEST Fixture
+
+创建远程环境请求文件。医院 ID 是上一节从**当前 P2-003**同步缓存获得的 UUID：
+
+```bash
+install -m 600 /dev/null deploy/p2-003/runtime/acceptance/create-environment.json
+editor deploy/p2-003/runtime/acceptance/create-environment.json
+```
+
+结构如下；不填 VPN、堡垒机、医院名称或地址：
+
+```json
+{
+  "hospital_id":"<同步缓存中的测试医院UUID>",
+  "name":"P2-003E controlled test",
+  "environment_type":"TEST",
+  "workspace_policy":"DEDICATED",
+  "status":"ENABLED",
+  "instructions":"Controlled acceptance fixture only"
+}
+```
+
+创建后将仅本地保存的环境 UUID 注入下一个请求：
+
+```bash
+api_post /api/v1/remote-environments \
+  deploy/p2-003/runtime/acceptance/create-environment.json \
+  deploy/p2-003/runtime/acceptance/create-environment-response.json
+ENVIRONMENT_ID="$(python3 -c "import json; print(json.load(open('deploy/p2-003/runtime/acceptance/create-environment-response.json', encoding='utf-8'))['id'])")"
+printf '%s' "$ENVIRONMENT_ID" > deploy/p2-003/runtime/acceptance/environment-id
+```
+
+创建实例请求。`proxmox_node`、`proxmox_vm_id`、`vm_name`、`vm_ip` 和
+`guacamole_connection_id` 必须是 IT/平台管理员批准的**脱敏测试 Windows VM**值；
+它们仅填写在公司主机：
+
+```bash
+install -m 600 /dev/null deploy/p2-003/runtime/acceptance/create-instance.json
+editor deploy/p2-003/runtime/acceptance/create-instance.json
+python3 - "$ENVIRONMENT_ID" deploy/p2-003/runtime/acceptance/create-instance.json <<'PY'
+import json, sys
+path = sys.argv[2]
+payload = json.load(open(path, encoding='utf-8'))
+payload['dedicated_environment_id'] = sys.argv[1]
+json.dump(payload, open(path, 'w', encoding='utf-8'), separators=(',', ':'))
+PY
+```
+
+请求结构：
+
+```json
+{
+  "dedicated_environment_id":"<由脚本写入>",
+  "proxmox_node":"<批准节点标识>",
+  "proxmox_vm_id":123,
+  "vm_name":"<测试VM逻辑名>",
+  "vm_ip":"<受控测试VM地址>",
+  "guacamole_connection_id":"<opaque-catalog-key>",
+  "status":"AVAILABLE"
+}
+```
+
+创建实例、仅以 API 执行 PVE 只读刷新：
+
+```bash
+api_post /api/v1/workspace-instances \
+  deploy/p2-003/runtime/acceptance/create-instance.json \
+  deploy/p2-003/runtime/acceptance/create-instance-response.json
+INSTANCE_ID="$(python3 -c "import json; print(json.load(open('deploy/p2-003/runtime/acceptance/create-instance-response.json', encoding='utf-8'))['id'])")"
+printf '%s' "$INSTANCE_ID" > deploy/p2-003/runtime/acceptance/instance-id
+printf '{}' > deploy/p2-003/runtime/acceptance/empty.json
+api_post "/api/v1/workspace-instances/${INSTANCE_ID}/proxmox-refresh" \
+  deploy/p2-003/runtime/acceptance/empty.json \
+  deploy/p2-003/runtime/acceptance/proxmox-refresh-response.json
+```
+
+PVE refresh 失败、不是 `RUNNING` 或快照后来超龄时，停止并修正 PVE CA、只读 Token、
+节点/VMID 或运行状态；不得手写快照字段。
+
+创建最小权限 `OPERATOR`。此账号只用于浏览器闭环，不使用管理员账号：
+
+```bash
+install -m 600 /dev/null deploy/p2-003/runtime/acceptance/create-operator.json
+editor deploy/p2-003/runtime/acceptance/create-operator.json
+api_post /api/v1/users \
+  deploy/p2-003/runtime/acceptance/create-operator.json \
+  deploy/p2-003/runtime/acceptance/create-operator-response.json
+```
+
+文件需要 `username`、公司侧显示名、一次性密码和 `role:"OPERATOR"`，密码必须满足
+12 字符、大小写、数字和特殊符号策略。其首次改密不能由管理员绕过：在工作机浏览器
+访问 `https://<批准入口>/p2-003e/acceptance`，以该 OPERATOR 登录，完成页面强制的
+首次改密。页面显示已启用环境后先**不要点击**“创建受控会话并进入 Guacamole”。
+
+## 6. catalog、Fixture 与应用只读预检
+
+在公司受控 `GUACAMOLE_CONNECTION_CATALOG_HOST_PATH` 文件中，为上节 instance 的同一
+opaque connection ID 填写**恰好一组** RDP 映射。预检要求如下，不会输出任一值：
+
+```text
+connection.<opaque-id>.protocol=rdp
+connection.<opaque-id>.parameter.hostname=<approved-windows-target>
+connection.<opaque-id>.parameter.port=3389
+```
+
+不要重复任一 key；不要遗漏 `protocol`、`hostname` 或 `port`；port 必须为 1–65535；
+不要在此映射写密码/Token。变更 catalog 后，确认没有活动会话，再经 Compose 重建
+Guacamole：
+
+```bash
+docker compose --project-directory deploy/p2-003 --env-file deploy/p2-003/.env \
+  -f deploy/p2-003/docker-compose.yml up -d --no-build --force-recreate guacamole
+```
+
+创建只读 Fixture 描述文件，所有值都是已存在对象 UUID 或 technical identifier，不能
+填写医院名称、地址、密码、Token、证书或连接参数：
+
+```bash
+install -m 600 deploy/p2-003/p2-003e-fixture.env.example \
+  deploy/p2-003/runtime/p2-003e-fixture.env
+editor deploy/p2-003/runtime/p2-003e-fixture.env
+bash deploy/p2-003/scripts/ubuntu-deploy.sh p2-003e-precheck
+```
+
+这条 Shell 命令只编排 `p2-003e-readiness` profile；所有多表和 catalog 判断均由
+应用内只读 CLI 执行。下列结果必须全部 PASS：
+
+```text
+FEISHU_FIELD_MAPPING
+FIXTURE_DESCRIPTOR
+FIXTURE_CATALOG
+FIXTURE_HOSPITAL_SYNCED
+FIXTURE_ENVIRONMENT_ENABLED
+FIXTURE_INSTANCE_READY
+FIXTURE_OPERATOR_READY
+PROXMOX_SAFE_RUNNING_SNAPSHOT
+RESULT: PASS
+```
+
+任何 FAIL 都只能按对应原因回到 API、catalog、PVE refresh 或飞书同步修复后重跑。禁止
+跳过预检、手改数据库字段或导入旧数据库。
+
+## 7. 真实浏览器 handoff 与验收矩阵
+
+预检 PASS 后，在公司工作机的同一 HTTPS origin 打开：
+
+```text
+https://<批准入口>/p2-003e/acceptance
+```
+
+受控页面的唯一允许链路是：本地登录（Secure HttpOnly session cookie）→ 用户明确选择
+已启用环境 → 平台 API 创建 lease/launch → 同源 `POST /v1/browser/redeem` → Gateway 将
+ticket 写入 Secure HttpOnly cookie → 固定 `303 /v1/browser/handoff` → 固定
+`/guacamole/`。ticket、密码、bearer 和 RDP 目标都不应出现在地址栏、页面、日志或
+回传材料中。
+
+按 P2-003E 任务书依次记录脱敏 `PASS`/`FAIL`：
+
+1. 首次 connect 后，租约由 `PENDING` 进入 `IN_USE`。
+2. 重复 connect 不生成第二个活动业务会话。
+3. 浏览器断开后记录 `DISCONNECTED`；在断线宽限内按既有租约规则重连。
+4. 普通 release、管理员 force-release 均按状态机、审计和占用槽位规则完成。
+5. Gateway restart/受控超时重试不产生孤立会话；错误 key、lease、catalog 映射稳定拒绝。
+
+该页面不是长期产品前端。完成现场测试后，立即把
+`APP_P2_003E_ACCEPTANCE_UI_ENABLED=false` 写回 `.env` 并仅重建 API：
+
+```bash
+docker compose --project-directory deploy/p2-003 --env-file deploy/p2-003/.env \
+  -f deploy/p2-003/docker-compose.yml up -d --no-build --force-recreate api
+```
+
+## 8. 清理、回滚与证据
+
+结束测试前，先使用平台 API 正常 release/force-release 活跃租约；然后用管理员 API：
+
+- 将测试工作空间实例改为 `OFFLINE` 或批准的维护状态；
+- 将测试远程环境改为 `PAUSED`；
+- 将测试 OPERATOR 改为 `DISABLED`；
+- 删除公司主机 `runtime/p2-003e-fixture.env`、Cookie jar、临时 JSON 请求/响应和
+  浏览器下载的本次临时材料。
+
+不删除飞书同步来的医院，也不删除 P2-003 MySQL 卷。需要停止当前版本时执行：
+
+```bash
+bash deploy/p2-003/scripts/ubuntu-deploy.sh rollback
+```
+
+回传项目经理的证据只包括：包版本/完整提交绑定是否一致、时间、检查名、PASS/FAIL、
+脱敏计数、错误类别和回滚结果。不得回传真实地址、医院、账号、密码、Cookie、Token、
+CA/JAR 内容、catalog 参数、网络规则或原始 JSON。

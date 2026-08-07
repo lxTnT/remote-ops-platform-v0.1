@@ -247,7 +247,7 @@ def test_extension_disconnect_uses_the_same_ticket_mapping_and_deduplicates() ->
     assert first.predecessor_key is not None
 
 
-def test_browser_ticket_get_sets_a_cookie_for_the_guacamole_extension() -> None:
+def test_browser_ticket_uses_cookie_only_fixed_handoff_for_the_extension() -> None:
     service, _store, _control, _lease_id, launch_reference = _issued_service()
     application = create_app(service.settings, configured_service=service)
     client = TestClient(application)
@@ -258,11 +258,13 @@ def test_browser_ticket_get_sets_a_cookie_for_the_guacamole_extension() -> None:
         follow_redirects=False,
     )
     assert redeem.status_code == 303
-    ticket_path = redeem.headers["location"]
-    response = client.get(ticket_path, follow_redirects=False)
-    assert response.status_code == 303
-    set_cookie = response.headers["set-cookie"]
+    assert redeem.headers["location"] == "/v1/browser/handoff"
+    set_cookie = redeem.headers["set-cookie"]
     assert "remote_ops_guacamole_ticket=" in set_cookie
     assert "HttpOnly" in set_cookie
     assert "SameSite=strict" in set_cookie
     assert "Path=/" in set_cookie
+    assert "remote_ops_guacamole_ticket" not in redeem.headers["location"]
+    response = client.get("/v1/browser/handoff", follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"] == "/guacamole/"

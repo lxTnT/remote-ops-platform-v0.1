@@ -1,0 +1,301 @@
+"""Read-only readiness contract for the company P2-003E browser acceptance.
+
+This module owns the P2-003E multi-table and catalog contract.  Deployment
+Shell never queries or writes the business database directly; it only starts
+the profile-only CLI container.  Diagnostics intentionally contain check names
+and stable error classes, never fixture identifiers or connection values.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Final
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.config import Settings
+from app.db.models import (
+    EnvironmentType,
+    Hospital,
+    LocalCredential,
+    ProxmoxStatus,
+    RemoteEnvironment,
+    RemoteEnvironmentStatus,
+    User,
+    UserRole,
+    UserStatus,
+    WorkspaceInstance,
+    WorkspaceInstanceStatus,
+    WorkspacePolicy,
+)
+
+_FIXTURE_KEYS: Final[tuple[str, ...]] = (
+    "P2_003E_TEST_HOSPITAL_ID",
+    "P2_003E_TEST_REMOTE_ENVIRONMENT_ID",
+    "P2_003E_TEST_WORKSPACE_INSTANCE_ID",
+    "P2_003E_TEST_PROXMOX_NODE",
+    "P2_003E_TEST_PROXMOX_VM_ID",
+    "P2_003E_TEST_GUACAMOLE_CONNECTION_ID",
+    "P2_003E_OPERATOR_USERNAME",
+)
+_MAPPING_KEYS: Final[set[str]] = {
+    "record_id",
+    "external_hospital_id",
+    "name",
+    "region",
+    "source_status",
+    "source_updated_at",
+}
+_SAFE_IDENTIFIER = re.compile(r"^[A-Za-z0-9._:-]{1,255}$")
+
+
+@dataclass(frozen=True)
+class ReadinessCheck:
+    name: str
+    passed: bool
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class Fixture:
+    hospital_id: UUID
+    environment_id: UUID
+    instance_id: UUID
+    proxmox_node: str
+    proxmox_vm_id: int
+    connection_id: str
+    operator_username: str
+
+
+class FixtureError(ValueError):
+    """Raised without rendering fixture values."""
+
+
+class CatalogError(ValueError):
+    """Raised without rendering catalog values."""
+
+
+def _parse_env_file(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            raise FixtureError("FIXTURE_FORMAT_INVALID")
+        key, value = line.split("=", 1)
+        if key in values:
+            raise FixtureError("FIXTURE_DUPLICATE_KEY")
+        values[key] = value.strip()
+    missing = [key for key in _FIXTURE_KEYS if not values.get(key)]
+    if missing:
+        raise FixtureError("FIXTURE_REQUIRED_VALUE_MISSING")
+    unknown = set(values).difference(_FIXTURE_KEYS)
+    if unknown:
+        raise FixtureError("FIXTURE_UNKNOWN_KEY")
+    return values
+
+
+def load_fixture(path: Path) -> Fixture:
+    values = _parse_env_file(path)
+    try:
+        hospital_id = UUID(values["P2_003E_TEST_HOSPITAL_ID"])
+        environment_id = UUID(values["P2_003E_TEST_REMOTE_ENVIRONMENT_ID"])
+        instance_id = UUID(values["P2_003E_TEST_WORKSPACE_INSTANCE_ID"])
+        vm_id = int(values["P2_003E_TEST_PROXMOX_VM_ID"])
+    except (ValueError, AttributeError) as exc:
+        raise FixtureError("FIXTURE_IDENTIFIER_INVALID") from exc
+    if vm_id < 1 or not _SAFE_IDENTIFIER.fullmatch(values["P2_003E_TEST_PROXMOX_NODE"]):
+        raise FixtureError("FIXTURE_IDENTIFIER_INVALID")
+    if not _SAFE_IDENTIFIER.fullmatch(values["P2_003E_TEST_GUACAMOLE_CONNECTION_ID"]):
+        raise FixtureError("FIXTURE_IDENTIFIER_INVALID")
+    if not _SAFE_IDENTIFIER.fullmatch(values["P2_003E_OPERATOR_USERNAME"]):
+        raise FixtureError("FIXTURE_IDENTIFIER_INVALID")
+    return Fixture(
+        hospital_id=hospital_id,
+        environment_id=environment_id,
+        instance_id=instance_id,
+        proxmox_node=values["P2_003E_TEST_PROXMOX_NODE"],
+        proxmox_vm_id=vm_id,
+        connection_id=values["P2_003E_TEST_GUACAMOLE_CONNECTION_ID"],
+        operator_username=values["P2_003E_OPERATOR_USERNAME"],
+    )
+
+
+def validate_catalog(path: Path, *, connection_id: str) -> None:
+    """Require one exact RDP mapping without ever returning property values."""
+
+    entries: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            raise CatalogError("CATALOG_FORMAT_INVALID")
+        key, value = line.split("=", 1)
+        if not key or key != key.strip() or key in entries:
+            raise CatalogError("CATALOG_DUPLICATE_OR_INVALID_KEY")
+        entries[key] = value.strip()
+
+    prefix = f"connection.{connection_id}."
+    relevant = {key: value for key, value in entries.items() if key.startswith(prefix)}
+    if not relevant:
+        raise CatalogError("CATALOG_MAPPING_MISSING")
+    protocol_key = f"{prefix}protocol"
+    if relevant.get(protocol_key) != "rdp":
+        raise CatalogError("CATALOG_PROTOCOL_INVALID")
+    hostname_key = f"{prefix}parameter.hostname"
+    port_key = f"{prefix}parameter.port"
+    if not relevant.get(hostname_key) or not relevant.get(port_key):
+        raise CatalogError("CATALOG_RDP_PARAMETER_MISSING")
+    try:
+        port = int(relevant[port_key])
+    except ValueError as exc:
+        raise CatalogError("CATALOG_RDP_PORT_INVALID") from exc
+    if port < 1 or port > 65535:
+        raise CatalogError("CATALOG_RDP_PORT_INVALID")
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _mapping_check(settings: Settings) -> ReadinessCheck:
+    mapping = settings.feishu_base_field_mapping
+    valid = (
+        _MAPPING_KEYS.issubset(mapping)
+        and all(isinstance(mapping[key], str) and mapping[key].strip() for key in _MAPPING_KEYS)
+    )
+    return ReadinessCheck(
+        "FEISHU_FIELD_MAPPING", valid, None if valid else "FIELD_MAPPING_REQUIRED_KEY_MISSING"
+    )
+
+
+def evaluate_readiness(
+    session: Session,
+    *,
+    settings: Settings,
+    fixture_path: Path,
+    catalog_path: Path,
+) -> list[ReadinessCheck]:
+    checks = [_mapping_check(settings)]
+    try:
+        fixture = load_fixture(fixture_path)
+    except (OSError, FixtureError) as exc:
+        checks.append(ReadinessCheck("FIXTURE_DESCRIPTOR", False, str(exc)))
+        return checks
+    checks.append(ReadinessCheck("FIXTURE_DESCRIPTOR", True))
+    try:
+        validate_catalog(catalog_path, connection_id=fixture.connection_id)
+        checks.append(ReadinessCheck("FIXTURE_CATALOG", True))
+    except (OSError, CatalogError) as exc:
+        checks.append(ReadinessCheck("FIXTURE_CATALOG", False, str(exc)))
+
+    hospital = session.get(Hospital, fixture.hospital_id)
+    hospital_ok = bool(hospital and hospital.enabled and hospital.feishu_record_id)
+    checks.append(
+        ReadinessCheck(
+            "FIXTURE_HOSPITAL_SYNCED",
+            hospital_ok,
+            None if hospital_ok else "HOSPITAL_SYNC_REQUIRED",
+        )
+    )
+
+    environment = session.get(RemoteEnvironment, fixture.environment_id)
+    environment_ok = bool(
+        environment
+        and environment.hospital_id == fixture.hospital_id
+        and environment.environment_type == EnvironmentType.TEST
+        and environment.workspace_policy == WorkspacePolicy.DEDICATED
+        and environment.workspace_pool_id is None
+        and environment.status == RemoteEnvironmentStatus.ENABLED
+    )
+    checks.append(
+        ReadinessCheck(
+            "FIXTURE_ENVIRONMENT_ENABLED",
+            environment_ok,
+            None if environment_ok else "TEST_DEDICATED_ENABLED_REQUIRED",
+        )
+    )
+
+    instance = session.get(WorkspaceInstance, fixture.instance_id)
+    instance_ok = bool(
+        instance
+        and instance.dedicated_environment_id == fixture.environment_id
+        and instance.status == WorkspaceInstanceStatus.AVAILABLE
+        and instance.proxmox_node == fixture.proxmox_node
+        and instance.proxmox_vm_id == fixture.proxmox_vm_id
+        and bool(instance.vm_ip)
+        and instance.guacamole_connection_id == fixture.connection_id
+    )
+    checks.append(
+        ReadinessCheck(
+            "FIXTURE_INSTANCE_READY",
+            instance_ok,
+            None if instance_ok else "INSTANCE_CONFIGURATION_MISMATCH",
+        )
+    )
+
+    credential = session.scalar(
+        select(LocalCredential).where(LocalCredential.username == fixture.operator_username)
+    )
+    operator = session.get(User, credential.user_id) if credential else None
+    operator_ok = bool(
+        credential
+        and operator
+        and operator.status == UserStatus.ACTIVE
+        and operator.role == UserRole.OPERATOR
+        and not credential.password_must_change
+        and (credential.locked_until is None or credential.locked_until <= _now())
+    )
+    checks.append(
+        ReadinessCheck(
+            "FIXTURE_OPERATOR_READY",
+            operator_ok,
+            None if operator_ok else "ACTIVE_OPERATOR_REQUIRED",
+        )
+    )
+
+    snapshot_ok = bool(
+        instance
+        and instance.proxmox_status == ProxmoxStatus.RUNNING
+        and instance.proxmox_last_synced_at is not None
+        and (_now() - instance.proxmox_last_synced_at).total_seconds()
+        <= settings.proxmox_snapshot_max_age_seconds
+        and (
+            instance.proxmox_last_error_at is None
+            or instance.proxmox_last_error_at <= instance.proxmox_last_synced_at
+        )
+    )
+    checks.append(
+        ReadinessCheck(
+            "PROXMOX_SAFE_RUNNING_SNAPSHOT",
+            snapshot_ok,
+            None if snapshot_ok else "SAFE_RUNNING_SNAPSHOT_REQUIRED",
+        )
+    )
+    return checks
+
+
+def run_readiness(
+    *, settings: Settings, fixture_path: Path, catalog_path: Path, session: Session
+) -> int:
+    checks = evaluate_readiness(
+        session, settings=settings, fixture_path=fixture_path, catalog_path=catalog_path
+    )
+    for check in checks:
+        print(f"CHECK: {check.name}={'PASS' if check.passed else 'FAIL'}")
+        if check.reason:
+            print(f"REASON: {check.name}={check.reason}")
+    if not all(check.passed for check in checks):
+        print("RESULT: FAIL")
+        print("ACTION: p2-003e-precheck")
+        return 1
+    print("RESULT: PASS")
+    print("ACTION: p2-003e-precheck")
+    return 0

@@ -178,7 +178,7 @@ assert_network_set() {
 assert_network_set app-mysql app-db
 assert_network_set app-migrate app-db
 assert_network_set api app-db api-ingress remote-ops-control
-assert_network_set sync-worker app-db
+assert_network_set sync-worker app-db feishu-egress
 assert_network_set revoke-worker app-db remote-ops-control
 assert_network_set gateway-db gateway-db
 assert_network_set gateway-migrate gateway-db
@@ -213,7 +213,7 @@ assert_network_properties() {
   [[ "$driver" == bridge ]] || fail "$key driver must be bridge, got $driver"
 }
 
-for network_key in app-db gateway-db remote-ops-control guac-extension-control guac-backend rdp-egress; do
+for network_key in app-db gateway-db remote-ops-control guac-extension-control guac-backend; do
   assert_network_properties "$network_key" true
 done
 
@@ -243,6 +243,29 @@ api_id="$(container_id api)"
 assert_ingress_network api-ingress api "$api_id"
 assert_ingress_network gateway-ingress gateway "$gateway_id"
 assert_ingress_network operator-ingress guacamole "$guacamole_id"
+
+# Functional outbound paths use dedicated, single-member networks.  Docker
+# does not provide destination policy here: company firewall/DOCKER-USER or an
+# approved proxy remains a separate, mandatory evidence gate below.
+assert_controlled_egress_network() {
+  local network_key="$1" service="$2" expected_id="$3" network_name option_value members internal driver
+  network_name="$(network_name_for "$network_key")"
+  internal="$(docker network inspect -f '{{.Internal}}' "$network_name" | tr -d '\r')"
+  driver="$(docker network inspect -f '{{.Driver}}' "$network_name" | tr -d '\r')"
+  [[ "$internal" == false ]] || fail "$network_key must be non-internal for approved egress"
+  [[ "$driver" == bridge ]] || fail "$network_key driver must be bridge, got $driver"
+  option_value="$(docker network inspect -f '{{index .Options "com.docker.network.bridge.enable_ip_masquerade"}}' "$network_name" | tr -d '\r')"
+  [[ "$option_value" == true ]] || fail "$network_key must explicitly enable bridge IP masquerading, got ${option_value:-unset}"
+  option_value="$(docker network inspect -f '{{index .Options "com.docker.network.bridge.enable_icc"}}' "$network_name" | tr -d '\r')"
+  [[ "$option_value" == false ]] || fail "$network_key must disable bridge inter-container connectivity, got ${option_value:-unset}"
+  members="$(docker network inspect -f '{{range $id, $container := .Containers}}{{printf "%s\n" $id}}{{end}}' "$network_name" | sed 's/\r$//' | sed '/^[[:space:]]*$/d' | sort)"
+  [[ "$members" == "$expected_id" ]] || fail "$network_key must contain only ${service}"
+}
+
+sync_worker_id="$(container_id sync-worker)"
+guacd_id="$(container_id guacd)"
+assert_controlled_egress_network feishu-egress sync-worker "$sync_worker_id"
+assert_controlled_egress_network rdp-egress guacd "$guacd_id"
 
 host_port_bindings() {
   local id="$1"
@@ -296,13 +319,22 @@ curl_health() {
 curl_health api "$api_bind_port" "$(resolve_path "$(env_value API_TLS_CA_FILE)")"
 curl_health gateway "$gateway_bind_port" "$(resolve_path "$(env_value GATEWAY_TLS_CA_FILE)")"
 
-egress_evidence_path="$(resolve_path "$(env_value P2_003_INGRESS_EGRESS_EVIDENCE_FILE)")"
-[[ -r "$egress_evidence_path" ]] || fail "P2-003 ingress egress evidence file is missing"
-egress_evidence="$(tr -d '\r' < "$egress_evidence_path")"
-grep -Eq '^RESULT:[[:space:]]*PASS[[:space:]]*$' <<<"$egress_evidence" \
-  || fail "P2-003 ingress egress evidence is not PASS"
-grep -Eq '^METHOD:[[:space:]]*(IT_APPROVED_FIREWALL|IT_APPROVED_PROBE)[[:space:]]*$' <<<"$egress_evidence" \
-  || fail "P2-003 ingress egress evidence method is not IT_APPROVED_FIREWALL or IT_APPROVED_PROBE"
+assert_egress_evidence() {
+  local env_key="$1" label="$2" path evidence
+  path="$(resolve_path "$(env_value "$env_key")")"
+  [[ -r "$path" ]] || fail "$label evidence file is missing"
+  evidence="$(tr -d '\r' < "$path")"
+  grep -Eq '^RESULT:[[:space:]]*PASS[[:space:]]*$' <<<"$evidence" \
+    || fail "$label evidence is not PASS"
+  grep -Eq '^METHOD:[[:space:]]*(IT_APPROVED_FIREWALL|IT_APPROVED_PROXY|IT_APPROVED_PROBE)[[:space:]]*$' <<<"$evidence" \
+    || fail "$label evidence method is not approved"
+  grep -Eq '^APPROVAL_REF:[[:space:]]*[A-Za-z0-9._:-]{1,128}[[:space:]]*$' <<<"$evidence" \
+    || fail "$label evidence approval reference is missing or unsafe"
+}
+
+assert_egress_evidence P2_003_INGRESS_EGRESS_EVIDENCE_FILE 'P2-003 ingress'
+assert_egress_evidence P2_003_FEISHU_EGRESS_EVIDENCE_FILE 'P2-003 Feishu egress'
+assert_egress_evidence P2_003_RDP_EGRESS_EVIDENCE_FILE 'P2-003 RDP egress'
 
 echo "RESULT: PASS"
 echo "ACTION: validate"

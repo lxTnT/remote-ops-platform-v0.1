@@ -17,11 +17,19 @@ function Fail([string]$Reason) {
     exit 1
 }
 
+function Test-SyncWorkerTopology([string]$Text) {
+    $block = [regex]::Match($Text, '(?ms)^  sync-worker:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
+    if ([string]::IsNullOrWhiteSpace($block)) { return $false }
+    return $block -match 'networks:\s*\[app-db, feishu-egress\]'
+}
+
 if (-not (Test-Path $compose)) { Fail 'compose file is missing' }
 if (-not (Test-Path $EnvFile)) { Fail 'environment template is missing' }
 $envText = Get-Content -Raw -LiteralPath (Resolve-Path $EnvFile)
-if ($envText -notmatch '(?m)^P2_003_INGRESS_EGRESS_EVIDENCE_FILE=') { Fail 'egress evidence file variable is missing from the environment template' }
-foreach ($fixtureVariable in @('P2_003E_FIXTURE_FILE', 'APP_PROXMOX_TIMEOUT_SECONDS', 'APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS')) {
+foreach ($egressVariable in @('P2_003_INGRESS_EGRESS_EVIDENCE_FILE', 'P2_003_FEISHU_EGRESS_EVIDENCE_FILE', 'P2_003_RDP_EGRESS_EVIDENCE_FILE')) {
+    if ($envText -notmatch "(?m)^$egressVariable=") { Fail "$egressVariable is missing from the environment template" }
+}
+foreach ($fixtureVariable in @('P2_003E_FIXTURE_FILE', 'APP_PROXMOX_TIMEOUT_SECONDS', 'APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS', 'APP_FEISHU_BASE_FIELD_MAPPING', 'APP_FEISHU_SYNC_PAGE_SIZE', 'APP_FEISHU_SYNC_TIMEOUT_SECONDS', 'APP_FEISHU_SYNC_MAX_RETRIES', 'APP_FEISHU_SYNC_INTERVAL_SECONDS', 'APP_P2_003E_ACCEPTANCE_UI_ENABLED')) {
     if ($envText -notmatch "(?m)^$fixtureVariable=") { Fail "$fixtureVariable is missing from the environment template" }
 }
 $fixtureTemplate = Join-Path $deployDir 'p2-003e-fixture.env.example'
@@ -29,9 +37,10 @@ if (-not (Test-Path -LiteralPath $fixtureTemplate)) { Fail 'P2-003E fixture temp
 $fixturePrecheck = Join-Path $deployDir 'scripts\p2-003e-precheck.sh'
 if (-not (Test-Path -LiteralPath $fixturePrecheck)) { Fail 'P2-003E fixture precheck is missing' }
 $fixturePrecheckText = Get-Content -Raw -LiteralPath $fixturePrecheck
-foreach ($fixtureContract in @('P2_003E_TEST_HOSPITAL_ID', 'P2_003E_TEST_REMOTE_ENVIRONMENT_ID', 'P2_003E_TEST_WORKSPACE_INSTANCE_ID', 'P2_003E_TEST_PROXMOX_NODE', 'P2_003E_TEST_PROXMOX_VM_ID', 'P2_003E_TEST_GUACAMOLE_CONNECTION_ID', 'P2_003E_OPERATOR_USERNAME', 'PROXMOX_SAFE_RUNNING_SNAPSHOT')) {
-    if ($fixturePrecheckText -notmatch [regex]::Escape($fixtureContract)) { Fail "P2-003E fixture precheck is missing contract: $fixtureContract" }
+foreach ($fixtureContract in @('--profile acceptance', 'p2-003e-readiness', '--no-deps')) {
+    if ($fixturePrecheckText -notmatch [regex]::Escape($fixtureContract)) { Fail "P2-003E fixture precheck must only orchestrate application readiness: $fixtureContract" }
 }
+if ($fixturePrecheckText -match 'SELECT |mysql_scalar|app-mysql') { Fail 'P2-003E Shell precheck must not query the database directly' }
 $deployGitIgnore = Get-Content -Raw -LiteralPath (Join-Path $deployDir '.gitignore')
 if ($deployGitIgnore -notmatch '(?m)^runtime/p2-003e-fixture\.env$') { Fail 'P2-003E company fixture is not ignored' }
 $composeText = Get-Content -Raw -LiteralPath $compose
@@ -66,7 +75,7 @@ foreach ($serviceNetworkAssertion in @(
     'assert_network_set app-mysql app-db',
     'assert_network_set app-migrate app-db',
     'assert_network_set api app-db api-ingress remote-ops-control',
-    'assert_network_set sync-worker app-db',
+    'assert_network_set sync-worker app-db feishu-egress',
     'assert_network_set revoke-worker app-db remote-ops-control',
     'assert_network_set gateway-db gateway-db',
     'assert_network_set gateway-migrate gateway-db',
@@ -79,10 +88,10 @@ foreach ($serviceNetworkAssertion in @(
 )) {
     if ($runtimeValidateText -notmatch [regex]::Escape($serviceNetworkAssertion)) { Fail "runtime network matrix is missing: $serviceNetworkAssertion" }
 }
-foreach ($privateNetwork in @('app-db', 'gateway-db', 'remote-ops-control', 'guac-extension-control', 'guac-backend', 'rdp-egress')) {
+foreach ($privateNetwork in @('app-db', 'gateway-db', 'remote-ops-control', 'guac-extension-control', 'guac-backend')) {
     if ($runtimeValidateText -notmatch [regex]::Escape($privateNetwork)) { Fail "private network key is missing: $privateNetwork" }
 }
-if ($runtimeValidateText -notmatch 'for network_key in app-db gateway-db remote-ops-control guac-extension-control guac-backend rdp-egress') { Fail 'private network Internal=true matrix is missing' }
+if ($runtimeValidateText -notmatch 'for network_key in app-db gateway-db remote-ops-control guac-extension-control guac-backend; do') { Fail 'private network Internal=true matrix is missing' }
 if ($runtimeValidateText -notmatch 'assert_network_properties "\$network_key" true') { Fail 'private network Internal=true assertion is missing' }
 if ($runtimeValidateText -notmatch 'running_services=\(' -or
     $runtimeValidateText -notmatch 'sync-worker revoke-worker' -or
@@ -111,6 +120,10 @@ foreach ($needle in @('--filter "label=com.docker.compose.project=${project_name
 }
 if ($runtimeValidateText -notmatch 'extension_network="\$\(network_name_for guac-extension-control\)"') { Fail 'extension network must use project-scoped network_name_for' }
 if ($runtimeValidateText -notmatch 'assert_ingress_network\(\)') { Fail 'ingress network assertion helper is missing' }
+if ($runtimeValidateText -notmatch 'assert_controlled_egress_network\(\)' -or $runtimeValidateText -notmatch 'assert_controlled_egress_network feishu-egress sync-worker' -or $runtimeValidateText -notmatch 'assert_controlled_egress_network rdp-egress guacd') { Fail 'controlled egress runtime network gate is missing' }
+foreach ($evidenceVariable in @('P2_003_FEISHU_EGRESS_EVIDENCE_FILE', 'P2_003_RDP_EGRESS_EVIDENCE_FILE', 'APPROVAL_REF:')) {
+    if ($runtimeValidateText -notmatch [regex]::Escape($evidenceVariable)) { Fail "runtime egress evidence contract is missing: $evidenceVariable" }
+}
 
 # Minimal regression simulation: if a same-label P0 network exists first, the
 # project-scoped selector must still choose the P2 network and read its options.
@@ -137,6 +150,18 @@ if ($apiBlock -notmatch 'networks:\s*\[app-db, remote-ops-control, api-ingress\]
 foreach ($proxmoxRuntimeVariable in @('APP_PROXMOX_TIMEOUT_SECONDS', 'APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS')) {
     if ($apiBlock -notmatch [regex]::Escape($proxmoxRuntimeVariable)) { Fail "api does not forward $proxmoxRuntimeVariable" }
 }
+$syncWorkerBlock = [regex]::Match($composeText, '(?ms)^  sync-worker:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
+if ([string]::IsNullOrWhiteSpace($syncWorkerBlock)) { Fail 'sync-worker service block is missing' }
+if (-not (Test-SyncWorkerTopology $composeText)) { Fail 'sync-worker must use only app-db and feishu-egress' }
+# Negative regression: an accidental removal of the dedicated Feishu egress
+# network must make the same topology assertion fail before a package can be
+# frozen.  This avoids relying on an otherwise-successful Compose render alone.
+$missingFeishuEgress = $composeText.Replace('networks: [app-db, feishu-egress]', 'networks: [app-db]')
+if (Test-SyncWorkerTopology $missingFeishuEgress) { Fail 'sync-worker missing-Feishu-egress negative regression was not detected' }
+foreach ($syncVariable in @('APP_FEISHU_API_BASE_URL', 'APP_FEISHU_BASE_FIELD_MAPPING', 'APP_FEISHU_SYNC_PAGE_SIZE', 'APP_FEISHU_SYNC_TIMEOUT_SECONDS', 'APP_FEISHU_SYNC_MAX_RETRIES', 'APP_FEISHU_SYNC_INTERVAL_SECONDS')) {
+    if ($syncWorkerBlock -notmatch [regex]::Escape($syncVariable)) { Fail "sync-worker does not forward $syncVariable" }
+}
+if ($apiBlock -match 'feishu_app_secret|feishu_base_app_token|APP_FEISHU_BASE_|APP_FEISHU_SYNC_|APP_FEISHU_APP_ID') { Fail 'API receives out-of-scope Feishu sync configuration or Secret' }
 $guacamoleBlock = [regex]::Match($composeText, '(?ms)^  guacamole:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
 if ([string]::IsNullOrWhiteSpace($guacamoleBlock)) { Fail 'guacamole service block is missing' }
 if ($guacamoleBlock -notmatch 'networks:\s*\[guac-backend, operator-ingress, guac-extension-control\]') { Fail 'guacamole network set is not exact' }
@@ -152,6 +177,13 @@ foreach ($networkName in @('api-ingress', 'gateway-ingress', 'operator-ingress')
     if ([string]::IsNullOrWhiteSpace($networkBlock)) { Fail "$networkName network definition is missing" }
     if ($networkBlock -match '(?m)^\s+internal:\s*true\s*$') { Fail "$networkName must be non-internal" }
     if ($networkBlock -notmatch '(?m)^\s+com\.docker\.network\.bridge\.enable_ip_masquerade:\s*["'']?false["'']?\s*$') { Fail "$networkName must disable bridge IP masquerading" }
+    if ($networkBlock -notmatch '(?m)^\s+com\.docker\.network\.bridge\.enable_icc:\s*["'']?false["'']?\s*$') { Fail "$networkName must disable bridge inter-container connectivity" }
+}
+foreach ($networkName in @('feishu-egress', 'rdp-egress')) {
+    $networkBlock = [regex]::Match($composeText, "(?ms)^  ${networkName}:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:|^secrets:)").Value
+    if ([string]::IsNullOrWhiteSpace($networkBlock)) { Fail "$networkName network definition is missing" }
+    if ($networkBlock -match '(?m)^\s+internal:\s*true\s*$') { Fail "$networkName must be non-internal" }
+    if ($networkBlock -notmatch '(?m)^\s+com\.docker\.network\.bridge\.enable_ip_masquerade:\s*["'']?true["'']?\s*$') { Fail "$networkName must explicitly enable bridge IP masquerading" }
     if ($networkBlock -notmatch '(?m)^\s+com\.docker\.network\.bridge\.enable_icc:\s*["'']?false["'']?\s*$') { Fail "$networkName must disable bridge inter-container connectivity" }
 }
 if ($apiBlock -notmatch 'ports:\s*\["127\.0\.0\.1:\$\{API_BIND_PORT:-8010\}:8443"\]') { Fail 'api must publish loopback-only host port' }
@@ -172,6 +204,24 @@ foreach ($secretName in @('gateway_key','control_key','event_key')) {
 $ubuntuDeployScript = Get-Content -Raw -LiteralPath (Join-Path $deployDir 'scripts\ubuntu-deploy.sh')
 if ($ubuntuDeployScript -notmatch '--project-name "\$project_name"') { Fail 'ubuntu deploy script must pin the Compose project name' }
 if ($ubuntuDeployScript -notmatch 'p2-003e-precheck') { Fail 'ubuntu deploy script must expose the P2-003E precheck action' }
+if ($composeText -notmatch '(?ms)^  p2-003e-readiness:.*?profiles:\s*\["?acceptance"?\]') { Fail 'profile-only application readiness service is missing' }
+if ($composeText -notmatch '(?ms)^  admin-cli:.*?profiles:\s*\["?admin"?\]') { Fail 'profile-only admin bootstrap service is missing' }
+
+$nginxTemplate = Join-Path $deployDir 'nginx\remote-ops-p2-003.conf.template'
+$nginxReadme = Join-Path $deployDir 'nginx\README.md'
+if (-not (Test-Path -LiteralPath $nginxTemplate) -or -not (Test-Path -LiteralPath $nginxReadme)) { Fail 'P2-003F Nginx template or instructions are missing' }
+$nginxText = Get-Content -Raw -LiteralPath $nginxTemplate
+foreach ($location in @('/api/', '/v1/browser/', '/guacamole/', '/p2-003e/')) {
+    if ($nginxText -notmatch [regex]::Escape($location)) { Fail "Nginx template is missing controlled location: $location" }
+}
+foreach ($contract in @('proxy_ssl_verify on', 'proxy_set_header Upgrade', 'proxy_set_header Connection', '__REMOTE_OPS_BROWSER_TLS_CERT_FILE__', '__REMOTE_OPS_BROWSER_TLS_KEY_FILE__', '__REMOTE_OPS_INTERNAL_CA_FILE__')) {
+    if ($nginxText -notmatch [regex]::Escape($contract)) { Fail "Nginx template is missing required TLS or WebSocket contract: $contract" }
+}
+
+$gatewayMain = Get-Content -Raw -LiteralPath (Join-Path $scriptRoot '..\gateway\app\main.py')
+$gatewayService = Get-Content -Raw -LiteralPath (Join-Path $scriptRoot '..\gateway\app\service.py')
+if ($gatewayService -notmatch 'location="/v1/browser/handoff"') { Fail 'Gateway redemption must redirect only to fixed handoff path' }
+if ($gatewayMain -match 'location=f"/v1/browser/sessions/\{result\.ticket\}"') { Fail 'Gateway must not place browser ticket in a redirect URL' }
 
 foreach ($needle in @('app_db_password','gateway_key','control_key','event_key','extension_key','api_tls_ca','gateway_tls_ca','guac_connection_catalog')) {
     if ($composeText -notmatch [regex]::Escape($needle)) { Fail "required secret is missing: $needle" }
@@ -204,4 +254,4 @@ if (Get-Command docker -ErrorAction SilentlyContinue) {
 }
 
 Write-Output 'RESULT: PASS'
-Write-Output 'CHECK: P2-003D compose/secret/network/LF static invariants'
+Write-Output 'CHECK: P2-003F compose/secret/network/browser-handoff/LF static invariants'

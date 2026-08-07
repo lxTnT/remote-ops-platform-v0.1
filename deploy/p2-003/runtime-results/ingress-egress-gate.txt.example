@@ -1,0 +1,5 @@
+# Company-only evidence template. Copy to the .env-selected runtime path.
+# Do not include an IP, hostname, network rule, proxy URL, credential or log.
+RESULT: PASS
+METHOD: IT_APPROVED_FIREWALL
+APPROVAL_REF: CHANGE-REDACTED

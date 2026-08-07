@@ -53,7 +53,7 @@ function Copy-DocsByPattern {
 function Normalize-DeploymentText {
     param([string]$Root)
     $files = @(Get-ChildItem -LiteralPath $Root -Recurse -File | Where-Object {
-        $_.Extension -in @('.sh', '.yml', '.yaml', '.conf', '.ps1') -or $_.Name -like '*.env.example'
+        $_.Extension -in @('.sh', '.yml', '.yaml', '.conf', '.ps1', '.template') -or $_.Name -like '*.env.example'
     })
     foreach ($file in $files) {
         $text = [IO.File]::ReadAllText($file.FullName)
@@ -64,7 +64,7 @@ function Normalize-DeploymentText {
 function Assert-NoCrlfDeploymentText {
     param([string]$Root)
     $files = @(Get-ChildItem -LiteralPath $Root -Recurse -File | Where-Object {
-        $_.Extension -in @('.sh', '.yml', '.yaml', '.conf', '.ps1') -or $_.Name -like '*.env.example'
+        $_.Extension -in @('.sh', '.yml', '.yaml', '.conf', '.ps1', '.template') -or $_.Name -like '*.env.example'
     })
     foreach ($file in $files) {
         $bytes = [IO.File]::ReadAllBytes($file.FullName)
@@ -120,12 +120,15 @@ try {
     Copy-DocsByPattern 'docs/adr' 'ADR-0035-*.md'
     Copy-DocsByPattern 'docs/adr' 'ADR-0036-*.md'
     Copy-DocsByPattern 'docs/adr' 'ADR-0038-*.md'
+    Copy-DocsByPattern 'docs/adr' 'ADR-0041-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003A-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003B-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003C-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003D-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003E-*.md'
+    Copy-DocsByPattern 'docs/tasks' 'P2-003F-*.md'
     Copy-TrackedFile 'docs/delivery/P2-003-DELIVERY-TO-COMPANY.md'
+    Copy-TrackedFile 'docs/development/P2-003F-公司Ubuntu受控闭环手册.md'
 
     $imageStage = Join-Path $stageRoot 'deploy/p2-003/offline-images'
     New-Item -ItemType Directory -Force -Path $imageStage | Out-Null

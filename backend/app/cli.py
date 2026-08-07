@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import sys
+from pathlib import Path
 
 from sqlalchemy import func, select
 
@@ -19,6 +20,7 @@ from app.db.models import (
     UserStatus,
 )
 from app.db.session import SessionLocal
+from app.p2_003e_readiness import run_readiness
 
 
 def bootstrap_admin(username: str) -> int:
@@ -76,9 +78,20 @@ def main() -> int:
     subparsers = parser.add_subparsers(dest="command", required=True)
     bootstrap = subparsers.add_parser("bootstrap-admin")
     bootstrap.add_argument("--username", default="admin")
+    readiness = subparsers.add_parser("p2-003e-precheck")
+    readiness.add_argument("--fixture-file", required=True)
+    readiness.add_argument("--catalog-file", required=True)
     args = parser.parse_args()
     if args.command == "bootstrap-admin":
         return bootstrap_admin(args.username)
+    if args.command == "p2-003e-precheck":
+        with SessionLocal() as session:
+            return run_readiness(
+                settings=get_settings(),
+                fixture_path=Path(args.fixture_file),
+                catalog_path=Path(args.catalog_file),
+                session=session,
+            )
     return 1
 
 

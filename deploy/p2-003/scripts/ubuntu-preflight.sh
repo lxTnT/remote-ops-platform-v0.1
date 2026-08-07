@@ -33,8 +33,9 @@ env_value() {
   printf '%s' "$value"
 }
 
-egress_evidence_value="$(env_value P2_003_INGRESS_EGRESS_EVIDENCE_FILE)"
-[[ -n "$egress_evidence_value" ]] || fail "P2_003_INGRESS_EGRESS_EVIDENCE_FILE is empty in .env"
+for egress_evidence_key in P2_003_INGRESS_EGRESS_EVIDENCE_FILE P2_003_FEISHU_EGRESS_EVIDENCE_FILE P2_003_RDP_EGRESS_EVIDENCE_FILE; do
+  [[ -n "$(env_value "$egress_evidence_key")" ]] || fail "$egress_evidence_key is empty in .env"
+done
 
 resolve_path() {
   local value="$1"
@@ -160,12 +161,16 @@ api_networks="$(service_block api)"
 has_service_network app-db "$api_networks" || fail "API must join app-db"
 has_service_network remote-ops-control "$api_networks" || fail "API must join remote-ops-control"
 has_service_network api-ingress "$api_networks" || fail "API must join api-ingress"
-if has_service_network guac-backend "$api_networks" || has_service_network rdp-egress "$api_networks" || has_service_network operator-ingress "$api_networks"; then fail "API must not join Guacamole/operator networks"; fi
+if has_service_network guac-backend "$api_networks" || has_service_network rdp-egress "$api_networks" || has_service_network feishu-egress "$api_networks" || has_service_network operator-ingress "$api_networks"; then fail "API must not join Guacamole/operator/Feishu networks"; fi
+sync_worker_networks="$(service_block sync-worker)"
+has_service_network app-db "$sync_worker_networks" || fail "sync-worker must join app-db"
+has_service_network feishu-egress "$sync_worker_networks" || fail "sync-worker must join feishu-egress"
+if has_service_network remote-ops-control "$sync_worker_networks" || has_service_network rdp-egress "$sync_worker_networks" || has_service_network guac-backend "$sync_worker_networks"; then fail "sync-worker has an out-of-scope network"; fi
 guacamole_networks="$(service_block guacamole)"
 has_service_network guac-backend "$guacamole_networks" || fail "Guacamole must join guac-backend"
 has_service_network operator-ingress "$guacamole_networks" || fail "Guacamole must join operator-ingress"
 has_service_network guac-extension-control "$guacamole_networks" || fail "Guacamole must join guac-extension-control"
-if has_service_network api-ingress "$guacamole_networks" || has_service_network gateway-ingress "$guacamole_networks" || has_service_network rdp-egress "$guacamole_networks"; then fail "Guacamole must not join API/Gateway/RDP networks"; fi
+if has_service_network api-ingress "$guacamole_networks" || has_service_network gateway-ingress "$guacamole_networks" || has_service_network rdp-egress "$guacamole_networks" || has_service_network feishu-egress "$guacamole_networks"; then fail "Guacamole must not join API/Gateway/RDP/Feishu networks"; fi
 gateway_migrate_block="$(service_block gateway-migrate)"
 has_service_network gateway-db "$gateway_migrate_block" || fail "gateway-migrate must join gateway-db"
 grep -Eq '^[[:space:]]+gateway-db:[[:space:]]*$' <<<"$gateway_migrate_block" \
@@ -208,6 +213,16 @@ for network in api-ingress gateway-ingress operator-ingress; do
   [[ "$(network_option "$ingress_networks" com.docker.network.bridge.enable_ip_masquerade)" == false ]] \
     || fail "$network must disable bridge IP masquerading"
   [[ "$(network_option "$ingress_networks" com.docker.network.bridge.enable_icc)" == false ]] \
+    || fail "$network must disable bridge inter-container connectivity"
+done
+for network in feishu-egress rdp-egress; do
+  controlled_networks="$(network_block "$network")"
+  if grep -Eq '^[[:space:]]*internal:[[:space:]]*true[[:space:]]*$' <<<"$controlled_networks"; then
+    fail "$network must be non-internal for approved egress"
+  fi
+  [[ "$(network_option "$controlled_networks" com.docker.network.bridge.enable_ip_masquerade)" == true ]] \
+    || fail "$network must explicitly enable bridge IP masquerading"
+  [[ "$(network_option "$controlled_networks" com.docker.network.bridge.enable_icc)" == false ]] \
     || fail "$network must disable bridge inter-container connectivity"
 done
 if grep -nE '^[[:space:]]+-[[:space:]]*[^" ]*:3306:|^[[:space:]]+-[[:space:]]*[^" ]*:4822:' docker-compose.yml >/dev/null; then

@@ -57,12 +57,13 @@ Phase 0已按D-024退出：
 |---|---|---|---|---|---|
 | P2-001 | P0 | 工作空间调度与租约闭环 | Phase 2开发任务 | DONE | 已合入主线 `c76b985`；修复迁移回退顺序后，DEV-002 v0.3.0-r2 公司 Ubuntu `validate`、`status` 均 PASS；Proxmox/Guacamole真实适配器另列任务 |
 | P2-002 | P1 | Proxmox VM状态适配器 | Phase 2集成开发任务 | FOLLOW_UP | CA 注入修复已合入主线 `331aabd`、`eb07c5c`；API 仅以只读方式挂载受控 CA，容器内严格 TLS 校验并 fail-closed；需重新生成交付包并完成容器内 HTTPS、公司只读 Token、网络/证书及 MySQL 8.4 现场验证 |
-| P2-003 | P1 | Guacamole连接映射与会话适配器 | Phase 2集成开发任务 | IN_PROGRESS | 按D-034拆分为P2-003A～E；Gateway、生产扩展和交付门禁已形成本机实现，真实Gateway/Guacamole闭环、最终交付和现场门禁仍待D/E |
+| P2-003 | P1 | Guacamole连接映射与会话适配器 | Phase 2集成开发任务 | IN_PROGRESS | 按D-034拆分为P2-003A～F；48b3a92不是可冻结交付基线。P2-003F正在修复真实飞书/RDP egress、Nginx browser ingress、空库Fixture和cookie-only闭环可执行性，完成前不得生成正式包或进入E |
 | P2-003A | P1 | Gateway浏览器入口与启动合同 | 架构评审 | IN_PROGRESS | 设计合同已冻结；Gateway票据、Cookie、redeem/event本机实现已补齐，真实浏览器和公司环境门禁仍待P2-003D/E；不得生成正式包 |
 | P2-003B | P1 | Guacamole 1.6.0认证与Listener扩展POC | Guacamole扩展开发 | IN_PROGRESS | 历史POC已证明公开API边界；生产扩展源码、Java测试/打包和受控catalog契约已完成本机验证，真实JAR加载、浏览器连接和生命周期仍待P2-003E |
 | P2-003C | P1 | Gateway服务与事件可靠性 | 后端开发 | FOLLOW_UP | Gateway 27 passed、backend 135 passed/10 skipped，Ruff、format、mypy和SQLite迁移往返通过；MySQL 8.4 Compose运行时、重启恢复、真实Gateway/Guacamole和公司Ubuntu证据仍待D/E |
 | P2-003D | P1 | Compose网络、Secret隔离与离线交付 | 交付/基础设施开发 | IN_PROGRESS | ADR-0038修复及本机隔离真实容器回归已通过；扩展网络成员空行误报已由 `a8ae04c` 修复，验证器字段/项目作用域/完整服务矩阵缺口已由 `7fc2fb2` 按D-039补齐并通过本机字段回归。需以最新提交重建唯一正式包，再执行公司Ubuntu `preflight`/`validate` 和 R-030/R-031现场证据；完成后才可进入P2-003E |
-| P2-003E | P1 | 公司Ubuntu真实Guacamole闭环验收 | 公司执行会话/项目经理 | BLOCKED | 真实连接、断开、重复事件、租约释放和失败重试；先在当前P2-003独立`app-mysql`完成飞书同步与受控Fixture，且`p2-003e-precheck`为PASS；取得证据后才能关闭P2-003 |
+| P2-003E | P1 | 公司Ubuntu真实Guacamole闭环验收 | 公司执行会话/项目经理 | BLOCKED_BY_P2_003F | 真实连接、断开、重复事件、租约释放和失败重试；P2-003F须先在当前P2-003独立`app-mysql`形成可执行飞书同步、受控Fixture、Nginx HTTPS和cookie-only handoff，且预检为PASS；取得证据后才能关闭P2-003 |
+| P2-003F | P2 | 现场闭环可执行性修复 | P2-003实现会话 / 项目经理复审 | IN_PROGRESS | D-041/ADR-0041：修复真实Feishu/RDP最小egress、同步参数透传、Nginx HTTPS、从空库API/CLI Fixture、应用只读预检和cookie-only浏览器路径；不生成中间或正式ZIP |
 | P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | TODO | 依赖P2-001状态和P2-002/P2-003状态来源 |
 
 ## 待用户提供

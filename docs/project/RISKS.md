@@ -38,6 +38,7 @@
 | R-030 | API/Gateway/Guacamole专用Ingress为非internal bridge，默认Docker NAT可能扩大容器外联 | 高 | 高 | 非internal bridge为宿主端口发布所需；默认`enable_ip_masquerade=true`时容器可能经宿主机外联，单服务成员和回环HostPort不能证明无外联 | Compose固定三个入口网络`enable_ip_masquerade=false`、`enable_icc=false`；现场检查实际网络options和单成员，并取得IT批准的DOCKER-USER/主机防火墙或无外联探针证据；证据前保持OPEN | OPEN |
 | R-031 | 运行时验证器字段/项目作用域误判导致现场假失败或假通过 | 高 | 高 | 镜像EXPOSE被当作宿主端口、P0/P2同标签网络被混选、worker/one-shot状态或私有网络配置未被检查 | D-039已补齐真实Docker元数据字段契约、完整服务/网络/状态矩阵、项目名固定、重复网络拒绝和负向回归；`7fc2fb2`已通过本机静态、语法、Compose渲染和EXPOSE/HostConfig字段回归；重建唯一正式包并完成公司Ubuntu validate前保持OPEN | OPEN |
 | R-032 | P2-003E独立业务数据库没有受控测试Fixture，导致真实浏览器闭环在无医院、环境、工作空间或近期PVE快照的状态下开始 | 高 | 高 | `hospitals=0`、远程环境/实例为空、操作员未完成首次改密、catalog未映射或快照超龄 | D-040：医院只经飞书同步；管理员经API/受控界面建立一次性脱敏Fixture；`p2-003e-precheck`只读验证全部依赖并阻断浏览器handoff；不得复制其他Compose数据卷或直接写库 | OPEN |
+| R-033 | P2-003现场拓扑无法满足真实飞书同步、RDP或浏览器cookie handoff | 高 | 高 | 原拓扑中sync-worker只有internal `app-db`、guacd的`rdp-egress`为internal，且没有Nginx/空库执行合同；浏览器直接打开Guacamole不能证明受控Gateway路径 | D-041/P2-003F：单成员功能egress加IT目标allowlist证据、同步参数透传、Nginx loopback反代、应用只读预检及cookie-only受控验收页；未经本机回归、最终包和公司现场证据前保持OPEN | OPEN |
 
 ## 风险评审规则
 

@@ -333,7 +333,7 @@ class GatewayService:
                 raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
             ticket = _opaque(self.settings, f"ticket:{existing_ticket.authorization_id}")
             return BrowserRedirect(
-                location=f"/v1/browser/sessions/{ticket}",
+                location="/v1/browser/handoff",
                 ticket=ticket,
                 browser_session=_opaque(self.settings, f"session:{session.id}"),
                 browser_cookie_max_age=max(
@@ -424,7 +424,7 @@ class GatewayService:
         if not self.store.set_ticket_ready(ticket_digest):
             raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
         return BrowserRedirect(
-            location=f"/v1/browser/sessions/{raw_ticket}",
+            location="/v1/browser/handoff",
             ticket=raw_ticket,
             browser_session=_opaque(self.settings, f"session:{session.id}"),
             browser_cookie_max_age=max(1, int((ticket_row.expires_at - utcnow()).total_seconds())),

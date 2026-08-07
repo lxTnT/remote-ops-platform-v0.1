@@ -302,7 +302,7 @@ def test_redeem_commit_and_ticket_handoff_are_one_time_and_replayable() -> None:
     redirect = service.redeem(
         launch_reference=reference, attempt_id=attempt, origin="https://ops.test"
     )
-    assert redirect.location.startswith("/v1/browser/sessions/")
+    assert redirect.location == "/v1/browser/handoff"
     assert len(control.authorizations) == 1
     assert len(control.commits) == 1
     location = service.consume_ticket(
@@ -334,7 +334,7 @@ def test_same_attempt_uniqueness_race_recovers_the_winner_ticket() -> None:
         launch_reference=reference, attempt_id=uuid4(), origin="https://ops.test"
     )
 
-    assert redirect.location.startswith("/v1/browser/sessions/")
+    assert redirect.location == "/v1/browser/handoff"
     assert len(control.authorizations) == 1
     assert len(control.commits) == 1
 
@@ -351,7 +351,7 @@ def test_commit_local_persistence_failure_is_recoverable() -> None:
     retry = service.redeem(
         launch_reference=reference, attempt_id=attempt, origin="https://ops.test"
     )
-    assert retry.location.startswith("/v1/browser/sessions/")
+    assert retry.location == "/v1/browser/handoff"
     assert len(control.authorizations) == 1
     assert len(control.commits) == 2
 

@@ -50,6 +50,9 @@ class Settings(BaseSettings):
     local_login_max_attempts: int = Field(default=5, ge=1, le=20)
     local_login_lock_seconds: int = Field(default=900, ge=60, le=86_400)
     csrf_enabled: bool = True
+    # This is a narrowly scoped, explicitly enabled company-acceptance page.
+    # It is not the product frontend and remains unavailable by default.
+    p2_003e_acceptance_ui_enabled: bool = False
     admin_feishu_user_ids: list[str] = []
     workspace_lease_ttl_seconds: int = Field(default=14_400, ge=60, le=86_400)
     workspace_disconnect_grace_seconds: int = Field(default=900, ge=60, le=86_400)

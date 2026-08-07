@@ -115,25 +115,33 @@ def _register_routes(application: FastAPI, settings: Settings, service: GatewayS
             samesite="strict",
             max_age=result.browser_cookie_max_age,
         )
-        no_store(redirect)
-        return redirect
-
-    @application.get("/v1/browser/sessions/{browser_ticket}")
-    def browser_session(browser_ticket: str, request: Request) -> RedirectResponse:
-        location = service.consume_ticket(
-            raw_ticket=browser_ticket,
-            browser_cookie=request.cookies.get(settings.browser_cookie_name),
-        )
-        redirect = RedirectResponse(location, status_code=303)
+        # The opaque ticket must never be placed in a redirect URL.  The
+        # production Guacamole extension reads it only from this HttpOnly,
+        # same-site cookie after the fixed handoff route redirects to
+        # /guacamole/.  This also prevents leakage through history, Referer,
+        # proxy logs, and bookmarks.
         redirect.set_cookie(
             settings.guacamole_ticket_cookie_name,
-            browser_ticket,
+            result.ticket,
             secure=settings.browser_cookie_secure,
             httponly=True,
             samesite="strict",
             max_age=settings.browser_ticket_ttl_seconds,
             path="/",
         )
+        no_store(redirect)
+        return redirect
+
+    @application.get("/v1/browser/handoff")
+    def browser_handoff(request: Request) -> RedirectResponse:
+        browser_ticket = request.cookies.get(settings.guacamole_ticket_cookie_name)
+        if not browser_ticket:
+            raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+        location = service.consume_ticket(
+            raw_ticket=browser_ticket,
+            browser_cookie=request.cookies.get(settings.browser_cookie_name),
+        )
+        redirect = RedirectResponse(location, status_code=303)
         no_store(redirect)
         return redirect
 
@@ -145,6 +153,15 @@ def _register_routes(application: FastAPI, settings: Settings, service: GatewayS
             origin=request.headers.get("origin"),
         )
         redirect = RedirectResponse(result.location, status_code=303)
+        redirect.set_cookie(
+            settings.guacamole_ticket_cookie_name,
+            result.ticket,
+            secure=settings.browser_cookie_secure,
+            httponly=True,
+            samesite="strict",
+            max_age=settings.browser_ticket_ttl_seconds,
+            path="/",
+        )
         no_store(redirect)
         return redirect
 

@@ -2,8 +2,8 @@
 
 更新时间：2026-08-07
 总体状态：Phase 0 PASS WITH FOLLOW-UP（已退出）
-当前阶段：Phase 2 — 工作空间闭环（INT-004认证前置补齐中）
-健康度：黄色（P2-001 MySQL 8.4 运行时门禁已通过；P2-002 CA 修复已合入但现场门禁仍待执行；P2-003D 本机隔离真实容器回归已通过，扩展网络成员空行误报和验证器多项运行时字段/作用域缺口已分别由 `a8ae04c`、`7fc2fb2` 修复，但公司 Ubuntu validate、IT 无外联证据和最新唯一正式包仍待完成；三个非internal ingress bridge的外联风险另记 R-030，验证器误判风险另记 R-031，均需现场证据；P2-003E真实闭环仍待执行）
+当前阶段：Phase 2 — 工作空间闭环（P2-003F现场可执行性修复中）
+健康度：黄色（P2-001 MySQL 8.4运行时门禁已通过；P2-002 CA修复已合入但现场门禁仍待执行；P2-003原候选`48b3a92`不得冻结。P2-003F正在补齐真实Feishu/RDP最小egress、同步参数、Nginx HTTPS、空库Fixture与cookie-only handoff；公司Ubuntu/IT证据、唯一最终包和P2-003E真实闭环均保持PENDING。R-030、R-031、R-032、R-033均未关闭）
 
 ## 已完成
 
@@ -63,7 +63,7 @@
 
 1. 完成 INT-004 本地账号认证与用户管理，并在公司 Ubuntu 以脱敏管理员账号完成登录/管理员API验证。
 2. 基于最新主线提交重新生成 P2-002 交付包；在公司 Ubuntu/受控环境执行容器 CA 加载、容器内 HTTPS、Proxmox 只读 Token、单 VM 刷新和 fail-closed 现场验证。
-3. D-036/D-037及ADR-0035/0036已完成规格接受；A～D原候选ZIP因公司 Ubuntu 暴露缺陷已作废。本机修复回归已通过，但仍需完成主线冻结、唯一正式ZIP、公司 Ubuntu `preflight`/`validate`及IT无外联证据，之后才能执行 P2-003E Guacamole 真实闭环，覆盖连接、断开、重复连接、租约释放和失败重试。
+3. P2-003E现为`BLOCKED_BY_P2_003F`：先完成并复审P2-003F的真实Feishu/RDP受控egress、Nginx HTTPS browser ingress、应用内只读预检、从空库Fixture和cookie-only handoff；范围冻结后才允许重建唯一正式ZIP并执行公司Ubuntu `preflight`/`validate`、IT证据和真实Guacamole闭环。
 4. 正式上架后按最终报告第9节执行换IP强制复验，并在医院联调前关闭D-024所列FOLLOW_UP门禁。
 
 本轮验证安排已固化到 `docs/development/P2-CONTROLLED-VALIDATION-PLAN.md`，执行顺序为：交付包/数据库 → Proxmox只读状态 → Guacamole会话闭环。当前默认 Guacamole provider 未接入受控 gateway 时必须保持 fail-closed，不能把无配置或 Fake 结果写成真实连接通过。
@@ -90,12 +90,12 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - P2-001 本地门禁已通过：定向测试 19 passed；全量后端测试 65 passed、7 skipped；Ruff 和格式检查通过。2026-08-01用户回传 DEV-002 修复包 v0.3.0-r2 在公司 Ubuntu 上 `validate` 与 `status` 均为 PASS，覆盖 MySQL 8.4 迁移回归、运行时并发/约束和状态检查；P2-001 关闭为 DONE。
 - P2-001 已完成公司 Ubuntu MySQL 8.4 运行时门禁；Proxmox 和 Guacamole 真实适配器属于后续 P2-002/P2-003，不在本任务中静默混入。
 - P2-002 保留 FOLLOW_UP：仅最近 RUNNING 快照允许新分配；公司 Proxmox 只读 Token、TLS/网络和真实单 VM 刷新尚未验证。
-- P2-003 按D-034进入设计冻结和任务拆分：应用侧受控 gateway provider 已合入主线 `415e4b8`；P2-003A合同已在 `63d56ad` 修订并合入主线，明确授权/撤销握手、一次性票据消费、断线重连、事件 outbox 和验收映射。P2-003B POC已合入 `5cbf009`，Guacamole 1.6.0源码SHA和Docker Maven 7/7证据已记录，但原生事件不提供connection ID、launch reference或断开原因。P2-003C本地实现已提交 `4b6bf00`：独立Gateway、短期票据、幂等兑换、授权/提交、事件outbox、重试/死信、SQLStore恢复和fail-closed边界已实现；Gateway 21 passed、backend 135 passed/10 skipped，Ruff/format/mypy和SQLite迁移往返通过。C仅为本地实现完成，MySQL 8.4运行时、Gateway HTTP/Worker重启、Guacamole浏览器handoff路径及公司Ubuntu真实闭环仍待P2-003D/E，P2-003总体保持 FOLLOW_UP。
+- P2-003按D-034拆分后，Gateway、生产扩展和运行时门禁的既有本机实现仍可复用；但2026-08-07现场准备暴露出真实Feishu同步、guacd→Windows RDP、浏览器HTTPS ingress和空库Fixture执行路径未形成完整合同。D-041/ADR-0041已接受，P2-003F正在补齐这些缺口；`48b3a92`不是可冻结交付基线，P2-003E统一标记为`BLOCKED_BY_P2_003F`。
 - P2-003A～D本机范围曾冻结并生成唯一交付候选，但公司 Ubuntu 运行揭示 API/Gateway 实际宿主端口未监听、gateway-migrate Secret 不完整、guac-schema 初始化权限不足和验证器解析/实际端口门禁不足；候选包及现场临时修改均不再作为正式证据。修复范围已登记为 ADR-0038/D-038。2026-08-07在个人 Docker Desktop 使用全新 Compose project、全新五个命名卷和按最新 entrypoint 重建的 API/Gateway 镜像完成真实容器回归：两套迁移与 `guac-schema` 成功、三入口网络 options/单成员、回环 HostPort、宿主及容器内 TLS 健康检查均通过；随后在公司 Ubuntu 发现 r3 校验脚本对扩展网络成员的空行误报，已由 `a8ae04c` 修复并加入静态回归门禁。上述证据仅证明本机运行时修复，不等同公司 Ubuntu validate 或 IT 无外联证据；需按最新提交重建唯一正式包，P2-003E仍保持阻断。
-- 2026-08-07 P2-003E现场准备发现当前 P2-003 的独立`app-mysql`中尚无医院、远程环境或工作空间实例。此前验收手册没有把“当前Compose数据平面Fixture”定义为硬门禁，属于项目验收设计缺口；D-040/R-032已登记。后续必须先通过飞书同步在当前库建立脱敏医院，并由管理员经API/受控界面配置测试环境、实例、操作员和近期PVE快照，`p2-003e-precheck`为PASS后才允许浏览器闭环。P2-003E不得标记现场通过。
+- 2026-08-07 P2-003E现场准备发现当前 P2-003的独立`app-mysql`中没有医院、远程环境或工作空间实例，且原Compose无法满足真实飞书同步与guacd→Windows RDP，浏览器直接打开Guacamole也不证明受控Gateway路径。D-040/R-032保留；新增D-041/R-033和P2-003F。P2-003F完成前，P2-003E不得标记现场通过或生成正式包。
 
 ## 本周建议结果
 
 - 完成 P2-001 本地实现、审查、自动化验证及公司 MySQL 8.4 现场门禁。
-- 已完成P2-003D/生产扩展规格审查、最终ZIP校验器修正、扩展网络成员误报修复、D-036/D-037/D-039对应ADR/决策接受及修复后的本机隔离真实容器与字段回归；A～D原候选已作废。下一步先以 `7fc2fb2` 之后的最新冻结提交重建唯一最终ZIP，再执行公司 Ubuntu `preflight`/`validate`和IT无外联证据；P2-003E真实Guacamole联调及P2-004管理员看板均保持待启动。
+- P2-003D/生产扩展的既有本机实现、ZIP校验器、网络成员误报修复和D-036/D-037/D-039仍保留有效部分；但任何旧候选包均作废。当前先完成P2-003F的范围、代码和本机回归，再经项目经理复审冻结主线，届时才生成唯一最终ZIP；P2-003E与P2-004均保持待启动。
 - 持续维护 D-024 FOLLOW-UP、P2-002/P2-003 外部适配器门禁和正式上架网络复验清单。
