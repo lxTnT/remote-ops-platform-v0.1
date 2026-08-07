@@ -36,6 +36,7 @@
 | R-028 | 生产扩展与Gateway之间的handoff/事件控制面在公司运行时尚未证明 | 高 | 高 | 本机已具备生产JAR、ticket Cookie、扩展兑换接口、事件接口和受控catalog；仍没有真实JAR加载、浏览器连接和生命周期闭环 | ADR-0036已接受；由P2-003E验证真实 redeem/connect/disconnect、重复事件、重连、重试和释放；现场证据前保持OPEN | OPEN |
 | R-029 | P2-003冻结候选在公司运行时暴露宿主入口、迁移初始化和验证器缺陷 | 高 | 高 | API/Gateway容器内健康但主机无8010/8090监听；现场需手工补Gateway Secret、Schema权限和脚本解析逻辑后才能继续 | 按ADR-0038修复专用Ingress、最小迁移Secret、可重复Schema初始化和实际运行时门禁；本机隔离真实容器回归已通过但不关闭现场风险；旧包及现场临时修改作废，修复完成并重包前保持OPEN | OPEN |
 | R-030 | API/Gateway/Guacamole专用Ingress为非internal bridge，默认Docker NAT可能扩大容器外联 | 高 | 高 | 非internal bridge为宿主端口发布所需；默认`enable_ip_masquerade=true`时容器可能经宿主机外联，单服务成员和回环HostPort不能证明无外联 | Compose固定三个入口网络`enable_ip_masquerade=false`、`enable_icc=false`；现场检查实际网络options和单成员，并取得IT批准的DOCKER-USER/主机防火墙或无外联探针证据；证据前保持OPEN | OPEN |
+| R-031 | 运行时验证器字段/项目作用域误判导致现场假失败或假通过 | 高 | 高 | 镜像EXPOSE被当作宿主端口、P0/P2同标签网络被混选、worker/one-shot状态或私有网络配置未被检查 | D-039已补齐真实Docker元数据字段契约、完整服务/网络/状态矩阵、项目名固定、重复网络拒绝和负向回归；`7fc2fb2`已通过本机静态、语法、Compose渲染和EXPOSE/HostConfig字段回归；重建唯一正式包并完成公司Ubuntu validate前保持OPEN | OPEN |
 
 ## 风险评审规则
 
