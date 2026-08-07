@@ -103,12 +103,12 @@ DEV-002 或 P2-002 的数据卷。
 `docs/development/P2-003F-公司Ubuntu受控闭环手册.md`。该手册是从空库执行的唯一
 权威顺序，覆盖受控 Feishu/RDP egress 证据、Nginx HTTPS、管理员本地安全登录、真实
 Base 同步、API 创建 `TEST`/`DEDICATED`/`ENABLED` 环境与 `AVAILABLE` 实例、只读 PVE
-refresh、OPERATOR 首次改密、catalog、Fixture、应用内只读预检、浏览器 cookie-only
-handoff 和清理回滚。
+refresh、OPERATOR 首次改密、catalog（含受控 NLA 最小测试账号）、Fixture、应用内
+只读预检、短时效服务端 readiness gate、浏览器 cookie-only handoff 和清理回滚。
 
 不得直接查询或写入业务表来代替该路径；Shell 仅编排 Compose，所有 Fixture 判断由
-应用 CLI/API 完成。只有 `p2-003e-precheck` 为 `RESULT: PASS` 后，才允许开始
-P2-003E 浏览器 handoff、connect/disconnect、重连和释放矩阵。
+应用 CLI/API 完成。只有 `p2-003e-precheck` 和 `p2-003e-record-readiness` 均为
+`RESULT: PASS` 后，才允许开始 P2-003E 浏览器 handoff、connect/disconnect、重连和释放矩阵。
 
 ## 6. 现场证据与回滚
 

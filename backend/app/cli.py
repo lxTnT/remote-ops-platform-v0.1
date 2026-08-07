@@ -20,7 +20,7 @@ from app.db.models import (
     UserStatus,
 )
 from app.db.session import SessionLocal
-from app.p2_003e_readiness import run_readiness
+from app.p2_003e_readiness import run_readiness, run_readiness_gate
 
 
 def bootstrap_admin(username: str) -> int:
@@ -81,12 +81,23 @@ def main() -> int:
     readiness = subparsers.add_parser("p2-003e-precheck")
     readiness.add_argument("--fixture-file", required=True)
     readiness.add_argument("--catalog-file", required=True)
+    readiness_gate = subparsers.add_parser("p2-003e-record-readiness")
+    readiness_gate.add_argument("--fixture-file", required=True)
+    readiness_gate.add_argument("--catalog-file", required=True)
     args = parser.parse_args()
     if args.command == "bootstrap-admin":
         return bootstrap_admin(args.username)
     if args.command == "p2-003e-precheck":
         with SessionLocal() as session:
             return run_readiness(
+                settings=get_settings(),
+                fixture_path=Path(args.fixture_file),
+                catalog_path=Path(args.catalog_file),
+                session=session,
+            )
+    if args.command == "p2-003e-record-readiness":
+        with SessionLocal() as session:
+            return run_readiness_gate(
                 settings=get_settings(),
                 fixture_path=Path(args.fixture_file),
                 catalog_path=Path(args.catalog_file),

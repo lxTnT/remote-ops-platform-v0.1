@@ -3,7 +3,8 @@
 状态：`PENDING_COMPANY_EXECUTION`
 适用环境：公司 Ubuntu 24.04、公司工作机浏览器、当前 P2-003 Compose 项目
 最后本地验证：待 P2-003F 主线复审完成后更新
-前置任务：P2-003D / P2-003E 已标记 `BLOCKED_BY_P2_003F`
+前置任务：P2-003D 已完成本机门禁；P2-003E 状态为 `BLOCKED`，原因
+`BLOCKED_BY_P2_003F`。本手册对应的 P2-003F 通过复审、冻结和公司侧门禁后，才可解除该阻断。
 
 本手册定义从**空的 P2-003 `app-mysql`**到一次真实、可审计的 Guacamole
 浏览器闭环的唯一操作路径。它不允许复制其他 Compose 项目的数据卷，也不允许
@@ -47,7 +48,7 @@ install -d -m 700 deploy/p2-003/runtime/acceptance deploy/p2-003/runtime/results
 
 | 配置 | 来源/填写者 | 作用 | 验证与失败处理 |
 | --- | --- | --- | --- |
-| `APP_FEISHU_BASE_FIELD_MAPPING` | 飞书 Base 管理员：左侧为平台固定 canonical key，右侧为当前 Base 字段名 | sync-worker 解释医院记录 | 缺 `record_id`、`external_hospital_id`、`name`、`region`、`source_status`、`source_updated_at` 时 readiness FAIL；修改后重启 `sync-worker` 并再次检查同步状态。 |
+| `APP_FEISHU_BASE_FIELD_MAPPING` | 飞书 Base 管理员：左侧为平台固定 canonical key，右侧为当前 Base 字段名 | sync-worker 解释医院记录 | 缺 `record_id`、`external_hospital_id`、`name`、`region`、`source_status`、`source_updated_at` 时 readiness FAIL；修改后执行本手册第4节的受控单次同步并核对该次 run ID。 |
 | `APP_FEISHU_SYNC_PAGE_SIZE` / `TIMEOUT_SECONDS` / `MAX_RETRIES` / `INTERVAL_SECONDS` | 平台管理员，按受控测试确定 | 同步分页、超时、重试和周期 | 非法配置由 Compose/应用拒绝；来源不可用时保留最后成功缓存，不直接修改医院表。 |
 | `P2_003_FEISHU_EGRESS_EVIDENCE_FILE` | 公司 IT/安全 | 证明仅 sync-worker 可走获批 Feishu HTTPS 出口 | 文件缺失或非 PASS，`validate` 必须失败。 |
 | `P2_003_RDP_EGRESS_EVIDENCE_FILE` | 公司 IT/安全 | 证明仅 guacd 可到获批 Windows RDP 目标 | 文件缺失或非 PASS，`validate` 必须失败。 |
@@ -55,6 +56,7 @@ install -d -m 700 deploy/p2-003/runtime/acceptance deploy/p2-003/runtime/results
 | `APP_CORS_ORIGINS`、`GATEWAY_BROWSER_ALLOWED_ORIGINS`、`GATEWAY_GUACAMOLE_BROWSER_ORIGIN` | 平台管理员，取自本手册第 2 节 Nginx HTTPS origin | Cookie 写操作 CSRF、Gateway browser redeem 和 Guacamole redirect 的同源边界 | 三者必须为同一个精确 `https://` origin；不一致会 403/拒绝 handoff，不得关闭 CSRF 或 Secure Cookie。 |
 | `GATEWAY_HANDOFF_ALLOWED_PATHS` | 平台管理员 | 固定 Gateway handoff 目标 | P2-003E 仅允许 `["/guacamole/"]`。 |
 | `APP_P2_003E_ACCEPTANCE_UI_ENABLED` | 平台管理员 | 只在现场验收期间开启受控登录/浏览器页 | 默认为 `false`；验收结束后设回 `false` 并重建 API。 |
+| `APP_P2_003E_ACCEPTANCE_GATE_TTL_SECONDS` | 平台管理员 | gate 的绝对有效期 | 仅接受 60–3600 秒；默认 900 秒。到期、预检/再次 gate FAIL 或 fixture 变化后，页面必须拒绝 launch。 |
 
 公司 IT/安全先在三个 `.env` 指定路径创建脱敏证据文件。可从下列模板复制，保留
 `RESULT`、`METHOD` 和无敏感内容的 `APPROVAL_REF` 三行；真实防火墙规则、代理地址、
@@ -68,6 +70,10 @@ install -m 600 deploy/p2-003/runtime-results/feishu-egress-gate.txt.example \
 install -m 600 deploy/p2-003/runtime-results/rdp-egress-gate.txt.example \
   deploy/p2-003/runtime/results/rdp-egress-gate.txt
 ```
+
+模板的初始值是 `RESULT: PENDING` 与 `REPLACE_*` 占位符，**预期使 `validate` 失败**。
+只有公司 IT/安全完成最小规则后，才可将每个文件改为批准的 `RESULT: PASS`、允许的
+`METHOD` 和脱敏 `APPROVAL_REF`；不得仅为通过校验而复制自通过内容或伪造批准。
 
 `feishu-egress` 只允许 `sync-worker` 作为成员，`rdp-egress` 只允许 `guacd` 作为成员。
 Docker 只限制成员，并**不**构成目标 allowlist；公司侧必须以批准的主机防火墙、
@@ -201,14 +207,22 @@ PY
 bash deploy/p2-003/scripts/ubuntu-deploy.sh sync-now
 ```
 
-等待该次 worker 执行结束后，读取管理员 API 的最近同步摘要；不读取或回传医院列表：
+该命令以一次性 `sync-once` 容器执行同步，不重启常驻 worker；它会输出本次唯一
+`SYNC_RUN_ID`。只在公司主机的当前 shell 保存该值：
 
 ```bash
-api_get '/api/v1/sync/runs?limit=1' deploy/p2-003/runtime/acceptance/latest-sync-run.json
+SYNC_RUN_ID='<仅填写刚才公司命令输出的 UUID>'
+test -n "$SYNC_RUN_ID" || { echo 'RESULT: FAIL'; exit 1; }
+```
+
+读取这个 ID 的管理员 API 摘要；不要以“最近一次”替代本次 run，也不读取或回传医院列表：
+
+```bash
+api_get "/api/v1/sync/runs/${SYNC_RUN_ID}" deploy/p2-003/runtime/acceptance/current-sync-run.json
 python3 - <<'PY'
 import json
-rows = json.load(open('deploy/p2-003/runtime/acceptance/latest-sync-run.json', encoding='utf-8'))
-if len(rows) != 1 or rows[0].get('status') != 'SUCCEEDED' or rows[0].get('records_failed') != 0:
+run = json.load(open('deploy/p2-003/runtime/acceptance/current-sync-run.json', encoding='utf-8'))
+if run.get('id') is None or run.get('status') != 'SUCCEEDED' or run.get('records_failed') != 0:
     raise SystemExit('RESULT: FAIL\nCHECK: feishu-sync-current-app-mysql')
 print('RESULT: PASS')
 print('CHECK: feishu-sync-current-app-mysql')
@@ -332,11 +346,20 @@ opaque connection ID 填写**恰好一组** RDP 映射。预检要求如下，�
 connection.<opaque-id>.protocol=rdp
 connection.<opaque-id>.parameter.hostname=<approved-windows-target>
 connection.<opaque-id>.parameter.port=3389
+connection.<opaque-id>.parameter.username=<company-only-minimum-test-account>
+connection.<opaque-id>.parameter.password=<company-only-secret>
+connection.<opaque-id>.parameter.security=nla
+# 可选：connection.<opaque-id>.parameter.domain=<company-only-domain>
 ```
 
-不要重复任一 key；不要遗漏 `protocol`、`hostname` 或 `port`；port 必须为 1–65535；
-不要在此映射写密码/Token。变更 catalog 后，确认没有活动会话，再经 Compose 重建
-Guacamole：
+不要重复任一 key；不要遗漏 `protocol`、`hostname`、`port`、`username`、`password` 或
+`security=nla`；port 必须为 1–65535。NLA 不得降级。该 catalog 是**公司主机只读
+Secret 边界**：仅 Guacamole 与 readiness 受控命令可读取，API、Gateway、浏览器、Git、
+镜像、日志和回传材料均不得获得或回显其值。公司 IT/平台管理员必须为单一脱敏 Windows
+测试 VM 创建最小权限、可轮换、可停用的专用测试账号；验收完成后先停用/旋转账号，再删除
+catalog 与临时 Fixture。不得使用共享广权限服务账号。
+
+变更 catalog 后，确认没有活动会话，再经 Compose 重建 Guacamole：
 
 ```bash
 docker compose --project-directory deploy/p2-003 --env-file deploy/p2-003/.env \
@@ -351,10 +374,13 @@ install -m 600 deploy/p2-003/p2-003e-fixture.env.example \
   deploy/p2-003/runtime/p2-003e-fixture.env
 editor deploy/p2-003/runtime/p2-003e-fixture.env
 bash deploy/p2-003/scripts/ubuntu-deploy.sh p2-003e-precheck
+bash deploy/p2-003/scripts/ubuntu-deploy.sh p2-003e-record-readiness
 ```
 
-这条 Shell 命令只编排 `p2-003e-readiness` profile；所有多表和 catalog 判断均由
-应用内只读 CLI 执行。下列结果必须全部 PASS：
+第一条命令只编排 `p2-003e-readiness` profile，保持只读；第二条命令在同一组检查全部
+通过后，才写入绑定 exact fixture/OPERATOR 的短时效服务端 gate。所有多表和 catalog
+判断均由应用内 CLI 执行。第一条命令下列结果必须全部 PASS，第二条还必须追加
+`READINESS_GATE`：
 
 ```text
 FEISHU_FIELD_MAPPING
@@ -369,7 +395,7 @@ RESULT: PASS
 ```
 
 任何 FAIL 都只能按对应原因回到 API、catalog、PVE refresh 或飞书同步修复后重跑。禁止
-跳过预检、手改数据库字段或导入旧数据库。
+跳过预检/gate、手改数据库字段或导入旧数据库。任何后续 gate FAIL 会使旧 gate 失效。
 
 ## 7. 真实浏览器 handoff 与验收矩阵
 
@@ -379,11 +405,13 @@ RESULT: PASS
 https://<批准入口>/p2-003e/acceptance
 ```
 
-受控页面的唯一允许链路是：本地登录（Secure HttpOnly session cookie）→ 用户明确选择
-已启用环境 → 平台 API 创建 lease/launch → 同源 `POST /v1/browser/redeem` → Gateway 将
-ticket 写入 Secure HttpOnly cookie → 固定 `303 /v1/browser/handoff` → 固定
-`/guacamole/`。ticket、密码、bearer 和 RDP 目标都不应出现在地址栏、页面、日志或
-回传材料中。
+受控页面的唯一允许链路是：通过 gate 绑定的 exact OPERATOR 本地登录（Secure HttpOnly
+session cookie）→ 平台服务端确认未过期 gate 且 fixture/OPERATOR/PVE 快照仍有效 →
+平台 API 创建 lease/launch → 同源 `POST /v1/browser/redeem` → Gateway 将 ticket 写入
+Secure HttpOnly cookie → 固定 `303 /v1/browser/handoff` → 固定 `/guacamole/`。页面不
+列出环境，也不接受环境/用户参数；任何生产、非 TEST、非 DEDICATED、非 gate 绑定的环境
+均不得显示或 launch。ticket、密码、bearer 和 RDP 目标都不应出现在地址栏、页面、日志
+或回传材料中。
 
 按 P2-003E 任务书依次记录脱敏 `PASS`/`FAIL`：
 
@@ -401,6 +429,9 @@ docker compose --project-directory deploy/p2-003 --env-file deploy/p2-003/.env \
   -f deploy/p2-003/docker-compose.yml up -d --no-build --force-recreate api
 ```
 
+同时停用/旋转本次 Windows 最小测试账号，删除或替换 catalog 中的认证材料，使旧 gate
+不能再次被使用。
+
 ## 8. 清理、回滚与证据
 
 结束测试前，先使用平台 API 正常 release/force-release 活跃租约；然后用管理员 API：
@@ -408,8 +439,9 @@ docker compose --project-directory deploy/p2-003 --env-file deploy/p2-003/.env \
 - 将测试工作空间实例改为 `OFFLINE` 或批准的维护状态；
 - 将测试远程环境改为 `PAUSED`；
 - 将测试 OPERATOR 改为 `DISABLED`；
-- 删除公司主机 `runtime/p2-003e-fixture.env`、Cookie jar、临时 JSON 请求/响应和
-  浏览器下载的本次临时材料。
+- 停用/旋转 catalog 使用的最小测试账号，删除受控 catalog 中本次认证参数；
+- 删除公司主机 `runtime/p2-003e-fixture.env`、Cookie jar、临时 JSON 请求/响应和浏览器
+  下载的本次临时材料。
 
 不删除飞书同步来的医院，也不删除 P2-003 MySQL 卷。需要停止当前版本时执行：
 

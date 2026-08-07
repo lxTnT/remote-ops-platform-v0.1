@@ -1,6 +1,6 @@
 # ADR-0041：P2-003F现场可执行性、受控 egress 与 Cookie-only handoff
 
-状态：`ACCEPTED`
+状态：`PROPOSED`
 日期：2026-08-07
 
 ## 背景
@@ -19,21 +19,25 @@ P2-003E 现场准备证明“Compose 可启动”和“宿主机可访问”不�
 3. 飞书同步非 Secret 参数在 `.env` 和 Compose 显式透传；飞书 app secret/base token
    继续仅以文件 Secret 注入到 `sync-worker`。
 4. P2-003E 的多表 readiness 判断成为应用只读 CLI，Shell 只负责编排；catalog 使用
-   原始文本严格解析，要求目标 opaque connection ID 的唯一协议与必要参数，绝不打印
-   值。
+   原始文本严格解析，要求目标 opaque connection ID 的唯一协议、NLA 和必要认证参数，
+   绝不打印值。只读 precheck 通过后，独立受控命令写入短时效 readiness gate；失败时
+   必须使旧 gate 失效，浏览器 lease/launch 只能使用服务端复核的 gate。
 5. 浏览器 handoff 改为 Cookie-only：redeem 接收 POST body，ticket 只作为 Secure、
    HttpOnly、SameSite=Strict cookie 传递，所有跳转路径固定为
    `/v1/browser/handoff` 和 `/guacamole/`。不再把 ticket 放入 URL。
 6. 为无产品前端的公司验收提供显式启用、同源、已认证的 P2-003E 验收页。该页是
-   验收工具，不是面向医院用户的产品界面；禁用时返回 404。
+   验收工具，不是面向医院用户的产品界面；禁用时返回 404。页面使用同源外部 JS/CSS，
+   CSP 仅允许 `'self'`；不列出或接收任意环境参数，服务端仅使用 gate 的精确
+   TEST/DEDICATED 环境和 OPERATOR。
 
 ## 后果
 
-- P2-003D/E 的旧“internal rdp-egress”契约被替换；状态须统一转为
-  `BLOCKED_BY_P2_003F`。
+- P2-003D/E 的旧“internal rdp-egress”契约被替换；P2-003E 状态为`BLOCKED`，其原因
+  明确为`BLOCKED_BY_P2_003F`。
 - 最终包需要包含 Nginx 反向代理模板、egress 证据模板、受控 Fixture 操作手册及应用
   readiness CLI；这些内容完成且范围冻结前不生成 ZIP。
-- 现场增加 IT/安全批准依赖，但避免因不可用拓扑在验收后期才暴露。
+- 现场增加 IT/安全批准依赖，但避免因不可用拓扑在验收后期才暴露。ADR 保持`PROPOSED`
+  直至项目经理完成实现与本机回归复审，不因实现会话提交而自动接受。
 
 ## 不采用的方案
 

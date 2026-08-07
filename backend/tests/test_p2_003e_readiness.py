@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import timedelta
 
 from pydantic import SecretStr
+from sqlalchemy import select
 
 from app.auth.local import hash_password
 from app.core.config import Settings
@@ -21,7 +22,13 @@ from app.db.models import (
     WorkspacePolicy,
     utcnow,
 )
-from app.p2_003e_readiness import evaluate_readiness, validate_catalog
+from app.p2_003e_readiness import (
+    P2_003E_GATE_PURPOSE,
+    current_readiness_gate,
+    evaluate_readiness,
+    record_readiness_gate,
+    validate_catalog,
+)
 
 
 def _settings(**kwargs: object) -> Settings:
@@ -61,7 +68,10 @@ def _write_fixture(tmp_path, *, hospital, environment, instance) -> tuple[object
     catalog.write_text(
         "connection.conn-test-01.protocol=rdp\n"
         "connection.conn-test-01.parameter.hostname=redacted\n"
-        "connection.conn-test-01.parameter.port=3389\n",
+        "connection.conn-test-01.parameter.port=3389\n"
+        "connection.conn-test-01.parameter.username=controlled-operator\n"
+        "connection.conn-test-01.parameter.password=not-a-real-secret\n"
+        "connection.conn-test-01.parameter.security=nla\n",
         encoding="utf-8",
     )
     return fixture, catalog
@@ -114,15 +124,43 @@ def _ready_graph(session):
 def test_readiness_fails_closed_for_empty_database(local_context, tmp_path) -> None:
     _client, session, _admin = local_context
     fixture = tmp_path / "fixture.env"
-    fixture.write_text("P2_003E_TEST_HOSPITAL_ID=not-a-uuid\n", encoding="utf-8")
+    fixture.write_text(
+        "\n".join(
+            [
+                "P2_003E_TEST_HOSPITAL_ID=11111111-1111-1111-1111-111111111111",
+                "P2_003E_TEST_REMOTE_ENVIRONMENT_ID=22222222-2222-2222-2222-222222222222",
+                "P2_003E_TEST_WORKSPACE_INSTANCE_ID=33333333-3333-3333-3333-333333333333",
+                "P2_003E_TEST_PROXMOX_NODE=node-test",
+                "P2_003E_TEST_PROXMOX_VM_ID=101",
+                "P2_003E_TEST_GUACAMOLE_CONNECTION_ID=conn-test-01",
+                "P2_003E_OPERATOR_USERNAME=operator-test",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
     catalog = tmp_path / "catalog.properties"
-    catalog.write_text("", encoding="utf-8")
+    catalog.write_text(
+        "connection.conn-test-01.protocol=rdp\n"
+        "connection.conn-test-01.parameter.hostname=redacted\n"
+        "connection.conn-test-01.parameter.port=3389\n"
+        "connection.conn-test-01.parameter.username=controlled-operator\n"
+        "connection.conn-test-01.parameter.password=not-a-real-secret\n"
+        "connection.conn-test-01.parameter.security=nla\n",
+        encoding="utf-8",
+    )
     checks = evaluate_readiness(
         session, settings=_settings(), fixture_path=fixture, catalog_path=catalog
     )
     assert [(item.name, item.passed) for item in checks] == [
         ("FEISHU_FIELD_MAPPING", True),
-        ("FIXTURE_DESCRIPTOR", False),
+        ("FIXTURE_DESCRIPTOR", True),
+        ("FIXTURE_CATALOG", True),
+        ("FIXTURE_HOSPITAL_SYNCED", False),
+        ("FIXTURE_ENVIRONMENT_ENABLED", False),
+        ("FIXTURE_INSTANCE_READY", False),
+        ("FIXTURE_OPERATOR_READY", False),
+        ("PROXMOX_SAFE_RUNNING_SNAPSHOT", False),
     ]
 
 
@@ -182,3 +220,56 @@ def test_catalog_rejects_duplicate_key_and_missing_required_rdp_parameter(tmp_pa
         assert str(exc) == "CATALOG_DUPLICATE_OR_INVALID_KEY"
     else:
         raise AssertionError("duplicate catalog key must be rejected")
+
+
+def test_catalog_requires_nla_username_and_password_without_exposing_values(tmp_path) -> None:
+    catalog = tmp_path / "catalog.properties"
+    catalog.write_text(
+        "connection.conn.protocol=rdp\n"
+        "connection.conn.parameter.hostname=redacted\n"
+        "connection.conn.parameter.port=3389\n"
+        "connection.conn.parameter.username=controlled-operator\n"
+        "connection.conn.parameter.password=not-a-real-secret\n"
+        "connection.conn.parameter.security=any\n",
+        encoding="utf-8",
+    )
+    try:
+        validate_catalog(catalog, connection_id="conn")
+    except ValueError as exc:
+        assert str(exc) == "CATALOG_RDP_NLA_REQUIRED"
+        assert "not-a-real-secret" not in str(exc)
+    else:
+        raise AssertionError("non-NLA catalog mapping must be rejected")
+
+
+def test_recorded_gate_binds_exact_operator_and_is_invalidated_by_failed_recheck(
+    local_context, tmp_path
+) -> None:
+    _client, session, _admin = local_context
+    hospital, environment, instance = _ready_graph(session)
+    fixture, catalog = _write_fixture(
+        tmp_path, hospital=hospital, environment=environment, instance=instance
+    )
+    checks = record_readiness_gate(
+        settings=_settings(), fixture_path=fixture, catalog_path=catalog, session=session
+    )
+    assert all(check.passed for check in checks)
+    credential = session.scalar(
+        select(LocalCredential).where(LocalCredential.username == "operator-test")
+    )
+    assert credential is not None
+    operator = session.get(User, credential.user_id)
+    assert operator is not None
+    gate = current_readiness_gate(session, settings=_settings(), user=operator)
+    assert gate.purpose == P2_003E_GATE_PURPOSE
+    assert gate.remote_environment_id == environment.id
+    assert gate.workspace_instance_id == instance.id
+    assert gate.operator_user_id == operator.id
+
+    instance.proxmox_status = ProxmoxStatus.STOPPED
+    session.commit()
+    failed = record_readiness_gate(
+        settings=_settings(), fixture_path=fixture, catalog_path=catalog, session=session
+    )
+    assert any(not check.passed for check in failed)
+    assert session.get(type(gate), P2_003E_GATE_PURPOSE) is None

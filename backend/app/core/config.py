@@ -53,6 +53,11 @@ class Settings(BaseSettings):
     # This is a narrowly scoped, explicitly enabled company-acceptance page.
     # It is not the product frontend and remains unavailable by default.
     p2_003e_acceptance_ui_enabled: bool = False
+    # A successful P2-003E readiness run issues a short-lived, database-backed
+    # attestation.  The acceptance endpoint refuses to lease after it expires,
+    # so a previously passing precheck cannot be reused after fixture, catalog
+    # or Proxmox state may have changed.
+    p2_003e_acceptance_gate_ttl_seconds: int = Field(default=900, ge=60, le=3600)
     admin_feishu_user_ids: list[str] = []
     workspace_lease_ttl_seconds: int = Field(default=14_400, ge=60, le=86_400)
     workspace_disconnect_grace_seconds: int = Field(default=900, ge=60, le=86_400)

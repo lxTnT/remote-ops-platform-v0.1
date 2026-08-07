@@ -47,6 +47,7 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
             "sync_errors",
             "guacamole_launch_claims",
             "guacamole_revoke_outbox",
+            "p2_003e_readiness_gates",
         } <= tables
         workspace_columns = {
             column["name"] for column in inspect(engine).get_columns("workspace_instances")
@@ -61,7 +62,7 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "20260802_0012"
+                == "20260807_0013"
             )
     finally:
         engine.dispose()
@@ -80,6 +81,7 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
             "workspace_lease_slots",
             "guacamole_launch_intents",
             "guacamole_revoke_outbox",
+            "p2_003e_readiness_gates",
         } <= set(inspect(engine).get_table_names())
     finally:
         engine.dispose()
@@ -121,7 +123,7 @@ def test_upgrade_downgrade_and_reupgrade_on_live_mysql() -> None:
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "20260802_0012"
+                == "20260807_0013"
             )
     finally:
         engine.dispose()

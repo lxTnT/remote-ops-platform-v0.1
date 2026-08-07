@@ -253,6 +253,14 @@ def list_sync_runs(
     )
 
 
+@router.get("/sync/runs/{run_id}", response_model=SyncRunResponse, summary="Get one sync run")
+def get_sync_run(run_id: UUID, session: DBSession, _admin: AdminUser) -> SyncRun:
+    run = session.get(SyncRun, run_id)
+    if run is None:
+        raise AppError("SYNC_RUN_NOT_FOUND", "Sync run not found", 404)
+    return run
+
+
 @router.get("/sync/errors", response_model=list[SyncErrorResponse], summary="List sync errors")
 def list_sync_errors(
     session: DBSession,

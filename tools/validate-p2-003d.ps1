@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$ComposeFile,
-    [string]$EnvFile
+    [string]$EnvFile,
+    [string]$RuntimeResultsDirectory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -10,6 +11,10 @@ if ([string]::IsNullOrWhiteSpace($ComposeFile)) { $ComposeFile = Join-Path $scri
 if ([string]::IsNullOrWhiteSpace($EnvFile)) { $EnvFile = Join-Path $scriptRoot '..\\deploy\\p2-003\\.env.example' }
 $compose = (Resolve-Path $ComposeFile).Path
 $deployDir = Split-Path $compose -Parent
+if ([string]::IsNullOrWhiteSpace($RuntimeResultsDirectory)) {
+    $RuntimeResultsDirectory = Join-Path $deployDir 'runtime-results'
+}
+$runtimeResults = (Resolve-Path $RuntimeResultsDirectory).Path
 
 function Fail([string]$Reason) {
     Write-Output 'RESULT: FAIL'
@@ -29,9 +34,17 @@ $envText = Get-Content -Raw -LiteralPath (Resolve-Path $EnvFile)
 foreach ($egressVariable in @('P2_003_INGRESS_EGRESS_EVIDENCE_FILE', 'P2_003_FEISHU_EGRESS_EVIDENCE_FILE', 'P2_003_RDP_EGRESS_EVIDENCE_FILE')) {
     if ($envText -notmatch "(?m)^$egressVariable=") { Fail "$egressVariable is missing from the environment template" }
 }
-foreach ($fixtureVariable in @('P2_003E_FIXTURE_FILE', 'APP_PROXMOX_TIMEOUT_SECONDS', 'APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS', 'APP_FEISHU_BASE_FIELD_MAPPING', 'APP_FEISHU_SYNC_PAGE_SIZE', 'APP_FEISHU_SYNC_TIMEOUT_SECONDS', 'APP_FEISHU_SYNC_MAX_RETRIES', 'APP_FEISHU_SYNC_INTERVAL_SECONDS', 'APP_P2_003E_ACCEPTANCE_UI_ENABLED')) {
+foreach ($fixtureVariable in @('P2_003E_FIXTURE_FILE', 'APP_PROXMOX_TIMEOUT_SECONDS', 'APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS', 'APP_FEISHU_BASE_FIELD_MAPPING', 'APP_FEISHU_SYNC_PAGE_SIZE', 'APP_FEISHU_SYNC_TIMEOUT_SECONDS', 'APP_FEISHU_SYNC_MAX_RETRIES', 'APP_FEISHU_SYNC_INTERVAL_SECONDS', 'APP_P2_003E_ACCEPTANCE_UI_ENABLED', 'APP_P2_003E_ACCEPTANCE_GATE_TTL_SECONDS')) {
     if ($envText -notmatch "(?m)^$fixtureVariable=") { Fail "$fixtureVariable is missing from the environment template" }
 }
+if ($envText -notmatch '(?m)^GATEWAY_HANDOFF_ALLOWED_PATHS=\[\]\s*$') { Fail 'environment template must fail closed with an empty handoff allowlist' }
+$acceptanceGateScript = Join-Path $deployDir 'scripts\p2-003e-record-readiness.sh'
+if (-not (Test-Path -LiteralPath $acceptanceGateScript)) { Fail 'P2-003E readiness gate script is missing' }
+$acceptanceGateText = Get-Content -Raw -LiteralPath $acceptanceGateScript
+foreach ($gateContract in @('--profile acceptance', 'p2-003e-readiness-gate', '--no-deps')) {
+    if ($acceptanceGateText -notmatch [regex]::Escape($gateContract)) { Fail "P2-003E readiness gate must only orchestrate application readiness: $gateContract" }
+}
+if ($acceptanceGateText -match 'SELECT |mysql_scalar|app-mysql') { Fail 'P2-003E readiness gate Shell must not query the database directly' }
 $fixtureTemplate = Join-Path $deployDir 'p2-003e-fixture.env.example'
 if (-not (Test-Path -LiteralPath $fixtureTemplate)) { Fail 'P2-003E fixture template is missing' }
 $fixturePrecheck = Join-Path $deployDir 'scripts\p2-003e-precheck.sh'
@@ -153,6 +166,10 @@ foreach ($proxmoxRuntimeVariable in @('APP_PROXMOX_TIMEOUT_SECONDS', 'APP_PROXMO
 $syncWorkerBlock = [regex]::Match($composeText, '(?ms)^  sync-worker:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
 if ([string]::IsNullOrWhiteSpace($syncWorkerBlock)) { Fail 'sync-worker service block is missing' }
 if (-not (Test-SyncWorkerTopology $composeText)) { Fail 'sync-worker must use only app-db and feishu-egress' }
+$syncOnceBlock = [regex]::Match($composeText, '(?ms)^  sync-once:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
+if ([string]::IsNullOrWhiteSpace($syncOnceBlock)) { Fail 'one-shot controlled Feishu sync service is missing' }
+if ($syncOnceBlock -notmatch 'profiles:\s*\["sync"\]' -or $syncOnceBlock -notmatch 'networks:\s*\[app-db, feishu-egress\]') { Fail 'one-shot controlled Feishu sync must use only app-db and feishu-egress' }
+if ($syncOnceBlock -notmatch 'app\.tasks\.feishu_sync') { Fail 'one-shot controlled Feishu sync must run the audited task entrypoint' }
 # Negative regression: an accidental removal of the dedicated Feishu egress
 # network must make the same topology assertion fail before a package can be
 # frozen.  This avoids relying on an otherwise-successful Compose render alone.
@@ -162,6 +179,13 @@ foreach ($syncVariable in @('APP_FEISHU_API_BASE_URL', 'APP_FEISHU_BASE_FIELD_MA
     if ($syncWorkerBlock -notmatch [regex]::Escape($syncVariable)) { Fail "sync-worker does not forward $syncVariable" }
 }
 if ($apiBlock -match 'feishu_app_secret|feishu_base_app_token|APP_FEISHU_BASE_|APP_FEISHU_SYNC_|APP_FEISHU_APP_ID') { Fail 'API receives out-of-scope Feishu sync configuration or Secret' }
+$readinessGateBlock = [regex]::Match($composeText, '(?ms)^  p2-003e-readiness-gate:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
+if ([string]::IsNullOrWhiteSpace($readinessGateBlock)) { Fail 'P2-003E readiness gate service is missing' }
+if ($readinessGateBlock -notmatch 'profiles:\s*\["acceptance"\]' -or $readinessGateBlock -notmatch 'networks:\s*\[app-db\]') { Fail 'P2-003E readiness gate must remain on app-db only' }
+foreach ($forbiddenGateInput in @('proxmox_api_token', 'gateway_tls_ca', 'app_gateway_key', 'feishu_app_secret', 'feishu_base_app_token')) {
+    if ($readinessGateBlock -match [regex]::Escape($forbiddenGateInput)) { Fail "P2-003E readiness gate receives forbidden input: $forbiddenGateInput" }
+}
+if ($readinessGateBlock -notmatch 'guac_connection_catalog') { Fail 'P2-003E readiness gate must read the company-only catalog Secret' }
 $guacamoleBlock = [regex]::Match($composeText, '(?ms)^  guacamole:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
 if ([string]::IsNullOrWhiteSpace($guacamoleBlock)) { Fail 'guacamole service block is missing' }
 if ($guacamoleBlock -notmatch 'networks:\s*\[guac-backend, operator-ingress, guac-extension-control\]') { Fail 'guacamole network set is not exact' }
@@ -227,6 +251,43 @@ foreach ($needle in @('app_db_password','gateway_key','control_key','event_key',
     if ($composeText -notmatch [regex]::Escape($needle)) { Fail "required secret is missing: $needle" }
 }
 
+if ([regex]::Matches($composeText, [regex]::Escape('APP_FEISHU_BASE_FIELD_MAPPING: ${APP_FEISHU_BASE_FIELD_MAPPING:-')).Count -gt 0) {
+    Fail 'Compose must not embed a fallback Feishu field mapping'
+}
+if ([regex]::Matches($composeText, [regex]::Escape('APP_FEISHU_BASE_FIELD_MAPPING: ${APP_FEISHU_BASE_FIELD_MAPPING:?set APP_FEISHU_BASE_FIELD_MAPPING}')).Count -lt 3) {
+    Fail 'Compose must require the single .env Feishu field mapping for every sync/readiness consumer'
+}
+
+$acceptanceApi = Join-Path $scriptRoot '..\backend\app\api\p2_003e_acceptance.py'
+$acceptanceJs = Join-Path $scriptRoot '..\backend\app\static\p2-003e-acceptance.js'
+$acceptanceCss = Join-Path $scriptRoot '..\backend\app\static\p2-003e-acceptance.css'
+foreach ($asset in @($acceptanceApi, $acceptanceJs, $acceptanceCss)) {
+    if (-not (Test-Path -LiteralPath $asset)) { Fail "P2-003E same-origin acceptance asset is missing: $asset" }
+}
+$acceptanceApiText = Get-Content -Raw -LiteralPath $acceptanceApi
+$backendDockerfile = Get-Content -Raw -LiteralPath (Join-Path $scriptRoot '..\backend\Dockerfile')
+if ($backendDockerfile -notmatch 'COPY backend/app ./app') { Fail 'backend image does not copy the acceptance static assets' }
+if ($acceptanceApiText -match 'ruff:\s*noqa') { Fail 'P2-003E acceptance API must not suppress file-wide linting' }
+foreach ($inlineTag in @('<style>', '<script>')) {
+    if ($acceptanceApiText -match [regex]::Escape($inlineTag)) { Fail 'P2-003E acceptance HTML must not embed inline executable assets' }
+}
+foreach ($cspContract in @("script-src 'self'", "style-src 'self'", '/p2-003e/static/p2-003e-acceptance.js', '/p2-003e/static/p2-003e-acceptance.css')) {
+    if ($acceptanceApiText -notmatch [regex]::Escape($cspContract)) { Fail "P2-003E acceptance CSP/static contract is missing: $cspContract" }
+}
+if ($acceptanceApiText -notmatch 'current_readiness_gate' -or $acceptanceApiText -notmatch 'environment_id=gate\.remote_environment_id') { Fail 'P2-003E acceptance launch is not server-bound to the readiness gate' }
+$acceptanceJsText = Get-Content -Raw -LiteralPath $acceptanceJs
+foreach ($forbiddenClientControl in @('environment_id', 'workspace_instance_id', 'operator_user_id', '/api/v1/remote-environments')) {
+    if ($acceptanceJsText -match [regex]::Escape($forbiddenClientControl)) { Fail "P2-003E browser aid must not select an environment or operator: $forbiddenClientControl" }
+}
+
+foreach ($template in Get-ChildItem -LiteralPath $runtimeResults -Filter '*.example' -File) {
+    $templateText = Get-Content -Raw -LiteralPath $template.FullName
+    if ($templateText -match '(?m)^RESULT:\s*PASS\s*$') { Fail "runtime evidence template must not self-pass: $($template.Name)" }
+    foreach ($pendingContract in @('RESULT: PENDING', 'METHOD: REPLACE_WITH_APPROVED_METHOD', 'APPROVAL_REF: REPLACE_WITH_APPROVAL_REFERENCE')) {
+        if ($templateText -notmatch [regex]::Escape($pendingContract)) { Fail "runtime evidence template is not fail-closed: $($template.Name)" }
+    }
+}
+
 if ($composeText -match '(?i)(password|token|private[_-]?key)\s*:\s*[^$\r\n]+') {
     # A placeholder variable reference is allowed; a literal value is not.
     $matches = [regex]::Matches($composeText, '(?im)^\s*[A-Za-z0-9_.-]*(password|token|private[_-]?key)[A-Za-z0-9_.-]*\s*:\s*([^$\r\n]+)$')
@@ -240,6 +301,18 @@ if ($composeText -match '(?i)(password|token|private[_-]?key)\s*:\s*[^$\r\n]+') 
 if (Get-Command docker -ErrorAction SilentlyContinue) {
     $renderedComposeText = (& docker compose --project-directory $deployDir --env-file $EnvFile -f $compose config 2>&1 | Out-String)
     if ($LASTEXITCODE -ne 0) { Fail 'docker compose config failed' }
+    $customEnv = Join-Path ([System.IO.Path]::GetTempPath()) ("remote-ops-p2-003-" + [guid]::NewGuid().ToString('N') + '.env')
+    try {
+        Copy-Item -LiteralPath $EnvFile -Destination $customEnv
+        Add-Content -LiteralPath $customEnv -Encoding utf8 -Value 'APP_FEISHU_BASE_FIELD_MAPPING={"record_id":"记录标识","external_hospital_id":"医院唯一标识","name":"医院名称","region":"区域","source_status":"状态","source_updated_at":"更新时间"}'
+        $customRenderedComposeText = (& docker compose --project-directory $deployDir --env-file $customEnv -f $compose config 2>&1 | Out-String)
+        if ($LASTEXITCODE -ne 0) { Fail 'docker compose config failed with custom Feishu field mapping' }
+        foreach ($fieldName in @('记录标识', '医院唯一标识', '医院名称', '区域', '状态', '更新时间')) {
+            if ($customRenderedComposeText -notmatch [regex]::Escape($fieldName)) { Fail "rendered Compose lost custom Feishu field mapping value: $fieldName" }
+        }
+    } finally {
+        Remove-Item -LiteralPath $customEnv -Force -ErrorAction SilentlyContinue
+    }
     $renderedSchemaBlock = [regex]::Match($renderedComposeText, '(?ms)^  guac-schema:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
     if ([string]::IsNullOrWhiteSpace($renderedSchemaBlock)) { Fail 'rendered guac-schema service block is missing' }
     if ($renderedSchemaBlock -notmatch '(?m)^\s+network_mode:\s*none') { Fail 'rendered guac-schema must use network_mode: none' }

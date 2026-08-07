@@ -800,6 +800,51 @@ class GuacamoleRevokeOutbox(Base):
     delivered_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
 
 
+class P2_003EReadinessGate(Base):
+    """Short-lived server-side witness for the controlled P2-003E fixture.
+
+    The sole ``purpose`` primary key prevents multiple concurrent acceptance
+    fixtures.  The row contains only object identifiers and content digests;
+    it never stores a catalog value, credential, ticket, target address, or
+    fixture contents.
+    """
+
+    __tablename__ = "p2_003e_readiness_gates"
+
+    purpose: Mapped[str] = mapped_column(String(64), primary_key=True)
+    remote_environment_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey(
+            "remote_environments.id",
+            name="fk_p2_003e_readiness_gates_remote_environment",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    workspace_instance_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey(
+            "workspace_instances.id",
+            name="fk_p2_003e_readiness_gates_workspace_instance",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    operator_user_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey("users.id", name="fk_p2_003e_readiness_gates_operator", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    fixture_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    catalog_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    validated_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
+
+    remote_environment: Mapped[RemoteEnvironment] = relationship()
+    workspace_instance: Mapped[WorkspaceInstance] = relationship()
+    operator_user: Mapped[User] = relationship()
+
+
 class RemoteSession(Base):
     __tablename__ = "remote_sessions"
     __table_args__ = table_args(
@@ -929,6 +974,7 @@ __all__ = [
     "UserRole",
     "UserStatus",
     "OAuthState",
+    "P2_003EReadinessGate",
     "WorkspaceInstance",
     "WorkspaceInstanceStatus",
     "WorkspaceLeaseAcquisition",

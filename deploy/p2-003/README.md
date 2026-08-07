@@ -81,13 +81,18 @@ to `600` or an approved `640`, and then run:
 
 ```bash
 bash deploy/p2-003/scripts/ubuntu-deploy.sh p2-003e-precheck
+bash deploy/p2-003/scripts/ubuntu-deploy.sh p2-003e-record-readiness
 ```
 
-It checks only readiness: a synced/enabled hospital, enabled dedicated
-environment, available mapped instance, completed operator password change,
-controlled catalog mapping and a recent safe `RUNNING` snapshot. It writes
-nothing. `RESULT: PASS` is a mandatory P2-003E precondition, not proof that
-the subsequent browser closure has passed.
+The first command is read-only and checks a synced/enabled hospital, enabled
+dedicated environment, available mapped instance, completed operator password
+change, controlled catalog mapping and a recent safe `RUNNING` snapshot. The
+second command repeats those checks and, only on success, records a short-lived
+server-side gate bound to that exact `TEST`/`DEDICATED` environment, instance
+and `OPERATOR`. It never accepts browser-selected environment or user values.
+Any later failed gate run invalidates the previous record. `RESULT: PASS` is a
+mandatory P2-003E precondition, not proof that the subsequent browser closure
+has passed.
 
 P2-003F is the authoritative company-side sequence for this setup:
 `docs/development/P2-003F-公司Ubuntu受控闭环手册.md`. It adds the required
@@ -102,5 +107,5 @@ The production extension source and Gateway extension endpoints require
 P2-003F's executable company controls before a package may be frozen. The JAR
 is checksum-bound; real company CA/catalog and browser closure evidence remain
 controlled inputs. Local tests prove only the contract/build. P2-003E is
-`BLOCKED_BY_P2_003F`, and P2-003 remains `FOLLOW_UP` until it produces
+`BLOCKED` (reason: `BLOCKED_BY_P2_003F`), and P2-003 remains `FOLLOW_UP` until it produces
 脱敏的公司 Ubuntu/Guacamole evidence.

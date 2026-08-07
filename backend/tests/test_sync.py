@@ -324,6 +324,42 @@ def test_manual_api_is_admin_only_and_returns_run(sync_context) -> None:
     assert "脱敏医院-1" not in response.text
 
 
+def test_exact_sync_run_lookup_is_admin_only_and_does_not_return_hospital_records(
+    sync_context,
+) -> None:
+    session_factory, _settings = sync_context
+    admin = User(
+        id=uuid.uuid4(), feishu_user_id="ou-redacted-admin", name="脱敏管理员", role=UserRole.ADMIN
+    )
+    run = SyncRun(
+        id=uuid.uuid4(),
+        provider="feishu_base",
+        trigger="controlled_manual",
+        status=SyncRunStatus.SUCCEEDED,
+        records_read=1,
+        records_created=1,
+    )
+    with session_factory() as session:
+        session.add(run)
+        session.commit()
+
+    application = create_app()
+
+    def override_db() -> Generator[Session, None, None]:
+        with session_factory() as session:
+            yield session
+
+    application.dependency_overrides[get_db] = override_db
+    application.dependency_overrides[require_admin] = lambda: admin
+    with TestClient(application) as client:
+        response = client.get(f"/api/v1/sync/runs/{run.id}")
+
+    assert response.status_code == 200
+    assert response.json()["id"] == str(run.id)
+    assert response.json()["trigger"] == "controlled_manual"
+    assert "hospital" not in response.text.lower()
+
+
 def test_hospital_directory_visibility_and_derived_remote_status(sync_context) -> None:
     session_factory, _settings = sync_context
     with session_factory() as session:

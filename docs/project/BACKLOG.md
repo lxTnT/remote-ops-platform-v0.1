@@ -62,7 +62,7 @@ Phase 0已按D-024退出：
 | P2-003B | P1 | Guacamole 1.6.0认证与Listener扩展POC | Guacamole扩展开发 | IN_PROGRESS | 历史POC已证明公开API边界；生产扩展源码、Java测试/打包和受控catalog契约已完成本机验证，真实JAR加载、浏览器连接和生命周期仍待P2-003E |
 | P2-003C | P1 | Gateway服务与事件可靠性 | 后端开发 | FOLLOW_UP | Gateway 27 passed、backend 135 passed/10 skipped，Ruff、format、mypy和SQLite迁移往返通过；MySQL 8.4 Compose运行时、重启恢复、真实Gateway/Guacamole和公司Ubuntu证据仍待D/E |
 | P2-003D | P1 | Compose网络、Secret隔离与离线交付 | 交付/基础设施开发 | IN_PROGRESS | ADR-0038修复及本机隔离真实容器回归已通过；扩展网络成员空行误报已由 `a8ae04c` 修复，验证器字段/项目作用域/完整服务矩阵缺口已由 `7fc2fb2` 按D-039补齐并通过本机字段回归。需以最新提交重建唯一正式包，再执行公司Ubuntu `preflight`/`validate` 和 R-030/R-031现场证据；完成后才可进入P2-003E |
-| P2-003E | P1 | 公司Ubuntu真实Guacamole闭环验收 | 公司执行会话/项目经理 | BLOCKED_BY_P2_003F | 真实连接、断开、重复事件、租约释放和失败重试；P2-003F须先在当前P2-003独立`app-mysql`形成可执行飞书同步、受控Fixture、Nginx HTTPS和cookie-only handoff，且预检为PASS；取得证据后才能关闭P2-003 |
+| P2-003E | P1 | 公司Ubuntu真实Guacamole闭环验收 | 公司执行会话/项目经理 | BLOCKED | BLOCKED_BY_P2_003F：真实连接、断开、重复事件、租约释放和失败重试；P2-003F须先在当前P2-003独立`app-mysql`形成可执行飞书同步、受控Fixture、Nginx HTTPS、服务端readiness gate和cookie-only handoff，且precheck/gate均为PASS；取得证据后才能关闭P2-003 |
 | P2-003F | P2 | 现场闭环可执行性修复 | P2-003实现会话 / 项目经理复审 | IN_PROGRESS | D-041/ADR-0041：修复真实Feishu/RDP最小egress、同步参数透传、Nginx HTTPS、从空库API/CLI Fixture、应用只读预检和cookie-only浏览器路径；不生成中间或正式ZIP |
 | P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | TODO | 依赖P2-001状态和P2-002/P2-003状态来源 |
 

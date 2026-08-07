@@ -1,6 +1,6 @@
 # P2-003E：公司 Ubuntu 真实 Guacamole 闭环验收
 
-状态：`BLOCKED_BY_P2_003F`
+状态：`BLOCKED`
 负责人：公司执行会话/项目经理
 
 ## 范围
@@ -17,7 +17,7 @@
 
 ## 当前阻断
 
-P2-003F 正在补齐此前未形成可执行合同的现场依赖：`sync-worker` 的最小 Feishu
+本任务状态为`BLOCKED`，原因`BLOCKED_BY_P2_003F`。P2-003F 正在补齐此前未形成可执行合同的现场依赖：`sync-worker` 的最小 Feishu
 egress、`guacd` 的最小 RDP egress、公司 Nginx HTTPS browser ingress、从空库建立
 Fixture 的 API/CLI 路径，以及 ticket 不出 URL 的可操作浏览器 handoff。P2-003F 未经
 本机回归、项目经理复审、主线冻结和唯一正式交付包生成前，本任务不得开始或标记通过。
@@ -40,10 +40,11 @@ Fixture 的 API/CLI 路径，以及 ticket 不出 URL 的可操作浏览器 hand
 
   ```bash
   bash deploy/p2-003/scripts/ubuntu-deploy.sh p2-003e-precheck
+  bash deploy/p2-003/scripts/ubuntu-deploy.sh p2-003e-record-readiness
   ```
 
-  必须为 `RESULT: PASS` 后才允许申请租约或执行浏览器 handoff。该预检只读，不会
-  创建医院、环境、实例、租约或目录映射。
+  两步均必须为 `RESULT: PASS` 后才允许申请租约或执行浏览器 handoff。precheck 只读，
+  gate-record 仅记录短时效审计证明；两者均不会创建医院、环境、实例、租约或目录映射。
 - 公司工作机浏览器只通过 P2-003F 的 Nginx HTTPS 模板访问；API、Gateway 和
   Guacamole 容器端口仍为 loopback-only。浏览器必须完成本地 Cookie 登录、固定
   redeem、HttpOnly ticket cookie 和固定 `/guacamole/` handoff；不得直接访问 ticket

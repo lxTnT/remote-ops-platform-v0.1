@@ -8,9 +8,10 @@ and stable error classes, never fixture identifiers or connection values.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Final
 from uuid import UUID
@@ -20,9 +21,11 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.db.models import (
+    AuditLog,
     EnvironmentType,
     Hospital,
     LocalCredential,
+    P2_003EReadinessGate,
     ProxmoxStatus,
     RemoteEnvironment,
     RemoteEnvironmentStatus,
@@ -52,6 +55,7 @@ _MAPPING_KEYS: Final[set[str]] = {
     "source_updated_at",
 }
 _SAFE_IDENTIFIER = re.compile(r"^[A-Za-z0-9._:-]{1,255}$")
+P2_003E_GATE_PURPOSE: Final[str] = "P2-003E"
 
 
 @dataclass(frozen=True)
@@ -151,8 +155,16 @@ def validate_catalog(path: Path, *, connection_id: str) -> None:
         raise CatalogError("CATALOG_PROTOCOL_INVALID")
     hostname_key = f"{prefix}parameter.hostname"
     port_key = f"{prefix}parameter.port"
-    if not relevant.get(hostname_key) or not relevant.get(port_key):
+    username_key = f"{prefix}parameter.username"
+    password_key = f"{prefix}parameter.password"
+    security_key = f"{prefix}parameter.security"
+    if not all(
+        relevant.get(key)
+        for key in (hostname_key, port_key, username_key, password_key, security_key)
+    ):
         raise CatalogError("CATALOG_RDP_PARAMETER_MISSING")
+    if relevant[security_key].lower() != "nla":
+        raise CatalogError("CATALOG_RDP_NLA_REQUIRED")
     try:
         port = int(relevant[port_key])
     except ValueError as exc:
@@ -282,6 +294,154 @@ def evaluate_readiness(
     return checks
 
 
+def _fixture_operator(session: Session, fixture: Fixture) -> tuple[LocalCredential, User]:
+    credential = session.scalar(
+        select(LocalCredential).where(LocalCredential.username == fixture.operator_username)
+    )
+    operator = session.get(User, credential.user_id) if credential else None
+    if credential is None or operator is None:
+        raise FixtureError("ACTIVE_OPERATOR_REQUIRED")
+    return credential, operator
+
+
+def _digest_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _write_gate_audit(
+    session: Session,
+    *,
+    result: str,
+    environment_id: UUID | None,
+    operator_user_id: UUID | None,
+    reason: str | None = None,
+) -> None:
+    summary: dict[str, str] = {"purpose": P2_003E_GATE_PURPOSE}
+    if reason is not None:
+        summary["reason"] = reason
+    session.add(
+        AuditLog(
+            actor_user_id=operator_user_id,
+            action="P2_003E_READINESS_GATE",
+            object_type="REMOTE_ENVIRONMENT",
+            object_id=environment_id,
+            result=result,
+            change_summary=summary,
+        )
+    )
+
+
+def record_readiness_gate(
+    *, settings: Settings, fixture_path: Path, catalog_path: Path, session: Session
+) -> list[ReadinessCheck]:
+    """Replace the sole controlled gate after a fresh P2-003E precheck.
+
+    Clearing the existing row *before* evaluating means a failed subsequent
+    precheck invalidates the former pass.  The API later rechecks the bound
+    graph and short expiration before it can issue any acceptance lease.
+    """
+
+    existing = session.get(P2_003EReadinessGate, P2_003E_GATE_PURPOSE)
+    if existing is not None:
+        session.delete(existing)
+        session.flush()
+
+    checks = evaluate_readiness(
+        session, settings=settings, fixture_path=fixture_path, catalog_path=catalog_path
+    )
+    if not all(check.passed for check in checks):
+        _write_gate_audit(
+            session,
+            result="FAILURE",
+            environment_id=None,
+            operator_user_id=None,
+            reason="PRECHECK_FAILED",
+        )
+        session.commit()
+        return checks
+
+    try:
+        fixture = load_fixture(fixture_path)
+        _credential, operator = _fixture_operator(session, fixture)
+        fixture_digest = _digest_file(fixture_path)
+        catalog_digest = _digest_file(catalog_path)
+    except (OSError, FixtureError) as exc:
+        _write_gate_audit(
+            session,
+            result="FAILURE",
+            environment_id=None,
+            operator_user_id=None,
+            reason=str(exc),
+        )
+        session.commit()
+        return [*checks, ReadinessCheck("READINESS_GATE", False, str(exc))]
+
+    now = _now()
+    session.add(
+        P2_003EReadinessGate(
+            purpose=P2_003E_GATE_PURPOSE,
+            remote_environment_id=fixture.environment_id,
+            workspace_instance_id=fixture.instance_id,
+            operator_user_id=operator.id,
+            fixture_digest=fixture_digest,
+            catalog_digest=catalog_digest,
+            validated_at=now,
+            expires_at=now + timedelta(seconds=settings.p2_003e_acceptance_gate_ttl_seconds),
+        )
+    )
+    _write_gate_audit(
+        session,
+        result="SUCCESS",
+        environment_id=fixture.environment_id,
+        operator_user_id=operator.id,
+    )
+    session.commit()
+    return [*checks, ReadinessCheck("READINESS_GATE", True)]
+
+
+def current_readiness_gate(
+    session: Session, *, settings: Settings, user: User
+) -> P2_003EReadinessGate:
+    """Return the only current controlled gate, or fail closed.
+
+    This deliberately avoids accepting a caller-supplied environment or
+    operator.  The current authenticated user must be exactly the operator
+    recorded by the fresh precheck, and the bound TEST/DEDICATED graph is
+    checked again to detect changes made after readiness was recorded.
+    """
+
+    gate = session.get(P2_003EReadinessGate, P2_003E_GATE_PURPOSE)
+    now = _now()
+    if gate is None or gate.expires_at <= now or gate.operator_user_id != user.id:
+        raise FixtureError("P2_003E_READINESS_REQUIRED")
+
+    environment = session.get(RemoteEnvironment, gate.remote_environment_id)
+    instance = session.get(WorkspaceInstance, gate.workspace_instance_id)
+    graph_ok = bool(
+        user.status == UserStatus.ACTIVE
+        and user.role == UserRole.OPERATOR
+        and environment
+        and environment.environment_type == EnvironmentType.TEST
+        and environment.workspace_policy == WorkspacePolicy.DEDICATED
+        and environment.workspace_pool_id is None
+        and environment.status == RemoteEnvironmentStatus.ENABLED
+        and instance
+        and instance.dedicated_environment_id == environment.id
+        and instance.status == WorkspaceInstanceStatus.AVAILABLE
+        and instance.proxmox_status == ProxmoxStatus.RUNNING
+        and instance.proxmox_last_synced_at is not None
+        and (now - instance.proxmox_last_synced_at).total_seconds()
+        <= settings.proxmox_snapshot_max_age_seconds
+        and (
+            instance.proxmox_last_error_at is None
+            or instance.proxmox_last_error_at <= instance.proxmox_last_synced_at
+        )
+    )
+    if not graph_ok:
+        raise FixtureError("P2_003E_READINESS_REQUIRED")
+    return gate
+
+
 def run_readiness(
     *, settings: Settings, fixture_path: Path, catalog_path: Path, session: Session
 ) -> int:
@@ -298,4 +458,26 @@ def run_readiness(
         return 1
     print("RESULT: PASS")
     print("ACTION: p2-003e-precheck")
+    return 0
+
+
+def run_readiness_gate(
+    *, settings: Settings, fixture_path: Path, catalog_path: Path, session: Session
+) -> int:
+    checks = record_readiness_gate(
+        settings=settings,
+        fixture_path=fixture_path,
+        catalog_path=catalog_path,
+        session=session,
+    )
+    for check in checks:
+        print(f"CHECK: {check.name}={'PASS' if check.passed else 'FAIL'}")
+        if check.reason:
+            print(f"REASON: {check.name}={check.reason}")
+    if not all(check.passed for check in checks):
+        print("RESULT: FAIL")
+        print("ACTION: p2-003e-record-readiness")
+        return 1
+    print("RESULT: PASS")
+    print("ACTION: p2-003e-record-readiness")
     return 0

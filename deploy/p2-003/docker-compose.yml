@@ -57,6 +57,7 @@ services:
       APP_GUACAMOLE_GATEWAY_CA_CERT_FILE: /run/secrets/gateway_tls_ca
       APP_CORS_ORIGINS: ${APP_CORS_ORIGINS:-[]}
       APP_P2_003E_ACCEPTANCE_UI_ENABLED: ${APP_P2_003E_ACCEPTANCE_UI_ENABLED:-false}
+      APP_P2_003E_ACCEPTANCE_GATE_TTL_SECONDS: ${APP_P2_003E_ACCEPTANCE_GATE_TTL_SECONDS:-900}
       APP_FEISHU_OAUTH_ENABLED: ${APP_FEISHU_OAUTH_ENABLED:-false}
       APP_LOCAL_PASSWORD_ENABLED: ${APP_LOCAL_PASSWORD_ENABLED:-true}
       APP_API_TLS_CERT_FILE: /run/secrets/api_tls_cert
@@ -96,7 +97,7 @@ services:
       APP_FEISHU_API_BASE_URL: ${APP_FEISHU_API_BASE_URL:-https://open.feishu.cn}
       APP_FEISHU_BASE_TABLE_ID: ${APP_FEISHU_BASE_TABLE_ID:-}
       APP_FEISHU_BASE_VIEW_ID: ${APP_FEISHU_BASE_VIEW_ID:-}
-      APP_FEISHU_BASE_FIELD_MAPPING: ${APP_FEISHU_BASE_FIELD_MAPPING:-{"record_id":"record_id","external_hospital_id":"external_hospital_id","name":"name","region":"region","source_status":"source_status","source_updated_at":"source_updated_at"}}
+      APP_FEISHU_BASE_FIELD_MAPPING: ${APP_FEISHU_BASE_FIELD_MAPPING:?set APP_FEISHU_BASE_FIELD_MAPPING}
       APP_FEISHU_SYNC_PAGE_SIZE: ${APP_FEISHU_SYNC_PAGE_SIZE:-100}
       APP_FEISHU_SYNC_TIMEOUT_SECONDS: ${APP_FEISHU_SYNC_TIMEOUT_SECONDS:-8}
       APP_FEISHU_SYNC_MAX_RETRIES: ${APP_FEISHU_SYNC_MAX_RETRIES:-2}
@@ -110,6 +111,35 @@ services:
     # API, Gateway, Guacamole and all databases remain outside this network.
     networks: [app-db, feishu-egress]
     command: ["python", "-m", "app.tasks.feishu_sync_scheduler"]
+
+  # Explicit one-shot sync for the company-side fixture workflow.  Unlike a
+  # restart, `docker compose run` creates a new persisted controlled_manual
+  # run and prints its exact run ID for API verification.
+  sync-once:
+    profiles: ["sync"]
+    image: ${API_IMAGE:?set API_IMAGE}
+    restart: "no"
+    environment:
+      APP_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
+      APP_DATABASE_HOST: app-mysql
+      APP_DATABASE_PORT: "3306"
+      APP_DATABASE_NAME: ${APP_MYSQL_DATABASE:?set APP_MYSQL_DATABASE}
+      APP_DATABASE_USER: ${APP_MYSQL_USER:?set APP_MYSQL_USER}
+      APP_FEISHU_APP_ID: ${APP_FEISHU_APP_ID:-}
+      APP_FEISHU_API_BASE_URL: ${APP_FEISHU_API_BASE_URL:-https://open.feishu.cn}
+      APP_FEISHU_BASE_TABLE_ID: ${APP_FEISHU_BASE_TABLE_ID:-}
+      APP_FEISHU_BASE_VIEW_ID: ${APP_FEISHU_BASE_VIEW_ID:-}
+      APP_FEISHU_BASE_FIELD_MAPPING: ${APP_FEISHU_BASE_FIELD_MAPPING:?set APP_FEISHU_BASE_FIELD_MAPPING}
+      APP_FEISHU_SYNC_PAGE_SIZE: ${APP_FEISHU_SYNC_PAGE_SIZE:-100}
+      APP_FEISHU_SYNC_TIMEOUT_SECONDS: ${APP_FEISHU_SYNC_TIMEOUT_SECONDS:-8}
+      APP_FEISHU_SYNC_MAX_RETRIES: ${APP_FEISHU_SYNC_MAX_RETRIES:-2}
+      APP_FEISHU_APP_SECRET_FILE: /run/secrets/feishu_app_secret
+      APP_FEISHU_BASE_APP_TOKEN_FILE: /run/secrets/feishu_base_app_token
+    secrets: [app_db_password, feishu_app_secret, feishu_base_app_token]
+    depends_on:
+      app-migrate: {condition: service_completed_successfully}
+    networks: [app-db, feishu-egress]
+    command: ["python", "-m", "app.tasks.feishu_sync"]
 
   # Profile-only interactive bootstrap.  It gets only the business-database
   # password and cannot reach Feishu, PVE, Gateway or Guacamole.  The command
@@ -143,7 +173,7 @@ services:
       APP_DATABASE_PORT: "3306"
       APP_DATABASE_NAME: ${APP_MYSQL_DATABASE:?set APP_MYSQL_DATABASE}
       APP_DATABASE_USER: ${APP_MYSQL_USER:?set APP_MYSQL_USER}
-      APP_FEISHU_BASE_FIELD_MAPPING: ${APP_FEISHU_BASE_FIELD_MAPPING:-{"record_id":"record_id","external_hospital_id":"external_hospital_id","name":"name","region":"region","source_status":"source_status","source_updated_at":"source_updated_at"}}
+      APP_FEISHU_BASE_FIELD_MAPPING: ${APP_FEISHU_BASE_FIELD_MAPPING:?set APP_FEISHU_BASE_FIELD_MAPPING}
       APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS: ${APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS:-900}
     secrets: [app_db_password, guac_connection_catalog]
     volumes:
@@ -152,6 +182,30 @@ services:
       app-mysql: {condition: service_healthy}
     networks: [app-db]
     command: ["python", "-m", "app.cli", "p2-003e-precheck", "--fixture-file", "/runtime/p2-003e-fixture.env", "--catalog-file", "/run/secrets/guac_connection_catalog"]
+
+  # This controlled command writes only a short-lived readiness attestation
+  # plus an audit row after the same checks pass.  It is intentionally separate
+  # from the read-only precheck and receives no PVE/Gateway/browser secrets.
+  p2-003e-readiness-gate:
+    profiles: ["acceptance"]
+    image: ${API_IMAGE:?set API_IMAGE}
+    restart: "no"
+    environment:
+      APP_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
+      APP_DATABASE_HOST: app-mysql
+      APP_DATABASE_PORT: "3306"
+      APP_DATABASE_NAME: ${APP_MYSQL_DATABASE:?set APP_MYSQL_DATABASE}
+      APP_DATABASE_USER: ${APP_MYSQL_USER:?set APP_MYSQL_USER}
+      APP_FEISHU_BASE_FIELD_MAPPING: ${APP_FEISHU_BASE_FIELD_MAPPING:?set APP_FEISHU_BASE_FIELD_MAPPING}
+      APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS: ${APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS:-900}
+      APP_P2_003E_ACCEPTANCE_GATE_TTL_SECONDS: ${APP_P2_003E_ACCEPTANCE_GATE_TTL_SECONDS:-900}
+    secrets: [app_db_password, guac_connection_catalog]
+    volumes:
+      - ${P2_003E_FIXTURE_FILE:?set P2_003E_FIXTURE_FILE}:/runtime/p2-003e-fixture.env:ro
+    depends_on:
+      app-mysql: {condition: service_healthy}
+    networks: [app-db]
+    command: ["python", "-m", "app.cli", "p2-003e-record-readiness", "--fixture-file", "/runtime/p2-003e-fixture.env", "--catalog-file", "/run/secrets/guac_connection_catalog"]
 
   revoke-worker:
     image: ${API_IMAGE:?set API_IMAGE}

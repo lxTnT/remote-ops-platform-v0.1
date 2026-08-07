@@ -16,27 +16,47 @@ from app.sync.service import FeishuHospitalSyncService, SyncAlreadyRunning, Sync
 logger = logging.getLogger(__name__)
 
 
-def run_scheduled_feishu_sync() -> str:
-    """Run one non-overlapping scheduled sync and return its run ID."""
+def _run_feishu_sync(*, trigger: str) -> str:
+    """Run one non-overlapping sync and return its persisted run ID."""
 
     with SessionLocal() as session:
         service = FeishuHospitalSyncService(
             session, HttpFeishuBaseProvider(get_settings()), settings=get_settings()
         )
-        result = service.sync(trigger="scheduled")
-        logger.info("feishu hospital sync completed status=%s", result.status.value)
+        result = service.sync(trigger=trigger)
+        logger.info(
+            "feishu hospital sync completed trigger=%s status=%s", trigger, result.status.value
+        )
         return result.run_id
+
+
+def run_scheduled_feishu_sync() -> str:
+    """Run one scheduled sync without changing the persistent trigger contract."""
+
+    return _run_feishu_sync(trigger="scheduled")
+
+
+def run_controlled_manual_feishu_sync() -> str:
+    """Run the explicit company-side one-shot sync and return its exact run ID."""
+
+    return _run_feishu_sync(trigger="controlled_manual")
 
 
 def main() -> int:
     try:
-        run_scheduled_feishu_sync()
+        run_id = run_controlled_manual_feishu_sync()
     except SyncAlreadyRunning:
-        logger.info("feishu hospital sync skipped because another run is active")
-        return 0
-    except SyncSourceUnavailable:
-        logger.error("feishu hospital sync source unavailable")
+        print("RESULT: FAIL")
+        print("REASON: SYNC_ALREADY_RUNNING")
+        return 1
+    except SyncSourceUnavailable as exc:
+        print("RESULT: FAIL")
+        print(f"SYNC_RUN_ID: {exc.run_id}")
+        print("REASON: SYNC_SOURCE_UNAVAILABLE")
         return 2
+    print("SYNC_RUN_ID: " + run_id)
+    print("RESULT: PASS")
+    print("ACTION: controlled-manual-feishu-sync")
     return 0
 
 

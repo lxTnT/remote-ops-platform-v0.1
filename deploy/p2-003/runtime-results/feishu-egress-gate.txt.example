@@ -1,6 +1,6 @@
 # Company-only evidence template for sync-worker's approved Feishu HTTPS path.
 # The rule/proxy is evaluated by company IT; Docker membership alone is not
 # destination control. Do not include real target, proxy, token or payload.
-RESULT: PASS
-METHOD: IT_APPROVED_FIREWALL
-APPROVAL_REF: CHANGE-REDACTED
+RESULT: PENDING
+METHOD: REPLACE_WITH_APPROVED_METHOD
+APPROVAL_REF: REPLACE_WITH_APPROVAL_REFERENCE
