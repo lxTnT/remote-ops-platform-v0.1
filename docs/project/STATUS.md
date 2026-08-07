@@ -3,7 +3,7 @@
 更新时间：2026-08-07
 总体状态：Phase 0 PASS WITH FOLLOW-UP（已退出）
 当前阶段：Phase 2 — 工作空间闭环（INT-004认证前置补齐中）
-健康度：黄色（P2-001 MySQL 8.4 运行时门禁已通过；P2-002 CA 修复已合入但现场门禁仍待执行；P2-003D 修复后的本机隔离真实容器回归已通过，但公司 Ubuntu validate、IT 无外联证据和唯一正式包仍待完成；三个非internal ingress bridge的外联风险另记 R-030，需现场防火墙/无外联证据；P2-003E真实闭环仍待执行）
+健康度：黄色（P2-001 MySQL 8.4 运行时门禁已通过；P2-002 CA 修复已合入但现场门禁仍待执行；P2-003D 本机隔离真实容器回归已通过，r3现场发现的扩展网络成员空行误报已由 `a8ae04c` 修复，但公司 Ubuntu validate、IT 无外联证据和最新唯一正式包仍待完成；三个非internal ingress bridge的外联风险另记 R-030，需现场防火墙/无外联证据；P2-003E真实闭环仍待执行）
 
 ## 已完成
 
@@ -91,10 +91,10 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - P2-001 已完成公司 Ubuntu MySQL 8.4 运行时门禁；Proxmox 和 Guacamole 真实适配器属于后续 P2-002/P2-003，不在本任务中静默混入。
 - P2-002 保留 FOLLOW_UP：仅最近 RUNNING 快照允许新分配；公司 Proxmox 只读 Token、TLS/网络和真实单 VM 刷新尚未验证。
 - P2-003 按D-034进入设计冻结和任务拆分：应用侧受控 gateway provider 已合入主线 `415e4b8`；P2-003A合同已在 `63d56ad` 修订并合入主线，明确授权/撤销握手、一次性票据消费、断线重连、事件 outbox 和验收映射。P2-003B POC已合入 `5cbf009`，Guacamole 1.6.0源码SHA和Docker Maven 7/7证据已记录，但原生事件不提供connection ID、launch reference或断开原因。P2-003C本地实现已提交 `4b6bf00`：独立Gateway、短期票据、幂等兑换、授权/提交、事件outbox、重试/死信、SQLStore恢复和fail-closed边界已实现；Gateway 21 passed、backend 135 passed/10 skipped，Ruff/format/mypy和SQLite迁移往返通过。C仅为本地实现完成，MySQL 8.4运行时、Gateway HTTP/Worker重启、Guacamole浏览器handoff路径及公司Ubuntu真实闭环仍待P2-003D/E，P2-003总体保持 FOLLOW_UP。
-- P2-003A～D本机范围曾冻结并生成唯一交付候选，但公司 Ubuntu 运行揭示 API/Gateway 实际宿主端口未监听、gateway-migrate Secret 不完整、guac-schema 初始化权限不足和验证器解析/实际端口门禁不足；候选包及现场临时修改均不再作为正式证据。修复范围已登记为 ADR-0038/D-038。2026-08-07在个人 Docker Desktop 使用全新 Compose project、全新五个命名卷和按最新 entrypoint 重建的 API/Gateway 镜像完成真实容器回归：两套迁移与 `guac-schema` 成功、三入口网络 options/单成员、回环 HostPort、宿主及容器内 TLS 健康检查均通过；该证据仅证明本机运行时修复，不等同公司 Ubuntu validate 或 IT 无外联证据。修复后仍需在主线冻结并生成唯一正式包；P2-003E仍保持阻断。
+- P2-003A～D本机范围曾冻结并生成唯一交付候选，但公司 Ubuntu 运行揭示 API/Gateway 实际宿主端口未监听、gateway-migrate Secret 不完整、guac-schema 初始化权限不足和验证器解析/实际端口门禁不足；候选包及现场临时修改均不再作为正式证据。修复范围已登记为 ADR-0038/D-038。2026-08-07在个人 Docker Desktop 使用全新 Compose project、全新五个命名卷和按最新 entrypoint 重建的 API/Gateway 镜像完成真实容器回归：两套迁移与 `guac-schema` 成功、三入口网络 options/单成员、回环 HostPort、宿主及容器内 TLS 健康检查均通过；随后在公司 Ubuntu 发现 r3 校验脚本对扩展网络成员的空行误报，已由 `a8ae04c` 修复并加入静态回归门禁。上述证据仅证明本机运行时修复，不等同公司 Ubuntu validate 或 IT 无外联证据；需按最新提交重建唯一正式包，P2-003E仍保持阻断。
 
 ## 本周建议结果
 
 - 完成 P2-001 本地实现、审查、自动化验证及公司 MySQL 8.4 现场门禁。
-- 已完成P2-003D/生产扩展规格审查、最终ZIP校验器修正、D-036/D-037对应ADR接受及修复后的本机隔离真实容器回归；A～D原候选已作废。下一步先冻结最新主线并只生成一个最终ZIP，再执行公司 Ubuntu `preflight`/`validate`和IT无外联证据；P2-003E真实Guacamole联调及P2-004管理员看板均保持待启动。
+- 已完成P2-003D/生产扩展规格审查、最终ZIP校验器修正、扩展网络成员误报修复、D-036/D-037对应ADR接受及修复后的本机隔离真实容器回归；A～D原候选已作废。下一步先以 `a8ae04c` 之后的最新冻结提交重建唯一最终ZIP，再执行公司 Ubuntu `preflight`/`validate`和IT无外联证据；P2-003E真实Guacamole联调及P2-004管理员看板均保持待启动。
 - 持续维护 D-024 FOLLOW-UP、P2-002/P2-003 外部适配器门禁和正式上架网络复验清单。
