@@ -3,6 +3,7 @@ runtime/secrets/*
 runtime/certs/*
 runtime/results/*
 runtime/schema/*
+runtime/p2-003e-fixture.env
 dist/*
 offline-images/*
 !runtime/secrets/.gitkeep

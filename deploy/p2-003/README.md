@@ -65,6 +65,30 @@ bash deploy/p2-003/scripts/ubuntu-deploy.sh validate
 The script never pulls images or builds on Ubuntu. `rollback` stops/removes
 containers and networks but retains named volumes.
 
+## P2-003E controlled test fixture
+
+`validate` verifies the runtime boundary; it does not populate this Compose
+project's business database. Before the real browser/Guacamole closure, sync
+the hospital master data into this project's `app-mysql`, then have an
+administrator create the approved de-identified `TEST` environment, dedicated
+workspace instance and test operator through the platform API or controlled
+administrator interface. Do not copy rows or volumes from another Compose
+project and do not insert hospital master data directly into MySQL.
+
+Copy `p2-003e-fixture.env.example` to the company-only path configured by
+`P2_003E_FIXTURE_FILE` (default `runtime/p2-003e-fixture.env`), set its mode
+to `600` or an approved `640`, and then run:
+
+```bash
+bash deploy/p2-003/scripts/ubuntu-deploy.sh p2-003e-precheck
+```
+
+It checks only readiness: a synced/enabled hospital, enabled dedicated
+environment, available mapped instance, completed operator password change,
+controlled catalog mapping, injected PVE TLS inputs and a recent safe
+`RUNNING` snapshot. It writes nothing. `RESULT: PASS` is a mandatory P2-003E
+precondition, not proof that the subsequent browser closure has passed.
+
 ## Current limitation
 
 The production extension source and Gateway extension endpoints are included in

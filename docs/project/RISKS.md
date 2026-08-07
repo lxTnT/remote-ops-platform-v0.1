@@ -37,6 +37,7 @@
 | R-029 | P2-003冻结候选在公司运行时暴露宿主入口、迁移初始化和验证器缺陷 | 高 | 高 | API/Gateway容器内健康但主机无8010/8090监听；现场需手工补Gateway Secret、Schema权限和脚本解析逻辑后才能继续 | 按ADR-0038修复专用Ingress、最小迁移Secret、可重复Schema初始化和实际运行时门禁；本机隔离真实容器回归已通过但不关闭现场风险；旧包及现场临时修改作废，修复完成并重包前保持OPEN | OPEN |
 | R-030 | API/Gateway/Guacamole专用Ingress为非internal bridge，默认Docker NAT可能扩大容器外联 | 高 | 高 | 非internal bridge为宿主端口发布所需；默认`enable_ip_masquerade=true`时容器可能经宿主机外联，单服务成员和回环HostPort不能证明无外联 | Compose固定三个入口网络`enable_ip_masquerade=false`、`enable_icc=false`；现场检查实际网络options和单成员，并取得IT批准的DOCKER-USER/主机防火墙或无外联探针证据；证据前保持OPEN | OPEN |
 | R-031 | 运行时验证器字段/项目作用域误判导致现场假失败或假通过 | 高 | 高 | 镜像EXPOSE被当作宿主端口、P0/P2同标签网络被混选、worker/one-shot状态或私有网络配置未被检查 | D-039已补齐真实Docker元数据字段契约、完整服务/网络/状态矩阵、项目名固定、重复网络拒绝和负向回归；`7fc2fb2`已通过本机静态、语法、Compose渲染和EXPOSE/HostConfig字段回归；重建唯一正式包并完成公司Ubuntu validate前保持OPEN | OPEN |
+| R-032 | P2-003E独立业务数据库没有受控测试Fixture，导致真实浏览器闭环在无医院、环境、工作空间或近期PVE快照的状态下开始 | 高 | 高 | `hospitals=0`、远程环境/实例为空、操作员未完成首次改密、catalog未映射或快照超龄 | D-040：医院只经飞书同步；管理员经API/受控界面建立一次性脱敏Fixture；`p2-003e-precheck`只读验证全部依赖并阻断浏览器handoff；不得复制其他Compose数据卷或直接写库 | OPEN |
 
 ## 风险评审规则
 

@@ -45,6 +45,7 @@
 | D-037 | ACCEPTED | P2-003B生产扩展使用独立的`guac-extension-control`网络和第四把扩展密钥 | 该internal网络仅连接Gateway与Guacamole；扩展从HttpOnly ticket Cookie读取短期票据，通过受控redeem/event接口与Gateway通信；不进入`guac-backend`/`rdp-egress`，不把票据或目标信息放入URL；详见已接受ADR-0036。该接受不等于真实浏览器闭环通过。 |
 | D-038 | ACCEPTED | P2-003D采用单服务专用Ingress网络、最小迁移Secret和可重复Schema初始化 | API/Gateway/Guacamole分别加入仅连接自身的非internal `api-ingress`/`gateway-ingress`/`operator-ingress`，宿主端口仍只绑定127.0.0.1；Ingress bridge显式关闭IP masquerade/ICC，但不把非internal网络当作无外联边界，现场仍需IT批准的无外联或主机防火墙证据；Gateway迁移接收最小方向Secret并等待健康数据库；Guacamole schema一次性root初始化并由消费方只读挂载；验证器检查 API/Gateway/Guacamole 实际 HostConfig/NetworkSettings/Compose/`ss` 端口、网络options/成员和 CA HTTPS 健康。2026-08-07本机审查与隔离真实容器回归通过；接受不等于公司 Ubuntu/IT 无外联或P2-003E现场通过，详见ADR-0038。 |
 | D-039 | ACCEPTED | P2-003D运行时验证器必须以真实Docker元数据字段契约和负向回归为发布门禁 | 不再使用会混合镜像EXPOSE与宿主映射的`NetworkSettings.Ports`判断“无宿主端口”；实际端口只读取`HostConfig.PortBindings`。验证器必须固定Compose项目名、严格要求每个服务唯一容器、完整检查所有服务网络集合和Internal/driver、检查全部worker运行态、one-shot停止且ExitCode=0、配置健康检查为healthy、入口端口完整集合仅允许指定回环绑定，并清除大小写代理变量执行直连TLS。个人电脑静态/语法/真实容器与字段回归通过后才允许重建唯一正式ZIP；公司Ubuntu现场证据仍是最终门禁。 |
+| D-040 | ACCEPTED | P2-003E采用公司侧显式Fixture描述文件和只读预检作为浏览器闭环硬门禁 | P2-003有独立Compose项目和`app-mysql`命名卷，不能假设其他运行时已有医院/环境/实例/用户数据。医院仍仅通过飞书同步进入当前库；管理员仅通过API/受控界面创建脱敏`TEST`环境、实例和操作员。公司侧`runtime/p2-003e-fixture.env`只引用对象标识，预检必须验证同步医院、启用环境、可用实例、catalog映射、操作员和近期安全PVE快照；未通过时不得申请租约、启动handoff或写成现场通过。 |
 
 ## 待决策事项
 

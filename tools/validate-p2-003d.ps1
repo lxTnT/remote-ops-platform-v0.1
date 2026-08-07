@@ -21,6 +21,19 @@ if (-not (Test-Path $compose)) { Fail 'compose file is missing' }
 if (-not (Test-Path $EnvFile)) { Fail 'environment template is missing' }
 $envText = Get-Content -Raw -LiteralPath (Resolve-Path $EnvFile)
 if ($envText -notmatch '(?m)^P2_003_INGRESS_EGRESS_EVIDENCE_FILE=') { Fail 'egress evidence file variable is missing from the environment template' }
+foreach ($fixtureVariable in @('P2_003E_FIXTURE_FILE', 'APP_PROXMOX_TIMEOUT_SECONDS', 'APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS')) {
+    if ($envText -notmatch "(?m)^$fixtureVariable=") { Fail "$fixtureVariable is missing from the environment template" }
+}
+$fixtureTemplate = Join-Path $deployDir 'p2-003e-fixture.env.example'
+if (-not (Test-Path -LiteralPath $fixtureTemplate)) { Fail 'P2-003E fixture template is missing' }
+$fixturePrecheck = Join-Path $deployDir 'scripts\p2-003e-precheck.sh'
+if (-not (Test-Path -LiteralPath $fixturePrecheck)) { Fail 'P2-003E fixture precheck is missing' }
+$fixturePrecheckText = Get-Content -Raw -LiteralPath $fixturePrecheck
+foreach ($fixtureContract in @('P2_003E_TEST_HOSPITAL_ID', 'P2_003E_TEST_REMOTE_ENVIRONMENT_ID', 'P2_003E_TEST_WORKSPACE_INSTANCE_ID', 'P2_003E_TEST_PROXMOX_NODE', 'P2_003E_TEST_PROXMOX_VM_ID', 'P2_003E_TEST_GUACAMOLE_CONNECTION_ID', 'P2_003E_OPERATOR_USERNAME', 'PROXMOX_SAFE_RUNNING_SNAPSHOT')) {
+    if ($fixturePrecheckText -notmatch [regex]::Escape($fixtureContract)) { Fail "P2-003E fixture precheck is missing contract: $fixtureContract" }
+}
+$deployGitIgnore = Get-Content -Raw -LiteralPath (Join-Path $deployDir '.gitignore')
+if ($deployGitIgnore -notmatch '(?m)^runtime/p2-003e-fixture\.env$') { Fail 'P2-003E company fixture is not ignored' }
 $composeText = Get-Content -Raw -LiteralPath $compose
 $textExtensions = @('.yml', '.yaml', '.env', '.example', '.sh', '.ps1', '.md', '.json', '.txt')
 $allFiles = Get-ChildItem -LiteralPath $deployDir -Recurse -File | Where-Object {
@@ -121,6 +134,9 @@ if ($gatewayBlock -notmatch 'networks:\s*\[gateway-db, remote-ops-control, guac-
 $apiBlock = [regex]::Match($composeText, '(?ms)^  api:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^  sync-worker:)').Value
 if ([string]::IsNullOrWhiteSpace($apiBlock)) { Fail 'api service block is missing' }
 if ($apiBlock -notmatch 'networks:\s*\[app-db, remote-ops-control, api-ingress\]') { Fail 'api network set is not exact' }
+foreach ($proxmoxRuntimeVariable in @('APP_PROXMOX_TIMEOUT_SECONDS', 'APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS')) {
+    if ($apiBlock -notmatch [regex]::Escape($proxmoxRuntimeVariable)) { Fail "api does not forward $proxmoxRuntimeVariable" }
+}
 $guacamoleBlock = [regex]::Match($composeText, '(?ms)^  guacamole:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
 if ([string]::IsNullOrWhiteSpace($guacamoleBlock)) { Fail 'guacamole service block is missing' }
 if ($guacamoleBlock -notmatch 'networks:\s*\[guac-backend, operator-ingress, guac-extension-control\]') { Fail 'guacamole network set is not exact' }
@@ -152,6 +168,10 @@ $gatewayEntrypointText = Get-Content -Raw -LiteralPath $gatewayEntrypoint
 foreach ($secretName in @('gateway_key','control_key','event_key')) {
     if ($gatewayEntrypointText -notmatch "read_secret /run/secrets/$secretName") { Fail "gateway entrypoint does not export migration secret: $secretName" }
 }
+
+$ubuntuDeployScript = Get-Content -Raw -LiteralPath (Join-Path $deployDir 'scripts\ubuntu-deploy.sh')
+if ($ubuntuDeployScript -notmatch '--project-name "\$project_name"') { Fail 'ubuntu deploy script must pin the Compose project name' }
+if ($ubuntuDeployScript -notmatch 'p2-003e-precheck') { Fail 'ubuntu deploy script must expose the P2-003E precheck action' }
 
 foreach ($needle in @('app_db_password','gateway_key','control_key','event_key','extension_key','api_tls_ca','gateway_tls_ca','guac_connection_catalog')) {
     if ($composeText -notmatch [regex]::Escape($needle)) { Fail "required secret is missing: $needle" }

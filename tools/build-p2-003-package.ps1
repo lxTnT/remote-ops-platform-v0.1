@@ -53,7 +53,7 @@ function Copy-DocsByPattern {
 function Normalize-DeploymentText {
     param([string]$Root)
     $files = @(Get-ChildItem -LiteralPath $Root -Recurse -File | Where-Object {
-        $_.Extension -in @('.sh', '.yml', '.yaml', '.conf', '.ps1') -or $_.Name -eq '.env.example'
+        $_.Extension -in @('.sh', '.yml', '.yaml', '.conf', '.ps1') -or $_.Name -like '*.env.example'
     })
     foreach ($file in $files) {
         $text = [IO.File]::ReadAllText($file.FullName)
@@ -64,7 +64,7 @@ function Normalize-DeploymentText {
 function Assert-NoCrlfDeploymentText {
     param([string]$Root)
     $files = @(Get-ChildItem -LiteralPath $Root -Recurse -File | Where-Object {
-        $_.Extension -in @('.sh', '.yml', '.yaml', '.conf', '.ps1') -or $_.Name -eq '.env.example'
+        $_.Extension -in @('.sh', '.yml', '.yaml', '.conf', '.ps1') -or $_.Name -like '*.env.example'
     })
     foreach ($file in $files) {
         $bytes = [IO.File]::ReadAllBytes($file.FullName)

@@ -93,7 +93,65 @@ bash deploy/p2-003/scripts/ubuntu-deploy.sh validate
 任一步失败，停止并回传脱敏的 `RESULT`、错误
 分类、包版本和源码提交；不得自行修改 Compose、镜像或脚本来绕过门禁。
 
-## 5. 现场证据与回滚
+## 5. P2-003E：建立并验证受控测试 Fixture
+
+`validate` 仅证明运行时、网络、Secret 和 Docker 隔离；它**不**创建医院、远程环境、
+工作空间或用户。P2-003 使用自己的 `app-mysql` 命名卷，因此不能假定旧的
+`app-runtime`、DEV-002 或 P2-002 Compose 项目中的数据会自动存在于此处。
+
+在进入浏览器闭环前，按以下顺序建立一次性、可清理的受控测试 Fixture：
+
+1. 确认本项目 `sync-worker` 已成功把飞书医院主数据同步至当前 P2-003 `app-mysql`。
+   它启动时和按周期执行同步；若需再次触发，只能按公司批准流程重建/重启
+   `sync-worker`，不得把真实凭据暴露到 API 容器或日志。仅回传下列脱敏计数：
+
+   ```bash
+   docker compose --project-name remote-ops-p2-003 --project-directory deploy/p2-003 \
+     --env-file deploy/p2-003/.env -f deploy/p2-003/docker-compose.yml exec -T app-mysql \
+     sh -ec 'mysql -N -B -uroot -p"$(cat /run/secrets/app_db_root_password)" "$1" -e \
+     "SELECT COUNT(*) FROM hospitals; SELECT COUNT(*) FROM sync_runs;"' \
+     sh "$(awk -F= '$1==\"APP_MYSQL_DATABASE\"{print $2;exit}' deploy/p2-003/.env)"
+   ```
+
+   输出为 `0` 时停止；应先排查同步配置/权限/来源，不得直接插入 `hospitals` 或从
+   其他 MySQL 卷复制行。
+
+2. 由管理员通过平台 HTTPS API 或受控管理员界面选定一个**已同步的脱敏测试医院**，
+   创建一条 `environment_type=TEST`、`workspace_policy=DEDICATED`、
+   `status=ENABLED` 的远程环境。医院主数据仍只读来自飞书。
+3. 由管理员为上述环境创建一条 `status=AVAILABLE` 的工作空间实例，填写已批准的
+   PVE 节点、VMID、受控 VM 地址和 opaque Guacamole connection ID。不得把这些值
+   回传开发电脑。
+4. 使用管理员 API 对该实例执行只读 Proxmox refresh，直到返回最近的 `RUNNING`
+   快照；失败或快照超龄时停止，不申请租约。
+5. 管理员创建一个受控的 `OPERATOR` 本地账号，并让该账号完成首次改密；这避免把
+   管理员账号用于浏览器闭环。
+6. 将包内 `deploy/p2-003/p2-003e-fixture.env.example` 复制为：
+
+   ```bash
+   install -d -m 700 deploy/p2-003/runtime
+   install -m 600 deploy/p2-003/p2-003e-fixture.env.example \
+     deploy/p2-003/runtime/p2-003e-fixture.env
+   ```
+
+   填入七个 opaque 对象/技术标识和操作员用户名；不要填写名称、地址、密码、Token、
+   CA 或目录参数。确认 `.env` 的 `P2_003E_FIXTURE_FILE` 指向该文件。
+7. 在公司主机的受控 catalog 中补全同一 connection ID 的 protocol 和至少一个必要
+   参数。目录变化后，确认没有活动会话，再通过本项目 Compose 重建 Guacamole 服务。
+8. 执行只读门禁：
+
+   ```bash
+   bash deploy/p2-003/scripts/ubuntu-deploy.sh p2-003e-precheck
+   ```
+
+   它只输出 PASS/FAIL 标签和快照年龄；不输出 Fixture 值、连接目录或 Secret。只有
+   `RESULT: PASS` 才能进入 P2-003E 浏览器 handoff、connect/disconnect、重连和释放矩阵。
+
+若任何检查失败，依照包内 `docs/tasks/P2-003E-公司Ubuntu真实Guacamole闭环验收.md`
+的“现场 Fixture 失败处理”修复相应**受控输入**，然后重新预检。不得绕过预检、直接改
+业务表或改变 Compose 网络/端口。
+
+## 6. 现场证据与回滚
 
 只回传脱敏结果：
 

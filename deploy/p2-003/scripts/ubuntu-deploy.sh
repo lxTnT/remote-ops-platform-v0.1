@@ -3,7 +3,19 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
-COMPOSE=(docker compose --project-directory "$ROOT_DIR" --env-file "$ROOT_DIR/.env" -f "$ROOT_DIR/docker-compose.yml")
+env_value() {
+  local key="$1"
+  awk -F= -v target="$key" '
+    $0 !~ /^[[:space:]]*#/ && $1 == target {
+      sub(/^[^=]*=/, "")
+      print
+      exit
+    }
+  ' "$ROOT_DIR/.env"
+}
+project_name="$(env_value COMPOSE_PROJECT_NAME)"
+project_name="${project_name:-remote-ops-p2-003}"
+COMPOSE=(docker compose --project-name "$project_name" --project-directory "$ROOT_DIR" --env-file "$ROOT_DIR/.env" -f "$ROOT_DIR/docker-compose.yml")
 
 fail() { echo "RESULT: FAIL"; echo "REASON: $*"; exit 1; }
 run_preflight() { bash "$ROOT_DIR/scripts/ubuntu-preflight.sh"; }
@@ -43,11 +55,15 @@ case "${1:-}" in
     run_preflight
     bash "$ROOT_DIR/scripts/ubuntu-validate.sh"
     ;;
+  p2-003e-precheck)
+    run_preflight
+    bash "$ROOT_DIR/scripts/p2-003e-precheck.sh"
+    ;;
   rollback)
     bash "$ROOT_DIR/scripts/rollback.sh"
     ;;
   *)
-    echo "Usage: $0 {preflight|config|load-images|deploy|status|logs [N]|validate|rollback}"
+    echo "Usage: $0 {preflight|config|load-images|deploy|status|logs [N]|validate|p2-003e-precheck|rollback}"
     exit 2
     ;;
 esac

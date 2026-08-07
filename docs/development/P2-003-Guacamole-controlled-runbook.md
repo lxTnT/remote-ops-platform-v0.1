@@ -59,9 +59,18 @@ docker run --rm -v "${PWD}:/workspace" -w /workspace/gateway/guacamole-extension
 3. 执行 `load-images`、`deploy`、`status`、`validate`，确认 Gateway 的网络集合
    恰为 `gateway-db`、`remote-ops-control`、`guac-extension-control`，Guacamole
    恰为 `guac-backend`、`operator-ingress`、`guac-extension-control`。
-4. 先用已验证的 Proxmox 只读刷新建立近期 `RUNNING` 外部快照；没有快照、状态不安全
-   或刷新失败时不进行新租约分配。
-5. 创建脱敏工作空间环境和租约，调用 API launch，确认返回仅含平台内部引用；通过
+4. 先建立当前 P2-003 Compose 项目自己的受控测试 Fixture：飞书同步医院、`TEST` /
+   `DEDICATED` / `ENABLED` 远程环境、`AVAILABLE` 实例、已改初始密码的 `OPERATOR`，
+   并以管理员只读刷新建立近期 `RUNNING` 外部快照。不得假设其他 Compose 项目的
+   MySQL 数据卷可复用，也不得直接写入业务表。复制
+   `deploy/p2-003/p2-003e-fixture.env.example` 到受控 runtime 文件并执行：
+
+   ```bash
+   bash deploy/p2-003/scripts/ubuntu-deploy.sh p2-003e-precheck
+   ```
+
+   没有 `RESULT: PASS`、没有快照、状态不安全或刷新失败时不进行新租约分配。
+5. 创建脱敏工作空间租约，调用 API launch，确认返回仅含平台内部引用；通过
    真实浏览器一次性入口进入 Guacamole，确认扩展从 Cookie redeem 到唯一 connection
    catalog 映射。
 6. 触发一次 connect 和一次重复 connect，确认只存在一条活动 `RemoteSession`、租约

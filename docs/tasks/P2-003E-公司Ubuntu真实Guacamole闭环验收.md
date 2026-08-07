@@ -20,6 +20,23 @@
 - P2-003A～D 已完成并冻结。
 - P2-002 Proxmox CA/TLS 现场证据已满足本阶段依赖。
 - 最终单一 ZIP 已通过发布清单和 SHA 校验。
+- 当前 P2-003 Compose 项目的 `app-mysql` 已具有本阶段的**受控测试
+  Fixture**。不得假设它与旧的 `app-runtime`、DEV-002 或 P2-002 Compose
+  项目共享数据卷。
+- 管理员已通过飞书同步将一个脱敏测试医院写入本项目数据库；医院主数据不能通过
+  直接 MySQL 写入或从其他 Compose 数据卷复制。
+- 管理员已通过平台 API 创建一个 `TEST` / `DEDICATED` / `ENABLED` 远程环境，
+  一个 `AVAILABLE` 工作空间实例，以及一个已完成首次改密的受控 `OPERATOR`。
+- 工作空间已在 PVE 中处于运行状态，并已从**当前 P2-003 app-mysql**写入近期、
+  无新错误的 `RUNNING` 快照。
+- 公司主机已创建 `runtime/p2-003e-fixture.env`，并执行：
+
+  ```bash
+  bash deploy/p2-003/scripts/ubuntu-deploy.sh p2-003e-precheck
+  ```
+
+  必须为 `RESULT: PASS` 后才允许申请租约或执行浏览器 handoff。该预检只读，不会
+  创建医院、环境、实例、租约或目录映射。
 
 ## 验收矩阵
 
@@ -33,3 +50,16 @@
 ## 退出条件
 
 所有必测项有脱敏证据且无阻断风险后，P2-003 才能关闭；否则保持 `FOLLOW_UP`。
+
+## 现场 Fixture 失败处理
+
+- `FIXTURE_HOSPITAL_SYNCED=FAIL`：先完成本 Compose 项目的受控飞书同步；不要直接
+  写入 `hospitals` 表，也不要从别的 MySQL 卷复制记录。
+- `FIXTURE_ENVIRONMENT_ENABLED`、`FIXTURE_INSTANCE_READY` 或
+  `FIXTURE_OPERATOR_READY=FAIL`：由管理员使用本地 HTTPS API/受控管理界面创建或
+  修正相应测试对象；不得直接改库。
+- `PROXMOX_SAFE_RUNNING_SNAPSHOT=FAIL`：确认只读 PVE Token、CA、节点/VMID，执行
+  该实例的管理员刷新；快照再次安全后重新执行预检。
+- `FIXTURE_CATALOG=FAIL`：由 Guacamole 受控配置负责人补全相同 opaque connection ID
+  的 protocol 和必要参数，然后在无活动会话时重建 Guacamole 服务；不得在回传内容中
+  写出目录参数。

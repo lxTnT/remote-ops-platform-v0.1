@@ -92,6 +92,7 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - P2-002 保留 FOLLOW_UP：仅最近 RUNNING 快照允许新分配；公司 Proxmox 只读 Token、TLS/网络和真实单 VM 刷新尚未验证。
 - P2-003 按D-034进入设计冻结和任务拆分：应用侧受控 gateway provider 已合入主线 `415e4b8`；P2-003A合同已在 `63d56ad` 修订并合入主线，明确授权/撤销握手、一次性票据消费、断线重连、事件 outbox 和验收映射。P2-003B POC已合入 `5cbf009`，Guacamole 1.6.0源码SHA和Docker Maven 7/7证据已记录，但原生事件不提供connection ID、launch reference或断开原因。P2-003C本地实现已提交 `4b6bf00`：独立Gateway、短期票据、幂等兑换、授权/提交、事件outbox、重试/死信、SQLStore恢复和fail-closed边界已实现；Gateway 21 passed、backend 135 passed/10 skipped，Ruff/format/mypy和SQLite迁移往返通过。C仅为本地实现完成，MySQL 8.4运行时、Gateway HTTP/Worker重启、Guacamole浏览器handoff路径及公司Ubuntu真实闭环仍待P2-003D/E，P2-003总体保持 FOLLOW_UP。
 - P2-003A～D本机范围曾冻结并生成唯一交付候选，但公司 Ubuntu 运行揭示 API/Gateway 实际宿主端口未监听、gateway-migrate Secret 不完整、guac-schema 初始化权限不足和验证器解析/实际端口门禁不足；候选包及现场临时修改均不再作为正式证据。修复范围已登记为 ADR-0038/D-038。2026-08-07在个人 Docker Desktop 使用全新 Compose project、全新五个命名卷和按最新 entrypoint 重建的 API/Gateway 镜像完成真实容器回归：两套迁移与 `guac-schema` 成功、三入口网络 options/单成员、回环 HostPort、宿主及容器内 TLS 健康检查均通过；随后在公司 Ubuntu 发现 r3 校验脚本对扩展网络成员的空行误报，已由 `a8ae04c` 修复并加入静态回归门禁。上述证据仅证明本机运行时修复，不等同公司 Ubuntu validate 或 IT 无外联证据；需按最新提交重建唯一正式包，P2-003E仍保持阻断。
+- 2026-08-07 P2-003E现场准备发现当前 P2-003 的独立`app-mysql`中尚无医院、远程环境或工作空间实例。此前验收手册没有把“当前Compose数据平面Fixture”定义为硬门禁，属于项目验收设计缺口；D-040/R-032已登记。后续必须先通过飞书同步在当前库建立脱敏医院，并由管理员经API/受控界面配置测试环境、实例、操作员和近期PVE快照，`p2-003e-precheck`为PASS后才允许浏览器闭环。P2-003E不得标记现场通过。
 
 ## 本周建议结果
 
