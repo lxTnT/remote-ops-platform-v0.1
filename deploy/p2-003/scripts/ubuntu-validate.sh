@@ -1,54 +1,134 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# P2-003D runtime validator.
+#
+# This script is deliberately runtime-oriented: every safety decision is made
+# from Docker's actual container/network metadata, not only from Compose YAML.
+# It must be run from the exact P2-003D delivery directory on Ubuntu.
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
-COMPOSE=(docker compose --project-directory "$ROOT_DIR" --env-file "$ROOT_DIR/.env" -f "$ROOT_DIR/docker-compose.yml")
-fail() { echo "RESULT: FAIL"; echo "REASON: $*"; exit 1; }
+
+fail() {
+  echo "RESULT: FAIL"
+  echo "REASON: $*"
+  exit 1
+}
+
+[[ -r "$ROOT_DIR/.env" ]] || fail ".env is missing or unreadable"
 
 env_value() {
   local key="$1" value
-  value="$(awk -F= -v key="$key" '$1 == key {sub(/^[^=]*=/, ""); print; exit}' .env)"
+  value="$(awk -F= -v key="$key" '$1 == key {sub(/^[^=]*=/, ""); print; exit}' "$ROOT_DIR/.env")"
   value="${value%$'\r'}"
   printf '%s' "$value"
 }
 
 resolve_path() {
   local value="$1"
-  if [[ "$value" = /* ]]; then printf '%s' "$value"; else printf '%s/%s' "$ROOT_DIR" "$value"; fi
+  if [[ "$value" = /* ]]; then
+    printf '%s' "$value"
+  else
+    printf '%s/%s' "$ROOT_DIR" "$value"
+  fi
 }
 
+# Compose itself gives COMPOSE_PROJECT_NAME from the shell higher precedence
+# than .env.  Pin the project name explicitly so Compose and all runtime
+# network filters use exactly the same value.
 project_name="$(env_value COMPOSE_PROJECT_NAME)"
-project_name="${project_name:-$(basename "$ROOT_DIR")}"
+project_name="${project_name:-remote-ops-p2-003}"
+COMPOSE=(docker compose
+  --project-directory "$ROOT_DIR"
+  --project-name "$project_name"
+  --env-file "$ROOT_DIR/.env"
+  -f "$ROOT_DIR/docker-compose.yml")
 
 "${COMPOSE[@]}" config --quiet || fail "Compose configuration is invalid"
 "${COMPOSE[@]}" ps -a
 
-for service in app-mysql app-migrate api sync-worker revoke-worker gateway-db gateway-migrate gateway gateway-worker guac-db guac-schema guac-db-init guacd guacamole; do
-  id="$("${COMPOSE[@]}" ps -aq "$service")"
-  [[ -n "$id" ]] || fail "service has no container: $service"
-done
+all_services=(
+  app-mysql app-migrate api sync-worker revoke-worker
+  gateway-db gateway-migrate gateway gateway-worker
+  guac-db guac-schema guac-db-init guacd guacamole
+)
+running_services=(
+  app-mysql api sync-worker revoke-worker
+  gateway-db gateway gateway-worker guac-db guacd guacamole
+)
+one_shot_services=(app-migrate gateway-migrate guac-schema guac-db-init)
 
-for service in app-mysql api gateway-db gateway guac-db guacd guacamole; do
-  id="$("${COMPOSE[@]}" ps -q "$service")"
-  [[ -n "$id" ]] || fail "service is not running: $service"
-  running="$(docker inspect -f '{{.State.Running}}' "$id")"
+# Return exactly one container ID for the active Compose service.  A stale or
+# scaled duplicate is a validation failure rather than an arbitrary choice.
+container_id() {
+  local service="$1" ids count
+  ids="$("${COMPOSE[@]}" ps -aq "$service" 2>/dev/null | tr -d '\r' | sed '/^[[:space:]]*$/d' || true)"
+  if [[ -z "$ids" ]]; then
+    fail "service has no container: $service"
+  fi
+  count="$(printf '%s\n' "$ids" | wc -l | tr -d '[:space:]')"
+  [[ "$count" == 1 ]] || fail "service has multiple containers: $service ($count)"
+  printf '%s' "$ids"
+}
+
+assert_running() {
+  local service="$1" id running
+  id="$(container_id "$service")"
+  running="$(docker inspect -f '{{.State.Running}}' "$id" | tr -d '\r')"
   [[ "$running" == true ]] || fail "service is not running: $service"
+}
+
+for service in "${all_services[@]}"; do
+  container_id "$service" >/dev/null
+done
+for service in "${running_services[@]}"; do
+  assert_running "$service"
 done
 
-for service in app-migrate gateway-migrate guac-schema guac-db-init; do
-  id="$("${COMPOSE[@]}" ps -aq "$service")"
-  code="$(docker inspect -f '{{.State.ExitCode}}' "$id")"
+# A one-shot container must have stopped before its exit code is trusted.  An
+# exited=false container can still expose an initial/default ExitCode of 0.
+assert_completed() {
+  local service="$1" id running code status
+  id="$(container_id "$service")"
+  running="$(docker inspect -f '{{.State.Running}}' "$id" | tr -d '\r')"
+  [[ "$running" == false ]] || fail "one-shot service is still running: $service"
+  status="$(docker inspect -f '{{.State.Status}}' "$id" | tr -d '\r')"
+  [[ "$status" == exited ]] || fail "one-shot service is not exited: $service ($status)"
+  code="$(docker inspect -f '{{.State.ExitCode}}' "$id" | tr -d '\r')"
   [[ "$code" == 0 ]] || fail "one-shot service failed: $service (exit $code)"
+}
+
+for service in "${one_shot_services[@]}"; do
+  assert_completed "$service"
 done
 
-schema_id="$("${COMPOSE[@]}" ps -aq guac-schema)"
+# Any configured healthcheck must be healthy.  This catches a DB/API that is
+# running but not ready, while allowing services that intentionally have no
+# healthcheck (for example guacd) to be covered by their other gates.
+assert_healthchecks() {
+  local service="$1" id health
+  id="$(container_id "$service")"
+  health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$id" | tr -d '\r')"
+  if [[ "$health" != none && "$health" != healthy ]]; then
+    fail "$service healthcheck is not healthy: $health"
+  fi
+}
+
+for service in "${running_services[@]}"; do
+  assert_healthchecks "$service"
+done
+for service in app-mysql api gateway-db gateway guac-db; do
+  id="$(container_id "$service")"
+  health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$id" | tr -d '\r')"
+  [[ "$health" == healthy ]] || fail "$service must expose a healthy healthcheck, got ${health:-unset}"
+done
+
+# guac-schema is intentionally isolated from every application network.
+schema_id="$(container_id guac-schema)"
 schema_network_mode="$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$schema_id" | tr -d '\r')"
-[[ "$schema_network_mode" == "none" ]] || fail "guac-schema must run with network_mode=none, got $schema_network_mode"
+[[ "$schema_network_mode" == none ]] || fail "guac-schema must run with network_mode=none, got $schema_network_mode"
 schema_networks="$(docker inspect -f '{{range $name, $value := .NetworkSettings.Networks}}{{printf "%s\n" $name}}{{end}}' "$schema_id" | sed 's/\r$//' | sed '/^[[:space:]]*$/d')"
-# Docker records the implicit built-in `none` network in NetworkSettings even
-# when network_mode=none is correctly applied.  Accept an empty value or that
-# one implicit key, but reject every project bridge/custom network.
 case "$schema_networks" in
   ""|none) ;;
   *) fail "guac-schema unexpectedly has Docker networks: $schema_networks" ;;
@@ -58,96 +138,140 @@ schema_volume="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/sche
 docker run --rm --network none -v "${schema_volume}:/schema:ro" --entrypoint sh guacamole/guacamole:1.6.0 \
   -ec 'test -s /schema/initdb.sql' \
   || fail "guac-schema initdb.sql is missing or empty"
-# Restart the completed one-shot container to prove the existing valid schema
-# path is idempotent, rather than only proving an empty-volume initialization.
-docker start -a "$schema_id" >/dev/null \
-  || fail "guac-schema did not exit successfully on an existing schema volume"
-schema_exit_code="$(docker inspect -f '{{.State.ExitCode}}' "$schema_id")"
-[[ "$schema_exit_code" == 0 ]] || fail "guac-schema rerun failed (exit $schema_exit_code)"
+# Prove the existing schema path is idempotent.  This is safe because the
+# service is a completed restart:no one-shot container.
+docker start -a "$schema_id" >/dev/null || fail "guac-schema did not exit successfully on rerun"
+assert_completed guac-schema
 docker run --rm --network none -v "${schema_volume}:/schema:ro" --entrypoint sh guacamole/guacamole:1.6.0 \
   -ec 'test -s /schema/initdb.sql' \
   || fail "guac-schema initdb.sql became empty after idempotent rerun"
 
-# Network invariants are checked from Docker's actual container metadata.
-api_id="$("${COMPOSE[@]}" ps -q api)"
-gateway_id="$("${COMPOSE[@]}" ps -q gateway)"
-guacamole_id="$("${COMPOSE[@]}" ps -q guacamole)"
+network_names_for_container() {
+  docker inspect -f '{{range $name, $value := .NetworkSettings.Networks}}{{printf "%s\n" $name}}{{end}}' "$1" \
+    | sed 's/\r$//' | sed '/^[[:space:]]*$/d'
+}
 
 network_suffixes() {
-  local network
+  local id="$1" network suffix label_project result=""
   while IFS= read -r network; do
-    network="${network%$'\r'}"
     [[ -n "$network" ]] || continue
-    if [[ "$network" == "${project_name}_"* ]]; then
-      printf '%s\n' "${network#${project_name}_}"
-    else
-      printf '%s\n' "$network"
-    fi
-  done < <(docker inspect -f '{{range $name, $value := .NetworkSettings.Networks}}{{printf "%s\n" $name}}{{end}}' "$1") | sort -u
+    [[ "$network" == "${project_name}_"* ]] || fail "container is attached to non-project network: $network"
+    suffix="${network#${project_name}_}"
+    label_project="$(docker network inspect -f '{{index .Labels "com.docker.compose.project"}}' "$network" 2>/dev/null | tr -d '\r')"
+    [[ "$label_project" == "$project_name" ]] || fail "network has unexpected Compose project label: $network"
+    result+="${suffix}"$'\n'
+  done < <(network_names_for_container "$id")
+  printf '%s' "$result" | sort -u
 }
 
 assert_network_set() {
   local service="$1" id expected actual
   shift
-  id="$("${COMPOSE[@]}" ps -aq "$service" | head -n 1)"
-  [[ -n "$id" ]] || fail "service has no container: $service"
-  expected="$(printf '%s\n' "$@" | sed 's/\r$//' | sed '/^[[:space:]]*$/d' | sort -u)"
+  id="$(container_id "$service")"
+  expected="$(printf '%s\n' "$@" | sed '/^[[:space:]]*$/d' | sort -u)"
   actual="$(network_suffixes "$id")"
   [[ "$actual" == "$expected" ]] || fail "$service network set mismatch (expected: $expected; actual: $actual)"
 }
 
+# Exact runtime network matrix.  This is intentionally complete: a service
+# attached to one extra network is a security failure, not merely a warning.
+assert_network_set app-mysql app-db
+assert_network_set app-migrate app-db
 assert_network_set api app-db api-ingress remote-ops-control
-assert_network_set gateway gateway-db gateway-ingress guac-extension-control remote-ops-control
-assert_network_set guacamole guac-backend guac-extension-control operator-ingress
+assert_network_set sync-worker app-db
+assert_network_set revoke-worker app-db remote-ops-control
+assert_network_set gateway-db gateway-db
 assert_network_set gateway-migrate gateway-db
+assert_network_set gateway gateway-db gateway-ingress guac-extension-control remote-ops-control
+assert_network_set gateway-worker gateway-db remote-ops-control
+assert_network_set guac-db guac-backend
+assert_network_set guac-db-init guac-backend
+assert_network_set guacd guac-backend rdp-egress
+assert_network_set guacamole guac-backend guac-extension-control operator-ingress
 
-# Scope network discovery to this Compose project.  P0 and P2-003 intentionally
-# use the same logical network labels, so a global label lookup can select the
-# wrong project's network and report a false validation failure.
-extension_network="$(docker network ls \
-  --filter "label=com.docker.compose.project=${project_name}" \
-  --filter "label=com.docker.compose.network=guac-extension-control" \
-  --format '{{.Name}}' | head -n 1)"
-[[ -n "$extension_network" ]] || fail "guac-extension-control network is missing"
+# Return exactly one network belonging to this Compose project and logical key.
+network_name_for() {
+  local key="$1" candidates count
+  candidates="$(docker network ls \
+    --filter "label=com.docker.compose.project=${project_name}" \
+    --filter "label=com.docker.compose.network=${key}" \
+    --format '{{.Name}}' | tr -d '\r' | sed '/^[[:space:]]*$/d')"
+  if [[ -z "$candidates" ]]; then
+    fail "$key network is missing"
+  fi
+  count="$(printf '%s\n' "$candidates" | wc -l | tr -d '[:space:]')"
+  [[ "$count" == 1 ]] || fail "$key network is not unique for project $project_name ($count matches)"
+  printf '%s' "$candidates"
+}
+
+assert_network_properties() {
+  local key="$1" expected_internal="$2" name internal driver
+  name="$(network_name_for "$key")"
+  internal="$(docker network inspect -f '{{.Internal}}' "$name" | tr -d '\r')"
+  driver="$(docker network inspect -f '{{.Driver}}' "$name" | tr -d '\r')"
+  [[ "$internal" == "$expected_internal" ]] || fail "$key internal must be $expected_internal, got $internal"
+  [[ "$driver" == bridge ]] || fail "$key driver must be bridge, got $driver"
+}
+
+for network_key in app-db gateway-db remote-ops-control guac-extension-control guac-backend rdp-egress; do
+  assert_network_properties "$network_key" true
+done
+
+extension_network="$(network_name_for guac-extension-control)"
 extension_members="$(docker network inspect -f '{{range $id, $container := .Containers}}{{printf "%s\n" $id}}{{end}}' "$extension_network" | sed 's/\r$//' | sed '/^[[:space:]]*$/d' | sort -u)"
+gateway_id="$(container_id gateway)"
+guacamole_id="$(container_id guacamole)"
 expected_members="$(printf '%s\n' "$gateway_id" "$guacamole_id" | sed 's/\r$//' | sed '/^[[:space:]]*$/d' | sort -u)"
 [[ "$extension_members" == "$expected_members" ]] || fail "extension control network has unexpected members"
 
 assert_ingress_network() {
-  local network_key="$1" service="$2" expected_id="$3" network_name option_value members
-  network_name="$(docker network ls \
-    --filter "label=com.docker.compose.project=${project_name}" \
-    --filter "label=com.docker.compose.network=${network_key}" \
-    --format '{{.Name}}' | head -n 1)"
-  [[ -n "$network_name" ]] || fail "${network_key} network is missing"
+  local network_key="$1" service="$2" expected_id="$3" network_name option_value members internal driver
+  network_name="$(network_name_for "$network_key")"
+  internal="$(docker network inspect -f '{{.Internal}}' "$network_name" | tr -d '\r')"
+  driver="$(docker network inspect -f '{{.Driver}}' "$network_name" | tr -d '\r')"
+  [[ "$internal" == false ]] || fail "$network_key must be non-internal, got $internal"
+  [[ "$driver" == bridge ]] || fail "$network_key driver must be bridge, got $driver"
   for option in com.docker.network.bridge.enable_ip_masquerade com.docker.network.bridge.enable_icc; do
     option_value="$(docker network inspect -f "{{index .Options \"${option}\"}}" "$network_name" | tr -d '\r')"
-    [[ "$option_value" == false ]] || fail "${network_key} ${option} must be false, got ${option_value:-unset}"
+    [[ "$option_value" == false ]] || fail "$network_key ${option} must be false, got ${option_value:-unset}"
   done
   members="$(docker network inspect -f '{{range $id, $container := .Containers}}{{printf "%s\n" $id}}{{end}}' "$network_name" | sed 's/\r$//' | sed '/^[[:space:]]*$/d' | sort)"
-  [[ "$members" == "$expected_id" ]] || fail "${network_key} must contain only ${service}; actual members: ${members:-none}"
+  [[ "$members" == "$expected_id" ]] || fail "$network_key must contain only ${service}; actual members: ${members:-none}"
 }
 
+api_id="$(container_id api)"
 assert_ingress_network api-ingress api "$api_id"
 assert_ingress_network gateway-ingress gateway "$gateway_id"
 assert_ingress_network operator-ingress guacamole "$guacamole_id"
 
+host_port_bindings() {
+  local id="$1"
+  docker inspect -f '{{range $port, $bindings := .HostConfig.PortBindings}}{{range $binding := $bindings}}{{if $binding.HostPort}}{{printf "%s|%s|%s\n" $port $binding.HostIp $binding.HostPort}}{{end}}{{end}}{{end}}' "$id" \
+    | sed 's/\r$//' | sed '/^[[:space:]]*$/d' | sort
+}
+
+# NetworkSettings.Ports includes image EXPOSE declarations with null bindings.
+# Only HostConfig.PortBindings represents actual host publication.
+assert_no_host_ports() {
+  local service="$1" id bindings
+  id="$(container_id "$service")"
+  bindings="$(host_port_bindings "$id")"
+  [[ -z "$bindings" ]] || fail "$service has published host ports: $bindings"
+}
+
 for service in app-mysql gateway-db guac-db guacd; do
-  id="$("${COMPOSE[@]}" ps -q "$service")"
-  published="$(docker inspect -f '{{json .NetworkSettings.Ports}}' "$id")"
-  [[ "$published" == "{}" || "$published" == "null" ]] || fail "$service has published host ports"
+  assert_no_host_ports "$service"
 done
 
 assert_loopback_port() {
-  local service="$1" container_port="$2" host_port="$3" id binding host_binding published
-  id="$("${COMPOSE[@]}" ps -q "$service")"
-  [[ -n "$id" ]] || fail "service has no running container: $service"
-  binding="$(docker inspect -f "{{range \$p, \$bindings := .NetworkSettings.Ports}}{{if eq \$p \"${container_port}/tcp\"}}{{range \$bindings}}{{printf \"%s:%s\\n\" .HostIp .HostPort}}{{end}}{{end}}{{end}}" "$id" | sed 's/\r$//' | sed '/^[[:space:]]*$/d')"
-  [[ "$binding" == "127.0.0.1:${host_port}" ]] || fail "$service must publish 127.0.0.1:${host_port}, got ${binding:-none}"
-  host_binding="$(docker inspect -f "{{range \$p, \$bindings := .HostConfig.PortBindings}}{{if eq \$p \"${container_port}/tcp\"}}{{range \$bindings}}{{printf \"%s:%s\\n\" .HostIp .HostPort}}{{end}}{{end}}{{end}}" "$id" | sed 's/\r$//' | sed '/^[[:space:]]*$/d')"
-  [[ "$host_binding" == "127.0.0.1:${host_port}" ]] || fail "$service HostConfig.PortBindings is not loopback ${host_port}, got ${host_binding:-none}"
+  local service="$1" container_port="$2" host_port="$3" id binding published expected
+  id="$(container_id "$service")"
+  expected="${container_port}/tcp|127.0.0.1|${host_port}"
+  binding="$(host_port_bindings "$id")"
+  [[ "$binding" == "$expected" ]] || fail "$service HostConfig.PortBindings must be exactly ${expected}, got ${binding:-none}"
   published="$("${COMPOSE[@]}" port "$service" "$container_port" 2>/dev/null | tr -d '\r' | sed '/^[[:space:]]*$/d' | tail -n 1)"
   [[ "$published" == "127.0.0.1:${host_port}" ]] || fail "$service compose port is not loopback ${host_port}: ${published:-none}"
+  command -v ss >/dev/null 2>&1 || fail "ss is required to verify host listeners"
   ss -lntH | awk -v expected="127.0.0.1:${host_port}" '$4 == expected {found=1} END {exit(found ? 0 : 1)}' \
     || fail "$service host listener 127.0.0.1:${host_port} is missing"
 }
@@ -161,8 +285,9 @@ assert_loopback_port guacamole 8080 "$guacamole_bind_port"
 
 curl_health() {
   local service="$1" host_port="$2" ca_file="$3"
-  NO_PROXY="$service" no_proxy="$service" HTTPS_PROXY= HTTP_PROXY= ALL_PROXY= \
-    curl --fail --silent --show-error --connect-timeout 5 --max-time 15 \
+  [[ -r "$ca_file" ]] || fail "$service TLS CA file is missing or unreadable: $ca_file"
+  NO_PROXY='*' no_proxy='*' HTTPS_PROXY= HTTP_PROXY= ALL_PROXY= https_proxy= http_proxy= all_proxy= \
+    curl --noproxy '*' --fail --silent --show-error --connect-timeout 5 --max-time 15 \
       --resolve "${service}:${host_port}:127.0.0.1" --cacert "$ca_file" \
       "https://${service}:${host_port}/health" >/dev/null \
     || fail "$service host HTTPS health check failed"

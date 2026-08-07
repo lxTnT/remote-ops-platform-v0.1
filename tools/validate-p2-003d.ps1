@@ -35,6 +35,51 @@ foreach ($file in $allFiles) {
 $runtimeValidateScript = Join-Path $deployDir 'scripts\ubuntu-validate.sh'
 if (-not (Test-Path -LiteralPath $runtimeValidateScript)) { Fail 'runtime validate script is missing' }
 $runtimeValidateText = Get-Content -Raw -LiteralPath $runtimeValidateScript
+
+# Runtime validator contract checks.  These are deliberately textual guards
+# for regressions that previously escaped local Compose-only validation.
+if ($runtimeValidateText -notmatch '--project-name "\$project_name"') { Fail 'runtime validator must pin the Compose project name' }
+if ($runtimeValidateText -match 'head -n 1') { Fail 'runtime network discovery must not select an arbitrary first match' }
+if ($runtimeValidateText -notmatch 'HostConfig\.PortBindings') { Fail 'runtime validator must inspect HostConfig.PortBindings' }
+if ($runtimeValidateText -notmatch 'https_proxy=|http_proxy=|all_proxy=') { Fail 'runtime health checks must clear lowercase proxy variables' }
+if ($runtimeValidateText -notmatch '--noproxy ''\*''') { Fail 'runtime health checks must force direct curl access' }
+
+$noHostPortBlock = [regex]::Match($runtimeValidateText, '(?ms)^assert_no_host_ports\(\).*?(?=^for service in app-mysql)').Value
+if ([string]::IsNullOrWhiteSpace($noHostPortBlock)) { Fail 'no-host-port runtime assertion is missing' }
+if ($noHostPortBlock -match 'NetworkSettings\.Ports') { Fail 'no-host-port assertion must not use NetworkSettings.Ports' }
+if ($runtimeValidateText -notmatch '(?ms)^host_port_bindings\(\).*?HostConfig\.PortBindings') { Fail 'no-host-port assertion must use HostConfig.PortBindings' }
+
+foreach ($serviceNetworkAssertion in @(
+    'assert_network_set app-mysql app-db',
+    'assert_network_set app-migrate app-db',
+    'assert_network_set api app-db api-ingress remote-ops-control',
+    'assert_network_set sync-worker app-db',
+    'assert_network_set revoke-worker app-db remote-ops-control',
+    'assert_network_set gateway-db gateway-db',
+    'assert_network_set gateway-migrate gateway-db',
+    'assert_network_set gateway gateway-db gateway-ingress guac-extension-control remote-ops-control',
+    'assert_network_set gateway-worker gateway-db remote-ops-control',
+    'assert_network_set guac-db guac-backend',
+    'assert_network_set guac-db-init guac-backend',
+    'assert_network_set guacd guac-backend rdp-egress',
+    'assert_network_set guacamole guac-backend guac-extension-control operator-ingress'
+)) {
+    if ($runtimeValidateText -notmatch [regex]::Escape($serviceNetworkAssertion)) { Fail "runtime network matrix is missing: $serviceNetworkAssertion" }
+}
+foreach ($privateNetwork in @('app-db', 'gateway-db', 'remote-ops-control', 'guac-extension-control', 'guac-backend', 'rdp-egress')) {
+    if ($runtimeValidateText -notmatch [regex]::Escape($privateNetwork)) { Fail "private network key is missing: $privateNetwork" }
+}
+if ($runtimeValidateText -notmatch 'for network_key in app-db gateway-db remote-ops-control guac-extension-control guac-backend rdp-egress') { Fail 'private network Internal=true matrix is missing' }
+if ($runtimeValidateText -notmatch 'assert_network_properties "\$network_key" true') { Fail 'private network Internal=true assertion is missing' }
+if ($runtimeValidateText -notmatch 'running_services=\(' -or
+    $runtimeValidateText -notmatch 'sync-worker revoke-worker' -or
+    $runtimeValidateText -notmatch 'gateway-worker') {
+    Fail 'all worker services must be included in the running-state matrix'
+}
+if ($runtimeValidateText -notmatch '\[\[ "\$running" == false \]\]' -or $runtimeValidateText -notmatch '\[\[ "\$status" == exited \]\]') {
+    Fail 'one-shot validation must require stopped/exited state before ExitCode=0'
+}
+
 $extensionMembersLine = [regex]::Match($runtimeValidateText, '(?m)^extension_members=.*$').Value
 $expectedMembersLine = [regex]::Match($runtimeValidateText, '(?m)^expected_members=.*$').Value
 foreach ($line in @($extensionMembersLine, $expectedMembersLine)) {
@@ -44,18 +89,15 @@ foreach ($line in @($extensionMembersLine, $expectedMembersLine)) {
 }
 
 # Network labels are shared with the Phase 0 Guacamole POC.  Runtime discovery
-# must scope every label lookup to the active Compose project, otherwise a
-# global `head -n 1` can inspect the P0 network and produce a false failure.
-$extensionNetworkBlock = [regex]::Match($runtimeValidateText, '(?ms)^extension_network=.*?(?=^\[\[ -n "\$extension_network")').Value
-if ([string]::IsNullOrWhiteSpace($extensionNetworkBlock)) { Fail 'extension network discovery block is missing' }
-foreach ($needle in @('--filter "label=com.docker.compose.project=${project_name}"', '--filter "label=com.docker.compose.network=guac-extension-control"')) {
-    if ($extensionNetworkBlock -notlike "*$needle*") { Fail "extension network discovery is not project-scoped: $needle" }
+# must scope every label lookup to the active Compose project and reject
+# duplicates; the shared network_name_for helper is the single contract.
+$networkNameFunction = [regex]::Match($runtimeValidateText, '(?ms)^network_name_for\(\).*?(?=^\}\r?$)').Value
+if ([string]::IsNullOrWhiteSpace($networkNameFunction)) { Fail 'network_name_for helper is missing' }
+foreach ($needle in @('--filter "label=com.docker.compose.project=${project_name}"', '--filter "label=com.docker.compose.network=${key}"', 'count=', 'not unique')) {
+    if ($networkNameFunction -notlike "*$needle*") { Fail "network discovery contract is incomplete: $needle" }
 }
-$ingressNetworkBlock = [regex]::Match($runtimeValidateText, '(?ms)^assert_ingress_network\(\).*?(?=^\}\r?$)').Value
-if ([string]::IsNullOrWhiteSpace($ingressNetworkBlock)) { Fail 'ingress network discovery block is missing' }
-foreach ($needle in @('--filter "label=com.docker.compose.project=${project_name}"', '--filter "label=com.docker.compose.network=${network_key}"')) {
-    if ($ingressNetworkBlock -notlike "*$needle*") { Fail "ingress network discovery is not project-scoped: $needle" }
-}
+if ($runtimeValidateText -notmatch 'extension_network="\$\(network_name_for guac-extension-control\)"') { Fail 'extension network must use project-scoped network_name_for' }
+if ($runtimeValidateText -notmatch 'assert_ingress_network\(\)') { Fail 'ingress network assertion helper is missing' }
 
 # Minimal regression simulation: if a same-label P0 network exists first, the
 # project-scoped selector must still choose the P2 network and read its options.
