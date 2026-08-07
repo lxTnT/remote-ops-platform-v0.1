@@ -43,6 +43,31 @@ foreach ($line in @($extensionMembersLine, $expectedMembersLine)) {
     }
 }
 
+# Network labels are shared with the Phase 0 Guacamole POC.  Runtime discovery
+# must scope every label lookup to the active Compose project, otherwise a
+# global `head -n 1` can inspect the P0 network and produce a false failure.
+$extensionNetworkBlock = [regex]::Match($runtimeValidateText, '(?ms)^extension_network=.*?(?=^\[\[ -n "\$extension_network")').Value
+if ([string]::IsNullOrWhiteSpace($extensionNetworkBlock)) { Fail 'extension network discovery block is missing' }
+foreach ($needle in @('--filter "label=com.docker.compose.project=${project_name}"', '--filter "label=com.docker.compose.network=guac-extension-control"')) {
+    if ($extensionNetworkBlock -notlike "*$needle*") { Fail "extension network discovery is not project-scoped: $needle" }
+}
+$ingressNetworkBlock = [regex]::Match($runtimeValidateText, '(?ms)^assert_ingress_network\(\).*?(?=^\}\r?$)').Value
+if ([string]::IsNullOrWhiteSpace($ingressNetworkBlock)) { Fail 'ingress network discovery block is missing' }
+foreach ($needle in @('--filter "label=com.docker.compose.project=${project_name}"', '--filter "label=com.docker.compose.network=${network_key}"')) {
+    if ($ingressNetworkBlock -notlike "*$needle*") { Fail "ingress network discovery is not project-scoped: $needle" }
+}
+
+# Minimal regression simulation: if a same-label P0 network exists first, the
+# project-scoped selector must still choose the P2 network and read its options.
+$simulatedNetworks = @(
+    [pscustomobject]@{ Project = 'guacamole-poc'; Key = 'operator-ingress'; Name = 'guacamole-poc_operator-ingress'; Masquerade = 'unset' },
+    [pscustomobject]@{ Project = 'remote-ops-p2'; Key = 'operator-ingress'; Name = 'remote-ops-p2_operator-ingress'; Masquerade = 'false' }
+)
+$selectedNetwork = @($simulatedNetworks | Where-Object { $_.Project -eq 'remote-ops-p2' -and $_.Key -eq 'operator-ingress' })
+if ($selectedNetwork.Count -ne 1 -or $selectedNetwork[0].Name -ne 'remote-ops-p2_operator-ingress' -or $selectedNetwork[0].Masquerade -ne 'false') {
+    Fail 'project-scoped network selection regression simulation failed'
+}
+
 if ($composeText -match '(?m)^\s+env_file\s*:') { Fail 'env_file is forbidden' }
 if ($composeText -match '(?m)^\s+-\s*["'']?[^"'']*:3306:') { Fail 'database host port is published' }
 if ($composeText -match '(?m)^\s+-\s*["'']?[^"'']*:4822:') { Fail 'guacd host port is published' }

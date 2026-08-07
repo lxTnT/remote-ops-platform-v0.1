@@ -101,7 +101,13 @@ assert_network_set gateway gateway-db gateway-ingress guac-extension-control rem
 assert_network_set guacamole guac-backend guac-extension-control operator-ingress
 assert_network_set gateway-migrate gateway-db
 
-extension_network="$(docker network ls --filter label=com.docker.compose.network=guac-extension-control --format '{{.Name}}' | head -n 1)"
+# Scope network discovery to this Compose project.  P0 and P2-003 intentionally
+# use the same logical network labels, so a global label lookup can select the
+# wrong project's network and report a false validation failure.
+extension_network="$(docker network ls \
+  --filter "label=com.docker.compose.project=${project_name}" \
+  --filter "label=com.docker.compose.network=guac-extension-control" \
+  --format '{{.Name}}' | head -n 1)"
 [[ -n "$extension_network" ]] || fail "guac-extension-control network is missing"
 extension_members="$(docker network inspect -f '{{range $id, $container := .Containers}}{{printf "%s\n" $id}}{{end}}' "$extension_network" | sed 's/\r$//' | sed '/^[[:space:]]*$/d' | sort -u)"
 expected_members="$(printf '%s\n' "$gateway_id" "$guacamole_id" | sed 's/\r$//' | sed '/^[[:space:]]*$/d' | sort -u)"
@@ -109,7 +115,10 @@ expected_members="$(printf '%s\n' "$gateway_id" "$guacamole_id" | sed 's/\r$//' 
 
 assert_ingress_network() {
   local network_key="$1" service="$2" expected_id="$3" network_name option_value members
-  network_name="$(docker network ls --filter "label=com.docker.compose.network=${network_key}" --format '{{.Name}}' | head -n 1)"
+  network_name="$(docker network ls \
+    --filter "label=com.docker.compose.project=${project_name}" \
+    --filter "label=com.docker.compose.network=${network_key}" \
+    --format '{{.Name}}' | head -n 1)"
   [[ -n "$network_name" ]] || fail "${network_key} network is missing"
   for option in com.docker.network.bridge.enable_ip_masquerade com.docker.network.bridge.enable_icc; do
     option_value="$(docker network inspect -f "{{index .Options \"${option}\"}}" "$network_name" | tr -d '\r')"
