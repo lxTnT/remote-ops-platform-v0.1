@@ -1,6 +1,6 @@
 # 项目待办
 
-更新时间：2026-08-07
+更新时间：2026-08-08
 
 状态：`TODO` / `IN_PROGRESS` / `BLOCKED` / `FOLLOW_UP` / `DONE`
 优先级：`P0` / `P1` / `P2`
@@ -64,6 +64,7 @@ Phase 0已按D-024退出：
 | P2-003D | P1 | Compose网络、Secret隔离与离线交付 | 交付/基础设施开发 | IN_PROGRESS | ADR-0038修复及本机隔离真实容器回归已通过；扩展网络成员空行误报已由 `a8ae04c` 修复，验证器字段/项目作用域/完整服务矩阵缺口已由 `7fc2fb2` 按D-039补齐并通过本机字段回归。需以最新提交重建唯一正式包，再执行公司Ubuntu `preflight`/`validate` 和 R-030/R-031现场证据；完成后才可进入P2-003E |
 | P2-003E | P1 | 公司Ubuntu真实Guacamole闭环验收 | 公司执行会话/项目经理 | IN_PROGRESS | P2-003F前置阻塞已解除；待唯一最终包生成并复核后，在公司Ubuntu执行部署、真实Base同步、受控Fixture、IT egress证据、Nginx HTTPS、cookie-only handoff、Guacamole连接/断开/重试/释放及拒绝路径 |
 | P2-003F | P2 | 现场闭环可执行性修复 | P2-003实现会话 / 项目经理复审 | DONE | D-041/D-042及ADR-0041已接受；本机累计规格/规范复审、Java/后端/Gateway/MySQL 8.4及负向门禁通过。现场结果不在F关闭范围，转P2-003E执行 |
+| P2-003G | P0 | Docker Hub阻断下的离线业务镜像可审计重建 | P2-003交付实现 / 项目经理复审 | DONE | 默认在线路径不变；可追溯历史业务镜像、当前git archive、断网重装、双重provenance及TAR/Manifest/SHA真实本机门禁已通过；本任务未生成ZIP |
 | P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | TODO | 依赖P2-001状态和P2-002/P2-003状态来源 |
 
 ## 待用户提供

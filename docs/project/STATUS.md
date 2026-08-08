@@ -63,7 +63,7 @@
 
 1. 完成 INT-004 本地账号认证与用户管理，并在公司 Ubuntu 以脱敏管理员账号完成登录/管理员API验证。
 2. 基于最新主线提交重新生成 P2-002 交付包；在公司 Ubuntu/受控环境执行容器 CA 加载、容器内 HTTPS、Proxmox 只读 Token、单 VM 刷新和 fail-closed 现场验证。
-3. P2-003F前置阻塞已经解除：绑定最新冻结提交重建并复核唯一正式ZIP；随后由P2-003E在公司Ubuntu执行`preflight`/`deploy`/`status`/`validate`、真实Base同步、受控Fixture、IT egress证据、Nginx HTTPS与真实Guacamole连接/断开/重试/释放及拒绝路径。
+3. P2-003G已解除Docker Hub构建阻断；按最新最终冻结提交只生成一个最终ZIP，随后由P2-003E在公司Ubuntu执行`preflight`/`deploy`/`status`/`validate`、真实Base同步、受控Fixture、IT egress证据、Nginx HTTPS与真实Guacamole连接/断开/重试/释放及拒绝路径。
 4. 正式上架后按最终报告第9节执行换IP强制复验，并在医院联调前关闭D-024所列FOLLOW_UP门禁。
 
 本轮验证安排已固化到 `docs/development/P2-CONTROLLED-VALIDATION-PLAN.md`，执行顺序为：交付包/数据库 → Proxmox只读状态 → Guacamole会话闭环。当前默认 Guacamole provider 未接入受控 gateway 时必须保持 fail-closed，不能把无配置或 Fake 结果写成真实连接通过。
@@ -100,6 +100,11 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
   Gateway 29 passed/1 skipped、当前源码Java `clean test package`、Backend与Gateway真实临时
   MySQL 8.4门禁均通过。P2-003F关闭为DONE；唯一最终包、公司Ubuntu、IT证据和真实
   Guacamole闭环仍为PENDING，由P2-003E继续执行。
+- 2026-08-08 P2-003G解决冻结后Docker Hub无法取得Python基础镜像的发布阻断：默认在线
+  Dockerfile保持不变；显式离线继承路径已用可追溯历史API/Gateway基线完成真实断网重建，
+  当前依赖specifier、`pip check`、tracked源码/迁移/入口集合与哈希、import来源、
+  linux/amd64、镜像labels、六个TAR和Manifest/SHA均通过本机门禁。D-043/ADR-0042已接受，
+  R-035降为MITIGATED；本任务未生成ZIP，正式包仍必须绑定最终冻结提交唯一生成。
 
 ## 本周建议结果
 

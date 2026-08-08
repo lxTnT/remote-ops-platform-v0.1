@@ -17,6 +17,38 @@
 全部镜像必须以 `linux/amd64` 构建/拉取，记录镜像 RepoDigest、镜像 TAR SHA-256，
 并绑定同一个冻结源码提交。
 
+## Docker Hub不可用时的显式离线重建
+
+默认构建仍从正式Dockerfile的`python:3.12-slim`在线构建，不会自动改用历史业务镜像。
+只有确认Docker Hub不可用、当前依赖仍兼容且本机已经加载可追溯的历史正式API/Gateway
+镜像时，才允许在个人电脑执行：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tools\build-p2-003-offline-images.ps1 `
+  -OfflineRebase -NoPull `
+  -SourceCommit <当前冻结完整40位SHA> `
+  -ImageTag <本次候选标签> `
+  -ApiBaselineImage remote-ops/api:<历史可追溯标签> `
+  -GatewayBaselineImage remote-ops/gateway:<历史可追溯标签> `
+  -OutputDirectory <临时镜像输出目录>
+```
+
+执行前用`docker image inspect`确认两个基线均为`linux/amd64`，且
+`org.opencontainers.image.revision`为完整40位Git SHA。不得使用带`unknown`、
+`local-uncommitted`或无法对应历史交付证据的镜像。脚本会把本地引用解析为不可变Image ID，
+在构建前后确认引用没有变化且禁止pull，
+从指定commit的`git archive`建立临时上下文，在`--network=none`下重建并验证：
+
+- 卸载旧项目distribution，删除旧工作目录和entrypoint；
+- 当前项目仅以`pip install --no-deps --no-index`安装；
+- 当前pyproject specifier、Python版本和`pip check`通过；
+- tracked `app`、`alembic`、配置和entrypoint集合/哈希精确，import来自当前受控目录；
+- 新镜像为`linux/amd64`且Image ID不同于基线；
+- labels与`MANIFEST.json`均记录当前commit、`offline-rebase`、基线Image ID和原revision。
+
+任一项失败即停止，不得把输出TAR送往公司。该动作只产生临时镜像物料，不生成ZIP；
+最终ZIP仍须等最新提交重新冻结并通过全部发布门禁后唯一生成。
+
 ## 单一ZIP
 
 正式包只能在P2-003A～D范围冻结、代码/测试/手册/台账完成后生成，且只能有一个ZIP。
