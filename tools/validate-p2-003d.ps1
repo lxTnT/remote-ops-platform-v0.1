@@ -142,7 +142,7 @@ foreach ($needle in @('--filter "label=com.docker.compose.project=${project_name
 if ($runtimeValidateText -notmatch 'extension_network="\$\(network_name_for guac-extension-control\)"') { Fail 'extension network must use project-scoped network_name_for' }
 if ($runtimeValidateText -notmatch 'assert_ingress_network\(\)') { Fail 'ingress network assertion helper is missing' }
 if ($runtimeValidateText -notmatch 'assert_controlled_egress_network\(\)' -or $runtimeValidateText -notmatch 'assert_controlled_egress_network feishu-egress sync-worker' -or $runtimeValidateText -notmatch 'assert_controlled_egress_network rdp-egress guacd') { Fail 'controlled egress runtime network gate is missing' }
-foreach ($evidenceVariable in @('P2_003_FEISHU_EGRESS_EVIDENCE_FILE', 'P2_003_RDP_EGRESS_EVIDENCE_FILE', 'APPROVAL_REF:')) {
+foreach ($evidenceVariable in @('P2_003_FEISHU_EGRESS_EVIDENCE_FILE', 'P2_003_RDP_EGRESS_EVIDENCE_FILE')) {
     if ($runtimeValidateText -notmatch [regex]::Escape($evidenceVariable)) { Fail "runtime egress evidence contract is missing: $evidenceVariable" }
 }
 
@@ -252,6 +252,14 @@ foreach ($catalogReloadContract in @('reload-guacamole-catalog', '--pull never -
     if ($ubuntuDeployScript -notmatch [regex]::Escape($catalogReloadContract)) { Fail "controlled Guacamole catalog reload contract is missing: $catalogReloadContract" }
 }
 if ($ubuntuDeployScript -match '(?s)reload_guacamole_catalog\(\).*?docker\s+pull') { Fail 'catalog reload must not pull images' }
+$evidenceValidator = Join-Path $deployDir 'scripts\validate-egress-evidence.sh'
+if (-not (Test-Path -LiteralPath $evidenceValidator)) { Fail 'structural egress evidence validator is missing' }
+$evidenceValidatorText = Get-Content -Raw -LiteralPath $evidenceValidator
+foreach ($evidenceContract in @('[[ "${#lines[@]}" -eq 3 ]]', '"RESULT: PASS"', 'METHOD: IT_APPROVED_FIREWALL', 'METHOD: IT_APPROVED_PROXY', 'METHOD: IT_APPROVED_PROBE', '^[A-Za-z0-9._:-]{1,128}$', '(PENDING|REPLACE)')) {
+    if ($evidenceValidatorText -notmatch [regex]::Escape($evidenceContract)) { Fail "structural egress evidence contract is missing: $evidenceContract" }
+}
+if ($evidenceValidatorText -notmatch [regex]::Escape('APPROVAL_REF: ')) { Fail 'structural egress evidence approval reference contract is missing' }
+if ($runtimeValidateText -notmatch [regex]::Escape('bash "$ROOT_DIR/scripts/validate-egress-evidence.sh"')) { Fail 'Ubuntu runtime validator must invoke the structural evidence validator through Bash' }
 foreach ($emptyDatabaseContract in @('p2-003e-empty-db-test', '--profile validation up -d --pull never --no-build', '--profile validation run --rm --no-deps --pull never', 'CHECK: p2-003e-empty-mysql84-fail-closed')) {
     if ($ubuntuDeployScript -notmatch [regex]::Escape($emptyDatabaseContract)) { Fail "disposable MySQL empty-data gate is missing: $emptyDatabaseContract" }
 }

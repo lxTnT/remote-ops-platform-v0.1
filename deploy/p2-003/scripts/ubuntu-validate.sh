@@ -320,16 +320,11 @@ curl_health api "$api_bind_port" "$(resolve_path "$(env_value API_TLS_CA_FILE)")
 curl_health gateway "$gateway_bind_port" "$(resolve_path "$(env_value GATEWAY_TLS_CA_FILE)")"
 
 assert_egress_evidence() {
-  local env_key="$1" label="$2" path evidence
+  local env_key="$1" label="$2" path
   path="$(resolve_path "$(env_value "$env_key")")"
   [[ -r "$path" ]] || fail "$label evidence file is missing"
-  evidence="$(tr -d '\r' < "$path")"
-  grep -Eq '^RESULT:[[:space:]]*PASS[[:space:]]*$' <<<"$evidence" \
-    || fail "$label evidence is not PASS"
-  grep -Eq '^METHOD:[[:space:]]*(IT_APPROVED_FIREWALL|IT_APPROVED_PROXY|IT_APPROVED_PROBE)[[:space:]]*$' <<<"$evidence" \
-    || fail "$label evidence method is not approved"
-  grep -Eq '^APPROVAL_REF:[[:space:]]*[A-Za-z0-9._:-]{1,128}[[:space:]]*$' <<<"$evidence" \
-    || fail "$label evidence approval reference is missing or unsafe"
+  bash "$ROOT_DIR/scripts/validate-egress-evidence.sh" "$path" "$label" \
+    || fail "$label evidence was rejected"
 }
 
 assert_egress_evidence P2_003_INGRESS_EGRESS_EVIDENCE_FILE 'P2-003 ingress'

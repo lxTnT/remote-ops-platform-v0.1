@@ -6,12 +6,15 @@ import pytest
 from pydantic import SecretStr
 from sqlalchemy import select
 
+from app import p2_003e_readiness as readiness_module
 from app.auth.local import hash_password
 from app.core.config import Settings
 from app.db.models import (
+    AuditLog,
     EnvironmentType,
     Hospital,
     LocalCredential,
+    P2_003EReadinessGate,
     ProxmoxStatus,
     RemoteEnvironment,
     RemoteEnvironmentStatus,
@@ -29,6 +32,7 @@ from app.p2_003e_readiness import (
     current_readiness_gate,
     evaluate_readiness,
     record_readiness_gate,
+    run_readiness,
     validate_catalog,
 )
 
@@ -245,6 +249,63 @@ def test_catalog_requires_nla_username_and_password_without_exposing_values(tmp_
         raise AssertionError("non-NLA catalog mapping must be rejected")
 
 
+@pytest.mark.parametrize(
+    "extra_line",
+    [
+        "connection.other.protocol=rdp",
+        "connection.other.parameter.password=do-not-expose-other",
+        "connection.conn.parameter.drive-path=do-not-expose-path",
+        "connection.conn.parameter.color-depth=32",
+    ],
+)
+def test_catalog_rejects_other_connections_and_unknown_keys_without_values(
+    tmp_path, extra_line
+) -> None:
+    secret_marker = "do-not-expose"
+    catalog = tmp_path / "catalog.properties"
+    catalog.write_text(
+        "connection.conn.protocol=rdp\n"
+        "connection.conn.parameter.hostname=redacted\n"
+        "connection.conn.parameter.port=3389\n"
+        "connection.conn.parameter.username=controlled-operator\n"
+        f"connection.conn.parameter.password={secret_marker}\n"
+        "connection.conn.parameter.security=nla\n"
+        f"{extra_line}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError) as exc_info:
+        validate_catalog(catalog, connection_id="conn")
+    assert str(exc_info.value) == "CATALOG_MAPPING_NOT_EXACT"
+    assert secret_marker not in str(exc_info.value)
+    assert "do-not-expose-other" not in str(exc_info.value)
+    assert "do-not-expose-path" not in str(exc_info.value)
+
+
+def test_catalog_allows_only_optional_domain_beyond_required_mapping(tmp_path) -> None:
+    catalog = tmp_path / "catalog.properties"
+    catalog.write_text(
+        "connection.conn.protocol=rdp\n"
+        "connection.conn.parameter.hostname=redacted\n"
+        "connection.conn.parameter.port=3389\n"
+        "connection.conn.parameter.username=controlled-operator\n"
+        "connection.conn.parameter.password=not-a-real-secret\n"
+        "connection.conn.parameter.security=nla\n"
+        "connection.conn.parameter.domain=CONTROLLED\n",
+        encoding="utf-8",
+    )
+    validate_catalog(catalog, connection_id="conn")
+
+    catalog.write_text(
+        catalog.read_text(encoding="utf-8").replace(
+            "connection.conn.parameter.domain=CONTROLLED",
+            "connection.conn.parameter.domain=",
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="CATALOG_RDP_PARAMETER_MISSING"):
+        validate_catalog(catalog, connection_id="conn")
+
+
 def test_recorded_gate_binds_exact_operator_and_is_invalidated_by_failed_recheck(
     local_context, tmp_path
 ) -> None:
@@ -295,3 +356,80 @@ def test_recorded_gate_binds_exact_operator_and_is_invalidated_by_failed_recheck
     )
     assert any(not check.passed for check in failed)
     assert session.get(type(gate), P2_003E_GATE_PURPOSE) is None
+
+
+def test_failed_read_only_precheck_revokes_existing_gate_and_records_audit(
+    local_context, tmp_path, capsys
+) -> None:
+    _client, session, _admin = local_context
+    hospital, environment, instance = _ready_graph(session)
+    fixture, catalog = _write_fixture(
+        tmp_path, hospital=hospital, environment=environment, instance=instance
+    )
+    assert all(
+        check.passed
+        for check in record_readiness_gate(
+            settings=_settings(), fixture_path=fixture, catalog_path=catalog, session=session
+        )
+    )
+    assert session.get(P2_003EReadinessGate, P2_003E_GATE_PURPOSE) is not None
+
+    catalog.write_text("connection.other.protocol=rdp\n", encoding="utf-8")
+    assert (
+        run_readiness(
+            settings=_settings(), fixture_path=fixture, catalog_path=catalog, session=session
+        )
+        == 1
+    )
+    assert "RESULT: FAIL" in capsys.readouterr().out
+    assert session.get(P2_003EReadinessGate, P2_003E_GATE_PURPOSE) is None
+    audit = session.scalar(
+        select(AuditLog)
+        .where(
+            AuditLog.action == "P2_003E_READINESS_GATE",
+            AuditLog.result == "FAILURE",
+        )
+        .order_by(AuditLog.occurred_at.desc())
+    )
+    assert audit is not None
+    assert audit.object_id == environment.id
+    assert audit.change_summary == {
+        "purpose": P2_003E_GATE_PURPOSE,
+        "reason": "PRECHECK_FAILED_GATE_REVOKED",
+    }
+
+
+def test_precheck_internal_error_still_revokes_existing_gate(
+    local_context, tmp_path, monkeypatch
+) -> None:
+    _client, session, _admin = local_context
+    hospital, environment, instance = _ready_graph(session)
+    fixture, catalog = _write_fixture(
+        tmp_path, hospital=hospital, environment=environment, instance=instance
+    )
+    assert all(
+        check.passed
+        for check in record_readiness_gate(
+            settings=_settings(), fixture_path=fixture, catalog_path=catalog, session=session
+        )
+    )
+    monkeypatch.setattr(
+        readiness_module,
+        "evaluate_readiness",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("synthetic failure")),
+    )
+    with pytest.raises(RuntimeError, match="synthetic failure"):
+        run_readiness(
+            settings=_settings(), fixture_path=fixture, catalog_path=catalog, session=session
+        )
+    assert session.get(P2_003EReadinessGate, P2_003E_GATE_PURPOSE) is None
+    audit = session.scalar(
+        select(AuditLog)
+        .where(
+            AuditLog.action == "P2_003E_READINESS_GATE",
+            AuditLog.result == "FAILURE",
+        )
+        .order_by(AuditLog.occurred_at.desc())
+    )
+    assert audit is not None
+    assert audit.change_summary["reason"] == "PRECHECK_ERROR_GATE_REVOKED"

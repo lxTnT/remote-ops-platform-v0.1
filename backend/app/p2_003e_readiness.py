@@ -149,26 +149,41 @@ def validate_catalog(path: Path, *, connection_id: str) -> None:
         entries[key] = value.strip()
 
     prefix = f"connection.{connection_id}."
-    relevant = {key: value for key, value in entries.items() if key.startswith(prefix)}
-    if not relevant:
-        raise CatalogError("CATALOG_MAPPING_MISSING")
     protocol_key = f"{prefix}protocol"
-    if relevant.get(protocol_key) != "rdp":
-        raise CatalogError("CATALOG_PROTOCOL_INVALID")
     hostname_key = f"{prefix}parameter.hostname"
     port_key = f"{prefix}parameter.port"
     username_key = f"{prefix}parameter.username"
     password_key = f"{prefix}parameter.password"
     security_key = f"{prefix}parameter.security"
+    required_keys = {
+        protocol_key,
+        hostname_key,
+        port_key,
+        username_key,
+        password_key,
+        security_key,
+    }
+    domain_key = f"{prefix}parameter.domain"
+    allowed_keys = {*required_keys, domain_key}
+    if not entries:
+        raise CatalogError("CATALOG_MAPPING_MISSING")
+    if not set(entries).issubset(allowed_keys):
+        raise CatalogError("CATALOG_MAPPING_NOT_EXACT")
+    if not required_keys.issubset(entries):
+        raise CatalogError("CATALOG_RDP_PARAMETER_MISSING")
+    if entries.get(protocol_key) != "rdp":
+        raise CatalogError("CATALOG_PROTOCOL_INVALID")
     if not all(
-        relevant.get(key)
+        entries.get(key)
         for key in (hostname_key, port_key, username_key, password_key, security_key)
     ):
         raise CatalogError("CATALOG_RDP_PARAMETER_MISSING")
-    if relevant[security_key].lower() != "nla":
+    if domain_key in entries and not entries[domain_key]:
+        raise CatalogError("CATALOG_RDP_PARAMETER_MISSING")
+    if entries[security_key].lower() != "nla":
         raise CatalogError("CATALOG_RDP_NLA_REQUIRED")
     try:
-        port = int(relevant[port_key])
+        port = int(entries[port_key])
     except ValueError as exc:
         raise CatalogError("CATALOG_RDP_PORT_INVALID") from exc
     if port < 1 or port > 65535:
@@ -639,14 +654,45 @@ def current_readiness_gate(
 def run_readiness(
     *, settings: Settings, fixture_path: Path, catalog_path: Path, session: Session
 ) -> int:
-    checks = evaluate_readiness(
-        session, settings=settings, fixture_path=fixture_path, catalog_path=catalog_path
-    )
+    """Run a business-read-only precheck and revoke stale safety witness on failure."""
+
+    try:
+        checks = evaluate_readiness(
+            session, settings=settings, fixture_path=fixture_path, catalog_path=catalog_path
+        )
+    except Exception:
+        existing = session.get(P2_003EReadinessGate, P2_003E_GATE_PURPOSE)
+        environment_id = existing.remote_environment_id if existing is not None else None
+        operator_user_id = existing.operator_user_id if existing is not None else None
+        if existing is not None:
+            session.delete(existing)
+        _write_gate_audit(
+            session,
+            result="FAILURE",
+            environment_id=environment_id,
+            operator_user_id=operator_user_id,
+            reason="PRECHECK_ERROR_GATE_REVOKED",
+        )
+        session.commit()
+        raise
     for check in checks:
         print(f"CHECK: {check.name}={'PASS' if check.passed else 'FAIL'}")
         if check.reason:
             print(f"REASON: {check.name}={check.reason}")
     if not all(check.passed for check in checks):
+        existing = session.get(P2_003EReadinessGate, P2_003E_GATE_PURPOSE)
+        environment_id = existing.remote_environment_id if existing is not None else None
+        operator_user_id = existing.operator_user_id if existing is not None else None
+        if existing is not None:
+            session.delete(existing)
+        _write_gate_audit(
+            session,
+            result="FAILURE",
+            environment_id=environment_id,
+            operator_user_id=operator_user_id,
+            reason="PRECHECK_FAILED_GATE_REVOKED",
+        )
+        session.commit()
         print("RESULT: FAIL")
         print("ACTION: p2-003e-precheck")
         return 1

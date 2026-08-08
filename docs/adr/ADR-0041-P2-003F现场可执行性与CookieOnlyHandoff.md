@@ -43,6 +43,17 @@ P2-003E 现场准备证明“Compose 可启动”和“宿主机可访问”不�
 10. `validate` 必须在独立 internal 网络和 tmpfs MySQL 8.4 上从空数据库执行完整
     Alembic 迁移，并使用生产 CLI 证明空业务数据不能留下有效 readiness gate。该门禁
     不读取或修改持久业务卷，也不接收飞书、PVE、Gateway 或 catalog Secret。
+11. “只读 precheck”仅表示不修改医院、环境、实例、用户等业务数据；任何 FAIL 都必须
+    撤销旧 readiness gate 并写入安全审计，因为 gate 是可撤销的安全 witness，不是业务
+    主数据。catalog 必须恰好包含一个目标 connection，且只能使用 RDP 必要键及可选
+    `domain`；其他 connection、未知键、重复或多余键全部 fail closed，诊断不回显值。
+12. acceptance launch 在 lease 已提交而浏览器尚未收到标识的窗口内发生 Gateway/provider
+    失败时，API 必须在返回前补偿 lease、slot、活动 session 和 Guacamole facts，并保留
+    原始安全错误。补偿自身失败时返回稳定的管理员处置错误并尽可能记录失败审计，禁止
+    静默形成不可见占用。
+13. 现场 egress 批准证据采用严格三行结构：`RESULT: PASS`、一个批准 `METHOD`、一个
+    安全 `APPROVAL_REF`。三字段各且仅一次；任何 `PENDING`/`REPLACE`、冲突、重复或额外
+    状态行都拒绝，验证器不得打印文件内容。
 
 ## 后果
 

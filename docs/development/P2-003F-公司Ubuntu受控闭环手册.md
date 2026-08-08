@@ -74,6 +74,9 @@ install -m 600 deploy/p2-003/runtime-results/rdp-egress-gate.txt.example \
 模板的初始值是 `RESULT: PENDING` 与 `REPLACE_*` 占位符，**预期使 `validate` 失败**。
 只有公司 IT/安全完成最小规则后，才可将每个文件改为批准的 `RESULT: PASS`、允许的
 `METHOD` 和脱敏 `APPROVAL_REF`；不得仅为通过校验而复制自通过内容或伪造批准。
+每个证据文件必须**恰好只有三条非空行**：一条精确的 `RESULT: PASS`、一条允许的
+`METHOD`、一条安全 `APPROVAL_REF`。重复或冲突字段、`PENDING`/`REPLACE`、注释、
+`STATUS` 或其他额外状态行都会使 `validate` 失败；验证器只返回安全错误，不回显文件值。
 
 `feishu-egress` 只允许 `sync-worker` 作为成员，`rdp-egress` 只允许 `guacd` 作为成员。
 Docker 只限制成员，并**不**构成目标 allowlist；公司侧必须以批准的主机防火墙、
@@ -450,8 +453,9 @@ bash deploy/p2-003/scripts/ubuntu-deploy.sh p2-003e-precheck
 bash deploy/p2-003/scripts/ubuntu-deploy.sh p2-003e-record-readiness
 ```
 
-第一条命令只编排 `p2-003e-readiness` profile，保持只读；第二条命令在同一组检查全部
-通过后，才写入绑定 exact fixture/OPERATOR 的短时效服务端 gate。所有多表和 catalog
+第一条命令只编排 `p2-003e-readiness` profile，对医院、环境、实例和用户等业务数据保持
+只读；但任一 FAIL 会撤销已有 readiness gate 并写入安全审计，避免旧安全 witness 被
+继续使用。第二条命令在同一组检查全部通过后，才写入绑定 exact fixture/OPERATOR 的短时效服务端 gate。所有多表和 catalog
 判断均由应用内 CLI 执行。第一条命令下列结果必须全部 PASS，第二条还必须追加
 `READINESS_GATE`：
 
@@ -469,6 +473,10 @@ RESULT: PASS
 
 任何 FAIL 都只能按对应原因回到 API、catalog、PVE refresh 或飞书同步修复后重跑。禁止
 跳过预检/gate、手改数据库字段或导入旧数据库。任何后续 gate FAIL 会使旧 gate 失效。
+
+catalog 必须只包含当前 fixture 指定的一个 connection，且只能出现 `protocol`、RDP 的
+`hostname`/`port`/`username`/`password`/`security` 和可选 `domain`。其他 connection、
+未知或多余参数、重复键都必须修正后重新生成；不得通过放宽验证器继续。
 
 ## 7. 真实浏览器 handoff 与验收矩阵
 
@@ -493,6 +501,9 @@ Secure HttpOnly cookie → 固定 `303 /v1/browser/handoff` → 固定 `/guacamo
 3. 浏览器断开后记录 `DISCONNECTED`；在断线宽限内按既有租约规则重连。
 4. 普通 release、管理员 force-release 均按状态机、审计和占用槽位规则完成。
 5. Gateway restart/受控超时重试不产生孤立会话；错误 key、lease、catalog 映射稳定拒绝。
+6. Gateway/provider launch 失败时，页面得到原始安全错误，后台不存在 active lease、slot、
+   session 或可复用 intent；修复原因后重试只产生一个新占用。若返回
+   `P2_003E_LAUNCH_COMPENSATION_FAILED`，立即停止验收，由管理员核对并释放占用，不得盲目重试。
 
 验收页在创建 launch 后把 API 返回的精确 lease UUID 保存到当前同源标签页的
 `sessionStorage`，不放入 URL、日志或 Cookie。在浏览器开发者工具 Console 执行：

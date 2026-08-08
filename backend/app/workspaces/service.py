@@ -848,6 +848,101 @@ def release_lease(
         raise AssertionError("unreachable") from error
 
 
+def compensate_unreturned_acceptance_lease(
+    session: Session,
+    *,
+    lease_id: UUID,
+    user_id: UUID,
+    error_code: str,
+    source_ip: str | None = None,
+) -> WorkspaceLease:
+    """Release a lease whose acceptance launch failed before handoff.
+
+    The browser never received a lease/reference, so the normal user release
+    path is unavailable.  Close any database session defensively, expire all
+    Guacamole facts, queue durable revokes, free the slot, and record one
+    explicit compensation audit in a single transaction.  Replays remain
+    safe and cannot recreate occupancy.
+    """
+
+    try:
+        lease = _locked_lease(session, lease_id)
+        if lease.user_id != user_id:
+            raise AppError("LEASE_FORBIDDEN", "Lease belongs to another user", 403)
+        instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
+        if instance is None:
+            raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
+
+        now = _now()
+        previous_status = lease.status
+        active_sessions = list(
+            session.scalars(
+                select(RemoteSession)
+                .where(
+                    RemoteSession.lease_id == lease.id,
+                    RemoteSession.disconnected_at.is_(None),
+                )
+                .with_for_update()
+            ).all()
+        )
+        for remote_session in active_sessions:
+            remote_session.disconnected_at = now
+            remote_session.disconnect_reason = "P2_003E_LAUNCH_COMPENSATED"
+
+        from app.guacamole.service import cancel_guacamole_facts
+
+        cancel_guacamole_facts(
+            session,
+            lease_id=lease.id,
+            reason="P2_003E_LAUNCH_COMPENSATED",
+            cancel_connected=True,
+        )
+        lease.status = WorkspaceLeaseStatus.RELEASED
+        lease.release_reason = "p2_003e_launch_failed_before_handoff"
+        lease.released_at = lease.released_at or now
+        lease.last_activity_at = now
+        lease.version += 1
+        _free_instance(session, instance)
+        _audit(
+            session,
+            actor_user_id=user_id,
+            action="P2_003E_LAUNCH_COMPENSATED",
+            object_type="WORKSPACE_LEASE",
+            object_id=lease.id,
+            source_ip=source_ip,
+            summary={
+                "error_code": error_code,
+                "from_status": previous_status.value,
+                "workspace_instance_id": str(instance.id),
+                "active_sessions_closed": len(active_sessions),
+            },
+        )
+        session.commit()
+        return lease
+    except Exception as error:
+        session.rollback()
+        stable_error = AppError(
+            "P2_003E_LAUNCH_COMPENSATION_FAILED",
+            "Acceptance launch cleanup requires administrator review",
+            503,
+        )
+        try:
+            _audit(
+                session,
+                actor_user_id=user_id,
+                action="P2_003E_LAUNCH_COMPENSATION_FAILED",
+                object_type="WORKSPACE_LEASE",
+                object_id=lease_id,
+                source_ip=source_ip,
+                result="FAILURE",
+                summary={"error_code": stable_error.code},
+            )
+            session.commit()
+        except Exception:
+            session.rollback()
+        raise stable_error from error
+
+
 def complete_release(
     session: Session,
     lease_id: UUID,

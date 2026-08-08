@@ -26,7 +26,7 @@ from app.core.config import Settings, get_settings
 from app.db.models import User
 from app.guacamole.service import launch_lease
 from app.p2_003e_readiness import FixtureError, current_readiness_gate
-from app.workspaces.service import acquire_lease
+from app.workspaces.service import acquire_lease, compensate_unreturned_acceptance_lease
 
 router = APIRouter(tags=["p2-003e-acceptance"])
 DBSession = Annotated[Session, Depends(get_db)]
@@ -130,15 +130,33 @@ def launch_controlled_acceptance(
         ticket_no=None,
         source_ip=_source_ip(request),
     )
-    result = launch_lease(
-        session,
-        lease_id=lease.id,
-        user_id=user.id,
-        idempotency_key=f"p2-003e-launch:{request_id}",
-        provider=provider,
-        source_ip=_source_ip(request),
-        catalog_digest=gate.catalog_digest,
-    )
+    try:
+        result = launch_lease(
+            session,
+            lease_id=lease.id,
+            user_id=user.id,
+            idempotency_key=f"p2-003e-launch:{request_id}",
+            provider=provider,
+            source_ip=_source_ip(request),
+            catalog_digest=gate.catalog_digest,
+        )
+    except Exception as exc:
+        safe_error = (
+            exc
+            if isinstance(exc, AppError)
+            else AppError("GUACAMOLE_UNAVAILABLE", "Guacamole is temporarily unavailable", 503)
+        )
+        try:
+            compensate_unreturned_acceptance_lease(
+                session,
+                lease_id=lease.id,
+                user_id=user.id,
+                error_code=safe_error.code,
+                source_ip=_source_ip(request),
+            )
+        except AppError as compensation_error:
+            raise compensation_error from exc
+        raise safe_error from exc
     for key, value in _response_headers().items():
         response.headers[key] = value
     return AcceptanceLaunchResponse(
