@@ -54,10 +54,12 @@ public final class HttpGatewayClient implements ExtensionGateway {
     }
 
     @Override
-    public RedeemResult redeem(String ticket, String browserSession) throws Exception {
+    public RedeemResult redeem(String ticket, String browserSession, String catalogDigest)
+            throws Exception {
         String body = JsonCodec.object(
                 "browser_ticket", require(ticket, "ticket"),
-                "browser_session", require(browserSession, "browser session"));
+                "browser_session", require(browserSession, "browser session"),
+                "catalog_digest", requireDigest(catalogDigest));
         Map<String, String> response = post("/v1/extension/redeem", body);
         requireExactKeys(response, "connection_id", "lease_id", "launch_reference",
                 "operation", "expires_at");
@@ -197,6 +199,13 @@ public final class HttpGatewayClient implements ExtensionGateway {
         if (value == null || value.trim().isEmpty())
             throw new IllegalArgumentException(name + " is required");
         return value;
+    }
+
+    private static String requireDigest(String value) {
+        String digest = require(value, "catalog digest");
+        if (!digest.matches("[0-9a-f]{64}"))
+            throw new IllegalArgumentException("catalog digest is invalid");
+        return digest;
     }
 
     private static final class HttpStatusException extends IOException {

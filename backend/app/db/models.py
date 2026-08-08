@@ -708,6 +708,11 @@ class GuacamoleLaunchIntent(TimestampMixin, Base):
     idempotency_key_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     request_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
     connection_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    # Present only for controlled acceptance launches.  The digest contains no
+    # credential material; the Gateway binds it to the launch and the
+    # Guacamole extension proves that its currently loaded company-only
+    # catalog has the same digest before returning a connection.
+    catalog_digest: Mapped[str | None] = mapped_column(String(64))
     launch_reference: Mapped[str] = mapped_column(String(255), nullable=False)
     status: Mapped[GuacamoleLaunchIntentStatus] = mapped_column(
         SAEnum(
@@ -835,6 +840,11 @@ class P2_003EReadinessGate(Base):
         ForeignKey("users.id", name="fk_p2_003e_readiness_gates_operator", ondelete="RESTRICT"),
         nullable=False,
     )
+    guacamole_connection_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    proxmox_node: Mapped[str] = mapped_column(String(128), nullable=False)
+    proxmox_vm_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    vm_ip: Mapped[str] = mapped_column(String(45), nullable=False)
+    operator_username: Mapped[str] = mapped_column(String(128), nullable=False)
     fixture_digest: Mapped[str] = mapped_column(String(64), nullable=False)
     catalog_digest: Mapped[str] = mapped_column(String(64), nullable=False)
     validated_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)

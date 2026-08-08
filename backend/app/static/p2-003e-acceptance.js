@@ -97,6 +97,10 @@
       return;
     }
     const launchBody = await launch.json();
+    // The lease UUID is not a credential. Keeping it in same-origin session
+    // storage gives the company operator an exact identifier for the required
+    // release/force-release closure without putting it in a URL or log.
+    sessionStorage.setItem("remote_ops_p2_003e_lease_id", launchBody.lease_id);
     const redeem = await fetch("/v1/browser/redeem", {
       method: "POST",
       credentials: "same-origin",

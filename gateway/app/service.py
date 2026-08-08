@@ -44,6 +44,7 @@ class GatewayStore(Protocol):
         launch_reference: str,
         lease_id: UUID,
         connection_id: str,
+        catalog_digest: str | None,
         expires_at: datetime,
         fingerprint: str,
     ) -> LaunchRecord: ...
@@ -248,6 +249,7 @@ class GatewayService:
         lease_id: UUID,
         launch_reference: str,
         expires_at: datetime,
+        catalog_digest: str | None = None,
     ) -> LaunchRecord:
         now = utcnow()
         expiry = _utc(expires_at)
@@ -258,11 +260,13 @@ class GatewayService:
             "lease_id": str(lease_id),
             "launch_reference": launch_reference,
             "expires_at": expiry.isoformat().replace("+00:00", "Z"),
+            "catalog_digest": catalog_digest,
         }
         return self.store.issue_launch(
             launch_reference=launch_reference,
             lease_id=lease_id,
             connection_id=connection_id,
+            catalog_digest=catalog_digest,
             expires_at=expiry,
             fingerprint=_canonical_hash(payload),
         )
@@ -613,7 +617,9 @@ class GatewayService:
         # safely use the typed value without trusting database text.
         return ticket, session, launch
 
-    def extension_redeem(self, *, raw_ticket: str, browser_session: str) -> ExtensionRedeem:
+    def extension_redeem(
+        self, *, raw_ticket: str, browser_session: str, catalog_digest: str
+    ) -> ExtensionRedeem:
         """Return one controlled connection mapping to the Guacamole extension."""
 
         ticket, _session, launch = self._extension_context(
@@ -621,6 +627,10 @@ class GatewayService:
         )
         if launch.state != LaunchState.ISSUED or launch.expires_at <= utcnow():
             raise GatewayError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
+        if launch.catalog_digest is not None and launch.catalog_digest != catalog_digest:
+            raise GatewayError(
+                "GUACAMOLE_CATALOG_BINDING_MISMATCH", "Guacamole catalog binding failed", 409
+            )
         return ExtensionRedeem(
             connection_id=launch.connection_id,
             lease_id=launch.lease_id,

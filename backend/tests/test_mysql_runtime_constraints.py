@@ -20,6 +20,8 @@ from app.db.models import (
     AuditLog,
     EnvironmentType,
     Hospital,
+    LocalCredential,
+    P2_003EReadinessGate,
     ProxmoxStatus,
     RemoteEnvironment,
     RemoteEnvironmentStatus,
@@ -38,6 +40,7 @@ from app.db.models import (
     utcnow,
 )
 from app.db.session import create_database_engine
+from app.p2_003e_readiness import P2_003E_GATE_PURPOSE, record_readiness_gate
 from app.workspaces.service import acquire_lease
 
 pytestmark = pytest.mark.skipif(
@@ -138,6 +141,71 @@ def _seed_runtime_rows(
     session.add(instance)
     session.flush()
     return user, hospital, pool, environment, instance
+
+
+def test_mysql_empty_fixture_graph_fails_without_leaving_readiness_gate(
+    mysql_session: Session, tmp_path
+) -> None:
+    """Exercise the real MySQL 8.4 path with valid files but no matching rows."""
+
+    if os.getenv("P2_003E_REQUIRE_EMPTY_DATABASE") == "1":
+        for model in (User, Hospital, RemoteEnvironment, WorkspaceInstance, LocalCredential):
+            assert mysql_session.scalar(select(func.count()).select_from(model)) == 0
+
+    hospital_id = uuid.uuid4()
+    environment_id = uuid.uuid4()
+    instance_id = uuid.uuid4()
+    operator_username = f"missing-operator-{uuid.uuid4().hex}"
+    assert mysql_session.get(Hospital, hospital_id) is None
+    assert mysql_session.get(RemoteEnvironment, environment_id) is None
+    assert mysql_session.get(WorkspaceInstance, instance_id) is None
+    assert (
+        mysql_session.scalar(
+            select(LocalCredential).where(LocalCredential.username == operator_username)
+        )
+        is None
+    )
+
+    fixture = tmp_path / "valid-empty-fixture.env"
+    fixture.write_text(
+        "\n".join(
+            [
+                f"P2_003E_TEST_HOSPITAL_ID={hospital_id}",
+                f"P2_003E_TEST_REMOTE_ENVIRONMENT_ID={environment_id}",
+                f"P2_003E_TEST_WORKSPACE_INSTANCE_ID={instance_id}",
+                "P2_003E_TEST_PROXMOX_NODE=controlled-node",
+                "P2_003E_TEST_PROXMOX_VM_ID=41001",
+                "P2_003E_TEST_GUACAMOLE_CONNECTION_ID=controlled-connection",
+                f"P2_003E_OPERATOR_USERNAME={operator_username}",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    catalog = tmp_path / "valid-empty-catalog.properties"
+    catalog.write_text(
+        "connection.controlled-connection.protocol=rdp\n"
+        "connection.controlled-connection.parameter.hostname=synthetic.invalid\n"
+        "connection.controlled-connection.parameter.port=3389\n"
+        "connection.controlled-connection.parameter.username=controlled-user\n"
+        "connection.controlled-connection.parameter.password=synthetic-only\n"
+        "connection.controlled-connection.parameter.security=nla\n",
+        encoding="utf-8",
+    )
+
+    mysql_session.execute(
+        delete(P2_003EReadinessGate).where(P2_003EReadinessGate.purpose == P2_003E_GATE_PURPOSE)
+    )
+    mysql_session.commit()
+    checks = record_readiness_gate(
+        settings=get_settings(),
+        fixture_path=fixture,
+        catalog_path=catalog,
+        session=mysql_session,
+    )
+
+    assert any(not check.passed for check in checks)
+    assert mysql_session.get(P2_003EReadinessGate, P2_003E_GATE_PURPOSE) is None
 
 
 def test_mysql_core_schema_metadata_indexes_and_timestamp_defaults(mysql_engine: Engine) -> None:

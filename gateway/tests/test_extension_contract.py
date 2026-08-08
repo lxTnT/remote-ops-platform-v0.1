@@ -4,6 +4,7 @@ import os
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 from pydantic import AnyHttpUrl, SecretStr
 
@@ -25,6 +26,8 @@ os.environ.setdefault("GATEWAY_EVENT_KEY", "event-secret-test-03")
 os.environ.setdefault("GATEWAY_EXTENSION_KEY", "extension-secret-test-04")
 
 from app.main import create_app  # noqa: E402
+
+CATALOG_DIGEST = "a" * 64
 
 
 class _Control:
@@ -99,6 +102,7 @@ def _issued_service() -> tuple[GatewayService, object, object, str, str]:
         lease_id=lease_id,
         launch_reference=launch_reference,
         expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        catalog_digest=CATALOG_DIGEST,
     )
     return service, store, None, str(lease_id), launch_reference
 
@@ -115,6 +119,7 @@ def test_extension_redeem_returns_only_the_server_side_connection_mapping() -> N
     result = service.extension_redeem(
         raw_ticket=redirect.ticket,
         browser_session=redirect.browser_session,
+        catalog_digest=CATALOG_DIGEST,
     )
 
     assert result.connection_id == "workspace-connection-01"
@@ -126,6 +131,7 @@ def test_extension_redeem_returns_only_the_server_side_connection_mapping() -> N
     replay = service.extension_redeem(
         raw_ticket=redirect.ticket,
         browser_session=redirect.browser_session,
+        catalog_digest=CATALOG_DIGEST,
     )
     assert replay == result
 
@@ -141,10 +147,32 @@ def test_extension_redeem_rejects_wrong_browser_session() -> None:
 
     with_service_error = None
     try:
-        service.extension_redeem(raw_ticket=redirect.ticket, browser_session="wrong-session")
+        service.extension_redeem(
+            raw_ticket=redirect.ticket,
+            browser_session="wrong-session",
+            catalog_digest=CATALOG_DIGEST,
+        )
     except Exception as error:  # noqa: BLE001 - assert the public error code below
         with_service_error = error
     assert getattr(with_service_error, "code", None) == "GUACAMOLE_SESSION_CONFLICT"
+
+
+def test_extension_redeem_rejects_catalog_changed_after_launch() -> None:
+    service, _store, _control, _lease_id, launch_reference = _issued_service()
+    redirect = service.redeem(
+        launch_reference=launch_reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+
+    with pytest.raises(Exception) as caught:
+        service.extension_redeem(
+            raw_ticket=redirect.ticket,
+            browser_session=redirect.browser_session,
+            catalog_digest="b" * 64,
+        )
+    assert getattr(caught.value, "code", None) == "GUACAMOLE_CATALOG_BINDING_MISMATCH"
 
 
 def test_extension_event_is_authenticated_and_idempotent_at_http_seam() -> None:
@@ -199,6 +227,7 @@ def test_extension_redeem_http_response_is_authenticated_and_narrow() -> None:
     payload = {
         "browser_ticket": redirect.ticket,
         "browser_session": redirect.browser_session,
+        "catalog_digest": CATALOG_DIGEST,
     }
     response = client.post(
         "/v1/extension/redeem",

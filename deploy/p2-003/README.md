@@ -64,6 +64,22 @@ bash deploy/p2-003/scripts/ubuntu-deploy.sh validate
 
 The script never pulls images or builds on Ubuntu. `rollback` stops/removes
 containers and networks but retains named volumes.
+`validate` also creates a profile-only MySQL 8.4 instance backed by tmpfs,
+migrates it from empty state, proves that a valid fixture descriptor cannot
+pass without business rows, and removes the disposable containers. It never
+uses or mutates the persistent `app-mysql` data volume.
+
+After atomically generating or replacing the company-only connection catalog,
+and only after confirming there is no active acceptance session, reload the
+catalog through the pinned deployment entrypoint:
+
+```bash
+bash deploy/p2-003/scripts/ubuntu-deploy.sh reload-guacamole-catalog
+```
+
+This action recreates only `guacamole` with `--pull never --no-build --no-deps`,
+waits for the loopback Guacamole endpoint, and never prints catalog values.
+Run it before `p2-003e-precheck` and `p2-003e-record-readiness`.
 
 ## P2-003E controlled test fixture
 
@@ -107,5 +123,5 @@ The production extension source and Gateway extension endpoints require
 P2-003F's executable company controls before a package may be frozen. The JAR
 is checksum-bound; real company CA/catalog and browser closure evidence remain
 controlled inputs. Local tests prove only the contract/build. P2-003E is
-`BLOCKED` (reason: `BLOCKED_BY_P2_003F`), and P2-003 remains `FOLLOW_UP` until it produces
+`BLOCKED` (reason: `BLOCKED_BY_P2_003F`), and P2-003 remains `IN_PROGRESS` until it produces
 脱敏的公司 Ubuntu/Guacamole evidence.

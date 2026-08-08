@@ -29,6 +29,20 @@ P2-003E 现场准备证明“Compose 可启动”和“宿主机可访问”不�
    验收工具，不是面向医院用户的产品界面；禁用时返回 404。页面使用同源外部 JS/CSS，
    CSP 仅允许 `'self'`；不列出或接收任意环境参数，服务端仅使用 gate 的精确
    TEST/DEDICATED 环境和 OPERATOR。
+7. `feishu-egress` 只允许常驻 `sync-worker` 一个成员。人工同步先显式重建该容器以加载
+   当前 `.env`，再在同一容器内执行 `controlled_manual`；同步锁重叠时 fail closed，
+   现场必须用命令输出的精确 run ID 核对 `id`、`trigger`、状态和失败数。
+8. readiness gate 同时绑定医院/环境/实例/操作员的非 Secret 状态摘要，以及 exact
+   Guacamole connection ID、PVE node/VMID、VM IP、操作员账号和公司 catalog 原始字节
+   SHA-256。API 不读取或挂载 catalog；digest 随单次 launch 进入 Gateway，生产扩展对
+   自己实际加载的 catalog 字节计算 SHA-256 并在 redeem 时提交，Gateway 不一致即拒绝。
+   这确保 gate 后修改 catalog 或关键对象不会沿用旧的 readiness 结论。
+9. catalog 的 opaque connection ID 只允许 `[A-Za-z0-9._-]`。生成器原子替换 catalog
+   后，必须通过统一部署动作仅重建 Guacamole、等待健康且禁止 pull/build/dependency
+   重建；只有新扩展进程重新读取该文件后，才允许记录 readiness gate。
+10. `validate` 必须在独立 internal 网络和 tmpfs MySQL 8.4 上从空数据库执行完整
+    Alembic 迁移，并使用生产 CLI 证明空业务数据不能留下有效 readiness gate。该门禁
+    不读取或修改持久业务卷，也不接收飞书、PVE、Gateway 或 catalog Secret。
 
 ## 后果
 

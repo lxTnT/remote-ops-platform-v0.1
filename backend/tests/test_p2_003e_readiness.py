@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+import pytest
 from pydantic import SecretStr
 from sqlalchemy import select
 
@@ -24,6 +25,7 @@ from app.db.models import (
 )
 from app.p2_003e_readiness import (
     P2_003E_GATE_PURPOSE,
+    FixtureError,
     current_readiness_gate,
     evaluate_readiness,
     record_readiness_gate,
@@ -115,6 +117,7 @@ def _ready_graph(session):
             username="operator-test",
             password_hash=hash_password("Operator-Password-123!"),
             password_must_change=False,
+            last_password_changed_at=utcnow(),
         )
     )
     session.commit()
@@ -265,6 +268,25 @@ def test_recorded_gate_binds_exact_operator_and_is_invalidated_by_failed_recheck
     assert gate.remote_environment_id == environment.id
     assert gate.workspace_instance_id == instance.id
     assert gate.operator_user_id == operator.id
+    assert gate.guacamole_connection_id == instance.guacamole_connection_id
+    assert gate.proxmox_node == instance.proxmox_node
+    assert gate.proxmox_vm_id == instance.proxmox_vm_id
+    assert gate.vm_ip == instance.vm_ip
+    assert gate.operator_username == credential.username
+
+    instance.guacamole_connection_id = "conn-mutated"
+    session.commit()
+    with pytest.raises(FixtureError, match="P2_003E_READINESS_REQUIRED"):
+        current_readiness_gate(session, settings=_settings(), user=operator)
+    instance.guacamole_connection_id = "conn-test-01"
+    session.commit()
+
+    credential.password_must_change = True
+    session.commit()
+    with pytest.raises(FixtureError, match="P2_003E_READINESS_REQUIRED"):
+        current_readiness_gate(session, settings=_settings(), user=operator)
+    credential.password_must_change = False
+    session.commit()
 
     instance.proxmox_status = ProxmoxStatus.STOPPED
     session.commit()

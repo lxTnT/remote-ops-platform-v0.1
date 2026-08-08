@@ -1,0 +1,85 @@
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+
+def _load_generator():
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "deploy"
+        / "p2-003"
+        / "scripts"
+        / "p2-003e-generate-catalog.py"
+    )
+    spec = importlib.util.spec_from_file_location("p2_003e_catalog_generator", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_generator_escapes_company_values_without_printing_them(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    generator = _load_generator()
+    output = tmp_path / "catalog.properties"
+    answers = iter(
+        [
+            "conn-test-01",
+            "host=name:rdp\\target",
+            "",
+            " leading=user:ops\\name",
+            "domain=controlled:unit",
+        ]
+    )
+    password = "S3cret:=\\value!"
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+    monkeypatch.setattr(generator.getpass, "getpass", lambda _prompt="": password)
+    monkeypatch.setattr(generator.sys, "argv", ["generator", str(output)])
+
+    assert generator.main() == 0
+    rendered = output.read_text(encoding="iso-8859-1")
+    captured = capsys.readouterr().out
+    assert "RESULT: PASS" in captured
+    assert password not in captured
+    assert "host=name" not in captured
+    assert "parameter.hostname=host\\=name\\:rdp\\\\target" in rendered
+    assert "parameter.username=\\ leading\\=user\\:ops\\\\name" in rendered
+    assert "parameter.password=S3cret\\:\\=\\\\value!" in rendered
+    assert "parameter.domain=domain\\=controlled\\:unit" in rendered
+    assert "parameter.security=nla" in rendered
+
+
+@pytest.mark.parametrize("connection_id", ["conn:unsafe", "conn unsafe", "conn=unsafe"])
+def test_generator_rejects_connection_id_that_is_not_properties_key_safe(
+    monkeypatch, tmp_path, capsys, connection_id
+) -> None:
+    generator = _load_generator()
+    output = tmp_path / "catalog.properties"
+    monkeypatch.setattr("builtins.input", lambda _prompt="": connection_id)
+    monkeypatch.setattr(generator.sys, "argv", ["generator", str(output)])
+
+    with pytest.raises(SystemExit) as raised:
+        generator.main()
+
+    assert raised.value.code == 1
+    assert not output.exists()
+    captured = capsys.readouterr().out
+    assert "RESULT: FAIL" in captured
+    assert connection_id not in captured
+
+
+def test_generator_accepts_full_opaque_identifier_alphabet(monkeypatch, tmp_path) -> None:
+    generator = _load_generator()
+    output = tmp_path / "catalog.properties"
+    answers = iter(["AZaz09._-", "rdp-target", "3389", "operator", ""])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+    monkeypatch.setattr(generator.getpass, "getpass", lambda _prompt="": "SafeSecret1!")
+    monkeypatch.setattr(generator.sys, "argv", ["generator", str(output)])
+
+    assert generator.main() == 0
+    rendered = output.read_text(encoding="iso-8859-1")
+    assert "connection.AZaz09._-.protocol=rdp" in rendered

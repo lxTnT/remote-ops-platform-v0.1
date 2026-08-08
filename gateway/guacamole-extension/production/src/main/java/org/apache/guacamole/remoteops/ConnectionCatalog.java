@@ -1,9 +1,11 @@
 package org.apache.guacamole.remoteops;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.util.Map;
 import java.util.Properties;
 import org.apache.guacamole.protocol.GuacamoleConfiguration;
@@ -16,17 +18,20 @@ import org.apache.guacamole.protocol.GuacamoleConfiguration;
 public final class ConnectionCatalog {
 
     private final Properties properties;
+    private final String digest;
 
-    private ConnectionCatalog(Properties properties) {
+    private ConnectionCatalog(Properties properties, String digest) {
         this.properties = properties;
+        this.digest = digest;
     }
 
     public static ConnectionCatalog from(InputStream input) throws IOException {
         if (input == null)
             throw new IllegalArgumentException("catalog input is required");
+        byte[] bytes = readAll(input);
         Properties properties = new Properties();
-        properties.load(input);
-        return new ConnectionCatalog(properties);
+        properties.load(new ByteArrayInputStream(bytes));
+        return new ConnectionCatalog(properties, sha256(bytes));
     }
 
     public static ConnectionCatalog from(Path path) throws IOException {
@@ -63,6 +68,33 @@ public final class ConnectionCatalog {
         // A protocol with no parameters is never a usable target and could
         // accidentally expose a connection selected by an incomplete record.
         return parameters == 0 ? null : configuration;
+    }
+
+    /** SHA-256 of the exact company-only catalog bytes loaded by this process. */
+    public String getDigest() {
+        return digest;
+    }
+
+    private static byte[] readAll(InputStream input) throws IOException {
+        java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream();
+        byte[] buffer = new byte[4096];
+        int read;
+        while ((read = input.read(buffer)) != -1)
+            output.write(buffer, 0, read);
+        return output.toByteArray();
+    }
+
+    private static String sha256(byte[] bytes) throws IOException {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(bytes);
+            StringBuilder encoded = new StringBuilder(64);
+            for (byte value : digest)
+                encoded.append(String.format("%02x", value & 0xff));
+            return encoded.toString();
+        }
+        catch (java.security.NoSuchAlgorithmException exception) {
+            throw new IOException("SHA-256 is unavailable", exception);
+        }
     }
 
     private static String trim(String value) {

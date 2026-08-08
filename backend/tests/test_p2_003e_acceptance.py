@@ -64,6 +64,7 @@ def _ready_fixture_graph(session, tmp_path):
             username="operator-test",
             password_hash=hash_password("Operator-Password-123!"),
             password_must_change=False,
+            last_password_changed_at=utcnow(),
         )
     )
     session.commit()
@@ -136,25 +137,34 @@ def test_acceptance_launch_is_server_bound_to_fresh_operator_fixture(
             settings=get_settings(), fixture_path=fixture, catalog_path=catalog, session=session
         )
     )
+    gate = current_readiness_gate(session, settings=get_settings(), user=operator)
     provider = FakeGuacamoleProvider()
     client.app.dependency_overrides[get_guacamole_provider] = lambda: provider
 
     # The default local administrator is not the OPERATOR recorded by readiness.
-    assert client.post(
-        "/api/v1/auth/local/login",
-        json={"username": "admin", "password": "Admin-Password-123!"},
-    ).status_code == 200
+    assert (
+        client.post(
+            "/api/v1/auth/local/login",
+            json={"username": "admin", "password": "Admin-Password-123!"},
+        ).status_code
+        == 200
+    )
     assert client.post("/api/v1/p2-003e/acceptance/launch", json={}).status_code == 403
 
-    assert client.post(
-        "/api/v1/auth/local/login",
-        json={"username": "operator-test", "password": "Operator-Password-123!"},
-    ).status_code == 200
+    assert (
+        client.post(
+            "/api/v1/auth/local/login",
+            json={"username": "operator-test", "password": "Operator-Password-123!"},
+        ).status_code
+        == 200
+    )
     response = client.post("/api/v1/p2-003e/acceptance/launch", json={})
     assert response.status_code == 200
-    assert set(response.json()) == {"launch_reference"}
+    assert set(response.json()) == {"lease_id", "launch_reference"}
+    assert response.json()["lease_id"]
     assert len(provider.calls) == 1
     assert provider.calls[0][0] == "conn-test-01"
+    assert provider.calls[0][4] == gate.catalog_digest
     assert environment.environment_type == EnvironmentType.TEST
     assert "environment_id" not in response.request.content.decode("utf-8")
     get_settings.cache_clear()

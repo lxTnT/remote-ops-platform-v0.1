@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
@@ -141,9 +142,12 @@ def _hash(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
-def _fingerprint(*, connection_id: str) -> str:
+def _fingerprint(*, connection_id: str, catalog_digest: str | None = None) -> str:
     payload = json.dumps(
-        {"connection_id": connection_id}, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        {"catalog_digest": catalog_digest, "connection_id": connection_id},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
     )
     return _hash(payload)
 
@@ -397,6 +401,7 @@ def _execute_provider_launch(
             lease_id=lease.id,
             launch_reference=intent.launch_reference,
             expires_at=intent.expires_at,
+            catalog_digest=intent.catalog_digest,
         )
         _validate_launch_result(result, expected_reference=intent.launch_reference)
     except GuacamoleProviderError as exc:
@@ -515,6 +520,7 @@ def launch_lease(
     idempotency_key: str,
     provider: GuacamoleProvider,
     source_ip: str | None = None,
+    catalog_digest: str | None = None,
 ) -> GuacamoleLaunchResult:
     """Persist an idempotent pending launch; connect event creates the session."""
 
@@ -536,7 +542,12 @@ def launch_lease(
             raise AppError("GUACAMOLE_NOT_CONFIGURED", "Guacamole is not configured", 503)
 
         key_hash = _hash(key)
-        fingerprint = _fingerprint(connection_id=instance.guacamole_connection_id)
+        if catalog_digest is not None and not re.fullmatch(r"[0-9a-f]{64}", catalog_digest):
+            raise AppError("GUACAMOLE_CATALOG_BINDING_INVALID", "Catalog binding is invalid", 409)
+        fingerprint = _fingerprint(
+            connection_id=instance.guacamole_connection_id,
+            catalog_digest=catalog_digest,
+        )
         existing = session.scalar(
             select(GuacamoleLaunchIntent)
             .where(
@@ -672,6 +683,7 @@ def launch_lease(
             idempotency_key_hash=key_hash,
             request_fingerprint=fingerprint,
             connection_id=instance.guacamole_connection_id,
+            catalog_digest=catalog_digest,
             # A unique provisional value avoids cross-lease collisions on the
             # unique launch_reference constraint before the generated intent
             # UUID is available after flush.

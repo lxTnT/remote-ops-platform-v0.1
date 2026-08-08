@@ -28,6 +28,14 @@ function Test-SyncWorkerTopology([string]$Text) {
     return $block -match 'networks:\s*\[app-db, feishu-egress\]'
 }
 
+# This validator must parse identically in Windows PowerShell 5.1.  Keep its
+# source ASCII-only; runtime payload values are exercised through a UTF-8 env
+# file instead of embedding non-ASCII literals in this script.
+$selfBytes = [IO.File]::ReadAllBytes($MyInvocation.MyCommand.Path)
+if (@($selfBytes | Where-Object { $_ -gt 127 }).Count -ne 0) {
+    Fail 'validator source must remain ASCII-only for PowerShell 5.1'
+}
+
 if (-not (Test-Path $compose)) { Fail 'compose file is missing' }
 if (-not (Test-Path $EnvFile)) { Fail 'environment template is missing' }
 $envText = Get-Content -Raw -LiteralPath (Resolve-Path $EnvFile)
@@ -166,10 +174,9 @@ foreach ($proxmoxRuntimeVariable in @('APP_PROXMOX_TIMEOUT_SECONDS', 'APP_PROXMO
 $syncWorkerBlock = [regex]::Match($composeText, '(?ms)^  sync-worker:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
 if ([string]::IsNullOrWhiteSpace($syncWorkerBlock)) { Fail 'sync-worker service block is missing' }
 if (-not (Test-SyncWorkerTopology $composeText)) { Fail 'sync-worker must use only app-db and feishu-egress' }
-$syncOnceBlock = [regex]::Match($composeText, '(?ms)^  sync-once:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
-if ([string]::IsNullOrWhiteSpace($syncOnceBlock)) { Fail 'one-shot controlled Feishu sync service is missing' }
-if ($syncOnceBlock -notmatch 'profiles:\s*\["sync"\]' -or $syncOnceBlock -notmatch 'networks:\s*\[app-db, feishu-egress\]') { Fail 'one-shot controlled Feishu sync must use only app-db and feishu-egress' }
-if ($syncOnceBlock -notmatch 'app\.tasks\.feishu_sync') { Fail 'one-shot controlled Feishu sync must run the audited task entrypoint' }
+if ($composeText -match '(?m)^  sync-once:\s*$') { Fail 'a second Feishu-egress service is forbidden' }
+$feishuMembershipDeclarations = [regex]::Matches($composeText, 'networks:\s*\[app-db, feishu-egress\]').Count
+if ($feishuMembershipDeclarations -ne 1) { Fail 'only persistent sync-worker may declare Feishu egress membership' }
 # Negative regression: an accidental removal of the dedicated Feishu egress
 # network must make the same topology assertion fail before a package can be
 # frozen.  This avoids relying on an otherwise-successful Compose render alone.
@@ -179,6 +186,7 @@ foreach ($syncVariable in @('APP_FEISHU_API_BASE_URL', 'APP_FEISHU_BASE_FIELD_MA
     if ($syncWorkerBlock -notmatch [regex]::Escape($syncVariable)) { Fail "sync-worker does not forward $syncVariable" }
 }
 if ($apiBlock -match 'feishu_app_secret|feishu_base_app_token|APP_FEISHU_BASE_|APP_FEISHU_SYNC_|APP_FEISHU_APP_ID') { Fail 'API receives out-of-scope Feishu sync configuration or Secret' }
+if ($apiBlock -match 'guac_connection_catalog|GUACAMOLE_CONNECTION_CATALOG') { Fail 'API must not mount or read the company-only Guacamole catalog' }
 $readinessGateBlock = [regex]::Match($composeText, '(?ms)^  p2-003e-readiness-gate:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
 if ([string]::IsNullOrWhiteSpace($readinessGateBlock)) { Fail 'P2-003E readiness gate service is missing' }
 if ($readinessGateBlock -notmatch 'profiles:\s*\["acceptance"\]' -or $readinessGateBlock -notmatch 'networks:\s*\[app-db\]') { Fail 'P2-003E readiness gate must remain on app-db only' }
@@ -186,6 +194,15 @@ foreach ($forbiddenGateInput in @('proxmox_api_token', 'gateway_tls_ca', 'app_ga
     if ($readinessGateBlock -match [regex]::Escape($forbiddenGateInput)) { Fail "P2-003E readiness gate receives forbidden input: $forbiddenGateInput" }
 }
 if ($readinessGateBlock -notmatch 'guac_connection_catalog') { Fail 'P2-003E readiness gate must read the company-only catalog Secret' }
+$catalogGenerator = Join-Path $deployDir 'scripts\p2-003e-generate-catalog.py'
+if (-not (Test-Path -LiteralPath $catalogGenerator)) { Fail 'company-only catalog generator is missing' }
+$catalogGeneratorText = Get-Content -Raw -LiteralPath $catalogGenerator
+foreach ($catalogContract in @('getpass.getpass', 'encoding="iso-8859-1"', 'os.chmod(temporary, 0o600)', 'properties_escape')) {
+    if ($catalogGeneratorText -notmatch [regex]::Escape($catalogContract)) { Fail "catalog generator contract is missing: $catalogContract" }
+}
+if ($catalogGeneratorText -match 'argparse|--password|--username|--hostname') { Fail 'catalog generator must not accept target or credential command-line arguments' }
+if ($catalogGeneratorText -notmatch [regex]::Escape('^[A-Za-z0-9._-]{1,255}$')) { Fail 'catalog connection ID alphabet must be Java Properties key-safe' }
+if ($catalogGeneratorText -match [regex]::Escape('^[A-Za-z0-9._:-]{1,255}$')) { Fail 'catalog connection ID must not allow the Java Properties colon delimiter' }
 $guacamoleBlock = [regex]::Match($composeText, '(?ms)^  guacamole:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
 if ([string]::IsNullOrWhiteSpace($guacamoleBlock)) { Fail 'guacamole service block is missing' }
 if ($guacamoleBlock -notmatch 'networks:\s*\[guac-backend, operator-ingress, guac-extension-control\]') { Fail 'guacamole network set is not exact' }
@@ -228,6 +245,28 @@ foreach ($secretName in @('gateway_key','control_key','event_key')) {
 $ubuntuDeployScript = Get-Content -Raw -LiteralPath (Join-Path $deployDir 'scripts\ubuntu-deploy.sh')
 if ($ubuntuDeployScript -notmatch '--project-name "\$project_name"') { Fail 'ubuntu deploy script must pin the Compose project name' }
 if ($ubuntuDeployScript -notmatch 'p2-003e-precheck') { Fail 'ubuntu deploy script must expose the P2-003E precheck action' }
+foreach ($syncContract in @('--pull never --no-build --no-deps --force-recreate sync-worker', 'exec -T sync-worker python -m app.tasks.feishu_sync')) {
+    if ($ubuntuDeployScript -notmatch [regex]::Escape($syncContract)) { Fail "controlled manual sync contract is missing: $syncContract" }
+}
+foreach ($catalogReloadContract in @('reload-guacamole-catalog', '--pull never --no-build --no-deps --force-recreate guacamole', 'CHECK: guacamole-catalog-reloaded', 'curl --noproxy')) {
+    if ($ubuntuDeployScript -notmatch [regex]::Escape($catalogReloadContract)) { Fail "controlled Guacamole catalog reload contract is missing: $catalogReloadContract" }
+}
+if ($ubuntuDeployScript -match '(?s)reload_guacamole_catalog\(\).*?docker\s+pull') { Fail 'catalog reload must not pull images' }
+foreach ($emptyDatabaseContract in @('p2-003e-empty-db-test', '--profile validation up -d --pull never --no-build', '--profile validation run --rm --no-deps --pull never', 'CHECK: p2-003e-empty-mysql84-fail-closed')) {
+    if ($ubuntuDeployScript -notmatch [regex]::Escape($emptyDatabaseContract)) { Fail "disposable MySQL empty-data gate is missing: $emptyDatabaseContract" }
+}
+$emptyMysqlBlock = [regex]::Match($composeText, '(?ms)^  p2-003e-empty-mysql:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
+$emptyValidatorBlock = [regex]::Match($composeText, '(?ms)^  p2-003e-empty-validator:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
+if ([string]::IsNullOrWhiteSpace($emptyMysqlBlock) -or [string]::IsNullOrWhiteSpace($emptyValidatorBlock)) { Fail 'disposable P2-003E MySQL validation services are missing' }
+foreach ($emptyDbContract in @('profiles: ["validation"]', 'image: mysql:8.4', 'tmpfs: [/var/lib/mysql]', 'networks: [p2-003e-validation-db]')) {
+    if ($emptyMysqlBlock -notmatch [regex]::Escape($emptyDbContract)) { Fail "disposable MySQL isolation contract is missing: $emptyDbContract" }
+}
+foreach ($emptyValidatorContract in @('profiles: ["validation"]', 'alembic upgrade head', 'python -m app.cli p2-003e-empty-mysql84-probe', 'networks: [p2-003e-validation-db]')) {
+    if ($emptyValidatorBlock -notmatch [regex]::Escape($emptyValidatorContract)) { Fail "empty-data validator contract is missing: $emptyValidatorContract" }
+}
+foreach ($forbiddenValidationInput in @('app-mysql-data', 'feishu_app_secret', 'feishu_base_app_token', 'proxmox_api_token', 'gateway_key', 'extension_key')) {
+    if ($emptyMysqlBlock -match [regex]::Escape($forbiddenValidationInput) -or $emptyValidatorBlock -match [regex]::Escape($forbiddenValidationInput)) { Fail "empty-data validation receives forbidden input: $forbiddenValidationInput" }
+}
 if ($composeText -notmatch '(?ms)^  p2-003e-readiness:.*?profiles:\s*\["?acceptance"?\]') { Fail 'profile-only application readiness service is missing' }
 if ($composeText -notmatch '(?ms)^  admin-cli:.*?profiles:\s*\["?admin"?\]') { Fail 'profile-only admin bootstrap service is missing' }
 
@@ -259,26 +298,54 @@ if ([regex]::Matches($composeText, [regex]::Escape('APP_FEISHU_BASE_FIELD_MAPPIN
 }
 
 $acceptanceApi = Join-Path $scriptRoot '..\backend\app\api\p2_003e_acceptance.py'
+$acceptanceHtml = Join-Path $scriptRoot '..\backend\app\static\p2-003e-acceptance.html'
 $acceptanceJs = Join-Path $scriptRoot '..\backend\app\static\p2-003e-acceptance.js'
 $acceptanceCss = Join-Path $scriptRoot '..\backend\app\static\p2-003e-acceptance.css'
-foreach ($asset in @($acceptanceApi, $acceptanceJs, $acceptanceCss)) {
+foreach ($asset in @($acceptanceApi, $acceptanceHtml, $acceptanceJs, $acceptanceCss)) {
     if (-not (Test-Path -LiteralPath $asset)) { Fail "P2-003E same-origin acceptance asset is missing: $asset" }
 }
 $acceptanceApiText = Get-Content -Raw -LiteralPath $acceptanceApi
+$acceptanceHtmlText = Get-Content -Raw -LiteralPath $acceptanceHtml
 $backendDockerfile = Get-Content -Raw -LiteralPath (Join-Path $scriptRoot '..\backend\Dockerfile')
 if ($backendDockerfile -notmatch 'COPY backend/app ./app') { Fail 'backend image does not copy the acceptance static assets' }
 if ($acceptanceApiText -match 'ruff:\s*noqa') { Fail 'P2-003E acceptance API must not suppress file-wide linting' }
 foreach ($inlineTag in @('<style>', '<script>')) {
-    if ($acceptanceApiText -match [regex]::Escape($inlineTag)) { Fail 'P2-003E acceptance HTML must not embed inline executable assets' }
+    if ($acceptanceApiText -match [regex]::Escape($inlineTag) -or $acceptanceHtmlText -match [regex]::Escape($inlineTag)) { Fail 'P2-003E acceptance HTML must not embed inline executable assets' }
 }
-foreach ($cspContract in @("script-src 'self'", "style-src 'self'", '/p2-003e/static/p2-003e-acceptance.js', '/p2-003e/static/p2-003e-acceptance.css')) {
-    if ($acceptanceApiText -notmatch [regex]::Escape($cspContract)) { Fail "P2-003E acceptance CSP/static contract is missing: $cspContract" }
+foreach ($cspContract in @("script-src 'self'", "style-src 'self'")) {
+    if ($acceptanceApiText -notmatch [regex]::Escape($cspContract)) { Fail "P2-003E acceptance CSP contract is missing: $cspContract" }
 }
+foreach ($staticContract in @('/p2-003e/static/p2-003e-acceptance.js', '/p2-003e/static/p2-003e-acceptance.css')) {
+    if ($acceptanceHtmlText -notmatch [regex]::Escape($staticContract)) { Fail "P2-003E acceptance static contract is missing: $staticContract" }
+}
+if ($acceptanceApiText -match '(?m)^_PAGE\s*=') { Fail 'acceptance HTML must not remain embedded in Python' }
 if ($acceptanceApiText -notmatch 'current_readiness_gate' -or $acceptanceApiText -notmatch 'environment_id=gate\.remote_environment_id') { Fail 'P2-003E acceptance launch is not server-bound to the readiness gate' }
+foreach ($bindingContract in @('catalog_digest=gate.catalog_digest', 'lease_id=lease.id')) {
+    if ($acceptanceApiText -notmatch [regex]::Escape($bindingContract)) { Fail "P2-003E acceptance binding is missing: $bindingContract" }
+}
 $acceptanceJsText = Get-Content -Raw -LiteralPath $acceptanceJs
 foreach ($forbiddenClientControl in @('environment_id', 'workspace_instance_id', 'operator_user_id', '/api/v1/remote-environments')) {
     if ($acceptanceJsText -match [regex]::Escape($forbiddenClientControl)) { Fail "P2-003E browser aid must not select an environment or operator: $forbiddenClientControl" }
 }
+if ($acceptanceJsText -notmatch 'remote_ops_p2_003e_lease_id') { Fail 'acceptance page must retain the exact lease ID for controlled closure' }
+
+$readinessText = Get-Content -Raw -LiteralPath (Join-Path $scriptRoot '..\backend\app\p2_003e_readiness.py')
+foreach ($bindingContract in @('guacamole_connection_id == gate.guacamole_connection_id', 'proxmox_node == gate.proxmox_node', 'proxmox_vm_id == gate.proxmox_vm_id', 'vm_ip == gate.vm_ip', 'current_digest != gate.fixture_digest')) {
+    if ($readinessText -notmatch [regex]::Escape($bindingContract)) { Fail "readiness exact binding is missing: $bindingContract" }
+}
+$gatewayServiceText = Get-Content -Raw -LiteralPath (Join-Path $scriptRoot '..\gateway\app\service.py')
+$extensionClientText = Get-Content -Raw -LiteralPath (Join-Path $scriptRoot '..\gateway\guacamole-extension\production\src\main\java\org\apache\guacamole\remoteops\HttpGatewayClient.java')
+$extensionCatalogText = Get-Content -Raw -LiteralPath (Join-Path $scriptRoot '..\gateway\guacamole-extension\production\src\main\java\org\apache\guacamole\remoteops\ConnectionCatalog.java')
+if ($gatewayServiceText -notmatch 'GUACAMOLE_CATALOG_BINDING_MISMATCH') { Fail 'Gateway catalog digest mismatch must fail closed' }
+if ($extensionClientText -notmatch '"catalog_digest"' -or $extensionCatalogText -notmatch 'MessageDigest.getInstance\("SHA-256"\)') { Fail 'production extension must prove the exact loaded catalog digest' }
+
+$companyRunbookName = 'P2-003F-' + [char]0x516C + [char]0x53F8 + 'Ubuntu' + [char]0x53D7 + [char]0x63A7 + [char]0x95ED + [char]0x73AF + [char]0x624B + [char]0x518C + '.md'
+$companyRunbook = Join-Path (Join-Path $scriptRoot '..\docs\development') $companyRunbookName
+if (-not (Test-Path -LiteralPath $companyRunbook)) { Fail 'P2-003F company runbook is missing' }
+$companyRunbookText = Get-Content -Raw -LiteralPath $companyRunbook
+$catalogSequence = '(?s)p2-003e-generate-catalog\.py.*?ubuntu-deploy\.sh reload-guacamole-catalog.*?ubuntu-deploy\.sh p2-003e-precheck.*?ubuntu-deploy\.sh p2-003e-record-readiness'
+if ($companyRunbookText -notmatch $catalogSequence) { Fail 'company runbook must reload Guacamole after catalog generation and before readiness recording' }
+if ($companyRunbookText -notmatch [regex]::Escape('A-Z') -or $companyRunbookText -notmatch [regex]::Escape('Java Properties key')) { Fail 'company runbook is missing the opaque catalog key alphabet boundary' }
 
 foreach ($template in Get-ChildItem -LiteralPath $runtimeResults -Filter '*.example' -File) {
     $templateText = Get-Content -Raw -LiteralPath $template.FullName
@@ -304,10 +371,10 @@ if (Get-Command docker -ErrorAction SilentlyContinue) {
     $customEnv = Join-Path ([System.IO.Path]::GetTempPath()) ("remote-ops-p2-003-" + [guid]::NewGuid().ToString('N') + '.env')
     try {
         Copy-Item -LiteralPath $EnvFile -Destination $customEnv
-        Add-Content -LiteralPath $customEnv -Encoding utf8 -Value 'APP_FEISHU_BASE_FIELD_MAPPING={"record_id":"记录标识","external_hospital_id":"医院唯一标识","name":"医院名称","region":"区域","source_status":"状态","source_updated_at":"更新时间"}'
+        Add-Content -LiteralPath $customEnv -Encoding utf8 -Value 'APP_FEISHU_BASE_FIELD_MAPPING={"record_id":"custom_record_key","external_hospital_id":"custom_external_key","name":"custom_name_key","region":"custom_region_key","source_status":"custom_status_key","source_updated_at":"custom_updated_key"}'
         $customRenderedComposeText = (& docker compose --project-directory $deployDir --env-file $customEnv -f $compose config 2>&1 | Out-String)
         if ($LASTEXITCODE -ne 0) { Fail 'docker compose config failed with custom Feishu field mapping' }
-        foreach ($fieldName in @('记录标识', '医院唯一标识', '医院名称', '区域', '状态', '更新时间')) {
+        foreach ($fieldName in @('custom_record_key', 'custom_external_key', 'custom_name_key', 'custom_region_key', 'custom_status_key', 'custom_updated_key')) {
             if ($customRenderedComposeText -notmatch [regex]::Escape($fieldName)) { Fail "rendered Compose lost custom Feishu field mapping value: $fieldName" }
         }
     } finally {

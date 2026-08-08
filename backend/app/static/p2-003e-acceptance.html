@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Cache-Control" content="no-store">
+  <title>P2-003E 受控验收</title>
+  <link rel="stylesheet" href="/p2-003e/static/p2-003e-acceptance.css">
+  <script src="/p2-003e/static/p2-003e-acceptance.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>P2-003E 受控浏览器验收</h1>
+    <p>仅用于已审批的脱敏测试环境。本页不会显示医院地址、Bearer 或一次性票据；
+      本地密码仅以同源 HTTPS POST 提交，不会写入 URL。</p>
+    <section id="login">
+      <h2>本地账号登录</h2>
+      <form id="login-form">
+        <label>用户名 <input id="username" autocomplete="username" required></label>
+        <label>密码 <input id="password" type="password"
+          autocomplete="current-password" required></label>
+        <button type="submit">安全登录</button>
+      </form>
+    </section>
+    <section id="change" class="hidden">
+      <h2>首次改密</h2>
+      <form id="change-form">
+        <label>当前密码 <input id="current-password" type="password"
+          autocomplete="current-password" required></label>
+        <label>新密码 <input id="new-password" type="password"
+          autocomplete="new-password" required></label>
+        <button type="submit">修改并继续</button>
+      </form>
+    </section>
+    <section id="workspace" class="hidden">
+      <p>当前登录账号已绑定到唯一、短时效的 P2-003E 受控测试 Fixture。</p>
+      <button id="start" type="button">创建受控会话并进入 Guacamole</button>
+    </section>
+    <p id="message" role="status"></p>
+  </main>
+</body>
+</html>

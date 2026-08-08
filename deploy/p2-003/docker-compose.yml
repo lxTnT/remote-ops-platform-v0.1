@@ -112,35 +112,6 @@ services:
     networks: [app-db, feishu-egress]
     command: ["python", "-m", "app.tasks.feishu_sync_scheduler"]
 
-  # Explicit one-shot sync for the company-side fixture workflow.  Unlike a
-  # restart, `docker compose run` creates a new persisted controlled_manual
-  # run and prints its exact run ID for API verification.
-  sync-once:
-    profiles: ["sync"]
-    image: ${API_IMAGE:?set API_IMAGE}
-    restart: "no"
-    environment:
-      APP_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
-      APP_DATABASE_HOST: app-mysql
-      APP_DATABASE_PORT: "3306"
-      APP_DATABASE_NAME: ${APP_MYSQL_DATABASE:?set APP_MYSQL_DATABASE}
-      APP_DATABASE_USER: ${APP_MYSQL_USER:?set APP_MYSQL_USER}
-      APP_FEISHU_APP_ID: ${APP_FEISHU_APP_ID:-}
-      APP_FEISHU_API_BASE_URL: ${APP_FEISHU_API_BASE_URL:-https://open.feishu.cn}
-      APP_FEISHU_BASE_TABLE_ID: ${APP_FEISHU_BASE_TABLE_ID:-}
-      APP_FEISHU_BASE_VIEW_ID: ${APP_FEISHU_BASE_VIEW_ID:-}
-      APP_FEISHU_BASE_FIELD_MAPPING: ${APP_FEISHU_BASE_FIELD_MAPPING:?set APP_FEISHU_BASE_FIELD_MAPPING}
-      APP_FEISHU_SYNC_PAGE_SIZE: ${APP_FEISHU_SYNC_PAGE_SIZE:-100}
-      APP_FEISHU_SYNC_TIMEOUT_SECONDS: ${APP_FEISHU_SYNC_TIMEOUT_SECONDS:-8}
-      APP_FEISHU_SYNC_MAX_RETRIES: ${APP_FEISHU_SYNC_MAX_RETRIES:-2}
-      APP_FEISHU_APP_SECRET_FILE: /run/secrets/feishu_app_secret
-      APP_FEISHU_BASE_APP_TOKEN_FILE: /run/secrets/feishu_base_app_token
-    secrets: [app_db_password, feishu_app_secret, feishu_base_app_token]
-    depends_on:
-      app-migrate: {condition: service_completed_successfully}
-    networks: [app-db, feishu-egress]
-    command: ["python", "-m", "app.tasks.feishu_sync"]
-
   # Profile-only interactive bootstrap.  It gets only the business-database
   # password and cannot reach Feishu, PVE, Gateway or Guacamole.  The command
   # is intentionally interactive so that the one-time password is never put
@@ -206,6 +177,44 @@ services:
       app-mysql: {condition: service_healthy}
     networks: [app-db]
     command: ["python", "-m", "app.cli", "p2-003e-record-readiness", "--fixture-file", "/runtime/p2-003e-fixture.env", "--catalog-file", "/run/secrets/guac_connection_catalog"]
+
+  # Disposable MySQL 8.4 proof for the empty-business-data P2-003E failure
+  # path.  Its data lives only in tmpfs, receives no host port, and is not
+  # attached to any production application network.
+  p2-003e-empty-mysql:
+    profiles: ["validation"]
+    image: mysql:8.4
+    restart: "no"
+    environment:
+      MYSQL_DATABASE: remote_ops_p2_003e_empty_validation
+      MYSQL_USER: ${APP_MYSQL_USER:?set APP_MYSQL_USER}
+      MYSQL_PASSWORD_FILE: /run/secrets/app_db_password
+      MYSQL_ROOT_PASSWORD_FILE: /run/secrets/app_db_root_password
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_0900_ai_ci", "--default-storage-engine=InnoDB", "--default-time-zone=+00:00"]
+    secrets: [app_db_password, app_db_root_password]
+    tmpfs: [/var/lib/mysql]
+    networks: [p2-003e-validation-db]
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$(cat /run/secrets/app_db_root_password)\" --silent"]
+      interval: 2s
+      timeout: 5s
+      retries: 45
+      start_period: 10s
+
+  p2-003e-empty-validator:
+    profiles: ["validation"]
+    image: ${API_IMAGE:?set API_IMAGE}
+    restart: "no"
+    environment:
+      APP_ENVIRONMENT: controlled-validation
+      APP_DATABASE_HOST: p2-003e-empty-mysql
+      APP_DATABASE_PORT: "3306"
+      APP_DATABASE_NAME: remote_ops_p2_003e_empty_validation
+      APP_DATABASE_USER: ${APP_MYSQL_USER:?set APP_MYSQL_USER}
+      APP_FEISHU_BASE_FIELD_MAPPING: ${APP_FEISHU_BASE_FIELD_MAPPING:?set APP_FEISHU_BASE_FIELD_MAPPING}
+    secrets: [app_db_password]
+    networks: [p2-003e-validation-db]
+    command: ["sh", "-ec", "alembic upgrade head && python -m app.cli p2-003e-empty-mysql84-probe"]
 
   revoke-worker:
     image: ${API_IMAGE:?set API_IMAGE}
@@ -442,6 +451,7 @@ networks:
     driver_opts:
       com.docker.network.bridge.enable_ip_masquerade: "true"
       com.docker.network.bridge.enable_icc: "false"
+  p2-003e-validation-db: {internal: true}
 
 secrets:
   app_db_password: {file: "${APP_DB_PASSWORD_FILE:?set APP_DB_PASSWORD_FILE}"}

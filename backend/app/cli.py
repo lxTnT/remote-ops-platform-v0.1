@@ -20,7 +20,7 @@ from app.db.models import (
     UserStatus,
 )
 from app.db.session import SessionLocal
-from app.p2_003e_readiness import run_readiness, run_readiness_gate
+from app.p2_003e_readiness import run_empty_mysql84_probe, run_readiness, run_readiness_gate
 
 
 def bootstrap_admin(username: str) -> int:
@@ -84,6 +84,7 @@ def main() -> int:
     readiness_gate = subparsers.add_parser("p2-003e-record-readiness")
     readiness_gate.add_argument("--fixture-file", required=True)
     readiness_gate.add_argument("--catalog-file", required=True)
+    subparsers.add_parser("p2-003e-empty-mysql84-probe")
     args = parser.parse_args()
     if args.command == "bootstrap-admin":
         return bootstrap_admin(args.username)
@@ -103,6 +104,9 @@ def main() -> int:
                 catalog_path=Path(args.catalog_file),
                 session=session,
             )
+    if args.command == "p2-003e-empty-mysql84-probe":
+        with SessionLocal() as session:
+            return run_empty_mysql84_probe(settings=get_settings(), session=session)
     return 1
 
 

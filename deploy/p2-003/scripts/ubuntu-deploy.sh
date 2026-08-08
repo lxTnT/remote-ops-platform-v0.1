@@ -20,6 +20,52 @@ COMPOSE=(docker compose --project-name "$project_name" --project-directory "$ROO
 fail() { echo "RESULT: FAIL"; echo "REASON: $*"; exit 1; }
 run_preflight() { bash "$ROOT_DIR/scripts/ubuntu-preflight.sh"; }
 
+reload_guacamole_catalog() {
+  local guacamole_port
+  guacamole_port="$(env_value GUACAMOLE_BIND_PORT)"
+  guacamole_port="${guacamole_port:-8180}"
+
+  # Recreate only Guacamole so its extension reloads the atomically replaced
+  # catalog.  Never pull, build, recreate dependencies, or print catalog data.
+  "${COMPOSE[@]}" up -d --pull never --no-build --no-deps --force-recreate guacamole
+
+  local attempt
+  for attempt in $(seq 1 60); do
+    if "${COMPOSE[@]}" ps --status running --services guacamole | grep -Fxq guacamole && \
+      http_proxy= https_proxy= all_proxy= HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= \
+      curl --noproxy '*' --silent --show-error --fail --max-time 3 \
+        "http://127.0.0.1:${guacamole_port}/guacamole/" >/dev/null 2>&1; then
+      echo "RESULT: PASS"
+      echo "ACTION: reload-guacamole-catalog"
+      echo "CHECK: guacamole-catalog-reloaded"
+      return 0
+    fi
+    sleep 1
+  done
+  fail "Guacamole did not become healthy after catalog reload"
+}
+
+cleanup_empty_database_probe() {
+  "${COMPOSE[@]}" --profile validation rm -sf \
+    p2-003e-empty-validator p2-003e-empty-mysql >/dev/null 2>&1 || true
+}
+
+run_empty_database_probe() {
+  cleanup_empty_database_probe
+  if ! "${COMPOSE[@]}" --profile validation up -d --pull never --no-build \
+    --no-deps --wait --wait-timeout 120 p2-003e-empty-mysql; then
+    cleanup_empty_database_probe
+    fail "disposable P2-003E MySQL 8.4 did not become healthy"
+  fi
+  local result=0
+  "${COMPOSE[@]}" --profile validation run --rm --no-deps --pull never \
+    p2-003e-empty-validator || result=$?
+  cleanup_empty_database_probe
+  (( result == 0 )) || fail "disposable migrated MySQL 8.4 empty-data probe failed"
+  echo "RESULT: PASS"
+  echo "CHECK: p2-003e-empty-mysql84-fail-closed"
+}
+
 load_images() {
   local image_dir="${OFFLINE_IMAGE_DIR:-$ROOT_DIR/offline-images}"
   [[ -d "$image_dir" ]] || fail "offline image directory is missing"
@@ -54,6 +100,11 @@ case "${1:-}" in
   validate)
     run_preflight
     bash "$ROOT_DIR/scripts/ubuntu-validate.sh"
+    run_empty_database_probe
+    ;;
+  p2-003e-empty-db-test)
+    run_preflight
+    run_empty_database_probe
     ;;
   p2-003e-precheck)
     run_preflight
@@ -63,19 +114,27 @@ case "${1:-}" in
     run_preflight
     bash "$ROOT_DIR/scripts/p2-003e-record-readiness.sh"
     ;;
+  reload-guacamole-catalog)
+    run_preflight
+    reload_guacamole_catalog
+    ;;
   bootstrap-admin)
     run_preflight
     "${COMPOSE[@]}" --profile admin run --rm admin-cli
     ;;
   sync-now)
     run_preflight
-    "${COMPOSE[@]}" --profile sync run --rm --no-deps sync-once
+    # Recreate the sole Feishu-egress member so all current .env values are in
+    # force before the controlled run.  The command executes inside that same
+    # persistent container; no second network member is created.
+    "${COMPOSE[@]}" up -d --pull never --no-build --no-deps --force-recreate sync-worker
+    "${COMPOSE[@]}" exec -T sync-worker python -m app.tasks.feishu_sync
     ;;
   rollback)
     bash "$ROOT_DIR/scripts/rollback.sh"
     ;;
   *)
-    echo "Usage: $0 {preflight|config|load-images|deploy|status|logs [N]|validate|p2-003e-precheck|p2-003e-record-readiness|bootstrap-admin|sync-now|rollback}"
+    echo "Usage: $0 {preflight|config|load-images|deploy|status|logs [N]|validate|p2-003e-empty-db-test|reload-guacamole-catalog|p2-003e-precheck|p2-003e-record-readiness|bootstrap-admin|sync-now|rollback}"
     exit 2
     ;;
 esac

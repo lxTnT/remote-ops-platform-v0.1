@@ -64,7 +64,7 @@ public final class ProductionAuthenticationProvider extends SimpleAuthentication
             return null;
         try {
             RedeemResult result = gateway.redeem(
-                    cookies.getTicket(), cookies.getBrowserSession());
+                    cookies.getTicket(), cookies.getBrowserSession(), catalog.getDigest());
             GuacamoleConfiguration configuration = catalog.configurationFor(
                     result.getConnectionId());
             if (configuration == null)

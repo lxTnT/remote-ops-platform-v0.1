@@ -15,11 +15,15 @@ def main() -> int:
     settings = get_settings()
     interval = getattr(settings, "feishu_sync_interval_seconds", 3600)
     while True:
+        # The first interval is deliberately quiet.  It gives the controlled
+        # deployment command a deterministic window to recreate this exact
+        # container after .env changes and execute one controlled_manual run
+        # inside it.  Database locking still rejects any real overlap.
+        time.sleep(interval)
         try:
             run_scheduled_feishu_sync()
         except Exception:  # noqa: BLE001 - scheduler must survive one failed run.
             logger.exception("scheduled Feishu sync failed; retaining last successful cache")
-        time.sleep(interval)
 
 
 if __name__ == "__main__":

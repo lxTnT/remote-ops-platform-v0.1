@@ -93,6 +93,17 @@ bash deploy/p2-003/scripts/ubuntu-deploy.sh validate
 每一步必须显示 `RESULT: PASS`。任一步失败时停止，回传仅脱敏的错误类别、包版本和
 时间；不得改 Compose、开放 `0.0.0.0` 端口或跳过验证器。
 
+`validate` 还会在独立 internal 网络上创建一个 tmpfs MySQL 8.4，从空状态执行
+Alembic 到 head，验证空业务数据无法产生 readiness gate，然后删除临时容器。必须看到：
+
+```text
+MYSQL84_DISPOSABLE_DATABASE: PASS
+MIGRATED_EMPTY_BUSINESS_DATA: PASS
+EMPTY_FIXTURE_FAIL_CLOSED: PASS
+```
+
+该门禁不读取或修改持久的 `app-mysql` 卷，也不使用飞书、PVE、Gateway 或 catalog Secret。
+
 ## 2. 公司工作机浏览器 HTTPS 入口
 
 将 `deploy/p2-003/nginx/remote-ops-p2-003.conf.template` 复制到公司 Ubuntu 的
@@ -170,6 +181,15 @@ api_get() {
     --resolve "api:${API_PORT}:127.0.0.1" -b "$ADMIN_COOKIE" \
     "https://api:${API_PORT}${path}" > "$output"
 }
+api_patch() {
+  local path="$1" payload="$2" output="$3"
+  curl --fail --silent --show-error --cacert "$API_CA" \
+    --resolve "api:${API_PORT}:127.0.0.1" \
+    -X PATCH -H "Origin: ${BROWSER_ORIGIN}" -H 'Content-Type: application/json' \
+    -b "$ADMIN_COOKIE" -c "$ADMIN_COOKIE" \
+    --data-binary "@${payload}" \
+    "https://api:${API_PORT}${path}" > "$output"
+}
 ```
 
 登录、完成管理员首次改密，并只检查成功标记：
@@ -203,29 +223,54 @@ PY
 确认本 Compose 项目的 `sync-worker` 只使用 `app-db` 和 `feishu-egress` 网络后，触发
 一次受控同步：
 
-```bash
-bash deploy/p2-003/scripts/ubuntu-deploy.sh sync-now
-```
-
-该命令以一次性 `sync-once` 容器执行同步，不重启常驻 worker；它会输出本次唯一
-`SYNC_RUN_ID`。只在公司主机的当前 shell 保存该值：
+`sync-now` 会先用当前 `.env` 显式重建唯一常驻 `sync-worker`，随后在**该容器内**执行
+`controlled_manual` 同步。Compose 中不存在第二个 `sync-once` 服务，也不允许出现第二个
+`feishu-egress` 成员。捕获并严格提取本次唯一 run ID：
 
 ```bash
-SYNC_RUN_ID='<仅填写刚才公司命令输出的 UUID>'
-test -n "$SYNC_RUN_ID" || { echo 'RESULT: FAIL'; exit 1; }
+SYNC_OUTPUT="$(bash deploy/p2-003/scripts/ubuntu-deploy.sh sync-now)" || {
+  printf '%s\n' "$SYNC_OUTPUT"
+  echo 'RESULT: FAIL'
+  exit 1
+}
+printf '%s\n' "$SYNC_OUTPUT"
+test "$(printf '%s\n' "$SYNC_OUTPUT" | grep -c '^SYNC_RUN_ID: ')" -eq 1 || {
+  echo 'RESULT: FAIL'
+  echo 'REASON: exact controlled manual sync run ID is missing or ambiguous'
+  exit 1
+}
+export SYNC_RUN_ID="$(printf '%s\n' "$SYNC_OUTPUT" | sed -n 's/^SYNC_RUN_ID: //p')"
+python3 - "$SYNC_RUN_ID" <<'PY'
+import sys, uuid
+try:
+    uuid.UUID(sys.argv[1])
+except (ValueError, IndexError):
+    raise SystemExit('RESULT: FAIL\nREASON: invalid SYNC_RUN_ID')
+print('RESULT: PASS')
+print('CHECK: exact-controlled-manual-sync-run-id')
+PY
 ```
+
+若输出 `SYNC_ALREADY_RUNNING`，说明计划任务或另一人工任务正在持有同步锁；命令必须失败且
+不得产生可接受的 `SYNC_RUN_ID`。等待该运行结束后重新执行，禁止绕过锁或把最近一次运行
+冒充本次运行。
 
 读取这个 ID 的管理员 API 摘要；不要以“最近一次”替代本次 run，也不读取或回传医院列表：
 
 ```bash
 api_get "/api/v1/sync/runs/${SYNC_RUN_ID}" deploy/p2-003/runtime/acceptance/current-sync-run.json
-python3 - <<'PY'
-import json
+python3 - "$SYNC_RUN_ID" <<'PY'
+import json, sys
 run = json.load(open('deploy/p2-003/runtime/acceptance/current-sync-run.json', encoding='utf-8'))
-if run.get('id') is None or run.get('status') != 'SUCCEEDED' or run.get('records_failed') != 0:
+if (
+    run.get('id') != sys.argv[1]
+    or run.get('trigger') != 'controlled_manual'
+    or run.get('status') != 'SUCCEEDED'
+    or run.get('records_failed') != 0
+):
     raise SystemExit('RESULT: FAIL\nCHECK: feishu-sync-current-app-mysql')
 print('RESULT: PASS')
-print('CHECK: feishu-sync-current-app-mysql')
+print('CHECK: exact-controlled-manual-run-in-current-app-mysql')
 PY
 ```
 
@@ -330,6 +375,8 @@ editor deploy/p2-003/runtime/acceptance/create-operator.json
 api_post /api/v1/users \
   deploy/p2-003/runtime/acceptance/create-operator.json \
   deploy/p2-003/runtime/acceptance/create-operator-response.json
+OPERATOR_ID="$(python3 -c "import json; print(json.load(open('deploy/p2-003/runtime/acceptance/create-operator-response.json', encoding='utf-8'))['id'])")"
+printf '%s' "$OPERATOR_ID" > deploy/p2-003/runtime/acceptance/operator-id
 ```
 
 文件需要 `username`、公司侧显示名、一次性密码和 `role:"OPERATOR"`，密码必须满足
@@ -339,8 +386,30 @@ api_post /api/v1/users \
 
 ## 6. catalog、Fixture 与应用只读预检
 
-在公司受控 `GUACAMOLE_CONNECTION_CATALOG_HOST_PATH` 文件中，为上节 instance 的同一
-opaque connection ID 填写**恰好一组** RDP 映射。预检要求如下，不会输出任一值：
+使用包内交互式生成器创建公司受控 `GUACAMOLE_CONNECTION_CATALOG_HOST_PATH` 文件。
+生成器不接受命令行凭据，密码用隐藏输入，按 `java.util.Properties` 规则处理反斜杠、
+冒号、等号、前导空格和非 ASCII 字符，且成功输出不包含任何输入值：
+
+```bash
+CATALOG_PATH="$(awk -F= '$1=="GUACAMOLE_CONNECTION_CATALOG_HOST_PATH"{print $2;exit}' deploy/p2-003/.env)"
+case "$CATALOG_PATH" in /*) ;; *) CATALOG_PATH="$P2_ROOT/deploy/p2-003/${CATALOG_PATH#./}";; esac
+python3 deploy/p2-003/scripts/p2-003e-generate-catalog.py "$CATALOG_PATH"
+test "$(stat -c '%a' "$CATALOG_PATH")" = 600 || {
+  echo 'RESULT: FAIL'
+  echo 'REASON: catalog mode must be 600'
+  exit 1
+}
+test "$(grep -c '^connection\..*\.protocol=rdp$' "$CATALOG_PATH")" -eq 1 || {
+  echo 'RESULT: FAIL'
+  echo 'REASON: catalog must contain exactly one controlled connection'
+  exit 1
+}
+echo 'RESULT: PASS'
+echo 'CHECK: company-only-read-only-catalog-created'
+```
+
+交互输入的 opaque connection ID 必须与上节 instance 完全一致。生成后的文件包含**恰好
+一组** RDP 映射；其逻辑参数如下，预检只验证参数名和约束，不输出任一值：
 
 ```text
 connection.<opaque-id>.protocol=rdp
@@ -352,19 +421,23 @@ connection.<opaque-id>.parameter.security=nla
 # 可选：connection.<opaque-id>.parameter.domain=<company-only-domain>
 ```
 
-不要重复任一 key；不要遗漏 `protocol`、`hostname`、`port`、`username`、`password` 或
+opaque connection ID 只允许 `A-Z`、`a-z`、`0-9`、`.`、`_`、`-`；禁止冒号、等号、空格和路径字符，否则会破坏 Java Properties key 边界。
+不要手工拼接或通过 shell 参数传递认证值。不要重复任一 key；不要遗漏 `protocol`、`hostname`、`port`、`username`、`password` 或
 `security=nla`；port 必须为 1–65535。NLA 不得降级。该 catalog 是**公司主机只读
 Secret 边界**：仅 Guacamole 与 readiness 受控命令可读取，API、Gateway、浏览器、Git、
 镜像、日志和回传材料均不得获得或回显其值。公司 IT/平台管理员必须为单一脱敏 Windows
 测试 VM 创建最小权限、可轮换、可停用的专用测试账号；验收完成后先停用/旋转账号，再删除
 catalog 与临时 Fixture。不得使用共享广权限服务账号。
 
-变更 catalog 后，确认没有活动会话，再经 Compose 重建 Guacamole：
+变更 catalog 后，确认没有活动会话，必须用统一入口仅重建 Guacamole，使生产扩展重新读取原子替换后的 catalog：
 
 ```bash
-docker compose --project-directory deploy/p2-003 --env-file deploy/p2-003/.env \
-  -f deploy/p2-003/docker-compose.yml up -d --no-build --force-recreate guacamole
+bash deploy/p2-003/scripts/ubuntu-deploy.sh reload-guacamole-catalog
 ```
+
+该动作固定 Compose project/.env，使用 `--pull never --no-build --no-deps`，不拉取镜像、
+不构建、不重建依赖，且不输出 catalog 任何值。只有返回 `RESULT: PASS` 和
+`CHECK: guacamole-catalog-reloaded` 后，才允许创建 Fixture 并执行下面的 precheck/gate。
 
 创建只读 Fixture 描述文件，所有值都是已存在对象 UUID 或 technical identifier，不能
 填写医院名称、地址、密码、Token、证书或连接参数：
@@ -421,6 +494,28 @@ Secure HttpOnly cookie → 固定 `303 /v1/browser/handoff` → 固定 `/guacamo
 4. 普通 release、管理员 force-release 均按状态机、审计和占用槽位规则完成。
 5. Gateway restart/受控超时重试不产生孤立会话；错误 key、lease、catalog 映射稳定拒绝。
 
+验收页在创建 launch 后把 API 返回的精确 lease UUID 保存到当前同源标签页的
+`sessionStorage`，不放入 URL、日志或 Cookie。在浏览器开发者工具 Console 执行：
+
+```javascript
+copy(sessionStorage.getItem("remote_ops_p2_003e_lease_id"))
+```
+
+将剪贴板中的 UUID 仅粘贴到公司 Ubuntu 当前 shell，并先校验格式：
+
+```bash
+export LEASE_ID='<仅粘贴当前标签页取得的lease UUID>'
+python3 - "$LEASE_ID" <<'PY'
+import sys, uuid
+try:
+    uuid.UUID(sys.argv[1])
+except (ValueError, IndexError):
+    raise SystemExit('RESULT: FAIL\nREASON: invalid LEASE_ID')
+print('RESULT: PASS')
+print('CHECK: exact-browser-lease-id')
+PY
+```
+
 该页面不是长期产品前端。完成现场测试后，立即把
 `APP_P2_003E_ACCEPTANCE_UI_ENABLED=false` 写回 `.env` 并仅重建 API：
 
@@ -434,14 +529,88 @@ docker compose --project-directory deploy/p2-003 --env-file deploy/p2-003/.env \
 
 ## 8. 清理、回滚与证据
 
-结束测试前，先使用平台 API 正常 release/force-release 活跃租约；然后用管理员 API：
+结束测试前，先验证普通 release。该接口必须由 lease 所属 OPERATOR 调用；在仍登录验收
+账号的同源浏览器 Console 执行以下固定请求，不要使用管理员冒充普通释放：
 
-- 将测试工作空间实例改为 `OFFLINE` 或批准的维护状态；
-- 将测试远程环境改为 `PAUSED`；
-- 将测试 OPERATOR 改为 `DISABLED`；
-- 停用/旋转 catalog 使用的最小测试账号，删除受控 catalog 中本次认证参数；
-- 删除公司主机 `runtime/p2-003e-fixture.env`、Cookie jar、临时 JSON 请求/响应和浏览器
-  下载的本次临时材料。
+```javascript
+const leaseId = sessionStorage.getItem("remote_ops_p2_003e_lease_id");
+const released = await fetch(`/api/v1/leases/${leaseId}/release`, {
+  method: "POST", credentials: "same-origin", cache: "no-store",
+  headers: { Origin: location.origin }
+});
+const releasedBody = await released.json();
+console.log(released.status, releasedBody.status);
+```
+
+必须得到 HTTP 200 和 `RELEASED`。若普通 release 因浏览器/会话故障无法完成，管理员才可
+执行 force-release；不得直接跳过普通路径。创建并执行精确请求：
+
+```bash
+printf '%s' '{"reason":"P2-003E controlled acceptance closure","confirmed":true}' \
+  > deploy/p2-003/runtime/acceptance/force-release.json
+api_post "/api/v1/leases/${LEASE_ID}/force-release" \
+  deploy/p2-003/runtime/acceptance/force-release.json \
+  deploy/p2-003/runtime/acceptance/force-release-response.json
+python3 - <<'PY'
+import json
+body = json.load(open('deploy/p2-003/runtime/acceptance/force-release-response.json', encoding='utf-8'))
+if body.get('status') != 'FORCE_RELEASED':
+    raise SystemExit('RESULT: FAIL\nCHECK: exact-force-release')
+print('RESULT: PASS')
+print('CHECK: exact-force-release')
+PY
+```
+
+已正常 `RELEASED` 的同一 lease 再 force-release 应按状态机拒绝；这是预期失败，不应伪造
+为成功。需要验证 force-release 时，应在重新记录 fresh gate 后创建另一条受控 lease，并
+使用该次新的 `LEASE_ID`。
+
+最后由管理员按精确对象 ID 关闭测试资源。远程环境枚举不存在 `PAUSED`；本项目用
+`MAINTENANCE` 表示暂停接入，用 `OFFLINE` 表示实例下线：
+
+```bash
+printf '%s' '{"status":"OFFLINE"}' \
+  > deploy/p2-003/runtime/acceptance/offline-instance.json
+api_patch "/api/v1/workspace-instances/${INSTANCE_ID}" \
+  deploy/p2-003/runtime/acceptance/offline-instance.json \
+  deploy/p2-003/runtime/acceptance/offline-instance-response.json
+
+printf '%s' '{"status":"MAINTENANCE"}' \
+  > deploy/p2-003/runtime/acceptance/pause-environment.json
+api_patch "/api/v1/remote-environments/${ENVIRONMENT_ID}" \
+  deploy/p2-003/runtime/acceptance/pause-environment.json \
+  deploy/p2-003/runtime/acceptance/pause-environment-response.json
+
+printf '%s' '{"status":"DISABLED"}' \
+  > deploy/p2-003/runtime/acceptance/disable-operator.json
+api_patch "/api/v1/users/${OPERATOR_ID}" \
+  deploy/p2-003/runtime/acceptance/disable-operator.json \
+  deploy/p2-003/runtime/acceptance/disable-operator-response.json
+
+python3 - <<'PY'
+import json
+checks = [
+    ('offline-instance-response.json', 'OFFLINE'),
+    ('pause-environment-response.json', 'MAINTENANCE'),
+    ('disable-operator-response.json', 'DISABLED'),
+]
+root = 'deploy/p2-003/runtime/acceptance/'
+for name, expected in checks:
+    actual = json.load(open(root + name, encoding='utf-8')).get('status')
+    if actual != expected:
+        raise SystemExit(f'RESULT: FAIL\nCHECK: closure-{name}')
+print('RESULT: PASS')
+print('CHECK: exact-instance-environment-operator-closure')
+PY
+```
+
+任一 PATCH 返回 409 时，先确认 lease/slot 已进入终态；不得直接写数据库。401/403 时
+重新建立管理员会话并保持相同 HTTPS Origin；404 时从公司侧响应文件重新提取对应 UUID，
+不得猜测 ID。
+
+随后停用/旋转 catalog 使用的最小测试账号，删除受控 catalog 中本次认证参数，并删除
+公司主机 `runtime/p2-003e-fixture.env`、Cookie jar、临时 JSON 请求/响应和浏览器下载的
+本次临时材料。
 
 不删除飞书同步来的医院，也不删除 P2-003 MySQL 卷。需要停止当前版本时执行：
 

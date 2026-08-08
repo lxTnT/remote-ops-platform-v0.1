@@ -32,6 +32,7 @@ class LaunchRow(Base):
     launch_reference: Mapped[str] = mapped_column(String(255), primary_key=True)
     lease_id: Mapped[uuid.UUID] = mapped_column(UUIDBinary(), nullable=False)
     connection_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    catalog_digest: Mapped[str | None] = mapped_column(String(64))
     expires_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
     fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
     state: Mapped[str] = mapped_column(String(16), nullable=False, default="ISSUED")

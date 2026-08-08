@@ -61,6 +61,7 @@ class SqlAlchemyStore:
             launch_reference=row.launch_reference,
             lease_id=row.lease_id,
             connection_id=row.connection_id,
+            catalog_digest=row.catalog_digest,
             expires_at=_aware(row.expires_at),
             fingerprint=row.fingerprint,
             state=LaunchState(row.state),
@@ -73,6 +74,7 @@ class SqlAlchemyStore:
         launch_reference: str,
         lease_id: UUID,
         connection_id: str,
+        catalog_digest: str | None,
         expires_at: datetime,
         fingerprint: str,
     ) -> LaunchRecord:
@@ -88,6 +90,7 @@ class SqlAlchemyStore:
                     if _aware(row.expires_at) <= now:
                         row.lease_id = lease_id
                         row.connection_id = connection_id
+                        row.catalog_digest = catalog_digest
                         row.expires_at = _naive(expires_at)
                         row.fingerprint = fingerprint
                         row.state = LaunchState.ISSUED.value
@@ -107,6 +110,7 @@ class SqlAlchemyStore:
                     [
                         row.lease_id != lease_id,
                         row.connection_id != connection_id,
+                        row.catalog_digest != catalog_digest,
                         _aware(row.expires_at) != expires_at,
                         row.fingerprint != fingerprint,
                     ]
@@ -119,6 +123,7 @@ class SqlAlchemyStore:
                 launch_reference=launch_reference,
                 lease_id=lease_id,
                 connection_id=connection_id,
+                catalog_digest=catalog_digest,
                 expires_at=_naive(expires_at),
                 fingerprint=fingerprint,
                 created_at=_naive(utcnow()),
@@ -139,6 +144,7 @@ class SqlAlchemyStore:
                     if _aware(existing.expires_at) <= now:
                         existing.lease_id = lease_id
                         existing.connection_id = connection_id
+                        existing.catalog_digest = catalog_digest
                         existing.expires_at = _naive(expires_at)
                         existing.fingerprint = fingerprint
                         existing.state = LaunchState.ISSUED.value
@@ -161,6 +167,7 @@ class SqlAlchemyStore:
                     [
                         existing.lease_id != lease_id,
                         existing.connection_id != connection_id,
+                        existing.catalog_digest != catalog_digest,
                         _aware(existing.expires_at) != expires_at,
                         existing.fingerprint != fingerprint,
                     ]
@@ -186,6 +193,7 @@ class SqlAlchemyStore:
                     launch_reference=launch_reference,
                     lease_id=lease_id,
                     connection_id="",
+                    catalog_digest=None,
                     expires_at=_naive(expires_at),
                     fingerprint="",
                     state=LaunchState.REVOKED.value,

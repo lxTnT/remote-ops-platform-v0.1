@@ -19,6 +19,7 @@ class LaunchRequest(StrictModel):
     lease_id: UUID
     launch_reference: str = Field(min_length=1, max_length=255)
     expires_at: datetime
+    catalog_digest: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
 
     @field_validator("connection_id", "launch_reference")
     @classmethod
@@ -94,6 +95,7 @@ class ExtensionRedeemRequest(StrictModel):
 
     browser_ticket: str = Field(min_length=1, max_length=512)
     browser_session: str = Field(min_length=1, max_length=512)
+    catalog_digest: str = Field(pattern="^[0-9a-f]{64}$")
 
 
 class ExtensionRedeemResponse(StrictModel):

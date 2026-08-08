@@ -9,14 +9,16 @@ and stable error classes, never fixture identifiers or connection values.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Final
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
@@ -54,7 +56,7 @@ _MAPPING_KEYS: Final[set[str]] = {
     "source_status",
     "source_updated_at",
 }
-_SAFE_IDENTIFIER = re.compile(r"^[A-Za-z0-9._:-]{1,255}$")
+_SAFE_IDENTIFIER = re.compile(r"^[A-Za-z0-9._-]{1,255}$")
 P2_003E_GATE_PURPOSE: Final[str] = "P2-003E"
 
 
@@ -179,9 +181,8 @@ def _now() -> datetime:
 
 def _mapping_check(settings: Settings) -> ReadinessCheck:
     mapping = settings.feishu_base_field_mapping
-    valid = (
-        _MAPPING_KEYS.issubset(mapping)
-        and all(isinstance(mapping[key], str) and mapping[key].strip() for key in _MAPPING_KEYS)
+    valid = _MAPPING_KEYS.issubset(mapping) and all(
+        isinstance(mapping[key], str) and mapping[key].strip() for key in _MAPPING_KEYS
     )
     return ReadinessCheck(
         "FEISHU_FIELD_MAPPING", valid, None if valid else "FIELD_MAPPING_REQUIRED_KEY_MISSING"
@@ -264,6 +265,7 @@ def evaluate_readiness(
         and operator.role == UserRole.OPERATOR
         and not credential.password_must_change
         and (credential.locked_until is None or credential.locked_until <= _now())
+        and credential.last_password_changed_at is not None
     )
     checks.append(
         ReadinessCheck(
@@ -306,6 +308,153 @@ def _fixture_operator(session: Session, fixture: Fixture) -> tuple[LocalCredenti
 
 def _digest_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def run_empty_mysql84_probe(*, settings: Settings, session: Session) -> int:
+    """Prove the migrated, disposable MySQL 8.4 empty-data failure path.
+
+    The caller owns the disposable database lifecycle and runs Alembic first.
+    This command creates no business row and emits no generated identifier or
+    catalog value.  Its sole write is the expected failed-gate audit row in the
+    temporary database.
+    """
+
+    bind = session.get_bind()
+    version = str(session.scalar(text("SELECT VERSION()")) or "")
+    revision = str(session.scalar(text("SELECT version_num FROM alembic_version")) or "")
+    if bind.dialect.name != "mysql" or not version.startswith("8.4"):
+        print("RESULT: FAIL")
+        print("REASON: disposable validation database is not MySQL 8.4")
+        return 1
+    if revision != "20260807_0014":
+        print("RESULT: FAIL")
+        print("REASON: disposable validation database is not at the expected migration head")
+        return 1
+
+    for model in (User, Hospital, RemoteEnvironment, WorkspaceInstance, LocalCredential):
+        if session.scalar(select(func.count()).select_from(model)) != 0:
+            print("RESULT: FAIL")
+            print("REASON: disposable validation database contains business data")
+            return 1
+
+    with tempfile.TemporaryDirectory(prefix="p2-003e-empty-") as directory:
+        root = Path(directory)
+        fixture = root / "fixture.env"
+        catalog = root / "catalog.properties"
+        connection_id = "controlled-empty-probe"
+        operator_username = "missing-empty-probe-operator"
+        fixture.write_text(
+            "\n".join(
+                (
+                    f"P2_003E_TEST_HOSPITAL_ID={uuid4()}",
+                    f"P2_003E_TEST_REMOTE_ENVIRONMENT_ID={uuid4()}",
+                    f"P2_003E_TEST_WORKSPACE_INSTANCE_ID={uuid4()}",
+                    "P2_003E_TEST_PROXMOX_NODE=controlled-empty-node",
+                    "P2_003E_TEST_PROXMOX_VM_ID=41001",
+                    f"P2_003E_TEST_GUACAMOLE_CONNECTION_ID={connection_id}",
+                    f"P2_003E_OPERATOR_USERNAME={operator_username}",
+                    "",
+                )
+            ),
+            encoding="utf-8",
+        )
+        catalog.write_text(
+            f"connection.{connection_id}.protocol=rdp\n"
+            f"connection.{connection_id}.parameter.hostname=synthetic.invalid\n"
+            f"connection.{connection_id}.parameter.port=3389\n"
+            f"connection.{connection_id}.parameter.username=synthetic-user\n"
+            f"connection.{connection_id}.parameter.password=synthetic-password\n"
+            f"connection.{connection_id}.parameter.security=nla\n",
+            encoding="utf-8",
+        )
+        checks = record_readiness_gate(
+            settings=settings,
+            fixture_path=fixture,
+            catalog_path=catalog,
+            session=session,
+        )
+
+    if all(check.passed for check in checks):
+        print("RESULT: FAIL")
+        print("REASON: empty business data unexpectedly passed readiness")
+        return 1
+    if session.get(P2_003EReadinessGate, P2_003E_GATE_PURPOSE) is not None:
+        print("RESULT: FAIL")
+        print("REASON: failed empty-data readiness left an active gate")
+        return 1
+
+    print("MYSQL84_DISPOSABLE_DATABASE: PASS")
+    print("MIGRATED_EMPTY_BUSINESS_DATA: PASS")
+    print("EMPTY_FIXTURE_FAIL_CLOSED: PASS")
+    print("RESULT: PASS")
+    return 0
+
+
+def _datetime_text(value: datetime | None) -> str | None:
+    return value.isoformat(timespec="microseconds") if value is not None else None
+
+
+def _readiness_state_digest(
+    *,
+    hospital: Hospital,
+    environment: RemoteEnvironment,
+    instance: WorkspaceInstance,
+    operator: User,
+    credential: LocalCredential,
+) -> str:
+    """Hash every non-secret DB fact that makes the fixture launchable.
+
+    Dynamic Proxmox observation timestamps are checked for freshness at every
+    launch instead of being included here, because a legitimate refresh must
+    not invalidate an otherwise unchanged gate.  Password hashes are never
+    included; credential readiness is represented by its policy fields and
+    password-change timestamp.
+    """
+
+    state = {
+        "hospital": {
+            "id": str(hospital.id),
+            "feishu_record_id": hospital.feishu_record_id,
+            "enabled": hospital.enabled,
+        },
+        "environment": {
+            "id": str(environment.id),
+            "hospital_id": str(environment.hospital_id),
+            "environment_type": environment.environment_type.value,
+            "workspace_policy": environment.workspace_policy.value,
+            "workspace_pool_id": (
+                str(environment.workspace_pool_id) if environment.workspace_pool_id else None
+            ),
+            "status": environment.status.value,
+        },
+        "instance": {
+            "id": str(instance.id),
+            "dedicated_environment_id": (
+                str(instance.dedicated_environment_id)
+                if instance.dedicated_environment_id
+                else None
+            ),
+            "status": instance.status.value,
+            "proxmox_node": instance.proxmox_node,
+            "proxmox_vm_id": instance.proxmox_vm_id,
+            "vm_ip": instance.vm_ip,
+            "guacamole_connection_id": instance.guacamole_connection_id,
+        },
+        "operator": {
+            "id": str(operator.id),
+            "status": operator.status.value,
+            "role": operator.role.value,
+        },
+        "credential": {
+            "user_id": str(credential.user_id),
+            "username": credential.username,
+            "password_must_change": credential.password_must_change,
+            "locked_until": _datetime_text(credential.locked_until),
+            "last_password_changed_at": _datetime_text(credential.last_password_changed_at),
+        },
+    }
+    encoded = json.dumps(state, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def _write_gate_audit(
@@ -363,8 +512,19 @@ def record_readiness_gate(
     try:
         fixture = load_fixture(fixture_path)
         _credential, operator = _fixture_operator(session, fixture)
-        fixture_digest = _digest_file(fixture_path)
         catalog_digest = _digest_file(catalog_path)
+        hospital = session.get(Hospital, fixture.hospital_id)
+        environment = session.get(RemoteEnvironment, fixture.environment_id)
+        instance = session.get(WorkspaceInstance, fixture.instance_id)
+        if hospital is None or environment is None or instance is None:
+            raise FixtureError("FIXTURE_GRAPH_REQUIRED")
+        fixture_digest = _readiness_state_digest(
+            hospital=hospital,
+            environment=environment,
+            instance=instance,
+            operator=operator,
+            credential=_credential,
+        )
     except (OSError, FixtureError) as exc:
         _write_gate_audit(
             session,
@@ -383,6 +543,11 @@ def record_readiness_gate(
             remote_environment_id=fixture.environment_id,
             workspace_instance_id=fixture.instance_id,
             operator_user_id=operator.id,
+            guacamole_connection_id=fixture.connection_id,
+            proxmox_node=fixture.proxmox_node,
+            proxmox_vm_id=fixture.proxmox_vm_id,
+            vm_ip=instance.vm_ip or "",
+            operator_username=fixture.operator_username,
             fixture_digest=fixture_digest,
             catalog_digest=catalog_digest,
             validated_at=now,
@@ -417,10 +582,25 @@ def current_readiness_gate(
 
     environment = session.get(RemoteEnvironment, gate.remote_environment_id)
     instance = session.get(WorkspaceInstance, gate.workspace_instance_id)
+    hospital = session.get(Hospital, environment.hospital_id) if environment else None
+    credential = session.scalar(
+        select(LocalCredential).where(
+            LocalCredential.user_id == gate.operator_user_id,
+            LocalCredential.username == gate.operator_username,
+        )
+    )
     graph_ok = bool(
         user.status == UserStatus.ACTIVE
         and user.role == UserRole.OPERATOR
+        and credential
+        and not credential.password_must_change
+        and (credential.locked_until is None or credential.locked_until <= now)
+        and credential.last_password_changed_at is not None
+        and hospital
+        and hospital.enabled
+        and hospital.feishu_record_id
         and environment
+        and environment.hospital_id == hospital.id
         and environment.environment_type == EnvironmentType.TEST
         and environment.workspace_policy == WorkspacePolicy.DEDICATED
         and environment.workspace_pool_id is None
@@ -428,6 +608,11 @@ def current_readiness_gate(
         and instance
         and instance.dedicated_environment_id == environment.id
         and instance.status == WorkspaceInstanceStatus.AVAILABLE
+        and instance.guacamole_connection_id == gate.guacamole_connection_id
+        and instance.proxmox_node == gate.proxmox_node
+        and instance.proxmox_vm_id == gate.proxmox_vm_id
+        and bool(instance.vm_ip)
+        and instance.vm_ip == gate.vm_ip
         and instance.proxmox_status == ProxmoxStatus.RUNNING
         and instance.proxmox_last_synced_at is not None
         and (now - instance.proxmox_last_synced_at).total_seconds()
@@ -437,7 +622,16 @@ def current_readiness_gate(
             or instance.proxmox_last_error_at <= instance.proxmox_last_synced_at
         )
     )
-    if not graph_ok:
+    if not graph_ok or not hospital or not environment or not instance or not credential:
+        raise FixtureError("P2_003E_READINESS_REQUIRED")
+    current_digest = _readiness_state_digest(
+        hospital=hospital,
+        environment=environment,
+        instance=instance,
+        operator=user,
+        credential=credential,
+    )
+    if current_digest != gate.fixture_digest:
         raise FixtureError("P2_003E_READINESS_REQUIRED")
     return gate
 

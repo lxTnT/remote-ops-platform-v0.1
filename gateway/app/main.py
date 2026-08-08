@@ -214,6 +214,7 @@ def _register_routes(application: FastAPI, settings: Settings, service: GatewayS
         result = service.extension_redeem(
             raw_ticket=payload.browser_ticket,
             browser_session=payload.browser_session,
+            catalog_digest=payload.catalog_digest,
         )
         no_store(response)
         return ExtensionRedeemResponse(

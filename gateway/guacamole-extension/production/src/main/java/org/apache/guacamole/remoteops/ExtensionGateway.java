@@ -5,7 +5,7 @@ import java.util.UUID;
 /** Narrow seam between the Guacamole extension and the controlled Gateway. */
 public interface ExtensionGateway {
 
-    RedeemResult redeem(String ticket, String browserSession) throws Exception;
+    RedeemResult redeem(String ticket, String browserSession, String catalogDigest) throws Exception;
 
     void sendEvent(
             String ticket,

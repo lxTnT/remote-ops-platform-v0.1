@@ -49,6 +49,7 @@ class LaunchRecord:
     launch_reference: str
     lease_id: UUID
     connection_id: str
+    catalog_digest: str | None
     expires_at: datetime
     fingerprint: str
     state: LaunchState = LaunchState.ISSUED
@@ -137,6 +138,7 @@ class MemoryStore:
         launch_reference: str,
         lease_id: UUID,
         connection_id: str,
+        catalog_digest: str | None,
         expires_at: datetime,
         fingerprint: str,
     ) -> LaunchRecord:
@@ -147,6 +149,7 @@ class MemoryStore:
                     if existing.expires_at <= utcnow():
                         existing.lease_id = lease_id
                         existing.connection_id = connection_id
+                        existing.catalog_digest = catalog_digest
                         existing.expires_at = expires_at
                         existing.fingerprint = fingerprint
                         existing.state = LaunchState.ISSUED
@@ -163,6 +166,7 @@ class MemoryStore:
                 if (
                     existing.lease_id != lease_id
                     or existing.connection_id != connection_id
+                    or existing.catalog_digest != catalog_digest
                     or existing.expires_at != expires_at
                     or existing.fingerprint != fingerprint
                 ):
@@ -174,6 +178,7 @@ class MemoryStore:
                 launch_reference=launch_reference,
                 lease_id=lease_id,
                 connection_id=connection_id,
+                catalog_digest=catalog_digest,
                 expires_at=expires_at,
                 fingerprint=fingerprint,
             )
@@ -189,6 +194,7 @@ class MemoryStore:
                     launch_reference=launch_reference,
                     lease_id=lease_id,
                     connection_id="",
+                    catalog_digest=None,
                     expires_at=expires_at,
                     fingerprint="",
                     state=LaunchState.REVOKED,

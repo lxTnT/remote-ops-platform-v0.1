@@ -93,6 +93,12 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - P2-003按D-034拆分后，Gateway、生产扩展和运行时门禁的既有本机实现仍可复用；但2026-08-07现场准备暴露出真实Feishu同步、guacd→Windows RDP、浏览器HTTPS ingress和空库Fixture执行路径未形成完整合同。D-041/ADR-0041保持`PROPOSED`，P2-003F正在补齐这些缺口；`48b3a92`不是可冻结交付基线，P2-003E统一标记为`BLOCKED`（原因`BLOCKED_BY_P2_003F`）。
 - P2-003A～D本机范围曾冻结并生成唯一交付候选，但公司 Ubuntu 运行揭示 API/Gateway 实际宿主端口未监听、gateway-migrate Secret 不完整、guac-schema 初始化权限不足和验证器解析/实际端口门禁不足；候选包及现场临时修改均不再作为正式证据。修复范围已登记为 ADR-0038/D-038。2026-08-07在个人 Docker Desktop 使用全新 Compose project、全新五个命名卷和按最新 entrypoint 重建的 API/Gateway 镜像完成真实容器回归：两套迁移与 `guac-schema` 成功、三入口网络 options/单成员、回环 HostPort、宿主及容器内 TLS 健康检查均通过；随后在公司 Ubuntu 发现 r3 校验脚本对扩展网络成员的空行误报，已由 `a8ae04c` 修复并加入静态回归门禁。上述证据仅证明本机运行时修复，不等同公司 Ubuntu validate 或 IT 无外联证据；需按最新提交重建唯一正式包，P2-003E仍保持阻断。
 - 2026-08-07 P2-003E现场准备发现当前 P2-003的独立`app-mysql`中没有医院、远程环境或工作空间实例，且原Compose无法满足真实飞书同步与guacd→Windows RDP，浏览器直接打开Guacamole也不证明受控Gateway路径。D-040/R-032保留；新增D-041/R-033和P2-003F。P2-003F完成前，P2-003E不得标记现场通过或生成正式包。
+- 2026-08-08 P2-003F 本机第三轮修复已形成待项目经理复审的实现：readiness gate 精确绑定
+  catalog/Fixture 状态摘要，catalog ID 限制为安全字符集且原子替换后强制 Guacamole-only
+  reload，`validate` 使用独立 tmpfs MySQL 8.4 从空库迁移并由生产 CLI 证明 fail closed。
+  本机静态/负向门禁、后端 154 passed/11 skipped、Gateway 29 passed/1 skipped 和真实临时 MySQL 8.4
+  门禁已通过；公司 Ubuntu、IT 证据、生产扩展真实闭环和唯一最终包仍为 PENDING，P2-003E
+  继续 `BLOCKED_BY_P2_003F`。
 
 ## 本周建议结果
 
