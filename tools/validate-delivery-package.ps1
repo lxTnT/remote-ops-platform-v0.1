@@ -5,6 +5,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot 'P2ImageProvenance.psm1') -Force
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $zip = (Resolve-Path -LiteralPath $ZipPath).Path
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('delivery-package-check-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
@@ -52,27 +54,8 @@ try {
     $manifestFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter 'MANIFEST.json')
     if ($manifestFiles.Count -ne 1) { throw 'Delivery ZIP must contain exactly one image MANIFEST.json' }
     $imageManifest = Get-Content -Raw -LiteralPath $manifestFiles[0].FullName | ConvertFrom-Json
-    $expectedImages = @(
-        'remote-ops/api:p2-003d',
-        'remote-ops/gateway:p2-003d',
-        'mysql:8.4',
-        'mysql:8.0',
-        'guacamole/guacamole:1.6.0',
-        'guacamole/guacd:1.6.0'
-    )
-    $actualImages = @($imageManifest | ForEach-Object { [string]$_.image })
-    if ((Compare-Object $expectedImages $actualImages).Count -ne 0) {
-        throw 'Delivery ZIP image Manifest set mismatch'
-    }
-    foreach ($entry in $imageManifest) {
-        if ([string]$entry.source_commit -ne $sourceCommit) {
-            throw "Image Manifest source commit mismatch for $($entry.image)"
-        }
-        $archive = Join-Path $manifestFiles[0].DirectoryName ([string]$entry.archive)
-        if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) {
-            throw "Image archive missing from Delivery ZIP: $($entry.archive)"
-        }
-    }
+    Assert-P2ImageManifest -Entries @($imageManifest) -SourceCommit $sourceCommit `
+        -ArchiveRoot $manifestFiles[0].DirectoryName -GitRepository $repoRoot
 
     $jarFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter 'remote-ops-guacamole.jar')
     $jarHashFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter 'remote-ops-guacamole.jar.sha256')

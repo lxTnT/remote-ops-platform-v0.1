@@ -18,6 +18,7 @@ $jarPath = (Resolve-Path (Join-Path $repoRoot $ExtensionJar)).Path
 $stageRoot = Join-Path ([IO.Path]::GetTempPath()) ('p2-003-package-' + [guid]::NewGuid().ToString('N'))
 $manifestPath = Join-Path $stageRoot 'MANIFEST-SHA256.txt'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+Import-Module (Join-Path $PSScriptRoot 'P2ImageProvenance.psm1') -Force
 
 function Copy-TrackedTree {
     param([string]$RelativeRoot)
@@ -47,6 +48,8 @@ function Copy-DocsByPattern {
         Where-Object { $_.Name -like $Pattern })
     if ($matches.Count -ne 1) { throw "Expected one documentation file matching $Pattern; found $($matches.Count)" }
     $relative = $matches[0].FullName.Substring($repoRoot.Length + 1)
+    git -C $repoRoot ls-files --error-unmatch -- $relative | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Documentation match is not tracked: $RelativeRoot/$Pattern" }
     Copy-TrackedFile $relative
 }
 
@@ -98,20 +101,9 @@ try {
 
     $manifestFile = Join-Path $imageRoot 'MANIFEST.json'
     $imageManifest = Get-Content -Raw -LiteralPath $manifestFile | ConvertFrom-Json
-    $expectedImages = @(
-        "remote-ops/api:$ImageTag",
-        "remote-ops/gateway:$ImageTag",
-        'mysql:8.4',
-        'mysql:8.0',
-        'guacamole/guacamole:1.6.0',
-        'guacamole/guacd:1.6.0'
-    )
-    $actualImages = @($imageManifest | ForEach-Object { [string]$_.image })
-    if ((Compare-Object $expectedImages $actualImages).Count -ne 0) { throw 'Image Manifest image set mismatch' }
-    foreach ($entry in $imageManifest) {
-        if ([string]$entry.source_commit -ne $sourceCommit) { throw "Image Manifest source commit mismatch for $($entry.image)" }
-        if (-not (Test-Path -LiteralPath (Join-Path $imageRoot $entry.archive) -PathType Leaf)) { throw "Missing image archive: $($entry.archive)" }
-    }
+    Assert-P2ImageManifest -Entries @($imageManifest) -SourceCommit $sourceCommit `
+        -ApiImage "remote-ops/api:$ImageTag" -GatewayImage "remote-ops/gateway:$ImageTag" `
+        -ArchiveRoot $imageRoot -GitRepository $repoRoot
 
     Copy-TrackedTree 'backend'
     Copy-TrackedTree 'gateway'
@@ -121,14 +113,18 @@ try {
     Copy-DocsByPattern 'docs/adr' 'ADR-0036-*.md'
     Copy-DocsByPattern 'docs/adr' 'ADR-0038-*.md'
     Copy-DocsByPattern 'docs/adr' 'ADR-0041-*.md'
+    Copy-DocsByPattern 'docs/adr' 'ADR-0042-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003A-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003B-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003C-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003D-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003E-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003F-*.md'
+    Copy-DocsByPattern 'docs/tasks' 'P2-003G-*.md'
     Copy-TrackedFile 'docs/delivery/P2-003-DELIVERY-TO-COMPANY.md'
-    Copy-TrackedFile 'docs/development/P2-003F-公司Ubuntu受控闭环手册.md'
+    # Keep source text ASCII-only here: Windows PowerShell 5.1 can decode a
+    # UTF-8 script's non-ASCII path literal using the active legacy code page.
+    Copy-DocsByPattern 'docs/development' 'P2-003F-*.md'
 
     $imageStage = Join-Path $stageRoot 'deploy/p2-003/offline-images'
     New-Item -ItemType Directory -Force -Path $imageStage | Out-Null

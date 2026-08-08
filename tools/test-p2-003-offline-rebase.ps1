@@ -13,11 +13,17 @@ function Require-Text([string]$Text, [string]$Needle, [string]$Message) {
 
 Require-Text $builderText '[switch]$OfflineRebase' 'explicit OfflineRebase switch is missing'
 Require-Text $builderText "Run 'git' @('-C', `$repo, 'archive'" 'offline context is not sourced from git archive'
-Require-Text $builderText "'--network=none'" 'offline build does not disable the build network'
 Require-Text $builderText "'--network', 'none'" 'offline helper/runtime verification does not disable networking'
 Require-Text $builderText 'baseline_original_revision' 'Manifest does not record the baseline revision'
 Require-Text $builderText 'baseline_image_id' 'Manifest does not record the baseline image ID'
-Require-Text $builderText 'offline baseline reference changed during the build' 'baseline reference mutation is not checked'
+Require-Text $builderText "'create', '--network', 'none'" 'offline rebase container is not network-isolated'
+Require-Text $builderText '$Baseline.id' 'offline rebase does not consume the immutable Image ID directly'
+Require-Text $builderText "'commit', '--pause=true'" 'offline rebase does not commit the controlled container filesystem'
+Require-Text $builderText 'Assert-CommittedConfig' 'container commit runtime configuration equivalence is not checked'
+Require-Text $builderText 'ConvertTo-P2CanonicalJson $expectedEntrypoint' 'entrypoint comparison does not preserve JSON array structure'
+Require-Text $builderText 'revision is not a commit in this repository' 'baseline revision Git membership is not checked'
+Require-Text $builderText 'Restore-TargetTag' 'target tag rollback contract is missing'
+Require-Text $builderText '.stage-' 'transaction-exclusive output staging is missing'
 Require-Text $builderText "'offline-rebase'" 'offline build mode is not recorded'
 Require-Text $builderText "revision -notmatch '^[0-9a-fA-F]{40}$'" 'baseline revision is not fail-closed'
 if ($builderText -match "Run\s+'docker'\s+@\('tag'") { throw 'retagging an old business image is forbidden' }
@@ -25,13 +31,27 @@ Require-Text $verifierText 'requirement.specifier' 'pyproject specifier compatib
 Require-Text $verifierText 'pip", "check"' 'pip check is not enforced'
 Require-Text $verifierText 'current controlled source tree' 'controlled import origin is not enforced'
 
-foreach ($dockerfileName in @('Dockerfile.app.offline-rebase', 'Dockerfile.gateway.offline-rebase')) {
-    $dockerfile = Get-Content -Raw -LiteralPath (Join-Path $repo "deploy/p2-003/$dockerfileName")
-    Require-Text $dockerfile 'FROM ${BASELINE_IMAGE}' "$dockerfileName does not use the explicit baseline"
-    Require-Text $dockerfile 'pip uninstall --yes' "$dockerfileName does not uninstall the old project distribution"
-    Require-Text $dockerfile 'pip install --no-deps --no-index' "$dockerfileName may resolve dependencies online"
-    Require-Text $dockerfile 'verify-offline-rebase.py' "$dockerfileName does not execute the offline verifier"
+Import-Module (Join-Path $repo 'tools/P2OfflineImageHelpers.psm1') -Force
+$entrypointArray = [object[]]@('/usr/local/bin/remote-ops-entrypoint')
+if ((ConvertTo-P2CanonicalJson $entrypointArray) -ne '["/usr/local/bin/remote-ops-entrypoint"]') {
+    throw 'single-entry Entrypoint array normalization regressed'
 }
+if ((ConvertTo-P2CanonicalJson $entrypointArray) -eq (ConvertTo-P2CanonicalJson '/usr/local/bin/remote-ops-entrypoint')) {
+    throw 'Entrypoint array normalization was weakened to scalar string comparison'
+}
+$dockerEntrypointChange = New-P2DockerJsonArrayChange -Instruction ENTRYPOINT -Values @('/usr/local/bin/remote-ops-entrypoint')
+if ($dockerEntrypointChange -ne 'ENTRYPOINT [\"/usr/local/bin/remote-ops-entrypoint\"]') {
+    throw 'Windows PowerShell Docker --change JSON quoting regressed'
+}
+
+foreach ($dockerfileName in @('Dockerfile.app.offline-rebase', 'Dockerfile.gateway.offline-rebase')) {
+    if (Test-Path -LiteralPath (Join-Path $repo "deploy/p2-003/$dockerfileName")) {
+        throw "$dockerfileName must not remain as a registry-resolving offline path"
+    }
+}
+Require-Text $builderText 'pip uninstall --yes' 'container rebase does not uninstall the old project distribution'
+Require-Text $builderText 'pip install --no-deps --no-index' 'container rebase may resolve dependencies online'
+Require-Text $builderText 'verify-offline-rebase.py' 'container rebase does not execute the offline verifier'
 
 function Expect-Failure([string[]]$Arguments, [string]$Expected) {
     $oldPreference = $ErrorActionPreference
@@ -66,6 +86,16 @@ try {
         '-GatewayBaselineImage', 'fake-gateway:baseline',
         '-OutputDirectory', (Join-Path $tempRoot 'output')
     ) 'has no traceable full revision'
+
+    $forgedRevision = 'f' * 40
+    $fakeJson = '[{"Id":"sha256:' + $fakeId + '","Architecture":"amd64","Os":"linux","RepoDigests":["fake-api@sha256:' + $fakeId + '"],"Config":{"Labels":{"org.opencontainers.image.revision":"' + $forgedRevision + '"}}}]'
+    [IO.File]::WriteAllText($fakeDocker, "@echo off`r`necho $fakeJson`r`nexit /b 0`r`n", [Text.Encoding]::ASCII)
+    Expect-Failure @(
+        '-OfflineRebase', '-NoPull',
+        '-ApiBaselineImage', 'fake-api:baseline',
+        '-GatewayBaselineImage', 'fake-gateway:baseline',
+        '-OutputDirectory', (Join-Path $tempRoot 'forged-output')
+    ) 'revision is not a commit in this repository'
 }
 finally {
     $env:PATH = $oldPath

@@ -78,6 +78,18 @@ foreach ($file in $allFiles) {
 $runtimeValidateScript = Join-Path $deployDir 'scripts\ubuntu-validate.sh'
 if (-not (Test-Path -LiteralPath $runtimeValidateScript)) { Fail 'runtime validate script is missing' }
 $runtimeValidateText = Get-Content -Raw -LiteralPath $runtimeValidateScript
+$provenanceScript = Join-Path $deployDir 'scripts\validate-image-provenance.sh'
+if (-not (Test-Path -LiteralPath $provenanceScript)) { Fail 'image provenance validator is missing' }
+$provenanceText = Get-Content -Raw -LiteralPath $provenanceScript
+foreach ($contract in @('baseline_image_id', 'baseline_original_revision', 'baseline_reference', 'build_mode', 'loaded image ID differs from Manifest', 'loaded custom image revision differs')) {
+    if ($provenanceText -notmatch [regex]::Escape($contract)) { Fail "image provenance contract is missing: $contract" }
+}
+foreach ($entrypoint in @('ubuntu-deploy.sh', 'ubuntu-preflight.sh', 'ubuntu-validate.sh')) {
+    $entrypointText = Get-Content -Raw -LiteralPath (Join-Path $deployDir "scripts\$entrypoint")
+    if ($entrypointText -notmatch [regex]::Escape('bash "$ROOT_DIR/scripts/validate-image-provenance.sh"')) {
+        Fail "$entrypoint must enforce image provenance"
+    }
+}
 
 # Runtime validator contract checks.  These are deliberately textual guards
 # for regressions that previously escaped local Compose-only validation.

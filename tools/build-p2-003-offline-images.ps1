@@ -13,6 +13,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repo = (Resolve-Path (Join-Path $scriptRoot '..')).Path
+Import-Module (Join-Path $scriptRoot 'P2OfflineImageHelpers.psm1') -Force
 
 if ($OfflineRebase) {
     if ($ForcePull) { throw 'OfflineRebase cannot be combined with ForcePull' }
@@ -47,8 +48,14 @@ function Run([string]$File, [string[]]$Arguments) {
 }
 
 function Test-ImagePresent([string]$Image) {
-    & docker image inspect $Image *> $null
-    return ($LASTEXITCODE -eq 0)
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & docker image inspect $Image *> $null
+        $inspectExitCode = $LASTEXITCODE
+    }
+    finally { $ErrorActionPreference = $previousPreference }
+    return ($inspectExitCode -eq 0)
 }
 
 function Get-ImageInspect([string]$Image) {
@@ -67,6 +74,16 @@ function Resolve-Baseline([string]$Image, [string]$TargetImage) {
     $revision = [string]$inspect.Config.Labels.'org.opencontainers.image.revision'
     if ($revision -notmatch '^[0-9a-fA-F]{40}$') {
         throw "offline baseline has no traceable full revision: $Image"
+    }
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & git -C $repo cat-file -e "$revision`^{commit}" *> $null
+        $gitExitCode = $LASTEXITCODE
+    }
+    finally { $ErrorActionPreference = $previousPreference }
+    if ($gitExitCode -ne 0) {
+        throw "offline baseline revision is not a commit in this repository: $Image"
     }
     $id = [string]$inspect.Id
     if ($id -notmatch '^sha256:[0-9a-f]{64}$') { throw "offline baseline has no immutable image ID: $Image" }
@@ -132,10 +149,6 @@ function New-OfflineRebaseContext([System.Collections.IDictionary]$ApiBaseline, 
 }
 
 function Assert-RebasedImage([string]$Image, [System.Collections.IDictionary]$Baseline, [string]$ProjectRoot, [string]$Manifest, [string]$Entrypoint, [string]$Distribution) {
-    $currentBaseline = Get-ImageInspect $Baseline.reference
-    if ([string]$currentBaseline.Id -ne $Baseline.id) {
-        throw "offline baseline reference changed during the build: $($Baseline.reference)"
-    }
     $inspect = Get-ImageInspect $Image
     if ([string]$inspect.Id -eq $Baseline.id) { throw "offline rebase only retagged the baseline image: $Image" }
     if ([string]$inspect.Architecture -ne 'amd64' -or [string]$inspect.Os -ne 'linux') { throw "rebased image is not linux/amd64: $Image" }
@@ -143,7 +156,8 @@ function Assert-RebasedImage([string]$Image, [System.Collections.IDictionary]$Ba
     if ([string]$labels.'org.opencontainers.image.revision' -ne $SourceCommit -or
         [string]$labels.'com.remoteops.build.mode' -ne 'offline-rebase' -or
         [string]$labels.'com.remoteops.build.baseline.image-id' -ne $Baseline.id -or
-        [string]$labels.'com.remoteops.build.baseline.revision' -ne $Baseline.original_revision) {
+        [string]$labels.'com.remoteops.build.baseline.revision' -ne $Baseline.original_revision -or
+        [string]$labels.'com.remoteops.build.baseline.reference' -ne $Baseline.reference) {
         throw "offline rebase provenance labels do not match: $Image"
     }
     Run 'docker' @(
@@ -156,55 +170,209 @@ function Assert-RebasedImage([string]$Image, [System.Collections.IDictionary]$Ba
     )
 }
 
-New-Item -ItemType Directory -Force -Path $out | Out-Null
+function Assert-CommittedConfig([string]$Image, [System.Collections.IDictionary]$Baseline, [string]$WorkingDirectory, [string]$Entrypoint) {
+    $before = Get-ImageInspect $Baseline.id
+    $after = Get-ImageInspect $Image
+    foreach ($field in @('Env', 'User', 'ExposedPorts', 'Volumes', 'Healthcheck', 'StopSignal', 'Shell', 'OnBuild')) {
+        if ((ConvertTo-P2CanonicalJson $before.Config.$field) -ne (ConvertTo-P2CanonicalJson $after.Config.$field)) {
+            throw "offline container commit changed inherited runtime configuration: $field"
+        }
+    }
+    if ([string]$after.Config.WorkingDir -ne $WorkingDirectory) { throw 'offline container commit has the wrong working directory' }
+    $expectedEntrypoint = [object[]]@($Entrypoint)
+    $actualEntrypointJson = ConvertTo-P2CanonicalJson $after.Config.Entrypoint
+    $expectedEntrypointJson = ConvertTo-P2CanonicalJson $expectedEntrypoint
+    if ($actualEntrypointJson -ne $expectedEntrypointJson) {
+        throw "offline container commit has the wrong entrypoint: actual=$actualEntrypointJson expected=$expectedEntrypointJson"
+    }
+    if ($null -ne $after.Config.Cmd -and @($after.Config.Cmd).Count -ne 0) { throw 'offline container commit retained a build-only command' }
+    $allowedLabels = @(
+        'org.opencontainers.image.revision', 'com.remoteops.build.mode',
+        'com.remoteops.build.baseline.image-id', 'com.remoteops.build.baseline.revision',
+        'com.remoteops.build.baseline.reference'
+    )
+    foreach ($property in $before.Config.Labels.PSObject.Properties) {
+        if ($property.Name -notin $allowedLabels -and [string]$after.Config.Labels.($property.Name) -ne [string]$property.Value) {
+            throw "offline container commit changed inherited label: $($property.Name)"
+        }
+    }
+}
+
+function New-RebasedImageFromContainer(
+    [string]$StageTarget,
+    [System.Collections.IDictionary]$Baseline,
+    [string]$ContextRoot,
+    [string]$Component,
+    [string]$WheelPattern,
+    [string]$EntrypointSource,
+    [string]$EntrypointTarget,
+    [string]$Distribution,
+    [string]$SourceManifest,
+    [string]$TransactionId
+) {
+    $container = "remote-ops-p2-003-rebase-$Component-$TransactionId"
+    $workspace = "/workspace/$Component"
+    $componentRoot = Join-Path $ContextRoot $Component
+    $wheel = @(Get-ChildItem -LiteralPath (Join-Path $ContextRoot '.offline-rebase') -Filter $WheelPattern)
+    if ($wheel.Count -ne 1) { throw "offline rebase wheel is not unique: $Component" }
+    $containerWheel = "/tmp/remote-ops-rebase/$($wheel[0].Name)"
+    $manifestPath = Join-Path (Join-Path $ContextRoot '.offline-rebase') $SourceManifest
+    $verifier = Join-Path $ContextRoot 'deploy/p2-003/scripts/verify-offline-rebase.py'
+    $entrypoint = Join-Path $ContextRoot $EntrypointSource
+    try {
+        Run 'docker' @('create', '--network', 'none', '--name', $container, '--entrypoint', '/bin/sh', $Baseline.id, '-c', 'while :; do sleep 3600; done') | Out-Null
+        Run 'docker' @('start', $container) | Out-Null
+        Run 'docker' @('exec', $container, '/bin/sh', '-ceu', 'rm -rf /tmp/remote-ops-rebase && mkdir -p /tmp/remote-ops-rebase/component')
+        Run 'docker' @('cp', "$componentRoot/.", "${container}:/tmp/remote-ops-rebase/component")
+        Run 'docker' @('cp', $wheel[0].FullName, "${container}:$containerWheel")
+        Run 'docker' @('cp', $manifestPath, "${container}:/tmp/remote-ops-rebase/source-manifest.json")
+        Run 'docker' @('cp', $verifier, "${container}:/tmp/remote-ops-rebase/verify-offline-rebase.py")
+        Run 'docker' @('cp', $entrypoint, "${container}:/tmp/remote-ops-rebase/entrypoint")
+        $install = @"
+cd /
+python -m pip uninstall --yes '$Distribution'
+rm -rf '$workspace'
+mkdir -p '$workspace' /usr/local/lib/remote-ops /usr/local/share/remote-ops
+cp -a /tmp/remote-ops-rebase/component/. '$workspace/'
+rm -rf '$workspace'/app/__pycache__ '$workspace'/alembic/__pycache__
+find '$workspace' -type d -name __pycache__ -prune -exec rm -rf '{}' +
+find '$workspace' -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
+rm -f '$EntrypointTarget'
+cp /tmp/remote-ops-rebase/entrypoint '$EntrypointTarget'
+chmod 0555 '$EntrypointTarget'
+cp /tmp/remote-ops-rebase/verify-offline-rebase.py /usr/local/lib/remote-ops/verify-offline-rebase.py
+cp /tmp/remote-ops-rebase/source-manifest.json /usr/local/share/remote-ops/$SourceManifest
+python -m pip install --no-deps --no-index '$containerWheel'
+python /usr/local/lib/remote-ops/verify-offline-rebase.py --project-root '$workspace' --manifest '/usr/local/share/remote-ops/$SourceManifest' --entrypoint '$EntrypointTarget' --distribution '$Distribution'
+rm -rf /tmp/remote-ops-rebase
+"@
+        Run 'docker' @('exec', $container, '/bin/sh', '-ceu', $install)
+        Run 'docker' @(
+            'commit', '--pause=true',
+            '--change', "WORKDIR $workspace",
+            '--change', (New-P2DockerJsonArrayChange -Instruction ENTRYPOINT -Values @($EntrypointTarget)),
+            '--change', 'CMD []',
+            '--change', "LABEL org.opencontainers.image.revision=$SourceCommit",
+            '--change', 'LABEL com.remoteops.build.mode=offline-rebase',
+            '--change', "LABEL com.remoteops.build.baseline.image-id=$($Baseline.id)",
+            '--change', "LABEL com.remoteops.build.baseline.revision=$($Baseline.original_revision)",
+            '--change', "LABEL com.remoteops.build.baseline.reference=$($Baseline.reference)",
+            $container, $StageTarget
+        ) | Out-Null
+        Assert-CommittedConfig $StageTarget $Baseline $workspace $EntrypointTarget
+    }
+    finally {
+        $previousPreference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try { & docker container rm -f $container *> $null }
+        finally { $ErrorActionPreference = $previousPreference }
+    }
+}
+
+function Invoke-TestFailure([string]$Point) {
+    if ($env:REMOTE_OPS_OFFLINE_REBASE_TEST_HOOKS -eq 'enabled' -and
+        $env:REMOTE_OPS_OFFLINE_REBASE_FAIL_AT -eq $Point) {
+        throw "injected offline rebase failure: $Point"
+    }
+}
+
+function Get-OptionalImageId([string]$Image) {
+    if (-not (Test-ImagePresent $Image)) { return $null }
+    return [string](Get-ImageInspect $Image).Id
+}
+
+function Restore-TargetTag([string]$Target, [string]$PreviousId, [string]$NewId) {
+    $currentId = Get-OptionalImageId $Target
+    if ($null -ne $currentId -and $currentId -ne $NewId) {
+        throw "refusing to overwrite externally changed target tag during rollback: $Target"
+    }
+    if ($null -ne $currentId) { Run 'docker' @('image', 'rm', $Target) | Out-Null }
+    if (-not [string]::IsNullOrWhiteSpace($PreviousId)) {
+        Run 'docker' @('image', 'tag', $PreviousId, $Target) | Out-Null
+    }
+}
+
+function Assert-TargetUnchanged([string]$Target, [string]$PreviousId, [string]$Point) {
+    $currentId = Get-OptionalImageId $Target
+    if ([string]::IsNullOrWhiteSpace($PreviousId)) {
+        if ($null -ne $currentId) { throw "stable target was published before $Point completed: $Target" }
+    }
+    elseif ($currentId -ne $PreviousId) {
+        throw "stable target changed before $Point completed: $Target"
+    }
+}
+
 $apiTarget = "remote-ops/api:$ImageTag"
 $gatewayTarget = "remote-ops/gateway:$ImageTag"
+$transactionId = [guid]::NewGuid().ToString('N')
+$apiStageTarget = "remote-ops/api:p2-003-stage-$transactionId"
+$gatewayStageTarget = "remote-ops/gateway:p2-003-stage-$transactionId"
+$outParent = Split-Path -Parent $out
+$outLeaf = Split-Path -Leaf $out
+New-Item -ItemType Directory -Force -Path $outParent | Out-Null
+$stagingOut = Join-Path $outParent (".$outLeaf.stage-$transactionId")
+$backupOut = Join-Path $outParent (".$outLeaf.backup-$transactionId")
+New-Item -ItemType Directory -Path $stagingOut | Out-Null
 $buildMode = 'online'
 $apiBaseline = $null
 $gatewayBaseline = $null
 $temporary = $null
+$apiPreviousId = Get-OptionalImageId $apiTarget
+$gatewayPreviousId = Get-OptionalImageId $gatewayTarget
+$apiNewId = $null
+$gatewayNewId = $null
+$apiTargetPublished = $false
+$gatewayTargetPublished = $false
+$outputPublished = $false
+$success = $false
 try {
     if ($OfflineRebase) {
         $buildMode = 'offline-rebase'
         $apiBaseline = Resolve-Baseline $ApiBaselineImage $apiTarget
         $gatewayBaseline = Resolve-Baseline $GatewayBaselineImage $gatewayTarget
         $temporary = New-OfflineRebaseContext $apiBaseline $gatewayBaseline
-        Run 'docker' @(
-            'buildx', 'build', '--platform', 'linux/amd64', '--network=none', '--pull=false',
-            '--file', (Join-Path $temporary.context 'deploy/p2-003/Dockerfile.app.offline-rebase'),
-            '--build-arg', "BASELINE_IMAGE=$($apiBaseline.reference)",
-            '--build-arg', "SOURCE_COMMIT=$SourceCommit",
-            '--build-arg', "BASELINE_IMAGE_ID=$($apiBaseline.id)",
-            '--build-arg', "BASELINE_ORIGINAL_REVISION=$($apiBaseline.original_revision)",
-            '--tag', $apiTarget, '--load', $temporary.context
-        )
-        Run 'docker' @(
-            'buildx', 'build', '--platform', 'linux/amd64', '--network=none', '--pull=false',
-            '--file', (Join-Path $temporary.context 'deploy/p2-003/Dockerfile.gateway.offline-rebase'),
-            '--build-arg', "BASELINE_IMAGE=$($gatewayBaseline.reference)",
-            '--build-arg', "SOURCE_COMMIT=$SourceCommit",
-            '--build-arg', "BASELINE_IMAGE_ID=$($gatewayBaseline.id)",
-            '--build-arg', "BASELINE_ORIGINAL_REVISION=$($gatewayBaseline.original_revision)",
-            '--tag', $gatewayTarget, '--load', $temporary.context
-        )
-        Assert-RebasedImage $apiTarget $apiBaseline '/workspace/backend' '/usr/local/share/remote-ops/backend-source-manifest.json' '/usr/local/bin/remote-ops-app-entrypoint' 'remote-ops-platform-backend'
-        Assert-RebasedImage $gatewayTarget $gatewayBaseline '/workspace/gateway' '/usr/local/share/remote-ops/gateway-source-manifest.json' '/usr/local/bin/remote-ops-gateway-entrypoint' 'remote-ops-guacamole-gateway'
+        New-RebasedImageFromContainer $apiStageTarget $apiBaseline $temporary.context 'backend' `
+            'remote_ops_platform_backend-*.whl' 'deploy/p2-003/scripts/app-entrypoint.sh' `
+            '/usr/local/bin/remote-ops-app-entrypoint' 'remote-ops-platform-backend' `
+            'backend-source-manifest.json' $transactionId
+        Invoke-TestFailure 'before-gateway-build'
+        New-RebasedImageFromContainer $gatewayStageTarget $gatewayBaseline $temporary.context 'gateway' `
+            'remote_ops_guacamole_gateway-*.whl' 'deploy/p2-003/scripts/gateway-entrypoint.sh' `
+            '/usr/local/bin/remote-ops-gateway-entrypoint' 'remote-ops-guacamole-gateway' `
+            'gateway-source-manifest.json' $transactionId
+        Invoke-TestFailure 'during-validation'
+        Assert-RebasedImage $apiStageTarget $apiBaseline '/workspace/backend' '/usr/local/share/remote-ops/backend-source-manifest.json' '/usr/local/bin/remote-ops-app-entrypoint' 'remote-ops-platform-backend'
+        Assert-RebasedImage $gatewayStageTarget $gatewayBaseline '/workspace/gateway' '/usr/local/share/remote-ops/gateway-source-manifest.json' '/usr/local/bin/remote-ops-gateway-entrypoint' 'remote-ops-guacamole-gateway'
     }
     else {
-        Run 'docker' @('buildx','build','--platform','linux/amd64','--file',(Join-Path $repo 'deploy/p2-003/Dockerfile.app'),'--build-arg',"SOURCE_COMMIT=$SourceCommit",'--tag',$apiTarget,'--load',$repo)
-        Run 'docker' @('buildx','build','--platform','linux/amd64','--file',(Join-Path $repo 'deploy/p2-003/Dockerfile.gateway'),'--build-arg',"SOURCE_COMMIT=$SourceCommit",'--tag',$gatewayTarget,'--load',$repo)
+        Run 'docker' @('buildx','build','--platform','linux/amd64','--file',(Join-Path $repo 'deploy/p2-003/Dockerfile.app'),'--build-arg',"SOURCE_COMMIT=$SourceCommit",'--tag',$apiStageTarget,'--load',$repo)
+        Invoke-TestFailure 'before-gateway-build'
+        Run 'docker' @('buildx','build','--platform','linux/amd64','--file',(Join-Path $repo 'deploy/p2-003/Dockerfile.gateway'),'--build-arg',"SOURCE_COMMIT=$SourceCommit",'--tag',$gatewayStageTarget,'--load',$repo)
+        Invoke-TestFailure 'during-validation'
     }
 
-    $images = @(
-        $apiTarget,
-        $gatewayTarget,
+    $apiNewId = [string](Get-ImageInspect $apiStageTarget).Id
+    $gatewayNewId = [string](Get-ImageInspect $gatewayStageTarget).Id
+    foreach ($stageImage in @($apiStageTarget, $gatewayStageTarget)) {
+        $stageInspect = Get-ImageInspect $stageImage
+        if ([string]$stageInspect.Architecture -ne 'amd64' -or [string]$stageInspect.Os -ne 'linux') {
+            throw "custom image is not linux/amd64: $stageImage"
+        }
+        if ([string]$stageInspect.Config.Labels.'org.opencontainers.image.revision' -ne $SourceCommit) {
+            throw "custom image source label mismatch: $stageImage"
+        }
+        if ([string]$stageInspect.Config.Labels.'com.remoteops.build.mode' -ne $buildMode) {
+            throw "custom image build mode label mismatch: $stageImage"
+        }
+    }
+    $officialImages = @(
         'mysql:8.4',
         'mysql:8.0',
         'guacamole/guacamole:1.6.0',
         'guacamole/guacd:1.6.0'
     )
-    foreach ($image in $images) {
-        if ($image -notlike 'remote-ops/*' -and ($ForcePull -or -not (Test-ImagePresent $image))) {
+    foreach ($image in $officialImages) {
+        if ($ForcePull -or -not (Test-ImagePresent $image)) {
             if ($NoPull) { throw "required image is not present locally: $image" }
             Run 'docker' @('pull','--platform','linux/amd64',$image)
         }
@@ -213,17 +381,37 @@ try {
         if ([string]$inspect.Architecture -ne 'amd64' -or [string]$inspect.Os -ne 'linux') {
             throw "image is not linux/amd64: $image"
         }
-        $safe = $image.Replace('/','_').Replace(':','_')
-        Run 'docker' @('save','--output',(Join-Path $out "$safe-linux-amd64.tar"),$image)
+    }
+
+    $imagePlans = @(
+        [pscustomobject]@{ source = $apiNewId; image = $apiTarget; untagged = $true },
+        [pscustomobject]@{ source = $gatewayNewId; image = $gatewayTarget; untagged = $true }
+    ) + @($officialImages | ForEach-Object { [pscustomobject]@{ source = $_; image = $_; untagged = $false } })
+    $saveIndex = 0
+    foreach ($plan in $imagePlans) {
+        $safe = $plan.image.Replace('/','_').Replace(':','_')
+        $archivePath = Join-Path $stagingOut "$safe-linux-amd64.tar"
+        Run 'docker' @('save','--output',$archivePath,$plan.source)
+        if ($plan.untagged) {
+            Run 'python' @((Join-Path $repo 'tools/rewrite-docker-archive-tag.py'), '--archive', $archivePath, '--tag', $plan.image) | Out-Null
+        }
+        $saveIndex += 1
+        if ($saveIndex -eq 1) {
+            Assert-TargetUnchanged $apiTarget $apiPreviousId 'image save'
+            Assert-TargetUnchanged $gatewayTarget $gatewayPreviousId 'image save'
+            Invoke-TestFailure 'during-save'
+        }
     }
 
     $manifest = @()
-    foreach ($image in $images) {
-        $inspect = Get-ImageInspect $image
+    foreach ($plan in $imagePlans) {
+        $image = [string]$plan.image
+        $inspect = Get-ImageInspect ([string]$plan.source)
         $repoDigest = @($inspect.RepoDigests) | Select-Object -First 1
         $entryBuildMode = 'official'
         $baselineId = ''
         $baselineRevision = ''
+        $baselineReference = ''
         if ($image -like 'remote-ops/*') {
             $imageSource = [string]$inspect.Config.Labels.'org.opencontainers.image.revision'
             if ($imageSource -ne $SourceCommit) { throw "custom image source label mismatch: $image ($imageSource)" }
@@ -231,10 +419,12 @@ try {
             if ($image -eq $apiTarget -and $null -ne $apiBaseline) {
                 $baselineId = $apiBaseline.id
                 $baselineRevision = $apiBaseline.original_revision
+                $baselineReference = $apiBaseline.reference
             }
             if ($image -eq $gatewayTarget -and $null -ne $gatewayBaseline) {
                 $baselineId = $gatewayBaseline.id
                 $baselineRevision = $gatewayBaseline.original_revision
+                $baselineReference = $gatewayBaseline.reference
             }
         }
         else {
@@ -242,7 +432,7 @@ try {
             if ([string]::IsNullOrWhiteSpace($imageSource)) { throw "official image has no immutable repo digest: $image" }
         }
         $safe = $image.Replace('/','_').Replace(':','_')
-        $archivePath = Join-Path $out "$safe-linux-amd64.tar"
+        $archivePath = Join-Path $stagingOut "$safe-linux-amd64.tar"
         $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $archivePath).Hash.ToLowerInvariant()
         $manifest += [ordered]@{
             image = $image
@@ -253,25 +443,65 @@ try {
             build_mode = $entryBuildMode
             baseline_image_id = $baselineId
             baseline_original_revision = $baselineRevision
+            baseline_reference = $baselineReference
             archive = (Split-Path $archivePath -Leaf)
             sha256 = $sha
         }
     }
-    $manifestPath = Join-Path $out 'MANIFEST.json'
+    $manifestPath = Join-Path $stagingOut 'MANIFEST.json'
     $utf8NoBom = New-Object Text.UTF8Encoding($false)
     $manifestJson = ($manifest | ConvertTo-Json -Depth 5).Replace("`r`n", "`n")
     [IO.File]::WriteAllText($manifestPath, $manifestJson + "`n", $utf8NoBom)
     $manifestSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $manifestPath).Hash.ToLowerInvariant()
-    [IO.File]::WriteAllText((Join-Path $out 'MANIFEST.sha256'), "$manifestSha  MANIFEST.json`n", [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllText((Join-Path $stagingOut 'MANIFEST.sha256'), "$manifestSha  MANIFEST.json`n", [Text.Encoding]::ASCII)
     $archiveLines = foreach ($entry in $manifest) { "$($entry.sha256)  $($entry.archive)" }
-    [IO.File]::WriteAllText((Join-Path $out 'ARCHIVES.sha256'), (($archiveLines -join "`n") + "`n"), [Text.Encoding]::ASCII)
-    [IO.File]::WriteAllText((Join-Path $out 'SOURCE-COMMIT.txt'), "$SourceCommit`n", [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllText((Join-Path $stagingOut 'ARCHIVES.sha256'), (($archiveLines -join "`n") + "`n"), [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllText((Join-Path $stagingOut 'SOURCE-COMMIT.txt'), "$SourceCommit`n", [Text.Encoding]::ASCII)
+    Assert-TargetUnchanged $apiTarget $apiPreviousId 'Manifest generation'
+    Assert-TargetUnchanged $gatewayTarget $gatewayPreviousId 'Manifest generation'
+    Invoke-TestFailure 'during-manifest'
+
+    # Publish stable business tags only after all image saves and provenance
+    # artifacts are complete.  Each publication is tracked independently so a
+    # failure between the two tag operations restores only what changed.
+    Run 'docker' @('image', 'tag', $apiStageTarget, $apiTarget) | Out-Null
+    $apiTargetPublished = $true
+    Run 'docker' @('image', 'tag', $gatewayStageTarget, $gatewayTarget) | Out-Null
+    $gatewayTargetPublished = $true
+
+    if (Test-Path -LiteralPath $out) { Move-Item -LiteralPath $out -Destination $backupOut }
+    try {
+        Move-Item -LiteralPath $stagingOut -Destination $out
+        $outputPublished = $true
+    }
+    catch {
+        if (Test-Path -LiteralPath $backupOut -and -not (Test-Path -LiteralPath $out)) {
+            Move-Item -LiteralPath $backupOut -Destination $out
+        }
+        throw
+    }
+    $success = $true
+    if (Test-Path -LiteralPath $backupOut) {
+        try { Remove-Item -LiteralPath $backupOut -Recurse -Force }
+        catch { Write-Warning "published output is valid but old output backup cleanup failed: $backupOut" }
+    }
     Write-Output 'RESULT: PASS'
     Write-Output "OUTPUT: $out"
     Write-Output "SOURCE-COMMIT: $SourceCommit"
     Write-Output "BUILD-MODE: $buildMode"
 }
 finally {
+    if (-not $success -and $apiTargetPublished) { Restore-TargetTag $apiTarget $apiPreviousId $apiNewId }
+    if (-not $success -and $gatewayTargetPublished) { Restore-TargetTag $gatewayTarget $gatewayPreviousId $gatewayNewId }
+    foreach ($stageImage in @($apiStageTarget, $gatewayStageTarget)) {
+        if (Test-ImagePresent $stageImage) { Run 'docker' @('image', 'rm', $stageImage) | Out-Null }
+    }
+    if (-not $outputPublished -and (Test-Path -LiteralPath $stagingOut)) {
+        Remove-Item -LiteralPath $stagingOut -Recurse -Force
+    }
+    if (-not $outputPublished -and (Test-Path -LiteralPath $backupOut) -and -not (Test-Path -LiteralPath $out)) {
+        Move-Item -LiteralPath $backupOut -Destination $out
+    }
     if ($null -ne $temporary -and (Test-Path -LiteralPath $temporary.root)) {
         Remove-Item -LiteralPath $temporary.root -Recurse -Force
     }

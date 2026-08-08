@@ -76,6 +76,10 @@ load_images() {
     echo "Loading offline image archive: $(basename "$archive")"
     docker load --input "$archive" >/dev/null || fail "docker load failed"
   done
+  local source_commit
+  source_commit="$(tr -d '[:space:]' < "$image_dir/SOURCE-COMMIT.txt")"
+  bash "$ROOT_DIR/scripts/validate-image-provenance.sh" loaded "$image_dir/MANIFEST.json" "$source_commit" \
+    || fail "loaded image provenance contract was rejected"
 }
 
 case "${1:-}" in

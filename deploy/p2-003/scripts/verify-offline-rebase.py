@@ -9,10 +9,15 @@ import importlib.metadata
 import json
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - image baseline is Python 3.12
+    import tomli as tomllib
+
 from pip._vendor.packaging.requirements import Requirement
+from pip._vendor.packaging.utils import canonicalize_name
 from pip._vendor.packaging.version import Version
 
 
@@ -39,6 +44,49 @@ def _controlled_files(project_root: Path) -> dict[str, str]:
     return result
 
 
+def _verify_requirement_closure(
+    requirement: Requirement,
+    visited: set[tuple[str, tuple[str, ...]]],
+) -> None:
+    try:
+        distribution = importlib.metadata.distribution(requirement.name)
+    except importlib.metadata.PackageNotFoundError as exc:
+        raise RuntimeError(
+            f"required dependency is not installed: {requirement.name}"
+        ) from exc
+    installed = Version(distribution.version)
+    if installed not in requirement.specifier:
+        raise RuntimeError(
+            f"installed dependency does not satisfy pyproject: {requirement.name}"
+        )
+
+    requested_extras = tuple(sorted(requirement.extras))
+    declared_extras = {
+        canonicalize_name(value)
+        for value in (distribution.metadata.get_all("Provides-Extra") or [])
+    }
+    missing_extras = {
+        canonicalize_name(value) for value in requested_extras
+    } - declared_extras
+    if missing_extras:
+        raise RuntimeError(
+            f"installed dependency does not declare requested extras: {requirement.name}"
+        )
+    key = (canonicalize_name(requirement.name), requested_extras)
+    if key in visited:
+        return
+    visited.add(key)
+
+    marker_extras = requested_extras or ("",)
+    for child_text in distribution.requires or []:
+        child = Requirement(child_text)
+        active = child.marker is None or any(
+            child.marker.evaluate({"extra": extra}) for extra in marker_extras
+        )
+        if active:
+            _verify_requirement_closure(child, visited)
+
+
 def _verify_dependencies(pyproject_path: Path, distribution_name: str) -> None:
     config = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
     project = config["project"]
@@ -52,15 +100,12 @@ def _verify_dependencies(pyproject_path: Path, distribution_name: str) -> None:
             raise RuntimeError(
                 "current Python does not satisfy project.requires-python"
             )
+    visited: set[tuple[str, tuple[str, ...]]] = set()
     for dependency in project.get("dependencies", []):
         requirement = Requirement(dependency)
-        if requirement.marker is not None and not requirement.marker.evaluate():
+        if requirement.marker is not None and not requirement.marker.evaluate({"extra": ""}):
             continue
-        installed = Version(importlib.metadata.version(requirement.name))
-        if installed not in requirement.specifier:
-            raise RuntimeError(
-                f"installed dependency does not satisfy pyproject: {requirement.name}"
-            )
+        _verify_requirement_closure(requirement, visited)
     distributions = [
         distribution
         for distribution in importlib.metadata.distributions()

@@ -16,6 +16,11 @@ fail() {
   exit 1
 }
 
+image_dir="${OFFLINE_IMAGE_DIR:-$ROOT_DIR/offline-images}"
+source_commit="$(tr -d '[:space:]' < "$image_dir/SOURCE-COMMIT.txt")"
+bash "$ROOT_DIR/scripts/validate-image-provenance.sh" loaded "$image_dir/MANIFEST.json" "$source_commit" \
+  || fail "loaded image provenance contract was rejected"
+
 [[ -r "$ROOT_DIR/.env" ]] || fail ".env is missing or unreadable"
 
 env_value() {

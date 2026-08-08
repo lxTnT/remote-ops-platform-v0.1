@@ -1,7 +1,8 @@
 FROM python:3.12-slim
 
 ARG SOURCE_COMMIT=unknown
-LABEL org.opencontainers.image.revision="$SOURCE_COMMIT"
+LABEL org.opencontainers.image.revision="$SOURCE_COMMIT" \
+      com.remoteops.build.mode="online"
 
 WORKDIR /workspace/backend
 

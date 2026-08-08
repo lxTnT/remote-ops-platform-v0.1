@@ -120,6 +120,8 @@ mapfile -t declared_archives < <(sed -n 's/.*"archive"[[:space:]]*:[[:space:]]*"
 mapfile -t actual_archives < <(find "$image_dir" -maxdepth 1 -type f -name '*.tar' -printf '%f\n' | sort)
 [[ "${declared_archives[*]}" == "${actual_archives[*]}" ]] \
   || fail "offline image archives do not match Manifest"
+bash "$ROOT_DIR/scripts/validate-image-provenance.sh" manifest "$manifest" "$source_commit" \
+  || fail "offline image provenance contract was rejected"
 
 # Fail closed on accidental secret injection and public control-plane exposure.
 if grep -nE '^[[:space:]]+env_file:' docker-compose.yml >/dev/null; then
