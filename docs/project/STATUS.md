@@ -2,8 +2,8 @@
 
 更新时间：2026-08-08
 总体状态：Phase 0 PASS WITH FOLLOW-UP（已退出）
-当前阶段：Phase 2 — 工作空间闭环（P2-003冻结与P2-003E公司验收准备）
-健康度：黄色（P2-001 MySQL 8.4运行时门禁已通过；P2-002 CA修复已合入但现场门禁仍待执行；P2-003F本机实现、累计双轴复审及Java/后端/Gateway/MySQL 8.4冻结前门禁已通过，D-041/D-042与ADR-0041已接受。当前正在绑定最新冻结提交生成唯一最终包；公司Ubuntu/IT证据和P2-003E真实闭环仍为PENDING。R-030、R-031、R-032、R-033、R-034均未关闭）
+当前阶段：Phase 2 — 工作空间闭环（P2-003E公司执行待启动）
+健康度：黄色（P2-003F与P2-003G本机开发、复审和冻结前门禁已通过；P2-003G显式断网继承重建路径已实构验证。当前ZIP仅为候选物，因本次项目台账/知识库提交会改变完整源码SHA，不得用于公司执行；必须绑定本次提交后的最新SHA重建镜像并只生成一个最终ZIP。P2-003E为`IN_PROGRESS / PENDING_COMPANY_EXECUTION`，公司Ubuntu/IT证据及真实Guacamole闭环仍为PENDING）
 
 ## 已完成
 
@@ -63,7 +63,7 @@
 
 1. 完成 INT-004 本地账号认证与用户管理，并在公司 Ubuntu 以脱敏管理员账号完成登录/管理员API验证。
 2. 基于最新主线提交重新生成 P2-002 交付包；在公司 Ubuntu/受控环境执行容器 CA 加载、容器内 HTTPS、Proxmox 只读 Token、单 VM 刷新和 fail-closed 现场验证。
-3. P2-003G已解除Docker Hub构建阻断；按最新最终冻结提交只生成一个最终ZIP，随后由P2-003E在公司Ubuntu执行`preflight`/`deploy`/`status`/`validate`、真实Base同步、受控Fixture、IT egress证据、Nginx HTTPS与真实Guacamole连接/断开/重试/释放及拒绝路径。
+3. 提交本次项目台账和本地知识库镜像后，以新的完整SHA重建P2-003G业务镜像、Manifest和唯一最终ZIP；候选ZIP不得传入公司。然后由P2-003E在公司Ubuntu执行`preflight`/`deploy`/`status`/`validate`、真实Base同步、受控Fixture、IT egress证据、Nginx HTTPS与真实Guacamole连接/断开/重试/释放及拒绝路径。
 4. 正式上架后按最终报告第9节执行换IP强制复验，并在医院联调前关闭D-024所列FOLLOW_UP门禁。
 
 本轮验证安排已固化到 `docs/development/P2-CONTROLLED-VALIDATION-PLAN.md`，执行顺序为：交付包/数据库 → Proxmox只读状态 → Guacamole会话闭环。当前默认 Guacamole provider 未接入受控 gateway 时必须保持 fail-closed，不能把无配置或 Fake 结果写成真实连接通过。
@@ -105,6 +105,7 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
   当前依赖specifier、`pip check`、tracked源码/迁移/入口集合与哈希、import来源、
   linux/amd64、镜像labels、六个TAR和Manifest/SHA均通过本机门禁。D-043/ADR-0042已接受，
   R-035降为MITIGATED；本任务未生成ZIP，正式包仍必须绑定最终冻结提交唯一生成。
+- P2-003G现为本机开发`DONE`。后续组包验证产生的ZIP只是候选；本次台账提交后其源码绑定立即过期，必须按新SHA重建后才能进入P2-003E公司执行。
 
 ## 本周建议结果
 

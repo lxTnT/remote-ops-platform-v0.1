@@ -41,6 +41,7 @@
 | R-033 | P2-003现场拓扑无法满足真实飞书同步、RDP或浏览器cookie handoff | 高 | 高 | 原拓扑中sync-worker只有internal `app-db`、guacd的`rdp-egress`为internal，且没有Nginx/空库执行合同；浏览器直接打开Guacamole不能证明受控Gateway路径 | D-041/P2-003F已完成单成员功能egress、同步参数透传、Nginx loopback反代、应用只读预检、server-side readiness gate及cookie-only受控验收页的本机实现与复审；仍须最终包、IT目标allowlist证据和公司真实闭环，现场证据前保持OPEN | OPEN |
 | R-034 | NLA启用的Windows测试VM没有受控最小权限认证材料，导致Guacamole闭环在网络通过后仍无法真实RDP | 高 | 高 | catalog仅含hostname/port，或使用共享广权限账号、关闭NLA、将密码暴露给API/浏览器/Git | D-042/P2-003F：公司侧只读catalog/Secret保存最小测试账号`username`/`password`/可选`domain`及`security=nla`；readiness只验证参数名和值存在且不输出值；公司IT负责账号来源、轮换、停用和清理。未取得脱敏闭环证据前保持OPEN | OPEN |
 | R-035 | Docker Hub不可达导致冻结后的P2-003业务镜像无法从正式Python基础镜像重建 | 高 | 高 | `python:3.12-slim`元数据/层获取失败，而旧业务镜像仍在本机 | D-043/ADR-0042的显式断网继承重建已完成真实实构；拒绝retag和不可追溯基线，验证当前依赖、源码覆盖、import、架构及双重provenance。默认在线路径仍保留，正式ZIP仍须按最终冻结提交重建 | MITIGATED |
+| R-036 | P2-003候选ZIP与最新项目台账提交不同SHA | 高 | 高 | 台账/知识库更新后仍传输或执行旧候选ZIP，其`SOURCE-COMMIT.txt`、镜像labels和仓库HEAD不一致 | 按D-033/D-044立即将当前ZIP标记为候选且禁止公司使用；本次提交后重建全部镜像、Manifest、JAR和唯一ZIP，组包/包校验必须与最新完整SHA一致后才关闭 | OPEN |
 
 ## 风险评审规则
 

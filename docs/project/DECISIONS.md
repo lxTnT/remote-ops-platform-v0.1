@@ -49,6 +49,7 @@
 | D-041 | ACCEPTED | P2-003F补齐现场可执行性：最小功能egress、Nginx HTTPS与cookie-only browser handoff | `sync-worker` 仅加入受控 `feishu-egress`，`guacd` 仅加入受控 `rdp-egress`；Docker成员隔离不能替代公司目标allowlist，`validate`必须读取IT/安全脱敏批准证据。P2-003E的多表就绪判断进入应用只读CLI，Shell仅编排；公司Nginx是唯一浏览器入口；本地账户通过Secure HttpOnly Cookie和Origin/Referer CSRF检查进入受控验收页；Gateway ticket只存在HttpOnly Cookie，并固定handoff到`/guacamole/`。项目经理已完成累计规格/规范复审及本机门禁，详见ADR-0041；该接受不等于公司Ubuntu现场通过。 |
 | D-042 | ACCEPTED | P2-003E的Windows RDP认证仅使用公司侧受控catalog的最小测试账号边界 | NLA 不得降级。受控catalog为公司主机只读文件/Compose Secret，仅Guacamole和P2-003E readiness命令可读取；其中可含`username`、`password`、可选`domain`和`security=nla`。API、Gateway、浏览器、Git、镜像、日志和交付包均不得得到或回显这些值。账号由公司IT/平台管理员按单一脱敏Windows测试VM、最小权限、可轮换和可停用原则创建；验收结束后旋转/禁用并删除catalog/临时Fixture。该边界已通过本机静态、正向和负向复审；公司真实NLA连接证据仍由P2-003E取得。 |
 | D-043 | ACCEPTED | Docker Hub不可用时允许P2-003显式使用可追溯历史业务镜像进行离线继承重建 | 默认在线Dockerfile不变；离线路径必须基于完整commit的git archive，在断网状态卸载旧项目并以`--no-deps --no-index`安装当前项目，验证依赖specifier、pip check、源码/迁移/入口精确覆盖、import来源和linux/amd64；新镜像及Manifest记录基线Image ID/原revision/构建模式且禁止retag。2026-08-08真实断网实构及TAR/Manifest/SHA交叉核对通过，详见ADR-0042。 |
+| D-044 | ACCEPTED | P2-003候选ZIP不得跨越项目台账/知识库提交继续使用 | D-033的完整源码SHA绑定同样覆盖项目台账和本地知识库镜像。本次提交后，已生成的ZIP只是过期候选，不得传入公司；必须以新的完整SHA重建业务镜像、Manifest、JAR和唯一最终ZIP，再启动P2-003E公司执行。 |
 
 ## 待决策事项
 
