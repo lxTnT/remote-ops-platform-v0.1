@@ -56,7 +56,7 @@
 | R-048 | 临时忽略RDP证书的例外扩散到非测试环境 | 高 | 中 | `ignore-cert=true` 会跳过目标证书校验，若复制到医院、预生产或生产将增加中间人风险 | ADR-0046限定公司P2指定TEST/DEDICATED实例、最小账号和NLA；源码按环境/值fail-closed，手册标明失效条件；受信任证书部署并移除例外前保持OPEN | OPEN |
 | R-049 | r9业务镜像标签与环境模板不一致导致现场手工tag | 高 | 高 | r9 TAR标签为冻结提交标签，但`.env.example`仍引用`p2-003d`，公司需要手工`docker tag`才能启动 | P2-003K使最终包模板与Manifest标签一致并增加加载后零手工tag门禁；r10洁净复验前保持OPEN | OPEN |
 | R-050 | P2后端闭环被误认为正式产品前端已完成 | 高 | 高 | P2-003E受控验收页连接成功，但正式前端尚未完成公司部署验收 | FE-002/P2-004/FE-003 已完成本机实现和审查；FE-004完成正式前端部署、同源访问和公司浏览器验收前保持 COMPANY_PENDING | COMPANY_PENDING |
-| R-051 | 正式前端部署拓扑或同源入口在公司环境不一致 | 中 | 高 | FE-004首次部署时前端镜像、Nginx路由、API/Gateway同源路径或回滚证据不一致 | ADR-0047/D-057已冻结专用Frontend镜像、frontend-ingress和四路径同源代理；本机静态/脚本/旧六镜像兼容门禁通过，唯一ZIP、Docker真实运行、Nginx和公司浏览器证据前保持 OPEN | OPEN |
+| R-051 | 正式前端部署拓扑或同源入口在公司环境不一致 | 中 | 高 | FE-004首次部署时前端镜像、Nginx路由、API/Gateway同源路径或回滚证据不一致 | ADR-0047/D-057已冻结专用Frontend镜像、frontend-ingress和四路径同源代理；本记录提交即新的冻结基线，唯一包必须以该基线绑定八镜像/JAR/Manifest和 `SOURCE-COMMIT.txt`，但 Docker真实运行、Nginx、公司浏览器和回滚证据仍待现场验证 | OPEN |
 
 ## 风险评审规则
 
@@ -74,3 +74,11 @@ R-049 的阻断条件已满足，按本记录视为关闭；原表中的历史 `
 
 R-045/R-048 保持 `OPEN`：Windows 测试 VM 仍使用 D-054 限定的 `ignore-cert=true`，待安装
 受信任证书、删除例外并复验后关闭。该例外不得扩展到医院、预生产或生产。
+
+## 2026-08-11：FE-004 唯一包生成后的风险覆盖
+
+包版本为 `FE-004-remote-ops-v0.4.0-r1.zip`；本记录提交即新的冻结基线，唯一包必须以该
+基线生成，并由包内 `SOURCE-COMMIT.txt`、八镜像 Manifest、JAR 和外层 `.zip.sha256` 共同
+绑定。FE-004 仍为 `LOCAL_DONE / COMPANY_PENDING`，公司 Ubuntu、Nginx、浏览器和
+rollback/redeploy 证据尚未取得；历史候选包不得使用。R-051 保持 `OPEN`，R-050 保持
+`COMPANY_PENDING`。
