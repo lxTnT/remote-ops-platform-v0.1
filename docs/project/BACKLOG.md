@@ -68,7 +68,7 @@ Phase 0已按D-024退出：
 | P2-001 | P0 | 工作空间调度与租约闭环 | Phase 2开发任务 | DONE | 已合入主线 `c76b985`；修复迁移回退顺序后，DEV-002 v0.3.0-r2 公司 Ubuntu `validate`、`status` 均 PASS；Proxmox/Guacamole真实适配器另列任务 |
 | P2-002 | P1 | Proxmox VM状态适配器 | Phase 2集成开发任务 | FOLLOW_UP | CA 注入修复已合入主线 `331aabd`、`eb07c5c`；API 仅以只读方式挂载受控 CA，容器内严格 TLS 校验并 fail-closed；需重新生成交付包并完成容器内 HTTPS、公司只读 Token、网络/证书及 MySQL 8.4 现场验证 |
 | P2-003 | P1 | Guacamole连接映射与会话适配器 | Phase 2集成开发任务 | IN_PROGRESS | P2-003F/G本机开发及门禁已通过；当前候选ZIP因本次台账提交必须重绑最新SHA，不得用于公司执行。公司P2-003E闭环证据完成前不得关闭 |
-| P2-003A | P1 | Gateway浏览器入口与启动合同 | 架构评审 | IN_PROGRESS | 设计合同已冻结；Gateway票据、Cookie、redeem/event本机实现已补齐，真实浏览器和公司环境门禁仍待P2-003D/E；不得生成正式包 |
+| P2-003A | P1 | Gateway浏览器入口与启动合同 | 架构评审 | IN_PROGRESS | 设计合同已冻结；Gateway票据、Cookie、redeem/event本机实现已补齐，真实浏览器和公司环境门禁仍待P2-003E；不单独生成阶段包，统一使用P2-003冻结交付包 |
 | P2-003B | P1 | Guacamole 1.6.0认证与Listener扩展POC | Guacamole扩展开发 | IN_PROGRESS | 历史POC已证明公开API边界；生产扩展源码、Java测试/打包和受控catalog契约已完成本机验证，真实JAR加载、浏览器连接和生命周期仍待P2-003E |
 | P2-003C | P1 | Gateway服务与事件可靠性 | 后端开发 | FOLLOW_UP | 累计本机门禁为Gateway 29 passed/1 skipped、backend 165 passed/11 skipped，Ruff、mypy、当前Java构建及Backend/Gateway真实临时MySQL 8.4迁移通过；真实Gateway/Guacamole和公司Ubuntu证据仍待D/E |
 | P2-003D | P1 | Compose网络、Secret隔离与离线交付 | 交付/基础设施开发 | DONE | ADR-0038修复、扩展网络门禁、完整服务矩阵、Secret边界和本机隔离真实容器回归已通过；r7已按冻结SHA生成并通过唯一ZIP/Manifest/SHA门禁。公司Ubuntu `preflight`/`validate` 与 R-030/R-031现场证据由P2-003E执行 |

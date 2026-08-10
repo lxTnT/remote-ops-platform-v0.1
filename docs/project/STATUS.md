@@ -2,7 +2,7 @@
 
 更新时间：2026-08-10
 总体状态：Phase 0 PASS WITH FOLLOW-UP（已退出）
-当前阶段：Phase 2 — 工作空间闭环（P2-003H本机完成，P2-003E公司复验待r7包）
+当前阶段：Phase 2 — 工作空间闭环（P2-003H本机完成，P2-003E公司复验使用r7包）
 健康度：红色（r6 公司报告显示部署门禁及大部分功能通过，但 Guacamole 自动 SSO 为 `PARTIAL`；P2-003H 已完成本机修复，现场 Proxmox、Guacamole、IT egress 和浏览器闭环仍待复验。r6及更早包仅保留为现场证据；P2-003E为`IN_PROGRESS / PENDING_COMPANY_REVALIDATION`，不得写成完成）
 
 ## 已完成
@@ -51,7 +51,7 @@
 - INT-003 已完成本地实现并合入 `main`（`f0d0b44`、`ce84493`）：远程环境详情、列表、管理员创建/修改、同步缓存边界、状态过滤、审计、敏感字段不回显和并发写入校验已完成；主线门禁为44 passed、6 skipped，Ruff、format和mypy通过。
 - FE-001 已完成本地实现并合入 `main`（`cbbc6a0`、`89c3f9b`、`bdad8b5`、`17ff6ad`）：医院目录、详情、管理员扩展配置、分页错误恢复、401会话处理及PATCH契约回验已完成；主线门禁为17 tests passed，typecheck、lint和build通过。真实飞书配置、公司环境联调仍待验证。
 - QA-001 已完成本地质量基线并合入 `main`（`5d906b5`）：状态枚举、租约时间/占用槽位保护、现有认证/同步/远程环境门禁矩阵和运行手册已建立；主线门禁为48 passed、6 skipped，Ruff、format和mypy通过；个人电脑 Docker MySQL 8.4 运行时探针追加验证为6 passed。公司Ubuntu双连接竞争和Phase 2租约 API转为P2门禁，QA-001保留FOLLOW_UP。
-- 最新 QA-001 r5 验证包发现严重交付缺陷：Windows 打包后的 Ubuntu Shell 脚本为 CRLF，导致入口报 `set: pipefail`；随后发现 r6/r7 的 Compose YAML 同样为 CRLF，导致隔离校验误判；r5/r6/r7 均作废。提交`8fd0fb6`已扩展打包器和最终包门禁覆盖全部部署文本；r8已在公司Ubuntu完成部署、验证和状态检查。由于之后新增了项目台账提交，按发布门禁重新生成最终r9包，R-022关闭。
+- 最新 QA-001 历史验证包发现严重交付缺陷：Windows 打包后的 Ubuntu Shell 脚本为 CRLF，导致入口报 `set: pipefail`；随后旧 r6/旧 r7 的 Compose YAML 同样为 CRLF，导致隔离校验误判；这些历史包均作废。提交`8fd0fb6`已扩展打包器和最终包门禁覆盖全部部署文本；r8已在公司Ubuntu完成部署、验证和状态检查。由于之后新增了项目台账提交，按发布门禁重新生成最终r9包，R-022关闭。
 - 准备10家试点医院兼容矩阵和正式上架网络复验资料。
 - 跟踪正式上架换IP后的网络准入、热点医院验证及全量Windows授权。
 
@@ -81,7 +81,7 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - P2-001 公司 Ubuntu MySQL 8.4 运行时双连接竞争、迁移回归和状态检查已由用户回传 PASS；原始运行日志不回传个人仓库，保留脱敏结论和包绑定信息。
 - P2-002 本地只读实现及容器 CA 注入修复已合入主线 `331aabd`、`eb07c5c`；公司 Ubuntu 尚未取得容器内 CA/TLS、Proxmox Token、真实单 VM 刷新和快照写入的 Phase 2 现场证据，任务保持 `FOLLOW_UP`。
 - 主线 `mypy backend/app` 仍有两个既有基线类型错误（`app/core/config.py` 的 `Settings` 构造、`app/api/sync.py` 的响应类型）；本次 P2-001 未引入，需单独修复后再恢复全量类型门禁。
-- r5/r6/r7 交付包已作废并保留失败记录；后续必须使用带完整部署文本门禁、Manifest/SHA和源码绑定的最终r9包。r8的验收结果保留为证据，但不作为最新主线交付包。
+- 历史 r5、旧 r6 和旧 r7 交付包已作废并保留失败记录；当前 P2-003 使用按冻结提交生成的 r7 包，后续任何主线新提交都会使其失效并要求重新绑定。r8 的验收结果保留为历史证据，不作为当前主线交付包。
 - 首版认证边界已按D-031更新：本地账号密码登录为首版可用入口；飞书OAuth真实登录和域账号登录延期；真实Base同步仍为首版受控验收范围。
 
 ## Phase 2正在推进
@@ -111,12 +111,12 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
   当前依赖specifier、`pip check`、tracked源码/迁移/入口集合与哈希、import来源、
   linux/amd64、镜像labels、六个TAR和Manifest/SHA均通过本机门禁。D-043/ADR-0042已接受，
   R-035降为MITIGATED；本任务未生成ZIP，正式包仍必须绑定最终冻结提交唯一生成。
-- P2-003G现为本机开发`DONE`。后续组包验证产生的ZIP只是候选；本次台账提交后其源码绑定立即过期，必须按新SHA重建后才能进入P2-003E公司执行。
+- P2-003G现为本机开发`DONE`。当前 r7 镜像物料和 ZIP 已绑定冻结提交并通过包门禁；后续任何台账或代码提交都会使该包失效，必须重新绑定后才能进入P2-003E公司执行。
 - 2026-08-10 P2-003F缺陷#2完成本机修复：`.env.example` 使用保留占位符，Compose、preflight、Backend/Gateway controlled config 和静态/负向测试均要求三项浏览器 origin 为同一个单一、无路径 HTTPS origin；空值、HTTP、路径、占位符和漂移均 fail closed。公司批准 origin、证书 SAN、Nginx 和真实 browser handoff 仍由P2-003E待验证，R-037保持OPEN。
 - 2026-08-10 P2-003F五项缺陷统一集成完成：保留 admin-cli TTY/bootstrap-admin 防误用、Origin 三变量 HTTPS 一致性门禁、sync-now runtime-env helper、OPERATOR `name` 字段和 API 独立 Proxmox egress；相关 PowerShell 5.1、Bash、Backend/Gateway、Origin、负向和静态门禁在本机通过。首次 Docker daemon 检查不可用；随后仅执行只读 Compose config，未执行真实 Compose/runtime 网络回归；公司现场验证仍为 PENDING。
 - 2026-08-10 r6 公司 Ubuntu 回传报告已核对：包 SHA 与源码 SHA 均匹配，preflight/load-images/deploy/status/validate 及 §2～§6、§8 通过；§7 Guacamole 自动 SSO 为 `PARTIAL`，并列出 9 个新问题。已创建 P2-003H 统一修复任务；其中 helper/Nginx 缺失判断需先核对现场版本漂移，不能把临时修改直接当作源码缺陷。
 - 2026-08-10 P2-003H 本机实现已完成：Backend 179 passed/11 skipped、Gateway 41 passed/1 skipped；PVE URL HTTPS `/api2/json`、API 独立 egress/默认路由、容器内 PVE 只读 GET、Guacamole Secret 降权包装器、Gateway revoke reason 和 ticket TTL 已纳入静态/负向/Compose/Bash/PowerShell 门禁。该结果仅为个人电脑本机证据；P2-003E公司 Ubuntu/PVE/Guacamole 仍为 `PENDING_COMPANY_REVALIDATION`。
-- 2026-08-10 生成最新 P2-003 包前发现 Windows PowerShell 将离线重建容器脚本按 CRLF 传递，导致 `cd /\r` 解析失败；已在打包器加入 LF 归一化和静态回归门禁。修复提交后需重新冻结 SHA、重建镜像/Manifest/JAR 和唯一 ZIP；公司现场仍为 PENDING。
+- 2026-08-10 生成 P2-003 包前发现 Windows PowerShell 将离线重建容器脚本按 CRLF 传递，导致 `cd /\r` 解析失败；已在打包器加入 LF 归一化和静态回归门禁，并已在最终 r7 重建中复核。公司现场仍为 PENDING。
 - 2026-08-10 组包时发现本机受控脱敏 `evidence/` 被错误视为待提交变更；已将其加入“本地保留、不得进入 ZIP”的打包白名单，并补充 PowerShell 5.1 回归门禁。
 - 2026-08-10 已按冻结提交 `5e0d79447e6d3bb0f433961f9038d87581696028` 完成本机离线镜像重建、Manifest/SHA 校验和单一交付 ZIP 生成。包名为 `P2-003-remote-ops-v0.3.0-r7.zip`，外层 SHA-256 为 `465c4d6c66b49fcceab2889d97f3005209e0aacad75a069e0de5d8f51eb36379`；该包可提交公司 `packages/incoming`，但公司复验完成前不得标记阶段通过。
 
