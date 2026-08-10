@@ -75,6 +75,7 @@ Phase 0已按D-024退出：
 | P2-003E | P1 | 公司Ubuntu真实Guacamole闭环验收 | 公司执行会话/项目经理 | IN_PROGRESS | `PENDING_COMPANY_REVALIDATION`；P2-003F五项缺陷已完成本机统一集成，待按统一集成提交后的最新SHA重建唯一最终包并复核，再在公司Ubuntu执行部署、真实Base同步、受控Fixture、IT egress证据、Nginx HTTPS、cookie-only handoff、Guacamole连接/断开/重试/释放及拒绝路径 |
 | P2-003F | P2 | 现场闭环可执行性修复 | P2-003实现会话 / 项目经理复审 | DONE | 五项公司验证缺陷已在`2bccd6a`基线之上完成统一本机集成；PowerShell 5.1、Bash、Backend/Gateway及定向负向门禁通过。Docker runtime和公司现场结果不在F关闭范围，转P2-003E执行 |
 | P2-003G | P0 | Docker Hub阻断下的离线业务镜像可审计重建 | P2-003交付实现 / 项目经理复审 | DONE | 本机开发完成：可追溯历史基线、当前git archive、断网重装、双重provenance、事务回滚及TAR/Manifest/SHA门禁通过。当前ZIP仅为候选，项目台账提交后必须重建 |
+| P2-003H | P1 | r6现场剩余缺陷与Guacamole SSO完整闭环 | P2-003H实现会话 / 项目经理复审 | IN_PROGRESS | 本机实现已完成，Backend 178 passed/11 skipped、Gateway 41 passed/1 skipped、静态/负向/Compose/Bash/PowerShell 门禁通过；等待主线复审、最终冻结包和公司 Ubuntu/PVE/Guacamole 复验，现场 r6 仍为 PENDING_COMPANY_REVALIDATION |
 | P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | TODO | 依赖P2-001状态和P2-002/P2-003状态来源 |
 
 ## 待用户提供

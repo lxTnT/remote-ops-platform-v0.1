@@ -75,7 +75,20 @@ services:
       - api_tls_key
     depends_on:
       app-migrate: {condition: service_completed_successfully}
-    networks: [app-db, remote-ops-control, api-ingress, proxmox-egress]
+    # Docker Compose 2.40.3 uses the highest gw_priority as the container's
+    # default gateway.  Keep internal/control and host-ingress paths explicit
+    # at zero so only the controlled Proxmox egress can provide the default
+    # route.  Runtime validation also compares /proc/net/route to this network
+    # gateway; a host-reachable PVE alone is not sufficient evidence.
+    networks:
+      app-db:
+        gw_priority: 0
+      remote-ops-control:
+        gw_priority: 0
+      api-ingress:
+        gw_priority: 0
+      proxmox-egress:
+        gw_priority: 100
     ports: ["127.0.0.1:${API_BIND_PORT:-8010}:8443"]
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8443"]
     healthcheck:
@@ -273,6 +286,8 @@ services:
       GATEWAY_DATABASE_NAME: ${GATEWAY_MYSQL_DATABASE:?set GATEWAY_MYSQL_DATABASE}
       GATEWAY_DATABASE_USER: ${GATEWAY_MYSQL_USER:?set GATEWAY_MYSQL_USER}
       GATEWAY_API_BASE_URL: https://api:8443
+      GATEWAY_LAUNCH_TTL_SECONDS: ${GATEWAY_LAUNCH_TTL_SECONDS:-300}
+      GATEWAY_BROWSER_TICKET_TTL_SECONDS: ${GATEWAY_BROWSER_TICKET_TTL_SECONDS:-300}
       GATEWAY_BROWSER_ALLOWED_ORIGINS: ${GATEWAY_BROWSER_ALLOWED_ORIGINS:?set GATEWAY_BROWSER_ALLOWED_ORIGINS}
       GATEWAY_GUACAMOLE_BROWSER_ORIGIN: ${GATEWAY_GUACAMOLE_BROWSER_ORIGIN:?set GATEWAY_GUACAMOLE_BROWSER_ORIGIN}
       GATEWAY_HANDOFF_ALLOWED_PATHS: ${GATEWAY_HANDOFF_ALLOWED_PATHS:-[]}
@@ -293,6 +308,8 @@ services:
       GATEWAY_DATABASE_NAME: ${GATEWAY_MYSQL_DATABASE:?set GATEWAY_MYSQL_DATABASE}
       GATEWAY_DATABASE_USER: ${GATEWAY_MYSQL_USER:?set GATEWAY_MYSQL_USER}
       GATEWAY_API_BASE_URL: https://api:8443
+      GATEWAY_LAUNCH_TTL_SECONDS: ${GATEWAY_LAUNCH_TTL_SECONDS:-300}
+      GATEWAY_BROWSER_TICKET_TTL_SECONDS: ${GATEWAY_BROWSER_TICKET_TTL_SECONDS:-300}
       GATEWAY_BROWSER_ALLOWED_ORIGINS: ${GATEWAY_BROWSER_ALLOWED_ORIGINS:?set GATEWAY_BROWSER_ALLOWED_ORIGINS}
       GATEWAY_GUACAMOLE_BROWSER_ORIGIN: ${GATEWAY_GUACAMOLE_BROWSER_ORIGIN:?set GATEWAY_GUACAMOLE_BROWSER_ORIGIN}
       GATEWAY_HANDOFF_ALLOWED_PATHS: ${GATEWAY_HANDOFF_ALLOWED_PATHS:-[]}
@@ -322,6 +339,8 @@ services:
       GATEWAY_DATABASE_NAME: ${GATEWAY_MYSQL_DATABASE:?set GATEWAY_MYSQL_DATABASE}
       GATEWAY_DATABASE_USER: ${GATEWAY_MYSQL_USER:?set GATEWAY_MYSQL_USER}
       GATEWAY_API_BASE_URL: https://api:8443
+      GATEWAY_LAUNCH_TTL_SECONDS: ${GATEWAY_LAUNCH_TTL_SECONDS:-300}
+      GATEWAY_BROWSER_TICKET_TTL_SECONDS: ${GATEWAY_BROWSER_TICKET_TTL_SECONDS:-300}
       GATEWAY_BROWSER_ALLOWED_ORIGINS: ${GATEWAY_BROWSER_ALLOWED_ORIGINS:?set GATEWAY_BROWSER_ALLOWED_ORIGINS}
       GATEWAY_GUACAMOLE_BROWSER_ORIGIN: ${GATEWAY_GUACAMOLE_BROWSER_ORIGIN:?set GATEWAY_GUACAMOLE_BROWSER_ORIGIN}
       GATEWAY_HANDOFF_ALLOWED_PATHS: ${GATEWAY_HANDOFF_ALLOWED_PATHS:-[]}
@@ -385,6 +404,12 @@ services:
   guacamole:
     image: guacamole/guacamole:1.6.0
     restart: unless-stopped
+    # The official image supports MYSQL_PASSWORD_FILE, but local Compose
+    # Secret bind mounts may retain root-only mode.  The controlled wrapper
+    # copies the read-only inputs into a private temporary directory and drops
+    # privileges before invoking the official entrypoint.
+    user: "0:0"
+    entrypoint: ["/bin/bash", "/run/remote-ops/guacamole-entrypoint.sh"]
     environment:
       GUACD_HOSTNAME: guacd
       MYSQL_HOSTNAME: guac-db
@@ -400,6 +425,7 @@ services:
       REMOTE_OPS_SESSION_COOKIE_NAME: remote_ops_browser_session
     secrets: [guac_db_password, extension_key, gateway_tls_ca, guac_connection_catalog]
     volumes:
+      - ${GUACAMOLE_ENTRYPOINT_HOST_PATH:?set GUACAMOLE_ENTRYPOINT_HOST_PATH}:/run/remote-ops/guacamole-entrypoint.sh:ro
       - ${GUACAMOLE_EXTENSION_JAR_HOST_PATH:?set GUACAMOLE_EXTENSION_JAR_HOST_PATH}:/etc/guacamole/extensions/remote-ops-guacamole.jar:ro
     networks: [guac-backend, operator-ingress, guac-extension-control]
     depends_on:

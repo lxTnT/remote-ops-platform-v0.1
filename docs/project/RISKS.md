@@ -47,6 +47,8 @@
 | R-039 | 五项缺陷的本机统一集成尚未取得公司现场证据 | 高 | 中 | 独立 worktree 的静态、脚本和应用测试不能证明公司 Docker runtime、IT egress、批准 Origin、真实 Base 同步或 Guacamole 闭环 | 保留本机 PASS 与公司 PENDING 的边界；后续仅按统一集成提交后的最新 SHA 重建包，在公司 Ubuntu 重新执行 preflight/deploy/status/validate，并收集脱敏 IT、Origin、Base、浏览器和 Proxmox 证据；未取得证据前保持 PENDING | OPEN |
 | R-040 | Windows PowerShell 多行 Docker 命令的 CRLF 破坏离线镜像重建 | 中 | 高 | 个人电脑工作树中的 `.ps1` 使用 CRLF，容器脚本首行被解析为 `cd /\r`，离线重建失败 | 打包器在 Docker 执行前统一将受控容器脚本归一化为 LF，并增加回归门禁；修复后的提交必须重新冻结、重建镜像和唯一 ZIP | MITIGATED |
 | R-041 | 受控公司回传 evidence 被误判为工作树变更 | 中 | 中 | 本机保留的脱敏 `evidence/` 未跟踪材料阻断正式包生成 | 将 evidence 明确列为不进入 ZIP 的本地材料并加入打包器白名单；包内继续执行敏感扫描和文件边界校验 | MITIGATED |
+| R-042 | r6 Guacamole 自动 SSO 与运行时配置仍未形成正式闭环 | 高 | 高 | 公司报告显示 launch/redeem/handoff 通过，但 ticket cookie 过期后仍回到登录页；Guacamole 数据库 Secret、Gateway revoke reason、PVE URL 和 API 出口路由还依赖现场临时修改或未通过 | P2-003H 已完成本机回归与修复，仍须以新包重新执行 P2-003E 全量验收；公司证据取得前保持 OPEN | OPEN |
+| R-043 | 公司现场配置/镜像与源码模板版本漂移 | 中 | 高 | r6 报告认为 helper 或 Nginx location 缺失，但当前主线已包含对应文件；现场可能使用旧镜像、旧 Nginx 配置或手工修改 | 新包 preflight/validate 已增加 helper、模板和运行镜像 revision 证据；现场先核对 SHA/文件内容，再决定是否为代码缺陷；未完成核对前保持 OPEN | OPEN |
 
 ## 风险评审规则
 

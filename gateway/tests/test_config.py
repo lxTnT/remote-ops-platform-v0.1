@@ -26,6 +26,17 @@ def test_controlled_browser_origins_are_explicit_and_equal() -> None:
     assert str(settings.guacamole_browser_origin).rstrip("/") == "https://ops.test"
 
 
+def test_ticket_ttl_defaults_to_the_launch_contract_window() -> None:
+    settings = _settings()
+    assert settings.browser_ticket_ttl_seconds == 300
+    assert settings.browser_ticket_ttl_seconds <= settings.launch_ttl_seconds
+
+
+def test_ticket_ttl_cannot_exceed_launch_ttl() -> None:
+    with pytest.raises(ValidationError, match="browser ticket TTL"):
+        _settings(launch_ttl_seconds=120, browser_ticket_ttl_seconds=121)
+
+
 @pytest.mark.parametrize(
     "overrides",
     [

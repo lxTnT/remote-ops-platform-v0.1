@@ -118,6 +118,25 @@ class Settings(BaseSettings):
             raise ValueError("controlled APP_CORS_ORIGINS has an invalid port") from error
         return self
 
+    @model_validator(mode="after")
+    def validate_proxmox_api_base_url(self) -> "Settings":
+        if self.proxmox_api_base_url is None:
+            return self
+        parsed = urlsplit(str(self.proxmox_api_base_url))
+        if (
+            parsed.scheme.lower() != "https"
+            or not parsed.netloc
+            or parsed.path.rstrip("/") != "/api2/json"
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+            or "?" in str(self.proxmox_api_base_url)
+            or "#" in str(self.proxmox_api_base_url)
+        ):
+            raise ValueError("APP_PROXMOX_API_BASE_URL must include the /api2/json prefix")
+        return self
+
 
 @lru_cache
 def get_settings() -> Settings:

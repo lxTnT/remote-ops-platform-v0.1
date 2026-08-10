@@ -35,7 +35,9 @@ class Settings(BaseSettings):
     # extension evidence is frozen.  Empty is fail-closed for the C contract.
     handoff_allowed_paths: list[str] = Field(default_factory=list)
     launch_ttl_seconds: int = Field(default=300, ge=60, le=3600)
-    browser_ticket_ttl_seconds: int = Field(default=60, ge=15, le=300)
+    # The browser ticket must survive the complete controlled browser handoff,
+    # while remaining bounded by the launch contract below.
+    browser_ticket_ttl_seconds: int = Field(default=300, ge=15, le=300)
     handoff_claim_ttl_seconds: int = Field(default=30, ge=5, le=300)
     redeem_claim_ttl_seconds: int = Field(default=30, ge=5, le=120)
     event_retry_deadline_seconds: int = Field(default=86400, ge=3600, le=172800)
@@ -95,6 +97,12 @@ class Settings(BaseSettings):
         expected = 4 if self.extension_key is not None else 3
         if len(values) != expected:
             raise ValueError("configured gateway/control/event/extension secrets must be distinct")
+        return self
+
+    @model_validator(mode="after")
+    def validate_ticket_ttl_contract(self) -> Settings:
+        if self.browser_ticket_ttl_seconds > self.launch_ttl_seconds:
+            raise ValueError("browser ticket TTL must not exceed launch TTL")
         return self
 
     @model_validator(mode="after")

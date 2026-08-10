@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -329,14 +329,12 @@ def test_http_provider_uses_configured_ca_for_https_get_and_normalizes_payload(
 
 
 def test_http_provider_rejects_non_https_and_malformed_payload(tmp_path) -> None:
-    settings = Settings(
-        database_url=SecretStr("sqlite:///ignored"),
-        proxmox_api_base_url="http://pve.invalid/api2/json",
-        proxmox_api_token=SecretStr("synthetic-secret"),
-    )
-    with pytest.raises(ProxmoxProviderError) as error:
-        HttpProxmoxProvider(settings).get_vm_status(node="node", vm_id=1)
-    assert error.value.reason == ProxmoxFailureReason.NOT_CONFIGURED
+    with pytest.raises(ValidationError, match="api2/json"):
+        Settings(
+            database_url=SecretStr("sqlite:///ignored"),
+            proxmox_api_base_url="http://pve.invalid/api2/json",
+            proxmox_api_token=SecretStr("synthetic-secret"),
+        )
 
     settings = Settings(
         database_url=SecretStr("sqlite:///ignored"),

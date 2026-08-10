@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -50,7 +51,12 @@ class GatewayStore(Protocol):
     ) -> LaunchRecord: ...
 
     def revoke_launch(
-        self, *, launch_reference: str, lease_id: UUID, expires_at: datetime
+        self,
+        *,
+        launch_reference: str,
+        lease_id: UUID,
+        expires_at: datetime,
+        reason: str = "LEASE_RELEASED",
     ) -> None: ...
 
     def get_launch(self, reference: str) -> LaunchRecord | None: ...
@@ -156,7 +162,10 @@ class BrowserRedirect:
     location: str
     ticket: str
     browser_session: str
+    # The logical browser session survives until the launch contract expires;
+    # the one-time ticket has its own shorter, configurable handoff window.
     browser_cookie_max_age: int
+    ticket_cookie_max_age: int
 
 
 @dataclass(frozen=True)
@@ -180,6 +189,12 @@ def _utc(value: datetime) -> datetime:
         if value.tzinfo is None
         else value.astimezone(timezone.utc)
     )
+
+
+def _remaining_seconds(expires_at: datetime) -> int:
+    """Return a safe integer cookie lifetime without truncating a live window."""
+
+    return max(1, math.ceil((_utc(expires_at) - utcnow()).total_seconds()))
 
 
 def _validate_commit_response(
@@ -271,11 +286,18 @@ class GatewayService:
             fingerprint=_canonical_hash(payload),
         )
 
-    def revoke_launch(self, *, launch_reference: str, lease_id: UUID) -> None:
+    def revoke_launch(
+        self,
+        *,
+        launch_reference: str,
+        lease_id: UUID,
+        reason: str = "LEASE_RELEASED",
+    ) -> None:
         self.store.revoke_launch(
             launch_reference=launch_reference,
             lease_id=lease_id,
             expires_at=utcnow() + timedelta(seconds=self.settings.launch_ttl_seconds),
+            reason=reason,
         )
 
     def _check_browser_origin(self, origin: str | None) -> None:
@@ -340,9 +362,8 @@ class GatewayService:
                 location="/v1/browser/handoff",
                 ticket=ticket,
                 browser_session=_opaque(self.settings, f"session:{session.id}"),
-                browser_cookie_max_age=max(
-                    1, int((_utc(existing_ticket.expires_at) - utcnow()).total_seconds())
-                ),
+                browser_cookie_max_age=_remaining_seconds(session.expires_at),
+                ticket_cookie_max_age=_remaining_seconds(existing_ticket.expires_at),
             )
         claim_response = authorization or self.control.authorize(
             lease_id=launch.lease_id,
@@ -431,7 +452,8 @@ class GatewayService:
             location="/v1/browser/handoff",
             ticket=raw_ticket,
             browser_session=_opaque(self.settings, f"session:{session.id}"),
-            browser_cookie_max_age=max(1, int((ticket_row.expires_at - utcnow()).total_seconds())),
+            browser_cookie_max_age=_remaining_seconds(session.expires_at),
+            ticket_cookie_max_age=_remaining_seconds(ticket_row.expires_at),
         )
 
     def redeem(
@@ -515,10 +537,11 @@ class GatewayService:
             launch=launch, attempt_id=attempt_id, operation=Operation.RECONNECT, session=session
         )
         return BrowserRedirect(
-            result.location,
-            result.ticket,
-            browser_cookie,
-            result.browser_cookie_max_age,
+            location=result.location,
+            ticket=result.ticket,
+            browser_session=browser_cookie,
+            browser_cookie_max_age=result.browser_cookie_max_age,
+            ticket_cookie_max_age=result.ticket_cookie_max_age,
         )
 
     def consume_ticket(self, *, raw_ticket: str, browser_cookie: str | None) -> str:

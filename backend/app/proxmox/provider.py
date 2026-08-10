@@ -75,7 +75,17 @@ def _utcnow() -> datetime:
 def _safe_base_url(value: object) -> str:
     raw = str(value).strip()
     parsed = urlsplit(raw)
-    if parsed.scheme.lower() != "https" or not parsed.netloc or parsed.query or parsed.fragment:
+    if (
+        parsed.scheme.lower() != "https"
+        or not parsed.netloc
+        or parsed.path.rstrip("/") != "/api2/json"
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+        or "?" in raw
+        or "#" in raw
+    ):
         raise ProxmoxProviderError(ProxmoxFailureReason.NOT_CONFIGURED)
     return raw.rstrip("/")
 

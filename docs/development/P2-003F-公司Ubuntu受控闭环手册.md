@@ -59,6 +59,9 @@ install -d -m 700 deploy/p2-003/runtime/acceptance deploy/p2-003/runtime/results
 | `P2_003_PROXMOX_EGRESS_EVIDENCE_FILE` | 公司 IT/安全 | 证明仅 API 可到获批 Proxmox HTTPS 出口 | 文件缺失或非 PASS，`validate` 必须失败。 |
 | `P2_003_INGRESS_EGRESS_EVIDENCE_FILE` | 公司 IT/安全 | 证明三个 loopback ingress bridge 未被扩大为任意外联 | 文件缺失或非 PASS，`validate` 必须失败。 |
 | `APP_CORS_ORIGINS`、`GATEWAY_BROWSER_ALLOWED_ORIGINS`、`GATEWAY_GUACAMOLE_BROWSER_ORIGIN` | 平台管理员，取自本手册第 2 节 Nginx HTTPS origin | Cookie 写操作 CSRF、Gateway browser redeem 和 Guacamole redirect 的同源边界 | 三者必须为同一个原始值、单一且无路径的 canonical `https://` origin；前两项必须是单元素 JSON 数组。空值、HTTP、路径、占位符或任意不一致都会使 preflight/config fail closed；不得关闭 CSRF 或 Secure Cookie。 |
+| `APP_PROXMOX_API_BASE_URL` | 平台管理员，填写受控 PVE 地址 | API 容器只读刷新入口 | 必须是 `https://<受控主机>:8006/api2/json`（可带尾斜杠），不得省略 `/api2/json`，不得含 userinfo、query 或 fragment；宿主机可达不等于 API 容器可达。 |
+| `GUACAMOLE_ENTRYPOINT_HOST_PATH` | 平台管理员，指向包内 `deploy/p2-003/scripts/guacamole-entrypoint.sh` | Guacamole Secret 权限兼容包装器 | 必须是包内受控 Bash 文件；wrapper 以 root 读取 root-only Secret，复制到容器临时目录为 `guacamole` 用户 0400 后降权执行官方 entrypoint，不打印或持久化 Secret。 |
+| `GATEWAY_LAUNCH_TTL_SECONDS` / `GATEWAY_BROWSER_TICKET_TTL_SECONDS` | 平台管理员，按受控测试设置 | Gateway launch 与浏览器 ticket 的绝对有效期 | 默认均为 300 秒；ticket 不得超过 launch TTL。redeem/reconnect 的 Cookie `Max-Age` 由实际剩余 TTL 计算；不得用旧的 60 秒固定值覆盖。 |
 | `GATEWAY_HANDOFF_ALLOWED_PATHS` | 平台管理员 | 固定 Gateway handoff 目标 | P2-003E 仅允许 `["/guacamole/"]`。 |
 | `APP_P2_003E_ACCEPTANCE_UI_ENABLED` | 平台管理员 | 只在现场验收期间开启受控登录/浏览器页 | 默认为 `false`；验收结束后设回 `false` 并重建 API。 |
 | `APP_P2_003E_ACCEPTANCE_GATE_TTL_SECONDS` | 平台管理员 | gate 的绝对有效期 | 仅接受 60–3600 秒；默认 900 秒。到期、预检/再次 gate FAIL 或 fixture 变化后，页面必须拒绝 launch。 |

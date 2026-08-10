@@ -179,7 +179,17 @@ class SqlAlchemyStore:
                 return self._launch(existing)
             return self._launch(row)
 
-    def revoke_launch(self, *, launch_reference: str, lease_id: UUID, expires_at: datetime) -> None:
+    def revoke_launch(
+        self,
+        *,
+        launch_reference: str,
+        lease_id: UUID,
+        expires_at: datetime,
+        reason: str = "LEASE_RELEASED",
+    ) -> None:
+        # The API outbox owns the durable business reason; Gateway persistence
+        # only records the revoked launch tombstone and invalidates tickets.
+        del reason
         with self.sessions() as session:
             row = session.scalar(
                 select(LaunchRow)

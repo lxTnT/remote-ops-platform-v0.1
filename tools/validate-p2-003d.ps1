@@ -31,12 +31,20 @@ function Test-SyncWorkerTopology([string]$Text) {
 function Test-ApiTopology([string]$Text) {
     $block = [regex]::Match($Text, '(?ms)^  api:\r?\n.*?(?=^  [A-Za-z0-9_-]+:\r?$|^  sync-worker:)').Value
     if ([string]::IsNullOrWhiteSpace($block)) { return $false }
-    return $block -match 'networks:\s*\[app-db, remote-ops-control, api-ingress, proxmox-egress\]'
+    if ($block -match 'networks:\s*\[app-db, remote-ops-control, api-ingress, proxmox-egress\]') { return $true }
+    return ($block -match '(?ms)^      app-db:\s*\r?\n\s+gw_priority:\s*0\s*$' -and
+        $block -match '(?ms)^      remote-ops-control:\s*\r?\n\s+gw_priority:\s*0\s*$' -and
+        $block -match '(?ms)^      api-ingress:\s*\r?\n\s+gw_priority:\s*0\s*$' -and
+        $block -match '(?ms)^      proxmox-egress:\s*\r?\n\s+gw_priority:\s*100\s*$')
 }
 
 function Test-ProxmoxTopology([string]$Text) {
     if (-not (Test-ApiTopology $Text)) { return $false }
-    return [regex]::Matches($Text, 'networks:\s*\[[^\]]*proxmox-egress[^\]]*\]').Count -eq 1
+    foreach ($service in @('sync-worker','revoke-worker','gateway-migrate','gateway','gateway-worker','guacamole','guac-db','guac-db-init','guacd')) {
+        $block = [regex]::Match($Text, '(?ms)^  ' + [regex]::Escape($service) + ':\r?\n.*?(?=^  [A-Za-z0-9_-]+:\r?$|^volumes:|^networks:|^secrets:)').Value
+        if ($block -match 'proxmox-egress') { return $false }
+    }
+    return $true
 }
 
 function Test-ProxmoxNetworkBlock([string]$Block) {
@@ -77,7 +85,7 @@ foreach ($originVariable in @('APP_CORS_ORIGINS', 'GATEWAY_BROWSER_ALLOWED_ORIGI
 foreach ($egressVariable in @('P2_003_INGRESS_EGRESS_EVIDENCE_FILE', 'P2_003_FEISHU_EGRESS_EVIDENCE_FILE', 'P2_003_RDP_EGRESS_EVIDENCE_FILE', 'P2_003_PROXMOX_EGRESS_EVIDENCE_FILE')) {
     if ($envText -notmatch "(?m)^$egressVariable=") { Fail "$egressVariable is missing from the environment template" }
 }
-foreach ($fixtureVariable in @('P2_003E_FIXTURE_FILE', 'APP_PROXMOX_TIMEOUT_SECONDS', 'APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS', 'APP_FEISHU_BASE_FIELD_MAPPING', 'APP_FEISHU_SYNC_PAGE_SIZE', 'APP_FEISHU_SYNC_TIMEOUT_SECONDS', 'APP_FEISHU_SYNC_MAX_RETRIES', 'APP_FEISHU_SYNC_INTERVAL_SECONDS', 'APP_P2_003E_ACCEPTANCE_UI_ENABLED', 'APP_P2_003E_ACCEPTANCE_GATE_TTL_SECONDS')) {
+foreach ($fixtureVariable in @('P2_003E_FIXTURE_FILE', 'APP_PROXMOX_TIMEOUT_SECONDS', 'APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS', 'APP_FEISHU_BASE_FIELD_MAPPING', 'APP_FEISHU_SYNC_PAGE_SIZE', 'APP_FEISHU_SYNC_TIMEOUT_SECONDS', 'APP_FEISHU_SYNC_MAX_RETRIES', 'APP_FEISHU_SYNC_INTERVAL_SECONDS', 'APP_P2_003E_ACCEPTANCE_UI_ENABLED', 'APP_P2_003E_ACCEPTANCE_GATE_TTL_SECONDS', 'GUACAMOLE_ENTRYPOINT_HOST_PATH')) {
     if ($envText -notmatch "(?m)^$fixtureVariable=") { Fail "$fixtureVariable is missing from the environment template" }
 }
 if ($envText -notmatch '(?m)^GATEWAY_HANDOFF_ALLOWED_PATHS=\[\]\s*$') { Fail 'environment template must fail closed with an empty handoff allowlist' }
@@ -215,6 +223,14 @@ if ($gatewayBlock -notmatch 'networks:\s*\[gateway-db, remote-ops-control, guac-
 $apiBlock = [regex]::Match($composeText, '(?ms)^  api:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^  sync-worker:)').Value
 if ([string]::IsNullOrWhiteSpace($apiBlock)) { Fail 'api service block is missing' }
 if (-not (Test-ProxmoxTopology $composeText)) { Fail 'api/proxmox-egress network topology is not exact' }
+foreach ($priorityContract in @(
+    '(?ms)^      app-db:\r?\n\s+gw_priority:\s*0\s*$',
+    '(?ms)^      remote-ops-control:\r?\n\s+gw_priority:\s*0\s*$',
+    '(?ms)^      api-ingress:\r?\n\s+gw_priority:\s*0\s*$',
+    '(?ms)^      proxmox-egress:\r?\n\s+gw_priority:\s*100\s*$'
+)) {
+    if ($apiBlock -notmatch $priorityContract) { Fail "api default gateway priority contract is missing: $priorityContract" }
+}
 foreach ($proxmoxRuntimeVariable in @('APP_PROXMOX_TIMEOUT_SECONDS', 'APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS')) {
     if ($apiBlock -notmatch [regex]::Escape($proxmoxRuntimeVariable)) { Fail "api does not forward $proxmoxRuntimeVariable" }
 }
@@ -254,6 +270,16 @@ $guacamoleBlock = [regex]::Match($composeText, '(?ms)^  guacamole:\r?\n.*?(?=^  
 if ([string]::IsNullOrWhiteSpace($guacamoleBlock)) { Fail 'guacamole service block is missing' }
 if ($guacamoleBlock -notmatch 'networks:\s*\[guac-backend, operator-ingress, guac-extension-control\]') { Fail 'guacamole network set is not exact' }
 if ($guacamoleBlock -match 'app_db_password|gateway_db_password|gateway_key|control_key|event_key|api_tls_ca') { Fail 'guacamole receives an out-of-scope secret' }
+$guacamoleWrapper = Join-Path $deployDir 'scripts\guacamole-entrypoint.sh'
+if (-not (Test-Path -LiteralPath $guacamoleWrapper -PathType Leaf)) { Fail 'Guacamole Secret wrapper is missing' }
+$guacamoleWrapperText = Get-Content -Raw -LiteralPath $guacamoleWrapper
+foreach ($wrapperContract in @('MYSQL_PASSWORD_FILE=', 'REMOTE_OPS_EXTENSION_KEY_FILE=', 'REMOTE_OPS_GATEWAY_CA_FILE=', 'REMOTE_OPS_CONNECTION_CATALOG_FILE=', 'install -o guacamole -g guacamole -m 0400', 'runuser')) {
+    if ($guacamoleWrapperText -notmatch [regex]::Escape($wrapperContract)) { Fail "Guacamole Secret wrapper contract is missing: $wrapperContract" }
+}
+foreach ($guacamoleServiceContract in @('user: "0:0"', 'entrypoint: ["/bin/bash", "/run/remote-ops/guacamole-entrypoint.sh"]', 'MYSQL_PASSWORD_FILE: /run/secrets/guac_db_password', 'GUACAMOLE_ENTRYPOINT_HOST_PATH')) {
+    if ($guacamoleBlock -notmatch [regex]::Escape($guacamoleServiceContract)) { Fail "Guacamole service Secret contract is missing: $guacamoleServiceContract" }
+}
+if ($ubuntuPreflightText -notmatch 'GUACAMOLE_ENTRYPOINT_HOST_PATH') { Fail 'Ubuntu preflight must validate Guacamole Secret wrapper path' }
 $migrationBlock = [regex]::Match($composeText, '(?ms)^  gateway-migrate:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
 foreach ($forbiddenSecret in @('remote-ops-control','extension_key','api_tls_ca','gateway_tls_ca','api_tls_cert','api_tls_key','proxmox_api_token','proxmox_ca_bundle.crt','guac_db_password','guac_db_root_password','feishu_app_secret','feishu_base_app_token')) {
     if ($migrationBlock -match [regex]::Escape($forbiddenSecret)) { Fail "gateway-migrate has forbidden network or secret: $forbiddenSecret" }
@@ -277,9 +303,8 @@ foreach ($networkName in @('feishu-egress', 'rdp-egress', 'proxmox-egress')) {
 }
 $proxmoxNetworkBlock = [regex]::Match($composeText, '(?ms)^  proxmox-egress:\r?\n.*?(?=^  [A-Za-z0-9_-]+:\r?$|^volumes:|^secrets:)').Value
 if (-not (Test-ProxmoxNetworkBlock $proxmoxNetworkBlock)) { Fail 'proxmox-egress network properties are not fail-closed' }
-$proxmoxMembershipDeclarations = [regex]::Matches($composeText, 'networks:\s*\[[^\]]*proxmox-egress[^\]]*\]').Count
-if ($proxmoxMembershipDeclarations -ne 1) { Fail 'proxmox-egress must have exactly one service member declaration' }
-if (Test-ApiTopology ($composeText.Replace('networks: [app-db, remote-ops-control, api-ingress, proxmox-egress]', 'networks: [app-db, remote-ops-control, api-ingress]'))) { Fail 'api missing-Proxmox-egress negative regression was not detected' }
+$missingProxmoxEgress = [regex]::Replace($composeText, '(?ms)^      proxmox-egress:\r?\n\s+gw_priority:\s*100\r?\n', '')
+if (Test-ApiTopology $missingProxmoxEgress) { Fail 'api missing-Proxmox-egress negative regression was not detected' }
 $wrongProxmoxMember = $composeText.Replace('networks: [app-db, feishu-egress]', 'networks: [app-db, feishu-egress, proxmox-egress]')
 if (Test-ProxmoxTopology $wrongProxmoxMember) { Fail 'wrong Proxmox-egress member negative regression was not detected' }
 $lineBreak = [Environment]::NewLine

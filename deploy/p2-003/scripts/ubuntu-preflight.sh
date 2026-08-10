@@ -37,6 +37,34 @@ env_value() {
   printf '%s' "$value"
 }
 
+# The API provider builds read-only status paths beneath this canonical JSON
+# root.  Reject a host-only URL before Compose starts so a typo cannot silently
+# downgrade the configured Proxmox integration to a provider-unavailable state.
+proxmox_api_base_url="$(env_value APP_PROXMOX_API_BASE_URL)"
+[[ -n "$proxmox_api_base_url" ]] || fail "APP_PROXMOX_API_BASE_URL is empty in .env"
+if ! python3 - "$proxmox_api_base_url" <<'PY'
+import sys
+from urllib.parse import urlsplit
+
+raw = sys.argv[1].strip()
+parsed = urlsplit(raw)
+if (
+    parsed.scheme.lower() != "https"
+    or not parsed.netloc
+    or parsed.path.rstrip("/") != "/api2/json"
+    or parsed.username
+    or parsed.password
+    or parsed.query
+    or parsed.fragment
+    or "?" in raw
+    or "#" in raw
+):
+    raise SystemExit(1)
+PY
+then
+  fail "APP_PROXMOX_API_BASE_URL must be an HTTPS /api2/json root"
+fi
+
 for egress_evidence_key in P2_003_INGRESS_EGRESS_EVIDENCE_FILE P2_003_FEISHU_EGRESS_EVIDENCE_FILE P2_003_RDP_EGRESS_EVIDENCE_FILE P2_003_PROXMOX_EGRESS_EVIDENCE_FILE; do
   [[ -n "$(env_value "$egress_evidence_key")" ]] || fail "$egress_evidence_key is empty in .env"
 done
@@ -46,12 +74,17 @@ resolve_path() {
   if [[ "$value" = /* ]]; then printf '%s' "$value"; else printf '%s/%s' "$ROOT_DIR" "$value"; fi
 }
 
-for key in "${secret_paths[@]}" "${cert_paths[@]}" GUACAMOLE_EXTENSION_JAR_HOST_PATH GUACAMOLE_CONNECTION_CATALOG_HOST_PATH; do
+for key in "${secret_paths[@]}" "${cert_paths[@]}" GUACAMOLE_ENTRYPOINT_HOST_PATH GUACAMOLE_EXTENSION_JAR_HOST_PATH GUACAMOLE_CONNECTION_CATALOG_HOST_PATH; do
   value="$(env_value "$key")"
   [[ -n "$value" ]] || fail "$key is empty in .env"
   path="$(resolve_path "$value")"
   [[ -r "$path" ]] || fail "$key path is not readable"
 done
+
+guacamole_entrypoint_path="$(resolve_path "$(env_value GUACAMOLE_ENTRYPOINT_HOST_PATH)")"
+[[ -r "$guacamole_entrypoint_path" ]] || fail "GUACAMOLE_ENTRYPOINT_HOST_PATH is not readable"
+grep -q '^#!/usr/bin/env bash$' "$guacamole_entrypoint_path" \
+  || fail "GUACAMOLE_ENTRYPOINT_HOST_PATH is not the controlled Bash wrapper"
 
 catalog_path="$(resolve_path "$(env_value GUACAMOLE_CONNECTION_CATALOG_HOST_PATH)")"
 catalog_mode="$(stat -c '%a' "$catalog_path")"
@@ -169,6 +202,19 @@ has_service_network remote-ops-control "$api_networks" || fail "API must join re
 has_service_network api-ingress "$api_networks" || fail "API must join api-ingress"
 has_service_network proxmox-egress "$api_networks" || fail "API must join proxmox-egress"
 if has_service_network guac-backend "$api_networks" || has_service_network rdp-egress "$api_networks" || has_service_network feishu-egress "$api_networks" || has_service_network operator-ingress "$api_networks"; then fail "API must not join Guacamole/operator/Feishu/RDP networks"; fi
+api_gateway_priority() {
+  local network="$1" expected="$2" actual
+  actual="$(awk -v target="$network" '
+    $0 == "      " target ":" {inside=1; next}
+    inside && $0 ~ /^      [A-Za-z0-9_.-]+:/ {exit}
+    inside && $0 ~ /^        gw_priority:/ {sub(/^        gw_priority:[[:space:]]*/, ""); print; exit}
+  ' <<<"$api_networks" | tr -d '\r')"
+  [[ "$actual" == "$expected" ]] || fail "API $network gw_priority must be $expected, got ${actual:-unset}"
+}
+api_gateway_priority app-db 0
+api_gateway_priority remote-ops-control 0
+api_gateway_priority api-ingress 0
+api_gateway_priority proxmox-egress 100
 sync_worker_networks="$(service_block sync-worker)"
 has_service_network app-db "$sync_worker_networks" || fail "sync-worker must join app-db"
 has_service_network feishu-egress "$sync_worker_networks" || fail "sync-worker must join feishu-egress"

@@ -34,6 +34,39 @@ def test_controlled_browser_origin_requires_one_https_origin() -> None:
     assert str(settings.cors_origins[0]).rstrip("/") == "https://ops.test"
 
 
+def test_proxmox_api_base_url_requires_api2_json_prefix() -> None:
+    with pytest.raises(ValidationError, match="api2/json"):
+        Settings(
+            _env_file=None,
+            database_url="sqlite://",
+            proxmox_api_base_url="https://pve.invalid:8006",
+        )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "http://pve.invalid:8006/api2/json",
+        "https:///api2/json",
+        "https://user:pve.invalid:8006/api2/json",
+        "https://pve.invalid:8006/api2/json?",
+        "https://pve.invalid:8006/api2/json#",
+    ],
+)
+def test_proxmox_api_base_url_rejects_non_https_or_empty_query_fragment(value: str) -> None:
+    with pytest.raises(ValidationError, match="api2/json"):
+        Settings(_env_file=None, database_url="sqlite://", proxmox_api_base_url=value)
+
+
+def test_proxmox_api_base_url_accepts_api2_json_prefix() -> None:
+    settings = Settings(
+        _env_file=None,
+        database_url="sqlite://",
+        proxmox_api_base_url="https://pve.invalid:8006/api2/json",
+    )
+    assert str(settings.proxmox_api_base_url).rstrip("/").endswith("/api2/json")
+
+
 @pytest.mark.parametrize(
     "origins",
     [[], ["http://ops.test"], ["https://ops.test/path"], ["https://ops.test?a=1"]],

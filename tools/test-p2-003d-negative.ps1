@@ -68,8 +68,12 @@ try {
     }
 
     $composeText = [IO.File]::ReadAllText($composeCase)
-    Assert-StaticValidatorFails 'API missing proxmox-egress' (
-        $composeText.Replace('networks: [app-db, remote-ops-control, api-ingress, proxmox-egress]', 'networks: [app-db, remote-ops-control, api-ingress]'))
+    $apiProxmoxPriorityPattern = '(?ms)(^  api:\r?\n.*?^      api-ingress:\r?\n        gw_priority: 0\r?\n)(^      proxmox-egress:\r?\n        gw_priority: 100\r?\n)'
+    $apiWithoutProxmox = [regex]::Replace(
+        $composeText,
+        $apiProxmoxPriorityPattern,
+        [System.Text.RegularExpressions.MatchEvaluator]{ param($match) $match.Groups[1].Value })
+    Assert-StaticValidatorFails 'API missing proxmox-egress' $apiWithoutProxmox
     Assert-StaticValidatorFails 'wrong proxmox-egress member' (
         $composeText.Replace('networks: [app-db, feishu-egress]', 'networks: [app-db, feishu-egress, proxmox-egress]'))
     $proxmoxBlockPattern = '(?ms)(^  proxmox-egress:\r?\n.*?)(?=^  [A-Za-z0-9_-]+:\r?$|^volumes:|^secrets:)'

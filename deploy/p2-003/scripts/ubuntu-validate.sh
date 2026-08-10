@@ -17,8 +17,9 @@ fail() {
 }
 
 image_dir="${OFFLINE_IMAGE_DIR:-$ROOT_DIR/offline-images}"
+manifest="$image_dir/MANIFEST.json"
 source_commit="$(tr -d '[:space:]' < "$image_dir/SOURCE-COMMIT.txt")"
-bash "$ROOT_DIR/scripts/validate-image-provenance.sh" loaded "$image_dir/MANIFEST.json" "$source_commit" \
+bash "$ROOT_DIR/scripts/validate-image-provenance.sh" loaded "$manifest" "$source_commit" \
   || fail "loaded image provenance contract was rejected"
 
 [[ -r "$ROOT_DIR/.env" ]] || fail ".env is missing or unreadable"
@@ -273,6 +274,146 @@ api_id="$(container_id api)"
 assert_controlled_egress_network feishu-egress sync-worker "$sync_worker_id"
 assert_controlled_egress_network rdp-egress guacd "$guacd_id"
 assert_controlled_egress_network proxmox-egress api "$api_id"
+
+manifest_image_id() {
+  local image_ref="$1"
+  python3 - "$manifest" "$image_ref" <<'PY'
+import json
+import sys
+
+manifest_path, image_ref = sys.argv[1:]
+with open(manifest_path, encoding="utf-8") as handle:
+    entries = json.load(handle)
+matches = [entry for entry in entries if entry.get("image") == image_ref]
+if len(matches) != 1:
+    raise SystemExit(1)
+image_id = matches[0].get("image_id")
+if not isinstance(image_id, str) or not image_id.startswith("sha256:"):
+    raise SystemExit(1)
+print(image_id)
+PY
+}
+
+assert_runtime_image_provenance() {
+  local service="$1" container_id="$2" image_key="$3" image_ref runtime_id runtime_revision expected_id
+  image_ref="$(env_value "$image_key")"
+  [[ -n "$image_ref" ]] || fail "$image_key is empty in .env"
+  runtime_id="$(docker inspect -f '{{.Image}}' "$container_id" | tr -d '\r')"
+  [[ "$runtime_id" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "$service runtime image ID is unavailable"
+  runtime_revision="$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$container_id" | tr -d '\r')"
+  [[ "$runtime_revision" == "$source_commit" ]] || fail "$service runtime image revision differs from Manifest source commit"
+  expected_id="$(manifest_image_id "$image_ref")" || fail "$service image is absent from Manifest"
+  [[ "$runtime_id" == "$expected_id" ]] || fail "$service runtime image ID differs from Manifest"
+}
+
+assert_runtime_image_provenance api "$api_id" API_IMAGE
+assert_runtime_image_provenance gateway "$gateway_id" GATEWAY_IMAGE
+
+# Compose 2.40.3 supports gw_priority on service network attachments.  The
+# static contract gives proxmox-egress the sole highest priority; this runtime
+# gate proves Docker actually installed the corresponding network gateway as
+# the API container's IPv4 default route.  Host curl success is not enough:
+# the request must leave from the API container itself.
+assert_proxmox_default_route() {
+  local network_name="$1" api_container_id="$2" endpoint_gateway route_hex route_gateway
+  endpoint_gateway="$(docker inspect -f "{{range \$name, \$network := .NetworkSettings.Networks}}{{if eq \$name \"${network_name}\"}}{{\$network.Gateway}}{{end}}{{end}}" "$api_container_id" | tr -d '\r')"
+  [[ "$endpoint_gateway" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    || fail "proxmox-egress API endpoint gateway is missing"
+  route_hex="$(docker exec "$api_container_id" sh -ec 'awk '\''$2 == "00000000" && $3 != "00000000" {print $3; exit}'\'' /proc/net/route' | tr -d '\r')"
+  [[ "$route_hex" =~ ^[0-9A-Fa-f]{8}$ ]] \
+    || fail "API container has no IPv4 default route"
+  route_gateway="$(docker exec "$api_container_id" python -c 'import ipaddress,sys; raw=sys.argv[1]; print(ipaddress.IPv4Address(int.from_bytes(bytes.fromhex(raw), "little")))' "$route_hex" | tr -d '\r')"
+  [[ "$route_gateway" == "$endpoint_gateway" ]] \
+    || fail "API default route does not use proxmox-egress gateway"
+}
+
+proxmox_network_name="$(network_name_for proxmox-egress)"
+assert_proxmox_default_route "$proxmox_network_name" "$api_id"
+
+# Prove the complete in-container path: the running API process must use its
+# mounted PVE CA and token to perform an authenticated read-only HTTPS GET.
+# No URL, token, response body, or certificate material is printed.
+assert_proxmox_container_readonly_get() {
+  local api_container_id="$1"
+  if ! docker exec -i "$api_container_id" python - >/dev/null 2>&1 <<'PY'
+import os
+import ssl
+import urllib.request
+from urllib.parse import urlsplit, urlunsplit
+
+base = os.environ.get("APP_PROXMOX_API_BASE_URL", "").rstrip("/")
+parsed = urlsplit(base)
+if parsed.scheme != "https" or parsed.path.rstrip("/") != "/api2/json":
+    raise SystemExit(1)
+token = open("/run/secrets/proxmox_api_token", encoding="utf-8").read().strip()
+ca_file = os.environ.get("APP_PROXMOX_CA_CERT_FILE", "/run/secrets/proxmox_ca_bundle.crt")
+endpoint = urlunsplit((parsed.scheme, parsed.netloc, parsed.path.rstrip("/") + "/version", "", ""))
+context = ssl.create_default_context(cafile=ca_file)
+request = urllib.request.Request(
+    endpoint,
+    headers={"Accept": "application/json", "Authorization": f"PVEAPIToken={token}"},
+    method="GET",
+)
+with urllib.request.urlopen(request, context=context, timeout=10) as response:
+    if response.status != 200:
+        raise SystemExit(1)
+PY
+  then
+    fail "API container Proxmox read-only HTTPS GET failed"
+  fi
+echo "CHECK: proxmox-container-readonly-get=PASS"
+}
+
+assert_proxmox_container_readonly_get "$api_id"
+
+assert_guacamole_secret_runtime() {
+  local guacamole_container_id="$1" secret_dir_count secret_dir expected_names actual_names
+  secret_dir_count="$(docker exec --user 0 "$guacamole_container_id" sh -ec '
+    find /tmp -maxdepth 1 -type d -name "remote-ops-guacamole-secrets.*" -print | sed "/^[[:space:]]*$/d" | wc -l
+  ' | tr -d '\r')"
+  [[ "$secret_dir_count" == 1 ]] || fail "Guacamole runtime Secret directory count is not exactly one"
+  secret_dir="$(docker exec --user 0 "$guacamole_container_id" sh -ec '
+    find /tmp -maxdepth 1 -type d -name "remote-ops-guacamole-secrets.*" -print -quit
+  ' | tr -d '\r')"
+  [[ -n "$secret_dir" ]] || fail "Guacamole runtime Secret directory is missing"
+  docker exec --user 0 "$guacamole_container_id" sh -ec '
+    set -eu
+    dir="$1"
+    uid="$(id -u guacamole)"
+    gid="$(id -g guacamole)"
+    [ "$(stat -c "%u:%g:%a" "$dir")" = "$uid:$gid:700" ]
+    expected="connection_catalog extension_key gateway_tls_ca guac_db_password"
+    actual="$(find "$dir" -mindepth 1 -maxdepth 1 -type f -printf "%f\n" | sort | tr "\n" " ")"
+    [ "$actual" = "connection_catalog extension_key gateway_tls_ca guac_db_password " ]
+    for name in $expected; do
+      [ "$(stat -c "%u:%g:%a" "$dir/$name")" = "$uid:$gid:400" ]
+    done
+  ' sh "$secret_dir" >/dev/null 2>&1 || fail "Guacamole runtime Secret ownership/mode contract failed"
+  docker exec --user guacamole "$guacamole_container_id" sh -ec '
+    dir="$(find /tmp -maxdepth 1 -type d -name "remote-ops-guacamole-secrets.*" -print -quit)"
+    [ -n "$dir" ]
+    for secret in "$dir"/*; do test -r "$secret"; done
+  ' >/dev/null 2>&1 || fail "Guacamole user cannot read normalized runtime Secret files"
+  echo "CHECK: guacamole-secret-runtime=PASS"
+}
+
+guacamole_id="$(container_id guacamole)"
+assert_guacamole_secret_runtime "$guacamole_id"
+
+# The one-shot sync command must use the image-delivered helper, not rely on a
+# host-side workaround.  Check both executable permission and a no-output
+# invocation that proves the helper can load the controlled DB environment.
+assert_runtime_env_helper() {
+  local worker_id="$1"
+  docker exec "$worker_id" test -x /usr/local/bin/remote-ops-runtime-env \
+    || fail "sync-worker runtime helper is missing or not executable"
+  docker exec "$worker_id" /usr/local/bin/remote-ops-runtime-env \
+    python -c 'import os,sys; value=os.environ.get("APP_DATABASE_URL", ""); sys.exit(0 if value.startswith("mysql+pymysql://") else 1)' \
+    >/dev/null \
+    || fail "sync-worker runtime helper could not load the controlled runtime environment"
+}
+
+assert_runtime_env_helper "$sync_worker_id"
 
 host_port_bindings() {
   local id="$1"

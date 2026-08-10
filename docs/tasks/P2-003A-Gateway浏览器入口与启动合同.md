@@ -183,7 +183,7 @@ API 侧幂等键仍是“租约 + `idempotency_key`”。相同租约和相同�
   | 参数 | 默认值 | 安全约束 |
   |---|---:|---|
   | `guacamole_launch_ttl_seconds` | 300 秒（现有设置） | 60～3600 秒；不因重放延长 |
-  | `browser_ticket_ttl_seconds` | 60 秒 | 不得超过剩余 launch TTL；建议配置范围 15～300 秒 |
+  | `browser_ticket_ttl_seconds` | 300 秒 | 不得超过剩余 launch TTL；建议配置范围 15～300 秒 |
   | `redeem_claim_ttl_seconds` | 30 秒 | 建议配置范围 5～120 秒；过期立即无效 |
   | `event_retry_deadline_seconds` | 86400 秒 | 建议配置范围 3600～172800 秒；只影响投递，不改变租约 |
   | `event_worker_lease_seconds` | 30 秒 | 必须大于单次 API timeout；过期 lease 可抢占 |

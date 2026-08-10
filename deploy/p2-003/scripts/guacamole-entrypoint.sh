@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Guacamole 1.6.0 supports the MYSQL_PASSWORD_FILE environment-property
+# contract. Docker Compose may bind a local Secret with mode 0600 and root
+# ownership, so this tiny wrapper deliberately starts as root, copies all
+# read-only runtime inputs into a private container-temporary directory owned
+# by the guacamole user, and then drops privileges before invoking the official
+# entrypoint. The official MYSQL_PASSWORD_FILE contract is retained; only its
+# path is redirected to a readable temporary file. Nothing is written to a host
+# mount, image layer, log, command argument, or ordinary environment template.
+
+secret_file=/run/secrets/guac_db_password
+if [[ ! -r "$secret_file" ]]; then
+  echo 'remote-ops-guacamole-entrypoint: database Secret is missing or unreadable' >&2
+  exit 78
+fi
+
+if [[ -z "$(tr -d '\r\n' < "$secret_file")" ]]; then
+  echo 'remote-ops-guacamole-entrypoint: database Secret is empty' >&2
+  exit 78
+fi
+
+runtime_dir="$(mktemp -d /tmp/remote-ops-guacamole-secrets.XXXXXXXXXX)"
+chmod 0700 "$runtime_dir"
+chown guacamole:guacamole "$runtime_dir"
+cleanup() {
+  rm -rf -- "$runtime_dir"
+}
+trap cleanup EXIT
+
+copy_runtime_file() {
+  local source_path="$1" target_name="$2" target_path="$runtime_dir/$2"
+  if [[ ! -r "$source_path" ]]; then
+    echo 'remote-ops-guacamole-entrypoint: runtime input is missing or unreadable' >&2
+    exit 78
+  fi
+  install -o guacamole -g guacamole -m 0400 "$source_path" "$target_path"
+  printf '%s' "$target_path"
+}
+
+# The extension reads these paths after the process has dropped privileges.
+# Local Compose Secret bind mounts can retain root-only mode, so do not pass
+# their host paths directly into the non-root Java process.
+export REMOTE_OPS_EXTENSION_KEY_FILE="$(copy_runtime_file /run/secrets/extension_key extension_key)"
+export REMOTE_OPS_GATEWAY_CA_FILE="$(copy_runtime_file /run/secrets/gateway_tls_ca gateway_tls_ca)"
+export REMOTE_OPS_CONNECTION_CATALOG_FILE="$(copy_runtime_file /run/secrets/guac_connection_catalog connection_catalog)"
+export MYSQL_PASSWORD_FILE="$(copy_runtime_file "$secret_file" guac_db_password)"
+
+# Compose retains the official image Cmd when an entrypoint is overridden, so
+# remove that duplicate command if it is supplied.  No caller-controlled shell
+# string is evaluated.
+if [[ "${1:-}" == "/opt/guacamole/bin/entrypoint.sh" ]]; then
+  shift
+fi
+
+child_pid=0
+forward_signal() {
+  if (( child_pid > 0 )); then
+    kill -TERM "$child_pid" 2>/dev/null || true
+  fi
+}
+trap forward_signal INT TERM
+
+runuser --preserve-environment --user guacamole -- \
+  /opt/guacamole/bin/entrypoint.sh "$@" &
+child_pid=$!
+set +e
+wait "$child_pid"
+status=$?
+set -e
+trap - INT TERM
+exit "$status"

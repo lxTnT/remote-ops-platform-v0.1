@@ -126,7 +126,7 @@ def _register_routes(application: FastAPI, settings: Settings, service: GatewayS
             secure=settings.browser_cookie_secure,
             httponly=True,
             samesite="strict",
-            max_age=settings.browser_ticket_ttl_seconds,
+            max_age=result.ticket_cookie_max_age,
             path="/",
         )
         no_store(redirect)
@@ -159,7 +159,7 @@ def _register_routes(application: FastAPI, settings: Settings, service: GatewayS
             secure=settings.browser_cookie_secure,
             httponly=True,
             samesite="strict",
-            max_age=settings.browser_ticket_ttl_seconds,
+            max_age=result.ticket_cookie_max_age,
             path="/",
         )
         no_store(redirect)

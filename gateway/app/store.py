@@ -184,7 +184,18 @@ class MemoryStore:
             )
             return self.launches[launch_reference]
 
-    def revoke_launch(self, *, launch_reference: str, lease_id: UUID, expires_at: datetime) -> None:
+    def revoke_launch(
+        self,
+        *,
+        launch_reference: str,
+        lease_id: UUID,
+        expires_at: datetime,
+        reason: str = "LEASE_RELEASED",
+    ) -> None:
+        # The Gateway consumes the controlled reason at its HTTP boundary.  A
+        # launch row only needs the terminal state; the API outbox remains the
+        # durable source of the business release reason.
+        del reason
         with self.lock:
             existing = self.launches.get(launch_reference)
             if existing is not None and existing.lease_id != lease_id:

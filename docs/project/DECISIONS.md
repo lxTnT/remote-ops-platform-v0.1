@@ -53,6 +53,8 @@
 | D-045 | ACCEPTED | P2-003浏览器 origin 使用三变量精确、HTTPS、fail-closed 初始化契约 | `APP_CORS_ORIGINS` 与 `GATEWAY_BROWSER_ALLOWED_ORIGINS` 各含一个 JSON origin，并与 `GATEWAY_GUACAMOLE_BROWSER_ORIGIN` 原始值完全一致；三者无路径且必须为 canonical `https://` origin。Compose、preflight 和 Backend/Gateway controlled config 同时校验；`.env.example` 只含保留占位符，真实批准 origin、证书 SAN、Nginx 与浏览器闭环仍由 P2-003E 公司现场待验证。 |
 | D-046 | ACCEPTED（本机实现；现场待验证） | P2-003F 缺陷 #4 为 API 增加独立 Proxmox egress | 仅 API 加入非 internal bridge，显式 `masquerade=true`、`ICC=false`；不复用 Feishu/RDP egress，不加入 Guacamole/Gateway DB 网络。静态、preflight 和 runtime 元数据缺陷均 fail closed；Docker 成员不等于 IT/主机防火墙 allowlist，需公司脱敏 Proxmox egress 证据，详见 ADR-0043。 |
 | D-047 | ACCEPTED（本机集成；现场待验证） | P2-003F 五项公司验证缺陷统一以 `2bccd6a` 为基线整合 | admin-cli TTY、浏览器 Origin、sync-now runtime-env、OPERATOR `name` 和 API Proxmox egress 必须共同保留；重叠文件按合同合并并经本机静态/负向/相关测试验证。该集成不生成交付包，不替代公司 Ubuntu、IT、真实 Base 或 Guacamole 证据。 |
+| D-048 | ACCEPTED（范围冻结；实现与现场待验证） | P2-003H 统一处理 r6 现场剩余缺陷 | 将 Proxmox 出口默认路由与 URL 合同、Guacamole Secret/数据库密码启动边界、Gateway revoke reason、ticket cookie TTL 和容器内 helper 证据纳入同一修复批次；公司现场 Nginx/helper 若与当前源码不一致先按版本漂移核对，不把临时修改直接视为源码修复。全部实现、测试、审查和台账冻结后只生成一个新最终 ZIP；P2-003E 在新包上重新执行完整闭环。 |
+| D-049 | ACCEPTED（本机实现；公司待复验） | P2-003H 本机修复保持 fail-closed 的运行时证据边界 | API 仅通过显式 `proxmox-egress` 获得默认出口；PVE URL 在配置、provider、preflight 和容器内只读 GET 中统一要求 HTTPS `/api2/json`；Guacamole wrapper 保留官方 `MYSQL_PASSWORD_FILE` 合同，仅规范 root-only Secret 到临时 `guacamole` 用户只读文件；Gateway revoke reason 和 ticket TTL 合同由测试锁定。上述结果只代表个人电脑本机实现和门禁通过，必须以最新冻结 SHA 重建唯一 ZIP并在公司 Ubuntu/PVE/Guacamole 现场复验。 |
 
 ## 待决策事项
 
