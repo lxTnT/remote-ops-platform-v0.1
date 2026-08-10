@@ -54,7 +54,7 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
 - P2-003 已按D-034拆分为P2-003A～F：应用侧窄协议 provider、Gateway票据/事件服务、Guacamole 1.6.0生产扩展和Compose/离线交付门禁已形成。公司 Ubuntu 执行旧候选时暴露的入口、迁移、Schema和验证器问题已纳入ADR-0038/D-038，真实飞书/RDP最小egress、Nginx HTTPS、空库Fixture、短时效服务端readiness gate和cookie-only handoff由P2-003F补齐。2026-08-08 P2-003F累计规格/规范复审及Java、后端、Gateway、MySQL 8.4冻结前门禁通过，D-041/D-042与ADR-0041已接受，P2-003E前置阻塞解除。旧候选及现场临时修改全部作废；当前仅允许绑定最新冻结提交生成一个最终ZIP。本机结果不替代公司Ubuntu `validate`、IT证据或P2-003E真实闭环。
 - P2-003已以r10在公司Ubuntu完成无包外修改的洁净验收及补验；API、Gateway、Guacamole SSO、RDP、事件、释放、错误请求、超时/TLS/重启、rollback/redeploy全部通过。RDP测试证书例外由R-045/R-048单独跟踪。
 - 项目复盘确认P2-003E使用的受控验收页不是正式Vue产品前端；FE-001仅完成登录、医院目录/详情、远程环境配置和同步状态。
-- Phase 2剩余前端工作按`FE-002 普通用户工作空间闭环 → P2-004 管理看板/审计 → FE-003 用户管理 → FE-004 正式部署与公司联调`推进。FE-002优先；P2-004与FE-003在共享契约冻结后可分工；只在全部功能和交付范围冻结后由FE-004生成一个最终ZIP。
+- Phase 2前端工作按`FE-002 普通用户工作空间闭环 → P2-004 管理看板/审计 → FE-003 用户管理 → FE-004 正式部署与公司联调`推进。FE-002、P2-004、FE-003 已完成本机实现和审查，状态为`LOCAL_DONE / COMPANY_PENDING`；当前进入 FE-004。只在全部功能和交付范围冻结后由FE-004生成一个最终ZIP。
 
 ## 阶段控制原则
 

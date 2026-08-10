@@ -61,6 +61,7 @@
 | D-053 | ACCEPTED（本机实现；公司待复验） | P2-003 readiness 必须绑定运行中 Guacamole 实际 catalog | r8 的 extension redeem 409 与 catalog 在 gate/launch 后变化一致；保留 `GUACAMOLE_CATALOG_BINDING_MISMATCH` fail-closed。precheck/gate 先比较主机 catalog 与运行中 Guacamole 文件且不输出摘要；任何变化均要求 reload、fresh precheck/gate 和全新 launch/ticket。当前不接受 `ignore-cert`，证书例外需另行安全决策，详见 ADR-0045。 |
 | D-054 | ACCEPTED（短期例外；r10实现待完成） | P2受控测试短期允许catalog使用`ignore-cert=true` | 仅限公司内网、指定脱敏Windows测试VM、TEST/DEDICATED环境和最小权限账号；必须保持`security=nla`，不适用于医院、预生产或生产。须在源码allowlist、测试和r10包中正式实现，不再允许现场修改Python/Shell或容器挂载；catalog变更仍执行reload、fresh gate和新ticket。受信任证书具备后移除，详见ADR-0046。 |
 | D-055 | ACCEPTED | Phase 2正式前端拆分为FE-002、P2-004、FE-003和FE-004 | P2-003E受控验收页只证明API/Gateway/Guacamole/RDP链路，不是产品前端；FE-001仅含登录、医院目录/详情、远程环境配置和同步状态。先实现FE-002普通用户连接闭环，再实现P2-004管理看板/审计与FE-003用户管理，最后由FE-004统一完成前端镜像、同源部署、单一ZIP和公司联调；范围冻结前不生成正式包。 |
+| D-056 | ACCEPTED（本机实现；公司待验收） | FE-002、P2-004、FE-003 统一进入 FE-004 最终交付 | 三项功能的代码、测试、接口合同和本机审查已完成，统一由 FE-004 冻结部署范围、生成唯一最终ZIP并执行公司浏览器验收；不生成中间交付包，最终包绑定最新完整提交。 |
 
 ## 待决策事项
 

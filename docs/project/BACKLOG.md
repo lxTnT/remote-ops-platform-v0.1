@@ -79,10 +79,10 @@ Phase 0已按D-024退出：
 | P2-003I | P1 | r7/r8现场缺陷补丁与Guacamole事件幂等回放 | P2-003I实现 / 项目经理复审 | DONE | 本机红绿回归和审查已完成：Compose `{}`/`null`/空值归一化、Guacamole密码子进程边界、事件幂等与冲突门禁均保留；r9公司功能证据已取得，洁净交付转P2-003K/r10 |
 | P2-003J | P1 | r8 catalog 绑定409诊断与运行态门禁 | P2-003J实现 / 项目经理复审 | DONE | r8为PARTIAL PASS；本机公开HTTP门禁证明一致摘要200、变化摘要409。主机/运行Guacamole catalog一致性检查已通过正负回归，任何变化强制reload、fresh gate和新ticket；D-054只改变受控allowlist，不改变绑定顺序 |
 | P2-003K | P1 | r9证书例外固化、镜像标签修复与r10洁净交付 | P2-003K实现 / 项目经理复审 | DONE | 本机实现/审查/发布门禁及公司 r10 无包外修改洁净复验完成；ImageTag、Manifest、SOURCE-COMMIT、JAR、ZIP/SHA一致，证书例外仅限受控 TEST/DEDICATED/NLA |
-| FE-002 | P0 | 普通用户工作空间前端闭环 | Phase 2前端/后端集成任务 | TODO | 已形成任务书；补齐正式页面的申请、launch/redeem/handoff、我的会话、续用、重连和释放；不复用P2-003E验收Fixture |
-| P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | TODO | 已形成任务书；依赖P2-001/P2-002/P2-003事实来源及FE-002查询合同，复用现有强制释放 |
-| FE-003 | P1 | 管理员本地用户管理页面 | Phase 2前端任务 | TODO | 已形成任务书；为INT-004已有创建、启停、解锁、重置密码和角色API提供正式管理页面 |
-| FE-004 | P0 | 正式前端部署与公司联调 | 前端交付/公司执行任务 | TODO | 依赖FE-002/P2-004/FE-003全部冻结；新增正式前端离线镜像、同源Nginx路由、统一ZIP和公司浏览器闭环验收 |
+| FE-002 | P0 | 普通用户工作空间前端闭环 | Phase 2前端/后端集成任务 | LOCAL_DONE / COMPANY_PENDING | 本机实现、测试、接口合同和审查已通过；公司现场验收统一纳入FE-004最终包 |
+| P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | LOCAL_DONE / COMPANY_PENDING | 本机实现、测试、接口合同和审查已通过；公司现场验收统一纳入FE-004最终包 |
+| FE-003 | P1 | 管理员本地用户管理页面 | Phase 2前端任务 | LOCAL_DONE / COMPANY_PENDING | 本机实现、测试和审查已通过；公司现场验收统一纳入FE-004最终包 |
+| FE-004 | P0 | 正式前端部署与公司联调 | 前端交付/公司执行任务 | READY_FOR_IMPLEMENTATION | 三项功能范围已冻结；负责正式前端离线镜像、同源Nginx路由、统一Compose、唯一ZIP和公司浏览器闭环验收 |
 
 ## 待用户提供
 
