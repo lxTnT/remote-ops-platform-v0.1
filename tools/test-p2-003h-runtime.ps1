@@ -9,6 +9,7 @@ $validate = Get-Content -Raw -LiteralPath (Join-Path $repo 'deploy/p2-003/script
 $wrapperPath = Join-Path $repo 'deploy/p2-003/scripts/guacamole-entrypoint.sh'
 $runtimeRegressionPath = Join-Path $repo 'tools/test-p2-003h-guacamole-runtime.ps1'
 $priorityFixturePath = Join-Path $repo 'tools/test-p2-003i-priority.sh'
+$catalogBindingFixturePath = Join-Path $repo 'tools/test-p2-003j-catalog-binding.sh'
 
 function Require-Text([string]$Text, [string]$Needle, [string]$Message) {
     if (-not $Text.Contains($Needle)) { throw $Message }
@@ -53,6 +54,7 @@ Require-Text $guacamole 'MYSQL_PASSWORD_FILE: /run/secrets/guac_db_password' 'Gu
 if (-not (Test-Path -LiteralPath $wrapperPath -PathType Leaf)) { throw 'Guacamole Secret wrapper script is missing' }
 if (-not (Test-Path -LiteralPath $runtimeRegressionPath -PathType Leaf)) { throw 'Guacamole runtime regression script is missing' }
 if (-not (Test-Path -LiteralPath $priorityFixturePath -PathType Leaf)) { throw 'Compose priority fixture test is missing' }
+if (-not (Test-Path -LiteralPath $catalogBindingFixturePath -PathType Leaf)) { throw 'Guacamole catalog binding fixture test is missing' }
 $runtimeRegression = Get-Content -Raw -LiteralPath $runtimeRegressionPath
 Require-Text $runtimeRegression 'missing Secret' 'Guacamole runtime regression does not cover missing Secret'
 Require-Text $runtimeRegression '0:0' 'Guacamole runtime regression does not cover root'

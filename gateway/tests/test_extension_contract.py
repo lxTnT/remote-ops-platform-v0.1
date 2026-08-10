@@ -257,6 +257,99 @@ def test_extension_redeem_http_response_is_authenticated_and_narrow() -> None:
     }
 
 
+def test_sql_store_browser_handoff_allows_extension_ticket_redeem(tmp_path) -> None:
+    database_url = f"sqlite+pysqlite:///{(tmp_path / 'gateway-extension-redeem.db').as_posix()}"
+    store = SqlAlchemyStore(database_url)
+    store.initialize_schema()
+    service, _store = make_extension_service(store, database_url=database_url)
+    launch_reference = f"remote-launch:{uuid4()}"
+    service.issue_launch(
+        connection_id="workspace-connection-sql-01",
+        lease_id=uuid4(),
+        launch_reference=launch_reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        catalog_digest=CATALOG_DIGEST,
+    )
+    client = TestClient(create_app(service.settings, configured_service=service))
+
+    try:
+        browser_redeem = client.post(
+            "/v1/browser/redeem",
+            json={"launch_reference": launch_reference, "redeem_attempt_id": str(uuid4())},
+            headers={"Origin": "https://ops.test"},
+            follow_redirects=False,
+        )
+        assert browser_redeem.status_code == 303
+        handoff = client.get("/v1/browser/handoff", follow_redirects=False)
+        assert handoff.status_code == 303
+
+        extension_redeem = client.post(
+            "/v1/extension/redeem",
+            json={
+                "browser_ticket": client.cookies.get("remote_ops_guacamole_ticket"),
+                "browser_session": client.cookies.get("remote_ops_browser_session"),
+                "catalog_digest": CATALOG_DIGEST,
+            },
+            headers={
+                "X-Guacamole-Extension-Key": service.settings.extension_key.get_secret_value()
+            },
+        )
+
+        assert extension_redeem.status_code == 200
+        assert extension_redeem.json()["connection_id"] == "workspace-connection-sql-01"
+    finally:
+        store.engine.dispose()
+
+
+def test_sql_store_extension_redeem_rejects_catalog_changed_after_handoff(tmp_path) -> None:
+    database_url = f"sqlite+pysqlite:///{(tmp_path / 'gateway-catalog-mismatch.db').as_posix()}"
+    store = SqlAlchemyStore(database_url)
+    store.initialize_schema()
+    service, _store = make_extension_service(store, database_url=database_url)
+    launch_reference = f"remote-launch:{uuid4()}"
+    service.issue_launch(
+        connection_id="workspace-connection-sql-02",
+        lease_id=uuid4(),
+        launch_reference=launch_reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        catalog_digest=CATALOG_DIGEST,
+    )
+    client = TestClient(create_app(service.settings, configured_service=service))
+
+    try:
+        browser_redeem = client.post(
+            "/v1/browser/redeem",
+            json={"launch_reference": launch_reference, "redeem_attempt_id": str(uuid4())},
+            headers={"Origin": "https://ops.test"},
+            follow_redirects=False,
+        )
+        assert browser_redeem.status_code == 303
+        assert client.get("/v1/browser/handoff", follow_redirects=False).status_code == 303
+
+        extension_redeem = client.post(
+            "/v1/extension/redeem",
+            json={
+                "browser_ticket": client.cookies.get("remote_ops_guacamole_ticket"),
+                "browser_session": client.cookies.get("remote_ops_browser_session"),
+                "catalog_digest": "b" * 64,
+            },
+            headers={
+                "X-Guacamole-Extension-Key": service.settings.extension_key.get_secret_value()
+            },
+        )
+
+        assert extension_redeem.status_code == 409
+        assert extension_redeem.json() == {
+            "error": {
+                "code": "GUACAMOLE_CATALOG_BINDING_MISMATCH",
+                "message": "Guacamole catalog binding failed",
+                "details": None,
+            }
+        }
+    finally:
+        store.engine.dispose()
+
+
 def test_extension_disconnect_uses_the_same_ticket_mapping_and_deduplicates() -> None:
     service, _store, _control, _lease_id, launch_reference = _issued_service()
     redirect = service.redeem(

@@ -105,6 +105,15 @@ foreach ($fixtureContract in @('--profile acceptance', 'p2-003e-readiness', '--n
     if ($fixturePrecheckText -notmatch [regex]::Escape($fixtureContract)) { Fail "P2-003E fixture precheck must only orchestrate application readiness: $fixtureContract" }
 }
 if ($fixturePrecheckText -match 'SELECT |mysql_scalar|app-mysql') { Fail 'P2-003E Shell precheck must not query the database directly' }
+$catalogBindingVerifier = Join-Path $deployDir 'scripts\verify-guacamole-catalog-binding.sh'
+if (-not (Test-Path -LiteralPath $catalogBindingVerifier)) { Fail 'running Guacamole catalog binding verifier is missing' }
+$catalogBindingVerifierText = Get-Content -Raw -LiteralPath $catalogBindingVerifier
+foreach ($catalogBindingContract in @('REMOTE_OPS_CONNECTION_CATALOG_FILE', 'sha256sum', 'Guacamole must be running', 'reload-guacamole-catalog', 'guacamole-running-catalog-matches-host')) {
+    if ($catalogBindingVerifierText -notmatch [regex]::Escape($catalogBindingContract)) { Fail "running Guacamole catalog binding contract is missing: $catalogBindingContract" }
+}
+foreach ($readinessText in @($fixturePrecheckText, $acceptanceGateText)) {
+    if ($readinessText -notmatch 'verify-guacamole-catalog-binding\.sh') { Fail 'P2-003E readiness entrypoints must reject a stale running Guacamole catalog' }
+}
 $deployGitIgnore = Get-Content -Raw -LiteralPath (Join-Path $deployDir '.gitignore')
 if ($deployGitIgnore -notmatch '(?m)^runtime/p2-003e-fixture\.env\r?$') { Fail 'P2-003E company fixture is not ignored' }
 $composeText = Get-Content -Raw -LiteralPath $compose

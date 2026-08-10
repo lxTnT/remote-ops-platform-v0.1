@@ -2,8 +2,8 @@
 
 更新时间：2026-08-10
 总体状态：Phase 0 PASS WITH FOLLOW-UP（已退出）
-当前阶段：Phase 2 — 工作空间闭环（P2-003I本机补丁中，P2-003E等待r9公司复验）
-健康度：红色（r7核心闭环通过但暴露交付包缺陷；r8复验又发现`has_service_network`拒绝Compose `{}`；P2-003I需重新冻结并生成r9，Windows VM自签名证书仍为公司配置跟进；P2-003E保持`IN_PROGRESS / PENDING_COMPANY_REVALIDATION`，不得写成完成）
+当前阶段：Phase 2 — 工作空间闭环（P2-003I/J本机完成，冻结并生成r9；P2-003E等待公司复验）
+健康度：红色（r8为`PARTIAL PASS`：`has_service_network`缺陷已本机修复；extension redeem 409归因于catalog在readiness/launch后变化并触发预期绑定门禁。P2-003I/J需冻结并重新生成r9，Windows VM证书仍为公司配置跟进；P2-003E保持`IN_PROGRESS / PENDING_COMPANY_REVALIDATION`，不得写成完成）
 
 ## 已完成
 
@@ -63,7 +63,7 @@
 
 1. 完成 INT-004 本地账号认证与用户管理，并在公司 Ubuntu 以脱敏管理员账号完成登录/管理员API验证。
 2. 基于最新主线提交重新生成 P2-002 交付包；在公司 Ubuntu/受控环境执行容器 CA 加载、容器内 HTTPS、Proxmox 只读 Token、单 VM 刷新和 fail-closed 现场验证。
-3. P2-003当前无有效交付包；完成 P2-003I 修复并冻结后，按最新完整SHA生成唯一 r9，传输前核对ZIP外层SHA和`SOURCE-COMMIT.txt`。然后由P2-003E在公司Ubuntu执行`preflight`/`deploy`/`status`/`validate`、真实Base同步、受控Fixture、IT egress证据、Nginx HTTPS与真实Guacamole连接/断开/重试/释放及拒绝路径。
+3. P2-003当前无有效交付包；完成 P2-003I/J 修复并冻结后，按最新完整SHA生成唯一 r9，传输前核对ZIP外层SHA和`SOURCE-COMMIT.txt`。然后由P2-003E在公司Ubuntu执行`preflight`/`deploy`/`status`/`validate`、真实Base同步、受控Fixture、catalog reload与运行态绑定、IT egress证据、Nginx HTTPS与真实Guacamole连接/断开/重试/释放及拒绝路径。
 4. 正式上架后按最终报告第9节执行换IP强制复验，并在医院联调前关闭D-024所列FOLLOW_UP门禁。
 
 本轮验证安排已固化到 `docs/development/P2-CONTROLLED-VALIDATION-PLAN.md`，执行顺序为：交付包/数据库 → Proxmox只读状态 → Guacamole会话闭环。当前默认 Guacamole provider 未接入受控 gateway 时必须保持 fail-closed，不能把无配置或 Fake 结果写成真实连接通过。
@@ -120,6 +120,7 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - 2026-08-10 组包时发现本机受控脱敏 `evidence/` 被错误视为待提交变更；已将其加入“本地保留、不得进入 ZIP”的打包白名单，并补充 PowerShell 5.1 回归门禁。
 - 2026-08-10 公司 r7 回传确认核心链路通过（launch/redeem/handoff/Guacamole SSO/guacd连接尝试/lease状态机），但列出三个交付包缺陷：preflight `gw_priority` 渲染解析、Guacamole `MYSQL_PASSWORD` 子进程环境和 Gateway extension events 409；Windows VM 自签名证书为公司配置跟进。已创建 P2-003I；由于产生新源码提交，r7 镜像/Manifest/JAR/ZIP全部失效，完成修复、复审和台账冻结后才生成唯一 r8 包。
 - 2026-08-10 r8 公司复验补充发现：`api_gateway_priority` 已识别 Compose 渲染的 `{}`，但 `has_service_network` 仍拒绝 `app-db: {}`，`preflight` 需要现场临时修改正则才能通过。该问题属于 P2-003I 同一网络解析合同的遗漏，已补红绿回归并修复；r8 镜像/Manifest/JAR/ZIP全部失效，完成台账冻结后必须生成唯一 r9 包。不得把临时现场修改作为源码证据。
+- 2026-08-10 r8 公司完整报告结论为 `PARTIAL PASS`：部署、同步、PVE、readiness、browser redeem/handoff 和 Guacamole 数据库认证通过，extension redeem 返回409且RDP未到达。本机 SQL/HTTP 回归证明一致 catalog 摘要返回200，变更后返回 `GUACAMOLE_CATALOG_BINDING_MISMATCH` 409；结合现场在 gate 后加入证书参数，按 D-053/ADR-0045 保留 fail-closed，并新增运行 Guacamole catalog 与主机 catalog 一致性门禁。P2-003E仍待 r9 公司复验。
 
 ## 本周建议结果
 

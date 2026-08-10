@@ -1,12 +1,12 @@
 # P2-003F 公司 Ubuntu 受控闭环手册
 
-状态：`PENDING_COMPANY_REVALIDATION（P2-003I 本机补丁；等待 r9 公司复验）`
+状态：`PENDING_COMPANY_REVALIDATION（P2-003I/J 本机补丁；等待 r9 公司复验）`
 适用环境：公司 Ubuntu 24.04、公司工作机浏览器、当前 P2-003 Compose 项目
-最后本地验证：2026-08-10；P2-003I 红绿回归、origin 静态/负向、Backend/Gateway controlled config、
+最后本地验证：2026-08-10；P2-003I/J 红绿回归、origin 静态/负向、Backend/Gateway controlled config、
 sync-now runtime-env、bootstrap-admin TTY、OPERATOR 字段、Proxmox egress、PowerShell
 5.1 静态门禁和 Compose 契约检查通过。
-前置任务：P2-003D/P2-003F/P2-003I 本机门禁已完成；公司 r7 报告确认核心闭环通过但暴露三项
-交付包缺陷，r7 因主线变化失效；r8 复验又发现网络成员解析遗漏，P2-003E 必须以 P2-003I
+前置任务：P2-003D/P2-003F/P2-003I/J 本机门禁已完成；公司 r7 报告确认核心闭环通过但暴露三项
+交付包缺陷，r7 因主线变化失效；r8 复验又发现网络成员解析遗漏及 catalog 绑定 409，P2-003E 必须以 P2-003I/J
 修复后的最新冻结提交重新生成唯一 r9 包并现场复验。公司批准 origin、证书 SAN、
 Nginx、Proxmox egress 和真实 Guacamole 闭环仍待现场证据。本手册任何本机 PASS 均不得
 写成公司现场通过。
@@ -16,7 +16,7 @@ Nginx、Proxmox egress 和真实 Guacamole 闭环仍待现场证据。本手册�
 直接写 `hospitals` 或其他业务表。真实医院、地址、证书、账号、密码、Token、目录
 参数和原始响应只留在公司受控环境，不得回传个人开发电脑。
 
-本手册不会生成或传输交付包。只有 P2-003F/P2-003I 代码、测试、台账和审查全部冻结后，才可
+本手册不会生成或传输交付包。只有 P2-003F/P2-003I/J 代码、测试、台账和审查全部冻结后，才可
 按发布清单生成**唯一**正式 ZIP，并将本手册随包交付。
 
 ## P2-003I：r7/r8 缺陷补丁复验门禁
@@ -519,6 +519,17 @@ bash deploy/p2-003/scripts/ubuntu-deploy.sh reload-guacamole-catalog
 该动作固定 Compose project/.env，使用 `--pull never --no-build --no-deps`，不拉取镜像、
 不构建、不重建依赖，且不输出 catalog 任何值。只有返回 `RESULT: PASS` 和
 `CHECK: guacamole-catalog-reloaded` 后，才允许创建 Fixture 并执行下面的 precheck/gate。
+
+precheck 和 record-readiness 还会比较公司主机 catalog 与运行中 Guacamole 实际读取文件，
+必须出现 `CHECK: guacamole-running-catalog-matches-host`。比较过程不输出路径、摘要或内容。
+catalog 的**任意字节变化**都会使旧 readiness gate、launch 和 ticket 失效。不得在记录 gate
+或点击验收页之后追加参数，再重试旧 ticket；必须重新执行 reload → precheck →
+record-readiness，并从验收页创建全新 launch。若扩展 redeem 返回 409
+`GUACAMOLE_CATALOG_BINDING_MISMATCH`，应按上述顺序重建，不得放宽 Gateway 门禁。
+
+当前受控 allowlist 不包含 `ignore-cert`。不得为了绕过 Windows 自签名证书而在 gate 后现场
+追加 `ignore-cert=true`；公司应为测试 VM 配置受信任证书。若确需接受该安全例外，必须先由
+项目经理/安全责任人另行决策并更新验证器、任务书和交付包，不能把临时修改当作 r9 证据。
 
 创建只读 Fixture 描述文件，所有值都是已存在对象 UUID 或 technical identifier，不能
 填写医院名称、地址、密码、Token、证书或连接参数：

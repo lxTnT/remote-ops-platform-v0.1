@@ -52,6 +52,7 @@
 | R-044 | r7/r8 仍存在交付包运行时缺陷，导致现场依赖临时修改 | 高 | 高 | 公司 preflight 的 `has_service_network` 仍拒绝 Compose 渲染 `{}`，并曾暴露 Guacamole Java 子进程缺少 `MYSQL_PASSWORD`、Gateway extension events 返回409 | P2-003I 已补 `api_gateway_priority`/`has_service_network` 红绿回归并保持 fail-closed；重新冻结并生成唯一 r9 包后，必须在公司Ubuntu不做源码外临时修改地复验；证据前保持OPEN | OPEN |
 | R-045 | Windows 测试 VM 自签名 RDP 证书不受 Guacamole/guacd 信任 | 中 | 高 | r7 已完成 SSO 和 guacd 连接尝试，但证书验证失败导致 RDP 结果为 PARTIAL | 公司侧安装受信任证书或按受控 catalog 完成明确证书信任配置；不默认引入 `ignore-cert=true`，不以代码放宽 TLS 关闭风险；在公司配置证据前保持OPEN | OPEN |
 | R-046 | P2-003I 修复遗漏 Compose 网络成员 `{}` 形态 | 高 | 高 | r8 的 `api_gateway_priority` 已接受 `{}`，但 `has_service_network` 仍只接受空值/`null`，导致公司 Compose 2.40.3 `preflight` 报 API 缺少 `app-db`，现场需要手工改脚本 | 已补正则和 `{}`/`null`/空值/未知成员红绿 fixture；r8 立即作废，须以最新冻结 SHA 重建唯一 r9 并在公司无临时修改复验 | OPEN |
+| R-047 | catalog 在 readiness/launch 后变化导致扩展 redeem 409 | 高 | 高 | r8 已通过 precheck/gate 与 browser handoff，但现场为证书问题追加 catalog 参数后 `/v1/extension/redeem` 返回409，RDP未到达 | D-053/ADR-0045：precheck/gate 比较主机与运行中 Guacamole catalog；变化后强制 reload、fresh gate 和新 ticket，禁止重试旧票据或现场放宽 allowlist；r9 公司闭环通过前保持OPEN | OPEN |
 
 ## 风险评审规则
 
