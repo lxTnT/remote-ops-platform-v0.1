@@ -5,6 +5,7 @@ $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $builder = Join-Path $repo 'tools/build-p2-003-offline-images.ps1'
 $builderText = Get-Content -Raw -LiteralPath $builder
+$rewriterText = Get-Content -Raw -LiteralPath (Join-Path $repo 'tools/rewrite-docker-archive-tag.py')
 $verifierText = Get-Content -Raw -LiteralPath (Join-Path $repo 'deploy/p2-003/scripts/verify-offline-rebase.py')
 
 function Require-Text([string]$Text, [string]$Needle, [string]$Message) {
@@ -27,6 +28,7 @@ Require-Text $builderText '.stage-' 'transaction-exclusive output staging is mis
 Require-Text $builderText "'offline-rebase'" 'offline build mode is not recorded'
 Require-Text $builderText "revision -notmatch '^[0-9a-fA-F]{40}$'" 'baseline revision is not fail-closed'
 Require-Text $builderText 'Normalize-ContainerScript $install' 'container rebase script is not normalized to LF before Docker execution'
+Require-Text $rewriterText 'remote-ops/(?:api|gateway|frontend)' 'archive tag rewriter does not allow the FE-004 frontend business image'
 if ($builderText -match "Run\s+'docker'\s+@\('tag'") { throw 'retagging an old business image is forbidden' }
 Require-Text $verifierText 'requirement.specifier' 'pyproject specifier compatibility is not checked'
 Require-Text $verifierText 'pip", "check"' 'pip check is not enforced'

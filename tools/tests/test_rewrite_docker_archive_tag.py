@@ -37,6 +37,13 @@ class RewriteDockerArchiveTagTests(unittest.TestCase):
             payload = json.load(document.extractfile("manifest.json"))
         self.assertEqual(payload[0]["RepoTags"], ["remote-ops/api:release-1"])
 
+    def test_rewrites_frontend_archive_to_exact_business_tag(self) -> None:
+        archive = self._archive()
+        MODULE.rewrite(archive, "remote-ops/frontend:fe004-final-c376419")
+        with tarfile.open(archive, "r:") as document:
+            payload = json.load(document.extractfile("manifest.json"))
+        self.assertEqual(payload[0]["RepoTags"], ["remote-ops/frontend:fe004-final-c376419"])
+
     def test_rejects_archive_that_already_has_a_tag(self) -> None:
         archive = self._archive(["remote-ops/api:old"])
         with self.assertRaisesRegex(RuntimeError, "already contains a tag"):
@@ -45,6 +52,10 @@ class RewriteDockerArchiveTagTests(unittest.TestCase):
     def test_rejects_uncontrolled_target_tag(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "outside"):
             MODULE.rewrite(self._archive(), "example.invalid/api:new")
+
+    def test_rejects_uncontrolled_remote_ops_component_tag(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "outside"):
+            MODULE.rewrite(self._archive(), "remote-ops/worker:new")
 
 
 if __name__ == "__main__":

@@ -13,7 +13,10 @@ import tempfile
 from pathlib import Path, PurePosixPath
 
 
-TAG = re.compile(r"^remote-ops/(?:api|gateway):[A-Za-z0-9._-]+$")
+# Only the three versioned business images may be retagged inside a Docker
+# archive.  Official runtime images retain their upstream tags and all other
+# repositories/components remain outside this controlled operation.
+TAG = re.compile(r"^remote-ops/(?:api|gateway|frontend):[A-Za-z0-9._-]+$")
 
 
 def rewrite(archive: Path, tag: str) -> None:

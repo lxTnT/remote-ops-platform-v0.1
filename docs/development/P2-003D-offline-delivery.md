@@ -52,7 +52,10 @@ powershell -ExecutionPolicy Bypass -File .\tools\build-p2-003-offline-images.ps1
 - labels与`MANIFEST.json`均记录当前commit、`offline-rebase`、基线Image ID、原revision和审计tag。
 
 构建只写入本次独占临时镜像标签和同盘临时输出目录；业务镜像 TAR 从已验证的临时镜像 ID
-保存，并仅在 TAR 内写入候选正式标签。API、Gateway、镜像内校验、六个TAR、Manifest和SHA
+保存，并仅在 TAR 内写入候选正式标签。历史 P2-003 六镜像路径覆盖 API/Gateway；FE-004
+在同一受控流程中增加 Frontend，形成八镜像路径。归档标签重写器只允许
+`remote-ops/api`、`remote-ops/gateway` 和 `remote-ops/frontend` 三个业务仓库，官方运行时
+镜像保留其上游标签。各路径的镜像内校验、Manifest和SHA
 全部成功后才发布本机正式目标标签。失败时脚本清除本次临时物料；若正式目标标签原先存在，
 恢复其原Image ID而不是删除或覆盖。组包、包验证、Ubuntu预检、加载和运行时验证都会再次
 校验这些来源字段以及现场实际加载的Image ID，任何字段缺失或在线/离线语义冲突均停止。
