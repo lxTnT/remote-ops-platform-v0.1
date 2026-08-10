@@ -13,6 +13,7 @@ import {
   type RemoteEnvironmentStatus,
   type WorkspaceInstance,
   isPermissionError,
+  safeErrorMessage,
 } from '@/api/platform'
 import { navigate } from '@/router'
 
@@ -195,10 +196,10 @@ async function saveEnvironment() {
     closeForm()
     contractAvailable.value = true
   } catch (error) {
-    saveError.value =
-      error instanceof Error
-        ? error.message
-        : '远程环境保存失败。请确认后端配置接口已部署后重试。'
+    saveError.value = safeErrorMessage(
+      error,
+      '远程环境保存失败。请确认后端配置接口已部署后重试。',
+    )
   } finally {
     saving.value = false
   }
@@ -218,8 +219,7 @@ async function load() {
     state.value = 'ready'
   } catch (error) {
     state.value = isPermissionError(error) ? 'forbidden' : 'error'
-    errorMessage.value =
-      error instanceof Error ? error.message : '医院详情加载失败'
+    errorMessage.value = safeErrorMessage(error, '医院详情加载失败')
   }
 }
 

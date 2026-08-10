@@ -7,12 +7,15 @@ import {
   isDisabledUserError,
   isPermissionError,
   platformApi,
+  safeErrorMessage,
   setSessionExpiredHandler,
   type CurrentUser,
 } from '@/api/platform'
 import HospitalDetail from '@/components/HospitalDetail.vue'
 import HospitalDirectory from '@/components/HospitalDirectory.vue'
 import AdminUsers from '@/components/AdminUsers.vue'
+import AdminDashboard from '@/components/AdminDashboard.vue'
+import AdminAudit from '@/components/AdminAudit.vue'
 import StatePanel from '@/components/StatePanel.vue'
 import SyncAdmin from '@/components/SyncAdmin.vue'
 import MySessions from '@/components/MySessions.vue'
@@ -51,7 +54,7 @@ async function loadSession() {
       authState.value = 'forbidden'
       return
     }
-    authError.value = error instanceof Error ? error.message : '登录态读取失败'
+    authError.value = safeErrorMessage(error, '登录态读取失败')
     authState.value = 'error'
   }
 }
@@ -70,7 +73,7 @@ async function submitLocalLogin() {
     loginPassword.value = ''
     await loadSession()
   } catch (error) {
-    loginError.value = error instanceof Error ? error.message : '登录失败'
+    loginError.value = safeErrorMessage(error, '登录失败')
   } finally {
     loginSubmitting.value = false
   }
@@ -85,8 +88,7 @@ async function submitPasswordChange() {
     newPassword.value = ''
     await loadSession()
   } catch (error) {
-    passwordError.value =
-      error instanceof Error ? error.message : '修改密码失败'
+    passwordError.value = safeErrorMessage(error, '修改密码失败')
   } finally {
     passwordSubmitting.value = false
   }
@@ -97,6 +99,8 @@ function routeLabel(): string {
   if (route.value.name === 'sessions') return '我的会话'
   if (route.value.name === 'sync') return '同步状态'
   if (route.value.name === 'admin-users') return '用户管理'
+  if (route.value.name === 'admin-dashboard') return '工作空间看板'
+  if (route.value.name === 'admin-audit') return '审计查询'
   return '医院目录'
 }
 
@@ -152,6 +156,22 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
           @click="navigate({ name: 'admin-users' })"
         >
           用户管理
+        </button>
+        <button
+          v-if="user.role === 'ADMIN'"
+          :class="['nav-link', { active: route.name === 'admin-dashboard' }]"
+          type="button"
+          @click="navigate({ name: 'admin-dashboard' })"
+        >
+          工作空间看板
+        </button>
+        <button
+          v-if="user.role === 'ADMIN'"
+          :class="['nav-link', { active: route.name === 'admin-audit' }]"
+          type="button"
+          @click="navigate({ name: 'admin-audit' })"
+        >
+          审计查询
         </button>
       </nav>
       <div v-if="authState === 'ready' && user" class="user-chip">
@@ -283,6 +303,16 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
       />
       <AdminUsers
         v-else-if="user && route.name === 'admin-users'"
+        :api="platformApi"
+        :user="user"
+      />
+      <AdminDashboard
+        v-else-if="user && route.name === 'admin-dashboard'"
+        :api="platformApi"
+        :user="user"
+      />
+      <AdminAudit
+        v-else-if="user && route.name === 'admin-audit'"
         :api="platformApi"
         :user="user"
       />

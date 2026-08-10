@@ -1,3 +1,10 @@
+import type {
+  AdminAuditLogPage,
+  AdminPlatformApi,
+  AdminWorkspaceLeasePage,
+  AdminWorkspaceSummary,
+} from './admin'
+
 export type UserRole = 'ADMIN' | 'OPERATOR'
 export type UserStatus = 'ACTIVE' | 'DISABLED'
 
@@ -356,11 +363,11 @@ export interface PlatformApi {
   releaseLease(leaseId: string): Promise<WorkspaceLease>
   launchLease(leaseId: string, idempotencyKey: string): Promise<GuacamoleLaunch>
   redeemBrowserLaunch(launchReference: string): Promise<void>
-  reconnectBrowserSession(): Promise<void>
+  reconnectBrowserSession(attemptId?: string): Promise<void>
   openBrowserHandoff(): void
 }
 
-export const platformApi: PlatformApi = {
+export const platformApi: PlatformApi & AdminPlatformApi = {
   getCurrentUser: () => request<CurrentUser>('/api/v1/auth/me'),
 
   loginLocal: async (username, password) => {
@@ -513,11 +520,51 @@ export const platformApi: PlatformApi = {
       }),
     }),
 
-  reconnectBrowserSession: () =>
+  reconnectBrowserSession: (attemptId = createOpaqueUuid()) =>
     requestBrowserRedirect('/v1/browser/sessions/reconnect', {
       method: 'POST',
-      body: JSON.stringify({ reconnect_attempt_id: createOpaqueUuid() }),
+      body: JSON.stringify({ reconnect_attempt_id: attemptId }),
     }),
+
+  getAdminWorkspaceSummary: () =>
+    request<AdminWorkspaceSummary>('/api/v1/admin/workspaces/summary'),
+
+  listAdminWorkspaceLeases: (query = {}) =>
+    request<AdminWorkspaceLeasePage>(
+      pathWithQuery('/api/v1/admin/workspace-leases', {
+        status: query.status,
+        user_id: query.user_id,
+        hospital_id: query.hospital_id,
+        remote_environment_id: query.remote_environment_id,
+        workspace_instance_id: query.workspace_instance_id,
+        started_from: query.started_from,
+        started_to: query.started_to,
+        current_only: query.current_only,
+        offset: query.offset ?? 0,
+        limit: query.limit ?? 20,
+      }),
+    ),
+
+  listAdminAuditLogs: (query = {}) =>
+    request<AdminAuditLogPage>(
+      pathWithQuery('/api/v1/admin/audit-logs', {
+        actor_user_id: query.actor_user_id,
+        action: query.action,
+        result: query.result,
+        object_type: query.object_type,
+        object_id: query.object_id,
+        occurred_from: query.occurred_from,
+        occurred_to: query.occurred_to,
+        offset: query.offset ?? 0,
+        limit: query.limit ?? 20,
+      }),
+    ),
+
+  forceReleaseLease: (leaseId, input) =>
+    request<WorkspaceLease>(
+      `/api/v1/leases/${encodeURIComponent(leaseId)}/force-release`,
+      { method: 'POST', body: JSON.stringify(input) },
+    ),
 
   openBrowserHandoff: () => {
     if (typeof window !== 'undefined')
@@ -541,6 +588,23 @@ export function isPermissionError(error: unknown): boolean {
 
 export function isDisabledUserError(error: unknown): boolean {
   return error instanceof ApiError && error.code === 'AUTH_USER_DISABLED'
+}
+
+/**
+ * Convert unexpected client/server failures to a stable user-facing category.
+ * Raw Error.message values may contain URLs, credentials, provider details or
+ * internal identifiers and must never be rendered by a product page.
+ */
+export function safeErrorMessage(error: unknown, fallback: string): string {
+  if (!(error instanceof ApiError)) return fallback
+  if (error.status === 401) return '登录状态已失效，请重新登录。'
+  if (error.status === 403) return '当前账号无权执行此操作。'
+  if (error.status === 404) return '请求的资源不存在或已不可用。'
+  if (error.status === 409) return '当前状态发生变化，请刷新后重试。'
+  if (error.status === 422) return '提交的信息不符合要求，请检查后重试。'
+  if (error.status === 429) return '请求过于频繁，请稍后重试。'
+  if (error.status >= 500) return '远程运维服务暂时不可用，请稍后重试。'
+  return fallback
 }
 
 export function getLoginUrl(): string {

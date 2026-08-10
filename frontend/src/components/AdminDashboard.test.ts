@@ -80,8 +80,43 @@ describe('AdminDashboard', () => {
     expect(wrapper.text()).toContain('脱敏医院')
     expect(api.listAdminWorkspaceLeases).toHaveBeenCalledWith({
       current_only: true,
-      limit: 100,
+      offset: 0,
+      limit: 20,
     })
+  })
+
+  it('uses server pagination for current leases instead of a hidden fixed page', async () => {
+    const secondLease = { ...lease, lease_id: 'lease-redacted-2' }
+    const listAdminWorkspaceLeases = vi
+      .fn()
+      .mockResolvedValueOnce({
+        items: [lease],
+        offset: 0,
+        limit: 20,
+        total: 21,
+      })
+      .mockResolvedValueOnce({
+        items: [secondLease],
+        offset: 20,
+        limit: 20,
+        total: 21,
+      })
+    const api = apiWith({ listAdminWorkspaceLeases })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('共 21 条')
+    const next = wrapper
+      .findAll('button')
+      .find((button) => button.text() === '下一页')
+    expect(next).toBeDefined()
+    await next!.trigger('click')
+    await flushPromises()
+    expect(listAdminWorkspaceLeases).toHaveBeenLastCalledWith({
+      current_only: true,
+      offset: 20,
+      limit: 20,
+    })
+    expect(wrapper.findAll('tbody tr')).toHaveLength(1)
   })
 
   it('requires reason and confirmation, then reloads after force release', async () => {

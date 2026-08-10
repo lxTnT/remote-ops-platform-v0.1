@@ -3,6 +3,7 @@
 import { computed, ref } from 'vue'
 
 import type { CurrentUser } from '@/api/platform'
+import { safeErrorMessage } from '@/api/platform'
 import type {
   AdminPlatformApi,
   AdminWorkspaceLease,
@@ -28,6 +29,9 @@ const releaseReason = ref('')
 const releaseConfirmed = ref(false)
 const releaseError = ref('')
 const releaseSubmitting = ref(false)
+const pageSize = 20
+const offset = ref(0)
+const total = ref(0)
 
 const longLeases = computed(() =>
   leases.value.filter(
@@ -60,7 +64,7 @@ function snapshotLabel(
   }[stateValue]
 }
 
-async function load() {
+async function load(requestedOffset = offset.value) {
   if (props.user.role !== 'ADMIN') {
     state.value = 'forbidden'
     return
@@ -70,15 +74,27 @@ async function load() {
   try {
     const [nextSummary, leasePage] = await Promise.all([
       props.api.getAdminWorkspaceSummary(),
-      props.api.listAdminWorkspaceLeases({ current_only: true, limit: 100 }),
+      props.api.listAdminWorkspaceLeases({
+        current_only: true,
+        offset: requestedOffset,
+        limit: pageSize,
+      }),
     ])
     summary.value = nextSummary
     leases.value = leasePage.items
+    offset.value = leasePage.offset
+    total.value = leasePage.total
     state.value = 'ready'
   } catch (error) {
     state.value = 'error'
-    errorMessage.value = error instanceof Error ? error.message : '看板加载失败'
+    errorMessage.value = safeErrorMessage(error, '看板加载失败')
   }
+}
+
+function changePage(delta: number) {
+  const next = Math.max(0, offset.value + delta * pageSize)
+  if (next >= total.value && total.value > 0) return
+  void load(next)
 }
 
 function beginForceRelease(lease: AdminWorkspaceLease) {
@@ -111,7 +127,7 @@ async function submitForceRelease() {
     selectedLease.value = null
     await load()
   } catch (error) {
-    releaseError.value = error instanceof Error ? error.message : '强制释放失败'
+    releaseError.value = safeErrorMessage(error, '强制释放失败')
   } finally {
     releaseSubmitting.value = false
   }
@@ -149,7 +165,9 @@ void load()
         <h1 id="admin-dashboard-title">工作空间看板</h1>
         <p class="muted">只读展示工作空间、租约和 Proxmox 脱敏快照。</p>
       </div>
-      <button class="secondary-button" type="button" @click="load">刷新</button>
+      <button class="secondary-button" type="button" @click="() => load()">
+        刷新
+      </button>
     </div>
 
     <div v-if="summary" class="stats-grid" aria-label="工作空间状态摘要">
@@ -170,6 +188,9 @@ void load()
       </article>
       <article class="stat-card">
         <span>异常</span><strong>{{ summary.abnormal_count }}</strong>
+      </article>
+      <article class="stat-card">
+        <span>错误</span><strong>{{ summary.error_count }}</strong>
       </article>
       <article class="stat-card">
         <span>快照异常</span><strong>{{ summary.snapshot_stale_count }}</strong>
@@ -246,6 +267,30 @@ void load()
           </tbody>
         </table>
       </div>
+      <nav class="pagination" aria-label="当前占用分页">
+        <span
+          >共 {{ total }} 条，第
+          {{ total ? Math.floor(offset / pageSize) + 1 : 0 }} 页</span
+        >
+        <div>
+          <button
+            class="secondary-button"
+            type="button"
+            :disabled="offset === 0"
+            @click="changePage(-1)"
+          >
+            上一页
+          </button>
+          <button
+            class="secondary-button"
+            type="button"
+            :disabled="offset + pageSize >= total"
+            @click="changePage(1)"
+          >
+            下一页
+          </button>
+        </div>
+      </nav>
     </section>
 
     <div v-if="selectedLease" class="modal-backdrop" role="presentation">

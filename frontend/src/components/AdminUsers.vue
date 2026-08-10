@@ -12,6 +12,7 @@ import {
   type UserRole,
   type UserStatus,
   isPermissionError,
+  safeErrorMessage,
 } from '@/api/platform'
 
 import StatePanel from './StatePanel.vue'
@@ -80,9 +81,9 @@ function errorText(error: unknown, fallback: string): string {
       AUTH_USER_DISABLED: '该用户已停用，无法继续操作。',
       FORBIDDEN: '当前账号没有用户管理权限。',
     }
-    return messages[error.code] ?? error.message
+    return messages[error.code] ?? safeErrorMessage(error, fallback)
   }
-  return error instanceof Error ? error.message : fallback
+  return safeErrorMessage(error, fallback)
 }
 
 function clearSecrets(): void {

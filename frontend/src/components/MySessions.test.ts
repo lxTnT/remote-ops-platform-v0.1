@@ -85,6 +85,60 @@ describe('MySessions', () => {
     expect(api.launchLease).not.toHaveBeenCalled()
   })
 
+  it('reuses the reconnect attempt id when a failed connection is retried', async () => {
+    const reconnectBrowserSession = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('transient network detail'))
+      .mockResolvedValueOnce(undefined)
+    const api = apiWith({ reconnectBrowserSession })
+    const wrapper = mount(MySessions, { props: { api, user: operator } })
+    await flushPromises()
+
+    const enterButton = wrapper.get('button.primary-button')
+    await enterButton.trigger('click')
+    await flushPromises()
+    await enterButton.trigger('click')
+    await flushPromises()
+
+    expect(reconnectBrowserSession).toHaveBeenCalledTimes(2)
+    expect(reconnectBrowserSession.mock.calls[0]?.[0]).toBe(
+      reconnectBrowserSession.mock.calls[1]?.[0],
+    )
+    expect(wrapper.text()).not.toContain('transient network detail')
+  })
+
+  it('reuses the launch idempotency key when launch is retried', async () => {
+    const launchLease = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('transient launch detail'))
+      .mockResolvedValueOnce({
+        lease_id: activeLease.id,
+        workspace_instance_id: activeLease.workspace_instance_id,
+        launch_reference: 'opaque-launch-redacted',
+        status: 'CONNECTED',
+        expires_at: '2026-08-11T05:00:00Z',
+      })
+    const leased = { ...activeLease, status: 'LEASED' as const }
+    const api = apiWith({
+      listMyLeases: vi.fn().mockResolvedValue([leased]),
+      launchLease,
+      redeemBrowserLaunch: vi.fn().mockResolvedValue(undefined),
+    })
+    const wrapper = mount(MySessions, { props: { api, user: operator } })
+    await flushPromises()
+
+    const enterButton = wrapper.get('button.primary-button')
+    await enterButton.trigger('click')
+    await flushPromises()
+    await enterButton.trigger('click')
+    await flushPromises()
+
+    expect(launchLease).toHaveBeenCalledTimes(2)
+    expect(launchLease.mock.calls[0]?.[1]).toBe(launchLease.mock.calls[1]?.[1])
+    expect(api.redeemBrowserLaunch).toHaveBeenCalledOnce()
+    expect(api.openBrowserHandoff).toHaveBeenCalledOnce()
+  })
+
   it('requires a second confirmation before releasing a lease', async () => {
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
     const api = apiWith()

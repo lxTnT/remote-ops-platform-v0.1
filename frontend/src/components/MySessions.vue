@@ -5,8 +5,10 @@ import type { CurrentUser, PlatformApi, WorkspaceLease } from '@/api/platform'
 import StatePanel from '@/components/StatePanel.vue'
 import {
   clearRememberedLease,
+  clearEnterOperationKey,
   createIdempotencyKey,
   enterWorkspace,
+  getOrCreateEnterOperationKey,
   getRememberedLeaseId,
   workspaceErrorMessage,
 } from '@/workspaceFlow'
@@ -87,7 +89,7 @@ async function enter(lease: WorkspaceLease) {
     await enterWorkspace(
       props.api,
       lease,
-      createIdempotencyKey('guacamole-launch'),
+      getOrCreateEnterOperationKey(lease.id),
     )
   } catch (error) {
     actionError.value = workspaceErrorMessage(error)
@@ -127,6 +129,7 @@ async function release(lease: WorkspaceLease) {
       item.id === updated.id ? { ...item, ...updated } : item,
     )
     clearRememberedLease(lease.id)
+    clearEnterOperationKey(lease.id)
     rememberedLeaseId.value = getRememberedLeaseId()
   } catch (error) {
     actionError.value = workspaceErrorMessage(error)

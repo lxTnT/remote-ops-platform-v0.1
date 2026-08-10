@@ -132,7 +132,7 @@ describe('SyncAdmin', () => {
       .get('[aria-label="同步错误分页"] button:last-child')
       .trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('分页请求失败')
+    expect(wrapper.text()).toContain('失败明细加载失败')
     expect(wrapper.text()).toContain('重试当前页')
     expect(wrapper.text()).toContain('record-redacted-1')
 

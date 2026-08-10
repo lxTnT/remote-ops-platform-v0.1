@@ -96,4 +96,44 @@ describe('platform API session handling', () => {
       instructions: null,
     })
   })
+
+  it('implements admin query contracts and accepts a stable reconnect attempt id', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ items: [], offset: 0, limit: 20, total: 0 }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await platformApi.listAdminWorkspaceLeases({
+      current_only: true,
+      offset: 20,
+      limit: 20,
+    })
+    await platformApi.listAdminAuditLogs({
+      actor_user_id: 'actor-redacted',
+      object_id: 'object-redacted',
+      offset: 0,
+      limit: 20,
+    })
+    fetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 303,
+      json: async () => null,
+    })
+    await platformApi.reconnectBrowserSession('stable-attempt-redacted')
+
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
+      '/api/v1/admin/workspace-leases?current_only=true&offset=20&limit=20',
+    )
+    expect(String(fetchMock.mock.calls[1]?.[0])).toContain(
+      'actor_user_id=actor-redacted',
+    )
+    expect(String(fetchMock.mock.calls[1]?.[0])).toContain(
+      'object_id=object-redacted',
+    )
+    expect(
+      JSON.parse((fetchMock.mock.calls[2]?.[1] as RequestInit).body as string),
+    ).toEqual({ reconnect_attempt_id: 'stable-attempt-redacted' })
+  })
 })

@@ -67,6 +67,34 @@ describe('AdminAudit', () => {
     expect(wrapper.text()).toContain('脱敏运维')
   })
 
+  it('submits actor and object id filters without displaying raw request data', async () => {
+    const listAdminAuditLogs = vi.fn().mockResolvedValue({
+      items: [],
+      offset: 0,
+      limit: 20,
+      total: 0,
+    })
+    const wrapper = mount(AdminAudit, {
+      props: { api: apiWith(listAdminAuditLogs), user: admin },
+    })
+    await flushPromises()
+    await wrapper
+      .get('input[placeholder="操作者用户 ID"]')
+      .setValue('actor-redacted')
+    await wrapper
+      .get('input[placeholder="对象 ID"]')
+      .setValue('object-redacted')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(listAdminAuditLogs).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        actor_user_id: 'actor-redacted',
+        object_id: 'object-redacted',
+      }),
+    )
+    expect(wrapper.text()).not.toContain('request_body')
+  })
+
   it('does not query audit data for an operator', async () => {
     const listAdminAuditLogs = vi.fn()
     const wrapper = mount(AdminAudit, {

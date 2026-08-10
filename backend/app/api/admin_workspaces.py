@@ -13,7 +13,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import and_, exists, func, select
+from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import Select
 from sqlalchemy.sql.elements import ColumnElement
@@ -158,28 +158,32 @@ def _snapshot_response(instance: WorkspaceInstance, settings: Settings) -> Admin
 
 def _summary_counts(
     session: Session,
-) -> tuple[dict[WorkspaceInstanceStatus, int], int, dict[UUID, WorkspaceInstanceStatus]]:
-    """Read instance/active-lease state in two bounded queries.
+) -> tuple[dict[UUID, WorkspaceInstanceStatus], int, set[UUID]]:
+    """Read each workspace once and overlay active occupancy evidence.
 
-    The active instance set is included so an inconsistent ``AVAILABLE`` row
-    with an active lease cannot be counted as free capacity.
+    A left join from instances to leases can duplicate an instance when bad
+    data contains more than one active lease. It also cannot see an active
+    remote session whose lease has already moved to a terminal state. Keep
+    the evidence sets separate, then classify each instance exactly once in
+    ``workspace_summary``.
     """
 
-    instance_rows = session.execute(
-        select(WorkspaceInstance.id, WorkspaceInstance.status, WorkspaceLease.id).outerjoin(
-            WorkspaceLease,
-            and_(
-                WorkspaceLease.workspace_instance_id == WorkspaceInstance.id,
-                WorkspaceLease.status.in_(ACTIVE_LEASE_STATUSES),
-            ),
-        )
-    ).all()
-    status_counts: dict[WorkspaceInstanceStatus, int] = {}
-    active_instance_statuses: dict[UUID, WorkspaceInstanceStatus] = {}
-    for instance_id, status, active_lease_id in instance_rows:
-        status_counts[status] = status_counts.get(status, 0) + 1
-        if active_lease_id is not None:
-            active_instance_statuses[instance_id] = status
+    instance_rows = session.execute(select(WorkspaceInstance.id, WorkspaceInstance.status)).all()
+    statuses = {instance_id: status for instance_id, status in instance_rows}
+    active_lease_instances = set(
+        session.scalars(
+            select(WorkspaceLease.workspace_instance_id).where(
+                WorkspaceLease.status.in_(ACTIVE_LEASE_STATUSES)
+            )
+        ).all()
+    )
+    active_session_instances = set(
+        session.scalars(
+            select(WorkspaceLease.workspace_instance_id)
+            .join(RemoteSession, RemoteSession.lease_id == WorkspaceLease.id)
+            .where(RemoteSession.disconnected_at.is_(None))
+        ).all()
+    )
     active_lease_count = int(
         session.scalar(
             select(func.count(WorkspaceLease.id)).where(
@@ -188,7 +192,7 @@ def _summary_counts(
         )
         or 0
     )
-    return status_counts, active_lease_count, active_instance_statuses
+    return statuses, active_lease_count, active_lease_instances | active_session_instances
 
 
 @router.get("/workspaces/summary", response_model=AdminWorkspaceSummaryResponse)
@@ -197,22 +201,31 @@ def workspace_summary(
     _admin: AdminUser,
     settings: SettingsDependency,
 ) -> AdminWorkspaceSummaryResponse:
-    counts, active_lease_count, active_instance_statuses = _summary_counts(session)
-    available = counts.get(WorkspaceInstanceStatus.AVAILABLE, 0) - sum(
-        1
-        for status in active_instance_statuses.values()
-        if status == WorkspaceInstanceStatus.AVAILABLE
+    statuses, active_lease_count, occupied_instance_ids = _summary_counts(session)
+    total = len(statuses)
+    occupied_ids = occupied_instance_ids & statuses.keys()
+    occupied = len(occupied_ids)
+    available = sum(
+        status == WorkspaceInstanceStatus.AVAILABLE
+        for instance_id, status in statuses.items()
+        if instance_id not in occupied_instance_ids
     )
-    occupied = sum(counts.get(status, 0) for status in OCCUPIED_INSTANCE_STATUSES) + sum(
-        1
-        for status in active_instance_statuses.values()
-        if status not in OCCUPIED_INSTANCE_STATUSES
+    maintenance = sum(
+        status == WorkspaceInstanceStatus.MAINTENANCE
+        for instance_id, status in statuses.items()
+        if instance_id not in occupied_instance_ids
     )
-    maintenance = counts.get(WorkspaceInstanceStatus.MAINTENANCE, 0)
-    offline = counts.get(WorkspaceInstanceStatus.OFFLINE, 0)
-    error = counts.get(WorkspaceInstanceStatus.ERROR, 0)
-    total = sum(counts.values())
-    abnormal = total - available - occupied - maintenance - offline
+    offline = sum(
+        status == WorkspaceInstanceStatus.OFFLINE
+        for instance_id, status in statuses.items()
+        if instance_id not in occupied_instance_ids
+    )
+    error = sum(
+        status == WorkspaceInstanceStatus.ERROR
+        for instance_id, status in statuses.items()
+        if instance_id not in occupied_instance_ids
+    )
+    abnormal = max(0, total - available - occupied - maintenance - offline - error)
 
     snapshot_rows = session.scalars(select(WorkspaceInstance)).all()
     snapshot_stale_count = sum(
@@ -244,7 +257,13 @@ def _lease_filters(
 ) -> list[ColumnElement[bool]]:
     conditions: list[ColumnElement[bool]] = []
     if current_only:
-        conditions.append(WorkspaceLease.status.in_(ACTIVE_LEASE_STATUSES))
+        active_session = exists(
+            select(RemoteSession.id).where(
+                RemoteSession.lease_id == WorkspaceLease.id,
+                RemoteSession.disconnected_at.is_(None),
+            )
+        )
+        conditions.append(or_(WorkspaceLease.status.in_(ACTIVE_LEASE_STATUSES), active_session))
     if status is not None:
         conditions.append(WorkspaceLease.status == status)
     if user_id is not None:
@@ -305,6 +324,7 @@ def _lease_response(
     settings: Settings,
 ) -> AdminWorkspaceLeaseResponse:
     is_active = lease.status in ACTIVE_LEASE_STATUSES
+    current_occupancy = is_active or has_active_session
     if has_active_session and not is_active:
         consistency: Literal[
             "CONSISTENT",
@@ -314,7 +334,7 @@ def _lease_response(
         ] = "ORPHAN_ACTIVE_SESSION"
     elif is_active and slot is None:
         consistency = "ORPHAN_ACTIVE_LEASE"
-    elif is_active and instance.status not in OCCUPIED_INSTANCE_STATUSES:
+    elif current_occupancy and instance.status not in OCCUPIED_INSTANCE_STATUSES:
         consistency = "INSTANCE_STATUS_MISMATCH"
     else:
         consistency = "CONSISTENT"
@@ -336,7 +356,7 @@ def _lease_response(
         last_activity_at=lease.last_activity_at,
         released_at=lease.released_at,
         occupied_seconds=occupied_seconds,
-        current_occupancy=is_active,
+        current_occupancy=current_occupancy,
         consistency=consistency,
         proxmox=_snapshot_response(instance, settings),
     )

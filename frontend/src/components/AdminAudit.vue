@@ -2,6 +2,7 @@
 /* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing, vue/multiline-html-element-content-newline */
 import { ref } from 'vue'
 
+import { safeErrorMessage } from '@/api/platform'
 import type { AdminAuditLog, AdminPlatformApi } from '@/api/admin'
 import type { CurrentUser } from '@/api/platform'
 import StatePanel from './StatePanel.vue'
@@ -16,6 +17,8 @@ const errorMessage = ref('')
 const action = ref('')
 const result = ref('')
 const objectType = ref('')
+const actorUserId = ref('')
+const objectId = ref('')
 const occurredFrom = ref('')
 const occurredTo = ref('')
 
@@ -35,6 +38,8 @@ async function load(requestedOffset = offset.value) {
       action: action.value.trim() || undefined,
       result: result.value || undefined,
       object_type: objectType.value.trim() || undefined,
+      actor_user_id: actorUserId.value.trim() || undefined,
+      object_id: objectId.value.trim() || undefined,
       occurred_from: occurredFrom.value
         ? new Date(occurredFrom.value).toISOString()
         : undefined,
@@ -50,7 +55,7 @@ async function load(requestedOffset = offset.value) {
     state.value = 'ready'
   } catch (error) {
     state.value = 'error'
-    errorMessage.value = error instanceof Error ? error.message : '审计查询失败'
+    errorMessage.value = safeErrorMessage(error, '审计查询失败')
   }
 }
 
@@ -118,6 +123,20 @@ void load(0)
           maxlength="128"
           placeholder="例如 WORKSPACE_LEASE"
       /></label>
+      <label
+        >操作者用户 ID<input
+          v-model="actorUserId"
+          maxlength="64"
+          placeholder="操作者用户 ID"
+        />
+      </label>
+      <label
+        >对象 ID<input
+          v-model="objectId"
+          maxlength="64"
+          placeholder="对象 ID"
+        />
+      </label>
       <label
         >开始时间<input v-model="occurredFrom" type="datetime-local"
       /></label>

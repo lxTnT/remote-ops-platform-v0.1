@@ -8,6 +8,7 @@ import {
   type Hospital,
   type PlatformApi,
   isPermissionError,
+  safeErrorMessage,
 } from '@/api/platform'
 import { navigate } from '@/router'
 
@@ -74,7 +75,7 @@ async function load(requestedOffset = offset.value) {
     hasNextPage.value = result.length === pageSize
     state.value = 'ready'
   } catch (error) {
-    const message = error instanceof Error ? error.message : '医院目录加载失败'
+    const message = safeErrorMessage(error, '医院目录加载失败')
     if (hasVisiblePage) {
       pageError.value = message
       state.value = 'ready'

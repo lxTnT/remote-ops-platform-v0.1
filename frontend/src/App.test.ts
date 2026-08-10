@@ -63,6 +63,8 @@ describe('App', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('同步状态')
+    expect(wrapper.text()).toContain('工作空间看板')
+    expect(wrapper.text()).toContain('审计查询')
     expect(wrapper.text()).not.toContain('password')
     expect(wrapper.text()).not.toContain('token')
   })

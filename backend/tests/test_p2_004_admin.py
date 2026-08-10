@@ -6,7 +6,7 @@ from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.auth import require_admin
@@ -20,6 +20,7 @@ from app.db.models import (
     ProxmoxStatus,
     RemoteEnvironment,
     RemoteEnvironmentStatus,
+    RemoteSession,
     User,
     UserRole,
     WorkspaceInstance,
@@ -177,12 +178,75 @@ def test_admin_lease_query_detects_orphan_active_lease(admin_context) -> None:
         assert response.json()["items"][0]["consistency"] == "ORPHAN_ACTIVE_LEASE"
 
 
+def test_admin_current_view_includes_orphan_sessions_without_double_counting_status(
+    admin_context,
+) -> None:
+    factory, admin, operator = admin_context
+    with factory() as session:
+        offline_instance = session.scalar(
+            select(WorkspaceInstance).where(
+                WorkspaceInstance.status == WorkspaceInstanceStatus.OFFLINE
+            )
+        )
+        environment = session.scalar(select(RemoteEnvironment))
+        assert offline_instance is not None
+        assert environment is not None
+        now = utcnow()
+        orphan_lease = WorkspaceLease(
+            id=uuid.uuid4(),
+            workspace_instance_id=offline_instance.id,
+            remote_environment_id=environment.id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.RELEASED,
+            started_at=now - timedelta(hours=1),
+            expected_end_at=now - timedelta(minutes=30),
+            released_at=now - timedelta(minutes=10),
+        )
+        session.add(orphan_lease)
+        session.flush()
+        session.add(
+            RemoteSession(
+                id=uuid.uuid4(),
+                lease_id=orphan_lease.id,
+                guacamole_session_id=f"orphan-{uuid.uuid4().hex}",
+                connected_at=now - timedelta(minutes=5),
+            )
+        )
+        session.commit()
+
+    with _client(factory, admin=admin) as client:
+        summary = client.get("/api/v1/admin/workspaces/summary")
+        assert summary.status_code == 200
+        body = summary.json()
+        assert body["workspace_total"] == 2
+        assert body["occupied_count"] == 2
+        assert body["offline_count"] == 0
+        assert body["abnormal_count"] == 0
+
+        current = client.get("/api/v1/admin/workspace-leases", params={"current_only": "true"})
+        assert current.status_code == 200
+        current_body = current.json()
+        assert current_body["total"] == 2
+        assert any(
+            item["consistency"] == "ORPHAN_ACTIVE_SESSION" and item["current_occupancy"] is True
+            for item in current_body["items"]
+        )
+
+
 def test_admin_audit_query_filters_and_never_returns_sensitive_fields(admin_context) -> None:
     factory, admin, operator = admin_context
+    with factory() as session:
+        audit = session.scalar(select(AuditLog))
+        assert audit is not None
+        object_id = str(audit.object_id)
     with _client(factory, admin=admin) as client:
         response = client.get(
             "/api/v1/admin/audit-logs",
-            params={"actor_user_id": str(operator.id), "object_type": "WORKSPACE_LEASE"},
+            params={
+                "actor_user_id": str(operator.id),
+                "object_type": "WORKSPACE_LEASE",
+                "object_id": object_id,
+            },
         )
         assert response.status_code == 200
         body = response.json()

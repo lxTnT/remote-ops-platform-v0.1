@@ -8,6 +8,7 @@ import {
   type SyncError,
   type SyncRun,
   isPermissionError,
+  safeErrorMessage,
 } from '@/api/platform'
 
 import StatePanel from './StatePanel.vue'
@@ -71,8 +72,7 @@ async function load() {
     state.value = 'ready'
   } catch (error) {
     state.value = isPermissionError(error) ? 'forbidden' : 'error'
-    errorMessage.value =
-      error instanceof Error ? error.message : '同步状态加载失败'
+    errorMessage.value = safeErrorMessage(error, '同步状态加载失败')
   }
 }
 
@@ -92,8 +92,7 @@ async function changeRunPage(delta: number) {
     runOffset.value = nextOffset
     hasNextRuns.value = result.length === runPageSize
   } catch (error) {
-    runPageError.value =
-      error instanceof Error ? error.message : '同步批次加载失败'
+    runPageError.value = safeErrorMessage(error, '同步批次加载失败')
   } finally {
     runPageLoading.value = false
   }
@@ -123,8 +122,7 @@ async function loadErrorPage(requestedOffset: number) {
     errorOffset.value = requestedOffset
     hasNextErrors.value = result.length === errorPageSize
   } catch (error) {
-    errorPageError.value =
-      error instanceof Error ? error.message : '失败明细加载失败'
+    errorPageError.value = safeErrorMessage(error, '失败明细加载失败')
   } finally {
     errorPageLoading.value = false
   }
@@ -146,8 +144,7 @@ async function triggerSync() {
     triggerMessage.value = `同步任务已创建：${statusLabels[result.run.status]}`
     await load()
   } catch (error) {
-    triggerMessage.value =
-      error instanceof Error ? error.message : '同步触发失败，请稍后重试。'
+    triggerMessage.value = safeErrorMessage(error, '同步触发失败，请稍后重试。')
   } finally {
     triggering.value = false
   }
