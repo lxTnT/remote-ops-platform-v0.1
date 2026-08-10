@@ -43,6 +43,30 @@ export interface CurrentUser {
   password_change_required?: boolean
 }
 
+export interface LocalUser {
+  id: string
+  username: string
+  name: string
+  role: UserRole
+  status: UserStatus
+  password_change_required: boolean
+  failed_attempts: number
+  locked_until: string | null
+}
+
+export interface CreateLocalUserInput {
+  username: string
+  name: string
+  password: string
+  role: UserRole
+}
+
+export interface UpdateLocalUserInput {
+  name?: string
+  role?: UserRole
+  status?: UserStatus
+}
+
 export interface Hospital {
   id: string
   external_hospital_id: string
@@ -295,6 +319,14 @@ export interface PlatformApi {
   getCurrentUser(): Promise<CurrentUser>
   loginLocal(username: string, password: string): Promise<CurrentUser>
   changePassword(currentPassword: string, newPassword: string): Promise<void>
+  listLocalUsers(): Promise<LocalUser[]>
+  createLocalUser(input: CreateLocalUserInput): Promise<LocalUser>
+  updateLocalUser(
+    id: string,
+    input: UpdateLocalUserInput,
+  ): Promise<LocalUser>
+  resetLocalUserPassword(id: string, newPassword: string): Promise<LocalUser>
+  unlockLocalUser(id: string): Promise<LocalUser>
   listHospitals(query: HospitalQuery): Promise<Hospital[]>
   getHospital(id: string): Promise<HospitalDetailsResponse>
   listSyncRuns(offset?: number, limit?: number): Promise<SyncRun[]>
@@ -354,6 +386,37 @@ export const platformApi: PlatformApi = {
       }),
     })
   },
+
+  listLocalUsers: async () => {
+    const result = await request<{ items: LocalUser[] }>('/api/v1/users')
+    return result.items
+  },
+
+  createLocalUser: (input) =>
+    request<LocalUser>('/api/v1/users', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  updateLocalUser: (id, input) =>
+    request<LocalUser>(`/api/v1/users/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(input),
+    }),
+
+  resetLocalUserPassword: (id, newPassword) =>
+    request<LocalUser>(
+      `/api/v1/users/${encodeURIComponent(id)}/reset-password`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ new_password: newPassword }),
+      },
+    ),
+
+  unlockLocalUser: (id) =>
+    request<LocalUser>(`/api/v1/users/${encodeURIComponent(id)}/unlock`, {
+      method: 'POST',
+    }),
 
   listHospitals: (query) =>
     request<Hospital[]>(

@@ -5,7 +5,7 @@ export type Route =
   | { name: 'hospital'; id: string }
   | { name: 'sessions' }
   | { name: 'sync' }
-  | { name: 'users' }
+  | { name: 'admin-users' }
 
 export function parseRoute(pathname = window.location.pathname): Route {
   const normalized = pathname.replace(/\/+$/, '') || '/'
@@ -14,7 +14,7 @@ export function parseRoute(pathname = window.location.pathname): Route {
     return { name: 'hospital', id: decodeURIComponent(hospitalMatch[1]) }
   if (normalized === '/sessions') return { name: 'sessions' }
   if (normalized === '/admin/sync') return { name: 'sync' }
-  if (normalized === '/admin/users') return { name: 'users' }
+  if (normalized === '/admin/users') return { name: 'admin-users' }
   return { name: 'directory' }
 }
 
@@ -23,12 +23,12 @@ export function navigate(route: Route): void {
     route.name === 'directory'
       ? '/'
       : route.name === 'sync'
-        ? '/admin/sync'
+      ? '/admin/sync'
         : route.name === 'sessions'
           ? '/sessions'
-          : route.name === 'users'
-            ? '/admin/users'
-            : `/hospitals/${encodeURIComponent(route.id)}`
+        : route.name === 'admin-users'
+          ? '/admin/users'
+          : `/hospitals/${encodeURIComponent(route.id)}`
   window.history.pushState({}, '', path)
   window.dispatchEvent(new PopStateEvent('popstate'))
 }

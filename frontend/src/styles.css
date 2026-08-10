@@ -569,6 +569,24 @@ th {
 td {
   color: #304744;
 }
+.table-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.table-actions .secondary-button {
+  white-space: nowrap;
+}
+.password-policy {
+  grid-column: 1 / -1;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  color: #5f7470;
+  background: #f4f8f7;
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
 .error-list {
   display: grid;
   gap: 8px;

@@ -11,6 +11,7 @@ import {
 } from '@/api/platform'
 import HospitalDetail from '@/components/HospitalDetail.vue'
 import HospitalDirectory from '@/components/HospitalDirectory.vue'
+import AdminUsers from '@/components/AdminUsers.vue'
 import StatePanel from '@/components/StatePanel.vue'
 import SyncAdmin from '@/components/SyncAdmin.vue'
 import MySessions from '@/components/MySessions.vue'
@@ -94,6 +95,7 @@ function routeLabel(): string {
   if (route.value.name === 'hospital') return '医院详情'
   if (route.value.name === 'sessions') return '我的会话'
   if (route.value.name === 'sync') return '同步状态'
+  if (route.value.name === 'admin-users') return '用户管理'
   return '医院目录'
 }
 
@@ -139,6 +141,14 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
           @click="navigate({ name: 'sync' })"
         >
           同步状态
+        </button>
+        <button
+          v-if="user.role === 'ADMIN'"
+          :class="['nav-link', { active: route.name === 'admin-users' }]"
+          type="button"
+          @click="navigate({ name: 'admin-users' })"
+        >
+          用户管理
         </button>
       </nav>
       <div v-if="authState === 'ready' && user" class="user-chip">
@@ -265,6 +275,11 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
       />
       <SyncAdmin
         v-else-if="user && route.name === 'sync'"
+        :api="platformApi"
+        :user="user"
+      />
+      <AdminUsers
+        v-else-if="user && route.name === 'admin-users'"
         :api="platformApi"
         :user="user"
       />
