@@ -8,10 +8,14 @@ if (-not (Test-Path -LiteralPath $ps51 -PathType Leaf)) {
     throw 'Windows PowerShell 5.1 executable is unavailable'
 }
 
-$root = Join-Path ([IO.Path]::GetTempPath()) ('fe004-package-ps51-' + [guid]::NewGuid().ToString('N'))
+$relativeRoot = Join-Path 'artifacts' ('fe004-package-ps51-' + [guid]::NewGuid().ToString('N'))
+$root = Join-Path $repo $relativeRoot
 $images = Join-Path $root 'images'
 $output = Join-Path $root 'output'
 $jar = Join-Path $root 'extension.jar'
+$imageDirectory = Join-Path $relativeRoot 'images'
+$outputDirectory = Join-Path $relativeRoot 'output'
+$jarRelative = Join-Path $relativeRoot 'extension.jar'
 $version = '9.9.9-r9'
 $tag = 'fe004-ps51'
 $sentinel = Join-Path $output "FE-004-remote-ops-v$version.zip"
@@ -79,8 +83,8 @@ try {
     $ErrorActionPreference = 'Continue'
     try {
         $result = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder `
-            -Version $version -ImageDirectory $images -ExtensionJar $jar -ImageTag $tag `
-            -FrontendImage "remote-ops/frontend:$tag" -OutputDirectory $output 2>&1 | Out-String)
+            -Version $version -ImageDirectory $imageDirectory -ExtensionJar $jarRelative -ImageTag $tag `
+            -FrontendImage "remote-ops/frontend:$tag" -OutputDirectory $outputDirectory 2>&1 | Out-String)
         $exitCode = $LASTEXITCODE
     }
     finally { $ErrorActionPreference = $previousPreference }
