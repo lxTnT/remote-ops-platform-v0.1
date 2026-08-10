@@ -52,7 +52,7 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
 - P2-001 的公司 Ubuntu MySQL 8.4 双连接竞争、迁移回归和状态检查已通过，任务关闭；P2-002 Proxmox 状态适配器和 P2-003 Guacamole 会话适配器按独立任务推进，不在 P2-001 中静默混入。
 - P2-002 Proxmox 只读状态适配器已合入主线 `6efb353`，覆盖外部快照、管理员刷新、失败保留和新租约 fail-closed 门禁；公司 Proxmox 只读 Token、网络/证书和 MySQL 8.4 现场验证仍为 FOLLOW_UP。
 - P2-003 已按D-034拆分为P2-003A～F：应用侧窄协议 provider、Gateway票据/事件服务、Guacamole 1.6.0生产扩展和Compose/离线交付门禁已形成。公司 Ubuntu 执行旧候选时暴露的入口、迁移、Schema和验证器问题已纳入ADR-0038/D-038，真实飞书/RDP最小egress、Nginx HTTPS、空库Fixture、短时效服务端readiness gate和cookie-only handoff由P2-003F补齐。2026-08-08 P2-003F累计规格/规范复审及Java、后端、Gateway、MySQL 8.4冻结前门禁通过，D-041/D-042与ADR-0041已接受，P2-003E前置阻塞解除。旧候选及现场临时修改全部作废；当前仅允许绑定最新冻结提交生成一个最终ZIP。本机结果不替代公司Ubuntu `validate`、IT证据或P2-003E真实闭环。
-- P2-003G本机开发已完成，显式断网继承重建、不可变基线、当前源码覆盖、依赖兼容、provenance和事务回滚均通过本机门禁；历史 r7 ZIP 已因 P2-003I 源码变化作废。P2-003E保持`IN_PROGRESS / PENDING_COMPANY_REVALIDATION`，待最新冻结提交生成唯一 r8 ZIP 后才能进入公司 `packages/incoming`，且不得在公司现场证据完成前标记阶段通过。
+- P2-003G本机开发已完成，显式断网继承重建、不可变基线、当前源码覆盖、依赖兼容、provenance和事务回滚均通过本机门禁；历史 r7/r8 ZIP 已因 P2-003I 源码变化作废。P2-003E保持`IN_PROGRESS / PENDING_COMPANY_REVALIDATION`，待最新冻结提交生成唯一 r9 ZIP 后才能进入公司 `packages/incoming`，且不得在公司现场证据完成前标记阶段通过。
 
 ## 阶段控制原则
 

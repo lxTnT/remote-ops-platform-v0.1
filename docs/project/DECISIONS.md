@@ -57,6 +57,7 @@
 | D-049 | ACCEPTED（本机实现；公司待复验） | P2-003H 本机修复保持 fail-closed 的运行时证据边界 | API 仅通过显式 `proxmox-egress` 获得默认出口；PVE URL 在配置、provider、preflight 和容器内只读 GET 中统一要求 HTTPS `/api2/json`；Guacamole wrapper 保留官方 `MYSQL_PASSWORD_FILE` 合同，仅规范 root-only Secret 到临时 `guacamole` 用户只读文件；Gateway revoke reason 和 ticket TTL 合同由测试锁定。上述结果只代表个人电脑本机实现和门禁通过，必须以最新冻结 SHA 重建唯一 ZIP并在公司 Ubuntu/PVE/Guacamole 现场复验。 |
 | D-050 | SUPERSEDED（历史 r7 已作废） | P2-003H 修复后的唯一 r7 交付包绑定冻结提交 | 历史 r7 曾完成离线业务镜像、Manifest/SHA、扩展 JAR 和唯一 ZIP 组包；由于 P2-003I 新提交，其 `SOURCE-COMMIT.txt`、镜像 Manifest 和外层 SHA-256 不再是当前主线交付绑定。当前必须按最新冻结提交重新生成唯一 r8，未取得公司现场脱敏证据前不得关闭阶段。 |
 | D-051 | ACCEPTED（本机实现；公司待复验） | P2-003I 对 r7 三项现场缺陷采用最小 fail-closed 修复 | Compose 渲染的 `{}`/`null` 仅等价于 API 非出口网络的优先级0；Proxmox egress 仍必须显式100。Guacamole wrapper 只把受控密码导出给容器内官方子进程并保留文件边界。Gateway 仅对已持久化事件的迟到/重复回放返回幂等确认，撤销票据不得创建新事件，真实 body 冲突仍为409。r7 包因新提交失效，全部测试/台账冻结后重新生成唯一 r8 包；Windows VM 自签名证书不通过代码放宽校验处理。详见ADR-0044。 |
+| D-052 | ACCEPTED（本机实现；公司待复验） | P2-003I 补齐 Compose 网络成员解析缺陷 | `has_service_network` 必须接受 Docker Compose 2.40.3 将声明成员渲染为 `{}`、`null` 或空值的形式，同时继续拒绝未知成员；`proxmox-egress` 的优先级仍必须显式为100。r8 因该修复产生新提交而失效，必须按最新冻结 SHA 重建唯一 r9 包；Windows VM 自签名证书仍不通过代码放宽校验处理。 |
 
 ## 待决策事项
 

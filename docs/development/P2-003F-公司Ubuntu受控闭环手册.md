@@ -1,13 +1,13 @@
 # P2-003F 公司 Ubuntu 受控闭环手册
 
-状态：`PENDING_COMPANY_REVALIDATION（P2-003I 本机修复；等待 r8 公司复验）`
+状态：`PENDING_COMPANY_REVALIDATION（P2-003I 本机补丁；等待 r9 公司复验）`
 适用环境：公司 Ubuntu 24.04、公司工作机浏览器、当前 P2-003 Compose 项目
 最后本地验证：2026-08-10；P2-003I 红绿回归、origin 静态/负向、Backend/Gateway controlled config、
 sync-now runtime-env、bootstrap-admin TTY、OPERATOR 字段、Proxmox egress、PowerShell
 5.1 静态门禁和 Compose 契约检查通过。
 前置任务：P2-003D/P2-003F/P2-003I 本机门禁已完成；公司 r7 报告确认核心闭环通过但暴露三项
-交付包缺陷，r7 因主线变化失效，P2-003E 必须以 P2-003I 修复后的最新冻结提交重新生成
-唯一 r8 包并现场复验。公司批准 origin、证书 SAN、
+交付包缺陷，r7 因主线变化失效；r8 复验又发现网络成员解析遗漏，P2-003E 必须以 P2-003I
+修复后的最新冻结提交重新生成唯一 r9 包并现场复验。公司批准 origin、证书 SAN、
 Nginx、Proxmox egress 和真实 Guacamole 闭环仍待现场证据。本手册任何本机 PASS 均不得
 写成公司现场通过。
 
@@ -19,11 +19,12 @@ Nginx、Proxmox egress 和真实 Guacamole 闭环仍待现场证据。本手册�
 本手册不会生成或传输交付包。只有 P2-003F/P2-003I 代码、测试、台账和审查全部冻结后，才可
 按发布清单生成**唯一**正式 ZIP，并将本手册随包交付。
 
-## P2-003I：r7 缺陷补丁复验门禁
+## P2-003I：r7/r8 缺陷补丁复验门禁
 
-在使用 r8 包执行本手册前，必须确认包内源码提交、镜像 Manifest、扩展 JAR 和外层
+在使用 r9 包执行本手册前，必须确认包内源码提交、镜像 Manifest、扩展 JAR 和外层
 SHA-256 已绑定同一冻结提交；不得沿用 r7 的现场临时修改。执行 `preflight` 时，
-非出口网络的零优先级允许 Compose `config` 输出 `{}`/`null`，但
+非出口网络的零优先级及已声明成员允许 Compose `config` 输出 `{}`/`null`/空值，但
+`has_service_network` 必须识别这些成员形态，未知网络仍必须拒绝；
 `proxmox-egress` 仍必须显式 `gw_priority: 100`。Guacamole 必须使用包内 wrapper，
 由 root-only Secret 生成容器内 `guacamole` 用户可读的临时 0400 文件，并把密码只传给
 官方 Java 子进程；不得把密码加入普通 `.env`、命令行或日志。Gateway 的 connect/

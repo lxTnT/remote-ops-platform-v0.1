@@ -38,6 +38,7 @@ Require-Regex $api '(?m)^      api-ingress:\r?\n        gw_priority: 0\s*$' 'API
 Require-Regex $api '(?m)^      proxmox-egress:\r?\n        gw_priority: 100\s*$' 'API Proxmox gateway priority is not deterministic'
 Require-Text $preflight '__DEFAULT_ZERO__' 'preflight does not accept Compose-rendered empty network options for zero priority'
 Require-Text $preflight '$0 ~ "^      " target ":[[:space:]]*([{][}]|null)' 'preflight does not recognize Compose-rendered empty network options'
+Require-Text $preflight 'null|\{\}' 'preflight service-network parser does not accept Compose-rendered empty network mappings'
 Require-Text $validate 'assert_proxmox_default_route' 'runtime default-route gate is missing'
 Require-Text $validate 'assert_proxmox_container_readonly_get' 'runtime Proxmox HTTPS GET gate is missing'
 Require-Text $validate 'assert_runtime_image_provenance' 'runtime image provenance gate is missing'

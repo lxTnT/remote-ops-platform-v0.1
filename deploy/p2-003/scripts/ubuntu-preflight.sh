@@ -187,7 +187,7 @@ network_block() {
 
 has_service_network() {
   local network="$1" block="$2"
-  grep -Eq "^[[:space:]]*(-[[:space:]]*)?${network}([[:space:]]*:[[:space:]]*(null)?[[:space:]]*)?$" <<<"$block"
+  grep -Eq "^[[:space:]]*(-[[:space:]]*)?${network}([[:space:]]*:[[:space:]]*(null|\{\})?[[:space:]]*)?$" <<<"$block"
 }
 
 gateway_networks="$(service_block gateway)"
