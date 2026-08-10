@@ -1,0 +1,111 @@
+import type { WorkspaceLeaseStatus } from './platform'
+
+export type AdminSnapshotState = 'FRESH' | 'STALE' | 'MISSING' | 'ERROR'
+export type AdminConsistency =
+  | 'CONSISTENT'
+  | 'ORPHAN_ACTIVE_LEASE'
+  | 'INSTANCE_STATUS_MISMATCH'
+  | 'ORPHAN_ACTIVE_SESSION'
+
+export interface AdminWorkspaceSummary {
+  workspace_total: number
+  available_count: number
+  occupied_count: number
+  maintenance_count: number
+  offline_count: number
+  error_count: number
+  abnormal_count: number
+  snapshot_stale_count: number
+  active_lease_count: number
+}
+
+export interface AdminSnapshot {
+  state: AdminSnapshotState
+  status: string | null
+  last_synced_at: string | null
+  last_error_at: string | null
+  error_code: string | null
+}
+
+export interface AdminWorkspaceLease {
+  lease_id: string
+  workspace_instance_id: string
+  remote_environment_id: string
+  hospital_id: string
+  user_id: string
+  user_name: string
+  hospital_name: string
+  remote_environment_name: string
+  vm_name: string
+  status: WorkspaceLeaseStatus
+  started_at: string
+  expected_end_at: string
+  last_activity_at: string | null
+  released_at: string | null
+  occupied_seconds: number
+  current_occupancy: boolean
+  consistency: AdminConsistency
+  proxmox: AdminSnapshot
+}
+
+export interface AdminWorkspaceLeaseQuery {
+  status?: WorkspaceLeaseStatus
+  user_id?: string
+  hospital_id?: string
+  remote_environment_id?: string
+  workspace_instance_id?: string
+  started_from?: string
+  started_to?: string
+  current_only?: boolean
+  offset?: number
+  limit?: number
+}
+
+export interface AdminWorkspaceLeasePage {
+  items: AdminWorkspaceLease[]
+  offset: number
+  limit: number
+  total: number
+}
+
+export interface AdminAuditLog {
+  id: string
+  actor_user_id: string | null
+  actor_name: string | null
+  action: string
+  object_type: string
+  object_id: string | null
+  result: string
+  occurred_at: string
+}
+
+export interface AdminAuditLogQuery {
+  actor_user_id?: string
+  action?: string
+  result?: string
+  object_type?: string
+  object_id?: string
+  occurred_from?: string
+  occurred_to?: string
+  offset?: number
+  limit?: number
+}
+
+export interface AdminAuditLogPage {
+  items: AdminAuditLog[]
+  offset: number
+  limit: number
+  total: number
+}
+
+export interface AdminPlatformApi {
+  getAdminWorkspaceSummary(): Promise<AdminWorkspaceSummary>
+  listAdminWorkspaceLeases(
+    query?: AdminWorkspaceLeaseQuery,
+  ): Promise<AdminWorkspaceLeasePage>
+  listAdminAuditLogs(query?: AdminAuditLogQuery): Promise<AdminAuditLogPage>
+  forceReleaseLease(
+    leaseId: string,
+    input: { reason: string; confirmed: true },
+  ): Promise<unknown>
+}

@@ -1,0 +1,79 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { describe, expect, it, vi } from 'vitest'
+
+import type { AdminPlatformApi } from '@/api/admin'
+
+import AdminAudit from './AdminAudit.vue'
+
+const admin = {
+  id: 'admin-redacted',
+  name: '脱敏管理员',
+  role: 'ADMIN' as const,
+  status: 'ACTIVE' as const,
+}
+const operator = {
+  id: 'operator-redacted',
+  name: '脱敏运维',
+  role: 'OPERATOR' as const,
+  status: 'ACTIVE' as const,
+}
+
+function apiWith(
+  listAdminAuditLogs: AdminPlatformApi['listAdminAuditLogs'],
+): AdminPlatformApi {
+  return {
+    getAdminWorkspaceSummary: vi.fn(),
+    listAdminWorkspaceLeases: vi.fn(),
+    listAdminAuditLogs,
+    forceReleaseLease: vi.fn(),
+  }
+}
+
+describe('AdminAudit', () => {
+  it('submits filters and uses server pagination metadata', async () => {
+    const listAdminAuditLogs = vi.fn().mockResolvedValue({
+      items: [
+        {
+          id: 'audit-redacted',
+          actor_user_id: 'operator-redacted',
+          actor_name: '脱敏运维',
+          action: 'LEASE_ACQUIRED',
+          object_type: 'WORKSPACE_LEASE',
+          object_id: 'lease-redacted',
+          result: 'SUCCESS',
+          occurred_at: '2026-08-11T00:00:00Z',
+        },
+      ],
+      offset: 0,
+      limit: 20,
+      total: 1,
+    })
+    const wrapper = mount(AdminAudit, {
+      props: { api: apiWith(listAdminAuditLogs), user: admin },
+    })
+    await flushPromises()
+    await wrapper
+      .get('input[placeholder="例如 LEASE_ACQUIRED"]')
+      .setValue('LEASE_ACQUIRED')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(listAdminAuditLogs).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        action: 'LEASE_ACQUIRED',
+        offset: 0,
+        limit: 20,
+      }),
+    )
+    expect(wrapper.text()).toContain('脱敏运维')
+  })
+
+  it('does not query audit data for an operator', async () => {
+    const listAdminAuditLogs = vi.fn()
+    const wrapper = mount(AdminAudit, {
+      props: { api: apiWith(listAdminAuditLogs), user: operator },
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('无权查看审计记录')
+    expect(listAdminAuditLogs).not.toHaveBeenCalled()
+  })
+})

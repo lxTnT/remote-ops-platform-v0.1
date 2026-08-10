@@ -1,0 +1,183 @@
+<script setup lang="ts">
+import { ref } from 'vue'
+
+import type { AdminAuditLog, AdminPlatformApi } from '@/api/admin'
+import type { CurrentUser } from '@/api/platform'
+import StatePanel from './StatePanel.vue'
+
+const props = defineProps<{ api: AdminPlatformApi; user: CurrentUser }>()
+const pageSize = 20
+const offset = ref(0)
+const logs = ref<AdminAuditLog[]>([])
+const total = ref(0)
+const state = ref<'loading' | 'ready' | 'error' | 'forbidden'>('loading')
+const errorMessage = ref('')
+const action = ref('')
+const result = ref('')
+const objectType = ref('')
+const occurredFrom = ref('')
+const occurredTo = ref('')
+
+function formatDate(value: string): string {
+  return new Date(value).toLocaleString('zh-CN')
+}
+
+async function load(requestedOffset = offset.value) {
+  if (props.user.role !== 'ADMIN') {
+    state.value = 'forbidden'
+    return
+  }
+  state.value = 'loading'
+  errorMessage.value = ''
+  try {
+    const page = await props.api.listAdminAuditLogs({
+      action: action.value.trim() || undefined,
+      result: result.value || undefined,
+      object_type: objectType.value.trim() || undefined,
+      occurred_from: occurredFrom.value
+        ? new Date(occurredFrom.value).toISOString()
+        : undefined,
+      occurred_to: occurredTo.value
+        ? new Date(occurredTo.value).toISOString()
+        : undefined,
+      offset: requestedOffset,
+      limit: pageSize,
+    })
+    offset.value = page.offset
+    total.value = page.total
+    logs.value = page.items
+    state.value = 'ready'
+  } catch (error) {
+    state.value = 'error'
+    errorMessage.value = error instanceof Error ? error.message : '审计查询失败'
+  }
+}
+
+function search() {
+  void load(0)
+}
+
+function changePage(delta: number) {
+  const next = Math.max(0, offset.value + delta * pageSize)
+  if (next >= total.value && total.value > 0) return
+  void load(next)
+}
+
+void load(0)
+</script>
+
+<template>
+  <StatePanel
+    v-if="user.role !== 'ADMIN' || state === 'forbidden'"
+    title="无权查看审计记录"
+    message="仅管理员可以查询脱敏审计记录。"
+  />
+  <StatePanel
+    v-else-if="state === 'loading'"
+    title="正在查询审计记录"
+    message="正在读取服务端分页结果。"
+  />
+  <StatePanel
+    v-else-if="state === 'error'"
+    title="审计查询失败"
+    :message="errorMessage"
+    action-label="重试"
+    @retry="load"
+  />
+  <section v-else class="content-section" aria-labelledby="admin-audit-title">
+    <div class="section-heading">
+      <div>
+        <p class="eyebrow">管理员</p>
+        <h1 id="admin-audit-title">审计查询</h1>
+        <p class="muted">
+          仅展示操作者、动作、对象和结果；请求体、来源地址及敏感摘要不会返回。
+        </p>
+      </div>
+      <button class="secondary-button" type="button" @click="() => load()">
+        刷新
+      </button>
+    </div>
+    <form class="toolbar" @submit.prevent="search">
+      <label
+        >动作<input
+          v-model="action"
+          maxlength="128"
+          placeholder="例如 LEASE_ACQUIRED"
+      /></label>
+      <label
+        >结果<select v-model="result">
+          <option value="">全部</option>
+          <option value="SUCCESS">成功</option>
+          <option value="FAILURE">失败</option>
+        </select></label
+      >
+      <label
+        >对象类型<input
+          v-model="objectType"
+          maxlength="128"
+          placeholder="例如 WORKSPACE_LEASE"
+      /></label>
+      <label
+        >开始时间<input v-model="occurredFrom" type="datetime-local"
+      /></label>
+      <label
+        >结束时间<input v-model="occurredTo" type="datetime-local"
+      /></label>
+      <button class="primary-button" type="submit">查询</button>
+    </form>
+    <StatePanel
+      v-if="logs.length === 0"
+      title="暂无审计记录"
+      message="当前筛选条件没有匹配结果。"
+    />
+    <div v-else class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>时间</th>
+            <th>操作者</th>
+            <th>动作</th>
+            <th>对象类型</th>
+            <th>对象</th>
+            <th>结果</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="log in logs" :key="log.id">
+            <td>{{ formatDate(log.occurred_at) }}</td>
+            <td>{{ log.actor_name || '系统' }}</td>
+            <td>{{ log.action }}</td>
+            <td>{{ log.object_type }}</td>
+            <td>{{ log.object_id || '—' }}</td>
+            <td>
+              <span class="status-pill">{{ log.result }}</span>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <nav class="pagination" aria-label="审计记录分页">
+      <span
+        >共 {{ total }} 条，第
+        {{ total ? Math.floor(offset / pageSize) + 1 : 0 }} 页</span
+      >
+      <div>
+        <button
+          class="secondary-button"
+          type="button"
+          :disabled="offset === 0"
+          @click="changePage(-1)"
+        >
+          上一页</button
+        ><button
+          class="secondary-button"
+          type="button"
+          :disabled="offset + pageSize >= total"
+          @click="changePage(1)"
+        >
+          下一页
+        </button>
+      </div>
+    </nav>
+  </section>
+</template>

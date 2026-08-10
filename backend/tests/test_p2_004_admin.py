@@ -1,0 +1,210 @@
+from __future__ import annotations
+
+import uuid
+from collections.abc import Generator
+from datetime import timedelta
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.api.auth import require_admin
+from app.api.dependencies import get_db
+from app.api.errors import AppError
+from app.db.base import Base
+from app.db.models import (
+    AuditLog,
+    EnvironmentType,
+    Hospital,
+    ProxmoxStatus,
+    RemoteEnvironment,
+    RemoteEnvironmentStatus,
+    User,
+    UserRole,
+    WorkspaceInstance,
+    WorkspaceInstanceStatus,
+    WorkspaceLease,
+    WorkspaceLeaseSlot,
+    WorkspaceLeaseStatus,
+    WorkspacePolicy,
+    utcnow,
+)
+from app.main import create_app
+
+
+@pytest.fixture
+def admin_context(tmp_path) -> Generator[tuple[sessionmaker[Session], User, User], None, None]:
+    engine = create_engine(f"sqlite:///{(tmp_path / 'p2_004.db').as_posix()}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
+    with factory() as session:
+        admin = User(id=uuid.uuid4(), name="脱敏管理员", role=UserRole.ADMIN)
+        operator = User(id=uuid.uuid4(), name="脱敏操作员", role=UserRole.OPERATOR)
+        hospital = Hospital(
+            id=uuid.uuid4(),
+            external_hospital_id="redacted-hospital-id",
+            feishu_record_id="redacted-record-id",
+            name="脱敏医院",
+        )
+        session.add_all([admin, operator, hospital])
+        session.flush()
+        environment = RemoteEnvironment(
+            id=uuid.uuid4(),
+            hospital_id=hospital.id,
+            name="脱敏生产环境",
+            environment_type=EnvironmentType.PRODUCTION,
+            workspace_policy=WorkspacePolicy.DEDICATED,
+            status=RemoteEnvironmentStatus.ENABLED,
+        )
+        now = utcnow()
+        instance = WorkspaceInstance(
+            id=uuid.uuid4(),
+            dedicated_environment_id=environment.id,
+            proxmox_node="redacted-node",
+            proxmox_vm_id=100,
+            vm_name="脱敏工作空间",
+            vm_ip="192.0.2.10",
+            status=WorkspaceInstanceStatus.IN_USE,
+            proxmox_status=ProxmoxStatus.RUNNING,
+            proxmox_last_synced_at=now,
+        )
+        old_instance = WorkspaceInstance(
+            id=uuid.uuid4(),
+            dedicated_environment_id=environment.id,
+            proxmox_node="redacted-node",
+            proxmox_vm_id=101,
+            vm_name="脱敏离线空间",
+            status=WorkspaceInstanceStatus.OFFLINE,
+            proxmox_status=ProxmoxStatus.RUNNING,
+            proxmox_last_synced_at=now - timedelta(hours=2),
+        )
+        session.add_all([environment, instance, old_instance])
+        session.flush()
+        lease = WorkspaceLease(
+            id=uuid.uuid4(),
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.IN_USE,
+            reason="内部测试原因，不应通过管理员 API 回显",
+            started_at=now - timedelta(minutes=20),
+            expected_end_at=now + timedelta(hours=2),
+            last_activity_at=now - timedelta(minutes=2),
+        )
+        session.add(lease)
+        session.flush()
+        session.add(WorkspaceLeaseSlot(workspace_instance_id=instance.id, lease_id=lease.id))
+        session.add(
+            AuditLog(
+                id=uuid.uuid4(),
+                actor_user_id=operator.id,
+                action="LEASE_ACQUIRED",
+                object_type="WORKSPACE_LEASE",
+                object_id=lease.id,
+                result="SUCCESS",
+                source_ip="192.0.2.20",
+                change_summary={"secret": "should-not-return"},
+                occurred_at=now - timedelta(minutes=10),
+            )
+        )
+        session.commit()
+        yield factory, admin, operator
+    engine.dispose()
+
+
+def _client(factory: sessionmaker[Session], *, admin: User | None) -> TestClient:
+    application = create_app()
+
+    def override_db() -> Generator[Session, None, None]:
+        with factory() as session:
+            yield session
+
+    application.dependency_overrides[get_db] = override_db
+    if admin is not None:
+        application.dependency_overrides[require_admin] = lambda: admin
+    else:
+
+        def forbidden() -> User:
+            raise AppError("FORBIDDEN", "Administrator permission required", 403)
+
+        application.dependency_overrides[require_admin] = forbidden
+    return TestClient(application)
+
+
+def test_admin_summary_and_lease_query_are_deidentified_and_paginated(admin_context) -> None:
+    factory, admin, operator = admin_context
+    with _client(factory, admin=admin) as client:
+        summary = client.get("/api/v1/admin/workspaces/summary")
+        assert summary.status_code == 200
+        assert summary.json()["workspace_total"] == 2
+        assert summary.json()["occupied_count"] == 1
+        assert summary.json()["active_lease_count"] == 1
+        assert summary.json()["snapshot_stale_count"] == 1
+
+        response = client.get(
+            "/api/v1/admin/workspace-leases",
+            params={"current_only": "true", "offset": 0, "limit": 1},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["total"] == 1
+        assert body["offset"] == 0
+        assert body["limit"] == 1
+        item = body["items"][0]
+        assert item["user_name"] == "脱敏操作员"
+        assert item["consistency"] == "CONSISTENT"
+        assert item["proxmox"]["state"] == "FRESH"
+        assert "192.0.2.10" not in response.text
+        assert "redacted-node" not in response.text
+        assert "内部测试原因" not in response.text
+
+        filtered = client.get(
+            "/api/v1/admin/workspace-leases", params={"user_id": str(operator.id)}
+        )
+        assert filtered.status_code == 200
+        assert filtered.json()["total"] == 1
+
+
+def test_admin_lease_query_detects_orphan_active_lease(admin_context) -> None:
+    factory, admin, _operator = admin_context
+    with factory() as session:
+        session.query(WorkspaceLeaseSlot).delete()
+        session.commit()
+    with _client(factory, admin=admin) as client:
+        response = client.get("/api/v1/admin/workspace-leases", params={"current_only": "true"})
+        assert response.status_code == 200
+        assert response.json()["items"][0]["consistency"] == "ORPHAN_ACTIVE_LEASE"
+
+
+def test_admin_audit_query_filters_and_never_returns_sensitive_fields(admin_context) -> None:
+    factory, admin, operator = admin_context
+    with _client(factory, admin=admin) as client:
+        response = client.get(
+            "/api/v1/admin/audit-logs",
+            params={"actor_user_id": str(operator.id), "object_type": "WORKSPACE_LEASE"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["total"] == 1
+        assert body["items"][0]["actor_name"] == "脱敏操作员"
+        assert "source_ip" not in response.text
+        assert "should-not-return" not in response.text
+        assert "change_summary" not in response.text
+
+        page_one = client.get("/api/v1/admin/audit-logs", params={"limit": 1, "offset": 0})
+        page_two = client.get("/api/v1/admin/audit-logs", params={"limit": 1, "offset": 1})
+        assert page_one.status_code == page_two.status_code == 200
+        if page_two.json()["items"]:
+            assert page_one.json()["items"][0]["id"] != page_two.json()["items"][0]["id"]
+
+
+def test_operator_cannot_access_admin_queries(admin_context) -> None:
+    factory, _admin, _operator = admin_context
+    with _client(factory, admin=None) as client:
+        for path in (
+            "/api/v1/admin/workspaces/summary",
+            "/api/v1/admin/workspace-leases",
+            "/api/v1/admin/audit-logs",
+        ):
+            assert client.get(path).status_code == 403
