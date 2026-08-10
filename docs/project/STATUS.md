@@ -2,8 +2,8 @@
 
 更新时间：2026-08-10
 总体状态：Phase 0 PASS WITH FOLLOW-UP（已退出）
-当前阶段：Phase 2 — 工作空间闭环（P2-003H修复中，P2-003E公司复验待新包）
-健康度：红色（r6 公司报告显示部署门禁及大部分功能通过，但 Guacamole 自动 SSO 为 `PARTIAL`，并发现 Proxmox 路由、Guacamole Secret、Gateway revoke、ticket TTL 和配置/版本漂移待处理。当前 r6 包仅保留为现场证据；因 P2-003H 范围冻结和台账更新，旧包不得继续作为新验收包；P2-003E为`IN_PROGRESS / PENDING_COMPANY_REVALIDATION`，不得写成完成）
+当前阶段：Phase 2 — 工作空间闭环（P2-003H本机完成，P2-003E公司复验待r7包）
+健康度：红色（r6 公司报告显示部署门禁及大部分功能通过，但 Guacamole 自动 SSO 为 `PARTIAL`；P2-003H 已完成本机修复，现场 Proxmox、Guacamole、IT egress 和浏览器闭环仍待复验。r6及更早包仅保留为现场证据；P2-003E为`IN_PROGRESS / PENDING_COMPANY_REVALIDATION`，不得写成完成）
 
 ## 已完成
 
@@ -115,12 +115,13 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - 2026-08-10 P2-003F缺陷#2完成本机修复：`.env.example` 使用保留占位符，Compose、preflight、Backend/Gateway controlled config 和静态/负向测试均要求三项浏览器 origin 为同一个单一、无路径 HTTPS origin；空值、HTTP、路径、占位符和漂移均 fail closed。公司批准 origin、证书 SAN、Nginx 和真实 browser handoff 仍由P2-003E待验证，R-037保持OPEN。
 - 2026-08-10 P2-003F五项缺陷统一集成完成：保留 admin-cli TTY/bootstrap-admin 防误用、Origin 三变量 HTTPS 一致性门禁、sync-now runtime-env helper、OPERATOR `name` 字段和 API 独立 Proxmox egress；相关 PowerShell 5.1、Bash、Backend/Gateway、Origin、负向和静态门禁在本机通过。首次 Docker daemon 检查不可用；随后仅执行只读 Compose config，未执行真实 Compose/runtime 网络回归；公司现场验证仍为 PENDING。
 - 2026-08-10 r6 公司 Ubuntu 回传报告已核对：包 SHA 与源码 SHA 均匹配，preflight/load-images/deploy/status/validate 及 §2～§6、§8 通过；§7 Guacamole 自动 SSO 为 `PARTIAL`，并列出 9 个新问题。已创建 P2-003H 统一修复任务；其中 helper/Nginx 缺失判断需先核对现场版本漂移，不能把临时修改直接当作源码缺陷。
-- 2026-08-10 P2-003H 本机实现已完成：Backend 178 passed/11 skipped、Gateway 41 passed/1 skipped；PVE URL HTTPS `/api2/json`、API 独立 egress/默认路由、容器内 PVE 只读 GET、Guacamole Secret 降权包装器、Gateway revoke reason 和 ticket TTL 已纳入静态/负向/Compose/Bash/PowerShell 门禁。此处仅为个人电脑本机证据；最新冻结包尚未生成，公司 Ubuntu/PVE/Guacamole 仍为 `PENDING_COMPANY_REVALIDATION`。
+- 2026-08-10 P2-003H 本机实现已完成：Backend 179 passed/11 skipped、Gateway 41 passed/1 skipped；PVE URL HTTPS `/api2/json`、API 独立 egress/默认路由、容器内 PVE 只读 GET、Guacamole Secret 降权包装器、Gateway revoke reason 和 ticket TTL 已纳入静态/负向/Compose/Bash/PowerShell 门禁。该结果仅为个人电脑本机证据；P2-003E公司 Ubuntu/PVE/Guacamole 仍为 `PENDING_COMPANY_REVALIDATION`。
 - 2026-08-10 生成最新 P2-003 包前发现 Windows PowerShell 将离线重建容器脚本按 CRLF 传递，导致 `cd /\r` 解析失败；已在打包器加入 LF 归一化和静态回归门禁。修复提交后需重新冻结 SHA、重建镜像/Manifest/JAR 和唯一 ZIP；公司现场仍为 PENDING。
 - 2026-08-10 组包时发现本机受控脱敏 `evidence/` 被错误视为待提交变更；已将其加入“本地保留、不得进入 ZIP”的打包白名单，并补充 PowerShell 5.1 回归门禁。
+- 2026-08-10 已按冻结提交 `5e0d79447e6d3bb0f433961f9038d87581696028` 完成本机离线镜像重建、Manifest/SHA 校验和单一交付 ZIP 生成。包名为 `P2-003-remote-ops-v0.3.0-r7.zip`，外层 SHA-256 为 `465c4d6c66b49fcceab2889d97f3005209e0aacad75a069e0de5d8f51eb36379`；该包可提交公司 `packages/incoming`，但公司复验完成前不得标记阶段通过。
 
 ## 本周建议结果
 
 - 完成 P2-001 本地实现、审查、自动化验证及公司 MySQL 8.4 现场门禁。
-- P2-003D/生产扩展的既有本机实现、ZIP校验器、网络成员误报修复和D-036/D-037/D-039仍保留有效部分；任何旧候选包均作废。P2-003F五项缺陷和P2-003H修复已完成本机统一集成，但H提交后旧候选包全部失效，新最终包尚未生成；不得把本机包校验写成现场通过，需按最新冻结SHA重建唯一包并在公司Ubuntu取得证据后进入P2-003E验收，P2-004保持待启动。
+- P2-003D/生产扩展的既有本机实现、ZIP校验器、网络成员误报修复和D-036/D-037/D-039仍保留有效部分；r6及更早候选包均作废。P2-003F五项缺陷和P2-003H修复已完成本机统一集成，r7包已绑定冻结SHA并通过本机包门禁；不得把本机包校验写成现场通过，需由公司Ubuntu执行P2-003E完整闭环后再决定关闭，P2-004保持待启动。
 - 持续维护 D-024 FOLLOW-UP、P2-002/P2-003 外部适配器门禁和正式上架网络复验清单。

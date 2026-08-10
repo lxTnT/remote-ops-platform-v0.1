@@ -71,11 +71,11 @@ Phase 0已按D-024退出：
 | P2-003A | P1 | Gateway浏览器入口与启动合同 | 架构评审 | IN_PROGRESS | 设计合同已冻结；Gateway票据、Cookie、redeem/event本机实现已补齐，真实浏览器和公司环境门禁仍待P2-003D/E；不得生成正式包 |
 | P2-003B | P1 | Guacamole 1.6.0认证与Listener扩展POC | Guacamole扩展开发 | IN_PROGRESS | 历史POC已证明公开API边界；生产扩展源码、Java测试/打包和受控catalog契约已完成本机验证，真实JAR加载、浏览器连接和生命周期仍待P2-003E |
 | P2-003C | P1 | Gateway服务与事件可靠性 | 后端开发 | FOLLOW_UP | 累计本机门禁为Gateway 29 passed/1 skipped、backend 165 passed/11 skipped，Ruff、mypy、当前Java构建及Backend/Gateway真实临时MySQL 8.4迁移通过；真实Gateway/Guacamole和公司Ubuntu证据仍待D/E |
-| P2-003D | P1 | Compose网络、Secret隔离与离线交付 | 交付/基础设施开发 | IN_PROGRESS | ADR-0038修复及本机隔离真实容器回归已通过；扩展网络成员空行误报已由 `a8ae04c` 修复，验证器字段/项目作用域/完整服务矩阵缺口已由 `7fc2fb2` 按D-039补齐并通过本机字段回归。需以最新提交重建唯一正式包，再执行公司Ubuntu `preflight`/`validate` 和 R-030/R-031现场证据；完成后才可进入P2-003E |
-| P2-003E | P1 | 公司Ubuntu真实Guacamole闭环验收 | 公司执行会话/项目经理 | IN_PROGRESS | `PENDING_COMPANY_REVALIDATION`；P2-003F五项缺陷已完成本机统一集成，待按统一集成提交后的最新SHA重建唯一最终包并复核，再在公司Ubuntu执行部署、真实Base同步、受控Fixture、IT egress证据、Nginx HTTPS、cookie-only handoff、Guacamole连接/断开/重试/释放及拒绝路径 |
+| P2-003D | P1 | Compose网络、Secret隔离与离线交付 | 交付/基础设施开发 | DONE | ADR-0038修复、扩展网络门禁、完整服务矩阵、Secret边界和本机隔离真实容器回归已通过；r7已按冻结SHA生成并通过唯一ZIP/Manifest/SHA门禁。公司Ubuntu `preflight`/`validate` 与 R-030/R-031现场证据由P2-003E执行 |
+| P2-003E | P1 | 公司Ubuntu真实Guacamole闭环验收 | 公司执行会话/项目经理 | IN_PROGRESS | `PENDING_COMPANY_REVALIDATION`；r7包已绑定冻结提交 `5e0d79447e6d3bb0f433961f9038d87581696028`，待在公司Ubuntu执行部署、真实Base同步、受控Fixture、IT egress证据、Nginx HTTPS、cookie-only handoff、Guacamole连接/断开/重试/释放及拒绝路径 |
 | P2-003F | P2 | 现场闭环可执行性修复 | P2-003实现会话 / 项目经理复审 | DONE | 五项公司验证缺陷已在`2bccd6a`基线之上完成统一本机集成；PowerShell 5.1、Bash、Backend/Gateway及定向负向门禁通过。Docker runtime和公司现场结果不在F关闭范围，转P2-003E执行 |
-| P2-003G | P0 | Docker Hub阻断下的离线业务镜像可审计重建 | P2-003交付实现 / 项目经理复审 | DONE | 本机开发完成：可追溯历史基线、当前git archive、断网重装、双重provenance、事务回滚及TAR/Manifest/SHA门禁通过。当前ZIP仅为候选，项目台账提交后必须重建 |
-| P2-003H | P1 | r6现场剩余缺陷与Guacamole SSO完整闭环 | P2-003H实现会话 / 项目经理复审 | IN_PROGRESS | 本机实现已完成，Backend 178 passed/11 skipped、Gateway 41 passed/1 skipped、静态/负向/Compose/Bash/PowerShell 门禁通过；等待主线复审、最终冻结包和公司 Ubuntu/PVE/Guacamole 复验，现场 r6 仍为 PENDING_COMPANY_REVALIDATION |
+| P2-003G | P0 | Docker Hub阻断下的离线业务镜像可审计重建 | P2-003交付实现 / 项目经理复审 | DONE | 本机开发完成：可追溯历史基线、当前git archive、断网重装、双重provenance、事务回滚及TAR/Manifest/SHA门禁通过；r7镜像物料已按冻结提交重建并纳入唯一交付ZIP |
+| P2-003H | P1 | r6现场剩余缺陷与Guacamole SSO完整闭环 | P2-003H实现会话 / 项目经理复审 | DONE | 本机修复、测试、双轴审查、离线镜像重建和r7组包已完成；Backend 179 passed/11 skipped、Gateway 41 passed/1 skipped。公司 Ubuntu/PVE/Guacamole 复验由P2-003E执行，现场状态仍为 PENDING_COMPANY_REVALIDATION |
 | P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | TODO | 依赖P2-001状态和P2-002/P2-003状态来源 |
 
 ## 待用户提供
