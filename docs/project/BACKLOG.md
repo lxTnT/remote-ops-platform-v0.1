@@ -71,11 +71,12 @@ Phase 0已按D-024退出：
 | P2-003A | P1 | Gateway浏览器入口与启动合同 | 架构评审 | IN_PROGRESS | 设计合同已冻结；Gateway票据、Cookie、redeem/event本机实现已补齐，真实浏览器和公司环境门禁仍待P2-003E；不单独生成阶段包，统一使用P2-003冻结交付包 |
 | P2-003B | P1 | Guacamole 1.6.0认证与Listener扩展POC | Guacamole扩展开发 | IN_PROGRESS | 历史POC已证明公开API边界；生产扩展源码、Java测试/打包和受控catalog契约已完成本机验证，真实JAR加载、浏览器连接和生命周期仍待P2-003E |
 | P2-003C | P1 | Gateway服务与事件可靠性 | 后端开发 | FOLLOW_UP | 累计本机门禁为Gateway 29 passed/1 skipped、backend 165 passed/11 skipped，Ruff、mypy、当前Java构建及Backend/Gateway真实临时MySQL 8.4迁移通过；真实Gateway/Guacamole和公司Ubuntu证据仍待D/E |
-| P2-003D | P1 | Compose网络、Secret隔离与离线交付 | 交付/基础设施开发 | DONE | ADR-0038修复、扩展网络门禁、完整服务矩阵、Secret边界和本机隔离真实容器回归已通过；r7已按冻结SHA生成并通过唯一ZIP/Manifest/SHA门禁。公司Ubuntu `preflight`/`validate` 与 R-030/R-031现场证据由P2-003E执行 |
-| P2-003E | P1 | 公司Ubuntu真实Guacamole闭环验收 | 公司执行会话/项目经理 | IN_PROGRESS | `PENDING_COMPANY_REVALIDATION`；当前唯一 r7 包以包内 `SOURCE-COMMIT.txt`、Manifest 和外层 SHA 交叉核对，待在公司Ubuntu执行部署、真实Base同步、受控Fixture、IT egress证据、Nginx HTTPS、cookie-only handoff、Guacamole连接/断开/重试/释放及拒绝路径 |
+| P2-003D | P1 | Compose网络、Secret隔离与离线交付 | 交付/基础设施开发 | DONE | ADR-0038修复、扩展网络门禁、完整服务矩阵、Secret边界和本机隔离真实容器回归已通过；历史 r7 曾按冻结SHA生成并通过唯一ZIP/Manifest/SHA门禁，后因 P2-003I 新提交作废。公司Ubuntu `preflight`/`validate` 与 R-030/R-031现场证据由P2-003E执行 |
+| P2-003E | P1 | 公司Ubuntu真实Guacamole闭环验收 | 公司执行会话/项目经理 | IN_PROGRESS | `PENDING_COMPANY_REVALIDATION`；r7 因 P2-003I 源码变化已失效，待按最新冻结 SHA 重建唯一 r8 包后，以包内 `SOURCE-COMMIT.txt`、Manifest 和外层 SHA 交叉核对，再执行部署、真实 Base 同步、受控 Fixture、IT egress 证据、Nginx HTTPS、cookie-only handoff、Guacamole 连接/断开/重试/释放及拒绝路径 |
 | P2-003F | P2 | 现场闭环可执行性修复 | P2-003实现会话 / 项目经理复审 | DONE | 五项公司验证缺陷已在`2bccd6a`基线之上完成统一本机集成；PowerShell 5.1、Bash、Backend/Gateway及定向负向门禁通过。Docker runtime和公司现场结果不在F关闭范围，转P2-003E执行 |
-| P2-003G | P0 | Docker Hub阻断下的离线业务镜像可审计重建 | P2-003交付实现 / 项目经理复审 | DONE | 本机开发完成：可追溯历史基线、当前git archive、断网重装、双重provenance、事务回滚及TAR/Manifest/SHA门禁通过；r7镜像物料已按冻结提交重建并纳入唯一交付ZIP |
+| P2-003G | P0 | Docker Hub阻断下的离线业务镜像可审计重建 | P2-003交付实现 / 项目经理复审 | DONE | 本机开发完成：可追溯历史基线、当前git archive、断网重装、双重provenance、事务回滚及TAR/Manifest/SHA门禁通过；历史 r7 镜像物料曾按冻结提交重建并纳入唯一交付ZIP，现因 P2-003I 新提交作废，待 r8 重建 |
 | P2-003H | P1 | r6现场剩余缺陷与Guacamole SSO完整闭环 | P2-003H实现会话 / 项目经理复审 | DONE | 本机修复、测试、双轴审查、离线镜像重建和r7组包已完成；Backend 179 passed/11 skipped、Gateway 41 passed/1 skipped。公司 Ubuntu/PVE/Guacamole 复验由P2-003E执行，现场状态仍为 PENDING_COMPANY_REVALIDATION |
+| P2-003I | P1 | r7现场三项缺陷补丁与Guacamole事件幂等回放 | P2-003I实现 / 项目经理复审 | IN_PROGRESS | 已补本机红绿回归：Compose `gw_priority` 渲染归一化、Guacamole `MYSQL_PASSWORD` 子进程环境、撤销后既有事件回放；新事件/真实冲突仍拒绝。需完成双轴审查、台账/知识库冻结、按最新SHA重建唯一r8包并在公司Ubuntu复验 |
 | P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | TODO | 依赖P2-001状态和P2-002/P2-003状态来源 |
 
 ## 待用户提供

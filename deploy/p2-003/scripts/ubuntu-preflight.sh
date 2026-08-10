@@ -205,10 +205,17 @@ if has_service_network guac-backend "$api_networks" || has_service_network rdp-e
 api_gateway_priority() {
   local network="$1" expected="$2" actual
   actual="$(awk -v target="$network" '
-    $0 == "      " target ":" {inside=1; next}
+    $0 ~ "^      " target ":[[:space:]]*$" {inside=1; next}
+    $0 ~ "^      " target ":[[:space:]]*([{][}]|null)[[:space:]]*$" {
+      print "__DEFAULT_ZERO__"
+      exit
+    }
     inside && $0 ~ /^      [A-Za-z0-9_.-]+:/ {exit}
     inside && $0 ~ /^        gw_priority:/ {sub(/^        gw_priority:[[:space:]]*/, ""); print; exit}
   ' <<<"$api_networks" | tr -d '\r')"
+  if [[ "$actual" == "__DEFAULT_ZERO__" && "$expected" == "0" ]]; then
+    return
+  fi
   [[ "$actual" == "$expected" ]] || fail "API $network gw_priority must be $expected, got ${actual:-unset}"
 }
 api_gateway_priority app-db 0

@@ -2,8 +2,8 @@
 
 更新时间：2026-08-10
 总体状态：Phase 0 PASS WITH FOLLOW-UP（已退出）
-当前阶段：Phase 2 — 工作空间闭环（P2-003H本机完成，P2-003E公司复验使用r7包）
-健康度：红色（r6 公司报告显示部署门禁及大部分功能通过，但 Guacamole 自动 SSO 为 `PARTIAL`；P2-003H 已完成本机修复，现场 Proxmox、Guacamole、IT egress 和浏览器闭环仍待复验。r6及更早包仅保留为现场证据；P2-003E为`IN_PROGRESS / PENDING_COMPANY_REVALIDATION`，不得写成完成）
+当前阶段：Phase 2 — 工作空间闭环（P2-003I本机修复中，P2-003E等待r8公司复验）
+健康度：红色（r7 公司报告显示核心闭环通过但仍有3项交付包缺陷和Windows VM自签名证书跟进；P2-003I已开始本机修复，r7包因主线变化立即失效，P2-003E保持`IN_PROGRESS / PENDING_COMPANY_REVALIDATION`，不得写成完成）
 
 ## 已完成
 
@@ -81,7 +81,7 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - P2-001 公司 Ubuntu MySQL 8.4 运行时双连接竞争、迁移回归和状态检查已由用户回传 PASS；原始运行日志不回传个人仓库，保留脱敏结论和包绑定信息。
 - P2-002 本地只读实现及容器 CA 注入修复已合入主线 `331aabd`、`eb07c5c`；公司 Ubuntu 尚未取得容器内 CA/TLS、Proxmox Token、真实单 VM 刷新和快照写入的 Phase 2 现场证据，任务保持 `FOLLOW_UP`。
 - 主线 `mypy backend/app` 仍有两个既有基线类型错误（`app/core/config.py` 的 `Settings` 构造、`app/api/sync.py` 的响应类型）；本次 P2-001 未引入，需单独修复后再恢复全量类型门禁。
-- 历史 r5、旧 r6 和旧 r7 交付包已作废并保留失败记录；当前 P2-003 使用按冻结提交生成的 r7 包，后续任何主线新提交都会使其失效并要求重新绑定。r8 的验收结果保留为历史证据，不作为当前主线交付包。
+- 历史 r5、旧 r6 和旧 r7 交付包已作废并保留失败记录；当前 P2-003 没有可执行的有效包，必须按 P2-003I 完成后的最新冻结提交重新绑定并生成唯一 r8。r7 的验收结果保留为历史证据，不作为当前主线交付包。
 - 首版认证边界已按D-031更新：本地账号密码登录为首版可用入口；飞书OAuth真实登录和域账号登录延期；真实Base同步仍为首版受控验收范围。
 
 ## Phase 2正在推进
@@ -111,17 +111,17 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
   当前依赖specifier、`pip check`、tracked源码/迁移/入口集合与哈希、import来源、
   linux/amd64、镜像labels、六个TAR和Manifest/SHA均通过本机门禁。D-043/ADR-0042已接受，
   R-035降为MITIGATED；本任务未生成ZIP，正式包仍必须绑定最终冻结提交唯一生成。
-- P2-003G现为本机开发`DONE`。当前 r7 镜像物料和 ZIP 已绑定冻结提交并通过包门禁；后续任何台账或代码提交都会使该包失效，必须重新绑定后才能进入P2-003E公司执行。
+- P2-003G现为本机开发`DONE`。历史 r7 镜像物料和 ZIP 曾绑定冻结提交并通过包门禁，但已因 P2-003I 源码变化失效；必须重新绑定最新冻结提交生成 r8 后才能进入 P2-003E 公司执行。
 - 2026-08-10 P2-003F缺陷#2完成本机修复：`.env.example` 使用保留占位符，Compose、preflight、Backend/Gateway controlled config 和静态/负向测试均要求三项浏览器 origin 为同一个单一、无路径 HTTPS origin；空值、HTTP、路径、占位符和漂移均 fail closed。公司批准 origin、证书 SAN、Nginx 和真实 browser handoff 仍由P2-003E待验证，R-037保持OPEN。
 - 2026-08-10 P2-003F五项缺陷统一集成完成：保留 admin-cli TTY/bootstrap-admin 防误用、Origin 三变量 HTTPS 一致性门禁、sync-now runtime-env helper、OPERATOR `name` 字段和 API 独立 Proxmox egress；相关 PowerShell 5.1、Bash、Backend/Gateway、Origin、负向和静态门禁在本机通过。首次 Docker daemon 检查不可用；随后仅执行只读 Compose config，未执行真实 Compose/runtime 网络回归；公司现场验证仍为 PENDING。
 - 2026-08-10 r6 公司 Ubuntu 回传报告已核对：包 SHA 与源码 SHA 均匹配，preflight/load-images/deploy/status/validate 及 §2～§6、§8 通过；§7 Guacamole 自动 SSO 为 `PARTIAL`，并列出 9 个新问题。已创建 P2-003H 统一修复任务；其中 helper/Nginx 缺失判断需先核对现场版本漂移，不能把临时修改直接当作源码缺陷。
 - 2026-08-10 P2-003H 本机实现已完成：Backend 179 passed/11 skipped、Gateway 41 passed/1 skipped；PVE URL HTTPS `/api2/json`、API 独立 egress/默认路由、容器内 PVE 只读 GET、Guacamole Secret 降权包装器、Gateway revoke reason 和 ticket TTL 已纳入静态/负向/Compose/Bash/PowerShell 门禁。该结果仅为个人电脑本机证据；P2-003E公司 Ubuntu/PVE/Guacamole 仍为 `PENDING_COMPANY_REVALIDATION`。
 - 2026-08-10 生成 P2-003 包前发现 Windows PowerShell 将离线重建容器脚本按 CRLF 传递，导致 `cd /\r` 解析失败；已在打包器加入 LF 归一化和静态回归门禁，并已在最终 r7 重建中复核。公司现场仍为 PENDING。
 - 2026-08-10 组包时发现本机受控脱敏 `evidence/` 被错误视为待提交变更；已将其加入“本地保留、不得进入 ZIP”的打包白名单，并补充 PowerShell 5.1 回归门禁。
-- 2026-08-10 已完成最终冻结后的离线镜像重建、Manifest/SHA 校验和单一交付 ZIP 生成。当前唯一包名为 `P2-003-remote-ops-v0.3.0-r7.zip`；传输时以包内 `SOURCE-COMMIT.txt` 和 ZIP 外层 SHA-256 作为绑定权威。该包可提交公司 `packages/incoming`，但公司复验完成前不得标记阶段通过。
+- 2026-08-10 公司 r7 回传确认核心链路通过（launch/redeem/handoff/Guacamole SSO/guacd连接尝试/lease状态机），但列出三个交付包缺陷：preflight `gw_priority` 渲染解析、Guacamole `MYSQL_PASSWORD` 子进程环境和 Gateway extension events 409；Windows VM 自签名证书为公司配置跟进。已创建 P2-003I；由于产生新源码提交，r7 镜像/Manifest/JAR/ZIP全部失效，完成修复、复审和台账冻结后才生成唯一 r8 包。
 
 ## 本周建议结果
 
 - 完成 P2-001 本地实现、审查、自动化验证及公司 MySQL 8.4 现场门禁。
-- P2-003D/生产扩展的既有本机实现、ZIP校验器、网络成员误报修复和D-036/D-037/D-039仍保留有效部分；r6及更早候选包均作废。P2-003F五项缺陷和P2-003H修复已完成本机统一集成，r7包已绑定冻结SHA并通过本机包门禁；不得把本机包校验写成现场通过，需由公司Ubuntu执行P2-003E完整闭环后再决定关闭，P2-004保持待启动。
+- P2-003D/生产扩展的既有本机实现、ZIP校验器、网络成员误报修复和D-036/D-037/D-039仍保留有效部分；r7及更早候选包因P2-003I源码变化全部作废。先完成三项缺陷修复、双轴审查、唯一r8包和公司Ubuntu复验，再决定关闭P2-003E；P2-004保持待启动。
 - 持续维护 D-024 FOLLOW-UP、P2-002/P2-003 外部适配器门禁和正式上架网络复验清单。

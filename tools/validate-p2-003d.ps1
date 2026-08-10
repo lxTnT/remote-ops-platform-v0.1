@@ -276,10 +276,12 @@ $guacamoleWrapperText = Get-Content -Raw -LiteralPath $guacamoleWrapper
 foreach ($wrapperContract in @('MYSQL_PASSWORD_FILE=', 'REMOTE_OPS_EXTENSION_KEY_FILE=', 'REMOTE_OPS_GATEWAY_CA_FILE=', 'REMOTE_OPS_CONNECTION_CATALOG_FILE=', 'install -o guacamole -g guacamole -m 0400', 'runuser')) {
     if ($guacamoleWrapperText -notmatch [regex]::Escape($wrapperContract)) { Fail "Guacamole Secret wrapper contract is missing: $wrapperContract" }
 }
+if ($guacamoleWrapperText -notmatch '(?m)^export MYSQL_PASSWORD=') { Fail 'Guacamole wrapper must pass MYSQL_PASSWORD to the official entrypoint' }
 foreach ($guacamoleServiceContract in @('user: "0:0"', 'entrypoint: ["/bin/bash", "/run/remote-ops/guacamole-entrypoint.sh"]', 'MYSQL_PASSWORD_FILE: /run/secrets/guac_db_password', 'GUACAMOLE_ENTRYPOINT_HOST_PATH')) {
     if ($guacamoleBlock -notmatch [regex]::Escape($guacamoleServiceContract)) { Fail "Guacamole service Secret contract is missing: $guacamoleServiceContract" }
 }
 if ($ubuntuPreflightText -notmatch 'GUACAMOLE_ENTRYPOINT_HOST_PATH') { Fail 'Ubuntu preflight must validate Guacamole Secret wrapper path' }
+if (-not $ubuntuPreflightText.Contains('__DEFAULT_ZERO__') -or -not $ubuntuPreflightText.Contains('([{][}]|null)')) { Fail 'Ubuntu preflight must accept Compose-rendered empty zero-priority options' }
 $migrationBlock = [regex]::Match($composeText, '(?ms)^  gateway-migrate:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
 foreach ($forbiddenSecret in @('remote-ops-control','extension_key','api_tls_ca','gateway_tls_ca','api_tls_cert','api_tls_key','proxmox_api_token','proxmox_ca_bundle.crt','guac_db_password','guac_db_root_password','feishu_app_secret','feishu_base_app_token')) {
     if ($migrationBlock -match [regex]::Escape($forbiddenSecret)) { Fail "gateway-migrate has forbidden network or secret: $forbiddenSecret" }

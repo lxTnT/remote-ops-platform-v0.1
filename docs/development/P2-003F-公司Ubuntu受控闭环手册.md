@@ -1,12 +1,13 @@
 # P2-003F 公司 Ubuntu 受控闭环手册
 
-状态：`PENDING_COMPANY_REVALIDATION（P2-003F 五项缺陷本机集成）`
+状态：`PENDING_COMPANY_REVALIDATION（P2-003I 本机修复；等待 r8 公司复验）`
 适用环境：公司 Ubuntu 24.04、公司工作机浏览器、当前 P2-003 Compose 项目
-最后本地验证：2026-08-10；origin 静态/负向、Backend/Gateway controlled config、
+最后本地验证：2026-08-10；P2-003I 红绿回归、origin 静态/负向、Backend/Gateway controlled config、
 sync-now runtime-env、bootstrap-admin TTY、OPERATOR 字段、Proxmox egress、PowerShell
 5.1 静态门禁和 Compose 契约检查通过。
-前置任务：P2-003D/P2-003F 本机门禁已完成；公司报告已记录上一候选在 Proxmox 刷新处阻断，
-P2-003E 需以本次集成后的最新冻结提交重新生成并现场复验。公司批准 origin、证书 SAN、
+前置任务：P2-003D/P2-003F/P2-003I 本机门禁已完成；公司 r7 报告确认核心闭环通过但暴露三项
+交付包缺陷，r7 因主线变化失效，P2-003E 必须以 P2-003I 修复后的最新冻结提交重新生成
+唯一 r8 包并现场复验。公司批准 origin、证书 SAN、
 Nginx、Proxmox egress 和真实 Guacamole 闭环仍待现场证据。本手册任何本机 PASS 均不得
 写成公司现场通过。
 
@@ -15,8 +16,23 @@ Nginx、Proxmox egress 和真实 Guacamole 闭环仍待现场证据。本手册�
 直接写 `hospitals` 或其他业务表。真实医院、地址、证书、账号、密码、Token、目录
 参数和原始响应只留在公司受控环境，不得回传个人开发电脑。
 
-本手册不会生成或传输交付包。只有 P2-003F 代码、测试、台账和审查全部冻结后，才可
+本手册不会生成或传输交付包。只有 P2-003F/P2-003I 代码、测试、台账和审查全部冻结后，才可
 按发布清单生成**唯一**正式 ZIP，并将本手册随包交付。
+
+## P2-003I：r7 缺陷补丁复验门禁
+
+在使用 r8 包执行本手册前，必须确认包内源码提交、镜像 Manifest、扩展 JAR 和外层
+SHA-256 已绑定同一冻结提交；不得沿用 r7 的现场临时修改。执行 `preflight` 时，
+非出口网络的零优先级允许 Compose `config` 输出 `{}`/`null`，但
+`proxmox-egress` 仍必须显式 `gw_priority: 100`。Guacamole 必须使用包内 wrapper，
+由 root-only Secret 生成容器内 `guacamole` 用户可读的临时 0400 文件，并把密码只传给
+官方 Java 子进程；不得把密码加入普通 `.env`、命令行或日志。Gateway 的 connect/
+disconnect 重复或释放后的迟到既有事件应幂等返回，撤销票据创建新事件和真实 body
+冲突仍必须拒绝并保留审计语义。
+
+Windows 测试 VM 的自签名 RDP 证书属于公司环境配置问题。优先在公司侧安装受信任证书；
+不得为了让验收通过而默认添加 `ignore-cert=true`。若采用受控 catalog 信任配置，必须
+将其作为现场配置证据单独记录，不能写入 Git 或回传敏感值。
 
 ## 0. 角色、边界与预期结果
 

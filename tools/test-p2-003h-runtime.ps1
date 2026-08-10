@@ -8,6 +8,7 @@ $preflight = Get-Content -Raw -LiteralPath (Join-Path $repo 'deploy/p2-003/scrip
 $validate = Get-Content -Raw -LiteralPath (Join-Path $repo 'deploy/p2-003/scripts/ubuntu-validate.sh')
 $wrapperPath = Join-Path $repo 'deploy/p2-003/scripts/guacamole-entrypoint.sh'
 $runtimeRegressionPath = Join-Path $repo 'tools/test-p2-003h-guacamole-runtime.ps1'
+$priorityFixturePath = Join-Path $repo 'tools/test-p2-003i-priority.sh'
 
 function Require-Text([string]$Text, [string]$Needle, [string]$Message) {
     if (-not $Text.Contains($Needle)) { throw $Message }
@@ -35,6 +36,8 @@ Require-Regex $api '(?m)^      app-db:\r?\n        gw_priority: 0\s*$' 'API app-
 Require-Regex $api '(?m)^      remote-ops-control:\r?\n        gw_priority: 0\s*$' 'API control gateway priority is not explicit'
 Require-Regex $api '(?m)^      api-ingress:\r?\n        gw_priority: 0\s*$' 'API ingress gateway priority is not explicit'
 Require-Regex $api '(?m)^      proxmox-egress:\r?\n        gw_priority: 100\s*$' 'API Proxmox gateway priority is not deterministic'
+Require-Text $preflight '__DEFAULT_ZERO__' 'preflight does not accept Compose-rendered empty network options for zero priority'
+Require-Text $preflight '$0 ~ "^      " target ":[[:space:]]*([{][}]|null)' 'preflight does not recognize Compose-rendered empty network options'
 Require-Text $validate 'assert_proxmox_default_route' 'runtime default-route gate is missing'
 Require-Text $validate 'assert_proxmox_container_readonly_get' 'runtime Proxmox HTTPS GET gate is missing'
 Require-Text $validate 'assert_runtime_image_provenance' 'runtime image provenance gate is missing'
@@ -48,6 +51,7 @@ Require-Text $guacamole 'user: "0:0"' 'Guacamole wrapper must start as root to r
 Require-Text $guacamole 'MYSQL_PASSWORD_FILE: /run/secrets/guac_db_password' 'Guacamole official MYSQL_PASSWORD_FILE contract is missing'
 if (-not (Test-Path -LiteralPath $wrapperPath -PathType Leaf)) { throw 'Guacamole Secret wrapper script is missing' }
 if (-not (Test-Path -LiteralPath $runtimeRegressionPath -PathType Leaf)) { throw 'Guacamole runtime regression script is missing' }
+if (-not (Test-Path -LiteralPath $priorityFixturePath -PathType Leaf)) { throw 'Compose priority fixture test is missing' }
 $runtimeRegression = Get-Content -Raw -LiteralPath $runtimeRegressionPath
 Require-Text $runtimeRegression 'missing Secret' 'Guacamole runtime regression does not cover missing Secret'
 Require-Text $runtimeRegression '0:0' 'Guacamole runtime regression does not cover root'
@@ -59,8 +63,19 @@ foreach ($contract in @('set -euo pipefail', '/run/secrets/guac_db_password', '-
 foreach ($secretPath in @('/run/secrets/extension_key', '/run/secrets/gateway_tls_ca', '/run/secrets/guac_connection_catalog')) {
     Require-Text $wrapper $secretPath "Guacamole wrapper does not cover runtime Secret: $secretPath"
 }
-if ($wrapper -match '(?i)(echo|printf).*password|cat .*guac_db_password.*>&1|export MYSQL_PASSWORD=') {
+if ($wrapper -match '(?i)(echo|printf).*password|cat .*guac_db_password.*>&1') {
     throw 'Guacamole wrapper may print the database password'
+}
+Require-Regex $wrapper '(?m)^mysql_password=' 'Guacamole wrapper does not stage MYSQL_PASSWORD safely'
+Require-Regex $wrapper '(?m)^export MYSQL_PASSWORD="\$mysql_password"' 'Guacamole wrapper does not pass MYSQL_PASSWORD to the official entrypoint'
+$runtimeDirIndex = $wrapper.IndexOf('runtime_dir=')
+$passwordExportIndex = $wrapper.IndexOf('export MYSQL_PASSWORD=')
+$runuserIndex = $wrapper.IndexOf('runuser --preserve-environment')
+if ($runtimeDirIndex -lt 0 -or $passwordExportIndex -lt $runtimeDirIndex -or $passwordExportIndex -gt $runuserIndex) {
+    throw 'Guacamole MYSQL_PASSWORD must be exported only after setup and immediately before runuser'
+}
+if ($wrapper.Contains('export MYSQL_PASSWORD="$(tr')) {
+    throw 'Guacamole wrapper exports MYSQL_PASSWORD while reading the Secret'
 }
 Require-Text $preflight 'GUACAMOLE_ENTRYPOINT_HOST_PATH' 'preflight does not validate Guacamole wrapper path'
 foreach ($contract in @('parsed.scheme.lower() != "https"', 'parsed.path.rstrip("/") != "/api2/json"', 'parsed.username', 'parsed.password', '"?" in raw', '"#" in raw')) {

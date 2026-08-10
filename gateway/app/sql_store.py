@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -563,6 +564,13 @@ class SqlAlchemyStore:
             )
             return row
 
+    def find_event(self, event_key: str) -> OutboxEvent | None:
+        with self.sessions() as session:
+            row = session.scalar(
+                select(EventRow).where(EventRow.event_key == event_key)
+            )
+            return self._event(row) if row is not None else None
+
     @staticmethod
     def _claim(row: ClaimRow) -> ClaimRecord:
         return ClaimRecord(
@@ -697,6 +705,142 @@ class SqlAlchemyStore:
                 session.commit()
                 return self._event(row)
             return item
+
+    def enqueue_extension_event(
+        self, item: OutboxEvent, *, ticket_digest: str
+    ) -> OutboxEvent:
+        """Atomically validate an extension ticket and append its event.
+
+        Ticket and launch rows are locked in the same InnoDB transaction as
+        the outbox insert.  A release that wins the lock makes a new event
+        fail closed, while an already durable event can still be replayed.
+        The session-id scan rejects tunnel identifiers reused by another
+        lease before any new row is inserted.
+        """
+
+        with self.sessions() as session:
+            lock_name = "remote-ops-gateway:" + hashlib.sha256(
+                item.guacamole_session_id.encode("utf-8")
+            ).hexdigest()[:32]
+            mysql_lock = session.get_bind().dialect.name == "mysql"
+            acquired = (
+                session.scalar(
+                    text("SELECT GET_LOCK(:lock_name, 10)"), {"lock_name": lock_name}
+                )
+                if mysql_lock
+                else 1
+            )
+            if acquired != 1:
+                raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+            try:
+                launch = session.scalar(
+                    select(LaunchRow)
+                    .where(LaunchRow.launch_reference == item.launch_reference)
+                    .with_for_update()
+                )
+                ticket = session.scalar(
+                    select(BrowserTicketRow)
+                    .where(BrowserTicketRow.ticket_digest == ticket_digest)
+                    .with_for_update()
+                )
+                if (
+                    ticket is None
+                    or launch is None
+                    or ticket.launch_reference != item.launch_reference
+                    or ticket.state
+                    not in {TicketState.CONSUMED.value, TicketState.REVOKED.value}
+                    or launch.lease_id != item.lease_id
+                ):
+                    raise GatewayError(
+                        "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
+                    )
+                cross_lease = session.scalar(
+                    select(EventRow)
+                    .where(
+                        EventRow.guacamole_session_id == item.guacamole_session_id,
+                        EventRow.lease_id != item.lease_id,
+                    )
+                    .with_for_update()
+                )
+                if cross_lease is not None:
+                    raise GatewayError(
+                        "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
+                    )
+                row = session.scalar(
+                    select(EventRow)
+                    .where(EventRow.event_key == item.event_key)
+                    .with_for_update()
+                )
+                if row is not None:
+                    if row.body_sha256 != item.body_sha256:
+                        row.status = EventState.DEAD_LETTER.value
+                        row.last_error_class = "EVENT_PAYLOAD_CONFLICT"
+                        row.lease_owner = None
+                        row.lease_expires_at = None
+                        session.commit()
+                        raise GatewayError(
+                            "EVENT_PAYLOAD_CONFLICT", "Event payload conflicts", 409
+                        )
+                    return self._event(row)
+                if (
+                    ticket.state == TicketState.REVOKED.value
+                    or launch.state == LaunchState.REVOKED.value
+                ):
+                    raise GatewayError(
+                        "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
+                    )
+                if item.event_type == "connect" and (
+                    launch.state != LaunchState.ISSUED.value
+                    or _aware(launch.expires_at) <= utcnow()
+                ):
+                    raise GatewayError(
+                        "GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409
+                    )
+                session.add(
+                    EventRow(
+                        event_id=item.event_id,
+                        event_key=item.event_key,
+                        event_type=item.event_type,
+                        lease_id=item.lease_id,
+                        launch_reference=item.launch_reference,
+                        guacamole_session_id=item.guacamole_session_id,
+                        body=canonical_json_text(item.body),
+                        body_sha256=item.body_sha256,
+                        status=item.status.value,
+                        attempts=0,
+                        next_attempt_at=_naive(item.next_attempt_at),
+                        created_at=_naive(item.created_at),
+                        predecessor_key=item.predecessor_key,
+                    )
+                )
+                try:
+                    session.commit()
+                except IntegrityError:
+                    session.rollback()
+                    row = session.scalar(
+                        select(EventRow)
+                        .where(EventRow.event_key == item.event_key)
+                        .with_for_update()
+                    )
+                    if row is None:
+                        raise
+                    if row.body_sha256 != item.body_sha256:
+                        row.status = EventState.DEAD_LETTER.value
+                        row.last_error_class = "EVENT_PAYLOAD_CONFLICT"
+                        row.lease_owner = None
+                        row.lease_expires_at = None
+                        session.commit()
+                        raise GatewayError(
+                            "EVENT_PAYLOAD_CONFLICT", "Event payload conflicts", 409
+                        ) from None
+                    session.commit()
+                    return self._event(row)
+                return item
+            finally:
+                if mysql_lock:
+                    session.execute(
+                        text("SELECT RELEASE_LOCK(:lock_name)"), {"lock_name": lock_name}
+                    )
 
     @staticmethod
     def _event(row: EventRow) -> OutboxEvent:

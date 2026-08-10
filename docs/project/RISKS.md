@@ -41,7 +41,7 @@
 | R-033 | P2-003现场拓扑无法满足真实飞书同步、RDP或浏览器cookie handoff | 高 | 高 | 原拓扑中sync-worker只有internal `app-db`、guacd的`rdp-egress`为internal，且没有Nginx/空库执行合同；浏览器直接打开Guacamole不能证明受控Gateway路径 | D-041/P2-003F已完成单成员功能egress、同步参数透传、Nginx loopback反代、应用只读预检、server-side readiness gate及cookie-only受控验收页的本机实现与复审；仍须最终包、IT目标allowlist证据和公司真实闭环，现场证据前保持OPEN | OPEN |
 | R-034 | NLA启用的Windows测试VM没有受控最小权限认证材料，导致Guacamole闭环在网络通过后仍无法真实RDP | 高 | 高 | catalog仅含hostname/port，或使用共享广权限账号、关闭NLA、将密码暴露给API/浏览器/Git | D-042/P2-003F：公司侧只读catalog/Secret保存最小测试账号`username`/`password`/可选`domain`及`security=nla`；readiness只验证参数名和值存在且不输出值；公司IT负责账号来源、轮换、停用和清理。未取得脱敏闭环证据前保持OPEN | OPEN |
 | R-035 | Docker Hub不可达导致冻结后的P2-003业务镜像无法从正式Python基础镜像重建 | 高 | 高 | `python:3.12-slim`元数据/层获取失败，而旧业务镜像仍在本机 | D-043/ADR-0042的显式断网继承重建已完成真实实构；拒绝retag和不可追溯基线，验证当前依赖、源码覆盖、import、架构及双重provenance。默认在线路径仍保留，正式ZIP仍须按最终冻结提交重建 | MITIGATED |
-| R-036 | P2-003候选ZIP与最新项目台账提交不同SHA | 高 | 高 | 台账/知识库更新后仍传输或执行旧候选ZIP，其`SOURCE-COMMIT.txt`、镜像labels和仓库HEAD不一致 | 已按D-050以冻结提交重建镜像、Manifest、JAR和唯一ZIP；本机外层SHA、包校验和源码绑定均一致。公司接收时仍必须复核外层SHA与`SOURCE-COMMIT.txt`，不把传输前MITIGATED误写成现场验收通过 | MITIGATED |
+| R-036 | P2-003候选ZIP与最新项目台账提交不同SHA | 高 | 高 | 台账/知识库更新后仍传输或执行旧候选ZIP，其`SOURCE-COMMIT.txt`、镜像labels和仓库HEAD不一致；r7 已因 P2-003I 新提交失效 | 待 P2-003I 完成、最新提交冻结后重新构建并复核唯一 r8 的外层SHA、Manifest、`SOURCE-COMMIT.txt` 和镜像 labels；公司接收时仍必须复核绑定关系 | OPEN |
 | R-037 | P2-003旧 `.env` 的浏览器 origin 为空或三项漂移，导致 Cookie 写操作 403 或 browser handoff 被拒绝 | 高 | 高 | 旧模板允许 `APP_CORS_ORIGINS=[]`、`GATEWAY_BROWSER_ALLOWED_ORIGINS=[]` 或空 `GATEWAY_GUACAMOLE_BROWSER_ORIGIN`；应用路径虽可能拒绝请求，但启动前没有统一发现配置漂移 | D-045/ADR-0041补齐单一、无路径 HTTPS origin 契约；Compose 必填插值、preflight 和 Backend/Gateway controlled config 均 fail closed，模板只含保留占位符；本机测试 PASS，真实批准 origin、证书 SAN、Nginx 和 handoff 证据仍由 P2-003E 待验证 | OPEN |
 | R-038 | API 容器没有 Proxmox 出口网络，主机可达性不能传递到容器 | 高 | 高 | 公司脱敏证据显示主机到 Proxmox TCP 可达，但 API refresh 超时并返回 `PROXMOX_UNAVAILABLE` | P2-003F 缺陷 #4 增加仅 API 成员的独立 `proxmox-egress`，并由静态/preflight/runtime 门禁检查；公司 Ubuntu 需重新部署并取得 IT/主机防火墙 Proxmox egress 脱敏证据，证据前保持 OPEN | OPEN |
 | R-039 | 五项缺陷的本机统一集成尚未取得公司现场证据 | 高 | 中 | 独立 worktree 的静态、脚本和应用测试不能证明公司 Docker runtime、IT egress、批准 Origin、真实 Base 同步或 Guacamole 闭环 | 保留本机 PASS 与公司 PENDING 的边界；后续仅按统一集成提交后的最新 SHA 重建包，在公司 Ubuntu 重新执行 preflight/deploy/status/validate，并收集脱敏 IT、Origin、Base、浏览器和 Proxmox 证据；未取得证据前保持 PENDING | OPEN |
@@ -49,6 +49,8 @@
 | R-041 | 受控公司回传 evidence 被误判为工作树变更 | 中 | 中 | 本机保留的脱敏 `evidence/` 未跟踪材料阻断正式包生成 | 将 evidence 明确列为不进入 ZIP 的本地材料并加入打包器白名单；包内继续执行敏感扫描和文件边界校验 | MITIGATED |
 | R-042 | r6 Guacamole 自动 SSO 与运行时配置仍未形成正式闭环 | 高 | 高 | 公司报告显示 launch/redeem/handoff 通过，但 ticket cookie 过期后仍回到登录页；Guacamole 数据库 Secret、Gateway revoke reason、PVE URL 和 API 出口路由还依赖现场临时修改或未通过 | P2-003H 已完成本机回归与修复，仍须以新包重新执行 P2-003E 全量验收；公司证据取得前保持 OPEN | OPEN |
 | R-043 | 公司现场配置/镜像与源码模板版本漂移 | 中 | 高 | r6 报告认为 helper 或 Nginx location 缺失，但当前主线已包含对应文件；现场可能使用旧镜像、旧 Nginx 配置或手工修改 | 新包 preflight/validate 已增加 helper、模板和运行镜像 revision 证据；现场先核对 SHA/文件内容，再决定是否为代码缺陷；未完成核对前保持 OPEN | OPEN |
+| R-044 | r7 仍存在三项交付包运行时缺陷，导致现场依赖临时修改 | 高 | 高 | 公司 preflight 需临时兼容 `{}`/`null` 优先级，Guacamole Java 子进程缺少 `MYSQL_PASSWORD`，Gateway extension events 返回409 | P2-003I 已在个人电脑补红绿回归并保持 fail-closed；重新冻结并生成唯一r8包后，必须在公司Ubuntu不做源码外临时修改地复验三项；证据前保持OPEN | OPEN |
+| R-045 | Windows 测试 VM 自签名 RDP 证书不受 Guacamole/guacd 信任 | 中 | 高 | r7 已完成 SSO 和 guacd 连接尝试，但证书验证失败导致 RDP 结果为 PARTIAL | 公司侧安装受信任证书或按受控 catalog 完成明确证书信任配置；不默认引入 `ignore-cert=true`，不以代码放宽 TLS 关闭风险；在公司配置证据前保持OPEN | OPEN |
 
 ## 风险评审规则
 

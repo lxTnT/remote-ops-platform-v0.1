@@ -21,6 +21,14 @@ if [[ -z "$(tr -d '\r\n' < "$secret_file")" ]]; then
   exit 78
 fi
 
+# Some Guacamole 1.6.0 runtime paths consume the conventional environment
+# property even when MYSQL_PASSWORD_FILE is configured.  Read the controlled
+# Secret into an unexported shell variable; export it only immediately before
+# the in-container official entrypoint is started, never to a helper or setup
+# child process and never into a host mount, image layer, command argument, or
+# template.
+mysql_password="$(tr -d '\r\n' < "$secret_file")"
+
 runtime_dir="$(mktemp -d /tmp/remote-ops-guacamole-secrets.XXXXXXXXXX)"
 chmod 0700 "$runtime_dir"
 chown guacamole:guacamole "$runtime_dir"
@@ -62,6 +70,10 @@ forward_signal() {
 }
 trap forward_signal INT TERM
 
+# No subprocess is started after this export except runuser and the official
+# entrypoint it launches.  Keeping the value unexported during all setup work
+# prevents `tr`, `install`, and cleanup helpers from inheriting the password.
+export MYSQL_PASSWORD="$mysql_password"
 runuser --preserve-environment --user guacamole -- \
   /opt/guacamole/bin/entrypoint.sh "$@" &
 child_pid=$!

@@ -17,11 +17,14 @@
 
 ## 当前阻断
 
-P2-003F 五项公司验证缺陷已在 `2bccd6a` 基线之上完成统一本机集成；本任务仍等待按统一
-集成提交重新绑定的交付物、公司 IT/安全脱敏证据和真实 Guacamole 闭环。浏览器 origin 缺失、占位符、非 HTTPS、
-带路径或三项漂移时，P2-003F preflight/config 必须先行失败，不得以现场临时修改后继续
+P2-003F/P2-003H 的公司验证缺陷已在个人电脑完成本机修复，但 r7 公司回传又发现三项
+P2-003I 交付包缺陷：Compose 零优先级渲染解析、Guacamole 密码子进程环境以及 Gateway
+迟到/重复 extension event 处理。P2-003I 修复后的 r8 唯一交付物尚未完成公司复验；本任务仍等待按最新
+冻结提交重新绑定的交付物、公司 IT/安全脱敏证据和真实 Guacamole 闭环。浏览器 origin 缺失、占位符、非 HTTPS、
+带路径或三项漂移时，P2-003F/P2-003I preflight/config 必须先行失败，不得以现场临时修改后继续
 作为本机通过证据。公司批准 origin、证书 SAN、Nginx 访问以及真实浏览器 handoff 仍为
-`PENDING_COMPANY_REVALIDATION`，本任务不得标记通过。
+`PENDING_COMPANY_REVALIDATION`，本任务不得标记通过。r7 核心链路 PASS 只作为历史现场证据，
+不替代 r8 的完整复验；Windows VM 自签名证书另作为公司配置跟进，不得通过代码默认关闭证书校验。
 
 ## 前置门禁
 

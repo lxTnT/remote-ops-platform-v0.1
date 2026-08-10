@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from datetime import datetime, timedelta, timezone
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -12,7 +12,8 @@ from app.adapters import FakeGuacamoleAdapter
 from app.client import EventSendResult
 from app.config import Settings
 from app.schemas import AuthorizeResponse, CommitResponse, Operation
-from app.service import GatewayService
+from app.service import GatewayService, GatewayStore
+from app.sql_store import SqlAlchemyStore
 from app.store import MemoryStore
 
 # ``app.main`` exposes the production ASGI application and therefore reads its
@@ -72,9 +73,13 @@ class _Control:
         return EventSendResult(status_code=200)
 
 
-def make_extension_service() -> tuple[GatewayService, MemoryStore]:
+def make_extension_service(
+    store: GatewayStore | None = None,
+    *,
+    database_url: str = "mysql+pymysql://gateway:secret@mysql:3306/gateway",
+) -> tuple[GatewayService, GatewayStore]:
     settings = Settings(
-        database_url=SecretStr("mysql+pymysql://gateway:secret@mysql:3306/gateway"),
+        database_url=SecretStr(database_url),
         api_base_url=AnyHttpUrl("https://api.test"),
         gateway_key=SecretStr("gateway-secret-test-01"),
         control_key=SecretStr("control-secret-test-02"),
@@ -84,7 +89,7 @@ def make_extension_service() -> tuple[GatewayService, MemoryStore]:
         handoff_allowed_paths=["/guacamole/"],
         browser_cookie_secure=False,
     )
-    store = MemoryStore()
+    store = store or MemoryStore()
     return GatewayService(
         settings,
         store=store,
@@ -105,6 +110,14 @@ def _issued_service() -> tuple[GatewayService, object, object, str, str]:
         catalog_digest=CATALOG_DIGEST,
     )
     return service, store, None, str(lease_id), launch_reference
+
+
+class _RevokingStore(MemoryStore):
+    """Flip the ticket between service preflight and atomic persistence."""
+
+    def enqueue_extension_event(self, event, *, ticket_digest):  # type: ignore[no-untyped-def]
+        self.revoke_ticket(ticket_digest)
+        return super().enqueue_extension_event(event, ticket_digest=ticket_digest)
 
 
 def test_extension_redeem_returns_only_the_server_side_connection_mapping() -> None:
@@ -274,6 +287,195 @@ def test_extension_disconnect_uses_the_same_ticket_mapping_and_deduplicates() ->
     )
     assert first.event_id == replay.event_id
     assert first.predecessor_key is not None
+
+
+def test_extension_event_replay_after_release_returns_existing_event() -> None:
+    service, _store, _control, lease_id, launch_reference = _issued_service()
+    redirect = service.redeem(
+        launch_reference=launch_reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+    first = service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="connect",
+        guacamole_session_id="late-event-tunnel",
+    )
+
+    service.revoke_launch(
+        launch_reference=launch_reference,
+        lease_id=UUID(lease_id),
+        reason="LEASE_RELEASED",
+    )
+
+    replay = service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="connect",
+        guacamole_session_id="late-event-tunnel",
+    )
+    assert replay.event_id == first.event_id
+
+
+def test_revoked_ticket_cannot_create_a_new_extension_event() -> None:
+    service, _store, _control, lease_id, launch_reference = _issued_service()
+    redirect = service.redeem(
+        launch_reference=launch_reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+    service.revoke_launch(
+        launch_reference=launch_reference,
+        lease_id=UUID(lease_id),
+        reason="LEASE_RELEASED",
+    )
+
+    with pytest.raises(Exception) as caught:
+        service.extension_event(
+            raw_ticket=redirect.ticket,
+            browser_session=redirect.browser_session,
+            event_type="connect",
+            guacamole_session_id="new-after-release",
+        )
+    assert getattr(caught.value, "code", None) == "GUACAMOLE_SESSION_CONFLICT"
+
+
+def test_extension_event_rechecks_revocation_atomically_before_insert() -> None:
+    store = _RevokingStore()
+    service, _store = make_extension_service(store)
+    lease_id = uuid4()
+    launch_reference = f"remote-launch:{uuid4()}"
+    service.issue_launch(
+        connection_id="workspace-connection-race",
+        lease_id=lease_id,
+        launch_reference=launch_reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        catalog_digest=CATALOG_DIGEST,
+    )
+    redirect = service.redeem(
+        launch_reference=launch_reference, attempt_id=uuid4(), origin="https://ops.test"
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+
+    with pytest.raises(Exception) as caught:
+        service.extension_event(
+            raw_ticket=redirect.ticket,
+            browser_session=redirect.browser_session,
+            event_type="connect",
+            guacamole_session_id="race-after-release",
+        )
+    assert getattr(caught.value, "code", None) == "GUACAMOLE_SESSION_CONFLICT"
+    assert not store.events
+
+
+def test_same_guacamole_session_cannot_cross_leases() -> None:
+    service, store, _control, first_lease_text, first_reference = _issued_service()
+    second_lease = uuid4()
+    second_reference = f"remote-launch:{uuid4()}"
+    service.issue_launch(
+        connection_id="workspace-connection-02",
+        lease_id=second_lease,
+        launch_reference=second_reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        catalog_digest=CATALOG_DIGEST,
+    )
+    first_redirect = service.redeem(
+        launch_reference=first_reference, attempt_id=uuid4(), origin="https://ops.test"
+    )
+    second_redirect = service.redeem(
+        launch_reference=second_reference, attempt_id=uuid4(), origin="https://ops.test"
+    )
+    service.consume_ticket(
+        raw_ticket=first_redirect.ticket, browser_cookie=first_redirect.browser_session
+    )
+    service.consume_ticket(
+        raw_ticket=second_redirect.ticket, browser_cookie=second_redirect.browser_session
+    )
+    session_id = "tunnel-cross-lease"
+    service.extension_event(
+        raw_ticket=first_redirect.ticket,
+        browser_session=first_redirect.browser_session,
+        event_type="connect",
+        guacamole_session_id=session_id,
+    )
+    with pytest.raises(Exception) as caught:
+        service.extension_event(
+            raw_ticket=second_redirect.ticket,
+            browser_session=second_redirect.browser_session,
+            event_type="connect",
+            guacamole_session_id=session_id,
+        )
+    assert getattr(caught.value, "code", None) == "GUACAMOLE_SESSION_CONFLICT"
+    assert len(store.events) == 1
+
+
+def test_sql_store_extension_event_replay_revocation_and_cross_lease(tmp_path) -> None:
+    database_url = f"sqlite+pysqlite:///{(tmp_path / 'gateway-extension.db').as_posix()}"
+    store = SqlAlchemyStore(database_url)
+    store.initialize_schema()
+    service, _store = make_extension_service(store, database_url=database_url)
+    first_lease = uuid4()
+    first_reference = f"remote-launch:{uuid4()}"
+    second_lease = uuid4()
+    second_reference = f"remote-launch:{uuid4()}"
+    for lease_id, reference, connection_id in (
+        (first_lease, first_reference, "sql-connection-01"),
+        (second_lease, second_reference, "sql-connection-02"),
+    ):
+        service.issue_launch(
+            connection_id=connection_id,
+            lease_id=lease_id,
+            launch_reference=reference,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            catalog_digest=CATALOG_DIGEST,
+        )
+    first_redirect = service.redeem(
+        launch_reference=first_reference, attempt_id=uuid4(), origin="https://ops.test"
+    )
+    second_redirect = service.redeem(
+        launch_reference=second_reference, attempt_id=uuid4(), origin="https://ops.test"
+    )
+    service.consume_ticket(
+        raw_ticket=first_redirect.ticket, browser_cookie=first_redirect.browser_session
+    )
+    service.consume_ticket(
+        raw_ticket=second_redirect.ticket, browser_cookie=second_redirect.browser_session
+    )
+    first = service.extension_event(
+        raw_ticket=first_redirect.ticket,
+        browser_session=first_redirect.browser_session,
+        event_type="connect",
+        guacamole_session_id="sql-tunnel",
+    )
+    replay = service.extension_event(
+        raw_ticket=first_redirect.ticket,
+        browser_session=first_redirect.browser_session,
+        event_type="connect",
+        guacamole_session_id="sql-tunnel",
+    )
+    assert replay.event_id == first.event_id
+    with pytest.raises(Exception) as caught:
+        service.extension_event(
+            raw_ticket=second_redirect.ticket,
+            browser_session=second_redirect.browser_session,
+            event_type="connect",
+            guacamole_session_id="sql-tunnel",
+        )
+    assert getattr(caught.value, "code", None) == "GUACAMOLE_SESSION_CONFLICT"
+    service.revoke_launch(
+        launch_reference=first_reference, lease_id=first_lease, reason="LEASE_RELEASED"
+    )
+    late = service.extension_event(
+        raw_ticket=first_redirect.ticket,
+        browser_session=first_redirect.browser_session,
+        event_type="connect",
+        guacamole_session_id="sql-tunnel",
+    )
+    assert late.event_id == first.event_id
+    store.engine.dispose()
 
 
 def test_browser_ticket_uses_cookie_only_fixed_handoff_for_the_extension() -> None:

@@ -366,6 +366,10 @@ class MemoryStore:
             None,
         )
 
+    def find_event(self, event_key: str) -> OutboxEvent | None:
+        with self.lock:
+            return self.events.get(event_key)
+
     def find_claim(
         self, launch_reference: str, attempt_id: UUID, operation: str
     ) -> ClaimRecord | None:
@@ -411,6 +415,52 @@ class MemoryStore:
                     existing.lease_expires_at = None
                     raise GatewayError("EVENT_PAYLOAD_CONFLICT", "Event payload conflicts", 409)
                 return existing
+            self.events[event.event_key] = event
+            return event
+
+    def enqueue_extension_event(
+        self, event: OutboxEvent, *, ticket_digest: str
+    ) -> OutboxEvent:
+        """Atomically validate the extension ticket and persist its event.
+
+        The same lock covers ticket/launch revocation, cross-lease tunnel
+        detection, and the event insert.  This prevents a revoked ticket or a
+        tunnel identifier reused by another lease from slipping through the
+        service's detached pre-checks.
+        """
+
+        with self.lock:
+            ticket = self.tickets.get(ticket_digest)
+            launch = self.launches.get(event.launch_reference)
+            if (
+                ticket is None
+                or launch is None
+                or ticket.launch_reference != event.launch_reference
+                or ticket.state not in {TicketState.CONSUMED, TicketState.REVOKED}
+                or launch.lease_id != event.lease_id
+            ):
+                raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+            if any(
+                item.guacamole_session_id == event.guacamole_session_id
+                and item.lease_id != event.lease_id
+                for item in self.events.values()
+            ):
+                raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+            existing = self.events.get(event.event_key)
+            if existing is not None:
+                if existing.body_sha256 != event.body_sha256:
+                    existing.status = EventState.DEAD_LETTER
+                    existing.last_error_class = "EVENT_PAYLOAD_CONFLICT"
+                    existing.lease_owner = None
+                    existing.lease_expires_at = None
+                    raise GatewayError("EVENT_PAYLOAD_CONFLICT", "Event payload conflicts", 409)
+                return existing
+            if ticket.state == TicketState.REVOKED or launch.state == LaunchState.REVOKED:
+                raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+            if event.event_type == "connect" and (
+                launch.state != LaunchState.ISSUED or launch.expires_at <= utcnow()
+            ):
+                raise GatewayError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
             self.events[event.event_key] = event
             return event
 

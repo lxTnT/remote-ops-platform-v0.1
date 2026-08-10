@@ -93,6 +93,8 @@ class GatewayStore(Protocol):
         self, *, lease_id: UUID, guacamole_session_id: str
     ) -> str | None: ...
 
+    def find_event(self, event_key: str) -> OutboxEvent | None: ...
+
     def find_claim(
         self, launch_reference: str, attempt_id: UUID, operation: str
     ) -> ClaimRecord | None: ...
@@ -104,6 +106,10 @@ class GatewayStore(Protocol):
     def commit_claim(self, claim_id: UUID, session_digest: str) -> None: ...
 
     def enqueue_event(self, event: OutboxEvent) -> OutboxEvent: ...
+
+    def enqueue_extension_event(
+        self, event: OutboxEvent, *, ticket_digest: str
+    ) -> OutboxEvent: ...
 
     def claim_event(
         self,
@@ -606,7 +612,7 @@ class GatewayService:
         return handoff.location
 
     def _extension_context(
-        self, *, raw_ticket: str, browser_session: str
+        self, *, raw_ticket: str, browser_session: str, allow_revoked_ticket: bool = False
     ) -> tuple[BrowserTicket, BrowserSession, LaunchRecord]:
         """Resolve an already-consumed browser ticket without exposing internals.
 
@@ -625,7 +631,14 @@ class GatewayService:
             or digest(browser_session) != session.session_digest
         ):
             raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
-        if ticket.state != TicketState.CONSUMED or not ticket.handoff_location:
+        if (
+            ticket.state != TicketState.CONSUMED
+            and not (
+                allow_revoked_ticket
+                and ticket.state == TicketState.REVOKED
+                and ticket.handoff_location
+            )
+        ) or not ticket.handoff_location:
             raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
         launch = self.store.get_launch(ticket.launch_reference)
         if launch is None:
@@ -674,12 +687,14 @@ class GatewayService:
         """Resolve an extension event and enqueue it durably after validation."""
 
         _ticket, _session, launch = self._extension_context(
-            raw_ticket=raw_ticket, browser_session=browser_session
+            raw_ticket=raw_ticket,
+            browser_session=browser_session,
+            allow_revoked_ticket=True,
         )
+        if event_type not in {"connect", "disconnect"}:
+            raise GatewayError("VALIDATION_ERROR", "Request validation failed", 422)
         if event_type == "connect":
-            if launch.state != LaunchState.ISSUED or launch.expires_at <= utcnow():
-                raise GatewayError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
-            return self.receive_connect(
+            event = self._connect_event_row(
                 ConnectEvent(
                     lease_id=launch.lease_id,
                     connection_id=launch.connection_id,
@@ -687,22 +702,25 @@ class GatewayService:
                     guacamole_session_id=guacamole_session_id,
                 )
             )
-        if event_type == "disconnect":
-            return self.receive_disconnect(
+        else:
+            event = self._disconnect_event_row(
                 DisconnectEvent(
                     lease_id=launch.lease_id,
                     guacamole_session_id=guacamole_session_id,
                     disconnect_reason=disconnect_reason,
-                )
+                ),
+                launch_reference=launch.launch_reference,
             )
-        raise GatewayError("VALIDATION_ERROR", "Request validation failed", 422)
+        return self.store.enqueue_extension_event(
+            event, ticket_digest=digest(raw_ticket)
+        )
 
-    def receive_connect(self, event: ConnectEvent) -> OutboxEvent:
+    @staticmethod
+    def _connect_event_row(event: ConnectEvent) -> OutboxEvent:
         payload = event.model_dump(mode="json")
-        key = f"connect|{event.lease_id}|{event.launch_reference}|{event.guacamole_session_id}"
-        event_row = OutboxEvent(
+        return OutboxEvent(
             event_id=uuid4(),
-            event_key=key,
+            event_key=f"connect|{event.lease_id}|{event.launch_reference}|{event.guacamole_session_id}",
             event_type="connect",
             lease_id=event.lease_id,
             launch_reference=event.launch_reference,
@@ -710,9 +728,10 @@ class GatewayService:
             body=payload,
             body_sha256=_canonical_hash(payload),
         )
-        return self.store.enqueue_event(event_row)
 
-    def receive_disconnect(self, event: DisconnectEvent) -> OutboxEvent:
+    def _disconnect_event_row(
+        self, event: DisconnectEvent, *, launch_reference: str = ""
+    ) -> OutboxEvent:
         reason = (event.disconnect_reason or "unknown").strip().lower()
         if reason not in {"client", "server", "timeout", "network", "unknown"}:
             reason = "unknown"
@@ -723,18 +742,23 @@ class GatewayService:
         )
         if predecessor is None:
             predecessor = pending_connect_key(event.lease_id, event.guacamole_session_id)
-        event_row = OutboxEvent(
+        return OutboxEvent(
             event_id=uuid4(),
             event_key=key,
             event_type="disconnect",
             lease_id=event.lease_id,
-            launch_reference="",
+            launch_reference=launch_reference,
             guacamole_session_id=event.guacamole_session_id,
             body=payload,
             body_sha256=_canonical_hash(payload),
             predecessor_key=predecessor,
         )
-        return self.store.enqueue_event(event_row)
+
+    def receive_connect(self, event: ConnectEvent) -> OutboxEvent:
+        return self.store.enqueue_event(self._connect_event_row(event))
+
+    def receive_disconnect(self, event: DisconnectEvent) -> OutboxEvent:
+        return self.store.enqueue_event(self._disconnect_event_row(event))
 
 
 class EventWorker:
