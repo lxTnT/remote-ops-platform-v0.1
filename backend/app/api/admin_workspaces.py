@@ -132,9 +132,9 @@ class AdminAuditLogListResponse(BaseModel):
     total: int
 
 
-def _snapshot_state(instance: WorkspaceInstance, settings: Settings) -> Literal[
-    "FRESH", "STALE", "MISSING", "ERROR"
-]:
+def _snapshot_state(
+    instance: WorkspaceInstance, settings: Settings
+) -> Literal["FRESH", "STALE", "MISSING", "ERROR"]:
     if instance.proxmox_last_error_at is not None and (
         instance.proxmox_last_synced_at is None
         or instance.proxmox_last_error_at > instance.proxmox_last_synced_at
@@ -166,8 +166,7 @@ def _summary_counts(
     """
 
     instance_rows = session.execute(
-        select(WorkspaceInstance.id, WorkspaceInstance.status, WorkspaceLease.id)
-        .outerjoin(
+        select(WorkspaceInstance.id, WorkspaceInstance.status, WorkspaceLease.id).outerjoin(
             WorkspaceLease,
             and_(
                 WorkspaceLease.workspace_instance_id == WorkspaceInstance.id,

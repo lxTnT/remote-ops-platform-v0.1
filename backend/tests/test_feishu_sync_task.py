@@ -4,9 +4,7 @@ from app.sync.service import SyncAlreadyRunning, SyncSourceUnavailable
 from app.tasks import feishu_sync
 
 
-def test_controlled_manual_sync_reports_the_exact_persisted_run_id(
-    monkeypatch, capsys
-) -> None:
+def test_controlled_manual_sync_reports_the_exact_persisted_run_id(monkeypatch, capsys) -> None:
     run_id = "11111111-1111-1111-1111-111111111111"
     monkeypatch.setattr(feishu_sync, "run_controlled_manual_feishu_sync", lambda: run_id)
 
