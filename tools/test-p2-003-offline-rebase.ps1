@@ -26,6 +26,7 @@ Require-Text $builderText 'Restore-TargetTag' 'target tag rollback contract is m
 Require-Text $builderText '.stage-' 'transaction-exclusive output staging is missing'
 Require-Text $builderText "'offline-rebase'" 'offline build mode is not recorded'
 Require-Text $builderText "revision -notmatch '^[0-9a-fA-F]{40}$'" 'baseline revision is not fail-closed'
+Require-Text $builderText 'Normalize-ContainerScript $install' 'container rebase script is not normalized to LF before Docker execution'
 if ($builderText -match "Run\s+'docker'\s+@\('tag'") { throw 'retagging an old business image is forbidden' }
 Require-Text $verifierText 'requirement.specifier' 'pyproject specifier compatibility is not checked'
 Require-Text $verifierText 'pip", "check"' 'pip check is not enforced'

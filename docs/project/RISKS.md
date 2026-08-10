@@ -45,6 +45,7 @@
 | R-037 | P2-003旧 `.env` 的浏览器 origin 为空或三项漂移，导致 Cookie 写操作 403 或 browser handoff 被拒绝 | 高 | 高 | 旧模板允许 `APP_CORS_ORIGINS=[]`、`GATEWAY_BROWSER_ALLOWED_ORIGINS=[]` 或空 `GATEWAY_GUACAMOLE_BROWSER_ORIGIN`；应用路径虽可能拒绝请求，但启动前没有统一发现配置漂移 | D-045/ADR-0041补齐单一、无路径 HTTPS origin 契约；Compose 必填插值、preflight 和 Backend/Gateway controlled config 均 fail closed，模板只含保留占位符；本机测试 PASS，真实批准 origin、证书 SAN、Nginx 和 handoff 证据仍由 P2-003E 待验证 | OPEN |
 | R-038 | API 容器没有 Proxmox 出口网络，主机可达性不能传递到容器 | 高 | 高 | 公司脱敏证据显示主机到 Proxmox TCP 可达，但 API refresh 超时并返回 `PROXMOX_UNAVAILABLE` | P2-003F 缺陷 #4 增加仅 API 成员的独立 `proxmox-egress`，并由静态/preflight/runtime 门禁检查；公司 Ubuntu 需重新部署并取得 IT/主机防火墙 Proxmox egress 脱敏证据，证据前保持 OPEN | OPEN |
 | R-039 | 五项缺陷的本机统一集成尚未取得公司现场证据 | 高 | 中 | 独立 worktree 的静态、脚本和应用测试不能证明公司 Docker runtime、IT egress、批准 Origin、真实 Base 同步或 Guacamole 闭环 | 保留本机 PASS 与公司 PENDING 的边界；后续仅按统一集成提交后的最新 SHA 重建包，在公司 Ubuntu 重新执行 preflight/deploy/status/validate，并收集脱敏 IT、Origin、Base、浏览器和 Proxmox 证据；未取得证据前保持 PENDING | OPEN |
+| R-040 | Windows PowerShell 多行 Docker 命令的 CRLF 破坏离线镜像重建 | 中 | 高 | 个人电脑工作树中的 `.ps1` 使用 CRLF，容器脚本首行被解析为 `cd /\r`，离线重建失败 | 打包器在 Docker 执行前统一将受控容器脚本归一化为 LF，并增加回归门禁；修复后的提交必须重新冻结、重建镜像和唯一 ZIP | MITIGATED |
 
 ## 风险评审规则
 

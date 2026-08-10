@@ -47,6 +47,10 @@ function Run([string]$File, [string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "command failed: $File $($Arguments -join ' ')" }
 }
 
+function Normalize-ContainerScript([string]$Text) {
+    return $Text.Replace("`r`n", "`n").Replace("`r", "`n")
+}
+
 function Test-ImagePresent([string]$Image) {
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
@@ -275,6 +279,7 @@ python -m pip install --no-deps --no-index '$containerWheel'
 python /usr/local/lib/remote-ops/verify-offline-rebase.py --project-root '$workspace' --manifest '/usr/local/share/remote-ops/$SourceManifest' --entrypoint '$EntrypointTarget' --distribution '$Distribution'$runtimeEnvVerify
 rm -rf /tmp/remote-ops-rebase
 "@
+        $install = Normalize-ContainerScript $install
         Run 'docker' @('exec', $container, '/bin/sh', '-ceu', $install)
         Run 'docker' @(
             'commit', '--pause=true',
