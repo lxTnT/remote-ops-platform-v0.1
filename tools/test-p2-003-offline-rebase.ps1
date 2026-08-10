@@ -12,7 +12,7 @@ function Require-Text([string]$Text, [string]$Needle, [string]$Message) {
 }
 
 Require-Text $builderText '[switch]$OfflineRebase' 'explicit OfflineRebase switch is missing'
-Require-Text $builderText "Run 'git' @('-C', `$repo, 'archive'" 'offline context is not sourced from git archive'
+Require-Text $builderText 'New-P2FrozenSourceContext -Repository $repo -SourceCommit $SourceCommit' 'offline context is not sourced from the frozen git archive contract'
 Require-Text $builderText "'--network', 'none'" 'offline helper/runtime verification does not disable networking'
 Require-Text $builderText 'baseline_original_revision' 'Manifest does not record the baseline revision'
 Require-Text $builderText 'baseline_image_id' 'Manifest does not record the baseline image ID'
@@ -68,9 +68,9 @@ function Expect-Failure([string[]]$Arguments, [string]$Expected) {
     if (-not $output.Contains($Expected)) { throw "negative case did not fail for the expected reason: $Expected" }
 }
 
-Expect-Failure @('-OfflineRebase', '-NoPull') 'requires ApiBaselineImage and GatewayBaselineImage'
-Expect-Failure @('-ApiBaselineImage', 'unused') 'require the explicit OfflineRebase switch'
-Expect-Failure @('-OfflineRebase', '-ForcePull', '-ApiBaselineImage', 'a', '-GatewayBaselineImage', 'b') 'cannot be combined with ForcePull'
+Expect-Failure @('-ImageTag', 'p2-003-negative-test', '-OfflineRebase', '-NoPull') 'requires ApiBaselineImage and GatewayBaselineImage'
+Expect-Failure @('-ImageTag', 'p2-003-negative-test', '-ApiBaselineImage', 'unused') 'require the explicit OfflineRebase switch'
+Expect-Failure @('-ImageTag', 'p2-003-negative-test', '-OfflineRebase', '-ForcePull', '-ApiBaselineImage', 'a', '-GatewayBaselineImage', 'b') 'cannot be combined with ForcePull'
 
 $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('remote-ops-offline-negative-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
@@ -82,7 +82,7 @@ $oldPath = $env:PATH
 try {
     $env:PATH = "$tempRoot;$oldPath"
     Expect-Failure @(
-        '-OfflineRebase', '-NoPull',
+        '-ImageTag', 'p2-003-negative-test', '-OfflineRebase', '-NoPull',
         '-ApiBaselineImage', 'fake-api:baseline',
         '-GatewayBaselineImage', 'fake-gateway:baseline',
         '-OutputDirectory', (Join-Path $tempRoot 'output')
@@ -92,7 +92,7 @@ try {
     $fakeJson = '[{"Id":"sha256:' + $fakeId + '","Architecture":"amd64","Os":"linux","RepoDigests":["fake-api@sha256:' + $fakeId + '"],"Config":{"Labels":{"org.opencontainers.image.revision":"' + $forgedRevision + '"}}}]'
     [IO.File]::WriteAllText($fakeDocker, "@echo off`r`necho $fakeJson`r`nexit /b 0`r`n", [Text.Encoding]::ASCII)
     Expect-Failure @(
-        '-OfflineRebase', '-NoPull',
+        '-ImageTag', 'p2-003-negative-test', '-OfflineRebase', '-NoPull',
         '-ApiBaselineImage', 'fake-api:baseline',
         '-GatewayBaselineImage', 'fake-gateway:baseline',
         '-OutputDirectory', (Join-Path $tempRoot 'forged-output')

@@ -6,6 +6,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'P2ImageProvenance.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'P2PackageEnv.psm1') -Force
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $zip = (Resolve-Path -LiteralPath $ZipPath).Path
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('delivery-package-check-' + [guid]::NewGuid().ToString('N'))
@@ -56,6 +57,9 @@ try {
     $imageManifest = Get-Content -Raw -LiteralPath $manifestFiles[0].FullName | ConvertFrom-Json
     Assert-P2ImageManifest -Entries @($imageManifest) -SourceCommit $sourceCommit `
         -ArchiveRoot $manifestFiles[0].DirectoryName -GitRepository $repoRoot
+    $envFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter '.env.example')
+    if ($envFiles.Count -ne 1) { throw 'Delivery ZIP must contain exactly one .env.example' }
+    Assert-P2PackageEnvImageManifest -EnvPath $envFiles[0].FullName -Entries @($imageManifest)
 
     $jarFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter 'remote-ops-guacamole.jar')
     $jarHashFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter 'remote-ops-guacamole.jar.sha256')

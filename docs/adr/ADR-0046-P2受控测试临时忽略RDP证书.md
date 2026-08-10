@@ -1,6 +1,6 @@
 # ADR-0046：P2 受控测试临时允许忽略 RDP 证书
 
-- 状态：ACCEPTED（短期例外；实现与洁净复验待完成）
+- 状态：ACCEPTED（短期例外；本机实现完成，洁净复验待完成）
 - 日期：2026-08-10
 - 责任人：项目经理
 - 适用范围：公司内网 P2 验收、指定脱敏 Windows 测试 VM
@@ -22,6 +22,13 @@ Windows 测试 VM 当前使用自签名 RDP 证书，短期内无法完成受信
 5. catalog 任意变更后仍执行 reload → fresh precheck → fresh gate → 新 launch/ticket，
    ADR-0045 的摘要绑定门禁保持不变。
 6. 后续 Windows VM 具备受信任证书时移除该参数并重新验证；R-045 在此之前保持 OPEN。
+
+## 范围证明方式
+
+不在含认证材料的 Catalog 中复制业务分类，也不根据医院名称或 connection ID 推断。
+readiness 必须由 Fixture 的远程环境 UUID 查询平台数据库，并同时证明环境为 `TEST`、策略为
+`DEDICATED`、状态为 `ENABLED`；任一证明缺失即拒绝 `ignore-cert`。Catalog 中该键仅接受
+大小写精确的 `true`，且不能替代 `security=nla`。
 
 ## 失效条件
 

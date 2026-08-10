@@ -81,6 +81,13 @@ def main() -> int:
     domain = input("Optional domain (blank to omit): ")
     if any(character in domain for character in "\r\n\x00"):
         fail("domain contains a forbidden control character")
+    ignore_certificate = input(
+        "Ignore the RDP certificate for an approved TEST/DEDICATED VM only? [no]: "
+    ).strip().lower()
+    if not ignore_certificate:
+        ignore_certificate = "no"
+    if ignore_certificate not in {"yes", "no"}:
+        fail("RDP certificate exception choice must be yes or no")
 
     prefix = f"connection.{connection_id}."
     rows = [
@@ -94,6 +101,8 @@ def main() -> int:
     ]
     if domain:
         rows.append(f"{prefix}parameter.domain={properties_escape(domain)}")
+    if ignore_certificate == "yes":
+        rows.append(f"{prefix}parameter.ignore-cert=true")
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = output.with_name(output.name + ".tmp")
     try:

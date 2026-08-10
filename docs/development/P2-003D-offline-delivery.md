@@ -7,8 +7,8 @@
 
 ## 镜像清单
 
-- `remote-ops/api:p2-003d`（本地构建）
-- `remote-ops/gateway:p2-003d`（本地构建）
+- `remote-ops/api:<冻结ImageTag>`（本地构建）
+- `remote-ops/gateway:<同一冻结ImageTag>`（本地构建）
 - `mysql:8.4`（业务与Gateway独立数据库）
 - `mysql:8.0`（Guacamole 1.6.0兼容数据库）
 - `guacamole/guacamole:1.6.0`
@@ -16,6 +16,8 @@
 
 全部镜像必须以 `linux/amd64` 构建/拉取，记录镜像 RepoDigest、镜像 TAR SHA-256，
 并绑定同一个冻结源码提交。
+`ImageTag`是构建脚本和组包脚本的必填参数，不再使用固定`p2-003d`默认值；组包器会把同一
+标签写入包内`.env.example`，最终包验证和Ubuntu preflight均会拒绝环境引用与Manifest漂移。
 
 ## Docker Hub不可用时的显式离线重建
 

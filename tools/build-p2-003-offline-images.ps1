@@ -1,7 +1,9 @@
 [CmdletBinding()]
 param(
     [string]$OutputDirectory,
-    [string]$ImageTag = 'p2-003d',
+    [Parameter(Mandatory = $true)]
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')]
+    [string]$ImageTag,
     [string]$SourceCommit,
     [switch]$NoPull,
     [switch]$ForcePull,
@@ -14,6 +16,7 @@ $ErrorActionPreference = 'Stop'
 $scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repo = (Resolve-Path (Join-Path $scriptRoot '..')).Path
 Import-Module (Join-Path $scriptRoot 'P2OfflineImageHelpers.psm1') -Force
+Import-Module (Join-Path $scriptRoot 'P2FrozenSource.psm1') -Force
 
 if ($OfflineRebase) {
     if ($ForcePull) { throw 'OfflineRebase cannot be combined with ForcePull' }
@@ -133,13 +136,11 @@ function Write-SourceManifest([string]$ContextRoot, [string]$Component, [string]
 }
 
 function New-OfflineRebaseContext([System.Collections.IDictionary]$ApiBaseline, [System.Collections.IDictionary]$GatewayBaseline) {
-    $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("remote-ops-p2-003-rebase-" + [guid]::NewGuid().ToString('N'))
-    $contextRoot = Join-Path $tempRoot 'context'
+    $frozen = New-P2FrozenSourceContext -Repository $repo -SourceCommit $SourceCommit
+    $tempRoot = $frozen.root
+    $contextRoot = $frozen.context
     $wheelRoot = Join-Path $tempRoot 'wheels'
-    New-Item -ItemType Directory -Force -Path $contextRoot, $wheelRoot | Out-Null
-    $archive = Join-Path $tempRoot 'source.zip'
-    Run 'git' @('-C', $repo, 'archive', '--format=zip', "--output=$archive", $SourceCommit)
-    Expand-Archive -LiteralPath $archive -DestinationPath $contextRoot
+    New-Item -ItemType Directory -Force -Path $wheelRoot | Out-Null
     $generated = Join-Path $contextRoot '.offline-rebase'
     New-Item -ItemType Directory -Force -Path $generated | Out-Null
     Write-SourceManifest $contextRoot 'backend' 'deploy/p2-003/scripts/app-entrypoint.sh' (Join-Path $generated 'backend-source-manifest.json') 'deploy/p2-003/scripts/runtime-env.sh'
@@ -380,9 +381,11 @@ try {
         Assert-RebasedImage $gatewayStageTarget $gatewayBaseline '/workspace/gateway' '/usr/local/share/remote-ops/gateway-source-manifest.json' '/usr/local/bin/remote-ops-gateway-entrypoint' 'remote-ops-guacamole-gateway'
     }
     else {
-        Run 'docker' @('buildx','build','--platform','linux/amd64','--file',(Join-Path $repo 'deploy/p2-003/Dockerfile.app'),'--build-arg',"SOURCE_COMMIT=$SourceCommit",'--tag',$apiStageTarget,'--load',$repo)
+        $temporary = New-P2FrozenSourceContext -Repository $repo -SourceCommit $SourceCommit
+        $contextRoot = $temporary.context
+        Run 'docker' @('buildx','build','--platform','linux/amd64','--file',(Join-Path $contextRoot 'deploy/p2-003/Dockerfile.app'),'--build-arg',"SOURCE_COMMIT=$SourceCommit",'--tag',$apiStageTarget,'--load',$contextRoot)
         Invoke-TestFailure 'before-gateway-build'
-        Run 'docker' @('buildx','build','--platform','linux/amd64','--file',(Join-Path $repo 'deploy/p2-003/Dockerfile.gateway'),'--build-arg',"SOURCE_COMMIT=$SourceCommit",'--tag',$gatewayStageTarget,'--load',$repo)
+        Run 'docker' @('buildx','build','--platform','linux/amd64','--file',(Join-Path $contextRoot 'deploy/p2-003/Dockerfile.gateway'),'--build-arg',"SOURCE_COMMIT=$SourceCommit",'--tag',$gatewayStageTarget,'--load',$contextRoot)
         Invoke-TestFailure 'during-validation'
     }
 

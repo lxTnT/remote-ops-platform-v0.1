@@ -7,6 +7,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$repoRoot = (Resolve-Path (Join-Path $scriptRoot '..')).Path
 if ([string]::IsNullOrWhiteSpace($ComposeFile)) { $ComposeFile = Join-Path $scriptRoot '..\\deploy\\p2-003\\docker-compose.yml' }
 if ([string]::IsNullOrWhiteSpace($EnvFile)) { $EnvFile = Join-Path $scriptRoot '..\\deploy\\p2-003\\.env.example' }
 $compose = (Resolve-Path $ComposeFile).Path
@@ -110,6 +111,10 @@ if (-not (Test-Path -LiteralPath $catalogBindingVerifier)) { Fail 'running Guaca
 $catalogBindingVerifierText = Get-Content -Raw -LiteralPath $catalogBindingVerifier
 foreach ($catalogBindingContract in @('REMOTE_OPS_CONNECTION_CATALOG_FILE', 'sha256sum', 'Guacamole must be running', 'reload-guacamole-catalog', 'guacamole-running-catalog-matches-host')) {
     if ($catalogBindingVerifierText -notmatch [regex]::Escape($catalogBindingContract)) { Fail "running Guacamole catalog binding contract is missing: $catalogBindingContract" }
+}
+$ubuntuPreflightText = Get-Content -Raw -LiteralPath $ubuntuPreflightScript
+foreach ($imageReferenceContract in @('API_IMAGE', 'GATEWAY_IMAGE', 'runtime-image-references-match-manifest', 'must match the frozen offline image Manifest')) {
+    if ($ubuntuPreflightText -notmatch [regex]::Escape($imageReferenceContract)) { Fail "Ubuntu preflight image reference contract is missing: $imageReferenceContract" }
 }
 foreach ($readinessText in @($fixturePrecheckText, $acceptanceGateText)) {
     if ($readinessText -notmatch 'verify-guacamole-catalog-binding\.sh') { Fail 'P2-003E readiness entrypoints must reject a stale running Guacamole catalog' }
@@ -272,9 +277,17 @@ $catalogGeneratorText = Get-Content -Raw -LiteralPath $catalogGenerator
 foreach ($catalogContract in @('getpass.getpass', 'encoding="iso-8859-1"', 'os.chmod(temporary, 0o600)', 'properties_escape')) {
     if ($catalogGeneratorText -notmatch [regex]::Escape($catalogContract)) { Fail "catalog generator contract is missing: $catalogContract" }
 }
+foreach ($certificateExceptionContract in @('parameter.ignore-cert=true', 'choice must be yes or no', 'TEST/DEDICATED')) {
+    if ($catalogGeneratorText -notmatch [regex]::Escape($certificateExceptionContract)) { Fail "controlled RDP certificate exception generator contract is missing: $certificateExceptionContract" }
+}
 if ($catalogGeneratorText -match 'argparse|--password|--username|--hostname') { Fail 'catalog generator must not accept target or credential command-line arguments' }
 if ($catalogGeneratorText -notmatch [regex]::Escape('^[A-Za-z0-9._-]{1,255}$')) { Fail 'catalog connection ID alphabet must be Java Properties key-safe' }
 if ($catalogGeneratorText -match [regex]::Escape('^[A-Za-z0-9._:-]{1,255}$')) { Fail 'catalog connection ID must not allow the Java Properties colon delimiter' }
+$readinessModule = Join-Path $repoRoot 'backend\app\p2_003e_readiness.py'
+$readinessModuleText = Get-Content -Raw -LiteralPath $readinessModule
+foreach ($certificateExceptionContract in @('parameter.ignore-cert', 'CATALOG_IGNORE_CERT_VALUE_INVALID', 'CATALOG_IGNORE_CERT_SCOPE_INVALID', 'EnvironmentType.TEST', 'WorkspacePolicy.DEDICATED', 'RemoteEnvironmentStatus.ENABLED')) {
+    if ($readinessModuleText -notmatch [regex]::Escape($certificateExceptionContract)) { Fail "controlled RDP certificate exception readiness contract is missing: $certificateExceptionContract" }
+}
 $guacamoleBlock = [regex]::Match($composeText, '(?ms)^  guacamole:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
 if ([string]::IsNullOrWhiteSpace($guacamoleBlock)) { Fail 'guacamole service block is missing' }
 if ($guacamoleBlock -notmatch 'networks:\s*\[guac-backend, operator-ingress, guac-extension-control\]') { Fail 'guacamole network set is not exact' }
@@ -481,9 +494,33 @@ $companyRunbookName = 'P2-003F-' + [char]0x516C + [char]0x53F8 + 'Ubuntu' + [cha
 $companyRunbook = Join-Path (Join-Path $scriptRoot '..\docs\development') $companyRunbookName
 if (-not (Test-Path -LiteralPath $companyRunbook)) { Fail 'P2-003F company runbook is missing' }
 $packageBuilder = Join-Path $scriptRoot 'build-p2-003-package.ps1'
+$packageBuilderText = Get-Content -Raw -LiteralPath $packageBuilder
+foreach ($imageTagContract in @('Set-P2PackageImageTag', 'Assert-P2PackageEnvImageManifest', '[Parameter(Mandatory = $true)]')) {
+    if ($packageBuilderText -notmatch [regex]::Escape($imageTagContract)) { Fail "frozen package ImageTag contract is missing: $imageTagContract" }
+}
+if ($packageBuilderText -match 'Get-Command pwsh' -or $packageBuilderText -notmatch 'Publish-P2ValidatedPackage') {
+    Fail 'P2-003 package builder must use the validated publish transaction'
+}
+$packagePublishModule = Join-Path $scriptRoot 'P2PackagePublish.psm1'
+if (-not (Test-Path -LiteralPath $packagePublishModule -PathType Leaf)) { Fail 'validated package publish module is missing' }
+$packagePublishText = Get-Content -Raw -LiteralPath $packagePublishModule
+foreach ($publishContract in @('& $validator -ZipPath $candidateZip', '[IO.FileMode]::CreateNew', 'final package already exists', 'Move-Item -LiteralPath $candidateZip -Destination $finalZip')) {
+    if ($packagePublishText -notmatch [regex]::Escape($publishContract)) { Fail "validated package publish contract is missing: $publishContract" }
+}
+$imageBuilderText = Get-Content -Raw -LiteralPath (Join-Path $scriptRoot 'build-p2-003-offline-images.ps1')
+foreach ($frozenSourceContract in @('New-P2FrozenSourceContext', '-Repository $repo -SourceCommit $SourceCommit')) {
+    if ($imageBuilderText -notmatch [regex]::Escape($frozenSourceContract)) { Fail "frozen image source contract is missing: $frozenSourceContract" }
+}
 if (-not (Test-Path -LiteralPath $packageBuilder)) { Fail 'P2-003 package builder is missing' }
 $packageBuilderText = Get-Content -Raw -LiteralPath $packageBuilder
-if ($packageBuilderText -notmatch [regex]::Escape("Copy-DocsByPattern 'docs/adr' 'ADR-0043-*.md'")) { Fail 'P2-003 package builder does not include ADR-0043' }
+foreach ($packageDocument in @(
+    "Copy-DocsByPattern 'docs/adr' 'ADR-0043-*.md'",
+    "Copy-DocsByPattern 'docs/adr' 'ADR-0045-*.md'",
+    "Copy-DocsByPattern 'docs/adr' 'ADR-0046-*.md'",
+    "Copy-DocsByPattern 'docs/tasks' 'P2-003K-*.md'"
+)) {
+    if ($packageBuilderText -notmatch [regex]::Escape($packageDocument)) { Fail "P2-003 package builder is missing controlled release document: $packageDocument" }
+}
 $companyRunbookText = Get-Content -Raw -LiteralPath $companyRunbook
 $catalogSequence = '(?s)p2-003e-generate-catalog\.py.*?ubuntu-deploy\.sh reload-guacamole-catalog.*?ubuntu-deploy\.sh p2-003e-precheck.*?ubuntu-deploy\.sh p2-003e-record-readiness'
 if ($companyRunbookText -notmatch $catalogSequence) { Fail 'company runbook must reload Guacamole after catalog generation and before readiness recording' }

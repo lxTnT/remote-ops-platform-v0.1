@@ -159,6 +159,25 @@ mapfile -t actual_archives < <(find "$image_dir" -maxdepth 1 -type f -name '*.ta
   || fail "offline image archives do not match Manifest"
 bash "$ROOT_DIR/scripts/validate-image-provenance.sh" manifest "$manifest" "$source_commit" \
   || fail "offline image provenance contract was rejected"
+if ! python3 - "$manifest" "$(env_value API_IMAGE)" "$(env_value GATEWAY_IMAGE)" <<'PY'
+import json
+import re
+import sys
+
+manifest_path, api_image, gateway_image = sys.argv[1:]
+api_match = re.fullmatch(r"remote-ops/api:([A-Za-z0-9][A-Za-z0-9._-]{0,127})", api_image)
+if api_match is None or gateway_image != f"remote-ops/gateway:{api_match.group(1)}":
+    raise SystemExit(1)
+with open(manifest_path, encoding="utf-8") as handle:
+    entries = json.load(handle)
+images = [entry.get("image") for entry in entries]
+if images.count(api_image) != 1 or images.count(gateway_image) != 1:
+    raise SystemExit(1)
+PY
+then
+  fail "API_IMAGE and GATEWAY_IMAGE must match the frozen offline image Manifest"
+fi
+echo "CHECK: runtime-image-references-match-manifest"
 
 # Fail closed on accidental secret injection and public control-plane exposure.
 if grep -nE '^[[:space:]]+env_file:' docker-compose.yml >/dev/null; then

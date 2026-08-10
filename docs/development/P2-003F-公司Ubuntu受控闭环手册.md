@@ -500,6 +500,7 @@ connection.<opaque-id>.parameter.username=<company-only-minimum-test-account>
 connection.<opaque-id>.parameter.password=<company-only-secret>
 connection.<opaque-id>.parameter.security=nla
 # 可选：connection.<opaque-id>.parameter.domain=<company-only-domain>
+# 仅D-054批准的TEST/DEDICATED测试VM可选：connection.<opaque-id>.parameter.ignore-cert=true
 ```
 
 opaque connection ID 只允许 `A-Z`、`a-z`、`0-9`、`.`、`_`、`-`；禁止冒号、等号、空格和路径字符，否则会破坏 Java Properties key 边界。
@@ -532,6 +533,11 @@ record-readiness，并从验收页创建全新 launch。若扩展 redeem 返回 
 写入catalog，然后严格执行reload → precheck → record-readiness → 新launch。不得在gate或
 launch之后追加参数，也不得把r9现场补丁当作r10洁净证据。受信任证书部署后应删除该参数并
 按同一顺序重新验证。
+
+生成器会明确询问是否启用该例外；只有已确认数据库中的目标环境为`TEST`、
+`DEDICATED`、`ENABLED`时才回答`yes`，其他情况回答`no`。最终是否允许不依赖操作员回答，
+readiness仍会根据Fixture绑定的环境UUID从数据库独立验证，不能用医院名称、Catalog文件名或
+connection ID代替该证明。
 
 创建只读 Fixture 描述文件，所有值都是已存在对象 UUID 或 technical identifier，不能
 填写医院名称、地址、密码、Token、证书或连接参数：

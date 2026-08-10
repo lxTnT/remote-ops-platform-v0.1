@@ -48,6 +48,9 @@ the runtime reference included in that package.
 ## Controlled inputs
 
 1. Copy `.env.example` to `.env` on the execution host.
+   `API_IMAGE` and `GATEWAY_IMAGE` are already bound by the package builder to
+   the same frozen ImageTag recorded in the offline Manifest. Do not edit these
+   values and do not create manual Docker tags.
 2. Create the secret and certificate files named by `.env`; never put their
    contents in Git or send them back to the development workstation.
 3. Place the approved, version-bound Guacamole extension JAR at the controlled
@@ -102,6 +105,14 @@ This action recreates only `guacamole` with `--pull never --no-build --no-deps`,
 waits for the loopback Guacamole endpoint, and never prints catalog values.
 Run it before `p2-003e-precheck` and `p2-003e-record-readiness`.
 
+For the temporary ADR-0046 certificate exception, the catalog generator may
+write `parameter.ignore-cert=true`. Readiness accepts that exact value only
+when the Fixture-bound database environment is `TEST`, `DEDICATED`, and
+`ENABLED`, and only while `parameter.security=nla` remains present. Missing
+classification, any other value, non-test/pool environments, or unknown keys
+fail closed without printing catalog values. Any catalog change still requires
+reload, fresh precheck, fresh readiness gate, and a new launch.
+
 ## P2-003E controlled test fixture
 
 `validate` verifies the runtime boundary; it does not populate this Compose
@@ -141,8 +152,8 @@ Compose data volume for that sequence.
 ## Current limitation
 
 The production extension source and Gateway extension endpoints require
-P2-003F's executable company controls before a package may be frozen. The JAR
+P2-003F's executable company controls before a package may be accepted. The JAR
 is checksum-bound; real company CA/catalog and browser closure evidence remain
-controlled inputs. Local tests prove only the contract/build. P2-003E is
-`BLOCKED` (reason: `BLOCKED_BY_P2_003F`), and P2-003 remains `IN_PROGRESS` until it produces
-脱敏的公司 Ubuntu/Guacamole evidence.
+controlled inputs. Local tests prove only the contract/build. P2-003E remains
+`IN_PROGRESS / PENDING_COMPANY_REVALIDATION` until the single r10 package is
+validated without package edits, patched mounts, or manual image tags.

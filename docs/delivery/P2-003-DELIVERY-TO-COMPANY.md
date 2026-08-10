@@ -40,6 +40,10 @@ cd /opt/remote-ops-platform/p2-003-v<版本>
 复制 `.env.example` 为 `.env`，然后只在公司主机填写路径和非敏感标识。按照包内
 `deploy/p2-003/README.md` 创建下列文件：
 
+包内`API_IMAGE`和`GATEWAY_IMAGE`已经由组包器绑定本次冻结ImageTag并与Manifest校验；
+公司侧不得修改这两个值，也不得执行手工`docker tag`。`preflight`会在加载镜像前再次核对
+这两个引用与Manifest，不一致时立即停止。
+
 - API/Gateway/数据库方向 Secret；
 - Gateway 扩展专用 Secret（`GATEWAY_EXTENSION_KEY_FILE`）；
 - API/Gateway TLS 证书和 CA；

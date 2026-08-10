@@ -33,6 +33,7 @@ def test_generator_escapes_company_values_without_printing_them(
             "",
             " leading=user:ops\\name",
             "domain=controlled:unit",
+            "no",
         ]
     )
     password = "S3cret:=\\value!"
@@ -51,6 +52,21 @@ def test_generator_escapes_company_values_without_printing_them(
     assert "parameter.password=S3cret\\:\\=\\\\value!" in rendered
     assert "parameter.domain=domain\\=controlled\\:unit" in rendered
     assert "parameter.security=nla" in rendered
+    assert "parameter.ignore-cert" not in rendered
+
+
+def test_generator_can_add_the_controlled_test_certificate_exception(monkeypatch, tmp_path) -> None:
+    generator = _load_generator()
+    output = tmp_path / "catalog.properties"
+    answers = iter(["conn-test-01", "rdp-target", "3389", "operator", "", "yes"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+    monkeypatch.setattr(generator.getpass, "getpass", lambda _prompt="": "SafeSecret1!")
+    monkeypatch.setattr(generator.sys, "argv", ["generator", str(output)])
+
+    assert generator.main() == 0
+    rendered = output.read_text(encoding="iso-8859-1")
+    assert "parameter.security=nla\n" in rendered
+    assert "parameter.ignore-cert=true\n" in rendered
 
 
 @pytest.mark.parametrize("connection_id", ["conn:unsafe", "conn unsafe", "conn=unsafe"])
@@ -75,7 +91,7 @@ def test_generator_rejects_connection_id_that_is_not_properties_key_safe(
 def test_generator_accepts_full_opaque_identifier_alphabet(monkeypatch, tmp_path) -> None:
     generator = _load_generator()
     output = tmp_path / "catalog.properties"
-    answers = iter(["AZaz09._-", "rdp-target", "3389", "operator", ""])
+    answers = iter(["AZaz09._-", "rdp-target", "3389", "operator", "", "no"])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
     monkeypatch.setattr(generator.getpass, "getpass", lambda _prompt="": "SafeSecret1!")
     monkeypatch.setattr(generator.sys, "argv", ["generator", str(output)])
@@ -83,3 +99,21 @@ def test_generator_accepts_full_opaque_identifier_alphabet(monkeypatch, tmp_path
     assert generator.main() == 0
     rendered = output.read_text(encoding="iso-8859-1")
     assert "connection.AZaz09._-.protocol=rdp" in rendered
+
+
+def test_generator_rejects_ambiguous_certificate_exception_choice(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    generator = _load_generator()
+    output = tmp_path / "catalog.properties"
+    answers = iter(["conn-test-01", "rdp-target", "3389", "operator", "", "true"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+    monkeypatch.setattr(generator.getpass, "getpass", lambda _prompt="": "SafeSecret1!")
+    monkeypatch.setattr(generator.sys, "argv", ["generator", str(output)])
+
+    with pytest.raises(SystemExit) as raised:
+        generator.main()
+
+    assert raised.value.code == 1
+    assert not output.exists()
+    assert "choice must be yes or no" in capsys.readouterr().out

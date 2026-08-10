@@ -42,7 +42,8 @@ public class ConnectionCatalogTest {
                 + "connection.conn-01.parameter.port=3389\n"
                 + "connection.conn-01.parameter.username=\\ leading\\=user\\:ops\\\\name\n"
                 + "connection.conn-01.parameter.password=S3cret\\:\\=\\\\value!\n"
-                + "connection.conn-01.parameter.security=nla\n")
+                + "connection.conn-01.parameter.security=nla\n"
+                + "connection.conn-01.parameter.ignore-cert=true\n")
                 .getBytes(StandardCharsets.ISO_8859_1);
         ConnectionCatalog catalog = ConnectionCatalog.from(new ByteArrayInputStream(bytes));
         GuacamoleConfiguration configuration = catalog.configurationFor("conn-01");
@@ -50,6 +51,8 @@ public class ConnectionCatalogTest {
         Assert.assertEquals("host=name:rdp\\target", configuration.getParameter("hostname"));
         Assert.assertEquals(" leading=user:ops\\name", configuration.getParameter("username"));
         Assert.assertEquals("S3cret:=\\value!", configuration.getParameter("password"));
+        Assert.assertEquals("nla", configuration.getParameter("security"));
+        Assert.assertEquals("true", configuration.getParameter("ignore-cert"));
         Assert.assertEquals(hex(MessageDigest.getInstance("SHA-256").digest(bytes)),
                 catalog.getDigest());
     }

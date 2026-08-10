@@ -229,7 +229,8 @@ def test_catalog_rejects_duplicate_key_and_missing_required_rdp_parameter(tmp_pa
         raise AssertionError("duplicate catalog key must be rejected")
 
 
-def test_catalog_requires_nla_username_and_password_without_exposing_values(tmp_path) -> None:
+@pytest.mark.parametrize("security", ["any", "NLA", "tls"])
+def test_catalog_requires_exact_nla_without_exposing_values(tmp_path, security) -> None:
     catalog = tmp_path / "catalog.properties"
     catalog.write_text(
         "connection.conn.protocol=rdp\n"
@@ -237,7 +238,7 @@ def test_catalog_requires_nla_username_and_password_without_exposing_values(tmp_
         "connection.conn.parameter.port=3389\n"
         "connection.conn.parameter.username=controlled-operator\n"
         "connection.conn.parameter.password=not-a-real-secret\n"
-        "connection.conn.parameter.security=any\n",
+        f"connection.conn.parameter.security={security}\n",
         encoding="utf-8",
     )
     try:
@@ -304,6 +305,152 @@ def test_catalog_allows_only_optional_domain_beyond_required_mapping(tmp_path) -
     )
     with pytest.raises(ValueError, match="CATALOG_RDP_PARAMETER_MISSING"):
         validate_catalog(catalog, connection_id="conn")
+
+
+def test_catalog_allows_ignore_cert_only_for_explicit_test_dedicated_scope(tmp_path) -> None:
+    catalog = tmp_path / "catalog.properties"
+    catalog.write_text(
+        "connection.conn.protocol=rdp\n"
+        "connection.conn.parameter.hostname=redacted\n"
+        "connection.conn.parameter.port=3389\n"
+        "connection.conn.parameter.username=controlled-operator\n"
+        "connection.conn.parameter.password=not-a-real-secret\n"
+        "connection.conn.parameter.security=nla\n"
+        "connection.conn.parameter.ignore-cert=true\n",
+        encoding="utf-8",
+    )
+
+    validate_catalog(
+        catalog,
+        connection_id="conn",
+        environment_type=EnvironmentType.TEST,
+        workspace_policy=WorkspacePolicy.DEDICATED,
+        environment_status=RemoteEnvironmentStatus.ENABLED,
+    )
+
+
+@pytest.mark.parametrize(
+    ("environment_type", "workspace_policy", "environment_status"),
+    [
+        (None, None, None),
+        (
+            EnvironmentType.PRODUCTION,
+            WorkspacePolicy.DEDICATED,
+            RemoteEnvironmentStatus.ENABLED,
+        ),
+        (EnvironmentType.TEST, WorkspacePolicy.POOL, RemoteEnvironmentStatus.ENABLED),
+        (EnvironmentType.TEST, WorkspacePolicy.DEDICATED, RemoteEnvironmentStatus.DISABLED),
+    ],
+)
+def test_catalog_rejects_ignore_cert_outside_test_dedicated_scope(
+    tmp_path, environment_type, workspace_policy, environment_status
+) -> None:
+    secret_marker = "do-not-expose-secret"
+    catalog = tmp_path / "catalog.properties"
+    catalog.write_text(
+        "connection.conn.protocol=rdp\n"
+        "connection.conn.parameter.hostname=redacted\n"
+        "connection.conn.parameter.port=3389\n"
+        "connection.conn.parameter.username=controlled-operator\n"
+        f"connection.conn.parameter.password={secret_marker}\n"
+        "connection.conn.parameter.security=nla\n"
+        "connection.conn.parameter.ignore-cert=true\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError) as exc_info:
+        validate_catalog(
+            catalog,
+            connection_id="conn",
+            environment_type=environment_type,
+            workspace_policy=workspace_policy,
+            environment_status=environment_status,
+        )
+    assert str(exc_info.value) == "CATALOG_IGNORE_CERT_SCOPE_INVALID"
+    assert secret_marker not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("ignore_cert", ["false", "TRUE", "1", "yes", ""])
+def test_catalog_rejects_non_exact_ignore_cert_value_even_in_test_scope(
+    tmp_path, ignore_cert
+) -> None:
+    catalog = tmp_path / "catalog.properties"
+    catalog.write_text(
+        "connection.conn.protocol=rdp\n"
+        "connection.conn.parameter.hostname=redacted\n"
+        "connection.conn.parameter.port=3389\n"
+        "connection.conn.parameter.username=controlled-operator\n"
+        "connection.conn.parameter.password=not-a-real-secret\n"
+        "connection.conn.parameter.security=nla\n"
+        f"connection.conn.parameter.ignore-cert={ignore_cert}\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="^CATALOG_IGNORE_CERT_VALUE_INVALID$"):
+        validate_catalog(
+            catalog,
+            connection_id="conn",
+            environment_type=EnvironmentType.TEST,
+            workspace_policy=WorkspacePolicy.DEDICATED,
+            environment_status=RemoteEnvironmentStatus.ENABLED,
+        )
+
+
+def test_catalog_ignore_cert_does_not_relax_nla_requirement(tmp_path) -> None:
+    catalog = tmp_path / "catalog.properties"
+    catalog.write_text(
+        "connection.conn.protocol=rdp\n"
+        "connection.conn.parameter.hostname=redacted\n"
+        "connection.conn.parameter.port=3389\n"
+        "connection.conn.parameter.username=controlled-operator\n"
+        "connection.conn.parameter.password=not-a-real-secret\n"
+        "connection.conn.parameter.ignore-cert=true\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="^CATALOG_RDP_PARAMETER_MISSING$"):
+        validate_catalog(
+            catalog,
+            connection_id="conn",
+            environment_type=EnvironmentType.TEST,
+            workspace_policy=WorkspacePolicy.DEDICATED,
+            environment_status=RemoteEnvironmentStatus.ENABLED,
+        )
+
+
+def test_readiness_derives_ignore_cert_scope_from_bound_environment(
+    local_context, tmp_path
+) -> None:
+    _client, session, _admin = local_context
+    hospital, environment, instance = _ready_graph(session)
+    fixture, catalog = _write_fixture(
+        tmp_path, hospital=hospital, environment=environment, instance=instance
+    )
+    catalog.write_text(
+        catalog.read_text(encoding="utf-8")
+        + "connection.conn-test-01.parameter.ignore-cert=true\n",
+        encoding="utf-8",
+    )
+
+    checks = {
+        item.name: item
+        for item in evaluate_readiness(
+            session, settings=_settings(), fixture_path=fixture, catalog_path=catalog
+        )
+    }
+    assert checks["FIXTURE_CATALOG"].passed is True
+
+    environment.environment_type = EnvironmentType.PRODUCTION
+    session.commit()
+    checks = {
+        item.name: item
+        for item in evaluate_readiness(
+            session, settings=_settings(), fixture_path=fixture, catalog_path=catalog
+        )
+    }
+    assert checks["FIXTURE_CATALOG"].passed is False
+    assert checks["FIXTURE_CATALOG"].reason == "CATALOG_IGNORE_CERT_SCOPE_INVALID"
+    assert checks["FIXTURE_ENVIRONMENT_ENABLED"].passed is False
 
 
 def test_recorded_gate_binds_exact_operator_and_is_invalidated_by_failed_recheck(

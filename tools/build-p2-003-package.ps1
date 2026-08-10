@@ -6,7 +6,9 @@ param(
     [string]$ImageDirectory,
     [Parameter(Mandatory = $true)]
     [string]$ExtensionJar,
-    [string]$ImageTag = 'p2-003d',
+    [Parameter(Mandatory = $true)]
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')]
+    [string]$ImageTag,
     [string]$OutputDirectory = '.\artifacts'
 )
 
@@ -19,6 +21,8 @@ $stageRoot = Join-Path ([IO.Path]::GetTempPath()) ('p2-003-package-' + [guid]::N
 $manifestPath = Join-Path $stageRoot 'MANIFEST-SHA256.txt'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 Import-Module (Join-Path $PSScriptRoot 'P2ImageProvenance.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'P2PackageEnv.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'P2PackagePublish.psm1') -Force
 
 function Copy-TrackedTree {
     param([string]$RelativeRoot)
@@ -108,6 +112,9 @@ try {
     Copy-TrackedTree 'backend'
     Copy-TrackedTree 'gateway'
     Copy-TrackedTree 'deploy/p2-003'
+    Set-P2PackageImageTag -EnvPath (Join-Path $stageRoot 'deploy/p2-003/.env.example') -ImageTag $ImageTag
+    Assert-P2PackageEnvImageManifest `
+        -EnvPath (Join-Path $stageRoot 'deploy/p2-003/.env.example') -Entries @($imageManifest)
     Copy-DocsByPattern 'docs/adr' 'ADR-0034-*.md'
     Copy-DocsByPattern 'docs/adr' 'ADR-0035-*.md'
     Copy-DocsByPattern 'docs/adr' 'ADR-0036-*.md'
@@ -115,6 +122,8 @@ try {
     Copy-DocsByPattern 'docs/adr' 'ADR-0041-*.md'
     Copy-DocsByPattern 'docs/adr' 'ADR-0042-*.md'
     Copy-DocsByPattern 'docs/adr' 'ADR-0043-*.md'
+    Copy-DocsByPattern 'docs/adr' 'ADR-0045-*.md'
+    Copy-DocsByPattern 'docs/adr' 'ADR-0046-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003A-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003B-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003C-*.md'
@@ -122,6 +131,10 @@ try {
     Copy-DocsByPattern 'docs/tasks' 'P2-003E-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003F-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003G-*.md'
+    Copy-DocsByPattern 'docs/tasks' 'P2-003H-*.md'
+    Copy-DocsByPattern 'docs/tasks' 'P2-003I-*.md'
+    Copy-DocsByPattern 'docs/tasks' 'P2-003J-*.md'
+    Copy-DocsByPattern 'docs/tasks' 'P2-003K-*.md'
     Copy-TrackedFile 'docs/delivery/P2-003-DELIVERY-TO-COMPANY.md'
     # Keep source text ASCII-only here: Windows PowerShell 5.1 can decode a
     # UTF-8 script's non-ASCII path literal using the active legacy code page.
@@ -166,16 +179,14 @@ try {
     [IO.File]::WriteAllLines($manifestPath, $manifestRows, $utf8NoBom)
 
     $bundleName = "P2-003-remote-ops-v$Version.zip"
-    $bundlePath = Join-Path $outputRoot $bundleName
-    Compress-Archive -Path (Join-Path $stageRoot '*') -DestinationPath $bundlePath -CompressionLevel Optimal -Force
-    $bundleSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $bundlePath).Hash.ToLowerInvariant()
-    [IO.File]::WriteAllText("$bundlePath.sha256", "$bundleSha  $bundleName`n", $utf8NoBom)
-
     $validator = Join-Path $repoRoot 'tools/validate-delivery-package.ps1'
-    if (Get-Command pwsh -ErrorAction SilentlyContinue) {
-        & pwsh -NoProfile -File $validator -ZipPath $bundlePath
-        if ($LASTEXITCODE -ne 0) { throw "Delivery package validation failed with exit code $LASTEXITCODE" }
+    if (-not (Test-Path -LiteralPath $validator -PathType Leaf)) {
+        throw 'Delivery package validator is unavailable'
     }
+    $published = Publish-P2ValidatedPackage -ContentRoot $stageRoot -OutputRoot $outputRoot `
+        -BundleName $bundleName -ValidatorPath $validator
+    $bundlePath = $published.BundlePath
+    $bundleSha = $published.BundleSha
     Write-Output "RESULT: PASS"
     Write-Output "BUNDLE=$bundlePath"
     Write-Output "SHA256=$bundleSha"

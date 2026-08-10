@@ -133,8 +133,21 @@ def load_fixture(path: Path) -> Fixture:
     )
 
 
-def validate_catalog(path: Path, *, connection_id: str) -> None:
-    """Require one exact RDP mapping without ever returning property values."""
+def validate_catalog(
+    path: Path,
+    *,
+    connection_id: str,
+    environment_type: EnvironmentType | None = None,
+    workspace_policy: WorkspacePolicy | None = None,
+    environment_status: RemoteEnvironmentStatus | None = None,
+) -> None:
+    """Require one exact RDP mapping without ever returning property values.
+
+    The temporary RDP certificate exception is not a caller-controlled Boolean.
+    It is accepted only when the exact environment classification already held
+    by the business database proves TEST and DEDICATED.  Missing classification
+    therefore fails closed.
+    """
 
     entries: dict[str, str] = {}
     for raw_line in path.read_text(encoding="utf-8").splitlines():
@@ -155,6 +168,7 @@ def validate_catalog(path: Path, *, connection_id: str) -> None:
     username_key = f"{prefix}parameter.username"
     password_key = f"{prefix}parameter.password"
     security_key = f"{prefix}parameter.security"
+    ignore_cert_key = f"{prefix}parameter.ignore-cert"
     required_keys = {
         protocol_key,
         hostname_key,
@@ -164,7 +178,7 @@ def validate_catalog(path: Path, *, connection_id: str) -> None:
         security_key,
     }
     domain_key = f"{prefix}parameter.domain"
-    allowed_keys = {*required_keys, domain_key}
+    allowed_keys = {*required_keys, domain_key, ignore_cert_key}
     if not entries:
         raise CatalogError("CATALOG_MAPPING_MISSING")
     if not set(entries).issubset(allowed_keys):
@@ -180,8 +194,17 @@ def validate_catalog(path: Path, *, connection_id: str) -> None:
         raise CatalogError("CATALOG_RDP_PARAMETER_MISSING")
     if domain_key in entries and not entries[domain_key]:
         raise CatalogError("CATALOG_RDP_PARAMETER_MISSING")
-    if entries[security_key].lower() != "nla":
+    if entries[security_key] != "nla":
         raise CatalogError("CATALOG_RDP_NLA_REQUIRED")
+    if ignore_cert_key in entries:
+        if entries[ignore_cert_key] != "true":
+            raise CatalogError("CATALOG_IGNORE_CERT_VALUE_INVALID")
+        if not (
+            environment_type == EnvironmentType.TEST
+            and workspace_policy == WorkspacePolicy.DEDICATED
+            and environment_status == RemoteEnvironmentStatus.ENABLED
+        ):
+            raise CatalogError("CATALOG_IGNORE_CERT_SCOPE_INVALID")
     try:
         port = int(entries[port_key])
     except ValueError as exc:
@@ -218,8 +241,15 @@ def evaluate_readiness(
         checks.append(ReadinessCheck("FIXTURE_DESCRIPTOR", False, str(exc)))
         return checks
     checks.append(ReadinessCheck("FIXTURE_DESCRIPTOR", True))
+    environment = session.get(RemoteEnvironment, fixture.environment_id)
     try:
-        validate_catalog(catalog_path, connection_id=fixture.connection_id)
+        validate_catalog(
+            catalog_path,
+            connection_id=fixture.connection_id,
+            environment_type=environment.environment_type if environment else None,
+            workspace_policy=environment.workspace_policy if environment else None,
+            environment_status=environment.status if environment else None,
+        )
         checks.append(ReadinessCheck("FIXTURE_CATALOG", True))
     except (OSError, CatalogError) as exc:
         checks.append(ReadinessCheck("FIXTURE_CATALOG", False, str(exc)))
@@ -234,7 +264,6 @@ def evaluate_readiness(
         )
     )
 
-    environment = session.get(RemoteEnvironment, fixture.environment_id)
     environment_ok = bool(
         environment
         and environment.hospital_id == fixture.hospital_id
