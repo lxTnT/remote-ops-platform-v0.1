@@ -2,8 +2,8 @@
 
 更新时间：2026-08-10
 总体状态：Phase 0 PASS WITH FOLLOW-UP（已退出）
-当前阶段：Phase 2 — 工作空间闭环（P2-003K本机实现与审查修复完成；r10尚未生成）
-健康度：黄色（r9核心链路在公司环境通过，但使用了包外allowlist/脚本挂载、手工镜像tag和`ignore-cert=true`，只能记为`PASS WITH EXCEPTION`。D-054限定的测试证书例外、冻结源码构建和镜像标签合同已完成本机实现；仍须完成冻结提交上的Docker/Java发布门禁、生成唯一r10并在公司洁净复验。P2-003E保持`IN_PROGRESS / PENDING_COMPANY_REVALIDATION`）
+当前阶段：Phase 2 — 工作空间闭环（P2-003K本机发布门禁通过；等待从最终冻结提交生成唯一r10）
+健康度：黄色（r9核心链路在公司环境通过，但使用了包外allowlist/脚本挂载、手工镜像tag和`ignore-cert=true`，只能记为`PASS WITH EXCEPTION`。D-054限定的测试证书例外、冻结源码构建、镜像标签合同及真实Docker/Java/候选包发布门禁已通过；仍须从本次最终冻结提交生成唯一r10并在公司洁净复验。P2-003E保持`IN_PROGRESS / PENDING_COMPANY_REVALIDATION`）
 
 ## 已完成
 
@@ -63,7 +63,7 @@
 
 1. 完成 INT-004 本地账号认证与用户管理，并在公司 Ubuntu 以脱敏管理员账号完成登录/管理员API验证。
 2. 基于最新主线提交重新生成 P2-002 交付包；在公司 Ubuntu/受控环境执行容器 CA 加载、容器内 HTTPS、Proxmox 只读 Token、单 VM 刷新和 fail-closed 现场验证。
-3. P2-003K本机实现与审查修复已完成，但当前仍无有效洁净交付包；冻结最新主线后执行Docker/Java发布门禁并生成唯一r10。公司侧必须从新目录执行且不得修改包内文件或手工tag，再复验完整Guacamole/RDP链路。
+3. P2-003K本机实现、双轴审查和真实Docker/Java/候选包门禁已完成，但当前仍无可传输的最终洁净交付包；以本次台账提交冻结主线后只生成一个唯一r10。公司侧必须从新目录执行且不得修改包内文件或手工tag，再复验完整Guacamole/RDP链路。
 4. 正式上架后按最终报告第9节执行换IP强制复验，并在医院联调前关闭D-024所列FOLLOW_UP门禁。
 
 本轮验证安排已固化到 `docs/development/P2-CONTROLLED-VALIDATION-PLAN.md`，执行顺序为：交付包/数据库 → Proxmox只读状态 → Guacamole会话闭环。当前默认 Guacamole provider 未接入受控 gateway 时必须保持 fail-closed，不能把无配置或 Fake 结果写成真实连接通过。
@@ -123,7 +123,7 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - 2026-08-10 r8 公司完整报告结论为 `PARTIAL PASS`：部署、同步、PVE、readiness、browser redeem/handoff 和 Guacamole 数据库认证通过，extension redeem 返回409且RDP未到达。本机 SQL/HTTP 回归证明一致 catalog 摘要返回200，变更后返回 `GUACAMOLE_CATALOG_BINDING_MISMATCH` 409；结合现场在 gate 后加入证书参数，按 D-053/ADR-0045 保留 fail-closed，并新增运行 Guacamole catalog 与主机 catalog 一致性门禁。P2-003E仍待 r9 公司复验。
 - 2026-08-10 r9 公司回传确认从API launch、Gateway redeem/handoff、Guacamole SSO、extension events到RDP连接、租约释放的核心链路已通过；但现场使用了包外allowlist/脚本挂载、手工镜像tag和`ignore-cert=true`，因此结论为`PASS WITH EXCEPTION`，不得写成洁净包验收完成。
 - 2026-08-10 接受D-054/ADR-0046：短期仅对公司内网指定脱敏Windows测试VM、TEST/DEDICATED环境和最小权限账号允许`ignore-cert=true`，必须保持`security=nla`；医院、预生产和生产仍禁止。该例外须由P2-003K正式固化并在r10洁净复验，不允许继续现场修改源码或挂载补丁。
-- 2026-08-10 P2-003K完成本机实现与审查修复：`ignore-cert=true`只在业务数据库明确证明`TEST + DEDICATED + ENABLED`且`security=nla`时接受，错误值、未知键、缺失分类和禁用环境均fail-closed；在线和离线镜像构建均要求`HEAD == SourceCommit`、包相关工作树洁净并从精确提交的`git archive`构建；业务镜像标签由同一显式ImageTag贯穿构建、环境模板、Manifest和最终包验证，包验证不得因缺少`pwsh`跳过；ZIP/SHA仅在同卷独占staging验证通过后发布，失败不遗留伪正式包且不覆盖既有包。本机代码/静态门禁通过后仍未生成r10；真实Docker镜像事务、Compose运行时、Java/Maven与公司Ubuntu洁净复验保持PENDING，飞书知识库待同步。
+- 2026-08-10 P2-003K完成本机实现、双轴审查和发布前真实门禁：`ignore-cert=true`只在业务数据库明确证明`TEST + DEDICATED + ENABLED`且`security=nla`时接受，错误值、未知键、缺失分类和禁用环境均fail-closed；在线和离线镜像构建均要求`HEAD == SourceCommit`、包相关工作树洁净并从精确提交的`git archive`构建；业务镜像标签由同一显式ImageTag贯穿构建、环境模板、Manifest和最终包验证，包验证不得因缺少`pwsh`跳过；ZIP/SHA仅在同卷独占staging验证通过后发布，失败不遗留伪正式包且不覆盖既有包。真实离线镜像事务、六镜像重建、Compose渲染、Guacamole wrapper、Docker Maven 6/6及候选ZIP完整校验均通过；候选仅证明发布链，本台账提交后须从最终冻结SHA重新生成唯一r10。公司Ubuntu洁净复验保持PENDING，飞书知识库待同步。
 
 ## 本周建议结果
 

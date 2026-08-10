@@ -78,7 +78,7 @@ Phase 0已按D-024退出：
 | P2-003H | P1 | r6现场剩余缺陷与Guacamole SSO完整闭环 | P2-003H实现会话 / 项目经理复审 | DONE | 本机修复、测试、双轴审查、离线镜像重建和r7组包已完成；Backend 179 passed/11 skipped、Gateway 41 passed/1 skipped。公司 Ubuntu/PVE/Guacamole 复验由P2-003E执行，现场状态仍为 PENDING_COMPANY_REVALIDATION |
 | P2-003I | P1 | r7/r8现场缺陷补丁与Guacamole事件幂等回放 | P2-003I实现 / 项目经理复审 | DONE | 本机红绿回归和审查已完成：Compose `{}`/`null`/空值归一化、Guacamole密码子进程边界、事件幂等与冲突门禁均保留；r9公司功能证据已取得，洁净交付转P2-003K/r10 |
 | P2-003J | P1 | r8 catalog 绑定409诊断与运行态门禁 | P2-003J实现 / 项目经理复审 | DONE | r8为PARTIAL PASS；本机公开HTTP门禁证明一致摘要200、变化摘要409。主机/运行Guacamole catalog一致性检查已通过正负回归，任何变化强制reload、fresh gate和新ticket；D-054只改变受控allowlist，不改变绑定顺序 |
-| P2-003K | P1 | r9证书例外固化、镜像标签修复与r10洁净交付 | P2-003K实现 / 项目经理复审 | IN_PROGRESS | 本机实现与审查修复已完成：证书例外只允许`TEST + DEDICATED + ENABLED + NLA`；在线/离线构建绑定精确冻结提交与洁净输入；ImageTag贯穿环境模板和Manifest，最终包验证不可跳过。r10尚未生成；冻结后的Docker/Java门禁及公司无包外修改洁净复验仍待执行 |
+| P2-003K | P1 | r9证书例外固化、镜像标签修复与r10洁净交付 | P2-003K实现 / 项目经理复审 | IN_PROGRESS | 本机实现、双轴审查及真实Docker/Java/候选包发布门禁已通过：证书例外只允许`TEST + DEDICATED + ENABLED + NLA`；在线/离线构建绑定精确冻结提交与洁净输入；ImageTag贯穿环境模板和Manifest，最终包验证不可跳过。候选不交付；待以最终冻结SHA生成唯一r10并由公司无包外修改洁净复验 |
 | P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | TODO | 依赖P2-001状态和P2-002/P2-003状态来源 |
 
 ## 待用户提供
