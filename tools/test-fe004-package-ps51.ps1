@@ -1,0 +1,101 @@
+[CmdletBinding()]
+param()
+
+$ErrorActionPreference = 'Stop'
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$ps51 = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
+if (-not (Test-Path -LiteralPath $ps51 -PathType Leaf)) {
+    throw 'Windows PowerShell 5.1 executable is unavailable'
+}
+
+$root = Join-Path ([IO.Path]::GetTempPath()) ('fe004-package-ps51-' + [guid]::NewGuid().ToString('N'))
+$images = Join-Path $root 'images'
+$output = Join-Path $root 'output'
+$jar = Join-Path $root 'extension.jar'
+$version = '9.9.9-r9'
+$tag = 'fe004-ps51'
+$sentinel = Join-Path $output "FE-004-remote-ops-v$version.zip"
+$utf8 = New-Object Text.UTF8Encoding($false)
+
+function New-ImageEntry {
+    param(
+        [string]$Image,
+        [string]$Archive,
+        [string]$Hash,
+        [string]$SourceCommit,
+        [bool]$Official
+    )
+    $repoDigest = if ($Official) { "$($Image.Split(':')[0])@sha256:$('d' * 64)" } else { '' }
+    [ordered]@{
+        image = $Image
+        image_id = "sha256:$('a' * 64)"
+        platform = 'linux/amd64'
+        source_commit = $SourceCommit
+        repo_digest = $repoDigest
+        build_mode = if ($Official) { 'official' } else { 'online' }
+        baseline_image_id = ''
+        baseline_original_revision = ''
+        baseline_reference = ''
+        archive = $Archive
+        sha256 = $Hash
+    }
+}
+
+New-Item -ItemType Directory -Force -Path $images, $output | Out-Null
+try {
+    $sourceCommit = (git -C $repo rev-parse HEAD).Trim()
+    if ($sourceCommit -notmatch '^[0-9a-f]{40}$') { throw 'test source commit is not a full SHA' }
+    $archiveNames = @(
+        "remote-ops_api_$tag-linux-amd64.tar",
+        "remote-ops_gateway_$tag-linux-amd64.tar",
+        'mysql_8.4-linux-amd64.tar',
+        'mysql_8.0-linux-amd64.tar',
+        'guacamole_guacamole_1.6.0-linux-amd64.tar',
+        'guacamole_guacd_1.6.0-linux-amd64.tar',
+        "remote-ops_frontend_$tag-linux-amd64.tar",
+        'nginx_1.27-alpine-linux-amd64.tar'
+    )
+    foreach ($archiveName in $archiveNames) {
+        $path = Join-Path $images $archiveName
+        [IO.File]::WriteAllBytes($path, [Text.Encoding]::ASCII.GetBytes("fixture:$archiveName`n"))
+    }
+    $entries = @(
+        (New-ImageEntry "remote-ops/api:$tag" $archiveNames[0] ((Get-FileHash -Algorithm SHA256 (Join-Path $images $archiveNames[0])).Hash.ToLowerInvariant()) $sourceCommit $false),
+        (New-ImageEntry "remote-ops/gateway:$tag" $archiveNames[1] ((Get-FileHash -Algorithm SHA256 (Join-Path $images $archiveNames[1])).Hash.ToLowerInvariant()) $sourceCommit $false),
+        (New-ImageEntry 'mysql:8.4' $archiveNames[2] ((Get-FileHash -Algorithm SHA256 (Join-Path $images $archiveNames[2])).Hash.ToLowerInvariant()) $sourceCommit $true),
+        (New-ImageEntry 'mysql:8.0' $archiveNames[3] ((Get-FileHash -Algorithm SHA256 (Join-Path $images $archiveNames[3])).Hash.ToLowerInvariant()) $sourceCommit $true),
+        (New-ImageEntry 'guacamole/guacamole:1.6.0' $archiveNames[4] ((Get-FileHash -Algorithm SHA256 (Join-Path $images $archiveNames[4])).Hash.ToLowerInvariant()) $sourceCommit $true),
+        (New-ImageEntry 'guacamole/guacd:1.6.0' $archiveNames[5] ((Get-FileHash -Algorithm SHA256 (Join-Path $images $archiveNames[5])).Hash.ToLowerInvariant()) $sourceCommit $true),
+        (New-ImageEntry "remote-ops/frontend:$tag" $archiveNames[6] ((Get-FileHash -Algorithm SHA256 (Join-Path $images $archiveNames[6])).Hash.ToLowerInvariant()) $sourceCommit $false),
+        (New-ImageEntry 'nginx:1.27-alpine' $archiveNames[7] ((Get-FileHash -Algorithm SHA256 (Join-Path $images $archiveNames[7])).Hash.ToLowerInvariant()) $sourceCommit $true)
+    )
+    [IO.File]::WriteAllText((Join-Path $images 'MANIFEST.json'), (($entries | ConvertTo-Json -Depth 6) + "`n"), $utf8)
+    [IO.File]::WriteAllText((Join-Path $images 'SOURCE-COMMIT.txt'), "$sourceCommit`n", [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllBytes($jar, [Text.Encoding]::ASCII.GetBytes('fixture jar'))
+    New-Item -ItemType File -Force -Path $sentinel | Out-Null
+
+    $builder = Join-Path $repo 'tools/build-p2-003-package.ps1'
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $result = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder `
+            -Version $version -ImageDirectory $images -ExtensionJar $jar -ImageTag $tag `
+            -FrontendImage "remote-ops/frontend:$tag" -OutputDirectory $output 2>&1 | Out-String)
+        $exitCode = $LASTEXITCODE
+    }
+    finally { $ErrorActionPreference = $previousPreference }
+    if ($exitCode -eq 0) { throw 'PowerShell 5.1 package regression unexpectedly passed' }
+    if (-not $result.Contains('final package already exists')) {
+        throw "PowerShell 5.1 package regression failed before the guarded publish boundary:`n$result"
+    }
+    if (-not (Test-Path -LiteralPath $sentinel -PathType Leaf)) { throw 'package sentinel was modified' }
+    if (@(Get-ChildItem -LiteralPath $output -Filter '*.sha256' -File).Count -ne 0) { throw 'package regression left a sidecar' }
+    if (@(Get-ChildItem -LiteralPath $output -Force | Where-Object { $_.Name -like '.p2-003-package-*' }).Count -ne 0) {
+        throw 'package regression left a publish transaction directory'
+    }
+    Write-Output 'RESULT: PASS'
+    Write-Output 'CHECK: Windows PowerShell 5.1 FE-004 package path reaches guarded publish boundary'
+}
+finally {
+    if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+}
