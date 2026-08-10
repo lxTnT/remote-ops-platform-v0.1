@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest'
 
-import { ApiError } from '@/api/platform'
+import { ApiError, type PlatformApi, type WorkspaceLease } from '@/api/platform'
 import {
   clearEnterOperationKey,
+  enterWorkspace,
   getOrCreateEnterOperationKey,
   workspaceErrorMessage,
 } from './workspaceFlow'
@@ -33,5 +34,24 @@ describe('workspaceErrorMessage', () => {
     )
     expect(sessionStorage.length).toBe(0)
     clearEnterOperationKey('lease-redacted')
+  })
+
+  it('clears the in-memory operation key after a successful reconnect', async () => {
+    const leaseId = 'lease-success-redacted'
+    clearEnterOperationKey(leaseId)
+    const operationKey = getOrCreateEnterOperationKey(leaseId)
+    const api = {
+      reconnectBrowserSession: async () => undefined,
+      openBrowserHandoff: () => undefined,
+    } as unknown as PlatformApi
+    const lease = {
+      id: leaseId,
+      status: 'DISCONNECTED',
+    } as WorkspaceLease
+
+    await enterWorkspace(api, lease, operationKey)
+
+    expect(getOrCreateEnterOperationKey(leaseId)).not.toBe(operationKey)
+    clearEnterOperationKey(leaseId)
   })
 })

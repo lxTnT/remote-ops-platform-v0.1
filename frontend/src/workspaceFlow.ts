@@ -59,6 +59,7 @@ export async function enterWorkspace(
   rememberActiveLease(lease.id)
   if (lease.status === 'DISCONNECTED' || lease.status === 'IN_USE') {
     await api.reconnectBrowserSession(operationKey)
+    clearEnterOperationKey(lease.id)
   } else {
     const launch = await api.launchLease(lease.id, operationKey)
     if (launch.status === 'FAILED' || launch.status === 'EXPIRED') {
@@ -69,6 +70,7 @@ export async function enterWorkspace(
       )
     }
     await api.redeemBrowserLaunch(launch.launch_reference, operationKey)
+    clearEnterOperationKey(lease.id)
   }
   api.openBrowserHandoff()
 }
