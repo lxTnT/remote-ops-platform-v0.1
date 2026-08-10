@@ -55,7 +55,7 @@
 | D-047 | ACCEPTED（本机集成；现场待验证） | P2-003F 五项公司验证缺陷统一以 `2bccd6a` 为基线整合 | admin-cli TTY、浏览器 Origin、sync-now runtime-env、OPERATOR `name` 和 API Proxmox egress 必须共同保留；重叠文件按合同合并并经本机静态/负向/相关测试验证。该集成不生成交付包，不替代公司 Ubuntu、IT、真实 Base 或 Guacamole 证据。 |
 | D-048 | ACCEPTED（范围冻结；实现与现场待验证） | P2-003H 统一处理 r6 现场剩余缺陷 | 将 Proxmox 出口默认路由与 URL 合同、Guacamole Secret/数据库密码启动边界、Gateway revoke reason、ticket cookie TTL 和容器内 helper 证据纳入同一修复批次；公司现场 Nginx/helper 若与当前源码不一致先按版本漂移核对，不把临时修改直接视为源码修复。全部实现、测试、审查和台账冻结后只生成一个新最终 ZIP；P2-003E 在新包上重新执行完整闭环。 |
 | D-049 | ACCEPTED（本机实现；公司待复验） | P2-003H 本机修复保持 fail-closed 的运行时证据边界 | API 仅通过显式 `proxmox-egress` 获得默认出口；PVE URL 在配置、provider、preflight 和容器内只读 GET 中统一要求 HTTPS `/api2/json`；Guacamole wrapper 保留官方 `MYSQL_PASSWORD_FILE` 合同，仅规范 root-only Secret 到临时 `guacamole` 用户只读文件；Gateway revoke reason 和 ticket TTL 合同由测试锁定。上述结果只代表个人电脑本机实现和门禁通过，必须以最新冻结 SHA 重建唯一 ZIP并在公司 Ubuntu/PVE/Guacamole 现场复验。 |
-| D-050 | ACCEPTED（本机包已冻结；公司待复验） | P2-003H 修复后的唯一 r7 交付包绑定冻结提交 | 以 `5e0d79447e6d3bb0f433961f9038d87581696028` 重建离线业务镜像、Manifest/SHA、扩展 JAR 和唯一 ZIP `P2-003-remote-ops-v0.3.0-r7.zip`；外层 SHA-256 为 `465c4d6c66b49fcceab2889d97f3005209e0aacad75a069e0de5d8f51eb36379`。本机包门禁通过，但公司 Ubuntu/PVE/Guacamole 真实闭环仍由 P2-003E 验证，未取得现场脱敏证据前不得关闭阶段。 |
+| D-050 | ACCEPTED（本机包已冻结；公司待复验） | P2-003H 修复后的唯一 r7 交付包绑定冻结提交 | 已完成最终冻结后的离线业务镜像、Manifest/SHA、扩展 JAR 和唯一 ZIP 组包；包内 `SOURCE-COMMIT.txt`、镜像 Manifest 和外层 SHA-256 必须在公司接收时交叉核对，作为唯一绑定权威。本机包门禁通过，但公司 Ubuntu/PVE/Guacamole 真实闭环仍由 P2-003E 验证，未取得现场脱敏证据前不得关闭阶段。 |
 
 ## 待决策事项
 

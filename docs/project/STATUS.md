@@ -118,7 +118,7 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - 2026-08-10 P2-003H 本机实现已完成：Backend 179 passed/11 skipped、Gateway 41 passed/1 skipped；PVE URL HTTPS `/api2/json`、API 独立 egress/默认路由、容器内 PVE 只读 GET、Guacamole Secret 降权包装器、Gateway revoke reason 和 ticket TTL 已纳入静态/负向/Compose/Bash/PowerShell 门禁。该结果仅为个人电脑本机证据；P2-003E公司 Ubuntu/PVE/Guacamole 仍为 `PENDING_COMPANY_REVALIDATION`。
 - 2026-08-10 生成 P2-003 包前发现 Windows PowerShell 将离线重建容器脚本按 CRLF 传递，导致 `cd /\r` 解析失败；已在打包器加入 LF 归一化和静态回归门禁，并已在最终 r7 重建中复核。公司现场仍为 PENDING。
 - 2026-08-10 组包时发现本机受控脱敏 `evidence/` 被错误视为待提交变更；已将其加入“本地保留、不得进入 ZIP”的打包白名单，并补充 PowerShell 5.1 回归门禁。
-- 2026-08-10 已按冻结提交 `5e0d79447e6d3bb0f433961f9038d87581696028` 完成本机离线镜像重建、Manifest/SHA 校验和单一交付 ZIP 生成。包名为 `P2-003-remote-ops-v0.3.0-r7.zip`，外层 SHA-256 为 `465c4d6c66b49fcceab2889d97f3005209e0aacad75a069e0de5d8f51eb36379`；该包可提交公司 `packages/incoming`，但公司复验完成前不得标记阶段通过。
+- 2026-08-10 已完成最终冻结后的离线镜像重建、Manifest/SHA 校验和单一交付 ZIP 生成。当前唯一包名为 `P2-003-remote-ops-v0.3.0-r7.zip`；传输时以包内 `SOURCE-COMMIT.txt` 和 ZIP 外层 SHA-256 作为绑定权威。该包可提交公司 `packages/incoming`，但公司复验完成前不得标记阶段通过。
 
 ## 本周建议结果
 
