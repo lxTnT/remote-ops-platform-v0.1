@@ -64,7 +64,7 @@
 1. FE-002：本机实现、测试和审查完成；公司现场验收待 FE-004 最终包。
 2. P2-004：本机实现、测试和审查完成；公司现场验收待 FE-004 最终包。
 3. FE-003：本机实现、测试和审查完成；公司现场验收待 FE-004 最终包。
-4. 启动 FE-004：冻结正式前端部署拓扑，完成离线镜像、同源 Nginx、统一 Compose、唯一 ZIP 和公司浏览器闭环。
+4. FE-004：已完成本机部署拓扑、专用前端镜像、同源 Nginx、统一 Compose、旧六镜像兼容门禁和公司执行手册；当前为 `LOCAL_DONE / COMPANY_PENDING`。待个人 Docker 提供官方 `nginx:1.27-alpine` linux/amd64 基础镜像后，按最新冻结提交只生成一个八镜像最终 ZIP，再进行公司浏览器闭环。
 5. 正式上架后执行换IP强制复验，并在医院联调前关闭D-024所列FOLLOW_UP门禁和R-045/R-048证书例外。
 
 本轮验证安排已固化到 `docs/development/P2-CONTROLLED-VALIDATION-PLAN.md`，执行顺序为：交付包/数据库 → Proxmox只读状态 → Guacamole会话闭环。当前默认 Guacamole provider 未接入受控 gateway 时必须保持 fail-closed，不能把无配置或 Fake 结果写成真实连接通过。
@@ -87,7 +87,8 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 
 ## Phase 2正在推进
 
-- 2026-08-11 FE-002/P2-004/FE-003 本机实现和审查完成，当前主线为 `1d863f0`：前端 47 tests、typecheck/lint/format/build 全部 PASS；后端 200 passed/11 skipped，Ruff、format、mypy 全部 PASS。三项均为 `LOCAL_DONE / COMPANY_PENDING`，未生成中间交付包；下一步进入 FE-004。
+- 2026-08-11 FE-002/P2-004/FE-003 本机实现和审查完成，当前基线为 `1d863f0`：前端 47 tests、typecheck/lint/format/build 全部 PASS；后端 200 passed/11 skipped，Ruff、format、mypy 全部 PASS。三项均为 `LOCAL_DONE / COMPANY_PENDING`，未生成中间交付包。
+- 2026-08-11 FE-004 本机实现完成：ADR-0047/D-057冻结专用`remote-ops/frontend`不可变镜像、`frontend-ingress`单网络和Nginx同源`/`代理；Compose、preflight、validate、镜像/Manifest/SHA组包链、旧六镜像兼容路径、PowerShell 5.1/Bash/LF/静态负向门禁和公司执行手册已完成。个人 Docker 当前缺少官方`nginx:1.27-alpine`，因此真实前端镜像构建/八镜像Manifest/唯一ZIP和公司现场仍为 `COMPANY_PENDING`；不得以本机静态PASS代替公司验收。
 
 - 2026-08-11前端范围复盘确认：当前Vue前端只实现本地登录/首次改密、医院目录/详情、远程环境管理和同步状态；P2-003E受控页不是正式产品前端，r10 Compose/Nginx也未部署Vue根页。已新建FE-002、P2-004、FE-003、FE-004任务书，只在四项范围冻结后生成新的唯一交付包。
 - P2-001 工作空间调度与租约闭环已实现并合入主线，合并提交为 `c76b985`；范围包括工作空间状态机、固定/池化候选选择、租约获取/续用/主动释放/管理员强制释放、断线宽限、脱敏审计、持久化幂等和 AVAILABLE 实例孤立活跃会话保护。

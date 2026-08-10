@@ -13,6 +13,10 @@ the runtime reference included in that package.
 - `guac-db` is a separate MySQL 8.0 compatibility database for Guacamole 1.6.0;
   it is not the V1 business database.
 - API, sync-worker and revoke-worker use only their explicitly declared secrets.
+- `frontend` is a static-only Vue image. It has no Secret and joins only the
+  single-member `frontend-ingress` network; the host Nginx `/` location is its
+  only supported browser entry. `FRONTEND_IMAGE` is built and pinned together
+  with API/Gateway on the personal build host.
 - Gateway and gateway-worker use the three distinct direction keys:
   launch/revoke (`gateway_key`), control (`control_key`) and lifecycle events
   (`event_key`).
@@ -33,6 +37,9 @@ the runtime reference included in that package.
   Proxmox/Feishu/RDP target allowlist, so company IT/host firewall evidence is mandatory.
 - Guacamole and guacd have no published host ports except the loopback-only
   operator port for the web application; database and guacd ports are internal.
+- The frontend host port is loopback-only (`FRONTEND_BIND_PORT`, default 8088).
+  It is not a browser-facing port; browser access must use the approved HTTPS
+  Nginx origin.
 - `GATEWAY_HANDOFF_ALLOWED_PATHS=[]` is the default fail-closed value. The company
   `.env` may set only the approved `/guacamole/` path after the extension JAR,
   reverse-proxy route and browser evidence are reviewed.

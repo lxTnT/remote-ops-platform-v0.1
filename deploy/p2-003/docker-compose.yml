@@ -98,6 +98,26 @@ services:
       retries: 12
       start_period: 15s
 
+  # The formal Vue product frontend is an immutable, static-only image.  It
+  # has no application Secret and no business/control-plane network access;
+  # the host Nginx remains the only browser-facing origin.
+  frontend:
+    image: ${FRONTEND_IMAGE:?set FRONTEND_IMAGE}
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx
+      - /var/run
+    security_opt: [no-new-privileges:true]
+    networks: [frontend-ingress]
+    ports: ["127.0.0.1:${FRONTEND_BIND_PORT:-8088}:8080"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
   sync-worker:
     image: ${API_IMAGE:?set API_IMAGE}
     restart: unless-stopped
@@ -466,6 +486,14 @@ networks:
   # as defense-in-depth; company host firewall/DOCKER-USER evidence is still
   # required because non-internal does not mean no-egress.
   api-ingress:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+      com.docker.network.bridge.enable_icc: "false"
+  # Dedicated non-internal bridge for the static frontend's loopback-only
+  # host publication. It is deliberately separate from every application
+  # network and has no route to backend services.
+  frontend-ingress:
     driver: bridge
     driver_opts:
       com.docker.network.bridge.enable_ip_masquerade: "false"

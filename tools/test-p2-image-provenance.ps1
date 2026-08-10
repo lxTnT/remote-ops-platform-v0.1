@@ -12,6 +12,8 @@ $hexC = 'c' * 64
 $hexD = 'd' * 64
 $hexE = 'e' * 64
 $hexF = 'f' * 64
+$hexG = '1' * 64
+$hexH = '2' * 64
 $tag = 'provenance-test'
 
 function New-Entry {
@@ -39,12 +41,12 @@ function New-Entry {
     }
 }
 
-function New-Manifest([switch]$Offline) {
+function New-Manifest([switch]$Offline, [switch]$Frontend) {
     $mode = if ($Offline) { 'offline-rebase' } else { 'online' }
     $baselineId = if ($Offline) { "sha256:$hexC" } else { '' }
     $baseline = if ($Offline) { $baselineRevision } else { '' }
     $reference = if ($Offline) { 'remote-ops/api:audited-baseline' } else { '' }
-    @(
+    $entries = @(
         (New-Entry "remote-ops/api:$tag" $hexA $mode -BaselineImageId $baselineId -BaselineRevision $baseline -BaselineReference $reference),
         (New-Entry "remote-ops/gateway:$tag" $hexB $mode -BaselineImageId $(if ($Offline) { "sha256:$hexD" } else { '' }) -BaselineRevision $baseline -BaselineReference $(if ($Offline) { 'remote-ops/gateway:audited-baseline' } else { '' })),
         (New-Entry 'mysql:8.4' $hexC 'official' -RepoDigest "mysql@sha256:$hexC"),
@@ -52,6 +54,11 @@ function New-Manifest([switch]$Offline) {
         (New-Entry 'guacamole/guacamole:1.6.0' $hexE 'official' -RepoDigest "guacamole/guacamole@sha256:$hexE"),
         (New-Entry 'guacamole/guacd:1.6.0' $hexF 'official' -RepoDigest "guacamole/guacd@sha256:$hexF")
     )
+    if ($Frontend) {
+        $entries += New-Entry "remote-ops/frontend:$tag" $hexG 'online'
+        $entries += New-Entry 'nginx:1.27-alpine' $hexH 'official' -RepoDigest "nginx@sha256:$hexH"
+    }
+    return $entries
 }
 
 function Expect-Failure([scriptblock]$Action, [string]$Expected) {
@@ -68,6 +75,8 @@ $online = New-Manifest
 Assert-P2ImageManifest -Entries $online -SourceCommit $sourceCommit -GitRepository $repo
 $offline = New-Manifest -Offline
 Assert-P2ImageManifest -Entries $offline -SourceCommit $sourceCommit -GitRepository $repo
+$frontendManifest = New-Manifest -Frontend
+Assert-P2ImageManifest -Entries $frontendManifest -SourceCommit $sourceCommit -GitRepository $repo
 
 $bad = New-Manifest -Offline
 $bad[0].baseline_original_revision = 'f' * 40
@@ -92,6 +101,9 @@ try {
     if (-not (Test-Path -LiteralPath $gitBash -PathType Leaf)) { throw 'Git Bash is required for Ubuntu provenance tests' }
     & $gitBash $shellValidator manifest $manifest.Replace('\', '/') $sourceCommit
     if ($LASTEXITCODE -ne 0) { throw 'Ubuntu Manifest provenance validator rejected valid offline provenance' }
+    [IO.File]::WriteAllText($manifest, (($frontendManifest | ConvertTo-Json -Depth 5).Replace("`r`n", "`n") + "`n"), (New-Object Text.UTF8Encoding($false)))
+    & $gitBash $shellValidator manifest $manifest.Replace('\', '/') $sourceCommit
+    if ($LASTEXITCODE -ne 0) { throw 'Ubuntu Manifest provenance validator rejected valid FE-004 provenance' }
     $invalid = New-Manifest -Offline
     $invalid[0].baseline_image_id = ''
     [IO.File]::WriteAllText($manifest, (($invalid | ConvertTo-Json -Depth 5).Replace("`r`n", "`n") + "`n"), (New-Object Text.UTF8Encoding($false)))

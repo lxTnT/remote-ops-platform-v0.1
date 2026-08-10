@@ -1,8 +1,8 @@
 # P2-003F Nginx company-host ingress
 
-This directory defines the only supported browser ingress for P2-003E. It is
-not a public API publication mechanism. API, Gateway and Guacamole Docker ports
-must remain `127.0.0.1` only.
+This directory defines the only supported browser ingress for P2-003E and the
+FE-004 product UI. It is not a public API publication mechanism. API, Gateway,
+Guacamole and frontend Docker ports must remain `127.0.0.1` only.
 
 ## Inputs and their sources
 
@@ -12,6 +12,7 @@ must remain `127.0.0.1` only.
 | Browser TLS cert/key | Company internal CA or approved certificate process | Nginx `ssl_certificate` and `ssl_certificate_key` | Private key mode `600` or approved `640`; browser must trust its issuer. |
 | `__REMOTE_OPS_INTERNAL_CA_FILE__` | P2-003 API/Gateway internal CA file, already named by `API_TLS_CA_FILE` / `GATEWAY_TLS_CA_FILE` | Nginx upstream TLS verification | `nginx -t` and API/Gateway proxy health must pass; do not use `proxy_ssl_verify off`. |
 | API/Gateway/Guacamole bind ports | `.env` `API_BIND_PORT`, `GATEWAY_BIND_PORT`, `GUACAMOLE_BIND_PORT` | Loopback upstreams only | `ss -lntp` must show `127.0.0.1:<port>`, never `0.0.0.0`. |
+| Frontend bind port | `.env` `FRONTEND_BIND_PORT` | Nginx `/` upstream only | `ss -lntp` must show `127.0.0.1:<port>`, never `0.0.0.0`. |
 | Browser origin | `https://<approved-name-or-address>` using exactly the cert SAN | `.env`: `APP_CORS_ORIGINS`, `GATEWAY_BROWSER_ALLOWED_ORIGINS`, `GATEWAY_GUACAMOLE_BROWSER_ORIGIN` | Every value must match exactly; scheme, host and port differences are rejected. |
 
 Never enter a password, Token, hospital name, RDP target, CA body or key into
@@ -64,6 +65,8 @@ this template or an evidence file.
   from a URL.
 - `/v1/browser/` — fixed Gateway redeem and cookie-only handoff routes.
 - `/guacamole/` — Guacamole including WebSocket tunnel upgrade.
+- `/` and SPA deep links — formal Vue frontend; fallback is handled only by
+  the frontend container.
 
 No other path is a supported browser entry. Do not browse directly to a ticket
 or create arbitrary Gateway proxy URLs.

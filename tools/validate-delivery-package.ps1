@@ -14,7 +14,7 @@ New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 try {
     Expand-Archive -LiteralPath $zip -DestinationPath $tmp
     $textFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File | Where-Object {
-        $_.Extension -in @('.sh', '.yml', '.yaml', '.conf', '.ps1', '.template') -or $_.Name -like '*.env.example'
+        $_.Extension -in @('.sh', '.yml', '.yaml', '.conf', '.ps1', '.template') -or $_.Name -like '*.env.example' -or $_.Name -like 'Dockerfile*'
     })
     $crlfFiles = @()
     foreach ($textFile in $textFiles) {

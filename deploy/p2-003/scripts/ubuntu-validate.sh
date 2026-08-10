@@ -21,6 +21,10 @@ manifest="$image_dir/MANIFEST.json"
 source_commit="$(tr -d '[:space:]' < "$image_dir/SOURCE-COMMIT.txt")"
 bash "$ROOT_DIR/scripts/validate-image-provenance.sh" loaded "$manifest" "$source_commit" \
   || fail "loaded image provenance contract was rejected"
+frontend_enabled=0
+if grep -q '"image"[[:space:]]*:[[:space:]]*"remote-ops/frontend:' "$manifest"; then
+  frontend_enabled=1
+fi
 
 [[ -r "$ROOT_DIR/.env" ]] || fail ".env is missing or unreadable"
 
@@ -63,6 +67,10 @@ running_services=(
   app-mysql api sync-worker revoke-worker
   gateway-db gateway gateway-worker guac-db guacd guacamole
 )
+if (( frontend_enabled )); then
+  all_services+=(frontend)
+  running_services+=(frontend)
+fi
 one_shot_services=(app-migrate gateway-migrate guac-schema guac-db-init)
 
 # Return exactly one container ID for the active Compose service.  A stale or
@@ -184,6 +192,9 @@ assert_network_set() {
 assert_network_set app-mysql app-db
 assert_network_set app-migrate app-db
 assert_network_set api app-db api-ingress proxmox-egress remote-ops-control
+if (( frontend_enabled )); then
+  assert_network_set frontend frontend-ingress
+fi
 assert_network_set sync-worker app-db feishu-egress
 assert_network_set revoke-worker app-db remote-ops-control
 assert_network_set gateway-db gateway-db
@@ -249,6 +260,10 @@ api_id="$(container_id api)"
 assert_ingress_network api-ingress api "$api_id"
 assert_ingress_network gateway-ingress gateway "$gateway_id"
 assert_ingress_network operator-ingress guacamole "$guacamole_id"
+if (( frontend_enabled )); then
+  frontend_id="$(container_id frontend)"
+  assert_ingress_network frontend-ingress frontend "$frontend_id"
+fi
 
 # Functional outbound paths use dedicated, single-member networks.  Docker
 # does not provide destination policy here: company firewall/DOCKER-USER or an
@@ -308,6 +323,9 @@ assert_runtime_image_provenance() {
 
 assert_runtime_image_provenance api "$api_id" API_IMAGE
 assert_runtime_image_provenance gateway "$gateway_id" GATEWAY_IMAGE
+if (( frontend_enabled )); then
+  assert_runtime_image_provenance frontend "$frontend_id" FRONTEND_IMAGE
+fi
 
 # Compose 2.40.3 supports gw_priority on service network attachments.  The
 # static contract gives proxmox-egress the sole highest priority; this runtime
@@ -453,6 +471,10 @@ guacamole_bind_port="$(env_value GUACAMOLE_BIND_PORT)"; guacamole_bind_port="${g
 assert_loopback_port api 8443 "$api_bind_port"
 assert_loopback_port gateway 8443 "$gateway_bind_port"
 assert_loopback_port guacamole 8080 "$guacamole_bind_port"
+if (( frontend_enabled )); then
+  frontend_bind_port="$(env_value FRONTEND_BIND_PORT)"; frontend_bind_port="${frontend_bind_port:-8088}"
+  assert_loopback_port frontend 8080 "$frontend_bind_port"
+fi
 
 curl_health() {
   local service="$1" host_port="$2" ca_file="$3"
@@ -466,6 +488,13 @@ curl_health() {
 
 curl_health api "$api_bind_port" "$(resolve_path "$(env_value API_TLS_CA_FILE)")"
 curl_health gateway "$gateway_bind_port" "$(resolve_path "$(env_value GATEWAY_TLS_CA_FILE)")"
+
+if (( frontend_enabled )); then
+  NO_PROXY='*' no_proxy='*' HTTPS_PROXY= HTTP_PROXY= ALL_PROXY= https_proxy= http_proxy= all_proxy= \
+    curl --noproxy '*' --fail --silent --show-error --connect-timeout 5 --max-time 15 \
+      "http://127.0.0.1:${frontend_bind_port}/" >/dev/null \
+    || fail "frontend host HTTP health check failed"
+fi
 
 assert_egress_evidence() {
   local env_key="$1" label="$2" path

@@ -239,7 +239,10 @@ export class ApiError extends Error {
   }
 }
 
-const apiBaseUrl = import.meta.env.VITE_API_BASE_URL ?? 'http://127.0.0.1:8000'
+// Production is served behind the same-origin Nginx ingress.  An explicit
+// VITE_API_BASE_URL remains available for local development, but the default
+// must stay relative so cookies and CSRF Origin checks use the approved origin.
+const apiBaseUrl = import.meta.env.VITE_API_BASE_URL ?? ''
 let sessionExpiredHandler: (() => void) | null = null
 
 export function setSessionExpiredHandler(handler: (() => void) | null): void {

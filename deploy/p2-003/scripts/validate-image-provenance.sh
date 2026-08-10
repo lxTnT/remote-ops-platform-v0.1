@@ -12,6 +12,7 @@ declare -A entry=() seen_images=()
 entry_count=0
 api_tag=""
 gateway_tag=""
+frontend_tag=""
 
 fail() { echo "image provenance rejected: $*" >&2; exit 1; }
 is_sha_id() { [[ "$1" =~ ^sha256:[0-9a-f]{64}$ ]]; }
@@ -28,7 +29,7 @@ validate_loaded_image() {
   actual_os="$(docker image inspect -f '{{.Os}}' "$image")" || fail "loaded image OS unavailable: $image"
   [[ "$actual_id" == "${entry[image_id]}" ]] || fail "loaded image ID differs from Manifest: $image"
   [[ "$actual_arch" == amd64 && "$actual_os" == linux ]] || fail "loaded image is not linux/amd64: $image"
-  if [[ "$image" == remote-ops/api:* || "$image" == remote-ops/gateway:* ]]; then
+  if [[ "$image" == remote-ops/api:* || "$image" == remote-ops/gateway:* || "$image" == remote-ops/frontend:* ]]; then
     actual_revision="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")"
     actual_mode="$(docker image inspect -f '{{index .Config.Labels "com.remoteops.build.mode"}}' "$image")"
     [[ "$actual_revision" == "$source_commit" ]] || fail "loaded custom image revision differs: $image"
@@ -61,14 +62,20 @@ finish_entry() {
   case "$image" in
     remote-ops/api:*) api_tag="${image##*:}" ;;
     remote-ops/gateway:*) gateway_tag="${image##*:}" ;;
+    remote-ops/frontend:*) frontend_tag="${image##*:}" ;;
     mysql:8.4|mysql:8.0|guacamole/guacamole:1.6.0|guacamole/guacd:1.6.0)
+      [[ "${entry[build_mode]}" == official ]] || fail "official build mode mismatch: $image"
+      empty_baseline || fail "official image has baseline fields: $image"
+      [[ "${entry[repo_digest]}" =~ @sha256:[0-9a-f]{64}$ ]] || fail "official repo digest is invalid: $image"
+      ;;
+    nginx:1.27-alpine)
       [[ "${entry[build_mode]}" == official ]] || fail "official build mode mismatch: $image"
       empty_baseline || fail "official image has baseline fields: $image"
       [[ "${entry[repo_digest]}" =~ @sha256:[0-9a-f]{64}$ ]] || fail "official repo digest is invalid: $image"
       ;;
     *) fail "unexpected image: $image" ;;
   esac
-  if [[ "$image" == remote-ops/api:* || "$image" == remote-ops/gateway:* ]]; then
+  if [[ "$image" == remote-ops/api:* || "$image" == remote-ops/gateway:* || "$image" == remote-ops/frontend:* ]]; then
     if [[ "${entry[build_mode]}" == online ]]; then
       empty_baseline || fail "online image has baseline fields: $image"
     elif [[ "${entry[build_mode]}" == offline-rebase ]]; then
@@ -113,8 +120,13 @@ while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
 done < "$manifest"
 
 finish_entry
-[[ "$entry_count" == 6 ]] || fail "Manifest must contain exactly six entries"
-[[ -n "$api_tag" && "$api_tag" == "$gateway_tag" ]] || fail "API and Gateway image tags differ or are missing"
+if [[ -n "$frontend_tag" ]]; then
+  [[ "$entry_count" == 8 ]] || fail "Manifest must contain exactly eight entries for FE-004"
+  [[ -n "$api_tag" && "$api_tag" == "$gateway_tag" && "$gateway_tag" == "$frontend_tag" ]] || fail "API, Gateway and Frontend image tags differ or are missing"
+else
+  [[ "$entry_count" == 6 ]] || fail "Manifest must contain exactly six entries"
+  [[ -n "$api_tag" && "$api_tag" == "$gateway_tag" ]] || fail "API and Gateway image tags differ or are missing"
+fi
 
 echo "RESULT: PASS"
 echo "CHECK: image-provenance-$mode"

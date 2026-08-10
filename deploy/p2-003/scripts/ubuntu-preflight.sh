@@ -143,8 +143,15 @@ source_commit_file="$image_dir/SOURCE-COMMIT.txt"
   || fail "offline image Manifest/SHA/source provenance files are missing"
 source_commit="$(tr -d '[:space:]' < "$source_commit_file")"
 [[ "$source_commit" =~ ^[0-9a-fA-F]{40}$ ]] || fail "offline image source commit is not a full SHA"
+frontend_enabled=0
+if grep -q '"image"[[:space:]]*:[[:space:]]*"remote-ops/frontend:' "$manifest"; then
+  frontend_enabled=1
+  expected_image_count=8
+else
+  expected_image_count=6
+fi
 source_commit_count="$(grep -o '"source_commit"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]\{40\}"' "$manifest" | wc -l | tr -d '[:space:]')"
-[[ "$source_commit_count" == 6 ]] || fail "Manifest must bind all six images to source commit"
+[[ "$source_commit_count" == "$expected_image_count" ]] || fail "Manifest must bind all $expected_image_count images to source commit"
 grep -q "\"source_commit\"[[:space:]]*:[[:space:]]*\"$source_commit\"" "$manifest" \
   || fail "Manifest source commit does not match SOURCE-COMMIT.txt"
 expected_manifest_sha="$(awk 'NF {print $1; exit}' "$manifest_sha")"
@@ -159,23 +166,37 @@ mapfile -t actual_archives < <(find "$image_dir" -maxdepth 1 -type f -name '*.ta
   || fail "offline image archives do not match Manifest"
 bash "$ROOT_DIR/scripts/validate-image-provenance.sh" manifest "$manifest" "$source_commit" \
   || fail "offline image provenance contract was rejected"
-if ! python3 - "$manifest" "$(env_value API_IMAGE)" "$(env_value GATEWAY_IMAGE)" <<'PY'
+if (( frontend_enabled )); then
+  image_contract_args=("$manifest" "$(env_value API_IMAGE)" "$(env_value GATEWAY_IMAGE)" "$(env_value FRONTEND_IMAGE)" 1)
+else
+  image_contract_args=("$manifest" "$(env_value API_IMAGE)" "$(env_value GATEWAY_IMAGE)" '' 0)
+fi
+if ! python3 - "${image_contract_args[@]}" <<'PY'
 import json
 import re
 import sys
 
-manifest_path, api_image, gateway_image = sys.argv[1:]
+manifest_path, api_image, gateway_image, frontend_image, frontend_required = sys.argv[1:]
 api_match = re.fullmatch(r"remote-ops/api:([A-Za-z0-9][A-Za-z0-9._-]{0,127})", api_image)
+frontend_match = re.fullmatch(r"remote-ops/frontend:([A-Za-z0-9][A-Za-z0-9._-]{0,127})", frontend_image)
 if api_match is None or gateway_image != f"remote-ops/gateway:{api_match.group(1)}":
+    raise SystemExit(1)
+if frontend_required == "1" and (frontend_match is None or frontend_image != f"remote-ops/frontend:{api_match.group(1)}"):
     raise SystemExit(1)
 with open(manifest_path, encoding="utf-8") as handle:
     entries = json.load(handle)
 images = [entry.get("image") for entry in entries]
 if images.count(api_image) != 1 or images.count(gateway_image) != 1:
     raise SystemExit(1)
+if frontend_required == "1" and images.count(frontend_image) != 1:
+    raise SystemExit(1)
 PY
 then
-  fail "API_IMAGE and GATEWAY_IMAGE must match the frozen offline image Manifest"
+  if (( frontend_enabled )); then
+    fail "API_IMAGE, GATEWAY_IMAGE and FRONTEND_IMAGE must match the frozen offline image Manifest"
+  else
+    fail "API_IMAGE and GATEWAY_IMAGE must match the frozen offline image Manifest"
+  fi
 fi
 echo "CHECK: runtime-image-references-match-manifest"
 
@@ -221,6 +242,11 @@ has_service_network remote-ops-control "$api_networks" || fail "API must join re
 has_service_network api-ingress "$api_networks" || fail "API must join api-ingress"
 has_service_network proxmox-egress "$api_networks" || fail "API must join proxmox-egress"
 if has_service_network guac-backend "$api_networks" || has_service_network rdp-egress "$api_networks" || has_service_network feishu-egress "$api_networks" || has_service_network operator-ingress "$api_networks"; then fail "API must not join Guacamole/operator/Feishu/RDP networks"; fi
+if (( frontend_enabled )); then
+  frontend_networks="$(service_block frontend)"
+  has_service_network frontend-ingress "$frontend_networks" || fail "Frontend must join frontend-ingress"
+  if has_service_network app-db "$frontend_networks" || has_service_network gateway-db "$frontend_networks" || has_service_network remote-ops-control "$frontend_networks" || has_service_network api-ingress "$frontend_networks" || has_service_network gateway-ingress "$frontend_networks" || has_service_network operator-ingress "$frontend_networks" || has_service_network feishu-egress "$frontend_networks" || has_service_network rdp-egress "$frontend_networks" || has_service_network proxmox-egress "$frontend_networks"; then fail "Frontend has an out-of-scope network"; fi
+fi
 api_gateway_priority() {
   local network="$1" expected="$2" actual
   actual="$(awk -v target="$network" '
@@ -284,7 +310,9 @@ network_option() {
   value="${value//[[:space:]]/}"
   printf '%s' "$value"
 }
-for network in api-ingress gateway-ingress operator-ingress; do
+ingress_network_names=(api-ingress gateway-ingress operator-ingress)
+if (( frontend_enabled )); then ingress_network_names+=(frontend-ingress); fi
+for network in "${ingress_network_names[@]}"; do
   ingress_networks="$(network_block "$network")"
   if grep -Eq '^[[:space:]]*internal:[[:space:]]*true[[:space:]]*$' <<<"$ingress_networks"; then
     fail "$network must be non-internal for host port publishing"

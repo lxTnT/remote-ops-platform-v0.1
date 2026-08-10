@@ -9,6 +9,7 @@ param(
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')]
     [string]$ImageTag,
+    [string]$FrontendImage,
     [string]$OutputDirectory = '.\artifacts'
 )
 
@@ -60,7 +61,7 @@ function Copy-DocsByPattern {
 function Normalize-DeploymentText {
     param([string]$Root)
     $files = @(Get-ChildItem -LiteralPath $Root -Recurse -File | Where-Object {
-        $_.Extension -in @('.sh', '.yml', '.yaml', '.conf', '.ps1', '.template') -or $_.Name -like '*.env.example'
+        $_.Extension -in @('.sh', '.yml', '.yaml', '.conf', '.ps1', '.template') -or $_.Name -like '*.env.example' -or $_.Name -like 'Dockerfile*'
     })
     foreach ($file in $files) {
         $text = [IO.File]::ReadAllText($file.FullName)
@@ -71,7 +72,7 @@ function Normalize-DeploymentText {
 function Assert-NoCrlfDeploymentText {
     param([string]$Root)
     $files = @(Get-ChildItem -LiteralPath $Root -Recurse -File | Where-Object {
-        $_.Extension -in @('.sh', '.yml', '.yaml', '.conf', '.ps1', '.template') -or $_.Name -like '*.env.example'
+        $_.Extension -in @('.sh', '.yml', '.yaml', '.conf', '.ps1', '.template') -or $_.Name -like '*.env.example' -or $_.Name -like 'Dockerfile*'
     })
     foreach ($file in $files) {
         $bytes = [IO.File]::ReadAllBytes($file.FullName)
@@ -105,12 +106,16 @@ try {
 
     $manifestFile = Join-Path $imageRoot 'MANIFEST.json'
     $imageManifest = Get-Content -Raw -LiteralPath $manifestFile | ConvertFrom-Json
+    if (-not [string]::IsNullOrWhiteSpace($FrontendImage) -and $FrontendImage -ne "remote-ops/frontend:$ImageTag") {
+        throw 'FrontendImage must use the same ImageTag as API and Gateway'
+    }
     Assert-P2ImageManifest -Entries @($imageManifest) -SourceCommit $sourceCommit `
-        -ApiImage "remote-ops/api:$ImageTag" -GatewayImage "remote-ops/gateway:$ImageTag" `
+        -ApiImage "remote-ops/api:$ImageTag" -GatewayImage "remote-ops/gateway:$ImageTag" -FrontendImage $FrontendImage `
         -ArchiveRoot $imageRoot -GitRepository $repoRoot
 
     Copy-TrackedTree 'backend'
     Copy-TrackedTree 'gateway'
+    if (-not [string]::IsNullOrWhiteSpace($FrontendImage)) { Copy-TrackedTree 'frontend' }
     Copy-TrackedTree 'deploy/p2-003'
     Set-P2PackageImageTag -EnvPath (Join-Path $stageRoot 'deploy/p2-003/.env.example') -ImageTag $ImageTag
     Assert-P2PackageEnvImageManifest `
@@ -124,6 +129,7 @@ try {
     Copy-DocsByPattern 'docs/adr' 'ADR-0043-*.md'
     Copy-DocsByPattern 'docs/adr' 'ADR-0045-*.md'
     Copy-DocsByPattern 'docs/adr' 'ADR-0046-*.md'
+    if (-not [string]::IsNullOrWhiteSpace($FrontendImage)) { Copy-DocsByPattern 'docs/adr' 'ADR-0047-*.md' }
     Copy-DocsByPattern 'docs/tasks' 'P2-003A-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003B-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003C-*.md'
@@ -139,6 +145,11 @@ try {
     # Keep source text ASCII-only here: Windows PowerShell 5.1 can decode a
     # UTF-8 script's non-ASCII path literal using the active legacy code page.
     Copy-DocsByPattern 'docs/development' 'P2-003F-*.md'
+    if (-not [string]::IsNullOrWhiteSpace($FrontendImage)) {
+        Copy-DocsByPattern 'docs/development' 'FE-004-公司Ubuntu受控部署手册.md'
+        Copy-DocsByPattern 'docs/delivery' 'FE-004-DELIVERY-TO-COMPANY.md'
+        Copy-DocsByPattern 'docs/reports' 'FE-004-验收矩阵.md'
+    }
 
     $imageStage = Join-Path $stageRoot 'deploy/p2-003/offline-images'
     New-Item -ItemType Directory -Force -Path $imageStage | Out-Null
@@ -155,13 +166,13 @@ try {
 
     [IO.File]::WriteAllText((Join-Path $stageRoot 'SOURCE-COMMIT.txt'), "$sourceCommit`n", [Text.Encoding]::ASCII)
     $readme = @(
-        "# P2-003 Remote Ops delivery v$Version",
+        $(if ([string]::IsNullOrWhiteSpace($FrontendImage)) { "# P2-003 Remote Ops delivery v$Version" } else { "# FE-004 Remote Ops delivery v$Version" }),
         '',
         "Source Git commit: $sourceCommit",
         'Images are linux/amd64 offline TARs; Ubuntu does not pull or build images.',
         'Guacamole 1.6.0 remains on its separately versioned MySQL 8.0 compatibility boundary.',
         'The extension JAR, catalog, CA and all secrets are checked by preflight and are controlled company inputs.',
-        'Company Ubuntu execution: read docs/delivery/P2-003-DELIVERY-TO-COMPANY.md, then run the deploy script.',
+        $(if ([string]::IsNullOrWhiteSpace($FrontendImage)) { 'Company Ubuntu execution: read docs/delivery/P2-003-DELIVERY-TO-COMPANY.md, then run the deploy script.' } else { 'Company Ubuntu execution: read docs/delivery/FE-004-DELIVERY-TO-COMPANY.md, then run the deploy script.' }),
         'Company browser/Guacamole evidence is PENDING until P2-003E is executed.',
         'Do not add real credentials, hospital data, IPs, tokens, certificates or runtime logs to this package.'
     ) -join [Environment]::NewLine
@@ -178,7 +189,7 @@ try {
         } | Sort-Object
     [IO.File]::WriteAllLines($manifestPath, $manifestRows, $utf8NoBom)
 
-    $bundleName = "P2-003-remote-ops-v$Version.zip"
+    $bundleName = if ([string]::IsNullOrWhiteSpace($FrontendImage)) { "P2-003-remote-ops-v$Version.zip" } else { "FE-004-remote-ops-v$Version.zip" }
     $validator = Join-Path $repoRoot 'tools/validate-delivery-package.ps1'
     if (-not (Test-Path -LiteralPath $validator -PathType Leaf)) {
         throw 'Delivery package validator is unavailable'

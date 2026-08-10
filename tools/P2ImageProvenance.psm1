@@ -14,13 +14,16 @@ function Assert-P2ImageManifest {
         [Parameter(Mandatory = $true)] [string]$SourceCommit,
         [string]$ApiImage,
         [string]$GatewayImage,
+        [string]$FrontendImage,
         [string]$ArchiveRoot,
         [string]$GitRepository
     )
 
     if ($SourceCommit -notmatch '^[0-9a-fA-F]{40}$') { throw 'Manifest source commit is not a full SHA' }
     $Entries = @($Entries)
-    if ($Entries.Count -ne 6) { throw 'Image Manifest must contain exactly six entries' }
+    $hasFrontend = $Entries | Where-Object { [string]$_.image -like 'remote-ops/frontend:*' }
+    $expectedEntryCount = if ($hasFrontend) { 8 } else { 6 }
+    if ($Entries.Count -ne $expectedEntryCount) { throw "Image Manifest must contain exactly $expectedEntryCount entries" }
     if ([string]::IsNullOrWhiteSpace($ApiImage)) {
         $matches = @($Entries | Where-Object { [string]$_.image -like 'remote-ops/api:*' })
         if ($matches.Count -ne 1) { throw 'Image Manifest must contain exactly one API image' }
@@ -31,13 +34,24 @@ function Assert-P2ImageManifest {
         if ($matches.Count -ne 1) { throw 'Image Manifest must contain exactly one Gateway image' }
         $GatewayImage = [string]$matches[0].image
     }
-    if ($ApiImage.Substring($ApiImage.LastIndexOf(':') + 1) -ne $GatewayImage.Substring($GatewayImage.LastIndexOf(':') + 1)) {
+    if ($hasFrontend -and [string]::IsNullOrWhiteSpace($FrontendImage)) {
+        if (@($hasFrontend).Count -ne 1) { throw 'Image Manifest must contain exactly one Frontend image' }
+        $FrontendImage = [string]$hasFrontend.image
+    }
+    $apiTag = $ApiImage.Substring($ApiImage.LastIndexOf(':') + 1)
+    if ($apiTag -ne $GatewayImage.Substring($GatewayImage.LastIndexOf(':') + 1)) {
         throw 'API and Gateway image tags differ'
+    }
+    if ($hasFrontend -and $apiTag -ne $FrontendImage.Substring($FrontendImage.LastIndexOf(':') + 1)) {
+        throw 'API, Gateway and Frontend image tags differ'
     }
     $expected = @(
         $ApiImage, $GatewayImage, 'mysql:8.4', 'mysql:8.0',
         'guacamole/guacamole:1.6.0', 'guacamole/guacd:1.6.0'
     )
+    if ($hasFrontend) {
+        $expected += @($FrontendImage, 'nginx:1.27-alpine')
+    }
     $actual = @($Entries | ForEach-Object { [string]$_.image })
     if (@(Compare-Object $expected $actual).Count -ne 0) { throw 'Image Manifest image set mismatch' }
 
@@ -49,7 +63,7 @@ function Assert-P2ImageManifest {
         if ([string]$entry.archive -notmatch '^[A-Za-z0-9_.-]+\.tar$') { throw "archive name is unsafe for $image" }
         if ([string]$entry.sha256 -notmatch '^[0-9a-f]{64}$') { throw "archive sha256 is invalid for $image" }
 
-        if ($image -eq $ApiImage -or $image -eq $GatewayImage) {
+        if ($image -eq $ApiImage -or $image -eq $GatewayImage -or ($hasFrontend -and $image -eq $FrontendImage)) {
             $mode = [string]$entry.build_mode
             if ($mode -notin @('online', 'offline-rebase')) { throw "custom image build_mode is invalid for $image" }
             if ($mode -eq 'online') {

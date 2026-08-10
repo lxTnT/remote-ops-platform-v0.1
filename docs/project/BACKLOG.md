@@ -82,7 +82,7 @@ Phase 0已按D-024退出：
 | FE-002 | P0 | 普通用户工作空间前端闭环 | Phase 2前端/后端集成任务 | LOCAL_DONE / COMPANY_PENDING | 本机实现、测试、接口合同和审查已通过；公司现场验收统一纳入FE-004最终包 |
 | P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | LOCAL_DONE / COMPANY_PENDING | 本机实现、测试、接口合同和审查已通过；公司现场验收统一纳入FE-004最终包 |
 | FE-003 | P1 | 管理员本地用户管理页面 | Phase 2前端任务 | LOCAL_DONE / COMPANY_PENDING | 本机实现、测试和审查已通过；公司现场验收统一纳入FE-004最终包 |
-| FE-004 | P0 | 正式前端部署与公司联调 | 前端交付/公司执行任务 | READY_FOR_IMPLEMENTATION | 三项功能范围已冻结；负责正式前端离线镜像、同源Nginx路由、统一Compose、唯一ZIP和公司浏览器闭环验收 |
+| FE-004 | P0 | 正式前端部署与公司联调 | 前端交付/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | 正式前端镜像、同源Nginx路由、统一Compose、旧六镜像兼容门禁、离线构建脚本和公司执行手册已完成本机实现/审查；唯一ZIP及公司浏览器闭环仍待个人Docker提供`nginx:1.27-alpine`后冻结生成 |
 
 ## 待用户提供
 

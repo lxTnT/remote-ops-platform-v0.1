@@ -21,6 +21,7 @@ function Set-P2PackageImageTag {
     $text = [IO.File]::ReadAllText($resolved)
     $apiPattern = '(?m)^API_IMAGE=[^\r\n]+$'
     $gatewayPattern = '(?m)^GATEWAY_IMAGE=[^\r\n]+$'
+    $frontendPattern = '(?m)^FRONTEND_IMAGE=[^\r\n]+$'
     if ([regex]::Matches($text, $apiPattern).Count -ne 1) {
         throw 'environment template must contain exactly one API_IMAGE assignment'
     }
@@ -29,6 +30,9 @@ function Set-P2PackageImageTag {
     }
     $text = [regex]::Replace($text, $apiPattern, "API_IMAGE=remote-ops/api:$ImageTag")
     $text = [regex]::Replace($text, $gatewayPattern, "GATEWAY_IMAGE=remote-ops/gateway:$ImageTag")
+    if ([regex]::Matches($text, $frontendPattern).Count -eq 1) {
+        $text = [regex]::Replace($text, $frontendPattern, "FRONTEND_IMAGE=remote-ops/frontend:$ImageTag")
+    }
     [IO.File]::WriteAllText($resolved, $text, (New-Object Text.UTF8Encoding($false)))
 }
 
@@ -49,7 +53,12 @@ function Assert-P2PackageEnvImageManifest {
     $text = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $EnvPath).Path)
     $apiImage = Get-P2PackageEnvValue $text 'API_IMAGE'
     $gatewayImage = Get-P2PackageEnvValue $text 'GATEWAY_IMAGE'
-    foreach ($expected in @($apiImage, $gatewayImage)) {
+    $frontendImage = $null
+    if ([regex]::Matches($text, '(?m)^FRONTEND_IMAGE=[^\r\n]+$').Count -eq 1) {
+        $frontendImage = Get-P2PackageEnvValue $text 'FRONTEND_IMAGE'
+    }
+    foreach ($expected in @($apiImage, $gatewayImage, $frontendImage)) {
+        if ([string]::IsNullOrWhiteSpace($expected)) { continue }
         $matches = @($Entries | Where-Object { [string]$_.image -eq $expected })
         if ($matches.Count -ne 1) {
             throw "environment image reference is not bound exactly once in Manifest: $expected"
@@ -62,6 +71,9 @@ function Assert-P2PackageEnvImageManifest {
     $imageTag = $Matches[1]
     if ($gatewayImage -ne "remote-ops/gateway:$imageTag") {
         throw 'API_IMAGE and GATEWAY_IMAGE are not bound to the same ImageTag'
+    }
+    if ($null -ne $frontendImage -and $frontendImage -ne "remote-ops/frontend:$imageTag") {
+        throw 'API_IMAGE, GATEWAY_IMAGE and FRONTEND_IMAGE are not bound to the same ImageTag'
     }
 }
 

@@ -8,6 +8,7 @@ param(
     [switch]$NoPull,
     [switch]$ForcePull,
     [switch]$OfflineRebase,
+    [switch]$IncludeFrontend,
     [string]$ApiBaselineImage,
     [string]$GatewayBaselineImage
 )
@@ -52,6 +53,43 @@ function Run([string]$File, [string[]]$Arguments) {
 
 function Normalize-ContainerScript([string]$Text) {
     return $Text.Replace("`r`n", "`n").Replace("`r", "`n")
+}
+
+function Build-FrontendAssets([string]$ContextRoot) {
+    $frontendRoot = Join-Path $ContextRoot 'frontend'
+    if (-not (Test-Path -LiteralPath (Join-Path $frontendRoot 'package.json') -PathType Leaf)) {
+        throw 'frozen frontend package.json is missing'
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:VITE_API_BASE_URL)) {
+        throw 'VITE_API_BASE_URL must be empty for the FE-004 same-origin production build'
+    }
+    # npm runs only on the personal build host. The generated dist tree is
+    # temporary build input and is never committed or sent as a source ZIP.
+    Run 'npm.cmd' @('--prefix', $frontendRoot, 'ci', '--ignore-scripts', '--audit=false', '--fund=false')
+    Run 'npm.cmd' @('--prefix', $frontendRoot, 'run', 'build')
+    $dist = Join-Path $frontendRoot 'dist'
+    if (-not (Test-Path -LiteralPath (Join-Path $dist 'index.html') -PathType Leaf)) {
+        throw 'frontend production build did not produce dist/index.html'
+    }
+    if (@(Get-ChildItem -LiteralPath $dist -Recurse -File -Filter '*.map').Count -ne 0) {
+        throw 'frontend production build contains source maps'
+    }
+    $forbidden = Get-ChildItem -LiteralPath $dist -Recurse -File | Select-String -Pattern 'VITE_API_BASE_URL|127\.0\.0\.1|localhost|file:///[A-Za-z]:|[A-Za-z]:\\' -SimpleMatch:$false
+    if ($null -ne $forbidden) {
+        throw 'frontend production build contains a host-specific API/origin or local filesystem reference'
+    }
+}
+
+function Ensure-FrontendBaseImage {
+    $base = 'nginx:1.27-alpine'
+    if (-not (Test-ImagePresent $base)) {
+        if ($NoPull) { throw "required frontend base image is not present locally: $base" }
+        Run 'docker' @('pull', '--platform', 'linux/amd64', $base)
+    }
+    $inspect = Get-ImageInspect $base
+    if ([string]$inspect.Architecture -ne 'amd64' -or [string]$inspect.Os -ne 'linux') {
+        throw "frontend base image is not linux/amd64: $base"
+    }
 }
 
 function Test-ImagePresent([string]$Image) {
@@ -339,9 +377,11 @@ function Assert-TargetUnchanged([string]$Target, [string]$PreviousId, [string]$P
 
 $apiTarget = "remote-ops/api:$ImageTag"
 $gatewayTarget = "remote-ops/gateway:$ImageTag"
+$frontendTarget = "remote-ops/frontend:$ImageTag"
 $transactionId = [guid]::NewGuid().ToString('N')
 $apiStageTarget = "remote-ops/api:p2-003-stage-$transactionId"
 $gatewayStageTarget = "remote-ops/gateway:p2-003-stage-$transactionId"
+$frontendStageTarget = "remote-ops/frontend:p2-003-stage-$transactionId"
 $outParent = Split-Path -Parent $out
 $outLeaf = Split-Path -Leaf $out
 New-Item -ItemType Directory -Force -Path $outParent | Out-Null
@@ -354,13 +394,17 @@ $gatewayBaseline = $null
 $temporary = $null
 $apiPreviousId = Get-OptionalImageId $apiTarget
 $gatewayPreviousId = Get-OptionalImageId $gatewayTarget
+$frontendPreviousId = if ($IncludeFrontend) { Get-OptionalImageId $frontendTarget } else { $null }
 $apiNewId = $null
 $gatewayNewId = $null
+$frontendNewId = $null
 $apiTargetPublished = $false
 $gatewayTargetPublished = $false
+$frontendTargetPublished = $false
 $outputPublished = $false
 $success = $false
 try {
+    if ($IncludeFrontend) { Ensure-FrontendBaseImage }
     if ($OfflineRebase) {
         $buildMode = 'offline-rebase'
         $apiBaseline = Resolve-Baseline $ApiBaselineImage $apiTarget
@@ -379,6 +423,7 @@ try {
         Invoke-TestFailure 'during-validation'
         Assert-RebasedImage $apiStageTarget $apiBaseline '/workspace/backend' '/usr/local/share/remote-ops/backend-source-manifest.json' '/usr/local/bin/remote-ops-app-entrypoint' 'remote-ops-platform-backend' '/usr/local/bin/remote-ops-runtime-env'
         Assert-RebasedImage $gatewayStageTarget $gatewayBaseline '/workspace/gateway' '/usr/local/share/remote-ops/gateway-source-manifest.json' '/usr/local/bin/remote-ops-gateway-entrypoint' 'remote-ops-guacamole-gateway'
+        if ($IncludeFrontend) { Build-FrontendAssets $temporary.context }
     }
     else {
         $temporary = New-P2FrozenSourceContext -Repository $repo -SourceCommit $SourceCommit
@@ -387,11 +432,21 @@ try {
         Invoke-TestFailure 'before-gateway-build'
         Run 'docker' @('buildx','build','--platform','linux/amd64','--file',(Join-Path $contextRoot 'deploy/p2-003/Dockerfile.gateway'),'--build-arg',"SOURCE_COMMIT=$SourceCommit",'--tag',$gatewayStageTarget,'--load',$contextRoot)
         Invoke-TestFailure 'during-validation'
+        if ($IncludeFrontend) { Build-FrontendAssets $contextRoot }
+    }
+
+    if ($IncludeFrontend) {
+        $frontendContext = Join-Path $temporary.context 'frontend'
+        Run 'docker' @('buildx','build','--platform','linux/amd64','--file',(Join-Path $frontendContext 'Dockerfile'),'--build-arg',"SOURCE_COMMIT=$SourceCommit",'--build-arg','BUILD_MODE=online','--tag',$frontendStageTarget,'--load',$frontendContext)
+        Invoke-TestFailure 'after-frontend-build'
     }
 
     $apiNewId = [string](Get-ImageInspect $apiStageTarget).Id
     $gatewayNewId = [string](Get-ImageInspect $gatewayStageTarget).Id
-    foreach ($stageImage in @($apiStageTarget, $gatewayStageTarget)) {
+    if ($IncludeFrontend) { $frontendNewId = [string](Get-ImageInspect $frontendStageTarget).Id }
+    $stageImages = @($apiStageTarget, $gatewayStageTarget)
+    if ($IncludeFrontend) { $stageImages += $frontendStageTarget }
+    foreach ($stageImage in $stageImages) {
         $stageInspect = Get-ImageInspect $stageImage
         if ([string]$stageInspect.Architecture -ne 'amd64' -or [string]$stageInspect.Os -ne 'linux') {
             throw "custom image is not linux/amd64: $stageImage"
@@ -399,7 +454,8 @@ try {
         if ([string]$stageInspect.Config.Labels.'org.opencontainers.image.revision' -ne $SourceCommit) {
             throw "custom image source label mismatch: $stageImage"
         }
-        if ([string]$stageInspect.Config.Labels.'com.remoteops.build.mode' -ne $buildMode) {
+        $expectedMode = if ($IncludeFrontend -and $stageImage -eq $frontendStageTarget) { 'online' } else { $buildMode }
+        if ([string]$stageInspect.Config.Labels.'com.remoteops.build.mode' -ne $expectedMode) {
             throw "custom image build mode label mismatch: $stageImage"
         }
     }
@@ -409,6 +465,7 @@ try {
         'guacamole/guacamole:1.6.0',
         'guacamole/guacd:1.6.0'
     )
+    if ($IncludeFrontend) { $officialImages += 'nginx:1.27-alpine' }
     foreach ($image in $officialImages) {
         if ($ForcePull -or -not (Test-ImagePresent $image)) {
             if ($NoPull) { throw "required image is not present locally: $image" }
@@ -425,6 +482,13 @@ try {
         [pscustomobject]@{ source = $apiNewId; image = $apiTarget; untagged = $true },
         [pscustomobject]@{ source = $gatewayNewId; image = $gatewayTarget; untagged = $true }
     ) + @($officialImages | ForEach-Object { [pscustomobject]@{ source = $_; image = $_; untagged = $false } })
+    if ($IncludeFrontend) {
+        $imagePlans = @(
+            [pscustomobject]@{ source = $apiNewId; image = $apiTarget; untagged = $true },
+            [pscustomobject]@{ source = $gatewayNewId; image = $gatewayTarget; untagged = $true },
+            [pscustomobject]@{ source = $frontendNewId; image = $frontendTarget; untagged = $true }
+        ) + @($officialImages | ForEach-Object { [pscustomobject]@{ source = $_; image = $_; untagged = $false } })
+    }
     $saveIndex = 0
     foreach ($plan in $imagePlans) {
         $safe = $plan.image.Replace('/','_').Replace(':','_')
@@ -437,6 +501,7 @@ try {
         if ($saveIndex -eq 1) {
             Assert-TargetUnchanged $apiTarget $apiPreviousId 'image save'
             Assert-TargetUnchanged $gatewayTarget $gatewayPreviousId 'image save'
+            if ($IncludeFrontend) { Assert-TargetUnchanged $frontendTarget $frontendPreviousId 'image save' }
             Invoke-TestFailure 'during-save'
         }
     }
@@ -453,7 +518,7 @@ try {
         if ($image -like 'remote-ops/*') {
             $imageSource = [string]$inspect.Config.Labels.'org.opencontainers.image.revision'
             if ($imageSource -ne $SourceCommit) { throw "custom image source label mismatch: $image ($imageSource)" }
-            $entryBuildMode = $buildMode
+            $entryBuildMode = if ($image -eq $frontendTarget) { 'online' } else { $buildMode }
             if ($image -eq $apiTarget -and $null -ne $apiBaseline) {
                 $baselineId = $apiBaseline.id
                 $baselineRevision = $apiBaseline.original_revision
@@ -497,6 +562,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $stagingOut 'SOURCE-COMMIT.txt'), "$SourceCommit`n", [Text.Encoding]::ASCII)
     Assert-TargetUnchanged $apiTarget $apiPreviousId 'Manifest generation'
     Assert-TargetUnchanged $gatewayTarget $gatewayPreviousId 'Manifest generation'
+    if ($IncludeFrontend) { Assert-TargetUnchanged $frontendTarget $frontendPreviousId 'Manifest generation' }
     Invoke-TestFailure 'during-manifest'
 
     # Publish stable business tags only after all image saves and provenance
@@ -506,6 +572,10 @@ try {
     $apiTargetPublished = $true
     Run 'docker' @('image', 'tag', $gatewayStageTarget, $gatewayTarget) | Out-Null
     $gatewayTargetPublished = $true
+    if ($IncludeFrontend) {
+        Run 'docker' @('image', 'tag', $frontendStageTarget, $frontendTarget) | Out-Null
+        $frontendTargetPublished = $true
+    }
 
     if (Test-Path -LiteralPath $out) { Move-Item -LiteralPath $out -Destination $backupOut }
     try {
@@ -531,7 +601,10 @@ try {
 finally {
     if (-not $success -and $apiTargetPublished) { Restore-TargetTag $apiTarget $apiPreviousId $apiNewId }
     if (-not $success -and $gatewayTargetPublished) { Restore-TargetTag $gatewayTarget $gatewayPreviousId $gatewayNewId }
-    foreach ($stageImage in @($apiStageTarget, $gatewayStageTarget)) {
+    if (-not $success -and $frontendTargetPublished) { Restore-TargetTag $frontendTarget $frontendPreviousId $frontendNewId }
+    $stageImages = @($apiStageTarget, $gatewayStageTarget)
+    if ($IncludeFrontend) { $stageImages += $frontendStageTarget }
+    foreach ($stageImage in $stageImages) {
         if (Test-ImagePresent $stageImage) { Run 'docker' @('image', 'rm', $stageImage) | Out-Null }
     }
     if (-not $outputPublished -and (Test-Path -LiteralPath $stagingOut)) {

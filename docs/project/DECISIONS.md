@@ -62,6 +62,7 @@
 | D-054 | ACCEPTED（短期例外；r10实现待完成） | P2受控测试短期允许catalog使用`ignore-cert=true` | 仅限公司内网、指定脱敏Windows测试VM、TEST/DEDICATED环境和最小权限账号；必须保持`security=nla`，不适用于医院、预生产或生产。须在源码allowlist、测试和r10包中正式实现，不再允许现场修改Python/Shell或容器挂载；catalog变更仍执行reload、fresh gate和新ticket。受信任证书具备后移除，详见ADR-0046。 |
 | D-055 | ACCEPTED | Phase 2正式前端拆分为FE-002、P2-004、FE-003和FE-004 | P2-003E受控验收页只证明API/Gateway/Guacamole/RDP链路，不是产品前端；FE-001仅含登录、医院目录/详情、远程环境配置和同步状态。先实现FE-002普通用户连接闭环，再实现P2-004管理看板/审计与FE-003用户管理，最后由FE-004统一完成前端镜像、同源部署、单一ZIP和公司联调；范围冻结前不生成正式包。 |
 | D-056 | ACCEPTED（本机实现；公司待验收） | FE-002、P2-004、FE-003 统一进入 FE-004 最终交付 | 三项功能的代码、测试、接口合同和本机审查已完成，统一由 FE-004 冻结部署范围、生成唯一最终ZIP并执行公司浏览器验收；不生成中间交付包，最终包绑定最新完整提交。 |
+| D-057 | ACCEPTED（本机实现；公司待验收） | FE-004正式前端采用专用不可变镜像和同源入口 | 前端使用`remote-ops/frontend:<冻结标签>`专用`linux/amd64`镜像，仅加入`frontend-ingress`，主机端口仅回环发布；Nginx同源代理`/`、`/api/`、`/v1/browser/`、`/guacamole/`，不得静默改为宿主静态文件。FE-004构建需个人电脑本地`npm ci/build`及官方`nginx:1.27-alpine`基础镜像，Ubuntu只离线加载和运行；旧P2-003六镜像包保留兼容路径，FE-004八镜像路径必须显式包含Frontend。唯一ZIP和公司现场浏览器闭环仍待完成。 |
 
 ## 待决策事项
 

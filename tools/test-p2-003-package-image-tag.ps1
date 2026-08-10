@@ -26,13 +26,15 @@ try {
 
     $matchingManifest = @(
         [pscustomobject]@{ image = 'remote-ops/api:p2-003-final-0123456' },
-        [pscustomobject]@{ image = 'remote-ops/gateway:p2-003-final-0123456' }
+        [pscustomobject]@{ image = 'remote-ops/gateway:p2-003-final-0123456' },
+        [pscustomobject]@{ image = 'remote-ops/frontend:p2-003-final-0123456' }
     )
     Assert-P2PackageEnvImageManifest -EnvPath $envPath -Entries $matchingManifest
 
     $mismatchedManifest = @(
         [pscustomobject]@{ image = 'remote-ops/api:p2-003-final-other' },
-        [pscustomobject]@{ image = 'remote-ops/gateway:p2-003-final-other' }
+        [pscustomobject]@{ image = 'remote-ops/gateway:p2-003-final-other' },
+        [pscustomobject]@{ image = 'remote-ops/frontend:p2-003-final-other' }
     )
     $failed = $false
     try { Assert-P2PackageEnvImageManifest -EnvPath $envPath -Entries $mismatchedManifest }
@@ -72,7 +74,8 @@ try {
     $sourceEnv = [IO.File]::ReadAllText((Join-Path $repoRoot 'deploy/p2-003/.env.example'))
     foreach ($placeholder in @(
         'API_IMAGE=remote-ops/api:REPLACE_WITH_FROZEN_IMAGE_TAG',
-        'GATEWAY_IMAGE=remote-ops/gateway:REPLACE_WITH_FROZEN_IMAGE_TAG'
+        'GATEWAY_IMAGE=remote-ops/gateway:REPLACE_WITH_FROZEN_IMAGE_TAG',
+        'FRONTEND_IMAGE=remote-ops/frontend:REPLACE_WITH_FROZEN_IMAGE_TAG'
     )) {
         if (-not $sourceEnv.Contains($placeholder)) { throw "source environment template is not fail-closed: $placeholder" }
     }
