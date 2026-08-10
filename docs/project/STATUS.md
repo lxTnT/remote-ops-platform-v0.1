@@ -115,6 +115,7 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - 2026-08-10 P2-003F缺陷#2完成本机修复：`.env.example` 使用保留占位符，Compose、preflight、Backend/Gateway controlled config 和静态/负向测试均要求三项浏览器 origin 为同一个单一、无路径 HTTPS origin；空值、HTTP、路径、占位符和漂移均 fail closed。公司批准 origin、证书 SAN、Nginx 和真实 browser handoff 仍由P2-003E待验证，R-037保持OPEN。
 - 2026-08-10 P2-003F五项缺陷统一集成完成：保留 admin-cli TTY/bootstrap-admin 防误用、Origin 三变量 HTTPS 一致性门禁、sync-now runtime-env helper、OPERATOR `name` 字段和 API 独立 Proxmox egress；相关 PowerShell 5.1、Bash、Backend/Gateway、Origin、负向和静态门禁在本机通过。首次 Docker daemon 检查不可用；随后仅执行只读 Compose config，未执行真实 Compose/runtime 网络回归；公司现场验证仍为 PENDING。
 - 2026-08-10 生成最新 P2-003 包前发现 Windows PowerShell 将离线重建容器脚本按 CRLF 传递，导致 `cd /\r` 解析失败；已在打包器加入 LF 归一化和静态回归门禁。修复提交后需重新冻结 SHA、重建镜像/Manifest/JAR 和唯一 ZIP；公司现场仍为 PENDING。
+- 2026-08-10 组包时发现本机受控脱敏 `evidence/` 被错误视为待提交变更；已将其加入“本地保留、不得进入 ZIP”的打包白名单，并补充 PowerShell 5.1 回归门禁。
 
 ## 本周建议结果
 

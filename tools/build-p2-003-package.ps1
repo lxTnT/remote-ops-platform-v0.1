@@ -87,8 +87,8 @@ try {
         $line = [string]$_
         if ($line.Length -lt 3) { return $false }
         $path = $line.Substring(3).Replace('\', '/')
-        # These are pre-existing local Codex metadata files and are not package inputs.
-        return ($path -ne 'skills-lock.json' -and $path -notlike '.agents/*')
+        # These are pre-existing local metadata/evidence files and are not package inputs.
+        return ($path -ne 'skills-lock.json' -and $path -notlike '.agents/*' -and $path -notlike 'evidence/*')
     })
     if ($unexpectedChanges.Count -ne 0) {
         throw "Worktree is not frozen; commit or remove package-relevant changes: $($unexpectedChanges -join '; ')"

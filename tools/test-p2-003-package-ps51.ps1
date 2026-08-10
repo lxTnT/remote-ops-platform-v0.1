@@ -12,6 +12,9 @@ if (-not $text.Contains("Copy-DocsByPattern 'docs/development' 'P2-003F-*.md'"))
 if ($text.Contains("Copy-TrackedFile 'docs/development/P2-003F-")) {
     throw 'P2-003F company runbook uses a source-level path literal'
 }
+if (-not $text.Contains("$path -notlike 'evidence/*'")) {
+    throw 'local evidence is not excluded from package inputs'
+}
 
 $matches = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'docs/development') -File |
     Where-Object { $_.Name -like 'P2-003F-*.md' })

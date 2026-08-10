@@ -46,6 +46,7 @@
 | R-038 | API 容器没有 Proxmox 出口网络，主机可达性不能传递到容器 | 高 | 高 | 公司脱敏证据显示主机到 Proxmox TCP 可达，但 API refresh 超时并返回 `PROXMOX_UNAVAILABLE` | P2-003F 缺陷 #4 增加仅 API 成员的独立 `proxmox-egress`，并由静态/preflight/runtime 门禁检查；公司 Ubuntu 需重新部署并取得 IT/主机防火墙 Proxmox egress 脱敏证据，证据前保持 OPEN | OPEN |
 | R-039 | 五项缺陷的本机统一集成尚未取得公司现场证据 | 高 | 中 | 独立 worktree 的静态、脚本和应用测试不能证明公司 Docker runtime、IT egress、批准 Origin、真实 Base 同步或 Guacamole 闭环 | 保留本机 PASS 与公司 PENDING 的边界；后续仅按统一集成提交后的最新 SHA 重建包，在公司 Ubuntu 重新执行 preflight/deploy/status/validate，并收集脱敏 IT、Origin、Base、浏览器和 Proxmox 证据；未取得证据前保持 PENDING | OPEN |
 | R-040 | Windows PowerShell 多行 Docker 命令的 CRLF 破坏离线镜像重建 | 中 | 高 | 个人电脑工作树中的 `.ps1` 使用 CRLF，容器脚本首行被解析为 `cd /\r`，离线重建失败 | 打包器在 Docker 执行前统一将受控容器脚本归一化为 LF，并增加回归门禁；修复后的提交必须重新冻结、重建镜像和唯一 ZIP | MITIGATED |
+| R-041 | 受控公司回传 evidence 被误判为工作树变更 | 中 | 中 | 本机保留的脱敏 `evidence/` 未跟踪材料阻断正式包生成 | 将 evidence 明确列为不进入 ZIP 的本地材料并加入打包器白名单；包内继续执行敏感扫描和文件边界校验 | MITIGATED |
 
 ## 风险评审规则
 
