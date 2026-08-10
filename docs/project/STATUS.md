@@ -1,9 +1,9 @@
 # 项目状态
 
-更新时间：2026-08-08
+更新时间：2026-08-10
 总体状态：Phase 0 PASS WITH FOLLOW-UP（已退出）
 当前阶段：Phase 2 — 工作空间闭环（P2-003E公司执行待启动）
-健康度：黄色（P2-003F与P2-003G本机开发、复审和冻结前门禁已通过；P2-003G显式断网继承重建路径已实构验证。当前ZIP仅为候选物，因本次项目台账/知识库提交会改变完整源码SHA，不得用于公司执行；必须绑定本次提交后的最新SHA重建镜像并只生成一个最终ZIP。P2-003E为`IN_PROGRESS / PENDING_COMPANY_EXECUTION`，公司Ubuntu/IT证据及真实Guacamole闭环仍为PENDING）
+健康度：黄色（P2-003F五项公司验证缺陷已从`2bccd6a`在独立worktree完成统一本机集成；公司Ubuntu/IT证据、真实Base同步和Guacamole闭环仍待验证。当前未生成ZIP/TAR/Manifest或正式镜像包；后续若进入发布流程，必须绑定本次统一集成提交后的最新SHA重建并只生成一个最终ZIP。P2-003E为`IN_PROGRESS / PENDING_COMPANY_REVALIDATION`，不得写成现场通过）
 
 ## 已完成
 
@@ -98,17 +98,25 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
   reload，`validate` 使用独立 tmpfs MySQL 8.4 从空库迁移并由生产 CLI 证明 fail closed。
   最终累计规格与规范双轴审查均PASS；本机静态/负向门禁、后端165 passed/11 skipped、
   Gateway 29 passed/1 skipped、当前源码Java `clean test package`、Backend与Gateway真实临时
-  MySQL 8.4门禁均通过。P2-003F关闭为DONE；唯一最终包、公司Ubuntu、IT证据和真实
-  Guacamole闭环仍为PENDING，由P2-003E继续执行。
+  MySQL 8.4门禁均通过。P2-003F五项公司验证缺陷已完成本机统一集成；公司验证、唯一最终包、
+  公司Ubuntu、IT证据和真实Guacamole闭环仍为PENDING，由P2-003E继续执行。
+- 2026-08-10 P2-003F 缺陷 #4：公司脱敏证据确认 Ubuntu 主机到 Proxmox TCP 可达，
+  但 API 容器无 Proxmox 出口网络而 refresh 超时。本机已增加仅 API 成员的独立
+  `proxmox-egress`（非 internal bridge、masquerade=true、ICC=false），并补齐
+  Compose/preflight/静态/负向/runtime 元数据门禁和独立 Proxmox egress 证据变量。
+  当前记录为“本机修复完成、公司 Ubuntu/IT 验证待定”；不改变 P2-003E 的待验证状态，
+  不把 Docker 成员检查写成主机防火墙 allowlist 通过。
 - 2026-08-08 P2-003G解决冻结后Docker Hub无法取得Python基础镜像的发布阻断：默认在线
   Dockerfile保持不变；显式离线继承路径已用可追溯历史API/Gateway基线完成真实断网重建，
   当前依赖specifier、`pip check`、tracked源码/迁移/入口集合与哈希、import来源、
   linux/amd64、镜像labels、六个TAR和Manifest/SHA均通过本机门禁。D-043/ADR-0042已接受，
   R-035降为MITIGATED；本任务未生成ZIP，正式包仍必须绑定最终冻结提交唯一生成。
 - P2-003G现为本机开发`DONE`。后续组包验证产生的ZIP只是候选；本次台账提交后其源码绑定立即过期，必须按新SHA重建后才能进入P2-003E公司执行。
+- 2026-08-10 P2-003F缺陷#2完成本机修复：`.env.example` 使用保留占位符，Compose、preflight、Backend/Gateway controlled config 和静态/负向测试均要求三项浏览器 origin 为同一个单一、无路径 HTTPS origin；空值、HTTP、路径、占位符和漂移均 fail closed。公司批准 origin、证书 SAN、Nginx 和真实 browser handoff 仍由P2-003E待验证，R-037保持OPEN。
+- 2026-08-10 P2-003F五项缺陷统一集成完成：保留 admin-cli TTY/bootstrap-admin 防误用、Origin 三变量 HTTPS 一致性门禁、sync-now runtime-env helper、OPERATOR `name` 字段和 API 独立 Proxmox egress；相关 PowerShell 5.1、Bash、Backend/Gateway、Origin、负向和静态门禁在本机通过。首次 Docker daemon 检查不可用；随后仅执行只读 Compose config，未执行真实 Compose/runtime 网络回归；公司现场验证仍为 PENDING。
 
 ## 本周建议结果
 
 - 完成 P2-001 本地实现、审查、自动化验证及公司 MySQL 8.4 现场门禁。
-- P2-003D/生产扩展的既有本机实现、ZIP校验器、网络成员误报修复和D-036/D-037/D-039仍保留有效部分；任何旧候选包均作废。P2-003F范围、代码、本机回归及项目经理累计复审已完成；当前冻结最新主线并只生成一个最终ZIP，随后进入P2-003E公司验收，P2-004保持待启动。
+- P2-003D/生产扩展的既有本机实现、ZIP校验器、网络成员误报修复和D-036/D-037/D-039仍保留有效部分；任何旧候选包均作废。P2-003F五项缺陷已完成本机统一集成，但公司验证仍待定；当前不得生成或传输ZIP，后续需按统一集成提交后的最新SHA重建并取得公司证据，再进入P2-003E公司验收，P2-004保持待启动。
 - 持续维护 D-024 FOLLOW-UP、P2-002/P2-003 外部适配器门禁和正式上架网络复验清单。

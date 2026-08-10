@@ -1,6 +1,6 @@
 # 项目风险登记册
 
-更新时间：2026-08-08
+更新时间：2026-08-10
 
 概率/影响：高、中、低
 
@@ -42,6 +42,9 @@
 | R-034 | NLA启用的Windows测试VM没有受控最小权限认证材料，导致Guacamole闭环在网络通过后仍无法真实RDP | 高 | 高 | catalog仅含hostname/port，或使用共享广权限账号、关闭NLA、将密码暴露给API/浏览器/Git | D-042/P2-003F：公司侧只读catalog/Secret保存最小测试账号`username`/`password`/可选`domain`及`security=nla`；readiness只验证参数名和值存在且不输出值；公司IT负责账号来源、轮换、停用和清理。未取得脱敏闭环证据前保持OPEN | OPEN |
 | R-035 | Docker Hub不可达导致冻结后的P2-003业务镜像无法从正式Python基础镜像重建 | 高 | 高 | `python:3.12-slim`元数据/层获取失败，而旧业务镜像仍在本机 | D-043/ADR-0042的显式断网继承重建已完成真实实构；拒绝retag和不可追溯基线，验证当前依赖、源码覆盖、import、架构及双重provenance。默认在线路径仍保留，正式ZIP仍须按最终冻结提交重建 | MITIGATED |
 | R-036 | P2-003候选ZIP与最新项目台账提交不同SHA | 高 | 高 | 台账/知识库更新后仍传输或执行旧候选ZIP，其`SOURCE-COMMIT.txt`、镜像labels和仓库HEAD不一致 | 按D-033/D-044立即将当前ZIP标记为候选且禁止公司使用；本次提交后重建全部镜像、Manifest、JAR和唯一ZIP，组包/包校验必须与最新完整SHA一致后才关闭 | OPEN |
+| R-037 | P2-003旧 `.env` 的浏览器 origin 为空或三项漂移，导致 Cookie 写操作 403 或 browser handoff 被拒绝 | 高 | 高 | 旧模板允许 `APP_CORS_ORIGINS=[]`、`GATEWAY_BROWSER_ALLOWED_ORIGINS=[]` 或空 `GATEWAY_GUACAMOLE_BROWSER_ORIGIN`；应用路径虽可能拒绝请求，但启动前没有统一发现配置漂移 | D-045/ADR-0041补齐单一、无路径 HTTPS origin 契约；Compose 必填插值、preflight 和 Backend/Gateway controlled config 均 fail closed，模板只含保留占位符；本机测试 PASS，真实批准 origin、证书 SAN、Nginx 和 handoff 证据仍由 P2-003E 待验证 | OPEN |
+| R-038 | API 容器没有 Proxmox 出口网络，主机可达性不能传递到容器 | 高 | 高 | 公司脱敏证据显示主机到 Proxmox TCP 可达，但 API refresh 超时并返回 `PROXMOX_UNAVAILABLE` | P2-003F 缺陷 #4 增加仅 API 成员的独立 `proxmox-egress`，并由静态/preflight/runtime 门禁检查；公司 Ubuntu 需重新部署并取得 IT/主机防火墙 Proxmox egress 脱敏证据，证据前保持 OPEN | OPEN |
+| R-039 | 五项缺陷的本机统一集成尚未取得公司现场证据 | 高 | 中 | 独立 worktree 的静态、脚本和应用测试不能证明公司 Docker runtime、IT egress、批准 Origin、真实 Base 同步或 Guacamole 闭环 | 保留本机 PASS 与公司 PENDING 的边界；后续仅按统一集成提交后的最新 SHA 重建包，在公司 Ubuntu 重新执行 preflight/deploy/status/validate，并收集脱敏 IT、Origin、Base、浏览器和 Proxmox 证据；未取得证据前保持 PENDING | OPEN |
 
 ## 风险评审规则
 

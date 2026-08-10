@@ -28,6 +28,27 @@ function Test-SyncWorkerTopology([string]$Text) {
     return $block -match 'networks:\s*\[app-db, feishu-egress\]'
 }
 
+function Test-ApiTopology([string]$Text) {
+    $block = [regex]::Match($Text, '(?ms)^  api:\r?\n.*?(?=^  [A-Za-z0-9_-]+:\r?$|^  sync-worker:)').Value
+    if ([string]::IsNullOrWhiteSpace($block)) { return $false }
+    return $block -match 'networks:\s*\[app-db, remote-ops-control, api-ingress, proxmox-egress\]'
+}
+
+function Test-ProxmoxTopology([string]$Text) {
+    if (-not (Test-ApiTopology $Text)) { return $false }
+    return [regex]::Matches($Text, 'networks:\s*\[[^\]]*proxmox-egress[^\]]*\]').Count -eq 1
+}
+
+function Test-ProxmoxNetworkBlock([string]$Block) {
+    if ([string]::IsNullOrWhiteSpace($Block)) { return $false }
+    if ($Block -notmatch '(?m)^\s+internal:\s*false\s*$') { return $false }
+    if ($Block -match '(?m)^\s+internal:\s*true\s*$') { return $false }
+    if ($Block -notmatch '(?m)^\s+driver:\s*bridge\s*$') { return $false }
+    if ($Block -notmatch '(?m)^\s+com\.docker\.network\.bridge\.enable_ip_masquerade:\s*["'']?true["'']?\s*$') { return $false }
+    if ($Block -notmatch '(?m)^\s+com\.docker\.network\.bridge\.enable_icc:\s*["'']?false["'']?\s*$') { return $false }
+    return $true
+}
+
 # This validator must parse identically in Windows PowerShell 5.1.  Keep its
 # source ASCII-only; runtime payload values are exercised through a UTF-8 env
 # file instead of embedding non-ASCII literals in this script.
@@ -39,7 +60,21 @@ if (@($selfBytes | Where-Object { $_ -gt 127 }).Count -ne 0) {
 if (-not (Test-Path $compose)) { Fail 'compose file is missing' }
 if (-not (Test-Path $EnvFile)) { Fail 'environment template is missing' }
 $envText = Get-Content -Raw -LiteralPath (Resolve-Path $EnvFile)
-foreach ($egressVariable in @('P2_003_INGRESS_EGRESS_EVIDENCE_FILE', 'P2_003_FEISHU_EGRESS_EVIDENCE_FILE', 'P2_003_RDP_EGRESS_EVIDENCE_FILE')) {
+$browserOriginValidator = Join-Path $deployDir 'scripts\validate-browser-origin.py'
+$ubuntuPreflightScript = Join-Path $deployDir 'scripts\ubuntu-preflight.sh'
+foreach ($originFile in @($browserOriginValidator, $ubuntuPreflightScript)) {
+    if (-not (Test-Path -LiteralPath $originFile -PathType Leaf)) { Fail "browser-origin gate file is missing: $originFile" }
+}
+$browserOriginValidatorText = Get-Content -Raw -LiteralPath $browserOriginValidator
+$ubuntuPreflightText = Get-Content -Raw -LiteralPath $ubuntuPreflightScript
+foreach ($originContract in @('APP_CORS_ORIGINS', 'GATEWAY_BROWSER_ALLOWED_ORIGINS', 'GATEWAY_GUACAMOLE_BROWSER_ORIGIN', 'urlsplit', 'https', 'PLACEHOLDER_MARKERS', 'values must match exactly')) {
+    if ($browserOriginValidatorText -notmatch [regex]::Escape($originContract)) { Fail "browser-origin validator contract is missing: $originContract" }
+}
+if ($ubuntuPreflightText -notmatch 'validate-browser-origin\.py') { Fail 'Ubuntu preflight must run the browser-origin validator' }
+foreach ($originVariable in @('APP_CORS_ORIGINS', 'GATEWAY_BROWSER_ALLOWED_ORIGINS', 'GATEWAY_GUACAMOLE_BROWSER_ORIGIN')) {
+    if ($envText -notmatch [regex]::Escape($originVariable)) { Fail "browser-origin variable is missing from the environment template: $originVariable" }
+}
+foreach ($egressVariable in @('P2_003_INGRESS_EGRESS_EVIDENCE_FILE', 'P2_003_FEISHU_EGRESS_EVIDENCE_FILE', 'P2_003_RDP_EGRESS_EVIDENCE_FILE', 'P2_003_PROXMOX_EGRESS_EVIDENCE_FILE')) {
     if ($envText -notmatch "(?m)^$egressVariable=") { Fail "$egressVariable is missing from the environment template" }
 }
 foreach ($fixtureVariable in @('P2_003E_FIXTURE_FILE', 'APP_PROXMOX_TIMEOUT_SECONDS', 'APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS', 'APP_FEISHU_BASE_FIELD_MAPPING', 'APP_FEISHU_SYNC_PAGE_SIZE', 'APP_FEISHU_SYNC_TIMEOUT_SECONDS', 'APP_FEISHU_SYNC_MAX_RETRIES', 'APP_FEISHU_SYNC_INTERVAL_SECONDS', 'APP_P2_003E_ACCEPTANCE_UI_ENABLED', 'APP_P2_003E_ACCEPTANCE_GATE_TTL_SECONDS')) {
@@ -63,7 +98,7 @@ foreach ($fixtureContract in @('--profile acceptance', 'p2-003e-readiness', '--n
 }
 if ($fixturePrecheckText -match 'SELECT |mysql_scalar|app-mysql') { Fail 'P2-003E Shell precheck must not query the database directly' }
 $deployGitIgnore = Get-Content -Raw -LiteralPath (Join-Path $deployDir '.gitignore')
-if ($deployGitIgnore -notmatch '(?m)^runtime/p2-003e-fixture\.env$') { Fail 'P2-003E company fixture is not ignored' }
+if ($deployGitIgnore -notmatch '(?m)^runtime/p2-003e-fixture\.env\r?$') { Fail 'P2-003E company fixture is not ignored' }
 $composeText = Get-Content -Raw -LiteralPath $compose
 $textExtensions = @('.yml', '.yaml', '.env', '.example', '.sh', '.ps1', '.md', '.json', '.txt')
 $allFiles = Get-ChildItem -LiteralPath $deployDir -Recurse -File | Where-Object {
@@ -107,7 +142,7 @@ if ($runtimeValidateText -notmatch '(?ms)^host_port_bindings\(\).*?HostConfig\.P
 foreach ($serviceNetworkAssertion in @(
     'assert_network_set app-mysql app-db',
     'assert_network_set app-migrate app-db',
-    'assert_network_set api app-db api-ingress remote-ops-control',
+    'assert_network_set api app-db api-ingress proxmox-egress remote-ops-control',
     'assert_network_set sync-worker app-db feishu-egress',
     'assert_network_set revoke-worker app-db remote-ops-control',
     'assert_network_set gateway-db gateway-db',
@@ -153,8 +188,8 @@ foreach ($needle in @('--filter "label=com.docker.compose.project=${project_name
 }
 if ($runtimeValidateText -notmatch 'extension_network="\$\(network_name_for guac-extension-control\)"') { Fail 'extension network must use project-scoped network_name_for' }
 if ($runtimeValidateText -notmatch 'assert_ingress_network\(\)') { Fail 'ingress network assertion helper is missing' }
-if ($runtimeValidateText -notmatch 'assert_controlled_egress_network\(\)' -or $runtimeValidateText -notmatch 'assert_controlled_egress_network feishu-egress sync-worker' -or $runtimeValidateText -notmatch 'assert_controlled_egress_network rdp-egress guacd') { Fail 'controlled egress runtime network gate is missing' }
-foreach ($evidenceVariable in @('P2_003_FEISHU_EGRESS_EVIDENCE_FILE', 'P2_003_RDP_EGRESS_EVIDENCE_FILE')) {
+if ($runtimeValidateText -notmatch 'assert_controlled_egress_network\(\)' -or $runtimeValidateText -notmatch 'assert_controlled_egress_network feishu-egress sync-worker' -or $runtimeValidateText -notmatch 'assert_controlled_egress_network rdp-egress guacd' -or $runtimeValidateText -notmatch 'assert_controlled_egress_network proxmox-egress api') { Fail 'controlled egress runtime network gate is missing' }
+foreach ($evidenceVariable in @('P2_003_FEISHU_EGRESS_EVIDENCE_FILE', 'P2_003_RDP_EGRESS_EVIDENCE_FILE', 'P2_003_PROXMOX_EGRESS_EVIDENCE_FILE')) {
     if ($runtimeValidateText -notmatch [regex]::Escape($evidenceVariable)) { Fail "runtime egress evidence contract is missing: $evidenceVariable" }
 }
 
@@ -179,7 +214,7 @@ if ($gatewayBlock -match 'guac-backend') { Fail 'gateway joins guac-backend' }
 if ($gatewayBlock -notmatch 'networks:\s*\[gateway-db, remote-ops-control, guac-extension-control, gateway-ingress\]') { Fail 'gateway network set is not exact' }
 $apiBlock = [regex]::Match($composeText, '(?ms)^  api:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^  sync-worker:)').Value
 if ([string]::IsNullOrWhiteSpace($apiBlock)) { Fail 'api service block is missing' }
-if ($apiBlock -notmatch 'networks:\s*\[app-db, remote-ops-control, api-ingress\]') { Fail 'api network set is not exact' }
+if (-not (Test-ProxmoxTopology $composeText)) { Fail 'api/proxmox-egress network topology is not exact' }
 foreach ($proxmoxRuntimeVariable in @('APP_PROXMOX_TIMEOUT_SECONDS', 'APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS')) {
     if ($apiBlock -notmatch [regex]::Escape($proxmoxRuntimeVariable)) { Fail "api does not forward $proxmoxRuntimeVariable" }
 }
@@ -232,12 +267,29 @@ foreach ($networkName in @('api-ingress', 'gateway-ingress', 'operator-ingress')
     if ($networkBlock -notmatch '(?m)^\s+com\.docker\.network\.bridge\.enable_ip_masquerade:\s*["'']?false["'']?\s*$') { Fail "$networkName must disable bridge IP masquerading" }
     if ($networkBlock -notmatch '(?m)^\s+com\.docker\.network\.bridge\.enable_icc:\s*["'']?false["'']?\s*$') { Fail "$networkName must disable bridge inter-container connectivity" }
 }
-foreach ($networkName in @('feishu-egress', 'rdp-egress')) {
+foreach ($networkName in @('feishu-egress', 'rdp-egress', 'proxmox-egress')) {
     $networkBlock = [regex]::Match($composeText, "(?ms)^  ${networkName}:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:|^secrets:)").Value
     if ([string]::IsNullOrWhiteSpace($networkBlock)) { Fail "$networkName network definition is missing" }
     if ($networkBlock -match '(?m)^\s+internal:\s*true\s*$') { Fail "$networkName must be non-internal" }
     if ($networkBlock -notmatch '(?m)^\s+com\.docker\.network\.bridge\.enable_ip_masquerade:\s*["'']?true["'']?\s*$') { Fail "$networkName must explicitly enable bridge IP masquerading" }
     if ($networkBlock -notmatch '(?m)^\s+com\.docker\.network\.bridge\.enable_icc:\s*["'']?false["'']?\s*$') { Fail "$networkName must disable bridge inter-container connectivity" }
+    if ($networkBlock -notmatch '(?m)^\s+driver:\s*bridge\s*$') { Fail "$networkName must use the bridge driver" }
+}
+$proxmoxNetworkBlock = [regex]::Match($composeText, '(?ms)^  proxmox-egress:\r?\n.*?(?=^  [A-Za-z0-9_-]+:\r?$|^volumes:|^secrets:)').Value
+if (-not (Test-ProxmoxNetworkBlock $proxmoxNetworkBlock)) { Fail 'proxmox-egress network properties are not fail-closed' }
+$proxmoxMembershipDeclarations = [regex]::Matches($composeText, 'networks:\s*\[[^\]]*proxmox-egress[^\]]*\]').Count
+if ($proxmoxMembershipDeclarations -ne 1) { Fail 'proxmox-egress must have exactly one service member declaration' }
+if (Test-ApiTopology ($composeText.Replace('networks: [app-db, remote-ops-control, api-ingress, proxmox-egress]', 'networks: [app-db, remote-ops-control, api-ingress]'))) { Fail 'api missing-Proxmox-egress negative regression was not detected' }
+$wrongProxmoxMember = $composeText.Replace('networks: [app-db, feishu-egress]', 'networks: [app-db, feishu-egress, proxmox-egress]')
+if (Test-ProxmoxTopology $wrongProxmoxMember) { Fail 'wrong Proxmox-egress member negative regression was not detected' }
+$lineBreak = [Environment]::NewLine
+$badProxmoxBlocks = @(
+    $proxmoxNetworkBlock.Replace('    driver: bridge', "    internal: true$lineBreak    driver: bridge"),
+    $proxmoxNetworkBlock.Replace('com.docker.network.bridge.enable_ip_masquerade: "true"', 'com.docker.network.bridge.enable_ip_masquerade: "false"'),
+    $proxmoxNetworkBlock.Replace('com.docker.network.bridge.enable_icc: "false"', 'com.docker.network.bridge.enable_icc: "true"')
+)
+foreach ($badProxmoxBlock in $badProxmoxBlocks) {
+    if (Test-ProxmoxNetworkBlock $badProxmoxBlock) { Fail 'invalid Proxmox-egress network property negative regression was not detected' }
 }
 if ($apiBlock -notmatch 'ports:\s*\["127\.0\.0\.1:\$\{API_BIND_PORT:-8010\}:8443"\]') { Fail 'api must publish loopback-only host port' }
 if ($gatewayBlock -notmatch 'ports:\s*\["127\.0\.0\.1:\$\{GATEWAY_BIND_PORT:-8090\}:8443"\]') { Fail 'gateway must publish loopback-only host port' }
@@ -257,8 +309,39 @@ foreach ($secretName in @('gateway_key','control_key','event_key')) {
 $ubuntuDeployScript = Get-Content -Raw -LiteralPath (Join-Path $deployDir 'scripts\ubuntu-deploy.sh')
 if ($ubuntuDeployScript -notmatch '--project-name "\$project_name"') { Fail 'ubuntu deploy script must pin the Compose project name' }
 if ($ubuntuDeployScript -notmatch 'p2-003e-precheck') { Fail 'ubuntu deploy script must expose the P2-003E precheck action' }
-foreach ($syncContract in @('--pull never --no-build --no-deps --force-recreate sync-worker', 'exec -T sync-worker python -m app.tasks.feishu_sync')) {
+if ($ubuntuDeployScript -notmatch '\[\[ ! -t 0 \|\| ! -t 1 \]\]') { Fail 'bootstrap-admin must fail closed without real stdin/stdout TTYs' }
+if ($ubuntuDeployScript -notmatch '--profile admin run --rm --interactive --tty admin-cli') { Fail 'bootstrap-admin must explicitly allocate interactive Compose TTY' }
+if ($ubuntuDeployScript -match '(?im)(--password|\bPASSWORD\s*=)') { Fail 'bootstrap host script must not accept a password through CLI or environment' }
+$adminCliBlock = [regex]::Match($composeText, '(?ms)^  admin-cli:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:|^networks:|^secrets:)').Value
+if ([string]::IsNullOrWhiteSpace($adminCliBlock)) { Fail 'profile-only admin bootstrap service is missing' }
+foreach ($adminTtyContract in @('stdin_open: true', 'tty: true', 'bootstrap-admin', '--username", "admin')) {
+    if ($adminCliBlock -notmatch [regex]::Escape($adminTtyContract)) { Fail "admin bootstrap TTY contract is missing: $adminTtyContract" }
+}
+$appRuntimeDeployScript = Get-Content -Raw -LiteralPath (Join-Path $scriptRoot '..\deploy\app-runtime\scripts\ubuntu-deploy.sh')
+if ($appRuntimeDeployScript -notmatch '\[\[ ! -t 0 \|\| ! -t 1 \]\]') { Fail 'app-runtime bootstrap-admin must fail closed without real TTYs' }
+if ($appRuntimeDeployScript -notmatch 'exec --interactive --tty api python -m app\.cli bootstrap-admin --username admin') { Fail 'app-runtime bootstrap-admin must explicitly allocate interactive Compose TTY' }
+if ($appRuntimeDeployScript -match '(?im)(--password|\bPASSWORD\s*=)') { Fail 'app-runtime bootstrap host script must not accept a password through CLI or environment' }
+foreach ($syncContract in @('--pull never --no-build --no-deps --force-recreate sync-worker', 'exec -T sync-worker /usr/local/bin/remote-ops-runtime-env', 'python -m app.tasks.feishu_sync')) {
     if ($ubuntuDeployScript -notmatch [regex]::Escape($syncContract)) { Fail "controlled manual sync contract is missing: $syncContract" }
+}
+if ($ubuntuDeployScript -match 'exec\s+-T\s+sync-worker\s+python\s+-m\s+app\.tasks\.feishu_sync') { Fail 'sync-now must not bypass the runtime environment helper' }
+$runtimeEnvScript = Join-Path $deployDir 'scripts\runtime-env.sh'
+$appEntrypointScript = Join-Path $deployDir 'scripts\app-entrypoint.sh'
+$appDockerfile = Join-Path $deployDir 'Dockerfile.app'
+foreach ($requiredRuntimeFile in @($runtimeEnvScript, $appEntrypointScript, $appDockerfile)) {
+    if (-not (Test-Path -LiteralPath $requiredRuntimeFile -PathType Leaf)) { Fail "runtime environment delivery file is missing: $requiredRuntimeFile" }
+}
+$runtimeEnvText = Get-Content -Raw -LiteralPath $runtimeEnvScript
+$appEntrypointText = Get-Content -Raw -LiteralPath $appEntrypointScript
+$appDockerfileText = Get-Content -Raw -LiteralPath $appDockerfile
+foreach ($runtimeContract in @('load_database_and_feishu_runtime_env', 'APP_DATABASE_URL=', 'url_encode', '/run/secrets/app_db_password', '/run/secrets/feishu_app_secret', '/run/secrets/feishu_base_app_token', 'exec "$@"')) {
+    if ($runtimeEnvText -notmatch [regex]::Escape($runtimeContract)) { Fail "runtime environment helper contract is missing: $runtimeContract" }
+}
+if ($runtimeEnvText -match '(?i)(echo|printf).*APP_DATABASE_URL|APP_FEISHU_APP_SECRET.*echo|APP_FEISHU_BASE_APP_TOKEN.*echo') { Fail 'runtime environment helper may print a secret' }
+if ($appEntrypointText -notmatch '\. /usr/local/bin/remote-ops-runtime-env' -or $appEntrypointText -notmatch 'load_database_and_feishu_runtime_env') { Fail 'API entrypoint must reuse the shared runtime environment helper' }
+if ($runtimeEnvText -match 'ssl-certfile|ssl-keyfile') { Fail 'runtime environment helper must not inject API TLS arguments' }
+foreach ($dockerContract in @('COPY deploy/p2-003/scripts/runtime-env.sh /usr/local/bin/remote-ops-runtime-env', 'chmod 0555 /usr/local/bin/remote-ops-app-entrypoint /usr/local/bin/remote-ops-runtime-env')) {
+    if ($appDockerfileText -notmatch [regex]::Escape($dockerContract)) { Fail "API image runtime helper contract is missing: $dockerContract" }
 }
 foreach ($catalogReloadContract in @('reload-guacamole-catalog', '--pull never --no-build --no-deps --force-recreate guacamole', 'CHECK: guacamole-catalog-reloaded', 'curl --noproxy')) {
     if ($ubuntuDeployScript -notmatch [regex]::Escape($catalogReloadContract)) { Fail "controlled Guacamole catalog reload contract is missing: $catalogReloadContract" }
@@ -288,7 +371,6 @@ foreach ($forbiddenValidationInput in @('app-mysql-data', 'feishu_app_secret', '
     if ($emptyMysqlBlock -match [regex]::Escape($forbiddenValidationInput) -or $emptyValidatorBlock -match [regex]::Escape($forbiddenValidationInput)) { Fail "empty-data validation receives forbidden input: $forbiddenValidationInput" }
 }
 if ($composeText -notmatch '(?ms)^  p2-003e-readiness:.*?profiles:\s*\["?acceptance"?\]') { Fail 'profile-only application readiness service is missing' }
-if ($composeText -notmatch '(?ms)^  admin-cli:.*?profiles:\s*\["?admin"?\]') { Fail 'profile-only admin bootstrap service is missing' }
 
 $nginxTemplate = Join-Path $deployDir 'nginx\remote-ops-p2-003.conf.template'
 $nginxReadme = Join-Path $deployDir 'nginx\README.md'
@@ -362,10 +444,24 @@ if ($extensionClientText -notmatch '"catalog_digest"' -or $extensionCatalogText 
 $companyRunbookName = 'P2-003F-' + [char]0x516C + [char]0x53F8 + 'Ubuntu' + [char]0x53D7 + [char]0x63A7 + [char]0x95ED + [char]0x73AF + [char]0x624B + [char]0x518C + '.md'
 $companyRunbook = Join-Path (Join-Path $scriptRoot '..\docs\development') $companyRunbookName
 if (-not (Test-Path -LiteralPath $companyRunbook)) { Fail 'P2-003F company runbook is missing' }
+$packageBuilder = Join-Path $scriptRoot 'build-p2-003-package.ps1'
+if (-not (Test-Path -LiteralPath $packageBuilder)) { Fail 'P2-003 package builder is missing' }
+$packageBuilderText = Get-Content -Raw -LiteralPath $packageBuilder
+if ($packageBuilderText -notmatch [regex]::Escape("Copy-DocsByPattern 'docs/adr' 'ADR-0043-*.md'")) { Fail 'P2-003 package builder does not include ADR-0043' }
 $companyRunbookText = Get-Content -Raw -LiteralPath $companyRunbook
 $catalogSequence = '(?s)p2-003e-generate-catalog\.py.*?ubuntu-deploy\.sh reload-guacamole-catalog.*?ubuntu-deploy\.sh p2-003e-precheck.*?ubuntu-deploy\.sh p2-003e-record-readiness'
 if ($companyRunbookText -notmatch $catalogSequence) { Fail 'company runbook must reload Guacamole after catalog generation and before readiness recording' }
 if ($companyRunbookText -notmatch [regex]::Escape('A-Z') -or $companyRunbookText -notmatch [regex]::Escape('Java Properties key')) { Fail 'company runbook is missing the opaque catalog key alphabet boundary' }
+$legacyDisplayField = 'display' + '_' + 'name'
+if ($companyRunbookText -match [regex]::Escape($legacyDisplayField)) { Fail 'company runbook contains the legacy OPERATOR display field' }
+$operatorRequest = [regex]::Match($companyRunbookText, '(?s)OPERATOR request template.*?```json\r?\n(.*?)\r?\n```').Groups[1].Value
+if ([string]::IsNullOrWhiteSpace($operatorRequest)) { Fail 'company runbook is missing the OPERATOR request template' }
+foreach ($operatorField in @('username', 'name', 'password', 'role')) {
+    if ($operatorRequest -notmatch ('(?m)^\s*"' + [regex]::Escape($operatorField) + '"\s*:')) { Fail "OPERATOR request template is missing API field: $operatorField" }
+}
+if ($operatorRequest -notmatch '(?m)^\s*"role"\s*:\s*"OPERATOR"\s*,?\s*$') { Fail 'OPERATOR request template must use role OPERATOR' }
+$localAuthText = Get-Content -Raw -LiteralPath (Join-Path $scriptRoot '..\backend\app\api\local_auth.py')
+if ($localAuthText -notmatch '(?s)class CreateUserRequest.*?model_config\s*=\s*ConfigDict\(extra="forbid"\).*?name:\s*str\s*=') { Fail 'CreateUserRequest no longer proves strict name field contract' }
 
 foreach ($template in Get-ChildItem -LiteralPath $runtimeResults -Filter '*.example' -File) {
     $templateText = Get-Content -Raw -LiteralPath $template.FullName

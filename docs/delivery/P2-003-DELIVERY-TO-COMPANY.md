@@ -57,12 +57,16 @@ Git 或回传材料。
 网络只连接 Gateway 与 Guacamole；Gateway 不得连接 `operator-ingress`、`guac-backend`
 或 `rdp-egress`。API、Gateway 和 Guacamole 各自使用只连接自身的专用 ingress 网络；网络为
 非 internal 仅用于让 Docker 创建回环宿主端口，实际发布地址仍必须是 `127.0.0.1`。
-Compose 同时固定 `com.docker.network.bridge.enable_ip_masquerade=false` 和
-`com.docker.network.bridge.enable_icc=false`，但非 internal bridge 默认语义不能被
-解释为“无外联”；现场必须检查三个入口网络的实际 options、单服务成员，并取得 IT 批准的无外联探针
-或 DOCKER-USER/主机防火墙证据。
+Compose 的三个 ingress bridge 固定 `com.docker.network.bridge.enable_ip_masquerade=false`，
+功能 egress bridge（Feishu、RDP、Proxmox）固定 `com.docker.network.bridge.enable_ip_masquerade=true`，
+并统一固定 `com.docker.network.bridge.enable_icc=false`，但非 internal bridge 默认语义不能被
+解释为“无外联”；现场必须检查三个入口网络和三个功能 egress 的实际 options、单服务成员，并取得
+IT 批准的无外联探针或 DOCKER-USER/主机防火墙证据。`proxmox-egress` 仅允许 API，且
+Docker 成员不等于 Proxmox HTTPS 目标 allowlist。
 
-最终 `validate` 前，在 `.env` 的 `P2_003_INGRESS_EGRESS_EVIDENCE_FILE` 路径创建公司
+最终 `validate` 前，在 `.env` 的 `P2_003_INGRESS_EGRESS_EVIDENCE_FILE`、
+`P2_003_FEISHU_EGRESS_EVIDENCE_FILE`、`P2_003_RDP_EGRESS_EVIDENCE_FILE` 和
+`P2_003_PROXMOX_EGRESS_EVIDENCE_FILE` 路径创建公司
 受控、脱敏的门禁文件（不进 ZIP/Git）：
 
 ```text
@@ -101,7 +105,7 @@ DEV-002 或 P2-002 的数据卷。
 
 最终包应同时包含
 `docs/development/P2-003F-公司Ubuntu受控闭环手册.md`。该手册是从空库执行的唯一
-权威顺序，覆盖受控 Feishu/RDP egress 证据、Nginx HTTPS、管理员本地安全登录、真实
+权威顺序，覆盖受控 Feishu/RDP/Proxmox egress 证据、Nginx HTTPS、管理员本地安全登录、真实
 Base 同步、API 创建 `TEST`/`DEDICATED`/`ENABLED` 环境与 `AVAILABLE` 实例、只读 PVE
 refresh、OPERATOR 首次改密、catalog（含受控 NLA 最小测试账号）、Fixture、应用内
 只读预检、短时效服务端 readiness gate、浏览器 cookie-only handoff 和清理回滚。

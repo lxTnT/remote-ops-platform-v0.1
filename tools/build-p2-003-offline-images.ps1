@@ -94,7 +94,7 @@ function Resolve-Baseline([string]$Image, [string]$TargetImage) {
     }
 }
 
-function Write-SourceManifest([string]$ContextRoot, [string]$Component, [string]$Entrypoint, [string]$Destination) {
+function Write-SourceManifest([string]$ContextRoot, [string]$Component, [string]$Entrypoint, [string]$Destination, [string]$RuntimeEnv = '') {
     $componentRoot = Join-Path $ContextRoot $Component
     $files = [ordered]@{}
     foreach ($relative in @('pyproject.toml', 'alembic.ini')) {
@@ -119,6 +119,11 @@ function Write-SourceManifest([string]$ContextRoot, [string]$Component, [string]
         files = $files
         entrypoint_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $entrypointPath).Hash.ToLowerInvariant()
     }
+    if (-not [string]::IsNullOrWhiteSpace($RuntimeEnv)) {
+        $runtimeEnvPath = Join-Path $ContextRoot $RuntimeEnv
+        if (-not (Test-Path -LiteralPath $runtimeEnvPath -PathType Leaf)) { throw "runtime environment helper is missing: $RuntimeEnv" }
+        $payload.runtime_env_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $runtimeEnvPath).Hash.ToLowerInvariant()
+    }
     $json = ($payload | ConvertTo-Json -Depth 8).Replace("`r`n", "`n") + "`n"
     [IO.File]::WriteAllText($Destination, $json, (New-Object Text.UTF8Encoding($false)))
 }
@@ -133,7 +138,7 @@ function New-OfflineRebaseContext([System.Collections.IDictionary]$ApiBaseline, 
     Expand-Archive -LiteralPath $archive -DestinationPath $contextRoot
     $generated = Join-Path $contextRoot '.offline-rebase'
     New-Item -ItemType Directory -Force -Path $generated | Out-Null
-    Write-SourceManifest $contextRoot 'backend' 'deploy/p2-003/scripts/app-entrypoint.sh' (Join-Path $generated 'backend-source-manifest.json')
+    Write-SourceManifest $contextRoot 'backend' 'deploy/p2-003/scripts/app-entrypoint.sh' (Join-Path $generated 'backend-source-manifest.json') 'deploy/p2-003/scripts/runtime-env.sh'
     Write-SourceManifest $contextRoot 'gateway' 'deploy/p2-003/scripts/gateway-entrypoint.sh' (Join-Path $generated 'gateway-source-manifest.json')
 
     $sourceMount = "type=bind,source=$contextRoot,target=/src,readonly"
@@ -148,7 +153,7 @@ function New-OfflineRebaseContext([System.Collections.IDictionary]$ApiBaseline, 
     return [ordered]@{ root = $tempRoot; context = $contextRoot }
 }
 
-function Assert-RebasedImage([string]$Image, [System.Collections.IDictionary]$Baseline, [string]$ProjectRoot, [string]$Manifest, [string]$Entrypoint, [string]$Distribution) {
+function Assert-RebasedImage([string]$Image, [System.Collections.IDictionary]$Baseline, [string]$ProjectRoot, [string]$Manifest, [string]$Entrypoint, [string]$Distribution, [string]$RuntimeEnv = '') {
     $inspect = Get-ImageInspect $Image
     if ([string]$inspect.Id -eq $Baseline.id) { throw "offline rebase only retagged the baseline image: $Image" }
     if ([string]$inspect.Architecture -ne 'amd64' -or [string]$inspect.Os -ne 'linux') { throw "rebased image is not linux/amd64: $Image" }
@@ -160,7 +165,7 @@ function Assert-RebasedImage([string]$Image, [System.Collections.IDictionary]$Ba
         [string]$labels.'com.remoteops.build.baseline.reference' -ne $Baseline.reference) {
         throw "offline rebase provenance labels do not match: $Image"
     }
-    Run 'docker' @(
+    $verifyArguments = @(
         'run', '--rm', '--network', 'none', '--entrypoint', 'python', $Image,
         '/usr/local/lib/remote-ops/verify-offline-rebase.py',
         '--project-root', $ProjectRoot,
@@ -168,6 +173,10 @@ function Assert-RebasedImage([string]$Image, [System.Collections.IDictionary]$Ba
         '--entrypoint', $Entrypoint,
         '--distribution', $Distribution
     )
+    if (-not [string]::IsNullOrWhiteSpace($RuntimeEnv)) {
+        $verifyArguments += @('--runtime-env', $RuntimeEnv)
+    }
+    Run 'docker' $verifyArguments
 }
 
 function Assert-CommittedConfig([string]$Image, [System.Collections.IDictionary]$Baseline, [string]$WorkingDirectory, [string]$Entrypoint) {
@@ -208,7 +217,9 @@ function New-RebasedImageFromContainer(
     [string]$EntrypointTarget,
     [string]$Distribution,
     [string]$SourceManifest,
-    [string]$TransactionId
+    [string]$TransactionId,
+    [string]$RuntimeEnvSource = '',
+    [string]$RuntimeEnvTarget = ''
 ) {
     $container = "remote-ops-p2-003-rebase-$Component-$TransactionId"
     $workspace = "/workspace/$Component"
@@ -219,6 +230,11 @@ function New-RebasedImageFromContainer(
     $manifestPath = Join-Path (Join-Path $ContextRoot '.offline-rebase') $SourceManifest
     $verifier = Join-Path $ContextRoot 'deploy/p2-003/scripts/verify-offline-rebase.py'
     $entrypoint = Join-Path $ContextRoot $EntrypointSource
+    $runtimeEnv = $null
+    if (-not [string]::IsNullOrWhiteSpace($RuntimeEnvSource)) {
+        $runtimeEnv = Join-Path $ContextRoot $RuntimeEnvSource
+        if (-not (Test-Path -LiteralPath $runtimeEnv -PathType Leaf)) { throw "runtime environment helper is missing: $RuntimeEnvSource" }
+    }
     try {
         Run 'docker' @('create', '--network', 'none', '--name', $container, '--entrypoint', '/bin/sh', $Baseline.id, '-c', 'while :; do sleep 3600; done') | Out-Null
         Run 'docker' @('start', $container) | Out-Null
@@ -228,6 +244,18 @@ function New-RebasedImageFromContainer(
         Run 'docker' @('cp', $manifestPath, "${container}:/tmp/remote-ops-rebase/source-manifest.json")
         Run 'docker' @('cp', $verifier, "${container}:/tmp/remote-ops-rebase/verify-offline-rebase.py")
         Run 'docker' @('cp', $entrypoint, "${container}:/tmp/remote-ops-rebase/entrypoint")
+        if ($null -ne $runtimeEnv) {
+            Run 'docker' @('cp', $runtimeEnv, "${container}:/tmp/remote-ops-rebase/runtime-env")
+        }
+        $runtimeEnvInstall = ''
+        if (-not [string]::IsNullOrWhiteSpace($RuntimeEnvTarget)) {
+            if ($null -eq $runtimeEnv) { throw 'runtime environment target was provided without a source' }
+            $runtimeEnvInstall = "cp /tmp/remote-ops-rebase/runtime-env '$RuntimeEnvTarget'`nchmod 0555 '$RuntimeEnvTarget'"
+        }
+        $runtimeEnvVerify = ''
+        if (-not [string]::IsNullOrWhiteSpace($RuntimeEnvTarget)) {
+            $runtimeEnvVerify = " --runtime-env '$RuntimeEnvTarget'"
+        }
         $install = @"
 cd /
 python -m pip uninstall --yes '$Distribution'
@@ -240,10 +268,11 @@ find '$workspace' -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
 rm -f '$EntrypointTarget'
 cp /tmp/remote-ops-rebase/entrypoint '$EntrypointTarget'
 chmod 0555 '$EntrypointTarget'
+$runtimeEnvInstall
 cp /tmp/remote-ops-rebase/verify-offline-rebase.py /usr/local/lib/remote-ops/verify-offline-rebase.py
 cp /tmp/remote-ops-rebase/source-manifest.json /usr/local/share/remote-ops/$SourceManifest
 python -m pip install --no-deps --no-index '$containerWheel'
-python /usr/local/lib/remote-ops/verify-offline-rebase.py --project-root '$workspace' --manifest '/usr/local/share/remote-ops/$SourceManifest' --entrypoint '$EntrypointTarget' --distribution '$Distribution'
+python /usr/local/lib/remote-ops/verify-offline-rebase.py --project-root '$workspace' --manifest '/usr/local/share/remote-ops/$SourceManifest' --entrypoint '$EntrypointTarget' --distribution '$Distribution'$runtimeEnvVerify
 rm -rf /tmp/remote-ops-rebase
 "@
         Run 'docker' @('exec', $container, '/bin/sh', '-ceu', $install)
@@ -334,14 +363,15 @@ try {
         New-RebasedImageFromContainer $apiStageTarget $apiBaseline $temporary.context 'backend' `
             'remote_ops_platform_backend-*.whl' 'deploy/p2-003/scripts/app-entrypoint.sh' `
             '/usr/local/bin/remote-ops-app-entrypoint' 'remote-ops-platform-backend' `
-            'backend-source-manifest.json' $transactionId
+            'backend-source-manifest.json' $transactionId `
+            'deploy/p2-003/scripts/runtime-env.sh' '/usr/local/bin/remote-ops-runtime-env'
         Invoke-TestFailure 'before-gateway-build'
         New-RebasedImageFromContainer $gatewayStageTarget $gatewayBaseline $temporary.context 'gateway' `
             'remote_ops_guacamole_gateway-*.whl' 'deploy/p2-003/scripts/gateway-entrypoint.sh' `
             '/usr/local/bin/remote-ops-gateway-entrypoint' 'remote-ops-guacamole-gateway' `
             'gateway-source-manifest.json' $transactionId
         Invoke-TestFailure 'during-validation'
-        Assert-RebasedImage $apiStageTarget $apiBaseline '/workspace/backend' '/usr/local/share/remote-ops/backend-source-manifest.json' '/usr/local/bin/remote-ops-app-entrypoint' 'remote-ops-platform-backend'
+        Assert-RebasedImage $apiStageTarget $apiBaseline '/workspace/backend' '/usr/local/share/remote-ops/backend-source-manifest.json' '/usr/local/bin/remote-ops-app-entrypoint' 'remote-ops-platform-backend' '/usr/local/bin/remote-ops-runtime-env'
         Assert-RebasedImage $gatewayStageTarget $gatewayBaseline '/workspace/gateway' '/usr/local/share/remote-ops/gateway-source-manifest.json' '/usr/local/bin/remote-ops-gateway-entrypoint' 'remote-ops-guacamole-gateway'
     }
     else {

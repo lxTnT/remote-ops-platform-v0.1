@@ -18,14 +18,19 @@
 
 ## 首次管理员引导
 
-迁移和服务启动成功后，仅在空库执行一次：
+迁移和服务启动成功后，仅由人工在公司 Ubuntu 的真实交互式终端执行一次；stdin
+和 stdout 都必须是 TTY。统一使用宿主安全入口：
 
 ```bash
-docker compose --env-file .env -f deploy/app-runtime/docker-compose.yml \
-  exec -it api python -m app.cli bootstrap-admin --username admin
+bash deploy/app-runtime/scripts/ubuntu-deploy.sh bootstrap-admin
 ```
 
-命令交互式读取两次密码；密码不得写入命令行、`.env`、日志或证据。首次登录后必须修改临时密码。管理员用户管理 API 只允许管理员访问；管理员不能禁用或降级系统最后一个有效管理员。
+宿主脚本会在调用 Compose 前检查真实 TTY；管道、重定向、CI 或 AI/自动化执行器会
+fail-closed。AI/自动化只能发起预检或提示人工，不能接收、代填或转发密码。命令通过
+隐藏输入读取两次密码；密码不得写入命令行、环境变量、`.env`、普通日志或回传证据。
+如果数据库已有用户或已被使用，不得删除数据库/卷、清空业务表或重复 bootstrap；只回传
+脱敏的 `RESULT`/`REASON` 和错误类别。首次登录后必须修改临时密码。管理员用户管理 API
+只允许管理员访问；管理员不能禁用或降级系统最后一个有效管理员。
 
 ## 回滚
 

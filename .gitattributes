@@ -3,3 +3,4 @@
 *.yaml text eol=lf
 *.conf text eol=lf
 .env.example text eol=lf
+deploy/p2-003/** text eol=lf

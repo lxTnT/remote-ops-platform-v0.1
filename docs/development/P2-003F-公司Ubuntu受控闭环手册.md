@@ -1,10 +1,14 @@
 # P2-003F 公司 Ubuntu 受控闭环手册
 
-状态：`PENDING_COMPANY_EXECUTION`
+状态：`PENDING_COMPANY_REVALIDATION（P2-003F 五项缺陷本机集成）`
 适用环境：公司 Ubuntu 24.04、公司工作机浏览器、当前 P2-003 Compose 项目
-最后本地验证：待 P2-003F 主线复审完成后更新
-前置任务：P2-003D 已完成本机门禁；P2-003E 状态为 `BLOCKED`，原因
-`BLOCKED_BY_P2_003F`。本手册对应的 P2-003F 通过复审、冻结和公司侧门禁后，才可解除该阻断。
+最后本地验证：2026-08-10；origin 静态/负向、Backend/Gateway controlled config、
+sync-now runtime-env、bootstrap-admin TTY、OPERATOR 字段、Proxmox egress、PowerShell
+5.1 静态门禁和 Compose 契约检查通过。
+前置任务：P2-003D/P2-003F 本机门禁已完成；公司报告已记录上一候选在 Proxmox 刷新处阻断，
+P2-003E 需以本次集成后的最新冻结提交重新生成并现场复验。公司批准 origin、证书 SAN、
+Nginx、Proxmox egress 和真实 Guacamole 闭环仍待现场证据。本手册任何本机 PASS 均不得
+写成公司现场通过。
 
 本手册定义从**空的 P2-003 `app-mysql`**到一次真实、可审计的 Guacamole
 浏览器闭环的唯一操作路径。它不允许复制其他 Compose 项目的数据卷，也不允许
@@ -52,8 +56,9 @@ install -d -m 700 deploy/p2-003/runtime/acceptance deploy/p2-003/runtime/results
 | `APP_FEISHU_SYNC_PAGE_SIZE` / `TIMEOUT_SECONDS` / `MAX_RETRIES` / `INTERVAL_SECONDS` | 平台管理员，按受控测试确定 | 同步分页、超时、重试和周期 | 非法配置由 Compose/应用拒绝；来源不可用时保留最后成功缓存，不直接修改医院表。 |
 | `P2_003_FEISHU_EGRESS_EVIDENCE_FILE` | 公司 IT/安全 | 证明仅 sync-worker 可走获批 Feishu HTTPS 出口 | 文件缺失或非 PASS，`validate` 必须失败。 |
 | `P2_003_RDP_EGRESS_EVIDENCE_FILE` | 公司 IT/安全 | 证明仅 guacd 可到获批 Windows RDP 目标 | 文件缺失或非 PASS，`validate` 必须失败。 |
+| `P2_003_PROXMOX_EGRESS_EVIDENCE_FILE` | 公司 IT/安全 | 证明仅 API 可到获批 Proxmox HTTPS 出口 | 文件缺失或非 PASS，`validate` 必须失败。 |
 | `P2_003_INGRESS_EGRESS_EVIDENCE_FILE` | 公司 IT/安全 | 证明三个 loopback ingress bridge 未被扩大为任意外联 | 文件缺失或非 PASS，`validate` 必须失败。 |
-| `APP_CORS_ORIGINS`、`GATEWAY_BROWSER_ALLOWED_ORIGINS`、`GATEWAY_GUACAMOLE_BROWSER_ORIGIN` | 平台管理员，取自本手册第 2 节 Nginx HTTPS origin | Cookie 写操作 CSRF、Gateway browser redeem 和 Guacamole redirect 的同源边界 | 三者必须为同一个精确 `https://` origin；不一致会 403/拒绝 handoff，不得关闭 CSRF 或 Secure Cookie。 |
+| `APP_CORS_ORIGINS`、`GATEWAY_BROWSER_ALLOWED_ORIGINS`、`GATEWAY_GUACAMOLE_BROWSER_ORIGIN` | 平台管理员，取自本手册第 2 节 Nginx HTTPS origin | Cookie 写操作 CSRF、Gateway browser redeem 和 Guacamole redirect 的同源边界 | 三者必须为同一个原始值、单一且无路径的 canonical `https://` origin；前两项必须是单元素 JSON 数组。空值、HTTP、路径、占位符或任意不一致都会使 preflight/config fail closed；不得关闭 CSRF 或 Secure Cookie。 |
 | `GATEWAY_HANDOFF_ALLOWED_PATHS` | 平台管理员 | 固定 Gateway handoff 目标 | P2-003E 仅允许 `["/guacamole/"]`。 |
 | `APP_P2_003E_ACCEPTANCE_UI_ENABLED` | 平台管理员 | 只在现场验收期间开启受控登录/浏览器页 | 默认为 `false`；验收结束后设回 `false` 并重建 API。 |
 | `APP_P2_003E_ACCEPTANCE_GATE_TTL_SECONDS` | 平台管理员 | gate 的绝对有效期 | 仅接受 60–3600 秒；默认 900 秒。到期、预检/再次 gate FAIL 或 fixture 变化后，页面必须拒绝 launch。 |
@@ -69,6 +74,8 @@ install -m 600 deploy/p2-003/runtime-results/feishu-egress-gate.txt.example \
   deploy/p2-003/runtime/results/feishu-egress-gate.txt
 install -m 600 deploy/p2-003/runtime-results/rdp-egress-gate.txt.example \
   deploy/p2-003/runtime/results/rdp-egress-gate.txt
+install -m 600 deploy/p2-003/runtime-results/proxmox-egress-gate.txt.example \
+  deploy/p2-003/runtime/results/proxmox-egress-gate.txt
 ```
 
 模板的初始值是 `RESULT: PENDING` 与 `REPLACE_*` 占位符，**预期使 `validate` 失败**。
@@ -78,10 +85,20 @@ install -m 600 deploy/p2-003/runtime-results/rdp-egress-gate.txt.example \
 `METHOD`、一条安全 `APPROVAL_REF`。重复或冲突字段、`PENDING`/`REPLACE`、注释、
 `STATUS` 或其他额外状态行都会使 `validate` 失败；验证器只返回安全错误，不回显文件值。
 
-`feishu-egress` 只允许 `sync-worker` 作为成员，`rdp-egress` 只允许 `guacd` 作为成员。
+`feishu-egress` 只允许 `sync-worker` 作为成员，`rdp-egress` 只允许 `guacd` 作为成员，
+`proxmox-egress` 只允许 `api` 作为成员。API 必须同时保留 `app-db`、
+`remote-ops-control` 和 `api-ingress`；不得用 `feishu-egress` 或 `rdp-egress` 替代
+`proxmox-egress`。
 Docker 只限制成员，并**不**构成目标 allowlist；公司侧必须以批准的主机防火墙、
 `DOCKER-USER` 或等效批准代理控制目标。禁止让 API、Gateway、Guacamole 或数据库
-加入这两张网络，也禁止把 Feishu Secret 注入这些服务。
+加入 Feishu/RDP egress 网络，也禁止把 Feishu Secret 注入 API。`proxmox-egress` 同样
+必须由公司 IT/主机防火墙控制目标 allowlist；Docker 成员检查不等于主机规则通过。
+
+`proxmox-egress` 是独立的非 internal bridge，显式启用 masquerade、关闭 ICC；API
+缺少该网络、出现错误成员、网络为 internal、masquerade 未启用或 ICC 未关闭时，
+preflight 和 runtime `validate` 都必须 fail closed。现场需额外取得
+`P2_003_PROXMOX_EGRESS_EVIDENCE_FILE` 对应的脱敏批准证据；该文件不得记录真实 IP、
+域名、目标、规则、Token 或日志。
 
 启动前执行：
 
@@ -126,18 +143,37 @@ sudo systemctl reload nginx
 sudo ss -lntp | grep ':443'
 ```
 
+`.env.example` 中的 `https://<approved-browser-origin>` 是保留占位符，不是可运行配置；复制
+后必须在公司受控 `.env` 中把三项替换为同一个批准 origin。不要把该值写回 Git 或脱敏证据。
+`ubuntu-preflight.sh` 会在 Compose 之前拒绝占位符、空数组、非 HTTPS、带路径或三项不一致，
+因此复制模板后直接执行 preflight 失败是预期的安全结果。
+
 在工作机浏览器中访问批准的 HTTPS origin 加 `/p2-003e/acceptance`。未显式设置
 `APP_P2_003E_ACCEPTANCE_UI_ENABLED=true` 时必须返回 404；这证明测试辅助页不会在
 常态下暴露。
 
 ## 3. 建立管理员的安全 API 会话
 
-此节只在本 P2-003 `app-mysql` 没有用户时执行一次。首次密码通过交互式 TTY 输入，
-不会写进 shell history、`.env` 或 Docker 环境变量：
+此节只在本 P2-003 `app-mysql` 没有用户时执行一次。必须由平台管理员在公司 Ubuntu
+的真实交互式终端执行，且 stdin 和 stdout 都必须是 TTY。宿主脚本会在调用 Compose
+前检查这一点；管道、重定向、CI、AI/自动化执行器会明确失败，不会启动 bootstrap
+容器。AI/自动化只能发起预检或提示人工，不能接收、代填或转发密码：
+
+```bash
+bash deploy/p2-003/scripts/ubuntu-deploy.sh preflight
+```
+
+在同一个人工 TTY 中执行一次 bootstrap。Compose 的 `admin-cli` 固定启用 stdin/TTY，
+密码只通过隐藏输入读取两次，不会写进 shell history、`.env`、命令行参数、环境变量、
+普通日志或回传证据：
 
 ```bash
 bash deploy/p2-003/scripts/ubuntu-deploy.sh bootstrap-admin
 ```
+
+如果数据库已有用户或已被使用，bootstrap 必须拒绝；不得删除数据库、删除卷、清空
+业务表或重复执行来绕过该保护。失败诊断只回传脱敏的 `RESULT`/`REASON`、检查名和
+错误类别，不回传密码或原始容器输出。
 
 准备公司主机本地、权限为 600 的请求文件；用受控编辑器填写，不要把它上传或回传：
 
@@ -226,9 +262,14 @@ PY
 确认本 Compose 项目的 `sync-worker` 只使用 `app-db` 和 `feishu-egress` 网络后，触发
 一次受控同步：
 
-`sync-now` 会先用当前 `.env` 显式重建唯一常驻 `sync-worker`，随后在**该容器内**执行
-`controlled_manual` 同步。Compose 中不存在第二个 `sync-once` 服务，也不允许出现第二个
-`feishu-egress` 成员。捕获并严格提取本次唯一 run ID：
+`sync-now` 会先用当前 `.env` 显式重建唯一常驻 `sync-worker`，随后在**该容器内**通过
+`/usr/local/bin/remote-ops-runtime-env` 执行 `controlled_manual` 同步。这个受控 helper
+只读取容器内的 `app_db_password`、`feishu_app_secret` 和 `feishu_base_app_token` 文件，
+构造 URL 编码后的 `APP_DATABASE_URL` 并导出 Feishu Secret；它不会附加 API TLS 参数。
+API 的 `app-entrypoint.sh` 复用同一 helper 后，再单独执行 API TLS 参数注入。禁止手工将
+任务改成直接 `docker compose exec ... python -m app.tasks.feishu_sync`，也禁止把 Secret
+写入 Compose `environment`、命令行或日志。Compose 中不存在第二个 `sync-once` 服务，也
+不允许出现第二个 `feishu-egress` 成员。捕获并严格提取本次唯一 run ID：
 
 ```bash
 SYNC_OUTPUT="$(bash deploy/p2-003/scripts/ubuntu-deploy.sh sync-now)" || {
@@ -257,6 +298,11 @@ PY
 若输出 `SYNC_ALREADY_RUNNING`，说明计划任务或另一人工任务正在持有同步锁；命令必须失败且
 不得产生可接受的 `SYNC_RUN_ID`。等待该运行结束后重新执行，禁止绕过锁或把最近一次运行
 冒充本次运行。
+
+本机回归可在 Git Bash 执行 `bash tools/test-p2-003-sync-runtime.sh`；它使用临时生成的
+脱敏测试值验证 Secret 文件读取、数据库密码 URL 编码、无 TLS 参数、sync-now 不绕过
+helper 以及 stdout/stderr 不泄露。该命令只证明本机静态/离线行为，不构成公司 Ubuntu
+现场同步通过；公司现场仍须按本节取得当前 `app-mysql` 的精确 run ID 和管理员 API 回读。
 
 读取这个 ID 的管理员 API 摘要；不要以“最近一次”替代本次 run，也不读取或回传医院列表：
 
@@ -372,6 +418,17 @@ PVE refresh 失败、不是 `RUNNING` 或快照后来超龄时，停止并修正
 
 创建最小权限 `OPERATOR`。此账号只用于浏览器闭环，不使用管理员账号：
 
+OPERATOR request template（字段名必须与平台 `CreateUserRequest` 一致）：
+
+```json
+{
+  "username":"<受控操作员用户名>",
+  "name":"<公司侧显示名>",
+  "password":"<一次性复杂密码>",
+  "role":"OPERATOR"
+}
+```
+
 ```bash
 install -m 600 /dev/null deploy/p2-003/runtime/acceptance/create-operator.json
 editor deploy/p2-003/runtime/acceptance/create-operator.json
@@ -382,10 +439,11 @@ OPERATOR_ID="$(python3 -c "import json; print(json.load(open('deploy/p2-003/runt
 printf '%s' "$OPERATOR_ID" > deploy/p2-003/runtime/acceptance/operator-id
 ```
 
-文件需要 `username`、公司侧显示名、一次性密码和 `role:"OPERATOR"`，密码必须满足
-12 字符、大小写、数字和特殊符号策略。其首次改密不能由管理员绕过：在工作机浏览器
-访问 `https://<批准入口>/p2-003e/acceptance`，以该 OPERATOR 登录，完成页面强制的
-首次改密。页面显示已启用环境后先**不要点击**“创建受控会话并进入 Guacamole”。
+请求中的显示名字段是 API 要求的 `name`；请求模型禁止未声明的额外字段。文件需要
+`username`、`name`、一次性密码和 `role:"OPERATOR"`，密码必须满足 12 字符、大小写、
+数字和特殊符号策略。其首次改密不能由管理员绕过：在工作机浏览器访问
+`https://<批准入口>/p2-003e/acceptance`，以该 OPERATOR 登录，完成页面强制的首次改密。
+页面显示已启用环境后先**不要点击**“创建受控会话并进入 Guacamole”。
 
 ## 6. catalog、Fixture 与应用只读预检
 

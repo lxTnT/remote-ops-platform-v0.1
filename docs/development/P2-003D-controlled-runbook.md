@@ -14,9 +14,9 @@
 
 | 服务 | 允许网络 | 禁止项 |
 |---|---|---|
-| API | `app-db`、`remote-ops-control` + 仅连接 API 的 `api-ingress` | Guacamole DB、guacd、公开控制端口、其他服务加入 `api-ingress` |
+| API | `app-db`、`remote-ops-control` + 仅连接 API 的 `api-ingress` + 仅 API 的 `proxmox-egress` | Guacamole DB、guacd、公开控制端口、Feishu/RDP egress、其他服务加入 `api-ingress` 或 `proxmox-egress` |
 | Gateway | `remote-ops-control` + private `gateway-db` + `guac-extension-control` + 仅连接 Gateway 的 `gateway-ingress` | `guac-backend`、`rdp-egress`、`operator-ingress`、Guacamole DB、guacd |
-| sync-worker | `app-db` | Gateway、Guacamole |
+| sync-worker | `app-db`、仅 sync-worker 的 `feishu-egress` | Gateway、Guacamole、PVE/RDP egress |
 | revoke-worker | `app-db`、`remote-ops-control` | Guacamole DB、guacd |
 | Guacamole | `guac-backend`、`operator-ingress`、`guac-extension-control` | Gateway 数据库网、`rdp-egress` |
 | guacd | `guac-backend`、`rdp-egress` | 主机端口 |
@@ -33,17 +33,19 @@ internal `gateway-db` 网络访问自己的 MySQL 8.4 持久化库；该实现�
 冻结，但仍需在公司运行时验证实际网络集合和 Secret 作用域，不得把它误写为加入
 Guacamole 后端网络。
 
-入口网络现场门禁：`validate` 检查实际 bridge options 和成员（`api-ingress` 仅 API、
+入口/功能 egress 现场门禁：`validate` 检查实际 bridge options 和成员（`api-ingress` 仅 API、
 `gateway-ingress` 仅 Gateway、`operator-ingress` 仅 Guacamole）；此外必须保存 IT 批准的无外联探针结果或
-DOCKER-USER/主机防火墙规则证据。没有该证据时风险 R-030 保持 OPEN，P2-003D 不得
+DOCKER-USER/主机防火墙规则证据。`proxmox-egress` 仅 API，必须使用非 internal bridge、
+开启 masquerade、关闭 ICC，并额外取得 Proxmox HTTPS 目标的 IT/主机防火墙批准证据；
+Docker 网络成员不等于目标 allowlist。没有该证据时风险 R-030 保持 OPEN，P2-003D 不得
 标记为现场通过。
 
 可脱敏记录的检查命令示例（网络名从 `docker network ls` 实际结果取得，不要手填真实
 地址）：
 
 ```bash
-for key in api-ingress gateway-ingress operator-ingress; do
-  name="$(docker network ls --filter "label=com.docker.compose.network=${key}" --format '{{.Name}}' | head -n1)"
+for key in api-ingress gateway-ingress operator-ingress feishu-egress rdp-egress proxmox-egress; do
+  name="$(docker network ls --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" --filter "label=com.docker.compose.network=${key}" --format '{{.Name}}' | sed '/^[[:space:]]*$/d' | sort | head -n1)"
   docker network inspect "$name" \
     --format "${key} options={{json .Options}} members={{json .Containers}}"
 done
@@ -52,7 +54,9 @@ sudo iptables -S DOCKER-USER  # 或公司批准的 nftables/防火墙审计命�
 
 无外联探针必须由 IT 预先指定目标、协议和结果口径；不能用任意公网地址或一次成功/失败
 的探测替代规则证据。回传时只保留规则命中、目标类别和 `PASS/FAIL`，不回传真实地址。
-在执行最终 `validate` 前，按 `.env` 中 `P2_003_INGRESS_EGRESS_EVIDENCE_FILE` 创建
+在执行最终 `validate` 前，按 `.env` 中 `P2_003_INGRESS_EGRESS_EVIDENCE_FILE`、
+`P2_003_FEISHU_EGRESS_EVIDENCE_FILE`、`P2_003_RDP_EGRESS_EVIDENCE_FILE` 和
+`P2_003_PROXMOX_EGRESS_EVIDENCE_FILE` 创建
 公司受控文件（不进 ZIP/Git），最小脱敏内容为：
 
 ```text

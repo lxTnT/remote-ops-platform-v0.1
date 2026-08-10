@@ -190,10 +190,18 @@ def test_bootstrap_admin_is_one_time(monkeypatch, tmp_path, capsys) -> None:
     session_factory = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
     monkeypatch.setattr(local_cli, "SessionLocal", session_factory)
     passwords = iter(("Admin-Password-123!", "Admin-Password-123!"))
-    monkeypatch.setattr(local_cli.getpass, "getpass", lambda _prompt: next(passwords))
+    prompts = []
+    monkeypatch.setattr(
+        local_cli.getpass,
+        "getpass",
+        lambda prompt: prompts.append(prompt) or next(passwords),
+    )
 
     assert local_cli.bootstrap_admin("admin") == 0
-    assert "RESULT: PASS" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "RESULT: PASS" in output
+    assert prompts == ["Create one-time admin password: ", "Confirm admin password: "]
+    assert "Admin-Password-123!" not in output
     with session_factory() as session:
         user = session.scalar(select(User).where(User.role == UserRole.ADMIN))
         assert user is not None

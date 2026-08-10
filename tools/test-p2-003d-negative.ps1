@@ -16,6 +16,11 @@ try {
     if (-not (Test-Path -LiteralPath $bash)) {
         throw 'Git Bash is required for structural evidence regression tests'
     }
+    $syncRuntimeTest = Join-Path $PSScriptRoot 'test-p2-003-sync-runtime.sh'
+    & $bash $syncRuntimeTest *> $null
+    if ($LASTEXITCODE -ne 0) {
+        throw 'sync-now runtime helper regression failed'
+    }
     $validEvidence = "RESULT: PASS`nMETHOD: IT_APPROVED_FIREWALL`nAPPROVAL_REF: CHANGE-123`n"
     [IO.File]::WriteAllText($evidenceCaseFile, $validEvidence, (New-Object Text.ASCIIEncoding))
     & $bash $evidenceValidator $evidenceCaseFile 'test-evidence' *> $null
@@ -47,8 +52,40 @@ try {
     if ($LASTEXITCODE -eq 0) {
         throw 'negative evidence-template regression unexpectedly passed'
     }
+
+    $composeRoot = Join-Path $temporary 'compose-cases'
+    Copy-Item -LiteralPath (Join-Path $root 'deploy\p2-003') -Destination $composeRoot -Recurse
+    $composeCase = Join-Path $composeRoot 'docker-compose.yml'
+    $envCase = Join-Path $composeRoot '.env.example'
+    $runtimeCase = Join-Path $composeRoot 'runtime-results'
+
+    function Assert-StaticValidatorFails([string]$Name, [string]$ComposeText) {
+        [IO.File]::WriteAllText($composeCase, $ComposeText, (New-Object Text.UTF8Encoding($false)))
+        & $validator -ComposeFile $composeCase -EnvFile $envCase -RuntimeResultsDirectory $runtimeCase *> $null
+        if ($LASTEXITCODE -eq 0) {
+            throw "negative Compose topology unexpectedly passed: $Name"
+        }
+    }
+
+    $composeText = [IO.File]::ReadAllText($composeCase)
+    Assert-StaticValidatorFails 'API missing proxmox-egress' (
+        $composeText.Replace('networks: [app-db, remote-ops-control, api-ingress, proxmox-egress]', 'networks: [app-db, remote-ops-control, api-ingress]'))
+    Assert-StaticValidatorFails 'wrong proxmox-egress member' (
+        $composeText.Replace('networks: [app-db, feishu-egress]', 'networks: [app-db, feishu-egress, proxmox-egress]'))
+    $proxmoxBlockPattern = '(?ms)(^  proxmox-egress:\r?\n.*?)(?=^  [A-Za-z0-9_-]+:\r?$|^volumes:|^secrets:)'
+    $proxmoxBlock = [regex]::Match($composeText, $proxmoxBlockPattern).Value
+    if ([string]::IsNullOrWhiteSpace($proxmoxBlock)) { throw 'Proxmox egress network block is missing from negative test fixture' }
+    function Replace-ProxmoxBlock([string]$Text, [string]$Replacement) {
+        return [regex]::Replace($Text, $proxmoxBlockPattern, [System.Text.RegularExpressions.MatchEvaluator]{ param($match) $Replacement })
+    }
+    Assert-StaticValidatorFails 'proxmox-egress internal' (
+        Replace-ProxmoxBlock $composeText ($proxmoxBlock.Replace('    driver: bridge', "    internal: true`n    driver: bridge")))
+    Assert-StaticValidatorFails 'proxmox-egress masquerade disabled' (
+        Replace-ProxmoxBlock $composeText ($proxmoxBlock.Replace('enable_ip_masquerade: "true"', 'enable_ip_masquerade: "false"')))
+    Assert-StaticValidatorFails 'proxmox-egress ICC enabled' (
+        Replace-ProxmoxBlock $composeText ($proxmoxBlock.Replace('enable_icc: "false"', 'enable_icc: "true"')))
     Write-Output 'RESULT: PASS'
-    Write-Output 'CHECK: P2-003 runtime evidence template self-pass is rejected'
+    Write-Output 'CHECK: P2-003 runtime evidence and Proxmox-egress negative cases are rejected'
     exit 0
 } finally {
     Remove-Item -LiteralPath $temporary -Recurse -Force -ErrorAction SilentlyContinue

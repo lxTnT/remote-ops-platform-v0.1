@@ -1,6 +1,6 @@
 # P2-003E：公司 Ubuntu 真实 Guacamole 闭环验收
 
-状态：`BLOCKED`
+状态：`IN_PROGRESS / PENDING_COMPANY_REVALIDATION`
 负责人：公司执行会话/项目经理
 
 ## 范围
@@ -17,10 +17,11 @@
 
 ## 当前阻断
 
-本任务状态为`BLOCKED`，原因`BLOCKED_BY_P2_003F`。P2-003F 正在补齐此前未形成可执行合同的现场依赖：`sync-worker` 的最小 Feishu
-egress、`guacd` 的最小 RDP egress、公司 Nginx HTTPS browser ingress、从空库建立
-Fixture 的 API/CLI 路径，以及 ticket 不出 URL 的可操作浏览器 handoff。P2-003F 未经
-本机回归、项目经理复审、主线冻结和唯一正式交付包生成前，本任务不得开始或标记通过。
+P2-003F 五项公司验证缺陷已在 `2bccd6a` 基线之上完成统一本机集成；本任务仍等待按统一
+集成提交重新绑定的交付物、公司 IT/安全脱敏证据和真实 Guacamole 闭环。浏览器 origin 缺失、占位符、非 HTTPS、
+带路径或三项漂移时，P2-003F preflight/config 必须先行失败，不得以现场临时修改后继续
+作为本机通过证据。公司批准 origin、证书 SAN、Nginx 访问以及真实浏览器 handoff 仍为
+`PENDING_COMPANY_REVALIDATION`，本任务不得标记通过。
 
 ## 前置门禁
 

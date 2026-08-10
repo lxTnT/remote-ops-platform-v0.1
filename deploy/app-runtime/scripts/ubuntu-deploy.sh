@@ -99,9 +99,16 @@ validate() {
 
 status() { run_preflight; compose ps; printf 'ACTION: status\nRESULT: PASS\n'; }
 
+require_interactive_tty() {
+  if [[ ! -t 0 || ! -t 1 ]]; then
+    fail 'bootstrap-admin requires a real interactive TTY on stdin and stdout; run it manually from a company Ubuntu terminal; AI/automation may only run preflight or display this instruction and must not provide or enter a password'
+  fi
+}
+
 bootstrap_admin() {
+  require_interactive_tty
   run_preflight
-  compose exec api python -m app.cli bootstrap-admin --username admin
+  compose exec --interactive --tty api python -m app.cli bootstrap-admin --username admin
 }
 
 rollback() {

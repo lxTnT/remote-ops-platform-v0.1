@@ -98,6 +98,39 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
+    def validate_controlled_browser_origin(self) -> Settings:
+        if not self.environment.startswith("controlled"):
+            return self
+        if len(self.browser_allowed_origins) != 1 or self.guacamole_browser_origin is None:
+            raise ValueError(
+                "controlled browser origin settings require exactly one allowed origin "
+                "and a Guacamole origin"
+            )
+        for origin in (self.browser_allowed_origins[0], self.guacamole_browser_origin):
+            parsed = urlsplit(str(origin))
+            if (
+                parsed.scheme != "https"
+                or not parsed.hostname
+                or parsed.username
+                or parsed.password
+                or parsed.path not in ("", "/")
+                or parsed.query
+                or parsed.fragment
+            ):
+                raise ValueError("controlled browser origins must be pathless HTTPS origins")
+            try:
+                port = parsed.port
+                if port is not None and not 1 <= port <= 65_535:
+                    raise ValueError("port is out of range")
+            except ValueError as error:
+                raise ValueError("controlled browser origin has an invalid port") from error
+        if str(self.browser_allowed_origins[0]).rstrip("/") != str(
+            self.guacamole_browser_origin
+        ).rstrip("/"):
+            raise ValueError("controlled browser origin settings must match exactly")
+        return self
+
+    @model_validator(mode="after")
     def validate_api_transport(self) -> Settings:
         parsed = urlsplit(str(self.api_base_url))
         if parsed.scheme.lower() == "https":

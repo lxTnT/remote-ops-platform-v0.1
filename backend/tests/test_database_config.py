@@ -24,6 +24,30 @@ def test_database_url_is_required(monkeypatch: pytest.MonkeyPatch) -> None:
         Settings(_env_file=None)
 
 
+def test_controlled_browser_origin_requires_one_https_origin() -> None:
+    settings = Settings(
+        _env_file=None,
+        database_url="sqlite://",
+        environment="controlled",
+        cors_origins=["https://ops.test"],
+    )
+    assert str(settings.cors_origins[0]).rstrip("/") == "https://ops.test"
+
+
+@pytest.mark.parametrize(
+    "origins",
+    [[], ["http://ops.test"], ["https://ops.test/path"], ["https://ops.test?a=1"]],
+)
+def test_controlled_browser_origin_rejects_empty_or_non_origin_values(origins: list[str]) -> None:
+    with pytest.raises(ValidationError, match="APP_CORS_ORIGINS"):
+        Settings(
+            _env_file=None,
+            database_url="sqlite://",
+            environment="controlled",
+            cors_origins=origins,
+        )
+
+
 def test_mysql_table_defaults_to_innodb_and_utf8mb4() -> None:
     statement = str(CreateTable(FoundationProbe.__table__).compile(dialect=mysql.dialect()))
 

@@ -33,6 +33,7 @@ services:
       APP_DATABASE_PORT: "3306"
       APP_DATABASE_NAME: ${APP_MYSQL_DATABASE:?set APP_MYSQL_DATABASE}
       APP_DATABASE_USER: ${APP_MYSQL_USER:?set APP_MYSQL_USER}
+      APP_CORS_ORIGINS: ${APP_CORS_ORIGINS:?set APP_CORS_ORIGINS}
     secrets: [app_db_password]
     depends_on:
       app-mysql: {condition: service_healthy}
@@ -55,7 +56,7 @@ services:
       APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS: ${APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS:-900}
       APP_GUACAMOLE_GATEWAY_URL: https://gateway:8443/v1/launches
       APP_GUACAMOLE_GATEWAY_CA_CERT_FILE: /run/secrets/gateway_tls_ca
-      APP_CORS_ORIGINS: ${APP_CORS_ORIGINS:-[]}
+      APP_CORS_ORIGINS: ${APP_CORS_ORIGINS:?set APP_CORS_ORIGINS}
       APP_P2_003E_ACCEPTANCE_UI_ENABLED: ${APP_P2_003E_ACCEPTANCE_UI_ENABLED:-false}
       APP_P2_003E_ACCEPTANCE_GATE_TTL_SECONDS: ${APP_P2_003E_ACCEPTANCE_GATE_TTL_SECONDS:-900}
       APP_FEISHU_OAUTH_ENABLED: ${APP_FEISHU_OAUTH_ENABLED:-false}
@@ -74,7 +75,7 @@ services:
       - api_tls_key
     depends_on:
       app-migrate: {condition: service_completed_successfully}
-    networks: [app-db, remote-ops-control, api-ingress]
+    networks: [app-db, remote-ops-control, api-ingress, proxmox-egress]
     ports: ["127.0.0.1:${API_BIND_PORT:-8010}:8443"]
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8443"]
     healthcheck:
@@ -93,6 +94,7 @@ services:
       APP_DATABASE_PORT: "3306"
       APP_DATABASE_NAME: ${APP_MYSQL_DATABASE:?set APP_MYSQL_DATABASE}
       APP_DATABASE_USER: ${APP_MYSQL_USER:?set APP_MYSQL_USER}
+      APP_CORS_ORIGINS: ${APP_CORS_ORIGINS:?set APP_CORS_ORIGINS}
       APP_FEISHU_APP_ID: ${APP_FEISHU_APP_ID:-}
       APP_FEISHU_API_BASE_URL: ${APP_FEISHU_API_BASE_URL:-https://open.feishu.cn}
       APP_FEISHU_BASE_TABLE_ID: ${APP_FEISHU_BASE_TABLE_ID:-}
@@ -120,12 +122,15 @@ services:
     profiles: ["admin"]
     image: ${API_IMAGE:?set API_IMAGE}
     restart: "no"
+    stdin_open: true
+    tty: true
     environment:
       APP_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
       APP_DATABASE_HOST: app-mysql
       APP_DATABASE_PORT: "3306"
       APP_DATABASE_NAME: ${APP_MYSQL_DATABASE:?set APP_MYSQL_DATABASE}
       APP_DATABASE_USER: ${APP_MYSQL_USER:?set APP_MYSQL_USER}
+      APP_CORS_ORIGINS: ${APP_CORS_ORIGINS:?set APP_CORS_ORIGINS}
     secrets: [app_db_password]
     depends_on:
       app-mysql: {condition: service_healthy}
@@ -144,6 +149,7 @@ services:
       APP_DATABASE_PORT: "3306"
       APP_DATABASE_NAME: ${APP_MYSQL_DATABASE:?set APP_MYSQL_DATABASE}
       APP_DATABASE_USER: ${APP_MYSQL_USER:?set APP_MYSQL_USER}
+      APP_CORS_ORIGINS: ${APP_CORS_ORIGINS:?set APP_CORS_ORIGINS}
       APP_FEISHU_BASE_FIELD_MAPPING: ${APP_FEISHU_BASE_FIELD_MAPPING:?set APP_FEISHU_BASE_FIELD_MAPPING}
       APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS: ${APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS:-900}
     secrets: [app_db_password, guac_connection_catalog]
@@ -167,6 +173,7 @@ services:
       APP_DATABASE_PORT: "3306"
       APP_DATABASE_NAME: ${APP_MYSQL_DATABASE:?set APP_MYSQL_DATABASE}
       APP_DATABASE_USER: ${APP_MYSQL_USER:?set APP_MYSQL_USER}
+      APP_CORS_ORIGINS: ${APP_CORS_ORIGINS:?set APP_CORS_ORIGINS}
       APP_FEISHU_BASE_FIELD_MAPPING: ${APP_FEISHU_BASE_FIELD_MAPPING:?set APP_FEISHU_BASE_FIELD_MAPPING}
       APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS: ${APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS:-900}
       APP_P2_003E_ACCEPTANCE_GATE_TTL_SECONDS: ${APP_P2_003E_ACCEPTANCE_GATE_TTL_SECONDS:-900}
@@ -211,6 +218,7 @@ services:
       APP_DATABASE_PORT: "3306"
       APP_DATABASE_NAME: remote_ops_p2_003e_empty_validation
       APP_DATABASE_USER: ${APP_MYSQL_USER:?set APP_MYSQL_USER}
+      APP_CORS_ORIGINS: ${APP_CORS_ORIGINS:?set APP_CORS_ORIGINS}
       APP_FEISHU_BASE_FIELD_MAPPING: ${APP_FEISHU_BASE_FIELD_MAPPING:?set APP_FEISHU_BASE_FIELD_MAPPING}
     secrets: [app_db_password]
     networks: [p2-003e-validation-db]
@@ -225,6 +233,7 @@ services:
       APP_DATABASE_PORT: "3306"
       APP_DATABASE_NAME: ${APP_MYSQL_DATABASE:?set APP_MYSQL_DATABASE}
       APP_DATABASE_USER: ${APP_MYSQL_USER:?set APP_MYSQL_USER}
+      APP_CORS_ORIGINS: ${APP_CORS_ORIGINS:?set APP_CORS_ORIGINS}
       APP_GUACAMOLE_GATEWAY_URL: https://gateway:8443/v1/launches
       APP_GUACAMOLE_GATEWAY_CA_CERT_FILE: /run/secrets/gateway_tls_ca
       APP_GUACAMOLE_REVOKE_MAX_ATTEMPTS: ${APP_GUACAMOLE_REVOKE_MAX_ATTEMPTS:-10}
@@ -264,7 +273,8 @@ services:
       GATEWAY_DATABASE_NAME: ${GATEWAY_MYSQL_DATABASE:?set GATEWAY_MYSQL_DATABASE}
       GATEWAY_DATABASE_USER: ${GATEWAY_MYSQL_USER:?set GATEWAY_MYSQL_USER}
       GATEWAY_API_BASE_URL: https://api:8443
-      GATEWAY_BROWSER_ALLOWED_ORIGINS: ${GATEWAY_BROWSER_ALLOWED_ORIGINS:-[]}
+      GATEWAY_BROWSER_ALLOWED_ORIGINS: ${GATEWAY_BROWSER_ALLOWED_ORIGINS:?set GATEWAY_BROWSER_ALLOWED_ORIGINS}
+      GATEWAY_GUACAMOLE_BROWSER_ORIGIN: ${GATEWAY_GUACAMOLE_BROWSER_ORIGIN:?set GATEWAY_GUACAMOLE_BROWSER_ORIGIN}
       GATEWAY_HANDOFF_ALLOWED_PATHS: ${GATEWAY_HANDOFF_ALLOWED_PATHS:-[]}
     secrets: [gateway_db_password, gateway_key, control_key, event_key]
     depends_on:
@@ -283,7 +293,8 @@ services:
       GATEWAY_DATABASE_NAME: ${GATEWAY_MYSQL_DATABASE:?set GATEWAY_MYSQL_DATABASE}
       GATEWAY_DATABASE_USER: ${GATEWAY_MYSQL_USER:?set GATEWAY_MYSQL_USER}
       GATEWAY_API_BASE_URL: https://api:8443
-      GATEWAY_BROWSER_ALLOWED_ORIGINS: ${GATEWAY_BROWSER_ALLOWED_ORIGINS:-[]}
+      GATEWAY_BROWSER_ALLOWED_ORIGINS: ${GATEWAY_BROWSER_ALLOWED_ORIGINS:?set GATEWAY_BROWSER_ALLOWED_ORIGINS}
+      GATEWAY_GUACAMOLE_BROWSER_ORIGIN: ${GATEWAY_GUACAMOLE_BROWSER_ORIGIN:?set GATEWAY_GUACAMOLE_BROWSER_ORIGIN}
       GATEWAY_HANDOFF_ALLOWED_PATHS: ${GATEWAY_HANDOFF_ALLOWED_PATHS:-[]}
       GATEWAY_BROWSER_COOKIE_SECURE: "true"
       GATEWAY_TLS_CERT_FILE: /run/secrets/gateway_tls_cert
@@ -311,7 +322,8 @@ services:
       GATEWAY_DATABASE_NAME: ${GATEWAY_MYSQL_DATABASE:?set GATEWAY_MYSQL_DATABASE}
       GATEWAY_DATABASE_USER: ${GATEWAY_MYSQL_USER:?set GATEWAY_MYSQL_USER}
       GATEWAY_API_BASE_URL: https://api:8443
-      GATEWAY_BROWSER_ALLOWED_ORIGINS: ${GATEWAY_BROWSER_ALLOWED_ORIGINS:-[]}
+      GATEWAY_BROWSER_ALLOWED_ORIGINS: ${GATEWAY_BROWSER_ALLOWED_ORIGINS:?set GATEWAY_BROWSER_ALLOWED_ORIGINS}
+      GATEWAY_GUACAMOLE_BROWSER_ORIGIN: ${GATEWAY_GUACAMOLE_BROWSER_ORIGIN:?set GATEWAY_GUACAMOLE_BROWSER_ORIGIN}
       GATEWAY_HANDOFF_ALLOWED_PATHS: ${GATEWAY_HANDOFF_ALLOWED_PATHS:-[]}
     secrets: [gateway_db_password, gateway_key, control_key, event_key, api_tls_ca]
     depends_on:
@@ -448,6 +460,15 @@ networks:
       com.docker.network.bridge.enable_icc: "false"
   rdp-egress:
     driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "true"
+      com.docker.network.bridge.enable_icc: "false"
+  # Only the API may reach the Proxmox HTTPS endpoint.  This is a distinct
+  # egress boundary from Feishu and RDP; Docker membership is not the company
+  # target allowlist, so IT/host firewall evidence remains mandatory.
+  proxmox-egress:
+    driver: bridge
+    internal: false
     driver_opts:
       com.docker.network.bridge.enable_ip_masquerade: "true"
       com.docker.network.bridge.enable_icc: "false"

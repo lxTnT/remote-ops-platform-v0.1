@@ -182,7 +182,7 @@ assert_network_set() {
 # attached to one extra network is a security failure, not merely a warning.
 assert_network_set app-mysql app-db
 assert_network_set app-migrate app-db
-assert_network_set api app-db api-ingress remote-ops-control
+assert_network_set api app-db api-ingress proxmox-egress remote-ops-control
 assert_network_set sync-worker app-db feishu-egress
 assert_network_set revoke-worker app-db remote-ops-control
 assert_network_set gateway-db gateway-db
@@ -269,8 +269,10 @@ assert_controlled_egress_network() {
 
 sync_worker_id="$(container_id sync-worker)"
 guacd_id="$(container_id guacd)"
+api_id="$(container_id api)"
 assert_controlled_egress_network feishu-egress sync-worker "$sync_worker_id"
 assert_controlled_egress_network rdp-egress guacd "$guacd_id"
+assert_controlled_egress_network proxmox-egress api "$api_id"
 
 host_port_bindings() {
   local id="$1"
@@ -335,6 +337,7 @@ assert_egress_evidence() {
 assert_egress_evidence P2_003_INGRESS_EGRESS_EVIDENCE_FILE 'P2-003 ingress'
 assert_egress_evidence P2_003_FEISHU_EGRESS_EVIDENCE_FILE 'P2-003 Feishu egress'
 assert_egress_evidence P2_003_RDP_EGRESS_EVIDENCE_FILE 'P2-003 RDP egress'
+assert_egress_evidence P2_003_PROXMOX_EGRESS_EVIDENCE_FILE 'P2-003 Proxmox egress'
 
 echo "RESULT: PASS"
 echo "ACTION: validate"

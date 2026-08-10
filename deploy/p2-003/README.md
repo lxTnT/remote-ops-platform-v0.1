@@ -19,13 +19,18 @@ the runtime reference included in that package.
 - Gateway joins the controlled `remote-ops-control` plane, its private
   `gateway-db` data plane and its dedicated `gateway-ingress` host-entry network;
   it never joins `operator-ingress`, `guac-backend`, `rdp-egress`, or any
-  Guacamole backend network. API similarly uses a dedicated `api-ingress` network.
+  Guacamole backend network. API similarly uses a dedicated `api-ingress` network and
+  the separate single-member `proxmox-egress` network; only API may join the latter.
   These ingress networks (API, Gateway and Guacamole operator) are single-service,
   non-internal Docker bridges solely
   to make loopback-only host publishing observable. Their bridge options disable
   IP masquerading and ICC, but non-internal Docker networks are not automatically
   no-egress boundaries; company host firewall/DOCKER-USER evidence is still required.
   The design is proposed in ADR-0038 and remains subject to company runtime verification.
+- `feishu-egress`, `rdp-egress` and `proxmox-egress` are separate non-internal bridge
+  networks with masquerading enabled and ICC disabled; each has exactly one functional
+  member (`sync-worker`, `guacd`, and `api` respectively). Docker membership is not the
+  Proxmox/Feishu/RDP target allowlist, so company IT/host firewall evidence is mandatory.
 - Guacamole and guacd have no published host ports except the loopback-only
   operator port for the web application; database and guacd ports are internal.
 - `GATEWAY_HANDOFF_ALLOWED_PATHS=[]` is the default fail-closed value. The company
@@ -68,6 +73,22 @@ containers and networks but retains named volumes.
 migrates it from empty state, proves that a valid fixture descriptor cannot
 pass without business rows, and removes the disposable containers. It never
 uses or mutates the persistent `app-mysql` data volume.
+
+Create the first admin only once, from a human-operated company Ubuntu terminal
+with a real TTY on both stdin and stdout:
+
+```bash
+bash deploy/p2-003/scripts/ubuntu-deploy.sh bootstrap-admin
+```
+
+The host script fails closed before Compose when called through a pipe,
+redirect, CI job, or AI/automation executor. The `admin-cli` service explicitly
+keeps stdin and TTY open, and the password is entered twice through hidden
+prompts; it is never accepted as a command-line argument or environment
+variable. Automation may run `preflight` or display the instruction only; it
+must not receive or enter the password. If the database already has users, do
+not delete the database/volume or repeat bootstrap. Return only redacted
+`RESULT`/`REASON` diagnostics.
 
 After atomically generating or replacing the company-only connection catalog,
 and only after confirming there is no active acceptance session, reload the
@@ -112,7 +133,7 @@ has passed.
 
 P2-003F is the authoritative company-side sequence for this setup:
 `docs/development/P2-003F-公司Ubuntu受控闭环手册.md`. It adds the required
-single-member Feishu/RDP egress evidence, Nginx HTTPS browser template,
+single-member Feishu/RDP/Proxmox egress evidence, Nginx HTTPS browser template,
 local-account acceptance flow, API/CLI fixture creation, cookie-only handoff
 and cleanup process. Do not substitute direct database queries or an old
 Compose data volume for that sequence.

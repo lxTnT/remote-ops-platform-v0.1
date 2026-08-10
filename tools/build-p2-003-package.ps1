@@ -114,6 +114,7 @@ try {
     Copy-DocsByPattern 'docs/adr' 'ADR-0038-*.md'
     Copy-DocsByPattern 'docs/adr' 'ADR-0041-*.md'
     Copy-DocsByPattern 'docs/adr' 'ADR-0042-*.md'
+    Copy-DocsByPattern 'docs/adr' 'ADR-0043-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003A-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003B-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003C-*.md'

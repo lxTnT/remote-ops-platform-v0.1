@@ -1,6 +1,7 @@
 from functools import lru_cache
+from urllib.parse import urlsplit
 
-from pydantic import AnyHttpUrl, Field, SecretStr
+from pydantic import AnyHttpUrl, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -91,6 +92,31 @@ class Settings(BaseSettings):
         AnyHttpUrl("http://localhost:5173"),
         AnyHttpUrl("http://127.0.0.1:5173"),
     ]
+
+    @model_validator(mode="after")
+    def validate_controlled_browser_origin(self) -> "Settings":
+        if not self.environment.startswith("controlled"):
+            return self
+        if len(self.cors_origins) != 1:
+            raise ValueError("controlled APP_CORS_ORIGINS must contain exactly one origin")
+        origin = urlsplit(str(self.cors_origins[0]))
+        if (
+            origin.scheme != "https"
+            or not origin.hostname
+            or origin.username
+            or origin.password
+            or origin.path not in ("", "/")
+            or origin.query
+            or origin.fragment
+        ):
+            raise ValueError("controlled APP_CORS_ORIGINS must be a pathless HTTPS origin")
+        try:
+            port = origin.port
+            if port is not None and not 1 <= port <= 65_535:
+                raise ValueError("port is out of range")
+        except ValueError as error:
+            raise ValueError("controlled APP_CORS_ORIGINS has an invalid port") from error
+        return self
 
 
 @lru_cache

@@ -13,8 +13,12 @@ command -v openssl >/dev/null 2>&1 || fail "openssl is not installed"
 command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is not installed"
 command -v curl >/dev/null 2>&1 || fail "curl is not installed"
 command -v ss >/dev/null 2>&1 || fail "ss is not installed"
+command -v python3 >/dev/null 2>&1 || fail "python3 is not installed"
 [[ -f .env ]] || fail ".env is missing; copy .env.example and fill controlled paths"
 [[ -f docker-compose.yml ]] || fail "docker-compose.yml is missing"
+
+python3 "$ROOT_DIR/scripts/validate-browser-origin.py" "$ROOT_DIR/.env" \
+  || fail "browser-origin configuration contract is invalid"
 
 secret_paths=(
   APP_DB_PASSWORD_FILE APP_DB_ROOT_PASSWORD_FILE APP_GATEWAY_KEY_FILE
@@ -33,7 +37,7 @@ env_value() {
   printf '%s' "$value"
 }
 
-for egress_evidence_key in P2_003_INGRESS_EGRESS_EVIDENCE_FILE P2_003_FEISHU_EGRESS_EVIDENCE_FILE P2_003_RDP_EGRESS_EVIDENCE_FILE; do
+for egress_evidence_key in P2_003_INGRESS_EGRESS_EVIDENCE_FILE P2_003_FEISHU_EGRESS_EVIDENCE_FILE P2_003_RDP_EGRESS_EVIDENCE_FILE P2_003_PROXMOX_EGRESS_EVIDENCE_FILE; do
   [[ -n "$(env_value "$egress_evidence_key")" ]] || fail "$egress_evidence_key is empty in .env"
 done
 
@@ -163,7 +167,8 @@ api_networks="$(service_block api)"
 has_service_network app-db "$api_networks" || fail "API must join app-db"
 has_service_network remote-ops-control "$api_networks" || fail "API must join remote-ops-control"
 has_service_network api-ingress "$api_networks" || fail "API must join api-ingress"
-if has_service_network guac-backend "$api_networks" || has_service_network rdp-egress "$api_networks" || has_service_network feishu-egress "$api_networks" || has_service_network operator-ingress "$api_networks"; then fail "API must not join Guacamole/operator/Feishu networks"; fi
+has_service_network proxmox-egress "$api_networks" || fail "API must join proxmox-egress"
+if has_service_network guac-backend "$api_networks" || has_service_network rdp-egress "$api_networks" || has_service_network feishu-egress "$api_networks" || has_service_network operator-ingress "$api_networks"; then fail "API must not join Guacamole/operator/Feishu/RDP networks"; fi
 sync_worker_networks="$(service_block sync-worker)"
 has_service_network app-db "$sync_worker_networks" || fail "sync-worker must join app-db"
 has_service_network feishu-egress "$sync_worker_networks" || fail "sync-worker must join feishu-egress"
@@ -217,7 +222,7 @@ for network in api-ingress gateway-ingress operator-ingress; do
   [[ "$(network_option "$ingress_networks" com.docker.network.bridge.enable_icc)" == false ]] \
     || fail "$network must disable bridge inter-container connectivity"
 done
-for network in feishu-egress rdp-egress; do
+for network in feishu-egress rdp-egress proxmox-egress; do
   controlled_networks="$(network_block "$network")"
   if grep -Eq '^[[:space:]]*internal:[[:space:]]*true[[:space:]]*$' <<<"$controlled_networks"; then
     fail "$network must be non-internal for approved egress"

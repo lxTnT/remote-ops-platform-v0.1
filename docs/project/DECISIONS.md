@@ -1,6 +1,6 @@
 # 项目决策记录
 
-更新时间：2026-08-08
+更新时间：2026-08-10
 
 状态：`ACCEPTED` / `PROVISIONAL` / `SUPERSEDED`
 
@@ -50,6 +50,9 @@
 | D-042 | ACCEPTED | P2-003E的Windows RDP认证仅使用公司侧受控catalog的最小测试账号边界 | NLA 不得降级。受控catalog为公司主机只读文件/Compose Secret，仅Guacamole和P2-003E readiness命令可读取；其中可含`username`、`password`、可选`domain`和`security=nla`。API、Gateway、浏览器、Git、镜像、日志和交付包均不得得到或回显这些值。账号由公司IT/平台管理员按单一脱敏Windows测试VM、最小权限、可轮换和可停用原则创建；验收结束后旋转/禁用并删除catalog/临时Fixture。该边界已通过本机静态、正向和负向复审；公司真实NLA连接证据仍由P2-003E取得。 |
 | D-043 | ACCEPTED | Docker Hub不可用时允许P2-003显式使用可追溯历史业务镜像进行离线继承重建 | 默认在线Dockerfile不变；离线路径必须基于完整commit的git archive，在断网状态卸载旧项目并以`--no-deps --no-index`安装当前项目，验证依赖specifier、pip check、源码/迁移/入口精确覆盖、import来源和linux/amd64；新镜像及Manifest记录基线Image ID/原revision/构建模式且禁止retag。2026-08-08真实断网实构及TAR/Manifest/SHA交叉核对通过，详见ADR-0042。 |
 | D-044 | ACCEPTED | P2-003候选ZIP不得跨越项目台账/知识库提交继续使用 | D-033的完整源码SHA绑定同样覆盖项目台账和本地知识库镜像。本次提交后，已生成的ZIP只是过期候选，不得传入公司；必须以新的完整SHA重建业务镜像、Manifest、JAR和唯一最终ZIP，再启动P2-003E公司执行。 |
+| D-045 | ACCEPTED | P2-003浏览器 origin 使用三变量精确、HTTPS、fail-closed 初始化契约 | `APP_CORS_ORIGINS` 与 `GATEWAY_BROWSER_ALLOWED_ORIGINS` 各含一个 JSON origin，并与 `GATEWAY_GUACAMOLE_BROWSER_ORIGIN` 原始值完全一致；三者无路径且必须为 canonical `https://` origin。Compose、preflight 和 Backend/Gateway controlled config 同时校验；`.env.example` 只含保留占位符，真实批准 origin、证书 SAN、Nginx 与浏览器闭环仍由 P2-003E 公司现场待验证。 |
+| D-046 | ACCEPTED（本机实现；现场待验证） | P2-003F 缺陷 #4 为 API 增加独立 Proxmox egress | 仅 API 加入非 internal bridge，显式 `masquerade=true`、`ICC=false`；不复用 Feishu/RDP egress，不加入 Guacamole/Gateway DB 网络。静态、preflight 和 runtime 元数据缺陷均 fail closed；Docker 成员不等于 IT/主机防火墙 allowlist，需公司脱敏 Proxmox egress 证据，详见 ADR-0043。 |
+| D-047 | ACCEPTED（本机集成；现场待验证） | P2-003F 五项公司验证缺陷统一以 `2bccd6a` 为基线整合 | admin-cli TTY、浏览器 Origin、sync-now runtime-env、OPERATOR `name` 和 API Proxmox egress 必须共同保留；重叠文件按合同合并并经本机静态/负向/相关测试验证。该集成不生成交付包，不替代公司 Ubuntu、IT、真实 Base 或 Guacamole 证据。 |
 
 ## 待决策事项
 

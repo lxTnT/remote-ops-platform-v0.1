@@ -83,16 +83,23 @@ Guacamole real-provider checks remain `FOLLOW_UP` until their controlled
 environment evidence is collected.
 
 After the first successful deployment and migration, create the first admin
-only on an empty database. The command prompts for the password twice and
-never prints or stores it in the package:
+only once on an empty database. A human must run this from a company Ubuntu
+terminal with a real TTY on both stdin and stdout. The host script fails closed
+before Compose for pipes, redirects, CI jobs, or AI/automation executors;
+automation may only run preflight or display the instruction and must not
+receive or enter the password:
 
 ```bash
-docker compose --env-file .env -f deploy/app-runtime/docker-compose.yml \
-  exec -it api python -m app.cli bootstrap-admin --username admin
+bash deploy/app-runtime/scripts/ubuntu-deploy.sh bootstrap-admin
 ```
 
-The first login must change the temporary password. Do not put a password in
-`.env`, shell history, Git, or returned evidence.
+The script explicitly allocates an interactive TTY for `docker compose exec`.
+The command prompts for the password twice and never accepts or stores it in a
+command-line argument, environment variable, `.env`, shell history, Git,
+ordinary logs, or returned evidence. If the database already has users, do not
+delete the database/volume or repeat bootstrap. Return only redacted
+`RESULT`/`REASON` diagnostics. The first login must change the temporary
+password.
 
 Rollback is intentionally explicit and destructive to schema state:
 

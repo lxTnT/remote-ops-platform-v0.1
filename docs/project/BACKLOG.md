@@ -1,9 +1,19 @@
 # 项目待办
 
-更新时间：2026-08-08
+更新时间：2026-08-10
 
 状态：`TODO` / `IN_PROGRESS` / `BLOCKED` / `FOLLOW_UP` / `DONE`
 优先级：`P0` / `P1` / `P2`
+
+### P2-003F 缺陷 #2：浏览器 origin 配置契约（本机修复）
+
+- `deploy/p2-003/.env.example` 使用不含真实域名/IP 的保留占位符；复制模板后直接
+  preflight 失败是预期的 fail-closed 结果。
+- `APP_CORS_ORIGINS`、`GATEWAY_BROWSER_ALLOWED_ORIGINS`、
+  `GATEWAY_GUACAMOLE_BROWSER_ORIGIN` 由 Compose、preflight 和 controlled 配置模型
+  共同约束为同一个单一、无路径的 HTTPS origin；空值、HTTP、路径、占位符和漂移均拒绝。
+- 本机静态/负向测试已补齐；公司 origin、证书 SAN、Nginx 和真实 handoff 仍由 P2-003E
+  待验证，不把本机 PASS 写成公司验收。
 
 ## Phase 0
 
@@ -62,8 +72,8 @@ Phase 0已按D-024退出：
 | P2-003B | P1 | Guacamole 1.6.0认证与Listener扩展POC | Guacamole扩展开发 | IN_PROGRESS | 历史POC已证明公开API边界；生产扩展源码、Java测试/打包和受控catalog契约已完成本机验证，真实JAR加载、浏览器连接和生命周期仍待P2-003E |
 | P2-003C | P1 | Gateway服务与事件可靠性 | 后端开发 | FOLLOW_UP | 累计本机门禁为Gateway 29 passed/1 skipped、backend 165 passed/11 skipped，Ruff、mypy、当前Java构建及Backend/Gateway真实临时MySQL 8.4迁移通过；真实Gateway/Guacamole和公司Ubuntu证据仍待D/E |
 | P2-003D | P1 | Compose网络、Secret隔离与离线交付 | 交付/基础设施开发 | IN_PROGRESS | ADR-0038修复及本机隔离真实容器回归已通过；扩展网络成员空行误报已由 `a8ae04c` 修复，验证器字段/项目作用域/完整服务矩阵缺口已由 `7fc2fb2` 按D-039补齐并通过本机字段回归。需以最新提交重建唯一正式包，再执行公司Ubuntu `preflight`/`validate` 和 R-030/R-031现场证据；完成后才可进入P2-003E |
-| P2-003E | P1 | 公司Ubuntu真实Guacamole闭环验收 | 公司执行会话/项目经理 | IN_PROGRESS | `PENDING_COMPANY_EXECUTION`；P2-003F/G本机前置已完成，待按本次台账提交后的最新SHA重建唯一最终包并复核，再在公司Ubuntu执行部署、真实Base同步、受控Fixture、IT egress证据、Nginx HTTPS、cookie-only handoff、Guacamole连接/断开/重试/释放及拒绝路径 |
-| P2-003F | P2 | 现场闭环可执行性修复 | P2-003实现会话 / 项目经理复审 | DONE | D-041/D-042及ADR-0041已接受；本机累计规格/规范复审、Java/后端/Gateway/MySQL 8.4及负向门禁通过。现场结果不在F关闭范围，转P2-003E执行 |
+| P2-003E | P1 | 公司Ubuntu真实Guacamole闭环验收 | 公司执行会话/项目经理 | IN_PROGRESS | `PENDING_COMPANY_REVALIDATION`；P2-003F五项缺陷已完成本机统一集成，待按统一集成提交后的最新SHA重建唯一最终包并复核，再在公司Ubuntu执行部署、真实Base同步、受控Fixture、IT egress证据、Nginx HTTPS、cookie-only handoff、Guacamole连接/断开/重试/释放及拒绝路径 |
+| P2-003F | P2 | 现场闭环可执行性修复 | P2-003实现会话 / 项目经理复审 | DONE | 五项公司验证缺陷已在`2bccd6a`基线之上完成统一本机集成；PowerShell 5.1、Bash、Backend/Gateway及定向负向门禁通过。Docker runtime和公司现场结果不在F关闭范围，转P2-003E执行 |
 | P2-003G | P0 | Docker Hub阻断下的离线业务镜像可审计重建 | P2-003交付实现 / 项目经理复审 | DONE | 本机开发完成：可追溯历史基线、当前git archive、断网重装、双重provenance、事务回滚及TAR/Manifest/SHA门禁通过。当前ZIP仅为候选，项目台账提交后必须重建 |
 | P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | TODO | 依赖P2-001状态和P2-002/P2-003状态来源 |
 

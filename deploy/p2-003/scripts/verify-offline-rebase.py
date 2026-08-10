@@ -121,6 +121,7 @@ def verify(
     manifest_path: Path,
     entrypoint_path: Path,
     distribution_name: str,
+    runtime_env_path: Path | None = None,
 ) -> None:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     expected_files = manifest.get("files")
@@ -133,6 +134,12 @@ def verify(
         )
     if _hash(entrypoint_path) != manifest.get("entrypoint_sha256"):
         raise RuntimeError("entrypoint hash differs from the current Git archive")
+    expected_runtime_env = manifest.get("runtime_env_sha256")
+    if expected_runtime_env is not None:
+        if runtime_env_path is None or not runtime_env_path.is_file():
+            raise RuntimeError("runtime environment helper is missing")
+        if _hash(runtime_env_path) != expected_runtime_env:
+            raise RuntimeError("runtime environment helper differs from the current Git archive")
 
     _verify_dependencies(project_root / "pyproject.toml", distribution_name)
     imported = subprocess.run(
@@ -157,12 +164,14 @@ def main() -> None:
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--entrypoint", type=Path, required=True)
     parser.add_argument("--distribution", required=True)
+    parser.add_argument("--runtime-env", type=Path)
     args = parser.parse_args()
     verify(
         args.project_root.resolve(),
         args.manifest.resolve(),
         args.entrypoint.resolve(),
         args.distribution,
+        args.runtime_env.resolve() if args.runtime_env else None,
     )
     print("RESULT: PASS")
 

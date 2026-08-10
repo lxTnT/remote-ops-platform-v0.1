@@ -20,6 +20,12 @@ COMPOSE=(docker compose --project-name "$project_name" --project-directory "$ROO
 fail() { echo "RESULT: FAIL"; echo "REASON: $*"; exit 1; }
 run_preflight() { bash "$ROOT_DIR/scripts/ubuntu-preflight.sh"; }
 
+require_interactive_tty() {
+  if [[ ! -t 0 || ! -t 1 ]]; then
+    fail 'bootstrap-admin requires a real interactive TTY on stdin and stdout; run it manually from a company Ubuntu terminal; AI/automation may only run preflight or display this instruction and must not provide or enter a password'
+  fi
+}
+
 reload_guacamole_catalog() {
   local guacamole_port
   guacamole_port="$(env_value GUACAMOLE_BIND_PORT)"
@@ -123,8 +129,9 @@ case "${1:-}" in
     reload_guacamole_catalog
     ;;
   bootstrap-admin)
+    require_interactive_tty
     run_preflight
-    "${COMPOSE[@]}" --profile admin run --rm admin-cli
+    "${COMPOSE[@]}" --profile admin run --rm --interactive --tty admin-cli
     ;;
   sync-now)
     run_preflight
@@ -132,7 +139,8 @@ case "${1:-}" in
     # force before the controlled run.  The command executes inside that same
     # persistent container; no second network member is created.
     "${COMPOSE[@]}" up -d --pull never --no-build --no-deps --force-recreate sync-worker
-    "${COMPOSE[@]}" exec -T sync-worker python -m app.tasks.feishu_sync
+    "${COMPOSE[@]}" exec -T sync-worker /usr/local/bin/remote-ops-runtime-env \
+      python -m app.tasks.feishu_sync
     ;;
   rollback)
     bash "$ROOT_DIR/scripts/rollback.sh"

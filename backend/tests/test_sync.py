@@ -302,6 +302,17 @@ def test_http_provider_retries_transport_failure_without_logging_secrets(monkeyp
     assert calls == [3.5, 3.5]
 
 
+def test_http_provider_reports_provider_not_configured_without_secret_details() -> None:
+    settings = Settings(database_url="sqlite://")
+    provider = HttpFeishuBaseProvider(settings)
+
+    with pytest.raises(FeishuBaseProviderError) as exc_info:
+        provider.list_records()
+
+    assert exc_info.value.reason == "provider_not_configured"
+    assert "secret" not in str(exc_info.value).lower()
+
+
 def test_manual_api_is_admin_only_and_returns_run(sync_context) -> None:
     session_factory, settings = sync_context
     provider = _provider([_record(1)])

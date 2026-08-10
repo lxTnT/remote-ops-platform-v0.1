@@ -43,3 +43,17 @@ def test_controlled_manual_sync_rejects_a_concurrent_run(monkeypatch, capsys) ->
     output = capsys.readouterr().out
     assert "SYNC_ALREADY_RUNNING" in output
     assert "SYNC_RUN_ID" not in output
+
+
+def test_scheduled_and_controlled_triggers_keep_their_existing_contract(monkeypatch) -> None:
+    triggers: list[str] = []
+
+    def fake_run(*, trigger: str) -> str:
+        triggers.append(trigger)
+        return "run-redacted"
+
+    monkeypatch.setattr(feishu_sync, "_run_feishu_sync", fake_run)
+
+    assert feishu_sync.run_scheduled_feishu_sync() == "run-redacted"
+    assert feishu_sync.run_controlled_manual_feishu_sync() == "run-redacted"
+    assert triggers == ["scheduled", "controlled_manual"]

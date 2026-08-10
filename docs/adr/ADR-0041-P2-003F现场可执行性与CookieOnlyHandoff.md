@@ -1,7 +1,7 @@
 # ADR-0041：P2-003F现场可执行性、受控 egress 与 Cookie-only handoff
 
 状态：`ACCEPTED`
-日期：2026-08-07
+日期：2026-08-10
 
 ## 背景
 
@@ -54,6 +54,12 @@ P2-003E 现场准备证明“Compose 可启动”和“宿主机可访问”不�
 13. 现场 egress 批准证据采用严格三行结构：`RESULT: PASS`、一个批准 `METHOD`、一个
     安全 `APPROVAL_REF`。三字段各且仅一次；任何 `PENDING`/`REPLACE`、冲突、重复或额外
     状态行都拒绝，验证器不得打印文件内容。
+14. P2-003 浏览器 origin 采用三变量显式契约：`APP_CORS_ORIGINS` 和
+    `GATEWAY_BROWSER_ALLOWED_ORIGINS` 各只能包含一个 JSON origin，且必须与
+    `GATEWAY_GUACAMOLE_BROWSER_ORIGIN` 原始值完全一致；三者均为无路径的 canonical
+    `https://` origin。Compose 使用必填插值，preflight 在启动前执行无依赖的标准库校验，
+    Backend/Gateway controlled 配置模型再次 fail closed。`.env.example` 仅含保留占位符，
+    不含真实公司 origin；占位符必须被公司受控配置替换后才可继续。
 
 ## 后果
 
@@ -73,3 +79,9 @@ P2-003E 现场准备证明“Compose 可启动”和“宿主机可访问”不�
 - 把 bearer、password 或 browser ticket 放进 query/fragment：会进入历史、Referer、
   代理和日志风险面。
 - 让部署 Shell 直接 SQL 查询或写入 Fixture：跨数据库结构脆弱，且不满足平台审计边界。
+
+## 2026-08-10 补充
+
+本机已实现并测试上述 origin 初始化契约；该结果只证明个人开发机上的静态、负向和
+配置模型校验。公司批准 origin、证书 SAN、Nginx 和真实 browser handoff 仍由 P2-003E
+在公司环境待验证，不能据此关闭现场风险。
