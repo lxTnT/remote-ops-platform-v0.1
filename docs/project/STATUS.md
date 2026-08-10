@@ -3,7 +3,7 @@
 更新时间：2026-08-10
 总体状态：Phase 0 PASS WITH FOLLOW-UP（已退出）
 当前阶段：Phase 2 — 工作空间闭环（P2-003E公司执行待启动）
-健康度：黄色（P2-003F五项公司验证缺陷已从`2bccd6a`在独立worktree完成统一本机集成；公司Ubuntu/IT证据、真实Base同步和Guacamole闭环仍待验证。当前未生成ZIP/TAR/Manifest或正式镜像包；后续若进入发布流程，必须绑定本次统一集成提交后的最新SHA重建并只生成一个最终ZIP。P2-003E为`IN_PROGRESS / PENDING_COMPANY_REVALIDATION`，不得写成现场通过）
+健康度：黄色（P2-003F五项公司验证缺陷已完成统一本机集成；已按冻结提交`32400ecd8069cb644dad57cac279788a07129036`生成本机最终候选包`artifacts/p2-003-final-package-32400ec/P2-003-remote-ops-v0.3.0-r6.zip`，外层SHA-256为`6b9f5022030cef77a6502ae07889761aa45a6eb78d625d6caa2745c2cad176e4`。公司Ubuntu/IT证据、真实Base同步和Guacamole闭环仍待验证；P2-003E为`IN_PROGRESS / PENDING_COMPANY_REVALIDATION`，不得写成现场通过）
 
 ## 已完成
 
@@ -63,7 +63,7 @@
 
 1. 完成 INT-004 本地账号认证与用户管理，并在公司 Ubuntu 以脱敏管理员账号完成登录/管理员API验证。
 2. 基于最新主线提交重新生成 P2-002 交付包；在公司 Ubuntu/受控环境执行容器 CA 加载、容器内 HTTPS、Proxmox 只读 Token、单 VM 刷新和 fail-closed 现场验证。
-3. 提交本次项目台账和本地知识库镜像后，以新的完整SHA重建P2-003G业务镜像、Manifest和唯一最终ZIP；候选ZIP不得传入公司。然后由P2-003E在公司Ubuntu执行`preflight`/`deploy`/`status`/`validate`、真实Base同步、受控Fixture、IT egress证据、Nginx HTTPS与真实Guacamole连接/断开/重试/释放及拒绝路径。
+3. P2-003本机最终包已按最新完整SHA生成；传输前必须再次核对ZIP外层SHA和`SOURCE-COMMIT.txt`。然后由P2-003E在公司Ubuntu执行`preflight`/`deploy`/`status`/`validate`、真实Base同步、受控Fixture、IT egress证据、Nginx HTTPS与真实Guacamole连接/断开/重试/释放及拒绝路径。
 4. 正式上架后按最终报告第9节执行换IP强制复验，并在医院联调前关闭D-024所列FOLLOW_UP门禁。
 
 本轮验证安排已固化到 `docs/development/P2-CONTROLLED-VALIDATION-PLAN.md`，执行顺序为：交付包/数据库 → Proxmox只读状态 → Guacamole会话闭环。当前默认 Guacamole provider 未接入受控 gateway 时必须保持 fail-closed，不能把无配置或 Fake 结果写成真实连接通过。
@@ -120,5 +120,5 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 ## 本周建议结果
 
 - 完成 P2-001 本地实现、审查、自动化验证及公司 MySQL 8.4 现场门禁。
-- P2-003D/生产扩展的既有本机实现、ZIP校验器、网络成员误报修复和D-036/D-037/D-039仍保留有效部分；任何旧候选包均作废。P2-003F五项缺陷已完成本机统一集成，但公司验证仍待定；当前不得生成或传输ZIP，后续需按统一集成提交后的最新SHA重建并取得公司证据，再进入P2-003E公司验收，P2-004保持待启动。
+- P2-003D/生产扩展的既有本机实现、ZIP校验器、网络成员误报修复和D-036/D-037/D-039仍保留有效部分；任何旧候选包均作废。P2-003F五项缺陷已完成本机统一集成，最新最终包已生成但尚未取得公司验证；不得把本机包校验写成现场通过，需在公司Ubuntu取得证据后进入P2-003E验收，P2-004保持待启动。
 - 持续维护 D-024 FOLLOW-UP、P2-002/P2-003 外部适配器门禁和正式上架网络复验清单。
