@@ -58,7 +58,7 @@ Phase 0已按D-024退出：
 | INT-002 | P1 | 飞书多维表格医院主数据同步 | 集成开发任务 | DONE | 公司Ubuntu真实Base全量同步与重复同步幂等已通过；4373条读取，首次新增4373，第二次更新4373，失败0 |
 | INT-003 | P1 | 远程环境配置接口 | 后端集成开发任务 | DONE | `f0d0b44`、`ce84493`已合入；44 passed、6 skipped，Ruff/format/mypy通过；未执行受控环境联调 |
 | INT-004 | P1 | 本地账号认证与用户管理 | 后端/前端集成开发任务 | IN_PROGRESS | 按D-031先实现本地账号密码登录、一次性管理员引导、用户管理、会话锁定、审计与CSRF；飞书OAuth和域账号延期；完成公司Ubuntu脱敏登录与管理员API验证后解除P2-002管理员API验证阻塞 |
-| FE-001 | P1 | 医院目录和远程环境页面 | 前端开发任务 | DONE | `cbbc6a0`、`89c3f9b`、`bdad8b5`、`17ff6ad`已合入；17 tests、typecheck、lint、build通过；受控环境联调待后续阶段 |
+| FE-001 | P1 | 医院目录和远程环境页面 | 前端开发任务 | DONE | `cbbc6a0`、`89c3f9b`、`bdad8b5`、`17ff6ad`已合入；范围仅含登录、医院目录/详情、远程环境配置和同步状态，不代表工作空间产品前端完成 |
 | QA-001 | P1 | 状态机、权限、幂等和并发测试基线 | 测试开发任务 | FOLLOW_UP | 本地基线已合入`5d906b5`；Phase 2工作空间/租约API和公司Ubuntu真实双请求竞争测试转入P2门禁 |
 
 ## Phase 2任务
@@ -67,19 +67,22 @@ Phase 0已按D-024退出：
 |---|---|---|---|---|---|
 | P2-001 | P0 | 工作空间调度与租约闭环 | Phase 2开发任务 | DONE | 已合入主线 `c76b985`；修复迁移回退顺序后，DEV-002 v0.3.0-r2 公司 Ubuntu `validate`、`status` 均 PASS；Proxmox/Guacamole真实适配器另列任务 |
 | P2-002 | P1 | Proxmox VM状态适配器 | Phase 2集成开发任务 | FOLLOW_UP | CA 注入修复已合入主线 `331aabd`、`eb07c5c`；API 仅以只读方式挂载受控 CA，容器内严格 TLS 校验并 fail-closed；需重新生成交付包并完成容器内 HTTPS、公司只读 Token、网络/证书及 MySQL 8.4 现场验证 |
-| P2-003 | P1 | Guacamole连接映射与会话适配器 | Phase 2集成开发任务 | IN_PROGRESS | P2-003F/G本机开发及门禁已通过；当前候选ZIP因本次台账提交必须重绑最新SHA，不得用于公司执行。公司P2-003E闭环证据完成前不得关闭 |
-| P2-003A | P1 | Gateway浏览器入口与启动合同 | 架构评审 | IN_PROGRESS | 设计合同已冻结；Gateway票据、Cookie、redeem/event本机实现已补齐，真实浏览器和公司环境门禁仍待P2-003E；不单独生成阶段包，统一使用P2-003冻结交付包 |
-| P2-003B | P1 | Guacamole 1.6.0认证与Listener扩展POC | Guacamole扩展开发 | IN_PROGRESS | 历史POC已证明公开API边界；生产扩展源码、Java测试/打包和受控catalog契约已完成本机验证，真实JAR加载、浏览器连接和生命周期仍待P2-003E |
-| P2-003C | P1 | Gateway服务与事件可靠性 | 后端开发 | FOLLOW_UP | 累计本机门禁为Gateway 29 passed/1 skipped、backend 165 passed/11 skipped，Ruff、mypy、当前Java构建及Backend/Gateway真实临时MySQL 8.4迁移通过；真实Gateway/Guacamole和公司Ubuntu证据仍待D/E |
+| P2-003 | P1 | Guacamole连接映射与会话适配器 | Phase 2集成开发任务 | DONE | r10 公司 Ubuntu 洁净闭环及补验全部通过；进入维护跟踪，RDP测试证书例外另由R-045/R-048跟踪 |
+| P2-003A | P1 | Gateway浏览器入口与启动合同 | 架构评审 | DONE | 设计合同、Gateway票据/Cookie/redeem/event及公司 r10 浏览器闭环均通过；不单独生成阶段包 |
+| P2-003B | P1 | Guacamole 1.6.0认证与Listener扩展POC | Guacamole扩展开发 | DONE | 生产 JAR、Docker Maven、真实 Guacamole 加载、SSO、RDP 和事件生命周期均在 r10 公司验收通过 |
+| P2-003C | P1 | Gateway服务与事件可靠性 | 后端开发 | DONE | 本机门禁及公司 r10 真实 launch/redeem/event、幂等、错误拒绝、超时/TLS/重启重试和租约释放均通过 |
 | P2-003D | P1 | Compose网络、Secret隔离与离线交付 | 交付/基础设施开发 | DONE | ADR-0038修复、扩展网络门禁、完整服务矩阵、Secret边界和本机隔离真实容器回归已通过；历史 r7 曾按冻结SHA生成并通过唯一ZIP/Manifest/SHA门禁，后因 P2-003I 新提交作废。公司Ubuntu `preflight`/`validate` 与 R-030/R-031现场证据由P2-003E执行 |
-| P2-003E | P1 | 公司Ubuntu真实Guacamole闭环验收 | 公司执行会话/项目经理 | IN_PROGRESS | r9功能链路`PASS WITH EXCEPTION`，但使用了包外allowlist/脚本挂载和手工镜像tag，不满足洁净包验收。待P2-003K生成唯一r10后，从新目录无包外修改复验；短期RDP证书例外按D-054限定 |
+| P2-003E | P1 | 公司Ubuntu真实Guacamole闭环验收 | 公司执行会话/项目经理 | DONE | r10 包 SHA/提交匹配；部署、同步、PVE、readiness、浏览器/RDP、事件、释放、错误拒绝、超时/TLS/重启、rollback/redeploy 补验全部 PASS，无包外修改。短期 RDP 证书例外按 D-054 限定 |
 | P2-003F | P2 | 现场闭环可执行性修复 | P2-003实现会话 / 项目经理复审 | DONE | 五项公司验证缺陷已在`2bccd6a`基线之上完成统一本机集成；PowerShell 5.1、Bash、Backend/Gateway及定向负向门禁通过。Docker runtime和公司现场结果不在F关闭范围，转P2-003E执行 |
 | P2-003G | P0 | Docker Hub阻断下的离线业务镜像可审计重建 | P2-003交付实现 / 项目经理复审 | DONE | 本机开发完成：可追溯历史基线、当前git archive、断网重装、双重provenance、事务回滚及TAR/Manifest/SHA门禁通过；r9已用于功能验证但因后续P2-003K源码/合同变化不再是有效洁净包，下一候选为r10 |
 | P2-003H | P1 | r6现场剩余缺陷与Guacamole SSO完整闭环 | P2-003H实现会话 / 项目经理复审 | DONE | 本机修复、测试、双轴审查、离线镜像重建和r7组包已完成；Backend 179 passed/11 skipped、Gateway 41 passed/1 skipped。公司 Ubuntu/PVE/Guacamole 复验由P2-003E执行，现场状态仍为 PENDING_COMPANY_REVALIDATION |
 | P2-003I | P1 | r7/r8现场缺陷补丁与Guacamole事件幂等回放 | P2-003I实现 / 项目经理复审 | DONE | 本机红绿回归和审查已完成：Compose `{}`/`null`/空值归一化、Guacamole密码子进程边界、事件幂等与冲突门禁均保留；r9公司功能证据已取得，洁净交付转P2-003K/r10 |
 | P2-003J | P1 | r8 catalog 绑定409诊断与运行态门禁 | P2-003J实现 / 项目经理复审 | DONE | r8为PARTIAL PASS；本机公开HTTP门禁证明一致摘要200、变化摘要409。主机/运行Guacamole catalog一致性检查已通过正负回归，任何变化强制reload、fresh gate和新ticket；D-054只改变受控allowlist，不改变绑定顺序 |
-| P2-003K | P1 | r9证书例外固化、镜像标签修复与r10洁净交付 | P2-003K实现 / 项目经理复审 | IN_PROGRESS | 本机实现、双轴审查及真实Docker/Java/候选包发布门禁已通过：证书例外只允许`TEST + DEDICATED + ENABLED + NLA`；在线/离线构建绑定精确冻结提交与洁净输入；ImageTag贯穿环境模板和Manifest，最终包验证不可跳过。候选不交付；待以最终冻结SHA生成唯一r10并由公司无包外修改洁净复验 |
-| P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | TODO | 依赖P2-001状态和P2-002/P2-003状态来源 |
+| P2-003K | P1 | r9证书例外固化、镜像标签修复与r10洁净交付 | P2-003K实现 / 项目经理复审 | DONE | 本机实现/审查/发布门禁及公司 r10 无包外修改洁净复验完成；ImageTag、Manifest、SOURCE-COMMIT、JAR、ZIP/SHA一致，证书例外仅限受控 TEST/DEDICATED/NLA |
+| FE-002 | P0 | 普通用户工作空间前端闭环 | Phase 2前端/后端集成任务 | TODO | 已形成任务书；补齐正式页面的申请、launch/redeem/handoff、我的会话、续用、重连和释放；不复用P2-003E验收Fixture |
+| P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | TODO | 已形成任务书；依赖P2-001/P2-002/P2-003事实来源及FE-002查询合同，复用现有强制释放 |
+| FE-003 | P1 | 管理员本地用户管理页面 | Phase 2前端任务 | TODO | 已形成任务书；为INT-004已有创建、启停、解锁、重置密码和角色API提供正式管理页面 |
+| FE-004 | P0 | 正式前端部署与公司联调 | 前端交付/公司执行任务 | TODO | 依赖FE-002/P2-004/FE-003全部冻结；新增正式前端离线镜像、同源Nginx路由、统一ZIP和公司浏览器闭环验收 |
 
 ## 待用户提供
 

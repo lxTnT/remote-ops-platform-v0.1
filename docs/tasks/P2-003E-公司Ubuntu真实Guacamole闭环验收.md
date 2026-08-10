@@ -1,6 +1,6 @@
 # P2-003E：公司 Ubuntu 真实 Guacamole 闭环验收
 
-状态：`IN_PROGRESS / PENDING_COMPANY_REVALIDATION`
+状态：`DONE / COMPANY_ACCEPTED_WITH_CONTROLLED_CERTIFICATE_FOLLOW_UP`
 负责人：公司执行会话/项目经理
 
 ## 范围
@@ -15,16 +15,16 @@
 - 不回传真实 IP、域名、医院名称、VPN、账号、密码、Token、CA 或业务数据。
 - 不验证医院资产级 SSH/RDP 代理。
 
-## 当前阻断
+## 历史阻断（已关闭）
 
 P2-003F/P2-003H 的公司验证缺陷已在个人电脑完成本机修复，但 r7 公司回传又发现三项
 P2-003I 交付包缺陷：Compose 零优先级渲染解析、Guacamole 密码子进程环境以及 Gateway
 迟到/重复 extension event 处理。P2-003I 修复后的 r8 唯一交付物尚未完成公司复验；本任务仍等待按最新
 冻结提交重新绑定的交付物、公司 IT/安全脱敏证据和真实 Guacamole 闭环。浏览器 origin 缺失、占位符、非 HTTPS、
 带路径或三项漂移时，P2-003F/P2-003I preflight/config 必须先行失败，不得以现场临时修改后继续
-作为本机通过证据。公司批准 origin、证书 SAN、Nginx 访问以及真实浏览器 handoff 仍为
-`PENDING_COMPANY_REVALIDATION`，本任务不得标记通过。r7 核心链路 PASS 只作为历史现场证据，
-不替代 r8 的完整复验；Windows VM 自签名证书另作为公司配置跟进，不得通过代码默认关闭证书校验。
+作为本机通过证据。上述阻断已由 r10 公司报告和补验关闭。Windows 测试 VM 仍使用 D-054
+允许的 `ignore-cert=true` 受控例外；医院、预生产和生产不适用，R-045/R-048继续跟踪
+受信任证书部署和例外移除。
 
 ## 前置门禁
 
@@ -63,9 +63,11 @@ P2-003I 交付包缺陷：Compose 零优先级渲染解析、Guacamole 密码子
 5. Gateway 超时/TLS/重启后不创建孤立会话，原租约可按规则重试。
 6. 普通释放、强制释放、断线宽限和审计记录均符合 P2-001/P2-003。
 
-## 退出条件
+## 退出条件（已满足）
 
-所有必测项有脱敏证据且无阻断风险后，P2-003 才能关闭；否则保持 `FOLLOW_UP`。
+所有必测项均有 r10 公司脱敏证据：部署门禁、同步、PVE/readiness、浏览器 handoff、SSO、
+RDP、事件幂等/错误拒绝、普通/强制释放、Gateway 超时/TLS/重启重试、rollback/redeploy。
+无包外修改；P2-003E/P2-003K关闭。仅证书例外后续风险保持 OPEN。
 
 ## 现场 Fixture 失败处理
 

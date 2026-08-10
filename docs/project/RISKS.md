@@ -55,6 +55,7 @@
 | R-047 | catalog 在 readiness/launch 后变化导致扩展 redeem 409 | 高 | 高 | r8 已通过 precheck/gate 与 browser handoff，但现场为证书问题追加 catalog 参数后 `/v1/extension/redeem` 返回409，RDP未到达 | D-053/ADR-0045：precheck/gate 比较主机与运行中 Guacamole catalog；变化后强制 reload、fresh gate 和新 ticket，禁止重试旧票据或现场放宽 allowlist；r9 公司闭环通过前保持OPEN | OPEN |
 | R-048 | 临时忽略RDP证书的例外扩散到非测试环境 | 高 | 中 | `ignore-cert=true` 会跳过目标证书校验，若复制到医院、预生产或生产将增加中间人风险 | ADR-0046限定公司P2指定TEST/DEDICATED实例、最小账号和NLA；源码按环境/值fail-closed，手册标明失效条件；受信任证书部署并移除例外前保持OPEN | OPEN |
 | R-049 | r9业务镜像标签与环境模板不一致导致现场手工tag | 高 | 高 | r9 TAR标签为冻结提交标签，但`.env.example`仍引用`p2-003d`，公司需要手工`docker tag`才能启动 | P2-003K使最终包模板与Manifest标签一致并增加加载后零手工tag门禁；r10洁净复验前保持OPEN | OPEN |
+| R-050 | P2后端闭环被误认为正式产品前端已完成 | 高 | 高 | P2-003E受控验收页连接成功，但Vue仅有登录、医院目录/详情和同步页，Compose/Nginx根路由仍未部署正式前端 | D-055将剩余范围拆为FE-002/P2-004/FE-003/FE-004；正式Vue全流程、管理页、离线镜像、同源部署和公司浏览器验收全部通过前保持OPEN | OPEN |
 
 ## 风险评审规则
 
@@ -62,3 +63,13 @@
 - 新风险先登记，再决定是否阻断当前阶段。
 - 高影响风险必须有责任人、触发信号和处理方式。
 - 风险关闭时保留记录和关闭依据。
+
+## 2026-08-11：P2-003 r10 公司验收后的当前风险覆盖
+
+公司 r10 脱敏报告及补验已证明 P2-003E/P2-003K 的部署、同步、PVE/readiness、浏览器/RDP、
+事件、普通/强制释放、错误请求拒绝、Gateway 超时/TLS/重启、rollback/redeploy 均通过，且无
+包外修改。上述历史风险 R-025、R-026、R-028、R-032～R-034、R-037～R-044、R-046、R-047、
+R-049 的阻断条件已满足，按本记录视为关闭；原表中的历史 `OPEN` 描述不再代表当前阶段状态。
+
+R-045/R-048 保持 `OPEN`：Windows 测试 VM 仍使用 D-054 限定的 `ignore-cert=true`，待安装
+受信任证书、删除例外并复验后关闭。该例外不得扩展到医院、预生产或生产。
