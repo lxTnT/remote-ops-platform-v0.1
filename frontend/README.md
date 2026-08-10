@@ -21,3 +21,13 @@ npm run typecheck
 npm run lint
 npm run build
 ```
+
+生产构建默认使用同源 API 路径，个人本地 Vite 开发时需要在未提交的
+`frontend/.env.local` 中指定后端地址，例如：
+
+```text
+VITE_API_BASE_URL=http://127.0.0.1:8000
+```
+
+FE-004 的正式镜像构建会拒绝注入 `VITE_API_BASE_URL`；公司 Ubuntu 不运行
+Vite/npm，只通过主机 Nginx 的同源 `/api/`、`/api/health` 路由访问后端。

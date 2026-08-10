@@ -53,9 +53,18 @@ function Assert-P2PackageEnvImageManifest {
     $text = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $EnvPath).Path)
     $apiImage = Get-P2PackageEnvValue $text 'API_IMAGE'
     $gatewayImage = Get-P2PackageEnvValue $text 'GATEWAY_IMAGE'
+    $frontendLineCount = [regex]::Matches($text, '(?m)^FRONTEND_IMAGE=[^\r\n]+$').Count
+    $manifestFrontend = @($Entries | Where-Object { [string]$_.image -like 'remote-ops/frontend:*' })
+    if ($manifestFrontend.Count -gt 1) {
+        throw 'image Manifest contains multiple Frontend images'
+    }
     $frontendImage = $null
-    if ([regex]::Matches($text, '(?m)^FRONTEND_IMAGE=[^\r\n]+$').Count -eq 1) {
+    if ($manifestFrontend.Count -eq 1) {
+        if ($frontendLineCount -ne 1) { throw 'FE-004 image Manifest requires exactly one FRONTEND_IMAGE assignment' }
         $frontendImage = Get-P2PackageEnvValue $text 'FRONTEND_IMAGE'
+    }
+    elseif ($frontendLineCount -ne 0) {
+        throw 'legacy six-image Manifest must not contain FRONTEND_IMAGE'
     }
     foreach ($expected in @($apiImage, $gatewayImage, $frontendImage)) {
         if ([string]::IsNullOrWhiteSpace($expected)) { continue }

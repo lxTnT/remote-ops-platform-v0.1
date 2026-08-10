@@ -6,10 +6,10 @@
 
 ## 1. 接收与解压
 
-在公司工作机接收唯一 `FE-004-remote-ops-v<版本>.zip` 和外层 SHA-256 文件。先校验外层 SHA，再解压到全新目录；不要覆盖旧 P2-003 目录，也不要在旧 Compose 项目上执行。
+在公司工作机接收唯一 `FE-004-remote-ops-v<版本>.zip` 和对应的外层 SHA-256 校验文件（例如同名 `.sha256`）。先使用校验文件验证外层 ZIP，再解压到全新目录；不要覆盖旧 P2-003 目录，也不要在旧 Compose 项目上执行。
 
 ```bash
-sha256sum FE-004-remote-ops-v<版本>.zip
+sha256sum -c FE-004-remote-ops-v<版本>.zip.sha256
 unzip -q FE-004-remote-ops-v<版本>.zip -d /opt/remote-ops-platform/fe004-v<版本>
 cd /opt/remote-ops-platform/fe004-v<版本>
 sha256sum -c MANIFEST-SHA256.txt

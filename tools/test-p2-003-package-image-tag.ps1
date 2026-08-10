@@ -31,6 +31,19 @@ try {
     )
     Assert-P2PackageEnvImageManifest -EnvPath $envPath -Entries $matchingManifest
 
+    $legacyEnvPath = Join-Path $tempRoot '.env.legacy.example'
+    ($rendered -split "`r?`n" | Where-Object { $_ -notmatch '^FRONTEND_IMAGE=' }) -join "`n" |
+        Set-Content -LiteralPath $legacyEnvPath -Encoding UTF8
+    $legacyManifest = @(
+        [pscustomobject]@{ image = 'remote-ops/api:p2-003-final-0123456' },
+        [pscustomobject]@{ image = 'remote-ops/gateway:p2-003-final-0123456' },
+        [pscustomobject]@{ image = 'mysql:8.4' },
+        [pscustomobject]@{ image = 'mysql:8.0' },
+        [pscustomobject]@{ image = 'guacamole/guacamole:1.6.0' },
+        [pscustomobject]@{ image = 'guacamole/guacd:1.6.0' }
+    )
+    Assert-P2PackageEnvImageManifest -EnvPath $legacyEnvPath -Entries $legacyManifest
+
     $mismatchedManifest = @(
         [pscustomobject]@{ image = 'remote-ops/api:p2-003-final-other' },
         [pscustomobject]@{ image = 'remote-ops/gateway:p2-003-final-other' },

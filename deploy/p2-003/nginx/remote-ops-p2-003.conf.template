@@ -24,6 +24,23 @@ server {
     add_header Referrer-Policy no-referrer always;
     add_header X-Frame-Options DENY always;
 
+    # The API keeps /health for container probes.  Expose it under the same
+    # /api/ namespace used by the frontend without changing the upstream URI.
+    location = /api/health {
+        proxy_pass https://127.0.0.1:__API_BIND_PORT__/health;
+        proxy_http_version 1.1;
+        proxy_ssl_server_name on;
+        proxy_ssl_name api;
+        proxy_ssl_verify on;
+        proxy_ssl_trusted_certificate __REMOTE_OPS_INTERNAL_CA_FILE__;
+        proxy_set_header Host api;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_read_timeout 60s;
+    }
+
     # API server certificate is signed by the controlled internal CA and has
     # SAN DNS:api.  `proxy_ssl_name` intentionally keeps that name while the
     # upstream is loopback-only.

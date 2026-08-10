@@ -141,14 +141,18 @@ try {
     Copy-DocsByPattern 'docs/tasks' 'P2-003I-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003J-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003K-*.md'
-    Copy-TrackedFile 'docs/delivery/P2-003-DELIVERY-TO-COMPANY.md'
     # Keep source text ASCII-only here: Windows PowerShell 5.1 can decode a
     # UTF-8 script's non-ASCII path literal using the active legacy code page.
     Copy-DocsByPattern 'docs/development' 'P2-003F-*.md'
     if (-not [string]::IsNullOrWhiteSpace($FrontendImage)) {
+        # FE-004 has one authoritative company entry point; do not ship the
+        # historical P2-003 runbook as a competing deployment instruction.
         Copy-DocsByPattern 'docs/development' 'FE-004-公司Ubuntu受控部署手册.md'
         Copy-DocsByPattern 'docs/delivery' 'FE-004-DELIVERY-TO-COMPANY.md'
         Copy-DocsByPattern 'docs/reports' 'FE-004-验收矩阵.md'
+    }
+    else {
+        Copy-TrackedFile 'docs/delivery/P2-003-DELIVERY-TO-COMPANY.md'
     }
 
     $imageStage = Join-Path $stageRoot 'deploy/p2-003/offline-images'
