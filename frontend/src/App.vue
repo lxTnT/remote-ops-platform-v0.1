@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing */
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 
 import {
@@ -113,7 +114,9 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
         @click="navigate({ name: 'directory' })"
       >
         <span class="brand-mark">远</span>
-        <span><strong>医院远程运维</strong><small>受控工作空间入口</small></span>
+        <span
+          ><strong>医院远程运维</strong><small>受控工作空间入口</small></span
+        >
       </button>
       <nav
         v-if="authState === 'ready' && user"
@@ -194,7 +197,7 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
         <form class="environment-form" @submit.prevent="submitLocalLogin">
           <label class="full-width">
             用户名
-            <input v-model="loginUsername" autocomplete="username" required>
+            <input v-model="loginUsername" autocomplete="username" required />
           </label>
           <label class="full-width">
             密码
@@ -203,7 +206,7 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
               type="password"
               autocomplete="current-password"
               required
-            >
+            />
           </label>
           <p v-if="loginError" class="form-error">{{ loginError }}</p>
           <div class="form-actions">
@@ -234,7 +237,7 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
               type="password"
               autocomplete="current-password"
               required
-            >
+            />
           </label>
           <label class="full-width">
             新密码
@@ -243,7 +246,7 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
               type="password"
               autocomplete="new-password"
               required
-            >
+            />
           </label>
           <p v-if="passwordError" class="form-error">{{ passwordError }}</p>
           <div class="form-actions">

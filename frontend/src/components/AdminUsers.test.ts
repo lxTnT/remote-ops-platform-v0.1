@@ -58,6 +58,15 @@ function baseApi(overrides: Partial<PlatformApi> = {}): PlatformApi {
     triggerSync: vi.fn(),
     createRemoteEnvironment: vi.fn(),
     updateRemoteEnvironment: vi.fn(),
+    listWorkspaceInstances: vi.fn(),
+    acquireLease: vi.fn(),
+    listMyLeases: vi.fn(),
+    renewLease: vi.fn(),
+    releaseLease: vi.fn(),
+    launchLease: vi.fn(),
+    redeemBrowserLaunch: vi.fn(),
+    reconnectBrowserSession: vi.fn(),
+    openBrowserHandoff: vi.fn(),
     ...overrides,
   }
 }

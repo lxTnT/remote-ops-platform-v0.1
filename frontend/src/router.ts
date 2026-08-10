@@ -23,12 +23,12 @@ export function navigate(route: Route): void {
     route.name === 'directory'
       ? '/'
       : route.name === 'sync'
-      ? '/admin/sync'
+        ? '/admin/sync'
         : route.name === 'sessions'
           ? '/sessions'
-        : route.name === 'admin-users'
-          ? '/admin/users'
-          : `/hospitals/${encodeURIComponent(route.id)}`
+          : route.name === 'admin-users'
+            ? '/admin/users'
+            : `/hospitals/${encodeURIComponent(route.id)}`
   window.history.pushState({}, '', path)
   window.dispatchEvent(new PopStateEvent('popstate'))
 }

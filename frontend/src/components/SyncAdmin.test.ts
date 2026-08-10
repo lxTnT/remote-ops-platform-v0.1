@@ -157,7 +157,10 @@ describe('SyncAdmin', () => {
       records_failed: 0,
       error_code: null,
     }))
-    const listSyncRuns = vi.fn().mockResolvedValueOnce(firstPage).mockResolvedValueOnce([])
+    const listSyncRuns = vi
+      .fn()
+      .mockResolvedValueOnce(firstPage)
+      .mockResolvedValueOnce([])
     const wrapper = mount(SyncAdmin, {
       props: { api: baseApi({ listSyncRuns }), user: admin },
     })

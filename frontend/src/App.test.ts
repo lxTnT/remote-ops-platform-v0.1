@@ -72,7 +72,12 @@ describe('App', () => {
       'fetch',
       vi.fn().mockResolvedValue(
         response(
-          { error: { code: 'AUTH_USER_DISABLED', message: 'Authentication failed' } },
+          {
+            error: {
+              code: 'AUTH_USER_DISABLED',
+              message: 'Authentication failed',
+            },
+          },
           false,
           403,
         ),
@@ -88,7 +93,12 @@ describe('App', () => {
       'fetch',
       vi.fn().mockResolvedValue(
         response(
-          { error: { code: 'FORBIDDEN', message: 'Administrator permission required' } },
+          {
+            error: {
+              code: 'FORBIDDEN',
+              message: 'Administrator permission required',
+            },
+          },
           false,
           403,
         ),
@@ -105,7 +115,12 @@ describe('App', () => {
       if (url.includes('/auth/me')) {
         return Promise.resolve(
           response(
-            { error: { code: 'AUTHENTICATION_REQUIRED', message: 'Authentication required' } },
+            {
+              error: {
+                code: 'AUTHENTICATION_REQUIRED',
+                message: 'Authentication required',
+              },
+            },
             false,
             401,
           ),
@@ -134,7 +149,9 @@ describe('App', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('本地账号登录')
     await wrapper.get('input[autocomplete="username"]').setValue('admin')
-    await wrapper.get('input[autocomplete="current-password"]').setValue('Admin-Password-123!')
+    await wrapper
+      .get('input[autocomplete="current-password"]')
+      .setValue('Admin-Password-123!')
     await wrapper.get('form').trigger('submit.prevent')
     await flushPromises()
     expect(fetchMock).toHaveBeenCalledWith(

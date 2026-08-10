@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing */
 import { computed, ref } from 'vue'
 
 import type { CurrentUser } from '@/api/platform'
@@ -177,9 +178,7 @@ void load()
 
     <div v-if="longLeases.length" class="notice warning-notice" role="status">
       有
-      {{
-        longLeases.length
-      }}
+      {{ longLeases.length }}
       个工作空间已超过提醒阈值；平台不会自动释放活动会话。
     </div>
 

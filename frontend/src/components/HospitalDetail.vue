@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing, vue/multiline-html-element-content-newline */
 import { computed, reactive, ref, watch } from 'vue'
 
 import {
@@ -107,7 +108,10 @@ async function loadAvailability(items: RemoteEnvironment[]) {
   await Promise.all(
     items.map(async (environment) => {
       try {
-        if (environment.workspace_policy === 'POOL' && !environment.workspace_pool_id) {
+        if (
+          environment.workspace_policy === 'POOL' &&
+          !environment.workspace_pool_id
+        ) {
           availability.value[environment.id] = 'unknown'
           return
         }
@@ -417,7 +421,7 @@ watch(
                   type="button"
                   :disabled="
                     environment.status !== 'ENABLED' ||
-                      availability[environment.id] !== 'available'
+                    availability[environment.id] !== 'available'
                   "
                   @click="openRequest(environment)"
                 >
@@ -425,8 +429,8 @@ watch(
                     availability[environment.id] === 'available'
                       ? '申请工作空间'
                       : availabilityLabels[
-                        availability[environment.id] || 'unknown'
-                      ]
+                          availability[environment.id] || 'unknown'
+                        ]
                   }}
                 </button>
                 <button
@@ -482,44 +486,55 @@ watch(
             </button>
           </div>
           <form class="environment-form" @submit.prevent="saveEnvironment">
-            <label>环境名称<input v-model="form.name" required maxlength="255"></label>
-            <label>环境类型<select v-model="form.environment_type">
-              <option value="PRODUCTION">生产</option>
-              <option value="TEST">测试</option>
-              <option value="DISASTER_RECOVERY">灾备</option>
-              <option value="OTHER">其他</option>
-            </select></label>
-            <label>VPN 厂商（元数据）<input
-              v-model="form.vpn_vendor"
-              maxlength="128"
-            ></label>
-            <label>认证方式（元数据）<input
-              v-model="form.vpn_auth_type"
-              maxlength="128"
-            ></label>
-            <label>工作空间策略<select v-model="form.workspace_policy">
-              <option value="DEDICATED">固定工作空间</option>
-              <option value="POOL">共享池</option>
-            </select></label>
-            <label>状态<select v-model="form.status">
-              <option value="CONFIGURING">配置中</option>
-              <option value="ENABLED">已启用</option>
-              <option value="MAINTENANCE">维护中</option>
-              <option value="DISABLED">停用</option>
-            </select></label>
-            <label class="full-width">使用说明<textarea
-              v-model="form.instructions"
-              rows="4"
-              maxlength="2000"
-            />
+            <label
+              >环境名称<input v-model="form.name" required maxlength="255"
+            /></label>
+            <label
+              >环境类型<select v-model="form.environment_type">
+                <option value="PRODUCTION">生产</option>
+                <option value="TEST">测试</option>
+                <option value="DISASTER_RECOVERY">灾备</option>
+                <option value="OTHER">其他</option>
+              </select></label
+            >
+            <label
+              >VPN 厂商（元数据）<input
+                v-model="form.vpn_vendor"
+                maxlength="128"
+            /></label>
+            <label
+              >认证方式（元数据）<input
+                v-model="form.vpn_auth_type"
+                maxlength="128"
+            /></label>
+            <label
+              >工作空间策略<select v-model="form.workspace_policy">
+                <option value="DEDICATED">固定工作空间</option>
+                <option value="POOL">共享池</option>
+              </select></label
+            >
+            <label
+              >状态<select v-model="form.status">
+                <option value="CONFIGURING">配置中</option>
+                <option value="ENABLED">已启用</option>
+                <option value="MAINTENANCE">维护中</option>
+                <option value="DISABLED">停用</option>
+              </select></label
+            >
+            <label class="full-width"
+              >使用说明<textarea
+                v-model="form.instructions"
+                rows="4"
+                maxlength="2000"
+              />
             </label>
             <p v-if="saveError" class="form-error" role="alert">
               {{ saveError }}
             </p>
             <div class="form-actions">
               <button class="secondary-button" type="button" @click="closeForm">
-                取消
-              </button><button class="primary-button" type="submit" :disabled="saving">
+                取消</button
+              ><button class="primary-button" type="submit" :disabled="saving">
                 {{ saving ? '保存中…' : '保存扩展配置' }}
               </button>
             </div>

@@ -321,10 +321,7 @@ export interface PlatformApi {
   changePassword(currentPassword: string, newPassword: string): Promise<void>
   listLocalUsers(): Promise<LocalUser[]>
   createLocalUser(input: CreateLocalUserInput): Promise<LocalUser>
-  updateLocalUser(
-    id: string,
-    input: UpdateLocalUserInput,
-  ): Promise<LocalUser>
+  updateLocalUser(id: string, input: UpdateLocalUserInput): Promise<LocalUser>
   resetLocalUserPassword(id: string, newPassword: string): Promise<LocalUser>
   unlockLocalUser(id: string): Promise<LocalUser>
   listHospitals(query: HospitalQuery): Promise<Hospital[]>

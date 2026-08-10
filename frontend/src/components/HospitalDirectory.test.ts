@@ -83,7 +83,9 @@ describe('HospitalDirectory', () => {
       last_synced_at: null,
     }))
     const listHospitals = vi.fn().mockResolvedValue(page)
-    const wrapper = mount(HospitalDirectory, { props: { api: apiWith(listHospitals), user } })
+    const wrapper = mount(HospitalDirectory, {
+      props: { api: apiWith(listHospitals), user },
+    })
     await flushPromises()
 
     await wrapper.get('input[type="search"]').setValue('医院关键词')
@@ -113,8 +115,13 @@ describe('HospitalDirectory', () => {
       source_updated_at: null,
       last_synced_at: null,
     }))
-    const listHospitals = vi.fn().mockResolvedValueOnce(page).mockResolvedValueOnce([])
-    const wrapper = mount(HospitalDirectory, { props: { api: apiWith(listHospitals), user } })
+    const listHospitals = vi
+      .fn()
+      .mockResolvedValueOnce(page)
+      .mockResolvedValueOnce([])
+    const wrapper = mount(HospitalDirectory, {
+      props: { api: apiWith(listHospitals), user },
+    })
     await flushPromises()
 
     await wrapper.get('.pagination button:last-child').trigger('click')
@@ -122,7 +129,9 @@ describe('HospitalDirectory', () => {
 
     expect(wrapper.text()).toContain('已到目录最后一页')
     expect(wrapper.text()).toContain('脱敏医院-0')
-    expect(wrapper.get('.pagination button:last-child').attributes('disabled')).toBeDefined()
+    expect(
+      wrapper.get('.pagination button:last-child').attributes('disabled'),
+    ).toBeDefined()
   })
 
   it('shows empty, error, and permission states with retry', async () => {

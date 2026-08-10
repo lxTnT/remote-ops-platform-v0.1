@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/* eslint-disable vue/html-self-closing */
 import { ref } from 'vue'
 
 import {
@@ -120,7 +121,7 @@ void load()
           type="search"
           placeholder="输入关键词"
           maxlength="128"
-        >
+        />
       </label>
       <label v-if="user.role === 'ADMIN'" class="filter-field">
         <span>远程接入状态</span>
@@ -140,7 +141,13 @@ void load()
 
     <div v-if="pageError" class="notice error-notice" role="alert">
       <span>{{ pageError }}</span>
-      <button class="secondary-button" type="button" @click="load(lastRequestedOffset)">重试当前页</button>
+      <button
+        class="secondary-button"
+        type="button"
+        @click="load(lastRequestedOffset)"
+      >
+        重试当前页
+      </button>
     </div>
     <div v-if="pageNotice" class="notice" role="status">{{ pageNotice }}</div>
 

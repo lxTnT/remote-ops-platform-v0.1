@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/* eslint-disable vue/html-self-closing */
 import { reactive, ref } from 'vue'
 
 import type {
@@ -97,7 +98,7 @@ async function submit() {
         </label>
         <label>
           工单号（可选）
-          <input v-model="form.ticketNo" maxlength="128" autocomplete="off">
+          <input v-model="form.ticketNo" maxlength="128" autocomplete="off" />
         </label>
         <label>
           预计时长

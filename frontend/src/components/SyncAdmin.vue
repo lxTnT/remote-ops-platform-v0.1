@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/* eslint-disable vue/html-indent, vue/html-closing-bracket-newline */
 import { ref } from 'vue'
 
 import {
@@ -130,9 +131,7 @@ async function loadErrorPage(requestedOffset: number) {
 }
 
 function changeErrorPage(delta: number) {
-  void loadErrorPage(
-    Math.max(0, errorOffset.value + delta * errorPageSize),
-  )
+  void loadErrorPage(Math.max(0, errorOffset.value + delta * errorPageSize))
 }
 
 function retryErrorPage() {
@@ -203,11 +202,19 @@ void load()
         <section class="panel" aria-labelledby="run-list-title">
           <div class="panel-heading">
             <h2 id="run-list-title">最近同步批次</h2>
-            <span class="source-state">第 {{ Math.floor(runOffset / runPageSize) + 1 }} 页</span>
+            <span class="source-state"
+              >第 {{ Math.floor(runOffset / runPageSize) + 1 }} 页</span
+            >
           </div>
           <div v-if="runPageError" class="notice error-notice" role="alert">
             <span>{{ runPageError }}</span>
-            <button class="secondary-button" type="button" @click="retryRunPage">重试当前页</button>
+            <button
+              class="secondary-button"
+              type="button"
+              @click="retryRunPage"
+            >
+              重试当前页
+            </button>
           </div>
           <StatePanel
             v-if="runs.length === 0"
@@ -246,7 +253,11 @@ void load()
               </tbody>
             </table>
           </div>
-          <nav v-if="runs.length > 0" class="pagination" aria-label="同步批次分页">
+          <nav
+            v-if="runs.length > 0"
+            class="pagination"
+            aria-label="同步批次分页"
+          >
             <span>每页 {{ runPageSize }} 条</span>
             <div>
               <button
@@ -272,11 +283,19 @@ void load()
         <section class="panel" aria-labelledby="error-list-title">
           <div class="panel-heading">
             <h2 id="error-list-title">最近失败明细</h2>
-            <span class="source-state">第 {{ Math.floor(errorOffset / errorPageSize) + 1 }} 页</span>
+            <span class="source-state"
+              >第 {{ Math.floor(errorOffset / errorPageSize) + 1 }} 页</span
+            >
           </div>
           <div v-if="errorPageError" class="notice error-notice" role="alert">
             <span>{{ errorPageError }}</span>
-            <button class="secondary-button" type="button" @click="retryErrorPage">重试当前页</button>
+            <button
+              class="secondary-button"
+              type="button"
+              @click="retryErrorPage"
+            >
+              重试当前页
+            </button>
           </div>
           <StatePanel
             v-if="errors.length === 0"
@@ -288,12 +307,18 @@ void load()
               <strong>{{ item.error_code }}</strong>
               <span>{{ item.message }}</span>
               <span>飞书记录：{{ item.feishu_record_id || '未提供' }}</span>
-              <span>医院业务标识：{{ item.external_hospital_id || '未提供' }}</span>
+              <span
+                >医院业务标识：{{ item.external_hospital_id || '未提供' }}</span
+              >
               <span>字段：{{ item.field_name || '未提供' }}</span>
               <small>{{ formatDate(item.created_at) }}</small>
             </li>
           </ul>
-          <nav v-if="errors.length > 0" class="pagination" aria-label="同步错误分页">
+          <nav
+            v-if="errors.length > 0"
+            class="pagination"
+            aria-label="同步错误分页"
+          >
             <span>每页 {{ errorPageSize }} 条</span>
             <div>
               <button

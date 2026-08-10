@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing, vue/multiline-html-element-content-newline */
 import { ref } from 'vue'
 
 import type { AdminAuditLog, AdminPlatformApi } from '@/api/admin'
