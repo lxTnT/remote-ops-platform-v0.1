@@ -19,6 +19,9 @@ const props = defineProps<{
 }>()
 
 const leases = ref<WorkspaceLease[]>([])
+const pageSize = 20
+const offset = ref(0)
+const total = ref(0)
 const state = ref<'loading' | 'ready' | 'error'>('loading')
 const errorMessage = ref('')
 const actionError = ref('')
@@ -62,16 +65,38 @@ function canEnter(lease: WorkspaceLease): boolean {
   return ['LEASED', 'IN_USE', 'DISCONNECTED'].includes(lease.status)
 }
 
-async function load() {
+const pageNumber = computed(() => Math.floor(offset.value / pageSize) + 1)
+const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
+const showPagination = computed(
+  () => state.value === 'ready' && total.value > 0,
+)
+const pageSummary = computed(
+  () => `共 ${total.value} 条，第 ${pageNumber.value} / ${pageCount.value} 页`,
+)
+
+async function load(requestedOffset = offset.value) {
   state.value = 'loading'
   errorMessage.value = ''
   try {
-    leases.value = await props.api.listMyLeases()
+    const page = await props.api.listMyLeases(requestedOffset, pageSize)
+    leases.value = page.items
+    offset.value = page.offset
+    total.value = page.total
     state.value = 'ready'
   } catch (error) {
     state.value = 'error'
     errorMessage.value = workspaceErrorMessage(error)
   }
+}
+
+function changePage(nextOffset: number) {
+  if (
+    nextOffset < 0 ||
+    nextOffset >= total.value ||
+    nextOffset === offset.value
+  )
+    return
+  void load(nextOffset)
 }
 
 function setWorking(leaseId: string, value: boolean) {
@@ -252,5 +277,28 @@ onMounted(load)
         </div>
       </article>
     </div>
+    <nav v-if="showPagination" class="pagination" aria-label="分页">
+      <span class="muted">{{ pageSummary }}</span>
+      <div class="pagination-actions">
+        <button
+          class="secondary-button"
+          type="button"
+          aria-label="上一页"
+          :disabled="offset === 0"
+          @click="changePage(offset - pageSize)"
+        >
+          上一页
+        </button>
+        <button
+          class="secondary-button"
+          type="button"
+          aria-label="下一页"
+          :disabled="offset + pageSize >= total"
+          @click="changePage(offset + pageSize)"
+        >
+          下一页
+        </button>
+      </div>
+    </nav>
   </section>
 </template>

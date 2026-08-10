@@ -9,14 +9,14 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.api.auth import require_admin
 from app.api.dependencies import get_db
-from app.api.errors import AppError
+from app.auth.local import hash_password
 from app.db.base import Base
 from app.db.models import (
     AuditLog,
     EnvironmentType,
     Hospital,
+    LocalCredential,
     ProxmoxStatus,
     RemoteEnvironment,
     RemoteEnvironmentStatus,
@@ -50,6 +50,22 @@ def admin_context(tmp_path) -> Generator[tuple[sessionmaker[Session], User, User
         )
         session.add_all([admin, operator, hospital])
         session.flush()
+        session.add_all(
+            [
+                LocalCredential(
+                    user_id=admin.id,
+                    username="admin",
+                    password_hash=hash_password("Admin-Password-123!"),
+                    password_must_change=False,
+                ),
+                LocalCredential(
+                    user_id=operator.id,
+                    username="operator",
+                    password_hash=hash_password("Operator-Password-123!"),
+                    password_must_change=False,
+                ),
+            ]
+        )
         environment = RemoteEnvironment(
             id=uuid.uuid4(),
             hospital_id=hospital.id,
@@ -114,7 +130,9 @@ def admin_context(tmp_path) -> Generator[tuple[sessionmaker[Session], User, User
     engine.dispose()
 
 
-def _client(factory: sessionmaker[Session], *, admin: User | None) -> TestClient:
+def _client(
+    factory: sessionmaker[Session], *, admin: User | None, operator: User | None = None
+) -> TestClient:
     application = create_app()
 
     def override_db() -> Generator[Session, None, None]:
@@ -122,15 +140,21 @@ def _client(factory: sessionmaker[Session], *, admin: User | None) -> TestClient
             yield session
 
     application.dependency_overrides[get_db] = override_db
-    if admin is not None:
-        application.dependency_overrides[require_admin] = lambda: admin
-    else:
-
-        def forbidden() -> User:
-            raise AppError("FORBIDDEN", "Administrator permission required", 403)
-
-        application.dependency_overrides[require_admin] = forbidden
-    return TestClient(application)
+    if admin is not None and operator is not None:
+        raise ValueError("choose one authenticated test user")
+    client = TestClient(application)
+    user = admin or operator
+    if user is not None:
+        username = "admin" if user.role == UserRole.ADMIN else "operator"
+        password = (
+            "Admin-Password-123!" if user.role == UserRole.ADMIN else "Operator-Password-123!"
+        )
+        login = client.post(
+            "/api/v1/auth/local/login",
+            json={"username": username, "password": password},
+        )
+        assert login.status_code == 200
+    return client
 
 
 def test_admin_summary_and_lease_query_are_deidentified_and_paginated(admin_context) -> None:
@@ -264,11 +288,19 @@ def test_admin_audit_query_filters_and_never_returns_sensitive_fields(admin_cont
 
 
 def test_operator_cannot_access_admin_queries(admin_context) -> None:
-    factory, _admin, _operator = admin_context
-    with _client(factory, admin=None) as client:
+    factory, _admin, operator = admin_context
+    with _client(factory, admin=None, operator=operator) as client:
         for path in (
             "/api/v1/admin/workspaces/summary",
             "/api/v1/admin/workspace-leases",
             "/api/v1/admin/audit-logs",
         ):
             assert client.get(path).status_code == 403
+
+    with _client(factory, admin=None) as client:
+        for path in (
+            "/api/v1/admin/workspaces/summary",
+            "/api/v1/admin/workspace-leases",
+            "/api/v1/admin/audit-logs",
+        ):
+            assert client.get(path).status_code == 401

@@ -9,7 +9,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -239,6 +239,13 @@ class WorkspaceLeaseResponse(BaseModel):
     hospital_name: str | None = None
     environment_name: str | None = None
     workspace_name: str | None = None
+
+
+class WorkspaceLeaseListResponse(BaseModel):
+    items: list[WorkspaceLeaseResponse]
+    offset: int
+    limit: int
+    total: int
 
 
 class GuacamoleLaunchResponse(BaseModel):
@@ -685,13 +692,16 @@ def create_lease(
     return _lease_response(lease)
 
 
-@router.get("/leases/mine", response_model=list[WorkspaceLeaseResponse])
+@router.get("/leases/mine", response_model=WorkspaceLeaseListResponse)
 def list_my_leases(
     session: DBSession,
     user: CurrentUser,
     offset: int = Query(default=0, ge=0, le=100_000),
     limit: int = Query(default=50, ge=1, le=100),
-) -> list[WorkspaceLeaseResponse]:
+) -> WorkspaceLeaseListResponse:
+    total = session.scalar(
+        select(func.count(WorkspaceLease.id)).where(WorkspaceLease.user_id == user.id)
+    )
     leases = session.scalars(
         select(WorkspaceLease)
         .options(
@@ -705,7 +715,12 @@ def list_my_leases(
         .offset(offset)
         .limit(limit)
     ).all()
-    return [_lease_response(lease) for lease in leases]
+    return WorkspaceLeaseListResponse(
+        items=[_lease_response(lease) for lease in leases],
+        offset=offset,
+        limit=limit,
+        total=int(total or 0),
+    )
 
 
 @router.post("/leases/{lease_id}/renew", response_model=WorkspaceLeaseResponse)

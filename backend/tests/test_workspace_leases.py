@@ -167,9 +167,12 @@ def test_fixed_acquire_and_safe_instance_response(workspace_db) -> None:
 
         mine = client.get("/api/v1/leases/mine")
         assert mine.status_code == 200
-        assert mine.json()[0]["hospital_name"] == "脱敏医院"
-        assert mine.json()[0]["environment_name"] == "脱敏生产环境"
-        assert mine.json()[0]["workspace_name"] == "redacted-workspace"
+        assert mine.json()["offset"] == 0
+        assert mine.json()["limit"] == 50
+        assert mine.json()["total"] == 1
+        assert mine.json()["items"][0]["hospital_name"] == "脱敏医院"
+        assert mine.json()["items"][0]["environment_name"] == "脱敏生产环境"
+        assert mine.json()["items"][0]["workspace_name"] == "redacted-workspace"
 
         detail = client.get(f"/api/v1/workspace-instances/{instance.id}")
         assert detail.status_code == 200

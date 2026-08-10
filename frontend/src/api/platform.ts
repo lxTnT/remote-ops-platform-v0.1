@@ -4,6 +4,7 @@ import type {
   AdminWorkspaceLeasePage,
   AdminWorkspaceSummary,
 } from './admin'
+import { createUuid } from '@/uuid'
 
 export type UserRole = 'ADMIN' | 'OPERATOR'
 export type UserStatus = 'ACTIVE' | 'DISABLED'
@@ -136,6 +137,13 @@ export interface WorkspaceLease {
   hospital_name?: string | null
   environment_name?: string | null
   workspace_name?: string | null
+}
+
+export interface WorkspaceLeasePage {
+  items: WorkspaceLease[]
+  offset: number
+  limit: number
+  total: number
 }
 
 export interface LeaseAcquireInput {
@@ -282,12 +290,6 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return payload as T
 }
 
-function createOpaqueUuid(): string {
-  const cryptoApi = globalThis.crypto
-  if (cryptoApi?.randomUUID) return cryptoApi.randomUUID()
-  return `${Date.now().toString(16)}-${Math.random().toString(16).slice(2)}`
-}
-
 async function requestBrowserRedirect(
   path: string,
   init: RequestInit,
@@ -358,11 +360,14 @@ export interface PlatformApi {
     environmentId: string,
     input: LeaseAcquireInput,
   ): Promise<WorkspaceLease>
-  listMyLeases(offset?: number, limit?: number): Promise<WorkspaceLease[]>
+  listMyLeases(offset?: number, limit?: number): Promise<WorkspaceLeasePage>
   renewLease(leaseId: string, input: LeaseRenewInput): Promise<WorkspaceLease>
   releaseLease(leaseId: string): Promise<WorkspaceLease>
   launchLease(leaseId: string, idempotencyKey: string): Promise<GuacamoleLaunch>
-  redeemBrowserLaunch(launchReference: string): Promise<void>
+  redeemBrowserLaunch(
+    launchReference: string,
+    redeemAttemptId?: string,
+  ): Promise<void>
   reconnectBrowserSession(attemptId?: string): Promise<void>
   openBrowserHandoff(): void
 }
@@ -486,7 +491,7 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
     ),
 
   listMyLeases: (offset = 0, limit = 50) =>
-    request<WorkspaceLease[]>(
+    request<WorkspaceLeasePage>(
       pathWithQuery('/api/v1/leases/mine', { offset, limit }),
     ),
 
@@ -511,16 +516,16 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
       },
     ),
 
-  redeemBrowserLaunch: (launchReference) =>
+  redeemBrowserLaunch: (launchReference, redeemAttemptId = createUuid()) =>
     requestBrowserRedirect('/v1/browser/redeem', {
       method: 'POST',
       body: JSON.stringify({
         launch_reference: launchReference,
-        redeem_attempt_id: createOpaqueUuid(),
+        redeem_attempt_id: redeemAttemptId,
       }),
     }),
 
-  reconnectBrowserSession: (attemptId = createOpaqueUuid()) =>
+  reconnectBrowserSession: (attemptId = createUuid()) =>
     requestBrowserRedirect('/v1/browser/sessions/reconnect', {
       method: 'POST',
       body: JSON.stringify({ reconnect_attempt_id: attemptId }),

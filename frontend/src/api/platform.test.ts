@@ -14,22 +14,30 @@ describe('platform API session handling', () => {
       .mockResolvedValueOnce({
         ok: true,
         status: 200,
-        json: async () => [
-          {
-            id: 'lease-redacted-1',
-            hospital_name: '脱敏医院',
-            environment_name: '脱敏环境',
-            workspace_name: '脱敏工作空间',
-          },
-        ],
+        json: async () => ({
+          items: [
+            {
+              id: 'lease-redacted-1',
+              hospital_name: '脱敏医院',
+              environment_name: '脱敏环境',
+              workspace_name: '脱敏工作空间',
+            },
+          ],
+          offset: 0,
+          limit: 50,
+          total: 1,
+        }),
       })
       .mockResolvedValueOnce({ ok: false, status: 303, json: async () => null })
     vi.stubGlobal('fetch', fetchMock)
 
     const leases = await platformApi.listMyLeases()
-    await platformApi.redeemBrowserLaunch('opaque-launch-reference')
+    await platformApi.redeemBrowserLaunch(
+      'opaque-launch-reference',
+      'stable-redeem-attempt',
+    )
 
-    expect(leases[0]?.hospital_name).toBe('脱敏医院')
+    expect(leases.items[0]?.hospital_name).toBe('脱敏医院')
     expect(fetchMock.mock.calls[0]?.[0]).toContain('/api/v1/leases/mine')
     expect(fetchMock.mock.calls[1]?.[0]).toBe('/v1/browser/redeem')
     expect(fetchMock.mock.calls[1]?.[0]).not.toContain(
@@ -38,7 +46,10 @@ describe('platform API session handling', () => {
     expect(
       JSON.parse((fetchMock.mock.calls[1]?.[1] as RequestInit).body as string),
     ).toEqual(
-      expect.objectContaining({ launch_reference: 'opaque-launch-reference' }),
+      expect.objectContaining({
+        launch_reference: 'opaque-launch-reference',
+        redeem_attempt_id: 'stable-redeem-attempt',
+      }),
     )
   })
 

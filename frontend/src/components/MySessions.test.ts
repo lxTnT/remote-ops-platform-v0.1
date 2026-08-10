@@ -50,7 +50,12 @@ function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
     updateRemoteEnvironment: vi.fn(),
     listWorkspaceInstances: vi.fn(),
     acquireLease: vi.fn(),
-    listMyLeases: vi.fn().mockResolvedValue([activeLease]),
+    listMyLeases: vi.fn().mockResolvedValue({
+      items: [activeLease],
+      offset: 0,
+      limit: 20,
+      total: 1,
+    }),
     renewLease: vi.fn().mockResolvedValue({
       ...activeLease,
       expected_end_at: '2026-08-11T09:00:00Z',
@@ -120,7 +125,12 @@ describe('MySessions', () => {
       })
     const leased = { ...activeLease, status: 'LEASED' as const }
     const api = apiWith({
-      listMyLeases: vi.fn().mockResolvedValue([leased]),
+      listMyLeases: vi.fn().mockResolvedValue({
+        items: [leased],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      }),
       launchLease,
       redeemBrowserLaunch: vi.fn().mockResolvedValue(undefined),
     })
@@ -153,5 +163,37 @@ describe('MySessions', () => {
 
     expect(confirm).toHaveBeenCalledOnce()
     expect(api.releaseLease).not.toHaveBeenCalled()
+  })
+
+  it('loads the next page using the server page metadata', async () => {
+    const secondLease = {
+      ...activeLease,
+      id: 'lease-redacted-2',
+      hospital_name: '第二页医院',
+    }
+    const listMyLeases = vi
+      .fn()
+      .mockResolvedValueOnce({
+        items: [activeLease],
+        offset: 0,
+        limit: 20,
+        total: 21,
+      })
+      .mockResolvedValueOnce({
+        items: [secondLease],
+        offset: 20,
+        limit: 20,
+        total: 21,
+      })
+    const api = apiWith({ listMyLeases })
+    const wrapper = mount(MySessions, { props: { api, user: operator } })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('共 21 条')
+    await wrapper.get('button[aria-label="下一页"]').trigger('click')
+    await flushPromises()
+
+    expect(listMyLeases).toHaveBeenNthCalledWith(2, 20, 20)
+    expect(wrapper.text()).toContain('第二页医院')
   })
 })

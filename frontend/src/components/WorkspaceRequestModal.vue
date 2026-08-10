@@ -12,6 +12,7 @@ import {
   enterWorkspace,
   workspaceErrorMessage,
 } from '@/workspaceFlow'
+import { createUuid } from '@/uuid'
 
 const props = defineProps<{
   api: PlatformApi
@@ -29,7 +30,7 @@ const form = reactive({
   durationMinutes: 240,
 })
 const acquireKey = createIdempotencyKey('lease-acquire')
-const launchKey = createIdempotencyKey('guacamole-launch')
+const launchKey = createUuid()
 const submitting = ref(false)
 const errorMessage = ref('')
 

@@ -85,6 +85,12 @@ describe('WorkspaceRequestModal', () => {
     expect(api.launchLease).toHaveBeenCalledOnce()
     expect(api.redeemBrowserLaunch).toHaveBeenCalledWith(
       'opaque-launch-reference',
+      expect.stringMatching(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      ),
+    )
+    expect(vi.mocked(api.redeemBrowserLaunch).mock.calls[0]?.[1]).toBe(
+      vi.mocked(api.launchLease).mock.calls[0]?.[1],
     )
     expect(api.openBrowserHandoff).toHaveBeenCalledOnce()
     expect(wrapper.emitted('acquired')).toHaveLength(1)

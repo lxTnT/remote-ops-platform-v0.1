@@ -1,20 +1,11 @@
 import { ApiError, type PlatformApi, type WorkspaceLease } from '@/api/platform'
+import { createUuid } from '@/uuid'
 
 const ACTIVE_LEASE_KEY = 'remote-ops-active-lease-id'
-const ENTER_OPERATION_KEY_PREFIX = 'remote-ops-enter-operation-key:'
-
-function createOpaqueUuid(): string {
-  const cryptoApi = globalThis.crypto
-  if (cryptoApi?.randomUUID) return cryptoApi.randomUUID()
-  return `${Date.now().toString(16)}-${Math.random().toString(16).slice(2)}`
-}
+const enterOperationKeys = new Map<string, string>()
 
 export function createIdempotencyKey(prefix: string): string {
-  const cryptoApi = globalThis.crypto
-  const suffix = cryptoApi?.randomUUID
-    ? cryptoApi.randomUUID()
-    : `${Date.now().toString(16)}-${Math.random().toString(16).slice(2)}`
-  return `${prefix}:${suffix}`
+  return `${prefix}:${createUuid()}`
 }
 
 export function rememberActiveLease(leaseId: string): void {
@@ -41,23 +32,18 @@ export function clearRememberedLease(leaseId?: string): void {
  * server-side launch or reconnect intent instead of creating a second one.
  */
 export function getOrCreateEnterOperationKey(leaseId: string): string {
-  const storageKey = `${ENTER_OPERATION_KEY_PREFIX}${leaseId}`
-  if (typeof sessionStorage !== 'undefined') {
-    const existing = sessionStorage.getItem(storageKey)
-    if (existing) return existing
-    // The same value is valid as a launch idempotency key and as the Gateway
-    // reconnect_attempt_id (which is a UUID), so retries can reuse one key.
-    const created = createOpaqueUuid()
-    sessionStorage.setItem(storageKey, created)
-    return created
-  }
-  return createOpaqueUuid()
+  const existing = enterOperationKeys.get(leaseId)
+  if (existing) return existing
+  // The same UUID is valid as a launch idempotency key and as the Gateway
+  // reconnect_attempt_id, so retries can reuse one operation without storing
+  // an operation token in browser storage.
+  const created = createUuid()
+  enterOperationKeys.set(leaseId, created)
+  return created
 }
 
 export function clearEnterOperationKey(leaseId: string): void {
-  if (typeof sessionStorage !== 'undefined') {
-    sessionStorage.removeItem(`${ENTER_OPERATION_KEY_PREFIX}${leaseId}`)
-  }
+  enterOperationKeys.delete(leaseId)
 }
 
 /**
@@ -82,7 +68,7 @@ export async function enterWorkspace(
         '远程工作空间入口已过期，请重试',
       )
     }
-    await api.redeemBrowserLaunch(launch.launch_reference)
+    await api.redeemBrowserLaunch(launch.launch_reference, operationKey)
   }
   api.openBrowserHandoff()
 }

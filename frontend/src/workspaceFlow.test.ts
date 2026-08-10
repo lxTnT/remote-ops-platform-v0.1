@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import { ApiError } from '@/api/platform'
 import {
+  clearEnterOperationKey,
   getOrCreateEnterOperationKey,
   workspaceErrorMessage,
 } from './workspaceFlow'
@@ -23,11 +24,14 @@ describe('workspaceErrorMessage', () => {
 
   it('creates a UUID-shaped stable key for Gateway reconnect retries', () => {
     sessionStorage.clear()
+    clearEnterOperationKey('lease-redacted')
     const first = getOrCreateEnterOperationKey('lease-redacted')
     const second = getOrCreateEnterOperationKey('lease-redacted')
     expect(first).toBe(second)
     expect(first).toMatch(
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
     )
+    expect(sessionStorage.length).toBe(0)
+    clearEnterOperationKey('lease-redacted')
   })
 })
