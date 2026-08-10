@@ -1,14 +1,13 @@
 # P2-003F 公司 Ubuntu 受控闭环手册
 
-状态：`PENDING_COMPANY_REVALIDATION（P2-003I/J 本机补丁；等待 r9 公司复验）`
+状态：`PENDING_COMPANY_REVALIDATION（r9 PASS WITH EXCEPTION；等待P2-003K/r10洁净复验）`
 适用环境：公司 Ubuntu 24.04、公司工作机浏览器、当前 P2-003 Compose 项目
 最后本地验证：2026-08-10；P2-003I/J 红绿回归、origin 静态/负向、Backend/Gateway controlled config、
 sync-now runtime-env、bootstrap-admin TTY、OPERATOR 字段、Proxmox egress、PowerShell
 5.1 静态门禁和 Compose 契约检查通过。
-前置任务：P2-003D/P2-003F/P2-003I/J 本机门禁已完成；公司 r7 报告确认核心闭环通过但暴露三项
-交付包缺陷，r7 因主线变化失效；r8 复验又发现网络成员解析遗漏及 catalog 绑定 409，P2-003E 必须以 P2-003I/J
-修复后的最新冻结提交重新生成唯一 r9 包并现场复验。公司批准 origin、证书 SAN、
-Nginx、Proxmox egress 和真实 Guacamole 闭环仍待现场证据。本手册任何本机 PASS 均不得
+前置任务：r9公司验证已证明核心闭环，但使用包外修改、手工镜像tag和受控证书例外，只能记为
+`PASS WITH EXCEPTION`。P2-003E必须等待P2-003K固化D-054例外、修复标签合同并生成唯一r10后
+洁净复验。公司批准origin、Nginx、Proxmox egress和真实Guacamole闭环仍须保留现场证据。本手册任何本机PASS均不得
 写成公司现场通过。
 
 本手册定义从**空的 P2-003 `app-mysql`**到一次真实、可审计的 Guacamole
@@ -16,12 +15,12 @@ Nginx、Proxmox egress 和真实 Guacamole 闭环仍待现场证据。本手册�
 直接写 `hospitals` 或其他业务表。真实医院、地址、证书、账号、密码、Token、目录
 参数和原始响应只留在公司受控环境，不得回传个人开发电脑。
 
-本手册不会生成或传输交付包。只有 P2-003F/P2-003I/J 代码、测试、台账和审查全部冻结后，才可
+本手册不会生成或传输交付包。只有 P2-003F/P2-003I/J/K 代码、测试、台账和审查全部冻结后，才可
 按发布清单生成**唯一**正式 ZIP，并将本手册随包交付。
 
 ## P2-003I：r7/r8 缺陷补丁复验门禁
 
-在使用 r9 包执行本手册前，必须确认包内源码提交、镜像 Manifest、扩展 JAR 和外层
+在使用 r10 包执行本手册前，必须确认包内源码提交、镜像 Manifest、扩展 JAR 和外层
 SHA-256 已绑定同一冻结提交；不得沿用 r7 的现场临时修改。执行 `preflight` 时，
 非出口网络的零优先级及已声明成员允许 Compose `config` 输出 `{}`/`null`/空值，但
 `has_service_network` 必须识别这些成员形态，未知网络仍必须拒绝；
@@ -31,9 +30,10 @@ SHA-256 已绑定同一冻结提交；不得沿用 r7 的现场临时修改。�
 disconnect 重复或释放后的迟到既有事件应幂等返回，撤销票据创建新事件和真实 body
 冲突仍必须拒绝并保留审计语义。
 
-Windows 测试 VM 的自签名 RDP 证书属于公司环境配置问题。优先在公司侧安装受信任证书；
-不得为了让验收通过而默认添加 `ignore-cert=true`。若采用受控 catalog 信任配置，必须
-将其作为现场配置证据单独记录，不能写入 Git 或回传敏感值。
+Windows测试VM的自签名RDP证书暂按D-054/ADR-0046处理：仅公司内网指定脱敏TEST/DEDICATED
+实例允许catalog使用`ignore-cert=true`，同时必须保持`security=nla`和最小权限账号。医院、
+预生产、生产或未明确标识的环境禁止使用。该参数必须由r10源码allowlist和验证器接受，不能再
+现场修改Python/Shell或挂载补丁；catalog内容及目标信息仍不得回传。
 
 ## 0. 角色、边界与预期结果
 
@@ -527,9 +527,11 @@ catalog 的**任意字节变化**都会使旧 readiness gate、launch 和 ticket
 record-readiness，并从验收页创建全新 launch。若扩展 redeem 返回 409
 `GUACAMOLE_CATALOG_BINDING_MISMATCH`，应按上述顺序重建，不得放宽 Gateway 门禁。
 
-当前受控 allowlist 不包含 `ignore-cert`。不得为了绕过 Windows 自签名证书而在 gate 后现场
-追加 `ignore-cert=true`；公司应为测试 VM 配置受信任证书。若确需接受该安全例外，必须先由
-项目经理/安全责任人另行决策并更新验证器、任务书和交付包，不能把临时修改当作 r9 证据。
+按D-054，r10受控allowlist可在上述限定测试范围接受且仅接受`ignore-cert=true`；缺失NLA、
+非TEST/DEDICATED环境、非布尔true或其他未知键必须fail closed。该值必须在执行readiness之前
+写入catalog，然后严格执行reload → precheck → record-readiness → 新launch。不得在gate或
+launch之后追加参数，也不得把r9现场补丁当作r10洁净证据。受信任证书部署后应删除该参数并
+按同一顺序重新验证。
 
 创建只读 Fixture 描述文件，所有值都是已存在对象 UUID 或 technical identifier，不能
 填写医院名称、地址、密码、Token、证书或连接参数：

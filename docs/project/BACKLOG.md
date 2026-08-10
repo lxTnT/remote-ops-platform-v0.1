@@ -72,12 +72,13 @@ Phase 0已按D-024退出：
 | P2-003B | P1 | Guacamole 1.6.0认证与Listener扩展POC | Guacamole扩展开发 | IN_PROGRESS | 历史POC已证明公开API边界；生产扩展源码、Java测试/打包和受控catalog契约已完成本机验证，真实JAR加载、浏览器连接和生命周期仍待P2-003E |
 | P2-003C | P1 | Gateway服务与事件可靠性 | 后端开发 | FOLLOW_UP | 累计本机门禁为Gateway 29 passed/1 skipped、backend 165 passed/11 skipped，Ruff、mypy、当前Java构建及Backend/Gateway真实临时MySQL 8.4迁移通过；真实Gateway/Guacamole和公司Ubuntu证据仍待D/E |
 | P2-003D | P1 | Compose网络、Secret隔离与离线交付 | 交付/基础设施开发 | DONE | ADR-0038修复、扩展网络门禁、完整服务矩阵、Secret边界和本机隔离真实容器回归已通过；历史 r7 曾按冻结SHA生成并通过唯一ZIP/Manifest/SHA门禁，后因 P2-003I 新提交作废。公司Ubuntu `preflight`/`validate` 与 R-030/R-031现场证据由P2-003E执行 |
-| P2-003E | P1 | 公司Ubuntu真实Guacamole闭环验收 | 公司执行会话/项目经理 | IN_PROGRESS | `PENDING_COMPANY_REVALIDATION`；r7/r8 均已因 P2-003I 源码变化失效，待按最新冻结 SHA 重建唯一 r9 包后，以包内 `SOURCE-COMMIT.txt`、Manifest 和外层 SHA 交叉核对，再执行部署、真实 Base 同步、受控 Fixture、IT egress 证据、Nginx HTTPS、cookie-only handoff、Guacamole 连接/断开/重试/释放及拒绝路径 |
+| P2-003E | P1 | 公司Ubuntu真实Guacamole闭环验收 | 公司执行会话/项目经理 | IN_PROGRESS | r9功能链路`PASS WITH EXCEPTION`，但使用了包外allowlist/脚本挂载和手工镜像tag，不满足洁净包验收。待P2-003K生成唯一r10后，从新目录无包外修改复验；短期RDP证书例外按D-054限定 |
 | P2-003F | P2 | 现场闭环可执行性修复 | P2-003实现会话 / 项目经理复审 | DONE | 五项公司验证缺陷已在`2bccd6a`基线之上完成统一本机集成；PowerShell 5.1、Bash、Backend/Gateway及定向负向门禁通过。Docker runtime和公司现场结果不在F关闭范围，转P2-003E执行 |
-| P2-003G | P0 | Docker Hub阻断下的离线业务镜像可审计重建 | P2-003交付实现 / 项目经理复审 | DONE | 本机开发完成：可追溯历史基线、当前git archive、断网重装、双重provenance、事务回滚及TAR/Manifest/SHA门禁通过；历史 r7/r8 镜像物料曾按冻结提交重建并纳入唯一交付ZIP，现因 P2-003I 新提交作废，待 r9 重建 |
+| P2-003G | P0 | Docker Hub阻断下的离线业务镜像可审计重建 | P2-003交付实现 / 项目经理复审 | DONE | 本机开发完成：可追溯历史基线、当前git archive、断网重装、双重provenance、事务回滚及TAR/Manifest/SHA门禁通过；r9已用于功能验证但因后续P2-003K源码/合同变化不再是有效洁净包，下一候选为r10 |
 | P2-003H | P1 | r6现场剩余缺陷与Guacamole SSO完整闭环 | P2-003H实现会话 / 项目经理复审 | DONE | 本机修复、测试、双轴审查、离线镜像重建和r7组包已完成；Backend 179 passed/11 skipped、Gateway 41 passed/1 skipped。公司 Ubuntu/PVE/Guacamole 复验由P2-003E执行，现场状态仍为 PENDING_COMPANY_REVALIDATION |
-| P2-003I | P1 | r7/r8现场缺陷补丁与Guacamole事件幂等回放 | P2-003I实现 / 项目经理复审 | DONE | 本机红绿回归和审查已完成：Compose `{}`/`null`/空值归一化、Guacamole密码子进程边界、事件幂等与冲突门禁均保留；公司闭环统一由P2-003E使用最新r9复验 |
-| P2-003J | P1 | r8 catalog 绑定409诊断与运行态门禁 | P2-003J实现 / 项目经理复审 | DONE | r8为PARTIAL PASS；本机公开HTTP门禁证明一致摘要200、变化摘要409。主机/运行Guacamole catalog一致性检查已通过正负回归，任何变化强制reload、fresh gate和新ticket；公司闭环统一由P2-003E使用最新r9复验 |
+| P2-003I | P1 | r7/r8现场缺陷补丁与Guacamole事件幂等回放 | P2-003I实现 / 项目经理复审 | DONE | 本机红绿回归和审查已完成：Compose `{}`/`null`/空值归一化、Guacamole密码子进程边界、事件幂等与冲突门禁均保留；r9公司功能证据已取得，洁净交付转P2-003K/r10 |
+| P2-003J | P1 | r8 catalog 绑定409诊断与运行态门禁 | P2-003J实现 / 项目经理复审 | DONE | r8为PARTIAL PASS；本机公开HTTP门禁证明一致摘要200、变化摘要409。主机/运行Guacamole catalog一致性检查已通过正负回归，任何变化强制reload、fresh gate和新ticket；D-054只改变受控allowlist，不改变绑定顺序 |
+| P2-003K | P1 | r9证书例外固化、镜像标签修复与r10洁净交付 | P2-003K实现 / 项目经理复审 | TODO | 按ADR-0046正式支持仅P2测试的`ignore-cert=true`并保持NLA；修复镜像标签/环境模板不一致，冻结唯一r10并在公司不修改包内文件、不手工tag地复验 |
 | P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | TODO | 依赖P2-001状态和P2-002/P2-003状态来源 |
 
 ## 待用户提供

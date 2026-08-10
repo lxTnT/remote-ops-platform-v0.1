@@ -2,8 +2,8 @@
 
 更新时间：2026-08-10
 总体状态：Phase 0 PASS WITH FOLLOW-UP（已退出）
-当前阶段：Phase 2 — 工作空间闭环（P2-003I/J本机完成，冻结并生成r9；P2-003E等待公司复验）
-健康度：红色（r8为`PARTIAL PASS`：`has_service_network`缺陷已本机修复；extension redeem 409归因于catalog在readiness/launch后变化并触发预期绑定门禁。P2-003I/J需冻结并重新生成r9，Windows VM证书仍为公司配置跟进；P2-003E保持`IN_PROGRESS / PENDING_COMPANY_REVALIDATION`，不得写成完成）
+当前阶段：Phase 2 — 工作空间闭环（r9功能链路已通过但存在受控例外；P2-003K/r10待实施）
+健康度：黄色（r9核心链路在公司环境通过，但使用了包外allowlist/脚本挂载、手工镜像tag和`ignore-cert=true`，只能记为`PASS WITH EXCEPTION`。D-054已接受短期测试证书例外；须由P2-003K固化并生成唯一r10后完成洁净复验，P2-003E保持`IN_PROGRESS / PENDING_COMPANY_REVALIDATION`）
 
 ## 已完成
 
@@ -63,7 +63,7 @@
 
 1. 完成 INT-004 本地账号认证与用户管理，并在公司 Ubuntu 以脱敏管理员账号完成登录/管理员API验证。
 2. 基于最新主线提交重新生成 P2-002 交付包；在公司 Ubuntu/受控环境执行容器 CA 加载、容器内 HTTPS、Proxmox 只读 Token、单 VM 刷新和 fail-closed 现场验证。
-3. P2-003当前无有效交付包；完成 P2-003I/J 修复并冻结后，按最新完整SHA生成唯一 r9，传输前核对ZIP外层SHA和`SOURCE-COMMIT.txt`。然后由P2-003E在公司Ubuntu执行`preflight`/`deploy`/`status`/`validate`、真实Base同步、受控Fixture、catalog reload与运行态绑定、IT egress证据、Nginx HTTPS与真实Guacamole连接/断开/重试/释放及拒绝路径。
+3. P2-003当前无有效洁净交付包；执行P2-003K，将D-054限定的`ignore-cert=true`例外正式纳入源码allowlist/测试，修复镜像标签与环境模板不一致，按最新冻结SHA生成唯一r10。公司侧必须从新目录执行且不得修改包内文件或手工tag，再复验完整Guacamole/RDP链路。
 4. 正式上架后按最终报告第9节执行换IP强制复验，并在医院联调前关闭D-024所列FOLLOW_UP门禁。
 
 本轮验证安排已固化到 `docs/development/P2-CONTROLLED-VALIDATION-PLAN.md`，执行顺序为：交付包/数据库 → Proxmox只读状态 → Guacamole会话闭环。当前默认 Guacamole provider 未接入受控 gateway 时必须保持 fail-closed，不能把无配置或 Fake 结果写成真实连接通过。
@@ -81,7 +81,7 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - P2-001 公司 Ubuntu MySQL 8.4 运行时双连接竞争、迁移回归和状态检查已由用户回传 PASS；原始运行日志不回传个人仓库，保留脱敏结论和包绑定信息。
 - P2-002 本地只读实现及容器 CA 注入修复已合入主线 `331aabd`、`eb07c5c`；公司 Ubuntu 尚未取得容器内 CA/TLS、Proxmox Token、真实单 VM 刷新和快照写入的 Phase 2 现场证据，任务保持 `FOLLOW_UP`。
 - 主线 `mypy backend/app` 仍有两个既有基线类型错误（`app/core/config.py` 的 `Settings` 构造、`app/api/sync.py` 的响应类型）；本次 P2-001 未引入，需单独修复后再恢复全量类型门禁。
-- 历史 r5、旧 r6、旧 r7 和 r8 交付包已作废并保留失败记录；当前 P2-003 没有可执行的有效包，必须按 P2-003I 完成后的最新冻结提交重新绑定并生成唯一 r9。r7/r8 的验收结果保留为历史证据，不作为当前主线交付包。
+- 历史 r5～r8 已作废；r9仅保留`PASS WITH EXCEPTION`功能证据，不是有效洁净包。当前必须完成P2-003K并按最新冻结提交生成唯一r10；旧包验收结果只作为历史证据。
 - 首版认证边界已按D-031更新：本地账号密码登录为首版可用入口；飞书OAuth真实登录和域账号登录延期；真实Base同步仍为首版受控验收范围。
 
 ## Phase 2正在推进
@@ -111,7 +111,7 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
   当前依赖specifier、`pip check`、tracked源码/迁移/入口集合与哈希、import来源、
   linux/amd64、镜像labels、六个TAR和Manifest/SHA均通过本机门禁。D-043/ADR-0042已接受，
   R-035降为MITIGATED；本任务未生成ZIP，正式包仍必须绑定最终冻结提交唯一生成。
-- P2-003G现为本机开发`DONE`。历史 r7/r8 镜像物料和 ZIP 曾绑定冻结提交并通过相应本机包门禁，但已因 P2-003I 源码变化失效；必须重新绑定最新冻结提交生成 r9 后才能进入 P2-003E 公司执行。
+- P2-003G现为本机开发`DONE`。历史r7/r8镜像物料已失效；r9曾完成公司功能验证但存在包外修改和标签漂移，不能作为洁净交付。下一有效候选必须绑定P2-003K完成后的最新冻结提交并生成唯一r10。
 - 2026-08-10 P2-003F缺陷#2完成本机修复：`.env.example` 使用保留占位符，Compose、preflight、Backend/Gateway controlled config 和静态/负向测试均要求三项浏览器 origin 为同一个单一、无路径 HTTPS origin；空值、HTTP、路径、占位符和漂移均 fail closed。公司批准 origin、证书 SAN、Nginx 和真实 browser handoff 仍由P2-003E待验证，R-037保持OPEN。
 - 2026-08-10 P2-003F五项缺陷统一集成完成：保留 admin-cli TTY/bootstrap-admin 防误用、Origin 三变量 HTTPS 一致性门禁、sync-now runtime-env helper、OPERATOR `name` 字段和 API 独立 Proxmox egress；相关 PowerShell 5.1、Bash、Backend/Gateway、Origin、负向和静态门禁在本机通过。首次 Docker daemon 检查不可用；随后仅执行只读 Compose config，未执行真实 Compose/runtime 网络回归；公司现场验证仍为 PENDING。
 - 2026-08-10 r6 公司 Ubuntu 回传报告已核对：包 SHA 与源码 SHA 均匹配，preflight/load-images/deploy/status/validate 及 §2～§6、§8 通过；§7 Guacamole 自动 SSO 为 `PARTIAL`，并列出 9 个新问题。已创建 P2-003H 统一修复任务；其中 helper/Nginx 缺失判断需先核对现场版本漂移，不能把临时修改直接当作源码缺陷。
@@ -121,9 +121,11 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - 2026-08-10 公司 r7 回传确认核心链路通过（launch/redeem/handoff/Guacamole SSO/guacd连接尝试/lease状态机），但列出三个交付包缺陷：preflight `gw_priority` 渲染解析、Guacamole `MYSQL_PASSWORD` 子进程环境和 Gateway extension events 409；Windows VM 自签名证书为公司配置跟进。已创建 P2-003I；由于产生新源码提交，r7 镜像/Manifest/JAR/ZIP全部失效，完成修复、复审和台账冻结后才生成唯一 r8 包。
 - 2026-08-10 r8 公司复验补充发现：`api_gateway_priority` 已识别 Compose 渲染的 `{}`，但 `has_service_network` 仍拒绝 `app-db: {}`，`preflight` 需要现场临时修改正则才能通过。该问题属于 P2-003I 同一网络解析合同的遗漏，已补红绿回归并修复；r8 镜像/Manifest/JAR/ZIP全部失效，完成台账冻结后必须生成唯一 r9 包。不得把临时现场修改作为源码证据。
 - 2026-08-10 r8 公司完整报告结论为 `PARTIAL PASS`：部署、同步、PVE、readiness、browser redeem/handoff 和 Guacamole 数据库认证通过，extension redeem 返回409且RDP未到达。本机 SQL/HTTP 回归证明一致 catalog 摘要返回200，变更后返回 `GUACAMOLE_CATALOG_BINDING_MISMATCH` 409；结合现场在 gate 后加入证书参数，按 D-053/ADR-0045 保留 fail-closed，并新增运行 Guacamole catalog 与主机 catalog 一致性门禁。P2-003E仍待 r9 公司复验。
+- 2026-08-10 r9 公司回传确认从API launch、Gateway redeem/handoff、Guacamole SSO、extension events到RDP连接、租约释放的核心链路已通过；但现场使用了包外allowlist/脚本挂载、手工镜像tag和`ignore-cert=true`，因此结论为`PASS WITH EXCEPTION`，不得写成洁净包验收完成。
+- 2026-08-10 接受D-054/ADR-0046：短期仅对公司内网指定脱敏Windows测试VM、TEST/DEDICATED环境和最小权限账号允许`ignore-cert=true`，必须保持`security=nla`；医院、预生产和生产仍禁止。该例外须由P2-003K正式固化并在r10洁净复验，不允许继续现场修改源码或挂载补丁。
 
 ## 本周建议结果
 
 - 完成 P2-001 本地实现、审查、自动化验证及公司 MySQL 8.4 现场门禁。
-- P2-003D/生产扩展的既有本机实现、ZIP校验器、网络成员误报修复和D-036/D-037/D-039仍保留有效部分；r7及更早候选包因P2-003I源码变化全部作废。先完成三项缺陷修复、双轴审查、唯一r8包和公司Ubuntu复验，再决定关闭P2-003E；P2-004保持待启动。
+- P2-003D/生产扩展的既有本机实现、ZIP校验器和网络门禁继续保留；先完成P2-003K实现、审查、唯一r10及公司Ubuntu洁净复验，再决定关闭P2-003E；P2-004保持待启动。
 - 持续维护 D-024 FOLLOW-UP、P2-002/P2-003 外部适配器门禁和正式上架网络复验清单。

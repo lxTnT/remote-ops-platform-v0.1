@@ -50,9 +50,11 @@
 | R-042 | r6 Guacamole 自动 SSO 与运行时配置仍未形成正式闭环 | 高 | 高 | 公司报告显示 launch/redeem/handoff 通过，但 ticket cookie 过期后仍回到登录页；Guacamole 数据库 Secret、Gateway revoke reason、PVE URL 和 API 出口路由还依赖现场临时修改或未通过 | P2-003H 已完成本机回归与修复，仍须以新包重新执行 P2-003E 全量验收；公司证据取得前保持 OPEN | OPEN |
 | R-043 | 公司现场配置/镜像与源码模板版本漂移 | 中 | 高 | r6 报告认为 helper 或 Nginx location 缺失，但当前主线已包含对应文件；现场可能使用旧镜像、旧 Nginx 配置或手工修改 | 新包 preflight/validate 已增加 helper、模板和运行镜像 revision 证据；现场先核对 SHA/文件内容，再决定是否为代码缺陷；未完成核对前保持 OPEN | OPEN |
 | R-044 | r7/r8 仍存在交付包运行时缺陷，导致现场依赖临时修改 | 高 | 高 | 公司 preflight 的 `has_service_network` 仍拒绝 Compose 渲染 `{}`，并曾暴露 Guacamole Java 子进程缺少 `MYSQL_PASSWORD`、Gateway extension events 返回409 | P2-003I 已补 `api_gateway_priority`/`has_service_network` 红绿回归并保持 fail-closed；重新冻结并生成唯一 r9 包后，必须在公司Ubuntu不做源码外临时修改地复验；证据前保持OPEN | OPEN |
-| R-045 | Windows 测试 VM 自签名 RDP 证书不受 Guacamole/guacd 信任 | 中 | 高 | r7 已完成 SSO 和 guacd 连接尝试，但证书验证失败导致 RDP 结果为 PARTIAL | 公司侧安装受信任证书或按受控 catalog 完成明确证书信任配置；不默认引入 `ignore-cert=true`，不以代码放宽 TLS 关闭风险；在公司配置证据前保持OPEN | OPEN |
+| R-045 | Windows 测试 VM 自签名 RDP 证书不受 Guacamole/guacd 信任 | 中 | 高 | r7 已完成 SSO 和 guacd 连接尝试，但证书验证失败导致 RDP 结果为 PARTIAL | D-054短期仅在P2指定测试VM允许`ignore-cert=true`且保持NLA；医院/预生产/生产仍禁止。后续安装受信任证书、移除例外并复验前保持OPEN | OPEN |
 | R-046 | P2-003I 修复遗漏 Compose 网络成员 `{}` 形态 | 高 | 高 | r8 的 `api_gateway_priority` 已接受 `{}`，但 `has_service_network` 仍只接受空值/`null`，导致公司 Compose 2.40.3 `preflight` 报 API 缺少 `app-db`，现场需要手工改脚本 | 已补正则和 `{}`/`null`/空值/未知成员红绿 fixture；r8 立即作废，须以最新冻结 SHA 重建唯一 r9 并在公司无临时修改复验 | OPEN |
 | R-047 | catalog 在 readiness/launch 后变化导致扩展 redeem 409 | 高 | 高 | r8 已通过 precheck/gate 与 browser handoff，但现场为证书问题追加 catalog 参数后 `/v1/extension/redeem` 返回409，RDP未到达 | D-053/ADR-0045：precheck/gate 比较主机与运行中 Guacamole catalog；变化后强制 reload、fresh gate 和新 ticket，禁止重试旧票据或现场放宽 allowlist；r9 公司闭环通过前保持OPEN | OPEN |
+| R-048 | 临时忽略RDP证书的例外扩散到非测试环境 | 高 | 中 | `ignore-cert=true` 会跳过目标证书校验，若复制到医院、预生产或生产将增加中间人风险 | ADR-0046限定公司P2指定TEST/DEDICATED实例、最小账号和NLA；源码按环境/值fail-closed，手册标明失效条件；受信任证书部署并移除例外前保持OPEN | OPEN |
+| R-049 | r9业务镜像标签与环境模板不一致导致现场手工tag | 高 | 高 | r9 TAR标签为冻结提交标签，但`.env.example`仍引用`p2-003d`，公司需要手工`docker tag`才能启动 | P2-003K使最终包模板与Manifest标签一致并增加加载后零手工tag门禁；r10洁净复验前保持OPEN | OPEN |
 
 ## 风险评审规则
 

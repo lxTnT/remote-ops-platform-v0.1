@@ -16,7 +16,8 @@ catalog SHA-256；Guacamole 扩展提交其运行时实际读取文件的 SHA-25
 2. precheck 和 record-readiness 必须先验证主机 catalog 与运行中 Guacamole 文件完全一致。
 3. catalog 任意变化都要求 Guacamole-only reload、fresh precheck、fresh gate 和新 launch/ticket。
 4. 校验过程不输出 catalog 路径、内容或摘要。
-5. 当前 catalog allowlist 不接受 `ignore-cert`；RDP 证书信任按 R-045 关闭。安全例外需新决策。
+5. 原始基线不接受 `ignore-cert`；短期 P2 受控测试例外由后续 ADR-0046/D-054 明确限定，
+   不改变本 ADR 的摘要绑定和变更后重建顺序。
 
 ## 后果
 

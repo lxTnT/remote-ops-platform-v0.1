@@ -59,6 +59,7 @@
 | D-051 | ACCEPTED（本机实现；公司待复验） | P2-003I 对 r7 三项现场缺陷采用最小 fail-closed 修复 | Compose 渲染的 `{}`/`null` 仅等价于 API 非出口网络的优先级0；Proxmox egress 仍必须显式100。Guacamole wrapper 只把受控密码导出给容器内官方子进程并保留文件边界。Gateway 仅对已持久化事件的迟到/重复回放返回幂等确认，撤销票据不得创建新事件，真实 body 冲突仍为409。r7 包因新提交失效，全部测试/台账冻结后重新生成唯一 r8 包；Windows VM 自签名证书不通过代码放宽校验处理。详见ADR-0044。 |
 | D-052 | ACCEPTED（本机实现；公司待复验） | P2-003I 补齐 Compose 网络成员解析缺陷 | `has_service_network` 必须接受 Docker Compose 2.40.3 将声明成员渲染为 `{}`、`null` 或空值的形式，同时继续拒绝未知成员；`proxmox-egress` 的优先级仍必须显式为100。r8 因该修复产生新提交而失效，必须按最新冻结 SHA 重建唯一 r9 包；Windows VM 自签名证书仍不通过代码放宽校验处理。 |
 | D-053 | ACCEPTED（本机实现；公司待复验） | P2-003 readiness 必须绑定运行中 Guacamole 实际 catalog | r8 的 extension redeem 409 与 catalog 在 gate/launch 后变化一致；保留 `GUACAMOLE_CATALOG_BINDING_MISMATCH` fail-closed。precheck/gate 先比较主机 catalog 与运行中 Guacamole 文件且不输出摘要；任何变化均要求 reload、fresh precheck/gate 和全新 launch/ticket。当前不接受 `ignore-cert`，证书例外需另行安全决策，详见 ADR-0045。 |
+| D-054 | ACCEPTED（短期例外；r10实现待完成） | P2受控测试短期允许catalog使用`ignore-cert=true` | 仅限公司内网、指定脱敏Windows测试VM、TEST/DEDICATED环境和最小权限账号；必须保持`security=nla`，不适用于医院、预生产或生产。须在源码allowlist、测试和r10包中正式实现，不再允许现场修改Python/Shell或容器挂载；catalog变更仍执行reload、fresh gate和新ticket。受信任证书具备后移除，详见ADR-0046。 |
 
 ## 待决策事项
 

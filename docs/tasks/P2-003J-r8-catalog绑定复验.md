@@ -2,7 +2,7 @@
 
 ## 状态
 
-`LOCAL DONE / COMPANY PENDING（r9 required）`
+`DONE（r9功能证据已取得；后续例外与洁净交付转P2-003K/r10）`
 
 ## 现场事实
 
@@ -21,9 +21,9 @@ fail-closed 安全行为，不能改成成功。
 2. catalog 发生任意字节变化后，必须确认无活动会话，执行
    `reload-guacamole-catalog`，重新运行 precheck、记录 fresh gate，并创建全新的
    launch/ticket；旧 gate、launch 和 ticket 均不得重试。
-3. r9 公司复验不得在 readiness 后追加 catalog 参数。当前允许键不含
-   `ignore-cert`；Windows 测试 VM 证书按 R-045 由公司侧建立信任。若要接受
-   `ignore-cert=true`，必须另行安全决策、修改 catalog allowlist 并重新冻结，不得现场绕过。
+3. r9公司复验不得在readiness后追加catalog参数。本任务完成时allowlist不含
+   `ignore-cert`；后续D-054/ADR-0046已接受P2受控测试的短期例外，并由P2-003K/r10
+   正式实现。该后续决策不改变本任务的catalog绑定、reload和新ticket顺序。
 4. 保留 P2-003I 对 Compose `{}` 网络成员的修复，并以同一冻结 SHA 重建唯一 r9。
 
 ## 不在范围
