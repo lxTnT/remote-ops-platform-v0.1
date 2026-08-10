@@ -1,9 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import {
-  platformApi,
-  setSessionExpiredHandler,
-} from './platform'
+import { platformApi, setSessionExpiredHandler } from './platform'
 
 afterEach(() => {
   setSessionExpiredHandler(null)
@@ -11,6 +8,40 @@ afterEach(() => {
 })
 
 describe('platform API session handling', () => {
+  it('keeps lease labels in one list response and sends browser launch claims in POST bodies', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => [
+          {
+            id: 'lease-redacted-1',
+            hospital_name: '脱敏医院',
+            environment_name: '脱敏环境',
+            workspace_name: '脱敏工作空间',
+          },
+        ],
+      })
+      .mockResolvedValueOnce({ ok: false, status: 303, json: async () => null })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const leases = await platformApi.listMyLeases()
+    await platformApi.redeemBrowserLaunch('opaque-launch-reference')
+
+    expect(leases[0]?.hospital_name).toBe('脱敏医院')
+    expect(fetchMock.mock.calls[0]?.[0]).toContain('/api/v1/leases/mine')
+    expect(fetchMock.mock.calls[1]?.[0]).toBe('/v1/browser/redeem')
+    expect(fetchMock.mock.calls[1]?.[0]).not.toContain(
+      'opaque-launch-reference',
+    )
+    expect(
+      JSON.parse((fetchMock.mock.calls[1]?.[1] as RequestInit).body as string),
+    ).toEqual(
+      expect.objectContaining({ launch_reference: 'opaque-launch-reference' }),
+    )
+  })
+
   it('notifies the app when any child request receives an expired session', async () => {
     const sessionExpired = vi.fn()
     setSessionExpiredHandler(sessionExpired)
@@ -20,7 +51,10 @@ describe('platform API session handling', () => {
         ok: false,
         status: 401,
         json: async () => ({
-          error: { code: 'AUTHENTICATION_REQUIRED', message: 'Authentication required' },
+          error: {
+            code: 'AUTHENTICATION_REQUIRED',
+            message: 'Authentication required',
+          },
         }),
       }),
     )

@@ -13,6 +13,26 @@ export type RemoteEnvironmentStatus =
 export type EnvironmentType =
   'PRODUCTION' | 'TEST' | 'DISASTER_RECOVERY' | 'OTHER'
 export type WorkspacePolicy = 'DEDICATED' | 'POOL'
+export type WorkspaceInstanceStatus =
+  | 'PROVISIONING'
+  | 'AVAILABLE'
+  | 'LEASED'
+  | 'IN_USE'
+  | 'DISCONNECTED'
+  | 'RELEASING'
+  | 'MAINTENANCE'
+  | 'OFFLINE'
+  | 'ERROR'
+export type WorkspaceLeaseStatus =
+  | 'LEASED'
+  | 'IN_USE'
+  | 'DISCONNECTED'
+  | 'RELEASING'
+  | 'RELEASED'
+  | 'EXPIRED'
+  | 'FORCE_RELEASED'
+export type GuacamoleLaunchStatus =
+  'PENDING' | 'CONNECTED' | 'FAILED' | 'EXPIRED'
 
 export interface CurrentUser {
   id: string
@@ -46,11 +66,66 @@ export interface RemoteEnvironment {
   vpn_entry?: string | null
   bastion_url?: string | null
   workspace_policy: WorkspacePolicy
+  workspace_pool_id?: string | null
   status: RemoteEnvironmentStatus
   instructions: string | null
   vpn_entry_configured?: boolean | null
   bastion_configured?: boolean | null
   credential_configured?: boolean | null
+}
+
+export interface WorkspaceInstance {
+  id: string
+  pool_id: string | null
+  dedicated_environment_id: string | null
+  vm_name: string
+  status: WorkspaceInstanceStatus
+  last_heartbeat_at: string | null
+  proxmox_status: string | null
+  proxmox_status_reason: string | null
+  proxmox_last_synced_at: string | null
+  proxmox_last_error_at: string | null
+  proxmox_last_error_code: string | null
+}
+
+export interface WorkspaceLease {
+  id: string
+  workspace_instance_id: string
+  remote_environment_id: string
+  user_id: string
+  status: WorkspaceLeaseStatus
+  reason: string | null
+  ticket_no: string | null
+  started_at: string
+  expected_end_at: string
+  last_activity_at: string | null
+  released_at: string | null
+  release_reason: string | null
+  version: number
+  hospital_name?: string | null
+  environment_name?: string | null
+  workspace_name?: string | null
+}
+
+export interface LeaseAcquireInput {
+  duration_minutes: number
+  idempotency_key: string
+  reason: string
+  ticket_no?: string | null
+}
+
+export interface LeaseRenewInput {
+  duration_minutes: number
+  idempotency_key: string
+  expected_end_at?: string | null
+}
+
+export interface GuacamoleLaunch {
+  lease_id: string
+  workspace_instance_id: string
+  launch_reference: string
+  status: GuacamoleLaunchStatus
+  expires_at: string
 }
 
 export interface HospitalDetailsResponse extends Hospital {
@@ -176,6 +251,46 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return payload as T
 }
 
+function createOpaqueUuid(): string {
+  const cryptoApi = globalThis.crypto
+  if (cryptoApi?.randomUUID) return cryptoApi.randomUUID()
+  return `${Date.now().toString(16)}-${Math.random().toString(16).slice(2)}`
+}
+
+async function requestBrowserRedirect(
+  path: string,
+  init: RequestInit,
+): Promise<void> {
+  const response = await fetch(path, {
+    ...init,
+    credentials: 'include',
+    redirect: 'manual',
+    headers: {
+      Accept: 'application/json',
+      ...(init.body ? { 'Content-Type': 'application/json' } : {}),
+      ...init.headers,
+    },
+  })
+  // Same-origin fetch exposes the 303; some browsers expose an opaque
+  // redirect (status 0) for a manual redirect. Both mean the Gateway has
+  // set its HttpOnly cookie and the caller may navigate to the fixed path.
+  if (response.status === 303 || response.status === 0) return
+  let payload: unknown
+  try {
+    payload = await response.json()
+  } catch {
+    payload = null
+  }
+  const error = payload as {
+    error?: { code?: string; message?: string }
+  } | null
+  throw new ApiError(
+    response.status,
+    error?.error?.code ?? 'BROWSER_HANDOFF_FAILED',
+    error?.error?.message ?? '远程工作空间入口暂时不可用',
+  )
+}
+
 export interface PlatformApi {
   getCurrentUser(): Promise<CurrentUser>
   loginLocal(username: string, password: string): Promise<CurrentUser>
@@ -183,7 +298,11 @@ export interface PlatformApi {
   listHospitals(query: HospitalQuery): Promise<Hospital[]>
   getHospital(id: string): Promise<HospitalDetailsResponse>
   listSyncRuns(offset?: number, limit?: number): Promise<SyncRun[]>
-  listSyncErrors(runId?: string, offset?: number, limit?: number): Promise<SyncError[]>
+  listSyncErrors(
+    runId?: string,
+    offset?: number,
+    limit?: number,
+  ): Promise<SyncError[]>
   triggerSync(): Promise<{ run: SyncRun }>
   createRemoteEnvironment(
     input: RemoteEnvironmentInput,
@@ -192,6 +311,24 @@ export interface PlatformApi {
     id: string,
     input: RemoteEnvironmentPatchInput,
   ): Promise<RemoteEnvironment>
+  listWorkspaceInstances(query?: {
+    status?: WorkspaceInstanceStatus
+    poolId?: string
+    dedicatedEnvironmentId?: string
+    offset?: number
+    limit?: number
+  }): Promise<WorkspaceInstance[]>
+  acquireLease(
+    environmentId: string,
+    input: LeaseAcquireInput,
+  ): Promise<WorkspaceLease>
+  listMyLeases(offset?: number, limit?: number): Promise<WorkspaceLease[]>
+  renewLease(leaseId: string, input: LeaseRenewInput): Promise<WorkspaceLease>
+  releaseLease(leaseId: string): Promise<WorkspaceLease>
+  launchLease(leaseId: string, idempotencyKey: string): Promise<GuacamoleLaunch>
+  redeemBrowserLaunch(launchReference: string): Promise<void>
+  reconnectBrowserSession(): Promise<void>
+  openBrowserHandoff(): void
 }
 
 export const platformApi: PlatformApi = {
@@ -263,6 +400,69 @@ export const platformApi: PlatformApi = {
         body: JSON.stringify(input),
       },
     ),
+
+  listWorkspaceInstances: (query = {}) =>
+    request<WorkspaceInstance[]>(
+      pathWithQuery('/api/v1/workspace-instances', {
+        status: query.status,
+        pool_id: query.poolId,
+        dedicated_environment_id: query.dedicatedEnvironmentId,
+        offset: query.offset ?? 0,
+        limit: query.limit ?? 100,
+      }),
+    ),
+
+  acquireLease: (environmentId, input) =>
+    request<WorkspaceLease>(
+      `/api/v1/remote-environments/${encodeURIComponent(environmentId)}/leases`,
+      { method: 'POST', body: JSON.stringify(input) },
+    ),
+
+  listMyLeases: (offset = 0, limit = 50) =>
+    request<WorkspaceLease[]>(
+      pathWithQuery('/api/v1/leases/mine', { offset, limit }),
+    ),
+
+  renewLease: (leaseId, input) =>
+    request<WorkspaceLease>(
+      `/api/v1/leases/${encodeURIComponent(leaseId)}/renew`,
+      { method: 'POST', body: JSON.stringify(input) },
+    ),
+
+  releaseLease: (leaseId) =>
+    request<WorkspaceLease>(
+      `/api/v1/leases/${encodeURIComponent(leaseId)}/release`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+
+  launchLease: (leaseId, idempotencyKey) =>
+    request<GuacamoleLaunch>(
+      `/api/v1/leases/${encodeURIComponent(leaseId)}/launch`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ idempotency_key: idempotencyKey }),
+      },
+    ),
+
+  redeemBrowserLaunch: (launchReference) =>
+    requestBrowserRedirect('/v1/browser/redeem', {
+      method: 'POST',
+      body: JSON.stringify({
+        launch_reference: launchReference,
+        redeem_attempt_id: createOpaqueUuid(),
+      }),
+    }),
+
+  reconnectBrowserSession: () =>
+    requestBrowserRedirect('/v1/browser/sessions/reconnect', {
+      method: 'POST',
+      body: JSON.stringify({ reconnect_attempt_id: createOpaqueUuid() }),
+    }),
+
+  openBrowserHandoff: () => {
+    if (typeof window !== 'undefined')
+      window.location.assign('/v1/browser/handoff')
+  },
 }
 
 export function isAuthenticationError(error: unknown): boolean {

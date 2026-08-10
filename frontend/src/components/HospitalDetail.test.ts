@@ -24,6 +24,15 @@ function apiWith(detail: PlatformApi['getHospital']): PlatformApi {
     triggerSync: vi.fn(),
     createRemoteEnvironment: vi.fn(),
     updateRemoteEnvironment: vi.fn(),
+    listWorkspaceInstances: vi.fn().mockResolvedValue([]),
+    acquireLease: vi.fn(),
+    listMyLeases: vi.fn().mockResolvedValue([]),
+    renewLease: vi.fn(),
+    releaseLease: vi.fn(),
+    launchLease: vi.fn(),
+    redeemBrowserLaunch: vi.fn(),
+    reconnectBrowserSession: vi.fn(),
+    openBrowserHandoff: vi.fn(),
   }
 }
 

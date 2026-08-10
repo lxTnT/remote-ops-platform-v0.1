@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
@@ -234,6 +234,11 @@ class WorkspaceLeaseResponse(BaseModel):
     released_at: datetime | None
     release_reason: str | None
     version: int
+    # Display-only labels avoid a frontend N+1 lookup while keeping all
+    # connection and credential details out of the response.
+    hospital_name: str | None = None
+    environment_name: str | None = None
+    workspace_name: str | None = None
 
 
 class GuacamoleLaunchResponse(BaseModel):
@@ -354,7 +359,23 @@ def _instance_response(instance: WorkspaceInstance) -> WorkspaceInstanceResponse
 
 
 def _lease_response(lease: WorkspaceLease) -> WorkspaceLeaseResponse:
-    return WorkspaceLeaseResponse.model_validate(lease)
+    return WorkspaceLeaseResponse(
+        **WorkspaceLeaseResponse.model_validate(lease).model_dump(
+            exclude={"hospital_name", "environment_name", "workspace_name"}
+        ),
+        hospital_name=(
+            lease.remote_environment.hospital.name
+            if lease.remote_environment is not None
+            and lease.remote_environment.hospital is not None
+            else None
+        ),
+        environment_name=(
+            lease.remote_environment.name if lease.remote_environment is not None else None
+        ),
+        workspace_name=(
+            lease.workspace_instance.vm_name if lease.workspace_instance is not None else None
+        ),
+    )
 
 
 def _launch_response(result: GuacamoleLaunchResult) -> GuacamoleLaunchResponse:
@@ -673,6 +694,12 @@ def list_my_leases(
 ) -> list[WorkspaceLeaseResponse]:
     leases = session.scalars(
         select(WorkspaceLease)
+        .options(
+            selectinload(WorkspaceLease.remote_environment).selectinload(
+                RemoteEnvironment.hospital
+            ),
+            selectinload(WorkspaceLease.workspace_instance),
+        )
         .where(WorkspaceLease.user_id == user.id)
         .order_by(WorkspaceLease.started_at.desc(), WorkspaceLease.id)
         .offset(offset)

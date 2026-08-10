@@ -1,14 +1,20 @@
 import { onBeforeUnmount, onMounted, ref, type Ref } from 'vue'
 
 export type Route =
-  { name: 'directory' } | { name: 'hospital'; id: string } | { name: 'sync' }
+  | { name: 'directory' }
+  | { name: 'hospital'; id: string }
+  | { name: 'sessions' }
+  | { name: 'sync' }
+  | { name: 'users' }
 
 export function parseRoute(pathname = window.location.pathname): Route {
   const normalized = pathname.replace(/\/+$/, '') || '/'
   const hospitalMatch = normalized.match(/^\/hospitals\/([^/]+)$/)
   if (hospitalMatch?.[1])
     return { name: 'hospital', id: decodeURIComponent(hospitalMatch[1]) }
+  if (normalized === '/sessions') return { name: 'sessions' }
   if (normalized === '/admin/sync') return { name: 'sync' }
+  if (normalized === '/admin/users') return { name: 'users' }
   return { name: 'directory' }
 }
 
@@ -18,7 +24,11 @@ export function navigate(route: Route): void {
       ? '/'
       : route.name === 'sync'
         ? '/admin/sync'
-        : `/hospitals/${encodeURIComponent(route.id)}`
+        : route.name === 'sessions'
+          ? '/sessions'
+          : route.name === 'users'
+            ? '/admin/users'
+            : `/hospitals/${encodeURIComponent(route.id)}`
   window.history.pushState({}, '', path)
   window.dispatchEvent(new PopStateEvent('popstate'))
 }

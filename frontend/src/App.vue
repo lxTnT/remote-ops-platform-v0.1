@@ -13,6 +13,7 @@ import HospitalDetail from '@/components/HospitalDetail.vue'
 import HospitalDirectory from '@/components/HospitalDirectory.vue'
 import StatePanel from '@/components/StatePanel.vue'
 import SyncAdmin from '@/components/SyncAdmin.vue'
+import MySessions from '@/components/MySessions.vue'
 import { navigate, useRouter } from '@/router'
 
 const user = ref<CurrentUser | null>(null)
@@ -82,7 +83,8 @@ async function submitPasswordChange() {
     newPassword.value = ''
     await loadSession()
   } catch (error) {
-    passwordError.value = error instanceof Error ? error.message : '修改密码失败'
+    passwordError.value =
+      error instanceof Error ? error.message : '修改密码失败'
   } finally {
     passwordSubmitting.value = false
   }
@@ -90,6 +92,7 @@ async function submitPasswordChange() {
 
 function routeLabel(): string {
   if (route.value.name === 'hospital') return '医院详情'
+  if (route.value.name === 'sessions') return '我的会话'
   if (route.value.name === 'sync') return '同步状态'
   return '医院目录'
 }
@@ -121,6 +124,13 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
           @click="navigate({ name: 'directory' })"
         >
           医院目录
+        </button>
+        <button
+          :class="['nav-link', { active: route.name === 'sessions' }]"
+          type="button"
+          @click="navigate({ name: 'sessions' })"
+        >
+          我的会话
         </button>
         <button
           v-if="user.role === 'ADMIN'"
@@ -168,7 +178,9 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
       <section v-else-if="authState === 'signed-out'" class="signed-out-panel">
         <p class="eyebrow">本地账号登录</p>
         <h1>进入远程运维平台</h1>
-        <p class="muted">使用管理员创建的本地账号登录。飞书 OAuth 和域账号将在后续版本接入。</p>
+        <p class="muted">
+          使用管理员创建的本地账号登录。飞书 OAuth 和域账号将在后续版本接入。
+        </p>
         <form class="environment-form" @submit.prevent="submitLocalLogin">
           <label class="full-width">
             用户名
@@ -185,14 +197,20 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
           </label>
           <p v-if="loginError" class="form-error">{{ loginError }}</p>
           <div class="form-actions">
-            <button class="primary-button" type="submit" :disabled="loginSubmitting">
+            <button
+              class="primary-button"
+              type="submit"
+              :disabled="loginSubmitting"
+            >
               {{ loginSubmitting ? '登录中…' : '账号密码登录' }}
             </button>
           </div>
         </form>
       </section>
       <section
-        v-else-if="authState === 'ready' && user && user.password_change_required"
+        v-else-if="
+          authState === 'ready' && user && user.password_change_required
+        "
         class="signed-out-panel"
       >
         <p class="eyebrow">首次登录</p>
@@ -201,15 +219,29 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
         <form class="environment-form" @submit.prevent="submitPasswordChange">
           <label class="full-width">
             当前密码
-            <input v-model="currentPassword" type="password" autocomplete="current-password" required>
+            <input
+              v-model="currentPassword"
+              type="password"
+              autocomplete="current-password"
+              required
+            >
           </label>
           <label class="full-width">
             新密码
-            <input v-model="newPassword" type="password" autocomplete="new-password" required>
+            <input
+              v-model="newPassword"
+              type="password"
+              autocomplete="new-password"
+              required
+            >
           </label>
           <p v-if="passwordError" class="form-error">{{ passwordError }}</p>
           <div class="form-actions">
-            <button class="primary-button" type="submit" :disabled="passwordSubmitting">
+            <button
+              class="primary-button"
+              type="submit"
+              :disabled="passwordSubmitting"
+            >
               {{ passwordSubmitting ? '保存中…' : '保存新密码' }}
             </button>
           </div>
@@ -223,6 +255,11 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
       <HospitalDetail
         v-else-if="user && route.name === 'hospital'"
         :id="route.id"
+        :api="platformApi"
+        :user="user"
+      />
+      <MySessions
+        v-else-if="user && route.name === 'sessions'"
         :api="platformApi"
         :user="user"
       />

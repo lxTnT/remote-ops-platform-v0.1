@@ -405,6 +405,48 @@ h3 {
 .environment-card {
   padding: 16px;
 }
+.workspace-actions,
+.session-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+.workspace-actions .primary-button,
+.workspace-actions .secondary-button {
+  flex: 1;
+  min-width: 130px;
+}
+.session-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.session-card {
+  padding: 18px;
+  border: 1px solid #d8e5e2;
+  border-radius: 16px;
+  background: rgb(255 255 255 / 88%);
+  box-shadow: 0 10px 28px rgb(32 76 68 / 5%);
+}
+.session-card.highlighted {
+  border-color: #5aa59d;
+  box-shadow: 0 0 0 3px rgb(20 115 107 / 10%);
+}
+.session-card h2 {
+  margin: 18px 0 6px;
+}
+.session-environment {
+  color: #617773;
+  font-size: 0.86rem;
+}
+.session-actions .danger-button {
+  color: #8f3c35;
+  border-color: #e5c0bc;
+}
+.workspace-request-modal {
+  width: min(720px, 100%);
+}
 .environment-card .compact-details {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -536,7 +578,9 @@ td {
 }
 .error-list li {
   display: grid;
-  grid-template-columns: 180px minmax(220px, 1fr) repeat(3, minmax(140px, auto)) auto;
+  grid-template-columns:
+    180px minmax(220px, 1fr) repeat(3, minmax(140px, auto))
+    auto;
   gap: 10px;
   padding: 12px;
   border-radius: 9px;
@@ -575,6 +619,9 @@ td {
     width: auto;
   }
   .detail-grid {
+    grid-template-columns: 1fr;
+  }
+  .session-list {
     grid-template-columns: 1fr;
   }
 }

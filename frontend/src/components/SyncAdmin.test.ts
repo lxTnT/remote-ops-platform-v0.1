@@ -31,6 +31,15 @@ function baseApi(overrides: Partial<PlatformApi> = {}): PlatformApi {
     triggerSync: vi.fn().mockResolvedValue({ run: { status: 'RUNNING' } }),
     createRemoteEnvironment: vi.fn(),
     updateRemoteEnvironment: vi.fn(),
+    listWorkspaceInstances: vi.fn().mockResolvedValue([]),
+    acquireLease: vi.fn(),
+    listMyLeases: vi.fn().mockResolvedValue([]),
+    renewLease: vi.fn(),
+    releaseLease: vi.fn(),
+    launchLease: vi.fn(),
+    redeemBrowserLaunch: vi.fn(),
+    reconnectBrowserSession: vi.fn(),
+    openBrowserHandoff: vi.fn(),
     ...overrides,
   }
 }

@@ -1,0 +1,253 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
+
+import type { CurrentUser, PlatformApi, WorkspaceLease } from '@/api/platform'
+import StatePanel from '@/components/StatePanel.vue'
+import {
+  clearRememberedLease,
+  createIdempotencyKey,
+  enterWorkspace,
+  getRememberedLeaseId,
+  workspaceErrorMessage,
+} from '@/workspaceFlow'
+
+const props = defineProps<{
+  api: PlatformApi
+  user: CurrentUser
+}>()
+
+const leases = ref<WorkspaceLease[]>([])
+const state = ref<'loading' | 'ready' | 'error'>('loading')
+const errorMessage = ref('')
+const actionError = ref('')
+const working = ref(new Set<string>())
+const rememberedLeaseId = ref<string | null>(getRememberedLeaseId())
+
+const hasActiveLeases = computed(() =>
+  leases.value.some((lease) =>
+    ['LEASED', 'IN_USE', 'DISCONNECTED', 'RELEASING'].includes(lease.status),
+  ),
+)
+
+function formatDate(value: string | null): string {
+  return value ? new Date(value).toLocaleString('zh-CN') : '暂无记录'
+}
+
+function duration(lease: WorkspaceLease): string {
+  const end = lease.released_at ? new Date(lease.released_at) : new Date()
+  const start = new Date(lease.started_at)
+  const minutes = Math.max(
+    0,
+    Math.floor((end.getTime() - start.getTime()) / 60000),
+  )
+  if (minutes < 60) return `${minutes} 分钟`
+  return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分钟`
+}
+
+function statusLabel(status: WorkspaceLease['status']): string {
+  return {
+    LEASED: '已占用',
+    IN_USE: '连接中',
+    DISCONNECTED: '已断开（可重连）',
+    RELEASING: '释放中',
+    RELEASED: '已释放',
+    EXPIRED: '已过期',
+    FORCE_RELEASED: '已被管理员释放',
+  }[status]
+}
+
+function canEnter(lease: WorkspaceLease): boolean {
+  return ['LEASED', 'IN_USE', 'DISCONNECTED'].includes(lease.status)
+}
+
+async function load() {
+  state.value = 'loading'
+  errorMessage.value = ''
+  try {
+    leases.value = await props.api.listMyLeases()
+    state.value = 'ready'
+  } catch (error) {
+    state.value = 'error'
+    errorMessage.value = workspaceErrorMessage(error)
+  }
+}
+
+function setWorking(leaseId: string, value: boolean) {
+  const next = new Set(working.value)
+  if (value) next.add(leaseId)
+  else next.delete(leaseId)
+  working.value = next
+}
+
+async function enter(lease: WorkspaceLease) {
+  if (!canEnter(lease) || working.value.has(lease.id)) return
+  setWorking(lease.id, true)
+  actionError.value = ''
+  try {
+    await enterWorkspace(
+      props.api,
+      lease,
+      createIdempotencyKey('guacamole-launch'),
+    )
+  } catch (error) {
+    actionError.value = workspaceErrorMessage(error)
+  } finally {
+    setWorking(lease.id, false)
+  }
+}
+
+async function renew(lease: WorkspaceLease) {
+  if (working.value.has(lease.id)) return
+  setWorking(lease.id, true)
+  actionError.value = ''
+  try {
+    const updated = await props.api.renewLease(lease.id, {
+      duration_minutes: 240,
+      idempotency_key: createIdempotencyKey('lease-renew'),
+    })
+    leases.value = leases.value.map((item) =>
+      item.id === updated.id ? { ...item, ...updated } : item,
+    )
+  } catch (error) {
+    actionError.value = workspaceErrorMessage(error)
+  } finally {
+    setWorking(lease.id, false)
+  }
+}
+
+async function release(lease: WorkspaceLease) {
+  if (working.value.has(lease.id)) return
+  if (!window.confirm('确认释放当前工作空间？正在进行的远程操作可能会中断。'))
+    return
+  setWorking(lease.id, true)
+  actionError.value = ''
+  try {
+    const updated = await props.api.releaseLease(lease.id)
+    leases.value = leases.value.map((item) =>
+      item.id === updated.id ? { ...item, ...updated } : item,
+    )
+    clearRememberedLease(lease.id)
+    rememberedLeaseId.value = getRememberedLeaseId()
+  } catch (error) {
+    actionError.value = workspaceErrorMessage(error)
+  } finally {
+    setWorking(lease.id, false)
+  }
+}
+
+onMounted(load)
+</script>
+
+<template>
+  <section class="content-section" aria-labelledby="sessions-title">
+    <div class="section-heading">
+      <div>
+        <p class="eyebrow">工作空间</p>
+        <h1 id="sessions-title">我的会话</h1>
+        <p class="muted">
+          这里只展示当前账号的租约。连接凭据由受控 Gateway
+          管理，不会显示在页面或地址栏。
+        </p>
+      </div>
+      <span v-if="hasActiveLeases" class="status-pill">存在活动会话</span>
+    </div>
+
+    <div v-if="actionError" class="notice error-notice" role="alert">
+      <span>{{ actionError }}</span>
+      <button class="secondary-button" type="button" @click="actionError = ''">
+        关闭
+      </button>
+    </div>
+
+    <StatePanel
+      v-if="state === 'loading'"
+      title="正在读取我的会话"
+      message="正在读取当前账号的租约记录。"
+    />
+    <StatePanel
+      v-else-if="state === 'error'"
+      title="我的会话加载失败"
+      :message="errorMessage"
+      action-label="重试"
+      @retry="load"
+    />
+    <StatePanel
+      v-else-if="leases.length === 0"
+      title="暂无会话"
+      message="从医院详情选择一个已启用的远程环境，即可申请工作空间。"
+    />
+    <div v-else class="session-list">
+      <article
+        v-for="lease in leases"
+        :key="lease.id"
+        :class="[
+          'session-card',
+          { highlighted: lease.id === rememberedLeaseId },
+        ]"
+      >
+        <div class="card-topline">
+          <span class="status-pill">{{ statusLabel(lease.status) }}</span>
+          <span class="source-state">{{ duration(lease) }}</span>
+        </div>
+        <h2>{{ lease.hospital_name || '医院信息待同步' }}</h2>
+        <p class="session-environment">
+          {{ lease.environment_name || '远程环境' }} ·
+          {{ lease.workspace_name || '工作空间' }}
+        </p>
+        <dl class="compact-details">
+          <div>
+            <dt>开始时间</dt>
+            <dd>{{ formatDate(lease.started_at) }}</dd>
+          </div>
+          <div>
+            <dt>预计结束</dt>
+            <dd>{{ formatDate(lease.expected_end_at) }}</dd>
+          </div>
+          <div v-if="lease.ticket_no">
+            <dt>工单号</dt>
+            <dd>{{ lease.ticket_no }}</dd>
+          </div>
+          <div v-if="lease.reason">
+            <dt>使用原因</dt>
+            <dd>{{ lease.reason }}</dd>
+          </div>
+        </dl>
+        <div class="session-actions">
+          <button
+            v-if="canEnter(lease)"
+            class="primary-button"
+            type="button"
+            :disabled="working.has(lease.id)"
+            @click="enter(lease)"
+          >
+            {{
+              working.has(lease.id)
+                ? '连接中…'
+                : lease.status === 'DISCONNECTED'
+                  ? '重连'
+                  : '进入工作空间'
+            }}
+          </button>
+          <button
+            v-if="['LEASED', 'IN_USE', 'DISCONNECTED'].includes(lease.status)"
+            class="secondary-button"
+            type="button"
+            :disabled="working.has(lease.id)"
+            @click="renew(lease)"
+          >
+            续用 4 小时
+          </button>
+          <button
+            v-if="['LEASED', 'IN_USE', 'DISCONNECTED'].includes(lease.status)"
+            class="secondary-button danger-button"
+            type="button"
+            :disabled="working.has(lease.id)"
+            @click="release(lease)"
+          >
+            释放
+          </button>
+        </div>
+      </article>
+    </div>
+  </section>
+</template>

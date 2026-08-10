@@ -10,11 +10,13 @@ import {
   type RemoteEnvironmentInput,
   type RemoteEnvironmentPatchInput,
   type RemoteEnvironmentStatus,
+  type WorkspaceInstance,
   isPermissionError,
 } from '@/api/platform'
 import { navigate } from '@/router'
 
 import StatePanel from './StatePanel.vue'
+import WorkspaceRequestModal from './WorkspaceRequestModal.vue'
 
 const props = defineProps<{
   api: PlatformApi
@@ -31,6 +33,11 @@ const formOpen = ref(false)
 const saving = ref(false)
 const saveError = ref('')
 const contractAvailable = ref(false)
+const availability = ref<Record<string, WorkspaceAvailability>>({})
+const requestEnvironment = ref<RemoteEnvironment | null>(null)
+
+type WorkspaceAvailability =
+  'loading' | 'available' | 'busy' | 'offline' | 'unknown'
 
 type RemoteEnvironmentForm = Omit<RemoteEnvironmentInput, 'hospital_id'>
 
@@ -60,6 +67,14 @@ const statusLabels: Record<RemoteEnvironmentStatus, string> = {
   DISABLED: '停用',
 }
 
+const availabilityLabels: Record<WorkspaceAvailability, string> = {
+  loading: '检查工作空间…',
+  available: '可申请',
+  busy: '当前占用',
+  offline: '暂不可用',
+  unknown: '状态待确认',
+}
+
 function formatDate(value: string | null | undefined): string {
   return value ? new Date(value).toLocaleString('zh-CN') : '暂无记录'
 }
@@ -68,6 +83,53 @@ function configuredLabel(value: boolean | null | undefined): string {
   if (value === true) return '已配置'
   if (value === false) return '未配置'
   return '待后端返回'
+}
+
+function instancesAvailability(
+  instances: WorkspaceInstance[],
+): WorkspaceAvailability {
+  if (instances.some((item) => item.status === 'AVAILABLE')) return 'available'
+  if (!instances.length) return 'offline'
+  if (
+    instances.every((item) =>
+      ['OFFLINE', 'ERROR', 'MAINTENANCE'].includes(item.status),
+    )
+  ) {
+    return 'offline'
+  }
+  return 'busy'
+}
+
+async function loadAvailability(items: RemoteEnvironment[]) {
+  availability.value = Object.fromEntries(
+    items.map((item) => [item.id, 'loading']),
+  )
+  await Promise.all(
+    items.map(async (environment) => {
+      try {
+        if (environment.workspace_policy === 'POOL' && !environment.workspace_pool_id) {
+          availability.value[environment.id] = 'unknown'
+          return
+        }
+        const instances = await props.api.listWorkspaceInstances(
+          environment.workspace_policy === 'POOL'
+            ? { poolId: environment.workspace_pool_id ?? undefined }
+            : { dedicatedEnvironmentId: environment.id },
+        )
+        availability.value[environment.id] = instancesAvailability(instances)
+      } catch {
+        availability.value[environment.id] = 'unknown'
+      }
+    }),
+  )
+}
+
+function openRequest(environment: RemoteEnvironment) {
+  requestEnvironment.value = environment
+}
+
+async function handleAcquired() {
+  await load()
 }
 
 function resetForm(environment?: RemoteEnvironment) {
@@ -146,6 +208,9 @@ async function load() {
     hospital.value = result
     environments.value = result.remote_environments ?? []
     contractAvailable.value = result.remote_environments !== undefined
+    if (contractAvailable.value && props.user.role !== 'ADMIN') {
+      await loadAvailability(environments.value)
+    }
     state.value = 'ready'
   } catch (error) {
     state.value = isPermissionError(error) ? 'forbidden' : 'error'
@@ -271,7 +336,8 @@ watch(
             v-if="user.role === 'ADMIN' && !contractAvailable"
             class="notice warning-notice"
           >
-            当前后端详情接口尚未返回远程环境扩展字段，VPN 入口和堡垒机 URL 字段也待后端契约明确；配置入口将在契约合入后启用，不会回显原始地址。
+            当前后端详情接口尚未返回远程环境扩展字段，VPN 入口和堡垒机 URL
+            字段也待后端契约明确；配置入口将在契约合入后启用，不会回显原始地址。
           </div>
           <StatePanel
             v-if="!contractAvailable"
@@ -293,9 +359,17 @@ watch(
                 <span class="status-pill">{{
                   statusLabels[environment.status]
                 }}</span>
-                <span class="source-state">{{
-                  environmentTypeLabels[environment.environment_type]
-                }}</span>
+                <span class="source-state">
+                  {{ environmentTypeLabels[environment.environment_type] }}
+                  <template v-if="user.role !== 'ADMIN'">
+                    ·
+                    {{
+                      availabilityLabels[
+                        availability[environment.id] || 'unknown'
+                      ]
+                    }}
+                  </template>
+                </span>
               </div>
               <h3>{{ environment.name }}</h3>
               <dl class="compact-details">
@@ -319,7 +393,9 @@ watch(
                 </div>
                 <div>
                   <dt>VPN 入口</dt>
-                  <dd>{{ configuredLabel(environment.vpn_entry_configured) }}</dd>
+                  <dd>
+                    {{ configuredLabel(environment.vpn_entry_configured) }}
+                  </dd>
                 </div>
                 <div>
                   <dt>堡垒机 URL（仅状态）</dt>
@@ -327,12 +403,40 @@ watch(
                 </div>
                 <div>
                   <dt>认证凭据</dt>
-                  <dd>{{ configuredLabel(environment.credential_configured) }}</dd>
+                  <dd>
+                    {{ configuredLabel(environment.credential_configured) }}
+                  </dd>
                 </div>
               </dl>
               <p v-if="environment.instructions" class="instructions">
                 {{ environment.instructions }}
               </p>
+              <div v-if="user.role !== 'ADMIN'" class="workspace-actions">
+                <button
+                  class="primary-button"
+                  type="button"
+                  :disabled="
+                    environment.status !== 'ENABLED' ||
+                      availability[environment.id] !== 'available'
+                  "
+                  @click="openRequest(environment)"
+                >
+                  {{
+                    availability[environment.id] === 'available'
+                      ? '申请工作空间'
+                      : availabilityLabels[
+                        availability[environment.id] || 'unknown'
+                      ]
+                  }}
+                </button>
+                <button
+                  class="secondary-button"
+                  type="button"
+                  @click="navigate({ name: 'sessions' })"
+                >
+                  我的会话
+                </button>
+              </div>
               <button
                 v-if="user.role === 'ADMIN'"
                 class="secondary-button"
@@ -345,6 +449,14 @@ watch(
           </div>
         </section>
       </div>
+
+      <WorkspaceRequestModal
+        v-if="requestEnvironment"
+        :api="api"
+        :environment="requestEnvironment"
+        @acquired="handleAcquired"
+        @close="requestEnvironment = null"
+      />
 
       <div v-if="formOpen" class="modal-backdrop" role="presentation">
         <section
