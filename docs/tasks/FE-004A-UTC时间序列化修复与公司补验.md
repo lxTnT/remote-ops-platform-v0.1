@@ -2,13 +2,13 @@
 
 ## 状态
 
-`READY_FOR_IMPLEMENTATION / COMPANY_PENDING`
+`LOCAL_DONE / COMPANY_PENDING`
 
 FE-004 r1 已在公司 Ubuntu 完成部署门禁和正式 Vue 前端到 RDP 的核心链路验证，但公司回传同时确认 API 时间缺少 UTC 时区标识，且 rollback/redeploy 和部分浏览器验收项没有证据。r1 仅保留为核心链路通过证据，不作为 FE-004 最终关闭版本。
 
 ## 目标
 
-统一 API 时间字段为带时区的 UTC RFC3339 表达，使浏览器按用户本地时区正确显示；补齐 FE-002、P2-004、FE-003 和 FE-004 原任务书尚缺的公司现场证据，并以新的冻结提交生成唯一 `FE-004-remote-ops-v0.4.0-r2.zip`。
+统一 API 时间字段为带时区的 UTC RFC3339 表达，使浏览器按用户本地时区正确显示；本机实现、测试和双轴审查已完成。仍需补齐 FE-002、P2-004、FE-003 和 FE-004 原任务书尚缺的公司现场证据，并以新的冻结提交生成唯一 `FE-004-remote-ops-v0.4.0-r2.zip`。
 
 ## 范围
 

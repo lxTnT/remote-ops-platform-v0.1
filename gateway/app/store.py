@@ -418,9 +418,7 @@ class MemoryStore:
             self.events[event.event_key] = event
             return event
 
-    def enqueue_extension_event(
-        self, event: OutboxEvent, *, ticket_digest: str
-    ) -> OutboxEvent:
+    def enqueue_extension_event(self, event: OutboxEvent, *, ticket_digest: str) -> OutboxEvent:
         """Atomically validate the extension ticket and persist its event.
 
         The same lock covers ticket/launch revocation, cross-lease tunnel

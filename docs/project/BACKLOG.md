@@ -83,8 +83,8 @@ Phase 0已按D-024退出：
 | P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | COMPANY_FOLLOW_UP | r1 部署和核心链路通过；时间展示、完整管理页/权限/强制释放/EXPLAIN 证据待 FE-004A 补齐 |
 | FE-003 | P1 | 管理员本地用户管理页面 | Phase 2前端任务 | COMPANY_FOLLOW_UP | r1 已部署正式前端，但公司报告未逐项覆盖用户管理验收；转 FE-004A 补验 |
 | FE-004 | P0 | 正式前端部署与公司联调 | 前端交付/公司执行任务 | CORE_FLOW_PASS / FOLLOW_UP_REQUIRED | r1 的部署门禁、同源路由和 Vue→RDP 核心链路通过；时间显示缺陷、完整浏览器矩阵及 rollback/redeploy 未关闭，不接受报告中的无条件 FINAL PASS |
-| FE-004A | P0 | UTC时间序列化修复与公司补验 | 前后端/交付/公司执行任务 | READY_FOR_IMPLEMENTATION / COMPANY_PENDING | 修复 API UTC RFC3339 和前端本地时区展示；补齐 FE-002/P2-004/FE-003/FE-004 现场门禁，冻结后只生成唯一 `v0.4.0-r2` 包 |
-| FE-004B | P0 | r1公司补测缺陷与UX闭环 | 前后端/前端体验/公司执行任务 | READY_FOR_IMPLEMENTATION / COMPANY_PENDING | 修复 DEF-1～DEF-4，落实 UX-1～UX-10；与FE-004A合并后只生成唯一 r2，覆盖 force-release/RDP断开、Feishu区域显示、管理员体验和退出登录 |
+| FE-004A | P0 | UTC时间序列化修复与公司补验 | 前后端/交付/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | 本机 UTC RFC3339、前端本地时区展示、测试和双轴审查完成；待最终 r2 包及公司现场浏览器/回滚补验 |
+| FE-004B | P0 | r1公司补测缺陷与UX闭环 | 前后端/前端体验/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | DEF-1～DEF-4、UX-1～UX-10及Gateway→Guacamole释放闭环本机完成并审查通过；待最终 r2 包公司补验 |
 
 ## 待用户提供
 

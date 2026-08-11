@@ -566,9 +566,7 @@ class SqlAlchemyStore:
 
     def find_event(self, event_key: str) -> OutboxEvent | None:
         with self.sessions() as session:
-            row = session.scalar(
-                select(EventRow).where(EventRow.event_key == event_key)
-            )
+            row = session.scalar(select(EventRow).where(EventRow.event_key == event_key))
             return self._event(row) if row is not None else None
 
     @staticmethod
@@ -706,9 +704,7 @@ class SqlAlchemyStore:
                 return self._event(row)
             return item
 
-    def enqueue_extension_event(
-        self, item: OutboxEvent, *, ticket_digest: str
-    ) -> OutboxEvent:
+    def enqueue_extension_event(self, item: OutboxEvent, *, ticket_digest: str) -> OutboxEvent:
         """Atomically validate an extension ticket and append its event.
 
         Ticket and launch rows are locked in the same InnoDB transaction as
@@ -719,14 +715,13 @@ class SqlAlchemyStore:
         """
 
         with self.sessions() as session:
-            lock_name = "remote-ops-gateway:" + hashlib.sha256(
-                item.guacamole_session_id.encode("utf-8")
-            ).hexdigest()[:32]
+            lock_name = (
+                "remote-ops-gateway:"
+                + hashlib.sha256(item.guacamole_session_id.encode("utf-8")).hexdigest()[:32]
+            )
             mysql_lock = session.get_bind().dialect.name == "mysql"
             acquired = (
-                session.scalar(
-                    text("SELECT GET_LOCK(:lock_name, 10)"), {"lock_name": lock_name}
-                )
+                session.scalar(text("SELECT GET_LOCK(:lock_name, 10)"), {"lock_name": lock_name})
                 if mysql_lock
                 else 1
             )
@@ -747,8 +742,7 @@ class SqlAlchemyStore:
                     ticket is None
                     or launch is None
                     or ticket.launch_reference != item.launch_reference
-                    or ticket.state
-                    not in {TicketState.CONSUMED.value, TicketState.REVOKED.value}
+                    or ticket.state not in {TicketState.CONSUMED.value, TicketState.REVOKED.value}
                     or launch.lease_id != item.lease_id
                 ):
                     raise GatewayError(
@@ -767,9 +761,7 @@ class SqlAlchemyStore:
                         "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
                     )
                 row = session.scalar(
-                    select(EventRow)
-                    .where(EventRow.event_key == item.event_key)
-                    .with_for_update()
+                    select(EventRow).where(EventRow.event_key == item.event_key).with_for_update()
                 )
                 if row is not None:
                     if row.body_sha256 != item.body_sha256:
@@ -778,9 +770,7 @@ class SqlAlchemyStore:
                         row.lease_owner = None
                         row.lease_expires_at = None
                         session.commit()
-                        raise GatewayError(
-                            "EVENT_PAYLOAD_CONFLICT", "Event payload conflicts", 409
-                        )
+                        raise GatewayError("EVENT_PAYLOAD_CONFLICT", "Event payload conflicts", 409)
                     return self._event(row)
                 if (
                     ticket.state == TicketState.REVOKED.value

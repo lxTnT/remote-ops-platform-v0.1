@@ -65,6 +65,7 @@
 | D-057 | ACCEPTED（本机实现；公司待验收） | FE-004正式前端采用专用不可变镜像和同源入口 | 前端使用`remote-ops/frontend:<冻结标签>`专用`linux/amd64`镜像，仅加入`frontend-ingress`，主机端口仅回环发布；Nginx同源代理`/`、`/api/`、`/v1/browser/`、`/guacamole/`，不得静默改为宿主静态文件。FE-004构建需个人电脑本地`npm ci/build`及官方`nginx:1.27-alpine`基础镜像，Ubuntu只离线加载和运行；旧P2-003六镜像包保留兼容路径，FE-004八镜像路径必须显式包含Frontend。唯一ZIP和公司现场浏览器闭环仍待完成。 |
 | D-058 | ACCEPTED（项目经理验收校准） | FE-004 r1 记为核心链路通过，不作为阶段无条件 FINAL PASS | 公司证据证明部署、同源路由和正式 Vue→API→Gateway→Guacamole→RDP 核心链路通过；但 API 时间缺少 UTC 标识违反 FE-002/P2-004 合同，且 rollback/redeploy 和部分浏览器验收无证据。新增 FE-004A 修复与补验，冻结后只生成唯一 `v0.4.0-r2` 包；r1 保留为核心链路证据。 |
 | D-059 | ACCEPTED（项目经理范围冻结） | FE-004B纳入r1补测缺陷和全部UX建议 | DEF-1～DEF-4与UX-1～UX-10纳入FE-004A/B同一修复范围；用户不采用硬删除，保留停用以维护审计和外键历史；force-release必须同时证明租约终态和RDP不可操作。所有代码/测试/台账冻结后只生成唯一r2。 |
+| D-060 | ACCEPTED（本机实现；公司待验收） | FE-004B采用Gateway session-status与Guacamole受控断开完成释放闭环 | 普通/强制释放在外部会话可能存在时均保持`RELEASING`；Gateway仅向生产扩展提供固定`ACTIVE/REVOKED/EXPIRED`状态；扩展收到撤销/过期后关闭tunnel，API只在撤销和disconnect双事实成立时终态释放。查询失败不得假报成功；详见ADR-0048。唯一r2生成前保持公司现场待验收。 |
 
 ## 待决策事项
 
