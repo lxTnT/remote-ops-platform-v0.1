@@ -85,7 +85,7 @@ export async function enterWorkspace(
   operationKey: string,
 ): Promise<Window | null> {
   rememberActiveLease(lease.id)
-  if (lease.status === 'DISCONNECTED' || lease.status === 'IN_USE') {
+  if (lease.status === 'IN_USE') {
     await api.reconnectBrowserSession(operationKey)
     clearEnterOperationKey(lease.id)
   } else {

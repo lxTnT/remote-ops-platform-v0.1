@@ -51,12 +51,19 @@ describe('workspaceErrorMessage', () => {
     clearEnterOperationKey('lease-redacted')
   })
 
-  it('clears the in-memory operation key after a successful reconnect', async () => {
+  it('clears the in-memory operation key after a successful disconnected relaunch', async () => {
     const leaseId = 'lease-success-redacted'
     clearEnterOperationKey(leaseId)
     const operationKey = getOrCreateEnterOperationKey(leaseId)
     const api = {
-      reconnectBrowserSession: async () => undefined,
+      launchLease: async () => ({
+        lease_id: leaseId,
+        workspace_instance_id: 'workspace-redacted',
+        launch_reference: 'opaque-launch-redacted',
+        status: 'PENDING',
+        expires_at: '2026-08-11T05:00:00Z',
+      }),
+      redeemBrowserLaunch: async () => undefined,
       openBrowserHandoff: () => undefined,
     } as unknown as PlatformApi
     const lease = {

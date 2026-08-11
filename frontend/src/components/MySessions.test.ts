@@ -72,8 +72,14 @@ function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
     releaseLease: vi
       .fn()
       .mockResolvedValue({ ...activeLease, status: 'RELEASED' }),
-    launchLease: vi.fn(),
-    redeemBrowserLaunch: vi.fn(),
+    launchLease: vi.fn().mockResolvedValue({
+      lease_id: activeLease.id,
+      workspace_instance_id: activeLease.workspace_instance_id,
+      launch_reference: 'opaque-launch-redacted',
+      status: 'PENDING',
+      expires_at: '2026-08-11T05:00:00Z',
+    }),
+    redeemBrowserLaunch: vi.fn().mockResolvedValue(undefined),
     reconnectBrowserSession: vi.fn().mockResolvedValue(undefined),
     openBrowserHandoff: vi.fn(),
     ...overrides,
@@ -134,9 +140,10 @@ describe('MySessions', () => {
     await wrapper.get('button.primary-button').trigger('click')
     await flushPromises()
 
-    expect(api.reconnectBrowserSession).toHaveBeenCalledOnce()
+    expect(api.reconnectBrowserSession).not.toHaveBeenCalled()
     expect(api.openBrowserHandoff).toHaveBeenCalledOnce()
-    expect(api.launchLease).not.toHaveBeenCalled()
+    expect(api.launchLease).toHaveBeenCalledOnce()
+    expect(api.redeemBrowserLaunch).toHaveBeenCalledOnce()
     expect(wrapper.text()).toContain('返回工作空间')
     const back = wrapper
       .findAll('button')
@@ -281,11 +288,20 @@ describe('MySessions', () => {
   })
 
   it('reuses the reconnect attempt id when a failed connection is retried', async () => {
+    const inUseLease = { ...activeLease, status: 'IN_USE' as const }
     const reconnectBrowserSession = vi
       .fn()
       .mockRejectedValueOnce(new Error('transient network detail'))
       .mockResolvedValueOnce(undefined)
-    const api = apiWith({ reconnectBrowserSession })
+    const api = apiWith({
+      listMyLeases: vi.fn().mockResolvedValue({
+        items: [inUseLease],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      }),
+      reconnectBrowserSession,
+    })
     const wrapper = mount(MySessions, { props: { api, user: operator } })
     await flushPromises()
 
