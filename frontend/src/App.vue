@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing */
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import {
   isAuthenticationError,
@@ -124,6 +124,14 @@ function routeLabel(): string {
   return '医院目录'
 }
 
+watch(
+  () => route.value.name,
+  () => {
+    document.title = `${routeLabel()} · 医院远程运维`
+  },
+  { immediate: true },
+)
+
 onMounted(loadSession)
 setSessionExpiredHandler(handleSessionExpired)
 onBeforeUnmount(() => setSessionExpiredHandler(null))
@@ -149,6 +157,7 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
       >
         <button
           :class="['nav-link', { active: route.name === 'directory' }]"
+          :aria-current="route.name === 'directory' ? 'page' : undefined"
           type="button"
           @click="navigate({ name: 'directory' })"
         >
@@ -156,6 +165,7 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
         </button>
         <button
           :class="['nav-link', { active: route.name === 'sessions' }]"
+          :aria-current="route.name === 'sessions' ? 'page' : undefined"
           type="button"
           @click="navigate({ name: 'sessions' })"
         >
@@ -164,6 +174,7 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
         <button
           v-if="user.role === 'ADMIN'"
           :class="['nav-link', { active: route.name === 'sync' }]"
+          :aria-current="route.name === 'sync' ? 'page' : undefined"
           type="button"
           @click="navigate({ name: 'sync' })"
         >
@@ -172,6 +183,7 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
         <button
           v-if="user.role === 'ADMIN'"
           :class="['nav-link', { active: route.name === 'admin-users' }]"
+          :aria-current="route.name === 'admin-users' ? 'page' : undefined"
           type="button"
           @click="navigate({ name: 'admin-users' })"
         >
@@ -180,6 +192,7 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
         <button
           v-if="user.role === 'ADMIN'"
           :class="['nav-link', { active: route.name === 'admin-dashboard' }]"
+          :aria-current="route.name === 'admin-dashboard' ? 'page' : undefined"
           type="button"
           @click="navigate({ name: 'admin-dashboard' })"
         >
@@ -188,6 +201,7 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
         <button
           v-if="user.role === 'ADMIN'"
           :class="['nav-link', { active: route.name === 'admin-audit' }]"
+          :aria-current="route.name === 'admin-audit' ? 'page' : undefined"
           type="button"
           @click="navigate({ name: 'admin-audit' })"
         >

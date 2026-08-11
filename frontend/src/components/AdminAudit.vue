@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing, vue/multiline-html-element-content-newline */
-import { ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 
 import { safeErrorMessage } from '@/api/platform'
 import type { AdminAuditLog, AdminPlatformApi } from '@/api/admin'
@@ -26,6 +26,8 @@ const objectId = ref('')
 const occurredFrom = ref('')
 const occurredTo = ref('')
 const users = ref<LocalUser[]>([])
+const filterError = ref('')
+const refreshing = ref(false)
 const actionOptions = [
   'LEASE_ACQUIRED',
   'LEASE_RELEASED',
@@ -40,12 +42,53 @@ function formatDate(value: string): string {
   return formatApiDateTime(value)
 }
 
+function readUrlState(): void {
+  if (typeof window === 'undefined') return
+  const params = new URLSearchParams(window.location.search)
+  action.value = params.get('action') ?? ''
+  result.value = params.get('result') ?? ''
+  objectType.value = params.get('object_type') ?? ''
+  actorUserId.value = params.get('actor_user_id') ?? ''
+  objectId.value = params.get('object_id') ?? ''
+  occurredFrom.value = params.get('occurred_from') ?? ''
+  occurredTo.value = params.get('occurred_to') ?? ''
+  const parsedOffset = Number.parseInt(params.get('offset') ?? '0', 10)
+  offset.value =
+    Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0
+}
+
+function writeUrlState(nextOffset: number): void {
+  if (typeof window === 'undefined') return
+  const params = new URLSearchParams()
+  const values: Record<string, string> = {
+    action: action.value.trim(),
+    result: result.value,
+    object_type: objectType.value.trim(),
+    actor_user_id: actorUserId.value,
+    object_id: objectId.value.trim(),
+    occurred_from: occurredFrom.value,
+    occurred_to: occurredTo.value,
+  }
+  Object.entries(values).forEach(([key, value]) => {
+    if (value) params.set(key, value)
+  })
+  if (nextOffset > 0) params.set('offset', String(nextOffset))
+  const search = params.toString()
+  window.history.pushState(
+    {},
+    '',
+    `${window.location.pathname}${search ? `?${search}` : ''}`,
+  )
+}
+
 async function load(requestedOffset = offset.value) {
   if (props.user.role !== 'ADMIN') {
     state.value = 'forbidden'
     return
   }
-  state.value = 'loading'
+  const hasVisibleLogs = logs.value.length > 0
+  if (!hasVisibleLogs) state.value = 'loading'
+  else refreshing.value = true
   errorMessage.value = ''
   try {
     const [page, userItems] = await Promise.all([
@@ -64,7 +107,9 @@ async function load(requestedOffset = offset.value) {
         offset: requestedOffset,
         limit: pageSize,
       }),
-      props.api.listLocalUsers(),
+      users.value.length
+        ? Promise.resolve(users.value)
+        : props.api.listLocalUsers(),
     ])
     offset.value = page.offset
     total.value = page.total
@@ -72,22 +117,64 @@ async function load(requestedOffset = offset.value) {
     users.value = userItems
     state.value = 'ready'
   } catch (error) {
-    state.value = 'error'
-    errorMessage.value = safeErrorMessage(error, '审计查询失败')
+    const message = safeErrorMessage(error, '审计查询失败')
+    if (!hasVisibleLogs) {
+      state.value = 'error'
+      errorMessage.value = message
+    } else {
+      filterError.value = message
+    }
+  } finally {
+    refreshing.value = false
   }
 }
 
 function search() {
+  if (
+    occurredFrom.value &&
+    occurredTo.value &&
+    new Date(occurredTo.value).getTime() <
+      new Date(occurredFrom.value).getTime()
+  ) {
+    filterError.value = '结束时间不能早于开始时间。'
+    return
+  }
+  filterError.value = ''
+  writeUrlState(0)
   void load(0)
 }
 
 function changePage(delta: number) {
   const next = Math.max(0, offset.value + delta * pageSize)
   if (next >= total.value && total.value > 0) return
+  writeUrlState(next)
   void load(next)
 }
 
-void load(0)
+function clearFilters(): void {
+  action.value = ''
+  result.value = ''
+  objectType.value = ''
+  actorUserId.value = ''
+  objectId.value = ''
+  occurredFrom.value = ''
+  occurredTo.value = ''
+  filterError.value = ''
+  writeUrlState(0)
+  void load(0)
+}
+
+function handlePopState() {
+  readUrlState()
+  void load(offset.value)
+}
+
+onMounted(() => {
+  readUrlState()
+  void load(offset.value)
+  window.addEventListener('popstate', handlePopState)
+})
+onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
 </script>
 
 <template>
@@ -117,10 +204,18 @@ void load(0)
           仅展示操作者、动作、对象和结果；请求体、来源地址及敏感摘要不会返回。
         </p>
       </div>
-      <button class="secondary-button" type="button" @click="() => load()">
-        刷新
+      <button
+        class="secondary-button"
+        type="button"
+        :disabled="refreshing"
+        @click="() => load()"
+      >
+        {{ refreshing ? '刷新中…' : '刷新' }}
       </button>
     </div>
+    <p v-if="filterError" class="form-error" role="alert">
+      {{ filterError }}
+    </p>
     <form class="toolbar" @submit.prevent="search">
       <label
         >动作<input
@@ -167,6 +262,9 @@ void load(0)
       <label
         >结束时间<input v-model="occurredTo" type="datetime-local"
       /></label>
+      <button class="secondary-button" type="button" @click="clearFilters">
+        清空筛选
+      </button>
       <button class="primary-button" type="submit">查询</button>
     </form>
     <StatePanel

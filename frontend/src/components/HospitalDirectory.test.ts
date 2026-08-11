@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { ApiError, type PlatformApi } from '@/api/platform'
 
@@ -47,6 +47,9 @@ function hospitalPage(items: object[], total = items.length) {
 }
 
 describe('HospitalDirectory', () => {
+  afterEach(() => {
+    window.history.replaceState({}, '', '/')
+  })
   it('renders only the server-provided operator results and paginates', async () => {
     const listHospitals = vi.fn().mockResolvedValue(
       hospitalPage([

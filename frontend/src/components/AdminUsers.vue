@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing, vue/multiline-html-element-content-newline */
-import { onBeforeUnmount, reactive, ref } from 'vue'
+import { nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 
 import {
   ApiError,
@@ -34,6 +34,12 @@ const dialogMode = ref<DialogMode>(null)
 const selectedUser = ref<LocalUser | null>(null)
 const submitting = ref(false)
 const dialogError = ref('')
+const dialog = ref<HTMLElement | null>(null)
+const confirmationDialog = ref<HTMLElement | null>(null)
+let returnFocus: HTMLElement | null = null
+let confirmationReturnFocus: HTMLElement | null = null
+const confirmationMessage = ref('')
+const confirmationAction = ref<(() => Promise<void>) | null>(null)
 
 const createForm = reactive<{
   username: string
@@ -104,14 +110,83 @@ function clearDialog(): void {
   editForm.role = 'OPERATOR'
   editForm.status = 'ACTIVE'
   clearSecrets()
+  const target = returnFocus
+  returnFocus = null
+  if (target) void nextTick(() => target.focus())
+}
+
+function requestConfirmation(
+  message: string,
+  action: () => Promise<void>,
+): void {
+  confirmationReturnFocus = document.activeElement as HTMLElement | null
+  confirmationMessage.value = message
+  confirmationAction.value = action
+}
+
+function cancelConfirmation(): void {
+  if (submitting.value) return
+  confirmationMessage.value = ''
+  confirmationAction.value = null
+  const target = confirmationReturnFocus
+  confirmationReturnFocus = null
+  void nextTick(() => target?.focus())
+}
+
+function trapTab(event: KeyboardEvent, target: HTMLElement | null): void {
+  if (event.key !== 'Tab' || !target) return
+  const controls = Array.from(
+    target.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled])',
+    ),
+  )
+  if (!controls.length) return
+  const first = controls[0]
+  const last = controls[controls.length - 1]
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault()
+    last.focus()
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault()
+    first.focus()
+  }
+}
+
+function handleDialogKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    closeDialog()
+    return
+  }
+  trapTab(event, dialog.value)
+}
+
+function handleConfirmationKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    cancelConfirmation()
+    return
+  }
+  trapTab(event, confirmationDialog.value)
+}
+
+async function confirmRequested(): Promise<void> {
+  const action = confirmationAction.value
+  if (!action) return
+  confirmationMessage.value = ''
+  confirmationAction.value = null
+  confirmationReturnFocus = null
+  await action()
 }
 
 function openCreate(): void {
+  returnFocus = document.activeElement as HTMLElement | null
   clearDialog()
   dialogMode.value = 'create'
 }
 
 function openEdit(user: LocalUser): void {
+  returnFocus = document.activeElement as HTMLElement | null
   clearDialog()
   selectedUser.value = user
   editForm.name = user.name
@@ -121,13 +196,10 @@ function openEdit(user: LocalUser): void {
 }
 
 function openReset(user: LocalUser): void {
+  returnFocus = document.activeElement as HTMLElement | null
   clearDialog()
   selectedUser.value = user
   dialogMode.value = 'reset'
-}
-
-function confirmAction(message: string): boolean {
-  return window.confirm(message)
 }
 
 function validatePassword(password: string): string {
@@ -209,7 +281,7 @@ async function createUser(): Promise<void> {
   }
 }
 
-async function updateUser(): Promise<void> {
+async function updateUser(skipConfirmation = false): Promise<void> {
   const target = selectedUser.value
   if (!target) return
   const name = editForm.name.trim()
@@ -220,10 +292,10 @@ async function updateUser(): Promise<void> {
   const sensitiveChange =
     (target.status !== 'DISABLED' && editForm.status === 'DISABLED') ||
     (target.role === 'ADMIN' && editForm.role === 'OPERATOR')
-  if (
-    sensitiveChange &&
-    !confirmAction('停用或降级可能立即影响账号权限，确认继续吗？')
-  ) {
+  if (sensitiveChange && !skipConfirmation) {
+    requestConfirmation('停用或降级可能立即影响账号权限，确认继续吗？', () =>
+      updateUser(true),
+    )
     return
   }
   submitting.value = true
@@ -243,7 +315,7 @@ async function updateUser(): Promise<void> {
   }
 }
 
-async function resetUserPassword(): Promise<void> {
+async function resetUserPassword(skipConfirmation = false): Promise<void> {
   const target = selectedUser.value
   if (!target) return
   const passwordError = validatePassword(resetForm.password)
@@ -252,11 +324,11 @@ async function resetUserPassword(): Promise<void> {
     clearSecrets()
     return
   }
-  if (
-    !confirmAction(
+  if (!skipConfirmation) {
+    requestConfirmation(
       `确认重置“${target.username}”的密码吗？旧会话会失效，用户下次登录必须修改密码。`,
+      () => resetUserPassword(true),
     )
-  ) {
     return
   }
   submitting.value = true
@@ -272,11 +344,19 @@ async function resetUserPassword(): Promise<void> {
   }
 }
 
-async function unlockUser(user: LocalUser): Promise<void> {
+async function unlockUser(
+  user: LocalUser,
+  skipConfirmation = false,
+): Promise<void> {
   // The action is not rendered for a user that is not currently locked. Keep
   // this guard as a second line of defence for stale DOM/event references.
   if (!isLocked(user)) return
-  if (!confirmAction(`确认解锁“${user.username}”吗？`)) return
+  if (!skipConfirmation) {
+    requestConfirmation(`确认解锁“${user.username}”吗？`, () =>
+      unlockUser(user, true),
+    )
+    return
+  }
   noticeMessage.value = ''
   try {
     await props.api.unlockLocalUser(user.id)
@@ -290,7 +370,29 @@ function closeDialog(): void {
   clearDialog()
 }
 
-onBeforeUnmount(clearDialog)
+onBeforeUnmount(() => {
+  returnFocus = null
+  confirmationReturnFocus = null
+  clearDialog()
+  cancelConfirmation()
+})
+
+watch(dialogMode, (open) => {
+  if (open) {
+    void nextTick(() =>
+      dialog.value
+        ?.querySelector<HTMLElement>('input, select, textarea, button')
+        ?.focus(),
+    )
+  }
+})
+watch(confirmationAction, (open) => {
+  if (open) {
+    void nextTick(() =>
+      confirmationDialog.value?.querySelector('button')?.focus(),
+    )
+  }
+})
 void load()
 </script>
 
@@ -416,10 +518,12 @@ void load()
 
     <div v-if="dialogMode" class="modal-backdrop" role="presentation">
       <section
+        ref="dialog"
         class="modal-card"
         role="dialog"
         aria-modal="true"
         aria-labelledby="user-dialog-title"
+        @keydown="handleDialogKeydown"
       >
         <div class="panel-heading">
           <div>
@@ -505,7 +609,7 @@ void load()
         <form
           v-else-if="dialogMode === 'edit'"
           class="environment-form"
-          @submit.prevent="updateUser"
+          @submit.prevent="() => updateUser()"
         >
           <label class="full-width"
             >用户名<input :value="selectedUser?.username" readonly
@@ -548,7 +652,7 @@ void load()
         <form
           v-else
           class="environment-form"
-          @submit.prevent="resetUserPassword"
+          @submit.prevent="() => resetUserPassword()"
         >
           <label class="full-width"
             >账号<input :value="selectedUser?.username" readonly
@@ -579,6 +683,37 @@ void load()
             </button>
           </div>
         </form>
+      </section>
+    </div>
+    <div v-if="confirmationAction" class="modal-backdrop" role="presentation">
+      <section
+        ref="confirmationDialog"
+        class="modal-card confirmation-dialog"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="user-confirm-title"
+        @keydown="handleConfirmationKeydown"
+      >
+        <h2 id="user-confirm-title">请确认操作</h2>
+        <p class="muted">{{ confirmationMessage }}</p>
+        <div class="form-actions">
+          <button
+            class="secondary-button"
+            type="button"
+            :disabled="submitting"
+            @click="cancelConfirmation"
+          >
+            取消
+          </button>
+          <button
+            class="primary-button"
+            type="button"
+            :disabled="submitting"
+            @click="confirmRequested"
+          >
+            确认
+          </button>
+        </div>
       </section>
     </div>
   </section>

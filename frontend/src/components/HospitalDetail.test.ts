@@ -12,6 +12,37 @@ const admin = {
   status: 'ACTIVE' as const,
 }
 
+const operator = {
+  id: 'operator-redacted',
+  name: '脱敏运维',
+  role: 'OPERATOR' as const,
+  status: 'ACTIVE' as const,
+}
+
+const operatorHospital = {
+  id: 'hospital-redacted-operator',
+  external_hospital_id: 'external-redacted-operator',
+  feishu_record_id: null,
+  name: '脱敏医院-运维',
+  source_status: 'ACTIVE',
+  enabled: true,
+  remote_status: 'ENABLED' as const,
+  source_updated_at: null,
+  last_synced_at: null,
+  remote_environments: [
+    {
+      id: 'environment-redacted-operator',
+      name: '脱敏环境-测试',
+      environment_type: 'TEST' as const,
+      vpn_vendor: null,
+      vpn_auth_type: null,
+      workspace_policy: 'DEDICATED' as const,
+      status: 'ENABLED' as const,
+      instructions: null,
+    },
+  ],
+}
+
 function apiWith(detail: PlatformApi['getHospital']): PlatformApi {
   return {
     getCurrentUser: vi.fn(),
@@ -163,6 +194,11 @@ describe('HospitalDetail', () => {
       credential_configured: false,
     })
     const api = apiWith(getHospital)
+    api.listWorkspaceInstances = vi
+      .fn()
+      .mockResolvedValue([
+        { id: 'workspace-redacted-operator', status: 'AVAILABLE' },
+      ])
     api.updateRemoteEnvironment = updateRemoteEnvironment
     const wrapper = mount(HospitalDetail, {
       props: {
@@ -182,5 +218,118 @@ describe('HospitalDetail', () => {
     const [, payload] = updateRemoteEnvironment.mock.calls[0]
     expect(payload).not.toHaveProperty('hospital_id')
     expect(payload).toMatchObject({ name: '修改后的环境' })
+  })
+
+  it('unmounts the request modal in the parent and shows a handoff notice', async () => {
+    const getHospital = vi
+      .fn()
+      .mockResolvedValueOnce(operatorHospital)
+      .mockResolvedValueOnce(operatorHospital)
+    const api = apiWith(getHospital)
+    api.listWorkspaceInstances = vi
+      .fn()
+      .mockResolvedValue([
+        { id: 'workspace-redacted-operator', status: 'AVAILABLE' },
+      ])
+    api.acquireLease = vi.fn().mockResolvedValue({
+      id: 'lease-redacted-operator',
+      workspace_instance_id: 'workspace-redacted-operator',
+      remote_environment_id: 'environment-redacted-operator',
+      user_id: operator.id,
+      status: 'LEASED',
+      reason: '脱敏验证',
+      ticket_no: null,
+      started_at: '2026-08-11T01:00:00Z',
+      expected_end_at: '2026-08-11T05:00:00Z',
+      last_activity_at: null,
+      released_at: null,
+      release_reason: null,
+      version: 1,
+    })
+    api.launchLease = vi.fn().mockResolvedValue({
+      lease_id: 'lease-redacted-operator',
+      workspace_instance_id: 'workspace-redacted-operator',
+      launch_reference: 'opaque-launch-redacted',
+      status: 'CONNECTED',
+      expires_at: '2026-08-11T01:05:00Z',
+    })
+    api.redeemBrowserLaunch = vi.fn().mockResolvedValue(undefined)
+    api.openBrowserHandoff = vi.fn().mockReturnValue({ closed: false })
+
+    const wrapper = mount(HospitalDetail, {
+      props: { api, user: operator, id: operatorHospital.id },
+    })
+    await flushPromises()
+    await wrapper
+      .findAll('button.primary-button')
+      .find((button) => button.text() === '申请工作空间')!
+      .trigger('click')
+    await wrapper.get('textarea').setValue('脱敏验证')
+    await wrapper.get('.workspace-request-modal form').trigger('submit')
+    await flushPromises()
+
+    expect(api.openBrowserHandoff).toHaveBeenCalledOnce()
+    expect(wrapper.find('.workspace-request-modal').exists()).toBe(false)
+    expect(wrapper.find('[role="status"]').text()).toContain(
+      '工作空间已在新标签页打开',
+    )
+  })
+
+  it('keeps the acquired lease and retries connection without acquiring again', async () => {
+    const getHospital = vi.fn().mockResolvedValue(operatorHospital)
+    const api = apiWith(getHospital)
+    api.listWorkspaceInstances = vi
+      .fn()
+      .mockResolvedValue([
+        { id: 'workspace-redacted-operator', status: 'AVAILABLE' },
+      ])
+    api.acquireLease = vi.fn().mockResolvedValue({
+      id: 'lease-redacted-operator',
+      workspace_instance_id: 'workspace-redacted-operator',
+      remote_environment_id: 'environment-redacted-operator',
+      user_id: operator.id,
+      status: 'LEASED',
+      reason: '脱敏验证',
+      ticket_no: null,
+      started_at: '2026-08-11T01:00:00Z',
+      expected_end_at: '2026-08-11T05:00:00Z',
+      last_activity_at: null,
+      released_at: null,
+      release_reason: null,
+      version: 1,
+    })
+    api.launchLease = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('transient handoff'))
+      .mockResolvedValueOnce({
+        lease_id: 'lease-redacted-operator',
+        workspace_instance_id: 'workspace-redacted-operator',
+        launch_reference: 'opaque-launch-redacted',
+        status: 'CONNECTED',
+        expires_at: '2026-08-11T01:05:00Z',
+      })
+    api.redeemBrowserLaunch = vi.fn().mockResolvedValue(undefined)
+    api.openBrowserHandoff = vi.fn().mockReturnValue({ closed: false })
+
+    const wrapper = mount(HospitalDetail, {
+      props: { api, user: operator, id: operatorHospital.id },
+    })
+    await flushPromises()
+    await wrapper
+      .findAll('button.primary-button')
+      .find((button) => button.text() === '申请工作空间')!
+      .trigger('click')
+    await wrapper.get('textarea').setValue('脱敏验证')
+    await wrapper.get('.workspace-request-modal form').trigger('submit')
+    await flushPromises()
+
+    expect(api.acquireLease).toHaveBeenCalledOnce()
+    expect(wrapper.text()).toContain('租约已保留')
+    await wrapper.get('.workspace-request-modal form').trigger('submit')
+    await flushPromises()
+
+    expect(api.acquireLease).toHaveBeenCalledOnce()
+    expect(api.launchLease).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('.workspace-request-modal').exists()).toBe(false)
   })
 })

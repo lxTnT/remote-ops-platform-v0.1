@@ -140,7 +140,6 @@ describe('MySessions', () => {
 
   it('disconnects from the retained workspace page through the lease release flow', async () => {
     const handoff = { closed: false } as unknown as Window
-    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
     const api = apiWith({
       openBrowserHandoff: vi.fn().mockReturnValue(handoff),
     })
@@ -154,7 +153,7 @@ describe('MySessions', () => {
       .find((button) => button.text() === '断开连接')
     expect(disconnect).toBeDefined()
     await disconnect!.trigger('click')
-    expect(confirm).toHaveBeenCalledOnce()
+    await wrapper.get('[role="alertdialog"] .primary-button').trigger('click')
     expect(api.releaseLease).toHaveBeenCalledWith(activeLease.id)
   })
 
@@ -218,7 +217,6 @@ describe('MySessions', () => {
   })
 
   it('requires a second confirmation before releasing a lease', async () => {
-    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
     const api = apiWith()
     const wrapper = mount(MySessions, { props: { api, user: operator } })
     await flushPromises()
@@ -229,8 +227,10 @@ describe('MySessions', () => {
     expect(releaseButton).toBeDefined()
     await releaseButton!.trigger('click')
 
-    expect(confirm).toHaveBeenCalledOnce()
+    expect(wrapper.find('[role="alertdialog"]').exists()).toBe(true)
     expect(api.releaseLease).not.toHaveBeenCalled()
+    await wrapper.get('[role="alertdialog"] .secondary-button').trigger('click')
+    expect(wrapper.find('[role="alertdialog"]').exists()).toBe(false)
   })
 
   it('loads the next page using the server page metadata', async () => {

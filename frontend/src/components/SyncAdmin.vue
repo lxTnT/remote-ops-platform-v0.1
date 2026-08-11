@@ -37,6 +37,7 @@ const state = ref<'loading' | 'ready' | 'error' | 'forbidden'>('loading')
 const errorMessage = ref('')
 const triggering = ref(false)
 const triggerMessage = ref('')
+const refreshing = ref(false)
 
 function withoutLegacyRegionErrors(items: SyncError[]): SyncError[] {
   return items.filter((item) => {
@@ -62,7 +63,9 @@ async function load() {
     state.value = 'forbidden'
     return
   }
-  state.value = 'loading'
+  const hasVisibleData = runs.value.length > 0 || errors.value.length > 0
+  if (!hasVisibleData) state.value = 'loading'
+  else refreshing.value = true
   errorMessage.value = ''
   try {
     runOffset.value = 0
@@ -79,9 +82,27 @@ async function load() {
     hasNextErrors.value = errorResult.length === errorPageSize
     state.value = 'ready'
   } catch (error) {
-    state.value = isPermissionError(error) ? 'forbidden' : 'error'
-    errorMessage.value = safeErrorMessage(error, '同步状态加载失败')
+    const message = safeErrorMessage(error, '同步状态加载失败')
+    if (!hasVisibleData) {
+      state.value = isPermissionError(error) ? 'forbidden' : 'error'
+      errorMessage.value = message
+    } else {
+      triggerMessage.value = message
+    }
+  } finally {
+    refreshing.value = false
   }
+}
+
+async function pollRun(runId: string): Promise<void> {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const result = await props.api.listSyncRuns(0, runPageSize)
+    runs.value = result
+    const current = result.find((item) => item.id === runId)
+    if (!current || current.status !== 'RUNNING') return
+    await new Promise((resolve) => window.setTimeout(resolve, 200))
+  }
+  triggerMessage.value = '同步仍在运行，请稍后点击“刷新状态”查看最终结果。'
 }
 
 async function changeRunPage(delta: number) {
@@ -151,6 +172,9 @@ async function triggerSync() {
     const result = await props.api.triggerSync()
     triggerMessage.value = `同步任务已创建：${statusLabels[result.run.status]}`
     await load()
+    if (result.run.status === 'RUNNING' && result.run.id) {
+      await pollRun(result.run.id)
+    }
   } catch (error) {
     triggerMessage.value = safeErrorMessage(error, '同步触发失败，请稍后重试。')
   } finally {
@@ -178,12 +202,21 @@ void load()
         <button
           class="primary-button"
           type="button"
-          :disabled="triggering"
+          :disabled="triggering || refreshing"
           @click="triggerSync"
         >
           {{ triggering ? '同步中…' : '手动触发同步' }}
         </button>
       </div>
+
+      <button
+        class="secondary-button"
+        type="button"
+        :disabled="refreshing || triggering"
+        @click="load"
+      >
+        {{ refreshing ? '刷新中…' : '刷新状态' }}
+      </button>
 
       <p v-if="triggerMessage" class="notice" role="status">
         {{ triggerMessage }}

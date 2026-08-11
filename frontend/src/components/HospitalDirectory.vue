@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-self-closing */
-import { ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 
 import {
   type CurrentUser,
@@ -38,6 +38,33 @@ const statusLabels: Record<DirectoryRemoteStatus, string> = {
   CONFIGURING: '配置中',
   ENABLED: '已接入',
   PAUSED: '已暂停',
+}
+
+function readUrlState(): void {
+  if (typeof window === 'undefined') return
+  const params = new URLSearchParams(window.location.search)
+  query.value = params.get('q') ?? ''
+  const status = params.get('remote_status') as DirectoryRemoteStatus | null
+  selectedStatus.value = status && status in statusLabels ? status : ''
+  const parsedOffset = Number.parseInt(params.get('offset') ?? '0', 10)
+  offset.value =
+    Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0
+}
+
+function writeUrlState(nextOffset: number): void {
+  if (typeof window === 'undefined') return
+  const params = new URLSearchParams()
+  if (query.value.trim()) params.set('q', query.value.trim())
+  if (props.user.role === 'ADMIN' && selectedStatus.value) {
+    params.set('remote_status', selectedStatus.value)
+  }
+  if (nextOffset > 0) params.set('offset', String(nextOffset))
+  const search = params.toString()
+  window.history.pushState(
+    {},
+    '',
+    `${window.location.pathname}${search ? `?${search}` : ''}`,
+  )
 }
 
 function formatDate(value: string | null): string {
@@ -90,16 +117,36 @@ async function load(requestedOffset = offset.value) {
 }
 
 function search() {
+  writeUrlState(0)
   void load(0)
 }
 
 function changePage(delta: number) {
-  void load(Math.max(0, offset.value + delta * pageSize))
+  const nextOffset = Math.max(0, offset.value + delta * pageSize)
+  writeUrlState(nextOffset)
+  void load(nextOffset)
+}
+
+function clearSearch(): void {
+  query.value = ''
+  selectedStatus.value = ''
+  writeUrlState(0)
+  void load(0)
 }
 
 const totalPages = () => Math.max(1, Math.ceil(total.value / pageSize))
 
-void load()
+function handlePopState() {
+  readUrlState()
+  void load(offset.value)
+}
+
+onMounted(() => {
+  readUrlState()
+  void load(offset.value)
+  window.addEventListener('popstate', handlePopState)
+})
+onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
 </script>
 
 <template>
@@ -140,7 +187,9 @@ void load()
           </option>
         </select>
       </label>
-      <button class="primary-button" type="submit">搜索</button>
+      <button class="primary-button" type="submit" :disabled="pageLoading">
+        {{ pageLoading ? '搜索中…' : '搜索' }}
+      </button>
     </form>
 
     <div v-if="pageError" class="notice error-notice" role="alert">
@@ -178,8 +227,8 @@ void load()
       v-else-if="hospitals.length === 0"
       title="没有匹配的医院"
       message="请调整搜索条件，或等待管理员完成远程环境配置。"
-      action-label="重新加载"
-      @retry="load"
+      :action-label="query || selectedStatus ? '清除条件' : '重新加载'"
+      @retry="query || selectedStatus ? clearSearch() : load()"
     />
 
     <div v-else class="hospital-grid">

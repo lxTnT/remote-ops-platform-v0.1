@@ -169,7 +169,6 @@ describe('AdminUsers', () => {
       ]),
       updateLocalUser,
     })
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
     const wrapper = mount(AdminUsers, { props: { api, user: admin } })
     await flushPromises()
 
@@ -177,6 +176,7 @@ describe('AdminUsers', () => {
     const role = wrapper.get('[role="dialog"] select')
     await role.setValue('OPERATOR')
     await wrapper.get('[role="dialog"] form').trigger('submit.prevent')
+    await wrapper.get('[role="alertdialog"] .primary-button').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('必须保留至少一个启用管理员')
   })
@@ -188,7 +188,6 @@ describe('AdminUsers', () => {
         new ApiError(422, 'PASSWORD_POLICY_VIOLATION', 'invalid'),
       )
     const api = baseApi({ resetLocalUserPassword })
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
     const wrapper = mount(AdminUsers, { props: { api, user: admin } })
     await flushPromises()
 
@@ -198,6 +197,7 @@ describe('AdminUsers', () => {
     const password = wrapper.get('[role="dialog"] input[type="password"]')
     await password.setValue('Strong-Password-123!')
     await wrapper.get('[role="dialog"] form').trigger('submit.prevent')
+    await wrapper.get('[role="alertdialog"] .primary-button').trigger('click')
     await flushPromises()
     expect(resetLocalUserPassword).toHaveBeenCalled()
     expect(wrapper.text()).toContain('密码不符合规则')
@@ -213,12 +213,12 @@ describe('AdminUsers', () => {
     const unlockLocalUser = vi.fn().mockResolvedValue(users[1])
     const listLocalUsers = vi.fn().mockResolvedValue(users)
     const api = baseApi({ unlockLocalUser, listLocalUsers })
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
     const wrapper = mount(AdminUsers, { props: { api, user: admin } })
     await flushPromises()
 
     const unlock = wrapper.findAll('tbody .table-actions button')[4]
     await unlock.trigger('click')
+    await wrapper.get('[role="alertdialog"] .primary-button').trigger('click')
     await flushPromises()
     expect(unlockLocalUser).toHaveBeenCalledWith('user-redacted-2')
     expect(listLocalUsers).toHaveBeenCalledTimes(2)

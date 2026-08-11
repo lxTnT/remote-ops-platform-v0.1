@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import type { CurrentUser, PlatformApi, WorkspaceLease } from '@/api/platform'
 import StatePanel from '@/components/StatePanel.vue'
@@ -26,10 +26,15 @@ const total = ref(0)
 const state = ref<'loading' | 'ready' | 'error'>('loading')
 const errorMessage = ref('')
 const actionError = ref('')
+const actionNotice = ref('')
+const refreshing = ref(false)
 const working = ref(new Set<string>())
 const rememberedLeaseId = ref<string | null>(getRememberedLeaseId())
 const handoffWindows = new Map<string, Window>()
 const handoffLeaseIds = ref(new Set<string>())
+const releasePending = ref<WorkspaceLease | null>(null)
+const releaseDialog = ref<HTMLElement | null>(null)
+let releaseReturnFocus: HTMLElement | null = null
 
 const hasActiveLeases = computed(() =>
   leases.value.some((lease) =>
@@ -81,7 +86,9 @@ const pageSummary = computed(
 )
 
 async function load(requestedOffset = offset.value) {
-  state.value = 'loading'
+  const hasVisibleLeases = leases.value.length > 0
+  if (!hasVisibleLeases) state.value = 'loading'
+  else refreshing.value = true
   errorMessage.value = ''
   try {
     const page = await props.api.listMyLeases(requestedOffset, pageSize)
@@ -90,8 +97,14 @@ async function load(requestedOffset = offset.value) {
     total.value = page.total
     state.value = 'ready'
   } catch (error) {
-    state.value = 'error'
-    errorMessage.value = workspaceErrorMessage(error)
+    const message = workspaceErrorMessage(error)
+    if (hasVisibleLeases) actionError.value = message
+    else {
+      state.value = 'error'
+      errorMessage.value = message
+    }
+  } finally {
+    refreshing.value = false
   }
 }
 
@@ -130,6 +143,7 @@ async function enter(lease: WorkspaceLease) {
   if (!canEnter(lease) || working.value.has(lease.id)) return
   setWorking(lease.id, true)
   actionError.value = ''
+  actionNotice.value = ''
   try {
     const handoff = await enterWorkspace(
       props.api,
@@ -156,6 +170,7 @@ async function renew(lease: WorkspaceLease) {
     leases.value = leases.value.map((item) =>
       item.id === updated.id ? { ...item, ...updated } : item,
     )
+    actionNotice.value = '工作空间租约已续用 4 小时。'
   } catch (error) {
     actionError.value = workspaceErrorMessage(error)
   } finally {
@@ -165,10 +180,49 @@ async function renew(lease: WorkspaceLease) {
 
 async function release(lease: WorkspaceLease) {
   if (working.value.has(lease.id)) return
-  if (!window.confirm('确认释放当前工作空间？正在进行的远程操作可能会中断。'))
+  releaseReturnFocus = document.activeElement as HTMLElement | null
+  releasePending.value = lease
+  await nextTick()
+  releaseDialog.value?.querySelector<HTMLElement>('button')?.focus()
+}
+
+function cancelRelease(): void {
+  releasePending.value = null
+  void nextTick(() => {
+    releaseReturnFocus?.focus()
+    releaseReturnFocus = null
+  })
+}
+
+function handleReleaseDialogKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    cancelRelease()
     return
+  }
+  if (event.key !== 'Tab' || !releaseDialog.value) return
+  const controls = Array.from(
+    releaseDialog.value.querySelectorAll<HTMLElement>('button:not([disabled])'),
+  )
+  if (!controls.length) return
+  const first = controls[0]
+  const last = controls[controls.length - 1]
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault()
+    last.focus()
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault()
+    first.focus()
+  }
+}
+
+async function confirmRelease(): Promise<void> {
+  const lease = releasePending.value
+  if (!lease || working.value.has(lease.id)) return
+  releasePending.value = null
   setWorking(lease.id, true)
   actionError.value = ''
+  actionNotice.value = ''
   try {
     const updated = await props.api.releaseLease(lease.id)
     leases.value = leases.value.map((item) =>
@@ -178,6 +232,7 @@ async function release(lease: WorkspaceLease) {
     clearEnterOperationKey(lease.id)
     returnToWorkspace(lease.id)
     rememberedLeaseId.value = getRememberedLeaseId()
+    actionNotice.value = '工作空间已进入释放流程。'
   } catch (error) {
     actionError.value = workspaceErrorMessage(error)
   } finally {
@@ -186,6 +241,10 @@ async function release(lease: WorkspaceLease) {
 }
 
 onMounted(load)
+onBeforeUnmount(() => {
+  releasePending.value = null
+  releaseReturnFocus = null
+})
 </script>
 
 <template>
@@ -200,8 +259,19 @@ onMounted(load)
         </p>
       </div>
       <span v-if="hasActiveLeases" class="status-pill">存在活动会话</span>
+      <button
+        class="secondary-button"
+        type="button"
+        :disabled="refreshing"
+        @click="load()"
+      >
+        {{ refreshing ? '刷新中…' : '刷新状态' }}
+      </button>
     </div>
 
+    <div v-if="actionNotice" class="notice" role="status">
+      {{ actionNotice }}
+    </div>
     <div v-if="actionError" class="notice error-notice" role="alert">
       <span>{{ actionError }}</span>
       <button class="secondary-button" type="button" @click="actionError = ''">
@@ -319,6 +389,33 @@ onMounted(load)
           </button>
         </div>
       </article>
+    </div>
+    <div v-if="releasePending" class="modal-backdrop" role="presentation">
+      <section
+        ref="releaseDialog"
+        class="modal-card confirmation-dialog"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="release-confirm-title"
+        @keydown="handleReleaseDialogKeydown"
+      >
+        <h2 id="release-confirm-title">确认释放工作空间？</h2>
+        <p class="muted">
+          正在进行的远程操作可能会中断，释放后可按状态重新申请。
+        </p>
+        <div class="form-actions">
+          <button class="secondary-button" type="button" @click="cancelRelease">
+            取消
+          </button>
+          <button
+            class="primary-button danger-button"
+            type="button"
+            @click="confirmRelease"
+          >
+            确认释放
+          </button>
+        </div>
+      </section>
     </div>
     <nav v-if="showPagination" class="pagination" aria-label="分页">
       <span class="muted">{{ pageSummary }}</span>

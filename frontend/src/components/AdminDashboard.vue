@@ -30,6 +30,8 @@ const releaseReason = ref('')
 const releaseConfirmed = ref(false)
 const releaseError = ref('')
 const releaseSubmitting = ref(false)
+const actionNotice = ref('')
+const refreshing = ref(false)
 const pageSize = 20
 const offset = ref(0)
 const total = ref(0)
@@ -74,7 +76,9 @@ async function load(requestedOffset = offset.value) {
     state.value = 'forbidden'
     return
   }
-  state.value = 'loading'
+  const hasVisibleData = summary.value !== null || leases.value.length > 0
+  if (!hasVisibleData) state.value = 'loading'
+  else refreshing.value = true
   errorMessage.value = ''
   try {
     const [nextSummary, leasePage] = await Promise.all([
@@ -91,8 +95,15 @@ async function load(requestedOffset = offset.value) {
     total.value = leasePage.total
     state.value = 'ready'
   } catch (error) {
-    state.value = 'error'
-    errorMessage.value = safeErrorMessage(error, '看板加载失败')
+    const message = safeErrorMessage(error, '看板加载失败')
+    if (!hasVisibleData) {
+      state.value = 'error'
+      errorMessage.value = message
+    } else {
+      actionNotice.value = message
+    }
+  } finally {
+    refreshing.value = false
   }
 }
 
@@ -100,6 +111,23 @@ function changePage(delta: number) {
   const next = Math.max(0, offset.value + delta * pageSize)
   if (next >= total.value && total.value > 0) return
   void load(next)
+}
+
+async function pollReleasingLease(leaseId: string): Promise<void> {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const page = await props.api.listAdminWorkspaceLeases({
+      current_only: true,
+      offset: offset.value,
+      limit: pageSize,
+    })
+    leases.value = page.items
+    total.value = page.total
+    const current = page.items.find((item) => item.lease_id === leaseId)
+    if (!current || current.status !== 'RELEASING') return
+    await new Promise((resolve) => window.setTimeout(resolve, 200))
+  }
+  actionNotice.value =
+    '强制释放仍在等待远程桌面断开，请稍后刷新；在完成前不要重复提交。'
 }
 
 async function beginForceRelease(lease: AdminWorkspaceLease) {
@@ -155,13 +183,28 @@ async function submitForceRelease() {
   }
   releaseSubmitting.value = true
   releaseError.value = ''
+  actionNotice.value = ''
   try {
-    await props.api.forceReleaseLease(lease.lease_id, {
+    const released = await props.api.forceReleaseLease(lease.lease_id, {
       reason,
       confirmed: true,
     })
     selectedLease.value = null
     await load()
+    const releaseStatus =
+      typeof released === 'object' && released !== null && 'status' in released
+        ? released.status
+        : undefined
+    actionNotice.value =
+      releaseStatus === 'RELEASING'
+        ? '强制释放已提交，系统正在等待远程桌面断开；请稍后刷新状态。'
+        : '工作空间已进入强制释放流程。'
+    const current = leases.value.find(
+      (item) => item.lease_id === lease.lease_id,
+    )
+    if (current?.status === 'RELEASING') {
+      await pollReleasingLease(lease.lease_id)
+    }
     await nextTick()
     dashboardHeading.value?.focus()
     returnFocus = null
@@ -206,10 +249,17 @@ void load()
         </h1>
         <p class="muted">只读展示工作空间、租约和 Proxmox 脱敏快照。</p>
       </div>
-      <button class="secondary-button" type="button" @click="() => load()">
-        刷新
+      <button
+        class="secondary-button"
+        type="button"
+        :disabled="refreshing"
+        @click="() => load()"
+      >
+        {{ refreshing ? '刷新中…' : '刷新' }}
       </button>
     </div>
+
+    <p v-if="actionNotice" class="notice" role="status">{{ actionNotice }}</p>
 
     <div v-if="summary" class="stats-grid" aria-label="工作空间状态摘要">
       <article class="stat-card">
