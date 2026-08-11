@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import os
+from copy import copy
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import Request
 from fastapi.testclient import TestClient
 from pydantic import AnyHttpUrl, SecretStr
 
@@ -215,6 +217,11 @@ def test_new_redeem_rotates_legacy_guacamole_cookie_paths_before_extension_conne
     service, _store = _service(browser_ticket_ttl_seconds=120)
     _first_lease_id, first_reference = _issue(service)
     application = create_app(service.settings, configured_service=service)
+
+    @application.get("/guacamole/")
+    def guacamole_cookie_probe(request: Request) -> dict[str, str]:
+        return {"cookie": request.headers.get("cookie", "")}
+
     client = TestClient(application)
 
     first = client.post(
@@ -235,12 +242,18 @@ def test_new_redeem_rotates_legacy_guacamole_cookie_paths_before_extension_conne
 
     _second_lease_id, second_reference = _issue(service)
     # Simulate a legacy package that left a more-specific cookie path behind.
-    client.cookies.set(
-        service.settings.guacamole_ticket_cookie_name,
-        first_ticket,
-        domain="testserver.local",
-        path="/guacamole",
+    root_cookie = next(
+        cookie
+        for cookie in client.cookies.jar
+        if cookie.name == service.settings.guacamole_ticket_cookie_name and cookie.path == "/"
     )
+    legacy_cookie = copy(root_cookie)
+    legacy_cookie.path = "/guacamole"
+    legacy_cookie.value = first_ticket
+    client.cookies.jar.set_cookie(legacy_cookie)
+    legacy_path_request = client.get("/guacamole/")
+    assert legacy_path_request.status_code == 200
+    assert first_ticket in legacy_path_request.json()["cookie"]
     second = client.post(
         "/v1/browser/redeem",
         json={"launch_reference": second_reference, "redeem_attempt_id": str(uuid4())},
@@ -255,13 +268,21 @@ def test_new_redeem_rotates_legacy_guacamole_cookie_paths_before_extension_conne
     )
     fresh_ticket = client.cookies.get(service.settings.guacamole_ticket_cookie_name, path="/")
     assert fresh_ticket and fresh_ticket != first_ticket
-    assert not any(
-        cookie.name == service.settings.guacamole_ticket_cookie_name
-        and cookie.path == "/guacamole"
-        and cookie.value == first_ticket
-        for cookie in client.cookies.jar
-    )
+    fresh_path_request = client.get("/guacamole/")
+    assert fresh_path_request.status_code == 200
+    assert fresh_ticket in fresh_path_request.json()["cookie"]
+    assert first_ticket not in fresh_path_request.json()["cookie"]
     assert client.get("/v1/browser/handoff", follow_redirects=False).status_code == 303
+    stale_extension = client.post(
+        "/v1/extension/redeem",
+        json={
+            "browser_ticket": first_ticket,
+            "browser_session": first_session,
+            "catalog_digest": CATALOG_DIGEST,
+        },
+        headers={"X-Guacamole-Extension-Key": service.settings.extension_key.get_secret_value()},
+    )
+    assert stale_extension.status_code == 409
     extension = client.post(
         "/v1/extension/redeem",
         json={
