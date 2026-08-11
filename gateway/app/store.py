@@ -147,6 +147,9 @@ class MemoryStore:
             if existing:
                 if existing.state == LaunchState.REVOKED:
                     if existing.expires_at <= utcnow():
+                        for session in self.sessions.values():
+                            if session.launch_reference == launch_reference:
+                                session.active = False
                         existing.lease_id = lease_id
                         existing.connection_id = connection_id
                         existing.catalog_digest = catalog_digest

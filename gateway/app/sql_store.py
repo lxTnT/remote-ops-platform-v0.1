@@ -89,6 +89,9 @@ class SqlAlchemyStore:
             if row:
                 if row.state == LaunchState.REVOKED.value:
                     if _aware(row.expires_at) <= now:
+                        session.query(BrowserSessionRow).filter(
+                            BrowserSessionRow.launch_reference == launch_reference
+                        ).update({"active": 0}, synchronize_session=False)
                         row.lease_id = lease_id
                         row.connection_id = connection_id
                         row.catalog_digest = catalog_digest
@@ -143,6 +146,9 @@ class SqlAlchemyStore:
                     raise
                 if existing.state == LaunchState.REVOKED.value:
                     if _aware(existing.expires_at) <= now:
+                        session.query(BrowserSessionRow).filter(
+                            BrowserSessionRow.launch_reference == launch_reference
+                        ).update({"active": 0}, synchronize_session=False)
                         existing.lease_id = lease_id
                         existing.connection_id = connection_id
                         existing.catalog_digest = catalog_digest

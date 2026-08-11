@@ -11,6 +11,7 @@ from pydantic import AnyHttpUrl, SecretStr
 from app.adapters import FakeGuacamoleAdapter
 from app.client import EventSendResult
 from app.config import Settings
+from app.models import BrowserSessionRow
 from app.schemas import AuthorizeResponse, CommitResponse, Operation
 from app.security import digest
 from app.service import GatewayService, GatewayStore
@@ -449,6 +450,65 @@ def test_sql_store_serializes_stale_session_creation_after_revoke(tmp_path) -> N
         store.create_session_and_ticket(browser_session, ticket)
     assert getattr(stale_create.value, "code", None) == "GUACAMOLE_LAUNCH_EXPIRED"
     assert store.get_session(session_id) is None
+    store.engine.dispose()
+
+
+def test_sql_store_reissue_cleans_legacy_active_session_after_expired_revoke(tmp_path) -> None:
+    """Reissuing an expired tombstone cannot revive an old leaked cookie."""
+
+    database_url = f"sqlite+pysqlite:///{(tmp_path / 'gateway-reissue-cleanup.db').as_posix()}"
+    store = SqlAlchemyStore(database_url)
+    store.initialize_schema()
+    service, _store = make_extension_service(store, database_url=database_url)
+    old_lease = uuid4()
+    launch_reference = f"remote-launch:{uuid4()}"
+    service.issue_launch(
+        connection_id="workspace-connection-legacy",
+        lease_id=old_lease,
+        launch_reference=launch_reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        catalog_digest=CATALOG_DIGEST,
+    )
+    old_redirect = service.redeem(
+        launch_reference=launch_reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(
+        raw_ticket=old_redirect.ticket,
+        browser_cookie=old_redirect.browser_session,
+    )
+    service.revoke_launch(launch_reference=launch_reference, lease_id=old_lease)
+
+    # Model a session left active by a pre-r4 deployment, then age the
+    # tombstone so the normal idempotent launch-reference reuse path runs.
+    with store.sessions() as session:
+        session.query(BrowserSessionRow).filter(
+            BrowserSessionRow.launch_reference == launch_reference
+        ).update({"active": 1})
+        session.commit()
+    tombstone = store.get_launch(launch_reference)
+    assert tombstone is not None
+    # Update through a SQL expression without relying on a private ORM row
+    # outside the store's operation boundary.
+    with store.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "UPDATE gateway_launches SET expires_at = '2000-01-01 00:00:00' "
+            "WHERE launch_reference = ?",
+            (launch_reference,),
+        )
+
+    new_lease = uuid4()
+    service.issue_launch(
+        connection_id="workspace-connection-reissued",
+        lease_id=new_lease,
+        launch_reference=launch_reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        catalog_digest=CATALOG_DIGEST,
+    )
+    old_session = store.find_session_by_digest(digest(old_redirect.browser_session))
+    assert old_session is not None
+    assert old_session.active is False
     store.engine.dispose()
 
 
