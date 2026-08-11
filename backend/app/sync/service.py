@@ -570,11 +570,7 @@ def _region_display_text(
             if not label:
                 raise _RecordError("REGION_OPTION_LABEL_UNAVAILABLE", "region")
             return label
-        if (
-            field_metadata is not None
-            and field_metadata.is_lookup
-            and _REGION_RECORD_ID.fullmatch(text)
-        ):
+        if _REGION_RECORD_ID.fullmatch(text):
             raise _RecordError("REGION_OPTION_LABEL_UNAVAILABLE", "region")
         return text
     if isinstance(value, list):

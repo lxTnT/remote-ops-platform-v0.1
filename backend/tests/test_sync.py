@@ -454,6 +454,22 @@ def test_lookup_formula_linked_id_without_mapping_is_fixed_error(sync_context) -
         assert error.error_code == "REGION_OPTION_LABEL_UNAVAILABLE"
 
 
+def test_lookup_linked_id_is_not_persisted_without_metadata_provider(sync_context) -> None:
+    session_factory, settings = sync_context
+    record = _record(1)
+    record.fields["region"] = {"value": "rec-redacted-linked"}
+
+    with session_factory() as session:
+        result = FeishuHospitalSyncService(session, _provider([record]), settings=settings).sync()
+        hospital = session.scalar(select(Hospital))
+        error = session.scalar(select(SyncError))
+
+        assert result.status == SyncRunStatus.PARTIAL
+        assert hospital is None
+        assert error is not None
+        assert error.error_code == "REGION_OPTION_LABEL_UNAVAILABLE"
+
+
 def test_lookup_metadata_does_not_treat_empty_lookup_property_as_options(
     monkeypatch,
 ) -> None:
