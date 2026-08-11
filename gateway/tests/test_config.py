@@ -42,7 +42,10 @@ def test_ticket_ttl_cannot_exceed_launch_ttl() -> None:
     [
         {"browser_allowed_origins": [], "guacamole_browser_origin": None},
         {"browser_allowed_origins": ["http://ops.test"]},
-        {"browser_allowed_origins": ["https://ops.test"], "guacamole_browser_origin": "https://other.test"},
+        {
+            "browser_allowed_origins": ["https://ops.test"],
+            "guacamole_browser_origin": "https://other.test",
+        },
         {"browser_allowed_origins": ["https://ops.test/path"]},
     ],
 )
