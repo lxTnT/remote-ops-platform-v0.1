@@ -13,6 +13,7 @@ import {
   workspaceErrorMessage,
 } from '@/workspaceFlow'
 import { createUuid } from '@/uuid'
+import { navigate } from '@/router'
 
 const props = defineProps<{
   api: PlatformApi
@@ -124,6 +125,12 @@ async function releaseAcquiredLease(): Promise<void> {
 function close(): void {
   if (submitting.value) return
   emit('close')
+}
+
+function goToSessions(): void {
+  if (submitting.value) return
+  emit('close')
+  navigate({ name: 'sessions' })
 }
 
 function handleDialogKeydown(event: KeyboardEvent): void {
@@ -244,6 +251,15 @@ onMounted(async () => {
             @click="releaseAcquiredLease"
           >
             释放租约
+          </button>
+          <button
+            v-if="requestState === 'CONNECT_FAILED'"
+            class="secondary-button"
+            type="button"
+            :disabled="submitting"
+            @click="goToSessions"
+          >
+            前往我的会话
           </button>
           <button class="primary-button" type="submit" :disabled="submitting">
             {{

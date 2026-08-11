@@ -16,7 +16,7 @@ import {
   safeErrorMessage,
 } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
-import { navigate } from '@/router'
+import { navigate, navigateToDirectoryPreservingSearch } from '@/router'
 
 import StatePanel from './StatePanel.vue'
 import WorkspaceRequestModal from './WorkspaceRequestModal.vue'
@@ -330,7 +330,7 @@ onBeforeUnmount(() => {
     <button
       class="back-link"
       type="button"
-      @click="navigate({ name: 'directory' })"
+      @click="navigateToDirectoryPreservingSearch"
     >
       ← 返回医院目录
     </button>

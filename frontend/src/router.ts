@@ -37,7 +37,21 @@ export function navigate(route: Route): void {
               : route.name === 'admin-audit'
                 ? '/admin/audit'
                 : `/hospitals/${encodeURIComponent(route.id)}`
-  window.history.pushState({}, '', path)
+  const state =
+    route.name === 'hospital' && window.location.pathname === '/'
+      ? { directorySearch: window.location.search }
+      : {}
+  window.history.pushState(state, '', path)
+  window.dispatchEvent(new PopStateEvent('popstate'))
+}
+
+/** Return to the directory while preserving its last query/filter context. */
+export function navigateToDirectoryPreservingSearch(): void {
+  const search =
+    typeof window.history.state?.directorySearch === 'string'
+      ? window.history.state.directorySearch
+      : ''
+  window.history.pushState({}, '', `/${search.replace(/^\?/, '?')}`)
   window.dispatchEvent(new PopStateEvent('popstate'))
 }
 

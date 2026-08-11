@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   ApiError,
@@ -72,6 +72,9 @@ function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
 }
 
 describe('WorkspaceRequestModal', () => {
+  afterEach(() => {
+    window.history.replaceState({}, '', '/')
+  })
   it('reuses its idempotency keys and completes the product handoff', async () => {
     const api = apiWith()
     const wrapper = mount(WorkspaceRequestModal, {
@@ -130,5 +133,24 @@ describe('WorkspaceRequestModal', () => {
     expect(wrapper.text()).toContain('远程环境当前已被占用')
     expect(api.launchLease).not.toHaveBeenCalled()
     expect(api.openBrowserHandoff).not.toHaveBeenCalled()
+  })
+
+  it('offers a sessions handoff after a lease is acquired but connection fails', async () => {
+    const api = apiWith({
+      launchLease: vi.fn().mockRejectedValue(new Error('transient handoff')),
+    })
+    const wrapper = mount(WorkspaceRequestModal, {
+      props: { api, environment },
+    })
+    await wrapper.get('textarea').setValue('处理脱敏报修')
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '前往我的会话')!
+      .trigger('click')
+    expect(window.location.pathname).toBe('/sessions')
+    expect(wrapper.emitted('close')).toHaveLength(1)
   })
 })

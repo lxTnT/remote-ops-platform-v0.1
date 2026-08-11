@@ -40,6 +40,7 @@ let returnFocus: HTMLElement | null = null
 let confirmationReturnFocus: HTMLElement | null = null
 const confirmationMessage = ref('')
 const confirmationAction = ref<(() => Promise<void>) | null>(null)
+const unlockingUserId = ref<string | null>(null)
 
 const createForm = reactive<{
   username: string
@@ -358,15 +359,19 @@ async function unlockUser(
     return
   }
   noticeMessage.value = ''
+  unlockingUserId.value = user.id
   try {
     await props.api.unlockLocalUser(user.id)
     await reloadAfterSuccess('用户已解锁。')
   } catch (error) {
     errorMessage.value = errorText(error, '用户解锁失败。')
+  } finally {
+    unlockingUserId.value = null
   }
 }
 
 function closeDialog(): void {
+  if (submitting.value) return
   clearDialog()
 }
 
@@ -504,9 +509,10 @@ void load()
                     v-if="isLocked(item)"
                     class="secondary-button compact-button"
                     type="button"
+                    :disabled="unlockingUserId !== null"
                     @click="unlockUser(item)"
                   >
-                    解锁
+                    {{ unlockingUserId === item.id ? '解锁中…' : '解锁' }}
                   </button>
                 </div>
               </td>
@@ -547,6 +553,7 @@ void load()
           <button
             class="icon-button"
             type="button"
+            :disabled="submitting"
             aria-label="关闭"
             @click="closeDialog"
           >
@@ -594,7 +601,12 @@ void load()
             {{ dialogError }}
           </p>
           <div class="form-actions">
-            <button class="secondary-button" type="button" @click="closeDialog">
+            <button
+              class="secondary-button"
+              type="button"
+              :disabled="submitting"
+              @click="closeDialog"
+            >
               取消</button
             ><button
               class="primary-button"
@@ -637,7 +649,12 @@ void load()
             {{ dialogError }}
           </p>
           <div class="form-actions">
-            <button class="secondary-button" type="button" @click="closeDialog">
+            <button
+              class="secondary-button"
+              type="button"
+              :disabled="submitting"
+              @click="closeDialog"
+            >
               取消</button
             ><button
               class="primary-button"
@@ -672,7 +689,12 @@ void load()
             {{ dialogError }}
           </p>
           <div class="form-actions">
-            <button class="secondary-button" type="button" @click="closeDialog">
+            <button
+              class="secondary-button"
+              type="button"
+              :disabled="submitting"
+              @click="closeDialog"
+            >
               取消</button
             ><button
               class="primary-button"

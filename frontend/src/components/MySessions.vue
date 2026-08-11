@@ -170,6 +170,7 @@ async function renew(lease: WorkspaceLease) {
     leases.value = leases.value.map((item) =>
       item.id === updated.id ? { ...item, ...updated } : item,
     )
+    await load(offset.value)
     actionNotice.value = '工作空间租约已续用 4 小时。'
   } catch (error) {
     actionError.value = workspaceErrorMessage(error)
@@ -228,6 +229,7 @@ async function confirmRelease(): Promise<void> {
     leases.value = leases.value.map((item) =>
       item.id === updated.id ? { ...item, ...updated } : item,
     )
+    await load(offset.value)
     clearRememberedLease(lease.id)
     clearEnterOperationKey(lease.id)
     returnToWorkspace(lease.id)

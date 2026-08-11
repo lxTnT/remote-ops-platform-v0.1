@@ -28,6 +28,8 @@ const occurredTo = ref('')
 const users = ref<LocalUser[]>([])
 const filterError = ref('')
 const refreshing = ref(false)
+const requestInFlight = ref(false)
+const pendingPopState = ref(false)
 const actionOptions = [
   'LEASE_ACQUIRED',
   'LEASE_RELEASED',
@@ -86,6 +88,8 @@ async function load(requestedOffset = offset.value) {
     state.value = 'forbidden'
     return
   }
+  if (requestInFlight.value) return
+  requestInFlight.value = true
   const hasVisibleLogs = logs.value.length > 0
   if (!hasVisibleLogs) state.value = 'loading'
   else refreshing.value = true
@@ -126,10 +130,17 @@ async function load(requestedOffset = offset.value) {
     }
   } finally {
     refreshing.value = false
+    requestInFlight.value = false
+    if (pendingPopState.value) {
+      pendingPopState.value = false
+      readUrlState()
+      void load(offset.value)
+    }
   }
 }
 
 function search() {
+  if (requestInFlight.value) return
   if (
     occurredFrom.value &&
     occurredTo.value &&
@@ -145,6 +156,7 @@ function search() {
 }
 
 function changePage(delta: number) {
+  if (requestInFlight.value) return
   const next = Math.max(0, offset.value + delta * pageSize)
   if (next >= total.value && total.value > 0) return
   writeUrlState(next)
@@ -152,6 +164,7 @@ function changePage(delta: number) {
 }
 
 function clearFilters(): void {
+  if (requestInFlight.value) return
   action.value = ''
   result.value = ''
   objectType.value = ''
@@ -165,6 +178,10 @@ function clearFilters(): void {
 }
 
 function handlePopState() {
+  if (requestInFlight.value) {
+    pendingPopState.value = true
+    return
+  }
   readUrlState()
   void load(offset.value)
 }
@@ -207,7 +224,7 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
       <button
         class="secondary-button"
         type="button"
-        :disabled="refreshing"
+        :disabled="requestInFlight"
         @click="() => load()"
       >
         {{ refreshing ? '刷新中…' : '刷新' }}
@@ -262,10 +279,17 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
       <label
         >结束时间<input v-model="occurredTo" type="datetime-local"
       /></label>
-      <button class="secondary-button" type="button" @click="clearFilters">
+      <button
+        class="secondary-button"
+        type="button"
+        :disabled="requestInFlight"
+        @click="clearFilters"
+      >
         清空筛选
       </button>
-      <button class="primary-button" type="submit">查询</button>
+      <button class="primary-button" type="submit" :disabled="requestInFlight">
+        查询
+      </button>
     </form>
     <StatePanel
       v-if="logs.length === 0"
@@ -314,14 +338,14 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
         <button
           class="secondary-button"
           type="button"
-          :disabled="offset === 0"
+          :disabled="offset === 0 || requestInFlight"
           @click="changePage(-1)"
         >
           上一页</button
         ><button
           class="secondary-button"
           type="button"
-          :disabled="offset + pageSize >= total"
+          :disabled="offset + pageSize >= total || requestInFlight"
           @click="changePage(1)"
         >
           下一页

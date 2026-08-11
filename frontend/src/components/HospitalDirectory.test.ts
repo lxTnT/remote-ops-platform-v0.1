@@ -237,4 +237,24 @@ describe('HospitalDirectory', () => {
     await flushPromises()
     expect(forbidden.text()).toContain('暂无目录权限')
   })
+
+  it('restores query and page state from the browser URL', async () => {
+    window.history.replaceState({}, '', '/?q=脱敏医院&offset=20')
+    const listHospitals = vi.fn().mockResolvedValue(hospitalPage([], 20))
+    const wrapper = mount(HospitalDirectory, {
+      props: { api: apiWith(listHospitals), user },
+    })
+    await flushPromises()
+
+    expect(listHospitals).toHaveBeenCalledWith({
+      q: '脱敏医院',
+      remoteStatus: undefined,
+      offset: 20,
+      limit: 20,
+    })
+    expect(wrapper.get('input[type="search"]').element).toHaveProperty(
+      'value',
+      '脱敏医院',
+    )
+  })
 })

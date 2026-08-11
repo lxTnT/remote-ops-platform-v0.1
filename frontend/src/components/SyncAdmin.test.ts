@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 
-import { ApiError, type PlatformApi } from '@/api/platform'
+import { ApiError, type PlatformApi, type SyncRun } from '@/api/platform'
 
 import SyncAdmin from './SyncAdmin.vue'
 
@@ -261,5 +261,47 @@ describe('SyncAdmin', () => {
         .get('[aria-label="同步批次分页"] button:last-child')
         .attributes('disabled'),
     ).toBeDefined()
+  })
+
+  it('polls a triggered run until it reaches a terminal status', async () => {
+    const running: SyncRun = {
+      id: 'run-redacted-triggered',
+      provider: 'feishu_base',
+      trigger: 'manual',
+      status: 'RUNNING',
+      started_at: '2026-08-11T00:00:00Z',
+      finished_at: null,
+      records_read: 0,
+      records_created: 0,
+      records_updated: 0,
+      records_deactivated: 0,
+      records_failed: 0,
+      error_code: null,
+    }
+    const succeeded: SyncRun = {
+      ...running,
+      status: 'SUCCEEDED',
+      finished_at: '2026-08-11T00:01:00Z',
+      records_read: 10,
+      records_created: 2,
+    }
+    const listSyncRuns = vi
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([running])
+      .mockResolvedValueOnce([succeeded])
+    const api = baseApi({
+      listSyncRuns,
+      triggerSync: vi.fn().mockResolvedValue({ run: running }),
+    })
+    const wrapper = mount(SyncAdmin, { props: { api, user: admin } })
+    await flushPromises()
+
+    await wrapper.get('button.primary-button').trigger('click')
+    await flushPromises()
+
+    expect(listSyncRuns).toHaveBeenCalledTimes(3)
+    expect(wrapper.text()).toContain('成功')
+    expect(wrapper.text()).toContain('同步任务已创建：运行中')
   })
 })

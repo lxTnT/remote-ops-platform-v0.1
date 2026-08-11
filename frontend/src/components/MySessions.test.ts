@@ -1,7 +1,11 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import type { PlatformApi, WorkspaceLease } from '@/api/platform'
+import type {
+  PlatformApi,
+  WorkspaceLease,
+  WorkspaceLeasePage,
+} from '@/api/platform'
 
 import MySessions from './MySessions.vue'
 
@@ -263,5 +267,46 @@ describe('MySessions', () => {
 
     expect(listMyLeases).toHaveBeenNthCalledWith(2, 20, 20)
     expect(wrapper.text()).toContain('第二页医院')
+  })
+
+  it('keeps the current session list visible during a refresh', async () => {
+    let resolveRefresh: (value: WorkspaceLeasePage) => void = () => undefined
+    const refreshPage = new Promise<WorkspaceLeasePage>((resolve) => {
+      resolveRefresh = resolve
+    })
+    const listMyLeases = vi
+      .fn()
+      .mockResolvedValueOnce({
+        items: [activeLease],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      })
+      .mockReturnValueOnce(refreshPage)
+    const wrapper = mount(MySessions, {
+      props: { api: apiWith({ listMyLeases }), user: operator },
+    })
+    await flushPromises()
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '刷新状态')!
+      .trigger('click')
+    expect(wrapper.text()).toContain('脱敏医院')
+    expect(
+      wrapper
+        .findAll('button')
+        .find((button) => button.text() === '刷新中…')
+        ?.attributes('disabled'),
+    ).toBeDefined()
+
+    resolveRefresh({
+      items: [activeLease],
+      offset: 0,
+      limit: 20,
+      total: 1,
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('刷新状态')
   })
 })
