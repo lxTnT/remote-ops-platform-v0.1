@@ -1214,6 +1214,7 @@ def mark_disconnected(session: Session, lease_id: UUID, *, actor_user_id: UUID) 
         )
     instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
     assert instance is not None
+    changed = False
     if lease.status != WorkspaceLeaseStatus.DISCONNECTED:
         lease.status = WorkspaceLeaseStatus.DISCONNECTED
         lease.last_activity_at = _now()
@@ -1226,6 +1227,17 @@ def mark_disconnected(session: Session, lease_id: UUID, *, actor_user_id: UUID) 
             object_type="WORKSPACE_LEASE",
             object_id=lease.id,
         )
+        changed = True
+    # A disconnect witness is the durable completion signal for a pending
+    # USER_DISCONNECT request.  Clear the request marker so refreshes and
+    # retries cannot keep presenting the lease as "disconnecting" after the
+    # tunnel has actually closed.  This also repairs rows written by older
+    # versions when a duplicate witness arrives in DISCONNECTED state.
+    if lease.disconnect_requested_at is not None or lease.disconnect_request_key_hash is not None:
+        lease.disconnect_requested_at = None
+        lease.disconnect_request_key_hash = None
+        changed = True
+    if changed:
         session.commit()
     return lease
 

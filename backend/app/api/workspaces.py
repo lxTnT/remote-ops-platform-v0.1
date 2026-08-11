@@ -288,6 +288,7 @@ class GuacamoleDisconnectResponse(ApiModel):
     workspace_instance_id: UUID
     remote_session_id: UUID
     status: WorkspaceLeaseStatus
+    disconnect_requested_at: datetime | None
     expires_at: datetime
 
 
@@ -923,6 +924,7 @@ def guacamole_disconnect_event(
         workspace_instance_id=result.lease.workspace_instance_id,
         remote_session_id=result.remote_session.id,
         status=result.lease.status,
+        disconnect_requested_at=result.lease.disconnect_requested_at,
         expires_at=result.lease.expected_end_at,
     )
     _no_store(response)

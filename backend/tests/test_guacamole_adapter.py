@@ -267,10 +267,13 @@ def test_user_disconnect_is_idempotent_and_waits_for_disconnect_witness(guacamol
         )
         assert witnessed.status_code == 200, witnessed.text
         assert witnessed.json()["status"] == "DISCONNECTED"
+        assert witnessed.json()["disconnect_requested_at"] is None
 
     with guacamole_db() as session:
         loaded = session.get(WorkspaceLease, uuid.UUID(str(lease["id"])))
         assert loaded is not None and loaded.status == WorkspaceLeaseStatus.DISCONNECTED
+        assert loaded.disconnect_requested_at is None
+        assert loaded.disconnect_request_key_hash is None
         remote = session.scalar(select(RemoteSession))
         assert remote is not None and remote.disconnected_at is not None
 
