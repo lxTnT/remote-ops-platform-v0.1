@@ -64,7 +64,6 @@ class HospitalResponse(ApiModel):
     external_hospital_id: str
     feishu_record_id: str | None
     name: str
-    region: str | None
     source_status: str
     enabled: bool
     remote_status: DirectoryRemoteStatus = DirectoryRemoteStatus.UNCONFIGURED
@@ -147,7 +146,6 @@ def _hospital_response(
         external_hospital_id=hospital.external_hospital_id,
         feishu_record_id=hospital.feishu_record_id,
         name=hospital.name,
-        region=hospital.region,
         source_status=hospital.source_status,
         enabled=hospital.enabled,
         remote_status=DirectoryRemoteStatus(remote_status),
@@ -170,7 +168,6 @@ def list_hospitals(
     q: str | None = Query(default=None, max_length=128),
     enabled: bool | None = None,
     remote_status: DirectoryRemoteStatus | None = None,
-    region: str | None = Query(default=None, max_length=128),
     offset: int = Query(default=0, ge=0, le=100_000),
     limit: int = Query(default=50, ge=1, le=100),
 ) -> HospitalListResponse:
@@ -181,9 +178,7 @@ def list_hospitals(
     query = query.where(Hospital.feishu_record_id.is_not(None))
     if q:
         pattern = f"%{q.strip()}%"
-        query = query.where(
-            Hospital.name.like(pattern) | Hospital.external_hospital_id.like(pattern)
-        )
+        query = query.where(Hospital.name.like(pattern))
     if enabled is not None:
         query = query.where(Hospital.enabled.is_(enabled))
     if user.role != UserRole.ADMIN:
@@ -192,8 +187,6 @@ def list_hospitals(
         )
     if remote_status is not None:
         query = query.where(status_expression == remote_status.value)
-    if region:
-        query = query.where(Hospital.region == region.strip())
     total = int(
         session.scalar(select(func.count()).select_from(query.order_by(None).subquery())) or 0
     )

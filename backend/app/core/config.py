@@ -29,7 +29,6 @@ class Settings(BaseSettings):
             "record_id": "record_id",
             "external_hospital_id": "external_hospital_id",
             "name": "name",
-            "region": "region",
             "source_status": "source_status",
             "source_updated_at": "source_updated_at",
         }

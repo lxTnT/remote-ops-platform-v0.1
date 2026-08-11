@@ -2,8 +2,8 @@
 
 更新时间：2026-08-11
 总体状态：Phase 0 PASS WITH FOLLOW-UP（已退出）
-当前阶段：Phase 2 — 正式前端缺陷与体验闭环（FE-004D本机完成；r3已失效，r4已生成并待公司补验）
-健康度：黄色（r3现场补验仍失败；r4本机修复和门禁通过，尚无公司现场证据）
+当前阶段：Phase 2 — FE-005 医院目录字段收敛（本机门禁已通过；r4因源码变化失效，r5尚未生成）
+健康度：黄色（FE-005待双轴审查/冻结和公司补验；r4不得继续使用）
 
 ## 已完成
 
@@ -61,11 +61,11 @@
 
 ## 下一步
 
-1. FE-004D：将唯一 r4 包传输至公司工作机并按补验手册执行。
-2. 不得重新生成或复用其他 r4/r3 包；如包相关源码或台账变化，当前包立即失效并需重新冻结。
-3. 公司按 FE-004D r4 补验手册复核 region 映射、worker/RDP 自动释放、active=0、新 lease 首次 connect、409 边界、UX-11/12 和 rollback/redeploy。
-4. 全部补验 PASS 后关闭 FE-002、P2-004、FE-003、FE-004A、FE-004B、FE-004D、FE-004。
-5. 正式上架后执行换IP强制复验，并在医院联调前关闭D-024所列FOLLOW_UP门禁和R-045/R-048证书例外。
+1. 完成 FE-005 本机全量门禁和双轴审查，提交冻结基线。
+2. 仅按冻结基线生成一个 FE-005/r5 包；任何后续源码或台账提交都会使包失效。
+3. 公司按 FE-005 手册验证同步不受旧/Lookup 区域字段影响、名称搜索/同名结果/唯一标识不搜索，以及 rollback/redeploy。
+4. 全部补验 PASS 后关闭 FE-005，并校准 FE-002、P2-004、FE-003、FE-004 系列的现场状态。
+5. 正式上架后执行换 IP 强制复验，并在医院联调前关闭 D-024 所列 FOLLOW_UP 门禁和 R-045/R-048 证书例外。
 
 本轮验证安排已固化到 `docs/development/P2-CONTROLLED-VALIDATION-PLAN.md`，执行顺序为：交付包/数据库 → Proxmox只读状态 → Guacamole会话闭环。当前默认 Guacamole provider 未接入受控 gateway 时必须保持 fail-closed，不能把无配置或 Fake 结果写成真实连接通过。
 
@@ -140,15 +140,21 @@ r3 公司补验已通过部署门禁和首次连接，但 DEF-2/3/5/6、Lookup �
 
 本机门禁：Backend 231 passed/11 skipped；Gateway 56 passed/2 skipped；Frontend 64 passed；Ruff、format、mypy、typecheck、lint、build、Java Maven、MySQL 8.4 生命周期探针和部署静态/负向门禁均 PASS。当前状态为 `LOCAL_DONE / COMPANY_PENDING`。
 
-最终冻结提交已完成，唯一 r4 包已从该完整 SHA 生成；之后不得再修改包相关源码、脚本或台账。公司需按 r4 手册重新部署，验证真实 Guacamole tunnel 自动关闭、disconnect、`browser_sessions.active=0`、新 lease 首次 connect 2xx、Lookup 显示文本和 UX-12。历史 r3 不得继续使用。
+该状态仅是 FE-004D 的历史本机结论。FE-005 对医院同步/API/前端产生新源码提交后，r4 镜像、JAR、Manifest 和 ZIP 全部失效，不得继续部署；FE-005 冻结后必须重新绑定最新完整 SHA 生成唯一 r5。
+
+## FE-005 当前权威状态（2026-08-11）
+
+FE-005 已完成范围确认、红测、实现和本机门禁：医院同步不再读取或解析区域，历史 `hospitals.region` 保留但不覆盖；API 和正式前端仅按医院名称包含搜索，唯一标识仅作只读消歧；目录、详情和同步管理页不再展示区域。旧 `.env` 的 `region` 映射键兼容加载但忽略，新模板不包含该键。
+
+后端 212 passed/11 skipped，前端 65 passed，Ruff、format、mypy、typecheck、lint、build、PowerShell 5.1 静态合同和 diff-check 均通过；当前状态为 `LOCAL_DONE / COMPANY_PENDING`。r4 已因 FE-005 源码变化作废，尚未生成 r5。公司补验必须使用唯一 r5，确认同步、API 响应、浏览器名称搜索、同名医院和回滚结果；不得以 r4 或现场临时修改替代证据。
 
 ## 本周建议结果
 
 - 完成 P2-001 本地实现、审查、自动化验证及公司 MySQL 8.4 现场门禁。
-- P2-003 已完成 r10 公司洁净验收，保持 r10 证据和运行目录可追溯；R-045/R-048 跟踪受信任证书部署后移除 `ignore-cert`。FE-004D 已完成本机门禁，唯一 r4 包已绑定本冻结提交并待公司补验。
+- P2-003 已完成 r10 公司洁净验收，保持 r10 证据和运行目录可追溯；R-045/R-048 跟踪受信任证书部署后移除 `ignore-cert`。FE-004D r4 已因 FE-005 源码变化作废，当前先完成 FE-005 再冻结唯一 r5。
 - 持续维护 D-024 FOLLOW-UP、P2-002/P2-003 外部适配器门禁和正式上架网络复验清单。
 
-FE-004C 的 R-057～R-060 为历史风险记录，已由 FE-004D 的 R-061～R-064 接续管理；它们并非因本机测试而关闭。FE-004D 的自动断开、browser session、Lookup 显示和 UX-12 仍须以公司 r4 脱敏证据关闭。
+FE-004C 的 R-057～R-060 为历史风险记录，已由 FE-004D 的 R-061～R-064 接续管理；它们并非因本机测试而关闭。FE-004D r4 物料因 FE-005 源码变化作废，FE-005 的同步、名称搜索和无区域页面仍须以公司 r5 脱敏现场证据关闭。
 
 ## FE-004C 历史状态（已被 FE-004D 取代）
 

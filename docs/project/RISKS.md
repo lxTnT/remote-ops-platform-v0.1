@@ -70,6 +70,7 @@
 | R-062 | Production Listener 首次连接未启动状态轮询，RDP 不会自动断开 | 高 | 高 | r3 仅有独立 scheduler 测试通过，真实 tunnel 仍需手动关闭 | FE-004D 通过真实 Listener seam 覆盖 connect→poll→close→disconnect；公司 r4 必须取得真实 Guacamole 日志和 RDP 不可操作证据 | OPEN |
 | R-063 | Feishu Lookup 区域字段无法映射显示名称，内部 ID 进入业务数据 | 中 | 中 | r3 公司同步拒绝大量 Lookup 记录或仍显示 `opt...` | FE-004D 读取真实字段元数据并仅保存显式 id→name；缺映射 fail-closed；公司需先确认 `.env` 的 region 字段映射 | OPEN |
 | R-064 | 申请成功弹窗未关闭，用户误以为连接未完成 | 中 | 中 | r3 公司反馈成功后仍停留在申请弹窗 | FE-004D 在 handoff 成功后关闭请求弹窗并加入组件回归；公司 r4 浏览器复验前保持 OPEN | OPEN |
+| R-065 | 区域字段与医院主数据同步耦合导致有效记录被阻塞 | 中 | 中 | Feishu 区域可能是 Lookup/opaque 值，但区域不参与 V1 远程接入；旧实现会请求元数据并产生 `REGION_*` 错误 | FE-005 完全移除同步读取、API/前端展示和区域筛选，保留历史列并兼容忽略旧配置；公司 r5 同步与名称搜索证据前保持 OPEN | OPEN |
 
 说明：R-057～R-060 属于 FE-004C 的历史风险记录，已由 R-061～R-064 接续管理；历史记录不表示已关闭。R-061～R-064 只有在公司 r4 取得脱敏现场证据后才能分别关闭，个人电脑测试不能替代该证据。
 

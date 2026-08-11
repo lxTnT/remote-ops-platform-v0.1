@@ -22,7 +22,6 @@ const props = defineProps<{
 
 const pageSize = 20
 const query = ref('')
-const region = ref('')
 const selectedStatus = ref<DirectoryRemoteStatus | ''>('')
 const offset = ref(0)
 const lastRequestedOffset = ref(0)
@@ -63,7 +62,6 @@ async function load(requestedOffset = offset.value) {
         props.user.role === 'ADMIN' && selectedStatus.value
           ? selectedStatus.value
           : undefined,
-      region: region.value.trim() || undefined,
       offset: requestedOffset,
       limit: pageSize,
     })
@@ -121,7 +119,7 @@ void load()
 
     <form class="toolbar" @submit.prevent="search">
       <label class="search-field">
-        <span>搜索医院名称或唯一标识</span>
+        <span>搜索医院名称</span>
         <input
           v-model="query"
           type="search"
@@ -141,15 +139,6 @@ void load()
             {{ label }}
           </option>
         </select>
-      </label>
-      <label class="filter-field">
-        <span>区域</span>
-        <input
-          v-model="region"
-          type="search"
-          placeholder="输入区域名称"
-          maxlength="128"
-        />
       </label>
       <button class="primary-button" type="submit">搜索</button>
     </form>
@@ -217,10 +206,6 @@ void load()
           <div>
             <dt>唯一标识</dt>
             <dd>{{ hospital.external_hospital_id }}</dd>
-          </div>
-          <div>
-            <dt>区域</dt>
-            <dd>{{ hospital.region || '未提供' }}</dd>
           </div>
           <div>
             <dt>最近同步</dt>

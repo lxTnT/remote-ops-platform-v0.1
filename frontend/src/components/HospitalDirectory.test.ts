@@ -55,7 +55,6 @@ describe('HospitalDirectory', () => {
           external_hospital_id: 'external-redacted-1',
           feishu_record_id: 'record-redacted-1',
           name: '脱敏医院-一',
-          region: '测试区域',
           source_status: 'ACTIVE',
           enabled: true,
           remote_status: 'ENABLED',
@@ -85,7 +84,6 @@ describe('HospitalDirectory', () => {
           external_hospital_id: 'external-redacted-1',
           feishu_record_id: 'record-redacted-1',
           name: '脱敏医院-一',
-          region: '测试区域',
           source_status: 'ACTIVE',
           enabled: true,
           remote_status: 'ENABLED',
@@ -108,7 +106,6 @@ describe('HospitalDirectory', () => {
       external_hospital_id: `external-redacted-${index}`,
       feishu_record_id: `record-redacted-${index}`,
       name: `脱敏医院-${index}`,
-      region: '测试区域',
       source_status: 'ACTIVE',
       enabled: true,
       remote_status: 'ENABLED' as const,
@@ -122,17 +119,18 @@ describe('HospitalDirectory', () => {
     await flushPromises()
 
     await wrapper.get('input[type="search"]').setValue('医院关键词')
-    await wrapper.get('input[placeholder="输入区域名称"]').setValue('测试区域')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(listHospitals).toHaveBeenLastCalledWith(
       expect.objectContaining({
         q: '医院关键词',
-        region: '测试区域',
         offset: 0,
         limit: 20,
       }),
     )
+    expect(listHospitals.mock.calls.at(-1)?.[0]).not.toHaveProperty('region')
+    expect(wrapper.text()).toContain('搜索医院名称')
+    expect(wrapper.text()).not.toContain('区域')
 
     await wrapper.get('.pagination button:last-child').trigger('click')
     await flushPromises()
@@ -143,13 +141,50 @@ describe('HospitalDirectory', () => {
     expect(wrapper.text()).toContain('共 40 条')
   })
 
+  it('keeps duplicate hospital names visible and uses the read-only ID only for disambiguation', async () => {
+    const listHospitals = vi.fn().mockResolvedValue(
+      hospitalPage([
+        {
+          id: 'hospital-redacted-1',
+          external_hospital_id: 'external-redacted-1',
+          feishu_record_id: 'record-redacted-1',
+          name: '同名医院',
+          source_status: 'ACTIVE',
+          enabled: true,
+          remote_status: 'ENABLED' as const,
+          source_updated_at: null,
+          last_synced_at: null,
+        },
+        {
+          id: 'hospital-redacted-2',
+          external_hospital_id: 'external-redacted-2',
+          feishu_record_id: 'record-redacted-2',
+          name: '同名医院',
+          source_status: 'ACTIVE',
+          enabled: true,
+          remote_status: 'ENABLED' as const,
+          source_updated_at: null,
+          last_synced_at: null,
+        },
+      ]),
+    )
+    const wrapper = mount(HospitalDirectory, {
+      props: { api: apiWith(listHospitals), user },
+    })
+    await flushPromises()
+
+    expect(wrapper.findAll('h2')).toHaveLength(2)
+    expect(wrapper.text()).toContain('external-redacted-1')
+    expect(wrapper.text()).toContain('external-redacted-2')
+    expect(wrapper.text()).not.toContain('区域')
+  })
+
   it('keeps a full last page when the next-page probe returns an empty array', async () => {
     const page = Array.from({ length: 20 }, (_, index) => ({
       id: `hospital-redacted-${index}`,
       external_hospital_id: `external-redacted-${index}`,
       feishu_record_id: `record-redacted-${index}`,
       name: `脱敏医院-${index}`,
-      region: '测试区域',
       source_status: 'ACTIVE',
       enabled: true,
       remote_status: 'ENABLED' as const,

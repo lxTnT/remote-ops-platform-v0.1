@@ -1,0 +1,58 @@
+[CmdletBinding()]
+param()
+
+$ErrorActionPreference = 'Stop'
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+
+function Read-Repo([string]$Path) {
+    $resolved = Join-Path $repo $Path
+    if (-not (Test-Path -LiteralPath $resolved -PathType Leaf)) { throw "missing FE-005 file: $Path" }
+    return [IO.File]::ReadAllText($resolved)
+}
+
+function Require([string]$Text, [string]$Pattern, [string]$Reason) {
+    if ($Text -notmatch $Pattern) { throw "FE-005 contract missing: $Reason" }
+}
+
+$sync = Read-Repo 'backend/app/sync/service.py'
+$hospitalApi = Read-Repo 'backend/app/api/sync.py'
+$platform = Read-Repo 'frontend/src/api/platform.ts'
+$directory = Read-Repo 'frontend/src/components/HospitalDirectory.vue'
+$detail = Read-Repo 'frontend/src/components/HospitalDetail.vue'
+$env = Read-Repo '.env.example'
+$packageBuilder = Read-Repo 'tools/build-p2-003-package.ps1'
+
+Require $sync 'class FeishuHospitalFieldMapping' 'sync mapping contract'
+Require $sync '"external_hospital_id": external_id' 'sync writes core hospital fields'
+if ($sync -match '(?m)^\s*"region"\s*:') { throw 'sync mapper must not create a new region value' }
+Require $sync 'existing\.source_status' 'existing hospital update path'
+Require $hospitalApi 'HospitalResponse' 'hospital response contract'
+Require $hospitalApi 'Hospital\.name\.like\(pattern\)' 'name-only fuzzy search'
+Require $hospitalApi 'external_hospital_id' 'readonly external ID response'
+Require $platform 'listHospitals' 'frontend hospital API'
+Require $directory 'placeholder=' 'hospital name search input'
+Require $directory 'hospital\.external_hospital_id' 'readonly external ID display'
+Require $env 'FEISHU_BASE_FIELD_MAPPING' 'environment mapping'
+if ($env -match '(?i)region') { throw 'new environment template must not contain region mapping' }
+if ($platform -match '(?m)region\??:') { throw 'frontend Hospital contract must not expose region' }
+if ($hospitalApi -match '(?m)region\??:') { throw 'hospital API contract must not expose region' }
+Require $packageBuilder "ReleaseFamily = 'FE-004'" 'release family selector'
+Require $packageBuilder 'FE-005-\*\.md' 'FE-005 task inclusion'
+Require $packageBuilder 'ADR-0051-\*\.md' 'FE-005 ADR inclusion'
+Require $packageBuilder 'FE-005-remote-ops-v' 'FE-005 package name'
+
+$taskFiles = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/tasks') -Filter 'FE-005-*.md' -File)
+$runbooks = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/development') -Filter 'FE-005-*.md' -File)
+$adrs = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/adr') -Filter 'ADR-0051-*.md' -File)
+$reports = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/reports') -Filter 'FE-005-*.md' -File)
+if ($taskFiles.Count -ne 1 -or $runbooks.Count -ne 1 -or $adrs.Count -ne 1 -or $reports.Count -ne 1) {
+    throw 'FE-005 task, runbook, report and ADR must each have exactly one candidate'
+}
+foreach ($file in @($taskFiles + $runbooks + $adrs + $reports)) {
+    $relative = $file.FullName.Substring($repo.Length + 1)
+    & git -C $repo ls-files --error-unmatch -- $relative 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "FE-005 documentation is not tracked: $relative" }
+}
+
+Write-Output 'RESULT: PASS'
+Write-Output 'CHECK: FE-005 region removal and name-only search contracts'

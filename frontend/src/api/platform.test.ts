@@ -35,7 +35,7 @@ describe('browser handoff', () => {
 })
 
 describe('platform API session handling', () => {
-  it('sends hospital region and page parameters and returns server totals', async () => {
+  it('sends hospital name search and page parameters without region', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
@@ -45,13 +45,14 @@ describe('platform API session handling', () => {
 
     const page = await platformApi.listHospitals({
       q: '脱敏关键词',
-      region: '测试区域',
       offset: 20,
       limit: 20,
     })
 
-    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('region=')
-    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('offset=20')
+    const requestUrl = String(fetchMock.mock.calls[0]?.[0])
+    expect(requestUrl).toContain('q=')
+    expect(requestUrl).toContain('offset=20')
+    expect(requestUrl).not.toContain('region=')
     expect(page.total).toBe(41)
   })
 

@@ -80,7 +80,6 @@ export interface Hospital {
   external_hospital_id: string
   feishu_record_id: string | null
   name: string
-  region: string | null
   source_status: string
   enabled: boolean
   remote_status: DirectoryRemoteStatus
@@ -203,7 +202,6 @@ export interface HospitalQuery {
   enabled?: boolean
   offset?: number
   limit?: number
-  region?: string
 }
 
 export interface HospitalPage {
@@ -451,7 +449,6 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
         q: query.q,
         remote_status: query.remoteStatus,
         enabled: query.enabled,
-        region: query.region,
         offset: query.offset ?? 0,
         limit: query.limit ?? 20,
       }),

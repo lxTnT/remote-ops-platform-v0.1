@@ -306,10 +306,6 @@ watch(
               <dd>{{ hospital.feishu_record_id || '未提供' }}</dd>
             </div>
             <div>
-              <dt>区域</dt>
-              <dd>{{ hospital.region || '未提供' }}</dd>
-            </div>
-            <div>
               <dt>源状态</dt>
               <dd>{{ hospital.source_status }}</dd>
             </div>

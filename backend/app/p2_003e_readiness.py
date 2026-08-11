@@ -52,7 +52,6 @@ _MAPPING_KEYS: Final[set[str]] = {
     "record_id",
     "external_hospital_id",
     "name",
-    "region",
     "source_status",
     "source_updated_at",
 }

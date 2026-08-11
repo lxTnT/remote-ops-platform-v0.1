@@ -560,10 +560,10 @@ if (Get-Command docker -ErrorAction SilentlyContinue) {
     $customEnv = Join-Path ([System.IO.Path]::GetTempPath()) ("remote-ops-p2-003-" + [guid]::NewGuid().ToString('N') + '.env')
     try {
         Copy-Item -LiteralPath $EnvFile -Destination $customEnv
-        Add-Content -LiteralPath $customEnv -Encoding utf8 -Value 'APP_FEISHU_BASE_FIELD_MAPPING={"record_id":"custom_record_key","external_hospital_id":"custom_external_key","name":"custom_name_key","region":"custom_region_key","source_status":"custom_status_key","source_updated_at":"custom_updated_key"}'
+        Add-Content -LiteralPath $customEnv -Encoding utf8 -Value 'APP_FEISHU_BASE_FIELD_MAPPING={"record_id":"custom_record_key","external_hospital_id":"custom_external_key","name":"custom_name_key","source_status":"custom_status_key","source_updated_at":"custom_updated_key"}'
         $customRenderedComposeText = (& docker compose --project-directory $deployDir --env-file $customEnv -f $compose config 2>&1 | Out-String)
         if ($LASTEXITCODE -ne 0) { Fail 'docker compose config failed with custom Feishu field mapping' }
-        foreach ($fieldName in @('custom_record_key', 'custom_external_key', 'custom_name_key', 'custom_region_key', 'custom_status_key', 'custom_updated_key')) {
+        foreach ($fieldName in @('custom_record_key', 'custom_external_key', 'custom_name_key', 'custom_status_key', 'custom_updated_key')) {
             if ($customRenderedComposeText -notmatch [regex]::Escape($fieldName)) { Fail "rendered Compose lost custom Feishu field mapping value: $fieldName" }
         }
     } finally {

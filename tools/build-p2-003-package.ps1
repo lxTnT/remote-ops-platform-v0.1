@@ -10,10 +10,15 @@ param(
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')]
     [string]$ImageTag,
     [string]$FrontendImage,
+    [ValidateSet('FE-004', 'FE-005')]
+    [string]$ReleaseFamily = 'FE-004',
     [string]$OutputDirectory = '.\artifacts'
 )
 
 $ErrorActionPreference = 'Stop'
+if ($ReleaseFamily -eq 'FE-005' -and [string]::IsNullOrWhiteSpace($FrontendImage)) {
+    throw 'FE-005 package requires the formal frontend image path'
+}
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $outputRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot $OutputDirectory))
 $imageRoot = (Resolve-Path (Join-Path $repoRoot $ImageDirectory)).Path
@@ -166,7 +171,13 @@ try {
     # Keep source text ASCII-only here: Windows PowerShell 5.1 can decode a
     # UTF-8 script's non-ASCII path literal using the active legacy code page.
     Copy-DocsByPattern 'docs/development' 'P2-003F-*.md'
-    if (-not [string]::IsNullOrWhiteSpace($FrontendImage)) {
+    if ($ReleaseFamily -eq 'FE-005') {
+        Copy-TrackedFilesByPattern 'docs/tasks' 'FE-005-*.md'
+        Copy-DocsByPattern 'docs/development' 'FE-005-*.md'
+        Copy-DocsByPattern 'docs/adr' 'ADR-0051-*.md'
+        Copy-DocsByPattern 'docs/reports' 'FE-005-*.md'
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($FrontendImage)) {
         Copy-TrackedFilesByPattern 'docs/tasks' 'FE-004*.md'
         # FE-004 has one authoritative company entry point; do not ship the
         # historical P2-003 runbook as a competing deployment instruction.
@@ -195,13 +206,13 @@ try {
 
     [IO.File]::WriteAllText((Join-Path $stageRoot 'SOURCE-COMMIT.txt'), "$sourceCommit`n", [Text.Encoding]::ASCII)
     $readme = @(
-        $(if ([string]::IsNullOrWhiteSpace($FrontendImage)) { "# P2-003 Remote Ops delivery v$Version" } else { "# FE-004 Remote Ops delivery v$Version" }),
+        $(if ([string]::IsNullOrWhiteSpace($FrontendImage)) { "# P2-003 Remote Ops delivery v$Version" } elseif ($ReleaseFamily -eq 'FE-005') { "# FE-005 Remote Ops delivery v$Version" } else { "# FE-004 Remote Ops delivery v$Version" }),
         '',
         "Source Git commit: $sourceCommit",
         'Images are linux/amd64 offline TARs; Ubuntu does not pull or build images.',
         'Guacamole 1.6.0 remains on its separately versioned MySQL 8.0 compatibility boundary.',
         'The extension JAR, catalog, CA and all secrets are checked by preflight and are controlled company inputs.',
-        $(if ([string]::IsNullOrWhiteSpace($FrontendImage)) { 'Company Ubuntu execution: read docs/delivery/P2-003-DELIVERY-TO-COMPANY.md, then run the deploy script.' } else { 'Company Ubuntu execution: read docs/delivery/FE-004-DELIVERY-TO-COMPANY.md, then run the deploy script.' }),
+        $(if ([string]::IsNullOrWhiteSpace($FrontendImage)) { 'Company Ubuntu execution: read docs/delivery/P2-003-DELIVERY-TO-COMPANY.md, then run the deploy script.' } elseif ($ReleaseFamily -eq 'FE-005') { 'Company Ubuntu execution: read docs/development/FE-005-r5*.md, then run the deploy script.' } else { 'Company Ubuntu execution: read docs/delivery/FE-004-DELIVERY-TO-COMPANY.md, then run the deploy script.' }),
         'Company browser/Guacamole evidence is PENDING until P2-003E is executed.',
         'Do not add real credentials, hospital data, IPs, tokens, certificates or runtime logs to this package.'
     ) -join [Environment]::NewLine
@@ -218,7 +229,7 @@ try {
         } | Sort-Object
     [IO.File]::WriteAllLines($manifestPath, $manifestRows, $utf8NoBom)
 
-    $bundleName = if ([string]::IsNullOrWhiteSpace($FrontendImage)) { "P2-003-remote-ops-v$Version.zip" } else { "FE-004-remote-ops-v$Version.zip" }
+    $bundleName = if ([string]::IsNullOrWhiteSpace($FrontendImage)) { "P2-003-remote-ops-v$Version.zip" } elseif ($ReleaseFamily -eq 'FE-005') { "FE-005-remote-ops-v$Version.zip" } else { "FE-004-remote-ops-v$Version.zip" }
     $validator = Join-Path $repoRoot 'tools/validate-delivery-package.ps1'
     if (-not (Test-Path -LiteralPath $validator -PathType Leaf)) {
         throw 'Delivery package validator is unavailable'
