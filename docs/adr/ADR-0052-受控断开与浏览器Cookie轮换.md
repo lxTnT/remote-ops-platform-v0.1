@@ -1,6 +1,6 @@
 # ADR-0052 受控断开与浏览器 Cookie 轮换
 
-状态：`PROPOSED / FE-007 实现前冻结`  
+状态：`PROPOSED / FE-007 实现前冻结`
 适用范围：RemoteOps 浏览器 handoff、Gateway、Guacamole extension、Lease 生命周期
 
 ## 决策背景

@@ -37,9 +37,7 @@ class LaunchResponse(StrictModel):
 class RevokeRequest(StrictModel):
     lease_id: UUID
     launch_reference: str = Field(min_length=1, max_length=255)
-    reason: str = Field(
-        pattern="^(LEASE_RELEASED|LEASE_EXPIRED|FORCE_RELEASED|USER_DISCONNECT)$"
-    )
+    reason: str = Field(pattern="^(LEASE_RELEASED|LEASE_EXPIRED|FORCE_RELEASED|USER_DISCONNECT)$")
 
 
 class RevokeResponse(StrictModel):

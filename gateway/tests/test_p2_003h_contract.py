@@ -250,7 +250,7 @@ def test_new_redeem_rotates_legacy_guacamole_cookie_paths_before_extension_conne
     assert second.status_code == 303
     set_cookie = "\n".join(second.headers.get_list("set-cookie"))
     assert (
-        f"{service.settings.guacamole_ticket_cookie_name}=\"\";" in set_cookie
+        f'{service.settings.guacamole_ticket_cookie_name}="";' in set_cookie
         and "Path=/guacamole" in set_cookie
     )
     fresh_ticket = client.cookies.get(service.settings.guacamole_ticket_cookie_name, path="/")
@@ -271,9 +271,7 @@ def test_new_redeem_rotates_legacy_guacamole_cookie_paths_before_extension_conne
             "browser_session": client.cookies.get(service.settings.browser_cookie_name, path="/"),
             "catalog_digest": CATALOG_DIGEST,
         },
-        headers={
-            "X-Guacamole-Extension-Key": service.settings.extension_key.get_secret_value()
-        },
+        headers={"X-Guacamole-Extension-Key": service.settings.extension_key.get_secret_value()},
     )
     assert extension.status_code == 200, extension.text
 

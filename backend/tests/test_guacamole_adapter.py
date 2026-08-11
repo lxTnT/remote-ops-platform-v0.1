@@ -297,9 +297,7 @@ def test_disconnect_requires_lease_owner_and_rejects_a_second_operation_key(guac
     with _app(guacamole_db, user=operator, provider=provider, event_authorized=True) as client:
         lease = _acquire(client, environment.id)
         launch = _launch(client, str(lease["id"])).json()
-        connected = _connect(
-            client, launch, instance.guacamole_connection_id, "owner-guard-tunnel"
-        )
+        connected = _connect(client, launch, instance.guacamole_connection_id, "owner-guard-tunnel")
         assert connected.status_code == 200
         first = client.post(
             f"/api/v1/leases/{lease['id']}/disconnect",
@@ -622,9 +620,7 @@ def test_disconnect_then_release_completes_releasing_lease(guacamole_db) -> None
             client, launch, instance.guacamole_connection_id, "synthetic-session-to-disconnect"
         )
         assert connected.status_code == 200, connected.text
-    with _app(
-        guacamole_db, user=admin, provider=provider, event_authorized=True
-    ) as admin_client:
+    with _app(guacamole_db, user=admin, provider=provider, event_authorized=True) as admin_client:
         releasing = admin_client.post(
             f"/api/v1/leases/{lease['id']}/force-release",
             json={"reason": "脱敏强制释放验证", "confirmed": True},
@@ -661,8 +657,7 @@ def test_disconnect_then_release_completes_releasing_lease(guacamole_db) -> None
         assert remote_session is not None and remote_session.disconnect_reason == "network"
         loaded_lease = session.get(WorkspaceLease, uuid.UUID(str(lease["id"])))
         assert (
-            loaded_lease is not None
-            and loaded_lease.status == WorkspaceLeaseStatus.FORCE_RELEASED
+            loaded_lease is not None and loaded_lease.status == WorkspaceLeaseStatus.FORCE_RELEASED
         )
         actions = session.scalars(select(AuditLog.action)).all()
         assert "GUACAMOLE_SESSION_DISCONNECTED" in actions
