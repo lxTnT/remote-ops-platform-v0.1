@@ -88,6 +88,8 @@ Phase 0已按D-024退出：
 | FE-004C | P0 | r2补验缺陷与UX-11 | 前后端/Gateway/前端/公司执行任务 | SUPERSEDED | r3 前置实现已被 FE-004D 取代；历史失败报告保留，不再生成或执行 r3 |
 | FE-004D | P0 | r3现场缺陷与重连闭环及UX-12 | 前后端/Gateway/扩展/交付/公司执行任务 | SUPERSEDED | 本机门禁和 r4 仅作为历史证据；FE-005 新源码提交使 r4 物料失效，不得继续执行 |
 | FE-005 | P1 | 移除区域依赖与医院名称搜索 | 前后端/同步/交付/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | 区域不再影响同步、API或页面；名称包含搜索，旧配置键兼容忽略；冻结后仅允许按绑定证据生成唯一 r5 并由公司补验 |
+| FE-005A | P1 | 双租约会话冲突诊断与释放闭环 | Gateway/Guacamole/后端/公司执行任务 | LOCAL_DIAGNOSTIC_READY / COMPANY_PENDING | 本机固定拒绝原因、脱敏 tunnel hash 和 SQL 合法双租约顺序回归已通过；Lease-B 现场 409 根因、生产 JAR/Compose/MySQL 与真实 tunnel close 仍须按诊断手册复验，不放宽 fail-closed |
+| FE-006 | P1 | 前端交互一致性与工作空间申请闭环 | 前端/公司浏览器执行任务 | LOCAL_GATES_PASS / COMPANY_PENDING | 申请弹窗卸载、连接重试、目录/审计恢复、局部刷新、防重复和同步轮询已通过本机 78 tests；真实浏览器 E2E、键盘焦点和公司页面矩阵待补验 |
 
 ## 待用户提供
 
