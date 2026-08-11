@@ -109,6 +109,87 @@ describe('SyncAdmin', () => {
     expect(listSyncErrors).toHaveBeenLastCalledWith(undefined, 8, 8)
   })
 
+  it('hides historical region errors from the sync management page', async () => {
+    const firstPage = [
+      {
+        id: 'error-redacted-region',
+        sync_run_id: 'run-redacted-1',
+        feishu_record_id: 'record-redacted-region',
+        external_hospital_id: 'hospital-redacted-region',
+        field_name: 'region',
+        error_code: 'REGION_OPTION_LABEL_UNAVAILABLE',
+        message: 'Invalid source record',
+        created_at: '2026-07-31T00:00:00Z',
+      },
+      {
+        id: 'error-redacted-name',
+        sync_run_id: 'run-redacted-1',
+        feishu_record_id: 'record-redacted-name',
+        external_hospital_id: 'hospital-redacted-name',
+        field_name: 'name',
+        error_code: 'HOSPITAL_NAME_REQUIRED',
+        message: 'Invalid source record',
+        created_at: '2026-07-31T00:00:00Z',
+      },
+    ]
+    const wrapper = mount(SyncAdmin, {
+      props: {
+        api: baseApi({ listSyncErrors: vi.fn().mockResolvedValue(firstPage) }),
+        user: admin,
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('record-redacted-name')
+    expect(wrapper.text()).not.toContain('REGION_OPTION_LABEL_UNAVAILABLE')
+    expect(wrapper.text()).not.toContain('record-redacted-region')
+  })
+
+  it('keeps pagination available when a full page is filtered out', async () => {
+    const legacyPage = Array.from({ length: 8 }, (_, index) => ({
+      id: `error-redacted-region-${index}`,
+      sync_run_id: 'run-redacted-1',
+      feishu_record_id: `record-redacted-region-${index}`,
+      external_hospital_id: `hospital-redacted-region-${index}`,
+      field_name: 'region',
+      error_code: 'REGION_OPTION_LABEL_UNAVAILABLE',
+      message: 'Invalid source record',
+      created_at: '2026-07-31T00:00:00Z',
+    }))
+    const validPage = [
+      {
+        id: 'error-redacted-name-next',
+        sync_run_id: 'run-redacted-1',
+        feishu_record_id: 'record-redacted-name-next',
+        external_hospital_id: 'hospital-redacted-name-next',
+        field_name: 'name',
+        error_code: 'HOSPITAL_NAME_REQUIRED',
+        message: 'Invalid source record',
+        created_at: '2026-07-31T00:00:00Z',
+      },
+    ]
+    const listSyncErrors = vi
+      .fn()
+      .mockResolvedValueOnce(legacyPage)
+      .mockResolvedValueOnce(validPage)
+    const wrapper = mount(SyncAdmin, {
+      props: { api: baseApi({ listSyncErrors }), user: admin },
+    })
+    await flushPromises()
+
+    const pagination = wrapper.get('[aria-label="同步错误分页"]')
+    expect(pagination.text()).toContain('每页 8 条')
+    expect(
+      pagination.get('button:last-child').attributes('disabled'),
+    ).toBeUndefined()
+
+    await pagination.get('button:last-child').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('record-redacted-name-next')
+    expect(listSyncErrors).toHaveBeenLastCalledWith(undefined, 8, 8)
+  })
+
   it('keeps the current error page and shows a retry after a page request fails', async () => {
     const firstPage = Array.from({ length: 8 }, (_, index) => ({
       id: `error-redacted-${index + 1}`,

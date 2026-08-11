@@ -2,7 +2,7 @@
 
 更新时间：2026-08-11
 总体状态：Phase 0 PASS WITH FOLLOW-UP（已退出）
-当前阶段：Phase 2 — FE-005 医院目录字段收敛（本机门禁已通过；r4因源码变化失效，r5尚未生成）
+当前阶段：Phase 2 — FE-005 医院目录字段收敛（本机门禁已通过；r4因源码变化失效；发布状态以冻结提交和包内绑定证据为准）
 健康度：黄色（FE-005待双轴审查/冻结和公司补验；r4不得继续使用）
 
 ## 已完成
@@ -81,11 +81,11 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - 全部目标Windows工作空间的版本生命周期和授权盘点。
 - P2-001 公司 Ubuntu MySQL 8.4 运行时双连接竞争、迁移回归和状态检查已由用户回传 PASS；原始运行日志不回传个人仓库，保留脱敏结论和包绑定信息。
 - P2-002 本地只读实现及容器 CA 注入修复已合入主线 `331aabd`、`eb07c5c`；公司 Ubuntu 尚未取得容器内 CA/TLS、Proxmox Token、真实单 VM 刷新和快照写入的 Phase 2 现场证据，任务保持 `FOLLOW_UP`。
-- 主线 `mypy backend/app` 仍有两个既有基线类型错误（`app/core/config.py` 的 `Settings` 构造、`app/api/sync.py` 的响应类型）；本次 P2-001 未引入，需单独修复后再恢复全量类型门禁。
+- 历史记录：当时主线 `mypy backend/app` 曾有两个既有基线类型错误（`app/core/config.py` 的 `Settings` 构造、`app/api/sync.py` 的响应类型）；FE-005 当前冻结基线的 `mypy app` 已通过。
 - 历史 P2-003 r5～r9 已按各自源码变化作废；r10已完成并继续作为历史验收证据，不得与 FE-004 r4 混用。
 - 首版认证边界已按D-031更新：本地账号密码登录为首版可用入口；飞书OAuth真实登录和域账号登录延期；真实Base同步仍为首版受控验收范围。
 
-## Phase 2正在推进
+## Phase 2历史推进记录
 
 - 2026-08-11 FE-002/P2-004/FE-003 本机实现和审查完成，当前基线为 `1d863f0`：前端 47 tests、typecheck/lint/format/build 全部 PASS；后端 200 passed/11 skipped，Ruff、format、mypy 全部 PASS。三项均为 `LOCAL_DONE / COMPANY_PENDING`，未生成中间交付包。
 - 2026-08-11 FE-004A/B 本机实现、合并和双轴审查完成，当前代码基线为 `86711dd`：后端 216 passed/11 skipped、Gateway 52 passed/1 skipped、前端 60 passed，Java Maven、Ruff、mypy、typecheck、lint、format、build 均 PASS。DEF-1～DEF-4、UX-1～UX-10及普通/强制释放的Gateway→Guacamole断开闭环已纳入；状态为 `LOCAL_DONE / COMPANY_PENDING`，本记录提交后只生成一个绑定最终 SHA 的 r2。
@@ -146,7 +146,7 @@ r3 公司补验已通过部署门禁和首次连接，但 DEF-2/3/5/6、Lookup �
 
 FE-005 已完成范围确认、红测、实现和本机门禁：医院同步不再读取或解析区域，历史 `hospitals.region` 保留但不覆盖；API 和正式前端仅按医院名称包含搜索，唯一标识仅作只读消歧；目录、详情和同步管理页不再展示区域。旧 `.env` 的 `region` 映射键兼容加载但忽略，新模板不包含该键。
 
-后端 212 passed/11 skipped，前端 65 passed，Ruff、format、mypy、typecheck、lint、build、PowerShell 5.1 静态合同和 diff-check 均通过；当前状态为 `LOCAL_DONE / COMPANY_PENDING`。r4 已因 FE-005 源码变化作废，尚未生成 r5。公司补验必须使用唯一 r5，确认同步、API 响应、浏览器名称搜索、同名医院和回滚结果；不得以 r4 或现场临时修改替代证据。
+后端 212 passed/11 skipped，前端 67 passed，Ruff、format、mypy、typecheck、lint、build、PowerShell 5.1 静态合同和 diff-check 均通过；当前状态为 `LOCAL_DONE / COMPANY_PENDING`。r4 已因 FE-005 源码变化作废；唯一 r5 的有效性以冻结提交、包内 SOURCE-COMMIT/MANIFEST/JAR 和外层 SHA 复核为准。公司补验必须使用唯一 r5，确认同步、API 响应、浏览器名称搜索、同名医院和回滚结果；不得以 r4 或现场临时修改替代证据。
 
 ## 本周建议结果
 

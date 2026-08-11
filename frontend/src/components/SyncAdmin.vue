@@ -38,6 +38,13 @@ const errorMessage = ref('')
 const triggering = ref(false)
 const triggerMessage = ref('')
 
+function withoutLegacyRegionErrors(items: SyncError[]): SyncError[] {
+  return items.filter((item) => {
+    const fieldName = item.field_name?.trim().toLowerCase()
+    return fieldName !== 'region' && !item.error_code.startsWith('REGION_')
+  })
+}
+
 const statusLabels: Record<SyncRun['status'], string> = {
   RUNNING: '运行中',
   SUCCEEDED: '成功',
@@ -68,7 +75,7 @@ async function load() {
     ])
     runs.value = runResult
     hasNextRuns.value = runResult.length === runPageSize
-    errors.value = errorResult
+    errors.value = withoutLegacyRegionErrors(errorResult)
     hasNextErrors.value = errorResult.length === errorPageSize
     state.value = 'ready'
   } catch (error) {
@@ -119,7 +126,7 @@ async function loadErrorPage(requestedOffset: number) {
       errorPageError.value = '已到失败明细最后一页，当前页数据已保留。'
       return
     }
-    errors.value = result
+    errors.value = withoutLegacyRegionErrors(result)
     errorOffset.value = requestedOffset
     hasNextErrors.value = result.length === errorPageSize
   } catch (error) {
@@ -313,7 +320,7 @@ void load()
             </li>
           </ul>
           <nav
-            v-if="errors.length > 0"
+            v-if="errors.length > 0 || hasNextErrors || errorOffset > 0"
             class="pagination"
             aria-label="同步错误分页"
           >

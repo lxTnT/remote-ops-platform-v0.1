@@ -151,7 +151,12 @@ try {
     Copy-DocsByPattern 'docs/adr' 'ADR-0043-*.md'
     Copy-DocsByPattern 'docs/adr' 'ADR-0045-*.md'
     Copy-DocsByPattern 'docs/adr' 'ADR-0046-*.md'
-    if (-not [string]::IsNullOrWhiteSpace($FrontendImage)) {
+    if ($ReleaseFamily -eq 'FE-005') {
+        Copy-DocsByPattern 'docs/adr' 'ADR-0047-*.md'
+        Copy-DocsByPattern 'docs/adr' 'ADR-0048-*.md'
+        Copy-DocsByPattern 'docs/adr' 'ADR-0051-*.md'
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($FrontendImage)) {
         Copy-DocsByPattern 'docs/adr' 'ADR-0047-*.md'
         Copy-DocsByPattern 'docs/adr' 'ADR-0048-*.md'
         Copy-DocsByPattern 'docs/adr' 'ADR-0049-*.md'
@@ -170,11 +175,12 @@ try {
     Copy-DocsByPattern 'docs/tasks' 'P2-003K-*.md'
     # Keep source text ASCII-only here: Windows PowerShell 5.1 can decode a
     # UTF-8 script's non-ASCII path literal using the active legacy code page.
-    Copy-DocsByPattern 'docs/development' 'P2-003F-*.md'
+    if ($ReleaseFamily -ne 'FE-005') {
+        Copy-DocsByPattern 'docs/development' 'P2-003F-*.md'
+    }
     if ($ReleaseFamily -eq 'FE-005') {
         Copy-TrackedFilesByPattern 'docs/tasks' 'FE-005-*.md'
         Copy-DocsByPattern 'docs/development' 'FE-005-*.md'
-        Copy-DocsByPattern 'docs/adr' 'ADR-0051-*.md'
         Copy-DocsByPattern 'docs/reports' 'FE-005-*.md'
     }
     elseif (-not [string]::IsNullOrWhiteSpace($FrontendImage)) {
@@ -213,7 +219,7 @@ try {
         'Guacamole 1.6.0 remains on its separately versioned MySQL 8.0 compatibility boundary.',
         'The extension JAR, catalog, CA and all secrets are checked by preflight and are controlled company inputs.',
         $(if ([string]::IsNullOrWhiteSpace($FrontendImage)) { 'Company Ubuntu execution: read docs/delivery/P2-003-DELIVERY-TO-COMPANY.md, then run the deploy script.' } elseif ($ReleaseFamily -eq 'FE-005') { 'Company Ubuntu execution: read docs/development/FE-005-r5*.md, then run the deploy script.' } else { 'Company Ubuntu execution: read docs/delivery/FE-004-DELIVERY-TO-COMPANY.md, then run the deploy script.' }),
-        'Company browser/Guacamole evidence is PENDING until P2-003E is executed.',
+        $(if ($ReleaseFamily -eq 'FE-005') { 'Company FE-005 sync, directory and rollback evidence is PENDING until the FE-005 company runbook is executed.' } elseif ([string]::IsNullOrWhiteSpace($FrontendImage)) { 'Company browser/Guacamole evidence is PENDING until P2-003E is executed.' } else { 'Company browser/Guacamole evidence is PENDING until the current frontend company runbook is executed.' }),
         'Do not add real credentials, hospital data, IPs, tokens, certificates or runtime logs to this package.'
     ) -join [Environment]::NewLine
     [IO.File]::WriteAllText((Join-Path $stageRoot 'P2-003-DELIVERY-README.md'), $readme, $utf8NoBom)

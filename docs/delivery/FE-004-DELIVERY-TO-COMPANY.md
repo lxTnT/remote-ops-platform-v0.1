@@ -1,6 +1,6 @@
-# FE-004 正式前端总包：公司 Ubuntu 执行说明
+# FE-004 正式前端总包：公司 Ubuntu 执行说明（历史，已作废）
 
-状态：公司现场待验证（本机门禁通过后才能生成最终 ZIP）
+状态：`SUPERSEDED`。FE-004D/r4 已因 FE-005 源码变化作废；本文件不得用于公司执行，当前唯一入口是 `docs/development/FE-005-r5公司补验执行手册.md`。保留正文仅供历史追溯。
 
 本文件从总 ZIP 解压目录开始，适用于公司工作机/Ubuntu 24.04 执行端。Ubuntu 不安装 npm、不运行前端编译、不从 Registry/GitHub 下载镜像，也不在包外修改 Compose、脚本或静态文件。真实 origin、证书、CA、Token、Feishu Secret、Guacamole catalog 和 Fixture 只在公司环境创建，不能回传。
 

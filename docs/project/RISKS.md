@@ -1,6 +1,6 @@
 # 项目风险登记册
 
-更新时间：2026-08-10
+更新时间：2026-08-11
 
 概率/影响：高、中、低
 
@@ -60,19 +60,19 @@
 | R-052 | API无时区时间被浏览器按本地时间解析，页面显示偏差 | 中 | 高 | 公司 r1 证据确认多个页面时间比实际本地时间偏差，API datetime 缺少 UTC 标识 | FE-004A已统一 API 为 UTC RFC3339、前端共享时区化显示并通过多时区测试；r2 公司浏览器补验通过前保持 OPEN | OPEN |
 | R-053 | FE-004核心链路通过被误写为完整阶段验收通过 | 高 | 中 | r1 报告标题为 FINAL PASS，但 rollback/redeploy 未执行，完整管理/权限/SPA/EXPLAIN证据未逐项提供 | D-058统一为 CORE_FLOW_PASS/FOLLOW_UP_REQUIRED；FE-004A补齐原验收矩阵并取得逐项脱敏证据后才能关闭 | OPEN |
 | R-054 | force-release未完成外部会话断开，租约卡在RELEASING | 高 | 高 | r1预补测发现revoke-worker未推动租约终态，RDP连接仍可操作 | FE-004B已补齐普通/强制 revoke、Gateway session-status、Guacamole tunnel close、disconnect 双事实、worker 重试/重启和超时告警；公司r2现场证据前保持OPEN | OPEN |
-| R-055 | Feishu区域字段显示option ID而非显示文本 | 中 | 中 | 同步字段可能为单选/查找对象，当前文本化逻辑直接取出内部ID | FE-004B已增加文本/单选/查找/空值解析、未知结构脱敏回归和区域筛选；r2公司同步复验前保持OPEN | OPEN |
+| R-055 | Feishu区域字段显示option ID而非显示文本 | 中 | 中 | 历史版本曾把单选/查找字段内部ID带入展示 | D-063/ADR-0051 已移除区域同步、API和页面路径；保留本行作为历史风险，当前由 R-065 接续 | SUPERSEDED |
 | R-056 | UX建议在实现前被口头承诺但未形成验收合同 | 中 | 中 | 审计筛选、状态按钮、退出登录、区域筛选和分页体验未被原任务书逐项锁定 | D-059/FE-004B已将UX-1～UX-10逐项实现并加入测试/验收；r2公司浏览器复验前保持OPEN | OPEN |
 | R-057 | r2 revoke-worker 无可见消费证据导致 force-release/RDP 断开无法判定 | 高 | 高 | 公司 r2 报告显示 worker 运行但日志为空，3条 revoke outbox 未消费 | FE-004C 增加独立启动/claim/delivered/deferred 日志和事务快照门禁；r3公司现场复验前保持OPEN | OPEN |
-| R-058 | Feishu 区域 option ID 泄露到业务数据和界面 | 中 | 中 | r2 公司同步后区域仍为内部 `opt...` 值 | FE-004C 通过字段元数据映射显示文本，未知值拒绝持久化；r3公司同步复验前保持OPEN | OPEN |
+| R-058 | Feishu 区域 option ID 泄露到业务数据和界面 | 中 | 中 | r2 公司同步后区域仍为内部 `opt...` 值 | D-063/ADR-0051 已移除区域读取、持久化和展示；保留本行作为历史风险，当前由 R-065 接续 | SUPERSEDED |
 | R-059 | extension events 409 原因不明导致误改安全合同 | 高 | 高 | r2 仅报告“全部409”，未提供固定错误码、ticket顺序或新鲜事件证据 | FE-004C 记录路径与固定 code，不放宽预期冲突；补齐新鲜 connect/replay/disconnect 证据前保持OPEN | OPEN |
 | R-060 | RDP 新标签页缺少返回/断开控制造成操作不可恢复 | 中 | 中 | r2 新增 UX-11：handoff 后平台页没有返回工作空间或断开入口 | FE-004C 在原平台页提供内存 Window 控制和既有 release 状态机入口；r3公司浏览器复验前保持OPEN | OPEN |
-| R-061 | Gateway revoke 后 browser session 未失效导致旧 Cookie/新 lease 冲突 | 高 | 高 | r3 公司补验看到 `browser_sessions.active=1`，新连接返回 `GUACAMOLE_SESSION_CONFLICT` | FE-004D 在同一 SQL 事务失效 launch/ticket/browser session，并增加旧 session/新 lease/MySQL 回归；公司 r4 真实闭环前保持 OPEN | OPEN |
-| R-062 | Production Listener 首次连接未启动状态轮询，RDP 不会自动断开 | 高 | 高 | r3 仅有独立 scheduler 测试通过，真实 tunnel 仍需手动关闭 | FE-004D 通过真实 Listener seam 覆盖 connect→poll→close→disconnect；公司 r4 必须取得真实 Guacamole 日志和 RDP 不可操作证据 | OPEN |
-| R-063 | Feishu Lookup 区域字段无法映射显示名称，内部 ID 进入业务数据 | 中 | 中 | r3 公司同步拒绝大量 Lookup 记录或仍显示 `opt...` | FE-004D 读取真实字段元数据并仅保存显式 id→name；缺映射 fail-closed；公司需先确认 `.env` 的 region 字段映射 | OPEN |
-| R-064 | 申请成功弹窗未关闭，用户误以为连接未完成 | 中 | 中 | r3 公司反馈成功后仍停留在申请弹窗 | FE-004D 在 handoff 成功后关闭请求弹窗并加入组件回归；公司 r4 浏览器复验前保持 OPEN | OPEN |
+| R-061 | Gateway revoke 后 browser session 未失效导致旧 Cookie/新 lease 冲突 | 高 | 高 | r3 公司补验看到 `browser_sessions.active=1`，新连接返回 `GUACAMOLE_SESSION_CONFLICT` | FE-004D 在同一 SQL 事务失效 launch/ticket/browser session，并增加旧 session/新 lease/MySQL 回归；公司 FE-005/r5 真实闭环前保持 OPEN | OPEN |
+| R-062 | Production Listener 首次连接未启动状态轮询，RDP 不会自动断开 | 高 | 高 | r3 仅有独立 scheduler 测试通过，真实 tunnel 仍需手动关闭 | FE-004D 通过真实 Listener seam 覆盖 connect→poll→close→disconnect；公司 FE-005/r5 必须取得真实 Guacamole 日志和 RDP 不可操作证据 | OPEN |
+| R-063 | Feishu Lookup 区域字段无法映射显示名称，内部 ID 进入业务数据 | 中 | 中 | r3 公司同步拒绝大量 Lookup 记录或仍显示 `opt...` | D-063/ADR-0051 已移除区域读取和元数据依赖；保留本行作为历史风险，当前由 R-065 接续 | SUPERSEDED |
+| R-064 | 申请成功弹窗未关闭，用户误以为连接未完成 | 中 | 中 | r3 公司反馈成功后仍停留在申请弹窗 | FE-004D 在 handoff 成功后关闭请求弹窗并加入组件回归；公司 FE-005/r5 浏览器复验前保持 OPEN | OPEN |
 | R-065 | 区域字段与医院主数据同步耦合导致有效记录被阻塞 | 中 | 中 | Feishu 区域可能是 Lookup/opaque 值，但区域不参与 V1 远程接入；旧实现会请求元数据并产生 `REGION_*` 错误 | FE-005 完全移除同步读取、API/前端展示和区域筛选，保留历史列并兼容忽略旧配置；公司 r5 同步与名称搜索证据前保持 OPEN | OPEN |
 
-说明：R-057～R-060 属于 FE-004C 的历史风险记录，已由 R-061～R-064 接续管理；历史记录不表示已关闭。R-061～R-064 只有在公司 r4 取得脱敏现场证据后才能分别关闭，个人电脑测试不能替代该证据。
+说明：R-057～R-060 属于 FE-004C 的历史风险记录，已由 R-061～R-064 接续管理；历史记录不表示已关闭。R-061～R-064 只有在公司 FE-005/r5 取得脱敏现场证据后才能分别关闭，个人电脑测试不能替代该证据。
 
 ## 风险评审规则
 

@@ -38,6 +38,8 @@ if ($platform -match '(?m)region\??:') { throw 'frontend Hospital contract must 
 if ($hospitalApi -match '(?m)region\??:') { throw 'hospital API contract must not expose region' }
 Require $packageBuilder "ReleaseFamily = 'FE-004'" 'release family selector'
 Require $packageBuilder 'FE-005-\*\.md' 'FE-005 task inclusion'
+Require $packageBuilder 'ADR-0047-\*\.md' 'frontend deployment ADR inclusion'
+Require $packageBuilder 'ADR-0048-\*\.md' 'release lifecycle ADR inclusion'
 Require $packageBuilder 'ADR-0051-\*\.md' 'FE-005 ADR inclusion'
 Require $packageBuilder 'FE-005-remote-ops-v' 'FE-005 package name'
 
