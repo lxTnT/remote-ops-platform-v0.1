@@ -647,7 +647,12 @@ class GatewayService:
 
         ticket = self.store.find_ticket(digest(raw_ticket))
         if ticket is None:
-            raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+            raise GatewayError(
+                "GUACAMOLE_SESSION_CONFLICT",
+                "Guacamole session conflicts",
+                409,
+                diagnostic_reason="TICKET_NOT_FOUND",
+            )
         session = self.store.get_session(ticket.session_id)
         if (
             session is None

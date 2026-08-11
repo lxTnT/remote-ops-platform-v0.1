@@ -395,6 +395,35 @@ def test_extension_event_before_handoff_logs_ticket_not_consumed(caplog) -> None
     )
 
 
+def test_extension_event_with_missing_ticket_logs_ticket_not_found(caplog) -> None:
+    """An unknown opaque ticket is classified without exposing its value."""
+
+    service, _store, _control, _lease_id, _launch_reference = _issued_service()
+    client = TestClient(create_app(service.settings, configured_service=service))
+    caplog.set_level("WARNING", logger="app.errors")
+    missing_ticket = "missing-ticket-redacted"
+    response = client.post(
+        "/v1/extension/events",
+        json={
+            "browser_ticket": missing_ticket,
+            "browser_session": "missing-session-redacted",
+            "event_type": "connect",
+            "guacamole_session_id": "missing-ticket-tunnel-redacted",
+            "disconnect_reason": "",
+        },
+        headers={"X-Guacamole-Extension-Key": service.settings.extension_key.get_secret_value()},
+    )
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "GUACAMOLE_SESSION_CONFLICT"
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        message == "EXTENSION_EVENT_REJECTED reason=TICKET_NOT_FOUND"
+        for message in messages
+    )
+    assert all(missing_ticket not in message for message in messages)
+
+
 def test_extension_session_status_is_authenticated_narrow_and_tracks_revocation() -> None:
     service, _store, _control, lease_id, launch_reference = _issued_service()
     client = TestClient(create_app(service.settings, configured_service=service))
