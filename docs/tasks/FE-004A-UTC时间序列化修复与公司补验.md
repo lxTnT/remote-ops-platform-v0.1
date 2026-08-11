@@ -49,6 +49,8 @@ FE-004 r1 已在公司 Ubuntu 完成部署门禁和正式 Vue 前端到 RDP 的�
 
 ## 公司补验标准
 
+r1 范围冻结前的预补测按 `docs/development/FE-004-r1预补测执行手册.md` 执行，结果只能标记为 `R1 PRE-VALIDATION / NOT FINAL ACCEPTANCE`；其 PASS 项仍须在 r2 重新验证。
+
 1. 核对 r2 ZIP SHA、`SOURCE-COMMIT`、八镜像 Manifest、镜像 revision 和 JAR 绑定一致。
 2. 从新目录执行 preflight、load-images、deploy、status 和 validate，全程无包外修改。
 3. 在浏览器核对我的会话、医院目录、同步记录、管理员看板和审计日志的同一事件时间均为正确本地时间。
