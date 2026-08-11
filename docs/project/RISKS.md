@@ -66,6 +66,10 @@
 | R-058 | Feishu 区域 option ID 泄露到业务数据和界面 | 中 | 中 | r2 公司同步后区域仍为内部 `opt...` 值 | FE-004C 通过字段元数据映射显示文本，未知值拒绝持久化；r3公司同步复验前保持OPEN | OPEN |
 | R-059 | extension events 409 原因不明导致误改安全合同 | 高 | 高 | r2 仅报告“全部409”，未提供固定错误码、ticket顺序或新鲜事件证据 | FE-004C 记录路径与固定 code，不放宽预期冲突；补齐新鲜 connect/replay/disconnect 证据前保持OPEN | OPEN |
 | R-060 | RDP 新标签页缺少返回/断开控制造成操作不可恢复 | 中 | 中 | r2 新增 UX-11：handoff 后平台页没有返回工作空间或断开入口 | FE-004C 在原平台页提供内存 Window 控制和既有 release 状态机入口；r3公司浏览器复验前保持OPEN | OPEN |
+| R-061 | Gateway revoke 后 browser session 未失效导致旧 Cookie/新 lease 冲突 | 高 | 高 | r3 公司补验看到 `browser_sessions.active=1`，新连接返回 `GUACAMOLE_SESSION_CONFLICT` | FE-004D 在同一 SQL 事务失效 launch/ticket/browser session，并增加旧 session/新 lease/MySQL 回归；公司 r4 真实闭环前保持 OPEN | OPEN |
+| R-062 | Production Listener 首次连接未启动状态轮询，RDP 不会自动断开 | 高 | 高 | r3 仅有独立 scheduler 测试通过，真实 tunnel 仍需手动关闭 | FE-004D 通过真实 Listener seam 覆盖 connect→poll→close→disconnect；公司 r4 必须取得真实 Guacamole 日志和 RDP 不可操作证据 | OPEN |
+| R-063 | Feishu Lookup 区域字段无法映射显示名称，内部 ID 进入业务数据 | 中 | 中 | r3 公司同步拒绝大量 Lookup 记录或仍显示 `opt...` | FE-004D 读取真实字段元数据并仅保存显式 id→name；缺映射 fail-closed；公司需先确认 `.env` 的 region 字段映射 | OPEN |
+| R-064 | 申请成功弹窗未关闭，用户误以为连接未完成 | 中 | 中 | r3 公司反馈成功后仍停留在申请弹窗 | FE-004D 在 handoff 成功后关闭请求弹窗并加入组件回归；公司 r4 浏览器复验前保持 OPEN | OPEN |
 
 ## 风险评审规则
 

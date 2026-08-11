@@ -2,8 +2,8 @@
 
 更新时间：2026-08-11
 总体状态：Phase 0 PASS WITH FOLLOW-UP（已退出）
-当前阶段：Phase 2 — 正式前端缺陷与体验闭环（FE-004C本机完成；r2已失效，r3已生成待公司补验）
-健康度：黄色（r2核心部署与体验大部分通过，但DEF-2/3/4/5未关闭；UX-11已纳入FE-004C）
+当前阶段：Phase 2 — 正式前端缺陷与体验闭环（FE-004D本机完成；r3已失效，r4待冻结生成并由公司补验）
+健康度：黄色（r3现场补验仍失败；r4本机修复和门禁通过，尚无公司现场证据）
 
 ## 已完成
 
@@ -82,7 +82,7 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - P2-001 公司 Ubuntu MySQL 8.4 运行时双连接竞争、迁移回归和状态检查已由用户回传 PASS；原始运行日志不回传个人仓库，保留脱敏结论和包绑定信息。
 - P2-002 本地只读实现及容器 CA 注入修复已合入主线 `331aabd`、`eb07c5c`；公司 Ubuntu 尚未取得容器内 CA/TLS、Proxmox Token、真实单 VM 刷新和快照写入的 Phase 2 现场证据，任务保持 `FOLLOW_UP`。
 - 主线 `mypy backend/app` 仍有两个既有基线类型错误（`app/core/config.py` 的 `Settings` 构造、`app/api/sync.py` 的响应类型）；本次 P2-001 未引入，需单独修复后再恢复全量类型门禁。
-- 历史 r5～r8 已作废；r9仅保留`PASS WITH EXCEPTION`功能证据，不是有效洁净包。当前必须完成P2-003K并按最新冻结提交生成唯一r10；旧包验收结果只作为历史证据。
+- 历史 P2-003 r5～r9 已按各自源码变化作废；r10已完成并继续作为历史验收证据，不得与 FE-004 r4 混用。
 - 首版认证边界已按D-031更新：本地账号密码登录为首版可用入口；飞书OAuth真实登录和域账号登录延期；真实Base同步仍为首版受控验收范围。
 
 ## Phase 2正在推进
@@ -134,14 +134,22 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - 2026-08-11 公司回传 r10 脱敏报告及补验报告已审查：包 SHA/冻结提交匹配，preflight/load-images/deploy/status/validate、同步、PVE、readiness、API/Gateway/Guacamole/RDP、事件、release/force-release、错误请求拒绝、Gateway 超时/TLS/重启、rollback/redeploy 全部 PASS；无包外修改。P2-003E/P2-003K 验收完成。Windows 测试 VM 的 `ignore-cert=true` 仍按 D-054 保留为受控例外，R-045/R-048 不关闭。
 - 2026-08-11 FE-004 r2 公司补验结论为 `FAIL`：部署/源码绑定和核心链路通过，但 revoke-worker 无可见消费证据、RDP 主动断开未闭环、区域仍显示 option ID，extension events 被报告为全部409。已创建 FE-004C；本机修复和 UX-11 完成前不得生成或传输 r3。409 必须以固定错误码和新鲜 ticket 顺序诊断，不得放宽 fail-closed 校验。
 
+## FE-004D 当前权威状态（2026-08-11）
+
+r3 公司补验已通过部署门禁和首次连接，但 DEF-2/3/5/6、Lookup 区域显示和 UX-12 仍失败；r3 仅保留为失败历史证据。FE-004D 已修复 Gateway 事务中的 browser session 失效、真实 Listener 首次轮询注册、释放后新 lease/新 session 连接、Lookup 元数据映射和成功申请弹窗关闭。
+
+本机门禁：Backend 231 passed/11 skipped；Gateway 56 passed/2 skipped；Frontend 64 passed；Ruff、format、mypy、typecheck、lint、build、Java Maven、MySQL 8.4 生命周期探针和部署静态/负向门禁均 PASS。当前状态为 `LOCAL_DONE / COMPANY_PENDING`。
+
+尚未生成 r4；必须先完成双轴复审和台账/手册冻结，再从最终完整 SHA 只生成一个包。公司需按 r4 手册重新部署，验证真实 Guacamole tunnel 自动关闭、disconnect、`browser_sessions.active=0`、新 lease 首次 connect 2xx、Lookup 显示文本和 UX-12。历史 r3 不得继续使用。
+
 ## 本周建议结果
 
 - 完成 P2-001 本地实现、审查、自动化验证及公司 MySQL 8.4 现场门禁。
 - P2-003 已完成 r10 公司洁净验收，保持 r10 证据和运行目录可追溯；R-045/R-048 跟踪受信任证书部署后移除 `ignore-cert`。FE-004C 已重新冻结并生成唯一 r3，等待公司补验。
 - 持续维护 D-024 FOLLOW-UP、P2-002/P2-003 外部适配器门禁和正式上架网络复验清单。
 
-## FE-004C 当前状态
+## FE-004C 历史状态（已被 FE-004D 取代）
 
 - r2 公司补验结果为 `FAIL`，但 PACKAGE/SOURCE/PREFLIGHT/DEPLOY/VALIDATE 及核心部署链路均通过；失败集中在 DEF-2/3/4/5。
 - FE-004C 已在个人电脑完成 worker 可观测性与事务快照、Feishu option 显示文本映射、extension 409 固定码诊断和 UX-11 新标签页控制；后端 222 passed/11 skipped、Gateway 52 passed/1 skipped、前端 63 passed，当前 `LOCAL_DONE / COMPANY_PENDING`。
-- r2 因本次源码变化失效；代码、测试、台账、知识库和公司补验手册已冻结，唯一 r3 已生成并绑定当前冻结 SHA，尚未取得公司现场证据。
+- r2 因本次源码变化失效；r3 也因本次 FE-004D 源码变化失效，相关报告仅保留为历史证据。

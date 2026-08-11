@@ -150,6 +150,7 @@ try {
         Copy-DocsByPattern 'docs/adr' 'ADR-0047-*.md'
         Copy-DocsByPattern 'docs/adr' 'ADR-0048-*.md'
         Copy-DocsByPattern 'docs/adr' 'ADR-0049-*.md'
+        Copy-DocsByPattern 'docs/adr' 'ADR-0050-*.md'
     }
     Copy-DocsByPattern 'docs/tasks' 'P2-003A-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003B-*.md'
@@ -171,6 +172,7 @@ try {
         # historical P2-003 runbook as a competing deployment instruction.
         Copy-DocsByPattern 'docs/development' 'FE-004-*.md' 'FE-004-r1*'
         Copy-DocsByPattern 'docs/development' 'FE-004C-*.md'
+        Copy-DocsByPattern 'docs/development' 'FE-004D-*.md'
         Copy-DocsByPattern 'docs/delivery' 'FE-004-DELIVERY-TO-COMPANY.md'
         Copy-DocsByPattern 'docs/reports' 'FE-004-*.md'
     }
