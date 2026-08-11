@@ -96,7 +96,7 @@ R-045/R-048 保持 `OPEN`：Windows 测试 VM 仍使用 D-054 限定的 `ignore-
 ## 2026-08-12：FE-005A/FE-006 当前风险覆盖
 
 FE-005A 的本机结果仅是脱敏诊断和 Gateway SQL 合法双租约顺序回归；Lease-B 409 根因、生产
-JAR/Compose/MySQL 探针和真实 tunnel close 仍由 R-066 跟踪。FE-006 的 81 个前端测试、类型、
+JAR/Compose/MySQL 探针和真实 tunnel close 仍由 R-066 跟踪。FE-006 的 84 个前端测试、类型、
 Lint、格式和构建已通过，但真实浏览器、焦点、window.open、返回历史和公司页面矩阵仍由 R-067
 跟踪。两项风险均保持 OPEN，不能用个人电脑证据替代公司回传。
 
