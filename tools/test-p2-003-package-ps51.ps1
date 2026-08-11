@@ -9,6 +9,15 @@ $text = [IO.File]::ReadAllText($builder)
 if (-not $text.Contains("Copy-DocsByPattern 'docs/development' 'P2-003F-*.md'")) {
     throw 'P2-003F company runbook is not selected through the ASCII-only unique matcher'
 }
+if (-not $text.Contains("Copy-DocsByPattern 'docs/development' 'FE-004-*.md' 'FE-004-r1*'")) {
+    throw 'FE-004 authoritative runbook selection does not exclude the r1 pre-validation manual'
+}
+if (-not $text.Contains("Copy-TrackedFilesByPattern 'docs/tasks' 'FE-004*.md'")) {
+    throw 'FE-004A/B task files are not selected through an ASCII-only tracked matcher'
+}
+if (-not $text.Contains("Copy-DocsByPattern 'docs/adr' 'ADR-0048-*.md'")) {
+    throw 'ADR-0048 release lifecycle boundary is not included in the FE-004 package'
+}
 if ($text.Contains("Copy-TrackedFile 'docs/development/P2-003F-")) {
     throw 'P2-003F company runbook uses a source-level path literal'
 }
@@ -108,6 +117,22 @@ if ($matches.Count -ne 1) {
 $relative = $matches[0].FullName.Substring($repoRoot.Length + 1)
 git -C $repoRoot ls-files --error-unmatch -- $relative | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'P2-003F development runbook is not tracked' }
+
+$feRunbooks = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'docs/development') -File |
+    Where-Object { $_.Name -like 'FE-004-*.md' -and $_.Name -notlike 'FE-004-r1*' })
+if ($feRunbooks.Count -ne 1) {
+    throw "Expected exactly one FE-004 authoritative development runbook; found $($feRunbooks.Count)"
+}
+$feTasks = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'docs/tasks') -File |
+    Where-Object { $_.Name -like 'FE-004*.md' })
+if ($feTasks.Count -lt 3) {
+    throw "Expected FE-004, FE-004A and FE-004B task files; found $($feTasks.Count)"
+}
+foreach ($feFile in $feTasks) {
+    $feRelative = $feFile.FullName.Substring($repoRoot.Length + 1)
+    git -C $repoRoot ls-files --error-unmatch -- $feRelative | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "FE-004 task file is not tracked: $feRelative" }
+}
 
 Write-Output 'RESULT: PASS'
 Write-Output 'CHECK: Windows PowerShell 5.1 ASCII-only P2-003F runbook resolution'

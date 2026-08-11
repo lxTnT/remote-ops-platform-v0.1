@@ -47,15 +47,32 @@ function Copy-TrackedFile {
 }
 
 function Copy-DocsByPattern {
-    param([string]$RelativeRoot, [string]$Pattern)
+    param([string]$RelativeRoot, [string]$Pattern, [string]$ExcludePattern = '')
     $root = Join-Path $repoRoot $RelativeRoot
     $matches = @(Get-ChildItem -LiteralPath $root -Recurse -File |
-        Where-Object { $_.Name -like $Pattern })
+        Where-Object {
+            $_.Name -like $Pattern -and
+            ([string]::IsNullOrWhiteSpace($ExcludePattern) -or $_.Name -notlike $ExcludePattern)
+        })
     if ($matches.Count -ne 1) { throw "Expected one documentation file matching $Pattern; found $($matches.Count)" }
     $relative = $matches[0].FullName.Substring($repoRoot.Length + 1)
     git -C $repoRoot ls-files --error-unmatch -- $relative | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Documentation match is not tracked: $RelativeRoot/$Pattern" }
     Copy-TrackedFile $relative
+}
+
+function Copy-TrackedFilesByPattern {
+    param([string]$RelativeRoot, [string]$Pattern)
+    $root = Join-Path $repoRoot $RelativeRoot
+    $matches = @(Get-ChildItem -LiteralPath $root -Recurse -File |
+        Where-Object { $_.Name -like $Pattern })
+    if ($matches.Count -eq 0) { throw "Expected at least one tracked file matching $RelativeRoot/$Pattern" }
+    foreach ($match in $matches) {
+        $relative = $match.FullName.Substring($repoRoot.Length + 1)
+        git -C $repoRoot ls-files --error-unmatch -- $relative | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Documentation match is not tracked: $relative" }
+        Copy-TrackedFile $relative
+    }
 }
 
 function Normalize-DeploymentText {
@@ -129,7 +146,10 @@ try {
     Copy-DocsByPattern 'docs/adr' 'ADR-0043-*.md'
     Copy-DocsByPattern 'docs/adr' 'ADR-0045-*.md'
     Copy-DocsByPattern 'docs/adr' 'ADR-0046-*.md'
-    if (-not [string]::IsNullOrWhiteSpace($FrontendImage)) { Copy-DocsByPattern 'docs/adr' 'ADR-0047-*.md' }
+    if (-not [string]::IsNullOrWhiteSpace($FrontendImage)) {
+        Copy-DocsByPattern 'docs/adr' 'ADR-0047-*.md'
+        Copy-DocsByPattern 'docs/adr' 'ADR-0048-*.md'
+    }
     Copy-DocsByPattern 'docs/tasks' 'P2-003A-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003B-*.md'
     Copy-DocsByPattern 'docs/tasks' 'P2-003C-*.md'
@@ -145,9 +165,10 @@ try {
     # UTF-8 script's non-ASCII path literal using the active legacy code page.
     Copy-DocsByPattern 'docs/development' 'P2-003F-*.md'
     if (-not [string]::IsNullOrWhiteSpace($FrontendImage)) {
+        Copy-TrackedFilesByPattern 'docs/tasks' 'FE-004*.md'
         # FE-004 has one authoritative company entry point; do not ship the
         # historical P2-003 runbook as a competing deployment instruction.
-        Copy-DocsByPattern 'docs/development' 'FE-004-*.md'
+        Copy-DocsByPattern 'docs/development' 'FE-004-*.md' 'FE-004-r1*'
         Copy-DocsByPattern 'docs/delivery' 'FE-004-DELIVERY-TO-COMPANY.md'
         Copy-DocsByPattern 'docs/reports' 'FE-004-*.md'
     }
