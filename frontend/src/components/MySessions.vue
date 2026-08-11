@@ -45,9 +45,7 @@ let disconnectReturnFocus: HTMLElement | null = null
 
 const hasActiveLeases = computed(() =>
   leases.value.some((lease) =>
-    ['LEASED', 'IN_USE', 'DISCONNECTING', 'DISCONNECTED', 'RELEASING'].includes(
-      lease.status,
-    ),
+    ['LEASED', 'IN_USE', 'DISCONNECTED', 'RELEASING'].includes(lease.status),
   ),
 )
 
@@ -73,7 +71,6 @@ function statusLabel(status: WorkspaceLease['status']): string {
   return {
     LEASED: '已占用',
     IN_USE: '连接中',
-    DISCONNECTING: '断开中',
     DISCONNECTED: '已断开（可重连）',
     RELEASING: '释放中',
     RELEASED: '已释放',
@@ -83,13 +80,14 @@ function statusLabel(status: WorkspaceLease['status']): string {
 }
 
 function canEnter(lease: WorkspaceLease): boolean {
-  return ['LEASED', 'IN_USE', 'DISCONNECTED'].includes(lease.status)
+  return (
+    ['LEASED', 'IN_USE', 'DISCONNECTED'].includes(lease.status) &&
+    !isDisconnecting(lease)
+  )
 }
 
 function isDisconnecting(lease: WorkspaceLease): boolean {
-  return (
-    lease.status === 'DISCONNECTING' || Boolean(lease.disconnect_requested_at)
-  )
+  return Boolean(lease.disconnect_requested_at)
 }
 
 function canDisconnect(lease: WorkspaceLease): boolean {
@@ -98,6 +96,13 @@ function canDisconnect(lease: WorkspaceLease): boolean {
 
 function canRelease(lease: WorkspaceLease): boolean {
   return ['LEASED', 'DISCONNECTED'].includes(lease.status)
+}
+
+function canRenew(lease: WorkspaceLease): boolean {
+  return (
+    !isDisconnecting(lease) &&
+    ['LEASED', 'IN_USE', 'DISCONNECTED'].includes(lease.status)
+  )
 }
 
 const pageNumber = computed(() => Math.floor(offset.value / pageSize) + 1)
@@ -189,7 +194,7 @@ async function enter(lease: WorkspaceLease) {
 }
 
 async function renew(lease: WorkspaceLease) {
-  if (working.value.has(lease.id)) return
+  if (isDisconnecting(lease) || working.value.has(lease.id)) return
   setWorking(lease.id, true)
   actionError.value = ''
   try {
@@ -478,7 +483,7 @@ onBeforeUnmount(() => {
             }}
           </button>
           <button
-            v-if="['LEASED', 'IN_USE', 'DISCONNECTED'].includes(lease.status)"
+            v-if="canRenew(lease)"
             class="secondary-button"
             type="button"
             :disabled="working.has(lease.id)"

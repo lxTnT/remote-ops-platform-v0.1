@@ -260,10 +260,11 @@ describe('MySessions', () => {
     )
   })
 
-  it('keeps a server-provided disconnecting state after loading without a handoff window', async () => {
+  it('keeps a server-provided disconnect request disabled until its witness arrives', async () => {
     const disconnecting = {
       ...activeLease,
-      status: 'DISCONNECTING' as const,
+      status: 'IN_USE' as const,
+      disconnect_requested_at: '2026-08-11T04:00:00Z',
     }
     const wrapper = mount(MySessions, {
       props: {
@@ -280,11 +281,21 @@ describe('MySessions', () => {
     })
     await flushPromises()
 
-    expect(wrapper.text()).toContain('断开中')
+    expect(wrapper.text()).toContain('连接中')
     const disconnectingButton = wrapper
       .findAll('button')
       .find((button) => button.text() === '断开中…')
     expect(disconnectingButton?.attributes('disabled')).toBeDefined()
+    expect(
+      wrapper
+        .findAll('button')
+        .some((button) => button.text() === '续用 4 小时'),
+    ).toBe(false)
+    expect(
+      wrapper
+        .findAll('button')
+        .some((button) => ['进入工作空间', '重连'].includes(button.text())),
+    ).toBe(false)
   })
 
   it('reuses the reconnect attempt id when a failed connection is retried', async () => {

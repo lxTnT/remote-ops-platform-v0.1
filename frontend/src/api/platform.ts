@@ -34,7 +34,6 @@ export type WorkspaceInstanceStatus =
 export type WorkspaceLeaseStatus =
   | 'LEASED'
   | 'IN_USE'
-  | 'DISCONNECTING'
   | 'DISCONNECTED'
   | 'RELEASING'
   | 'RELEASED'
