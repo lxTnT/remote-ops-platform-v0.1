@@ -179,7 +179,14 @@ onMounted(async () => {
         <div>
           <p class="eyebrow">工作空间申请</p>
           <h2 id="workspace-request-title">{{ environment.name }}</h2>
-          <p v-if="requestState !== 'EDITING'" class="notice" role="status">
+          <p
+            v-if="requestState !== 'EDITING'"
+            class="notice"
+            :class="{ 'error-notice': requestState === 'CONNECT_FAILED' }"
+            role="status"
+            aria-live="polite"
+            data-testid="workspace-request-status"
+          >
             {{ stateMessage[requestState] }}
           </p>
           <p class="muted">
@@ -231,7 +238,12 @@ onMounted(async () => {
             <option :value="480">8 小时</option>
           </select>
         </label>
-        <p v-if="errorMessage" class="form-error" role="alert">
+        <p
+          v-if="errorMessage"
+          class="form-error"
+          role="alert"
+          data-testid="workspace-connection-failure"
+        >
           {{ errorMessage }}
         </p>
         <div class="form-actions">

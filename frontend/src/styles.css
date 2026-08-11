@@ -253,6 +253,27 @@ h3 {
 .secondary-button:hover {
   background: #edf6f4;
 }
+.danger-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid #e5c0bc;
+  color: #8f3c35;
+  background: #fff;
+}
+.danger-button:hover:not(:disabled) {
+  border-color: #c7867e;
+  background: #fff1ef;
+}
+.primary-button.danger-button {
+  border-color: #a23b32;
+  color: #fff;
+  background: #b34a40;
+}
+.primary-button.danger-button:hover:not(:disabled) {
+  border-color: #8f3c35;
+  background: #8f3c35;
+}
 .compact-button {
   padding: 9px 12px;
   font-size: 0.84rem;
@@ -320,6 +341,10 @@ h3 {
 }
 .status-paused,
 .status-maintenance {
+  color: #86502b;
+  background: #ffede0;
+}
+.status-disconnecting {
   color: #86502b;
   background: #ffede0;
 }
@@ -451,6 +476,19 @@ h3 {
 .session-actions .danger-button {
   color: #8f3c35;
   border-color: #e5c0bc;
+}
+.handoff-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid #edf2f0;
+}
+.handoff-actions .muted {
+  flex: 1 0 100%;
+  font-size: 0.8rem;
 }
 .workspace-request-modal {
   width: min(720px, 100%);

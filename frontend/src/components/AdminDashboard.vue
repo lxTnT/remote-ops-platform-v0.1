@@ -465,7 +465,7 @@ void load()
               取消
             </button>
             <button
-              class="danger-button"
+              class="secondary-button danger-button"
               type="submit"
               :disabled="releaseSubmitting"
             >

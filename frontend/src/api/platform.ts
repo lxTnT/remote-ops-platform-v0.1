@@ -34,6 +34,7 @@ export type WorkspaceInstanceStatus =
 export type WorkspaceLeaseStatus =
   | 'LEASED'
   | 'IN_USE'
+  | 'DISCONNECTING'
   | 'DISCONNECTED'
   | 'RELEASING'
   | 'RELEASED'
@@ -132,6 +133,8 @@ export interface WorkspaceLease {
   last_activity_at: string | null
   released_at: string | null
   release_reason: string | null
+  /** Set while a user disconnect command is waiting for its witness event. */
+  disconnect_requested_at?: string | null
   version: number
   hospital_name?: string | null
   environment_name?: string | null
@@ -156,6 +159,10 @@ export interface LeaseRenewInput {
   duration_minutes: number
   idempotency_key: string
   expected_end_at?: string | null
+}
+
+export interface LeaseDisconnectInput {
+  idempotency_key: string
 }
 
 export interface GuacamoleLaunch {
@@ -372,6 +379,10 @@ export interface PlatformApi {
   ): Promise<WorkspaceLease>
   listMyLeases(offset?: number, limit?: number): Promise<WorkspaceLeasePage>
   renewLease(leaseId: string, input: LeaseRenewInput): Promise<WorkspaceLease>
+  disconnectLease(
+    leaseId: string,
+    input: LeaseDisconnectInput,
+  ): Promise<WorkspaceLease>
   releaseLease(leaseId: string): Promise<WorkspaceLease>
   launchLease(leaseId: string, idempotencyKey: string): Promise<GuacamoleLaunch>
   redeemBrowserLaunch(
@@ -514,6 +525,12 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
   renewLease: (leaseId, input) =>
     request<WorkspaceLease>(
       `/api/v1/leases/${encodeURIComponent(leaseId)}/renew`,
+      { method: 'POST', body: JSON.stringify(input) },
+    ),
+
+  disconnectLease: (leaseId, input) =>
+    request<WorkspaceLease>(
+      `/api/v1/leases/${encodeURIComponent(leaseId)}/disconnect`,
       { method: 'POST', body: JSON.stringify(input) },
     ),
 

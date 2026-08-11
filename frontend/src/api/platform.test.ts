@@ -195,4 +195,28 @@ describe('platform API session handling', () => {
       JSON.parse((fetchMock.mock.calls[2]?.[1] as RequestInit).body as string),
     ).toEqual({ reconnect_attempt_id: 'stable-attempt-redacted' })
   })
+
+  it('sends user disconnect as a separate idempotent lease command', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ id: 'lease-redacted-1', status: 'DISCONNECTING' }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await platformApi.disconnectLease('lease-redacted-1', {
+      idempotency_key: 'disconnect-operation-redacted',
+    })
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v1/leases/lease-redacted-1/disconnect',
+      expect.objectContaining({
+        method: 'POST',
+        credentials: 'include',
+        body: JSON.stringify({
+          idempotency_key: 'disconnect-operation-redacted',
+        }),
+      }),
+    )
+  })
 })

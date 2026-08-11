@@ -56,6 +56,7 @@ function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
     }),
     listMyLeases: vi.fn(),
     renewLease: vi.fn(),
+    disconnectLease: vi.fn(),
     releaseLease: vi.fn(),
     launchLease: vi.fn().mockResolvedValue({
       lease_id: 'lease-redacted-1',

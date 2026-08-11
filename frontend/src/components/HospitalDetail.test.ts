@@ -65,6 +65,7 @@ function apiWith(detail: PlatformApi['getHospital']): PlatformApi {
     acquireLease: vi.fn(),
     listMyLeases: vi.fn().mockResolvedValue([]),
     renewLease: vi.fn(),
+    disconnectLease: vi.fn(),
     releaseLease: vi.fn(),
     launchLease: vi.fn(),
     redeemBrowserLaunch: vi.fn(),
@@ -325,6 +326,9 @@ describe('HospitalDetail', () => {
 
     expect(api.acquireLease).toHaveBeenCalledOnce()
     expect(wrapper.text()).toContain('租约已保留')
+    expect(
+      wrapper.find('[data-testid="workspace-connection-failure"]').exists(),
+    ).toBe(true)
     await wrapper.get('.workspace-request-modal form').trigger('submit')
     await flushPromises()
 

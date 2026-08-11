@@ -26,6 +26,18 @@ describe('workspaceErrorMessage', () => {
     ).toBe('当前工作空间状态发生变化，请刷新后重试。')
   })
 
+  it('maps disconnect lifecycle conflicts to stable recovery guidance', () => {
+    expect(
+      workspaceErrorMessage(
+        new ApiError(
+          409,
+          'LEASE_DISCONNECT_IN_PROGRESS',
+          'private upstream detail',
+        ),
+      ),
+    ).toBe('远程桌面正在断开，请稍后刷新状态。')
+  })
+
   it('creates a UUID-shaped stable key for Gateway reconnect retries', () => {
     sessionStorage.clear()
     clearEnterOperationKey('lease-redacted')

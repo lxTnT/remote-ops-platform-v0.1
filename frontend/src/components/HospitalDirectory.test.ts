@@ -34,6 +34,7 @@ function apiWith(listHospitals: PlatformApi['listHospitals']): PlatformApi {
     acquireLease: vi.fn(),
     listMyLeases: vi.fn().mockResolvedValue([]),
     renewLease: vi.fn(),
+    disconnectLease: vi.fn(),
     releaseLease: vi.fn(),
     launchLease: vi.fn(),
     redeemBrowserLaunch: vi.fn(),

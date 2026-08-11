@@ -3,6 +3,7 @@ import { createUuid } from '@/uuid'
 
 const ACTIVE_LEASE_KEY = 'remote-ops-active-lease-id'
 const enterOperationKeys = new Map<string, string>()
+const disconnectOperationKeys = new Map<string, string>()
 
 export function createIdempotencyKey(prefix: string): string {
   return `${prefix}:${createUuid()}`
@@ -46,12 +47,31 @@ export function clearEnterOperationKey(leaseId: string): void {
   enterOperationKeys.delete(leaseId)
 }
 
+/**
+ * Keep a single disconnect intent for a lease while the control request is
+ * retried.  The key is deliberately memory-only: it is an idempotency value,
+ * not a browser credential, and the server remains the source of truth after
+ * a refresh.
+ */
+export function getOrCreateDisconnectOperationKey(leaseId: string): string {
+  const existing = disconnectOperationKeys.get(leaseId)
+  if (existing) return existing
+  const created = createIdempotencyKey('lease-disconnect')
+  disconnectOperationKeys.set(leaseId, created)
+  return created
+}
+
+export function clearDisconnectOperationKey(leaseId: string): void {
+  disconnectOperationKeys.delete(leaseId)
+}
+
 /** Clear all non-credential state that must not cross authenticated users. */
 export function clearWorkspaceState(): void {
   if (typeof sessionStorage !== 'undefined') {
     sessionStorage.removeItem(ACTIVE_LEASE_KEY)
   }
   enterOperationKeys.clear()
+  disconnectOperationKeys.clear()
 }
 
 /**
@@ -98,6 +118,9 @@ export function workspaceErrorMessage(error: unknown): string {
     LEASE_FORBIDDEN: '当前账号无权操作该会话。',
     LEASE_NOT_ACTIVE: '会话已结束，请重新申请工作空间。',
     LEASE_STATE_CONFLICT: '会话当前状态不支持该操作。',
+    LEASE_DISCONNECT_REQUIRED: '远程桌面仍在连接中，请先断开连接后再释放租约。',
+    LEASE_DISCONNECT_IN_PROGRESS: '远程桌面正在断开，请稍后刷新状态。',
+    LEASE_SESSION_NOT_ACTIVE: '当前没有可断开的远程桌面连接。',
     LEASE_DURATION_INVALID: '预计时长不在允许范围内。',
     LEASE_IDEMPOTENCY_KEY_REUSED: '本次操作参数已变化，请重新发起操作。',
     GUACAMOLE_UNAVAILABLE: '远程桌面服务暂时不可用，请稍后重试。',
