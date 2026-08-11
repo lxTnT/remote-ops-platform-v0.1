@@ -82,7 +82,7 @@ Phase 0已按D-024退出：
 | FE-002 | P0 | 普通用户工作空间前端闭环 | Phase 2前端/后端集成任务 | LOCAL_DONE / COMPANY_PENDING | 本机功能、分页、稳定幂等和错误脱敏已通过；待 FE-004D/r4 公司浏览器矩阵复验 |
 | P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | LOCAL_DONE / COMPANY_PENDING | 本机看板、审计、分页、权限、强制释放和 EXPLAIN 相关契约已通过；待 r4 公司复验 |
 | FE-003 | P1 | 管理员本地用户管理页面 | Phase 2前端任务 | LOCAL_DONE / COMPANY_PENDING | 本机用户创建、停用、解锁、重置和密码边界已通过；待 r4 公司复验 |
-| FE-004 | P0 | 正式前端部署与公司联调 | 前端交付/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | r3 公司补验主动断开、browser session、Lookup 显示和 UX-12 失败；FE-004D 本机已修复，尚未生成 r4 |
+| FE-004 | P0 | 正式前端部署与公司联调 | 前端交付/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | r3 公司补验主动断开、browser session、Lookup 显示和 UX-12 失败；FE-004D 本机已修复，唯一 r4 包绑定本冻结提交 |
 | FE-004A | P0 | UTC时间序列化修复与公司补验 | 前后端/交付/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | 本机 UTC RFC3339、前端本地时区展示、测试和双轴审查完成；纳入 r4 公司复验 |
 | FE-004B | P0 | r1公司补测缺陷与UX闭环 | 前后端/前端体验/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | DEF-1～DEF-4、UX-1～UX-10及 Gateway→Guacamole 释放闭环本机完成；纳入 r4 公司复验 |
 | FE-004C | P0 | r2补验缺陷与UX-11 | 前后端/Gateway/前端/公司执行任务 | SUPERSEDED | r3 前置实现已被 FE-004D 取代；历史失败报告保留，不再生成或执行 r3 |
