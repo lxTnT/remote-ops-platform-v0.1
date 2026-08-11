@@ -918,7 +918,13 @@ class SqlAlchemyStore:
                         row.lease_expires_at = None
                         session.commit()
                         raise GatewayError(
-                            "EVENT_PAYLOAD_CONFLICT", "Event payload conflicts", 409
+                            "EVENT_PAYLOAD_CONFLICT",
+                            "Event payload conflicts",
+                            409,
+                            diagnostic_reason="EVENT_PAYLOAD_CONFLICT",
+                            diagnostic_tunnel_hash=hashlib.sha256(
+                                item.guacamole_session_id.encode("utf-8")
+                            ).hexdigest()[:12],
                         ) from None
                     session.commit()
                     return self._event(row)

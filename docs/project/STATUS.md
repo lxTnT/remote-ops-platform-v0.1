@@ -1,6 +1,6 @@
 # 项目状态
 
-更新时间：2026-08-11
+更新时间：2026-08-12
 总体状态：Phase 0 PASS WITH FOLLOW-UP（已退出）
 当前阶段：Phase 2 — FE-005A 会话诊断与 FE-006 前端交互闭环（本机门禁已通过；公司浏览器/会话证据待验）
 健康度：黄色（FE-005A/FE-006待公司补验；发布状态以冻结提交和包内绑定证据为准）
@@ -148,13 +148,13 @@ FE-005 已完成范围确认、红测、实现和本机门禁：医院同步不�
 
 后端 212 passed/11 skipped，前端 67 passed，Ruff、format、mypy、typecheck、lint、build、PowerShell 5.1 静态合同和 diff-check 均通过；当前状态为 `LOCAL_DONE / COMPANY_PENDING`。r4 已因 FE-005 源码变化作废；唯一 r5 的有效性以冻结提交、包内 SOURCE-COMMIT/MANIFEST/JAR 和外层 SHA 复核为准。公司补验必须使用唯一 r5，确认同步、API 响应、浏览器名称搜索、同名医院和回滚结果；不得以 r4 或现场临时修改替代证据。
 
-### FE-005A 当前状态（2026-08-11）
+### FE-005A 当前状态（2026-08-12）
 
 FE-005A 当前为 `LOCAL_DIAGNOSTIC_READY / COMPANY_PENDING`。本机新增 Gateway extension event 的白名单拒绝原因和 12 位 tunnel SHA-256 前缀日志，保持 HTTP 409、Cookie/ticket/session-digest、跨租约和缺少 disconnect witness 的 fail-closed 合同；Gateway SQL Store 合法双租约顺序回归通过。公司 Lease-B 的 409 尚未在本机复现，行为根因未确认，DEF-7/DEF-3/DEF-8 不得关闭。公司补验需按 [FE-005A 公司诊断补验手册](../development/FE-005A-公司诊断补验手册.md) 关联 Lease-B 的时间窗口、reason、hash 和事件计数；只有取得现场证据后才能创建下一行为修复切片。
 
-### FE-006 当前状态（2026-08-11）
+### FE-006 当前状态（2026-08-12）
 
-FE-006 当前为 `LOCAL_GATES_PASS / COMPANY_PENDING`。医院详情申请弹窗在成功 handoff 后由父页面实际卸载；连接失败保留已取得租约并提供重试、前往“我的会话”和释放；目录/审计查询状态支持 URL/history 恢复；我的会话成功操作重新拉取；管理员提交/解锁、审计查询和同步轮询均有 loading、防重和脱敏反馈。前端 78 tests、typecheck、lint、format、build 均通过。真实浏览器视口、window.open/返回、键盘焦点和公司页面矩阵仍须按 [FE-006 公司浏览器补验手册](../development/FE-006-公司浏览器补验手册.md)取得脱敏证据，不能以 jsdom 测试替代。
+FE-006 当前为 `LOCAL_GATES_PASS / COMPANY_PENDING`。医院详情申请弹窗在成功 handoff 后由父页面实际卸载；连接失败保留已取得租约并提供重试、前往“我的会话”和释放；目录/审计查询状态支持 URL/history 恢复；我的会话成功操作重新拉取；管理员提交/解锁、审计查询、看板分页和同步轮询均有 loading、防重和脱敏反馈。前端 81 tests、typecheck、lint、format、build 均通过。真实浏览器视口、window.open/返回、键盘焦点和公司页面矩阵仍须按 [FE-006 公司浏览器补验手册](../development/FE-006-公司浏览器补验手册.md)取得脱敏证据，不能以 jsdom 测试替代。
 
 ## 本周建议结果
 

@@ -1,6 +1,6 @@
 # 项目决策记录
 
-更新时间：2026-08-11
+更新时间：2026-08-12
 
 状态：`ACCEPTED` / `PROVISIONAL` / `SUPERSEDED`
 
