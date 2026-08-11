@@ -518,9 +518,7 @@ class MemoryStore:
                 launch.state != LaunchState.ISSUED or launch.expires_at <= utcnow()
             ):
                 reason = (
-                    "LAUNCH_NOT_ISSUED"
-                    if launch.state != LaunchState.ISSUED
-                    else "LAUNCH_EXPIRED"
+                    "LAUNCH_NOT_ISSUED" if launch.state != LaunchState.ISSUED else "LAUNCH_EXPIRED"
                 )
                 raise GatewayError(
                     "GUACAMOLE_LAUNCH_EXPIRED",

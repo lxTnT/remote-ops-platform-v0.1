@@ -72,8 +72,10 @@ def register_error_handlers(app: FastAPI) -> None:
                 else "UNCLASSIFIED"
             )
             tunnel_hash = exc.diagnostic_tunnel_hash
-            if tunnel_hash is not None and len(tunnel_hash) == 12 and all(
-                character in "0123456789abcdef" for character in tunnel_hash
+            if (
+                tunnel_hash is not None
+                and len(tunnel_hash) == 12
+                and all(character in "0123456789abcdef" for character in tunnel_hash)
             ):
                 logger.warning(
                     "EXTENSION_EVENT_REJECTED reason=%s tunnel_hash=%s",

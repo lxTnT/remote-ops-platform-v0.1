@@ -281,9 +281,7 @@ def test_extension_event_rejection_logs_a_fixed_diagnostic_reason(caplog) -> Non
             "guacamole_session_id": "tunnel-redacted",
             "disconnect_reason": "",
         },
-        headers={
-            "X-Guacamole-Extension-Key": service.settings.extension_key.get_secret_value()
-        },
+        headers={"X-Guacamole-Extension-Key": service.settings.extension_key.get_secret_value()},
     )
 
     assert response.status_code == 409
@@ -323,9 +321,7 @@ def test_extension_event_cross_lease_rejection_logs_tunnel_hash(caplog) -> None:
         raw_ticket=second_redirect.ticket, browser_cookie=second_redirect.browser_session
     )
     client = TestClient(create_app(service.settings, configured_service=service))
-    headers = {
-        "X-Guacamole-Extension-Key": service.settings.extension_key.get_secret_value()
-    }
+    headers = {"X-Guacamole-Extension-Key": service.settings.extension_key.get_secret_value()}
     tunnel_id = "cross-lease-tunnel-redacted"
     first = client.post(
         "/v1/extension/events",
@@ -382,9 +378,7 @@ def test_extension_event_before_handoff_logs_ticket_not_consumed(caplog) -> None
             "guacamole_session_id": "ticket-not-consumed-redacted",
             "disconnect_reason": "",
         },
-        headers={
-            "X-Guacamole-Extension-Key": service.settings.extension_key.get_secret_value()
-        },
+        headers={"X-Guacamole-Extension-Key": service.settings.extension_key.get_secret_value()},
     )
 
     assert response.status_code == 409
@@ -418,8 +412,7 @@ def test_extension_event_with_missing_ticket_logs_ticket_not_found(caplog) -> No
     assert response.json()["error"]["code"] == "GUACAMOLE_SESSION_CONFLICT"
     messages = [record.getMessage() for record in caplog.records]
     assert any(
-        message == "EXTENSION_EVENT_REJECTED reason=TICKET_NOT_FOUND"
-        for message in messages
+        message == "EXTENSION_EVENT_REJECTED reason=TICKET_NOT_FOUND" for message in messages
     )
     assert all(missing_ticket not in message for message in messages)
 
