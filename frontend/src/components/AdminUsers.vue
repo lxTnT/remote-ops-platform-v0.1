@@ -14,6 +14,7 @@ import {
   isPermissionError,
   safeErrorMessage,
 } from '@/api/platform'
+import { formatApiDateTime, parseApiDateTime } from '@/dateTime'
 
 import StatePanel from './StatePanel.vue'
 
@@ -59,13 +60,13 @@ const statusLabels: Record<UserStatus, string> = {
 }
 
 function formatDate(value: string | null): string {
-  return value ? new Date(value).toLocaleString('zh-CN') : '—'
+  return value ? formatApiDateTime(value) : '—'
 }
 
 function isLocked(user: LocalUser): boolean {
   if (!user.locked_until) return false
-  const timestamp = Date.parse(user.locked_until)
-  return Number.isNaN(timestamp) || timestamp > Date.now()
+  const timestamp = parseApiDateTime(user.locked_until)
+  return timestamp === null || timestamp.getTime() > Date.now()
 }
 
 function errorText(error: unknown, fallback: string): string {

@@ -383,8 +383,11 @@ def test_renew_returns_stable_lease_shape_and_offline_is_not_allocated(workspace
         )
         assert acquired.status_code == 201
         lease = acquired.json()
+        assert lease["started_at"].endswith("Z")
+        assert lease["expected_end_at"].endswith("Z")
         requested_end = (
-            datetime.fromisoformat(lease["expected_end_at"]) + timedelta(hours=1)
+            datetime.fromisoformat(lease["expected_end_at"].replace("Z", "+00:00"))
+            + timedelta(hours=1)
         ).isoformat()
         renewed = client.post(
             f"/api/v1/leases/{lease['id']}/renew",

@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 
 import type { CurrentUser, PlatformApi, WorkspaceLease } from '@/api/platform'
 import StatePanel from '@/components/StatePanel.vue'
+import { formatApiDateTime, parseApiDateTime } from '@/dateTime'
 import {
   clearRememberedLease,
   clearEnterOperationKey,
@@ -35,12 +36,15 @@ const hasActiveLeases = computed(() =>
 )
 
 function formatDate(value: string | null): string {
-  return value ? new Date(value).toLocaleString('zh-CN') : '暂无记录'
+  return value ? formatApiDateTime(value) : '暂无记录'
 }
 
 function duration(lease: WorkspaceLease): string {
-  const end = lease.released_at ? new Date(lease.released_at) : new Date()
-  const start = new Date(lease.started_at)
+  const end = lease.released_at
+    ? parseApiDateTime(lease.released_at)
+    : new Date()
+  const start = parseApiDateTime(lease.started_at)
+  if (!start || !end) return '时间格式异常'
   const minutes = Math.max(
     0,
     Math.floor((end.getTime() - start.getTime()) / 60000),

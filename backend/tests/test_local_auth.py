@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Generator
+from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -21,6 +22,7 @@ from app.db.models import (
     UserIdentity,
     UserIdentityProvider,
     UserRole,
+    utcnow,
 )
 from app.main import create_app
 
@@ -143,7 +145,14 @@ def test_admin_user_management_and_last_admin_guard(local_context) -> None:
     )
     assert created.status_code == 201
     assert created.json()["id"]
-    assert client.get("/api/v1/users").json()["items"][0]["username"] in {"admin", "operator"}
+    credential = session.get(LocalCredential, uuid.UUID(created.json()["id"]))
+    assert credential is not None
+    credential.locked_until = utcnow() + timedelta(minutes=10)
+    session.commit()
+    users = client.get("/api/v1/users").json()["items"]
+    assert users[0]["username"] in {"admin", "operator"}
+    operator_response = next(item for item in users if item["username"] == "operator")
+    assert operator_response["locked_until"].endswith("Z")
     disabled_admin = client.patch(
         f"/api/v1/users/{admin.id}",
         json={"status": "DISABLED"},

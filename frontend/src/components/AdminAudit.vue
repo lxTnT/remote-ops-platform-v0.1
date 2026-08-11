@@ -5,6 +5,7 @@ import { ref } from 'vue'
 import { safeErrorMessage } from '@/api/platform'
 import type { AdminAuditLog, AdminPlatformApi } from '@/api/admin'
 import type { CurrentUser } from '@/api/platform'
+import { formatApiDateTime } from '@/dateTime'
 import StatePanel from './StatePanel.vue'
 
 const props = defineProps<{ api: AdminPlatformApi; user: CurrentUser }>()
@@ -23,7 +24,7 @@ const occurredFrom = ref('')
 const occurredTo = ref('')
 
 function formatDate(value: string): string {
-  return new Date(value).toLocaleString('zh-CN')
+  return formatApiDateTime(value)
 }
 
 async function load(requestedOffset = offset.value) {

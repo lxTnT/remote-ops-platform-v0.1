@@ -53,7 +53,7 @@ describe('HospitalDetail', () => {
       enabled: true,
       remote_status: 'ENABLED',
       source_updated_at: null,
-      last_synced_at: null,
+      last_synced_at: '2026-08-11T00:00:00',
       remote_environments: [
         {
           id: 'environment-redacted-1',
@@ -79,6 +79,7 @@ describe('HospitalDetail', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('脱敏医院-一')
+    expect(wrapper.text()).toContain('时间格式异常')
     expect(wrapper.text()).toContain('已配置')
     expect(wrapper.text()).toContain('未配置')
     expect(wrapper.text()).toContain('待后端返回')

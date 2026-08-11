@@ -63,10 +63,34 @@ describe('HospitalDirectory', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('脱敏医院-一')
+    expect(wrapper.text()).toContain('2026')
     expect(listHospitals).toHaveBeenCalledWith(
       expect.objectContaining({ offset: 0, limit: 8 }),
     )
     expect(wrapper.find('button').exists()).toBe(true)
+  })
+
+  it('does not interpret an unzoned sync time as browser-local time', async () => {
+    const listHospitals = vi.fn().mockResolvedValue([
+      {
+        id: 'hospital-redacted-1',
+        external_hospital_id: 'external-redacted-1',
+        feishu_record_id: 'record-redacted-1',
+        name: '脱敏医院-一',
+        region: '测试区域',
+        source_status: 'ACTIVE',
+        enabled: true,
+        remote_status: 'ENABLED',
+        source_updated_at: null,
+        last_synced_at: '2026-07-31T00:00:00',
+      },
+    ])
+    const wrapper = mount(HospitalDirectory, {
+      props: { api: apiWith(listHospitals), user },
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('时间格式异常')
   })
 
   it('passes search criteria to the API and requests the next page', async () => {

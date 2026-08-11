@@ -332,6 +332,7 @@ def test_manual_api_is_admin_only_and_returns_run(sync_context) -> None:
         response = client.post("/api/v1/sync/feishu")
     assert response.status_code == 200
     assert response.json()["run"]["records_created"] == 1
+    assert response.json()["run"]["started_at"].endswith("Z")
     assert "脱敏医院-1" not in response.text
 
 
@@ -368,6 +369,7 @@ def test_exact_sync_run_lookup_is_admin_only_and_does_not_return_hospital_record
     assert response.status_code == 200
     assert response.json()["id"] == str(run.id)
     assert response.json()["trigger"] == "controlled_manual"
+    assert response.json()["started_at"].endswith("Z")
     assert "hospital" not in response.text.lower()
 
 

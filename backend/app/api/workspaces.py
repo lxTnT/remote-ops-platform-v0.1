@@ -8,7 +8,7 @@ from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
+from app.api.schema import ApiModel
 from app.db.models import (
     AuditLog,
     GuacamoleLaunchIntentStatus,
@@ -91,7 +92,7 @@ ADMIN_MANAGEABLE_INSTANCE_STATUSES = {
 }
 
 
-class WorkspaceInstanceResponse(BaseModel):
+class WorkspaceInstanceResponse(ApiModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
@@ -111,7 +112,7 @@ class WorkspaceInstanceResponse(BaseModel):
     proxmox_last_error_code: str | None
 
 
-class WorkspaceInstanceCreate(BaseModel):
+class WorkspaceInstanceCreate(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     pool_id: UUID | None = None
@@ -133,7 +134,7 @@ class WorkspaceInstanceCreate(BaseModel):
         return self
 
 
-class WorkspaceInstancePatch(BaseModel):
+class WorkspaceInstancePatch(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     pool_id: UUID | None = None
@@ -156,7 +157,7 @@ class WorkspaceInstancePatch(BaseModel):
         return self
 
 
-class LeaseAcquireRequest(BaseModel):
+class LeaseAcquireRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     duration_minutes: int = Field(default=240, ge=1, le=2880)
@@ -181,7 +182,7 @@ class LeaseAcquireRequest(BaseModel):
         return value
 
 
-class LeaseRenewRequest(BaseModel):
+class LeaseRenewRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     duration_minutes: int = Field(default=240, ge=1, le=2880)
@@ -197,7 +198,7 @@ class LeaseRenewRequest(BaseModel):
         return value
 
 
-class ForceReleaseRequest(BaseModel):
+class ForceReleaseRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     reason: str = Field(min_length=1, max_length=500)
@@ -218,7 +219,7 @@ class ForceReleaseRequest(BaseModel):
         return self
 
 
-class WorkspaceLeaseResponse(BaseModel):
+class WorkspaceLeaseResponse(ApiModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
@@ -241,14 +242,14 @@ class WorkspaceLeaseResponse(BaseModel):
     workspace_name: str | None = None
 
 
-class WorkspaceLeaseListResponse(BaseModel):
+class WorkspaceLeaseListResponse(ApiModel):
     items: list[WorkspaceLeaseResponse]
     offset: int
     limit: int
     total: int
 
 
-class GuacamoleLaunchResponse(BaseModel):
+class GuacamoleLaunchResponse(ApiModel):
     lease_id: UUID
     workspace_instance_id: UUID
     launch_reference: str
@@ -256,7 +257,7 @@ class GuacamoleLaunchResponse(BaseModel):
     expires_at: datetime
 
 
-class GuacamoleEventResponse(BaseModel):
+class GuacamoleEventResponse(ApiModel):
     """Internal event acknowledgement; never returned by the user launch API."""
 
     lease_id: UUID
@@ -267,7 +268,7 @@ class GuacamoleEventResponse(BaseModel):
     expires_at: datetime
 
 
-class GuacamoleDisconnectResponse(BaseModel):
+class GuacamoleDisconnectResponse(ApiModel):
     lease_id: UUID
     workspace_instance_id: UUID
     remote_session_id: UUID
@@ -275,7 +276,7 @@ class GuacamoleDisconnectResponse(BaseModel):
     expires_at: datetime
 
 
-class GuacamoleLaunchRequest(BaseModel):
+class GuacamoleLaunchRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     idempotency_key: str = Field(min_length=1, max_length=128)
@@ -289,7 +290,7 @@ class GuacamoleLaunchRequest(BaseModel):
         return value
 
 
-class GuacamoleConnectEvent(BaseModel):
+class GuacamoleConnectEvent(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     lease_id: UUID
@@ -298,7 +299,7 @@ class GuacamoleConnectEvent(BaseModel):
     guacamole_session_id: str = Field(min_length=1, max_length=255)
 
 
-class GuacamoleDisconnectEvent(BaseModel):
+class GuacamoleDisconnectEvent(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     lease_id: UUID
@@ -306,7 +307,7 @@ class GuacamoleDisconnectEvent(BaseModel):
     disconnect_reason: str | None = Field(default=None, max_length=64)
 
 
-class GuacamoleAuthorizeRequest(BaseModel):
+class GuacamoleAuthorizeRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     lease_id: UUID
@@ -315,7 +316,7 @@ class GuacamoleAuthorizeRequest(BaseModel):
     operation: str = Field(pattern="^(INITIAL_REDEEM|RECONNECT)$")
 
 
-class GuacamoleAuthorizeResponse(BaseModel):
+class GuacamoleAuthorizeResponse(ApiModel):
     authorization_id: UUID
     lease_id: UUID
     launch_reference: str
@@ -325,7 +326,7 @@ class GuacamoleAuthorizeResponse(BaseModel):
     claim_expires_at: datetime
 
 
-class GuacamoleCommitRequest(BaseModel):
+class GuacamoleCommitRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     lease_id: UUID
@@ -333,7 +334,7 @@ class GuacamoleCommitRequest(BaseModel):
     browser_session_digest: str = Field(pattern="^[0-9a-f]{64}$")
 
 
-class GuacamoleCommitResponse(BaseModel):
+class GuacamoleCommitResponse(ApiModel):
     authorization_id: UUID
     lease_id: UUID
     launch_reference: str

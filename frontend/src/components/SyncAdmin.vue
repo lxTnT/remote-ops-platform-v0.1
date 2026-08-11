@@ -10,6 +10,7 @@ import {
   isPermissionError,
   safeErrorMessage,
 } from '@/api/platform'
+import { formatApiDateTime } from '@/dateTime'
 
 import StatePanel from './StatePanel.vue'
 
@@ -46,7 +47,7 @@ const statusLabels: Record<SyncRun['status'], string> = {
 }
 
 function formatDate(value: string | null): string {
-  return value ? new Date(value).toLocaleString('zh-CN') : '进行中'
+  return value ? formatApiDateTime(value) : '进行中'
 }
 
 async function load() {

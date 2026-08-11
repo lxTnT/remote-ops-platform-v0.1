@@ -50,7 +50,7 @@ const lease = {
   proxmox: {
     state: 'FRESH' as const,
     status: 'RUNNING',
-    last_synced_at: '2026-08-11T00:10:00Z',
+    last_synced_at: '2026-08-11T00:10:00',
     last_error_at: null,
     error_code: null,
   },
@@ -78,6 +78,10 @@ describe('AdminDashboard', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('工作空间看板')
     expect(wrapper.text()).toContain('脱敏医院')
+    expect(wrapper.text()).toContain('时间格式异常')
+    expect(wrapper.text()).toContain('开始时间')
+    expect(wrapper.text()).toContain('预计结束')
+    expect(wrapper.text()).toContain('最后活动')
     expect(api.listAdminWorkspaceLeases).toHaveBeenCalledWith({
       current_only: true,
       offset: 0,

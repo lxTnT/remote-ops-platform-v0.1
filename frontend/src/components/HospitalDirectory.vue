@@ -10,6 +10,7 @@ import {
   isPermissionError,
   safeErrorMessage,
 } from '@/api/platform'
+import { formatApiDateTime } from '@/dateTime'
 import { navigate } from '@/router'
 
 import StatePanel from './StatePanel.vue'
@@ -40,7 +41,7 @@ const statusLabels: Record<DirectoryRemoteStatus, string> = {
 }
 
 function formatDate(value: string | null): string {
-  return value ? new Date(value).toLocaleString('zh-CN') : '暂无记录'
+  return value ? formatApiDateTime(value) : '暂无记录'
 }
 
 function statusLabel(status: DirectoryRemoteStatus): string {

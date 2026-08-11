@@ -12,7 +12,7 @@ from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel, ConfigDict
+from pydantic import ConfigDict
 from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import Select
@@ -20,6 +20,7 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from app.api.auth import require_admin
 from app.api.dependencies import get_db
+from app.api.schema import ApiModel
 from app.core.config import Settings, get_settings
 from app.db.models import (
     AuditLog,
@@ -55,7 +56,7 @@ OCCUPIED_INSTANCE_STATUSES = {
 }
 
 
-class AdminWorkspaceSummaryResponse(BaseModel):
+class AdminWorkspaceSummaryResponse(ApiModel):
     workspace_total: int
     available_count: int
     occupied_count: int
@@ -67,7 +68,7 @@ class AdminWorkspaceSummaryResponse(BaseModel):
     active_lease_count: int
 
 
-class AdminSnapshotResponse(BaseModel):
+class AdminSnapshotResponse(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     state: Literal["FRESH", "STALE", "MISSING", "ERROR"]
@@ -77,7 +78,7 @@ class AdminSnapshotResponse(BaseModel):
     error_code: str | None
 
 
-class AdminWorkspaceLeaseResponse(BaseModel):
+class AdminWorkspaceLeaseResponse(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     lease_id: UUID
@@ -105,14 +106,14 @@ class AdminWorkspaceLeaseResponse(BaseModel):
     proxmox: AdminSnapshotResponse
 
 
-class AdminWorkspaceLeaseListResponse(BaseModel):
+class AdminWorkspaceLeaseListResponse(ApiModel):
     items: list[AdminWorkspaceLeaseResponse]
     offset: int
     limit: int
     total: int
 
 
-class AdminAuditLogResponse(BaseModel):
+class AdminAuditLogResponse(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     id: UUID
@@ -125,7 +126,7 @@ class AdminAuditLogResponse(BaseModel):
     occurred_at: datetime
 
 
-class AdminAuditLogListResponse(BaseModel):
+class AdminAuditLogListResponse(ApiModel):
     items: list[AdminAuditLogResponse]
     offset: int
     limit: int

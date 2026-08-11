@@ -94,7 +94,21 @@ describe('AdminUsers', () => {
     expect(wrapper.text()).toContain('locked-user')
     expect(wrapper.findAll('tbody .table-actions button')).toHaveLength(5)
     expect(wrapper.text()).toContain('未锁定')
-    expect(wrapper.text()).toContain('2099/1/1')
+    expect(wrapper.text()).toContain('2099')
+  })
+
+  it('does not interpret an unzoned lock deadline as browser-local time', async () => {
+    const api = baseApi({
+      listLocalUsers: vi
+        .fn()
+        .mockResolvedValue([
+          { ...users[1], locked_until: '2099-01-01T00:00:00' },
+        ]),
+    })
+    const wrapper = mount(AdminUsers, { props: { api, user: admin } })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('时间格式异常')
   })
 
   it('validates and clears a temporary password after creating a user', async () => {

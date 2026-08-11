@@ -4,6 +4,7 @@ import { computed, ref } from 'vue'
 
 import type { CurrentUser } from '@/api/platform'
 import { safeErrorMessage } from '@/api/platform'
+import { formatApiDateTime } from '@/dateTime'
 import type {
   AdminPlatformApi,
   AdminWorkspaceLease,
@@ -42,7 +43,7 @@ const longLeases = computed(() =>
 )
 
 function formatDate(value: string | null): string {
-  return value ? new Date(value).toLocaleString('zh-CN') : '暂无'
+  return value ? formatApiDateTime(value) : '暂无'
 }
 
 function formatDuration(seconds: number): string {
@@ -221,6 +222,9 @@ void load()
               <th>工作空间</th>
               <th>当前用户</th>
               <th>租约</th>
+              <th>开始时间</th>
+              <th>预计结束</th>
+              <th>最后活动</th>
               <th>Proxmox 快照</th>
               <th>操作</th>
             </tr>
@@ -241,6 +245,9 @@ void load()
                   >{{ lease.consistency }}</small
                 >
               </td>
+              <td>{{ formatDate(lease.started_at) }}</td>
+              <td>{{ formatDate(lease.expected_end_at) }}</td>
+              <td>{{ formatDate(lease.last_activity_at) }}</td>
               <td>
                 <span
                   :class="[

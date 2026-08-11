@@ -77,6 +77,43 @@ afterEach(() => {
 })
 
 describe('MySessions', () => {
+  it('keeps duration calculations stable for valid UTC RFC3339 values', async () => {
+    const api = apiWith({
+      listMyLeases: vi.fn().mockResolvedValue({
+        items: [
+          {
+            ...activeLease,
+            status: 'RELEASED',
+            started_at: '2026-01-15T12:00:00Z',
+            released_at: '2026-01-15T13:30:00+00:00',
+          },
+        ],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      }),
+    })
+    const wrapper = mount(MySessions, { props: { api, user: operator } })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('1 小时 30 分钟')
+  })
+
+  it('shows a contract error instead of treating an unzoned API time as local', async () => {
+    const api = apiWith({
+      listMyLeases: vi.fn().mockResolvedValue({
+        items: [{ ...activeLease, started_at: '2026-08-11T01:00:00' }],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      }),
+    })
+    const wrapper = mount(MySessions, { props: { api, user: operator } })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('时间格式异常')
+  })
+
   it('reconnects a disconnected lease through the fixed Gateway endpoint', async () => {
     const api = apiWith()
     const wrapper = mount(MySessions, { props: { api, user: operator } })

@@ -41,7 +41,7 @@ describe('AdminAudit', () => {
           object_type: 'WORKSPACE_LEASE',
           object_id: 'lease-redacted',
           result: 'SUCCESS',
-          occurred_at: '2026-08-11T00:00:00Z',
+          occurred_at: '2026-08-11T00:00:00',
         },
       ],
       offset: 0,
@@ -65,6 +65,7 @@ describe('AdminAudit', () => {
       }),
     )
     expect(wrapper.text()).toContain('脱敏运维')
+    expect(wrapper.text()).toContain('时间格式异常')
   })
 
   it('submits actor and object id filters without displaying raw request data', async () => {

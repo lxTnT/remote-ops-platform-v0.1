@@ -177,6 +177,9 @@ def test_admin_summary_and_lease_query_are_deidentified_and_paginated(admin_cont
         assert body["offset"] == 0
         assert body["limit"] == 1
         item = body["items"][0]
+        assert item["started_at"].endswith("Z")
+        assert item["expected_end_at"].endswith("Z")
+        assert item["last_activity_at"].endswith("Z")
         assert item["user_name"] == "脱敏操作员"
         assert item["consistency"] == "CONSISTENT"
         assert item["proxmox"]["state"] == "FRESH"
@@ -189,6 +192,15 @@ def test_admin_summary_and_lease_query_are_deidentified_and_paginated(admin_cont
         )
         assert filtered.status_code == 200
         assert filtered.json()["total"] == 1
+        time_filtered = client.get(
+            "/api/v1/admin/workspace-leases",
+            params={
+                "started_from": "2000-01-01T00:00:00Z",
+                "started_to": "2100-01-01T00:00:00Z",
+            },
+        )
+        assert time_filtered.status_code == 200
+        assert time_filtered.json()["total"] == 1
 
 
 def test_admin_lease_query_detects_orphan_active_lease(admin_context) -> None:
@@ -276,6 +288,7 @@ def test_admin_audit_query_filters_and_never_returns_sensitive_fields(admin_cont
         body = response.json()
         assert body["total"] == 1
         assert body["items"][0]["actor_name"] == "脱敏操作员"
+        assert body["items"][0]["occurred_at"].endswith("Z")
         assert "source_ip" not in response.text
         assert "should-not-return" not in response.text
         assert "change_summary" not in response.text
@@ -285,6 +298,16 @@ def test_admin_audit_query_filters_and_never_returns_sensitive_fields(admin_cont
         assert page_one.status_code == page_two.status_code == 200
         if page_two.json()["items"]:
             assert page_one.json()["items"][0]["id"] != page_two.json()["items"][0]["id"]
+
+        time_filtered = client.get(
+            "/api/v1/admin/audit-logs",
+            params={
+                "occurred_from": "2000-01-01T00:00:00Z",
+                "occurred_to": "2100-01-01T00:00:00Z",
+            },
+        )
+        assert time_filtered.status_code == 200
+        assert time_filtered.json()["total"] >= 1
 
 
 def test_operator_cannot_access_admin_queries(admin_context) -> None:

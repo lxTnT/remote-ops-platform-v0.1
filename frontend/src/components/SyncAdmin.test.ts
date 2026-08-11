@@ -90,7 +90,7 @@ describe('SyncAdmin', () => {
       field_name: 'name',
       error_code: 'HOSPITAL_NAME_REQUIRED',
       message: 'Invalid source record',
-      created_at: '2026-07-31T00:00:00Z',
+      created_at: '2026-07-31T00:00:00',
     }))
     const listSyncErrors = vi.fn().mockResolvedValue(firstPage)
     const api = baseApi({ listSyncErrors })
@@ -98,6 +98,7 @@ describe('SyncAdmin', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('record-redacted-0')
+    expect(wrapper.text()).toContain('时间格式异常')
     expect(wrapper.text()).toContain('hospital-redacted-0')
     expect(wrapper.text()).toContain('name')
     expect(listSyncErrors).toHaveBeenCalledWith(undefined, 0, 8)

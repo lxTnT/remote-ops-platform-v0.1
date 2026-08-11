@@ -8,7 +8,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import ConfigDict, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -23,6 +23,7 @@ from app.api.auth import (
 )
 from app.api.dependencies import get_db
 from app.api.errors import AppError
+from app.api.schema import ApiModel
 from app.auth.local import hash_password, normalize_username, validate_password, verify_password
 from app.core.config import Settings, get_settings
 from app.db.models import (
@@ -39,21 +40,21 @@ router = APIRouter(prefix="/api/v1", tags=["local-auth"])
 DBSession = Annotated[Session, Depends(get_db)]
 
 
-class LocalLoginRequest(BaseModel):
+class LocalLoginRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     username: str = Field(min_length=1, max_length=128)
     password: str = Field(min_length=1, max_length=512)
 
 
-class ChangePasswordRequest(BaseModel):
+class ChangePasswordRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     current_password: str = Field(min_length=1, max_length=512)
     new_password: str = Field(min_length=1, max_length=512)
 
 
-class CreateUserRequest(BaseModel):
+class CreateUserRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     username: str = Field(min_length=1, max_length=128)
@@ -70,7 +71,7 @@ class CreateUserRequest(BaseModel):
         return value
 
 
-class UpdateUserRequest(BaseModel):
+class UpdateUserRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str | None = Field(default=None, min_length=1, max_length=255)
@@ -88,13 +89,13 @@ class UpdateUserRequest(BaseModel):
         return value
 
 
-class ResetPasswordRequest(BaseModel):
+class ResetPasswordRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     new_password: str = Field(min_length=1, max_length=512)
 
 
-class UserResponse(BaseModel):
+class UserResponse(ApiModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
@@ -107,20 +108,20 @@ class UserResponse(BaseModel):
     locked_until: datetime | None
 
 
-class UserListResponse(BaseModel):
+class UserListResponse(ApiModel):
     items: list[UserResponse]
 
 
-class LocalLoginResponse(BaseModel):
+class LocalLoginResponse(ApiModel):
     authenticated: bool
     user: dict[str, object]
 
 
-class PasswordChangeResponse(BaseModel):
+class PasswordChangeResponse(ApiModel):
     changed: bool
 
 
-class BootstrapResponse(BaseModel):
+class BootstrapResponse(ApiModel):
     created: bool
     username: str
 

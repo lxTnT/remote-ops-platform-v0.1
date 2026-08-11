@@ -8,7 +8,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import ConfigDict, Field
 from sqlalchemy import case, exists, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
@@ -21,6 +21,7 @@ from app.api.remote_environments import (
     remote_environment_response,
     visible_environments,
 )
+from app.api.schema import ApiModel
 from app.core.config import get_settings
 from app.db.models import (
     Hospital,
@@ -56,7 +57,7 @@ class DirectoryRemoteStatus(str, Enum):
     PAUSED = "PAUSED"
 
 
-class HospitalResponse(BaseModel):
+class HospitalResponse(ApiModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
@@ -75,7 +76,7 @@ class HospitalDetailResponse(HospitalResponse):
     remote_environments: list[RemoteEnvironmentResponse] = Field(default_factory=list)
 
 
-class SyncRunResponse(BaseModel):
+class SyncRunResponse(ApiModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
@@ -92,7 +93,7 @@ class SyncRunResponse(BaseModel):
     error_code: str | None
 
 
-class SyncErrorResponse(BaseModel):
+class SyncErrorResponse(ApiModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
@@ -105,7 +106,7 @@ class SyncErrorResponse(BaseModel):
     created_at: datetime
 
 
-class SyncTriggerResponse(BaseModel):
+class SyncTriggerResponse(ApiModel):
     run: SyncRunResponse
 
 
