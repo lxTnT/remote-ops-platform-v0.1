@@ -59,6 +59,9 @@
 | R-051 | 正式前端部署拓扑或同源入口在公司环境不一致 | 中 | 高 | FE-004首次部署时前端镜像、Nginx路由、API/Gateway同源路径或回滚证据不一致 | ADR-0047/D-057已冻结专用Frontend镜像、frontend-ingress和四路径同源代理；本记录提交即新的冻结基线，唯一包必须以该基线绑定八镜像/JAR/Manifest和 `SOURCE-COMMIT.txt`，但 Docker真实运行、Nginx、公司浏览器和回滚证据仍待现场验证 | OPEN |
 | R-052 | API无时区时间被浏览器按本地时间解析，页面显示偏差 | 中 | 高 | 公司 r1 证据确认多个页面时间比实际本地时间偏差，API datetime 缺少 UTC 标识 | FE-004A统一 API 为 UTC RFC3339、前端共享时区化显示并补多时区测试；r2 公司浏览器补验通过前保持 OPEN | OPEN |
 | R-053 | FE-004核心链路通过被误写为完整阶段验收通过 | 高 | 中 | r1 报告标题为 FINAL PASS，但 rollback/redeploy 未执行，完整管理/权限/SPA/EXPLAIN证据未逐项提供 | D-058统一为 CORE_FLOW_PASS/FOLLOW_UP_REQUIRED；FE-004A补齐原验收矩阵并取得逐项脱敏证据后才能关闭 | OPEN |
+| R-054 | force-release未完成外部会话断开，租约卡在RELEASING | 高 | 高 | r1预补测发现revoke-worker未推动租约终态，RDP连接仍可操作 | FE-004B补齐revoke outbox、disconnect事件、complete_release和worker重试/重启门禁；公司r2现场证据前保持OPEN | OPEN |
+| R-055 | Feishu区域字段显示option ID而非显示文本 | 中 | 中 | 同步字段可能为单选/查找对象，当前文本化逻辑直接取出内部ID | FE-004B增加字段形状解析、脱敏回归和区域筛选；r2公司同步复验前保持OPEN | OPEN |
+| R-056 | UX建议在实现前被口头承诺但未形成验收合同 | 中 | 中 | 审计筛选、状态按钮、退出登录、区域筛选和分页体验未被原任务书逐项锁定 | D-059/FE-004B将UX-1～UX-10逐项列入本机和公司验收；未完成不得宣称前端最终完成 | OPEN |
 
 ## 风险评审规则
 

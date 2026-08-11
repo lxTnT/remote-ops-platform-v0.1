@@ -2,8 +2,8 @@
 
 更新时间：2026-08-11
 总体状态：Phase 0 PASS WITH FOLLOW-UP（已退出）
-当前阶段：Phase 2 — 正式前端补验（FE-004 r1核心链路通过；FE-004A时间修复与完整补验待执行）
-健康度：黄色（r1已在公司完成部署、同源路由和正式Vue到RDP核心链路；API时间缺少UTC标识、rollback/redeploy和部分浏览器验收证据未关闭。P2-003证书例外仍由D-054/R-045/R-048跟踪）
+当前阶段：Phase 2 — 正式前端缺陷与体验闭环（FE-004A/B待实现；r2待生成）
+健康度：黄色（r1核心链路和预补测大部分通过，但发现force-release/RDP断开、Feishu区域显示和UTC时间问题；全部UX建议纳入FE-004B，r2及公司最终补验尚未完成）
 
 ## 已完成
 
@@ -61,10 +61,10 @@
 
 ## 下一步
 
-1. FE-004A：修复 API UTC RFC3339 序列化和前端本地时区展示，完成本机回归与审查。
+1. FE-004A/B：修复 DEF-1～DEF-4，落实 UX-1～UX-10，完成本机回归与双轴审查。
 2. 冻结修复范围后只生成唯一 `FE-004-remote-ops-v0.4.0-r2.zip`，不得复用 r1 冒充最终关闭版本。
 3. 公司按补验矩阵复核完整前端、权限/401/SPA、P2-004现场门禁和 rollback/redeploy。
-4. 全部补验 PASS 后关闭 FE-002、P2-004、FE-003、FE-004/FE-004A。
+4. 全部补验 PASS 后关闭 FE-002、P2-004、FE-003、FE-004A、FE-004B、FE-004。
 5. 正式上架后执行换IP强制复验，并在医院联调前关闭D-024所列FOLLOW_UP门禁和R-045/R-048证书例外。
 
 本轮验证安排已固化到 `docs/development/P2-CONTROLLED-VALIDATION-PLAN.md`，执行顺序为：交付包/数据库 → Proxmox只读状态 → Guacamole会话闭环。当前默认 Guacamole provider 未接入受控 gateway 时必须保持 fail-closed，不能把无配置或 Fake 结果写成真实连接通过。
@@ -90,6 +90,7 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - 2026-08-11 FE-002/P2-004/FE-003 本机实现和审查完成，当前基线为 `1d863f0`：前端 47 tests、typecheck/lint/format/build 全部 PASS；后端 200 passed/11 skipped，Ruff、format、mypy 全部 PASS。三项均为 `LOCAL_DONE / COMPANY_PENDING`，未生成中间交付包。
 - 2026-08-11 FE-004 本机实现和交付边界已完成：ADR-0047/D-057冻结专用`remote-ops/frontend`不可变镜像、`frontend-ingress`单网络和Nginx同源`/`代理；Compose、preflight、validate、镜像/Manifest/SHA组包链、旧六镜像兼容路径、PowerShell 5.1/Bash/LF/静态负向门禁和公司执行手册均通过。包版本为 `FE-004-remote-ops-v0.4.0-r1.zip`；本记录提交即新的冻结基线，唯一包必须以该基线生成，并由包内 `SOURCE-COMMIT.txt`、八镜像 Manifest、JAR 和外层 `.zip.sha256` 共同绑定。公司 Ubuntu、Nginx、浏览器和回滚证据仍为 `COMPANY_PENDING`，旧候选包不得使用。
 - 2026-08-11 FE-004 r1 公司报告已审查：包/SHA/源码绑定、部署门禁、同源路由及正式 Vue→API→Gateway→Guacamole→RDP 核心闭环 PASS；但 API 时间缺少 UTC 标识导致多个页面显示偏差，rollback/redeploy 为 NOT_EXECUTED，且完整管理/权限/SPA/EXPLAIN 验收没有逐项证据。按 D-058 状态校准为 `CORE_FLOW_PASS / FOLLOW_UP_REQUIRED`，新增 FE-004A 和 R-052/R-053；原始报告仅保留在 `evidence/local-only`，飞书待同步。
+- 2026-08-11 r1预补测更新报告已审查：PV-01～04、06～09、MySQL EXPLAIN、rollback/redeploy通过；PV-05/PV-08发现force-release后RELEASING未闭环且RDP仍可操作，PV-10确认UTC时间缺失，另发现Feishu区域option ID显示。UX-1～UX-10全部纳入D-059/FE-004B；r2尚未生成，原始报告仅保留在`evidence/local-only`。
 
 - 2026-08-11前端范围复盘确认：当前Vue前端只实现本地登录/首次改密、医院目录/详情、远程环境管理和同步状态；P2-003E受控页不是正式产品前端，r10 Compose/Nginx也未部署Vue根页。已新建FE-002、P2-004、FE-003、FE-004任务书，只在四项范围冻结后生成新的唯一交付包。
 - P2-001 工作空间调度与租约闭环已实现并合入主线，合并提交为 `c76b985`；范围包括工作空间状态机、固定/池化候选选择、租约获取/续用/主动释放/管理员强制释放、断线宽限、脱敏审计、持久化幂等和 AVAILABLE 实例孤立活跃会话保护。
