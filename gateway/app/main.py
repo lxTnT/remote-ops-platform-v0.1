@@ -13,6 +13,8 @@ from app.schemas import (
     ExtensionEventResponse,
     ExtensionRedeemRequest,
     ExtensionRedeemResponse,
+    ExtensionSessionStatusRequest,
+    ExtensionSessionStatusResponse,
     LaunchRequest,
     LaunchResponse,
     ReconnectRequest,
@@ -250,6 +252,29 @@ def _register_routes(application: FastAPI, settings: Settings, service: GatewayS
         )
         no_store(response)
         return ExtensionEventResponse(event_id=event.event_id, status=event.status)
+
+    @application.post("/v1/extension/session-status", response_model=ExtensionSessionStatusResponse)
+    def extension_session_status(
+        payload: ExtensionSessionStatusRequest,
+        response: Response,
+        x_guacamole_extension_key: str | None = Header(default=None),
+    ) -> ExtensionSessionStatusResponse:
+        expected = (
+            settings.extension_key.get_secret_value()
+            if settings.extension_key is not None
+            else None
+        )
+        require_key(
+            x_guacamole_extension_key,
+            expected,
+            "GUACAMOLE_EXTENSION_UNAUTHORIZED",
+        )
+        status = service.extension_session_status(
+            raw_ticket=payload.browser_ticket,
+            browser_session=payload.browser_session,
+        )
+        no_store(response)
+        return ExtensionSessionStatusResponse(status=status)
 
 
 settings = get_settings()

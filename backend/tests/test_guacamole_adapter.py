@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
 from app.api.workspaces import get_guacamole_provider, require_guacamole_event
+from app.core.config import Settings
 from app.db.base import Base
 from app.db.models import (
     AuditLog,
@@ -29,6 +30,7 @@ from app.db.models import (
     WorkspaceInstance,
     WorkspaceInstanceStatus,
     WorkspaceLease,
+    WorkspaceLeaseSlot,
     WorkspaceLeaseStatus,
     WorkspacePolicy,
     utcnow,
@@ -36,6 +38,7 @@ from app.db.models import (
 from app.guacamole import FakeGuacamoleProvider, GuacamoleFailureReason, GuacamoleLaunch
 from app.guacamole.service import authorize_launch_claim, commit_launch_claim
 from app.main import create_app
+from app.tasks.guacamole_revoke import run_revoke_once
 
 
 @pytest.fixture
@@ -522,7 +525,13 @@ def test_disconnect_then_release_completes_releasing_lease(guacamole_db) -> None
         )
         assert disconnected.status_code == 200, disconnected.text
         assert disconnected.headers["cache-control"] == "no-store"
-        assert disconnected.json()["status"] == "RELEASED"
+        assert disconnected.json()["status"] == "RELEASING"
+        with guacamole_db() as session:
+            run_revoke_once(
+                session,
+                FakeGuacamoleProvider(),
+                settings=Settings(database_url="sqlite:///ignored"),
+            )
         replay = client.post(
             "/api/v1/guacamole/events/disconnect",
             json={
@@ -538,6 +547,218 @@ def test_disconnect_then_release_completes_releasing_lease(guacamole_db) -> None
         assert loaded_lease is not None and loaded_lease.status == WorkspaceLeaseStatus.RELEASED
         actions = session.scalars(select(AuditLog.action)).all()
         assert "GUACAMOLE_SESSION_DISCONNECTED" in actions
+
+
+@pytest.mark.parametrize("disconnect_first", [True, False])
+def test_force_release_completes_only_after_revoke_and_disconnect(
+    guacamole_db, disconnect_first: bool
+) -> None:
+    _operator, _other, admin, environment, instance = _seed(guacamole_db)
+    with _app(
+        guacamole_db, user=admin, provider=FakeGuacamoleProvider(), event_authorized=True
+    ) as client:
+        lease = _acquire(client, environment.id)
+        launch = _launch(client, str(lease["id"])).json()
+        connected = _connect(client, launch, instance.guacamole_connection_id, "force-tunnel")
+        assert connected.status_code == 200
+        releasing = client.post(
+            f"/api/v1/leases/{lease['id']}/force-release",
+            json={"reason": "脱敏强制释放验证", "confirmed": True},
+        )
+        assert releasing.status_code == 200
+        assert releasing.json()["status"] == "RELEASING"
+
+        def disconnect() -> None:
+            response = client.post(
+                "/api/v1/guacamole/events/disconnect",
+                json={
+                    "lease_id": lease["id"],
+                    "guacamole_session_id": "force-tunnel",
+                    "disconnect_reason": "server",
+                },
+            )
+            assert response.status_code == 200
+
+        if disconnect_first:
+            disconnect()
+            with guacamole_db() as session:
+                pending = session.get(WorkspaceLease, uuid.UUID(str(lease["id"])))
+                assert pending is not None and pending.status == WorkspaceLeaseStatus.RELEASING
+
+        with guacamole_db() as session:
+            run_revoke_once(
+                session,
+                FakeGuacamoleProvider(),
+                settings=Settings(database_url="sqlite:///ignored"),
+            )
+
+        if not disconnect_first:
+            with guacamole_db() as session:
+                pending = session.get(WorkspaceLease, uuid.UUID(str(lease["id"])))
+                assert pending is not None and pending.status == WorkspaceLeaseStatus.RELEASING
+            disconnect()
+
+    with guacamole_db() as session:
+        completed = session.get(WorkspaceLease, uuid.UUID(str(lease["id"])))
+        assert completed is not None
+        assert completed.status == WorkspaceLeaseStatus.FORCE_RELEASED
+        assert completed.released_at is not None
+        assert session.get(WorkspaceLeaseSlot, instance.id) is None
+
+
+def test_force_release_waits_for_delayed_disconnect_after_committed_handoff(
+    guacamole_db,
+) -> None:
+    _operator, _other, admin, environment, instance = _seed(guacamole_db)
+    with _app(
+        guacamole_db, user=admin, provider=FakeGuacamoleProvider(), event_authorized=True
+    ) as client:
+        lease = _acquire(client, environment.id)
+        launch = _launch(client, str(lease["id"]), "delayed-connect").json()
+        with guacamole_db() as session:
+            intent = session.scalar(
+                select(GuacamoleLaunchIntent).where(
+                    GuacamoleLaunchIntent.lease_id == uuid.UUID(str(lease["id"])),
+                    GuacamoleLaunchIntent.launch_reference == str(launch["launch_reference"]),
+                )
+            )
+            assert intent is not None
+            session.add(
+                GuacamoleLaunchClaim(
+                    lease_id=uuid.UUID(str(lease["id"])),
+                    launch_reference=str(launch["launch_reference"]),
+                    redeem_attempt_id=uuid.uuid4(),
+                    operation="INITIAL_REDEEM",
+                    state="COMMITTED",
+                    claim_expires_at=utcnow() + timedelta(minutes=5),
+                    browser_session_digest="delayed-connect-session-digest",
+                )
+            )
+            session.commit()
+
+        releasing = client.post(
+            f"/api/v1/leases/{lease['id']}/force-release",
+            json={"reason": "脱敏延迟事件验证", "confirmed": True},
+        )
+        assert releasing.status_code == 200
+        assert releasing.json()["status"] == "RELEASING"
+
+        with guacamole_db() as session:
+            run_revoke_once(
+                session,
+                FakeGuacamoleProvider(),
+                settings=Settings(database_url="sqlite:///ignored"),
+            )
+            pending = session.get(WorkspaceLease, uuid.UUID(str(lease["id"])))
+            assert pending is not None and pending.status == WorkspaceLeaseStatus.RELEASING
+            assert session.get(WorkspaceLeaseSlot, instance.id) is not None
+
+        connected = _connect(
+            client,
+            launch,
+            instance.guacamole_connection_id,
+            "delayed-connect-tunnel",
+        )
+        assert connected.status_code == 200, connected.text
+        assert connected.json()["status"] == "RELEASING"
+
+        disconnected = client.post(
+            "/api/v1/guacamole/events/disconnect",
+            json={
+                "lease_id": lease["id"],
+                "guacamole_session_id": "delayed-connect-tunnel",
+                "disconnect_reason": "server",
+            },
+        )
+        assert disconnected.status_code == 200
+        assert disconnected.json()["status"] == "FORCE_RELEASED"
+
+    with guacamole_db() as session:
+        closed = session.get(WorkspaceLease, uuid.UUID(str(lease["id"])))
+        assert closed is not None and closed.status == WorkspaceLeaseStatus.FORCE_RELEASED
+        witness = session.scalar(
+            select(RemoteSession).where(
+                RemoteSession.guacamole_session_id == "delayed-connect-tunnel"
+            )
+        )
+        assert witness is not None and witness.disconnected_at is not None
+
+
+@pytest.mark.parametrize("disconnect_before_connect", [True, False])
+def test_user_release_waits_for_delayed_connect_and_disconnect(
+    guacamole_db, disconnect_before_connect: bool
+) -> None:
+    operator, _other, _admin, environment, instance = _seed(guacamole_db)
+    with _app(
+        guacamole_db, user=operator, provider=FakeGuacamoleProvider(), event_authorized=True
+    ) as client:
+        lease = _acquire(client, environment.id)
+        launch = _launch(client, str(lease["id"]), "user-delayed-connect").json()
+        with guacamole_db() as session:
+            session.add(
+                GuacamoleLaunchClaim(
+                    lease_id=uuid.UUID(str(lease["id"])),
+                    launch_reference=str(launch["launch_reference"]),
+                    redeem_attempt_id=uuid.uuid4(),
+                    operation="INITIAL_REDEEM",
+                    state="COMMITTED",
+                    claim_expires_at=utcnow() + timedelta(minutes=5),
+                    browser_session_digest="user-delayed-session-digest",
+                )
+            )
+            session.commit()
+
+        releasing = client.post(f"/api/v1/leases/{lease['id']}/release")
+        assert releasing.status_code == 200
+        assert releasing.json()["status"] == "RELEASING"
+        with guacamole_db() as session:
+            assert session.get(WorkspaceLeaseSlot, instance.id) is not None
+        with guacamole_db() as session:
+            run_revoke_once(
+                session,
+                FakeGuacamoleProvider(),
+                settings=Settings(database_url="sqlite:///ignored"),
+            )
+            pending = session.get(WorkspaceLease, uuid.UUID(str(lease["id"])))
+            assert pending is not None and pending.status == WorkspaceLeaseStatus.RELEASING
+
+        if disconnect_before_connect:
+            disconnected = client.post(
+                "/api/v1/guacamole/events/disconnect",
+                json={
+                    "lease_id": lease["id"],
+                    "guacamole_session_id": "user-delayed-tunnel",
+                },
+            )
+            assert disconnected.status_code == 200
+            assert disconnected.json()["status"] == "RELEASED"
+            late_connect = _connect(
+                client,
+                launch,
+                instance.guacamole_connection_id,
+                "user-delayed-tunnel",
+            )
+            assert late_connect.status_code == 401
+            assert late_connect.json()["error"]["code"] == "REMOTE_EVENT_UNAUTHORIZED"
+            return
+
+        connected = _connect(
+            client,
+            launch,
+            instance.guacamole_connection_id,
+            "user-delayed-tunnel",
+        )
+        assert connected.status_code == 200
+        assert connected.json()["status"] == "RELEASING"
+        disconnected = client.post(
+            "/api/v1/guacamole/events/disconnect",
+            json={
+                "lease_id": lease["id"],
+                "guacamole_session_id": "user-delayed-tunnel",
+            },
+        )
+        assert disconnected.status_code == 200
+        assert disconnected.json()["status"] == "RELEASED"
 
 
 def test_disconnect_unknown_session_does_not_mutate_lease(guacamole_db) -> None:

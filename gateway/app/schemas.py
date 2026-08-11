@@ -119,3 +119,12 @@ class ExtensionEventRequest(StrictModel):
 class ExtensionEventResponse(StrictModel):
     event_id: UUID
     status: EventState
+
+
+class ExtensionSessionStatusRequest(StrictModel):
+    browser_ticket: str = Field(min_length=1, max_length=512)
+    browser_session: str = Field(min_length=1, max_length=512)
+
+
+class ExtensionSessionStatusResponse(StrictModel):
+    status: Literal["ACTIVE", "REVOKED", "EXPIRED"]

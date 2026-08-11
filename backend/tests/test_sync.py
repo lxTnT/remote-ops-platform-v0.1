@@ -268,6 +268,60 @@ def test_configured_field_mapping_is_used(sync_context) -> None:
         assert hospital.name == "脱敏医院-映射"
 
 
+@pytest.mark.parametrize(
+    ("source_region", "expected_region"),
+    [
+        ("测试区域", "测试区域"),
+        ({"text": "测试区域"}, "测试区域"),
+        ({"value": [{"text": "测试区域"}]}, "测试区域"),
+        ([{"text": "测试区域"}], "测试区域"),
+        (None, None),
+        ([], None),
+    ],
+)
+def test_region_sync_uses_feishu_display_text(
+    sync_context, source_region: object, expected_region: str | None
+) -> None:
+    session_factory, settings = sync_context
+    record = _record(1)
+    record.fields["region"] = source_region
+
+    with session_factory() as session:
+        result = FeishuHospitalSyncService(session, _provider([record]), settings=settings).sync()
+        hospital = session.scalar(select(Hospital))
+
+        assert result.status == SyncRunStatus.SUCCEEDED
+        assert hospital is not None
+        assert hospital.region == expected_region
+
+
+@pytest.mark.parametrize(
+    "source_region",
+    [
+        {"id": "option-redacted-not-user-visible"},
+        {"value": "option-redacted-not-user-visible"},
+    ],
+)
+def test_unknown_region_shape_records_redacted_diagnostic(
+    sync_context, source_region: object
+) -> None:
+    session_factory, settings = sync_context
+    record = _record(1)
+    record.fields["region"] = source_region
+
+    with session_factory() as session:
+        result = FeishuHospitalSyncService(session, _provider([record]), settings=settings).sync()
+        error = session.scalar(select(SyncError))
+
+        assert result.status == SyncRunStatus.PARTIAL
+        assert result.records_failed == 1
+        assert error is not None
+        assert error.error_code == "REGION_VALUE_UNSUPPORTED"
+        assert error.field_name == "region"
+        assert error.message == "Invalid source record"
+        assert "option-redacted-not-user-visible" not in error.message
+
+
 def test_http_provider_retries_transport_failure_without_logging_secrets(monkeypatch) -> None:
     settings = Settings(
         database_url="sqlite://",
@@ -393,6 +447,7 @@ def test_hospital_directory_visibility_and_derived_remote_status(sync_context) -
             feishu_record_id="rec-redacted-enabled",
             name="脱敏医院-已启用",
             source_status="ACTIVE",
+            region="测试区域",
         )
         paused = Hospital(
             external_hospital_id="hospital-redacted-paused",
@@ -405,6 +460,7 @@ def test_hospital_directory_visibility_and_derived_remote_status(sync_context) -
             feishu_record_id="rec-redacted-mixed",
             name="脱敏医院-多环境",
             source_status="ACTIVE",
+            region="测试区域",
         )
         session.add_all([unconfigured, configuring, enabled, paused, mixed])
         session.flush()
@@ -472,7 +528,9 @@ def test_hospital_directory_visibility_and_derived_remote_status(sync_context) -
     with TestClient(application) as client:
         ordinary_response = client.get("/api/v1/hospitals")
         assert ordinary_response.status_code == 200
-        ordinary_items = ordinary_response.json()
+        ordinary_page = ordinary_response.json()
+        ordinary_items = ordinary_page["items"]
+        assert ordinary_page["total"] == 2
         assert {item["name"] for item in ordinary_items} == {"脱敏医院-已启用", "脱敏医院-多环境"}
         assert {item["remote_status"] for item in ordinary_items} == {"ENABLED"}
         hidden_detail = client.get(f"/api/v1/hospitals/{unconfigured.id}")
@@ -481,7 +539,7 @@ def test_hospital_directory_visibility_and_derived_remote_status(sync_context) -
         application.dependency_overrides[get_current_user] = lambda: admin
         all_response = client.get("/api/v1/hospitals")
         assert all_response.status_code == 200
-        all_items = all_response.json()
+        all_items = all_response.json()["items"]
         assert {item["name"] for item in all_items} == {
             "脱敏医院-未配置",
             "脱敏医院-配置中",
@@ -508,8 +566,15 @@ def test_hospital_directory_visibility_and_derived_remote_status(sync_context) -
         ):
             filtered = client.get("/api/v1/hospitals", params={"remote_status": status})
             assert filtered.status_code == 200
-            assert {item["name"] for item in filtered.json()} == {expected_name} | (
+            assert {item["name"] for item in filtered.json()["items"]} == {expected_name} | (
                 {"脱敏医院-多环境"} if status == "ENABLED" else set()
             )
+        region_filtered = client.get("/api/v1/hospitals", params={"region": "测试区域"})
+        assert region_filtered.status_code == 200
+        assert region_filtered.json()["total"] == 2
+        assert {item["name"] for item in region_filtered.json()["items"]} == {
+            "脱敏医院-已启用",
+            "脱敏医院-多环境",
+        }
 
     assert "remote_enabled" not in Hospital.__table__.columns

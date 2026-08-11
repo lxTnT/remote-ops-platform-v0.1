@@ -94,7 +94,6 @@ def run_revoke_once(
                 )
             )
             if persisted is not None:
-                persisted.last_error_code = exc.reason.value
                 persisted.lease_owner = None
                 persisted.lease_expires_at = None
                 if (
@@ -107,8 +106,19 @@ def run_revoke_once(
                     or persisted.attempts >= settings.guacamole_revoke_max_attempts
                 ):
                     persisted.status = DEAD_LETTER
+                    persisted.last_error_code = (
+                        "GUACAMOLE_REVOKE_PERMANENT_FAILURE"
+                        if exc.reason
+                        in {
+                            GuacamoleFailureReason.CONFLICT,
+                            GuacamoleFailureReason.MALFORMED_RESPONSE,
+                            GuacamoleFailureReason.NOT_CONFIGURED,
+                        }
+                        else "GUACAMOLE_REVOKE_RETRY_EXHAUSTED"
+                    )
                 else:
                     persisted.status = RETRYABLE
+                    persisted.last_error_code = "GUACAMOLE_REVOKE_RETRY_PENDING"
                     persisted.next_attempt_at = current + timedelta(
                         seconds=settings.guacamole_revoke_retry_seconds
                     )
@@ -124,18 +134,20 @@ def run_revoke_once(
                 )
             )
             if persisted is not None:
-                persisted.last_error_code = "unexpected"
                 persisted.lease_owner = None
                 persisted.lease_expires_at = None
                 if persisted.attempts >= settings.guacamole_revoke_max_attempts:
                     persisted.status = DEAD_LETTER
+                    persisted.last_error_code = "GUACAMOLE_REVOKE_RETRY_EXHAUSTED"
                 else:
                     persisted.status = RETRYABLE
+                    persisted.last_error_code = "GUACAMOLE_REVOKE_RETRY_PENDING"
                     persisted.next_attempt_at = current + timedelta(
                         seconds=settings.guacamole_revoke_retry_seconds
                     )
         return row
     else:
+        completed_lease_id = None
         with session.begin():
             persisted = session.scalar(
                 select(GuacamoleRevokeOutbox).where(
@@ -150,6 +162,27 @@ def run_revoke_once(
                 persisted.delivered_at = current
                 persisted.lease_owner = None
                 persisted.lease_expires_at = None
+                completed_lease_id = persisted.lease_id
+        if completed_lease_id is not None:
+            from app.db.models import RemoteSession, WorkspaceLease, WorkspaceLeaseStatus
+            from app.workspaces.service import complete_release, force_release_revoke_delivered
+
+            lease = session.get(WorkspaceLease, completed_lease_id)
+            sessions = session.execute(
+                select(RemoteSession.id, RemoteSession.disconnected_at).where(
+                    RemoteSession.lease_id == completed_lease_id
+                )
+            ).all()
+            active_session = any(row.disconnected_at is None for row in sessions)
+            disconnect_seen = any(row.disconnected_at is not None for row in sessions)
+            if (
+                lease is not None
+                and lease.status == WorkspaceLeaseStatus.RELEASING
+                and not active_session
+                and disconnect_seen
+                and force_release_revoke_delivered(session, completed_lease_id)
+            ):
+                complete_release(session, completed_lease_id)
         return row
 
 

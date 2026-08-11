@@ -27,7 +27,9 @@ describe('App', () => {
             }),
           )
         }
-        return Promise.resolve(response([]))
+        return Promise.resolve(
+          response({ items: [], offset: 0, limit: 20, total: 0 }),
+        )
       }),
     )
 
@@ -55,7 +57,9 @@ describe('App', () => {
             }),
           )
         }
-        return Promise.resolve(response([]))
+        return Promise.resolve(
+          response({ items: [], offset: 0, limit: 20, total: 0 }),
+        )
       }),
     )
 
@@ -143,7 +147,9 @@ describe('App', () => {
           }),
         )
       }
-      return Promise.resolve(response([]))
+      return Promise.resolve(
+        response({ items: [], offset: 0, limit: 20, total: 0 }),
+      )
     })
     vi.stubGlobal('fetch', fetchMock)
 
@@ -160,5 +166,44 @@ describe('App', () => {
       expect.stringContaining('/api/v1/auth/local/login'),
       expect.objectContaining({ method: 'POST' }),
     )
+  })
+
+  it('calls logout and returns to the local login page', async () => {
+    sessionStorage.setItem('remote-ops-active-lease-id', 'lease-user-a')
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/auth/me')) {
+        return Promise.resolve(
+          response({
+            id: 'user-redacted',
+            name: '脱敏运维',
+            role: 'OPERATOR',
+            status: 'ACTIVE',
+          }),
+        )
+      }
+      if (url.includes('/auth/logout')) {
+        return Promise.resolve(response({ logged_out: true }))
+      }
+      return Promise.resolve(
+        response({ items: [], offset: 0, limit: 20, total: 0 }),
+      )
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const wrapper = mount(App)
+    await flushPromises()
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '退出登录')
+      ?.trigger('click')
+    await flushPromises()
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining('/api/v1/auth/logout'),
+      expect.objectContaining({ method: 'POST' }),
+    )
+    expect(wrapper.text()).toContain('本地账号登录')
+    expect(sessionStorage.getItem('remote-ops-active-lease-id')).toBeNull()
   })
 })

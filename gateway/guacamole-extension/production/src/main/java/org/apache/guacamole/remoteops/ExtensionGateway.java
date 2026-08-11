@@ -7,6 +7,8 @@ public interface ExtensionGateway {
 
     RedeemResult redeem(String ticket, String browserSession, String catalogDigest) throws Exception;
 
+    String sessionStatus(String ticket, String browserSession) throws Exception;
+
     void sendEvent(
             String ticket,
             String browserSession,

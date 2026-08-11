@@ -13,7 +13,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import ConfigDict
-from sqlalchemy import and_, exists, func, or_, select
+from sqlalchemy import and_, case, exists, func, or_, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import Select
 from sqlalchemy.sql.elements import ColumnElement
@@ -24,6 +24,7 @@ from app.api.schema import ApiModel
 from app.core.config import Settings, get_settings
 from app.db.models import (
     AuditLog,
+    GuacamoleRevokeOutbox,
     Hospital,
     ProxmoxStatus,
     RemoteEnvironment,
@@ -97,6 +98,8 @@ class AdminWorkspaceLeaseResponse(ApiModel):
     released_at: datetime | None
     occupied_seconds: int
     current_occupancy: bool
+    release_delivery_status: str | None
+    release_error_code: str | None
     consistency: Literal[
         "CONSISTENT",
         "ORPHAN_ACTIVE_LEASE",
@@ -289,6 +292,30 @@ def _lease_select(conditions: list[ColumnElement[bool]]) -> Select[Any]:
             RemoteSession.disconnected_at.is_(None),
         )
     ).label("has_active_session")
+    revoke_summary = (
+        select(
+            GuacamoleRevokeOutbox.lease_id.label("revoke_lease_id"),
+            func.count(GuacamoleRevokeOutbox.id).label("revoke_count"),
+            func.sum(case((GuacamoleRevokeOutbox.status == "SUCCEEDED", 1), else_=0)).label(
+                "revoke_succeeded"
+            ),
+            func.sum(case((GuacamoleRevokeOutbox.status == "DEAD_LETTER", 1), else_=0)).label(
+                "revoke_failed"
+            ),
+            func.max(
+                case(
+                    (
+                        GuacamoleRevokeOutbox.status == "DEAD_LETTER",
+                        GuacamoleRevokeOutbox.last_error_code,
+                    ),
+                    else_=None,
+                )
+            ).label("revoke_failure_code"),
+            func.max(GuacamoleRevokeOutbox.last_error_code).label("revoke_error_code"),
+        )
+        .group_by(GuacamoleRevokeOutbox.lease_id)
+        .subquery()
+    )
     statement = (
         select(
             WorkspaceLease,
@@ -298,6 +325,11 @@ def _lease_select(conditions: list[ColumnElement[bool]]) -> Select[Any]:
             User,
             WorkspaceLeaseSlot,
             active_session,
+            revoke_summary.c.revoke_count,
+            revoke_summary.c.revoke_succeeded,
+            revoke_summary.c.revoke_failed,
+            revoke_summary.c.revoke_failure_code,
+            revoke_summary.c.revoke_error_code,
         )
         .join(WorkspaceInstance, WorkspaceInstance.id == WorkspaceLease.workspace_instance_id)
         .join(
@@ -307,6 +339,10 @@ def _lease_select(conditions: list[ColumnElement[bool]]) -> Select[Any]:
         .join(Hospital, Hospital.id == RemoteEnvironment.hospital_id)
         .join(User, User.id == WorkspaceLease.user_id)
         .outerjoin(WorkspaceLeaseSlot, WorkspaceLeaseSlot.lease_id == WorkspaceLease.id)
+        .outerjoin(
+            revoke_summary,
+            revoke_summary.c.revoke_lease_id == WorkspaceLease.id,
+        )
     )
     if conditions:
         statement = statement.where(and_(*conditions))
@@ -323,6 +359,8 @@ def _lease_response(
     slot: WorkspaceLeaseSlot | None,
     has_active_session: bool,
     settings: Settings,
+    release_delivery_status: str | None = None,
+    release_error_code: str | None = None,
 ) -> AdminWorkspaceLeaseResponse:
     is_active = lease.status in ACTIVE_LEASE_STATUSES
     current_occupancy = is_active or has_active_session
@@ -358,6 +396,8 @@ def _lease_response(
         released_at=lease.released_at,
         occupied_seconds=occupied_seconds,
         current_occupancy=current_occupancy,
+        release_delivery_status=release_delivery_status,
+        release_error_code=release_error_code,
         consistency=consistency,
         proxmox=_snapshot_response(instance, settings),
     )
@@ -407,10 +447,65 @@ def list_workspace_leases(
             slot=slot,
             has_active_session=bool(has_active_session),
             settings=settings,
+            **_release_delivery(
+                lease,
+                settings,
+                revoke_count=int(revoke_count or 0),
+                revoke_succeeded=int(revoke_succeeded or 0),
+                revoke_failed=int(revoke_failed or 0),
+                revoke_failure_code=revoke_failure_code,
+                revoke_error_code=revoke_error_code,
+            ),
         )
-        for lease, instance, environment, hospital, user, slot, has_active_session in rows
+        for (
+            lease,
+            instance,
+            environment,
+            hospital,
+            user,
+            slot,
+            has_active_session,
+            revoke_count,
+            revoke_succeeded,
+            revoke_failed,
+            revoke_failure_code,
+            revoke_error_code,
+        ) in rows
     ]
     return AdminWorkspaceLeaseListResponse(items=items, offset=offset, limit=limit, total=total)
+
+
+def _release_delivery(
+    lease: WorkspaceLease,
+    settings: Settings,
+    *,
+    revoke_count: int,
+    revoke_succeeded: int,
+    revoke_failed: int,
+    revoke_failure_code: str | None,
+    revoke_error_code: str | None,
+) -> dict[str, str | None]:
+    if lease.status != WorkspaceLeaseStatus.RELEASING:
+        return {"release_delivery_status": None, "release_error_code": None}
+    if revoke_failed:
+        return {
+            "release_delivery_status": "FAILED",
+            "release_error_code": revoke_failure_code,
+        }
+    if revoke_count and revoke_succeeded == revoke_count:
+        elapsed = (utcnow() - (lease.last_activity_at or lease.started_at)).total_seconds()
+        return {
+            "release_delivery_status": "WAITING_FOR_DISCONNECT",
+            "release_error_code": (
+                "GUACAMOLE_DISCONNECT_TIMEOUT"
+                if elapsed >= settings.guacamole_disconnect_alert_seconds
+                else "GUACAMOLE_DISCONNECT_PENDING"
+            ),
+        }
+    return {
+        "release_delivery_status": "REVOKE_PENDING",
+        "release_error_code": revoke_error_code,
+    }
 
 
 @router.get("/audit-logs", response_model=AdminAuditLogListResponse)

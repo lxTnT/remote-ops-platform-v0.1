@@ -3,8 +3,11 @@ import { describe, expect, it } from 'vitest'
 import { ApiError, type PlatformApi, type WorkspaceLease } from '@/api/platform'
 import {
   clearEnterOperationKey,
+  clearWorkspaceState,
   enterWorkspace,
   getOrCreateEnterOperationKey,
+  getRememberedLeaseId,
+  rememberActiveLease,
   workspaceErrorMessage,
 } from './workspaceFlow'
 
@@ -53,5 +56,16 @@ describe('workspaceErrorMessage', () => {
 
     expect(getOrCreateEnterOperationKey(leaseId)).not.toBe(operationKey)
     clearEnterOperationKey(leaseId)
+  })
+
+  it('clears all workspace state at an authenticated user boundary', () => {
+    rememberActiveLease('lease-user-a')
+    const priorKey = getOrCreateEnterOperationKey('lease-user-a')
+
+    clearWorkspaceState()
+
+    expect(getRememberedLeaseId()).toBeNull()
+    expect(getOrCreateEnterOperationKey('lease-user-a')).not.toBe(priorKey)
+    clearWorkspaceState()
   })
 })

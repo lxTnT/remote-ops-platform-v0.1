@@ -2,6 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 
 import type { AdminPlatformApi } from '@/api/admin'
+import type { PlatformApi } from '@/api/platform'
 
 import AdminAudit from './AdminAudit.vue'
 
@@ -20,12 +21,24 @@ const operator = {
 
 function apiWith(
   listAdminAuditLogs: AdminPlatformApi['listAdminAuditLogs'],
-): AdminPlatformApi {
+): AdminPlatformApi & Pick<PlatformApi, 'listLocalUsers'> {
   return {
     getAdminWorkspaceSummary: vi.fn(),
     listAdminWorkspaceLeases: vi.fn(),
     listAdminAuditLogs,
     forceReleaseLease: vi.fn(),
+    listLocalUsers: vi.fn().mockResolvedValue([
+      {
+        id: 'actor-redacted',
+        username: 'operator-redacted',
+        name: '脱敏运维',
+        role: 'OPERATOR',
+        status: 'ACTIVE',
+        password_change_required: false,
+        failed_attempts: 0,
+        locked_until: null,
+      },
+    ]),
   }
 }
 
@@ -53,7 +66,7 @@ describe('AdminAudit', () => {
     })
     await flushPromises()
     await wrapper
-      .get('input[placeholder="例如 LEASE_ACQUIRED"]')
+      .get('[data-testid="audit-action-filter"]')
       .setValue('LEASE_ACQUIRED')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
@@ -66,6 +79,10 @@ describe('AdminAudit', () => {
     )
     expect(wrapper.text()).toContain('脱敏运维')
     expect(wrapper.text()).toContain('时间格式异常')
+    expect(wrapper.get('[data-testid="audit-actor-filter"]').text()).toContain(
+      'operator-redacted',
+    )
+    expect(wrapper.get('.audit-success').text()).toBe('成功')
   })
 
   it('submits actor and object id filters without displaying raw request data', async () => {
@@ -80,7 +97,7 @@ describe('AdminAudit', () => {
     })
     await flushPromises()
     await wrapper
-      .get('input[placeholder="操作者用户 ID"]')
+      .get('[data-testid="audit-actor-filter"]')
       .setValue('actor-redacted')
     await wrapper
       .get('input[placeholder="对象 ID"]')

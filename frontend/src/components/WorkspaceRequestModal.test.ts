@@ -23,6 +23,7 @@ const environment: RemoteEnvironment = {
 function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
   return {
     getCurrentUser: vi.fn(),
+    logout: vi.fn(),
     loginLocal: vi.fn(),
     changePassword: vi.fn(),
     listHospitals: vi.fn(),

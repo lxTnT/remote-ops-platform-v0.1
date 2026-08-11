@@ -173,7 +173,7 @@ def test_admin_detail_and_list_are_safe_and_filterable(remote_context) -> None:
     with _client(factory, user=operator, admin=admin) as client:
         hospitals = client.get("/api/v1/hospitals")
         assert hospitals.status_code == 200
-        assert "脱敏医院-已停用" not in {item["name"] for item in hospitals.json()}
+        assert "脱敏医院-已停用" not in {item["name"] for item in hospitals.json()["items"]}
         assert client.get(f"/api/v1/hospitals/{disabled_hospital.id}").status_code == 404
         response = client.get(
             "/api/v1/remote-environments", params={"hospital_id": str(hospital.id)}

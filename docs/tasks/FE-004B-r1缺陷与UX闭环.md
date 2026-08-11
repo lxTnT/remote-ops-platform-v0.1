@@ -59,12 +59,16 @@
 
 ## 允许修改范围
 
-- `backend/app/`、`backend/tests/`：释放状态、revoke worker、同步字段映射、管理查询合同。
-- `frontend/src/`、前端测试和样式：上述 UX、状态提示、退出登录、区域筛选和分页。
+ - `backend/app/`、`backend/tests/`：释放状态、revoke worker、同步字段映射、管理查询合同。
+ - `gateway/app/`、`gateway/tests/`、`gateway/guacamole-extension/production/`：仅限 DEF-2/DEF-3 的 extension-key 内部 session-status 合同、活动 tunnel fail-closed 关闭与回归测试。
+ - `gateway/db/`、Gateway 数据库迁移：仅在 Memory/SQL store 为同一内部状态合同保持一致所必需时修改。
+ - `frontend/src/`、前端测试和样式：上述 UX、状态提示、退出登录、区域筛选和分页。
 - `deploy/p2-003/`、`tools/`：仅在修复改变运行时合同时更新门禁、Manifest、组包和验证脚本。
 - FE-004A/B 任务书、公司手册、验收矩阵、项目台账和本地知识库镜像。
 
-## 本机验收标准
+DEF-2/DEF-3 的扩围以 `ADR-0048` 为唯一设计边界。不得把 Gateway revoke 成功解释为远程会话已经断开，也不得向 extension 返回 lease、用户或凭据数据。
+
+ ## 本机验收标准
 
 1. DEF-1～DEF-4 均有红测→绿测，且后端/前端全量门禁通过。
 2. force-release 成功、失败、重试、worker 重启、disconnect 先后顺序和远程会话断开均有可重复测试。

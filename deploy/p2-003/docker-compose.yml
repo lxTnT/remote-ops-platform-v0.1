@@ -61,6 +61,7 @@ services:
       APP_P2_003E_ACCEPTANCE_GATE_TTL_SECONDS: ${APP_P2_003E_ACCEPTANCE_GATE_TTL_SECONDS:-900}
       APP_FEISHU_OAUTH_ENABLED: ${APP_FEISHU_OAUTH_ENABLED:-false}
       APP_LOCAL_PASSWORD_ENABLED: ${APP_LOCAL_PASSWORD_ENABLED:-true}
+      APP_GUACAMOLE_DISCONNECT_ALERT_SECONDS: ${APP_GUACAMOLE_DISCONNECT_ALERT_SECONDS:-120}
       APP_API_TLS_CERT_FILE: /run/secrets/api_tls_cert
       APP_API_TLS_KEY_FILE: /run/secrets/api_tls_key
     secrets:
@@ -270,6 +271,8 @@ services:
       APP_GUACAMOLE_GATEWAY_URL: https://gateway:8443/v1/launches
       APP_GUACAMOLE_GATEWAY_CA_CERT_FILE: /run/secrets/gateway_tls_ca
       APP_GUACAMOLE_REVOKE_MAX_ATTEMPTS: ${APP_GUACAMOLE_REVOKE_MAX_ATTEMPTS:-10}
+      APP_GUACAMOLE_REVOKE_RETRY_SECONDS: ${APP_GUACAMOLE_REVOKE_RETRY_SECONDS:-15}
+      APP_GUACAMOLE_REVOKE_LEASE_SECONDS: ${APP_GUACAMOLE_REVOKE_LEASE_SECONDS:-30}
     secrets: [app_db_password, app_gateway_key, gateway_tls_ca]
     depends_on:
       app-migrate: {condition: service_completed_successfully}
@@ -443,6 +446,7 @@ services:
       REMOTE_OPS_CONNECTION_CATALOG_FILE: /run/secrets/guac_connection_catalog
       REMOTE_OPS_TICKET_COOKIE_NAME: remote_ops_guacamole_ticket
       REMOTE_OPS_SESSION_COOKIE_NAME: remote_ops_browser_session
+      REMOTE_OPS_SESSION_STATUS_POLL_MILLIS: ${GUACAMOLE_SESSION_STATUS_POLL_MILLIS:-2000}
     secrets: [guac_db_password, extension_key, gateway_tls_ca, guac_connection_catalog]
     volumes:
       - ${GUACAMOLE_ENTRYPOINT_HOST_PATH:?set GUACAMOLE_ENTRYPOINT_HOST_PATH}:/run/remote-ops/guacamole-entrypoint.sh:ro

@@ -20,15 +20,16 @@ const props = defineProps<{
   user: CurrentUser
 }>()
 
-const pageSize = 8
+const pageSize = 20
 const query = ref('')
+const region = ref('')
 const selectedStatus = ref<DirectoryRemoteStatus | ''>('')
 const offset = ref(0)
 const lastRequestedOffset = ref(0)
 const hospitals = ref<Hospital[]>([])
 const state = ref<'loading' | 'ready' | 'error' | 'forbidden'>('loading')
 const errorMessage = ref('')
-const hasNextPage = ref(false)
+const total = ref(0)
 const pageLoading = ref(false)
 const pageError = ref('')
 const pageNotice = ref('')
@@ -62,18 +63,19 @@ async function load(requestedOffset = offset.value) {
         props.user.role === 'ADMIN' && selectedStatus.value
           ? selectedStatus.value
           : undefined,
+      region: region.value.trim() || undefined,
       offset: requestedOffset,
       limit: pageSize,
     })
-    if (requestedOffset > 0 && result.length === 0) {
-      hasNextPage.value = false
+    if (requestedOffset > 0 && result.items.length === 0) {
+      total.value = result.total
       pageNotice.value = '已到目录最后一页，当前页数据已保留。'
       state.value = 'ready'
       return
     }
     offset.value = requestedOffset
-    hospitals.value = result
-    hasNextPage.value = result.length === pageSize
+    hospitals.value = result.items
+    total.value = result.total
     state.value = 'ready'
   } catch (error) {
     const message = safeErrorMessage(error, '医院目录加载失败')
@@ -96,6 +98,8 @@ function search() {
 function changePage(delta: number) {
   void load(Math.max(0, offset.value + delta * pageSize))
 }
+
+const totalPages = () => Math.max(1, Math.ceil(total.value / pageSize))
 
 void load()
 </script>
@@ -137,6 +141,15 @@ void load()
             {{ label }}
           </option>
         </select>
+      </label>
+      <label class="filter-field">
+        <span>区域</span>
+        <input
+          v-model="region"
+          type="search"
+          placeholder="输入区域名称"
+          maxlength="128"
+        />
       </label>
       <button class="primary-button" type="submit">搜索</button>
     </form>
@@ -229,7 +242,10 @@ void load()
       class="pagination"
       aria-label="医院目录分页"
     >
-      <span>第 {{ Math.floor(offset / pageSize) + 1 }} 页</span>
+      <span>
+        第 {{ Math.floor(offset / pageSize) + 1 }} / {{ totalPages() }} 页， 共
+        {{ total }} 条
+      </span>
       <div>
         <button
           class="secondary-button"
@@ -242,7 +258,7 @@ void load()
         <button
           class="secondary-button"
           type="button"
-          :disabled="!hasNextPage || pageLoading"
+          :disabled="offset + pageSize >= total || pageLoading"
           @click="changePage(1)"
         >
           下一页

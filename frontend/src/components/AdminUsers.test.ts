@@ -44,6 +44,7 @@ const users: LocalUser[] = [
 function baseApi(overrides: Partial<PlatformApi> = {}): PlatformApi {
   return {
     getCurrentUser: vi.fn(),
+    logout: vi.fn(),
     loginLocal: vi.fn(),
     changePassword: vi.fn(),
     listLocalUsers: vi.fn().mockResolvedValue(users),
@@ -95,6 +96,8 @@ describe('AdminUsers', () => {
     expect(wrapper.findAll('tbody .table-actions button')).toHaveLength(5)
     expect(wrapper.text()).toContain('未锁定')
     expect(wrapper.text()).toContain('2099')
+    expect(wrapper.text()).toContain('用户不可硬删除')
+    expect(wrapper.text()).toContain('使用停用保留')
   })
 
   it('does not interpret an unzoned lock deadline as browser-local time', async () => {

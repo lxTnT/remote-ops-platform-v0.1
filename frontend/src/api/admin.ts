@@ -44,6 +44,8 @@ export interface AdminWorkspaceLease {
   released_at: string | null
   occupied_seconds: number
   current_occupancy: boolean
+  release_delivery_status?: string | null
+  release_error_code?: string | null
   consistency: AdminConsistency
   proxmox: AdminSnapshot
 }

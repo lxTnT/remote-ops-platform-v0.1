@@ -15,6 +15,7 @@ from app.db.base import Base
 from app.db.models import (
     AuditLog,
     EnvironmentType,
+    GuacamoleRevokeOutbox,
     Hospital,
     LocalCredential,
     ProxmoxStatus,
@@ -212,6 +213,33 @@ def test_admin_lease_query_detects_orphan_active_lease(admin_context) -> None:
         response = client.get("/api/v1/admin/workspace-leases", params={"current_only": "true"})
         assert response.status_code == 200
         assert response.json()["items"][0]["consistency"] == "ORPHAN_ACTIVE_LEASE"
+
+
+def test_admin_lease_query_exposes_fixed_force_release_alert(admin_context) -> None:
+    factory, admin, _operator = admin_context
+    with factory() as session:
+        lease = session.scalar(select(WorkspaceLease))
+        assert lease is not None
+        lease.status = WorkspaceLeaseStatus.RELEASING
+        lease.force_release_requested = True
+        lease.last_activity_at = utcnow() - timedelta(minutes=5)
+        session.add(
+            GuacamoleRevokeOutbox(
+                lease_id=lease.id,
+                launch_reference=f"remote-launch:{uuid.uuid4()}",
+                reason="FORCE_RELEASED",
+                status="SUCCEEDED",
+                next_attempt_at=utcnow(),
+            )
+        )
+        session.commit()
+
+    with _client(factory, admin=admin) as client:
+        response = client.get("/api/v1/admin/workspace-leases", params={"current_only": True})
+        assert response.status_code == 200
+        item = response.json()["items"][0]
+        assert item["release_delivery_status"] == "WAITING_FOR_DISCONNECT"
+        assert item["release_error_code"] == "GUACAMOLE_DISCONNECT_TIMEOUT"
 
 
 def test_admin_current_view_includes_orphan_sessions_without_double_counting_status(

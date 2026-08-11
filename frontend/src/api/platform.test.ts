@@ -8,6 +8,26 @@ afterEach(() => {
 })
 
 describe('platform API session handling', () => {
+  it('sends hospital region and page parameters and returns server totals', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ items: [], offset: 20, limit: 20, total: 41 }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const page = await platformApi.listHospitals({
+      q: '脱敏关键词',
+      region: '测试区域',
+      offset: 20,
+      limit: 20,
+    })
+
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('region=')
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('offset=20')
+    expect(page.total).toBe(41)
+  })
+
   it('keeps lease labels in one list response and sends browser launch claims in POST bodies', async () => {
     const fetchMock = vi
       .fn()

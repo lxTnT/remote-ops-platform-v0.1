@@ -15,6 +15,7 @@ const admin = {
 function apiWith(detail: PlatformApi['getHospital']): PlatformApi {
   return {
     getCurrentUser: vi.fn(),
+    logout: vi.fn(),
     loginLocal: vi.fn(),
     changePassword: vi.fn(),
     listLocalUsers: vi.fn(),

@@ -78,7 +78,7 @@ def test_worker_dead_letters_permanent_provider_failure(revoke_db) -> None:
         )
         assert row is not None
         assert row.status == DEAD_LETTER
-        assert row.last_error_code == GuacamoleFailureReason.CONFLICT.value
+        assert row.last_error_code == "GUACAMOLE_REVOKE_PERMANENT_FAILURE"
 
 
 def test_worker_retries_network_provider_failure(revoke_db) -> None:
@@ -96,6 +96,58 @@ def test_worker_retries_network_provider_failure(revoke_db) -> None:
         assert row is not None
         assert row.status == RETRYABLE
         assert row.next_attempt_at >= utcnow() - timedelta(seconds=1)
+
+
+def test_worker_exposes_fixed_retry_exhausted_alert(revoke_db) -> None:
+    reference = f"remote-launch:{uuid4()}"
+    _enqueue(revoke_db, reason="FORCE_RELEASED", reference=reference)
+    provider = FakeGuacamoleProvider(failures={reference: GuacamoleFailureReason.UNAVAILABLE})
+    settings = Settings(
+        database_url=SecretStr("sqlite:///ignored"),
+        guacamole_revoke_retry_seconds=1,
+        guacamole_revoke_max_attempts=1,
+    )
+
+    with revoke_db() as session:
+        run_revoke_once(session, provider, settings=settings)
+
+    with revoke_db() as session:
+        row = session.scalar(
+            select(GuacamoleRevokeOutbox).where(GuacamoleRevokeOutbox.launch_reference == reference)
+        )
+        assert row is not None
+        assert row.status == DEAD_LETTER
+        assert row.last_error_code == "GUACAMOLE_REVOKE_RETRY_EXHAUSTED"
+
+
+def test_worker_restart_reclaims_stale_inflight_once(revoke_db) -> None:
+    reference = f"remote-launch:{uuid4()}"
+    _enqueue(revoke_db, reason="FORCE_RELEASED", reference=reference)
+    with revoke_db() as session:
+        row = session.scalar(
+            select(GuacamoleRevokeOutbox).where(GuacamoleRevokeOutbox.launch_reference == reference)
+        )
+        assert row is not None
+        row.status = "IN_FLIGHT"
+        row.lease_owner = "stale-worker-redacted"
+        row.lease_expires_at = utcnow() - timedelta(seconds=1)
+        session.commit()
+
+    provider = FakeGuacamoleProvider()
+    with revoke_db() as session:
+        delivered = run_revoke_once(session, provider, settings=_settings())
+    with revoke_db() as session:
+        replay = run_revoke_once(session, provider, settings=_settings())
+
+    assert delivered is not None
+    assert replay is None
+    with revoke_db() as session:
+        row = session.scalar(
+            select(GuacamoleRevokeOutbox).where(GuacamoleRevokeOutbox.launch_reference == reference)
+        )
+        assert row is not None
+        assert row.status == SUCCEEDED
+        assert row.attempts == 1
 
 
 def test_scheduled_worker_survives_iteration_failures(monkeypatch, caplog) -> None:

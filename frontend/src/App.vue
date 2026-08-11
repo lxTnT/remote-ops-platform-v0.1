@@ -20,6 +20,7 @@ import StatePanel from '@/components/StatePanel.vue'
 import SyncAdmin from '@/components/SyncAdmin.vue'
 import MySessions from '@/components/MySessions.vue'
 import { navigate, useRouter } from '@/router'
+import { clearWorkspaceState } from '@/workspaceFlow'
 
 const user = ref<CurrentUser | null>(null)
 const authState = ref<
@@ -30,6 +31,8 @@ const loginUsername = ref('')
 const loginPassword = ref('')
 const loginSubmitting = ref(false)
 const loginError = ref('')
+const logoutSubmitting = ref(false)
+const logoutError = ref('')
 const currentPassword = ref('')
 const newPassword = ref('')
 const passwordSubmitting = ref(false)
@@ -91,6 +94,23 @@ async function submitPasswordChange() {
     passwordError.value = safeErrorMessage(error, '修改密码失败')
   } finally {
     passwordSubmitting.value = false
+  }
+}
+
+async function submitLogout() {
+  logoutSubmitting.value = true
+  logoutError.value = ''
+  try {
+    await platformApi.logout()
+    clearWorkspaceState()
+    user.value = null
+    authState.value = 'signed-out'
+    loginPassword.value = ''
+    navigate({ name: 'directory' })
+  } catch (error) {
+    logoutError.value = safeErrorMessage(error, '退出登录失败')
+  } finally {
+    logoutSubmitting.value = false
   }
 }
 
@@ -177,6 +197,14 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
       <div v-if="authState === 'ready' && user" class="user-chip">
         <span>{{ user.name }}</span>
         <small>{{ user.role === 'ADMIN' ? '管理员' : '运维人员' }}</small>
+        <button
+          class="secondary-button"
+          type="button"
+          :disabled="logoutSubmitting"
+          @click="submitLogout"
+        >
+          {{ logoutSubmitting ? '退出中…' : '退出登录' }}
+        </button>
       </div>
     </header>
 
@@ -184,6 +212,9 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
       <div v-if="authState === 'ready' && user" class="breadcrumb">
         远程运维平台 <span>/</span> {{ routeLabel() }}
       </div>
+      <p v-if="logoutError" class="form-error" role="alert">
+        {{ logoutError }}
+      </p>
       <StatePanel
         v-if="authState === 'loading'"
         title="正在确认登录状态"

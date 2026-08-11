@@ -15,6 +15,7 @@ const user = {
 function apiWith(listHospitals: PlatformApi['listHospitals']): PlatformApi {
   return {
     getCurrentUser: vi.fn(),
+    logout: vi.fn(),
     loginLocal: vi.fn(),
     changePassword: vi.fn(),
     listLocalUsers: vi.fn(),
@@ -41,22 +42,28 @@ function apiWith(listHospitals: PlatformApi['listHospitals']): PlatformApi {
   }
 }
 
+function hospitalPage(items: object[], total = items.length) {
+  return { items, offset: 0, limit: 20, total }
+}
+
 describe('HospitalDirectory', () => {
   it('renders only the server-provided operator results and paginates', async () => {
-    const listHospitals = vi.fn().mockResolvedValue([
-      {
-        id: 'hospital-redacted-1',
-        external_hospital_id: 'external-redacted-1',
-        feishu_record_id: 'record-redacted-1',
-        name: '脱敏医院-一',
-        region: '测试区域',
-        source_status: 'ACTIVE',
-        enabled: true,
-        remote_status: 'ENABLED',
-        source_updated_at: null,
-        last_synced_at: '2026-07-31T00:00:00Z',
-      },
-    ])
+    const listHospitals = vi.fn().mockResolvedValue(
+      hospitalPage([
+        {
+          id: 'hospital-redacted-1',
+          external_hospital_id: 'external-redacted-1',
+          feishu_record_id: 'record-redacted-1',
+          name: '脱敏医院-一',
+          region: '测试区域',
+          source_status: 'ACTIVE',
+          enabled: true,
+          remote_status: 'ENABLED',
+          source_updated_at: null,
+          last_synced_at: '2026-07-31T00:00:00Z',
+        },
+      ]),
+    )
     const wrapper = mount(HospitalDirectory, {
       props: { api: apiWith(listHospitals), user },
     })
@@ -65,26 +72,28 @@ describe('HospitalDirectory', () => {
     expect(wrapper.text()).toContain('脱敏医院-一')
     expect(wrapper.text()).toContain('2026')
     expect(listHospitals).toHaveBeenCalledWith(
-      expect.objectContaining({ offset: 0, limit: 8 }),
+      expect.objectContaining({ offset: 0, limit: 20 }),
     )
     expect(wrapper.find('button').exists()).toBe(true)
   })
 
   it('does not interpret an unzoned sync time as browser-local time', async () => {
-    const listHospitals = vi.fn().mockResolvedValue([
-      {
-        id: 'hospital-redacted-1',
-        external_hospital_id: 'external-redacted-1',
-        feishu_record_id: 'record-redacted-1',
-        name: '脱敏医院-一',
-        region: '测试区域',
-        source_status: 'ACTIVE',
-        enabled: true,
-        remote_status: 'ENABLED',
-        source_updated_at: null,
-        last_synced_at: '2026-07-31T00:00:00',
-      },
-    ])
+    const listHospitals = vi.fn().mockResolvedValue(
+      hospitalPage([
+        {
+          id: 'hospital-redacted-1',
+          external_hospital_id: 'external-redacted-1',
+          feishu_record_id: 'record-redacted-1',
+          name: '脱敏医院-一',
+          region: '测试区域',
+          source_status: 'ACTIVE',
+          enabled: true,
+          remote_status: 'ENABLED',
+          source_updated_at: null,
+          last_synced_at: '2026-07-31T00:00:00',
+        },
+      ]),
+    )
     const wrapper = mount(HospitalDirectory, {
       props: { api: apiWith(listHospitals), user },
     })
@@ -94,7 +103,7 @@ describe('HospitalDirectory', () => {
   })
 
   it('passes search criteria to the API and requests the next page', async () => {
-    const page = Array.from({ length: 8 }, (_, index) => ({
+    const page = Array.from({ length: 20 }, (_, index) => ({
       id: `hospital-redacted-${index}`,
       external_hospital_id: `external-redacted-${index}`,
       feishu_record_id: `record-redacted-${index}`,
@@ -106,28 +115,36 @@ describe('HospitalDirectory', () => {
       source_updated_at: null,
       last_synced_at: null,
     }))
-    const listHospitals = vi.fn().mockResolvedValue(page)
+    const listHospitals = vi.fn().mockResolvedValue(hospitalPage(page, 40))
     const wrapper = mount(HospitalDirectory, {
       props: { api: apiWith(listHospitals), user },
     })
     await flushPromises()
 
     await wrapper.get('input[type="search"]').setValue('医院关键词')
+    await wrapper.get('input[placeholder="输入区域名称"]').setValue('测试区域')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(listHospitals).toHaveBeenLastCalledWith(
-      expect.objectContaining({ q: '医院关键词', offset: 0, limit: 8 }),
+      expect.objectContaining({
+        q: '医院关键词',
+        region: '测试区域',
+        offset: 0,
+        limit: 20,
+      }),
     )
 
     await wrapper.get('.pagination button:last-child').trigger('click')
     await flushPromises()
     expect(listHospitals).toHaveBeenLastCalledWith(
-      expect.objectContaining({ q: '医院关键词', offset: 8, limit: 8 }),
+      expect.objectContaining({ q: '医院关键词', offset: 20, limit: 20 }),
     )
+    expect(wrapper.text()).toContain('第 2 / 2 页')
+    expect(wrapper.text()).toContain('共 40 条')
   })
 
   it('keeps a full last page when the next-page probe returns an empty array', async () => {
-    const page = Array.from({ length: 8 }, (_, index) => ({
+    const page = Array.from({ length: 20 }, (_, index) => ({
       id: `hospital-redacted-${index}`,
       external_hospital_id: `external-redacted-${index}`,
       feishu_record_id: `record-redacted-${index}`,
@@ -141,8 +158,8 @@ describe('HospitalDirectory', () => {
     }))
     const listHospitals = vi
       .fn()
-      .mockResolvedValueOnce(page)
-      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(hospitalPage(page, 40))
+      .mockResolvedValueOnce(hospitalPage([], 20))
     const wrapper = mount(HospitalDirectory, {
       props: { api: apiWith(listHospitals), user },
     })
@@ -161,7 +178,7 @@ describe('HospitalDirectory', () => {
   it('shows empty, error, and permission states with retry', async () => {
     const listHospitals = vi
       .fn()
-      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(hospitalPage([]))
       .mockRejectedValueOnce(new Error('服务暂不可用'))
     const wrapper = mount(HospitalDirectory, {
       props: { api: apiWith(listHospitals), user },

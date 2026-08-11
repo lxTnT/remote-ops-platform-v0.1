@@ -1,6 +1,9 @@
 package org.apache.guacamole.remoteops;
 
 import java.util.UUID;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadFactory;
 import org.apache.guacamole.GuacamoleException;
 import org.apache.guacamole.net.GuacamoleTunnel;
 import org.apache.guacamole.net.auth.Credentials;
@@ -13,9 +16,23 @@ import org.apache.guacamole.net.event.listener.Listener;
 /** Sends authenticated tunnel lifecycle events to the Gateway outbox seam. */
 public final class ProductionTunnelEventListener implements Listener {
 
+    private static final long DEFAULT_STATUS_POLL_MILLIS = 2000L;
+    private static final int STATUS_WORKER_THREADS = 4;
+    private static final ScheduledExecutorService STATUS_EXECUTOR =
+            Executors.newScheduledThreadPool(STATUS_WORKER_THREADS, new ThreadFactory() {
+                @Override
+                public Thread newThread(Runnable runnable) {
+                    Thread thread = new Thread(runnable, "remote-ops-session-status");
+                    thread.setDaemon(true);
+                    return thread;
+                }
+            });
+
     private final ExtensionGateway gateway;
     private final String ticketCookieName;
     private final String sessionCookieName;
+    private final SessionRevocationMonitor revocationMonitor = new SessionRevocationMonitor();
+    private final SessionStatusScheduler statusScheduler;
 
     /** Guacamole extension manifest constructor. */
     public ProductionTunnelEventListener() {
@@ -32,6 +49,11 @@ public final class ProductionTunnelEventListener implements Listener {
                 ? RuntimeSettings.DEFAULT_TICKET_COOKIE : runtime.getTicketCookieName();
         sessionCookieName = runtime == null
                 ? RuntimeSettings.DEFAULT_SESSION_COOKIE : runtime.getSessionCookieName();
+        statusScheduler = new SessionStatusScheduler(
+                STATUS_EXECUTOR,
+                runtime == null
+                        ? DEFAULT_STATUS_POLL_MILLIS
+                        : runtime.getSessionStatusPollMillis());
     }
 
     /** Injectable constructor used by local contract tests. */
@@ -40,6 +62,8 @@ public final class ProductionTunnelEventListener implements Listener {
         this.gateway = gateway;
         this.ticketCookieName = ticketCookieName;
         this.sessionCookieName = sessionCookieName;
+        this.statusScheduler = new SessionStatusScheduler(
+                STATUS_EXECUTOR, DEFAULT_STATUS_POLL_MILLIS);
     }
 
     @Override
@@ -61,6 +85,8 @@ public final class ProductionTunnelEventListener implements Listener {
             throw new GuacamoleException("Tunnel event browser cookies are missing");
         boolean disconnect = event instanceof TunnelCloseEvent;
         UUID tunnelId = tunnel.getUUID();
+        if (disconnect)
+            stopStatusChecks(tunnelId);
         try {
             gateway.sendEvent(
                     cookies.getTicket(),
@@ -68,6 +94,8 @@ public final class ProductionTunnelEventListener implements Listener {
                     disconnect ? "disconnect" : "connect",
                     tunnelId,
                     disconnect ? "unknown" : null);
+            if (!disconnect)
+                startStatusChecks(tunnel, tunnelId, cookies);
         }
         catch (Exception ignored) {
             // The Gateway persists the event before returning success.  If the
@@ -75,5 +103,33 @@ public final class ProductionTunnelEventListener implements Listener {
             // local success that could leave an active lease untracked.
             throw new GuacamoleException("Remote Ops event sink failed");
         }
+    }
+
+    private void startStatusChecks(
+            final GuacamoleTunnel tunnel, UUID tunnelId, final CookieClaims cookies) {
+        stopStatusChecks(tunnelId);
+        statusScheduler.watch(
+                tunnelId,
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        boolean closed = revocationMonitor.checkOnce(
+                                gateway,
+                                cookies.getTicket(),
+                                cookies.getBrowserSession(),
+                                new SessionRevocationMonitor.TunnelControl() {
+                                    @Override
+                                    public void close() throws Exception {
+                                        tunnel.close();
+                                    }
+                                });
+                        if (closed)
+                            stopStatusChecks(tunnelId);
+                    }
+                });
+    }
+
+    private void stopStatusChecks(UUID tunnelId) {
+        statusScheduler.stop(tunnelId);
     }
 }

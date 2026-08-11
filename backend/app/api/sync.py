@@ -9,7 +9,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import ConfigDict, Field
-from sqlalchemy import case, exists, select
+from sqlalchemy import case, exists, func, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -74,6 +74,13 @@ class HospitalResponse(ApiModel):
 
 class HospitalDetailResponse(HospitalResponse):
     remote_environments: list[RemoteEnvironmentResponse] = Field(default_factory=list)
+
+
+class HospitalListResponse(ApiModel):
+    items: list[HospitalResponse]
+    offset: int
+    limit: int
+    total: int
 
 
 class SyncRunResponse(ApiModel):
@@ -156,16 +163,17 @@ def get_feishu_base_provider() -> FeishuBaseProvider:
 BaseProviderDependency = Annotated[FeishuBaseProvider, Depends(get_feishu_base_provider)]
 
 
-@router.get("/hospitals", response_model=list[HospitalResponse], summary="List cached hospitals")
+@router.get("/hospitals", response_model=HospitalListResponse, summary="List cached hospitals")
 def list_hospitals(
     session: DBSession,
     user: CurrentUser,
     q: str | None = Query(default=None, max_length=128),
     enabled: bool | None = None,
     remote_status: DirectoryRemoteStatus | None = None,
+    region: str | None = Query(default=None, max_length=128),
     offset: int = Query(default=0, ge=0, le=100_000),
     limit: int = Query(default=50, ge=1, le=100),
-) -> list[HospitalResponse]:
+) -> HospitalListResponse:
     status_expression = _remote_status_expression()
     query = select(Hospital, status_expression.label("remote_status")).order_by(
         Hospital.name, Hospital.external_hospital_id
@@ -184,8 +192,18 @@ def list_hospitals(
         )
     if remote_status is not None:
         query = query.where(status_expression == remote_status.value)
+    if region:
+        query = query.where(Hospital.region == region.strip())
+    total = int(
+        session.scalar(select(func.count()).select_from(query.order_by(None).subquery())) or 0
+    )
     rows = session.execute(query.offset(offset).limit(limit)).all()
-    return [_hospital_response(hospital, status) for hospital, status in rows]
+    return HospitalListResponse(
+        items=[_hospital_response(hospital, status) for hospital, status in rows],
+        offset=offset,
+        limit=limit,
+        total=total,
+    )
 
 
 @router.get(

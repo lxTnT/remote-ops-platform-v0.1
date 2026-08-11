@@ -88,6 +88,7 @@ class Settings(BaseSettings):
     guacamole_revoke_max_attempts: int = Field(default=10, ge=1, le=100)
     guacamole_revoke_retry_seconds: int = Field(default=15, ge=1, le=3600)
     guacamole_revoke_lease_seconds: int = Field(default=30, ge=5, le=300)
+    guacamole_disconnect_alert_seconds: int = Field(default=120, ge=30, le=86_400)
     cors_origins: list[AnyHttpUrl] = [
         AnyHttpUrl("http://localhost:5173"),
         AnyHttpUrl("http://127.0.0.1:5173"),

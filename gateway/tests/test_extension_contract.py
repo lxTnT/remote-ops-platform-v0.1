@@ -257,6 +257,74 @@ def test_extension_redeem_http_response_is_authenticated_and_narrow() -> None:
     }
 
 
+def test_extension_session_status_is_authenticated_narrow_and_tracks_revocation() -> None:
+    service, _store, _control, lease_id, launch_reference = _issued_service()
+    client = TestClient(create_app(service.settings, configured_service=service))
+    redirect = service.redeem(
+        launch_reference=launch_reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+    payload = {
+        "browser_ticket": redirect.ticket,
+        "browser_session": redirect.browser_session,
+    }
+
+    denied = client.post("/v1/extension/session-status", json=payload)
+    assert denied.status_code == 401
+
+    headers = {"X-Guacamole-Extension-Key": service.settings.extension_key.get_secret_value()}
+    active = client.post("/v1/extension/session-status", json=payload, headers=headers)
+    assert active.status_code == 200
+    assert active.json() == {"status": "ACTIVE"}
+
+    service.revoke_launch(
+        launch_reference=launch_reference,
+        lease_id=UUID(lease_id),
+        reason="FORCE_RELEASED",
+    )
+    revoked = client.post("/v1/extension/session-status", json=payload, headers=headers)
+    assert revoked.status_code == 200
+    assert revoked.json() == {"status": "REVOKED"}
+
+
+def test_extension_session_status_remains_active_after_launch_authorization_ttl() -> None:
+    service, store, _control, _lease_id, launch_reference = _issued_service()
+    redirect = service.redeem(
+        launch_reference=launch_reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+    launch = store.get_launch(launch_reference)
+    assert launch is not None
+    launch.expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
+
+    status = service.extension_session_status(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+    )
+
+    assert status == "ACTIVE"
+
+
+def test_extension_session_status_treats_unknown_mapping_as_expired() -> None:
+    service, _store, _control, _lease_id, _launch_reference = _issued_service()
+    client = TestClient(create_app(service.settings, configured_service=service))
+    response = client.post(
+        "/v1/extension/session-status",
+        json={
+            "browser_ticket": "unknown-ticket-redacted",
+            "browser_session": "unknown-session-redacted",
+        },
+        headers={"X-Guacamole-Extension-Key": service.settings.extension_key.get_secret_value()},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "EXPIRED"}
+
+
 def test_sql_store_browser_handoff_allows_extension_ticket_redeem(tmp_path) -> None:
     database_url = f"sqlite+pysqlite:///{(tmp_path / 'gateway-extension-redeem.db').as_posix()}"
     store = SqlAlchemyStore(database_url)
@@ -410,6 +478,37 @@ def test_extension_event_replay_after_release_returns_existing_event() -> None:
         guacamole_session_id="late-event-tunnel",
     )
     assert replay.event_id == first.event_id
+
+
+def test_revoked_tunnel_accepts_disconnect_after_durable_connect_event() -> None:
+    service, _store, _control, lease_id, launch_reference = _issued_service()
+    redirect = service.redeem(
+        launch_reference=launch_reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+    connect = service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="connect",
+        guacamole_session_id="revoked-order-tunnel",
+    )
+    service.revoke_launch(
+        launch_reference=launch_reference,
+        lease_id=UUID(lease_id),
+        reason="FORCE_RELEASED",
+    )
+
+    disconnect = service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="disconnect",
+        guacamole_session_id="revoked-order-tunnel",
+        disconnect_reason="server",
+    )
+
+    assert disconnect.predecessor_key == connect.event_key
 
 
 def test_revoked_ticket_cannot_create_a_new_extension_event() -> None:

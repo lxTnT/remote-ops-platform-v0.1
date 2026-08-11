@@ -20,6 +20,10 @@ from app.api.errors import AppError
 from app.core.config import get_settings
 from app.db.models import (
     AuditLog,
+    GuacamoleLaunchClaim,
+    GuacamoleLaunchIntent,
+    GuacamoleLaunchIntentStatus,
+    GuacamoleRevokeOutbox,
     Hospital,
     ProxmoxStatus,
     RemoteEnvironment,
@@ -187,6 +191,28 @@ def _active_session_exists(session: Session, lease_id: UUID) -> bool:
         )
         is not None
     )
+
+
+def _external_session_may_exist(session: Session, lease_id: UUID) -> bool:
+    """Detect accepted handoffs whose connect event may still be in transit."""
+
+    committed_claim = session.scalar(
+        select(GuacamoleLaunchClaim.id)
+        .where(
+            GuacamoleLaunchClaim.lease_id == lease_id,
+            GuacamoleLaunchClaim.state.in_(("COMMITTED", "CONSUMED")),
+        )
+        .limit(1)
+    )
+    connected_intent = session.scalar(
+        select(GuacamoleLaunchIntent.id)
+        .where(
+            GuacamoleLaunchIntent.lease_id == lease_id,
+            GuacamoleLaunchIntent.status == GuacamoleLaunchIntentStatus.CONNECTED,
+        )
+        .limit(1)
+    )
+    return committed_claim is not None or connected_intent is not None
 
 
 def _is_lease_slot_conflict(error: IntegrityError) -> bool:
@@ -767,6 +793,9 @@ def release_lease(
         lease.last_activity_at = now
         lease.version += 1
         active_session = _active_session_exists(session, lease.id)
+        external_session_may_exist = active_session or _external_session_may_exist(
+            session, lease.id
+        )
         if not force:
             from app.guacamole.service import has_pending_launch_claims
 
@@ -784,8 +813,19 @@ def release_lease(
                 lease_id=lease.id,
                 reason=revoke_reason,
                 cancel_connected=True,
+                preserve_committed_handoff=external_session_may_exist,
             )
-        if active_session:
+        elif external_session_may_exist:
+            from app.guacamole.service import cancel_guacamole_facts
+
+            cancel_guacamole_facts(
+                session,
+                lease_id=lease.id,
+                reason=revoke_reason,
+                cancel_connected=True,
+                preserve_committed_handoff=True,
+            )
+        if external_session_may_exist:
             lease.status = WorkspaceLeaseStatus.RELEASING
             instance.status = WorkspaceInstanceStatus.RELEASING
             action = "LEASE_FORCE_RELEASE_REQUESTED" if force else "LEASE_RELEASE_REQUESTED"
@@ -957,6 +997,17 @@ def complete_release(
         return lease
     if lease.status != WorkspaceLeaseStatus.RELEASING:
         raise AppError("LEASE_STATE_CONFLICT", "Lease is not waiting for release", status_code=409)
+    revoke_statuses = list(
+        session.scalars(
+            select(GuacamoleRevokeOutbox.status).where(GuacamoleRevokeOutbox.lease_id == lease.id)
+        ).all()
+    )
+    if revoke_statuses and not all(status == "SUCCEEDED" for status in revoke_statuses):
+        raise AppError(
+            "GUACAMOLE_REVOKE_PENDING",
+            "Remote session revocation is still pending",
+            status_code=409,
+        )
     if _active_session_exists(session, lease.id):
         raise AppError(
             "LEASE_SESSIONS_ACTIVE", "Lease still has an active remote session", status_code=409
@@ -1001,6 +1052,17 @@ def complete_release(
     )
     session.commit()
     return lease
+
+
+def force_release_revoke_delivered(session: Session, lease_id: UUID) -> bool:
+    """Require durable Gateway acknowledgement before freeing a force-released slot."""
+
+    statuses = list(
+        session.scalars(
+            select(GuacamoleRevokeOutbox.status).where(GuacamoleRevokeOutbox.lease_id == lease_id)
+        ).all()
+    )
+    return bool(statuses) and all(status == "SUCCEEDED" for status in statuses)
 
 
 def mark_in_use(session: Session, lease_id: UUID, *, actor_user_id: UUID) -> WorkspaceLease:

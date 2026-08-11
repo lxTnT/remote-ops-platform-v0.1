@@ -24,16 +24,19 @@ final class RuntimeSettings {
     private final String sessionCookieName;
     private final ExtensionGateway gateway;
     private final ConnectionCatalog catalog;
+    private final int sessionStatusPollMillis;
 
     private RuntimeSettings(
             String ticketCookieName,
             String sessionCookieName,
             ExtensionGateway gateway,
-            ConnectionCatalog catalog) {
+            ConnectionCatalog catalog,
+            int sessionStatusPollMillis) {
         this.ticketCookieName = ticketCookieName;
         this.sessionCookieName = sessionCookieName;
         this.gateway = gateway;
         this.catalog = catalog;
+        this.sessionStatusPollMillis = sessionStatusPollMillis;
     }
 
     static RuntimeSettings load() throws Exception {
@@ -51,7 +54,8 @@ final class RuntimeSettings {
                 optionalEnv("REMOTE_OPS_TICKET_COOKIE_NAME", DEFAULT_TICKET_COOKIE),
                 optionalEnv("REMOTE_OPS_SESSION_COOKIE_NAME", DEFAULT_SESSION_COOKIE),
                 gateway,
-                catalog);
+                catalog,
+                integerEnv("REMOTE_OPS_SESSION_STATUS_POLL_MILLIS", 2000));
     }
 
     String getTicketCookieName() {
@@ -68,6 +72,10 @@ final class RuntimeSettings {
 
     ConnectionCatalog getCatalog() {
         return catalog;
+    }
+
+    int getSessionStatusPollMillis() {
+        return sessionStatusPollMillis;
     }
 
     private static String requiredEnv(String name) {

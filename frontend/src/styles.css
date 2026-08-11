@@ -301,6 +301,14 @@ h3 {
   font-size: 0.74rem;
   font-weight: 700;
 }
+.audit-success {
+  color: #17645e;
+  background: #e5f3f0;
+}
+.audit-failure {
+  color: #a12622;
+  background: #fde7e5;
+}
 .status-unconfigured,
 .status-disabled {
   color: #6e7b79;

@@ -207,7 +207,7 @@ class FeishuHospitalSyncService:
         record_id = _text(record.fields.get(self.mapping.record_id)) or record.record_id.strip()
         external_id = _text(record.fields.get(self.mapping.external_hospital_id))
         name = _text(record.fields.get(self.mapping.name))
-        region = _text(record.fields.get(self.mapping.region))
+        region = _region_display_text(record.fields.get(self.mapping.region))
         source_status = (_text(record.fields.get(self.mapping.source_status)) or "ACTIVE").upper()
         raw_updated_at = record.fields.get(self.mapping.source_updated_at)
         source_updated_at = _parse_source_datetime(raw_updated_at)
@@ -428,6 +428,31 @@ def _text(value: Any) -> str | None:
         joined = ", ".join(item for item in values if item)
         return joined or None
     return None
+
+
+def _region_display_text(value: Any) -> str | None:
+    """Return only Feishu's user-facing region label, never an option identifier."""
+
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value.strip() or None
+    if isinstance(value, list):
+        if not value:
+            return None
+        labels = [_region_display_text(item) for item in value]
+        joined = ", ".join(label for label in labels if label)
+        return joined or None
+    if isinstance(value, dict):
+        if not value:
+            return None
+        for key in ("text", "name"):
+            if key in value:
+                return _region_display_text(value[key])
+        nested = value.get("value")
+        if isinstance(nested, (dict, list)):
+            return _region_display_text(nested)
+    raise _RecordError("REGION_VALUE_UNSUPPORTED", "region")
 
 
 def _parse_source_datetime(value: Any) -> datetime | None:

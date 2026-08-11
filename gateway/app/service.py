@@ -6,7 +6,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Protocol
+from typing import Literal, Protocol
 from uuid import UUID, uuid4
 
 from app.adapters import GuacamoleAdapter, GuacamoleAdapterError, HandoffRequest
@@ -107,9 +107,7 @@ class GatewayStore(Protocol):
 
     def enqueue_event(self, event: OutboxEvent) -> OutboxEvent: ...
 
-    def enqueue_extension_event(
-        self, event: OutboxEvent, *, ticket_digest: str
-    ) -> OutboxEvent: ...
+    def enqueue_extension_event(self, event: OutboxEvent, *, ticket_digest: str) -> OutboxEvent: ...
 
     def claim_event(
         self,
@@ -305,6 +303,27 @@ class GatewayService:
             expires_at=utcnow() + timedelta(seconds=self.settings.launch_ttl_seconds),
             reason=reason,
         )
+
+    def extension_session_status(
+        self, *, raw_ticket: str, browser_session: str
+    ) -> Literal["ACTIVE", "REVOKED", "EXPIRED"]:
+        try:
+            ticket, browser, launch = self._extension_context(
+                raw_ticket=raw_ticket,
+                browser_session=browser_session,
+                allow_revoked_ticket=True,
+            )
+        except GatewayError:
+            return "EXPIRED"
+        if launch.state == LaunchState.REVOKED:
+            return "REVOKED"
+        # The launch expiry limits the one-time authorization/redeem window;
+        # it is not the lifetime of an already-established RDP tunnel.  Once
+        # the ticket has been consumed, the durable browser-session state and
+        # an explicit revoke are the only lifecycle facts used by this poll.
+        if ticket.state == TicketState.CONSUMED and browser.active:
+            return "ACTIVE"
+        return "EXPIRED"
 
     def _check_browser_origin(self, origin: str | None) -> None:
         allowed = {str(item).rstrip("/") for item in self.settings.browser_allowed_origins}
@@ -711,9 +730,7 @@ class GatewayService:
                 ),
                 launch_reference=launch.launch_reference,
             )
-        return self.store.enqueue_extension_event(
-            event, ticket_digest=digest(raw_ticket)
-        )
+        return self.store.enqueue_extension_event(event, ticket_digest=digest(raw_ticket))
 
     @staticmethod
     def _connect_event_row(event: ConnectEvent) -> OutboxEvent:

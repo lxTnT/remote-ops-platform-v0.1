@@ -324,6 +324,9 @@ void load()
         <p class="muted">
           创建受控本地账号，管理角色、状态和临时密码。密码只在提交时使用，不会被页面保存。
         </p>
+        <p class="muted">
+          用户不可硬删除；请使用停用保留租约、事件和审计历史。
+        </p>
       </div>
       <button class="primary-button" type="button" @click="openCreate">
         创建用户

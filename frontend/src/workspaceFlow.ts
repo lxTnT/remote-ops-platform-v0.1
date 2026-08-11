@@ -46,6 +46,14 @@ export function clearEnterOperationKey(leaseId: string): void {
   enterOperationKeys.delete(leaseId)
 }
 
+/** Clear all non-credential state that must not cross authenticated users. */
+export function clearWorkspaceState(): void {
+  if (typeof sessionStorage !== 'undefined') {
+    sessionStorage.removeItem(ACTIVE_LEASE_KEY)
+  }
+  enterOperationKeys.clear()
+}
+
 /**
  * Complete the product browser handoff. The launch reference stays in memory
  * for this call only; the Gateway owns all bearer cookies and the browser is

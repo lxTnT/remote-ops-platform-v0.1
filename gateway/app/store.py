@@ -456,7 +456,13 @@ class MemoryStore:
                     raise GatewayError("EVENT_PAYLOAD_CONFLICT", "Event payload conflicts", 409)
                 return existing
             if ticket.state == TicketState.REVOKED or launch.state == LaunchState.REVOKED:
-                raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+                predecessor = (
+                    self.events.get(event.predecessor_key) if event.predecessor_key else None
+                )
+                if event.event_type != "disconnect" or predecessor is None:
+                    raise GatewayError(
+                        "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
+                    )
             if event.event_type == "connect" and (
                 launch.state != LaunchState.ISSUED or launch.expires_at <= utcnow()
             ):

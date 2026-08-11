@@ -203,6 +203,14 @@ export interface HospitalQuery {
   enabled?: boolean
   offset?: number
   limit?: number
+  region?: string
+}
+
+export interface HospitalPage {
+  items: Hospital[]
+  offset: number
+  limit: number
+  total: number
 }
 
 export interface RemoteEnvironmentInput {
@@ -330,13 +338,14 @@ async function requestBrowserRedirect(
 export interface PlatformApi {
   getCurrentUser(): Promise<CurrentUser>
   loginLocal(username: string, password: string): Promise<CurrentUser>
+  logout(): Promise<void>
   changePassword(currentPassword: string, newPassword: string): Promise<void>
   listLocalUsers(): Promise<LocalUser[]>
   createLocalUser(input: CreateLocalUserInput): Promise<LocalUser>
   updateLocalUser(id: string, input: UpdateLocalUserInput): Promise<LocalUser>
   resetLocalUserPassword(id: string, newPassword: string): Promise<LocalUser>
   unlockLocalUser(id: string): Promise<LocalUser>
-  listHospitals(query: HospitalQuery): Promise<Hospital[]>
+  listHospitals(query: HospitalQuery): Promise<HospitalPage>
   getHospital(id: string): Promise<HospitalDetailsResponse>
   listSyncRuns(offset?: number, limit?: number): Promise<SyncRun[]>
   listSyncErrors(
@@ -389,6 +398,12 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
     return result.user
   },
 
+  logout: async () => {
+    await request<{ logged_out: boolean }>('/api/v1/auth/logout', {
+      method: 'POST',
+    })
+  },
+
   changePassword: async (currentPassword, newPassword) => {
     await request<{ changed: boolean }>('/api/v1/auth/local/change-password', {
       method: 'POST',
@@ -431,11 +446,12 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
     }),
 
   listHospitals: (query) =>
-    request<Hospital[]>(
+    request<HospitalPage>(
       pathWithQuery('/api/v1/hospitals', {
         q: query.q,
         remote_status: query.remoteStatus,
         enabled: query.enabled,
+        region: query.region,
         offset: query.offset ?? 0,
         limit: query.limit ?? 20,
       }),

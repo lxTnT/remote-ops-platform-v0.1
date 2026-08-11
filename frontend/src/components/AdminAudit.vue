@@ -4,11 +4,14 @@ import { ref } from 'vue'
 
 import { safeErrorMessage } from '@/api/platform'
 import type { AdminAuditLog, AdminPlatformApi } from '@/api/admin'
-import type { CurrentUser } from '@/api/platform'
+import type { CurrentUser, LocalUser, PlatformApi } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
 import StatePanel from './StatePanel.vue'
 
-const props = defineProps<{ api: AdminPlatformApi; user: CurrentUser }>()
+const props = defineProps<{
+  api: AdminPlatformApi & Pick<PlatformApi, 'listLocalUsers'>
+  user: CurrentUser
+}>()
 const pageSize = 20
 const offset = ref(0)
 const logs = ref<AdminAuditLog[]>([])
@@ -22,6 +25,16 @@ const actorUserId = ref('')
 const objectId = ref('')
 const occurredFrom = ref('')
 const occurredTo = ref('')
+const users = ref<LocalUser[]>([])
+const actionOptions = [
+  'LEASE_ACQUIRED',
+  'LEASE_RELEASED',
+  'LEASE_FORCE_RELEASE_REQUESTED',
+  'LEASE_FORCE_RELEASED',
+  'GUACAMOLE_SESSION_CONNECTED',
+  'GUACAMOLE_SESSION_DISCONNECTED',
+  'FEISHU_HOSPITAL_SYNC',
+]
 
 function formatDate(value: string): string {
   return formatApiDateTime(value)
@@ -35,24 +48,28 @@ async function load(requestedOffset = offset.value) {
   state.value = 'loading'
   errorMessage.value = ''
   try {
-    const page = await props.api.listAdminAuditLogs({
-      action: action.value.trim() || undefined,
-      result: result.value || undefined,
-      object_type: objectType.value.trim() || undefined,
-      actor_user_id: actorUserId.value.trim() || undefined,
-      object_id: objectId.value.trim() || undefined,
-      occurred_from: occurredFrom.value
-        ? new Date(occurredFrom.value).toISOString()
-        : undefined,
-      occurred_to: occurredTo.value
-        ? new Date(occurredTo.value).toISOString()
-        : undefined,
-      offset: requestedOffset,
-      limit: pageSize,
-    })
+    const [page, userItems] = await Promise.all([
+      props.api.listAdminAuditLogs({
+        action: action.value.trim() || undefined,
+        result: result.value || undefined,
+        object_type: objectType.value.trim() || undefined,
+        actor_user_id: actorUserId.value.trim() || undefined,
+        object_id: objectId.value.trim() || undefined,
+        occurred_from: occurredFrom.value
+          ? new Date(occurredFrom.value).toISOString()
+          : undefined,
+        occurred_to: occurredTo.value
+          ? new Date(occurredTo.value).toISOString()
+          : undefined,
+        offset: requestedOffset,
+        limit: pageSize,
+      }),
+      props.api.listLocalUsers(),
+    ])
     offset.value = page.offset
     total.value = page.total
     logs.value = page.items
+    users.value = userItems
     state.value = 'ready'
   } catch (error) {
     state.value = 'error'
@@ -108,9 +125,14 @@ void load(0)
       <label
         >动作<input
           v-model="action"
-          maxlength="128"
-          placeholder="例如 LEASE_ACQUIRED"
-      /></label>
+          data-testid="audit-action-filter"
+          list="audit-action-options"
+          placeholder="全部动作或输入完整动作名"
+        />
+        <datalist id="audit-action-options">
+          <option v-for="item in actionOptions" :key="item" :value="item" />
+        </datalist>
+      </label>
       <label
         >结果<select v-model="result">
           <option value="">全部</option>
@@ -125,12 +147,13 @@ void load(0)
           placeholder="例如 WORKSPACE_LEASE"
       /></label>
       <label
-        >操作者用户 ID<input
-          v-model="actorUserId"
-          maxlength="64"
-          placeholder="操作者用户 ID"
-        />
-      </label>
+        >操作者<select v-model="actorUserId" data-testid="audit-actor-filter">
+          <option value="">全部用户</option>
+          <option v-for="item in users" :key="item.id" :value="item.id">
+            {{ item.name }}（{{ item.username }}）
+          </option>
+        </select></label
+      >
       <label
         >对象 ID<input
           v-model="objectId"
@@ -171,7 +194,14 @@ void load(0)
             <td>{{ log.object_type }}</td>
             <td>{{ log.object_id || '—' }}</td>
             <td>
-              <span class="status-pill">{{ log.result }}</span>
+              <span
+                :class="[
+                  'status-pill',
+                  log.result === 'SUCCESS' ? 'audit-success' : 'audit-failure',
+                ]"
+              >
+                {{ log.result === 'SUCCESS' ? '成功' : '失败' }}
+              </span>
             </td>
           </tr>
         </tbody>

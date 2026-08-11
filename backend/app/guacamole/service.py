@@ -263,7 +263,7 @@ def has_pending_launch_claims(session: Session, lease_id: UUID) -> bool:
         select(GuacamoleLaunchClaim.id)
         .where(
             GuacamoleLaunchClaim.lease_id == lease_id,
-            GuacamoleLaunchClaim.state.in_(("AUTHORIZED", "COMMITTED")),
+            GuacamoleLaunchClaim.state == "AUTHORIZED",
             GuacamoleLaunchClaim.claim_expires_at > _now(),
         )
         .with_for_update()
@@ -277,6 +277,7 @@ def cancel_guacamole_facts(
     lease_id: UUID,
     reason: str,
     cancel_connected: bool = False,
+    preserve_committed_handoff: bool = False,
 ) -> None:
     """Cancel claims/intents and queue Gateway revokes in the caller transaction.
 
@@ -295,16 +296,25 @@ def cancel_guacamole_facts(
         .with_for_update()
     ).all()
     references: set[str] = set()
+    committed_references = {
+        claim.launch_reference for claim in claims if claim.state in {"COMMITTED", "CONSUMED"}
+    }
     for claim in claims:
         if claim.state in {"AUTHORIZED", "COMMITTED"}:
-            claim.state = "CANCELLED"
+            if not (preserve_committed_handoff and claim.state == "COMMITTED"):
+                claim.state = "CANCELLED"
             references.add(claim.launch_reference)
     for intent in intent_rows:
+        preserve_intent = preserve_committed_handoff and (
+            intent.status == GuacamoleLaunchIntentStatus.CONNECTED
+            or intent.launch_reference in committed_references
+        )
         if intent.status in {
             GuacamoleLaunchIntentStatus.PENDING,
             GuacamoleLaunchIntentStatus.FAILED,
         } or (cancel_connected and intent.status == GuacamoleLaunchIntentStatus.CONNECTED):
-            intent.status = GuacamoleLaunchIntentStatus.EXPIRED
+            if not preserve_intent:
+                intent.status = GuacamoleLaunchIntentStatus.EXPIRED
             references.add(intent.launch_reference)
     for reference in references:
         _queue_revoke(
@@ -962,7 +972,10 @@ def record_connect_event(
                 return GuacamoleEventResult(lease=lease, intent=intent, remote_session=replay)
         if authorized_claim is None:
             raise AppError("REMOTE_EVENT_UNAUTHORIZED", "Remote event is not authorized", 401)
-        if authorized_claim.claim_expires_at <= _now():
+        if (
+            authorized_claim.claim_expires_at <= _now()
+            and lease.status != WorkspaceLeaseStatus.RELEASING
+        ):
             raise AppError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
         reconnecting = False
         if intent.status == GuacamoleLaunchIntentStatus.CONNECTED:
@@ -1025,11 +1038,16 @@ def record_connect_event(
             # while each authenticated connect event creates a new session row.
             intent.status = GuacamoleLaunchIntentStatus.CONNECTED
             reconnecting = True
-        if intent.expires_at <= _now() or (
-            not reconnecting and intent.status != GuacamoleLaunchIntentStatus.PENDING
+        if lease.status != WorkspaceLeaseStatus.RELEASING and (
+            intent.expires_at <= _now()
+            or (not reconnecting and intent.status != GuacamoleLaunchIntentStatus.PENDING)
         ):
             raise AppError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
-        if lease.status not in {WorkspaceLeaseStatus.LEASED, WorkspaceLeaseStatus.DISCONNECTED}:
+        if lease.status not in {
+            WorkspaceLeaseStatus.LEASED,
+            WorkspaceLeaseStatus.DISCONNECTED,
+            WorkspaceLeaseStatus.RELEASING,
+        }:
             raise AppError("LEASE_NOT_ACTIVE", "Lease is no longer active", 409)
         other_active = session.scalar(
             select(RemoteSession).where(
@@ -1067,6 +1085,9 @@ def record_connect_event(
             source_ip=source_ip,
             summary={"lease_id": str(lease.id)},
         )
+        if lease.status == WorkspaceLeaseStatus.RELEASING:
+            session.commit()
+            return GuacamoleEventResult(lease=lease, intent=intent, remote_session=remote_session)
         marked = mark_in_use(session, lease.id, actor_user_id=actor_user_id)
         return GuacamoleEventResult(lease=marked, intent=intent, remote_session=remote_session)
     except AppError as error:
@@ -1104,9 +1125,52 @@ def record_disconnect_event(
             .where(RemoteSession.guacamole_session_id == guacamole_session_id)
             .with_for_update()
         )
-        if remote_session is None or remote_session.lease_id != lease_id:
-            raise AppError("REMOTE_SESSION_NOT_FOUND", "Remote session not found", 404)
         lease = _locked_lease(session, lease_id)
+        if remote_session is None:
+            revoke_queued = session.scalar(
+                select(GuacamoleRevokeOutbox.id)
+                .where(GuacamoleRevokeOutbox.lease_id == lease_id)
+                .limit(1)
+            )
+            if not (lease.status == WorkspaceLeaseStatus.RELEASING and revoke_queued is not None):
+                raise AppError("REMOTE_SESSION_NOT_FOUND", "Remote session not found", 404)
+            # The authenticated disconnect may overtake the asynchronously
+            # delivered connect event.  Persist this positive closure witness
+            # instead of treating the absence of a RemoteSession row as proof.
+            now = _now()
+            remote_session = RemoteSession(
+                lease_id=lease.id,
+                guacamole_session_id=guacamole_session_id.strip(),
+                connected_at=now,
+                disconnected_at=now,
+                disconnect_reason=_normalize_disconnect_reason(disconnect_reason),
+            )
+            session.add(remote_session)
+            session.flush()
+            _audit(
+                session,
+                actor_user_id=lease.user_id,
+                action="GUACAMOLE_DISCONNECT_EVENT_RECORDED",
+                object_type="REMOTE_SESSION",
+                object_id=remote_session.id,
+                source_ip=source_ip,
+                summary={"lease_id": str(lease.id), "connect_event_delayed": True},
+            )
+            from app.workspaces.service import force_release_revoke_delivered
+
+            if force_release_revoke_delivered(session, lease.id):
+                completed = complete_release(
+                    session,
+                    lease.id,
+                    actor_user_id=lease.user_id,
+                    source_ip=source_ip,
+                )
+            else:
+                session.commit()
+                completed = lease
+            return GuacamoleDisconnectResult(lease=completed, remote_session=remote_session)
+        if remote_session.lease_id != lease_id:
+            raise AppError("REMOTE_SESSION_NOT_FOUND", "Remote session not found", 404)
         actor_user_id = lease.user_id
         instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
         if instance is None:
@@ -1150,12 +1214,25 @@ def record_disconnect_event(
             },
         )
         if lease.status == WorkspaceLeaseStatus.RELEASING:
-            completed = complete_release(
-                session,
-                lease.id,
-                actor_user_id=actor_user_id,
-                source_ip=source_ip,
+            from app.workspaces.service import force_release_revoke_delivered
+
+            revoke_required = session.scalar(
+                select(GuacamoleRevokeOutbox.id)
+                .where(GuacamoleRevokeOutbox.lease_id == lease.id)
+                .limit(1)
             )
+            if revoke_required is not None and not force_release_revoke_delivered(
+                session, lease.id
+            ):
+                session.commit()
+                completed = lease
+            else:
+                completed = complete_release(
+                    session,
+                    lease.id,
+                    actor_user_id=actor_user_id,
+                    source_ip=source_ip,
+                )
         elif lease.status == WorkspaceLeaseStatus.IN_USE:
             completed = mark_disconnected(session, lease.id, actor_user_id=actor_user_id)
         else:

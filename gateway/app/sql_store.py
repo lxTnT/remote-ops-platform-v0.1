@@ -786,9 +786,21 @@ class SqlAlchemyStore:
                     ticket.state == TicketState.REVOKED.value
                     or launch.state == LaunchState.REVOKED.value
                 ):
-                    raise GatewayError(
-                        "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
+                    predecessor = (
+                        session.scalar(
+                            select(EventRow)
+                            .where(EventRow.event_key == item.predecessor_key)
+                            .with_for_update()
+                        )
+                        if item.predecessor_key
+                        else None
                     )
+                    if item.event_type != "disconnect" or predecessor is None:
+                        raise GatewayError(
+                            "GUACAMOLE_SESSION_CONFLICT",
+                            "Guacamole session conflicts",
+                            409,
+                        )
                 if item.event_type == "connect" and (
                     launch.state != LaunchState.ISSUED.value
                     or _aware(launch.expires_at) <= utcnow()

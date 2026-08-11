@@ -78,6 +78,19 @@ public final class HttpGatewayClient implements ExtensionGateway {
     }
 
     @Override
+    public String sessionStatus(String ticket, String browserSession) throws Exception {
+        String body = JsonCodec.object(
+                "browser_ticket", require(ticket, "ticket"),
+                "browser_session", require(browserSession, "browser session"));
+        Map<String, String> response = post("/v1/extension/session-status", body);
+        requireExactKeys(response, "status");
+        String status = response.get("status");
+        if (!"ACTIVE".equals(status) && !"REVOKED".equals(status) && !"EXPIRED".equals(status))
+            throw new IllegalArgumentException("Gateway session status is invalid");
+        return status;
+    }
+
+    @Override
     public void sendEvent(
             String ticket,
             String browserSession,

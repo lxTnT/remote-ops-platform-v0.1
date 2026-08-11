@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing */
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 
 import type { CurrentUser } from '@/api/platform'
 import { safeErrorMessage } from '@/api/platform'
@@ -33,6 +33,10 @@ const releaseSubmitting = ref(false)
 const pageSize = 20
 const offset = ref(0)
 const total = ref(0)
+const dialog = ref<HTMLElement | null>(null)
+const releaseReasonInput = ref<HTMLTextAreaElement | null>(null)
+const dashboardHeading = ref<HTMLElement | null>(null)
+let returnFocus: HTMLElement | null = null
 
 const longLeases = computed(() =>
   leases.value.filter(
@@ -98,16 +102,47 @@ function changePage(delta: number) {
   void load(next)
 }
 
-function beginForceRelease(lease: AdminWorkspaceLease) {
+async function beginForceRelease(lease: AdminWorkspaceLease) {
+  if (lease.status === 'RELEASING') return
+  returnFocus = document.activeElement as HTMLElement | null
   selectedLease.value = lease
   releaseReason.value = ''
   releaseConfirmed.value = false
   releaseError.value = ''
+  await nextTick()
+  releaseReasonInput.value?.focus()
 }
 
-function cancelForceRelease() {
+async function cancelForceRelease() {
   if (releaseSubmitting.value) return
   selectedLease.value = null
+  await nextTick()
+  returnFocus?.focus()
+  returnFocus = null
+}
+
+function handleDialogKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    void cancelForceRelease()
+    return
+  }
+  if (event.key !== 'Tab' || !dialog.value) return
+  const controls = Array.from(
+    dialog.value.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), input:not([disabled]), textarea:not([disabled])',
+    ),
+  )
+  if (!controls.length) return
+  const first = controls[0]
+  const last = controls[controls.length - 1]
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault()
+    last.focus()
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault()
+    first.focus()
+  }
 }
 
 async function submitForceRelease() {
@@ -127,6 +162,9 @@ async function submitForceRelease() {
     })
     selectedLease.value = null
     await load()
+    await nextTick()
+    dashboardHeading.value?.focus()
+    returnFocus = null
   } catch (error) {
     releaseError.value = safeErrorMessage(error, '强制释放失败')
   } finally {
@@ -163,7 +201,9 @@ void load()
     <div class="section-heading">
       <div>
         <p class="eyebrow">管理员</p>
-        <h1 id="admin-dashboard-title">工作空间看板</h1>
+        <h1 id="admin-dashboard-title" ref="dashboardHeading" tabindex="-1">
+          工作空间看板
+        </h1>
         <p class="muted">只读展示工作空间、租约和 Proxmox 脱敏快照。</p>
       </div>
       <button class="secondary-button" type="button" @click="() => load()">
@@ -265,10 +305,14 @@ void load()
                 <button
                   class="secondary-button"
                   type="button"
+                  :disabled="lease.status === 'RELEASING'"
                   @click="beginForceRelease(lease)"
                 >
-                  强制释放
+                  {{ lease.status === 'RELEASING' ? '释放处理中' : '强制释放' }}
                 </button>
+                <small v-if="lease.status === 'RELEASING'">
+                  {{ lease.release_error_code || '等待远程会话断开，请刷新' }}
+                </small>
               </td>
             </tr>
           </tbody>
@@ -302,10 +346,12 @@ void load()
 
     <div v-if="selectedLease" class="modal-backdrop" role="presentation">
       <section
+        ref="dialog"
         class="modal-card"
         role="dialog"
         aria-modal="true"
         aria-labelledby="force-release-title"
+        @keydown="handleDialogKeydown"
       >
         <h2 id="force-release-title">确认强制释放</h2>
         <p>
@@ -321,34 +367,41 @@ void load()
         <p class="warning-text">
           这会中断当前租约。释放后需重新读取服务端事实，不能恢复当前会话。
         </p>
-        <label
-          >原因<textarea v-model="releaseReason" maxlength="500" rows="3" />
-        </label>
-        <label class="checkbox-label"
-          ><input v-model="releaseConfirmed" type="checkbox" />
-          我确认已通知相关人员并承担中断影响</label
-        >
-        <p v-if="releaseError" class="form-error" role="alert">
-          {{ releaseError }}
-        </p>
-        <div class="form-actions">
-          <button
-            class="secondary-button"
-            type="button"
-            :disabled="releaseSubmitting"
-            @click="cancelForceRelease"
+        <form @submit.prevent="submitForceRelease">
+          <label
+            >原因<textarea
+              ref="releaseReasonInput"
+              v-model="releaseReason"
+              maxlength="500"
+              rows="3"
+              autofocus
+            />
+          </label>
+          <label class="checkbox-label"
+            ><input v-model="releaseConfirmed" type="checkbox" />
+            我确认已通知相关人员并承担中断影响</label
           >
-            取消
-          </button>
-          <button
-            class="danger-button"
-            type="button"
-            :disabled="releaseSubmitting"
-            @click="submitForceRelease"
-          >
-            {{ releaseSubmitting ? '释放中…' : '确认强制释放' }}
-          </button>
-        </div>
+          <p v-if="releaseError" class="form-error" role="alert">
+            {{ releaseError }}
+          </p>
+          <div class="form-actions">
+            <button
+              class="secondary-button"
+              type="button"
+              :disabled="releaseSubmitting"
+              @click="cancelForceRelease"
+            >
+              取消
+            </button>
+            <button
+              class="danger-button"
+              type="submit"
+              :disabled="releaseSubmitting"
+            >
+              {{ releaseSubmitting ? '释放中…' : '确认强制释放' }}
+            </button>
+          </div>
+        </form>
       </section>
     </div>
   </section>

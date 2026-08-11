@@ -125,29 +125,57 @@ describe('AdminDashboard', () => {
 
   it('requires reason and confirmation, then reloads after force release', async () => {
     const api = apiWith()
-    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    const wrapper = mount(AdminDashboard, {
+      attachTo: document.body,
+      props: { api, user: admin },
+    })
     await flushPromises()
     const releaseButton = wrapper
       .findAll('button')
       .find((button) => button.text() === '强制释放')
     await releaseButton?.trigger('click')
-    await wrapper
-      .findAll('button')
-      .find((button) => button.text() === '确认强制释放')
-      ?.trigger('click')
+    await wrapper.get('.modal-card form').trigger('submit')
     expect(wrapper.text()).toContain('必须填写原因')
     await wrapper.get('textarea').setValue('脱敏测试原因')
     await wrapper.get('input[type="checkbox"]').setValue(true)
-    await wrapper
-      .findAll('button')
-      .find((button) => button.text() === '确认强制释放')
-      ?.trigger('click')
+    await wrapper.get('.modal-card form').trigger('submit')
     await flushPromises()
     expect(api.forceReleaseLease).toHaveBeenCalledWith('lease-redacted', {
       reason: '脱敏测试原因',
       confirmed: true,
     })
     expect(api.getAdminWorkspaceSummary).toHaveBeenCalledTimes(2)
+    expect(document.activeElement).toBe(
+      wrapper.get('#admin-dashboard-title').element,
+    )
+    wrapper.unmount()
+  })
+
+  it('contains keyboard focus and restores it after cancelling the dialog', async () => {
+    const wrapper = mount(AdminDashboard, {
+      attachTo: document.body,
+      props: { api: apiWith(), user: admin },
+    })
+    await flushPromises()
+    const releaseButton = wrapper
+      .findAll('button')
+      .find((button) => button.text() === '强制释放')!
+    ;(releaseButton.element as HTMLElement).focus()
+    await releaseButton.trigger('click')
+    await flushPromises()
+    const textarea = wrapper.get('textarea')
+    expect(document.activeElement).toBe(textarea.element)
+
+    await textarea.trigger('keydown', { key: 'Tab', shiftKey: true })
+    expect((document.activeElement as HTMLElement).textContent).toContain(
+      '确认强制释放',
+    )
+    await wrapper.get('.modal-card').trigger('keydown', { key: 'Escape' })
+    await flushPromises()
+
+    expect(wrapper.find('.modal-card').exists()).toBe(false)
+    expect(document.activeElement).toBe(releaseButton.element)
+    wrapper.unmount()
   })
 
   it('does not call administrator APIs for an operator', async () => {
@@ -157,5 +185,30 @@ describe('AdminDashboard', () => {
     expect(wrapper.text()).toContain('无权查看管理员看板')
     expect(api.getAdminWorkspaceSummary).not.toHaveBeenCalled()
     expect(api.listAdminWorkspaceLeases).not.toHaveBeenCalled()
+  })
+
+  it('disables repeated force release while the lease is releasing', async () => {
+    const releasing = {
+      ...lease,
+      status: 'RELEASING' as const,
+      release_error_code: 'GUACAMOLE_DISCONNECT_PENDING',
+    }
+    const api = apiWith({
+      listAdminWorkspaceLeases: vi.fn().mockResolvedValue({
+        items: [releasing],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      }),
+    })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+
+    const button = wrapper
+      .findAll('button')
+      .find((item) => item.text() === '释放处理中')
+    expect(button?.attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('GUACAMOLE_DISCONNECT_PENDING')
+    expect(wrapper.find('.modal-card').exists()).toBe(false)
   })
 })
