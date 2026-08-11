@@ -61,10 +61,10 @@
 
 ## 下一步
 
-1. FE-004C：关闭 DEF-2/DEF-3/DEF-4，补充 DEF-5 固定码诊断并落实 UX-11，完成本机回归与双轴审查。
-2. 冻结修复范围后只生成唯一 `FE-004-remote-ops-v0.4.0-r3.zip`，不得复用 r2 冒充最终关闭版本。
-3. 公司按 FE-004C 补验手册复核 worker/RDP 释放、区域显示、extension 事件、UX-11 和 rollback/redeploy。
-4. 全部补验 PASS 后关闭 FE-002、P2-004、FE-003、FE-004A、FE-004B、FE-004C、FE-004。
+1. FE-004D：完成双轴复审和最终台账冻结，确认 r4 物料边界。
+2. 冻结后只生成唯一 `FE-004-remote-ops-v0.4.0-r4.zip`，不得复用 r3 冒充最终关闭版本。
+3. 公司按 FE-004D r4 补验手册复核 region 映射、worker/RDP 自动释放、active=0、新 lease 首次 connect、409 边界、UX-11/12 和 rollback/redeploy。
+4. 全部补验 PASS 后关闭 FE-002、P2-004、FE-003、FE-004A、FE-004B、FE-004D、FE-004。
 5. 正式上架后执行换IP强制复验，并在医院联调前关闭D-024所列FOLLOW_UP门禁和R-045/R-048证书例外。
 
 本轮验证安排已固化到 `docs/development/P2-CONTROLLED-VALIDATION-PLAN.md`，执行顺序为：交付包/数据库 → Proxmox只读状态 → Guacamole会话闭环。当前默认 Guacamole provider 未接入受控 gateway 时必须保持 fail-closed，不能把无配置或 Fake 结果写成真实连接通过。
@@ -145,8 +145,10 @@ r3 公司补验已通过部署门禁和首次连接，但 DEF-2/3/5/6、Lookup �
 ## 本周建议结果
 
 - 完成 P2-001 本地实现、审查、自动化验证及公司 MySQL 8.4 现场门禁。
-- P2-003 已完成 r10 公司洁净验收，保持 r10 证据和运行目录可追溯；R-045/R-048 跟踪受信任证书部署后移除 `ignore-cert`。FE-004C 已重新冻结并生成唯一 r3，等待公司补验。
+- P2-003 已完成 r10 公司洁净验收，保持 r10 证据和运行目录可追溯；R-045/R-048 跟踪受信任证书部署后移除 `ignore-cert`。FE-004D 已完成本机门禁，r4 待最终冻结生成并由公司补验。
 - 持续维护 D-024 FOLLOW-UP、P2-002/P2-003 外部适配器门禁和正式上架网络复验清单。
+
+FE-004C 的 R-057～R-060 为历史风险记录，已由 FE-004D 的 R-061～R-064 接续管理；它们并非因本机测试而关闭。FE-004D 的自动断开、browser session、Lookup 显示和 UX-12 仍须以公司 r4 脱敏证据关闭。
 
 ## FE-004C 历史状态（已被 FE-004D 取代）
 
