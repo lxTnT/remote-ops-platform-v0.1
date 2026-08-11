@@ -85,7 +85,7 @@ Phase 0已按D-024退出：
 | FE-004 | P0 | 正式前端部署与公司联调 | 前端交付/公司执行任务 | CORE_FLOW_PASS / FOLLOW_UP_REQUIRED | r1 的部署门禁、同源路由和 Vue→RDP 核心链路通过；时间显示缺陷、完整浏览器矩阵及 rollback/redeploy 未关闭，不接受报告中的无条件 FINAL PASS |
 | FE-004A | P0 | UTC时间序列化修复与公司补验 | 前后端/交付/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | 本机 UTC RFC3339、前端本地时区展示、测试和双轴审查完成；待最终 r2 包及公司现场浏览器/回滚补验 |
 | FE-004B | P0 | r1公司补测缺陷与UX闭环 | 前后端/前端体验/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | DEF-1～DEF-4、UX-1～UX-10及Gateway→Guacamole释放闭环本机完成并审查通过；待最终 r2 包公司补验 |
-| FE-004C | P0 | r2补验缺陷与UX-11 | 前后端/Gateway/前端/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | r2公司补验DEF-2/3/4/5失败；本机已修复worker可观测性、区域option映射、409诊断并增加新标签页返回/断开控制；冻结后只生成唯一r3 |
+| FE-004C | P0 | r2补验缺陷与UX-11 | 前后端/Gateway/前端/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | r2公司补验DEF-2/3/4/5失败；本机已修复worker可观测性、区域option映射、409诊断并增加新标签页返回/断开控制；唯一r3已生成，待公司补验 |
 
 ## 待用户提供
 
