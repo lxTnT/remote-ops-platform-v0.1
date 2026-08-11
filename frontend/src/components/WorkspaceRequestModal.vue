@@ -51,6 +51,7 @@ async function submit() {
     })
     emit('acquired', lease)
     await enterWorkspace(props.api, lease, launchKey)
+    emit('close')
   } catch (error) {
     errorMessage.value = workspaceErrorMessage(error)
   } finally {

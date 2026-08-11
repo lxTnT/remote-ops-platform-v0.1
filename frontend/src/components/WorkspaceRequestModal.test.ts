@@ -100,6 +100,20 @@ describe('WorkspaceRequestModal', () => {
     ).not.toContain('opaque-launch-reference')
   })
 
+  it('closes the request modal after the browser handoff succeeds', async () => {
+    const api = apiWith()
+    const wrapper = mount(WorkspaceRequestModal, {
+      props: { api, environment },
+    })
+
+    await wrapper.get('textarea').setValue('处理脱敏报修')
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(api.openBrowserHandoff).toHaveBeenCalledOnce()
+    expect(wrapper.emitted('close')).toHaveLength(1)
+  })
+
   it('keeps a stable error without claiming success when the environment is busy', async () => {
     const api = apiWith({
       acquireLease: vi
