@@ -771,6 +771,12 @@ def release_lease(
             return lease
         if lease.status == WorkspaceLeaseStatus.RELEASING:
             return lease
+        if not force and lease.status == WorkspaceLeaseStatus.IN_USE:
+            raise AppError(
+                "LEASE_DISCONNECT_REQUIRED",
+                "Disconnect the active remote session before releasing the lease",
+                status_code=409,
+            )
         if force and not (release_reason or "").strip():
             raise AppError(
                 "LEASE_RELEASE_REASON_REQUIRED",
@@ -880,6 +886,105 @@ def release_lease(
             session,
             actor_user_id=user_id,
             action="LEASE_RELEASE_FAILED",
+            object_type="WORKSPACE_LEASE",
+            object_id=lease_id,
+            source_ip=source_ip,
+            error=error,
+        )
+        raise AssertionError("unreachable") from error
+
+
+def disconnect_lease(
+    session: Session,
+    *,
+    lease_id: UUID,
+    user_id: UUID,
+    idempotency_key: str,
+    source_ip: str | None = None,
+) -> WorkspaceLease:
+    """Request a user-owned tunnel close while retaining the lease.
+
+    The request only queues a controlled Gateway revoke.  The lease remains
+    ``IN_USE`` until the authenticated Guacamole disconnect event is persisted;
+    that positive witness is the sole transition to ``DISCONNECTED``.
+    """
+
+    try:
+        lease = _locked_lease(session, lease_id)
+        if lease.user_id != user_id:
+            raise AppError("LEASE_FORBIDDEN", "Lease belongs to another user", status_code=403)
+        normalized_key = idempotency_key.strip()
+        if not normalized_key:
+            raise AppError(
+                "LEASE_IDEMPOTENCY_KEY_REQUIRED",
+                "Disconnect idempotency key is required",
+                status_code=422,
+            )
+        key_hash = _hash_idempotency_key(normalized_key)
+        if lease.disconnect_requested_at is not None:
+            if lease.disconnect_request_key_hash != key_hash:
+                raise AppError(
+                    "LEASE_DISCONNECT_IN_PROGRESS",
+                    "A disconnect request is already in progress",
+                    status_code=409,
+                )
+            session.commit()
+            return lease
+        if lease.status in TERMINAL_LEASE_STATUSES:
+            session.commit()
+            return lease
+        if lease.status == WorkspaceLeaseStatus.DISCONNECTED:
+            # A repeated click after a witnessed disconnect is a safe no-op.
+            lease.disconnect_request_key_hash = key_hash
+            session.commit()
+            return lease
+        if lease.status != WorkspaceLeaseStatus.IN_USE:
+            raise AppError(
+                "LEASE_SESSION_NOT_ACTIVE",
+                "Lease does not have an active remote session",
+                status_code=409,
+            )
+        if not _active_session_exists(session, lease.id):
+            raise AppError(
+                "WORKSPACE_SESSION_INCONSISTENT",
+                "Workspace session state requires administrator review",
+                status_code=409,
+            )
+
+        now = _now()
+        lease.disconnect_requested_at = now
+        lease.disconnect_request_key_hash = key_hash
+        lease.last_activity_at = now
+        lease.version += 1
+        from app.guacamole.service import cancel_guacamole_facts
+
+        cancel_guacamole_facts(
+            session,
+            lease_id=lease.id,
+            reason="USER_DISCONNECT",
+            cancel_connected=True,
+            preserve_committed_handoff=False,
+        )
+        _audit(
+            session,
+            actor_user_id=user_id,
+            action="LEASE_DISCONNECT_REQUESTED",
+            object_type="WORKSPACE_LEASE",
+            object_id=lease.id,
+            source_ip=source_ip,
+            summary={
+                "status": lease.status.value,
+                "idempotency_key_hash": key_hash,
+                "workspace_instance_id": str(lease.workspace_instance_id),
+            },
+        )
+        session.commit()
+        return lease
+    except AppError as error:
+        _fail_with_audit(
+            session,
+            actor_user_id=user_id,
+            action="LEASE_DISCONNECT_FAILED",
             object_type="WORKSPACE_LEASE",
             object_id=lease_id,
             source_ip=source_ip,
@@ -1082,6 +1187,7 @@ def mark_in_use(session: Session, lease_id: UUID, *, actor_user_id: UUID) -> Wor
     assert instance is not None
     if lease.status != WorkspaceLeaseStatus.IN_USE:
         lease.status = WorkspaceLeaseStatus.IN_USE
+        lease.disconnect_requested_at = None
         lease.last_activity_at = _now()
         lease.version += 1
         instance.status = WorkspaceInstanceStatus.IN_USE
@@ -1195,6 +1301,7 @@ def expire_due_leases(session: Session, *, now: datetime | None = None) -> int:
 __all__ = [
     "acquire_lease",
     "complete_release",
+    "disconnect_lease",
     "expire_due_leases",
     "mark_disconnected",
     "mark_in_use",

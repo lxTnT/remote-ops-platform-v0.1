@@ -46,7 +46,7 @@ from app.guacamole.service import (
 )
 from app.proxmox.provider import ProxmoxProvider
 from app.proxmox.service import refresh_workspace_instance
-from app.workspaces.service import acquire_lease, release_lease, renew_lease
+from app.workspaces.service import acquire_lease, disconnect_lease, release_lease, renew_lease
 
 router = APIRouter(prefix="/api/v1", tags=["workspaces"])
 DBSession = Annotated[Session, Depends(get_db)]
@@ -198,6 +198,20 @@ class LeaseRenewRequest(ApiModel):
         return value
 
 
+class LeaseDisconnectRequest(ApiModel):
+    model_config = ConfigDict(extra="forbid")
+
+    idempotency_key: str = Field(min_length=1, max_length=128)
+
+    @field_validator("idempotency_key")
+    @classmethod
+    def normalize_idempotency_key(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("idempotency_key must not be blank")
+        return value
+
+
 class ForceReleaseRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -234,6 +248,7 @@ class WorkspaceLeaseResponse(ApiModel):
     last_activity_at: datetime | None
     released_at: datetime | None
     release_reason: str | None
+    disconnect_requested_at: datetime | None
     version: int
     # Display-only labels avoid a frontend N+1 lookup while keeping all
     # connection and credential details out of the response.
@@ -755,6 +770,26 @@ def release(
     return _lease_response(
         release_lease(session, lease_id=lease_id, user_id=user.id, source_ip=_source_ip(request))
     )
+
+
+@router.post("/leases/{lease_id}/disconnect", response_model=WorkspaceLeaseResponse)
+def disconnect(
+    payload: LeaseDisconnectRequest,
+    lease_id: Annotated[UUID, Path()],
+    request: Request,
+    response: Response,
+    session: DBSession,
+    user: CurrentUser,
+) -> WorkspaceLeaseResponse:
+    result = disconnect_lease(
+        session,
+        lease_id=lease_id,
+        user_id=user.id,
+        idempotency_key=payload.idempotency_key,
+        source_ip=_source_ip(request),
+    )
+    _no_store(response)
+    return _lease_response(result)
 
 
 @router.post("/leases/{lease_id}/launch", response_model=GuacamoleLaunchResponse)

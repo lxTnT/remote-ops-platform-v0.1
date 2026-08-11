@@ -62,6 +62,41 @@ def no_store(response: Response) -> None:
     response.headers["Referrer-Policy"] = "no-referrer"
 
 
+def rotate_browser_cookie(
+    response: Response,
+    name: str,
+    value: str,
+    *,
+    secure: bool,
+    max_age: int,
+) -> None:
+    """Replace a browser bearer and retire paths emitted by older packages.
+
+    The ticket/session values are HttpOnly and must never be read or cleared by
+    frontend JavaScript.  Some previous delivery packages emitted the ticket
+    on the Guacamole sub-path; deleting both fixed paths prevents browsers from
+    sending two same-name cookies where the legacy value wins parsing.
+    """
+
+    for path in ("/", "/guacamole"):
+        response.delete_cookie(
+            name,
+            path=path,
+            secure=secure,
+            httponly=True,
+            samesite="strict",
+        )
+    response.set_cookie(
+        name,
+        value,
+        secure=secure,
+        httponly=True,
+        samesite="strict",
+        max_age=max_age,
+        path="/",
+    )
+
+
 def _register_routes(application: FastAPI, settings: Settings, service: GatewayService) -> None:
     @application.get("/health")
     def health(response: Response) -> dict[str, str]:
@@ -109,12 +144,11 @@ def _register_routes(application: FastAPI, settings: Settings, service: GatewayS
             origin=request.headers.get("origin"),
         )
         redirect = RedirectResponse(result.location, status_code=303)
-        redirect.set_cookie(
+        rotate_browser_cookie(
+            redirect,
             settings.browser_cookie_name,
             result.browser_session,
             secure=settings.browser_cookie_secure,
-            httponly=True,
-            samesite="strict",
             max_age=result.browser_cookie_max_age,
         )
         # The opaque ticket must never be placed in a redirect URL.  The
@@ -122,14 +156,12 @@ def _register_routes(application: FastAPI, settings: Settings, service: GatewayS
         # same-site cookie after the fixed handoff route redirects to
         # /guacamole/.  This also prevents leakage through history, Referer,
         # proxy logs, and bookmarks.
-        redirect.set_cookie(
+        rotate_browser_cookie(
+            redirect,
             settings.guacamole_ticket_cookie_name,
             result.ticket,
             secure=settings.browser_cookie_secure,
-            httponly=True,
-            samesite="strict",
             max_age=result.ticket_cookie_max_age,
-            path="/",
         )
         no_store(redirect)
         return redirect
@@ -155,14 +187,12 @@ def _register_routes(application: FastAPI, settings: Settings, service: GatewayS
             origin=request.headers.get("origin"),
         )
         redirect = RedirectResponse(result.location, status_code=303)
-        redirect.set_cookie(
+        rotate_browser_cookie(
+            redirect,
             settings.guacamole_ticket_cookie_name,
             result.ticket,
             secure=settings.browser_cookie_secure,
-            httponly=True,
-            samesite="strict",
             max_age=result.ticket_cookie_max_age,
-            path="/",
         )
         no_store(redirect)
         return redirect

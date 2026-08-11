@@ -664,7 +664,10 @@ def test_release_with_active_session_waits_in_releasing(workspace_db) -> None:
         )
         assert cannot_maintain_active.status_code == 409
         assert cannot_maintain_active.json()["error"]["code"] == "WORKSPACE_IN_USE"
-        releasing = client.post(f"/api/v1/leases/{lease_id}/release", json={})
+        releasing = client.post(
+            f"/api/v1/leases/{lease_id}/force-release",
+            json={"reason": "脱敏强制释放验证", "confirmed": True},
+        )
         assert releasing.status_code == 200
         assert releasing.json()["status"] == "RELEASING"
         blocked = client.post(
@@ -681,7 +684,7 @@ def test_release_with_active_session_waits_in_releasing(workspace_db) -> None:
         assert active_session is not None
         active_session.disconnected_at = utcnow()
         completed = complete_release(session, uuid.UUID(lease_id), actor_user_id=admin.id)
-        assert completed.status == WorkspaceLeaseStatus.RELEASED
+        assert completed.status == WorkspaceLeaseStatus.FORCE_RELEASED
         assert session.get(WorkspaceLeaseSlot, instance.id) is None
     with _client(workspace_db, user=operator, admin=admin) as client:
         acquired_again = client.post(

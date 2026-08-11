@@ -20,6 +20,7 @@ from app.db.models import (
     GuacamoleLaunchClaim,
     GuacamoleLaunchIntent,
     GuacamoleLaunchIntentStatus,
+    GuacamoleRevokeOutbox,
     Hospital,
     ProxmoxStatus,
     RemoteEnvironment,
@@ -210,6 +211,115 @@ def test_connect_event_creates_session_and_marks_in_use(guacamole_db) -> None:
         assert replay.json()["remote_session_id"] == body["remote_session_id"]
     with guacamole_db() as session:
         assert len(session.scalars(select(RemoteSession)).all()) == 1
+
+
+def test_user_disconnect_is_idempotent_and_waits_for_disconnect_witness(guacamole_db) -> None:
+    operator, _other, _admin, environment, instance = _seed(guacamole_db)
+    provider = FakeGuacamoleProvider()
+    with _app(guacamole_db, user=operator, provider=provider, event_authorized=True) as client:
+        lease = _acquire(client, environment.id)
+        launch = _launch(client, str(lease["id"])).json()
+        connected = _connect(
+            client, launch, instance.guacamole_connection_id, "user-disconnect-tunnel"
+        )
+        assert connected.status_code == 200, connected.text
+
+        key = str(uuid.uuid4())
+        requested = client.post(
+            f"/api/v1/leases/{lease['id']}/disconnect",
+            json={"idempotency_key": key},
+        )
+        assert requested.status_code == 200, requested.text
+        assert requested.json()["status"] == "IN_USE"
+        assert requested.json()["disconnect_requested_at"] is not None
+
+        replay = client.post(
+            f"/api/v1/leases/{lease['id']}/disconnect",
+            json={"idempotency_key": key},
+        )
+        assert replay.status_code == 200, replay.text
+        assert replay.json()["version"] == requested.json()["version"]
+
+        forbidden_release = client.post(f"/api/v1/leases/{lease['id']}/release")
+        assert forbidden_release.status_code == 409
+        assert forbidden_release.json()["error"]["code"] == "LEASE_DISCONNECT_REQUIRED"
+
+        with guacamole_db() as session:
+            queued = session.scalar(select(GuacamoleRevokeOutbox))
+            assert queued is not None and queued.reason == "USER_DISCONNECT"
+            session.commit()
+            delivered = run_revoke_once(
+                session,
+                provider,
+                settings=Settings(database_url="sqlite:///ignored"),
+            )
+            assert delivered is not None
+            still_in_use = session.get(WorkspaceLease, uuid.UUID(str(lease["id"])))
+            assert still_in_use is not None and still_in_use.status == WorkspaceLeaseStatus.IN_USE
+
+        witnessed = client.post(
+            "/api/v1/guacamole/events/disconnect",
+            json={
+                "lease_id": lease["id"],
+                "guacamole_session_id": "user-disconnect-tunnel",
+                "disconnect_reason": "client",
+            },
+        )
+        assert witnessed.status_code == 200, witnessed.text
+        assert witnessed.json()["status"] == "DISCONNECTED"
+
+    with guacamole_db() as session:
+        loaded = session.get(WorkspaceLease, uuid.UUID(str(lease["id"])))
+        assert loaded is not None and loaded.status == WorkspaceLeaseStatus.DISCONNECTED
+        remote = session.scalar(select(RemoteSession))
+        assert remote is not None and remote.disconnected_at is not None
+
+
+def test_in_use_ordinary_release_requires_disconnect_witness(guacamole_db) -> None:
+    operator, _other, _admin, environment, instance = _seed(guacamole_db)
+    with _app(
+        guacamole_db, user=operator, provider=FakeGuacamoleProvider(), event_authorized=True
+    ) as client:
+        lease = _acquire(client, environment.id)
+        launch = _launch(client, str(lease["id"])).json()
+        connected = _connect(
+            client, launch, instance.guacamole_connection_id, "release-guard-tunnel"
+        )
+        assert connected.status_code == 200
+        response = client.post(f"/api/v1/leases/{lease['id']}/release")
+        assert response.status_code == 409
+        assert response.json()["error"]["code"] == "LEASE_DISCONNECT_REQUIRED"
+
+
+def test_disconnect_requires_lease_owner_and_rejects_a_second_operation_key(guacamole_db) -> None:
+    operator, other, _admin, environment, instance = _seed(guacamole_db)
+    provider = FakeGuacamoleProvider()
+    with _app(guacamole_db, user=operator, provider=provider, event_authorized=True) as client:
+        lease = _acquire(client, environment.id)
+        launch = _launch(client, str(lease["id"])).json()
+        connected = _connect(
+            client, launch, instance.guacamole_connection_id, "owner-guard-tunnel"
+        )
+        assert connected.status_code == 200
+        first = client.post(
+            f"/api/v1/leases/{lease['id']}/disconnect",
+            json={"idempotency_key": "disconnect-owner-first"},
+        )
+        assert first.status_code == 200
+        conflict = client.post(
+            f"/api/v1/leases/{lease['id']}/disconnect",
+            json={"idempotency_key": "disconnect-owner-second"},
+        )
+        assert conflict.status_code == 409
+        assert conflict.json()["error"]["code"] == "LEASE_DISCONNECT_IN_PROGRESS"
+
+    with _app(guacamole_db, user=other, provider=provider, event_authorized=True) as other_client:
+        forbidden = other_client.post(
+            f"/api/v1/leases/{lease['id']}/disconnect",
+            json={"idempotency_key": "disconnect-other"},
+        )
+        assert forbidden.status_code == 403
+        assert forbidden.json()["error"]["code"] == "LEASE_FORBIDDEN"
 
 
 def test_launch_requires_owner_and_fail_closed_when_provider_unavailable(guacamole_db) -> None:
@@ -503,7 +613,7 @@ def test_reconnect_claim_cannot_reuse_old_tunnel_id(guacamole_db) -> None:
 
 
 def test_disconnect_then_release_completes_releasing_lease(guacamole_db) -> None:
-    operator, _other, _admin, environment, instance = _seed(guacamole_db)
+    operator, _other, admin, environment, instance = _seed(guacamole_db)
     provider = FakeGuacamoleProvider()
     with _app(guacamole_db, user=operator, provider=provider, event_authorized=True) as client:
         lease = _acquire(client, environment.id)
@@ -512,10 +622,16 @@ def test_disconnect_then_release_completes_releasing_lease(guacamole_db) -> None
             client, launch, instance.guacamole_connection_id, "synthetic-session-to-disconnect"
         )
         assert connected.status_code == 200, connected.text
-        releasing = client.post(f"/api/v1/leases/{lease['id']}/release")
+    with _app(
+        guacamole_db, user=admin, provider=provider, event_authorized=True
+    ) as admin_client:
+        releasing = admin_client.post(
+            f"/api/v1/leases/{lease['id']}/force-release",
+            json={"reason": "脱敏强制释放验证", "confirmed": True},
+        )
         assert releasing.status_code == 200
         assert releasing.json()["status"] == "RELEASING"
-        disconnected = client.post(
+        disconnected = admin_client.post(
             "/api/v1/guacamole/events/disconnect",
             json={
                 "lease_id": lease["id"],
@@ -532,7 +648,7 @@ def test_disconnect_then_release_completes_releasing_lease(guacamole_db) -> None
                 FakeGuacamoleProvider(),
                 settings=Settings(database_url="sqlite:///ignored"),
             )
-        replay = client.post(
+        replay = admin_client.post(
             "/api/v1/guacamole/events/disconnect",
             json={
                 "lease_id": lease["id"],
@@ -544,7 +660,10 @@ def test_disconnect_then_release_completes_releasing_lease(guacamole_db) -> None
         remote_session = session.scalar(select(RemoteSession))
         assert remote_session is not None and remote_session.disconnect_reason == "network"
         loaded_lease = session.get(WorkspaceLease, uuid.UUID(str(lease["id"])))
-        assert loaded_lease is not None and loaded_lease.status == WorkspaceLeaseStatus.RELEASED
+        assert (
+            loaded_lease is not None
+            and loaded_lease.status == WorkspaceLeaseStatus.FORCE_RELEASED
+        )
         actions = session.scalars(select(AuditLog.action)).all()
         assert "GUACAMOLE_SESSION_DISCONNECTED" in actions
 

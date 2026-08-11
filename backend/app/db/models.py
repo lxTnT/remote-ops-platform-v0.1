@@ -567,6 +567,11 @@ class WorkspaceLease(TimestampMixin, Base):
     last_activity_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
     released_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
     release_reason: Mapped[str | None] = mapped_column(String(500))
+    # A user disconnect is a durable control request, not a lease state.  The
+    # timestamp remains visible until a later connect starts a new tunnel so a
+    # refreshed browser can render "断开中" without relying on a Window handle.
+    disconnect_requested_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    disconnect_request_key_hash: Mapped[str | None] = mapped_column(String(64))
     force_release_requested: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="0"
     )
