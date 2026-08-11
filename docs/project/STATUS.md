@@ -88,7 +88,7 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 ## Phase 2正在推进
 
 - 2026-08-11 FE-002/P2-004/FE-003 本机实现和审查完成，当前基线为 `1d863f0`：前端 47 tests、typecheck/lint/format/build 全部 PASS；后端 200 passed/11 skipped，Ruff、format、mypy 全部 PASS。三项均为 `LOCAL_DONE / COMPANY_PENDING`，未生成中间交付包。
-- 2026-08-11 FE-004A/B 本机实现、合并和双轴审查完成，当前代码基线为 `c9d0f18`：后端 216 passed/11 skipped、Gateway 52 passed/1 skipped、前端 60 passed，Java Maven、Ruff、mypy、typecheck、lint、format、build 均 PASS。DEF-1～DEF-4、UX-1～UX-10及普通/强制释放的Gateway→Guacamole断开闭环已纳入；状态为 `LOCAL_DONE / COMPANY_PENDING`，尚未生成 r2。
+- 2026-08-11 FE-004A/B 本机实现、合并和双轴审查完成，当前代码基线为 `a3a2937`：后端 216 passed/11 skipped、Gateway 52 passed/1 skipped、前端 60 passed，Java Maven、Ruff、mypy、typecheck、lint、format、build 均 PASS。DEF-1～DEF-4、UX-1～UX-10及普通/强制释放的Gateway→Guacamole断开闭环已纳入；状态为 `LOCAL_DONE / COMPANY_PENDING`，尚未生成 r2。
 - 2026-08-11 FE-004 本机实现和交付边界已完成：ADR-0047/D-057冻结专用`remote-ops/frontend`不可变镜像、`frontend-ingress`单网络和Nginx同源`/`代理；Compose、preflight、validate、镜像/Manifest/SHA组包链、旧六镜像兼容路径、PowerShell 5.1/Bash/LF/静态负向门禁和公司执行手册均通过。包版本为 `FE-004-remote-ops-v0.4.0-r1.zip`；本记录提交即新的冻结基线，唯一包必须以该基线生成，并由包内 `SOURCE-COMMIT.txt`、八镜像 Manifest、JAR 和外层 `.zip.sha256` 共同绑定。公司 Ubuntu、Nginx、浏览器和回滚证据仍为 `COMPANY_PENDING`，旧候选包不得使用。
 - 2026-08-11 FE-004 r1 公司报告已审查：包/SHA/源码绑定、部署门禁、同源路由及正式 Vue→API→Gateway→Guacamole→RDP 核心闭环 PASS；但 API 时间缺少 UTC 标识导致多个页面显示偏差，rollback/redeploy 为 NOT_EXECUTED，且完整管理/权限/SPA/EXPLAIN 验收没有逐项证据。按 D-058 状态校准为 `CORE_FLOW_PASS / FOLLOW_UP_REQUIRED`，新增 FE-004A 和 R-052/R-053；原始报告仅保留在 `evidence/local-only`，飞书待同步。
 - 2026-08-11 r1预补测更新报告已审查：PV-01～04、06～09、MySQL EXPLAIN、rollback/redeploy通过；PV-05/PV-08发现force-release后RELEASING未闭环且RDP仍可操作，PV-10确认UTC时间缺失，另发现Feishu区域option ID显示。UX-1～UX-10全部纳入D-059/FE-004B；r2尚未生成，原始报告仅保留在`evidence/local-only`。
