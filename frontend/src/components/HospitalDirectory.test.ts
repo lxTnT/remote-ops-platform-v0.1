@@ -257,4 +257,70 @@ describe('HospitalDirectory', () => {
       '脱敏医院',
     )
   })
+
+  it('does not let an older search response overwrite a newer browser query', async () => {
+    const makeHospital = (id: string, name: string) => ({
+      id,
+      external_hospital_id: `external-${id}`,
+      feishu_record_id: `record-${id}`,
+      name,
+      source_status: 'ACTIVE',
+      enabled: true,
+      remote_status: 'ENABLED' as const,
+      source_updated_at: null,
+      last_synced_at: null,
+    })
+    let resolveOld: (value: ReturnType<typeof hospitalPage>) => void = () =>
+      undefined
+    let resolveNew: (value: ReturnType<typeof hospitalPage>) => void = () =>
+      undefined
+    const oldSearch = new Promise<ReturnType<typeof hospitalPage>>(
+      (resolve) => {
+        resolveOld = resolve
+      },
+    )
+    const newSearch = new Promise<ReturnType<typeof hospitalPage>>(
+      (resolve) => {
+        resolveNew = resolve
+      },
+    )
+    const listHospitals = vi
+      .fn()
+      .mockResolvedValueOnce(
+        hospitalPage([makeHospital('initial', '初始医院')]),
+      )
+      .mockReturnValueOnce(oldSearch)
+      .mockReturnValueOnce(newSearch)
+    const wrapper = mount(HospitalDirectory, {
+      props: { api: apiWith(listHospitals), user },
+    })
+    await flushPromises()
+
+    const input = wrapper.get('input[type="search"]')
+    await input.setValue('旧查询')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(input.attributes('disabled')).toBeDefined()
+
+    window.history.replaceState({}, '', '/?q=新查询')
+    window.dispatchEvent(new PopStateEvent('popstate'))
+    await flushPromises()
+    expect(listHospitals).toHaveBeenCalledTimes(3)
+    expect(listHospitals.mock.calls[1]?.[0]).toEqual(
+      expect.objectContaining({ q: '旧查询' }),
+    )
+    expect(listHospitals.mock.calls[2]?.[0]).toEqual(
+      expect.objectContaining({ q: '新查询' }),
+    )
+
+    resolveNew(hospitalPage([makeHospital('new', '新查询医院')]))
+    await flushPromises()
+    expect(wrapper.text()).toContain('新查询医院')
+
+    resolveOld(hospitalPage([makeHospital('old', '旧查询医院')]))
+    await flushPromises()
+    expect(wrapper.text()).toContain('新查询医院')
+    expect(wrapper.text()).not.toContain('旧查询医院')
+    expect(input.element).toHaveProperty('value', '新查询')
+  })
 })

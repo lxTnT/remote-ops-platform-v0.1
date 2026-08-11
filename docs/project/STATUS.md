@@ -154,7 +154,7 @@ FE-005A 当前为 `LOCAL_DIAGNOSTIC_READY / COMPANY_PENDING`。本机新增 Gate
 
 ### FE-006 当前状态（2026-08-12）
 
-FE-006 当前为 `LOCAL_GATES_PASS / COMPANY_PENDING`。医院详情申请弹窗在成功 handoff 后由父页面实际卸载；连接失败保留已取得租约并提供重试、前往“我的会话”和释放；目录/审计查询状态支持 URL/history 恢复；我的会话成功操作重新拉取；管理员提交/解锁、审计查询、看板分页和同步轮询均有 loading、防重和脱敏反馈。前端 81 tests、typecheck、lint、format、build 均通过。真实浏览器视口、window.open/返回、键盘焦点和公司页面矩阵仍须按 [FE-006 公司浏览器补验手册](../development/FE-006-公司浏览器补验手册.md)取得脱敏证据，不能以 jsdom 测试替代。
+FE-006 当前为 `LOCAL_GATES_PASS / COMPANY_PENDING`。医院详情申请弹窗在成功 handoff 后由父页面实际卸载；连接失败保留已取得租约并提供重试、前往“我的会话”和释放；目录/审计查询状态支持 URL/history 恢复；我的会话成功操作重新拉取；管理员提交/解锁、审计查询、看板分页和同步轮询均有 loading、防重和脱敏反馈。前端 84 tests、typecheck、lint、format、build 均通过。真实浏览器视口、window.open/返回、键盘焦点和公司页面矩阵仍须按 [FE-006 公司浏览器补验手册](../development/FE-006-公司浏览器补验手册.md)取得脱敏证据，不能以 jsdom 测试替代。
 
 ## 本周建议结果
 

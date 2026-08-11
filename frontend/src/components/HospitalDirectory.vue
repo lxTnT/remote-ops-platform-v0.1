@@ -32,6 +32,8 @@ const total = ref(0)
 const pageLoading = ref(false)
 const pageError = ref('')
 const pageNotice = ref('')
+let requestSequence = 0
+let activeLoadCount = 0
 
 const statusLabels: Record<DirectoryRemoteStatus, string> = {
   UNCONFIGURED: '未接入',
@@ -75,23 +77,32 @@ function statusLabel(status: DirectoryRemoteStatus): string {
   return statusLabels[status]
 }
 
-async function load(requestedOffset = offset.value) {
+async function load(
+  requestedOffset = offset.value,
+  allowConcurrent = false,
+): Promise<void> {
+  if (pageLoading.value && !allowConcurrent) return
+  const requestId = ++requestSequence
+  activeLoadCount += 1
   lastRequestedOffset.value = requestedOffset
   const hasVisiblePage = hospitals.value.length > 0
   if (!hasVisiblePage && requestedOffset === 0) state.value = 'loading'
   pageLoading.value = true
   pageError.value = ''
   pageNotice.value = ''
+  const requestQuery = query.value.trim() || undefined
+  const requestStatus =
+    props.user.role === 'ADMIN' && selectedStatus.value
+      ? selectedStatus.value
+      : undefined
   try {
     const result = await props.api.listHospitals({
-      q: query.value.trim() || undefined,
-      remoteStatus:
-        props.user.role === 'ADMIN' && selectedStatus.value
-          ? selectedStatus.value
-          : undefined,
+      q: requestQuery,
+      remoteStatus: requestStatus,
       offset: requestedOffset,
       limit: pageSize,
     })
+    if (requestId !== requestSequence) return
     if (requestedOffset > 0 && result.items.length === 0) {
       total.value = result.total
       pageNotice.value = '已到目录最后一页，当前页数据已保留。'
@@ -103,6 +114,7 @@ async function load(requestedOffset = offset.value) {
     total.value = result.total
     state.value = 'ready'
   } catch (error) {
+    if (requestId !== requestSequence) return
     const message = safeErrorMessage(error, '医院目录加载失败')
     if (hasVisiblePage) {
       pageError.value = message
@@ -112,22 +124,26 @@ async function load(requestedOffset = offset.value) {
       errorMessage.value = message
     }
   } finally {
-    pageLoading.value = false
+    activeLoadCount -= 1
+    if (activeLoadCount === 0) pageLoading.value = false
   }
 }
 
 function search() {
+  if (pageLoading.value) return
   writeUrlState(0)
   void load(0)
 }
 
 function changePage(delta: number) {
+  if (pageLoading.value) return
   const nextOffset = Math.max(0, offset.value + delta * pageSize)
   writeUrlState(nextOffset)
   void load(nextOffset)
 }
 
 function clearSearch(): void {
+  if (pageLoading.value) return
   query.value = ''
   selectedStatus.value = ''
   writeUrlState(0)
@@ -138,7 +154,7 @@ const totalPages = () => Math.max(1, Math.ceil(total.value / pageSize))
 
 function handlePopState() {
   readUrlState()
-  void load(offset.value)
+  void load(offset.value, true)
 }
 
 onMounted(() => {
@@ -169,6 +185,7 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
         <span>搜索医院名称</span>
         <input
           v-model="query"
+          :disabled="pageLoading"
           type="search"
           placeholder="输入关键词"
           maxlength="128"
@@ -176,7 +193,11 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
       </label>
       <label v-if="user.role === 'ADMIN'" class="filter-field">
         <span>远程接入状态</span>
-        <select v-model="selectedStatus" @change="search">
+        <select
+          v-model="selectedStatus"
+          :disabled="pageLoading"
+          @change="search"
+        >
           <option value="">全部状态</option>
           <option
             v-for="(label, status) in statusLabels"
@@ -197,6 +218,7 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
       <button
         class="secondary-button"
         type="button"
+        :disabled="pageLoading"
         @click="load(lastRequestedOffset)"
       >
         重试当前页

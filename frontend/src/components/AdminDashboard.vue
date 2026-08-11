@@ -30,6 +30,7 @@ const releaseReason = ref('')
 const releaseConfirmed = ref(false)
 const releaseError = ref('')
 const releaseSubmitting = ref(false)
+const forceReleaseInFlight = ref(false)
 const actionNotice = ref('')
 const refreshing = ref(false)
 const requestInFlight = ref(false)
@@ -72,12 +73,19 @@ function snapshotLabel(
   }[stateValue]
 }
 
-async function load(requestedOffset = offset.value) {
+async function load(
+  requestedOffset = offset.value,
+  allowDuringForceRelease = false,
+) {
   if (props.user.role !== 'ADMIN') {
     state.value = 'forbidden'
     return
   }
-  if (requestInFlight.value) return
+  if (
+    requestInFlight.value ||
+    (forceReleaseInFlight.value && !allowDuringForceRelease)
+  )
+    return
   requestInFlight.value = true
   const hasVisibleData = summary.value !== null || leases.value.length > 0
   if (!hasVisibleData) state.value = 'loading'
@@ -112,7 +120,7 @@ async function load(requestedOffset = offset.value) {
 }
 
 function changePage(delta: number) {
-  if (requestInFlight.value) return
+  if (requestInFlight.value || forceReleaseInFlight.value) return
   const next = Math.max(0, offset.value + delta * pageSize)
   if (next >= total.value && total.value > 0) return
   void load(next)
@@ -136,7 +144,7 @@ async function pollReleasingLease(leaseId: string): Promise<void> {
 }
 
 async function beginForceRelease(lease: AdminWorkspaceLease) {
-  if (lease.status === 'RELEASING') return
+  if (lease.status === 'RELEASING' || forceReleaseInFlight.value) return
   returnFocus = document.activeElement as HTMLElement | null
   selectedLease.value = lease
   releaseReason.value = ''
@@ -180,13 +188,14 @@ function handleDialogKeydown(event: KeyboardEvent) {
 
 async function submitForceRelease() {
   const lease = selectedLease.value
-  if (!lease) return
+  if (!lease || forceReleaseInFlight.value) return
   const reason = releaseReason.value.trim()
   if (!reason || !releaseConfirmed.value) {
     releaseError.value = '必须填写原因并确认影响后才能强制释放。'
     return
   }
   releaseSubmitting.value = true
+  forceReleaseInFlight.value = true
   releaseError.value = ''
   actionNotice.value = ''
   try {
@@ -195,7 +204,7 @@ async function submitForceRelease() {
       confirmed: true,
     })
     selectedLease.value = null
-    await load()
+    await load(offset.value, true)
     const releaseStatus =
       typeof released === 'object' && released !== null && 'status' in released
         ? released.status
@@ -217,6 +226,7 @@ async function submitForceRelease() {
     releaseError.value = safeErrorMessage(error, '强制释放失败')
   } finally {
     releaseSubmitting.value = false
+    forceReleaseInFlight.value = false
   }
 }
 
@@ -257,7 +267,7 @@ void load()
       <button
         class="secondary-button"
         type="button"
-        :disabled="requestInFlight"
+        :disabled="requestInFlight || forceReleaseInFlight"
         @click="() => load()"
       >
         {{ refreshing ? '刷新中…' : '刷新' }}
@@ -360,7 +370,9 @@ void load()
                 <button
                   class="secondary-button"
                   type="button"
-                  :disabled="lease.status === 'RELEASING'"
+                  :disabled="
+                    lease.status === 'RELEASING' || forceReleaseInFlight
+                  "
                   @click="beginForceRelease(lease)"
                 >
                   {{ lease.status === 'RELEASING' ? '释放处理中' : '强制释放' }}
@@ -382,7 +394,7 @@ void load()
           <button
             class="secondary-button"
             type="button"
-            :disabled="offset === 0 || requestInFlight"
+            :disabled="offset === 0 || requestInFlight || forceReleaseInFlight"
             @click="changePage(-1)"
           >
             上一页
@@ -390,7 +402,11 @@ void load()
           <button
             class="secondary-button"
             type="button"
-            :disabled="offset + pageSize >= total || requestInFlight"
+            :disabled="
+              offset + pageSize >= total ||
+              requestInFlight ||
+              forceReleaseInFlight
+            "
             @click="changePage(1)"
           >
             下一页

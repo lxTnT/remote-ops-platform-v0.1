@@ -38,6 +38,7 @@ const errorMessage = ref('')
 const triggering = ref(false)
 const triggerMessage = ref('')
 const refreshing = ref(false)
+const requestInFlight = ref(false)
 
 function withoutLegacyRegionErrors(items: SyncError[]): SyncError[] {
   return items.filter((item) => {
@@ -58,11 +59,13 @@ function formatDate(value: string | null): string {
   return value ? formatApiDateTime(value) : '进行中'
 }
 
-async function load() {
+async function load(allowDuringTrigger = false): Promise<void> {
   if (props.user.role !== 'ADMIN') {
     state.value = 'forbidden'
     return
   }
+  if (requestInFlight.value || (triggering.value && !allowDuringTrigger)) return
+  requestInFlight.value = true
   const hasVisibleData = runs.value.length > 0 || errors.value.length > 0
   if (!hasVisibleData) state.value = 'loading'
   else refreshing.value = true
@@ -91,22 +94,31 @@ async function load() {
     }
   } finally {
     refreshing.value = false
+    requestInFlight.value = false
   }
 }
 
 async function pollRun(runId: string): Promise<void> {
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const result = await props.api.listSyncRuns(0, runPageSize)
-    runs.value = result
-    const current = result.find((item) => item.id === runId)
-    if (!current || current.status !== 'RUNNING') return
-    await new Promise((resolve) => window.setTimeout(resolve, 200))
+  if (requestInFlight.value) return
+  requestInFlight.value = true
+  try {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const result = await props.api.listSyncRuns(0, runPageSize)
+      runs.value = result
+      const current = result.find((item) => item.id === runId)
+      if (!current || current.status !== 'RUNNING') return
+      await new Promise((resolve) => window.setTimeout(resolve, 200))
+    }
+    triggerMessage.value = '同步仍在运行，请稍后点击“刷新状态”查看最终结果。'
+  } finally {
+    requestInFlight.value = false
   }
-  triggerMessage.value = '同步仍在运行，请稍后点击“刷新状态”查看最终结果。'
 }
 
 async function changeRunPage(delta: number) {
+  if (requestInFlight.value || triggering.value || runPageLoading.value) return
   const nextOffset = Math.max(0, runOffset.value + delta * runPageSize)
+  requestInFlight.value = true
   runRetryOffset.value = nextOffset
   runPageLoading.value = true
   runPageError.value = ''
@@ -124,6 +136,7 @@ async function changeRunPage(delta: number) {
     runPageError.value = safeErrorMessage(error, '同步批次加载失败')
   } finally {
     runPageLoading.value = false
+    requestInFlight.value = false
   }
 }
 
@@ -133,7 +146,10 @@ function retryRunPage() {
 }
 
 async function loadErrorPage(requestedOffset: number) {
+  if (requestInFlight.value || triggering.value || errorPageLoading.value)
+    return
   errorRetryOffset.value = requestedOffset
+  requestInFlight.value = true
   errorPageLoading.value = true
   errorPageError.value = ''
   try {
@@ -154,6 +170,7 @@ async function loadErrorPage(requestedOffset: number) {
     errorPageError.value = safeErrorMessage(error, '失败明细加载失败')
   } finally {
     errorPageLoading.value = false
+    requestInFlight.value = false
   }
 }
 
@@ -166,12 +183,13 @@ function retryErrorPage() {
 }
 
 async function triggerSync() {
+  if (triggering.value || requestInFlight.value) return
   triggering.value = true
   triggerMessage.value = ''
   try {
     const result = await props.api.triggerSync()
     triggerMessage.value = `同步任务已创建：${statusLabels[result.run.status]}`
-    await load()
+    await load(true)
     if (result.run.status === 'RUNNING' && result.run.id) {
       await pollRun(result.run.id)
     }
@@ -202,7 +220,7 @@ void load()
         <button
           class="primary-button"
           type="button"
-          :disabled="triggering || refreshing"
+          :disabled="triggering || refreshing || requestInFlight"
           @click="triggerSync"
         >
           {{ triggering ? '同步中…' : '手动触发同步' }}
@@ -212,8 +230,8 @@ void load()
       <button
         class="secondary-button"
         type="button"
-        :disabled="refreshing || triggering"
-        @click="load"
+        :disabled="refreshing || triggering || requestInFlight"
+        @click="() => load()"
       >
         {{ refreshing ? '刷新中…' : '刷新状态' }}
       </button>
@@ -249,6 +267,7 @@ void load()
             <button
               class="secondary-button"
               type="button"
+              :disabled="requestInFlight || triggering"
               @click="retryRunPage"
             >
               重试当前页
@@ -301,7 +320,12 @@ void load()
               <button
                 class="secondary-button"
                 type="button"
-                :disabled="runOffset === 0 || runPageLoading"
+                :disabled="
+                  runOffset === 0 ||
+                  runPageLoading ||
+                  requestInFlight ||
+                  triggering
+                "
                 @click="changeRunPage(-1)"
               >
                 上一页
@@ -309,7 +333,12 @@ void load()
               <button
                 class="secondary-button"
                 type="button"
-                :disabled="!hasNextRuns || runPageLoading"
+                :disabled="
+                  !hasNextRuns ||
+                  runPageLoading ||
+                  requestInFlight ||
+                  triggering
+                "
                 @click="changeRunPage(1)"
               >
                 下一页
@@ -330,6 +359,7 @@ void load()
             <button
               class="secondary-button"
               type="button"
+              :disabled="requestInFlight || triggering"
               @click="retryErrorPage"
             >
               重试当前页
@@ -362,7 +392,12 @@ void load()
               <button
                 class="secondary-button"
                 type="button"
-                :disabled="errorOffset === 0 || errorPageLoading"
+                :disabled="
+                  errorOffset === 0 ||
+                  errorPageLoading ||
+                  requestInFlight ||
+                  triggering
+                "
                 @click="changeErrorPage(-1)"
               >
                 上一页
@@ -370,7 +405,12 @@ void load()
               <button
                 class="secondary-button"
                 type="button"
-                :disabled="!hasNextErrors || errorPageLoading"
+                :disabled="
+                  !hasNextErrors ||
+                  errorPageLoading ||
+                  requestInFlight ||
+                  triggering
+                "
                 @click="changeErrorPage(1)"
               >
                 下一页

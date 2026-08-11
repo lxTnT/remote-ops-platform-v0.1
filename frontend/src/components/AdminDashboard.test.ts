@@ -235,6 +235,51 @@ describe('AdminDashboard', () => {
     wrapper.unmount()
   })
 
+  it('blocks every force-release action while one request is pending', async () => {
+    const secondLease = {
+      ...lease,
+      lease_id: 'lease-redacted-2',
+      hospital_name: '第二家医院',
+    }
+    let resolveRelease: (value: unknown) => void = () => undefined
+    const forceReleaseLease = vi.fn().mockImplementation(
+      () =>
+        new Promise<unknown>((resolve) => {
+          resolveRelease = resolve
+        }),
+    )
+    const api = apiWith({
+      forceReleaseLease,
+      listAdminWorkspaceLeases: vi.fn().mockResolvedValue({
+        items: [lease, secondLease],
+        offset: 0,
+        limit: 20,
+        total: 2,
+      }),
+    })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+
+    const forceButtons = () =>
+      wrapper
+        .findAll('tbody .secondary-button')
+        .filter((button) => button.text().includes('强制释放'))
+    await forceButtons()[0]!.trigger('click')
+    await wrapper.get('textarea').setValue('脱敏并发测试原因')
+    await wrapper.get('input[type="checkbox"]').setValue(true)
+    await wrapper.get('.modal-card form').trigger('submit')
+    await flushPromises()
+
+    expect(forceReleaseLease).toHaveBeenCalledOnce()
+    expect(forceButtons()[1]!.attributes('disabled')).toBeDefined()
+    await forceButtons()[1]!.trigger('click')
+    expect(wrapper.findAll('.modal-card')).toHaveLength(1)
+    expect(forceReleaseLease).toHaveBeenCalledOnce()
+
+    resolveRelease({ status: 'RELEASED' })
+    await flushPromises()
+  })
+
   it('contains keyboard focus and restores it after cancelling the dialog', async () => {
     const wrapper = mount(AdminDashboard, {
       attachTo: document.body,

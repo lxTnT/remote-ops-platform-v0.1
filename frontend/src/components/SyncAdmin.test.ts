@@ -304,4 +304,34 @@ describe('SyncAdmin', () => {
     expect(wrapper.text()).toContain('成功')
     expect(wrapper.text()).toContain('同步任务已创建：运行中')
   })
+
+  it('prevents duplicate manual sync triggers while the request is pending', async () => {
+    let resolveTrigger: (value: {
+      run: { status: SyncRun['status'] }
+    }) => void = () => undefined
+    const triggerSync = vi.fn().mockImplementation(
+      () =>
+        new Promise<{ run: { status: SyncRun['status'] } }>((resolve) => {
+          resolveTrigger = resolve
+        }),
+    )
+    const wrapper = mount(SyncAdmin, {
+      props: { api: baseApi({ triggerSync }), user: admin },
+    })
+    await flushPromises()
+
+    const trigger = wrapper.get('button.primary-button')
+    await trigger.trigger('click')
+    await flushPromises()
+    await trigger.trigger('click')
+
+    expect(triggerSync).toHaveBeenCalledOnce()
+    expect(trigger.attributes('disabled')).toBeDefined()
+
+    resolveTrigger({ run: { status: 'SUCCEEDED' } })
+    await flushPromises()
+    expect(
+      wrapper.get('button.primary-button').attributes('disabled'),
+    ).toBeUndefined()
+  })
 })
