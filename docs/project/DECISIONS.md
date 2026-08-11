@@ -68,7 +68,7 @@
 | D-060 | ACCEPTED（本机实现；公司待验收） | FE-004B采用Gateway session-status与Guacamole受控断开完成释放闭环 | 普通/强制释放在外部会话可能存在时均保持`RELEASING`；Gateway仅向生产扩展提供固定`ACTIVE/REVOKED/EXPIRED`状态；扩展收到撤销/过期后关闭tunnel，API只在撤销和disconnect双事实成立时终态释放。查询失败不得假报成功；详见ADR-0048。唯一r2生成前保持公司现场待验收。 |
 
 | D-061 | ACCEPTED（本机实现；公司待复验） | FE-004C处理r2补验缺陷并增加UX-11 | revoke-worker必须有独立固定日志和提交前快照；Feishu区域 option ID 只能经字段元数据映射为显示文本，未知值拒绝持久化；extension events 409 保持 fail-closed 并要求固定 code 诊断；RDP handoff 在新标签页打开，原平台页提供返回/断开控制。r2因源码变化失效，冻结后只生成唯一r3；详见ADR-0049。 |
-| D-062 | ACCEPTED（本机实现；公司待复验） | FE-004D处理r3主动断开、重连、Lookup和UX-12缺陷 | Gateway revoke 在同一事务内失效 browser session；生产扩展真实 Listener 在 connect 后启动 session-status 轮询并关闭已撤销 tunnel；释放后新 lease 使用新 ticket/session，首次 connect 2xx，旧/冲突/跨租约请求继续固定409；Lookup 必须按真实字段元数据映射显示名称，未知值拒绝持久化；申请成功弹窗自动关闭。r3因源码变化失效，冻结后只生成唯一r4；详见ADR-0050。 |
+| D-062 | ACCEPTED（本机实现；公司待复验） | FE-004D处理r3主动断开、重连、Lookup和UX-12缺陷 | Gateway revoke 在同一事务内失效 browser session；生产扩展真实 Listener 在 connect 后启动 session-status 轮询并关闭已撤销 tunnel；释放后新 lease 使用新 ticket/session，首次 connect 2xx，旧/冲突/跨租约请求继续固定409；Lookup 必须按真实字段元数据映射显示名称，未知值拒绝持久化；申请成功弹窗自动关闭。r3因源码变化失效，唯一r4已按最终冻结提交生成；详见ADR-0050。 |
 
 ## 待决策事项
 

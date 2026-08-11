@@ -2,7 +2,7 @@
 
 更新时间：2026-08-11
 总体状态：Phase 0 PASS WITH FOLLOW-UP（已退出）
-当前阶段：Phase 2 — 正式前端缺陷与体验闭环（FE-004D本机完成；r3已失效，r4待冻结生成并由公司补验）
+当前阶段：Phase 2 — 正式前端缺陷与体验闭环（FE-004D本机完成；r3已失效，r4已生成并待公司补验）
 健康度：黄色（r3现场补验仍失败；r4本机修复和门禁通过，尚无公司现场证据）
 
 ## 已完成
@@ -61,8 +61,8 @@
 
 ## 下一步
 
-1. FE-004D：完成双轴复审和最终台账冻结，确认 r4 物料边界。
-2. 冻结后只生成唯一 `FE-004-remote-ops-v0.4.0-r4.zip`，不得复用 r3 冒充最终关闭版本。
+1. FE-004D：将唯一 r4 包传输至公司工作机并按补验手册执行。
+2. 不得重新生成或复用其他 r4/r3 包；如包相关源码或台账变化，当前包立即失效并需重新冻结。
 3. 公司按 FE-004D r4 补验手册复核 region 映射、worker/RDP 自动释放、active=0、新 lease 首次 connect、409 边界、UX-11/12 和 rollback/redeploy。
 4. 全部补验 PASS 后关闭 FE-002、P2-004、FE-003、FE-004A、FE-004B、FE-004D、FE-004。
 5. 正式上架后执行换IP强制复验，并在医院联调前关闭D-024所列FOLLOW_UP门禁和R-045/R-048证书例外。
@@ -140,12 +140,12 @@ r3 公司补验已通过部署门禁和首次连接，但 DEF-2/3/5/6、Lookup �
 
 本机门禁：Backend 231 passed/11 skipped；Gateway 56 passed/2 skipped；Frontend 64 passed；Ruff、format、mypy、typecheck、lint、build、Java Maven、MySQL 8.4 生命周期探针和部署静态/负向门禁均 PASS。当前状态为 `LOCAL_DONE / COMPANY_PENDING`。
 
-最终冻结提交已完成；唯一 r4 包必须从该完整 SHA 生成，之后不得再修改包相关源码、脚本或台账。公司需按 r4 手册重新部署，验证真实 Guacamole tunnel 自动关闭、disconnect、`browser_sessions.active=0`、新 lease 首次 connect 2xx、Lookup 显示文本和 UX-12。历史 r3 不得继续使用。
+最终冻结提交已完成，唯一 r4 包已从该完整 SHA 生成；之后不得再修改包相关源码、脚本或台账。公司需按 r4 手册重新部署，验证真实 Guacamole tunnel 自动关闭、disconnect、`browser_sessions.active=0`、新 lease 首次 connect 2xx、Lookup 显示文本和 UX-12。历史 r3 不得继续使用。
 
 ## 本周建议结果
 
 - 完成 P2-001 本地实现、审查、自动化验证及公司 MySQL 8.4 现场门禁。
-- P2-003 已完成 r10 公司洁净验收，保持 r10 证据和运行目录可追溯；R-045/R-048 跟踪受信任证书部署后移除 `ignore-cert`。FE-004D 已完成本机门禁，唯一 r4 包绑定本冻结提交并由公司补验。
+- P2-003 已完成 r10 公司洁净验收，保持 r10 证据和运行目录可追溯；R-045/R-048 跟踪受信任证书部署后移除 `ignore-cert`。FE-004D 已完成本机门禁，唯一 r4 包已绑定本冻结提交并待公司补验。
 - 持续维护 D-024 FOLLOW-UP、P2-002/P2-003 外部适配器门禁和正式上架网络复验清单。
 
 FE-004C 的 R-057～R-060 为历史风险记录，已由 FE-004D 的 R-061～R-064 接续管理；它们并非因本机测试而关闭。FE-004D 的自动断开、browser session、Lookup 显示和 UX-12 仍须以公司 r4 脱敏证据关闭。

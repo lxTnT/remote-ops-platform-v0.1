@@ -86,7 +86,7 @@ Phase 0已按D-024退出：
 | FE-004A | P0 | UTC时间序列化修复与公司补验 | 前后端/交付/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | 本机 UTC RFC3339、前端本地时区展示、测试和双轴审查完成；纳入 r4 公司复验 |
 | FE-004B | P0 | r1公司补测缺陷与UX闭环 | 前后端/前端体验/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | DEF-1～DEF-4、UX-1～UX-10及 Gateway→Guacamole 释放闭环本机完成；纳入 r4 公司复验 |
 | FE-004C | P0 | r2补验缺陷与UX-11 | 前后端/Gateway/前端/公司执行任务 | SUPERSEDED | r3 前置实现已被 FE-004D 取代；历史失败报告保留，不再生成或执行 r3 |
-| FE-004D | P0 | r3现场缺陷与重连闭环及UX-12 | 前后端/Gateway/扩展/交付/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | 本机 Backend 231/11、Gateway 56/2、Frontend 64 及 Java/MySQL/静态门禁通过；等待双轴冻结后唯一 r4 包和公司现场复验 |
+| FE-004D | P0 | r3现场缺陷与重连闭环及UX-12 | 前后端/Gateway/扩展/交付/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | 本机 Backend 231/11、Gateway 56/2、Frontend 64 及 Java/MySQL/静态门禁通过；唯一 r4 包已生成，待公司现场复验 |
 
 ## 待用户提供
 
