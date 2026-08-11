@@ -55,8 +55,10 @@
 | R-047 | catalog 在 readiness/launch 后变化导致扩展 redeem 409 | 高 | 高 | r8 已通过 precheck/gate 与 browser handoff，但现场为证书问题追加 catalog 参数后 `/v1/extension/redeem` 返回409，RDP未到达 | D-053/ADR-0045：precheck/gate 比较主机与运行中 Guacamole catalog；变化后强制 reload、fresh gate 和新 ticket，禁止重试旧票据或现场放宽 allowlist；r9 公司闭环通过前保持OPEN | OPEN |
 | R-048 | 临时忽略RDP证书的例外扩散到非测试环境 | 高 | 中 | `ignore-cert=true` 会跳过目标证书校验，若复制到医院、预生产或生产将增加中间人风险 | ADR-0046限定公司P2指定TEST/DEDICATED实例、最小账号和NLA；源码按环境/值fail-closed，手册标明失效条件；受信任证书部署并移除例外前保持OPEN | OPEN |
 | R-049 | r9业务镜像标签与环境模板不一致导致现场手工tag | 高 | 高 | r9 TAR标签为冻结提交标签，但`.env.example`仍引用`p2-003d`，公司需要手工`docker tag`才能启动 | P2-003K使最终包模板与Manifest标签一致并增加加载后零手工tag门禁；r10洁净复验前保持OPEN | OPEN |
-| R-050 | P2后端闭环被误认为正式产品前端已完成 | 高 | 高 | P2-003E受控验收页连接成功，但正式前端尚未完成公司部署验收 | FE-002/P2-004/FE-003 已完成本机实现和审查；FE-004完成正式前端部署、同源访问和公司浏览器验收前保持 COMPANY_PENDING | COMPANY_PENDING |
+| R-050 | P2后端闭环被误认为正式产品前端已完成 | 高 | 高 | P2-003E受控验收页连接成功，但正式前端尚未完成公司部署验收 | r1已证明正式前端核心链路，但时间、完整浏览器矩阵和回滚仍由FE-004A补验；完成前保持FOLLOW_UP | FOLLOW_UP |
 | R-051 | 正式前端部署拓扑或同源入口在公司环境不一致 | 中 | 高 | FE-004首次部署时前端镜像、Nginx路由、API/Gateway同源路径或回滚证据不一致 | ADR-0047/D-057已冻结专用Frontend镜像、frontend-ingress和四路径同源代理；本记录提交即新的冻结基线，唯一包必须以该基线绑定八镜像/JAR/Manifest和 `SOURCE-COMMIT.txt`，但 Docker真实运行、Nginx、公司浏览器和回滚证据仍待现场验证 | OPEN |
+| R-052 | API无时区时间被浏览器按本地时间解析，页面显示偏差 | 中 | 高 | 公司 r1 证据确认多个页面时间比实际本地时间偏差，API datetime 缺少 UTC 标识 | FE-004A统一 API 为 UTC RFC3339、前端共享时区化显示并补多时区测试；r2 公司浏览器补验通过前保持 OPEN | OPEN |
+| R-053 | FE-004核心链路通过被误写为完整阶段验收通过 | 高 | 中 | r1 报告标题为 FINAL PASS，但 rollback/redeploy 未执行，完整管理/权限/SPA/EXPLAIN证据未逐项提供 | D-058统一为 CORE_FLOW_PASS/FOLLOW_UP_REQUIRED；FE-004A补齐原验收矩阵并取得逐项脱敏证据后才能关闭 | OPEN |
 
 ## 风险评审规则
 
@@ -82,3 +84,10 @@ R-045/R-048 保持 `OPEN`：Windows 测试 VM 仍使用 D-054 限定的 `ignore-
 绑定。FE-004 仍为 `LOCAL_DONE / COMPANY_PENDING`，公司 Ubuntu、Nginx、浏览器和
 rollback/redeploy 证据尚未取得；历史候选包不得使用。R-051 保持 `OPEN`，R-050 保持
 `COMPANY_PENDING`。
+
+## 2026-08-11：FE-004 r1 公司回传后的风险校准
+
+r1 已证明八镜像离线部署、同源 Nginx 和正式 Vue 到 RDP 的核心链路可用，R-051 的部署拓扑部分
+取得现场证据；但 rollback/redeploy 明确未执行，不能关闭 R-051。新增 R-052 跟踪 UTC 时间序列化
+和浏览器本地时区显示偏差，新增 R-053 防止将核心链路 PASS 误写为完整阶段 PASS。FE-004A/r2
+公司补验完成前，FE-002、P2-004、FE-003、FE-004均保持 FOLLOW_UP/PENDING 边界。

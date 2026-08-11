@@ -79,10 +79,11 @@ Phase 0已按D-024退出：
 | P2-003I | P1 | r7/r8现场缺陷补丁与Guacamole事件幂等回放 | P2-003I实现 / 项目经理复审 | DONE | 本机红绿回归和审查已完成：Compose `{}`/`null`/空值归一化、Guacamole密码子进程边界、事件幂等与冲突门禁均保留；r9公司功能证据已取得，洁净交付转P2-003K/r10 |
 | P2-003J | P1 | r8 catalog 绑定409诊断与运行态门禁 | P2-003J实现 / 项目经理复审 | DONE | r8为PARTIAL PASS；本机公开HTTP门禁证明一致摘要200、变化摘要409。主机/运行Guacamole catalog一致性检查已通过正负回归，任何变化强制reload、fresh gate和新ticket；D-054只改变受控allowlist，不改变绑定顺序 |
 | P2-003K | P1 | r9证书例外固化、镜像标签修复与r10洁净交付 | P2-003K实现 / 项目经理复审 | DONE | 本机实现/审查/发布门禁及公司 r10 无包外修改洁净复验完成；ImageTag、Manifest、SOURCE-COMMIT、JAR、ZIP/SHA一致，证书例外仅限受控 TEST/DEDICATED/NLA |
-| FE-002 | P0 | 普通用户工作空间前端闭环 | Phase 2前端/后端集成任务 | LOCAL_DONE / COMPANY_PENDING | 本机实现、测试、接口合同和审查已通过；公司现场验收统一纳入FE-004最终包 |
-| P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | LOCAL_DONE / COMPANY_PENDING | 本机实现、测试、接口合同和审查已通过；公司现场验收统一纳入FE-004最终包 |
-| FE-003 | P1 | 管理员本地用户管理页面 | Phase 2前端任务 | LOCAL_DONE / COMPANY_PENDING | 本机实现、测试和审查已通过；公司现场验收统一纳入FE-004最终包 |
-| FE-004 | P0 | 正式前端部署与公司联调 | 前端交付/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | 包版本为 `FE-004-remote-ops-v0.4.0-r1.zip`；本记录提交即新的冻结基线，唯一包必须以该基线生成，并由包内 `SOURCE-COMMIT.txt`、八镜像 Manifest、JAR 和外层 `.zip.sha256` 共同绑定。公司 Ubuntu/浏览器/回滚验收仍待执行，旧候选包不得使用 |
+| FE-002 | P0 | 普通用户工作空间前端闭环 | Phase 2前端/后端集成任务 | COMPANY_FOLLOW_UP | r1 正式前端核心连接闭环通过，但本地时区展示不符合 UTC RFC3339 合同；转 FE-004A 修复并补验 |
+| P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | COMPANY_FOLLOW_UP | r1 部署和核心链路通过；时间展示、完整管理页/权限/强制释放/EXPLAIN 证据待 FE-004A 补齐 |
+| FE-003 | P1 | 管理员本地用户管理页面 | Phase 2前端任务 | COMPANY_FOLLOW_UP | r1 已部署正式前端，但公司报告未逐项覆盖用户管理验收；转 FE-004A 补验 |
+| FE-004 | P0 | 正式前端部署与公司联调 | 前端交付/公司执行任务 | CORE_FLOW_PASS / FOLLOW_UP_REQUIRED | r1 的部署门禁、同源路由和 Vue→RDP 核心链路通过；时间显示缺陷、完整浏览器矩阵及 rollback/redeploy 未关闭，不接受报告中的无条件 FINAL PASS |
+| FE-004A | P0 | UTC时间序列化修复与公司补验 | 前后端/交付/公司执行任务 | READY_FOR_IMPLEMENTATION / COMPANY_PENDING | 修复 API UTC RFC3339 和前端本地时区展示；补齐 FE-002/P2-004/FE-003/FE-004 现场门禁，冻结后只生成唯一 `v0.4.0-r2` 包 |
 
 ## 待用户提供
 
