@@ -79,17 +79,18 @@ Phase 0已按D-024退出：
 | P2-003I | P1 | r7/r8现场缺陷补丁与Guacamole事件幂等回放 | P2-003I实现 / 项目经理复审 | DONE | 本机红绿回归和审查已完成：Compose `{}`/`null`/空值归一化、Guacamole密码子进程边界、事件幂等与冲突门禁均保留；r9公司功能证据已取得，洁净交付转P2-003K/r10 |
 | P2-003J | P1 | r8 catalog 绑定409诊断与运行态门禁 | P2-003J实现 / 项目经理复审 | DONE | r8为PARTIAL PASS；本机公开HTTP门禁证明一致摘要200、变化摘要409。主机/运行Guacamole catalog一致性检查已通过正负回归，任何变化强制reload、fresh gate和新ticket；D-054只改变受控allowlist，不改变绑定顺序 |
 | P2-003K | P1 | r9证书例外固化、镜像标签修复与r10洁净交付 | P2-003K实现 / 项目经理复审 | DONE | 本机实现/审查/发布门禁及公司 r10 无包外修改洁净复验完成；ImageTag、Manifest、SOURCE-COMMIT、JAR、ZIP/SHA一致，证书例外仅限受控 TEST/DEDICATED/NLA |
-| FE-002 | P0 | 普通用户工作空间前端闭环 | Phase 2前端/后端集成任务 | LOCAL_DONE / COMPANY_PENDING | 本机功能、分页、稳定幂等和错误脱敏已通过；公司浏览器矩阵统一由 FE-005/r5 复验 |
-| P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | LOCAL_DONE / COMPANY_PENDING | 本机看板、审计、分页、权限、强制释放和 EXPLAIN 相关契约已通过；公司复验统一使用 FE-005/r5 |
-| FE-003 | P1 | 管理员本地用户管理页面 | Phase 2前端任务 | LOCAL_DONE / COMPANY_PENDING | 本机用户创建、停用、解锁、重置和密码边界已通过；公司复验统一使用 FE-005/r5 |
+| FE-002 | P0 | 普通用户工作空间前端闭环 | Phase 2前端/后端集成任务 | LOCAL_DONE / COMPANY_PENDING | 本机功能、分页、稳定幂等和错误脱敏已通过；公司浏览器矩阵统一使用最新 FE-005/FE-007 增量包复验 |
+| P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | LOCAL_DONE / COMPANY_PENDING | 本机看板、审计、分页、权限、强制释放和 EXPLAIN 相关契约已通过；公司复验统一使用最新 FE-005/FE-007 增量包 |
+| FE-003 | P1 | 管理员本地用户管理页面 | Phase 2前端任务 | LOCAL_DONE / COMPANY_PENDING | 本机用户创建、停用、解锁、重置和密码边界已通过；公司复验统一使用最新 FE-005/FE-007 增量包 |
 | FE-004 | P0 | 正式前端部署与公司联调 | 前端交付/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | r3 公司补验主动断开、browser session、Lookup 显示和 UX-12 失败；FE-004D 本机修复记录保留，r4 已因 FE-005 源码变化作废 |
-| FE-004A | P0 | UTC时间序列化修复与公司补验 | 前后端/交付/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | 本机 UTC RFC3339、前端本地时区展示、测试和双轴审查完成；公司复验统一使用 FE-005/r5 |
-| FE-004B | P0 | r1公司补测缺陷与UX闭环 | 前后端/前端体验/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | DEF-1～DEF-4、UX-1～UX-10及 Gateway→Guacamole 释放闭环本机完成；公司复验统一使用 FE-005/r5 |
+| FE-004A | P0 | UTC时间序列化修复与公司补验 | 前后端/交付/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | 本机 UTC RFC3339、前端本地时区展示、测试和双轴审查完成；公司复验统一使用最新 FE-005/FE-007 增量包 |
+| FE-004B | P0 | r1公司补测缺陷与UX闭环 | 前后端/前端体验/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | DEF-1～DEF-4、UX-1～UX-10及 Gateway→Guacamole 释放闭环本机完成；公司复验统一使用最新 FE-005/FE-007 增量包 |
 | FE-004C | P0 | r2补验缺陷与UX-11 | 前后端/Gateway/前端/公司执行任务 | SUPERSEDED | r3 前置实现已被 FE-004D 取代；历史失败报告保留，不再生成或执行 r3 |
 | FE-004D | P0 | r3现场缺陷与重连闭环及UX-12 | 前后端/Gateway/扩展/交付/公司执行任务 | SUPERSEDED | 本机门禁和 r4 仅作为历史证据；FE-005 新源码提交使 r4 物料失效，不得继续执行 |
-| FE-005 | P1 | 移除区域依赖与医院名称搜索 | 前后端/同步/交付/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | 区域不再影响同步、API或页面；名称包含搜索，旧配置键兼容忽略；冻结后仅允许按绑定证据生成唯一 r5 并由公司补验 |
+| FE-005 | P1 | 移除区域依赖与医院名称搜索 | 前后端/同步/交付/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | 区域不再影响同步、API或页面；名称包含搜索，旧配置键兼容忽略；r5 已被 FE-007 源码变化作废，当前由显式版本 r6 增量包统一补验 |
 | FE-005A | P1 | 双租约会话冲突诊断与释放闭环 | Gateway/Guacamole/后端/公司执行任务 | LOCAL_DIAGNOSTIC_READY / COMPANY_PENDING | 本机固定拒绝原因、脱敏 tunnel hash 和 SQL 合法双租约顺序回归已通过；Lease-B 现场 409 根因、生产 JAR/Compose/MySQL 与真实 tunnel close 仍须按诊断手册复验，不放宽 fail-closed |
 | FE-006 | P1 | 前端交互一致性与工作空间申请闭环 | 前端/公司浏览器执行任务 | LOCAL_GATES_PASS / COMPANY_PENDING | 申请弹窗卸载、连接重试、目录/审计恢复、局部刷新、防重复和同步轮询已通过本机 84 tests；真实浏览器 E2E、键盘焦点和公司页面矩阵待补验 |
+| FE-007 | P0 | 会话断开、旧 Cookie 轮换与失败恢复闭环 | 前后端/Gateway/Guacamole/公司浏览器执行任务 | LOCAL_IMPLEMENTATION / PACKAGE_PENDING / COMPANY_PENDING | 同浏览器 Lease-B fresh launch/redeem、用户断开与释放分离、IN_USE 保护、失败恢复和 UX-4/UX-5/UX-14 已实现；本机 Backend 215/11、Gateway 63/2、Frontend 89；Docker/JAR/Compose/真实浏览器和公司证据待补验 |
 
 ## 待用户提供
 

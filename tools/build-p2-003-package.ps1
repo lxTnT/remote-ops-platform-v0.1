@@ -155,6 +155,7 @@ try {
         Copy-DocsByPattern 'docs/adr' 'ADR-0047-*.md'
         Copy-DocsByPattern 'docs/adr' 'ADR-0048-*.md'
         Copy-DocsByPattern 'docs/adr' 'ADR-0051-*.md'
+        Copy-DocsByPattern 'docs/adr' 'ADR-0052-*.md'
     }
     elseif (-not [string]::IsNullOrWhiteSpace($FrontendImage)) {
         Copy-DocsByPattern 'docs/adr' 'ADR-0047-*.md'
@@ -182,12 +183,15 @@ try {
         Copy-TrackedFilesByPattern 'docs/tasks' 'FE-005-*.md'
         Copy-TrackedFilesByPattern 'docs/tasks' 'FE-005A-*.md'
         Copy-TrackedFilesByPattern 'docs/tasks' 'FE-006-*.md'
+        Copy-TrackedFilesByPattern 'docs/tasks' 'FE-007-*.md'
         Copy-DocsByPattern 'docs/development' 'FE-005-*.md'
         Copy-DocsByPattern 'docs/development' 'FE-005A-*.md'
         Copy-DocsByPattern 'docs/development' 'FE-006-*.md'
+        Copy-DocsByPattern 'docs/development' 'FE-007-*.md'
         Copy-DocsByPattern 'docs/reports' 'FE-005-*.md'
         Copy-DocsByPattern 'docs/reports' 'FE-005A-*.md'
         Copy-DocsByPattern 'docs/reports' 'FE-006-*.md'
+        Copy-DocsByPattern 'docs/reports' 'FE-007-*.md'
     }
     elseif (-not [string]::IsNullOrWhiteSpace($FrontendImage)) {
         Copy-TrackedFilesByPattern 'docs/tasks' 'FE-004*.md'
@@ -224,8 +228,8 @@ try {
         'Images are linux/amd64 offline TARs; Ubuntu does not pull or build images.',
         'Guacamole 1.6.0 remains on its separately versioned MySQL 8.0 compatibility boundary.',
         'The extension JAR, catalog, CA and all secrets are checked by preflight and are controlled company inputs.',
-        $(if ([string]::IsNullOrWhiteSpace($FrontendImage)) { 'Company Ubuntu execution: read docs/delivery/P2-003-DELIVERY-TO-COMPANY.md, then run the deploy script.' } elseif ($ReleaseFamily -eq 'FE-005') { 'Company Ubuntu execution: read docs/development/FE-005-r5*.md, FE-005A-*.md and FE-006-*.md, then run the deploy script.' } else { 'Company Ubuntu execution: read docs/delivery/FE-004-DELIVERY-TO-COMPANY.md, then run the deploy script.' }),
-        $(if ($ReleaseFamily -eq 'FE-005') { 'Company FE-005 sync/name-search, FE-005A Lease-B diagnostics and FE-006 browser evidence are PENDING until the corresponding company runbooks are executed.' } elseif ([string]::IsNullOrWhiteSpace($FrontendImage)) { 'Company browser/Guacamole evidence is PENDING until P2-003E is executed.' } else { 'Company browser/Guacamole evidence is PENDING until the current frontend company runbook is executed.' }),
+        $(if ([string]::IsNullOrWhiteSpace($FrontendImage)) { 'Company Ubuntu execution: read docs/delivery/P2-003-DELIVERY-TO-COMPANY.md, then run the deploy script.' } elseif ($ReleaseFamily -eq 'FE-005') { 'Company Ubuntu execution: read docs/development/FE-007-*.md first, then the FE-005/FE-005A/FE-006 supporting runbooks, and run the deploy script.' } else { 'Company Ubuntu execution: read docs/delivery/FE-004-DELIVERY-TO-COMPANY.md, then run the deploy script.' }),
+        $(if ($ReleaseFamily -eq 'FE-005') { 'Company FE-005 sync/name-search, FE-005A Lease-B diagnostics, FE-006 browser UX and FE-007 cookie-rotation/disconnect evidence are PENDING until the corresponding company runbooks are executed.' } elseif ([string]::IsNullOrWhiteSpace($FrontendImage)) { 'Company browser/Guacamole evidence is PENDING until P2-003E is executed.' } else { 'Company browser/Guacamole evidence is PENDING until the current frontend company runbook is executed.' }),
         'Do not add real credentials, hospital data, IPs, tokens, certificates or runtime logs to this package.'
     ) -join [Environment]::NewLine
     [IO.File]::WriteAllText((Join-Path $stageRoot 'P2-003-DELIVERY-README.md'), $readme, $utf8NoBom)

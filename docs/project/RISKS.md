@@ -114,3 +114,12 @@ r1 已证明八镜像离线部署、同源 Nginx 和正式 Vue 到 RDP 的核心
 取得现场证据；但 rollback/redeploy 明确未执行，不能关闭 R-051。新增 R-052 跟踪 UTC 时间序列化
 和浏览器本地时区显示偏差，新增 R-053 防止将核心链路 PASS 误写为完整阶段 PASS。FE-004A/r2
 公司补验完成前，FE-002、P2-004、FE-003、FE-004均保持 FOLLOW_UP/PENDING 边界。
+
+## 2026-08-12：FE-007 断开与旧 Cookie 风险
+
+R-068 保持 `OPEN / COMPANY_PENDING`：FE-005 现场确认同浏览器旧 revoked HttpOnly ticket
+可能使 Lease-B extension event 返回 409，且旧前端“断开连接”按钮实际走释放流程。FE-007
+已在个人电脑增加服务端 `/disconnect`、同源 `/` 与 `/guacamole` Cookie 轮换、DISCONNECTED
+新 launch/redeem、IN_USE 释放保护、失败恢复和交互防重；本机自动化通过，但 Docker/JAR/
+Compose/真实浏览器的 tunnel close、disconnect witness、旧 cookie 复现和公司页面矩阵仍待补验。
+不得使用 document.cookie、无痕窗口或放宽 409 规避该风险。

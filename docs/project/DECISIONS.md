@@ -72,6 +72,7 @@
 | D-063 | ACCEPTED（范围冻结；本机实现/公司待复验） | FE-005移除区域依赖并改为医院名称搜索 | V1 不再同步、解析、请求元数据、写入或展示区域；`hospitals.region` 仅保留历史兼容列，更新不覆盖，新记录为空；旧配置中的`region`键兼容忽略。API和前端只按医院名称包含搜索，唯一标识仅作只读消歧，同名医院全部展示。r4因新源码变化作废，完成本机门禁和台账冻结后只生成唯一r5；详见ADR-0051。 |
 | D-064 | ACCEPTED（本机实现；公司待复验） | FE-005A 先诊断再改变会话行为 | Gateway extension event 对外继续保持固定409和既有 fail-closed 合同；只新增白名单诊断 reason 与不可逆 tunnel hash 前缀，按 Lease-B 时间窗口关联证据后才决定下一行为修复。缺少 disconnect witness 不得提前释放租约；详见 FE-005A 任务书。 |
 | D-065 | ACCEPTED（本机实现；公司待复验） | FE-006 统一前端异步交互与工作空间申请状态 | 申请分为 acquire/connect/opened/failed 状态，连接失败不得重复申请租约；成功 handoff 后父页面卸载弹窗；目录/审计 URL 状态、局部刷新、防重复、键盘/焦点和脱敏反馈统一实现。真实浏览器 E2E 与公司页面矩阵必须在受控浏览器补验，不能以 jsdom 结果替代。 |
+| D-066 | ACCEPTED（本机实现；公司待验证） | FE-007 采用服务端 Cookie 轮换和独立用户断开语义 | 同源服务端在 redeem/handoff/reconnect 时同时清理 `/` 与 `/guacamole` 的旧 HttpOnly ticket/session 路径并签发 fresh cookie；前端不得接触 `document.cookie`。用户断开只撤销当前 tunnel、保留租约并等待 disconnect witness 进入 `DISCONNECTED`；普通释放、管理员 force-release 和 409 fail-closed 合同不改变。详见 ADR-0052、FE-007 公司 AI 交付说明。 |
 
 ## 待决策事项
 
