@@ -21,6 +21,40 @@ from app.core.config import Settings
 logger = logging.getLogger(__name__)
 
 
+def _optional_text(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text or None
+
+
+def _field_type(value: Any) -> int | str | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    return _optional_text(value)
+
+
+def _option_labels(property_value: dict[str, Any] | None) -> dict[str, str]:
+    if not isinstance(property_value, dict):
+        return {}
+    options = property_value.get("options", [])
+    if not isinstance(options, list):
+        raise FeishuBaseProviderError("invalid_provider_field_options")
+    labels: dict[str, str] = {}
+    for option in options:
+        if not isinstance(option, dict):
+            raise FeishuBaseProviderError("invalid_provider_field_option")
+        option_id = option.get("id")
+        option_name = option.get("name", option.get("text"))
+        if isinstance(option_id, str) and option_id and isinstance(option_name, str):
+            label = option_name.strip()
+            if label:
+                labels[option_id] = label
+    return labels
+
+
 class FeishuBaseProviderError(Exception):
     """Safe provider error; it never contains a token or raw source payload."""
 
@@ -42,12 +76,54 @@ class FeishuBaseRecordPage:
     has_more: bool = False
 
 
+@dataclass(frozen=True)
+class FeishuBaseFieldMetadata:
+    """Safe metadata for one Base field.
+
+    ``type``/``ui_type`` describe the field contract returned by Feishu.  The
+    option map is populated only from explicit metadata options; a lookup
+    field has no options of its own and must not be treated as a single-select
+    field merely because a record value contains an opaque identifier.
+    """
+
+    field_name: str
+    field_type: int | str | None
+    ui_type: str | None
+    option_labels: dict[str, str]
+
+    @property
+    def is_lookup(self) -> bool:
+        return (
+            self.field_type == 19
+            or (
+                isinstance(self.field_type, str)
+                and self.field_type.strip().lower() in {"lookup", "查找引用"}
+            )
+            or (self.ui_type or "").strip().lower() == "lookup"
+        )
+
+    @property
+    def is_option(self) -> bool:
+        return (
+            self.field_type in (3, 4)
+            or (
+                isinstance(self.field_type, str)
+                and self.field_type.strip().lower()
+                in {"singleselect", "multiselect", "单选", "多选"}
+            )
+            or (self.ui_type or "").strip().lower() in {"singleselect", "multiselect"}
+        )
+
+
 class FeishuBaseProvider(Protocol):
     def list_records(self, page_token: str | None = None) -> FeishuBaseRecordPage:
         """Read one page from the configured Base table."""
 
     def list_field_options(self, field_name: str) -> dict[str, str]:
         """Return user-facing labels for an option field, keyed by option ID."""
+
+    def list_field_metadata(self, field_name: str) -> FeishuBaseFieldMetadata | None:
+        """Return field type and option metadata without exposing raw values."""
 
 
 class HttpFeishuBaseProvider:
@@ -68,6 +144,7 @@ class HttpFeishuBaseProvider:
         self._tenant_access_token: str | None = None
         self._tenant_access_token_expires_at = 0.0
         self._field_option_cache: dict[str, dict[str, str]] = {}
+        self._field_metadata_cache: dict[str, FeishuBaseFieldMetadata | None] = {}
 
     def list_records(self, page_token: str | None = None) -> FeishuBaseRecordPage:
         app_token = self._settings.feishu_base_app_token
@@ -123,14 +200,31 @@ class HttpFeishuBaseProvider:
         cached = self._field_option_cache.get(field_name)
         if cached is not None:
             return dict(cached)
+        metadata = self.list_field_metadata(field_name)
+        labels = metadata.option_labels if metadata is not None else {}
+        self._field_option_cache[field_name] = dict(labels)
+        return dict(labels)
+
+    def list_field_metadata(self, field_name: str) -> FeishuBaseFieldMetadata | None:
+        """Read field type and option labels from the Base field metadata API.
+
+        Lookup/reference fields have ``type=19`` and normally ``property``
+        null.  They inherit the source field's value shape at record time, but
+        they do not own a local ``options`` collection.  We therefore retain
+        their type and expose an empty option map unless the API explicitly
+        returns options.  This prevents an opaque lookup value from being
+        mistaken for a display label.
+        """
+
+        if field_name in self._field_metadata_cache:
+            return self._field_metadata_cache[field_name]
         app_token = self._settings.feishu_base_app_token
         table_id = self._settings.feishu_base_table_id
         app_id = self._settings.feishu_app_id
         app_secret = self._settings.feishu_app_secret
         if not app_token or not table_id or not app_id or not app_secret:
             raise FeishuBaseProviderError("provider_not_configured")
-
-        labels: dict[str, str] = {}
+        found: FeishuBaseFieldMetadata | None = None
         page_token: str | None = None
         while True:
             query: dict[str, str | int] = {"page_size": self._settings.feishu_sync_page_size}
@@ -156,20 +250,14 @@ class HttpFeishuBaseProvider:
                 if source_name != field_name:
                     continue
                 property_value = raw_field.get("property")
-                if not isinstance(property_value, dict):
-                    continue
-                options = property_value.get("options", [])
-                if not isinstance(options, list):
-                    raise FeishuBaseProviderError("invalid_provider_field_options")
-                for option in options:
-                    if not isinstance(option, dict):
-                        raise FeishuBaseProviderError("invalid_provider_field_option")
-                    option_id = option.get("id")
-                    option_name = option.get("name", option.get("text"))
-                    if isinstance(option_id, str) and option_id and isinstance(option_name, str):
-                        label = option_name.strip()
-                        if label:
-                            labels[option_id] = label
+                if property_value is not None and not isinstance(property_value, dict):
+                    raise FeishuBaseProviderError("invalid_provider_field_property")
+                found = FeishuBaseFieldMetadata(
+                    field_name=field_name,
+                    field_type=_field_type(raw_field.get("type")),
+                    ui_type=_optional_text(raw_field.get("ui_type")),
+                    option_labels=_option_labels(property_value),
+                )
             next_page_token = data.get("page_token")
             has_more = data.get("has_more", False)
             if next_page_token is not None and not isinstance(next_page_token, str):
@@ -181,8 +269,10 @@ class HttpFeishuBaseProvider:
             if not next_page_token or next_page_token == page_token:
                 raise FeishuBaseProviderError("invalid_provider_page_token")
             page_token = next_page_token
-        self._field_option_cache[field_name] = labels
-        return dict(labels)
+        self._field_metadata_cache[field_name] = found
+        if found is not None:
+            self._field_option_cache[field_name] = dict(found.option_labels)
+        return found
 
     def _get_tenant_access_token(self, app_id: str, app_secret: Any) -> str:
         if self._tenant_access_token and time.monotonic() < self._tenant_access_token_expires_at:
@@ -251,12 +341,14 @@ class FakeFeishuBaseProvider:
         error: FeishuBaseProviderError | None = None,
         error_page: int | None = None,
         field_options: dict[str, dict[str, str]] | None = None,
+        field_metadata: dict[str, FeishuBaseFieldMetadata] | None = None,
     ) -> None:
         self.pages = pages
         self.error = error
         self.error_page = error_page
         self.calls: list[str | None] = []
         self.field_options = field_options or {}
+        self.field_metadata = field_metadata or {}
 
     def list_records(self, page_token: str | None = None) -> FeishuBaseRecordPage:
         self.calls.append(page_token)
@@ -269,3 +361,17 @@ class FakeFeishuBaseProvider:
 
     def list_field_options(self, field_name: str) -> dict[str, str]:
         return dict(self.field_options.get(field_name, {}))
+
+    def list_field_metadata(self, field_name: str) -> FeishuBaseFieldMetadata | None:
+        metadata = self.field_metadata.get(field_name)
+        if metadata is not None:
+            return metadata
+        labels = self.field_options.get(field_name)
+        if labels is None:
+            return None
+        return FeishuBaseFieldMetadata(
+            field_name=field_name,
+            field_type=3,
+            ui_type="SingleSelect",
+            option_labels=dict(labels),
+        )

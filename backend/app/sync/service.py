@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings, get_settings
 from app.db.models import AuditLog, Hospital, SyncError, SyncRun, SyncRunStatus, utcnow
 from app.sync.provider import (
+    FeishuBaseFieldMetadata,
     FeishuBaseProvider,
     FeishuBaseProviderError,
     FeishuBaseRecord,
@@ -127,6 +128,8 @@ class FeishuHospitalSyncService:
         self.settings = settings or get_settings()
         self.mapping = FeishuHospitalFieldMapping.from_settings(self.settings)
         self._region_option_labels: dict[str, str] | None = None
+        self._region_field_metadata: FeishuBaseFieldMetadata | None = None
+        self._region_field_metadata_loaded = False
 
     def sync(self, *, trigger: str = "manual", actor_user_id: Any = None) -> SyncResult:
         lock = _SyncExecutionLock(self.session)
@@ -210,9 +213,11 @@ class FeishuHospitalSyncService:
         external_id = _text(record.fields.get(self.mapping.external_hospital_id))
         name = _text(record.fields.get(self.mapping.name))
         raw_region = record.fields.get(self.mapping.region)
+        region_metadata = self._region_metadata_for(raw_region)
         region = _region_display_text(
             raw_region,
-            option_labels=self._region_labels_for(raw_region),
+            option_labels=self._region_labels_for(raw_region, metadata=region_metadata),
+            field_metadata=region_metadata,
         )
         source_status = (_text(record.fields.get(self.mapping.source_status)) or "ACTIVE").upper()
         raw_updated_at = record.fields.get(self.mapping.source_updated_at)
@@ -241,10 +246,42 @@ class FeishuHospitalSyncService:
             "source_updated_at": source_updated_at,
         }
 
-    def _region_labels_for(self, value: Any) -> dict[str, str]:
+    def _region_metadata_for(self, value: Any) -> FeishuBaseFieldMetadata | None:
+        """Load metadata only when the record needs an opaque-value decision."""
+
+        if not _region_value_needs_metadata(value):
+            return None
+        if self._region_field_metadata_loaded:
+            return self._region_field_metadata
+        loader = getattr(self.provider, "list_field_metadata", None)
+        if not callable(loader):
+            self._region_field_metadata_loaded = True
+            return None
+        try:
+            metadata = loader(self.mapping.region)
+        except FeishuBaseProviderError as exc:
+            raise _RecordError("REGION_OPTION_LABEL_UNAVAILABLE", "region") from exc
+        if metadata is not None and not isinstance(metadata, FeishuBaseFieldMetadata):
+            raise _RecordError("REGION_OPTION_LABEL_UNAVAILABLE", "region")
+        self._region_field_metadata = metadata
+        self._region_field_metadata_loaded = True
+        return metadata
+
+    def _region_labels_for(
+        self,
+        value: Any,
+        *,
+        metadata: FeishuBaseFieldMetadata | None = None,
+    ) -> dict[str, str]:
         if not _contains_region_option_id(value):
             return {}
         if self._region_option_labels is not None:
+            return self._region_option_labels
+        if metadata is not None:
+            if metadata.is_option or metadata.is_lookup:
+                self._region_option_labels = dict(metadata.option_labels)
+            else:
+                self._region_option_labels = {}
             return self._region_option_labels
         loader = getattr(self.provider, "list_field_options", None)
         if not callable(loader):
@@ -463,6 +500,7 @@ def _text(value: Any) -> str | None:
 # historical human-facing ``option-*`` shape out of this detector so ordinary
 # text is not sent through the metadata lookup path.
 _REGION_OPTION_ID = re.compile(r"^opt(?!ion)[A-Za-z0-9_-]+$")
+_REGION_RECORD_ID = re.compile(r"^rec[A-Za-z0-9_-]+$")
 
 
 def _contains_region_option_id(value: Any) -> bool:
@@ -472,8 +510,44 @@ def _contains_region_option_id(value: Any) -> bool:
         return any(_contains_region_option_id(item) for item in value)
     if isinstance(value, dict):
         return any(
-            _contains_region_option_id(value.get(key)) for key in ("id", "value") if key in value
+            _contains_region_option_id(value.get(key))
+            for key in ("id", "value", "text", "name")
+            if key in value
         )
+    return False
+
+
+def _region_value_needs_metadata(value: Any) -> bool:
+    """Identify lookup/opaque values without inspecting or logging their contents."""
+
+    if isinstance(value, str):
+        text = value.strip()
+        return bool(_REGION_OPTION_ID.fullmatch(text) or _REGION_RECORD_ID.fullmatch(text))
+    if isinstance(value, list):
+        return any(_region_value_needs_metadata(item) for item in value)
+    if isinstance(value, dict):
+        field_type = value.get("type")
+        ui_type = value.get("ui_type")
+        if (
+            field_type == 19
+            or (
+                isinstance(field_type, str) and field_type.strip().lower() in {"lookup", "查找引用"}
+            )
+            or (isinstance(ui_type, str) and ui_type.strip().lower() == "lookup")
+        ):
+            if "value" in value:
+                return _region_value_needs_metadata(value.get("value"))
+            return any(
+                _region_value_needs_metadata(value.get(key))
+                for key in ("id", "text", "name")
+                if key in value
+            )
+        if any(key in value for key in ("id", "value", "text", "name")):
+            return any(
+                _region_value_needs_metadata(value.get(key))
+                for key in ("id", "value", "text", "name")
+                if key in value
+            )
     return False
 
 
@@ -481,6 +555,7 @@ def _region_display_text(
     value: Any,
     *,
     option_labels: dict[str, str] | None = None,
+    field_metadata: FeishuBaseFieldMetadata | None = None,
 ) -> str | None:
     """Return only Feishu's user-facing region label, never an option identifier."""
 
@@ -495,11 +570,20 @@ def _region_display_text(
             if not label:
                 raise _RecordError("REGION_OPTION_LABEL_UNAVAILABLE", "region")
             return label
+        if (
+            field_metadata is not None
+            and field_metadata.is_lookup
+            and _REGION_RECORD_ID.fullmatch(text)
+        ):
+            raise _RecordError("REGION_OPTION_LABEL_UNAVAILABLE", "region")
         return text
     if isinstance(value, list):
         if not value:
             return None
-        labels = [_region_display_text(item, option_labels=option_labels) for item in value]
+        labels = [
+            _region_display_text(item, option_labels=option_labels, field_metadata=field_metadata)
+            for item in value
+        ]
         joined = ", ".join(label for label in labels if label)
         return joined or None
     if isinstance(value, dict):
@@ -507,18 +591,36 @@ def _region_display_text(
             return None
         for key in ("text", "name"):
             if key in value:
-                return _region_display_text(value[key], option_labels=option_labels)
+                return _region_display_text(
+                    value[key], option_labels=option_labels, field_metadata=field_metadata
+                )
         nested = value.get("value")
         if isinstance(nested, (dict, list)):
-            return _region_display_text(nested, option_labels=option_labels)
-        if isinstance(nested, str) and _REGION_OPTION_ID.fullmatch(nested.strip()):
-            return _region_display_text(nested, option_labels=option_labels)
+            return _region_display_text(
+                nested, option_labels=option_labels, field_metadata=field_metadata
+            )
+        if isinstance(nested, str):
+            if nested.strip().lower().startswith("option-"):
+                raise _RecordError("REGION_VALUE_UNSUPPORTED", "region")
+            return _region_display_text(
+                nested, option_labels=option_labels, field_metadata=field_metadata
+            )
         option_id = value.get("id")
-        if isinstance(option_id, str) and _REGION_OPTION_ID.fullmatch(option_id.strip()):
-            label = (option_labels or {}).get(option_id.strip())
-            if not label:
+        if isinstance(option_id, str):
+            option_id = option_id.strip()
+            if _REGION_OPTION_ID.fullmatch(option_id):
+                label = (option_labels or {}).get(option_id)
+                if not label:
+                    raise _RecordError("REGION_OPTION_LABEL_UNAVAILABLE", "region")
+                return label
+            if field_metadata is not None and field_metadata.is_lookup:
                 raise _RecordError("REGION_OPTION_LABEL_UNAVAILABLE", "region")
-            return label
+        if (
+            field_metadata is not None
+            and field_metadata.is_lookup
+            and value.get("type") in (1, 3, 4, 19, 20)
+        ):
+            raise _RecordError("REGION_OPTION_LABEL_UNAVAILABLE", "region")
     raise _RecordError("REGION_VALUE_UNSUPPORTED", "region")
 
 

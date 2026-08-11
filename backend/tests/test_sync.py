@@ -31,6 +31,7 @@ from app.db.models import (
 from app.main import create_app
 from app.sync.provider import (
     FakeFeishuBaseProvider,
+    FeishuBaseFieldMetadata,
     FeishuBaseProviderError,
     FeishuBaseRecord,
     FeishuBaseRecordPage,
@@ -328,6 +329,173 @@ def test_region_sync_resolves_option_id_inside_lookup_value(sync_context) -> Non
         assert hospital.region == "测试区域"
 
 
+def test_lookup_field_formula_text_is_accepted_without_persisting_raw_value(sync_context) -> None:
+    session_factory, settings = sync_context
+    record = _record(1)
+    record.fields["region"] = {
+        "type": 19,
+        "value": [{"text": "测试省", "type": "text"}],
+    }
+    provider = _provider([record])
+    provider.field_metadata = {
+        "region": FeishuBaseFieldMetadata(
+            field_name="region", field_type=19, ui_type="Lookup", option_labels={}
+        )
+    }
+
+    with session_factory() as session:
+        result = FeishuHospitalSyncService(session, provider, settings=settings).sync()
+        hospital = session.scalar(select(Hospital))
+
+        assert result.status == SyncRunStatus.SUCCEEDED
+        assert hospital is not None
+        assert hospital.region == "测试省"
+
+
+def test_lookup_field_option_id_uses_metadata_mapping(sync_context) -> None:
+    session_factory, settings = sync_context
+    record = _record(1)
+    record.fields["region"] = {
+        "type": 19,
+        "value": [{"type": 3, "value": ["opt-region-redacted"]}],
+    }
+    provider = _provider([record])
+    provider.field_metadata = {
+        "region": FeishuBaseFieldMetadata(
+            field_name="region",
+            field_type=19,
+            ui_type="Lookup",
+            option_labels={"opt-region-redacted": "测试省"},
+        )
+    }
+
+    with session_factory() as session:
+        result = FeishuHospitalSyncService(session, provider, settings=settings).sync()
+        hospital = session.scalar(select(Hospital))
+
+        assert result.status == SyncRunStatus.SUCCEEDED
+        assert hospital is not None
+        assert hospital.region == "测试省"
+
+
+def test_text_field_does_not_use_option_map_for_opaque_id(sync_context) -> None:
+    session_factory, settings = sync_context
+    record = _record(1)
+    record.fields["region"] = "opt-region-redacted"
+    provider = _provider([record])
+    provider.field_metadata = {
+        "region": FeishuBaseFieldMetadata(
+            field_name="region",
+            field_type=1,
+            ui_type="Text",
+            option_labels={"opt-region-redacted": "不应映射"},
+        )
+    }
+
+    with session_factory() as session:
+        result = FeishuHospitalSyncService(session, provider, settings=settings).sync()
+        hospital = session.scalar(select(Hospital))
+        error = session.scalar(select(SyncError))
+
+        assert result.status == SyncRunStatus.PARTIAL
+        assert hospital is None
+        assert error is not None
+        assert error.error_code == "REGION_OPTION_LABEL_UNAVAILABLE"
+
+
+def test_lookup_field_without_mapping_rejects_linked_id_without_persisting_it(sync_context) -> None:
+    session_factory, settings = sync_context
+    record = _record(1)
+    record.fields["region"] = {
+        "type": 19,
+        "value": [{"type": 1, "value": [{"id": "rec-redacted-linked"}]}],
+    }
+    provider = _provider([record])
+    provider.field_metadata = {
+        "region": FeishuBaseFieldMetadata(
+            field_name="region", field_type=19, ui_type="Lookup", option_labels={}
+        )
+    }
+
+    with session_factory() as session:
+        result = FeishuHospitalSyncService(session, provider, settings=settings).sync()
+        hospital = session.scalar(select(Hospital))
+        error = session.scalar(select(SyncError))
+
+        assert result.status == SyncRunStatus.PARTIAL
+        assert hospital is None
+        assert error is not None
+        assert error.error_code == "REGION_OPTION_LABEL_UNAVAILABLE"
+        assert "rec-redacted-linked" not in error.message
+
+
+def test_lookup_formula_linked_id_without_mapping_is_fixed_error(sync_context) -> None:
+    session_factory, settings = sync_context
+    record = _record(1)
+    # Feishu formula/lookup responses use the referenced value type in the
+    # envelope; the outer type is not necessarily 19.
+    record.fields["region"] = {
+        "type": 1,
+        "value": [{"id": "rec-redacted-linked"}],
+    }
+    provider = _provider([record])
+    provider.field_metadata = {
+        "region": FeishuBaseFieldMetadata(
+            field_name="region", field_type=19, ui_type="Lookup", option_labels={}
+        )
+    }
+
+    with session_factory() as session:
+        result = FeishuHospitalSyncService(session, provider, settings=settings).sync()
+        error = session.scalar(select(SyncError))
+
+        assert result.status == SyncRunStatus.PARTIAL
+        assert error is not None
+        assert error.error_code == "REGION_OPTION_LABEL_UNAVAILABLE"
+
+
+def test_lookup_metadata_does_not_treat_empty_lookup_property_as_options(
+    monkeypatch,
+) -> None:
+    settings = Settings(
+        database_url="sqlite://",
+        feishu_app_id="app-redacted",
+        feishu_app_secret="secret-redacted",
+        feishu_base_app_token="base-redacted",
+        feishu_base_table_id="table-redacted",
+    )
+    provider = HttpFeishuBaseProvider(settings)
+
+    def fake_request(method: str, path: str, payload=None, *, authorization=None):
+        del payload, authorization
+        if method == "POST":
+            return {"code": 0, "tenant_access_token": "token-redacted", "expire": 3600}
+        assert method == "GET"
+        assert "/fields?" in path
+        return {
+            "code": 0,
+            "data": {
+                "items": [
+                    {
+                        "field_name": "region",
+                        "type": 19,
+                        "ui_type": "Lookup",
+                        "property": None,
+                    }
+                ],
+                "has_more": False,
+            },
+        }
+
+    monkeypatch.setattr(provider, "_request_json", fake_request)
+    metadata = provider.list_field_metadata("region")
+    assert metadata is not None
+    assert metadata.field_type == 19
+    assert metadata.ui_type == "Lookup"
+    assert metadata.option_labels == {}
+    assert provider.list_field_options("region") == {}
+
+
 def test_region_sync_resolves_opaque_option_id_without_separator(sync_context) -> None:
     session_factory, settings = sync_context
     record = _record(1)
@@ -383,6 +551,8 @@ def test_http_provider_reads_region_option_labels_from_field_metadata(monkeypatc
                 "items": [
                     {
                         "field_name": "region",
+                        "type": 3,
+                        "ui_type": "SingleSelect",
                         "property": {
                             "options": [{"id": "opt-region-redacted", "name": "测试区域"}]
                         },
@@ -393,6 +563,10 @@ def test_http_provider_reads_region_option_labels_from_field_metadata(monkeypatc
         }
 
     monkeypatch.setattr(provider, "_request_json", fake_request)
+    metadata = provider.list_field_metadata("region")
+    assert metadata is not None
+    assert metadata.is_option is True
+    assert metadata.is_lookup is False
     assert provider.list_field_options("region") == {"opt-region-redacted": "测试区域"}
     assert any(method == "GET" and "/fields?" in path for method, path in calls)
 
