@@ -28,6 +28,8 @@ const errorMessage = ref('')
 const actionError = ref('')
 const working = ref(new Set<string>())
 const rememberedLeaseId = ref<string | null>(getRememberedLeaseId())
+const handoffWindows = new Map<string, Window>()
+const handoffLeaseIds = ref(new Set<string>())
 
 const hasActiveLeases = computed(() =>
   leases.value.some((lease) =>
@@ -110,16 +112,31 @@ function setWorking(leaseId: string, value: boolean) {
   working.value = next
 }
 
+function rememberHandoff(leaseId: string, handoff: Window | null | undefined) {
+  if (!handoff) return
+  handoffWindows.set(leaseId, handoff)
+  handoffLeaseIds.value = new Set(handoffWindows.keys())
+}
+
+function returnToWorkspace(leaseId: string) {
+  const handoff = handoffWindows.get(leaseId)
+  if (handoff && !handoff.closed) handoff.close()
+  handoffWindows.delete(leaseId)
+  handoffLeaseIds.value = new Set(handoffWindows.keys())
+  window.focus()
+}
+
 async function enter(lease: WorkspaceLease) {
   if (!canEnter(lease) || working.value.has(lease.id)) return
   setWorking(lease.id, true)
   actionError.value = ''
   try {
-    await enterWorkspace(
+    const handoff = await enterWorkspace(
       props.api,
       lease,
       getOrCreateEnterOperationKey(lease.id),
     )
+    rememberHandoff(lease.id, handoff)
   } catch (error) {
     actionError.value = workspaceErrorMessage(error)
   } finally {
@@ -159,6 +176,7 @@ async function release(lease: WorkspaceLease) {
     )
     clearRememberedLease(lease.id)
     clearEnterOperationKey(lease.id)
+    returnToWorkspace(lease.id)
     rememberedLeaseId.value = getRememberedLeaseId()
   } catch (error) {
     actionError.value = workspaceErrorMessage(error)
@@ -277,6 +295,27 @@ onMounted(load)
             @click="release(lease)"
           >
             释放
+          </button>
+        </div>
+        <div v-if="handoffLeaseIds.has(lease.id)" class="handoff-actions">
+          <p class="muted" role="status">
+            远程桌面已在新标签页打开；控制按钮保留在当前工作空间页面。
+          </p>
+          <button
+            class="secondary-button"
+            type="button"
+            @click="returnToWorkspace(lease.id)"
+          >
+            返回工作空间
+          </button>
+          <button
+            v-if="['LEASED', 'IN_USE', 'DISCONNECTED'].includes(lease.status)"
+            class="secondary-button danger-button"
+            type="button"
+            :disabled="working.has(lease.id)"
+            @click="release(lease)"
+          >
+            断开连接
           </button>
         </div>
       </article>

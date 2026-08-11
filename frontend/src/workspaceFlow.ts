@@ -63,7 +63,7 @@ export async function enterWorkspace(
   api: PlatformApi,
   lease: WorkspaceLease,
   operationKey: string,
-): Promise<void> {
+): Promise<Window | null> {
   rememberActiveLease(lease.id)
   if (lease.status === 'DISCONNECTED' || lease.status === 'IN_USE') {
     await api.reconnectBrowserSession(operationKey)
@@ -80,7 +80,7 @@ export async function enterWorkspace(
     await api.redeemBrowserLaunch(launch.launch_reference, operationKey)
     clearEnterOperationKey(lease.id)
   }
-  api.openBrowserHandoff()
+  return api.openBrowserHandoff()
 }
 
 export function workspaceErrorMessage(error: unknown): string {

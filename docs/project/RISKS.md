@@ -62,6 +62,10 @@
 | R-054 | force-release未完成外部会话断开，租约卡在RELEASING | 高 | 高 | r1预补测发现revoke-worker未推动租约终态，RDP连接仍可操作 | FE-004B已补齐普通/强制 revoke、Gateway session-status、Guacamole tunnel close、disconnect 双事实、worker 重试/重启和超时告警；公司r2现场证据前保持OPEN | OPEN |
 | R-055 | Feishu区域字段显示option ID而非显示文本 | 中 | 中 | 同步字段可能为单选/查找对象，当前文本化逻辑直接取出内部ID | FE-004B已增加文本/单选/查找/空值解析、未知结构脱敏回归和区域筛选；r2公司同步复验前保持OPEN | OPEN |
 | R-056 | UX建议在实现前被口头承诺但未形成验收合同 | 中 | 中 | 审计筛选、状态按钮、退出登录、区域筛选和分页体验未被原任务书逐项锁定 | D-059/FE-004B已将UX-1～UX-10逐项实现并加入测试/验收；r2公司浏览器复验前保持OPEN | OPEN |
+| R-057 | r2 revoke-worker 无可见消费证据导致 force-release/RDP 断开无法判定 | 高 | 高 | 公司 r2 报告显示 worker 运行但日志为空，3条 revoke outbox 未消费 | FE-004C 增加独立启动/claim/delivered/deferred 日志和事务快照门禁；r3公司现场复验前保持OPEN | OPEN |
+| R-058 | Feishu 区域 option ID 泄露到业务数据和界面 | 中 | 中 | r2 公司同步后区域仍为内部 `opt...` 值 | FE-004C 通过字段元数据映射显示文本，未知值拒绝持久化；r3公司同步复验前保持OPEN | OPEN |
+| R-059 | extension events 409 原因不明导致误改安全合同 | 高 | 高 | r2 仅报告“全部409”，未提供固定错误码、ticket顺序或新鲜事件证据 | FE-004C 记录路径与固定 code，不放宽预期冲突；补齐新鲜 connect/replay/disconnect 证据前保持OPEN | OPEN |
+| R-060 | RDP 新标签页缺少返回/断开控制造成操作不可恢复 | 中 | 中 | r2 新增 UX-11：handoff 后平台页没有返回工作空间或断开入口 | FE-004C 在原平台页提供内存 Window 控制和既有 release 状态机入口；r3公司浏览器复验前保持OPEN | OPEN |
 
 ## 风险评审规则
 

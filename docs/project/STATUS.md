@@ -2,8 +2,8 @@
 
 更新时间：2026-08-11
 总体状态：Phase 0 PASS WITH FOLLOW-UP（已退出）
-当前阶段：Phase 2 — 正式前端缺陷与体验闭环（FE-004A/B本机完成；按最终冻结提交生成唯一 r2、公司待验收）
-健康度：黄色（r1核心链路和预补测大部分通过，但发现force-release/RDP断开、Feishu区域显示和UTC时间问题；全部UX建议纳入FE-004B，r2及公司最终补验尚未完成）
+当前阶段：Phase 2 — 正式前端缺陷与体验闭环（FE-004C本机完成；r2公司补验失败，r3未生成）
+健康度：黄色（r2核心部署与体验大部分通过，但DEF-2/3/4/5未关闭；UX-11已纳入FE-004C）
 
 ## 已完成
 
@@ -61,10 +61,10 @@
 
 ## 下一步
 
-1. FE-004A/B：修复 DEF-1～DEF-4，落实 UX-1～UX-10，完成本机回归与双轴审查。
-2. 冻结修复范围后只生成唯一 `FE-004-remote-ops-v0.4.0-r2.zip`，不得复用 r1 冒充最终关闭版本。
-3. 公司按补验矩阵复核完整前端、权限/401/SPA、P2-004现场门禁和 rollback/redeploy。
-4. 全部补验 PASS 后关闭 FE-002、P2-004、FE-003、FE-004A、FE-004B、FE-004。
+1. FE-004C：关闭 DEF-2/DEF-3/DEF-4，补充 DEF-5 固定码诊断并落实 UX-11，完成本机回归与双轴审查。
+2. 冻结修复范围后只生成唯一 `FE-004-remote-ops-v0.4.0-r3.zip`，不得复用 r2 冒充最终关闭版本。
+3. 公司按 FE-004C 补验手册复核 worker/RDP 释放、区域显示、extension 事件、UX-11 和 rollback/redeploy。
+4. 全部补验 PASS 后关闭 FE-002、P2-004、FE-003、FE-004A、FE-004B、FE-004C、FE-004。
 5. 正式上架后执行换IP强制复验，并在医院联调前关闭D-024所列FOLLOW_UP门禁和R-045/R-048证书例外。
 
 本轮验证安排已固化到 `docs/development/P2-CONTROLLED-VALIDATION-PLAN.md`，执行顺序为：交付包/数据库 → Proxmox只读状态 → Guacamole会话闭环。当前默认 Guacamole provider 未接入受控 gateway 时必须保持 fail-closed，不能把无配置或 Fake 结果写成真实连接通过。
@@ -132,9 +132,16 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - 2026-08-10 r9 公司回传确认从API launch、Gateway redeem/handoff、Guacamole SSO、extension events到RDP连接、租约释放的核心链路已通过；但现场使用了包外allowlist/脚本挂载、手工镜像tag和`ignore-cert=true`，因此结论为`PASS WITH EXCEPTION`，不得写成洁净包验收完成。
 - 2026-08-10 接受D-054/ADR-0046：短期仅对公司内网指定脱敏Windows测试VM、TEST/DEDICATED环境和最小权限账号允许`ignore-cert=true`，必须保持`security=nla`；医院、预生产和生产仍禁止。该例外须由P2-003K正式固化并在r10洁净复验，不允许继续现场修改源码或挂载补丁。
 - 2026-08-11 公司回传 r10 脱敏报告及补验报告已审查：包 SHA/冻结提交匹配，preflight/load-images/deploy/status/validate、同步、PVE、readiness、API/Gateway/Guacamole/RDP、事件、release/force-release、错误请求拒绝、Gateway 超时/TLS/重启、rollback/redeploy 全部 PASS；无包外修改。P2-003E/P2-003K 验收完成。Windows 测试 VM 的 `ignore-cert=true` 仍按 D-054 保留为受控例外，R-045/R-048 不关闭。
+- 2026-08-11 FE-004 r2 公司补验结论为 `FAIL`：部署/源码绑定和核心链路通过，但 revoke-worker 无可见消费证据、RDP 主动断开未闭环、区域仍显示 option ID，extension events 被报告为全部409。已创建 FE-004C；本机修复和 UX-11 完成前不得生成或传输 r3。409 必须以固定错误码和新鲜 ticket 顺序诊断，不得放宽 fail-closed 校验。
 
 ## 本周建议结果
 
 - 完成 P2-001 本地实现、审查、自动化验证及公司 MySQL 8.4 现场门禁。
-- P2-003 已完成 r10 公司洁净验收，保持 r10 证据和运行目录可追溯；R-045/R-048 跟踪受信任证书部署后移除 `ignore-cert`。下一开发顺序为FE-002→P2-004/FE-003→FE-004。
+- P2-003 已完成 r10 公司洁净验收，保持 r10 证据和运行目录可追溯；R-045/R-048 跟踪受信任证书部署后移除 `ignore-cert`。FE-004C 先修复 r2 补验缺陷并加入 UX-11，随后才重新冻结并生成唯一 r3。
 - 持续维护 D-024 FOLLOW-UP、P2-002/P2-003 外部适配器门禁和正式上架网络复验清单。
+
+## FE-004C 当前状态
+
+- r2 公司补验结果为 `FAIL`，但 PACKAGE/SOURCE/PREFLIGHT/DEPLOY/VALIDATE 及核心部署链路均通过；失败集中在 DEF-2/3/4/5。
+- FE-004C 已在个人电脑完成 worker 可观测性与事务快照、Feishu option 显示文本映射、extension 409 固定码诊断和 UX-11 新标签页控制；后端 222 passed/11 skipped、Gateway 52 passed/1 skipped、前端 63 passed，当前 `LOCAL_DONE / COMPANY_PENDING`。
+- r2 因本次源码变化失效；在代码、测试、台账、知识库和公司补验手册冻结前，不生成 r3。

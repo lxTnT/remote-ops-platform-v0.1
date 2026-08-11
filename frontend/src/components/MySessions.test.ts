@@ -116,7 +116,10 @@ describe('MySessions', () => {
   })
 
   it('reconnects a disconnected lease through the fixed Gateway endpoint', async () => {
-    const api = apiWith()
+    const handoff = { closed: false, close: vi.fn() } as unknown as Window
+    const api = apiWith({
+      openBrowserHandoff: vi.fn().mockReturnValue(handoff),
+    })
     const wrapper = mount(MySessions, { props: { api, user: operator } })
     await flushPromises()
 
@@ -126,6 +129,33 @@ describe('MySessions', () => {
     expect(api.reconnectBrowserSession).toHaveBeenCalledOnce()
     expect(api.openBrowserHandoff).toHaveBeenCalledOnce()
     expect(api.launchLease).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('返回工作空间')
+    const back = wrapper
+      .findAll('button')
+      .find((button) => button.text() === '返回工作空间')
+    expect(back).toBeDefined()
+    await back!.trigger('click')
+    expect(handoff.close).toHaveBeenCalledOnce()
+  })
+
+  it('disconnects from the retained workspace page through the lease release flow', async () => {
+    const handoff = { closed: false } as unknown as Window
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const api = apiWith({
+      openBrowserHandoff: vi.fn().mockReturnValue(handoff),
+    })
+    const wrapper = mount(MySessions, { props: { api, user: operator } })
+    await flushPromises()
+    await wrapper.get('button.primary-button').trigger('click')
+    await flushPromises()
+
+    const disconnect = wrapper
+      .findAll('button')
+      .find((button) => button.text() === '断开连接')
+    expect(disconnect).toBeDefined()
+    await disconnect!.trigger('click')
+    expect(confirm).toHaveBeenCalledOnce()
+    expect(api.releaseLease).toHaveBeenCalledWith(activeLease.id)
   })
 
   it('reuses the reconnect attempt id when a failed connection is retried', async () => {

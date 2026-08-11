@@ -272,6 +272,7 @@ def test_configured_field_mapping_is_used(sync_context) -> None:
     ("source_region", "expected_region"),
     [
         ("测试区域", "测试区域"),
+        ("optional", "optional"),
         ({"text": "测试区域"}, "测试区域"),
         ({"value": [{"text": "测试区域"}]}, "测试区域"),
         ([{"text": "测试区域"}], "测试区域"),
@@ -293,6 +294,107 @@ def test_region_sync_uses_feishu_display_text(
         assert result.status == SyncRunStatus.SUCCEEDED
         assert hospital is not None
         assert hospital.region == expected_region
+
+
+def test_region_sync_resolves_option_id_from_feishu_field_metadata(sync_context) -> None:
+    session_factory, settings = sync_context
+    record = _record(1)
+    record.fields["region"] = "opt-region-redacted"
+    provider = _provider([record])
+    provider.field_options = {"region": {"opt-region-redacted": "测试区域"}}
+
+    with session_factory() as session:
+        result = FeishuHospitalSyncService(session, provider, settings=settings).sync()
+        hospital = session.scalar(select(Hospital))
+
+        assert result.status == SyncRunStatus.SUCCEEDED
+        assert hospital is not None
+        assert hospital.region == "测试区域"
+
+
+def test_region_sync_resolves_option_id_inside_lookup_value(sync_context) -> None:
+    session_factory, settings = sync_context
+    record = _record(1)
+    record.fields["region"] = {"value": "optBIgIvBA"}
+    provider = _provider([record])
+    provider.field_options = {"region": {"optBIgIvBA": "测试区域"}}
+
+    with session_factory() as session:
+        result = FeishuHospitalSyncService(session, provider, settings=settings).sync()
+        hospital = session.scalar(select(Hospital))
+
+        assert result.status == SyncRunStatus.SUCCEEDED
+        assert hospital is not None
+        assert hospital.region == "测试区域"
+
+
+def test_region_sync_resolves_opaque_option_id_without_separator(sync_context) -> None:
+    session_factory, settings = sync_context
+    record = _record(1)
+    record.fields["region"] = "optBIgIvBA"
+    provider = _provider([record])
+    provider.field_options = {"region": {"optBIgIvBA": "测试区域"}}
+
+    with session_factory() as session:
+        result = FeishuHospitalSyncService(session, provider, settings=settings).sync()
+        hospital = session.scalar(select(Hospital))
+
+        assert result.status == SyncRunStatus.SUCCEEDED
+        assert hospital is not None
+        assert hospital.region == "测试区域"
+
+
+def test_region_option_id_without_metadata_is_rejected_without_persisting_id(sync_context) -> None:
+    session_factory, settings = sync_context
+    record = _record(1)
+    record.fields["region"] = "opt-region-unknown"
+
+    with session_factory() as session:
+        result = FeishuHospitalSyncService(session, _provider([record]), settings=settings).sync()
+        hospital = session.scalar(select(Hospital))
+        error = session.scalar(select(SyncError))
+
+        assert result.status == SyncRunStatus.PARTIAL
+        assert hospital is None
+        assert error is not None
+        assert error.error_code == "REGION_OPTION_LABEL_UNAVAILABLE"
+        assert "opt-region-unknown" not in error.message
+
+
+def test_http_provider_reads_region_option_labels_from_field_metadata(monkeypatch) -> None:
+    settings = Settings(
+        database_url="sqlite://",
+        feishu_app_id="app-redacted",
+        feishu_app_secret="secret-redacted",
+        feishu_base_app_token="base-redacted",
+        feishu_base_table_id="table-redacted",
+    )
+    provider = HttpFeishuBaseProvider(settings)
+    calls: list[tuple[str, str]] = []
+
+    def fake_request(method: str, path: str, payload=None, *, authorization=None):
+        del payload, authorization
+        calls.append((method, path))
+        if method == "POST":
+            return {"tenant_access_token": "token-redacted", "expire": 3600}
+        return {
+            "code": 0,
+            "data": {
+                "items": [
+                    {
+                        "field_name": "region",
+                        "property": {
+                            "options": [{"id": "opt-region-redacted", "name": "测试区域"}]
+                        },
+                    }
+                ],
+                "has_more": False,
+            },
+        }
+
+    monkeypatch.setattr(provider, "_request_json", fake_request)
+    assert provider.list_field_options("region") == {"opt-region-redacted": "测试区域"}
+    assert any(method == "GET" and "/fields?" in path for method, path in calls)
 
 
 @pytest.mark.parametrize(

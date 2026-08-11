@@ -16,6 +16,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
+from app.core.logging import configure_logging
 from app.db.models import GuacamoleRevokeOutbox, utcnow
 from app.db.session import SessionLocal
 from app.guacamole.provider import (
@@ -76,12 +77,26 @@ def run_revoke_once(
         row.lease_expires_at = current + timedelta(seconds=settings.guacamole_revoke_lease_seconds)
         row.attempts += 1
         command_id = row.id
+        # Copy the wire values before the claim transaction commits.  This is
+        # deliberately independent of SQLAlchemy's expire-on-commit setting:
+        # a future session factory change must not trigger an implicit read
+        # transaction between claim and delivery.
+        lease_id = row.lease_id
+        launch_reference = row.launch_reference
+        reason = row.reason
+        attempt_number = row.attempts
+
+    logger.info(
+        "GUACAMOLE_REVOKE_CLAIMED attempt=%s reason=%s",
+        attempt_number,
+        reason,
+    )
 
     try:
         provider.revoke(
-            lease_id=row.lease_id,
-            launch_reference=row.launch_reference,
-            reason=row.reason,
+            lease_id=lease_id,
+            launch_reference=launch_reference,
+            reason=reason,
         )
     except GuacamoleProviderError as exc:
         with session.begin():
@@ -122,8 +137,13 @@ def run_revoke_once(
                     persisted.next_attempt_at = current + timedelta(
                         seconds=settings.guacamole_revoke_retry_seconds
                     )
+        logger.warning(
+            "GUACAMOLE_REVOKE_DEFERRED reason=%s provider_reason=%s",
+            reason,
+            exc.reason.value,
+        )
         return row
-    except Exception:
+    except Exception as exc:
         with session.begin():
             persisted = session.scalar(
                 select(GuacamoleRevokeOutbox).where(
@@ -145,6 +165,11 @@ def run_revoke_once(
                     persisted.next_attempt_at = current + timedelta(
                         seconds=settings.guacamole_revoke_retry_seconds
                     )
+        logger.error(
+            "GUACAMOLE_REVOKE_DEFERRED reason=%s exception_type=%s",
+            reason,
+            type(exc).__name__,
+        )
         return row
     else:
         completed_lease_id = None
@@ -183,12 +208,28 @@ def run_revoke_once(
                 and force_release_revoke_delivered(session, completed_lease_id)
             ):
                 complete_release(session, completed_lease_id)
+        logger.info(
+            "GUACAMOLE_REVOKE_DELIVERED attempt=%s reason=%s",
+            attempt_number,
+            reason,
+        )
         return row
 
 
 def run_scheduled_revoke_worker() -> None:
     """Run the production worker until terminated by the process supervisor."""
 
+    # Unlike the ASGI process, this console entrypoint does not pass through
+    # Uvicorn's logging setup.  Configure a JSON stdout handler explicitly so
+    # a healthy worker is observable in the company Compose logs.
+    try:
+        bootstrap_settings = get_settings()
+        configure_logging(bootstrap_settings.log_level)
+    except Exception:
+        # Keep the supervisor alive long enough to report a stable failure
+        # category even when settings are incomplete.
+        logging.basicConfig(level=logging.INFO)
+    logger.info("GUACAMOLE_REVOKE_WORKER_STARTED")
     while True:
         try:
             settings = get_settings()

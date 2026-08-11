@@ -381,7 +381,7 @@ export interface PlatformApi {
     redeemAttemptId?: string,
   ): Promise<void>
   reconnectBrowserSession(attemptId?: string): Promise<void>
-  openBrowserHandoff(): void
+  openBrowserHandoff(): Window | null
 }
 
 export const platformApi: PlatformApi & AdminPlatformApi = {
@@ -591,8 +591,22 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
     ),
 
   openBrowserHandoff: () => {
-    if (typeof window !== 'undefined')
-      window.location.assign('/v1/browser/handoff')
+    if (typeof window === 'undefined') return null
+    // Keep the WindowProxy so the workspace can offer a deterministic
+    // "return" action. Detach the opener immediately after opening so the
+    // handoff page cannot retain a reverse-tabnabbing reference.
+    const handoff = window.open('/v1/browser/handoff', 'remote-ops-guacamole')
+    if (handoff) {
+      try {
+        handoff.opener = null
+      } catch {
+        return handoff
+      }
+      return handoff
+    }
+    // Popup blockers must not leave the user without a usable connection.
+    window.location.assign('/v1/browser/handoff')
+    return null
   },
 }
 

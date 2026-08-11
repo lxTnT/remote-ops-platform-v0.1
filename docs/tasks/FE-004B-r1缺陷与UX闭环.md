@@ -2,9 +2,9 @@
 
 ## 状态
 
-`LOCAL_DONE / COMPANY_PENDING`
+`LOCAL_DONE / COMPANY_FOLLOW_UP`
 
-适用报告：`FE-004-R1-PRE-VALIDATION-REPORT-20260811.md`。本任务与 FE-004A 合并进入下一次冻结，全部范围完成后只生成一个 `FE-004-remote-ops-v0.4.0-r2.zip`。
+适用报告：`FE-004-R1-PRE-VALIDATION-REPORT-20260811.md`。本任务的本机实现已完成，但 r2 公司补验仍发现 DEF-2/3/4/5；后续补验由 FE-004C 承接。r2 不再作为当前交付候选。
 
 ## 目标
 

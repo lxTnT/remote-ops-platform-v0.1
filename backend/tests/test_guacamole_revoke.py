@@ -64,6 +64,47 @@ def test_worker_delivers_all_contract_revoke_reasons(revoke_db, reason: str) -> 
         assert row.status == SUCCEEDED
 
 
+def test_worker_uses_claim_snapshot_when_session_expires_on_commit(tmp_path: Path) -> None:
+    engine = create_engine(f"sqlite:///{(tmp_path / 'revoke-expiring.db').as_posix()}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, class_=Session)
+    reference = f"remote-launch:{uuid4()}"
+    with factory() as session:
+        session.add(
+            GuacamoleRevokeOutbox(
+                lease_id=uuid4(),
+                launch_reference=reference,
+                reason="FORCE_RELEASED",
+                next_attempt_at=utcnow(),
+            )
+        )
+        session.commit()
+
+    with factory() as session:
+        run_revoke_once(session, FakeGuacamoleProvider(), settings=_settings())
+
+    with factory() as session:
+        row = session.scalar(
+            select(GuacamoleRevokeOutbox).where(GuacamoleRevokeOutbox.launch_reference == reference)
+        )
+        assert row is not None
+        assert row.status == SUCCEEDED
+    engine.dispose()
+
+
+def test_worker_logs_claim_and_delivery_without_sensitive_identifiers(revoke_db, caplog) -> None:
+    caplog.set_level(logging.INFO)
+    reference = f"remote-launch:{uuid4()}"
+    _enqueue(revoke_db, reason="LEASE_RELEASED", reference=reference)
+
+    with revoke_db() as session:
+        run_revoke_once(session, FakeGuacamoleProvider(), settings=_settings())
+
+    assert "GUACAMOLE_REVOKE_CLAIMED" in caplog.text
+    assert "GUACAMOLE_REVOKE_DELIVERED" in caplog.text
+    assert reference not in caplog.text
+
+
 def test_worker_dead_letters_permanent_provider_failure(revoke_db) -> None:
     reference = f"remote-launch:{uuid4()}"
     _enqueue(revoke_db, reason="LEASE_RELEASED", reference=reference)

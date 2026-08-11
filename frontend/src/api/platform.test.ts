@@ -7,6 +7,33 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+describe('browser handoff', () => {
+  it('opens the fixed same-origin handoff in a new tab', () => {
+    const handoff = { closed: false } as Window
+    const open = vi.fn().mockReturnValue(handoff)
+    vi.stubGlobal('open', open)
+
+    expect(platformApi.openBrowserHandoff()).toBe(handoff)
+    expect(open).toHaveBeenCalledWith(
+      '/v1/browser/handoff',
+      'remote-ops-guacamole',
+    )
+    expect(handoff.opener).toBeNull()
+  })
+
+  it('falls back to the current tab when a popup is blocked', () => {
+    const assign = vi.fn()
+    vi.stubGlobal('open', vi.fn().mockReturnValue(null))
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { assign },
+    })
+
+    expect(platformApi.openBrowserHandoff()).toBeNull()
+    expect(assign).toHaveBeenCalledWith('/v1/browser/handoff')
+  })
+})
+
 describe('platform API session handling', () => {
   it('sends hospital region and page parameters and returns server totals', async () => {
     const fetchMock = vi.fn().mockResolvedValue({

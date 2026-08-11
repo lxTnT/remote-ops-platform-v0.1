@@ -18,6 +18,12 @@ if (-not $text.Contains("Copy-TrackedFilesByPattern 'docs/tasks' 'FE-004*.md'"))
 if (-not $text.Contains("Copy-DocsByPattern 'docs/adr' 'ADR-0048-*.md'")) {
     throw 'ADR-0048 release lifecycle boundary is not included in the FE-004 package'
 }
+if (-not $text.Contains("Copy-DocsByPattern 'docs/adr' 'ADR-0049-*.md'")) {
+    throw 'ADR-0049 FE-004C boundary is not included in the FE-004 package'
+}
+if (-not $text.Contains("Copy-DocsByPattern 'docs/development' 'FE-004C-*.md'")) {
+    throw 'FE-004C company AI runbook is not included in the FE-004 package'
+}
 if ($text.Contains("Copy-TrackedFile 'docs/development/P2-003F-")) {
     throw 'P2-003F company runbook uses a source-level path literal'
 }
@@ -123,6 +129,14 @@ $feRunbooks = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'docs/developmen
 if ($feRunbooks.Count -ne 1) {
     throw "Expected exactly one FE-004 authoritative development runbook; found $($feRunbooks.Count)"
 }
+$feFollowUpRunbooks = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'docs/development') -File |
+    Where-Object { $_.Name -like 'FE-004C-*.md' })
+if ($feFollowUpRunbooks.Count -ne 1) {
+    throw "Expected exactly one FE-004C company AI runbook; found $($feFollowUpRunbooks.Count)"
+}
+$feFollowUpRelative = $feFollowUpRunbooks[0].FullName.Substring($repoRoot.Length + 1)
+git -C $repoRoot ls-files --error-unmatch -- $feFollowUpRelative | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'FE-004C company AI runbook is not tracked' }
 $feTasks = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'docs/tasks') -File |
     Where-Object { $_.Name -like 'FE-004*.md' })
 if ($feTasks.Count -lt 3) {

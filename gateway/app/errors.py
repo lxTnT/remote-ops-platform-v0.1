@@ -32,7 +32,13 @@ def error_response(status_code: int, code: str, message: str) -> JSONResponse:
 
 def register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(GatewayError)
-    async def handle_gateway_error(_request: Request, exc: GatewayError) -> JSONResponse:
+    async def handle_gateway_error(request: Request, exc: GatewayError) -> JSONResponse:
+        # A 409 at the extension seam is an intentional fail-closed result,
+        # not a generic transport failure.  Record only the stable error code
+        # and route so controlled operators can distinguish replay, revocation
+        # and cross-lease conflicts without logging tickets, cookies or IDs.
+        if request.url.path == "/v1/extension/events" and exc.status_code == 409:
+            logger.warning("EXTENSION_EVENT_REJECTED code=%s", exc.code)
         return error_response(exc.status_code, exc.code, exc.message)
 
     @app.exception_handler(RequestValidationError)

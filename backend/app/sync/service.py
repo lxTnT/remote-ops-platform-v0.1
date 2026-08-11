@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import uuid
 from dataclasses import dataclass
@@ -125,6 +126,7 @@ class FeishuHospitalSyncService:
         self.provider = provider
         self.settings = settings or get_settings()
         self.mapping = FeishuHospitalFieldMapping.from_settings(self.settings)
+        self._region_option_labels: dict[str, str] | None = None
 
     def sync(self, *, trigger: str = "manual", actor_user_id: Any = None) -> SyncResult:
         lock = _SyncExecutionLock(self.session)
@@ -207,7 +209,11 @@ class FeishuHospitalSyncService:
         record_id = _text(record.fields.get(self.mapping.record_id)) or record.record_id.strip()
         external_id = _text(record.fields.get(self.mapping.external_hospital_id))
         name = _text(record.fields.get(self.mapping.name))
-        region = _region_display_text(record.fields.get(self.mapping.region))
+        raw_region = record.fields.get(self.mapping.region)
+        region = _region_display_text(
+            raw_region,
+            option_labels=self._region_labels_for(raw_region),
+        )
         source_status = (_text(record.fields.get(self.mapping.source_status)) or "ACTIVE").upper()
         raw_updated_at = record.fields.get(self.mapping.source_updated_at)
         source_updated_at = _parse_source_datetime(raw_updated_at)
@@ -234,6 +240,28 @@ class FeishuHospitalSyncService:
             "enabled": _status_enabled(source_status),
             "source_updated_at": source_updated_at,
         }
+
+    def _region_labels_for(self, value: Any) -> dict[str, str]:
+        if not _contains_region_option_id(value):
+            return {}
+        if self._region_option_labels is not None:
+            return self._region_option_labels
+        loader = getattr(self.provider, "list_field_options", None)
+        if not callable(loader):
+            self._region_option_labels = {}
+            return self._region_option_labels
+        try:
+            labels = loader(self.mapping.region)
+        except FeishuBaseProviderError as exc:
+            raise _RecordError("REGION_OPTION_LABEL_UNAVAILABLE", "region") from exc
+        if not isinstance(labels, dict):
+            raise _RecordError("REGION_OPTION_LABEL_UNAVAILABLE", "region")
+        self._region_option_labels = {
+            option_id: label.strip()
+            for option_id, label in labels.items()
+            if isinstance(option_id, str) and isinstance(label, str) and label.strip()
+        }
+        return self._region_option_labels
 
     def _upsert_hospital(self, mapped: dict[str, Any]) -> tuple[bool, bool]:
         existing = self.session.scalar(
@@ -430,17 +458,48 @@ def _text(value: Any) -> str | None:
     return None
 
 
-def _region_display_text(value: Any) -> str | None:
+# Feishu option IDs are opaque values that commonly begin with ``opt`` and
+# may not contain a separator (for example ``optBIgIvBA``).  Keep the
+# historical human-facing ``option-*`` shape out of this detector so ordinary
+# text is not sent through the metadata lookup path.
+_REGION_OPTION_ID = re.compile(r"^opt(?!ion)[A-Za-z0-9_-]+$")
+
+
+def _contains_region_option_id(value: Any) -> bool:
+    if isinstance(value, str):
+        return bool(_REGION_OPTION_ID.fullmatch(value.strip()))
+    if isinstance(value, list):
+        return any(_contains_region_option_id(item) for item in value)
+    if isinstance(value, dict):
+        return any(
+            _contains_region_option_id(value.get(key)) for key in ("id", "value") if key in value
+        )
+    return False
+
+
+def _region_display_text(
+    value: Any,
+    *,
+    option_labels: dict[str, str] | None = None,
+) -> str | None:
     """Return only Feishu's user-facing region label, never an option identifier."""
 
     if value is None:
         return None
     if isinstance(value, str):
-        return value.strip() or None
+        text = value.strip()
+        if not text:
+            return None
+        if _REGION_OPTION_ID.fullmatch(text):
+            label = (option_labels or {}).get(text)
+            if not label:
+                raise _RecordError("REGION_OPTION_LABEL_UNAVAILABLE", "region")
+            return label
+        return text
     if isinstance(value, list):
         if not value:
             return None
-        labels = [_region_display_text(item) for item in value]
+        labels = [_region_display_text(item, option_labels=option_labels) for item in value]
         joined = ", ".join(label for label in labels if label)
         return joined or None
     if isinstance(value, dict):
@@ -448,10 +507,18 @@ def _region_display_text(value: Any) -> str | None:
             return None
         for key in ("text", "name"):
             if key in value:
-                return _region_display_text(value[key])
+                return _region_display_text(value[key], option_labels=option_labels)
         nested = value.get("value")
         if isinstance(nested, (dict, list)):
-            return _region_display_text(nested)
+            return _region_display_text(nested, option_labels=option_labels)
+        if isinstance(nested, str) and _REGION_OPTION_ID.fullmatch(nested.strip()):
+            return _region_display_text(nested, option_labels=option_labels)
+        option_id = value.get("id")
+        if isinstance(option_id, str) and _REGION_OPTION_ID.fullmatch(option_id.strip()):
+            label = (option_labels or {}).get(option_id.strip())
+            if not label:
+                raise _RecordError("REGION_OPTION_LABEL_UNAVAILABLE", "region")
+            return label
     raise _RecordError("REGION_VALUE_UNSUPPORTED", "region")
 
 
