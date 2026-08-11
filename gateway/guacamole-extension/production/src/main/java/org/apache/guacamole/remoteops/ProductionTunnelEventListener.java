@@ -59,11 +59,32 @@ public final class ProductionTunnelEventListener implements Listener {
     /** Injectable constructor used by local contract tests. */
     public ProductionTunnelEventListener(
             ExtensionGateway gateway, String ticketCookieName, String sessionCookieName) {
+        this(
+                gateway,
+                ticketCookieName,
+                sessionCookieName,
+                STATUS_EXECUTOR,
+                DEFAULT_STATUS_POLL_MILLIS);
+    }
+
+    /**
+     * Injectable lifecycle boundary for contract tests.  Production always
+     * uses the daemon scheduler above; tests can provide a bounded executor
+     * and a short interval without bypassing the listener itself.
+     */
+    ProductionTunnelEventListener(
+            ExtensionGateway gateway,
+            String ticketCookieName,
+            String sessionCookieName,
+            ScheduledExecutorService executor,
+            long intervalMillis) {
+        if (gateway == null || ticketCookieName == null || sessionCookieName == null)
+            throw new IllegalArgumentException("listener configuration is invalid");
         this.gateway = gateway;
         this.ticketCookieName = ticketCookieName;
         this.sessionCookieName = sessionCookieName;
         this.statusScheduler = new SessionStatusScheduler(
-                STATUS_EXECUTOR, DEFAULT_STATUS_POLL_MILLIS);
+                executor, intervalMillis);
     }
 
     @Override
@@ -107,7 +128,10 @@ public final class ProductionTunnelEventListener implements Listener {
 
     private void startStatusChecks(
             final GuacamoleTunnel tunnel, UUID tunnelId, final CookieClaims cookies) {
-        stopStatusChecks(tunnelId);
+        // watch() replaces an existing task for duplicate connect events.  Do
+        // not call stop() here: stop permanently marks a tunnel closed and
+        // would make the first poll a no-op, leaving force-release unable to
+        // close the live Guacamole tunnel.
         statusScheduler.watch(
                 tunnelId,
                 new Runnable() {

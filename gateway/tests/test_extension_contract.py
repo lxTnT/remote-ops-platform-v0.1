@@ -12,9 +12,10 @@ from app.adapters import FakeGuacamoleAdapter
 from app.client import EventSendResult
 from app.config import Settings
 from app.schemas import AuthorizeResponse, CommitResponse, Operation
+from app.security import digest
 from app.service import GatewayService, GatewayStore
 from app.sql_store import SqlAlchemyStore
-from app.store import MemoryStore
+from app.store import BrowserSession, BrowserTicket, MemoryStore
 
 # ``app.main`` exposes the production ASGI application and therefore reads its
 # runtime settings at import time.  Keep this seam test self-contained with
@@ -287,6 +288,202 @@ def test_extension_session_status_is_authenticated_narrow_and_tracks_revocation(
     revoked = client.post("/v1/extension/session-status", json=payload, headers=headers)
     assert revoked.status_code == 200
     assert revoked.json() == {"status": "REVOKED"}
+
+
+def test_sql_store_revoke_deactivates_browser_session_atomically(tmp_path) -> None:
+    """A revoked launch must make its durable browser session unusable.
+
+    This assertion intentionally reads the production SQL store after the
+    revoke transaction.  Checking only the launch state would miss the
+    browser-session leak that lets a stale reconnect keep its session alive.
+    """
+
+    database_url = f"sqlite+pysqlite:///{(tmp_path / 'gateway-revoke-session.db').as_posix()}"
+    store = SqlAlchemyStore(database_url)
+    store.initialize_schema()
+    service, _store = make_extension_service(store, database_url=database_url)
+    lease_id = uuid4()
+    launch_reference = f"remote-launch:{uuid4()}"
+    service.issue_launch(
+        connection_id="workspace-connection-revoke",
+        lease_id=lease_id,
+        launch_reference=launch_reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        catalog_digest=CATALOG_DIGEST,
+    )
+    redirect = service.redeem(
+        launch_reference=launch_reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+
+    session_before = store.find_session_by_digest(digest(redirect.browser_session))
+    assert session_before is not None
+    assert session_before.active is True
+
+    service.revoke_launch(
+        launch_reference=launch_reference,
+        lease_id=lease_id,
+        reason="FORCE_RELEASED",
+    )
+
+    session_after = store.find_session_by_digest(digest(redirect.browser_session))
+    assert session_after is not None
+    assert session_after.active is False
+    ticket_after = store.find_ticket(digest(redirect.ticket))
+    assert ticket_after is not None
+    assert ticket_after.state.value == "REVOKED"
+    store.engine.dispose()
+
+
+def test_sql_store_revoke_allows_only_a_fresh_lease_session_after_release(tmp_path) -> None:
+    """A new lease gets a new active session; the old cookie cannot reconnect."""
+
+    database_url = f"sqlite+pysqlite:///{(tmp_path / 'gateway-reconnect.db').as_posix()}"
+    store = SqlAlchemyStore(database_url)
+    store.initialize_schema()
+    service, _store = make_extension_service(store, database_url=database_url)
+
+    old_lease = uuid4()
+    old_reference = f"remote-launch:{uuid4()}"
+    service.issue_launch(
+        connection_id="workspace-connection-old",
+        lease_id=old_lease,
+        launch_reference=old_reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        catalog_digest=CATALOG_DIGEST,
+    )
+    old_redirect = service.redeem(
+        launch_reference=old_reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(
+        raw_ticket=old_redirect.ticket,
+        browser_cookie=old_redirect.browser_session,
+    )
+    service.revoke_launch(
+        launch_reference=old_reference,
+        lease_id=old_lease,
+        reason="FORCE_RELEASED",
+    )
+
+    with pytest.raises(Exception) as old_reconnect:
+        service.reconnect(
+            browser_cookie=old_redirect.browser_session,
+            attempt_id=uuid4(),
+            origin="https://ops.test",
+        )
+    assert getattr(old_reconnect.value, "code", None) in {
+        "GUACAMOLE_LAUNCH_EXPIRED",
+        "GUACAMOLE_SESSION_CONFLICT",
+    }
+
+    new_lease = uuid4()
+    new_reference = f"remote-launch:{uuid4()}"
+    service.issue_launch(
+        connection_id="workspace-connection-new",
+        lease_id=new_lease,
+        launch_reference=new_reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        catalog_digest=CATALOG_DIGEST,
+    )
+    new_redirect = service.redeem(
+        launch_reference=new_reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    assert new_redirect.browser_session != old_redirect.browser_session
+    service.consume_ticket(
+        raw_ticket=new_redirect.ticket,
+        browser_cookie=new_redirect.browser_session,
+    )
+    assert (
+        service.extension_session_status(
+            raw_ticket=new_redirect.ticket,
+            browser_session=new_redirect.browser_session,
+        )
+        == "ACTIVE"
+    )
+    assert store.find_session_by_digest(digest(new_redirect.browser_session)).active is True
+    store.engine.dispose()
+
+
+def test_sql_store_serializes_stale_session_creation_after_revoke(tmp_path) -> None:
+    """A stale redeem cannot insert an active session after revoke wins the row lock."""
+
+    database_url = f"sqlite+pysqlite:///{(tmp_path / 'gateway-revoke-race.db').as_posix()}"
+    store = SqlAlchemyStore(database_url)
+    store.initialize_schema()
+    service, _store = make_extension_service(store, database_url=database_url)
+    lease_id = uuid4()
+    launch_reference = f"remote-launch:{uuid4()}"
+    service.issue_launch(
+        connection_id="workspace-connection-race",
+        lease_id=lease_id,
+        launch_reference=launch_reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        catalog_digest=CATALOG_DIGEST,
+    )
+    service.revoke_launch(launch_reference=launch_reference, lease_id=lease_id)
+
+    session_id = uuid4()
+    browser_session = BrowserSession(
+        id=session_id,
+        lease_id=lease_id,
+        launch_reference=launch_reference,
+        session_digest="c" * 64,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+    )
+    ticket = BrowserTicket(
+        id=uuid4(),
+        session_id=session_id,
+        launch_reference=launch_reference,
+        ticket_digest="d" * 64,
+        attempt_id=uuid4(),
+        operation=Operation.INITIAL_REDEEM.value,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+    )
+    with pytest.raises(Exception) as stale_create:
+        store.create_session_and_ticket(browser_session, ticket)
+    assert getattr(stale_create.value, "code", None) == "GUACAMOLE_LAUNCH_EXPIRED"
+    assert store.get_session(session_id) is None
+    store.engine.dispose()
+
+
+@pytest.mark.skipif(
+    os.getenv("RUN_GATEWAY_MYSQL_RUNTIME_TESTS") != "1",
+    reason="live Gateway MySQL lifecycle probe is explicitly enabled",
+)
+def test_mysql_store_revoke_sets_browser_session_active_zero() -> None:
+    """The same lifecycle assertion must run against the production MySQL engine."""
+
+    database_url = os.environ["GATEWAY_RUNTIME_DATABASE_URL"]
+    store = SqlAlchemyStore(database_url)
+    store.initialize_schema()
+    service, _store = make_extension_service(store, database_url=database_url)
+    lease_id = uuid4()
+    launch_reference = f"remote-launch:mysql-{uuid4()}"
+    service.issue_launch(
+        connection_id="workspace-connection-mysql-revoke",
+        lease_id=lease_id,
+        launch_reference=launch_reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        catalog_digest=CATALOG_DIGEST,
+    )
+    redirect = service.redeem(
+        launch_reference=launch_reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+    service.revoke_launch(launch_reference=launch_reference, lease_id=lease_id)
+
+    persisted = store.find_session_by_digest(digest(redirect.browser_session))
+    assert persisted is not None
+    assert persisted.active is False
+    store.engine.dispose()
 
 
 def test_extension_session_status_remains_active_after_launch_authorization_ttl() -> None:

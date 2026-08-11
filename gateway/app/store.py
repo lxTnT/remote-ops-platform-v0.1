@@ -215,6 +215,9 @@ class MemoryStore:
                 existing.state = LaunchState.REVOKED
                 if existing.expires_at < expires_at:
                     existing.expires_at = expires_at
+            for session in self.sessions.values():
+                if session.launch_reference == launch_reference and session.lease_id == lease_id:
+                    session.active = False
             for ticket in self.tickets.values():
                 if ticket.launch_reference == launch_reference:
                     ticket.state = TicketState.REVOKED
@@ -260,6 +263,14 @@ class MemoryStore:
 
     def create_session_and_ticket(self, session: BrowserSession, ticket: BrowserTicket) -> None:
         with self.lock:
+            launch = self.launches.get(session.launch_reference)
+            if (
+                launch is None
+                or launch.lease_id != session.lease_id
+                or launch.state != LaunchState.ISSUED
+                or launch.expires_at <= utcnow()
+            ):
+                raise GatewayError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
             existing_session = self.sessions.get(session.id)
             if existing_session is not None and (
                 existing_session.session_digest != session.session_digest

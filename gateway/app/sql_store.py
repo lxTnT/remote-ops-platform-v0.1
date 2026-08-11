@@ -229,9 +229,18 @@ class SqlAlchemyStore:
             row.state = LaunchState.REVOKED.value
             if _aware(row.expires_at) < expires_at:
                 row.expires_at = _naive(expires_at)
+            # Keep launch, browser session and ticket lifecycle facts in one
+            # transaction.  A launch state alone is insufficient: the
+            # Guacamole extension polls the durable browser-session flag, and
+            # reconnect must fail after a revoke even if the old cookie is
+            # still present in the browser.
+            session.query(BrowserSessionRow).filter(
+                BrowserSessionRow.launch_reference == row.launch_reference,
+                BrowserSessionRow.lease_id == lease_id,
+            ).update({"active": 0}, synchronize_session=False)
             session.query(BrowserTicketRow).filter(
                 BrowserTicketRow.launch_reference == row.launch_reference
-            ).update({"state": TicketState.REVOKED.value})
+            ).update({"state": TicketState.REVOKED.value}, synchronize_session=False)
             session.commit()
 
     def get_launch(self, reference: str) -> LaunchRecord | None:
@@ -299,6 +308,18 @@ class SqlAlchemyStore:
 
     def create_session(self, item: BrowserSession) -> None:
         with self.sessions() as session:
+            launch = session.scalar(
+                select(LaunchRow)
+                .where(LaunchRow.launch_reference == item.launch_reference)
+                .with_for_update()
+            )
+            if (
+                launch is None
+                or launch.lease_id != item.lease_id
+                or launch.state != LaunchState.ISSUED.value
+                or _aware(launch.expires_at) <= utcnow()
+            ):
+                raise GatewayError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
             existing = session.get(BrowserSessionRow, item.id)
             if existing is not None:
                 if (
@@ -337,6 +358,23 @@ class SqlAlchemyStore:
         """Persist the browser session and pending ticket atomically."""
 
         with self.sessions() as session:
+            # Serialize creation with revoke_launch on the launch row.  If
+            # revoke wins first, no new active browser session may be inserted
+            # after the revoke transaction has invalidated its predecessors;
+            # if creation wins first, revoke waits and deactivates this row in
+            # the same durable lifecycle transaction.
+            launch = session.scalar(
+                select(LaunchRow)
+                .where(LaunchRow.launch_reference == session_item.launch_reference)
+                .with_for_update()
+            )
+            if (
+                launch is None
+                or launch.lease_id != session_item.lease_id
+                or launch.state != LaunchState.ISSUED.value
+                or _aware(launch.expires_at) <= utcnow()
+            ):
+                raise GatewayError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
             existing_session = session.get(BrowserSessionRow, session_item.id)
             if existing_session is None:
                 session.add(
