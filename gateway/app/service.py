@@ -572,7 +572,12 @@ class GatewayService:
     def consume_ticket(self, *, raw_ticket: str, browser_cookie: str | None) -> str:
         ticket = self.store.find_ticket(digest(raw_ticket))
         if ticket is None:
-            raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+            raise GatewayError(
+                "GUACAMOLE_SESSION_CONFLICT",
+                "Guacamole session conflicts",
+                409,
+                diagnostic_reason="TICKET_NOT_FOUND",
+            )
         session = self.store.get_session(ticket.session_id)
         if (
             session is None
@@ -649,24 +654,44 @@ class GatewayService:
             or not browser_session
             or digest(browser_session) != session.session_digest
         ):
-            raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
-        if (
-            ticket.state != TicketState.CONSUMED
-            and not (
-                allow_revoked_ticket
-                and ticket.state == TicketState.REVOKED
-                and ticket.handoff_location
+            raise GatewayError(
+                "GUACAMOLE_SESSION_CONFLICT",
+                "Guacamole session conflicts",
+                409,
+                diagnostic_reason="BROWSER_SESSION_MISMATCH",
             )
-        ) or not ticket.handoff_location:
-            raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+        if ticket.state != TicketState.CONSUMED and not (
+            allow_revoked_ticket and ticket.state == TicketState.REVOKED
+        ):
+            raise GatewayError(
+                "GUACAMOLE_SESSION_CONFLICT",
+                "Guacamole session conflicts",
+                409,
+                diagnostic_reason="TICKET_NOT_CONSUMED",
+            )
+        if not ticket.handoff_location:
+            raise GatewayError(
+                "GUACAMOLE_SESSION_CONFLICT",
+                "Guacamole session conflicts",
+                409,
+                diagnostic_reason="TICKET_HANDOFF_MISSING",
+            )
         launch = self.store.get_launch(ticket.launch_reference)
         if launch is None:
-            raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+            raise GatewayError(
+                "GUACAMOLE_SESSION_CONFLICT",
+                "Guacamole session conflicts",
+                409,
+                diagnostic_reason="LAUNCH_NOT_FOUND",
+            )
         try:
             Operation(ticket.operation)
         except ValueError as exc:
             raise GatewayError(
-                "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
+                "GUACAMOLE_SESSION_CONFLICT",
+                "Guacamole session conflicts",
+                409,
+                diagnostic_reason="OPERATION_INVALID",
             ) from exc
         # Keep the operation validation at the service seam.  The caller can
         # safely use the typed value without trusting database text.

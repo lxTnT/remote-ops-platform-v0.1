@@ -770,7 +770,13 @@ class SqlAlchemyStore:
                 else 1
             )
             if acquired != 1:
-                raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+                raise GatewayError(
+                    "GUACAMOLE_SESSION_CONFLICT",
+                    "Guacamole session conflicts",
+                    409,
+                    diagnostic_reason="EVENT_LOCK_CONFLICT",
+                    diagnostic_tunnel_hash=lock_name.rsplit(":", 1)[-1][:12],
+                )
             try:
                 launch = session.scalar(
                     select(LaunchRow)
@@ -790,7 +796,13 @@ class SqlAlchemyStore:
                     or launch.lease_id != item.lease_id
                 ):
                     raise GatewayError(
-                        "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
+                        "GUACAMOLE_SESSION_CONFLICT",
+                        "Guacamole session conflicts",
+                        409,
+                        diagnostic_reason="TICKET_CONTEXT_MISMATCH",
+                        diagnostic_tunnel_hash=hashlib.sha256(
+                            item.guacamole_session_id.encode("utf-8")
+                        ).hexdigest()[:12],
                     )
                 cross_lease = session.scalar(
                     select(EventRow)
@@ -802,7 +814,13 @@ class SqlAlchemyStore:
                 )
                 if cross_lease is not None:
                     raise GatewayError(
-                        "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
+                        "GUACAMOLE_SESSION_CONFLICT",
+                        "Guacamole session conflicts",
+                        409,
+                        diagnostic_reason="CROSS_LEASE_TUNNEL",
+                        diagnostic_tunnel_hash=hashlib.sha256(
+                            item.guacamole_session_id.encode("utf-8")
+                        ).hexdigest()[:12],
                     )
                 row = session.scalar(
                     select(EventRow).where(EventRow.event_key == item.event_key).with_for_update()
@@ -814,7 +832,15 @@ class SqlAlchemyStore:
                         row.lease_owner = None
                         row.lease_expires_at = None
                         session.commit()
-                        raise GatewayError("EVENT_PAYLOAD_CONFLICT", "Event payload conflicts", 409)
+                        raise GatewayError(
+                            "EVENT_PAYLOAD_CONFLICT",
+                            "Event payload conflicts",
+                            409,
+                            diagnostic_reason="EVENT_PAYLOAD_CONFLICT",
+                            diagnostic_tunnel_hash=hashlib.sha256(
+                                item.guacamole_session_id.encode("utf-8")
+                            ).hexdigest()[:12],
+                        )
                     return self._event(row)
                 if (
                     ticket.state == TicketState.REVOKED.value
@@ -834,13 +860,28 @@ class SqlAlchemyStore:
                             "GUACAMOLE_SESSION_CONFLICT",
                             "Guacamole session conflicts",
                             409,
+                            diagnostic_reason="REVOKED_EVENT_ORDER",
+                            diagnostic_tunnel_hash=hashlib.sha256(
+                                item.guacamole_session_id.encode("utf-8")
+                            ).hexdigest()[:12],
                         )
                 if item.event_type == "connect" and (
                     launch.state != LaunchState.ISSUED.value
                     or _aware(launch.expires_at) <= utcnow()
                 ):
+                    reason = (
+                        "LAUNCH_NOT_ISSUED"
+                        if launch.state != LaunchState.ISSUED.value
+                        else "LAUNCH_EXPIRED"
+                    )
                     raise GatewayError(
-                        "GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409
+                        "GUACAMOLE_LAUNCH_EXPIRED",
+                        "Guacamole launch has expired",
+                        409,
+                        diagnostic_reason=reason,
+                        diagnostic_tunnel_hash=hashlib.sha256(
+                            item.guacamole_session_id.encode("utf-8")
+                        ).hexdigest()[:12],
                     )
                 session.add(
                     EventRow(

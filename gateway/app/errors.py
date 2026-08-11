@@ -9,13 +9,41 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 logger = logging.getLogger(__name__)
 
+SAFE_DIAGNOSTIC_REASONS = frozenset(
+    {
+        "TICKET_NOT_FOUND",
+        "BROWSER_SESSION_MISMATCH",
+        "TICKET_NOT_CONSUMED",
+        "TICKET_HANDOFF_MISSING",
+        "LAUNCH_NOT_FOUND",
+        "LAUNCH_NOT_ISSUED",
+        "LAUNCH_EXPIRED",
+        "OPERATION_INVALID",
+        "EVENT_LOCK_CONFLICT",
+        "TICKET_CONTEXT_MISMATCH",
+        "CROSS_LEASE_TUNNEL",
+        "REVOKED_EVENT_ORDER",
+        "EVENT_PAYLOAD_CONFLICT",
+    }
+)
+
 
 class GatewayError(Exception):
-    def __init__(self, code: str, message: str, status_code: int) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        status_code: int,
+        *,
+        diagnostic_reason: str | None = None,
+        diagnostic_tunnel_hash: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.status_code = status_code
+        self.diagnostic_reason = diagnostic_reason
+        self.diagnostic_tunnel_hash = diagnostic_tunnel_hash
 
 
 def error_response(status_code: int, code: str, message: str) -> JSONResponse:
@@ -38,7 +66,22 @@ def register_error_handlers(app: FastAPI) -> None:
         # and route so controlled operators can distinguish replay, revocation
         # and cross-lease conflicts without logging tickets, cookies or IDs.
         if request.url.path == "/v1/extension/events" and exc.status_code == 409:
-            logger.warning("EXTENSION_EVENT_REJECTED code=%s", exc.code)
+            reason = (
+                exc.diagnostic_reason
+                if exc.diagnostic_reason in SAFE_DIAGNOSTIC_REASONS
+                else "UNCLASSIFIED"
+            )
+            tunnel_hash = exc.diagnostic_tunnel_hash
+            if tunnel_hash is not None and len(tunnel_hash) == 12 and all(
+                character in "0123456789abcdef" for character in tunnel_hash
+            ):
+                logger.warning(
+                    "EXTENSION_EVENT_REJECTED reason=%s tunnel_hash=%s",
+                    reason,
+                    tunnel_hash,
+                )
+            else:
+                logger.warning("EXTENSION_EVENT_REJECTED reason=%s", reason)
         return error_response(exc.status_code, exc.code, exc.message)
 
     @app.exception_handler(RequestValidationError)
