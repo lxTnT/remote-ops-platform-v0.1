@@ -309,4 +309,46 @@ describe('MySessions', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('刷新状态')
   })
+
+  it('prevents duplicate session pagination requests while loading', async () => {
+    const secondLease = {
+      ...activeLease,
+      id: 'lease-redacted-2',
+      hospital_name: '第二页医院',
+    }
+    let resolvePage: (value: WorkspaceLeasePage) => void = () => undefined
+    const pendingPage = new Promise<WorkspaceLeasePage>((resolve) => {
+      resolvePage = resolve
+    })
+    const listMyLeases = vi
+      .fn()
+      .mockResolvedValueOnce({
+        items: [activeLease],
+        offset: 0,
+        limit: 20,
+        total: 21,
+      })
+      .mockReturnValueOnce(pendingPage)
+    const wrapper = mount(MySessions, {
+      props: { api: apiWith({ listMyLeases }), user: operator },
+    })
+    await flushPromises()
+
+    const next = wrapper.get('button[aria-label="下一页"]')
+    await next.trigger('click')
+    await flushPromises()
+    await next.trigger('click')
+
+    expect(listMyLeases).toHaveBeenCalledTimes(2)
+    expect(next.attributes('disabled')).toBeDefined()
+
+    resolvePage({
+      items: [secondLease],
+      offset: 20,
+      limit: 20,
+      total: 21,
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('第二页医院')
+  })
 })

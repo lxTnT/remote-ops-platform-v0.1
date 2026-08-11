@@ -32,6 +32,7 @@ const releaseError = ref('')
 const releaseSubmitting = ref(false)
 const actionNotice = ref('')
 const refreshing = ref(false)
+const requestInFlight = ref(false)
 const pageSize = 20
 const offset = ref(0)
 const total = ref(0)
@@ -76,6 +77,8 @@ async function load(requestedOffset = offset.value) {
     state.value = 'forbidden'
     return
   }
+  if (requestInFlight.value) return
+  requestInFlight.value = true
   const hasVisibleData = summary.value !== null || leases.value.length > 0
   if (!hasVisibleData) state.value = 'loading'
   else refreshing.value = true
@@ -104,10 +107,12 @@ async function load(requestedOffset = offset.value) {
     }
   } finally {
     refreshing.value = false
+    requestInFlight.value = false
   }
 }
 
 function changePage(delta: number) {
+  if (requestInFlight.value) return
   const next = Math.max(0, offset.value + delta * pageSize)
   if (next >= total.value && total.value > 0) return
   void load(next)
@@ -252,7 +257,7 @@ void load()
       <button
         class="secondary-button"
         type="button"
-        :disabled="refreshing"
+        :disabled="requestInFlight"
         @click="() => load()"
       >
         {{ refreshing ? '刷新中…' : '刷新' }}
@@ -377,7 +382,7 @@ void load()
           <button
             class="secondary-button"
             type="button"
-            :disabled="offset === 0"
+            :disabled="offset === 0 || requestInFlight"
             @click="changePage(-1)"
           >
             上一页
@@ -385,7 +390,7 @@ void load()
           <button
             class="secondary-button"
             type="button"
-            :disabled="offset + pageSize >= total"
+            :disabled="offset + pageSize >= total || requestInFlight"
             @click="changePage(1)"
           >
             下一页

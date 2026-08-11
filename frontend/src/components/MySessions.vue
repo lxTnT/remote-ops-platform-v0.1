@@ -28,6 +28,7 @@ const errorMessage = ref('')
 const actionError = ref('')
 const actionNotice = ref('')
 const refreshing = ref(false)
+const requestInFlight = ref(false)
 const working = ref(new Set<string>())
 const rememberedLeaseId = ref<string | null>(getRememberedLeaseId())
 const handoffWindows = new Map<string, Window>()
@@ -86,6 +87,8 @@ const pageSummary = computed(
 )
 
 async function load(requestedOffset = offset.value) {
+  if (requestInFlight.value) return
+  requestInFlight.value = true
   const hasVisibleLeases = leases.value.length > 0
   if (!hasVisibleLeases) state.value = 'loading'
   else refreshing.value = true
@@ -105,11 +108,13 @@ async function load(requestedOffset = offset.value) {
     }
   } finally {
     refreshing.value = false
+    requestInFlight.value = false
   }
 }
 
 function changePage(nextOffset: number) {
   if (
+    requestInFlight.value ||
     nextOffset < 0 ||
     nextOffset >= total.value ||
     nextOffset === offset.value
@@ -264,7 +269,7 @@ onBeforeUnmount(() => {
       <button
         class="secondary-button"
         type="button"
-        :disabled="refreshing"
+        :disabled="requestInFlight"
         @click="load()"
       >
         {{ refreshing ? '刷新中…' : '刷新状态' }}
@@ -426,7 +431,7 @@ onBeforeUnmount(() => {
           class="secondary-button"
           type="button"
           aria-label="上一页"
-          :disabled="offset === 0"
+          :disabled="offset === 0 || requestInFlight"
           @click="changePage(offset - pageSize)"
         >
           上一页
@@ -435,7 +440,7 @@ onBeforeUnmount(() => {
           class="secondary-button"
           type="button"
           aria-label="下一页"
-          :disabled="offset + pageSize >= total"
+          :disabled="offset + pageSize >= total || requestInFlight"
           @click="changePage(offset + pageSize)"
         >
           下一页

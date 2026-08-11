@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 
-import type { AdminPlatformApi } from '@/api/admin'
+import type { AdminPlatformApi, AdminWorkspaceLeasePage } from '@/api/admin'
 
 import AdminDashboard from './AdminDashboard.vue'
 
@@ -121,6 +121,90 @@ describe('AdminDashboard', () => {
       limit: 20,
     })
     expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+  })
+
+  it('prevents duplicate dashboard pagination requests while loading', async () => {
+    const secondPage: AdminWorkspaceLeasePage = {
+      items: [
+        {
+          ...lease,
+          lease_id: 'lease-redacted-2',
+          hospital_name: '第二页医院',
+        },
+      ],
+      offset: 20,
+      limit: 20,
+      total: 21,
+    }
+    let resolvePage: (value: AdminWorkspaceLeasePage) => void = () => undefined
+    const pendingPage = new Promise<AdminWorkspaceLeasePage>((resolve) => {
+      resolvePage = resolve
+    })
+    const listAdminWorkspaceLeases = vi
+      .fn()
+      .mockResolvedValueOnce({
+        items: [lease],
+        offset: 0,
+        limit: 20,
+        total: 21,
+      })
+      .mockReturnValueOnce(pendingPage)
+    const api = apiWith({ listAdminWorkspaceLeases })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+
+    const next = wrapper
+      .findAll('button')
+      .find((button) => button.text() === '下一页')!
+    await next.trigger('click')
+    await flushPromises()
+    await next.trigger('click')
+
+    expect(listAdminWorkspaceLeases).toHaveBeenCalledTimes(2)
+    expect(next.attributes('disabled')).toBeDefined()
+
+    resolvePage(secondPage)
+    await flushPromises()
+    expect(wrapper.text()).toContain('第二页医院')
+    expect(
+      wrapper
+        .findAll('button')
+        .find((button) => button.text() === '下一页')
+        ?.attributes('disabled'),
+    ).toBeDefined()
+  })
+
+  it('prevents duplicate dashboard refresh requests while loading', async () => {
+    let resolveSummary: (value: typeof summary) => void = () => undefined
+    const pendingSummary = new Promise<typeof summary>((resolve) => {
+      resolveSummary = resolve
+    })
+    const getAdminWorkspaceSummary = vi
+      .fn()
+      .mockResolvedValueOnce(summary)
+      .mockReturnValueOnce(pendingSummary)
+    const api = apiWith({ getAdminWorkspaceSummary })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+
+    const refresh = wrapper
+      .findAll('button')
+      .find((button) => button.text() === '刷新')!
+    await refresh.trigger('click')
+    await flushPromises()
+    await refresh.trigger('click')
+
+    expect(getAdminWorkspaceSummary).toHaveBeenCalledTimes(2)
+    expect(refresh.attributes('disabled')).toBeDefined()
+
+    resolveSummary(summary)
+    await flushPromises()
+    expect(
+      wrapper
+        .findAll('button')
+        .find((button) => button.text() === '刷新')
+        ?.attributes('disabled'),
+    ).toBeUndefined()
   })
 
   it('requires reason and confirmation, then reloads after force release', async () => {
