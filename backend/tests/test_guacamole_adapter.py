@@ -720,7 +720,7 @@ def test_connect_event_rejects_after_environment_disabled(guacamole_db) -> None:
         assert intent is not None and intent.status == GuacamoleLaunchIntentStatus.PENDING
 
 
-def test_disconnect_grace_allows_reconnect_with_same_launch_intent(guacamole_db) -> None:
+def test_disconnected_lease_requires_a_fresh_launch_intent(guacamole_db) -> None:
     operator, _other, _admin, environment, instance = _seed(guacamole_db)
     with _app(
         guacamole_db, user=operator, provider=FakeGuacamoleProvider(), event_authorized=True
@@ -735,17 +735,76 @@ def test_disconnect_grace_allows_reconnect_with_same_launch_intent(guacamole_db)
         )
         assert disconnected.status_code == 200
         assert disconnected.json()["status"] == "DISCONNECTED"
-        # A fresh idempotency key during the disconnect grace window must
-        # replay the same connected launch reference, not create a second
-        # external entry.
-        replayed_launch = _launch(client, str(lease["id"]), "reconnect-key-2")
-        assert replayed_launch.status_code == 200
-        assert replayed_launch.json()["launch_reference"] == launch["launch_reference"]
-        second = _connect(client, launch, instance.guacamole_connection_id, "session-two")
+        fresh_launch = _launch(client, str(lease["id"]), "reconnect-key-2")
+        assert fresh_launch.status_code == 200
+        fresh = fresh_launch.json()
+        assert fresh["launch_reference"] != launch["launch_reference"]
+        stale = _connect(client, launch, instance.guacamole_connection_id, "session-two")
+        assert stale.status_code in {401, 409}
+        second = _connect(client, fresh, instance.guacamole_connection_id, "session-two")
         assert second.status_code == 200, second.text
         assert second.json()["status"] == "IN_USE"
     with guacamole_db() as session:
         assert len(session.scalars(select(RemoteSession)).all()) == 2
+
+
+def test_disconnected_lease_accepts_a_fresh_initial_redeem(guacamole_db) -> None:
+    operator, _other, _admin, environment, instance = _seed(guacamole_db)
+    provider = FakeGuacamoleProvider()
+    with _app(guacamole_db, user=operator, provider=provider, event_authorized=True) as client:
+        lease = _acquire(client, environment.id)
+        first = _launch(client, str(lease["id"]), "fresh-reconnect-first").json()
+        assert (
+            _connect(
+                client, first, instance.guacamole_connection_id, "fresh-first-session"
+            ).status_code
+            == 200
+        )
+        disconnected = client.post(
+            "/api/v1/guacamole/events/disconnect",
+            json={"lease_id": lease["id"], "guacamole_session_id": "fresh-first-session"},
+        )
+        assert disconnected.status_code == 200
+        assert disconnected.json()["status"] == "DISCONNECTED"
+
+        second_response = client.post(
+            f"/api/v1/leases/{lease['id']}/launch",
+            json={"idempotency_key": "fresh-reconnect-second"},
+        )
+        assert second_response.status_code == 200, second_response.text
+        second = second_response.json()
+        assert second["launch_reference"] != first["launch_reference"]
+
+        with guacamole_db() as session:
+            with pytest.raises(AppError) as stale_authorization:
+                authorize_launch_claim(
+                    session,
+                    lease_id=uuid.UUID(str(lease["id"])),
+                    launch_reference=str(first["launch_reference"]),
+                    redeem_attempt_id=uuid.uuid4(),
+                    operation="INITIAL_REDEEM",
+                )
+            assert stale_authorization.value.status_code == 409
+            authorization = authorize_launch_claim(
+                session,
+                lease_id=uuid.UUID(str(lease["id"])),
+                launch_reference=str(second["launch_reference"]),
+                redeem_attempt_id=uuid.uuid4(),
+                operation="INITIAL_REDEEM",
+            )
+            commit_launch_claim(
+                session,
+                authorization_id=authorization.claim.id,
+                lease_id=uuid.UUID(str(lease["id"])),
+                launch_reference=str(second["launch_reference"]),
+                browser_session_digest="fresh-second-browser-digest",
+            )
+
+        connected = _connect(
+            client, second, instance.guacamole_connection_id, "fresh-second-session"
+        )
+        assert connected.status_code == 200, connected.text
+        assert connected.json()["status"] == "IN_USE"
 
 
 def test_reconnect_claim_cannot_reuse_old_tunnel_id(guacamole_db) -> None:

@@ -605,6 +605,16 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
 
   openBrowserHandoff: () => {
     if (typeof window === 'undefined') return null
+    // Guacamole's SPA stores its bearer token in origin-scoped localStorage.
+    // A new lease must not inherit a token bound to a revoked ticket.  This is
+    // intentionally limited to the known Guacamole key; HttpOnly cookies are
+    // still managed exclusively by the Gateway and are never exposed here.
+    try {
+      window.localStorage.removeItem('GUAC_AUTH_TOKEN')
+    } catch {
+      // Storage may be unavailable in hardened/private browser contexts.  The
+      // Gateway handoff remains authoritative and will fail closed if needed.
+    }
     // Keep the WindowProxy so the workspace can offer a deterministic
     // "return" action. Detach the opener immediately after opening so the
     // handoff page cannot retain a reverse-tabnabbing reference.

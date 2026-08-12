@@ -74,6 +74,7 @@
 | D-065 | ACCEPTED（本机实现；公司待复验） | FE-006 统一前端异步交互与工作空间申请状态 | 申请分为 acquire/connect/opened/failed 状态，连接失败不得重复申请租约；成功 handoff 后父页面卸载弹窗；目录/审计 URL 状态、局部刷新、防重复、键盘/焦点和脱敏反馈统一实现。真实浏览器 E2E 与公司页面矩阵必须在受控浏览器补验，不能以 jsdom 结果替代。 |
 | D-066 | ACCEPTED（本机实现；公司待验证） | FE-007 采用服务端 Cookie 轮换和独立用户断开语义 | 同源服务端在 redeem/handoff/reconnect 时同时清理 `/` 与 `/guacamole` 的旧 HttpOnly ticket/session 路径并签发 fresh cookie；前端不得接触 `document.cookie`。用户断开只撤销当前 tunnel、保留租约并等待 disconnect witness 进入 `DISCONNECTED`；普通释放、管理员 force-release 和 409 fail-closed 合同不改变。详见 ADR-0052、FE-007 公司 AI 交付说明。 |
 | D-067 | ACCEPTED（本机实现；公司待验证） | FE-007A 采用唯一 handoff 窗口、动态迁移 head、失败 session 回收和无会话安全收口 | 每次 handoff 使用不可预测的唯一窗口名，避免同浏览器复用旧 Guacamole SPA 上下文；readiness 从 Alembic graph 读取唯一非空 head；Gateway 只回收超过 grace 且没有 connect 事实的过期 browser session；断开超时兜底必须同时满足 revoke 成功、无活动 RemoteSession、无 CONNECTED intent，并保留独立审计，不伪造 disconnect witness。首连失败且仍为 LEASED、只有已消费 handoff claim 且无活动事实时，普通释放仅启动同一安全时钟并先进入 RELEASING，不得立即终态。旧 ticket/cross-lease/revoked event 409 继续 fail-closed。详见 ADR-0053。 |
+| D-068 | ACCEPTED（本机实现；公司待验证） | FE-007B 断开后创建新会话并清理 Guacamole SPA 认证上下文 | `DISCONNECTED` 租约的下一次进入必须创建新 pending launch intent；旧 claims/intents 先失效并排队 revoke。`INITIAL_REDEEM` 仅对新 `PENDING` intent 允许 `LEASED`/`DISCONNECTED`，旧 intent、旧 ticket、cross-lease、revoked event 继续 409。handoff 前只删除 `localStorage.GUAC_AUTH_TOKEN`，前端不得接触 `document.cookie`。详见 ADR-0054。 |
 
 ## 待决策事项
 

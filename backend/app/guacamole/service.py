@@ -606,6 +606,14 @@ def launch_lease(
             )
             .order_by(GuacamoleLaunchIntent.updated_at.desc())
         )
+        pending = session.scalar(
+            select(GuacamoleLaunchIntent)
+            .where(
+                GuacamoleLaunchIntent.lease_id == lease.id,
+                GuacamoleLaunchIntent.status == GuacamoleLaunchIntentStatus.PENDING,
+            )
+            .order_by(GuacamoleLaunchIntent.created_at.desc())
+        )
         if active is not None or lease.status == WorkspaceLeaseStatus.IN_USE:
             if latest_connected is None:
                 raise AppError(
@@ -621,27 +629,17 @@ def launch_lease(
                 source_ip=source_ip,
             )
 
-        if lease.status == WorkspaceLeaseStatus.DISCONNECTED and latest_connected is not None:
-            # A disconnected lease remains within the same browser session's
-            # grace window.  Do not let a fresh idempotency key create a second
-            # external launch; callers must reconnect using the original
-            # launch reference and browser cookie.
-            return _replay_intent(
+        if lease.status == WorkspaceLeaseStatus.DISCONNECTED and pending is None:
+            # A new entry after a witnessed disconnect must use a new launch
+            # intent and browser session.  Invalidate the old connected
+            # intent/claims first so a stale ticket cannot be redeemed while
+            # the fresh provider launch is being created.
+            cancel_guacamole_facts(
                 session,
-                lease=lease,
-                intent=latest_connected,
-                user_id=user_id,
-                source_ip=source_ip,
+                lease_id=lease.id,
+                reason="NEW_SESSION_AFTER_DISCONNECT",
+                cancel_connected=True,
             )
-
-        pending = session.scalar(
-            select(GuacamoleLaunchIntent)
-            .where(
-                GuacamoleLaunchIntent.lease_id == lease.id,
-                GuacamoleLaunchIntent.status == GuacamoleLaunchIntentStatus.PENDING,
-            )
-            .order_by(GuacamoleLaunchIntent.created_at.desc())
-        )
         if pending is not None:
             return _replay_intent(
                 session,
@@ -772,7 +770,7 @@ def authorize_launch_claim(
         else GuacamoleLaunchIntentStatus.CONNECTED
     )
     expected_lease_status = (
-        {WorkspaceLeaseStatus.LEASED}
+        {WorkspaceLeaseStatus.LEASED, WorkspaceLeaseStatus.DISCONNECTED}
         if operation == "INITIAL_REDEEM"
         else {WorkspaceLeaseStatus.DISCONNECTED}
     )

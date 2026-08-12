@@ -32,6 +32,9 @@ CATALOG_DIGEST = "a" * 64
 
 
 class _Control:
+    def __init__(self, *, initial_lease_status: str = "LEASED") -> None:
+        self.initial_lease_status = initial_lease_status
+
     def authorize(
         self,
         *,
@@ -47,7 +50,11 @@ class _Control:
             lease_id=lease_id,
             launch_reference=launch_reference,
             operation=operation,
-            lease_status="LEASED" if operation == Operation.INITIAL_REDEEM else "DISCONNECTED",
+            lease_status=(
+                self.initial_lease_status
+                if operation == Operation.INITIAL_REDEEM
+                else "DISCONNECTED"
+            ),
             expires_at=now + timedelta(minutes=5),
             claim_expires_at=now + timedelta(seconds=30),
         )
@@ -112,16 +119,34 @@ def _settings(**overrides: object) -> Settings:
     return Settings(**values)
 
 
-def _service(*, store: MemoryStore | None = None, **settings_overrides: object):
+def _service(
+    *,
+    store: MemoryStore | None = None,
+    control: _Control | None = None,
+    **settings_overrides: object,
+):
     configured_store = store or MemoryStore()
     settings = _settings(**settings_overrides)
     service = GatewayService(
         settings,
         store=configured_store,
-        control=_Control(),
+        control=control or _Control(),
         adapter=FakeGuacamoleAdapter("/guacamole/"),
     )
     return service, configured_store
+
+
+def test_initial_redeem_accepts_a_fresh_disconnected_lease_status() -> None:
+    service, _store = _service(control=_Control(initial_lease_status="DISCONNECTED"))
+    _lease_id, launch_reference = _issue(service)
+
+    redirected = service.redeem(
+        launch_reference=launch_reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+
+    assert redirected.location == "/v1/browser/handoff"
 
 
 def _issue(service: GatewayService, *, minutes: int = 5) -> tuple[UUID, str]:

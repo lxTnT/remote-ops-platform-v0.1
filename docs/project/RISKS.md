@@ -76,6 +76,8 @@
 | R-068 | 固定命名 Guacamole 窗口复用旧 SPA 上下文导致 Lease-B 首连409 | 高 | 高 | 公司 r6 同浏览器 Lease-B 4/4 触发 `REVOKED_EVENT_ORDER`，而全新 ticket/session 服务端 connect=200 | FE-007A 每次 handoff 使用唯一窗口名；保留旧 ticket/revoked/cross-lease 409；公司同浏览器首连证据前保持 OPEN | OPEN |
 | R-069 | readiness probe 硬编码旧 Alembic head 导致新迁移空库误报 | 中 | 高 | 包内迁移已到新 revision，但 `validate` 仍比较历史字符串 | FE-007A 从 Alembic migration graph 动态读取全部 heads，并以旧 head 负向回归锁定；公司 `validate` 证据前保持 OPEN | OPEN |
 | R-070 | 失败 handoff 的过期 browser session 滞留，租约无法安全释放 | 高 | 高 | session `active=1` 已超过 expires_at 且无 connect 事实，普通 release 卡在 `RELEASING` | FE-007A 增加 grace 后幂等 reaper；有 connect 事实不回收；无会话超时收口必须有 revoke 成功、无活动 RemoteSession、无 CONNECTED intent 和独立审计；公司 worker/Lease-B 证据前保持 OPEN | OPEN |
+| R-071 | 断开后新 launch 仍重放旧 intent，fresh `INITIAL_REDEEM` 与 `DISCONNECTED` 冲突 | 高 | 高 | r7 公司报告 fresh reconnect 4/4 返回 409；旧 intent/新幂等键路径未形成新 pending intent | FE-007B 先失效旧 claims/intents，再创建新 intent，并为新 PENDING intent 增加受控 DISCONNECTED initial redeem；公司 r8 首连证据前保持 OPEN | OPEN |
+| R-072 | Guacamole SPA origin localStorage 保留旧 GUAC_AUTH_TOKEN | 高 | 高 | r7 同标签页只有人工 removeItem 后首次 connect=200；窗口名和 HttpOnly cookie 轮换不能隔离 origin localStorage | FE-007B handoff 前只删除已知 SPA token，不接触 document.cookie；公司同浏览器无手工清理证据前保持 OPEN | OPEN |
 
 说明：R-057～R-060 属于 FE-004C 的历史风险记录，已由 R-061～R-064 接续管理；历史记录不表示已关闭。R-061～R-064 只有在公司 FE-005/r5 取得脱敏现场证据后才能分别关闭，个人电脑测试不能替代该证据。R-068～R-070 由 FE-007A 接续，r6 现场结论和临时修改不能关闭这些风险。
 
@@ -120,9 +122,9 @@ r1 已证明八镜像离线部署、同源 Nginx 和正式 Vue 到 RDP 的核心
 
 ## 2026-08-12：FE-007A 二次申请与失败会话风险
 
-R-068～R-070 保持 `OPEN / COMPANY_PENDING`：FE-005 r6 已证明固定命名窗口会复用旧
+R-068～R-072 保持 `OPEN / COMPANY_PENDING`：FE-005 r6 已证明固定命名窗口会复用旧
 Guacamole SPA 上下文，readiness 仍比较旧 migration head，失败 handoff 会留下过期 active
 browser session。FE-007A 已在个人电脑增加唯一窗口名、动态 Alembic heads、无 connect 事实
 reaper 和受约束的无会话安全收口；旧 ticket/cross-lease/revoked event 409 以及无 witness
-fail-closed 不变。Docker/JAR/Compose/真实浏览器/worker/MySQL 证据仍待补验；不得使用
+fail-closed 不变；r7 又确认新 intent 状态冲突和 SPA token 残留，已转 FE-007B。Docker/JAR/Compose/真实浏览器/worker/MySQL 证据仍待补验；不得使用
 document.cookie、无痕窗口、包外脚本或放宽 409 规避这些风险。

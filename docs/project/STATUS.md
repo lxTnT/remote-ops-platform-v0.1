@@ -2,8 +2,8 @@
 
 更新时间：2026-08-12
 总体状态：Phase 0 PASS WITH FOLLOW-UP（已退出）
-当前阶段：Phase 2 — FE-007A 二次申请首连与失败会话清理（本机实现/门禁进行中；公司浏览器/Guacamole证据待验）
-健康度：黄色（FE-007A需完成全量门禁、冻结和r7公司补验；发布状态以冻结提交和包内绑定证据为准）
+当前阶段：Phase 2 — FE-007B 断开后新会话与 Guacamole SPA 认证上下文修复（本机实现/门禁进行中；公司浏览器/Guacamole证据待验）
+健康度：黄色（FE-007B需完成全量门禁、冻结和r8公司补验；发布状态以冻结提交和包内绑定证据为准）
 
 ## 已完成
 
@@ -61,10 +61,10 @@
 
 ## 下一步
 
-1. FE-007A 已完成本机实现和代码门禁；全量审查、Docker/JAR/Manifest 绑定和唯一 r7 包必须在本冻结提交上完成。
-2. r6 已因 FE-007A 源码变化失效；在 r7 冻结前不得执行或传输 `FE-005-remote-ops-v0.5.0-r6.zip`。
-3. r7 按本冻结提交生成后，公司按 FE-007A 手册复验同浏览器 Lease-A→Lease-B、旧 ticket 409、reaper、无会话安全收口、真实 tunnel close/disconnect witness 和 rollback/redeploy。
-4. 全部补验 PASS 后关闭 FE-007A，并校准 FE-005A、FE-006、FE-007 及 FE-002、P2-004、FE-003、FE-004 系列的现场状态。
+1. FE-007B 已完成首轮红绿修复；需完成全量门禁、双轴审查、Docker/JAR/Manifest 绑定和唯一 r8 包冻结。
+2. r7 已因公司 DEF-13/DEF-14 失败作废；在 r8 冻结前不得执行或传输 `FE-005-remote-ops-v0.5.0-r7.zip`。
+3. r8 按本冻结提交生成后，公司按 FE-007B 手册复验同浏览器断开→新 launch/redeem→首次 connect、旧 ticket 409、reaper、无会话安全收口和 rollback/redeploy。
+4. 全部补验 PASS 后关闭 FE-007B，并校准 FE-005A、FE-006、FE-007 及 FE-002、P2-004、FE-003、FE-004 系列的现场状态。
 5. 正式上架后执行换 IP 强制复验，并在医院联调前关闭 D-024 所列 FOLLOW_UP 门禁和 R-045/R-048 证书例外。
 
 本轮验证安排已固化到 `docs/development/P2-CONTROLLED-VALIDATION-PLAN.md`，执行顺序为：交付包/数据库 → Proxmox只读状态 → Guacamole会话闭环。当前默认 Guacamole provider 未接入受控 gateway 时必须保持 fail-closed，不能把无配置或 Fake 结果写成真实连接通过。
@@ -140,13 +140,13 @@ r3 公司补验已通过部署门禁和首次连接，但 DEF-2/3/5/6、Lookup �
 
 本机门禁：Backend 231 passed/11 skipped；Gateway 56 passed/2 skipped；Frontend 64 passed；Ruff、format、mypy、typecheck、lint、build、Java Maven、MySQL 8.4 生命周期探针和部署静态/负向门禁均 PASS。当前状态为 `LOCAL_DONE / COMPANY_PENDING`。
 
-该状态仅是 FE-004D 的历史本机结论。FE-005/FE-007/FE-007A 后续源码提交使 r4/r5/r6 物料全部失效，不得继续部署；当前唯一可用入口是与冻结 SHA、镜像 Manifest、JAR 和外层 SHA 绑定的 FE-005/r7。
+该状态仅是 FE-004D 的历史本机结论。FE-005/FE-007/FE-007A 后续源码提交使 r4/r5/r6 物料全部失效，不得继续部署；当前唯一可用入口是与冻结 SHA、镜像 Manifest、JAR 和外层 SHA 绑定的 FE-005/r8。
 
 ## FE-005 当前权威状态（2026-08-11）
 
 FE-005 已完成范围确认、红测、实现和本机门禁：医院同步不再读取或解析区域，历史 `hospitals.region` 保留但不覆盖；API 和正式前端仅按医院名称包含搜索，唯一标识仅作只读消歧；目录、详情和同步管理页不再展示区域。旧 `.env` 的 `region` 映射键兼容加载但忽略，新模板不包含该键。
 
-后端 212 passed/11 skipped，前端 67 passed，Ruff、format、mypy、typecheck、lint、build、PowerShell 5.1 静态合同和 diff-check 均通过；该记录是 FE-005 历史本机结论，当前由 FE-007A 接续。r4/r5/r6 物料均因后续源码变化作废；公司补验必须使用最新冻结的 FE-005/r7，确认同步、API 响应、浏览器名称搜索、同名医院和回滚结果；不得以旧包或现场临时修改替代证据。
+后端 212 passed/11 skipped，前端 67 passed，Ruff、format、mypy、typecheck、lint、build、PowerShell 5.1 静态合同和 diff-check 均通过；该记录是 FE-005 历史本机结论，当前由 FE-007B 接续。r4/r5/r6/r7 物料均因后续源码变化或公司失败作废；公司补验必须使用最新冻结的 FE-005/r8，确认同步、API 响应、浏览器名称搜索、同名医院和回滚结果；不得以旧包或现场临时修改替代证据。
 
 ### FE-005A 当前状态（2026-08-12）
 
@@ -160,10 +160,10 @@ FE-006 当前为 `LOCAL_GATES_PASS / COMPANY_PENDING`。医院详情申请弹窗
 
 - 完成 P2-001 本地实现、审查、自动化验证及公司 MySQL 8.4 现场门禁。
 - P2-003 已完成 r10 公司洁净验收，保持 r10 证据和运行目录可追溯；R-045/R-048 跟踪受信任证书部署后移除 `ignore-cert`。FE-004D r4 已因 FE-005 源码变化作废，当前由 FE-005/FE-005A/FE-006 统一冻结唯一交付包。
-- FE-005A/FE-006/FE-007 已完成各自本机范围；FE-007A 正在收口 r6 现场发现的二次申请首连、readiness head、失败 session 回收和安全释放兜底。冻结前只允许生成一个 FE-005/r7 包，现场证据前保持 `COMPANY_PENDING`。
+- FE-005A/FE-006/FE-007 已完成各自本机范围；FE-007A r7 公司补验失败后由 FE-007B 收口二次申请新 intent 和 SPA 认证上下文。冻结前只允许生成一个 FE-005/r8 包，现场证据前保持 `COMPANY_PENDING`。
 - 持续维护 D-024 FOLLOW-UP、P2-002/P2-003 外部适配器门禁和正式上架网络复验清单。
 
-FE-004C 的 R-057～R-060 为历史风险记录，已由 FE-004D 的 R-061～R-064 接续管理；它们并非因本机测试而关闭。FE-004D r4、FE-005 r5、FE-007 r6 物料因后续源码变化作废；FE-005 的同步、名称搜索、无区域页面和 FE-007/FE-007A 会话闭环均须以最新 r7 脱敏现场证据关闭。
+FE-004C 的 R-057～R-060 为历史风险记录，已由 FE-004D 的 R-061～R-064 接续管理；它们并非因本机测试而关闭。FE-004D r4、FE-005 r5、FE-007 r6、FE-007A r7 物料因后续源码变化或公司失败作废；FE-005 的同步、名称搜索、无区域页面和 FE-007/FE-007A/FE-007B 会话闭环均须以最新 r8 脱敏现场证据关闭。
 
 ## FE-004C 历史状态（已被 FE-004D 取代）
 
@@ -186,7 +186,7 @@ FE-007 的基础行为由 FE-007A 统一补验；公司不得继续执行 r6，�
 刷新后的断开按钮、IN_USE 释放保护、连接失败恢复以及 UX-1/UX-4/UX-5/UX-14；不得用
 无痕窗口、手工 Cookie、包外脚本或放宽 409 代替证据。
 
-## FE-007A 当前权威状态（2026-08-12）
+## FE-007A 历史状态（2026-08-12，已被 FE-007B 接续）
 
 FE-007A 针对 r6 的三项现场缺陷补充修复：handoff 窗口名每次唯一，避免同名 Guacamole
 SPA 上下文复用；readiness probe 从当前 Alembic migration graph 解析 heads；Gateway
@@ -195,10 +195,23 @@ worker 只回收超过 grace 且没有 connect 事实的过期 browser session�
 独立审计动作，绝不伪造 disconnect witness。旧 ticket、cross-lease、revoked event 的
 409 fail-closed 规则保持不变。
 
-当前状态为 `LOCAL_GATES_PASS / COMPANY_PENDING`。交付物有效性只以同一冻结 SHA 的包内绑定证据
-核对；Backend/Gateway/Frontend 最终门禁数字以冻结提交报告为准。公司同浏览器/Compose/
-Guacamole/MySQL 证据仍待完成。权威
-当前冻结前复跑摘要：Backend 223 passed/11 skipped；Gateway 67 passed/2 skipped；Frontend 89 passed。
-任务、ADR、报告和执行入口分别见 [FE-007A 任务书](../tasks/FE-007A-二次申请首连与失败会话清理.md)、
-[ADR-0053](../adr/ADR-0053-FE-007A二次申请与失败会话清理.md)、[验收矩阵](../reports/FE-007A-验收矩阵.md)
-和 [公司补验手册](../development/FE-007A-公司补验执行手册.md)。
+当前状态为 `HISTORICAL / COMPANY_FAIL / SUPERSEDED_BY_FE-007B`。r7 公司回传确认部署门禁通过，
+但同标签页 Lease-B 首连 4/4 失败、fresh reconnect 仍 409；后续修复见 FE-007B。权威
+本机摘要：Backend 223 passed/11 skipped；Gateway 67 passed/2 skipped；Frontend 89 passed。
+任务、ADR、报告和执行入口仅作为历史证据保留；当前入口见 FE-007B。
+
+## FE-007B 当前权威状态（2026-08-12）
+
+FE-005 r7 公司报告已把剩余问题收敛为两条可复现缺陷：断开后新 launch/redeem 仍沿用旧
+CONNECTED intent，导致 `INITIAL_REDEEM` 与 `DISCONNECTED` 状态冲突；Guacamole SPA 的
+`localStorage.GUAC_AUTH_TOKEN` 跨窗口/租约保留，导致旧 revoked ticket 上下文被复用。FE-007B
+已补红测并完成最小修复：断开后旧 claims/intents 先失效并排队 revoke，再创建新 pending intent；
+新 intent 的 initial redeem 受控允许 `DISCONNECTED`；handoff 前只清理该 SPA token，不接触
+`document.cookie`，旧票据/跨租约/撤销事件 409 保持不变。
+
+当前状态为 `LOCAL_GATES_PASS / PACKAGE_PENDING / COMPANY_PENDING`；冻结后唯一包为
+`FE-005-remote-ops-v0.5.0-r8.zip`。任务、ADR、报告和执行入口分别见
+[FE-007B 任务书](../tasks/FE-007B-断开后新会话与Guacamole认证上下文修复.md)、
+[ADR-0054](../adr/ADR-0054-FE-007B断开后新会话与SPA认证上下文.md)、
+[验收矩阵](../reports/FE-007B-验收矩阵.md)和
+[公司补验手册](../development/FE-007B-r8公司补验执行手册.md)。

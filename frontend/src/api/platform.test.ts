@@ -4,10 +4,20 @@ import { platformApi, setSessionExpiredHandler } from './platform'
 
 afterEach(() => {
   setSessionExpiredHandler(null)
+  window.localStorage.removeItem('GUAC_AUTH_TOKEN')
   vi.unstubAllGlobals()
 })
 
 describe('browser handoff', () => {
+  it('clears the Guacamole SPA auth token before opening a fresh handoff', () => {
+    window.localStorage.setItem('GUAC_AUTH_TOKEN', 'revoked-token-redacted')
+    const handoff = { closed: false } as Window
+    vi.stubGlobal('open', vi.fn().mockReturnValue(handoff))
+
+    expect(platformApi.openBrowserHandoff()).toBe(handoff)
+    expect(window.localStorage.getItem('GUAC_AUTH_TOKEN')).toBeNull()
+  })
+
   it('opens each same-origin handoff in a fresh named tab context', () => {
     const handoff = { closed: false } as Window
     const secondHandoff = { closed: false } as Window

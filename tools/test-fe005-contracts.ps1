@@ -41,16 +41,15 @@ Require $packageBuilder "ReleaseFamily = 'FE-004'" 'release family selector'
 Require $packageBuilder 'FE-005-\*\.md' 'FE-005 task inclusion'
 Require $packageBuilder 'FE-005A-\*\.md' 'FE-005A diagnostic task inclusion'
 Require $packageBuilder 'FE-006-\*\.md' 'FE-006 interaction task inclusion'
-Require $packageBuilder 'FE-007-\*\.md' 'FE-007 disconnect task inclusion'
-Require $packageBuilder 'FE-007A-\*\.md' 'FE-007A recovery task inclusion'
+Require $packageBuilder 'FE-007B-\*\.md' 'FE-007B recovery task inclusion'
 Require $packageBuilder 'ADR-0047-\*\.md' 'frontend deployment ADR inclusion'
 Require $packageBuilder 'ADR-0048-\*\.md' 'release lifecycle ADR inclusion'
 Require $packageBuilder 'ADR-0051-\*\.md' 'FE-005 ADR inclusion'
 Require $packageBuilder 'ADR-0052-\*\.md' 'FE-007 ADR inclusion'
-Require $packageBuilder 'ADR-0053-\*\.md' 'FE-007A ADR inclusion'
+Require $packageBuilder 'ADR-0054-\*\.md' 'FE-007B ADR inclusion'
 Require $packageBuilder 'FE-005-remote-ops-v' 'FE-005 package name'
-Require $packageBuilder 'FE-007A-\*\.md first' 'FE-007A current execution entry'
-if ($packageBuilder -match 'Company Ubuntu execution: read docs/development/FE-007-\*\.md first') {
+Require $packageBuilder 'FE-007B-\*\.md first' 'FE-007B current execution entry'
+if ($packageBuilder -match 'Company Ubuntu execution: read docs/development/FE-007A-\*\.md first') {
     throw 'package README must not direct operators to historical FE-007 first'
 }
 Require $compose 'GATEWAY_BROWSER_SESSION_REAP_GRACE_SECONDS: \$\{GATEWAY_BROWSER_SESSION_REAP_GRACE_SECONDS' 'worker reaper grace configuration'
@@ -62,27 +61,23 @@ $diagnosticTasks = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/tasks') -
 $diagnosticRunbooks = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/development') -Filter 'FE-005A-*.md' -File)
 $interactionTasks = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/tasks') -Filter 'FE-006-*.md' -File)
 $interactionRunbooks = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/development') -Filter 'FE-006-*.md' -File)
-$disconnectTasks = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/tasks') -Filter 'FE-007-*.md' -File)
-$disconnectRunbooks = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/development') -Filter 'FE-007-*.md' -File)
-$recoveryTasks = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/tasks') -Filter 'FE-007A-*.md' -File)
-$recoveryRunbooks = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/development') -Filter 'FE-007A-*.md' -File)
+$recoveryTasks = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/tasks') -Filter 'FE-007B-*.md' -File)
+$recoveryRunbooks = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/development') -Filter 'FE-007B-*.md' -File)
 $adrs = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/adr') -Filter 'ADR-0051-*.md' -File)
-$recoveryAdrs = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/adr') -Filter 'ADR-0053-*.md' -File)
+$recoveryAdrs = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/adr') -Filter 'ADR-0054-*.md' -File)
 $reports = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/reports') -Filter 'FE-005-*.md' -File)
 $diagnosticReports = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/reports') -Filter 'FE-005A-*.md' -File)
 $interactionReports = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/reports') -Filter 'FE-006-*.md' -File)
-$disconnectReports = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/reports') -Filter 'FE-007-*.md' -File)
-$recoveryReports = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/reports') -Filter 'FE-007A-*.md' -File)
+$recoveryReports = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/reports') -Filter 'FE-007B-*.md' -File)
 if ($taskFiles.Count -ne 1 -or $runbooks.Count -ne 1 -or $diagnosticTasks.Count -ne 1 -or
     $diagnosticRunbooks.Count -ne 1 -or $interactionTasks.Count -ne 1 -or
-    $interactionRunbooks.Count -ne 1 -or $disconnectTasks.Count -ne 1 -or
-    $disconnectRunbooks.Count -ne 1 -or $recoveryTasks.Count -ne 1 -or
+    $interactionRunbooks.Count -ne 1 -or $recoveryTasks.Count -ne 1 -or
     $recoveryRunbooks.Count -ne 1 -or $adrs.Count -ne 1 -or $recoveryAdrs.Count -ne 1 -or $reports.Count -ne 1 -or
     $diagnosticReports.Count -ne 1 -or $interactionReports.Count -ne 1 -or
-    $disconnectReports.Count -ne 1 -or $recoveryReports.Count -ne 1) {
-    throw 'FE-005, FE-005A, FE-006, FE-007 and FE-007A task/runbook/report candidates plus ADR must be unique'
+    $recoveryReports.Count -ne 1) {
+    throw 'FE-005, FE-005A, FE-006 and FE-007B task/runbook/report candidates plus ADR must be unique'
 }
-foreach ($file in @($taskFiles + $runbooks + $diagnosticTasks + $diagnosticRunbooks + $interactionTasks + $interactionRunbooks + $disconnectTasks + $disconnectRunbooks + $recoveryTasks + $recoveryRunbooks + $adrs + $recoveryAdrs + $reports + $diagnosticReports + $interactionReports + $disconnectReports + $recoveryReports)) {
+foreach ($file in @($taskFiles + $runbooks + $diagnosticTasks + $diagnosticRunbooks + $interactionTasks + $interactionRunbooks + $recoveryTasks + $recoveryRunbooks + $adrs + $recoveryAdrs + $reports + $diagnosticReports + $interactionReports + $recoveryReports)) {
     $relative = $file.FullName.Substring($repo.Length + 1)
     & git -C $repo ls-files --error-unmatch -- $relative 2>$null | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "FE-005 documentation is not tracked: $relative" }

@@ -232,7 +232,9 @@ def _validate_authorize_response(
 ) -> None:
     """Bind API authorization facts to the exact launch being redeemed."""
 
-    expected_status = "LEASED" if operation == Operation.INITIAL_REDEEM else "DISCONNECTED"
+    expected_statuses = (
+        {"LEASED", "DISCONNECTED"} if operation == Operation.INITIAL_REDEEM else {"DISCONNECTED"}
+    )
     expires_at = _utc(response.expires_at)
     claim_expires_at = _utc(response.claim_expires_at)
     launch_expires_at = _utc(launch.expires_at)
@@ -240,7 +242,7 @@ def _validate_authorize_response(
         response.lease_id != launch.lease_id
         or response.launch_reference != launch.launch_reference
         or response.operation != operation
-        or response.lease_status != expected_status
+        or response.lease_status not in expected_statuses
         or expires_at <= utcnow()
         or expires_at > launch_expires_at + timedelta(seconds=2)
         or claim_expires_at <= utcnow()
