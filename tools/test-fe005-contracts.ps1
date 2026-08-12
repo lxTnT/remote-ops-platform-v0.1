@@ -97,6 +97,7 @@ if ($recoveryRunbookText -notmatch 'OLD_IDEMPOTENCY_KEY=GUACAMOLE_NEW_INTENT_REQ
 $lifecycleRunbookText = if ($lifecycleRunbooks.Count -eq 1) { Get-Content -Raw -LiteralPath $lifecycleRunbooks[0].FullName } else { '' }
 if ($lifecycleRunbookText -notmatch 'SESSION_STATUS_REQUESTS=PASS\|FAIL\|PENDING' -or
     $lifecycleRunbookText -notmatch 'SERVER_TUNNEL_CLOSE=PASS\|FAIL\|PENDING' -or
+    $lifecycleRunbookText -notmatch 'TAB_SWITCH_PROMPT=PASS\|FAIL\|PENDING' -or
     $lifecycleRunbookText -notmatch 'AUTO_STATUS_REFRESH=PASS\|FAIL\|PENDING') {
     throw 'FE-007C runbook must include tunnel/status-refresh evidence fields'
 }
