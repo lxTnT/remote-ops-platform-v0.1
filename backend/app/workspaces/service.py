@@ -1359,6 +1359,11 @@ def expire_due_leases(session: Session, *, now: datetime | None = None) -> int:
             continue
         if _active_session_exists(session, lease.id):
             continue
+        # A committed handoff or CONNECTED intent is a positive external-session
+        # fact even before the listener has persisted RemoteSession.  Keep the
+        # lease fail-closed while its connect event may still be in flight.
+        if _external_session_may_exist(session, lease.id):
+            continue
         instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
         assert instance is not None
         lease.status = WorkspaceLeaseStatus.EXPIRED

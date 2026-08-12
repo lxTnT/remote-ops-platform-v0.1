@@ -116,6 +116,10 @@ if ($lifecycleRunbookText -notmatch 'SESSION_STATUS_REQUESTS=PASS\|FAIL\|PENDING
     throw 'FE-007C runbook must include tunnel/status-refresh evidence fields'
 }
 $listenerRunbookText = if ($listenerRunbooks.Count -eq 1) { Get-Content -Raw -LiteralPath $listenerRunbooks[0].FullName } else { '' }
+if ($listenerRunbookText -notmatch 'HISTORICAL / SUPERSEDED_BY_FE-007E' -or
+    $listenerRunbookText -match '当前入口') {
+    throw 'FE-007D runbook must be historical and cannot remain a current execution entry'
+}
 if ($listenerRunbookText -notmatch 'LISTENER_REGISTERED=PASS\|FAIL' -or
     $listenerRunbookText -notmatch 'ZIP_ENTRY_EXTRACTION=PASS\|FAIL' -or
     $listenerRunbookText -notmatch 'SESSION_STATUS_REQUESTS=PASS\|FAIL\|PENDING') {

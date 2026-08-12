@@ -169,7 +169,7 @@ void load()
   <StatePanel
     v-if="user.role !== 'ADMIN'"
     title="无权查看同步状态"
-    message="仅管理员可以查看同步批次和触发同步。"
+    message="仅管理员可以查看同步批次；同步由受控 sync-worker 执行。"
   />
   <template v-else>
     <section class="content-section" aria-labelledby="sync-title">
@@ -196,7 +196,7 @@ void load()
       <StatePanel
         v-else-if="state === 'forbidden'"
         title="无权查看同步状态"
-        message="仅管理员可以查看同步批次和触发同步。"
+        message="仅管理员可以查看同步批次；同步由受控 sync-worker 执行。"
         action-label="重试"
         @retry="load"
       />

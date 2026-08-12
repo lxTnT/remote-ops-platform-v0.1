@@ -19,6 +19,10 @@ from app.db.base import Base
 from app.db.models import (
     AuditLog,
     EnvironmentType,
+    GuacamoleLaunchClaim,
+    GuacamoleLaunchIntent,
+    GuacamoleLaunchIntentStatus,
+    GuacamoleRevokeOutbox,
     Hospital,
     ProxmoxStatus,
     RemoteEnvironment,
@@ -595,6 +599,64 @@ def test_active_session_is_not_expired_and_disconnect_grace_is_enforced(workspac
         assert expire_due_leases(session) == 1
         session.commit()
         assert session.get(WorkspaceLease, lease_id).status == WorkspaceLeaseStatus.EXPIRED
+
+
+@pytest.mark.parametrize(
+    "fact_kind", ["committed_claim", "consumed_claim", "connected_intent"]
+)
+def test_expiry_blocks_when_handoff_fact_may_still_be_in_flight(
+    workspace_db, fact_kind: str
+) -> None:
+    operator, _admin, environment, instance, _ = _seed(workspace_db)
+    now = utcnow()
+    with workspace_db() as session:
+        lease = WorkspaceLease(
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.LEASED,
+            started_at=now - timedelta(hours=2),
+            expected_end_at=now - timedelta(minutes=1),
+        )
+        session.add(lease)
+        session.flush()
+        session.add(WorkspaceLeaseSlot(workspace_instance_id=instance.id, lease_id=lease.id))
+        session.get(WorkspaceInstance, instance.id).status = WorkspaceInstanceStatus.LEASED
+        if fact_kind in {"committed_claim", "consumed_claim"}:
+            session.add(
+                GuacamoleLaunchClaim(
+                    lease_id=lease.id,
+                    launch_reference=f"remote-launch:{uuid.uuid4()}",
+                    redeem_attempt_id=uuid.uuid4(),
+                    operation="INITIAL_REDEEM",
+                    state="COMMITTED" if fact_kind == "committed_claim" else "CONSUMED",
+                    claim_expires_at=now + timedelta(minutes=5),
+                    browser_session_digest="redacted-browser-session-digest",
+                )
+            )
+        else:
+            session.add(
+                GuacamoleLaunchIntent(
+                    lease_id=lease.id,
+                    idempotency_key_hash="redacted-idempotency-hash",
+                    request_fingerprint="redacted-request-fingerprint",
+                    connection_id="redacted-connection-id",
+                    launch_reference=f"remote-launch:{uuid.uuid4()}",
+                    status=GuacamoleLaunchIntentStatus.CONNECTED,
+                    expires_at=now + timedelta(minutes=5),
+                )
+            )
+        session.commit()
+        lease_id = lease.id
+
+    with workspace_db() as session:
+        assert expire_due_leases(session, now=now) == 0
+        lease = session.get(WorkspaceLease, lease_id)
+        assert lease is not None and lease.status == WorkspaceLeaseStatus.LEASED
+        instance = session.get(WorkspaceInstance, instance.id)
+        assert instance is not None and instance.status == WorkspaceInstanceStatus.LEASED
+        assert session.get(WorkspaceLeaseSlot, instance.id) is not None
+        assert session.scalars(select(GuacamoleRevokeOutbox)).all() == []
 
 
 def test_expire_rechecks_expected_end_after_lease_lock(workspace_db, monkeypatch) -> None:

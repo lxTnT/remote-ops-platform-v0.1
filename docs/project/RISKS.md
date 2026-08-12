@@ -115,7 +115,7 @@ Lint、格式和构建已通过，但真实浏览器、焦点、window.open、�
 
 FE-007D/r10 公司回传已关闭其核心 Listener、tunnel close、disconnect witness、rollback/redeploy
 证据，但没有关闭纯 `LEASED` 到期调度、revoke 消费后旧事实负测、API worker-only 同步和 FE-006
-真实浏览器矩阵。R-075～R-078 由 FE-007E 接续，均保持 OPEN；本机 Backend 225/11、Gateway
+真实浏览器矩阵。R-075～R-078 由 FE-007E 接续，均保持 OPEN；本机 Backend 228/11、Gateway
 69/2、Frontend 92 仅说明离线实现门禁，不替代公司窗口、到期、sync-now 或 Chrome 证据。
 
 ## 2026-08-11：FE-004 唯一包生成后的风险覆盖

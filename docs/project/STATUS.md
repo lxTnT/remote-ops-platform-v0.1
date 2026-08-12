@@ -263,7 +263,7 @@ revoke-worker 周期；在 revoke 消费后固定旧 Ticket/旧幂等键的新�
 “释放中（自动清理）”，与真实 `IN_USE + disconnect_requested_at` 的“断开中”分开。新标签页
 和“我的会话”断开按钮设计保持不变，服务端不承诺强制关闭浏览器标签页。
 
-本机代码门禁当前为 Backend 225 passed/11 skipped、Gateway 69 passed/2 skipped、Frontend
+本机代码门禁当前为 Backend 228 passed/11 skipped、Gateway 69 passed/2 skipped、Frontend
 92 passed；Ruff、mypy、typecheck、lint、Prettier、build 和 FE-005 PowerShell 5.1 合同已通过。
 真实到期窗口、旧票据消费后负测、sync-now、Chrome/Guacamole/焦点矩阵和 rollback/redeploy
 仍为 `COMPANY_PENDING`，不能用本机测试替代。
