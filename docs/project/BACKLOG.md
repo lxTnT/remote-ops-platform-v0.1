@@ -92,7 +92,7 @@ Phase 0已按D-024退出：
 | FE-006 | P1 | 前端交互一致性与工作空间申请闭环 | 前端/公司浏览器执行任务 | LOCAL_GATES_PASS / COMPANY_PENDING | 申请弹窗卸载、连接重试、目录/审计恢复、局部刷新、防重复和同步轮询已通过本机 84 tests；真实浏览器 E2E、键盘焦点和公司页面矩阵待补验 |
 | FE-007 | P0 | 会话断开、旧 Cookie 轮换与失败恢复闭环 | 前后端/Gateway/Guacamole/公司浏览器执行任务 | HISTORICAL / SUPERSEDED_BY_FE-007A / COMPANY_PENDING | 基础断开、Cookie轮换、IN_USE保护和前端交互已完成；r6候选因FE-007A源码变化失效，当前行为和公司补验由FE-007A接续 |
 | FE-007A | P0 | 二次申请首连与失败会话清理（r7） | 前后端/Gateway/交付/公司浏览器执行任务 | HISTORICAL / COMPANY_FAIL / SUPERSEDED_BY_FE-007B | r7 公司报告确认 Lease-B 首连和 fresh reconnect 失败；保留 readiness/reaper/安全收口历史证据，不再执行 |
-| FE-007B | P0 | 断开后新会话与 Guacamole SPA 认证上下文修复 | 前后端/Gateway/交付/公司浏览器执行任务 | LOCAL_GATES_PASS / PACKAGE_PENDING / COMPANY_PENDING | DEF-13 新 intent/INITIAL_REDEEM 状态冲突和 DEF-14 localStorage token 残留；冻结后生成唯一 FE-005/r8 |
+| FE-007B | P0 | 断开后新会话与 Guacamole SPA 认证上下文修复 | 前后端/Gateway/交付/公司浏览器执行任务 | LOCAL_GATES_PASS / COMPANY_PENDING | DEF-13 新 intent/INITIAL_REDEEM 状态冲突和 DEF-14 localStorage token 残留；交付须绑定同一冻结 SHA 的 FE-005/r8 物料 |
 
 ## 待用户提供
 

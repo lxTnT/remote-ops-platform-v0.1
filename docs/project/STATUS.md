@@ -209,8 +209,9 @@ CONNECTED intent，导致 `INITIAL_REDEEM` 与 `DISCONNECTED` 状态冲突；Gua
 新 intent 的 initial redeem 受控允许 `DISCONNECTED`；handoff 前只清理该 SPA token，不接触
 `document.cookie`，旧票据/跨租约/撤销事件 409 保持不变。
 
-当前状态为 `LOCAL_GATES_PASS / PACKAGE_PENDING / COMPANY_PENDING`；冻结后唯一包为
-`FE-005-remote-ops-v0.5.0-r8.zip`。任务、ADR、报告和执行入口分别见
+当前状态为 `LOCAL_GATES_PASS / COMPANY_PENDING`；FE-007B 的交付必须以同一冻结 SHA
+绑定 `FE-005-remote-ops-v0.5.0-r8.zip`、镜像 Manifest、JAR、SOURCE-COMMIT 和外层 SHA。
+任务、ADR、报告和执行入口分别见
 [FE-007B 任务书](../tasks/FE-007B-断开后新会话与Guacamole认证上下文修复.md)、
 [ADR-0054](../adr/ADR-0054-FE-007B断开后新会话与SPA认证上下文.md)、
 [验收矩阵](../reports/FE-007B-验收矩阵.md)和
