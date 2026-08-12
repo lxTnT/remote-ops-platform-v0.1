@@ -206,3 +206,27 @@ def test_scheduled_worker_survives_iteration_failures(monkeypatch, caplog) -> No
         revoke_worker.run_scheduled_revoke_worker()
     assert "secret configuration detail" not in caplog.text
     assert "RuntimeError" in caplog.text
+
+
+def test_worker_iteration_expires_due_leases_before_delivery(revoke_db, monkeypatch) -> None:
+    calls: list[str] = []
+
+    def fake_expire(session: Session, *, now=None) -> int:
+        calls.append("expire")
+        return 1
+
+    def fake_revoke(session: Session, provider, *, settings, now=None, owner=None):
+        calls.append("revoke")
+        return None
+
+    monkeypatch.setattr(revoke_worker, "expire_due_leases", fake_expire)
+    monkeypatch.setattr(revoke_worker, "run_revoke_once", fake_revoke)
+
+    with revoke_db() as session:
+        revoke_worker.run_worker_iteration(
+            session,
+            FakeGuacamoleProvider(),
+            settings=_settings(),
+        )
+
+    assert calls == ["expire", "revoke"]

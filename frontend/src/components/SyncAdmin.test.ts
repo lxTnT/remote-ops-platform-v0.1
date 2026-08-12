@@ -83,6 +83,17 @@ describe('SyncAdmin', () => {
     expect(api.triggerSync).not.toHaveBeenCalled()
   })
 
+  it('keeps synchronization worker-only and hides the manual trigger', async () => {
+    const api = baseApi()
+    const wrapper = mount(SyncAdmin, { props: { api, user: admin } })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('受控 sync-worker')
+    expect(wrapper.text()).not.toContain('手动触发同步')
+    expect(wrapper.find('button.primary-button').exists()).toBe(false)
+    expect(api.triggerSync).not.toHaveBeenCalled()
+  })
+
   it('shows related source fields and requests paged error details', async () => {
     const firstPage = Array.from({ length: 8 }, (_, index) => ({
       id: `error-redacted-${index}`,
@@ -264,75 +275,4 @@ describe('SyncAdmin', () => {
     ).toBeDefined()
   })
 
-  it('polls a triggered run until it reaches a terminal status', async () => {
-    const running: SyncRun = {
-      id: 'run-redacted-triggered',
-      provider: 'feishu_base',
-      trigger: 'manual',
-      status: 'RUNNING',
-      started_at: '2026-08-11T00:00:00Z',
-      finished_at: null,
-      records_read: 0,
-      records_created: 0,
-      records_updated: 0,
-      records_deactivated: 0,
-      records_failed: 0,
-      error_code: null,
-    }
-    const succeeded: SyncRun = {
-      ...running,
-      status: 'SUCCEEDED',
-      finished_at: '2026-08-11T00:01:00Z',
-      records_read: 10,
-      records_created: 2,
-    }
-    const listSyncRuns = vi
-      .fn()
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce([running])
-      .mockResolvedValueOnce([succeeded])
-    const api = baseApi({
-      listSyncRuns,
-      triggerSync: vi.fn().mockResolvedValue({ run: running }),
-    })
-    const wrapper = mount(SyncAdmin, { props: { api, user: admin } })
-    await flushPromises()
-
-    await wrapper.get('button.primary-button').trigger('click')
-    await flushPromises()
-
-    expect(listSyncRuns).toHaveBeenCalledTimes(3)
-    expect(wrapper.text()).toContain('成功')
-    expect(wrapper.text()).toContain('同步任务已创建：运行中')
-  })
-
-  it('prevents duplicate manual sync triggers while the request is pending', async () => {
-    let resolveTrigger: (value: {
-      run: { status: SyncRun['status'] }
-    }) => void = () => undefined
-    const triggerSync = vi.fn().mockImplementation(
-      () =>
-        new Promise<{ run: { status: SyncRun['status'] } }>((resolve) => {
-          resolveTrigger = resolve
-        }),
-    )
-    const wrapper = mount(SyncAdmin, {
-      props: { api: baseApi({ triggerSync }), user: admin },
-    })
-    await flushPromises()
-
-    const trigger = wrapper.get('button.primary-button')
-    await trigger.trigger('click')
-    await flushPromises()
-    await trigger.trigger('click')
-
-    expect(triggerSync).toHaveBeenCalledOnce()
-    expect(trigger.attributes('disabled')).toBeDefined()
-
-    resolveTrigger({ run: { status: 'SUCCEEDED' } })
-    await flushPromises()
-    expect(
-      wrapper.get('button.primary-button').attributes('disabled'),
-    ).toBeUndefined()
-  })
 })

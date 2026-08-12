@@ -61,6 +61,7 @@ class Settings(BaseSettings):
     admin_feishu_user_ids: list[str] = []
     workspace_lease_ttl_seconds: int = Field(default=14_400, ge=60, le=86_400)
     workspace_disconnect_grace_seconds: int = Field(default=900, ge=60, le=86_400)
+    workspace_expiry_scan_interval_seconds: int = Field(default=5, ge=1, le=3600)
     workspace_renewal_max_seconds: int = Field(default=86_400, ge=60, le=172_800)
     proxmox_api_base_url: AnyHttpUrl | None = None
     proxmox_api_token: SecretStr | None = None

@@ -13,7 +13,6 @@ from sqlalchemy.pool import StaticPool
 
 from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
-from app.api.sync import get_feishu_base_provider
 from app.core.config import Settings
 from app.db.base import Base
 from app.db.models import (
@@ -337,9 +336,8 @@ def test_http_provider_reports_provider_not_configured_without_secret_details() 
     assert "secret" not in str(exc_info.value).lower()
 
 
-def test_manual_api_is_admin_only_and_returns_run(sync_context) -> None:
+def test_manual_api_is_admin_only_and_explicitly_worker_only(sync_context) -> None:
     session_factory, settings = sync_context
-    provider = _provider([_record(1)])
     admin = User(
         id=uuid.uuid4(), feishu_user_id="ou-redacted-admin", name="脱敏管理员", role=UserRole.ADMIN
     )
@@ -351,12 +349,10 @@ def test_manual_api_is_admin_only_and_returns_run(sync_context) -> None:
 
     application.dependency_overrides[get_db] = override_db
     application.dependency_overrides[require_admin] = lambda: admin
-    application.dependency_overrides[get_feishu_base_provider] = lambda: provider
     with TestClient(application) as client:
         response = client.post("/api/v1/sync/feishu")
-    assert response.status_code == 200
-    assert response.json()["run"]["records_created"] == 1
-    assert response.json()["run"]["started_at"].endswith("Z")
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "SYNC_WORKER_ONLY"
     assert "脱敏医院-1" not in response.text
 
 

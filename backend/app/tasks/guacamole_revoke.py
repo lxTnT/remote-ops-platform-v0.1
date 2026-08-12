@@ -25,6 +25,7 @@ from app.guacamole.provider import (
     GuacamoleProviderError,
     HttpGuacamoleGatewayProvider,
 )
+from app.workspaces.service import expire_due_leases
 
 READY = "READY"
 IN_FLIGHT = "IN_FLIGHT"
@@ -181,6 +182,8 @@ def run_revoke_once(
         )
         _finalize_safe_no_session_releases(session, now=utcnow())
         return row
+
+
     except Exception as exc:
         with session.begin():
             persisted = session.scalar(
@@ -270,6 +273,25 @@ def run_revoke_once(
         return row
 
 
+def run_worker_iteration(
+    session: Session,
+    provider: GuacamoleProvider,
+    *,
+    settings: Settings,
+    now: datetime | None = None,
+) -> GuacamoleRevokeOutbox | None:
+    """Run one bounded expiry-and-revoke worker iteration.
+
+    Expiry is deliberately performed before outbox delivery so a lease that
+    reaches its expected end is converted into the same durable revoke path
+    as an explicit release.  Both operations remain independently
+    transactional and idempotent.
+    """
+
+    expire_due_leases(session, now=now)
+    return run_revoke_once(session, provider, settings=settings, now=now)
+
+
 def run_scheduled_revoke_worker() -> None:
     """Run the production worker until terminated by the process supervisor."""
 
@@ -284,12 +306,22 @@ def run_scheduled_revoke_worker() -> None:
         # category even when settings are incomplete.
         logging.basicConfig(level=logging.INFO)
     logger.info("GUACAMOLE_REVOKE_WORKER_STARTED")
+    last_expiry_scan: datetime | None = None
     while True:
         try:
             settings = get_settings()
             provider = HttpGuacamoleGatewayProvider(settings)
+            current = utcnow()
             with SessionLocal() as session:
-                run_revoke_once(session, provider, settings=settings)
+                should_scan = (
+                    last_expiry_scan is None
+                    or (current - last_expiry_scan).total_seconds()
+                    >= settings.workspace_expiry_scan_interval_seconds
+                )
+                if should_scan:
+                    expire_due_leases(session, now=current)
+                    last_expiry_scan = current
+                run_revoke_once(session, provider, settings=settings, now=current)
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as exc:

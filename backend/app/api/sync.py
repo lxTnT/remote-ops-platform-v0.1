@@ -22,7 +22,6 @@ from app.api.remote_environments import (
     visible_environments,
 )
 from app.api.schema import ApiModel
-from app.core.config import get_settings
 from app.db.models import (
     Hospital,
     RemoteEnvironment,
@@ -32,16 +31,6 @@ from app.db.models import (
     SyncRunStatus,
     User,
     UserRole,
-)
-from app.sync.provider import (
-    FeishuBaseProvider,
-    FeishuBaseProviderError,
-    HttpFeishuBaseProvider,
-)
-from app.sync.service import (
-    FeishuHospitalSyncService,
-    SyncAlreadyRunning,
-    SyncSourceUnavailable,
 )
 
 router = APIRouter(prefix="/api/v1", tags=["sync"])
@@ -154,13 +143,6 @@ def _hospital_response(
     )
 
 
-def get_feishu_base_provider() -> FeishuBaseProvider:
-    return HttpFeishuBaseProvider(get_settings())
-
-
-BaseProviderDependency = Annotated[FeishuBaseProvider, Depends(get_feishu_base_provider)]
-
-
 @router.get("/hospitals", response_model=HospitalListResponse, summary="List cached hospitals")
 def list_hospitals(
     session: DBSession,
@@ -234,21 +216,13 @@ def get_hospital(
 def trigger_feishu_sync(
     session: DBSession,
     admin: AdminUser,
-    provider: BaseProviderDependency,
 ) -> SyncTriggerResponse:
-    try:
-        service = FeishuHospitalSyncService(session, provider)
-        result = service.sync(trigger="manual", actor_user_id=admin.id)
-    except SyncAlreadyRunning as exc:
-        raise AppError("SYNC_ALREADY_RUNNING", "A Feishu sync is already running", 409) from exc
-    except SyncSourceUnavailable as exc:
-        raise AppError("SYNC_SOURCE_UNAVAILABLE", "Feishu source unavailable", 503) from exc
-    except FeishuBaseProviderError as exc:
-        raise AppError("SYNC_SOURCE_UNAVAILABLE", "Feishu source unavailable", 503) from exc
-    run = session.get(SyncRun, UUID(result.run_id))
-    if run is None:
-        raise AppError("SYNC_RUN_NOT_FOUND", "Sync run not found", 500)
-    return SyncTriggerResponse(run=SyncRunResponse.model_validate(run))
+    del session, admin
+    raise AppError(
+        "SYNC_WORKER_ONLY",
+        "Feishu synchronization is managed by the controlled sync-worker",
+        409,
+    )
 
 
 @router.get("/sync/runs", response_model=list[SyncRunResponse], summary="List sync runs")

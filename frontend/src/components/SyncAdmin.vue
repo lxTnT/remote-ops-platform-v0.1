@@ -35,8 +35,6 @@ const errorPageError = ref('')
 const errorRetryOffset = ref(0)
 const state = ref<'loading' | 'ready' | 'error' | 'forbidden'>('loading')
 const errorMessage = ref('')
-const triggering = ref(false)
-const triggerMessage = ref('')
 const refreshing = ref(false)
 const requestInFlight = ref(false)
 
@@ -59,12 +57,12 @@ function formatDate(value: string | null): string {
   return value ? formatApiDateTime(value) : '进行中'
 }
 
-async function load(allowDuringTrigger = false): Promise<void> {
+async function load(): Promise<void> {
   if (props.user.role !== 'ADMIN') {
     state.value = 'forbidden'
     return
   }
-  if (requestInFlight.value || (triggering.value && !allowDuringTrigger)) return
+  if (requestInFlight.value) return
   requestInFlight.value = true
   const hasVisibleData = runs.value.length > 0 || errors.value.length > 0
   if (!hasVisibleData) state.value = 'loading'
@@ -90,7 +88,7 @@ async function load(allowDuringTrigger = false): Promise<void> {
       state.value = isPermissionError(error) ? 'forbidden' : 'error'
       errorMessage.value = message
     } else {
-      triggerMessage.value = message
+      errorMessage.value = message
     }
   } finally {
     refreshing.value = false
@@ -98,25 +96,8 @@ async function load(allowDuringTrigger = false): Promise<void> {
   }
 }
 
-async function pollRun(runId: string): Promise<void> {
-  if (requestInFlight.value) return
-  requestInFlight.value = true
-  try {
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-      const result = await props.api.listSyncRuns(0, runPageSize)
-      runs.value = result
-      const current = result.find((item) => item.id === runId)
-      if (!current || current.status !== 'RUNNING') return
-      await new Promise((resolve) => window.setTimeout(resolve, 200))
-    }
-    triggerMessage.value = '同步仍在运行，请稍后点击“刷新状态”查看最终结果。'
-  } finally {
-    requestInFlight.value = false
-  }
-}
-
 async function changeRunPage(delta: number) {
-  if (requestInFlight.value || triggering.value || runPageLoading.value) return
+  if (requestInFlight.value || runPageLoading.value) return
   const nextOffset = Math.max(0, runOffset.value + delta * runPageSize)
   requestInFlight.value = true
   runRetryOffset.value = nextOffset
@@ -146,8 +127,7 @@ function retryRunPage() {
 }
 
 async function loadErrorPage(requestedOffset: number) {
-  if (requestInFlight.value || triggering.value || errorPageLoading.value)
-    return
+  if (requestInFlight.value || errorPageLoading.value) return
   errorRetryOffset.value = requestedOffset
   requestInFlight.value = true
   errorPageLoading.value = true
@@ -182,24 +162,6 @@ function retryErrorPage() {
   void loadErrorPage(errorRetryOffset.value)
 }
 
-async function triggerSync() {
-  if (triggering.value || requestInFlight.value) return
-  triggering.value = true
-  triggerMessage.value = ''
-  try {
-    const result = await props.api.triggerSync()
-    triggerMessage.value = `同步任务已创建：${statusLabels[result.run.status]}`
-    await load(true)
-    if (result.run.status === 'RUNNING' && result.run.id) {
-      await pollRun(result.run.id)
-    }
-  } catch (error) {
-    triggerMessage.value = safeErrorMessage(error, '同步触发失败，请稍后重试。')
-  } finally {
-    triggering.value = false
-  }
-}
-
 void load()
 </script>
 
@@ -215,30 +177,21 @@ void load()
         <div>
           <p class="eyebrow">管理员</p>
           <h1 id="sync-title">飞书同步状态</h1>
-          <p class="muted">查看医院主数据同步批次与脱敏失败原因。</p>
+          <p class="muted">
+            查看医院主数据同步批次与脱敏失败原因；同步由受控 sync-worker 执行。
+          </p>
         </div>
-        <button
-          class="primary-button"
-          type="button"
-          :disabled="triggering || refreshing || requestInFlight"
-          @click="triggerSync"
-        >
-          {{ triggering ? '同步中…' : '手动触发同步' }}
-        </button>
       </div>
 
       <button
         class="secondary-button"
         type="button"
-        :disabled="refreshing || triggering || requestInFlight"
+        :disabled="refreshing || requestInFlight"
         @click="() => load()"
       >
         {{ refreshing ? '刷新中…' : '刷新状态' }}
       </button>
 
-      <p v-if="triggerMessage" class="notice" role="status">
-        {{ triggerMessage }}
-      </p>
       <StatePanel v-if="state === 'loading'" title="正在加载同步状态" />
       <StatePanel
         v-else-if="state === 'forbidden'"
@@ -267,7 +220,7 @@ void load()
             <button
               class="secondary-button"
               type="button"
-              :disabled="requestInFlight || triggering"
+              :disabled="requestInFlight"
               @click="retryRunPage"
             >
               重试当前页
@@ -324,7 +277,7 @@ void load()
                   runOffset === 0 ||
                   runPageLoading ||
                   requestInFlight ||
-                  triggering
+                  requestInFlight
                 "
                 @click="changeRunPage(-1)"
               >
@@ -337,7 +290,7 @@ void load()
                   !hasNextRuns ||
                   runPageLoading ||
                   requestInFlight ||
-                  triggering
+                  requestInFlight
                 "
                 @click="changeRunPage(1)"
               >
@@ -359,7 +312,7 @@ void load()
             <button
               class="secondary-button"
               type="button"
-              :disabled="requestInFlight || triggering"
+              :disabled="requestInFlight"
               @click="retryErrorPage"
             >
               重试当前页
@@ -396,7 +349,7 @@ void load()
                   errorOffset === 0 ||
                   errorPageLoading ||
                   requestInFlight ||
-                  triggering
+                  requestInFlight
                 "
                 @click="changeErrorPage(-1)"
               >
@@ -409,7 +362,7 @@ void load()
                   !hasNextErrors ||
                   errorPageLoading ||
                   requestInFlight ||
-                  triggering
+                  requestInFlight
                 "
                 @click="changeErrorPage(1)"
               >

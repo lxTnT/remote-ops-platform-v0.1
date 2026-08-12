@@ -69,7 +69,10 @@ function duration(lease: WorkspaceLease): string {
   return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分钟`
 }
 
-function statusLabel(status: WorkspaceLease['status']): string {
+function statusLabel(lease: WorkspaceLease): string {
+  if (lease.status === 'RELEASING' && !lease.disconnect_requested_at) {
+    return '释放中（自动清理）'
+  }
   return {
     LEASED: '已占用',
     IN_USE: '连接中',
@@ -78,7 +81,7 @@ function statusLabel(status: WorkspaceLease['status']): string {
     RELEASED: '已释放',
     EXPIRED: '已过期',
     FORCE_RELEASED: '已被管理员释放',
-  }[status]
+  }[lease.status]
 }
 
 function canEnter(lease: WorkspaceLease): boolean {
@@ -477,7 +480,7 @@ onBeforeUnmount(() => {
           <span
             :class="['status-pill', `status-${lease.status.toLowerCase()}`]"
           >
-            {{ statusLabel(lease.status) }}
+            {{ statusLabel(lease) }}
           </span>
           <span class="source-state">{{ duration(lease) }}</span>
         </div>

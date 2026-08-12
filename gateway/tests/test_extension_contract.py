@@ -11,6 +11,7 @@ from pydantic import AnyHttpUrl, SecretStr
 from app.adapters import FakeGuacamoleAdapter
 from app.client import EventSendResult
 from app.config import Settings
+from app.errors import GatewayError
 from app.models import BrowserSessionRow, EventRow
 from app.schemas import AuthorizeResponse, CommitResponse, Operation
 from app.security import digest
@@ -990,6 +991,40 @@ def test_extension_event_replay_after_release_returns_existing_event() -> None:
         guacamole_session_id="late-event-tunnel",
     )
     assert replay.event_id == first.event_id
+
+
+def test_old_ticket_new_event_is_rejected_after_revoke() -> None:
+    """Exact event replay may be idempotent; a new old-ticket event stays 409."""
+
+    service, _store, _control, lease_id, launch_reference = _issued_service()
+    redirect = service.redeem(
+        launch_reference=launch_reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+    service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="connect",
+        guacamole_session_id="old-ticket-tunnel",
+    )
+    service.revoke_launch(
+        launch_reference=launch_reference,
+        lease_id=UUID(lease_id),
+        reason="LEASE_RELEASED",
+    )
+
+    with pytest.raises(GatewayError) as error:
+        service.extension_event(
+            raw_ticket=redirect.ticket,
+            browser_session=redirect.browser_session,
+            event_type="connect",
+            guacamole_session_id="old-ticket-new-event",
+        )
+
+    assert getattr(error.value, "code", None) == "GUACAMOLE_SESSION_CONFLICT"
+    assert getattr(error.value, "diagnostic_reason", None) == "REVOKED_EVENT_ORDER"
 
 
 def test_revoked_tunnel_accepts_disconnect_after_durable_connect_event() -> None:

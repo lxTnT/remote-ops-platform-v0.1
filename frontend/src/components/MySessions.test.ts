@@ -303,6 +303,40 @@ describe('MySessions', () => {
     ).toBe(false)
   })
 
+  it('labels a failed handoff release as automatic cleanup instead of disconnecting', async () => {
+    const releasing = {
+      ...activeLease,
+      status: 'RELEASING' as const,
+      disconnect_requested_at: null,
+    }
+    const wrapper = mount(MySessions, {
+      props: {
+        api: apiWith({
+          listMyLeases: vi.fn().mockResolvedValue({
+            items: [releasing],
+            offset: 0,
+            limit: 20,
+            total: 1,
+          }),
+        }),
+        user: operator,
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('释放中（自动清理）')
+    expect(wrapper.text()).not.toContain('断开中…')
+    expect(
+      wrapper
+        .findAll('button')
+        .some((button) =>
+          ['进入工作空间', '重连', '续用 4 小时', '释放'].includes(
+            button.text(),
+          ),
+        ),
+    ).toBe(false)
+  })
+
   it('reuses the reconnect attempt id when a failed connection is retried', async () => {
     const inUseLease = { ...activeLease, status: 'IN_USE' as const }
     const reconnectBrowserSession = vi
