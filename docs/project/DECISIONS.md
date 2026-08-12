@@ -1,6 +1,6 @@
 # 项目决策记录
 
-更新时间：2026-08-12
+更新时间：2026-08-13
 
 状态：`ACCEPTED` / `PROVISIONAL` / `SUPERSEDED`
 
@@ -77,6 +77,7 @@
 | D-068 | ACCEPTED（本机实现；公司待验证） | FE-007B 断开后创建新会话并清理 Guacamole SPA 认证上下文 | `DISCONNECTED` 租约的下一次进入必须创建新 pending launch intent；旧 claims/intents 先失效并排队 revoke。`INITIAL_REDEEM` 仅对新 `PENDING` intent 允许 `LEASED`/`DISCONNECTED`，旧 intent、旧 ticket、cross-lease、revoked event 继续 409。handoff 前只删除 `localStorage.GUAC_AUTH_TOKEN`，前端不得接触 `document.cookie`。详见 ADR-0054。 |
 | D-069 | HISTORICAL / SUPERSEDED_BY_D-070 | FE-007C 由服务端首轮 session-status、共享 handoff 注册表和活动租约刷新收口 r8 DEF-15/DEF-16 | Production Listener 在 connect 后立即查询一次 session-status，再按有界周期轮询；REVOKED/EXPIRED 关闭实际 tunnel，前端窗口只作辅助。handoff Window 引用放在模块级注册表，详情页与会话页共享；RDP 已在新标签页打开时不提供只会聚焦当前平台页的“返回工作空间”按钮，平台页显示标签切换提示；“断开连接/释放”才关闭登记窗口。r9 公司回传证明 Listener 运行时链路仍未可达，历史 UX 结果保留但 r9 不再执行。详见 ADR-0055。 |
 | D-070 | ACCEPTED（本机实现；公司待验证） | FE-007D 监听器可达性与跨平台交付 | 生产扩展必须在注册、事件接收、认证用户凭据回退和首轮 session-status 轮询处输出固定脱敏日志；缺少运行时配置或浏览器 Cookie 时继续 fail-closed，不放宽 409。发布 ZIP 必须显式使用 `/` 条目名并在公司执行 `unzip -t`/条目完整性检查，避免 Windows 反斜杠导致 Ubuntu 跳过文档。详见 ADR-0056。 |
+| D-071 | ACCEPTED（本机实现；公司待验证） | FE-007E 复用 revoke-worker 完成到期清理并收敛同步/旧事实/失败租约语义 | `expire_due_leases` 接入现有 revoke-worker 受控周期，保留活动会话、CONNECTED 事实、revoke 成功和审计 fail-closed 门禁；撤销消费后旧 Ticket/旧幂等键的新事件固定409，精确重复仍可幂等；API 不读取 Feishu Secret，前端不提供即时同步按钮；纯失败 `RELEASING` 显示“释放中（自动清理）”，与真实断开等待区分。新标签页和“我的会话”断开按钮保持现有设计，浏览器现场矩阵另行补验。详见 ADR-0057。 |
 
 ## 待决策事项
 

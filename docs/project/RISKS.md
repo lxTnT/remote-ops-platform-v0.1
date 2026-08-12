@@ -1,6 +1,6 @@
 # 项目风险登记册
 
-更新时间：2026-08-12
+更新时间：2026-08-13
 
 概率/影响：高、中、低
 
@@ -80,6 +80,10 @@
 | R-072 | Guacamole SPA origin localStorage 保留旧 GUAC_AUTH_TOKEN | 高 | 高 | r7 同标签页只有人工 removeItem 后首次 connect=200；窗口名和 HttpOnly cookie 轮换不能隔离 origin localStorage | FE-007B handoff 前只删除已知 SPA token，不接触 document.cookie；公司同浏览器无手工清理证据前保持 OPEN | OPEN |
 | R-073 | Production Listener 首轮 session-status 缺失导致短生命周期 tunnel 不会自动关闭 | 高 | 高 | 公司 r8 记录 session-status 请求数为0，force-release 后仍可操作 RDP | FE-007C 在 connect 后立即执行首轮查询并继续周期轮询；公司以当前 JAR、真实 Compose 和 tunnel close/disconnect witness 验证前保持 OPEN | OPEN |
 | R-074 | 详情页切换会话页后窗口引用和租约状态提示过期 | 中 | 中 | 详情页打开 RDP 后进入“我的会话”看不到可用断开控制，手动刷新才显示最终状态 | FE-007C 使用模块级 handoff 注册表、去除无效返回按钮和活动租约自动刷新；公司浏览器矩阵完成前保持 OPEN | OPEN |
+| R-075 | 纯 LEASED 到期无生产调度导致实例长期占用 | 高 | 高 | `expire_due_leases` 存在但 revoke-worker 未调用，短 TTL 到期后仍保持 LEASED | FE-007E 接入现有 revoke-worker 受控 cadence，保留活动会话/CONNECTED/审计和 revoke 成功门禁；公司真实到期窗口前保持 OPEN | OPEN |
+| R-076 | 旧 Ticket 负测落在 revoke 异步窗口，网络 200 被误判为安全合同放宽 | 高 | 高 | 现场旧事件可能先入队后由 consumer dead-letter，尚未证明消费完成后的新事件 409 | FE-007E 要求先记录 `REVOKE_OUTBOX_CONSUMED=PASS`，再验证旧 Ticket/旧幂等键；精确事件重复仍可幂等，其他新事件固定409 | OPEN |
+| R-077 | API 手动同步必然 503，用户误以为同步故障 | 中 | 中 | Feishu Secret 仅在 sync-worker，API/前端仍暴露即时触发路径 | FE-007E 移除前端按钮，API 返回固定 `SYNC_WORKER_ONLY`，公司只执行 `sync-now`；worker-only 回传前保持 OPEN | OPEN |
+| R-078 | 纯失败租约被 UI 误显示为断开中 | 中 | 中 | 首次 handoff 无 connect 事实时进入 RELEASING，但页面语义可能与用户主动断开混淆 | FE-007E 对无 `disconnect_requested_at` 的 RELEASING 显示“释放中（自动清理）”并禁用进入/续用/重复释放；公司浏览器补验前保持 OPEN | OPEN |
 
 说明：R-057～R-060 属于 FE-004C 的历史风险记录，已由 R-061～R-064 接续管理；历史记录不表示已关闭。R-061～R-064 只有在公司 FE-005/r5 取得脱敏现场证据后才能分别关闭，个人电脑测试不能替代该证据。R-068～R-070 由 FE-007A 接续，R-071～R-072 由 FE-007B 接续；r6/r7/r8 现场结论和临时修改不能关闭当前 R-073～R-074。
 
@@ -106,6 +110,13 @@ FE-005A 的本机结果仅是脱敏诊断和 Gateway SQL 合法双租约顺序�
 JAR/Compose/MySQL 探针和真实 tunnel close 仍由 R-066 跟踪。FE-006 的 84 个前端测试、类型、
 Lint、格式和构建已通过，但真实浏览器、焦点、window.open、返回历史和公司页面矩阵仍由 R-067
 跟踪。两项风险均保持 OPEN，不能用个人电脑证据替代公司回传。
+
+## 2026-08-13：FE-007E 当前风险覆盖
+
+FE-007D/r10 公司回传已关闭其核心 Listener、tunnel close、disconnect witness、rollback/redeploy
+证据，但没有关闭纯 `LEASED` 到期调度、revoke 消费后旧事实负测、API worker-only 同步和 FE-006
+真实浏览器矩阵。R-075～R-078 由 FE-007E 接续，均保持 OPEN；本机 Backend 225/11、Gateway
+69/2、Frontend 92 仅说明离线实现门禁，不替代公司窗口、到期、sync-now 或 Chrome 证据。
 
 ## 2026-08-11：FE-004 唯一包生成后的风险覆盖
 
