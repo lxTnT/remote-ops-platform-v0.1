@@ -5,10 +5,15 @@
 
 ## 决策
 
-1. `DISCONNECTED` 租约的下一次进入是新会话，不复用旧的已连接 launch intent。API 在锁定租约后先取消旧 claims/intents 并排入 revoke，再创建新的 pending intent。
+1. `DISCONNECTED` 租约的下一次进入是新会话，不复用旧的已连接 launch intent。API 在锁定租约后
+   同步取消旧 claims/intents 并排入 revoke，再创建新的 pending intent；Gateway browser ticket 的
+   物理撤销由受控 outbox worker 完成，旧 API intent/claim 在事务提交后立即不可授权，现场必须先
+   观察 worker 消费和固定拒绝结果，不把异步撤销窗口当作旧票据可继续使用的许可。
 2. `INITIAL_REDEEM` 允许 `PENDING` intent 绑定 `LEASED` 或 `DISCONNECTED` 租约；任何 `CONNECTED/EXPIRED/CANCELLED` 旧 intent 仍拒绝。这样只放行新 intent，不放宽旧票据 409。
 3. Guacamole SPA 的 origin 级 `localStorage.GUAC_AUTH_TOKEN` 在每次同源 handoff 前由前端删除。前端不接触 `document.cookie`；HttpOnly cookie 路径轮换和票据签发仍由 Gateway 完成。
 4. 连接顺序必须是：旧 session 见证断开 → 新 launch/reference → 新 initial redeem → 新 browser handoff → 新 connect。任何旧 reference、跨租约或撤销事件保持固定拒绝。
+5. `DISCONNECTED` 后使用上一代已连接/失败/过期 intent 的旧幂等键固定返回
+   `GUACAMOLE_NEW_INTENT_REQUIRED`（409）；只有新幂等键才能创建下一代 pending intent。
 
 ## 拒绝方案
 

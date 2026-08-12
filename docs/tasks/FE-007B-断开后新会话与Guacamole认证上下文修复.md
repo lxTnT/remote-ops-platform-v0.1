@@ -18,6 +18,10 @@ r7 的部署、源码绑定和基础安全门禁通过，但同一浏览器在�
 4. 新 handoff 必须在同一受控浏览器中可完成首次 connect=200，不依赖无痕窗口、手工清理 localStorage、包外脚本或人工放宽 409。
 5. 释放、断开、revoke、无 witness 安全收口和旧 session reaper 的 fail-closed 规则不改变。
 
+补充边界：旧 API intent/claim 在事务提交后立即不可授权；Gateway browser ticket 的物理撤销经受控
+outbox worker 完成。公司补验必须记录 revoke worker 消费后再执行旧票据负向探针，不得把异步撤销
+窗口误判为旧票据可用。
+
 ## 3. 实现范围
 
 - `backend/app/guacamole/service.py`：断开后新 intent、旧事实失效、`INITIAL_REDEEM` 状态守门。
@@ -33,7 +37,7 @@ r7 的部署、源码绑定和基础安全门禁通过，但同一浏览器在�
 | 编号 | 验收项 | 本机门禁 | 公司门禁 |
 | --- | --- | --- | --- |
 | FE007B-01 | `DISCONNECTED` 后 fresh launch/reference 与旧 reference 不同，fresh `INITIAL_REDEEM` 与 connect=200 | Backend red/green + 全量回归 | 同浏览器二次进入 |
-| FE007B-02 | 旧 launch/ticket/replay/cross-lease/revoked event 仍 409/拒绝 | 负向回归 | 旧票据重放矩阵 |
+| FE007B-02 | 旧 launch/ticket/replay/cross-lease/revoked event 仍 409/拒绝；旧幂等键在 DISCONNECTED 后返回 `GUACAMOLE_NEW_INTENT_REQUIRED` | 负向回归 | 旧票据重放矩阵 |
 | FE007B-03 | handoff 前清理 `GUAC_AUTH_TOKEN`，不触碰 `document.cookie` | 前端 red/green + API 门禁 | 同标签页不手工清理仍首次 connect=200 |
 | FE007B-04 | 既有释放、disconnect witness、reaper、无会话安全收口不回归 | Backend/Gateway/Frontend 全量门禁 | Lease-A→Lease-B 完整顺序 |
 | FE007B-05 | 迁移、脚本、敏感扫描、阶段路径、Manifest/JAR/SOURCE/ZIP/SHA 绑定 | 冻结提交后复跑 | 包校验、rollback/redeploy |
