@@ -8,17 +8,25 @@ afterEach(() => {
 })
 
 describe('browser handoff', () => {
-  it('opens the fixed same-origin handoff in a new tab', () => {
+  it('opens each same-origin handoff in a fresh named tab context', () => {
     const handoff = { closed: false } as Window
-    const open = vi.fn().mockReturnValue(handoff)
+    const secondHandoff = { closed: false } as Window
+    const open = vi
+      .fn()
+      .mockReturnValueOnce(handoff)
+      .mockReturnValueOnce(secondHandoff)
     vi.stubGlobal('open', open)
 
     expect(platformApi.openBrowserHandoff()).toBe(handoff)
-    expect(open).toHaveBeenCalledWith(
-      '/v1/browser/handoff',
-      'remote-ops-guacamole',
-    )
+    expect(platformApi.openBrowserHandoff()).toBe(secondHandoff)
+    expect(open).toHaveBeenCalledTimes(2)
+    const firstName = String(open.mock.calls[0]?.[1])
+    const secondName = String(open.mock.calls[1]?.[1])
+    expect(firstName).toMatch(/^remote-ops-guacamole-/)
+    expect(secondName).toMatch(/^remote-ops-guacamole-/)
+    expect(secondName).not.toBe(firstName)
     expect(handoff.opener).toBeNull()
+    expect(secondHandoff.opener).toBeNull()
   })
 
   it('falls back to the current tab when a popup is blocked', () => {

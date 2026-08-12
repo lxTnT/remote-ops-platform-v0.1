@@ -37,6 +37,12 @@ def test_ticket_ttl_cannot_exceed_launch_ttl() -> None:
         _settings(launch_ttl_seconds=120, browser_ticket_ttl_seconds=121)
 
 
+def test_browser_session_reaper_defaults_are_bounded() -> None:
+    settings = _settings()
+    assert settings.browser_session_reap_grace_seconds == 60
+    assert settings.browser_session_reap_interval_seconds == 30
+
+
 @pytest.mark.parametrize(
     "overrides",
     [

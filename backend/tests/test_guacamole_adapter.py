@@ -294,6 +294,87 @@ def test_in_use_ordinary_release_requires_disconnect_witness(guacamole_db) -> No
         assert response.json()["error"]["code"] == "LEASE_DISCONNECT_REQUIRED"
 
 
+def test_failed_handoff_without_remote_session_can_start_safe_disconnect_timeout(
+    guacamole_db,
+) -> None:
+    operator, _other, _admin, environment, instance = _seed(guacamole_db)
+    with guacamole_db() as session:
+        lease = WorkspaceLease(
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.IN_USE,
+            started_at=utcnow(),
+            expected_end_at=utcnow() + timedelta(hours=1),
+        )
+        session.add(lease)
+        session.flush()
+        session.add(
+            # A consumed handoff with no CONNECTED intent models the
+            # browser-side failure: it keeps the external fact pending until
+            # the bounded no-session path is proven safe.
+            GuacamoleLaunchClaim(
+                lease_id=lease.id,
+                launch_reference=f"remote-launch:{uuid.uuid4()}",
+                redeem_attempt_id=uuid.uuid4(),
+                operation="INITIAL_REDEEM",
+                state="CONSUMED",
+                claim_expires_at=utcnow() + timedelta(minutes=5),
+            )
+        )
+        instance.status = WorkspaceInstanceStatus.IN_USE
+        session.commit()
+        lease_id = lease.id
+
+    with _app(
+        guacamole_db,
+        user=operator,
+        provider=FakeGuacamoleProvider(),
+        event_authorized=True,
+    ) as client:
+        requested = client.post(
+            f"/api/v1/leases/{lease_id}/disconnect",
+            json={"idempotency_key": "failed-handoff-disconnect"},
+        )
+        assert requested.status_code == 200, requested.text
+        assert requested.json()["disconnect_requested_at"] is not None
+
+    with guacamole_db() as session:
+        lease = session.get(WorkspaceLease, lease_id)
+        assert lease is not None
+        lease.disconnect_requested_at = utcnow() - timedelta(minutes=3)
+        session.commit()
+
+    with _app(
+        guacamole_db,
+        user=operator,
+        provider=FakeGuacamoleProvider(),
+        event_authorized=True,
+    ) as client:
+        released = client.post(f"/api/v1/leases/{lease_id}/release")
+        assert released.status_code == 200, released.text
+        assert released.json()["status"] == "RELEASING"
+
+    with guacamole_db() as session:
+        delivered = run_revoke_once(
+            session,
+            FakeGuacamoleProvider(),
+            settings=Settings(database_url="sqlite:///ignored"),
+        )
+        assert delivered is not None
+        finalized = session.get(WorkspaceLease, lease_id)
+        assert finalized is not None
+        assert finalized.status == WorkspaceLeaseStatus.RELEASED
+        audit = session.scalar(
+            select(AuditLog).where(
+                AuditLog.object_id == lease_id,
+                AuditLog.action == "LEASE_NO_SESSION_RELEASED",
+            )
+        )
+        assert audit is not None
+        assert audit.change_summary["disconnect_witness"] is False
+
+
 def test_disconnect_requires_lease_owner_and_rejects_a_second_operation_key(guacamole_db) -> None:
     operator, other, _admin, environment, instance = _seed(guacamole_db)
     provider = FakeGuacamoleProvider()

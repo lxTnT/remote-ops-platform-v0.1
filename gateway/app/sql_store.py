@@ -597,6 +597,44 @@ class SqlAlchemyStore:
             )
             session.commit()
 
+    def reap_expired_unconnected_sessions(self, *, now: datetime, grace_seconds: int) -> int:
+        """Deactivate failed browser handoffs without killing known tunnels.
+
+        ``expires_at`` is the authorization bound, not a tunnel lifetime.  A
+        connect outbox fact therefore protects a session from this cleanup;
+        only an expired session with no non-terminal connect event is safe to
+        mark inactive.
+        """
+
+        cutoff = _naive(now - timedelta(seconds=grace_seconds))
+        terminal_states = (EventState.DEAD_LETTER.value, EventState.CANCELLED.value)
+        changed = 0
+        with self.sessions() as session:
+            rows = session.scalars(
+                select(BrowserSessionRow)
+                .where(
+                    BrowserSessionRow.active == 1,
+                    BrowserSessionRow.expires_at <= cutoff,
+                )
+                .with_for_update()
+            ).all()
+            for row in rows:
+                has_connect_fact = session.scalar(
+                    select(EventRow.event_id)
+                    .where(
+                        EventRow.event_type == "connect",
+                        EventRow.lease_id == row.lease_id,
+                        EventRow.launch_reference == row.launch_reference,
+                        EventRow.status.not_in(terminal_states),
+                    )
+                    .limit(1)
+                )
+                if has_connect_fact is None:
+                    row.active = 0
+                    changed += 1
+            session.commit()
+        return changed
+
     def find_connect_event_key(self, *, lease_id: UUID, guacamole_session_id: str) -> str | None:
         with self.sessions() as session:
             row = session.scalar(

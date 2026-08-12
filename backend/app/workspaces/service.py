@@ -196,23 +196,59 @@ def _active_session_exists(session: Session, lease_id: UUID) -> bool:
 def _external_session_may_exist(session: Session, lease_id: UUID) -> bool:
     """Detect accepted handoffs whose connect event may still be in transit."""
 
-    committed_claim = session.scalar(
-        select(GuacamoleLaunchClaim.id)
-        .where(
-            GuacamoleLaunchClaim.lease_id == lease_id,
-            GuacamoleLaunchClaim.state.in_(("COMMITTED", "CONSUMED")),
-        )
-        .limit(1)
+    return _has_committed_handoff_claim(session, lease_id) or _has_connected_intent(
+        session, lease_id
     )
-    connected_intent = session.scalar(
-        select(GuacamoleLaunchIntent.id)
-        .where(
-            GuacamoleLaunchIntent.lease_id == lease_id,
-            GuacamoleLaunchIntent.status == GuacamoleLaunchIntentStatus.CONNECTED,
+
+
+def _has_committed_handoff_claim(session: Session, lease_id: UUID) -> bool:
+    return (
+        session.scalar(
+            select(GuacamoleLaunchClaim.id)
+            .where(
+                GuacamoleLaunchClaim.lease_id == lease_id,
+                GuacamoleLaunchClaim.state.in_(("COMMITTED", "CONSUMED")),
+            )
+            .limit(1)
         )
-        .limit(1)
+        is not None
     )
-    return committed_claim is not None or connected_intent is not None
+
+
+def _has_connected_intent(session: Session, lease_id: UUID) -> bool:
+    return (
+        session.scalar(
+            select(GuacamoleLaunchIntent.id)
+            .where(
+                GuacamoleLaunchIntent.lease_id == lease_id,
+                GuacamoleLaunchIntent.status == GuacamoleLaunchIntentStatus.CONNECTED,
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
+def safe_no_session_release_eligible(
+    session: Session, lease: WorkspaceLease, *, now: datetime | None = None
+) -> bool:
+    """Return whether a failed handoff may finish without a disconnect witness.
+
+    This is intentionally narrower than ordinary release: the user must have
+    requested disconnect, the bounded timeout must have elapsed, no backend
+    session may be active, and no CONNECTED intent may exist.  It represents
+    ``NO_SESSION_ESTABLISHED`` rather than pretending that a disconnect event
+    was received.
+    """
+
+    requested_at = lease.disconnect_requested_at
+    if requested_at is None or _active_session_exists(session, lease.id):
+        return False
+    if _has_connected_intent(session, lease.id):
+        return False
+    current = now or _now()
+    timeout = get_settings().guacamole_disconnect_alert_seconds
+    return requested_at + timedelta(seconds=timeout) <= current
 
 
 def _is_lease_slot_conflict(error: IntegrityError) -> bool:
@@ -771,7 +807,17 @@ def release_lease(
             return lease
         if lease.status == WorkspaceLeaseStatus.RELEASING:
             return lease
-        if not force and lease.status == WorkspaceLeaseStatus.IN_USE:
+        if (
+            not force
+            and lease.status == WorkspaceLeaseStatus.IN_USE
+            and (
+                _active_session_exists(session, lease.id)
+                or (
+                    _external_session_may_exist(session, lease.id)
+                    and not safe_no_session_release_eligible(session, lease)
+                )
+            )
+        ):
             raise AppError(
                 "LEASE_DISCONNECT_REQUIRED",
                 "Disconnect the active remote session before releasing the lease",
@@ -944,7 +990,11 @@ def disconnect_lease(
                 "Lease does not have an active remote session",
                 status_code=409,
             )
-        if not _active_session_exists(session, lease.id):
+        active_session_exists = _active_session_exists(session, lease.id)
+        if not active_session_exists and not (
+            _has_committed_handoff_claim(session, lease.id)
+            and not _has_connected_intent(session, lease.id)
+        ):
             raise AppError(
                 "WORKSPACE_SESSION_INCONSISTENT",
                 "Workspace session state requires administrator review",
@@ -963,7 +1013,7 @@ def disconnect_lease(
             lease_id=lease.id,
             reason="USER_DISCONNECT",
             cancel_connected=True,
-            preserve_committed_handoff=False,
+            preserve_committed_handoff=not active_session_exists,
         )
         _audit(
             session,
@@ -1094,8 +1144,14 @@ def complete_release(
     *,
     actor_user_id: UUID | None = None,
     source_ip: str | None = None,
+    without_disconnect_witness: bool = False,
 ) -> WorkspaceLease:
-    """Finish a RELEASING lease after the external session is gone."""
+    """Finish a RELEASING lease after the external session is gone.
+
+    ``without_disconnect_witness`` is reserved for the bounded
+    ``NO_SESSION_ESTABLISHED`` path and must never be used for a lease with an
+    active RemoteSession or CONNECTED intent.
+    """
 
     lease = _locked_lease(session, lease_id)
     if lease.status in TERMINAL_LEASE_STATUSES:
@@ -1116,6 +1172,12 @@ def complete_release(
     if _active_session_exists(session, lease.id):
         raise AppError(
             "LEASE_SESSIONS_ACTIVE", "Lease still has an active remote session", status_code=409
+        )
+    if without_disconnect_witness and not safe_no_session_release_eligible(session, lease):
+        raise AppError(
+            "LEASE_DISCONNECT_WITNESS_REQUIRED",
+            "A disconnect witness or safe no-session timeout is required",
+            status_code=409,
         )
     instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
     assert instance is not None
@@ -1141,7 +1203,11 @@ def complete_release(
     _audit(
         session,
         actor_user_id=actor_user_id,
-        action=("LEASE_FORCE_RELEASED" if lease.force_release_requested else "LEASE_RELEASED"),
+        action=(
+            "LEASE_NO_SESSION_RELEASED"
+            if without_disconnect_witness
+            else ("LEASE_FORCE_RELEASED" if lease.force_release_requested else "LEASE_RELEASED")
+        ),
         object_type="WORKSPACE_LEASE",
         object_id=lease.id,
         source_ip=source_ip,
@@ -1152,6 +1218,8 @@ def complete_release(
             "owner_user_id": str(lease.user_id),
             "active_session": False,
             "force_requested": lease.force_release_requested,
+            "disconnect_witness": not without_disconnect_witness,
+            "no_session_established": without_disconnect_witness,
             **_reason_summary(lease.release_reason),
         },
     )

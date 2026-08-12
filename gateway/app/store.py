@@ -369,6 +369,35 @@ class MemoryStore:
             if session:
                 session.active = False
 
+    def reap_expired_unconnected_sessions(self, *, now: datetime, grace_seconds: int) -> int:
+        """Deactivate expired browser sessions with no connect outbox fact.
+
+        A consumed browser ticket is not proof that a Guacamole tunnel ever
+        connected.  Reaping only sessions without a non-terminal connect event
+        cleans failed handoffs while preserving sessions whose tunnel may still
+        be alive beyond the short launch authorization TTL.
+        """
+
+        cutoff = now - timedelta(seconds=grace_seconds)
+        terminal = {EventState.DEAD_LETTER, EventState.CANCELLED}
+        changed = 0
+        with self.lock:
+            for session in self.sessions.values():
+                if not session.active or session.expires_at > cutoff:
+                    continue
+                has_connect_fact = any(
+                    event.event_type == "connect"
+                    and event.lease_id == session.lease_id
+                    and event.launch_reference == session.launch_reference
+                    and event.status not in terminal
+                    for event in self.events.values()
+                )
+                if has_connect_fact:
+                    continue
+                session.active = False
+                changed += 1
+        return changed
+
     def find_connect_event_key(self, *, lease_id: UUID, guacamole_session_id: str) -> str | None:
         return next(
             (

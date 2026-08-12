@@ -73,8 +73,11 @@
 | R-065 | 区域字段与医院主数据同步耦合导致有效记录被阻塞 | 中 | 中 | Feishu 区域可能是 Lookup/opaque 值，但区域不参与 V1 远程接入；旧实现会请求元数据并产生 `REGION_*` 错误 | FE-005 完全移除同步读取、API/前端展示和区域筛选，保留历史列并兼容忽略旧配置；公司 r5 同步与名称搜索证据前保持 OPEN | OPEN |
 | R-066 | Lease-B extension event 409 的现场根因仍未确认 | 高 | 高 | 公司报告只提供409和历史事件汇总，无法区分 ticket/session mismatch、跨租约 tunnel 或事件顺序；本机未复现 | FE-005A 仅增加白名单 reason/tunnel hash 诊断；公司按 Lease-B 时间窗口关联 reason、事件计数和 remote session，再决定行为修复；证据前保持 OPEN | OPEN |
 | R-067 | 前端真实浏览器视口、弹窗、焦点和历史恢复未取得现场证据 | 中 | 中 | jsdom/Vitest 不能证明真实 window.open、浏览器返回、键盘焦点和 Guacamole 新标签交互 | FE-006 本机实现 loading、防重、状态机、URL/history 和脱敏反馈；公司受控浏览器矩阵完成前保持 OPEN | OPEN |
+| R-068 | 固定命名 Guacamole 窗口复用旧 SPA 上下文导致 Lease-B 首连409 | 高 | 高 | 公司 r6 同浏览器 Lease-B 4/4 触发 `REVOKED_EVENT_ORDER`，而全新 ticket/session 服务端 connect=200 | FE-007A 每次 handoff 使用唯一窗口名；保留旧 ticket/revoked/cross-lease 409；公司同浏览器首连证据前保持 OPEN | OPEN |
+| R-069 | readiness probe 硬编码旧 Alembic head 导致新迁移空库误报 | 中 | 高 | 包内迁移已到新 revision，但 `validate` 仍比较历史字符串 | FE-007A 从 Alembic migration graph 动态读取全部 heads，并以旧 head 负向回归锁定；公司 `validate` 证据前保持 OPEN | OPEN |
+| R-070 | 失败 handoff 的过期 browser session 滞留，租约无法安全释放 | 高 | 高 | session `active=1` 已超过 expires_at 且无 connect 事实，普通 release 卡在 `RELEASING` | FE-007A 增加 grace 后幂等 reaper；有 connect 事实不回收；无会话超时收口必须有 revoke 成功、无活动 RemoteSession、无 CONNECTED intent 和独立审计；公司 worker/Lease-B 证据前保持 OPEN | OPEN |
 
-说明：R-057～R-060 属于 FE-004C 的历史风险记录，已由 R-061～R-064 接续管理；历史记录不表示已关闭。R-061～R-064 只有在公司 FE-005/r5 取得脱敏现场证据后才能分别关闭，个人电脑测试不能替代该证据。
+说明：R-057～R-060 属于 FE-004C 的历史风险记录，已由 R-061～R-064 接续管理；历史记录不表示已关闭。R-061～R-064 只有在公司 FE-005/r5 取得脱敏现场证据后才能分别关闭，个人电脑测试不能替代该证据。R-068～R-070 由 FE-007A 接续，r6 现场结论和临时修改不能关闭这些风险。
 
 ## 风险评审规则
 
@@ -115,11 +118,11 @@ r1 已证明八镜像离线部署、同源 Nginx 和正式 Vue 到 RDP 的核心
 和浏览器本地时区显示偏差，新增 R-053 防止将核心链路 PASS 误写为完整阶段 PASS。FE-004A/r2
 公司补验完成前，FE-002、P2-004、FE-003、FE-004均保持 FOLLOW_UP/PENDING 边界。
 
-## 2026-08-12：FE-007 断开与旧 Cookie 风险
+## 2026-08-12：FE-007A 二次申请与失败会话风险
 
-R-068 保持 `OPEN / COMPANY_PENDING`：FE-005 现场确认同浏览器旧 revoked HttpOnly ticket
-可能使 Lease-B extension event 返回 409，且旧前端“断开连接”按钮实际走释放流程。FE-007
-已在个人电脑增加服务端 `/disconnect`、同源 `/` 与 `/guacamole` Cookie 轮换、DISCONNECTED
-新 launch/redeem、IN_USE 释放保护、失败恢复和交互防重；本机自动化通过，但 Docker/JAR/
-Compose/真实浏览器的 tunnel close、disconnect witness、旧 cookie 复现和公司页面矩阵仍待补验。
-不得使用 document.cookie、无痕窗口或放宽 409 规避该风险。
+R-068～R-070 保持 `OPEN / COMPANY_PENDING`：FE-005 r6 已证明固定命名窗口会复用旧
+Guacamole SPA 上下文，readiness 仍比较旧 migration head，失败 handoff 会留下过期 active
+browser session。FE-007A 已在个人电脑增加唯一窗口名、动态 Alembic heads、无 connect 事实
+reaper 和受约束的无会话安全收口；旧 ticket/cross-lease/revoked event 409 以及无 witness
+fail-closed 不变。Docker/JAR/Compose/真实浏览器/worker/MySQL 证据仍待补验；不得使用
+document.cookie、无痕窗口、包外脚本或放宽 409 规避这些风险。

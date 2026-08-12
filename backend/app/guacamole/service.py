@@ -300,8 +300,8 @@ def cancel_guacamole_facts(
         claim.launch_reference for claim in claims if claim.state in {"COMMITTED", "CONSUMED"}
     }
     for claim in claims:
-        if claim.state in {"AUTHORIZED", "COMMITTED"}:
-            if not (preserve_committed_handoff and claim.state == "COMMITTED"):
+        if claim.state in {"AUTHORIZED", "COMMITTED", "CONSUMED"}:
+            if not (preserve_committed_handoff and claim.state in {"COMMITTED", "CONSUMED"}):
                 claim.state = "CANCELLED"
             references.add(claim.launch_reference)
     for intent in intent_rows:

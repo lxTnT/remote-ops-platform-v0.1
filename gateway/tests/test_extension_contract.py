@@ -11,12 +11,12 @@ from pydantic import AnyHttpUrl, SecretStr
 from app.adapters import FakeGuacamoleAdapter
 from app.client import EventSendResult
 from app.config import Settings
-from app.models import BrowserSessionRow
+from app.models import BrowserSessionRow, EventRow
 from app.schemas import AuthorizeResponse, CommitResponse, Operation
 from app.security import digest
 from app.service import GatewayService, GatewayStore
 from app.sql_store import SqlAlchemyStore
-from app.store import BrowserSession, BrowserTicket, MemoryStore
+from app.store import BrowserSession, BrowserTicket, EventState, MemoryStore, OutboxEvent
 
 # ``app.main`` exposes the production ASGI application and therefore reads its
 # runtime settings at import time.  Keep this seam test self-contained with
@@ -667,6 +667,103 @@ def test_sql_store_reissue_cleans_legacy_active_session_after_expired_revoke(tmp
     old_session = store.find_session_by_digest(digest(old_redirect.browser_session))
     assert old_session is not None
     assert old_session.active is False
+    store.engine.dispose()
+
+
+def test_memory_reaper_expires_only_sessions_without_connect_fact() -> None:
+    store = MemoryStore()
+    now = datetime.now(timezone.utc)
+    expired = BrowserSession(
+        id=uuid4(),
+        lease_id=uuid4(),
+        launch_reference=f"remote-launch:{uuid4()}",
+        session_digest="e" * 64,
+        expires_at=now - timedelta(minutes=10),
+        active=True,
+    )
+    connected = BrowserSession(
+        id=uuid4(),
+        lease_id=uuid4(),
+        launch_reference=f"remote-launch:{uuid4()}",
+        session_digest="f" * 64,
+        expires_at=now - timedelta(minutes=10),
+        active=True,
+    )
+    store.sessions[expired.id] = expired
+    store.sessions[connected.id] = connected
+    store.enqueue_event(
+        OutboxEvent(
+            event_id=uuid4(),
+            event_key=f"connect|{connected.lease_id}|{connected.id}",
+            event_type="connect",
+            lease_id=connected.lease_id,
+            launch_reference=connected.launch_reference,
+            guacamole_session_id=str(connected.id),
+            body={},
+            body_sha256="a" * 64,
+            status=EventState.DELIVERED,
+            created_at=now - timedelta(minutes=10),
+        )
+    )
+
+    assert store.reap_expired_unconnected_sessions(now=now, grace_seconds=60) == 1
+    assert expired.active is False
+    assert connected.active is True
+
+
+def test_sql_reaper_expires_only_sessions_without_connect_fact(tmp_path) -> None:
+    database_url = f"sqlite+pysqlite:///{(tmp_path / 'gateway-session-reaper.db').as_posix()}"
+    store = SqlAlchemyStore(database_url)
+    store.initialize_schema()
+    now = datetime.now(timezone.utc)
+    expired_id = uuid4()
+    connected_id = uuid4()
+    expired_lease = uuid4()
+    connected_lease = uuid4()
+    with store.sessions() as session:
+        session.add_all(
+            [
+                BrowserSessionRow(
+                    id=expired_id,
+                    lease_id=expired_lease,
+                    launch_reference=f"remote-launch:{expired_id}",
+                    session_digest="e" * 64,
+                    expires_at=(now - timedelta(minutes=10)).replace(tzinfo=None),
+                    active=1,
+                    created_at=(now - timedelta(minutes=10)).replace(tzinfo=None),
+                ),
+                BrowserSessionRow(
+                    id=connected_id,
+                    lease_id=connected_lease,
+                    launch_reference=f"remote-launch:{connected_id}",
+                    session_digest="f" * 64,
+                    expires_at=(now - timedelta(minutes=10)).replace(tzinfo=None),
+                    active=1,
+                    created_at=(now - timedelta(minutes=10)).replace(tzinfo=None),
+                ),
+            ]
+        )
+        session.add(
+            EventRow(
+                event_id=uuid4(),
+                event_key=f"connect|{connected_lease}|{connected_id}",
+                event_type="connect",
+                lease_id=connected_lease,
+                launch_reference=f"remote-launch:{connected_id}",
+                guacamole_session_id=str(connected_id),
+                body="{}",
+                body_sha256="a" * 64,
+                status=EventState.DELIVERED.value,
+                next_attempt_at=(now - timedelta(minutes=10)).replace(tzinfo=None),
+                created_at=(now - timedelta(minutes=10)).replace(tzinfo=None),
+            )
+        )
+        session.commit()
+
+    assert store.reap_expired_unconnected_sessions(now=now, grace_seconds=60) == 1
+    with store.sessions() as session:
+        assert session.get(BrowserSessionRow, expired_id).active == 0
+        assert session.get(BrowserSessionRow, connected_id).active == 1
     store.engine.dispose()
 
 

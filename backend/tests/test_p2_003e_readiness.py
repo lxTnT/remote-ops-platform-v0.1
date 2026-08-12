@@ -52,6 +52,13 @@ def _settings(**kwargs: object) -> Settings:
     return Settings(**values)
 
 
+def test_readiness_uses_current_alembic_heads_not_legacy_revision() -> None:
+    heads = readiness_module.current_migration_heads()
+
+    assert "20260812_0015" in heads
+    assert "20260807_0014" not in heads
+
+
 def _write_fixture(tmp_path, *, hospital, environment, instance) -> tuple[object, object]:
     fixture = tmp_path / "fixture.env"
     fixture.write_text(

@@ -608,7 +608,10 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
     // Keep the WindowProxy so the workspace can offer a deterministic
     // "return" action. Detach the opener immediately after opening so the
     // handoff page cannot retain a reverse-tabnabbing reference.
-    const handoff = window.open('/v1/browser/handoff', 'remote-ops-guacamole')
+    const handoff = window.open(
+      '/v1/browser/handoff',
+      `remote-ops-guacamole-${createUuid()}`,
+    )
     if (handoff) {
       try {
         handoff.opener = null

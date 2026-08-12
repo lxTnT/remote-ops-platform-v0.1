@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Final
 from uuid import UUID, uuid4
 
+from alembic.config import Config as AlembicConfig
+from alembic.script import ScriptDirectory
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
@@ -353,6 +355,22 @@ def _digest_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def current_migration_heads() -> frozenset[str]:
+    """Return the migration graph heads shipped with this backend image.
+
+    The disposable readiness probe must validate the database against the
+    exact migration graph in the image.  Keeping a revision literal here
+    caused every later migration to make an otherwise healthy empty probe
+    fail, so the source of truth is Alembic's own script directory.
+    """
+
+    backend_root = Path(__file__).resolve().parents[1]
+    config_path = backend_root / "alembic.ini"
+    config = AlembicConfig(str(config_path))
+    config.set_main_option("script_location", str(backend_root / "alembic"))
+    return frozenset(ScriptDirectory.from_config(config).get_heads())
+
+
 def run_empty_mysql84_probe(*, settings: Settings, session: Session) -> int:
     """Prove the migrated, disposable MySQL 8.4 empty-data failure path.
 
@@ -364,12 +382,17 @@ def run_empty_mysql84_probe(*, settings: Settings, session: Session) -> int:
 
     bind = session.get_bind()
     version = str(session.scalar(text("SELECT VERSION()")) or "")
-    revision = str(session.scalar(text("SELECT version_num FROM alembic_version")) or "")
+    revisions = tuple(
+        str(value)
+        for value in session.execute(text("SELECT version_num FROM alembic_version"))
+        .scalars()
+        .all()
+    )
     if bind.dialect.name != "mysql" or not version.startswith("8.4"):
         print("RESULT: FAIL")
         print("REASON: disposable validation database is not MySQL 8.4")
         return 1
-    if revision != "20260807_0014":
+    if set(revisions) != set(current_migration_heads()):
         print("RESULT: FAIL")
         print("REASON: disposable validation database is not at the expected migration head")
         return 1

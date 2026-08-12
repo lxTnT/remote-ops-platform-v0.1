@@ -2,8 +2,8 @@
 
 更新时间：2026-08-12
 总体状态：Phase 0 PASS WITH FOLLOW-UP（已退出）
-当前阶段：Phase 2 — FE-005A 会话诊断与 FE-006 前端交互闭环（本机门禁已通过；公司浏览器/会话证据待验）
-健康度：黄色（FE-005A/FE-006待公司补验；发布状态以冻结提交和包内绑定证据为准）
+当前阶段：Phase 2 — FE-007A 二次申请首连与失败会话清理（本机实现/门禁进行中；公司浏览器/Guacamole证据待验）
+健康度：黄色（FE-007A需完成全量门禁、冻结和r7公司补验；发布状态以冻结提交和包内绑定证据为准）
 
 ## 已完成
 
@@ -160,10 +160,10 @@ FE-006 当前为 `LOCAL_GATES_PASS / COMPANY_PENDING`。医院详情申请弹窗
 
 - 完成 P2-001 本地实现、审查、自动化验证及公司 MySQL 8.4 现场门禁。
 - P2-003 已完成 r10 公司洁净验收，保持 r10 证据和运行目录可追溯；R-045/R-048 跟踪受信任证书部署后移除 `ignore-cert`。FE-004D r4 已因 FE-005 源码变化作废，当前由 FE-005/FE-005A/FE-006 统一冻结唯一交付包。
-- FE-005A/FE-006 已完成本机代码与自动化门禁；下一步在同一冻结包中执行 FE-005 名称搜索、FE-005A Lease-B 诊断和 FE-006 公司浏览器矩阵，现场证据前保持 `COMPANY_PENDING`。
+- FE-005A/FE-006/FE-007 已完成各自本机范围；FE-007A 正在收口 r6 现场发现的二次申请首连、readiness head、失败 session 回收和安全释放兜底。冻结前只允许生成一个 FE-005/r7 包，现场证据前保持 `COMPANY_PENDING`。
 - 持续维护 D-024 FOLLOW-UP、P2-002/P2-003 外部适配器门禁和正式上架网络复验清单。
 
-FE-004C 的 R-057～R-060 为历史风险记录，已由 FE-004D 的 R-061～R-064 接续管理；它们并非因本机测试而关闭。FE-004D r4、FE-005 r5 物料因后续源码变化作废，FE-005 的同步、名称搜索、无区域页面和 FE-007 会话闭环均须以最新 r6 脱敏现场证据关闭。
+FE-004C 的 R-057～R-060 为历史风险记录，已由 FE-004D 的 R-061～R-064 接续管理；它们并非因本机测试而关闭。FE-004D r4、FE-005 r5、FE-007 r6 物料因后续源码变化作废；FE-005 的同步、名称搜索、无区域页面和 FE-007/FE-007A 会话闭环均须以最新 r7 脱敏现场证据关闭。
 
 ## FE-004C 历史状态（已被 FE-004D 取代）
 
@@ -171,18 +171,34 @@ FE-004C 的 R-057～R-060 为历史风险记录，已由 FE-004D 的 R-061～R-0
 - FE-004C 已在个人电脑完成 worker 可观测性与事务快照、Feishu option 显示文本映射、extension 409 固定码诊断和 UX-11 新标签页控制；后端 222 passed/11 skipped、Gateway 52 passed/1 skipped、前端 63 passed，当前 `LOCAL_DONE / COMPANY_PENDING`。
 - r2 因本次源码变化失效；r3 也因本次 FE-004D 源码变化失效，相关报告仅保留为历史证据。
 
-## FE-007 当前权威状态（2026-08-12）
+## FE-007 基础实现历史状态（已由 FE-007A 接续）
 
 FE-007 已完成受控断开、旧 HttpOnly ticket 路径轮换、同浏览器 DISCONNECTED 新
 launch/redeem、IN_USE 释放保护、连接失败恢复和前端交互防重。本机 Backend 215
 passed/11 skipped、Gateway 63 passed/2 skipped、Frontend 89 tests，Ruff、mypy、
 typecheck、lint、format 和 build 已通过；新增 Gateway cookie-jar 回归实际请求
 `/guacamole/` 并保持旧 ticket 409。Docker Engine 29.7.2 已恢复，生产 JAR Maven
-构建及离线 linux/amd64 镜像/Manifest 导出通过；Compose/Guacamole 运行探针、正式
-ZIP 和公司现场证据仍待执行，状态为 `LOCAL_GATES_PASS / PACKAGE_READY /
-COMPANY_PENDING`。旧 FE-005/r5 包因源码变化失效。
+构建及离线 linux/amd64 镜像/Manifest 导出通过；上述 r6 候选已因 FE-007A 新源码变化失效，
+本节只保留基础实现证据。
 
-FE-007 的公司补验必须使用新冻结包和 [FE-007 公司 AI 交付说明](../development/FE-007-公司AI交付说明.md)，
+FE-007 的基础行为由 FE-007A 统一补验；公司不得继续执行 r6，应使用 FE-007A 的新冻结包和手册，
 验证同浏览器 Lease-A→Lease-B、旧 ticket 409、真实 tunnel close/disconnect witness、
 刷新后的断开按钮、IN_USE 释放保护、连接失败恢复以及 UX-1/UX-4/UX-5/UX-14；不得用
 无痕窗口、手工 Cookie、包外脚本或放宽 409 代替证据。
+
+## FE-007A 当前权威状态（2026-08-12）
+
+FE-007A 针对 r6 的三项现场缺陷补充修复：handoff 窗口名每次唯一，避免同名 Guacamole
+SPA 上下文复用；readiness probe 从当前 Alembic migration graph 解析 heads；Gateway
+worker 只回收超过 grace 且没有 connect 事实的过期 browser session；断开请求超时后的
+无会话收口仅在 revoke 成功、无活动 RemoteSession、无 CONNECTED intent 时发生，并使用
+独立审计动作，绝不伪造 disconnect witness。旧 ticket、cross-lease、revoked event 的
+409 fail-closed 规则保持不变。
+
+当前状态为 `LOCAL_GATES_PASS / PACKAGE_PENDING / COMPANY_PENDING`。Backend 217 passed/11
+skipped、Gateway 66 passed/2 skipped、Frontend 89 tests，Ruff/mypy/typecheck/lint/format/build
+已通过；全量门禁、生产 JAR/
+镜像/Manifest、唯一 r7 ZIP 和公司同浏览器/Compose/Guacamole/MySQL 证据仍待完成。权威
+任务、ADR、报告和执行入口分别见 [FE-007A 任务书](../tasks/FE-007A-二次申请首连与失败会话清理.md)、
+[ADR-0053](../adr/ADR-0053-FE-007A二次申请与失败会话清理.md)、[验收矩阵](../reports/FE-007A-验收矩阵.md)
+和 [公司补验手册](../development/FE-007A-公司补验执行手册.md)。

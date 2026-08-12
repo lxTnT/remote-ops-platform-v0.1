@@ -1,6 +1,9 @@
 # FE-007 公司 AI 交付说明
 
-状态：`COMPANY_PENDING`。本说明是包含 FE-007 修复的下一份 FE-005 增量包的唯一新增执行入口；包名、版本和 SHA 必须以包内 `P2-003-DELIVERY-README.md`、`SOURCE-COMMIT.txt` 和外层校验文件为准。旧 r5/r4 包、现场临时脚本、手工 tag 和无痕窗口绕行均不得混用。
+状态：`HISTORICAL / SUPERSEDED_BY_FE-007A / COMPANY_PENDING`。本说明记录 FE-007 基础断开闭环，
+不再作为当前包的首连修复入口；FE-007A 公司补验手册是 r7 的权威执行入口。包名、版本和 SHA
+必须以包内 `P2-003-DELIVERY-README.md`、`SOURCE-COMMIT.txt` 和外层校验文件为准。旧 r5/r6
+包、现场临时脚本、手工 tag 和无痕窗口绕行均不得混用。
 
 ## 1. 接收、校验和部署
 

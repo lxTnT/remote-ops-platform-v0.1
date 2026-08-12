@@ -190,7 +190,11 @@ def run_revoke_once(
                 completed_lease_id = persisted.lease_id
         if completed_lease_id is not None:
             from app.db.models import RemoteSession, WorkspaceLease, WorkspaceLeaseStatus
-            from app.workspaces.service import complete_release, force_release_revoke_delivered
+            from app.workspaces.service import (
+                complete_release,
+                force_release_revoke_delivered,
+                safe_no_session_release_eligible,
+            )
 
             lease = session.get(WorkspaceLease, completed_lease_id)
             sessions = session.execute(
@@ -200,14 +204,24 @@ def run_revoke_once(
             ).all()
             active_session = any(row.disconnected_at is None for row in sessions)
             disconnect_seen = any(row.disconnected_at is not None for row in sessions)
+            no_session_established = (
+                lease is not None
+                and not active_session
+                and not disconnect_seen
+                and safe_no_session_release_eligible(session, lease, now=current)
+            )
             if (
                 lease is not None
                 and lease.status == WorkspaceLeaseStatus.RELEASING
                 and not active_session
-                and disconnect_seen
+                and (disconnect_seen or no_session_established)
                 and force_release_revoke_delivered(session, completed_lease_id)
             ):
-                complete_release(session, completed_lease_id)
+                complete_release(
+                    session,
+                    completed_lease_id,
+                    without_disconnect_witness=no_session_established,
+                )
         logger.info(
             "GUACAMOLE_REVOKE_DELIVERED attempt=%s reason=%s",
             attempt_number,
