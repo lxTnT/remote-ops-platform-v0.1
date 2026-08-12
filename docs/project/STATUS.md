@@ -20,7 +20,7 @@
 - 基础网络可用。
 - 已确认环境分工：个人电脑本地开发，公司工作机受控执行，Proxmox承载POC环境。
 - 已确认个人电脑到公司工作机采用受控文件传输，交付物使用版本化ZIP和SHA-256校验。
-- 个人电脑已安装并验证Docker Desktop 4.84.0、Docker Engine 29.6.2、Buildx 0.35.0、WSL2/Linux containers和`linux/amd64`构建能力；仅用于脱敏代码的镜像构建与本地验证。
+- 个人电脑已安装并验证Docker Desktop 4.84.0、Docker Engine 29.7.2、Buildx 0.35.0、WSL2/Linux containers和`linux/amd64`构建能力；仅用于脱敏代码的镜像构建与本地验证。
 - 已确认Ubuntu 24.04管理VM最小组件清单；Guacamole、guacd和MySQL均采用离线容器镜像。
 - 已形成Phase 0至V1全量组件、离线准备和黄金镜像规划。
 - Ubuntu 24.04上的Guacamole、guacd和MySQL离线部署已通过。
@@ -177,9 +177,10 @@ FE-007 已完成受控断开、旧 HttpOnly ticket 路径轮换、同浏览器 D
 launch/redeem、IN_USE 释放保护、连接失败恢复和前端交互防重。本机 Backend 215
 passed/11 skipped、Gateway 63 passed/2 skipped、Frontend 89 tests，Ruff、mypy、
 typecheck、lint、format 和 build 已通过；新增 Gateway cookie-jar 回归实际请求
-`/guacamole/` 并保持旧 ticket 409。Docker daemon 当前不可用，Java/Maven、Compose/
-Guacamole 运行探针和最终镜像/JAR/Manifest/ZIP尚未重跑，状态为
-`LOCAL_IMPLEMENTATION / PACKAGE_PENDING / COMPANY_PENDING`。旧 FE-005/r5 包因源码变化失效。
+`/guacamole/` 并保持旧 ticket 409。Docker Engine 29.7.2 已恢复，生产 JAR Maven
+构建及离线 linux/amd64 镜像/Manifest 导出通过；Compose/Guacamole 运行探针、正式
+ZIP 和公司现场证据仍待执行，状态为 `LOCAL_GATES_PASS / PACKAGE_PENDING /
+COMPANY_PENDING`。旧 FE-005/r5 包因源码变化失效。
 
 FE-007 的公司补验必须使用新冻结包和 [FE-007 公司 AI 交付说明](../development/FE-007-公司AI交付说明.md)，
 验证同浏览器 Lease-A→Lease-B、旧 ticket 409、真实 tunnel close/disconnect witness、
