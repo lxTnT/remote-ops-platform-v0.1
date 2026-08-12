@@ -63,6 +63,7 @@ $interactionTasks = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/tasks') 
 $interactionRunbooks = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/development') -Filter 'FE-006-*.md' -File)
 $recoveryTasks = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/tasks') -Filter 'FE-007B-*.md' -File)
 $recoveryRunbooks = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/development') -Filter 'FE-007B-*.md' -File)
+$recoveryRunbookText = if ($recoveryRunbooks.Count -eq 1) { Get-Content -Raw -LiteralPath $recoveryRunbooks[0].FullName } else { '' }
 $adrs = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/adr') -Filter 'ADR-0051-*.md' -File)
 $recoveryAdrs = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/adr') -Filter 'ADR-0054-*.md' -File)
 $reports = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/reports') -Filter 'FE-005-*.md' -File)
@@ -81,6 +82,10 @@ foreach ($file in @($taskFiles + $runbooks + $diagnosticTasks + $diagnosticRunbo
     $relative = $file.FullName.Substring($repo.Length + 1)
     & git -C $repo ls-files --error-unmatch -- $relative 2>$null | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "FE-005 documentation is not tracked: $relative" }
+}
+if ($recoveryRunbookText -notmatch 'OLD_IDEMPOTENCY_KEY=GUACAMOLE_NEW_INTENT_REQUIRED' -or
+    $recoveryRunbookText -notmatch 'REVOKE_WORKER_CONSUMED=PASS\|FAIL\|PENDING') {
+    throw 'FE-007B runbook must include stale-key and revoke-worker evidence fields'
 }
 
 Write-Output 'RESULT: PASS'
