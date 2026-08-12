@@ -90,7 +90,7 @@ Phase 0已按D-024退出：
 | FE-005 | P1 | 移除区域依赖与医院名称搜索 | 前后端/同步/交付/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | 区域不再影响同步、API或页面；名称包含搜索，旧配置键兼容忽略；r5 已被 FE-007 源码变化作废，当前由显式版本 r6 增量包统一补验 |
 | FE-005A | P1 | 双租约会话冲突诊断与释放闭环 | Gateway/Guacamole/后端/公司执行任务 | LOCAL_DIAGNOSTIC_READY / COMPANY_PENDING | 本机固定拒绝原因、脱敏 tunnel hash 和 SQL 合法双租约顺序回归已通过；Lease-B 现场 409 根因、生产 JAR/Compose/MySQL 与真实 tunnel close 仍须按诊断手册复验，不放宽 fail-closed |
 | FE-006 | P1 | 前端交互一致性与工作空间申请闭环 | 前端/公司浏览器执行任务 | LOCAL_GATES_PASS / COMPANY_PENDING | 申请弹窗卸载、连接重试、目录/审计恢复、局部刷新、防重复和同步轮询已通过本机 84 tests；真实浏览器 E2E、键盘焦点和公司页面矩阵待补验 |
-| FE-007 | P0 | 会话断开、旧 Cookie 轮换与失败恢复闭环 | 前后端/Gateway/Guacamole/公司浏览器执行任务 | LOCAL_IMPLEMENTATION / PACKAGE_PENDING / COMPANY_PENDING | 同浏览器 Lease-B fresh launch/redeem、用户断开与释放分离、IN_USE 保护、失败恢复和 UX-4/UX-5/UX-14 已实现；本机 Backend 215/11、Gateway 63/2、Frontend 89；Docker/JAR/Compose/真实浏览器和公司证据待补验 |
+| FE-007 | P0 | 会话断开、旧 Cookie 轮换与失败恢复闭环 | 前后端/Gateway/Guacamole/公司浏览器执行任务 | LOCAL_GATES_PASS / PACKAGE_READY / COMPANY_PENDING | 同浏览器 Lease-B fresh launch/redeem、用户断开与释放分离、IN_USE 保护、失败恢复和 UX-4/UX-5/UX-14 已实现；本机 Backend 215/11、Gateway 63/2、Frontend 89、JAR/镜像/Manifest/ZIP 门禁通过；Compose/真实浏览器和公司证据待补验 |
 
 ## 待用户提供
 

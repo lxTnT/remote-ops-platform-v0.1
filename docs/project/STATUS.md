@@ -61,8 +61,8 @@
 
 ## 下一步
 
-1. 完成 FE-007 本机全量门禁、双轴审查和 Docker/JAR 运行探针，提交最终冻结基线。
-2. 仅按最终冻结基线生成一个 FE-005 增量包（显式版本 `0.5.0-r6`）；任何后续源码或台账提交都会使包失效。
+1. FE-007 本机全量门禁、双轴审查、Docker/JAR 构建和唯一 r6 包已完成；当前冻结 SHA 以包内 `SOURCE-COMMIT.txt` 为准。
+2. 当前仅允许使用与冻结 SHA 绑定的 `FE-005-remote-ops-v0.5.0-r6.zip`；任何后续源码或台账提交都会使包失效并要求重建。
 3. 公司按 FE-007 公司 AI 说明先复验同浏览器 Lease-A→Lease-B、旧 ticket 409、真实 tunnel close/disconnect witness，再补 FE-005/FE-006 页面矩阵和 rollback/redeploy。
 4. 全部补验 PASS 后关闭 FE-007，并校准 FE-005A、FE-006 及 FE-002、P2-004、FE-003、FE-004 系列的现场状态。
 5. 正式上架后执行换 IP 强制复验，并在医院联调前关闭 D-024 所列 FOLLOW_UP 门禁和 R-045/R-048 证书例外。
@@ -140,7 +140,7 @@ r3 公司补验已通过部署门禁和首次连接，但 DEF-2/3/5/6、Lookup �
 
 本机门禁：Backend 231 passed/11 skipped；Gateway 56 passed/2 skipped；Frontend 64 passed；Ruff、format、mypy、typecheck、lint、build、Java Maven、MySQL 8.4 生命周期探针和部署静态/负向门禁均 PASS。当前状态为 `LOCAL_DONE / COMPANY_PENDING`。
 
-该状态仅是 FE-004D 的历史本机结论。FE-005/FE-007 后续源码提交使 r4/r5 物料全部失效，不得继续部署；当前必须重新绑定最新完整 SHA 生成唯一 FE-005 增量 r6。
+该状态仅是 FE-004D 的历史本机结论。FE-005/FE-007 后续源码提交使 r4/r5 物料全部失效，不得继续部署；当前唯一可用入口是与最新完整 SHA、镜像 Manifest、JAR 和外层 SHA 绑定的 FE-005 增量 r6。
 
 ## FE-005 当前权威状态（2026-08-11）
 
@@ -179,7 +179,7 @@ passed/11 skipped、Gateway 63 passed/2 skipped、Frontend 89 tests，Ruff、myp
 typecheck、lint、format 和 build 已通过；新增 Gateway cookie-jar 回归实际请求
 `/guacamole/` 并保持旧 ticket 409。Docker Engine 29.7.2 已恢复，生产 JAR Maven
 构建及离线 linux/amd64 镜像/Manifest 导出通过；Compose/Guacamole 运行探针、正式
-ZIP 和公司现场证据仍待执行，状态为 `LOCAL_GATES_PASS / PACKAGE_PENDING /
+ZIP 和公司现场证据仍待执行，状态为 `LOCAL_GATES_PASS / PACKAGE_READY /
 COMPANY_PENDING`。旧 FE-005/r5 包因源码变化失效。
 
 FE-007 的公司补验必须使用新冻结包和 [FE-007 公司 AI 交付说明](../development/FE-007-公司AI交付说明.md)，
