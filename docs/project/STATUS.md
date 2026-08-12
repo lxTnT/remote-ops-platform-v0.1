@@ -198,6 +198,7 @@ worker 只回收超过 grace 且没有 connect 事实的过期 browser session�
 当前状态为 `LOCAL_GATES_PASS / COMPANY_PENDING`。交付物有效性只以同一冻结 SHA 的包内绑定证据
 核对；Backend/Gateway/Frontend 最终门禁数字以冻结提交报告为准。公司同浏览器/Compose/
 Guacamole/MySQL 证据仍待完成。权威
+当前冻结前复跑摘要：Backend 223 passed/11 skipped；Gateway 67 passed/2 skipped；Frontend 89 passed。
 任务、ADR、报告和执行入口分别见 [FE-007A 任务书](../tasks/FE-007A-二次申请首连与失败会话清理.md)、
 [ADR-0053](../adr/ADR-0053-FE-007A二次申请与失败会话清理.md)、[验收矩阵](../reports/FE-007A-验收矩阵.md)
 和 [公司补验手册](../development/FE-007A-公司补验执行手册.md)。
