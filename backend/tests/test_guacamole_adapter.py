@@ -735,6 +735,9 @@ def test_disconnected_lease_requires_a_fresh_launch_intent(guacamole_db) -> None
         )
         assert disconnected.status_code == 200
         assert disconnected.json()["status"] == "DISCONNECTED"
+        stale_retry = _launch(client, str(lease["id"]), "reconnect-key")
+        assert stale_retry.status_code == 409
+        assert stale_retry.json()["error"]["code"] == "GUACAMOLE_NEW_INTENT_REQUIRED"
         fresh_launch = _launch(client, str(lease["id"]), "reconnect-key-2")
         assert fresh_launch.status_code == 200
         fresh = fresh_launch.json()

@@ -567,6 +567,19 @@ def launch_lease(
             .with_for_update()
         )
         if existing is not None:
+            if (
+                lease.status == WorkspaceLeaseStatus.DISCONNECTED
+                and existing.status != GuacamoleLaunchIntentStatus.PENDING
+            ):
+                # A witnessed disconnect starts a new session generation.  A
+                # retry with a key from the previous generation must not
+                # replay its CONNECTED/FAILED/EXPIRED intent; the caller must
+                # submit a fresh idempotency key.
+                raise AppError(
+                    "GUACAMOLE_NEW_INTENT_REQUIRED",
+                    "A new launch idempotency key is required after disconnect",
+                    409,
+                )
             if existing.request_fingerprint != fingerprint:
                 raise AppError(
                     "GUACAMOLE_IDEMPOTENCY_KEY_REUSED",
