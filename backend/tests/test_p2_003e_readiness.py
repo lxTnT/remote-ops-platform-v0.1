@@ -55,8 +55,23 @@ def _settings(**kwargs: object) -> Settings:
 def test_readiness_uses_current_alembic_heads_not_legacy_revision() -> None:
     heads = readiness_module.current_migration_heads()
 
-    assert "20260812_0015" in heads
+    assert len(heads) == 1
     assert "20260807_0014" not in heads
+
+
+@pytest.mark.parametrize("graph_heads", [(), ("head-a", "head-b")])
+def test_readiness_rejects_missing_or_multiple_heads(monkeypatch, graph_heads) -> None:
+    class _ScriptDirectory:
+        @classmethod
+        def from_config(cls, _config):
+            return cls()
+
+        def get_heads(self):
+            return graph_heads
+
+    monkeypatch.setattr(readiness_module, "ScriptDirectory", _ScriptDirectory)
+    with pytest.raises(RuntimeError, match="exactly one"):
+        readiness_module.current_migration_heads()
 
 
 def _write_fixture(tmp_path, *, hospital, environment, instance) -> tuple[object, object]:

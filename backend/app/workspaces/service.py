@@ -807,16 +807,19 @@ def release_lease(
             return lease
         if lease.status == WorkspaceLeaseStatus.RELEASING:
             return lease
+        failed_handoff_no_session = (
+            not force
+            and lease.status == WorkspaceLeaseStatus.LEASED
+            and lease.disconnect_requested_at is None
+            and _has_committed_handoff_claim(session, lease.id)
+            and not _active_session_exists(session, lease.id)
+            and not _has_connected_intent(session, lease.id)
+        )
         if (
             not force
             and lease.status == WorkspaceLeaseStatus.IN_USE
-            and (
-                _active_session_exists(session, lease.id)
-                or (
-                    _external_session_may_exist(session, lease.id)
-                    and not safe_no_session_release_eligible(session, lease)
-                )
-            )
+            and not safe_no_session_release_eligible(session, lease)
+            and not failed_handoff_no_session
         ):
             raise AppError(
                 "LEASE_DISCONNECT_REQUIRED",
@@ -837,6 +840,11 @@ def release_lease(
         assert instance is not None
         previous_status = lease.status
         now = _now()
+        if failed_handoff_no_session:
+            # A consumed handoff with no CONNECTED fact never exposed a user
+            # tunnel, so the ordinary release action starts the same bounded
+            # no-session safety clock without inventing a disconnect witness.
+            lease.disconnect_requested_at = now
         lease.release_reason = release_reason or (
             "admin_force_release" if force else "user_release"
         )
@@ -1163,7 +1171,14 @@ def complete_release(
             select(GuacamoleRevokeOutbox.status).where(GuacamoleRevokeOutbox.lease_id == lease.id)
         ).all()
     )
-    if revoke_statuses and not all(status == "SUCCEEDED" for status in revoke_statuses):
+    if not revoke_statuses:
+        if without_disconnect_witness:
+            raise AppError(
+                "GUACAMOLE_REVOKE_PENDING",
+                "Remote session revocation is still pending",
+                status_code=409,
+            )
+    elif not all(status == "SUCCEEDED" for status in revoke_statuses):
         raise AppError(
             "GUACAMOLE_REVOKE_PENDING",
             "Remote session revocation is still pending",

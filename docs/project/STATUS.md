@@ -61,10 +61,10 @@
 
 ## 下一步
 
-1. FE-007 本机全量门禁、双轴审查、Docker/JAR 构建和唯一 r6 包已完成；当前冻结 SHA 以包内 `SOURCE-COMMIT.txt` 为准。
-2. 当前仅允许使用与冻结 SHA 绑定的 `FE-005-remote-ops-v0.5.0-r6.zip`；任何后续源码或台账提交都会使包失效并要求重建。
-3. 公司按 FE-007 公司 AI 说明先复验同浏览器 Lease-A→Lease-B、旧 ticket 409、真实 tunnel close/disconnect witness，再补 FE-005/FE-006 页面矩阵和 rollback/redeploy。
-4. 全部补验 PASS 后关闭 FE-007，并校准 FE-005A、FE-006 及 FE-002、P2-004、FE-003、FE-004 系列的现场状态。
+1. FE-007A 已完成本机实现和代码门禁；全量审查、Docker/JAR/Manifest 绑定和唯一 r7 包必须在本冻结提交上完成。
+2. r6 已因 FE-007A 源码变化失效；在 r7 冻结前不得执行或传输 `FE-005-remote-ops-v0.5.0-r6.zip`。
+3. r7 按本冻结提交生成后，公司按 FE-007A 手册复验同浏览器 Lease-A→Lease-B、旧 ticket 409、reaper、无会话安全收口、真实 tunnel close/disconnect witness 和 rollback/redeploy。
+4. 全部补验 PASS 后关闭 FE-007A，并校准 FE-005A、FE-006、FE-007 及 FE-002、P2-004、FE-003、FE-004 系列的现场状态。
 5. 正式上架后执行换 IP 强制复验，并在医院联调前关闭 D-024 所列 FOLLOW_UP 门禁和 R-045/R-048 证书例外。
 
 本轮验证安排已固化到 `docs/development/P2-CONTROLLED-VALIDATION-PLAN.md`，执行顺序为：交付包/数据库 → Proxmox只读状态 → Guacamole会话闭环。当前默认 Guacamole provider 未接入受控 gateway 时必须保持 fail-closed，不能把无配置或 Fake 结果写成真实连接通过。
@@ -140,13 +140,13 @@ r3 公司补验已通过部署门禁和首次连接，但 DEF-2/3/5/6、Lookup �
 
 本机门禁：Backend 231 passed/11 skipped；Gateway 56 passed/2 skipped；Frontend 64 passed；Ruff、format、mypy、typecheck、lint、build、Java Maven、MySQL 8.4 生命周期探针和部署静态/负向门禁均 PASS。当前状态为 `LOCAL_DONE / COMPANY_PENDING`。
 
-该状态仅是 FE-004D 的历史本机结论。FE-005/FE-007 后续源码提交使 r4/r5 物料全部失效，不得继续部署；当前唯一可用入口是与最新完整 SHA、镜像 Manifest、JAR 和外层 SHA 绑定的 FE-005 增量 r6。
+该状态仅是 FE-004D 的历史本机结论。FE-005/FE-007/FE-007A 后续源码提交使 r4/r5/r6 物料全部失效，不得继续部署；当前唯一可用入口是与冻结 SHA、镜像 Manifest、JAR 和外层 SHA 绑定的 FE-005/r7。
 
 ## FE-005 当前权威状态（2026-08-11）
 
 FE-005 已完成范围确认、红测、实现和本机门禁：医院同步不再读取或解析区域，历史 `hospitals.region` 保留但不覆盖；API 和正式前端仅按医院名称包含搜索，唯一标识仅作只读消歧；目录、详情和同步管理页不再展示区域。旧 `.env` 的 `region` 映射键兼容加载但忽略，新模板不包含该键。
 
-后端 212 passed/11 skipped，前端 67 passed，Ruff、format、mypy、typecheck、lint、build、PowerShell 5.1 静态合同和 diff-check 均通过；该记录是 FE-005 历史本机结论，当前由 FE-007 增量包接续。r4/r5 物料均因后续源码变化作废；公司补验必须使用最新冻结的 FE-005/r6，确认同步、API 响应、浏览器名称搜索、同名医院和回滚结果；不得以旧包或现场临时修改替代证据。
+后端 212 passed/11 skipped，前端 67 passed，Ruff、format、mypy、typecheck、lint、build、PowerShell 5.1 静态合同和 diff-check 均通过；该记录是 FE-005 历史本机结论，当前由 FE-007A 接续。r4/r5/r6 物料均因后续源码变化作废；公司补验必须使用最新冻结的 FE-005/r7，确认同步、API 响应、浏览器名称搜索、同名医院和回滚结果；不得以旧包或现场临时修改替代证据。
 
 ### FE-005A 当前状态（2026-08-12）
 
@@ -195,10 +195,9 @@ worker 只回收超过 grace 且没有 connect 事实的过期 browser session�
 独立审计动作，绝不伪造 disconnect witness。旧 ticket、cross-lease、revoked event 的
 409 fail-closed 规则保持不变。
 
-当前状态为 `LOCAL_GATES_PASS / PACKAGE_PENDING / COMPANY_PENDING`。Backend 217 passed/11
-skipped、Gateway 66 passed/2 skipped、Frontend 89 tests，Ruff/mypy/typecheck/lint/format/build
-已通过；全量门禁、生产 JAR/
-镜像/Manifest、唯一 r7 ZIP 和公司同浏览器/Compose/Guacamole/MySQL 证据仍待完成。权威
+当前状态为 `LOCAL_GATES_PASS / COMPANY_PENDING`。交付物有效性只以同一冻结 SHA 的包内绑定证据
+核对；Backend/Gateway/Frontend 最终门禁数字以冻结提交报告为准。公司同浏览器/Compose/
+Guacamole/MySQL 证据仍待完成。权威
 任务、ADR、报告和执行入口分别见 [FE-007A 任务书](../tasks/FE-007A-二次申请首连与失败会话清理.md)、
 [ADR-0053](../adr/ADR-0053-FE-007A二次申请与失败会话清理.md)、[验收矩阵](../reports/FE-007A-验收矩阵.md)
 和 [公司补验手册](../development/FE-007A-公司补验执行手册.md)。

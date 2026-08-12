@@ -87,11 +87,11 @@ Phase 0已按D-024退出：
 | FE-004B | P0 | r1公司补测缺陷与UX闭环 | 前后端/前端体验/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | DEF-1～DEF-4、UX-1～UX-10及 Gateway→Guacamole 释放闭环本机完成；公司复验统一使用最新 FE-005/FE-007 增量包 |
 | FE-004C | P0 | r2补验缺陷与UX-11 | 前后端/Gateway/前端/公司执行任务 | SUPERSEDED | r3 前置实现已被 FE-004D 取代；历史失败报告保留，不再生成或执行 r3 |
 | FE-004D | P0 | r3现场缺陷与重连闭环及UX-12 | 前后端/Gateway/扩展/交付/公司执行任务 | SUPERSEDED | 本机门禁和 r4 仅作为历史证据；FE-005 新源码提交使 r4 物料失效，不得继续执行 |
-| FE-005 | P1 | 移除区域依赖与医院名称搜索 | 前后端/同步/交付/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | 区域不再影响同步、API或页面；名称包含搜索，旧配置键兼容忽略；r5 已被 FE-007 源码变化作废，当前由显式版本 r6 增量包统一补验 |
+| FE-005 | P1 | 移除区域依赖与医院名称搜索 | 前后端/同步/交付/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | 区域不再影响同步、API或页面；名称包含搜索，旧配置键兼容忽略；r5/r6 已因后续源码变化作废，当前统一纳入 FE-007A 的显式版本 r7 增量包补验 |
 | FE-005A | P1 | 双租约会话冲突诊断与释放闭环 | Gateway/Guacamole/后端/公司执行任务 | LOCAL_DIAGNOSTIC_READY / COMPANY_PENDING | 本机固定拒绝原因、脱敏 tunnel hash 和 SQL 合法双租约顺序回归已通过；Lease-B 现场 409 根因、生产 JAR/Compose/MySQL 与真实 tunnel close 仍须按诊断手册复验，不放宽 fail-closed |
 | FE-006 | P1 | 前端交互一致性与工作空间申请闭环 | 前端/公司浏览器执行任务 | LOCAL_GATES_PASS / COMPANY_PENDING | 申请弹窗卸载、连接重试、目录/审计恢复、局部刷新、防重复和同步轮询已通过本机 84 tests；真实浏览器 E2E、键盘焦点和公司页面矩阵待补验 |
 | FE-007 | P0 | 会话断开、旧 Cookie 轮换与失败恢复闭环 | 前后端/Gateway/Guacamole/公司浏览器执行任务 | HISTORICAL / SUPERSEDED_BY_FE-007A / COMPANY_PENDING | 基础断开、Cookie轮换、IN_USE保护和前端交互已完成；r6候选因FE-007A源码变化失效，当前行为和公司补验由FE-007A接续 |
-| FE-007A | P0 | 二次申请首连与失败会话清理 | 前后端/Gateway/交付/公司浏览器执行任务 | LOCAL_IMPLEMENTATION_PENDING / PACKAGE_PENDING / COMPANY_PENDING | 修复固定窗口复用、动态Alembic head、无connect事实的过期session回收和无会话安全收口；旧409/无witness fail-closed保持；完成全量门禁后只生成唯一FE-005/r7包 |
+| FE-007A | P0 | 二次申请首连与失败会话清理 | 前后端/Gateway/交付/公司浏览器执行任务 | LOCAL_GATES_PASS / COMPANY_PENDING | 修复固定窗口复用、动态Alembic head、无connect事实的过期session回收和无会话安全收口；旧409/无witness fail-closed保持；交付物有效性只以同一冻结 SHA 的包内绑定证据核对 |
 
 ## 待用户提供
 

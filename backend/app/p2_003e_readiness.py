@@ -368,7 +368,10 @@ def current_migration_heads() -> frozenset[str]:
     config_path = backend_root / "alembic.ini"
     config = AlembicConfig(str(config_path))
     config.set_main_option("script_location", str(backend_root / "alembic"))
-    return frozenset(ScriptDirectory.from_config(config).get_heads())
+    heads = frozenset(ScriptDirectory.from_config(config).get_heads())
+    if len(heads) != 1:
+        raise RuntimeError("expected exactly one Alembic migration head")
+    return heads
 
 
 def run_empty_mysql84_probe(*, settings: Settings, session: Session) -> int:
@@ -392,9 +395,10 @@ def run_empty_mysql84_probe(*, settings: Settings, session: Session) -> int:
         print("RESULT: FAIL")
         print("REASON: disposable validation database is not MySQL 8.4")
         return 1
-    if set(revisions) != set(current_migration_heads()):
+    migration_heads = current_migration_heads()
+    if len(migration_heads) != 1 or set(revisions) != set(migration_heads):
         print("RESULT: FAIL")
-        print("REASON: disposable validation database is not at the expected migration head")
+        print("REASON: disposable validation database is not at the unique migration head")
         return 1
 
     for model in (User, Hospital, RemoteEnvironment, WorkspaceInstance, LocalCredential):

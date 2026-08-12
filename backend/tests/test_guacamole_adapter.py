@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
+from app.api.errors import AppError
 from app.api.workspaces import get_guacamole_provider, require_guacamole_event
 from app.core.config import Settings
 from app.db.base import Base
@@ -40,6 +41,7 @@ from app.guacamole import FakeGuacamoleProvider, GuacamoleFailureReason, Guacamo
 from app.guacamole.service import authorize_launch_claim, commit_launch_claim
 from app.main import create_app
 from app.tasks.guacamole_revoke import run_revoke_once
+from app.workspaces.service import complete_release
 
 
 @pytest.fixture
@@ -298,6 +300,7 @@ def test_failed_handoff_without_remote_session_can_start_safe_disconnect_timeout
     guacamole_db,
 ) -> None:
     operator, _other, _admin, environment, instance = _seed(guacamole_db)
+    provider = FakeGuacamoleProvider()
     with guacamole_db() as session:
         lease = WorkspaceLease(
             workspace_instance_id=instance.id,
@@ -329,7 +332,7 @@ def test_failed_handoff_without_remote_session_can_start_safe_disconnect_timeout
     with _app(
         guacamole_db,
         user=operator,
-        provider=FakeGuacamoleProvider(),
+        provider=provider,
         event_authorized=True,
     ) as client:
         requested = client.post(
@@ -338,6 +341,18 @@ def test_failed_handoff_without_remote_session_can_start_safe_disconnect_timeout
         )
         assert requested.status_code == 200, requested.text
         assert requested.json()["disconnect_requested_at"] is not None
+
+    # The user-disconnect revoke may succeed before the timeout elapses.  The
+    # later release must still be finalized by the worker's safe-state scan.
+    with guacamole_db() as session:
+        delivered_early = run_revoke_once(
+            session,
+            provider,
+            settings=Settings(database_url="sqlite:///ignored"),
+        )
+        assert delivered_early is not None
+        still_in_use = session.get(WorkspaceLease, lease_id)
+        assert still_in_use is not None and still_in_use.status == WorkspaceLeaseStatus.IN_USE
 
     with guacamole_db() as session:
         lease = session.get(WorkspaceLease, lease_id)
@@ -348,7 +363,7 @@ def test_failed_handoff_without_remote_session_can_start_safe_disconnect_timeout
     with _app(
         guacamole_db,
         user=operator,
-        provider=FakeGuacamoleProvider(),
+        provider=provider,
         event_authorized=True,
     ) as client:
         released = client.post(f"/api/v1/leases/{lease_id}/release")
@@ -358,10 +373,10 @@ def test_failed_handoff_without_remote_session_can_start_safe_disconnect_timeout
     with guacamole_db() as session:
         delivered = run_revoke_once(
             session,
-            FakeGuacamoleProvider(),
+            provider,
             settings=Settings(database_url="sqlite:///ignored"),
         )
-        assert delivered is not None
+        assert delivered is None
         finalized = session.get(WorkspaceLease, lease_id)
         assert finalized is not None
         assert finalized.status == WorkspaceLeaseStatus.RELEASED
@@ -373,6 +388,88 @@ def test_failed_handoff_without_remote_session_can_start_safe_disconnect_timeout
         )
         assert audit is not None
         assert audit.change_summary["disconnect_witness"] is False
+
+
+def test_pure_leased_failed_handoff_release_uses_safe_no_session_path(guacamole_db) -> None:
+    operator, _other, _admin, environment, instance = _seed(guacamole_db)
+    provider = FakeGuacamoleProvider()
+    with guacamole_db() as session:
+        lease = WorkspaceLease(
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.LEASED,
+            started_at=utcnow(),
+            expected_end_at=utcnow() + timedelta(hours=1),
+        )
+        session.add(lease)
+        session.flush()
+        session.add(
+            GuacamoleLaunchClaim(
+                lease_id=lease.id,
+                launch_reference=f"remote-launch:{uuid.uuid4()}",
+                redeem_attempt_id=uuid.uuid4(),
+                operation="INITIAL_REDEEM",
+                state="CONSUMED",
+                claim_expires_at=utcnow() + timedelta(minutes=5),
+            )
+        )
+        instance.status = WorkspaceInstanceStatus.IN_USE
+        session.commit()
+        lease_id = lease.id
+
+    with _app(
+        guacamole_db,
+        user=operator,
+        provider=provider,
+        event_authorized=True,
+    ) as client:
+        released = client.post(f"/api/v1/leases/{lease_id}/release")
+        assert released.status_code == 200, released.text
+        assert released.json()["status"] == "RELEASING"
+
+    with guacamole_db() as session:
+        lease = session.get(WorkspaceLease, lease_id)
+        assert lease is not None
+        assert lease.disconnect_requested_at is not None
+        session.commit()
+        delivered = run_revoke_once(
+            session,
+            provider,
+            settings=Settings(database_url="sqlite:///ignored"),
+        )
+        assert delivered is not None
+        lease.disconnect_requested_at = utcnow() - timedelta(minutes=3)
+        session.commit()
+        assert (
+            run_revoke_once(session, provider, settings=Settings(database_url="sqlite:///ignored"))
+            is None
+        )
+        finalized = session.get(WorkspaceLease, lease_id)
+        assert finalized is not None and finalized.status == WorkspaceLeaseStatus.RELEASED
+
+
+def test_no_session_completion_requires_a_successful_revoke(guacamole_db) -> None:
+    operator, _other, _admin, environment, instance = _seed(guacamole_db)
+    with guacamole_db() as session:
+        lease = WorkspaceLease(
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.RELEASING,
+            started_at=utcnow(),
+            expected_end_at=utcnow() + timedelta(hours=1),
+            disconnect_requested_at=utcnow() - timedelta(minutes=3),
+        )
+        instance.status = WorkspaceInstanceStatus.RELEASING
+        session.add(lease)
+        session.commit()
+        lease_id = lease.id
+
+    with guacamole_db() as session:
+        with pytest.raises(AppError) as error:
+            complete_release(session, lease_id, without_disconnect_witness=True)
+        assert error.value.code == "GUACAMOLE_REVOKE_PENDING"
 
 
 def test_disconnect_requires_lease_owner_and_rejects_a_second_operation_key(guacamole_db) -> None:

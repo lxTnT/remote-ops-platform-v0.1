@@ -21,6 +21,7 @@ $directory = Read-Repo 'frontend/src/components/HospitalDirectory.vue'
 $detail = Read-Repo 'frontend/src/components/HospitalDetail.vue'
 $env = Read-Repo '.env.example'
 $packageBuilder = Read-Repo 'tools/build-p2-003-package.ps1'
+$compose = Read-Repo 'deploy/p2-003/docker-compose.yml'
 
 Require $sync 'class FeishuHospitalFieldMapping' 'sync mapping contract'
 Require $sync '"external_hospital_id": external_id' 'sync writes core hospital fields'
@@ -48,6 +49,12 @@ Require $packageBuilder 'ADR-0051-\*\.md' 'FE-005 ADR inclusion'
 Require $packageBuilder 'ADR-0052-\*\.md' 'FE-007 ADR inclusion'
 Require $packageBuilder 'ADR-0053-\*\.md' 'FE-007A ADR inclusion'
 Require $packageBuilder 'FE-005-remote-ops-v' 'FE-005 package name'
+Require $packageBuilder 'FE-007A-\*\.md first' 'FE-007A current execution entry'
+if ($packageBuilder -match 'Company Ubuntu execution: read docs/development/FE-007-\*\.md first') {
+    throw 'package README must not direct operators to historical FE-007 first'
+}
+Require $compose 'GATEWAY_BROWSER_SESSION_REAP_GRACE_SECONDS: \$\{GATEWAY_BROWSER_SESSION_REAP_GRACE_SECONDS' 'worker reaper grace configuration'
+Require $compose 'GATEWAY_BROWSER_SESSION_REAP_INTERVAL_SECONDS: \$\{GATEWAY_BROWSER_SESSION_REAP_INTERVAL_SECONDS' 'worker reaper interval configuration'
 
 $taskFiles = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/tasks') -Filter 'FE-005-*.md' -File)
 $runbooks = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/development') -Filter 'FE-005-*.md' -File)

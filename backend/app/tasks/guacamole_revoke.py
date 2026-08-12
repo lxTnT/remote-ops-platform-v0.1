@@ -35,6 +35,38 @@ DEAD_LETTER = "DEAD_LETTER"
 logger = logging.getLogger(__name__)
 
 
+def _finalize_safe_no_session_releases(session: Session, *, now: datetime) -> int:
+    """Finish timed-out no-session releases whose revoke already succeeded.
+
+    A USER_DISCONNECT revoke can be delivered before the user is allowed to
+    release.  A later release therefore has no READY outbox row for the
+    normal delivery branch to revisit; this scan closes that explicit,
+    fail-closed state without manufacturing a disconnect witness.
+    """
+
+    from app.db.models import WorkspaceLease, WorkspaceLeaseStatus
+    from app.workspaces.service import (
+        complete_release,
+        force_release_revoke_delivered,
+        safe_no_session_release_eligible,
+    )
+
+    finalized = 0
+    leases = session.scalars(
+        select(WorkspaceLease).where(WorkspaceLease.status == WorkspaceLeaseStatus.RELEASING)
+    ).all()
+    for lease in leases:
+        if not safe_no_session_release_eligible(session, lease, now=now):
+            continue
+        if not force_release_revoke_delivered(session, lease.id):
+            continue
+        complete_release(session, lease.id, without_disconnect_witness=True)
+        finalized += 1
+    if finalized:
+        session.commit()
+    return finalized
+
+
 def run_revoke_once(
     session: Session,
     provider: GuacamoleProvider,
@@ -70,21 +102,26 @@ def run_revoke_once(
             .order_by(GuacamoleRevokeOutbox.created_at)
             .with_for_update(skip_locked=True)
         )
-        if row is None:
-            return None
-        row.status = IN_FLIGHT
-        row.lease_owner = worker_owner
-        row.lease_expires_at = current + timedelta(seconds=settings.guacamole_revoke_lease_seconds)
-        row.attempts += 1
-        command_id = row.id
-        # Copy the wire values before the claim transaction commits.  This is
-        # deliberately independent of SQLAlchemy's expire-on-commit setting:
-        # a future session factory change must not trigger an implicit read
-        # transaction between claim and delivery.
-        lease_id = row.lease_id
-        launch_reference = row.launch_reference
-        reason = row.reason
-        attempt_number = row.attempts
+        if row is not None:
+            row.status = IN_FLIGHT
+            row.lease_owner = worker_owner
+            row.lease_expires_at = current + timedelta(
+                seconds=settings.guacamole_revoke_lease_seconds
+            )
+            row.attempts += 1
+            command_id = row.id
+            # Copy the wire values before the claim transaction commits.  This is
+            # deliberately independent of SQLAlchemy's expire-on-commit setting:
+            # a future session factory change must not trigger an implicit read
+            # transaction between claim and delivery.
+            lease_id = row.lease_id
+            launch_reference = row.launch_reference
+            reason = row.reason
+            attempt_number = row.attempts
+
+    if row is None:
+        _finalize_safe_no_session_releases(session, now=current)
+        return None
 
     logger.info(
         "GUACAMOLE_REVOKE_CLAIMED attempt=%s reason=%s",
@@ -142,6 +179,7 @@ def run_revoke_once(
             reason,
             exc.reason.value,
         )
+        _finalize_safe_no_session_releases(session, now=utcnow())
         return row
     except Exception as exc:
         with session.begin():
@@ -170,6 +208,7 @@ def run_revoke_once(
             reason,
             type(exc).__name__,
         )
+        _finalize_safe_no_session_releases(session, now=utcnow())
         return row
     else:
         completed_lease_id = None
@@ -227,6 +266,7 @@ def run_revoke_once(
             attempt_number,
             reason,
         )
+        _finalize_safe_no_session_releases(session, now=utcnow())
         return row
 
 
