@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 
-import { ApiError, type PlatformApi, type SyncRun } from '@/api/platform'
+import { ApiError, type PlatformApi } from '@/api/platform'
 
 import SyncAdmin from './SyncAdmin.vue'
 
@@ -274,5 +274,4 @@ describe('SyncAdmin', () => {
         .attributes('disabled'),
     ).toBeDefined()
   })
-
 })
