@@ -57,7 +57,8 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
 - Phase 2前端工作已完成 FE-004A/B 本机修复；r3补验发现 DEF-2/3/4/5/6 和 UX-12，FE-004D 曾处理 Gateway session 失效、真实 tunnel 轮询、释放后新 lease 重连、Lookup 显示文本和成功申请弹窗关闭。FE-005 现将区域从同步、API和前端产品边界移除；r4 仅保留历史证据并因新源码作废。
 - FE-005、FE-005A、FE-006、FE-007、FE-007A、FE-007B 当前统一顺序为：完成各自红绿回归 → 合并并更新任务/ADR/台账/知识库 → 复跑全量门禁和双轴审查 → 冻结最新完整 SHA → 只生成一个包含当前补验手册的 FE-005 增量交付包 → 公司补验。公司补验前不得把本机实现写成现场通过。
 - FE-007B 在 FE-005 增量包中接续 r7 发现的断开后新 intent/INITIAL_REDEEM 状态冲突和 Guacamole SPA token 残留；必须先完成 Docker/JAR/Manifest/ZIP 绑定，再按 FE-007B 手册执行同浏览器断开→新 launch/redeem→首次 connect、旧 ticket 409、reaper、disconnect witness 和 failure recovery。无 witness 不得伪造终态释放，409 不得放宽。
-- FE-007C 接续 r8 公司回传的 DEF-15/DEF-16：必须先完成生产 Listener 首轮 session-status、模块级 handoff 窗口注册表、会话页自动刷新和前端语义分离的本机门禁，再冻结最新完整 SHA、只生成唯一 FE-005/r9 包；公司按 FE-007C 手册验证真实 tunnel close、详情→我的会话、状态提示、CROSS_LEASE/NO_SESSION 与 rollback/redeploy。
+- FE-007C 已转为历史失败记录：r9 公司回传确认生产 Listener 未产生 `session-status` 请求，force-release 未自动关闭 tunnel；详情→我的会话和自动刷新证据保留，但 r9 不得继续执行。
+- FE-007D 当前接续项：先以红测证明 Listener 注册/事件凭据/首轮轮询可达，并将发布器改为跨平台正斜杠 ZIP 条目；再更新台账/知识库、复跑全量门禁、冻结最新完整 SHA，只生成唯一 FE-005/r10 包。公司按 FE-007D 手册验证 Listener 日志、真实 session-status、服务器 tunnel close、ZIP 条目提取和回滚；不得放宽 409 或无 witness fail-closed。
 
 ## 阶段控制原则
 

@@ -43,14 +43,16 @@ Require $packageBuilder 'FE-005A-\*\.md' 'FE-005A diagnostic task inclusion'
 Require $packageBuilder 'FE-006-\*\.md' 'FE-006 interaction task inclusion'
 Require $packageBuilder 'FE-007B-\*\.md' 'FE-007B recovery task inclusion'
 Require $packageBuilder 'FE-007C-\*\.md' 'FE-007C tunnel/status task inclusion'
+Require $packageBuilder 'FE-007D-\*\.md' 'FE-007D listener/portable-ZIP task inclusion'
 Require $packageBuilder 'ADR-0047-\*\.md' 'frontend deployment ADR inclusion'
 Require $packageBuilder 'ADR-0048-\*\.md' 'release lifecycle ADR inclusion'
 Require $packageBuilder 'ADR-0051-\*\.md' 'FE-005 ADR inclusion'
 Require $packageBuilder 'ADR-0052-\*\.md' 'FE-007 ADR inclusion'
 Require $packageBuilder 'ADR-0054-\*\.md' 'FE-007B ADR inclusion'
 Require $packageBuilder 'ADR-0055-\*\.md' 'FE-007C ADR inclusion'
+Require $packageBuilder 'ADR-0056-\*\.md' 'FE-007D ADR inclusion'
+Require $packageBuilder 'FE-007D-\*\.md first' 'FE-007D current execution entry'
 Require $packageBuilder 'FE-005-remote-ops-v' 'FE-005 package name'
-Require $packageBuilder 'FE-007C-\*\.md first' 'FE-007C current execution entry'
 if ($packageBuilder -match 'Company Ubuntu execution: read docs/development/FE-007A-\*\.md first') {
     throw 'package README must not direct operators to historical FE-007 first'
 }
@@ -67,25 +69,30 @@ $recoveryTasks = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/tasks') -Fi
 $recoveryRunbooks = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/development') -Filter 'FE-007B-*.md' -File)
 $lifecycleTasks = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/tasks') -Filter 'FE-007C-*.md' -File)
 $lifecycleRunbooks = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/development') -Filter 'FE-007C-*.md' -File)
+$listenerTasks = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/tasks') -Filter 'FE-007D-*.md' -File)
+$listenerRunbooks = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/development') -Filter 'FE-007D-*.md' -File)
 $recoveryRunbookText = if ($recoveryRunbooks.Count -eq 1) { Get-Content -Raw -LiteralPath $recoveryRunbooks[0].FullName } else { '' }
 $adrs = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/adr') -Filter 'ADR-0051-*.md' -File)
 $recoveryAdrs = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/adr') -Filter 'ADR-0054-*.md' -File)
 $lifecycleAdrs = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/adr') -Filter 'ADR-0055-*.md' -File)
+$listenerAdrs = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/adr') -Filter 'ADR-0056-*.md' -File)
 $reports = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/reports') -Filter 'FE-005-*.md' -File)
 $diagnosticReports = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/reports') -Filter 'FE-005A-*.md' -File)
 $interactionReports = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/reports') -Filter 'FE-006-*.md' -File)
 $recoveryReports = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/reports') -Filter 'FE-007B-*.md' -File)
 $lifecycleReports = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/reports') -Filter 'FE-007C-*.md' -File)
+$listenerReports = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/reports') -Filter 'FE-007D-*.md' -File)
 if ($taskFiles.Count -ne 1 -or $runbooks.Count -ne 1 -or $diagnosticTasks.Count -ne 1 -or
     $diagnosticRunbooks.Count -ne 1 -or $interactionTasks.Count -ne 1 -or
     $interactionRunbooks.Count -ne 1 -or $recoveryTasks.Count -ne 1 -or
     $recoveryRunbooks.Count -ne 1 -or $lifecycleTasks.Count -ne 1 -or $lifecycleRunbooks.Count -ne 1 -or
-    $adrs.Count -ne 1 -or $recoveryAdrs.Count -ne 1 -or $lifecycleAdrs.Count -ne 1 -or $reports.Count -ne 1 -or
+    $listenerTasks.Count -ne 1 -or $listenerRunbooks.Count -ne 1 -or
+    $adrs.Count -ne 1 -or $recoveryAdrs.Count -ne 1 -or $lifecycleAdrs.Count -ne 1 -or $listenerAdrs.Count -ne 1 -or $reports.Count -ne 1 -or
     $diagnosticReports.Count -ne 1 -or $interactionReports.Count -ne 1 -or
-    $recoveryReports.Count -ne 1 -or $lifecycleReports.Count -ne 1) {
-    throw 'FE-005, FE-005A, FE-006, FE-007B and FE-007C task/runbook/report candidates plus ADR must be unique'
+    $recoveryReports.Count -ne 1 -or $lifecycleReports.Count -ne 1 -or $listenerReports.Count -ne 1) {
+    throw 'FE-005, FE-005A, FE-006, FE-007B, FE-007C and FE-007D task/runbook/report candidates plus ADR must be unique'
 }
-foreach ($file in @($taskFiles + $runbooks + $diagnosticTasks + $diagnosticRunbooks + $interactionTasks + $interactionRunbooks + $recoveryTasks + $recoveryRunbooks + $lifecycleTasks + $lifecycleRunbooks + $adrs + $recoveryAdrs + $lifecycleAdrs + $reports + $diagnosticReports + $interactionReports + $recoveryReports + $lifecycleReports)) {
+foreach ($file in @($taskFiles + $runbooks + $diagnosticTasks + $diagnosticRunbooks + $interactionTasks + $interactionRunbooks + $recoveryTasks + $recoveryRunbooks + $lifecycleTasks + $lifecycleRunbooks + $listenerTasks + $listenerRunbooks + $adrs + $recoveryAdrs + $lifecycleAdrs + $listenerAdrs + $reports + $diagnosticReports + $interactionReports + $recoveryReports + $lifecycleReports + $listenerReports)) {
     $relative = $file.FullName.Substring($repo.Length + 1)
     & git -C $repo ls-files --error-unmatch -- $relative 2>$null | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "FE-005 documentation is not tracked: $relative" }
@@ -100,6 +107,12 @@ if ($lifecycleRunbookText -notmatch 'SESSION_STATUS_REQUESTS=PASS\|FAIL\|PENDING
     $lifecycleRunbookText -notmatch 'TAB_SWITCH_PROMPT=PASS\|FAIL\|PENDING' -or
     $lifecycleRunbookText -notmatch 'AUTO_STATUS_REFRESH=PASS\|FAIL\|PENDING') {
     throw 'FE-007C runbook must include tunnel/status-refresh evidence fields'
+}
+$listenerRunbookText = if ($listenerRunbooks.Count -eq 1) { Get-Content -Raw -LiteralPath $listenerRunbooks[0].FullName } else { '' }
+if ($listenerRunbookText -notmatch 'LISTENER_REGISTERED=PASS\|FAIL' -or
+    $listenerRunbookText -notmatch 'ZIP_ENTRY_EXTRACTION=PASS\|FAIL' -or
+    $listenerRunbookText -notmatch 'SESSION_STATUS_REQUESTS=PASS\|FAIL\|PENDING') {
+    throw 'FE-007D runbook must include listener and portable-ZIP evidence fields'
 }
 
 Write-Output 'RESULT: PASS'

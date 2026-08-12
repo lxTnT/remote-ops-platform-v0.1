@@ -110,6 +110,32 @@ try {
     if ($transactionDirectories.Count -ne 0) {
         throw 'locked publish created a transaction directory'
     }
+
+    $portableContentRoot = Join-Path $tempRoot 'portable-content'
+    $portableOutputRoot = Join-Path $tempRoot 'portable-output'
+    New-Item -ItemType Directory -Path (Join-Path $portableContentRoot 'docs/development'), $portableOutputRoot | Out-Null
+    [IO.File]::WriteAllText(
+        (Join-Path $portableContentRoot 'docs/development/manual.md'),
+        'portable',
+        [Text.Encoding]::ASCII)
+    $passingValidator = Join-Path $tempRoot 'pass-validator.ps1'
+    [IO.File]::WriteAllText($passingValidator, "param([string]`$ZipPath)`r`nexit 0`r`n", [Text.Encoding]::ASCII)
+    $portablePublished = Publish-P2ValidatedPackage -ContentRoot $portableContentRoot `
+        -OutputRoot $portableOutputRoot -BundleName 'portable.zip' -ValidatorPath $passingValidator
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $portableArchive = [IO.Compression.ZipFile]::OpenRead($portablePublished.BundlePath)
+    try {
+        $portableEntries = @($portableArchive.Entries | ForEach-Object { $_.FullName })
+    }
+    finally {
+        $portableArchive.Dispose()
+    }
+    if ($portableEntries -notcontains 'docs/development/manual.md') {
+        throw 'published ZIP must use forward-slash entry names for Linux unzip'
+    }
+    if (@($portableEntries | Where-Object { $_.Contains('\') }).Count -ne 0) {
+        throw 'published ZIP contains Windows backslash entry names'
+    }
 }
 finally {
     if (Test-Path -LiteralPath $tempRoot) { Remove-Item -LiteralPath $tempRoot -Recurse -Force }

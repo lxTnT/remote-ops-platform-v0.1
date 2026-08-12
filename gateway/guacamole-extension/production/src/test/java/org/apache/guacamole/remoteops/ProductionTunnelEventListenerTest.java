@@ -8,12 +8,16 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.io.InputStream;
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import org.apache.guacamole.GuacamoleException;
 import org.apache.guacamole.io.GuacamoleReader;
 import org.apache.guacamole.io.GuacamoleWriter;
 import org.apache.guacamole.net.GuacamoleSocket;
 import org.apache.guacamole.net.GuacamoleTunnel;
 import org.apache.guacamole.net.RequestDetails;
+import org.apache.guacamole.net.auth.AuthenticatedUser;
 import org.apache.guacamole.net.auth.Credentials;
 import org.apache.guacamole.net.event.TunnelCloseEvent;
 import org.apache.guacamole.net.event.TunnelConnectEvent;
@@ -82,6 +86,62 @@ public final class ProductionTunnelEventListenerTest {
         }
     }
 
+    @Test
+    public void connectUsesAuthenticatedUserCredentialsWhenTunnelEventCredentialsAreEmpty()
+            throws Exception {
+        ScheduledExecutorService executor = Executors.newScheduledThreadPool(1);
+        try {
+            RecordingGateway gateway = new RecordingGateway("ACTIVE");
+            RecordingTunnel tunnel = new RecordingTunnel();
+            ProductionTunnelEventListener listener = new ProductionTunnelEventListener(
+                    gateway,
+                    "remote_ops_guacamole_ticket",
+                    "remote_ops_browser_session",
+                    executor,
+                    60000L);
+            Credentials authenticatedCredentials = credentials();
+            AuthenticatedUser authenticatedUser = authenticatedUser(authenticatedCredentials);
+
+            listener.handleEvent(new TunnelConnectEvent(
+                    authenticatedUser, emptyCredentials(), tunnel));
+
+            Assert.assertEquals(
+                    "the listener must use the authenticated user context when the "
+                            + "tunnel event has no browser cookies",
+                    1,
+                    gateway.statusChecks);
+        }
+        finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void manifestDeclaresLoadableProductionListener() throws Exception {
+        InputStream input = getClass().getClassLoader().getResourceAsStream("guac-manifest.json");
+        Assert.assertNotNull("production extension manifest must be packaged", input);
+        try {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            byte[] buffer = new byte[1024];
+            int read;
+            while ((read = input.read(buffer)) != -1)
+                bytes.write(buffer, 0, read);
+            String manifest = new String(bytes.toByteArray(), StandardCharsets.UTF_8);
+            Assert.assertTrue(manifest.contains(
+                    "org.apache.guacamole.remoteops.ProductionTunnelEventListener"));
+            Assert.assertTrue(manifest.contains(
+                    "org.apache.guacamole.remoteops.ProductionAuthenticationProvider"));
+        }
+        finally {
+            input.close();
+        }
+        Class<?> listenerClass = Class.forName(
+                "org.apache.guacamole.remoteops.ProductionTunnelEventListener");
+        Assert.assertTrue(org.apache.guacamole.net.event.listener.Listener.class
+                .isAssignableFrom(listenerClass));
+        Assert.assertNotNull(listenerClass.getConstructor());
+    }
+
     private static Credentials credentials() {
         final javax.servlet.http.Cookie[] cookies = new javax.servlet.http.Cookie[] {
             new javax.servlet.http.Cookie("remote_ops_guacamole_ticket", "ticket-redacted"),
@@ -106,6 +166,35 @@ public final class ProductionTunnelEventListenerTest {
                         });
         RequestDetails details = new RequestDetails(request);
         return new Credentials("synthetic-user", null, details);
+    }
+
+    private static Credentials emptyCredentials() {
+        javax.servlet.http.HttpServletRequest request =
+                (javax.servlet.http.HttpServletRequest) Proxy.newProxyInstance(
+                        ProductionTunnelEventListenerTest.class.getClassLoader(),
+                        new Class<?>[] {javax.servlet.http.HttpServletRequest.class},
+                        (proxy, method, args) -> null);
+        return new Credentials(
+                "synthetic-user",
+                null,
+                new RequestDetails(request));
+    }
+
+    private static AuthenticatedUser authenticatedUser(final Credentials credentials) {
+        return (AuthenticatedUser) Proxy.newProxyInstance(
+                ProductionTunnelEventListenerTest.class.getClassLoader(),
+                new Class<?>[] {AuthenticatedUser.class},
+                (proxy, method, args) -> {
+                    if ("getCredentials".equals(method.getName()))
+                        return credentials;
+                    if ("getIdentifier".equals(method.getName()))
+                        return "synthetic-user";
+                    if ("getEffectiveUserGroups".equals(method.getName()))
+                        return java.util.Collections.emptySet();
+                    if ("isValid".equals(method.getName()))
+                        return true;
+                    return null;
+                });
     }
 
     private static final class RecordingGateway implements ExtensionGateway {

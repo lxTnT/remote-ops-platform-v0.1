@@ -11,10 +11,16 @@ import org.apache.guacamole.net.event.CredentialEvent;
 import org.apache.guacamole.net.event.TunnelCloseEvent;
 import org.apache.guacamole.net.event.TunnelConnectEvent;
 import org.apache.guacamole.net.event.TunnelEvent;
+import org.apache.guacamole.net.event.UserEvent;
 import org.apache.guacamole.net.event.listener.Listener;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Sends authenticated tunnel lifecycle events to the Gateway outbox seam. */
 public final class ProductionTunnelEventListener implements Listener {
+
+    private static final Logger LOGGER =
+            LoggerFactory.getLogger(ProductionTunnelEventListener.class);
 
     private static final long DEFAULT_STATUS_POLL_MILLIS = 2000L;
     private static final int STATUS_WORKER_THREADS = 4;
@@ -43,6 +49,7 @@ public final class ProductionTunnelEventListener implements Listener {
         catch (Exception ignored) {
             // A missing/invalid runtime configuration is handled as a closed
             // event sink in handleEvent.
+            LOGGER.warn("REMOTE_OPS_LISTENER_INIT status=DISABLED reason=RUNTIME_CONFIG");
         }
         gateway = runtime == null ? null : runtime.getGateway();
         ticketCookieName = runtime == null
@@ -54,6 +61,8 @@ public final class ProductionTunnelEventListener implements Listener {
                 runtime == null
                         ? DEFAULT_STATUS_POLL_MILLIS
                         : runtime.getSessionStatusPollMillis());
+        LOGGER.info("REMOTE_OPS_LISTENER_REGISTERED status={}",
+                runtime == null ? "DISABLED" : "READY");
     }
 
     /** Injectable constructor used by local contract tests. */
@@ -91,8 +100,12 @@ public final class ProductionTunnelEventListener implements Listener {
     public void handleEvent(Object event) throws GuacamoleException {
         if (!(event instanceof TunnelConnectEvent) && !(event instanceof TunnelCloseEvent))
             return;
-        if (gateway == null)
+        boolean disconnect = event instanceof TunnelCloseEvent;
+        LOGGER.info("REMOTE_OPS_EVENT_RECEIVED type={}", disconnect ? "disconnect" : "connect");
+        if (gateway == null) {
+            LOGGER.warn("REMOTE_OPS_EVENT_REJECTED reason=LISTENER_NOT_READY");
             throw new GuacamoleException("Remote Ops event sink is not configured");
+        }
         if (!(event instanceof TunnelEvent) || !(event instanceof CredentialEvent))
             throw new GuacamoleException("Tunnel event credentials are missing");
         TunnelEvent tunnelEvent = (TunnelEvent) event;
@@ -102,9 +115,20 @@ public final class ProductionTunnelEventListener implements Listener {
         Credentials credentials = ((CredentialEvent) event).getCredentials();
         CookieClaims cookies = CookieClaims.fromCredentials(
                 credentials, ticketCookieName, sessionCookieName);
-        if (cookies == null)
+        if (cookies == null && event instanceof UserEvent) {
+            org.apache.guacamole.net.auth.AuthenticatedUser authenticatedUser =
+                    ((UserEvent) event).getAuthenticatedUser();
+            if (authenticatedUser != null) {
+                cookies = CookieClaims.fromCredentials(
+                        authenticatedUser.getCredentials(),
+                        ticketCookieName,
+                        sessionCookieName);
+            }
+        }
+        if (cookies == null) {
+            LOGGER.warn("REMOTE_OPS_EVENT_REJECTED reason=MISSING_BROWSER_COOKIES");
             throw new GuacamoleException("Tunnel event browser cookies are missing");
-        boolean disconnect = event instanceof TunnelCloseEvent;
+        }
         UUID tunnelId = tunnel.getUUID();
         if (disconnect)
             stopStatusChecks(tunnelId);
@@ -115,8 +139,11 @@ public final class ProductionTunnelEventListener implements Listener {
                     disconnect ? "disconnect" : "connect",
                     tunnelId,
                     disconnect ? "unknown" : null);
-            if (!disconnect)
+            if (!disconnect) {
                 startStatusChecks(tunnel, tunnelId, cookies);
+            }
+            LOGGER.info("REMOTE_OPS_EVENT_ACCEPTED type={}",
+                    disconnect ? "disconnect" : "connect");
         }
         catch (Exception ignored) {
             // The Gateway persists the event before returning success.  If the
@@ -149,6 +176,7 @@ public final class ProductionTunnelEventListener implements Listener {
         // the configured interval elapses; without this first check the
         // close event cancels the scheduled task and the Gateway sees zero
         // session-status requests for the entire lifecycle.
+        LOGGER.info("REMOTE_OPS_STATUS_POLL_STARTED");
         check.run();
         if (statusScheduler.isClosed(tunnelId))
             return;

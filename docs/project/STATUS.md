@@ -134,19 +134,19 @@ Phase 1本地基础开发无立即阻塞。正式医院联调仍需：
 - 2026-08-11 公司回传 r10 脱敏报告及补验报告已审查：包 SHA/冻结提交匹配，preflight/load-images/deploy/status/validate、同步、PVE、readiness、API/Gateway/Guacamole/RDP、事件、release/force-release、错误请求拒绝、Gateway 超时/TLS/重启、rollback/redeploy 全部 PASS；无包外修改。P2-003E/P2-003K 验收完成。Windows 测试 VM 的 `ignore-cert=true` 仍按 D-054 保留为受控例外，R-045/R-048 不关闭。
 - 2026-08-11 FE-004 r2 公司补验结论为 `FAIL`：部署/源码绑定和核心链路通过，但 revoke-worker 无可见消费证据、RDP 主动断开未闭环、区域仍显示 option ID，extension events 被报告为全部409。已创建 FE-004C；本机修复和 UX-11 完成前不得生成或传输 r3。409 必须以固定错误码和新鲜 ticket 顺序诊断，不得放宽 fail-closed 校验。
 
-## FE-004D 当前权威状态（2026-08-11）
+## FE-004D 历史状态（2026-08-11，已被 FE-007D 接续）
 
 r3 公司补验已通过部署门禁和首次连接，但 DEF-2/3/5/6、Lookup 区域显示和 UX-12 仍失败；r3 仅保留为失败历史证据。FE-004D 已修复 Gateway 事务中的 browser session 失效、真实 Listener 首次轮询注册、释放后新 lease/新 session 连接、Lookup 元数据映射和成功申请弹窗关闭。
 
 本机门禁：Backend 231 passed/11 skipped；Gateway 56 passed/2 skipped；Frontend 64 passed；Ruff、format、mypy、typecheck、lint、build、Java Maven、MySQL 8.4 生命周期探针和部署静态/负向门禁均 PASS。当前状态为 `LOCAL_DONE / COMPANY_PENDING`。
 
-该状态仅是 FE-004D 的历史本机结论。FE-005/FE-007/FE-007A 后续源码提交使 r4/r5/r6 物料全部失效，不得继续部署；当前唯一可用入口是与冻结 SHA、镜像 Manifest、JAR 和外层 SHA 绑定的 FE-005/r8。
+该状态仅是 FE-004D 的历史本机结论。FE-005/FE-007/FE-007A/FE-007B/FE-007C 后续源码提交使 r4～r9 物料全部失效，不得继续部署；当前唯一入口是与冻结 SHA、镜像 Manifest、JAR 和外层 SHA 绑定的 FE-005/r10，待 FE-007D 门禁完成后生成。
 
 ## FE-005 当前权威状态（2026-08-11）
 
 FE-005 已完成范围确认、红测、实现和本机门禁：医院同步不再读取或解析区域，历史 `hospitals.region` 保留但不覆盖；API 和正式前端仅按医院名称包含搜索，唯一标识仅作只读消歧；目录、详情和同步管理页不再展示区域。旧 `.env` 的 `region` 映射键兼容加载但忽略，新模板不包含该键。
 
-后端 212 passed/11 skipped，前端 67 passed，Ruff、format、mypy、typecheck、lint、build、PowerShell 5.1 静态合同和 diff-check 均通过；该记录是 FE-005 历史本机结论，当前由 FE-007B 接续。r4/r5/r6/r7 物料均因后续源码变化或公司失败作废；公司补验必须使用最新冻结的 FE-005/r8，确认同步、API 响应、浏览器名称搜索、同名医院和回滚结果；不得以旧包或现场临时修改替代证据。
+后端 212 passed/11 skipped，前端 67 passed，Ruff、format、mypy、typecheck、lint、build、PowerShell 5.1 静态合同和 diff-check 均通过；该记录是 FE-005 历史本机结论，当前补验由 FE-007D 接续。r4～r9 物料均因后续源码变化或公司失败作废；公司补验必须使用最新冻结的 FE-005/r10，确认同步、API 响应、浏览器名称搜索、同名医院、监听器可达性和回滚结果；不得以旧包或现场临时修改替代证据。
 
 ### FE-005A 当前状态（2026-08-12）
 
@@ -160,10 +160,10 @@ FE-006 当前为 `LOCAL_GATES_PASS / COMPANY_PENDING`。医院详情申请弹窗
 
 - 完成 P2-001 本地实现、审查、自动化验证及公司 MySQL 8.4 现场门禁。
 - P2-003 已完成 r10 公司洁净验收，保持 r10 证据和运行目录可追溯；R-045/R-048 跟踪受信任证书部署后移除 `ignore-cert`。FE-004D r4 已因 FE-005 源码变化作废，当前由 FE-005/FE-005A/FE-006 统一冻结唯一交付包。
-- FE-005A/FE-006/FE-007 已完成各自本机范围；FE-007A r7 公司补验失败后由 FE-007B 收口二次申请新 intent 和 SPA 认证上下文，FE-007C 继续收口服务端 tunnel close 与会话状态刷新。冻结前只允许生成一个 FE-005/r9 包，现场证据前保持 `COMPANY_PENDING`。
+- FE-005A/FE-006/FE-007 已完成各自本机范围；FE-007A r7 公司补验失败后由 FE-007B 收口二次申请新 intent 和 SPA 认证上下文，FE-007C 的 r9 回传又确认 Listener/session-status/tunnel close 未闭环，当前由 FE-007D 接续。冻结前只允许生成一个 FE-005/r10 包，现场证据前保持 `COMPANY_PENDING`。
 - 持续维护 D-024 FOLLOW-UP、P2-002/P2-003 外部适配器门禁和正式上架网络复验清单。
 
-FE-004C 的 R-057～R-060 为历史风险记录，已由 FE-004D 的 R-061～R-064 接续管理；它们并非因本机测试而关闭。FE-004D r4、FE-005 r5、FE-007 r6、FE-007A r7 物料因后续源码变化或公司失败作废；FE-005 的同步、名称搜索、无区域页面和 FE-007/FE-007A/FE-007B 会话闭环均须以最新 r8 脱敏现场证据关闭。
+FE-004C 的 R-057～R-060 为历史风险记录，已由 FE-004D 的 R-061～R-064 接续管理；它们并非因本机测试而关闭。FE-004D r4、FE-005 r5、FE-007 r6、FE-007A r7、FE-007B r8、FE-007C r9 物料因后续源码变化或公司失败作废；FE-005 的同步、名称搜索、无区域页面和 FE-007/FE-007A/FE-007B/FE-007C 会话闭环均须以最新 r10 脱敏现场证据关闭。
 
 ## FE-004C 历史状态（已被 FE-004D 取代）
 
@@ -217,7 +217,7 @@ CONNECTED intent，导致 `INITIAL_REDEEM` 与 `DISCONNECTED` 状态冲突；Gua
 [验收矩阵](../reports/FE-007B-验收矩阵.md)和
 [公司补验手册](../development/FE-007B-r8公司补验执行手册.md)。
 
-## FE-007C 当前状态（2026-08-12）
+## FE-007C 历史状态（2026-08-12，已被 FE-007D 接续）
 
 FE-007C 针对 r8 公司回传的 DEF-15/DEF-16：生产 Listener 在 connect 后立即执行一次
 `session-status` 并继续周期轮询；服务端撤销不依赖前端窗口引用即可驱动实际 tunnel close。
@@ -225,14 +225,32 @@ FE-007C 针对 r8 公司回传的 DEF-15/DEF-16：生产 Listener 在 connect �
 打开时不再显示无效的“返回工作空间”按钮，平台页给出标签切换提示；会话页对活动租约自动
 刷新并更新断开/释放最终提示。
 
-当前状态为 `LOCAL_GATES_PASS / COMPANY_PENDING`。本机 Backend 224 passed/11 skipped、
-Gateway 68 passed/2 skipped、Frontend 92 tests，生产 Java Maven clean/test/package、
-Ruff/mypy/typecheck/lint/format/build 均通过。唯一 r9 包须绑定本次最终冻结 SHA、镜像
-Manifest、JAR、SOURCE-COMMIT 和外层 SHA；公司 Compose/Guacamole/浏览器、CROSS_LEASE、
-NO_SESSION 与 rollback/redeploy 证据仍待补验。
+当前状态为 `HISTORICAL / COMPANY_FAIL / SUPERSEDED_BY_FE-007D`。r9 公司回传确认
+`SESSION_STATUS_REQUESTS=FAIL`、`SERVER_TUNNEL_CLOSE=FAIL`；手工关闭 RDP 后才取得
+disconnect witness。r9 物料不得继续执行；失败证据保留，新的监听器可达性与交付包兼容性由
+FE-007D 接续。详情页窗口提示、自动刷新和断开见证的已通过结果仍作为历史 UX 证据保留。
 
 任务、ADR、报告和公司入口分别见
 [FE-007C 任务书](../tasks/FE-007C-服务端隧道关闭与会话状态刷新.md)、
 [ADR-0055](../adr/ADR-0055-FE-007C服务端隧道关闭与会话状态刷新.md)、
 [验收矩阵](../reports/FE-007C-验收矩阵.md)和
 [公司补验手册](../development/FE-007C-r9公司补验执行手册.md)。
+
+## FE-007D 当前状态（2026-08-12）
+
+FE-007D 针对 r9 公司回传的监听器可达性与跨平台交付缺陷：补充生产扩展注册、事件接收、
+认证用户凭据回退和首轮 `session-status` 的固定脱敏日志；不放宽 409、跨租约或无 witness
+的 fail-closed 规则。交付发布器改用显式 `/` ZIP 条目，避免 Windows 生成的反斜杠路径被
+Ubuntu/Info-ZIP 跳过。
+
+当前状态为 `LOCAL_GATES_PASS / PACKAGE_PENDING / COMPANY_PENDING`。本机已取得 Java
+Listener seam、Manifest 可加载性和便携 ZIP 红绿证据；公司必须用新 r10 包回传
+`LISTENER_REGISTERED`、`LISTENER_RUNTIME_READY`、`CONNECT_EVENT_RECEIVED/ACCEPTED`、
+`STATUS_POLL_STARTED`、`SESSION_STATUS_REQUESTS`、`SERVER_TUNNEL_CLOSE` 和 ZIP 条目
+提取结果。r10 生成前仍需完成最新冻结提交、全量门禁、镜像/JAR/Manifest/SHA 绑定。
+
+任务、ADR、报告和公司入口分别见
+[FE-007D 任务书](../tasks/FE-007D-Guacamole监听器可达性与跨平台交付修复.md)、
+[ADR-0056](../adr/ADR-0056-FE-007D-Guacamole监听器可达性与跨平台交付.md)、
+[验收矩阵](../reports/FE-007D-验收矩阵.md)和
+[公司补验手册](../development/FE-007D-r10公司补验执行手册.md)。

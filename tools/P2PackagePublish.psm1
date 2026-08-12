@@ -1,5 +1,49 @@
 Set-StrictMode -Version Latest
 
+function New-P2PortableZip {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [string]$ContentRoot,
+        [Parameter(Mandatory = $true)] [string]$ZipPath
+    )
+
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $root = (Resolve-Path -LiteralPath $ContentRoot).Path.TrimEnd('\')
+    $fileStream = [IO.File]::Open(
+        $ZipPath,
+        [IO.FileMode]::CreateNew,
+        [IO.FileAccess]::Write,
+        [IO.FileShare]::None)
+    $archive = $null
+    try {
+        $archive = New-Object System.IO.Compression.ZipArchive(
+            $fileStream,
+            [IO.Compression.ZipArchiveMode]::Create,
+            $false)
+        foreach ($file in @(Get-ChildItem -LiteralPath $root -Recurse -File)) {
+            $entryName = $file.FullName.Substring($root.Length + 1).Replace('\', '/')
+            $entry = $archive.CreateEntry(
+                $entryName,
+                [IO.Compression.CompressionLevel]::Optimal)
+            $input = [IO.File]::OpenRead($file.FullName)
+            $output = $null
+            try {
+                $output = $entry.Open()
+                $input.CopyTo($output)
+            }
+            finally {
+                if ($null -ne $output) { $output.Dispose() }
+                $input.Dispose()
+            }
+        }
+    }
+    finally {
+        if ($null -ne $archive) { $archive.Dispose() }
+        $fileStream.Dispose()
+    }
+}
+
 function Publish-P2ValidatedPackage {
     [CmdletBinding()]
     param(
@@ -40,7 +84,7 @@ function Publish-P2ValidatedPackage {
         }
 
         New-Item -ItemType Directory -Path $transactionRoot | Out-Null
-        Compress-Archive -Path (Join-Path $content '*') -DestinationPath $candidateZip -CompressionLevel Optimal
+        New-P2PortableZip -ContentRoot $content -ZipPath $candidateZip
         $bundleSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $candidateZip).Hash.ToLowerInvariant()
         [IO.File]::WriteAllText($candidateSha, "$bundleSha  $BundleName`n", (New-Object Text.UTF8Encoding($false)))
 

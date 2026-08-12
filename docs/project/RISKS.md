@@ -130,3 +130,24 @@ browser session。FE-007A 已在个人电脑增加唯一窗口名、动态 Alemb
 reaper 和受约束的无会话安全收口；旧 ticket/cross-lease/revoked event 409 以及无 witness
 fail-closed 不变；r7 又确认新 intent 状态冲突和 SPA token 残留，已转 FE-007B。Docker/JAR/Compose/真实浏览器/worker/MySQL 证据仍待补验；不得使用
 document.cookie、无痕窗口、包外脚本或放宽 409 规避这些风险。
+
+## 2026-08-12：FE-007C r9 公司回传后的风险校准
+
+FE-007C/r9 公司报告明确记录 `SESSION_STATUS_REQUESTS=FAIL` 与
+`SERVER_TUNNEL_CLOSE=FAIL`：force-release 的 revoke outbox 虽成功，实际 tunnel 未由
+服务端关闭，直到手工关闭 RDP 才取得 disconnect witness。FE-007C 标记为
+`HISTORICAL / COMPANY_FAIL / SUPERSEDED_BY_FE-007D`；不得把 r9 的本机 Java seam
+测试当作现场通过。
+
+新增当前风险：
+
+- **R-073 / OPEN / COMPANY_PENDING**：生产 Guacamole Listener 可能已加载 JAR 但未完成
+  runtime registration、事件分发或认证凭据传递，导致首轮 `session-status` 为0。FE-007D
+  增加固定脱敏日志和同用户认证凭据回退；公司必须回传 Listener 注册、connect 事件、首轮
+  轮询、实际 tunnel close 的完整时间窗。
+- **R-074 / OPEN / COMPANY_PENDING**：Windows 生成的 ZIP 目录条目含反斜杠，Ubuntu
+  Info-ZIP 可能跳过 `docs/*`；FE-007D 发布器改为显式正斜杠条目，公司须执行外层 SHA、
+  `unzip -t` 和解压后条目完整性检查。
+
+FE-007D 未改变 409、跨租约、旧票据和无 disconnect witness 的 fail-closed 规则；在公司
+脱敏证据取得前，R-073/R-074 不得关闭。
