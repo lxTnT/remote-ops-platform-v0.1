@@ -128,29 +128,35 @@ public final class ProductionTunnelEventListener implements Listener {
 
     private void startStatusChecks(
             final GuacamoleTunnel tunnel, UUID tunnelId, final CookieClaims cookies) {
+        final Runnable check = new Runnable() {
+            @Override
+            public void run() {
+                boolean closed = revocationMonitor.checkOnce(
+                        gateway,
+                        cookies.getTicket(),
+                        cookies.getBrowserSession(),
+                        new SessionRevocationMonitor.TunnelControl() {
+                            @Override
+                            public void close() throws Exception {
+                                tunnel.close();
+                            }
+                        });
+                if (closed)
+                    stopStatusChecks(tunnelId);
+            }
+        };
+        // Prove the session status immediately.  A tunnel can close before
+        // the configured interval elapses; without this first check the
+        // close event cancels the scheduled task and the Gateway sees zero
+        // session-status requests for the entire lifecycle.
+        check.run();
+        if (statusScheduler.isClosed(tunnelId))
+            return;
         // watch() replaces an existing task for duplicate connect events.  Do
         // not call stop() here: stop permanently marks a tunnel closed and
         // would make the first poll a no-op, leaving force-release unable to
         // close the live Guacamole tunnel.
-        statusScheduler.watch(
-                tunnelId,
-                new Runnable() {
-                    @Override
-                    public void run() {
-                        boolean closed = revocationMonitor.checkOnce(
-                                gateway,
-                                cookies.getTicket(),
-                                cookies.getBrowserSession(),
-                                new SessionRevocationMonitor.TunnelControl() {
-                                    @Override
-                                    public void close() throws Exception {
-                                        tunnel.close();
-                                    }
-                                });
-                        if (closed)
-                            stopStatusChecks(tunnelId);
-                    }
-                });
+        statusScheduler.watch(tunnelId, check);
     }
 
     private void stopStatusChecks(UUID tunnelId) {

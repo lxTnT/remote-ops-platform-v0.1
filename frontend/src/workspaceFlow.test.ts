@@ -1,13 +1,16 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { ApiError, type PlatformApi, type WorkspaceLease } from '@/api/platform'
 import {
   clearEnterOperationKey,
   clearWorkspaceState,
+  closeHandoffWindow,
   enterWorkspace,
+  getHandoffLeaseIds,
   getOrCreateEnterOperationKey,
   getRememberedLeaseId,
   rememberActiveLease,
+  rememberHandoffWindow,
   workspaceErrorMessage,
 } from './workspaceFlow'
 
@@ -86,5 +89,15 @@ describe('workspaceErrorMessage', () => {
     expect(getRememberedLeaseId()).toBeNull()
     expect(getOrCreateEnterOperationKey('lease-user-a')).not.toBe(priorKey)
     clearWorkspaceState()
+  })
+
+  it('shares a handoff window across detail and sessions components', () => {
+    const handoff = { closed: false, close: vi.fn() } as unknown as Window
+    rememberHandoffWindow('lease-shared-redacted', handoff)
+
+    expect(getHandoffLeaseIds()).toEqual(['lease-shared-redacted'])
+    closeHandoffWindow('lease-shared-redacted')
+    expect(handoff.close).toHaveBeenCalledOnce()
+    expect(getHandoffLeaseIds()).toEqual([])
   })
 })

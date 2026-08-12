@@ -78,8 +78,10 @@
 | R-070 | 失败 handoff 的过期 browser session 滞留，租约无法安全释放 | 高 | 高 | session `active=1` 已超过 expires_at 且无 connect 事实，普通 release 卡在 `RELEASING` | FE-007A 增加 grace 后幂等 reaper；有 connect 事实不回收；无会话超时收口必须有 revoke 成功、无活动 RemoteSession、无 CONNECTED intent 和独立审计；公司 worker/Lease-B 证据前保持 OPEN | OPEN |
 | R-071 | 断开后新 launch 仍重放旧 intent，fresh `INITIAL_REDEEM` 与 `DISCONNECTED` 冲突 | 高 | 高 | r7 公司报告 fresh reconnect 4/4 返回 409；旧 intent/新幂等键路径未形成新 pending intent | FE-007B 先失效旧 claims/intents，再创建新 intent，并为新 PENDING intent 增加受控 DISCONNECTED initial redeem；公司 r8 首连证据前保持 OPEN | OPEN |
 | R-072 | Guacamole SPA origin localStorage 保留旧 GUAC_AUTH_TOKEN | 高 | 高 | r7 同标签页只有人工 removeItem 后首次 connect=200；窗口名和 HttpOnly cookie 轮换不能隔离 origin localStorage | FE-007B handoff 前只删除已知 SPA token，不接触 document.cookie；公司同浏览器无手工清理证据前保持 OPEN | OPEN |
+| R-073 | Production Listener 首轮 session-status 缺失导致短生命周期 tunnel 不会自动关闭 | 高 | 高 | 公司 r8 记录 session-status 请求数为0，force-release 后仍可操作 RDP | FE-007C 在 connect 后立即执行首轮查询并继续周期轮询；公司以当前 JAR、真实 Compose 和 tunnel close/disconnect witness 验证前保持 OPEN | OPEN |
+| R-074 | 详情页切换会话页后窗口引用和租约状态提示过期 | 中 | 中 | 详情页打开 RDP 后进入“我的会话”看不到可用断开控制，手动刷新才显示最终状态 | FE-007C 使用模块级 handoff 注册表、去除无效返回按钮和活动租约自动刷新；公司浏览器矩阵完成前保持 OPEN | OPEN |
 
-说明：R-057～R-060 属于 FE-004C 的历史风险记录，已由 R-061～R-064 接续管理；历史记录不表示已关闭。R-061～R-064 只有在公司 FE-005/r5 取得脱敏现场证据后才能分别关闭，个人电脑测试不能替代该证据。R-068～R-070 由 FE-007A 接续，r6 现场结论和临时修改不能关闭这些风险。
+说明：R-057～R-060 属于 FE-004C 的历史风险记录，已由 R-061～R-064 接续管理；历史记录不表示已关闭。R-061～R-064 只有在公司 FE-005/r5 取得脱敏现场证据后才能分别关闭，个人电脑测试不能替代该证据。R-068～R-070 由 FE-007A 接续，R-071～R-072 由 FE-007B 接续；r6/r7/r8 现场结论和临时修改不能关闭当前 R-073～R-074。
 
 ## 风险评审规则
 

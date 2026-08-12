@@ -6,12 +6,14 @@ import StatePanel from '@/components/StatePanel.vue'
 import { formatApiDateTime, parseApiDateTime } from '@/dateTime'
 import {
   clearRememberedLease,
+  closeHandoffWindow,
   clearDisconnectOperationKey,
   clearEnterOperationKey,
   createIdempotencyKey,
   enterWorkspace,
   getOrCreateDisconnectOperationKey,
   getOrCreateEnterOperationKey,
+  getHandoffLeaseIds,
   getRememberedLeaseId,
   workspaceErrorMessage,
 } from '@/workspaceFlow'
@@ -34,14 +36,14 @@ const refreshing = ref(false)
 const requestInFlight = ref(false)
 const working = ref(new Set<string>())
 const rememberedLeaseId = ref<string | null>(getRememberedLeaseId())
-const handoffWindows = new Map<string, Window>()
-const handoffLeaseIds = ref(new Set<string>())
+const handoffLeaseIds = ref(new Set<string>(getHandoffLeaseIds()))
 const releasePending = ref<WorkspaceLease | null>(null)
 const releaseDialog = ref<HTMLElement | null>(null)
 const disconnectPending = ref<WorkspaceLease | null>(null)
 const disconnectDialog = ref<HTMLElement | null>(null)
 let releaseReturnFocus: HTMLElement | null = null
 let disconnectReturnFocus: HTMLElement | null = null
+let refreshTimer: ReturnType<typeof setInterval> | null = null
 
 const hasActiveLeases = computed(() =>
   leases.value.some((lease) =>
@@ -114,6 +116,32 @@ const pageSummary = computed(
   () => `共 ${total.value} 条，第 ${pageNumber.value} / ${pageCount.value} 页`,
 )
 
+function updateLifecycleNotice(
+  previous: WorkspaceLease[],
+  next: WorkspaceLease[],
+) {
+  const nextById = new Map(next.map((lease) => [lease.id, lease]))
+  for (const before of previous) {
+    const after = nextById.get(before.id)
+    if (!after) continue
+    if (
+      before.disconnect_requested_at &&
+      !after.disconnect_requested_at &&
+      after.status === 'DISCONNECTED'
+    ) {
+      actionNotice.value = '远程桌面已断开，租约仍保留，可按需重连。'
+      return
+    }
+    if (
+      before.status === 'RELEASING' &&
+      ['RELEASED', 'FORCE_RELEASED'].includes(after.status)
+    ) {
+      actionNotice.value = '工作空间已释放。'
+      return
+    }
+  }
+}
+
 async function load(requestedOffset = offset.value) {
   if (requestInFlight.value) return
   requestInFlight.value = true
@@ -123,10 +151,12 @@ async function load(requestedOffset = offset.value) {
   errorMessage.value = ''
   try {
     const page = await props.api.listMyLeases(requestedOffset, pageSize)
+    updateLifecycleNotice(leases.value, page.items)
     leases.value = page.items
     offset.value = page.offset
     total.value = page.total
     state.value = 'ready'
+    actionError.value = ''
   } catch (error) {
     const message = workspaceErrorMessage(error)
     if (hasVisibleLeases) actionError.value = message
@@ -158,18 +188,8 @@ function setWorking(leaseId: string, value: boolean) {
   working.value = next
 }
 
-function rememberHandoff(leaseId: string, handoff: Window | null | undefined) {
-  if (!handoff) return
-  handoffWindows.set(leaseId, handoff)
-  handoffLeaseIds.value = new Set(handoffWindows.keys())
-}
-
-function returnToWorkspace(leaseId: string) {
-  const handoff = handoffWindows.get(leaseId)
-  if (handoff && !handoff.closed) handoff.close()
-  handoffWindows.delete(leaseId)
-  handoffLeaseIds.value = new Set(handoffWindows.keys())
-  window.focus()
+function syncHandoffLeaseIds(): void {
+  handoffLeaseIds.value = new Set(getHandoffLeaseIds())
 }
 
 async function enter(lease: WorkspaceLease) {
@@ -178,12 +198,12 @@ async function enter(lease: WorkspaceLease) {
   actionError.value = ''
   actionNotice.value = ''
   try {
-    const handoff = await enterWorkspace(
+    await enterWorkspace(
       props.api,
       lease,
       getOrCreateEnterOperationKey(lease.id),
     )
-    rememberHandoff(lease.id, handoff)
+    syncHandoffLeaseIds()
     connectionFailureLeaseId.value = null
   } catch (error) {
     connectionFailureLeaseId.value = lease.id
@@ -308,7 +328,8 @@ async function confirmRelease(): Promise<void> {
     clearRememberedLease(lease.id)
     clearEnterOperationKey(lease.id)
     connectionFailureLeaseId.value = null
-    returnToWorkspace(lease.id)
+    closeHandoffWindow(lease.id)
+    syncHandoffLeaseIds()
     rememberedLeaseId.value = getRememberedLeaseId()
     actionNotice.value = '工作空间已进入释放流程。'
   } catch (error) {
@@ -337,7 +358,8 @@ async function confirmDisconnect(): Promise<void> {
     )
     clearDisconnectOperationKey(lease.id)
     connectionFailureLeaseId.value = null
-    returnToWorkspace(lease.id)
+    closeHandoffWindow(lease.id)
+    syncHandoffLeaseIds()
     await load(offset.value)
     actionNotice.value =
       updated.status === 'DISCONNECTED'
@@ -357,12 +379,30 @@ function retryFailedConnection(): void {
   if (lease) void enter(lease)
 }
 
-onMounted(load)
+onMounted(() => {
+  void load()
+  refreshTimer = setInterval(() => {
+    syncHandoffLeaseIds()
+    if (
+      !requestInFlight.value &&
+      leases.value.some((lease) =>
+        ['LEASED', 'IN_USE', 'DISCONNECTED', 'RELEASING'].includes(
+          lease.status,
+        ),
+      )
+    ) {
+      void load(offset.value)
+    }
+  }, 5000)
+  ;(refreshTimer as unknown as { unref?: () => void }).unref?.()
+})
 onBeforeUnmount(() => {
   releasePending.value = null
   releaseReturnFocus = null
   disconnectPending.value = null
   disconnectReturnFocus = null
+  if (refreshTimer !== null) clearInterval(refreshTimer)
+  refreshTimer = null
 })
 </script>
 
@@ -520,15 +560,9 @@ onBeforeUnmount(() => {
         </div>
         <div v-if="handoffLeaseIds.has(lease.id)" class="handoff-actions">
           <p class="muted" role="status">
-            远程桌面已在新标签页打开；控制按钮保留在当前工作空间页面。
+            远程桌面已在新标签页打开；请切换到该标签页使用
+            RDP，断开和释放仍在当前页面管理。
           </p>
-          <button
-            class="secondary-button"
-            type="button"
-            @click="returnToWorkspace(lease.id)"
-          >
-            返回工作空间
-          </button>
         </div>
       </article>
     </div>

@@ -4,6 +4,7 @@ import { createUuid } from '@/uuid'
 const ACTIVE_LEASE_KEY = 'remote-ops-active-lease-id'
 const enterOperationKeys = new Map<string, string>()
 const disconnectOperationKeys = new Map<string, string>()
+const handoffWindows = new Map<string, Window>()
 
 export function createIdempotencyKey(prefix: string): string {
   return `${prefix}:${createUuid()}`
@@ -72,6 +73,24 @@ export function clearWorkspaceState(): void {
   }
   enterOperationKeys.clear()
   disconnectOperationKeys.clear()
+  handoffWindows.clear()
+}
+
+export function rememberHandoffWindow(
+  leaseId: string,
+  handoff: Window | null | undefined,
+): void {
+  if (handoff) handoffWindows.set(leaseId, handoff)
+}
+
+export function getHandoffLeaseIds(): string[] {
+  return [...handoffWindows.keys()]
+}
+
+export function closeHandoffWindow(leaseId: string): void {
+  const handoff = handoffWindows.get(leaseId)
+  if (handoff && !handoff.closed) handoff.close()
+  handoffWindows.delete(leaseId)
 }
 
 /**
@@ -100,7 +119,9 @@ export async function enterWorkspace(
     await api.redeemBrowserLaunch(launch.launch_reference, operationKey)
     clearEnterOperationKey(lease.id)
   }
-  return api.openBrowserHandoff()
+  const handoff = await api.openBrowserHandoff()
+  rememberHandoffWindow(lease.id, handoff)
+  return handoff
 }
 
 export function workspaceErrorMessage(error: unknown): string {

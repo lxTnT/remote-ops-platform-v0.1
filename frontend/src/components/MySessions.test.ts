@@ -8,6 +8,7 @@ import type {
 } from '@/api/platform'
 
 import MySessions from './MySessions.vue'
+import { clearWorkspaceState } from '@/workspaceFlow'
 
 const operator = {
   id: 'operator-redacted',
@@ -88,7 +89,9 @@ function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
 
 afterEach(() => {
   vi.restoreAllMocks()
+  vi.useRealTimers()
   sessionStorage.clear()
+  clearWorkspaceState()
 })
 
 describe('MySessions', () => {
@@ -144,13 +147,15 @@ describe('MySessions', () => {
     expect(api.openBrowserHandoff).toHaveBeenCalledOnce()
     expect(api.launchLease).toHaveBeenCalledOnce()
     expect(api.redeemBrowserLaunch).toHaveBeenCalledOnce()
-    expect(wrapper.text()).toContain('返回工作空间')
-    const back = wrapper
-      .findAll('button')
-      .find((button) => button.text() === '返回工作空间')
-    expect(back).toBeDefined()
-    await back!.trigger('click')
-    expect(handoff.close).toHaveBeenCalledOnce()
+    expect(wrapper.text()).toContain(
+      '请切换到该标签页使用 RDP，断开和释放仍在当前页面管理。',
+    )
+    expect(
+      wrapper
+        .findAll('button')
+        .some((button) => button.text() === '返回工作空间'),
+    ).toBe(false)
+    expect(handoff.close).not.toHaveBeenCalled()
   })
 
   it('disconnects an in-use lease without releasing it', async () => {
@@ -455,6 +460,45 @@ describe('MySessions', () => {
     })
     await flushPromises()
     expect(wrapper.text()).toContain('刷新状态')
+  })
+
+  it('automatically refreshes lifecycle state and updates stale disconnect notice', async () => {
+    vi.useFakeTimers()
+    const disconnecting = {
+      ...activeLease,
+      status: 'IN_USE' as const,
+      disconnect_requested_at: '2026-08-11T04:00:00Z',
+    }
+    const disconnected = {
+      ...activeLease,
+      status: 'DISCONNECTED' as const,
+      disconnect_requested_at: null,
+    }
+    const listMyLeases = vi
+      .fn()
+      .mockResolvedValueOnce({
+        items: [disconnecting],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      })
+      .mockResolvedValueOnce({
+        items: [disconnected],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      })
+    const wrapper = mount(MySessions, {
+      props: { api: apiWith({ listMyLeases }), user: operator },
+    })
+    await flushPromises()
+
+    await vi.advanceTimersByTimeAsync(5000)
+    await flushPromises()
+
+    expect(listMyLeases).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('远程桌面已断开，租约仍保留，可按需重连。')
+    wrapper.unmount()
   })
 
   it('prevents duplicate session pagination requests while loading', async () => {

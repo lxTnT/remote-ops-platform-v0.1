@@ -55,6 +55,33 @@ public final class ProductionTunnelEventListenerTest {
         }
     }
 
+    @Test
+    public void immediateCloseAfterConnectStillPerformsOneStatusCheck() throws Exception {
+        ScheduledExecutorService executor = Executors.newScheduledThreadPool(1);
+        try {
+            RecordingGateway gateway = new RecordingGateway("ACTIVE");
+            RecordingTunnel tunnel = new RecordingTunnel();
+            ProductionTunnelEventListener listener = new ProductionTunnelEventListener(
+                    gateway,
+                    "remote_ops_guacamole_ticket",
+                    "remote_ops_browser_session",
+                    executor,
+                    60000L);
+            Credentials credentials = credentials();
+
+            listener.handleEvent(new TunnelConnectEvent(null, credentials, tunnel));
+            listener.handleEvent(new TunnelCloseEvent(null, credentials, tunnel));
+
+            Assert.assertEquals(
+                    "a short-lived tunnel must still prove one status check",
+                    1,
+                    gateway.statusChecks);
+        }
+        finally {
+            executor.shutdownNow();
+        }
+    }
+
     private static Credentials credentials() {
         final javax.servlet.http.Cookie[] cookies = new javax.servlet.http.Cookie[] {
             new javax.servlet.http.Cookie("remote_ops_guacamole_ticket", "ticket-redacted"),
@@ -83,7 +110,16 @@ public final class ProductionTunnelEventListenerTest {
 
     private static final class RecordingGateway implements ExtensionGateway {
         private final List<String> events = new ArrayList<String>();
+        private final String status;
         private volatile int statusChecks;
+
+        private RecordingGateway() {
+            this("REVOKED");
+        }
+
+        private RecordingGateway(String status) {
+            this.status = status;
+        }
 
         @Override
         public RedeemResult redeem(String ticket, String browserSession, String catalogDigest) {
@@ -95,7 +131,7 @@ public final class ProductionTunnelEventListenerTest {
         @Override
         public String sessionStatus(String ticket, String browserSession) {
             statusChecks++;
-            return "REVOKED";
+            return status;
         }
 
         @Override

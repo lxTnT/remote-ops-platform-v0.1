@@ -160,7 +160,7 @@ FE-006 当前为 `LOCAL_GATES_PASS / COMPANY_PENDING`。医院详情申请弹窗
 
 - 完成 P2-001 本地实现、审查、自动化验证及公司 MySQL 8.4 现场门禁。
 - P2-003 已完成 r10 公司洁净验收，保持 r10 证据和运行目录可追溯；R-045/R-048 跟踪受信任证书部署后移除 `ignore-cert`。FE-004D r4 已因 FE-005 源码变化作废，当前由 FE-005/FE-005A/FE-006 统一冻结唯一交付包。
-- FE-005A/FE-006/FE-007 已完成各自本机范围；FE-007A r7 公司补验失败后由 FE-007B 收口二次申请新 intent 和 SPA 认证上下文。冻结前只允许生成一个 FE-005/r8 包，现场证据前保持 `COMPANY_PENDING`。
+- FE-005A/FE-006/FE-007 已完成各自本机范围；FE-007A r7 公司补验失败后由 FE-007B 收口二次申请新 intent 和 SPA 认证上下文，FE-007C 继续收口服务端 tunnel close 与会话状态刷新。冻结前只允许生成一个 FE-005/r9 包，现场证据前保持 `COMPANY_PENDING`。
 - 持续维护 D-024 FOLLOW-UP、P2-002/P2-003 外部适配器门禁和正式上架网络复验清单。
 
 FE-004C 的 R-057～R-060 为历史风险记录，已由 FE-004D 的 R-061～R-064 接续管理；它们并非因本机测试而关闭。FE-004D r4、FE-005 r5、FE-007 r6、FE-007A r7 物料因后续源码变化或公司失败作废；FE-005 的同步、名称搜索、无区域页面和 FE-007/FE-007A/FE-007B 会话闭环均须以最新 r8 脱敏现场证据关闭。
@@ -200,7 +200,7 @@ worker 只回收超过 grace 且没有 connect 事实的过期 browser session�
 本机摘要：Backend 223 passed/11 skipped；Gateway 67 passed/2 skipped；Frontend 89 passed。
 任务、ADR、报告和执行入口仅作为历史证据保留；当前入口见 FE-007B。
 
-## FE-007B 当前权威状态（2026-08-12）
+## FE-007B 历史状态（2026-08-12，已被 FE-007C 接续）
 
 FE-005 r7 公司报告已把剩余问题收敛为两条可复现缺陷：断开后新 launch/redeem 仍沿用旧
 CONNECTED intent，导致 `INITIAL_REDEEM` 与 `DISCONNECTED` 状态冲突；Guacamole SPA 的
@@ -209,10 +209,30 @@ CONNECTED intent，导致 `INITIAL_REDEEM` 与 `DISCONNECTED` 状态冲突；Gua
 新 intent 的 initial redeem 受控允许 `DISCONNECTED`；handoff 前只清理该 SPA token，不接触
 `document.cookie`，旧票据/跨租约/撤销事件 409 保持不变。
 
-当前状态为 `LOCAL_GATES_PASS / COMPANY_PENDING`；FE-007B 的交付必须以同一冻结 SHA
-绑定 `FE-005-remote-ops-v0.5.0-r8.zip`、镜像 Manifest、JAR、SOURCE-COMMIT 和外层 SHA。
+当前状态为 `HISTORICAL / COMPANY_CORE_PASS / SUPERSEDED_BY_FE-007C`；r8 核心二次申请
+修复已由公司回传确认，但 DEF-15/DEF-16 仍待 FE-007C 收口。r8 物料不得继续作为当前入口。
 任务、ADR、报告和执行入口分别见
 [FE-007B 任务书](../tasks/FE-007B-断开后新会话与Guacamole认证上下文修复.md)、
 [ADR-0054](../adr/ADR-0054-FE-007B断开后新会话与SPA认证上下文.md)、
 [验收矩阵](../reports/FE-007B-验收矩阵.md)和
 [公司补验手册](../development/FE-007B-r8公司补验执行手册.md)。
+
+## FE-007C 当前状态（2026-08-12）
+
+FE-007C 针对 r8 公司回传的 DEF-15/DEF-16：生产 Listener 在 connect 后立即执行一次
+`session-status` 并继续周期轮询；服务端撤销不依赖前端窗口引用即可驱动实际 tunnel close。
+前端 handoff 窗口注册表提升到模块级，医院详情切到“我的会话”后仍可断开；RDP 已在新标签页
+打开时不再显示无效的“返回工作空间”按钮，平台页给出标签切换提示；会话页对活动租约自动
+刷新并更新断开/释放最终提示。
+
+当前状态为 `LOCAL_GATES_PASS / COMPANY_PENDING`。本机 Backend 224 passed/11 skipped、
+Gateway 68 passed/2 skipped、Frontend 92 tests，生产 Java Maven clean/test/package、
+Ruff/mypy/typecheck/lint/format/build 均通过。唯一 r9 包须绑定本次最终冻结 SHA、镜像
+Manifest、JAR、SOURCE-COMMIT 和外层 SHA；公司 Compose/Guacamole/浏览器、CROSS_LEASE、
+NO_SESSION 与 rollback/redeploy 证据仍待补验。
+
+任务、ADR、报告和公司入口分别见
+[FE-007C 任务书](../tasks/FE-007C-服务端隧道关闭与会话状态刷新.md)、
+[ADR-0055](../adr/ADR-0055-FE-007C服务端隧道关闭与会话状态刷新.md)、
+[验收矩阵](../reports/FE-007C-验收矩阵.md)和
+[公司补验手册](../development/FE-007C-r9公司补验执行手册.md)。
