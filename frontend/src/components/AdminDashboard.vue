@@ -106,6 +106,81 @@ function readUrlState(): void {
     Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0
 }
 
+function replaceUrlState(nextOffset: number): void {
+  if (typeof window === 'undefined') return
+  const params = new URLSearchParams()
+  const values: Record<string, string> = {
+    hospital_id: selectedHospitalId.value,
+    user_id: selectedUserId.value,
+    started_from: startedFrom.value,
+    started_to: startedTo.value,
+  }
+  Object.entries(values).forEach(([key, value]) => {
+    if (value) params.set(key, value)
+  })
+  if (nextOffset > 0) params.set('offset', String(nextOffset))
+  const search = params.toString()
+  window.history.replaceState(
+    {},
+    '',
+    `${window.location.pathname}${search ? `?${search}` : ''}`,
+  )
+}
+
+function sanitizeControlledSelections(): void {
+  let changed = false
+  if (
+    selectedHospitalId.value &&
+    !hospitals.value.some(
+      (hospital) => hospital.id === selectedHospitalId.value,
+    )
+  ) {
+    selectedHospitalId.value = ''
+    changed = true
+  }
+  if (
+    selectedUserId.value &&
+    !users.value.some((localUser) => localUser.id === selectedUserId.value)
+  ) {
+    selectedUserId.value = ''
+    changed = true
+  }
+  if (changed) replaceUrlState(offset.value)
+}
+
+function sanitizeUrlDateRange(): void {
+  const fromTimestamp = startedFrom.value
+    ? new Date(startedFrom.value).getTime()
+    : undefined
+  const toTimestamp = startedTo.value
+    ? new Date(startedTo.value).getTime()
+    : undefined
+  const invalidFrom =
+    startedFrom.value !== '' &&
+    (fromTimestamp === undefined || Number.isNaN(fromTimestamp))
+  const invalidTo =
+    startedTo.value !== '' &&
+    (toTimestamp === undefined || Number.isNaN(toTimestamp))
+  if (
+    !invalidFrom &&
+    !invalidTo &&
+    (fromTimestamp === undefined ||
+      toTimestamp === undefined ||
+      (Number.isFinite(fromTimestamp) &&
+        Number.isFinite(toTimestamp) &&
+        toTimestamp >= fromTimestamp))
+  ) {
+    return
+  }
+  startedFrom.value = ''
+  startedTo.value = ''
+  filterError.value =
+    invalidFrom || invalidTo
+      ? 'URL 时间筛选格式无效，已清除时间筛选。'
+      : 'URL 日期范围无效，已清除时间筛选。'
+  replaceUrlState(offset.value)
+}
+
 function writeUrlState(nextOffset: number): void {
   if (typeof window === 'undefined') return
   const params = new URLSearchParams()
@@ -128,10 +203,23 @@ function writeUrlState(nextOffset: number): void {
 }
 
 function validateFilters(): boolean {
+  const fromTimestamp = startedFrom.value
+    ? new Date(startedFrom.value).getTime()
+    : undefined
+  const toTimestamp = startedTo.value
+    ? new Date(startedTo.value).getTime()
+    : undefined
   if (
-    startedFrom.value &&
-    startedTo.value &&
-    new Date(startedTo.value).getTime() < new Date(startedFrom.value).getTime()
+    (fromTimestamp !== undefined && Number.isNaN(fromTimestamp)) ||
+    (toTimestamp !== undefined && Number.isNaN(toTimestamp))
+  ) {
+    filterError.value = '时间筛选格式无效。'
+    return false
+  }
+  if (
+    fromTimestamp !== undefined &&
+    toTimestamp !== undefined &&
+    toTimestamp < fromTimestamp
   ) {
     filterError.value = '结束时间不能早于开始时间。'
     return false
@@ -173,10 +261,17 @@ async function loadFilterOptions(): Promise<void> {
     .then(([hospitalPage, localUsers]) => {
       hospitals.value = hospitalPage.items
       users.value = localUsers
+      sanitizeControlledSelections()
       filterOptionsLoaded = true
     })
     .catch((error) => {
       filterOptionsError.value = safeErrorMessage(error, '筛选选项加载失败')
+      // Without the controlled option lists, never submit arbitrary URL IDs.
+      if (selectedHospitalId.value || selectedUserId.value) {
+        selectedHospitalId.value = ''
+        selectedUserId.value = ''
+        replaceUrlState(offset.value)
+      }
     })
     .finally(() => {
       filterOptionsLoading.value = false
@@ -204,10 +299,14 @@ async function load(
   else refreshing.value = true
   errorMessage.value = ''
   try {
+    await loadFilterOptions()
+    // Popstate can replace URL values after options were initially cached.
+    // Re-validate on every load so hand-edited history cannot inject IDs.
+    sanitizeControlledSelections()
+    sanitizeUrlDateRange()
     const [nextSummary, leasePage] = await Promise.all([
       props.api.getAdminWorkspaceSummary(),
       props.api.listAdminWorkspaceLeases(leaseQuery(requestedOffset)),
-      loadFilterOptions(),
     ])
     summary.value = nextSummary
     leases.value = leasePage.items

@@ -245,6 +245,113 @@ describe('AdminDashboard', () => {
     })
   })
 
+  it('drops URL filter IDs that are not controlled options before querying', async () => {
+    window.history.replaceState(
+      {},
+      '',
+      '/admin/workspaces?hospital_id=not-an-option&user_id=not-an-option',
+    )
+    const listAdminWorkspaceLeases = vi
+      .fn()
+      .mockResolvedValue({ items: [lease], offset: 0, limit: 20, total: 1 })
+    const api = apiWith({ listAdminWorkspaceLeases })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+
+    expect(listAdminWorkspaceLeases).toHaveBeenLastCalledWith({
+      current_only: true,
+      offset: 0,
+      limit: 20,
+    })
+    expect(window.location.search).toBe('')
+    expect(
+      (
+        wrapper.get('[data-testid="dashboard-hospital-filter"]')
+          .element as HTMLSelectElement
+      ).value,
+    ).toBe('')
+  })
+
+  it('revalidates filter IDs after a popstate URL change', async () => {
+    const listAdminWorkspaceLeases = vi
+      .fn()
+      .mockResolvedValue({ items: [lease], offset: 0, limit: 20, total: 1 })
+    const api = apiWith({ listAdminWorkspaceLeases })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+    listAdminWorkspaceLeases.mockClear()
+
+    window.history.pushState(
+      {},
+      '',
+      '/admin/workspaces?hospital_id=not-an-option&user_id=not-an-option',
+    )
+    window.dispatchEvent(new PopStateEvent('popstate'))
+    await flushPromises()
+
+    expect(listAdminWorkspaceLeases).toHaveBeenCalledWith({
+      current_only: true,
+      offset: 0,
+      limit: 20,
+    })
+    expect(window.location.search).toBe('')
+    wrapper.unmount()
+  })
+
+  it('clears an inverted date range from a popstate URL before querying', async () => {
+    const listAdminWorkspaceLeases = vi
+      .fn()
+      .mockResolvedValue({ items: [lease], offset: 0, limit: 20, total: 1 })
+    const api = apiWith({ listAdminWorkspaceLeases })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+    listAdminWorkspaceLeases.mockClear()
+
+    window.history.pushState(
+      {},
+      '',
+      '/admin/workspaces?started_from=2026-08-11T12%3A00&started_to=2026-08-11T08%3A00',
+    )
+    window.dispatchEvent(new PopStateEvent('popstate'))
+    await flushPromises()
+
+    expect(listAdminWorkspaceLeases).toHaveBeenCalledWith({
+      current_only: true,
+      offset: 0,
+      limit: 20,
+    })
+    expect(window.location.search).toBe('')
+    expect(wrapper.text()).toContain('URL 日期范围无效，已清除时间筛选')
+    wrapper.unmount()
+  })
+
+  it('clears a one-sided invalid date from a popstate URL before querying', async () => {
+    const listAdminWorkspaceLeases = vi
+      .fn()
+      .mockResolvedValue({ items: [lease], offset: 0, limit: 20, total: 1 })
+    const api = apiWith({ listAdminWorkspaceLeases })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+    listAdminWorkspaceLeases.mockClear()
+
+    window.history.pushState(
+      {},
+      '',
+      '/admin/workspaces?started_from=not-a-date',
+    )
+    window.dispatchEvent(new PopStateEvent('popstate'))
+    await flushPromises()
+
+    expect(listAdminWorkspaceLeases).toHaveBeenCalledWith({
+      current_only: true,
+      offset: 0,
+      limit: 20,
+    })
+    expect(window.location.search).toBe('')
+    expect(wrapper.text()).toContain('URL 时间筛选格式无效')
+    wrapper.unmount()
+  })
+
   it('clears dashboard filters and returns to the first unfiltered page', async () => {
     const listAdminWorkspaceLeases = vi
       .fn()
