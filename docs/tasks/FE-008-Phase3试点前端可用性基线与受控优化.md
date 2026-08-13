@@ -1,6 +1,6 @@
 # FE-008：Phase 3 试点前端可用性基线与受控优化
 
-状态：`SCOPE_FROZEN / IMPLEMENTATION_PENDING / COMPANY_PENDING`
+状态：`SCOPE_FROZEN / IMPLEMENTATION_IN_PROGRESS / COMPANY_PENDING`
 
 适用阶段：Phase 3 十家医院试点准备与早期试用。本任务不是全量视觉重构；目标是在不改变既有
 权限、租约、Gateway、Guacamole 和同步安全合同的前提下，建立可供试点测量的前端可用性基线，

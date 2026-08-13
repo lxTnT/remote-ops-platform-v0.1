@@ -1,7 +1,8 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { AdminPlatformApi, AdminWorkspaceLeasePage } from '@/api/admin'
+import type { HospitalPage, LocalUser, PlatformApi } from '@/api/platform'
 
 import AdminDashboard from './AdminDashboard.vue'
 
@@ -56,7 +57,10 @@ const lease = {
   },
 }
 
-function apiWith(overrides: Partial<AdminPlatformApi> = {}): AdminPlatformApi {
+type DashboardApi = AdminPlatformApi &
+  Pick<PlatformApi, 'listHospitals' | 'listLocalUsers'>
+
+function apiWith(overrides: Partial<DashboardApi> = {}): DashboardApi {
   return {
     getAdminWorkspaceSummary: vi.fn().mockResolvedValue(summary),
     listAdminWorkspaceLeases: vi.fn().mockResolvedValue({
@@ -67,11 +71,180 @@ function apiWith(overrides: Partial<AdminPlatformApi> = {}): AdminPlatformApi {
     }),
     listAdminAuditLogs: vi.fn(),
     forceReleaseLease: vi.fn().mockResolvedValue({}),
+    listHospitals: vi.fn().mockResolvedValue({
+      items: [
+        {
+          id: 'hospital-redacted',
+          external_hospital_id: 'external-redacted',
+          feishu_record_id: null,
+          name: '脱敏医院',
+          source_status: 'ACTIVE',
+          enabled: true,
+          remote_status: 'ENABLED',
+          source_updated_at: null,
+          last_synced_at: null,
+        },
+      ],
+      offset: 0,
+      limit: 100,
+      total: 1,
+    } satisfies HospitalPage),
+    listLocalUsers: vi.fn().mockResolvedValue([
+      {
+        id: 'operator-redacted',
+        username: 'operator-redacted',
+        name: '脱敏运维',
+        role: 'OPERATOR',
+        status: 'ACTIVE',
+        password_change_required: false,
+        failed_attempts: 0,
+        locked_until: null,
+      } satisfies LocalUser,
+    ]),
     ...overrides,
   }
 }
 
 describe('AdminDashboard', () => {
+  beforeEach(() => {
+    window.history.replaceState({}, '', '/admin/workspaces')
+  })
+
+  it('renders administrator lease filters for hospital, user, and date range', async () => {
+    const wrapper = mount(AdminDashboard, {
+      props: { api: apiWith(), user: admin },
+    })
+    await flushPromises()
+
+    expect(
+      wrapper.get('[data-testid="dashboard-filter-form"]').element,
+    ).toBeDefined()
+    expect(
+      wrapper.get('[data-testid="dashboard-hospital-filter"]').element,
+    ).toBeDefined()
+    expect(
+      wrapper.get('[data-testid="dashboard-user-filter"]').element,
+    ).toBeDefined()
+    expect(
+      wrapper.get('[data-testid="dashboard-started-from"]').element,
+    ).toBeDefined()
+    expect(
+      wrapper.get('[data-testid="dashboard-started-to"]').element,
+    ).toBeDefined()
+  })
+
+  it('sends readable filter selections as controlled query parameters and resets pagination', async () => {
+    const listAdminWorkspaceLeases = vi
+      .fn()
+      .mockResolvedValue({ items: [lease], offset: 0, limit: 20, total: 1 })
+    const api = apiWith({ listAdminWorkspaceLeases })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+
+    await wrapper
+      .get('[data-testid="dashboard-hospital-filter"]')
+      .setValue('hospital-redacted')
+    await wrapper
+      .get('[data-testid="dashboard-user-filter"]')
+      .setValue('operator-redacted')
+    await wrapper
+      .get('[data-testid="dashboard-started-from"]')
+      .setValue('2026-08-11T08:00')
+    await wrapper
+      .get('[data-testid="dashboard-started-to"]')
+      .setValue('2026-08-11T12:00')
+    await wrapper.get('[data-testid="dashboard-filter-form"]').trigger('submit')
+    await flushPromises()
+
+    expect(listAdminWorkspaceLeases).toHaveBeenLastCalledWith({
+      current_only: true,
+      hospital_id: 'hospital-redacted',
+      user_id: 'operator-redacted',
+      started_from: '2026-08-11T00:00:00.000Z',
+      started_to: '2026-08-11T04:00:00.000Z',
+      offset: 0,
+      limit: 20,
+    })
+    expect(window.location.search).toContain('hospital_id=hospital-redacted')
+    expect(window.location.search).toContain('user_id=operator-redacted')
+    expect(window.location.search).not.toContain('offset')
+  })
+
+  it('rejects an inverted date range without requesting the lease page', async () => {
+    const listAdminWorkspaceLeases = vi
+      .fn()
+      .mockResolvedValue({ items: [lease], offset: 0, limit: 20, total: 1 })
+    const api = apiWith({ listAdminWorkspaceLeases })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+    const initialCalls = listAdminWorkspaceLeases.mock.calls.length
+
+    await wrapper
+      .get('[data-testid="dashboard-started-from"]')
+      .setValue('2026-08-11T12:00')
+    await wrapper
+      .get('[data-testid="dashboard-started-to"]')
+      .setValue('2026-08-11T08:00')
+    await wrapper.get('[data-testid="dashboard-filter-form"]').trigger('submit')
+
+    expect(wrapper.text()).toContain('结束时间不能早于开始时间')
+    expect(listAdminWorkspaceLeases).toHaveBeenCalledTimes(initialCalls)
+  })
+
+  it('restores filter selections from URL and writes the next page without dropping them', async () => {
+    window.history.replaceState(
+      {},
+      '',
+      '/admin/workspaces?hospital_id=hospital-redacted&user_id=operator-redacted&offset=0',
+    )
+    const listAdminWorkspaceLeases = vi
+      .fn()
+      .mockResolvedValueOnce({
+        items: [lease],
+        offset: 0,
+        limit: 20,
+        total: 21,
+      })
+      .mockResolvedValueOnce({
+        items: [{ ...lease, lease_id: 'lease-page-2' }],
+        offset: 20,
+        limit: 20,
+        total: 21,
+      })
+    const api = apiWith({ listAdminWorkspaceLeases })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+
+    expect(
+      (
+        wrapper.get('[data-testid="dashboard-hospital-filter"]')
+          .element as HTMLSelectElement
+      ).value,
+    ).toBe('hospital-redacted')
+    expect(
+      (
+        wrapper.get('[data-testid="dashboard-user-filter"]')
+          .element as HTMLSelectElement
+      ).value,
+    ).toBe('operator-redacted')
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '下一页')!
+      .trigger('click')
+    await flushPromises()
+
+    expect(window.location.search).toContain('hospital_id=hospital-redacted')
+    expect(window.location.search).toContain('user_id=operator-redacted')
+    expect(window.location.search).toContain('offset=20')
+    expect(listAdminWorkspaceLeases).toHaveBeenLastCalledWith({
+      current_only: true,
+      hospital_id: 'hospital-redacted',
+      user_id: 'operator-redacted',
+      offset: 20,
+      limit: 20,
+    })
+  })
+
   it('loads summary and current leases for an administrator', async () => {
     const api = apiWith()
     const wrapper = mount(AdminDashboard, { props: { api, user: admin } })

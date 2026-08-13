@@ -184,6 +184,10 @@ describe('platform API session handling', () => {
 
     await platformApi.listAdminWorkspaceLeases({
       current_only: true,
+      hospital_id: 'hospital-redacted',
+      user_id: 'user-redacted',
+      started_from: '2026-08-11T00:00:00.000Z',
+      started_to: '2026-08-11T04:00:00.000Z',
       offset: 20,
       limit: 20,
     })
@@ -200,9 +204,14 @@ describe('platform API session handling', () => {
     })
     await platformApi.reconnectBrowserSession('stable-attempt-redacted')
 
-    expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
-      '/api/v1/admin/workspace-leases?current_only=true&offset=20&limit=20',
+    const workspaceQuery = String(fetchMock.mock.calls[0]?.[0])
+    expect(workspaceQuery).toContain('/api/v1/admin/workspace-leases?')
+    expect(workspaceQuery).toContain('hospital_id=hospital-redacted')
+    expect(workspaceQuery).toContain('user_id=user-redacted')
+    expect(workspaceQuery).toContain(
+      'started_from=2026-08-11T00%3A00%3A00.000Z',
     )
+    expect(workspaceQuery).toContain('started_to=2026-08-11T04%3A00%3A00.000Z')
     expect(String(fetchMock.mock.calls[1]?.[0])).toContain(
       'actor_user_id=actor-redacted',
     )

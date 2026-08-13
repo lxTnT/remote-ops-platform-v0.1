@@ -96,7 +96,7 @@ Phase 0已按D-024退出：
 | FE-007C | P0 | 服务端隧道关闭与会话状态刷新 | Java扩展/前端/交付/公司浏览器执行任务 | HISTORICAL / COMPANY_FAIL / SUPERSEDED_BY_FE-007D | r9 公司回传确认 session-status 请求为0、服务端 tunnel close 未发生；详情→会话窗口共享和自动刷新保留为历史通过证据 |
 | FE-007D | P0 | Guacamole监听器可达性与跨平台交付修复 | Java扩展/交付/公司执行任务 | HISTORICAL / COMPANY_CORE_PASS / SUPERSEDED_BY_FE-007E | r10 公司核心 Listener、真实 tunnel close、disconnect witness 和 rollback/redeploy 已回传；遗留到期收口、旧事实负测和浏览器矩阵由 FE-007E 接续 |
 | FE-007E | P0 | 工作空间运行兜底与浏览器补验 | 后端/前端/同步/交付/公司执行任务 | DONE / COMPANY_PASS | r11 已通过真实到期扫描与活动会话阻断、旧幂等键 409/新键 200、worker-only 同步、失败租约 UX、FE-006 浏览器矩阵及 rollback/redeploy；验收绑定 a862b9e 与外层 SHA |
-| FE-008 | P1 | Phase 3 试点前端可用性基线与受控优化 | 产品/前端/公司浏览器/试点用户 | SCOPE_FROZEN / IMPLEMENTATION_PENDING / COMPANY_PENDING | 已建立脱敏准入、T1/T2/T3任务、培训、指标/问题、版本/回滚模板；本轮实现纳入管理员看板医院名称/用户/日期范围筛选；仍需完成前端实现、公司浏览器基线和首批 2～3 家试用；持续自动刷新、内部枚举优化、文件传输另立后续任务；大型视觉重构后置 |
+| FE-008 | P1 | Phase 3 试点前端可用性基线与受控优化 | 产品/前端/公司浏览器/试点用户 | SCOPE_FROZEN / IMPLEMENTATION_IN_PROGRESS / COMPANY_PENDING | 已建立脱敏准入、T1/T2/T3任务、培训、指标/问题、版本/回滚模板；FE008-03A 管理员看板医院名称/用户/日期范围筛选已通过本机 96 tests 与前端门禁；仍需完成其余前端实现、公司浏览器基线和首批 2～3 家试用；持续自动刷新、内部枚举优化、文件传输另立后续任务；大型视觉重构后置 |
 
 ## 待用户提供
 

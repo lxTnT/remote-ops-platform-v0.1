@@ -1,20 +1,29 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing */
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 
-import type { CurrentUser } from '@/api/platform'
+import type {
+  CurrentUser,
+  Hospital,
+  LocalUser,
+  PlatformApi,
+} from '@/api/platform'
 import { safeErrorMessage } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
 import type {
   AdminPlatformApi,
   AdminWorkspaceLease,
+  AdminWorkspaceLeaseQuery,
   AdminWorkspaceSummary,
 } from '@/api/admin'
 import StatePanel from './StatePanel.vue'
 
+type AdminDashboardApi = AdminPlatformApi &
+  Pick<PlatformApi, 'listHospitals' | 'listLocalUsers'>
+
 const props = withDefaults(
   defineProps<{
-    api: AdminPlatformApi
+    api: AdminDashboardApi
     user: CurrentUser
     longOccupancyThresholdSeconds?: number
   }>(),
@@ -34,6 +43,18 @@ const forceReleaseInFlight = ref(false)
 const actionNotice = ref('')
 const refreshing = ref(false)
 const requestInFlight = ref(false)
+const filterError = ref('')
+const selectedHospitalId = ref('')
+const selectedUserId = ref('')
+const startedFrom = ref('')
+const startedTo = ref('')
+const hospitals = ref<Hospital[]>([])
+const users = ref<LocalUser[]>([])
+const filterOptionsLoading = ref(false)
+const filterOptionsError = ref('')
+let filterOptionsLoaded = false
+let filterOptionsRequest: Promise<void> | null = null
+let pendingPopState = false
 const pageSize = 20
 const offset = ref(0)
 const total = ref(0)
@@ -73,6 +94,97 @@ function snapshotLabel(
   }[stateValue]
 }
 
+function readUrlState(): void {
+  if (typeof window === 'undefined') return
+  const params = new URLSearchParams(window.location.search)
+  selectedHospitalId.value = params.get('hospital_id') ?? ''
+  selectedUserId.value = params.get('user_id') ?? ''
+  startedFrom.value = params.get('started_from') ?? ''
+  startedTo.value = params.get('started_to') ?? ''
+  const parsedOffset = Number.parseInt(params.get('offset') ?? '0', 10)
+  offset.value =
+    Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0
+}
+
+function writeUrlState(nextOffset: number): void {
+  if (typeof window === 'undefined') return
+  const params = new URLSearchParams()
+  const values: Record<string, string> = {
+    hospital_id: selectedHospitalId.value,
+    user_id: selectedUserId.value,
+    started_from: startedFrom.value,
+    started_to: startedTo.value,
+  }
+  Object.entries(values).forEach(([key, value]) => {
+    if (value) params.set(key, value)
+  })
+  if (nextOffset > 0) params.set('offset', String(nextOffset))
+  const search = params.toString()
+  window.history.pushState(
+    {},
+    '',
+    `${window.location.pathname}${search ? `?${search}` : ''}`,
+  )
+}
+
+function validateFilters(): boolean {
+  if (
+    startedFrom.value &&
+    startedTo.value &&
+    new Date(startedTo.value).getTime() < new Date(startedFrom.value).getTime()
+  ) {
+    filterError.value = '结束时间不能早于开始时间。'
+    return false
+  }
+  filterError.value = ''
+  return true
+}
+
+function asIsoDateTime(value: string): string | undefined {
+  if (!value) return undefined
+  const parsed = new Date(value)
+  return Number.isNaN(parsed.getTime()) ? undefined : parsed.toISOString()
+}
+
+function leaseQuery(requestedOffset: number): AdminWorkspaceLeaseQuery {
+  const query: AdminWorkspaceLeaseQuery = {
+    current_only: true,
+    offset: requestedOffset,
+    limit: pageSize,
+  }
+  if (selectedHospitalId.value) query.hospital_id = selectedHospitalId.value
+  if (selectedUserId.value) query.user_id = selectedUserId.value
+  const from = asIsoDateTime(startedFrom.value)
+  const to = asIsoDateTime(startedTo.value)
+  if (from) query.started_from = from
+  if (to) query.started_to = to
+  return query
+}
+
+async function loadFilterOptions(): Promise<void> {
+  if (filterOptionsLoaded) return
+  if (filterOptionsRequest) return filterOptionsRequest
+  filterOptionsLoading.value = true
+  filterOptionsError.value = ''
+  filterOptionsRequest = Promise.all([
+    props.api.listHospitals({ offset: 0, limit: 100 }),
+    props.api.listLocalUsers(),
+  ])
+    .then(([hospitalPage, localUsers]) => {
+      hospitals.value = hospitalPage.items
+      users.value = localUsers
+      filterOptionsLoaded = true
+    })
+    .catch((error) => {
+      filterOptionsError.value = safeErrorMessage(error, '筛选选项加载失败')
+    })
+    .finally(() => {
+      filterOptionsLoading.value = false
+      filterOptionsRequest = null
+    })
+  return filterOptionsRequest
+}
+
 async function load(
   requestedOffset = offset.value,
   allowDuringForceRelease = false,
@@ -94,11 +206,8 @@ async function load(
   try {
     const [nextSummary, leasePage] = await Promise.all([
       props.api.getAdminWorkspaceSummary(),
-      props.api.listAdminWorkspaceLeases({
-        current_only: true,
-        offset: requestedOffset,
-        limit: pageSize,
-      }),
+      props.api.listAdminWorkspaceLeases(leaseQuery(requestedOffset)),
+      loadFilterOptions(),
     ])
     summary.value = nextSummary
     leases.value = leasePage.items
@@ -116,22 +225,35 @@ async function load(
   } finally {
     refreshing.value = false
     requestInFlight.value = false
+    if (pendingPopState) {
+      pendingPopState = false
+      readUrlState()
+      void load(offset.value)
+    }
   }
+}
+
+function handlePopState(): void {
+  if (requestInFlight.value) {
+    pendingPopState = true
+    return
+  }
+  readUrlState()
+  void load(offset.value)
 }
 
 function changePage(delta: number) {
   if (requestInFlight.value || forceReleaseInFlight.value) return
   const next = Math.max(0, offset.value + delta * pageSize)
   if (next >= total.value && total.value > 0) return
+  writeUrlState(next)
   void load(next)
 }
 
 async function pollReleasingLease(leaseId: string): Promise<void> {
   for (let attempt = 0; attempt < 5; attempt += 1) {
     const page = await props.api.listAdminWorkspaceLeases({
-      current_only: true,
-      offset: offset.value,
-      limit: pageSize,
+      ...leaseQuery(offset.value),
     })
     leases.value = page.items
     total.value = page.total
@@ -141,6 +263,24 @@ async function pollReleasingLease(leaseId: string): Promise<void> {
   }
   actionNotice.value =
     '强制释放仍在等待远程桌面断开，请稍后刷新；在完成前不要重复提交。'
+}
+
+function applyFilters(): void {
+  if (requestInFlight.value || forceReleaseInFlight.value) return
+  if (!validateFilters()) return
+  writeUrlState(0)
+  void load(0)
+}
+
+function clearFilters(): void {
+  if (requestInFlight.value || forceReleaseInFlight.value) return
+  selectedHospitalId.value = ''
+  selectedUserId.value = ''
+  startedFrom.value = ''
+  startedTo.value = ''
+  filterError.value = ''
+  writeUrlState(0)
+  void load(0)
 }
 
 async function beginForceRelease(lease: AdminWorkspaceLease) {
@@ -230,7 +370,12 @@ async function submitForceRelease() {
   }
 }
 
-void load()
+onMounted(() => {
+  readUrlState()
+  void load(offset.value)
+  window.addEventListener('popstate', handlePopState)
+})
+onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
 </script>
 
 <template>
@@ -275,6 +420,84 @@ void load()
     </div>
 
     <p v-if="actionNotice" class="notice" role="status">{{ actionNotice }}</p>
+
+    <form
+      class="toolbar dashboard-filters"
+      data-testid="dashboard-filter-form"
+      @submit.prevent="applyFilters"
+    >
+      <label
+        >医院名称<select
+          v-model="selectedHospitalId"
+          data-testid="dashboard-hospital-filter"
+          :disabled="
+            requestInFlight || forceReleaseInFlight || filterOptionsLoading
+          "
+        >
+          <option value="">全部医院</option>
+          <option
+            v-for="hospital in hospitals"
+            :key="hospital.id"
+            :value="hospital.id"
+          >
+            {{ hospital.name }}
+          </option>
+        </select></label
+      >
+      <label
+        >用户<select
+          v-model="selectedUserId"
+          data-testid="dashboard-user-filter"
+          :disabled="
+            requestInFlight || forceReleaseInFlight || filterOptionsLoading
+          "
+        >
+          <option value="">全部用户</option>
+          <option
+            v-for="localUser in users"
+            :key="localUser.id"
+            :value="localUser.id"
+          >
+            {{ localUser.name }}
+          </option>
+        </select></label
+      >
+      <label
+        >开始时间<input
+          v-model="startedFrom"
+          data-testid="dashboard-started-from"
+          type="datetime-local"
+          :disabled="requestInFlight || forceReleaseInFlight"
+      /></label>
+      <label
+        >结束时间<input
+          v-model="startedTo"
+          data-testid="dashboard-started-to"
+          type="datetime-local"
+          :disabled="requestInFlight || forceReleaseInFlight"
+      /></label>
+      <div class="form-actions">
+        <button
+          class="secondary-button"
+          type="submit"
+          :disabled="requestInFlight || forceReleaseInFlight"
+        >
+          筛选
+        </button>
+        <button
+          class="secondary-button"
+          type="button"
+          :disabled="requestInFlight || forceReleaseInFlight"
+          @click="clearFilters"
+        >
+          清空
+        </button>
+      </div>
+    </form>
+    <p v-if="filterError" class="form-error" role="alert">{{ filterError }}</p>
+    <p v-if="filterOptionsError" class="form-error" role="alert">
+      {{ filterOptionsError }}
+    </p>
 
     <div v-if="summary" class="stats-grid" aria-label="工作空间状态摘要">
       <article class="stat-card">
