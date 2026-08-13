@@ -161,6 +161,7 @@ Guacamole 扩展。若必须跨越这些路径，应停止并重新冻结任务�
 
 - [试点准入清单与首批任务脚本](./FE-008-Phase3试点准入与首批任务脚本.md)
 - [试点培训与执行手册](../development/FE-008-Phase3试点培训与执行手册.md)
+- [公司 AI 交付执行手册](../development/FE-008-company-ai-runbook.md)
 - [指标与问题回传模板](../reports/FE-008-Phase3指标与问题回传模板.md)
 - [版本边界与回滚记录模板](../reports/FE-008-Phase3版本边界与回滚记录模板.md)
 - [UX审计与P0/P1清单](../reports/FE-008-UX审计与P0P1清单.md)

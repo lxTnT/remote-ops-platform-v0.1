@@ -10,14 +10,14 @@ param(
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')]
     [string]$ImageTag,
     [string]$FrontendImage,
-    [ValidateSet('FE-004', 'FE-005')]
+    [ValidateSet('FE-004', 'FE-005', 'FE-008')]
     [string]$ReleaseFamily = 'FE-004',
     [string]$OutputDirectory = '.\artifacts'
 )
 
 $ErrorActionPreference = 'Stop'
-if ($ReleaseFamily -eq 'FE-005' -and [string]::IsNullOrWhiteSpace($FrontendImage)) {
-    throw 'FE-005 package requires the formal frontend image path'
+if ($ReleaseFamily -in @('FE-005', 'FE-008') -and [string]::IsNullOrWhiteSpace($FrontendImage)) {
+    throw "$ReleaseFamily package requires the formal frontend image path"
 }
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $outputRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot $OutputDirectory))
@@ -151,7 +151,7 @@ try {
     Copy-DocsByPattern 'docs/adr' 'ADR-0043-*.md'
     Copy-DocsByPattern 'docs/adr' 'ADR-0045-*.md'
     Copy-DocsByPattern 'docs/adr' 'ADR-0046-*.md'
-    if ($ReleaseFamily -eq 'FE-005') {
+    if ($ReleaseFamily -in @('FE-005', 'FE-008')) {
         Copy-DocsByPattern 'docs/adr' 'ADR-0047-*.md'
         Copy-DocsByPattern 'docs/adr' 'ADR-0048-*.md'
         Copy-DocsByPattern 'docs/adr' 'ADR-0051-*.md'
@@ -180,7 +180,7 @@ try {
     Copy-DocsByPattern 'docs/tasks' 'P2-003K-*.md'
     # Keep source text ASCII-only here: Windows PowerShell 5.1 can decode a
     # UTF-8 script's non-ASCII path literal using the active legacy code page.
-    if ($ReleaseFamily -ne 'FE-005') {
+    if ($ReleaseFamily -notin @('FE-005', 'FE-008')) {
         Copy-DocsByPattern 'docs/development' 'P2-003F-*.md'
     }
     if ($ReleaseFamily -eq 'FE-005') {
@@ -205,6 +205,32 @@ try {
         Copy-DocsByPattern 'docs/reports' 'FE-007C-*.md'
         Copy-DocsByPattern 'docs/reports' 'FE-007D-*.md'
         Copy-DocsByPattern 'docs/reports' 'FE-007E-*.md'
+    }
+    elseif ($ReleaseFamily -eq 'FE-008') {
+        Copy-TrackedFilesByPattern 'docs/tasks' 'FE-005-*.md'
+        Copy-TrackedFilesByPattern 'docs/tasks' 'FE-005A-*.md'
+        Copy-TrackedFilesByPattern 'docs/tasks' 'FE-006-*.md'
+        Copy-TrackedFilesByPattern 'docs/tasks' 'FE-007B-*.md'
+        Copy-TrackedFilesByPattern 'docs/tasks' 'FE-007C-*.md'
+        Copy-TrackedFilesByPattern 'docs/tasks' 'FE-007D-*.md'
+        Copy-TrackedFilesByPattern 'docs/tasks' 'FE-007E-*.md'
+        Copy-TrackedFilesByPattern 'docs/tasks' 'FE-008-*.md'
+        Copy-DocsByPattern 'docs/development' 'FE-005-*.md'
+        Copy-DocsByPattern 'docs/development' 'FE-005A-*.md'
+        Copy-DocsByPattern 'docs/development' 'FE-006-*.md'
+        Copy-DocsByPattern 'docs/development' 'FE-007B-*.md'
+        Copy-DocsByPattern 'docs/development' 'FE-007C-*.md'
+        Copy-DocsByPattern 'docs/development' 'FE-007D-*.md'
+        Copy-DocsByPattern 'docs/development' 'FE-007E-*.md'
+        Copy-DocsByPattern 'docs/development' 'FE-008-company-ai-runbook.md'
+        Copy-TrackedFilesByPattern 'docs/reports' 'FE-005-*.md'
+        Copy-TrackedFilesByPattern 'docs/reports' 'FE-005A-*.md'
+        Copy-TrackedFilesByPattern 'docs/reports' 'FE-006-*.md'
+        Copy-TrackedFilesByPattern 'docs/reports' 'FE-007B-*.md'
+        Copy-TrackedFilesByPattern 'docs/reports' 'FE-007C-*.md'
+        Copy-TrackedFilesByPattern 'docs/reports' 'FE-007D-*.md'
+        Copy-TrackedFilesByPattern 'docs/reports' 'FE-007E-*.md'
+        Copy-TrackedFilesByPattern 'docs/reports' 'FE-008-*.md'
     }
     elseif (-not [string]::IsNullOrWhiteSpace($FrontendImage)) {
         Copy-TrackedFilesByPattern 'docs/tasks' 'FE-004*.md'
@@ -235,14 +261,14 @@ try {
 
     [IO.File]::WriteAllText((Join-Path $stageRoot 'SOURCE-COMMIT.txt'), "$sourceCommit`n", [Text.Encoding]::ASCII)
     $readme = @(
-        $(if ([string]::IsNullOrWhiteSpace($FrontendImage)) { "# P2-003 Remote Ops delivery v$Version" } elseif ($ReleaseFamily -eq 'FE-005') { "# FE-005 Remote Ops delivery v$Version" } else { "# FE-004 Remote Ops delivery v$Version" }),
+        $(if ([string]::IsNullOrWhiteSpace($FrontendImage)) { "# P2-003 Remote Ops delivery v$Version" } elseif ($ReleaseFamily -eq 'FE-005') { "# FE-005 Remote Ops delivery v$Version" } elseif ($ReleaseFamily -eq 'FE-008') { "# FE-008 Phase 3 trial delivery v$Version" } else { "# FE-004 Remote Ops delivery v$Version" }),
         '',
         "Source Git commit: $sourceCommit",
         'Images are linux/amd64 offline TARs; Ubuntu does not pull or build images.',
         'Guacamole 1.6.0 remains on its separately versioned MySQL 8.0 compatibility boundary.',
         'The extension JAR, catalog, CA and all secrets are checked by preflight and are controlled company inputs.',
-        $(if ([string]::IsNullOrWhiteSpace($FrontendImage)) { 'Company Ubuntu execution: read docs/delivery/P2-003-DELIVERY-TO-COMPANY.md, then run the deploy script.' } elseif ($ReleaseFamily -eq 'FE-005') { 'Company Ubuntu execution: read docs/development/FE-007E-*.md first (the current r11 runtime-fallback and browser-verification entry), then the FE-007D/FE-007C/FE-007B/FE-005/FE-005A/FE-006 supporting runbooks; FE-007/FE-007A are historical only.' } else { 'Company Ubuntu execution: read docs/delivery/FE-004-DELIVERY-TO-COMPANY.md, then run the deploy script.' }),
-        $(if ($ReleaseFamily -eq 'FE-005') { 'Company FE-007E expiry cleanup, old-ticket isolation, worker-only sync, failed-lease UX and FE-006 browser evidence remain COMPANY_PENDING until the current runbook is executed; r10 is historical evidence.' } elseif ([string]::IsNullOrWhiteSpace($FrontendImage)) { 'Company browser/Guacamole evidence is PENDING until P2-003E is executed.' } else { 'Company browser/Guacamole evidence is PENDING until the current frontend company runbook is executed.' }),
+        $(if ([string]::IsNullOrWhiteSpace($FrontendImage)) { 'Company Ubuntu execution: read docs/delivery/P2-003-DELIVERY-TO-COMPANY.md, then run the deploy script.' } elseif ($ReleaseFamily -eq 'FE-005') { 'Company Ubuntu execution: read docs/development/FE-007E-*.md first (the current r11 runtime-fallback and browser-verification entry), then the FE-007D/FE-007C/FE-007B/FE-005/FE-005A/FE-006 supporting runbooks; FE-007/FE-007A are historical only.' } elseif ($ReleaseFamily -eq 'FE-008') { 'Company Ubuntu execution: read docs/development/FE-008-company-ai-runbook.md first, then the FE-007E runtime baseline and supporting FE-005/FE-006 runbooks; FE-007/FE-007A are historical only.' } else { 'Company Ubuntu execution: read docs/delivery/FE-004-DELIVERY-TO-COMPANY.md, then run the deploy script.' }),
+        $(if ($ReleaseFamily -eq 'FE-005') { 'Company FE-007E expiry cleanup, old-ticket isolation, worker-only sync, failed-lease UX and FE-006 browser evidence remain COMPANY_PENDING until the current runbook is executed; r10 is historical evidence.' } elseif ($ReleaseFamily -eq 'FE-008') { 'Company FE-008 browser baseline, admin dashboard filter matrix and 2-3 representative-user pilot remain COMPANY_PENDING until the current runbook is executed.' } elseif ([string]::IsNullOrWhiteSpace($FrontendImage)) { 'Company browser/Guacamole evidence is PENDING until P2-003E is executed.' } else { 'Company browser/Guacamole evidence is PENDING until the current frontend company runbook is executed.' }),
         'Do not add real credentials, hospital data, IPs, tokens, certificates or runtime logs to this package.'
     ) -join [Environment]::NewLine
     [IO.File]::WriteAllText((Join-Path $stageRoot 'P2-003-DELIVERY-README.md'), $readme, $utf8NoBom)
@@ -258,7 +284,7 @@ try {
         } | Sort-Object
     [IO.File]::WriteAllLines($manifestPath, $manifestRows, $utf8NoBom)
 
-    $bundleName = if ([string]::IsNullOrWhiteSpace($FrontendImage)) { "P2-003-remote-ops-v$Version.zip" } elseif ($ReleaseFamily -eq 'FE-005') { "FE-005-remote-ops-v$Version.zip" } else { "FE-004-remote-ops-v$Version.zip" }
+    $bundleName = if ([string]::IsNullOrWhiteSpace($FrontendImage)) { "P2-003-remote-ops-v$Version.zip" } elseif ($ReleaseFamily -eq 'FE-005') { "FE-005-remote-ops-v$Version.zip" } elseif ($ReleaseFamily -eq 'FE-008') { "FE-008-remote-ops-v$Version.zip" } else { "FE-004-remote-ops-v$Version.zip" }
     $validator = Join-Path $repoRoot 'tools/validate-delivery-package.ps1'
     if (-not (Test-Path -LiteralPath $validator -PathType Leaf)) {
         throw 'Delivery package validator is unavailable'
