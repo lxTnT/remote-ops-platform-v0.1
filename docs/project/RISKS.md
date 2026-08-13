@@ -72,20 +72,20 @@
 | R-064 | 申请成功弹窗未关闭，用户误以为连接未完成 | 中 | 中 | r3 公司反馈成功后仍停留在申请弹窗 | FE-004D 在 handoff 成功后关闭请求弹窗并加入组件回归；公司 FE-005/r5 浏览器复验前保持 OPEN | OPEN |
 | R-065 | 区域字段与医院主数据同步耦合导致有效记录被阻塞 | 中 | 中 | Feishu 区域可能是 Lookup/opaque 值，但区域不参与 V1 远程接入；旧实现会请求元数据并产生 `REGION_*` 错误 | FE-005 完全移除同步读取、API/前端展示和区域筛选，保留历史列并兼容忽略旧配置；公司 r5 同步与名称搜索证据前保持 OPEN | OPEN |
 | R-066 | Lease-B extension event 409 的现场根因仍未确认 | 高 | 高 | 公司报告只提供409和历史事件汇总，无法区分 ticket/session mismatch、跨租约 tunnel 或事件顺序；本机未复现 | FE-005A 仅增加白名单 reason/tunnel hash 诊断；公司按 Lease-B 时间窗口关联 reason、事件计数和 remote session，再决定行为修复；证据前保持 OPEN | OPEN |
-| R-067 | 前端真实浏览器视口、弹窗、焦点和历史恢复未取得现场证据 | 中 | 中 | jsdom/Vitest 不能证明真实 window.open、浏览器返回、键盘焦点和 Guacamole 新标签交互 | FE-006 本机实现 loading、防重、状态机、URL/history 和脱敏反馈；公司受控浏览器矩阵完成前保持 OPEN | OPEN |
-| R-068 | 固定命名 Guacamole 窗口复用旧 SPA 上下文导致 Lease-B 首连409 | 高 | 高 | 公司 r6 同浏览器 Lease-B 4/4 触发 `REVOKED_EVENT_ORDER`，而全新 ticket/session 服务端 connect=200 | FE-007A 每次 handoff 使用唯一窗口名；保留旧 ticket/revoked/cross-lease 409；公司同浏览器首连证据前保持 OPEN | OPEN |
-| R-069 | readiness probe 硬编码旧 Alembic head 导致新迁移空库误报 | 中 | 高 | 包内迁移已到新 revision，但 `validate` 仍比较历史字符串 | FE-007A 从 Alembic migration graph 动态读取全部 heads，并以旧 head 负向回归锁定；公司 `validate` 证据前保持 OPEN | OPEN |
-| R-070 | 失败 handoff 的过期 browser session 滞留，租约无法安全释放 | 高 | 高 | session `active=1` 已超过 expires_at 且无 connect 事实，普通 release 卡在 `RELEASING` | FE-007A 增加 grace 后幂等 reaper；有 connect 事实不回收；无会话超时收口必须有 revoke 成功、无活动 RemoteSession、无 CONNECTED intent 和独立审计；公司 worker/Lease-B 证据前保持 OPEN | OPEN |
-| R-071 | 断开后新 launch 仍重放旧 intent，fresh `INITIAL_REDEEM` 与 `DISCONNECTED` 冲突 | 高 | 高 | r7 公司报告 fresh reconnect 4/4 返回 409；旧 intent/新幂等键路径未形成新 pending intent | FE-007B 先失效旧 claims/intents，再创建新 intent，并为新 PENDING intent 增加受控 DISCONNECTED initial redeem；公司 r8 首连证据前保持 OPEN | OPEN |
-| R-072 | Guacamole SPA origin localStorage 保留旧 GUAC_AUTH_TOKEN | 高 | 高 | r7 同标签页只有人工 removeItem 后首次 connect=200；窗口名和 HttpOnly cookie 轮换不能隔离 origin localStorage | FE-007B handoff 前只删除已知 SPA token，不接触 document.cookie；公司同浏览器无手工清理证据前保持 OPEN | OPEN |
-| R-073 | Production Listener 首轮 session-status 缺失导致短生命周期 tunnel 不会自动关闭 | 高 | 高 | 公司 r8 记录 session-status 请求数为0，force-release 后仍可操作 RDP | FE-007C 在 connect 后立即执行首轮查询并继续周期轮询；公司以当前 JAR、真实 Compose 和 tunnel close/disconnect witness 验证前保持 OPEN | OPEN |
-| R-074 | 详情页切换会话页后窗口引用和租约状态提示过期 | 中 | 中 | 详情页打开 RDP 后进入“我的会话”看不到可用断开控制，手动刷新才显示最终状态 | FE-007C 使用模块级 handoff 注册表、去除无效返回按钮和活动租约自动刷新；公司浏览器矩阵完成前保持 OPEN | OPEN |
-| R-075 | 纯 LEASED 到期无生产调度导致实例长期占用 | 高 | 高 | `expire_due_leases` 存在但 revoke-worker 未调用，短 TTL 到期后仍保持 LEASED | FE-007E 接入现有 revoke-worker 受控 cadence，保留活动会话/CONNECTED/审计和 revoke 成功门禁；公司真实到期窗口前保持 OPEN | OPEN |
-| R-076 | 旧 Ticket 负测落在 revoke 异步窗口，网络 200 被误判为安全合同放宽 | 高 | 高 | 现场旧事件可能先入队后由 consumer dead-letter，尚未证明消费完成后的新事件 409 | FE-007E 要求先记录 `REVOKE_OUTBOX_CONSUMED=PASS`，再验证旧 Ticket/旧幂等键；精确事件重复仍可幂等，其他新事件固定409 | OPEN |
-| R-077 | API 手动同步必然 503，用户误以为同步故障 | 中 | 中 | Feishu Secret 仅在 sync-worker，API/前端仍暴露即时触发路径 | FE-007E 移除前端按钮，API 返回固定 `SYNC_WORKER_ONLY`，公司只执行 `sync-now`；worker-only 回传前保持 OPEN | OPEN |
-| R-078 | 纯失败租约被 UI 误显示为断开中 | 中 | 中 | 首次 handoff 无 connect 事实时进入 RELEASING，但页面语义可能与用户主动断开混淆 | FE-007E 对无 `disconnect_requested_at` 的 RELEASING 显示“释放中（自动清理）”并禁用进入/续用/重复释放；公司浏览器补验前保持 OPEN | OPEN |
+| R-067 | 前端真实浏览器视口、弹窗、焦点和历史恢复未取得现场证据 | 中 | 中 | jsdom/Vitest 不能证明真实 window.open、浏览器返回、键盘焦点和 Guacamole 新标签交互 | 公司 r11 已完成申请、新标签、键盘焦点、断开自动关标签及管理页面矩阵 | CLOSED |
+| R-068 | 固定命名 Guacamole 窗口复用旧 SPA 上下文导致 Lease-B 首连409 | 高 | 高 | 公司 r6 同浏览器 Lease-B 4/4 触发 `REVOKED_EVENT_ORDER`，而全新 ticket/session 服务端 connect=200 | 唯一窗口和 fresh session 修复已在后续包落地；r11 连续多轮 Lease-B 首连成功且无需人工清理 | CLOSED |
+| R-069 | readiness probe 硬编码旧 Alembic head 导致新迁移空库误报 | 中 | 高 | 包内迁移已到新 revision，但 `validate` 仍比较历史字符串 | 动态 Alembic head 与负向回归已落地；r11 部署、回滚恢复和再部署均通过 validate | CLOSED |
+| R-070 | 失败 handoff 的过期 browser session 滞留，租约无法安全释放 | 高 | 高 | session `active=1` 已超过 expires_at 且无 connect 事实，普通 release 卡在 `RELEASING` | grace/reaper 和无会话安全收口已落地；r11 真实失败租约均收敛到 RELEASED/EXPIRED，无残留 session/outbox | CLOSED |
+| R-071 | 断开后新 launch 仍重放旧 intent，fresh `INITIAL_REDEEM` 与 `DISCONNECTED` 冲突 | 高 | 高 | r7 公司报告 fresh reconnect 4/4 返回 409；旧 intent/新幂等键路径未形成新 pending intent | r11 受控负测确认旧键 K1 固定 409、新键 K2 返回 200；连续新租约首连通过 | CLOSED |
+| R-072 | Guacamole SPA origin localStorage 保留旧 GUAC_AUTH_TOKEN | 高 | 高 | r7 同标签页只有人工 removeItem 后首次 connect=200；窗口名和 HttpOnly cookie 轮换不能隔离 origin localStorage | handoff 定向清理已落地；后续公司轮次及 r11 同浏览器多轮连接均无需人工清理 | CLOSED |
+| R-073 | Production Listener 首轮 session-status 缺失导致短生命周期 tunnel 不会自动关闭 | 高 | 高 | 公司 r8 记录 session-status 请求数为0，force-release 后仍可操作 RDP | r10 证明 Listener/session-status/tunnel close，r11 浏览器断开和强制释放矩阵继续通过 | CLOSED |
+| R-074 | 详情页切换会话页后窗口引用和租约状态提示过期 | 中 | 中 | 详情页打开 RDP 后进入“我的会话”看不到可用断开控制，手动刷新才显示最终状态 | 模块级窗口注册与活动租约刷新已落地；r11 详情申请、新标签和会话页断开自动关标签通过 | CLOSED |
+| R-075 | 纯 LEASED 到期无生产调度导致实例长期占用 | 高 | 高 | `expire_due_leases` 存在但 revoke-worker 未调用，短 TTL 到期后仍保持 LEASED | r11 真实短租约自动 EXPIRED、审计和实例释放通过；活动 RDP 到期不误过期，断开宽限后收敛 | CLOSED |
+| R-076 | 旧 Ticket 负测落在 revoke 异步窗口，网络 200 被误判为安全合同放宽 | 高 | 高 | 现场旧事件可能先入队后由 consumer dead-letter，尚未证明消费完成后的新事件 409 | r11 先确认消费，再验证旧幂等键 409/新键 200/无旧票据新会话；明文旧 Ticket 无产品重放入口，Gateway 负向合同保留 | CLOSED |
+| R-077 | API 手动同步必然 503，用户误以为同步故障 | 中 | 中 | Feishu Secret 仅在 sync-worker，API/前端仍暴露即时触发路径 | r11 页面无手动入口、API 固定 `SYNC_WORKER_ONLY`/409、受控 `sync-now` 成功 | CLOSED |
+| R-078 | 纯失败租约被 UI 误显示为断开中 | 中 | 中 | 首次 handoff 无 connect 事实时进入 RELEASING，但页面语义可能与用户主动断开混淆 | r11 真实失败租约显示“释放中（自动清理）”且最终终态收敛，无“断开中”误标 | CLOSED |
 
-说明：R-057～R-060 属于 FE-004C 的历史风险记录，已由 R-061～R-064 接续管理；历史记录不表示已关闭。R-061～R-064 只有在公司 FE-005/r5 取得脱敏现场证据后才能分别关闭，个人电脑测试不能替代该证据。R-068～R-070 由 FE-007A 接续，R-071～R-072 由 FE-007B 接续；r6/r7/r8 现场结论和临时修改不能关闭当前 R-073～R-074。
+说明：R-057～R-060 属于 FE-004C 的历史风险记录，已由 R-061～R-064 接续管理；历史记录不表示已关闭。R-067～R-078 已由 r8～r11 的连续公司证据收敛，并以 r11 最终浏览器、运行兜底和回滚矩阵作为关闭依据。其他风险仍须按各自触发条件单独评审。
 
 ## 风险评审规则
 
@@ -111,12 +111,12 @@ JAR/Compose/MySQL 探针和真实 tunnel close 仍由 R-066 跟踪。FE-006 的 
 Lint、格式和构建已通过，但真实浏览器、焦点、window.open、返回历史和公司页面矩阵仍由 R-067
 跟踪。两项风险均保持 OPEN，不能用个人电脑证据替代公司回传。
 
-## 2026-08-13：FE-007E 当前风险覆盖
+## 2026-08-13：FE-007E 验收关闭后的风险覆盖
 
-FE-007D/r10 公司回传已关闭其核心 Listener、tunnel close、disconnect witness、rollback/redeploy
-证据，但没有关闭纯 `LEASED` 到期调度、revoke 消费后旧事实负测、API worker-only 同步和 FE-006
-真实浏览器矩阵。R-075～R-078 由 FE-007E 接续，均保持 OPEN；本机 Backend 228/11、Gateway
-69/2、Frontend 92 仅说明离线实现门禁，不替代公司窗口、到期、sync-now 或 Chrome 证据。
+公司 r11 已完成真实到期扫描与活动会话阻断、旧幂等键 409/新键 200、worker-only 同步、失败租约
+状态、FE-006 浏览器/焦点/管理页面矩阵以及 rollback/redeploy。R-067～R-078 依据 r8～r11 连续脱敏
+证据和 r11 最终矩阵关闭；原始报告保留在 `evidence/local-only`。换服务器、网络、受控输入、浏览器
+策略或包版本后必须重新执行相关门禁，但不反向改变本次 r11 验收结论。
 
 ## 2026-08-11：FE-004 唯一包生成后的风险覆盖
 

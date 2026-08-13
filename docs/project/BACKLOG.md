@@ -87,15 +87,15 @@ Phase 0已按D-024退出：
 | FE-004B | P0 | r1公司补测缺陷与UX闭环 | 前后端/前端体验/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | DEF-1～DEF-4、UX-1～UX-10及 Gateway→Guacamole 释放闭环本机完成；公司复验统一使用最新 FE-005/FE-007 增量包 |
 | FE-004C | P0 | r2补验缺陷与UX-11 | 前后端/Gateway/前端/公司执行任务 | SUPERSEDED | r3 前置实现已被 FE-004D 取代；历史失败报告保留，不再生成或执行 r3 |
 | FE-004D | P0 | r3现场缺陷与重连闭环及UX-12 | 前后端/Gateway/扩展/交付/公司执行任务 | SUPERSEDED | 本机门禁和 r4 仅作为历史证据；FE-005 新源码提交使 r4 物料失效，不得继续执行 |
-| FE-005 | P1 | 移除区域依赖与医院名称搜索 | 前后端/同步/交付/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | 区域不再影响同步、API或页面；名称包含搜索，旧配置键兼容忽略；r5～r10 仅保留历史证据，当前补验随 FE-007E 唯一入口执行 |
+| FE-005 | P1 | 移除区域依赖与医院名称搜索 | 前后端/同步/交付/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | 区域不再影响同步、API或页面；名称包含搜索，旧配置键兼容忽略；r11 已关闭 FE-007E 运行/浏览器范围，但不自动代签 FE-005 未逐项记录的区域移除和同名医院验收 |
 | FE-005A | P1 | 双租约会话冲突诊断与释放闭环 | Gateway/Guacamole/后端/公司执行任务 | LOCAL_DIAGNOSTIC_READY / COMPANY_PENDING | 本机固定拒绝原因、脱敏 tunnel hash 和 SQL 合法双租约顺序回归已通过；Lease-B 现场 409 根因、生产 JAR/Compose/MySQL 与真实 tunnel close 仍须按诊断手册复验，不放宽 fail-closed |
-| FE-006 | P1 | 前端交互一致性与工作空间申请闭环 | 前端/公司浏览器执行任务 | LOCAL_GATES_PASS / COMPANY_PENDING | 申请弹窗卸载、连接重试、目录/审计恢复、局部刷新、防重复和同步轮询已通过本机 84 tests；真实浏览器 E2E、键盘焦点和公司页面矩阵待补验 |
+| FE-006 | P1 | 前端交互一致性与工作空间申请闭环 | 前端/公司浏览器执行任务 | DONE / COMPANY_BROWSER_PASS | 本机 84 tests 与交互合同通过；公司 r11 已完成申请、新标签 RDP、断开自动关标签、键盘焦点、管理看板/强制释放和同步展示矩阵 |
 | FE-007 | P0 | 会话断开、旧 Cookie 轮换与失败恢复闭环 | 前后端/Gateway/Guacamole/公司浏览器执行任务 | HISTORICAL / SUPERSEDED_BY_FE-007A / COMPANY_PENDING | 基础断开、Cookie轮换、IN_USE保护和前端交互已完成；r6候选因FE-007A源码变化失效，当前行为和公司补验由FE-007A接续 |
 | FE-007A | P0 | 二次申请首连与失败会话清理（r7） | 前后端/Gateway/交付/公司浏览器执行任务 | HISTORICAL / COMPANY_FAIL / SUPERSEDED_BY_FE-007B | r7 公司报告确认 Lease-B 首连和 fresh reconnect 失败；保留 readiness/reaper/安全收口历史证据，不再执行 |
 | FE-007B | P0 | 断开后新会话与 Guacamole SPA 认证上下文修复 | 前后端/Gateway/交付/公司浏览器执行任务 | HISTORICAL / COMPANY_CORE_PASS / SUPERSEDED_BY_FE-007C | r8 公司核心二次申请、旧 intent/token 修复已通过；DEF-15/DEF-16 由 FE-007C 接续，r8 入口不再执行 |
 | FE-007C | P0 | 服务端隧道关闭与会话状态刷新 | Java扩展/前端/交付/公司浏览器执行任务 | HISTORICAL / COMPANY_FAIL / SUPERSEDED_BY_FE-007D | r9 公司回传确认 session-status 请求为0、服务端 tunnel close 未发生；详情→会话窗口共享和自动刷新保留为历史通过证据 |
 | FE-007D | P0 | Guacamole监听器可达性与跨平台交付修复 | Java扩展/交付/公司执行任务 | HISTORICAL / COMPANY_CORE_PASS / SUPERSEDED_BY_FE-007E | r10 公司核心 Listener、真实 tunnel close、disconnect witness 和 rollback/redeploy 已回传；遗留到期收口、旧事实负测和浏览器矩阵由 FE-007E 接续 |
-| FE-007E | P0 | 工作空间运行兜底与浏览器补验 | 后端/前端/同步/交付/公司执行任务 | LOCAL_GATES_PASS / COMPANY_PENDING | 到期清理接入 revoke-worker、旧 Ticket/幂等键 409、worker-only 同步、纯失败租约 UX；公司真实到期窗口、旧事实消费后负测、sync-now 和 FE-006 浏览器矩阵待补验 |
+| FE-007E | P0 | 工作空间运行兜底与浏览器补验 | 后端/前端/同步/交付/公司执行任务 | DONE / COMPANY_PASS | r11 已通过真实到期扫描与活动会话阻断、旧幂等键 409/新键 200、worker-only 同步、失败租约 UX、FE-006 浏览器矩阵及 rollback/redeploy；验收绑定 a862b9e 与外层 SHA |
 
 ## 待用户提供
 
