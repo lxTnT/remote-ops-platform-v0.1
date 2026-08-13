@@ -245,6 +245,36 @@ describe('AdminDashboard', () => {
     })
   })
 
+  it('clears dashboard filters and returns to the first unfiltered page', async () => {
+    const listAdminWorkspaceLeases = vi
+      .fn()
+      .mockResolvedValue({ items: [lease], offset: 0, limit: 20, total: 1 })
+    const api = apiWith({ listAdminWorkspaceLeases })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+
+    await wrapper
+      .get('[data-testid="dashboard-hospital-filter"]')
+      .setValue('hospital-redacted')
+    await wrapper
+      .get('[data-testid="dashboard-user-filter"]')
+      .setValue('operator-redacted')
+    await wrapper.get('[data-testid="dashboard-filter-form"]').trigger('submit')
+    await flushPromises()
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '清空')!
+      .trigger('click')
+    await flushPromises()
+
+    expect(window.location.search).toBe('')
+    expect(listAdminWorkspaceLeases).toHaveBeenLastCalledWith({
+      current_only: true,
+      offset: 0,
+      limit: 20,
+    })
+  })
+
   it('loads summary and current leases for an administrator', async () => {
     const api = apiWith()
     const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
