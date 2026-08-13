@@ -1,7 +1,7 @@
 # 项目路线图
 
 更新时间：2026-08-13
-项目阶段：Phase 2 — 工作空间闭环
+项目阶段：Phase 3 准备 — 十家医院试点与前端可用性基线
 
 ## 总体目标
 
@@ -59,6 +59,13 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
 - FE-007B 在 FE-005 增量包中接续 r7 发现的断开后新 intent/INITIAL_REDEEM 状态冲突和 Guacamole SPA token 残留；必须先完成 Docker/JAR/Manifest/ZIP 绑定，再按 FE-007B 手册执行同浏览器断开→新 launch/redeem→首次 connect、旧 ticket 409、reaper、disconnect witness 和 failure recovery。无 witness 不得伪造终态释放，409 不得放宽。
 - FE-007C 已转为历史失败记录：r9 公司回传确认生产 Listener 未产生 `session-status` 请求，force-release 未自动关闭 tunnel；详情→我的会话和自动刷新证据保留，但 r9 不得继续执行。
 - FE-007D 保留为历史核心证据；FE-007E/r11 已在公司完成到期窗口、活动会话阻断、旧幂等键 409/新键 200、sync-now、FE-006 浏览器矩阵和 rollback/redeploy。r11 为该阶段唯一验收包，后续验收凭证提交只记录结论，不改变包内 `SOURCE-COMMIT` 或触发重打包。
+
+### M5：Phase 3 试点入口与前端基线
+
+- FE-008 在正式十家试点前完成核心页面 UX 审计、原型比较和 P0/P1 修复，建立固定可测量的前端基线；
+- 首批仅由 2～3 家代表性医院或少量代表用户执行，使用统一任务脚本收集耗时、成功率、失败分类、恢复率、协助次数和满意度；
+- 首批结束后最多开放一次受控优化窗口，任何代码变化均重新冻结和交付；其余试点使用同一版本，避免持续改版污染指标；
+- Phase 3 最终结合十家接入、培训、稳定性、网络和前端体验形成是否扩展至一百家医院的综合决策。
 
 ## 阶段控制原则
 
