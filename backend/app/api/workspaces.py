@@ -27,6 +27,7 @@ from app.db.models import (
     WorkspaceInstanceStatus,
     WorkspaceLease,
     WorkspaceLeaseStatus,
+    WorkspacePolicy,
     WorkspacePool,
     WorkspaceReuseStatus,
 )
@@ -670,8 +671,15 @@ def _validate_assignment(
                 422,
             )
     else:
-        if session.get(RemoteEnvironment, environment_id) is None:
+        environment = session.get(RemoteEnvironment, environment_id)
+        if environment is None:
             raise AppError("REMOTE_ENVIRONMENT_NOT_FOUND", "Remote environment not found", 404)
+        if environment.workspace_policy != WorkspacePolicy.DEDICATED:
+            raise AppError(
+                "WORKSPACE_ASSIGNMENT_INVALID",
+                "A dedicated instance must reference a dedicated environment",
+                status_code=422,
+            )
 
 
 @router.get("/workspace-pools", response_model=list[WorkspacePoolResponse])

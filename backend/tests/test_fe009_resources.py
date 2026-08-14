@@ -142,6 +142,43 @@ def test_disabled_pool_can_prepare_member_but_cannot_be_enabled_without_ready_me
         assert not_ready.json()["error"]["code"] == "WORKSPACE_POOL_NOT_READY"
 
 
+def test_instance_dedicated_binding_rejects_pool_environment(fe009_context) -> None:
+    factory, _operator, admin, hospital_id = fe009_context
+    with factory() as session:
+        pool = WorkspacePool(
+            id=uuid.uuid4(),
+            name="脱敏策略池",
+            pool_type="SHARED",
+            compatibility_key="compat",
+            enabled=True,
+        )
+        pool_environment = RemoteEnvironment(
+            id=uuid.uuid4(),
+            hospital_id=hospital_id,
+            name="脱敏池环境",
+            environment_type=EnvironmentType.PRODUCTION,
+            workspace_policy=WorkspacePolicy.POOL,
+            workspace_pool_id=pool.id,
+            status=RemoteEnvironmentStatus.ENABLED,
+        )
+        session.add_all([pool, pool_environment])
+        session.commit()
+        environment_id = pool_environment.id
+
+    with _client(factory, admin, admin) as client:
+        response = client.post(
+            "/api/v1/workspace-instances",
+            json={
+                "dedicated_environment_id": str(environment_id),
+                "proxmox_node": "redacted-node",
+                "proxmox_vm_id": 9005,
+                "vm_name": "redacted-vm-5",
+            },
+        )
+        assert response.status_code == 422
+        assert response.json()["error"]["code"] == "WORKSPACE_ASSIGNMENT_INVALID"
+
+
 def test_reuse_verification_is_idempotent_and_unlocks_pool_member(fe009_context) -> None:
     factory, _operator, admin, _hospital_id = fe009_context
     with factory() as session:

@@ -2,8 +2,8 @@
 
 更新时间：2026-08-15
 总体状态：Phase 3 COMPANY_PASS / FOLLOW_UP_REQUIRED
-当前阶段：Phase 3 十家固定模式试点已完成 — FE-009 资源/catalog/POOL 实现中，并接续 FE-008-DEF-01 到期租约收口；FE-010 等待其公司 POC
-健康度：黄色（固定模式试点已通过；FE-009 本机实现未冻结，真实 worker/POOL/catalog/回滚仍待公司联合包验收）
+当前阶段：Phase 3 十家固定模式试点已完成 — FE-009 资源/catalog/POOL 与 FE-008-DEF-01 到期租约收口本机实现完成；FE-010 等待其公司 POC
+健康度：黄色（FE-009 本机代码/测试完成；Compose/完整运行时、公司 worker/POOL/catalog/回滚和 FE-010 仍待联合包验收）
 
 ## 已完成
 
@@ -79,7 +79,7 @@
 Phase 3 固定模式试点无立即阻塞；以下正式联调和独立 FOLLOW_UP 仍需按各自台账处理：
 
 
-- FE-009 正在本机实现；公司现场证据保持 PENDING，FE-008-DEF-01 的 DISCONNECTED 现场失败待新日志和新包复验，且在 FE-010 完成前不得单独组正式包。
+- FE-009 本机实现与离线/数据库/Java门禁已完成；公司现场证据保持 PENDING，FE-008-DEF-01 需用联合包复验，且在 FE-010 完成前不得单独组正式包。
 - FE-010 仍受 Guacamole 同连接 join、服务端只读、五秒独占控制交接和公司四浏览器 POC 门禁约束；POC 未通过前不得进入正式领域实现。
 - Ubuntu与Windows VM的管理地址、访问方式由执行人员安全获取，不写入Git。
 - 正式上架换IP后的NTP、RDP、Guacamole和网络权限复验。
@@ -320,7 +320,8 @@ worklist，且没有固定扫描计数日志；FE-009-04A 已增加告警窗口�
 的有界安全收口、worker/API 配置一致性和 `LEASE_EXPIRY_SCAN` 计数。活动会话、CONNECTED/已提交
 handoff 事实或未成功 revoke 时仍保持 `RELEASING`，不人工改库。
 
-本机后端 `244 passed / 11 skipped`，Ruff check、mypy、相关 format 和前端 15 files/105 tests、
-typecheck/lint/format/build 均通过；Java/Maven、Docker/Compose、MySQL 8.4 runtime、公司 worker
-日志和联合包仍为 `PENDING`。FE-009 不单独生成 ZIP，FE-010 完成后只生成一个联合包；FE-008-DEF-01
+本机后端 `245 passed / 11 skipped`，MySQL 8.4 迁移/约束探针 9 passed，Gateway `69 passed /
+2 skipped`、Gateway MySQL 生命周期 2 passed，生产 Java Docker Maven、前端 15 files/105 tests、
+typecheck/lint/format/build 均通过；Compose/完整运行时、公司 worker 日志和联合包仍为 `PENDING`。
+FE-009 不单独生成 ZIP，FE-010 完成后只生成一个联合包；FE-008-DEF-01
 新现场报告必须按 FE-009 手册固定字段重新验证。
