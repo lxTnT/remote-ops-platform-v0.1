@@ -103,6 +103,12 @@ Phase 0已按D-024退出：
 | FE-008-FUP-02 | P2 | 多连接 Guacamole catalog 与 readiness fixture | 交付/后端/公司执行任务 | FOLLOW_UP / COMPANY_PENDING | 纳入 FE-009 的 FE009-02；当前单连接边界未阻断 dedicated 试点，但不能用于多实例 POOL 验收 |
 | FE-008-FUP-03 | P2 | 管理员工作空间实例创建/编辑/重绑定界面 | 前端/后端/公司浏览器执行任务 | FOLLOW_UP / COMPANY_PENDING | 纳入 FE-009 的 FE009-01/04；当前仅有后端 API/CLI，须先补重绑定安全约束再开放管理页面 |
 
+## 候选优化池
+
+尚未承诺或排期的协作、占用调度、协议容量、权限和前端体验想法统一记录在
+`docs/project/FUTURE-OPTIMIZATIONS.md`。其中 `IDEA / NEEDS_DECISION / DEFERRED` 均不是开发状态，
+不得自动进入 FE-009、FE-010 或下一交付包；转为正式范围前必须另建任务书。
+
 ## 待用户提供
 
 - 10 家试点医院的唯一编号和连接特征。
