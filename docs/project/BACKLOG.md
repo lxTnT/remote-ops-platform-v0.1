@@ -96,7 +96,10 @@ Phase 0已按D-024退出：
 | FE-007C | P0 | 服务端隧道关闭与会话状态刷新 | Java扩展/前端/交付/公司浏览器执行任务 | HISTORICAL / COMPANY_FAIL / SUPERSEDED_BY_FE-007D | r9 公司回传确认 session-status 请求为0、服务端 tunnel close 未发生；详情→会话窗口共享和自动刷新保留为历史通过证据 |
 | FE-007D | P0 | Guacamole监听器可达性与跨平台交付修复 | Java扩展/交付/公司执行任务 | HISTORICAL / COMPANY_CORE_PASS / SUPERSEDED_BY_FE-007E | r10 公司核心 Listener、真实 tunnel close、disconnect witness 和 rollback/redeploy 已回传；遗留到期收口、旧事实负测和浏览器矩阵由 FE-007E 接续 |
 | FE-007E | P0 | 工作空间运行兜底与浏览器补验 | 后端/前端/同步/交付/公司执行任务 | DONE / COMPANY_PASS | r11 已通过真实到期扫描与活动会话阻断、旧幂等键 409/新键 200、worker-only 同步、失败租约 UX、FE-006 浏览器矩阵及 rollback/redeploy；验收绑定 a862b9e 与外层 SHA |
-| FE-008 | P1 | Phase 3 试点前端可用性基线与受控优化 | 产品/前端/公司浏览器/试点用户 | SCOPE_FROZEN / LOCAL_IMPLEMENTATION_READY / COMPANY_CORE_PASS / FOLLOW_UP_REQUIRED | FE-008 v0.6.0-r1 已取得公司五联门禁、浏览器 8 项、rollback/redeploy 和首批 3 站点 PASS（SOURCE-COMMIT `6aeec4f…`，外层 SHA `50c1c07b…`）；剩余 7 家沿用同一 r1 基线按 T1/T2/T3 试用并收集指标，用户管理权限专项不阻塞本任务；持续自动刷新、内部枚举优化、文件传输另立后续任务，大型视觉重构后置 |
+| FE-008 | P1 | Phase 3 试点前端可用性基线与受控优化 | 产品/前端/公司浏览器/试点用户 | SCOPE_FROZEN / LOCAL_IMPLEMENTATION_READY / COMPANY_PASS / FOLLOW_UP_REQUIRED | FE-008 v0.6.0-r1 已取得公司五联门禁、浏览器 8 项和 10 家固定模式 T1/T2/T3 PASS（SOURCE-COMMIT `6aeec4f…`，外层 SHA `50c1c07b…`）；10/10 成功、无失败、无协助、满意度 5/5；ROLLBACK_REDEPLOY 因无失败未触发，保持 PENDING；FIND-01/02/03 另列后续任务，用户管理权限专项不阻塞本任务 |
+| FE-008-FUP-01 | P1 | POOL 共享池创建、分配与清理闭环 | 后端/前端/公司执行任务 | FOLLOW_UP / COMPANY_PENDING | 公司 10 家 dedicated-instance 试点不包含 POOL；当前无创建 API/前端入口，需另立范围、验收和现场并发/清理证据 |
+| FE-008-FUP-02 | P2 | 多连接 Guacamole catalog 与 readiness fixture | 交付/后端/公司执行任务 | FOLLOW_UP / COMPANY_PENDING | 当前 FIXTURE_CATALOG 单连接边界在 dedicated-instance 试点中未阻断；多连接目录需独立 fixture、reload、fresh gate 和负向回归 |
+| FE-008-FUP-03 | P2 | 管理员工作空间实例创建/编辑/重绑定界面 | 前端/后端/公司浏览器执行任务 | FOLLOW_UP / COMPANY_PENDING | 当前可通过 API/CLI 完成受控操作；不回写或修改已执行 FE-008 r1 包，需单独任务和权限评审 |
 
 ## 待用户提供
 
