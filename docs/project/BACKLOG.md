@@ -97,8 +97,8 @@ Phase 0已按D-024退出：
 | FE-007D | P0 | Guacamole监听器可达性与跨平台交付修复 | Java扩展/交付/公司执行任务 | HISTORICAL / COMPANY_CORE_PASS / SUPERSEDED_BY_FE-007E | r10 公司核心 Listener、真实 tunnel close、disconnect witness 和 rollback/redeploy 已回传；遗留到期收口、旧事实负测和浏览器矩阵由 FE-007E 接续 |
 | FE-007E | P0 | 工作空间运行兜底与浏览器补验 | 后端/前端/同步/交付/公司执行任务 | DONE / COMPANY_PASS | r11 已通过真实到期扫描与活动会话阻断、旧幂等键 409/新键 200、worker-only 同步、失败租约 UX、FE-006 浏览器矩阵及 rollback/redeploy；验收绑定 a862b9e 与外层 SHA |
 | FE-008 | P1 | Phase 3 试点前端可用性基线与受控优化 | 产品/前端/公司浏览器/试点用户 | SCOPE_FROZEN / LOCAL_IMPLEMENTATION_READY / COMPANY_PASS / FOLLOW_UP_REQUIRED | FE-008 v0.6.0-r1 已取得公司五联门禁、浏览器 8 项和 10 家固定模式 T1/T2/T3 PASS（SOURCE-COMMIT `6aeec4f…`，外层 SHA `50c1c07b…`）；10/10 成功、无失败、无协助、满意度 5/5；ROLLBACK_REDEPLOY 因无失败未触发，保持 PENDING；FIND-01/02/03 另列后续任务，用户管理权限专项不阻塞本任务 |
-| FE-009 | P1 | 工作空间资源管理、多连接 Catalog 与共享池闭环 | 后端/前端/交付/公司执行任务 | SCOPE_PROPOSED / AWAITING_CONFIRMATION | 统一收口 FE-008-FUP-01/02/03；采用资源/API→多连接 catalog→POOL 复用→管理员页面的串行切片，所有切片完成后只生成一个最终包；不增加 PVE 写权限 |
-| FE-010 | P1/P2 | 受控协作会话与占用信息可见性 | 后端/Gateway/Java扩展/前端/公司浏览器 | SCOPE_PROPOSED / AWAITING_CONFIRMATION | 保持一实例一租约；普通用户仅见安全占用摘要，协作参与者经占用人批准后只读加入同一活动Guacamole连接；不支持匿名分享、共同控制或多独立RDP会话 |
+| FE-009 | P1 | 工作空间资源管理、多连接 Catalog 与共享池闭环 | 后端/前端/交付/公司执行任务 | SCOPE_FROZEN / READY_FOR_IMPLEMENTATION / COMPANY_PENDING | ADR-0058已接受；按资源/API→多连接 catalog→POOL 复用→管理员页面串行实现，不增加PVE写权限；先形成冻结基线但不单独出正式ZIP，最终与FE-010联合交付 |
+| FE-010 | P1 | 受控协作会话、独占控制权交接与占用信息可见性 | 后端/Gateway/Java扩展/前端/公司浏览器 | SCOPE_FROZEN / POC_PENDING / IMPLEMENTATION_QUEUED / COMPANY_PENDING | ADR-0059已接受；一实例一租约、最多三名参与者、唯一控制者和一小时授权；FE-009完成后实施，真实join/五秒交接POC未通过前不得进入正式实现 |
 | FE-008-FUP-01 | P1 | POOL 共享池创建、分配与清理闭环 | 后端/前端/公司执行任务 | FOLLOW_UP / COMPANY_PENDING | 纳入 FE-009 的 FE009-01/03/04；公司 10 家 dedicated-instance 试点不包含 POOL，必须另取现场并发、清理确认和再次分配证据 |
 | FE-008-FUP-02 | P2 | 多连接 Guacamole catalog 与 readiness fixture | 交付/后端/公司执行任务 | FOLLOW_UP / COMPANY_PENDING | 纳入 FE-009 的 FE009-02；当前单连接边界未阻断 dedicated 试点，但不能用于多实例 POOL 验收 |
 | FE-008-FUP-03 | P2 | 管理员工作空间实例创建/编辑/重绑定界面 | 前端/后端/公司浏览器执行任务 | FOLLOW_UP / COMPANY_PENDING | 纳入 FE-009 的 FE009-01/04；当前仅有后端 API/CLI，须先补重绑定安全约束再开放管理页面 |
