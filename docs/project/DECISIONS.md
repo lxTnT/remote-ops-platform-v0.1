@@ -85,6 +85,7 @@
 | D-076 | ACCEPTED（FE-008交付边界） | FE-008 以完整运行时包承载试点前端基线 | FE-008 只修改前端和文档，但公司执行需要与已验收 FE-007E/r11 运行时同一套 API/Gateway/Guacamole/镜像/JAR 输入；组包器新增 FE-008 release family，包内唯一入口为 `FE-008-company-ai-runbook.md`，版本采用 `0.6.0-r1`。任何前端新提交都会使该包失效并要求重建；公司执行状态由 D-077 记录。 |
 | D-077 | HISTORICAL / SUPERSEDED_BY_D-078 | FE-008 r1 核心验收凭证与后续试点边界 | 历史记录：公司先回传首批 3 站点核心 PASS，因此当时未外推为十家整体通过；后续十家固定模式试点已由 D-078 收口。 |
 | D-078 | ACCEPTED / COMPANY_VALIDATED | FE-008 r1 十家固定模式试点收口与后续边界 | 公司已回传 SITE-01～SITE-10 使用同一 r1 完成 dedicated-instance T1/T2/T3，10/10 成功、无失败、无协助、满意度 5/5；关闭固定模式试点，不外推为 POOL、多连接 catalog 或实例管理界面已完成。`ROLLBACK_REDEPLOY` 因无失败未触发，保持 PENDING。FIND-01/02/03 分别登记为 P2/P2/P1 后续任务；用户管理权限专项仍不属于本轮阻塞。依据 D-072，本次仅更新凭证/台账/知识库，不改变已执行包。 |
+| D-079 | PROPOSED / AWAITING_CONFIRMATION | FE-009 以深模块和串行切片统一收口三项试点后续 | 建议以 `WorkspaceResourceService` 隐藏 pool/instance/reuse 不变量，以 `CatalogInventory` 隐藏多连接解析与 secret 边界；实施顺序固定为资源/API→多连接 catalog→POOL 复用→管理员页面，最终只生成一个包。POOL 释放后不得直接 AVAILABLE，必须人工受控清理并完成幂等 reuse verification；本任务不增加 PVE 写权限。确认后以 ADR-0058 冻结详细合同。 |
 
 ## 待决策事项
 

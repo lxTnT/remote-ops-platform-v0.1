@@ -77,6 +77,8 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
   `ROLLBACK_REDEPLOY` 因无失败未触发，保持 `PENDING`，不伪造为现场已演练。
 - FIND-01 实例管理界面、FIND-02 多连接目录、FIND-03 POOL API/前端登记为后续任务；
   dedicated-instance 试点通过不代表 POOL 模式已验收。
+- 三项后续已统一形成 FE-009 `SCOPE_PROPOSED` 任务书，采用资源/API→多连接 catalog→POOL
+  复用→管理员页面的串行切片；当前等待范围确认和 ADR-0058，确认前不生成正式交付物。
 - 用户管理权限专项不属于本轮 FE-008 阻塞；持续自动刷新、内部枚举优化、文件传输和大型
   视觉/信息架构重构仍按后续任务处理。
 

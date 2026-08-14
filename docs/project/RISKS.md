@@ -85,9 +85,9 @@
 | R-077 | API 手动同步必然 503，用户误以为同步故障 | 中 | 中 | Feishu Secret 仅在 sync-worker，API/前端仍暴露即时触发路径 | r11 页面无手动入口、API 固定 `SYNC_WORKER_ONLY`/409、受控 `sync-now` 成功 | CLOSED |
 | R-078 | 纯失败租约被 UI 误显示为断开中 | 中 | 中 | 首次 handoff 无 connect 事实时进入 RELEASING，但页面语义可能与用户主动断开混淆 | r11 真实失败租约显示“释放中（自动清理）”且最终终态收敛，无“断开中”误标 | CLOSED |
 | R-079 | Phase 3 持续无版本改动前端导致试点指标不可归因 | 中 | 高 | 不同医院或用户使用不同且未记录的页面版本，耗时、失败率、满意度和培训成本不可直接比较 | FE-008 十家试点均使用同一 r1，样本边界和聚合指标已回传；后续扩展仍需单独绑定版本 | CLOSED |
-| R-080 | 实例管理界面缺少创建/编辑/重绑定入口 | 低 | 中 | 公司当前通过受控 API/CLI 完成实例操作，管理员页面无法覆盖完整配置生命周期 | 登记为 FE-008-FUP-03；不影响已完成的 dedicated-instance 试点，后续另立权限/UX任务 | FOLLOW_UP |
-| R-081 | 多连接 Guacamole catalog 尚未纳入 readiness fixture | 低 | 中 | 当前 fixture 仅覆盖单连接；多连接目录可能在 reload/fresh gate 或负向校验时出现遗漏 | 登记为 FE-008-FUP-02；dedicated-instance 试点继续沿用已验证单连接边界 | FOLLOW_UP |
-| R-082 | POOL 共享池缺少创建 API 与前端入口 | 高 | 高 | 10 家试点采用 dedicated-instance，POOL 模式未完成创建、分配、清理和并发证据 | 登记为 FE-008-FUP-01；在 POOL 单独验收前禁止把 dedicated-instance 结果外推为共享池通过 | FOLLOW_UP |
+| R-080 | 实例管理界面缺少创建/编辑/重绑定入口 | 低 | 中 | 公司当前通过受控 API/CLI 完成实例操作，管理员页面无法覆盖完整配置生命周期 | 纳入 FE-009 FE009-01/04；先补活动租约/会话/intent重绑定拒绝，再开放可读受控管理界面 | FOLLOW_UP |
+| R-081 | 多连接 Guacamole catalog 尚未纳入 readiness fixture | 低 | 中 | 当前 fixture 仅覆盖单连接；多连接目录可能在 reload/fresh gate 或负向校验时出现遗漏 | 纳入 FE-009 FE009-02，以完整 inventory、原子upsert、Java多连接和负向门禁收口 | FOLLOW_UP |
+| R-082 | POOL 共享池缺少创建 API 与前端入口 | 高 | 高 | 10 家试点采用 dedicated-instance，POOL 模式未完成创建、分配、清理和并发证据 | 纳入 FE-009 FE009-01/03/04；采用禁用池准备、释放后CLEANUP_REQUIRED、人工清理确认后再分配；不增加PVE写权限 | FOLLOW_UP |
 
 说明：R-057～R-060 属于 FE-004C 的历史风险记录，已由 R-061～R-064 接续管理；历史记录不表示已关闭。R-067～R-078 已由 r8～r11 的连续公司证据收敛，并以 r11 最终浏览器、运行兜底和回滚矩阵作为关闭依据。其他风险仍须按各自触发条件单独评审。
 
