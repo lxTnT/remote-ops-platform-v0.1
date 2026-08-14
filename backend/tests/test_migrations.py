@@ -63,10 +63,16 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
             column["name"] for column in inspect(engine).get_columns("workspace_leases")
         }
         assert {"disconnect_requested_at", "disconnect_request_key_hash"} <= lease_columns
+        assert {
+            "reuse_status",
+            "reuse_verified_at",
+            "reuse_verified_by",
+            "reuse_verification_key_hash",
+        } <= {column["name"] for column in inspect(engine).get_columns("workspace_instances")}
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "20260812_0015"
+                == "20260814_0016"
             )
     finally:
         engine.dispose()

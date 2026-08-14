@@ -9,7 +9,9 @@ from app.db.base import Base
 
 config = context.config
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # Keep application worker loggers observable when migration helpers are
+    # invoked from the same process (and in the migration regression suite).
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 database_url = get_settings().database_url.get_secret_value()
 config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))

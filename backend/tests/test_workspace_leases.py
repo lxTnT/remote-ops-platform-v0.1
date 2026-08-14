@@ -74,7 +74,9 @@ def _seed(
             name="脱敏医院",
         )
         pool = WorkspacePool(
-            name=f"pool-{uuid.uuid4().hex}", compatibility_key="synthetic-compatible"
+            name=f"pool-{uuid.uuid4().hex}",
+            compatibility_key="synthetic-compatible",
+            enabled=True,
         )
         session.add_all([operator, admin, hospital, pool])
         session.flush()
@@ -601,9 +603,150 @@ def test_active_session_is_not_expired_and_disconnect_grace_is_enforced(workspac
         assert session.get(WorkspaceLease, lease_id).status == WorkspaceLeaseStatus.EXPIRED
 
 
-@pytest.mark.parametrize(
-    "fact_kind", ["committed_claim", "consumed_claim", "connected_intent"]
-)
+def test_expiry_finalizes_safe_due_releasing_lease(workspace_db, caplog) -> None:
+    """A stale release with no remaining session facts must not strand capacity."""
+
+    operator, _admin, environment, instance, _ = _seed(workspace_db)
+    now = utcnow()
+    with workspace_db() as session:
+        lease = WorkspaceLease(
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.RELEASING,
+            started_at=now - timedelta(hours=6),
+            expected_end_at=now - timedelta(hours=1),
+            last_activity_at=now - timedelta(minutes=5),
+            release_reason="admin_force_release",
+            force_release_requested=True,
+        )
+        session.add(lease)
+        session.flush()
+        session.add(
+            GuacamoleRevokeOutbox(
+                lease_id=lease.id,
+                launch_reference=f"remote-launch:{uuid.uuid4()}",
+                reason="FORCE_RELEASED",
+                status="SUCCEEDED",
+                attempts=1,
+                next_attempt_at=now,
+                delivered_at=now - timedelta(minutes=4),
+            )
+        )
+        session.get(WorkspaceInstance, instance.id).status = WorkspaceInstanceStatus.RELEASING
+        session.commit()
+        lease_id = lease.id
+
+    with workspace_db() as session:
+        caplog.set_level("INFO", logger="app.workspaces.service")
+        assert expire_due_leases(session, now=now) == 1
+
+    with workspace_db() as session:
+        lease = session.get(WorkspaceLease, lease_id)
+        assert lease is not None and lease.status == WorkspaceLeaseStatus.FORCE_RELEASED
+        assert (
+            session.get(WorkspaceInstance, instance.id).status == WorkspaceInstanceStatus.AVAILABLE
+        )
+        audit = session.scalar(
+            select(AuditLog).where(
+                AuditLog.object_id == lease_id,
+                AuditLog.action == "LEASE_NO_SESSION_RELEASED",
+            )
+        )
+        assert audit is not None
+    assert "LEASE_EXPIRY_SCAN" in caplog.text
+    assert "finalized_releasing=1" in caplog.text
+
+
+def test_expiry_scan_logs_zero_candidates(workspace_db, caplog) -> None:
+    caplog.set_level("INFO", logger="app.workspaces.service")
+    with workspace_db() as session:
+        assert expire_due_leases(session, now=utcnow()) == 0
+    assert "LEASE_EXPIRY_SCAN" in caplog.text
+    assert "candidates=0" in caplog.text
+    assert "expired=0" in caplog.text
+
+
+def test_expiry_keeps_releasing_with_active_session_fail_closed(workspace_db) -> None:
+    operator, _admin, environment, instance, _ = _seed(workspace_db)
+    now = utcnow()
+    with workspace_db() as session:
+        lease = WorkspaceLease(
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.RELEASING,
+            started_at=now - timedelta(hours=6),
+            expected_end_at=now - timedelta(hours=1),
+            last_activity_at=now - timedelta(minutes=5),
+            release_reason="admin_force_release",
+            force_release_requested=True,
+        )
+        session.add(lease)
+        session.flush()
+        session.add(
+            GuacamoleRevokeOutbox(
+                lease_id=lease.id,
+                launch_reference=f"remote-launch:{uuid.uuid4()}",
+                reason="FORCE_RELEASED",
+                status="SUCCEEDED",
+                attempts=1,
+                next_attempt_at=now,
+            )
+        )
+        session.add(
+            RemoteSession(lease_id=lease.id, guacamole_session_id=f"session-{uuid.uuid4()}")
+        )
+        session.get(WorkspaceInstance, instance.id).status = WorkspaceInstanceStatus.RELEASING
+        session.commit()
+        lease_id = lease.id
+
+    with workspace_db() as session:
+        assert expire_due_leases(session, now=now) == 0
+        lease = session.get(WorkspaceLease, lease_id)
+        assert lease is not None and lease.status == WorkspaceLeaseStatus.RELEASING
+        assert session.get(WorkspaceLeaseSlot, instance.id) is None
+
+
+def test_expiry_keeps_releasing_when_revoke_is_not_succeeded(workspace_db) -> None:
+    operator, _admin, environment, instance, _ = _seed(workspace_db)
+    now = utcnow()
+    with workspace_db() as session:
+        lease = WorkspaceLease(
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.RELEASING,
+            started_at=now - timedelta(hours=6),
+            expected_end_at=now - timedelta(hours=1),
+            last_activity_at=now - timedelta(minutes=5),
+            release_reason="admin_force_release",
+            force_release_requested=True,
+        )
+        session.add(lease)
+        session.flush()
+        session.add(
+            GuacamoleRevokeOutbox(
+                lease_id=lease.id,
+                launch_reference=f"remote-launch:{uuid.uuid4()}",
+                reason="FORCE_RELEASED",
+                status="RETRYABLE",
+                attempts=1,
+                next_attempt_at=now,
+            )
+        )
+        session.get(WorkspaceInstance, instance.id).status = WorkspaceInstanceStatus.RELEASING
+        session.commit()
+        lease_id = lease.id
+
+    with workspace_db() as session:
+        assert expire_due_leases(session, now=now) == 0
+        lease = session.get(WorkspaceLease, lease_id)
+        assert lease is not None and lease.status == WorkspaceLeaseStatus.RELEASING
+        assert session.get(WorkspaceLeaseSlot, instance.id) is None
+
+
+@pytest.mark.parametrize("fact_kind", ["committed_claim", "consumed_claim", "connected_intent"])
 def test_expiry_blocks_when_handoff_fact_may_still_be_in_flight(
     workspace_db, fact_kind: str
 ) -> None:

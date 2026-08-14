@@ -135,6 +135,14 @@ class WorkspaceInstanceStatus(str, Enum):
     ERROR = "ERROR"
 
 
+class WorkspaceReuseStatus(str, Enum):
+    """Human-confirmed readiness of a reusable pool member."""
+
+    READY = "READY"
+    CLEANUP_REQUIRED = "CLEANUP_REQUIRED"
+    BLOCKED = "BLOCKED"
+
+
 class ProxmoxStatus(str, Enum):
     """The last status observed from the read-only Proxmox API."""
 
@@ -365,7 +373,12 @@ class WorkspacePool(TimestampMixin, Base):
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     pool_type: Mapped[str] = mapped_column(String(32), nullable=False, default="SHARED")
     compatibility_key: Mapped[str | None] = mapped_column(String(255))
-    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="1")
+    # New pools are deliberately dark until an administrator verifies at least
+    # one reusable member. Existing rows keep their stored value during the
+    # additive migration.
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
 
     remote_environments: Mapped[list[RemoteEnvironment]] = relationship(
         back_populates="workspace_pool"
@@ -481,6 +494,22 @@ class WorkspaceInstance(TimestampMixin, Base):
         nullable=False,
         default=WorkspaceInstanceStatus.PROVISIONING,
     )
+    reuse_status: Mapped[WorkspaceReuseStatus] = mapped_column(
+        SAEnum(
+            WorkspaceReuseStatus,
+            name="workspace_reuse_status",
+            native_enum=True,
+            create_constraint=True,
+        ),
+        nullable=False,
+        default=WorkspaceReuseStatus.READY,
+        server_default="READY",
+    )
+    reuse_verified_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    reuse_verified_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDBinary(), ForeignKey("users.id", name="fk_workspace_instances_reuse_verified_by")
+    )
+    reuse_verification_key_hash: Mapped[str | None] = mapped_column(String(64))
     last_heartbeat_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
     # These fields are an external observation cache.  They are deliberately
     # separate from ``status``, which remains owned by the lease state machine.
@@ -992,6 +1021,7 @@ __all__ = [
     "P2_003EReadinessGate",
     "WorkspaceInstance",
     "WorkspaceInstanceStatus",
+    "WorkspaceReuseStatus",
     "WorkspaceLeaseAcquisition",
     "WorkspaceLease",
     "WorkspaceLeaseRenewal",

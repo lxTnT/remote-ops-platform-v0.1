@@ -75,7 +75,9 @@ def _seed_assignment_rows(
     hospital = Hospital(
         external_hospital_id="test-hospital", name="Test Hospital", source_status="ACTIVE"
     )
-    pool = WorkspacePool(name="shared-test", pool_type="SHARED", compatibility_key="test")
+    pool = WorkspacePool(
+        name="shared-test", pool_type="SHARED", compatibility_key="test", enabled=True
+    )
     session.add_all([user, hospital, pool])
     session.flush()
     environment = RemoteEnvironment(

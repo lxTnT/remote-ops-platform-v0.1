@@ -1,9 +1,9 @@
 # 项目状态
 
-更新时间：2026-08-14
+更新时间：2026-08-15
 总体状态：Phase 3 COMPANY_PASS / FOLLOW_UP_REQUIRED
-当前阶段：Phase 3 十家固定模式试点已完成 — FE-008 v0.6.0-r1 的公司浏览器基线和 10 家 T1/T2/T3 试用通过；后续功能缺口与独立 FOLLOW_UP 继续跟踪
-健康度：黄色（十家固定模式试点已通过；回滚演练仍未触发，POOL/多连接目录/实例管理界面等后续项仍需单独处理）
+当前阶段：Phase 3 十家固定模式试点已完成 — FE-009 资源/catalog/POOL 实现中，并接续 FE-008-DEF-01 到期租约收口；FE-010 等待其公司 POC
+健康度：黄色（固定模式试点已通过；FE-009 本机实现未冻结，真实 worker/POOL/catalog/回滚仍待公司联合包验收）
 
 ## 已完成
 
@@ -67,7 +67,7 @@
 
 1. 保留 FE-008 v0.6.0-r1 作为固定基线，不因本次验收凭证提交重打包；后续代码或包内执行内容变化才重新冻结/组包。
 2. 将 10 家固定模式试点的聚合指标和问题清单作为 Phase 3 评估输入，形成是否扩展到 100 家的独立决策；不把 dedicated-instance 结果外推为 POOL 模式已验收。
-3. FE-009 范围和 ADR-0058 已冻结：按资源/API→多连接 catalog→POOL 复用→管理员页面串行实现；可先开发并形成干净冻结基线，但不单独生成正式 ZIP。
+3. FE-009 范围和 ADR-0058/0060 已冻结：按资源/API→多连接 catalog→POOL 复用→管理员页面串行实现，并完成 FE-008-DEF-01 到期扫描/RELEASING 安全收口；可先开发并形成干净冻结基线，但不单独生成正式 ZIP。
 4. FE-010 范围和 ADR-0059 已冻结：最多三名参与者共享同一活动连接，以唯一控制者和受控重连实现控制权交接；待 FE-009 完成及公司 join/五秒交接 POC 可执行后串行实施，最终与 FE-009 只生成一个联合包。
 5. `ROLLBACK_REDEPLOY` 因本轮无失败保持 `PENDING`；如要关闭该证据，另安排一次受控演练并使用独立回传，不伪造本轮结果。
 6. 用户管理权限另行立项，不作为本轮 FE-008 的阻塞条件；正式网络准入、P2-002、证书例外和其他独立 FOLLOW_UP 仍按各自台账跟踪。
@@ -79,7 +79,7 @@
 Phase 3 固定模式试点无立即阻塞；以下正式联调和独立 FOLLOW_UP 仍需按各自台账处理：
 
 
-- FE-009 已具备正式实现条件；公司现场证据保持 PENDING，且在 FE-010 完成前不得单独组正式包。
+- FE-009 正在本机实现；公司现场证据保持 PENDING，FE-008-DEF-01 的 DISCONNECTED 现场失败待新日志和新包复验，且在 FE-010 完成前不得单独组正式包。
 - FE-010 仍受 Guacamole 同连接 join、服务端只读、五秒独占控制交接和公司四浏览器 POC 门禁约束；POC 未通过前不得进入正式领域实现。
 - Ubuntu与Windows VM的管理地址、访问方式由执行人员安全获取，不写入Git。
 - 正式上架换IP后的NTP、RDP、Guacamole和网络权限复验。
@@ -311,3 +311,16 @@ FE-008 v0.6.0-r1 已在公司受控环境完成十家固定模式试点验收：
 
 公司报告列出的 FIND-01/FIND-02/FIND-03 作为后续任务登记；其中 FIND-03 的 POOL 模式尚未纳入
 本次 dedicated-instance 试点验收。用户管理权限专项仍不在本轮范围内。
+
+## FE-009 当前实现状态（2026-08-15）
+
+FE-009 继续按资源/API→多连接 catalog→POOL 复用→管理员页面串行实现，并接续
+FE-008-DEF-01 的到期租约收口。源码复核确认原 `expire_due_leases` 漏掉 `RELEASING`
+worklist，且没有固定扫描计数日志；FE-009-04A 已增加告警窗口、成功 revoke、无活动/外部事实
+的有界安全收口、worker/API 配置一致性和 `LEASE_EXPIRY_SCAN` 计数。活动会话、CONNECTED/已提交
+handoff 事实或未成功 revoke 时仍保持 `RELEASING`，不人工改库。
+
+本机后端 `244 passed / 11 skipped`，Ruff check、mypy、相关 format 和前端 15 files/105 tests、
+typecheck/lint/format/build 均通过；Java/Maven、Docker/Compose、MySQL 8.4 runtime、公司 worker
+日志和联合包仍为 `PENDING`。FE-009 不单独生成 ZIP，FE-010 完成后只生成一个联合包；FE-008-DEF-01
+新现场报告必须按 FE-009 手册固定字段重新验证。

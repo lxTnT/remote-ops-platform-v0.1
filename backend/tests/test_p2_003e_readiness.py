@@ -257,7 +257,7 @@ def test_readiness_fails_closed_for_empty_database(local_context, tmp_path) -> N
     assert [(item.name, item.passed) for item in checks] == [
         ("FEISHU_FIELD_MAPPING", True),
         ("FIXTURE_DESCRIPTOR", True),
-        ("FIXTURE_CATALOG", True),
+        ("FIXTURE_CATALOG", False),
         ("FIXTURE_HOSPITAL_SYNCED", False),
         ("FIXTURE_ENVIRONMENT_ENABLED", False),
         ("FIXTURE_INSTANCE_READY", False),

@@ -141,6 +141,7 @@ def validate_catalog(
     environment_type: EnvironmentType | None = None,
     workspace_policy: WorkspacePolicy | None = None,
     environment_status: RemoteEnvironmentStatus | None = None,
+    allow_multiple: bool = False,
 ) -> None:
     """Require one exact RDP mapping without ever returning property values.
 
@@ -163,6 +164,13 @@ def validate_catalog(
         entries[key] = value.strip()
 
     prefix = f"connection.{connection_id}."
+    if allow_multiple:
+        from app.catalog_inventory import load_catalog_inventory
+
+        inventory = load_catalog_inventory(path)
+        if connection_id not in inventory.records:
+            raise CatalogError("CATALOG_MAPPING_MISSING")
+        entries = {key: value for key, value in entries.items() if key.startswith(prefix)}
     protocol_key = f"{prefix}protocol"
     hostname_key = f"{prefix}parameter.hostname"
     port_key = f"{prefix}parameter.port"
@@ -244,12 +252,26 @@ def evaluate_readiness(
     checks.append(ReadinessCheck("FIXTURE_DESCRIPTOR", True))
     environment = session.get(RemoteEnvironment, fixture.environment_id)
     try:
+        from app.catalog_inventory import load_catalog_inventory, validate_catalog_bindings
+
+        inventory = load_catalog_inventory(catalog_path)
+        expected_connection_ids = {
+            value
+            for value in session.scalars(
+                select(WorkspaceInstance.guacamole_connection_id).where(
+                    WorkspaceInstance.guacamole_connection_id.is_not(None)
+                )
+            ).all()
+            if value
+        }
+        validate_catalog_bindings(inventory, expected_connection_ids=expected_connection_ids)
         validate_catalog(
             catalog_path,
             connection_id=fixture.connection_id,
             environment_type=environment.environment_type if environment else None,
             workspace_policy=environment.workspace_policy if environment else None,
             environment_status=environment.status if environment else None,
+            allow_multiple=True,
         )
         checks.append(ReadinessCheck("FIXTURE_CATALOG", True))
     except (OSError, CatalogError) as exc:

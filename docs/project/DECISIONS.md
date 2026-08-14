@@ -1,6 +1,6 @@
 # 项目决策记录
 
-更新时间：2026-08-14
+更新时间：2026-08-15
 
 状态：`ACCEPTED` / `PROVISIONAL` / `SUPERSEDED`
 
@@ -87,6 +87,7 @@
 | D-078 | ACCEPTED / COMPANY_VALIDATED | FE-008 r1 十家固定模式试点收口与后续边界 | 公司已回传 SITE-01～SITE-10 使用同一 r1 完成 dedicated-instance T1/T2/T3，10/10 成功、无失败、无协助、满意度 5/5；关闭固定模式试点，不外推为 POOL、多连接 catalog 或实例管理界面已完成。`ROLLBACK_REDEPLOY` 因无失败未触发，保持 PENDING。FIND-01/02/03 分别登记为 P2/P2/P1 后续任务；用户管理权限专项仍不属于本轮阻塞。依据 D-072，本次仅更新凭证/台账/知识库，不改变已执行包。 |
 | D-079 | ACCEPTED | FE-009 以深模块和串行切片统一收口三项试点后续 | 以 `WorkspaceResourceService` 隐藏 pool/instance/reuse 不变量，以 `CatalogInventory` 隐藏多连接解析与 secret 边界；实施顺序固定为资源/API→多连接 catalog→POOL 复用→管理员页面。POOL 释放后必须人工受控清理并完成幂等 reuse verification；不增加 PVE 写权限。FE-009 先形成冻结基线但不单独出正式 ZIP，最终与 FE-010 联合交付；详见 ADR-0058。 |
 | D-080 | ACCEPTED | FE-010 在独占租约上提供受控协作和唯一控制权交接 | 保持一个主租约和租约持有人，最多三名实名参与者加入同一活动 Guacamole connection；以单调 `control_epoch`、关闭见证和受控重连保证任意时刻只有一名控制者。控制默认一小时，主使用人可立即收回；控制者只继承已批准连接能力。排除匿名链接、双人同时输入、管理员隐蔽接管、协议代理和多独立RDP。FE-009先实现，FE-010 POC通过后接续，最终联合单包；详见 ADR-0059。 |
+| D-081 | ACCEPTED（本机实现；公司待复验） | FE-009 接续 FE-008-DEF-01，补齐到期扫描可观测性与 RELEASING 安全收口 | `revoke-worker` 每轮记录固定计数；`LEASED`/`DISCONNECTED` 继续保留活动/外部事实 fail-closed 门禁；到期 `RELEASING` 仅在超时、revoke 全部成功且无活动/外部事实时安全收口，其他情况继续 `RELEASING`。worker 与 API 使用相同宽限/告警/扫描配置；详见 ADR-0060。 |
 
 ## 待决策事项
 

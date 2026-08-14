@@ -1,0 +1,785 @@
+<script setup lang="ts">
+/* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing, vue/multiline-html-element-content-newline */
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  reactive,
+  ref,
+} from 'vue'
+
+import {
+  ApiError,
+  type CurrentUser,
+  type PlatformApi,
+  type RemoteEnvironment,
+  type WorkspaceInstance,
+  type WorkspaceInstanceCreateInput,
+  type WorkspacePool,
+  type WorkspaceReuseStatus,
+  safeErrorMessage,
+} from '@/api/platform'
+import StatePanel from './StatePanel.vue'
+
+const props = defineProps<{
+  api: PlatformApi
+  user: CurrentUser
+}>()
+
+type ViewState = 'loading' | 'ready' | 'error' | 'forbidden'
+type InstanceMode = 'create' | 'edit' | null
+
+const state = ref<ViewState>('loading')
+const pools = ref<WorkspacePool[]>([])
+const instances = ref<WorkspaceInstance[]>([])
+const environments = ref<RemoteEnvironment[]>([])
+const errorMessage = ref('')
+const noticeMessage = ref('')
+const requestInFlight = ref(false)
+const poolSubmitting = ref(false)
+const instanceSubmitting = ref(false)
+const modalError = ref('')
+const poolDialog = ref(false)
+const instanceMode = ref<InstanceMode>(null)
+const selectedInstance = ref<WorkspaceInstance | null>(null)
+const reuseCandidate = ref<WorkspaceInstance | null>(null)
+const modal = ref<HTMLElement | null>(null)
+let returnFocus: HTMLElement | null = null
+
+const poolForm = reactive({ name: '', compatibility_key: '' })
+const instanceForm = reactive({
+  pool_id: '',
+  dedicated_environment_id: '',
+  proxmox_node: '',
+  proxmox_vm_id: '',
+  vm_name: '',
+  compatibility_key: '',
+  vm_ip: '',
+  guacamole_connection_id: '',
+})
+
+const isAdmin = computed(() => props.user.role === 'ADMIN')
+const poolLabel = (id: string | null): string =>
+  pools.value.find((item) => item.id === id)?.name ?? '未命名共享池'
+const environmentLabel = (id: string | null): string =>
+  environments.value.find((item) => item.id === id)?.name ?? '专属环境'
+
+const reuseLabels: Record<WorkspaceReuseStatus, string> = {
+  READY: '可复用',
+  CLEANUP_REQUIRED: '待复核',
+  BLOCKED: '已阻断',
+}
+const instanceStatusLabels: Record<string, string> = {
+  PROVISIONING: '准备中',
+  AVAILABLE: '可用',
+  MAINTENANCE: '维护中',
+  OFFLINE: '离线',
+  ERROR: '错误',
+  LEASED: '已分配',
+  IN_USE: '使用中',
+  DISCONNECTED: '已断开',
+  RELEASING: '释放中',
+}
+
+function resetPoolForm(): void {
+  poolForm.name = ''
+  poolForm.compatibility_key = ''
+}
+
+function resetInstanceForm(): void {
+  Object.assign(instanceForm, {
+    pool_id: '',
+    dedicated_environment_id: '',
+    proxmox_node: '',
+    proxmox_vm_id: '',
+    vm_name: '',
+    compatibility_key: '',
+    vm_ip: '',
+    guacamole_connection_id: '',
+  })
+}
+
+function errorText(error: unknown, fallback: string): string {
+  if (error instanceof ApiError) {
+    const messages: Record<string, string> = {
+      FORBIDDEN: '当前账号没有工作空间资源管理权限。',
+      WORKSPACE_POOL_NOT_READY: '共享池必须先有一个完成复用复核的成员。',
+      WORKSPACE_IN_USE: '工作空间仍有活动事实，暂不能修改。',
+      VM_EXTERNAL_STATUS_UNSAFE:
+        'Proxmox 状态不是新鲜的 RUNNING，不能标记可复用。',
+      WORKSPACE_CONFIGURATION_INCOMPLETE:
+        '工作空间配置不完整，不能标记可复用。',
+      WORKSPACE_COMPATIBILITY_INVALID: '兼容性配置与共享池不一致。',
+      WORKSPACE_POOL_COMPATIBILITY_LOCKED:
+        '共享池已有成员，兼容性配置不可修改。',
+    }
+    return messages[error.code] ?? safeErrorMessage(error, fallback)
+  }
+  return safeErrorMessage(error, fallback)
+}
+
+async function load(force = false): Promise<void> {
+  if (!isAdmin.value) {
+    state.value = 'forbidden'
+    return
+  }
+  if (requestInFlight.value && !force) return
+  requestInFlight.value = true
+  state.value = state.value === 'ready' ? state.value : 'loading'
+  errorMessage.value = ''
+  try {
+    if (
+      !props.api.listWorkspacePools ||
+      !props.api.listWorkspaceInstances ||
+      !props.api.listRemoteEnvironments
+    ) {
+      throw new Error('资源管理接口尚未加载')
+    }
+    const [poolItems, instanceItems, environmentItems] = await Promise.all([
+      props.api.listWorkspacePools(),
+      props.api.listWorkspaceInstances({ limit: 100 }),
+      props.api.listRemoteEnvironments({ limit: 100 }),
+    ])
+    pools.value = poolItems
+    instances.value = instanceItems
+    environments.value = environmentItems
+    state.value = 'ready'
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 403)
+      state.value = 'forbidden'
+    else {
+      state.value = 'error'
+      errorMessage.value = errorText(error, '工作空间资源读取失败')
+    }
+  } finally {
+    requestInFlight.value = false
+  }
+}
+
+function openPoolDialog(): void {
+  modalError.value = ''
+  resetPoolForm()
+  returnFocus = document.activeElement as HTMLElement | null
+  poolDialog.value = true
+  void nextTick(() => modal.value?.querySelector<HTMLElement>('input')?.focus())
+}
+
+function closeModal(force = false): void {
+  if (!force && (poolSubmitting.value || instanceSubmitting.value)) return
+  poolDialog.value = false
+  instanceMode.value = null
+  selectedInstance.value = null
+  reuseCandidate.value = null
+  modalError.value = ''
+  const target = returnFocus
+  returnFocus = null
+  void nextTick(() => target?.focus())
+}
+
+function handleCloseModal(): void {
+  closeModal()
+}
+
+function openInstanceDialog(instance?: WorkspaceInstance): void {
+  modalError.value = ''
+  resetInstanceForm()
+  selectedInstance.value = instance ?? null
+  instanceMode.value = instance ? 'edit' : 'create'
+  if (instance) {
+    instanceForm.pool_id = instance.pool_id ?? ''
+    instanceForm.dedicated_environment_id =
+      instance.dedicated_environment_id ?? ''
+    instanceForm.vm_name = instance.vm_name
+  }
+  returnFocus = document.activeElement as HTMLElement | null
+  void nextTick(() => modal.value?.querySelector<HTMLElement>('input')?.focus())
+}
+
+function requestReuse(instance: WorkspaceInstance): void {
+  reuseCandidate.value = instance
+  returnFocus = document.activeElement as HTMLElement | null
+  void nextTick(() =>
+    modal.value?.querySelector<HTMLElement>('button')?.focus(),
+  )
+}
+
+async function submitPool(): Promise<void> {
+  if (poolSubmitting.value || !props.api.createWorkspacePool) return
+  if (!poolForm.name.trim()) {
+    modalError.value = '请输入共享池名称。'
+    return
+  }
+  poolSubmitting.value = true
+  modalError.value = ''
+  try {
+    await props.api.createWorkspacePool({
+      name: poolForm.name.trim(),
+      compatibility_key: poolForm.compatibility_key.trim() || null,
+    })
+    noticeMessage.value = '共享池已创建，默认保持停用；请先准备并复核成员。'
+    closeModal(true)
+    await load(true)
+  } catch (error) {
+    modalError.value = errorText(error, '共享池创建失败')
+  } finally {
+    poolSubmitting.value = false
+  }
+}
+
+async function togglePool(pool: WorkspacePool): Promise<void> {
+  if (requestInFlight.value || !props.api.updateWorkspacePool) return
+  requestInFlight.value = true
+  errorMessage.value = ''
+  try {
+    await props.api.updateWorkspacePool(pool.id, { enabled: !pool.enabled })
+    noticeMessage.value = pool.enabled ? '共享池已停用。' : '共享池已启用。'
+    await load(true)
+  } catch (error) {
+    errorMessage.value = errorText(error, '共享池状态更新失败')
+  } finally {
+    requestInFlight.value = false
+  }
+}
+
+function instancePayload(): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    vm_name: instanceForm.vm_name.trim(),
+  }
+  if (instanceMode.value === 'create') {
+    payload.proxmox_node = instanceForm.proxmox_node.trim()
+    payload.proxmox_vm_id = Number(instanceForm.proxmox_vm_id)
+    payload.vm_ip = instanceForm.vm_ip.trim() || null
+    payload.guacamole_connection_id =
+      instanceForm.guacamole_connection_id.trim() || null
+  } else {
+    if (instanceForm.proxmox_node.trim()) {
+      payload.proxmox_node = instanceForm.proxmox_node.trim()
+    }
+    if (instanceForm.proxmox_vm_id.trim()) {
+      payload.proxmox_vm_id = Number(instanceForm.proxmox_vm_id)
+    }
+    if (instanceForm.vm_ip.trim()) payload.vm_ip = instanceForm.vm_ip.trim()
+    if (instanceForm.guacamole_connection_id.trim()) {
+      payload.guacamole_connection_id =
+        instanceForm.guacamole_connection_id.trim()
+    }
+  }
+  if (instanceForm.pool_id) {
+    payload.pool_id = instanceForm.pool_id
+    payload.dedicated_environment_id = null
+    if (instanceForm.compatibility_key.trim()) {
+      payload.compatibility_key = instanceForm.compatibility_key.trim()
+    }
+  } else {
+    payload.pool_id = null
+    payload.dedicated_environment_id = instanceForm.dedicated_environment_id
+  }
+  return payload
+}
+
+function changeAssignment(event: Event): void {
+  const value = (event.target as HTMLSelectElement).value
+  if (value === 'POOL') {
+    instanceForm.pool_id = pools.value[0]?.id ?? ''
+    instanceForm.dedicated_environment_id = ''
+  } else {
+    instanceForm.pool_id = ''
+    instanceForm.dedicated_environment_id = environments.value[0]?.id ?? ''
+  }
+}
+
+async function submitInstance(): Promise<void> {
+  if (instanceSubmitting.value) return
+  const payload = instancePayload()
+  if (!String(payload.vm_name).trim()) {
+    modalError.value = '请填写工作空间名称。'
+    return
+  }
+  if (
+    instanceMode.value === 'create' &&
+    (!Number.isInteger(payload.proxmox_vm_id) ||
+      !String(payload.proxmox_node).trim())
+  ) {
+    modalError.value = '请填写有效的 Proxmox VM 配置。'
+    return
+  }
+  if (!instanceForm.pool_id && !instanceForm.dedicated_environment_id) {
+    modalError.value = '请选择共享池或专属环境。'
+    return
+  }
+  instanceSubmitting.value = true
+  modalError.value = ''
+  try {
+    if (
+      instanceMode.value === 'edit' &&
+      selectedInstance.value &&
+      props.api.updateWorkspaceInstance
+    ) {
+      await props.api.updateWorkspaceInstance(
+        selectedInstance.value.id,
+        payload,
+      )
+      noticeMessage.value = '工作空间资源已更新。'
+    } else if (props.api.createWorkspaceInstance) {
+      await props.api.createWorkspaceInstance(
+        payload as unknown as WorkspaceInstanceCreateInput,
+      )
+      noticeMessage.value = '工作空间资源已创建。'
+    } else throw new Error('资源写接口尚未加载')
+    closeModal(true)
+    await load()
+  } catch (error) {
+    modalError.value = errorText(error, '工作空间资源保存失败')
+  } finally {
+    instanceSubmitting.value = false
+  }
+}
+
+async function confirmReuse(): Promise<void> {
+  const instance = reuseCandidate.value
+  if (!instance || !props.api.verifyWorkspaceReuse) return
+  instanceSubmitting.value = true
+  modalError.value = ''
+  try {
+    await props.api.verifyWorkspaceReuse(instance.id, {
+      idempotency_key: `workspace-reuse-${instance.id}-${Date.now()}`,
+      confirmed: true,
+    })
+    noticeMessage.value = '复用复核完成，资源已进入可分配状态。'
+    closeModal(true)
+    await load()
+  } catch (error) {
+    modalError.value = errorText(error, '复用复核失败')
+  } finally {
+    instanceSubmitting.value = false
+  }
+}
+
+async function refreshInstance(instance: WorkspaceInstance): Promise<void> {
+  if (requestInFlight.value || !props.api.refreshWorkspaceInstance) return
+  requestInFlight.value = true
+  errorMessage.value = ''
+  try {
+    await props.api.refreshWorkspaceInstance(instance.id)
+    noticeMessage.value = 'Proxmox 状态已刷新。'
+    await load()
+  } catch (error) {
+    errorMessage.value = errorText(error, 'Proxmox 状态刷新失败')
+  } finally {
+    requestInFlight.value = false
+  }
+}
+
+function trapModal(event: KeyboardEvent): void {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    closeModal()
+    return
+  }
+  if (event.key !== 'Tab' || !modal.value) return
+  const controls = Array.from(
+    modal.value.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), input:not([disabled]), select:not([disabled])',
+    ),
+  )
+  if (!controls.length) return
+  const first = controls[0]
+  const last = controls[controls.length - 1]
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault()
+    last.focus()
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault()
+    first.focus()
+  }
+}
+
+onMounted(load)
+onBeforeUnmount(() => {
+  returnFocus = null
+})
+</script>
+
+<template>
+  <section class="content-section" aria-labelledby="workspace-resources-title">
+    <div class="section-heading">
+      <div>
+        <p class="eyebrow">管理员资源管理</p>
+        <h1 id="workspace-resources-title">工作空间资源</h1>
+        <p class="muted">
+          管理共享池、专属实例、复用复核和 Proxmox
+          状态；不展示连接凭据或原始密钥。
+        </p>
+      </div>
+      <div class="page-actions">
+        <button
+          class="primary-button"
+          type="button"
+          :disabled="requestInFlight || !isAdmin"
+          @click="openPoolDialog"
+        >
+          新建共享池
+        </button>
+        <button
+          class="secondary-button"
+          type="button"
+          :disabled="requestInFlight || !isAdmin"
+          @click="openInstanceDialog()"
+        >
+          新建工作空间
+        </button>
+      </div>
+    </div>
+
+    <p v-if="noticeMessage" class="notice" role="status">{{ noticeMessage }}</p>
+    <p v-if="errorMessage" class="form-error" role="alert">
+      {{ errorMessage }}
+    </p>
+    <StatePanel
+      v-if="state === 'loading'"
+      title="正在读取工作空间资源"
+      message="请稍候。"
+    />
+    <StatePanel
+      v-else-if="state === 'forbidden'"
+      title="无权管理工作空间资源"
+      message="仅管理员可以查看和修改资源配置。"
+    />
+    <StatePanel
+      v-else-if="state === 'error'"
+      title="工作空间资源读取失败"
+      :message="errorMessage"
+      action-label="重试"
+      @retry="load"
+    />
+    <template v-else>
+      <section class="panel" aria-labelledby="pool-list-title">
+        <div class="panel-heading">
+          <div>
+            <h2 id="pool-list-title">共享池</h2>
+            <p class="muted">新池默认停用；只有存在已复核成员时才允许启用。</p>
+          </div>
+          <span class="source-state">{{ pools.length }} 个</span>
+        </div>
+        <StatePanel
+          v-if="!pools.length"
+          title="暂无共享池"
+          message="请先创建一个停用的共享池。"
+        />
+        <div v-else class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>名称</th>
+                <th>状态</th>
+                <th>成员</th>
+                <th>可复用成员</th>
+                <th>兼容性</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="pool in pools" :key="pool.id">
+                <td>{{ pool.name }}</td>
+                <td>
+                  <span
+                    :class="[
+                      'status-pill',
+                      pool.enabled ? '' : 'status-disabled',
+                    ]"
+                    >{{ pool.enabled ? '启用' : '停用' }}</span
+                  >
+                </td>
+                <td>{{ pool.member_count }}</td>
+                <td>{{ pool.ready_member_count }}</td>
+                <td>
+                  {{ pool.compatibility_configured ? '已配置' : '未配置' }}
+                </td>
+                <td>
+                  <button
+                    class="secondary-button compact-button"
+                    type="button"
+                    :disabled="requestInFlight"
+                    @click="togglePool(pool)"
+                  >
+                    {{ pool.enabled ? '停用' : '启用' }}
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="instance-list-title">
+        <div class="panel-heading">
+          <div>
+            <h2 id="instance-list-title">工作空间实例</h2>
+            <p class="muted">池成员必须完成复用复核后才会再次进入分配候选。</p>
+          </div>
+          <span class="source-state">{{ instances.length }} 个</span>
+        </div>
+        <StatePanel
+          v-if="!instances.length"
+          title="暂无工作空间实例"
+          message="请先创建或绑定一个工作空间资源。"
+        />
+        <div v-else class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>名称</th>
+                <th>归属</th>
+                <th>状态</th>
+                <th>复用状态</th>
+                <th>Proxmox</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="instance in instances" :key="instance.id">
+                <td>{{ instance.vm_name }}</td>
+                <td>
+                  {{
+                    instance.assignment_type === 'POOL'
+                      ? poolLabel(instance.pool_id)
+                      : environmentLabel(instance.dedicated_environment_id)
+                  }}
+                </td>
+                <td>
+                  {{ instanceStatusLabels[instance.status] ?? instance.status }}
+                </td>
+                <td>
+                  <span
+                    :class="[
+                      'status-pill',
+                      instance.reuse_status === 'READY'
+                        ? ''
+                        : instance.reuse_status === 'BLOCKED'
+                          ? 'audit-failure'
+                          : 'status-configuring',
+                    ]"
+                    >{{ reuseLabels[instance.reuse_status] }}</span
+                  >
+                </td>
+                <td>{{ instance.proxmox_status ?? '未同步' }}</td>
+                <td class="actions-cell">
+                  <button
+                    class="secondary-button compact-button"
+                    type="button"
+                    :disabled="requestInFlight"
+                    @click="openInstanceDialog(instance)"
+                  >
+                    编辑
+                  </button>
+                  <button
+                    class="secondary-button compact-button"
+                    type="button"
+                    :disabled="requestInFlight"
+                    @click="refreshInstance(instance)"
+                  >
+                    刷新
+                  </button>
+                  <button
+                    v-if="
+                      instance.assignment_type === 'POOL' &&
+                      instance.reuse_status !== 'READY'
+                    "
+                    class="primary-button compact-button"
+                    type="button"
+                    :disabled="requestInFlight || instanceSubmitting"
+                    @click="requestReuse(instance)"
+                  >
+                    复用复核
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </template>
+
+    <div
+      v-if="poolDialog || instanceMode || reuseCandidate"
+      class="modal-backdrop"
+      role="presentation"
+      @keydown="trapModal"
+    >
+      <section
+        ref="modal"
+        class="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="resource-dialog-title"
+      >
+        <div class="panel-heading">
+          <h2 id="resource-dialog-title">
+            {{
+              reuseCandidate
+                ? '确认复用复核'
+                : poolDialog
+                  ? '新建共享池'
+                  : instanceMode === 'edit'
+                    ? '编辑工作空间'
+                    : '新建工作空间'
+            }}
+          </h2>
+          <button
+            class="icon-button"
+            type="button"
+            :disabled="poolSubmitting || instanceSubmitting"
+            aria-label="关闭"
+            @click="handleCloseModal"
+          >
+            ×
+          </button>
+        </div>
+        <p v-if="reuseCandidate">
+          确认已完成外部清理、配置核对和最新 Proxmox 状态确认后，才能将“{{
+            reuseCandidate.vm_name
+          }}”标记为可复用。
+        </p>
+        <form v-if="poolDialog" @submit.prevent="submitPool">
+          <label
+            >共享池名称<input v-model="poolForm.name" required maxlength="255"
+          /></label>
+          <label
+            >兼容性配置（写入后不回显）<input
+              v-model="poolForm.compatibility_key"
+              type="password"
+              autocomplete="off"
+          /></label>
+          <p class="muted">创建后默认停用，成员绑定后兼容性配置不可修改。</p>
+          <p v-if="modalError" class="form-error" role="alert">
+            {{ modalError }}
+          </p>
+          <div class="form-actions">
+            <button
+              class="secondary-button"
+              type="button"
+              :disabled="poolSubmitting"
+              @click="handleCloseModal"
+            >
+              取消</button
+            ><button
+              class="primary-button"
+              type="submit"
+              :disabled="poolSubmitting"
+            >
+              {{ poolSubmitting ? '保存中…' : '创建' }}
+            </button>
+          </div>
+        </form>
+        <form v-else-if="instanceMode" @submit.prevent="submitInstance">
+          <label
+            >工作空间名称<input
+              v-model="instanceForm.vm_name"
+              required
+              maxlength="255"
+          /></label>
+          <label
+            >归属类型<select
+              :value="instanceForm.pool_id ? 'POOL' : 'DEDICATED'"
+              @change="changeAssignment"
+            >
+              <option value="POOL">共享池</option>
+              <option value="DEDICATED">专属环境</option>
+            </select></label
+          >
+          <label v-if="instanceForm.pool_id"
+            >共享池<select v-model="instanceForm.pool_id" required>
+              <option value="" disabled>请选择共享池</option>
+              <option v-for="pool in pools" :key="pool.id" :value="pool.id">
+                {{ pool.name }}
+              </option>
+            </select></label
+          >
+          <label v-else
+            >专属环境<select
+              v-model="instanceForm.dedicated_environment_id"
+              required
+            >
+              <option value="" disabled>请选择环境</option>
+              <option
+                v-for="environment in environments"
+                :key="environment.id"
+                :value="environment.id"
+              >
+                {{ environment.name }}
+              </option>
+            </select></label
+          >
+          <label v-if="instanceForm.pool_id"
+            >兼容性配置（写入后不回显）<input
+              v-model="instanceForm.compatibility_key"
+              type="password"
+              autocomplete="off"
+          /></label>
+          <div class="form-grid">
+            <label
+              >Proxmox 节点<input
+                v-model="instanceForm.proxmox_node"
+                required /></label
+            ><label
+              >VM ID<input
+                v-model="instanceForm.proxmox_vm_id"
+                required
+                inputmode="numeric"
+            /></label>
+          </div>
+          <div class="form-grid">
+            <label>VM 地址（可选）<input v-model="instanceForm.vm_ip" /></label
+            ><label
+              >Guacamole 连接标识（可选）<input
+                v-model="instanceForm.guacamole_connection_id"
+            /></label>
+          </div>
+          <p class="muted">池成员保存后会进入“待复核”，不会立即参与分配。</p>
+          <p v-if="modalError" class="form-error" role="alert">
+            {{ modalError }}
+          </p>
+          <div class="form-actions">
+            <button
+              class="secondary-button"
+              type="button"
+              :disabled="instanceSubmitting"
+              @click="handleCloseModal"
+            >
+              取消</button
+            ><button
+              class="primary-button"
+              type="submit"
+              :disabled="instanceSubmitting"
+            >
+              {{ instanceSubmitting ? '保存中…' : '保存' }}
+            </button>
+          </div>
+        </form>
+        <div v-else>
+          <p v-if="modalError" class="form-error" role="alert">
+            {{ modalError }}
+          </p>
+          <div class="form-actions">
+            <button
+              class="secondary-button"
+              type="button"
+              :disabled="instanceSubmitting"
+              @click="handleCloseModal"
+            >
+              取消</button
+            ><button
+              class="primary-button"
+              type="button"
+              :disabled="instanceSubmitting"
+              @click="confirmReuse"
+            >
+              确认复用复核
+            </button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </section>
+</template>

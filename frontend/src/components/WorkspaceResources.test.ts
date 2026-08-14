@@ -1,0 +1,125 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { describe, expect, it, vi } from 'vitest'
+
+import type {
+  CurrentUser,
+  PlatformApi,
+  WorkspaceInstance,
+  WorkspacePool,
+} from '@/api/platform'
+
+import WorkspaceResources from './WorkspaceResources.vue'
+
+const admin: CurrentUser = {
+  id: 'admin-redacted',
+  name: '脱敏管理员',
+  role: 'ADMIN',
+  status: 'ACTIVE',
+}
+
+const pool: WorkspacePool = {
+  id: 'pool-redacted',
+  name: '研发共享池',
+  pool_type: 'SHARED',
+  enabled: false,
+  compatibility_configured: true,
+  member_count: 1,
+  ready_member_count: 0,
+}
+
+const instance: WorkspaceInstance = {
+  id: 'instance-redacted',
+  pool_id: pool.id,
+  dedicated_environment_id: null,
+  assignment_type: 'POOL',
+  vm_name: '脱敏工作空间',
+  status: 'MAINTENANCE',
+  reuse_status: 'CLEANUP_REQUIRED',
+  reuse_verified_at: null,
+  last_heartbeat_at: null,
+  compatibility_configured: true,
+  proxmox_configured: true,
+  vm_ip_configured: true,
+  guacamole_configured: true,
+  proxmox_status: 'RUNNING',
+  proxmox_status_reason: null,
+  proxmox_last_synced_at: '2026-08-15T00:00:00Z',
+  proxmox_last_error_at: null,
+  proxmox_last_error_code: null,
+}
+
+function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
+  return {
+    listWorkspacePools: vi.fn().mockResolvedValue([pool]),
+    listWorkspaceInstances: vi.fn().mockResolvedValue([instance]),
+    listRemoteEnvironments: vi.fn().mockResolvedValue([]),
+    createWorkspacePool: vi.fn().mockResolvedValue(pool),
+    updateWorkspacePool: vi.fn().mockResolvedValue({ ...pool, enabled: true }),
+    createWorkspaceInstance: vi.fn().mockResolvedValue(instance),
+    updateWorkspaceInstance: vi.fn().mockResolvedValue(instance),
+    refreshWorkspaceInstance: vi.fn().mockResolvedValue(instance),
+    verifyWorkspaceReuse: vi.fn().mockResolvedValue({
+      ...instance,
+      status: 'AVAILABLE',
+      reuse_status: 'READY',
+    }),
+    ...overrides,
+  } as unknown as PlatformApi
+}
+
+describe('WorkspaceResources', () => {
+  it('shows safe pool/member state and requires an explicit reuse confirmation', async () => {
+    const api = apiWith()
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('研发共享池')
+    expect(wrapper.text()).toContain('待复核')
+    expect(wrapper.text()).not.toContain('compatibility_key')
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '复用复核')
+      ?.trigger('click')
+    expect(wrapper.text()).toContain('确认复用复核')
+    expect(api.verifyWorkspaceReuse).not.toHaveBeenCalled()
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '确认复用复核')
+      ?.trigger('click')
+    await flushPromises()
+    expect(api.verifyWorkspaceReuse).toHaveBeenCalledWith(
+      instance.id,
+      expect.objectContaining({ confirmed: true }),
+    )
+  })
+
+  it('enables a pool only through the guarded API and refreshes the view', async () => {
+    const api = apiWith()
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    const enable = wrapper
+      .findAll('button')
+      .find((button) => button.text() === '启用')
+    expect(enable).toBeDefined()
+    await enable!.trigger('click')
+    await flushPromises()
+    expect(api.updateWorkspacePool).toHaveBeenCalledWith(pool.id, {
+      enabled: true,
+    })
+    expect(api.listWorkspacePools).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps resource writes behind an administrator role boundary', async () => {
+    const api = apiWith()
+    const wrapper = mount(WorkspaceResources, {
+      props: {
+        api,
+        user: { ...admin, role: 'OPERATOR' },
+      },
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('无权管理工作空间资源')
+    expect(api.listWorkspacePools).not.toHaveBeenCalled()
+  })
+})

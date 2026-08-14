@@ -16,6 +16,7 @@ import HospitalDirectory from '@/components/HospitalDirectory.vue'
 import AdminUsers from '@/components/AdminUsers.vue'
 import AdminDashboard from '@/components/AdminDashboard.vue'
 import AdminAudit from '@/components/AdminAudit.vue'
+import WorkspaceResources from '@/components/WorkspaceResources.vue'
 import StatePanel from '@/components/StatePanel.vue'
 import SyncAdmin from '@/components/SyncAdmin.vue'
 import MySessions from '@/components/MySessions.vue'
@@ -121,6 +122,7 @@ function routeLabel(): string {
   if (route.value.name === 'admin-users') return '用户管理'
   if (route.value.name === 'admin-dashboard') return '工作空间看板'
   if (route.value.name === 'admin-audit') return '审计查询'
+  if (route.value.name === 'admin-resources') return '工作空间资源'
   return '医院目录'
 }
 
@@ -206,6 +208,15 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
           @click="navigate({ name: 'admin-audit' })"
         >
           审计查询
+        </button>
+        <button
+          v-if="user.role === 'ADMIN'"
+          :class="['nav-link', { active: route.name === 'admin-resources' }]"
+          :aria-current="route.name === 'admin-resources' ? 'page' : undefined"
+          type="button"
+          @click="navigate({ name: 'admin-resources' })"
+        >
+          工作空间资源
         </button>
       </nav>
       <div v-if="authState === 'ready' && user" class="user-chip">
@@ -358,6 +369,11 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
       />
       <AdminAudit
         v-else-if="user && route.name === 'admin-audit'"
+        :api="platformApi"
+        :user="user"
+      />
+      <WorkspaceResources
+        v-else-if="user && route.name === 'admin-resources'"
         :api="platformApi"
         :user="user"
       />

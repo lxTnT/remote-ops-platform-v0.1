@@ -230,3 +230,13 @@ def test_worker_iteration_expires_due_leases_before_delivery(revoke_db, monkeypa
         )
 
     assert calls == ["expire", "revoke"]
+
+
+def test_compose_passes_expiry_safety_settings_to_revoke_worker() -> None:
+    compose = (Path(__file__).resolve().parents[2] / "deploy/p2-003/docker-compose.yml").read_text(
+        encoding="utf-8"
+    )
+    worker_block = compose.split("  revoke-worker:", 1)[1].split("  gateway-db:", 1)[0]
+    assert "APP_GUACAMOLE_DISCONNECT_ALERT_SECONDS:" in worker_block
+    assert "APP_WORKSPACE_DISCONNECT_GRACE_SECONDS:" in worker_block
+    assert "APP_WORKSPACE_EXPIRY_SCAN_INTERVAL_SECONDS:" in worker_block

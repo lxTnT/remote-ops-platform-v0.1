@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { navigate, navigateToDirectoryPreservingSearch } from './router'
+import {
+  navigate,
+  navigateToDirectoryPreservingSearch,
+  parseRoute,
+} from './router'
 
 describe('router query context', () => {
   afterEach(() => {
@@ -28,5 +32,11 @@ describe('router query context', () => {
       new URLSearchParams(window.location.search).get('remote_status'),
     ).toBe('ENABLED')
     expect(new URLSearchParams(window.location.search).get('offset')).toBe('20')
+  })
+
+  it('exposes the administrator resource route without a legacy admin alias', () => {
+    expect(parseRoute('/admin/resources')).toEqual({ name: 'admin-resources' })
+    navigate({ name: 'admin-resources' })
+    expect(window.location.pathname).toBe('/admin/resources')
   })
 })
