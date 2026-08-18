@@ -9,6 +9,7 @@ Import-Module (Join-Path $PSScriptRoot 'P2ImageProvenance.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'P2PackageEnv.psm1') -Force
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $zip = (Resolve-Path -LiteralPath $ZipPath).Path
+$isFe009Package = [IO.Path]::GetFileName($zip) -match '^FE-009-remote-ops-v[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+\.zip$'
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('delivery-package-check-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 try {
@@ -39,6 +40,51 @@ try {
     })
     if ($forbiddenProjectDocs.Count -gt 0) {
         throw "Delivery ZIP contains forbidden docs/project files: $($forbiddenProjectDocs.Name -join ', ')"
+    }
+
+    if ($isFe009Package) {
+        $packageFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File | ForEach-Object {
+            [pscustomobject]@{
+                File = $_
+                Relative = $_.FullName.Substring($tmp.Length + 1).Replace('\', '/')
+            }
+        })
+        $forbiddenFe009 = @($packageFiles | Where-Object {
+            $_.Relative -match '^evidence/' -or
+            $_.Relative -match '^docs/(project|knowledge-base)/' -or
+            $_.Relative -match '^docs/(tasks|development|reports)/FE-00[4-8]' -or
+            $_.Relative -match '^docs/(tasks|development)/P2-003' -or
+            $_.Relative -match '^docs/(tasks|development|reports)/FE-010' -or
+            $_.Relative -match '^docs/adr/ADR-0059-'
+        })
+        if ($forbiddenFe009.Count -gt 0) {
+            throw "FE-009 package contains excluded historical/FE-010 entries: $($forbiddenFe009.Relative -join ', ')"
+        }
+
+        $requiredFe009 = @(
+            'docs/tasks/FE-009-*.md',
+            'docs/development/FE-009-*.md',
+            'docs/reports/FE-009-*.md',
+            'docs/adr/ADR-0058-*.md',
+            'docs/adr/ADR-0060-*.md',
+            'P2-003-DELIVERY-README.md'
+        )
+        foreach ($pattern in $requiredFe009) {
+            $matches = @($packageFiles | Where-Object {
+                $candidate = $_.Relative
+                $candidate -like $pattern
+            })
+            if ($matches.Count -ne 1) {
+                throw "FE-009 package must contain exactly one $pattern (found $($matches.Count))"
+            }
+        }
+        $readme = $packageFiles | Where-Object { $_.Relative -eq 'P2-003-DELIVERY-README.md' }
+        $readmeText = Get-Content -Raw -LiteralPath $readme.File.FullName
+        if ($readmeText -notmatch 'FE-009-.{1,64}\.md' -or
+            $readmeText -notmatch 'FE-009 controlled pilot' -or
+            $readmeText -notmatch 'FE-010.*not included') {
+            throw 'FE-009 package README must identify the FE-009 runbook as the only entry and exclude FE-010'
+        }
     }
 
     $sourceFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter 'SOURCE-COMMIT.txt')

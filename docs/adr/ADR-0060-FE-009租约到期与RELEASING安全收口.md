@@ -1,8 +1,8 @@
 # ADR-0060：FE-009 租约到期扫描与 RELEASING 安全收口
 
-状态：`ACCEPTED / LOCAL_IMPLEMENTATION_PENDING / COMPANY_PENDING`
+状态：`ACCEPTED / LOCAL_IMPLEMENTATION_COMPLETE / PACKAGE_BUILDER_READY / COMPANY_PENDING`
 
-日期：2026-08-15
+日期：2026-08-19
 
 ## 背景
 
@@ -35,3 +35,10 @@
   宽泛超时旁路；这些情况继续 fail-closed 并保留 `RELEASING`。
 - 回滚只切换到上一批准包并按其 `status/validate` 运行，不手工改库、不删除审计和不执行
   PVE/Guacamole 外部清理。
+
+## FE-009 独立试点交付边界（2026-08-19）
+
+本 ADR 的本机实现和回归纳入 `FE-009 v0.7.0-r1` 独立受控试点包准备；本轮只验证
+builder、validator、PS5.1 合同和本机门禁，不生成正式 ZIP。公司 worker、MySQL 8.4、Gateway、
+Guacamole、POOL、Proxmox 和浏览器证据保持 `PENDING`。FE-010 因 Guacamole 同连接 join/控制
+交接 POC 架构阻断而 `deferred / POC_BLOCKED`，不进入 FE-009 包；历史“联合包”文字不再作为当前执行口径。

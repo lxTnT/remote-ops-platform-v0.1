@@ -88,6 +88,8 @@
 | D-079 | ACCEPTED | FE-009 以深模块和串行切片统一收口三项试点后续 | 以 `WorkspaceResourceService` 隐藏 pool/instance/reuse 不变量，以 `CatalogInventory` 隐藏多连接解析与 secret 边界；实施顺序固定为资源/API→多连接 catalog→POOL 复用→管理员页面。POOL 释放后必须人工受控清理并完成幂等 reuse verification；不增加 PVE 写权限。FE-009 先形成冻结基线但不单独出正式 ZIP，最终与 FE-010 联合交付；详见 ADR-0058。 |
 | D-080 | ACCEPTED | FE-010 在独占租约上提供受控协作和唯一控制权交接 | 保持一个主租约和租约持有人，最多三名实名参与者加入同一活动 Guacamole connection；以单调 `control_epoch`、关闭见证和受控重连保证任意时刻只有一名控制者。控制默认一小时，主使用人可立即收回；控制者只继承已批准连接能力。排除匿名链接、双人同时输入、管理员隐蔽接管、协议代理和多独立RDP。FE-009先实现，FE-010 POC通过后接续，最终联合单包；详见 ADR-0059。 |
 | D-081 | ACCEPTED（本机实现；公司待复验） | FE-009 接续 FE-008-DEF-01，补齐到期扫描可观测性与 RELEASING 安全收口 | `revoke-worker` 每轮记录固定计数；`LEASED`/`DISCONNECTED` 继续保留活动/外部事实 fail-closed 门禁；到期 `RELEASING` 仅在超时、revoke 全部成功且无活动/外部事实时安全收口，其他情况继续 `RELEASING`。worker 与 API 使用相同宽限/告警/扫描配置；详见 ADR-0060。 |
+| D-082 | ACCEPTED（FE-009 独立试点） | FE-009 在 FE-010 POC 阻断期间独立发布 `v0.7.0-r1` | 解除旧的“FE-009/FE-010 必须联合出包”口径。FE-009 builder 显式要求 frontend image，包名固定为 `FE-009-remote-ops-v0.7.0-r1.zip`，README 唯一入口为 FE-009 公司手册；仅纳入 FE-009 当前任务/ADR/手册/报告和必要历史运行基线，排除 FE-010 POC、`docs/project`、evidence、旧执行入口和其他正式 ZIP。本轮只实现并验证 builder/validator/PS5.1 合同，不生成正式 ZIP；本机/包级 PASS 不代表公司 PASS。 |
+| D-083 | ACCEPTED / DEFERRED / POC_BLOCKED | FE-010 因 Guacamole 同连接 join 与控制交接 POC 架构阻断延期 | FE-010 不进入 FE-009 包，不修改 FE-009 运行代码；重新启动前必须取得新的 POC 可执行性证据、解除阻断并重新评估范围、验收、回滚和交付边界。 |
 
 ## 待决策事项
 

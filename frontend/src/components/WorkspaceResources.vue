@@ -20,6 +20,7 @@ import {
   type WorkspaceReuseStatus,
   safeErrorMessage,
 } from '@/api/platform'
+import { navigate } from '@/router'
 import StatePanel from './StatePanel.vue'
 
 const props = defineProps<{
@@ -413,6 +414,15 @@ onBeforeUnmount(() => {
         </p>
       </div>
       <div class="page-actions">
+        <button
+          v-if="isAdmin"
+          class="secondary-button"
+          type="button"
+          data-testid="view-current-occupancy"
+          @click="navigate({ name: 'admin-dashboard' })"
+        >
+          查看当前占用
+        </button>
         <button
           class="primary-button"
           type="button"

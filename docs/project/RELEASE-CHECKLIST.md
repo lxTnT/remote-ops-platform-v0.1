@@ -53,6 +53,13 @@
 - 自动检查阶段入口、Ubuntu 手册、部署脚本、回滚说明和结果回传说明完整存在。
 - 交付包生成后再次验证主线没有新提交；有新提交则包作废。
 
+### FE-009 v0.7.0-r1 独立试点补充
+
+- FE-009 使用 `ReleaseFamily FE-009`，正式包名固定为 `FE-009-remote-ops-v0.7.0-r1.zip`，必须包含 frontend image，并将 `SOURCE-COMMIT`、Manifest、JAR、image tag、各自 SHA 绑定到同一冻结提交。
+- 包内只保留 FE-009 当前任务书、ADR-0058/0060、公司手册、验收报告和必要的历史运行基线；必须排除 FE-010 POC、`docs/project`、evidence、旧执行入口及其他正式 ZIP。
+- FE-010 当前为 `DEFERRED / POC_BLOCKED`，不再作为 FE-009 联合出包门槛；FE-009 包是独立受控试点包，不代表公司环境 PASS。
+- 本轮只验证 FE-009 builder、validator 和 PS5.1 合同，不生成正式 ZIP；正式组包仍须在范围冻结、全部本机门禁通过后执行。
+
 ## 五、公司环境验收
 
 - 公司 Ubuntu、预生产、医院网络和生产环境必须分别记录证据。

@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type {
   CurrentUser,
@@ -68,6 +68,23 @@ function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
 }
 
 describe('WorkspaceResources', () => {
+  afterEach(() => {
+    window.history.replaceState({}, '', '/')
+  })
+
+  it('offers administrators a link to the existing current-occupancy dashboard', async () => {
+    const api = apiWith()
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    const occupancyLink = wrapper.get('[data-testid="view-current-occupancy"]')
+    expect(occupancyLink.text()).toContain('查看当前占用')
+
+    await occupancyLink.trigger('click')
+
+    expect(window.location.pathname).toBe('/admin/workspaces')
+  })
+
   it('shows safe pool/member state and requires an explicit reuse confirmation', async () => {
     const api = apiWith()
     const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })

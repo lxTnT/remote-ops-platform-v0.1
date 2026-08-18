@@ -1,0 +1,120 @@
+[CmdletBinding()]
+param()
+
+$ErrorActionPreference = 'Stop'
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+
+function Read-Repo([string]$Path) {
+    $resolved = Join-Path $repo $Path
+    if (-not (Test-Path -LiteralPath $resolved -PathType Leaf)) {
+        throw "missing FE-009 file: $Path"
+    }
+    return [IO.File]::ReadAllText($resolved)
+}
+
+function Require([string]$Text, [string]$Pattern, [string]$Reason) {
+    if ($Text -notmatch $Pattern) { throw "FE-009 contract missing: $Reason" }
+}
+
+function Require-Tracked([string]$Path) {
+    git -C $repo ls-files --error-unmatch -- $Path 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "FE-009 file is not tracked: $Path" }
+}
+
+function Find-OneRepoFile([string]$Directory, [string]$Pattern, [string]$Reason) {
+    $files = @(Get-ChildItem -LiteralPath (Join-Path $repo $Directory) -Filter $Pattern -File)
+    if ($files.Count -ne 1) { throw "FE-009 file candidate count is not one: $Reason" }
+    return $files[0]
+}
+
+$builder = Read-Repo 'tools/build-p2-003-package.ps1'
+$validator = Read-Repo 'tools/validate-delivery-package.ps1'
+$taskFile = Find-OneRepoFile 'docs/tasks' 'FE-009-*.md' 'task'
+$runbookFile = Find-OneRepoFile 'docs/development' 'FE-009-*.md' 'runbook'
+$matrixFile = Find-OneRepoFile 'docs/reports' 'FE-009-*.md' 'matrix'
+$taskPath = $taskFile.FullName.Substring($repo.Length + 1).Replace('\', '/')
+$runbookPath = $runbookFile.FullName.Substring($repo.Length + 1).Replace('\', '/')
+$matrixPath = $matrixFile.FullName.Substring($repo.Length + 1).Replace('\', '/')
+$task = [IO.File]::ReadAllText($taskFile.FullName)
+$runbook = [IO.File]::ReadAllText($runbookFile.FullName)
+$matrix = [IO.File]::ReadAllText($matrixFile.FullName)
+$status = Read-Repo 'docs/project/STATUS.md'
+$backlog = Read-Repo 'docs/project/BACKLOG.md'
+$roadmap = Read-Repo 'docs/project/ROADMAP.md'
+$decisions = Read-Repo 'docs/project/DECISIONS.md'
+$risks = Read-Repo 'docs/project/RISKS.md'
+$future = Read-Repo 'docs/project/FUTURE-OPTIMIZATIONS.md'
+$releaseChecklist = Read-Repo 'docs/project/RELEASE-CHECKLIST.md'
+$knowledgeHome = [IO.File]::ReadAllText((Find-OneRepoFile 'docs/knowledge-base' '00-*.md' 'knowledge-base home').FullName)
+$next = [IO.File]::ReadAllText((Find-OneRepoFile 'docs/knowledge-base' '05-*.md' 'knowledge-base next stage').FullName)
+$kbDecisions = [IO.File]::ReadAllText((Find-OneRepoFile 'docs/knowledge-base' '06-*.md' 'knowledge-base decisions').FullName)
+$kbLog = [IO.File]::ReadAllText((Find-OneRepoFile 'docs/knowledge-base' '08-*.md' 'knowledge-base log').FullName)
+
+Require $builder "ValidateSet\('FE-004', 'FE-005', 'FE-008', 'FE-009'\)" 'FE-009 release family selector'
+Require $builder "ReleaseFamily -in @\('FE-005', 'FE-008', 'FE-009'\)" 'FE-009 frontend image requirement'
+Require $builder "ReleaseFamily -eq 'FE-009'" 'FE-009 package branch'
+Require $builder 'FE-009-remote-ops-v' 'FE-009 package name'
+Require $builder '\$fe009RunbookRelative' 'FE-009 unique company entry point'
+Require $builder "-Filter 'FE-009-\*\.md'" 'FE-009 runbook lookup is PS5.1-safe'
+Require $builder "Copy-TrackedFilesByPattern 'docs/tasks' 'FE-009-\*\.md'" 'FE-009 task inclusion'
+Require $builder "Copy-DocsByPattern 'docs/adr' 'ADR-0058-\*\.md'" 'FE-009 resource ADR inclusion'
+Require $builder "Copy-DocsByPattern 'docs/adr' 'ADR-0060-\*\.md'" 'FE-009 expiry ADR inclusion'
+Require $validator 'isFe009Package' 'FE-009 validator branch'
+Require $validator 'FE-009 package contains excluded historical/FE-010 entries' 'FE-009 exclusion validator'
+Require $validator 'FE-009 package README must identify' 'FE-009 README validator'
+
+Require $task 'v0\.7\.0-r1' 'independent FE-009 pilot version'
+Require $task 'FE-010.*(deferred|POC_BLOCKED)' 'deferred FE-010 boundary'
+Require $task 'ADMIN_CURRENT_OCCUPANT=PASS\|FAIL\|PENDING' 'admin occupancy evidence field'
+Require $task 'POOL_REASSIGNMENT_NEW_USER' 'pool reassignment evidence field'
+Require $task 'OCCUPANT_RELEASED_DISAPPEARS' 'released lease disappears evidence field'
+Require $task 'ORDINARY_USER_403' 'ordinary-user denial evidence field'
+Require $task 'NO_UUID_ACCOUNT_CONTACT_CREDENTIAL_ECHO' 'no UUID exposure evidence field'
+Require $task 'FE-009-.{1,64}\.md' 'task links current company runbook'
+
+Require $runbook 'v0\.7\.0-r1' 'runbook version boundary'
+Require $runbook 'ADMIN_CURRENT_OCCUPANT=PASS\|FAIL\|PENDING' 'admin occupancy field'
+Require $runbook 'OCCUPANT_RELEASED_DISAPPEARS=PASS\|FAIL\|PENDING' 'release disappearance field'
+Require $runbook 'POOL_REASSIGNMENT_NEW_USER=PASS\|FAIL\|PENDING' 'pool reassignment field'
+Require $runbook 'ADMIN_FILTER_HOSPITAL=PASS\|FAIL\|PENDING' 'hospital filter field'
+Require $runbook 'ADMIN_FILTER_USER=PASS\|FAIL\|PENDING' 'user filter field'
+Require $runbook 'ORDINARY_USER_403=PASS\|FAIL\|PENDING' 'ordinary-user 403 field'
+Require $runbook 'NO_UUID_ACCOUNT_CONTACT_CREDENTIAL_ECHO=PASS\|FAIL\|PENDING' 'sensitive echo field'
+Require $runbook 'API_READ_ONLY_CURRENT_OCCUPANCY=PASS\|FAIL\|PENDING' 'read-only API field'
+Require $runbook 'FE-010.*(deferred|POC_BLOCKED)' 'runbook FE-010 boundary'
+
+Require $matrix 'v0\.7\.0-r1' 'matrix version boundary'
+Require $matrix 'ADMIN_CURRENT_OCCUPANT' 'matrix admin occupancy field'
+Require $matrix 'OCCUPANT_RELEASED_DISAPPEARS' 'matrix release disappearance field'
+Require $matrix 'POOL_REASSIGNMENT_NEW_USER' 'matrix pool reassignment field'
+Require $matrix 'ORDINARY_USER_403' 'matrix ordinary-user field'
+Require $matrix 'NO_UUID_ACCOUNT_CONTACT_CREDENTIAL_ECHO' 'matrix privacy field'
+Require $matrix 'FE-010.*(deferred|POC_BLOCKED)' 'matrix FE-010 boundary'
+
+Require $status 'FE-009.*v0\.7\.0-r1' 'current project status'
+Require $status 'FE-010.*(deferred|POC_BLOCKED)' 'current project FE-010 status'
+Require $backlog 'FE-009.*PACKAGE_BUILDER_READY' 'backlog package-ready status'
+Require $backlog 'FE-010.*(DEFERRED|POC_BLOCKED)' 'backlog FE-010 deferred status'
+Require $roadmap 'FE-009.*v0\.7\.0-r1' 'roadmap FE-009 release status'
+Require $decisions 'FE-009.*v0\.7\.0-r1' 'decision FE-009 release decision'
+Require $risks 'FE-009.*v0\.7\.0-r1' 'risk FE-009 release boundary'
+Require $future 'FE-010.*(DEFERRED|POC_BLOCKED)' 'future optimization FE-010 boundary'
+Require $releaseChecklist 'FE-009 v0\.7\.0-r1' 'release checklist FE-009 independent section'
+Require $releaseChecklist 'ReleaseFamily FE-009' 'release checklist FE-009 release family'
+Require $releaseChecklist 'FE-010 POC' 'release checklist FE-010 exclusion'
+Require $releaseChecklist '不生成正式 ZIP' 'release checklist no formal ZIP in this round'
+Require $knowledgeHome 'FE-009.*v0\.7\.0-r1' 'knowledge-base home status'
+Require $next 'FE-009.*v0\.7\.0-r1' 'knowledge-base next-stage status'
+Require $kbDecisions 'FE-009.*v0\.7\.0-r1' 'knowledge-base decision status'
+Require $kbLog 'v0\.7\.0-r1' 'knowledge-base log status'
+
+Require-Tracked $taskPath
+Require-Tracked $runbookPath
+Require-Tracked $matrixPath
+$adr58 = Find-OneRepoFile 'docs/adr' 'ADR-0058-*.md' 'ADR-0058'
+$adr60 = Find-OneRepoFile 'docs/adr' 'ADR-0060-*.md' 'ADR-0060'
+Require-Tracked $adr58.FullName.Substring($repo.Length + 1).Replace('\', '/')
+Require-Tracked $adr60.FullName.Substring($repo.Length + 1).Replace('\', '/')
+
+Write-Output 'RESULT: PASS'
+Write-Output 'CHECK: FE-009 independent release family, occupancy evidence and deferred FE-010 boundary'

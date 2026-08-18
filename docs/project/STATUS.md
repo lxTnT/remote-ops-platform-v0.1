@@ -1,9 +1,9 @@
 # 项目状态
 
-更新时间：2026-08-15
+更新时间：2026-08-19
 总体状态：Phase 3 COMPANY_PASS / FOLLOW_UP_REQUIRED
-当前阶段：Phase 3 十家固定模式试点已完成 — FE-009 资源/catalog/POOL 与 FE-008-DEF-01 到期租约收口本机实现完成；FE-010 等待其公司 POC
-健康度：黄色（FE-009 本机代码/测试完成；Compose/完整运行时、公司 worker/POOL/catalog/回滚和 FE-010 仍待联合包验收）
+当前阶段：FE-009 `v0.7.0-r1` 独立受控试点发布准备 — FE-010 deferred / POC_BLOCKED
+健康度：黄色（FE-009 本机代码/测试和独立 builder 合同已完成；Compose/完整运行时、公司 worker/POOL/catalog/回滚和公司浏览器仍待现场验收）
 
 ## 已完成
 
@@ -67,8 +67,8 @@
 
 1. 保留 FE-008 v0.6.0-r1 作为固定基线，不因本次验收凭证提交重打包；后续代码或包内执行内容变化才重新冻结/组包。
 2. 将 10 家固定模式试点的聚合指标和问题清单作为 Phase 3 评估输入，形成是否扩展到 100 家的独立决策；不把 dedicated-instance 结果外推为 POOL 模式已验收。
-3. FE-009 范围和 ADR-0058/0060 已冻结：按资源/API→多连接 catalog→POOL 复用→管理员页面串行实现，并完成 FE-008-DEF-01 到期扫描/RELEASING 安全收口；可先开发并形成干净冻结基线，但不单独生成正式 ZIP。
-4. FE-010 范围和 ADR-0059 已冻结：最多三名参与者共享同一活动连接，以唯一控制者和受控重连实现控制权交接；待 FE-009 完成及公司 join/五秒交接 POC 可执行后串行实施，最终与 FE-009 只生成一个联合包。
+3. FE-009 范围和 ADR-0058/0060 已冻结：资源/API→多连接 catalog→POOL 复用→管理员页面及 FE-008-DEF-01 到期扫描/RELEASING 安全收口均已完成本机实现；`v0.7.0-r1` 独立受控试点 builder/validator/PS5.1 合同已纳入冻结范围，本轮不实际生成 ZIP。
+4. FE-010 范围和 ADR-0059 保留为后续设计，但因 Guacamole 同连接 join/控制交接 POC 架构阻断延期为 `deferred / POC_BLOCKED`；不进入 FE-009 包、不修改 FE-009 运行代码。FE-010 重新启动必须另行解除 POC 阻断并复核发布边界。
 5. `ROLLBACK_REDEPLOY` 因本轮无失败保持 `PENDING`；如要关闭该证据，另安排一次受控演练并使用独立回传，不伪造本轮结果。
 6. 用户管理权限另行立项，不作为本轮 FE-008 的阻塞条件；正式网络准入、P2-002、证书例外和其他独立 FOLLOW_UP 仍按各自台账跟踪。
 
@@ -79,8 +79,8 @@
 Phase 3 固定模式试点无立即阻塞；以下正式联调和独立 FOLLOW_UP 仍需按各自台账处理：
 
 
-- FE-009 本机实现与离线/数据库/Java门禁已完成；公司现场证据保持 PENDING，FE-008-DEF-01 需用联合包复验，且在 FE-010 完成前不得单独组正式包。
-- FE-010 仍受 Guacamole 同连接 join、服务端只读、五秒独占控制交接和公司四浏览器 POC 门禁约束；POC 未通过前不得进入正式领域实现。
+- FE-009 本机实现与离线/数据库/Java门禁及独立组包合同已完成；公司现场证据保持 PENDING，FE-008-DEF-01 需用 `FE-009 v0.7.0-r1` 独立包复验。正式 ZIP 本轮尚未生成。
+- FE-010 因 Guacamole 同连接 join、服务端只读、五秒独占控制交接 POC 架构阻断保持 `deferred / POC_BLOCKED`；不进入 FE-009 包、不修改 FE-009 运行代码。
 - Ubuntu与Windows VM的管理地址、访问方式由执行人员安全获取，不写入Git。
 - 正式上架换IP后的NTP、RDP、Guacamole和网络权限复验。
 - 热点医院链路以及代表性医院30分钟/2小时/8小时稳定性验证。
@@ -312,7 +312,7 @@ FE-008 v0.6.0-r1 已在公司受控环境完成十家固定模式试点验收：
 公司报告列出的 FIND-01/FIND-02/FIND-03 作为后续任务登记；其中 FIND-03 的 POOL 模式尚未纳入
 本次 dedicated-instance 试点验收。用户管理权限专项仍不在本轮范围内。
 
-## FE-009 当前实现状态（2026-08-15）
+## FE-009 当前实现状态（2026-08-19）
 
 FE-009 继续按资源/API→多连接 catalog→POOL 复用→管理员页面串行实现，并接续
 FE-008-DEF-01 的到期租约收口。源码复核确认原 `expire_due_leases` 漏掉 `RELEASING`
@@ -322,6 +322,7 @@ handoff 事实或未成功 revoke 时仍保持 `RELEASING`，不人工改库。
 
 本机后端 `245 passed / 11 skipped`，MySQL 8.4 迁移/约束探针 9 passed，Gateway `69 passed /
 2 skipped`、Gateway MySQL 生命周期 2 passed，生产 Java Docker Maven、前端 15 files/105 tests、
-typecheck/lint/format/build 均通过；Compose/完整运行时、公司 worker 日志和联合包仍为 `PENDING`。
-FE-009 不单独生成 ZIP，FE-010 完成后只生成一个联合包；FE-008-DEF-01
-新现场报告必须按 FE-009 手册固定字段重新验证。
+typecheck/lint/format/build 均通过；管理员当前占用入口复用既有看板和
+`/api/v1/admin/workspace-leases?current_only=true`，行为测试已补齐。独立 builder/validator/PS5.1
+合同已完成；Compose/完整运行时、公司 worker/POOL/catalog/回滚、公司浏览器和正式 ZIP 仍为 `PENDING`。
+`FE-009 v0.7.0-r1` 是独立受控试点包，不包含 FE-010；FE-008-DEF-01 新现场报告必须按 FE-009 手册固定字段重新验证。
