@@ -29,6 +29,7 @@ function Find-OneRepoFile([string]$Directory, [string]$Pattern, [string]$Reason)
 
 $builder = Read-Repo 'tools/build-p2-003-package.ps1'
 $validator = Read-Repo 'tools/validate-delivery-package.ps1'
+$validatorTest = Read-Repo 'tools/test-fe009-validator.ps1'
 $jarBuilder = Read-Repo 'tools/build-fe009-production-jar.ps1'
 $taskFile = Find-OneRepoFile 'docs/tasks' 'FE-009-*.md' 'task'
 $runbookFile = Find-OneRepoFile 'docs/development' 'FE-009-*.md' 'runbook'
@@ -90,6 +91,8 @@ Require $validator 'placeholderPattern' 'explicit sensitive-scan placeholder all
 Require $validator 'bareSecretPattern' 'unquoted sensitive literal scan'
 Require $validator 'controlledTestPlaceholderPattern' 'controlled test-path exact allowlist'
 Require $validator 'bareSecretPattern' 'line-terminated bare secret capture'
+Require $validatorTest 'test_local_auth.py' 'real source tree test fixture coverage'
+Require $validatorTest 'AdminUsers.test.ts' 'real frontend test fixture coverage'
 Require $validator 'ReadAllLines\(\$manifestFiles\[0\]\.File\.FullName' 'UTF-8 manifest path handling'
 foreach ($extension in @('.py', '.ts', '.tsx', '.js', '.jsx', '.java', '.vue', '.toml', '.ini', '.html', '.css')) {
     Require $validator ([regex]::Escape($extension)) "sensitive scan extension $extension"

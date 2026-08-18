@@ -142,7 +142,7 @@ try {
     $sourceTreeDir = Join-Path $root 'real-source-tree'
     $sourceTreeZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r1-real-source-tree.zip'
     New-TestPackage -Directory $sourceTreeDir -ZipPath $sourceTreeZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$false -IncludeSensitiveContent:$false
-    foreach ($sourceRoot in @('backend', 'frontend/src', 'gateway', 'tools', 'docs')) {
+    foreach ($sourceRoot in @('backend', 'frontend/src', 'gateway', 'tools')) {
         $sourcePath = Join-Path $repo $sourceRoot
         $destination = Join-Path $sourceTreeDir ('source-tree/' + $sourceRoot)
         New-Item -ItemType Directory -Force -Path $destination | Out-Null
@@ -155,15 +155,17 @@ try {
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $docDestination) | Out-Null
         Copy-Item -LiteralPath $doc.FullName -Destination $docDestination -Force
     }
-    foreach ($ignoredName in @('__pycache__', 'target', 'node_modules', 'dist', 'tests')) {
+    foreach ($docRelative in @('docs/v0.2/README.md', 'docs/project/BACKLOG.md', 'docs/project/ROADMAP.md', 'docs/project/DECISIONS.md', 'docs/project/RISKS.md', 'docs/project/RELEASE-CHECKLIST.md', 'docs/project/FUTURE-OPTIMIZATIONS.md')) {
+        $docSource = Join-Path $repo $docRelative
+        $docDestination = Join-Path $sourceTreeDir ('source-tree/' + $docRelative)
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $docDestination) | Out-Null
+        Copy-Item -LiteralPath $docSource -Destination $docDestination -Force
+    }
+    foreach ($ignoredName in @('__pycache__', 'target', 'node_modules', 'dist')) {
         Get-ChildItem -LiteralPath (Join-Path $sourceTreeDir 'source-tree') -Recurse -Directory -Force -ErrorAction SilentlyContinue |
             Where-Object Name -eq $ignoredName | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force }
     }
-    $fixtureValidator = Join-Path $sourceTreeDir 'source-tree/tools/test-fe009-validator.ps1'
-    if (Test-Path -LiteralPath $fixtureValidator) { Remove-Item -LiteralPath $fixtureValidator -Force }
     Get-ChildItem -LiteralPath (Join-Path $sourceTreeDir 'source-tree/tools') -Filter 'test-*.ps1' -File -Force -ErrorAction SilentlyContinue | Remove-Item -Force
-    Get-ChildItem -LiteralPath (Join-Path $sourceTreeDir 'source-tree') -Recurse -File -Force | Where-Object Name -match '\.(test|spec)\.' | Remove-Item -Force
-    Get-ChildItem -LiteralPath (Join-Path $sourceTreeDir 'source-tree') -Recurse -File -Force | Where-Object Name -match 'secret|credential|private-key|id_rsa' | Remove-Item -Force
     $sourceTextExtensions = @('.sh', '.yml', '.yaml', '.conf', '.ps1', '.template', '.json', '.properties', '.xml', '.md', '.txt', '.sql', '.py', '.ts', '.tsx', '.js', '.jsx', '.java', '.vue', '.toml', '.ini', '.html', '.css')
     foreach ($sourceFile in @(Get-ChildItem -LiteralPath (Join-Path $sourceTreeDir 'source-tree') -Recurse -File)) {
         if ($sourceFile.Extension -in $sourceTextExtensions -or $sourceFile.Name -like 'Dockerfile*' -or [string]::IsNullOrWhiteSpace($sourceFile.Extension)) {
@@ -175,6 +177,9 @@ try {
     }
     $sourceTreeFiles = @(Get-ChildItem -LiteralPath (Join-Path $sourceTreeDir 'source-tree') -Recurse -File)
     if ($sourceTreeFiles.Count -lt 226) { throw "real source tree regression fixture is too small: $($sourceTreeFiles.Count)" }
+    foreach ($requiredSourceFile in @('source-tree/backend/tests/test_local_auth.py', 'source-tree/gateway/tests/test_worker.py', 'source-tree/frontend/src/components/AdminUsers.test.ts')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $sourceTreeDir $requiredSourceFile) -PathType Leaf)) { throw "real source tree fixture omitted required test file: $requiredSourceFile" }
+    }
     Remove-Item -LiteralPath $sourceTreeZip -Force
     Write-TestManifestSha -Directory $sourceTreeDir -Corrupt:$false
     New-TestZip -Directory $sourceTreeDir -ZipPath $sourceTreeZip
