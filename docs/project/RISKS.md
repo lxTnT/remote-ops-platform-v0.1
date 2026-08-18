@@ -196,8 +196,8 @@ worklist 没有 `RELEASING`，且没有固定扫描计数日志；本机已由 F
 ## 2026-08-19：FE-009 独立试点发布与 FE-010 延期
 
 FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当前占用入口已完成本机回归；
-组包器、validator 和 Windows PowerShell 5.1 合同已固定为 `v0.7.0-r1` 独立受控试点包，
-本轮不生成正式 ZIP。公司 worker、MySQL 8.4、Gateway/Guacamole、POOL/Proxmox、浏览器、
+组包器、validator 和 Windows PowerShell 5.1 合同已固定为 `v0.7.0-r1` 独立受控试点包；
+包是否有效只以冻结 SHA、包内 Manifest/SOURCE-COMMIT 和外层校验凭证判定。公司 worker、MySQL 8.4、Gateway/Guacamole、POOL/Proxmox、浏览器、
 回滚和敏感边界仍保持 `PENDING`，不得把本机或包级 PASS 写成公司 PASS。
 
 - **R-087 / MITIGATED / COMPANY_PENDING**：历史“FE-009 必须与 FE-010 联合出包”的文字可能让

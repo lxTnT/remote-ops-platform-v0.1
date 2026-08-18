@@ -11,7 +11,7 @@ Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $zip = (Resolve-Path -LiteralPath $ZipPath).Path
-$isFe009Package = [IO.Path]::GetFileName($zip) -match '^FE-009-remote-ops-v[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+\.zip$'
+$isFe009Package = $false
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('delivery-package-check-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 
@@ -55,11 +55,16 @@ function Assert-NoSensitivePackageContent {
     if (@($PackageFiles | Where-Object { $_.Relative -match $sensitiveFilePattern }).Count -gt 0) {
         throw 'Delivery ZIP contains sensitive file or content'
     }
-    $textExtensions = @('.sh', '.yml', '.yaml', '.conf', '.ps1', '.template', '.json', '.properties', '.xml', '.md', '.txt')
-    $secretValuePattern = '(?im)^\s*(ACCESS_TOKEN|REFRESH_TOKEN|API_KEY|PRIVATE_KEY|PROXMOX_API_TOKEN|MYSQL_ROOT_PASSWORD|MYSQL_PASSWORD)\s*=\s*(?!\$\{|<|CHANGE_ME|REDACTED|EXAMPLE|TEST|DUMMY|NONE)[A-Za-z0-9._~+/=-]{16,}\s*$'
+    $textExtensions = @('.sh', '.yml', '.yaml', '.conf', '.ps1', '.template', '.json', '.properties', '.xml', '.md', '.txt', '.sql')
+    $secretValuePattern = '(?im)(?:^|[\s"''])(ACCESS_TOKEN|REFRESH_TOKEN|API_KEY|PRIVATE_KEY|PROXMOX_API_TOKEN|MYSQL_ROOT_PASSWORD|MYSQL_PASSWORD|TOKEN|SECRET|PASSWORD)(?:"|\s)*[:=]\s*["'']?(?!\$\{|<|CHANGE_ME|REDACTED|EXAMPLE|TEST|DUMMY|NONE)[A-Za-z0-9._~+/=-]{16,}'
     foreach ($item in $PackageFiles) {
-        if ($item.File.Extension -notin $textExtensions) { continue }
-        try { $text = [IO.File]::ReadAllText($item.File.FullName) } catch { continue }
+        $isTextCandidate = $item.File.Extension -in $textExtensions -or $item.File.Name -like '*.env.example' -or $item.File.Name -like 'Dockerfile*' -or [string]::IsNullOrWhiteSpace($item.File.Extension)
+        if (-not $isTextCandidate) { continue }
+        try {
+            $strictUtf8 = New-Object Text.UTF8Encoding($false, $true)
+            $text = $strictUtf8.GetString([IO.File]::ReadAllBytes($item.File.FullName))
+        }
+        catch { continue }
         if ($text -match '-----BEGIN [A-Z ]*PRIVATE KEY-----' -or $text -match $secretValuePattern) {
             throw 'Delivery ZIP contains sensitive file or content'
         }
@@ -115,6 +120,21 @@ try {
     Assert-PackageManifestSha -PackageFiles $packageFiles
     Assert-NoSensitivePackageContent -PackageFiles $packageFiles
 
+    $readmeFiles = @($packageFiles | Where-Object { $_.Relative -eq 'P2-003-DELIVERY-README.md' })
+    if ($readmeFiles.Count -ne 1) { throw 'Delivery ZIP must contain exactly one delivery README' }
+    $readme = $readmeFiles[0]
+    $readmeText = Get-Content -Raw -LiteralPath $readme.File.FullName
+    $fe009PathSignal = @($packageFiles | Where-Object {
+        $_.Relative -match '^docs/(tasks|development|reports)/FE-009-' -or
+        $_.Relative -match '^docs/adr/ADR-00(58|60)-'
+    }).Count -gt 0
+    $fe009Marker = $readmeText -match '(?im)^ReleaseFamily:\s*FE-009\s*$'
+    if ($fe009PathSignal -and -not $fe009Marker) { throw 'FE-009 package metadata is missing' }
+    $isFe009Package = $fe009Marker
+    if ($isFe009Package -and $readmeText -notmatch '(?im)^Package-Version:\s*0\.7\.0-r1\s*$') {
+        throw 'FE-009 package version must be 0.7.0-r1'
+    }
+
     $forbiddenProjectDocs = @(Get-ChildItem -LiteralPath $tmp -Recurse -File | Where-Object {
         $_.FullName.Substring($tmp.Length + 1).Replace('\', '/') -like 'docs/project/*'
     })
@@ -123,9 +143,6 @@ try {
     }
 
     if ($isFe009Package) {
-        if ([IO.Path]::GetFileName($zip) -ne 'FE-009-remote-ops-v0.7.0-r1.zip') {
-            throw 'FE-009 package version must be 0.7.0-r1'
-        }
         $forbiddenFe009 = @($packageFiles | Where-Object {
             $_.Relative -match '^evidence/' -or
             $_.Relative -match '^docs/(project|knowledge-base)/' -or
@@ -155,8 +172,6 @@ try {
                 throw "FE-009 package must contain exactly one $pattern (found $($matches.Count))"
             }
         }
-        $readme = $packageFiles | Where-Object { $_.Relative -eq 'P2-003-DELIVERY-README.md' }
-        $readmeText = Get-Content -Raw -LiteralPath $readme.File.FullName
         if ($readmeText -notmatch 'FE-009-.{1,64}\.md' -or
             $readmeText -notmatch 'FE-009 controlled pilot' -or
             $readmeText -notmatch 'FE-010.*not included') {

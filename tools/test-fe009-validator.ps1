@@ -58,7 +58,7 @@ function New-TestPackage {
         [string]$SourceCommit,
         [string]$JarSourceCommit,
         [bool]$CorruptManifest,
-        [bool]$IncludeSensitiveFile
+        [bool]$IncludeSensitiveContent
     )
     $imageDir = Join-Path $Directory 'deploy/p2-003/offline-images'
     New-Item -ItemType Directory -Force -Path $imageDir | Out-Null
@@ -95,15 +95,16 @@ function New-TestPackage {
     $jarHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $jarPath).Hash.ToLowerInvariant()
     [IO.File]::WriteAllText((Join-Path $Directory 'extensions/remote-ops-guacamole.jar.sha256'), "$jarHash  remote-ops-guacamole.jar`n", [Text.Encoding]::ASCII)
     [IO.File]::WriteAllText((Join-Path $Directory 'SOURCE-COMMIT.txt'), "$SourceCommit`n", [Text.Encoding]::ASCII)
-    [IO.File]::WriteAllText((Join-Path $Directory 'P2-003-DELIVERY-README.md'), "# FE-009 controlled pilot delivery v0.7.0-r1`nRead docs/development/FE-009-runbook.md. FE-010 is not included.`n", $utf8)
+    [IO.File]::WriteAllText((Join-Path $Directory 'P2-003-DELIVERY-README.md'), "# FE-009 controlled pilot delivery v0.7.0-r1`nReleaseFamily: FE-009`nPackage-Version: 0.7.0-r1`nRead docs/development/FE-009-runbook.md. FE-010 is not included.`n", $utf8)
     foreach ($path in @('docs/tasks/FE-009-task.md', 'docs/development/FE-009-runbook.md', 'docs/reports/FE-009-report.md', 'docs/adr/ADR-0058-resource.md', 'docs/adr/ADR-0060-expiry.md')) {
         $full = Join-Path $Directory $path
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $full) | Out-Null
         [IO.File]::WriteAllText($full, "FE-009 v0.7.0-r1`n", $utf8)
     }
-    if ($IncludeSensitiveFile) {
-        $testSecret = 'real-looking-' + 'value-123456'
-        [IO.File]::WriteAllText((Join-Path $envDir 'secret.env'), ('ACCESS_TOKEN=' + $testSecret + "`n"), $utf8)
+    if ($IncludeSensitiveContent) {
+        $testSecret = 'real-looking-' + 'token-123456'
+        [IO.File]::WriteAllText((Join-Path $Directory 'config.json'), ('{"token":"' + $testSecret + '"}' + "`n"), $utf8)
+        [IO.File]::WriteAllText((Join-Path $Directory 'Dockerfile'), ('SECRET=' + $testSecret + "`n"), $utf8)
     }
     Write-TestManifestSha -Directory $Directory -Corrupt:$CorruptManifest
     New-TestZip -Directory $Directory -ZipPath $ZipPath
@@ -125,33 +126,38 @@ try {
     $positiveDir = Join-Path $root 'positive'
     $positiveZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r1.zip'
     New-Item -ItemType Directory -Force -Path $positiveDir | Out-Null
-    New-TestPackage -Directory $positiveDir -ZipPath $positiveZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$false -IncludeSensitiveFile:$false
+    New-TestPackage -Directory $positiveDir -ZipPath $positiveZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$false -IncludeSensitiveContent:$false
     $positive = Invoke-Validator -ZipPath $positiveZip
     if ($positive.ExitCode -ne 0 -or $positive.Output -notmatch 'RESULT: PASS') { throw 'validator positive fixture did not pass' }
+
+    $renamedZip = Join-Path $root 'renamed-fe009-delivery.zip'
+    Copy-Item -LiteralPath $positiveZip -Destination $renamedZip
+    $renamed = Invoke-Validator -ZipPath $renamedZip
+    if ($renamed.ExitCode -ne 0 -or $renamed.Output -notmatch 'RESULT: PASS') { throw 'renamed FE-009 package did not receive FE-009 validation' }
 
     $manifestDir = Join-Path $root 'bad-manifest'
     $manifestZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r1-bad-manifest.zip'
     New-Item -ItemType Directory -Force -Path $manifestDir | Out-Null
-    New-TestPackage -Directory $manifestDir -ZipPath $manifestZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$true -IncludeSensitiveFile:$false
+    New-TestPackage -Directory $manifestDir -ZipPath $manifestZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$true -IncludeSensitiveContent:$false
     $badManifest = Invoke-Validator -ZipPath $manifestZip
     if ($badManifest.ExitCode -eq 0 -or $badManifest.Output -notmatch 'MANIFEST-SHA256 validation failed') { throw 'validator bad MANIFEST-SHA256 fixture was accepted' }
 
     $sensitiveDir = Join-Path $root 'sensitive'
     $sensitiveZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r1-sensitive.zip'
     New-Item -ItemType Directory -Force -Path $sensitiveDir | Out-Null
-    New-TestPackage -Directory $sensitiveDir -ZipPath $sensitiveZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$false -IncludeSensitiveFile:$true
+    New-TestPackage -Directory $sensitiveDir -ZipPath $sensitiveZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$false -IncludeSensitiveContent:$true
     $sensitive = Invoke-Validator -ZipPath $sensitiveZip
     if ($sensitive.ExitCode -eq 0 -or $sensitive.Output -notmatch 'contains sensitive file or content') { throw 'validator sensitive fixture was accepted' }
 
     $jarDir = Join-Path $root 'bad-jar'
     $jarZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r1-bad-jar.zip'
     New-Item -ItemType Directory -Force -Path $jarDir | Out-Null
-    New-TestPackage -Directory $jarDir -ZipPath $jarZip -SourceCommit $sourceCommit -JarSourceCommit ('0' * 40) -CorruptManifest:$false -IncludeSensitiveFile:$false
+    New-TestPackage -Directory $jarDir -ZipPath $jarZip -SourceCommit $sourceCommit -JarSourceCommit ('0' * 40) -CorruptManifest:$false -IncludeSensitiveContent:$false
     $badJar = Invoke-Validator -ZipPath $jarZip
     if ($badJar.ExitCode -eq 0 -or $badJar.Output -notmatch 'JAR source commit binding is invalid') { throw 'validator bad JAR fixture was accepted' }
 
     Write-Output 'RESULT: PASS'
-    Write-Output 'CHECK: FE-009 validator positive and negative MANIFEST-SHA256, sensitive-content and JAR-source gates'
+    Write-Output 'CHECK: FE-009 validator positive, rename and negative MANIFEST-SHA256, sensitive-content and JAR-source gates'
 }
 finally {
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }

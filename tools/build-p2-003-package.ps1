@@ -308,6 +308,8 @@ try {
     $readme = @(
         $(if ([string]::IsNullOrWhiteSpace($FrontendImage)) { "# P2-003 Remote Ops delivery v$Version" } elseif ($ReleaseFamily -eq 'FE-005') { "# FE-005 Remote Ops delivery v$Version" } elseif ($ReleaseFamily -eq 'FE-008') { "# FE-008 Phase 3 trial delivery v$Version" } elseif ($ReleaseFamily -eq 'FE-009') { "# FE-009 controlled pilot delivery v$Version" } else { "# FE-004 Remote Ops delivery v$Version" }),
         '',
+        $(if ($ReleaseFamily -eq 'FE-009') { 'ReleaseFamily: FE-009' } else { '' }),
+        $(if ($ReleaseFamily -eq 'FE-009') { 'Package-Version: 0.7.0-r1' } else { '' }),
         "Source Git commit: $sourceCommit",
         'Images are linux/amd64 offline TARs; Ubuntu does not pull or build images.',
         'Guacamole 1.6.0 remains on its separately versioned MySQL 8.0 compatibility boundary.',

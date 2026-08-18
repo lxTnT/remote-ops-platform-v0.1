@@ -79,8 +79,8 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
   dedicated-instance 试点通过不代表 POOL 模式已验收。
 - FE-009 与 ADR-0058/0060 已冻结，采用资源/API→多连接 catalog→POOL复用→管理员页面串行切片，
   并接续 FE-008-DEF-01 的到期扫描与 RELEASING 安全收口；本机实现、当前占用入口和独立
-  `v0.7.0-r1` builder/validator/PS5.1 合同已完成。FE-009 进入独立受控试点发布准备，
-  本轮不实际生成正式 ZIP，公司现场仍 PENDING。
+  `v0.7.0-r1` builder/validator/PS5.1 合同已完成。FE-009 进入独立受控试点发布准备；
+  包级有效性以冻结 SHA 和包内证据判定，公司现场仍 PENDING。
 - FE-010 与 ADR-0059 的设计保留为后续，但因同连接 join/服务端只读/五秒切换 POC 架构阻断，
   状态为 `deferred / POC_BLOCKED`；不进入 FE-009 包、不修改 FE-009 运行代码，重新启动须另行解除阻断。
 - 显式控制权移交和多参与者容量已从候选池提升到 FE-010；实时通知、排队预约、VNC、RDS

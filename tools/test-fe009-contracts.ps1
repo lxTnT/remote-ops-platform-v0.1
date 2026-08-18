@@ -29,6 +29,7 @@ function Find-OneRepoFile([string]$Directory, [string]$Pattern, [string]$Reason)
 
 $builder = Read-Repo 'tools/build-p2-003-package.ps1'
 $validator = Read-Repo 'tools/validate-delivery-package.ps1'
+$jarBuilder = Read-Repo 'tools/build-fe009-production-jar.ps1'
 $taskFile = Find-OneRepoFile 'docs/tasks' 'FE-009-*.md' 'task'
 $runbookFile = Find-OneRepoFile 'docs/development' 'FE-009-*.md' 'runbook'
 $matrixFile = Find-OneRepoFile 'docs/reports' 'FE-009-*.md' 'matrix'
@@ -49,12 +50,21 @@ $knowledgeHome = [IO.File]::ReadAllText((Find-OneRepoFile 'docs/knowledge-base' 
 $next = [IO.File]::ReadAllText((Find-OneRepoFile 'docs/knowledge-base' '05-*.md' 'knowledge-base next stage').FullName)
 $kbDecisions = [IO.File]::ReadAllText((Find-OneRepoFile 'docs/knowledge-base' '06-*.md' 'knowledge-base decisions').FullName)
 $kbLog = [IO.File]::ReadAllText((Find-OneRepoFile 'docs/knowledge-base' '08-*.md' 'knowledge-base log').FullName)
+$canonicalFields = @(
+    'ADMIN_CURRENT_OCCUPANT', 'OCCUPANT_RELEASED_DISAPPEARS', 'POOL_REASSIGNMENT_NEW_USER',
+    'ADMIN_FILTER_HOSPITAL', 'ADMIN_FILTER_USER', 'ORDINARY_USER_403', 'ORDINARY_USER_NO_ENTRY',
+    'NO_UUID_ACCOUNT_CONTACT_CREDENTIAL_ECHO', 'API_READ_ONLY_CURRENT_OCCUPANCY',
+    'ADMIN_RESOURCE_UI', 'ADMIN_RESOURCE_403', 'ADMIN_RESOURCE_FOCUS_LOADING', 'DEDICATED_REGRESSION',
+    'CATALOG_RELOAD_FRESH', 'CATALOG_SECRET_REDACTION', 'LEASE_EXPIRY_SCAN_LOG', 'REVOKE_WORKER_CONFIG_MATCH'
+)
 
 Require $builder "ValidateSet\('FE-004', 'FE-005', 'FE-008', 'FE-009'\)" 'FE-009 release family selector'
 Require $builder "ReleaseFamily -in @\('FE-005', 'FE-008', 'FE-009'\)" 'FE-009 frontend image requirement'
 Require $builder "ReleaseFamily -eq 'FE-009'" 'FE-009 package branch'
 Require $builder "FE-009 package version must be 0.7.0-r1" 'FE-009 fixed package version'
 Require $builder 'Assert-ExtensionJarSourceCommit' 'FE-009 JAR source binding'
+Require $builder 'ReleaseFamily: FE-009' 'FE-009 README release metadata'
+Require $builder 'Package-Version: 0.7.0-r1' 'FE-009 README version metadata'
 Require $builder 'FE-009-remote-ops-v' 'FE-009 package name'
 Require $builder '\$fe009RunbookRelative' 'FE-009 unique company entry point'
 Require $builder "-Filter 'FE-009-\*\.md'" 'FE-009 runbook lookup is PS5.1-safe'
@@ -66,8 +76,13 @@ Require $validator "FE-009 package version must be 0.7.0-r1" 'FE-009 validator f
 Require $validator 'Assert-PackageManifestSha' 'package MANIFEST-SHA256 validation'
 Require $validator 'Assert-NoSensitivePackageContent' 'package sensitive scan'
 Require $validator 'Assert-ExtensionJarSourceCommit' 'validator JAR source binding'
+Require $validator 'fe009Marker' 'validator FE-009 metadata detection'
+Require $validator 'FE-009 package metadata is missing' 'validator FE-009 metadata boundary'
 Require $validator 'FE-009 package contains excluded historical/FE-010 entries' 'FE-009 exclusion validator'
 Require $validator 'FE-009 package README must identify' 'FE-009 README validator'
+Require $jarBuilder 'remoteops.sourceCommit' 'production JAR frozen source injection'
+Require $jarBuilder 'maven:3.9-eclipse-temurin-8' 'production JAR Docker Maven image'
+Require $jarBuilder 'SourceCommit must equal frozen HEAD' 'production JAR frozen HEAD guard'
 
 Require $task 'v0\.7\.0-r1' 'independent FE-009 pilot version'
 Require $task 'FE-010.*(deferred|POC_BLOCKED)' 'deferred FE-010 boundary'
@@ -111,6 +126,13 @@ Require $matrix 'ADMIN_RESOURCE_FOCUS_LOADING=PASS\|FAIL\|PENDING' 'matrix admin
 Require $matrix 'ORDINARY_USER_NO_ENTRY=PASS\|FAIL\|PENDING' 'matrix ordinary user no-entry field'
 Require $matrix 'FE-010.*(deferred|POC_BLOCKED)' 'matrix FE-010 boundary'
 
+foreach ($field in $canonicalFields) {
+    $pattern = [regex]::Escape($field) + '=PASS\|FAIL\|PENDING'
+    Require $task $pattern "task canonical field $field"
+    Require $runbook $pattern "runbook canonical field $field"
+    Require $matrix $pattern "matrix canonical field $field"
+}
+
 Require $status 'FE-009.*v0\.7\.0-r1' 'current project status'
 Require $status 'FE-010.*(deferred|POC_BLOCKED)' 'current project FE-010 status'
 Require $backlog 'FE-009.*PACKAGE_BUILDER_READY' 'backlog package-ready status'
@@ -132,6 +154,7 @@ Require-Tracked $taskPath
 Require-Tracked $runbookPath
 Require-Tracked $matrixPath
 Require-Tracked 'tools/test-fe009-validator.ps1'
+Require-Tracked 'tools/build-fe009-production-jar.ps1'
 $adr58 = Find-OneRepoFile 'docs/adr' 'ADR-0058-*.md' 'ADR-0058'
 $adr60 = Find-OneRepoFile 'docs/adr' 'ADR-0060-*.md' 'ADR-0060'
 Require-Tracked $adr58.FullName.Substring($repo.Length + 1).Replace('\', '/')

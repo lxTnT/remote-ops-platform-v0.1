@@ -324,5 +324,5 @@ handoff 事实或未成功 revoke 时仍保持 `RELEASING`，不人工改库。
 2 skipped`、Gateway MySQL 生命周期 2 passed，生产 Java Docker Maven、前端 15 files/106 tests、
 typecheck/lint/format/build 均通过；管理员当前占用入口复用既有看板和
 `/api/v1/admin/workspace-leases?current_only=true`，行为测试已补齐。独立 builder/validator/PS5.1
-合同已完成；Compose/完整运行时、公司 worker/POOL/catalog/回滚、公司浏览器和正式 ZIP 仍为 `PENDING`。
+合同已完成；包级有效性以冻结 SHA、包内 SOURCE-COMMIT、MANIFEST-SHA256、JAR/image SHA 和 validator 结果判定；Compose/完整运行时、公司 worker/POOL/catalog/回滚和公司浏览器仍为 `PENDING`。
 `FE-009 v0.7.0-r1` 是独立受控试点包，不包含 FE-010；FE-008-DEF-01 新现场报告必须按 FE-009 手册固定字段重新验证。
