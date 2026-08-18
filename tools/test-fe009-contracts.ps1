@@ -91,6 +91,8 @@ Require $validator 'placeholderPattern' 'explicit sensitive-scan placeholder all
 Require $validator 'bareSecretPattern' 'unquoted sensitive literal scan'
 Require $validator 'controlledTestPlaceholderPattern' 'controlled test-path exact allowlist'
 Require $validator 'bareSecretPattern' 'line-terminated bare secret capture'
+Require $validator 'codeReferenceExtensions' 'code-only identifier reference allowlist'
+Require $validator 'isQuotedValue' 'quoted identifier values are not references'
 Require $validatorTest 'test_local_auth.py' 'real source tree test fixture coverage'
 Require $validatorTest 'AdminUsers.test.ts' 'real frontend test fixture coverage'
 Require $validator 'ReadAllLines\(\$manifestFiles\[0\]\.File\.FullName' 'UTF-8 manifest path handling'
