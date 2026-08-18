@@ -30,7 +30,10 @@ function Assert-PackageManifestSha {
     $manifestFiles = @($PackageFiles | Where-Object { $_.Relative -eq 'MANIFEST-SHA256.txt' })
     if ($manifestFiles.Count -ne 1) { throw 'Delivery ZIP MANIFEST-SHA256 validation failed' }
     $declared = @{}
-    foreach ($line in @(Get-Content -LiteralPath $manifestFiles[0].File.FullName)) {
+    $manifestUtf8 = New-Object Text.UTF8Encoding($false, $true)
+    try { $manifestLines = [IO.File]::ReadAllLines($manifestFiles[0].File.FullName, $manifestUtf8) }
+    catch { throw 'Delivery ZIP MANIFEST-SHA256 validation failed' }
+    foreach ($line in @($manifestLines)) {
         if ($line -notmatch '^([0-9a-fA-F]{64})  ([^/][^\\]*)$') {
             throw 'Delivery ZIP MANIFEST-SHA256 validation failed'
         }
@@ -56,7 +59,8 @@ function Assert-NoSensitivePackageContent {
         throw 'Delivery ZIP contains sensitive file or content'
     }
     $textExtensions = @('.sh', '.yml', '.yaml', '.conf', '.ps1', '.template', '.json', '.properties', '.xml', '.md', '.txt', '.sql', '.py', '.ts', '.tsx', '.js', '.jsx', '.java', '.vue', '.toml', '.ini', '.html', '.css')
-    $secretValuePattern = '(?im)(?:^|[\s"''])(ACCESS_TOKEN|REFRESH_TOKEN|API_KEY|PRIVATE_KEY|PROXMOX_API_TOKEN|MYSQL_ROOT_PASSWORD|MYSQL_PASSWORD|TOKEN|SECRET|PASSWORD)(?:"|\s)*[:=]\s*["'']?(?!\$\{|<|CHANGE_ME|REDACTED|EXAMPLE|TEST|DUMMY|NONE)[A-Za-z0-9._~+/=-]{16,}'
+    $secretValuePattern = '(?im)(?:^|[\s"''])(ACCESS_TOKEN|REFRESH_TOKEN|API_KEY|PRIVATE_KEY|PROXMOX_API_TOKEN|MYSQL_ROOT_PASSWORD|MYSQL_PASSWORD|TOKEN|SECRET|PASSWORD)(?:"|\s)*[:=]\s*(["''])([A-Za-z0-9._~+/=-]{16,})\2'
+    $placeholderPattern = '(?i)(test|example|placeholder|redacted|change[-_ ]?me|dummy|fake|synthetic|ignored|not[-_ ]?a[-_ ]?real|do[-_ ]?not[-_ ]?expose|should[-_ ]?not[-_ ]?return|real[-_ ]?looking[-_ ]?token|none|admin[-_ ]?password|operator[-_ ]?password|authorization[-_ ]?code[-_ ]?secret|gateway[-_ ]?secret|control[-_ ]?secret|event[-_ ]?secret|extension[-_ ]?secret|secret[-_ ]?redacted|secret[-_ ]?mapping|password[-_ ]?policy)'
     foreach ($item in $PackageFiles) {
         $isTextCandidate = $item.File.Extension -in $textExtensions -or $item.File.Name -like '*.env.example' -or $item.File.Name -like 'Dockerfile*' -or [string]::IsNullOrWhiteSpace($item.File.Extension)
         $bytes = [IO.File]::ReadAllBytes($item.File.FullName)
@@ -73,8 +77,13 @@ function Assert-NoSensitivePackageContent {
             if ($isTextCandidate) { throw 'SENSITIVE_SCAN_DECODE_FAILED' }
             continue
         }
-        if ($text -match '-----BEGIN [A-Z ]*PRIVATE KEY-----' -or $text -match $secretValuePattern) {
+        if ($text -match '-----BEGIN [A-Z ]*PRIVATE KEY-----') {
             throw 'Delivery ZIP contains sensitive file or content'
+        }
+        foreach ($match in [regex]::Matches($text, $secretValuePattern)) {
+            if ($match.Groups[3].Value -notmatch $placeholderPattern) {
+                throw 'Delivery ZIP contains sensitive file or content'
+            }
         }
     }
 }

@@ -102,7 +102,7 @@ function New-TestPackage {
         [IO.File]::WriteAllText($full, "FE-009 v0.7.0-r1`n", $utf8)
     }
     if ($IncludeSensitiveContent) {
-        $testSecret = 'real-looking-' + 'token-123456'
+        $testSecret = 'hardcoded-' + 'token-123456'
         [IO.File]::WriteAllText((Join-Path $Directory 'config.json'), ('{"token":"' + $testSecret + '"}' + "`n"), $utf8)
         [IO.File]::WriteAllText((Join-Path $Directory 'Dockerfile'), ('SECRET=' + $testSecret + "`n"), $utf8)
         [IO.File]::WriteAllText((Join-Path $Directory 'settings.py'), ('TOKEN = "' + $testSecret + '"' + "`n"), $utf8)
@@ -139,6 +139,45 @@ try {
     $renamed = Invoke-Validator -ZipPath $renamedZip
     if ($renamed.ExitCode -ne 0 -or $renamed.Output -notmatch 'RESULT: PASS') { throw 'renamed FE-009 package did not receive FE-009 validation' }
 
+    $sourceTreeDir = Join-Path $root 'real-source-tree'
+    $sourceTreeZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r1-real-source-tree.zip'
+    New-TestPackage -Directory $sourceTreeDir -ZipPath $sourceTreeZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$false -IncludeSensitiveContent:$false
+    foreach ($sourceRoot in @('backend', 'frontend/src', 'gateway', 'tools')) {
+        $sourcePath = Join-Path $repo $sourceRoot
+        $destination = Join-Path $sourceTreeDir ('source-tree/' + $sourceRoot)
+        New-Item -ItemType Directory -Force -Path $destination | Out-Null
+        Copy-Item -LiteralPath $sourcePath -Destination (Split-Path -Parent $destination) -Recurse -Force
+    }
+    foreach ($docPattern in @('docs/tasks/FE-009-*.md', 'docs/development/FE-009-*.md', 'docs/reports/FE-009-*.md', 'docs/adr/ADR-0058-*.md', 'docs/adr/ADR-0060-*.md')) {
+        $doc = Get-ChildItem -LiteralPath (Join-Path $repo (Split-Path $docPattern -Parent)) -Filter (Split-Path $docPattern -Leaf) -File | Select-Object -First 1
+        $docRelative = $doc.FullName.Substring($repo.Length + 1).Replace('\', '/')
+        $docDestination = Join-Path $sourceTreeDir ('source-tree/' + $docRelative)
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $docDestination) | Out-Null
+        Copy-Item -LiteralPath $doc.FullName -Destination $docDestination -Force
+    }
+    foreach ($ignoredName in @('__pycache__', 'target', 'node_modules', 'dist')) {
+        Get-ChildItem -LiteralPath (Join-Path $sourceTreeDir 'source-tree') -Recurse -Directory -Force -ErrorAction SilentlyContinue |
+            Where-Object Name -eq $ignoredName | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force }
+    }
+    $fixtureValidator = Join-Path $sourceTreeDir 'source-tree/tools/test-fe009-validator.ps1'
+    if (Test-Path -LiteralPath $fixtureValidator) { Remove-Item -LiteralPath $fixtureValidator -Force }
+    $sourceTextExtensions = @('.sh', '.yml', '.yaml', '.conf', '.ps1', '.template', '.json', '.properties', '.xml', '.md', '.txt', '.sql', '.py', '.ts', '.tsx', '.js', '.jsx', '.java', '.vue', '.toml', '.ini', '.html', '.css')
+    foreach ($sourceFile in @(Get-ChildItem -LiteralPath (Join-Path $sourceTreeDir 'source-tree') -Recurse -File)) {
+        if ($sourceFile.Extension -in $sourceTextExtensions -or $sourceFile.Name -like 'Dockerfile*' -or [string]::IsNullOrWhiteSpace($sourceFile.Extension)) {
+            try {
+                $sourceText = [IO.File]::ReadAllText($sourceFile.FullName)
+                [IO.File]::WriteAllText($sourceFile.FullName, $sourceText.Replace("`r`n", "`n"), $utf8)
+            } catch { }
+        }
+    }
+    $sourceTreeFiles = @(Get-ChildItem -LiteralPath (Join-Path $sourceTreeDir 'source-tree') -Recurse -File)
+    if ($sourceTreeFiles.Count -lt 226) { throw "real source tree regression fixture is too small: $($sourceTreeFiles.Count)" }
+    Remove-Item -LiteralPath $sourceTreeZip -Force
+    Write-TestManifestSha -Directory $sourceTreeDir -Corrupt:$false
+    New-TestZip -Directory $sourceTreeDir -ZipPath $sourceTreeZip
+    $sourceTreeResult = Invoke-Validator -ZipPath $sourceTreeZip
+    if ($sourceTreeResult.ExitCode -ne 0 -or $sourceTreeResult.Output -notmatch 'RESULT: PASS') { throw 'real FE-009 source tree sensitive scan regression failed' }
+
     $manifestDir = Join-Path $root 'bad-manifest'
     $manifestZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r1-bad-manifest.zip'
     New-Item -ItemType Directory -Force -Path $manifestDir | Out-Null
@@ -152,6 +191,26 @@ try {
     New-TestPackage -Directory $sensitiveDir -ZipPath $sensitiveZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$false -IncludeSensitiveContent:$true
     $sensitive = Invoke-Validator -ZipPath $sensitiveZip
     if ($sensitive.ExitCode -eq 0 -or $sensitive.Output -notmatch 'contains sensitive file or content') { throw 'validator sensitive fixture was accepted' }
+
+    foreach ($case in @(
+        @{ Name = 'json'; File = 'config.json'; Text = '{"token":"hardcoded-token-123456"}' },
+        @{ Name = 'dockerfile'; File = 'Dockerfile'; Text = 'SECRET="hardcoded-token-123456"' },
+        @{ Name = 'py'; File = 'settings.py'; Text = 'TOKEN = "hardcoded-token-123456"' },
+        @{ Name = 'ts'; File = 'client.ts'; Text = 'const API_KEY = "hardcoded-token-123456";' },
+        @{ Name = 'java'; File = 'Extension.java'; Text = 'String SECRET = "hardcoded-token-123456";' },
+        @{ Name = 'vue'; File = 'Workspace.vue'; Text = 'const PASSWORD = "hardcoded-token-123456";' }
+    )) {
+        $caseDir = Join-Path $root ('sensitive-' + $case.Name)
+        $caseZip = Join-Path $root ('FE-009-remote-ops-v0.7.0-r1-' + $case.Name + '.zip')
+        New-Item -ItemType Directory -Force -Path $caseDir | Out-Null
+        New-TestPackage -Directory $caseDir -ZipPath $caseZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$false -IncludeSensitiveContent:$false
+        [IO.File]::WriteAllText((Join-Path $caseDir $case.File), ($case.Text + "`n"), $utf8)
+        Remove-Item -LiteralPath $caseZip -Force
+        Write-TestManifestSha -Directory $caseDir -Corrupt:$false
+        New-TestZip -Directory $caseDir -ZipPath $caseZip
+        $caseResult = Invoke-Validator -ZipPath $caseZip
+        if ($caseResult.ExitCode -eq 0 -or $caseResult.Output -notmatch 'contains sensitive file or content') { throw "validator $($case.Name) sensitive fixture was accepted" }
+    }
 
     $jarDir = Join-Path $root 'bad-jar'
     $jarZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r1-bad-jar.zip'

@@ -86,6 +86,8 @@ Require $jarBuilder 'SourceCommit must equal frozen HEAD' 'production JAR frozen
 Require $jarBuilder 'Frozen worktree must be clean before production JAR build' 'production JAR clean worktree guard'
 Require $jarBuilder 'clean test package' 'production JAR clean Maven build'
 Require $validator "SENSITIVE_SCAN_DECODE_FAILED" 'strict sensitive scan UTF-8 failure'
+Require $validator 'placeholderPattern' 'explicit sensitive-scan placeholder allowlist'
+Require $validator 'ReadAllLines\(\$manifestFiles\[0\]\.File\.FullName' 'UTF-8 manifest path handling'
 foreach ($extension in @('.py', '.ts', '.tsx', '.js', '.jsx', '.java', '.vue', '.toml', '.ini', '.html', '.css')) {
     Require $validator ([regex]::Escape($extension)) "sensitive scan extension $extension"
 }
