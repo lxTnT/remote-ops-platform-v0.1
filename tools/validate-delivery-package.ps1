@@ -59,8 +59,11 @@ function Assert-NoSensitivePackageContent {
         throw 'Delivery ZIP contains sensitive file or content'
     }
     $textExtensions = @('.sh', '.yml', '.yaml', '.conf', '.ps1', '.template', '.json', '.properties', '.xml', '.md', '.txt', '.sql', '.py', '.ts', '.tsx', '.js', '.jsx', '.java', '.vue', '.toml', '.ini', '.html', '.css')
-    $secretValuePattern = '(?im)(?:^|[\s"''])(ACCESS_TOKEN|REFRESH_TOKEN|API_KEY|PRIVATE_KEY|PROXMOX_API_TOKEN|MYSQL_ROOT_PASSWORD|MYSQL_PASSWORD|TOKEN|SECRET|PASSWORD)(?:"|\s)*[:=]\s*(["''])([A-Za-z0-9._~+/=-]{16,})\2'
-    $placeholderPattern = '(?i)(test|example|placeholder|redacted|change[-_ ]?me|dummy|fake|synthetic|ignored|not[-_ ]?a[-_ ]?real|do[-_ ]?not[-_ ]?expose|should[-_ ]?not[-_ ]?return|real[-_ ]?looking[-_ ]?token|none|admin[-_ ]?password|operator[-_ ]?password|authorization[-_ ]?code[-_ ]?secret|gateway[-_ ]?secret|control[-_ ]?secret|event[-_ ]?secret|extension[-_ ]?secret|secret[-_ ]?redacted|secret[-_ ]?mapping|password[-_ ]?policy)'
+    $secretKeyPattern = 'ACCESS_TOKEN|REFRESH_TOKEN|API_KEY|PRIVATE_KEY|PROXMOX_API_TOKEN|MYSQL_ROOT_PASSWORD|MYSQL_PASSWORD|TOKEN|SECRET|PASSWORD'
+    $quotedSecretPattern = '(?im)(?:^|[\s"''])(' + $secretKeyPattern + ')(?:"|\s)*[:=]\s*(["''])([A-Za-z0-9._~+/=-]{16,})\2'
+    $bareSecretPattern = '(?im)(?:^|[\s"''])(' + $secretKeyPattern + ')(?:"|\s)*[:=]\s*([A-Za-z0-9_~+/=-]{16,})(?=$|[\s#;,])'
+    $placeholderPattern = '(?i)^(test|example|placeholder|redacted|change[-_ ]?me|dummy|fake|synthetic|ignored|should[-_ ]?not[-_ ]?return|none|admin[-_ ]?password|operator[-_ ]?password|authorization[-_ ]?code[-_ ]?secret|gateway[-_ ]?secret|control[-_ ]?secret|event[-_ ]?secret|extension[-_ ]?secret|secret[-_ ]?redacted|secret[-_ ]?mapping|password[-_ ]?policy)$'
+    $testFixturePattern = '(?i)^(?:test[-_][a-z0-9._-]+|[a-z0-9]+[-_]secret[-_]test[-_]\d+)$'
     foreach ($item in $PackageFiles) {
         $isTextCandidate = $item.File.Extension -in $textExtensions -or $item.File.Name -like '*.env.example' -or $item.File.Name -like 'Dockerfile*' -or [string]::IsNullOrWhiteSpace($item.File.Extension)
         $bytes = [IO.File]::ReadAllBytes($item.File.FullName)
@@ -80,8 +83,10 @@ function Assert-NoSensitivePackageContent {
         if ($text -match '-----BEGIN [A-Z ]*PRIVATE KEY-----') {
             throw 'Delivery ZIP contains sensitive file or content'
         }
-        foreach ($match in [regex]::Matches($text, $secretValuePattern)) {
-            if ($match.Groups[3].Value -notmatch $placeholderPattern) {
+        $secretMatches = @([regex]::Matches($text, $quotedSecretPattern)) + @([regex]::Matches($text, $bareSecretPattern))
+        foreach ($match in $secretMatches) {
+            $value = if ($match.Groups.Count -gt 3 -and $match.Groups[3].Success) { $match.Groups[3].Value } else { $match.Groups[2].Value }
+            if ($value -notmatch $placeholderPattern -and $value -notmatch $testFixturePattern) {
                 throw 'Delivery ZIP contains sensitive file or content'
             }
         }

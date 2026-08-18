@@ -212,6 +212,25 @@ try {
         if ($caseResult.ExitCode -eq 0 -or $caseResult.Output -notmatch 'contains sensitive file or content') { throw "validator $($case.Name) sensitive fixture was accepted" }
     }
 
+    foreach ($case in @(
+        @{ Name = 'prod-fake'; File = 'config.json'; Text = '{"token":"prod-fake-live-secret-987654"}' },
+        @{ Name = 'contest-credential'; File = 'config.json'; Text = '{"password":"contestWinnerCredential2026"}' },
+        @{ Name = 'none-production'; File = 'config.json'; Text = '{"token":"noneProductionToken987654"}' },
+        @{ Name = 'env-unquoted'; File = '.env.example'; Text = 'MYSQL_PASSWORD=ProdSecret123456789' },
+        @{ Name = 'yaml-unquoted'; File = 'settings.yml'; Text = 'password: ProdSecret123456789' }
+    )) {
+        $caseDir = Join-Path $root ('bypass-' + $case.Name)
+        $caseZip = Join-Path $root ('FE-009-remote-ops-v0.7.0-r1-bypass-' + $case.Name + '.zip')
+        New-Item -ItemType Directory -Force -Path $caseDir | Out-Null
+        New-TestPackage -Directory $caseDir -ZipPath $caseZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$false -IncludeSensitiveContent:$false
+        [IO.File]::WriteAllText((Join-Path $caseDir $case.File), ($case.Text + "`n"), $utf8)
+        Remove-Item -LiteralPath $caseZip -Force
+        Write-TestManifestSha -Directory $caseDir -Corrupt:$false
+        New-TestZip -Directory $caseDir -ZipPath $caseZip
+        $caseResult = Invoke-Validator -ZipPath $caseZip
+        if ($caseResult.ExitCode -eq 0 -or $caseResult.Output -notmatch 'contains sensitive file or content') { throw "validator bypass fixture $($case.Name) was accepted" }
+    }
+
     $jarDir = Join-Path $root 'bad-jar'
     $jarZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r1-bad-jar.zip'
     New-Item -ItemType Directory -Force -Path $jarDir | Out-Null
