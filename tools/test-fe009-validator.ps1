@@ -1,0 +1,158 @@
+[CmdletBinding()]
+param()
+
+$ErrorActionPreference = 'Stop'
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$validator = Join-Path $repo 'tools/validate-delivery-package.ps1'
+$root = Join-Path ([IO.Path]::GetTempPath()) ('fe009-validator-' + [guid]::NewGuid().ToString('N'))
+$utf8 = New-Object Text.UTF8Encoding($false)
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+function New-TestJar {
+    param([string]$Path, [string]$SourceCommit)
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    $archive = New-Object IO.Compression.ZipArchive($stream, [IO.Compression.ZipArchiveMode]::Create, $false)
+    try {
+        $entry = $archive.CreateEntry('META-INF/MANIFEST.MF')
+        $writer = New-Object IO.StreamWriter($entry.Open(), [Text.Encoding]::ASCII)
+        try { $writer.Write("Manifest-Version: 1.0`r`nRemoteOps-Source-Commit: $SourceCommit`r`n`r`n") }
+        finally { $writer.Dispose() }
+    }
+    finally { $archive.Dispose(); $stream.Dispose() }
+}
+
+function New-TestZip {
+    param([string]$Directory, [string]$ZipPath)
+    $stream = [IO.File]::Open($ZipPath, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    $archive = New-Object IO.Compression.ZipArchive($stream, [IO.Compression.ZipArchiveMode]::Create, $false)
+    try {
+        foreach ($file in @(Get-ChildItem -LiteralPath $Directory -Recurse -File)) {
+            $relative = $file.FullName.Substring($Directory.Length + 1).Replace('\', '/')
+            $entry = $archive.CreateEntry($relative, [IO.Compression.CompressionLevel]::Optimal)
+            $input = [IO.File]::OpenRead($file.FullName)
+            $output = $null
+            try { $output = $entry.Open(); $input.CopyTo($output) }
+            finally { if ($null -ne $output) { $output.Dispose() }; $input.Dispose() }
+        }
+    }
+    finally { $archive.Dispose(); $stream.Dispose() }
+}
+
+function Write-TestManifestSha {
+    param([string]$Directory, [bool]$Corrupt)
+    $manifestPath = Join-Path $Directory 'MANIFEST-SHA256.txt'
+    $rows = @(Get-ChildItem -LiteralPath $Directory -Recurse -File | Where-Object { $_.FullName -ne $manifestPath } | ForEach-Object {
+        $relative = $_.FullName.Substring($Directory.Length + 1).Replace('\', '/')
+        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+        "$hash  $relative"
+    } | Sort-Object)
+    if ($Corrupt) { $rows[0] = ('f' * 64) + $rows[0].Substring(64) }
+    [IO.File]::WriteAllLines($manifestPath, $rows, $utf8)
+}
+
+function New-TestPackage {
+    param(
+        [string]$Directory,
+        [string]$ZipPath,
+        [string]$SourceCommit,
+        [string]$JarSourceCommit,
+        [bool]$CorruptManifest,
+        [bool]$IncludeSensitiveFile
+    )
+    $imageDir = Join-Path $Directory 'deploy/p2-003/offline-images'
+    New-Item -ItemType Directory -Force -Path $imageDir | Out-Null
+    $archives = @(
+        'remote-ops_api_validator-linux-amd64.tar',
+        'remote-ops_gateway_validator-linux-amd64.tar',
+        'mysql_8.4-linux-amd64.tar',
+        'mysql_8.0-linux-amd64.tar',
+        'guacamole_guacamole_1.6.0-linux-amd64.tar',
+        'guacamole_guacd_1.6.0-linux-amd64.tar',
+        'remote-ops_frontend_validator-linux-amd64.tar',
+        'nginx_1.27-alpine-linux-amd64.tar'
+    )
+    $images = @('remote-ops/api:validator', 'remote-ops/gateway:validator', 'mysql:8.4', 'mysql:8.0', 'guacamole/guacamole:1.6.0', 'guacamole/guacd:1.6.0', 'remote-ops/frontend:validator', 'nginx:1.27-alpine')
+    $entries = @()
+    for ($i = 0; $i -lt $archives.Count; $i++) {
+        $archivePath = Join-Path $imageDir $archives[$i]
+        [IO.File]::WriteAllText($archivePath, "validator-$i`n", [Text.Encoding]::ASCII)
+        $official = $i -ge 2 -and $i -ne 6
+        $entries += [ordered]@{
+            image = $images[$i]; image_id = "sha256:$('a' * 64)"; platform = 'linux/amd64'; source_commit = $SourceCommit
+            repo_digest = if ($official) { "$($images[$i].Split(':')[0])@sha256:$('d' * 64)" } else { '' }
+            build_mode = if ($official) { 'official' } else { 'online' }; baseline_image_id = ''; baseline_original_revision = ''; baseline_reference = ''
+            archive = $archives[$i]; sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $archivePath).Hash.ToLowerInvariant()
+        }
+    }
+    [IO.File]::WriteAllText((Join-Path $imageDir 'MANIFEST.json'), (($entries | ConvertTo-Json -Depth 6) + "`n"), $utf8)
+    [IO.File]::WriteAllText((Join-Path $imageDir 'SOURCE-COMMIT.txt'), "$SourceCommit`n", [Text.Encoding]::ASCII)
+    $envDir = Join-Path $Directory 'deploy/p2-003'
+    [IO.File]::WriteAllText((Join-Path $envDir '.env.example'), "API_IMAGE=remote-ops/api:validator`nGATEWAY_IMAGE=remote-ops/gateway:validator`nFRONTEND_IMAGE=remote-ops/frontend:validator`n", $utf8)
+    New-Item -ItemType Directory -Force -Path (Join-Path $Directory 'extensions') | Out-Null
+    $jarPath = Join-Path $Directory 'extensions/remote-ops-guacamole.jar'
+    New-TestJar -Path $jarPath -SourceCommit $JarSourceCommit
+    $jarHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $jarPath).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText((Join-Path $Directory 'extensions/remote-ops-guacamole.jar.sha256'), "$jarHash  remote-ops-guacamole.jar`n", [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllText((Join-Path $Directory 'SOURCE-COMMIT.txt'), "$SourceCommit`n", [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllText((Join-Path $Directory 'P2-003-DELIVERY-README.md'), "# FE-009 controlled pilot delivery v0.7.0-r1`nRead docs/development/FE-009-runbook.md. FE-010 is not included.`n", $utf8)
+    foreach ($path in @('docs/tasks/FE-009-task.md', 'docs/development/FE-009-runbook.md', 'docs/reports/FE-009-report.md', 'docs/adr/ADR-0058-resource.md', 'docs/adr/ADR-0060-expiry.md')) {
+        $full = Join-Path $Directory $path
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $full) | Out-Null
+        [IO.File]::WriteAllText($full, "FE-009 v0.7.0-r1`n", $utf8)
+    }
+    if ($IncludeSensitiveFile) {
+        $testSecret = 'real-looking-' + 'value-123456'
+        [IO.File]::WriteAllText((Join-Path $envDir 'secret.env'), ('ACCESS_TOKEN=' + $testSecret + "`n"), $utf8)
+    }
+    Write-TestManifestSha -Directory $Directory -Corrupt:$CorruptManifest
+    New-TestZip -Directory $Directory -ZipPath $ZipPath
+}
+
+function Invoke-Validator {
+    param([string]$ZipPath)
+    $ps51 = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $output = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $validator -ZipPath $ZipPath 2>&1 | Out-String); $exit = $LASTEXITCODE }
+    finally { $ErrorActionPreference = $old }
+    return [pscustomobject]@{ Output = $output; ExitCode = $exit }
+}
+
+New-Item -ItemType Directory -Force -Path $root | Out-Null
+try {
+    $sourceCommit = (git -C $repo rev-parse HEAD).Trim()
+    $positiveDir = Join-Path $root 'positive'
+    $positiveZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r1.zip'
+    New-Item -ItemType Directory -Force -Path $positiveDir | Out-Null
+    New-TestPackage -Directory $positiveDir -ZipPath $positiveZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$false -IncludeSensitiveFile:$false
+    $positive = Invoke-Validator -ZipPath $positiveZip
+    if ($positive.ExitCode -ne 0 -or $positive.Output -notmatch 'RESULT: PASS') { throw 'validator positive fixture did not pass' }
+
+    $manifestDir = Join-Path $root 'bad-manifest'
+    $manifestZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r1-bad-manifest.zip'
+    New-Item -ItemType Directory -Force -Path $manifestDir | Out-Null
+    New-TestPackage -Directory $manifestDir -ZipPath $manifestZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$true -IncludeSensitiveFile:$false
+    $badManifest = Invoke-Validator -ZipPath $manifestZip
+    if ($badManifest.ExitCode -eq 0 -or $badManifest.Output -notmatch 'MANIFEST-SHA256 validation failed') { throw 'validator bad MANIFEST-SHA256 fixture was accepted' }
+
+    $sensitiveDir = Join-Path $root 'sensitive'
+    $sensitiveZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r1-sensitive.zip'
+    New-Item -ItemType Directory -Force -Path $sensitiveDir | Out-Null
+    New-TestPackage -Directory $sensitiveDir -ZipPath $sensitiveZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$false -IncludeSensitiveFile:$true
+    $sensitive = Invoke-Validator -ZipPath $sensitiveZip
+    if ($sensitive.ExitCode -eq 0 -or $sensitive.Output -notmatch 'contains sensitive file or content') { throw 'validator sensitive fixture was accepted' }
+
+    $jarDir = Join-Path $root 'bad-jar'
+    $jarZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r1-bad-jar.zip'
+    New-Item -ItemType Directory -Force -Path $jarDir | Out-Null
+    New-TestPackage -Directory $jarDir -ZipPath $jarZip -SourceCommit $sourceCommit -JarSourceCommit ('0' * 40) -CorruptManifest:$false -IncludeSensitiveFile:$false
+    $badJar = Invoke-Validator -ZipPath $jarZip
+    if ($badJar.ExitCode -eq 0 -or $badJar.Output -notmatch 'JAR source commit binding is invalid') { throw 'validator bad JAR fixture was accepted' }
+
+    Write-Output 'RESULT: PASS'
+    Write-Output 'CHECK: FE-009 validator positive and negative MANIFEST-SHA256, sensitive-content and JAR-source gates'
+}
+finally {
+    if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+}

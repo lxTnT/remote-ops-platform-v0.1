@@ -16,6 +16,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($ReleaseFamily -eq 'FE-009' -and $Version -ne '0.7.0-r1') {
+    throw 'FE-009 package version must be 0.7.0-r1'
+}
 if ($ReleaseFamily -in @('FE-005', 'FE-008', 'FE-009') -and [string]::IsNullOrWhiteSpace($FrontendImage)) {
     throw "$ReleaseFamily package requires the formal frontend image path"
 }
@@ -101,6 +104,30 @@ function Assert-NoCrlfDeploymentText {
         for ($index = 1; $index -lt $bytes.Length; $index++) {
             if ($bytes[$index] -eq 10 -and $bytes[$index - 1] -eq 13) { throw "CRLF in deployment file: $($file.FullName)" }
         }
+    }
+}
+
+function Assert-ExtensionJarSourceCommit {
+    param([string]$JarPath, [string]$SourceCommit)
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = $null
+    try {
+        $archive = [IO.Compression.ZipFile]::OpenRead($JarPath)
+        $manifestEntry = @($archive.Entries | Where-Object { $_.FullName -ieq 'META-INF/MANIFEST.MF' })
+        if ($manifestEntry.Count -ne 1) { throw 'Extension JAR source commit binding is invalid' }
+        $reader = New-Object IO.StreamReader($manifestEntry[0].Open(), [Text.Encoding]::UTF8)
+        try { $manifestText = $reader.ReadToEnd() } finally { $reader.Dispose() }
+        $matches = [regex]::Matches($manifestText, '(?im)^RemoteOps-Source-Commit:[ \t\r]*([0-9a-f]{40})[ \t\r]*$')
+        if ($matches.Count -ne 1 -or $matches[0].Groups[1].Value -ne $SourceCommit) {
+            throw 'Extension JAR source commit binding is invalid'
+        }
+    }
+    catch [System.IO.InvalidDataException] {
+        throw 'Extension JAR source commit binding is invalid'
+    }
+    finally {
+        if ($null -ne $archive) { $archive.Dispose() }
     }
 }
 
@@ -267,6 +294,7 @@ try {
     $extensionTarget = Join-Path $stageRoot 'extensions/remote-ops-guacamole.jar'
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $extensionTarget) | Out-Null
     Copy-Item -LiteralPath $jarPath -Destination $extensionTarget -Force
+    Assert-ExtensionJarSourceCommit -JarPath $extensionTarget -SourceCommit $sourceCommit
     $jarSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $extensionTarget).Hash.ToLowerInvariant()
     [IO.File]::WriteAllText((Join-Path $stageRoot 'extensions/remote-ops-guacamole.jar.sha256'), "$jarSha  remote-ops-guacamole.jar`n", [Text.Encoding]::ASCII)
 

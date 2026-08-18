@@ -59,6 +59,7 @@
 - 包内只保留 FE-009 当前任务书、ADR-0058/0060、公司手册、验收报告和必要的历史运行基线；必须排除 FE-010 POC、`docs/project`、evidence、旧执行入口及其他正式 ZIP。
 - FE-010 当前为 `DEFERRED / POC_BLOCKED`，不再作为 FE-009 联合出包门槛；FE-009 包是独立受控试点包，不代表公司环境 PASS。
 - 本轮只验证 FE-009 builder、validator 和 PS5.1 合同，不生成正式 ZIP；正式组包仍须在范围冻结、全部本机门禁通过后执行。
+- No formal ZIP is generated in this round; package validity is decided by the frozen SHA and in-package evidence.
 
 ## 五、公司环境验收
 

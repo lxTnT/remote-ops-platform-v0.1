@@ -16,10 +16,32 @@ $jar = Join-Path $root 'extension.jar'
 $imageDirectory = Join-Path $relativeRoot 'images'
 $outputDirectory = Join-Path $relativeRoot 'output'
 $jarRelative = Join-Path $relativeRoot 'extension.jar'
-$version = '9.9.9-r9'
 $tag = 'fe009-ps51'
+$version = '0.7.0-r1'
+$badJar = Join-Path $root 'extension-bad.jar'
+$badJarRelative = Join-Path $relativeRoot 'extension-bad.jar'
 $sentinel = Join-Path $output "FE-009-remote-ops-v$version.zip"
 $utf8 = New-Object Text.UTF8Encoding($false)
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+function New-TestJar {
+    param([string]$Path, [string]$SourceCommit)
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    $archive = New-Object IO.Compression.ZipArchive($stream, [IO.Compression.ZipArchiveMode]::Create, $false)
+    try {
+        $entry = $archive.CreateEntry('META-INF/MANIFEST.MF')
+        $writer = New-Object IO.StreamWriter($entry.Open(), [Text.Encoding]::ASCII)
+        try {
+            $writer.Write("Manifest-Version: 1.0`r`nRemoteOps-Source-Commit: $SourceCommit`r`n`r`n")
+        }
+        finally { $writer.Dispose() }
+    }
+    finally {
+        $archive.Dispose()
+        $stream.Dispose()
+    }
+}
 
 function New-ImageEntry {
     param(
@@ -75,19 +97,34 @@ try {
     )
     [IO.File]::WriteAllText((Join-Path $images 'MANIFEST.json'), (($entries | ConvertTo-Json -Depth 6) + "`n"), $utf8)
     [IO.File]::WriteAllText((Join-Path $images 'SOURCE-COMMIT.txt'), "$sourceCommit`n", [Text.Encoding]::ASCII)
-    [IO.File]::WriteAllBytes($jar, [Text.Encoding]::ASCII.GetBytes('fixture jar'))
+    New-TestJar -Path $jar -SourceCommit $sourceCommit
+    New-TestJar -Path $badJar -SourceCommit ('0' * 40)
     New-Item -ItemType File -Force -Path $sentinel | Out-Null
 
     $builder = Join-Path $repo 'tools/build-p2-003-package.ps1'
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
+        $wrongVersionResult = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder `
+            -Version '9.9.9-r9' -ReleaseFamily FE-009 -ImageDirectory $imageDirectory -ExtensionJar $jarRelative -ImageTag $tag `
+            -FrontendImage "remote-ops/frontend:$tag" -OutputDirectory $outputDirectory 2>&1 | Out-String)
+        $wrongVersionExitCode = $LASTEXITCODE
+        $badJarResult = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder `
+            -Version $version -ReleaseFamily FE-009 -ImageDirectory $imageDirectory -ExtensionJar $badJarRelative -ImageTag $tag `
+            -FrontendImage "remote-ops/frontend:$tag" -OutputDirectory $outputDirectory 2>&1 | Out-String)
+        $badJarExitCode = $LASTEXITCODE
         $result = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder `
             -Version $version -ReleaseFamily FE-009 -ImageDirectory $imageDirectory -ExtensionJar $jarRelative -ImageTag $tag `
             -FrontendImage "remote-ops/frontend:$tag" -OutputDirectory $outputDirectory 2>&1 | Out-String)
         $exitCode = $LASTEXITCODE
     }
     finally { $ErrorActionPreference = $previousPreference }
+    if ($wrongVersionExitCode -eq 0 -or -not $wrongVersionResult.Contains('FE-009 package version must be 0.7.0-r1')) {
+        throw 'PowerShell 5.1 FE-009 wrong-version regression was not rejected'
+    }
+    if ($badJarExitCode -eq 0 -or -not $badJarResult.Contains('Extension JAR source commit binding is invalid')) {
+        throw 'PowerShell 5.1 FE-009 arbitrary-JAR regression was not rejected'
+    }
     if ($exitCode -eq 0) { throw 'PowerShell 5.1 FE-009 package regression unexpectedly passed' }
     if (-not $result.Contains('final package already exists')) {
         throw "PowerShell 5.1 FE-009 package regression failed before the guarded publish boundary:`n$result"
@@ -98,7 +135,7 @@ try {
         throw 'package regression left a publish transaction directory'
     }
     Write-Output 'RESULT: PASS'
-    Write-Output 'CHECK: Windows PowerShell 5.1 FE-009 package path reaches guarded publish boundary'
+    Write-Output 'CHECK: Windows PowerShell 5.1 FE-009 version, JAR binding and guarded publish contracts'
 }
 finally {
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }

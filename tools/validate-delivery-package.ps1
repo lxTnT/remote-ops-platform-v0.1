@@ -7,11 +7,87 @@ param(
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'P2ImageProvenance.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'P2PackageEnv.psm1') -Force
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $zip = (Resolve-Path -LiteralPath $ZipPath).Path
 $isFe009Package = [IO.Path]::GetFileName($zip) -match '^FE-009-remote-ops-v[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+\.zip$'
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('delivery-package-check-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+
+function Get-PackageFiles {
+    param([string]$Root)
+    return @(Get-ChildItem -LiteralPath $Root -Recurse -File | ForEach-Object {
+        [pscustomobject]@{
+            File = $_
+            Relative = $_.FullName.Substring($Root.Length + 1).Replace('\', '/')
+        }
+    })
+}
+
+function Assert-PackageManifestSha {
+    param([object[]]$PackageFiles)
+    $manifestFiles = @($PackageFiles | Where-Object { $_.Relative -eq 'MANIFEST-SHA256.txt' })
+    if ($manifestFiles.Count -ne 1) { throw 'Delivery ZIP MANIFEST-SHA256 validation failed' }
+    $declared = @{}
+    foreach ($line in @(Get-Content -LiteralPath $manifestFiles[0].File.FullName)) {
+        if ($line -notmatch '^([0-9a-fA-F]{64})  ([^/][^\\]*)$') {
+            throw 'Delivery ZIP MANIFEST-SHA256 validation failed'
+        }
+        $relative = $Matches[2]
+        if ($relative -match '(^|/)\.\.(/|$)' -or $relative -match '\\' -or $declared.ContainsKey($relative)) {
+            throw 'Delivery ZIP MANIFEST-SHA256 validation failed'
+        }
+        $declared[$relative] = $Matches[1].ToLowerInvariant()
+    }
+    $actualFiles = @($PackageFiles | Where-Object { $_.Relative -ne 'MANIFEST-SHA256.txt' })
+    if ($declared.Count -ne $actualFiles.Count) { throw 'Delivery ZIP MANIFEST-SHA256 validation failed' }
+    foreach ($item in $actualFiles) {
+        if (-not $declared.ContainsKey($item.Relative)) { throw 'Delivery ZIP MANIFEST-SHA256 validation failed' }
+        $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $item.File.FullName).Hash.ToLowerInvariant()
+        if ($actualHash -ne $declared[$item.Relative]) { throw 'Delivery ZIP MANIFEST-SHA256 validation failed' }
+    }
+}
+
+function Assert-NoSensitivePackageContent {
+    param([object[]]$PackageFiles)
+    $sensitiveFilePattern = '(^|/)(\.env$|.*\.(pem|key|p12|pfx|jks|crt|cer)$|.*(secret|credential|private-key|id_rsa).*)'
+    if (@($PackageFiles | Where-Object { $_.Relative -match $sensitiveFilePattern }).Count -gt 0) {
+        throw 'Delivery ZIP contains sensitive file or content'
+    }
+    $textExtensions = @('.sh', '.yml', '.yaml', '.conf', '.ps1', '.template', '.json', '.properties', '.xml', '.md', '.txt')
+    $secretValuePattern = '(?im)^\s*(ACCESS_TOKEN|REFRESH_TOKEN|API_KEY|PRIVATE_KEY|PROXMOX_API_TOKEN|MYSQL_ROOT_PASSWORD|MYSQL_PASSWORD)\s*=\s*(?!\$\{|<|CHANGE_ME|REDACTED|EXAMPLE|TEST|DUMMY|NONE)[A-Za-z0-9._~+/=-]{16,}\s*$'
+    foreach ($item in $PackageFiles) {
+        if ($item.File.Extension -notin $textExtensions) { continue }
+        try { $text = [IO.File]::ReadAllText($item.File.FullName) } catch { continue }
+        if ($text -match '-----BEGIN [A-Z ]*PRIVATE KEY-----' -or $text -match $secretValuePattern) {
+            throw 'Delivery ZIP contains sensitive file or content'
+        }
+    }
+}
+
+function Assert-ExtensionJarSourceCommit {
+    param([string]$JarPath, [string]$SourceCommit)
+    $archive = $null
+    try {
+        $archive = [IO.Compression.ZipFile]::OpenRead($JarPath)
+        $manifestEntry = @($archive.Entries | Where-Object { $_.FullName -ieq 'META-INF/MANIFEST.MF' })
+        if ($manifestEntry.Count -ne 1) { throw 'Guacamole extension JAR source commit binding is invalid' }
+        $reader = New-Object IO.StreamReader($manifestEntry[0].Open(), [Text.Encoding]::UTF8)
+        try { $manifestText = $reader.ReadToEnd() } finally { $reader.Dispose() }
+        $matches = [regex]::Matches($manifestText, '(?im)^RemoteOps-Source-Commit:\s*([0-9a-f]{40})\s*$')
+        if ($matches.Count -ne 1 -or $matches[0].Groups[1].Value -ne $SourceCommit) {
+            throw 'Guacamole extension JAR source commit binding is invalid'
+        }
+    }
+    catch [System.IO.InvalidDataException] {
+        throw 'Guacamole extension JAR source commit binding is invalid'
+    }
+    finally {
+        if ($null -ne $archive) { $archive.Dispose() }
+    }
+}
+
 try {
     Expand-Archive -LiteralPath $zip -DestinationPath $tmp
     $textFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File | Where-Object {
@@ -35,6 +111,10 @@ try {
         throw "Delivery ZIP contains nested ZIP files: $($nestedZips.FullName -join ', ')"
     }
 
+    $packageFiles = Get-PackageFiles -Root $tmp
+    Assert-PackageManifestSha -PackageFiles $packageFiles
+    Assert-NoSensitivePackageContent -PackageFiles $packageFiles
+
     $forbiddenProjectDocs = @(Get-ChildItem -LiteralPath $tmp -Recurse -File | Where-Object {
         $_.FullName.Substring($tmp.Length + 1).Replace('\', '/') -like 'docs/project/*'
     })
@@ -43,12 +123,9 @@ try {
     }
 
     if ($isFe009Package) {
-        $packageFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File | ForEach-Object {
-            [pscustomobject]@{
-                File = $_
-                Relative = $_.FullName.Substring($tmp.Length + 1).Replace('\', '/')
-            }
-        })
+        if ([IO.Path]::GetFileName($zip) -ne 'FE-009-remote-ops-v0.7.0-r1.zip') {
+            throw 'FE-009 package version must be 0.7.0-r1'
+        }
         $forbiddenFe009 = @($packageFiles | Where-Object {
             $_.Relative -match '^evidence/' -or
             $_.Relative -match '^docs/(project|knowledge-base)/' -or
@@ -115,6 +192,7 @@ try {
     $declaredJarHash = ((Get-Content -Raw -LiteralPath $jarHashFiles[0].FullName).Trim() -split '\s+')[0].ToLowerInvariant()
     $actualJarHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $jarFiles[0].FullName).Hash.ToLowerInvariant()
     if ($declaredJarHash -ne $actualJarHash) { throw 'Guacamole extension JAR checksum mismatch' }
+    Assert-ExtensionJarSourceCommit -JarPath $jarFiles[0].FullName -SourceCommit $sourceCommit
 
     Write-Output "RESULT: PASS"
     Write-Output "DEPLOYMENT_TEXT_FILE_COUNT=$($textFiles.Count)"
