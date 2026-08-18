@@ -55,16 +55,24 @@ function Assert-NoSensitivePackageContent {
     if (@($PackageFiles | Where-Object { $_.Relative -match $sensitiveFilePattern }).Count -gt 0) {
         throw 'Delivery ZIP contains sensitive file or content'
     }
-    $textExtensions = @('.sh', '.yml', '.yaml', '.conf', '.ps1', '.template', '.json', '.properties', '.xml', '.md', '.txt', '.sql')
+    $textExtensions = @('.sh', '.yml', '.yaml', '.conf', '.ps1', '.template', '.json', '.properties', '.xml', '.md', '.txt', '.sql', '.py', '.ts', '.tsx', '.js', '.jsx', '.java', '.vue', '.toml', '.ini', '.html', '.css')
     $secretValuePattern = '(?im)(?:^|[\s"''])(ACCESS_TOKEN|REFRESH_TOKEN|API_KEY|PRIVATE_KEY|PROXMOX_API_TOKEN|MYSQL_ROOT_PASSWORD|MYSQL_PASSWORD|TOKEN|SECRET|PASSWORD)(?:"|\s)*[:=]\s*["'']?(?!\$\{|<|CHANGE_ME|REDACTED|EXAMPLE|TEST|DUMMY|NONE)[A-Za-z0-9._~+/=-]{16,}'
     foreach ($item in $PackageFiles) {
         $isTextCandidate = $item.File.Extension -in $textExtensions -or $item.File.Name -like '*.env.example' -or $item.File.Name -like 'Dockerfile*' -or [string]::IsNullOrWhiteSpace($item.File.Extension)
-        if (-not $isTextCandidate) { continue }
+        $bytes = [IO.File]::ReadAllBytes($item.File.FullName)
+        $binary = $false
+        $probeLength = [Math]::Min($bytes.Length, 4096)
+        for ($index = 0; $index -lt $probeLength; $index++) {
+            if ($bytes[$index] -eq 0) { $binary = $true; break }
+        }
+        if (-not $isTextCandidate -and $binary) { continue }
         try {
             $strictUtf8 = New-Object Text.UTF8Encoding($false, $true)
-            $text = $strictUtf8.GetString([IO.File]::ReadAllBytes($item.File.FullName))
+            $text = $strictUtf8.GetString($bytes)
+        } catch {
+            if ($isTextCandidate) { throw 'SENSITIVE_SCAN_DECODE_FAILED' }
+            continue
         }
-        catch { continue }
         if ($text -match '-----BEGIN [A-Z ]*PRIVATE KEY-----' -or $text -match $secretValuePattern) {
             throw 'Delivery ZIP contains sensitive file or content'
         }

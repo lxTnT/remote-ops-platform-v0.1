@@ -105,6 +105,10 @@ function New-TestPackage {
         $testSecret = 'real-looking-' + 'token-123456'
         [IO.File]::WriteAllText((Join-Path $Directory 'config.json'), ('{"token":"' + $testSecret + '"}' + "`n"), $utf8)
         [IO.File]::WriteAllText((Join-Path $Directory 'Dockerfile'), ('SECRET=' + $testSecret + "`n"), $utf8)
+        [IO.File]::WriteAllText((Join-Path $Directory 'settings.py'), ('TOKEN = "' + $testSecret + '"' + "`n"), $utf8)
+        [IO.File]::WriteAllText((Join-Path $Directory 'client.ts'), ('const API_KEY = "' + $testSecret + '";' + "`n"), $utf8)
+        [IO.File]::WriteAllText((Join-Path $Directory 'Extension.java'), ('String SECRET = "' + $testSecret + '";' + "`n"), $utf8)
+        [IO.File]::WriteAllText((Join-Path $Directory 'Workspace.vue'), ('const PASSWORD = "' + $testSecret + '";' + "`n"), $utf8)
     }
     Write-TestManifestSha -Directory $Directory -Corrupt:$CorruptManifest
     New-TestZip -Directory $Directory -ZipPath $ZipPath
@@ -156,8 +160,19 @@ try {
     $badJar = Invoke-Validator -ZipPath $jarZip
     if ($badJar.ExitCode -eq 0 -or $badJar.Output -notmatch 'JAR source commit binding is invalid') { throw 'validator bad JAR fixture was accepted' }
 
+    $decodeDir = Join-Path $root 'decode-failure'
+    $decodeZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r1-decode-failure.zip'
+    New-Item -ItemType Directory -Force -Path $decodeDir | Out-Null
+    New-TestPackage -Directory $decodeDir -ZipPath $decodeZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$false -IncludeSensitiveContent:$false
+    [IO.File]::WriteAllBytes((Join-Path $decodeDir 'broken.py'), [byte[]](0xFF, 0xFE, 0x00, 0x01))
+    Remove-Item -LiteralPath $decodeZip -Force
+    Write-TestManifestSha -Directory $decodeDir -Corrupt:$false
+    New-TestZip -Directory $decodeDir -ZipPath $decodeZip
+    $decode = Invoke-Validator -ZipPath $decodeZip
+    if ($decode.ExitCode -eq 0 -or $decode.Output -notmatch 'SENSITIVE_SCAN_DECODE_FAILED') { throw 'validator non-UTF8 text fixture was accepted' }
+
     Write-Output 'RESULT: PASS'
-    Write-Output 'CHECK: FE-009 validator positive, rename and negative MANIFEST-SHA256, sensitive-content and JAR-source gates'
+    Write-Output 'CHECK: FE-009 validator positive, rename, sensitive source extensions, UTF-8 decode and provenance negative gates'
 }
 finally {
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }

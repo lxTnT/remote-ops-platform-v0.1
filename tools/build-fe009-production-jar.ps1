@@ -10,11 +10,13 @@ $head = (git -C $repoRoot rev-parse HEAD).Trim()
 if ($head -notmatch '^[0-9a-f]{40}$') { throw 'Unable to resolve frozen HEAD' }
 if ([string]::IsNullOrWhiteSpace($SourceCommit)) { $SourceCommit = $head }
 if ($SourceCommit -ne $head) { throw 'SourceCommit must equal frozen HEAD' }
+$worktreeStatus = @(git -C $repoRoot status --porcelain --untracked-files=all)
+if ($worktreeStatus.Count -gt 0) { throw 'Frozen worktree must be clean before production JAR build' }
 if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw 'Docker is required for the production JAR build' }
 
 $mountSource = $productionRoot.Replace('\', '/')
 & docker run --rm --mount "type=bind,source=$mountSource,target=/workspace" -w /workspace `
-    maven:3.9-eclipse-temurin-8 mvn -B -q "-Dremoteops.sourceCommit=$head" "-Djar.forceCreation=true" test package
+    maven:3.9-eclipse-temurin-8 mvn -B -q "-Dremoteops.sourceCommit=$head" "-Djar.forceCreation=true" clean test package
 if ($LASTEXITCODE -ne 0) { throw 'Docker Maven production JAR build failed' }
 
 $jarPath = Join-Path $productionRoot 'target/remote-ops-guacamole-extension-0.1.0.jar'

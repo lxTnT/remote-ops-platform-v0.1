@@ -83,6 +83,12 @@ Require $validator 'FE-009 package README must identify' 'FE-009 README validato
 Require $jarBuilder 'remoteops.sourceCommit' 'production JAR frozen source injection'
 Require $jarBuilder 'maven:3.9-eclipse-temurin-8' 'production JAR Docker Maven image'
 Require $jarBuilder 'SourceCommit must equal frozen HEAD' 'production JAR frozen HEAD guard'
+Require $jarBuilder 'Frozen worktree must be clean before production JAR build' 'production JAR clean worktree guard'
+Require $jarBuilder 'clean test package' 'production JAR clean Maven build'
+Require $validator "SENSITIVE_SCAN_DECODE_FAILED" 'strict sensitive scan UTF-8 failure'
+foreach ($extension in @('.py', '.ts', '.tsx', '.js', '.jsx', '.java', '.vue', '.toml', '.ini', '.html', '.css')) {
+    Require $validator ([regex]::Escape($extension)) "sensitive scan extension $extension"
+}
 
 Require $task 'v0\.7\.0-r1' 'independent FE-009 pilot version'
 Require $task 'FE-010.*(deferred|POC_BLOCKED)' 'deferred FE-010 boundary'
@@ -154,6 +160,7 @@ Require-Tracked $taskPath
 Require-Tracked $runbookPath
 Require-Tracked $matrixPath
 Require-Tracked 'tools/test-fe009-validator.ps1'
+Require-Tracked 'tools/test-fe009-production-jar.ps1'
 Require-Tracked 'tools/build-fe009-production-jar.ps1'
 $adr58 = Find-OneRepoFile 'docs/adr' 'ADR-0058-*.md' 'ADR-0058'
 $adr60 = Find-OneRepoFile 'docs/adr' 'ADR-0060-*.md' 'ADR-0060'
