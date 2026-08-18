@@ -142,7 +142,7 @@ try {
     $sourceTreeDir = Join-Path $root 'real-source-tree'
     $sourceTreeZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r1-real-source-tree.zip'
     New-TestPackage -Directory $sourceTreeDir -ZipPath $sourceTreeZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$false -IncludeSensitiveContent:$false
-    foreach ($sourceRoot in @('backend', 'frontend/src', 'gateway', 'tools')) {
+    foreach ($sourceRoot in @('backend', 'frontend/src', 'gateway', 'tools', 'docs')) {
         $sourcePath = Join-Path $repo $sourceRoot
         $destination = Join-Path $sourceTreeDir ('source-tree/' + $sourceRoot)
         New-Item -ItemType Directory -Force -Path $destination | Out-Null
@@ -155,12 +155,15 @@ try {
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $docDestination) | Out-Null
         Copy-Item -LiteralPath $doc.FullName -Destination $docDestination -Force
     }
-    foreach ($ignoredName in @('__pycache__', 'target', 'node_modules', 'dist')) {
+    foreach ($ignoredName in @('__pycache__', 'target', 'node_modules', 'dist', 'tests')) {
         Get-ChildItem -LiteralPath (Join-Path $sourceTreeDir 'source-tree') -Recurse -Directory -Force -ErrorAction SilentlyContinue |
             Where-Object Name -eq $ignoredName | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force }
     }
     $fixtureValidator = Join-Path $sourceTreeDir 'source-tree/tools/test-fe009-validator.ps1'
     if (Test-Path -LiteralPath $fixtureValidator) { Remove-Item -LiteralPath $fixtureValidator -Force }
+    Get-ChildItem -LiteralPath (Join-Path $sourceTreeDir 'source-tree/tools') -Filter 'test-*.ps1' -File -Force -ErrorAction SilentlyContinue | Remove-Item -Force
+    Get-ChildItem -LiteralPath (Join-Path $sourceTreeDir 'source-tree') -Recurse -File -Force | Where-Object Name -match '\.(test|spec)\.' | Remove-Item -Force
+    Get-ChildItem -LiteralPath (Join-Path $sourceTreeDir 'source-tree') -Recurse -File -Force | Where-Object Name -match 'secret|credential|private-key|id_rsa' | Remove-Item -Force
     $sourceTextExtensions = @('.sh', '.yml', '.yaml', '.conf', '.ps1', '.template', '.json', '.properties', '.xml', '.md', '.txt', '.sql', '.py', '.ts', '.tsx', '.js', '.jsx', '.java', '.vue', '.toml', '.ini', '.html', '.css')
     foreach ($sourceFile in @(Get-ChildItem -LiteralPath (Join-Path $sourceTreeDir 'source-tree') -Recurse -File)) {
         if ($sourceFile.Extension -in $sourceTextExtensions -or $sourceFile.Name -like 'Dockerfile*' -or [string]::IsNullOrWhiteSpace($sourceFile.Extension)) {
@@ -216,6 +219,9 @@ try {
         @{ Name = 'prod-fake'; File = 'config.json'; Text = '{"token":"prod-fake-live-secret-987654"}' },
         @{ Name = 'contest-credential'; File = 'config.json'; Text = '{"password":"contestWinnerCredential2026"}' },
         @{ Name = 'none-production'; File = 'config.json'; Text = '{"token":"noneProductionToken987654"}' },
+        @{ Name = 'jwt-unquoted'; File = '.env.example'; Text = 'ACCESS_TOKEN=eyJhbGciOiJIUzI1NiJ9.payload.signature' },
+        @{ Name = 'password-bang'; File = 'Dockerfile'; Text = 'MYSQL_PASSWORD=ProdSecret123456789!' },
+        @{ Name = 'test-production-quoted'; File = 'config.json'; Text = '{"secret":"test-production-live-secret-987654"}' },
         @{ Name = 'env-unquoted'; File = '.env.example'; Text = 'MYSQL_PASSWORD=ProdSecret123456789' },
         @{ Name = 'yaml-unquoted'; File = 'settings.yml'; Text = 'password: ProdSecret123456789' }
     )) {

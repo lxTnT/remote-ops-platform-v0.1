@@ -63,7 +63,10 @@ function Assert-NoSensitivePackageContent {
     $quotedSecretPattern = '(?im)(?:^|[\s"''])(' + $secretKeyPattern + ')(?:"|\s)*[:=]\s*(["''])([A-Za-z0-9._~+/=-]{16,})\2'
     $bareSecretPattern = '(?im)(?:^|[\s"''])(' + $secretKeyPattern + ')(?:"|\s)*[:=]\s*([A-Za-z0-9_~+/=-]{16,})(?=$|[\s#;,])'
     $placeholderPattern = '(?i)^(test|example|placeholder|redacted|change[-_ ]?me|dummy|fake|synthetic|ignored|should[-_ ]?not[-_ ]?return|none|admin[-_ ]?password|operator[-_ ]?password|authorization[-_ ]?code[-_ ]?secret|gateway[-_ ]?secret|control[-_ ]?secret|event[-_ ]?secret|extension[-_ ]?secret|secret[-_ ]?redacted|secret[-_ ]?mapping|password[-_ ]?policy)$'
-    $testFixturePattern = '(?i)^(?:test[-_][a-z0-9._-]+|[a-z0-9]+[-_]secret[-_]test[-_]\d+)$'
+    $quotedSecretPattern = '(?im)(?:^|[\s"''])(ACCESS_TOKEN|REFRESH_TOKEN|API_KEY|PRIVATE_KEY|PROXMOX_API_TOKEN|MYSQL_ROOT_PASSWORD|MYSQL_PASSWORD|TOKEN|SECRET|PASSWORD)(?:"|\s)*[:=]\s*(["''])([^"''\r\n]{16,})\2'
+    $bareSecretPattern = '(?im)(?:^|[\s"''])(ACCESS_TOKEN|REFRESH_TOKEN|API_KEY|PRIVATE_KEY|PROXMOX_API_TOKEN|MYSQL_ROOT_PASSWORD|MYSQL_PASSWORD|TOKEN|SECRET|PASSWORD)(?:"|\s)*[:=]\s*([^\r\n\s#;,"'']{16,})(?=$|[\s#;,])'
+    $controlledTestPathPattern = '(^|/)source-tree/(backend|gateway)/tests/|(^|/)source-tree/tools/test-'
+    $controlledTestPlaceholderPattern = '(?i)^(should-not-return|gateway-secret-test-01|control-secret-test-02|event-secret-test-03|extension-secret-test-04|admin-password|operator-password|Admin-Password-123!|Operator-Password-123!|Wrong-Password-123!|New-Admin-Password-456!|authorization-code-secret|synthetic-secret|synthetic-secret-mapping|secret-redacted|base-redacted|not-a-real-secret|do-not-expose-other|do-not-expose|sqlite://ignored)$'
     foreach ($item in $PackageFiles) {
         $isTextCandidate = $item.File.Extension -in $textExtensions -or $item.File.Name -like '*.env.example' -or $item.File.Name -like 'Dockerfile*' -or [string]::IsNullOrWhiteSpace($item.File.Extension)
         $bytes = [IO.File]::ReadAllBytes($item.File.FullName)
@@ -86,7 +89,9 @@ function Assert-NoSensitivePackageContent {
         $secretMatches = @([regex]::Matches($text, $quotedSecretPattern)) + @([regex]::Matches($text, $bareSecretPattern))
         foreach ($match in $secretMatches) {
             $value = if ($match.Groups.Count -gt 3 -and $match.Groups[3].Success) { $match.Groups[3].Value } else { $match.Groups[2].Value }
-            if ($value -notmatch $placeholderPattern -and $value -notmatch $testFixturePattern) {
+            $isVariableReference = $value -match '^\$\{[A-Za-z_][A-Za-z0-9_]*\}$' -or $value -match '^[A-Za-z_][A-Za-z0-9_]*\([^\r\n]*\)$'
+            $dotCount = @($value.ToCharArray() | Where-Object { $_ -eq '.' }).Count
+            if (-not $isVariableReference -and -not ($dotCount -eq 1 -and $value -match '^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*$') -and $value -notmatch $placeholderPattern -and -not ($item.Relative -match $controlledTestPathPattern -and $value -match $controlledTestPlaceholderPattern)) {
                 throw 'Delivery ZIP contains sensitive file or content'
             }
         }
