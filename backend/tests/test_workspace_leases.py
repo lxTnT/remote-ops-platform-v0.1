@@ -955,6 +955,34 @@ def test_complete_release_ignores_historical_dead_letter_outside_current_fence(
     assert completed.status == WorkspaceLeaseStatus.FORCE_RELEASED
 
 
+def test_incomplete_current_release_fence_fails_closed(workspace_db) -> None:
+    operator, admin, environment, instance, _ = _seed(workspace_db)
+    now = utcnow()
+    with workspace_db() as session:
+        lease = WorkspaceLease(
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.RELEASING,
+            started_at=now - timedelta(minutes=20),
+            expected_end_at=now + timedelta(hours=1),
+            release_generation=12,
+            force_release_requested=True,
+        )
+        instance.status = WorkspaceInstanceStatus.RELEASING
+        session.add(lease)
+        session.commit()
+        lease_id = lease.id
+
+    with workspace_db() as session:
+        with pytest.raises(AppError) as error:
+            complete_release(session, lease_id, actor_user_id=admin.id)
+        assert error.value.code == "GUACAMOLE_REVOKE_PENDING"
+        session.rollback()
+        pending = session.get(WorkspaceLease, lease_id)
+        assert pending is not None and pending.status == WorkspaceLeaseStatus.RELEASING
+
+
 def test_service_state_transitions_are_idempotent(workspace_db) -> None:
     operator, admin, environment, instance, _ = _seed(workspace_db)
     del admin

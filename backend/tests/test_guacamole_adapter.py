@@ -906,11 +906,13 @@ def test_disconnect_then_release_completes_releasing_lease(guacamole_db) -> None
         assert "GUACAMOLE_SESSION_DISCONNECTED" in actions
 
 
+@pytest.mark.parametrize("iteration", range(20))
 def test_reconnect_cleanup_dead_letter_does_not_block_current_release(
-    guacamole_db,
+    guacamole_db, iteration: int
 ) -> None:
     """The company sequence must not leave the lease permanently RELEASING."""
 
+    assert iteration >= 0
     operator, _other, _admin, environment, instance = _seed(guacamole_db)
     provider = FakeGuacamoleProvider()
     with _app(guacamole_db, user=operator, provider=provider, event_authorized=True) as client:
@@ -959,7 +961,7 @@ def test_reconnect_cleanup_dead_letter_does_not_block_current_release(
         assert released.status_code == 200
         assert released.json()["status"] == "RELEASING"
 
-        for _ in range(3):
+        for _ in range(20):
             with guacamole_db() as session:
                 delivered = run_revoke_once(
                     session,
