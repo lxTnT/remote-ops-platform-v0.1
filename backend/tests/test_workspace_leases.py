@@ -902,6 +902,58 @@ def test_release_with_active_session_waits_in_releasing(workspace_db) -> None:
         assert acquired_again.status_code == 201
 
 
+def test_complete_release_ignores_historical_dead_letter_outside_current_fence(
+    workspace_db,
+) -> None:
+    """A previous reconnect cleanup failure must not strand a later release."""
+
+    operator, admin, environment, instance, _ = _seed(workspace_db)
+    now = utcnow()
+    with workspace_db() as session:
+        lease = WorkspaceLease(
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.RELEASING,
+            started_at=now - timedelta(hours=1),
+            expected_end_at=now + timedelta(hours=1),
+            release_generation=3,
+            force_release_requested=True,
+        )
+        session.add(lease)
+        session.flush()
+        session.add_all(
+            [
+                GuacamoleRevokeOutbox(
+                    lease_id=lease.id,
+                    launch_reference="historical-launch",
+                    reason="NEW_SESSION_AFTER_DISCONNECT",
+                    status="DEAD_LETTER",
+                    next_attempt_at=now,
+                    required_for_release=False,
+                    release_generation=2,
+                ),
+                GuacamoleRevokeOutbox(
+                    lease_id=lease.id,
+                    launch_reference="current-release-launch",
+                    reason="FORCE_RELEASED",
+                    status="SUCCEEDED",
+                    next_attempt_at=now,
+                    required_for_release=True,
+                    release_generation=3,
+                    delivered_at=now,
+                ),
+            ]
+        )
+        instance.status = WorkspaceInstanceStatus.RELEASING
+        session.commit()
+
+    with workspace_db() as session:
+        completed = complete_release(session, lease.id, actor_user_id=admin.id)
+
+    assert completed.status == WorkspaceLeaseStatus.FORCE_RELEASED
+
+
 def test_service_state_transitions_are_idempotent(workspace_db) -> None:
     operator, admin, environment, instance, _ = _seed(workspace_db)
     del admin

@@ -906,6 +906,83 @@ def test_disconnect_then_release_completes_releasing_lease(guacamole_db) -> None
         assert "GUACAMOLE_SESSION_DISCONNECTED" in actions
 
 
+def test_reconnect_cleanup_dead_letter_is_rearmed_by_current_release(
+    guacamole_db,
+) -> None:
+    """The company sequence must not leave the lease permanently RELEASING."""
+
+    operator, _other, _admin, environment, instance = _seed(guacamole_db)
+    provider = FakeGuacamoleProvider()
+    with _app(guacamole_db, user=operator, provider=provider, event_authorized=True) as client:
+        lease = _acquire(client, environment.id)
+        first = _launch(client, str(lease["id"])).json()
+        assert (
+            _connect(client, first, instance.guacamole_connection_id, "reconnect-old").status_code
+            == 200
+        )
+        assert client.post(
+            f"/api/v1/leases/{lease['id']}/disconnect",
+            json={"idempotency_key": "disconnect-old"},
+        ).status_code == 200
+        assert client.post(
+            "/api/v1/guacamole/events/disconnect",
+            json={"lease_id": lease["id"], "guacamole_session_id": "reconnect-old"},
+        ).status_code == 200
+
+        provider.failures[str(first["launch_reference"])] = GuacamoleFailureReason.CONFLICT
+        with guacamole_db() as session:
+            run_revoke_once(
+                session,
+                provider,
+                settings=Settings(database_url="sqlite:///ignored"),
+            )
+            failed = session.scalar(
+                select(GuacamoleRevokeOutbox).where(
+                    GuacamoleRevokeOutbox.launch_reference == str(first["launch_reference"])
+                )
+            )
+            assert failed is not None and failed.status == "DEAD_LETTER"
+            session.rollback()
+
+        second = _launch(client, str(lease["id"]), "reconnect-new").json()
+        assert second["launch_reference"] != first["launch_reference"]
+        assert (
+            _connect(client, second, instance.guacamole_connection_id, "reconnect-new").status_code
+            == 200
+        )
+        assert client.post(
+            "/api/v1/guacamole/events/disconnect",
+            json={"lease_id": lease["id"], "guacamole_session_id": "reconnect-new"},
+        ).status_code == 200
+        provider.failures.pop(str(first["launch_reference"]), None)
+        released = client.post(f"/api/v1/leases/{lease['id']}/release")
+        assert released.status_code == 200
+        assert released.json()["status"] == "RELEASING"
+
+        for _ in range(3):
+            with guacamole_db() as session:
+                delivered = run_revoke_once(
+                    session,
+                    provider,
+                    settings=Settings(database_url="sqlite:///ignored"),
+                )
+            if delivered is None:
+                break
+
+    with guacamole_db() as session:
+        completed = session.get(WorkspaceLease, uuid.UUID(str(lease["id"])))
+        assert completed is not None and completed.status == WorkspaceLeaseStatus.RELEASED
+        rows = session.scalars(
+            select(GuacamoleRevokeOutbox).where(GuacamoleRevokeOutbox.lease_id == completed.id)
+        ).all()
+        historical = next(row for row in rows if row.launch_reference == first["launch_reference"])
+        current = next(row for row in rows if row.launch_reference == second["launch_reference"])
+        assert historical.status == "DEAD_LETTER"
+        assert historical.required_for_release is False
+        assert current.status == "SUCCEEDED"
+        assert current.required_for_release is True
+
+
 @pytest.mark.parametrize("disconnect_first", [True, False])
 def test_force_release_completes_only_after_revoke_and_disconnect(
     guacamole_db, disconnect_first: bool

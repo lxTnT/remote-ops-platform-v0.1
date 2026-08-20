@@ -994,6 +994,10 @@ def release_lease(
         lease.force_release_requested = force
         lease.last_activity_at = now
         lease.version += 1
+        # The version increment is the release fence.  Revoke rows discovered
+        # during this transition are marked with this generation so unrelated
+        # historical housekeeping cannot hold the new release hostage.
+        lease.release_generation = lease.version
         active_session = _active_session_exists(session, lease.id)
         external_session_may_exist = active_session or _external_session_may_exist(
             session, lease.id
@@ -1016,6 +1020,8 @@ def release_lease(
                 reason=revoke_reason,
                 cancel_connected=True,
                 preserve_committed_handoff=external_session_may_exist,
+                required_for_release=True,
+                release_generation=lease.release_generation,
             )
         elif external_session_may_exist:
             from app.guacamole.service import cancel_guacamole_facts
@@ -1026,6 +1032,8 @@ def release_lease(
                 reason=revoke_reason,
                 cancel_connected=True,
                 preserve_committed_handoff=True,
+                required_for_release=True,
+                release_generation=lease.release_generation,
             )
         if external_session_may_exist:
             lease.status = WorkspaceLeaseStatus.RELEASING
@@ -1309,11 +1317,15 @@ def complete_release(
         return lease
     if lease.status != WorkspaceLeaseStatus.RELEASING:
         raise AppError("LEASE_STATE_CONFLICT", "Lease is not waiting for release", status_code=409)
-    revoke_statuses = list(
-        session.scalars(
-            select(GuacamoleRevokeOutbox.status).where(GuacamoleRevokeOutbox.lease_id == lease.id)
-        ).all()
+    revoke_query = select(GuacamoleRevokeOutbox.status).where(
+        GuacamoleRevokeOutbox.lease_id == lease.id
     )
+    if lease.release_generation is not None:
+        revoke_query = revoke_query.where(
+            GuacamoleRevokeOutbox.required_for_release.is_(True),
+            GuacamoleRevokeOutbox.release_generation == lease.release_generation,
+        )
+    revoke_statuses = list(session.scalars(revoke_query).all())
     if not revoke_statuses:
         if without_disconnect_witness:
             raise AppError(
@@ -1392,11 +1404,18 @@ def complete_release(
 def force_release_revoke_delivered(session: Session, lease_id: UUID) -> bool:
     """Require durable Gateway acknowledgement before freeing a force-released slot."""
 
-    statuses = list(
-        session.scalars(
-            select(GuacamoleRevokeOutbox.status).where(GuacamoleRevokeOutbox.lease_id == lease_id)
-        ).all()
+    lease = session.get(WorkspaceLease, lease_id)
+    if lease is None:
+        return False
+    revoke_query = select(GuacamoleRevokeOutbox.status).where(
+        GuacamoleRevokeOutbox.lease_id == lease_id
     )
+    if lease.release_generation is not None:
+        revoke_query = revoke_query.where(
+            GuacamoleRevokeOutbox.required_for_release.is_(True),
+            GuacamoleRevokeOutbox.release_generation == lease.release_generation,
+        )
+    statuses = list(session.scalars(revoke_query).all())
     return bool(statuses) and all(status == "SUCCEEDED" for status in statuses)
 
 

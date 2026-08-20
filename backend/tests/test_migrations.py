@@ -62,7 +62,19 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
         lease_columns = {
             column["name"] for column in inspect(engine).get_columns("workspace_leases")
         }
-        assert {"disconnect_requested_at", "disconnect_request_key_hash"} <= lease_columns
+        assert {
+            "disconnect_requested_at",
+            "disconnect_request_key_hash",
+            "release_generation",
+        } <= lease_columns
+        revoke_columns = {
+            column["name"] for column in inspect(engine).get_columns("guacamole_revoke_outbox")
+        }
+        assert {
+            "required_for_release",
+            "release_generation",
+            "rearm_count",
+        } <= revoke_columns
         assert {
             "reuse_status",
             "reuse_verified_at",
@@ -72,7 +84,7 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "20260814_0016"
+                == "20260820_0017"
             )
     finally:
         engine.dispose()
@@ -133,7 +145,7 @@ def test_upgrade_downgrade_and_reupgrade_on_live_mysql() -> None:
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "20260814_0016"
+                == "20260820_0017"
             )
     finally:
         engine.dispose()

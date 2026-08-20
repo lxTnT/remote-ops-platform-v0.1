@@ -605,6 +605,11 @@ class WorkspaceLease(TimestampMixin, Base):
         Boolean, nullable=False, default=False, server_default="0"
     )
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    # Monotonic fence for the currently active release transition.  Older
+    # leases may remain NULL until their next release; this keeps the
+    # migration additive while allowing the completion gate to distinguish
+    # current revokes from historical housekeeping.
+    release_generation: Mapped[int | None] = mapped_column(Integer)
 
     workspace_instance: Mapped[WorkspaceInstance] = relationship(back_populates="leases")
     remote_environment: Mapped[RemoteEnvironment] = relationship(back_populates="leases")
@@ -837,6 +842,13 @@ class GuacamoleRevokeOutbox(Base):
         DATETIME(fsp=6), nullable=False, default=utcnow, server_default=CurrentTimestamp6()
     )
     delivered_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    # A revoke is counted by a release only when it belongs to that release's
+    # durable fence.  Existing rows default to historical housekeeping.
+    required_for_release: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    release_generation: Mapped[int | None] = mapped_column(Integer)
+    rearm_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
 
 class P2_003EReadinessGate(Base):
