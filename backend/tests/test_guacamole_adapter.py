@@ -906,7 +906,7 @@ def test_disconnect_then_release_completes_releasing_lease(guacamole_db) -> None
         assert "GUACAMOLE_SESSION_DISCONNECTED" in actions
 
 
-def test_reconnect_cleanup_dead_letter_is_rearmed_by_current_release(
+def test_reconnect_cleanup_dead_letter_does_not_block_current_release(
     guacamole_db,
 ) -> None:
     """The company sequence must not leave the lease permanently RELEASING."""
