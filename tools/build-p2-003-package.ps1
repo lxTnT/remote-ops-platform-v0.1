@@ -201,7 +201,7 @@ try {
     }
     if ($ReleaseFamily -eq 'FE-009') {
         Copy-TrackedFilesByPattern 'docs/tasks' 'FE-009-*.md'
-        Copy-TrackedFilesByPattern 'docs/tasks' 'FE-009A-*.md'
+        Copy-DocsByPattern 'docs/tasks' 'FE-009A-*.md'
         Copy-DocsByPattern 'docs/development' 'FE-009A-*.md'
         Copy-DocsByPattern 'docs/reports' 'FE-009-*.md'
         Copy-DocsByPattern 'docs/reports' 'FE-009A-*.md'

@@ -109,6 +109,10 @@ try {
             -Version '0.7.0-r1' -ReleaseFamily FE-009 -ImageDirectory $imageDirectory -ExtensionJar $jarRelative -ImageTag $tag `
             -FrontendImage "remote-ops/frontend:$tag" -OutputDirectory $outputDirectory 2>&1 | Out-String)
         $wrongVersionExitCode = $LASTEXITCODE
+        $arbitraryVersionResult = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder `
+            -Version '9.9.9-r9' -ReleaseFamily FE-009 -ImageDirectory $imageDirectory -ExtensionJar $jarRelative -ImageTag $tag `
+            -FrontendImage "remote-ops/frontend:$tag" -OutputDirectory $outputDirectory 2>&1 | Out-String)
+        $arbitraryVersionExitCode = $LASTEXITCODE
         $badJarResult = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder `
             -Version $version -ReleaseFamily FE-009 -ImageDirectory $imageDirectory -ExtensionJar $badJarRelative -ImageTag $tag `
             -FrontendImage "remote-ops/frontend:$tag" -OutputDirectory $outputDirectory 2>&1 | Out-String)
@@ -121,6 +125,9 @@ try {
     finally { $ErrorActionPreference = $previousPreference }
     if ($wrongVersionExitCode -eq 0 -or -not $wrongVersionResult.Contains('FE-009 package version must be 0.7.0-r2')) {
         throw 'PowerShell 5.1 FE-009 wrong-version regression was not rejected'
+    }
+    if ($arbitraryVersionExitCode -eq 0 -or -not $arbitraryVersionResult.Contains('FE-009 package version must be 0.7.0-r2')) {
+        throw 'PowerShell 5.1 FE-009 arbitrary-version regression was not rejected'
     }
     if ($badJarExitCode -eq 0 -or -not $badJarResult.Contains('Extension JAR source commit binding is invalid')) {
         throw 'PowerShell 5.1 FE-009 arbitrary-JAR regression was not rejected'

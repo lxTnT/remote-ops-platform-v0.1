@@ -128,6 +128,7 @@ Require $validatorTest 'duplicate' 'validator duplicate FE-009A document negativ
 Require $validatorTest 'wrong-version' 'validator wrong version negative fixture'
 Require $packageTest "\$version = '0\.7\.0-r2'" 'PS5.1 r2 builder fixture'
 Require $packageTest '0\.7\.0-r1' 'PS5.1 r1 wrong-version negative fixture'
+Require $packageTest '9\.9\.9-r9' 'PS5.1 arbitrary wrong-version negative fixture'
 
 Require $task 'v0\.7\.0-r2' 'FE-009A candidate version'
 Require $task 'FE-010.*(deferred|POC_BLOCKED)' 'deferred FE-010 boundary'

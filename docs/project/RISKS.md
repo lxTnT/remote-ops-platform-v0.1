@@ -85,13 +85,13 @@
 | R-077 | API 手动同步必然 503，用户误以为同步故障 | 中 | 中 | Feishu Secret 仅在 sync-worker，API/前端仍暴露即时触发路径 | r11 页面无手动入口、API 固定 `SYNC_WORKER_ONLY`/409、受控 `sync-now` 成功 | CLOSED |
 | R-078 | 纯失败租约被 UI 误显示为断开中 | 中 | 中 | 首次 handoff 无 connect 事实时进入 RELEASING，但页面语义可能与用户主动断开混淆 | r11 真实失败租约显示“释放中（自动清理）”且最终终态收敛，无“断开中”误标 | CLOSED |
 | R-079 | Phase 3 持续无版本改动前端导致试点指标不可归因 | 中 | 高 | 不同医院或用户使用不同且未记录的页面版本，耗时、失败率、满意度和培训成本不可直接比较 | FE-008 十家试点均使用同一 r1，样本边界和聚合指标已回传；后续扩展仍需单独绑定版本 | CLOSED |
-| R-080 | 实例管理界面缺少创建/编辑/重绑定入口 | 低 | 中 | 公司当前通过受控 API/CLI 完成实例操作，管理员页面无法覆盖完整配置生命周期 | FE-009 本机资源页已覆盖创建/编辑/重绑定、刷新和权限边界；公司浏览器和现场重绑定仍按 `v0.7.0-r1` 独立包复验 | FOLLOW_UP |
-| R-081 | 多连接 Guacamole catalog 尚未纳入 readiness fixture | 低 | 中 | 当前 fixture 仅覆盖单连接；多连接目录可能在 reload/fresh gate 或负向校验时出现遗漏 | FE-009 本机 inventory、原子 upsert、Java 多连接和负向门禁已完成；公司多连接 reload/fresh gate 仍待独立包复验 | FOLLOW_UP |
-| R-082 | POOL 共享池缺少创建 API 与前端入口 | 高 | 高 | 10 家试点采用 dedicated-instance，POOL 模式未完成创建、分配、清理和并发证据 | FE-009 本机 API/资源页、禁用池准备、释放后 CLEANUP_REQUIRED 和人工复用确认已完成；公司并发/清理/再分配仍待独立包复验 | FOLLOW_UP |
+| R-080 | 实例管理界面缺少创建/编辑/重绑定入口 | 低 | 中 | 公司当前通过受控 API/CLI 完成实例操作，管理员页面无法覆盖完整配置生命周期 | FE-009A 本机资源页已覆盖创建/编辑/重绑定、刷新和权限边界；公司浏览器和现场重绑定仍按 `v0.7.0-r2` 独立包复验 | FOLLOW_UP |
+| R-081 | 多连接 Guacamole catalog 尚未纳入 readiness fixture | 低 | 中 | 当前 fixture 仅覆盖单连接；多连接目录可能在 reload/fresh gate 或负向校验时出现遗漏 | FE-009A 本机 inventory、原子 upsert、Java 多连接和负向门禁已完成；公司多连接 reload/fresh gate 仍待独立包复验 | FOLLOW_UP |
+| R-082 | POOL 共享池缺少创建 API 与前端入口 | 高 | 高 | 10 家试点采用 dedicated-instance，POOL 模式未完成创建、分配、清理和并发证据 | FE-009A 本机 API/资源页、禁用池准备、释放后 CLEANUP_REQUIRED 和人工复用确认已完成；公司并发/清理/再分配仍待独立包复验 | FOLLOW_UP |
 | R-083 | 参与者 tunnel 事件被误当成主租约断开 | 高 | 高 | 现有 Listener 没有租约持有人/控制者/观察者角色，参与者退出或角色重连可能错误改变租约状态 | FE-010先做真实join POC；事件合同强制按角色和共享连接分类，participant close只更新参与关系，租约终止才关闭全部 | OPEN |
 | R-084 | 占用人身份在普通用户之间过度暴露 | 中 | 高 | 当前没有医院级用户授权关系，直接返回用户对象可能泄露UUID、账号、联系方式或原因 | 仅返回平台显示名称、角色和占用时间；禁止ID/账号/联系方式/原因/连接参数；用接口与日志敏感扫描守门 | OPEN |
 | R-085 | 控制权交接出现双控制、旧授权重放或能力放大 | 高 | 高 | 前端禁键、乱序事件或先启用新控制者可能形成双输入窗口；复制连接参数还可能开放未批准通道 | 单调control epoch、数据库原子更新、旧可写tunnel关闭见证先于新ticket、受控能力继承、旧/跨用户/跨租约负测和失败回滚 | OPEN |
-| R-086 | FE-008-DEF-01 到期租约扫描与 RELEASING 收口在现场未形成可观测终态 | 高 | 高 | 公司回传出现过期 DISCONNECTED 无 `LEASE_EXPIRED`/扫描证据，RELEASING 长期占用实例 | FE-009-04A 增加固定扫描计数、统一 worker 配置和有界无会话收口；活动/外部事实或未成功 revoke 继续 RELEASING；用 `FE-009 v0.7.0-r1` 独立包现场复验 | FOLLOW_UP |
+| R-086 | FE-008-DEF-01 到期租约扫描与 RELEASING 收口在现场未形成可观测终态 | 高 | 高 | 公司回传出现过期 DISCONNECTED 无 `LEASE_EXPIRED`/扫描证据，RELEASING 长期占用实例 | FE-009A 增加固定扫描计数、统一 worker 配置和有界无会话收口；活动/外部事实或未成功 revoke 继续 RELEASING；用 `v0.7.0-r2` 独立包现场复验 | FOLLOW_UP |
 
 说明：R-057～R-060 属于 FE-004C 的历史风险记录，已由 R-061～R-064 接续管理；历史记录不表示已关闭。R-067～R-078 已由 r8～r11 的连续公司证据收敛，并以 r11 最终浏览器、运行兜底和回滚矩阵作为关闭依据。其他风险仍须按各自触发条件单独评审。
 

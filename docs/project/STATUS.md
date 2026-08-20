@@ -67,7 +67,7 @@
 
 1. 保留 FE-008 v0.6.0-r1 作为固定基线，不因本次验收凭证提交重打包；后续代码或包内执行内容变化才重新冻结/组包。
 2. 将 10 家固定模式试点的聚合指标和问题清单作为 Phase 3 评估输入，形成是否扩展到 100 家的独立决策；不把 dedicated-instance 结果外推为 POOL 模式已验收。
-3. FE-009 范围和 ADR-0058/0060 已冻结：资源/API→多连接 catalog→POOL 复用→管理员页面及 FE-008-DEF-01 到期扫描/RELEASING 安全收口均已完成本机实现；`v0.7.0-r1` 独立受控试点 builder/validator/PS5.1 合同已纳入冻结范围，包级有效性以冻结 SHA 和包内证据判定。
+3. FE-009A 范围和 ADR-0058/0060/0061 已冻结：资源/API→多连接 catalog→POOL 复用→管理员页面、到期扫描/RELEASING 安全收口和重连撤销代际均已完成本机实现；`v0.7.0-r2` 独立受控试点 builder/validator/PS5.1 合同已纳入冻结范围，包级有效性以冻结 SHA 和包内证据判定。
 4. FE-010 范围和 ADR-0059 保留为后续设计，但因 Guacamole 同连接 join/控制交接 POC 架构阻断延期为 `deferred / POC_BLOCKED`；不进入 FE-009 包、不修改 FE-009 运行代码。FE-010 重新启动必须另行解除 POC 阻断并复核发布边界。
 5. `ROLLBACK_REDEPLOY` 因本轮无失败保持 `PENDING`；如要关闭该证据，另安排一次受控演练并使用独立回传，不伪造本轮结果。
 6. 用户管理权限另行立项，不作为本轮 FE-008 的阻塞条件；正式网络准入、P2-002、证书例外和其他独立 FOLLOW_UP 仍按各自台账跟踪。
@@ -79,7 +79,7 @@
 Phase 3 固定模式试点无立即阻塞；以下正式联调和独立 FOLLOW_UP 仍需按各自台账处理：
 
 
-- FE-009 本机实现与离线/数据库/Java门禁及独立组包合同已完成；公司现场证据保持 PENDING，FE-008-DEF-01 需用 `FE-009 v0.7.0-r1` 独立包复验。包级有效性以冻结 SHA、包内 SOURCE-COMMIT、MANIFEST-SHA256、JAR/image SHA 和 validator 结果判定。
+- FE-009A 本机实现与发布合同已完成，状态为 `LOCAL_GATES_PASS / PACKAGE_BUILDER_READY / COMPANY_PENDING`；公司现场证据保持 PENDING，FE-008-DEF-01 与重连释放固定序列需用 `v0.7.0-r2` 独立包复验。包级有效性以冻结 SHA、包内 SOURCE-COMMIT、MANIFEST-SHA256、JAR/image SHA 和 validator 结果判定。
 - FE-010 因 Guacamole 同连接 join、服务端只读、五秒独占控制交接 POC 架构阻断保持 `deferred / POC_BLOCKED`；不进入 FE-009 包、不修改 FE-009 运行代码。
 - Ubuntu与Windows VM的管理地址、访问方式由执行人员安全获取，不写入Git。
 - 正式上架换IP后的NTP、RDP、Guacamole和网络权限复验。
