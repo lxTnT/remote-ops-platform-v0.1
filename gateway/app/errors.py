@@ -87,7 +87,17 @@ def register_error_handlers(app: FastAPI) -> None:
         return error_response(exc.status_code, exc.code, exc.message)
 
     @app.exception_handler(RequestValidationError)
-    async def handle_validation(_request: Request, _exc: RequestValidationError) -> JSONResponse:
+    async def handle_validation(request: Request, _exc: RequestValidationError) -> JSONResponse:
+        # The revoke seam deliberately collapses malformed payloads into the
+        # same fixed conflict as other unsafe revoke attempts.  This prevents
+        # callers from using FastAPI's 422 details as an oracle while leaving
+        # strict validation and 422 semantics intact for every other route.
+        if request.url.path == "/v1/launches/revoke":
+            return error_response(
+                409,
+                "GUACAMOLE_SESSION_CONFLICT",
+                "Guacamole session conflicts",
+            )
         return error_response(422, "VALIDATION_ERROR", "Request validation failed")
 
     @app.exception_handler(StarletteHTTPException)

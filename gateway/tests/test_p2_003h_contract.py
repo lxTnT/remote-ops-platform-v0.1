@@ -366,8 +366,14 @@ def test_revoke_http_is_idempotent_only_for_same_lease_and_reference() -> None:
         json={"lease_id": str(lease_id), "launch_reference": launch_reference},
         headers=headers,
     )
+    strict_other_route = client.post(
+        "/v1/launches",
+        json={},
+        headers=headers,
+    )
 
     assert first.status_code == 200
     assert replay.status_code == 200
     assert wrong_lease.status_code == 409
     assert malformed.status_code == 409
+    assert strict_other_route.status_code == 422
