@@ -329,6 +329,8 @@ typecheck/lint/format/build 均通过；管理员当前占用入口复用既有�
 
 ## FE-009A 当前状态（2026-08-20）
 
+台账状态：`PENDING`（本机实现与回归已完成，真实 MySQL/Java/Compose、公司现场和发布回滚证据未取得）。
+
 公司 r1 回传的固定重连释放序列稳定产生历史 `NEW_SESSION_AFTER_DISCONNECT` revoke
 `DEAD_LETTER`；当前释放即使已送达，仍因“所有历史 revoke 均须成功”的判定永久停留
 `RELEASING`，管理员 force-release 也不能恢复。现场通过直接修改数据库恢复只作为缺陷证据，
@@ -344,7 +346,7 @@ FE-009A 审查修复已完成受控本机切片：0017/0018 downgrade 保留 rel
 保持 fail-closed。管理员响应/审计摘要不返回内部 release generation；Gateway revoke malformed 固定
 409，其他接口仍严格 422；运行态实例 PATCH 固定冲突，前端禁用对应状态选择。固定序列已由本机 worker
 seam 参数化循环 20 次，并补当前 fence 不完整负向与 retry 并发回归。本机 Backend `271 passed / 11 skipped / 5 warnings`、
-Gateway `71 passed / 2 skipped`、Frontend `15 files / 111 passed`，相关 ruff check、mypy、typecheck、lint、format check、
-build 均通过；全量 ruff format 仍有既有基线文件漂移，未重排无关文件。本机 Docker/Compose CLI 可见但 Docker Linux
+Gateway `74 passed / 2 skipped`、Frontend `15 files / 113 passed`，相关 ruff check、mypy、typecheck、lint、format check、
+build 均通过；本任务涉及文件的 ruff format 已通过，全量仅剩无关历史迁移 `0014/0015` 的格式漂移，未重排无关文件。本机 Docker/Compose CLI 可见但 Docker Linux
 daemon 未运行，Java/Maven 不可用；真实 MySQL 8.4、Java/Compose 运行时、公司浏览器/Guacamole/RDP 和 rollback
 证据仍待最终门禁。不得生成正式 ZIP 或标记公司 PASS。
