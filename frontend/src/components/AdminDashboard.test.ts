@@ -659,7 +659,6 @@ describe('AdminDashboard', () => {
     }
     const getReleaseRecovery = vi.fn().mockResolvedValue({
       lease_status: 'RELEASING',
-      release_generation: 3,
       release_delivery_status: 'FAILED',
       blocker_reason: 'REVOKE_DEAD_LETTER',
       required_count: 1,
@@ -671,7 +670,6 @@ describe('AdminDashboard', () => {
     })
     const retryReleaseRecovery = vi.fn().mockResolvedValue({
       lease_status: 'RELEASING',
-      release_generation: 3,
       release_delivery_status: 'REVOKE_PENDING',
       blocker_reason: 'REVOKE_PENDING',
       required_count: 1,

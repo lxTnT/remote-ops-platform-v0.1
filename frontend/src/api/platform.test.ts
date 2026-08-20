@@ -253,7 +253,6 @@ describe('platform API session handling', () => {
       status: 200,
       json: async () => ({
         lease_status: 'RELEASING',
-        release_generation: 2,
         release_delivery_status: 'FAILED',
         blocker_reason: 'REVOKE_DEAD_LETTER',
         required_count: 1,

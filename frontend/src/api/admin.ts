@@ -82,7 +82,6 @@ export type AdminReleaseBlocker =
 
 export interface AdminReleaseRecovery {
   lease_status: WorkspaceLeaseStatus
-  release_generation: number | null
   release_delivery_status: AdminReleaseDeliveryStatus | null
   blocker_reason: AdminReleaseBlocker | null
   required_count: number
