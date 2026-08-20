@@ -90,6 +90,7 @@
 | D-081 | ACCEPTED（本机实现；公司待复验） | FE-009 接续 FE-008-DEF-01，补齐到期扫描可观测性与 RELEASING 安全收口 | `revoke-worker` 每轮记录固定计数；`LEASED`/`DISCONNECTED` 继续保留活动/外部事实 fail-closed 门禁；到期 `RELEASING` 仅在超时、revoke 全部成功且无活动/外部事实时安全收口，其他情况继续 `RELEASING`。worker 与 API 使用相同宽限/告警/扫描配置；详见 ADR-0060。 |
 | D-082 | ACCEPTED（FE-009 独立试点） | FE-009 在 FE-010 POC 阻断期间独立发布 `v0.7.0-r1` | 解除旧的“FE-009/FE-010 必须联合出包”口径。FE-009 builder 显式要求 frontend image，包名固定为 `FE-009-remote-ops-v0.7.0-r1.zip`，README 唯一入口为 FE-009 公司手册；仅纳入 FE-009 当前任务/ADR/手册/报告和必要历史运行基线，排除 FE-010 POC、`docs/project`、evidence、旧执行入口和其他正式 ZIP。包级有效性以冻结 SHA、包内 SOURCE-COMMIT、MANIFEST-SHA256、JAR/image SHA 和 validator 结果判定；本机/包级 PASS 不代表公司 PASS。 |
 | D-083 | ACCEPTED / DEFERRED / POC_BLOCKED | FE-010 因 Guacamole 同连接 join 与控制交接 POC 架构阻断延期 | FE-010 不进入 FE-009 包，不修改 FE-009 运行代码；重新启动前必须取得新的 POC 可执行性证据、解除阻断并重新评估范围、验收、回滚和交付边界。 |
+| D-084 | ACCEPTED / IMPLEMENTATION_READY / COMPANY_FAIL | FE-009A 采用当前释放撤销代际与受控恢复 | 历史 housekeeping dead letter 不得永久阻塞当前释放，但当前 required revoke 必须真实成功；仅同 lease/reference 已撤销或不存在可幂等成功，其他冲突固定409。管理员只能诊断和 retry/re-arm，不得直接标成功、清活动事实或伪造 witness。详见 ADR-0061。 |
 
 ## 待决策事项
 

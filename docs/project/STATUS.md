@@ -1,9 +1,9 @@
 # 项目状态
 
-更新时间：2026-08-19
-总体状态：Phase 3 COMPANY_PASS / FOLLOW_UP_REQUIRED
-当前阶段：FE-009 `v0.7.0-r1` 独立受控试点发布准备 — FE-010 deferred / POC_BLOCKED
-健康度：黄色（FE-009 本机代码/测试和独立 builder 合同已完成；Compose/完整运行时、公司 worker/POOL/catalog/回滚和公司浏览器仍待现场验收）
+更新时间：2026-08-20
+总体状态：Phase 3 COMPANY_FAIL / RELEASE_BLOCKED
+当前阶段：FE-009A 重连后撤销死信与资源管理闭环 — FE-010 deferred / POC_BLOCKED
+健康度：红色（FE-009 r1 核心门禁多数通过，但 FIND-07 可使租约永久 RELEASING 并阻塞实例复用；FIND-04/05/06 同批修复）
 
 ## 已完成
 
@@ -326,3 +326,14 @@ typecheck/lint/format/build 均通过；管理员当前占用入口复用既有�
 `/api/v1/admin/workspace-leases?current_only=true`，行为测试已补齐。独立 builder/validator/PS5.1
 合同已完成；包级有效性以冻结 SHA、包内 SOURCE-COMMIT、MANIFEST-SHA256、JAR/image SHA 和 validator 结果判定；Compose/完整运行时、公司 worker/POOL/catalog/回滚和公司浏览器仍为 `PENDING`。
 `FE-009 v0.7.0-r1` 是独立受控试点包，不包含 FE-010；FE-008-DEF-01 新现场报告必须按 FE-009 手册固定字段重新验证。
+
+## FE-009A 当前状态（2026-08-20）
+
+公司 r1 回传的固定重连释放序列稳定产生历史 `NEW_SESSION_AFTER_DISCONNECT` revoke
+`DEAD_LETTER`；当前释放即使已送达，仍因“所有历史 revoke 均须成功”的判定永久停留
+`RELEASING`，管理员 force-release 也不能恢复。现场通过直接修改数据库恢复只作为缺陷证据，
+FE-009 r1 状态校准为 `COMPANY_FAIL / SUPERSEDED_BY_FE-009A`。
+
+FE-009A 已冻结为 P1 发布阻断任务：引入当前 release revoke fence/代际、精确幂等撤销和受控管理员
+恢复，并同批关闭实例状态、脱敏编辑与 POOL 选择器缺口。候选版本为 `v0.7.0-r2`；实现、双轴审查、
+公司固定序列与回滚全部通过前不得组包或标记公司 PASS。FE-010 继续延期。

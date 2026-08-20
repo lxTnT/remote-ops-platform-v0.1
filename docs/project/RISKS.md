@@ -207,3 +207,11 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
 - **R-088 / DEFERRED / POC_BLOCKED**：FE-010 Guacamole 同连接 join、服务端只读和五秒控制交接
   POC 存在架构阻断。FE-010 不进入 FE-009 包、不修改 FE-009 运行代码；重新启动前必须取得
   新 POC 证据并重新评估范围和发布门禁。
+
+## 2026-08-20：FE-009 r1 公司回传风险
+
+- **R-089 / OPEN / P1 / RELEASE_BLOCKING**：重连产生的历史 revoke `DEAD_LETTER` 会被当前释放
+  的全租约聚合判断永久计入，导致租约和实例卡在 `RELEASING`；force-release 也不能恢复，现场只能
+  人工改库。FE-009A 必须用当前 release fence/代际、精确幂等撤销和受控 retry/re-arm 修复，并在
+  DEDICATED/POOL 的真实浏览器固定序列中复验。任何 generic conflict→success、无 witness 释放或
+  mark-delivered 接口均视为风险扩大。
