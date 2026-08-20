@@ -215,4 +215,24 @@ describe('WorkspaceResources', () => {
       'ERROR',
     ])
   })
+
+  it('omits an unchanged runtime status from the instance PATCH body', async () => {
+    const runtimeInstance = { ...instance, status: 'LEASED' as const }
+    const api = apiWith({
+      listWorkspaceInstances: vi.fn().mockResolvedValue([runtimeInstance]),
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '编辑')
+      ?.trigger('click')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+
+    const call = vi.mocked(api.updateWorkspaceInstance).mock.calls[0]
+    expect(call?.[0]).toBe(runtimeInstance.id)
+    expect(call?.[1]).not.toHaveProperty('status')
+  })
 })

@@ -174,6 +174,25 @@ describe('platform API session handling', () => {
     })
   })
 
+  it('preserves an omitted workspace instance status in PATCH bodies', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ id: 'instance-redacted-1' }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await platformApi.updateWorkspaceInstance?.('instance-redacted-1', {
+      vm_name: '脱敏工作空间',
+    })
+
+    const [, request] = fetchMock.mock.calls[0]
+    expect(request.method).toBe('PATCH')
+    expect(JSON.parse(request.body as string)).toEqual({
+      vm_name: '脱敏工作空间',
+    })
+  })
+
   it('implements admin query contracts and accepts a stable reconnect attempt id', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,

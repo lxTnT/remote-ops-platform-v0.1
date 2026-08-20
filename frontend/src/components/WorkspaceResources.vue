@@ -264,7 +264,15 @@ async function togglePool(pool: WorkspacePool): Promise<void> {
 function instancePayload(): Record<string, unknown> {
   const payload: Record<string, unknown> = {
     vm_name: instanceForm.vm_name.trim(),
-    status: instanceForm.status,
+  }
+  const currentStatus = selectedInstance.value?.status
+  if (
+    instanceMode.value === 'create' ||
+    (currentStatus &&
+      manageableInstanceStatuses.includes(currentStatus) &&
+      instanceForm.status !== currentStatus)
+  ) {
+    payload.status = instanceForm.status
   }
   if (instanceMode.value === 'create') {
     payload.proxmox_node = instanceForm.proxmox_node.trim()
