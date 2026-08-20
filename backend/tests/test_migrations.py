@@ -10,6 +10,7 @@ from sqlalchemy import create_engine, inspect, text
 
 from alembic import command
 from app.core.config import get_settings
+from app.db.models import WorkspaceLeaseReleaseRetry
 
 
 def _alembic_config(database_url: str) -> Config:
@@ -50,6 +51,8 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
             "workspace_lease_release_retries",
             "p2_003e_readiness_gates",
         } <= tables
+        assert inspect(engine).get_foreign_keys("workspace_lease_release_retries") == []
+        assert not WorkspaceLeaseReleaseRetry.__table__.foreign_keys
         workspace_columns = {
             column["name"] for column in inspect(engine).get_columns("workspace_instances")
         }

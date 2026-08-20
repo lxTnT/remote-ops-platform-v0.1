@@ -625,9 +625,6 @@ class WorkspaceLease(TimestampMixin, Base):
         back_populates="lease"
     )
     renewal_records: Mapped[list[WorkspaceLeaseRenewal]] = relationship(back_populates="lease")
-    release_retry_records: Mapped[list[WorkspaceLeaseReleaseRetry]] = relationship(
-        back_populates="lease"
-    )
 
 
 class WorkspaceLeaseSlot(Base):
@@ -708,11 +705,6 @@ class WorkspaceLeaseReleaseRetry(Base):
     id = uuid_column()
     lease_id: Mapped[uuid.UUID] = mapped_column(
         UUIDBinary(),
-        ForeignKey(
-            "workspace_leases.id",
-            name="fk_workspace_lease_release_retries_lease",
-            ondelete="RESTRICT",
-        ),
         nullable=False,
     )
     idempotency_key_hash: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -723,9 +715,6 @@ class WorkspaceLeaseReleaseRetry(Base):
     created_at: Mapped[datetime] = mapped_column(
         DATETIME(fsp=6), nullable=False, default=utcnow, server_default=CurrentTimestamp6()
     )
-
-    lease: Mapped[WorkspaceLease] = relationship(back_populates="release_retry_records")
-
 
 class WorkspaceLeaseAcquisition(Base):
     """Persisted first outcomes for idempotent lease-acquisition requests."""
