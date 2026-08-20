@@ -1527,19 +1527,22 @@ def retry_release_revokes(
         "rearmed_count": 0,
     }
     dialect_name = session.bind.dialect.name if session.bind is not None else ""
+    insert_statement: Any
+    inserted: Any
     if dialect_name == "sqlite":
         insert_statement = sqlite_insert(WorkspaceLeaseReleaseRetry).values(retry_values)
         insert_statement = insert_statement.on_conflict_do_nothing(
             index_elements=["lease_id", "idempotency_key_hash"]
         )
+        inserted = session.execute(insert_statement)
     elif dialect_name == "mysql":
-        insert_statement = mysql_insert(WorkspaceLeaseReleaseRetry).values(retry_values).prefix_with(
-            "IGNORE"
-        )
+        insert_statement = mysql_insert(WorkspaceLeaseReleaseRetry).values(retry_values)
+        insert_statement = insert_statement.prefix_with("IGNORE")
+        inserted = session.execute(insert_statement)
     else:
         insert_statement = insert(WorkspaceLeaseReleaseRetry).values(retry_values)
-    inserted = session.execute(insert_statement)
-    if inserted.rowcount == 0:
+        inserted = session.execute(insert_statement)
+    if int(getattr(inserted, "rowcount", 1) or 0) == 0:
         summary = release_recovery_diagnostics(session, lease_id)
         summary["idempotent_replay"] = True
         session.commit()
