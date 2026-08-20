@@ -102,7 +102,9 @@ function snapshotLabel(
   }[stateValue]
 }
 
-function recoveryStatusLabel(status: AdminReleaseRecovery['release_delivery_status']): string {
+function recoveryStatusLabel(
+  status: AdminReleaseRecovery['release_delivery_status'],
+): string {
   const labels: Record<string, string> = {
     FAILED: '撤销失败',
     REVOKE_PENDING: '撤销重试中',
@@ -112,7 +114,9 @@ function recoveryStatusLabel(status: AdminReleaseRecovery['release_delivery_stat
   return labels[status ?? ''] ?? '状态待确认'
 }
 
-function recoveryBlockerLabel(blocker: AdminReleaseRecovery['blocker_reason']): string {
+function recoveryBlockerLabel(
+  blocker: AdminReleaseRecovery['blocker_reason'],
+): string {
   const labels: Record<string, string> = {
     REVOKE_DEAD_LETTER: '需要管理员重试撤销',
     REVOKE_PENDING: '等待撤销 worker 处理',
@@ -915,7 +919,9 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
           <dl class="compact-details">
             <div>
               <dt>释放状态</dt>
-              <dd>{{ recoveryStatusLabel(recovery.release_delivery_status) }}</dd>
+              <dd>
+                {{ recoveryStatusLabel(recovery.release_delivery_status) }}
+              </dd>
             </div>
             <div>
               <dt>阻断原因</dt>
@@ -924,8 +930,9 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
             <div>
               <dt>撤销计数</dt>
               <dd>
-                必需 {{ recovery.required_count }}；成功 {{ recovery.succeeded_count }}；
-                待处理 {{ recovery.pending_count }}；失败 {{ recovery.failed_count }}
+                必需 {{ recovery.required_count }}；成功
+                {{ recovery.succeeded_count }}； 待处理
+                {{ recovery.pending_count }}；失败 {{ recovery.failed_count }}
               </dd>
             </div>
           </dl>

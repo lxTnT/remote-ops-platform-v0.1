@@ -309,7 +309,10 @@ async function loadPools(): Promise<void> {
   }
   poolLoadError.value = ''
   try {
-    pools.value = await props.api.listWorkspacePools({ enabled: true, limit: 100 })
+    pools.value = await props.api.listWorkspacePools({
+      enabled: true,
+      limit: 100,
+    })
   } catch (error) {
     pools.value = []
     poolLoadError.value = safeErrorMessage(error, '共享池列表加载失败')
@@ -661,7 +664,9 @@ onBeforeUnmount(() => {
                   {{ pool.name }}
                 </option>
               </select>
-              <span v-if="poolLoadError" class="muted">{{ poolLoadError }}</span>
+              <span v-if="poolLoadError" class="muted">{{
+                poolLoadError
+              }}</span>
             </label>
             <label
               >状态<select v-model="form.status">

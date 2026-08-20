@@ -740,7 +740,7 @@ onBeforeUnmount(() => {
               v-model="instanceForm.vm_name"
               required
               maxlength="255"
-           /></label>
+          /></label>
           <label
             >状态<select
               v-model="instanceForm.status"
@@ -798,9 +798,13 @@ onBeforeUnmount(() => {
               v-model="instanceForm.compatibility_key"
               type="password"
               autocomplete="off"
-          /><span v-if="instanceMode === 'edit'" class="muted">{{
-            configuredHint(selectedInstance?.compatibility_configured, '兼容性配置')
-          }}</span></label>
+            /><span v-if="instanceMode === 'edit'" class="muted">{{
+              configuredHint(
+                selectedInstance?.compatibility_configured,
+                '兼容性配置',
+              )
+            }}</span></label
+          >
           <div class="form-grid">
             <label
               >Proxmox 节点<input
@@ -808,11 +812,16 @@ onBeforeUnmount(() => {
                 data-testid="instance-proxmox-node"
                 :required="instanceMode === 'create'"
                 :placeholder="
-                  instanceMode === 'edit' && selectedInstance?.proxmox_configured
+                  instanceMode === 'edit' &&
+                  selectedInstance?.proxmox_configured
                     ? '已配置（脱敏），留空保持不变'
                     : ''
-                " /><span v-if="instanceMode === 'edit'" class="muted">{{
-                configuredHint(selectedInstance?.proxmox_configured, 'Proxmox 节点')
+                "
+              /><span v-if="instanceMode === 'edit'" class="muted">{{
+                configuredHint(
+                  selectedInstance?.proxmox_configured,
+                  'Proxmox 节点',
+                )
               }}</span></label
             ><label
               >VM ID<input
@@ -820,14 +829,16 @@ onBeforeUnmount(() => {
                 data-testid="instance-proxmox-vm-id"
                 :required="instanceMode === 'create'"
                 :placeholder="
-                  instanceMode === 'edit' && selectedInstance?.proxmox_configured
+                  instanceMode === 'edit' &&
+                  selectedInstance?.proxmox_configured
                     ? '已配置（脱敏），留空保持不变'
                     : ''
                 "
                 inputmode="numeric"
-            /><span v-if="instanceMode === 'edit'" class="muted">{{
-              configuredHint(selectedInstance?.proxmox_configured, 'VM ID')
-            }}</span></label>
+              /><span v-if="instanceMode === 'edit'" class="muted">{{
+                configuredHint(selectedInstance?.proxmox_configured, 'VM ID')
+              }}</span></label
+            >
           </div>
           <div class="form-grid">
             <label
@@ -837,22 +848,26 @@ onBeforeUnmount(() => {
                   instanceMode === 'edit' && selectedInstance?.vm_ip_configured
                     ? '已配置（脱敏），留空保持不变'
                     : ''
-                " /><span v-if="instanceMode === 'edit'" class="muted">{{
+                "
+              /><span v-if="instanceMode === 'edit'" class="muted">{{
                 configuredHint(selectedInstance?.vm_ip_configured, 'VM 地址')
               }}</span></label
             ><label
               >Guacamole 连接标识（可选）<input
                 v-model="instanceForm.guacamole_connection_id"
                 :placeholder="
-                  instanceMode === 'edit' && selectedInstance?.guacamole_configured
+                  instanceMode === 'edit' &&
+                  selectedInstance?.guacamole_configured
                     ? '已配置（脱敏），留空保持不变'
                     : ''
-                " /><span v-if="instanceMode === 'edit'" class="muted">{{
+                "
+              /><span v-if="instanceMode === 'edit'" class="muted">{{
                 configuredHint(
                   selectedInstance?.guacamole_configured,
                   'Guacamole 连接标识',
                 )
-              }}</span></label>
+              }}</span></label
+            >
           </div>
           <p class="muted">池成员保存后会进入“待复核”，不会立即参与分配。</p>
           <p v-if="modalError" class="form-error" role="alert">

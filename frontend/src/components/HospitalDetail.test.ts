@@ -273,7 +273,9 @@ describe('HospitalDetail', () => {
     expect(wrapper.get('[data-testid="environment-pool"]').text()).toContain(
       '脱敏共享池',
     )
-    await wrapper.get('[data-testid="environment-pool"]').setValue('pool-redacted')
+    await wrapper
+      .get('[data-testid="environment-pool"]')
+      .setValue('pool-redacted')
     await wrapper.get('form').trigger('submit.prevent')
     await flushPromises()
 

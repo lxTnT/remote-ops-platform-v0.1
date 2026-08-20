@@ -175,7 +175,11 @@ describe('WorkspaceResources', () => {
 
     expect(wrapper.get('[data-testid="instance-status"]').element).toBeTruthy()
     expect(wrapper.text()).toContain('已配置（脱敏）')
-    expect(wrapper.get('[data-testid="instance-proxmox-node"]').attributes('required')).toBeUndefined()
+    expect(
+      wrapper
+        .get('[data-testid="instance-proxmox-node"]')
+        .attributes('required'),
+    ).toBeUndefined()
     await wrapper.get('[data-testid="instance-status"]').setValue('AVAILABLE')
     await wrapper.get('form').trigger('submit')
     expect(api.updateWorkspaceInstance).toHaveBeenCalledWith(

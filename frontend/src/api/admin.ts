@@ -71,10 +71,7 @@ export interface AdminWorkspaceLeasePage {
 }
 
 export type AdminReleaseDeliveryStatus =
-  | 'FAILED'
-  | 'REVOKE_PENDING'
-  | 'WAITING_FOR_DISCONNECT'
-  | 'READY_TO_COMPLETE'
+  'FAILED' | 'REVOKE_PENDING' | 'WAITING_FOR_DISCONNECT' | 'READY_TO_COMPLETE'
 
 export type AdminReleaseBlocker =
   | 'REVOKE_DEAD_LETTER'
