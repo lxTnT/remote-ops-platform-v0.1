@@ -16,8 +16,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if ($ReleaseFamily -eq 'FE-009' -and $Version -ne '0.7.0-r1') {
-    throw 'FE-009 package version must be 0.7.0-r1'
+if ($ReleaseFamily -eq 'FE-009' -and $Version -ne '0.7.0-r2') {
+    throw 'FE-009 package version must be 0.7.0-r2'
 }
 if ($ReleaseFamily -in @('FE-005', 'FE-008', 'FE-009') -and [string]::IsNullOrWhiteSpace($FrontendImage)) {
     throw "$ReleaseFamily package requires the formal frontend image path"
@@ -189,6 +189,7 @@ try {
         Copy-DocsByPattern 'docs/adr' 'ADR-0057-*.md'
     }
     elseif ($ReleaseFamily -eq 'FE-009') {
+        Copy-DocsByPattern 'docs/adr' 'ADR-0061-*.md'
         Copy-DocsByPattern 'docs/adr' 'ADR-0058-*.md'
         Copy-DocsByPattern 'docs/adr' 'ADR-0060-*.md'
     }
@@ -200,8 +201,10 @@ try {
     }
     if ($ReleaseFamily -eq 'FE-009') {
         Copy-TrackedFilesByPattern 'docs/tasks' 'FE-009-*.md'
-        Copy-DocsByPattern 'docs/development' 'FE-009-*.md'
+        Copy-TrackedFilesByPattern 'docs/tasks' 'FE-009A-*.md'
+        Copy-DocsByPattern 'docs/development' 'FE-009A-*.md'
         Copy-DocsByPattern 'docs/reports' 'FE-009-*.md'
+        Copy-DocsByPattern 'docs/reports' 'FE-009A-*.md'
     }
     else {
         Copy-DocsByPattern 'docs/tasks' 'P2-003A-*.md'
@@ -299,23 +302,23 @@ try {
     [IO.File]::WriteAllText((Join-Path $stageRoot 'extensions/remote-ops-guacamole.jar.sha256'), "$jarSha  remote-ops-guacamole.jar`n", [Text.Encoding]::ASCII)
 
     [IO.File]::WriteAllText((Join-Path $stageRoot 'SOURCE-COMMIT.txt'), "$sourceCommit`n", [Text.Encoding]::ASCII)
-    $fe009RunbookRelative = ''
+    $fe009aManualRelative = ''
     if ($ReleaseFamily -eq 'FE-009') {
-        $fe009Runbooks = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'docs/development') -Filter 'FE-009-*.md' -File)
-        if ($fe009Runbooks.Count -ne 1) { throw 'FE-009 company runbook must be unique' }
-        $fe009RunbookRelative = $fe009Runbooks[0].FullName.Substring($repoRoot.Length + 1).Replace('\', '/')
+        $fe009aManuals = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'docs/development') -Filter 'FE-009A-*.md' -File)
+        if ($fe009aManuals.Count -ne 1) { throw 'FE-009A company manual must be unique' }
+        $fe009aManualRelative = $fe009aManuals[0].FullName.Substring($repoRoot.Length + 1).Replace('\', '/')
     }
     $readme = @(
         $(if ([string]::IsNullOrWhiteSpace($FrontendImage)) { "# P2-003 Remote Ops delivery v$Version" } elseif ($ReleaseFamily -eq 'FE-005') { "# FE-005 Remote Ops delivery v$Version" } elseif ($ReleaseFamily -eq 'FE-008') { "# FE-008 Phase 3 trial delivery v$Version" } elseif ($ReleaseFamily -eq 'FE-009') { "# FE-009 controlled pilot delivery v$Version" } else { "# FE-004 Remote Ops delivery v$Version" }),
         '',
         $(if ($ReleaseFamily -eq 'FE-009') { 'ReleaseFamily: FE-009' } else { '' }),
-        $(if ($ReleaseFamily -eq 'FE-009') { 'Package-Version: 0.7.0-r1' } else { '' }),
+        $(if ($ReleaseFamily -eq 'FE-009') { 'Package-Version: 0.7.0-r2' } else { '' }),
         "Source Git commit: $sourceCommit",
         'Images are linux/amd64 offline TARs; Ubuntu does not pull or build images.',
         'Guacamole 1.6.0 remains on its separately versioned MySQL 8.0 compatibility boundary.',
         'The extension JAR, catalog, CA and all secrets are checked by preflight and are controlled company inputs.',
-        $(if ([string]::IsNullOrWhiteSpace($FrontendImage)) { 'Company Ubuntu execution: read docs/delivery/P2-003-DELIVERY-TO-COMPANY.md, then run the deploy script.' } elseif ($ReleaseFamily -eq 'FE-005') { 'Company Ubuntu execution: read docs/development/FE-007E-*.md first (the current r11 runtime-fallback and browser-verification entry), then the FE-007D/FE-007C/FE-007B/FE-005/FE-005A/FE-006 supporting runbooks; FE-007/FE-007A are historical only.' } elseif ($ReleaseFamily -eq 'FE-008') { 'Company Ubuntu execution: read docs/development/FE-008-company-ai-runbook.md first, then the FE-007E runtime baseline and supporting FE-005/FE-006 runbooks; FE-007/FE-007A are historical only.' } elseif ($ReleaseFamily -eq 'FE-009') { "Company Ubuntu execution: read $fe009RunbookRelative first; it is the only FE-009 company entry." } else { 'Company Ubuntu execution: read docs/delivery/FE-004-DELIVERY-TO-COMPANY.md, then run the deploy script.' }),
-        $(if ($ReleaseFamily -eq 'FE-005') { 'Company FE-007E expiry cleanup, old-ticket isolation, worker-only sync, failed-lease UX and FE-006 browser evidence remain COMPANY_PENDING until the current runbook is executed; r10 is historical evidence.' } elseif ($ReleaseFamily -eq 'FE-008') { 'Company FE-008 browser baseline, admin dashboard filter matrix and 2-3 representative-user pilot remain COMPANY_PENDING until the current runbook is executed.' } elseif ($ReleaseFamily -eq 'FE-009') { 'FE-009 v0.7.0-r1 is an independent controlled pilot package; company/Proxmox/POOL evidence remains PENDING. FE-010 is deferred and is not included.' } elseif ([string]::IsNullOrWhiteSpace($FrontendImage)) { 'Company browser/Guacamole evidence is PENDING until P2-003E is executed.' } else { 'Company browser/Guacamole evidence is PENDING until the current frontend company runbook is executed.' }),
+        $(if ([string]::IsNullOrWhiteSpace($FrontendImage)) { 'Company Ubuntu execution: read docs/delivery/P2-003-DELIVERY-TO-COMPANY.md, then run the deploy script.' } elseif ($ReleaseFamily -eq 'FE-005') { 'Company Ubuntu execution: read docs/development/FE-007E-*.md first (the current r11 runtime-fallback and browser-verification entry), then the FE-007D/FE-007C/FE-007B/FE-005/FE-005A/FE-006 supporting runbooks; FE-007/FE-007A are historical only.' } elseif ($ReleaseFamily -eq 'FE-008') { 'Company Ubuntu execution: read docs/development/FE-008-company-ai-runbook.md first, then the FE-007E runtime baseline and supporting FE-005/FE-006 runbooks; FE-007/FE-007A are historical only.' } elseif ($ReleaseFamily -eq 'FE-009') { "Company Ubuntu execution: read $fe009aManualRelative first; it is the only FE-009A company entry. Historical FE-009 task/report and ADR-0058/0060 remain supporting context." } else { 'Company Ubuntu execution: read docs/delivery/FE-004-DELIVERY-TO-COMPANY.md, then run the deploy script.' }),
+        $(if ($ReleaseFamily -eq 'FE-005') { 'Company FE-007E expiry cleanup, old-ticket isolation, worker-only sync, failed-lease UX and FE-006 browser evidence remain COMPANY_PENDING until the current runbook is executed; r10 is historical evidence.' } elseif ($ReleaseFamily -eq 'FE-008') { 'Company FE-008 browser baseline, admin dashboard filter matrix and 2-3 representative-user pilot remain COMPANY_PENDING until the current runbook is executed.' } elseif ($ReleaseFamily -eq 'FE-009') { 'FE-009A local gates pass and the package builder is ready; MySQL/Java/Compose/worker/POOL/Proxmox/browser and company evidence remain COMPANY_PENDING. FE-010 is deferred and is not included.' } elseif ([string]::IsNullOrWhiteSpace($FrontendImage)) { 'Company browser/Guacamole evidence is PENDING until P2-003E is executed.' } else { 'Company browser/Guacamole evidence is PENDING until the current frontend company runbook is executed.' }),
         'Do not add real credentials, hospital data, IPs, tokens, certificates or runtime logs to this package.'
     ) -join [Environment]::NewLine
     [IO.File]::WriteAllText((Join-Path $stageRoot 'P2-003-DELIVERY-README.md'), $readme, $utf8NoBom)

@@ -155,14 +155,15 @@ try {
     $readme = $readmeFiles[0]
     $readmeText = Get-Content -Raw -LiteralPath $readme.File.FullName
     $fe009PathSignal = @($packageFiles | Where-Object {
+        $_.Relative -match '^docs/(tasks|development|reports)/FE-009A-' -or
         $_.Relative -match '^docs/(tasks|development|reports)/FE-009-' -or
-        $_.Relative -match '^docs/adr/ADR-00(58|60)-'
+        $_.Relative -match '^docs/adr/ADR-00(58|60|61)-'
     }).Count -gt 0
     $fe009Marker = $readmeText -match '(?im)^ReleaseFamily:\s*FE-009\s*$'
     if ($fe009PathSignal -and -not $fe009Marker) { throw 'FE-009 package metadata is missing' }
     $isFe009Package = $fe009Marker
-    if ($isFe009Package -and $readmeText -notmatch '(?im)^Package-Version:\s*0\.7\.0-r1\s*$') {
-        throw 'FE-009 package version must be 0.7.0-r1'
+    if ($isFe009Package -and $readmeText -notmatch '(?im)^Package-Version:\s*0\.7\.0-r2\s*$') {
+        throw 'FE-009 package version must be 0.7.0-r2'
     }
 
     $forbiddenProjectDocs = @(Get-ChildItem -LiteralPath $tmp -Recurse -File | Where-Object {
@@ -179,15 +180,19 @@ try {
             $_.Relative -match '^docs/(tasks|development|reports)/FE-00[4-8]' -or
             $_.Relative -match '^docs/(tasks|development)/P2-003' -or
             $_.Relative -match '^docs/(tasks|development|reports)/FE-010' -or
-            $_.Relative -match '^docs/adr/ADR-0059-'
+            $_.Relative -match '^docs/adr/ADR-0059-' -or
+            $_.Relative -match '^docs/development/FE-009-'
         })
         if ($forbiddenFe009.Count -gt 0) {
             throw "FE-009 package contains excluded historical/FE-010 entries: $($forbiddenFe009.Relative -join ', ')"
         }
 
         $requiredFe009 = @(
+            'docs/tasks/FE-009A-*.md',
+            'docs/adr/ADR-0061-*.md',
+            'docs/reports/FE-009A-*.md',
+            'docs/development/FE-009A-*.md',
             'docs/tasks/FE-009-*.md',
-            'docs/development/FE-009-*.md',
             'docs/reports/FE-009-*.md',
             'docs/adr/ADR-0058-*.md',
             'docs/adr/ADR-0060-*.md',
@@ -202,10 +207,25 @@ try {
                 throw "FE-009 package must contain exactly one $pattern (found $($matches.Count))"
             }
         }
-        if ($readmeText -notmatch 'FE-009-.{1,64}\.md' -or
+        if ($readmeText -notmatch 'FE-009A-.{1,96}\.md first; it is the only FE-009A company entry' -or
             $readmeText -notmatch 'FE-009 controlled pilot' -or
             $readmeText -notmatch 'FE-010.*not included') {
-            throw 'FE-009 package README must identify the FE-009 runbook as the only entry and exclude FE-010'
+            throw 'FE-009 package README must identify the FE-009A manual as the only entry and exclude FE-010'
+        }
+        $currentDocs = @(
+            'docs/tasks/FE-009A-*.md',
+            'docs/adr/ADR-0061-*.md',
+            'docs/reports/FE-009A-*.md',
+            'docs/development/FE-009A-*.md'
+        )
+        foreach ($pattern in $currentDocs) {
+            $matches = @($packageFiles | Where-Object { $_.Relative -like $pattern })
+            if ($matches.Count -ne 1) {
+                throw "FE-009 package current FE-009A document must be unique: $pattern (found $($matches.Count))"
+            }
+        }
+        if (@($packageFiles | Where-Object { $_.Relative -like 'docs/development/FE-009-*.md' }).Count -ne 0) {
+            throw 'old FE-009 company runbook must not be packaged as a current execution entry'
         }
     }
 
