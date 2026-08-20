@@ -345,9 +345,7 @@ def test_revoke_http_is_idempotent_only_for_same_lease_and_reference() -> None:
     lease_id, launch_reference = _issue(service)
     application = create_app(service.settings, configured_service=service)
     client = TestClient(application)
-    headers = {
-        "X-Remote-Ops-Gateway-Key": service.settings.gateway_key.get_secret_value()
-    }
+    headers = {"X-Remote-Ops-Gateway-Key": service.settings.gateway_key.get_secret_value()}
     payload = {
         "lease_id": str(lease_id),
         "launch_reference": launch_reference,

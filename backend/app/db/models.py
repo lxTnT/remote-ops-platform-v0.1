@@ -716,6 +716,7 @@ class WorkspaceLeaseReleaseRetry(Base):
         DATETIME(fsp=6), nullable=False, default=utcnow, server_default=CurrentTimestamp6()
     )
 
+
 class WorkspaceLeaseAcquisition(Base):
     """Persisted first outcomes for idempotent lease-acquisition requests."""
 

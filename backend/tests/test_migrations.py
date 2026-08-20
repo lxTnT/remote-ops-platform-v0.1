@@ -191,17 +191,24 @@ def test_fe009a_downgrade_and_reupgrade_retains_release_fence_data(tmp_path, mon
     engine = create_engine(database_url)
     try:
         with engine.connect() as connection:
-            assert connection.execute(
-                text("SELECT version_num FROM alembic_version")
-            ).scalar_one() == "20260820_0019"
-            assert connection.execute(
-                text("SELECT release_generation FROM workspace_leases WHERE id = :id"),
-                {"id": lease_id},
-            ).scalar_one() == 9
-            assert connection.execute(
-                text("SELECT rearm_count FROM guacamole_revoke_outbox WHERE id = :id"),
-                {"id": outbox_id},
-            ).scalar_one() == 2
+            assert (
+                connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "20260820_0019"
+            )
+            assert (
+                connection.execute(
+                    text("SELECT release_generation FROM workspace_leases WHERE id = :id"),
+                    {"id": lease_id},
+                ).scalar_one()
+                == 9
+            )
+            assert (
+                connection.execute(
+                    text("SELECT rearm_count FROM guacamole_revoke_outbox WHERE id = :id"),
+                    {"id": outbox_id},
+                ).scalar_one()
+                == 2
+            )
     finally:
         engine.dispose()
         get_settings.cache_clear()

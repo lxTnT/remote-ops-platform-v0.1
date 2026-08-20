@@ -922,14 +922,20 @@ def test_reconnect_cleanup_dead_letter_does_not_block_current_release(
             _connect(client, first, instance.guacamole_connection_id, "reconnect-old").status_code
             == 200
         )
-        assert client.post(
-            f"/api/v1/leases/{lease['id']}/disconnect",
-            json={"idempotency_key": "disconnect-old"},
-        ).status_code == 200
-        assert client.post(
-            "/api/v1/guacamole/events/disconnect",
-            json={"lease_id": lease["id"], "guacamole_session_id": "reconnect-old"},
-        ).status_code == 200
+        assert (
+            client.post(
+                f"/api/v1/leases/{lease['id']}/disconnect",
+                json={"idempotency_key": "disconnect-old"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/api/v1/guacamole/events/disconnect",
+                json={"lease_id": lease["id"], "guacamole_session_id": "reconnect-old"},
+            ).status_code
+            == 200
+        )
 
         provider.failures[str(first["launch_reference"])] = GuacamoleFailureReason.CONFLICT
         with guacamole_db() as session:
@@ -952,10 +958,13 @@ def test_reconnect_cleanup_dead_letter_does_not_block_current_release(
             _connect(client, second, instance.guacamole_connection_id, "reconnect-new").status_code
             == 200
         )
-        assert client.post(
-            "/api/v1/guacamole/events/disconnect",
-            json={"lease_id": lease["id"], "guacamole_session_id": "reconnect-new"},
-        ).status_code == 200
+        assert (
+            client.post(
+                "/api/v1/guacamole/events/disconnect",
+                json={"lease_id": lease["id"], "guacamole_session_id": "reconnect-new"},
+            ).status_code
+            == 200
+        )
         provider.failures.pop(str(first["launch_reference"]), None)
         released = client.post(f"/api/v1/leases/{lease['id']}/release")
         assert released.status_code == 200
