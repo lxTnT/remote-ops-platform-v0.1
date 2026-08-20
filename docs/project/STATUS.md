@@ -337,3 +337,11 @@ FE-009 r1 状态校准为 `COMPANY_FAIL / SUPERSEDED_BY_FE-009A`。
 FE-009A 已冻结为 P1 发布阻断任务：引入当前 release revoke fence/代际、精确幂等撤销和受控管理员
 恢复，并同批关闭实例状态、脱敏编辑与 POOL 选择器缺口。候选版本为 `v0.7.0-r2`；实现、双轴审查、
 公司固定序列与回滚全部通过前不得组包或标记公司 PASS。FE-010 继续延期。
+
+FE-009A 审查修复已完成受控本机切片：0017/0018 downgrade 保留 release fence、outbox 和 retry
+审计数据，0019 持久化每个管理员 retry 幂等键；迁移只为可证明的 `LEASE_RELEASED`、`FORCE_RELEASED`、
+`LEASE_EXPIRED` 行建立当前 required set，历史 reconnect dead letter 留作 housekeeping，无法证明时
+保持 fail-closed。管理员响应/审计摘要不返回内部 release generation；Gateway revoke malformed 固定
+409，其他接口仍严格 422；运行态实例 PATCH 固定冲突，前端禁用对应状态选择。固定序列已由本机 worker
+seam 参数化循环 20 次，并补当前 fence 不完整负向与 retry 并发回归。Backend/Gateway/Frontend 全量、
+真实 MySQL 8.4、Java、Compose、公司浏览器/Guacamole/RDP 和 rollback 证据仍待最终门禁；不得生成正式 ZIP。
