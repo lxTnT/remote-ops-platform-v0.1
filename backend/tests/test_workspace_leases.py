@@ -284,7 +284,8 @@ def test_admin_cannot_create_or_update_runtime_lease_states(workspace_db) -> Non
         patched = client.patch(
             f"/api/v1/workspace-instances/{instance.id}", json={"status": "IN_USE"}
         )
-        assert patched.status_code == 422
+        assert patched.status_code == 409
+        assert patched.json()["error"]["code"] == "WORKSPACE_INSTANCE_STATUS_CONFLICT"
 
 
 def test_shared_pool_rejects_incompatible_instances(workspace_db) -> None:

@@ -370,4 +370,4 @@ def test_revoke_http_is_idempotent_only_for_same_lease_and_reference() -> None:
     assert first.status_code == 200
     assert replay.status_code == 200
     assert wrong_lease.status_code == 409
-    assert malformed.status_code == 422
+    assert malformed.status_code == 409

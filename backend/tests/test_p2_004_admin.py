@@ -392,6 +392,8 @@ def test_admin_release_recovery_is_deidentified_idempotent_and_operator_forbidde
         assert body["blocker_reason"] == "REVOKE_DEAD_LETTER"
         assert "historical-redacted" not in diagnostic.text
         assert "launch_reference" not in diagnostic.text
+        assert "release_generation" not in diagnostic.text
+        assert "7" not in diagnostic.text
 
         retry = client.post(
             f"/api/v1/admin/workspace-leases/{lease_id}/release-recovery/retry",
@@ -407,6 +409,34 @@ def test_admin_release_recovery_is_deidentified_idempotent_and_operator_forbidde
         assert replay.status_code == 200
         assert replay.json()["rearmed_count"] == 0
 
+        # Idempotency records are durable, not a single last-key slot.  A
+        # different key may re-arm a newly failed delivery, but replaying the
+        # first key must never re-arm it again (A -> B -> A).
+        with factory() as session:
+            row = session.scalar(select(GuacamoleRevokeOutbox))
+            assert row is not None
+            row.status = "DEAD_LETTER"
+            session.commit()
+        retry_b = client.post(
+            f"/api/v1/admin/workspace-leases/{lease_id}/release-recovery/retry",
+            json={"idempotency_key": "release-retry-2"},
+        )
+        assert retry_b.status_code == 200
+        assert retry_b.json()["rearmed_count"] == 1
+        with factory() as session:
+            row = session.scalar(select(GuacamoleRevokeOutbox))
+            assert row is not None
+            row.status = "DEAD_LETTER"
+            session.commit()
+        retry_a_again = client.post(
+            f"/api/v1/admin/workspace-leases/{lease_id}/release-recovery/retry",
+            json={"idempotency_key": "release-retry-1"},
+        )
+        assert retry_a_again.status_code == 200
+        assert retry_a_again.json()["rearmed_count"] == 0
+        assert "release_generation" not in retry_a_again.text
+        assert "7" not in retry_a_again.text
+
     with _client(factory, admin=None, operator=operator) as client:
         assert (
             client.get(f"/api/v1/admin/workspace-leases/{lease_id}/release-recovery").status_code
@@ -419,6 +449,12 @@ def test_admin_release_recovery_is_deidentified_idempotent_and_operator_forbidde
 
     with factory() as session:
         row = session.scalar(select(GuacamoleRevokeOutbox))
-        assert row is not None and row.status == "READY" and row.rearm_count == 1
+        assert row is not None and row.status == "DEAD_LETTER" and row.rearm_count == 2
         actions = session.scalars(select(AuditLog.action)).all()
         assert "LEASE_RELEASE_RETRY_REQUESTED" in actions
+        audit_rows = session.scalars(
+            select(AuditLog).where(AuditLog.action == "LEASE_RELEASE_RETRY_REQUESTED")
+        ).all()
+        assert audit_rows
+        assert all("release_generation" not in str(row.change_summary) for row in audit_rows)
+        assert all("7" not in str(row.change_summary) for row in audit_rows)

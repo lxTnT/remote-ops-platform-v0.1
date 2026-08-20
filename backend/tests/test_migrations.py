@@ -111,6 +111,164 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
         get_settings.cache_clear()
 
 
+def test_fe009a_downgrade_and_reupgrade_retains_release_fence_data(tmp_path, monkeypatch) -> None:
+    """ADR-0061 rollback is additive: recovery evidence must survive downgrade."""
+
+    database_url = f"sqlite:///{(tmp_path / 'fe009a-retention.db').as_posix()}"
+    monkeypatch.setenv("APP_DATABASE_URL", database_url)
+    get_settings.cache_clear()
+    config = _alembic_config(database_url)
+    command.upgrade(config, "head")
+    lease_id = uuid.uuid4().bytes
+    outbox_id = uuid.uuid4().bytes
+    with create_engine(database_url).begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO workspace_leases "
+                "(id, workspace_instance_id, remote_environment_id, user_id, status, "
+                "started_at, expected_end_at, version, release_generation, release_retry_key_hash) "
+                "VALUES (:id, :instance_id, :environment_id, :user_id, 'RELEASING', "
+                "'2026-08-20 00:00:00', '2026-08-20 04:00:00', 9, 9, :retry_hash)"
+            ),
+            {
+                "id": lease_id,
+                "instance_id": uuid.uuid4().bytes,
+                "environment_id": uuid.uuid4().bytes,
+                "user_id": uuid.uuid4().bytes,
+                "retry_hash": "a" * 64,
+            },
+        )
+        connection.execute(
+            text(
+                "INSERT INTO guacamole_revoke_outbox "
+                "(id, lease_id, launch_reference, reason, status, required_for_release, "
+                "release_generation, rearm_count) VALUES "
+                "(:id, :lease_id, 'remote-launch:retained', 'LEASE_RELEASED', 'DEAD_LETTER', 1, 9, 2)"
+            ),
+            {"id": outbox_id, "lease_id": lease_id},
+        )
+
+    command.downgrade(config, "20260814_0016")
+    engine = create_engine(database_url)
+    try:
+        lease_columns = {column["name"] for column in inspect(engine).get_columns("workspace_leases")}
+        outbox_columns = {
+            column["name"] for column in inspect(engine).get_columns("guacamole_revoke_outbox")
+        }
+        assert {"release_generation", "release_retry_key_hash"} <= lease_columns
+        assert {"required_for_release", "release_generation", "rearm_count"} <= outbox_columns
+        with engine.connect() as connection:
+            retained = connection.execute(
+                text(
+                    "SELECT release_generation, release_retry_key_hash "
+                    "FROM workspace_leases WHERE id = :id"
+                ),
+                {"id": lease_id},
+            ).one()
+            assert retained == (9, "a" * 64)
+            retained_outbox = connection.execute(
+                text(
+                    "SELECT required_for_release, release_generation, rearm_count "
+                    "FROM guacamole_revoke_outbox WHERE id = :id"
+                ),
+                {"id": outbox_id},
+            ).one()
+            assert retained_outbox == (1, 9, 2)
+    finally:
+        engine.dispose()
+
+    command.upgrade(config, "head")
+    engine = create_engine(database_url)
+    try:
+        with engine.connect() as connection:
+            assert connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one() == "20260820_0018"
+            assert connection.execute(
+                text("SELECT release_generation FROM workspace_leases WHERE id = :id"),
+                {"id": lease_id},
+            ).scalar_one() == 9
+            assert connection.execute(
+                text("SELECT rearm_count FROM guacamole_revoke_outbox WHERE id = :id"),
+                {"id": outbox_id},
+            ).scalar_one() == 2
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_fe009a_migration_only_fences_provable_current_release_rows(tmp_path, monkeypatch) -> None:
+    """Historical reconnect dead letters remain housekeeping during backfill."""
+
+    database_url = f"sqlite:///{(tmp_path / 'fe009a-backfill.db').as_posix()}"
+    monkeypatch.setenv("APP_DATABASE_URL", database_url)
+    get_settings.cache_clear()
+    config = _alembic_config(database_url)
+    command.upgrade(config, "20260814_0016")
+    lease_id = uuid.uuid4().bytes
+    historical_id = uuid.uuid4().bytes
+    current_id = uuid.uuid4().bytes
+    with create_engine(database_url).begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO workspace_leases "
+                "(id, workspace_instance_id, remote_environment_id, user_id, status, "
+                "started_at, expected_end_at, version, last_activity_at) VALUES "
+                "(:id, :instance_id, :environment_id, :user_id, 'RELEASING', "
+                "'2026-08-20 00:00:00', '2026-08-20 04:00:00', 7, '2026-08-20 00:10:00')"
+            ),
+            {
+                "id": lease_id,
+                "instance_id": uuid.uuid4().bytes,
+                "environment_id": uuid.uuid4().bytes,
+                "user_id": uuid.uuid4().bytes,
+            },
+        )
+        for row_id, reference, reason, status in (
+            (
+                historical_id,
+                "remote-launch:historical-reconnect",
+                "NEW_SESSION_AFTER_DISCONNECT",
+                "DEAD_LETTER",
+            ),
+            (current_id, "remote-launch:current-release", "LEASE_RELEASED", "SUCCEEDED"),
+        ):
+            connection.execute(
+                text(
+                    "INSERT INTO guacamole_revoke_outbox "
+                    "(id, lease_id, launch_reference, reason, status) VALUES "
+                    "(:id, :lease_id, :reference, :reason, :status)"
+                ),
+                {
+                    "id": row_id,
+                    "lease_id": lease_id,
+                    "reference": reference,
+                    "reason": reason,
+                    "status": status,
+                },
+            )
+
+    command.upgrade(config, "20260820_0017")
+    engine = create_engine(database_url)
+    try:
+        with engine.connect() as connection:
+            rows = {
+                row[0]: row[1:]
+                for row in connection.execute(
+                    text(
+                        "SELECT launch_reference, required_for_release, release_generation "
+                        "FROM guacamole_revoke_outbox WHERE lease_id = :lease_id"
+                    ),
+                    {"lease_id": lease_id},
+                )
+            }
+            assert rows["remote-launch:historical-reconnect"] == (0, None)
+            assert rows["remote-launch:current-release"] == (1, 7)
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()
+
+
 @pytest.mark.skipif(
     os.getenv("RUN_MYSQL_RUNTIME_TESTS") != "1",
     reason="live MySQL migration probes are enabled only by ubuntu-validate.sh",
