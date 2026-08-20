@@ -231,7 +231,9 @@ describe('WorkspaceResources', () => {
     await wrapper.get('form').trigger('submit')
     await flushPromises()
 
-    const call = vi.mocked(api.updateWorkspaceInstance).mock.calls[0]
+    const updateInstance = api.updateWorkspaceInstance
+    expect(updateInstance).toBeDefined()
+    const call = vi.mocked(updateInstance!).mock.calls[0]
     expect(call?.[0]).toBe(runtimeInstance.id)
     expect(call?.[1]).not.toHaveProperty('status')
   })
