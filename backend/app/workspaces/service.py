@@ -1419,6 +1419,128 @@ def force_release_revoke_delivered(session: Session, lease_id: UUID) -> bool:
     return bool(statuses) and all(status == "SUCCEEDED" for status in statuses)
 
 
+def release_recovery_diagnostics(session: Session, lease_id: UUID) -> dict[str, object]:
+    """Return fixed, de-identified release-fence diagnostics for administrators."""
+
+    lease = session.get(WorkspaceLease, lease_id)
+    if lease is None:
+        raise AppError("LEASE_NOT_FOUND", "Workspace lease not found", status_code=404)
+    query = select(GuacamoleRevokeOutbox).where(GuacamoleRevokeOutbox.lease_id == lease.id)
+    if lease.release_generation is not None:
+        query = query.where(
+            GuacamoleRevokeOutbox.required_for_release.is_(True),
+            GuacamoleRevokeOutbox.release_generation == lease.release_generation,
+        )
+    rows = list(session.scalars(query).all())
+    required_count = len(rows)
+    succeeded_count = sum(row.status == "SUCCEEDED" for row in rows)
+    failed_count = sum(row.status == "DEAD_LETTER" for row in rows)
+    pending_count = required_count - succeeded_count - failed_count
+
+    release_delivery_status: str | None = None
+    blocker_reason: str | None = None
+    if lease.status == WorkspaceLeaseStatus.RELEASING:
+        if failed_count:
+            release_delivery_status = "FAILED"
+            blocker_reason = "REVOKE_DEAD_LETTER"
+        elif pending_count or not required_count:
+            release_delivery_status = "REVOKE_PENDING"
+            blocker_reason = "REVOKE_PENDING" if pending_count else "REVOKE_NOT_QUEUED"
+        elif _active_session_exists(session, lease.id):
+            release_delivery_status = "WAITING_FOR_DISCONNECT"
+            blocker_reason = "ACTIVE_SESSION"
+        elif _external_session_may_exist(session, lease.id):
+            release_delivery_status = "WAITING_FOR_DISCONNECT"
+            blocker_reason = "EXTERNAL_SESSION_FACT"
+        else:
+            release_delivery_status = "READY_TO_COMPLETE"
+
+    return {
+        "lease_status": lease.status.value,
+        "release_generation": lease.release_generation,
+        "release_delivery_status": release_delivery_status,
+        "blocker_reason": blocker_reason,
+        "required_count": required_count,
+        "succeeded_count": succeeded_count,
+        "pending_count": pending_count,
+        "failed_count": failed_count,
+        "rearmed_count": 0,
+        "idempotent_replay": False,
+    }
+
+
+def retry_release_revokes(
+    session: Session,
+    *,
+    lease_id: UUID,
+    admin_user_id: UUID,
+    idempotency_key: str,
+    source_ip: str | None = None,
+) -> dict[str, object]:
+    """Re-arm only current-fence dead/retryable rows for worker delivery.
+
+    This operation never marks a command delivered and never mutates session
+    facts or the lease terminal state.  A worker must still obtain the Gateway
+    acknowledgement before release can complete.
+    """
+
+    lease = _locked_lease(session, lease_id)
+    if lease.status != WorkspaceLeaseStatus.RELEASING:
+        raise AppError(
+            "LEASE_RELEASE_RECOVERY_NOT_APPLICABLE",
+            "Lease is not waiting for release recovery",
+            status_code=409,
+        )
+    normalized_key = idempotency_key.strip()
+    if not normalized_key:
+        raise AppError(
+            "LEASE_RELEASE_RETRY_KEY_REQUIRED",
+            "Release retry idempotency key is required",
+            status_code=422,
+        )
+    key_hash = _hash_idempotency_key(normalized_key)
+    if lease.release_retry_key_hash == key_hash:
+        summary = release_recovery_diagnostics(session, lease_id)
+        summary["idempotent_replay"] = True
+        session.commit()
+        return summary
+
+    lease.release_retry_key_hash = key_hash
+    query = select(GuacamoleRevokeOutbox).where(
+        GuacamoleRevokeOutbox.lease_id == lease.id,
+        GuacamoleRevokeOutbox.required_for_release.is_(True),
+        GuacamoleRevokeOutbox.release_generation == lease.release_generation,
+        GuacamoleRevokeOutbox.status.in_(("DEAD_LETTER", "RETRYABLE")),
+    )
+    rows = list(session.scalars(query.with_for_update()).all())
+    rearmed_count = 0
+    for row in rows:
+        row.status = "READY"
+        row.attempts = 0
+        row.rearm_count += 1
+        row.lease_owner = None
+        row.lease_expires_at = None
+        row.next_attempt_at = _now()
+        row.last_error_code = None
+        rearmed_count += 1
+    _audit(
+        session,
+        actor_user_id=admin_user_id,
+        action="LEASE_RELEASE_RETRY_REQUESTED",
+        object_type="WORKSPACE_LEASE",
+        object_id=lease.id,
+        source_ip=source_ip,
+        summary={
+            "release_generation": lease.release_generation,
+            "rearmed_count": rearmed_count,
+        },
+    )
+    summary = release_recovery_diagnostics(session, lease_id)
+    summary["rearmed_count"] = rearmed_count
+    session.commit()
+    return summary
+
+
 def mark_in_use(session: Session, lease_id: UUID, *, actor_user_id: UUID) -> WorkspaceLease:
     lease = _locked_lease(session, lease_id)
     if lease.status in TERMINAL_LEASE_STATUSES:

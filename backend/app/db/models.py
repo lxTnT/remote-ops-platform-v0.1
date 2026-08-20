@@ -610,6 +610,9 @@ class WorkspaceLease(TimestampMixin, Base):
     # migration additive while allowing the completion gate to distinguish
     # current revokes from historical housekeeping.
     release_generation: Mapped[int | None] = mapped_column(Integer)
+    # Last administrator retry key for the active release generation.  The
+    # key is a digest only; raw idempotency values never enter persistence.
+    release_retry_key_hash: Mapped[str | None] = mapped_column(String(64))
 
     workspace_instance: Mapped[WorkspaceInstance] = relationship(back_populates="leases")
     remote_environment: Mapped[RemoteEnvironment] = relationship(back_populates="leases")

@@ -11,8 +11,8 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query
-from pydantic import ConfigDict
+from fastapi import APIRouter, Depends, Query, Request
+from pydantic import ConfigDict, Field, field_validator
 from sqlalchemy import and_, case, exists, func, or_, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import Select
@@ -37,6 +37,7 @@ from app.db.models import (
     WorkspaceLeaseStatus,
     utcnow,
 )
+from app.workspaces.service import release_recovery_diagnostics, retry_release_revokes
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
 DBSession = Annotated[Session, Depends(get_db)]
@@ -114,6 +115,46 @@ class AdminWorkspaceLeaseListResponse(ApiModel):
     offset: int
     limit: int
     total: int
+
+
+class AdminReleaseRetryRequest(ApiModel):
+    model_config = ConfigDict(extra="forbid")
+
+    idempotency_key: str = Field(min_length=1, max_length=128)
+
+    @field_validator("idempotency_key")
+    @classmethod
+    def normalize_idempotency_key(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("idempotency_key must not be blank")
+        return value
+
+
+class AdminReleaseRecoveryResponse(ApiModel):
+    model_config = ConfigDict(extra="forbid")
+
+    lease_status: WorkspaceLeaseStatus
+    release_generation: int | None
+    release_delivery_status: Literal[
+        "FAILED",
+        "REVOKE_PENDING",
+        "WAITING_FOR_DISCONNECT",
+        "READY_TO_COMPLETE",
+    ] | None
+    blocker_reason: Literal[
+        "REVOKE_DEAD_LETTER",
+        "REVOKE_PENDING",
+        "REVOKE_NOT_QUEUED",
+        "ACTIVE_SESSION",
+        "EXTERNAL_SESSION_FACT",
+    ] | None
+    required_count: int
+    succeeded_count: int
+    pending_count: int
+    failed_count: int
+    rearmed_count: int
+    idempotent_replay: bool
 
 
 class AdminAuditLogResponse(ApiModel):
@@ -313,6 +354,17 @@ def _lease_select(conditions: list[ColumnElement[bool]]) -> Select[Any]:
             ).label("revoke_failure_code"),
             func.max(GuacamoleRevokeOutbox.last_error_code).label("revoke_error_code"),
         )
+        .join(WorkspaceLease, WorkspaceLease.id == GuacamoleRevokeOutbox.lease_id)
+        .where(
+            or_(
+                WorkspaceLease.release_generation.is_(None),
+                and_(
+                    GuacamoleRevokeOutbox.required_for_release.is_(True),
+                    GuacamoleRevokeOutbox.release_generation
+                    == WorkspaceLease.release_generation,
+                ),
+            )
+        )
         .group_by(GuacamoleRevokeOutbox.lease_id)
         .subquery()
     )
@@ -473,6 +525,45 @@ def list_workspace_leases(
         ) in rows
     ]
     return AdminWorkspaceLeaseListResponse(items=items, offset=offset, limit=limit, total=total)
+
+
+@router.get(
+    "/workspace-leases/{lease_id}/release-recovery",
+    response_model=AdminReleaseRecoveryResponse,
+)
+def get_release_recovery(
+    lease_id: UUID,
+    session: DBSession,
+    _admin: AdminUser,
+) -> AdminReleaseRecoveryResponse:
+    """Return fixed release-fence counters without internal identifiers."""
+
+    return AdminReleaseRecoveryResponse(**release_recovery_diagnostics(session, lease_id))
+
+
+@router.post(
+    "/workspace-leases/{lease_id}/release-recovery/retry",
+    response_model=AdminReleaseRecoveryResponse,
+)
+def retry_release_recovery(
+    lease_id: UUID,
+    payload: AdminReleaseRetryRequest,
+    request: Request,
+    session: DBSession,
+    admin: AdminUser,
+) -> AdminReleaseRecoveryResponse:
+    """Re-arm eligible current-fence rows for the revoke worker."""
+
+    source_ip = request.client.host if request.client is not None else None
+    return AdminReleaseRecoveryResponse(
+        **retry_release_revokes(
+            session,
+            lease_id=lease_id,
+            admin_user_id=admin.id,
+            idempotency_key=payload.idempotency_key,
+            source_ip=source_ip,
+        )
+    )
 
 
 def _release_delivery(
