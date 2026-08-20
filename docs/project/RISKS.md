@@ -191,12 +191,12 @@ FE-008 r1 的包身份、部署/验证、浏览器和十家 dedicated-instance �
 以及一条 `RELEASING` 租约在 force-release 后仍长期占用实例。源码复核确认原实现的到期
 worklist 没有 `RELEASING`，且没有固定扫描计数日志；本机已由 FE-009-04A 补齐安全收口和
 可观测性。该回传使 R-075 的“r11 现场已验证”结论仅保留为历史包证据，不替代当前 FE-009
-`v0.7.0-r1` 独立包的复验；活动会话、CONNECTED/已提交事实或未成功 revoke 时仍必须 fail-closed，不能人工改库。
+  FE-009A `v0.7.0-r2` 独立包的复验；活动会话、CONNECTED/已提交事实或未成功 revoke 时仍必须 fail-closed，不能人工改库。
 
 ## 2026-08-19：FE-009 独立试点发布与 FE-010 延期
 
 FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当前占用入口已完成本机回归；
-组包器、validator 和 Windows PowerShell 5.1 合同已固定为 `v0.7.0-r1` 独立受控试点包；
+  组包器、validator 和 Windows PowerShell 5.1 合同已固定为 FE-009A `v0.7.0-r2` 独立受控试点包；
 包是否有效只以冻结 SHA、包内 Manifest/SOURCE-COMMIT 和外层校验凭证判定。公司 worker、MySQL 8.4、Gateway/Guacamole、POOL/Proxmox、浏览器、
 回滚和敏感边界仍保持 `PENDING`，不得把本机或包级 PASS 写成公司 PASS。
 
@@ -210,8 +210,8 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
 
 ## 2026-08-20：FE-009 r1 公司回传风险
 
-- **R-089 / OPEN / P1 / RELEASE_BLOCKING**：重连产生的历史 revoke `DEAD_LETTER` 会被当前释放
+- **R-089 / OPEN / P1 / RELEASE_BLOCKING / COMPANY_PENDING**：重连产生的历史 revoke `DEAD_LETTER` 会被当前释放
   的全租约聚合判断永久计入，导致租约和实例卡在 `RELEASING`；force-release 也不能恢复，现场只能
-  人工改库。FE-009A 必须用当前 release fence/代际、精确幂等撤销和受控 retry/re-arm 修复，并在
-  DEDICATED/POOL 的真实浏览器固定序列中复验。任何 generic conflict→success、无 witness 释放或
-  mark-delivered 接口均视为风险扩大。
+  人工改库。FE-009A 本机状态为 `LOCAL_GATES_PASS / PACKAGE_BUILDER_READY`，必须用当前 release
+  fence/代际、精确幂等撤销和受控 retry/re-arm 修复，并在 DEDICATED/POOL 的真实浏览器固定序列中复验。
+  任何 generic conflict→success、无 witness 释放或 mark-delivered 接口均视为风险扩大；公司证据前保持阻断。

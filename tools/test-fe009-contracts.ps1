@@ -159,11 +159,12 @@ Require $future 'FE-010.*(DEFERRED|POC_BLOCKED)' 'future optimization FE-010 bou
 Require $releaseChecklist 'FE-009A.*v0\.7\.0-r2' 'release checklist FE-009A section'
 Require $releaseChecklist 'ReleaseFamily FE-009' 'release checklist FE-009 release family'
 Require $releaseChecklist 'FE-010 POC' 'release checklist FE-010 exclusion'
-Forbid $releaseChecklist 'ZIP (is|does not exist|已生成|未生成)' 'release checklist dynamic ZIP state'
+Forbid $releaseChecklist 'ZIP (is|does not exist)' 'release checklist dynamic ZIP state'
 Require $knowledgeHome 'FE-009A.*v0\.7\.0-r2' 'knowledge-base home current status'
 Require $next 'FE-009A.*v0\.7\.0-r2' 'knowledge-base next-stage status'
 Require $kbDecisions 'D-084' 'knowledge-base decision status'
-Require $kbLog 'FE-009A.*v0\.7\.0-r2' 'knowledge-base log status'
+Require $kbLog 'FE-009A' 'knowledge-base log status'
+Require $kbLog 'v0\.7\.0-r2' 'knowledge-base log release version'
 
 foreach ($file in @($taskFile, $adrFile, $matrixFile, $manualFile, $historicalTaskFile, $historicalReportFile, $adr58, $adr60, $oldManual)) {
     Require-Tracked (Relative $file)

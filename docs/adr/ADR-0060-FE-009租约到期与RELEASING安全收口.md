@@ -2,6 +2,8 @@
 
 状态：`ACCEPTED / LOCAL_IMPLEMENTATION_COMPLETE / PACKAGE_BUILDER_READY / COMPANY_PENDING`
 
+适用边界：本 ADR 在 FE-009A `v0.7.0-r2` 包内保留为历史/基础说明；重连后撤销代际和受控恢复以 ADR-0061 为当前入口。
+
 日期：2026-08-19
 
 ## 背景

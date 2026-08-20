@@ -53,13 +53,14 @@
 - 自动检查阶段入口、Ubuntu 手册、部署脚本、回滚说明和结果回传说明完整存在。
 - 交付包生成后再次验证主线没有新提交；有新提交则包作废。
 
-### FE-009 v0.7.0-r1 独立试点补充
+### FE-009A v0.7.0-r2 独立试点补充
 
-- FE-009 使用 `ReleaseFamily FE-009`，正式包名固定为 `FE-009-remote-ops-v0.7.0-r1.zip`，必须包含 frontend image，并将 `SOURCE-COMMIT`、Manifest、JAR、image tag、各自 SHA 绑定到同一冻结提交。
-- 包内只保留 FE-009 当前任务书、ADR-0058/0060、公司手册、验收报告和必要的历史运行基线；必须排除 FE-010 POC、`docs/project`、evidence、旧执行入口及其他正式 ZIP。
+- FE-009A 使用 `ReleaseFamily FE-009`，正式包名固定为 `FE-009-remote-ops-v0.7.0-r2.zip`，必须包含 frontend image，并将 `SOURCE-COMMIT`、Manifest、JAR、image tag、各自 SHA 绑定到同一冻结提交。
+- 当前入口唯一为 `docs/tasks/FE-009A-重连后撤销死信与资源管理闭环.md`、`docs/adr/ADR-0061-FE-009A撤销代际与受控恢复.md`、`docs/reports/FE-009A-验收矩阵.md` 和 `docs/development/FE-009A-公司补验执行手册.md`；ADR-0058/0060 与旧 FE-009 任务/报告仅作历史/基础说明，旧 FE-009 公司手册不得作为执行入口。
+- 包内必须排除 FE-010 POC、`docs/project`、evidence、旧 FE-009 公司执行手册及其他正式 ZIP。
 - FE-010 当前为 `DEFERRED / POC_BLOCKED`，不再作为 FE-009 联合出包门槛；FE-009 包是独立受控试点包，不代表公司环境 PASS。
-- FE-009 本轮验证 builder、validator、PS5.1 合同和生产 JAR 来源绑定；正式组包仍须在范围冻结、全部本机门禁通过后执行，包级有效性以冻结 SHA 和包内证据判定。
-- No formal ZIP is generated in this round; package validity is decided by the frozen SHA and in-package evidence.
+- FE-009A 当前台账状态为 `LOCAL_GATES_PASS / PACKAGE_BUILDER_READY / COMPANY_PENDING`；Backend `271 passed / 11 skipped / 5 warnings`、Gateway `74 passed / 2 skipped / 1 warning`、Frontend `15 files / 113 passed`，真实 MySQL 8.4、Java/Maven、Compose daemon、公司浏览器/Guacamole/RDP 和 rollback 仍为 `PENDING`。
+- builder、validator、PS5.1 合同和生产 JAR 来源绑定必须在冻结提交上复核；包级有效性只以冻结 SHA、包内 Manifest/SOURCE-COMMIT、JAR/image SHA 和 validator 结果判定。
 
 ## 五、公司环境验收
 

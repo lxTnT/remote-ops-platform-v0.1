@@ -1,9 +1,9 @@
 # 项目状态
 
 更新时间：2026-08-20
-总体状态：Phase 3 COMPANY_FAIL / RELEASE_BLOCKED
+总体状态：Phase 3 LOCAL_GATES_PASS / PACKAGE_BUILDER_READY / COMPANY_PENDING / RELEASE_BLOCKED
 当前阶段：FE-009A 重连后撤销死信与资源管理闭环 — FE-010 deferred / POC_BLOCKED
-健康度：红色（FE-009 r1 核心门禁多数通过，但 FIND-07 可使租约永久 RELEASING 并阻塞实例复用；FIND-04/05/06 同批修复）
+健康度：红色（FE-009 r1 公司固定序列失败；FE-009A 本机门禁通过但公司复验和回滚仍未取得）
 
 ## 已完成
 
@@ -325,11 +325,11 @@ handoff 事实或未成功 revoke 时仍保持 `RELEASING`，不人工改库。
 typecheck/lint/format/build 均通过；管理员当前占用入口复用既有看板和
 `/api/v1/admin/workspace-leases?current_only=true`，行为测试已补齐。独立 builder/validator/PS5.1
 合同已完成；包级有效性以冻结 SHA、包内 SOURCE-COMMIT、MANIFEST-SHA256、JAR/image SHA 和 validator 结果判定；Compose/完整运行时、公司 worker/POOL/catalog/回滚和公司浏览器仍为 `PENDING`。
-`FE-009 v0.7.0-r1` 是独立受控试点包，不包含 FE-010；FE-008-DEF-01 新现场报告必须按 FE-009 手册固定字段重新验证。
+`FE-009 v0.7.0-r1` 仅保留为历史失败证据；当前 FE-009A 唯一候选为 `v0.7.0-r2`，不包含 FE-010。公司补验必须从 FE-009A 四份当前入口文档开始。
 
 ## FE-009A 当前状态（2026-08-20）
 
-台账状态：`PENDING`（本机实现与回归已完成，真实 MySQL/Java/Compose、公司现场和发布回滚证据未取得）。
+台账状态：`LOCAL_GATES_PASS / PACKAGE_BUILDER_READY / COMPANY_PENDING`（本机实现与回归已完成，真实 MySQL/Java/Compose、公司现场和发布回滚证据未取得）。
 
 公司 r1 回传的固定重连释放序列稳定产生历史 `NEW_SESSION_AFTER_DISCONNECT` revoke
 `DEAD_LETTER`；当前释放即使已送达，仍因“所有历史 revoke 均须成功”的判定永久停留
