@@ -221,6 +221,71 @@ describe('HospitalDetail', () => {
     expect(payload).toMatchObject({ name: '修改后的环境' })
   })
 
+  it('requires a controlled pool selector for POOL environments', async () => {
+    const getHospital = vi.fn().mockResolvedValue({
+      id: 'hospital-redacted-pool',
+      external_hospital_id: 'external-redacted-pool',
+      feishu_record_id: null,
+      name: '脱敏医院-共享池',
+      source_status: 'ACTIVE',
+      enabled: true,
+      remote_status: 'ENABLED',
+      source_updated_at: null,
+      last_synced_at: null,
+      remote_environments: [],
+    })
+    const createRemoteEnvironment = vi.fn().mockResolvedValue({
+      id: 'environment-redacted-pool',
+      name: '共享环境',
+      environment_type: 'PRODUCTION',
+      vpn_vendor: null,
+      vpn_auth_type: null,
+      workspace_policy: 'POOL',
+      workspace_pool_id: 'pool-redacted',
+      status: 'CONFIGURING',
+      instructions: null,
+    })
+    const api = apiWith(getHospital)
+    api.listWorkspacePools = vi.fn().mockResolvedValue([
+      {
+        id: 'pool-redacted',
+        name: '脱敏共享池',
+        pool_type: 'SHARED',
+        enabled: true,
+        compatibility_configured: true,
+        member_count: 1,
+        ready_member_count: 1,
+      },
+    ])
+    api.createRemoteEnvironment = createRemoteEnvironment
+    const wrapper = mount(HospitalDetail, {
+      props: {
+        api,
+        user: admin,
+        id: 'hospital-redacted-pool',
+      },
+    })
+    await flushPromises()
+
+    await wrapper.get('button.primary-button').trigger('click')
+    await wrapper.get('input').setValue('共享环境')
+    await wrapper.get('[data-testid="environment-policy"]').setValue('POOL')
+    expect(wrapper.get('[data-testid="environment-pool"]').text()).toContain(
+      '脱敏共享池',
+    )
+    await wrapper.get('[data-testid="environment-pool"]').setValue('pool-redacted')
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(createRemoteEnvironment).toHaveBeenCalledWith(
+      expect.objectContaining({
+        hospital_id: 'hospital-redacted-pool',
+        workspace_policy: 'POOL',
+        workspace_pool_id: 'pool-redacted',
+      }),
+    )
+  })
+
   it('unmounts the request modal in the parent and shows a handoff notice', async () => {
     const getHospital = vi
       .fn()

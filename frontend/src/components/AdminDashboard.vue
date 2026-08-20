@@ -12,10 +12,12 @@ import { safeErrorMessage } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
 import type {
   AdminPlatformApi,
+  AdminReleaseRecovery,
   AdminWorkspaceLease,
   AdminWorkspaceLeaseQuery,
   AdminWorkspaceSummary,
 } from '@/api/admin'
+import { createIdempotencyKey } from '@/workspaceFlow'
 import StatePanel from './StatePanel.vue'
 
 type AdminDashboardApi = AdminPlatformApi &
@@ -35,6 +37,11 @@ const leases = ref<AdminWorkspaceLease[]>([])
 const state = ref<'loading' | 'ready' | 'error' | 'forbidden'>('loading')
 const errorMessage = ref('')
 const selectedLease = ref<AdminWorkspaceLease | null>(null)
+const recoveryLease = ref<AdminWorkspaceLease | null>(null)
+const recovery = ref<AdminReleaseRecovery | null>(null)
+const recoveryLoading = ref(false)
+const recoverySubmitting = ref(false)
+const recoveryError = ref('')
 const releaseReason = ref('')
 const releaseConfirmed = ref(false)
 const releaseError = ref('')
@@ -60,6 +67,7 @@ const offset = ref(0)
 const total = ref(0)
 const dialog = ref<HTMLElement | null>(null)
 const releaseReasonInput = ref<HTMLTextAreaElement | null>(null)
+const recoveryDialog = ref<HTMLElement | null>(null)
 const dashboardHeading = ref<HTMLElement | null>(null)
 let returnFocus: HTMLElement | null = null
 
@@ -92,6 +100,27 @@ function snapshotLabel(
     MISSING: '未取得',
     ERROR: '失败',
   }[stateValue]
+}
+
+function recoveryStatusLabel(status: AdminReleaseRecovery['release_delivery_status']): string {
+  const labels: Record<string, string> = {
+    FAILED: '撤销失败',
+    REVOKE_PENDING: '撤销重试中',
+    WAITING_FOR_DISCONNECT: '等待远程桌面断开',
+    READY_TO_COMPLETE: '等待完成释放',
+  }
+  return labels[status ?? ''] ?? '状态待确认'
+}
+
+function recoveryBlockerLabel(blocker: AdminReleaseRecovery['blocker_reason']): string {
+  const labels: Record<string, string> = {
+    REVOKE_DEAD_LETTER: '需要管理员重试撤销',
+    REVOKE_PENDING: '等待撤销 worker 处理',
+    REVOKE_NOT_QUEUED: '等待服务端建立撤销任务',
+    ACTIVE_SESSION: '仍有活动远程会话',
+    EXTERNAL_SESSION_FACT: '仍有外部会话事实',
+  }
+  return labels[blocker ?? ''] ?? '无阻断原因'
 }
 
 function readUrlState(): void {
@@ -401,6 +430,61 @@ async function cancelForceRelease() {
   returnFocus = null
 }
 
+async function openReleaseRecovery(lease: AdminWorkspaceLease): Promise<void> {
+  if (!props.api.getReleaseRecovery || recoveryLoading.value) return
+  returnFocus = document.activeElement as HTMLElement | null
+  recoveryLease.value = lease
+  recovery.value = null
+  recoveryError.value = ''
+  recoveryLoading.value = true
+  await nextTick()
+  try {
+    recovery.value = await props.api.getReleaseRecovery(lease.lease_id)
+  } catch (error) {
+    recoveryError.value = safeErrorMessage(error, '释放诊断读取失败')
+  } finally {
+    recoveryLoading.value = false
+    await nextTick()
+    recoveryDialog.value?.querySelector<HTMLElement>('button')?.focus()
+  }
+}
+
+function closeReleaseRecovery(): void {
+  if (recoverySubmitting.value) return
+  recoveryLease.value = null
+  recovery.value = null
+  recoveryError.value = ''
+  void nextTick(() => {
+    returnFocus?.focus()
+    returnFocus = null
+  })
+}
+
+async function retryReleaseRecovery(): Promise<void> {
+  const lease = recoveryLease.value
+  if (
+    !lease ||
+    !recovery.value ||
+    recoverySubmitting.value ||
+    !props.api.retryReleaseRecovery ||
+    recovery.value.blocker_reason !== 'REVOKE_DEAD_LETTER'
+  ) {
+    return
+  }
+  recoverySubmitting.value = true
+  recoveryError.value = ''
+  try {
+    recovery.value = await props.api.retryReleaseRecovery(lease.lease_id, {
+      idempotency_key: createIdempotencyKey('release-recovery'),
+    })
+    actionNotice.value = '释放撤销重试已提交，系统正在等待 worker 完成。'
+  } catch (error) {
+    recoveryError.value = safeErrorMessage(error, '释放撤销重试失败')
+  } finally {
+    recoverySubmitting.value = false
+  }
+}
+
 function handleDialogKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape') {
     event.preventDefault()
@@ -699,8 +783,22 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
                 >
                   {{ lease.status === 'RELEASING' ? '释放处理中' : '强制释放' }}
                 </button>
+                <button
+                  v-if="lease.status === 'RELEASING' && api.getReleaseRecovery"
+                  class="secondary-button"
+                  type="button"
+                  data-testid="release-recovery-open"
+                  :disabled="forceReleaseInFlight || recoveryLoading"
+                  @click="openReleaseRecovery(lease)"
+                >
+                  查看释放状态
+                </button>
                 <small v-if="lease.status === 'RELEASING'">
-                  {{ lease.release_error_code || '等待远程会话断开，请刷新' }}
+                  {{
+                    api.getReleaseRecovery
+                      ? '请查看释放状态诊断。'
+                      : '等待远程会话断开，请刷新。'
+                  }}
                 </small>
               </td>
             </tr>
@@ -795,6 +893,69 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
             </button>
           </div>
         </form>
+      </section>
+    </div>
+    <div v-if="recoveryLease" class="modal-backdrop" role="presentation">
+      <section
+        ref="recoveryDialog"
+        class="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="release-recovery-title"
+      >
+        <h2 id="release-recovery-title">释放状态诊断</h2>
+        <p class="muted">
+          仅展示当前释放代际的固定状态和计数，不显示内部标识或远程凭据。
+        </p>
+        <p v-if="recoveryLoading">正在读取释放状态…</p>
+        <p v-else-if="recoveryError" class="form-error" role="alert">
+          {{ recoveryError }}
+        </p>
+        <template v-else-if="recovery">
+          <dl class="compact-details">
+            <div>
+              <dt>释放状态</dt>
+              <dd>{{ recoveryStatusLabel(recovery.release_delivery_status) }}</dd>
+            </div>
+            <div>
+              <dt>阻断原因</dt>
+              <dd>{{ recoveryBlockerLabel(recovery.blocker_reason) }}</dd>
+            </div>
+            <div>
+              <dt>撤销计数</dt>
+              <dd>
+                必需 {{ recovery.required_count }}；成功 {{ recovery.succeeded_count }}；
+                待处理 {{ recovery.pending_count }}；失败 {{ recovery.failed_count }}
+              </dd>
+            </div>
+          </dl>
+          <p v-if="recovery.rearmed_count" class="notice" role="status">
+            已重新排队 {{ recovery.rearmed_count }} 项撤销任务。
+          </p>
+        </template>
+        <div class="form-actions">
+          <button
+            class="secondary-button"
+            type="button"
+            :disabled="recoverySubmitting"
+            @click="closeReleaseRecovery"
+          >
+            关闭
+          </button>
+          <button
+            v-if="
+              recovery?.blocker_reason === 'REVOKE_DEAD_LETTER' &&
+              api.retryReleaseRecovery
+            "
+            class="primary-button"
+            type="button"
+            data-testid="release-recovery-retry"
+            :disabled="recoveryLoading || recoverySubmitting"
+            @click="retryReleaseRecovery"
+          >
+            {{ recoverySubmitting ? '提交中…' : '重试撤销' }}
+          </button>
+        </div>
       </section>
     </div>
   </section>

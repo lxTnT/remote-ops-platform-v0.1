@@ -73,6 +73,9 @@ function statusLabel(lease: WorkspaceLease): string {
   if (lease.status === 'RELEASING' && !lease.disconnect_requested_at) {
     return '释放中（自动清理）'
   }
+  if (lease.status === 'RELEASING' && lease.disconnect_requested_at) {
+    return '释放中（等待断开）'
+  }
   return {
     LEASED: '已占用',
     IN_USE: '连接中',
@@ -561,6 +564,13 @@ onBeforeUnmount(() => {
             {{ working.has(lease.id) ? '释放中…' : '释放' }}
           </button>
         </div>
+        <p
+          v-if="lease.status === 'RELEASING'"
+          class="muted"
+          data-testid="release-recovery-hint"
+        >
+          系统正在完成受控释放；如长时间未完成，请联系管理员处理。请勿重复申请同一工作空间。
+        </p>
         <div v-if="handoffLeaseIds.has(lease.id)" class="handoff-actions">
           <p class="muted" role="status">
             远程桌面已在新标签页打开；请切换到该标签页使用

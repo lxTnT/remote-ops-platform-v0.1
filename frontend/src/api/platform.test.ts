@@ -246,4 +246,39 @@ describe('platform API session handling', () => {
       }),
     )
   })
+
+  it('keeps release recovery behind the admin endpoint and idempotency body', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        lease_status: 'RELEASING',
+        release_generation: 2,
+        release_delivery_status: 'FAILED',
+        blocker_reason: 'REVOKE_DEAD_LETTER',
+        required_count: 1,
+        succeeded_count: 0,
+        pending_count: 0,
+        failed_count: 1,
+        rearmed_count: 0,
+        idempotent_replay: false,
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await platformApi.getReleaseRecovery?.('lease-redacted')
+    await platformApi.retryReleaseRecovery?.('lease-redacted', {
+      idempotency_key: 'recovery-key-redacted',
+    })
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      '/api/v1/admin/workspace-leases/lease-redacted/release-recovery',
+    )
+    expect(fetchMock.mock.calls[1]?.[0]).toBe(
+      '/api/v1/admin/workspace-leases/lease-redacted/release-recovery/retry',
+    )
+    expect(
+      JSON.parse((fetchMock.mock.calls[1]?.[1] as RequestInit).body as string),
+    ).toEqual({ idempotency_key: 'recovery-key-redacted' })
+  })
 })

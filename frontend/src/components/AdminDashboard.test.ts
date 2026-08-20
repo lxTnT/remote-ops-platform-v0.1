@@ -647,7 +647,65 @@ describe('AdminDashboard', () => {
       .findAll('button')
       .find((item) => item.text() === '释放处理中')
     expect(button?.attributes('disabled')).toBeDefined()
-    expect(wrapper.text()).toContain('GUACAMOLE_DISCONNECT_PENDING')
+    expect(wrapper.text()).toContain('等待远程会话断开，请刷新。')
     expect(wrapper.find('.modal-card').exists()).toBe(false)
+  })
+
+  it('shows deidentified release diagnostics and retries only the current fence', async () => {
+    const releasing = {
+      ...lease,
+      status: 'RELEASING' as const,
+      release_error_code: 'GUACAMOLE_REVOKE_DEAD_LETTER',
+    }
+    const getReleaseRecovery = vi.fn().mockResolvedValue({
+      lease_status: 'RELEASING',
+      release_generation: 3,
+      release_delivery_status: 'FAILED',
+      blocker_reason: 'REVOKE_DEAD_LETTER',
+      required_count: 1,
+      succeeded_count: 0,
+      pending_count: 0,
+      failed_count: 1,
+      rearmed_count: 0,
+      idempotent_replay: false,
+    })
+    const retryReleaseRecovery = vi.fn().mockResolvedValue({
+      lease_status: 'RELEASING',
+      release_generation: 3,
+      release_delivery_status: 'REVOKE_PENDING',
+      blocker_reason: 'REVOKE_PENDING',
+      required_count: 1,
+      succeeded_count: 0,
+      pending_count: 1,
+      failed_count: 0,
+      rearmed_count: 1,
+      idempotent_replay: false,
+    })
+    const api = apiWith({
+      listAdminWorkspaceLeases: vi.fn().mockResolvedValue({
+        items: [releasing],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      }),
+      getReleaseRecovery,
+      retryReleaseRecovery,
+    })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="release-recovery-open"]').trigger('click')
+    await flushPromises()
+    expect(getReleaseRecovery).toHaveBeenCalledWith('lease-redacted')
+    expect(wrapper.text()).toContain('撤销失败')
+    expect(wrapper.text()).not.toContain('GUACAMOLE_REVOKE_DEAD_LETTER')
+
+    await wrapper.get('[data-testid="release-recovery-retry"]').trigger('click')
+    await flushPromises()
+    expect(retryReleaseRecovery).toHaveBeenCalledWith(
+      'lease-redacted',
+      expect.objectContaining({ idempotency_key: expect.any(String) }),
+    )
+    expect(wrapper.text()).toContain('重试已提交')
   })
 })

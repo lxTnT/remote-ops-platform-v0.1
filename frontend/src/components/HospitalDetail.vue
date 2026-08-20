@@ -12,6 +12,7 @@ import {
   type RemoteEnvironmentPatchInput,
   type RemoteEnvironmentStatus,
   type WorkspaceInstance,
+  type WorkspacePool,
   isPermissionError,
   safeErrorMessage,
 } from '@/api/platform'
@@ -29,6 +30,8 @@ const props = defineProps<{
 
 const hospital = ref<HospitalDetailsResponse | null>(null)
 const environments = ref<RemoteEnvironment[]>([])
+const pools = ref<WorkspacePool[]>([])
+const poolLoadError = ref('')
 const state = ref<'loading' | 'ready' | 'error' | 'forbidden'>('loading')
 const errorMessage = ref('')
 const editing = ref<RemoteEnvironment | null>(null)
@@ -55,6 +58,7 @@ const emptyForm = (): RemoteEnvironmentForm => ({
   vpn_vendor: null,
   vpn_auth_type: null,
   workspace_policy: 'DEDICATED',
+  workspace_pool_id: null,
   status: 'CONFIGURING',
   instructions: null,
 })
@@ -190,6 +194,7 @@ function resetForm(environment?: RemoteEnvironment) {
         vpn_vendor: environment.vpn_vendor,
         vpn_auth_type: environment.vpn_auth_type,
         workspace_policy: environment.workspace_policy,
+        workspace_pool_id: environment.workspace_pool_id ?? null,
         status: environment.status,
         instructions: environment.instructions,
       }
@@ -227,6 +232,12 @@ function closeForm(force = false) {
   })
 }
 
+function changeWorkspacePolicy(event: Event): void {
+  if ((event.target as HTMLSelectElement).value === 'DEDICATED') {
+    form.workspace_pool_id = null
+  }
+}
+
 function handleFormKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape') {
     event.preventDefault()
@@ -256,6 +267,11 @@ async function saveEnvironment() {
     saveError.value = '请填写远程环境名称。'
     return
   }
+  if (form.workspace_policy === 'POOL' && !form.workspace_pool_id) {
+    saveError.value = '请选择共享池。'
+    return
+  }
+  if (form.workspace_policy === 'DEDICATED') form.workspace_pool_id = null
   saving.value = true
   saveError.value = ''
   try {
@@ -285,6 +301,21 @@ async function saveEnvironment() {
   }
 }
 
+async function loadPools(): Promise<void> {
+  if (props.user.role !== 'ADMIN' || !props.api.listWorkspacePools) {
+    pools.value = []
+    poolLoadError.value = ''
+    return
+  }
+  poolLoadError.value = ''
+  try {
+    pools.value = await props.api.listWorkspacePools({ enabled: true, limit: 100 })
+  } catch (error) {
+    pools.value = []
+    poolLoadError.value = safeErrorMessage(error, '共享池列表加载失败')
+  }
+}
+
 async function load() {
   state.value = 'loading'
   errorMessage.value = ''
@@ -293,6 +324,7 @@ async function load() {
     hospital.value = result
     environments.value = result.remote_environments ?? []
     contractAvailable.value = result.remote_environments !== undefined
+    await loadPools()
     if (contractAvailable.value && props.user.role !== 'ADMIN') {
       await loadAvailability(environments.value)
     }
@@ -609,11 +641,28 @@ onBeforeUnmount(() => {
                 maxlength="128"
             /></label>
             <label
-              >工作空间策略<select v-model="form.workspace_policy">
+              >工作空间策略<select
+                v-model="form.workspace_policy"
+                data-testid="environment-policy"
+                @change="changeWorkspacePolicy"
+              >
                 <option value="DEDICATED">固定工作空间</option>
                 <option value="POOL">共享池</option>
               </select></label
             >
+            <label v-if="form.workspace_policy === 'POOL'"
+              >共享池<select
+                v-model="form.workspace_pool_id"
+                data-testid="environment-pool"
+                required
+              >
+                <option :value="null" disabled>请选择共享池</option>
+                <option v-for="pool in pools" :key="pool.id" :value="pool.id">
+                  {{ pool.name }}
+                </option>
+              </select>
+              <span v-if="poolLoadError" class="muted">{{ poolLoadError }}</span>
+            </label>
             <label
               >状态<select v-model="form.status">
                 <option value="CONFIGURING">配置中</option>

@@ -325,6 +325,9 @@ describe('MySessions', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('释放中（自动清理）')
+    expect(wrapper.get('[data-testid="release-recovery-hint"]').text()).toContain(
+      '联系管理员处理',
+    )
     expect(wrapper.text()).not.toContain('断开中…')
     expect(
       wrapper

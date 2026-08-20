@@ -139,4 +139,48 @@ describe('WorkspaceResources', () => {
     expect(wrapper.text()).toContain('无权管理工作空间资源')
     expect(api.listWorkspacePools).not.toHaveBeenCalled()
   })
+
+  it('exposes guarded status editing and redacted configured fields without requiring overwrite', async () => {
+    const configuredInstance = {
+      ...instance,
+      status: 'PROVISIONING' as const,
+      pool_id: null,
+      dedicated_environment_id: 'environment-redacted',
+      assignment_type: 'DEDICATED' as const,
+      reuse_status: 'READY' as const,
+    }
+    const api = apiWith({
+      listWorkspaceInstances: vi.fn().mockResolvedValue([configuredInstance]),
+      listRemoteEnvironments: vi.fn().mockResolvedValue([
+        {
+          id: 'environment-redacted',
+          name: '脱敏环境',
+          environment_type: 'PRODUCTION',
+          vpn_vendor: null,
+          vpn_auth_type: null,
+          workspace_policy: 'DEDICATED',
+          workspace_pool_id: null,
+          status: 'ENABLED',
+          instructions: null,
+        },
+      ]),
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '编辑')
+      ?.trigger('click')
+
+    expect(wrapper.get('[data-testid="instance-status"]').element).toBeTruthy()
+    expect(wrapper.text()).toContain('已配置（脱敏）')
+    expect(wrapper.get('[data-testid="instance-proxmox-node"]').attributes('required')).toBeUndefined()
+    await wrapper.get('[data-testid="instance-status"]').setValue('AVAILABLE')
+    await wrapper.get('form').trigger('submit')
+    expect(api.updateWorkspaceInstance).toHaveBeenCalledWith(
+      configuredInstance.id,
+      expect.objectContaining({ status: 'AVAILABLE' }),
+    )
+  })
 })

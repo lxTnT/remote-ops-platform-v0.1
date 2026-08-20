@@ -16,6 +16,7 @@ import {
   type RemoteEnvironment,
   type WorkspaceInstance,
   type WorkspaceInstanceCreateInput,
+  type WorkspaceInstanceStatus,
   type WorkspacePool,
   type WorkspaceReuseStatus,
   safeErrorMessage,
@@ -58,6 +59,7 @@ const instanceForm = reactive({
   compatibility_key: '',
   vm_ip: '',
   guacamole_connection_id: '',
+  status: 'PROVISIONING' as WorkspaceInstanceStatus,
 })
 
 const isAdmin = computed(() => props.user.role === 'ADMIN')
@@ -82,6 +84,20 @@ const instanceStatusLabels: Record<string, string> = {
   DISCONNECTED: '已断开',
   RELEASING: '释放中',
 }
+const manageableInstanceStatuses: WorkspaceInstanceStatus[] = [
+  'PROVISIONING',
+  'AVAILABLE',
+  'MAINTENANCE',
+  'OFFLINE',
+  'ERROR',
+]
+const instanceStatusesForForm = computed<WorkspaceInstanceStatus[]>(() => {
+  const current = selectedInstance.value?.status
+  if (current && !manageableInstanceStatuses.includes(current)) {
+    return [current, ...manageableInstanceStatuses]
+  }
+  return manageableInstanceStatuses
+})
 
 function resetPoolForm(): void {
   poolForm.name = ''
@@ -98,6 +114,7 @@ function resetInstanceForm(): void {
     compatibility_key: '',
     vm_ip: '',
     guacamole_connection_id: '',
+    status: 'PROVISIONING' as WorkspaceInstanceStatus,
   })
 }
 
@@ -192,6 +209,7 @@ function openInstanceDialog(instance?: WorkspaceInstance): void {
     instanceForm.dedicated_environment_id =
       instance.dedicated_environment_id ?? ''
     instanceForm.vm_name = instance.vm_name
+    instanceForm.status = instance.status
   }
   returnFocus = document.activeElement as HTMLElement | null
   void nextTick(() => modal.value?.querySelector<HTMLElement>('input')?.focus())
@@ -246,6 +264,7 @@ async function togglePool(pool: WorkspacePool): Promise<void> {
 function instancePayload(): Record<string, unknown> {
   const payload: Record<string, unknown> = {
     vm_name: instanceForm.vm_name.trim(),
+    status: instanceForm.status,
   }
   if (instanceMode.value === 'create') {
     payload.proxmox_node = instanceForm.proxmox_node.trim()
@@ -279,6 +298,31 @@ function instancePayload(): Record<string, unknown> {
   return payload
 }
 
+function statusCanBeEdited(): boolean {
+  const status = selectedInstance.value?.status
+  return !status || manageableInstanceStatuses.includes(status)
+}
+
+function configuredHint(
+  configured: boolean | null | undefined,
+  label: string,
+): string {
+  if (instanceMode.value !== 'edit') return ''
+  return configured
+    ? `${label}：已配置（脱敏）；留空保持不变`
+    : `${label}：未配置`
+}
+
+function hasSensitiveChanges(): boolean {
+  return [
+    instanceForm.proxmox_node,
+    instanceForm.proxmox_vm_id,
+    instanceForm.compatibility_key,
+    instanceForm.vm_ip,
+    instanceForm.guacamole_connection_id,
+  ].some((value) => value.trim().length > 0)
+}
+
 function changeAssignment(event: Event): void {
   const value = (event.target as HTMLSelectElement).value
   if (value === 'POOL') {
@@ -307,6 +351,14 @@ async function submitInstance(): Promise<void> {
   }
   if (!instanceForm.pool_id && !instanceForm.dedicated_environment_id) {
     modalError.value = '请选择共享池或专属环境。'
+    return
+  }
+  if (
+    instanceMode.value === 'edit' &&
+    hasSensitiveChanges() &&
+    !window.confirm('你正在替换已脱敏的基础设施配置，确认继续吗？')
+  ) {
+    modalError.value = '未确认替换脱敏配置，已保留原配置。'
     return
   }
   instanceSubmitting.value = true
@@ -688,7 +740,27 @@ onBeforeUnmount(() => {
               v-model="instanceForm.vm_name"
               required
               maxlength="255"
-          /></label>
+           /></label>
+          <label
+            >状态<select
+              v-model="instanceForm.status"
+              data-testid="instance-status"
+              :disabled="instanceMode === 'edit' && !statusCanBeEdited()"
+            >
+              <option
+                v-for="status in instanceStatusesForForm"
+                :key="status"
+                :value="status"
+              >
+                {{ instanceStatusLabels[status] }}
+              </option>
+            </select>
+            <span
+              v-if="instanceMode === 'edit' && !statusCanBeEdited()"
+              class="muted"
+              >当前仍有活动租约或会话，只能由生命周期流程修改状态。</span
+            ></label
+          >
           <label
             >归属类型<select
               :value="instanceForm.pool_id ? 'POOL' : 'DEDICATED'"
@@ -726,25 +798,61 @@ onBeforeUnmount(() => {
               v-model="instanceForm.compatibility_key"
               type="password"
               autocomplete="off"
-          /></label>
+          /><span v-if="instanceMode === 'edit'" class="muted">{{
+            configuredHint(selectedInstance?.compatibility_configured, '兼容性配置')
+          }}</span></label>
           <div class="form-grid">
             <label
               >Proxmox 节点<input
                 v-model="instanceForm.proxmox_node"
-                required /></label
+                data-testid="instance-proxmox-node"
+                :required="instanceMode === 'create'"
+                :placeholder="
+                  instanceMode === 'edit' && selectedInstance?.proxmox_configured
+                    ? '已配置（脱敏），留空保持不变'
+                    : ''
+                " /><span v-if="instanceMode === 'edit'" class="muted">{{
+                configuredHint(selectedInstance?.proxmox_configured, 'Proxmox 节点')
+              }}</span></label
             ><label
               >VM ID<input
                 v-model="instanceForm.proxmox_vm_id"
-                required
+                data-testid="instance-proxmox-vm-id"
+                :required="instanceMode === 'create'"
+                :placeholder="
+                  instanceMode === 'edit' && selectedInstance?.proxmox_configured
+                    ? '已配置（脱敏），留空保持不变'
+                    : ''
+                "
                 inputmode="numeric"
-            /></label>
+            /><span v-if="instanceMode === 'edit'" class="muted">{{
+              configuredHint(selectedInstance?.proxmox_configured, 'VM ID')
+            }}</span></label>
           </div>
           <div class="form-grid">
-            <label>VM 地址（可选）<input v-model="instanceForm.vm_ip" /></label
+            <label
+              >VM 地址（可选）<input
+                v-model="instanceForm.vm_ip"
+                :placeholder="
+                  instanceMode === 'edit' && selectedInstance?.vm_ip_configured
+                    ? '已配置（脱敏），留空保持不变'
+                    : ''
+                " /><span v-if="instanceMode === 'edit'" class="muted">{{
+                configuredHint(selectedInstance?.vm_ip_configured, 'VM 地址')
+              }}</span></label
             ><label
               >Guacamole 连接标识（可选）<input
                 v-model="instanceForm.guacamole_connection_id"
-            /></label>
+                :placeholder="
+                  instanceMode === 'edit' && selectedInstance?.guacamole_configured
+                    ? '已配置（脱敏），留空保持不变'
+                    : ''
+                " /><span v-if="instanceMode === 'edit'" class="muted">{{
+                configuredHint(
+                  selectedInstance?.guacamole_configured,
+                  'Guacamole 连接标识',
+                )
+              }}</span></label>
           </div>
           <p class="muted">池成员保存后会进入“待复核”，不会立即参与分配。</p>
           <p v-if="modalError" class="form-error" role="alert">

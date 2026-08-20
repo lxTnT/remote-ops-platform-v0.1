@@ -1,6 +1,7 @@
 import type {
   AdminAuditLogPage,
   AdminPlatformApi,
+  AdminReleaseRecovery,
   AdminWorkspaceLeasePage,
   AdminWorkspaceSummary,
 } from './admin'
@@ -159,6 +160,7 @@ export interface WorkspaceInstanceCreateInput {
   compatibility_key?: string | null
   vm_ip?: string | null
   guacamole_connection_id?: string | null
+  status?: WorkspaceInstanceStatus
 }
 
 export type WorkspaceInstancePatchInput = Partial<
@@ -281,6 +283,7 @@ export interface RemoteEnvironmentInput {
   vpn_entry?: string | null
   bastion_url?: string | null
   workspace_policy: WorkspacePolicy
+  workspace_pool_id?: string | null
   status: RemoteEnvironmentStatus
   instructions: string | null
 }
@@ -743,6 +746,17 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
   forceReleaseLease: (leaseId, input) =>
     request<WorkspaceLease>(
       `/api/v1/leases/${encodeURIComponent(leaseId)}/force-release`,
+      { method: 'POST', body: JSON.stringify(input) },
+    ),
+
+  getReleaseRecovery: (leaseId) =>
+    request<AdminReleaseRecovery>(
+      `/api/v1/admin/workspace-leases/${encodeURIComponent(leaseId)}/release-recovery`,
+    ),
+
+  retryReleaseRecovery: (leaseId, input) =>
+    request<AdminReleaseRecovery>(
+      `/api/v1/admin/workspace-leases/${encodeURIComponent(leaseId)}/release-recovery/retry`,
       { method: 'POST', body: JSON.stringify(input) },
     ),
 
