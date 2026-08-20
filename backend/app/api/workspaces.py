@@ -883,10 +883,7 @@ def update_workspace_instance(
     if instance is None:
         raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
     updates: dict[str, Any] = payload.model_dump(exclude_unset=True)
-    if (
-        "status" in updates
-        and updates["status"] not in ADMIN_MANAGEABLE_INSTANCE_STATUSES
-    ):
+    if "status" in updates and updates["status"] not in ADMIN_MANAGEABLE_INSTANCE_STATUSES:
         raise AppError(
             "WORKSPACE_INSTANCE_STATUS_CONFLICT",
             "Runtime workspace states are controlled by the lease lifecycle",

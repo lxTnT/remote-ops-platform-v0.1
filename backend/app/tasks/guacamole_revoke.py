@@ -183,7 +183,6 @@ def run_revoke_once(
         _finalize_safe_no_session_releases(session, now=utcnow())
         return row
 
-
     except Exception as exc:
         with session.begin():
             persisted = session.scalar(

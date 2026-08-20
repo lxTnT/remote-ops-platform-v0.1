@@ -445,10 +445,13 @@ def test_admin_release_recovery_is_deidentified_idempotent_and_operator_forbidde
             client.get(f"/api/v1/admin/workspace-leases/{lease_id}/release-recovery").status_code
             == 403
         )
-        assert client.post(
-            f"/api/v1/admin/workspace-leases/{lease_id}/release-recovery/retry",
-            json={"idempotency_key": "operator-must-fail"},
-        ).status_code == 403
+        assert (
+            client.post(
+                f"/api/v1/admin/workspace-leases/{lease_id}/release-recovery/retry",
+                json={"idempotency_key": "operator-must-fail"},
+            ).status_code
+            == 403
+        )
 
     with factory() as session:
         row = session.scalar(select(GuacamoleRevokeOutbox))

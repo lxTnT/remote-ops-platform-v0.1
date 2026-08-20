@@ -135,19 +135,25 @@ class AdminReleaseRecoveryResponse(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     lease_status: WorkspaceLeaseStatus
-    release_delivery_status: Literal[
-        "FAILED",
-        "REVOKE_PENDING",
-        "WAITING_FOR_DISCONNECT",
-        "READY_TO_COMPLETE",
-    ] | None
-    blocker_reason: Literal[
-        "REVOKE_DEAD_LETTER",
-        "REVOKE_PENDING",
-        "REVOKE_NOT_QUEUED",
-        "ACTIVE_SESSION",
-        "EXTERNAL_SESSION_FACT",
-    ] | None
+    release_delivery_status: (
+        Literal[
+            "FAILED",
+            "REVOKE_PENDING",
+            "WAITING_FOR_DISCONNECT",
+            "READY_TO_COMPLETE",
+        ]
+        | None
+    )
+    blocker_reason: (
+        Literal[
+            "REVOKE_DEAD_LETTER",
+            "REVOKE_PENDING",
+            "REVOKE_NOT_QUEUED",
+            "ACTIVE_SESSION",
+            "EXTERNAL_SESSION_FACT",
+        ]
+        | None
+    )
     required_count: int
     succeeded_count: int
     pending_count: int
@@ -359,8 +365,7 @@ def _lease_select(conditions: list[ColumnElement[bool]]) -> Select[Any]:
                 WorkspaceLease.release_generation.is_(None),
                 and_(
                     GuacamoleRevokeOutbox.required_for_release.is_(True),
-                    GuacamoleRevokeOutbox.release_generation
-                    == WorkspaceLease.release_generation,
+                    GuacamoleRevokeOutbox.release_generation == WorkspaceLease.release_generation,
                 ),
             )
         )

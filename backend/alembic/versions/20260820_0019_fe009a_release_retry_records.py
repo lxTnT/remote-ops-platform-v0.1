@@ -24,9 +24,7 @@ def _datetime() -> sa.types.TypeEngine[object]:
 
 def _current_timestamp_default() -> sa.TextClause:
     expression = (
-        "CURRENT_TIMESTAMP(6)"
-        if op.get_bind().dialect.name == "mysql"
-        else "CURRENT_TIMESTAMP"
+        "CURRENT_TIMESTAMP(6)" if op.get_bind().dialect.name == "mysql" else "CURRENT_TIMESTAMP"
     )
     return sa.text(expression)
 
@@ -62,8 +60,7 @@ def upgrade() -> None:
             mysql_charset="utf8mb4",
         )
     index_names = {
-        index["name"]
-        for index in sa.inspect(bind).get_indexes("workspace_lease_release_retries")
+        index["name"] for index in sa.inspect(bind).get_indexes("workspace_lease_release_retries")
     }
     if "ix_workspace_lease_release_retries_lease_id" not in index_names:
         op.create_index(
