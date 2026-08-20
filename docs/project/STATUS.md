@@ -343,5 +343,8 @@ FE-009A 审查修复已完成受控本机切片：0017/0018 downgrade 保留 rel
 `LEASE_EXPIRED` 行建立当前 required set，历史 reconnect dead letter 留作 housekeeping，无法证明时
 保持 fail-closed。管理员响应/审计摘要不返回内部 release generation；Gateway revoke malformed 固定
 409，其他接口仍严格 422；运行态实例 PATCH 固定冲突，前端禁用对应状态选择。固定序列已由本机 worker
-seam 参数化循环 20 次，并补当前 fence 不完整负向与 retry 并发回归。Backend/Gateway/Frontend 全量、
-真实 MySQL 8.4、Java、Compose、公司浏览器/Guacamole/RDP 和 rollback 证据仍待最终门禁；不得生成正式 ZIP。
+seam 参数化循环 20 次，并补当前 fence 不完整负向与 retry 并发回归。本机 Backend `271 passed / 11 skipped / 5 warnings`、
+Gateway `71 passed / 2 skipped`、Frontend `15 files / 111 passed`，相关 ruff check、mypy、typecheck、lint、format check、
+build 均通过；全量 ruff format 仍有既有基线文件漂移，未重排无关文件。本机 Docker/Compose CLI 可见但 Docker Linux
+daemon 未运行，Java/Maven 不可用；真实 MySQL 8.4、Java/Compose 运行时、公司浏览器/Guacamole/RDP 和 rollback
+证据仍待最终门禁。不得生成正式 ZIP 或标记公司 PASS。
