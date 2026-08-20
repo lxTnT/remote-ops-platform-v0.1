@@ -338,3 +338,36 @@ def test_revoke_request_accepts_user_disconnect_without_widening_other_reasons()
     )
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "REVOKED"
+
+
+def test_revoke_http_is_idempotent_only_for_same_lease_and_reference() -> None:
+    service, _store = _service()
+    lease_id, launch_reference = _issue(service)
+    application = create_app(service.settings, configured_service=service)
+    client = TestClient(application)
+    headers = {
+        "X-Remote-Ops-Gateway-Key": service.settings.gateway_key.get_secret_value()
+    }
+    payload = {
+        "lease_id": str(lease_id),
+        "launch_reference": launch_reference,
+        "reason": "LEASE_RELEASED",
+    }
+
+    first = client.post("/v1/launches/revoke", json=payload, headers=headers)
+    replay = client.post("/v1/launches/revoke", json=payload, headers=headers)
+    wrong_lease = client.post(
+        "/v1/launches/revoke",
+        json={**payload, "lease_id": str(uuid4())},
+        headers=headers,
+    )
+    malformed = client.post(
+        "/v1/launches/revoke",
+        json={"lease_id": str(lease_id), "launch_reference": launch_reference},
+        headers=headers,
+    )
+
+    assert first.status_code == 200
+    assert replay.status_code == 200
+    assert wrong_lease.status_code == 409
+    assert malformed.status_code == 422

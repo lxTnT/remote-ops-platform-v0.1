@@ -276,6 +276,22 @@ def test_unknown_revoke_persists_tombstone_until_launch_ttl() -> None:
     assert issued.state.value == "ISSUED"
 
 
+def test_revoke_is_exactly_idempotent_but_wrong_lease_remains_conflict() -> None:
+    service, store, _ = make_service()
+    lease_id, reference = issue(service)
+
+    service.revoke_launch(launch_reference=reference, lease_id=lease_id)
+    service.revoke_launch(launch_reference=reference, lease_id=lease_id)
+    revoked = store.get_launch(reference)
+    assert revoked is not None
+    assert revoked.state.value == "REVOKED"
+
+    with pytest.raises(GatewayError) as error:
+        service.revoke_launch(launch_reference=reference, lease_id=uuid4())
+    assert error.value.status_code == 409
+    assert error.value.code == "GUACAMOLE_SESSION_CONFLICT"
+
+
 def test_expired_issued_reference_cannot_be_reused() -> None:
     service, store, _ = make_service()
     lease_id, reference = issue(service)
