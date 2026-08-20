@@ -974,6 +974,10 @@ def test_reconnect_cleanup_dead_letter_does_not_block_current_release(
     with guacamole_db() as session:
         completed = session.get(WorkspaceLease, uuid.UUID(str(lease["id"])))
         assert completed is not None and completed.status == WorkspaceLeaseStatus.RELEASED
+        released_instance = session.get(WorkspaceInstance, instance.id)
+        assert released_instance is not None
+        assert released_instance.status == WorkspaceInstanceStatus.AVAILABLE
+        assert session.get(WorkspaceLeaseSlot, instance.id) is None
         rows = session.scalars(
             select(GuacamoleRevokeOutbox).where(GuacamoleRevokeOutbox.lease_id == completed.id)
         ).all()
