@@ -94,7 +94,10 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
     command.downgrade(config, "base")
     engine = create_engine(database_url)
     try:
-        assert set(inspect(engine).get_table_names()) == {"alembic_version"}
+        assert set(inspect(engine).get_table_names()) == {
+            "alembic_version",
+            "workspace_lease_release_retries",
+        }
     finally:
         engine.dispose()
 

@@ -48,12 +48,10 @@ def upgrade() -> None:
                 nullable=False,
                 server_default=_current_timestamp_default(),
             ),
-            sa.ForeignKeyConstraint(
-                ["lease_id"],
-                ["workspace_leases.id"],
-                name="fk_workspace_lease_release_retries_lease",
-                ondelete="RESTRICT",
-            ),
+            # Deliberately no physical FK: these audit outcomes must remain
+            # retainable while an additive compatibility rollback removes the
+            # live workspace tables.  The application model still validates
+            # lease ownership before writing a record.
             sa.PrimaryKeyConstraint("id", name="pk_workspace_lease_release_retries"),
             sa.UniqueConstraint(
                 "lease_id",

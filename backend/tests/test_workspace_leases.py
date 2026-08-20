@@ -876,6 +876,23 @@ def test_release_with_active_session_waits_in_releasing(workspace_db) -> None:
         )
         assert releasing.status_code == 200
         assert releasing.json()["status"] == "RELEASING"
+    with workspace_db() as session:
+        releasing_lease = session.get(WorkspaceLease, uuid.UUID(lease_id))
+        assert releasing_lease is not None and releasing_lease.release_generation is not None
+        session.add(
+            GuacamoleRevokeOutbox(
+                lease_id=releasing_lease.id,
+                launch_reference="remote-launch:active-release-worker-witness",
+                reason="FORCE_RELEASED",
+                status="SUCCEEDED",
+                required_for_release=True,
+                release_generation=releasing_lease.release_generation,
+                next_attempt_at=utcnow(),
+                delivered_at=utcnow(),
+            )
+        )
+        session.commit()
+    with _client(workspace_db, user=operator, admin=admin) as client:
         blocked = client.post(
             f"/api/v1/remote-environments/{environment.id}/leases",
             json={
