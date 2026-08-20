@@ -187,4 +187,30 @@ describe('WorkspaceResources', () => {
       expect.objectContaining({ status: 'AVAILABLE' }),
     )
   })
+
+  it('disables runtime status editing instead of presenting a 422-producing choice', async () => {
+    const runtimeInstance = { ...instance, status: 'LEASED' as const }
+    const api = apiWith({
+      listWorkspaceInstances: vi.fn().mockResolvedValue([runtimeInstance]),
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '编辑')
+      ?.trigger('click')
+
+    const status = wrapper.get('[data-testid="instance-status"]')
+    expect(status.attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('只能由生命周期流程修改状态。')
+    expect(status.findAll('option').map((option) => option.element.value)).toEqual([
+      'LEASED',
+      'PROVISIONING',
+      'AVAILABLE',
+      'MAINTENANCE',
+      'OFFLINE',
+      'ERROR',
+    ])
+  })
 })
