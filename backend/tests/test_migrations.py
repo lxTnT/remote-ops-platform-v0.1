@@ -47,6 +47,7 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
             "sync_errors",
             "guacamole_launch_claims",
             "guacamole_revoke_outbox",
+            "workspace_lease_release_retries",
             "p2_003e_readiness_gates",
         } <= tables
         workspace_columns = {
@@ -85,7 +86,7 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "20260820_0018"
+                == "20260820_0019"
             )
     finally:
         engine.dispose()
@@ -143,7 +144,8 @@ def test_fe009a_downgrade_and_reupgrade_retains_release_fence_data(tmp_path, mon
                 "INSERT INTO guacamole_revoke_outbox "
                 "(id, lease_id, launch_reference, reason, status, required_for_release, "
                 "release_generation, rearm_count) VALUES "
-                "(:id, :lease_id, 'remote-launch:retained', 'LEASE_RELEASED', 'DEAD_LETTER', 1, 9, 2)"
+                "(:id, :lease_id, 'remote-launch:retained', 'LEASE_RELEASED', "
+                "'DEAD_LETTER', 1, 9, 2)"
             ),
             {"id": outbox_id, "lease_id": lease_id},
         )
@@ -151,7 +153,9 @@ def test_fe009a_downgrade_and_reupgrade_retains_release_fence_data(tmp_path, mon
     command.downgrade(config, "20260814_0016")
     engine = create_engine(database_url)
     try:
-        lease_columns = {column["name"] for column in inspect(engine).get_columns("workspace_leases")}
+        lease_columns = {
+            column["name"] for column in inspect(engine).get_columns("workspace_leases")
+        }
         outbox_columns = {
             column["name"] for column in inspect(engine).get_columns("guacamole_revoke_outbox")
         }
@@ -183,7 +187,7 @@ def test_fe009a_downgrade_and_reupgrade_retains_release_fence_data(tmp_path, mon
         with engine.connect() as connection:
             assert connection.execute(
                 text("SELECT version_num FROM alembic_version")
-            ).scalar_one() == "20260820_0018"
+            ).scalar_one() == "20260820_0019"
             assert connection.execute(
                 text("SELECT release_generation FROM workspace_leases WHERE id = :id"),
                 {"id": lease_id},
@@ -304,7 +308,7 @@ def test_upgrade_downgrade_and_reupgrade_on_live_mysql() -> None:
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "20260820_0018"
+                == "20260820_0019"
             )
     finally:
         engine.dispose()

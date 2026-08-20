@@ -135,7 +135,6 @@ class AdminReleaseRecoveryResponse(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     lease_status: WorkspaceLeaseStatus
-    release_generation: int | None
     release_delivery_status: Literal[
         "FAILED",
         "REVOKE_PENDING",

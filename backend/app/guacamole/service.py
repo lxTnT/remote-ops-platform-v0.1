@@ -271,7 +271,6 @@ def _queue_revoke(
                 object_type="GUACAMOLE_REVOKE_OUTBOX",
                 object_id=existing.id,
                 summary={
-                    "release_generation": release_generation,
                     "rearm_count": existing.rearm_count,
                     "reason": reason,
                 },

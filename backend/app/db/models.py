@@ -625,6 +625,9 @@ class WorkspaceLease(TimestampMixin, Base):
         back_populates="lease"
     )
     renewal_records: Mapped[list[WorkspaceLeaseRenewal]] = relationship(back_populates="lease")
+    release_retry_records: Mapped[list[WorkspaceLeaseReleaseRetry]] = relationship(
+        back_populates="lease"
+    )
 
 
 class WorkspaceLeaseSlot(Base):
@@ -688,6 +691,40 @@ class WorkspaceLeaseRenewal(Base):
     )
 
     lease: Mapped[WorkspaceLease] = relationship(back_populates="renewal_records")
+
+
+class WorkspaceLeaseReleaseRetry(Base):
+    """Durable idempotency outcomes for administrator release recovery."""
+
+    __tablename__ = "workspace_lease_release_retries"
+    __table_args__ = table_args(
+        UniqueConstraint(
+            "lease_id", "idempotency_key_hash", name="uq_workspace_lease_release_retry_key"
+        ),
+        Index("ix_workspace_lease_release_retries_lease_id", "lease_id"),
+        Index("ix_workspace_lease_release_retries_created_at", "created_at"),
+    )
+
+    id = uuid_column()
+    lease_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey(
+            "workspace_leases.id",
+            name="fk_workspace_lease_release_retries_lease",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    idempotency_key_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    release_generation: Mapped[int | None] = mapped_column(Integer)
+    rearmed_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=CurrentTimestamp6()
+    )
+
+    lease: Mapped[WorkspaceLease] = relationship(back_populates="release_retry_records")
 
 
 class WorkspaceLeaseAcquisition(Base):
@@ -1040,6 +1077,7 @@ __all__ = [
     "WorkspaceLeaseAcquisition",
     "WorkspaceLease",
     "WorkspaceLeaseRenewal",
+    "WorkspaceLeaseReleaseRetry",
     "WorkspaceLeaseSlot",
     "WorkspaceLeaseStatus",
     "WorkspacePool",

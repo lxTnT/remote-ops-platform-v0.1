@@ -227,11 +227,8 @@ class WorkspaceInstancePatch(ApiModel):
 
     @model_validator(mode="after")
     def validate_status(self) -> WorkspaceInstancePatch:
-        if "status" in self.model_fields_set:
-            if self.status is None:
-                raise ValueError("status cannot be null")
-            if self.status not in ADMIN_MANAGEABLE_INSTANCE_STATUSES:
-                raise ValueError("runtime lease states are not administrator-maintainable")
+        if "status" in self.model_fields_set and self.status is None:
+            raise ValueError("status cannot be null")
         return self
 
 
@@ -886,6 +883,15 @@ def update_workspace_instance(
     if instance is None:
         raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
     updates: dict[str, Any] = payload.model_dump(exclude_unset=True)
+    if (
+        "status" in updates
+        and updates["status"] not in ADMIN_MANAGEABLE_INSTANCE_STATUSES
+    ):
+        raise AppError(
+            "WORKSPACE_INSTANCE_STATUS_CONFLICT",
+            "Runtime workspace states are controlled by the lease lifecycle",
+            409,
+        )
     if updates and instance_has_active_facts(session, instance.id):
         raise AppError("WORKSPACE_IN_USE", "Workspace instance has an active lease", 409)
     pool_id = updates.get("pool_id", instance.pool_id)

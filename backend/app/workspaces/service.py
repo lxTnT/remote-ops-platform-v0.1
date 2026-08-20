@@ -11,9 +11,11 @@ import json
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, NoReturn
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, insert, select
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -36,6 +38,7 @@ from app.db.models import (
     WorkspaceInstanceStatus,
     WorkspaceLease,
     WorkspaceLeaseAcquisition,
+    WorkspaceLeaseReleaseRetry,
     WorkspaceLeaseRenewal,
     WorkspaceLeaseSlot,
     WorkspaceLeaseStatus,
@@ -1327,7 +1330,7 @@ def complete_release(
         )
     revoke_statuses = list(session.scalars(revoke_query).all())
     if not revoke_statuses:
-        if without_disconnect_witness:
+        if lease.release_generation is not None or without_disconnect_witness:
             raise AppError(
                 "GUACAMOLE_REVOKE_PENDING",
                 "Remote session revocation is still pending",
@@ -1457,7 +1460,6 @@ def release_recovery_diagnostics(session: Session, lease_id: UUID) -> dict[str, 
 
     return {
         "lease_status": lease.status.value,
-        "release_generation": lease.release_generation,
         "release_delivery_status": release_delivery_status,
         "blocker_reason": blocker_reason,
         "required_count": required_count,
@@ -1499,12 +1501,52 @@ def retry_release_revokes(
             status_code=422,
         )
     key_hash = _hash_idempotency_key(normalized_key)
-    if lease.release_retry_key_hash == key_hash:
+    retry_record = session.scalar(
+        select(WorkspaceLeaseReleaseRetry)
+        .where(
+            WorkspaceLeaseReleaseRetry.lease_id == lease.id,
+            WorkspaceLeaseReleaseRetry.idempotency_key_hash == key_hash,
+        )
+        .with_for_update()
+    )
+    if retry_record is not None:
         summary = release_recovery_diagnostics(session, lease_id)
         summary["idempotent_replay"] = True
         session.commit()
         return summary
 
+    # Claim the key before touching outbox rows.  The unique constraint and
+    # dialect-native no-op insert make two workers converge on one durable
+    # outcome even when a local SQLite seam cannot enforce FOR UPDATE.
+    retry_id = uuid4()
+    retry_values = {
+        "id": retry_id,
+        "lease_id": lease.id,
+        "idempotency_key_hash": key_hash,
+        "release_generation": lease.release_generation,
+        "rearmed_count": 0,
+    }
+    dialect_name = session.bind.dialect.name if session.bind is not None else ""
+    if dialect_name == "sqlite":
+        insert_statement = sqlite_insert(WorkspaceLeaseReleaseRetry).values(retry_values)
+        insert_statement = insert_statement.on_conflict_do_nothing(
+            index_elements=["lease_id", "idempotency_key_hash"]
+        )
+    elif dialect_name == "mysql":
+        insert_statement = mysql_insert(WorkspaceLeaseReleaseRetry).values(retry_values).prefix_with(
+            "IGNORE"
+        )
+    else:
+        insert_statement = insert(WorkspaceLeaseReleaseRetry).values(retry_values)
+    inserted = session.execute(insert_statement)
+    if inserted.rowcount == 0:
+        summary = release_recovery_diagnostics(session, lease_id)
+        summary["idempotent_replay"] = True
+        session.commit()
+        return summary
+
+    # Keep the legacy digest column populated for older readers, but the
+    # persistent retry table above is authoritative and retains every key.
     lease.release_retry_key_hash = key_hash
     query = select(GuacamoleRevokeOutbox).where(
         GuacamoleRevokeOutbox.lease_id == lease.id,
@@ -1531,10 +1573,12 @@ def retry_release_revokes(
         object_id=lease.id,
         source_ip=source_ip,
         summary={
-            "release_generation": lease.release_generation,
             "rearmed_count": rearmed_count,
         },
     )
+    retry_record = session.get(WorkspaceLeaseReleaseRetry, retry_id)
+    assert retry_record is not None
+    retry_record.rearmed_count = rearmed_count
     summary = release_recovery_diagnostics(session, lease_id)
     summary["rearmed_count"] = rearmed_count
     session.commit()
