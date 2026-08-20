@@ -204,7 +204,9 @@ describe('WorkspaceResources', () => {
     const status = wrapper.get('[data-testid="instance-status"]')
     expect(status.attributes('disabled')).toBeDefined()
     expect(wrapper.text()).toContain('只能由生命周期流程修改状态。')
-    expect(status.findAll('option').map((option) => option.element.value)).toEqual([
+    expect(
+      status.findAll('option').map((option) => option.element.value),
+    ).toEqual([
       'LEASED',
       'PROVISIONING',
       'AVAILABLE',
