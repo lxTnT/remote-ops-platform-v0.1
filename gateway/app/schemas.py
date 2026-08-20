@@ -39,6 +39,14 @@ class RevokeRequest(StrictModel):
     launch_reference: str = Field(min_length=1, max_length=255)
     reason: str = Field(pattern="^(LEASE_RELEASED|LEASE_EXPIRED|FORCE_RELEASED|USER_DISCONNECT)$")
 
+    @field_validator("launch_reference")
+    @classmethod
+    def normalize_launch_reference(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("launch_reference must not be blank")
+        return value
+
 
 class RevokeResponse(StrictModel):
     launch_reference: str

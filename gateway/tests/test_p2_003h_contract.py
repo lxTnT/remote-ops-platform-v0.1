@@ -377,3 +377,25 @@ def test_revoke_http_is_idempotent_only_for_same_lease_and_reference() -> None:
     assert wrong_lease.status_code == 409
     assert malformed.status_code == 409
     assert strict_other_route.status_code == 422
+
+
+@pytest.mark.parametrize("launch_reference", ["", "   ", "\t\n"])
+def test_revoke_http_rejects_empty_or_whitespace_launch_reference(
+    launch_reference: str,
+) -> None:
+    service, _store = _service()
+    application = create_app(service.settings, configured_service=service)
+    client = TestClient(application)
+    response = client.post(
+        "/v1/launches/revoke",
+        json={
+            "lease_id": str(uuid4()),
+            "launch_reference": launch_reference,
+            "reason": "LEASE_RELEASED",
+        },
+        headers={"X-Remote-Ops-Gateway-Key": service.settings.gateway_key.get_secret_value()},
+    )
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "GUACAMOLE_SESSION_CONFLICT"
+    assert response.json()["error"]["message"] == "Guacamole session conflicts"
