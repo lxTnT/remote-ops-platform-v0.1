@@ -382,7 +382,11 @@ Java/Compose/运行时、公司浏览器/Guacamole/RDP、现场 rollback 和正�
 
 ## 发布流程优化（2026-08-21）
 
-D-086/ADR-0063 已建立 `RC-PATCH / RC-RELEASE / RC-CRITICAL` 变更分级、强制升级条件、测试失效矩阵和组件级制品身份。新任务立即按该规范分类；REL-001B 的 Manifest v2、Git blob 输入摘要、validator 与 shadow mode 尚未实现，因此当前 JAR/镜像仍执行整仓冻结 HEAD 绑定，不允许人工复用。本流程提交与 FE-009B 候选分支隔离，不改变其代码、JAR 或公司 PENDING 状态。
+D-086/ADR-0063 已建立 `RC-PATCH / RC-RELEASE / RC-CRITICAL` 变更分级、强制升级条件、测试失效矩阵和组件级制品身份。REL-001B 已完成 Manifest v2、Git blob 输入摘要、validator、生成器和 shadow mode 本机门禁；正式 builder 复用仍关闭，因此当前 JAR/镜像继续执行整仓冻结 HEAD 绑定，不允许人工复用。本流程提交与 FE-009B/FE-009C 候选分支隔离，不改变其代码、JAR 或公司 PENDING 状态。
+
+## REL-001B 组件输入摘要与 Manifest v2（2026-08-21）
+
+REL-001B 在独立分支完成四类制品输入 descriptor、冻结提交下的 Git blob 摘要、Manifest v2 fail-closed 校验、Manifest 生成器和 shadow comparison。输入路径的反斜杠、穿越、重复、缺失和空 selector 固定拒绝；篡改制品、撤销记录、来源包/Manifest/工具链漂移固定拒绝；旧 Manifest 继续走旧整仓绑定。REL-001B 本机状态为 `LOCAL_GATES_PASS / REUSE_DISABLED / COMPANY_NOT_REQUIRED`，未生成或修改镜像/JAR/ZIP，不改变当前 FE-009C 公司验证包。正式复用启用仍需另建决策和定向验证。
 
 ## FE-009C 受控试用范围冻结（2026-08-21）
 

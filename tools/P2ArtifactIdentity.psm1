@@ -76,12 +76,14 @@ function Get-ArtifactDescriptorPaths {
     foreach ($fileValue in $files) {
         $file = Assert-ArtifactSafePath -Path ([string]$fileValue)
         if (-not $selectors.Add("file:$file")) { throw "duplicate artifact input selector: $file" }
-        Invoke-ArtifactGit -Repository $Repository -Arguments @('cat-file', '-e', "$($SourceCommit):$file") | Out-Null
+        $fileType = (@(Invoke-ArtifactGit -Repository $Repository -Arguments @('cat-file', '-t', "$($SourceCommit):$file")))[0].Trim()
+        if ($fileType -ne 'blob') { throw "tracked input is not a Git blob: $file" }
         if ($selected.Contains($file)) { throw "duplicate artifact input path: $file" }
         $selected.Add($file)
     }
     if (-not $selected.Contains($DescriptorRelativePath)) {
-        Invoke-ArtifactGit -Repository $Repository -Arguments @('cat-file', '-e', "$($SourceCommit):$DescriptorRelativePath") | Out-Null
+        $descriptorType = (@(Invoke-ArtifactGit -Repository $Repository -Arguments @('cat-file', '-t', "$($SourceCommit):$DescriptorRelativePath")))[0].Trim()
+        if ($descriptorType -ne 'blob') { throw "artifact descriptor is not a Git blob: $DescriptorRelativePath" }
         $selected.Add($DescriptorRelativePath)
     }
     return @($selected)
@@ -118,6 +120,8 @@ function Get-P2ArtifactInputIdentity {
     $inputFiles = New-Object System.Collections.Generic.List[object]
     $digestLines = New-Object System.Collections.Generic.List[string]
     foreach ($path in $sortedPaths) {
+        $pathType = (@(Invoke-ArtifactGit -Repository $Repository -Arguments @('cat-file', '-t', "$commit`:$path")))[0].Trim()
+        if ($pathType -ne 'blob') { throw "tracked input is not a Git blob: $path" }
         $blobOutput = @(Invoke-ArtifactGit -Repository $Repository -Arguments @('rev-parse', "$commit`:$path"))
         $blob = $blobOutput[0].Trim().ToLowerInvariant()
         if ($blob -notmatch '^[0-9a-f]{40}$') { throw "tracked input has invalid blob SHA: $path" }
@@ -282,11 +286,16 @@ function Assert-P2ArtifactManifestV2 {
             $actualSourcePackageSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $SourcePackagePath).Hash.ToLowerInvariant()
             if ($actualSourcePackageSha -ne ([string]$reused.package_sha256).ToLowerInvariant()) { throw "source package SHA mismatch: $artifactId" }
             $sourceManifest = Read-ArtifactJsonFile -Path $SourceManifestPath
+            if ([int]$sourceManifest.schema_version -ne 2 -or
+                [string]$sourceManifest.release_source_commit -notmatch '^[0-9a-fA-F]{40}$') {
+                throw "source Manifest v2 binding is invalid: $artifactId"
+            }
             $sourceEntries = @($sourceManifest.artifacts | Where-Object { [string]$_.artifact_id -eq $artifactId })
             if ($sourceEntries.Count -ne 1) { throw "source Manifest artifact is missing or duplicated: $artifactId" }
             $sourceEntry = $sourceEntries[0]
             if ([string]$sourceEntry.artifact_sha256 -ne [string]$entry.artifact_sha256 -or
                 [string]$sourceEntry.artifact_source_digest -ne [string]$entry.artifact_source_digest -or
+                [string]$sourceEntry.artifact_source_commit -ne [string]$entry.artifact_source_commit -or
                 (ConvertTo-ArtifactCanonicalJson $sourceEntry.toolchain_identity) -ne (ConvertTo-ArtifactCanonicalJson $entry.toolchain_identity) -or
                 [string]$sourceEntry.approval_status -ne 'APPROVED') {
                 throw "source Manifest binding mismatch: $artifactId"
@@ -325,6 +334,14 @@ function Compare-P2ArtifactBindingShadow {
         $result = if ($digestSame -and $toolchainSame) { 'SHADOW_MATCH' } else { 'SHADOW_DIFFERENT' }
         if ($result -eq 'SHADOW_DIFFERENT' -and $overall -eq 'SHADOW_MATCH') { $overall = 'SHADOW_DIFFERENT' }
         $rows.Add([ordered]@{ artifact_id = $id; result = $result; input_digest_same = $digestSame; toolchain_same = $toolchainSame })
+    }
+    $currentIds = @($current.artifacts | ForEach-Object { [string]$_.artifact_id })
+    foreach ($baselineEntry in @($baseline.artifacts)) {
+        $baselineId = [string]$baselineEntry.artifact_id
+        if ($baselineId -notin $currentIds) {
+            $rows.Add([ordered]@{ artifact_id = $baselineId; result = 'SHADOW_REJECTED'; reason = 'CURRENT_ARTIFACT_MISSING' })
+            $overall = 'SHADOW_REJECTED'
+        }
     }
     return New-Object PSObject -Property ([ordered]@{ result = $overall; artifacts = @($rows.ToArray()) })
 }

@@ -123,6 +123,10 @@ try {
     [IO.File]::WriteAllText($reuseManifestPath, (($reuseManifestObject | ConvertTo-Json -Depth 10) + "`n"), $utf8)
     $reuseResult = Assert-P2ArtifactManifestV2 -ManifestPath $reuseManifestPath -Repository $fixtureRoot -ReleaseCommit $inputChanged -PackageRoot $packageRoot -SourcePackagePath $sourcePackagePath -SourceManifestPath $sourceManifestPath
     Assert-True ($reuseResult.result -eq 'PASS') 'approved reused artifact is accepted'
+    $sourceManifestObject.artifacts[0].artifact_source_commit = $docsOnly
+    [IO.File]::WriteAllText($sourceManifestPath, (($sourceManifestObject | ConvertTo-Json -Depth 10) + "`n"), $utf8)
+    Assert-Throws { Assert-P2ArtifactManifestV2 -ManifestPath $reuseManifestPath -Repository $fixtureRoot -ReleaseCommit $inputChanged -PackageRoot $packageRoot -SourcePackagePath $sourcePackagePath -SourceManifestPath $sourceManifestPath } 'source artifact commit drift is rejected'
+    $sourceManifestObject.artifacts[0].artifact_source_commit = $inputChanged
     $sourceManifestObject.artifacts[0].toolchain_identity.version = '2'
     [IO.File]::WriteAllText($sourceManifestPath, (($sourceManifestObject | ConvertTo-Json -Depth 10) + "`n"), $utf8)
     Assert-Throws { Assert-P2ArtifactManifestV2 -ManifestPath $reuseManifestPath -Repository $fixtureRoot -ReleaseCommit $inputChanged -PackageRoot $packageRoot -SourcePackagePath $sourcePackagePath -SourceManifestPath $sourceManifestPath } 'toolchain drift is rejected'
@@ -136,6 +140,12 @@ try {
     [IO.File]::WriteAllText($baselineManifestPath, (($shadowDifferentObject | ConvertTo-Json -Depth 10) + "`n"), $utf8)
     $shadowDifferent = Compare-P2ArtifactBindingShadow -CurrentManifestPath $manifestPath -BaselineManifestPath $baselineManifestPath
     Assert-True ($shadowDifferent.result -eq 'SHADOW_DIFFERENT') 'changed binding is visible in shadow mode'
+    $baselineExtra = $manifestObject | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+    $baselineExtra.artifacts += ($manifestObject.artifacts[0] | ConvertTo-Json -Depth 10 | ConvertFrom-Json)
+    $baselineExtra.artifacts[1].artifact_id = 'baseline-only'
+    [IO.File]::WriteAllText($baselineManifestPath, (($baselineExtra | ConvertTo-Json -Depth 10) + "`n"), $utf8)
+    $shadowRejected = Compare-P2ArtifactBindingShadow -CurrentManifestPath $manifestPath -BaselineManifestPath $baselineManifestPath
+    Assert-True ($shadowRejected.result -eq 'SHADOW_REJECTED') 'baseline-only artifact is rejected in shadow mode'
 
     $metadataPath = Join-Path $packageRoot 'fixture-metadata.json'
     $metadata = [ordered]@{
@@ -238,7 +248,7 @@ try {
 
     Write-Output 'RESULT: PASS'
     Write-Output 'REL001B_INPUT_IDENTITY_TESTS=9'
-    Write-Output 'REL001B_MANIFEST_SHADOW_TESTS=7'
+    Write-Output 'REL001B_MANIFEST_SHADOW_TESTS=9'
     Write-Output 'REL001B_GENERATOR_TESTS=3'
 }
 finally {

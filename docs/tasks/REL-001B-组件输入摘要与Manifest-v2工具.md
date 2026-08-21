@@ -1,6 +1,6 @@
 # REL-001B：组件输入摘要与 Manifest v2 工具
 
-状态：`SCOPE_FROZEN / IMPLEMENTATION_IN_PROGRESS / REUSE_DISABLED`
+状态：`SCOPE_FROZEN / LOCAL_GATES_PASS / REUSE_DISABLED / COMPANY_NOT_REQUIRED`
 
 优先级：P1（发布流程与制品来源安全）
 
@@ -117,6 +117,7 @@ reused_from_package=null|{package_name,package_sha256}
 - `tools/test-rel001b-artifact-identity.ps1`
 - `tools/test-rel001b-contracts.ps1`
 - `tools/new-rel001b-manifest-v2.ps1`
+- `tools/validate-delivery-package.ps1`（仅增加 Manifest v2 可选校验，旧包保持兼容）
 - `tools/test-fe009-contracts.ps1`（只增加 REL-001B 静态合同）
 - `docs/tasks/REL-001-变更分级与组件级制品复用.md`
 - `docs/tasks/REL-001B-组件输入摘要与Manifest-v2工具.md`
