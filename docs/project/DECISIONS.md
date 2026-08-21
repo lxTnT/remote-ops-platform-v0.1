@@ -93,6 +93,7 @@
 | D-084 | ACCEPTED / COMPANY_CORE_PASS / FOLLOW_UP_REQUIRED | FE-009A 采用当前释放撤销代际与受控恢复 | 历史 housekeeping dead letter 不得永久阻塞当前释放，但当前 required revoke 必须真实成功；仅同 lease/reference 已撤销或不存在可幂等成功，其他冲突固定409。公司 r2 已完成 DEDICATED/POOL 各三次固定序列、真实 MySQL/Java/Compose 和 rollback；`CONCURRENT_RETRY` 因无安全现场 seam 保持 PENDING。详见 ADR-0061。 |
 | D-085 | ACCEPTED / LOCAL_GATES_PASS / PACKAGE_BUILDER_READY / COMPANY_PENDING | FE-009B 采用受保护配置三态与包内版本化 JAR | `compatibility_key`、`vm_ip`、`guacamole_connection_id` 在通用 PATCH 中省略/null 均保留，非空才替换；归属字段 null 仍用于 DEDICATED/POOL XOR。Guacamole JAR 必须从当前解压包绑定并校验 realpath/SHA，rollback 显式进入上一批准包。POOL 文案改为“池内实例/可复用实例”，不扩大全站 UI。实现与本机门禁已通过；公司运行时/浏览器/rollback 仍待验证。详见 ADR-0062。 |
 | D-086 | ACCEPTED / POLICY_ACTIVE / ARTIFACT_REUSE_TOOLING_PENDING | 后续发布采用变更分级与组件级制品绑定 | 新任务使用 `RC-PATCH/RC-RELEASE/RC-CRITICAL` 固定分类接口和强制升级规则；测试按接口依赖失效。ZIP 仍绑定冻结提交，未变化制品只有在 Manifest v2 自动证明冻结输入摘要、制品 SHA、工具链和来源包一致后才可复用；工具完成前继续整仓 HEAD 绑定，禁止人工例外。详见 ADR-0063、REL-001。 |
+| D-087 | ACCEPTED / SCOPE_FROZEN / IMPLEMENTATION_PENDING | 首个运维受控试用包采用申请前按需Proxmox刷新 | r3继承FE-009B并增加两阶段按需刷新：只刷新缺失/过期候选，外部I/O不持租约锁，刷新后重新进入既有事务；DEDICATED最多1个、POOL最多2个。保留900秒fail-closed、只读PVE权限和管理员手动刷新；周期worker、PVE启停、FE-010和完整视觉重构延期。详见ADR-0064、FE-009C。 |
 
 ## 待决策事项
 

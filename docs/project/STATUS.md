@@ -383,3 +383,7 @@ Java/Compose/运行时、公司浏览器/Guacamole/RDP、现场 rollback 和正�
 ## 发布流程优化（2026-08-21）
 
 D-086/ADR-0063 已建立 `RC-PATCH / RC-RELEASE / RC-CRITICAL` 变更分级、强制升级条件、测试失效矩阵和组件级制品身份。新任务立即按该规范分类；REL-001B 的 Manifest v2、Git blob 输入摘要、validator 与 shadow mode 尚未实现，因此当前 JAR/镜像仍执行整仓冻结 HEAD 绑定，不允许人工复用。本流程提交与 FE-009B 候选分支隔离，不改变其代码、JAR 或公司 PENDING 状态。
+
+## FE-009C 受控试用范围冻结（2026-08-21）
+
+项目进入`Phase 3B — 受控试用发布准备`。D-087/ADR-0064冻结r3：继承FE-009B，增加申请前按需刷新Proxmox过期/缺失快照、前端确认状态和试用物料；保留900秒fail-closed与只读PVE权限。周期worker、PVE启停、FE-010、完整视觉重构和组件复用工具不进入本包。当前为`IMPLEMENTATION_PENDING / PACKAGE_PENDING / COMPANY_PENDING / PILOT_NOT_STARTED`，不得生成中间ZIP/JAR或开放试用。
