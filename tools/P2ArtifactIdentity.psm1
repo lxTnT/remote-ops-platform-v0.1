@@ -134,4 +134,193 @@ function Get-P2ArtifactInputIdentity {
     return New-Object PSObject -Property $result
 }
 
-Export-ModuleMember -Function Get-P2ArtifactInputIdentity
+function Read-ArtifactJsonFile {
+    param([Parameter(Mandatory = $true)] [string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "JSON file is missing: $Path" }
+    try {
+        $utf8 = New-Object Text.UTF8Encoding($false, $true)
+        $json = [IO.File]::ReadAllText($Path, $utf8)
+        return ($json | ConvertFrom-Json)
+    }
+    catch { throw "JSON file is invalid: $Path" }
+}
+
+function Assert-ArtifactRelativePath {
+    param([Parameter(Mandatory = $true)] [string]$Path)
+
+    $normalized = Assert-ArtifactSafePath -Path $Path
+    if ($normalized.EndsWith('/')) { throw "artifact path must name a file: $Path" }
+    return $normalized
+}
+
+function Get-ArtifactFileSha256 {
+    param(
+        [Parameter(Mandatory = $true)] [string]$Root,
+        [Parameter(Mandatory = $true)] [string]$RelativePath
+    )
+
+    $safePath = Assert-ArtifactRelativePath -Path $RelativePath
+    $filePath = Join-Path $Root ($safePath.Replace('/', [IO.Path]::DirectorySeparatorChar))
+    if (-not (Test-Path -LiteralPath $filePath -PathType Leaf)) { throw "artifact file is missing: $RelativePath" }
+    return (Get-FileHash -Algorithm SHA256 -LiteralPath $filePath).Hash.ToLowerInvariant()
+}
+
+function ConvertTo-ArtifactCanonicalObject {
+    param([AllowNull()] [object]$Value)
+
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [System.Collections.IDictionary]) {
+        $ordered = [ordered]@{}
+        foreach ($key in @($Value.Keys | Sort-Object)) {
+            $ordered[[string]$key] = ConvertTo-ArtifactCanonicalObject -Value $Value[$key]
+        }
+        return $ordered
+    }
+    if ($Value -is [pscustomobject]) {
+        $ordered = [ordered]@{}
+        foreach ($property in @($Value.PSObject.Properties.Name | Sort-Object)) {
+            $ordered[$property] = ConvertTo-ArtifactCanonicalObject -Value $Value.$property
+        }
+        return $ordered
+    }
+    if (($Value -is [System.Collections.IEnumerable]) -and -not ($Value -is [string])) {
+        return @($Value | ForEach-Object { ConvertTo-ArtifactCanonicalObject -Value $_ })
+    }
+    return $Value
+}
+
+function ConvertTo-ArtifactCanonicalJson {
+    param([AllowNull()] [object]$Value)
+
+    return (ConvertTo-Json -InputObject (ConvertTo-ArtifactCanonicalObject -Value $Value) -Depth 30 -Compress)
+}
+
+function Assert-ArtifactManifestFields {
+    param([Parameter(Mandatory = $true)] [object]$Manifest)
+
+    $allowedRoot = @('schema_version', 'release_source_commit', 'artifacts')
+    foreach ($property in @($Manifest.PSObject.Properties.Name)) {
+        if ($property -notin $allowedRoot) { throw "unknown Manifest v2 root field: $property" }
+    }
+    if ([int]$Manifest.schema_version -ne 2) { throw 'Manifest schema_version must be 2' }
+    if ([string]$Manifest.release_source_commit -notmatch '^[0-9a-fA-F]{40}$') { throw 'Manifest release_source_commit is invalid' }
+    if (@($Manifest.artifacts).Count -eq 0) { throw 'Manifest artifacts must not be empty' }
+}
+
+function Assert-P2ArtifactManifestV2 {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [string]$ManifestPath,
+        [Parameter(Mandatory = $true)] [string]$Repository,
+        [Parameter(Mandatory = $true)] [string]$ReleaseCommit,
+        [Parameter(Mandatory = $true)] [string]$PackageRoot,
+        [string]$SourcePackagePath,
+        [string]$SourceManifestPath,
+        [string]$RevocationPath = 'tools/artifact-revocations.json'
+    )
+
+    if ($ReleaseCommit -notmatch '^[0-9a-fA-F]{40}$') { throw 'ReleaseCommit must be a full 40-character commit SHA' }
+    $resolvedRelease = @(Invoke-ArtifactGit -Repository $Repository -Arguments @('rev-parse', "$ReleaseCommit`^{commit}"))[0].Trim().ToLowerInvariant()
+    if ($resolvedRelease -ne $ReleaseCommit.ToLowerInvariant()) { throw 'ReleaseCommit is not the resolved commit' }
+    $manifest = Read-ArtifactJsonFile -Path $ManifestPath
+    Assert-ArtifactManifestFields -Manifest $manifest
+    if ([string]$manifest.release_source_commit -ne $resolvedRelease) { throw 'Manifest release_source_commit mismatch' }
+    $revocations = $null
+    if ([IO.Path]::IsPathRooted($RevocationPath)) {
+        $revocations = Read-ArtifactJsonFile -Path $RevocationPath
+    }
+    else {
+        $safeRevocationPath = Assert-ArtifactRelativePath -Path $RevocationPath
+        $revocations = Get-ArtifactDescriptorFromCommit -Repository $Repository -SourceCommit $resolvedRelease -DescriptorRelativePath $safeRevocationPath
+    }
+    $revokedArtifacts = @()
+    $revokedPackages = @()
+    if ($null -ne $revocations) {
+        if ([int]$revocations.schema_version -ne 1) { throw 'artifact revocation registry schema_version must be 1' }
+        $revokedArtifacts = @($revocations.revoked_artifact_sha256 | ForEach-Object { ([string]$_).ToLowerInvariant() })
+        $revokedPackages = @($revocations.revoked_source_package_sha256 | ForEach-Object { ([string]$_).ToLowerInvariant() })
+    }
+    $seen = @{}
+    $approvedStatuses = @('APPROVED', 'LOCAL_ONLY')
+    foreach ($entry in @($manifest.artifacts)) {
+        $allowedEntry = @('artifact_id', 'artifact_type', 'artifact_version', 'artifact_path', 'release_source_commit', 'artifact_source_commit', 'artifact_source_digest', 'artifact_sha256', 'toolchain_identity', 'build_status', 'approval_status', 'reused_from_package')
+        foreach ($property in @($entry.PSObject.Properties.Name)) {
+            if ($property -notin $allowedEntry) { throw "unknown Manifest v2 artifact field: $property" }
+        }
+        $artifactId = [string]$entry.artifact_id
+        if ([string]::IsNullOrWhiteSpace($artifactId) -or $seen.ContainsKey($artifactId)) { throw 'Manifest artifact_id is missing or duplicated' }
+        $seen[$artifactId] = $true
+        if ([string]$entry.artifact_version -notmatch '^\S+$') { throw "artifact_version is invalid: $artifactId" }
+        if ([string]$entry.release_source_commit -ne $resolvedRelease) { throw "artifact release_source_commit mismatch: $artifactId" }
+        if ([string]$entry.artifact_source_commit -notmatch '^[0-9a-fA-F]{40}$') { throw "artifact_source_commit is invalid: $artifactId" }
+        Invoke-ArtifactGit -Repository $Repository -Arguments @('cat-file', '-e', "$($entry.artifact_source_commit)^{commit}") | Out-Null
+        if ([string]$entry.artifact_source_digest -notmatch '^sha256:[0-9a-f]{64}$') { throw "artifact_source_digest is invalid: $artifactId" }
+        if ([string]$entry.artifact_sha256 -notmatch '^[0-9a-fA-F]{64}$') { throw "artifact_sha256 is invalid: $artifactId" }
+        if ($entry.toolchain_identity -isnot [pscustomobject] -or @($entry.toolchain_identity.PSObject.Properties.Name).Count -eq 0) { throw "toolchain_identity is missing: $artifactId" }
+        if ([string]$entry.build_status -notin @('BUILT', 'REUSED')) { throw "build_status is invalid: $artifactId" }
+        if ([string]$entry.approval_status -notin $approvedStatuses) { throw "approval_status is not reusable: $artifactId" }
+        $identity = Get-P2ArtifactInputIdentity -Repository $Repository -SourceCommit $resolvedRelease -ArtifactId $artifactId
+        if ([string]$identity.artifact_type -ne [string]$entry.artifact_type) { throw "artifact_type mismatch: $artifactId" }
+        if ([string]$identity.artifact_source_digest -ne [string]$entry.artifact_source_digest) { throw "artifact input digest mismatch: $artifactId" }
+        $actualArtifactSha = Get-ArtifactFileSha256 -Root $PackageRoot -RelativePath ([string]$entry.artifact_path)
+        if ($actualArtifactSha -ne [string]$entry.artifact_sha256) { throw "artifact SHA mismatch: $artifactId" }
+        if ($revokedArtifacts -contains $actualArtifactSha) { throw "artifact is revoked: $artifactId" }
+        $reused = $entry.reused_from_package
+        if ([string]$entry.build_status -eq 'REUSED') {
+            if ($null -eq $reused -or [string]$reused.package_name -notmatch '^\S+$' -or [string]$reused.package_sha256 -notmatch '^[0-9a-fA-F]{64}$') { throw "reused_from_package is required: $artifactId" }
+            if ([string]$entry.approval_status -ne 'APPROVED') { throw "REUSED artifact must be APPROVED: $artifactId" }
+            if ($revokedPackages -contains ([string]$reused.package_sha256).ToLowerInvariant()) { throw "source package is revoked: $artifactId" }
+            if ([string]::IsNullOrWhiteSpace($SourcePackagePath)) { throw "SourcePackagePath is required for reuse: $artifactId" }
+            if ([string]::IsNullOrWhiteSpace($SourceManifestPath)) { throw "SourceManifestPath is required for reuse: $artifactId" }
+            $actualSourcePackageSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $SourcePackagePath).Hash.ToLowerInvariant()
+            if ($actualSourcePackageSha -ne ([string]$reused.package_sha256).ToLowerInvariant()) { throw "source package SHA mismatch: $artifactId" }
+            $sourceManifest = Read-ArtifactJsonFile -Path $SourceManifestPath
+            $sourceEntries = @($sourceManifest.artifacts | Where-Object { [string]$_.artifact_id -eq $artifactId })
+            if ($sourceEntries.Count -ne 1) { throw "source Manifest artifact is missing or duplicated: $artifactId" }
+            $sourceEntry = $sourceEntries[0]
+            if ([string]$sourceEntry.artifact_sha256 -ne [string]$entry.artifact_sha256 -or
+                [string]$sourceEntry.artifact_source_digest -ne [string]$entry.artifact_source_digest -or
+                (ConvertTo-ArtifactCanonicalJson $sourceEntry.toolchain_identity) -ne (ConvertTo-ArtifactCanonicalJson $entry.toolchain_identity) -or
+                [string]$sourceEntry.approval_status -ne 'APPROVED') {
+                throw "source Manifest binding mismatch: $artifactId"
+            }
+        }
+        elseif ($null -ne $reused) {
+            throw "BUILT artifact must not declare reused_from_package: $artifactId"
+        }
+    }
+    return New-Object PSObject -Property ([ordered]@{ result = 'PASS'; artifact_count = @($manifest.artifacts).Count; release_source_commit = $resolvedRelease })
+}
+
+function Compare-P2ArtifactBindingShadow {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [string]$CurrentManifestPath,
+        [Parameter(Mandatory = $true)] [string]$BaselineManifestPath
+    )
+
+    $current = Read-ArtifactJsonFile -Path $CurrentManifestPath
+    $baseline = Read-ArtifactJsonFile -Path $BaselineManifestPath
+    $baselineById = @{}
+    foreach ($entry in @($baseline.artifacts)) { $baselineById[[string]$entry.artifact_id] = $entry }
+    $rows = New-Object System.Collections.Generic.List[object]
+    $overall = 'SHADOW_MATCH'
+    foreach ($entry in @($current.artifacts)) {
+        $id = [string]$entry.artifact_id
+        if (-not $baselineById.ContainsKey($id)) {
+            $rows.Add([ordered]@{ artifact_id = $id; result = 'SHADOW_REJECTED'; reason = 'BASELINE_ARTIFACT_MISSING' })
+            $overall = 'SHADOW_REJECTED'
+            continue
+        }
+        $old = $baselineById[$id]
+        $digestSame = [string]$entry.artifact_source_digest -eq [string]$old.artifact_source_digest
+        $toolchainSame = (ConvertTo-ArtifactCanonicalJson $entry.toolchain_identity) -eq (ConvertTo-ArtifactCanonicalJson $old.toolchain_identity)
+        $result = if ($digestSame -and $toolchainSame) { 'SHADOW_MATCH' } else { 'SHADOW_DIFFERENT' }
+        if ($result -eq 'SHADOW_DIFFERENT' -and $overall -eq 'SHADOW_MATCH') { $overall = 'SHADOW_DIFFERENT' }
+        $rows.Add([ordered]@{ artifact_id = $id; result = $result; input_digest_same = $digestSame; toolchain_same = $toolchainSame })
+    }
+    return New-Object PSObject -Property ([ordered]@{ result = $overall; artifacts = @($rows.ToArray()) })
+}
+
+Export-ModuleMember -Function Get-P2ArtifactInputIdentity, Assert-P2ArtifactManifestV2, Compare-P2ArtifactBindingShadow

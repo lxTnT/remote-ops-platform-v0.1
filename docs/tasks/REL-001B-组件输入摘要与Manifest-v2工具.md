@@ -57,8 +57,10 @@ release_source_commit
 artifact_source_commit
 artifact_source_digest=sha256:<64 hex>
 artifact_sha256=<64 hex>
+artifact_path=<safe package-relative file path>
 toolchain_identity=<非空对象，键排序后比较>
 build_status=BUILT|REUSED
+approval_status=APPROVED|LOCAL_ONLY
 reused_from_package=null|{package_name,package_sha256}
 ```
 
@@ -113,6 +115,7 @@ reused_from_package=null|{package_name,package_sha256}
 - `tools/artifact-inputs/*.json`
 - `tools/artifact-revocations.json`
 - `tools/test-rel001b-artifact-identity.ps1`
+- `tools/test-rel001b-contracts.ps1`
 - `tools/test-fe009-contracts.ps1`（只增加 REL-001B 静态合同）
 - `docs/tasks/REL-001-变更分级与组件级制品复用.md`
 - `docs/tasks/REL-001B-组件输入摘要与Manifest-v2工具.md`
@@ -142,4 +145,3 @@ reused_from_package=null|{package_name,package_sha256}
 本任务默认 `REUSE_DISABLED`。删除/停用 REL-001B 调用后，现有 builder 和 validator 继续要求
 所有制品绑定冻结 HEAD。只有验收矩阵全部 PASS、shadow mode 至少一次通过、双轴审查无硬
 finding，并另行接受“首次复用启用”决策后，才能把组件复用接入正式 builder。
-

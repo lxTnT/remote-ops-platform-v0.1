@@ -1,12 +1,15 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [string]$ZipPath
+    [string]$ZipPath,
+    [string]$SourcePackagePath,
+    [string]$SourceManifestPath
 )
 
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'P2ImageProvenance.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'P2PackageEnv.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'P2ArtifactIdentity.psm1') -Force
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -259,6 +262,14 @@ try {
         throw 'SOURCE-COMMIT.txt values are inconsistent'
     }
 
+    $manifestV2Files = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter 'MANIFEST-v2.json')
+    if ($manifestV2Files.Count -gt 1) { throw 'Delivery ZIP must contain at most one Manifest v2' }
+    $manifestV2Result = 'LEGACY_SKIPPED'
+    if ($manifestV2Files.Count -eq 1) {
+        $v2Result = Assert-P2ArtifactManifestV2 -ManifestPath $manifestV2Files[0].FullName -Repository $repoRoot -ReleaseCommit $sourceCommit -PackageRoot $tmp -SourcePackagePath $SourcePackagePath -SourceManifestPath $SourceManifestPath
+        $manifestV2Result = [string]$v2Result.result
+    }
+
     $manifestFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter 'MANIFEST.json')
     if ($manifestFiles.Count -ne 1) { throw 'Delivery ZIP must contain exactly one image MANIFEST.json' }
     $imageManifest = Get-Content -Raw -LiteralPath $manifestFiles[0].FullName | ConvertFrom-Json
@@ -290,6 +301,7 @@ try {
     Write-Output 'CRLF_DEPLOYMENT_TEXT_FILE_COUNT=0'
     Write-Output 'NESTED_ZIP_COUNT=0'
     Write-Output 'SOURCE_COMMIT_BINDING=PASS'
+    Write-Output "MANIFEST_V2=$manifestV2Result"
     Write-Output "SOURCE_COMMIT_FILE_COUNT=$($sourceFiles.Count)"
     Write-Output 'EXTENSION_JAR_SHA256=PASS'
 }

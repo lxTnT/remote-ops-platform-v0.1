@@ -42,7 +42,13 @@ try {
         tracked_files = @()
     } | ConvertTo-Json -Depth 5
     [IO.File]::WriteAllText((Join-Path $fixtureRoot 'tools/artifact-inputs/fixture-artifact.json'), $descriptor + "`n", $utf8)
-    Invoke-Git $fixtureRoot @('add', '--', 'src', 'README.md', 'tools/artifact-inputs/fixture-artifact.json') | Out-Null
+    $revocations = @{
+        schema_version = 1
+        revoked_artifact_sha256 = @()
+        revoked_source_package_sha256 = @()
+    } | ConvertTo-Json -Depth 5
+    [IO.File]::WriteAllText((Join-Path $fixtureRoot 'tools/artifact-revocations.json'), $revocations + "`n", $utf8)
+    Invoke-Git $fixtureRoot @('add', '--', 'src', 'README.md', 'tools/artifact-inputs/fixture-artifact.json', 'tools/artifact-revocations.json') | Out-Null
     Invoke-Git $fixtureRoot @('commit', '-m', 'fixture baseline') | Out-Null
     $baseline = Invoke-Git $fixtureRoot @('rev-parse', 'HEAD')
 
@@ -66,6 +72,71 @@ try {
     $changedIdentity = Get-P2ArtifactInputIdentity -Repository $fixtureRoot -SourceCommit $inputChanged -ArtifactId 'fixture-artifact' -DescriptorRoot 'tools/artifact-inputs'
     Assert-True ($changedIdentity.artifact_source_digest -ne $identity.artifact_source_digest) 'input blob change changes digest'
 
+    $packageRoot = Join-Path $fixtureRoot 'package'
+    New-Item -ItemType Directory -Force -Path $packageRoot | Out-Null
+    $artifactPath = Join-Path $packageRoot 'fixture-artifact.bin'
+    [IO.File]::WriteAllText($artifactPath, 'artifact-bytes', $utf8)
+    $artifactSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $artifactPath).Hash.ToLowerInvariant()
+    $manifestObject = [ordered]@{
+        schema_version = 2
+        release_source_commit = $inputChanged
+        artifacts = @([ordered]@{
+            artifact_id = 'fixture-artifact'
+            artifact_type = 'jar'
+            artifact_version = '0.0.1'
+            artifact_path = 'fixture-artifact.bin'
+            release_source_commit = $inputChanged
+            artifact_source_commit = $inputChanged
+            artifact_source_digest = $changedIdentity.artifact_source_digest
+            artifact_sha256 = $artifactSha
+            toolchain_identity = [ordered]@{ runner = 'fixture'; version = '1' }
+            build_status = 'BUILT'
+            approval_status = 'LOCAL_ONLY'
+            reused_from_package = $null
+        })
+    }
+    $manifestPath = Join-Path $packageRoot 'MANIFEST-v2.json'
+    [IO.File]::WriteAllText($manifestPath, (($manifestObject | ConvertTo-Json -Depth 10) + "`n"), $utf8)
+    $manifestResult = Assert-P2ArtifactManifestV2 -ManifestPath $manifestPath -Repository $fixtureRoot -ReleaseCommit $inputChanged -PackageRoot $packageRoot
+    Assert-True ($manifestResult.result -eq 'PASS') 'valid Manifest v2 is accepted'
+    [IO.File]::WriteAllText($artifactPath, 'tampered-artifact', $utf8)
+    Assert-Throws { Assert-P2ArtifactManifestV2 -ManifestPath $manifestPath -Repository $fixtureRoot -ReleaseCommit $inputChanged -PackageRoot $packageRoot } 'artifact byte tampering is rejected'
+    [IO.File]::WriteAllText($artifactPath, 'artifact-bytes', $utf8)
+
+    $revokedPath = Join-Path $packageRoot 'REVOKED.json'
+    $revokedObject = @{ schema_version = 1; revoked_artifact_sha256 = @($artifactSha); revoked_source_package_sha256 = @() }
+    [IO.File]::WriteAllText($revokedPath, (($revokedObject | ConvertTo-Json -Depth 5) + "`n"), $utf8)
+    Assert-Throws { Assert-P2ArtifactManifestV2 -ManifestPath $manifestPath -Repository $fixtureRoot -ReleaseCommit $inputChanged -PackageRoot $packageRoot -RevocationPath $revokedPath } 'revoked artifact is rejected'
+
+    $sourcePackagePath = Join-Path $packageRoot 'source-package.zip'
+    [IO.File]::WriteAllText($sourcePackagePath, 'source-package-bytes', $utf8)
+    $sourcePackageSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $sourcePackagePath).Hash.ToLowerInvariant()
+    $sourceManifestPath = Join-Path $packageRoot 'SOURCE-MANIFEST-v2.json'
+    $sourceManifestObject = $manifestObject | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+    $sourceManifestObject.artifacts[0].approval_status = 'APPROVED'
+    [IO.File]::WriteAllText($sourceManifestPath, (($sourceManifestObject | ConvertTo-Json -Depth 10) + "`n"), $utf8)
+    $reuseManifestObject = $manifestObject | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+    $reuseManifestObject.artifacts[0].build_status = 'REUSED'
+    $reuseManifestObject.artifacts[0].approval_status = 'APPROVED'
+    $reuseManifestObject.artifacts[0].reused_from_package = [ordered]@{ package_name = 'source-package.zip'; package_sha256 = $sourcePackageSha }
+    $reuseManifestPath = Join-Path $packageRoot 'REUSE-MANIFEST-v2.json'
+    [IO.File]::WriteAllText($reuseManifestPath, (($reuseManifestObject | ConvertTo-Json -Depth 10) + "`n"), $utf8)
+    $reuseResult = Assert-P2ArtifactManifestV2 -ManifestPath $reuseManifestPath -Repository $fixtureRoot -ReleaseCommit $inputChanged -PackageRoot $packageRoot -SourcePackagePath $sourcePackagePath -SourceManifestPath $sourceManifestPath
+    Assert-True ($reuseResult.result -eq 'PASS') 'approved reused artifact is accepted'
+    $sourceManifestObject.artifacts[0].toolchain_identity.version = '2'
+    [IO.File]::WriteAllText($sourceManifestPath, (($sourceManifestObject | ConvertTo-Json -Depth 10) + "`n"), $utf8)
+    Assert-Throws { Assert-P2ArtifactManifestV2 -ManifestPath $reuseManifestPath -Repository $fixtureRoot -ReleaseCommit $inputChanged -PackageRoot $packageRoot -SourcePackagePath $sourcePackagePath -SourceManifestPath $sourceManifestPath } 'toolchain drift is rejected'
+
+    $baselineManifestPath = Join-Path $packageRoot 'BASELINE-MANIFEST-v2.json'
+    Copy-Item -LiteralPath $manifestPath -Destination $baselineManifestPath
+    $shadowMatch = Compare-P2ArtifactBindingShadow -CurrentManifestPath $manifestPath -BaselineManifestPath $baselineManifestPath
+    Assert-True ($shadowMatch.result -eq 'SHADOW_MATCH') 'identical binding is a shadow match'
+    $shadowDifferentObject = $manifestObject | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+    $shadowDifferentObject.artifacts[0].artifact_source_digest = 'sha256:' + ('0' * 64)
+    [IO.File]::WriteAllText($baselineManifestPath, (($shadowDifferentObject | ConvertTo-Json -Depth 10) + "`n"), $utf8)
+    $shadowDifferent = Compare-P2ArtifactBindingShadow -CurrentManifestPath $manifestPath -BaselineManifestPath $baselineManifestPath
+    Assert-True ($shadowDifferent.result -eq 'SHADOW_DIFFERENT') 'changed binding is visible in shadow mode'
+
     $badDescriptor = @{
         schema_version = 1
         artifact_id = 'bad'
@@ -81,6 +152,7 @@ try {
 
     Write-Output 'RESULT: PASS'
     Write-Output 'REL001B_INPUT_IDENTITY_TESTS=5'
+    Write-Output 'REL001B_MANIFEST_SHADOW_TESTS=7'
 }
 finally {
     if (Test-Path -LiteralPath $fixtureRoot) { Remove-Item -LiteralPath $fixtureRoot -Recurse -Force }
