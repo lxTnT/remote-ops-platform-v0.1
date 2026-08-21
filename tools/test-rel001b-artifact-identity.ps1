@@ -199,8 +199,34 @@ try {
     $backslashCommit = Invoke-Git $fixtureRoot @('rev-parse', 'HEAD')
     Assert-Throws { Get-P2ArtifactInputIdentity -Repository $fixtureRoot -SourceCommit $backslashCommit -ArtifactId 'backslash' -DescriptorRoot 'tools/artifact-inputs' } 'backslash selectors are rejected'
 
+    $missingDescriptor = @{
+        schema_version = 1
+        artifact_id = 'missing'
+        artifact_type = 'jar'
+        tracked_roots = @('missing-root')
+        tracked_files = @('missing-file.txt')
+    } | ConvertTo-Json -Depth 5
+    [IO.File]::WriteAllText((Join-Path $fixtureRoot 'tools/artifact-inputs/missing.json'), $missingDescriptor + "`n", $utf8)
+    Invoke-Git $fixtureRoot @('add', '--', 'tools/artifact-inputs/missing.json') | Out-Null
+    Invoke-Git $fixtureRoot @('commit', '-m', 'missing descriptor fixture') | Out-Null
+    $missingCommit = Invoke-Git $fixtureRoot @('rev-parse', 'HEAD')
+    Assert-Throws { Get-P2ArtifactInputIdentity -Repository $fixtureRoot -SourceCommit $missingCommit -ArtifactId 'missing' -DescriptorRoot 'tools/artifact-inputs' } 'missing selectors are rejected'
+
+    $emptyDescriptor = @{
+        schema_version = 1
+        artifact_id = 'empty'
+        artifact_type = 'jar'
+        tracked_roots = @()
+        tracked_files = @()
+    } | ConvertTo-Json -Depth 5
+    [IO.File]::WriteAllText((Join-Path $fixtureRoot 'tools/artifact-inputs/empty.json'), $emptyDescriptor + "`n", $utf8)
+    Invoke-Git $fixtureRoot @('add', '--', 'tools/artifact-inputs/empty.json') | Out-Null
+    Invoke-Git $fixtureRoot @('commit', '-m', 'empty descriptor fixture') | Out-Null
+    $emptyCommit = Invoke-Git $fixtureRoot @('rev-parse', 'HEAD')
+    Assert-Throws { Get-P2ArtifactInputIdentity -Repository $fixtureRoot -SourceCommit $emptyCommit -ArtifactId 'empty' -DescriptorRoot 'tools/artifact-inputs' } 'empty selectors are rejected'
+
     Write-Output 'RESULT: PASS'
-    Write-Output 'REL001B_INPUT_IDENTITY_TESTS=7'
+    Write-Output 'REL001B_INPUT_IDENTITY_TESTS=9'
     Write-Output 'REL001B_MANIFEST_SHADOW_TESTS=7'
     Write-Output 'REL001B_GENERATOR_TESTS=2'
 }
