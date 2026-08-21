@@ -1,6 +1,6 @@
 # ADR-0064：申请前按需刷新 Proxmox 快照
 
-状态：ACCEPTED / SCOPE_FROZEN / IMPLEMENTATION_PENDING
+状态：ACCEPTED / SCOPE_FROZEN / LOCAL_GATES_PASS / PACKAGE_PENDING / COMPANY_PENDING
 
 日期：2026-08-21
 
@@ -24,3 +24,12 @@
 - 小规模试用无需新容器、迁移或PVE写权限；
 - 多次并发只读刷新可以发生，但最终分配仍由数据库唯一槽位裁决；若试用证明PVE负载或延迟不可接受，再启动周期worker任务；
 - FE-009B与FE-009C完成、审查和冻结后只生成一个r3完整试用包。
+
+## 本机实现结果（2026-08-21）
+
+申请前按需刷新、fresh `RUNNING` 跳过 provider、unsafe/provider failure fail-closed、POOL
+上限与并发回归、前端确认状态/禁用/同键重试均已通过。Backend `301 passed / 11 skipped /
+5 warnings`，Gateway `74 passed / 2 skipped / 1 warning`，Frontend `15 files / 115 passed`；
+Ruff/mypy、受影响文件 format、Shell/PowerShell/validator 合同 PASS。Backend 全量 format
+仅剩既有无关迁移 `0014/0015` 漂移，未重排无关文件。公司 PVE、MySQL、Compose、浏览器、
+Guacamole/RDP、rollback 和试用仍为 `COMPANY_PENDING`。

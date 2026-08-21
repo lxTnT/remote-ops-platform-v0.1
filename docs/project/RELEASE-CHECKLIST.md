@@ -73,6 +73,13 @@
 - FE-009B 当前台账状态为 `LOCAL_GATES_PASS / PACKAGE_BUILDER_READY / COMPANY_PENDING`；Backend `291 passed / 11 skipped / 5 warnings`、Gateway `74 passed / 2 skipped / 1 warning`、Frontend `15 files / 114 passed`，Ruff check/mypy、涉及文件 format、typecheck/lint/format:check/build、Shell 合同、当前包 JAR realpath/SHA、无 binder legacy-r2 rollback 编排和临时目录 `r3→r2→r3` 回归通过。Backend 全量 format 仅剩既有无关迁移 `0014/0015` 漂移，未重排无关文件。Java/Maven、真实 MySQL 8.4、Compose daemon、公司浏览器/Guacamole/RDP 和公司 rollback 仍为 `PENDING`。
 - FE-009B 当前公司入口为任务书、ADR-0062、验收矩阵和 `FE-009B-公司补验执行手册.md`；r2 仅作 FE-009A 历史支持。当前状态为 `PACKAGE_BUILDER_READY / COMPANY_PENDING`，Java/运行时补验和冻结复审仍是关闭条件；本次实现未修改 `evidence/local-only`。
 
+### FE-009C v0.7.0-r3 受控试用补充
+
+- 当前入口为 FE-009C 任务书、ADR-0064、验收矩阵、公司受控试用执行手册、运维快速使用手册和脱敏反馈模板；FE-009A/FE-009B 为继承支持，FE-010 排除。
+- 当前状态为 `LOCAL_GATES_PASS / PACKAGE_PENDING / COMPANY_PENDING / PILOT_NOT_STARTED`。本机 Backend `301 passed / 11 skipped / 5 warnings`、Gateway `74 passed / 2 skipped / 1 warning`、Frontend `15 files / 115 passed`；Ruff/mypy、受影响文件 format、typecheck/lint/format:check/build、Shell/PowerShell/validator 合同和 FE-009B JAR/rollback 回归通过。
+- Backend 全量 format 仅剩既有无关迁移 `0014/0015` 漂移，未重排无关文件；公司 Java/Compose、真实 MySQL/PVE、浏览器/Guacamole/RDP、rollback、包级 smoke 和受控试用保持 `PENDING`。
+- FE-009C 申请前按需刷新必须保持 900 秒 fail-closed、DEDICATED≤1、POOL≤2、只读 PVE、事务外 provider I/O 和刷新后原租约事务重校验；不得以本机 fake/SQLite/模板替代公司证据。
+
 ## 五、公司环境验收
 
 - 公司 Ubuntu、预生产、医院网络和生产环境必须分别记录证据。

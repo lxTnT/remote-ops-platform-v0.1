@@ -228,4 +228,4 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
   版本隔离 rollback 合同并通过负测；Java/Maven、正式包冻结和公司运行时/浏览器/rollback 证据
   取得前保持 COMPANY_PENDING。POOL 术语仅为 P3 文案，不扩大该风险。
 - **R-091 / OPEN / P1 / RELEASE_PROCESS**：若组件级复用仅靠人工判断或输入清单遗漏，可能把与冻结源码不一致、工具链不同或已被撤销的 JAR/镜像带入新包。D-086/ADR-0063 要求工具完成前维持整仓 HEAD 绑定；REL-001B 必须以 Manifest v2、规范化 Git blob 摘要、制品 SHA、工具链、来源包和负向测试自动 fail-closed。shadow mode 与回退验证通过前不得启用正式复用。
-- **R-092 / OPEN / P1 / PILOT_BLOCKING**：Proxmox快照900秒过期后普通用户无法申请，当前依赖管理员手工刷新；直接延长TTL会使用陈旧VM状态，在租约事务内访问PVE又会放大锁和外部故障。FE-009C以事务外受控刷新、事务内重新校验、候选上限、幂等和并发负测收口；公司真实PVE超过900秒、失败、DEDICATED/POOL和rollback证据取得前不得开放受控试用。
+- **R-092 / MITIGATED_LOCAL / P1 / PILOT_BLOCKING**：Proxmox快照900秒过期后普通用户无法申请，当前依赖管理员手工刷新；直接延长TTL会使用陈旧VM状态，在租约事务内访问PVE又会放大锁和外部故障。FE-009C 已以事务外受控刷新、事务内重新校验、候选上限、幂等和并发负测收口；本机 Backend 301/11、Frontend 15 files/115、Gateway 74/2 及相关合同通过。公司真实PVE超过900秒、失败、DEDICATED/POOL、浏览器/RDP 和 rollback 证据取得前不得开放受控试用。

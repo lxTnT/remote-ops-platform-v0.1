@@ -1,6 +1,6 @@
 # FE-009C：受控试用发布与按需 Proxmox 刷新
 
-状态：`SCOPE_FROZEN / IMPLEMENTATION_PENDING / PACKAGE_PENDING / COMPANY_PENDING`
+状态：`SCOPE_FROZEN / LOCAL_GATES_PASS / PACKAGE_PENDING / COMPANY_PENDING / PILOT_NOT_STARTED`
 
 候选版本：`FE-009-remote-ops-v0.7.0-r3.zip`
 
@@ -124,6 +124,17 @@ ESCALATION_REASON=workspace allocation safety and rollback are critical boundari
 | FE009C-10 | 试用手册、已知限制、反馈/停止/rollback模板完整 | 3–5人、2–3医院、5工作日受控试用 |
 
 每项只能记录`PASS / PENDING / BLOCKED`。本机Fake、SQLite、模板或临时包不得替代公司PVE、MySQL、Compose、浏览器、RDP和rollback证据。
+
+## 本机实现与门禁记录（2026-08-21）
+
+实现代码提交：`ccb41c748731474e805aa285412813a27ba41ec3`。
+
+- Backend：全量 `301 passed / 11 skipped / 5 warnings`；workspace lease 受影响集 `35 passed / 1 warning`；Proxmox adapter `17 passed / 2 skipped / 1 warning`；Ruff check、mypy 和受影响文件 format PASS。
+- Backend 全量 format 仅报告既有无关迁移 `0014/0015` 漂移，未重排无关文件；该基线差异不改变本任务文件结果。
+- Gateway：`74 passed / 2 skipped / 1 warning`；Ruff check、mypy、format PASS。
+- Frontend：`15 files / 115 passed`；typecheck、lint、format:check、build PASS。
+- Shell `bash -n`：15 个部署脚本 PASS；PowerShell 5.1 解析 7 个相关脚本 PASS；validator 正向/错误版本/重复文档/历史入口/敏感扫描/来源绑定 fixture PASS；FE-009B JAR/rollback 回归 PASS。
+- 本机门禁结果为 `LOCAL_GATES_PASS`；公司 Java/Compose/真实 MySQL/PVE、浏览器/Guacamole/RDP、公司 rollback、包级 smoke 和 3–5 人受控试用仍为 `PENDING`。
 
 ## 7. 允许修改范围
 

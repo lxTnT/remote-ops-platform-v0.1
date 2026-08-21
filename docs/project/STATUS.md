@@ -386,4 +386,12 @@ D-086/ADR-0063 已建立 `RC-PATCH / RC-RELEASE / RC-CRITICAL` 变更分级、�
 
 ## FE-009C 受控试用范围冻结（2026-08-21）
 
-项目进入`Phase 3B — 受控试用发布准备`。D-087/ADR-0064冻结r3：继承FE-009B，增加申请前按需刷新Proxmox过期/缺失快照、前端确认状态和试用物料；保留900秒fail-closed与只读PVE权限。周期worker、PVE启停、FE-010、完整视觉重构和组件复用工具不进入本包。当前为`IMPLEMENTATION_PENDING / PACKAGE_PENDING / COMPANY_PENDING / PILOT_NOT_STARTED`，不得生成中间ZIP/JAR或开放试用。
+项目进入`Phase 3B — 受控试用发布准备`。D-087/ADR-0064冻结r3：继承FE-009B，增加申请前按需刷新Proxmox过期/缺失快照、前端确认状态和试用物料；保留900秒fail-closed与只读PVE权限。周期worker、PVE启停、FE-010、完整视觉重构和组件复用工具不进入本包。当前为`LOCAL_GATES_PASS / PACKAGE_PENDING / COMPANY_PENDING / PILOT_NOT_STARTED`，公司 smoke 和受控试用尚未开始。
+
+FE-009C 本机实现提交为 `ccb41c748731474e805aa285412813a27ba41ec3`。Backend 全量
+`301 passed / 11 skipped / 5 warnings`，Gateway `74 passed / 2 skipped / 1 warning`，
+Frontend `15 files / 115 passed`；Ruff check、mypy、受影响文件 format、typecheck/lint/
+format:check/build、Shell/PowerShell/validator 合同及 FE-009B JAR/rollback 回归通过。Backend
+全量 format 仅报告既有无关迁移 `0014/0015` 漂移，未重排无关文件。公司 Java/Compose、真实
+MySQL/PVE、浏览器/Guacamole/RDP、公司 rollback、包级 smoke 和 3–5 人受控试用保持
+`PENDING`。
