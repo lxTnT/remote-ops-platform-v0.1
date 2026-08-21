@@ -41,7 +41,7 @@ function Copy-TrackedTree([string]$RelativeRoot) {
 function Copy-TrackedFile([string]$RelativePath, [string]$DestinationRelativePath = $RelativePath) {
     $source = Join-Path $repoRoot $RelativePath
     if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing package entry: $RelativePath" }
-    git -C $repoRoot ls-files --error-unmatch -- $RelativePath | Out-Null
+    git -C $repoRoot -c core.quotePath=false ls-files --error-unmatch -- $RelativePath | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Package entry is not tracked: $RelativePath" }
     $target = Join-Path $stageRoot $DestinationRelativePath
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
@@ -49,7 +49,7 @@ function Copy-TrackedFile([string]$RelativePath, [string]$DestinationRelativePat
 }
 
 function Copy-Fe011Docs {
-    $paths = @(git -C $repoRoot ls-files | Where-Object {
+    $paths = @(git -C $repoRoot -c core.quotePath=false ls-files | Where-Object {
         $_ -like 'docs/tasks/FE-011*' -or
         $_ -like 'docs/adr/ADR-0065*' -or
         $_ -like 'docs/development/FE-011*' -or
@@ -57,6 +57,20 @@ function Copy-Fe011Docs {
     })
     if ($paths.Count -eq 0) { throw 'FE-011 documentation is missing from the tracked source' }
     foreach ($relative in $paths) { Copy-TrackedFile $relative }
+}
+
+function Assert-Fe011Docs([string]$Root) {
+    foreach ($pattern in @(
+        'docs/tasks/FE-011-*.md',
+        'docs/adr/ADR-0065-*.md',
+        'docs/development/FE-011-*.md',
+        'docs/reports/FE-011-*.md'
+    )) {
+        $matches = @(Get-ChildItem -LiteralPath $Root -Recurse -File | Where-Object {
+            $_.FullName.Substring($Root.Length + 1).Replace('\', '/') -like $pattern
+        })
+        if ($matches.Count -eq 0) { throw "FE-011 package documentation is missing: $pattern" }
+    }
 }
 
 function Normalize-DeploymentText([string]$Root) {
@@ -134,6 +148,7 @@ try {
     Set-P2PackageImageTag -EnvPath (Join-Path $stageRoot 'deploy/p2-003/.env.example') -ImageTag $ImageTag
     Assert-P2PackageEnvImageManifest -EnvPath (Join-Path $stageRoot 'deploy/p2-003/.env.example') -Entries @($imageManifest)
     Copy-Fe011Docs
+    Assert-Fe011Docs $stageRoot
 
     $imageStage = Join-Path $stageRoot 'deploy/p2-003/offline-images'
     New-Item -ItemType Directory -Force -Path $imageStage | Out-Null
