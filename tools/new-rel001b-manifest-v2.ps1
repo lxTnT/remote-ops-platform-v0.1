@@ -20,7 +20,8 @@ function Read-StrictJson([string]$Path) {
 }
 
 function Assert-SafeRelativeFile([string]$Path) {
-    $normalized = $Path.Replace('\', '/')
+    if ($Path.Contains('\')) { throw "unsafe artifact_path: $Path" }
+    $normalized = $Path
     if ([string]::IsNullOrWhiteSpace($normalized) -or $normalized.StartsWith('/') -or
         $normalized -match '^[A-Za-z]:/' -or $normalized -match '(^|/)\.\.(/|$)' -or
         $normalized -match '(^|/)\./' -or $normalized.Contains('//') -or $normalized.EndsWith('/')) {

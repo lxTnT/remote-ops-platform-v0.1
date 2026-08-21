@@ -173,8 +173,34 @@ try {
     $badCommit = Invoke-Git $fixtureRoot @('rev-parse', 'HEAD')
     Assert-Throws { Get-P2ArtifactInputIdentity -Repository $fixtureRoot -SourceCommit $badCommit -ArtifactId 'bad' -DescriptorRoot 'tools/artifact-inputs' } 'path traversal is rejected'
 
+    $duplicateDescriptor = @{
+        schema_version = 1
+        artifact_id = 'duplicate'
+        artifact_type = 'jar'
+        tracked_roots = @('src', 'src')
+        tracked_files = @()
+    } | ConvertTo-Json -Depth 5
+    [IO.File]::WriteAllText((Join-Path $fixtureRoot 'tools/artifact-inputs/duplicate.json'), $duplicateDescriptor + "`n", $utf8)
+    Invoke-Git $fixtureRoot @('add', '--', 'tools/artifact-inputs/duplicate.json') | Out-Null
+    Invoke-Git $fixtureRoot @('commit', '-m', 'duplicate descriptor fixture') | Out-Null
+    $duplicateCommit = Invoke-Git $fixtureRoot @('rev-parse', 'HEAD')
+    Assert-Throws { Get-P2ArtifactInputIdentity -Repository $fixtureRoot -SourceCommit $duplicateCommit -ArtifactId 'duplicate' -DescriptorRoot 'tools/artifact-inputs' } 'duplicate selectors are rejected'
+
+    $backslashDescriptor = @{
+        schema_version = 1
+        artifact_id = 'backslash'
+        artifact_type = 'jar'
+        tracked_roots = @('src\nested')
+        tracked_files = @()
+    } | ConvertTo-Json -Depth 5
+    [IO.File]::WriteAllText((Join-Path $fixtureRoot 'tools/artifact-inputs/backslash.json'), $backslashDescriptor + "`n", $utf8)
+    Invoke-Git $fixtureRoot @('add', '--', 'tools/artifact-inputs/backslash.json') | Out-Null
+    Invoke-Git $fixtureRoot @('commit', '-m', 'backslash descriptor fixture') | Out-Null
+    $backslashCommit = Invoke-Git $fixtureRoot @('rev-parse', 'HEAD')
+    Assert-Throws { Get-P2ArtifactInputIdentity -Repository $fixtureRoot -SourceCommit $backslashCommit -ArtifactId 'backslash' -DescriptorRoot 'tools/artifact-inputs' } 'backslash selectors are rejected'
+
     Write-Output 'RESULT: PASS'
-    Write-Output 'REL001B_INPUT_IDENTITY_TESTS=5'
+    Write-Output 'REL001B_INPUT_IDENTITY_TESTS=7'
     Write-Output 'REL001B_MANIFEST_SHADOW_TESTS=7'
     Write-Output 'REL001B_GENERATOR_TESTS=2'
 }

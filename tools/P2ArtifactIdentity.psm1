@@ -16,7 +16,8 @@ function Invoke-ArtifactGit {
 function Assert-ArtifactSafePath {
     param([Parameter(Mandatory = $true)] [string]$Path)
 
-    $normalized = $Path.Replace('\', '/')
+    if ($Path.Contains('\')) { throw "unsafe artifact input path: $Path" }
+    $normalized = $Path
     if ([string]::IsNullOrWhiteSpace($normalized) -or $normalized.StartsWith('/') -or
         $normalized -match '^[A-Za-z]:/' -or $normalized -match '(^|/)\.\.(/|$)' -or
         $normalized -match '(^|/)\./' -or $normalized.Contains('//')) {
@@ -60,19 +61,24 @@ function Get-ArtifactDescriptorPaths {
     if ($roots.Count -eq 0 -and $files.Count -eq 0) { throw 'artifact descriptor must select at least one tracked path' }
 
     $selected = New-Object System.Collections.Generic.List[string]
+    $selectors = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::Ordinal)
     foreach ($rootValue in $roots) {
         $root = Assert-ArtifactSafePath -Path ([string]$rootValue)
+        if (-not $selectors.Add("root:$root")) { throw "duplicate artifact input selector: $root" }
         $rootEntries = @(Invoke-ArtifactGit -Repository $Repository -Arguments @('ls-tree', '-r', '--name-only', $SourceCommit, '--', $root))
         if ($rootEntries.Count -eq 0) { throw "artifact descriptor root does not match tracked input: $root" }
         foreach ($entry in $rootEntries) {
             $entryPath = Assert-ArtifactSafePath -Path ([string]$entry)
-            if (-not $selected.Contains($entryPath)) { $selected.Add($entryPath) }
+            if ($selected.Contains($entryPath)) { throw "duplicate artifact input path: $entryPath" }
+            $selected.Add($entryPath)
         }
     }
     foreach ($fileValue in $files) {
         $file = Assert-ArtifactSafePath -Path ([string]$fileValue)
+        if (-not $selectors.Add("file:$file")) { throw "duplicate artifact input selector: $file" }
         Invoke-ArtifactGit -Repository $Repository -Arguments @('cat-file', '-e', "$($SourceCommit):$file") | Out-Null
-        if (-not $selected.Contains($file)) { $selected.Add($file) }
+        if ($selected.Contains($file)) { throw "duplicate artifact input path: $file" }
+        $selected.Add($file)
     }
     if (-not $selected.Contains($DescriptorRelativePath)) {
         Invoke-ArtifactGit -Repository $Repository -Arguments @('cat-file', '-e', "$($SourceCommit):$DescriptorRelativePath") | Out-Null
