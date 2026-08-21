@@ -127,7 +127,7 @@ ESCALATION_REASON=workspace allocation safety and rollback are critical boundari
 
 ## 本机实现与门禁记录（2026-08-21）
 
-实现代码提交：`fe4e2d3c6dec627918a0886f17e7302ac1195e33`。
+实现代码提交：`d48202a9720070232e6f4dfb6d99ae5e04169fe2`。
 
 - Backend：全量 `305 passed / 12 skipped / 5 warnings`；workspace lease 受影响集 `39 passed / 1 warning`；Proxmox adapter `17 passed / 3 skipped / 1 warning`；Ruff check、mypy 和受影响文件 format PASS。
 - 本次补修使同幂等键的可重试 `VM_EXTERNAL_STATUS_UNSAFE` 失败可安全 reopen，成功后仍 replay 同一租约；provider 单次调用硬上限为 10 秒，单次申请刷新预算硬上限为 20 秒，且 provider I/O 不持租约/实例锁。
