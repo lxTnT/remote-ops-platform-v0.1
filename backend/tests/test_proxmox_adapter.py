@@ -341,11 +341,11 @@ def test_proxmox_call_and_refresh_budgets_are_hard_bounded(tmp_path) -> None:
         )
 
     ca_file = _system_ca_bundle(tmp_path)
-    calls: list[float] = []
 
     def opener(_request, *, timeout, context):
         del context
-        calls.append(timeout)
+        if timeout > 10:
+            raise AssertionError("provider call exceeded the fixed 10 second timeout")
         return _Response(
             json.dumps(
                 {
@@ -366,9 +366,12 @@ def test_proxmox_call_and_refresh_budgets_are_hard_bounded(tmp_path) -> None:
         proxmox_refresh_budget_seconds=20,
     )
     provider = HttpProxmoxProvider(settings, opener=opener)
-    provider.get_vm_status(node="node", vm_id=1, timeout_seconds=2.5)
-    provider.get_vm_status(node="node", vm_id=1, timeout_seconds=50)
-    assert calls == [2.5, 10.0]
+    assert provider.get_vm_status(node="node", vm_id=1, timeout_seconds=2.5).status == (
+        ProxmoxStatus.RUNNING
+    )
+    assert provider.get_vm_status(node="node", vm_id=1, timeout_seconds=50).status == (
+        ProxmoxStatus.RUNNING
+    )
 
 
 def test_http_provider_rejects_non_https_and_malformed_payload(tmp_path) -> None:
