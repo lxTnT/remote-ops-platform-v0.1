@@ -1,9 +1,9 @@
 # 项目状态
 
 更新时间：2026-08-21
-总体状态：Phase 3 FE-009A COMPANY_CORE_PASS / FE-009B LOCAL_GATES_PASS / PACKAGE_BUILDER_READY / COMPANY_PENDING
-当前阶段：FE-009B PATCH 空值与版本化 JAR 回滚安全收口 — FE-010 deferred / POC_BLOCKED
-健康度：黄色（FE-009B 本机代码、前端静态门禁、Docker Maven 生产 JAR/Manifest 绑定与部署合同门禁通过；正式包冻结和公司运行时仍待验证）
+总体状态：Phase 3 FE-009A COMPANY_CORE_PASS / FE-009B LOCAL_GATES_PASS / PACKAGE_BUILDER_READY / COMPANY_PENDING / FE-009C LOCAL_GATES_PASS / PACKAGE_PENDING / COMPANY_PENDING
+当前阶段：FE-009C 受控试用发布与申请前按需 Proxmox 刷新 — FE-010 deferred / POC_BLOCKED
+健康度：黄色（FE-009C 本机代码与全量门禁通过；正式包冻结和公司运行时仍待验证）
 
 ## 已完成
 
@@ -386,12 +386,12 @@ D-086/ADR-0063 已建立 `RC-PATCH / RC-RELEASE / RC-CRITICAL` 变更分级、�
 
 ## FE-009C 受控试用范围冻结（2026-08-21）
 
-项目进入`Phase 3B — 受控试用发布准备`。D-087/ADR-0064冻结r3：继承FE-009B，增加申请前按需刷新Proxmox过期/缺失快照、前端确认状态和试用物料；保留900秒fail-closed与只读PVE权限。周期worker、PVE启停、FE-010、完整视觉重构和组件复用工具不进入本包。当前为`LOCAL_GATES_PASS / PACKAGE_PENDING / COMPANY_PENDING / PILOT_NOT_STARTED`，公司 smoke 和受控试用尚未开始。
+项目进入`Phase 3B — 受控试用发布准备`。D-087/ADR-0064冻结r3：继承FE-009B，增加申请前按需刷新Proxmox过期/缺失快照、前端确认状态和试用物料；保留900秒fail-closed与只读PVE权限。周期worker、PVE启停、FE-010、完整视觉重构和组件复用工具不进入本包。当前为`LOCAL_GATES_PASS / PACKAGE_PENDING / COMPANY_PENDING`，公司 smoke 和受控试用仍待公司证据。
 
-FE-009C 本机实现提交为 `ccb41c748731474e805aa285412813a27ba41ec3`。Backend 全量
-`301 passed / 11 skipped / 5 warnings`，Gateway `74 passed / 2 skipped / 1 warning`，
+FE-009C 本机实现提交为 `fe4e2d3c6dec627918a0886f17e7302ac1195e33`。Backend 全量
+`305 passed / 12 skipped / 5 warnings`，Gateway `74 passed / 2 skipped / 1 warning`，
 Frontend `15 files / 115 passed`；Ruff check、mypy、受影响文件 format、typecheck/lint/
-format:check/build、Shell、clean worktree 上的 PowerShell 5.1/validator 合同及 FE-009B JAR/rollback 回归通过。Backend
+format:check/build、33 个部署 Shell 的 `bash -n`、PowerShell 5.1/validator 合同及 FE-009B JAR/rollback 回归通过。Backend
 全量 format 仅报告既有无关迁移 `0014/0015` 漂移，未重排无关文件。公司 Java/Compose、真实
 MySQL/PVE、浏览器/Guacamole/RDP、公司 rollback、包级 smoke 和 3–5 人受控试用保持
 `PENDING`。
