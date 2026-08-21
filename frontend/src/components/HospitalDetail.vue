@@ -418,38 +418,22 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="detail-grid">
-        <section class="panel" aria-labelledby="master-data-title">
+        <section
+          class="panel environment-panel"
+          aria-labelledby="environment-title"
+        >
           <div class="panel-heading">
             <div>
-              <h2 id="master-data-title">医院主数据</h2>
-              <p class="muted">仅展示同步缓存，不提供新增、改名或删除操作。</p>
-            </div>
-          </div>
-          <dl class="data-list">
-            <div>
-              <dt>唯一标识</dt>
-              <dd>{{ hospital.external_hospital_id }}</dd>
-            </div>
-            <div>
-              <dt>飞书记录标识</dt>
-              <dd>{{ hospital.feishu_record_id || '未提供' }}</dd>
-            </div>
-            <div>
-              <dt>源状态</dt>
-              <dd>{{ hospital.source_status }}</dd>
-            </div>
-            <div>
-              <dt>最近同步</dt>
-              <dd>{{ formatDate(hospital.last_synced_at) }}</dd>
-            </div>
-          </dl>
-        </section>
-
-        <section class="panel" aria-labelledby="environment-title">
-          <div class="panel-heading">
-            <div>
-              <h2 id="environment-title">远程环境</h2>
-              <p class="muted">VPN、堡垒机和凭据字段只显示脱敏状态。</p>
+              <h2 id="environment-title">
+                {{ user.role === 'ADMIN' ? '远程环境配置' : '可申请远程环境' }}
+              </h2>
+              <p class="muted">
+                {{
+                  user.role === 'ADMIN'
+                    ? 'VPN、堡垒机和凭据字段只显示脱敏状态。'
+                    : '优先处理工作空间申请；VPN、堡垒机和凭据字段只显示脱敏状态。'
+                }}
+              </p>
             </div>
             <button
               v-if="user.role === 'ADMIN'"
@@ -577,6 +561,36 @@ onBeforeUnmount(() => {
               </button>
             </article>
           </div>
+        </section>
+
+        <section
+          class="panel master-data-panel"
+          aria-labelledby="master-data-title"
+        >
+          <div class="panel-heading">
+            <div>
+              <h2 id="master-data-title">医院主数据</h2>
+              <p class="muted">仅展示同步缓存，不提供新增、改名或删除操作。</p>
+            </div>
+          </div>
+          <dl class="data-list">
+            <div>
+              <dt>唯一标识</dt>
+              <dd>{{ hospital.external_hospital_id }}</dd>
+            </div>
+            <div>
+              <dt>飞书记录标识</dt>
+              <dd>{{ hospital.feishu_record_id || '未提供' }}</dd>
+            </div>
+            <div>
+              <dt>源状态</dt>
+              <dd>{{ hospital.source_status }}</dd>
+            </div>
+            <div>
+              <dt>最近同步</dt>
+              <dd>{{ formatDate(hospital.last_synced_at) }}</dd>
+            </div>
+          </dl>
         </section>
       </div>
 

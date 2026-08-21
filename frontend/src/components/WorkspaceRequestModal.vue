@@ -34,6 +34,7 @@ type RequestState =
   | 'CONNECTING'
   | 'OPENED'
   | 'CONNECT_FAILED'
+  | 'RELEASING'
 
 const form = reactive({
   reason: '',
@@ -48,7 +49,9 @@ const errorMessage = ref('')
 const dialog = ref<HTMLElement | null>(null)
 const submitting = computed(
   () =>
-    requestState.value === 'ACQUIRING' || requestState.value === 'CONNECTING',
+    requestState.value === 'ACQUIRING' ||
+    requestState.value === 'CONNECTING' ||
+    requestState.value === 'RELEASING',
 )
 
 const stateMessage: Record<Exclude<RequestState, 'EDITING'>, string> = {
@@ -58,6 +61,7 @@ const stateMessage: Record<Exclude<RequestState, 'EDITING'>, string> = {
   OPENED: '工作空间已在新标签页打开。',
   CONNECT_FAILED:
     '租约已保留但连接未完成，可以重试连接，或前往“我的会话”处理该租约。',
+  RELEASING: '正在释放已取得租约，请稍候；释放完成前不能关闭此窗口。',
 }
 
 const requestStep = computed(() => {
@@ -67,6 +71,9 @@ const requestStep = computed(() => {
   if (requestState.value === 'CONNECTING') return 3
   return 4
 })
+const releaseConfirmOpen = ref(false)
+const releaseConfirmDialog = ref<HTMLElement | null>(null)
+const releaseConfirmTrigger = ref<HTMLElement | null>(null)
 
 async function connect(): Promise<void> {
   if (!lease.value) return
@@ -118,7 +125,8 @@ async function submit(): Promise<void> {
 
 async function releaseAcquiredLease(): Promise<void> {
   if (!lease.value || submitting.value) return
-  requestState.value = 'CONNECTING'
+  requestState.value = 'RELEASING'
+  releaseConfirmOpen.value = false
   errorMessage.value = ''
   try {
     const released = await props.api.releaseLease(lease.value.id)
@@ -128,6 +136,26 @@ async function releaseAcquiredLease(): Promise<void> {
     requestState.value = 'CONNECT_FAILED'
     errorMessage.value = workspaceErrorMessage(error)
   }
+}
+
+async function requestReleaseConfirmation(): Promise<void> {
+  if (!lease.value || submitting.value) return
+  releaseConfirmTrigger.value = document.activeElement as HTMLElement | null
+  releaseConfirmOpen.value = true
+  await nextTick()
+  releaseConfirmDialog.value
+    ?.querySelector<HTMLElement>(
+      '[data-testid="workspace-release-cancel"], [data-testid="workspace-release-confirm"]',
+    )
+    ?.focus()
+}
+
+async function cancelReleaseConfirmation(): Promise<void> {
+  if (submitting.value) return
+  releaseConfirmOpen.value = false
+  await nextTick()
+  releaseConfirmTrigger.value?.focus()
+  releaseConfirmTrigger.value = null
 }
 
 function close(): void {
@@ -144,7 +172,8 @@ function goToSessions(): void {
 function handleDialogKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape') {
     event.preventDefault()
-    close()
+    if (releaseConfirmOpen.value) void cancelReleaseConfirmation()
+    else close()
     return
   }
   if (event.key !== 'Tab' || !dialog.value) return
@@ -277,7 +306,8 @@ onMounted(async () => {
             class="secondary-button danger-button"
             type="button"
             :disabled="submitting"
-            @click="releaseAcquiredLease"
+            data-testid="workspace-release-trigger"
+            @click="requestReleaseConfirmation"
           >
             释放租约
           </button>
@@ -298,11 +328,45 @@ onMounted(async () => {
                   ? '申请中…'
                   : requestState === 'CONNECTING'
                     ? '连接中…'
-                    : '申请并进入工作空间'
+                    : requestState === 'RELEASING'
+                      ? '释放中…'
+                      : '申请并进入工作空间'
             }}
           </button>
         </div>
       </form>
+      <div
+        v-if="releaseConfirmOpen"
+        ref="releaseConfirmDialog"
+        class="inline-confirmation"
+        role="alertdialog"
+        aria-modal="false"
+        aria-labelledby="workspace-release-confirm-title"
+        aria-describedby="workspace-release-confirm-description"
+      >
+        <h3 id="workspace-release-confirm-title">确认释放租约</h3>
+        <p id="workspace-release-confirm-description">
+          释放后将结束当前申请流程，未完成的远程桌面连接不会继续保留。确定要释放这份已取得的租约吗？
+        </p>
+        <div class="form-actions">
+          <button
+            class="secondary-button"
+            type="button"
+            data-testid="workspace-release-cancel"
+            @click="cancelReleaseConfirmation"
+          >
+            取消
+          </button>
+          <button
+            class="secondary-button danger-button"
+            type="button"
+            data-testid="workspace-release-confirm"
+            @click="releaseAcquiredLease"
+          >
+            确认释放租约
+          </button>
+        </div>
+      </div>
     </section>
   </div>
 </template>

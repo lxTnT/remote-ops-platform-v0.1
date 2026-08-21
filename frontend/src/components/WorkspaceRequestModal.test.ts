@@ -214,4 +214,85 @@ describe('WorkspaceRequestModal', () => {
     expect(window.location.pathname).toBe('/sessions')
     expect(wrapper.emitted('close')).toHaveLength(1)
   })
+
+  it('requires a second confirmation before releasing a failed connection lease', async () => {
+    let resolveRelease: ((value: WorkspaceLease) => void) | undefined
+    const releaseLease = vi.fn().mockImplementation(
+      () =>
+        new Promise<WorkspaceLease>((resolve) => {
+          resolveRelease = resolve
+        }),
+    )
+    const api = apiWith({
+      launchLease: vi.fn().mockRejectedValue(new Error('transient handoff')),
+      releaseLease,
+    })
+    const wrapper = mount(WorkspaceRequestModal, {
+      props: { api, environment },
+    })
+    await wrapper.get('textarea').setValue('处理脱敏报修')
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(
+      wrapper.get('[data-testid="workspace-request-status"]').text(),
+    ).toContain('租约已保留')
+    expect(
+      wrapper.get('.request-progress li:nth-child(4)').classes(),
+    ).toContain('active')
+    expect(
+      wrapper.find('[data-testid="workspace-release-trigger"]').exists(),
+    ).toBe(true)
+    await wrapper
+      .get('[data-testid="workspace-release-trigger"]')
+      .trigger('click')
+    expect(
+      wrapper.find('[data-testid="workspace-release-confirm"]').exists(),
+    ).toBe(true)
+    expect(releaseLease).not.toHaveBeenCalled()
+
+    await wrapper
+      .get('[data-testid="workspace-release-cancel"]')
+      .trigger('click')
+    expect(
+      wrapper.find('[data-testid="workspace-release-confirm"]').exists(),
+    ).toBe(false)
+    await wrapper
+      .get('[data-testid="workspace-release-trigger"]')
+      .trigger('click')
+    await wrapper
+      .get('[data-testid="workspace-release-confirm"]')
+      .trigger('click')
+    await nextTick()
+
+    expect(releaseLease).toHaveBeenCalledOnce()
+    expect(
+      wrapper.get('[data-testid="workspace-request-status"]').text(),
+    ).toContain('正在释放已取得租约')
+    expect(
+      wrapper.get('[data-testid="workspace-request-status"]').text(),
+    ).not.toContain('正在连接远程桌面')
+    expect(
+      wrapper.get('button[aria-label="关闭"]').attributes('disabled'),
+    ).toBeDefined()
+
+    resolveRelease?.({
+      id: 'lease-redacted-1',
+      workspace_instance_id: 'workspace-redacted-1',
+      remote_environment_id: environment.id,
+      user_id: 'operator-redacted',
+      status: 'RELEASED',
+      reason: '处理脱敏报修',
+      ticket_no: null,
+      started_at: '2026-08-11T01:00:00Z',
+      expected_end_at: '2026-08-11T05:00:00Z',
+      last_activity_at: null,
+      released_at: '2026-08-11T01:05:00Z',
+      release_reason: null,
+      version: 2,
+    })
+    await flushPromises()
+    expect(wrapper.emitted('released')).toHaveLength(1)
+    expect(wrapper.emitted('close')).toHaveLength(1)
+  })
 })

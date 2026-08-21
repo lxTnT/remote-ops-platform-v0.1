@@ -120,6 +120,11 @@ describe('HospitalDetail', () => {
     expect(wrapper.text()).not.toContain('password-redacted')
     expect(wrapper.text()).not.toContain('token-redacted')
     expect(wrapper.find('input').exists()).toBe(false)
+    expect(
+      wrapper
+        .findAll('.detail-grid > .panel')[0]
+        ?.attributes('aria-labelledby'),
+    ).toBe('environment-title')
 
     await wrapper.get('button.primary-button').trigger('click')
     expect(wrapper.text()).toContain('新建远程环境')

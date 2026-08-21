@@ -48,4 +48,14 @@ describe('AppSidebar', () => {
     await wrapper.get('button[data-route="admin-audit"]').trigger('click')
     expect(navigate).toHaveBeenCalledWith({ name: 'admin-audit' })
   })
+
+  it('keeps the directory route selected while viewing a hospital detail', () => {
+    const wrapper = mount(AppSidebar, {
+      props: { user: operator, routeName: 'hospital' },
+    })
+
+    expect(wrapper.get('[aria-current="page"]').attributes('data-route')).toBe(
+      'directory',
+    )
+  })
 })

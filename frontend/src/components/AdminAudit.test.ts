@@ -83,6 +83,36 @@ describe('AdminAudit', () => {
       'operator-redacted',
     )
     expect(wrapper.get('.audit-success').text()).toBe('成功')
+    expect(wrapper.get('form').classes()).toContain('dashboard-filters')
+    expect(wrapper.findAll('#audit-action-options option')).toHaveLength(7)
+  })
+
+  it('keeps unknown object types readable with a diagnostic code', async () => {
+    const listAdminAuditLogs = vi.fn().mockResolvedValue({
+      items: [
+        {
+          id: 'audit-redacted-unknown',
+          actor_user_id: null,
+          actor_name: null,
+          action: 'UNLISTED_ACTION',
+          object_type: 'UNLISTED_OBJECT',
+          object_id: 'object-redacted',
+          result: 'FAILURE',
+          occurred_at: '2026-08-11T00:00:00',
+        },
+      ],
+      offset: 0,
+      limit: 20,
+      total: 1,
+    })
+    const wrapper = mount(AdminAudit, {
+      props: { api: apiWith(listAdminAuditLogs), user: admin },
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('其他对象')
+    expect(wrapper.get('.status-code').text()).toBe('UNLISTED_ACTION')
+    expect(wrapper.text()).toContain('UNLISTED_OBJECT')
   })
 
   it('submits actor and object id filters without displaying raw request data', async () => {

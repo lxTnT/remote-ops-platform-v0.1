@@ -6,9 +6,9 @@
 健康度：黄色（FE-009C 本机代码与全量门禁通过；正式包冻结和公司运行时仍待验证）
 
 并行准备：FE-011 已完成当前前端脱敏截图审计和三方案单选，用户确认“角色任务侧栏”16:9、
-1920×1080 修订版为唯一基线；状态为 `AUDIT_COMPLETE / VISUAL_DIRECTION_SELECTED /
-IMPLEMENTATION_NOT_STARTED / COMPANY_PENDING`。实际三个页面仍独立渲染，1920×1080 不是固定 CSS
-宽高；本轮未修改生产前端、未生成镜像或 ZIP。
+1920×1080 修订版为唯一基线；本轮已完成独立实现分支的 FE011-03～FE011-07 本机实现和门禁，状态为
+`LOCAL_GATES_PASS / PACKAGE_PENDING / COMPANY_PENDING`。实际三个页面仍独立渲染，1920×1080 不是
+固定 CSS 宽高；公司代表用户、冻结 SHA、镜像、Manifest、ZIP、回滚和知识库/飞书同步仍待完成。
 
 ## 已完成
 

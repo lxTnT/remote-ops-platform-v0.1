@@ -1,8 +1,13 @@
 <script setup lang="ts">
 import type { CurrentUser } from '@/api/platform'
 import { navigate as defaultNavigate, type Route } from '@/router'
+import {
+  activeRouteName,
+  sidebarGroupsForRole,
+  type SidebarRouteName,
+} from '@/routeMetadata'
 
-type SidebarRoute = Exclude<Route, { name: 'hospital' }>
+type SidebarRoute = Extract<Route, { name: SidebarRouteName }>
 
 const props = defineProps<{
   user: CurrentUser
@@ -12,37 +17,8 @@ const props = defineProps<{
 
 const go = (route: SidebarRoute) => (props.navigate ?? defaultNavigate)(route)
 
-const operatorGroups = [
-  {
-    label: '核心工作',
-    items: [
-      { name: 'directory', label: '医院目录', icon: 'building' },
-      { name: 'sessions', label: '我的会话', icon: 'monitor' },
-    ],
-  },
-] as const
-
-const adminGroups = [
-  operatorGroups[0],
-  {
-    label: '运维管理',
-    items: [
-      { name: 'admin-dashboard', label: '工作空间看板', icon: 'dashboard' },
-      { name: 'admin-resources', label: '工作空间资源', icon: 'sliders' },
-    ],
-  },
-  {
-    label: '系统管理',
-    items: [
-      { name: 'sync', label: '同步状态', icon: 'sync' },
-      { name: 'admin-users', label: '用户管理', icon: 'users' },
-      { name: 'admin-audit', label: '审计查询', icon: 'audit' },
-    ],
-  },
-] as const
-
-const groups = () =>
-  props.user.role === 'ADMIN' ? adminGroups : operatorGroups
+const groups = () => sidebarGroupsForRole(props.user.role)
+const selectedRoute = () => activeRouteName(props.routeName)
 </script>
 
 <template>
@@ -62,8 +38,8 @@ const groups = () =>
           v-for="item in group.items"
           :key="item.name"
           :data-route="item.name"
-          :class="['sidebar-link', { active: routeName === item.name }]"
-          :aria-current="routeName === item.name ? 'page' : undefined"
+          :class="['sidebar-link', { active: selectedRoute() === item.name }]"
+          :aria-current="selectedRoute() === item.name ? 'page' : undefined"
           type="button"
           @click="go({ name: item.name } as SidebarRoute)"
         >

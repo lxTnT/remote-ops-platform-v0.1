@@ -22,6 +22,7 @@ import SyncAdmin from '@/components/SyncAdmin.vue'
 import MySessions from '@/components/MySessions.vue'
 import AppSidebar from '@/components/AppSidebar.vue'
 import { navigate, useRouter } from '@/router'
+import { routeLabel as routeLabelFor } from '@/routeMetadata'
 import { clearWorkspaceState } from '@/workspaceFlow'
 
 const user = ref<CurrentUser | null>(null)
@@ -117,14 +118,7 @@ async function submitLogout() {
 }
 
 function routeLabel(): string {
-  if (route.value.name === 'hospital') return '医院详情'
-  if (route.value.name === 'sessions') return '我的会话'
-  if (route.value.name === 'sync') return '同步状态'
-  if (route.value.name === 'admin-users') return '用户管理'
-  if (route.value.name === 'admin-dashboard') return '工作空间看板'
-  if (route.value.name === 'admin-audit') return '审计查询'
-  if (route.value.name === 'admin-resources') return '工作空间资源'
-  return '医院目录'
+  return routeLabelFor(route.value.name)
 }
 
 watch(

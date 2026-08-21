@@ -84,6 +84,18 @@ const instanceStatusLabels: Record<string, string> = {
   DISCONNECTED: '已断开',
   RELEASING: '释放中',
 }
+const proxmoxStatusLabels: Record<string, string> = {
+  RUNNING: '运行中',
+  STOPPED: '已停止',
+  PAUSED: '已暂停',
+  UNKNOWN: '状态待确认',
+  ERROR: '读取失败',
+}
+
+function proxmoxStatusLabel(status: string | null): string {
+  if (!status) return '未同步'
+  return proxmoxStatusLabels[status] ?? '状态待确认'
+}
 const manageableInstanceStatuses: WorkspaceInstanceStatus[] = [
   'PROVISIONING',
   'AVAILABLE',
@@ -651,7 +663,12 @@ onBeforeUnmount(() => {
                     >{{ reuseLabels[instance.reuse_status] }}</span
                   >
                 </td>
-                <td>{{ instance.proxmox_status ?? '未同步' }}</td>
+                <td>
+                  <span>{{ proxmoxStatusLabel(instance.proxmox_status) }}</span>
+                  <small v-if="instance.proxmox_status" class="status-code">{{
+                    instance.proxmox_status
+                  }}</small>
+                </td>
                 <td class="actions-cell">
                   <button
                     class="secondary-button compact-button"

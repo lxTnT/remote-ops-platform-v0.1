@@ -30,17 +30,7 @@ const filterError = ref('')
 const refreshing = ref(false)
 const requestInFlight = ref(false)
 const pendingPopState = ref(false)
-const actionOptions = [
-  'LEASE_ACQUIRED',
-  'LEASE_RELEASED',
-  'LEASE_FORCE_RELEASE_REQUESTED',
-  'LEASE_FORCE_RELEASED',
-  'GUACAMOLE_SESSION_CONNECTED',
-  'GUACAMOLE_SESSION_DISCONNECTED',
-  'FEISHU_HOSPITAL_SYNC',
-]
-
-const actionLabels: Record<string, string> = {
+const actionLabels = {
   LEASE_ACQUIRED: '申请工作空间',
   LEASE_RELEASED: '释放工作空间',
   LEASE_FORCE_RELEASE_REQUESTED: '发起强制释放',
@@ -48,10 +38,26 @@ const actionLabels: Record<string, string> = {
   GUACAMOLE_SESSION_CONNECTED: '远程桌面已连接',
   GUACAMOLE_SESSION_DISCONNECTED: '远程桌面已断开',
   FEISHU_HOSPITAL_SYNC: '医院目录同步',
+} as const
+type AuditAction = keyof typeof actionLabels
+const actionOptions = Object.keys(actionLabels) as AuditAction[]
+
+const objectTypeLabels: Record<string, string> = {
+  WORKSPACE_LEASE: '工作空间租约',
+  WORKSPACE_INSTANCE: '工作空间实例',
+  REMOTE_ENVIRONMENT: '远程环境',
+  HOSPITAL: '医院',
+  LOCAL_USER: '本地用户',
 }
 
 function actionLabel(value: string): string {
-  return actionLabels[value] ?? '其他管理动作'
+  return value in actionLabels
+    ? actionLabels[value as AuditAction]
+    : '其他管理动作'
+}
+
+function objectTypeLabel(value: string): string {
+  return objectTypeLabels[value] ?? '其他对象'
 }
 
 function formatDate(value: string): string {
@@ -247,7 +253,7 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
     <p v-if="filterError" class="form-error" role="alert">
       {{ filterError }}
     </p>
-    <form class="toolbar" @submit.prevent="search">
+    <form class="toolbar dashboard-filters" @submit.prevent="search">
       <label
         >动作<input
           v-model="action"
@@ -331,11 +337,7 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
               <small class="status-code">{{ log.action }}</small>
             </td>
             <td>
-              <span>{{
-                log.object_type === 'WORKSPACE_LEASE'
-                  ? '工作空间租约'
-                  : log.object_type
-              }}</span>
+              <span>{{ objectTypeLabel(log.object_type) }}</span>
               <small class="status-code">{{ log.object_type }}</small>
             </td>
             <td>{{ log.object_id || '—' }}</td>

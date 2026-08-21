@@ -70,6 +70,7 @@ const releaseReasonInput = ref<HTMLTextAreaElement | null>(null)
 const recoveryDialog = ref<HTMLElement | null>(null)
 const dashboardHeading = ref<HTMLElement | null>(null)
 let returnFocus: HTMLElement | null = null
+let recoveryReturnFocus: HTMLElement | null = null
 
 const longLeases = computed(() =>
   leases.value.filter(
@@ -448,7 +449,7 @@ async function cancelForceRelease() {
 
 async function openReleaseRecovery(lease: AdminWorkspaceLease): Promise<void> {
   if (!props.api.getReleaseRecovery || recoveryLoading.value) return
-  returnFocus = document.activeElement as HTMLElement | null
+  recoveryReturnFocus = document.activeElement as HTMLElement | null
   recoveryLease.value = lease
   recovery.value = null
   recoveryError.value = ''
@@ -471,8 +472,8 @@ function closeReleaseRecovery(): void {
   recovery.value = null
   recoveryError.value = ''
   void nextTick(() => {
-    returnFocus?.focus()
-    returnFocus = null
+    recoveryReturnFocus?.focus()
+    recoveryReturnFocus = null
   })
 }
 
@@ -511,6 +512,30 @@ function handleDialogKeydown(event: KeyboardEvent) {
   const controls = Array.from(
     dialog.value.querySelectorAll<HTMLElement>(
       'button:not([disabled]), input:not([disabled]), textarea:not([disabled])',
+    ),
+  )
+  if (!controls.length) return
+  const first = controls[0]
+  const last = controls[controls.length - 1]
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault()
+    last.focus()
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault()
+    first.focus()
+  }
+}
+
+function handleRecoveryDialogKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    closeReleaseRecovery()
+    return
+  }
+  if (event.key !== 'Tab' || !recoveryDialog.value) return
+  const controls = Array.from(
+    recoveryDialog.value.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled])',
     ),
   )
   if (!controls.length) return
@@ -927,6 +952,7 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
         role="dialog"
         aria-modal="true"
         aria-labelledby="release-recovery-title"
+        @keydown="handleRecoveryDialogKeydown"
       >
         <h2 id="release-recovery-title">释放状态诊断</h2>
         <p class="muted">

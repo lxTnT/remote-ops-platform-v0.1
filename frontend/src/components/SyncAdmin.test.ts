@@ -112,6 +112,8 @@ describe('SyncAdmin', () => {
 
     expect(wrapper.text()).toContain('record-redacted-0')
     expect(wrapper.text()).toContain('时间格式异常')
+    expect(wrapper.text()).toContain('医院名称缺失')
+    expect(wrapper.text()).toContain('HOSPITAL_NAME_REQUIRED')
     expect(wrapper.text()).toContain('hospital-redacted-0')
     expect(wrapper.text()).toContain('name')
     expect(listSyncErrors).toHaveBeenCalledWith(undefined, 0, 8)

@@ -708,4 +708,92 @@ describe('AdminDashboard', () => {
     )
     expect(wrapper.text()).toContain('重试已提交')
   })
+
+  it('traps recovery dialog focus, restores the trigger, and locks Escape while retrying', async () => {
+    const releasing = {
+      ...lease,
+      status: 'RELEASING' as const,
+      release_error_code: 'GUACAMOLE_REVOKE_DEAD_LETTER',
+    }
+    let resolveRetry: ((value: unknown) => void) | undefined
+    const retryReleaseRecovery = vi.fn().mockImplementation(
+      () =>
+        new Promise<unknown>((resolve) => {
+          resolveRetry = resolve
+        }),
+    )
+    const api = apiWith({
+      listAdminWorkspaceLeases: vi.fn().mockResolvedValue({
+        items: [releasing],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      }),
+      getReleaseRecovery: vi.fn().mockResolvedValue({
+        lease_status: 'RELEASING',
+        release_delivery_status: 'FAILED',
+        blocker_reason: 'REVOKE_DEAD_LETTER',
+        required_count: 1,
+        succeeded_count: 0,
+        pending_count: 0,
+        failed_count: 1,
+        rearmed_count: 0,
+        idempotent_replay: false,
+      }),
+      retryReleaseRecovery,
+    })
+    const wrapper = mount(AdminDashboard, {
+      attachTo: document.body,
+      props: { api, user: admin },
+    })
+    await flushPromises()
+
+    const trigger = wrapper.get('[data-testid="release-recovery-open"]')
+    ;(trigger.element as HTMLElement).focus()
+    await trigger.trigger('click')
+    await flushPromises()
+    const recoveryDialog = wrapper.get(
+      '[aria-labelledby="release-recovery-title"]',
+    )
+    const closeButton = recoveryDialog.get('button')
+    const retryButton = recoveryDialog.get(
+      '[data-testid="release-recovery-retry"]',
+    )
+    expect(document.activeElement).toBe(closeButton.element)
+
+    await closeButton.trigger('keydown', { key: 'Tab', shiftKey: true })
+    expect(document.activeElement).toBe(retryButton.element)
+    await recoveryDialog.trigger('keydown', { key: 'Escape' })
+    await flushPromises()
+    expect(
+      wrapper.find('[aria-labelledby="release-recovery-title"]').exists(),
+    ).toBe(false)
+    expect(document.activeElement).toBe(trigger.element)
+
+    await trigger.trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="release-recovery-retry"]').trigger('click')
+    await flushPromises()
+    const pendingDialog = wrapper.get(
+      '[aria-labelledby="release-recovery-title"]',
+    )
+    expect(pendingDialog.get('button').attributes('disabled')).toBeDefined()
+    await pendingDialog.trigger('keydown', { key: 'Escape' })
+    expect(
+      wrapper.find('[aria-labelledby="release-recovery-title"]').exists(),
+    ).toBe(true)
+    resolveRetry?.({
+      lease_status: 'RELEASING',
+      release_delivery_status: 'REVOKE_PENDING',
+      blocker_reason: 'REVOKE_PENDING',
+      required_count: 1,
+      succeeded_count: 0,
+      pending_count: 1,
+      failed_count: 0,
+      rearmed_count: 1,
+      idempotent_replay: false,
+    })
+    await flushPromises()
+    wrapper.unmount()
+  })
 })

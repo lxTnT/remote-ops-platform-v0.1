@@ -53,6 +53,19 @@ const statusLabels: Record<SyncRun['status'], string> = {
   FAILED: '失败',
 }
 
+const syncErrorLabels: Record<string, string> = {
+  HOSPITAL_NAME_REQUIRED: '医院名称缺失',
+  HOSPITAL_EXTERNAL_ID_REQUIRED: '医院业务标识缺失',
+  HOSPITAL_DUPLICATE: '医院记录重复',
+  FIELD_INVALID: '字段值校验失败',
+  SOURCE_RECORD_INVALID: '源记录无效',
+}
+
+function syncErrorLabel(errorCode: string | null): string {
+  if (!errorCode) return '无'
+  return syncErrorLabels[errorCode] ?? '同步记录校验失败'
+}
+
 function formatDate(value: string | null): string {
   return value ? formatApiDateTime(value) : '进行中'
 }
@@ -258,7 +271,12 @@ void load()
                   <td>{{ run.records_created }} / {{ run.records_updated }}</td>
                   <td>{{ run.records_deactivated }}</td>
                   <td>{{ run.records_failed }}</td>
-                  <td>{{ run.error_code || '—' }}</td>
+                  <td>
+                    <span>{{ syncErrorLabel(run.error_code) }}</span>
+                    <small v-if="run.error_code" class="status-code">{{
+                      run.error_code
+                    }}</small>
+                  </td>
                 </tr>
               </tbody>
             </table>
@@ -325,7 +343,8 @@ void load()
           />
           <ul v-else class="error-list">
             <li v-for="item in errors" :key="item.id">
-              <strong>{{ item.error_code }}</strong>
+              <strong>{{ syncErrorLabel(item.error_code) }}</strong>
+              <small class="status-code">{{ item.error_code }}</small>
               <span>{{ item.message }}</span>
               <span>飞书记录：{{ item.feishu_record_id || '未提供' }}</span>
               <span

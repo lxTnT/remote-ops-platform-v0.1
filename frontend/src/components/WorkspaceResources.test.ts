@@ -180,6 +180,8 @@ describe('WorkspaceResources', () => {
     })
     const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
     await flushPromises()
+    expect(wrapper.text()).toContain('运行中')
+    expect(wrapper.text()).toContain('RUNNING')
 
     await wrapper
       .findAll('button')
