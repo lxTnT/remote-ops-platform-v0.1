@@ -206,6 +206,44 @@ function ConvertTo-ArtifactCanonicalJson {
     return (ConvertTo-Json -InputObject (ConvertTo-ArtifactCanonicalObject -Value $Value) -Depth 30 -Compress)
 }
 
+function Assert-SourceManifestBelongsToPackage {
+    param(
+        [Parameter(Mandatory = $true)] [string]$SourcePackagePath,
+        [Parameter(Mandatory = $true)] [string]$SourceManifestPath
+    )
+
+    if (-not (Test-Path -LiteralPath $SourcePackagePath -PathType Leaf)) { throw 'source package is missing' }
+    if (-not (Test-Path -LiteralPath $SourceManifestPath -PathType Leaf)) { throw 'source Manifest is missing' }
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = $null
+    try {
+        $archive = [IO.Compression.ZipFile]::OpenRead($SourcePackagePath)
+        $entries = @($archive.Entries | Where-Object { $_.FullName -ieq 'MANIFEST-v2.json' })
+        if ($entries.Count -ne 1) { throw 'source package must contain exactly one MANIFEST-v2.json' }
+        $memory = New-Object IO.MemoryStream
+        $entryStream = $null
+        try {
+            $entryStream = $entries[0].Open()
+            $entryStream.CopyTo($memory)
+            $entryBytes = $memory.ToArray()
+        }
+        finally {
+            if ($null -ne $entryStream) { $entryStream.Dispose() }
+            $memory.Dispose()
+        }
+        $hasher = [Security.Cryptography.SHA256]::Create()
+        try { $entryHash = ([BitConverter]::ToString($hasher.ComputeHash($entryBytes))).Replace('-', '').ToLowerInvariant() }
+        finally { $hasher.Dispose() }
+        $manifestHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $SourceManifestPath).Hash.ToLowerInvariant()
+        if ($entryHash -ne $manifestHash) { throw 'source Manifest is not the package MANIFEST-v2.json' }
+    }
+    catch [System.IO.InvalidDataException] { throw 'source package is not a valid ZIP' }
+    finally {
+        if ($null -ne $archive) { $archive.Dispose() }
+    }
+}
+
 function Assert-ArtifactManifestFields {
     param([Parameter(Mandatory = $true)] [object]$Manifest)
 
@@ -285,6 +323,7 @@ function Assert-P2ArtifactManifestV2 {
             if ([string]::IsNullOrWhiteSpace($SourceManifestPath)) { throw "SourceManifestPath is required for reuse: $artifactId" }
             $actualSourcePackageSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $SourcePackagePath).Hash.ToLowerInvariant()
             if ($actualSourcePackageSha -ne ([string]$reused.package_sha256).ToLowerInvariant()) { throw "source package SHA mismatch: $artifactId" }
+            Assert-SourceManifestBelongsToPackage -SourcePackagePath $SourcePackagePath -SourceManifestPath $SourceManifestPath
             $sourceManifest = Read-ArtifactJsonFile -Path $SourceManifestPath
             if ([int]$sourceManifest.schema_version -ne 2 -or
                 [string]$sourceManifest.release_source_commit -notmatch '^[0-9a-fA-F]{40}$') {
@@ -296,6 +335,7 @@ function Assert-P2ArtifactManifestV2 {
             if ([string]$sourceEntry.artifact_sha256 -ne [string]$entry.artifact_sha256 -or
                 [string]$sourceEntry.artifact_source_digest -ne [string]$entry.artifact_source_digest -or
                 [string]$sourceEntry.artifact_source_commit -ne [string]$entry.artifact_source_commit -or
+                [string]$sourceManifest.release_source_commit -ne [string]$sourceEntry.release_source_commit -or
                 (ConvertTo-ArtifactCanonicalJson $sourceEntry.toolchain_identity) -ne (ConvertTo-ArtifactCanonicalJson $entry.toolchain_identity) -or
                 [string]$sourceEntry.approval_status -ne 'APPROVED') {
                 throw "source Manifest binding mismatch: $artifactId"

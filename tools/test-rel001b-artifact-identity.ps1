@@ -109,12 +109,14 @@ try {
     Assert-Throws { Assert-P2ArtifactManifestV2 -ManifestPath $manifestPath -Repository $fixtureRoot -ReleaseCommit $inputChanged -PackageRoot $packageRoot -RevocationPath $revokedPath } 'revoked artifact is rejected'
 
     $sourcePackagePath = Join-Path $packageRoot 'source-package.zip'
-    [IO.File]::WriteAllText($sourcePackagePath, 'source-package-bytes', $utf8)
-    $sourcePackageSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $sourcePackagePath).Hash.ToLowerInvariant()
     $sourceManifestPath = Join-Path $packageRoot 'SOURCE-MANIFEST-v2.json'
     $sourceManifestObject = $manifestObject | ConvertTo-Json -Depth 10 | ConvertFrom-Json
     $sourceManifestObject.artifacts[0].approval_status = 'APPROVED'
     [IO.File]::WriteAllText($sourceManifestPath, (($sourceManifestObject | ConvertTo-Json -Depth 10) + "`n"), $utf8)
+    $sourceManifestEntryPath = Join-Path $packageRoot 'MANIFEST-v2.json'
+    Copy-Item -LiteralPath $sourceManifestPath -Destination $sourceManifestEntryPath
+    Compress-Archive -LiteralPath $sourceManifestEntryPath -DestinationPath $sourcePackagePath -Force
+    $sourcePackageSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $sourcePackagePath).Hash.ToLowerInvariant()
     $reuseManifestObject = $manifestObject | ConvertTo-Json -Depth 10 | ConvertFrom-Json
     $reuseManifestObject.artifacts[0].build_status = 'REUSED'
     $reuseManifestObject.artifacts[0].approval_status = 'APPROVED'
