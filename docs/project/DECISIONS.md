@@ -94,7 +94,7 @@
 | D-085 | ACCEPTED / LOCAL_GATES_PASS / PACKAGE_BUILDER_READY / COMPANY_PENDING | FE-009B 采用受保护配置三态与包内版本化 JAR | `compatibility_key`、`vm_ip`、`guacamole_connection_id` 在通用 PATCH 中省略/null 均保留，非空才替换；归属字段 null 仍用于 DEDICATED/POOL XOR。Guacamole JAR 必须从当前解压包绑定并校验 realpath/SHA，rollback 显式进入上一批准包。POOL 文案改为“池内实例/可复用实例”，不扩大全站 UI。实现与本机门禁已通过；公司运行时/浏览器/rollback 仍待验证。详见 ADR-0062。 |
 | D-086 | ACCEPTED / POLICY_ACTIVE / TOOLING_SHADOW_COMPLETE / REUSE_DISABLED | 后续发布采用变更分级与组件级制品绑定 | 新任务使用 `RC-PATCH/RC-RELEASE/RC-CRITICAL` 固定分类接口和强制升级规则；REL-001B 已在本机完成 Manifest v2、Git blob 输入摘要、制品 SHA、工具链、来源包校验和 shadow mode。正式 builder 复用仍关闭；首次启用前另行接受决策并执行定向验证，期间继续整仓 HEAD 绑定，禁止人工例外。详见 ADR-0063、REL-001B。 |
 | D-087 | ACCEPTED / LOCAL_GATES_PASS / PACKAGE_PENDING / COMPANY_PENDING | 首个运维受控试用包采用申请前按需Proxmox刷新 | r3继承FE-009B并增加两阶段按需刷新：只刷新缺失/过期候选，外部I/O不持租约锁，刷新后重新进入既有事务；DEDICATED最多1个、POOL最多2个。同幂等键的可重试外部状态失败安全 reopen，provider 单次调用硬上限10秒、单次申请刷新预算硬上限20秒。保留900秒fail-closed、只读PVE权限和管理员手动刷新；周期worker、PVE启停、FE-010和完整视觉重构延期。详见ADR-0064、FE-009C。 |
-| D-088 | PROVISIONAL / VISUAL_DIRECTION_PENDING | FE-011 采用角色导航与任务优先的渐进前端重构 | 保留 Vue、现有路由、API、权限和租约状态机；以截图审计为证据，先生成三套同内容视觉方向并由用户选择，再统一导航、页面层级、状态标签、筛选、表格、反馈和模态框。表格滚动不得推宽整页，内部枚举改为中文主标签和次级诊断事实；不纳入自动刷新、PVE启停、FE-010、文件传输或权限模型。详见 ADR-0065、FE-011。 |
+| D-088 | ACCEPTED / VISUAL_DIRECTION_SELECTED | FE-011 采用“角色任务侧栏”完成渐进前端重构 | 保留 Vue、三个独立路由、API、权限和租约状态机；用户从三套同内容方向中选择第一套 16:9、1920×1080 修订版。1920×1080 仅为主要设计视口，1440×900、1366×768 和更窄桌面必须响应式重排；表格不得推宽整页。中文主标签、次级诊断码和危险操作合同保持；不纳入自动刷新、PVE启停、FE-010、文件传输或权限模型。详见 ADR-0065、FE-011 和视觉方向选择记录。 |
 
 ## 待决策事项
 

@@ -1,11 +1,14 @@
 # 项目状态
 
-更新时间：2026-08-21
+更新时间：2026-08-22
 总体状态：Phase 3 FE-009A COMPANY_CORE_PASS / FE-009B LOCAL_GATES_PASS / PACKAGE_BUILDER_READY / COMPANY_PENDING / FE-009C LOCAL_GATES_PASS / PACKAGE_PENDING / COMPANY_PENDING
 当前阶段：FE-009C 受控试用发布与申请前按需 Proxmox 刷新 — FE-010 deferred / POC_BLOCKED
 健康度：黄色（FE-009C 本机代码与全量门禁通过；正式包冻结和公司运行时仍待验证）
 
-并行准备：FE-011 已完成当前前端脱敏截图审计，状态为 `AUDIT_COMPLETE / VISUAL_DIRECTION_PENDING / IMPLEMENTATION_NOT_STARTED / COMPANY_PENDING`；本轮未修改生产前端、未生成镜像或 ZIP。
+并行准备：FE-011 已完成当前前端脱敏截图审计和三方案单选，用户确认“角色任务侧栏”16:9、
+1920×1080 修订版为唯一基线；状态为 `AUDIT_COMPLETE / VISUAL_DIRECTION_SELECTED /
+IMPLEMENTATION_NOT_STARTED / COMPANY_PENDING`。实际三个页面仍独立渲染，1920×1080 不是固定 CSS
+宽高；本轮未修改生产前端、未生成镜像或 ZIP。
 
 ## 已完成
 
@@ -73,7 +76,9 @@
 4. FE-010 范围和 ADR-0059 保留为后续设计，但因 Guacamole 同连接 join/控制交接 POC 架构阻断延期为 `deferred / POC_BLOCKED`；不进入 FE-009 包、不修改 FE-009 运行代码。FE-010 重新启动必须另行解除 POC 阻断并复核发布边界。
 5. `ROLLBACK_REDEPLOY` 因本轮无失败保持 `PENDING`；如要关闭该证据，另安排一次受控演练并使用独立回传，不伪造本轮结果。
 6. 用户管理权限另行立项，不作为本轮 FE-008 的阻塞条件；正式网络准入、P2-002、证书例外和其他独立 FOLLOW_UP 仍按各自台账跟踪。
-7. FE-011 先基于当前截图生成恰好三套同内容视觉方向，由用户明确选择一套后再进入生产实现；不得把 FE-009C 公司验证中的运行时修复、FE-010 或自动刷新混入视觉重构。
+7. FE-011 已完成三套同内容视觉方向和用户单选；下一步按“角色任务侧栏”16:9 修订版另起生产实现
+   提交，并在 1920×1080、1440×900、1366×768 和更窄桌面验证响应式行为。不得把 FE-009C 公司
+   验证中的运行时修复、FE-010 或自动刷新混入视觉重构。
 
 本轮验证安排已固化到 `docs/development/P2-CONTROLLED-VALIDATION-PLAN.md`，执行顺序为：交付包/数据库 → Proxmox只读状态 → Guacamole会话闭环。当前默认 Guacamole provider 未接入受控 gateway 时必须保持 fail-closed，不能把无配置或 Fake 结果写成真实连接通过。
 
