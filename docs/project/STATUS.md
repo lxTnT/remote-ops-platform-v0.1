@@ -375,7 +375,7 @@ JAR 回归和 delivery validator 均通过。Backend 全量 format 仅剩既有�
 漂移，未重排无关文件。
 
 Frontend `15 files / 114 passed`，typecheck/lint/format:check/build 均通过。生产 JAR 的 Docker Maven
-`clean test package`、Manifest 绑定及 `SOURCE_COMMIT=3e4ba288860c46d47af4e2063473afcc07090631`
-均 PASS（本机）；这不代表公司 Java/Compose/Guacamole/RDP 运行时通过。真实 MySQL 8.4、公司
+`clean test package` 与 Manifest 绑定均 PASS（本机）；冻结时仍必须证明 JAR `SOURCE_COMMIT`
+等于冻结 HEAD，不在台账硬编码会随提交失效的中间 SHA。这不代表公司 Java/Compose/Guacamole/RDP 运行时通过。真实 MySQL 8.4、公司
 Java/Compose/运行时、公司浏览器/Guacamole/RDP、现场 rollback 和正式包冻结同样保持 `PENDING`。
 任务状态保持 `PACKAGE_BUILDER_READY / COMPANY_PENDING`。
