@@ -29,7 +29,7 @@
 
 申请前按需刷新、fresh `RUNNING` 跳过 provider、unsafe/provider failure fail-closed、POOL
 上限与并发回归、前端确认状态/禁用/同键重试均已通过；可重试失败 reopen 后保持同键唯一租约，
-provider 单次调用硬上限 10 秒、单次申请刷新预算硬上限 20 秒。Backend `305 passed / 12 skipped /
+provider 单次调用硬上限 10 秒、单次申请刷新预算硬上限 20 秒，preflight 错误按同一幂等键持久化。Backend `307 passed / 12 skipped /
 5 warnings`，Gateway `74 passed / 2 skipped / 1 warning`，Frontend `15 files / 115 passed`；
 Ruff/mypy、受影响文件 format、Shell/PowerShell/validator 合同 PASS。Backend 全量 format
 仅剩既有无关迁移 `0014/0015` 漂移，未重排无关文件。公司 PVE、MySQL、Compose、浏览器、

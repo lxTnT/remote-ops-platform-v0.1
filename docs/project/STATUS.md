@@ -388,8 +388,8 @@ D-086/ADR-0063 已建立 `RC-PATCH / RC-RELEASE / RC-CRITICAL` 变更分级、�
 
 项目进入`Phase 3B — 受控试用发布准备`。D-087/ADR-0064冻结r3：继承FE-009B，增加申请前按需刷新Proxmox过期/缺失快照、前端确认状态和试用物料；保留900秒fail-closed与只读PVE权限。周期worker、PVE启停、FE-010、完整视觉重构和组件复用工具不进入本包。当前为`LOCAL_GATES_PASS / PACKAGE_PENDING / COMPANY_PENDING`，公司 smoke 和受控试用仍待公司证据。
 
-FE-009C 本机实现提交为 `d48202a9720070232e6f4dfb6d99ae5e04169fe2`。Backend 全量
-`305 passed / 12 skipped / 5 warnings`，Gateway `74 passed / 2 skipped / 1 warning`，
+FE-009C 本机实现提交为 `db867f8aa56481a2ec1d363da731f57810d3df00`（继承 `d48202a9720070232e6f4dfb6d99ae5e04169fe2` 的测试标准修正）。Backend 全量
+`307 passed / 12 skipped / 5 warnings`，Gateway `74 passed / 2 skipped / 1 warning`，
 Frontend `15 files / 115 passed`；Ruff check、mypy、受影响文件 format、typecheck/lint/
 format:check/build、33 个部署 Shell 的 `bash -n`、PowerShell 5.1/validator 合同及 FE-009B JAR/rollback 回归通过。Backend
 全量 format 仅报告既有无关迁移 `0014/0015` 漂移，未重排无关文件。公司 Java/Compose、真实

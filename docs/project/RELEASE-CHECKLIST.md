@@ -76,7 +76,7 @@
 ### FE-009C v0.7.0-r3 受控试用补充
 
 - 当前入口为 FE-009C 任务书、ADR-0064、验收矩阵、公司受控试用执行手册、运维快速使用手册和脱敏反馈模板；FE-009A/FE-009B 为继承支持，FE-010 排除。
-- 当前状态为 `LOCAL_GATES_PASS / PACKAGE_PENDING / COMPANY_PENDING`。本机 Backend `305 passed / 12 skipped / 5 warnings`、Gateway `74 passed / 2 skipped / 1 warning`、Frontend `15 files / 115 passed`；Ruff/mypy、受影响文件 format、typecheck/lint/format:check/build、33 个部署 Shell 的 `bash -n`、Windows PowerShell 5.1、validator 合同和 FE-009B JAR/rollback 回归通过。
+- 当前状态为 `LOCAL_GATES_PASS / PACKAGE_PENDING / COMPANY_PENDING`。本机 Backend `307 passed / 12 skipped / 5 warnings`、Gateway `74 passed / 2 skipped / 1 warning`、Frontend `15 files / 115 passed`；Ruff/mypy、受影响文件 format、typecheck/lint/format:check/build、33 个部署 Shell 的 `bash -n`、Windows PowerShell 5.1、validator 合同和 FE-009B JAR/rollback 回归通过。
 - Backend 全量 format 仅剩既有无关迁移 `0014/0015` 漂移，未重排无关文件；公司 Java/Compose、真实 MySQL/PVE、浏览器/Guacamole/RDP、rollback、包级 smoke 和受控试用保持 `PENDING`。
 - FE-009C 申请前按需刷新必须保持 900 秒 fail-closed、DEDICATED≤1、POOL≤2、只读 PVE、事务外 provider I/O 和刷新后原租约事务重校验；不得以本机 fake/SQLite/模板替代公司证据。
 

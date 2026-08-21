@@ -127,9 +127,9 @@ ESCALATION_REASON=workspace allocation safety and rollback are critical boundari
 
 ## 本机实现与门禁记录（2026-08-21）
 
-实现代码提交：`d48202a9720070232e6f4dfb6d99ae5e04169fe2`。
+实现代码提交：`db867f8aa56481a2ec1d363da731f57810d3df00`（继承 `d48202a9720070232e6f4dfb6d99ae5e04169fe2` 的测试标准修正）。
 
-- Backend：全量 `305 passed / 12 skipped / 5 warnings`；workspace lease 受影响集 `39 passed / 1 warning`；Proxmox adapter `17 passed / 3 skipped / 1 warning`；Ruff check、mypy 和受影响文件 format PASS。
+- Backend：全量 `307 passed / 12 skipped / 5 warnings`；workspace lease 受影响集 `41 passed / 1 warning`；Proxmox adapter `17 passed / 3 skipped / 1 warning`；Ruff check、mypy 和受影响文件 format PASS。
 - 本次补修使同幂等键的可重试 `VM_EXTERNAL_STATUS_UNSAFE` 失败可安全 reopen，成功后仍 replay 同一租约；provider 单次调用硬上限为 10 秒，单次申请刷新预算硬上限为 20 秒，且 provider I/O 不持租约/实例锁。
 - Backend 全量 format 仅报告既有无关迁移 `0014/0015` 漂移，未重排无关文件；该基线差异不改变本任务文件结果。
 - Gateway：`74 passed / 2 skipped / 1 warning`；Ruff check、mypy、format PASS。
@@ -146,6 +146,7 @@ ESCALATION_REASON=workspace allocation safety and rollback are critical boundari
 - `.env.example`、`deploy/p2-003/.env.example`、`deploy/p2-003/docker-compose.yml`仅用于现有API按需刷新配置；不得新增worker或PVE写权限
 - FE-009C任务/ADR/报告/公司与运维手册、项目台账、本地知识库镜像
 - FE-009打包/validator/PS5.1合同仅用于纳入FE-009C入口和最终r3固定版本
+- `tools/validate-p2-003d.ps1` 是本次 Compose 新增预算变量的必要共享合同；仅增加 `APP_PROXMOX_REFRESH_BUDGET_SECONDS` 的环境模板存在性与 API 转发校验，不承担打包或运行时行为。
 
 其他目录默认禁止。共享文件变更须在提交说明中逐项解释。
 
