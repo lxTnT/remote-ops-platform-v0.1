@@ -391,7 +391,7 @@ D-086/ADR-0063 已建立 `RC-PATCH / RC-RELEASE / RC-CRITICAL` 变更分级、�
 FE-009C 本机实现提交为 `ccb41c748731474e805aa285412813a27ba41ec3`。Backend 全量
 `301 passed / 11 skipped / 5 warnings`，Gateway `74 passed / 2 skipped / 1 warning`，
 Frontend `15 files / 115 passed`；Ruff check、mypy、受影响文件 format、typecheck/lint/
-format:check/build、Shell/PowerShell/validator 合同及 FE-009B JAR/rollback 回归通过。Backend
+format:check/build、Shell、clean worktree 上的 PowerShell 5.1/validator 合同及 FE-009B JAR/rollback 回归通过。Backend
 全量 format 仅报告既有无关迁移 `0014/0015` 漂移，未重排无关文件。公司 Java/Compose、真实
 MySQL/PVE、浏览器/Guacamole/RDP、公司 rollback、包级 smoke 和 3–5 人受控试用保持
 `PENDING`。
