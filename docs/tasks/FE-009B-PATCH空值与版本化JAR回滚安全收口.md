@@ -34,10 +34,13 @@ rollback 均取得现场 PASS。`CONCURRENT_RETRY` 因公司环境无法安全�
 1. 对 `compatibility_key`、`vm_ip`、`guacamole_connection_id` 三个受保护配置字段：
    - 字段未提交：保留原值；
    - 显式 `null`：同样保留原值；
+   - 空字符串或纯空白：按 no-op 保留原值；
    - 非空新值：替换并记录固定字段级审计，不回显旧值。
-2. `pool_id` 与 `dedicated_environment_id` 的 `null` 保留现有 XOR/切换语义；不得因本修复破坏
+2. `WorkspacePoolPatch.compatibility_key` 采用相同省略/null/空白保留、非空替换语义；非空
+   替换仍受已有成员 `409` 保护，并记录 `compatibility_key` 字段级审计。
+3. `pool_id` 与 `dedicated_environment_id` 的 `null` 保留现有 XOR/切换语义；不得因本修复破坏
    DEDICATED/POOL 转换合同。
-3. `vm_name`、`proxmox_node`、`proxmox_vm_id` 等不允许为空的字段若显式 `null`，固定返回
+4. `vm_name`、`proxmox_node`、`proxmox_vm_id` 等不允许为空的字段若显式 `null`，固定返回
    `422`，不得进入数据库后才产生 `500`，也不得静默清空。
 4. r3 不在通用 PATCH 中提供“清空受保护配置”能力。未来确需清空时必须另立独立、二次确认、
    可幂等和可审计的受控操作；不得把 `null` 重新解释为删除。
@@ -51,8 +54,10 @@ rollback 均取得现场 PASS。`CONCURRENT_RETRY` 因公司环境无法安全�
    `GUACAMOLE_EXTENSION_JAR_HOST_PATH`；命令不得打印 `.env`、Secret 或路径外内容。
 3. preflight/validate 必须 `realpath` 校验 JAR 位于当前包目录、不是逃逸 symlink、SHA 与包内
    sidecar/Manifest 一致；旧共享路径、其他版本目录、缺失或篡改 JAR均 fail-closed。
-4. rollback 必须先停止当前版本，再进入上一批准包目录，执行上一包自己的 JAR 绑定、
-   `deploy → status → validate`。不得删除数据库卷、审计、outbox、release fence 或 retry 记录。
+4. rollback 必须先停止当前版本；执行者须显式提供已批准的上一包目录、批准标记和该包
+   `MANIFEST-SHA256.txt` 的 SHA。若上一包没有 binder，则使用当前包内经 Manifest 校验的
+   binder 对上一包执行 JAR 绑定，再按 `deploy → status → validate`；不得删除数据库卷、审计、
+   outbox、release fence 或 retry 记录。
 5. 不在脚本中猜测上一版本目录，不跨目录递归删除，不自动覆盖历史包。
 
 ### 2.3 UI 与并发验证边界
@@ -67,7 +72,7 @@ rollback 均取得现场 PASS。`CONCURRENT_RETRY` 因公司环境无法安全�
 
 ### FE009B-01：PATCH null 红测与最小修复
 
-- 先补 API 红测：三个受保护字段已有值时提交显式 `null`，响应成功但值保持、审计不得谎称已清空。
+- 先补 API 红测：三个受保护字段已有值时提交显式 `null`、空字符串和纯空白，响应成功但值保持、审计不得谎称已清空。
 - 补非空替换、字段省略、POOL/DEDICATED XOR、活动事实 `409`、不允许空字段 `422` 回归。
 - 最小实现必须基于 `model_fields_set` 区分省略、显式 null 与非空替换；不得在 ORM 层全局吞掉 null。
 
@@ -75,7 +80,7 @@ rollback 均取得现场 PASS。`CONCURRENT_RETRY` 因公司环境无法安全�
 
 - 先补 Shell/PowerShell 合同红测：共享路径、其他版本路径、symlink 逃逸和错误 SHA 必须失败。
 - 实现受控 JAR 绑定命令、preflight/validate 校验和公司手册的当前/上一版本切换步骤。
-- 在临时目录执行 r3→r2→r3 路径回归；不得修改真实公司输入或生成正式 ZIP。
+- 在临时目录执行 r3→r2→r3 路径回归，并用无 binder 的 legacy-r2 fixture 实际编排 rollback；不得修改真实公司输入或生成正式 ZIP。
 
 ### FE009B-03：POOL 文案和恢复并发回归
 
@@ -130,12 +135,13 @@ MySQL 8.4、Compose、Guacamole/RDP、浏览器和 rollback。
 
 - FE009B-01～05、07 已完成本机红绿回归；protected-null 纯 no-op 不新增
   `WORKSPACE_INSTANCE_UPDATED` 审计，只有非空替换/实际字段更新产生字段级审计。
-- Backend 全量：`275 passed / 11 skipped / 5 warnings`；Gateway 全量：`74 passed / 2 skipped /
-  1 warning`。Ruff lint/format、mypy、Shell 语法、FE-009B 部署安全合同、临时目录 JAR
-  `r3→r2→r3` 绑定/校验负测与 delivery validator 均通过。生产 JAR 的 Docker Maven `clean test
+- Backend 全量：`283 passed / 11 skipped / 5 warnings`；Gateway 全量：`74 passed / 2 skipped /
+   1 warning`。Ruff lint/format、mypy、Shell 语法、FE-009B 部署安全合同、临时目录 JAR
+  `r3→r2→r3` 绑定/校验负测、无 binder legacy-r2 rollback 编排与 delivery validator 均通过。
+  生产 JAR 的 Docker Maven `clean test
   package`、Manifest 绑定及 `SOURCE_COMMIT=3e4ba288860c46d47af4e2063473afcc07090631` 均 PASS（本机）。
 - FE009B-06 的 Vue 行为测试已通过：Frontend `15 files / 114 passed`，typecheck/lint/format:check/build
   均通过；公司 Java/Compose/运行时、真实 MySQL 8.4、公司浏览器/Guacamole/RDP、现场 rollback
   和正式包冻结仍为 `PENDING`。
-- 公司 Java/Compose/运行时、现场 rollback 和正式包冻结仍为 `PENDING`；本任务未生成正式 ZIP、镜像
-  或 `artifacts`。
+- 公司 Java/Compose/运行时、现场 rollback 和正式包冻结仍为 `PENDING`；任务状态保持
+  `PACKAGE_BUILDER_READY / COMPANY_PENDING`。

@@ -5,17 +5,25 @@ set -euo pipefail
 # rewrites exactly one non-secret .env key; it never prints .env or any path
 # outside the current package.
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PACKAGE_ROOT="$(realpath -e "$ROOT_DIR/../..")"
-EXPECTED_JAR="$PACKAGE_ROOT/extensions/remote-ops-guacamole.jar"
-EXPECTED_SIDECAR="$PACKAGE_ROOT/extensions/remote-ops-guacamole.jar.sha256"
-EXPECTED_MANIFEST="$PACKAGE_ROOT/MANIFEST-SHA256.txt"
-ENV_FILE="$ROOT_DIR/.env"
 
 fail() {
   echo "RESULT: FAIL"
   echo "REASON: current package extension JAR binding failed"
   exit 1
 }
+
+[[ "$#" -le 1 ]] || fail
+CURRENT_PACKAGE_ROOT="$(realpath -e "$ROOT_DIR/../..")" || fail
+if [[ "$#" -eq 1 ]]; then
+  PACKAGE_ROOT="$(realpath -e "$1")" || fail
+else
+  PACKAGE_ROOT="$CURRENT_PACKAGE_ROOT"
+fi
+[[ -d "$PACKAGE_ROOT/deploy/p2-003" ]] || fail
+EXPECTED_JAR="$PACKAGE_ROOT/extensions/remote-ops-guacamole.jar"
+EXPECTED_SIDECAR="$PACKAGE_ROOT/extensions/remote-ops-guacamole.jar.sha256"
+EXPECTED_MANIFEST="$PACKAGE_ROOT/MANIFEST-SHA256.txt"
+ENV_FILE="$PACKAGE_ROOT/deploy/p2-003/.env"
 
 [[ -f "$ENV_FILE" && -r "$ENV_FILE" && -w "$ENV_FILE" ]] || fail
 [[ -f "$EXPECTED_JAR" && -r "$EXPECTED_JAR" ]] || fail

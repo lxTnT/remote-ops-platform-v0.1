@@ -393,6 +393,140 @@ def test_instance_patch_rejects_explicit_null_for_required_fields(
         assert stored.vm_name == "redacted-vm-required"
 
 
+@pytest.mark.parametrize("field", ["compatibility_key", "vm_ip", "guacamole_connection_id"])
+@pytest.mark.parametrize("blank_value", ["", "   "])
+def test_instance_patch_preserves_blank_protected_fields_without_audit(
+    fe009_context, field: str, blank_value: str
+) -> None:
+    factory, _operator, admin, hospital_id = fe009_context
+    original_values = {
+        "compatibility_key": "compat-before-blank",
+        "vm_ip": "192.0.2.20",
+        "guacamole_connection_id": "connection-before-blank",
+    }
+    with factory() as session:
+        environment = RemoteEnvironment(
+            id=uuid.uuid4(),
+            hospital_id=hospital_id,
+            name="脱敏空白保护环境",
+            environment_type=EnvironmentType.PRODUCTION,
+            workspace_policy=WorkspacePolicy.DEDICATED,
+            status=RemoteEnvironmentStatus.ENABLED,
+        )
+        instance = WorkspaceInstance(
+            id=uuid.uuid4(),
+            dedicated_environment_id=environment.id,
+            proxmox_node="redacted-node-blank",
+            proxmox_vm_id=9012,
+            vm_name="redacted-vm-blank",
+            compatibility_key=original_values["compatibility_key"],
+            vm_ip=original_values["vm_ip"],
+            guacamole_connection_id=original_values["guacamole_connection_id"],
+            status=WorkspaceInstanceStatus.AVAILABLE,
+        )
+        session.add_all([environment, instance])
+        session.commit()
+        instance_id = instance.id
+
+    with _client(factory, admin, admin) as client:
+        response = client.patch(
+            f"/api/v1/workspace-instances/{instance_id}",
+            json={field: blank_value},
+        )
+        assert response.status_code == 200
+
+    with factory() as session:
+        stored = session.get(WorkspaceInstance, instance_id)
+        assert stored is not None
+        assert getattr(stored, field) == original_values[field]
+        audit_rows = session.scalars(
+            select(AuditLog).where(
+                AuditLog.object_type == "WORKSPACE_INSTANCE",
+                AuditLog.object_id == instance_id,
+                AuditLog.action == "WORKSPACE_INSTANCE_UPDATED",
+            )
+        ).all()
+        assert audit_rows == []
+
+
+def test_pool_patch_preserves_protected_null_blank_and_audits_replacement(fe009_context) -> None:
+    factory, _operator, admin, _hospital_id = fe009_context
+    with _client(factory, admin, admin) as client:
+        created = client.post(
+            "/api/v1/workspace-pools",
+            json={"name": "脱敏池三态", "compatibility_key": "pool-before"},
+        )
+        assert created.status_code == 201
+        pool_id = created.json()["id"]
+
+        for value in [None, "", "   "]:
+            preserved = client.patch(
+                f"/api/v1/workspace-pools/{pool_id}",
+                json={"compatibility_key": value},
+            )
+            assert preserved.status_code == 200
+            assert preserved.json()["compatibility_configured"] is True
+
+        replaced = client.patch(
+            f"/api/v1/workspace-pools/{pool_id}",
+            json={"compatibility_key": "pool-after"},
+        )
+        assert replaced.status_code == 200
+        assert replaced.json()["compatibility_configured"] is True
+
+    with factory() as session:
+        pool = session.get(WorkspacePool, uuid.UUID(pool_id))
+        assert pool is not None
+        assert pool.compatibility_key == "pool-after"
+        audit_rows = session.scalars(
+            select(AuditLog)
+            .where(
+                AuditLog.object_type == "WORKSPACE_POOL",
+                AuditLog.object_id == pool.id,
+                AuditLog.action == "WORKSPACE_POOL_UPDATED",
+            )
+            .order_by(AuditLog.occurred_at)
+        ).all()
+        assert len(audit_rows) == 1
+        assert audit_rows[0].change_summary == {"fields": ["compatibility_key"]}
+
+
+def test_pool_patch_keeps_member_lock_for_non_empty_replacement(fe009_context) -> None:
+    factory, _operator, admin, _hospital_id = fe009_context
+    with _client(factory, admin, admin) as client:
+        created = client.post(
+            "/api/v1/workspace-pools",
+            json={"name": "脱敏池成员锁", "compatibility_key": "pool-locked"},
+        )
+        assert created.status_code == 201
+        pool_id = created.json()["id"]
+        member = client.post(
+            "/api/v1/workspace-instances",
+            json={
+                "pool_id": pool_id,
+                "proxmox_node": "redacted-node-pool-lock",
+                "proxmox_vm_id": 9013,
+                "vm_name": "redacted-vm-pool-lock",
+                "compatibility_key": "pool-locked",
+            },
+        )
+        assert member.status_code == 201
+
+        for value in [None, "", "   "]:
+            preserved = client.patch(
+                f"/api/v1/workspace-pools/{pool_id}",
+                json={"compatibility_key": value},
+            )
+            assert preserved.status_code == 200
+
+        locked = client.patch(
+            f"/api/v1/workspace-pools/{pool_id}",
+            json={"compatibility_key": "pool-replacement-blocked"},
+        )
+        assert locked.status_code == 409
+        assert locked.json()["error"]["code"] == "WORKSPACE_POOL_COMPATIBILITY_LOCKED"
+
+
 def test_pool_release_requires_reuse_verification_before_reallocation(fe009_context) -> None:
     factory, operator, admin, hospital_id = fe009_context
     with factory() as session:

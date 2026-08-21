@@ -101,6 +101,13 @@ ADMIN_MANAGEABLE_INSTANCE_STATUSES = {
 }
 
 
+def _normalize_optional_config(value: str | None) -> str | None:
+    if value is None:
+        return None
+    normalized = value.strip()
+    return normalized or None
+
+
 class WorkspaceInstanceResponse(ApiModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -155,7 +162,7 @@ class WorkspacePoolPatch(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str | None = Field(default=None, min_length=1, max_length=255)
-    compatibility_key: str | None = Field(default=None, min_length=1, max_length=255)
+    compatibility_key: str | None = Field(default=None, max_length=255)
     enabled: bool | None = None
 
     @field_validator("name")
@@ -167,6 +174,11 @@ class WorkspacePoolPatch(ApiModel):
         if not value:
             raise ValueError("name must not be blank")
         return value
+
+    @field_validator("compatibility_key", mode="before")
+    @classmethod
+    def preserve_blank_compatibility_key(cls, value: str | None) -> str | None:
+        return _normalize_optional_config(value)
 
 
 class WorkspaceReuseVerificationRequest(ApiModel):
@@ -224,6 +236,11 @@ class WorkspaceInstancePatch(ApiModel):
     vm_ip: str | None = Field(default=None, max_length=45)
     guacamole_connection_id: str | None = Field(default=None, max_length=255)
     status: WorkspaceInstanceStatus | None = None
+
+    @field_validator("compatibility_key", "vm_ip", "guacamole_connection_id", mode="before")
+    @classmethod
+    def preserve_blank_protected_config(cls, value: str | None) -> str | None:
+        return _normalize_optional_config(value)
 
     @model_validator(mode="after")
     def validate_status(self) -> WorkspaceInstancePatch:
@@ -764,7 +781,12 @@ def update_workspace_pool(
     )
     if pool is None:
         raise AppError("WORKSPACE_POOL_NOT_FOUND", "Workspace pool not found", status_code=404)
-    updates = payload.model_dump(exclude_unset=True)
+    submitted_updates = payload.model_dump(exclude_unset=True)
+    updates = {
+        key: value
+        for key, value in submitted_updates.items()
+        if not (key == "compatibility_key" and value is None)
+    }
     member_count = int(
         session.scalar(
             select(func.count(WorkspaceInstance.id)).where(WorkspaceInstance.pool_id == pool.id)
@@ -796,14 +818,15 @@ def update_workspace_pool(
             )
     for key, value in updates.items():
         setattr(pool, key, value)
-    _audit_pool(
-        session,
-        actor=admin,
-        action="WORKSPACE_POOL_UPDATED",
-        pool_id=pool.id,
-        fields=sorted(set(updates) - {"compatibility_key"}),
-        source_ip=_source_ip(request),
-    )
+    if updates:
+        _audit_pool(
+            session,
+            actor=admin,
+            action="WORKSPACE_POOL_UPDATED",
+            pool_id=pool.id,
+            fields=sorted(updates),
+            source_ip=_source_ip(request),
+        )
     session.commit()
     return _pool_response(session, pool)
 
@@ -894,6 +917,11 @@ def update_workspace_instance(
     if instance is None:
         raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
     submitted_updates: dict[str, Any] = payload.model_dump(exclude_unset=True)
+    updates = {
+        key: value
+        for key, value in submitted_updates.items()
+        if not (key in {"compatibility_key", "vm_ip", "guacamole_connection_id"} and value is None)
+    }
     if (
         "status" in submitted_updates
         and submitted_updates["status"] not in ADMIN_MANAGEABLE_INSTANCE_STATUSES
@@ -903,13 +931,8 @@ def update_workspace_instance(
             "Runtime workspace states are controlled by the lease lifecycle",
             409,
         )
-    if submitted_updates and instance_has_active_facts(session, instance.id):
+    if updates and instance_has_active_facts(session, instance.id):
         raise AppError("WORKSPACE_IN_USE", "Workspace instance has an active lease", 409)
-    updates = {
-        key: value
-        for key, value in submitted_updates.items()
-        if not (key in {"compatibility_key", "vm_ip", "guacamole_connection_id"} and value is None)
-    }
     pool_id = updates.get("pool_id", instance.pool_id)
     environment_id = updates.get("dedicated_environment_id", instance.dedicated_environment_id)
     compatibility_key = updates.get("compatibility_key", instance.compatibility_key)

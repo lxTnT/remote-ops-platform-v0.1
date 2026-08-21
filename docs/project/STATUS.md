@@ -93,11 +93,11 @@ Phase 3 固定模式试点无立即阻塞；以下正式联调和独立 FOLLOW_U
 
 ## Phase 2历史推进记录
 
-- 2026-08-11 FE-002/P2-004/FE-003 本机实现和审查完成，当前基线为 `1d863f0`：前端 47 tests、typecheck/lint/format/build 全部 PASS；后端 200 passed/11 skipped，Ruff、format、mypy 全部 PASS。三项均为 `LOCAL_DONE / COMPANY_PENDING`，未生成中间交付包。
+- 2026-08-11 FE-002/P2-004/FE-003 本机实现和审查完成，当前基线为 `1d863f0`：前端 47 tests、typecheck/lint/format/build 全部 PASS；后端 200 passed/11 skipped，Ruff、format、mypy 全部 PASS。三项均为 `LOCAL_DONE / COMPANY_PENDING`，交付状态为 `PACKAGE_PENDING`。
 - 2026-08-11 FE-004A/B 本机实现、合并和双轴审查完成，当前代码基线为 `86711dd`：后端 216 passed/11 skipped、Gateway 52 passed/1 skipped、前端 60 passed，Java Maven、Ruff、mypy、typecheck、lint、format、build 均 PASS。DEF-1～DEF-4、UX-1～UX-10及普通/强制释放的Gateway→Guacamole断开闭环已纳入；状态为 `LOCAL_DONE / COMPANY_PENDING`，本记录提交后只生成一个绑定最终 SHA 的 r2。
 - 2026-08-11 FE-004 本机实现和交付边界已完成：ADR-0047/D-057冻结专用`remote-ops/frontend`不可变镜像、`frontend-ingress`单网络和Nginx同源`/`代理；Compose、preflight、validate、镜像/Manifest/SHA组包链、旧六镜像兼容路径、PowerShell 5.1/Bash/LF/静态负向门禁和公司执行手册均通过。包版本为 `FE-004-remote-ops-v0.4.0-r1.zip`；本记录提交即新的冻结基线，唯一包必须以该基线生成，并由包内 `SOURCE-COMMIT.txt`、八镜像 Manifest、JAR 和外层 `.zip.sha256` 共同绑定。公司 Ubuntu、Nginx、浏览器和回滚证据仍为 `COMPANY_PENDING`，旧候选包不得使用。
 - 2026-08-11 FE-004 r1 公司报告已审查：包/SHA/源码绑定、部署门禁、同源路由及正式 Vue→API→Gateway→Guacamole→RDP 核心闭环 PASS；但 API 时间缺少 UTC 标识导致多个页面显示偏差，rollback/redeploy 为 NOT_EXECUTED，且完整管理/权限/SPA/EXPLAIN 验收没有逐项证据。按 D-058 状态校准为 `CORE_FLOW_PASS / FOLLOW_UP_REQUIRED`，新增 FE-004A 和 R-052/R-053；原始报告仅保留在 `evidence/local-only`，飞书待同步。
-- 2026-08-11 r1预补测更新报告已审查：PV-01～04、06～09、MySQL EXPLAIN、rollback/redeploy通过；PV-05/PV-08发现force-release后RELEASING未闭环且RDP仍可操作，PV-10确认UTC时间缺失，另发现Feishu区域option ID显示。UX-1～UX-10全部纳入D-059/FE-004B；r2尚未生成，原始报告仅保留在`evidence/local-only`。
+- 2026-08-11 r1预补测更新报告已审查：PV-01～04、06～09、MySQL EXPLAIN、rollback/redeploy通过；PV-05/PV-08发现force-release后RELEASING未闭环且RDP仍可操作，PV-10确认UTC时间缺失，另发现Feishu区域option ID显示。UX-1～UX-10全部纳入D-059/FE-004B；r2状态保持 `PACKAGE_PENDING`，原始报告仅保留在`evidence/local-only`。
 
 - 2026-08-11前端范围复盘确认：当前Vue前端只实现本地登录/首次改密、医院目录/详情、远程环境管理和同步状态；P2-003E受控页不是正式产品前端，r10 Compose/Nginx也未部署Vue根页。已新建FE-002、P2-004、FE-003、FE-004任务书，只在四项范围冻结后生成新的唯一交付包。
 - P2-001 工作空间调度与租约闭环已实现并合入主线，合并提交为 `c76b985`；范围包括工作空间状态机、固定/池化候选选择、租约获取/续用/主动释放/管理员强制释放、断线宽限、脱敏审计、持久化幂等和 AVAILABLE 实例孤立活跃会话保护。
@@ -124,7 +124,7 @@ Phase 3 固定模式试点无立即阻塞；以下正式联调和独立 FOLLOW_U
   Dockerfile保持不变；显式离线继承路径已用可追溯历史API/Gateway基线完成真实断网重建，
   当前依赖specifier、`pip check`、tracked源码/迁移/入口集合与哈希、import来源、
   linux/amd64、镜像labels、六个TAR和Manifest/SHA均通过本机门禁。D-043/ADR-0042已接受，
-  R-035降为MITIGATED；本任务未生成ZIP，正式包仍必须绑定最终冻结提交唯一生成。
+  R-035降为MITIGATED；正式包状态保持 `PACKAGE_PENDING`，仍必须绑定最终冻结提交唯一生成。
 - P2-003G现为本机开发`DONE`。历史r7/r8镜像物料已失效；r9曾完成公司功能验证但存在包外修改和标签漂移，不能作为洁净交付。下一有效候选必须绑定P2-003K完成后的最新冻结提交并生成唯一r10。
 - 2026-08-10 P2-003F缺陷#2完成本机修复：`.env.example` 使用保留占位符，Compose、preflight、Backend/Gateway controlled config 和静态/负向测试均要求三项浏览器 origin 为同一个单一、无路径 HTTPS origin；空值、HTTP、路径、占位符和漂移均 fail closed。公司批准 origin、证书 SAN、Nginx 和真实 browser handoff 仍由P2-003E待验证，R-037保持OPEN。
 - 2026-08-10 P2-003F五项缺陷统一集成完成：保留 admin-cli TTY/bootstrap-admin 防误用、Origin 三变量 HTTPS 一致性门禁、sync-now runtime-env helper、OPERATOR `name` 字段和 API 独立 Proxmox egress；相关 PowerShell 5.1、Bash、Backend/Gateway、Origin、负向和静态门禁在本机通过。首次 Docker daemon 检查不可用；随后仅执行只读 Compose config，未执行真实 Compose/runtime 网络回归；公司现场验证仍为 PENDING。
@@ -368,12 +368,13 @@ PASS。`CONCURRENT_RETRY` 因没有安全、稳定的公司故障注入 seam 保
 
 FE-009B 已完成 PATCH 三态/必填 null `422`、当前包 JAR realpath/SHA/sidecar/Manifest
 绑定、显式上一包 rollback 合同、POOL 术语和 retry 同键并发回归；protected-null 纯 no-op
-不新增 `WORKSPACE_INSTANCE_UPDATED` 审计。Backend 全量为 `275 passed / 11 skipped /
+不新增 `WORKSPACE_INSTANCE_UPDATED` 审计。Backend 全量为 `283 passed / 11 skipped /
 5 warnings`，Gateway 为 `74 passed / 2 skipped / 1 warning`；Ruff lint/format、mypy、Shell
-语法、部署安全合同、临时目录 `r3→r2→r3` JAR 回归和 delivery validator 均通过。
+语法、部署安全合同、临时目录 legacy-r2（无 binder）rollback 编排、r3→r2→r3 JAR
+回归和 delivery validator 均通过。
 
 Frontend `15 files / 114 passed`，typecheck/lint/format:check/build 均通过。生产 JAR 的 Docker Maven
 `clean test package`、Manifest 绑定及 `SOURCE_COMMIT=3e4ba288860c46d47af4e2063473afcc07090631`
 均 PASS（本机）；这不代表公司 Java/Compose/Guacamole/RDP 运行时通过。真实 MySQL 8.4、公司
 Java/Compose/运行时、公司浏览器/Guacamole/RDP、现场 rollback 和正式包冻结同样保持 `PENDING`。
-本任务未生成正式 ZIP、镜像或 `artifacts`。
+任务状态保持 `PACKAGE_BUILDER_READY / COMPANY_PENDING`。

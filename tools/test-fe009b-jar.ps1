@@ -21,14 +21,15 @@ function Invoke-Bash([string]$Command, [int]$ExpectedExitCode, [string]$Label) {
     $previousErrorAction = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        & $gitBash -lc $Command 1>$null 2>$null
+        $output = @(& $gitBash -lc $Command 2>&1)
         $actualExitCode = $LASTEXITCODE
     }
     finally {
         $ErrorActionPreference = $previousErrorAction
     }
     if ($actualExitCode -ne $ExpectedExitCode) {
-        throw "FE-009B JAR behavior failed: $Label (exit $actualExitCode, expected $ExpectedExitCode)"
+        $diagnostic = ($output -join [Environment]::NewLine)
+        throw "FE-009B JAR behavior failed: $Label (exit $actualExitCode, expected $ExpectedExitCode)`nCOMMAND: $Command`n$diagnostic"
     }
 }
 
@@ -40,14 +41,49 @@ function Assert-BashFail([string]$Command, [string]$Label) {
     Invoke-Bash $Command 1 $Label
 }
 
-function New-TestPackage([string]$Root, [string]$Version, [string]$Payload) {
+function New-TestPackage(
+    [string]$Root,
+    [string]$Version,
+    [string]$Payload,
+    [bool]$IncludeBinder = $true
+) {
     $packageRoot = Join-Path $Root $Version
     $scriptRoot = Join-Path $packageRoot 'deploy/p2-003/scripts'
     $extensionsRoot = Join-Path $packageRoot 'extensions'
     New-Item -ItemType Directory -Force -Path $scriptRoot, $extensionsRoot | Out-Null
-    foreach ($script in @('bind-extension-jar.sh', 'validate-extension-jar.sh')) {
-        Copy-Item -LiteralPath (Join-Path $repo "deploy/p2-003/scripts/$script") `
-            -Destination (Join-Path $scriptRoot $script) -Force
+    if ($IncludeBinder) {
+        foreach ($script in @('bind-extension-jar.sh', 'validate-extension-jar.sh')) {
+            Copy-Item -LiteralPath (Join-Path $repo "deploy/p2-003/scripts/$script") `
+                -Destination (Join-Path $scriptRoot $script) -Force
+        }
+    } else {
+        $deployMock = @'
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PACKAGE_ROOT="$(realpath -e "$ROOT_DIR/../..")"
+EXPECTED_JAR="$PACKAGE_ROOT/extensions/remote-ops-guacamole.jar"
+configured_jar="$(awk -F= '$1 == "GUACAMOLE_EXTENSION_JAR_HOST_PATH" { print substr($0, index($0, "=") + 1) }' "$ROOT_DIR/.env")"
+[[ "$configured_jar" == "$EXPECTED_JAR" ]] || exit 1
+
+case "${1:-}" in
+  deploy)
+    printf '%s\n' 'bind-verified' 'deploy' >> "$FE009B_ROLLBACK_TEST_LOG"
+    ;;
+  status|validate)
+    printf '%s\n' "$1" >> "$FE009B_ROLLBACK_TEST_LOG"
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+'@
+        [IO.File]::WriteAllText(
+            (Join-Path $scriptRoot 'ubuntu-deploy.sh'),
+            $deployMock,
+            [Text.Encoding]::ASCII
+        )
     }
 
     $jarPath = Join-Path $extensionsRoot 'remote-ops-guacamole.jar'
@@ -59,15 +95,23 @@ function New-TestPackage([string]$Root, [string]$Version, [string]$Payload) {
         "$jarSha  remote-ops-guacamole.jar`n",
         [Text.Encoding]::ASCII
     )
-    [IO.File]::WriteAllText(
-        (Join-Path $packageRoot 'MANIFEST-SHA256.txt'),
-        "$jarSha  extensions/remote-ops-guacamole.jar`n",
-        [Text.Encoding]::ASCII
-    )
     $envText = "GUACAMOLE_EXTENSION_JAR_HOST_PATH=../../extensions/remote-ops-guacamole.jar`n" +
         "GUACAMOLE_EXTENSION_JAR_SHA256=$jarSha`n"
     $envPath = Join-Path $scriptRoot '..\.env'
     [IO.File]::WriteAllText($envPath, $envText, [Text.Encoding]::ASCII)
+    $manifestRows = @("$jarSha  extensions/remote-ops-guacamole.jar")
+    foreach ($script in @('bind-extension-jar.sh', 'validate-extension-jar.sh', 'ubuntu-deploy.sh')) {
+        $scriptPath = Join-Path $scriptRoot $script
+        if (Test-Path -LiteralPath $scriptPath -PathType Leaf) {
+            $scriptSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $scriptPath).Hash.ToLowerInvariant()
+            $manifestRows += "$scriptSha  deploy/p2-003/scripts/$script"
+        }
+    }
+    [IO.File]::WriteAllLines(
+        (Join-Path $packageRoot 'MANIFEST-SHA256.txt'),
+        ($manifestRows | Sort-Object),
+        [Text.Encoding]::ASCII
+    )
     return [pscustomobject]@{
         Version = $Version
         PackageRoot = $packageRoot
@@ -76,10 +120,12 @@ function New-TestPackage([string]$Root, [string]$Version, [string]$Payload) {
         JarBytes = $jarBytes
         EnvPath = $envPath
         OriginalEnv = $envText
+        ManifestPath = Join-Path $packageRoot 'MANIFEST-SHA256.txt'
     }
 }
 
 $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('fe009b-jar-' + [guid]::NewGuid().ToString('N'))
+$escapeRoot = $null
 try {
     New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
     $r3 = New-TestPackage $tempRoot 'r3' 'FE009B r3 controlled JAR fixture'
@@ -140,11 +186,83 @@ try {
     [IO.File]::WriteAllBytes($r3.JarPath, $r3.JarBytes)
     Assert-BashPass "bash $r3Validate" 'r3 validate after tamper restore'
 
+    $current = New-TestPackage $tempRoot 'current-r3' 'FE009B current r3 rollback fixture'
+    Copy-Item -LiteralPath (Join-Path $repo 'deploy/p2-003/scripts/rollback.sh') `
+        -Destination (Join-Path $current.DeployRoot 'scripts/rollback.sh') -Force
+    $currentRollback = Quote-BashPath (Join-Path $current.DeployRoot 'scripts/rollback.sh')
+    $legacy = New-TestPackage $tempRoot 'legacy-r2' 'FE009A legacy r2 package fixture' $false
+    $legacyManifestSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $legacy.ManifestPath).Hash.ToLowerInvariant()
+
+    $fakeBinRoot = Join-Path $tempRoot 'fake-bin'
+    New-Item -ItemType Directory -Force -Path $fakeBinRoot | Out-Null
+    $fakeDocker = @'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "$FE009B_ROLLBACK_TEST_LOG"
+'@
+    $fakeDockerPath = Join-Path $fakeBinRoot 'docker'
+    [IO.File]::WriteAllText($fakeDockerPath, $fakeDocker, [Text.Encoding]::ASCII)
+    Assert-BashPass "chmod +x $(Quote-BashPath $fakeDockerPath)" 'rollback fake docker executable'
+
+    $rollbackLog = Join-Path $tempRoot 'rollback-order.log'
+    $previousRollbackLog = $env:FE009B_ROLLBACK_TEST_LOG
+    $previousRollbackApproval = $env:PREVIOUS_PACKAGE_APPROVED
+    $previousRollbackManifest = $env:PREVIOUS_PACKAGE_MANIFEST_SHA256
+    $env:FE009B_ROLLBACK_TEST_LOG = $rollbackLog
+    $fakeBinGitPath = '/tmp/' + (Split-Path $tempRoot -Leaf) + '/fake-bin'
+    $pathPrefix = "PATH='${fakeBinGitPath}':`$PATH"
+    $approvalPrefix = "PREVIOUS_PACKAGE_APPROVED=YES PREVIOUS_PACKAGE_MANIFEST_SHA256=$legacyManifestSha"
+    $rollbackCommand = "$pathPrefix $approvalPrefix bash $currentRollback $(Quote-BashPath $legacy.PackageRoot)"
+    try {
+        $env:PREVIOUS_PACKAGE_APPROVED = 'YES'
+        $env:PREVIOUS_PACKAGE_MANIFEST_SHA256 = $legacyManifestSha
+        Assert-BashPass $rollbackCommand 'legacy r2 rollback orchestration'
+        $rollbackOrder = [IO.File]::ReadAllLines($rollbackLog)
+        if (($rollbackOrder -join '|') -notmatch 'down.*\|bind-verified\|deploy\|status\|validate') {
+            throw "FE-009B JAR behavior failed: rollback order was $($rollbackOrder -join '|')"
+        }
+
+        Remove-Item -LiteralPath $rollbackLog -Force
+        $env:PREVIOUS_PACKAGE_APPROVED = $null
+        $unapprovedCommand = "$pathPrefix PREVIOUS_PACKAGE_APPROVED='' PREVIOUS_PACKAGE_MANIFEST_SHA256=$legacyManifestSha bash $currentRollback $(Quote-BashPath $legacy.PackageRoot)"
+        Assert-BashFail $unapprovedCommand 'unapproved legacy package rejected before stop'
+        if (Test-Path -LiteralPath $rollbackLog) {
+            throw 'FE-009B JAR behavior failed: unapproved rollback reached docker'
+        }
+
+        $env:PREVIOUS_PACKAGE_APPROVED = 'YES'
+        Remove-Item -LiteralPath (Join-Path $legacy.PackageRoot 'extensions/remote-ops-guacamole.jar.sha256') -Force
+        $incompleteCommand = "$pathPrefix $approvalPrefix bash $currentRollback $(Quote-BashPath $legacy.PackageRoot)"
+        Assert-BashFail $incompleteCommand 'incomplete legacy package rejected before stop'
+        if (Test-Path -LiteralPath $rollbackLog) {
+            throw 'FE-009B JAR behavior failed: incomplete rollback reached docker'
+        }
+
+        $escapeRoot = Join-Path ([IO.Path]::GetTempPath()) ('fe009b-escape-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force -Path $escapeRoot | Out-Null
+        $escaped = New-TestPackage $escapeRoot 'outside-r2' 'FE009A escaped package fixture'
+        $escapedManifestSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $escaped.ManifestPath).Hash.ToLowerInvariant()
+        Remove-Item -LiteralPath $rollbackLog -Force -ErrorAction SilentlyContinue
+        $escapedCommand = "$pathPrefix PREVIOUS_PACKAGE_APPROVED=YES PREVIOUS_PACKAGE_MANIFEST_SHA256=$escapedManifestSha bash $currentRollback $(Quote-BashPath $escaped.PackageRoot)"
+        Assert-BashFail $escapedCommand 'rollback package path escape rejected before stop'
+        if (Test-Path -LiteralPath $rollbackLog) {
+            throw 'FE-009B JAR behavior failed: escaped rollback reached docker'
+        }
+    }
+    finally {
+        if ($null -eq $previousRollbackLog) { Remove-Item Env:FE009B_ROLLBACK_TEST_LOG -ErrorAction SilentlyContinue } else { $env:FE009B_ROLLBACK_TEST_LOG = $previousRollbackLog }
+        if ($null -eq $previousRollbackApproval) { Remove-Item Env:PREVIOUS_PACKAGE_APPROVED -ErrorAction SilentlyContinue } else { $env:PREVIOUS_PACKAGE_APPROVED = $previousRollbackApproval }
+        if ($null -eq $previousRollbackManifest) { Remove-Item Env:PREVIOUS_PACKAGE_MANIFEST_SHA256 -ErrorAction SilentlyContinue } else { $env:PREVIOUS_PACKAGE_MANIFEST_SHA256 = $previousRollbackManifest }
+    }
+
     Write-Output 'RESULT: PASS'
-    Write-Output 'CHECK: FE-009B temporary r3->r2->r3 JAR binding, SHA, shared-path and symlink negatives'
+    Write-Output 'CHECK: FE-009B temporary r3->r2->r3 JAR binding plus legacy-r2 rollback order, approval, completeness and path negatives'
 }
 finally {
     if (Test-Path -LiteralPath $tempRoot) {
         Remove-Item -LiteralPath $tempRoot -Recurse -Force
+    }
+    if ($null -ne $escapeRoot -and (Test-Path -LiteralPath $escapeRoot)) {
+        Remove-Item -LiteralPath $escapeRoot -Recurse -Force
     }
 }
