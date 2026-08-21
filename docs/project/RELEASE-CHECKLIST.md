@@ -61,7 +61,7 @@
 - FE-010 当前为 `DEFERRED / POC_BLOCKED`，不再作为 FE-009 联合出包门槛；FE-009 包是独立受控试点包，不代表公司环境 PASS。
 - FE-009A 当前台账状态为 `LOCAL_GATES_PASS / PACKAGE_BUILDER_READY / COMPANY_PENDING`；Backend `271 passed / 11 skipped / 5 warnings`、Gateway `74 passed / 2 skipped / 1 warning`、Frontend `15 files / 113 passed`，真实 MySQL 8.4、Java/Maven、Compose daemon、公司浏览器/Guacamole/RDP 和 rollback 仍为 `PENDING`。
 - builder、validator、PS5.1 合同和生产 JAR 来源绑定必须在冻结提交上复核；包级有效性只以冻结 SHA、包内 Manifest/SOURCE-COMMIT、JAR/image SHA 和 validator 结果判定。
-- FE-009B 当前台账状态为 `LOCAL_GATES_PASS / PACKAGE_BUILDER_READY / COMPANY_PENDING`；Backend `283 passed / 11 skipped / 5 warnings`、Gateway `74 passed / 2 skipped / 1 warning`、Frontend `15 files / 114 passed`，Ruff/mypy、typecheck/lint/format:check/build、Shell 合同、当前包 JAR realpath/SHA、无 binder legacy-r2 rollback 编排和临时目录 `r3→r2→r3` 回归通过。Java/Maven、真实 MySQL 8.4、Compose daemon、公司浏览器/Guacamole/RDP 和公司 rollback 仍为 `PENDING`。
+- FE-009B 当前台账状态为 `LOCAL_GATES_PASS / PACKAGE_BUILDER_READY / COMPANY_PENDING`；Backend `283 passed / 11 skipped / 5 warnings`、Gateway `74 passed / 2 skipped / 1 warning`、Frontend `15 files / 114 passed`，Ruff check/mypy、涉及文件 format、typecheck/lint/format:check/build、Shell 合同、当前包 JAR realpath/SHA、无 binder legacy-r2 rollback 编排和临时目录 `r3→r2→r3` 回归通过。Backend 全量 format 仅剩既有无关迁移 `0014/0015` 漂移，未重排无关文件。Java/Maven、真实 MySQL 8.4、Compose daemon、公司浏览器/Guacamole/RDP 和公司 rollback 仍为 `PENDING`。
 - FE-009B 当前公司入口为任务书、ADR-0062、验收矩阵和 `FE-009B-公司补验执行手册.md`；r2 仅作 FE-009A 历史支持。当前状态为 `PACKAGE_BUILDER_READY / COMPANY_PENDING`，Java/运行时补验和冻结复审仍是关闭条件；本次实现未修改 `evidence/local-only`。
 
 ## 五、公司环境验收

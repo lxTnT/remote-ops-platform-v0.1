@@ -136,8 +136,9 @@ MySQL 8.4、Compose、Guacamole/RDP、浏览器和 rollback。
 - FE009B-01～05、07 已完成本机红绿回归；protected-null 纯 no-op 不新增
   `WORKSPACE_INSTANCE_UPDATED` 审计，只有非空替换/实际字段更新产生字段级审计。
 - Backend 全量：`283 passed / 11 skipped / 5 warnings`；Gateway 全量：`74 passed / 2 skipped /
-   1 warning`。Ruff lint/format、mypy、Shell 语法、FE-009B 部署安全合同、临时目录 JAR
-  `r3→r2→r3` 绑定/校验负测、无 binder legacy-r2 rollback 编排与 delivery validator 均通过。
+  1 warning`。Ruff check/mypy、涉及文件 format、Shell 语法、FE-009B 部署安全合同、临时目录
+  JAR `r3→r2→r3` 绑定/校验负测、无 binder legacy-r2 rollback 编排与 delivery validator 均通过。
+  Backend 全量 format 仅剩既有无关迁移 `0014/0015` 漂移，未重排无关文件。
   生产 JAR 的 Docker Maven `clean test
   package`、Manifest 绑定及 `SOURCE_COMMIT=3e4ba288860c46d47af4e2063473afcc07090631` 均 PASS（本机）。
 - FE009B-06 的 Vue 行为测试已通过：Frontend `15 files / 114 passed`，typecheck/lint/format:check/build
