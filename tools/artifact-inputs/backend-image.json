@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "artifact_id": "backend-image",
+  "artifact_type": "docker-image",
+  "tracked_roots": [
+    "backend/app",
+    "backend/alembic",
+    "backend/tests"
+  ],
+  "tracked_files": [
+    "backend/pyproject.toml",
+    "backend/alembic.ini",
+    "deploy/p2-003/Dockerfile.app",
+    "deploy/p2-003/scripts/app-entrypoint.sh",
+    "deploy/p2-003/scripts/runtime-env.sh",
+    "tools/P2FrozenSource.psm1",
+    "tools/P2OfflineImageHelpers.psm1",
+    "tools/build-p2-003-offline-images.ps1",
+    "tools/build-pure-python-wheel.py",
+    "tools/rewrite-docker-archive-tag.py"
+  ]
+}

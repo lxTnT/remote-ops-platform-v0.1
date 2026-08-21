@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "artifact_id": "frontend-image",
+  "artifact_type": "docker-image",
+  "tracked_roots": [
+    "frontend"
+  ],
+  "tracked_files": [
+    "tools/P2FrozenSource.psm1",
+    "tools/P2OfflineImageHelpers.psm1",
+    "tools/build-p2-003-offline-images.ps1"
+  ]
+}

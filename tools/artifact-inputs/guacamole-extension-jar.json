@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "artifact_id": "guacamole-extension-jar",
+  "artifact_type": "jar",
+  "tracked_roots": [
+    "gateway/guacamole-extension/production"
+  ],
+  "tracked_files": [
+    "tools/build-fe009-production-jar.ps1"
+  ]
+}

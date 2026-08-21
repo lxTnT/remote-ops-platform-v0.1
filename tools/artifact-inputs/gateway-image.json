@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "artifact_id": "gateway-image",
+  "artifact_type": "docker-image",
+  "tracked_roots": [
+    "gateway/app",
+    "gateway/alembic",
+    "gateway/tests"
+  ],
+  "tracked_files": [
+    "gateway/pyproject.toml",
+    "gateway/alembic.ini",
+    "deploy/p2-003/Dockerfile.gateway",
+    "deploy/p2-003/scripts/gateway-entrypoint.sh",
+    "tools/P2FrozenSource.psm1",
+    "tools/P2OfflineImageHelpers.psm1",
+    "tools/build-p2-003-offline-images.ps1",
+    "tools/build-pure-python-wheel.py",
+    "tools/rewrite-docker-archive-tag.py"
+  ]
+}
