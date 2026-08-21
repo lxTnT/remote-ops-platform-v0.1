@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, NoReturn
 from uuid import UUID, uuid4
@@ -47,7 +48,7 @@ from app.db.models import (
     WorkspacePool,
     WorkspaceReuseStatus,
 )
-from app.proxmox.provider import ProxmoxProvider
+from app.proxmox.provider import PROXMOX_CALL_TIMEOUT_MAX_SECONDS, ProxmoxProvider
 from app.proxmox.service import refresh_workspace_instance
 
 logger = logging.getLogger(__name__)
@@ -78,7 +79,10 @@ ACQUISITION_ERROR_MESSAGES = {
     "VM_EXTERNAL_STATUS_UNSAFE": "Workspace external status is not currently safe",
     "WORKSPACE_SESSION_INCONSISTENT": "Workspace session state requires administrator review",
     "LEASE_STORAGE_ERROR": "Lease storage is temporarily unavailable",
+    "LEASE_ACQUISITION_IN_PROGRESS": "Lease acquisition is already being retried",
 }
+RETRYABLE_ACQUISITION_ERRORS = frozenset({"VM_EXTERNAL_STATUS_UNSAFE"})
+ACQUISITION_RETRY_IN_PROGRESS = "LEASE_ACQUISITION_IN_PROGRESS"
 
 
 def _now() -> datetime:
@@ -419,26 +423,58 @@ def acquire_lease_with_on_demand_refresh(
     """
 
     settings = get_settings()
+    refresh_deadline = time.monotonic() + settings.proxmox_refresh_budget_seconds
     normalized_key = idempotency_key.strip()
+    retry_acquisition_id: UUID | None = None
     if normalized_key:
         existing = session.scalar(
-            select(WorkspaceLeaseAcquisition).where(
+            select(WorkspaceLeaseAcquisition)
+            .where(
                 WorkspaceLeaseAcquisition.user_id == user_id,
                 WorkspaceLeaseAcquisition.idempotency_key_hash
                 == _hash_idempotency_key(normalized_key),
             )
+            .with_for_update()
         )
         if existing is not None:
-            return acquire_lease(
-                session,
-                environment_id=environment_id,
-                user_id=user_id,
-                duration_minutes=duration_minutes,
-                reason=reason,
-                idempotency_key=idempotency_key,
-                ticket_no=ticket_no,
-                source_ip=source_ip,
+            settings = get_settings()
+            minutes = (
+                settings.workspace_lease_ttl_seconds // 60
+                if duration_minutes is None
+                else duration_minutes
             )
+            request_fingerprint = _acquisition_fingerprint(
+                environment_id=environment_id,
+                duration_minutes=minutes,
+                reason=(reason or "").strip(),
+                ticket_no=ticket_no,
+            )
+            if (
+                existing.request_fingerprint == request_fingerprint
+                and existing.lease_id is None
+                and existing.result_error_code in RETRYABLE_ACQUISITION_ERRORS
+            ):
+                # Reserve the durable outcome before releasing the row lock.
+                # A concurrent request will replay this fixed 409 instead of
+                # starting a second provider refresh.  The original failure
+                # remains represented by the audit log and is replaced only
+                # by the next durable outcome of this same idempotent request.
+                existing.result_error_code = ACQUISITION_RETRY_IN_PROGRESS
+                existing.result_status_code = 409
+                session.commit()
+                retry_acquisition_id = existing.id
+            else:
+                session.rollback()
+                return acquire_lease(
+                    session,
+                    environment_id=environment_id,
+                    user_id=user_id,
+                    duration_minutes=duration_minutes,
+                    reason=reason,
+                    idempotency_key=idempotency_key,
+                    ticket_no=ticket_no,
+                    source_ip=source_ip,
+                )
 
     environment = _environment_for_acquisition(session, environment_id)
     now = _now()
@@ -461,6 +497,7 @@ def acquire_lease_with_on_demand_refresh(
             idempotency_key=idempotency_key,
             ticket_no=ticket_no,
             source_ip=source_ip,
+            _retry_acquisition_id=retry_acquisition_id,
         )
 
     refresh_limit = 1 if environment.workspace_policy == WorkspacePolicy.DEDICATED else 2
@@ -484,15 +521,25 @@ def acquire_lease_with_on_demand_refresh(
         ):
             session.rollback()
             break
+        if time.monotonic() >= refresh_deadline:
+            break
         # The discovery query above starts a read-only transaction; close it
         # before waiting on the external provider as well.
         session.rollback()
+        remaining_seconds = refresh_deadline - time.monotonic()
+        if remaining_seconds <= 0:
+            break
         try:
             refresh_workspace_instance(
                 session,
                 instance_id=instance_id,
                 actor_user_id=user_id,
                 provider=provider,
+                timeout_seconds=min(
+                    remaining_seconds,
+                    settings.proxmox_timeout_seconds,
+                    PROXMOX_CALL_TIMEOUT_MAX_SECONDS,
+                ),
                 source_ip=source_ip,
             )
         except AppError:
@@ -510,6 +557,7 @@ def acquire_lease_with_on_demand_refresh(
         idempotency_key=idempotency_key,
         ticket_no=ticket_no,
         source_ip=source_ip,
+        _retry_acquisition_id=retry_acquisition_id,
     )
 
 
@@ -682,6 +730,7 @@ def acquire_lease(
     idempotency_key: str,
     ticket_no: str | None = None,
     source_ip: str | None = None,
+    _retry_acquisition_id: UUID | None = None,
 ) -> WorkspaceLease:
     """Acquire one candidate in one DB transaction, including its slot."""
 
@@ -723,33 +772,46 @@ def acquire_lease(
             .with_for_update()
         )
         if acquisition_record is not None:
-            return _replay_acquisition(session, acquisition_record, request_fingerprint)
-        acquisition_record = WorkspaceLeaseAcquisition(
-            user_id=user_id,
-            idempotency_key_hash=key_hash,
-            request_fingerprint=request_fingerprint,
-        )
-        session.add(acquisition_record)
-        try:
-            session.flush()
-        except IntegrityError as exc:
-            if not _is_acquisition_idempotency_conflict(exc):
-                raise
-            session.rollback()
-            existing = session.scalar(
-                select(WorkspaceLeaseAcquisition)
-                .where(
-                    WorkspaceLeaseAcquisition.user_id == user_id,
-                    WorkspaceLeaseAcquisition.idempotency_key_hash == key_hash,
-                )
-                .with_for_update()
+            if (
+                _retry_acquisition_id is None
+                or acquisition_record.id != _retry_acquisition_id
+                or acquisition_record.result_error_code != ACQUISITION_RETRY_IN_PROGRESS
+            ):
+                return _replay_acquisition(session, acquisition_record, request_fingerprint)
+            if acquisition_record.request_fingerprint != request_fingerprint:
+                return _replay_acquisition(session, acquisition_record, request_fingerprint)
+            acquisition_record_new = True
+        elif _retry_acquisition_id is not None:
+            raise AppError(
+                "LEASE_STORAGE_ERROR", "Lease storage is temporarily unavailable", status_code=503
             )
-            if existing is None:
-                raise AppError(
-                    "LEASE_STORAGE_ERROR", "Lease storage is temporarily unavailable", 503
-                ) from exc
-            return _replay_acquisition(session, existing, request_fingerprint)
-        acquisition_record_new = True
+        else:
+            acquisition_record = WorkspaceLeaseAcquisition(
+                user_id=user_id,
+                idempotency_key_hash=key_hash,
+                request_fingerprint=request_fingerprint,
+            )
+            session.add(acquisition_record)
+            try:
+                session.flush()
+            except IntegrityError as exc:
+                if not _is_acquisition_idempotency_conflict(exc):
+                    raise
+                session.rollback()
+                existing = session.scalar(
+                    select(WorkspaceLeaseAcquisition)
+                    .where(
+                        WorkspaceLeaseAcquisition.user_id == user_id,
+                        WorkspaceLeaseAcquisition.idempotency_key_hash == key_hash,
+                    )
+                    .with_for_update()
+                )
+                if existing is None:
+                    raise AppError(
+                        "LEASE_STORAGE_ERROR", "Lease storage is temporarily unavailable", 503
+                    ) from exc
+                return _replay_acquisition(session, existing, request_fingerprint)
+            acquisition_record_new = True
         environment = _environment_for_acquisition(session, environment_id)
         candidates = _candidate_instances(session, environment)
         instances_by_id = {candidate.id: candidate for candidate in candidates}

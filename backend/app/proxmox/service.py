@@ -99,6 +99,7 @@ def refresh_workspace_instance(
     instance_id: UUID,
     actor_user_id: UUID,
     provider: ProxmoxProvider,
+    timeout_seconds: float | None = None,
     source_ip: str | None = None,
 ) -> WorkspaceInstance:
     """Refresh one instance from Proxmox without changing lease state."""
@@ -108,8 +109,16 @@ def refresh_workspace_instance(
         raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
     node = instance.proxmox_node
     vm_id = instance.proxmox_vm_id
+    # Close the read-only lookup transaction before waiting on external I/O.
+    # The write-side validation below reacquires the instance lock only after
+    # the provider has returned.
+    session.rollback()
     try:
-        snapshot = provider.get_vm_status(node=node, vm_id=vm_id)
+        snapshot = provider.get_vm_status(
+            node=node,
+            vm_id=vm_id,
+            timeout_seconds=timeout_seconds,
+        )
         _validate_snapshot(instance, snapshot)
     except ProxmoxProviderError as exc:
         locked = _locked_instance(session, instance_id)

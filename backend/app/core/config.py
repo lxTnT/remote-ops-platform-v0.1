@@ -70,7 +70,11 @@ class Settings(BaseSettings):
     # harmless no-op; a configured provider fails closed when the file is
     # missing or unreadable.
     proxmox_ca_cert_file: str | None = None
-    proxmox_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
+    # A single read-only provider call is never allowed to wait longer than
+    # ten seconds. The orchestration layer supplies the smaller remaining
+    # value when a bounded refresh budget is in effect.
+    proxmox_timeout_seconds: float = Field(default=5.0, gt=0, le=10)
+    proxmox_refresh_budget_seconds: float = Field(default=20.0, gt=0, le=20)
     proxmox_snapshot_max_age_seconds: int = Field(default=900, ge=1, le=86_400)
     guacamole_event_key: SecretStr | None = None
     # Gateway->API authorize/commit control-plane secret.  It is deliberately

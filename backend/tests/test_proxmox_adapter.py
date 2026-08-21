@@ -328,6 +328,49 @@ def test_http_provider_uses_configured_ca_for_https_get_and_normalizes_payload(
     assert snapshot.status == ProxmoxStatus.RUNNING
 
 
+def test_proxmox_call_and_refresh_budgets_are_hard_bounded(tmp_path) -> None:
+    with pytest.raises(ValidationError):
+        Settings(
+            database_url=SecretStr("sqlite:///ignored"),
+            proxmox_timeout_seconds=10.1,
+        )
+    with pytest.raises(ValidationError):
+        Settings(
+            database_url=SecretStr("sqlite:///ignored"),
+            proxmox_refresh_budget_seconds=20.1,
+        )
+
+    ca_file = _system_ca_bundle(tmp_path)
+    calls: list[float] = []
+
+    def opener(_request, *, timeout, context):
+        del context
+        calls.append(timeout)
+        return _Response(
+            json.dumps(
+                {
+                    "data": {
+                        "name": "synthetic-vm",
+                        "status": "running",
+                    }
+                }
+            ).encode()
+        )
+
+    settings = Settings(
+        database_url=SecretStr("sqlite:///ignored"),
+        proxmox_api_base_url="https://pve.invalid/api2/json",
+        proxmox_api_token=SecretStr("synthetic-secret"),
+        proxmox_ca_cert_file=str(ca_file),
+        proxmox_timeout_seconds=10,
+        proxmox_refresh_budget_seconds=20,
+    )
+    provider = HttpProxmoxProvider(settings, opener=opener)
+    provider.get_vm_status(node="node", vm_id=1, timeout_seconds=2.5)
+    provider.get_vm_status(node="node", vm_id=1, timeout_seconds=50)
+    assert calls == [2.5, 10.0]
+
+
 def test_http_provider_rejects_non_https_and_malformed_payload(tmp_path) -> None:
     with pytest.raises(ValidationError, match="api2/json"):
         Settings(

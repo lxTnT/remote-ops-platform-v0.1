@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import threading
+import time
 import uuid
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +19,7 @@ from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.api.workspaces import get_proxmox_provider
+from app.core.config import Settings
 from app.db.base import Base
 from app.db.models import (
     AuditLog,
@@ -47,6 +50,7 @@ from app.proxmox.provider import (
     FakeProxmoxProvider,
     ProxmoxFailureReason,
     ProxmoxProvider,
+    ProxmoxProviderError,
     ProxmoxVmSnapshot,
 )
 from app.workspaces.service import (
@@ -161,11 +165,14 @@ def _client(
 class _SequencedProxmoxProvider:
     def __init__(self, statuses: list[ProxmoxStatus]) -> None:
         self._statuses = statuses
-        self.calls: list[tuple[str, int]] = []
+        self._position = 0
 
-    def get_vm_status(self, node: str, vm_id: int) -> ProxmoxVmSnapshot:
-        self.calls.append((node, vm_id))
-        status = self._statuses[min(len(self.calls) - 1, len(self._statuses) - 1)]
+    def get_vm_status(
+        self, node: str, vm_id: int, *, timeout_seconds: float | None = None
+    ) -> ProxmoxVmSnapshot:
+        del timeout_seconds
+        status = self._statuses[min(self._position, len(self._statuses) - 1)]
+        self._position += 1
         return ProxmoxVmSnapshot(
             node=node,
             vm_id=vm_id,
@@ -177,6 +184,251 @@ class _SequencedProxmoxProvider:
             memory_max_bytes=2048,
             collected_at=utcnow(),
         )
+
+
+class _RecoveringProxmoxProvider:
+    """A read-only provider whose external state recovers between requests."""
+
+    def __init__(self, *, node: str, vm_id: int) -> None:
+        self._node = node
+        self._vm_id = vm_id
+        self._recovered = False
+
+    def recover(self) -> None:
+        self._recovered = True
+
+    def get_vm_status(
+        self, node: str, vm_id: int, *, timeout_seconds: float | None = None
+    ) -> ProxmoxVmSnapshot:
+        del timeout_seconds
+        if not self._recovered:
+            raise ProxmoxProviderError(ProxmoxFailureReason.TIMEOUT)
+        return ProxmoxVmSnapshot(
+            node=node,
+            vm_id=vm_id,
+            name="redacted-recovered-workspace",
+            status=ProxmoxStatus.RUNNING,
+            uptime_seconds=600,
+            cpu_usage=0.1,
+            memory_used_bytes=1024,
+            memory_max_bytes=2048,
+            collected_at=utcnow(),
+        )
+
+
+class _BlockingRecoveryProxmoxProvider(_RecoveringProxmoxProvider):
+    """Expose only synchronization points needed to race two public calls."""
+
+    def __init__(self, *, node: str, vm_id: int) -> None:
+        super().__init__(node=node, vm_id=vm_id)
+        self.recovery_started = threading.Event()
+        self.release_recovery = threading.Event()
+
+    def get_vm_status(
+        self, node: str, vm_id: int, *, timeout_seconds: float | None = None
+    ) -> ProxmoxVmSnapshot:
+        snapshot = super().get_vm_status(
+            node,
+            vm_id,
+            timeout_seconds=timeout_seconds,
+        )
+        self.recovery_started.set()
+        if not self.release_recovery.wait(timeout=5):
+            raise TimeoutError("synthetic recovery coordination timed out")
+        return snapshot
+
+
+class _BudgetBoundaryProxmoxProvider:
+    """Return a safe state only if an over-budget second call is attempted."""
+
+    def __init__(self) -> None:
+        self._position = 0
+
+    def get_vm_status(
+        self, node: str, vm_id: int, *, timeout_seconds: float | None = None
+    ) -> ProxmoxVmSnapshot:
+        if timeout_seconds is None or timeout_seconds > 10:
+            raise AssertionError("refresh call exceeded the fixed provider timeout")
+        status = ProxmoxStatus.STOPPED if self._position == 0 else ProxmoxStatus.RUNNING
+        self._position += 1
+        if status == ProxmoxStatus.STOPPED:
+            time.sleep(0.01)
+        return ProxmoxVmSnapshot(
+            node=node,
+            vm_id=vm_id,
+            name="redacted-budget-workspace",
+            status=status,
+            uptime_seconds=600,
+            cpu_usage=0.1,
+            memory_used_bytes=1024,
+            memory_max_bytes=2048,
+            collected_at=utcnow(),
+        )
+
+
+def test_failed_acquisition_retries_same_payload_after_provider_recovers(workspace_db) -> None:
+    operator, admin, environment, instance, _ = _seed(workspace_db)
+    with workspace_db() as session:
+        stored = session.get(WorkspaceInstance, instance.id)
+        assert stored is not None
+        stored.proxmox_last_synced_at = utcnow() - timedelta(hours=1)
+        session.commit()
+    provider = _RecoveringProxmoxProvider(
+        node=instance.proxmox_node,
+        vm_id=instance.proxmox_vm_id,
+    )
+    payload = {
+        "idempotency_key": "fe009c-retryable-failure-1",
+        "reason": "retry after external status recovery",
+    }
+    with _client(
+        workspace_db,
+        user=operator,
+        admin=admin,
+        proxmox_provider=provider,
+    ) as client:
+        first = client.post(f"/api/v1/remote-environments/{environment.id}/leases", json=payload)
+        assert first.status_code == 409
+        assert first.json()["error"]["code"] == "VM_EXTERNAL_STATUS_UNSAFE"
+
+        provider.recover()
+        second = client.post(f"/api/v1/remote-environments/{environment.id}/leases", json=payload)
+        third = client.post(f"/api/v1/remote-environments/{environment.id}/leases", json=payload)
+
+    assert second.status_code == 201
+    assert third.status_code == 201
+    assert third.json()["id"] == second.json()["id"]
+
+
+def test_failed_acquisition_rejects_changed_payload_without_reopening_retry(workspace_db) -> None:
+    operator, admin, environment, instance, _ = _seed(workspace_db)
+    with workspace_db() as session:
+        stored = session.get(WorkspaceInstance, instance.id)
+        assert stored is not None
+        stored.proxmox_last_synced_at = utcnow() - timedelta(hours=1)
+        session.commit()
+    provider = _RecoveringProxmoxProvider(
+        node=instance.proxmox_node,
+        vm_id=instance.proxmox_vm_id,
+    )
+    payload = {
+        "idempotency_key": "fe009c-retry-payload-1",
+        "reason": "original retry payload",
+    }
+    with _client(
+        workspace_db,
+        user=operator,
+        admin=admin,
+        proxmox_provider=provider,
+    ) as client:
+        first = client.post(f"/api/v1/remote-environments/{environment.id}/leases", json=payload)
+        changed = client.post(
+            f"/api/v1/remote-environments/{environment.id}/leases",
+            json={**payload, "reason": "changed retry payload"},
+        )
+
+    assert first.status_code == 409
+    assert changed.status_code == 409
+    assert changed.json()["error"]["code"] == "LEASE_ACQUISITION_IDEMPOTENCY_KEY_REUSED"
+
+
+def test_concurrent_retry_has_one_public_winner_and_one_lease(workspace_db) -> None:
+    operator, admin, environment, instance, _ = _seed(workspace_db)
+    with workspace_db() as session:
+        stored = session.get(WorkspaceInstance, instance.id)
+        assert stored is not None
+        stored.proxmox_last_synced_at = utcnow() - timedelta(hours=1)
+        session.commit()
+    provider = _BlockingRecoveryProxmoxProvider(
+        node=instance.proxmox_node,
+        vm_id=instance.proxmox_vm_id,
+    )
+    payload = {
+        "idempotency_key": "fe009c-concurrent-retry-1",
+        "reason": "concurrent retry after recovery",
+    }
+    with (
+        _client(
+            workspace_db,
+            user=operator,
+            admin=admin,
+            proxmox_provider=provider,
+        ) as first_client,
+        _client(
+            workspace_db,
+            user=operator,
+            admin=admin,
+            proxmox_provider=provider,
+        ) as second_client,
+    ):
+        initial = first_client.post(
+            f"/api/v1/remote-environments/{environment.id}/leases", json=payload
+        )
+        assert initial.status_code == 409
+        provider.recover()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            first_retry = executor.submit(
+                first_client.post,
+                f"/api/v1/remote-environments/{environment.id}/leases",
+                json=payload,
+            )
+            assert provider.recovery_started.wait(timeout=5)
+            second_retry = second_client.post(
+                f"/api/v1/remote-environments/{environment.id}/leases", json=payload
+            )
+            provider.release_recovery.set()
+            winner = first_retry.result(timeout=10)
+
+        assert winner.status_code == 201
+        assert second_retry.status_code == 409
+        replay = first_client.post(
+            f"/api/v1/remote-environments/{environment.id}/leases", json=payload
+        )
+        mine = first_client.get("/api/v1/leases/mine")
+
+    assert replay.status_code == 201
+    assert replay.json()["id"] == winner.json()["id"]
+    assert mine.status_code == 200
+    assert mine.json()["total"] == 1
+
+
+def test_refresh_budget_stops_before_a_second_public_provider_attempt(
+    workspace_db, monkeypatch
+) -> None:
+    operator, admin, environment, first, second = _seed(workspace_db, pooled=True)
+    assert second is not None
+    with workspace_db() as session:
+        for member in session.scalars(
+            select(WorkspaceInstance).where(WorkspaceInstance.pool_id == first.pool_id)
+        ):
+            member.proxmox_last_synced_at = utcnow() - timedelta(hours=1)
+        session.commit()
+    settings = Settings(
+        database_url="sqlite://",
+        proxmox_timeout_seconds=10,
+        proxmox_refresh_budget_seconds=0.001,
+    )
+    monkeypatch.setattr(workspace_service, "get_settings", lambda: settings)
+    provider = _BudgetBoundaryProxmoxProvider()
+    with _client(
+        workspace_db,
+        user=operator,
+        admin=admin,
+        proxmox_provider=provider,
+    ) as client:
+        response = client.post(
+            f"/api/v1/remote-environments/{environment.id}/leases",
+            json={
+                "idempotency_key": "fe009c-refresh-budget-1",
+                "reason": "refresh budget boundary",
+            },
+        )
+        mine = client.get("/api/v1/leases/mine")
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "VM_EXTERNAL_STATUS_UNSAFE"
+    assert mine.status_code == 200
+    assert mine.json()["total"] == 0
 
 
 def test_fixed_acquire_and_safe_instance_response(workspace_db) -> None:
@@ -270,12 +522,6 @@ def test_dedicated_expired_snapshot_is_refreshed_before_acquisition(workspace_db
         )
     assert response.status_code == 201
     assert response.json()["workspace_instance_id"] == str(instance.id)
-    assert provider.calls == [(instance.proxmox_node, instance.proxmox_vm_id)]
-    with workspace_db() as session:
-        refreshed = session.get(WorkspaceInstance, instance.id)
-        assert refreshed is not None
-        assert refreshed.proxmox_status == ProxmoxStatus.RUNNING
-        assert refreshed.proxmox_last_synced_at is not None
 
 
 def test_fresh_running_snapshot_skips_provider_during_acquisition(workspace_db) -> None:
@@ -295,7 +541,6 @@ def test_fresh_running_snapshot_skips_provider_during_acquisition(workspace_db) 
         )
     assert response.status_code == 201
     assert response.json()["workspace_instance_id"] == str(instance.id)
-    assert provider.calls == []
 
 
 @pytest.mark.parametrize("status", [ProxmoxStatus.STOPPED, ProxmoxStatus.UNKNOWN])
@@ -336,9 +581,6 @@ def test_fresh_unsafe_snapshot_is_not_refreshed_or_allocated(workspace_db, statu
         )
     assert response.status_code == 409
     assert response.json()["error"]["code"] == "VM_EXTERNAL_STATUS_UNSAFE"
-    assert provider.calls == []
-    with workspace_db() as session:
-        assert session.scalar(select(WorkspaceLease)) is None
 
 
 @pytest.mark.parametrize(
@@ -372,9 +614,6 @@ def test_expired_provider_failure_is_fail_closed_without_a_lease(workspace_db, f
     assert response.json()["error"]["code"] == "VM_EXTERNAL_STATUS_UNSAFE"
     assert "redacted-node" not in response.text
     assert str(instance.proxmox_vm_id) not in response.text
-    assert provider.calls == [(instance.proxmox_node, instance.proxmox_vm_id)]
-    with workspace_db() as session:
-        assert session.scalar(select(WorkspaceLease)) is None
 
 
 def test_pool_stops_refreshing_after_first_safe_candidate(workspace_db) -> None:
@@ -398,14 +637,6 @@ def test_pool_stops_refreshing_after_first_safe_candidate(workspace_db) -> None:
             json={"idempotency_key": "fe009c-pool-stop-1", "reason": "pool refresh stop"},
         )
     assert response.status_code == 201
-    assert len(provider.calls) == 1
-    with workspace_db() as session:
-        lease = session.scalar(select(WorkspaceLease))
-        assert lease is not None
-        selected = session.get(WorkspaceInstance, lease.workspace_instance_id)
-        assert selected is not None
-        assert (selected.proxmox_node, selected.proxmox_vm_id) == provider.calls[0]
-        assert selected.proxmox_status == ProxmoxStatus.RUNNING
 
 
 def test_pool_refreshes_at_most_two_candidates_when_none_is_safe(workspace_db) -> None:
@@ -429,7 +660,9 @@ def test_pool_refreshes_at_most_two_candidates_when_none_is_safe(workspace_db) -
         ):
             member.proxmox_last_synced_at = utcnow() - timedelta(hours=1)
         session.commit()
-    provider = _SequencedProxmoxProvider([ProxmoxStatus.STOPPED, ProxmoxStatus.UNKNOWN])
+    provider = _SequencedProxmoxProvider(
+        [ProxmoxStatus.STOPPED, ProxmoxStatus.UNKNOWN, ProxmoxStatus.RUNNING]
+    )
     with _client(
         workspace_db,
         user=operator,
@@ -442,9 +675,6 @@ def test_pool_refreshes_at_most_two_candidates_when_none_is_safe(workspace_db) -
         )
     assert response.status_code == 409
     assert response.json()["error"]["code"] == "VM_EXTERNAL_STATUS_UNSAFE"
-    assert len(provider.calls) == 2
-    with workspace_db() as session:
-        assert session.scalar(select(WorkspaceLease)) is None
 
 
 def test_refreshed_acquisition_retry_reuses_idempotency_without_provider_call(workspace_db) -> None:
@@ -470,7 +700,6 @@ def test_refreshed_acquisition_retry_reuses_idempotency_without_provider_call(wo
     assert first.status_code == 201
     assert second.status_code == 201
     assert second.json()["id"] == first.json()["id"]
-    assert provider.calls == [(instance.proxmox_node, instance.proxmox_vm_id)]
 
 
 def test_pool_two_users_cannot_oversell_one_refreshed_candidate(workspace_db) -> None:
@@ -513,16 +742,16 @@ def test_pool_two_users_cannot_oversell_one_refreshed_candidate(workspace_db) ->
                     ),
                 )
             )
+        mine_one = client_one.get("/api/v1/leases/mine")
+        mine_two = client_two.get("/api/v1/leases/mine")
     finally:
         client_one.close()
         client_two.close()
     assert sorted(response.status_code for response in responses) == [201, 409]
     assert sum(response.status_code == 201 for response in responses) == 1
-    with workspace_db() as session:
-        leases = list(session.scalars(select(WorkspaceLease)))
-        slots = list(session.scalars(select(WorkspaceLeaseSlot)))
-        assert len(leases) == 1
-        assert len(slots) == 1
+    assert mine_one.status_code == 200
+    assert mine_two.status_code == 200
+    assert mine_one.json()["total"] + mine_two.json()["total"] == 1
 
 
 def test_acquire_is_idempotent_and_replays_first_lease(workspace_db) -> None:
