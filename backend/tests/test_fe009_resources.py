@@ -449,6 +449,62 @@ def test_instance_patch_preserves_blank_protected_fields_without_audit(
         assert audit_rows == []
 
 
+@pytest.mark.parametrize("field", ["compatibility_key", "vm_ip", "guacamole_connection_id"])
+@pytest.mark.parametrize("invalid_value", [123, {"unexpected": "object"}])
+def test_instance_patch_rejects_non_string_protected_fields_with_422(
+    fe009_context, field: str, invalid_value: object
+) -> None:
+    factory, _operator, admin, hospital_id = fe009_context
+    original_values = {
+        "compatibility_key": "compat-before-type",
+        "vm_ip": "192.0.2.30",
+        "guacamole_connection_id": "connection-before-type",
+    }
+    with factory() as session:
+        environment = RemoteEnvironment(
+            id=uuid.uuid4(),
+            hospital_id=hospital_id,
+            name="脱敏类型保护环境",
+            environment_type=EnvironmentType.PRODUCTION,
+            workspace_policy=WorkspacePolicy.DEDICATED,
+            status=RemoteEnvironmentStatus.ENABLED,
+        )
+        instance = WorkspaceInstance(
+            id=uuid.uuid4(),
+            dedicated_environment_id=environment.id,
+            proxmox_node="redacted-node-type",
+            proxmox_vm_id=9014,
+            vm_name="redacted-vm-type",
+            compatibility_key=original_values["compatibility_key"],
+            vm_ip=original_values["vm_ip"],
+            guacamole_connection_id=original_values["guacamole_connection_id"],
+            status=WorkspaceInstanceStatus.AVAILABLE,
+        )
+        session.add_all([environment, instance])
+        session.commit()
+        instance_id = instance.id
+
+    with _client(factory, admin, admin) as client:
+        response = client.patch(
+            f"/api/v1/workspace-instances/{instance_id}",
+            json={field: invalid_value},
+        )
+        assert response.status_code == 422
+
+    with factory() as session:
+        stored = session.get(WorkspaceInstance, instance_id)
+        assert stored is not None
+        assert getattr(stored, field) == original_values[field]
+        audit_rows = session.scalars(
+            select(AuditLog).where(
+                AuditLog.object_type == "WORKSPACE_INSTANCE",
+                AuditLog.object_id == instance_id,
+                AuditLog.action == "WORKSPACE_INSTANCE_UPDATED",
+            )
+        ).all()
+        assert audit_rows == []
+
+
 def test_pool_patch_preserves_protected_null_blank_and_audits_replacement(fe009_context) -> None:
     factory, _operator, admin, _hospital_id = fe009_context
     with _client(factory, admin, admin) as client:
@@ -489,6 +545,39 @@ def test_pool_patch_preserves_protected_null_blank_and_audits_replacement(fe009_
         ).all()
         assert len(audit_rows) == 1
         assert audit_rows[0].change_summary == {"fields": ["compatibility_key"]}
+
+
+@pytest.mark.parametrize("invalid_value", [123, {"unexpected": "object"}])
+def test_pool_patch_rejects_non_string_compatibility_key_with_422(
+    fe009_context, invalid_value: object
+) -> None:
+    factory, _operator, admin, _hospital_id = fe009_context
+    with _client(factory, admin, admin) as client:
+        created = client.post(
+            "/api/v1/workspace-pools",
+            json={"name": "脱敏池类型保护", "compatibility_key": "pool-before-type"},
+        )
+        assert created.status_code == 201
+        pool_id = created.json()["id"]
+
+        response = client.patch(
+            f"/api/v1/workspace-pools/{pool_id}",
+            json={"compatibility_key": invalid_value},
+        )
+        assert response.status_code == 422
+
+    with factory() as session:
+        pool = session.get(WorkspacePool, uuid.UUID(pool_id))
+        assert pool is not None
+        assert pool.compatibility_key == "pool-before-type"
+        audit_rows = session.scalars(
+            select(AuditLog).where(
+                AuditLog.object_type == "WORKSPACE_POOL",
+                AuditLog.object_id == pool.id,
+                AuditLog.action == "WORKSPACE_POOL_UPDATED",
+            )
+        ).all()
+        assert audit_rows == []
 
 
 def test_pool_patch_keeps_member_lock_for_non_empty_replacement(fe009_context) -> None:

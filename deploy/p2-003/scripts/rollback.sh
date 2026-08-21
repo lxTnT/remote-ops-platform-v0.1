@@ -87,7 +87,7 @@ COMPOSE=(docker compose --project-directory "$ROOT_DIR" --env-file "$ROOT_DIR/.e
 
 (
   cd "$previous_root"
-  bash "$current_binder" "$previous_package_dir"
+  bash "$current_binder" --legacy-r2 "$previous_package_dir"
   bash ./scripts/ubuntu-deploy.sh deploy
   bash ./scripts/ubuntu-deploy.sh status
   bash ./scripts/ubuntu-deploy.sh validate

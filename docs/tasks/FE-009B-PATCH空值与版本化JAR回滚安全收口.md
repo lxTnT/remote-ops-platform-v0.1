@@ -55,8 +55,9 @@ rollback 均取得现场 PASS。`CONCURRENT_RETRY` 因公司环境无法安全�
 3. preflight/validate 必须 `realpath` 校验 JAR 位于当前包目录、不是逃逸 symlink、SHA 与包内
    sidecar/Manifest 一致；旧共享路径、其他版本目录、缺失或篡改 JAR均 fail-closed。
 4. rollback 必须先停止当前版本；执行者须显式提供已批准的上一包目录、批准标记和该包
-   `MANIFEST-SHA256.txt` 的 SHA。若上一包没有 binder，则使用当前包内经 Manifest 校验的
-   binder 对上一包执行 JAR 绑定，再按 `deploy → status → validate`；不得删除数据库卷、审计、
+   `MANIFEST-SHA256.txt` 的 SHA。若上一包没有 binder，则只能使用当前包内经 Manifest 校验的
+   `--legacy-r2` 窄模式绑定，且上一包 `SOURCE-COMMIT.txt` 必须精确为
+   `1c7833258a9f8a0c96380de3b0ccf28e18a87c6e`，再按 `deploy → status → validate`；不得删除数据库卷、审计、
    outbox、release fence 或 retry 记录。
 5. 不在脚本中猜测上一版本目录，不跨目录递归删除，不自动覆盖历史包。
 
@@ -135,7 +136,9 @@ MySQL 8.4、Compose、Guacamole/RDP、浏览器和 rollback。
 
 - FE009B-01～05、07 已完成本机红绿回归；protected-null 纯 no-op 不新增
   `WORKSPACE_INSTANCE_UPDATED` 审计，只有非空替换/实际字段更新产生字段级审计。
-- Backend 全量：`283 passed / 11 skipped / 5 warnings`；Gateway 全量：`74 passed / 2 skipped /
+- protected 配置字段收到数字/对象时固定返回 `422`，数据与审计均保持不变；binder 默认只绑定自身包，
+  legacy-r2 仅接受显式窄模式、固定批准 source commit、完整同包 Manifest/sidecar/JAR 和路径边界。
+- Backend 全量：`291 passed / 11 skipped / 5 warnings`；Gateway 全量：`74 passed / 2 skipped /
   1 warning`。Ruff check/mypy、涉及文件 format、Shell 语法、FE-009B 部署安全合同、临时目录
   JAR `r3→r2→r3` 绑定/校验负测、无 binder legacy-r2 rollback 编排与 delivery validator 均通过。
   Backend 全量 format 仅剩既有无关迁移 `0014/0015` 漂移，未重排无关文件。

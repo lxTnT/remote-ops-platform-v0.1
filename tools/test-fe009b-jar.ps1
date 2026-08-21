@@ -3,6 +3,7 @@ param()
 
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$legacyR2SourceCommit = '1c7833258a9f8a0c96380de3b0ccf28e18a87c6e'
 $gitBash = Join-Path ${env:ProgramFiles} 'Git\bin\bash.exe'
 if (-not (Test-Path -LiteralPath $gitBash -PathType Leaf)) {
     throw 'FE-009B JAR behavior test requires Git Bash or Ubuntu bash'
@@ -45,7 +46,8 @@ function New-TestPackage(
     [string]$Root,
     [string]$Version,
     [string]$Payload,
-    [bool]$IncludeBinder = $true
+    [bool]$IncludeBinder = $true,
+    [string]$SourceCommit = ''
 ) {
     $packageRoot = Join-Path $Root $Version
     $scriptRoot = Join-Path $packageRoot 'deploy/p2-003/scripts'
@@ -99,13 +101,29 @@ esac
         "GUACAMOLE_EXTENSION_JAR_SHA256=$jarSha`n"
     $envPath = Join-Path $scriptRoot '..\.env'
     [IO.File]::WriteAllText($envPath, $envText, [Text.Encoding]::ASCII)
-    $manifestRows = @("$jarSha  extensions/remote-ops-guacamole.jar")
+    if (-not [string]::IsNullOrWhiteSpace($SourceCommit)) {
+        [IO.File]::WriteAllText(
+            (Join-Path $packageRoot 'SOURCE-COMMIT.txt'),
+            "$SourceCommit`n",
+            [Text.Encoding]::ASCII
+        )
+    }
+    $sidecarPath = Join-Path $extensionsRoot 'remote-ops-guacamole.jar.sha256'
+    $sidecarSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $sidecarPath).Hash.ToLowerInvariant()
+    $manifestRows = @(
+        "$jarSha  extensions/remote-ops-guacamole.jar",
+        "$sidecarSha  extensions/remote-ops-guacamole.jar.sha256"
+    )
     foreach ($script in @('bind-extension-jar.sh', 'validate-extension-jar.sh', 'ubuntu-deploy.sh')) {
         $scriptPath = Join-Path $scriptRoot $script
         if (Test-Path -LiteralPath $scriptPath -PathType Leaf) {
             $scriptSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $scriptPath).Hash.ToLowerInvariant()
             $manifestRows += "$scriptSha  deploy/p2-003/scripts/$script"
         }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($SourceCommit)) {
+        $sourceCommitSha = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $packageRoot 'SOURCE-COMMIT.txt')).Hash.ToLowerInvariant()
+        $manifestRows += "$sourceCommitSha  SOURCE-COMMIT.txt"
     }
     [IO.File]::WriteAllLines(
         (Join-Path $packageRoot 'MANIFEST-SHA256.txt'),
@@ -142,6 +160,12 @@ try {
     Assert-BashPass "bash $r2Validate" 'r2 validate after bind'
     Assert-BashPass "bash $r3Bind" 'r3 rebind after r2'
     Assert-BashPass "bash $r3Validate" 'r3 validate after r2'
+
+    $r2EnvBeforeDirect = [IO.File]::ReadAllText($r2.EnvPath)
+    Assert-BashFail "bash $r3Bind $(Quote-BashPath $r2.PackageRoot)" 'direct arbitrary package argument rejected'
+    if ([IO.File]::ReadAllText($r2.EnvPath) -ne $r2EnvBeforeDirect) {
+        throw 'FE-009B JAR behavior failed: direct arbitrary package changed target env'
+    }
 
     $r3Env = [IO.File]::ReadAllText($r3.EnvPath)
     if ($r3Env -match 'GUACAMOLE_EXTENSION_JAR_HOST_PATH=\.\./\.\.') {
@@ -190,8 +214,20 @@ try {
     Copy-Item -LiteralPath (Join-Path $repo 'deploy/p2-003/scripts/rollback.sh') `
         -Destination (Join-Path $current.DeployRoot 'scripts/rollback.sh') -Force
     $currentRollback = Quote-BashPath (Join-Path $current.DeployRoot 'scripts/rollback.sh')
-    $legacy = New-TestPackage $tempRoot 'legacy-r2' 'FE009A legacy r2 package fixture' $false
+    $legacy = New-TestPackage $tempRoot 'legacy-r2' 'FE009A legacy r2 package fixture' $false $legacyR2SourceCommit
     $legacyManifestSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $legacy.ManifestPath).Hash.ToLowerInvariant()
+    $legacyEnvBeforeDirect = [IO.File]::ReadAllText($legacy.EnvPath)
+    Assert-BashPass "bash $r3Bind --legacy-r2 $(Quote-BashPath $legacy.PackageRoot)" 'approved legacy r2 direct bind'
+    if ([IO.File]::ReadAllText($legacy.EnvPath) -eq $legacyEnvBeforeDirect) {
+        throw 'FE-009B JAR behavior failed: approved legacy r2 direct bind did not update env'
+    }
+
+    $wrongLegacy = New-TestPackage $tempRoot 'wrong-r2' 'FE009A wrong source commit fixture' $false ('0' * 40)
+    $wrongLegacyEnvBefore = [IO.File]::ReadAllText($wrongLegacy.EnvPath)
+    Assert-BashFail "bash $r3Bind --legacy-r2 $(Quote-BashPath $wrongLegacy.PackageRoot)" 'wrong legacy source commit rejected'
+    if ([IO.File]::ReadAllText($wrongLegacy.EnvPath) -ne $wrongLegacyEnvBefore) {
+        throw 'FE-009B JAR behavior failed: wrong source rejection changed target env'
+    }
 
     $fakeBinRoot = Join-Path $tempRoot 'fake-bin'
     New-Item -ItemType Directory -Force -Path $fakeBinRoot | Out-Null

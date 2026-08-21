@@ -368,7 +368,7 @@ PASS。`CONCURRENT_RETRY` 因没有安全、稳定的公司故障注入 seam 保
 
 FE-009B 已完成 PATCH 三态/必填 null `422`、当前包 JAR realpath/SHA/sidecar/Manifest
 绑定、显式上一包 rollback 合同、POOL 术语和 retry 同键并发回归；protected-null 纯 no-op
-不新增 `WORKSPACE_INSTANCE_UPDATED` 审计。Backend 全量为 `283 passed / 11 skipped /
+不新增 `WORKSPACE_INSTANCE_UPDATED` 审计。Backend 全量为 `291 passed / 11 skipped /
 5 warnings`，Gateway 为 `74 passed / 2 skipped / 1 warning`；Ruff check、mypy、涉及文件
 format、Shell 语法、部署安全合同、临时目录 legacy-r2（无 binder）rollback 编排、r3→r2→r3
 JAR 回归和 delivery validator 均通过。Backend 全量 format 仅剩既有无关迁移 `0014/0015`

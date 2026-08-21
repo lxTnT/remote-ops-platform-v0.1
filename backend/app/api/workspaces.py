@@ -101,9 +101,9 @@ ADMIN_MANAGEABLE_INSTANCE_STATUSES = {
 }
 
 
-def _normalize_optional_config(value: str | None) -> str | None:
-    if value is None:
-        return None
+def _normalize_optional_config(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
     normalized = value.strip()
     return normalized or None
 
@@ -177,7 +177,7 @@ class WorkspacePoolPatch(ApiModel):
 
     @field_validator("compatibility_key", mode="before")
     @classmethod
-    def preserve_blank_compatibility_key(cls, value: str | None) -> str | None:
+    def preserve_blank_compatibility_key(cls, value: Any) -> Any:
         return _normalize_optional_config(value)
 
 
@@ -239,7 +239,7 @@ class WorkspaceInstancePatch(ApiModel):
 
     @field_validator("compatibility_key", "vm_ip", "guacamole_connection_id", mode="before")
     @classmethod
-    def preserve_blank_protected_config(cls, value: str | None) -> str | None:
+    def preserve_blank_protected_config(cls, value: Any) -> Any:
         return _normalize_optional_config(value)
 
     @model_validator(mode="after")

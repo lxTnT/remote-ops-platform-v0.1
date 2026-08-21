@@ -5,6 +5,7 @@ set -euo pipefail
 # rewrites exactly one non-secret .env key; it never prints .env or any path
 # outside the current package.
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LEGACY_R2_SOURCE_COMMIT='1c7833258a9f8a0c96380de3b0ccf28e18a87c6e'
 
 fail() {
   echo "RESULT: FAIL"
@@ -12,12 +13,15 @@ fail() {
   exit 1
 }
 
-[[ "$#" -le 1 ]] || fail
 CURRENT_PACKAGE_ROOT="$(realpath -e "$ROOT_DIR/../..")" || fail
-if [[ "$#" -eq 1 ]]; then
-  PACKAGE_ROOT="$(realpath -e "$1")" || fail
-else
-  PACKAGE_ROOT="$CURRENT_PACKAGE_ROOT"
+PACKAGE_ROOT="$CURRENT_PACKAGE_ROOT"
+if [[ "$#" -ne 0 ]]; then
+  [[ "$#" -eq 2 && "$1" == '--legacy-r2' ]] || fail
+  PACKAGE_ROOT="$(cd "$2" 2>/dev/null && pwd -P)" || fail
+  [[ "$PACKAGE_ROOT" != "$CURRENT_PACKAGE_ROOT" ]] || fail
+  current_parent_dir="$(realpath -e "$CURRENT_PACKAGE_ROOT/..")" || fail
+  previous_parent_dir="$(realpath -e "$PACKAGE_ROOT/..")" || fail
+  [[ "$previous_parent_dir" == "$current_parent_dir" ]] || fail
 fi
 [[ -d "$PACKAGE_ROOT/deploy/p2-003" ]] || fail
 EXPECTED_JAR="$PACKAGE_ROOT/extensions/remote-ops-guacamole.jar"
@@ -33,6 +37,14 @@ jar_realpath="$(realpath -e "$EXPECTED_JAR")" || fail
 [[ "$jar_realpath" == "$EXPECTED_JAR" ]] || fail
 [[ "$(realpath -e "$EXPECTED_SIDECAR")" == "$EXPECTED_SIDECAR" ]] || fail
 [[ "$(realpath -e "$EXPECTED_MANIFEST")" == "$EXPECTED_MANIFEST" ]] || fail
+
+if [[ "$#" -eq 2 ]]; then
+  SOURCE_COMMIT_FILE="$PACKAGE_ROOT/SOURCE-COMMIT.txt"
+  [[ -f "$SOURCE_COMMIT_FILE" && -r "$SOURCE_COMMIT_FILE" ]] || fail
+  [[ "$(realpath -e "$SOURCE_COMMIT_FILE")" == "$SOURCE_COMMIT_FILE" ]] || fail
+  source_commit="$(tr -d '[:space:]' < "$SOURCE_COMMIT_FILE")" || fail
+  [[ "$source_commit" == "$LEGACY_R2_SOURCE_COMMIT" ]] || fail
+fi
 
 sidecar_sha="$(awk '
   NF {
@@ -54,6 +66,27 @@ actual_sha="$(sha256sum "$EXPECTED_JAR" | awk '{print $1}')" || fail
 [[ "$manifest_sha" =~ ^[0-9a-fA-F]{64}$ ]] || fail
 [[ "${actual_sha,,}" == "${sidecar_sha,,}" ]] || fail
 [[ "${actual_sha,,}" == "${manifest_sha,,}" ]] || fail
+
+if [[ "$#" -eq 2 ]]; then
+  source_sha="$(sha256sum "$PACKAGE_ROOT/SOURCE-COMMIT.txt" | awk '{print $1}')" || fail
+  manifest_source_sha="$(awk '
+    $2 == "SOURCE-COMMIT.txt" {
+      count++
+      print $1
+    }
+    END { if (count != 1) exit 2 }
+  ' "$EXPECTED_MANIFEST")" || fail
+  sidecar_file_sha="$(sha256sum "$EXPECTED_SIDECAR" | awk '{print $1}')" || fail
+  manifest_sidecar_sha="$(awk '
+    $2 == "extensions/remote-ops-guacamole.jar.sha256" {
+      count++
+      print $1
+    }
+    END { if (count != 1) exit 2 }
+  ' "$EXPECTED_MANIFEST")" || fail
+  [[ "$source_sha" == "$manifest_source_sha" ]] || fail
+  [[ "$sidecar_file_sha" == "$manifest_sidecar_sha" ]] || fail
+fi
 
 tmp_env="$(mktemp "$ROOT_DIR/.env.bind.XXXXXX")" || fail
 cleanup() { rm -f -- "$tmp_env"; }
