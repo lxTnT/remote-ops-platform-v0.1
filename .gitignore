@@ -41,3 +41,8 @@ artifacts/
 backend/.mypy_cache/
 frontend/coverage/
 
+# Local-only company evidence and agent/tool state
+.agents/
+evidence/
+skills-lock.json
+
