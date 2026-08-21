@@ -1,6 +1,6 @@
 # 项目待办
 
-更新时间：2026-08-10
+更新时间：2026-08-21
 
 状态：`TODO` / `IN_PROGRESS` / `BLOCKED` / `FOLLOW_UP` / `DONE`
 优先级：`P0` / `P1` / `P2`
@@ -79,12 +79,39 @@ Phase 0已按D-024退出：
 | P2-003I | P1 | r7/r8现场缺陷补丁与Guacamole事件幂等回放 | P2-003I实现 / 项目经理复审 | DONE | 本机红绿回归和审查已完成：Compose `{}`/`null`/空值归一化、Guacamole密码子进程边界、事件幂等与冲突门禁均保留；r9公司功能证据已取得，洁净交付转P2-003K/r10 |
 | P2-003J | P1 | r8 catalog 绑定409诊断与运行态门禁 | P2-003J实现 / 项目经理复审 | DONE | r8为PARTIAL PASS；本机公开HTTP门禁证明一致摘要200、变化摘要409。主机/运行Guacamole catalog一致性检查已通过正负回归，任何变化强制reload、fresh gate和新ticket；D-054只改变受控allowlist，不改变绑定顺序 |
 | P2-003K | P1 | r9证书例外固化、镜像标签修复与r10洁净交付 | P2-003K实现 / 项目经理复审 | DONE | 本机实现/审查/发布门禁及公司 r10 无包外修改洁净复验完成；ImageTag、Manifest、SOURCE-COMMIT、JAR、ZIP/SHA一致，证书例外仅限受控 TEST/DEDICATED/NLA |
-| FE-002 | P0 | 普通用户工作空间前端闭环 | Phase 2前端/后端集成任务 | COMPANY_FOLLOW_UP | r1 正式前端核心连接闭环通过，但本地时区展示不符合 UTC RFC3339 合同；转 FE-004A 修复并补验 |
-| P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | COMPANY_FOLLOW_UP | r1 部署和核心链路通过；时间展示、完整管理页/权限/强制释放/EXPLAIN 证据待 FE-004A 补齐 |
-| FE-003 | P1 | 管理员本地用户管理页面 | Phase 2前端任务 | COMPANY_FOLLOW_UP | r1 已部署正式前端，但公司报告未逐项覆盖用户管理验收；转 FE-004A 补验 |
-| FE-004 | P0 | 正式前端部署与公司联调 | 前端交付/公司执行任务 | CORE_FLOW_PASS / FOLLOW_UP_REQUIRED | r1 的部署门禁、同源路由和 Vue→RDP 核心链路通过；时间显示缺陷、完整浏览器矩阵及 rollback/redeploy 未关闭，不接受报告中的无条件 FINAL PASS |
-| FE-004A | P0 | UTC时间序列化修复与公司补验 | 前后端/交付/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | 本机 UTC RFC3339、前端本地时区展示、测试和双轴审查完成；待最终 r2 包及公司现场浏览器/回滚补验 |
-| FE-004B | P0 | r1公司补测缺陷与UX闭环 | 前后端/前端体验/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | DEF-1～DEF-4、UX-1～UX-10及Gateway→Guacamole释放闭环本机完成并审查通过；待最终 r2 包公司补验 |
+| FE-002 | P0 | 普通用户工作空间前端闭环 | Phase 2前端/后端集成任务 | LOCAL_DONE / COMPANY_PENDING | 本机功能、分页、稳定幂等和错误脱敏已通过；公司浏览器矩阵统一使用最新 FE-005/FE-007 增量包复验 |
+| P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | LOCAL_DONE / COMPANY_PENDING | 本机看板、审计、分页、权限、强制释放和 EXPLAIN 相关契约已通过；公司复验统一使用最新 FE-005/FE-007 增量包 |
+| FE-003 | P1 | 管理员本地用户管理页面 | Phase 2前端任务 | LOCAL_DONE / COMPANY_PENDING | 本机用户创建、停用、解锁、重置和密码边界已通过；公司复验统一使用最新 FE-005/FE-007 增量包 |
+| FE-004 | P0 | 正式前端部署与公司联调 | 前端交付/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | r3 公司补验主动断开、browser session、Lookup 显示和 UX-12 失败；FE-004D 本机修复记录保留，r4 已因 FE-005 源码变化作废 |
+| FE-004A | P0 | UTC时间序列化修复与公司补验 | 前后端/交付/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | 本机 UTC RFC3339、前端本地时区展示、测试和双轴审查完成；公司复验统一使用最新 FE-005/FE-007 增量包 |
+| FE-004B | P0 | r1公司补测缺陷与UX闭环 | 前后端/前端体验/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | DEF-1～DEF-4、UX-1～UX-10及 Gateway→Guacamole 释放闭环本机完成；公司复验统一使用最新 FE-005/FE-007 增量包 |
+| FE-004C | P0 | r2补验缺陷与UX-11 | 前后端/Gateway/前端/公司执行任务 | SUPERSEDED | r3 前置实现已被 FE-004D 取代；历史失败报告保留，不再生成或执行 r3 |
+| FE-004D | P0 | r3现场缺陷与重连闭环及UX-12 | 前后端/Gateway/扩展/交付/公司执行任务 | SUPERSEDED | 本机门禁和 r4 仅作为历史证据；FE-005 新源码提交使 r4 物料失效，不得继续执行 |
+| FE-005 | P1 | 移除区域依赖与医院名称搜索 | 前后端/同步/交付/公司执行任务 | LOCAL_DONE / COMPANY_PENDING | 区域不再影响同步、API或页面；名称包含搜索，旧配置键兼容忽略；r11 已关闭 FE-007E 运行/浏览器范围，但不自动代签 FE-005 未逐项记录的区域移除和同名医院验收 |
+| FE-005A | P1 | 双租约会话冲突诊断与释放闭环 | Gateway/Guacamole/后端/公司执行任务 | LOCAL_DIAGNOSTIC_READY / COMPANY_PENDING | 本机固定拒绝原因、脱敏 tunnel hash 和 SQL 合法双租约顺序回归已通过；Lease-B 现场 409 根因、生产 JAR/Compose/MySQL 与真实 tunnel close 仍须按诊断手册复验，不放宽 fail-closed |
+| FE-006 | P1 | 前端交互一致性与工作空间申请闭环 | 前端/公司浏览器执行任务 | DONE / COMPANY_BROWSER_PASS | 本机 84 tests 与交互合同通过；公司 r11 已完成申请、新标签 RDP、断开自动关标签、键盘焦点、管理看板/强制释放和同步展示矩阵 |
+| FE-007 | P0 | 会话断开、旧 Cookie 轮换与失败恢复闭环 | 前后端/Gateway/Guacamole/公司浏览器执行任务 | HISTORICAL / SUPERSEDED_BY_FE-007A / COMPANY_PENDING | 基础断开、Cookie轮换、IN_USE保护和前端交互已完成；r6候选因FE-007A源码变化失效，当前行为和公司补验由FE-007A接续 |
+| FE-007A | P0 | 二次申请首连与失败会话清理（r7） | 前后端/Gateway/交付/公司浏览器执行任务 | HISTORICAL / COMPANY_FAIL / SUPERSEDED_BY_FE-007B | r7 公司报告确认 Lease-B 首连和 fresh reconnect 失败；保留 readiness/reaper/安全收口历史证据，不再执行 |
+| FE-007B | P0 | 断开后新会话与 Guacamole SPA 认证上下文修复 | 前后端/Gateway/交付/公司浏览器执行任务 | HISTORICAL / COMPANY_CORE_PASS / SUPERSEDED_BY_FE-007C | r8 公司核心二次申请、旧 intent/token 修复已通过；DEF-15/DEF-16 由 FE-007C 接续，r8 入口不再执行 |
+| FE-007C | P0 | 服务端隧道关闭与会话状态刷新 | Java扩展/前端/交付/公司浏览器执行任务 | HISTORICAL / COMPANY_FAIL / SUPERSEDED_BY_FE-007D | r9 公司回传确认 session-status 请求为0、服务端 tunnel close 未发生；详情→会话窗口共享和自动刷新保留为历史通过证据 |
+| FE-007D | P0 | Guacamole监听器可达性与跨平台交付修复 | Java扩展/交付/公司执行任务 | HISTORICAL / COMPANY_CORE_PASS / SUPERSEDED_BY_FE-007E | r10 公司核心 Listener、真实 tunnel close、disconnect witness 和 rollback/redeploy 已回传；遗留到期收口、旧事实负测和浏览器矩阵由 FE-007E 接续 |
+| FE-007E | P0 | 工作空间运行兜底与浏览器补验 | 后端/前端/同步/交付/公司执行任务 | DONE / COMPANY_PASS | r11 已通过真实到期扫描与活动会话阻断、旧幂等键 409/新键 200、worker-only 同步、失败租约 UX、FE-006 浏览器矩阵及 rollback/redeploy；验收绑定 a862b9e 与外层 SHA |
+| FE-008 | P1 | Phase 3 试点前端可用性基线与受控优化 | 产品/前端/公司浏览器/试点用户 | SCOPE_FROZEN / LOCAL_IMPLEMENTATION_READY / COMPANY_PASS / FOLLOW_UP_REQUIRED | FE-008 v0.6.0-r1 已取得公司五联门禁、浏览器 8 项和 10 家固定模式 T1/T2/T3 PASS（SOURCE-COMMIT `6aeec4f…`，外层 SHA `50c1c07b…`）；10/10 成功、无失败、无协助、满意度 5/5；ROLLBACK_REDEPLOY 因无失败未触发，保持 PENDING；FIND-01/02/03 另列后续任务，用户管理权限专项不阻塞本任务 |
+| FE-009 | P1 | 工作空间资源管理、多连接 Catalog、共享池与租约到期闭环 | 后端/前端/交付/公司执行任务 | HISTORICAL / COMPANY_FAIL / SUPERSEDED_BY_FE-009A | r1 公司固定重连序列失败并暴露历史 dead letter 阻断释放；ADR-0058/0060 保留为 FE-009A 历史/基础说明，不再作为当前执行入口 |
+| FE-009A | P1 | 重连后撤销死信、受控恢复与资源管理 UI 闭环 | 后端/Gateway/前端/交付/公司执行任务 | SCOPE_FROZEN / LOCAL_GATES_PASS / PACKAGE_BUILDER_READY / COMPANY_PENDING | 当前唯一候选 `v0.7.0-r2`，包名固定 `FE-009-remote-ops-v0.7.0-r2.zip`；四份 FE-009A 文档为唯一执行入口，旧 FE-009 公司手册排除；本机 Backend 271/11、Gateway 74/2、Frontend 15 files/113 passed，MySQL/Java/Compose/公司现场/rollback 保持 PENDING |
+| FE-009B | P1 | PATCH 空值与版本化 JAR 回滚安全收口 | 后端/前端/部署合同/公司执行任务 | SCOPE_FROZEN / LOCAL_GATES_PASS / PACKAGE_BUILDER_READY / COMPANY_PENDING | 固定点为 r2 冻结源码；本机已通过受保护配置 null 保留、必填 null 422、包内 JAR realpath/SHA 绑定、版本隔离 rollback 合同、POOL 计数文案和 retry 并发回归；Frontend `15 files / 114 passed`，Java/Maven、真实运行时、公司现场与正式包仍待验证，不扩大 FE-010 或全站 UI |
+| FE-010 | P1 | 受控协作会话、独占控制权交接与占用信息可见性 | 后端/Gateway/Java扩展/前端/公司浏览器 | DEFERRED / POC_BLOCKED | ADR-0059 设计保留；Guacamole 同连接 join/五秒交接 POC 存在架构阻断，暂不进入正式领域实现，不进入 FE-009 包、不修改 FE-009 运行代码；重新启动需单独解除 POC 阻断 |
+| REL-001 | P1 | 变更分级与组件级制品复用 | 项目经理/交付工具 | POLICY_COMPLETE / TOOLING_PENDING | D-086/ADR-0063 与正式规范已建立；新任务立即使用 RC 分类。Manifest v2、输入摘要、validator 和 shadow mode 由 REL-001B 实现，完成前继续整仓 HEAD 绑定，不允许人工复用 |
+| FE-009C | P1 | 受控试用发布与申请前按需Proxmox刷新 | 后端/前端/交付/公司试用 | SCOPE_FROZEN / LOCAL_GATES_PASS / PACKAGE_PENDING / COMPANY_PENDING | `v0.7.0-r3` 本机 Backend 307/12/5、Gateway 74/2/1、Frontend 15 files/115 passed；同键可重试失败和 preflight 错误安全持久化、provider 10 秒单次调用/20 秒单次申请预算、Ruff/mypy、前端静态门禁、33 个部署 Shell、PowerShell/validator 和 FE-009B JAR/rollback 回归通过。公司 Java/Compose/真实 MySQL/PVE、浏览器/RDP、rollback、smoke 和试用仍 PENDING；周期worker、PVE启停、FE-010、完整视觉重构和REL-001B排除 |
+| FE-008-FUP-01 | P1 | POOL 共享池创建、分配与清理闭环 | 后端/前端/公司执行任务 | FOLLOW_UP / COMPANY_PENDING | 纳入 FE-009 的 FE009-01/03/04；公司 10 家 dedicated-instance 试点不包含 POOL，必须另取现场并发、清理确认和再次分配证据 |
+| FE-008-FUP-02 | P2 | 多连接 Guacamole catalog 与 readiness fixture | 交付/后端/公司执行任务 | FOLLOW_UP / COMPANY_PENDING | 纳入 FE-009 的 FE009-02；当前单连接边界未阻断 dedicated 试点，但不能用于多实例 POOL 验收 |
+| FE-008-FUP-03 | P2 | 管理员工作空间实例创建/编辑/重绑定界面 | 前端/后端/公司浏览器执行任务 | FOLLOW_UP / COMPANY_PENDING | 纳入 FE-009 的 FE009-01/04；当前仅有后端 API/CLI，须先补重绑定安全约束再开放管理页面 |
+
+## 候选优化池
+
+尚未承诺或排期的协作、占用调度、协议容量、权限和前端体验想法统一记录在
+`docs/project/FUTURE-OPTIMIZATIONS.md`。其中 `IDEA / NEEDS_DECISION / DEFERRED` 均不是开发状态，
+不得自动进入 FE-009、FE-010 或下一交付包；转为正式范围前必须另建任务书。
 
 ## 待用户提供
 

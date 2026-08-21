@@ -9,6 +9,7 @@ from sqlalchemy.schema import CreateTable
 from app.core.config import Settings
 from app.db.base import Base
 from app.db.session import create_database_engine
+from app.sync.service import FeishuHospitalFieldMapping
 
 
 class FoundationProbe(Base):
@@ -65,6 +66,28 @@ def test_proxmox_api_base_url_accepts_api2_json_prefix() -> None:
         proxmox_api_base_url="https://pve.invalid:8006/api2/json",
     )
     assert str(settings.proxmox_api_base_url).rstrip("/").endswith("/api2/json")
+
+
+def test_legacy_region_mapping_is_accepted_but_ignored() -> None:
+    settings = Settings(
+        _env_file=None,
+        database_url="sqlite://",
+        feishu_base_field_mapping={
+            "record_id": "编号",
+            "external_hospital_id": "业务编号",
+            "name": "名称",
+            "region": "旧区域字段",
+            "source_status": "状态",
+            "source_updated_at": "修改时间",
+        },
+    )
+
+    mapping = FeishuHospitalFieldMapping.from_settings(settings)
+
+    assert not hasattr(mapping, "region")
+    assert (
+        "region" not in Settings(_env_file=None, database_url="sqlite://").feishu_base_field_mapping
+    )
 
 
 @pytest.mark.parametrize(

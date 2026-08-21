@@ -14,6 +14,7 @@ command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is not installed"
 command -v curl >/dev/null 2>&1 || fail "curl is not installed"
 command -v ss >/dev/null 2>&1 || fail "ss is not installed"
 command -v python3 >/dev/null 2>&1 || fail "python3 is not installed"
+command -v realpath >/dev/null 2>&1 || fail "realpath is not installed"
 [[ -f .env ]] || fail ".env is missing; copy .env.example and fill controlled paths"
 [[ -f docker-compose.yml ]] || fail "docker-compose.yml is missing"
 
@@ -91,11 +92,10 @@ catalog_mode="$(stat -c '%a' "$catalog_path")"
 [[ "$catalog_mode" == 600 || "$catalog_mode" == 640 || "$catalog_mode" == 400 ]] \
   || fail "GUACAMOLE_CONNECTION_CATALOG_HOST_PATH permissions are too broad ($catalog_mode)"
 
-jar_path="$(resolve_path "$(env_value GUACAMOLE_EXTENSION_JAR_HOST_PATH)")"
 jar_sha="$(env_value GUACAMOLE_EXTENSION_JAR_SHA256)"
 [[ -n "$jar_sha" && "$jar_sha" != REPLACE_WITH_CONTROLLED_SHA256 ]] || fail "GUACAMOLE_EXTENSION_JAR_SHA256 is not pinned"
-actual_jar_sha="$(sha256sum "$jar_path" | awk '{print $1}')"
-[[ "$actual_jar_sha" == "$jar_sha" ]] || fail "Guacamole extension JAR checksum mismatch"
+bash "$ROOT_DIR/scripts/validate-extension-jar.sh" \
+  || fail "current package Guacamole extension JAR validation failed"
 
 for key in "${secret_paths[@]}" API_TLS_KEY_FILE GATEWAY_TLS_KEY_FILE; do
   path="$(resolve_path "$(env_value "$key")")"

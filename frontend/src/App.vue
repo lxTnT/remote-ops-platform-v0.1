@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing */
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import {
   isAuthenticationError,
@@ -16,6 +16,7 @@ import HospitalDirectory from '@/components/HospitalDirectory.vue'
 import AdminUsers from '@/components/AdminUsers.vue'
 import AdminDashboard from '@/components/AdminDashboard.vue'
 import AdminAudit from '@/components/AdminAudit.vue'
+import WorkspaceResources from '@/components/WorkspaceResources.vue'
 import StatePanel from '@/components/StatePanel.vue'
 import SyncAdmin from '@/components/SyncAdmin.vue'
 import MySessions from '@/components/MySessions.vue'
@@ -121,8 +122,17 @@ function routeLabel(): string {
   if (route.value.name === 'admin-users') return '用户管理'
   if (route.value.name === 'admin-dashboard') return '工作空间看板'
   if (route.value.name === 'admin-audit') return '审计查询'
+  if (route.value.name === 'admin-resources') return '工作空间资源'
   return '医院目录'
 }
+
+watch(
+  () => route.value.name,
+  () => {
+    document.title = `${routeLabel()} · 医院远程运维`
+  },
+  { immediate: true },
+)
 
 onMounted(loadSession)
 setSessionExpiredHandler(handleSessionExpired)
@@ -149,6 +159,7 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
       >
         <button
           :class="['nav-link', { active: route.name === 'directory' }]"
+          :aria-current="route.name === 'directory' ? 'page' : undefined"
           type="button"
           @click="navigate({ name: 'directory' })"
         >
@@ -156,6 +167,7 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
         </button>
         <button
           :class="['nav-link', { active: route.name === 'sessions' }]"
+          :aria-current="route.name === 'sessions' ? 'page' : undefined"
           type="button"
           @click="navigate({ name: 'sessions' })"
         >
@@ -164,6 +176,7 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
         <button
           v-if="user.role === 'ADMIN'"
           :class="['nav-link', { active: route.name === 'sync' }]"
+          :aria-current="route.name === 'sync' ? 'page' : undefined"
           type="button"
           @click="navigate({ name: 'sync' })"
         >
@@ -172,6 +185,7 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
         <button
           v-if="user.role === 'ADMIN'"
           :class="['nav-link', { active: route.name === 'admin-users' }]"
+          :aria-current="route.name === 'admin-users' ? 'page' : undefined"
           type="button"
           @click="navigate({ name: 'admin-users' })"
         >
@@ -180,6 +194,7 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
         <button
           v-if="user.role === 'ADMIN'"
           :class="['nav-link', { active: route.name === 'admin-dashboard' }]"
+          :aria-current="route.name === 'admin-dashboard' ? 'page' : undefined"
           type="button"
           @click="navigate({ name: 'admin-dashboard' })"
         >
@@ -188,10 +203,20 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
         <button
           v-if="user.role === 'ADMIN'"
           :class="['nav-link', { active: route.name === 'admin-audit' }]"
+          :aria-current="route.name === 'admin-audit' ? 'page' : undefined"
           type="button"
           @click="navigate({ name: 'admin-audit' })"
         >
           审计查询
+        </button>
+        <button
+          v-if="user.role === 'ADMIN'"
+          :class="['nav-link', { active: route.name === 'admin-resources' }]"
+          :aria-current="route.name === 'admin-resources' ? 'page' : undefined"
+          type="button"
+          @click="navigate({ name: 'admin-resources' })"
+        >
+          工作空间资源
         </button>
       </nav>
       <div v-if="authState === 'ready' && user" class="user-chip">
@@ -344,6 +369,11 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
       />
       <AdminAudit
         v-else-if="user && route.name === 'admin-audit'"
+        :api="platformApi"
+        :user="user"
+      />
+      <WorkspaceResources
+        v-else-if="user && route.name === 'admin-resources'"
         :api="platformApi"
         :user="user"
       />

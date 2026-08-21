@@ -13,7 +13,6 @@ from sqlalchemy.pool import StaticPool
 
 from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
-from app.api.sync import get_feishu_base_provider
 from app.core.config import Settings
 from app.db.base import Base
 from app.db.models import (
@@ -268,58 +267,28 @@ def test_configured_field_mapping_is_used(sync_context) -> None:
         assert hospital.name == "脱敏医院-映射"
 
 
-@pytest.mark.parametrize(
-    ("source_region", "expected_region"),
-    [
-        ("测试区域", "测试区域"),
-        ({"text": "测试区域"}, "测试区域"),
-        ({"value": [{"text": "测试区域"}]}, "测试区域"),
-        ([{"text": "测试区域"}], "测试区域"),
-        (None, None),
-        ([], None),
-    ],
-)
-def test_region_sync_uses_feishu_display_text(
-    sync_context, source_region: object, expected_region: str | None
-) -> None:
+def test_region_source_shape_does_not_block_sync_or_overwrite_history(sync_context) -> None:
     session_factory, settings = sync_context
-    record = _record(1)
-    record.fields["region"] = source_region
+    with session_factory() as session:
+        FeishuHospitalSyncService(session, _provider([_record(1)]), settings=settings).sync()
+        hospital = session.scalar(select(Hospital))
+        assert hospital is not None
+        hospital.region = "历史区域"
+        session.commit()
 
+    record = _record(1, name="脱敏医院-更新")
+    record.fields["region"] = {"value": "rec-redacted-linked"}
     with session_factory() as session:
         result = FeishuHospitalSyncService(session, _provider([record]), settings=settings).sync()
         hospital = session.scalar(select(Hospital))
+        errors = list(session.scalars(select(SyncError)).all())
 
         assert result.status == SyncRunStatus.SUCCEEDED
+        assert result.records_failed == 0
         assert hospital is not None
-        assert hospital.region == expected_region
-
-
-@pytest.mark.parametrize(
-    "source_region",
-    [
-        {"id": "option-redacted-not-user-visible"},
-        {"value": "option-redacted-not-user-visible"},
-    ],
-)
-def test_unknown_region_shape_records_redacted_diagnostic(
-    sync_context, source_region: object
-) -> None:
-    session_factory, settings = sync_context
-    record = _record(1)
-    record.fields["region"] = source_region
-
-    with session_factory() as session:
-        result = FeishuHospitalSyncService(session, _provider([record]), settings=settings).sync()
-        error = session.scalar(select(SyncError))
-
-        assert result.status == SyncRunStatus.PARTIAL
-        assert result.records_failed == 1
-        assert error is not None
-        assert error.error_code == "REGION_VALUE_UNSUPPORTED"
-        assert error.field_name == "region"
-        assert error.message == "Invalid source record"
-        assert "option-redacted-not-user-visible" not in error.message
+        assert hospital.name == "脱敏医院-更新"
+        assert hospital.region == "历史区域"
+        assert errors == []
 
 
 def test_http_provider_retries_transport_failure_without_logging_secrets(monkeypatch) -> None:
@@ -367,9 +336,8 @@ def test_http_provider_reports_provider_not_configured_without_secret_details() 
     assert "secret" not in str(exc_info.value).lower()
 
 
-def test_manual_api_is_admin_only_and_returns_run(sync_context) -> None:
+def test_manual_api_is_admin_only_and_explicitly_worker_only(sync_context) -> None:
     session_factory, settings = sync_context
-    provider = _provider([_record(1)])
     admin = User(
         id=uuid.uuid4(), feishu_user_id="ou-redacted-admin", name="脱敏管理员", role=UserRole.ADMIN
     )
@@ -381,12 +349,10 @@ def test_manual_api_is_admin_only_and_returns_run(sync_context) -> None:
 
     application.dependency_overrides[get_db] = override_db
     application.dependency_overrides[require_admin] = lambda: admin
-    application.dependency_overrides[get_feishu_base_provider] = lambda: provider
     with TestClient(application) as client:
         response = client.post("/api/v1/sync/feishu")
-    assert response.status_code == 200
-    assert response.json()["run"]["records_created"] == 1
-    assert response.json()["run"]["started_at"].endswith("Z")
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "SYNC_WORKER_ONLY"
     assert "脱敏医院-1" not in response.text
 
 
@@ -558,6 +524,8 @@ def test_hospital_directory_visibility_and_derived_remote_status(sync_context) -
         visible_detail = client.get(f"/api/v1/hospitals/{unconfigured.id}")
         assert visible_detail.status_code == 200
         assert visible_detail.json()["remote_status"] == "UNCONFIGURED"
+        assert "region" not in visible_detail.json()
+        assert all("region" not in item for item in all_items)
         for status, expected_name in (
             ("UNCONFIGURED", "脱敏医院-未配置"),
             ("CONFIGURING", "脱敏医院-配置中"),
@@ -569,12 +537,14 @@ def test_hospital_directory_visibility_and_derived_remote_status(sync_context) -
             assert {item["name"] for item in filtered.json()["items"]} == {expected_name} | (
                 {"脱敏医院-多环境"} if status == "ENABLED" else set()
             )
-        region_filtered = client.get("/api/v1/hospitals", params={"region": "测试区域"})
-        assert region_filtered.status_code == 200
-        assert region_filtered.json()["total"] == 2
-        assert {item["name"] for item in region_filtered.json()["items"]} == {
-            "脱敏医院-已启用",
-            "脱敏医院-多环境",
-        }
+        name_filtered = client.get("/api/v1/hospitals", params={"q": "已启用"})
+        assert name_filtered.status_code == 200
+        assert {item["name"] for item in name_filtered.json()["items"]} == {"脱敏医院-已启用"}
+        external_id_search = client.get(
+            "/api/v1/hospitals", params={"q": "hospital-redacted-enabled"}
+        )
+        assert external_id_search.status_code == 200
+        assert external_id_search.json()["total"] == 0
+        assert all("region" not in item for item in name_filtered.json()["items"])
 
     assert "remote_enabled" not in Hospital.__table__.columns

@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Final
 from uuid import UUID, uuid4
 
+from alembic.config import Config as AlembicConfig
+from alembic.script import ScriptDirectory
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
@@ -52,7 +54,6 @@ _MAPPING_KEYS: Final[set[str]] = {
     "record_id",
     "external_hospital_id",
     "name",
-    "region",
     "source_status",
     "source_updated_at",
 }
@@ -140,6 +141,7 @@ def validate_catalog(
     environment_type: EnvironmentType | None = None,
     workspace_policy: WorkspacePolicy | None = None,
     environment_status: RemoteEnvironmentStatus | None = None,
+    allow_multiple: bool = False,
 ) -> None:
     """Require one exact RDP mapping without ever returning property values.
 
@@ -162,6 +164,13 @@ def validate_catalog(
         entries[key] = value.strip()
 
     prefix = f"connection.{connection_id}."
+    if allow_multiple:
+        from app.catalog_inventory import load_catalog_inventory
+
+        inventory = load_catalog_inventory(path)
+        if connection_id not in inventory.records:
+            raise CatalogError("CATALOG_MAPPING_MISSING")
+        entries = {key: value for key, value in entries.items() if key.startswith(prefix)}
     protocol_key = f"{prefix}protocol"
     hostname_key = f"{prefix}parameter.hostname"
     port_key = f"{prefix}parameter.port"
@@ -243,12 +252,26 @@ def evaluate_readiness(
     checks.append(ReadinessCheck("FIXTURE_DESCRIPTOR", True))
     environment = session.get(RemoteEnvironment, fixture.environment_id)
     try:
+        from app.catalog_inventory import load_catalog_inventory, validate_catalog_bindings
+
+        inventory = load_catalog_inventory(catalog_path)
+        expected_connection_ids = {
+            value
+            for value in session.scalars(
+                select(WorkspaceInstance.guacamole_connection_id).where(
+                    WorkspaceInstance.guacamole_connection_id.is_not(None)
+                )
+            ).all()
+            if value
+        }
+        validate_catalog_bindings(inventory, expected_connection_ids=expected_connection_ids)
         validate_catalog(
             catalog_path,
             connection_id=fixture.connection_id,
             environment_type=environment.environment_type if environment else None,
             workspace_policy=environment.workspace_policy if environment else None,
             environment_status=environment.status if environment else None,
+            allow_multiple=True,
         )
         checks.append(ReadinessCheck("FIXTURE_CATALOG", True))
     except (OSError, CatalogError) as exc:
@@ -354,6 +377,25 @@ def _digest_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def current_migration_heads() -> frozenset[str]:
+    """Return the migration graph heads shipped with this backend image.
+
+    The disposable readiness probe must validate the database against the
+    exact migration graph in the image.  Keeping a revision literal here
+    caused every later migration to make an otherwise healthy empty probe
+    fail, so the source of truth is Alembic's own script directory.
+    """
+
+    backend_root = Path(__file__).resolve().parents[1]
+    config_path = backend_root / "alembic.ini"
+    config = AlembicConfig(str(config_path))
+    config.set_main_option("script_location", str(backend_root / "alembic"))
+    heads = frozenset(ScriptDirectory.from_config(config).get_heads())
+    if len(heads) != 1:
+        raise RuntimeError("expected exactly one Alembic migration head")
+    return heads
+
+
 def run_empty_mysql84_probe(*, settings: Settings, session: Session) -> int:
     """Prove the migrated, disposable MySQL 8.4 empty-data failure path.
 
@@ -365,14 +407,20 @@ def run_empty_mysql84_probe(*, settings: Settings, session: Session) -> int:
 
     bind = session.get_bind()
     version = str(session.scalar(text("SELECT VERSION()")) or "")
-    revision = str(session.scalar(text("SELECT version_num FROM alembic_version")) or "")
+    revisions = tuple(
+        str(value)
+        for value in session.execute(text("SELECT version_num FROM alembic_version"))
+        .scalars()
+        .all()
+    )
     if bind.dialect.name != "mysql" or not version.startswith("8.4"):
         print("RESULT: FAIL")
         print("REASON: disposable validation database is not MySQL 8.4")
         return 1
-    if revision != "20260807_0014":
+    migration_heads = current_migration_heads()
+    if len(migration_heads) != 1 or set(revisions) != set(migration_heads):
         print("RESULT: FAIL")
-        print("REASON: disposable validation database is not at the expected migration head")
+        print("REASON: disposable validation database is not at the unique migration head")
         return 1
 
     for model in (User, Hospital, RemoteEnvironment, WorkspaceInstance, LocalCredential):

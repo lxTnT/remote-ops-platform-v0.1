@@ -70,6 +70,28 @@ export interface AdminWorkspaceLeasePage {
   total: number
 }
 
+export type AdminReleaseDeliveryStatus =
+  'FAILED' | 'REVOKE_PENDING' | 'WAITING_FOR_DISCONNECT' | 'READY_TO_COMPLETE'
+
+export type AdminReleaseBlocker =
+  | 'REVOKE_DEAD_LETTER'
+  | 'REVOKE_PENDING'
+  | 'REVOKE_NOT_QUEUED'
+  | 'ACTIVE_SESSION'
+  | 'EXTERNAL_SESSION_FACT'
+
+export interface AdminReleaseRecovery {
+  lease_status: WorkspaceLeaseStatus
+  release_delivery_status: AdminReleaseDeliveryStatus | null
+  blocker_reason: AdminReleaseBlocker | null
+  required_count: number
+  succeeded_count: number
+  pending_count: number
+  failed_count: number
+  rearmed_count: number
+  idempotent_replay: boolean
+}
+
 export interface AdminAuditLog {
   id: string
   actor_user_id: string | null
@@ -110,4 +132,9 @@ export interface AdminPlatformApi {
     leaseId: string,
     input: { reason: string; confirmed: true },
   ): Promise<unknown>
+  getReleaseRecovery?(leaseId: string): Promise<AdminReleaseRecovery>
+  retryReleaseRecovery?(
+    leaseId: string,
+    input: { idempotency_key: string },
+  ): Promise<AdminReleaseRecovery>
 }

@@ -1,13 +1,16 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { ApiError, type PlatformApi, type WorkspaceLease } from '@/api/platform'
 import {
   clearEnterOperationKey,
   clearWorkspaceState,
+  closeHandoffWindow,
   enterWorkspace,
+  getHandoffLeaseIds,
   getOrCreateEnterOperationKey,
   getRememberedLeaseId,
   rememberActiveLease,
+  rememberHandoffWindow,
   workspaceErrorMessage,
 } from './workspaceFlow'
 
@@ -26,6 +29,18 @@ describe('workspaceErrorMessage', () => {
     ).toBe('当前工作空间状态发生变化，请刷新后重试。')
   })
 
+  it('maps disconnect lifecycle conflicts to stable recovery guidance', () => {
+    expect(
+      workspaceErrorMessage(
+        new ApiError(
+          409,
+          'LEASE_DISCONNECT_IN_PROGRESS',
+          'private upstream detail',
+        ),
+      ),
+    ).toBe('远程桌面正在断开，请稍后刷新状态。')
+  })
+
   it('creates a UUID-shaped stable key for Gateway reconnect retries', () => {
     sessionStorage.clear()
     clearEnterOperationKey('lease-redacted')
@@ -39,12 +54,19 @@ describe('workspaceErrorMessage', () => {
     clearEnterOperationKey('lease-redacted')
   })
 
-  it('clears the in-memory operation key after a successful reconnect', async () => {
+  it('clears the in-memory operation key after a successful disconnected relaunch', async () => {
     const leaseId = 'lease-success-redacted'
     clearEnterOperationKey(leaseId)
     const operationKey = getOrCreateEnterOperationKey(leaseId)
     const api = {
-      reconnectBrowserSession: async () => undefined,
+      launchLease: async () => ({
+        lease_id: leaseId,
+        workspace_instance_id: 'workspace-redacted',
+        launch_reference: 'opaque-launch-redacted',
+        status: 'PENDING',
+        expires_at: '2026-08-11T05:00:00Z',
+      }),
+      redeemBrowserLaunch: async () => undefined,
       openBrowserHandoff: () => undefined,
     } as unknown as PlatformApi
     const lease = {
@@ -67,5 +89,15 @@ describe('workspaceErrorMessage', () => {
     expect(getRememberedLeaseId()).toBeNull()
     expect(getOrCreateEnterOperationKey('lease-user-a')).not.toBe(priorKey)
     clearWorkspaceState()
+  })
+
+  it('shares a handoff window across detail and sessions components', () => {
+    const handoff = { closed: false, close: vi.fn() } as unknown as Window
+    rememberHandoffWindow('lease-shared-redacted', handoff)
+
+    expect(getHandoffLeaseIds()).toEqual(['lease-shared-redacted'])
+    closeHandoffWindow('lease-shared-redacted')
+    expect(handoff.close).toHaveBeenCalledOnce()
+    expect(getHandoffLeaseIds()).toEqual([])
   })
 })

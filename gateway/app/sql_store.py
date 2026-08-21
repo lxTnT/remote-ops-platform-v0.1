@@ -89,6 +89,9 @@ class SqlAlchemyStore:
             if row:
                 if row.state == LaunchState.REVOKED.value:
                     if _aware(row.expires_at) <= now:
+                        session.query(BrowserSessionRow).filter(
+                            BrowserSessionRow.launch_reference == launch_reference
+                        ).update({"active": 0}, synchronize_session=False)
                         row.lease_id = lease_id
                         row.connection_id = connection_id
                         row.catalog_digest = catalog_digest
@@ -143,6 +146,9 @@ class SqlAlchemyStore:
                     raise
                 if existing.state == LaunchState.REVOKED.value:
                     if _aware(existing.expires_at) <= now:
+                        session.query(BrowserSessionRow).filter(
+                            BrowserSessionRow.launch_reference == launch_reference
+                        ).update({"active": 0}, synchronize_session=False)
                         existing.lease_id = lease_id
                         existing.connection_id = connection_id
                         existing.catalog_digest = catalog_digest
@@ -229,9 +235,18 @@ class SqlAlchemyStore:
             row.state = LaunchState.REVOKED.value
             if _aware(row.expires_at) < expires_at:
                 row.expires_at = _naive(expires_at)
+            # Keep launch, browser session and ticket lifecycle facts in one
+            # transaction.  A launch state alone is insufficient: the
+            # Guacamole extension polls the durable browser-session flag, and
+            # reconnect must fail after a revoke even if the old cookie is
+            # still present in the browser.
+            session.query(BrowserSessionRow).filter(
+                BrowserSessionRow.launch_reference == row.launch_reference,
+                BrowserSessionRow.lease_id == lease_id,
+            ).update({"active": 0}, synchronize_session=False)
             session.query(BrowserTicketRow).filter(
                 BrowserTicketRow.launch_reference == row.launch_reference
-            ).update({"state": TicketState.REVOKED.value})
+            ).update({"state": TicketState.REVOKED.value}, synchronize_session=False)
             session.commit()
 
     def get_launch(self, reference: str) -> LaunchRecord | None:
@@ -299,6 +314,18 @@ class SqlAlchemyStore:
 
     def create_session(self, item: BrowserSession) -> None:
         with self.sessions() as session:
+            launch = session.scalar(
+                select(LaunchRow)
+                .where(LaunchRow.launch_reference == item.launch_reference)
+                .with_for_update()
+            )
+            if (
+                launch is None
+                or launch.lease_id != item.lease_id
+                or launch.state != LaunchState.ISSUED.value
+                or _aware(launch.expires_at) <= utcnow()
+            ):
+                raise GatewayError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
             existing = session.get(BrowserSessionRow, item.id)
             if existing is not None:
                 if (
@@ -337,6 +364,23 @@ class SqlAlchemyStore:
         """Persist the browser session and pending ticket atomically."""
 
         with self.sessions() as session:
+            # Serialize creation with revoke_launch on the launch row.  If
+            # revoke wins first, no new active browser session may be inserted
+            # after the revoke transaction has invalidated its predecessors;
+            # if creation wins first, revoke waits and deactivates this row in
+            # the same durable lifecycle transaction.
+            launch = session.scalar(
+                select(LaunchRow)
+                .where(LaunchRow.launch_reference == session_item.launch_reference)
+                .with_for_update()
+            )
+            if (
+                launch is None
+                or launch.lease_id != session_item.lease_id
+                or launch.state != LaunchState.ISSUED.value
+                or _aware(launch.expires_at) <= utcnow()
+            ):
+                raise GatewayError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
             existing_session = session.get(BrowserSessionRow, session_item.id)
             if existing_session is None:
                 session.add(
@@ -553,6 +597,44 @@ class SqlAlchemyStore:
             )
             session.commit()
 
+    def reap_expired_unconnected_sessions(self, *, now: datetime, grace_seconds: int) -> int:
+        """Deactivate failed browser handoffs without killing known tunnels.
+
+        ``expires_at`` is the authorization bound, not a tunnel lifetime.  A
+        connect outbox fact therefore protects a session from this cleanup;
+        only an expired session with no non-terminal connect event is safe to
+        mark inactive.
+        """
+
+        cutoff = _naive(now - timedelta(seconds=grace_seconds))
+        terminal_states = (EventState.DEAD_LETTER.value, EventState.CANCELLED.value)
+        changed = 0
+        with self.sessions() as session:
+            rows = session.scalars(
+                select(BrowserSessionRow)
+                .where(
+                    BrowserSessionRow.active == 1,
+                    BrowserSessionRow.expires_at <= cutoff,
+                )
+                .with_for_update()
+            ).all()
+            for row in rows:
+                has_connect_fact = session.scalar(
+                    select(EventRow.event_id)
+                    .where(
+                        EventRow.event_type == "connect",
+                        EventRow.lease_id == row.lease_id,
+                        EventRow.launch_reference == row.launch_reference,
+                        EventRow.status.not_in(terminal_states),
+                    )
+                    .limit(1)
+                )
+                if has_connect_fact is None:
+                    row.active = 0
+                    changed += 1
+            session.commit()
+        return changed
+
     def find_connect_event_key(self, *, lease_id: UUID, guacamole_session_id: str) -> str | None:
         with self.sessions() as session:
             row = session.scalar(
@@ -726,7 +808,13 @@ class SqlAlchemyStore:
                 else 1
             )
             if acquired != 1:
-                raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+                raise GatewayError(
+                    "GUACAMOLE_SESSION_CONFLICT",
+                    "Guacamole session conflicts",
+                    409,
+                    diagnostic_reason="EVENT_LOCK_CONFLICT",
+                    diagnostic_tunnel_hash=lock_name.rsplit(":", 1)[-1][:12],
+                )
             try:
                 launch = session.scalar(
                     select(LaunchRow)
@@ -746,7 +834,13 @@ class SqlAlchemyStore:
                     or launch.lease_id != item.lease_id
                 ):
                     raise GatewayError(
-                        "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
+                        "GUACAMOLE_SESSION_CONFLICT",
+                        "Guacamole session conflicts",
+                        409,
+                        diagnostic_reason="TICKET_CONTEXT_MISMATCH",
+                        diagnostic_tunnel_hash=hashlib.sha256(
+                            item.guacamole_session_id.encode("utf-8")
+                        ).hexdigest()[:12],
                     )
                 cross_lease = session.scalar(
                     select(EventRow)
@@ -758,7 +852,13 @@ class SqlAlchemyStore:
                 )
                 if cross_lease is not None:
                     raise GatewayError(
-                        "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
+                        "GUACAMOLE_SESSION_CONFLICT",
+                        "Guacamole session conflicts",
+                        409,
+                        diagnostic_reason="CROSS_LEASE_TUNNEL",
+                        diagnostic_tunnel_hash=hashlib.sha256(
+                            item.guacamole_session_id.encode("utf-8")
+                        ).hexdigest()[:12],
                     )
                 row = session.scalar(
                     select(EventRow).where(EventRow.event_key == item.event_key).with_for_update()
@@ -770,7 +870,15 @@ class SqlAlchemyStore:
                         row.lease_owner = None
                         row.lease_expires_at = None
                         session.commit()
-                        raise GatewayError("EVENT_PAYLOAD_CONFLICT", "Event payload conflicts", 409)
+                        raise GatewayError(
+                            "EVENT_PAYLOAD_CONFLICT",
+                            "Event payload conflicts",
+                            409,
+                            diagnostic_reason="EVENT_PAYLOAD_CONFLICT",
+                            diagnostic_tunnel_hash=hashlib.sha256(
+                                item.guacamole_session_id.encode("utf-8")
+                            ).hexdigest()[:12],
+                        )
                     return self._event(row)
                 if (
                     ticket.state == TicketState.REVOKED.value
@@ -790,13 +898,28 @@ class SqlAlchemyStore:
                             "GUACAMOLE_SESSION_CONFLICT",
                             "Guacamole session conflicts",
                             409,
+                            diagnostic_reason="REVOKED_EVENT_ORDER",
+                            diagnostic_tunnel_hash=hashlib.sha256(
+                                item.guacamole_session_id.encode("utf-8")
+                            ).hexdigest()[:12],
                         )
                 if item.event_type == "connect" and (
                     launch.state != LaunchState.ISSUED.value
                     or _aware(launch.expires_at) <= utcnow()
                 ):
+                    reason = (
+                        "LAUNCH_NOT_ISSUED"
+                        if launch.state != LaunchState.ISSUED.value
+                        else "LAUNCH_EXPIRED"
+                    )
                     raise GatewayError(
-                        "GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409
+                        "GUACAMOLE_LAUNCH_EXPIRED",
+                        "Guacamole launch has expired",
+                        409,
+                        diagnostic_reason=reason,
+                        diagnostic_tunnel_hash=hashlib.sha256(
+                            item.guacamole_session_id.encode("utf-8")
+                        ).hexdigest()[:12],
                     )
                 session.add(
                     EventRow(
@@ -833,7 +956,13 @@ class SqlAlchemyStore:
                         row.lease_expires_at = None
                         session.commit()
                         raise GatewayError(
-                            "EVENT_PAYLOAD_CONFLICT", "Event payload conflicts", 409
+                            "EVENT_PAYLOAD_CONFLICT",
+                            "Event payload conflicts",
+                            409,
+                            diagnostic_reason="EVENT_PAYLOAD_CONFLICT",
+                            diagnostic_tunnel_hash=hashlib.sha256(
+                                item.guacamole_session_id.encode("utf-8")
+                            ).hexdigest()[:12],
                         ) from None
                     session.commit()
                     return self._event(row)

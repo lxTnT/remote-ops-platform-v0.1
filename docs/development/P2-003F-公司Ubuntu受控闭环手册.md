@@ -69,7 +69,7 @@ install -d -m 700 deploy/p2-003/runtime/acceptance deploy/p2-003/runtime/results
 
 | 配置 | 来源/填写者 | 作用 | 验证与失败处理 |
 | --- | --- | --- | --- |
-| `APP_FEISHU_BASE_FIELD_MAPPING` | 飞书 Base 管理员：左侧为平台固定 canonical key，右侧为当前 Base 字段名 | sync-worker 解释医院记录 | 缺 `record_id`、`external_hospital_id`、`name`、`region`、`source_status`、`source_updated_at` 时 readiness FAIL；修改后执行本手册第4节的受控单次同步并核对该次 run ID。 |
+| `APP_FEISHU_BASE_FIELD_MAPPING` | 飞书 Base 管理员：左侧为平台固定 canonical key，右侧为当前 Base 字段名 | sync-worker 解释医院记录 | 缺 `record_id`、`external_hospital_id`、`name`、`source_status`、`source_updated_at` 时 readiness FAIL；旧 `region` 键会被忽略；修改后执行本手册第4节的受控单次同步并核对该次 run ID。 |
 | `APP_FEISHU_SYNC_PAGE_SIZE` / `TIMEOUT_SECONDS` / `MAX_RETRIES` / `INTERVAL_SECONDS` | 平台管理员，按受控测试确定 | 同步分页、超时、重试和周期 | 非法配置由 Compose/应用拒绝；来源不可用时保留最后成功缓存，不直接修改医院表。 |
 | `P2_003_FEISHU_EGRESS_EVIDENCE_FILE` | 公司 IT/安全 | 证明仅 sync-worker 可走获批 Feishu HTTPS 出口 | 文件缺失或非 PASS，`validate` 必须失败。 |
 | `P2_003_RDP_EGRESS_EVIDENCE_FILE` | 公司 IT/安全 | 证明仅 guacd 可到获批 Windows RDP 目标 | 文件缺失或非 PASS，`validate` 必须失败。 |

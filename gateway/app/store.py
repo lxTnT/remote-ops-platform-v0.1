@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import threading
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -147,6 +148,9 @@ class MemoryStore:
             if existing:
                 if existing.state == LaunchState.REVOKED:
                     if existing.expires_at <= utcnow():
+                        for session in self.sessions.values():
+                            if session.launch_reference == launch_reference:
+                                session.active = False
                         existing.lease_id = lease_id
                         existing.connection_id = connection_id
                         existing.catalog_digest = catalog_digest
@@ -215,6 +219,9 @@ class MemoryStore:
                 existing.state = LaunchState.REVOKED
                 if existing.expires_at < expires_at:
                     existing.expires_at = expires_at
+            for session in self.sessions.values():
+                if session.launch_reference == launch_reference and session.lease_id == lease_id:
+                    session.active = False
             for ticket in self.tickets.values():
                 if ticket.launch_reference == launch_reference:
                     ticket.state = TicketState.REVOKED
@@ -260,6 +267,14 @@ class MemoryStore:
 
     def create_session_and_ticket(self, session: BrowserSession, ticket: BrowserTicket) -> None:
         with self.lock:
+            launch = self.launches.get(session.launch_reference)
+            if (
+                launch is None
+                or launch.lease_id != session.lease_id
+                or launch.state != LaunchState.ISSUED
+                or launch.expires_at <= utcnow()
+            ):
+                raise GatewayError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
             existing_session = self.sessions.get(session.id)
             if existing_session is not None and (
                 existing_session.session_digest != session.session_digest
@@ -354,6 +369,35 @@ class MemoryStore:
             if session:
                 session.active = False
 
+    def reap_expired_unconnected_sessions(self, *, now: datetime, grace_seconds: int) -> int:
+        """Deactivate expired browser sessions with no connect outbox fact.
+
+        A consumed browser ticket is not proof that a Guacamole tunnel ever
+        connected.  Reaping only sessions without a non-terminal connect event
+        cleans failed handoffs while preserving sessions whose tunnel may still
+        be alive beyond the short launch authorization TTL.
+        """
+
+        cutoff = now - timedelta(seconds=grace_seconds)
+        terminal = {EventState.DEAD_LETTER, EventState.CANCELLED}
+        changed = 0
+        with self.lock:
+            for session in self.sessions.values():
+                if not session.active or session.expires_at > cutoff:
+                    continue
+                has_connect_fact = any(
+                    event.event_type == "connect"
+                    and event.lease_id == session.lease_id
+                    and event.launch_reference == session.launch_reference
+                    and event.status not in terminal
+                    for event in self.events.values()
+                )
+                if has_connect_fact:
+                    continue
+                session.active = False
+                changed += 1
+        return changed
+
     def find_connect_event_key(self, *, lease_id: UUID, guacamole_session_id: str) -> str | None:
         return next(
             (
@@ -413,7 +457,15 @@ class MemoryStore:
                     existing.last_error_class = "EVENT_PAYLOAD_CONFLICT"
                     existing.lease_owner = None
                     existing.lease_expires_at = None
-                    raise GatewayError("EVENT_PAYLOAD_CONFLICT", "Event payload conflicts", 409)
+                    raise GatewayError(
+                        "EVENT_PAYLOAD_CONFLICT",
+                        "Event payload conflicts",
+                        409,
+                        diagnostic_reason="EVENT_PAYLOAD_CONFLICT",
+                        diagnostic_tunnel_hash=hashlib.sha256(
+                            event.guacamole_session_id.encode("utf-8")
+                        ).hexdigest()[:12],
+                    )
                 return existing
             self.events[event.event_key] = event
             return event
@@ -437,13 +489,29 @@ class MemoryStore:
                 or ticket.state not in {TicketState.CONSUMED, TicketState.REVOKED}
                 or launch.lease_id != event.lease_id
             ):
-                raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+                raise GatewayError(
+                    "GUACAMOLE_SESSION_CONFLICT",
+                    "Guacamole session conflicts",
+                    409,
+                    diagnostic_reason="TICKET_CONTEXT_MISMATCH",
+                    diagnostic_tunnel_hash=hashlib.sha256(
+                        event.guacamole_session_id.encode("utf-8")
+                    ).hexdigest()[:12],
+                )
             if any(
                 item.guacamole_session_id == event.guacamole_session_id
                 and item.lease_id != event.lease_id
                 for item in self.events.values()
             ):
-                raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+                raise GatewayError(
+                    "GUACAMOLE_SESSION_CONFLICT",
+                    "Guacamole session conflicts",
+                    409,
+                    diagnostic_reason="CROSS_LEASE_TUNNEL",
+                    diagnostic_tunnel_hash=hashlib.sha256(
+                        event.guacamole_session_id.encode("utf-8")
+                    ).hexdigest()[:12],
+                )
             existing = self.events.get(event.event_key)
             if existing is not None:
                 if existing.body_sha256 != event.body_sha256:
@@ -451,7 +519,15 @@ class MemoryStore:
                     existing.last_error_class = "EVENT_PAYLOAD_CONFLICT"
                     existing.lease_owner = None
                     existing.lease_expires_at = None
-                    raise GatewayError("EVENT_PAYLOAD_CONFLICT", "Event payload conflicts", 409)
+                    raise GatewayError(
+                        "EVENT_PAYLOAD_CONFLICT",
+                        "Event payload conflicts",
+                        409,
+                        diagnostic_reason="EVENT_PAYLOAD_CONFLICT",
+                        diagnostic_tunnel_hash=hashlib.sha256(
+                            event.guacamole_session_id.encode("utf-8")
+                        ).hexdigest()[:12],
+                    )
                 return existing
             if ticket.state == TicketState.REVOKED or launch.state == LaunchState.REVOKED:
                 predecessor = (
@@ -459,12 +535,29 @@ class MemoryStore:
                 )
                 if event.event_type != "disconnect" or predecessor is None:
                     raise GatewayError(
-                        "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
+                        "GUACAMOLE_SESSION_CONFLICT",
+                        "Guacamole session conflicts",
+                        409,
+                        diagnostic_reason="REVOKED_EVENT_ORDER",
+                        diagnostic_tunnel_hash=hashlib.sha256(
+                            event.guacamole_session_id.encode("utf-8")
+                        ).hexdigest()[:12],
                     )
             if event.event_type == "connect" and (
                 launch.state != LaunchState.ISSUED or launch.expires_at <= utcnow()
             ):
-                raise GatewayError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
+                reason = (
+                    "LAUNCH_NOT_ISSUED" if launch.state != LaunchState.ISSUED else "LAUNCH_EXPIRED"
+                )
+                raise GatewayError(
+                    "GUACAMOLE_LAUNCH_EXPIRED",
+                    "Guacamole launch has expired",
+                    409,
+                    diagnostic_reason=reason,
+                    diagnostic_tunnel_hash=hashlib.sha256(
+                        event.guacamole_session_id.encode("utf-8")
+                    ).hexdigest()[:12],
+                )
             self.events[event.event_key] = event
             return event
 

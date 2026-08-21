@@ -1,6 +1,6 @@
 # 项目风险登记册
 
-更新时间：2026-08-10
+更新时间：2026-08-21
 
 概率/影响：高、中、低
 
@@ -60,8 +60,40 @@
 | R-052 | API无时区时间被浏览器按本地时间解析，页面显示偏差 | 中 | 高 | 公司 r1 证据确认多个页面时间比实际本地时间偏差，API datetime 缺少 UTC 标识 | FE-004A已统一 API 为 UTC RFC3339、前端共享时区化显示并通过多时区测试；r2 公司浏览器补验通过前保持 OPEN | OPEN |
 | R-053 | FE-004核心链路通过被误写为完整阶段验收通过 | 高 | 中 | r1 报告标题为 FINAL PASS，但 rollback/redeploy 未执行，完整管理/权限/SPA/EXPLAIN证据未逐项提供 | D-058统一为 CORE_FLOW_PASS/FOLLOW_UP_REQUIRED；FE-004A补齐原验收矩阵并取得逐项脱敏证据后才能关闭 | OPEN |
 | R-054 | force-release未完成外部会话断开，租约卡在RELEASING | 高 | 高 | r1预补测发现revoke-worker未推动租约终态，RDP连接仍可操作 | FE-004B已补齐普通/强制 revoke、Gateway session-status、Guacamole tunnel close、disconnect 双事实、worker 重试/重启和超时告警；公司r2现场证据前保持OPEN | OPEN |
-| R-055 | Feishu区域字段显示option ID而非显示文本 | 中 | 中 | 同步字段可能为单选/查找对象，当前文本化逻辑直接取出内部ID | FE-004B已增加文本/单选/查找/空值解析、未知结构脱敏回归和区域筛选；r2公司同步复验前保持OPEN | OPEN |
+| R-055 | Feishu区域字段显示option ID而非显示文本 | 中 | 中 | 历史版本曾把单选/查找字段内部ID带入展示 | D-063/ADR-0051 已移除区域同步、API和页面路径；保留本行作为历史风险，当前由 R-065 接续 | SUPERSEDED |
 | R-056 | UX建议在实现前被口头承诺但未形成验收合同 | 中 | 中 | 审计筛选、状态按钮、退出登录、区域筛选和分页体验未被原任务书逐项锁定 | D-059/FE-004B已将UX-1～UX-10逐项实现并加入测试/验收；r2公司浏览器复验前保持OPEN | OPEN |
+| R-057 | r2 revoke-worker 无可见消费证据导致 force-release/RDP 断开无法判定 | 高 | 高 | 公司 r2 报告显示 worker 运行但日志为空，3条 revoke outbox 未消费 | FE-004C 增加独立启动/claim/delivered/deferred 日志和事务快照门禁；r3公司现场复验前保持OPEN | OPEN |
+| R-058 | Feishu 区域 option ID 泄露到业务数据和界面 | 中 | 中 | r2 公司同步后区域仍为内部 `opt...` 值 | D-063/ADR-0051 已移除区域读取、持久化和展示；保留本行作为历史风险，当前由 R-065 接续 | SUPERSEDED |
+| R-059 | extension events 409 原因不明导致误改安全合同 | 高 | 高 | r2 仅报告“全部409”，未提供固定错误码、ticket顺序或新鲜事件证据 | FE-004C 记录路径与固定 code，不放宽预期冲突；补齐新鲜 connect/replay/disconnect 证据前保持OPEN | OPEN |
+| R-060 | RDP 新标签页缺少返回/断开控制造成操作不可恢复 | 中 | 中 | r2 新增 UX-11：handoff 后平台页没有返回工作空间或断开入口 | FE-004C 在原平台页提供内存 Window 控制和既有 release 状态机入口；r3公司浏览器复验前保持OPEN | OPEN |
+| R-061 | Gateway revoke 后 browser session 未失效导致旧 Cookie/新 lease 冲突 | 高 | 高 | r3 公司补验看到 `browser_sessions.active=1`，新连接返回 `GUACAMOLE_SESSION_CONFLICT` | FE-004D 在同一 SQL 事务失效 launch/ticket/browser session，并增加旧 session/新 lease/MySQL 回归；公司 FE-005/r5 真实闭环前保持 OPEN | OPEN |
+| R-062 | Production Listener 首次连接未启动状态轮询，RDP 不会自动断开 | 高 | 高 | r3 仅有独立 scheduler 测试通过，真实 tunnel 仍需手动关闭 | FE-004D 通过真实 Listener seam 覆盖 connect→poll→close→disconnect；公司 FE-005/r5 必须取得真实 Guacamole 日志和 RDP 不可操作证据 | OPEN |
+| R-063 | Feishu Lookup 区域字段无法映射显示名称，内部 ID 进入业务数据 | 中 | 中 | r3 公司同步拒绝大量 Lookup 记录或仍显示 `opt...` | D-063/ADR-0051 已移除区域读取和元数据依赖；保留本行作为历史风险，当前由 R-065 接续 | SUPERSEDED |
+| R-064 | 申请成功弹窗未关闭，用户误以为连接未完成 | 中 | 中 | r3 公司反馈成功后仍停留在申请弹窗 | FE-004D 在 handoff 成功后关闭请求弹窗并加入组件回归；公司 FE-005/r5 浏览器复验前保持 OPEN | OPEN |
+| R-065 | 区域字段与医院主数据同步耦合导致有效记录被阻塞 | 中 | 中 | Feishu 区域可能是 Lookup/opaque 值，但区域不参与 V1 远程接入；旧实现会请求元数据并产生 `REGION_*` 错误 | FE-005 完全移除同步读取、API/前端展示和区域筛选，保留历史列并兼容忽略旧配置；公司 r5 同步与名称搜索证据前保持 OPEN | OPEN |
+| R-066 | Lease-B extension event 409 的现场根因仍未确认 | 高 | 高 | 公司报告只提供409和历史事件汇总，无法区分 ticket/session mismatch、跨租约 tunnel 或事件顺序；本机未复现 | FE-005A 仅增加白名单 reason/tunnel hash 诊断；公司按 Lease-B 时间窗口关联 reason、事件计数和 remote session，再决定行为修复；证据前保持 OPEN | OPEN |
+| R-067 | 前端真实浏览器视口、弹窗、焦点和历史恢复未取得现场证据 | 中 | 中 | jsdom/Vitest 不能证明真实 window.open、浏览器返回、键盘焦点和 Guacamole 新标签交互 | 公司 r11 已完成申请、新标签、键盘焦点、断开自动关标签及管理页面矩阵 | CLOSED |
+| R-068 | 固定命名 Guacamole 窗口复用旧 SPA 上下文导致 Lease-B 首连409 | 高 | 高 | 公司 r6 同浏览器 Lease-B 4/4 触发 `REVOKED_EVENT_ORDER`，而全新 ticket/session 服务端 connect=200 | 唯一窗口和 fresh session 修复已在后续包落地；r11 连续多轮 Lease-B 首连成功且无需人工清理 | CLOSED |
+| R-069 | readiness probe 硬编码旧 Alembic head 导致新迁移空库误报 | 中 | 高 | 包内迁移已到新 revision，但 `validate` 仍比较历史字符串 | 动态 Alembic head 与负向回归已落地；r11 部署、回滚恢复和再部署均通过 validate | CLOSED |
+| R-070 | 失败 handoff 的过期 browser session 滞留，租约无法安全释放 | 高 | 高 | session `active=1` 已超过 expires_at 且无 connect 事实，普通 release 卡在 `RELEASING` | grace/reaper 和无会话安全收口已落地；r11 真实失败租约均收敛到 RELEASED/EXPIRED，无残留 session/outbox | CLOSED |
+| R-071 | 断开后新 launch 仍重放旧 intent，fresh `INITIAL_REDEEM` 与 `DISCONNECTED` 冲突 | 高 | 高 | r7 公司报告 fresh reconnect 4/4 返回 409；旧 intent/新幂等键路径未形成新 pending intent | r11 受控负测确认旧键 K1 固定 409、新键 K2 返回 200；连续新租约首连通过 | CLOSED |
+| R-072 | Guacamole SPA origin localStorage 保留旧 GUAC_AUTH_TOKEN | 高 | 高 | r7 同标签页只有人工 removeItem 后首次 connect=200；窗口名和 HttpOnly cookie 轮换不能隔离 origin localStorage | handoff 定向清理已落地；后续公司轮次及 r11 同浏览器多轮连接均无需人工清理 | CLOSED |
+| R-073 | Production Listener 首轮 session-status 缺失导致短生命周期 tunnel 不会自动关闭 | 高 | 高 | 公司 r8 记录 session-status 请求数为0，force-release 后仍可操作 RDP | r10 证明 Listener/session-status/tunnel close，r11 浏览器断开和强制释放矩阵继续通过 | CLOSED |
+| R-074 | 详情页切换会话页后窗口引用和租约状态提示过期 | 中 | 中 | 详情页打开 RDP 后进入“我的会话”看不到可用断开控制，手动刷新才显示最终状态 | 模块级窗口注册与活动租约刷新已落地；r11 详情申请、新标签和会话页断开自动关标签通过 | CLOSED |
+| R-075 | 纯 LEASED 到期无生产调度导致实例长期占用 | 高 | 高 | `expire_due_leases` 存在但 revoke-worker 未调用，短 TTL 到期后仍保持 LEASED | r11 真实短租约自动 EXPIRED、审计和实例释放通过；活动 RDP 到期不误过期，断开宽限后收敛 | CLOSED |
+| R-076 | 旧 Ticket 负测落在 revoke 异步窗口，网络 200 被误判为安全合同放宽 | 高 | 高 | 现场旧事件可能先入队后由 consumer dead-letter，尚未证明消费完成后的新事件 409 | r11 先确认消费，再验证旧幂等键 409/新键 200/无旧票据新会话；明文旧 Ticket 无产品重放入口，Gateway 负向合同保留 | CLOSED |
+| R-077 | API 手动同步必然 503，用户误以为同步故障 | 中 | 中 | Feishu Secret 仅在 sync-worker，API/前端仍暴露即时触发路径 | r11 页面无手动入口、API 固定 `SYNC_WORKER_ONLY`/409、受控 `sync-now` 成功 | CLOSED |
+| R-078 | 纯失败租约被 UI 误显示为断开中 | 中 | 中 | 首次 handoff 无 connect 事实时进入 RELEASING，但页面语义可能与用户主动断开混淆 | r11 真实失败租约显示“释放中（自动清理）”且最终终态收敛，无“断开中”误标 | CLOSED |
+| R-079 | Phase 3 持续无版本改动前端导致试点指标不可归因 | 中 | 高 | 不同医院或用户使用不同且未记录的页面版本，耗时、失败率、满意度和培训成本不可直接比较 | FE-008 十家试点均使用同一 r1，样本边界和聚合指标已回传；后续扩展仍需单独绑定版本 | CLOSED |
+| R-080 | 实例管理界面缺少创建/编辑/重绑定入口 | 低 | 中 | 公司当前通过受控 API/CLI 完成实例操作，管理员页面无法覆盖完整配置生命周期 | FE-009A 本机资源页已覆盖创建/编辑/重绑定、刷新和权限边界；公司浏览器和现场重绑定仍按 `v0.7.0-r2` 独立包复验 | FOLLOW_UP |
+| R-081 | 多连接 Guacamole catalog 尚未纳入 readiness fixture | 低 | 中 | 当前 fixture 仅覆盖单连接；多连接目录可能在 reload/fresh gate 或负向校验时出现遗漏 | FE-009A 本机 inventory、原子 upsert、Java 多连接和负向门禁已完成；公司多连接 reload/fresh gate 仍待独立包复验 | FOLLOW_UP |
+| R-082 | POOL 共享池缺少创建 API 与前端入口 | 高 | 高 | 10 家试点采用 dedicated-instance，POOL 模式未完成创建、分配、清理和并发证据 | FE-009A 本机 API/资源页、禁用池准备、释放后 CLEANUP_REQUIRED 和人工复用确认已完成；公司并发/清理/再分配仍待独立包复验 | FOLLOW_UP |
+| R-083 | 参与者 tunnel 事件被误当成主租约断开 | 高 | 高 | 现有 Listener 没有租约持有人/控制者/观察者角色，参与者退出或角色重连可能错误改变租约状态 | FE-010先做真实join POC；事件合同强制按角色和共享连接分类，participant close只更新参与关系，租约终止才关闭全部 | OPEN |
+| R-084 | 占用人身份在普通用户之间过度暴露 | 中 | 高 | 当前没有医院级用户授权关系，直接返回用户对象可能泄露UUID、账号、联系方式或原因 | 仅返回平台显示名称、角色和占用时间；禁止ID/账号/联系方式/原因/连接参数；用接口与日志敏感扫描守门 | OPEN |
+| R-085 | 控制权交接出现双控制、旧授权重放或能力放大 | 高 | 高 | 前端禁键、乱序事件或先启用新控制者可能形成双输入窗口；复制连接参数还可能开放未批准通道 | 单调control epoch、数据库原子更新、旧可写tunnel关闭见证先于新ticket、受控能力继承、旧/跨用户/跨租约负测和失败回滚 | OPEN |
+| R-086 | FE-008-DEF-01 到期租约扫描与 RELEASING 收口在现场未形成可观测终态 | 高 | 高 | 公司回传出现过期 DISCONNECTED 无 `LEASE_EXPIRED`/扫描证据，RELEASING 长期占用实例 | FE-009A 增加固定扫描计数、统一 worker 配置和有界无会话收口；活动/外部事实或未成功 revoke 继续 RELEASING；用 `v0.7.0-r2` 独立包现场复验 | FOLLOW_UP |
+
+说明：R-057～R-060 属于 FE-004C 的历史风险记录，已由 R-061～R-064 接续管理；历史记录不表示已关闭。R-067～R-078 已由 r8～r11 的连续公司证据收敛，并以 r11 最终浏览器、运行兜底和回滚矩阵作为关闭依据。其他风险仍须按各自触发条件单独评审。
 
 ## 风险评审规则
 
@@ -80,6 +112,20 @@ R-049 的阻断条件已满足，按本记录视为关闭；原表中的历史 `
 R-045/R-048 保持 `OPEN`：Windows 测试 VM 仍使用 D-054 限定的 `ignore-cert=true`，待安装
 受信任证书、删除例外并复验后关闭。该例外不得扩展到医院、预生产或生产。
 
+## 2026-08-12：FE-005A/FE-006 当前风险覆盖
+
+FE-005A 的本机结果仅是脱敏诊断和 Gateway SQL 合法双租约顺序回归；Lease-B 409 根因、生产
+JAR/Compose/MySQL 探针和真实 tunnel close 仍由 R-066 跟踪。FE-006 的 84 个前端测试、类型、
+Lint、格式和构建已通过，但真实浏览器、焦点、window.open、返回历史和公司页面矩阵仍由 R-067
+跟踪。两项风险均保持 OPEN，不能用个人电脑证据替代公司回传。
+
+## 2026-08-13：FE-007E 验收关闭后的风险覆盖
+
+公司 r11 已完成真实到期扫描与活动会话阻断、旧幂等键 409/新键 200、worker-only 同步、失败租约
+状态、FE-006 浏览器/焦点/管理页面矩阵以及 rollback/redeploy。R-067～R-078 依据 r8～r11 连续脱敏
+证据和 r11 最终矩阵关闭；原始报告保留在 `evidence/local-only`。换服务器、网络、受控输入、浏览器
+策略或包版本后必须重新执行相关门禁，但不反向改变本次 r11 验收结论。
+
 ## 2026-08-11：FE-004 唯一包生成后的风险覆盖
 
 包版本为 `FE-004-remote-ops-v0.4.0-r1.zip`；本记录提交即新的冻结基线，唯一包必须以该
@@ -94,3 +140,92 @@ r1 已证明八镜像离线部署、同源 Nginx 和正式 Vue 到 RDP 的核心
 取得现场证据；但 rollback/redeploy 明确未执行，不能关闭 R-051。新增 R-052 跟踪 UTC 时间序列化
 和浏览器本地时区显示偏差，新增 R-053 防止将核心链路 PASS 误写为完整阶段 PASS。FE-004A/r2
 公司补验完成前，FE-002、P2-004、FE-003、FE-004均保持 FOLLOW_UP/PENDING 边界。
+
+## 2026-08-12：FE-007A 二次申请与失败会话风险
+
+R-068～R-072 保持 `OPEN / COMPANY_PENDING`：FE-005 r6 已证明固定命名窗口会复用旧
+Guacamole SPA 上下文，readiness 仍比较旧 migration head，失败 handoff 会留下过期 active
+browser session。FE-007A 已在个人电脑增加唯一窗口名、动态 Alembic heads、无 connect 事实
+reaper 和受约束的无会话安全收口；旧 ticket/cross-lease/revoked event 409 以及无 witness
+fail-closed 不变；r7 又确认新 intent 状态冲突和 SPA token 残留，已转 FE-007B。Docker/JAR/Compose/真实浏览器/worker/MySQL 证据仍待补验；不得使用
+document.cookie、无痕窗口、包外脚本或放宽 409 规避这些风险。
+
+## 2026-08-12：FE-007C r9 公司回传后的风险校准
+
+FE-007C/r9 公司报告明确记录 `SESSION_STATUS_REQUESTS=FAIL` 与
+`SERVER_TUNNEL_CLOSE=FAIL`：force-release 的 revoke outbox 虽成功，实际 tunnel 未由
+服务端关闭，直到手工关闭 RDP 才取得 disconnect witness。FE-007C 标记为
+`HISTORICAL / COMPANY_FAIL / SUPERSEDED_BY_FE-007D`；不得把 r9 的本机 Java seam
+测试当作现场通过。
+
+新增当前风险：
+
+- **R-073 / OPEN / COMPANY_PENDING**：生产 Guacamole Listener 可能已加载 JAR 但未完成
+  runtime registration、事件分发或认证凭据传递，导致首轮 `session-status` 为0。FE-007D
+  增加固定脱敏日志和同用户认证凭据回退；公司必须回传 Listener 注册、connect 事件、首轮
+  轮询、实际 tunnel close 的完整时间窗。
+- **R-074 / OPEN / COMPANY_PENDING**：Windows 生成的 ZIP 目录条目含反斜杠，Ubuntu
+  Info-ZIP 可能跳过 `docs/*`；FE-007D 发布器改为显式正斜杠条目，公司须执行外层 SHA、
+  `unzip -t` 和解压后条目完整性检查。
+
+FE-007D 未改变 409、跨租约、旧票据和无 disconnect witness 的 fail-closed 规则；在公司
+脱敏证据取得前，R-073/R-074 不得关闭。
+
+## 2026-08-13：Phase 3 前端试点基线风险
+
+- **R-079 / CLOSED / PHASE3（历史记录）**：若十家试点期间持续无版本改动前端，任务耗时、失败率、
+  满意度和培训成本将无法归因，且不同医院样本不可直接比较。FE-008 十家 dedicated-instance
+  试点均使用同一 r1，样本边界和聚合指标已回传；后续扩展仍需重新绑定版本并单独评估。
+
+## 2026-08-14：FE-008 十家试点后的风险校准
+
+FE-008 r1 的包身份、部署/验证、浏览器和十家 dedicated-instance 试点证据已取得；10/10
+均使用同一版本，R-079 已关闭。公司本轮没有触发失败，因此 `ROLLBACK_REDEPLOY` 保持
+`PENDING`，不能写成现场演练通过。FIND-01/FIND-02/FIND-03 分别转入 R-080/R-081/R-082，
+其中 R-082 的 POOL 共享模式在单独验收前保持 FOLLOW_UP。用户管理权限专项未纳入 FE-008 本轮范围，
+不作为当前阶段阻断；如未来扩展，另立任务和风险。
+
+## 2026-08-15：FE-008-DEF-01 现场回传后的风险校准
+
+公司回传再次报告一条到期 `DISCONNECTED` 租约没有 `LEASE_EXPIRED` 或 worker 扫描证据，
+以及一条 `RELEASING` 租约在 force-release 后仍长期占用实例。源码复核确认原实现的到期
+worklist 没有 `RELEASING`，且没有固定扫描计数日志；本机已由 FE-009-04A 补齐安全收口和
+可观测性。该回传使 R-075 的“r11 现场已验证”结论仅保留为历史包证据，不替代当前 FE-009
+  FE-009A `v0.7.0-r2` 独立包的复验；活动会话、CONNECTED/已提交事实或未成功 revoke 时仍必须 fail-closed，不能人工改库。
+
+## 2026-08-19：FE-009 独立试点发布与 FE-010 延期
+
+FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当前占用入口已完成本机回归；
+  组包器、validator 和 Windows PowerShell 5.1 合同已固定为 FE-009A `v0.7.0-r2` 独立受控试点包；
+包是否有效只以冻结 SHA、包内 Manifest/SOURCE-COMMIT 和外层校验凭证判定。公司 worker、MySQL 8.4、Gateway/Guacamole、POOL/Proxmox、浏览器、
+回滚和敏感边界仍保持 `PENDING`，不得把本机或包级 PASS 写成公司 PASS。
+
+- **R-087 / MITIGATED / COMPANY_PENDING**：历史“FE-009 必须与 FE-010 联合出包”的文字可能让
+  执行人员误用旧入口。D-082、FE-009 builder/validator 和独立公司手册已收口；validator 拒绝
+  FE-010、旧 FE/P2-003 执行入口、`docs/project`、evidence 和其他正式 ZIP，现场必须从 FE-009
+  独立包入口开始。
+- **R-088 / DEFERRED / POC_BLOCKED**：FE-010 Guacamole 同连接 join、服务端只读和五秒控制交接
+  POC 存在架构阻断。FE-010 不进入 FE-009 包、不修改 FE-009 运行代码；重新启动前必须取得
+  新 POC 证据并重新评估范围和发布门禁。
+
+## 2026-08-20：FE-009 r1 公司回传风险
+
+- **R-089 / OPEN / P1 / RELEASE_BLOCKING / COMPANY_PENDING**：重连产生的历史 revoke `DEAD_LETTER` 会被当前释放
+  的全租约聚合判断永久计入，导致租约和实例卡在 `RELEASING`；force-release 也不能恢复，现场只能
+  人工改库。FE-009A 本机状态为 `LOCAL_GATES_PASS / PACKAGE_BUILDER_READY`，必须用当前 release
+  fence/代际、精确幂等撤销和受控 retry/re-arm 修复，并在 DEDICATED/POOL 的真实浏览器固定序列中复验。
+  任何 generic conflict→success、无 witness 释放或 mark-delivered 接口均视为风险扩大；公司证据前保持阻断。
+
+## 2026-08-21：FE-009A r2 公司回传后的风险校准
+
+- **R-089 / CLOSED / COMPANY_VALIDATED_CORE**：公司使用 r2 完成 DEDICATED/POOL 各三次固定重连释放，
+  9 个租约全部 `RELEASED`，历史 `NEW_SESSION_AFTER_DISCONNECT` dead letter 保留但不阻塞当前
+  required revoke；fence、worker、Gateway 409、MySQL 8.4、Java/Compose 和 rollback 均 PASS。
+  `CONCURRENT_RETRY` 因无安全现场故障注入 seam 保持 PENDING，不重新打开原释放死锁风险。
+- **R-090 / MITIGATED_LOCAL / P1 / RELEASE_SAFETY / COMPANY_PENDING**：实例通用 PATCH 显式 null
+  会清空已有 `guacamole_connection_id`，现场曾导致一个实例无法连接；r1/r2 共用宿主扩展 JAR
+  路径也会使 rollback 物料相互覆盖。FE-009B 已在本机固定配置三态、包内 JAR realpath/SHA 绑定、
+  版本隔离 rollback 合同并通过负测；Java/Maven、正式包冻结和公司运行时/浏览器/rollback 证据
+  取得前保持 COMPANY_PENDING。POOL 术语仅为 P3 文案，不扩大该风险。
+- **R-091 / OPEN / P1 / RELEASE_PROCESS**：若组件级复用仅靠人工判断或输入清单遗漏，可能把与冻结源码不一致、工具链不同或已被撤销的 JAR/镜像带入新包。D-086/ADR-0063 要求工具完成前维持整仓 HEAD 绑定；REL-001B 必须以 Manifest v2、规范化 Git blob 摘要、制品 SHA、工具链、来源包和负向测试自动 fail-closed。shadow mode 与回退验证通过前不得启用正式复用。
+- **R-092 / MITIGATED_LOCAL / P1 / PILOT_BLOCKING**：Proxmox快照900秒过期后普通用户无法申请，当前依赖管理员手工刷新；直接延长TTL会使用陈旧VM状态，在租约事务内访问PVE又会放大锁和外部故障。FE-009C 已以事务外受控刷新、事务内重新校验、候选上限、同键可重试失败安全 reopen、preflight 错误幂等持久化、10秒单次调用/20秒单次申请预算和并发负测收口；本机 Backend 307/12/5、Frontend 15 files/115、Gateway 74/2/1 及相关合同通过。公司真实PVE超过900秒、失败、DEDICATED/POOL、浏览器/RDP 和 rollback 证据取得前不得开放受控试用。

@@ -1,6 +1,7 @@
 import type {
   AdminAuditLogPage,
   AdminPlatformApi,
+  AdminReleaseRecovery,
   AdminWorkspaceLeasePage,
   AdminWorkspaceSummary,
 } from './admin'
@@ -21,6 +22,7 @@ export type RemoteEnvironmentStatus =
 export type EnvironmentType =
   'PRODUCTION' | 'TEST' | 'DISASTER_RECOVERY' | 'OTHER'
 export type WorkspacePolicy = 'DEDICATED' | 'POOL'
+export type WorkspaceReuseStatus = 'READY' | 'CLEANUP_REQUIRED' | 'BLOCKED'
 export type WorkspaceInstanceStatus =
   | 'PROVISIONING'
   | 'AVAILABLE'
@@ -80,7 +82,6 @@ export interface Hospital {
   external_hospital_id: string
   feishu_record_id: string | null
   name: string
-  region: string | null
   source_status: string
   enabled: boolean
   remote_status: DirectoryRemoteStatus
@@ -110,14 +111,68 @@ export interface WorkspaceInstance {
   id: string
   pool_id: string | null
   dedicated_environment_id: string | null
+  assignment_type: 'POOL' | 'DEDICATED'
   vm_name: string
   status: WorkspaceInstanceStatus
+  reuse_status: WorkspaceReuseStatus
+  reuse_verified_at: string | null
   last_heartbeat_at: string | null
+  compatibility_configured: boolean
+  proxmox_configured: boolean
+  vm_ip_configured: boolean
+  guacamole_configured: boolean
   proxmox_status: string | null
   proxmox_status_reason: string | null
   proxmox_last_synced_at: string | null
   proxmox_last_error_at: string | null
   proxmox_last_error_code: string | null
+}
+
+export interface WorkspacePool {
+  id: string
+  name: string
+  pool_type: 'SHARED'
+  enabled: boolean
+  compatibility_configured: boolean
+  member_count: number
+  ready_member_count: number
+}
+
+export interface WorkspacePoolCreateInput {
+  name: string
+  pool_type?: 'SHARED'
+  /** Write-only compatibility input; never rendered back by the API. */
+  compatibility_key?: string | null
+}
+
+export interface WorkspacePoolPatchInput {
+  name?: string
+  compatibility_key?: string | null
+  enabled?: boolean
+}
+
+export interface WorkspaceInstanceCreateInput {
+  pool_id?: string | null
+  dedicated_environment_id?: string | null
+  proxmox_node: string
+  proxmox_vm_id: number
+  vm_name: string
+  compatibility_key?: string | null
+  vm_ip?: string | null
+  guacamole_connection_id?: string | null
+  status?: WorkspaceInstanceStatus
+}
+
+export type WorkspaceInstancePatchInput = Partial<
+  Omit<WorkspaceInstanceCreateInput, 'pool_id' | 'dedicated_environment_id'>
+> & {
+  pool_id?: string | null
+  dedicated_environment_id?: string | null
+}
+
+export interface WorkspaceReuseVerificationInput {
+  idempotency_key: string
+  confirmed: true
 }
 
 export interface WorkspaceLease {
@@ -133,6 +188,8 @@ export interface WorkspaceLease {
   last_activity_at: string | null
   released_at: string | null
   release_reason: string | null
+  /** Set while a user disconnect command is waiting for its witness event. */
+  disconnect_requested_at?: string | null
   version: number
   hospital_name?: string | null
   environment_name?: string | null
@@ -157,6 +214,10 @@ export interface LeaseRenewInput {
   duration_minutes: number
   idempotency_key: string
   expected_end_at?: string | null
+}
+
+export interface LeaseDisconnectInput {
+  idempotency_key: string
 }
 
 export interface GuacamoleLaunch {
@@ -203,7 +264,6 @@ export interface HospitalQuery {
   enabled?: boolean
   offset?: number
   limit?: number
-  region?: string
 }
 
 export interface HospitalPage {
@@ -223,6 +283,7 @@ export interface RemoteEnvironmentInput {
   vpn_entry?: string | null
   bastion_url?: string | null
   workspace_policy: WorkspacePolicy
+  workspace_pool_id?: string | null
   status: RemoteEnvironmentStatus
   instructions: string | null
 }
@@ -361,6 +422,22 @@ export interface PlatformApi {
     id: string,
     input: RemoteEnvironmentPatchInput,
   ): Promise<RemoteEnvironment>
+  listRemoteEnvironments?(query?: {
+    hospitalId?: string
+    status?: RemoteEnvironmentStatus
+    offset?: number
+    limit?: number
+  }): Promise<RemoteEnvironment[]>
+  listWorkspacePools?(query?: {
+    enabled?: boolean
+    offset?: number
+    limit?: number
+  }): Promise<WorkspacePool[]>
+  createWorkspacePool?(input: WorkspacePoolCreateInput): Promise<WorkspacePool>
+  updateWorkspacePool?(
+    id: string,
+    input: WorkspacePoolPatchInput,
+  ): Promise<WorkspacePool>
   listWorkspaceInstances(query?: {
     status?: WorkspaceInstanceStatus
     poolId?: string
@@ -368,12 +445,28 @@ export interface PlatformApi {
     offset?: number
     limit?: number
   }): Promise<WorkspaceInstance[]>
+  createWorkspaceInstance?(
+    input: WorkspaceInstanceCreateInput,
+  ): Promise<WorkspaceInstance>
+  updateWorkspaceInstance?(
+    id: string,
+    input: WorkspaceInstancePatchInput,
+  ): Promise<WorkspaceInstance>
+  refreshWorkspaceInstance?(id: string): Promise<WorkspaceInstance>
+  verifyWorkspaceReuse?(
+    id: string,
+    input: WorkspaceReuseVerificationInput,
+  ): Promise<WorkspaceInstance>
   acquireLease(
     environmentId: string,
     input: LeaseAcquireInput,
   ): Promise<WorkspaceLease>
   listMyLeases(offset?: number, limit?: number): Promise<WorkspaceLeasePage>
   renewLease(leaseId: string, input: LeaseRenewInput): Promise<WorkspaceLease>
+  disconnectLease(
+    leaseId: string,
+    input: LeaseDisconnectInput,
+  ): Promise<WorkspaceLease>
   releaseLease(leaseId: string): Promise<WorkspaceLease>
   launchLease(leaseId: string, idempotencyKey: string): Promise<GuacamoleLaunch>
   redeemBrowserLaunch(
@@ -381,7 +474,7 @@ export interface PlatformApi {
     redeemAttemptId?: string,
   ): Promise<void>
   reconnectBrowserSession(attemptId?: string): Promise<void>
-  openBrowserHandoff(): void
+  openBrowserHandoff(): Window | null
 }
 
 export const platformApi: PlatformApi & AdminPlatformApi = {
@@ -451,7 +544,6 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
         q: query.q,
         remote_status: query.remoteStatus,
         enabled: query.enabled,
-        region: query.region,
         offset: query.offset ?? 0,
         limit: query.limit ?? 20,
       }),
@@ -492,6 +584,43 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
       },
     ),
 
+  listRemoteEnvironments: (query = {}) =>
+    request<RemoteEnvironment[]>(
+      pathWithQuery('/api/v1/remote-environments', {
+        hospital_id: query.hospitalId,
+        status: query.status,
+        offset: query.offset ?? 0,
+        limit: query.limit ?? 100,
+      }),
+    ),
+
+  listWorkspacePools: (query = {}) =>
+    request<WorkspacePool[]>(
+      pathWithQuery('/api/v1/workspace-pools', {
+        enabled: query.enabled,
+        offset: query.offset ?? 0,
+        limit: query.limit ?? 100,
+      }),
+    ),
+
+  createWorkspacePool: (input) =>
+    request<WorkspacePool>('/api/v1/workspace-pools', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...input,
+        pool_type: input.pool_type ?? 'SHARED',
+      }),
+    }),
+
+  updateWorkspacePool: (id, input) =>
+    request<WorkspacePool>(
+      `/api/v1/workspace-pools/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(input),
+      },
+    ),
+
   listWorkspaceInstances: (query = {}) =>
     request<WorkspaceInstance[]>(
       pathWithQuery('/api/v1/workspace-instances', {
@@ -501,6 +630,30 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
         offset: query.offset ?? 0,
         limit: query.limit ?? 100,
       }),
+    ),
+
+  createWorkspaceInstance: (input) =>
+    request<WorkspaceInstance>('/api/v1/workspace-instances', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  updateWorkspaceInstance: (id, input) =>
+    request<WorkspaceInstance>(
+      `/api/v1/workspace-instances/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify(input) },
+    ),
+
+  refreshWorkspaceInstance: (id) =>
+    request<WorkspaceInstance>(
+      `/api/v1/workspace-instances/${encodeURIComponent(id)}/proxmox-refresh`,
+      { method: 'POST' },
+    ),
+
+  verifyWorkspaceReuse: (id, input) =>
+    request<WorkspaceInstance>(
+      `/api/v1/workspace-instances/${encodeURIComponent(id)}/reuse-verifications`,
+      { method: 'POST', body: JSON.stringify(input) },
     ),
 
   acquireLease: (environmentId, input) =>
@@ -517,6 +670,12 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
   renewLease: (leaseId, input) =>
     request<WorkspaceLease>(
       `/api/v1/leases/${encodeURIComponent(leaseId)}/renew`,
+      { method: 'POST', body: JSON.stringify(input) },
+    ),
+
+  disconnectLease: (leaseId, input) =>
+    request<WorkspaceLease>(
+      `/api/v1/leases/${encodeURIComponent(leaseId)}/disconnect`,
       { method: 'POST', body: JSON.stringify(input) },
     ),
 
@@ -590,9 +749,47 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
       { method: 'POST', body: JSON.stringify(input) },
     ),
 
+  getReleaseRecovery: (leaseId) =>
+    request<AdminReleaseRecovery>(
+      `/api/v1/admin/workspace-leases/${encodeURIComponent(leaseId)}/release-recovery`,
+    ),
+
+  retryReleaseRecovery: (leaseId, input) =>
+    request<AdminReleaseRecovery>(
+      `/api/v1/admin/workspace-leases/${encodeURIComponent(leaseId)}/release-recovery/retry`,
+      { method: 'POST', body: JSON.stringify(input) },
+    ),
+
   openBrowserHandoff: () => {
-    if (typeof window !== 'undefined')
-      window.location.assign('/v1/browser/handoff')
+    if (typeof window === 'undefined') return null
+    // Guacamole's SPA stores its bearer token in origin-scoped localStorage.
+    // A new lease must not inherit a token bound to a revoked ticket.  This is
+    // intentionally limited to the known Guacamole key; HttpOnly cookies are
+    // still managed exclusively by the Gateway and are never exposed here.
+    try {
+      window.localStorage.removeItem('GUAC_AUTH_TOKEN')
+    } catch {
+      // Storage may be unavailable in hardened/private browser contexts.  The
+      // Gateway handoff remains authoritative and will fail closed if needed.
+    }
+    // Keep the WindowProxy so the workspace can offer a deterministic
+    // "return" action. Detach the opener immediately after opening so the
+    // handoff page cannot retain a reverse-tabnabbing reference.
+    const handoff = window.open(
+      '/v1/browser/handoff',
+      `remote-ops-guacamole-${createUuid()}`,
+    )
+    if (handoff) {
+      try {
+        handoff.opener = null
+      } catch {
+        return handoff
+      }
+      return handoff
+    }
+    // Popup blockers must not leave the user without a usable connection.
+    window.location.assign('/v1/browser/handoff')
+    return null
   },
 }
 

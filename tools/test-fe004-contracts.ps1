@@ -23,6 +23,7 @@ $platform = Read-Repo 'frontend/src/api/platform.ts'
 $health = Read-Repo 'frontend/src/api/health.ts'
 $preflight = Read-Repo 'deploy/p2-003/scripts/ubuntu-preflight.sh'
 $validate = Read-Repo 'deploy/p2-003/scripts/ubuntu-validate.sh'
+$packageBuilder = Read-Repo 'tools/build-p2-003-package.ps1'
 
 Require $env '(?m)^FRONTEND_IMAGE=remote-ops/frontend:REPLACE_WITH_FROZEN_IMAGE_TAG$' 'FRONTEND_IMAGE placeholder'
 Require $env '(?m)^FRONTEND_BIND_PORT=8088$' 'frontend loopback port placeholder'
@@ -48,6 +49,14 @@ Require $validate 'if \(\( frontend_enabled \)\)' 'runtime frontend conditional 
 Require $validate 'assert_runtime_image_provenance frontend "\$frontend_id" FRONTEND_IMAGE' 'runtime frontend provenance'
 Require $validate 'assert_loopback_port frontend 8080 "\$frontend_bind_port"' 'runtime frontend loopback port'
 Require $validate 'frontend host HTTP health check failed' 'runtime frontend static health check'
+Require $packageBuilder "ADR-0050-\*\.md" 'r4 ADR included in FE-004 package'
+Require $packageBuilder "FE-004D-\*\.md" 'r4 company supplement included in FE-004 package'
+$r4Supplements = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/development') -Filter 'FE-004D-*.md' -File)
+if ($r4Supplements.Count -ne 1) { throw 'FE-004D company supplement must have exactly one tracked candidate' }
+$tracked = & git -C $repo ls-files --error-unmatch -- $r4Supplements[0].FullName.Substring($repo.Length + 1) 2>$null
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($tracked)) {
+    throw 'FE-004D company supplement is not tracked'
+}
 
 Write-Output 'RESULT: PASS'
 Write-Output 'CHECK: FE-004 static deployment contracts'

@@ -29,7 +29,6 @@ class Settings(BaseSettings):
             "record_id": "record_id",
             "external_hospital_id": "external_hospital_id",
             "name": "name",
-            "region": "region",
             "source_status": "source_status",
             "source_updated_at": "source_updated_at",
         }
@@ -62,6 +61,7 @@ class Settings(BaseSettings):
     admin_feishu_user_ids: list[str] = []
     workspace_lease_ttl_seconds: int = Field(default=14_400, ge=60, le=86_400)
     workspace_disconnect_grace_seconds: int = Field(default=900, ge=60, le=86_400)
+    workspace_expiry_scan_interval_seconds: int = Field(default=5, ge=1, le=3600)
     workspace_renewal_max_seconds: int = Field(default=86_400, ge=60, le=172_800)
     proxmox_api_base_url: AnyHttpUrl | None = None
     proxmox_api_token: SecretStr | None = None
@@ -70,7 +70,11 @@ class Settings(BaseSettings):
     # harmless no-op; a configured provider fails closed when the file is
     # missing or unreadable.
     proxmox_ca_cert_file: str | None = None
-    proxmox_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
+    # A single read-only provider call is never allowed to wait longer than
+    # ten seconds. The orchestration layer supplies the smaller remaining
+    # value when a bounded refresh budget is in effect.
+    proxmox_timeout_seconds: float = Field(default=5.0, gt=0, le=10)
+    proxmox_refresh_budget_seconds: float = Field(default=20.0, gt=0, le=20)
     proxmox_snapshot_max_age_seconds: int = Field(default=900, ge=1, le=86_400)
     guacamole_event_key: SecretStr | None = None
     # Gateway->API authorize/commit control-plane secret.  It is deliberately

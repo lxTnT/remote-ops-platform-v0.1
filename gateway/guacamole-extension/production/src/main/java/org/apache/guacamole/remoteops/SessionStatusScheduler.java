@@ -45,4 +45,8 @@ final class SessionStatusScheduler {
     int activeCount() {
         return checks.size();
     }
+
+    synchronized boolean isClosed(UUID tunnelId) {
+        return closed.containsKey(tunnelId);
+    }
 }

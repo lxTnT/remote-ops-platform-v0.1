@@ -135,6 +135,14 @@ class WorkspaceInstanceStatus(str, Enum):
     ERROR = "ERROR"
 
 
+class WorkspaceReuseStatus(str, Enum):
+    """Human-confirmed readiness of a reusable pool member."""
+
+    READY = "READY"
+    CLEANUP_REQUIRED = "CLEANUP_REQUIRED"
+    BLOCKED = "BLOCKED"
+
+
 class ProxmoxStatus(str, Enum):
     """The last status observed from the read-only Proxmox API."""
 
@@ -365,7 +373,12 @@ class WorkspacePool(TimestampMixin, Base):
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     pool_type: Mapped[str] = mapped_column(String(32), nullable=False, default="SHARED")
     compatibility_key: Mapped[str | None] = mapped_column(String(255))
-    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="1")
+    # New pools are deliberately dark until an administrator verifies at least
+    # one reusable member. Existing rows keep their stored value during the
+    # additive migration.
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
 
     remote_environments: Mapped[list[RemoteEnvironment]] = relationship(
         back_populates="workspace_pool"
@@ -481,6 +494,22 @@ class WorkspaceInstance(TimestampMixin, Base):
         nullable=False,
         default=WorkspaceInstanceStatus.PROVISIONING,
     )
+    reuse_status: Mapped[WorkspaceReuseStatus] = mapped_column(
+        SAEnum(
+            WorkspaceReuseStatus,
+            name="workspace_reuse_status",
+            native_enum=True,
+            create_constraint=True,
+        ),
+        nullable=False,
+        default=WorkspaceReuseStatus.READY,
+        server_default="READY",
+    )
+    reuse_verified_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    reuse_verified_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDBinary(), ForeignKey("users.id", name="fk_workspace_instances_reuse_verified_by")
+    )
+    reuse_verification_key_hash: Mapped[str | None] = mapped_column(String(64))
     last_heartbeat_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
     # These fields are an external observation cache.  They are deliberately
     # separate from ``status``, which remains owned by the lease state machine.
@@ -567,10 +596,23 @@ class WorkspaceLease(TimestampMixin, Base):
     last_activity_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
     released_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
     release_reason: Mapped[str | None] = mapped_column(String(500))
+    # A user disconnect is a durable control request, not a lease state.  The
+    # timestamp remains visible until a later connect starts a new tunnel so a
+    # refreshed browser can render "断开中" without relying on a Window handle.
+    disconnect_requested_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    disconnect_request_key_hash: Mapped[str | None] = mapped_column(String(64))
     force_release_requested: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="0"
     )
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    # Monotonic fence for the currently active release transition.  Older
+    # leases may remain NULL until their next release; this keeps the
+    # migration additive while allowing the completion gate to distinguish
+    # current revokes from historical housekeeping.
+    release_generation: Mapped[int | None] = mapped_column(Integer)
+    # Last administrator retry key for the active release generation.  The
+    # key is a digest only; raw idempotency values never enter persistence.
+    release_retry_key_hash: Mapped[str | None] = mapped_column(String(64))
 
     workspace_instance: Mapped[WorkspaceInstance] = relationship(back_populates="leases")
     remote_environment: Mapped[RemoteEnvironment] = relationship(back_populates="leases")
@@ -646,6 +688,33 @@ class WorkspaceLeaseRenewal(Base):
     )
 
     lease: Mapped[WorkspaceLease] = relationship(back_populates="renewal_records")
+
+
+class WorkspaceLeaseReleaseRetry(Base):
+    """Durable idempotency outcomes for administrator release recovery."""
+
+    __tablename__ = "workspace_lease_release_retries"
+    __table_args__ = table_args(
+        UniqueConstraint(
+            "lease_id", "idempotency_key_hash", name="uq_workspace_lease_release_retry_key"
+        ),
+        Index("ix_workspace_lease_release_retries_lease_id", "lease_id"),
+        Index("ix_workspace_lease_release_retries_created_at", "created_at"),
+    )
+
+    id = uuid_column()
+    lease_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        nullable=False,
+    )
+    idempotency_key_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    release_generation: Mapped[int | None] = mapped_column(Integer)
+    rearmed_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=CurrentTimestamp6()
+    )
 
 
 class WorkspaceLeaseAcquisition(Base):
@@ -803,6 +872,13 @@ class GuacamoleRevokeOutbox(Base):
         DATETIME(fsp=6), nullable=False, default=utcnow, server_default=CurrentTimestamp6()
     )
     delivered_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    # A revoke is counted by a release only when it belongs to that release's
+    # durable fence.  Existing rows default to historical housekeeping.
+    required_for_release: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    release_generation: Mapped[int | None] = mapped_column(Integer)
+    rearm_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
 
 class P2_003EReadinessGate(Base):
@@ -987,9 +1063,11 @@ __all__ = [
     "P2_003EReadinessGate",
     "WorkspaceInstance",
     "WorkspaceInstanceStatus",
+    "WorkspaceReuseStatus",
     "WorkspaceLeaseAcquisition",
     "WorkspaceLease",
     "WorkspaceLeaseRenewal",
+    "WorkspaceLeaseReleaseRetry",
     "WorkspaceLeaseSlot",
     "WorkspaceLeaseStatus",
     "WorkspacePool",

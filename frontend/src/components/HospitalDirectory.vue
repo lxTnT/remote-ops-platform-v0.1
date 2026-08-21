@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-self-closing */
-import { ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 
 import {
   type CurrentUser,
@@ -22,7 +22,6 @@ const props = defineProps<{
 
 const pageSize = 20
 const query = ref('')
-const region = ref('')
 const selectedStatus = ref<DirectoryRemoteStatus | ''>('')
 const offset = ref(0)
 const lastRequestedOffset = ref(0)
@@ -33,12 +32,41 @@ const total = ref(0)
 const pageLoading = ref(false)
 const pageError = ref('')
 const pageNotice = ref('')
+let requestSequence = 0
+let activeLoadCount = 0
 
 const statusLabels: Record<DirectoryRemoteStatus, string> = {
   UNCONFIGURED: '未接入',
   CONFIGURING: '配置中',
   ENABLED: '已接入',
   PAUSED: '已暂停',
+}
+
+function readUrlState(): void {
+  if (typeof window === 'undefined') return
+  const params = new URLSearchParams(window.location.search)
+  query.value = params.get('q') ?? ''
+  const status = params.get('remote_status') as DirectoryRemoteStatus | null
+  selectedStatus.value = status && status in statusLabels ? status : ''
+  const parsedOffset = Number.parseInt(params.get('offset') ?? '0', 10)
+  offset.value =
+    Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0
+}
+
+function writeUrlState(nextOffset: number): void {
+  if (typeof window === 'undefined') return
+  const params = new URLSearchParams()
+  if (query.value.trim()) params.set('q', query.value.trim())
+  if (props.user.role === 'ADMIN' && selectedStatus.value) {
+    params.set('remote_status', selectedStatus.value)
+  }
+  if (nextOffset > 0) params.set('offset', String(nextOffset))
+  const search = params.toString()
+  window.history.pushState(
+    {},
+    '',
+    `${window.location.pathname}${search ? `?${search}` : ''}`,
+  )
 }
 
 function formatDate(value: string | null): string {
@@ -49,24 +77,32 @@ function statusLabel(status: DirectoryRemoteStatus): string {
   return statusLabels[status]
 }
 
-async function load(requestedOffset = offset.value) {
+async function load(
+  requestedOffset = offset.value,
+  allowConcurrent = false,
+): Promise<void> {
+  if (pageLoading.value && !allowConcurrent) return
+  const requestId = ++requestSequence
+  activeLoadCount += 1
   lastRequestedOffset.value = requestedOffset
   const hasVisiblePage = hospitals.value.length > 0
   if (!hasVisiblePage && requestedOffset === 0) state.value = 'loading'
   pageLoading.value = true
   pageError.value = ''
   pageNotice.value = ''
+  const requestQuery = query.value.trim() || undefined
+  const requestStatus =
+    props.user.role === 'ADMIN' && selectedStatus.value
+      ? selectedStatus.value
+      : undefined
   try {
     const result = await props.api.listHospitals({
-      q: query.value.trim() || undefined,
-      remoteStatus:
-        props.user.role === 'ADMIN' && selectedStatus.value
-          ? selectedStatus.value
-          : undefined,
-      region: region.value.trim() || undefined,
+      q: requestQuery,
+      remoteStatus: requestStatus,
       offset: requestedOffset,
       limit: pageSize,
     })
+    if (requestId !== requestSequence) return
     if (requestedOffset > 0 && result.items.length === 0) {
       total.value = result.total
       pageNotice.value = '已到目录最后一页，当前页数据已保留。'
@@ -78,6 +114,7 @@ async function load(requestedOffset = offset.value) {
     total.value = result.total
     state.value = 'ready'
   } catch (error) {
+    if (requestId !== requestSequence) return
     const message = safeErrorMessage(error, '医院目录加载失败')
     if (hasVisiblePage) {
       pageError.value = message
@@ -87,21 +124,45 @@ async function load(requestedOffset = offset.value) {
       errorMessage.value = message
     }
   } finally {
-    pageLoading.value = false
+    activeLoadCount -= 1
+    if (activeLoadCount === 0) pageLoading.value = false
   }
 }
 
 function search() {
+  if (pageLoading.value) return
+  writeUrlState(0)
   void load(0)
 }
 
 function changePage(delta: number) {
-  void load(Math.max(0, offset.value + delta * pageSize))
+  if (pageLoading.value) return
+  const nextOffset = Math.max(0, offset.value + delta * pageSize)
+  writeUrlState(nextOffset)
+  void load(nextOffset)
+}
+
+function clearSearch(): void {
+  if (pageLoading.value) return
+  query.value = ''
+  selectedStatus.value = ''
+  writeUrlState(0)
+  void load(0)
 }
 
 const totalPages = () => Math.max(1, Math.ceil(total.value / pageSize))
 
-void load()
+function handlePopState() {
+  readUrlState()
+  void load(offset.value, true)
+}
+
+onMounted(() => {
+  readUrlState()
+  void load(offset.value)
+  window.addEventListener('popstate', handlePopState)
+})
+onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
 </script>
 
 <template>
@@ -121,9 +182,10 @@ void load()
 
     <form class="toolbar" @submit.prevent="search">
       <label class="search-field">
-        <span>搜索医院名称或唯一标识</span>
+        <span>搜索医院名称</span>
         <input
           v-model="query"
+          :disabled="pageLoading"
           type="search"
           placeholder="输入关键词"
           maxlength="128"
@@ -131,7 +193,11 @@ void load()
       </label>
       <label v-if="user.role === 'ADMIN'" class="filter-field">
         <span>远程接入状态</span>
-        <select v-model="selectedStatus" @change="search">
+        <select
+          v-model="selectedStatus"
+          :disabled="pageLoading"
+          @change="search"
+        >
           <option value="">全部状态</option>
           <option
             v-for="(label, status) in statusLabels"
@@ -142,16 +208,9 @@ void load()
           </option>
         </select>
       </label>
-      <label class="filter-field">
-        <span>区域</span>
-        <input
-          v-model="region"
-          type="search"
-          placeholder="输入区域名称"
-          maxlength="128"
-        />
-      </label>
-      <button class="primary-button" type="submit">搜索</button>
+      <button class="primary-button" type="submit" :disabled="pageLoading">
+        {{ pageLoading ? '搜索中…' : '搜索' }}
+      </button>
     </form>
 
     <div v-if="pageError" class="notice error-notice" role="alert">
@@ -159,6 +218,7 @@ void load()
       <button
         class="secondary-button"
         type="button"
+        :disabled="pageLoading"
         @click="load(lastRequestedOffset)"
       >
         重试当前页
@@ -189,8 +249,8 @@ void load()
       v-else-if="hospitals.length === 0"
       title="没有匹配的医院"
       message="请调整搜索条件，或等待管理员完成远程环境配置。"
-      action-label="重新加载"
-      @retry="load"
+      :action-label="query || selectedStatus ? '清除条件' : '重新加载'"
+      @retry="query || selectedStatus ? clearSearch() : load()"
     />
 
     <div v-else class="hospital-grid">
@@ -217,10 +277,6 @@ void load()
           <div>
             <dt>唯一标识</dt>
             <dd>{{ hospital.external_hospital_id }}</dd>
-          </div>
-          <div>
-            <dt>区域</dt>
-            <dd>{{ hospital.region || '未提供' }}</dd>
           </div>
           <div>
             <dt>最近同步</dt>

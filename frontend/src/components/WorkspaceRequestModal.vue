@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-self-closing */
-import { reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 
 import type {
   PlatformApi,
@@ -13,6 +13,7 @@ import {
   workspaceErrorMessage,
 } from '@/workspaceFlow'
 import { createUuid } from '@/uuid'
+import { navigate } from '@/router'
 
 const props = defineProps<{
   api: PlatformApi
@@ -22,7 +23,17 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: []
   acquired: [lease: WorkspaceLease]
+  opened: [lease: WorkspaceLease]
+  released: [lease: WorkspaceLease]
 }>()
+
+type RequestState =
+  | 'EDITING'
+  | 'ACQUIRING'
+  | 'LEASE_ACQUIRED'
+  | 'CONNECTING'
+  | 'OPENED'
+  | 'CONNECT_FAILED'
 
 const form = reactive({
   reason: '',
@@ -31,46 +42,153 @@ const form = reactive({
 })
 const acquireKey = createIdempotencyKey('lease-acquire')
 const launchKey = createUuid()
-const submitting = ref(false)
+const requestState = ref<RequestState>('EDITING')
+const lease = ref<WorkspaceLease | null>(null)
 const errorMessage = ref('')
+const dialog = ref<HTMLElement | null>(null)
+const submitting = computed(
+  () =>
+    requestState.value === 'ACQUIRING' || requestState.value === 'CONNECTING',
+)
 
-async function submit() {
+const stateMessage: Record<Exclude<RequestState, 'EDITING'>, string> = {
+  ACQUIRING: '正在确认工作空间状态',
+  LEASE_ACQUIRED: '租约已取得，正在准备远程桌面连接。',
+  CONNECTING: '正在连接远程桌面，请稍候。',
+  OPENED: '工作空间已在新标签页打开。',
+  CONNECT_FAILED:
+    '租约已保留但连接未完成，可以重试连接，或前往“我的会话”处理该租约。',
+}
+
+async function connect(): Promise<void> {
+  if (!lease.value) return
+  requestState.value = 'CONNECTING'
+  errorMessage.value = ''
+  try {
+    await enterWorkspace(props.api, lease.value, launchKey)
+    requestState.value = 'OPENED'
+    emit('opened', lease.value)
+    // The parent owns the v-if and receives close only after the handoff is
+    // complete, so the request dialog is actually unmounted on success.
+    emit('close')
+  } catch (error) {
+    requestState.value = 'CONNECT_FAILED'
+    errorMessage.value = workspaceErrorMessage(error)
+  }
+}
+
+async function submit(): Promise<void> {
+  // A failed handoff must never acquire a second lease. It reuses the same
+  // lease and operation key until the handoff succeeds or the user releases it.
+  if (lease.value) {
+    await connect()
+    return
+  }
   const reason = form.reason.trim()
   if (!reason) {
     errorMessage.value = '请填写使用原因。'
     return
   }
-  submitting.value = true
+  requestState.value = 'ACQUIRING'
   errorMessage.value = ''
   try {
-    const lease = await props.api.acquireLease(props.environment.id, {
+    const acquired = await props.api.acquireLease(props.environment.id, {
       duration_minutes: form.durationMinutes,
       idempotency_key: acquireKey,
       reason,
       ticket_no: form.ticketNo.trim() || null,
     })
-    emit('acquired', lease)
-    await enterWorkspace(props.api, lease, launchKey)
+    lease.value = acquired
+    requestState.value = 'LEASE_ACQUIRED'
+    emit('acquired', acquired)
+    await connect()
   } catch (error) {
+    requestState.value = lease.value ? 'CONNECT_FAILED' : 'EDITING'
     errorMessage.value = workspaceErrorMessage(error)
-  } finally {
-    submitting.value = false
   }
 }
+
+async function releaseAcquiredLease(): Promise<void> {
+  if (!lease.value || submitting.value) return
+  requestState.value = 'CONNECTING'
+  errorMessage.value = ''
+  try {
+    const released = await props.api.releaseLease(lease.value.id)
+    emit('released', released)
+    emit('close')
+  } catch (error) {
+    requestState.value = 'CONNECT_FAILED'
+    errorMessage.value = workspaceErrorMessage(error)
+  }
+}
+
+function close(): void {
+  if (submitting.value) return
+  emit('close')
+}
+
+function goToSessions(): void {
+  if (submitting.value) return
+  emit('close')
+  navigate({ name: 'sessions' })
+}
+
+function handleDialogKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    close()
+    return
+  }
+  if (event.key !== 'Tab' || !dialog.value) return
+  const controls = Array.from(
+    dialog.value.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled])',
+    ),
+  )
+  if (!controls.length) return
+  const first = controls[0]
+  const last = controls[controls.length - 1]
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault()
+    last.focus()
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault()
+    first.focus()
+  }
+}
+
+onMounted(async () => {
+  await nextTick()
+  dialog.value
+    ?.querySelector<HTMLElement>('textarea, input, select, button')
+    ?.focus()
+})
 </script>
 
 <template>
   <div class="modal-backdrop" role="presentation">
     <section
+      ref="dialog"
       class="modal-card workspace-request-modal"
       role="dialog"
       aria-modal="true"
       aria-labelledby="workspace-request-title"
+      @keydown="handleDialogKeydown"
     >
       <div class="panel-heading">
         <div>
           <p class="eyebrow">工作空间申请</p>
           <h2 id="workspace-request-title">{{ environment.name }}</h2>
+          <p
+            v-if="requestState !== 'EDITING'"
+            class="notice"
+            :class="{ 'error-notice': requestState === 'CONNECT_FAILED' }"
+            role="status"
+            aria-live="polite"
+            data-testid="workspace-request-status"
+          >
+            {{ stateMessage[requestState] }}
+          </p>
           <p class="muted">
             申请成功后将进入受控远程桌面；VPN、堡垒机和资产选择仍在医院环境内完成。
           </p>
@@ -80,7 +198,7 @@ async function submit() {
           type="button"
           aria-label="关闭"
           :disabled="submitting"
-          @click="emit('close')"
+          @click="close"
         >
           ×
         </button>
@@ -95,15 +213,24 @@ async function submit() {
             maxlength="500"
             required
             placeholder="例如：处理医院报修或执行计划内巡检"
+            :disabled="requestState !== 'EDITING'"
           />
         </label>
         <label>
           工单号（可选）
-          <input v-model="form.ticketNo" maxlength="128" autocomplete="off" />
+          <input
+            v-model="form.ticketNo"
+            maxlength="128"
+            autocomplete="off"
+            :disabled="requestState !== 'EDITING'"
+          />
         </label>
         <label>
           预计时长
-          <select v-model.number="form.durationMinutes">
+          <select
+            v-model.number="form.durationMinutes"
+            :disabled="requestState !== 'EDITING'"
+          >
             <option :value="30">30 分钟</option>
             <option :value="60">1 小时</option>
             <option :value="120">2 小时</option>
@@ -111,7 +238,12 @@ async function submit() {
             <option :value="480">8 小时</option>
           </select>
         </label>
-        <p v-if="errorMessage" class="form-error" role="alert">
+        <p
+          v-if="errorMessage"
+          class="form-error"
+          role="alert"
+          data-testid="workspace-connection-failure"
+        >
           {{ errorMessage }}
         </p>
         <div class="form-actions">
@@ -119,12 +251,38 @@ async function submit() {
             class="secondary-button"
             type="button"
             :disabled="submitting"
-            @click="emit('close')"
+            @click="close"
           >
-            取消
+            {{ lease ? '关闭（租约仍保留）' : '取消' }}
+          </button>
+          <button
+            v-if="requestState === 'CONNECT_FAILED'"
+            class="secondary-button danger-button"
+            type="button"
+            :disabled="submitting"
+            @click="releaseAcquiredLease"
+          >
+            释放租约
+          </button>
+          <button
+            v-if="requestState === 'CONNECT_FAILED'"
+            class="secondary-button"
+            type="button"
+            :disabled="submitting"
+            @click="goToSessions"
+          >
+            前往我的会话
           </button>
           <button class="primary-button" type="submit" :disabled="submitting">
-            {{ submitting ? '申请并连接中…' : '申请并进入工作空间' }}
+            {{
+              requestState === 'CONNECT_FAILED'
+                ? '重试连接'
+                : requestState === 'ACQUIRING'
+                  ? '申请中…'
+                  : requestState === 'CONNECTING'
+                    ? '连接中…'
+                    : '申请并进入工作空间'
+            }}
           </button>
         </div>
       </form>

@@ -1,15 +1,19 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import type { CurrentUser, PlatformApi, WorkspaceLease } from '@/api/platform'
 import StatePanel from '@/components/StatePanel.vue'
 import { formatApiDateTime, parseApiDateTime } from '@/dateTime'
 import {
   clearRememberedLease,
+  closeHandoffWindow,
+  clearDisconnectOperationKey,
   clearEnterOperationKey,
   createIdempotencyKey,
   enterWorkspace,
+  getOrCreateDisconnectOperationKey,
   getOrCreateEnterOperationKey,
+  getHandoffLeaseIds,
   getRememberedLeaseId,
   workspaceErrorMessage,
 } from '@/workspaceFlow'
@@ -26,8 +30,20 @@ const total = ref(0)
 const state = ref<'loading' | 'ready' | 'error'>('loading')
 const errorMessage = ref('')
 const actionError = ref('')
+const actionNotice = ref('')
+const connectionFailureLeaseId = ref<string | null>(null)
+const refreshing = ref(false)
+const requestInFlight = ref(false)
 const working = ref(new Set<string>())
 const rememberedLeaseId = ref<string | null>(getRememberedLeaseId())
+const handoffLeaseIds = ref(new Set<string>(getHandoffLeaseIds()))
+const releasePending = ref<WorkspaceLease | null>(null)
+const releaseDialog = ref<HTMLElement | null>(null)
+const disconnectPending = ref<WorkspaceLease | null>(null)
+const disconnectDialog = ref<HTMLElement | null>(null)
+let releaseReturnFocus: HTMLElement | null = null
+let disconnectReturnFocus: HTMLElement | null = null
+let refreshTimer: ReturnType<typeof setInterval> | null = null
 
 const hasActiveLeases = computed(() =>
   leases.value.some((lease) =>
@@ -53,7 +69,13 @@ function duration(lease: WorkspaceLease): string {
   return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分钟`
 }
 
-function statusLabel(status: WorkspaceLease['status']): string {
+function statusLabel(lease: WorkspaceLease): string {
+  if (lease.status === 'RELEASING' && !lease.disconnect_requested_at) {
+    return '释放中（自动清理）'
+  }
+  if (lease.status === 'RELEASING' && lease.disconnect_requested_at) {
+    return '释放中（等待断开）'
+  }
   return {
     LEASED: '已占用',
     IN_USE: '连接中',
@@ -62,11 +84,33 @@ function statusLabel(status: WorkspaceLease['status']): string {
     RELEASED: '已释放',
     EXPIRED: '已过期',
     FORCE_RELEASED: '已被管理员释放',
-  }[status]
+  }[lease.status]
 }
 
 function canEnter(lease: WorkspaceLease): boolean {
-  return ['LEASED', 'IN_USE', 'DISCONNECTED'].includes(lease.status)
+  return (
+    ['LEASED', 'IN_USE', 'DISCONNECTED'].includes(lease.status) &&
+    !isDisconnecting(lease)
+  )
+}
+
+function isDisconnecting(lease: WorkspaceLease): boolean {
+  return Boolean(lease.disconnect_requested_at)
+}
+
+function canDisconnect(lease: WorkspaceLease): boolean {
+  return lease.status === 'IN_USE' && !isDisconnecting(lease)
+}
+
+function canRelease(lease: WorkspaceLease): boolean {
+  return ['LEASED', 'DISCONNECTED'].includes(lease.status)
+}
+
+function canRenew(lease: WorkspaceLease): boolean {
+  return (
+    !isDisconnecting(lease) &&
+    ['LEASED', 'IN_USE', 'DISCONNECTED'].includes(lease.status)
+  )
 }
 
 const pageNumber = computed(() => Math.floor(offset.value / pageSize) + 1)
@@ -78,23 +122,63 @@ const pageSummary = computed(
   () => `共 ${total.value} 条，第 ${pageNumber.value} / ${pageCount.value} 页`,
 )
 
+function updateLifecycleNotice(
+  previous: WorkspaceLease[],
+  next: WorkspaceLease[],
+) {
+  const nextById = new Map(next.map((lease) => [lease.id, lease]))
+  for (const before of previous) {
+    const after = nextById.get(before.id)
+    if (!after) continue
+    if (
+      before.disconnect_requested_at &&
+      !after.disconnect_requested_at &&
+      after.status === 'DISCONNECTED'
+    ) {
+      actionNotice.value = '远程桌面已断开，租约仍保留，可按需重连。'
+      return
+    }
+    if (
+      before.status === 'RELEASING' &&
+      ['RELEASED', 'FORCE_RELEASED'].includes(after.status)
+    ) {
+      actionNotice.value = '工作空间已释放。'
+      return
+    }
+  }
+}
+
 async function load(requestedOffset = offset.value) {
-  state.value = 'loading'
+  if (requestInFlight.value) return
+  requestInFlight.value = true
+  const hasVisibleLeases = leases.value.length > 0
+  if (!hasVisibleLeases) state.value = 'loading'
+  else refreshing.value = true
   errorMessage.value = ''
   try {
     const page = await props.api.listMyLeases(requestedOffset, pageSize)
+    updateLifecycleNotice(leases.value, page.items)
     leases.value = page.items
     offset.value = page.offset
     total.value = page.total
     state.value = 'ready'
+    actionError.value = ''
   } catch (error) {
-    state.value = 'error'
-    errorMessage.value = workspaceErrorMessage(error)
+    const message = workspaceErrorMessage(error)
+    if (hasVisibleLeases) actionError.value = message
+    else {
+      state.value = 'error'
+      errorMessage.value = message
+    }
+  } finally {
+    refreshing.value = false
+    requestInFlight.value = false
   }
 }
 
 function changePage(nextOffset: number) {
   if (
+    requestInFlight.value ||
     nextOffset < 0 ||
     nextOffset >= total.value ||
     nextOffset === offset.value
@@ -110,17 +194,25 @@ function setWorking(leaseId: string, value: boolean) {
   working.value = next
 }
 
+function syncHandoffLeaseIds(): void {
+  handoffLeaseIds.value = new Set(getHandoffLeaseIds())
+}
+
 async function enter(lease: WorkspaceLease) {
   if (!canEnter(lease) || working.value.has(lease.id)) return
   setWorking(lease.id, true)
   actionError.value = ''
+  actionNotice.value = ''
   try {
     await enterWorkspace(
       props.api,
       lease,
       getOrCreateEnterOperationKey(lease.id),
     )
+    syncHandoffLeaseIds()
+    connectionFailureLeaseId.value = null
   } catch (error) {
+    connectionFailureLeaseId.value = lease.id
     actionError.value = workspaceErrorMessage(error)
   } finally {
     setWorking(lease.id, false)
@@ -128,7 +220,7 @@ async function enter(lease: WorkspaceLease) {
 }
 
 async function renew(lease: WorkspaceLease) {
-  if (working.value.has(lease.id)) return
+  if (isDisconnecting(lease) || working.value.has(lease.id)) return
   setWorking(lease.id, true)
   actionError.value = ''
   try {
@@ -139,6 +231,8 @@ async function renew(lease: WorkspaceLease) {
     leases.value = leases.value.map((item) =>
       item.id === updated.id ? { ...item, ...updated } : item,
     )
+    await load(offset.value)
+    actionNotice.value = '工作空间租约已续用 4 小时。'
   } catch (error) {
     actionError.value = workspaceErrorMessage(error)
   } finally {
@@ -147,19 +241,103 @@ async function renew(lease: WorkspaceLease) {
 }
 
 async function release(lease: WorkspaceLease) {
-  if (working.value.has(lease.id)) return
-  if (!window.confirm('确认释放当前工作空间？正在进行的远程操作可能会中断。'))
+  if (!canRelease(lease) || working.value.has(lease.id)) return
+  releaseReturnFocus = document.activeElement as HTMLElement | null
+  releasePending.value = lease
+  await nextTick()
+  releaseDialog.value?.querySelector<HTMLElement>('button')?.focus()
+}
+
+async function disconnect(lease: WorkspaceLease) {
+  if (!canDisconnect(lease) || working.value.has(lease.id)) return
+  disconnectReturnFocus = document.activeElement as HTMLElement | null
+  disconnectPending.value = lease
+  await nextTick()
+  disconnectDialog.value?.querySelector<HTMLElement>('button')?.focus()
+}
+
+function cancelRelease(): void {
+  releasePending.value = null
+  void nextTick(() => {
+    releaseReturnFocus?.focus()
+    releaseReturnFocus = null
+  })
+}
+
+function handleReleaseDialogKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    cancelRelease()
     return
+  }
+  if (event.key !== 'Tab' || !releaseDialog.value) return
+  const controls = Array.from(
+    releaseDialog.value.querySelectorAll<HTMLElement>('button:not([disabled])'),
+  )
+  if (!controls.length) return
+  const first = controls[0]
+  const last = controls[controls.length - 1]
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault()
+    last.focus()
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault()
+    first.focus()
+  }
+}
+
+function cancelDisconnect(): void {
+  disconnectPending.value = null
+  void nextTick(() => {
+    disconnectReturnFocus?.focus()
+    disconnectReturnFocus = null
+  })
+}
+
+function handleDisconnectDialogKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    cancelDisconnect()
+    return
+  }
+  if (event.key !== 'Tab' || !disconnectDialog.value) return
+  const controls = Array.from(
+    disconnectDialog.value.querySelectorAll<HTMLElement>(
+      'button:not([disabled])',
+    ),
+  )
+  if (!controls.length) return
+  const first = controls[0]
+  const last = controls[controls.length - 1]
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault()
+    last.focus()
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault()
+    first.focus()
+  }
+}
+
+async function confirmRelease(): Promise<void> {
+  const lease = releasePending.value
+  if (!lease || !canRelease(lease) || working.value.has(lease.id)) return
+  releasePending.value = null
   setWorking(lease.id, true)
   actionError.value = ''
+  actionNotice.value = ''
   try {
     const updated = await props.api.releaseLease(lease.id)
     leases.value = leases.value.map((item) =>
       item.id === updated.id ? { ...item, ...updated } : item,
     )
+    await load(offset.value)
     clearRememberedLease(lease.id)
     clearEnterOperationKey(lease.id)
+    connectionFailureLeaseId.value = null
+    closeHandoffWindow(lease.id)
+    syncHandoffLeaseIds()
     rememberedLeaseId.value = getRememberedLeaseId()
+    actionNotice.value = '工作空间已进入释放流程。'
   } catch (error) {
     actionError.value = workspaceErrorMessage(error)
   } finally {
@@ -167,7 +345,71 @@ async function release(lease: WorkspaceLease) {
   }
 }
 
-onMounted(load)
+async function confirmDisconnect(): Promise<void> {
+  const lease = disconnectPending.value
+  if (!lease || !canDisconnect(lease) || working.value.has(lease.id)) return
+  disconnectPending.value = null
+  setWorking(lease.id, true)
+  actionError.value = ''
+  actionNotice.value = ''
+  try {
+    if (!props.api.disconnectLease) {
+      throw new Error('disconnect endpoint unavailable')
+    }
+    const updated = await props.api.disconnectLease(lease.id, {
+      idempotency_key: getOrCreateDisconnectOperationKey(lease.id),
+    })
+    leases.value = leases.value.map((item) =>
+      item.id === updated.id ? { ...item, ...updated } : item,
+    )
+    clearDisconnectOperationKey(lease.id)
+    connectionFailureLeaseId.value = null
+    closeHandoffWindow(lease.id)
+    syncHandoffLeaseIds()
+    await load(offset.value)
+    actionNotice.value =
+      updated.status === 'DISCONNECTED'
+        ? '远程桌面已断开，租约仍保留，可按需重连。'
+        : '已请求断开远程桌面，正在等待服务端确认。'
+  } catch (error) {
+    actionError.value = workspaceErrorMessage(error)
+  } finally {
+    setWorking(lease.id, false)
+  }
+}
+
+function retryFailedConnection(): void {
+  const leaseId = connectionFailureLeaseId.value
+  if (!leaseId) return
+  const lease = leases.value.find((item) => item.id === leaseId)
+  if (lease) void enter(lease)
+}
+
+onMounted(() => {
+  void load()
+  refreshTimer = setInterval(() => {
+    syncHandoffLeaseIds()
+    if (
+      !requestInFlight.value &&
+      leases.value.some((lease) =>
+        ['LEASED', 'IN_USE', 'DISCONNECTED', 'RELEASING'].includes(
+          lease.status,
+        ),
+      )
+    ) {
+      void load(offset.value)
+    }
+  }, 5000)
+  ;(refreshTimer as unknown as { unref?: () => void }).unref?.()
+})
+onBeforeUnmount(() => {
+  releasePending.value = null
+  releaseReturnFocus = null
+  disconnectPending.value = null
+  disconnectReturnFocus = null
+  if (refreshTimer !== null) clearInterval(refreshTimer)
+  refreshTimer = null
+})
 </script>
 
 <template>
@@ -182,10 +424,30 @@ onMounted(load)
         </p>
       </div>
       <span v-if="hasActiveLeases" class="status-pill">存在活动会话</span>
+      <button
+        class="secondary-button"
+        type="button"
+        :disabled="requestInFlight"
+        @click="load()"
+      >
+        {{ refreshing ? '刷新中…' : '刷新状态' }}
+      </button>
     </div>
 
+    <div v-if="actionNotice" class="notice" role="status">
+      {{ actionNotice }}
+    </div>
     <div v-if="actionError" class="notice error-notice" role="alert">
       <span>{{ actionError }}</span>
+      <button
+        v-if="connectionFailureLeaseId"
+        class="secondary-button"
+        type="button"
+        :disabled="working.has(connectionFailureLeaseId)"
+        @click="retryFailedConnection"
+      >
+        {{ working.has(connectionFailureLeaseId) ? '重试中…' : '重试连接' }}
+      </button>
       <button class="secondary-button" type="button" @click="actionError = ''">
         关闭
       </button>
@@ -218,7 +480,11 @@ onMounted(load)
         ]"
       >
         <div class="card-topline">
-          <span class="status-pill">{{ statusLabel(lease.status) }}</span>
+          <span
+            :class="['status-pill', `status-${lease.status.toLowerCase()}`]"
+          >
+            {{ statusLabel(lease) }}
+          </span>
           <span class="source-state">{{ duration(lease) }}</span>
         </div>
         <h2>{{ lease.hospital_name || '医院信息待同步' }}</h2>
@@ -255,13 +521,15 @@ onMounted(load)
             {{
               working.has(lease.id)
                 ? '连接中…'
-                : lease.status === 'DISCONNECTED'
-                  ? '重连'
-                  : '进入工作空间'
+                : connectionFailureLeaseId === lease.id
+                  ? '重试连接'
+                  : lease.status === 'DISCONNECTED'
+                    ? '重连'
+                    : '进入工作空间'
             }}
           </button>
           <button
-            v-if="['LEASED', 'IN_USE', 'DISCONNECTED'].includes(lease.status)"
+            v-if="canRenew(lease)"
             class="secondary-button"
             type="button"
             :disabled="working.has(lease.id)"
@@ -270,16 +538,113 @@ onMounted(load)
             续用 4 小时
           </button>
           <button
-            v-if="['LEASED', 'IN_USE', 'DISCONNECTED'].includes(lease.status)"
+            v-if="canDisconnect(lease)"
+            class="secondary-button danger-button"
+            type="button"
+            :disabled="working.has(lease.id)"
+            @click="disconnect(lease)"
+          >
+            {{ working.has(lease.id) ? '断开中…' : '断开连接' }}
+          </button>
+          <button
+            v-else-if="isDisconnecting(lease)"
+            class="secondary-button"
+            type="button"
+            disabled
+          >
+            断开中…
+          </button>
+          <button
+            v-if="canRelease(lease)"
             class="secondary-button danger-button"
             type="button"
             :disabled="working.has(lease.id)"
             @click="release(lease)"
           >
-            释放
+            {{ working.has(lease.id) ? '释放中…' : '释放' }}
           </button>
         </div>
+        <p
+          v-if="lease.status === 'RELEASING'"
+          class="muted"
+          data-testid="release-recovery-hint"
+        >
+          系统正在完成受控释放；如长时间未完成，请联系管理员处理。请勿重复申请同一工作空间。
+        </p>
+        <div v-if="handoffLeaseIds.has(lease.id)" class="handoff-actions">
+          <p class="muted" role="status">
+            远程桌面已在新标签页打开；请切换到该标签页使用
+            RDP，断开和释放仍在当前页面管理。
+          </p>
+        </div>
       </article>
+    </div>
+    <div v-if="releasePending" class="modal-backdrop" role="presentation">
+      <section
+        ref="releaseDialog"
+        class="modal-card confirmation-dialog"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="release-confirm-title"
+        data-testid="release-dialog"
+        @keydown="handleReleaseDialogKeydown"
+      >
+        <h2 id="release-confirm-title">确认释放工作空间？</h2>
+        <p class="muted">
+          正在进行的远程操作可能会中断，释放后可按状态重新申请。
+        </p>
+        <div class="form-actions">
+          <button class="secondary-button" type="button" @click="cancelRelease">
+            取消
+          </button>
+          <button
+            class="secondary-button danger-button"
+            type="button"
+            :disabled="releasePending ? working.has(releasePending.id) : false"
+            @click="confirmRelease"
+          >
+            {{
+              releasePending && working.has(releasePending.id)
+                ? '释放中…'
+                : '确认释放'
+            }}
+          </button>
+        </div>
+      </section>
+    </div>
+    <div v-if="disconnectPending" class="modal-backdrop" role="presentation">
+      <section
+        ref="disconnectDialog"
+        class="modal-card confirmation-dialog"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="disconnect-confirm-title"
+        data-testid="disconnect-dialog"
+        @keydown="handleDisconnectDialogKeydown"
+      >
+        <h2 id="disconnect-confirm-title">确认断开远程桌面？</h2>
+        <p class="muted">
+          只关闭当前 RDP
+          连接，租约会保留并进入“已断开（可重连）”；如需释放工作空间，请在断开后单独执行释放。
+        </p>
+        <div class="form-actions">
+          <button
+            class="secondary-button"
+            type="button"
+            @click="cancelDisconnect"
+          >
+            取消
+          </button>
+          <button
+            class="secondary-button danger-button"
+            type="button"
+            :disabled="working.has(disconnectPending.id)"
+            @click="confirmDisconnect"
+          >
+            {{ working.has(disconnectPending.id) ? '断开中…' : '确认断开' }}
+          </button>
+        </div>
+      </section>
     </div>
     <nav v-if="showPagination" class="pagination" aria-label="分页">
       <span class="muted">{{ pageSummary }}</span>
@@ -288,7 +653,7 @@ onMounted(load)
           class="secondary-button"
           type="button"
           aria-label="上一页"
-          :disabled="offset === 0"
+          :disabled="offset === 0 || requestInFlight"
           @click="changePage(offset - pageSize)"
         >
           上一页
@@ -297,7 +662,7 @@ onMounted(load)
           class="secondary-button"
           type="button"
           aria-label="下一页"
-          :disabled="offset + pageSize >= total"
+          :disabled="offset + pageSize >= total || requestInFlight"
           @click="changePage(offset + pageSize)"
         >
           下一页

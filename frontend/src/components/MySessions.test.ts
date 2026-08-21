@@ -1,9 +1,14 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import type { PlatformApi, WorkspaceLease } from '@/api/platform'
+import type {
+  PlatformApi,
+  WorkspaceLease,
+  WorkspaceLeasePage,
+} from '@/api/platform'
 
 import MySessions from './MySessions.vue'
+import { clearWorkspaceState } from '@/workspaceFlow'
 
 const operator = {
   id: 'operator-redacted',
@@ -61,11 +66,21 @@ function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
       ...activeLease,
       expected_end_at: '2026-08-11T09:00:00Z',
     }),
+    disconnectLease: vi.fn().mockResolvedValue({
+      ...activeLease,
+      status: 'DISCONNECTED',
+    }),
     releaseLease: vi
       .fn()
       .mockResolvedValue({ ...activeLease, status: 'RELEASED' }),
-    launchLease: vi.fn(),
-    redeemBrowserLaunch: vi.fn(),
+    launchLease: vi.fn().mockResolvedValue({
+      lease_id: activeLease.id,
+      workspace_instance_id: activeLease.workspace_instance_id,
+      launch_reference: 'opaque-launch-redacted',
+      status: 'PENDING',
+      expires_at: '2026-08-11T05:00:00Z',
+    }),
+    redeemBrowserLaunch: vi.fn().mockResolvedValue(undefined),
     reconnectBrowserSession: vi.fn().mockResolvedValue(undefined),
     openBrowserHandoff: vi.fn(),
     ...overrides,
@@ -74,7 +89,9 @@ function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
 
 afterEach(() => {
   vi.restoreAllMocks()
+  vi.useRealTimers()
   sessionStorage.clear()
+  clearWorkspaceState()
 })
 
 describe('MySessions', () => {
@@ -116,30 +133,235 @@ describe('MySessions', () => {
   })
 
   it('reconnects a disconnected lease through the fixed Gateway endpoint', async () => {
-    const api = apiWith()
+    const handoff = { closed: false, close: vi.fn() } as unknown as Window
+    const api = apiWith({
+      openBrowserHandoff: vi.fn().mockReturnValue(handoff),
+    })
     const wrapper = mount(MySessions, { props: { api, user: operator } })
     await flushPromises()
 
     await wrapper.get('button.primary-button').trigger('click')
     await flushPromises()
 
-    expect(api.reconnectBrowserSession).toHaveBeenCalledOnce()
+    expect(api.reconnectBrowserSession).not.toHaveBeenCalled()
     expect(api.openBrowserHandoff).toHaveBeenCalledOnce()
-    expect(api.launchLease).not.toHaveBeenCalled()
+    expect(api.launchLease).toHaveBeenCalledOnce()
+    expect(api.redeemBrowserLaunch).toHaveBeenCalledOnce()
+    expect(wrapper.text()).toContain(
+      '请切换到该标签页使用 RDP，断开和释放仍在当前页面管理。',
+    )
+    expect(
+      wrapper
+        .findAll('button')
+        .some((button) => button.text() === '返回工作空间'),
+    ).toBe(false)
+    expect(handoff.close).not.toHaveBeenCalled()
+  })
+
+  it('disconnects an in-use lease without releasing it', async () => {
+    const inUseLease = { ...activeLease, status: 'IN_USE' as const }
+    const disconnectLease = vi.fn().mockResolvedValue({
+      ...inUseLease,
+      status: 'DISCONNECTED' as const,
+    })
+    const api = apiWith({
+      listMyLeases: vi
+        .fn()
+        .mockResolvedValueOnce({
+          items: [inUseLease],
+          offset: 0,
+          limit: 20,
+          total: 1,
+        })
+        .mockResolvedValue({
+          items: [{ ...inUseLease, status: 'DISCONNECTED' as const }],
+          offset: 0,
+          limit: 20,
+          total: 1,
+        }),
+      disconnectLease,
+    })
+    const wrapper = mount(MySessions, { props: { api, user: operator } })
+    await flushPromises()
+
+    const disconnect = wrapper
+      .findAll('button')
+      .find((button) => button.text() === '断开连接')
+    expect(disconnect).toBeDefined()
+    await disconnect!.trigger('click')
+    await wrapper
+      .get('[data-testid="disconnect-dialog"] .danger-button')
+      .trigger('click')
+    await flushPromises()
+    expect(disconnectLease).toHaveBeenCalledWith(
+      inUseLease.id,
+      expect.objectContaining({ idempotency_key: expect.any(String) }),
+    )
+    expect(api.releaseLease).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('已断开（可重连）')
+  })
+
+  it('does not show ordinary release while a lease is in use', async () => {
+    const inUseLease = { ...activeLease, status: 'IN_USE' as const }
+    const wrapper = mount(MySessions, {
+      props: {
+        api: apiWith({
+          listMyLeases: vi.fn().mockResolvedValue({
+            items: [inUseLease],
+            offset: 0,
+            limit: 20,
+            total: 1,
+          }),
+        }),
+        user: operator,
+      },
+    })
+    await flushPromises()
+
+    expect(
+      wrapper.findAll('button').some((button) => button.text() === '释放'),
+    ).toBe(false)
+    expect(wrapper.text()).toContain('断开连接')
+  })
+
+  it('reuses the disconnect idempotency key after a transient failure', async () => {
+    const inUseLease = { ...activeLease, status: 'IN_USE' as const }
+    const disconnectLease = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('transient disconnect detail'))
+      .mockResolvedValueOnce({
+        ...inUseLease,
+        status: 'DISCONNECTED' as const,
+      })
+    const api = apiWith({
+      listMyLeases: vi.fn().mockResolvedValue({
+        items: [inUseLease],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      }),
+      disconnectLease,
+    })
+    const wrapper = mount(MySessions, { props: { api, user: operator } })
+    await flushPromises()
+
+    const disconnect = () =>
+      wrapper.findAll('button').find((button) => button.text() === '断开连接')!
+    await disconnect().trigger('click')
+    await wrapper
+      .get('[data-testid="disconnect-dialog"] .danger-button')
+      .trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('远程工作空间操作失败')
+
+    await disconnect().trigger('click')
+    await wrapper
+      .get('[data-testid="disconnect-dialog"] .danger-button')
+      .trigger('click')
+    await flushPromises()
+    expect(disconnectLease).toHaveBeenCalledTimes(2)
+    expect(disconnectLease.mock.calls[0]?.[1]).toEqual(
+      disconnectLease.mock.calls[1]?.[1],
+    )
+  })
+
+  it('keeps a server-provided disconnect request disabled until its witness arrives', async () => {
+    const disconnecting = {
+      ...activeLease,
+      status: 'IN_USE' as const,
+      disconnect_requested_at: '2026-08-11T04:00:00Z',
+    }
+    const wrapper = mount(MySessions, {
+      props: {
+        api: apiWith({
+          listMyLeases: vi.fn().mockResolvedValue({
+            items: [disconnecting],
+            offset: 0,
+            limit: 20,
+            total: 1,
+          }),
+        }),
+        user: operator,
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('连接中')
+    const disconnectingButton = wrapper
+      .findAll('button')
+      .find((button) => button.text() === '断开中…')
+    expect(disconnectingButton?.attributes('disabled')).toBeDefined()
+    expect(
+      wrapper
+        .findAll('button')
+        .some((button) => button.text() === '续用 4 小时'),
+    ).toBe(false)
+    expect(
+      wrapper
+        .findAll('button')
+        .some((button) => ['进入工作空间', '重连'].includes(button.text())),
+    ).toBe(false)
+  })
+
+  it('labels a failed handoff release as automatic cleanup instead of disconnecting', async () => {
+    const releasing = {
+      ...activeLease,
+      status: 'RELEASING' as const,
+      disconnect_requested_at: null,
+    }
+    const wrapper = mount(MySessions, {
+      props: {
+        api: apiWith({
+          listMyLeases: vi.fn().mockResolvedValue({
+            items: [releasing],
+            offset: 0,
+            limit: 20,
+            total: 1,
+          }),
+        }),
+        user: operator,
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('释放中（自动清理）')
+    expect(
+      wrapper.get('[data-testid="release-recovery-hint"]').text(),
+    ).toContain('联系管理员处理')
+    expect(wrapper.text()).not.toContain('断开中…')
+    expect(
+      wrapper
+        .findAll('button')
+        .some((button) =>
+          ['进入工作空间', '重连', '续用 4 小时', '释放'].includes(
+            button.text(),
+          ),
+        ),
+    ).toBe(false)
   })
 
   it('reuses the reconnect attempt id when a failed connection is retried', async () => {
+    const inUseLease = { ...activeLease, status: 'IN_USE' as const }
     const reconnectBrowserSession = vi
       .fn()
       .mockRejectedValueOnce(new Error('transient network detail'))
       .mockResolvedValueOnce(undefined)
-    const api = apiWith({ reconnectBrowserSession })
+    const api = apiWith({
+      listMyLeases: vi.fn().mockResolvedValue({
+        items: [inUseLease],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      }),
+      reconnectBrowserSession,
+    })
     const wrapper = mount(MySessions, { props: { api, user: operator } })
     await flushPromises()
 
     const enterButton = wrapper.get('button.primary-button')
     await enterButton.trigger('click')
     await flushPromises()
+    expect(wrapper.text()).toContain('重试连接')
     await enterButton.trigger('click')
     await flushPromises()
 
@@ -188,7 +410,6 @@ describe('MySessions', () => {
   })
 
   it('requires a second confirmation before releasing a lease', async () => {
-    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
     const api = apiWith()
     const wrapper = mount(MySessions, { props: { api, user: operator } })
     await flushPromises()
@@ -199,8 +420,10 @@ describe('MySessions', () => {
     expect(releaseButton).toBeDefined()
     await releaseButton!.trigger('click')
 
-    expect(confirm).toHaveBeenCalledOnce()
+    expect(wrapper.find('[role="alertdialog"]').exists()).toBe(true)
     expect(api.releaseLease).not.toHaveBeenCalled()
+    await wrapper.get('[role="alertdialog"] .secondary-button').trigger('click')
+    expect(wrapper.find('[role="alertdialog"]').exists()).toBe(false)
   })
 
   it('loads the next page using the server page metadata', async () => {
@@ -232,6 +455,128 @@ describe('MySessions', () => {
     await flushPromises()
 
     expect(listMyLeases).toHaveBeenNthCalledWith(2, 20, 20)
+    expect(wrapper.text()).toContain('第二页医院')
+  })
+
+  it('keeps the current session list visible during a refresh', async () => {
+    let resolveRefresh: (value: WorkspaceLeasePage) => void = () => undefined
+    const refreshPage = new Promise<WorkspaceLeasePage>((resolve) => {
+      resolveRefresh = resolve
+    })
+    const listMyLeases = vi
+      .fn()
+      .mockResolvedValueOnce({
+        items: [activeLease],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      })
+      .mockReturnValueOnce(refreshPage)
+    const wrapper = mount(MySessions, {
+      props: { api: apiWith({ listMyLeases }), user: operator },
+    })
+    await flushPromises()
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '刷新状态')!
+      .trigger('click')
+    expect(wrapper.text()).toContain('脱敏医院')
+    expect(
+      wrapper
+        .findAll('button')
+        .find((button) => button.text() === '刷新中…')
+        ?.attributes('disabled'),
+    ).toBeDefined()
+
+    resolveRefresh({
+      items: [activeLease],
+      offset: 0,
+      limit: 20,
+      total: 1,
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('刷新状态')
+  })
+
+  it('automatically refreshes lifecycle state and updates stale disconnect notice', async () => {
+    vi.useFakeTimers()
+    const disconnecting = {
+      ...activeLease,
+      status: 'IN_USE' as const,
+      disconnect_requested_at: '2026-08-11T04:00:00Z',
+    }
+    const disconnected = {
+      ...activeLease,
+      status: 'DISCONNECTED' as const,
+      disconnect_requested_at: null,
+    }
+    const listMyLeases = vi
+      .fn()
+      .mockResolvedValueOnce({
+        items: [disconnecting],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      })
+      .mockResolvedValueOnce({
+        items: [disconnected],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      })
+    const wrapper = mount(MySessions, {
+      props: { api: apiWith({ listMyLeases }), user: operator },
+    })
+    await flushPromises()
+
+    await vi.advanceTimersByTimeAsync(5000)
+    await flushPromises()
+
+    expect(listMyLeases).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('远程桌面已断开，租约仍保留，可按需重连。')
+    wrapper.unmount()
+  })
+
+  it('prevents duplicate session pagination requests while loading', async () => {
+    const secondLease = {
+      ...activeLease,
+      id: 'lease-redacted-2',
+      hospital_name: '第二页医院',
+    }
+    let resolvePage: (value: WorkspaceLeasePage) => void = () => undefined
+    const pendingPage = new Promise<WorkspaceLeasePage>((resolve) => {
+      resolvePage = resolve
+    })
+    const listMyLeases = vi
+      .fn()
+      .mockResolvedValueOnce({
+        items: [activeLease],
+        offset: 0,
+        limit: 20,
+        total: 21,
+      })
+      .mockReturnValueOnce(pendingPage)
+    const wrapper = mount(MySessions, {
+      props: { api: apiWith({ listMyLeases }), user: operator },
+    })
+    await flushPromises()
+
+    const next = wrapper.get('button[aria-label="下一页"]')
+    await next.trigger('click')
+    await flushPromises()
+    await next.trigger('click')
+
+    expect(listMyLeases).toHaveBeenCalledTimes(2)
+    expect(next.attributes('disabled')).toBeDefined()
+
+    resolvePage({
+      items: [secondLease],
+      offset: 20,
+      limit: 20,
+      total: 21,
+    })
+    await flushPromises()
     expect(wrapper.text()).toContain('第二页医院')
   })
 })

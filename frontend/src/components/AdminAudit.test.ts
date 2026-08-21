@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 
-import type { AdminPlatformApi } from '@/api/admin'
+import type { AdminAuditLogPage, AdminPlatformApi } from '@/api/admin'
 import type { PlatformApi } from '@/api/platform'
 
 import AdminAudit from './AdminAudit.vue'
@@ -111,6 +111,74 @@ describe('AdminAudit', () => {
       }),
     )
     expect(wrapper.text()).not.toContain('request_body')
+  })
+
+  it('rejects an inverted audit time range before querying', async () => {
+    const listAdminAuditLogs = vi.fn().mockResolvedValue({
+      items: [],
+      offset: 0,
+      limit: 20,
+      total: 0,
+    })
+    const wrapper = mount(AdminAudit, {
+      props: { api: apiWith(listAdminAuditLogs), user: admin },
+    })
+    await flushPromises()
+    const timeInputs = wrapper.findAll('input[type="datetime-local"]')
+    await timeInputs[0]!.setValue('2026-08-11T12:00')
+    await timeInputs[1]!.setValue('2026-08-11T11:00')
+    await wrapper.get('form').trigger('submit')
+
+    expect(wrapper.text()).toContain('结束时间不能早于开始时间')
+    expect(listAdminAuditLogs).toHaveBeenCalledOnce()
+  })
+
+  it('prevents duplicate filter requests while an audit refresh is pending', async () => {
+    const firstPage: AdminAuditLogPage = {
+      items: [
+        {
+          id: 'audit-redacted',
+          actor_user_id: 'operator-redacted',
+          actor_name: '脱敏运维',
+          action: 'LEASE_ACQUIRED',
+          object_type: 'WORKSPACE_LEASE',
+          object_id: 'lease-redacted',
+          result: 'SUCCESS',
+          occurred_at: '2026-08-11T00:00:00',
+        },
+      ],
+      offset: 0,
+      limit: 20,
+      total: 1,
+    }
+    let resolveRefresh: (value: AdminAuditLogPage) => void = () => undefined
+    const refresh = new Promise<AdminAuditLogPage>((resolve) => {
+      resolveRefresh = resolve
+    })
+    const listAdminAuditLogs = vi
+      .fn()
+      .mockResolvedValueOnce(firstPage)
+      .mockReturnValueOnce(refresh)
+    const wrapper = mount(AdminAudit, {
+      props: { api: apiWith(listAdminAuditLogs), user: admin },
+    })
+    await flushPromises()
+
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(listAdminAuditLogs).toHaveBeenCalledTimes(2)
+    expect(
+      wrapper.get('form button.primary-button').attributes('disabled'),
+    ).toBeDefined()
+
+    await wrapper.get('form').trigger('submit')
+    expect(listAdminAuditLogs).toHaveBeenCalledTimes(2)
+
+    resolveRefresh(firstPage)
+    await flushPromises()
+    expect(
+      wrapper.get('form button.primary-button').attributes('disabled'),
+    ).toBeUndefined()
   })
 
   it('does not query audit data for an operator', async () => {

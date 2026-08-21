@@ -27,6 +27,7 @@ from app.core.config import Settings
 from app.db.models import ProxmoxStatus
 
 logger = logging.getLogger(__name__)
+PROXMOX_CALL_TIMEOUT_MAX_SECONDS = 10.0
 
 
 class ProxmoxFailureReason(str, Enum):
@@ -64,7 +65,9 @@ class ProxmoxProviderError(Exception):
 
 
 class ProxmoxProvider(Protocol):
-    def get_vm_status(self, node: str, vm_id: int) -> ProxmoxVmSnapshot:
+    def get_vm_status(
+        self, node: str, vm_id: int, *, timeout_seconds: float | None = None
+    ) -> ProxmoxVmSnapshot:
         """Read the current VM status; this protocol has no mutation methods."""
 
 
@@ -175,7 +178,9 @@ class HttpProxmoxProvider:
         self._ssl_context = context
         return context
 
-    def get_vm_status(self, node: str, vm_id: int) -> ProxmoxVmSnapshot:
+    def get_vm_status(
+        self, node: str, vm_id: int, *, timeout_seconds: float | None = None
+    ) -> ProxmoxVmSnapshot:
         if not node or vm_id < 0:
             raise ProxmoxProviderError(ProxmoxFailureReason.MALFORMED_RESPONSE)
         if self._settings.proxmox_api_base_url is None or self._settings.proxmox_api_token is None:
@@ -198,10 +203,18 @@ class HttpProxmoxProvider:
                 ),
             },
         )
+        timeout = min(
+            self._settings.proxmox_timeout_seconds,
+            PROXMOX_CALL_TIMEOUT_MAX_SECONDS,
+        )
+        if timeout_seconds is not None:
+            timeout = min(timeout, float(timeout_seconds))
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ProxmoxProviderError(ProxmoxFailureReason.TIMEOUT)
         try:
             with self._opener(
                 request,
-                timeout=self._settings.proxmox_timeout_seconds,
+                timeout=timeout,
                 context=ssl_context,
             ) as response:
                 payload = json.loads(response.read().decode("utf-8"))
@@ -269,7 +282,10 @@ class FakeProxmoxProvider:
         self.failures = dict(failures or {})
         self.calls: list[tuple[str, int]] = []
 
-    def get_vm_status(self, node: str, vm_id: int) -> ProxmoxVmSnapshot:
+    def get_vm_status(
+        self, node: str, vm_id: int, *, timeout_seconds: float | None = None
+    ) -> ProxmoxVmSnapshot:
+        del timeout_seconds
         self.calls.append((node, vm_id))
         key = (node, vm_id)
         if key in self.failures:
@@ -283,6 +299,7 @@ class FakeProxmoxProvider:
 __all__ = [
     "FakeProxmoxProvider",
     "HttpProxmoxProvider",
+    "PROXMOX_CALL_TIMEOUT_MAX_SECONDS",
     "ProxmoxFailureReason",
     "ProxmoxProvider",
     "ProxmoxProviderError",

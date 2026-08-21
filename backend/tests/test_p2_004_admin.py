@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
 import pytest
@@ -27,12 +28,14 @@ from app.db.models import (
     WorkspaceInstance,
     WorkspaceInstanceStatus,
     WorkspaceLease,
+    WorkspaceLeaseReleaseRetry,
     WorkspaceLeaseSlot,
     WorkspaceLeaseStatus,
     WorkspacePolicy,
     utcnow,
 )
 from app.main import create_app
+from app.workspaces.service import retry_release_revokes
 
 
 @pytest.fixture
@@ -355,3 +358,165 @@ def test_operator_cannot_access_admin_queries(admin_context) -> None:
             "/api/v1/admin/audit-logs",
         ):
             assert client.get(path).status_code == 401
+
+
+def test_admin_release_recovery_is_deidentified_idempotent_and_operator_forbidden(
+    admin_context,
+) -> None:
+    factory, admin, operator = admin_context
+    with factory() as session:
+        lease = session.scalar(select(WorkspaceLease))
+        assert lease is not None
+        lease.status = WorkspaceLeaseStatus.RELEASING
+        lease.release_generation = 7
+        lease.force_release_requested = True
+        session.add(
+            GuacamoleRevokeOutbox(
+                lease_id=lease.id,
+                launch_reference="remote-launch:historical-redacted",
+                reason="FORCE_RELEASED",
+                status="DEAD_LETTER",
+                required_for_release=True,
+                release_generation=7,
+                next_attempt_at=utcnow(),
+                last_error_code="GUACAMOLE_REVOKE_PERMANENT_FAILURE",
+            )
+        )
+        session.commit()
+        lease_id = lease.id
+
+    with _client(factory, admin=admin) as client:
+        diagnostic = client.get(f"/api/v1/admin/workspace-leases/{lease_id}/release-recovery")
+        assert diagnostic.status_code == 200
+        body = diagnostic.json()
+        assert body["release_delivery_status"] == "FAILED"
+        assert body["required_count"] == 1
+        assert body["failed_count"] == 1
+        assert body["blocker_reason"] == "REVOKE_DEAD_LETTER"
+        assert "historical-redacted" not in diagnostic.text
+        assert "launch_reference" not in diagnostic.text
+        assert "release_generation" not in diagnostic.text
+        assert "7" not in diagnostic.text
+
+        retry = client.post(
+            f"/api/v1/admin/workspace-leases/{lease_id}/release-recovery/retry",
+            json={"idempotency_key": "release-retry-1"},
+        )
+        assert retry.status_code == 200
+        assert retry.json()["rearmed_count"] == 1
+        assert retry.json()["release_delivery_status"] == "REVOKE_PENDING"
+        replay = client.post(
+            f"/api/v1/admin/workspace-leases/{lease_id}/release-recovery/retry",
+            json={"idempotency_key": "release-retry-1"},
+        )
+        assert replay.status_code == 200
+        assert replay.json()["rearmed_count"] == 0
+
+        # Idempotency records are durable, not a single last-key slot.  A
+        # different key may re-arm a newly failed delivery, but replaying the
+        # first key must never re-arm it again (A -> B -> A).
+        with factory() as session:
+            row = session.scalar(select(GuacamoleRevokeOutbox))
+            assert row is not None
+            row.status = "DEAD_LETTER"
+            session.commit()
+        retry_b = client.post(
+            f"/api/v1/admin/workspace-leases/{lease_id}/release-recovery/retry",
+            json={"idempotency_key": "release-retry-2"},
+        )
+        assert retry_b.status_code == 200
+        assert retry_b.json()["rearmed_count"] == 1
+        with factory() as session:
+            row = session.scalar(select(GuacamoleRevokeOutbox))
+            assert row is not None
+            row.status = "DEAD_LETTER"
+            session.commit()
+        retry_a_again = client.post(
+            f"/api/v1/admin/workspace-leases/{lease_id}/release-recovery/retry",
+            json={"idempotency_key": "release-retry-1"},
+        )
+        assert retry_a_again.status_code == 200
+        assert retry_a_again.json()["rearmed_count"] == 0
+        assert "release_generation" not in retry_a_again.text
+        assert "7" not in retry_a_again.text
+
+    with _client(factory, admin=None, operator=operator) as client:
+        assert (
+            client.get(f"/api/v1/admin/workspace-leases/{lease_id}/release-recovery").status_code
+            == 403
+        )
+        assert (
+            client.post(
+                f"/api/v1/admin/workspace-leases/{lease_id}/release-recovery/retry",
+                json={"idempotency_key": "operator-must-fail"},
+            ).status_code
+            == 403
+        )
+
+    with factory() as session:
+        row = session.scalar(select(GuacamoleRevokeOutbox))
+        assert row is not None and row.status == "DEAD_LETTER" and row.rearm_count == 2
+        actions = session.scalars(select(AuditLog.action)).all()
+        assert "LEASE_RELEASE_RETRY_REQUESTED" in actions
+        audit_rows = session.scalars(
+            select(AuditLog).where(AuditLog.action == "LEASE_RELEASE_RETRY_REQUESTED")
+        ).all()
+        assert audit_rows
+        assert all("release_generation" not in str(row.change_summary) for row in audit_rows)
+        assert all("7" not in str(row.change_summary) for row in audit_rows)
+        retry_records = session.scalars(
+            select(WorkspaceLeaseReleaseRetry).where(
+                WorkspaceLeaseReleaseRetry.lease_id == lease_id
+            )
+        ).all()
+        assert len(retry_records) == 2
+        assert {record.rearmed_count for record in retry_records} == {1}
+
+
+def test_admin_release_retry_same_key_is_idempotent_under_concurrent_calls(admin_context) -> None:
+    factory, admin, _operator = admin_context
+    with factory() as session:
+        lease = session.scalar(select(WorkspaceLease))
+        assert lease is not None
+        lease.status = WorkspaceLeaseStatus.RELEASING
+        lease.release_generation = 11
+        row = GuacamoleRevokeOutbox(
+            lease_id=lease.id,
+            launch_reference="remote-launch:concurrent-retry",
+            reason="FORCE_RELEASED",
+            status="DEAD_LETTER",
+            required_for_release=True,
+            release_generation=11,
+            next_attempt_at=utcnow(),
+        )
+        session.add(row)
+        session.commit()
+        lease_id = lease.id
+
+    def invoke_retry() -> dict[str, object]:
+        with factory() as session:
+            return retry_release_revokes(
+                session,
+                lease_id=lease_id,
+                admin_user_id=admin.id,
+                idempotency_key="concurrent-retry-key",
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(lambda _index: invoke_retry(), range(2)))
+
+    assert sorted(bool(result["idempotent_replay"]) for result in results) == [False, True]
+    with factory() as session:
+        row = session.scalar(select(GuacamoleRevokeOutbox))
+        assert row is not None
+        assert row.rearm_count == 1
+        records = session.scalars(
+            select(WorkspaceLeaseReleaseRetry).where(
+                WorkspaceLeaseReleaseRetry.lease_id == lease_id
+            )
+        ).all()
+        assert len(records) == 1
+        retry_audits = session.scalars(
+            select(AuditLog).where(AuditLog.action == "LEASE_RELEASE_RETRY_REQUESTED")
+        ).all()
+        assert len(retry_audits) == 1

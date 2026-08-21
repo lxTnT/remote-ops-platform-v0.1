@@ -63,6 +63,7 @@ function baseApi(overrides: Partial<PlatformApi> = {}): PlatformApi {
     acquireLease: vi.fn(),
     listMyLeases: vi.fn(),
     renewLease: vi.fn(),
+    disconnectLease: vi.fn(),
     releaseLease: vi.fn(),
     launchLease: vi.fn(),
     redeemBrowserLaunch: vi.fn(),
@@ -169,7 +170,6 @@ describe('AdminUsers', () => {
       ]),
       updateLocalUser,
     })
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
     const wrapper = mount(AdminUsers, { props: { api, user: admin } })
     await flushPromises()
 
@@ -177,6 +177,7 @@ describe('AdminUsers', () => {
     const role = wrapper.get('[role="dialog"] select')
     await role.setValue('OPERATOR')
     await wrapper.get('[role="dialog"] form').trigger('submit.prevent')
+    await wrapper.get('[role="alertdialog"] .primary-button').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('必须保留至少一个启用管理员')
   })
@@ -188,7 +189,6 @@ describe('AdminUsers', () => {
         new ApiError(422, 'PASSWORD_POLICY_VIOLATION', 'invalid'),
       )
     const api = baseApi({ resetLocalUserPassword })
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
     const wrapper = mount(AdminUsers, { props: { api, user: admin } })
     await flushPromises()
 
@@ -198,6 +198,7 @@ describe('AdminUsers', () => {
     const password = wrapper.get('[role="dialog"] input[type="password"]')
     await password.setValue('Strong-Password-123!')
     await wrapper.get('[role="dialog"] form').trigger('submit.prevent')
+    await wrapper.get('[role="alertdialog"] .primary-button').trigger('click')
     await flushPromises()
     expect(resetLocalUserPassword).toHaveBeenCalled()
     expect(wrapper.text()).toContain('密码不符合规则')
@@ -213,15 +214,77 @@ describe('AdminUsers', () => {
     const unlockLocalUser = vi.fn().mockResolvedValue(users[1])
     const listLocalUsers = vi.fn().mockResolvedValue(users)
     const api = baseApi({ unlockLocalUser, listLocalUsers })
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
     const wrapper = mount(AdminUsers, { props: { api, user: admin } })
     await flushPromises()
 
     const unlock = wrapper.findAll('tbody .table-actions button')[4]
     await unlock.trigger('click')
+    await wrapper.get('[role="alertdialog"] .primary-button').trigger('click')
     await flushPromises()
     expect(unlockLocalUser).toHaveBeenCalledWith('user-redacted-2')
     expect(listLocalUsers).toHaveBeenCalledTimes(2)
     expect(wrapper.text()).toContain('用户已解锁')
+  })
+
+  it('uses an independent loading state while unlocking a user', async () => {
+    let resolveUnlock: (value: LocalUser) => void = () => undefined
+    const unlockLocalUser = vi.fn().mockImplementation(
+      () =>
+        new Promise<LocalUser>((resolve) => {
+          resolveUnlock = resolve
+        }),
+    )
+    const wrapper = mount(AdminUsers, {
+      props: { api: baseApi({ unlockLocalUser }), user: admin },
+    })
+    await flushPromises()
+
+    const unlock = wrapper.findAll('tbody .table-actions button')[4]
+    await unlock.trigger('click')
+    await wrapper.get('[role="alertdialog"] .primary-button').trigger('click')
+    await flushPromises()
+
+    expect(unlockLocalUser).toHaveBeenCalledOnce()
+    expect(unlock.attributes('disabled')).toBeDefined()
+    expect(unlock.text()).toBe('解锁中…')
+
+    resolveUnlock(users[1])
+    await flushPromises()
+    const refreshedUnlock = wrapper.findAll('tbody .table-actions button')[4]
+    expect(refreshedUnlock.attributes('disabled')).toBeUndefined()
+    expect(refreshedUnlock.text()).toBe('解锁')
+  })
+
+  it('keeps the user dialog open and disables dismissal while submitting', async () => {
+    let resolveCreate: (value: LocalUser) => void = () => undefined
+    const createLocalUser = vi.fn().mockImplementation(
+      () =>
+        new Promise<LocalUser>((resolve) => {
+          resolveCreate = resolve
+        }),
+    )
+    const wrapper = mount(AdminUsers, {
+      props: { api: baseApi({ createLocalUser }), user: admin },
+    })
+    await flushPromises()
+    await wrapper.get('button.primary-button').trigger('click')
+    const dialog = wrapper.get('[role="dialog"]')
+    await dialog.findAll('input[autocomplete="off"]')[0].setValue('new-user')
+    await dialog.findAll('input[autocomplete="off"]')[1].setValue('新用户')
+    await dialog.get('input[type="password"]').setValue('Strong-Password-123!')
+    await dialog.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(
+      dialog.get('button[aria-label="关闭"]').attributes('disabled'),
+    ).toBeDefined()
+    expect(
+      dialog.find('.secondary-button').attributes('disabled'),
+    ).toBeDefined()
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(true)
+
+    resolveCreate(users[0])
+    await flushPromises()
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
   })
 })

@@ -1,10 +1,12 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { nextTick } from 'vue'
 
 import {
   ApiError,
   type PlatformApi,
   type RemoteEnvironment,
+  type WorkspaceLease,
 } from '@/api/platform'
 
 import WorkspaceRequestModal from './WorkspaceRequestModal.vue'
@@ -56,6 +58,7 @@ function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
     }),
     listMyLeases: vi.fn(),
     renewLease: vi.fn(),
+    disconnectLease: vi.fn(),
     releaseLease: vi.fn(),
     launchLease: vi.fn().mockResolvedValue({
       lease_id: 'lease-redacted-1',
@@ -72,6 +75,9 @@ function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
 }
 
 describe('WorkspaceRequestModal', () => {
+  afterEach(() => {
+    window.history.replaceState({}, '', '/')
+  })
   it('reuses its idempotency keys and completes the product handoff', async () => {
     const api = apiWith()
     const wrapper = mount(WorkspaceRequestModal, {
@@ -100,6 +106,20 @@ describe('WorkspaceRequestModal', () => {
     ).not.toContain('opaque-launch-reference')
   })
 
+  it('closes the request modal after the browser handoff succeeds', async () => {
+    const api = apiWith()
+    const wrapper = mount(WorkspaceRequestModal, {
+      props: { api, environment },
+    })
+
+    await wrapper.get('textarea').setValue('处理脱敏报修')
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(api.openBrowserHandoff).toHaveBeenCalledOnce()
+    expect(wrapper.emitted('close')).toHaveLength(1)
+  })
+
   it('keeps a stable error without claiming success when the environment is busy', async () => {
     const api = apiWith({
       acquireLease: vi
@@ -116,5 +136,77 @@ describe('WorkspaceRequestModal', () => {
     expect(wrapper.text()).toContain('远程环境当前已被占用')
     expect(api.launchLease).not.toHaveBeenCalled()
     expect(api.openBrowserHandoff).not.toHaveBeenCalled()
+  })
+
+  it('shows status confirmation, disables repeats, and retries with the same acquire key', async () => {
+    let resolveRetry: ((lease: WorkspaceLease) => void) | undefined
+    const retryResult = new Promise<WorkspaceLease>((resolve) => {
+      resolveRetry = resolve
+    })
+    const api = apiWith({
+      acquireLease: vi
+        .fn()
+        .mockRejectedValueOnce(
+          new ApiError(409, 'VM_EXTERNAL_STATUS_UNSAFE', 'unsafe'),
+        )
+        .mockReturnValueOnce(retryResult),
+    })
+    const wrapper = mount(WorkspaceRequestModal, {
+      props: { api, environment },
+    })
+
+    await wrapper.get('textarea').setValue('处理脱敏报修')
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('外部状态')
+
+    const retrySubmit = wrapper.get('form').trigger('submit.prevent')
+    await nextTick()
+    expect(wrapper.get('[data-testid="workspace-request-status"]').text()).toBe(
+      '正在确认工作空间状态',
+    )
+    expect(
+      wrapper.get('button[type="submit"]').attributes('disabled'),
+    ).toBeDefined()
+    expect(vi.mocked(api.acquireLease)).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(api.acquireLease).mock.calls[0]?.[1].idempotency_key).toBe(
+      vi.mocked(api.acquireLease).mock.calls[1]?.[1].idempotency_key,
+    )
+
+    resolveRetry?.({
+      id: 'lease-redacted-retry',
+      workspace_instance_id: 'workspace-redacted-1',
+      remote_environment_id: environment.id,
+      user_id: 'operator-redacted',
+      status: 'LEASED',
+      reason: '处理脱敏报修',
+      ticket_no: null,
+      started_at: '2026-08-11T01:00:00Z',
+      expected_end_at: '2026-08-11T05:00:00Z',
+      last_activity_at: null,
+      released_at: null,
+      release_reason: null,
+      version: 1,
+    })
+    await retrySubmit
+  })
+
+  it('offers a sessions handoff after a lease is acquired but connection fails', async () => {
+    const api = apiWith({
+      launchLease: vi.fn().mockRejectedValue(new Error('transient handoff')),
+    })
+    const wrapper = mount(WorkspaceRequestModal, {
+      props: { api, environment },
+    })
+    await wrapper.get('textarea').setValue('处理脱敏报修')
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '前往我的会话')!
+      .trigger('click')
+    expect(window.location.pathname).toBe('/sessions')
+    expect(wrapper.emitted('close')).toHaveLength(1)
   })
 })

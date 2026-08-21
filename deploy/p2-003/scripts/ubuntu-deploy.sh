@@ -89,6 +89,9 @@ load_images() {
 }
 
 case "${1:-}" in
+  bind-extension-jar)
+    bash "$ROOT_DIR/scripts/bind-extension-jar.sh"
+    ;;
   preflight) run_preflight ;;
   config) run_preflight; "${COMPOSE[@]}" config >/dev/null; echo "RESULT: PASS"; echo "ACTION: config" ;;
   load-images) run_preflight; load_images; echo "RESULT: PASS"; echo "ACTION: load-images" ;;
@@ -143,10 +146,10 @@ case "${1:-}" in
       python -m app.tasks.feishu_sync
     ;;
   rollback)
-    bash "$ROOT_DIR/scripts/rollback.sh"
+    bash "$ROOT_DIR/scripts/rollback.sh" "${2:-${PREVIOUS_PACKAGE_DIR:-}}"
     ;;
   *)
-    echo "Usage: $0 {preflight|config|load-images|deploy|status|logs [N]|validate|p2-003e-empty-db-test|reload-guacamole-catalog|p2-003e-precheck|p2-003e-record-readiness|bootstrap-admin|sync-now|rollback}"
+    echo "Usage: $0 {bind-extension-jar|preflight|config|load-images|deploy|status|logs [N]|validate|p2-003e-empty-db-test|reload-guacamole-catalog|p2-003e-precheck|p2-003e-record-readiness|bootstrap-admin|sync-now|rollback [PREVIOUS_PACKAGE_DIR]}"
     exit 2
     ;;
 esac

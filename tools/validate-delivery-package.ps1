@@ -7,10 +7,122 @@ param(
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'P2ImageProvenance.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'P2PackageEnv.psm1') -Force
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $zip = (Resolve-Path -LiteralPath $ZipPath).Path
+$isFe009Package = $false
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('delivery-package-check-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+
+function Get-PackageFiles {
+    param([string]$Root)
+    return @(Get-ChildItem -LiteralPath $Root -Recurse -File | ForEach-Object {
+        [pscustomobject]@{
+            File = $_
+            Relative = $_.FullName.Substring($Root.Length + 1).Replace('\', '/')
+        }
+    })
+}
+
+function Assert-PackageManifestSha {
+    param([object[]]$PackageFiles)
+    $manifestFiles = @($PackageFiles | Where-Object { $_.Relative -eq 'MANIFEST-SHA256.txt' })
+    if ($manifestFiles.Count -ne 1) { throw 'Delivery ZIP MANIFEST-SHA256 validation failed' }
+    $declared = @{}
+    $manifestUtf8 = New-Object Text.UTF8Encoding($false, $true)
+    try { $manifestLines = [IO.File]::ReadAllLines($manifestFiles[0].File.FullName, $manifestUtf8) }
+    catch { throw 'Delivery ZIP MANIFEST-SHA256 validation failed' }
+    foreach ($line in @($manifestLines)) {
+        if ($line -notmatch '^([0-9a-fA-F]{64})  ([^/][^\\]*)$') {
+            throw 'Delivery ZIP MANIFEST-SHA256 validation failed'
+        }
+        $relative = $Matches[2]
+        if ($relative -match '(^|/)\.\.(/|$)' -or $relative -match '\\' -or $declared.ContainsKey($relative)) {
+            throw 'Delivery ZIP MANIFEST-SHA256 validation failed'
+        }
+        $declared[$relative] = $Matches[1].ToLowerInvariant()
+    }
+    $actualFiles = @($PackageFiles | Where-Object { $_.Relative -ne 'MANIFEST-SHA256.txt' })
+    if ($declared.Count -ne $actualFiles.Count) { throw 'Delivery ZIP MANIFEST-SHA256 validation failed' }
+    foreach ($item in $actualFiles) {
+        if (-not $declared.ContainsKey($item.Relative)) { throw 'Delivery ZIP MANIFEST-SHA256 validation failed' }
+        $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $item.File.FullName).Hash.ToLowerInvariant()
+        if ($actualHash -ne $declared[$item.Relative]) { throw 'Delivery ZIP MANIFEST-SHA256 validation failed' }
+    }
+}
+
+function Assert-NoSensitivePackageContent {
+    param([object[]]$PackageFiles)
+    $sensitiveFilePattern = '(^|/)(\.env$|.*\.(pem|key|p12|pfx|jks|crt|cer)$|.*(secret|credential|private-key|id_rsa).*)'
+    if (@($PackageFiles | Where-Object { $_.Relative -match $sensitiveFilePattern }).Count -gt 0) {
+        throw 'Delivery ZIP contains sensitive file or content'
+    }
+    $textExtensions = @('.sh', '.yml', '.yaml', '.conf', '.ps1', '.template', '.json', '.properties', '.xml', '.md', '.txt', '.sql', '.py', '.ts', '.tsx', '.js', '.jsx', '.java', '.vue', '.toml', '.ini', '.html', '.css')
+    $secretKeyPattern = 'ACCESS_TOKEN|REFRESH_TOKEN|API_KEY|PRIVATE_KEY|PROXMOX_API_TOKEN|MYSQL_ROOT_PASSWORD|MYSQL_PASSWORD|TOKEN|SECRET|PASSWORD'
+    $quotedSecretPattern = '(?im)(?:^|[\s"''])(' + $secretKeyPattern + ')(?:"|\s)*[:=]\s*(["''])([A-Za-z0-9._~+/=-]{16,})\2'
+    $bareSecretPattern = '(?im)(?:^|[\s"''])(' + $secretKeyPattern + ')(?:"|\s)*[:=]\s*([A-Za-z0-9_~+/=-]{16,})(?=$|[\s#;,])'
+    $placeholderPattern = '(?i)^(test|example|placeholder|redacted|change[-_ ]?me|dummy|fake|synthetic|ignored|should[-_ ]?not[-_ ]?return|none|admin[-_ ]?password|operator[-_ ]?password|authorization[-_ ]?code[-_ ]?secret|gateway[-_ ]?secret|control[-_ ]?secret|event[-_ ]?secret|extension[-_ ]?secret|secret[-_ ]?redacted|secret[-_ ]?mapping|password[-_ ]?policy)$'
+    $quotedSecretPattern = '(?im)(?:^|[\s"''])(ACCESS_TOKEN|REFRESH_TOKEN|API_KEY|PRIVATE_KEY|PROXMOX_API_TOKEN|MYSQL_ROOT_PASSWORD|MYSQL_PASSWORD|TOKEN|SECRET|PASSWORD)(?:"|\s)*[:=]\s*(["''])([^"''\r\n]{16,})\2'
+    $bareSecretPattern = '(?im)(?:^|[\s"''])(ACCESS_TOKEN|REFRESH_TOKEN|API_KEY|PRIVATE_KEY|PROXMOX_API_TOKEN|MYSQL_ROOT_PASSWORD|MYSQL_PASSWORD|TOKEN|SECRET|PASSWORD)(?:"|\s)*[:=]\s*([^\r\n\s#;,"'']{16,})(?=$|[\s#;,])'
+    $controlledTestPathPattern = '(^|/)(source-tree/)?(backend|gateway)/tests/|(^|/)(source-tree/)?frontend/.+\.(test|spec)\.|(^|/)(source-tree/)?tools/test-'
+    $controlledTestPlaceholderPattern = '(?i)^(should-not-return|gateway-secret-test-01|control-secret-test-02|event-secret-test-03|extension-secret-test-04|admin-password|operator-password|Admin-Password-123!|Operator-Password-123!|Wrong-Password-123!|New-Admin-Password-456!|Strong-Password-123!|authorization-code-secret|synthetic-secret|synthetic-secret-mapping|secret-redacted|base-redacted|not-a-real-secret|do-not-expose-other|do-not-expose|sqlite://ignored|S3cret:=\\\\value!)$'
+    $codeReferenceExtensions = @('.py', '.ts', '.tsx', '.js', '.jsx', '.java', '.vue')
+    foreach ($item in $PackageFiles) {
+        $isTextCandidate = $item.File.Extension -in $textExtensions -or $item.File.Name -like '*.env.example' -or $item.File.Name -like 'Dockerfile*' -or [string]::IsNullOrWhiteSpace($item.File.Extension)
+        $bytes = [IO.File]::ReadAllBytes($item.File.FullName)
+        $binary = $false
+        $probeLength = [Math]::Min($bytes.Length, 4096)
+        for ($index = 0; $index -lt $probeLength; $index++) {
+            if ($bytes[$index] -eq 0) { $binary = $true; break }
+        }
+        if (-not $isTextCandidate -and $binary) { continue }
+        try {
+            $strictUtf8 = New-Object Text.UTF8Encoding($false, $true)
+            $text = $strictUtf8.GetString($bytes)
+        } catch {
+            if ($isTextCandidate) { throw 'SENSITIVE_SCAN_DECODE_FAILED' }
+            continue
+        }
+        if ($text -match '-----BEGIN [A-Z ]*PRIVATE KEY-----') {
+            throw 'Delivery ZIP contains sensitive file or content'
+        }
+        $secretMatches = @([regex]::Matches($text, $quotedSecretPattern)) + @([regex]::Matches($text, $bareSecretPattern))
+        foreach ($match in $secretMatches) {
+            $value = if ($match.Groups.Count -gt 3 -and $match.Groups[3].Success) { $match.Groups[3].Value } else { $match.Groups[2].Value }
+            $isVariableReference = $value -match '^\$\{[A-Za-z_][A-Za-z0-9_]*\}$' -or $value -match '^[A-Za-z_][A-Za-z0-9_]*\([^\r\n]*\)$'
+            $dotCount = @($value.ToCharArray() | Where-Object { $_ -eq '.' }).Count
+            $isQuotedValue = $match.Groups.Count -gt 3 -and $match.Groups[3].Success
+            $isCodeReference = -not $isQuotedValue -and $item.File.Extension -in $codeReferenceExtensions -and $dotCount -eq 1 -and $value -match '^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*$'
+            if (-not $isVariableReference -and -not $isCodeReference -and $value -notmatch $placeholderPattern -and -not ($item.Relative -match $controlledTestPathPattern -and $value -match $controlledTestPlaceholderPattern)) {
+                throw 'Delivery ZIP contains sensitive file or content'
+            }
+        }
+    }
+}
+
+function Assert-ExtensionJarSourceCommit {
+    param([string]$JarPath, [string]$SourceCommit)
+    $archive = $null
+    try {
+        $archive = [IO.Compression.ZipFile]::OpenRead($JarPath)
+        $manifestEntry = @($archive.Entries | Where-Object { $_.FullName -ieq 'META-INF/MANIFEST.MF' })
+        if ($manifestEntry.Count -ne 1) { throw 'Guacamole extension JAR source commit binding is invalid' }
+        $reader = New-Object IO.StreamReader($manifestEntry[0].Open(), [Text.Encoding]::UTF8)
+        try { $manifestText = $reader.ReadToEnd() } finally { $reader.Dispose() }
+        $matches = [regex]::Matches($manifestText, '(?im)^RemoteOps-Source-Commit:\s*([0-9a-f]{40})\s*$')
+        if ($matches.Count -ne 1 -or $matches[0].Groups[1].Value -ne $SourceCommit) {
+            throw 'Guacamole extension JAR source commit binding is invalid'
+        }
+    }
+    catch [System.IO.InvalidDataException] {
+        throw 'Guacamole extension JAR source commit binding is invalid'
+    }
+    finally {
+        if ($null -ne $archive) { $archive.Dispose() }
+    }
+}
+
 try {
     Expand-Archive -LiteralPath $zip -DestinationPath $tmp
     $textFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File | Where-Object {
@@ -34,11 +146,106 @@ try {
         throw "Delivery ZIP contains nested ZIP files: $($nestedZips.FullName -join ', ')"
     }
 
+    $packageFiles = Get-PackageFiles -Root $tmp
+    Assert-PackageManifestSha -PackageFiles $packageFiles
+    Assert-NoSensitivePackageContent -PackageFiles $packageFiles
+
+    $readmeFiles = @($packageFiles | Where-Object { $_.Relative -eq 'P2-003-DELIVERY-README.md' })
+    if ($readmeFiles.Count -ne 1) { throw 'Delivery ZIP must contain exactly one delivery README' }
+    $readme = $readmeFiles[0]
+    $readmeText = Get-Content -Raw -LiteralPath $readme.File.FullName
+    $fe009PathSignal = @($packageFiles | Where-Object {
+        $_.Relative -match '^docs/(tasks|development|reports)/FE-009A-' -or
+        $_.Relative -match '^docs/(tasks|development|reports)/FE-009B-' -or
+        $_.Relative -match '^docs/(tasks|development|reports)/FE-009C-' -or
+        $_.Relative -match '^docs/(tasks|development|reports)/FE-009-' -or
+        $_.Relative -match '^docs/adr/ADR-00(58|60|61|62|64)-'
+    }).Count -gt 0
+    $fe009Marker = $readmeText -match '(?im)^ReleaseFamily:\s*FE-009\s*$'
+    if ($fe009PathSignal -and -not $fe009Marker) { throw 'FE-009 package metadata is missing' }
+    $isFe009Package = $fe009Marker
+    if ($isFe009Package -and $readmeText -notmatch '(?im)^Package-Version:\s*0\.7\.0-r3\s*$') {
+        throw 'FE-009 package version must be 0.7.0-r3'
+    }
+
     $forbiddenProjectDocs = @(Get-ChildItem -LiteralPath $tmp -Recurse -File | Where-Object {
         $_.FullName.Substring($tmp.Length + 1).Replace('\', '/') -like 'docs/project/*'
     })
     if ($forbiddenProjectDocs.Count -gt 0) {
         throw "Delivery ZIP contains forbidden docs/project files: $($forbiddenProjectDocs.Name -join ', ')"
+    }
+
+    if ($isFe009Package) {
+        $forbiddenFe009 = @($packageFiles | Where-Object {
+            $_.Relative -match '^evidence/' -or
+            $_.Relative -match '^docs/(project|knowledge-base)/' -or
+            $_.Relative -match '^docs/(tasks|development|reports)/FE-00[4-8]' -or
+            $_.Relative -match '^docs/(tasks|development)/P2-003' -or
+            $_.Relative -match '^docs/(tasks|development|reports)/FE-010' -or
+            $_.Relative -match '^docs/adr/ADR-0059-' -or
+            $_.Relative -match '^docs/development/FE-009-'
+        })
+        if ($forbiddenFe009.Count -gt 0) {
+            throw "FE-009 package contains excluded historical/FE-010 entries: $($forbiddenFe009.Relative -join ', ')"
+        }
+
+        $requiredFe009 = @(
+            'docs/tasks/FE-009A-*.md',
+            'docs/tasks/FE-009B-*.md',
+            'docs/tasks/FE-009C-*.md',
+            'docs/adr/ADR-0061-*.md',
+            'docs/adr/ADR-0062-*.md',
+            'docs/adr/ADR-0064-*.md',
+            'docs/reports/FE-009A-*.md',
+            'docs/reports/FE-009B-*.md',
+            'docs/reports/FE-009C-*.md',
+            'docs/development/FE-009A-*.md',
+            'docs/development/FE-009B-*.md',
+            'docs/tasks/FE-009-*.md',
+            'docs/reports/FE-009-*.md',
+            'docs/adr/ADR-0058-*.md',
+            'docs/adr/ADR-0060-*.md',
+            'P2-003-DELIVERY-README.md'
+        )
+        foreach ($pattern in $requiredFe009) {
+            $matches = @($packageFiles | Where-Object {
+                $candidate = $_.Relative
+                $candidate -like $pattern
+            })
+            if ($matches.Count -ne 1) {
+                throw "FE-009 package must contain exactly one $pattern (found $($matches.Count))"
+            }
+        }
+        if ($readmeText -notmatch 'FE-009C-.{1,96}\.md first; it is the only FE-009C company entry' -or
+            $readmeText -notmatch 'FE-009 controlled pilot' -or
+            $readmeText -notmatch 'FE-010.*not included') {
+            throw 'FE-009 package README must identify the FE-009C manual as the only entry and exclude FE-010'
+        }
+        $currentDocs = @(
+            'docs/tasks/FE-009C-*.md',
+            'docs/adr/ADR-0061-*.md',
+            'docs/adr/ADR-0062-*.md',
+            'docs/adr/ADR-0064-*.md',
+            'docs/reports/FE-009C-*.md',
+            'docs/development/FE-009C-*.md'
+        )
+        foreach ($pattern in $currentDocs) {
+            $matches = @($packageFiles | Where-Object { $_.Relative -like $pattern })
+            $expectedCount = if ($pattern -eq 'docs/development/FE-009C-*.md') { 3 } else { 1 }
+            if ($matches.Count -ne $expectedCount) {
+                throw "FE-009 package current FE-009C document must be unique: $pattern (found $($matches.Count))"
+            }
+        }
+        $currentManuals = @($packageFiles | Where-Object {
+            $_.Relative -like 'docs/development/FE-009C-*.md' -and
+            (Get-Content -Raw -LiteralPath $_.File.FullName) -match 'FE009C_COMPANY_ENTRY=YES'
+        })
+        if ($currentManuals.Count -ne 1) {
+            throw 'FE-009 package must contain exactly one FE-009C company entry manual'
+        }
+        if (@($packageFiles | Where-Object { $_.Relative -like 'docs/development/FE-009-*.md' }).Count -ne 0) {
+            throw 'old FE-009 company runbook must not be packaged as a current execution entry'
+        }
     }
 
     $sourceFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter 'SOURCE-COMMIT.txt')
@@ -61,14 +268,22 @@ try {
     if ($envFiles.Count -ne 1) { throw 'Delivery ZIP must contain exactly one .env.example' }
     Assert-P2PackageEnvImageManifest -EnvPath $envFiles[0].FullName -Entries @($imageManifest)
 
-    $jarFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter 'remote-ops-guacamole.jar')
-    $jarHashFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter 'remote-ops-guacamole.jar.sha256')
+    $jarFiles = @($packageFiles | Where-Object { $_.Relative -eq 'extensions/remote-ops-guacamole.jar' })
+    $jarHashFiles = @($packageFiles | Where-Object { $_.Relative -eq 'extensions/remote-ops-guacamole.jar.sha256' })
+    $unexpectedJarFiles = @($packageFiles | Where-Object {
+        $_.File.Name -in @('remote-ops-guacamole.jar', 'remote-ops-guacamole.jar.sha256') -and
+        $_.Relative -notin @('extensions/remote-ops-guacamole.jar', 'extensions/remote-ops-guacamole.jar.sha256')
+    })
     if ($jarFiles.Count -ne 1 -or $jarHashFiles.Count -ne 1) {
-        throw 'Delivery ZIP must contain the extension JAR and its SHA-256 file'
+        throw 'Delivery ZIP must contain the extension JAR and its SHA-256 file under extensions/'
     }
-    $declaredJarHash = ((Get-Content -Raw -LiteralPath $jarHashFiles[0].FullName).Trim() -split '\s+')[0].ToLowerInvariant()
-    $actualJarHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $jarFiles[0].FullName).Hash.ToLowerInvariant()
+    if ($unexpectedJarFiles.Count -gt 0) {
+        throw 'Delivery ZIP contains an extension JAR outside the current package extensions directory'
+    }
+    $declaredJarHash = ((Get-Content -Raw -LiteralPath $jarHashFiles[0].File.FullName).Trim() -split '\s+')[0].ToLowerInvariant()
+    $actualJarHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $jarFiles[0].File.FullName).Hash.ToLowerInvariant()
     if ($declaredJarHash -ne $actualJarHash) { throw 'Guacamole extension JAR checksum mismatch' }
+    Assert-ExtensionJarSourceCommit -JarPath $jarFiles[0].File.FullName -SourceCommit $sourceCommit
 
     Write-Output "RESULT: PASS"
     Write-Output "DEPLOYMENT_TEXT_FILE_COUNT=$($textFiles.Count)"

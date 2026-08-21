@@ -31,7 +31,6 @@ class FeishuHospitalFieldMapping(BaseModel):
     record_id: str = "record_id"
     external_hospital_id: str = "external_hospital_id"
     name: str = "name"
-    region: str = "region"
     source_status: str = "source_status"
     source_updated_at: str = "source_updated_at"
 
@@ -207,7 +206,6 @@ class FeishuHospitalSyncService:
         record_id = _text(record.fields.get(self.mapping.record_id)) or record.record_id.strip()
         external_id = _text(record.fields.get(self.mapping.external_hospital_id))
         name = _text(record.fields.get(self.mapping.name))
-        region = _region_display_text(record.fields.get(self.mapping.region))
         source_status = (_text(record.fields.get(self.mapping.source_status)) or "ACTIVE").upper()
         raw_updated_at = record.fields.get(self.mapping.source_updated_at)
         source_updated_at = _parse_source_datetime(raw_updated_at)
@@ -223,13 +221,10 @@ class FeishuHospitalSyncService:
             raise _RecordError("EXTERNAL_HOSPITAL_ID_TOO_LONG", "external_hospital_id")
         if len(name) > 255:
             raise _RecordError("HOSPITAL_NAME_TOO_LONG", "name")
-        if len(region or "") > 128:
-            raise _RecordError("REGION_TOO_LONG", "region")
         return {
             "record_id": record_id,
             "external_hospital_id": external_id,
             "name": name,
-            "region": region,
             "source_status": source_status[:32],
             "enabled": _status_enabled(source_status),
             "source_updated_at": source_updated_at,
@@ -254,7 +249,6 @@ class FeishuHospitalSyncService:
                 external_hospital_id=mapped["external_hospital_id"],
                 feishu_record_id=mapped["record_id"],
                 name=mapped["name"],
-                region=mapped["region"],
                 source_status=mapped["source_status"],
                 enabled=mapped["enabled"],
                 source_updated_at=mapped["source_updated_at"],
@@ -266,7 +260,6 @@ class FeishuHospitalSyncService:
         was_enabled = existing.enabled
         existing.feishu_record_id = mapped["record_id"]
         existing.name = mapped["name"]
-        existing.region = mapped["region"]
         existing.source_status = mapped["source_status"]
         existing.enabled = mapped["enabled"]
         existing.source_updated_at = mapped["source_updated_at"]
@@ -428,31 +421,6 @@ def _text(value: Any) -> str | None:
         joined = ", ".join(item for item in values if item)
         return joined or None
     return None
-
-
-def _region_display_text(value: Any) -> str | None:
-    """Return only Feishu's user-facing region label, never an option identifier."""
-
-    if value is None:
-        return None
-    if isinstance(value, str):
-        return value.strip() or None
-    if isinstance(value, list):
-        if not value:
-            return None
-        labels = [_region_display_text(item) for item in value]
-        joined = ", ".join(label for label in labels if label)
-        return joined or None
-    if isinstance(value, dict):
-        if not value:
-            return None
-        for key in ("text", "name"):
-            if key in value:
-                return _region_display_text(value[key])
-        nested = value.get("value")
-        if isinstance(nested, (dict, list)):
-            return _region_display_text(nested)
-    raise _RecordError("REGION_VALUE_UNSUPPORTED", "region")
 
 
 def _parse_source_datetime(value: Any) -> datetime | None:

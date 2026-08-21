@@ -42,6 +42,8 @@ class Settings(BaseSettings):
     redeem_claim_ttl_seconds: int = Field(default=30, ge=5, le=120)
     event_retry_deadline_seconds: int = Field(default=86400, ge=3600, le=172800)
     event_worker_lease_seconds: int = Field(default=30, ge=5, le=300)
+    browser_session_reap_grace_seconds: int = Field(default=60, ge=15, le=3600)
+    browser_session_reap_interval_seconds: int = Field(default=30, ge=5, le=3600)
     api_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
     max_event_attempts: int = Field(default=10, ge=1, le=100)
     backoff_seconds: list[int] = Field(default_factory=lambda: [1, 2, 4, 8, 15])

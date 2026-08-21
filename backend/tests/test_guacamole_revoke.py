@@ -64,6 +64,47 @@ def test_worker_delivers_all_contract_revoke_reasons(revoke_db, reason: str) -> 
         assert row.status == SUCCEEDED
 
 
+def test_worker_uses_claim_snapshot_when_session_expires_on_commit(tmp_path: Path) -> None:
+    engine = create_engine(f"sqlite:///{(tmp_path / 'revoke-expiring.db').as_posix()}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, class_=Session)
+    reference = f"remote-launch:{uuid4()}"
+    with factory() as session:
+        session.add(
+            GuacamoleRevokeOutbox(
+                lease_id=uuid4(),
+                launch_reference=reference,
+                reason="FORCE_RELEASED",
+                next_attempt_at=utcnow(),
+            )
+        )
+        session.commit()
+
+    with factory() as session:
+        run_revoke_once(session, FakeGuacamoleProvider(), settings=_settings())
+
+    with factory() as session:
+        row = session.scalar(
+            select(GuacamoleRevokeOutbox).where(GuacamoleRevokeOutbox.launch_reference == reference)
+        )
+        assert row is not None
+        assert row.status == SUCCEEDED
+    engine.dispose()
+
+
+def test_worker_logs_claim_and_delivery_without_sensitive_identifiers(revoke_db, caplog) -> None:
+    caplog.set_level(logging.INFO)
+    reference = f"remote-launch:{uuid4()}"
+    _enqueue(revoke_db, reason="LEASE_RELEASED", reference=reference)
+
+    with revoke_db() as session:
+        run_revoke_once(session, FakeGuacamoleProvider(), settings=_settings())
+
+    assert "GUACAMOLE_REVOKE_CLAIMED" in caplog.text
+    assert "GUACAMOLE_REVOKE_DELIVERED" in caplog.text
+    assert reference not in caplog.text
+
+
 def test_worker_dead_letters_permanent_provider_failure(revoke_db) -> None:
     reference = f"remote-launch:{uuid4()}"
     _enqueue(revoke_db, reason="LEASE_RELEASED", reference=reference)
@@ -165,3 +206,37 @@ def test_scheduled_worker_survives_iteration_failures(monkeypatch, caplog) -> No
         revoke_worker.run_scheduled_revoke_worker()
     assert "secret configuration detail" not in caplog.text
     assert "RuntimeError" in caplog.text
+
+
+def test_worker_iteration_expires_due_leases_before_delivery(revoke_db, monkeypatch) -> None:
+    calls: list[str] = []
+
+    def fake_expire(session: Session, *, now=None) -> int:
+        calls.append("expire")
+        return 1
+
+    def fake_revoke(session: Session, provider, *, settings, now=None, owner=None):
+        calls.append("revoke")
+        return None
+
+    monkeypatch.setattr(revoke_worker, "expire_due_leases", fake_expire)
+    monkeypatch.setattr(revoke_worker, "run_revoke_once", fake_revoke)
+
+    with revoke_db() as session:
+        revoke_worker.run_worker_iteration(
+            session,
+            FakeGuacamoleProvider(),
+            settings=_settings(),
+        )
+
+    assert calls == ["expire", "revoke"]
+
+
+def test_compose_passes_expiry_safety_settings_to_revoke_worker() -> None:
+    compose = (Path(__file__).resolve().parents[2] / "deploy/p2-003/docker-compose.yml").read_text(
+        encoding="utf-8"
+    )
+    worker_block = compose.split("  revoke-worker:", 1)[1].split("  gateway-db:", 1)[0]
+    assert "APP_GUACAMOLE_DISCONNECT_ALERT_SECONDS:" in worker_block
+    assert "APP_WORKSPACE_DISCONNECT_GRACE_SECONDS:" in worker_block
+    assert "APP_WORKSPACE_EXPIRY_SCAN_INTERVAL_SECONDS:" in worker_block

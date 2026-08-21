@@ -1,6 +1,6 @@
 # 项目决策记录
 
-更新时间：2026-08-10
+更新时间：2026-08-21
 
 状态：`ACCEPTED` / `PROVISIONAL` / `SUPERSEDED`
 
@@ -66,6 +66,34 @@
 | D-058 | ACCEPTED（项目经理验收校准） | FE-004 r1 记为核心链路通过，不作为阶段无条件 FINAL PASS | 公司证据证明部署、同源路由和正式 Vue→API→Gateway→Guacamole→RDP 核心链路通过；但 API 时间缺少 UTC 标识违反 FE-002/P2-004 合同，且 rollback/redeploy 和部分浏览器验收无证据。新增 FE-004A 修复与补验，冻结后只生成唯一 `v0.4.0-r2` 包；r1 保留为核心链路证据。 |
 | D-059 | ACCEPTED（项目经理范围冻结） | FE-004B纳入r1补测缺陷和全部UX建议 | DEF-1～DEF-4与UX-1～UX-10纳入FE-004A/B同一修复范围；用户不采用硬删除，保留停用以维护审计和外键历史；force-release必须同时证明租约终态和RDP不可操作。所有代码/测试/台账冻结后只生成唯一r2。 |
 | D-060 | ACCEPTED（本机实现；公司待验收） | FE-004B采用Gateway session-status与Guacamole受控断开完成释放闭环 | 普通/强制释放在外部会话可能存在时均保持`RELEASING`；Gateway仅向生产扩展提供固定`ACTIVE/REVOKED/EXPIRED`状态；扩展收到撤销/过期后关闭tunnel，API只在撤销和disconnect双事实成立时终态释放。查询失败不得假报成功；详见ADR-0048。唯一r2生成前保持公司现场待验收。 |
+
+| D-061 | ACCEPTED（本机实现；公司待复验；区域部分已被D-063取代） | FE-004C处理r2补验缺陷并增加UX-11 | revoke-worker必须有独立固定日志和提交前快照；区域 option ID 映射要求仅保留为历史背景，当前由D-063/ADR-0051移除区域读取和展示；extension events 409 保持 fail-closed 并要求固定 code 诊断；RDP handoff 在新标签页打开，原平台页提供返回/断开控制。r2因源码变化失效；详见ADR-0049。 |
+| D-062 | ACCEPTED（本机实现；公司待复验；区域部分已被D-063取代；历史物料已作废） | FE-004D处理r3主动断开、重连、Lookup和UX-12缺陷 | Gateway revoke 在同一事务内失效 browser session；生产扩展真实 Listener 在 connect 后启动 session-status 轮询并关闭已撤销 tunnel；释放后新 lease 使用新 ticket/session，首次 connect 2xx，旧/冲突/跨租约请求继续固定409；Lookup 显示映射要求仅保留为历史背景，当前由D-063/ADR-0051移除区域读取；申请成功弹窗自动关闭。r3因源码变化失效，r4曾按冻结提交生成但已被FE-005源码变化作废；详见ADR-0050。 |
+| D-063 | ACCEPTED（范围冻结；本机实现/公司待复验） | FE-005移除区域依赖并改为医院名称搜索 | V1 不再同步、解析、请求元数据、写入或展示区域；`hospitals.region` 仅保留历史兼容列，更新不覆盖，新记录为空；旧配置中的`region`键兼容忽略。API和前端只按医院名称包含搜索，唯一标识仅作只读消歧，同名医院全部展示。r4因新源码变化作废，完成本机门禁和台账冻结后只生成唯一r5；详见ADR-0051。 |
+| D-064 | ACCEPTED（本机实现；公司待复验） | FE-005A 先诊断再改变会话行为 | Gateway extension event 对外继续保持固定409和既有 fail-closed 合同；只新增白名单诊断 reason 与不可逆 tunnel hash 前缀，按 Lease-B 时间窗口关联证据后才决定下一行为修复。缺少 disconnect witness 不得提前释放租约；详见 FE-005A 任务书。 |
+| D-065 | ACCEPTED / COMPANY_VALIDATED | FE-006 统一前端异步交互与工作空间申请状态 | 申请分为 acquire/connect/opened/failed 状态，连接失败不得重复申请租约；成功 handoff 后父页面卸载弹窗；目录/审计 URL 状态、局部刷新、防重复、键盘/焦点和脱敏反馈统一实现。公司 r11 已完成真实浏览器、新标签、焦点、断开关标签和管理页面矩阵。 |
+| D-066 | ACCEPTED（本机实现；公司待验证） | FE-007 采用服务端 Cookie 轮换和独立用户断开语义 | 同源服务端在 redeem/handoff/reconnect 时同时清理 `/` 与 `/guacamole` 的旧 HttpOnly ticket/session 路径并签发 fresh cookie；前端不得接触 `document.cookie`。用户断开只撤销当前 tunnel、保留租约并等待 disconnect witness 进入 `DISCONNECTED`；普通释放、管理员 force-release 和 409 fail-closed 合同不改变。详见 ADR-0052、FE-007 公司 AI 交付说明。 |
+| D-067 | ACCEPTED（本机实现；公司待验证） | FE-007A 采用唯一 handoff 窗口、动态迁移 head、失败 session 回收和无会话安全收口 | 每次 handoff 使用不可预测的唯一窗口名，避免同浏览器复用旧 Guacamole SPA 上下文；readiness 从 Alembic graph 读取唯一非空 head；Gateway 只回收超过 grace 且没有 connect 事实的过期 browser session；断开超时兜底必须同时满足 revoke 成功、无活动 RemoteSession、无 CONNECTED intent，并保留独立审计，不伪造 disconnect witness。首连失败且仍为 LEASED、只有已消费 handoff claim 且无活动事实时，普通释放仅启动同一安全时钟并先进入 RELEASING，不得立即终态。旧 ticket/cross-lease/revoked event 409 继续 fail-closed。详见 ADR-0053。 |
+| D-068 | ACCEPTED（本机实现；公司待验证） | FE-007B 断开后创建新会话并清理 Guacamole SPA 认证上下文 | `DISCONNECTED` 租约的下一次进入必须创建新 pending launch intent；旧 claims/intents 先失效并排队 revoke。`INITIAL_REDEEM` 仅对新 `PENDING` intent 允许 `LEASED`/`DISCONNECTED`，旧 intent、旧 ticket、cross-lease、revoked event 继续 409。handoff 前只删除 `localStorage.GUAC_AUTH_TOKEN`，前端不得接触 `document.cookie`。详见 ADR-0054。 |
+| D-069 | HISTORICAL / SUPERSEDED_BY_D-070 | FE-007C 由服务端首轮 session-status、共享 handoff 注册表和活动租约刷新收口 r8 DEF-15/DEF-16 | Production Listener 在 connect 后立即查询一次 session-status，再按有界周期轮询；REVOKED/EXPIRED 关闭实际 tunnel，前端窗口只作辅助。handoff Window 引用放在模块级注册表，详情页与会话页共享；RDP 已在新标签页打开时不提供只会聚焦当前平台页的“返回工作空间”按钮，平台页显示标签切换提示；“断开连接/释放”才关闭登记窗口。r9 公司回传证明 Listener 运行时链路仍未可达，历史 UX 结果保留但 r9 不再执行。详见 ADR-0055。 |
+| D-070 | ACCEPTED（本机实现；公司待验证） | FE-007D 监听器可达性与跨平台交付 | 生产扩展必须在注册、事件接收、认证用户凭据回退和首轮 session-status 轮询处输出固定脱敏日志；缺少运行时配置或浏览器 Cookie 时继续 fail-closed，不放宽 409。发布 ZIP 必须显式使用 `/` 条目名并在公司执行 `unzip -t`/条目完整性检查，避免 Windows 反斜杠导致 Ubuntu 跳过文档。详见 ADR-0056。 |
+| D-071 | ACCEPTED / COMPANY_VALIDATED | FE-007E 复用 revoke-worker 完成到期清理并收敛同步/旧事实/失败租约语义 | `expire_due_leases` 接入现有 revoke-worker 受控周期，保留活动会话、CONNECTED 事实、revoke 成功和审计 fail-closed 门禁；撤销消费后旧 Ticket/旧幂等键的新事件固定409，精确重复仍可幂等；API 不读取 Feishu Secret，前端不提供即时同步按钮；纯失败 `RELEASING` 显示“释放中（自动清理）”，与真实断开等待区分。公司 r11 已完成到期、旧键、同步、浏览器和回滚矩阵；详见 ADR-0057。 |
+| D-072 | ACCEPTED | 公司验收后的凭证提交不反向改变已执行发布包 | 发布冻结 SHA 继续唯一绑定 ZIP、Manifest、JAR 和镜像；公司验收后的提交仅可更新任务/ADR/验收矩阵/公司手册的状态与非执行性摘要，以及项目台账和本地知识库镜像，并明确引用已执行包/SHA。该凭证提交不进入包、不触发重打包，也不得伪装成新的 `SOURCE-COMMIT`；若需修改命令、合同、包内执行内容或运行时代码，则原包失效并重新发布。 |
+| D-073 | ACCEPTED | Phase 3 前端优化采用“试点前基线、首批受控优化、其余版本冻结” | 前端体验直接影响耗时、失败率和满意度，不能等试点结束后才处理；但持续改版会污染指标。FE-008 先关闭 P0/P1，再由 2～3 家或代表用户执行固定版本，最多一次受控优化后冻结剩余十家版本；大型视觉和信息架构重构后置。 |
+| D-074 | ACCEPTED（FE-008范围补充） | Phase 3 试点前纳入管理员看板运营筛选 | FE-008 在现有管理员租约查询契约上实现医院名称、用户和日期范围筛选，使用可读标签、URL/query 恢复、清空和分页重置；不接受原始 UUID 作为产品搜索输入，不恢复区域概念，不修改后端状态机。持续自动刷新、内部枚举优化和文件传输另立后续任务，避免污染试点基线。 |
+| D-075 | ACCEPTED（FE-008原型基线） | Phase 3 试点采用现有领域页面加局部状态反馈 | 采用方案 A：医院目录/详情/申请、我的会话、管理员看板、审计、用户和同步保持独立页面，仅补齐可观察状态、筛选、错误恢复、焦点和防重；方案 B 的统一工作台/分步向导后置到 Phase 3 评估，不在试点前引入新状态或跨端合同。看板筛选 URL 中若保留 `hospital_id`/`user_id`，它们只能来自已加载的受控可见选项；首次加载会校验并清除未知值，用户不能自由输入或通过 URL 注入任意 ID。 |
+| D-076 | ACCEPTED（FE-008交付边界） | FE-008 以完整运行时包承载试点前端基线 | FE-008 只修改前端和文档，但公司执行需要与已验收 FE-007E/r11 运行时同一套 API/Gateway/Guacamole/镜像/JAR 输入；组包器新增 FE-008 release family，包内唯一入口为 `FE-008-company-ai-runbook.md`，版本采用 `0.6.0-r1`。任何前端新提交都会使该包失效并要求重建；公司执行状态由 D-077 记录。 |
+| D-077 | HISTORICAL / SUPERSEDED_BY_D-078 | FE-008 r1 核心验收凭证与后续试点边界 | 历史记录：公司先回传首批 3 站点核心 PASS，因此当时未外推为十家整体通过；后续十家固定模式试点已由 D-078 收口。 |
+| D-078 | ACCEPTED / COMPANY_VALIDATED | FE-008 r1 十家固定模式试点收口与后续边界 | 公司已回传 SITE-01～SITE-10 使用同一 r1 完成 dedicated-instance T1/T2/T3，10/10 成功、无失败、无协助、满意度 5/5；关闭固定模式试点，不外推为 POOL、多连接 catalog 或实例管理界面已完成。`ROLLBACK_REDEPLOY` 因无失败未触发，保持 PENDING。FIND-01/02/03 分别登记为 P2/P2/P1 后续任务；用户管理权限专项仍不属于本轮阻塞。依据 D-072，本次仅更新凭证/台账/知识库，不改变已执行包。 |
+| D-079 | HISTORICAL / SUPERSEDED_BY_D-082 | FE-009 以深模块和串行切片统一收口三项试点后续 | 深模块、串行切片、人工受控清理和不增加 PVE 写权限仍保留；其中“FE-009 不单独出包、最终与 FE-010 联合交付”的子范围已被 D-082 取代。详见 ADR-0058。 |
+| D-080 | ACCEPTED（FE-010 设计） / SUPERSEDED_BY_D-082（联合包子范围） | FE-010 在独占租约上提供受控协作和唯一控制权交接 | 单主租约、实名参与者、control_epoch、关闭见证和受控重连仍是 FE-010 历史设计；其中“FE-009/FE-010 最终联合单包”的子范围已被 D-082 取代，FE-010 当前 DEFERRED / POC_BLOCKED。详见 ADR-0059。 |
+| D-081 | ACCEPTED（本机实现；公司待复验） | FE-009 接续 FE-008-DEF-01，补齐到期扫描可观测性与 RELEASING 安全收口 | `revoke-worker` 每轮记录固定计数；`LEASED`/`DISCONNECTED` 继续保留活动/外部事实 fail-closed 门禁；到期 `RELEASING` 仅在超时、revoke 全部成功且无活动/外部事实时安全收口，其他情况继续 `RELEASING`。worker 与 API 使用相同宽限/告警/扫描配置；详见 ADR-0060。 |
+| D-082 | ACCEPTED（FE-009 独立试点） | FE-009 在 FE-010 POC 阻断期间独立发布 `v0.7.0-r1` | 解除旧的“FE-009/FE-010 必须联合出包”口径。FE-009 builder 显式要求 frontend image，包名固定为 `FE-009-remote-ops-v0.7.0-r1.zip`，README 唯一入口为 FE-009 公司手册；仅纳入 FE-009 当前任务/ADR/手册/报告和必要历史运行基线，排除 FE-010 POC、`docs/project`、evidence、旧执行入口和其他正式 ZIP。包级有效性以冻结 SHA、包内 SOURCE-COMMIT、MANIFEST-SHA256、JAR/image SHA 和 validator 结果判定；本机/包级 PASS 不代表公司 PASS。 |
+| D-083 | ACCEPTED / DEFERRED / POC_BLOCKED | FE-010 因 Guacamole 同连接 join 与控制交接 POC 架构阻断延期 | FE-010 不进入 FE-009 包，不修改 FE-009 运行代码；重新启动前必须取得新的 POC 可执行性证据、解除阻断并重新评估范围、验收、回滚和交付边界。 |
+| D-084 | ACCEPTED / COMPANY_CORE_PASS / FOLLOW_UP_REQUIRED | FE-009A 采用当前释放撤销代际与受控恢复 | 历史 housekeeping dead letter 不得永久阻塞当前释放，但当前 required revoke 必须真实成功；仅同 lease/reference 已撤销或不存在可幂等成功，其他冲突固定409。公司 r2 已完成 DEDICATED/POOL 各三次固定序列、真实 MySQL/Java/Compose 和 rollback；`CONCURRENT_RETRY` 因无安全现场 seam 保持 PENDING。详见 ADR-0061。 |
+| D-085 | ACCEPTED / LOCAL_GATES_PASS / PACKAGE_BUILDER_READY / COMPANY_PENDING | FE-009B 采用受保护配置三态与包内版本化 JAR | `compatibility_key`、`vm_ip`、`guacamole_connection_id` 在通用 PATCH 中省略/null 均保留，非空才替换；归属字段 null 仍用于 DEDICATED/POOL XOR。Guacamole JAR 必须从当前解压包绑定并校验 realpath/SHA，rollback 显式进入上一批准包。POOL 文案改为“池内实例/可复用实例”，不扩大全站 UI。实现与本机门禁已通过；公司运行时/浏览器/rollback 仍待验证。详见 ADR-0062。 |
+| D-086 | ACCEPTED / POLICY_ACTIVE / ARTIFACT_REUSE_TOOLING_PENDING | 后续发布采用变更分级与组件级制品绑定 | 新任务使用 `RC-PATCH/RC-RELEASE/RC-CRITICAL` 固定分类接口和强制升级规则；测试按接口依赖失效。ZIP 仍绑定冻结提交，未变化制品只有在 Manifest v2 自动证明冻结输入摘要、制品 SHA、工具链和来源包一致后才可复用；工具完成前继续整仓 HEAD 绑定，禁止人工例外。详见 ADR-0063、REL-001。 |
+| D-087 | ACCEPTED / LOCAL_GATES_PASS / PACKAGE_PENDING / COMPANY_PENDING | 首个运维受控试用包采用申请前按需Proxmox刷新 | r3继承FE-009B并增加两阶段按需刷新：只刷新缺失/过期候选，外部I/O不持租约锁，刷新后重新进入既有事务；DEDICATED最多1个、POOL最多2个。同幂等键的可重试外部状态失败安全 reopen，provider 单次调用硬上限10秒、单次申请刷新预算硬上限20秒。保留900秒fail-closed、只读PVE权限和管理员手动刷新；周期worker、PVE启停、FE-010和完整视觉重构延期。详见ADR-0064、FE-009C。 |
 
 ## 待决策事项
 

@@ -4,11 +4,56 @@ import { platformApi, setSessionExpiredHandler } from './platform'
 
 afterEach(() => {
   setSessionExpiredHandler(null)
+  window.localStorage.removeItem('GUAC_AUTH_TOKEN')
   vi.unstubAllGlobals()
 })
 
+describe('browser handoff', () => {
+  it('clears the Guacamole SPA auth token before opening a fresh handoff', () => {
+    window.localStorage.setItem('GUAC_AUTH_TOKEN', 'revoked-token-redacted')
+    const handoff = { closed: false } as Window
+    vi.stubGlobal('open', vi.fn().mockReturnValue(handoff))
+
+    expect(platformApi.openBrowserHandoff()).toBe(handoff)
+    expect(window.localStorage.getItem('GUAC_AUTH_TOKEN')).toBeNull()
+  })
+
+  it('opens each same-origin handoff in a fresh named tab context', () => {
+    const handoff = { closed: false } as Window
+    const secondHandoff = { closed: false } as Window
+    const open = vi
+      .fn()
+      .mockReturnValueOnce(handoff)
+      .mockReturnValueOnce(secondHandoff)
+    vi.stubGlobal('open', open)
+
+    expect(platformApi.openBrowserHandoff()).toBe(handoff)
+    expect(platformApi.openBrowserHandoff()).toBe(secondHandoff)
+    expect(open).toHaveBeenCalledTimes(2)
+    const firstName = String(open.mock.calls[0]?.[1])
+    const secondName = String(open.mock.calls[1]?.[1])
+    expect(firstName).toMatch(/^remote-ops-guacamole-/)
+    expect(secondName).toMatch(/^remote-ops-guacamole-/)
+    expect(secondName).not.toBe(firstName)
+    expect(handoff.opener).toBeNull()
+    expect(secondHandoff.opener).toBeNull()
+  })
+
+  it('falls back to the current tab when a popup is blocked', () => {
+    const assign = vi.fn()
+    vi.stubGlobal('open', vi.fn().mockReturnValue(null))
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { assign },
+    })
+
+    expect(platformApi.openBrowserHandoff()).toBeNull()
+    expect(assign).toHaveBeenCalledWith('/v1/browser/handoff')
+  })
+})
+
 describe('platform API session handling', () => {
-  it('sends hospital region and page parameters and returns server totals', async () => {
+  it('sends hospital name search and page parameters without region', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
@@ -18,13 +63,14 @@ describe('platform API session handling', () => {
 
     const page = await platformApi.listHospitals({
       q: '脱敏关键词',
-      region: '测试区域',
       offset: 20,
       limit: 20,
     })
 
-    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('region=')
-    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('offset=20')
+    const requestUrl = String(fetchMock.mock.calls[0]?.[0])
+    expect(requestUrl).toContain('q=')
+    expect(requestUrl).toContain('offset=20')
+    expect(requestUrl).not.toContain('region=')
     expect(page.total).toBe(41)
   })
 
@@ -128,6 +174,25 @@ describe('platform API session handling', () => {
     })
   })
 
+  it('preserves an omitted workspace instance status in PATCH bodies', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ id: 'instance-redacted-1' }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await platformApi.updateWorkspaceInstance?.('instance-redacted-1', {
+      vm_name: '脱敏工作空间',
+    })
+
+    const [, request] = fetchMock.mock.calls[0]
+    expect(request.method).toBe('PATCH')
+    expect(JSON.parse(request.body as string)).toEqual({
+      vm_name: '脱敏工作空间',
+    })
+  })
+
   it('implements admin query contracts and accepts a stable reconnect attempt id', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
@@ -138,6 +203,10 @@ describe('platform API session handling', () => {
 
     await platformApi.listAdminWorkspaceLeases({
       current_only: true,
+      hospital_id: 'hospital-redacted',
+      user_id: 'user-redacted',
+      started_from: '2026-08-11T00:00:00.000Z',
+      started_to: '2026-08-11T04:00:00.000Z',
       offset: 20,
       limit: 20,
     })
@@ -154,9 +223,14 @@ describe('platform API session handling', () => {
     })
     await platformApi.reconnectBrowserSession('stable-attempt-redacted')
 
-    expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
-      '/api/v1/admin/workspace-leases?current_only=true&offset=20&limit=20',
+    const workspaceQuery = String(fetchMock.mock.calls[0]?.[0])
+    expect(workspaceQuery).toContain('/api/v1/admin/workspace-leases?')
+    expect(workspaceQuery).toContain('hospital_id=hospital-redacted')
+    expect(workspaceQuery).toContain('user_id=user-redacted')
+    expect(workspaceQuery).toContain(
+      'started_from=2026-08-11T00%3A00%3A00.000Z',
     )
+    expect(workspaceQuery).toContain('started_to=2026-08-11T04%3A00%3A00.000Z')
     expect(String(fetchMock.mock.calls[1]?.[0])).toContain(
       'actor_user_id=actor-redacted',
     )
@@ -166,5 +240,63 @@ describe('platform API session handling', () => {
     expect(
       JSON.parse((fetchMock.mock.calls[2]?.[1] as RequestInit).body as string),
     ).toEqual({ reconnect_attempt_id: 'stable-attempt-redacted' })
+  })
+
+  it('sends user disconnect as a separate idempotent lease command', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ id: 'lease-redacted-1', status: 'DISCONNECTING' }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await platformApi.disconnectLease('lease-redacted-1', {
+      idempotency_key: 'disconnect-operation-redacted',
+    })
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v1/leases/lease-redacted-1/disconnect',
+      expect.objectContaining({
+        method: 'POST',
+        credentials: 'include',
+        body: JSON.stringify({
+          idempotency_key: 'disconnect-operation-redacted',
+        }),
+      }),
+    )
+  })
+
+  it('keeps release recovery behind the admin endpoint and idempotency body', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        lease_status: 'RELEASING',
+        release_delivery_status: 'FAILED',
+        blocker_reason: 'REVOKE_DEAD_LETTER',
+        required_count: 1,
+        succeeded_count: 0,
+        pending_count: 0,
+        failed_count: 1,
+        rearmed_count: 0,
+        idempotent_replay: false,
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await platformApi.getReleaseRecovery?.('lease-redacted')
+    await platformApi.retryReleaseRecovery?.('lease-redacted', {
+      idempotency_key: 'recovery-key-redacted',
+    })
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      '/api/v1/admin/workspace-leases/lease-redacted/release-recovery',
+    )
+    expect(fetchMock.mock.calls[1]?.[0]).toBe(
+      '/api/v1/admin/workspace-leases/lease-redacted/release-recovery/retry',
+    )
+    expect(
+      JSON.parse((fetchMock.mock.calls[1]?.[1] as RequestInit).body as string),
+    ).toEqual({ idempotency_key: 'recovery-key-redacted' })
   })
 })

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing, vue/multiline-html-element-content-newline */
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 
 import {
   type CurrentUser,
@@ -12,11 +12,12 @@ import {
   type RemoteEnvironmentPatchInput,
   type RemoteEnvironmentStatus,
   type WorkspaceInstance,
+  type WorkspacePool,
   isPermissionError,
   safeErrorMessage,
 } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
-import { navigate } from '@/router'
+import { navigate, navigateToDirectoryPreservingSearch } from '@/router'
 
 import StatePanel from './StatePanel.vue'
 import WorkspaceRequestModal from './WorkspaceRequestModal.vue'
@@ -29,15 +30,22 @@ const props = defineProps<{
 
 const hospital = ref<HospitalDetailsResponse | null>(null)
 const environments = ref<RemoteEnvironment[]>([])
+const pools = ref<WorkspacePool[]>([])
+const poolLoadError = ref('')
 const state = ref<'loading' | 'ready' | 'error' | 'forbidden'>('loading')
 const errorMessage = ref('')
 const editing = ref<RemoteEnvironment | null>(null)
 const formOpen = ref(false)
 const saving = ref(false)
 const saveError = ref('')
+const saveNotice = ref('')
 const contractAvailable = ref(false)
 const availability = ref<Record<string, WorkspaceAvailability>>({})
 const requestEnvironment = ref<RemoteEnvironment | null>(null)
+const requestNotice = ref('')
+let requestTrigger: HTMLElement | null = null
+const formDialog = ref<HTMLElement | null>(null)
+let formTrigger: HTMLElement | null = null
 
 type WorkspaceAvailability =
   'loading' | 'available' | 'busy' | 'offline' | 'unknown'
@@ -50,6 +58,7 @@ const emptyForm = (): RemoteEnvironmentForm => ({
   vpn_vendor: null,
   vpn_auth_type: null,
   workspace_policy: 'DEDICATED',
+  workspace_pool_id: null,
   status: 'CONFIGURING',
   instructions: null,
 })
@@ -130,12 +139,51 @@ async function loadAvailability(items: RemoteEnvironment[]) {
   )
 }
 
-function openRequest(environment: RemoteEnvironment) {
+function openRequest(environment: RemoteEnvironment, event?: MouseEvent) {
+  requestNotice.value = ''
+  requestTrigger = (event?.currentTarget as HTMLElement | null) ?? null
   requestEnvironment.value = environment
 }
 
-async function handleAcquired() {
-  await load()
+function handleAcquired() {
+  // Refresh in place. Calling load() here would set the whole page to
+  // `loading`, unmounting this modal while its handoff promise is still
+  // running; the child would then be remounted with the modal still open.
+  void refreshAfterAcquired()
+}
+
+async function refreshAfterAcquired() {
+  try {
+    const result = await props.api.getHospital(props.id)
+    hospital.value = result
+    environments.value = result.remote_environments ?? []
+    contractAvailable.value = result.remote_environments !== undefined
+    if (contractAvailable.value && props.user.role !== 'ADMIN') {
+      await loadAvailability(environments.value)
+    }
+  } catch {
+    // The handoff owns the primary user action. Keep the loaded detail page
+    // and let its normal retry affordance handle a failed background refresh.
+  }
+}
+
+function handleOpened() {
+  requestNotice.value =
+    '工作空间已在新标签页打开，可在“我的会话”管理重连或释放。'
+  closeRequest()
+}
+
+function handleReleased() {
+  requestNotice.value = '工作空间租约已释放。'
+  closeRequest()
+}
+
+function closeRequest() {
+  requestEnvironment.value = null
+  void nextTick(() => {
+    requestTrigger?.focus()
+    requestTrigger = null
+  })
 }
 
 function resetForm(environment?: RemoteEnvironment) {
@@ -146,6 +194,7 @@ function resetForm(environment?: RemoteEnvironment) {
         vpn_vendor: environment.vpn_vendor,
         vpn_auth_type: environment.vpn_auth_type,
         workspace_policy: environment.workspace_policy,
+        workspace_pool_id: environment.workspace_pool_id ?? null,
         status: environment.status,
         instructions: environment.instructions,
       }
@@ -153,24 +202,64 @@ function resetForm(environment?: RemoteEnvironment) {
   Object.assign(form, next)
 }
 
-function openCreate() {
+function openCreate(event?: MouseEvent) {
+  formTrigger = (event?.currentTarget as HTMLElement | null) ?? null
   editing.value = null
   resetForm()
   saveError.value = ''
+  saveNotice.value = ''
   formOpen.value = true
 }
 
-function openEdit(environment: RemoteEnvironment) {
+function openEdit(environment: RemoteEnvironment, event?: MouseEvent) {
+  formTrigger = (event?.currentTarget as HTMLElement | null) ?? null
   editing.value = environment
   resetForm(environment)
   saveError.value = ''
+  saveNotice.value = ''
   formOpen.value = true
 }
 
-function closeForm() {
+function closeForm(force = false) {
+  if (saving.value && !force) return
   formOpen.value = false
   editing.value = null
   saveError.value = ''
+  saveNotice.value = ''
+  void nextTick(() => {
+    formTrigger?.focus()
+    formTrigger = null
+  })
+}
+
+function changeWorkspacePolicy(event: Event): void {
+  if ((event.target as HTMLSelectElement).value === 'DEDICATED') {
+    form.workspace_pool_id = null
+  }
+}
+
+function handleFormKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    closeForm()
+    return
+  }
+  if (event.key !== 'Tab' || !formDialog.value) return
+  const controls = Array.from(
+    formDialog.value.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled])',
+    ),
+  )
+  if (!controls.length) return
+  const first = controls[0]
+  const last = controls[controls.length - 1]
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault()
+    last.focus()
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault()
+    first.focus()
+  }
 }
 
 async function saveEnvironment() {
@@ -178,6 +267,11 @@ async function saveEnvironment() {
     saveError.value = '请填写远程环境名称。'
     return
   }
+  if (form.workspace_policy === 'POOL' && !form.workspace_pool_id) {
+    saveError.value = '请选择共享池。'
+    return
+  }
+  if (form.workspace_policy === 'DEDICATED') form.workspace_pool_id = null
   saving.value = true
   saveError.value = ''
   try {
@@ -194,8 +288,9 @@ async function saveEnvironment() {
     environments.value = editing.value
       ? environments.value.map((item) => (item.id === saved.id ? saved : item))
       : [...environments.value, saved]
-    closeForm()
+    closeForm(true)
     contractAvailable.value = true
+    saveNotice.value = '远程环境扩展配置已保存。'
   } catch (error) {
     saveError.value = safeErrorMessage(
       error,
@@ -203,6 +298,24 @@ async function saveEnvironment() {
     )
   } finally {
     saving.value = false
+  }
+}
+
+async function loadPools(): Promise<void> {
+  if (props.user.role !== 'ADMIN' || !props.api.listWorkspacePools) {
+    pools.value = []
+    poolLoadError.value = ''
+    return
+  }
+  poolLoadError.value = ''
+  try {
+    pools.value = await props.api.listWorkspacePools({
+      enabled: true,
+      limit: 100,
+    })
+  } catch (error) {
+    pools.value = []
+    poolLoadError.value = safeErrorMessage(error, '共享池列表加载失败')
   }
 }
 
@@ -214,6 +327,7 @@ async function load() {
     hospital.value = result
     environments.value = result.remote_environments ?? []
     contractAvailable.value = result.remote_environments !== undefined
+    await loadPools()
     if (contractAvailable.value && props.user.role !== 'ADMIN') {
       await loadAvailability(environments.value)
     }
@@ -229,6 +343,21 @@ watch(
   () => void load(),
   { immediate: true },
 )
+
+watch(formOpen, (open) => {
+  if (open) {
+    void nextTick(() =>
+      formDialog.value
+        ?.querySelector<HTMLElement>('input, select, textarea, button')
+        ?.focus(),
+    )
+  }
+})
+
+onBeforeUnmount(() => {
+  requestTrigger = null
+  formTrigger = null
+})
 </script>
 
 <template>
@@ -236,7 +365,7 @@ watch(
     <button
       class="back-link"
       type="button"
-      @click="navigate({ name: 'directory' })"
+      @click="navigateToDirectoryPreservingSearch"
     >
       ← 返回医院目录
     </button>
@@ -306,10 +435,6 @@ watch(
               <dd>{{ hospital.feishu_record_id || '未提供' }}</dd>
             </div>
             <div>
-              <dt>区域</dt>
-              <dd>{{ hospital.region || '未提供' }}</dd>
-            </div>
-            <div>
               <dt>源状态</dt>
               <dd>{{ hospital.source_status }}</dd>
             </div>
@@ -331,7 +456,7 @@ watch(
               class="primary-button compact-button"
               type="button"
               :disabled="!contractAvailable"
-              @click="openCreate"
+              @click="openCreate($event)"
             >
               {{ contractAvailable ? '新建远程环境' : '配置入口待后端契约' }}
             </button>
@@ -424,7 +549,7 @@ watch(
                     environment.status !== 'ENABLED' ||
                     availability[environment.id] !== 'available'
                   "
-                  @click="openRequest(environment)"
+                  @click="openRequest(environment, $event)"
                 >
                   {{
                     availability[environment.id] === 'available'
@@ -446,7 +571,7 @@ watch(
                 v-if="user.role === 'ADMIN'"
                 class="secondary-button"
                 type="button"
-                @click="openEdit(environment)"
+                @click="openEdit(environment, $event)"
               >
                 编辑扩展配置
               </button>
@@ -455,20 +580,29 @@ watch(
         </section>
       </div>
 
+      <p v-if="requestNotice" class="notice" role="status">
+        {{ requestNotice }}
+      </p>
+      <p v-if="saveNotice" class="notice" role="status">{{ saveNotice }}</p>
+
       <WorkspaceRequestModal
         v-if="requestEnvironment"
         :api="api"
         :environment="requestEnvironment"
         @acquired="handleAcquired"
-        @close="requestEnvironment = null"
+        @opened="handleOpened"
+        @released="handleReleased"
+        @close="closeRequest"
       />
 
       <div v-if="formOpen" class="modal-backdrop" role="presentation">
         <section
+          ref="formDialog"
           class="modal-card"
           role="dialog"
           aria-modal="true"
           aria-labelledby="environment-form-title"
+          @keydown="handleFormKeydown"
         >
           <div class="panel-heading">
             <div>
@@ -480,8 +614,9 @@ watch(
             <button
               class="icon-button"
               type="button"
+              :disabled="saving"
               aria-label="关闭"
-              @click="closeForm"
+              @click="() => closeForm()"
             >
               ×
             </button>
@@ -509,11 +644,30 @@ watch(
                 maxlength="128"
             /></label>
             <label
-              >工作空间策略<select v-model="form.workspace_policy">
+              >工作空间策略<select
+                v-model="form.workspace_policy"
+                data-testid="environment-policy"
+                @change="changeWorkspacePolicy"
+              >
                 <option value="DEDICATED">固定工作空间</option>
                 <option value="POOL">共享池</option>
               </select></label
             >
+            <label v-if="form.workspace_policy === 'POOL'"
+              >共享池<select
+                v-model="form.workspace_pool_id"
+                data-testid="environment-pool"
+                required
+              >
+                <option :value="null" disabled>请选择共享池</option>
+                <option v-for="pool in pools" :key="pool.id" :value="pool.id">
+                  {{ pool.name }}
+                </option>
+              </select>
+              <span v-if="poolLoadError" class="muted">{{
+                poolLoadError
+              }}</span>
+            </label>
             <label
               >状态<select v-model="form.status">
                 <option value="CONFIGURING">配置中</option>
@@ -533,7 +687,11 @@ watch(
               {{ saveError }}
             </p>
             <div class="form-actions">
-              <button class="secondary-button" type="button" @click="closeForm">
+              <button
+                class="secondary-button"
+                type="button"
+                @click="() => closeForm()"
+              >
                 取消</button
               ><button class="primary-button" type="submit" :disabled="saving">
                 {{ saving ? '保存中…' : '保存扩展配置' }}

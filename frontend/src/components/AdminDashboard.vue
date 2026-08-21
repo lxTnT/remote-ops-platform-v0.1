@@ -1,20 +1,31 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing */
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 
-import type { CurrentUser } from '@/api/platform'
+import type {
+  CurrentUser,
+  Hospital,
+  LocalUser,
+  PlatformApi,
+} from '@/api/platform'
 import { safeErrorMessage } from '@/api/platform'
 import { formatApiDateTime } from '@/dateTime'
 import type {
   AdminPlatformApi,
+  AdminReleaseRecovery,
   AdminWorkspaceLease,
+  AdminWorkspaceLeaseQuery,
   AdminWorkspaceSummary,
 } from '@/api/admin'
+import { createIdempotencyKey } from '@/workspaceFlow'
 import StatePanel from './StatePanel.vue'
+
+type AdminDashboardApi = AdminPlatformApi &
+  Pick<PlatformApi, 'listHospitals' | 'listLocalUsers'>
 
 const props = withDefaults(
   defineProps<{
-    api: AdminPlatformApi
+    api: AdminDashboardApi
     user: CurrentUser
     longOccupancyThresholdSeconds?: number
   }>(),
@@ -26,15 +37,37 @@ const leases = ref<AdminWorkspaceLease[]>([])
 const state = ref<'loading' | 'ready' | 'error' | 'forbidden'>('loading')
 const errorMessage = ref('')
 const selectedLease = ref<AdminWorkspaceLease | null>(null)
+const recoveryLease = ref<AdminWorkspaceLease | null>(null)
+const recovery = ref<AdminReleaseRecovery | null>(null)
+const recoveryLoading = ref(false)
+const recoverySubmitting = ref(false)
+const recoveryError = ref('')
 const releaseReason = ref('')
 const releaseConfirmed = ref(false)
 const releaseError = ref('')
 const releaseSubmitting = ref(false)
+const forceReleaseInFlight = ref(false)
+const actionNotice = ref('')
+const refreshing = ref(false)
+const requestInFlight = ref(false)
+const filterError = ref('')
+const selectedHospitalId = ref('')
+const selectedUserId = ref('')
+const startedFrom = ref('')
+const startedTo = ref('')
+const hospitals = ref<Hospital[]>([])
+const users = ref<LocalUser[]>([])
+const filterOptionsLoading = ref(false)
+const filterOptionsError = ref('')
+let filterOptionsLoaded = false
+let filterOptionsRequest: Promise<void> | null = null
+let pendingPopState = false
 const pageSize = 20
 const offset = ref(0)
 const total = ref(0)
 const dialog = ref<HTMLElement | null>(null)
 const releaseReasonInput = ref<HTMLTextAreaElement | null>(null)
+const recoveryDialog = ref<HTMLElement | null>(null)
 const dashboardHeading = ref<HTMLElement | null>(null)
 let returnFocus: HTMLElement | null = null
 
@@ -69,21 +102,244 @@ function snapshotLabel(
   }[stateValue]
 }
 
-async function load(requestedOffset = offset.value) {
+function recoveryStatusLabel(
+  status: AdminReleaseRecovery['release_delivery_status'],
+): string {
+  const labels: Record<string, string> = {
+    FAILED: '撤销失败',
+    REVOKE_PENDING: '撤销重试中',
+    WAITING_FOR_DISCONNECT: '等待远程桌面断开',
+    READY_TO_COMPLETE: '等待完成释放',
+  }
+  return labels[status ?? ''] ?? '状态待确认'
+}
+
+function recoveryBlockerLabel(
+  blocker: AdminReleaseRecovery['blocker_reason'],
+): string {
+  const labels: Record<string, string> = {
+    REVOKE_DEAD_LETTER: '需要管理员重试撤销',
+    REVOKE_PENDING: '等待撤销 worker 处理',
+    REVOKE_NOT_QUEUED: '等待服务端建立撤销任务',
+    ACTIVE_SESSION: '仍有活动远程会话',
+    EXTERNAL_SESSION_FACT: '仍有外部会话事实',
+  }
+  return labels[blocker ?? ''] ?? '无阻断原因'
+}
+
+function readUrlState(): void {
+  if (typeof window === 'undefined') return
+  const params = new URLSearchParams(window.location.search)
+  selectedHospitalId.value = params.get('hospital_id') ?? ''
+  selectedUserId.value = params.get('user_id') ?? ''
+  startedFrom.value = params.get('started_from') ?? ''
+  startedTo.value = params.get('started_to') ?? ''
+  const parsedOffset = Number.parseInt(params.get('offset') ?? '0', 10)
+  offset.value =
+    Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0
+}
+
+function replaceUrlState(nextOffset: number): void {
+  if (typeof window === 'undefined') return
+  const params = new URLSearchParams()
+  const values: Record<string, string> = {
+    hospital_id: selectedHospitalId.value,
+    user_id: selectedUserId.value,
+    started_from: startedFrom.value,
+    started_to: startedTo.value,
+  }
+  Object.entries(values).forEach(([key, value]) => {
+    if (value) params.set(key, value)
+  })
+  if (nextOffset > 0) params.set('offset', String(nextOffset))
+  const search = params.toString()
+  window.history.replaceState(
+    {},
+    '',
+    `${window.location.pathname}${search ? `?${search}` : ''}`,
+  )
+}
+
+function sanitizeControlledSelections(): void {
+  let changed = false
+  if (
+    selectedHospitalId.value &&
+    !hospitals.value.some(
+      (hospital) => hospital.id === selectedHospitalId.value,
+    )
+  ) {
+    selectedHospitalId.value = ''
+    changed = true
+  }
+  if (
+    selectedUserId.value &&
+    !users.value.some((localUser) => localUser.id === selectedUserId.value)
+  ) {
+    selectedUserId.value = ''
+    changed = true
+  }
+  if (changed) replaceUrlState(offset.value)
+}
+
+function sanitizeUrlDateRange(): void {
+  const fromTimestamp = startedFrom.value
+    ? new Date(startedFrom.value).getTime()
+    : undefined
+  const toTimestamp = startedTo.value
+    ? new Date(startedTo.value).getTime()
+    : undefined
+  const invalidFrom =
+    startedFrom.value !== '' &&
+    (fromTimestamp === undefined || Number.isNaN(fromTimestamp))
+  const invalidTo =
+    startedTo.value !== '' &&
+    (toTimestamp === undefined || Number.isNaN(toTimestamp))
+  if (
+    !invalidFrom &&
+    !invalidTo &&
+    (fromTimestamp === undefined ||
+      toTimestamp === undefined ||
+      (Number.isFinite(fromTimestamp) &&
+        Number.isFinite(toTimestamp) &&
+        toTimestamp >= fromTimestamp))
+  ) {
+    return
+  }
+  startedFrom.value = ''
+  startedTo.value = ''
+  filterError.value =
+    invalidFrom || invalidTo
+      ? 'URL 时间筛选格式无效，已清除时间筛选。'
+      : 'URL 日期范围无效，已清除时间筛选。'
+  replaceUrlState(offset.value)
+}
+
+function writeUrlState(nextOffset: number): void {
+  if (typeof window === 'undefined') return
+  const params = new URLSearchParams()
+  const values: Record<string, string> = {
+    hospital_id: selectedHospitalId.value,
+    user_id: selectedUserId.value,
+    started_from: startedFrom.value,
+    started_to: startedTo.value,
+  }
+  Object.entries(values).forEach(([key, value]) => {
+    if (value) params.set(key, value)
+  })
+  if (nextOffset > 0) params.set('offset', String(nextOffset))
+  const search = params.toString()
+  window.history.pushState(
+    {},
+    '',
+    `${window.location.pathname}${search ? `?${search}` : ''}`,
+  )
+}
+
+function validateFilters(): boolean {
+  const fromTimestamp = startedFrom.value
+    ? new Date(startedFrom.value).getTime()
+    : undefined
+  const toTimestamp = startedTo.value
+    ? new Date(startedTo.value).getTime()
+    : undefined
+  if (
+    (fromTimestamp !== undefined && Number.isNaN(fromTimestamp)) ||
+    (toTimestamp !== undefined && Number.isNaN(toTimestamp))
+  ) {
+    filterError.value = '时间筛选格式无效。'
+    return false
+  }
+  if (
+    fromTimestamp !== undefined &&
+    toTimestamp !== undefined &&
+    toTimestamp < fromTimestamp
+  ) {
+    filterError.value = '结束时间不能早于开始时间。'
+    return false
+  }
+  filterError.value = ''
+  return true
+}
+
+function asIsoDateTime(value: string): string | undefined {
+  if (!value) return undefined
+  const parsed = new Date(value)
+  return Number.isNaN(parsed.getTime()) ? undefined : parsed.toISOString()
+}
+
+function leaseQuery(requestedOffset: number): AdminWorkspaceLeaseQuery {
+  const query: AdminWorkspaceLeaseQuery = {
+    current_only: true,
+    offset: requestedOffset,
+    limit: pageSize,
+  }
+  if (selectedHospitalId.value) query.hospital_id = selectedHospitalId.value
+  if (selectedUserId.value) query.user_id = selectedUserId.value
+  const from = asIsoDateTime(startedFrom.value)
+  const to = asIsoDateTime(startedTo.value)
+  if (from) query.started_from = from
+  if (to) query.started_to = to
+  return query
+}
+
+async function loadFilterOptions(): Promise<void> {
+  if (filterOptionsLoaded) return
+  if (filterOptionsRequest) return filterOptionsRequest
+  filterOptionsLoading.value = true
+  filterOptionsError.value = ''
+  filterOptionsRequest = Promise.all([
+    props.api.listHospitals({ offset: 0, limit: 100 }),
+    props.api.listLocalUsers(),
+  ])
+    .then(([hospitalPage, localUsers]) => {
+      hospitals.value = hospitalPage.items
+      users.value = localUsers
+      sanitizeControlledSelections()
+      filterOptionsLoaded = true
+    })
+    .catch((error) => {
+      filterOptionsError.value = safeErrorMessage(error, '筛选选项加载失败')
+      // Without the controlled option lists, never submit arbitrary URL IDs.
+      if (selectedHospitalId.value || selectedUserId.value) {
+        selectedHospitalId.value = ''
+        selectedUserId.value = ''
+        replaceUrlState(offset.value)
+      }
+    })
+    .finally(() => {
+      filterOptionsLoading.value = false
+      filterOptionsRequest = null
+    })
+  return filterOptionsRequest
+}
+
+async function load(
+  requestedOffset = offset.value,
+  allowDuringForceRelease = false,
+) {
   if (props.user.role !== 'ADMIN') {
     state.value = 'forbidden'
     return
   }
-  state.value = 'loading'
+  if (
+    requestInFlight.value ||
+    (forceReleaseInFlight.value && !allowDuringForceRelease)
+  )
+    return
+  requestInFlight.value = true
+  const hasVisibleData = summary.value !== null || leases.value.length > 0
+  if (!hasVisibleData) state.value = 'loading'
+  else refreshing.value = true
   errorMessage.value = ''
   try {
+    await loadFilterOptions()
+    // Popstate can replace URL values after options were initially cached.
+    // Re-validate on every load so hand-edited history cannot inject IDs.
+    sanitizeControlledSelections()
+    sanitizeUrlDateRange()
     const [nextSummary, leasePage] = await Promise.all([
       props.api.getAdminWorkspaceSummary(),
-      props.api.listAdminWorkspaceLeases({
-        current_only: true,
-        offset: requestedOffset,
-        limit: pageSize,
-      }),
+      props.api.listAdminWorkspaceLeases(leaseQuery(requestedOffset)),
     ])
     summary.value = nextSummary
     leases.value = leasePage.items
@@ -91,19 +347,76 @@ async function load(requestedOffset = offset.value) {
     total.value = leasePage.total
     state.value = 'ready'
   } catch (error) {
-    state.value = 'error'
-    errorMessage.value = safeErrorMessage(error, '看板加载失败')
+    const message = safeErrorMessage(error, '看板加载失败')
+    if (!hasVisibleData) {
+      state.value = 'error'
+      errorMessage.value = message
+    } else {
+      actionNotice.value = message
+    }
+  } finally {
+    refreshing.value = false
+    requestInFlight.value = false
+    if (pendingPopState) {
+      pendingPopState = false
+      readUrlState()
+      void load(offset.value)
+    }
   }
 }
 
+function handlePopState(): void {
+  if (requestInFlight.value) {
+    pendingPopState = true
+    return
+  }
+  readUrlState()
+  void load(offset.value)
+}
+
 function changePage(delta: number) {
+  if (requestInFlight.value || forceReleaseInFlight.value) return
   const next = Math.max(0, offset.value + delta * pageSize)
   if (next >= total.value && total.value > 0) return
+  writeUrlState(next)
   void load(next)
 }
 
+async function pollReleasingLease(leaseId: string): Promise<void> {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const page = await props.api.listAdminWorkspaceLeases({
+      ...leaseQuery(offset.value),
+    })
+    leases.value = page.items
+    total.value = page.total
+    const current = page.items.find((item) => item.lease_id === leaseId)
+    if (!current || current.status !== 'RELEASING') return
+    await new Promise((resolve) => window.setTimeout(resolve, 200))
+  }
+  actionNotice.value =
+    '强制释放仍在等待远程桌面断开，请稍后刷新；在完成前不要重复提交。'
+}
+
+function applyFilters(): void {
+  if (requestInFlight.value || forceReleaseInFlight.value) return
+  if (!validateFilters()) return
+  writeUrlState(0)
+  void load(0)
+}
+
+function clearFilters(): void {
+  if (requestInFlight.value || forceReleaseInFlight.value) return
+  selectedHospitalId.value = ''
+  selectedUserId.value = ''
+  startedFrom.value = ''
+  startedTo.value = ''
+  filterError.value = ''
+  writeUrlState(0)
+  void load(0)
+}
+
 async function beginForceRelease(lease: AdminWorkspaceLease) {
-  if (lease.status === 'RELEASING') return
+  if (lease.status === 'RELEASING' || forceReleaseInFlight.value) return
   returnFocus = document.activeElement as HTMLElement | null
   selectedLease.value = lease
   releaseReason.value = ''
@@ -119,6 +432,61 @@ async function cancelForceRelease() {
   await nextTick()
   returnFocus?.focus()
   returnFocus = null
+}
+
+async function openReleaseRecovery(lease: AdminWorkspaceLease): Promise<void> {
+  if (!props.api.getReleaseRecovery || recoveryLoading.value) return
+  returnFocus = document.activeElement as HTMLElement | null
+  recoveryLease.value = lease
+  recovery.value = null
+  recoveryError.value = ''
+  recoveryLoading.value = true
+  await nextTick()
+  try {
+    recovery.value = await props.api.getReleaseRecovery(lease.lease_id)
+  } catch (error) {
+    recoveryError.value = safeErrorMessage(error, '释放诊断读取失败')
+  } finally {
+    recoveryLoading.value = false
+    await nextTick()
+    recoveryDialog.value?.querySelector<HTMLElement>('button')?.focus()
+  }
+}
+
+function closeReleaseRecovery(): void {
+  if (recoverySubmitting.value) return
+  recoveryLease.value = null
+  recovery.value = null
+  recoveryError.value = ''
+  void nextTick(() => {
+    returnFocus?.focus()
+    returnFocus = null
+  })
+}
+
+async function retryReleaseRecovery(): Promise<void> {
+  const lease = recoveryLease.value
+  if (
+    !lease ||
+    !recovery.value ||
+    recoverySubmitting.value ||
+    !props.api.retryReleaseRecovery ||
+    recovery.value.blocker_reason !== 'REVOKE_DEAD_LETTER'
+  ) {
+    return
+  }
+  recoverySubmitting.value = true
+  recoveryError.value = ''
+  try {
+    recovery.value = await props.api.retryReleaseRecovery(lease.lease_id, {
+      idempotency_key: createIdempotencyKey('release-recovery'),
+    })
+    actionNotice.value = '释放撤销重试已提交，系统正在等待 worker 完成。'
+  } catch (error) {
+    recoveryError.value = safeErrorMessage(error, '释放撤销重试失败')
+  } finally {
+    recoverySubmitting.value = false
+  }
 }
 
 function handleDialogKeydown(event: KeyboardEvent) {
@@ -147,21 +515,37 @@ function handleDialogKeydown(event: KeyboardEvent) {
 
 async function submitForceRelease() {
   const lease = selectedLease.value
-  if (!lease) return
+  if (!lease || forceReleaseInFlight.value) return
   const reason = releaseReason.value.trim()
   if (!reason || !releaseConfirmed.value) {
     releaseError.value = '必须填写原因并确认影响后才能强制释放。'
     return
   }
   releaseSubmitting.value = true
+  forceReleaseInFlight.value = true
   releaseError.value = ''
+  actionNotice.value = ''
   try {
-    await props.api.forceReleaseLease(lease.lease_id, {
+    const released = await props.api.forceReleaseLease(lease.lease_id, {
       reason,
       confirmed: true,
     })
     selectedLease.value = null
-    await load()
+    await load(offset.value, true)
+    const releaseStatus =
+      typeof released === 'object' && released !== null && 'status' in released
+        ? released.status
+        : undefined
+    actionNotice.value =
+      releaseStatus === 'RELEASING'
+        ? '强制释放已提交，系统正在等待远程桌面断开；请稍后刷新状态。'
+        : '工作空间已进入强制释放流程。'
+    const current = leases.value.find(
+      (item) => item.lease_id === lease.lease_id,
+    )
+    if (current?.status === 'RELEASING') {
+      await pollReleasingLease(lease.lease_id)
+    }
     await nextTick()
     dashboardHeading.value?.focus()
     returnFocus = null
@@ -169,10 +553,16 @@ async function submitForceRelease() {
     releaseError.value = safeErrorMessage(error, '强制释放失败')
   } finally {
     releaseSubmitting.value = false
+    forceReleaseInFlight.value = false
   }
 }
 
-void load()
+onMounted(() => {
+  readUrlState()
+  void load(offset.value)
+  window.addEventListener('popstate', handlePopState)
+})
+onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
 </script>
 
 <template>
@@ -206,10 +596,95 @@ void load()
         </h1>
         <p class="muted">只读展示工作空间、租约和 Proxmox 脱敏快照。</p>
       </div>
-      <button class="secondary-button" type="button" @click="() => load()">
-        刷新
+      <button
+        class="secondary-button"
+        type="button"
+        :disabled="requestInFlight || forceReleaseInFlight"
+        @click="() => load()"
+      >
+        {{ refreshing ? '刷新中…' : '刷新' }}
       </button>
     </div>
+
+    <p v-if="actionNotice" class="notice" role="status">{{ actionNotice }}</p>
+
+    <form
+      class="toolbar dashboard-filters"
+      data-testid="dashboard-filter-form"
+      @submit.prevent="applyFilters"
+    >
+      <label
+        >医院名称<select
+          v-model="selectedHospitalId"
+          data-testid="dashboard-hospital-filter"
+          :disabled="
+            requestInFlight || forceReleaseInFlight || filterOptionsLoading
+          "
+        >
+          <option value="">全部医院</option>
+          <option
+            v-for="hospital in hospitals"
+            :key="hospital.id"
+            :value="hospital.id"
+          >
+            {{ hospital.name }}
+          </option>
+        </select></label
+      >
+      <label
+        >用户<select
+          v-model="selectedUserId"
+          data-testid="dashboard-user-filter"
+          :disabled="
+            requestInFlight || forceReleaseInFlight || filterOptionsLoading
+          "
+        >
+          <option value="">全部用户</option>
+          <option
+            v-for="localUser in users"
+            :key="localUser.id"
+            :value="localUser.id"
+          >
+            {{ localUser.name }}
+          </option>
+        </select></label
+      >
+      <label
+        >开始时间<input
+          v-model="startedFrom"
+          data-testid="dashboard-started-from"
+          type="datetime-local"
+          :disabled="requestInFlight || forceReleaseInFlight"
+      /></label>
+      <label
+        >结束时间<input
+          v-model="startedTo"
+          data-testid="dashboard-started-to"
+          type="datetime-local"
+          :disabled="requestInFlight || forceReleaseInFlight"
+      /></label>
+      <div class="form-actions">
+        <button
+          class="secondary-button"
+          type="submit"
+          :disabled="requestInFlight || forceReleaseInFlight"
+        >
+          筛选
+        </button>
+        <button
+          class="secondary-button"
+          type="button"
+          :disabled="requestInFlight || forceReleaseInFlight"
+          @click="clearFilters"
+        >
+          清空
+        </button>
+      </div>
+    </form>
+    <p v-if="filterError" class="form-error" role="alert">{{ filterError }}</p>
+    <p v-if="filterOptionsError" class="form-error" role="alert">
+      {{ filterOptionsError }}
+    </p>
 
     <div v-if="summary" class="stats-grid" aria-label="工作空间状态摘要">
       <article class="stat-card">
@@ -305,13 +780,29 @@ void load()
                 <button
                   class="secondary-button"
                   type="button"
-                  :disabled="lease.status === 'RELEASING'"
+                  :disabled="
+                    lease.status === 'RELEASING' || forceReleaseInFlight
+                  "
                   @click="beginForceRelease(lease)"
                 >
                   {{ lease.status === 'RELEASING' ? '释放处理中' : '强制释放' }}
                 </button>
+                <button
+                  v-if="lease.status === 'RELEASING' && api.getReleaseRecovery"
+                  class="secondary-button"
+                  type="button"
+                  data-testid="release-recovery-open"
+                  :disabled="forceReleaseInFlight || recoveryLoading"
+                  @click="openReleaseRecovery(lease)"
+                >
+                  查看释放状态
+                </button>
                 <small v-if="lease.status === 'RELEASING'">
-                  {{ lease.release_error_code || '等待远程会话断开，请刷新' }}
+                  {{
+                    api.getReleaseRecovery
+                      ? '请查看释放状态诊断。'
+                      : '等待远程会话断开，请刷新。'
+                  }}
                 </small>
               </td>
             </tr>
@@ -327,7 +818,7 @@ void load()
           <button
             class="secondary-button"
             type="button"
-            :disabled="offset === 0"
+            :disabled="offset === 0 || requestInFlight || forceReleaseInFlight"
             @click="changePage(-1)"
           >
             上一页
@@ -335,7 +826,11 @@ void load()
           <button
             class="secondary-button"
             type="button"
-            :disabled="offset + pageSize >= total"
+            :disabled="
+              offset + pageSize >= total ||
+              requestInFlight ||
+              forceReleaseInFlight
+            "
             @click="changePage(1)"
           >
             下一页
@@ -394,7 +889,7 @@ void load()
               取消
             </button>
             <button
-              class="danger-button"
+              class="secondary-button danger-button"
               type="submit"
               :disabled="releaseSubmitting"
             >
@@ -402,6 +897,72 @@ void load()
             </button>
           </div>
         </form>
+      </section>
+    </div>
+    <div v-if="recoveryLease" class="modal-backdrop" role="presentation">
+      <section
+        ref="recoveryDialog"
+        class="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="release-recovery-title"
+      >
+        <h2 id="release-recovery-title">释放状态诊断</h2>
+        <p class="muted">
+          仅展示当前释放代际的固定状态和计数，不显示内部标识或远程凭据。
+        </p>
+        <p v-if="recoveryLoading">正在读取释放状态…</p>
+        <p v-else-if="recoveryError" class="form-error" role="alert">
+          {{ recoveryError }}
+        </p>
+        <template v-else-if="recovery">
+          <dl class="compact-details">
+            <div>
+              <dt>释放状态</dt>
+              <dd>
+                {{ recoveryStatusLabel(recovery.release_delivery_status) }}
+              </dd>
+            </div>
+            <div>
+              <dt>阻断原因</dt>
+              <dd>{{ recoveryBlockerLabel(recovery.blocker_reason) }}</dd>
+            </div>
+            <div>
+              <dt>撤销计数</dt>
+              <dd>
+                必需 {{ recovery.required_count }}；成功
+                {{ recovery.succeeded_count }}； 待处理
+                {{ recovery.pending_count }}；失败 {{ recovery.failed_count }}
+              </dd>
+            </div>
+          </dl>
+          <p v-if="recovery.rearmed_count" class="notice" role="status">
+            已重新排队 {{ recovery.rearmed_count }} 项撤销任务。
+          </p>
+        </template>
+        <div class="form-actions">
+          <button
+            class="secondary-button"
+            type="button"
+            :disabled="recoverySubmitting"
+            @click="closeReleaseRecovery"
+          >
+            关闭
+          </button>
+          <button
+            v-if="
+              recovery?.blocker_reason === 'REVOKE_DEAD_LETTER' &&
+              api.retryReleaseRecovery
+            "
+            class="primary-button"
+            type="button"
+            data-testid="release-recovery-retry"
+            :disabled="recoveryLoading || recoverySubmitting"
+            @click="retryReleaseRecovery"
+          >
+            {{ recoverySubmitting ? '提交中…' : '重试撤销' }}
+          </button>
+        </div>
       </section>
     </div>
   </section>

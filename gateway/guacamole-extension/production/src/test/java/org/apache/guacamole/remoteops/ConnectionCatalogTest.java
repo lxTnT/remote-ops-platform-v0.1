@@ -35,6 +35,24 @@ public class ConnectionCatalogTest {
     }
 
     @Test
+    public void isolatesMultipleConnectionIdsInOneCatalog() throws Exception {
+        ConnectionCatalog catalog = ConnectionCatalog.from(new ByteArrayInputStream(
+                ("connection.conn-a.protocol=rdp\n"
+                + "connection.conn-a.parameter.hostname=synthetic-a.invalid\n"
+                + "connection.conn-a.parameter.port=3389\n"
+                + "connection.conn-b.protocol=rdp\n"
+                + "connection.conn-b.parameter.hostname=synthetic-b.invalid\n"
+                + "connection.conn-b.parameter.port=3390\n")
+                .getBytes(StandardCharsets.UTF_8)));
+
+        Assert.assertEquals("synthetic-a.invalid",
+                catalog.configurationFor("conn-a").getParameter("hostname"));
+        Assert.assertEquals("synthetic-b.invalid",
+                catalog.configurationFor("conn-b").getParameter("hostname"));
+        Assert.assertNull(catalog.configurationFor("conn-c"));
+    }
+
+    @Test
     public void preservesJavaPropertiesEscapesAndBindsExactBytes() throws Exception {
         byte[] bytes = (
                 "connection.conn-01.protocol=rdp\n"

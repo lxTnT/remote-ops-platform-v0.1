@@ -22,7 +22,6 @@ from app.api.remote_environments import (
     visible_environments,
 )
 from app.api.schema import ApiModel
-from app.core.config import get_settings
 from app.db.models import (
     Hospital,
     RemoteEnvironment,
@@ -32,16 +31,6 @@ from app.db.models import (
     SyncRunStatus,
     User,
     UserRole,
-)
-from app.sync.provider import (
-    FeishuBaseProvider,
-    FeishuBaseProviderError,
-    HttpFeishuBaseProvider,
-)
-from app.sync.service import (
-    FeishuHospitalSyncService,
-    SyncAlreadyRunning,
-    SyncSourceUnavailable,
 )
 
 router = APIRouter(prefix="/api/v1", tags=["sync"])
@@ -64,7 +53,6 @@ class HospitalResponse(ApiModel):
     external_hospital_id: str
     feishu_record_id: str | None
     name: str
-    region: str | None
     source_status: str
     enabled: bool
     remote_status: DirectoryRemoteStatus = DirectoryRemoteStatus.UNCONFIGURED
@@ -147,20 +135,12 @@ def _hospital_response(
         external_hospital_id=hospital.external_hospital_id,
         feishu_record_id=hospital.feishu_record_id,
         name=hospital.name,
-        region=hospital.region,
         source_status=hospital.source_status,
         enabled=hospital.enabled,
         remote_status=DirectoryRemoteStatus(remote_status),
         source_updated_at=hospital.source_updated_at,
         last_synced_at=hospital.last_synced_at,
     )
-
-
-def get_feishu_base_provider() -> FeishuBaseProvider:
-    return HttpFeishuBaseProvider(get_settings())
-
-
-BaseProviderDependency = Annotated[FeishuBaseProvider, Depends(get_feishu_base_provider)]
 
 
 @router.get("/hospitals", response_model=HospitalListResponse, summary="List cached hospitals")
@@ -170,7 +150,6 @@ def list_hospitals(
     q: str | None = Query(default=None, max_length=128),
     enabled: bool | None = None,
     remote_status: DirectoryRemoteStatus | None = None,
-    region: str | None = Query(default=None, max_length=128),
     offset: int = Query(default=0, ge=0, le=100_000),
     limit: int = Query(default=50, ge=1, le=100),
 ) -> HospitalListResponse:
@@ -181,9 +160,7 @@ def list_hospitals(
     query = query.where(Hospital.feishu_record_id.is_not(None))
     if q:
         pattern = f"%{q.strip()}%"
-        query = query.where(
-            Hospital.name.like(pattern) | Hospital.external_hospital_id.like(pattern)
-        )
+        query = query.where(Hospital.name.like(pattern))
     if enabled is not None:
         query = query.where(Hospital.enabled.is_(enabled))
     if user.role != UserRole.ADMIN:
@@ -192,8 +169,6 @@ def list_hospitals(
         )
     if remote_status is not None:
         query = query.where(status_expression == remote_status.value)
-    if region:
-        query = query.where(Hospital.region == region.strip())
     total = int(
         session.scalar(select(func.count()).select_from(query.order_by(None).subquery())) or 0
     )
@@ -241,21 +216,13 @@ def get_hospital(
 def trigger_feishu_sync(
     session: DBSession,
     admin: AdminUser,
-    provider: BaseProviderDependency,
 ) -> SyncTriggerResponse:
-    try:
-        service = FeishuHospitalSyncService(session, provider)
-        result = service.sync(trigger="manual", actor_user_id=admin.id)
-    except SyncAlreadyRunning as exc:
-        raise AppError("SYNC_ALREADY_RUNNING", "A Feishu sync is already running", 409) from exc
-    except SyncSourceUnavailable as exc:
-        raise AppError("SYNC_SOURCE_UNAVAILABLE", "Feishu source unavailable", 503) from exc
-    except FeishuBaseProviderError as exc:
-        raise AppError("SYNC_SOURCE_UNAVAILABLE", "Feishu source unavailable", 503) from exc
-    run = session.get(SyncRun, UUID(result.run_id))
-    if run is None:
-        raise AppError("SYNC_RUN_NOT_FOUND", "Sync run not found", 500)
-    return SyncTriggerResponse(run=SyncRunResponse.model_validate(run))
+    del session, admin
+    raise AppError(
+        "SYNC_WORKER_ONLY",
+        "Feishu synchronization is managed by the controlled sync-worker",
+        409,
+    )
 
 
 @router.get("/sync/runs", response_model=list[SyncRunResponse], summary="List sync runs")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 from pydantic import SecretStr
@@ -44,13 +45,107 @@ def _settings(**kwargs: object) -> Settings:
             "record_id": "record_id",
             "external_hospital_id": "external_hospital_id",
             "name": "name",
-            "region": "region",
             "source_status": "source_status",
             "source_updated_at": "source_updated_at",
         },
     }
     values.update(kwargs)
     return Settings(**values)
+
+
+def test_readiness_uses_current_alembic_heads_not_legacy_revision() -> None:
+    heads = readiness_module.current_migration_heads()
+
+    assert len(heads) == 1
+    assert "20260807_0014" not in heads
+
+
+@pytest.mark.parametrize("graph_heads", [(), ("head-a", "head-b")])
+def test_readiness_rejects_missing_or_multiple_heads(monkeypatch, graph_heads) -> None:
+    class _ScriptDirectory:
+        @classmethod
+        def from_config(cls, _config):
+            return cls()
+
+        def get_heads(self):
+            return graph_heads
+
+    monkeypatch.setattr(readiness_module, "ScriptDirectory", _ScriptDirectory)
+    with pytest.raises(RuntimeError, match="exactly one"):
+        readiness_module.current_migration_heads()
+
+
+class _ProbeScalarResult:
+    def __init__(self, value: object) -> None:
+        self.value = value
+
+    def scalars(self) -> _ProbeScalarResult:
+        return self
+
+    def all(self) -> list[object]:
+        return list(self.value) if isinstance(self.value, (tuple, list)) else []
+
+
+class _ProbeDialect:
+    name = "mysql"
+
+
+class _ProbeBind:
+    dialect = _ProbeDialect()
+
+
+class _ProbeSession:
+    """Small MySQL-shaped seam for the head-binding branch of the CLI probe."""
+
+    def __init__(self, *, version: str, revisions: tuple[str, ...]) -> None:
+        self.version = version
+        self.revisions = revisions
+
+    def get_bind(self) -> _ProbeBind:
+        return _ProbeBind()
+
+    def scalar(self, statement) -> object:
+        sql = str(statement)
+        if "SELECT VERSION()" in sql:
+            return self.version
+        return 0
+
+    def execute(self, statement) -> _ProbeScalarResult:
+        assert "alembic_version" in str(statement)
+        return _ProbeScalarResult(self.revisions)
+
+    def get(self, _model, _key) -> None:
+        return None
+
+
+@pytest.mark.parametrize(
+    ("revisions", "expected_code", "expected_output"),
+    [
+        (("current-head",), 0, "MYSQL84_DISPOSABLE_DATABASE: PASS"),
+        (("legacy-head",), 1, "unique migration head"),
+    ],
+)
+def test_empty_mysql_probe_binds_current_head_and_rejects_legacy_head(
+    monkeypatch, capsys, revisions, expected_code, expected_output
+) -> None:
+    """The probe must gate on the graph head before running any fixture writes."""
+
+    monkeypatch.setattr(
+        readiness_module, "current_migration_heads", lambda: frozenset({"current-head"})
+    )
+    monkeypatch.setattr(
+        readiness_module,
+        "record_readiness_gate",
+        lambda **_kwargs: [SimpleNamespace(passed=False)],
+    )
+
+    result = readiness_module.run_empty_mysql84_probe(
+        settings=_settings(),
+        session=_ProbeSession(version="8.4.4", revisions=revisions),
+    )
+
+    assert result == expected_code
+    assert expected_output in capsys.readouterr().out
 
 
 def _write_fixture(tmp_path, *, hospital, environment, instance) -> tuple[object, object]:
@@ -162,7 +257,7 @@ def test_readiness_fails_closed_for_empty_database(local_context, tmp_path) -> N
     assert [(item.name, item.passed) for item in checks] == [
         ("FEISHU_FIELD_MAPPING", True),
         ("FIXTURE_DESCRIPTOR", True),
-        ("FIXTURE_CATALOG", True),
+        ("FIXTURE_CATALOG", False),
         ("FIXTURE_HOSPITAL_SYNCED", False),
         ("FIXTURE_ENVIRONMENT_ENABLED", False),
         ("FIXTURE_INSTANCE_READY", False),

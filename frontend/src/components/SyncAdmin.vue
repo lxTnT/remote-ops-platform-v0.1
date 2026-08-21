@@ -35,8 +35,15 @@ const errorPageError = ref('')
 const errorRetryOffset = ref(0)
 const state = ref<'loading' | 'ready' | 'error' | 'forbidden'>('loading')
 const errorMessage = ref('')
-const triggering = ref(false)
-const triggerMessage = ref('')
+const refreshing = ref(false)
+const requestInFlight = ref(false)
+
+function withoutLegacyRegionErrors(items: SyncError[]): SyncError[] {
+  return items.filter((item) => {
+    const fieldName = item.field_name?.trim().toLowerCase()
+    return fieldName !== 'region' && !item.error_code.startsWith('REGION_')
+  })
+}
 
 const statusLabels: Record<SyncRun['status'], string> = {
   RUNNING: '运行中',
@@ -50,12 +57,16 @@ function formatDate(value: string | null): string {
   return value ? formatApiDateTime(value) : '进行中'
 }
 
-async function load() {
+async function load(): Promise<void> {
   if (props.user.role !== 'ADMIN') {
     state.value = 'forbidden'
     return
   }
-  state.value = 'loading'
+  if (requestInFlight.value) return
+  requestInFlight.value = true
+  const hasVisibleData = runs.value.length > 0 || errors.value.length > 0
+  if (!hasVisibleData) state.value = 'loading'
+  else refreshing.value = true
   errorMessage.value = ''
   try {
     runOffset.value = 0
@@ -68,17 +79,27 @@ async function load() {
     ])
     runs.value = runResult
     hasNextRuns.value = runResult.length === runPageSize
-    errors.value = errorResult
+    errors.value = withoutLegacyRegionErrors(errorResult)
     hasNextErrors.value = errorResult.length === errorPageSize
     state.value = 'ready'
   } catch (error) {
-    state.value = isPermissionError(error) ? 'forbidden' : 'error'
-    errorMessage.value = safeErrorMessage(error, '同步状态加载失败')
+    const message = safeErrorMessage(error, '同步状态加载失败')
+    if (!hasVisibleData) {
+      state.value = isPermissionError(error) ? 'forbidden' : 'error'
+      errorMessage.value = message
+    } else {
+      errorMessage.value = message
+    }
+  } finally {
+    refreshing.value = false
+    requestInFlight.value = false
   }
 }
 
 async function changeRunPage(delta: number) {
+  if (requestInFlight.value || runPageLoading.value) return
   const nextOffset = Math.max(0, runOffset.value + delta * runPageSize)
+  requestInFlight.value = true
   runRetryOffset.value = nextOffset
   runPageLoading.value = true
   runPageError.value = ''
@@ -96,6 +117,7 @@ async function changeRunPage(delta: number) {
     runPageError.value = safeErrorMessage(error, '同步批次加载失败')
   } finally {
     runPageLoading.value = false
+    requestInFlight.value = false
   }
 }
 
@@ -105,7 +127,9 @@ function retryRunPage() {
 }
 
 async function loadErrorPage(requestedOffset: number) {
+  if (requestInFlight.value || errorPageLoading.value) return
   errorRetryOffset.value = requestedOffset
+  requestInFlight.value = true
   errorPageLoading.value = true
   errorPageError.value = ''
   try {
@@ -119,13 +143,14 @@ async function loadErrorPage(requestedOffset: number) {
       errorPageError.value = '已到失败明细最后一页，当前页数据已保留。'
       return
     }
-    errors.value = result
+    errors.value = withoutLegacyRegionErrors(result)
     errorOffset.value = requestedOffset
     hasNextErrors.value = result.length === errorPageSize
   } catch (error) {
     errorPageError.value = safeErrorMessage(error, '失败明细加载失败')
   } finally {
     errorPageLoading.value = false
+    requestInFlight.value = false
   }
 }
 
@@ -137,20 +162,6 @@ function retryErrorPage() {
   void loadErrorPage(errorRetryOffset.value)
 }
 
-async function triggerSync() {
-  triggering.value = true
-  triggerMessage.value = ''
-  try {
-    const result = await props.api.triggerSync()
-    triggerMessage.value = `同步任务已创建：${statusLabels[result.run.status]}`
-    await load()
-  } catch (error) {
-    triggerMessage.value = safeErrorMessage(error, '同步触发失败，请稍后重试。')
-  } finally {
-    triggering.value = false
-  }
-}
-
 void load()
 </script>
 
@@ -158,7 +169,7 @@ void load()
   <StatePanel
     v-if="user.role !== 'ADMIN'"
     title="无权查看同步状态"
-    message="仅管理员可以查看同步批次和触发同步。"
+    message="仅管理员可以查看同步批次；同步由受控 sync-worker 执行。"
   />
   <template v-else>
     <section class="content-section" aria-labelledby="sync-title">
@@ -166,26 +177,26 @@ void load()
         <div>
           <p class="eyebrow">管理员</p>
           <h1 id="sync-title">飞书同步状态</h1>
-          <p class="muted">查看医院主数据同步批次与脱敏失败原因。</p>
+          <p class="muted">
+            查看医院主数据同步批次与脱敏失败原因；同步由受控 sync-worker 执行。
+          </p>
         </div>
-        <button
-          class="primary-button"
-          type="button"
-          :disabled="triggering"
-          @click="triggerSync"
-        >
-          {{ triggering ? '同步中…' : '手动触发同步' }}
-        </button>
       </div>
 
-      <p v-if="triggerMessage" class="notice" role="status">
-        {{ triggerMessage }}
-      </p>
+      <button
+        class="secondary-button"
+        type="button"
+        :disabled="refreshing || requestInFlight"
+        @click="() => load()"
+      >
+        {{ refreshing ? '刷新中…' : '刷新状态' }}
+      </button>
+
       <StatePanel v-if="state === 'loading'" title="正在加载同步状态" />
       <StatePanel
         v-else-if="state === 'forbidden'"
         title="无权查看同步状态"
-        message="仅管理员可以查看同步批次和触发同步。"
+        message="仅管理员可以查看同步批次；同步由受控 sync-worker 执行。"
         action-label="重试"
         @retry="load"
       />
@@ -209,6 +220,7 @@ void load()
             <button
               class="secondary-button"
               type="button"
+              :disabled="requestInFlight"
               @click="retryRunPage"
             >
               重试当前页
@@ -261,7 +273,12 @@ void load()
               <button
                 class="secondary-button"
                 type="button"
-                :disabled="runOffset === 0 || runPageLoading"
+                :disabled="
+                  runOffset === 0 ||
+                  runPageLoading ||
+                  requestInFlight ||
+                  requestInFlight
+                "
                 @click="changeRunPage(-1)"
               >
                 上一页
@@ -269,7 +286,12 @@ void load()
               <button
                 class="secondary-button"
                 type="button"
-                :disabled="!hasNextRuns || runPageLoading"
+                :disabled="
+                  !hasNextRuns ||
+                  runPageLoading ||
+                  requestInFlight ||
+                  requestInFlight
+                "
                 @click="changeRunPage(1)"
               >
                 下一页
@@ -290,6 +312,7 @@ void load()
             <button
               class="secondary-button"
               type="button"
+              :disabled="requestInFlight"
               @click="retryErrorPage"
             >
               重试当前页
@@ -313,7 +336,7 @@ void load()
             </li>
           </ul>
           <nav
-            v-if="errors.length > 0"
+            v-if="errors.length > 0 || hasNextErrors || errorOffset > 0"
             class="pagination"
             aria-label="同步错误分页"
           >
@@ -322,7 +345,12 @@ void load()
               <button
                 class="secondary-button"
                 type="button"
-                :disabled="errorOffset === 0 || errorPageLoading"
+                :disabled="
+                  errorOffset === 0 ||
+                  errorPageLoading ||
+                  requestInFlight ||
+                  requestInFlight
+                "
                 @click="changeErrorPage(-1)"
               >
                 上一页
@@ -330,7 +358,12 @@ void load()
               <button
                 class="secondary-button"
                 type="button"
-                :disabled="!hasNextErrors || errorPageLoading"
+                :disabled="
+                  !hasNextErrors ||
+                  errorPageLoading ||
+                  requestInFlight ||
+                  requestInFlight
+                "
                 @click="changeErrorPage(1)"
               >
                 下一页

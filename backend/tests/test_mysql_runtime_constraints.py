@@ -116,7 +116,10 @@ def _seed_runtime_rows(
         source_status="ACTIVE",
     )
     pool = WorkspacePool(
-        name=f"runtime-pool-{suffix}", pool_type="SHARED", compatibility_key="runtime"
+        name=f"runtime-pool-{suffix}",
+        pool_type="SHARED",
+        compatibility_key="runtime",
+        enabled=True,
     )
     session.add_all([user, hospital, pool])
     session.flush()

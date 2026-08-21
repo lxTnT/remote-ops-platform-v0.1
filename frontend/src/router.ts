@@ -8,6 +8,7 @@ export type Route =
   | { name: 'admin-users' }
   | { name: 'admin-dashboard' }
   | { name: 'admin-audit' }
+  | { name: 'admin-resources' }
 
 export function parseRoute(pathname = window.location.pathname): Route {
   const normalized = pathname.replace(/\/+$/, '') || '/'
@@ -19,6 +20,7 @@ export function parseRoute(pathname = window.location.pathname): Route {
   if (normalized === '/admin/users') return { name: 'admin-users' }
   if (normalized === '/admin/workspaces') return { name: 'admin-dashboard' }
   if (normalized === '/admin/audit') return { name: 'admin-audit' }
+  if (normalized === '/admin/resources') return { name: 'admin-resources' }
   return { name: 'directory' }
 }
 
@@ -36,8 +38,24 @@ export function navigate(route: Route): void {
               ? '/admin/workspaces'
               : route.name === 'admin-audit'
                 ? '/admin/audit'
-                : `/hospitals/${encodeURIComponent(route.id)}`
-  window.history.pushState({}, '', path)
+                : route.name === 'admin-resources'
+                  ? '/admin/resources'
+                  : `/hospitals/${encodeURIComponent(route.id)}`
+  const state =
+    route.name === 'hospital' && window.location.pathname === '/'
+      ? { directorySearch: window.location.search }
+      : {}
+  window.history.pushState(state, '', path)
+  window.dispatchEvent(new PopStateEvent('popstate'))
+}
+
+/** Return to the directory while preserving its last query/filter context. */
+export function navigateToDirectoryPreservingSearch(): void {
+  const search =
+    typeof window.history.state?.directorySearch === 'string'
+      ? window.history.state.directorySearch
+      : ''
+  window.history.pushState({}, '', `/${search.replace(/^\?/, '?')}`)
   window.dispatchEvent(new PopStateEvent('popstate'))
 }
 

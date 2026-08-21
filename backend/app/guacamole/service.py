@@ -223,6 +223,8 @@ def _queue_revoke(
     launch_reference: str,
     reason: str,
     force_requeue: bool = False,
+    required_for_release: bool = False,
+    release_generation: int | None = None,
 ) -> None:
     """Insert one post-commit Gateway revoke command for a launch reference."""
 
@@ -243,8 +245,36 @@ def _queue_revoke(
                 status="READY",
                 attempts=0,
                 next_attempt_at=_now(),
+                required_for_release=required_for_release,
+                release_generation=release_generation,
             )
         )
+    elif required_for_release:
+        # A historical reconnect cleanup can leave a DEAD_LETTER row for the
+        # same launch reference.  A later release owns a new durable fence and
+        # may re-arm that exact row, but only through this controlled path.
+        existing.required_for_release = True
+        existing.release_generation = release_generation
+        existing.reason = reason
+        if existing.status in {"DEAD_LETTER", "RETRYABLE"}:
+            existing.status = "READY"
+            existing.attempts = 0
+            existing.rearm_count += 1
+            existing.lease_owner = None
+            existing.lease_expires_at = None
+            existing.next_attempt_at = _now()
+            existing.last_error_code = None
+            _audit(
+                session,
+                actor_user_id=None,
+                action="GUACAMOLE_REVOKE_REARMED",
+                object_type="GUACAMOLE_REVOKE_OUTBOX",
+                object_id=existing.id,
+                summary={
+                    "rearm_count": existing.rearm_count,
+                    "reason": reason,
+                },
+            )
     elif force_requeue:
         # A release worker may have delivered the first revoke while the
         # provider launch call was still in flight.  Reset the durable command
@@ -278,12 +308,18 @@ def cancel_guacamole_facts(
     reason: str,
     cancel_connected: bool = False,
     preserve_committed_handoff: bool = False,
+    required_for_release: bool = False,
+    release_generation: int | None = None,
 ) -> None:
     """Cancel claims/intents and queue Gateway revokes in the caller transaction.
 
     The caller must already hold the lease row lock.  No network call is made
     here; the outbox is delivered after commit by a dedicated worker.
     """
+
+    if required_for_release and release_generation is None:
+        lease = session.get(WorkspaceLease, lease_id)
+        release_generation = lease.release_generation if lease is not None else None
 
     claims = session.scalars(
         select(GuacamoleLaunchClaim)
@@ -300,8 +336,8 @@ def cancel_guacamole_facts(
         claim.launch_reference for claim in claims if claim.state in {"COMMITTED", "CONSUMED"}
     }
     for claim in claims:
-        if claim.state in {"AUTHORIZED", "COMMITTED"}:
-            if not (preserve_committed_handoff and claim.state == "COMMITTED"):
+        if claim.state in {"AUTHORIZED", "COMMITTED", "CONSUMED"}:
+            if not (preserve_committed_handoff and claim.state in {"COMMITTED", "CONSUMED"}):
                 claim.state = "CANCELLED"
             references.add(claim.launch_reference)
     for intent in intent_rows:
@@ -322,6 +358,8 @@ def cancel_guacamole_facts(
             lease_id=lease_id,
             launch_reference=reference,
             reason=reason,
+            required_for_release=required_for_release,
+            release_generation=release_generation,
         )
 
 
@@ -567,6 +605,19 @@ def launch_lease(
             .with_for_update()
         )
         if existing is not None:
+            if (
+                lease.status == WorkspaceLeaseStatus.DISCONNECTED
+                and existing.status != GuacamoleLaunchIntentStatus.PENDING
+            ):
+                # A witnessed disconnect starts a new session generation.  A
+                # retry with a key from the previous generation must not
+                # replay its CONNECTED/FAILED/EXPIRED intent; the caller must
+                # submit a fresh idempotency key.
+                raise AppError(
+                    "GUACAMOLE_NEW_INTENT_REQUIRED",
+                    "A new launch idempotency key is required after disconnect",
+                    409,
+                )
             if existing.request_fingerprint != fingerprint:
                 raise AppError(
                     "GUACAMOLE_IDEMPOTENCY_KEY_REUSED",
@@ -606,6 +657,14 @@ def launch_lease(
             )
             .order_by(GuacamoleLaunchIntent.updated_at.desc())
         )
+        pending = session.scalar(
+            select(GuacamoleLaunchIntent)
+            .where(
+                GuacamoleLaunchIntent.lease_id == lease.id,
+                GuacamoleLaunchIntent.status == GuacamoleLaunchIntentStatus.PENDING,
+            )
+            .order_by(GuacamoleLaunchIntent.created_at.desc())
+        )
         if active is not None or lease.status == WorkspaceLeaseStatus.IN_USE:
             if latest_connected is None:
                 raise AppError(
@@ -621,27 +680,17 @@ def launch_lease(
                 source_ip=source_ip,
             )
 
-        if lease.status == WorkspaceLeaseStatus.DISCONNECTED and latest_connected is not None:
-            # A disconnected lease remains within the same browser session's
-            # grace window.  Do not let a fresh idempotency key create a second
-            # external launch; callers must reconnect using the original
-            # launch reference and browser cookie.
-            return _replay_intent(
+        if lease.status == WorkspaceLeaseStatus.DISCONNECTED and pending is None:
+            # A new entry after a witnessed disconnect must use a new launch
+            # intent and browser session.  Invalidate the old connected
+            # intent/claims first so a stale ticket cannot be redeemed while
+            # the fresh provider launch is being created.
+            cancel_guacamole_facts(
                 session,
-                lease=lease,
-                intent=latest_connected,
-                user_id=user_id,
-                source_ip=source_ip,
+                lease_id=lease.id,
+                reason="NEW_SESSION_AFTER_DISCONNECT",
+                cancel_connected=True,
             )
-
-        pending = session.scalar(
-            select(GuacamoleLaunchIntent)
-            .where(
-                GuacamoleLaunchIntent.lease_id == lease.id,
-                GuacamoleLaunchIntent.status == GuacamoleLaunchIntentStatus.PENDING,
-            )
-            .order_by(GuacamoleLaunchIntent.created_at.desc())
-        )
         if pending is not None:
             return _replay_intent(
                 session,
@@ -772,7 +821,7 @@ def authorize_launch_claim(
         else GuacamoleLaunchIntentStatus.CONNECTED
     )
     expected_lease_status = (
-        {WorkspaceLeaseStatus.LEASED}
+        {WorkspaceLeaseStatus.LEASED, WorkspaceLeaseStatus.DISCONNECTED}
         if operation == "INITIAL_REDEEM"
         else {WorkspaceLeaseStatus.DISCONNECTED}
     )

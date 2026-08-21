@@ -1,7 +1,8 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { AdminPlatformApi } from '@/api/admin'
+import type { AdminPlatformApi, AdminWorkspaceLeasePage } from '@/api/admin'
+import type { HospitalPage, LocalUser, PlatformApi } from '@/api/platform'
 
 import AdminDashboard from './AdminDashboard.vue'
 
@@ -56,7 +57,10 @@ const lease = {
   },
 }
 
-function apiWith(overrides: Partial<AdminPlatformApi> = {}): AdminPlatformApi {
+type DashboardApi = AdminPlatformApi &
+  Pick<PlatformApi, 'listHospitals' | 'listLocalUsers'>
+
+function apiWith(overrides: Partial<DashboardApi> = {}): DashboardApi {
   return {
     getAdminWorkspaceSummary: vi.fn().mockResolvedValue(summary),
     listAdminWorkspaceLeases: vi.fn().mockResolvedValue({
@@ -67,11 +71,317 @@ function apiWith(overrides: Partial<AdminPlatformApi> = {}): AdminPlatformApi {
     }),
     listAdminAuditLogs: vi.fn(),
     forceReleaseLease: vi.fn().mockResolvedValue({}),
+    listHospitals: vi.fn().mockResolvedValue({
+      items: [
+        {
+          id: 'hospital-redacted',
+          external_hospital_id: 'external-redacted',
+          feishu_record_id: null,
+          name: '脱敏医院',
+          source_status: 'ACTIVE',
+          enabled: true,
+          remote_status: 'ENABLED',
+          source_updated_at: null,
+          last_synced_at: null,
+        },
+      ],
+      offset: 0,
+      limit: 100,
+      total: 1,
+    } satisfies HospitalPage),
+    listLocalUsers: vi.fn().mockResolvedValue([
+      {
+        id: 'operator-redacted',
+        username: 'operator-redacted',
+        name: '脱敏运维',
+        role: 'OPERATOR',
+        status: 'ACTIVE',
+        password_change_required: false,
+        failed_attempts: 0,
+        locked_until: null,
+      } satisfies LocalUser,
+    ]),
     ...overrides,
   }
 }
 
 describe('AdminDashboard', () => {
+  beforeEach(() => {
+    window.history.replaceState({}, '', '/admin/workspaces')
+  })
+
+  it('renders administrator lease filters for hospital, user, and date range', async () => {
+    const wrapper = mount(AdminDashboard, {
+      props: { api: apiWith(), user: admin },
+    })
+    await flushPromises()
+
+    expect(
+      wrapper.get('[data-testid="dashboard-filter-form"]').element,
+    ).toBeDefined()
+    expect(
+      wrapper.get('[data-testid="dashboard-hospital-filter"]').element,
+    ).toBeDefined()
+    expect(
+      wrapper.get('[data-testid="dashboard-user-filter"]').element,
+    ).toBeDefined()
+    expect(
+      wrapper.get('[data-testid="dashboard-started-from"]').element,
+    ).toBeDefined()
+    expect(
+      wrapper.get('[data-testid="dashboard-started-to"]').element,
+    ).toBeDefined()
+  })
+
+  it('sends readable filter selections as controlled query parameters and resets pagination', async () => {
+    const listAdminWorkspaceLeases = vi
+      .fn()
+      .mockResolvedValue({ items: [lease], offset: 0, limit: 20, total: 1 })
+    const api = apiWith({ listAdminWorkspaceLeases })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+
+    await wrapper
+      .get('[data-testid="dashboard-hospital-filter"]')
+      .setValue('hospital-redacted')
+    await wrapper
+      .get('[data-testid="dashboard-user-filter"]')
+      .setValue('operator-redacted')
+    await wrapper
+      .get('[data-testid="dashboard-started-from"]')
+      .setValue('2026-08-11T08:00')
+    await wrapper
+      .get('[data-testid="dashboard-started-to"]')
+      .setValue('2026-08-11T12:00')
+    await wrapper.get('[data-testid="dashboard-filter-form"]').trigger('submit')
+    await flushPromises()
+
+    expect(listAdminWorkspaceLeases).toHaveBeenLastCalledWith({
+      current_only: true,
+      hospital_id: 'hospital-redacted',
+      user_id: 'operator-redacted',
+      started_from: '2026-08-11T00:00:00.000Z',
+      started_to: '2026-08-11T04:00:00.000Z',
+      offset: 0,
+      limit: 20,
+    })
+    expect(window.location.search).toContain('hospital_id=hospital-redacted')
+    expect(window.location.search).toContain('user_id=operator-redacted')
+    expect(window.location.search).not.toContain('offset')
+  })
+
+  it('rejects an inverted date range without requesting the lease page', async () => {
+    const listAdminWorkspaceLeases = vi
+      .fn()
+      .mockResolvedValue({ items: [lease], offset: 0, limit: 20, total: 1 })
+    const api = apiWith({ listAdminWorkspaceLeases })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+    const initialCalls = listAdminWorkspaceLeases.mock.calls.length
+
+    await wrapper
+      .get('[data-testid="dashboard-started-from"]')
+      .setValue('2026-08-11T12:00')
+    await wrapper
+      .get('[data-testid="dashboard-started-to"]')
+      .setValue('2026-08-11T08:00')
+    await wrapper.get('[data-testid="dashboard-filter-form"]').trigger('submit')
+
+    expect(wrapper.text()).toContain('结束时间不能早于开始时间')
+    expect(listAdminWorkspaceLeases).toHaveBeenCalledTimes(initialCalls)
+  })
+
+  it('restores filter selections from URL and writes the next page without dropping them', async () => {
+    window.history.replaceState(
+      {},
+      '',
+      '/admin/workspaces?hospital_id=hospital-redacted&user_id=operator-redacted&offset=0',
+    )
+    const listAdminWorkspaceLeases = vi
+      .fn()
+      .mockResolvedValueOnce({
+        items: [lease],
+        offset: 0,
+        limit: 20,
+        total: 21,
+      })
+      .mockResolvedValueOnce({
+        items: [{ ...lease, lease_id: 'lease-page-2' }],
+        offset: 20,
+        limit: 20,
+        total: 21,
+      })
+    const api = apiWith({ listAdminWorkspaceLeases })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+
+    expect(
+      (
+        wrapper.get('[data-testid="dashboard-hospital-filter"]')
+          .element as HTMLSelectElement
+      ).value,
+    ).toBe('hospital-redacted')
+    expect(
+      (
+        wrapper.get('[data-testid="dashboard-user-filter"]')
+          .element as HTMLSelectElement
+      ).value,
+    ).toBe('operator-redacted')
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '下一页')!
+      .trigger('click')
+    await flushPromises()
+
+    expect(window.location.search).toContain('hospital_id=hospital-redacted')
+    expect(window.location.search).toContain('user_id=operator-redacted')
+    expect(window.location.search).toContain('offset=20')
+    expect(listAdminWorkspaceLeases).toHaveBeenLastCalledWith({
+      current_only: true,
+      hospital_id: 'hospital-redacted',
+      user_id: 'operator-redacted',
+      offset: 20,
+      limit: 20,
+    })
+  })
+
+  it('drops URL filter IDs that are not controlled options before querying', async () => {
+    window.history.replaceState(
+      {},
+      '',
+      '/admin/workspaces?hospital_id=not-an-option&user_id=not-an-option',
+    )
+    const listAdminWorkspaceLeases = vi
+      .fn()
+      .mockResolvedValue({ items: [lease], offset: 0, limit: 20, total: 1 })
+    const api = apiWith({ listAdminWorkspaceLeases })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+
+    expect(listAdminWorkspaceLeases).toHaveBeenLastCalledWith({
+      current_only: true,
+      offset: 0,
+      limit: 20,
+    })
+    expect(window.location.search).toBe('')
+    expect(
+      (
+        wrapper.get('[data-testid="dashboard-hospital-filter"]')
+          .element as HTMLSelectElement
+      ).value,
+    ).toBe('')
+  })
+
+  it('revalidates filter IDs after a popstate URL change', async () => {
+    const listAdminWorkspaceLeases = vi
+      .fn()
+      .mockResolvedValue({ items: [lease], offset: 0, limit: 20, total: 1 })
+    const api = apiWith({ listAdminWorkspaceLeases })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+    listAdminWorkspaceLeases.mockClear()
+
+    window.history.pushState(
+      {},
+      '',
+      '/admin/workspaces?hospital_id=not-an-option&user_id=not-an-option',
+    )
+    window.dispatchEvent(new PopStateEvent('popstate'))
+    await flushPromises()
+
+    expect(listAdminWorkspaceLeases).toHaveBeenCalledWith({
+      current_only: true,
+      offset: 0,
+      limit: 20,
+    })
+    expect(window.location.search).toBe('')
+    wrapper.unmount()
+  })
+
+  it('clears an inverted date range from a popstate URL before querying', async () => {
+    const listAdminWorkspaceLeases = vi
+      .fn()
+      .mockResolvedValue({ items: [lease], offset: 0, limit: 20, total: 1 })
+    const api = apiWith({ listAdminWorkspaceLeases })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+    listAdminWorkspaceLeases.mockClear()
+
+    window.history.pushState(
+      {},
+      '',
+      '/admin/workspaces?started_from=2026-08-11T12%3A00&started_to=2026-08-11T08%3A00',
+    )
+    window.dispatchEvent(new PopStateEvent('popstate'))
+    await flushPromises()
+
+    expect(listAdminWorkspaceLeases).toHaveBeenCalledWith({
+      current_only: true,
+      offset: 0,
+      limit: 20,
+    })
+    expect(window.location.search).toBe('')
+    expect(wrapper.text()).toContain('URL 日期范围无效，已清除时间筛选')
+    wrapper.unmount()
+  })
+
+  it('clears a one-sided invalid date from a popstate URL before querying', async () => {
+    const listAdminWorkspaceLeases = vi
+      .fn()
+      .mockResolvedValue({ items: [lease], offset: 0, limit: 20, total: 1 })
+    const api = apiWith({ listAdminWorkspaceLeases })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+    listAdminWorkspaceLeases.mockClear()
+
+    window.history.pushState(
+      {},
+      '',
+      '/admin/workspaces?started_from=not-a-date',
+    )
+    window.dispatchEvent(new PopStateEvent('popstate'))
+    await flushPromises()
+
+    expect(listAdminWorkspaceLeases).toHaveBeenCalledWith({
+      current_only: true,
+      offset: 0,
+      limit: 20,
+    })
+    expect(window.location.search).toBe('')
+    expect(wrapper.text()).toContain('URL 时间筛选格式无效')
+    wrapper.unmount()
+  })
+
+  it('clears dashboard filters and returns to the first unfiltered page', async () => {
+    const listAdminWorkspaceLeases = vi
+      .fn()
+      .mockResolvedValue({ items: [lease], offset: 0, limit: 20, total: 1 })
+    const api = apiWith({ listAdminWorkspaceLeases })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+
+    await wrapper
+      .get('[data-testid="dashboard-hospital-filter"]')
+      .setValue('hospital-redacted')
+    await wrapper
+      .get('[data-testid="dashboard-user-filter"]')
+      .setValue('operator-redacted')
+    await wrapper.get('[data-testid="dashboard-filter-form"]').trigger('submit')
+    await flushPromises()
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '清空')!
+      .trigger('click')
+    await flushPromises()
+
+    expect(window.location.search).toBe('')
+    expect(listAdminWorkspaceLeases).toHaveBeenLastCalledWith({
+      current_only: true,
+      offset: 0,
+      limit: 20,
+    })
+  })
+
   it('loads summary and current leases for an administrator', async () => {
     const api = apiWith()
     const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
@@ -123,6 +433,90 @@ describe('AdminDashboard', () => {
     expect(wrapper.findAll('tbody tr')).toHaveLength(1)
   })
 
+  it('prevents duplicate dashboard pagination requests while loading', async () => {
+    const secondPage: AdminWorkspaceLeasePage = {
+      items: [
+        {
+          ...lease,
+          lease_id: 'lease-redacted-2',
+          hospital_name: '第二页医院',
+        },
+      ],
+      offset: 20,
+      limit: 20,
+      total: 21,
+    }
+    let resolvePage: (value: AdminWorkspaceLeasePage) => void = () => undefined
+    const pendingPage = new Promise<AdminWorkspaceLeasePage>((resolve) => {
+      resolvePage = resolve
+    })
+    const listAdminWorkspaceLeases = vi
+      .fn()
+      .mockResolvedValueOnce({
+        items: [lease],
+        offset: 0,
+        limit: 20,
+        total: 21,
+      })
+      .mockReturnValueOnce(pendingPage)
+    const api = apiWith({ listAdminWorkspaceLeases })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+
+    const next = wrapper
+      .findAll('button')
+      .find((button) => button.text() === '下一页')!
+    await next.trigger('click')
+    await flushPromises()
+    await next.trigger('click')
+
+    expect(listAdminWorkspaceLeases).toHaveBeenCalledTimes(2)
+    expect(next.attributes('disabled')).toBeDefined()
+
+    resolvePage(secondPage)
+    await flushPromises()
+    expect(wrapper.text()).toContain('第二页医院')
+    expect(
+      wrapper
+        .findAll('button')
+        .find((button) => button.text() === '下一页')
+        ?.attributes('disabled'),
+    ).toBeDefined()
+  })
+
+  it('prevents duplicate dashboard refresh requests while loading', async () => {
+    let resolveSummary: (value: typeof summary) => void = () => undefined
+    const pendingSummary = new Promise<typeof summary>((resolve) => {
+      resolveSummary = resolve
+    })
+    const getAdminWorkspaceSummary = vi
+      .fn()
+      .mockResolvedValueOnce(summary)
+      .mockReturnValueOnce(pendingSummary)
+    const api = apiWith({ getAdminWorkspaceSummary })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+
+    const refresh = wrapper
+      .findAll('button')
+      .find((button) => button.text() === '刷新')!
+    await refresh.trigger('click')
+    await flushPromises()
+    await refresh.trigger('click')
+
+    expect(getAdminWorkspaceSummary).toHaveBeenCalledTimes(2)
+    expect(refresh.attributes('disabled')).toBeDefined()
+
+    resolveSummary(summary)
+    await flushPromises()
+    expect(
+      wrapper
+        .findAll('button')
+        .find((button) => button.text() === '刷新')
+        ?.attributes('disabled'),
+    ).toBeUndefined()
+  })
+
   it('requires reason and confirmation, then reloads after force release', async () => {
     const api = apiWith()
     const wrapper = mount(AdminDashboard, {
@@ -149,6 +543,51 @@ describe('AdminDashboard', () => {
       wrapper.get('#admin-dashboard-title').element,
     )
     wrapper.unmount()
+  })
+
+  it('blocks every force-release action while one request is pending', async () => {
+    const secondLease = {
+      ...lease,
+      lease_id: 'lease-redacted-2',
+      hospital_name: '第二家医院',
+    }
+    let resolveRelease: (value: unknown) => void = () => undefined
+    const forceReleaseLease = vi.fn().mockImplementation(
+      () =>
+        new Promise<unknown>((resolve) => {
+          resolveRelease = resolve
+        }),
+    )
+    const api = apiWith({
+      forceReleaseLease,
+      listAdminWorkspaceLeases: vi.fn().mockResolvedValue({
+        items: [lease, secondLease],
+        offset: 0,
+        limit: 20,
+        total: 2,
+      }),
+    })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+
+    const forceButtons = () =>
+      wrapper
+        .findAll('tbody .secondary-button')
+        .filter((button) => button.text().includes('强制释放'))
+    await forceButtons()[0]!.trigger('click')
+    await wrapper.get('textarea').setValue('脱敏并发测试原因')
+    await wrapper.get('input[type="checkbox"]').setValue(true)
+    await wrapper.get('.modal-card form').trigger('submit')
+    await flushPromises()
+
+    expect(forceReleaseLease).toHaveBeenCalledOnce()
+    expect(forceButtons()[1]!.attributes('disabled')).toBeDefined()
+    await forceButtons()[1]!.trigger('click')
+    expect(wrapper.findAll('.modal-card')).toHaveLength(1)
+    expect(forceReleaseLease).toHaveBeenCalledOnce()
+
+    resolveRelease({ status: 'RELEASED' })
+    await flushPromises()
   })
 
   it('contains keyboard focus and restores it after cancelling the dialog', async () => {
@@ -208,7 +647,63 @@ describe('AdminDashboard', () => {
       .findAll('button')
       .find((item) => item.text() === '释放处理中')
     expect(button?.attributes('disabled')).toBeDefined()
-    expect(wrapper.text()).toContain('GUACAMOLE_DISCONNECT_PENDING')
+    expect(wrapper.text()).toContain('等待远程会话断开，请刷新。')
     expect(wrapper.find('.modal-card').exists()).toBe(false)
+  })
+
+  it('shows deidentified release diagnostics and retries only the current fence', async () => {
+    const releasing = {
+      ...lease,
+      status: 'RELEASING' as const,
+      release_error_code: 'GUACAMOLE_REVOKE_DEAD_LETTER',
+    }
+    const getReleaseRecovery = vi.fn().mockResolvedValue({
+      lease_status: 'RELEASING',
+      release_delivery_status: 'FAILED',
+      blocker_reason: 'REVOKE_DEAD_LETTER',
+      required_count: 1,
+      succeeded_count: 0,
+      pending_count: 0,
+      failed_count: 1,
+      rearmed_count: 0,
+      idempotent_replay: false,
+    })
+    const retryReleaseRecovery = vi.fn().mockResolvedValue({
+      lease_status: 'RELEASING',
+      release_delivery_status: 'REVOKE_PENDING',
+      blocker_reason: 'REVOKE_PENDING',
+      required_count: 1,
+      succeeded_count: 0,
+      pending_count: 1,
+      failed_count: 0,
+      rearmed_count: 1,
+      idempotent_replay: false,
+    })
+    const api = apiWith({
+      listAdminWorkspaceLeases: vi.fn().mockResolvedValue({
+        items: [releasing],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      }),
+      getReleaseRecovery,
+      retryReleaseRecovery,
+    })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="release-recovery-open"]').trigger('click')
+    await flushPromises()
+    expect(getReleaseRecovery).toHaveBeenCalledWith('lease-redacted')
+    expect(wrapper.text()).toContain('撤销失败')
+    expect(wrapper.text()).not.toContain('GUACAMOLE_REVOKE_DEAD_LETTER')
+
+    await wrapper.get('[data-testid="release-recovery-retry"]').trigger('click')
+    await flushPromises()
+    expect(retryReleaseRecovery).toHaveBeenCalledWith(
+      'lease-redacted',
+      expect.objectContaining({ idempotency_key: expect.any(String) }),
+    )
+    expect(wrapper.text()).toContain('重试已提交')
   })
 })
