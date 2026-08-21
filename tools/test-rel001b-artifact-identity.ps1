@@ -137,6 +137,29 @@ try {
     $shadowDifferent = Compare-P2ArtifactBindingShadow -CurrentManifestPath $manifestPath -BaselineManifestPath $baselineManifestPath
     Assert-True ($shadowDifferent.result -eq 'SHADOW_DIFFERENT') 'changed binding is visible in shadow mode'
 
+    $metadataPath = Join-Path $packageRoot 'fixture-metadata.json'
+    $metadata = [ordered]@{
+        schema_version = 1
+        artifacts = @([ordered]@{
+            artifact_id = 'fixture-artifact'
+            artifact_version = '0.0.1'
+            artifact_path = 'fixture-artifact.bin'
+            toolchain_identity = [ordered]@{ runner = 'fixture'; version = '1' }
+            build_status = 'BUILT'
+            approval_status = 'LOCAL_ONLY'
+        })
+    }
+    [IO.File]::WriteAllText($metadataPath, (($metadata | ConvertTo-Json -Depth 10) + "`n"), $utf8)
+    $generatedManifestPath = Join-Path $packageRoot 'GENERATED-MANIFEST-v2.json'
+    $generatorPath = Join-Path $repoRoot 'tools/new-rel001b-manifest-v2.ps1'
+    $generatorOutput = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $generatorPath `
+        -Repository $fixtureRoot -SourceCommit $inputChanged -PackageRoot $packageRoot `
+        -MetadataPath $metadataPath -OutputPath $generatedManifestPath 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "Manifest v2 generator failed:`n$($generatorOutput -join "`n")" }
+    Assert-True (($generatorOutput -join "`n") -match 'RESULT: PASS') 'Manifest v2 generator succeeds'
+    $generatedResult = Assert-P2ArtifactManifestV2 -ManifestPath $generatedManifestPath -Repository $fixtureRoot -ReleaseCommit $inputChanged -PackageRoot $packageRoot
+    Assert-True ($generatedResult.result -eq 'PASS') 'generated Manifest v2 is valid'
+
     $badDescriptor = @{
         schema_version = 1
         artifact_id = 'bad'
@@ -153,6 +176,7 @@ try {
     Write-Output 'RESULT: PASS'
     Write-Output 'REL001B_INPUT_IDENTITY_TESTS=5'
     Write-Output 'REL001B_MANIFEST_SHADOW_TESTS=7'
+    Write-Output 'REL001B_GENERATOR_TESTS=2'
 }
 finally {
     if (Test-Path -LiteralPath $fixtureRoot) { Remove-Item -LiteralPath $fixtureRoot -Recurse -Force }

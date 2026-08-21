@@ -30,6 +30,7 @@ $module = Read-Repo 'tools/P2ArtifactIdentity.psm1'
 $validator = Read-Repo 'tools/validate-delivery-package.ps1'
 $builder = Read-Repo 'tools/build-p2-003-package.ps1'
 $identityTest = Read-Repo 'tools/test-rel001b-artifact-identity.ps1'
+$generator = Read-Repo 'tools/new-rel001b-manifest-v2.ps1'
 
 Require $task 'CHANGE_CLASS=RC-RELEASE' 'RC classification'
 Require $task 'REUSE_DISABLED' 'formal reuse remains disabled'
@@ -52,6 +53,9 @@ Forbid $builder 'Assert-P2ArtifactManifestV2|build_status\s*=\s*[''\"]REUSED' 'f
 Require $identityTest 'non-input documentation does not change digest' 'documentation shadow behavior'
 Require $identityTest 'input blob change changes digest' 'input change behavior'
 Require $identityTest 'toolchain drift is rejected' 'toolchain negative behavior'
+Require $generator 'Get-P2ArtifactInputIdentity' 'Manifest v2 generator uses input identity seam'
+Require $generator 'Assert-P2ArtifactManifestV2' 'Manifest v2 generator validates built output'
+Require-Tracked 'tools/new-rel001b-manifest-v2.ps1'
 
 foreach ($artifactId in @('backend-image', 'gateway-image', 'frontend-image', 'guacamole-extension-jar')) {
     $path = "tools/artifact-inputs/$artifactId.json"

@@ -116,6 +116,7 @@ reused_from_package=null|{package_name,package_sha256}
 - `tools/artifact-revocations.json`
 - `tools/test-rel001b-artifact-identity.ps1`
 - `tools/test-rel001b-contracts.ps1`
+- `tools/new-rel001b-manifest-v2.ps1`
 - `tools/test-fe009-contracts.ps1`（只增加 REL-001B 静态合同）
 - `docs/tasks/REL-001-变更分级与组件级制品复用.md`
 - `docs/tasks/REL-001B-组件输入摘要与Manifest-v2工具.md`
