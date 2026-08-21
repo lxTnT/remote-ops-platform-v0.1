@@ -165,6 +165,11 @@ try {
     [IO.File]::WriteAllText((Join-Path $stageRoot 'extensions/remote-ops-guacamole.jar.sha256'), "$jarSha  remote-ops-guacamole.jar`n", [Text.Encoding]::ASCII)
     [IO.File]::WriteAllText((Join-Path $stageRoot 'SOURCE-COMMIT.txt'), "$sourceCommit`n", [Text.Encoding]::ASCII)
 
+    $companyGuide = @(Get-ChildItem -LiteralPath (Join-Path $stageRoot 'docs/development') -File |
+        Where-Object { $_.Name -like 'FE-011-*.md' } | Select-Object -First 1)
+    if ($companyGuide.Count -ne 1) { throw 'FE-011 company delivery guide is missing from the package stage' }
+    $companyGuideRelative = $companyGuide[0].FullName.Substring($stageRoot.Length + 1).Replace('\', '/')
+
     $readme = @(
         '# FE-011 Remote Ops frontend redesign delivery v0.8.0-r1',
         '',
@@ -174,7 +179,7 @@ try {
         'Images are linux/amd64 offline TARs; the company Ubuntu host must not pull or build images.',
         'This package contains the FE-011 Vue frontend redesign plus the complete runtime baseline required to deploy it.',
         'Backend, Gateway, database, Guacamole, lease, permission and PVE semantics are inherited; FE-011 changes frontend presentation and interaction only.',
-        'Company execution entry: read docs/development/FE-011-公司交付说明.md first. It is the only FE-011 company entry.',
+        "Company execution entry: read $companyGuideRelative first. It is the only FE-011 company entry.",
         'Do not add real credentials, hospital data, IPs, tokens, certificates or runtime logs to this package.',
         'Company browser, representative-user, runtime and rollback evidence remain COMPANY_PENDING until the entry manual is executed.'
     ) -join "`n"
