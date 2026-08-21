@@ -225,5 +225,5 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
 - **R-090 / MITIGATED_LOCAL / P1 / RELEASE_SAFETY / COMPANY_PENDING**：实例通用 PATCH 显式 null
   会清空已有 `guacamole_connection_id`，现场曾导致一个实例无法连接；r1/r2 共用宿主扩展 JAR
   路径也会使 rollback 物料相互覆盖。FE-009B 已在本机固定配置三态、包内 JAR realpath/SHA 绑定、
-  版本隔离 rollback 合同并通过负测；Frontend 依赖、Java/Maven、正式包冻结和公司运行时/浏览器/
-  rollback 证据取得前保持 COMPANY_PENDING。POOL 术语仅为 P3 文案，不扩大该风险。
+  版本隔离 rollback 合同并通过负测；Java/Maven、正式包冻结和公司运行时/浏览器/rollback 证据
+  取得前保持 COMPANY_PENDING。POOL 术语仅为 P3 文案，不扩大该风险。

@@ -133,7 +133,8 @@ MySQL 8.4、Compose、Guacamole/RDP、浏览器和 rollback。
 - Backend 全量：`275 passed / 11 skipped / 5 warnings`；Gateway 全量：`74 passed / 2 skipped /
   1 warning`。Ruff lint/format、mypy、Shell 语法、FE-009B 部署安全合同、临时目录 JAR
   `r3→r2→r3` 绑定/校验负测与 delivery validator 均通过。
-- FE009B-06 的 Vue 行为测试已补齐，但当前工作树没有 `frontend/node_modules`，Vitest 命令以
-  `vitest is not recognized` 退出，故本项保持 `PENDING`，不安装依赖或把静态文案检查写成行为通过。
+- FE009B-06 的 Vue 行为测试已通过：Frontend `15 files / 114 passed`，typecheck/lint/format:check/build
+  均通过；Java/Maven、真实 MySQL 8.4、Compose、公司浏览器/Guacamole/RDP、现场 rollback 和正式
+  包冻结仍为 `PENDING`。
 - Java/Maven、真实 MySQL 8.4、Compose、公司浏览器/Guacamole/RDP、现场 rollback 和正式包冻结
   仍为 `PENDING`；本任务未生成正式 ZIP、镜像或 `artifacts`。

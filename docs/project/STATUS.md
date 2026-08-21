@@ -3,7 +3,7 @@
 更新时间：2026-08-21
 总体状态：Phase 3 FE-009A COMPANY_CORE_PASS / FE-009B LOCAL_GATES_PASS / PACKAGE_BUILDER_READY / COMPANY_PENDING
 当前阶段：FE-009B PATCH 空值与版本化 JAR 回滚安全收口 — FE-010 deferred / POC_BLOCKED
-健康度：黄色（FE-009B 本机代码与部署合同门禁通过；前端依赖、Java/Maven、正式包冻结和公司运行时仍待验证）
+健康度：黄色（FE-009B 本机代码、前端静态门禁与部署合同门禁通过；Java/Maven、正式包冻结和公司运行时仍待验证）
 
 ## 已完成
 
@@ -372,6 +372,6 @@ FE-009B 已完成 PATCH 三态/必填 null `422`、当前包 JAR realpath/SHA/si
 5 warnings`，Gateway 为 `74 passed / 2 skipped / 1 warning`；Ruff lint/format、mypy、Shell
 语法、部署安全合同、临时目录 `r3→r2→r3` JAR 回归和 delivery validator 均通过。
 
-Frontend `WorkspaceResources` 行为测试已补齐，但工作树没有 `frontend/node_modules`，Vitest
-执行保持 `PENDING`；Java/Maven、真实 MySQL 8.4、Compose、公司浏览器/Guacamole/RDP、现场
-rollback 和正式包冻结同样保持 `PENDING`。本任务未生成正式 ZIP、镜像或 `artifacts`。
+Frontend `15 files / 114 passed`，typecheck/lint/format:check/build 均通过；Java/Maven、真实
+MySQL 8.4、Compose、公司浏览器/Guacamole/RDP、现场 rollback 和正式包冻结同样保持 `PENDING`。
+本任务未生成正式 ZIP、镜像或 `artifacts`。

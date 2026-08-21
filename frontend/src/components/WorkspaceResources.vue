@@ -528,7 +528,9 @@ onBeforeUnmount(() => {
         <div class="panel-heading">
           <div>
             <h2 id="pool-list-title">共享池</h2>
-            <p class="muted">新池默认停用；只有存在已复核池内实例时才允许启用。</p>
+            <p class="muted">
+              新池默认停用；只有存在已复核池内实例时才允许启用。
+            </p>
           </div>
           <span class="source-state">{{ pools.length }} 个</span>
         </div>
@@ -586,7 +588,9 @@ onBeforeUnmount(() => {
         <div class="panel-heading">
           <div>
             <h2 id="instance-list-title">工作空间实例</h2>
-            <p class="muted">池内实例必须完成复用复核后才会再次进入分配候选。</p>
+            <p class="muted">
+              池内实例必须完成复用复核后才会再次进入分配候选。
+            </p>
           </div>
           <span class="source-state">{{ instances.length }} 个</span>
         </div>
@@ -721,7 +725,9 @@ onBeforeUnmount(() => {
               type="password"
               autocomplete="off"
           /></label>
-          <p class="muted">创建后默认停用，池内实例绑定后兼容性配置不可修改。</p>
+          <p class="muted">
+            创建后默认停用，池内实例绑定后兼容性配置不可修改。
+          </p>
           <p v-if="modalError" class="form-error" role="alert">
             {{ modalError }}
           </p>
