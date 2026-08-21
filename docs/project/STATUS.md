@@ -379,3 +379,7 @@ Frontend `15 files / 114 passed`，typecheck/lint/format:check/build 均通过�
 等于冻结 HEAD，不在台账硬编码会随提交失效的中间 SHA。这不代表公司 Java/Compose/Guacamole/RDP 运行时通过。真实 MySQL 8.4、公司
 Java/Compose/运行时、公司浏览器/Guacamole/RDP、现场 rollback 和正式包冻结同样保持 `PENDING`。
 任务状态保持 `PACKAGE_BUILDER_READY / COMPANY_PENDING`。
+
+## 发布流程优化（2026-08-21）
+
+D-086/ADR-0063 已建立 `RC-PATCH / RC-RELEASE / RC-CRITICAL` 变更分级、强制升级条件、测试失效矩阵和组件级制品身份。新任务立即按该规范分类；REL-001B 的 Manifest v2、Git blob 输入摘要、validator 与 shadow mode 尚未实现，因此当前 JAR/镜像仍执行整仓冻结 HEAD 绑定，不允许人工复用。本流程提交与 FE-009B 候选分支隔离，不改变其代码、JAR 或公司 PENDING 状态。

@@ -1,6 +1,6 @@
 # 项目风险登记册
 
-更新时间：2026-08-15
+更新时间：2026-08-21
 
 概率/影响：高、中、低
 
@@ -227,3 +227,4 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
   路径也会使 rollback 物料相互覆盖。FE-009B 已在本机固定配置三态、包内 JAR realpath/SHA 绑定、
   版本隔离 rollback 合同并通过负测；Java/Maven、正式包冻结和公司运行时/浏览器/rollback 证据
   取得前保持 COMPANY_PENDING。POOL 术语仅为 P3 文案，不扩大该风险。
+- **R-091 / OPEN / P1 / RELEASE_PROCESS**：若组件级复用仅靠人工判断或输入清单遗漏，可能把与冻结源码不一致、工具链不同或已被撤销的 JAR/镜像带入新包。D-086/ADR-0063 要求工具完成前维持整仓 HEAD 绑定；REL-001B 必须以 Manifest v2、规范化 Git blob 摘要、制品 SHA、工具链、来源包和负向测试自动 fail-closed。shadow mode 与回退验证通过前不得启用正式复用。
