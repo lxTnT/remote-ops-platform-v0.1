@@ -104,12 +104,16 @@ function New-TestPackage {
     $jarHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $jarPath).Hash.ToLowerInvariant()
     [IO.File]::WriteAllText((Join-Path $Directory 'extensions/remote-ops-guacamole.jar.sha256'), "$jarHash  remote-ops-guacamole.jar`n", [Text.Encoding]::ASCII)
     [IO.File]::WriteAllText((Join-Path $Directory 'SOURCE-COMMIT.txt'), "$SourceCommit`n", [Text.Encoding]::ASCII)
-    [IO.File]::WriteAllText((Join-Path $Directory 'P2-003-DELIVERY-README.md'), "# FE-009 controlled pilot delivery v0.7.0-r2`nReleaseFamily: FE-009`nPackage-Version: 0.7.0-r2`nCompany Ubuntu execution: read docs/development/FE-009A-company-runbook.md first; it is the only FE-009A company entry.`nFE-010 is not included.`n", $utf8)
+    [IO.File]::WriteAllText((Join-Path $Directory 'P2-003-DELIVERY-README.md'), "# FE-009 controlled pilot delivery v0.7.0-r3`nReleaseFamily: FE-009`nPackage-Version: 0.7.0-r3`nCompany Ubuntu execution: read docs/development/FE-009B-company-runbook.md first; it is the only FE-009B company entry.`nFE-010 is not included.`n", $utf8)
     foreach ($path in @(
         'docs/tasks/FE-009A-task.md',
+        'docs/tasks/FE-009B-task.md',
         'docs/adr/ADR-0061-revocation.md',
+        'docs/adr/ADR-0062-config.md',
         'docs/reports/FE-009A-matrix.md',
+        'docs/reports/FE-009B-matrix.md',
         'docs/development/FE-009A-company-runbook.md',
+        'docs/development/FE-009B-company-runbook.md',
         'docs/tasks/FE-009-historical-task.md',
         'docs/reports/FE-009-historical-report.md',
         'docs/adr/ADR-0058-resource.md',
@@ -117,7 +121,7 @@ function New-TestPackage {
     )) {
         $full = Join-Path $Directory $path
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $full) | Out-Null
-        [IO.File]::WriteAllText($full, "FE-009A v0.7.0-r2 test fixture`n", $utf8)
+        [IO.File]::WriteAllText($full, "FE-009A v0.7.0-r2 supporting fixture`n", $utf8)
     }
     if ($IncludeSensitiveContent) {
         $testSecret = 'hardcoded-' + 'token-123456'
@@ -152,11 +156,11 @@ New-Item -ItemType Directory -Force -Path $root | Out-Null
 try {
     $sourceCommit = (git -C $repo rev-parse HEAD).Trim()
     $positiveDir = Join-Path $root 'positive'
-    $positiveZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r2.zip'
+    $positiveZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r3.zip'
     New-Item -ItemType Directory -Force -Path $positiveDir | Out-Null
     New-TestPackage -Directory $positiveDir -ZipPath $positiveZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$false -IncludeSensitiveContent:$false
     $positive = Invoke-Validator -ZipPath $positiveZip
-    if ($positive.ExitCode -ne 0 -or $positive.Output -notmatch 'RESULT: PASS') { throw "validator positive r2 fixture did not pass`n$($positive.Output)" }
+    if ($positive.ExitCode -ne 0 -or $positive.Output -notmatch 'RESULT: PASS') { throw "validator positive r3 fixture did not pass`n$($positive.Output)" }
 
     $renamedZip = Join-Path $root 'renamed-fe009-delivery.zip'
     Copy-Item -LiteralPath $positiveZip -Destination $renamedZip
@@ -168,23 +172,23 @@ try {
     New-Item -ItemType Directory -Force -Path $wrongVersionDir | Out-Null
     New-TestPackage -Directory $wrongVersionDir -ZipPath $wrongVersionZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$false -IncludeSensitiveContent:$false
     $readmePath = Join-Path $wrongVersionDir 'P2-003-DELIVERY-README.md'
-    $readmeText = [IO.File]::ReadAllText($readmePath).Replace('Package-Version: 0.7.0-r2', 'Package-Version: 0.7.0-r1')
+    $readmeText = [IO.File]::ReadAllText($readmePath).Replace('Package-Version: 0.7.0-r3', 'Package-Version: 0.7.0-r2')
     [IO.File]::WriteAllText($readmePath, $readmeText, $utf8)
     Rebuild-TestZip -Directory $wrongVersionDir -ZipPath $wrongVersionZip
-    Assert-ValidatorFail (Invoke-Validator $wrongVersionZip) 'FE-009 package version must be 0.7.0-r2' 'wrong-version'
+    Assert-ValidatorFail (Invoke-Validator $wrongVersionZip) 'FE-009 package version must be 0.7.0-r3' 'wrong-version'
 
     $duplicateDir = Join-Path $root 'duplicate'
-    $duplicateZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r2-duplicate.zip'
+    $duplicateZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r3-duplicate.zip'
     New-Item -ItemType Directory -Force -Path $duplicateDir | Out-Null
     New-TestPackage -Directory $duplicateDir -ZipPath $duplicateZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$false -IncludeSensitiveContent:$false
-    $duplicateDoc = Join-Path $duplicateDir 'docs/tasks/FE-009A-duplicate.md'
+    $duplicateDoc = Join-Path $duplicateDir 'docs/tasks/FE-009B-duplicate.md'
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $duplicateDoc) | Out-Null
-    [IO.File]::WriteAllText($duplicateDoc, 'duplicate current FE-009A task`n', $utf8)
+    [IO.File]::WriteAllText($duplicateDoc, 'duplicate current FE-009B task`n', $utf8)
     Rebuild-TestZip -Directory $duplicateDir -ZipPath $duplicateZip
-    Assert-ValidatorFail (Invoke-Validator $duplicateZip) 'must contain exactly one docs/tasks/FE-009A-\*\.md' 'duplicate'
+    Assert-ValidatorFail (Invoke-Validator $duplicateZip) 'must contain exactly one docs/tasks/FE-009B-\*\.md' 'duplicate'
 
     $oldEntryDir = Join-Path $root 'old-entry'
-    $oldEntryZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r2-old-entry.zip'
+    $oldEntryZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r3-old-entry.zip'
     New-Item -ItemType Directory -Force -Path $oldEntryDir | Out-Null
     New-TestPackage -Directory $oldEntryDir -ZipPath $oldEntryZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$false -IncludeSensitiveContent:$false
     $oldEntry = Join-Path $oldEntryDir 'docs/development/FE-009-legacy-company-runbook.md'
@@ -194,15 +198,15 @@ try {
     Assert-ValidatorFail (Invoke-Validator $oldEntryZip) 'FE-009 package contains excluded historical/FE-010 entries|old FE-009 company runbook' 'old execution entry'
 
     $missingDir = Join-Path $root 'missing-current'
-    $missingZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r2-missing-current.zip'
+    $missingZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r3-missing-current.zip'
     New-Item -ItemType Directory -Force -Path $missingDir | Out-Null
     New-TestPackage -Directory $missingDir -ZipPath $missingZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$false -IncludeSensitiveContent:$false
-    Remove-Item -LiteralPath (Join-Path $missingDir 'docs/development/FE-009A-company-runbook.md') -Force
+    Remove-Item -LiteralPath (Join-Path $missingDir 'docs/development/FE-009B-company-runbook.md') -Force
     Rebuild-TestZip -Directory $missingDir -ZipPath $missingZip
-    Assert-ValidatorFail (Invoke-Validator $missingZip) 'must contain exactly one docs/development/FE-009A-\*\.md' 'missing current document'
+    Assert-ValidatorFail (Invoke-Validator $missingZip) 'must contain exactly one docs/development/FE-009B-\*\.md' 'missing current document'
 
     $sourceTreeDir = Join-Path $root 'real-source-tree'
-    $sourceTreeZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r2-real-source-tree.zip'
+    $sourceTreeZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r3-real-source-tree.zip'
     New-TestPackage -Directory $sourceTreeDir -ZipPath $sourceTreeZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$false -IncludeSensitiveContent:$false
     foreach ($sourceRoot in @('backend', 'frontend/src', 'gateway', 'tools')) {
         $sourcePath = Join-Path $repo $sourceRoot
@@ -210,7 +214,7 @@ try {
         New-Item -ItemType Directory -Force -Path $destination | Out-Null
         Copy-Item -LiteralPath $sourcePath -Destination (Split-Path -Parent $destination) -Recurse -Force
     }
-    foreach ($docPattern in @('docs/tasks/FE-009A-*.md', 'docs/adr/ADR-0061-*.md', 'docs/reports/FE-009A-*.md', 'docs/development/FE-009A-*.md', 'docs/tasks/FE-009-*.md', 'docs/reports/FE-009-*.md', 'docs/adr/ADR-0058-*.md', 'docs/adr/ADR-0060-*.md')) {
+    foreach ($docPattern in @('docs/tasks/FE-009A-*.md', 'docs/tasks/FE-009B-*.md', 'docs/adr/ADR-0061-*.md', 'docs/adr/ADR-0062-*.md', 'docs/reports/FE-009A-*.md', 'docs/reports/FE-009B-*.md', 'docs/development/FE-009A-*.md', 'docs/development/FE-009B-*.md', 'docs/tasks/FE-009-*.md', 'docs/reports/FE-009-*.md', 'docs/adr/ADR-0058-*.md', 'docs/adr/ADR-0060-*.md')) {
         $doc = Get-ChildItem -LiteralPath (Join-Path $repo (Split-Path $docPattern -Parent)) -Filter (Split-Path $docPattern -Leaf) -File | Select-Object -First 1
         $docRelative = $doc.FullName.Substring($repo.Length + 1).Replace('\', '/')
         $docDestination = Join-Path $sourceTreeDir ('source-tree/' + $docRelative)
@@ -247,13 +251,13 @@ try {
     if ($sourceTreeResult.ExitCode -ne 0 -or $sourceTreeResult.Output -notmatch 'RESULT: PASS') { throw "real FE-009A source tree sensitive scan regression failed`n$($sourceTreeResult.Output)" }
 
     $manifestDir = Join-Path $root 'bad-manifest'
-    $manifestZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r2-bad-manifest.zip'
+    $manifestZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r3-bad-manifest.zip'
     New-Item -ItemType Directory -Force -Path $manifestDir | Out-Null
     New-TestPackage -Directory $manifestDir -ZipPath $manifestZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$true -IncludeSensitiveContent:$false
     Assert-ValidatorFail (Invoke-Validator $manifestZip) 'MANIFEST-SHA256 validation failed' 'bad MANIFEST-SHA256'
 
     $sensitiveDir = Join-Path $root 'sensitive'
-    $sensitiveZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r2-sensitive.zip'
+    $sensitiveZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r3-sensitive.zip'
     New-Item -ItemType Directory -Force -Path $sensitiveDir | Out-Null
     New-TestPackage -Directory $sensitiveDir -ZipPath $sensitiveZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$false -IncludeSensitiveContent:$true
     Assert-ValidatorFail (Invoke-Validator $sensitiveZip) 'contains sensitive file or content' 'sensitive content'
@@ -267,7 +271,7 @@ try {
         @{ Name = 'vue'; File = 'Workspace.vue'; Text = 'const PASSWORD = "hardcoded-token-123456";' }
     )) {
         $caseDir = Join-Path $root ('sensitive-' + $case.Name)
-        $caseZip = Join-Path $root ('FE-009-remote-ops-v0.7.0-r2-' + $case.Name + '.zip')
+        $caseZip = Join-Path $root ('FE-009-remote-ops-v0.7.0-r3-' + $case.Name + '.zip')
         New-Item -ItemType Directory -Force -Path $caseDir | Out-Null
         New-TestPackage -Directory $caseDir -ZipPath $caseZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$false -IncludeSensitiveContent:$false
         [IO.File]::WriteAllText((Join-Path $caseDir $case.File), ($case.Text + "`n"), $utf8)
@@ -289,7 +293,7 @@ try {
         @{ Name = 'yaml-unquoted'; File = 'settings.yml'; Text = 'password: ProdSecret123456789' }
     )) {
         $caseDir = Join-Path $root ('bypass-' + $case.Name)
-        $caseZip = Join-Path $root ('FE-009-remote-ops-v0.7.0-r2-bypass-' + $case.Name + '.zip')
+        $caseZip = Join-Path $root ('FE-009-remote-ops-v0.7.0-r3-bypass-' + $case.Name + '.zip')
         New-Item -ItemType Directory -Force -Path $caseDir | Out-Null
         New-TestPackage -Directory $caseDir -ZipPath $caseZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$false -IncludeSensitiveContent:$false
         [IO.File]::WriteAllText((Join-Path $caseDir $case.File), ($case.Text + "`n"), $utf8)
@@ -298,13 +302,13 @@ try {
     }
 
     $jarDir = Join-Path $root 'bad-jar'
-    $jarZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r2-bad-jar.zip'
+    $jarZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r3-bad-jar.zip'
     New-Item -ItemType Directory -Force -Path $jarDir | Out-Null
     New-TestPackage -Directory $jarDir -ZipPath $jarZip -SourceCommit $sourceCommit -JarSourceCommit ('0' * 40) -CorruptManifest:$false -IncludeSensitiveContent:$false
     Assert-ValidatorFail (Invoke-Validator $jarZip) 'JAR source commit binding is invalid' 'bad JAR source commit'
 
     $decodeDir = Join-Path $root 'decode-failure'
-    $decodeZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r2-decode-failure.zip'
+    $decodeZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r3-decode-failure.zip'
     New-Item -ItemType Directory -Force -Path $decodeDir | Out-Null
     New-TestPackage -Directory $decodeDir -ZipPath $decodeZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$false -IncludeSensitiveContent:$false
     [IO.File]::WriteAllBytes((Join-Path $decodeDir 'broken.py'), [byte[]](0xFF, 0xFE, 0x00, 0x01))
@@ -312,7 +316,7 @@ try {
     Assert-ValidatorFail (Invoke-Validator $decodeZip) 'SENSITIVE_SCAN_DECODE_FAILED' 'non-UTF8 text'
 
     Write-Output 'RESULT: PASS'
-    Write-Output 'CHECK: FE-009A validator r2 positive, exact docs, wrong-version/duplicate/legacy-entry negatives, sensitive source extensions, UTF-8 decode and provenance gates'
+    Write-Output 'CHECK: FE-009B validator r3 positive, exact docs, wrong-version/duplicate/legacy-entry negatives, sensitive source extensions, UTF-8 decode and provenance gates'
 }
 finally {
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }

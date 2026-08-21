@@ -156,14 +156,15 @@ try {
     $readmeText = Get-Content -Raw -LiteralPath $readme.File.FullName
     $fe009PathSignal = @($packageFiles | Where-Object {
         $_.Relative -match '^docs/(tasks|development|reports)/FE-009A-' -or
+        $_.Relative -match '^docs/(tasks|development|reports)/FE-009B-' -or
         $_.Relative -match '^docs/(tasks|development|reports)/FE-009-' -or
-        $_.Relative -match '^docs/adr/ADR-00(58|60|61)-'
+        $_.Relative -match '^docs/adr/ADR-00(58|60|61|62)-'
     }).Count -gt 0
     $fe009Marker = $readmeText -match '(?im)^ReleaseFamily:\s*FE-009\s*$'
     if ($fe009PathSignal -and -not $fe009Marker) { throw 'FE-009 package metadata is missing' }
     $isFe009Package = $fe009Marker
-    if ($isFe009Package -and $readmeText -notmatch '(?im)^Package-Version:\s*0\.7\.0-r2\s*$') {
-        throw 'FE-009 package version must be 0.7.0-r2'
+    if ($isFe009Package -and $readmeText -notmatch '(?im)^Package-Version:\s*0\.7\.0-r3\s*$') {
+        throw 'FE-009 package version must be 0.7.0-r3'
     }
 
     $forbiddenProjectDocs = @(Get-ChildItem -LiteralPath $tmp -Recurse -File | Where-Object {
@@ -189,9 +190,13 @@ try {
 
         $requiredFe009 = @(
             'docs/tasks/FE-009A-*.md',
+            'docs/tasks/FE-009B-*.md',
             'docs/adr/ADR-0061-*.md',
+            'docs/adr/ADR-0062-*.md',
             'docs/reports/FE-009A-*.md',
+            'docs/reports/FE-009B-*.md',
             'docs/development/FE-009A-*.md',
+            'docs/development/FE-009B-*.md',
             'docs/tasks/FE-009-*.md',
             'docs/reports/FE-009-*.md',
             'docs/adr/ADR-0058-*.md',
@@ -207,21 +212,22 @@ try {
                 throw "FE-009 package must contain exactly one $pattern (found $($matches.Count))"
             }
         }
-        if ($readmeText -notmatch 'FE-009A-.{1,96}\.md first; it is the only FE-009A company entry' -or
+        if ($readmeText -notmatch 'FE-009B-.{1,96}\.md first; it is the only FE-009B company entry' -or
             $readmeText -notmatch 'FE-009 controlled pilot' -or
             $readmeText -notmatch 'FE-010.*not included') {
-            throw 'FE-009 package README must identify the FE-009A manual as the only entry and exclude FE-010'
+            throw 'FE-009 package README must identify the FE-009B manual as the only entry and exclude FE-010'
         }
         $currentDocs = @(
-            'docs/tasks/FE-009A-*.md',
+            'docs/tasks/FE-009B-*.md',
             'docs/adr/ADR-0061-*.md',
-            'docs/reports/FE-009A-*.md',
-            'docs/development/FE-009A-*.md'
+            'docs/adr/ADR-0062-*.md',
+            'docs/reports/FE-009B-*.md',
+            'docs/development/FE-009B-*.md'
         )
         foreach ($pattern in $currentDocs) {
             $matches = @($packageFiles | Where-Object { $_.Relative -like $pattern })
             if ($matches.Count -ne 1) {
-                throw "FE-009 package current FE-009A document must be unique: $pattern (found $($matches.Count))"
+                throw "FE-009 package current FE-009B document must be unique: $pattern (found $($matches.Count))"
             }
         }
         if (@($packageFiles | Where-Object { $_.Relative -like 'docs/development/FE-009-*.md' }).Count -ne 0) {
@@ -249,15 +255,22 @@ try {
     if ($envFiles.Count -ne 1) { throw 'Delivery ZIP must contain exactly one .env.example' }
     Assert-P2PackageEnvImageManifest -EnvPath $envFiles[0].FullName -Entries @($imageManifest)
 
-    $jarFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter 'remote-ops-guacamole.jar')
-    $jarHashFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter 'remote-ops-guacamole.jar.sha256')
+    $jarFiles = @($packageFiles | Where-Object { $_.Relative -eq 'extensions/remote-ops-guacamole.jar' })
+    $jarHashFiles = @($packageFiles | Where-Object { $_.Relative -eq 'extensions/remote-ops-guacamole.jar.sha256' })
+    $unexpectedJarFiles = @($packageFiles | Where-Object {
+        $_.File.Name -in @('remote-ops-guacamole.jar', 'remote-ops-guacamole.jar.sha256') -and
+        $_.Relative -notin @('extensions/remote-ops-guacamole.jar', 'extensions/remote-ops-guacamole.jar.sha256')
+    })
     if ($jarFiles.Count -ne 1 -or $jarHashFiles.Count -ne 1) {
-        throw 'Delivery ZIP must contain the extension JAR and its SHA-256 file'
+        throw 'Delivery ZIP must contain the extension JAR and its SHA-256 file under extensions/'
     }
-    $declaredJarHash = ((Get-Content -Raw -LiteralPath $jarHashFiles[0].FullName).Trim() -split '\s+')[0].ToLowerInvariant()
-    $actualJarHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $jarFiles[0].FullName).Hash.ToLowerInvariant()
+    if ($unexpectedJarFiles.Count -gt 0) {
+        throw 'Delivery ZIP contains an extension JAR outside the current package extensions directory'
+    }
+    $declaredJarHash = ((Get-Content -Raw -LiteralPath $jarHashFiles[0].File.FullName).Trim() -split '\s+')[0].ToLowerInvariant()
+    $actualJarHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $jarFiles[0].File.FullName).Hash.ToLowerInvariant()
     if ($declaredJarHash -ne $actualJarHash) { throw 'Guacamole extension JAR checksum mismatch' }
-    Assert-ExtensionJarSourceCommit -JarPath $jarFiles[0].FullName -SourceCommit $sourceCommit
+    Assert-ExtensionJarSourceCommit -JarPath $jarFiles[0].File.FullName -SourceCommit $sourceCommit
 
     Write-Output "RESULT: PASS"
     Write-Output "DEPLOYMENT_TEXT_FILE_COUNT=$($textFiles.Count)"

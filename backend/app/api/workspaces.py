@@ -229,6 +229,17 @@ class WorkspaceInstancePatch(ApiModel):
     def validate_status(self) -> WorkspaceInstancePatch:
         if "status" in self.model_fields_set and self.status is None:
             raise ValueError("status cannot be null")
+        required_fields = {"proxmox_node", "proxmox_vm_id", "vm_name"}
+        null_required_fields = {
+            field
+            for field in required_fields & self.model_fields_set
+            if getattr(self, field) is None
+        }
+        if null_required_fields:
+            raise ValueError(
+                "required workspace instance fields cannot be null: "
+                + ", ".join(sorted(null_required_fields))
+            )
         return self
 
 
@@ -882,15 +893,23 @@ def update_workspace_instance(
     )
     if instance is None:
         raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
-    updates: dict[str, Any] = payload.model_dump(exclude_unset=True)
-    if "status" in updates and updates["status"] not in ADMIN_MANAGEABLE_INSTANCE_STATUSES:
+    submitted_updates: dict[str, Any] = payload.model_dump(exclude_unset=True)
+    if (
+        "status" in submitted_updates
+        and submitted_updates["status"] not in ADMIN_MANAGEABLE_INSTANCE_STATUSES
+    ):
         raise AppError(
             "WORKSPACE_INSTANCE_STATUS_CONFLICT",
             "Runtime workspace states are controlled by the lease lifecycle",
             409,
         )
-    if updates and instance_has_active_facts(session, instance.id):
+    if submitted_updates and instance_has_active_facts(session, instance.id):
         raise AppError("WORKSPACE_IN_USE", "Workspace instance has an active lease", 409)
+    updates = {
+        key: value
+        for key, value in submitted_updates.items()
+        if not (key in {"compatibility_key", "vm_ip", "guacamole_connection_id"} and value is None)
+    }
     pool_id = updates.get("pool_id", instance.pool_id)
     environment_id = updates.get("dedicated_environment_id", instance.dedicated_environment_id)
     compatibility_key = updates.get("compatibility_key", instance.compatibility_key)
@@ -919,14 +938,15 @@ def update_workspace_instance(
             instance.status = WorkspaceInstanceStatus.MAINTENANCE
     try:
         session.flush()
-        _audit_instance(
-            session,
-            actor=admin,
-            action="WORKSPACE_INSTANCE_UPDATED",
-            instance_id=instance.id,
-            fields=list(updates),
-            source_ip=_source_ip(request),
-        )
+        if updates:
+            _audit_instance(
+                session,
+                actor=admin,
+                action="WORKSPACE_INSTANCE_UPDATED",
+                instance_id=instance.id,
+                fields=list(updates),
+                source_ip=_source_ip(request),
+            )
         session.commit()
     except IntegrityError as exc:
         session.rollback()

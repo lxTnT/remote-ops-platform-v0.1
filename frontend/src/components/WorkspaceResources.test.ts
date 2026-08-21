@@ -110,6 +110,19 @@ describe('WorkspaceResources', () => {
     )
   })
 
+  it('labels pool counts as instances and reusable instances', async () => {
+    const api = apiWith()
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    const poolPanel = wrapper.get('[aria-labelledby="pool-list-title"]')
+    const poolTable = poolPanel.get('thead').text()
+    expect(poolTable).toContain('池内实例')
+    expect(poolTable).toContain('可复用实例')
+    expect(poolTable).not.toContain('成员')
+    expect(poolPanel.get('.muted').text()).toContain('池内实例')
+  })
+
   it('enables a pool only through the guarded API and refreshes the view', async () => {
     const api = apiWith()
     const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })

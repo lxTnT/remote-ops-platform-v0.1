@@ -122,7 +122,7 @@ function errorText(error: unknown, fallback: string): string {
   if (error instanceof ApiError) {
     const messages: Record<string, string> = {
       FORBIDDEN: '当前账号没有工作空间资源管理权限。',
-      WORKSPACE_POOL_NOT_READY: '共享池必须先有一个完成复用复核的成员。',
+      WORKSPACE_POOL_NOT_READY: '共享池必须先有一个完成复用复核的池内实例。',
       WORKSPACE_IN_USE: '工作空间仍有活动事实，暂不能修改。',
       VM_EXTERNAL_STATUS_UNSAFE:
         'Proxmox 状态不是新鲜的 RUNNING，不能标记可复用。',
@@ -130,7 +130,7 @@ function errorText(error: unknown, fallback: string): string {
         '工作空间配置不完整，不能标记可复用。',
       WORKSPACE_COMPATIBILITY_INVALID: '兼容性配置与共享池不一致。',
       WORKSPACE_POOL_COMPATIBILITY_LOCKED:
-        '共享池已有成员，兼容性配置不可修改。',
+        '共享池已有池内实例，兼容性配置不可修改。',
     }
     return messages[error.code] ?? safeErrorMessage(error, fallback)
   }
@@ -236,7 +236,7 @@ async function submitPool(): Promise<void> {
       name: poolForm.name.trim(),
       compatibility_key: poolForm.compatibility_key.trim() || null,
     })
-    noticeMessage.value = '共享池已创建，默认保持停用；请先准备并复核成员。'
+    noticeMessage.value = '共享池已创建，默认保持停用；请先准备并复核池内实例。'
     closeModal(true)
     await load(true)
   } catch (error) {
@@ -528,7 +528,7 @@ onBeforeUnmount(() => {
         <div class="panel-heading">
           <div>
             <h2 id="pool-list-title">共享池</h2>
-            <p class="muted">新池默认停用；只有存在已复核成员时才允许启用。</p>
+            <p class="muted">新池默认停用；只有存在已复核池内实例时才允许启用。</p>
           </div>
           <span class="source-state">{{ pools.length }} 个</span>
         </div>
@@ -543,8 +543,8 @@ onBeforeUnmount(() => {
               <tr>
                 <th>名称</th>
                 <th>状态</th>
-                <th>成员</th>
-                <th>可复用成员</th>
+                <th>池内实例</th>
+                <th>可复用实例</th>
                 <th>兼容性</th>
                 <th>操作</th>
               </tr>
@@ -586,7 +586,7 @@ onBeforeUnmount(() => {
         <div class="panel-heading">
           <div>
             <h2 id="instance-list-title">工作空间实例</h2>
-            <p class="muted">池成员必须完成复用复核后才会再次进入分配候选。</p>
+            <p class="muted">池内实例必须完成复用复核后才会再次进入分配候选。</p>
           </div>
           <span class="source-state">{{ instances.length }} 个</span>
         </div>
@@ -721,7 +721,7 @@ onBeforeUnmount(() => {
               type="password"
               autocomplete="off"
           /></label>
-          <p class="muted">创建后默认停用，成员绑定后兼容性配置不可修改。</p>
+          <p class="muted">创建后默认停用，池内实例绑定后兼容性配置不可修改。</p>
           <p v-if="modalError" class="form-error" role="alert">
             {{ modalError }}
           </p>
@@ -877,7 +877,7 @@ onBeforeUnmount(() => {
               }}</span></label
             >
           </div>
-          <p class="muted">池成员保存后会进入“待复核”，不会立即参与分配。</p>
+          <p class="muted">池内实例保存后会进入“待复核”，不会立即参与分配。</p>
           <p v-if="modalError" class="form-error" role="alert">
             {{ modalError }}
           </p>

@@ -516,3 +516,7 @@ def test_admin_release_retry_same_key_is_idempotent_under_concurrent_calls(admin
             )
         ).all()
         assert len(records) == 1
+        retry_audits = session.scalars(
+            select(AuditLog).where(AuditLog.action == "LEASE_RELEASE_RETRY_REQUESTED")
+        ).all()
+        assert len(retry_audits) == 1

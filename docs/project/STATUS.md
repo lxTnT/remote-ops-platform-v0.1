@@ -1,9 +1,9 @@
 # 项目状态
 
 更新时间：2026-08-21
-总体状态：Phase 3 FE-009A COMPANY_CORE_PASS / FE-009B IMPLEMENTATION_QUEUED / COMPANY_PENDING
+总体状态：Phase 3 FE-009A COMPANY_CORE_PASS / FE-009B LOCAL_GATES_PASS / PACKAGE_BUILDER_READY / COMPANY_PENDING
 当前阶段：FE-009B PATCH 空值与版本化 JAR 回滚安全收口 — FE-010 deferred / POC_BLOCKED
-健康度：黄色（FE-009A r2 核心现场链路通过；PATCH null 与跨版本共享 JAR 需在 FE-009B 收口）
+健康度：黄色（FE-009B 本机代码与部署合同门禁通过；前端依赖、Java/Maven、正式包冻结和公司运行时仍待验证）
 
 ## 已完成
 
@@ -363,3 +363,15 @@ PASS。`CONCURRENT_RETRY` 因没有安全、稳定的公司故障注入 seam 保
 共用宿主扩展 JAR 路径会污染回滚物料。FE-009B 以 r2 冻结源码为固定点，范围仅包括配置三态、
 包内版本化 JAR、版本隔离回滚、POOL 计数文案和并发回归。候选版本为 `v0.7.0-r3`；实现、双轴
 审查和发布门禁通过前不得组包。公司原始回传保留在 `evidence/local-only`，不修改、不提交。
+
+## FE-009B 本机实现与门禁（2026-08-21）
+
+FE-009B 已完成 PATCH 三态/必填 null `422`、当前包 JAR realpath/SHA/sidecar/Manifest
+绑定、显式上一包 rollback 合同、POOL 术语和 retry 同键并发回归；protected-null 纯 no-op
+不新增 `WORKSPACE_INSTANCE_UPDATED` 审计。Backend 全量为 `275 passed / 11 skipped /
+5 warnings`，Gateway 为 `74 passed / 2 skipped / 1 warning`；Ruff lint/format、mypy、Shell
+语法、部署安全合同、临时目录 `r3→r2→r3` JAR 回归和 delivery validator 均通过。
+
+Frontend `WorkspaceResources` 行为测试已补齐，但工作树没有 `frontend/node_modules`，Vitest
+执行保持 `PENDING`；Java/Maven、真实 MySQL 8.4、Compose、公司浏览器/Guacamole/RDP、现场
+rollback 和正式包冻结同样保持 `PENDING`。本任务未生成正式 ZIP、镜像或 `artifacts`。

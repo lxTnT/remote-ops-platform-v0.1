@@ -1,6 +1,6 @@
 # FE-009B：PATCH 空值与版本化 JAR 回滚安全收口
 
-状态：`SCOPE_FROZEN / IMPLEMENTATION_QUEUED / COMPANY_PENDING`
+状态：`SCOPE_FROZEN / LOCAL_GATES_PASS / PACKAGE_BUILDER_READY / COMPANY_PENDING`
 
 候选版本：`v0.7.0-r3`（只有实现、双轴审查、全量门禁和发布冻结全部通过后才允许组包）
 
@@ -125,3 +125,15 @@ MySQL 8.4、Compose、Guacamole/RDP、浏览器和 rollback。
 3. 不覆盖其他会话改动；提交按 Backend、部署合同、前端/文档保持可审查。
 4. 若修复需要改变 lease/revoke/409/witness 合同、增加生产故障注入、自动删除历史版本或读取公司
    敏感输入，立即停止并标 `BLOCKED`。
+
+## 7. 本机实现结果（2026-08-21）
+
+- FE009B-01～05、07 已完成本机红绿回归；protected-null 纯 no-op 不新增
+  `WORKSPACE_INSTANCE_UPDATED` 审计，只有非空替换/实际字段更新产生字段级审计。
+- Backend 全量：`275 passed / 11 skipped / 5 warnings`；Gateway 全量：`74 passed / 2 skipped /
+  1 warning`。Ruff lint/format、mypy、Shell 语法、FE-009B 部署安全合同、临时目录 JAR
+  `r3→r2→r3` 绑定/校验负测与 delivery validator 均通过。
+- FE009B-06 的 Vue 行为测试已补齐，但当前工作树没有 `frontend/node_modules`，Vitest 命令以
+  `vitest is not recognized` 退出，故本项保持 `PENDING`，不安装依赖或把静态文案检查写成行为通过。
+- Java/Maven、真实 MySQL 8.4、Compose、公司浏览器/Guacamole/RDP、现场 rollback 和正式包冻结
+  仍为 `PENDING`；本任务未生成正式 ZIP、镜像或 `artifacts`。

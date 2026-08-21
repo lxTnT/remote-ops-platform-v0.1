@@ -6,7 +6,7 @@ from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -15,6 +15,7 @@ from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.db.base import Base
 from app.db.models import (
+    AuditLog,
     EnvironmentType,
     Hospital,
     ProxmoxStatus,
@@ -270,6 +271,126 @@ def test_instance_rebind_rejects_active_lease_facts(fe009_context) -> None:
         )
         assert response.status_code == 409
         assert response.json()["error"]["code"] == "WORKSPACE_IN_USE"
+
+
+def test_instance_patch_preserves_protected_nulls_and_audits_only_replacements(
+    fe009_context,
+) -> None:
+    factory, _operator, admin, hospital_id = fe009_context
+    with factory() as session:
+        environment = RemoteEnvironment(
+            id=uuid.uuid4(),
+            hospital_id=hospital_id,
+            name="脱敏三态环境",
+            environment_type=EnvironmentType.PRODUCTION,
+            workspace_policy=WorkspacePolicy.DEDICATED,
+            status=RemoteEnvironmentStatus.ENABLED,
+        )
+        instance = WorkspaceInstance(
+            id=uuid.uuid4(),
+            dedicated_environment_id=environment.id,
+            proxmox_node="redacted-node-before",
+            proxmox_vm_id=9010,
+            vm_name="redacted-vm-before",
+            compatibility_key="compat-before",
+            vm_ip="192.0.2.10",
+            guacamole_connection_id="connection-before",
+            status=WorkspaceInstanceStatus.AVAILABLE,
+        )
+        session.add_all([environment, instance])
+        session.commit()
+        instance_id = instance.id
+
+    with _client(factory, admin, admin) as client:
+        omitted = client.patch(
+            f"/api/v1/workspace-instances/{instance_id}",
+            json={"vm_name": "redacted-vm-omitted-fields"},
+        )
+        assert omitted.status_code == 200
+
+        explicit_null = client.patch(
+            f"/api/v1/workspace-instances/{instance_id}",
+            json={
+                "compatibility_key": None,
+                "vm_ip": None,
+                "guacamole_connection_id": None,
+            },
+        )
+        assert explicit_null.status_code == 200
+
+        replacement = client.patch(
+            f"/api/v1/workspace-instances/{instance_id}",
+            json={
+                "compatibility_key": "compat-after",
+                "vm_ip": "192.0.2.11",
+                "guacamole_connection_id": "connection-after",
+            },
+        )
+        assert replacement.status_code == 200
+
+    with factory() as session:
+        stored = session.get(WorkspaceInstance, instance_id)
+        assert stored is not None
+        assert stored.vm_name == "redacted-vm-omitted-fields"
+        assert stored.compatibility_key == "compat-after"
+        assert stored.vm_ip == "192.0.2.11"
+        assert stored.guacamole_connection_id == "connection-after"
+
+        audit_rows = session.scalars(
+            select(AuditLog)
+            .where(
+                AuditLog.object_type == "WORKSPACE_INSTANCE",
+                AuditLog.object_id == instance_id,
+                AuditLog.action == "WORKSPACE_INSTANCE_UPDATED",
+            )
+            .order_by(AuditLog.occurred_at)
+        ).all()
+        assert len(audit_rows) == 2
+        assert audit_rows[0].change_summary == {"fields": ["vm_name"]}
+        assert audit_rows[1].change_summary == {
+            "fields": ["compatibility_key", "guacamole_connection_id", "vm_ip"]
+        }
+
+
+@pytest.mark.parametrize("field", ["proxmox_node", "proxmox_vm_id", "vm_name"])
+def test_instance_patch_rejects_explicit_null_for_required_fields(
+    fe009_context, field: str
+) -> None:
+    factory, _operator, admin, hospital_id = fe009_context
+    with factory() as session:
+        environment = RemoteEnvironment(
+            id=uuid.uuid4(),
+            hospital_id=hospital_id,
+            name="脱敏必填环境",
+            environment_type=EnvironmentType.PRODUCTION,
+            workspace_policy=WorkspacePolicy.DEDICATED,
+            status=RemoteEnvironmentStatus.ENABLED,
+        )
+        instance = WorkspaceInstance(
+            id=uuid.uuid4(),
+            dedicated_environment_id=environment.id,
+            proxmox_node="redacted-node-required",
+            proxmox_vm_id=9011,
+            vm_name="redacted-vm-required",
+            status=WorkspaceInstanceStatus.AVAILABLE,
+        )
+        session.add_all([environment, instance])
+        session.commit()
+        instance_id = instance.id
+
+    with _client(factory, admin, admin) as client:
+        response = client.patch(
+            f"/api/v1/workspace-instances/{instance_id}",
+            json={field: None},
+        )
+        assert response.status_code == 422
+
+    with factory() as session:
+        stored = session.get(WorkspaceInstance, instance_id)
+        assert stored is not None
+        assert stored.proxmox_node == "redacted-node-required"
+        assert stored.proxmox_vm_id == 9011
+        assert stored.vm_name == "redacted-vm-required"
 
 
 def test_pool_release_requires_reuse_verification_before_reallocation(fe009_context) -> None:

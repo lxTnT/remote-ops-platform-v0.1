@@ -27,6 +27,9 @@ if grep -q '"image"[[:space:]]*:[[:space:]]*"remote-ops/frontend:' "$manifest"; 
 fi
 
 [[ -r "$ROOT_DIR/.env" ]] || fail ".env is missing or unreadable"
+command -v realpath >/dev/null 2>&1 || fail "realpath is not installed"
+bash "$ROOT_DIR/scripts/validate-extension-jar.sh" \
+  || fail "current package Guacamole extension JAR validation failed"
 
 env_value() {
   local key="$1" value

@@ -17,7 +17,7 @@ $imageDirectory = Join-Path $relativeRoot 'images'
 $outputDirectory = Join-Path $relativeRoot 'output'
 $jarRelative = Join-Path $relativeRoot 'extension.jar'
 $tag = 'fe009-ps51'
-$version = '0.7.0-r2'
+$version = '0.7.0-r3'
 $badJar = Join-Path $root 'extension-bad.jar'
 $badJarRelative = Join-Path $relativeRoot 'extension-bad.jar'
 $sentinel = Join-Path $output "FE-009-remote-ops-v$version.zip"
@@ -123,10 +123,10 @@ try {
         $exitCode = $LASTEXITCODE
     }
     finally { $ErrorActionPreference = $previousPreference }
-    if ($wrongVersionExitCode -eq 0 -or -not $wrongVersionResult.Contains('FE-009 package version must be 0.7.0-r2')) {
+    if ($wrongVersionExitCode -eq 0 -or -not $wrongVersionResult.Contains('FE-009 package version must be 0.7.0-r3')) {
         throw 'PowerShell 5.1 FE-009 wrong-version regression was not rejected'
     }
-    if ($arbitraryVersionExitCode -eq 0 -or -not $arbitraryVersionResult.Contains('FE-009 package version must be 0.7.0-r2')) {
+    if ($arbitraryVersionExitCode -eq 0 -or -not $arbitraryVersionResult.Contains('FE-009 package version must be 0.7.0-r3')) {
         throw 'PowerShell 5.1 FE-009 arbitrary-version regression was not rejected'
     }
     if ($badJarExitCode -eq 0 -or -not $badJarResult.Contains('Extension JAR source commit binding is invalid')) {
