@@ -215,3 +215,14 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
   人工改库。FE-009A 本机状态为 `LOCAL_GATES_PASS / PACKAGE_BUILDER_READY`，必须用当前 release
   fence/代际、精确幂等撤销和受控 retry/re-arm 修复，并在 DEDICATED/POOL 的真实浏览器固定序列中复验。
   任何 generic conflict→success、无 witness 释放或 mark-delivered 接口均视为风险扩大；公司证据前保持阻断。
+
+## 2026-08-21：FE-009A r2 公司回传后的风险校准
+
+- **R-089 / CLOSED / COMPANY_VALIDATED_CORE**：公司使用 r2 完成 DEDICATED/POOL 各三次固定重连释放，
+  9 个租约全部 `RELEASED`，历史 `NEW_SESSION_AFTER_DISCONNECT` dead letter 保留但不阻塞当前
+  required revoke；fence、worker、Gateway 409、MySQL 8.4、Java/Compose 和 rollback 均 PASS。
+  `CONCURRENT_RETRY` 因无安全现场故障注入 seam 保持 PENDING，不重新打开原释放死锁风险。
+- **R-090 / OPEN / P1 / RELEASE_SAFETY**：实例通用 PATCH 显式 null 会清空已有
+  `guacamole_connection_id`，现场曾导致一个实例无法连接；r1/r2 共用宿主扩展 JAR 路径也会使
+  rollback 物料相互覆盖。FE-009B 必须固定配置三态、包内 JAR realpath/SHA 绑定和版本隔离回滚，
+  未完成前不得生成 r3。POOL 术语仅为 P3 文案，不扩大该风险。

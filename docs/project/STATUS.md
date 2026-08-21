@@ -1,9 +1,9 @@
 # 项目状态
 
-更新时间：2026-08-20
-总体状态：Phase 3 LOCAL_GATES_PASS / PACKAGE_BUILDER_READY / COMPANY_PENDING / RELEASE_BLOCKED
-当前阶段：FE-009A 重连后撤销死信与资源管理闭环 — FE-010 deferred / POC_BLOCKED
-健康度：红色（FE-009 r1 公司固定序列失败；FE-009A 本机门禁通过但公司复验和回滚仍未取得）
+更新时间：2026-08-21
+总体状态：Phase 3 FE-009A COMPANY_CORE_PASS / FE-009B IMPLEMENTATION_QUEUED / COMPANY_PENDING
+当前阶段：FE-009B PATCH 空值与版本化 JAR 回滚安全收口 — FE-010 deferred / POC_BLOCKED
+健康度：黄色（FE-009A r2 核心现场链路通过；PATCH null 与跨版本共享 JAR 需在 FE-009B 收口）
 
 ## 已完成
 
@@ -350,3 +350,16 @@ Gateway `74 passed / 2 skipped`、Frontend `15 files / 113 passed`，相关 ruff
 build 均通过；本任务涉及文件的 ruff format 已通过，全量仅剩无关历史迁移 `0014/0015` 的格式漂移，未重排无关文件。本机 Docker/Compose CLI 可见但 Docker Linux
 daemon 未运行，Java/Maven 不可用；真实 MySQL 8.4、Java/Compose 运行时、公司浏览器/Guacamole/RDP 和 rollback
 证据仍待最终门禁。不得生成正式 ZIP 或标记公司 PASS。
+
+## FE-009A r2 公司回传与 FE-009B 启动（2026-08-21）
+
+公司使用 r2 完成 DEDICATED/POOL 各三次固定重连释放，9 个租约全部进入 `RELEASED`；历史
+`NEW_SESSION_AFTER_DISCONNECT` dead letter 保留但不再阻塞当前 release。current fence、worker
+delivery、A→B→A、管理员脱敏、Gateway 409、MySQL 8.4、Java/Compose 和 rollback 均取得现场
+PASS。`CONCURRENT_RETRY` 因没有安全、稳定的公司故障注入 seam 保持 PENDING；本机已有并发唯一
+副作用回归，不增加生产故障注入接口。
+
+现场同时确认实例 PATCH 显式 null 会清空 `guacamole_connection_id` 并造成连接中断，且 r1/r2
+共用宿主扩展 JAR 路径会污染回滚物料。FE-009B 以 r2 冻结源码为固定点，范围仅包括配置三态、
+包内版本化 JAR、版本隔离回滚、POOL 计数文案和并发回归。候选版本为 `v0.7.0-r3`；实现、双轴
+审查和发布门禁通过前不得组包。公司原始回传保留在 `evidence/local-only`，不修改、不提交。
