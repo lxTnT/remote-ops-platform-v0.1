@@ -342,7 +342,7 @@ void load()
             message="最近同步没有记录逐条失败。"
           />
           <ul v-else class="error-list">
-            <li v-for="item in errors" :key="item.id">
+            <li v-for="item in errors" :key="item.id" class="error-list-item">
               <strong>{{ syncErrorLabel(item.error_code) }}</strong>
               <small class="status-code">{{ item.error_code }}</small>
               <span>{{ item.message }}</span>

@@ -530,6 +530,12 @@ describe('AdminDashboard', () => {
       .findAll('button')
       .find((button) => button.text() === '强制释放')
     await releaseButton?.trigger('click')
+    const forceReleaseDialog = wrapper.get(
+      '[aria-labelledby="force-release-title"]',
+    )
+    expect(forceReleaseDialog.text()).toContain('状态：')
+    expect(forceReleaseDialog.text()).toContain('连接中')
+    expect(forceReleaseDialog.get('.status-code').text()).toBe('IN_USE')
     await wrapper.get('.modal-card form').trigger('submit')
     expect(wrapper.text()).toContain('必须填写原因')
     await wrapper.get('textarea').setValue('脱敏测试原因')

@@ -38,7 +38,10 @@ textarea {
   font: inherit;
 }
 button,
-a {
+a,
+input,
+select,
+textarea {
   -webkit-tap-highlight-color: transparent;
 }
 button {
@@ -51,24 +54,28 @@ button:disabled {
 
 .app-shell {
   min-height: 100vh;
-  background: linear-gradient(160deg, #f7faf9, #edf3f2 60%, #e6eeec);
+  background: var(--fe-page);
 }
 .app-header {
+  position: sticky;
+  z-index: 5;
+  top: 0;
   display: flex;
   align-items: center;
   gap: 28px;
-  min-height: 76px;
-  padding: 14px clamp(20px, 5vw, 72px);
-  border-bottom: 1px solid #d8e4e1;
-  background: rgb(255 255 255 / 86%);
+  min-height: 72px;
+  padding: 13px clamp(18px, 3vw, 48px);
+  border-bottom: 1px solid var(--fe-border);
+  background: rgb(255 255 255 / 96%);
+  box-shadow: 0 2px 12px rgb(20 42 59 / 3%);
 }
 .brand {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 11px;
   padding: 0;
   border: 0;
-  color: #163a38;
+  color: var(--fe-ink);
   background: transparent;
   text-align: left;
 }
@@ -77,9 +84,10 @@ button:disabled {
   width: 38px;
   height: 38px;
   place-items: center;
-  border-radius: 12px;
+  border-radius: 10px;
   color: white;
-  background: #14736b;
+  background: var(--fe-brand);
+  box-shadow: inset 0 -2px 0 rgb(0 0 0 / 12%);
   font-weight: 800;
 }
 .brand strong,
@@ -88,11 +96,12 @@ button:disabled {
 }
 .brand strong {
   font-size: 0.98rem;
+  letter-spacing: 0.01em;
 }
 .brand small {
   margin-top: 3px;
-  color: #748582;
-  font-size: 0.7rem;
+  color: var(--fe-muted);
+  font-size: 0.72rem;
 }
 .main-nav {
   display: flex;
@@ -112,24 +121,33 @@ button:disabled {
   background: #e5f1ef;
 }
 .user-chip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   margin-left: auto;
-  padding: 7px 12px;
-  border: 1px solid #d7e5e1;
-  border-radius: 12px;
-  background: #fbfdfc;
-  text-align: right;
+  padding: 5px 6px 5px 12px;
+  border: 1px solid var(--fe-border);
+  border-radius: 10px;
+  background: var(--fe-surface);
+  text-align: left;
 }
 .user-chip span,
 .user-chip small {
-  display: block;
+  display: inline;
 }
 .user-chip span {
-  font-weight: 700;
+  color: var(--fe-ink);
+  font-size: 0.82rem;
+  font-weight: 750;
 }
 .user-chip small {
-  margin-top: 2px;
-  color: #6f827f;
+  margin: 0;
+  color: var(--fe-muted);
   font-size: 0.72rem;
+}
+.user-chip .secondary-button {
+  margin-left: 4px;
+  padding: 7px 10px;
 }
 .main-content {
   width: auto;
@@ -518,7 +536,7 @@ h3 {
 .session-list {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
+  gap: 12px;
 }
 .session-card {
   padding: 17px;
@@ -745,59 +763,6 @@ td {
 .error-list strong {
   color: #a23b32;
 }
-.error-list small {
-  color: #81918e;
-}
-
-@media (max-width: 1000px) {
-  .hospital-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-@media (max-width: 720px) {
-  .app-header {
-    flex-wrap: wrap;
-  }
-  .main-nav {
-    order: 3;
-    flex-basis: 100%;
-  }
-  .user-chip {
-    margin-left: auto;
-  }
-  .toolbar,
-  .section-heading {
-    align-items: stretch;
-    flex-direction: column;
-  }
-  .filter-field {
-    width: auto;
-  }
-  .detail-grid {
-    grid-template-columns: 1fr;
-  }
-  .session-list {
-    grid-template-columns: 1fr;
-  }
-}
-@media (max-width: 520px) {
-  .main-content {
-    width: min(100% - 20px, 1240px);
-  }
-  .hospital-grid {
-    grid-template-columns: 1fr;
-  }
-  .environment-card .compact-details,
-  .environment-form {
-    grid-template-columns: 1fr;
-  }
-  .full-width {
-    grid-column: auto;
-  }
-  .error-list li {
-    grid-template-columns: 1fr;
-  }
-}
 
 /* FE-011: role-task shell and shared visual system.  The layout is fluid; the
  * selected concept is a 1920 x 1080 reference viewport, not a CSS canvas. */
@@ -806,90 +771,9 @@ html {
   background: var(--fe-page);
 }
 
-button,
-a,
-input,
-select,
-textarea {
-  -webkit-tap-highlight-color: transparent;
-}
-
 :focus-visible {
   outline: 3px solid rgb(11 119 109 / 38%);
   outline-offset: 2px;
-}
-
-.app-shell {
-  min-height: 100vh;
-  background: var(--fe-page);
-}
-
-.app-header {
-  position: sticky;
-  z-index: 5;
-  top: 0;
-  min-height: 72px;
-  padding: 13px clamp(18px, 3vw, 48px);
-  border-bottom: 1px solid var(--fe-border);
-  background: rgb(255 255 255 / 96%);
-  box-shadow: 0 2px 12px rgb(20 42 59 / 3%);
-}
-
-.brand {
-  gap: 11px;
-  color: var(--fe-ink);
-}
-
-.brand-mark {
-  width: 38px;
-  height: 38px;
-  border-radius: 10px;
-  background: var(--fe-brand);
-  box-shadow: inset 0 -2px 0 rgb(0 0 0 / 12%);
-}
-
-.brand strong {
-  font-size: 0.98rem;
-  letter-spacing: 0.01em;
-}
-
-.brand small {
-  color: var(--fe-muted);
-  font-size: 0.72rem;
-}
-
-.user-chip {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-left: auto;
-  padding: 5px 6px 5px 12px;
-  border: 1px solid var(--fe-border);
-  border-radius: 10px;
-  background: var(--fe-surface);
-  text-align: left;
-}
-
-.user-chip span,
-.user-chip small {
-  display: inline;
-}
-
-.user-chip span {
-  color: var(--fe-ink);
-  font-size: 0.82rem;
-  font-weight: 750;
-}
-
-.user-chip small {
-  margin: 0;
-  color: var(--fe-muted);
-  font-size: 0.73rem;
-}
-
-.user-chip .secondary-button {
-  margin-left: 4px;
-  padding: 7px 10px;
 }
 
 .app-layout {
@@ -1151,13 +1035,8 @@ textarea {
   color: var(--fe-subtle);
 }
 
-.environment-list,
-.session-list {
+.environment-list {
   gap: 12px;
-}
-
-.session-list {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
 tbody tr:hover {
@@ -1194,13 +1073,8 @@ tbody tr:hover {
   line-height: 1;
 }
 
-.notice,
 .state-panel {
   border-radius: 10px;
-}
-
-.notice {
-  border-color: #cfe4df;
 }
 
 @media (max-width: 1100px) {
@@ -1212,12 +1086,12 @@ tbody tr:hover {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .stats-grid {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-  }
-
   .dashboard-filters {
     grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .error-list li {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
@@ -1252,7 +1126,13 @@ tbody tr:hover {
 @media (max-width: 760px) {
   .app-header {
     position: static;
+    flex-wrap: wrap;
     padding-inline: 16px;
+  }
+
+  .main-nav {
+    order: 3;
+    flex-basis: 100%;
   }
 
   .user-chip {
@@ -1306,12 +1186,26 @@ tbody tr:hover {
     flex-direction: column;
   }
 
+  .section-heading {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
   .dashboard-filters {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .filter-field {
     width: auto;
+  }
+
+  .detail-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .session-list,
+  .error-list li {
+    grid-template-columns: 1fr;
   }
 
   .stats-grid {
@@ -1328,6 +1222,10 @@ tbody tr:hover {
 }
 
 @media (max-width: 520px) {
+  .main-content {
+    width: min(100% - 20px, 1240px);
+  }
+
   .brand small,
   .user-chip small {
     display: none;
@@ -1338,11 +1236,6 @@ tbody tr:hover {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-
-  .hospital-grid,
-  .session-list {
-    grid-template-columns: 1fr;
   }
 
   .hospital-card {
@@ -1365,12 +1258,17 @@ tbody tr:hover {
     width: 100%;
   }
 
-  .stats-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
   .dashboard-filters {
     grid-template-columns: 1fr;
+  }
+
+  .environment-card .compact-details,
+  .environment-form {
+    grid-template-columns: 1fr;
+  }
+
+  .full-width {
+    grid-column: auto;
   }
 }
 

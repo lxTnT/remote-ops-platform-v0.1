@@ -118,6 +118,10 @@ describe('SyncAdmin', () => {
     expect(wrapper.text()).toContain('name')
     expect(listSyncErrors).toHaveBeenCalledWith(undefined, 0, 8)
 
+    const errorItem = wrapper.get('.error-list-item')
+    expect(errorItem.find('.status-code').text()).toBe('HOSPITAL_NAME_REQUIRED')
+    expect(errorItem.element.children).toHaveLength(7)
+
     await wrapper.get('.pagination button:last-child').trigger('click')
     await flushPromises()
     expect(listSyncErrors).toHaveBeenLastCalledWith(undefined, 8, 8)

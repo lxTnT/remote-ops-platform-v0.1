@@ -901,9 +901,9 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
           }}
         </p>
         <p>
-          当前用户：{{ selectedLease.user_name }}；状态：{{
-            selectedLease.status
-          }}
+          当前用户：{{ selectedLease.user_name }}；状态：
+          <strong>{{ leaseStatusLabel(selectedLease.status) }}</strong>
+          <small class="status-code">{{ selectedLease.status }}</small>
         </p>
         <p class="warning-text">
           这会中断当前租约。释放后需重新读取服务端事实，不能恢复当前会话。
