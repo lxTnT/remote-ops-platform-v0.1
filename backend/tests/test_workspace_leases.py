@@ -332,6 +332,81 @@ def test_failed_acquisition_rejects_changed_payload_without_reopening_retry(work
     assert changed.json()["error"]["code"] == "LEASE_ACQUISITION_IDEMPOTENCY_KEY_REUSED"
 
 
+def test_first_preflight_error_is_replayed_after_environment_recovers(workspace_db) -> None:
+    operator, admin, environment, _instance, _ = _seed(workspace_db)
+    with workspace_db() as session:
+        stored = session.get(RemoteEnvironment, environment.id)
+        assert stored is not None
+        stored.status = RemoteEnvironmentStatus.DISABLED
+        session.commit()
+    payload = {
+        "idempotency_key": "fe009c-preflight-error-1",
+        "reason": "stable preflight error",
+    }
+    with _client(workspace_db, user=operator, admin=admin) as client:
+        first = client.post(f"/api/v1/remote-environments/{environment.id}/leases", json=payload)
+
+        with workspace_db() as session:
+            stored = session.get(RemoteEnvironment, environment.id)
+            assert stored is not None
+            stored.status = RemoteEnvironmentStatus.ENABLED
+            session.commit()
+
+        second = client.post(f"/api/v1/remote-environments/{environment.id}/leases", json=payload)
+
+    assert first.status_code == 404
+    assert first.json()["error"]["code"] == "REMOTE_ENVIRONMENT_NOT_FOUND"
+    assert second.status_code == 404
+    assert second.json()["error"]["code"] == "REMOTE_ENVIRONMENT_NOT_FOUND"
+
+
+def test_retry_preflight_error_finishes_reopened_acquisition_record(workspace_db) -> None:
+    operator, admin, environment, instance, _ = _seed(workspace_db)
+    with workspace_db() as session:
+        stored = session.get(WorkspaceInstance, instance.id)
+        assert stored is not None
+        stored.proxmox_last_synced_at = utcnow() - timedelta(hours=1)
+        session.commit()
+    provider = _RecoveringProxmoxProvider(
+        node=instance.proxmox_node,
+        vm_id=instance.proxmox_vm_id,
+    )
+    payload = {
+        "idempotency_key": "fe009c-retry-preflight-error-1",
+        "reason": "retryable preflight error",
+    }
+    with _client(
+        workspace_db,
+        user=operator,
+        admin=admin,
+        proxmox_provider=provider,
+    ) as client:
+        first = client.post(f"/api/v1/remote-environments/{environment.id}/leases", json=payload)
+
+        with workspace_db() as session:
+            stored = session.get(RemoteEnvironment, environment.id)
+            assert stored is not None
+            stored.status = RemoteEnvironmentStatus.DISABLED
+            session.commit()
+
+        second = client.post(f"/api/v1/remote-environments/{environment.id}/leases", json=payload)
+
+        with workspace_db() as session:
+            stored = session.get(RemoteEnvironment, environment.id)
+            assert stored is not None
+            stored.status = RemoteEnvironmentStatus.ENABLED
+            session.commit()
+        provider.recover()
+        third = client.post(f"/api/v1/remote-environments/{environment.id}/leases", json=payload)
+
+    assert first.status_code == 409
+    assert first.json()["error"]["code"] == "VM_EXTERNAL_STATUS_UNSAFE"
+    assert second.status_code == 404
+    assert second.json()["error"]["code"] == "REMOTE_ENVIRONMENT_NOT_FOUND"
+    assert third.status_code == 404
+    assert third.json()["error"]["code"] == "REMOTE_ENVIRONMENT_NOT_FOUND"
+
+
 def test_concurrent_retry_has_one_public_winner_and_one_lease(workspace_db) -> None:
     operator, admin, environment, instance, _ = _seed(workspace_db)
     with workspace_db() as session:

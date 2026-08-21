@@ -162,6 +162,27 @@ def _acquisition_error(record: WorkspaceLeaseAcquisition) -> AppError:
     return AppError(code, message, status_code)
 
 
+def _restore_retryable_acquisition(session: Session, acquisition_id: UUID) -> None:
+    """Release a retry reservation if preflight failed unexpectedly."""
+
+    session.rollback()
+    record = session.scalar(
+        select(WorkspaceLeaseAcquisition)
+        .where(WorkspaceLeaseAcquisition.id == acquisition_id)
+        .with_for_update()
+    )
+    if (
+        record is None
+        or record.lease_id is not None
+        or record.result_error_code != ACQUISITION_RETRY_IN_PROGRESS
+    ):
+        session.rollback()
+        return
+    record.result_error_code = next(iter(RETRYABLE_ACQUISITION_ERRORS))
+    record.result_status_code = 409
+    session.commit()
+
+
 def _is_acquisition_idempotency_conflict(error: IntegrityError) -> bool:
     message = f"{error.orig} {error.statement or ''}".lower()
     return "workspace_lease_acquisitions" in message and (
@@ -426,6 +447,21 @@ def acquire_lease_with_on_demand_refresh(
     refresh_deadline = time.monotonic() + settings.proxmox_refresh_budget_seconds
     normalized_key = idempotency_key.strip()
     retry_acquisition_id: UUID | None = None
+
+    def persist_preflight_error(error: AppError) -> WorkspaceLease:
+        return acquire_lease(
+            session,
+            environment_id=environment_id,
+            user_id=user_id,
+            duration_minutes=duration_minutes,
+            reason=reason,
+            idempotency_key=idempotency_key,
+            ticket_no=ticket_no,
+            source_ip=source_ip,
+            _retry_acquisition_id=retry_acquisition_id,
+            _preflight_error=error,
+        )
+
     if normalized_key:
         existing = session.scalar(
             select(WorkspaceLeaseAcquisition)
@@ -476,9 +512,16 @@ def acquire_lease_with_on_demand_refresh(
                     source_ip=source_ip,
                 )
 
-    environment = _environment_for_acquisition(session, environment_id)
-    now = _now()
-    candidates = _candidate_instances(session, environment, for_update=False)
+    try:
+        environment = _environment_for_acquisition(session, environment_id)
+        now = _now()
+        candidates = _candidate_instances(session, environment, for_update=False)
+    except AppError as error:
+        return persist_preflight_error(error)
+    except Exception:
+        if retry_acquisition_id is not None:
+            _restore_retryable_acquisition(session, retry_acquisition_id)
+        raise
     if any(
         _proxmox_status_is_allocatable(
             candidate,
@@ -512,41 +555,48 @@ def acquire_lease_with_on_demand_refresh(
     ][:refresh_limit]
     # End the read-only discovery transaction before any external I/O.
     session.rollback()
-    for instance_id, _node, _vm_id in refresh_targets:
-        if _has_safe_candidate(
-            session,
-            environment_id,
-            now=_now(),
-            max_age_seconds=settings.proxmox_snapshot_max_age_seconds,
-        ):
-            session.rollback()
-            break
-        if time.monotonic() >= refresh_deadline:
-            break
-        # The discovery query above starts a read-only transaction; close it
-        # before waiting on the external provider as well.
-        session.rollback()
-        remaining_seconds = refresh_deadline - time.monotonic()
-        if remaining_seconds <= 0:
-            break
-        try:
-            refresh_workspace_instance(
+    try:
+        for instance_id, _node, _vm_id in refresh_targets:
+            if _has_safe_candidate(
                 session,
-                instance_id=instance_id,
-                actor_user_id=user_id,
-                provider=provider,
-                timeout_seconds=min(
-                    remaining_seconds,
-                    settings.proxmox_timeout_seconds,
-                    PROXMOX_CALL_TIMEOUT_MAX_SECONDS,
-                ),
-                source_ip=source_ip,
-            )
-        except AppError:
-            # Provider details are recorded by the refresh service.  Continue
-            # to the next bounded pool candidate; acquisition remains
-            # fail-closed if no safe candidate is observed.
-            continue
+                environment_id,
+                now=_now(),
+                max_age_seconds=settings.proxmox_snapshot_max_age_seconds,
+            ):
+                session.rollback()
+                break
+            if time.monotonic() >= refresh_deadline:
+                break
+            # The discovery query above starts a read-only transaction; close it
+            # before waiting on the external provider as well.
+            session.rollback()
+            remaining_seconds = refresh_deadline - time.monotonic()
+            if remaining_seconds <= 0:
+                break
+            try:
+                refresh_workspace_instance(
+                    session,
+                    instance_id=instance_id,
+                    actor_user_id=user_id,
+                    provider=provider,
+                    timeout_seconds=min(
+                        remaining_seconds,
+                        settings.proxmox_timeout_seconds,
+                        PROXMOX_CALL_TIMEOUT_MAX_SECONDS,
+                    ),
+                    source_ip=source_ip,
+                )
+            except AppError:
+                # Provider details are recorded by the refresh service.  Continue
+                # to the next bounded pool candidate; acquisition remains
+                # fail-closed if no safe candidate is observed.
+                continue
+    except AppError as error:
+        return persist_preflight_error(error)
+    except Exception:
+        if retry_acquisition_id is not None:
+            _restore_retryable_acquisition(session, retry_acquisition_id)
+        raise
 
     return acquire_lease(
         session,
@@ -731,6 +781,7 @@ def acquire_lease(
     ticket_no: str | None = None,
     source_ip: str | None = None,
     _retry_acquisition_id: UUID | None = None,
+    _preflight_error: AppError | None = None,
 ) -> WorkspaceLease:
     """Acquire one candidate in one DB transaction, including its slot."""
 
@@ -812,6 +863,8 @@ def acquire_lease(
                     ) from exc
                 return _replay_acquisition(session, existing, request_fingerprint)
             acquisition_record_new = True
+        if _preflight_error is not None:
+            raise _preflight_error
         environment = _environment_for_acquisition(session, environment_id)
         candidates = _candidate_instances(session, environment)
         instances_by_id = {candidate.id: candidate for candidate in candidates}
@@ -989,7 +1042,10 @@ def acquire_lease(
         )
         raise AssertionError("unreachable") from error
     except IntegrityError as exc:
-        session.rollback()
+        if _retry_acquisition_id is not None:
+            _restore_retryable_acquisition(session, _retry_acquisition_id)
+        else:
+            session.rollback()
         is_slot_conflict = _is_lease_slot_conflict(exc)
         error_code = "WORKSPACE_BUSY" if is_slot_conflict else "LEASE_STORAGE_ERROR"
         status_code = 409 if is_slot_conflict else 503
@@ -1010,6 +1066,10 @@ def acquire_lease(
             else "Lease storage is temporarily unavailable"
         )
         raise AppError(error_code, message, status_code) from exc
+    except Exception:
+        if _retry_acquisition_id is not None:
+            _restore_retryable_acquisition(session, _retry_acquisition_id)
+        raise
 
 
 def _locked_lease(session: Session, lease_id: UUID) -> WorkspaceLease:
