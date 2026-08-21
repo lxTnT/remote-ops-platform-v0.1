@@ -159,6 +159,17 @@ try {
     Assert-True (($generatorOutput -join "`n") -match 'RESULT: PASS') 'Manifest v2 generator succeeds'
     $generatedResult = Assert-P2ArtifactManifestV2 -ManifestPath $generatedManifestPath -Repository $fixtureRoot -ReleaseCommit $inputChanged -PackageRoot $packageRoot
     Assert-True ($generatedResult.result -eq 'PASS') 'generated Manifest v2 is valid'
+    $reuseMetadata = $metadata | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+    $reuseMetadata.artifacts[0].build_status = 'REUSED'
+    $reuseMetadata.artifacts[0].approval_status = 'APPROVED'
+    $reuseMetadata.artifacts[0] | Add-Member -NotePropertyName reused_from_package -NotePropertyValue ([ordered]@{ package_name = 'source-package.zip'; package_sha256 = $sourcePackageSha })
+    [IO.File]::WriteAllText($metadataPath, (($reuseMetadata | ConvertTo-Json -Depth 10) + "`n"), $utf8)
+    Assert-Throws {
+        $reuseOutput = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $generatorPath `
+            -Repository $fixtureRoot -SourceCommit $inputChanged -PackageRoot $packageRoot `
+            -MetadataPath $metadataPath -OutputPath (Join-Path $packageRoot 'REUSE-GENERATED-MANIFEST-v2.json') 2>&1
+        if ($LASTEXITCODE -eq 0) { throw "generator unexpectedly emitted REUSED manifest: $($reuseOutput -join "`n")" }
+    } 'formal reuse remains disabled in generator'
 
     $badDescriptor = @{
         schema_version = 1
@@ -228,7 +239,7 @@ try {
     Write-Output 'RESULT: PASS'
     Write-Output 'REL001B_INPUT_IDENTITY_TESTS=9'
     Write-Output 'REL001B_MANIFEST_SHADOW_TESTS=7'
-    Write-Output 'REL001B_GENERATOR_TESTS=2'
+    Write-Output 'REL001B_GENERATOR_TESTS=3'
 }
 finally {
     if (Test-Path -LiteralPath $fixtureRoot) { Remove-Item -LiteralPath $fixtureRoot -Recurse -Force }

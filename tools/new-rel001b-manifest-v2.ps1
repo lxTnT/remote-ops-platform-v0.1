@@ -47,6 +47,7 @@ foreach ($item in @($metadata.artifacts)) {
     if ($toolchain -isnot [pscustomobject] -or @($toolchain.PSObject.Properties.Name).Count -eq 0) { throw "metadata toolchain_identity is missing: $artifactId" }
     $buildStatus = [string]$item.build_status
     if ($buildStatus -notin @('BUILT', 'REUSED')) { throw "metadata build_status is invalid: $artifactId" }
+    if ($buildStatus -eq 'REUSED') { throw "REUSE_DISABLED: generator only emits BUILT artifacts in REL-001B" }
     $approvalStatus = [string]$item.approval_status
     if ($approvalStatus -notin @('APPROVED', 'LOCAL_ONLY')) { throw "metadata approval_status is invalid: $artifactId" }
     $identity = Get-P2ArtifactInputIdentity -Repository $Repository -SourceCommit $SourceCommit -ArtifactId $artifactId

@@ -55,6 +55,7 @@ Require $identityTest 'input blob change changes digest' 'input change behavior'
 Require $identityTest 'toolchain drift is rejected' 'toolchain negative behavior'
 Require $generator 'Get-P2ArtifactInputIdentity' 'Manifest v2 generator uses input identity seam'
 Require $generator 'Assert-P2ArtifactManifestV2' 'Manifest v2 generator validates built output'
+Require $generator 'REUSE_DISABLED' 'Manifest v2 generator does not emit unproven reuse'
 Require-Tracked 'tools/new-rel001b-manifest-v2.ps1'
 
 foreach ($artifactId in @('backend-image', 'gateway-image', 'frontend-image', 'guacamole-extension-jar')) {
