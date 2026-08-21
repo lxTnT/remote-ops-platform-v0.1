@@ -252,6 +252,25 @@ printf '%s\n' "$*" >> "$FE009B_ROLLBACK_TEST_LOG"
     try {
         $env:PREVIOUS_PACKAGE_APPROVED = 'YES'
         $env:PREVIOUS_PACKAGE_MANIFEST_SHA256 = $legacyManifestSha
+
+        $wrongLegacyManifestSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $wrongLegacy.ManifestPath).Hash.ToLowerInvariant()
+        Remove-Item -LiteralPath $rollbackLog -Force -ErrorAction SilentlyContinue
+        $wrongSourceRollbackCommand = "$pathPrefix PREVIOUS_PACKAGE_APPROVED=YES PREVIOUS_PACKAGE_MANIFEST_SHA256=$wrongLegacyManifestSha bash $currentRollback $(Quote-BashPath $wrongLegacy.PackageRoot)"
+        Assert-BashFail $wrongSourceRollbackCommand 'rollback wrong legacy source rejected before stop'
+        if (Test-Path -LiteralPath $rollbackLog) {
+            throw 'FE-009B JAR behavior failed: wrong-source rollback reached docker'
+        }
+
+        $missingLegacy = New-TestPackage $tempRoot 'missing-source-r2' 'FE009A missing source commit fixture' $false $legacyR2SourceCommit
+        $missingLegacyManifestSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $missingLegacy.ManifestPath).Hash.ToLowerInvariant()
+        Remove-Item -LiteralPath (Join-Path $missingLegacy.PackageRoot 'SOURCE-COMMIT.txt') -Force
+        Remove-Item -LiteralPath $rollbackLog -Force -ErrorAction SilentlyContinue
+        $missingSourceRollbackCommand = "$pathPrefix PREVIOUS_PACKAGE_APPROVED=YES PREVIOUS_PACKAGE_MANIFEST_SHA256=$missingLegacyManifestSha bash $currentRollback $(Quote-BashPath $missingLegacy.PackageRoot)"
+        Assert-BashFail $missingSourceRollbackCommand 'rollback missing legacy source rejected before stop'
+        if (Test-Path -LiteralPath $rollbackLog) {
+            throw 'FE-009B JAR behavior failed: missing-source rollback reached docker'
+        }
+
         Assert-BashPass $rollbackCommand 'legacy r2 rollback orchestration'
         $rollbackOrder = [IO.File]::ReadAllLines($rollbackLog)
         if (($rollbackOrder -join '|') -notmatch 'down.*\|bind-verified\|deploy\|status\|validate') {

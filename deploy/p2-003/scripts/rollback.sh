@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
+LEGACY_R2_SOURCE_COMMIT='1c7833258a9f8a0c96380de3b0ccf28e18a87c6e'
 
 fail() {
   echo "RESULT: FAIL"
@@ -46,6 +47,14 @@ manifest_binder_sha="$(awk '
 previous_root="$previous_package_dir/deploy/p2-003"
 [[ -d "$previous_root" ]] || fail
 [[ -f "$previous_root/scripts/ubuntu-deploy.sh" ]] || fail
+previous_env="$previous_root/.env"
+previous_source="$previous_package_dir/SOURCE-COMMIT.txt"
+[[ -f "$previous_env" && -r "$previous_env" && -w "$previous_env" ]] || fail
+[[ "$(realpath -e "$previous_env")" == "$previous_env" ]] || fail
+[[ -f "$previous_source" && -r "$previous_source" ]] || fail
+[[ "$(realpath -e "$previous_source")" == "$previous_source" ]] || fail
+previous_source_commit="$(tr -d '[:space:]' < "$previous_source")" || fail
+[[ "$previous_source_commit" == "$LEGACY_R2_SOURCE_COMMIT" ]] || fail
 previous_jar="$previous_package_dir/extensions/remote-ops-guacamole.jar"
 previous_sidecar="$previous_package_dir/extensions/remote-ops-guacamole.jar.sha256"
 previous_manifest="$previous_package_dir/MANIFEST-SHA256.txt"
@@ -78,6 +87,28 @@ actual_jar_sha="$(sha256sum "$previous_jar" | awk '{print $1}')" || fail
 [[ "$actual_jar_sha" =~ ^[0-9a-fA-F]{64}$ ]] || fail
 [[ "${actual_jar_sha,,}" == "${sidecar_sha,,}" ]] || fail
 [[ "${actual_jar_sha,,}" == "${manifest_jar_sha,,}" ]] || fail
+source_sha="$(sha256sum "$previous_source" | awk '{print $1}')" || fail
+manifest_source_sha="$(awk '
+  $2 == "SOURCE-COMMIT.txt" {
+    count++
+    print $1
+  }
+  END { if (count != 1) exit 2 }
+' "$previous_manifest")" || fail
+sidecar_file_sha="$(sha256sum "$previous_sidecar" | awk '{print $1}')" || fail
+manifest_sidecar_sha="$(awk '
+  $2 == "extensions/remote-ops-guacamole.jar.sha256" {
+    count++
+    print $1
+  }
+  END { if (count != 1) exit 2 }
+' "$previous_manifest")" || fail
+[[ "$source_sha" =~ ^[0-9a-fA-F]{64}$ ]] || fail
+[[ "$manifest_source_sha" =~ ^[0-9a-fA-F]{64}$ ]] || fail
+[[ "$sidecar_file_sha" =~ ^[0-9a-fA-F]{64}$ ]] || fail
+[[ "$manifest_sidecar_sha" =~ ^[0-9a-fA-F]{64}$ ]] || fail
+[[ "$source_sha" == "$manifest_source_sha" ]] || fail
+[[ "$sidecar_file_sha" == "$manifest_sidecar_sha" ]] || fail
 
 # Stop the current package before entering the explicitly selected approved
 # package. Named volumes are intentionally retained for database, audit,
