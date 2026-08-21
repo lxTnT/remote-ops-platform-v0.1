@@ -40,6 +40,20 @@ const actionOptions = [
   'FEISHU_HOSPITAL_SYNC',
 ]
 
+const actionLabels: Record<string, string> = {
+  LEASE_ACQUIRED: '申请工作空间',
+  LEASE_RELEASED: '释放工作空间',
+  LEASE_FORCE_RELEASE_REQUESTED: '发起强制释放',
+  LEASE_FORCE_RELEASED: '强制释放完成',
+  GUACAMOLE_SESSION_CONNECTED: '远程桌面已连接',
+  GUACAMOLE_SESSION_DISCONNECTED: '远程桌面已断开',
+  FEISHU_HOSPITAL_SYNC: '医院目录同步',
+}
+
+function actionLabel(value: string): string {
+  return actionLabels[value] ?? '其他管理动作'
+}
+
 function formatDate(value: string): string {
   return formatApiDateTime(value)
 }
@@ -312,8 +326,18 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
           <tr v-for="log in logs" :key="log.id">
             <td>{{ formatDate(log.occurred_at) }}</td>
             <td>{{ log.actor_name || '系统' }}</td>
-            <td>{{ log.action }}</td>
-            <td>{{ log.object_type }}</td>
+            <td>
+              <span>{{ actionLabel(log.action) }}</span>
+              <small class="status-code">{{ log.action }}</small>
+            </td>
+            <td>
+              <span>{{
+                log.object_type === 'WORKSPACE_LEASE'
+                  ? '工作空间租约'
+                  : log.object_type
+              }}</span>
+              <small class="status-code">{{ log.object_type }}</small>
+            </td>
             <td>{{ log.object_id || '—' }}</td>
             <td>
               <span

@@ -485,6 +485,7 @@ onBeforeUnmount(() => {
           >
             {{ statusLabel(lease) }}
           </span>
+          <span class="status-code">{{ lease.status }}</span>
           <span class="source-state">{{ duration(lease) }}</span>
         </div>
         <h2>{{ lease.hospital_name || '医院信息待同步' }}</h2>

@@ -80,6 +80,32 @@ describe('HospitalDirectory', () => {
     expect(wrapper.find('button').exists()).toBe(true)
   })
 
+  it('uses a text-first status treatment with a secondary diagnostic code', async () => {
+    const listHospitals = vi.fn().mockResolvedValue(
+      hospitalPage([
+        {
+          id: 'hospital-redacted-1',
+          external_hospital_id: 'external-redacted-1',
+          feishu_record_id: 'record-redacted-1',
+          name: '脱敏医院-一',
+          source_status: 'ACTIVE',
+          enabled: true,
+          remote_status: 'ENABLED',
+          source_updated_at: null,
+          last_synced_at: null,
+        },
+      ]),
+    )
+    const wrapper = mount(HospitalDirectory, {
+      props: { api: apiWith(listHospitals), user },
+    })
+    await flushPromises()
+
+    expect(wrapper.get('.status-pill').text()).toContain('已接入')
+    expect(wrapper.get('.status-code').text()).toBe('ENABLED')
+    expect(wrapper.get('.directory-id').text()).toContain('医院 ID')
+  })
+
   it('does not interpret an unzoned sync time as browser-local time', async () => {
     const listHospitals = vi.fn().mockResolvedValue(
       hospitalPage([

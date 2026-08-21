@@ -102,6 +102,18 @@ function snapshotLabel(
   }[stateValue]
 }
 
+function leaseStatusLabel(status: AdminWorkspaceLease['status']): string {
+  return {
+    LEASED: '已占用',
+    IN_USE: '连接中',
+    DISCONNECTED: '已断开（可重连）',
+    RELEASING: '释放中',
+    RELEASED: '已释放',
+    EXPIRED: '已过期',
+    FORCE_RELEASED: '管理员已释放',
+  }[status]
+}
+
 function recoveryStatusLabel(
   status: AdminReleaseRecovery['release_delivery_status'],
 ): string {
@@ -752,7 +764,15 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
               <td>{{ lease.vm_name }}</td>
               <td>{{ lease.user_name }}</td>
               <td>
-                <span class="status-pill">{{ lease.status }}</span>
+                <span
+                  :class="[
+                    'status-pill',
+                    lease.status === 'RELEASING' ? 'status-configuring' : '',
+                  ]"
+                >
+                  {{ leaseStatusLabel(lease.status) }}
+                </span>
+                <small class="status-code">{{ lease.status }}</small>
                 <small>{{ formatDuration(lease.occupied_seconds) }}</small>
                 <small
                   v-if="lease.consistency !== 'CONSISTENT'"
@@ -771,6 +791,7 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
                   ]"
                   >{{ snapshotLabel(lease.proxmox.state) }}</span
                 >
+                <small class="status-code">{{ lease.proxmox.state }}</small>
                 <small>{{ formatDate(lease.proxmox.last_synced_at) }}</small>
                 <small v-if="lease.proxmox.error_code" class="form-error">{{
                   lease.proxmox.error_code

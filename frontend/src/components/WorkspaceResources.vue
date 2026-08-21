@@ -622,7 +622,21 @@ onBeforeUnmount(() => {
                   }}
                 </td>
                 <td>
-                  {{ instanceStatusLabels[instance.status] ?? instance.status }}
+                  <span
+                    :class="[
+                      'status-pill',
+                      instance.status === 'ERROR' ? 'audit-failure' : '',
+                      instance.status === 'MAINTENANCE' ||
+                      instance.status === 'RELEASING'
+                        ? 'status-configuring'
+                        : '',
+                    ]"
+                  >
+                    {{
+                      instanceStatusLabels[instance.status] ?? instance.status
+                    }}
+                  </span>
+                  <small class="status-code">{{ instance.status }}</small>
                 </td>
                 <td>
                   <span

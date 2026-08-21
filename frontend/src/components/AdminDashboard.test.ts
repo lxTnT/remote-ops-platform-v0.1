@@ -392,6 +392,8 @@ describe('AdminDashboard', () => {
     expect(wrapper.text()).toContain('开始时间')
     expect(wrapper.text()).toContain('预计结束')
     expect(wrapper.text()).toContain('最后活动')
+    expect(wrapper.text()).toContain('连接中')
+    expect(wrapper.find('.status-code').text()).toBe('IN_USE')
     expect(api.listAdminWorkspaceLeases).toHaveBeenCalledWith({
       current_only: true,
       offset: 0,

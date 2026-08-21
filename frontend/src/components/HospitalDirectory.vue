@@ -253,13 +253,26 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
       @retry="query || selectedStatus ? clearSearch() : load()"
     />
 
-    <div v-else class="hospital-grid">
+    <div v-else class="hospital-grid" aria-label="医院搜索结果">
       <article
         v-for="hospital in hospitals"
         :key="hospital.id"
         class="hospital-card"
       >
-        <div class="card-topline">
+        <div class="directory-identity">
+          <svg class="directory-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              d="M5 21V6.8L12 3l7 3.8V21M8.5 21v-4h7v4M9 9h.1m2.9 0h.1m2.9 0h.1M9 12h.1m2.9 0h.1m2.9 0h.1"
+            />
+          </svg>
+          <div>
+            <h2>{{ hospital.name }}</h2>
+            <span class="directory-id">
+              医院 ID · {{ hospital.external_hospital_id }}
+            </span>
+          </div>
+        </div>
+        <div class="directory-status">
           <span
             :class="[
               'status-pill',
@@ -268,21 +281,13 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
           >
             {{ statusLabel(hospital.remote_status) }}
           </span>
-          <span class="source-state">{{
-            hospital.enabled ? '主数据启用' : '主数据停用'
-          }}</span>
+          <span class="status-code">{{ hospital.remote_status }}</span>
         </div>
-        <h2>{{ hospital.name }}</h2>
-        <dl class="compact-details">
-          <div>
-            <dt>唯一标识</dt>
-            <dd>{{ hospital.external_hospital_id }}</dd>
-          </div>
-          <div>
-            <dt>最近同步</dt>
-            <dd>{{ formatDate(hospital.last_synced_at) }}</dd>
-          </div>
-        </dl>
+        <div class="directory-sync">
+          <span>最近同步</span>
+          <strong>{{ formatDate(hospital.last_synced_at) }}</strong>
+          <small>{{ hospital.enabled ? '主数据启用' : '主数据停用' }}</small>
+        </div>
         <button
           class="secondary-button"
           type="button"

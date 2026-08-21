@@ -40,6 +40,10 @@ describe('App', () => {
     expect(wrapper.text()).toContain('运维人员视图')
     expect(wrapper.text()).toContain('没有匹配的医院')
     expect(wrapper.text()).not.toContain('同步状态')
+    expect(wrapper.find('.app-layout').exists()).toBe(true)
+    expect(
+      wrapper.get('[aria-label="任务导航"]').findAll('.sidebar-link'),
+    ).toHaveLength(2)
   })
 
   it('shows administrator navigation without exposing secret fields', async () => {
@@ -69,6 +73,9 @@ describe('App', () => {
     expect(wrapper.text()).toContain('同步状态')
     expect(wrapper.text()).toContain('工作空间看板')
     expect(wrapper.text()).toContain('审计查询')
+    expect(
+      wrapper.get('[aria-label="任务导航"]').findAll('.sidebar-group'),
+    ).toHaveLength(3)
     expect(wrapper.text()).not.toContain('password')
     expect(wrapper.text()).not.toContain('token')
   })

@@ -60,6 +60,14 @@ const stateMessage: Record<Exclude<RequestState, 'EDITING'>, string> = {
     '租约已保留但连接未完成，可以重试连接，或前往“我的会话”处理该租约。',
 }
 
+const requestStep = computed(() => {
+  if (requestState.value === 'EDITING') return 1
+  if (requestState.value === 'ACQUIRING') return 1
+  if (requestState.value === 'LEASE_ACQUIRED') return 2
+  if (requestState.value === 'CONNECTING') return 3
+  return 4
+})
+
 async function connect(): Promise<void> {
   if (!lease.value) return
   requestState.value = 'CONNECTING'
@@ -203,6 +211,15 @@ onMounted(async () => {
           ×
         </button>
       </div>
+
+      <ol class="request-progress" aria-label="申请进度">
+        <li :class="{ active: requestStep >= 1 }"><span>1</span>填写申请</li>
+        <li :class="{ active: requestStep >= 2 }"><span>2</span>取得租约</li>
+        <li :class="{ active: requestStep >= 3 }">
+          <span>3</span>连接远程桌面
+        </li>
+        <li :class="{ active: requestStep >= 4 }"><span>4</span>完成或恢复</li>
+      </ol>
 
       <form class="environment-form" @submit.prevent="submit">
         <label class="full-width">

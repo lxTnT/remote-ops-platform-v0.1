@@ -84,6 +84,11 @@ describe('WorkspaceRequestModal', () => {
       props: { api, environment },
     })
 
+    expect(wrapper.get('.request-progress').text()).toContain('填写申请')
+    expect(wrapper.get('.request-progress').text()).toContain('取得租约')
+    expect(wrapper.get('.request-progress').text()).toContain('连接远程桌面')
+    expect(wrapper.get('.request-progress').text()).toContain('完成或恢复')
+
     await wrapper.get('textarea').setValue('处理脱敏报修')
     await wrapper.get('form').trigger('submit.prevent')
     await flushPromises()
