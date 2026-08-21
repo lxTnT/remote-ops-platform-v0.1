@@ -49,7 +49,7 @@ from app.guacamole.service import (
 from app.proxmox.provider import ProxmoxProvider
 from app.proxmox.service import refresh_workspace_instance
 from app.workspaces.service import (
-    acquire_lease,
+    acquire_lease_with_on_demand_refresh,
     disconnect_lease,
     instance_has_active_facts,
     release_lease,
@@ -1033,8 +1033,9 @@ def create_lease(
     request: Request,
     session: DBSession,
     user: CurrentUser,
+    provider: ProxmoxProviderDependency,
 ) -> WorkspaceLeaseResponse:
-    lease = acquire_lease(
+    lease = acquire_lease_with_on_demand_refresh(
         session,
         environment_id=environment_id,
         user_id=user.id,
@@ -1043,6 +1044,7 @@ def create_lease(
         idempotency_key=payload.idempotency_key,
         ticket_no=payload.ticket_no,
         source_ip=_source_ip(request),
+        provider=provider,
     )
     return _lease_response(lease)
 

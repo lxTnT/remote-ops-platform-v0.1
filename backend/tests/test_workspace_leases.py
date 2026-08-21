@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import uuid
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 import pytest
@@ -15,6 +16,7 @@ import app.workspaces.service as workspace_service
 from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
+from app.api.workspaces import get_proxmox_provider
 from app.db.base import Base
 from app.db.models import (
     AuditLog,
@@ -41,6 +43,12 @@ from app.db.models import (
     utcnow,
 )
 from app.main import create_app
+from app.proxmox.provider import (
+    FakeProxmoxProvider,
+    ProxmoxFailureReason,
+    ProxmoxProvider,
+    ProxmoxVmSnapshot,
+)
 from app.workspaces.service import (
     complete_release,
     expire_due_leases,
@@ -120,7 +128,13 @@ def _seed(
         return operator, admin, environment, instance, second
 
 
-def _client(factory: sessionmaker[Session], *, user: User, admin: User | None = None) -> TestClient:
+def _client(
+    factory: sessionmaker[Session],
+    *,
+    user: User,
+    admin: User | None = None,
+    proxmox_provider: ProxmoxProvider | None = None,
+) -> TestClient:
     application = create_app()
 
     def override_db() -> Generator[Session, None, None]:
@@ -139,7 +153,30 @@ def _client(factory: sessionmaker[Session], *, user: User, admin: User | None = 
         application.dependency_overrides[require_admin] = forbidden_admin
     else:
         application.dependency_overrides[require_admin] = lambda: admin
+    if proxmox_provider is not None:
+        application.dependency_overrides[get_proxmox_provider] = lambda: proxmox_provider
     return TestClient(application)
+
+
+class _SequencedProxmoxProvider:
+    def __init__(self, statuses: list[ProxmoxStatus]) -> None:
+        self._statuses = statuses
+        self.calls: list[tuple[str, int]] = []
+
+    def get_vm_status(self, node: str, vm_id: int) -> ProxmoxVmSnapshot:
+        self.calls.append((node, vm_id))
+        status = self._statuses[min(len(self.calls) - 1, len(self._statuses) - 1)]
+        return ProxmoxVmSnapshot(
+            node=node,
+            vm_id=vm_id,
+            name="redacted-sequenced-workspace",
+            status=status,
+            uptime_seconds=600,
+            cpu_usage=0.1,
+            memory_used_bytes=1024,
+            memory_max_bytes=2048,
+            collected_at=utcnow(),
+        )
 
 
 def test_fixed_acquire_and_safe_instance_response(workspace_db) -> None:
@@ -194,6 +231,298 @@ def test_fixed_acquire_and_safe_instance_response(workspace_db) -> None:
         loaded = session.get(WorkspaceInstance, instance.id)
         assert loaded is not None
         assert loaded.status == WorkspaceInstanceStatus.LEASED
+
+
+def test_dedicated_expired_snapshot_is_refreshed_before_acquisition(workspace_db) -> None:
+    operator, admin, environment, instance, _ = _seed(workspace_db)
+    with workspace_db() as session:
+        stored = session.get(WorkspaceInstance, instance.id)
+        assert stored is not None
+        stored.proxmox_last_synced_at = None
+        session.commit()
+    provider = FakeProxmoxProvider(
+        {
+            (instance.proxmox_node, instance.proxmox_vm_id): ProxmoxVmSnapshot(
+                node=instance.proxmox_node,
+                vm_id=instance.proxmox_vm_id,
+                name=instance.vm_name,
+                status=ProxmoxStatus.RUNNING,
+                uptime_seconds=600,
+                cpu_usage=0.1,
+                memory_used_bytes=1024,
+                memory_max_bytes=2048,
+                collected_at=utcnow(),
+            )
+        }
+    )
+    with _client(
+        workspace_db,
+        user=operator,
+        admin=admin,
+        proxmox_provider=provider,
+    ) as client:
+        response = client.post(
+            f"/api/v1/remote-environments/{environment.id}/leases",
+            json={
+                "idempotency_key": "fe009c-dedicated-refresh-1",
+                "reason": "synthetic expired snapshot refresh",
+            },
+        )
+    assert response.status_code == 201
+    assert response.json()["workspace_instance_id"] == str(instance.id)
+    assert provider.calls == [(instance.proxmox_node, instance.proxmox_vm_id)]
+    with workspace_db() as session:
+        refreshed = session.get(WorkspaceInstance, instance.id)
+        assert refreshed is not None
+        assert refreshed.proxmox_status == ProxmoxStatus.RUNNING
+        assert refreshed.proxmox_last_synced_at is not None
+
+
+def test_fresh_running_snapshot_skips_provider_during_acquisition(workspace_db) -> None:
+    operator, admin, environment, instance, _ = _seed(workspace_db)
+    provider = FakeProxmoxProvider(
+        failures={(instance.proxmox_node, instance.proxmox_vm_id): ProxmoxFailureReason.TIMEOUT}
+    )
+    with _client(
+        workspace_db,
+        user=operator,
+        admin=admin,
+        proxmox_provider=provider,
+    ) as client:
+        response = client.post(
+            f"/api/v1/remote-environments/{environment.id}/leases",
+            json={"idempotency_key": "fe009c-fresh-running-1", "reason": "fresh snapshot"},
+        )
+    assert response.status_code == 201
+    assert response.json()["workspace_instance_id"] == str(instance.id)
+    assert provider.calls == []
+
+
+@pytest.mark.parametrize("status", [ProxmoxStatus.STOPPED, ProxmoxStatus.UNKNOWN])
+def test_fresh_unsafe_snapshot_is_not_refreshed_or_allocated(workspace_db, status) -> None:
+    operator, admin, environment, instance, _ = _seed(workspace_db)
+    with workspace_db() as session:
+        stored = session.get(WorkspaceInstance, instance.id)
+        assert stored is not None
+        stored.proxmox_status = status
+        session.commit()
+    provider = FakeProxmoxProvider(
+        snapshots={
+            (instance.proxmox_node, instance.proxmox_vm_id): ProxmoxVmSnapshot(
+                node=instance.proxmox_node,
+                vm_id=instance.proxmox_vm_id,
+                name=instance.vm_name,
+                status=ProxmoxStatus.RUNNING,
+                uptime_seconds=600,
+                cpu_usage=0.1,
+                memory_used_bytes=1024,
+                memory_max_bytes=2048,
+                collected_at=utcnow(),
+            )
+        }
+    )
+    with _client(
+        workspace_db,
+        user=operator,
+        admin=admin,
+        proxmox_provider=provider,
+    ) as client:
+        response = client.post(
+            f"/api/v1/remote-environments/{environment.id}/leases",
+            json={
+                "idempotency_key": f"fe009c-fresh-{status.value.lower()}-1",
+                "reason": "unsafe snapshot",
+            },
+        )
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "VM_EXTERNAL_STATUS_UNSAFE"
+    assert provider.calls == []
+    with workspace_db() as session:
+        assert session.scalar(select(WorkspaceLease)) is None
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [ProxmoxFailureReason.TIMEOUT, ProxmoxFailureReason.MALFORMED_RESPONSE],
+)
+def test_expired_provider_failure_is_fail_closed_without_a_lease(workspace_db, failure) -> None:
+    operator, admin, environment, instance, _ = _seed(workspace_db)
+    with workspace_db() as session:
+        stored = session.get(WorkspaceInstance, instance.id)
+        assert stored is not None
+        stored.proxmox_last_synced_at = utcnow() - timedelta(hours=1)
+        session.commit()
+    provider = FakeProxmoxProvider(
+        failures={(instance.proxmox_node, instance.proxmox_vm_id): failure}
+    )
+    with _client(
+        workspace_db,
+        user=operator,
+        admin=admin,
+        proxmox_provider=provider,
+    ) as client:
+        response = client.post(
+            f"/api/v1/remote-environments/{environment.id}/leases",
+            json={
+                "idempotency_key": f"fe009c-provider-{failure.value}-1",
+                "reason": "provider failure",
+            },
+        )
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "VM_EXTERNAL_STATUS_UNSAFE"
+    assert "redacted-node" not in response.text
+    assert str(instance.proxmox_vm_id) not in response.text
+    assert provider.calls == [(instance.proxmox_node, instance.proxmox_vm_id)]
+    with workspace_db() as session:
+        assert session.scalar(select(WorkspaceLease)) is None
+
+
+def test_pool_stops_refreshing_after_first_safe_candidate(workspace_db) -> None:
+    operator, admin, environment, first, second = _seed(workspace_db, pooled=True)
+    assert second is not None
+    with workspace_db() as session:
+        for member in session.scalars(
+            select(WorkspaceInstance).where(WorkspaceInstance.pool_id == first.pool_id)
+        ):
+            member.proxmox_last_synced_at = utcnow() - timedelta(hours=1)
+        session.commit()
+    provider = _SequencedProxmoxProvider([ProxmoxStatus.RUNNING, ProxmoxStatus.STOPPED])
+    with _client(
+        workspace_db,
+        user=operator,
+        admin=admin,
+        proxmox_provider=provider,
+    ) as client:
+        response = client.post(
+            f"/api/v1/remote-environments/{environment.id}/leases",
+            json={"idempotency_key": "fe009c-pool-stop-1", "reason": "pool refresh stop"},
+        )
+    assert response.status_code == 201
+    assert len(provider.calls) == 1
+    with workspace_db() as session:
+        lease = session.scalar(select(WorkspaceLease))
+        assert lease is not None
+        selected = session.get(WorkspaceInstance, lease.workspace_instance_id)
+        assert selected is not None
+        assert (selected.proxmox_node, selected.proxmox_vm_id) == provider.calls[0]
+        assert selected.proxmox_status == ProxmoxStatus.RUNNING
+
+
+def test_pool_refreshes_at_most_two_candidates_when_none_is_safe(workspace_db) -> None:
+    operator, admin, environment, first, second = _seed(workspace_db, pooled=True)
+    assert second is not None
+    with workspace_db() as session:
+        session.add(
+            WorkspaceInstance(
+                pool_id=first.pool_id,
+                proxmox_node="redacted-node",
+                proxmox_vm_id=3000,
+                vm_name="redacted-workspace-3",
+                compatibility_key="synthetic-compatible",
+                status=WorkspaceInstanceStatus.AVAILABLE,
+                proxmox_status=ProxmoxStatus.RUNNING,
+                proxmox_last_synced_at=utcnow() - timedelta(hours=1),
+            )
+        )
+        for member in session.scalars(
+            select(WorkspaceInstance).where(WorkspaceInstance.pool_id == first.pool_id)
+        ):
+            member.proxmox_last_synced_at = utcnow() - timedelta(hours=1)
+        session.commit()
+    provider = _SequencedProxmoxProvider([ProxmoxStatus.STOPPED, ProxmoxStatus.UNKNOWN])
+    with _client(
+        workspace_db,
+        user=operator,
+        admin=admin,
+        proxmox_provider=provider,
+    ) as client:
+        response = client.post(
+            f"/api/v1/remote-environments/{environment.id}/leases",
+            json={"idempotency_key": "fe009c-pool-limit-1", "reason": "pool refresh limit"},
+        )
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "VM_EXTERNAL_STATUS_UNSAFE"
+    assert len(provider.calls) == 2
+    with workspace_db() as session:
+        assert session.scalar(select(WorkspaceLease)) is None
+
+
+def test_refreshed_acquisition_retry_reuses_idempotency_without_provider_call(workspace_db) -> None:
+    operator, admin, environment, instance, _ = _seed(workspace_db)
+    with workspace_db() as session:
+        stored = session.get(WorkspaceInstance, instance.id)
+        assert stored is not None
+        stored.proxmox_last_synced_at = utcnow() - timedelta(hours=1)
+        session.commit()
+    provider = _SequencedProxmoxProvider([ProxmoxStatus.RUNNING])
+    payload = {
+        "idempotency_key": "fe009c-refresh-retry-1",
+        "reason": "refresh retry",
+    }
+    with _client(
+        workspace_db,
+        user=operator,
+        admin=admin,
+        proxmox_provider=provider,
+    ) as client:
+        first = client.post(f"/api/v1/remote-environments/{environment.id}/leases", json=payload)
+        second = client.post(f"/api/v1/remote-environments/{environment.id}/leases", json=payload)
+    assert first.status_code == 201
+    assert second.status_code == 201
+    assert second.json()["id"] == first.json()["id"]
+    assert provider.calls == [(instance.proxmox_node, instance.proxmox_vm_id)]
+
+
+def test_pool_two_users_cannot_oversell_one_refreshed_candidate(workspace_db) -> None:
+    operator, admin, environment, first, second = _seed(workspace_db, pooled=True)
+    assert second is not None
+    other = User(feishu_user_id=f"other-{uuid.uuid4().hex}", name="脱敏并发用户")
+    with workspace_db() as session:
+        session.add(other)
+        first_row = session.get(WorkspaceInstance, first.id)
+        second_row = session.get(WorkspaceInstance, second.id)
+        assert first_row is not None and second_row is not None
+        first_row.proxmox_last_synced_at = utcnow() - timedelta(hours=1)
+        second_row.status = WorkspaceInstanceStatus.MAINTENANCE
+        session.commit()
+    provider_one = _SequencedProxmoxProvider([ProxmoxStatus.RUNNING])
+    provider_two = _SequencedProxmoxProvider([ProxmoxStatus.RUNNING])
+    client_one = _client(
+        workspace_db,
+        user=operator,
+        admin=admin,
+        proxmox_provider=provider_one,
+    )
+    client_two = _client(
+        workspace_db,
+        user=other,
+        admin=admin,
+        proxmox_provider=provider_two,
+    )
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            responses = list(
+                executor.map(
+                    lambda args: args[0].post(
+                        f"/api/v1/remote-environments/{environment.id}/leases",
+                        json={"idempotency_key": args[1], "reason": "pool concurrency"},
+                    ),
+                    (
+                        (client_one, "fe009c-pool-concurrency-1"),
+                        (client_two, "fe009c-pool-concurrency-2"),
+                    ),
+                )
+            )
+    finally:
+        client_one.close()
+        client_two.close()
+    assert sorted(response.status_code for response in responses) == [201, 409]
+    assert sum(response.status_code == 201 for response in responses) == 1
+    with workspace_db() as session:
+        leases = list(session.scalars(select(WorkspaceLease)))
+        slots = list(session.scalars(select(WorkspaceLeaseSlot)))
+        assert len(leases) == 1
+        assert len(slots) == 1
 
 
 def test_acquire_is_idempotent_and_replays_first_lease(workspace_db) -> None:

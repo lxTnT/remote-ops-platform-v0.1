@@ -157,8 +157,9 @@ try {
     $fe009PathSignal = @($packageFiles | Where-Object {
         $_.Relative -match '^docs/(tasks|development|reports)/FE-009A-' -or
         $_.Relative -match '^docs/(tasks|development|reports)/FE-009B-' -or
+        $_.Relative -match '^docs/(tasks|development|reports)/FE-009C-' -or
         $_.Relative -match '^docs/(tasks|development|reports)/FE-009-' -or
-        $_.Relative -match '^docs/adr/ADR-00(58|60|61|62)-'
+        $_.Relative -match '^docs/adr/ADR-00(58|60|61|62|64)-'
     }).Count -gt 0
     $fe009Marker = $readmeText -match '(?im)^ReleaseFamily:\s*FE-009\s*$'
     if ($fe009PathSignal -and -not $fe009Marker) { throw 'FE-009 package metadata is missing' }
@@ -191,10 +192,13 @@ try {
         $requiredFe009 = @(
             'docs/tasks/FE-009A-*.md',
             'docs/tasks/FE-009B-*.md',
+            'docs/tasks/FE-009C-*.md',
             'docs/adr/ADR-0061-*.md',
             'docs/adr/ADR-0062-*.md',
+            'docs/adr/ADR-0064-*.md',
             'docs/reports/FE-009A-*.md',
             'docs/reports/FE-009B-*.md',
+            'docs/reports/FE-009C-*.md',
             'docs/development/FE-009A-*.md',
             'docs/development/FE-009B-*.md',
             'docs/tasks/FE-009-*.md',
@@ -212,23 +216,32 @@ try {
                 throw "FE-009 package must contain exactly one $pattern (found $($matches.Count))"
             }
         }
-        if ($readmeText -notmatch 'FE-009B-.{1,96}\.md first; it is the only FE-009B company entry' -or
+        if ($readmeText -notmatch 'FE-009C-.{1,96}\.md first; it is the only FE-009C company entry' -or
             $readmeText -notmatch 'FE-009 controlled pilot' -or
             $readmeText -notmatch 'FE-010.*not included') {
-            throw 'FE-009 package README must identify the FE-009B manual as the only entry and exclude FE-010'
+            throw 'FE-009 package README must identify the FE-009C manual as the only entry and exclude FE-010'
         }
         $currentDocs = @(
-            'docs/tasks/FE-009B-*.md',
+            'docs/tasks/FE-009C-*.md',
             'docs/adr/ADR-0061-*.md',
             'docs/adr/ADR-0062-*.md',
-            'docs/reports/FE-009B-*.md',
-            'docs/development/FE-009B-*.md'
+            'docs/adr/ADR-0064-*.md',
+            'docs/reports/FE-009C-*.md',
+            'docs/development/FE-009C-*.md'
         )
         foreach ($pattern in $currentDocs) {
             $matches = @($packageFiles | Where-Object { $_.Relative -like $pattern })
-            if ($matches.Count -ne 1) {
-                throw "FE-009 package current FE-009B document must be unique: $pattern (found $($matches.Count))"
+            $expectedCount = if ($pattern -eq 'docs/development/FE-009C-*.md') { 3 } else { 1 }
+            if ($matches.Count -ne $expectedCount) {
+                throw "FE-009 package current FE-009C document must be unique: $pattern (found $($matches.Count))"
             }
+        }
+        $currentManuals = @($packageFiles | Where-Object {
+            $_.Relative -like 'docs/development/FE-009C-*.md' -and
+            (Get-Content -Raw -LiteralPath $_.File.FullName) -match 'FE009C_COMPANY_ENTRY=YES'
+        })
+        if ($currentManuals.Count -ne 1) {
+            throw 'FE-009 package must contain exactly one FE-009C company entry manual'
         }
         if (@($packageFiles | Where-Object { $_.Relative -like 'docs/development/FE-009-*.md' }).Count -ne 0) {
             throw 'old FE-009 company runbook must not be packaged as a current execution entry'

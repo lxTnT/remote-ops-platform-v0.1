@@ -52,7 +52,7 @@ const submitting = computed(
 )
 
 const stateMessage: Record<Exclude<RequestState, 'EDITING'>, string> = {
-  ACQUIRING: '正在申请工作空间，请稍候。',
+  ACQUIRING: '正在确认工作空间状态',
   LEASE_ACQUIRED: '租约已取得，正在准备远程桌面连接。',
   CONNECTING: '正在连接远程桌面，请稍候。',
   OPENED: '工作空间已在新标签页打开。',

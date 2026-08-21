@@ -47,14 +47,24 @@ $matrixFile = Find-OneRepoFile 'docs/reports' 'FE-009A-*.md' 'FE-009A matrix'
 $manualFile = Find-OneRepoFile 'docs/development' 'FE-009A-*.md' 'FE-009A company manual'
 $historicalTaskFile = Find-OneRepoFile 'docs/tasks' 'FE-009-*.md' 'historical FE-009 task'
 $historicalReportFile = Find-OneRepoFile 'docs/reports' 'FE-009-*.md' 'historical FE-009 report'
+$currentTaskFile = Find-OneRepoFile 'docs/tasks' 'FE-009C-*.md' 'FE-009C task'
+$currentMatrixFile = Find-OneRepoFile 'docs/reports' 'FE-009C-*.md' 'FE-009C matrix'
+$currentManualFiles = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/development') -Filter 'FE-009C-*.md' -File |
+    Where-Object { [IO.File]::ReadAllText($_.FullName) -match 'FE009C_COMPANY_ENTRY=YES' })
+if ($currentManualFiles.Count -ne 1) { throw 'FE-009C company entry manual must be unique' }
+$currentManualFile = $currentManualFiles[0]
 $adr58 = Find-OneRepoFile 'docs/adr' 'ADR-0058-*.md' 'ADR-0058'
 $adr60 = Find-OneRepoFile 'docs/adr' 'ADR-0060-*.md' 'ADR-0060'
+$adr64 = Find-OneRepoFile 'docs/adr' 'ADR-0064-*.md' 'ADR-0064'
 $oldManual = Find-OneRepoFile 'docs/development' 'FE-009-*.md' 'historical FE-009 manual'
 
 $task = [IO.File]::ReadAllText($taskFile.FullName)
 $adr = [IO.File]::ReadAllText($adrFile.FullName)
 $matrix = [IO.File]::ReadAllText($matrixFile.FullName)
 $manual = [IO.File]::ReadAllText($manualFile.FullName)
+$currentTask = [IO.File]::ReadAllText($currentTaskFile.FullName)
+$currentMatrix = [IO.File]::ReadAllText($currentMatrixFile.FullName)
+$currentManual = [IO.File]::ReadAllText($currentManualFile.FullName)
 $status = Read-Repo 'docs/project/STATUS.md'
 $backlog = Read-Repo 'docs/project/BACKLOG.md'
 $roadmap = Read-Repo 'docs/project/ROADMAP.md'
@@ -85,7 +95,11 @@ Require $builder 'Package-Version: 0.7.0-r3' 'FE-009B README version metadata'
 Forbid $builder 'Package-Version: 0\.7\.0-r1' 'builder README r1 metadata'
 Require $builder 'FE-009-remote-ops-v' 'FE-009 package name'
 Require $builder 'FE-009A-\*\.md' 'FE-009A exact current documentation selection'
+Require $builder 'FE-009C-\*\.md' 'FE-009C current documentation selection'
 Require $builder "Copy-DocsByPattern 'docs/adr' 'ADR-0061-\*\.md'" 'FE-009A ADR inclusion'
+Require $builder "Copy-DocsByPattern 'docs/adr' 'ADR-0064-\*\.md'" 'FE-009C ADR inclusion'
+Require $builder 'FE-009C company entry manual must be unique' 'FE-009C company entry lookup'
+Require $builder '\$fe009cManualRelative' 'FE-009C README manual binding'
 Require $builder "Copy-TrackedFilesByPattern 'docs/tasks' 'FE-009-\*\.md'" 'historical FE-009 task inclusion'
 Require $builder "Copy-DocsByPattern 'docs/adr' 'ADR-0058-\*\.md'" 'FE-009 resource ADR inclusion'
 Require $builder "Copy-DocsByPattern 'docs/adr' 'ADR-0060-\*\.md'" 'FE-009 expiry ADR inclusion'
@@ -102,6 +116,9 @@ Require $validator 'fe009Marker' 'validator FE-009 metadata detection'
 Require $validator 'FE-009 package metadata is missing' 'validator FE-009 metadata boundary'
 Require $validator 'FE-009 package contains excluded historical/FE-010 entries' 'FE-009 exclusion validator'
 Require $validator 'FE-009A' 'validator FE-009A current docs'
+Require $validator 'FE-009C' 'validator FE-009C current docs'
+Require $validator 'ADR-0064' 'validator FE-009C ADR'
+Require $validator 'FE009C_COMPANY_ENTRY=YES' 'validator FE-009C company entry marker'
 Require $validator 'FE-009 package README must identify' 'FE-009 README validator'
 Require $validator 'old FE-009 company runbook' 'validator old execution entry exclusion'
 
@@ -124,6 +141,7 @@ foreach ($extension in @('.py', '.ts', '.tsx', '.js', '.jsx', '.java', '.vue', '
 Require $validatorTest 'test_local_auth.py' 'real source tree test fixture coverage'
 Require $validatorTest 'AdminUsers.test.ts' 'real frontend test fixture coverage'
 Require $validatorTest '0\.7\.0-r3' 'validator r3 fixture'
+Require $validatorTest 'FE-009C' 'validator FE-009C fixture docs'
 Require $validatorTest 'duplicate' 'validator duplicate FE-009A document negative fixture'
 Require $validatorTest 'wrong-version' 'validator wrong version negative fixture'
 Require $packageTest "\$version = '0\.7\.0-r3'" 'PS5.1 r3 builder fixture'
@@ -143,6 +161,17 @@ Require $manual 'MySQL 8\.4' 'manual runtime pending boundary'
 Require $matrix 'PENDING' 'matrix company pending boundary'
 Forbid $manual 'PARTIAL' 'manual uses only PASS/FAIL/PENDING'
 Forbid $matrix 'LOCAL PASS' 'matrix does not invent local status values'
+
+Require $currentTask 'v0\.7\.0-r3' 'FE-009C candidate version'
+Require $currentTask 'DEDICATED.*1' 'FE-009C DEDICATED refresh cap'
+Require $currentTask 'POOL.*2' 'FE-009C POOL refresh cap'
+Require $currentTask '900' 'FE-009C snapshot safety window'
+Require $currentTask 'FE-010' 'FE-009C FE-010 boundary'
+Require $currentMatrix 'v0\.7\.0-r3' 'FE-009C matrix candidate version'
+Require $currentMatrix 'PENDING' 'FE-009C company pending boundary'
+Require $currentManual 'FE009C_COMPANY_ENTRY=YES' 'FE-009C current company entry marker'
+Require $currentManual 'MySQL 8\.4' 'FE-009C runtime pending boundary'
+Require $currentManual 'rollback' 'FE-009C rollback procedure'
 
 Require $status 'FE-009A.*v0\.7\.0-r2' 'current FE-009A project status'
 Require $status 'LOCAL_GATES_PASS' 'status local gates state'
@@ -167,7 +196,7 @@ Require $kbDecisions 'D-084' 'knowledge-base decision status'
 Require $kbLog 'FE-009A' 'knowledge-base log status'
 Require $kbLog 'v0\.7\.0-r2' 'knowledge-base log release version'
 
-foreach ($file in @($taskFile, $adrFile, $matrixFile, $manualFile, $historicalTaskFile, $historicalReportFile, $adr58, $adr60, $oldManual)) {
+foreach ($file in @($taskFile, $adrFile, $matrixFile, $manualFile, $historicalTaskFile, $historicalReportFile, $currentTaskFile, $currentMatrixFile, $currentManualFile, $adr58, $adr60, $adr64, $oldManual)) {
     Require-Tracked (Relative $file)
 }
 foreach ($path in @('tools/test-fe009-validator.ps1', 'tools/test-fe009-production-jar.ps1', 'tools/build-fe009-production-jar.ps1')) {
@@ -175,4 +204,4 @@ foreach ($path in @('tools/test-fe009-validator.ps1', 'tools/test-fe009-producti
 }
 
 Write-Output 'RESULT: PASS'
-Write-Output 'CHECK: FE-009B r3 package contracts, FE-009A history boundaries and deferred FE-010'
+Write-Output 'CHECK: FE009C r3 package contracts and FE009B inheritance'

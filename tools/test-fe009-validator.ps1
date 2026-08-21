@@ -104,16 +104,22 @@ function New-TestPackage {
     $jarHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $jarPath).Hash.ToLowerInvariant()
     [IO.File]::WriteAllText((Join-Path $Directory 'extensions/remote-ops-guacamole.jar.sha256'), "$jarHash  remote-ops-guacamole.jar`n", [Text.Encoding]::ASCII)
     [IO.File]::WriteAllText((Join-Path $Directory 'SOURCE-COMMIT.txt'), "$SourceCommit`n", [Text.Encoding]::ASCII)
-    [IO.File]::WriteAllText((Join-Path $Directory 'P2-003-DELIVERY-README.md'), "# FE-009 controlled pilot delivery v0.7.0-r3`nReleaseFamily: FE-009`nPackage-Version: 0.7.0-r3`nCompany Ubuntu execution: read docs/development/FE-009B-company-runbook.md first; it is the only FE-009B company entry.`nFE-010 is not included.`n", $utf8)
+    [IO.File]::WriteAllText((Join-Path $Directory 'P2-003-DELIVERY-README.md'), "# FE-009 controlled pilot delivery v0.7.0-r3`nReleaseFamily: FE-009`nPackage-Version: 0.7.0-r3`nCompany Ubuntu execution: read docs/development/FE-009C-company-runbook.md first; it is the only FE-009C company entry.`nFE-010 is not included.`n", $utf8)
     foreach ($path in @(
         'docs/tasks/FE-009A-task.md',
         'docs/tasks/FE-009B-task.md',
+        'docs/tasks/FE-009C-task.md',
         'docs/adr/ADR-0061-revocation.md',
         'docs/adr/ADR-0062-config.md',
+        'docs/adr/ADR-0064-on-demand-refresh.md',
         'docs/reports/FE-009A-matrix.md',
         'docs/reports/FE-009B-matrix.md',
+        'docs/reports/FE-009C-matrix.md',
         'docs/development/FE-009A-company-runbook.md',
         'docs/development/FE-009B-company-runbook.md',
+        'docs/development/FE-009C-company-runbook.md',
+        'docs/development/FE-009C-operator.md',
+        'docs/development/FE-009C-feedback.md',
         'docs/tasks/FE-009-historical-task.md',
         'docs/reports/FE-009-historical-report.md',
         'docs/adr/ADR-0058-resource.md',
@@ -121,7 +127,12 @@ function New-TestPackage {
     )) {
         $full = Join-Path $Directory $path
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $full) | Out-Null
-        [IO.File]::WriteAllText($full, "FE-009A v0.7.0-r2 supporting fixture`n", $utf8)
+        $fixtureText = if ($path -eq 'docs/development/FE-009C-company-runbook.md') {
+            "FE-009C v0.7.0-r3 supporting fixture`nFE009C_COMPANY_ENTRY=YES`n"
+        } else {
+            "FE-009A v0.7.0-r2 supporting fixture`n"
+        }
+        [IO.File]::WriteAllText($full, $fixtureText, $utf8)
     }
     if ($IncludeSensitiveContent) {
         $testSecret = 'hardcoded-' + 'token-123456'
@@ -316,7 +327,7 @@ try {
     Assert-ValidatorFail (Invoke-Validator $decodeZip) 'SENSITIVE_SCAN_DECODE_FAILED' 'non-UTF8 text'
 
     Write-Output 'RESULT: PASS'
-    Write-Output 'CHECK: FE-009B validator r3 positive, exact docs, wrong-version/duplicate/legacy-entry negatives, sensitive source extensions, UTF-8 decode and provenance gates'
+    Write-Output 'CHECK: FE-009C validator r3 positive, exact docs, wrong-version/duplicate/legacy-entry negatives, sensitive source extensions, UTF-8 decode and provenance gates'
 }
 finally {
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }

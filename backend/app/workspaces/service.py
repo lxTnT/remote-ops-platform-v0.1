@@ -1,7 +1,8 @@
 """Transactional workspace selection and lease lifecycle operations.
 
-This module owns the database side of scheduling.  Proxmox and Guacamole are
-intentionally absent; later adapters may call the state-transition helpers.
+This module owns the database side of scheduling.  The public acquisition
+orchestration may perform a bounded, read-only Proxmox refresh before entering
+the existing lease transaction; Guacamole remains outside this boundary.
 """
 
 from __future__ import annotations
@@ -46,6 +47,8 @@ from app.db.models import (
     WorkspacePool,
     WorkspaceReuseStatus,
 )
+from app.proxmox.provider import ProxmoxProvider
+from app.proxmox.service import refresh_workspace_instance
 
 logger = logging.getLogger(__name__)
 
@@ -348,7 +351,7 @@ def _proxmox_status_is_allocatable(
 
 
 def _candidate_instances(
-    session: Session, environment: RemoteEnvironment
+    session: Session, environment: RemoteEnvironment, *, for_update: bool = True
 ) -> list[WorkspaceInstance]:
     query = select(WorkspaceInstance).where(
         WorkspaceInstance.status.in_(ALLOCATABLE_INSTANCE_STATUSES)
@@ -366,8 +369,148 @@ def _candidate_instances(
                 WorkspaceInstance.reuse_status == WorkspaceReuseStatus.READY,
             )
         )
+    statement = query.order_by(WorkspaceInstance.id)
     # The row lock is part of the same transaction as lease and slot writes.
-    return list(session.scalars(query.order_by(WorkspaceInstance.id).with_for_update()).all())
+    if for_update:
+        statement = statement.with_for_update()
+    return list(session.scalars(statement).all())
+
+
+def _snapshot_is_fresh(instance: WorkspaceInstance, *, now: datetime, max_age_seconds: int) -> bool:
+    synced_at = instance.proxmox_last_synced_at
+    return synced_at is not None and synced_at >= now - timedelta(seconds=max_age_seconds)
+
+
+def _has_safe_candidate(
+    session: Session,
+    environment_id: UUID,
+    *,
+    now: datetime,
+    max_age_seconds: int,
+) -> bool:
+    environment = _environment_for_acquisition(session, environment_id)
+    return any(
+        _proxmox_status_is_allocatable(
+            instance,
+            now=now,
+            max_age_seconds=max_age_seconds,
+        )
+        for instance in _candidate_instances(session, environment, for_update=False)
+    )
+
+
+def acquire_lease_with_on_demand_refresh(
+    session: Session,
+    *,
+    environment_id: UUID,
+    user_id: UUID,
+    duration_minutes: int | None = None,
+    reason: str | None,
+    idempotency_key: str,
+    ticket_no: str | None = None,
+    source_ip: str | None = None,
+    provider: ProxmoxProvider,
+) -> WorkspaceLease:
+    """Refresh only missing/stale candidates before the normal lease transaction.
+
+    Candidate discovery and all provider calls happen without a lease or
+    instance lock.  The existing acquisition function remains the only code
+    that creates the lease slot and re-checks every invariant transactionally.
+    """
+
+    settings = get_settings()
+    normalized_key = idempotency_key.strip()
+    if normalized_key:
+        existing = session.scalar(
+            select(WorkspaceLeaseAcquisition).where(
+                WorkspaceLeaseAcquisition.user_id == user_id,
+                WorkspaceLeaseAcquisition.idempotency_key_hash
+                == _hash_idempotency_key(normalized_key),
+            )
+        )
+        if existing is not None:
+            return acquire_lease(
+                session,
+                environment_id=environment_id,
+                user_id=user_id,
+                duration_minutes=duration_minutes,
+                reason=reason,
+                idempotency_key=idempotency_key,
+                ticket_no=ticket_no,
+                source_ip=source_ip,
+            )
+
+    environment = _environment_for_acquisition(session, environment_id)
+    now = _now()
+    candidates = _candidate_instances(session, environment, for_update=False)
+    if any(
+        _proxmox_status_is_allocatable(
+            candidate,
+            now=now,
+            max_age_seconds=settings.proxmox_snapshot_max_age_seconds,
+        )
+        for candidate in candidates
+    ):
+        session.rollback()
+        return acquire_lease(
+            session,
+            environment_id=environment_id,
+            user_id=user_id,
+            duration_minutes=duration_minutes,
+            reason=reason,
+            idempotency_key=idempotency_key,
+            ticket_no=ticket_no,
+            source_ip=source_ip,
+        )
+
+    refresh_limit = 1 if environment.workspace_policy == WorkspacePolicy.DEDICATED else 2
+    refresh_targets = [
+        (candidate.id, candidate.proxmox_node, candidate.proxmox_vm_id)
+        for candidate in candidates
+        if not _snapshot_is_fresh(
+            candidate,
+            now=now,
+            max_age_seconds=settings.proxmox_snapshot_max_age_seconds,
+        )
+    ][:refresh_limit]
+    # End the read-only discovery transaction before any external I/O.
+    session.rollback()
+    for instance_id, _node, _vm_id in refresh_targets:
+        if _has_safe_candidate(
+            session,
+            environment_id,
+            now=_now(),
+            max_age_seconds=settings.proxmox_snapshot_max_age_seconds,
+        ):
+            session.rollback()
+            break
+        # The discovery query above starts a read-only transaction; close it
+        # before waiting on the external provider as well.
+        session.rollback()
+        try:
+            refresh_workspace_instance(
+                session,
+                instance_id=instance_id,
+                actor_user_id=user_id,
+                provider=provider,
+                source_ip=source_ip,
+            )
+        except AppError:
+            # Provider details are recorded by the refresh service.  Continue
+            # to the next bounded pool candidate; acquisition remains
+            # fail-closed if no safe candidate is observed.
+            continue
+
+    return acquire_lease(
+        session,
+        environment_id=environment_id,
+        user_id=user_id,
+        duration_minutes=duration_minutes,
+        reason=reason,
+        idempotency_key=idempotency_key,
+        ticket_no=ticket_no,
+        source_ip=source_ip,
+    )
 
 
 def _matching_instances(
@@ -1776,6 +1919,7 @@ def expire_due_leases(session: Session, *, now: datetime | None = None) -> int:
 
 __all__ = [
     "acquire_lease",
+    "acquire_lease_with_on_demand_refresh",
     "complete_release",
     "disconnect_lease",
     "expire_due_leases",
