@@ -233,4 +233,4 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
 
 ## 2026-08-24：FE-011 r1 公司回传与 r2 修复
 
-- **R-094 / MITIGATED_LOCAL / P0 / FE-011_LOGIN_AND_PACKAGE / COMPANY_PENDING**：FE-011 r1 公司浏览器发现未登录布局在多个桌面视口坍缩为不可用表单；同时根级 Manifest 使用 CRLF，Ubuntu JAR 精确校验需要现场绕行。r2 已按任务书修复无侧栏布局、认证标题、用户名输入语义、Builder 的 UTF-8 LF 生成和 validator 的 CRLF 负门禁，并把未验证的 FE-009C r3 矩阵纳入累计公司手册；r2 本机全量门禁、冻结组包、公司累计浏览器/运行时/回滚证据取得前保持 OPEN。
+- **R-094 / MITIGATED_LOCAL / P0 / FE-011_LOGIN_AND_PACKAGE / COMPANY_PENDING**：FE-011 r1 公司浏览器发现未登录布局在多个桌面视口坍缩为不可用表单；同时根级 Manifest 使用 CRLF，Ubuntu JAR 精确校验需要现场绕行。r2 已按任务书修复无侧栏布局、认证标题、用户名输入语义、Builder 的 UTF-8 LF 生成和 validator 的 CRLF 负门禁，并把未验证的 FE-009C r3 矩阵纳入累计公司手册；持久浏览器渲染门禁、Linux shell 真实执行 `validate-extension-jar.sh`、本机全量门禁和最终三件套已通过。4df3569 是被本轮收口提交替代的中间候选；公司累计浏览器/运行时/回滚证据取得前保持 OPEN。
