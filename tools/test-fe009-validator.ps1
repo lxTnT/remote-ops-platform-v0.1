@@ -50,7 +50,7 @@ function Write-TestManifestSha {
             "$hash  $relative"
         } | Sort-Object)
     if ($Corrupt) { $rows[0] = ('f' * 64) + $rows[0].Substring(64) }
-    [IO.File]::WriteAllLines($manifestPath, $rows, $utf8)
+    [IO.File]::WriteAllText($manifestPath, (($rows -join "`n") + "`n"), $utf8)
 }
 
 function Rebuild-TestZip {
@@ -267,6 +267,17 @@ try {
     New-TestPackage -Directory $manifestDir -ZipPath $manifestZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$true -IncludeSensitiveContent:$false
     Assert-ValidatorFail (Invoke-Validator $manifestZip) 'MANIFEST-SHA256 validation failed' 'bad MANIFEST-SHA256'
 
+    $crlfManifestDir = Join-Path $root 'crlf-manifest'
+    $crlfManifestZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r3-crlf-manifest.zip'
+    New-Item -ItemType Directory -Force -Path $crlfManifestDir | Out-Null
+    New-TestPackage -Directory $crlfManifestDir -ZipPath $crlfManifestZip -SourceCommit $sourceCommit -JarSourceCommit $sourceCommit -CorruptManifest:$false -IncludeSensitiveContent:$false
+    $crlfManifestPath = Join-Path $crlfManifestDir 'MANIFEST-SHA256.txt'
+    $crlfManifestText = [IO.File]::ReadAllText($crlfManifestPath, $utf8).Replace("`n", "`r`n")
+    [IO.File]::WriteAllBytes($crlfManifestPath, $utf8.GetBytes($crlfManifestText))
+    if (Test-Path -LiteralPath $crlfManifestZip) { Remove-Item -LiteralPath $crlfManifestZip -Force }
+    New-TestZip -Directory $crlfManifestDir -ZipPath $crlfManifestZip
+    Assert-ValidatorFail (Invoke-Validator $crlfManifestZip) 'CRLF MANIFEST-SHA256' 'CRLF root Manifest'
+
     $sensitiveDir = Join-Path $root 'sensitive'
     $sensitiveZip = Join-Path $root 'FE-009-remote-ops-v0.7.0-r3-sensitive.zip'
     New-Item -ItemType Directory -Force -Path $sensitiveDir | Out-Null
@@ -327,7 +338,7 @@ try {
     Assert-ValidatorFail (Invoke-Validator $decodeZip) 'SENSITIVE_SCAN_DECODE_FAILED' 'non-UTF8 text'
 
     Write-Output 'RESULT: PASS'
-    Write-Output 'CHECK: FE-009C validator r3 positive, exact docs, wrong-version/duplicate/legacy-entry negatives, sensitive source extensions, UTF-8 decode and provenance gates'
+    Write-Output 'CHECK: FE-009C validator r3 positive, root Manifest UTF-8 LF positive/negative, exact docs, wrong-version/duplicate/legacy-entry negatives, sensitive source extensions, UTF-8 decode and provenance gates'
 }
 finally {
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }

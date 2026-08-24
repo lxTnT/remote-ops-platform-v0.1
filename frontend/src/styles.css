@@ -782,6 +782,14 @@ html {
   min-height: calc(100vh - 72px);
 }
 
+.app-layout:not(.with-sidebar) {
+  display: block;
+}
+
+.main-content.without-sidebar {
+  width: 100%;
+}
+
 .app-sidebar {
   min-width: 0;
   padding: 22px 12px 28px;

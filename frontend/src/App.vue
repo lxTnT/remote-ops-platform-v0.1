@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing */
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import {
   isAuthenticationError,
@@ -41,6 +41,12 @@ const newPassword = ref('')
 const passwordSubmitting = ref(false)
 const passwordError = ref('')
 const route = useRouter()
+const sidebarVisible = computed(
+  () =>
+    authState.value === 'ready' &&
+    user.value !== null &&
+    !user.value.password_change_required,
+)
 
 async function loadSession() {
   authState.value = 'loading'
@@ -121,10 +127,23 @@ function routeLabel(): string {
   return routeLabelFor(route.value.name)
 }
 
+function pageTitle(): string {
+  if (authState.value === 'signed-out') return '登录'
+  if (authState.value === 'ready' && user.value?.password_change_required) {
+    return '修改密码'
+  }
+  if (authState.value !== 'ready') return '登录'
+  return routeLabel()
+}
+
 watch(
-  () => route.value.name,
+  [
+    () => route.value.name,
+    authState,
+    () => user.value?.password_change_required,
+  ],
   () => {
-    document.title = `${routeLabel()} · 医院远程运维`
+    document.title = `${pageTitle()} · 医院远程运维`
   },
   { immediate: true },
 )
@@ -161,13 +180,16 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
       </div>
     </header>
 
-    <div class="app-layout">
+    <div class="app-layout" :class="{ 'with-sidebar': sidebarVisible }">
       <AppSidebar
-        v-if="authState === 'ready' && user && !user.password_change_required"
+        v-if="sidebarVisible && user"
         :user="user"
         :route-name="route.name"
       />
-      <main class="main-content">
+      <main
+        class="main-content"
+        :class="{ 'without-sidebar': !sidebarVisible }"
+      >
         <div v-if="authState === 'ready' && user" class="breadcrumb">
           远程运维平台 <span>/</span> {{ routeLabel() }}
         </div>
@@ -210,7 +232,13 @@ onBeforeUnmount(() => setSessionExpiredHandler(null))
           <form class="environment-form" @submit.prevent="submitLocalLogin">
             <label class="full-width">
               用户名
-              <input v-model="loginUsername" autocomplete="username" required />
+              <input
+                v-model="loginUsername"
+                type="text"
+                autocomplete="username"
+                placeholder="请输入用户名"
+                required
+              />
             </label>
             <label class="full-width">
               密码

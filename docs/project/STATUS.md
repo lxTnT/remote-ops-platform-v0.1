@@ -1,14 +1,14 @@
 # 项目状态
 
-更新时间：2026-08-22
-总体状态：Phase 3 FE-009A COMPANY_CORE_PASS / FE-009B LOCAL_GATES_PASS / PACKAGE_BUILDER_READY / COMPANY_PENDING / FE-009C LOCAL_GATES_PASS / PACKAGE_PENDING / COMPANY_PENDING
-当前阶段：FE-009C 受控试用发布与申请前按需 Proxmox 刷新 — FE-010 deferred / POC_BLOCKED
+更新时间：2026-08-24
+总体状态：Phase 3 FE-009A COMPANY_CORE_PASS / FE-009B LOCAL_GATES_PASS / PACKAGE_BUILDER_READY / COMPANY_PENDING / FE-009C LOCAL_GATES_PASS / PACKAGE_PENDING / COMPANY_PENDING / FE-011 R2 IMPLEMENTED_PENDING_FREEZE / COMPANY_R1_FAIL / PACKAGE_PENDING
+当前阶段：FE-011 R2 登录布局与累计交付修复 — FE-009C 累计公司验证待 r2 / FE-010 deferred / POC_BLOCKED
 健康度：黄色（FE-009C 本机代码与全量门禁通过；正式包冻结和公司运行时仍待验证）
 
-并行准备：FE-011 已完成当前前端脱敏截图审计和三方案单选，用户确认“角色任务侧栏”16:9、
-1920×1080 修订版为唯一基线；本轮已完成独立实现分支的 FE011-03～FE011-07 本机实现和门禁，状态为
-`LOCAL_GATES_PASS / PACKAGE_BUILDER_READY / COMPANY_PENDING`。实际三个页面仍独立渲染，1920×1080 不是
-固定 CSS 宽高；公司代表用户、镜像、Manifest、ZIP、回滚和知识库/飞书同步仍待完成。
+并行准备：FE-011 r1 公司验证已因登录页坍缩阻断；本轮按 R2 任务书修复所有无侧栏认证状态、认证标题和
+用户名输入语义，修复根 Manifest UTF-8 LF 生成与 validator 负门禁，并把尚未公司验证的 FE-009C r3 矩阵纳入
+唯一累计公司说明。实际三个页面仍独立渲染，1920×1080 不是固定 CSS 宽高；r2 冻结、镜像、Manifest、ZIP、
+回滚、公司累计验证和知识库/飞书同步仍待完成。
 
 ## 已完成
 
@@ -76,9 +76,9 @@
 4. FE-010 范围和 ADR-0059 保留为后续设计，但因 Guacamole 同连接 join/控制交接 POC 架构阻断延期为 `deferred / POC_BLOCKED`；不进入 FE-009 包、不修改 FE-009 运行代码。FE-010 重新启动必须另行解除 POC 阻断并复核发布边界。
 5. `ROLLBACK_REDEPLOY` 因本轮无失败保持 `PENDING`；如要关闭该证据，另安排一次受控演练并使用独立回传，不伪造本轮结果。
 6. 用户管理权限另行立项，不作为本轮 FE-008 的阻塞条件；正式网络准入、P2-002、证书例外和其他独立 FOLLOW_UP 仍按各自台账跟踪。
-7. FE-011 已按“角色任务侧栏”16:9 修订版完成本机生产前端实现和静态/脱敏可见 QA；下一步是双轴
-   复审、发布冻结/组包和公司代表用户验证，当前 PACKAGE/COMPANY 仍为 `PENDING`。不得把 FE-009C
-   公司验证中的运行时修复、FE-010 或自动刷新混入视觉重构。
+7. FE-011 r1 已因公司登录页坍缩和根 Manifest CRLF 失败；R2 修复已实现并补齐累计 FE-009C 公司说明，
+   下一步是全量本机门禁、双轴复审、发布冻结/组包和公司累计验证。不得把 FE-010 或新的运行时语义混入
+   FE-011；FE-009C 仅作为既有冻结能力的累计现场验证入口。
 
 本轮验证安排已固化到 `docs/development/P2-CONTROLLED-VALIDATION-PLAN.md`，执行顺序为：交付包/数据库 → Proxmox只读状态 → Guacamole会话闭环。当前默认 Guacamole provider 未接入受控 gateway 时必须保持 fail-closed，不能把无配置或 Fake 结果写成真实连接通过。
 
@@ -87,6 +87,8 @@
 Phase 3 固定模式试点无立即阻塞；以下正式联调和独立 FOLLOW_UP 仍需按各自台账处理：
 
 
+- FE-011 r1 公司回传确认登录页在多个桌面视口坍缩为不可用表单，且根 Manifest 为 CRLF；r2 已完成代码/合同修复，
+  本机全量门禁、双轴审查、冻结组包和公司累计 FE-009C/FE-011 验证仍待完成。r3 是未验收候选，不是批准回滚包。
 - FE-009A 本机实现与发布合同已完成，状态为 `LOCAL_GATES_PASS / PACKAGE_BUILDER_READY / COMPANY_PENDING`；公司现场证据保持 PENDING，FE-008-DEF-01 与重连释放固定序列需用 `v0.7.0-r2` 独立包复验。包级有效性以冻结 SHA、包内 SOURCE-COMMIT、MANIFEST-SHA256、JAR/image SHA 和 validator 结果判定。
 - FE-010 因 Guacamole 同连接 join、服务端只读、五秒独占控制交接 POC 架构阻断保持 `deferred / POC_BLOCKED`；不进入 FE-009 包、不修改 FE-009 运行代码。
 - Ubuntu与Windows VM的管理地址、访问方式由执行人员安全获取，不写入Git。

@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+$')]
-    [string]$Version = '0.8.0-r1',
+    [string]$Version = '0.8.0-r2',
     [Parameter(Mandatory = $true)]
     [string]$ImageDirectory,
     [Parameter(Mandatory = $true)]
@@ -15,7 +15,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if ($Version -ne '0.8.0-r1') { throw 'FE-011 package version must be 0.8.0-r1' }
+if ($Version -ne '0.8.0-r2') { throw 'FE-011 package version must be 0.8.0-r2' }
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $outputRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot $OutputDirectory))
 $imageRoot = (Resolve-Path (Join-Path $repoRoot $ImageDirectory)).Path
@@ -99,6 +99,21 @@ function Assert-NoCrlfDeploymentText([string]$Root) {
     }
 }
 
+function Assert-Utf8LfManifest([string]$Path) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xef -and $bytes[1] -eq 0xbb -and $bytes[2] -eq 0xbf) {
+        throw "UTF-8 BOM in package Manifest: $Path"
+    }
+    for ($index = 1; $index -lt $bytes.Length; $index++) {
+        if ($bytes[$index] -eq 10 -and $bytes[$index - 1] -eq 13) {
+            throw "CRLF in package Manifest: $Path"
+        }
+    }
+    $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
+    try { $null = $strictUtf8.GetString($bytes) }
+    catch { throw "Manifest is not valid UTF-8: $Path" }
+}
+
 function Assert-ExtensionJarSourceCommit([string]$Path, [string]$SourceCommit) {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -171,10 +186,10 @@ try {
     $companyGuideRelative = $companyGuide[0].FullName.Substring($stageRoot.Length + 1).Replace('\', '/')
 
     $readme = @(
-        '# FE-011 Remote Ops frontend redesign delivery v0.8.0-r1',
+        '# FE-011 Remote Ops frontend redesign delivery v0.8.0-r2',
         '',
         'ReleaseFamily: FE-011',
-        'Package-Version: 0.8.0-r1',
+        'Package-Version: 0.8.0-r2',
         "Source Git commit: $sourceCommit",
         'Images are linux/amd64 offline TARs; the company Ubuntu host must not pull or build images.',
         'This package contains the FE-011 Vue frontend redesign plus the complete runtime baseline required to deploy it.',
@@ -193,11 +208,12 @@ try {
             $relative = $_.FullName.Substring($stageRoot.Length + 1).Replace('\', '/')
             "$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant())  $relative"
         } | Sort-Object
-    [IO.File]::WriteAllLines($manifestPath, $rows, $utf8NoBom)
+    [IO.File]::WriteAllText($manifestPath, (($rows -join "`n") + "`n"), $utf8NoBom)
+    Assert-Utf8LfManifest $manifestPath
 
     $validator = Join-Path $repoRoot 'tools/validate-delivery-package.ps1'
     $published = Publish-P2ValidatedPackage -ContentRoot $stageRoot -OutputRoot $outputRoot `
-        -BundleName 'FE-011-remote-ops-v0.8.0-r1.zip' -ValidatorPath $validator
+        -BundleName 'FE-011-remote-ops-v0.8.0-r2.zip' -ValidatorPath $validator
     Write-Output 'RESULT: PASS'
     Write-Output "BUNDLE=$($published.BundlePath)"
     Write-Output "SHA256=$($published.BundleSha)"

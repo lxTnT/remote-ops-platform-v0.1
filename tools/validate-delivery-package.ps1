@@ -55,6 +55,22 @@ function Assert-PackageManifestSha {
     }
 }
 
+function Assert-Utf8LfManifest {
+    param([object]$ManifestFile)
+    $bytes = [IO.File]::ReadAllBytes($ManifestFile.File.FullName)
+    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xef -and $bytes[1] -eq 0xbb -and $bytes[2] -eq 0xbf) {
+        throw 'Delivery ZIP MANIFEST-SHA256 must be UTF-8 without BOM'
+    }
+    for ($index = 1; $index -lt $bytes.Length; $index++) {
+        if ($bytes[$index] -eq 10 -and $bytes[$index - 1] -eq 13) {
+            throw 'Delivery ZIP contains CRLF MANIFEST-SHA256.txt'
+        }
+    }
+    $strictUtf8 = New-Object Text.UTF8Encoding($false, $true)
+    try { $null = $strictUtf8.GetString($bytes) }
+    catch { throw 'Delivery ZIP MANIFEST-SHA256 must be valid UTF-8' }
+}
+
 function Assert-NoSensitivePackageContent {
     param([object[]]$PackageFiles)
     $sensitiveFilePattern = '(^|/)(\.env$|.*\.(pem|key|p12|pfx|jks|crt|cer)$|.*(secret|credential|private-key|id_rsa).*)'
@@ -131,6 +147,10 @@ try {
     $textFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File | Where-Object {
         $_.Extension -in @('.sh', '.yml', '.yaml', '.conf', '.ps1', '.template') -or $_.Name -like '*.env.example' -or $_.Name -like 'Dockerfile*'
     })
+    $rootManifest = Join-Path $tmp 'MANIFEST-SHA256.txt'
+    $rootManifestFile = Get-Item -LiteralPath $rootManifest -ErrorAction SilentlyContinue
+    if ($null -eq $rootManifestFile) { throw 'Delivery ZIP MANIFEST-SHA256 validation failed' }
+    Assert-Utf8LfManifest ([pscustomobject]@{ File = $rootManifestFile })
     $crlfFiles = @()
     foreach ($textFile in $textFiles) {
         $bytes = [System.IO.File]::ReadAllBytes($textFile.FullName)
@@ -169,6 +189,16 @@ try {
     $isFe009Package = $fe009Marker
     if ($isFe009Package -and $readmeText -notmatch '(?im)^Package-Version:\s*0\.7\.0-r3\s*$') {
         throw 'FE-009 package version must be 0.7.0-r3'
+    }
+    $fe011PathSignal = @($packageFiles | Where-Object {
+        $_.Relative -match '^docs/(tasks|development|reports)/FE-011-' -or
+        $_.Relative -match '^docs/adr/ADR-0065-'
+    }).Count -gt 0
+    $fe011Marker = $readmeText -match '(?im)^ReleaseFamily:\s*FE-011\s*$'
+    if ($fe011PathSignal -and -not $fe011Marker) { throw 'FE-011 package metadata is missing' }
+    $isFe011Package = $fe011Marker
+    if ($isFe011Package -and $readmeText -notmatch '(?im)^Package-Version:\s*0\.8\.0-r2\s*$') {
+        throw 'FE-011 package version must be 0.8.0-r2'
     }
 
     $forbiddenProjectDocs = @(Get-ChildItem -LiteralPath $tmp -Recurse -File | Where-Object {
@@ -251,6 +281,31 @@ try {
         }
     }
 
+    if ($isFe011Package) {
+        foreach ($required in @(
+            'docs/tasks/FE-011-R2-*.md',
+            'docs/tasks/FE-011-*.md',
+            'docs/adr/ADR-0065-*.md',
+            'docs/development/FE-011-*.md'
+        )) {
+            $matches = @($packageFiles | Where-Object { $_.Relative -like $required })
+            if ($matches.Count -lt 1) { throw "FE-011 package is missing $required" }
+        }
+        $fe011Guides = @($packageFiles | Where-Object {
+            $_.Relative -like 'docs/development/FE-011-*.md' -and
+            (Get-Content -Raw -LiteralPath $_.File.FullName) -match 'FE009C_DEDICATED_REFRESH'
+        })
+        if ($fe011Guides.Count -ne 1) {
+            throw 'FE-011 package must contain exactly one cumulative FE-009C company guide'
+        }
+        $guideText = Get-Content -Raw -LiteralPath $fe011Guides[0].File.FullName
+        foreach ($marker in @('LOGIN_LAYOUT_MATRIX', 'FE009C_POOL_REFRESH_CAP', 'ROLLBACK_TARGET')) {
+            if ($guideText -notmatch [regex]::Escape($marker)) {
+                throw "FE-011 cumulative company guide is missing $marker"
+            }
+        }
+    }
+
     $sourceFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter 'SOURCE-COMMIT.txt')
     if ($sourceFiles.Count -lt 1) { throw 'Delivery ZIP must contain SOURCE-COMMIT.txt' }
     $sourceCommits = @($sourceFiles | ForEach-Object { (Get-Content -Raw -LiteralPath $_.FullName).Trim() })
@@ -298,6 +353,7 @@ try {
 
     Write-Output "RESULT: PASS"
     Write-Output "DEPLOYMENT_TEXT_FILE_COUNT=$($textFiles.Count)"
+    Write-Output 'MANIFEST_LF=PASS'
     Write-Output 'CRLF_DEPLOYMENT_TEXT_FILE_COUNT=0'
     Write-Output 'NESTED_ZIP_COUNT=0'
     Write-Output 'SOURCE_COMMIT_BINDING=PASS'

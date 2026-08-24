@@ -41,6 +41,10 @@ describe('App', () => {
     expect(wrapper.text()).toContain('没有匹配的医院')
     expect(wrapper.text()).not.toContain('同步状态')
     expect(wrapper.find('.app-layout').exists()).toBe(true)
+    expect(wrapper.get('.app-layout').classes()).toContain('with-sidebar')
+    expect(wrapper.get('main.main-content').classes()).not.toContain(
+      'without-sidebar',
+    )
     expect(
       wrapper.get('[aria-label="任务导航"]').findAll('.sidebar-link'),
     ).toHaveLength(2)
@@ -101,6 +105,8 @@ describe('App', () => {
     await flushPromises()
     expect(disabled.text()).toContain('账号已被禁用')
     expect(disabled.text()).not.toContain('登录态读取失败')
+    expect(disabled.get('.app-layout').classes()).not.toContain('with-sidebar')
+    expect(document.title).toBe('登录 · 医院远程运维')
 
     vi.stubGlobal(
       'fetch',
@@ -120,6 +126,7 @@ describe('App', () => {
     const forbidden = mount(App)
     await flushPromises()
     expect(forbidden.text()).toContain('当前账号无访问权限')
+    expect(forbidden.get('.app-layout').classes()).not.toContain('with-sidebar')
   })
 
   it('shows local login and submits credentials instead of redirecting to Feishu', async () => {
@@ -163,6 +170,17 @@ describe('App', () => {
     const wrapper = mount(App)
     await flushPromises()
     expect(wrapper.text()).toContain('本地账号登录')
+    expect(wrapper.get('.app-layout').classes()).not.toContain('with-sidebar')
+    expect(wrapper.get('main.main-content').classes()).toContain(
+      'without-sidebar',
+    )
+    expect(document.title).toBe('登录 · 医院远程运维')
+    expect(
+      wrapper.get('input[autocomplete="username"]').attributes(),
+    ).toMatchObject({
+      type: 'text',
+      placeholder: '请输入用户名',
+    })
     await wrapper.get('input[autocomplete="username"]').setValue('admin')
     await wrapper
       .get('input[autocomplete="current-password"]')
@@ -173,6 +191,31 @@ describe('App', () => {
       expect.stringContaining('/api/v1/auth/local/login'),
       expect.objectContaining({ method: 'POST' }),
     )
+  })
+
+  it('keeps the first-password-change screen in the full-width authentication layout', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        response({
+          id: 'operator-redacted',
+          name: '脱敏运维',
+          role: 'OPERATOR',
+          status: 'ACTIVE',
+          password_change_required: true,
+        }),
+      ),
+    )
+
+    const wrapper = mount(App)
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('请先修改密码')
+    expect(wrapper.get('.app-layout').classes()).not.toContain('with-sidebar')
+    expect(wrapper.get('main.main-content').classes()).toContain(
+      'without-sidebar',
+    )
+    expect(document.title).toBe('修改密码 · 医院远程运维')
   })
 
   it('calls logout and returns to the local login page', async () => {
