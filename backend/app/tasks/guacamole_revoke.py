@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import time
 from datetime import datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
@@ -43,53 +43,78 @@ def _finalize_releasing_leases(
     session: Session,
     *,
     now: datetime,
+    settings: Settings | None = None,
     proxmox_provider: ProxmoxProvider | None = None,
     directory_cleaner: LeaseDirectoryCleaner | None = None,
 ) -> int:
-    """Run the common release completion gate for every safe RELEASING lease."""
+    """Run a bounded release completion batch.
+
+    The query is deliberately stable and limited so a backlog of releasing
+    leases cannot turn one worker iteration into an unbounded transaction.  A
+    single bulk session-fact query replaces the old per-lease discovery query;
+    ``complete_release`` remains the authoritative per-lease final gate.
+    """
 
     from app.db.models import RemoteSession, WorkspaceLease, WorkspaceLeaseStatus
     from app.workspaces.service import complete_release
 
     finalized = 0
-    leases = session.scalars(
-        select(WorkspaceLease).where(WorkspaceLease.status == WorkspaceLeaseStatus.RELEASING)
-    ).all()
-    for lease in leases:
-        sessions = session.scalars(
-            select(RemoteSession).where(RemoteSession.lease_id == lease.id)
+    try:
+        effective_settings = settings or get_settings()
+        leases = session.scalars(
+            select(WorkspaceLease)
+            .where(WorkspaceLease.status == WorkspaceLeaseStatus.RELEASING)
+            .order_by(WorkspaceLease.expected_end_at, WorkspaceLease.id)
+            .limit(effective_settings.workspace_release_finalize_batch_size)
         ).all()
-        if any(remote_session.disconnected_at is None for remote_session in sessions):
-            continue
-        disconnect_seen = any(
-            remote_session.disconnected_at is not None for remote_session in sessions
-        )
-        expiry_no_session_timeout = False
-        if lease.release_reason == "lease_expired":
-            release_started_at = lease.last_activity_at or lease.expected_end_at
-            expiry_no_session_timeout = (
-                release_started_at
-                + timedelta(seconds=get_settings().guacamole_disconnect_alert_seconds)
-                <= now
+        sessions_by_lease: dict[UUID, list[RemoteSession]] = {lease.id: [] for lease in leases}
+        if sessions_by_lease:
+            for remote_session in session.scalars(
+                select(RemoteSession).where(RemoteSession.lease_id.in_(sessions_by_lease))
+            ).all():
+                sessions_by_lease.setdefault(remote_session.lease_id, []).append(remote_session)
+        for lease in leases:
+            sessions = sessions_by_lease[lease.id]
+            if any(remote_session.disconnected_at is None for remote_session in sessions):
+                continue
+            disconnect_seen = any(
+                remote_session.disconnected_at is not None for remote_session in sessions
             )
-        try:
-            complete_release(
-                session,
-                lease.id,
-                without_disconnect_witness=not disconnect_seen,
-                no_session_established=not disconnect_seen,
-                no_session_started_at=lease.last_activity_at or now,
-                allow_expiry_no_session=expiry_no_session_timeout,
-                proxmox_provider=proxmox_provider,
-                directory_cleaner=directory_cleaner,
-            )
-        except AppError:
-            # A pending revoke, delayed witness, PVE failure, binding drift,
-            # or cleanup error remains fail-closed for the next worker pass.
-            session.rollback()
-            continue
-        finalized += 1
-    if finalized:
+            expiry_no_session_timeout = False
+            if lease.release_reason == "lease_expired":
+                release_started_at = lease.last_activity_at or lease.expected_end_at
+                expiry_no_session_timeout = (
+                    release_started_at
+                    + timedelta(seconds=effective_settings.guacamole_disconnect_alert_seconds)
+                    <= now
+                )
+            try:
+                complete_release(
+                    session,
+                    lease.id,
+                    without_disconnect_witness=not disconnect_seen,
+                    no_session_established=not disconnect_seen,
+                    no_session_started_at=lease.last_activity_at or now,
+                    allow_expiry_no_session=expiry_no_session_timeout,
+                    proxmox_provider=proxmox_provider,
+                    directory_cleaner=directory_cleaner,
+                )
+            except AppError:
+                # A pending revoke, delayed witness, PVE failure, binding drift,
+                # or cleanup error remains fail-closed for the next worker pass.
+                session.rollback()
+                continue
+            finalized += 1
+    except Exception:
+        # This helper is called immediately before another ``session.begin``
+        # claim transaction.  Never leave an implicit transaction open on an
+        # unexpected query or completion failure.
+        session.rollback()
+        raise
+    else:
+        # The worklist query starts an implicit transaction even when no lease
+        # is finalized.  Always close it so the next worker pass can use
+        # ``session.begin()`` for the claim transaction.
         session.commit()
     return finalized
 
@@ -152,6 +177,7 @@ def run_revoke_once(
         _finalize_releasing_leases(
             session,
             now=current,
+            settings=settings,
             proxmox_provider=proxmox_provider,
             directory_cleaner=directory_cleaner,
         )
@@ -216,6 +242,7 @@ def run_revoke_once(
         _finalize_releasing_leases(
             session,
             now=utcnow(),
+            settings=settings,
             proxmox_provider=proxmox_provider,
             directory_cleaner=directory_cleaner,
         )
@@ -251,6 +278,7 @@ def run_revoke_once(
         _finalize_releasing_leases(
             session,
             now=utcnow(),
+            settings=settings,
             proxmox_provider=proxmox_provider,
             directory_cleaner=directory_cleaner,
         )
@@ -278,6 +306,7 @@ def run_revoke_once(
         _finalize_releasing_leases(
             session,
             now=utcnow(),
+            settings=settings,
             proxmox_provider=proxmox_provider,
             directory_cleaner=directory_cleaner,
         )

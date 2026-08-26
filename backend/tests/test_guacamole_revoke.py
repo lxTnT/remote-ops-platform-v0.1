@@ -191,6 +191,30 @@ def test_worker_restart_reclaims_stale_inflight_once(revoke_db) -> None:
         assert row.attempts == 1
 
 
+def test_worker_can_process_new_revoke_after_two_empty_iterations(revoke_db) -> None:
+    settings = _settings()
+    reference = f"remote-launch:{uuid4()}"
+    with revoke_db() as session:
+        assert run_revoke_once(session, FakeGuacamoleProvider(), settings=settings) is None
+        assert run_revoke_once(session, FakeGuacamoleProvider(), settings=settings) is None
+        session.add(
+            GuacamoleRevokeOutbox(
+                lease_id=uuid4(),
+                launch_reference=reference,
+                reason="LEASE_EXPIRED",
+                next_attempt_at=utcnow(),
+            )
+        )
+        session.commit()
+        assert run_revoke_once(session, FakeGuacamoleProvider(), settings=settings) is not None
+
+    with revoke_db() as session:
+        row = session.scalar(
+            select(GuacamoleRevokeOutbox).where(GuacamoleRevokeOutbox.launch_reference == reference)
+        )
+        assert row is not None and row.status == SUCCEEDED
+
+
 def test_scheduled_worker_survives_iteration_failures(monkeypatch, caplog) -> None:
     caplog.set_level(logging.ERROR)
 
@@ -240,3 +264,6 @@ def test_compose_passes_expiry_safety_settings_to_revoke_worker() -> None:
     assert "APP_GUACAMOLE_DISCONNECT_ALERT_SECONDS:" in worker_block
     assert "APP_WORKSPACE_DISCONNECT_GRACE_SECONDS:" in worker_block
     assert "APP_WORKSPACE_EXPIRY_SCAN_INTERVAL_SECONDS:" in worker_block
+    assert "APP_WORKSPACE_EXPIRY_SCAN_BATCH_SIZE:" in worker_block
+    assert "APP_WORKSPACE_RELEASE_FINALIZE_BATCH_SIZE:" in worker_block
+    assert "APP_FILE_TRANSFER_ENABLED:" in worker_block

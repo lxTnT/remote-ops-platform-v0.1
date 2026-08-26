@@ -13,6 +13,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Protocol
 from uuid import UUID
 
@@ -47,6 +48,7 @@ BINDING_DRIFT = "BINDING_DRIFT"
 CONFIGURATION_INVALID = "CONFIGURATION_INVALID"
 PROXMOX_UNSAFE = "PROXMOX_UNSAFE"
 DIRECTORY_CLEANUP_FAILED = "DIRECTORY_CLEANUP_FAILED"
+FILE_TRANSFER_DISABLED_NO_DIRECTORY = "FILE_TRANSFER_DISABLED_NO_DIRECTORY"
 
 
 class LeaseDirectoryCleaner(Protocol):
@@ -63,13 +65,68 @@ class LeaseDirectoryCleanupResult:
 
 
 class NoopLeaseDirectoryCleaner:
-    """Explicitly successful no-op until FE012 file transfer is implemented."""
+    """Prove that no transfer directory needs cleanup without mutating data.
+
+    This adapter is intentionally not a cleanup implementation.  It is only
+    safe while file transfer is disabled and the configured, exact per-lease
+    directory can be proven absent.  A configured root is never traversed or
+    created; at most the UUID-derived lease path is inspected.
+    """
+
+    def __init__(
+        self,
+        *,
+        file_transfer_enabled: bool = False,
+        directory_root: str | None = None,
+    ) -> None:
+        self._file_transfer_enabled = file_transfer_enabled
+        self._directory_root = directory_root
 
     def cleanup(self, lease_id: UUID) -> LeaseDirectoryCleanupResult:
-        del lease_id
+        if self._file_transfer_enabled:
+            return LeaseDirectoryCleanupResult(
+                success=False,
+                reason_code=DIRECTORY_CLEANUP_FAILED,
+                performed=False,
+            )
+        if self._directory_root is None:
+            return LeaseDirectoryCleanupResult(
+                success=True,
+                reason_code=FILE_TRANSFER_DISABLED_NO_DIRECTORY,
+                performed=False,
+            )
+        try:
+            root = Path(self._directory_root)
+            if not root.is_absolute():
+                return LeaseDirectoryCleanupResult(
+                    success=False,
+                    reason_code=DIRECTORY_CLEANUP_FAILED,
+                    performed=False,
+                )
+            if root.exists() and not root.is_dir():
+                return LeaseDirectoryCleanupResult(
+                    success=False,
+                    reason_code=DIRECTORY_CLEANUP_FAILED,
+                    performed=False,
+                )
+            lease_directory = root / str(lease_id)
+            # ``is_symlink`` also catches a broken lease-directory link, which
+            # must not be treated as an absent directory.
+            if lease_directory.exists() or lease_directory.is_symlink():
+                return LeaseDirectoryCleanupResult(
+                    success=False,
+                    reason_code=DIRECTORY_CLEANUP_FAILED,
+                    performed=False,
+                )
+        except (OSError, ValueError, TypeError):
+            return LeaseDirectoryCleanupResult(
+                success=False,
+                reason_code=DIRECTORY_CLEANUP_FAILED,
+                performed=False,
+            )
         return LeaseDirectoryCleanupResult(
             success=True,
-            reason_code="FILE_TRANSFER_NOT_IMPLEMENTED",
+            reason_code=FILE_TRANSFER_DISABLED_NO_DIRECTORY,
             performed=False,
         )
 
@@ -316,7 +373,14 @@ def evaluate_reuse(
     if pve_reasons:
         _append_reason(reasons, PROXMOX_UNSAFE)
 
-    cleaner = directory_cleaner or NoopLeaseDirectoryCleaner()
+    if directory_cleaner is None:
+        settings = get_settings()
+        cleaner: LeaseDirectoryCleaner = NoopLeaseDirectoryCleaner(
+            file_transfer_enabled=settings.file_transfer_enabled,
+            directory_root=settings.file_transfer_directory_root,
+        )
+    else:
+        cleaner = directory_cleaner
     try:
         cleanup = cleaner.cleanup(lease.id)
     except Exception:
@@ -326,10 +390,15 @@ def evaluate_reuse(
         cleanup = LeaseDirectoryCleanupResult(
             success=False,
             reason_code=DIRECTORY_CLEANUP_FAILED,
-            performed=True,
+            performed=False,
         )
     if not cleanup.success:
         _append_reason(reasons, DIRECTORY_CLEANUP_FAILED)
+        cleanup = LeaseDirectoryCleanupResult(
+            success=False,
+            reason_code=DIRECTORY_CLEANUP_FAILED,
+            performed=cleanup.performed,
+        )
 
     return ReuseDecision(
         ready=not reasons,
@@ -345,6 +414,7 @@ __all__ = [
     "CONFIGURATION_INVALID",
     "DIRECTORY_CLEANUP_FAILED",
     "EXTERNAL_SESSION_FACT",
+    "FILE_TRANSFER_DISABLED_NO_DIRECTORY",
     "LeaseDirectoryCleanupResult",
     "LeaseDirectoryCleaner",
     "NoopLeaseDirectoryCleaner",

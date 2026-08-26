@@ -62,6 +62,13 @@ class Settings(BaseSettings):
     workspace_lease_ttl_seconds: int = Field(default=14_400, ge=60, le=86_400)
     workspace_disconnect_grace_seconds: int = Field(default=900, ge=60, le=86_400)
     workspace_expiry_scan_interval_seconds: int = Field(default=5, ge=1, le=3600)
+    # FE012-05 owns the actual file-transfer implementation.  Until it is
+    # enabled, the release reuse gate may only pass when this explicit
+    # disabled state has no configured per-lease directory root.
+    file_transfer_enabled: bool = False
+    file_transfer_directory_root: str | None = None
+    workspace_expiry_scan_batch_size: int = Field(default=100, ge=1, le=1000)
+    workspace_release_finalize_batch_size: int = Field(default=100, ge=1, le=1000)
     workspace_renewal_max_seconds: int = Field(default=86_400, ge=60, le=172_800)
     proxmox_api_base_url: AnyHttpUrl | None = None
     proxmox_api_token: SecretStr | None = None

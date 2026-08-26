@@ -652,6 +652,34 @@ def _ensure_release_binding_fingerprint(
         )
 
 
+def _begin_release_fence(
+    session: Session,
+    *,
+    lease: WorkspaceLease,
+    instance: WorkspaceInstance,
+    release_reason: str,
+    force_release_requested: bool,
+    now: datetime,
+) -> WorkspaceLeaseStatus:
+    """Apply the shared generation/binding fence before revoke enqueueing.
+
+    User, administrator, and expiry paths all use this transition.  The
+    caller remains responsible for its reason-specific outbox/audit details,
+    but generation and binding capture cannot drift between those paths.
+    """
+
+    previous_status = lease.status
+    lease.release_reason = release_reason
+    lease.force_release_requested = force_release_requested
+    lease.last_activity_at = now
+    lease.version += 1
+    lease.release_generation = lease.version
+    _ensure_release_binding_fingerprint(session, lease=lease, instance=instance)
+    lease.status = WorkspaceLeaseStatus.RELEASING
+    instance.status = WorkspaceInstanceStatus.RELEASING
+    return previous_status
+
+
 def _free_instance(
     session: Session,
     instance: WorkspaceInstance,
@@ -1241,7 +1269,6 @@ def release_lease(
             )
         instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
         assert instance is not None
-        previous_status = lease.status
         now = _now()
         expired_at_request = not force and lease.expected_end_at <= now
         if failed_handoff_no_session:
@@ -1249,7 +1276,7 @@ def release_lease(
             # tunnel, so the ordinary release action starts the same bounded
             # no-session safety clock without inventing a disconnect witness.
             lease.disconnect_requested_at = now
-        lease.release_reason = (
+        new_release_reason = (
             "lease_expired"
             if expired_at_request
             else (release_reason or ("admin_force_release" if force else "user_release"))
@@ -1259,17 +1286,13 @@ def release_lease(
             if expired_at_request
             else ("FORCE_RELEASED" if force else "LEASE_RELEASED")
         )
-        lease.force_release_requested = force
-        lease.last_activity_at = now
-        lease.version += 1
-        # The version increment is the release fence.  Revoke rows discovered
-        # during this transition are marked with this generation so unrelated
-        # historical housekeeping cannot hold the new release hostage.
-        lease.release_generation = lease.version
-        _ensure_release_binding_fingerprint(
+        previous_status = _begin_release_fence(
             session,
             lease=lease,
             instance=instance,
+            release_reason=new_release_reason,
+            force_release_requested=force,
+            now=now,
         )
         active_session = _active_session_exists(session, lease.id)
         # A consumed claim with no CONNECTED/RemoteSession fact is the known
@@ -1301,8 +1324,6 @@ def release_lease(
             required_for_release=True,
             release_generation=lease.release_generation,
         )
-        lease.status = WorkspaceLeaseStatus.RELEASING
-        instance.status = WorkspaceInstanceStatus.RELEASING
         action = "LEASE_FORCE_RELEASE_REQUESTED" if force else "LEASE_RELEASE_REQUESTED"
         summary = {
             "from_status": previous_status.value,
@@ -2164,9 +2185,11 @@ def expire_due_leases(
     """
 
     current = _normalize_end(now or _now())
+    settings = get_settings()
     lease_ids = list(
         session.scalars(
-            select(WorkspaceLease.id).where(
+            select(WorkspaceLease.id)
+            .where(
                 WorkspaceLease.status.in_(
                     (
                         WorkspaceLeaseStatus.LEASED,
@@ -2177,11 +2200,16 @@ def expire_due_leases(
                 ),
                 WorkspaceLease.expected_end_at <= current,
             )
+            .order_by(WorkspaceLease.expected_end_at, WorkspaceLease.id)
+            .limit(settings.workspace_expiry_scan_batch_size)
         ).all()
     )
     transitioned = 0
     finalized = 0
     blocked = 0
+    expired = 0
+    finalized_releasing = 0
+    blocked_releasing = 0
     for lease_id in lease_ids:
         lease = _locked_lease(session, lease_id)
         # The initial query is only a worklist.  Renewal or a state transition
@@ -2201,16 +2229,18 @@ def expire_due_leases(
         instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
         assert instance is not None
         previous_status = lease.status
-        if lease.status != WorkspaceLeaseStatus.RELEASING:
-            lease.release_reason = "lease_expired"
-            lease.force_release_requested = False
-            lease.last_activity_at = current
-            lease.version += 1
-            lease.release_generation = lease.version
-            _ensure_release_binding_fingerprint(session, lease=lease, instance=instance)
-            lease.status = WorkspaceLeaseStatus.RELEASING
-            instance.status = WorkspaceInstanceStatus.RELEASING
+        was_releasing = lease.status == WorkspaceLeaseStatus.RELEASING
+        if not was_releasing:
+            _begin_release_fence(
+                session,
+                lease=lease,
+                instance=instance,
+                release_reason="lease_expired",
+                force_release_requested=False,
+                now=current,
+            )
             transitioned += 1
+            expired += 1
         else:
             if lease.release_reason is None:
                 lease.release_reason = "lease_expired"
@@ -2286,10 +2316,17 @@ def expire_due_leases(
                     directory_cleaner=directory_cleaner,
                 )
                 finalized += 1
+                if was_releasing:
+                    finalized_releasing += 1
             except AppError:
+                session.rollback()
                 blocked += 1
+                if was_releasing:
+                    blocked_releasing += 1
         elif lease.status == WorkspaceLeaseStatus.RELEASING:
             blocked += 1
+            if was_releasing:
+                blocked_releasing += 1
 
     session.commit()
     logger.info(
@@ -2299,9 +2336,9 @@ def expire_due_leases(
         transitioned,
         finalized,
         blocked,
-        finalized,
-        finalized,
-        blocked,
+        expired,
+        finalized_releasing,
+        blocked_releasing,
     )
     # The return value counts due leases fenced in this scan, not internal
     # completion attempts for the same lease.

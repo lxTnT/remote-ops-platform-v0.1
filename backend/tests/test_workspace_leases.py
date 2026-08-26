@@ -53,7 +53,13 @@ from app.proxmox.provider import (
     ProxmoxProviderError,
     ProxmoxVmSnapshot,
 )
-from app.workspaces.reuse import LeaseDirectoryCleanupResult, binding_fingerprint
+from app.workspaces.reuse import (
+    DIRECTORY_CLEANUP_FAILED,
+    FILE_TRANSFER_DISABLED_NO_DIRECTORY,
+    LeaseDirectoryCleanupResult,
+    NoopLeaseDirectoryCleaner,
+    binding_fingerprint,
+)
 from app.workspaces.service import (
     complete_release,
     expire_due_leases,
@@ -1318,6 +1324,8 @@ def test_expiry_finalizes_safe_due_releasing_lease(workspace_db, caplog) -> None
         )
         assert audit is not None
     assert "LEASE_EXPIRY_SCAN" in caplog.text
+    assert "finalized=1" in caplog.text
+    assert "expired=0" in caplog.text
     assert "finalized_releasing=1" in caplog.text
 
 
@@ -2226,13 +2234,16 @@ def test_release_rechecks_stale_proxmox_snapshot_before_reuse(workspace_db, stat
             assert member.status == WorkspaceInstanceStatus.MAINTENANCE
 
 
-def test_release_directory_cleanup_failure_is_fail_closed(workspace_db) -> None:
+@pytest.mark.parametrize("raises", [False, True], ids=["result", "exception"])
+def test_release_directory_cleanup_failure_is_fail_closed(workspace_db, raises: bool) -> None:
     operator, _admin, environment, instance, _ = _seed(workspace_db)
     now = utcnow()
 
     class FailingDirectoryCleaner:
         def cleanup(self, lease_id: uuid.UUID) -> LeaseDirectoryCleanupResult:
             assert lease_id
+            if raises:
+                raise RuntimeError("synthetic cleanup adapter failure")
             return LeaseDirectoryCleanupResult(
                 success=False,
                 reason_code="DIRECTORY_CLEANUP_FAILED",
@@ -2281,3 +2292,166 @@ def test_release_directory_cleanup_failure_is_fail_closed(workspace_db) -> None:
         assert member is not None
         assert member.reuse_status.value == "CLEANUP_REQUIRED"
         assert member.status == WorkspaceInstanceStatus.MAINTENANCE
+
+
+def test_noop_directory_cleaner_proves_disabled_without_configured_root() -> None:
+    result = NoopLeaseDirectoryCleaner(file_transfer_enabled=False).cleanup(uuid.uuid4())
+
+    assert result.success is True
+    assert result.reason_code == FILE_TRANSFER_DISABLED_NO_DIRECTORY
+    assert result.performed is False
+
+
+def test_noop_directory_cleaner_proves_exact_path_absent_without_creating_root(tmp_path) -> None:
+    root = tmp_path / "transfer-root"
+    result = NoopLeaseDirectoryCleaner(
+        file_transfer_enabled=False,
+        directory_root=str(root),
+    ).cleanup(uuid.uuid4())
+
+    assert result.success is True
+    assert result.reason_code == FILE_TRANSFER_DISABLED_NO_DIRECTORY
+    assert result.performed is False
+    assert not root.exists()
+
+
+def test_noop_directory_cleaner_rejects_existing_exact_lease_directory(tmp_path) -> None:
+    lease_id = uuid.uuid4()
+    lease_directory = tmp_path / str(lease_id)
+    lease_directory.mkdir()
+
+    result = NoopLeaseDirectoryCleaner(
+        file_transfer_enabled=False,
+        directory_root=str(tmp_path),
+    ).cleanup(lease_id)
+
+    assert result.success is False
+    assert result.reason_code == DIRECTORY_CLEANUP_FAILED
+    assert result.performed is False
+    assert lease_directory.is_dir()
+
+
+def test_noop_directory_cleaner_rejects_enabled_transfer_without_real_cleaner() -> None:
+    result = NoopLeaseDirectoryCleaner(file_transfer_enabled=True).cleanup(uuid.uuid4())
+
+    assert result.success is False
+    assert result.reason_code == DIRECTORY_CLEANUP_FAILED
+    assert result.performed is False
+
+
+def test_release_default_directory_gate_is_fail_closed_when_transfer_enabled(
+    workspace_db, monkeypatch
+) -> None:
+    import app.workspaces.reuse as reuse_module
+
+    operator, _admin, environment, instance, _ = _seed(workspace_db)
+    monkeypatch.setattr(
+        reuse_module,
+        "get_settings",
+        lambda: Settings(database_url="sqlite:///ignored", file_transfer_enabled=True),
+    )
+    now = utcnow()
+    with workspace_db() as session:
+        lease = WorkspaceLease(
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.RELEASING,
+            started_at=now - timedelta(minutes=20),
+            expected_end_at=now + timedelta(hours=1),
+            release_reason="lease_expired",
+            release_generation=1,
+            release_binding_fingerprint=binding_fingerprint(environment, instance, None),
+        )
+        session.add(lease)
+        session.flush()
+        session.add(
+            GuacamoleRevokeOutbox(
+                lease_id=lease.id,
+                launch_reference="remote-launch:transfer-enabled-no-cleaner",
+                reason="LEASE_EXPIRED",
+                status="SUCCEEDED",
+                required_for_release=True,
+                release_generation=1,
+                next_attempt_at=now,
+                delivered_at=now,
+            )
+        )
+        instance.status = WorkspaceInstanceStatus.RELEASING
+        session.commit()
+
+        completed = complete_release(
+            session,
+            lease.id,
+            no_session_established=True,
+            without_disconnect_witness=True,
+        )
+        assert completed.status == WorkspaceLeaseStatus.EXPIRED
+
+    with workspace_db() as session:
+        member = session.get(WorkspaceInstance, instance.id)
+        assert member is not None
+        assert member.reuse_status.value == "CLEANUP_REQUIRED"
+        assert member.status == WorkspaceInstanceStatus.MAINTENANCE
+
+
+def test_releasing_finalize_uses_stable_bounded_batches(workspace_db) -> None:
+    from app.tasks import guacamole_revoke as revoke_worker
+
+    operator, _admin, environment, instance, _ = _seed(workspace_db)
+    now = utcnow()
+    lease_ids: list[uuid.UUID] = []
+    with workspace_db() as session:
+        for offset in range(2):
+            lease = WorkspaceLease(
+                workspace_instance_id=instance.id,
+                remote_environment_id=environment.id,
+                user_id=operator.id,
+                status=WorkspaceLeaseStatus.RELEASING,
+                started_at=now - timedelta(hours=2),
+                expected_end_at=now - timedelta(hours=1),
+                last_activity_at=now - timedelta(minutes=5 + offset),
+                release_reason="admin_force_release",
+                force_release_requested=True,
+                release_generation=1,
+                release_binding_fingerprint=binding_fingerprint(environment, instance, None),
+            )
+            session.add(lease)
+            session.flush()
+            session.add(
+                GuacamoleRevokeOutbox(
+                    lease_id=lease.id,
+                    launch_reference=f"remote-launch:batch-{uuid.uuid4()}",
+                    reason="FORCE_RELEASED",
+                    status="SUCCEEDED",
+                    attempts=1,
+                    next_attempt_at=now,
+                    delivered_at=now,
+                    required_for_release=True,
+                    release_generation=1,
+                )
+            )
+            lease_ids.append(lease.id)
+        instance.status = WorkspaceInstanceStatus.RELEASING
+        session.commit()
+
+    batch_settings = Settings(
+        database_url="sqlite:///ignored",
+        workspace_release_finalize_batch_size=1,
+    )
+    with workspace_db() as session:
+        assert (
+            revoke_worker._finalize_releasing_leases(session, now=now, settings=batch_settings) == 1
+        )
+    with workspace_db() as session:
+        assert (
+            revoke_worker._finalize_releasing_leases(session, now=now, settings=batch_settings) == 1
+        )
+    with workspace_db() as session:
+        assert (
+            revoke_worker._finalize_releasing_leases(session, now=now, settings=batch_settings) == 0
+        )
+        assert all(
+            session.get(WorkspaceLease, lease_id).status == WorkspaceLeaseStatus.FORCE_RELEASED
+            for lease_id in lease_ids
+        )
