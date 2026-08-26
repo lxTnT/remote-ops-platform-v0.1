@@ -393,6 +393,39 @@ def test_exact_sync_run_lookup_is_admin_only_and_does_not_return_hospital_record
     assert "hospital" not in response.text.lower()
 
 
+def test_sync_run_list_returns_freshness_for_empty_results(sync_context) -> None:
+    session_factory, _settings = sync_context
+    admin = User(
+        id=uuid.uuid4(),
+        feishu_user_id="ou-redacted-admin-list",
+        name="脱敏管理员",
+        role=UserRole.ADMIN,
+    )
+    application = create_app()
+
+    def override_db() -> Generator[Session, None, None]:
+        with session_factory() as session:
+            yield session
+
+    application.dependency_overrides[get_db] = override_db
+    application.dependency_overrides[require_admin] = lambda: admin
+    with TestClient(application) as client:
+        envelope = client.get(
+            "/api/v1/sync/runs",
+            params={"include_freshness": "true", "offset": 20, "limit": 20},
+        )
+        legacy = client.get("/api/v1/sync/runs", params={"offset": 20, "limit": 20})
+
+    assert envelope.status_code == 200
+    body = envelope.json()
+    assert body["items"] == []
+    assert body["freshness"]["data_updated_at"] is None
+    assert body["freshness"]["server_time"].endswith("Z")
+    assert body["freshness"]["last_successful_refresh_at"].endswith("Z")
+    assert legacy.status_code == 200
+    assert legacy.json() == []
+
+
 def test_hospital_directory_visibility_and_derived_remote_status(sync_context) -> None:
     session_factory, _settings = sync_context
     with session_factory() as session:

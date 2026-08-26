@@ -98,6 +98,30 @@ describe('platform API session handling', () => {
     )
   })
 
+  it('normalizes an empty refresh-aware sync run envelope', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        items: [],
+        freshness: {
+          server_time: '2026-08-27T00:00:00Z',
+          data_updated_at: null,
+          last_successful_refresh_at: '2026-08-27T00:00:00Z',
+        },
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const runs = await platformApi.listSyncRuns()
+
+    expect(runs).toHaveLength(0)
+    expect(runs.freshness?.data_updated_at).toBeNull()
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
+      '/api/v1/sync/runs?offset=0&limit=20&include_freshness=true',
+    )
+  })
+
   it('keeps lease labels in one list response and sends browser launch claims in POST bodies', async () => {
     const fetchMock = vi
       .fn()

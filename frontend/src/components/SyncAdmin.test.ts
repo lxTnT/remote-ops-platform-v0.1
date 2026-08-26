@@ -1,7 +1,12 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 
-import { ApiError, type PlatformApi } from '@/api/platform'
+import {
+  ApiError,
+  type ApiCollection,
+  type PlatformApi,
+  type SyncRun,
+} from '@/api/platform'
 
 import SyncAdmin from './SyncAdmin.vue'
 
@@ -70,6 +75,27 @@ describe('SyncAdmin', () => {
     })
     await flushPromises()
     expect(forbidden.text()).toContain('无权查看同步状态')
+  })
+
+  it('displays freshness metadata when the sync run list is empty', async () => {
+    const runs = [] as ApiCollection<SyncRun>
+    runs.freshness = {
+      server_time: '2026-08-27T00:00:00Z',
+      data_updated_at: null,
+      last_successful_refresh_at: '2026-08-27T00:00:00Z',
+    }
+    const wrapper = mount(SyncAdmin, {
+      props: {
+        api: baseApi({ listSyncRuns: vi.fn().mockResolvedValue(runs) }),
+        user: admin,
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="sync-freshness"]').text()).toContain(
+      '最近成功刷新',
+    )
+    expect(wrapper.text()).toContain('服务端数据时间：进行中')
   })
 
   it('does not render admin operations for an operator on a direct admin route', async () => {

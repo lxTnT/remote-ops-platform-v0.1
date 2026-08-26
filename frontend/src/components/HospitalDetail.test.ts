@@ -266,6 +266,46 @@ describe('HospitalDetail', () => {
     wrapper.unmount()
   })
 
+  it('does not let an older detail failure replace a newer detail result', async () => {
+    let rejectOld: ((reason?: unknown) => void) | undefined
+    let resolveNew: ((value: unknown) => void) | undefined
+    const oldRefresh = new Promise((_resolve, reject) => {
+      rejectOld = reject
+    })
+    const newDetail = {
+      ...operatorHospital,
+      name: '更新后的医院名称',
+    }
+    const newRefresh = new Promise((resolve) => {
+      resolveNew = resolve
+    })
+    const getHospital = vi
+      .fn()
+      .mockResolvedValueOnce(operatorHospital)
+      .mockReturnValueOnce(oldRefresh)
+      .mockReturnValueOnce(newRefresh)
+    const wrapper = mount(HospitalDetail, {
+      props: {
+        api: apiWith(getHospital),
+        user: operator,
+        id: operatorHospital.id,
+      },
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="refresh-hospital"]').trigger('click')
+    await wrapper.setProps({ id: 'hospital-redacted-new' })
+    resolveNew?.(newDetail)
+    await flushPromises()
+    rejectOld?.(new Error('stale detail refresh failure'))
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('更新后的医院名称')
+    expect(wrapper.text()).not.toContain('stale detail refresh failure')
+    expect(wrapper.text()).not.toContain('医院详情加载失败')
+    wrapper.unmount()
+  })
+
   it('surfaces a backend contract gap instead of claiming configuration success', async () => {
     const getHospital = vi.fn().mockResolvedValue({
       id: 'hospital-redacted-2',

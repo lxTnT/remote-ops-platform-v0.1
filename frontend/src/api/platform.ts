@@ -465,7 +465,7 @@ export interface PlatformApi {
   unlockLocalUser(id: string): Promise<LocalUser>
   listHospitals(query: HospitalQuery): Promise<HospitalPage>
   getHospital(id: string): Promise<HospitalDetailsResponse>
-  listSyncRuns(offset?: number, limit?: number): Promise<SyncRun[]>
+  listSyncRuns(offset?: number, limit?: number): Promise<ApiCollection<SyncRun>>
   listSyncErrors(
     runId?: string,
     offset?: number,
@@ -612,7 +612,13 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
     ),
 
   listSyncRuns: (offset = 0, limit = 20) =>
-    request<SyncRun[]>(pathWithQuery('/api/v1/sync/runs', { offset, limit })),
+    request<SyncRun[] | ApiCollectionEnvelope<SyncRun>>(
+      pathWithQuery('/api/v1/sync/runs', {
+        offset,
+        limit,
+        include_freshness: true,
+      }),
+    ).then(normalizeApiCollection),
 
   listSyncErrors: (runId, offset = 0, limit = 20) =>
     request<SyncError[]>(

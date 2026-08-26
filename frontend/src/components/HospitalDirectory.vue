@@ -136,7 +136,10 @@ async function load(
     return false
   } finally {
     activeLoadCount -= 1
-    if (activeLoadCount === 0) pageLoading.value = false
+    if (activeLoadCount === 0) {
+      pageLoading.value = false
+      polling.reschedule()
+    }
   }
 }
 

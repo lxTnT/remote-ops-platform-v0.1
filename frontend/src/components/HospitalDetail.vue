@@ -316,6 +316,7 @@ async function saveEnvironment() {
     saveError.value = environmentSaveError(error)
   } finally {
     saving.value = false
+    polling.reschedule()
   }
 }
 
@@ -360,9 +361,21 @@ async function load(preserveView = false) {
     if (contractAvailable.value && props.user.role !== 'ADMIN') {
       await loadAvailability(environments.value)
     }
+    if (
+      requestId !== requestSequence ||
+      mutationRevision !== detailMutationRevision
+    ) {
+      return false
+    }
     state.value = 'ready'
     return true
   } catch (error) {
+    if (
+      requestId !== requestSequence ||
+      mutationRevision !== detailMutationRevision
+    ) {
+      return false
+    }
     state.value =
       preserveView && hasVisibleData
         ? 'ready'
@@ -372,7 +385,10 @@ async function load(preserveView = false) {
     errorMessage.value = safeErrorMessage(error, '医院详情加载失败')
     return false
   } finally {
-    refreshing.value = false
+    if (requestId === requestSequence) {
+      refreshing.value = false
+      polling.reschedule()
+    }
   }
 }
 

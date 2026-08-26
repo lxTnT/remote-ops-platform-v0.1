@@ -56,6 +56,11 @@ export function createBoundedPolling(options: BoundedPollingOptions) {
   async function run(source: PollRefreshSource): Promise<boolean> {
     if (!started || inFlight) return false
     if (source === 'auto' && (!shouldSchedule() || circuitOpen.value)) {
+      // A timer may fire while the owning page is holding a request/action
+      // gate. The gate owner calls reschedule() after it clears that gate;
+      // keep this branch side-effect free so a gated tick is not counted as
+      // a failed refresh.
+      schedule()
       return false
     }
     if (source === 'visible' && (!ownerDocument || ownerDocument.hidden)) {

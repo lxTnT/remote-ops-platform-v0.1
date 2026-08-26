@@ -92,6 +92,11 @@ class SyncRunResponse(ApiModel):
     freshness: ApiFreshness | None = None
 
 
+class SyncRunListResponse(ApiModel):
+    items: list[SyncRunResponse]
+    freshness: ApiFreshness
+
+
 class SyncErrorResponse(ApiModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -249,20 +254,34 @@ def trigger_feishu_sync(
     )
 
 
-@router.get("/sync/runs", response_model=list[SyncRunResponse], summary="List sync runs")
+@router.get(
+    "/sync/runs",
+    response_model=list[SyncRunResponse] | SyncRunListResponse,
+    summary="List sync runs",
+)
 def list_sync_runs(
     session: DBSession,
     _admin: AdminUser,
     offset: int = Query(default=0, ge=0, le=100_000),
     limit: int = Query(default=20, ge=1, le=100),
-) -> list[SyncRunResponse]:
+    include_freshness: bool = Query(default=False, include_in_schema=False),
+) -> list[SyncRunResponse] | SyncRunListResponse:
     runs = list(
         session.scalars(
             select(SyncRun).order_by(SyncRun.started_at.desc()).offset(offset).limit(limit)
         ).all()
     )
     refreshed_at = datetime.now(timezone.utc)
-    return [_sync_run_response(run, now=refreshed_at) for run in runs]
+    items = [_sync_run_response(run, now=refreshed_at) for run in runs]
+    if include_freshness:
+        return SyncRunListResponse(
+            items=items,
+            freshness=api_freshness(
+                *(run.finished_at or run.started_at for run in runs),
+                now=refreshed_at,
+            ),
+        )
+    return items
 
 
 @router.get("/sync/runs/{run_id}", response_model=SyncRunResponse, summary="Get one sync run")

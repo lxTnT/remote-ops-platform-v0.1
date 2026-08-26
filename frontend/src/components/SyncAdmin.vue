@@ -3,6 +3,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import {
+  type ApiCollection,
   type CurrentUser,
   type ApiFreshness,
   type PlatformApi,
@@ -42,6 +43,11 @@ const requestInFlight = ref(false)
 const freshness = ref<ApiFreshness | null>(null)
 const freshnessReceivedAt = ref<number | null>(null)
 let viewRevision = 0
+
+function applyRunFreshness(result: ApiCollection<SyncRun>): void {
+  freshness.value = result.freshness ?? result[0]?.freshness ?? null
+  freshnessReceivedAt.value = freshness.value ? Date.now() : null
+}
 
 function withoutLegacyRegionErrors(items: SyncError[]): SyncError[] {
   return items.filter((item) => {
@@ -103,8 +109,7 @@ async function load(source: 'manual' | 'auto' = 'manual'): Promise<boolean> {
     hasNextRuns.value = runResult.length === runPageSize
     errors.value = withoutLegacyRegionErrors(errorResult)
     hasNextErrors.value = errorResult.length === errorPageSize
-    freshness.value = runResult[0]?.freshness ?? null
-    freshnessReceivedAt.value = freshness.value ? Date.now() : null
+    applyRunFreshness(runResult)
     state.value = 'ready'
     return true
   } catch (error) {
@@ -119,6 +124,7 @@ async function load(source: 'manual' | 'auto' = 'manual'): Promise<boolean> {
   } finally {
     refreshing.value = false
     requestInFlight.value = false
+    polling.reschedule()
   }
 }
 
@@ -152,6 +158,7 @@ async function changeRunPage(delta: number) {
   runPageError.value = ''
   try {
     const result = await props.api.listSyncRuns(nextOffset, runPageSize)
+    applyRunFreshness(result)
     if (result.length === 0) {
       hasNextRuns.value = false
       runPageError.value = '已到同步批次最后一页，当前页数据已保留。'
@@ -165,6 +172,7 @@ async function changeRunPage(delta: number) {
   } finally {
     runPageLoading.value = false
     requestInFlight.value = false
+    polling.reschedule()
   }
 }
 
@@ -199,6 +207,7 @@ async function loadErrorPage(requestedOffset: number) {
   } finally {
     errorPageLoading.value = false
     requestInFlight.value = false
+    polling.reschedule()
   }
 }
 

@@ -259,6 +259,7 @@ describe('MySessions', () => {
       .trigger('click')
     await flushPromises()
     expect(disconnectLease).toHaveBeenCalledTimes(2)
+    expect(api.listMyLeases).toHaveBeenCalledTimes(3)
     expect(disconnectLease.mock.calls[0]?.[1]).toEqual(
       disconnectLease.mock.calls[1]?.[1],
     )
@@ -538,6 +539,69 @@ describe('MySessions', () => {
 
     expect(listMyLeases).toHaveBeenCalledTimes(2)
     expect(wrapper.text()).toContain('远程桌面已断开，租约仍保留，可按需重连。')
+    wrapper.unmount()
+  })
+
+  it('ignores an automatic refresh failure that finishes after a disconnect read-back', async () => {
+    vi.useFakeTimers()
+    Object.defineProperty(document, 'hidden', {
+      configurable: true,
+      value: false,
+    })
+    const inUseLease = { ...activeLease, status: 'IN_USE' as const }
+    const disconnected = { ...inUseLease, status: 'DISCONNECTED' as const }
+    let rejectAuto: ((reason?: unknown) => void) | undefined
+    let resolveReadback: ((value: WorkspaceLeasePage) => void) | undefined
+    const autoRefresh = new Promise<WorkspaceLeasePage>((_resolve, reject) => {
+      rejectAuto = reject
+    })
+    const actionReadback = new Promise<WorkspaceLeasePage>((resolve) => {
+      resolveReadback = resolve
+    })
+    const listMyLeases = vi
+      .fn()
+      .mockResolvedValueOnce({
+        items: [inUseLease],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      })
+      .mockReturnValueOnce(autoRefresh)
+      .mockReturnValueOnce(actionReadback)
+    const disconnectLease = vi.fn().mockResolvedValue(disconnected)
+    const wrapper = mount(MySessions, {
+      props: {
+        api: apiWith({ listMyLeases, disconnectLease }),
+        user: operator,
+      },
+    })
+    await flushPromises()
+
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(listMyLeases).toHaveBeenCalledTimes(2)
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '断开连接')!
+      .trigger('click')
+    await wrapper
+      .get('[data-testid="disconnect-dialog"] .danger-button')
+      .trigger('click')
+    await flushPromises()
+    expect(listMyLeases).toHaveBeenCalledTimes(3)
+
+    resolveReadback?.({
+      items: [disconnected],
+      offset: 0,
+      limit: 20,
+      total: 1,
+    })
+    await flushPromises()
+    rejectAuto?.(new Error('stale automatic refresh failure'))
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('已断开（可重连）')
+    expect(wrapper.text()).not.toContain('远程工作空间操作失败')
     wrapper.unmount()
   })
 

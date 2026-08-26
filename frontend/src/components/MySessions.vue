@@ -53,6 +53,7 @@ const freshness = ref<ApiFreshness | null>(null)
 const freshnessReceivedAt = ref<number | null>(null)
 let mutationRevision = 0
 let activeLoadCount = 0
+let latestLoadSequence = 0
 
 const hasActiveLeases = computed(() =>
   leases.value.some((lease) =>
@@ -65,7 +66,8 @@ const refreshIntervalMs = computed(() =>
 )
 
 const polling = createBoundedPolling({
-  isActive: () => hasActiveLeases.value && !requestInFlight.value,
+  isActive: () =>
+    hasActiveLeases.value && !requestInFlight.value && working.value.size === 0,
   intervalMs: () => refreshIntervalMs.value,
   refresh: async () => {
     syncHandoffLeaseIds()
@@ -183,6 +185,7 @@ async function load(
 ): Promise<boolean> {
   if (requestInFlight.value && !allowConcurrent) return false
   void source
+  const requestId = ++latestLoadSequence
   const requestRevision = mutationRevision
   activeLoadCount += 1
   requestInFlight.value = true
@@ -192,7 +195,12 @@ async function load(
   errorMessage.value = ''
   try {
     const page = await props.api.listMyLeases(requestedOffset, pageSize)
-    if (requestRevision !== mutationRevision) return false
+    if (
+      requestId !== latestLoadSequence ||
+      requestRevision !== mutationRevision
+    ) {
+      return false
+    }
     updateLifecycleNotice(leases.value, page.items)
     leases.value = page.items
     offset.value = page.offset
@@ -203,6 +211,12 @@ async function load(
     actionError.value = ''
     return true
   } catch (error) {
+    if (
+      requestId !== latestLoadSequence ||
+      requestRevision !== mutationRevision
+    ) {
+      return false
+    }
     const message = workspaceErrorMessage(error)
     if (hasVisibleLeases) actionError.value = message
     else {
@@ -211,9 +225,12 @@ async function load(
     }
     return false
   } finally {
-    refreshing.value = false
+    if (requestId === latestLoadSequence) refreshing.value = false
     activeLoadCount -= 1
-    if (activeLoadCount === 0) requestInFlight.value = false
+    if (activeLoadCount === 0) {
+      requestInFlight.value = false
+      polling.reschedule()
+    }
   }
 }
 
@@ -243,12 +260,17 @@ function syncHandoffLeaseIds(): void {
   handoffLeaseIds.value = new Set(getHandoffLeaseIds())
 }
 
+async function readBackAfterMutation(): Promise<void> {
+  if (await load(offset.value, 'manual', true)) polling.markFresh()
+}
+
 async function enter(lease: WorkspaceLease) {
   if (!canEnter(lease) || working.value.has(lease.id)) return
   setWorking(lease.id, true)
   markMutationStarted()
   actionError.value = ''
   actionNotice.value = ''
+  let operationError = ''
   try {
     await enterWorkspace(
       props.api,
@@ -257,11 +279,12 @@ async function enter(lease: WorkspaceLease) {
     )
     syncHandoffLeaseIds()
     connectionFailureLeaseId.value = null
-    if (await load(offset.value, 'manual', true)) polling.markFresh()
   } catch (error) {
     connectionFailureLeaseId.value = lease.id
-    actionError.value = workspaceErrorMessage(error)
+    operationError = workspaceErrorMessage(error)
   } finally {
+    await readBackAfterMutation()
+    if (operationError) actionError.value = operationError
     setWorking(lease.id, false)
     polling.reschedule()
   }
@@ -272,6 +295,7 @@ async function renew(lease: WorkspaceLease) {
   setWorking(lease.id, true)
   markMutationStarted()
   actionError.value = ''
+  let operationError = ''
   try {
     const updated = await props.api.renewLease(lease.id, {
       duration_minutes: 240,
@@ -280,11 +304,12 @@ async function renew(lease: WorkspaceLease) {
     leases.value = leases.value.map((item) =>
       item.id === updated.id ? { ...item, ...updated } : item,
     )
-    if (await load(offset.value, 'manual', true)) polling.markFresh()
     actionNotice.value = '工作空间租约已续用 4 小时。'
   } catch (error) {
-    actionError.value = workspaceErrorMessage(error)
+    operationError = workspaceErrorMessage(error)
   } finally {
+    await readBackAfterMutation()
+    if (operationError) actionError.value = operationError
     setWorking(lease.id, false)
     polling.reschedule()
   }
@@ -376,12 +401,12 @@ async function confirmRelease(): Promise<void> {
   markMutationStarted()
   actionError.value = ''
   actionNotice.value = ''
+  let operationError = ''
   try {
     const updated = await props.api.releaseLease(lease.id)
     leases.value = leases.value.map((item) =>
       item.id === updated.id ? { ...item, ...updated } : item,
     )
-    if (await load(offset.value, 'manual', true)) polling.markFresh()
     clearRememberedLease(lease.id)
     clearEnterOperationKey(lease.id)
     connectionFailureLeaseId.value = null
@@ -390,8 +415,10 @@ async function confirmRelease(): Promise<void> {
     rememberedLeaseId.value = getRememberedLeaseId()
     actionNotice.value = '工作空间已进入释放流程。'
   } catch (error) {
-    actionError.value = workspaceErrorMessage(error)
+    operationError = workspaceErrorMessage(error)
   } finally {
+    await readBackAfterMutation()
+    if (operationError) actionError.value = operationError
     setWorking(lease.id, false)
     polling.reschedule()
   }
@@ -405,6 +432,7 @@ async function confirmDisconnect(): Promise<void> {
   markMutationStarted()
   actionError.value = ''
   actionNotice.value = ''
+  let operationError = ''
   try {
     if (!props.api.disconnectLease) {
       throw new Error('disconnect endpoint unavailable')
@@ -419,14 +447,15 @@ async function confirmDisconnect(): Promise<void> {
     connectionFailureLeaseId.value = null
     closeHandoffWindow(lease.id)
     syncHandoffLeaseIds()
-    if (await load(offset.value, 'manual', true)) polling.markFresh()
     actionNotice.value =
       updated.status === 'DISCONNECTED'
         ? '远程桌面已断开，租约仍保留，可按需重连。'
         : '已请求断开远程桌面，正在等待服务端确认。'
   } catch (error) {
-    actionError.value = workspaceErrorMessage(error)
+    operationError = workspaceErrorMessage(error)
   } finally {
+    await readBackAfterMutation()
+    if (operationError) actionError.value = operationError
     setWorking(lease.id, false)
     polling.reschedule()
   }

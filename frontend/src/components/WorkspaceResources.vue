@@ -242,7 +242,10 @@ async function load(
     return false
   } finally {
     activeLoadCount -= 1
-    if (activeLoadCount === 0) requestInFlight.value = false
+    if (activeLoadCount === 0) {
+      requestInFlight.value = false
+      polling.reschedule()
+    }
   }
 }
 

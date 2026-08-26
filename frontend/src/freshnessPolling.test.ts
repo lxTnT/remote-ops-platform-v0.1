@@ -74,4 +74,26 @@ describe('createBoundedPolling', () => {
     expect(polling.stale.value).toBe(false)
     polling.stop()
   })
+
+  it('reschedules after an automatic tick is gated by page activity', async () => {
+    vi.useFakeTimers()
+    const refresh = vi.fn().mockResolvedValue(true)
+    let active = true
+    const polling = createBoundedPolling({
+      isActive: () => active,
+      intervalMs: () => 5000,
+      refresh,
+    })
+    polling.start()
+
+    active = false
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(refresh).not.toHaveBeenCalled()
+
+    active = true
+    polling.reschedule()
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(refresh).toHaveBeenCalledOnce()
+    polling.stop()
+  })
 })
