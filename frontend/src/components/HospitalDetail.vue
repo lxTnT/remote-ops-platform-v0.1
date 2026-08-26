@@ -478,6 +478,13 @@ onBeforeUnmount(() => {
                 data-testid="environment-availability-message"
               >
                 {{ environment.availability_message }}
+                <span
+                  v-if="environment.availability_error_code"
+                  class="source-state availability-code"
+                  data-testid="environment-availability-code"
+                >
+                  状态码：{{ environment.availability_error_code }}
+                </span>
               </p>
               <dl class="compact-details">
                 <div>

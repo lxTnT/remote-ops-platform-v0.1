@@ -185,8 +185,10 @@ describe('HospitalDetail', () => {
 
     expect(
       wrapper.get('[data-testid="environment-availability-message"]').text(),
-    ).toBe('工作空间状态待确认，请稍后重试。')
-    expect(wrapper.text()).not.toContain('VM_EXTERNAL_STATUS_UNSAFE')
+    ).toContain('工作空间状态待确认，请稍后重试。')
+    expect(
+      wrapper.get('[data-testid="environment-availability-code"]').text(),
+    ).toBe('状态码：VM_EXTERNAL_STATUS_UNSAFE')
   })
 
   it('does not send hospital_id when updating an existing environment', async () => {
