@@ -234,3 +234,26 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
 ## 2026-08-24：FE-011 r1 公司回传与 r2 修复
 
 - **R-094 / MITIGATED_LOCAL / P0 / FE-011_LOGIN_AND_PACKAGE / COMPANY_PENDING**：FE-011 r1 公司浏览器发现未登录布局在多个桌面视口坍缩为不可用表单；同时根级 Manifest 使用 CRLF，Ubuntu JAR 精确校验需要现场绕行。r2 已按任务书修复无侧栏布局、认证标题、用户名输入语义、Builder 的 UTF-8 LF 生成和 validator 的 CRLF 负门禁，并把未验证的 FE-009C r3 矩阵纳入累计公司手册；持久浏览器渲染门禁、Linux shell 真实执行 `validate-extension-jar.sh`、本机全量门禁和最终三件套已通过。4df3569 是被本轮收口提交替代的中间候选；公司累计浏览器/运行时/回滚证据取得前保持 OPEN。
+
+## 2026-08-26：FE-012 内部试用范围冻结
+
+- **R-095 / OPEN / P0 / LEASE_EXPIRY**：当前 `IN_USE` 租约不在到期扫描 worklist，活动 RDP 可超过
+  `expected_end_at` 长期占用；若直接把租约标记 EXPIRED 又会把仍可操作的 VM 释放给下一人。FE-012
+  必须复用当前 release generation、revoke outbox、真实 tunnel 关闭和 disconnect witness，在到期后
+  立即拒绝新入口，仅在当前代际撤销和外部事实全部安全收口后终态；公司真实活动 RDP 到期矩阵通过前
+  保持发布阻断。
+- **R-096 / OPEN / P1 / REUSE_SAFETY**：若继续把 `EXPIRED`/`FORCE_RELEASED` 原因写死为人工复核，
+  内部试用会产生持续管理员负担；若仅按终态自动 READY，又可能跨用户复用仍有活动会话、文件残留或
+  PVE 异常的实例。FE-012 将释放原因与复用判定正交，只有 revoke、会话、目录清理、PVE RUNNING 和
+  绑定门禁全部成功才自动 READY，其他统一 CLEANUP_REQUIRED；不得手工改库。
+- **R-097 / OPEN / P0 / FILE_TRANSFER**：用户接受不扫描、不限制扩展名、不设单文件/租约额度且新环境
+  默认开启上传，恶意或超大文件可能进入受控 Windows、耗尽中转卷或扩大敏感文件留存。FE-012 不宣称
+  内容安全，必须以随机租约目录、路径/symlink 防逃逸、每方向并发 1、80%/20GB 双阈值、全局 kill
+  switch、不可逆文件名审计、终态清理和不纳入备份降低风险；公司安全边界变化时必须重新决策。
+- **R-098 / OPEN / P0 / FILE_TRANSFER_POC**：Guacamole 现有生产 Listener 只观察 tunnel 生命周期，
+  静态 catalog 也不能证明租约级动态方向策略；用文件系统 watcher 推断事件会产生遗漏、误报和无法
+  fail-closed 的审计。FE012-04 必须在真实 Guacamole 1.6 + Windows RDP 证明动态参数、准确上传/下载
+  事件、取消和清理；POC FAIL/PENDING 时停止正式实现且不得生成最终包。
+- **R-099 / OPEN / P1 / STATUS_REFRESH**：多页面轮询或重连时外部刷新若不受页面可见性、失败熔断、
+  事务锁和 provider 预算约束，会放大 API/PVE 负载并以旧响应覆盖新动作。FE-012 采用可见性有界
+  5s/15s 轮询、三失败熔断和动作后即时刷新；PVE 外部 I/O 保持事务外、刷新后事务内重新校验。
