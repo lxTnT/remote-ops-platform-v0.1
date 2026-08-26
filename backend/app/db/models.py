@@ -613,6 +613,10 @@ class WorkspaceLease(TimestampMixin, Base):
     # Last administrator retry key for the active release generation.  The
     # key is a digest only; raw idempotency values never enter persistence.
     release_retry_key_hash: Mapped[str | None] = mapped_column(String(64))
+    # Snapshot of the lease-to-resource identity at release start.  A release
+    # may only return a member to the allocator when this identity is still
+    # unchanged; otherwise the member remains fail-closed for review.
+    release_binding_fingerprint: Mapped[str | None] = mapped_column(String(64))
 
     workspace_instance: Mapped[WorkspaceInstance] = relationship(back_populates="leases")
     remote_environment: Mapped[RemoteEnvironment] = relationship(back_populates="leases")

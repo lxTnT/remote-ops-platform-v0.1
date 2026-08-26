@@ -587,7 +587,10 @@ onBeforeUnmount(() => {
           </div>
           <div>
             <dt>预计结束</dt>
-            <dd>{{ formatDate(lease.expected_end_at) }}</dd>
+            <dd>
+              {{ formatDate(lease.expected_end_at) }}
+              <span class="muted">（到期自动断开）</span>
+            </dd>
           </div>
           <div v-if="lease.ticket_no">
             <dt>工单号</dt>
@@ -680,6 +683,9 @@ onBeforeUnmount(() => {
         <h2 id="release-confirm-title">确认释放工作空间？</h2>
         <p class="muted">
           正在进行的远程操作可能会中断，释放后可按状态重新申请。
+        </p>
+        <p v-if="releasePending?.workspace_policy === 'POOL'" class="muted">
+          共享池释放前，请确认已退出 VPN，并已处理 Windows 本地文件。
         </p>
         <div class="form-actions">
           <button class="secondary-button" type="button" @click="cancelRelease">

@@ -359,6 +359,7 @@ class WorkspaceLeaseResponse(ApiModel):
     ticket_no: str | None
     started_at: datetime
     expected_end_at: datetime
+    workspace_policy: WorkspacePolicy | None = None
     last_activity_at: datetime | None
     released_at: datetime | None
     release_reason: str | None
@@ -526,7 +527,7 @@ def _pool_response(session: Session, pool: WorkspacePool) -> WorkspacePoolRespon
 def _lease_response(lease: WorkspaceLease) -> WorkspaceLeaseResponse:
     return WorkspaceLeaseResponse(
         **WorkspaceLeaseResponse.model_validate(lease).model_dump(
-            exclude={"hospital_name", "environment_name", "workspace_name"}
+            exclude={"hospital_name", "environment_name", "workspace_name", "workspace_policy"}
         ),
         hospital_name=(
             lease.remote_environment.hospital.name
@@ -539,6 +540,11 @@ def _lease_response(lease: WorkspaceLease) -> WorkspaceLeaseResponse:
         ),
         workspace_name=(
             lease.workspace_instance.vm_name if lease.workspace_instance is not None else None
+        ),
+        workspace_policy=(
+            lease.remote_environment.workspace_policy
+            if lease.remote_environment is not None
+            else None
         ),
     )
 
@@ -1141,9 +1147,16 @@ def release(
     request: Request,
     session: DBSession,
     user: CurrentUser,
+    provider: ProxmoxProviderDependency,
 ) -> WorkspaceLeaseResponse:
     return _lease_response(
-        release_lease(session, lease_id=lease_id, user_id=user.id, source_ip=_source_ip(request))
+        release_lease(
+            session,
+            lease_id=lease_id,
+            user_id=user.id,
+            source_ip=_source_ip(request),
+            proxmox_provider=provider,
+        )
     )
 
 
@@ -1287,6 +1300,7 @@ def guacamole_disconnect_event(
     request: Request,
     response: Response,
     session: DBSession,
+    provider: ProxmoxProviderDependency,
 ) -> GuacamoleDisconnectResponse:
     result: GuacamoleDisconnectResult = record_disconnect_event(
         session,
@@ -1294,6 +1308,7 @@ def guacamole_disconnect_event(
         guacamole_session_id=payload.guacamole_session_id,
         disconnect_reason=payload.disconnect_reason,
         source_ip=_source_ip(request),
+        proxmox_provider=provider,
     )
     response_model = GuacamoleDisconnectResponse(
         lease_id=result.lease.id,
@@ -1314,6 +1329,7 @@ def force_release(
     request: Request,
     session: DBSession,
     admin: AdminUser,
+    provider: ProxmoxProviderDependency,
 ) -> WorkspaceLeaseResponse:
     return _lease_response(
         release_lease(
@@ -1323,6 +1339,7 @@ def force_release(
             force=True,
             release_reason=payload.reason,
             source_ip=_source_ip(request),
+            proxmox_provider=provider,
         )
     )
 

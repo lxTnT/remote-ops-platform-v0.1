@@ -71,6 +71,7 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
             "disconnect_request_key_hash",
             "release_generation",
             "release_retry_key_hash",
+            "release_binding_fingerprint",
         } <= lease_columns
         revoke_columns = {
             column["name"] for column in inspect(engine).get_columns("guacamole_revoke_outbox")
@@ -89,7 +90,7 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "20260820_0019"
+                == "20260827_0020"
             )
     finally:
         engine.dispose()
@@ -133,9 +134,10 @@ def test_fe009a_downgrade_and_reupgrade_retains_release_fence_data(tmp_path, mon
             text(
                 "INSERT INTO workspace_leases "
                 "(id, workspace_instance_id, remote_environment_id, user_id, status, "
-                "started_at, expected_end_at, version, release_generation, release_retry_key_hash) "
+                "started_at, expected_end_at, version, release_generation, release_retry_key_hash, "
+                "release_binding_fingerprint) "
                 "VALUES (:id, :instance_id, :environment_id, :user_id, 'RELEASING', "
-                "'2026-08-20 00:00:00', '2026-08-20 04:00:00', 9, 9, :retry_hash)"
+                "'2026-08-20 00:00:00', '2026-08-20 04:00:00', 9, 9, :retry_hash, :fingerprint)"
             ),
             {
                 "id": lease_id,
@@ -143,6 +145,7 @@ def test_fe009a_downgrade_and_reupgrade_retains_release_fence_data(tmp_path, mon
                 "environment_id": uuid.uuid4().bytes,
                 "user_id": uuid.uuid4().bytes,
                 "retry_hash": "a" * 64,
+                "fingerprint": "b" * 64,
             },
         )
         connection.execute(
@@ -165,17 +168,22 @@ def test_fe009a_downgrade_and_reupgrade_retains_release_fence_data(tmp_path, mon
         outbox_columns = {
             column["name"] for column in inspect(engine).get_columns("guacamole_revoke_outbox")
         }
-        assert {"release_generation", "release_retry_key_hash"} <= lease_columns
+        assert {
+            "release_generation",
+            "release_retry_key_hash",
+            "release_binding_fingerprint",
+        } <= lease_columns
         assert {"required_for_release", "release_generation", "rearm_count"} <= outbox_columns
         with engine.connect() as connection:
             retained = connection.execute(
                 text(
-                    "SELECT release_generation, release_retry_key_hash "
+                    "SELECT release_generation, release_retry_key_hash, "
+                    "release_binding_fingerprint "
                     "FROM workspace_leases WHERE id = :id"
                 ),
                 {"id": lease_id},
             ).one()
-            assert retained == (9, "a" * 64)
+            assert retained == (9, "a" * 64, "b" * 64)
             retained_outbox = connection.execute(
                 text(
                     "SELECT required_for_release, release_generation, rearm_count "
@@ -193,15 +201,15 @@ def test_fe009a_downgrade_and_reupgrade_retains_release_fence_data(tmp_path, mon
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "20260820_0019"
+                == "20260827_0020"
             )
-            assert (
-                connection.execute(
-                    text("SELECT release_generation FROM workspace_leases WHERE id = :id"),
-                    {"id": lease_id},
-                ).scalar_one()
-                == 9
-            )
+            assert connection.execute(
+                text(
+                    "SELECT release_generation, release_retry_key_hash, "
+                    "release_binding_fingerprint FROM workspace_leases WHERE id = :id"
+                ),
+                {"id": lease_id},
+            ).one() == (9, "a" * 64, "b" * 64)
             assert (
                 connection.execute(
                     text("SELECT rearm_count FROM guacamole_revoke_outbox WHERE id = :id"),
@@ -321,7 +329,7 @@ def test_upgrade_downgrade_and_reupgrade_on_live_mysql() -> None:
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "20260820_0019"
+                == "20260827_0020"
             )
     finally:
         engine.dispose()

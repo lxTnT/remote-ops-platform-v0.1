@@ -52,6 +52,13 @@ from app.workspaces.resource_evaluator import (
     evaluate_remote_environment,
     instance_has_active_facts,
     proxmox_snapshot_is_safe,
+    proxmox_snapshot_reason_codes,
+)
+from app.workspaces.reuse import (
+    LeaseDirectoryCleaner,
+    ReuseDecision,
+    binding_fingerprint,
+    evaluate_reuse,
 )
 
 logger = logging.getLogger(__name__)
@@ -231,10 +238,48 @@ def _active_session_exists(session: Session, lease_id: UUID) -> bool:
 
 
 def _external_session_may_exist(session: Session, lease_id: UUID) -> bool:
-    """Detect accepted handoffs whose connect event may still be in transit."""
+    """Detect accepted handoffs whose connect event may still be in transit.
 
-    return _has_committed_handoff_claim(session, lease_id) or _has_connected_intent(
-        session, lease_id
+    A connected intent/claim is only live until its positive disconnect
+    witness.  Treating every historical CONNECTED row as live was the reason
+    an otherwise clean DISCONNECTED lease could never expire.
+    """
+
+    if _active_session_exists(session, lease_id):
+        return True
+    sessions_exist = (
+        session.scalar(select(RemoteSession.id).where(RemoteSession.lease_id == lease_id).limit(1))
+        is not None
+    )
+    latest_disconnect = session.scalar(
+        select(RemoteSession.disconnected_at)
+        .where(
+            RemoteSession.lease_id == lease_id,
+            RemoteSession.disconnected_at.is_not(None),
+        )
+        .order_by(RemoteSession.disconnected_at.desc())
+        .limit(1)
+    )
+    claims = session.scalars(
+        select(GuacamoleLaunchClaim).where(
+            GuacamoleLaunchClaim.lease_id == lease_id,
+            GuacamoleLaunchClaim.state.in_(("COMMITTED", "CONSUMED")),
+        )
+    ).all()
+    if any(
+        not sessions_exist or latest_disconnect is None or claim.created_at > latest_disconnect
+        for claim in claims
+    ):
+        return True
+    intents = session.scalars(
+        select(GuacamoleLaunchIntent).where(
+            GuacamoleLaunchIntent.lease_id == lease_id,
+            GuacamoleLaunchIntent.status == GuacamoleLaunchIntentStatus.CONNECTED,
+        )
+    ).all()
+    return any(
+        not sessions_exist or latest_disconnect is None or intent.updated_at > latest_disconnect
+        for intent in intents
     )
 
 
@@ -266,6 +311,20 @@ def _has_connected_intent(session: Session, lease_id: UUID) -> bool:
     )
 
 
+def _has_pending_launch_intent(session: Session, lease_id: UUID) -> bool:
+    return (
+        session.scalar(
+            select(GuacamoleLaunchIntent.id)
+            .where(
+                GuacamoleLaunchIntent.lease_id == lease_id,
+                GuacamoleLaunchIntent.status == GuacamoleLaunchIntentStatus.PENDING,
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
 def safe_no_session_release_eligible(
     session: Session,
     lease: WorkspaceLease,
@@ -285,6 +344,10 @@ def safe_no_session_release_eligible(
     requested_at = requested_at or lease.disconnect_requested_at
     if requested_at is None or _active_session_exists(session, lease.id):
         return False
+    # A committed/consumed claim without a CONNECTED intent is the explicit
+    # failed-handoff case.  It may use the bounded no-session timeout after a
+    # user disconnect request; a CONNECTED intent still requires a real
+    # disconnect witness.
     if _has_connected_intent(session, lease.id):
         return False
     current = now or _now()
@@ -552,19 +615,80 @@ def acquire_lease_with_on_demand_refresh(
     )
 
 
-def _free_instance(session: Session, instance: WorkspaceInstance) -> None:
-    session.execute(
-        delete(WorkspaceLeaseSlot).where(WorkspaceLeaseSlot.workspace_instance_id == instance.id)
+def _current_binding_fingerprint(
+    session: Session,
+    *,
+    lease: WorkspaceLease,
+    instance: WorkspaceInstance | None = None,
+    environment: RemoteEnvironment | None = None,
+) -> str:
+    resource = instance or session.get(WorkspaceInstance, lease.workspace_instance_id)
+    remote_environment = environment or session.get(RemoteEnvironment, lease.remote_environment_id)
+    if resource is None or remote_environment is None:
+        raise AppError("WORKSPACE_CONFIGURATION_INCOMPLETE", "Workspace binding is incomplete", 422)
+    pool = (
+        session.get(WorkspacePool, remote_environment.workspace_pool_id)
+        if remote_environment.workspace_pool_id is not None
+        else None
     )
+    return binding_fingerprint(remote_environment, resource, pool)
+
+
+def _ensure_release_binding_fingerprint(
+    session: Session,
+    *,
+    lease: WorkspaceLease,
+    instance: WorkspaceInstance | None = None,
+    environment: RemoteEnvironment | None = None,
+) -> None:
+    """Capture the identity exactly once at the start of a release fence."""
+
+    if lease.release_binding_fingerprint is None:
+        lease.release_binding_fingerprint = _current_binding_fingerprint(
+            session,
+            lease=lease,
+            instance=instance,
+            environment=environment,
+        )
+
+
+def _free_instance(
+    session: Session,
+    instance: WorkspaceInstance,
+    *,
+    lease_id: UUID | None = None,
+    reuse_status: WorkspaceReuseStatus | None = None,
+) -> None:
+    slot_delete = delete(WorkspaceLeaseSlot).where(
+        WorkspaceLeaseSlot.workspace_instance_id == instance.id
+    )
+    if lease_id is not None:
+        slot_delete = slot_delete.where(WorkspaceLeaseSlot.lease_id == lease_id)
+    session.execute(slot_delete)
+    if reuse_status is not None:
+        instance.reuse_status = reuse_status
+        if reuse_status == WorkspaceReuseStatus.READY:
+            instance.reuse_verified_at = None
+            instance.reuse_verified_by = None
+            instance.reuse_verification_key_hash = None
     if instance.pool_id is not None:
-        # A pooled VM is never immediately reallocated after a lease ends.
-        # Human-approved cleanup is represented separately from the runtime
-        # status so the scheduler remains fail-closed.
-        instance.reuse_status = WorkspaceReuseStatus.CLEANUP_REQUIRED
+        # A pooled VM is reusable only after the release decision has passed
+        # every gate.  The legacy call without an explicit decision remains
+        # fail-closed for compensation and compatibility paths.
+        if reuse_status is None:
+            instance.reuse_status = WorkspaceReuseStatus.CLEANUP_REQUIRED
         if instance.status not in PROTECTED_INSTANCE_STATUSES:
-            instance.status = WorkspaceInstanceStatus.MAINTENANCE
+            instance.status = (
+                WorkspaceInstanceStatus.AVAILABLE
+                if reuse_status == WorkspaceReuseStatus.READY
+                else WorkspaceInstanceStatus.MAINTENANCE
+            )
     elif instance.status not in PROTECTED_INSTANCE_STATUSES:
-        instance.status = WorkspaceInstanceStatus.AVAILABLE
+        instance.status = (
+            WorkspaceInstanceStatus.AVAILABLE
+            if reuse_status != WorkspaceReuseStatus.CLEANUP_REQUIRED
+            else WorkspaceInstanceStatus.MAINTENANCE
+        )
 
 
 def verify_workspace_reuse(
@@ -806,6 +930,12 @@ def acquire_lease(
             expected_end_at=now + timedelta(minutes=minutes),
             last_activity_at=now,
         )
+        _ensure_release_binding_fingerprint(
+            session,
+            lease=lease,
+            instance=selected,
+            environment=environment,
+        )
         try:
             with session.begin_nested():
                 session.add(lease)
@@ -988,6 +1118,8 @@ def renew_lease(
                 )
             session.commit()
             return lease
+        if lease.expected_end_at <= _now():
+            raise AppError("LEASE_EXPIRED", "Workspace lease has expired", status_code=409)
         if lease.status in TERMINAL_LEASE_STATUSES:
             raise AppError("LEASE_NOT_ACTIVE", "Lease is no longer active", status_code=409)
         if lease.status not in {
@@ -1060,6 +1192,8 @@ def release_lease(
     force: bool = False,
     release_reason: str | None = None,
     source_ip: str | None = None,
+    proxmox_provider: ProxmoxProvider | None = None,
+    directory_cleaner: LeaseDirectoryCleaner | None = None,
 ) -> WorkspaceLease:
     try:
         lease = _locked_lease(session, lease_id)
@@ -1073,13 +1207,16 @@ def release_lease(
             return lease
         if lease.status == WorkspaceLeaseStatus.RELEASING:
             return lease
-        failed_handoff_no_session = (
+        failed_handoff_candidate = (
             not force
-            and lease.status == WorkspaceLeaseStatus.LEASED
-            and lease.disconnect_requested_at is None
             and _has_committed_handoff_claim(session, lease.id)
             and not _active_session_exists(session, lease.id)
             and not _has_connected_intent(session, lease.id)
+            and not _has_pending_launch_intent(session, lease.id)
+        )
+        failed_handoff_no_session = failed_handoff_candidate and (
+            lease.status == WorkspaceLeaseStatus.LEASED
+            or safe_no_session_release_eligible(session, lease)
         )
         if (
             not force
@@ -1106,15 +1243,22 @@ def release_lease(
         assert instance is not None
         previous_status = lease.status
         now = _now()
+        expired_at_request = not force and lease.expected_end_at <= now
         if failed_handoff_no_session:
             # A consumed handoff with no CONNECTED fact never exposed a user
             # tunnel, so the ordinary release action starts the same bounded
             # no-session safety clock without inventing a disconnect witness.
             lease.disconnect_requested_at = now
-        lease.release_reason = release_reason or (
-            "admin_force_release" if force else "user_release"
+        lease.release_reason = (
+            "lease_expired"
+            if expired_at_request
+            else (release_reason or ("admin_force_release" if force else "user_release"))
         )
-        revoke_reason = "FORCE_RELEASED" if force else "LEASE_RELEASED"
+        revoke_reason = (
+            "LEASE_EXPIRED"
+            if expired_at_request
+            else ("FORCE_RELEASED" if force else "LEASE_RELEASED")
+        )
         lease.force_release_requested = force
         lease.last_activity_at = now
         lease.version += 1
@@ -1122,9 +1266,20 @@ def release_lease(
         # during this transition are marked with this generation so unrelated
         # historical housekeeping cannot hold the new release hostage.
         lease.release_generation = lease.version
+        _ensure_release_binding_fingerprint(
+            session,
+            lease=lease,
+            instance=instance,
+        )
         active_session = _active_session_exists(session, lease.id)
-        external_session_may_exist = active_session or _external_session_may_exist(
-            session, lease.id
+        # A consumed claim with no CONNECTED/RemoteSession fact is the known
+        # failed-handoff no-session path.  Do not preserve that claim as if a
+        # tunnel might still exist; the queued revoke plus bounded no-session
+        # completion is precisely what closes this race safely.
+        external_session_may_exist = (
+            False
+            if failed_handoff_no_session
+            else active_session or _external_session_may_exist(session, lease.id)
         )
         if not force:
             from app.guacamole.service import has_pending_launch_claims
@@ -1135,69 +1290,29 @@ def release_lease(
                     "Lease has an unconsumed Guacamole launch claim",
                     status_code=409,
                 )
-        if force:
-            from app.guacamole.service import cancel_guacamole_facts
+        from app.guacamole.service import cancel_guacamole_facts
 
-            cancel_guacamole_facts(
-                session,
-                lease_id=lease.id,
-                reason=revoke_reason,
-                cancel_connected=True,
-                preserve_committed_handoff=external_session_may_exist,
-                required_for_release=True,
-                release_generation=lease.release_generation,
-            )
-        elif external_session_may_exist:
-            from app.guacamole.service import cancel_guacamole_facts
-
-            cancel_guacamole_facts(
-                session,
-                lease_id=lease.id,
-                reason=revoke_reason,
-                cancel_connected=True,
-                preserve_committed_handoff=True,
-                required_for_release=True,
-                release_generation=lease.release_generation,
-            )
-        if external_session_may_exist:
-            lease.status = WorkspaceLeaseStatus.RELEASING
-            instance.status = WorkspaceInstanceStatus.RELEASING
-            action = "LEASE_FORCE_RELEASE_REQUESTED" if force else "LEASE_RELEASE_REQUESTED"
-            summary = {
-                "from_status": previous_status.value,
-                "workspace_instance_id": str(instance.id),
-                "remote_environment_id": str(lease.remote_environment_id),
-                "owner_user_id": str(lease.user_id),
-                "active_session": True,
-                "force_requested": force,
-                **_reason_summary(lease.release_reason),
-            }
-        else:
-            lease.status = WorkspaceLeaseStatus.RELEASING
-            instance.status = WorkspaceInstanceStatus.RELEASING
-            lease.released_at = now
-            lease.status = (
-                WorkspaceLeaseStatus.FORCE_RELEASED if force else WorkspaceLeaseStatus.RELEASED
-            )
-            _free_instance(session, instance)
-            from app.guacamole.service import cancel_guacamole_facts
-
-            cancel_guacamole_facts(
-                session,
-                lease_id=lease.id,
-                reason=revoke_reason,
-                cancel_connected=True,
-            )
-            action = "LEASE_FORCE_RELEASED" if force else "LEASE_RELEASED"
-            summary = {
-                "from_status": previous_status.value,
-                "workspace_instance_id": str(instance.id),
-                "remote_environment_id": str(lease.remote_environment_id),
-                "owner_user_id": str(lease.user_id),
-                "active_session": False,
-                "force_requested": force,
-                **_reason_summary(lease.release_reason),
-            }
+        cancel_guacamole_facts(
+            session,
+            lease_id=lease.id,
+            reason=revoke_reason,
+            cancel_connected=True,
+            preserve_committed_handoff=external_session_may_exist,
+            required_for_release=True,
+            release_generation=lease.release_generation,
+        )
+        lease.status = WorkspaceLeaseStatus.RELEASING
+        instance.status = WorkspaceInstanceStatus.RELEASING
+        action = "LEASE_FORCE_RELEASE_REQUESTED" if force else "LEASE_RELEASE_REQUESTED"
+        summary = {
+            "from_status": previous_status.value,
+            "workspace_instance_id": str(instance.id),
+            "remote_environment_id": str(lease.remote_environment_id),
+            "owner_user_id": str(lease.user_id),
+            "active_session": external_session_may_exist,
+            "force_requested": force,
+            **_reason_summary(lease.release_reason),
+        }
         _audit(
             session,
             actor_user_id=user_id,
@@ -1208,7 +1323,36 @@ def release_lease(
             summary=summary,
         )
         session.commit()
-        return lease
+        if external_session_may_exist:
+            return lease
+        # No external session existed, so the release can complete in the
+        # same request after the durable transition.  The completion gate may
+        # perform a bounded PVE refresh outside its transaction.
+        try:
+            return complete_release(
+                session,
+                lease.id,
+                actor_user_id=user_id,
+                source_ip=source_ip,
+                without_disconnect_witness=failed_handoff_no_session,
+                no_session_established=True,
+                proxmox_provider=proxmox_provider,
+                directory_cleaner=directory_cleaner,
+            )
+        except AppError as completion_error:
+            # A durable revoke still in READY/RETRYABLE/IN_FLIGHT state is a
+            # normal asynchronous release outcome, not a failed user action.
+            # Keep the lease fenced in RELEASING for the worker.  Other errors
+            # (configuration, binding, or an unexpected fact) remain visible
+            # to the caller and fail closed.
+            if completion_error.code not in {
+                "GUACAMOLE_REVOKE_PENDING",
+                "LEASE_DISCONNECT_WITNESS_REQUIRED",
+                "LEASE_SESSIONS_ACTIVE",
+            }:
+                raise
+            session.rollback()
+            return _locked_lease(session, lease.id)
     except AppError as error:
         _fail_with_audit(
             session,
@@ -1379,7 +1523,7 @@ def compensate_unreturned_acceptance_lease(
         lease.released_at = lease.released_at or now
         lease.last_activity_at = now
         lease.version += 1
-        _free_instance(session, instance)
+        _free_instance(session, instance, lease_id=lease.id)
         _audit(
             session,
             actor_user_id=user_id,
@@ -1420,6 +1564,166 @@ def compensate_unreturned_acceptance_lease(
         raise stable_error from error
 
 
+def _release_terminal_status(lease: WorkspaceLease) -> WorkspaceLeaseStatus:
+    if lease.release_reason == "lease_expired":
+        return WorkspaceLeaseStatus.EXPIRED
+    if lease.force_release_requested:
+        return WorkspaceLeaseStatus.FORCE_RELEASED
+    return WorkspaceLeaseStatus.RELEASED
+
+
+def _release_origin_status(
+    session: Session,
+    *,
+    lease: WorkspaceLease,
+    fallback: WorkspaceLeaseStatus,
+) -> str:
+    """Recover the status at the durable release-fence transition for audit.
+
+    Completion normally runs in a later worker transaction, after the lease
+    is already ``RELEASING``.  The request audit is the durable record of the
+    user/expiry transition and keeps the terminal audit useful without adding
+    another mutable lifecycle column.
+    """
+
+    summary = session.scalar(
+        select(AuditLog.change_summary)
+        .where(
+            AuditLog.object_type == "WORKSPACE_LEASE",
+            AuditLog.object_id == lease.id,
+            AuditLog.action.in_(
+                (
+                    "LEASE_RELEASE_REQUESTED",
+                    "LEASE_FORCE_RELEASE_REQUESTED",
+                    "LEASE_EXPIRY_RELEASE_REQUESTED",
+                )
+            ),
+        )
+        .order_by(AuditLog.occurred_at.desc())
+        .limit(1)
+    )
+    if isinstance(summary, dict):
+        value = summary.get("from_status")
+        if isinstance(value, str) and value:
+            return value
+    return fallback.value
+
+
+def _release_reuse_decision(
+    session: Session,
+    *,
+    lease: WorkspaceLease,
+    actor_user_id: UUID | None,
+    source_ip: str | None,
+    proxmox_provider: ProxmoxProvider | None,
+    directory_cleaner: LeaseDirectoryCleaner | None,
+) -> tuple[WorkspaceLease, WorkspaceInstance, ReuseDecision]:
+    """Evaluate reuse and refresh PVE only outside the transaction lock."""
+
+    instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
+    environment = session.get(RemoteEnvironment, lease.remote_environment_id)
+    if instance is None or environment is None:
+        raise AppError(
+            "WORKSPACE_CONFIGURATION_INCOMPLETE",
+            "Workspace binding is incomplete",
+            status_code=422,
+        )
+    pool = (
+        session.get(WorkspacePool, environment.workspace_pool_id)
+        if environment.workspace_pool_id is not None
+        else None
+    )
+    decision = evaluate_reuse(
+        session,
+        lease,
+        instance,
+        environment,
+        pool,
+        directory_cleaner=directory_cleaner,
+    )
+    if (
+        proxmox_provider is None
+        or "PROXMOX_UNSAFE" not in decision.reason_codes
+        or "CONFIGURATION_INVALID" in decision.reason_codes
+        or not instance.proxmox_node
+        or instance.proxmox_vm_id is None
+    ):
+        return lease, instance, decision
+    pve_reasons = proxmox_snapshot_reason_codes(
+        instance,
+        now=_now(),
+        max_age_seconds=get_settings().proxmox_snapshot_max_age_seconds,
+    )
+    if not any(
+        reason in pve_reasons for reason in {"INSTANCE_PROXMOX_STALE", "INSTANCE_PROXMOX_ERROR"}
+    ):
+        # A fresh STOPPED/PAUSED/UNKNOWN observation is already a positive
+        # fail-closed fact; avoid repeatedly querying PVE until an operator or
+        # the normal freshness cycle obtains a new observation.
+        return lease, instance, decision
+
+    # The read-only provider call must not run while a lease or instance row is
+    # locked.  Refresh failure is itself a fail-closed reuse result; the lease
+    # can still reach its correct terminal reason while the instance remains
+    # CLEANUP_REQUIRED.
+    instance_id = instance.id
+    release_generation = lease.release_generation
+    release_binding = lease.release_binding_fingerprint
+    refresh_actor = actor_user_id or lease.user_id
+    session.rollback()
+    try:
+        settings = get_settings()
+        refresh_workspace_instance(
+            session,
+            instance_id=instance_id,
+            actor_user_id=refresh_actor,
+            provider=proxmox_provider,
+            timeout_seconds=min(
+                settings.proxmox_timeout_seconds,
+                PROXMOX_CALL_TIMEOUT_MAX_SECONDS,
+            ),
+            source_ip=source_ip,
+        )
+    except AppError:
+        # ``refresh_workspace_instance`` persists its redacted failure audit.
+        # Re-read the release state before applying the cleanup decision.
+        session.rollback()
+
+    lease = _locked_lease(session, lease.id)
+    if lease.status != WorkspaceLeaseStatus.RELEASING:
+        raise AppError("LEASE_STATE_CONFLICT", "Lease is not waiting for release", status_code=409)
+    if (
+        lease.release_generation != release_generation
+        or lease.release_binding_fingerprint != release_binding
+    ):
+        raise AppError(
+            "LEASE_RELEASE_FENCE_CHANGED",
+            "Lease release state changed during external status refresh",
+            status_code=409,
+        )
+    instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
+    environment = session.get(RemoteEnvironment, lease.remote_environment_id)
+    if instance is None or environment is None:  # pragma: no cover - FK invariant
+        raise AppError("WORKSPACE_CONFIGURATION_INCOMPLETE", "Workspace binding is incomplete", 422)
+    pool = (
+        session.get(WorkspacePool, environment.workspace_pool_id)
+        if environment.workspace_pool_id is not None
+        else None
+    )
+    return (
+        lease,
+        instance,
+        evaluate_reuse(
+            session,
+            lease,
+            instance,
+            environment,
+            pool,
+            directory_cleaner=directory_cleaner,
+        ),
+    )
+
+
 def complete_release(
     session: Session,
     lease_id: UUID,
@@ -1428,12 +1732,17 @@ def complete_release(
     source_ip: str | None = None,
     without_disconnect_witness: bool = False,
     no_session_started_at: datetime | None = None,
+    no_session_established: bool = False,
+    allow_expiry_no_session: bool = False,
+    proxmox_provider: ProxmoxProvider | None = None,
+    directory_cleaner: LeaseDirectoryCleaner | None = None,
 ) -> WorkspaceLease:
     """Finish a RELEASING lease after the external session is gone.
 
-    ``without_disconnect_witness`` is reserved for the bounded
-    ``NO_SESSION_ESTABLISHED`` path and must never be used for a lease with an
-    active RemoteSession or CONNECTED intent.
+    ``without_disconnect_witness`` is reserved for the bounded no-session
+    path.  ``no_session_established`` is used only when the release transition
+    has proved that no tunnel/session fact was ever created; it is not a
+    bypass for an active or unknown external session.
     """
 
     lease = _locked_lease(session, lease_id)
@@ -1441,6 +1750,9 @@ def complete_release(
         return lease
     if lease.status != WorkspaceLeaseStatus.RELEASING:
         raise AppError("LEASE_STATE_CONFLICT", "Lease is not waiting for release", status_code=409)
+
+    active_session = _active_session_exists(session, lease.id)
+    external_session = _external_session_may_exist(session, lease.id)
     revoke_query = select(GuacamoleRevokeOutbox.status).where(
         GuacamoleRevokeOutbox.lease_id == lease.id
     )
@@ -1450,74 +1762,129 @@ def complete_release(
             GuacamoleRevokeOutbox.release_generation == lease.release_generation,
         )
     revoke_statuses = list(session.scalars(revoke_query).all())
-    if not revoke_statuses:
-        if lease.release_generation is not None or without_disconnect_witness:
-            raise AppError(
-                "GUACAMOLE_REVOKE_PENDING",
-                "Remote session revocation is still pending",
-                status_code=409,
-            )
-    elif not all(status == "SUCCEEDED" for status in revoke_statuses):
+    if revoke_statuses and not all(status == "SUCCEEDED" for status in revoke_statuses):
         raise AppError(
             "GUACAMOLE_REVOKE_PENDING",
             "Remote session revocation is still pending",
             status_code=409,
         )
-    if _active_session_exists(session, lease.id):
+    if not revoke_statuses and (
+        lease.release_generation is None
+        or lease.release_binding_fingerprint is None
+        or active_session
+        or external_session
+    ):
+        raise AppError(
+            "GUACAMOLE_REVOKE_PENDING",
+            "Remote session revocation is still pending",
+            status_code=409,
+        )
+    if active_session:
         raise AppError(
             "LEASE_SESSIONS_ACTIVE", "Lease still has an active remote session", status_code=409
         )
-    if without_disconnect_witness and not safe_no_session_release_eligible(
-        session,
-        lease,
-        requested_at=no_session_started_at,
+    external_fact_closed_by_revoke = False
+    if external_session and revoke_statuses and allow_expiry_no_session:
+        # A committed/consumed handoff can race the connect listener and leave
+        # no RemoteSession row.  Once the current release generation has been
+        # durably delivered, cancel those in-flight facts before evaluating
+        # reuse; the Gateway acknowledgement is the positive closure proof in
+        # this no-session path.
+        from app.guacamole.service import cancel_guacamole_facts
+
+        cancel_guacamole_facts(
+            session,
+            lease_id=lease.id,
+            reason=(
+                "LEASE_EXPIRED"
+                if lease.release_reason == "lease_expired"
+                else ("FORCE_RELEASED" if lease.force_release_requested else "LEASE_RELEASED")
+            ),
+            cancel_connected=True,
+        )
+        session.flush()
+        external_session = _external_session_may_exist(session, lease.id)
+        external_fact_closed_by_revoke = not external_session
+    if external_session:
+        raise AppError(
+            "LEASE_DISCONNECT_WITNESS_REQUIRED",
+            "A disconnect witness or safe no-session timeout is required",
+            status_code=409,
+        )
+    if external_fact_closed_by_revoke:
+        without_disconnect_witness = True
+        no_session_established = True
+    if without_disconnect_witness and not (
+        no_session_established
+        or safe_no_session_release_eligible(
+            session,
+            lease,
+            requested_at=no_session_started_at,
+        )
     ):
         raise AppError(
             "LEASE_DISCONNECT_WITNESS_REQUIRED",
             "A disconnect witness or safe no-session timeout is required",
             status_code=409,
         )
-    instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
-    assert instance is not None
-    previous_status = lease.status
-    now = _now()
-    lease.status = (
-        WorkspaceLeaseStatus.FORCE_RELEASED
-        if lease.force_release_requested
-        else WorkspaceLeaseStatus.RELEASED
+
+    lease, instance, decision = _release_reuse_decision(
+        session,
+        lease=lease,
+        actor_user_id=actor_user_id,
+        source_ip=source_ip,
+        proxmox_provider=proxmox_provider,
+        directory_cleaner=directory_cleaner,
     )
+    previous_status = lease.status
+    release_origin_status = _release_origin_status(
+        session,
+        lease=lease,
+        fallback=previous_status,
+    )
+    now = _now()
+    lease.status = _release_terminal_status(lease)
     lease.released_at = now
     lease.last_activity_at = now
     lease.version += 1
-    _free_instance(session, instance)
+    _free_instance(session, instance, lease_id=lease.id, reuse_status=decision.status)
     from app.guacamole.service import cancel_guacamole_facts
 
     cancel_guacamole_facts(
         session,
         lease_id=lease.id,
-        reason=("FORCE_RELEASED" if lease.force_release_requested else "LEASE_RELEASED"),
+        reason=(
+            "LEASE_EXPIRED"
+            if lease.status == WorkspaceLeaseStatus.EXPIRED
+            else ("FORCE_RELEASED" if lease.force_release_requested else "LEASE_RELEASED")
+        ),
         cancel_connected=True,
     )
+    if lease.status == WorkspaceLeaseStatus.EXPIRED:
+        action = "LEASE_EXPIRED"
+    elif without_disconnect_witness:
+        action = "LEASE_NO_SESSION_RELEASED"
+    else:
+        action = "LEASE_FORCE_RELEASED" if lease.force_release_requested else "LEASE_RELEASED"
     _audit(
         session,
         actor_user_id=actor_user_id,
-        action=(
-            "LEASE_NO_SESSION_RELEASED"
-            if without_disconnect_witness
-            else ("LEASE_FORCE_RELEASED" if lease.force_release_requested else "LEASE_RELEASED")
-        ),
+        action=action,
         object_type="WORKSPACE_LEASE",
         object_id=lease.id,
         source_ip=source_ip,
         summary={
-            "from_status": previous_status.value,
+            "from_status": release_origin_status,
             "workspace_instance_id": str(instance.id),
             "remote_environment_id": str(lease.remote_environment_id),
             "owner_user_id": str(lease.user_id),
             "active_session": False,
             "force_requested": lease.force_release_requested,
             "disconnect_witness": not without_disconnect_witness,
-            "no_session_established": without_disconnect_witness,
+            "no_session_established": without_disconnect_witness or no_session_established,
+            "reuse_status": decision.status.value,
+            "reuse_reason_codes": list(decision.reason_codes),
+            "directory_cleanup": decision.cleanup_reason_code,
             **_reason_summary(lease.release_reason),
         },
     )
@@ -1781,27 +2148,40 @@ def mark_disconnected(session: Session, lease_id: UUID, *, actor_user_id: UUID) 
     return lease
 
 
-def expire_due_leases(session: Session, *, now: datetime | None = None) -> int:
-    now = _normalize_end(now or _now())
-    settings = get_settings()
-    grace = settings.workspace_disconnect_grace_seconds
+def expire_due_leases(
+    session: Session,
+    *,
+    now: datetime | None = None,
+    proxmox_provider: ProxmoxProvider | None = None,
+    directory_cleaner: LeaseDirectoryCleaner | None = None,
+) -> int:
+    """Fence every due active lease through the normal release generation.
+
+    The worker deliberately does not free a slot in this scan.  It first
+    records the expiry fence and queues any required Gateway revokes; the
+    normal completion gate then performs witness, PVE, binding, and cleanup
+    checks before returning capacity.
+    """
+
+    current = _normalize_end(now or _now())
     lease_ids = list(
         session.scalars(
             select(WorkspaceLease.id).where(
                 WorkspaceLease.status.in_(
                     (
                         WorkspaceLeaseStatus.LEASED,
+                        WorkspaceLeaseStatus.IN_USE,
                         WorkspaceLeaseStatus.DISCONNECTED,
                         WorkspaceLeaseStatus.RELEASING,
                     )
                 ),
-                WorkspaceLease.expected_end_at <= now,
+                WorkspaceLease.expected_end_at <= current,
             )
         ).all()
     )
-    expired = 0
-    finalized_releasing = 0
-    blocked_releasing = 0
+    transitioned = 0
+    finalized = 0
+    blocked = 0
     for lease_id in lease_ids:
         lease = _locked_lease(session, lease_id)
         # The initial query is only a worklist.  Renewal or a state transition
@@ -1810,57 +2190,59 @@ def expire_due_leases(session: Session, *, now: datetime | None = None) -> int:
             lease.status
             not in {
                 WorkspaceLeaseStatus.LEASED,
+                WorkspaceLeaseStatus.IN_USE,
                 WorkspaceLeaseStatus.DISCONNECTED,
                 WorkspaceLeaseStatus.RELEASING,
             }
-            or lease.expected_end_at > now
+            or lease.expected_end_at > current
         ):
             continue
 
-        if lease.status == WorkspaceLeaseStatus.RELEASING:
-            # A release request can legitimately wait for a delayed disconnect
-            # witness.  Only use the bounded no-session fallback after its
-            # release clock elapsed, every Gateway revoke is durably SUCCEEDED,
-            # and there are no active or in-flight external-session facts.
-            release_started_at = lease.last_activity_at or lease.expected_end_at
-            if (
-                release_started_at + timedelta(seconds=settings.guacamole_disconnect_alert_seconds)
-                > now
-                or _active_session_exists(session, lease.id)
-                or _external_session_may_exist(session, lease.id)
-                or not force_release_revoke_delivered(session, lease.id)
-            ):
-                blocked_releasing += 1
-                continue
-            complete_release(
-                session,
-                lease.id,
-                without_disconnect_witness=True,
-                no_session_started_at=release_started_at,
-            )
-            finalized_releasing += 1
-            continue
-
-        if lease.status == WorkspaceLeaseStatus.DISCONNECTED and (
-            lease.last_activity_at is None
-            or lease.last_activity_at + timedelta(seconds=grace) > now
-        ):
-            continue
-        if _active_session_exists(session, lease.id):
-            continue
-        # A committed handoff or CONNECTED intent is a positive external-session
-        # fact even before the listener has persisted RemoteSession.  Keep the
-        # lease fail-closed while its connect event may still be in flight.
-        if _external_session_may_exist(session, lease.id):
-            continue
         instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
         assert instance is not None
-        lease.status = WorkspaceLeaseStatus.EXPIRED
-        lease.released_at = now
-        lease.release_reason = "lease_expired"
-        lease.last_activity_at = now
-        lease.version += 1
-        _free_instance(session, instance)
+        previous_status = lease.status
+        if lease.status != WorkspaceLeaseStatus.RELEASING:
+            lease.release_reason = "lease_expired"
+            lease.force_release_requested = False
+            lease.last_activity_at = current
+            lease.version += 1
+            lease.release_generation = lease.version
+            _ensure_release_binding_fingerprint(session, lease=lease, instance=instance)
+            lease.status = WorkspaceLeaseStatus.RELEASING
+            instance.status = WorkspaceInstanceStatus.RELEASING
+            transitioned += 1
+        else:
+            if lease.release_reason is None:
+                lease.release_reason = "lease_expired"
+            if lease.release_generation is None:
+                lease.release_generation = lease.version
+                transitioned += 1
+            _ensure_release_binding_fingerprint(session, lease=lease, instance=instance)
+            # An older release may have created its revoke row before the
+            # generation fence was introduced.  Promote only rows belonging
+            # to this release reason; reconnect housekeeping must stay outside
+            # the expiry fence and cannot block current safe reuse.
+            legacy_release_rows = session.scalars(
+                select(GuacamoleRevokeOutbox)
+                .where(
+                    GuacamoleRevokeOutbox.lease_id == lease.id,
+                    GuacamoleRevokeOutbox.required_for_release.is_(False),
+                    GuacamoleRevokeOutbox.release_generation.is_(None),
+                    GuacamoleRevokeOutbox.reason.in_(
+                        ("LEASE_RELEASED", "FORCE_RELEASED", "LEASE_EXPIRED")
+                    ),
+                )
+                .with_for_update()
+            ).all()
+            for row in legacy_release_rows:
+                row.required_for_release = True
+                row.release_generation = lease.release_generation
+            if instance.status not in PROTECTED_INSTANCE_STATUSES:
+                instance.status = WorkspaceInstanceStatus.RELEASING
+
+        external_session = _active_session_exists(session, lease.id) or _external_session_may_exist(
+            session, lease.id
+        )
         from app.guacamole.service import cancel_guacamole_facts
 
         cancel_guacamole_facts(
@@ -1868,30 +2250,61 @@ def expire_due_leases(session: Session, *, now: datetime | None = None) -> int:
             lease_id=lease.id,
             reason="LEASE_EXPIRED",
             cancel_connected=True,
+            preserve_committed_handoff=external_session,
+            required_for_release=True,
+            release_generation=lease.release_generation,
         )
         _audit(
             session,
             actor_user_id=None,
-            action="LEASE_EXPIRED",
+            action="LEASE_EXPIRY_RELEASE_REQUESTED",
             object_type="WORKSPACE_LEASE",
             object_id=lease.id,
             summary={
+                "from_status": previous_status.value,
                 "reason": "lease_expired",
                 "workspace_instance_id": str(instance.id),
                 "remote_environment_id": str(lease.remote_environment_id),
                 "owner_user_id": str(lease.user_id),
+                "external_session": external_session,
             },
         )
-        expired += 1
+        session.commit()
+
+        # A due lease without any external session can finish immediately after
+        # the durable fence.  A tunnel-bearing lease is revisited by the
+        # revoke worker after its positive disconnect witness.
+        if not external_session:
+            try:
+                complete_release(
+                    session,
+                    lease.id,
+                    without_disconnect_witness=True,
+                    no_session_established=True,
+                    no_session_started_at=current,
+                    proxmox_provider=proxmox_provider,
+                    directory_cleaner=directory_cleaner,
+                )
+                finalized += 1
+            except AppError:
+                blocked += 1
+        elif lease.status == WorkspaceLeaseStatus.RELEASING:
+            blocked += 1
+
     session.commit()
-    transitioned = expired + finalized_releasing
     logger.info(
-        "LEASE_EXPIRY_SCAN candidates=%s expired=%s finalized_releasing=%s blocked_releasing=%s",
+        "LEASE_EXPIRY_SCAN candidates=%s transitioned=%s finalized=%s blocked=%s "
+        "expired=%s finalized_releasing=%s blocked_releasing=%s",
         len(lease_ids),
-        expired,
-        finalized_releasing,
-        blocked_releasing,
+        transitioned,
+        finalized,
+        blocked,
+        finalized,
+        finalized,
+        blocked,
     )
+    # The return value counts due leases fenced in this scan, not internal
+    # completion attempts for the same lease.
     return transitioned
 
 

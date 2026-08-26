@@ -238,6 +238,7 @@ export interface WorkspaceLease {
   ticket_no: string | null
   started_at: string
   expected_end_at: string
+  workspace_policy?: WorkspacePolicy | null
   last_activity_at: string | null
   released_at: string | null
   release_reason: string | null

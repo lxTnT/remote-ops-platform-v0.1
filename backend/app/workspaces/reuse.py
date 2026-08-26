@@ -1,0 +1,358 @@
+"""Fail-closed release completion and workspace reuse decisions.
+
+This module deliberately contains no state transitions.  It answers one
+question for the release state machine: can the instance be returned to the
+allocator after the current release generation has closed?  The worker and
+the synchronous release path both call this decision so they cannot grow
+different cleanup rules.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Protocol
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.db.models import (
+    GuacamoleLaunchClaim,
+    GuacamoleLaunchIntent,
+    GuacamoleLaunchIntentStatus,
+    GuacamoleRevokeOutbox,
+    RemoteEnvironment,
+    RemoteEnvironmentStatus,
+    RemoteSession,
+    WorkspaceInstance,
+    WorkspaceLease,
+    WorkspaceLeaseSlot,
+    WorkspacePolicy,
+    WorkspacePool,
+    WorkspaceReuseStatus,
+)
+from app.workspaces.resource_evaluator import proxmox_snapshot_reason_codes
+
+REVOKE_PENDING = "REVOKE_PENDING"
+REVOKE_DEAD_LETTER = "REVOKE_DEAD_LETTER"
+RELEASE_GENERATION_MISSING = "RELEASE_GENERATION_MISSING"
+ACTIVE_SESSION = "ACTIVE_SESSION"
+EXTERNAL_SESSION_FACT = "EXTERNAL_SESSION_FACT"
+OTHER_ACTIVE_FACT = "OTHER_ACTIVE_FACT"
+BINDING_DRIFT = "BINDING_DRIFT"
+CONFIGURATION_INVALID = "CONFIGURATION_INVALID"
+PROXMOX_UNSAFE = "PROXMOX_UNSAFE"
+DIRECTORY_CLEANUP_FAILED = "DIRECTORY_CLEANUP_FAILED"
+
+
+class LeaseDirectoryCleaner(Protocol):
+    """Boundary for the future lease-directory cleanup implementation."""
+
+    def cleanup(self, lease_id: UUID) -> LeaseDirectoryCleanupResult: ...
+
+
+@dataclass(frozen=True)
+class LeaseDirectoryCleanupResult:
+    success: bool
+    reason_code: str
+    performed: bool = False
+
+
+class NoopLeaseDirectoryCleaner:
+    """Explicitly successful no-op until FE012 file transfer is implemented."""
+
+    def cleanup(self, lease_id: UUID) -> LeaseDirectoryCleanupResult:
+        del lease_id
+        return LeaseDirectoryCleanupResult(
+            success=True,
+            reason_code="FILE_TRANSFER_NOT_IMPLEMENTED",
+            performed=False,
+        )
+
+
+@dataclass(frozen=True)
+class ReuseDecision:
+    """The complete, stable result of a release-to-reuse evaluation."""
+
+    ready: bool
+    status: WorkspaceReuseStatus
+    reason_codes: tuple[str, ...]
+    cleanup_reason_code: str
+    binding_fingerprint: str
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def binding_fingerprint(
+    environment: RemoteEnvironment,
+    instance: WorkspaceInstance,
+    pool: WorkspacePool | None,
+) -> str:
+    """Hash only the immutable lease-to-resource identity.
+
+    Mutable runtime state (lease status, instance status, and Proxmox
+    observations) is intentionally excluded.  A change to any assignment,
+    compatibility, tunnel, or VM identity invalidates automatic reuse.
+    """
+
+    payload = {
+        "environment_id": str(environment.id),
+        "workspace_policy": environment.workspace_policy.value,
+        "workspace_pool_id": (
+            str(environment.workspace_pool_id) if environment.workspace_pool_id else None
+        ),
+        "pool_compatibility_key": pool.compatibility_key if pool is not None else None,
+        "instance_id": str(instance.id),
+        "pool_id": str(instance.pool_id) if instance.pool_id else None,
+        "dedicated_environment_id": (
+            str(instance.dedicated_environment_id) if instance.dedicated_environment_id else None
+        ),
+        "proxmox_node": instance.proxmox_node,
+        "proxmox_vm_id": instance.proxmox_vm_id,
+        "guacamole_connection_id": instance.guacamole_connection_id,
+        "compatibility_key": instance.compatibility_key,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _append_reason(reasons: list[str], reason: str) -> None:
+    if reason not in reasons:
+        reasons.append(reason)
+
+
+def _active_session_ids(session: Session, lease_id: UUID) -> set[UUID]:
+    return set(
+        session.scalars(
+            select(RemoteSession.id).where(
+                RemoteSession.lease_id == lease_id,
+                RemoteSession.disconnected_at.is_(None),
+            )
+        ).all()
+    )
+
+
+def _latest_disconnect(session: Session, lease_id: UUID) -> datetime | None:
+    return session.scalar(
+        select(RemoteSession.disconnected_at)
+        .where(
+            RemoteSession.lease_id == lease_id,
+            RemoteSession.disconnected_at.is_not(None),
+        )
+        .order_by(RemoteSession.disconnected_at.desc())
+        .limit(1)
+    )
+
+
+def _has_current_external_fact(session: Session, lease: WorkspaceLease, now: datetime) -> bool:
+    """Detect an external tunnel fact without treating old disconnect history as live.
+
+    A CONNECTED intent or consumed claim with no RemoteSession is still an
+    in-flight handoff.  Once a positive disconnect witness exists, facts
+    created before that witness are historical and must not strand the lease.
+    """
+
+    if _active_session_ids(session, lease.id):
+        return True
+    sessions_exist = (
+        session.scalar(select(RemoteSession.id).where(RemoteSession.lease_id == lease.id).limit(1))
+        is not None
+    )
+    latest_disconnect = _latest_disconnect(session, lease.id)
+    claims = session.scalars(
+        select(GuacamoleLaunchClaim).where(
+            GuacamoleLaunchClaim.lease_id == lease.id,
+            GuacamoleLaunchClaim.state.in_(("COMMITTED", "CONSUMED")),
+        )
+    ).all()
+    for claim in claims:
+        if not sessions_exist or latest_disconnect is None:
+            return True
+        if claim.created_at > latest_disconnect:
+            return True
+        if claim.claim_expires_at > now and claim.created_at > latest_disconnect:
+            return True
+
+    intents = session.scalars(
+        select(GuacamoleLaunchIntent).where(
+            GuacamoleLaunchIntent.lease_id == lease.id,
+            GuacamoleLaunchIntent.status.in_(
+                (GuacamoleLaunchIntentStatus.PENDING, GuacamoleLaunchIntentStatus.CONNECTED)
+            ),
+        )
+    ).all()
+    for intent in intents:
+        if intent.status == GuacamoleLaunchIntentStatus.PENDING:
+            return True
+        if not sessions_exist or latest_disconnect is None or intent.updated_at > latest_disconnect:
+            return True
+    return False
+
+
+def _has_other_active_fact(session: Session, lease: WorkspaceLease) -> bool:
+    if (
+        session.scalar(
+            select(WorkspaceLeaseSlot.workspace_instance_id).where(
+                WorkspaceLeaseSlot.workspace_instance_id == lease.workspace_instance_id,
+                WorkspaceLeaseSlot.lease_id != lease.id,
+            )
+        )
+        is not None
+    ):
+        return True
+    return (
+        session.scalar(
+            select(WorkspaceLease.id)
+            .join(RemoteSession, RemoteSession.lease_id == WorkspaceLease.id)
+            .where(
+                WorkspaceLease.workspace_instance_id == lease.workspace_instance_id,
+                WorkspaceLease.id != lease.id,
+                RemoteSession.disconnected_at.is_(None),
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
+def _revoke_reason_codes(session: Session, lease: WorkspaceLease) -> tuple[str, ...]:
+    query = select(GuacamoleRevokeOutbox).where(GuacamoleRevokeOutbox.lease_id == lease.id)
+    if lease.release_generation is not None:
+        query = query.where(
+            GuacamoleRevokeOutbox.required_for_release.is_(True),
+            GuacamoleRevokeOutbox.release_generation == lease.release_generation,
+        )
+    else:
+        # A pre-FE012 release may still be completing against a legacy row.
+        # It is accepted only when that row is durably successful; a missing
+        # row remains unsafe and requires an explicit current generation.
+        query = query.where(GuacamoleRevokeOutbox.required_for_release.is_(False))
+    rows = session.scalars(query).all()
+    if not rows:
+        return (RELEASE_GENERATION_MISSING,)
+    if any(row.status == "DEAD_LETTER" for row in rows):
+        return (REVOKE_DEAD_LETTER,)
+    if any(row.status != "SUCCEEDED" for row in rows):
+        return (REVOKE_PENDING,)
+    return ()
+
+
+def evaluate_reuse(
+    session: Session,
+    lease: WorkspaceLease,
+    instance: WorkspaceInstance,
+    environment: RemoteEnvironment,
+    pool: WorkspacePool | None,
+    *,
+    now: datetime | None = None,
+    directory_cleaner: LeaseDirectoryCleaner | None = None,
+) -> ReuseDecision:
+    """Evaluate every automatic reuse gate using stable reason codes."""
+
+    current = now or _utcnow()
+    reasons: list[str] = []
+    current_binding = binding_fingerprint(environment, instance, pool)
+
+    active_session_ids = _active_session_ids(session, lease.id)
+    external_fact = _has_current_external_fact(session, lease, current)
+    if active_session_ids:
+        _append_reason(reasons, ACTIVE_SESSION)
+    if external_fact:
+        _append_reason(reasons, EXTERNAL_SESSION_FACT)
+    if _has_other_active_fact(session, lease):
+        _append_reason(reasons, OTHER_ACTIVE_FACT)
+
+    revoke_reasons = _revoke_reason_codes(session, lease)
+    # A current release generation with no outbox rows is safe only when there
+    # was no external launch/session fact to revoke.  This is the normal
+    # IN_USE-without-tunnel and DISCONNECTED-with-witness path.  A legacy
+    # release without a generation remains fail-closed.
+    if revoke_reasons == (RELEASE_GENERATION_MISSING,) and lease.release_generation is not None:
+        if external_fact or active_session_ids:
+            reasons.extend(revoke_reasons)
+    else:
+        reasons.extend(revoke_reasons)
+
+    if lease.release_binding_fingerprint is None or (
+        lease.release_binding_fingerprint != current_binding
+    ):
+        _append_reason(reasons, BINDING_DRIFT)
+
+    assignment_valid = (
+        environment.workspace_policy == WorkspacePolicy.DEDICATED
+        and environment.workspace_pool_id is None
+        and instance.dedicated_environment_id == environment.id
+        and instance.pool_id is None
+    ) or (
+        environment.workspace_policy == WorkspacePolicy.POOL
+        and environment.workspace_pool_id is not None
+        and pool is not None
+        and pool.enabled
+        and bool(pool.compatibility_key)
+        and instance.pool_id == environment.workspace_pool_id
+        and instance.dedicated_environment_id is None
+        and instance.compatibility_key == pool.compatibility_key
+    )
+    if (
+        not assignment_valid
+        or environment.status != RemoteEnvironmentStatus.ENABLED
+        or not instance.proxmox_node
+        or instance.proxmox_vm_id is None
+        or not instance.guacamole_connection_id
+    ):
+        _append_reason(reasons, CONFIGURATION_INVALID)
+
+    pve_reasons = proxmox_snapshot_reason_codes(
+        instance,
+        now=current,
+        max_age_seconds=get_settings().proxmox_snapshot_max_age_seconds,
+    )
+    if pve_reasons:
+        _append_reason(reasons, PROXMOX_UNSAFE)
+
+    cleaner = directory_cleaner or NoopLeaseDirectoryCleaner()
+    try:
+        cleanup = cleaner.cleanup(lease.id)
+    except Exception:
+        # Directory cleanup is a reuse gate.  Adapter failures must remain a
+        # stable fail-closed decision and must not strand the worker with an
+        # implementation-specific exception or message.
+        cleanup = LeaseDirectoryCleanupResult(
+            success=False,
+            reason_code=DIRECTORY_CLEANUP_FAILED,
+            performed=True,
+        )
+    if not cleanup.success:
+        _append_reason(reasons, DIRECTORY_CLEANUP_FAILED)
+
+    return ReuseDecision(
+        ready=not reasons,
+        status=WorkspaceReuseStatus.READY if not reasons else WorkspaceReuseStatus.CLEANUP_REQUIRED,
+        reason_codes=tuple(reasons),
+        cleanup_reason_code=cleanup.reason_code,
+        binding_fingerprint=current_binding,
+    )
+
+
+__all__ = [
+    "BINDING_DRIFT",
+    "CONFIGURATION_INVALID",
+    "DIRECTORY_CLEANUP_FAILED",
+    "EXTERNAL_SESSION_FACT",
+    "LeaseDirectoryCleanupResult",
+    "LeaseDirectoryCleaner",
+    "NoopLeaseDirectoryCleaner",
+    "PROXMOX_UNSAFE",
+    "RELEASE_GENERATION_MISSING",
+    "REVOKE_DEAD_LETTER",
+    "REVOKE_PENDING",
+    "ReuseDecision",
+    "binding_fingerprint",
+    "evaluate_reuse",
+]

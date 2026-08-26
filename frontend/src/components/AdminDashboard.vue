@@ -885,7 +885,10 @@ onBeforeUnmount(() => {
                 >
               </td>
               <td>{{ formatDate(lease.started_at) }}</td>
-              <td>{{ formatDate(lease.expected_end_at) }}</td>
+              <td>
+                <span>{{ formatDate(lease.expected_end_at) }}</span>
+                <span class="muted">（到期自动断开）</span>
+              </td>
               <td>{{ formatDate(lease.last_activity_at) }}</td>
               <td>
                 <span

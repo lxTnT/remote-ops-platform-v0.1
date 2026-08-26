@@ -648,7 +648,7 @@ def test_pool_patch_keeps_member_lock_for_non_empty_replacement(fe009_context) -
         assert locked.json()["error"]["code"] == "WORKSPACE_POOL_COMPATIBILITY_LOCKED"
 
 
-def test_pool_release_requires_reuse_verification_before_reallocation(fe009_context) -> None:
+def test_pool_release_auto_verifies_before_reallocation(fe009_context) -> None:
     factory, operator, admin, hospital_id = fe009_context
     with factory() as session:
         pool = WorkspacePool(
@@ -679,7 +679,7 @@ def test_pool_release_requires_reuse_verification_before_reallocation(fe009_cont
             proxmox_status=ProxmoxStatus.RUNNING,
             proxmox_last_synced_at=utcnow(),
         )
-        pool_id, environment_id = pool.id, environment.id
+        environment_id = environment.id
         session.add_all([pool, environment, instance])
         session.commit()
 
@@ -692,27 +692,8 @@ def test_pool_release_requires_reuse_verification_before_reallocation(fe009_cont
         lease_id = acquired.json()["id"]
         released = client.post(f"/api/v1/leases/{lease_id}/release", json={})
         assert released.status_code == 200
-        blocked = client.post(
-            f"/api/v1/remote-environments/{environment_id}/leases",
-            json={"idempotency_key": "pool-release-b", "reason": "应等待清理"},
-        )
-        assert blocked.status_code == 409
-        assert blocked.json()["error"]["code"] in {
-            "WORKSPACE_BUSY",
-            "VM_EXTERNAL_STATUS_UNSAFE",
-            "WORKSPACE_INCOMPATIBLE",
-        }
-
-        verified = client.post(
-            f"/api/v1/workspace-instances/{released.json()['workspace_instance_id']}/reuse-verifications",
-            json={"idempotency_key": "pool-reuse-after-clean", "confirmed": True},
-        )
-        assert verified.status_code == 200
-        assert verified.json()["reuse_status"] == "READY"
-        enabled = client.patch(f"/api/v1/workspace-pools/{pool_id}", json={"enabled": True})
-        assert enabled.status_code == 200
         acquired_again = client.post(
             f"/api/v1/remote-environments/{environment_id}/leases",
-            json={"idempotency_key": "pool-release-c", "reason": "复用后申请"},
+            json={"idempotency_key": "pool-release-b", "reason": "复用后申请"},
         )
         assert acquired_again.status_code == 201

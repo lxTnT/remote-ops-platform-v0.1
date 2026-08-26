@@ -84,6 +84,11 @@ def _now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+def _ensure_lease_not_expired(lease: WorkspaceLease) -> None:
+    if lease.expected_end_at <= _now():
+        raise AppError("LEASE_EXPIRED", "Workspace lease has expired", 409)
+
+
 def _audit(
     session: Session,
     *,
@@ -231,6 +236,7 @@ def _refresh_disconnected_instance_if_needed(
     lease = session.get(WorkspaceLease, lease_id)
     if lease is None or lease.user_id != user_id:
         return
+    _ensure_lease_not_expired(lease)
     if lease.status != WorkspaceLeaseStatus.DISCONNECTED:
         return
     active_session = session.scalar(
@@ -329,6 +335,27 @@ def _queue_revoke(
             )
         )
     elif required_for_release:
+        if (
+            existing.required_for_release
+            and existing.release_generation is not None
+            and existing.release_generation != release_generation
+        ):
+            # A prior release fence is historical evidence.  It must not be
+            # rearmed by a later scan; a lease with an active current fact
+            # remains fenced by that fact until its own current reference is
+            # delivered or witnessed.
+            return
+        same_current_fence = (
+            existing.required_for_release
+            and release_generation is not None
+            and existing.release_generation == release_generation
+        )
+        if same_current_fence:
+            # Repeated expiry scans must not silently re-arm a current
+            # generation DEAD_LETTER.  The administrator retry endpoint owns
+            # that explicit transition; a current negative result remains
+            # fail-closed for this generation.
+            return
         # A historical reconnect cleanup can leave a DEAD_LETTER row for the
         # same launch reference.  A later release owns a new durable fence and
         # may re-arm that exact row, but only through this controlled path.
@@ -410,16 +437,74 @@ def cancel_guacamole_facts(
         .where(GuacamoleLaunchIntent.lease_id == lease_id)
         .with_for_update()
     ).all()
+    latest_disconnect = None
+    active_session_exists = False
+    historical_references: set[str] = set()
+    if required_for_release:
+        active_session_exists = (
+            session.scalar(
+                select(RemoteSession.id).where(
+                    RemoteSession.lease_id == lease_id,
+                    RemoteSession.disconnected_at.is_(None),
+                )
+            )
+            is not None
+        )
+        latest_disconnect = session.scalar(
+            select(RemoteSession.disconnected_at)
+            .where(
+                RemoteSession.lease_id == lease_id,
+                RemoteSession.disconnected_at.is_not(None),
+            )
+            .order_by(RemoteSession.disconnected_at.desc())
+            .limit(1)
+        )
+        historical_references = set(
+            session.scalars(
+                select(GuacamoleRevokeOutbox.launch_reference).where(
+                    GuacamoleRevokeOutbox.lease_id == lease_id,
+                    GuacamoleRevokeOutbox.required_for_release.is_(False),
+                )
+            ).all()
+        )
     references: set[str] = set()
-    committed_references = {
-        claim.launch_reference for claim in claims if claim.state in {"COMMITTED", "CONSUMED"}
-    }
+    committed_references: set[str] = set()
     for claim in claims:
         if claim.state in {"AUTHORIZED", "COMMITTED", "CONSUMED"}:
+            is_historical_fact = (
+                required_for_release
+                and latest_disconnect is not None
+                and not active_session_exists
+                and claim.launch_reference in historical_references
+                and claim.created_at <= latest_disconnect
+            )
+            if is_historical_fact:
+                # A previous disconnect already created the housekeeping row
+                # for this launch reference.  Do not promote that historical
+                # revoke into the new release fence; stale active claim rows
+                # are closed here so they cannot strand the lease.
+                claim.state = "CANCELLED"
+                continue
             if not (preserve_committed_handoff and claim.state in {"COMMITTED", "CONSUMED"}):
                 claim.state = "CANCELLED"
+            elif claim.state in {"COMMITTED", "CONSUMED"}:
+                committed_references.add(claim.launch_reference)
             references.add(claim.launch_reference)
     for intent in intent_rows:
+        is_historical_fact = (
+            required_for_release
+            and latest_disconnect is not None
+            and not active_session_exists
+            and intent.launch_reference in historical_references
+            and intent.updated_at <= latest_disconnect
+        )
+        if is_historical_fact:
+            if intent.status in {
+                GuacamoleLaunchIntentStatus.PENDING,
+                GuacamoleLaunchIntentStatus.CONNECTED,
+            }:
+                intent.status = GuacamoleLaunchIntentStatus.EXPIRED
+            continue
         preserve_intent = preserve_committed_handoff and (
             intent.status == GuacamoleLaunchIntentStatus.CONNECTED
             or intent.launch_reference in committed_references
@@ -569,19 +654,25 @@ def _execute_provider_launch(
         }
         or persisted.status == GuacamoleLaunchIntentStatus.EXPIRED
         or (persisted is not None and persisted.expires_at <= _now())
+        or (lease_state is not None and lease_state.expected_end_at <= _now())
     )
     if should_revoke:
+        expired_by_lease = lease_state is not None and lease_state.expected_end_at <= _now()
         if persisted is not None:
             persisted.status = GuacamoleLaunchIntentStatus.EXPIRED
             _queue_revoke(
                 session,
                 lease_id=lease.id,
                 launch_reference=persisted.launch_reference,
-                reason="FORCE_RELEASED",
+                reason="LEASE_EXPIRED" if expired_by_lease else "FORCE_RELEASED",
                 force_requeue=True,
             )
         session.commit()
-        raise AppError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
+        raise AppError(
+            "LEASE_EXPIRED" if expired_by_lease else "GUACAMOLE_LAUNCH_EXPIRED",
+            "Workspace lease has expired" if expired_by_lease else "Guacamole launch has expired",
+            409,
+        )
     if persisted is None or persisted.status != GuacamoleLaunchIntentStatus.PENDING:
         raise AppError("GUACAMOLE_LAUNCH_STATE_LOST", "Guacamole launch state is unavailable", 503)
     _audit(
@@ -667,6 +758,7 @@ def launch_lease(
         lease = _locked_lease(session, lease_id)
         if lease.user_id != user_id:
             raise AppError("LEASE_FORBIDDEN", "Lease belongs to another user", 403)
+        _ensure_lease_not_expired(lease)
         if lease.status not in ACTIVE_LEASE_STATUSES:
             raise AppError("LEASE_NOT_ACTIVE", "Lease is no longer active", 409)
         instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
@@ -888,6 +980,7 @@ def authorize_launch_claim(
     if operation not in CLAIM_OPERATIONS:
         raise AppError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
     lease = _locked_lease(session, lease_id)
+    _ensure_lease_not_expired(lease)
     instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
     if instance is None:
         raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
@@ -994,6 +1087,7 @@ def commit_launch_claim(
     """Commit exactly one Gateway-created browser session digest."""
 
     lease = _locked_lease(session, lease_id)
+    _ensure_lease_not_expired(lease)
     intent = session.scalar(
         select(GuacamoleLaunchIntent)
         .where(
@@ -1055,6 +1149,12 @@ def record_connect_event(
     try:
         lease = _locked_lease(session, lease_id)
         actor_user_id = lease.user_id
+        # A tunnel event that belongs to an already fenced RELEASING handoff
+        # is still accepted so its disconnect event can provide the positive
+        # witness.  Any connect event for a lease that has not entered that
+        # release state is a new/late entry and must obey the expiry fence.
+        if lease.status != WorkspaceLeaseStatus.RELEASING:
+            _ensure_lease_not_expired(lease)
         instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
         if instance is None:
             raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
@@ -1251,6 +1351,7 @@ def record_disconnect_event(
     guacamole_session_id: str,
     disconnect_reason: str | None = None,
     source_ip: str | None = None,
+    proxmox_provider: ProxmoxProvider | None = None,
 ) -> GuacamoleDisconnectResult:
     """Close an authenticated Guacamole session and enter lease grace state."""
 
@@ -1295,11 +1396,16 @@ def record_disconnect_event(
             from app.workspaces.service import force_release_revoke_delivered
 
             if force_release_revoke_delivered(session, lease.id):
+                # Persist the positive disconnect witness before the common
+                # completion gate may roll back its read transaction to run a
+                # bounded Proxmox refresh outside all row locks.
+                session.commit()
                 completed = complete_release(
                     session,
                     lease.id,
                     actor_user_id=lease.user_id,
                     source_ip=source_ip,
+                    proxmox_provider=proxmox_provider,
                 )
             else:
                 session.commit()
@@ -1363,11 +1469,15 @@ def record_disconnect_event(
                 session.commit()
                 completed = lease
             else:
+                # See the delayed-connect branch above: completion may need
+                # to release this transaction before external status I/O.
+                session.commit()
                 completed = complete_release(
                     session,
                     lease.id,
                     actor_user_id=actor_user_id,
                     source_ip=source_ip,
+                    proxmox_provider=proxmox_provider,
                 )
         elif lease.status == WorkspaceLeaseStatus.IN_USE:
             completed = mark_disconnected(session, lease.id, actor_user_id=actor_user_id)

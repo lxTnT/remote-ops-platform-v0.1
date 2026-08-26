@@ -15,6 +15,7 @@ from uuid import uuid4
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from app.api.errors import AppError
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
 from app.db.models import GuacamoleRevokeOutbox, utcnow
@@ -25,6 +26,8 @@ from app.guacamole.provider import (
     GuacamoleProviderError,
     HttpGuacamoleGatewayProvider,
 )
+from app.proxmox.provider import HttpProxmoxProvider, ProxmoxProvider
+from app.workspaces.reuse import LeaseDirectoryCleaner
 from app.workspaces.service import expire_due_leases
 
 READY = "READY"
@@ -36,32 +39,55 @@ DEAD_LETTER = "DEAD_LETTER"
 logger = logging.getLogger(__name__)
 
 
-def _finalize_safe_no_session_releases(session: Session, *, now: datetime) -> int:
-    """Finish timed-out no-session releases whose revoke already succeeded.
+def _finalize_releasing_leases(
+    session: Session,
+    *,
+    now: datetime,
+    proxmox_provider: ProxmoxProvider | None = None,
+    directory_cleaner: LeaseDirectoryCleaner | None = None,
+) -> int:
+    """Run the common release completion gate for every safe RELEASING lease."""
 
-    A USER_DISCONNECT revoke can be delivered before the user is allowed to
-    release.  A later release therefore has no READY outbox row for the
-    normal delivery branch to revisit; this scan closes that explicit,
-    fail-closed state without manufacturing a disconnect witness.
-    """
-
-    from app.db.models import WorkspaceLease, WorkspaceLeaseStatus
-    from app.workspaces.service import (
-        complete_release,
-        force_release_revoke_delivered,
-        safe_no_session_release_eligible,
-    )
+    from app.db.models import RemoteSession, WorkspaceLease, WorkspaceLeaseStatus
+    from app.workspaces.service import complete_release
 
     finalized = 0
     leases = session.scalars(
         select(WorkspaceLease).where(WorkspaceLease.status == WorkspaceLeaseStatus.RELEASING)
     ).all()
     for lease in leases:
-        if not safe_no_session_release_eligible(session, lease, now=now):
+        sessions = session.scalars(
+            select(RemoteSession).where(RemoteSession.lease_id == lease.id)
+        ).all()
+        if any(remote_session.disconnected_at is None for remote_session in sessions):
             continue
-        if not force_release_revoke_delivered(session, lease.id):
+        disconnect_seen = any(
+            remote_session.disconnected_at is not None for remote_session in sessions
+        )
+        expiry_no_session_timeout = False
+        if lease.release_reason == "lease_expired":
+            release_started_at = lease.last_activity_at or lease.expected_end_at
+            expiry_no_session_timeout = (
+                release_started_at
+                + timedelta(seconds=get_settings().guacamole_disconnect_alert_seconds)
+                <= now
+            )
+        try:
+            complete_release(
+                session,
+                lease.id,
+                without_disconnect_witness=not disconnect_seen,
+                no_session_established=not disconnect_seen,
+                no_session_started_at=lease.last_activity_at or now,
+                allow_expiry_no_session=expiry_no_session_timeout,
+                proxmox_provider=proxmox_provider,
+                directory_cleaner=directory_cleaner,
+            )
+        except AppError:
+            # A pending revoke, delayed witness, PVE failure, binding drift,
+            # or cleanup error remains fail-closed for the next worker pass.
+            session.rollback()
             continue
-        complete_release(session, lease.id, without_disconnect_witness=True)
         finalized += 1
     if finalized:
         session.commit()
@@ -75,6 +101,8 @@ def run_revoke_once(
     settings: Settings,
     now: datetime | None = None,
     owner: str | None = None,
+    proxmox_provider: ProxmoxProvider | None = None,
+    directory_cleaner: LeaseDirectoryCleaner | None = None,
 ) -> GuacamoleRevokeOutbox | None:
     """Claim, deliver and persist one revoke command.
 
@@ -121,7 +149,12 @@ def run_revoke_once(
             attempt_number = row.attempts
 
     if row is None:
-        _finalize_safe_no_session_releases(session, now=current)
+        _finalize_releasing_leases(
+            session,
+            now=current,
+            proxmox_provider=proxmox_provider,
+            directory_cleaner=directory_cleaner,
+        )
         return None
 
     logger.info(
@@ -180,7 +213,12 @@ def run_revoke_once(
             reason,
             exc.reason.value,
         )
-        _finalize_safe_no_session_releases(session, now=utcnow())
+        _finalize_releasing_leases(
+            session,
+            now=utcnow(),
+            proxmox_provider=proxmox_provider,
+            directory_cleaner=directory_cleaner,
+        )
         return row
 
     except Exception as exc:
@@ -210,10 +248,14 @@ def run_revoke_once(
             reason,
             type(exc).__name__,
         )
-        _finalize_safe_no_session_releases(session, now=utcnow())
+        _finalize_releasing_leases(
+            session,
+            now=utcnow(),
+            proxmox_provider=proxmox_provider,
+            directory_cleaner=directory_cleaner,
+        )
         return row
     else:
-        completed_lease_id = None
         with session.begin():
             persisted = session.scalar(
                 select(GuacamoleRevokeOutbox).where(
@@ -228,47 +270,17 @@ def run_revoke_once(
                 persisted.delivered_at = current
                 persisted.lease_owner = None
                 persisted.lease_expires_at = None
-                completed_lease_id = persisted.lease_id
-        if completed_lease_id is not None:
-            from app.db.models import RemoteSession, WorkspaceLease, WorkspaceLeaseStatus
-            from app.workspaces.service import (
-                complete_release,
-                force_release_revoke_delivered,
-                safe_no_session_release_eligible,
-            )
-
-            lease = session.get(WorkspaceLease, completed_lease_id)
-            sessions = session.execute(
-                select(RemoteSession.id, RemoteSession.disconnected_at).where(
-                    RemoteSession.lease_id == completed_lease_id
-                )
-            ).all()
-            active_session = any(row.disconnected_at is None for row in sessions)
-            disconnect_seen = any(row.disconnected_at is not None for row in sessions)
-            no_session_established = (
-                lease is not None
-                and not active_session
-                and not disconnect_seen
-                and safe_no_session_release_eligible(session, lease, now=current)
-            )
-            if (
-                lease is not None
-                and lease.status == WorkspaceLeaseStatus.RELEASING
-                and not active_session
-                and (disconnect_seen or no_session_established)
-                and force_release_revoke_delivered(session, completed_lease_id)
-            ):
-                complete_release(
-                    session,
-                    completed_lease_id,
-                    without_disconnect_witness=no_session_established,
-                )
         logger.info(
             "GUACAMOLE_REVOKE_DELIVERED attempt=%s reason=%s",
             attempt_number,
             reason,
         )
-        _finalize_safe_no_session_releases(session, now=utcnow())
+        _finalize_releasing_leases(
+            session,
+            now=utcnow(),
+            proxmox_provider=proxmox_provider,
+            directory_cleaner=directory_cleaner,
+        )
         return row
 
 
@@ -278,6 +290,8 @@ def run_worker_iteration(
     *,
     settings: Settings,
     now: datetime | None = None,
+    proxmox_provider: ProxmoxProvider | None = None,
+    directory_cleaner: LeaseDirectoryCleaner | None = None,
 ) -> GuacamoleRevokeOutbox | None:
     """Run one bounded expiry-and-revoke worker iteration.
 
@@ -287,8 +301,23 @@ def run_worker_iteration(
     transactional and idempotent.
     """
 
-    expire_due_leases(session, now=now)
-    return run_revoke_once(session, provider, settings=settings, now=now)
+    if proxmox_provider is None and directory_cleaner is None:
+        expire_due_leases(session, now=now)
+        return run_revoke_once(session, provider, settings=settings, now=now)
+    expire_due_leases(
+        session,
+        now=now,
+        proxmox_provider=proxmox_provider,
+        directory_cleaner=directory_cleaner,
+    )
+    return run_revoke_once(
+        session,
+        provider,
+        settings=settings,
+        now=now,
+        proxmox_provider=proxmox_provider,
+        directory_cleaner=directory_cleaner,
+    )
 
 
 def run_scheduled_revoke_worker() -> None:
@@ -310,6 +339,7 @@ def run_scheduled_revoke_worker() -> None:
         try:
             settings = get_settings()
             provider = HttpGuacamoleGatewayProvider(settings)
+            proxmox_provider = HttpProxmoxProvider(settings)
             current = utcnow()
             with SessionLocal() as session:
                 should_scan = (
@@ -318,9 +348,15 @@ def run_scheduled_revoke_worker() -> None:
                     >= settings.workspace_expiry_scan_interval_seconds
                 )
                 if should_scan:
-                    expire_due_leases(session, now=current)
+                    expire_due_leases(session, now=current, proxmox_provider=proxmox_provider)
                     last_expiry_scan = current
-                run_revoke_once(session, provider, settings=settings, now=current)
+                run_revoke_once(
+                    session,
+                    provider,
+                    settings=settings,
+                    now=current,
+                    proxmox_provider=proxmox_provider,
+                )
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as exc:

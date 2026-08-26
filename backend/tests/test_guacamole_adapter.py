@@ -380,7 +380,7 @@ def test_failed_handoff_without_remote_session_can_start_safe_disconnect_timeout
     ) as client:
         released = client.post(f"/api/v1/leases/{lease_id}/release")
         assert released.status_code == 200, released.text
-        assert released.json()["status"] == "RELEASING"
+        assert released.json()["status"] == "RELEASED"
 
     with guacamole_db() as session:
         delivered = run_revoke_once(
@@ -1034,6 +1034,67 @@ def test_disconnect_then_release_completes_releasing_lease(guacamole_db) -> None
         )
         actions = session.scalars(select(AuditLog.action)).all()
         assert "GUACAMOLE_SESSION_DISCONNECTED" in actions
+
+
+def test_expired_active_rdp_is_revoked_and_finishes_as_expired(guacamole_db) -> None:
+    operator, _other, _admin, environment, instance = _seed(guacamole_db)
+    gateway = FakeGuacamoleProvider()
+    proxmox = FakeProxmoxProvider()
+    with _app(
+        guacamole_db,
+        user=operator,
+        provider=gateway,
+        proxmox_provider=proxmox,
+        event_authorized=True,
+    ) as client:
+        lease = _acquire(client, environment.id)
+        launch = _launch(client, str(lease["id"]), "expiry-active-launch").json()
+        connected = _connect(
+            client, launch, instance.guacamole_connection_id, "expiry-active-session"
+        )
+        assert connected.status_code == 200, connected.text
+
+        with guacamole_db() as session:
+            stored = session.get(WorkspaceLease, uuid.UUID(str(lease["id"])))
+            assert stored is not None
+            stored.started_at = utcnow() - timedelta(hours=2)
+            stored.expected_end_at = utcnow() - timedelta(seconds=1)
+            session.commit()
+
+        from app.tasks.guacamole_revoke import run_worker_iteration
+
+        with guacamole_db() as session:
+            run_worker_iteration(
+                session,
+                gateway,
+                settings=Settings(database_url="sqlite:///ignored"),
+                proxmox_provider=proxmox,
+            )
+            pending = session.get(WorkspaceLease, uuid.UUID(str(lease["id"])))
+            assert pending is not None and pending.status == WorkspaceLeaseStatus.RELEASING
+
+        disconnected = client.post(
+            "/api/v1/guacamole/events/disconnect",
+            json={
+                "lease_id": lease["id"],
+                "guacamole_session_id": "expiry-active-session",
+                "disconnect_reason": "timeout",
+            },
+        )
+        assert disconnected.status_code == 200, disconnected.text
+        assert disconnected.json()["status"] == "EXPIRED"
+
+    with guacamole_db() as session:
+        closed = session.get(WorkspaceLease, uuid.UUID(str(lease["id"])))
+        assert closed is not None and closed.status == WorkspaceLeaseStatus.EXPIRED
+        member = session.get(WorkspaceInstance, instance.id)
+        assert member is not None and member.status == WorkspaceInstanceStatus.AVAILABLE
+        revoke = session.scalar(
+            select(GuacamoleRevokeOutbox).where(
+                GuacamoleRevokeOutbox.lease_id == uuid.UUID(str(lease["id"]))
+            )
+        )
+        assert revoke is not None and revoke.status == "SUCCEEDED"
 
 
 @pytest.mark.parametrize("iteration", range(20))
