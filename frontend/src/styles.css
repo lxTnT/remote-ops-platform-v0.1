@@ -421,6 +421,63 @@ h3 {
   color: #86502b;
   background: #ffede0;
 }
+.resource-checklist-list {
+  display: grid;
+  gap: 12px;
+}
+.resource-checklist-card {
+  padding: 14px 16px;
+  border: 1px solid #e3ece9;
+  border-radius: 10px;
+  background: #fbfdfc;
+}
+.resource-checklist-card .card-topline {
+  margin-bottom: 6px;
+}
+.resource-checklist {
+  display: grid;
+  gap: 6px;
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.resource-checklist li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  color: #38545f;
+  font-size: 0.8rem;
+}
+
+.resource-checklist-members {
+  display: grid;
+  gap: 0.35rem;
+  margin: 0.75rem 0 0;
+  padding: 0.75rem 0 0;
+  border-top: 1px solid var(--border-subtle);
+  list-style: none;
+}
+
+.resource-checklist-members li {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.resource-checklist .check-pass > span:first-child {
+  color: #17645e;
+}
+.resource-checklist .check-fail > span:first-child {
+  color: #a12622;
+  font-weight: 800;
+}
+.resource-checklist-members .check-pass > span:first-child {
+  color: #17645e;
+}
+.resource-checklist-members .check-fail > span:first-child {
+  color: #a12622;
+  font-weight: 800;
+}
 .compact-details,
 .data-list {
   margin: 0;

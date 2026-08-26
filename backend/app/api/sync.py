@@ -207,7 +207,12 @@ def get_hospital(
     return HospitalDetailResponse(
         **base.model_dump(),
         remote_environments=[
-            remote_environment_response(environment) for environment in environments
+            remote_environment_response(
+                environment,
+                session,
+                include_evaluation=user.role == UserRole.ADMIN,
+            )
+            for environment in environments
         ],
     )
 

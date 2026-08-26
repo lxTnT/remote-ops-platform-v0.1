@@ -29,10 +29,8 @@ from app.db.models import (
     GuacamoleLaunchIntent,
     GuacamoleLaunchIntentStatus,
     GuacamoleRevokeOutbox,
-    Hospital,
     ProxmoxStatus,
     RemoteEnvironment,
-    RemoteEnvironmentStatus,
     RemoteSession,
     User,
     UserRole,
@@ -50,6 +48,13 @@ from app.db.models import (
 )
 from app.proxmox.provider import PROXMOX_CALL_TIMEOUT_MAX_SECONDS, ProxmoxProvider
 from app.proxmox.service import refresh_workspace_instance
+from app.workspaces.resource_evaluator import (
+    RemoteEnvironmentEvaluation,
+    evaluate_remote_environment,
+)
+from app.workspaces.resource_evaluator import (
+    instance_has_active_facts as evaluate_instance_has_active_facts,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +63,6 @@ TERMINAL_LEASE_STATUSES = {
     WorkspaceLeaseStatus.FORCE_RELEASED,
     WorkspaceLeaseStatus.EXPIRED,
 }
-ALLOCATABLE_INSTANCE_STATUSES = {WorkspaceInstanceStatus.AVAILABLE}
 PROTECTED_INSTANCE_STATUSES = {
     WorkspaceInstanceStatus.MAINTENANCE,
     WorkspaceInstanceStatus.OFFLINE,
@@ -323,38 +327,31 @@ def _normalize_end(value: datetime) -> datetime:
     return value
 
 
-def _environment_for_acquisition(session: Session, environment_id: UUID) -> RemoteEnvironment:
-    environment = session.scalar(
-        select(RemoteEnvironment)
-        .join(Hospital, Hospital.id == RemoteEnvironment.hospital_id)
-        .where(
-            RemoteEnvironment.id == environment_id,
-            RemoteEnvironment.status == RemoteEnvironmentStatus.ENABLED,
-            Hospital.enabled.is_(True),
-            Hospital.feishu_record_id.is_not(None),
-        )
+def _environment_for_acquisition(
+    session: Session,
+    environment_id: UUID,
+    *,
+    for_update: bool = False,
+) -> tuple[RemoteEnvironment, RemoteEnvironmentEvaluation]:
+    evaluation = evaluate_remote_environment(
+        session,
+        environment_id,
+        for_update=for_update,
     )
-    if environment is None:
+    hard_error = evaluation.hard_error_code
+    if hard_error is not None:
+        status_code = 404 if hard_error == "REMOTE_ENVIRONMENT_NOT_FOUND" else 422
+        raise AppError(
+            hard_error,
+            ACQUISITION_ERROR_MESSAGES[hard_error],
+            status_code=status_code,
+        )
+    environment = session.get(RemoteEnvironment, environment_id)
+    if environment is None:  # pragma: no cover - evaluator already guards this path
         raise AppError(
             "REMOTE_ENVIRONMENT_NOT_FOUND", "Remote environment is not available", status_code=404
         )
-    if environment.workspace_policy == WorkspacePolicy.POOL:
-        pool = session.scalar(
-            select(WorkspacePool).where(
-                WorkspacePool.id == environment.workspace_pool_id, WorkspacePool.enabled.is_(True)
-            )
-        )
-        if pool is None:
-            raise AppError(
-                "WORKSPACE_POOL_INVALID", "Workspace pool is unavailable", status_code=422
-            )
-        if not pool.compatibility_key:
-            raise AppError(
-                "WORKSPACE_COMPATIBILITY_UNAVAILABLE",
-                "Workspace pool compatibility is not configured",
-                status_code=422,
-            )
-    return environment
+    return environment, evaluation
 
 
 def _proxmox_status_is_allocatable(
@@ -376,34 +373,19 @@ def _proxmox_status_is_allocatable(
 
 
 def _candidate_instances(
-    session: Session, environment: RemoteEnvironment, *, for_update: bool = True
+    session: Session,
+    environment: RemoteEnvironment,
+    *,
+    candidate_ids: tuple[UUID, ...],
+    for_update: bool = True,
 ) -> list[WorkspaceInstance]:
-    query = select(WorkspaceInstance).where(
-        WorkspaceInstance.status.in_(ALLOCATABLE_INSTANCE_STATUSES)
-    )
-    if environment.workspace_policy == WorkspacePolicy.DEDICATED:
-        query = query.where(WorkspaceInstance.dedicated_environment_id == environment.id)
-    else:
-        query = (
-            query.where(WorkspaceInstance.pool_id == environment.workspace_pool_id)
-            .join(WorkspacePool, WorkspacePool.id == WorkspaceInstance.pool_id)
-            .where(
-                WorkspacePool.enabled.is_(True),
-                WorkspacePool.compatibility_key.is_not(None),
-                WorkspaceInstance.compatibility_key == WorkspacePool.compatibility_key,
-                WorkspaceInstance.reuse_status == WorkspaceReuseStatus.READY,
-            )
-        )
+    del environment
+    query = select(WorkspaceInstance).where(WorkspaceInstance.id.in_(candidate_ids))
     statement = query.order_by(WorkspaceInstance.id)
     # The row lock is part of the same transaction as lease and slot writes.
     if for_update:
         statement = statement.with_for_update()
     return list(session.scalars(statement).all())
-
-
-def _snapshot_is_fresh(instance: WorkspaceInstance, *, now: datetime, max_age_seconds: int) -> bool:
-    synced_at = instance.proxmox_last_synced_at
-    return synced_at is not None and synced_at >= now - timedelta(seconds=max_age_seconds)
 
 
 def _has_safe_candidate(
@@ -413,15 +395,9 @@ def _has_safe_candidate(
     now: datetime,
     max_age_seconds: int,
 ) -> bool:
-    environment = _environment_for_acquisition(session, environment_id)
-    return any(
-        _proxmox_status_is_allocatable(
-            instance,
-            now=now,
-            max_age_seconds=max_age_seconds,
-        )
-        for instance in _candidate_instances(session, environment, for_update=False)
-    )
+    _environment, evaluation = _environment_for_acquisition(session, environment_id)
+    del now, max_age_seconds
+    return evaluation.requestable
 
 
 def acquire_lease_with_on_demand_refresh(
@@ -513,23 +489,20 @@ def acquire_lease_with_on_demand_refresh(
                 )
 
     try:
-        environment = _environment_for_acquisition(session, environment_id)
-        now = _now()
-        candidates = _candidate_instances(session, environment, for_update=False)
+        environment, evaluation = _environment_for_acquisition(session, environment_id)
+        candidates = _candidate_instances(
+            session,
+            environment,
+            candidate_ids=evaluation.member_instance_ids,
+            for_update=False,
+        )
     except AppError as error:
         return persist_preflight_error(error)
     except Exception:
         if retry_acquisition_id is not None:
             _restore_retryable_acquisition(session, retry_acquisition_id)
         raise
-    if any(
-        _proxmox_status_is_allocatable(
-            candidate,
-            now=now,
-            max_age_seconds=settings.proxmox_snapshot_max_age_seconds,
-        )
-        for candidate in candidates
-    ):
+    if evaluation.requestable:
         session.rollback()
         return acquire_lease(
             session,
@@ -543,15 +516,12 @@ def acquire_lease_with_on_demand_refresh(
             _retry_acquisition_id=retry_acquisition_id,
         )
 
+    refreshable_ids = set(evaluation.refreshable_instance_ids)
     refresh_limit = 1 if environment.workspace_policy == WorkspacePolicy.DEDICATED else 2
     refresh_targets = [
         (candidate.id, candidate.proxmox_node, candidate.proxmox_vm_id)
         for candidate in candidates
-        if not _snapshot_is_fresh(
-            candidate,
-            now=now,
-            max_age_seconds=settings.proxmox_snapshot_max_age_seconds,
-        )
+        if candidate.id in refreshable_ids
     ][:refresh_limit]
     # End the read-only discovery transaction before any external I/O.
     session.rollback()
@@ -611,24 +581,6 @@ def acquire_lease_with_on_demand_refresh(
     )
 
 
-def _matching_instances(
-    session: Session, environment: RemoteEnvironment
-) -> list[WorkspaceInstance]:
-    query = select(WorkspaceInstance)
-    if environment.workspace_policy == WorkspacePolicy.DEDICATED:
-        query = query.where(WorkspaceInstance.dedicated_environment_id == environment.id)
-    else:
-        query = (
-            query.where(WorkspaceInstance.pool_id == environment.workspace_pool_id)
-            .join(WorkspacePool, WorkspacePool.id == WorkspaceInstance.pool_id)
-            .where(
-                WorkspacePool.compatibility_key.is_not(None),
-                WorkspaceInstance.compatibility_key == WorkspacePool.compatibility_key,
-            )
-        )
-    return list(session.scalars(query).all())
-
-
 def _free_instance(session: Session, instance: WorkspaceInstance) -> None:
     session.execute(
         delete(WorkspaceLeaseSlot).where(WorkspaceLeaseSlot.workspace_instance_id == instance.id)
@@ -647,52 +599,7 @@ def _free_instance(session: Session, instance: WorkspaceInstance) -> None:
 def instance_has_active_facts(session: Session, instance_id: UUID) -> bool:
     """Return whether a member has any fact that makes rebinding unsafe."""
 
-    if (
-        session.scalar(
-            select(WorkspaceLeaseSlot.workspace_instance_id).where(
-                WorkspaceLeaseSlot.workspace_instance_id == instance_id
-            )
-        )
-        is not None
-    ):
-        return True
-    if (
-        session.scalar(
-            select(RemoteSession.id)
-            .join(WorkspaceLease, WorkspaceLease.id == RemoteSession.lease_id)
-            .where(
-                WorkspaceLease.workspace_instance_id == instance_id,
-                RemoteSession.disconnected_at.is_(None),
-            )
-        )
-        is not None
-    ):
-        return True
-    if (
-        session.scalar(
-            select(GuacamoleLaunchIntent.id)
-            .join(WorkspaceLease, WorkspaceLease.id == GuacamoleLaunchIntent.lease_id)
-            .where(
-                WorkspaceLease.workspace_instance_id == instance_id,
-                GuacamoleLaunchIntent.status.in_(
-                    (GuacamoleLaunchIntentStatus.PENDING, GuacamoleLaunchIntentStatus.CONNECTED)
-                ),
-            )
-        )
-        is not None
-    ):
-        return True
-    return (
-        session.scalar(
-            select(GuacamoleLaunchClaim.id)
-            .join(WorkspaceLease, WorkspaceLease.id == GuacamoleLaunchClaim.lease_id)
-            .where(
-                WorkspaceLease.workspace_instance_id == instance_id,
-                GuacamoleLaunchClaim.state.in_(("COMMITTED", "CONSUMED")),
-            )
-        )
-        is not None
-    )
+    return evaluate_instance_has_active_facts(session, instance_id)
 
 
 def verify_workspace_reuse(
@@ -865,8 +772,16 @@ def acquire_lease(
             acquisition_record_new = True
         if _preflight_error is not None:
             raise _preflight_error
-        environment = _environment_for_acquisition(session, environment_id)
-        candidates = _candidate_instances(session, environment)
+        environment, evaluation = _environment_for_acquisition(
+            session,
+            environment_id,
+            for_update=True,
+        )
+        candidates = _candidate_instances(
+            session,
+            environment,
+            candidate_ids=evaluation.candidate_instance_ids,
+        )
         instances_by_id = {candidate.id: candidate for candidate in candidates}
         orphan_sessions = _active_sessions_on_instances(session, candidates)
         if orphan_sessions:
@@ -893,14 +808,9 @@ def acquire_lease(
                 "Workspace session state requires administrator review",
                 status_code=409,
             )
+        safe_instance_ids = set(evaluation.safe_instance_ids)
         safe_candidates = [
-            candidate
-            for candidate in candidates
-            if _proxmox_status_is_allocatable(
-                candidate,
-                now=now,
-                max_age_seconds=settings.proxmox_snapshot_max_age_seconds,
-            )
+            candidate for candidate in candidates if candidate.id in safe_instance_ids
         ]
         selected = None
         for candidate in safe_candidates:
@@ -915,29 +825,11 @@ def acquire_lease(
                 selected = candidate
                 break
         if selected is None:
-            if candidates and not safe_candidates:
-                raise AppError(
-                    "VM_EXTERNAL_STATUS_UNSAFE",
-                    "Workspace external status is not currently safe",
-                    status_code=409,
-                )
-            matching = _matching_instances(session, environment)
-            if not matching:
-                error = AppError(
-                    "WORKSPACE_INCOMPATIBLE",
-                    "No compatible workspace instance is configured",
-                    status_code=409,
-                )
-            else:
-                code = (
-                    "VM_OFFLINE"
-                    if all(item.status == WorkspaceInstanceStatus.OFFLINE for item in matching)
-                    else "WORKSPACE_BUSY"
-                )
-                error = AppError(
-                    code, "No workspace instance is currently available", status_code=409
-                )
-            raise error
+            code = evaluation.acquisition_error_code
+            message = ACQUISITION_ERROR_MESSAGES.get(
+                code, "No workspace instance is currently available"
+            )
+            raise AppError(code, message, status_code=409)
 
         lease = WorkspaceLease(
             workspace_instance_id=selected.id,

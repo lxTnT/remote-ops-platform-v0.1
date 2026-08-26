@@ -265,12 +265,19 @@ def test_instance_rebind_rejects_active_lease_facts(fe009_context) -> None:
         session.commit()
 
     with _client(factory, admin, admin) as client:
-        response = client.patch(
-            f"/api/v1/workspace-instances/{instance_id}",
-            json={"pool_id": str(pool_id), "compatibility_key": "compat"},
-        )
-        assert response.status_code == 409
-        assert response.json()["error"]["code"] == "WORKSPACE_IN_USE"
+        for payload in (
+            {"pool_id": str(pool_id), "compatibility_key": "compat"},
+            {"proxmox_node": "redacted-node-rebind"},
+            {"proxmox_vm_id": 9004},
+            {"guacamole_connection_id": "connection-rebind"},
+            {"compatibility_key": "compat-rebind"},
+        ):
+            response = client.patch(
+                f"/api/v1/workspace-instances/{instance_id}",
+                json=payload,
+            )
+            assert response.status_code == 409
+            assert response.json()["error"]["code"] == "WORKSPACE_IN_USE"
 
 
 def test_instance_patch_preserves_protected_nulls_and_audits_only_replacements(
@@ -641,6 +648,7 @@ def test_pool_release_requires_reuse_verification_before_reallocation(fe009_cont
             proxmox_node="redacted-node",
             proxmox_vm_id=9004,
             vm_name="redacted-vm-4",
+            guacamole_connection_id="guac-pool-release",
             compatibility_key="compat",
             status=WorkspaceInstanceStatus.AVAILABLE,
             proxmox_status=ProxmoxStatus.RUNNING,
@@ -664,7 +672,11 @@ def test_pool_release_requires_reuse_verification_before_reallocation(fe009_cont
             json={"idempotency_key": "pool-release-b", "reason": "应等待清理"},
         )
         assert blocked.status_code == 409
-        assert blocked.json()["error"]["code"] in {"WORKSPACE_BUSY", "VM_EXTERNAL_STATUS_UNSAFE"}
+        assert blocked.json()["error"]["code"] in {
+            "WORKSPACE_BUSY",
+            "VM_EXTERNAL_STATUS_UNSAFE",
+            "WORKSPACE_INCOMPATIBLE",
+        }
 
         verified = client.post(
             f"/api/v1/workspace-instances/{released.json()['workspace_instance_id']}/reuse-verifications",

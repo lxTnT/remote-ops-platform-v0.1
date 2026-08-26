@@ -590,14 +590,15 @@ def test_same_key_retry_after_expiry_is_rejected_without_provider_call(guacamole
 
 def test_launch_rejects_missing_mapping_without_calling_provider(guacamole_db) -> None:
     operator, _other, _admin, environment, instance = _seed(guacamole_db)
+    provider = FakeGuacamoleProvider()
+    with _app(guacamole_db, user=operator, provider=provider) as client:
+        lease = _acquire(client, environment.id)
     with guacamole_db() as session:
         item = session.get(WorkspaceInstance, instance.id)
         assert item is not None
         item.guacamole_connection_id = None
         session.commit()
-    provider = FakeGuacamoleProvider()
     with _app(guacamole_db, user=operator, provider=provider) as client:
-        lease = _acquire(client, environment.id)
         rejected = _launch(client, str(lease["id"]))
         assert rejected.status_code == 503
         assert rejected.json()["error"]["code"] == "GUACAMOLE_NOT_CONFIGURED"

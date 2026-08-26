@@ -39,6 +39,8 @@ const operatorHospital = {
       workspace_policy: 'DEDICATED' as const,
       status: 'ENABLED' as const,
       instructions: null,
+      computed_state: 'READY' as const,
+      requestable: true,
     },
   ],
 }

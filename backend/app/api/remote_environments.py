@@ -30,11 +30,44 @@ from app.db.models import (
     WorkspacePolicy,
     WorkspacePool,
 )
+from app.workspaces.resource_evaluator import (
+    RemoteEnvironmentEvaluation,
+    ResourceComputedState,
+    evaluate_remote_environment,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["remote-environments"])
 DBSession = Annotated[Session, Depends(get_db)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
 AdminUser = Annotated[User, Depends(require_admin)]
+
+
+class ResourceCheckResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    key: str
+    passed: bool
+    reason_code: str | None
+
+
+class ResourceMemberEvaluationResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    instance_id: UUID
+    safe: bool
+    reason_codes: list[str]
+
+
+class RemoteEnvironmentEvaluationResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    computed_state: ResourceComputedState
+    requestable: bool
+    reason_codes: list[str]
+    checks: list[ResourceCheckResponse]
+    members: list[ResourceMemberEvaluationResponse]
+    member_count: int
+    safe_member_count: int
 
 
 class RemoteEnvironmentResponse(BaseModel):
@@ -54,6 +87,9 @@ class RemoteEnvironmentResponse(BaseModel):
     instructions: str | None
     vpn_entry_configured: bool
     bastion_configured: bool
+    computed_state: str
+    requestable: bool
+    evaluation: RemoteEnvironmentEvaluationResponse | None = None
 
 
 class RemoteEnvironmentCreate(BaseModel):
@@ -114,7 +150,49 @@ def _source_ip(request: Request) -> str | None:
     return request.client.host if request.client is not None else None
 
 
-def remote_environment_response(environment: RemoteEnvironment) -> RemoteEnvironmentResponse:
+def _evaluation_response(
+    evaluation: RemoteEnvironmentEvaluation,
+) -> RemoteEnvironmentEvaluationResponse:
+    return RemoteEnvironmentEvaluationResponse(
+        computed_state=evaluation.computed_state,
+        requestable=evaluation.requestable,
+        reason_codes=list(evaluation.reason_codes),
+        checks=[
+            ResourceCheckResponse(
+                key=check.key,
+                passed=check.passed,
+                reason_code=check.reason_code,
+            )
+            for check in evaluation.checks
+        ],
+        members=[
+            ResourceMemberEvaluationResponse(
+                instance_id=member.instance_id,
+                safe=member.safe,
+                reason_codes=list(member.reason_codes),
+            )
+            for member in evaluation.members
+        ],
+        member_count=len(evaluation.members),
+        safe_member_count=len(evaluation.safe_instance_ids),
+    )
+
+
+def remote_environment_response(
+    environment: RemoteEnvironment,
+    session: Session | None = None,
+    *,
+    include_evaluation: bool = False,
+) -> RemoteEnvironmentResponse:
+    evaluation = (
+        evaluate_remote_environment(session, environment.id) if session is not None else None
+    )
+    requestable = evaluation.requestable if evaluation is not None else False
+    computed_state = (
+        evaluation.computed_state.value
+        if include_evaluation and evaluation is not None
+        else ("AVAILABLE" if requestable else "UNAVAILABLE")
+    )
     return RemoteEnvironmentResponse(
         id=environment.id,
         hospital_id=environment.hospital_id,
@@ -128,6 +206,9 @@ def remote_environment_response(environment: RemoteEnvironment) -> RemoteEnviron
         instructions=environment.instructions,
         vpn_entry_configured=bool(environment.vpn_entry),
         bastion_configured=bool(environment.bastion_url),
+        computed_state=computed_state,
+        requestable=requestable,
+        evaluation=_evaluation_response(evaluation) if include_evaluation and evaluation else None,
     )
 
 
@@ -274,7 +355,14 @@ def list_remote_environments(
     environments = session.scalars(
         query.order_by(RemoteEnvironment.name, RemoteEnvironment.id).offset(offset).limit(limit)
     ).all()
-    return [remote_environment_response(environment) for environment in environments]
+    return [
+        remote_environment_response(
+            environment,
+            session,
+            include_evaluation=user.role.value == "ADMIN",
+        )
+        for environment in environments
+    ]
 
 
 @router.post(
@@ -300,6 +388,15 @@ def create_remote_environment(
     session.add(environment)
     try:
         session.flush()
+        if payload.status == RemoteEnvironmentStatus.ENABLED:
+            evaluation = evaluate_remote_environment(session, environment.id, for_update=True)
+            if not evaluation.requestable:
+                session.rollback()
+                raise AppError(
+                    "REMOTE_ENVIRONMENT_NOT_READY",
+                    "Remote environment configuration is not ready to enable",
+                    status_code=409,
+                )
         _audit(
             session,
             request,
@@ -316,7 +413,7 @@ def create_remote_environment(
             "Remote environment could not be created",
             status_code=409,
         ) from exc
-    return remote_environment_response(environment)
+    return remote_environment_response(environment, session, include_evaluation=True)
 
 
 @router.patch(
@@ -341,6 +438,7 @@ def update_remote_environment(
             "REMOTE_ENVIRONMENT_NOT_FOUND", "Remote environment not found", status_code=404
         )
 
+    previous_status = environment.status
     updates: dict[str, Any] = payload.model_dump(exclude_unset=True)
     policy = updates.get("workspace_policy", environment.workspace_policy)
     pool_id = updates.get("workspace_pool_id", environment.workspace_pool_id)
@@ -357,6 +455,18 @@ def update_remote_environment(
         setattr(environment, key, value)
     try:
         session.flush()
+        requires_enable_gate = previous_status != RemoteEnvironmentStatus.ENABLED or any(
+            field in updates for field in ("workspace_policy", "workspace_pool_id")
+        )
+        if environment.status == RemoteEnvironmentStatus.ENABLED and requires_enable_gate:
+            evaluation = evaluate_remote_environment(session, environment.id, for_update=True)
+            if not evaluation.requestable:
+                session.rollback()
+                raise AppError(
+                    "REMOTE_ENVIRONMENT_NOT_READY",
+                    "Remote environment configuration is not ready to enable",
+                    status_code=409,
+                )
         _audit(
             session,
             request,
@@ -373,13 +483,16 @@ def update_remote_environment(
             "Remote environment could not be updated",
             status_code=409,
         ) from exc
-    return remote_environment_response(environment)
+    return remote_environment_response(environment, session, include_evaluation=True)
 
 
 __all__ = [
+    "RemoteEnvironmentEvaluationResponse",
     "RemoteEnvironmentCreate",
     "RemoteEnvironmentPatch",
     "RemoteEnvironmentResponse",
+    "ResourceCheckResponse",
+    "ResourceMemberEvaluationResponse",
     "remote_environment_response",
     "router",
     "visible_environments",

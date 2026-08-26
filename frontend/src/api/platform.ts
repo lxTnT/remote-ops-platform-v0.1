@@ -18,6 +18,8 @@ export type SyncRunStatus =
 
 export type RemoteEnvironmentStatus =
   'CONFIGURING' | 'ENABLED' | 'MAINTENANCE' | 'DISABLED'
+export type RemoteEnvironmentComputedState =
+  'READY' | 'UNAVAILABLE' | 'CONFIGURATION_ERROR' | 'DISABLED' | 'AVAILABLE'
 
 export type EnvironmentType =
   'PRODUCTION' | 'TEST' | 'DISASTER_RECOVERY' | 'OTHER'
@@ -105,6 +107,31 @@ export interface RemoteEnvironment {
   vpn_entry_configured?: boolean | null
   bastion_configured?: boolean | null
   credential_configured?: boolean | null
+  computed_state?: RemoteEnvironmentComputedState
+  requestable?: boolean
+  evaluation?: RemoteEnvironmentEvaluation | null
+}
+
+export interface WorkspaceResourceCheck {
+  key: string
+  passed: boolean
+  reason_code: string | null
+}
+
+export interface WorkspaceResourceMemberEvaluation {
+  instance_id: string
+  safe: boolean
+  reason_codes: string[]
+}
+
+export interface RemoteEnvironmentEvaluation {
+  computed_state: Exclude<RemoteEnvironmentComputedState, 'AVAILABLE'>
+  requestable: boolean
+  reason_codes: string[]
+  checks: WorkspaceResourceCheck[]
+  members: WorkspaceResourceMemberEvaluation[]
+  member_count: number
+  safe_member_count: number
 }
 
 export interface WorkspaceInstance {

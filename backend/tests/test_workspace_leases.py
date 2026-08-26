@@ -122,6 +122,7 @@ def _seed(
                 proxmox_node="redacted-node",
                 proxmox_vm_id=2000 + int(uuid.uuid4().hex[:4], 16),
                 vm_name="redacted-workspace-2",
+                guacamole_connection_id="redacted-guacamole-id-2",
                 compatibility_key="synthetic-compatible",
                 status=WorkspaceInstanceStatus.AVAILABLE,
                 proxmox_status=ProxmoxStatus.RUNNING,
@@ -619,7 +620,7 @@ def test_fresh_running_snapshot_skips_provider_during_acquisition(workspace_db) 
 
 
 @pytest.mark.parametrize("status", [ProxmoxStatus.STOPPED, ProxmoxStatus.UNKNOWN])
-def test_fresh_unsafe_snapshot_is_not_refreshed_or_allocated(workspace_db, status) -> None:
+def test_fresh_unsafe_snapshot_is_refreshed_before_allocation(workspace_db, status) -> None:
     operator, admin, environment, instance, _ = _seed(workspace_db)
     with workspace_db() as session:
         stored = session.get(WorkspaceInstance, instance.id)
@@ -654,8 +655,9 @@ def test_fresh_unsafe_snapshot_is_not_refreshed_or_allocated(workspace_db, statu
                 "reason": "unsafe snapshot",
             },
         )
-    assert response.status_code == 409
-    assert response.json()["error"]["code"] == "VM_EXTERNAL_STATUS_UNSAFE"
+    assert response.status_code == 201
+    assert response.json()["workspace_instance_id"] == str(instance.id)
+    assert provider.calls == [(instance.proxmox_node, instance.proxmox_vm_id)]
 
 
 @pytest.mark.parametrize(

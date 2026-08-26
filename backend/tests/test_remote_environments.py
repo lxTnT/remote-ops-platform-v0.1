@@ -18,14 +18,20 @@ from app.db.models import (
     AuditLog,
     EnvironmentType,
     Hospital,
+    ProxmoxStatus,
     RemoteEnvironment,
     RemoteEnvironmentStatus,
     User,
     UserRole,
+    WorkspaceInstance,
+    WorkspaceInstanceStatus,
     WorkspacePolicy,
     WorkspacePool,
+    WorkspaceReuseStatus,
+    utcnow,
 )
 from app.main import create_app
+from app.workspaces.service import acquire_lease
 
 
 @pytest.fixture
@@ -98,7 +104,7 @@ def _payload(hospital_id: uuid.UUID, **overrides: object) -> dict[str, object]:
         "vpn_entry": "https://redacted.invalid/vpn",
         "bastion_url": "https://redacted.invalid/bastion",
         "workspace_policy": "DEDICATED",
-        "status": "ENABLED",
+        "status": "CONFIGURING",
         "instructions": "脱敏说明",
     }
     result.update(overrides)
@@ -213,6 +219,113 @@ def test_admin_create_patch_audit_and_write_only_fields(remote_context) -> None:
             "REMOTE_ENVIRONMENT_UPDATED",
         }
         assert all("redacted.invalid" not in str(item.change_summary) for item in audit)
+
+
+def test_environment_enable_requires_a_safe_resource_member(remote_context) -> None:
+    factory, hospital, _operator, admin = remote_context
+    with _client(factory, user=admin, admin=admin) as client:
+        created = client.post("/api/v1/remote-environments", json=_payload(hospital.id))
+        assert created.status_code == 201
+        environment_id = created.json()["id"]
+
+        blocked = client.patch(
+            f"/api/v1/remote-environments/{environment_id}",
+            json={"status": "ENABLED"},
+        )
+        assert blocked.status_code == 409
+        assert blocked.json()["error"]["code"] == "REMOTE_ENVIRONMENT_NOT_READY"
+
+    with factory() as session:
+        instance = WorkspaceInstance(
+            id=uuid.uuid4(),
+            dedicated_environment_id=uuid.UUID(environment_id),
+            proxmox_node="redacted-node",
+            proxmox_vm_id=1801,
+            vm_name="脱敏工作空间",
+            guacamole_connection_id="connection-redacted-1801",
+            status=WorkspaceInstanceStatus.AVAILABLE,
+            reuse_status=WorkspaceReuseStatus.READY,
+            proxmox_status=ProxmoxStatus.RUNNING,
+            proxmox_last_synced_at=utcnow(),
+        )
+        session.add(instance)
+        session.commit()
+
+    with _client(factory, user=admin, admin=admin) as client:
+        enabled = client.patch(
+            f"/api/v1/remote-environments/{environment_id}",
+            json={"status": "ENABLED"},
+        )
+        assert enabled.status_code == 200
+        body = enabled.json()
+        assert body["status"] == "ENABLED"
+        assert body["computed_state"] == "READY"
+        assert body["requestable"] is True
+        assert body["evaluation"]["safe_member_count"] == 1
+
+
+def test_enabled_external_fault_is_visible_to_admin_but_redacted_for_operator(
+    remote_context,
+) -> None:
+    factory, hospital, operator, admin = remote_context
+    with factory() as session:
+        environment = RemoteEnvironment(
+            id=uuid.uuid4(),
+            hospital_id=hospital.id,
+            name="脱敏动态故障环境",
+            environment_type=EnvironmentType.PRODUCTION,
+            workspace_policy=WorkspacePolicy.DEDICATED,
+            status=RemoteEnvironmentStatus.ENABLED,
+        )
+        instance = WorkspaceInstance(
+            id=uuid.uuid4(),
+            dedicated_environment_id=environment.id,
+            proxmox_node="redacted-node",
+            proxmox_vm_id=1802,
+            vm_name="脱敏状态异常工作空间",
+            guacamole_connection_id="connection-redacted-1802",
+            status=WorkspaceInstanceStatus.AVAILABLE,
+            reuse_status=WorkspaceReuseStatus.READY,
+            proxmox_status=ProxmoxStatus.STOPPED,
+            proxmox_last_synced_at=utcnow(),
+        )
+        session.add_all([environment, instance])
+        session.commit()
+
+        with pytest.raises(AppError) as error:
+            acquire_lease(
+                session,
+                environment_id=environment.id,
+                user_id=operator.id,
+                reason="脱敏动态状态验证",
+                idempotency_key="fe012-dynamic-fault",
+            )
+        assert error.value.code == "VM_EXTERNAL_STATUS_UNSAFE"
+
+    with _client(factory, user=admin, admin=admin) as client:
+        response = client.get(
+            "/api/v1/remote-environments",
+            params={"hospital_id": str(hospital.id)},
+        )
+        assert response.status_code == 200
+        body = response.json()[0]
+        assert body["status"] == "ENABLED"
+        assert body["computed_state"] == "UNAVAILABLE"
+        assert body["requestable"] is False
+        assert body["evaluation"]["reason_codes"]
+        assert "INSTANCE_PROXMOX_NOT_RUNNING" in body["evaluation"]["reason_codes"]
+
+    with _client(factory, user=operator, admin=admin) as client:
+        response = client.get(
+            "/api/v1/remote-environments",
+            params={"hospital_id": str(hospital.id)},
+        )
+        assert response.status_code == 200
+        body = response.json()[0]
+        assert body["status"] == "ENABLED"
+        assert body["computed_state"] == "UNAVAILABLE"
+        assert body["requestable"] is False
+        assert body["evaluation"] is None
 
 
 def test_validation_conflict_pool_and_operator_permissions(remote_context) -> None:

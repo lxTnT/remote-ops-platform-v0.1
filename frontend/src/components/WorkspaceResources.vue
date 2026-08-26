@@ -91,6 +91,28 @@ const proxmoxStatusLabels: Record<string, string> = {
   UNKNOWN: '状态待确认',
   ERROR: '读取失败',
 }
+const resourceStateLabels: Record<string, string> = {
+  READY: '可申请',
+  AVAILABLE: '可申请',
+  UNAVAILABLE: '暂不可申请',
+  CONFIGURATION_ERROR: '配置异常',
+  DISABLED: '未启用',
+}
+const resourceCheckLabels: Record<string, string> = {
+  HOSPITAL_SOURCE: '医院主数据已同步且启用',
+  ENVIRONMENT_ENABLED: '环境已启用',
+  WORKSPACE_POLICY_BINDING: '工作空间策略绑定正确',
+  POOL_ENABLED: '共享池已启用',
+  POOL_COMPATIBILITY: '共享池兼容性已配置',
+}
+
+function resourceStateLabel(state: string | undefined): string {
+  return resourceStateLabels[state ?? 'UNAVAILABLE'] ?? '状态待确认'
+}
+
+function resourceCheckLabel(key: string): string {
+  return resourceCheckLabels[key] ?? key
+}
 
 function proxmoxStatusLabel(status: string | null): string {
   if (!status) return '未同步'
@@ -536,6 +558,96 @@ onBeforeUnmount(() => {
       @retry="load"
     />
     <template v-else>
+      <section
+        class="panel"
+        aria-labelledby="resource-checklist-title"
+        data-testid="resource-checklist-panel"
+      >
+        <div class="panel-heading">
+          <div>
+            <h2 id="resource-checklist-title">环境配置检查</h2>
+            <p class="muted">
+              检查清单由服务端统一评估；启用环境出现动态故障时不会自动停用，申请仍会安全阻断。
+            </p>
+          </div>
+          <span class="source-state">{{ environments.length }} 个</span>
+        </div>
+        <StatePanel
+          v-if="!environments.length"
+          title="暂无远程环境"
+          message="请先在医院详情中创建远程环境。"
+        />
+        <div v-else class="resource-checklist-list">
+          <article
+            v-for="environment in environments"
+            :key="environment.id"
+            class="resource-checklist-card"
+          >
+            <div class="card-topline">
+              <strong>{{ environment.name }}</strong>
+              <span
+                :class="[
+                  'status-pill',
+                  environment.requestable ? '' : 'status-configuring',
+                ]"
+              >
+                {{ resourceStateLabel(environment.computed_state) }}
+              </span>
+            </div>
+            <p
+              v-if="environment.evaluation"
+              class="muted"
+              data-testid="resource-checklist-summary"
+            >
+              安全成员 {{ environment.evaluation.safe_member_count }}/
+              {{ environment.evaluation.member_count }}
+              <span v-if="environment.evaluation.reason_codes.length">
+                · {{ environment.evaluation.reason_codes[0] }}
+              </span>
+            </p>
+            <ul v-if="environment.evaluation" class="resource-checklist">
+              <li
+                v-for="check in environment.evaluation.checks"
+                :key="check.key"
+                :class="check.passed ? 'check-pass' : 'check-fail'"
+              >
+                <span>{{ check.passed ? '✓' : '!' }}</span>
+                <span>{{ resourceCheckLabel(check.key) }}</span>
+                <small v-if="check.reason_code" class="status-code">
+                  {{ check.reason_code }}
+                </small>
+              </li>
+            </ul>
+            <ul
+              v-if="environment.evaluation?.members.length"
+              class="resource-checklist-members"
+            >
+              <li
+                v-for="member in environment.evaluation.members"
+                :key="member.instance_id"
+                :class="member.safe ? 'check-pass' : 'check-fail'"
+              >
+                <span>{{ member.safe ? '✓' : '!' }}</span>
+                <span>
+                  {{ member.safe ? '安全成员' : '已排除成员' }}
+                  <small class="status-code">{{ member.instance_id }}</small>
+                </span>
+                <small class="status-code">
+                  {{
+                    member.reason_codes.length
+                      ? member.reason_codes.join('、')
+                      : 'READY'
+                  }}
+                </small>
+              </li>
+            </ul>
+            <p v-else-if="!environment.evaluation" class="muted">
+              服务端尚未返回配置检查清单。
+            </p>
+          </article>
+        </div>
+      </section>
+
       <section class="panel" aria-labelledby="pool-list-title">
         <div class="panel-heading">
           <div>

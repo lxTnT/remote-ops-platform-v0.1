@@ -3,6 +3,7 @@
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 
 import {
+  ApiError,
   type CurrentUser,
   type EnvironmentType,
   type HospitalDetailsResponse,
@@ -11,7 +12,6 @@ import {
   type RemoteEnvironmentInput,
   type RemoteEnvironmentPatchInput,
   type RemoteEnvironmentStatus,
-  type WorkspaceInstance,
   type WorkspacePool,
   isPermissionError,
   safeErrorMessage,
@@ -97,45 +97,21 @@ function configuredLabel(value: boolean | null | undefined): string {
   return '待后端返回'
 }
 
-function instancesAvailability(
-  instances: WorkspaceInstance[],
+function environmentAvailability(
+  environment: RemoteEnvironment,
 ): WorkspaceAvailability {
-  if (instances.some((item) => item.status === 'AVAILABLE')) return 'available'
-  if (!instances.length) return 'offline'
-  if (
-    instances.every((item) =>
-      ['OFFLINE', 'ERROR', 'MAINTENANCE'].includes(item.status),
-    )
-  ) {
-    return 'offline'
+  if (environment.requestable === true) return 'available'
+  if (environment.requestable === false) {
+    return environment.computed_state === 'CONFIGURATION_ERROR'
+      ? 'unknown'
+      : 'offline'
   }
-  return 'busy'
+  return 'unknown'
 }
 
-async function loadAvailability(items: RemoteEnvironment[]) {
+function loadAvailability(items: RemoteEnvironment[]) {
   availability.value = Object.fromEntries(
-    items.map((item) => [item.id, 'loading']),
-  )
-  await Promise.all(
-    items.map(async (environment) => {
-      try {
-        if (
-          environment.workspace_policy === 'POOL' &&
-          !environment.workspace_pool_id
-        ) {
-          availability.value[environment.id] = 'unknown'
-          return
-        }
-        const instances = await props.api.listWorkspaceInstances(
-          environment.workspace_policy === 'POOL'
-            ? { poolId: environment.workspace_pool_id ?? undefined }
-            : { dedicatedEnvironmentId: environment.id },
-        )
-        availability.value[environment.id] = instancesAvailability(instances)
-      } catch {
-        availability.value[environment.id] = 'unknown'
-      }
-    }),
+    items.map((item) => [item.id, environmentAvailability(item)]),
   )
 }
 
@@ -232,6 +208,19 @@ function closeForm(force = false) {
   })
 }
 
+function environmentSaveError(error: unknown): string {
+  if (
+    error instanceof ApiError &&
+    error.code === 'REMOTE_ENVIRONMENT_NOT_READY'
+  ) {
+    return '环境配置检查未通过，暂不能启用；请先在工作空间资源页修复失败检查项。'
+  }
+  return safeErrorMessage(
+    error,
+    '远程环境保存失败。请确认后端配置接口已部署后重试。',
+  )
+}
+
 function changeWorkspacePolicy(event: Event): void {
   if ((event.target as HTMLSelectElement).value === 'DEDICATED') {
     form.workspace_pool_id = null
@@ -292,10 +281,7 @@ async function saveEnvironment() {
     contractAvailable.value = true
     saveNotice.value = '远程环境扩展配置已保存。'
   } catch (error) {
-    saveError.value = safeErrorMessage(
-      error,
-      '远程环境保存失败。请确认后端配置接口已部署后重试。',
-    )
+    saveError.value = environmentSaveError(error)
   } finally {
     saving.value = false
   }

@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type {
   CurrentUser,
   PlatformApi,
+  RemoteEnvironment,
   WorkspaceInstance,
   WorkspacePool,
 } from '@/api/platform'
@@ -108,6 +109,60 @@ describe('WorkspaceResources', () => {
       instance.id,
       expect.objectContaining({ confirmed: true }),
     )
+  })
+
+  it('renders the server-owned environment checklist and member exclusions', async () => {
+    const environment: RemoteEnvironment = {
+      id: 'environment-redacted',
+      name: '脱敏专属环境',
+      environment_type: 'PRODUCTION',
+      vpn_vendor: null,
+      vpn_auth_type: null,
+      workspace_policy: 'DEDICATED',
+      workspace_pool_id: null,
+      status: 'ENABLED',
+      instructions: null,
+      computed_state: 'UNAVAILABLE',
+      requestable: false,
+      evaluation: {
+        computed_state: 'UNAVAILABLE',
+        requestable: false,
+        reason_codes: ['ENVIRONMENT_NO_SAFE_MEMBER'],
+        checks: [
+          {
+            key: 'ENVIRONMENT_ENABLED',
+            passed: true,
+            reason_code: null,
+          },
+        ],
+        members: [
+          {
+            instance_id: 'instance-safe-redacted',
+            safe: false,
+            reason_codes: ['INSTANCE_REUSE_NOT_READY'],
+          },
+          {
+            instance_id: 'instance-bad-redacted',
+            safe: false,
+            reason_codes: ['INSTANCE_PROXMOX_STALE'],
+          },
+        ],
+        member_count: 2,
+        safe_member_count: 0,
+      },
+    }
+    const api = apiWith({
+      listRemoteEnvironments: vi.fn().mockResolvedValue([environment]),
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    const checklist = wrapper.get('[data-testid="resource-checklist-panel"]')
+    expect(checklist.text()).toContain('环境配置检查')
+    expect(checklist.text()).toContain('暂不可申请')
+    expect(checklist.text()).toContain('INSTANCE_PROXMOX_STALE')
+    expect(checklist.text()).toContain('已排除成员')
+    expect(checklist.text()).toMatch(/安全成员\s*0\/\s*2/)
   })
 
   it('labels pool counts as instances and reusable instances', async () => {
