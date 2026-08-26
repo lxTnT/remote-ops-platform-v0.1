@@ -70,7 +70,72 @@ function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
 
 describe('WorkspaceResources', () => {
   afterEach(() => {
+    vi.useRealTimers()
+    Object.defineProperty(document, 'hidden', {
+      configurable: true,
+      value: false,
+    })
     window.history.replaceState({}, '', '/')
+  })
+
+  it('keeps the last resource lists when an active-state poll fails', async () => {
+    vi.useFakeTimers()
+    Object.defineProperty(document, 'hidden', {
+      configurable: true,
+      value: false,
+    })
+    const activeInstance = { ...instance, status: 'IN_USE' as const }
+    const listWorkspacePools = vi.fn().mockResolvedValue([pool])
+    const listWorkspaceInstances = vi
+      .fn()
+      .mockResolvedValueOnce([activeInstance])
+      .mockRejectedValue(new Error('resource poll failed'))
+    const listRemoteEnvironments = vi
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockRejectedValue(new Error('resource poll failed'))
+    const api = apiWith({
+      listWorkspacePools,
+      listWorkspaceInstances,
+      listRemoteEnvironments,
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(listWorkspaceInstances).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('脱敏工作空间')
+    expect(
+      wrapper.find('[data-testid="resource-checklist-panel"]').exists(),
+    ).toBe(true)
+    expect(wrapper.text()).toContain('状态可能陈旧')
+    wrapper.unmount()
+  })
+
+  it('forces an immediate list read-back after an instance Proxmox refresh', async () => {
+    const listWorkspaceInstances = vi
+      .fn()
+      .mockResolvedValueOnce([instance])
+      .mockResolvedValueOnce([{ ...instance, proxmox_status: 'STOPPED' }])
+    const refreshWorkspaceInstance = vi.fn().mockResolvedValue({
+      ...instance,
+      proxmox_status: 'STOPPED',
+    })
+    const api = apiWith({ listWorkspaceInstances, refreshWorkspaceInstance })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    const refresh = wrapper
+      .findAll('button')
+      .find((button) => button.text() === '刷新')
+    expect(refresh).toBeDefined()
+    await refresh!.trigger('click')
+    await flushPromises()
+
+    expect(refreshWorkspaceInstance).toHaveBeenCalledWith(instance.id)
+    expect(listWorkspaceInstances).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('已停止')
+    wrapper.unmount()
   })
 
   it('offers administrators a link to the existing current-occupancy dashboard', async () => {

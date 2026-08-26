@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-self-closing */
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import {
   type ApiFreshness,
@@ -11,7 +11,8 @@ import {
   isPermissionError,
   safeErrorMessage,
 } from '@/api/platform'
-import { formatApiDateTime } from '@/dateTime'
+import { formatApiDateTime, freshnessAgeMs } from '@/dateTime'
+import { createBoundedPolling } from '@/freshnessPolling'
 import { navigate } from '@/router'
 
 import StatePanel from './StatePanel.vue'
@@ -34,8 +35,10 @@ const pageLoading = ref(false)
 const pageError = ref('')
 const pageNotice = ref('')
 const freshness = ref<ApiFreshness | null>(null)
+const freshnessReceivedAt = ref<number | null>(null)
 let requestSequence = 0
 let activeLoadCount = 0
+let mounted = false
 
 const statusLabels: Record<DirectoryRemoteStatus, string> = {
   UNCONFIGURED: '未接入',
@@ -82,8 +85,8 @@ function statusLabel(status: DirectoryRemoteStatus): string {
 async function load(
   requestedOffset = offset.value,
   allowConcurrent = false,
-): Promise<void> {
-  if (pageLoading.value && !allowConcurrent) return
+): Promise<boolean> {
+  if (pageLoading.value && !allowConcurrent) return false
   const requestId = ++requestSequence
   activeLoadCount += 1
   lastRequestedOffset.value = requestedOffset
@@ -104,21 +107,24 @@ async function load(
       offset: requestedOffset,
       limit: pageSize,
     })
-    if (requestId !== requestSequence) return
+    if (requestId !== requestSequence) return false
     if (requestedOffset > 0 && result.items.length === 0) {
       total.value = result.total
       freshness.value = result.freshness ?? null
+      freshnessReceivedAt.value = freshness.value ? Date.now() : null
       pageNotice.value = '已到目录最后一页，当前页数据已保留。'
       state.value = 'ready'
-      return
+      return true
     }
     offset.value = requestedOffset
     hospitals.value = result.items
     total.value = result.total
     freshness.value = result.freshness ?? null
+    freshnessReceivedAt.value = freshness.value ? Date.now() : null
     state.value = 'ready'
+    return true
   } catch (error) {
-    if (requestId !== requestSequence) return
+    if (requestId !== requestSequence) return false
     const message = safeErrorMessage(error, '医院目录加载失败')
     if (hasVisiblePage) {
       pageError.value = message
@@ -127,11 +133,28 @@ async function load(
       state.value = isPermissionError(error) ? 'forbidden' : 'error'
       errorMessage.value = message
     }
+    return false
   } finally {
     activeLoadCount -= 1
     if (activeLoadCount === 0) pageLoading.value = false
   }
 }
+
+const hasDirectoryTransition = computed(() =>
+  hospitals.value.some((hospital) => hospital.remote_status === 'CONFIGURING'),
+)
+
+const polling = createBoundedPolling({
+  isActive: () => hasDirectoryTransition.value && !pageLoading.value,
+  intervalMs: () => 5_000,
+  refresh: async () => load(offset.value, false),
+})
+
+const freshnessIsStale = computed(() => {
+  if (polling.stale.value) return true
+  const age = freshnessAgeMs(freshness.value, freshnessReceivedAt.value)
+  return Boolean(age !== null && age > 10_000)
+})
 
 function search() {
   if (pageLoading.value) return
@@ -162,11 +185,18 @@ function handlePopState() {
 }
 
 onMounted(() => {
+  mounted = true
   readUrlState()
-  void load(offset.value)
+  void load(offset.value).finally(() => {
+    if (mounted) polling.start()
+  })
   window.addEventListener('popstate', handlePopState)
 })
-onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
+onBeforeUnmount(() => {
+  mounted = false
+  polling.stop()
+  window.removeEventListener('popstate', handlePopState)
+})
 </script>
 
 <template>
@@ -220,15 +250,22 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
         type="button"
         :disabled="pageLoading"
         data-testid="refresh-directory"
-        @click="load(offset)"
+        @click="polling.refreshManually"
       >
         {{ pageLoading ? '刷新中…' : '刷新状态' }}
       </button>
     </form>
 
-    <p v-if="freshness" class="source-state freshness-status">
-      最近成功刷新：{{ formatDate(freshness.last_successful_refresh_at) }}；
-      服务端数据时间：{{ formatDate(freshness.data_updated_at) }}
+    <p
+      v-if="freshness || freshnessIsStale"
+      class="source-state freshness-status"
+    >
+      最近成功刷新：{{
+        formatDate(freshness?.last_successful_refresh_at ?? null)
+      }}； 服务端数据时间：{{ formatDate(freshness?.data_updated_at ?? null) }}
+      <span v-if="freshnessIsStale" class="form-error">
+        状态可能陈旧，请点击“刷新状态”重试。
+      </span>
     </p>
 
     <div v-if="pageError" class="notice error-notice" role="alert">

@@ -712,6 +712,7 @@ describe('AdminDashboard', () => {
       'lease-redacted',
       expect.objectContaining({ idempotency_key: expect.any(String) }),
     )
+    expect(api.listAdminWorkspaceLeases).toHaveBeenCalledTimes(2)
     expect(wrapper.text()).toContain('重试已提交')
   })
 

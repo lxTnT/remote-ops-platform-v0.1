@@ -49,7 +49,119 @@ function hospitalPage(items: object[], total = items.length) {
 
 describe('HospitalDirectory', () => {
   afterEach(() => {
+    vi.useRealTimers()
+    Object.defineProperty(document, 'hidden', {
+      configurable: true,
+      value: false,
+    })
     window.history.replaceState({}, '', '/')
+  })
+
+  it('polls configuring hospitals only while visible and recovers after three failures', async () => {
+    vi.useFakeTimers()
+    Object.defineProperty(document, 'hidden', {
+      configurable: true,
+      value: false,
+    })
+    const configuring = {
+      id: 'hospital-redacted-configuring',
+      external_hospital_id: 'external-redacted-configuring',
+      feishu_record_id: 'record-redacted-configuring',
+      name: '配置中医院',
+      source_status: 'ACTIVE',
+      enabled: true,
+      remote_status: 'CONFIGURING' as const,
+      source_updated_at: null,
+      last_synced_at: null,
+    }
+    const enabled = { ...configuring, remote_status: 'ENABLED' as const }
+    const listHospitals = vi
+      .fn()
+      .mockResolvedValueOnce(hospitalPage([configuring]))
+      .mockRejectedValueOnce(new Error('poll-1'))
+      .mockRejectedValueOnce(new Error('poll-2'))
+      .mockRejectedValueOnce(new Error('poll-3'))
+      .mockResolvedValue(hospitalPage([enabled]))
+    const wrapper = mount(HospitalDirectory, {
+      props: { api: apiWith(listHospitals), user },
+    })
+    await flushPromises()
+
+    await vi.advanceTimersByTimeAsync(5_000)
+    await vi.advanceTimersByTimeAsync(5_000)
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(listHospitals).toHaveBeenCalledTimes(4)
+    expect(wrapper.text()).toContain('状态可能陈旧')
+    expect(wrapper.text()).toContain('配置中医院')
+
+    await wrapper.get('[data-testid="refresh-directory"]').trigger('click')
+    await flushPromises()
+    expect(listHospitals).toHaveBeenCalledTimes(5)
+    expect(wrapper.text()).toContain('已接入')
+    expect(wrapper.text()).not.toContain('状态可能陈旧')
+    wrapper.unmount()
+  })
+
+  it('does not poll a configuring directory while hidden, then refreshes on visibility', async () => {
+    vi.useFakeTimers()
+    Object.defineProperty(document, 'hidden', {
+      configurable: true,
+      value: false,
+    })
+    const configuring = {
+      id: 'hospital-redacted-hidden',
+      external_hospital_id: 'external-redacted-hidden',
+      feishu_record_id: 'record-redacted-hidden',
+      name: '隐藏状态医院',
+      source_status: 'ACTIVE',
+      enabled: true,
+      remote_status: 'CONFIGURING' as const,
+      source_updated_at: null,
+      last_synced_at: null,
+    }
+    const listHospitals = vi
+      .fn()
+      .mockResolvedValueOnce(hospitalPage([configuring]))
+      .mockResolvedValue(
+        hospitalPage([{ ...configuring, remote_status: 'ENABLED' as const }]),
+      )
+    const wrapper = mount(HospitalDirectory, {
+      props: { api: apiWith(listHospitals), user },
+    })
+    await flushPromises()
+    Object.defineProperty(document, 'hidden', {
+      configurable: true,
+      value: true,
+    })
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(listHospitals).toHaveBeenCalledTimes(1)
+
+    Object.defineProperty(document, 'hidden', {
+      configurable: true,
+      value: false,
+    })
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(listHospitals).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('does not start a polling timer after unmounting during the initial request', async () => {
+    vi.useFakeTimers()
+    let resolveInitial: ((value: unknown) => void) | undefined
+    const initial = new Promise((resolve) => {
+      resolveInitial = resolve
+    })
+    const listHospitals = vi.fn().mockReturnValue(initial)
+    const wrapper = mount(HospitalDirectory, {
+      props: { api: apiWith(listHospitals), user },
+    })
+    wrapper.unmount()
+    resolveInitial?.(hospitalPage([]))
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(listHospitals).toHaveBeenCalledTimes(1)
   })
   it('renders only the server-provided operator results and paginates', async () => {
     const listHospitals = vi.fn().mockResolvedValue(

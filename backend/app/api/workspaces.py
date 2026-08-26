@@ -142,6 +142,16 @@ class WorkspacePoolResponse(ApiModel):
     ready_member_count: int
 
 
+class WorkspacePoolListResponse(ApiModel):
+    items: list[WorkspacePoolResponse]
+    freshness: ApiFreshness
+
+
+class WorkspaceInstanceListResponse(ApiModel):
+    items: list[WorkspaceInstanceResponse]
+    freshness: ApiFreshness
+
+
 class WorkspacePoolCreate(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -710,19 +720,29 @@ def _validate_assignment(
             )
 
 
-@router.get("/workspace-pools", response_model=list[WorkspacePoolResponse])
+@router.get(
+    "/workspace-pools",
+    response_model=list[WorkspacePoolResponse] | WorkspacePoolListResponse,
+)
 def list_workspace_pools(
     session: DBSession,
     _admin: AdminUser,
     enabled: bool | None = None,
     offset: int = Query(default=0, ge=0, le=100_000),
     limit: int = Query(default=50, ge=1, le=100),
-) -> list[WorkspacePoolResponse]:
+    include_freshness: bool = Query(default=False, include_in_schema=False),
+) -> list[WorkspacePoolResponse] | WorkspacePoolListResponse:
     query = select(WorkspacePool).order_by(WorkspacePool.name, WorkspacePool.id)
     if enabled is not None:
         query = query.where(WorkspacePool.enabled == enabled)
     pools = session.scalars(query.offset(offset).limit(limit)).all()
-    return [_pool_response(session, pool) for pool in pools]
+    items = [_pool_response(session, pool) for pool in pools]
+    if include_freshness:
+        return WorkspacePoolListResponse(
+            items=items,
+            freshness=api_freshness(*(pool.updated_at for pool in pools)),
+        )
+    return items
 
 
 @router.get("/workspace-pools/{pool_id}", response_model=WorkspacePoolResponse)
@@ -834,7 +854,10 @@ def update_workspace_pool(
     return _pool_response(session, pool)
 
 
-@router.get("/workspace-instances", response_model=list[WorkspaceInstanceResponse])
+@router.get(
+    "/workspace-instances",
+    response_model=list[WorkspaceInstanceResponse] | WorkspaceInstanceListResponse,
+)
 def list_workspace_instances(
     session: DBSession,
     _user: CurrentUser,
@@ -843,7 +866,8 @@ def list_workspace_instances(
     dedicated_environment_id: UUID | None = None,
     offset: int = Query(default=0, ge=0, le=100_000),
     limit: int = Query(default=50, ge=1, le=100),
-) -> list[WorkspaceInstanceResponse]:
+    include_freshness: bool = Query(default=False, include_in_schema=False),
+) -> list[WorkspaceInstanceResponse] | WorkspaceInstanceListResponse:
     query = select(WorkspaceInstance)
     if status is not None:
         query = query.where(WorkspaceInstance.status == status)
@@ -854,7 +878,13 @@ def list_workspace_instances(
     instances = session.scalars(
         query.order_by(WorkspaceInstance.id).offset(offset).limit(limit)
     ).all()
-    return [_instance_response(item) for item in instances]
+    items = [_instance_response(item) for item in instances]
+    if include_freshness:
+        return WorkspaceInstanceListResponse(
+            items=items,
+            freshness=api_freshness(*(instance.updated_at for instance in instances)),
+        )
+    return items
 
 
 @router.get("/workspace-instances/{instance_id}", response_model=WorkspaceInstanceResponse)

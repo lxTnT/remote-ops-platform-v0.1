@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { PlatformApi } from '@/api/platform'
 
@@ -77,6 +77,14 @@ function apiWith(detail: PlatformApi['getHospital']): PlatformApi {
 }
 
 describe('HospitalDetail', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+    Object.defineProperty(document, 'hidden', {
+      configurable: true,
+      value: false,
+    })
+  })
+
   it('shows readonly master data, admin configuration, and only sensitive statuses', async () => {
     const getHospital = vi.fn().mockResolvedValue({
       id: 'hospital-redacted-1',
@@ -154,6 +162,108 @@ describe('HospitalDetail', () => {
     expect(getHospital).toHaveBeenCalledTimes(2)
     expect(wrapper.text()).toContain('最近成功刷新')
     expect(wrapper.find('.workspace-request-modal').exists()).toBe(false)
+  })
+
+  it('polls configuring environments with a bounded circuit and preserves stale detail data', async () => {
+    vi.useFakeTimers()
+    Object.defineProperty(document, 'hidden', {
+      configurable: true,
+      value: false,
+    })
+    const configuringDetail = {
+      ...operatorHospital,
+      remote_status: 'CONFIGURING' as const,
+      remote_environments: [
+        {
+          ...operatorHospital.remote_environments[0],
+          status: 'CONFIGURING' as const,
+          requestable: false,
+        },
+      ],
+    }
+    const enabledDetail = {
+      ...operatorHospital,
+      remote_environments: [
+        {
+          ...operatorHospital.remote_environments[0],
+          status: 'ENABLED' as const,
+          requestable: true,
+        },
+      ],
+    }
+    const getHospital = vi
+      .fn()
+      .mockResolvedValueOnce(configuringDetail)
+      .mockRejectedValueOnce(new Error('poll-1'))
+      .mockRejectedValueOnce(new Error('poll-2'))
+      .mockRejectedValueOnce(new Error('poll-3'))
+      .mockResolvedValue(enabledDetail)
+    const wrapper = mount(HospitalDetail, {
+      props: {
+        api: apiWith(getHospital),
+        user: operator,
+        id: operatorHospital.id,
+      },
+    })
+    await flushPromises()
+
+    await vi.advanceTimersByTimeAsync(5_000)
+    await vi.advanceTimersByTimeAsync(5_000)
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(getHospital).toHaveBeenCalledTimes(4)
+    expect(wrapper.text()).toContain('状态可能陈旧')
+    expect(wrapper.text()).toContain('脱敏医院-运维')
+
+    await wrapper.get('[data-testid="refresh-hospital"]').trigger('click')
+    await flushPromises()
+    expect(getHospital).toHaveBeenCalledTimes(5)
+    expect(wrapper.text()).not.toContain('状态可能陈旧')
+    wrapper.unmount()
+  })
+
+  it('does not let an older detail refresh overwrite a saved environment', async () => {
+    let resolveRefresh: ((value: unknown) => void) | undefined
+    const oldDetail = {
+      ...operatorHospital,
+      remote_environments: [
+        {
+          ...operatorHospital.remote_environments[0],
+          name: '旧环境名称',
+        },
+      ],
+    }
+    const pendingRefresh = new Promise((resolve) => {
+      resolveRefresh = resolve
+    })
+    const getHospital = vi
+      .fn()
+      .mockResolvedValueOnce(oldDetail)
+      .mockReturnValueOnce(pendingRefresh)
+    const updateRemoteEnvironment = vi.fn().mockResolvedValue({
+      ...oldDetail.remote_environments[0],
+      name: '保存后的环境名称',
+    })
+    const api = apiWith(getHospital)
+    api.updateRemoteEnvironment = updateRemoteEnvironment
+    const wrapper = mount(HospitalDetail, {
+      props: { api, user: admin, id: operatorHospital.id },
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="refresh-hospital"]').trigger('click')
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '编辑扩展配置')
+      ?.trigger('click')
+    await wrapper.get('input').setValue('保存后的环境名称')
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    resolveRefresh?.(oldDetail)
+    await flushPromises()
+    expect(wrapper.text()).toContain('保存后的环境名称')
+    expect(wrapper.text()).not.toContain('旧环境名称')
+    wrapper.unmount()
   })
 
   it('surfaces a backend contract gap instead of claiming configuration success', async () => {

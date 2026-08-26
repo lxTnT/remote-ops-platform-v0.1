@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
-from app.api.schema import ApiFreshness, api_freshness
+from app.api.schema import ApiFreshness, ApiModel, api_freshness
 from app.db.models import (
     AuditLog,
     EnvironmentType,
@@ -95,6 +95,18 @@ class RemoteEnvironmentResponse(BaseModel):
     availability_message: str | None
     freshness: ApiFreshness
     evaluation: RemoteEnvironmentEvaluationResponse | None = None
+
+
+class RemoteEnvironmentListResponse(ApiModel):
+    """Collection envelope used by refresh-aware clients.
+
+    The legacy array response remains available when ``include_freshness`` is
+    omitted so older clients do not break while new clients get a timestamp
+    even for an empty collection.
+    """
+
+    items: list[RemoteEnvironmentResponse]
+    freshness: ApiFreshness
 
 
 class RemoteEnvironmentCreate(BaseModel):
@@ -345,7 +357,7 @@ def visible_environments(
 
 @router.get(
     "/remote-environments",
-    response_model=list[RemoteEnvironmentResponse],
+    response_model=list[RemoteEnvironmentResponse] | RemoteEnvironmentListResponse,
     summary="List remote environments",
 )
 def list_remote_environments(
@@ -355,7 +367,8 @@ def list_remote_environments(
     status: RemoteEnvironmentStatus | None = None,
     offset: int = Query(default=0, ge=0, le=100_000),
     limit: int = Query(default=50, ge=1, le=100),
-) -> list[RemoteEnvironmentResponse]:
+    include_freshness: bool = Query(default=False, include_in_schema=False),
+) -> list[RemoteEnvironmentResponse] | RemoteEnvironmentListResponse:
     query = (
         select(RemoteEnvironment)
         .join(Hospital, Hospital.id == RemoteEnvironment.hospital_id)
@@ -396,7 +409,7 @@ def list_remote_environments(
     evaluations = evaluate_remote_environments(
         session, [environment.id for environment in environments]
     )
-    return [
+    items = [
         remote_environment_response(
             environment,
             session,
@@ -405,6 +418,12 @@ def list_remote_environments(
         )
         for environment in environments
     ]
+    if include_freshness:
+        return RemoteEnvironmentListResponse(
+            items=items,
+            freshness=api_freshness(*(environment.updated_at for environment in environments)),
+        )
+    return items
 
 
 @router.post(

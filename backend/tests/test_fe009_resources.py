@@ -118,6 +118,31 @@ def test_pool_api_is_admin_only_safe_and_defaults_disabled(fe009_context) -> Non
         assert "compatibility_key" not in body
 
 
+def test_refresh_aware_resource_collections_return_freshness_for_empty_lists(
+    fe009_context,
+) -> None:
+    factory, _operator, admin, _hospital_id = fe009_context
+    with _client(factory, admin, admin) as client:
+        for path in (
+            "/api/v1/workspace-pools",
+            "/api/v1/workspace-instances",
+            "/api/v1/remote-environments",
+        ):
+            response = client.get(path, params={"include_freshness": "true"})
+            assert response.status_code == 200
+            body = response.json()
+            assert body["items"] == []
+            assert body["freshness"]["data_updated_at"] is None
+            assert body["freshness"]["server_time"].endswith("Z")
+            assert body["freshness"]["last_successful_refresh_at"].endswith("Z")
+
+        # Existing clients that do not opt into the refresh contract retain
+        # the historical array response shape.
+        legacy = client.get("/api/v1/workspace-instances")
+        assert legacy.status_code == 200
+        assert legacy.json() == []
+
+
 def test_disabled_pool_can_prepare_member_but_cannot_be_enabled_without_ready_member(
     fe009_context,
 ) -> None:

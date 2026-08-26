@@ -52,6 +52,22 @@ export interface ApiFreshness {
   last_successful_refresh_at: string
 }
 
+export type ApiCollection<T> = T[] & { freshness?: ApiFreshness }
+
+interface ApiCollectionEnvelope<T> {
+  items: T[]
+  freshness: ApiFreshness
+}
+
+function normalizeApiCollection<T>(
+  payload: T[] | ApiCollectionEnvelope<T>,
+): ApiCollection<T> {
+  if (Array.isArray(payload)) return payload as ApiCollection<T>
+  const items = payload.items as ApiCollection<T>
+  items.freshness = payload.freshness
+  return items
+}
+
 export interface CurrentUser {
   id: string
   name: string
@@ -468,12 +484,12 @@ export interface PlatformApi {
     status?: RemoteEnvironmentStatus
     offset?: number
     limit?: number
-  }): Promise<RemoteEnvironment[]>
+  }): Promise<ApiCollection<RemoteEnvironment>>
   listWorkspacePools?(query?: {
     enabled?: boolean
     offset?: number
     limit?: number
-  }): Promise<WorkspacePool[]>
+  }): Promise<ApiCollection<WorkspacePool>>
   createWorkspacePool?(input: WorkspacePoolCreateInput): Promise<WorkspacePool>
   updateWorkspacePool?(
     id: string,
@@ -485,7 +501,7 @@ export interface PlatformApi {
     dedicatedEnvironmentId?: string
     offset?: number
     limit?: number
-  }): Promise<WorkspaceInstance[]>
+  }): Promise<ApiCollection<WorkspaceInstance>>
   createWorkspaceInstance?(
     input: WorkspaceInstanceCreateInput,
   ): Promise<WorkspaceInstance>
@@ -626,23 +642,25 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
     ),
 
   listRemoteEnvironments: (query = {}) =>
-    request<RemoteEnvironment[]>(
+    request<RemoteEnvironment[] | ApiCollectionEnvelope<RemoteEnvironment>>(
       pathWithQuery('/api/v1/remote-environments', {
         hospital_id: query.hospitalId,
         status: query.status,
         offset: query.offset ?? 0,
         limit: query.limit ?? 100,
+        include_freshness: true,
       }),
-    ),
+    ).then(normalizeApiCollection),
 
   listWorkspacePools: (query = {}) =>
-    request<WorkspacePool[]>(
+    request<WorkspacePool[] | ApiCollectionEnvelope<WorkspacePool>>(
       pathWithQuery('/api/v1/workspace-pools', {
         enabled: query.enabled,
         offset: query.offset ?? 0,
         limit: query.limit ?? 100,
+        include_freshness: true,
       }),
-    ),
+    ).then(normalizeApiCollection),
 
   createWorkspacePool: (input) =>
     request<WorkspacePool>('/api/v1/workspace-pools', {
@@ -663,15 +681,16 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
     ),
 
   listWorkspaceInstances: (query = {}) =>
-    request<WorkspaceInstance[]>(
+    request<WorkspaceInstance[] | ApiCollectionEnvelope<WorkspaceInstance>>(
       pathWithQuery('/api/v1/workspace-instances', {
         status: query.status,
         pool_id: query.poolId,
         dedicated_environment_id: query.dedicatedEnvironmentId,
         offset: query.offset ?? 0,
         limit: query.limit ?? 100,
+        include_freshness: true,
       }),
-    ),
+    ).then(normalizeApiCollection),
 
   createWorkspaceInstance: (input) =>
     request<WorkspaceInstance>('/api/v1/workspace-instances', {

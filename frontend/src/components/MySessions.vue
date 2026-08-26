@@ -8,7 +8,7 @@ import type {
   WorkspaceLease,
 } from '@/api/platform'
 import StatePanel from '@/components/StatePanel.vue'
-import { formatApiDateTime, parseApiDateTime } from '@/dateTime'
+import { formatApiDateTime, freshnessAgeMs, parseApiDateTime } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
 import {
   clearRememberedLease,
@@ -50,7 +50,9 @@ const disconnectDialog = ref<HTMLElement | null>(null)
 let releaseReturnFocus: HTMLElement | null = null
 let disconnectReturnFocus: HTMLElement | null = null
 const freshness = ref<ApiFreshness | null>(null)
+const freshnessReceivedAt = ref<number | null>(null)
 let mutationRevision = 0
+let activeLoadCount = 0
 
 const hasActiveLeases = computed(() =>
   leases.value.some((lease) =>
@@ -73,12 +75,8 @@ const polling = createBoundedPolling({
 
 const freshnessIsStale = computed(() => {
   if (polling.stale.value) return true
-  const lastRefresh = freshness.value?.last_successful_refresh_at
-  if (!lastRefresh) return false
-  const parsed = parseApiDateTime(lastRefresh)
-  return Boolean(
-    parsed && Date.now() - parsed.getTime() > refreshIntervalMs.value * 2,
-  )
+  const age = freshnessAgeMs(freshness.value, freshnessReceivedAt.value)
+  return Boolean(age !== null && age > refreshIntervalMs.value * 2)
 })
 
 function formatDate(value: string | null): string {
@@ -181,10 +179,12 @@ function updateLifecycleNotice(
 async function load(
   requestedOffset = offset.value,
   source: 'manual' | 'auto' = 'manual',
+  allowConcurrent = false,
 ): Promise<boolean> {
-  if (requestInFlight.value) return false
+  if (requestInFlight.value && !allowConcurrent) return false
   void source
   const requestRevision = mutationRevision
+  activeLoadCount += 1
   requestInFlight.value = true
   const hasVisibleLeases = leases.value.length > 0
   if (!hasVisibleLeases) state.value = 'loading'
@@ -198,6 +198,7 @@ async function load(
     offset.value = page.offset
     total.value = page.total
     freshness.value = page.freshness ?? null
+    freshnessReceivedAt.value = freshness.value ? Date.now() : null
     state.value = 'ready'
     actionError.value = ''
     return true
@@ -211,7 +212,8 @@ async function load(
     return false
   } finally {
     refreshing.value = false
-    requestInFlight.value = false
+    activeLoadCount -= 1
+    if (activeLoadCount === 0) requestInFlight.value = false
   }
 }
 
@@ -255,12 +257,13 @@ async function enter(lease: WorkspaceLease) {
     )
     syncHandoffLeaseIds()
     connectionFailureLeaseId.value = null
-    if (await load(offset.value)) polling.markFresh()
+    if (await load(offset.value, 'manual', true)) polling.markFresh()
   } catch (error) {
     connectionFailureLeaseId.value = lease.id
     actionError.value = workspaceErrorMessage(error)
   } finally {
     setWorking(lease.id, false)
+    polling.reschedule()
   }
 }
 
@@ -277,12 +280,13 @@ async function renew(lease: WorkspaceLease) {
     leases.value = leases.value.map((item) =>
       item.id === updated.id ? { ...item, ...updated } : item,
     )
-    if (await load(offset.value)) polling.markFresh()
+    if (await load(offset.value, 'manual', true)) polling.markFresh()
     actionNotice.value = '工作空间租约已续用 4 小时。'
   } catch (error) {
     actionError.value = workspaceErrorMessage(error)
   } finally {
     setWorking(lease.id, false)
+    polling.reschedule()
   }
 }
 
@@ -377,7 +381,7 @@ async function confirmRelease(): Promise<void> {
     leases.value = leases.value.map((item) =>
       item.id === updated.id ? { ...item, ...updated } : item,
     )
-    if (await load(offset.value)) polling.markFresh()
+    if (await load(offset.value, 'manual', true)) polling.markFresh()
     clearRememberedLease(lease.id)
     clearEnterOperationKey(lease.id)
     connectionFailureLeaseId.value = null
@@ -389,6 +393,7 @@ async function confirmRelease(): Promise<void> {
     actionError.value = workspaceErrorMessage(error)
   } finally {
     setWorking(lease.id, false)
+    polling.reschedule()
   }
 }
 
@@ -414,7 +419,7 @@ async function confirmDisconnect(): Promise<void> {
     connectionFailureLeaseId.value = null
     closeHandoffWindow(lease.id)
     syncHandoffLeaseIds()
-    if (await load(offset.value)) polling.markFresh()
+    if (await load(offset.value, 'manual', true)) polling.markFresh()
     actionNotice.value =
       updated.status === 'DISCONNECTED'
         ? '远程桌面已断开，租约仍保留，可按需重连。'
@@ -423,6 +428,7 @@ async function confirmDisconnect(): Promise<void> {
     actionError.value = workspaceErrorMessage(error)
   } finally {
     setWorking(lease.id, false)
+    polling.reschedule()
   }
 }
 
@@ -433,14 +439,20 @@ function retryFailedConnection(): void {
   if (lease) void enter(lease)
 }
 
+let mounted = false
+
 onMounted(() => {
-  void load().finally(() => polling.start())
+  mounted = true
+  void load().finally(() => {
+    if (mounted) polling.start()
+  })
 })
 onBeforeUnmount(() => {
   releasePending.value = null
   releaseReturnFocus = null
   disconnectPending.value = null
   disconnectReturnFocus = null
+  mounted = false
   polling.stop()
 })
 </script>

@@ -74,6 +74,30 @@ describe('platform API session handling', () => {
     expect(page.total).toBe(41)
   })
 
+  it('normalizes refresh-aware resource collection envelopes without breaking arrays', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        items: [],
+        freshness: {
+          server_time: '2026-08-27T00:00:00Z',
+          data_updated_at: null,
+          last_successful_refresh_at: '2026-08-27T00:00:00Z',
+        },
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const instances = await platformApi.listWorkspaceInstances()
+
+    expect(instances).toHaveLength(0)
+    expect(instances.freshness?.data_updated_at).toBeNull()
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
+      'include_freshness=true',
+    )
+  })
+
   it('keeps lease labels in one list response and sends browser launch claims in POST bodies', async () => {
     const fetchMock = vi
       .fn()

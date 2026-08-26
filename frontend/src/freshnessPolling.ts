@@ -124,11 +124,20 @@ export function createBoundedPolling(options: BoundedPollingOptions) {
     )
   }
 
+  // Actions commonly hold a page-level request gate while they perform the
+  // read-back.  If markFresh() runs before that gate is cleared, the initial
+  // schedule is intentionally suppressed.  Callers can explicitly reschedule
+  // after closing their gate without resetting circuit state.
+  function reschedule(): void {
+    schedule()
+  }
+
   return {
     stale,
     circuitOpen,
     failureCount,
     markFresh,
+    reschedule,
     start,
     stop,
     refreshManually: () => run('manual'),

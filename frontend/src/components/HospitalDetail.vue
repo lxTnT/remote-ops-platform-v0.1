@@ -1,6 +1,14 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing, vue/multiline-html-element-content-newline */
-import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  reactive,
+  ref,
+  watch,
+} from 'vue'
 
 import {
   ApiError,
@@ -17,7 +25,8 @@ import {
   isPermissionError,
   safeErrorMessage,
 } from '@/api/platform'
-import { formatApiDateTime } from '@/dateTime'
+import { formatApiDateTime, freshnessAgeMs } from '@/dateTime'
+import { createBoundedPolling } from '@/freshnessPolling'
 import { navigate, navigateToDirectoryPreservingSearch } from '@/router'
 
 import StatePanel from './StatePanel.vue'
@@ -31,6 +40,7 @@ const props = defineProps<{
 
 const hospital = ref<HospitalDetailsResponse | null>(null)
 const freshness = ref<ApiFreshness | null>(null)
+const freshnessReceivedAt = ref<number | null>(null)
 const environments = ref<RemoteEnvironment[]>([])
 const pools = ref<WorkspacePool[]>([])
 const poolLoadError = ref('')
@@ -49,6 +59,9 @@ const requestNotice = ref('')
 let requestTrigger: HTMLElement | null = null
 const formDialog = ref<HTMLElement | null>(null)
 let formTrigger: HTMLElement | null = null
+let requestSequence = 0
+let detailMutationRevision = 0
+let mounted = false
 
 type WorkspaceAvailability =
   'loading' | 'available' | 'busy' | 'offline' | 'unknown'
@@ -94,6 +107,11 @@ function formatDate(value: string | null | undefined): string {
   return value ? formatApiDateTime(value) : '暂无记录'
 }
 
+function applyFreshness(value: ApiFreshness | null | undefined): void {
+  freshness.value = value ?? null
+  freshnessReceivedAt.value = freshness.value ? Date.now() : null
+}
+
 function configuredLabel(value: boolean | null | undefined): string {
   if (value === true) return '已配置'
   if (value === false) return '未配置'
@@ -132,10 +150,19 @@ function handleAcquired() {
 }
 
 async function refreshAfterAcquired() {
+  const requestId = ++requestSequence
+  const mutationRevision = detailMutationRevision
   try {
     const result = await props.api.getHospital(props.id)
+    if (
+      requestId !== requestSequence ||
+      mutationRevision !== detailMutationRevision ||
+      !mounted
+    ) {
+      return
+    }
     hospital.value = result
-    freshness.value = result.freshness ?? null
+    applyFreshness(result.freshness)
     environments.value = result.remote_environments ?? []
     contractAvailable.value = result.remote_environments !== undefined
     if (contractAvailable.value && props.user.role !== 'ADMIN') {
@@ -266,6 +293,7 @@ async function saveEnvironment() {
   }
   if (form.workspace_policy === 'DEDICATED') form.workspace_pool_id = null
   saving.value = true
+  detailMutationRevision += 1
   saveError.value = ''
   try {
     const saved = editing.value
@@ -310,14 +338,22 @@ async function loadPools(): Promise<void> {
 }
 
 async function load(preserveView = false) {
+  const requestId = ++requestSequence
+  const mutationRevision = detailMutationRevision
   const hasVisibleData = hospital.value !== null
   if (!preserveView || !hasVisibleData) state.value = 'loading'
   refreshing.value = preserveView
   errorMessage.value = ''
   try {
     const result = await props.api.getHospital(props.id)
+    if (
+      requestId !== requestSequence ||
+      mutationRevision !== detailMutationRevision
+    ) {
+      return false
+    }
     hospital.value = result
-    freshness.value = result.freshness ?? null
+    applyFreshness(result.freshness)
     environments.value = result.remote_environments ?? []
     contractAvailable.value = result.remote_environments !== undefined
     await loadPools()
@@ -325,6 +361,7 @@ async function load(preserveView = false) {
       await loadAvailability(environments.value)
     }
     state.value = 'ready'
+    return true
   } catch (error) {
     state.value =
       preserveView && hasVisibleData
@@ -333,6 +370,7 @@ async function load(preserveView = false) {
           ? 'forbidden'
           : 'error'
     errorMessage.value = safeErrorMessage(error, '医院详情加载失败')
+    return false
   } finally {
     refreshing.value = false
   }
@@ -340,9 +378,31 @@ async function load(preserveView = false) {
 
 watch(
   () => props.id,
-  () => void load(),
-  { immediate: true },
+  () => {
+    if (mounted) void load()
+  },
 )
+
+const hasDetailTransition = computed(
+  () =>
+    hospital.value?.remote_status === 'CONFIGURING' ||
+    environments.value.some((environment) =>
+      ['CONFIGURING', 'MAINTENANCE'].includes(environment.status),
+    ),
+)
+
+const polling = createBoundedPolling({
+  isActive: () =>
+    hasDetailTransition.value && !refreshing.value && !saving.value,
+  intervalMs: () => 5_000,
+  refresh: async () => load(true),
+})
+
+const freshnessIsStale = computed(() => {
+  if (polling.stale.value) return true
+  const age = freshnessAgeMs(freshness.value, freshnessReceivedAt.value)
+  return Boolean(age !== null && age > 10_000)
+})
 
 watch(formOpen, (open) => {
   if (open) {
@@ -354,7 +414,16 @@ watch(formOpen, (open) => {
   }
 })
 
+onMounted(() => {
+  mounted = true
+  void load().finally(() => {
+    if (mounted) polling.start()
+  })
+})
+
 onBeforeUnmount(() => {
+  mounted = false
+  polling.stop()
   requestTrigger = null
   formTrigger = null
 })
@@ -398,10 +467,16 @@ onBeforeUnmount(() => {
           <p class="muted">
             医院主数据只读，名称和唯一标识由飞书同步结果决定。
           </p>
-          <p v-if="freshness" class="source-state freshness-status">
+          <p
+            v-if="freshness || freshnessIsStale"
+            class="source-state freshness-status"
+          >
             最近成功刷新：{{
-              formatDate(freshness.last_successful_refresh_at)
-            }}； 服务端数据时间：{{ formatDate(freshness.data_updated_at) }}
+              formatDate(freshness?.last_successful_refresh_at)
+            }}； 服务端数据时间：{{ formatDate(freshness?.data_updated_at) }}
+            <span v-if="freshnessIsStale" class="form-error">
+              状态可能陈旧，请点击“刷新状态”重试。
+            </span>
           </p>
         </div>
         <span
@@ -600,7 +675,7 @@ onBeforeUnmount(() => {
               type="button"
               :disabled="refreshing"
               data-testid="refresh-hospital"
-              @click="load(true)"
+              @click="polling.refreshManually"
             >
               {{ refreshing ? '刷新中…' : '刷新状态' }}
             </button>

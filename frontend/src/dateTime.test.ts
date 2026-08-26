@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { formatApiDateTime } from './dateTime'
+import { formatApiDateTime, freshnessAgeMs } from './dateTime'
 
 describe('formatApiDateTime', () => {
   it.each([
@@ -15,5 +15,18 @@ describe('formatApiDateTime', () => {
 
   it('rejects an API datetime without an explicit timezone', () => {
     expect(formatApiDateTime('2026-01-15T12:00:00')).toBe('时间格式异常')
+  })
+
+  it('calculates freshness from server timestamps plus calibrated response elapsed time', () => {
+    expect(
+      freshnessAgeMs(
+        {
+          server_time: '2026-01-15T12:00:00Z',
+          last_successful_refresh_at: '2026-01-15T11:59:00Z',
+        },
+        1_000,
+        61_000,
+      ),
+    ).toBe(120_000)
   })
 })

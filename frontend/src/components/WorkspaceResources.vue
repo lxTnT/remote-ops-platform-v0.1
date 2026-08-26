@@ -22,7 +22,7 @@ import {
   safeErrorMessage,
 } from '@/api/platform'
 import type { ApiFreshness } from '@/api/platform'
-import { formatApiDateTime, parseApiDateTime } from '@/dateTime'
+import { formatApiDateTime, freshnessAgeMs } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
 import { navigate } from '@/router'
 import StatePanel from './StatePanel.vue'
@@ -52,7 +52,9 @@ const reuseCandidate = ref<WorkspaceInstance | null>(null)
 const modal = ref<HTMLElement | null>(null)
 let returnFocus: HTMLElement | null = null
 const freshness = ref<ApiFreshness | null>(null)
+const freshnessReceivedAt = ref<number | null>(null)
 let mutationRevision = 0
+let activeLoadCount = 0
 
 const poolForm = reactive({ name: '', compatibility_key: '' })
 const instanceForm = reactive({
@@ -191,6 +193,7 @@ async function load(
   }
   if (requestInFlight.value && !force) return false
   const requestRevision = mutationRevision
+  activeLoadCount += 1
   requestInFlight.value = true
   state.value = state.value === 'ready' ? state.value : 'loading'
   errorMessage.value = ''
@@ -211,20 +214,35 @@ async function load(
     pools.value = poolItems
     instances.value = instanceItems
     environments.value = environmentItems
-    freshness.value =
-      instanceItems[0]?.freshness ?? environmentItems[0]?.freshness ?? null
+    const nextFreshness =
+      poolItems.freshness ??
+      instanceItems.freshness ??
+      environmentItems.freshness ??
+      null
+    if (nextFreshness) {
+      freshness.value = nextFreshness
+      freshnessReceivedAt.value = Date.now()
+    }
     state.value = 'ready'
     return true
   } catch (error) {
-    if (error instanceof ApiError && error.status === 403)
+    const hasVisibleData =
+      pools.value.length > 0 ||
+      instances.value.length > 0 ||
+      environments.value.length > 0
+    if (error instanceof ApiError && error.status === 403 && !hasVisibleData)
       state.value = 'forbidden'
-    else {
+    else if (!hasVisibleData) {
       state.value = 'error'
       errorMessage.value = errorText(error, '工作空间资源读取失败')
+    } else {
+      state.value = 'ready'
+      errorMessage.value = errorText(error, '工作空间资源刷新失败')
     }
     return false
   } finally {
-    requestInFlight.value = false
+    activeLoadCount -= 1
+    if (activeLoadCount === 0) requestInFlight.value = false
   }
 }
 
@@ -256,11 +274,8 @@ const polling = createBoundedPolling({
 
 const freshnessIsStale = computed(() => {
   if (polling.stale.value) return true
-  const lastRefresh = freshness.value?.last_successful_refresh_at
-  const parsed = lastRefresh ? parseApiDateTime(lastRefresh) : null
-  return Boolean(
-    parsed && Date.now() - parsed.getTime() > resourceIntervalMs.value * 2,
-  )
+  const age = freshnessAgeMs(freshness.value, freshnessReceivedAt.value)
+  return Boolean(age !== null && age > resourceIntervalMs.value * 2)
 })
 
 function openPoolDialog(): void {
@@ -332,11 +347,13 @@ async function submitPool(): Promise<void> {
     modalError.value = errorText(error, '共享池创建失败')
   } finally {
     poolSubmitting.value = false
+    polling.reschedule()
   }
 }
 
 async function togglePool(pool: WorkspacePool): Promise<void> {
   if (requestInFlight.value || !props.api.updateWorkspacePool) return
+  activeLoadCount += 1
   requestInFlight.value = true
   markMutationStarted()
   errorMessage.value = ''
@@ -347,7 +364,9 @@ async function togglePool(pool: WorkspacePool): Promise<void> {
   } catch (error) {
     errorMessage.value = errorText(error, '共享池状态更新失败')
   } finally {
-    requestInFlight.value = false
+    activeLoadCount -= 1
+    if (activeLoadCount === 0) requestInFlight.value = false
+    polling.reschedule()
   }
 }
 
@@ -480,11 +499,12 @@ async function submitInstance(): Promise<void> {
       noticeMessage.value = '工作空间资源已创建。'
     } else throw new Error('资源写接口尚未加载')
     closeModal(true)
-    if (await load()) polling.markFresh()
+    if (await load(true)) polling.markFresh()
   } catch (error) {
     modalError.value = errorText(error, '工作空间资源保存失败')
   } finally {
     instanceSubmitting.value = false
+    polling.reschedule()
   }
 }
 
@@ -501,27 +521,31 @@ async function confirmReuse(): Promise<void> {
     })
     noticeMessage.value = '复用复核完成，资源已进入可分配状态。'
     closeModal(true)
-    if (await load()) polling.markFresh()
+    if (await load(true)) polling.markFresh()
   } catch (error) {
     modalError.value = errorText(error, '复用复核失败')
   } finally {
     instanceSubmitting.value = false
+    polling.reschedule()
   }
 }
 
 async function refreshInstance(instance: WorkspaceInstance): Promise<void> {
   if (requestInFlight.value || !props.api.refreshWorkspaceInstance) return
+  activeLoadCount += 1
   requestInFlight.value = true
   markMutationStarted()
   errorMessage.value = ''
   try {
     await props.api.refreshWorkspaceInstance(instance.id)
     noticeMessage.value = 'Proxmox 状态已刷新。'
-    if (await load()) polling.markFresh()
+    if (await load(true)) polling.markFresh()
   } catch (error) {
     errorMessage.value = errorText(error, 'Proxmox 状态刷新失败')
   } finally {
-    requestInFlight.value = false
+    activeLoadCount -= 1
+    if (activeLoadCount === 0) requestInFlight.value = false
+    polling.reschedule()
   }
 }
 
@@ -549,11 +573,17 @@ function trapModal(event: KeyboardEvent): void {
   }
 }
 
+let mounted = false
+
 onMounted(() => {
-  void load().finally(() => polling.start())
+  mounted = true
+  void load().finally(() => {
+    if (mounted) polling.start()
+  })
 })
 onBeforeUnmount(() => {
   returnFocus = null
+  mounted = false
   polling.stop()
 })
 </script>

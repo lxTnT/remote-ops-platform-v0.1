@@ -164,23 +164,21 @@ describe('MySessions', () => {
       ...inUseLease,
       status: 'DISCONNECTED' as const,
     })
-    const api = apiWith({
-      listMyLeases: vi
-        .fn()
-        .mockResolvedValueOnce({
-          items: [inUseLease],
-          offset: 0,
-          limit: 20,
-          total: 1,
-        })
-        .mockResolvedValue({
-          items: [{ ...inUseLease, status: 'DISCONNECTED' as const }],
-          offset: 0,
-          limit: 20,
-          total: 1,
-        }),
-      disconnectLease,
-    })
+    const listMyLeases = vi
+      .fn()
+      .mockResolvedValueOnce({
+        items: [inUseLease],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      })
+      .mockResolvedValue({
+        items: [{ ...inUseLease, status: 'DISCONNECTED' as const }],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      })
+    const api = apiWith({ listMyLeases, disconnectLease })
     const wrapper = mount(MySessions, { props: { api, user: operator } })
     await flushPromises()
 
@@ -198,6 +196,7 @@ describe('MySessions', () => {
       expect.objectContaining({ idempotency_key: expect.any(String) }),
     )
     expect(api.releaseLease).not.toHaveBeenCalled()
+    expect(listMyLeases).toHaveBeenCalledTimes(2)
     expect(wrapper.text()).toContain('已断开（可重连）')
   })
 

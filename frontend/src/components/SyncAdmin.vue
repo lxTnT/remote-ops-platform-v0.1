@@ -11,7 +11,7 @@ import {
   isPermissionError,
   safeErrorMessage,
 } from '@/api/platform'
-import { formatApiDateTime, parseApiDateTime } from '@/dateTime'
+import { formatApiDateTime, freshnessAgeMs } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
 
 import StatePanel from './StatePanel.vue'
@@ -40,6 +40,7 @@ const errorMessage = ref('')
 const refreshing = ref(false)
 const requestInFlight = ref(false)
 const freshness = ref<ApiFreshness | null>(null)
+const freshnessReceivedAt = ref<number | null>(null)
 let viewRevision = 0
 
 function withoutLegacyRegionErrors(items: SyncError[]): SyncError[] {
@@ -103,6 +104,7 @@ async function load(source: 'manual' | 'auto' = 'manual'): Promise<boolean> {
     errors.value = withoutLegacyRegionErrors(errorResult)
     hasNextErrors.value = errorResult.length === errorPageSize
     freshness.value = runResult[0]?.freshness ?? null
+    freshnessReceivedAt.value = freshness.value ? Date.now() : null
     state.value = 'ready'
     return true
   } catch (error) {
@@ -136,9 +138,8 @@ const polling = createBoundedPolling({
 
 const freshnessIsStale = computed(() => {
   if (polling.stale.value) return true
-  const lastRefresh = freshness.value?.last_successful_refresh_at
-  const parsed = lastRefresh ? parseApiDateTime(lastRefresh) : null
-  return Boolean(parsed && Date.now() - parsed.getTime() > 10_000)
+  const age = freshnessAgeMs(freshness.value, freshnessReceivedAt.value)
+  return Boolean(age !== null && age > 10_000)
 })
 
 async function changeRunPage(delta: number) {
@@ -209,10 +210,18 @@ function retryErrorPage() {
   void loadErrorPage(errorRetryOffset.value)
 }
 
+let mounted = false
+
 onMounted(() => {
-  void load().finally(() => polling.start())
+  mounted = true
+  void load().finally(() => {
+    if (mounted) polling.start()
+  })
 })
-onBeforeUnmount(() => polling.stop())
+onBeforeUnmount(() => {
+  mounted = false
+  polling.stop()
+})
 </script>
 
 <template>

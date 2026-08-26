@@ -9,7 +9,7 @@ import type {
   PlatformApi,
 } from '@/api/platform'
 import { safeErrorMessage } from '@/api/platform'
-import { formatApiDateTime, parseApiDateTime } from '@/dateTime'
+import { formatApiDateTime, freshnessAgeMs } from '@/dateTime'
 import type {
   AdminPlatformApi,
   AdminReleaseRecovery,
@@ -74,7 +74,9 @@ const dashboardHeading = ref<HTMLElement | null>(null)
 let returnFocus: HTMLElement | null = null
 let recoveryReturnFocus: HTMLElement | null = null
 const freshness = ref<ApiFreshness | null>(null)
+const freshnessReceivedAt = ref<number | null>(null)
 let mutationRevision = 0
+let activeLoadCount = 0
 
 const longLeases = computed(() =>
   leases.value.filter(
@@ -341,11 +343,12 @@ async function load(
     return false
   }
   if (
-    requestInFlight.value ||
+    (requestInFlight.value && !allowDuringForceRelease) ||
     (forceReleaseInFlight.value && !allowDuringForceRelease)
   )
     return false
   const requestRevision = mutationRevision
+  activeLoadCount += 1
   requestInFlight.value = true
   const hasVisibleData = summary.value !== null || leases.value.length > 0
   if (!hasVisibleData) state.value = 'loading'
@@ -367,6 +370,7 @@ async function load(
     offset.value = leasePage.offset
     total.value = leasePage.total
     freshness.value = leasePage.freshness ?? nextSummary.freshness ?? null
+    freshnessReceivedAt.value = freshness.value ? Date.now() : null
     state.value = 'ready'
     return true
   } catch (error) {
@@ -380,7 +384,8 @@ async function load(
     return false
   } finally {
     refreshing.value = false
-    requestInFlight.value = false
+    activeLoadCount -= 1
+    if (activeLoadCount === 0) requestInFlight.value = false
     if (pendingPopState) {
       pendingPopState = false
       readUrlState()
@@ -409,18 +414,17 @@ const polling = createBoundedPolling({
   isActive: () =>
     hasActiveDashboardState.value &&
     !requestInFlight.value &&
-    !forceReleaseInFlight.value,
+    !forceReleaseInFlight.value &&
+    !recoverySubmitting.value &&
+    !releaseSubmitting.value,
   intervalMs: () => dashboardIntervalMs.value,
   refresh: async () => load(offset.value, false, 'auto'),
 })
 
 const freshnessIsStale = computed(() => {
   if (polling.stale.value) return true
-  const lastRefresh = freshness.value?.last_successful_refresh_at
-  const parsed = lastRefresh ? parseApiDateTime(lastRefresh) : null
-  return Boolean(
-    parsed && Date.now() - parsed.getTime() > dashboardIntervalMs.value * 2,
-  )
+  const age = freshnessAgeMs(freshness.value, freshnessReceivedAt.value)
+  return Boolean(age !== null && age > dashboardIntervalMs.value * 2)
 })
 
 function handlePopState(): void {
@@ -540,11 +544,13 @@ async function retryReleaseRecovery(): Promise<void> {
     recovery.value = await props.api.retryReleaseRecovery(lease.lease_id, {
       idempotency_key: createIdempotencyKey('release-recovery'),
     })
+    if (await load(offset.value, true)) polling.markFresh()
     actionNotice.value = '释放撤销重试已提交，系统正在等待 worker 完成。'
   } catch (error) {
     recoveryError.value = safeErrorMessage(error, '释放撤销重试失败')
   } finally {
     recoverySubmitting.value = false
+    polling.reschedule()
   }
 }
 
@@ -638,15 +644,22 @@ async function submitForceRelease() {
   } finally {
     releaseSubmitting.value = false
     forceReleaseInFlight.value = false
+    polling.reschedule()
   }
 }
 
+let mounted = false
+
 onMounted(() => {
+  mounted = true
   readUrlState()
-  void load(offset.value).finally(() => polling.start())
+  void load(offset.value).finally(() => {
+    if (mounted) polling.start()
+  })
   window.addEventListener('popstate', handlePopState)
 })
 onBeforeUnmount(() => {
+  mounted = false
   polling.stop()
   window.removeEventListener('popstate', handlePopState)
 })
