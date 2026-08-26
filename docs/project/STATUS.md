@@ -1,9 +1,9 @@
 # 项目状态
 
 更新时间：2026-08-26
-总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01_LOCAL_PASS / IMPLEMENTATION_IN_PROGRESS / FILE_TRANSFER_POC_PENDING
+总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-02_LOCAL_PASS / IMPLEMENTATION_IN_PROGRESS / FILE_TRANSFER_POC_PENDING
 当前阶段：FE-012 内部试用资源配置、新鲜度/到期释放与租约级文件传输；FE-010 继续 deferred / POC_BLOCKED
-健康度：黄色（FE-012 资源配置闭环已本机实现并通过双轴审查；状态新鲜度、到期释放、真实 Windows 文件传输 POC、累计公司验证和最终包仍待完成）
+健康度：黄色（FE-012 资源配置闭环、状态新鲜度和断开重连刷新已本机实现并通过双轴审查；到期释放、真实 Windows 文件传输 POC、累计公司验证和最终包仍待完成）
 
 FE-012 已按 D-089/ADR-0066 冻结为下一个累计试用包：管理员资源配置闭环、页面状态新鲜度、
 DISCONNECTED 重连前按需 Proxmox 刷新、活动 RDP 到期自动受控撤销、安全完成后自动复用，以及
@@ -15,6 +15,11 @@ FE012-01 已于 2026-08-26 合入本地 `main`：环境启用与申请共用批�
 隔离、活动事实重绑定保护、管理员检查清单和普通用户脱敏状态码已完成。本机后端全量
 `319 passed, 12 skipped`、前端 `125 passed`，合并后定向回归 `61 passed`，Spec/Standards 均 PASS；
 公司字段继续为 `PENDING`，不代表现场通过，也未生成 FE-012 ZIP。
+
+FE012-02 已于 2026-08-27 合入本地 `main`：相关页面采用可见性感知的 5s/15s 有界轮询、三失败
+熔断、服务端时间校准和旧请求竞态保护；`DISCONNECTED` 重连前对精确实例执行事务外按需 PVE
+刷新，失败继续 409 fail-closed。本机后端全量 `323 passed, 12 skipped`、前端 `143 passed`，
+合并后后端定向 `93 passed`、前端关键页 `39 passed`，最终 Spec/Standards 均无 finding。
 
 并行准备：FE-011 r1 公司验证已因登录页坍缩阻断；本轮按 R2 任务书修复所有无侧栏认证状态、认证标题和
 用户名输入语义，修复根 Manifest UTF-8 LF 生成与 validator 负门禁，并把尚未公司验证的 FE-009C r3 矩阵纳入
