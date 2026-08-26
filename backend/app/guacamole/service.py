@@ -35,9 +35,9 @@ from app.guacamole.provider import (
     GuacamoleProvider,
     GuacamoleProviderError,
 )
+from app.workspaces.resource_evaluator import proxmox_snapshot_is_safe
 from app.workspaces.service import (
     _locked_lease,
-    _proxmox_status_is_allocatable,
     complete_release,
     mark_disconnected,
     mark_in_use,
@@ -196,7 +196,7 @@ def _validate_lease_mapping(
 
 def _validate_external_status(instance: WorkspaceInstance) -> None:
     settings = get_settings()
-    if not _proxmox_status_is_allocatable(
+    if not proxmox_snapshot_is_safe(
         instance,
         now=_now(),
         max_age_seconds=settings.proxmox_snapshot_max_age_seconds,

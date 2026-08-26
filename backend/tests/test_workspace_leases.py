@@ -949,7 +949,7 @@ def test_shared_pool_rejects_incompatible_instances(workspace_db) -> None:
         assert audit.object_id == environment.id
 
 
-def test_acquire_rejects_orphan_active_session_and_marks_instance_error(workspace_db) -> None:
+def test_acquire_excludes_orphan_active_session_member(workspace_db) -> None:
     operator, admin, environment, instance, _ = _seed(workspace_db)
     with workspace_db() as session:
         started_at = utcnow() - timedelta(hours=2)
@@ -977,32 +977,53 @@ def test_acquire_rejects_orphan_active_session_and_marks_instance_error(workspac
         }
         first = client.post(f"/api/v1/remote-environments/{environment.id}/leases", json=payload)
         assert first.status_code == 409
-        assert first.json()["error"]["code"] == "WORKSPACE_SESSION_INCONSISTENT"
+        assert first.json()["error"]["code"] == "WORKSPACE_BUSY"
         repeated = client.post(f"/api/v1/remote-environments/{environment.id}/leases", json=payload)
         assert repeated.status_code == 409
-        assert repeated.json()["error"]["code"] == "WORKSPACE_SESSION_INCONSISTENT"
+        assert repeated.json()["error"]["code"] == "WORKSPACE_BUSY"
     with workspace_db() as session:
         loaded_instance = session.get(WorkspaceInstance, instance.id)
         assert loaded_instance is not None
-        assert loaded_instance.status == WorkspaceInstanceStatus.ERROR
+        assert loaded_instance.status == WorkspaceInstanceStatus.AVAILABLE
         assert session.scalar(select(WorkspaceLease).where(WorkspaceLease.id == orphan_lease_id))
-        audit = session.scalar(
-            select(AuditLog).where(
-                AuditLog.action == "WORKSPACE_SESSION_INCONSISTENT",
-                AuditLog.object_id == instance.id,
-            )
-        )
-        assert audit is not None
-        assert audit.object_type == "WORKSPACE_INSTANCE"
-        assert audit.result == "FAILURE"
-        assert "synthetic-orphan-session" not in str(audit.change_summary)
         acquisition = session.scalar(
             select(WorkspaceLeaseAcquisition).where(
                 WorkspaceLeaseAcquisition.user_id == operator.id
             )
         )
         assert acquisition is not None
-        assert acquisition.result_error_code == "WORKSPACE_SESSION_INCONSISTENT"
+        assert acquisition.result_error_code == "WORKSPACE_BUSY"
+
+
+def test_pool_acquisition_skips_orphan_member_and_uses_safe_member(workspace_db) -> None:
+    operator, admin, environment, first, second = _seed(workspace_db, pooled=True)
+    assert second is not None
+    with workspace_db() as session:
+        started_at = utcnow() - timedelta(hours=2)
+        orphan_lease = WorkspaceLease(
+            workspace_instance_id=first.id,
+            remote_environment_id=environment.id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.RELEASED,
+            started_at=started_at,
+            expected_end_at=started_at + timedelta(hours=1),
+            released_at=started_at + timedelta(minutes=30),
+        )
+        session.add(orphan_lease)
+        session.flush()
+        session.add(
+            RemoteSession(lease_id=orphan_lease.id, guacamole_session_id="synthetic-pool-orphan")
+        )
+        first.status = WorkspaceInstanceStatus.AVAILABLE
+        session.commit()
+
+    with _client(workspace_db, user=operator, admin=admin) as client:
+        response = client.post(
+            f"/api/v1/remote-environments/{environment.id}/leases",
+            json={"idempotency_key": "pool-orphan-safe-1", "reason": "synthetic pool orphan"},
+        )
+        assert response.status_code == 201
+        assert response.json()["workspace_instance_id"] == str(second.id)
 
 
 def test_acquire_integrity_error_classification_is_slot_specific() -> None:

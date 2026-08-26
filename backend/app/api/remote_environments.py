@@ -34,6 +34,7 @@ from app.workspaces.resource_evaluator import (
     RemoteEnvironmentEvaluation,
     ResourceComputedState,
     evaluate_remote_environment,
+    evaluate_remote_environments,
 )
 
 router = APIRouter(prefix="/api/v1", tags=["remote-environments"])
@@ -89,6 +90,8 @@ class RemoteEnvironmentResponse(BaseModel):
     bastion_configured: bool
     computed_state: str
     requestable: bool
+    availability_error_code: str | None
+    availability_message: str | None
     evaluation: RemoteEnvironmentEvaluationResponse | None = None
 
 
@@ -178,20 +181,50 @@ def _evaluation_response(
     )
 
 
+RESOURCE_AVAILABILITY_MESSAGES: dict[str, str] = {
+    "REMOTE_ENVIRONMENT_NOT_FOUND": "当前远程环境暂不可用，请稍后重试。",
+    "WORKSPACE_POOL_INVALID": "当前共享池配置暂不可用，请联系管理员。",
+    "WORKSPACE_POOL_COMPATIBILITY_UNAVAILABLE": "当前共享池配置暂不可用，请联系管理员。",
+    "VM_EXTERNAL_STATUS_UNSAFE": "工作空间状态待确认，请稍后重试。",
+    "WORKSPACE_INCOMPATIBLE": "当前工作空间配置暂不可用，请联系管理员。",
+    "VM_OFFLINE": "当前工作空间暂不可用，请稍后重试。",
+    "WORKSPACE_BUSY": "当前没有可用工作空间，请稍后重试。",
+    "RESOURCE_STATUS_UNAVAILABLE": "当前远程环境暂不可用，请稍后重试。",
+}
+
+
+def _availability_message(error_code: str | None) -> str | None:
+    if error_code is None:
+        return None
+    return RESOURCE_AVAILABILITY_MESSAGES.get(
+        error_code,
+        RESOURCE_AVAILABILITY_MESSAGES["RESOURCE_STATUS_UNAVAILABLE"],
+    )
+
+
 def remote_environment_response(
     environment: RemoteEnvironment,
     session: Session | None = None,
     *,
     include_evaluation: bool = False,
+    evaluation: RemoteEnvironmentEvaluation | None = None,
 ) -> RemoteEnvironmentResponse:
-    evaluation = (
-        evaluate_remote_environment(session, environment.id) if session is not None else None
-    )
+    if evaluation is None and session is not None:
+        evaluation = evaluate_remote_environment(session, environment.id)
     requestable = evaluation.requestable if evaluation is not None else False
     computed_state = (
         evaluation.computed_state.value
         if include_evaluation and evaluation is not None
         else ("AVAILABLE" if requestable else "UNAVAILABLE")
+    )
+    availability_error_code = (
+        None
+        if requestable
+        else (
+            evaluation.acquisition_error_code
+            if evaluation is not None
+            else "RESOURCE_STATUS_UNAVAILABLE"
+        )
     )
     return RemoteEnvironmentResponse(
         id=environment.id,
@@ -208,6 +241,8 @@ def remote_environment_response(
         bastion_configured=bool(environment.bastion_url),
         computed_state=computed_state,
         requestable=requestable,
+        availability_error_code=availability_error_code,
+        availability_message=_availability_message(availability_error_code),
         evaluation=_evaluation_response(evaluation) if include_evaluation and evaluation else None,
     )
 
@@ -355,11 +390,15 @@ def list_remote_environments(
     environments = session.scalars(
         query.order_by(RemoteEnvironment.name, RemoteEnvironment.id).offset(offset).limit(limit)
     ).all()
+    evaluations = evaluate_remote_environments(
+        session, [environment.id for environment in environments]
+    )
     return [
         remote_environment_response(
             environment,
             session,
             include_evaluation=user.role.value == "ADMIN",
+            evaluation=evaluations[environment.id],
         )
         for environment in environments
     ]
@@ -440,6 +479,14 @@ def update_remote_environment(
 
     previous_status = environment.status
     updates: dict[str, Any] = payload.model_dump(exclude_unset=True)
+    if {"workspace_policy", "workspace_pool_id"}.intersection(updates):
+        old_evaluation = evaluate_remote_environment(session, environment.id, for_update=True)
+        if any("INSTANCE_ACTIVE_FACTS" in member.reason_codes for member in old_evaluation.members):
+            raise AppError(
+                "WORKSPACE_IN_USE",
+                "Remote environment has active workspace facts and cannot change assignment",
+                status_code=409,
+            )
     policy = updates.get("workspace_policy", environment.workspace_policy)
     pool_id = updates.get("workspace_pool_id", environment.workspace_pool_id)
     _validate_workspace_assignment(session, policy=policy, pool_id=pool_id)

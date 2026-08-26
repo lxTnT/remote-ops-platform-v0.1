@@ -29,7 +29,6 @@ from app.db.models import (
     GuacamoleLaunchIntent,
     GuacamoleLaunchIntentStatus,
     GuacamoleRevokeOutbox,
-    ProxmoxStatus,
     RemoteEnvironment,
     RemoteSession,
     User,
@@ -51,9 +50,8 @@ from app.proxmox.service import refresh_workspace_instance
 from app.workspaces.resource_evaluator import (
     RemoteEnvironmentEvaluation,
     evaluate_remote_environment,
-)
-from app.workspaces.resource_evaluator import (
-    instance_has_active_facts as evaluate_instance_has_active_facts,
+    instance_has_active_facts,
+    proxmox_snapshot_is_safe,
 )
 
 logger = logging.getLogger(__name__)
@@ -354,32 +352,12 @@ def _environment_for_acquisition(
     return environment, evaluation
 
 
-def _proxmox_status_is_allocatable(
-    instance: WorkspaceInstance, *, now: datetime, max_age_seconds: int
-) -> bool:
-    """Fail closed unless a recent, successful RUNNING snapshot is present.
-
-    This gate deliberately does not change the business state or release an
-    existing lease.  A failed/unknown refresh remains visible as external
-    evidence and only prevents a new acquisition from selecting the instance.
-    """
-
-    synced_at = instance.proxmox_last_synced_at
-    if instance.proxmox_status != ProxmoxStatus.RUNNING or synced_at is None:
-        return False
-    if instance.proxmox_last_error_at is not None and instance.proxmox_last_error_at > synced_at:
-        return False
-    return synced_at >= now - timedelta(seconds=max_age_seconds)
-
-
 def _candidate_instances(
     session: Session,
-    environment: RemoteEnvironment,
     *,
     candidate_ids: tuple[UUID, ...],
     for_update: bool = True,
 ) -> list[WorkspaceInstance]:
-    del environment
     query = select(WorkspaceInstance).where(WorkspaceInstance.id.in_(candidate_ids))
     statement = query.order_by(WorkspaceInstance.id)
     # The row lock is part of the same transaction as lease and slot writes.
@@ -391,12 +369,8 @@ def _candidate_instances(
 def _has_safe_candidate(
     session: Session,
     environment_id: UUID,
-    *,
-    now: datetime,
-    max_age_seconds: int,
 ) -> bool:
     _environment, evaluation = _environment_for_acquisition(session, environment_id)
-    del now, max_age_seconds
     return evaluation.requestable
 
 
@@ -492,7 +466,6 @@ def acquire_lease_with_on_demand_refresh(
         environment, evaluation = _environment_for_acquisition(session, environment_id)
         candidates = _candidate_instances(
             session,
-            environment,
             candidate_ids=evaluation.member_instance_ids,
             for_update=False,
         )
@@ -530,8 +503,6 @@ def acquire_lease_with_on_demand_refresh(
             if _has_safe_candidate(
                 session,
                 environment_id,
-                now=_now(),
-                max_age_seconds=settings.proxmox_snapshot_max_age_seconds,
             ):
                 session.rollback()
                 break
@@ -596,12 +567,6 @@ def _free_instance(session: Session, instance: WorkspaceInstance) -> None:
         instance.status = WorkspaceInstanceStatus.AVAILABLE
 
 
-def instance_has_active_facts(session: Session, instance_id: UUID) -> bool:
-    """Return whether a member has any fact that makes rebinding unsafe."""
-
-    return evaluate_instance_has_active_facts(session, instance_id)
-
-
 def verify_workspace_reuse(
     session: Session,
     *,
@@ -648,7 +613,7 @@ def verify_workspace_reuse(
                 "Workspace instance compatibility does not match its pool",
                 status_code=422,
             )
-    if not _proxmox_status_is_allocatable(
+    if not proxmox_snapshot_is_safe(
         instance,
         now=_now(),
         max_age_seconds=get_settings().proxmox_snapshot_max_age_seconds,
@@ -779,7 +744,6 @@ def acquire_lease(
         )
         candidates = _candidate_instances(
             session,
-            environment,
             candidate_ids=evaluation.candidate_instance_ids,
         )
         instances_by_id = {candidate.id: candidate for candidate in candidates}

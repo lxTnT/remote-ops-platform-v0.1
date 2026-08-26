@@ -109,6 +109,8 @@ export interface RemoteEnvironment {
   credential_configured?: boolean | null
   computed_state?: RemoteEnvironmentComputedState
   requestable?: boolean
+  availability_error_code?: string | null
+  availability_message?: string | null
   evaluation?: RemoteEnvironmentEvaluation | null
 }
 

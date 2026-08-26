@@ -32,6 +32,7 @@ from app.db.models import (
     User,
     UserRole,
 )
+from app.workspaces.resource_evaluator import evaluate_remote_environments
 
 router = APIRouter(prefix="/api/v1", tags=["sync"])
 DBSession = Annotated[Session, Depends(get_db)]
@@ -203,6 +204,9 @@ def get_hospital(
         )
     hospital, remote_status = row
     environments = visible_environments(session, hospital_id=hospital.id, user=user)
+    evaluations = evaluate_remote_environments(
+        session, [environment.id for environment in environments]
+    )
     base = _hospital_response(hospital, remote_status)
     return HospitalDetailResponse(
         **base.model_dump(),
@@ -211,6 +215,7 @@ def get_hospital(
                 environment,
                 session,
                 include_evaluation=user.role == UserRole.ADMIN,
+                evaluation=evaluations[environment.id],
             )
             for environment in environments
         ],

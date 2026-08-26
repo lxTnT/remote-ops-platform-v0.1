@@ -3,10 +3,11 @@ from __future__ import annotations
 import uuid
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -25,6 +26,9 @@ from app.db.models import (
     UserRole,
     WorkspaceInstance,
     WorkspaceInstanceStatus,
+    WorkspaceLease,
+    WorkspaceLeaseSlot,
+    WorkspaceLeaseStatus,
     WorkspacePolicy,
     WorkspacePool,
     WorkspaceReuseStatus,
@@ -188,6 +192,55 @@ def test_admin_detail_and_list_are_safe_and_filterable(remote_context) -> None:
         assert [item["name"] for item in response.json()] == ["已启用环境"]
 
 
+def test_remote_environment_list_uses_bounded_batch_evaluation(remote_context) -> None:
+    factory, hospital, _operator, admin = remote_context
+    with factory() as session:
+        for index in range(8):
+            environment = RemoteEnvironment(
+                id=uuid.uuid4(),
+                hospital_id=hospital.id,
+                name=f"脱敏批量环境-{index}",
+                environment_type=EnvironmentType.TEST,
+                workspace_policy=WorkspacePolicy.DEDICATED,
+                status=RemoteEnvironmentStatus.ENABLED,
+            )
+            session.add(
+                WorkspaceInstance(
+                    id=uuid.uuid4(),
+                    dedicated_environment=environment,
+                    proxmox_node="redacted-node",
+                    proxmox_vm_id=1900 + index,
+                    vm_name=f"脱敏批量工作空间-{index}",
+                    guacamole_connection_id=f"connection-redacted-1900-{index}",
+                    status=WorkspaceInstanceStatus.AVAILABLE,
+                    reuse_status=WorkspaceReuseStatus.READY,
+                    proxmox_status=ProxmoxStatus.RUNNING,
+                    proxmox_last_synced_at=utcnow(),
+                )
+            )
+        session.commit()
+
+    engine = factory.kw["bind"]
+    select_statements: list[str] = []
+
+    def count_selects(_conn, _cursor, statement: str, _parameters, _context, _executemany) -> None:
+        if statement.lstrip().upper().startswith("SELECT"):
+            select_statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", count_selects)
+    try:
+        with _client(factory, user=admin, admin=admin) as client:
+            response = client.get("/api/v1/remote-environments", params={"limit": 100})
+            assert response.status_code == 200
+            assert len(response.json()) == 8
+    finally:
+        event.remove(engine, "before_cursor_execute", count_selects)
+
+    # One list query plus bounded environment/hospital/member/fact reads.  A
+    # per-environment evaluator would issue dozens of SELECTs for this fixture.
+    assert len(select_statements) <= 10
+
+
 def test_admin_create_patch_audit_and_write_only_fields(remote_context) -> None:
     factory, hospital, operator, admin = remote_context
     with _client(factory, user=admin, admin=admin) as client:
@@ -264,6 +317,69 @@ def test_environment_enable_requires_a_safe_resource_member(remote_context) -> N
         assert body["evaluation"]["safe_member_count"] == 1
 
 
+def test_environment_rebinding_rejects_active_facts_on_old_members(remote_context) -> None:
+    factory, hospital, operator, admin = remote_context
+    with factory() as session:
+        pool = WorkspacePool(
+            id=uuid.uuid4(),
+            name="脱敏共享池-重绑定",
+            pool_type="SHARED",
+            enabled=True,
+            compatibility_key="compat-redacted-rebinding",
+        )
+        environment = RemoteEnvironment(
+            id=uuid.uuid4(),
+            hospital_id=hospital.id,
+            name="脱敏活动专属环境",
+            environment_type=EnvironmentType.PRODUCTION,
+            workspace_policy=WorkspacePolicy.DEDICATED,
+            status=RemoteEnvironmentStatus.ENABLED,
+        )
+        instance = WorkspaceInstance(
+            id=uuid.uuid4(),
+            dedicated_environment_id=environment.id,
+            proxmox_node="redacted-node",
+            proxmox_vm_id=1810,
+            vm_name="脱敏活动专属工作空间",
+            guacamole_connection_id="connection-redacted-1810",
+            status=WorkspaceInstanceStatus.LEASED,
+            reuse_status=WorkspaceReuseStatus.READY,
+            proxmox_status=ProxmoxStatus.RUNNING,
+            proxmox_last_synced_at=utcnow(),
+        )
+        lease = WorkspaceLease(
+            id=uuid.uuid4(),
+            workspace_instance=instance,
+            remote_environment=environment,
+            user=operator,
+            status=WorkspaceLeaseStatus.LEASED,
+            started_at=utcnow(),
+            expected_end_at=utcnow() + timedelta(hours=1),
+        )
+        session.add_all([pool, environment, instance, lease])
+        session.flush()
+        session.add(WorkspaceLeaseSlot(workspace_instance_id=instance.id, lease_id=lease.id))
+        session.commit()
+
+    with _client(factory, user=admin, admin=admin) as client:
+        response = client.patch(
+            f"/api/v1/remote-environments/{environment.id}",
+            json={
+                "workspace_policy": "POOL",
+                "workspace_pool_id": str(pool.id),
+            },
+        )
+        assert response.status_code == 409
+        assert response.json()["error"]["code"] == "WORKSPACE_IN_USE"
+
+    with factory() as session:
+        stored = session.get(RemoteEnvironment, environment.id)
+        assert stored is not None
+        assert stored.workspace_policy == WorkspacePolicy.DEDICATED
+        assert stored.workspace_pool_id is None
+        assert session.get(WorkspaceLeaseSlot, instance.id) is not None
+
+
 def test_enabled_external_fault_is_visible_to_admin_but_redacted_for_operator(
     remote_context,
 ) -> None:
@@ -312,6 +428,8 @@ def test_enabled_external_fault_is_visible_to_admin_but_redacted_for_operator(
         assert body["status"] == "ENABLED"
         assert body["computed_state"] == "UNAVAILABLE"
         assert body["requestable"] is False
+        assert body["availability_error_code"] == "VM_EXTERNAL_STATUS_UNSAFE"
+        assert body["availability_message"] == "工作空间状态待确认，请稍后重试。"
         assert body["evaluation"]["reason_codes"]
         assert "INSTANCE_PROXMOX_NOT_RUNNING" in body["evaluation"]["reason_codes"]
 
@@ -325,7 +443,10 @@ def test_enabled_external_fault_is_visible_to_admin_but_redacted_for_operator(
         assert body["status"] == "ENABLED"
         assert body["computed_state"] == "UNAVAILABLE"
         assert body["requestable"] is False
+        assert body["availability_error_code"] == "VM_EXTERNAL_STATUS_UNSAFE"
+        assert body["availability_message"] == "工作空间状态待确认，请稍后重试。"
         assert body["evaluation"] is None
+        assert str(instance.id) not in response.text
 
 
 def test_validation_conflict_pool_and_operator_permissions(remote_context) -> None:

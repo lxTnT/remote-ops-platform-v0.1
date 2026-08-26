@@ -97,9 +97,7 @@ def test_dedicated_evaluation_uses_only_safe_members() -> None:
             assert evaluation.requestable is True
             assert evaluation.computed_state.value == "READY"
             assert evaluation.safe_instance_ids == (safe.id,)
-            bad_evaluation = next(
-                item for item in evaluation.members if item.instance_id == bad.id
-            )
+            bad_evaluation = next(item for item in evaluation.members if item.instance_id == bad.id)
             assert "INSTANCE_GUACAMOLE_MAPPING_INCOMPLETE" in bad_evaluation.reason_codes
     finally:
         Base.metadata.drop_all(factory.kw["bind"])
@@ -311,9 +309,10 @@ def test_active_session_and_handoff_facts_block_rebinding() -> None:
             )
             session.add(remote_session)
             session.commit()
-            assert "INSTANCE_ACTIVE_FACTS" in evaluate_remote_environment(
-                session, environment.id
-            ).members[0].reason_codes
+            assert (
+                "INSTANCE_ACTIVE_FACTS"
+                in evaluate_remote_environment(session, environment.id).members[0].reason_codes
+            )
             session.delete(remote_session)
             session.commit()
 
@@ -329,14 +328,16 @@ def test_active_session_and_handoff_facts_block_rebinding() -> None:
             )
             session.add(intent)
             session.commit()
-            assert "INSTANCE_ACTIVE_FACTS" in evaluate_remote_environment(
-                session, environment.id
-            ).members[0].reason_codes
+            assert (
+                "INSTANCE_ACTIVE_FACTS"
+                in evaluate_remote_environment(session, environment.id).members[0].reason_codes
+            )
             intent.status = GuacamoleLaunchIntentStatus.CONNECTED
             session.commit()
-            assert "INSTANCE_ACTIVE_FACTS" in evaluate_remote_environment(
-                session, environment.id
-            ).members[0].reason_codes
+            assert (
+                "INSTANCE_ACTIVE_FACTS"
+                in evaluate_remote_environment(session, environment.id).members[0].reason_codes
+            )
             session.delete(intent)
             session.commit()
 
@@ -351,14 +352,84 @@ def test_active_session_and_handoff_facts_block_rebinding() -> None:
             )
             session.add(claim)
             session.commit()
-            assert "INSTANCE_ACTIVE_FACTS" in evaluate_remote_environment(
-                session, environment.id
-            ).members[0].reason_codes
+            assert (
+                "INSTANCE_ACTIVE_FACTS"
+                in evaluate_remote_environment(session, environment.id).members[0].reason_codes
+            )
             claim.state = "CONSUMED"
             session.commit()
-            assert "INSTANCE_ACTIVE_FACTS" in evaluate_remote_environment(
-                session, environment.id
-            ).members[0].reason_codes
+            assert (
+                "INSTANCE_ACTIVE_FACTS"
+                in evaluate_remote_environment(session, environment.id).members[0].reason_codes
+            )
+    finally:
+        Base.metadata.drop_all(factory.kw["bind"])
+        factory.kw["bind"].dispose()
+
+
+def test_pool_candidate_ids_exclude_orphan_active_session_but_keep_safe_member() -> None:
+    factory = _factory()
+    try:
+        with factory() as session:
+            hospital = _hospital()
+            user = User(
+                id=uuid.uuid4(),
+                feishu_user_id="fe012-orphan-operator-redacted",
+                name="脱敏运维",
+                role=UserRole.OPERATOR,
+            )
+            pool = WorkspacePool(
+                id=uuid.uuid4(),
+                name="脱敏孤立事实共享池",
+                pool_type="SHARED",
+                compatibility_key="compat-orphan-redacted",
+                enabled=True,
+            )
+            environment = RemoteEnvironment(
+                id=uuid.uuid4(),
+                hospital=hospital,
+                name="脱敏孤立事实共享环境",
+                environment_type=EnvironmentType.PRODUCTION,
+                workspace_policy=WorkspacePolicy.POOL,
+                workspace_pool=pool,
+                status=RemoteEnvironmentStatus.ENABLED,
+            )
+            orphan = _safe_instance(
+                pool=pool,
+                compatibility_key=pool.compatibility_key,
+                proxmox_vm_id=1231,
+            )
+            safe = _safe_instance(
+                pool=pool,
+                compatibility_key=pool.compatibility_key,
+                proxmox_vm_id=1232,
+            )
+            lease = WorkspaceLease(
+                id=uuid.uuid4(),
+                workspace_instance=orphan,
+                remote_environment=environment,
+                user=user,
+                status=WorkspaceLeaseStatus.DISCONNECTED,
+                started_at=utcnow(),
+                expected_end_at=utcnow() + timedelta(hours=1),
+            )
+            session.add_all([hospital, user, pool, environment, orphan, safe, lease])
+            session.flush()
+            session.add(
+                RemoteSession(
+                    id=uuid.uuid4(),
+                    lease_id=lease.id,
+                    guacamole_session_id="session-redacted-orphan",
+                    connected_at=utcnow(),
+                )
+            )
+            session.commit()
+
+            evaluation = evaluate_remote_environment(session, environment.id)
+
+            assert orphan.id not in evaluation.candidate_instance_ids
+            assert safe.id in evaluation.candidate_instance_ids
+            assert safe.id in evaluation.safe_instance_ids
     finally:
         Base.metadata.drop_all(factory.kw["bind"])
         factory.kw["bind"].dispose()

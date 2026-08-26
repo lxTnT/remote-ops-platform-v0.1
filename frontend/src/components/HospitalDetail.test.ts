@@ -161,6 +161,34 @@ describe('HospitalDetail', () => {
     ).toBeDefined()
   })
 
+  it('shows the stable redacted unavailable message for operators', async () => {
+    const getHospital = vi.fn().mockResolvedValue({
+      ...operatorHospital,
+      remote_environments: [
+        {
+          ...operatorHospital.remote_environments[0],
+          computed_state: 'UNAVAILABLE' as const,
+          requestable: false,
+          availability_error_code: 'VM_EXTERNAL_STATUS_UNSAFE',
+          availability_message: '工作空间状态待确认，请稍后重试。',
+        },
+      ],
+    })
+    const wrapper = mount(HospitalDetail, {
+      props: {
+        api: apiWith(getHospital),
+        user: operator,
+        id: operatorHospital.id,
+      },
+    })
+    await flushPromises()
+
+    expect(
+      wrapper.get('[data-testid="environment-availability-message"]').text(),
+    ).toBe('工作空间状态待确认，请稍后重试。')
+    expect(wrapper.text()).not.toContain('VM_EXTERNAL_STATUS_UNSAFE')
+  })
+
   it('does not send hospital_id when updating an existing environment', async () => {
     const getHospital = vi.fn().mockResolvedValue({
       id: 'hospital-redacted-3',

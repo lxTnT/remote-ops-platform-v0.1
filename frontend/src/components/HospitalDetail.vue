@@ -472,6 +472,13 @@ onBeforeUnmount(() => {
                 </span>
               </div>
               <h3>{{ environment.name }}</h3>
+              <p
+                v-if="user.role !== 'ADMIN' && environment.availability_message"
+                class="muted availability-message"
+                data-testid="environment-availability-message"
+              >
+                {{ environment.availability_message }}
+              </p>
               <dl class="compact-details">
                 <div>
                   <dt>VPN 厂商</dt>

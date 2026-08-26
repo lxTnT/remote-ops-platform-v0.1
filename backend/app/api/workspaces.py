@@ -48,10 +48,10 @@ from app.guacamole.service import (
 )
 from app.proxmox.provider import ProxmoxProvider
 from app.proxmox.service import refresh_workspace_instance
+from app.workspaces.resource_evaluator import instance_has_active_facts
 from app.workspaces.service import (
     acquire_lease_with_on_demand_refresh,
     disconnect_lease,
-    instance_has_active_facts,
     release_lease,
     renew_lease,
     verify_workspace_reuse,
