@@ -501,6 +501,10 @@ describe('MySessions', () => {
 
   it('automatically refreshes lifecycle state and updates stale disconnect notice', async () => {
     vi.useFakeTimers()
+    Object.defineProperty(document, 'hidden', {
+      configurable: true,
+      value: false,
+    })
     const disconnecting = {
       ...activeLease,
       status: 'IN_USE' as const,
@@ -530,7 +534,7 @@ describe('MySessions', () => {
     })
     await flushPromises()
 
-    await vi.advanceTimersByTimeAsync(5000)
+    await vi.advanceTimersByTimeAsync(15_000)
     await flushPromises()
 
     expect(listMyLeases).toHaveBeenCalledTimes(2)

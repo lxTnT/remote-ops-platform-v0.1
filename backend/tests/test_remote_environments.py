@@ -163,6 +163,9 @@ def test_admin_detail_and_list_are_safe_and_filterable(remote_context) -> None:
         detail = client.get(f"/api/v1/hospitals/{hospital.id}")
         assert detail.status_code == 200
         body = detail.json()
+        assert body["freshness"]["server_time"].endswith("Z")
+        assert body["freshness"]["last_successful_refresh_at"].endswith("Z")
+        assert body["freshness"]["data_updated_at"].endswith("Z")
         assert {item["name"] for item in body["remote_environments"]} == {
             "已启用环境",
             "维护环境",
@@ -183,6 +186,7 @@ def test_admin_detail_and_list_are_safe_and_filterable(remote_context) -> None:
     with _client(factory, user=operator, admin=admin) as client:
         hospitals = client.get("/api/v1/hospitals")
         assert hospitals.status_code == 200
+        assert hospitals.json()["freshness"]["server_time"].endswith("Z")
         assert "脱敏医院-已停用" not in {item["name"] for item in hospitals.json()["items"]}
         assert client.get(f"/api/v1/hospitals/{disabled_hospital.id}").status_code == 404
         response = client.get(

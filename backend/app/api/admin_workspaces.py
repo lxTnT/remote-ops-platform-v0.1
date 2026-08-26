@@ -20,7 +20,7 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from app.api.auth import require_admin
 from app.api.dependencies import get_db
-from app.api.schema import ApiModel
+from app.api.schema import ApiFreshness, ApiModel, api_freshness
 from app.core.config import Settings, get_settings
 from app.db.models import (
     AuditLog,
@@ -68,6 +68,7 @@ class AdminWorkspaceSummaryResponse(ApiModel):
     abnormal_count: int
     snapshot_stale_count: int
     active_lease_count: int
+    freshness: ApiFreshness
 
 
 class AdminSnapshotResponse(ApiModel):
@@ -115,6 +116,7 @@ class AdminWorkspaceLeaseListResponse(ApiModel):
     offset: int
     limit: int
     total: int
+    freshness: ApiFreshness
 
 
 class AdminReleaseRetryRequest(ApiModel):
@@ -291,6 +293,7 @@ def workspace_summary(
         abnormal_count=abnormal,
         snapshot_stale_count=snapshot_stale_count,
         active_lease_count=active_lease_count,
+        freshness=api_freshness(*(instance.updated_at for instance in snapshot_rows)),
     )
 
 
@@ -528,7 +531,15 @@ def list_workspace_leases(
             revoke_error_code,
         ) in rows
     ]
-    return AdminWorkspaceLeaseListResponse(items=items, offset=offset, limit=limit, total=total)
+    return AdminWorkspaceLeaseListResponse(
+        items=items,
+        offset=offset,
+        limit=limit,
+        total=total,
+        freshness=api_freshness(
+            *(timestamp for row in rows for timestamp in (row[0].updated_at, row[1].updated_at))
+        ),
+    )
 
 
 @router.get(

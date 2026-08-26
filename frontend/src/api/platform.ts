@@ -46,6 +46,12 @@ export type WorkspaceLeaseStatus =
 export type GuacamoleLaunchStatus =
   'PENDING' | 'CONNECTED' | 'FAILED' | 'EXPIRED'
 
+export interface ApiFreshness {
+  server_time: string
+  data_updated_at: string | null
+  last_successful_refresh_at: string
+}
+
 export interface CurrentUser {
   id: string
   name: string
@@ -111,6 +117,7 @@ export interface RemoteEnvironment {
   requestable?: boolean
   availability_error_code?: string | null
   availability_message?: string | null
+  freshness?: ApiFreshness
   evaluation?: RemoteEnvironmentEvaluation | null
 }
 
@@ -155,6 +162,7 @@ export interface WorkspaceInstance {
   proxmox_last_synced_at: string | null
   proxmox_last_error_at: string | null
   proxmox_last_error_code: string | null
+  freshness?: ApiFreshness
 }
 
 export interface WorkspacePool {
@@ -230,6 +238,7 @@ export interface WorkspaceLeasePage {
   offset: number
   limit: number
   total: number
+  freshness?: ApiFreshness
 }
 
 export interface LeaseAcquireInput {
@@ -259,6 +268,7 @@ export interface GuacamoleLaunch {
 
 export interface HospitalDetailsResponse extends Hospital {
   remote_environments?: RemoteEnvironment[]
+  freshness?: ApiFreshness
 }
 
 export interface SyncRun {
@@ -274,6 +284,7 @@ export interface SyncRun {
   records_deactivated: number
   records_failed: number
   error_code: string | null
+  freshness?: ApiFreshness
 }
 
 export interface SyncError {
@@ -300,6 +311,7 @@ export interface HospitalPage {
   offset: number
   limit: number
   total: number
+  freshness?: ApiFreshness
 }
 
 export interface RemoteEnvironmentInput {

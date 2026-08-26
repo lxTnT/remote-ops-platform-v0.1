@@ -80,6 +80,31 @@ describe('HospitalDirectory', () => {
     expect(wrapper.find('button').exists()).toBe(true)
   })
 
+  it('exposes the server freshness contract and preserves search state on manual refresh', async () => {
+    const listHospitals = vi.fn().mockResolvedValue({
+      ...hospitalPage([]),
+      freshness: {
+        server_time: '2026-08-26T12:00:00Z',
+        data_updated_at: '2026-08-26T11:59:00Z',
+        last_successful_refresh_at: '2026-08-26T12:00:00Z',
+      },
+    })
+    const wrapper = mount(HospitalDirectory, {
+      props: { api: apiWith(listHospitals), user },
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="refresh-directory"]').trigger('click')
+    await flushPromises()
+
+    expect(listHospitals).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('最近成功刷新')
+    expect(wrapper.get('input[type="search"]').element).toHaveProperty(
+      'value',
+      '',
+    )
+  })
+
   it('uses a text-first status treatment with a secondary diagnostic code', async () => {
     const listHospitals = vi.fn().mockResolvedValue(
       hospitalPage([

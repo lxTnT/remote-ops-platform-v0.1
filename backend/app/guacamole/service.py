@@ -35,6 +35,8 @@ from app.guacamole.provider import (
     GuacamoleProvider,
     GuacamoleProviderError,
 )
+from app.proxmox.provider import ProxmoxProvider
+from app.proxmox.service import refresh_workspace_instance
 from app.workspaces.resource_evaluator import proxmox_snapshot_is_safe
 from app.workspaces.service import (
     _locked_lease,
@@ -206,6 +208,83 @@ def _validate_external_status(instance: WorkspaceInstance) -> None:
             "Workspace external status is not currently safe",
             409,
         )
+
+
+def _refresh_disconnected_instance_if_needed(
+    session: Session,
+    *,
+    lease_id: UUID,
+    user_id: UUID,
+    provider: ProxmoxProvider | None,
+    source_ip: str | None,
+) -> None:
+    """Refresh a disconnected lease's exact VM before creating a new tunnel.
+
+    This is deliberately a two-phase check.  The initial reads identify the
+    exact binding without holding a lease/instance lock; the read-only PVE
+    request then happens outside the transaction.  ``launch_lease`` re-reads
+    and locks the lease before creating the idempotent launch intent, so a
+    concurrent release/rebind cannot be turned into a new RDP session.
+    """
+
+    session.rollback()
+    lease = session.get(WorkspaceLease, lease_id)
+    if lease is None or lease.user_id != user_id:
+        return
+    if lease.status != WorkspaceLeaseStatus.DISCONNECTED:
+        return
+    active_session = session.scalar(
+        select(RemoteSession.id).where(
+            RemoteSession.lease_id == lease.id,
+            RemoteSession.disconnected_at.is_(None),
+        )
+    )
+    pending_intent = session.scalar(
+        select(GuacamoleLaunchIntent.id).where(
+            GuacamoleLaunchIntent.lease_id == lease.id,
+            GuacamoleLaunchIntent.status == GuacamoleLaunchIntentStatus.PENDING,
+        )
+    )
+    if active_session is not None or pending_intent is not None:
+        return
+    instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
+    if instance is None:
+        return
+    settings = get_settings()
+    if proxmox_snapshot_is_safe(
+        instance,
+        now=_now(),
+        max_age_seconds=settings.proxmox_snapshot_max_age_seconds,
+    ):
+        return
+    # A fresh non-RUNNING observation is already a fail-closed fact; do not
+    # repeatedly query PVE for a stopped/paused/unknown VM.  Only a missing or
+    # expired observation gets the bounded read-only refresh.
+    if (
+        instance.proxmox_last_synced_at is not None
+        and instance.proxmox_last_synced_at
+        >= _now() - timedelta(seconds=settings.proxmox_snapshot_max_age_seconds)
+    ):
+        return
+    if provider is None:
+        return
+    try:
+        refresh_workspace_instance(
+            session,
+            instance_id=instance.id,
+            actor_user_id=user_id,
+            provider=provider,
+            timeout_seconds=settings.proxmox_timeout_seconds,
+            source_ip=source_ip,
+        )
+    except AppError as error:
+        if error.code.startswith("PROXMOX_"):
+            raise AppError(
+                "VM_EXTERNAL_STATUS_UNSAFE",
+                "Workspace external status is not currently safe",
+                409,
+            ) from error
+        raise
 
 
 def _launch_expiry(lease: WorkspaceLease) -> datetime:
@@ -567,6 +646,7 @@ def launch_lease(
     user_id: UUID,
     idempotency_key: str,
     provider: GuacamoleProvider,
+    proxmox_provider: ProxmoxProvider | None = None,
     source_ip: str | None = None,
     catalog_digest: str | None = None,
 ) -> GuacamoleLaunchResult:
@@ -577,6 +657,13 @@ def launch_lease(
         key = idempotency_key.strip()
         if not key:
             raise AppError("GUACAMOLE_IDEMPOTENCY_KEY_REQUIRED", "Idempotency key is required", 422)
+        _refresh_disconnected_instance_if_needed(
+            session,
+            lease_id=lease_id,
+            user_id=user_id,
+            provider=proxmox_provider,
+            source_ip=source_ip,
+        )
         lease = _locked_lease(session, lease_id)
         if lease.user_id != user_id:
             raise AppError("LEASE_FORBIDDEN", "Lease belongs to another user", 403)

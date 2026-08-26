@@ -1,16 +1,18 @@
 <script setup lang="ts">
 /* eslint-disable vue/html-indent, vue/html-closing-bracket-newline */
-import { ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import {
   type CurrentUser,
+  type ApiFreshness,
   type PlatformApi,
   type SyncError,
   type SyncRun,
   isPermissionError,
   safeErrorMessage,
 } from '@/api/platform'
-import { formatApiDateTime } from '@/dateTime'
+import { formatApiDateTime, parseApiDateTime } from '@/dateTime'
+import { createBoundedPolling } from '@/freshnessPolling'
 
 import StatePanel from './StatePanel.vue'
 
@@ -37,6 +39,8 @@ const state = ref<'loading' | 'ready' | 'error' | 'forbidden'>('loading')
 const errorMessage = ref('')
 const refreshing = ref(false)
 const requestInFlight = ref(false)
+const freshness = ref<ApiFreshness | null>(null)
+let viewRevision = 0
 
 function withoutLegacyRegionErrors(items: SyncError[]): SyncError[] {
   return items.filter((item) => {
@@ -70,31 +74,37 @@ function formatDate(value: string | null): string {
   return value ? formatApiDateTime(value) : '进行中'
 }
 
-async function load(): Promise<void> {
+async function load(source: 'manual' | 'auto' = 'manual'): Promise<boolean> {
   if (props.user.role !== 'ADMIN') {
     state.value = 'forbidden'
-    return
+    return false
   }
-  if (requestInFlight.value) return
+  if (requestInFlight.value) return false
+  const requestRevision = viewRevision
   requestInFlight.value = true
   const hasVisibleData = runs.value.length > 0 || errors.value.length > 0
   if (!hasVisibleData) state.value = 'loading'
   else refreshing.value = true
   errorMessage.value = ''
   try {
-    runOffset.value = 0
-    errorOffset.value = 0
+    if (source === 'manual') {
+      runOffset.value = 0
+      errorOffset.value = 0
+    }
     runPageError.value = ''
     errorPageError.value = ''
     const [runResult, errorResult] = await Promise.all([
       props.api.listSyncRuns(runOffset.value, runPageSize),
       props.api.listSyncErrors(undefined, errorOffset.value, errorPageSize),
     ])
+    if (requestRevision !== viewRevision) return false
     runs.value = runResult
     hasNextRuns.value = runResult.length === runPageSize
     errors.value = withoutLegacyRegionErrors(errorResult)
     hasNextErrors.value = errorResult.length === errorPageSize
+    freshness.value = runResult[0]?.freshness ?? null
     state.value = 'ready'
+    return true
   } catch (error) {
     const message = safeErrorMessage(error, '同步状态加载失败')
     if (!hasVisibleData) {
@@ -103,16 +113,39 @@ async function load(): Promise<void> {
     } else {
       errorMessage.value = message
     }
+    return false
   } finally {
     refreshing.value = false
     requestInFlight.value = false
   }
 }
 
+const hasActiveSync = computed(() =>
+  runs.value.some((run) => run.status === 'RUNNING'),
+)
+
+const polling = createBoundedPolling({
+  isActive: () =>
+    hasActiveSync.value &&
+    !requestInFlight.value &&
+    !runPageLoading.value &&
+    !errorPageLoading.value,
+  intervalMs: () => 5_000,
+  refresh: async () => load('auto'),
+})
+
+const freshnessIsStale = computed(() => {
+  if (polling.stale.value) return true
+  const lastRefresh = freshness.value?.last_successful_refresh_at
+  const parsed = lastRefresh ? parseApiDateTime(lastRefresh) : null
+  return Boolean(parsed && Date.now() - parsed.getTime() > 10_000)
+})
+
 async function changeRunPage(delta: number) {
   if (requestInFlight.value || runPageLoading.value) return
   const nextOffset = Math.max(0, runOffset.value + delta * runPageSize)
   requestInFlight.value = true
+  viewRevision += 1
   runRetryOffset.value = nextOffset
   runPageLoading.value = true
   runPageError.value = ''
@@ -143,6 +176,7 @@ async function loadErrorPage(requestedOffset: number) {
   if (requestInFlight.value || errorPageLoading.value) return
   errorRetryOffset.value = requestedOffset
   requestInFlight.value = true
+  viewRevision += 1
   errorPageLoading.value = true
   errorPageError.value = ''
   try {
@@ -175,7 +209,10 @@ function retryErrorPage() {
   void loadErrorPage(errorRetryOffset.value)
 }
 
-void load()
+onMounted(() => {
+  void load().finally(() => polling.start())
+})
+onBeforeUnmount(() => polling.stop())
 </script>
 
 <template>
@@ -200,10 +237,25 @@ void load()
         class="secondary-button"
         type="button"
         :disabled="refreshing || requestInFlight"
-        @click="() => load()"
+        @click="polling.refreshManually"
       >
         {{ refreshing ? '刷新中…' : '刷新状态' }}
       </button>
+
+      <p
+        v-if="freshness || freshnessIsStale"
+        class="source-state freshness-status"
+        data-testid="sync-freshness"
+      >
+        最近成功刷新：{{
+          formatDate(freshness?.last_successful_refresh_at ?? null)
+        }}； 服务端数据时间：{{
+          formatDate(freshness?.data_updated_at ?? null)
+        }}
+        <span v-if="freshnessIsStale" class="form-error">
+          状态可能陈旧，请点击“刷新状态”重试。
+        </span>
+      </p>
 
       <StatePanel v-if="state === 'loading'" title="正在加载同步状态" />
       <StatePanel

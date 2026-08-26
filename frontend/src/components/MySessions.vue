@@ -1,9 +1,15 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 
-import type { CurrentUser, PlatformApi, WorkspaceLease } from '@/api/platform'
+import type {
+  ApiFreshness,
+  CurrentUser,
+  PlatformApi,
+  WorkspaceLease,
+} from '@/api/platform'
 import StatePanel from '@/components/StatePanel.vue'
 import { formatApiDateTime, parseApiDateTime } from '@/dateTime'
+import { createBoundedPolling } from '@/freshnessPolling'
 import {
   clearRememberedLease,
   closeHandoffWindow,
@@ -43,13 +49,37 @@ const disconnectPending = ref<WorkspaceLease | null>(null)
 const disconnectDialog = ref<HTMLElement | null>(null)
 let releaseReturnFocus: HTMLElement | null = null
 let disconnectReturnFocus: HTMLElement | null = null
-let refreshTimer: ReturnType<typeof setInterval> | null = null
+const freshness = ref<ApiFreshness | null>(null)
+let mutationRevision = 0
 
 const hasActiveLeases = computed(() =>
   leases.value.some((lease) =>
     ['LEASED', 'IN_USE', 'DISCONNECTED', 'RELEASING'].includes(lease.status),
   ),
 )
+
+const refreshIntervalMs = computed(() =>
+  leases.value.some((lease) => lease.status === 'IN_USE') ? 15_000 : 5_000,
+)
+
+const polling = createBoundedPolling({
+  isActive: () => hasActiveLeases.value && !requestInFlight.value,
+  intervalMs: () => refreshIntervalMs.value,
+  refresh: async () => {
+    syncHandoffLeaseIds()
+    return load(offset.value, 'auto')
+  },
+})
+
+const freshnessIsStale = computed(() => {
+  if (polling.stale.value) return true
+  const lastRefresh = freshness.value?.last_successful_refresh_at
+  if (!lastRefresh) return false
+  const parsed = parseApiDateTime(lastRefresh)
+  return Boolean(
+    parsed && Date.now() - parsed.getTime() > refreshIntervalMs.value * 2,
+  )
+})
 
 function formatDate(value: string | null): string {
   return value ? formatApiDateTime(value) : '暂无记录'
@@ -148,8 +178,13 @@ function updateLifecycleNotice(
   }
 }
 
-async function load(requestedOffset = offset.value) {
-  if (requestInFlight.value) return
+async function load(
+  requestedOffset = offset.value,
+  source: 'manual' | 'auto' = 'manual',
+): Promise<boolean> {
+  if (requestInFlight.value) return false
+  void source
+  const requestRevision = mutationRevision
   requestInFlight.value = true
   const hasVisibleLeases = leases.value.length > 0
   if (!hasVisibleLeases) state.value = 'loading'
@@ -157,12 +192,15 @@ async function load(requestedOffset = offset.value) {
   errorMessage.value = ''
   try {
     const page = await props.api.listMyLeases(requestedOffset, pageSize)
+    if (requestRevision !== mutationRevision) return false
     updateLifecycleNotice(leases.value, page.items)
     leases.value = page.items
     offset.value = page.offset
     total.value = page.total
+    freshness.value = page.freshness ?? null
     state.value = 'ready'
     actionError.value = ''
+    return true
   } catch (error) {
     const message = workspaceErrorMessage(error)
     if (hasVisibleLeases) actionError.value = message
@@ -170,10 +208,15 @@ async function load(requestedOffset = offset.value) {
       state.value = 'error'
       errorMessage.value = message
     }
+    return false
   } finally {
     refreshing.value = false
     requestInFlight.value = false
   }
+}
+
+function markMutationStarted(): void {
+  mutationRevision += 1
 }
 
 function changePage(nextOffset: number) {
@@ -201,6 +244,7 @@ function syncHandoffLeaseIds(): void {
 async function enter(lease: WorkspaceLease) {
   if (!canEnter(lease) || working.value.has(lease.id)) return
   setWorking(lease.id, true)
+  markMutationStarted()
   actionError.value = ''
   actionNotice.value = ''
   try {
@@ -211,6 +255,7 @@ async function enter(lease: WorkspaceLease) {
     )
     syncHandoffLeaseIds()
     connectionFailureLeaseId.value = null
+    if (await load(offset.value)) polling.markFresh()
   } catch (error) {
     connectionFailureLeaseId.value = lease.id
     actionError.value = workspaceErrorMessage(error)
@@ -222,6 +267,7 @@ async function enter(lease: WorkspaceLease) {
 async function renew(lease: WorkspaceLease) {
   if (isDisconnecting(lease) || working.value.has(lease.id)) return
   setWorking(lease.id, true)
+  markMutationStarted()
   actionError.value = ''
   try {
     const updated = await props.api.renewLease(lease.id, {
@@ -231,7 +277,7 @@ async function renew(lease: WorkspaceLease) {
     leases.value = leases.value.map((item) =>
       item.id === updated.id ? { ...item, ...updated } : item,
     )
-    await load(offset.value)
+    if (await load(offset.value)) polling.markFresh()
     actionNotice.value = '工作空间租约已续用 4 小时。'
   } catch (error) {
     actionError.value = workspaceErrorMessage(error)
@@ -323,6 +369,7 @@ async function confirmRelease(): Promise<void> {
   if (!lease || !canRelease(lease) || working.value.has(lease.id)) return
   releasePending.value = null
   setWorking(lease.id, true)
+  markMutationStarted()
   actionError.value = ''
   actionNotice.value = ''
   try {
@@ -330,7 +377,7 @@ async function confirmRelease(): Promise<void> {
     leases.value = leases.value.map((item) =>
       item.id === updated.id ? { ...item, ...updated } : item,
     )
-    await load(offset.value)
+    if (await load(offset.value)) polling.markFresh()
     clearRememberedLease(lease.id)
     clearEnterOperationKey(lease.id)
     connectionFailureLeaseId.value = null
@@ -350,6 +397,7 @@ async function confirmDisconnect(): Promise<void> {
   if (!lease || !canDisconnect(lease) || working.value.has(lease.id)) return
   disconnectPending.value = null
   setWorking(lease.id, true)
+  markMutationStarted()
   actionError.value = ''
   actionNotice.value = ''
   try {
@@ -366,7 +414,7 @@ async function confirmDisconnect(): Promise<void> {
     connectionFailureLeaseId.value = null
     closeHandoffWindow(lease.id)
     syncHandoffLeaseIds()
-    await load(offset.value)
+    if (await load(offset.value)) polling.markFresh()
     actionNotice.value =
       updated.status === 'DISCONNECTED'
         ? '远程桌面已断开，租约仍保留，可按需重连。'
@@ -386,29 +434,14 @@ function retryFailedConnection(): void {
 }
 
 onMounted(() => {
-  void load()
-  refreshTimer = setInterval(() => {
-    syncHandoffLeaseIds()
-    if (
-      !requestInFlight.value &&
-      leases.value.some((lease) =>
-        ['LEASED', 'IN_USE', 'DISCONNECTED', 'RELEASING'].includes(
-          lease.status,
-        ),
-      )
-    ) {
-      void load(offset.value)
-    }
-  }, 5000)
-  ;(refreshTimer as unknown as { unref?: () => void }).unref?.()
+  void load().finally(() => polling.start())
 })
 onBeforeUnmount(() => {
   releasePending.value = null
   releaseReturnFocus = null
   disconnectPending.value = null
   disconnectReturnFocus = null
-  if (refreshTimer !== null) clearInterval(refreshTimer)
-  refreshTimer = null
+  polling.stop()
 })
 </script>
 
@@ -428,11 +461,24 @@ onBeforeUnmount(() => {
         class="secondary-button"
         type="button"
         :disabled="requestInFlight"
-        @click="load()"
+        @click="polling.refreshManually"
       >
         {{ refreshing ? '刷新中…' : '刷新状态' }}
       </button>
     </div>
+
+    <p
+      v-if="freshness || freshnessIsStale"
+      class="source-state freshness-status"
+      data-testid="session-freshness"
+    >
+      最近成功刷新：{{
+        formatDate(freshness?.last_successful_refresh_at ?? null)
+      }}； 服务端数据时间：{{ formatDate(freshness?.data_updated_at ?? null) }}
+      <span v-if="freshnessIsStale" class="form-error">
+        状态可能陈旧，请点击“刷新状态”重试。
+      </span>
+    </p>
 
     <div v-if="actionNotice" class="notice" role="status">
       {{ actionNotice }}

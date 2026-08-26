@@ -133,6 +133,29 @@ describe('HospitalDetail', () => {
     expect(wrapper.text()).toContain('只维护运维扩展元数据')
   })
 
+  it('shows server freshness and supports in-place manual refresh', async () => {
+    const detail = {
+      ...operatorHospital,
+      freshness: {
+        server_time: '2026-08-26T12:00:00Z',
+        data_updated_at: '2026-08-26T11:59:00Z',
+        last_successful_refresh_at: '2026-08-26T12:00:00Z',
+      },
+    }
+    const getHospital = vi.fn().mockResolvedValue(detail)
+    const wrapper = mount(HospitalDetail, {
+      props: { api: apiWith(getHospital), user: operator, id: detail.id },
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="refresh-hospital"]').trigger('click')
+    await flushPromises()
+
+    expect(getHospital).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('最近成功刷新')
+    expect(wrapper.find('.workspace-request-modal').exists()).toBe(false)
+  })
+
   it('surfaces a backend contract gap instead of claiming configuration success', async () => {
     const getHospital = vi.fn().mockResolvedValue({
       id: 'hospital-redacted-2',

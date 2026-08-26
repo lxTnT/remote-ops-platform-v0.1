@@ -541,6 +541,8 @@ def test_fixed_acquire_and_safe_instance_response(workspace_db) -> None:
         assert mine.json()["offset"] == 0
         assert mine.json()["limit"] == 50
         assert mine.json()["total"] == 1
+        assert mine.json()["freshness"]["server_time"].endswith("Z")
+        assert mine.json()["freshness"]["last_successful_refresh_at"].endswith("Z")
         assert mine.json()["items"][0]["hospital_name"] == "脱敏医院"
         assert mine.json()["items"][0]["environment_name"] == "脱敏生产环境"
         assert mine.json()["items"][0]["workspace_name"] == "redacted-workspace"

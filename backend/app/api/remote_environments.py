@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
+from app.api.schema import ApiFreshness, api_freshness
 from app.db.models import (
     AuditLog,
     EnvironmentType,
@@ -92,6 +93,7 @@ class RemoteEnvironmentResponse(BaseModel):
     requestable: bool
     availability_error_code: str | None
     availability_message: str | None
+    freshness: ApiFreshness
     evaluation: RemoteEnvironmentEvaluationResponse | None = None
 
 
@@ -243,6 +245,7 @@ def remote_environment_response(
         requestable=requestable,
         availability_error_code=availability_error_code,
         availability_message=_availability_message(availability_error_code),
+        freshness=api_freshness(environment.updated_at),
         evaluation=_evaluation_response(evaluation) if include_evaluation and evaluation else None,
     )
 

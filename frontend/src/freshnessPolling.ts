@@ -1,0 +1,136 @@
+import { ref } from 'vue'
+
+export type PollRefreshSource = 'auto' | 'manual' | 'visible'
+
+export interface BoundedPollingOptions {
+  isActive: () => boolean
+  intervalMs: () => number
+  refresh: (source: PollRefreshSource) => Promise<boolean>
+  document?: Document
+}
+
+/**
+ * A visibility-aware, bounded polling controller.
+ *
+ * It owns timing and the three-failure circuit only.  The page owns its
+ * current data, filters, dialogs and action messages, so a refresh cannot
+ * reset those UI concerns.
+ */
+export function createBoundedPolling(options: BoundedPollingOptions) {
+  const stale = ref(false)
+  const circuitOpen = ref(false)
+  const failureCount = ref(0)
+  let timer: ReturnType<typeof setTimeout> | null = null
+  let inFlight = false
+  let started = false
+  const ownerDocument =
+    options.document ?? (typeof document === 'undefined' ? null : document)
+
+  function clearTimer(): void {
+    if (timer !== null) clearTimeout(timer)
+    timer = null
+  }
+
+  function shouldSchedule(): boolean {
+    return Boolean(
+      started &&
+      ownerDocument &&
+      !ownerDocument.hidden &&
+      options.isActive() &&
+      !circuitOpen.value,
+    )
+  }
+
+  function schedule(delay = options.intervalMs()): void {
+    clearTimer()
+    if (!shouldSchedule()) return
+    timer = setTimeout(
+      () => {
+        timer = null
+        void run('auto')
+      },
+      Math.max(0, delay),
+    )
+  }
+
+  async function run(source: PollRefreshSource): Promise<boolean> {
+    if (!started || inFlight) return false
+    if (source === 'auto' && (!shouldSchedule() || circuitOpen.value)) {
+      return false
+    }
+    if (source === 'visible' && (!ownerDocument || ownerDocument.hidden)) {
+      return false
+    }
+    inFlight = true
+    clearTimer()
+    let success = false
+    try {
+      success = await options.refresh(source)
+      if (success) {
+        markFresh()
+      } else {
+        failureCount.value += 1
+        stale.value = true
+        circuitOpen.value = failureCount.value >= 3
+      }
+    } catch {
+      failureCount.value += 1
+      stale.value = true
+      circuitOpen.value = failureCount.value >= 3
+    } finally {
+      inFlight = false
+      schedule()
+    }
+    return success
+  }
+
+  function markFresh(): void {
+    failureCount.value = 0
+    circuitOpen.value = false
+    stale.value = false
+    schedule()
+  }
+
+  function handleVisibilityChange(): void {
+    if (
+      !ownerDocument ||
+      ownerDocument.hidden ||
+      !started ||
+      !options.isActive()
+    ) {
+      clearTimer()
+      return
+    }
+    // Visibility is an explicit recovery signal.  Keep the last data marked
+    // stale until this immediate read succeeds, but reopen the bounded loop.
+    failureCount.value = 0
+    circuitOpen.value = false
+    void run('visible')
+  }
+
+  function start(): void {
+    if (started) return
+    started = true
+    ownerDocument?.addEventListener('visibilitychange', handleVisibilityChange)
+    schedule()
+  }
+
+  function stop(): void {
+    started = false
+    clearTimer()
+    ownerDocument?.removeEventListener(
+      'visibilitychange',
+      handleVisibilityChange,
+    )
+  }
+
+  return {
+    stale,
+    circuitOpen,
+    failureCount,
+    markFresh,
+    start,
+    stop,
+    refreshManually: () => run('manual'),
+  }
+}

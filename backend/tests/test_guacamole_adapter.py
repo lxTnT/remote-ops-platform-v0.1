@@ -12,7 +12,11 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
-from app.api.workspaces import get_guacamole_provider, require_guacamole_event
+from app.api.workspaces import (
+    get_guacamole_provider,
+    get_proxmox_provider,
+    require_guacamole_event,
+)
 from app.core.config import Settings
 from app.db.base import Base
 from app.db.models import (
@@ -40,6 +44,11 @@ from app.db.models import (
 from app.guacamole import FakeGuacamoleProvider, GuacamoleFailureReason, GuacamoleLaunch
 from app.guacamole.service import authorize_launch_claim, commit_launch_claim
 from app.main import create_app
+from app.proxmox.provider import (
+    FakeProxmoxProvider,
+    ProxmoxFailureReason,
+    ProxmoxVmSnapshot,
+)
 from app.tasks.guacamole_revoke import run_revoke_once
 from app.workspaces.service import complete_release
 
@@ -100,6 +109,7 @@ def _app(
     *,
     user: User,
     provider: FakeGuacamoleProvider | None = None,
+    proxmox_provider: FakeProxmoxProvider | None = None,
     event_authorized: bool = False,
 ) -> TestClient:
     application = create_app()
@@ -113,6 +123,8 @@ def _app(
     application.dependency_overrides[require_admin] = lambda: user
     if provider is not None:
         application.dependency_overrides[get_guacamole_provider] = lambda: provider
+    if proxmox_provider is not None:
+        application.dependency_overrides[get_proxmox_provider] = lambda: proxmox_provider
     if event_authorized:
         application.dependency_overrides[require_guacamole_event] = lambda: None
     application.state.guacamole_test_factory = factory
@@ -752,10 +764,126 @@ def test_disconnected_lease_requires_a_fresh_launch_intent(guacamole_db) -> None
         assert len(session.scalars(select(RemoteSession)).all()) == 2
 
 
+def test_disconnected_stale_snapshot_is_refreshed_before_new_launch(guacamole_db) -> None:
+    operator, _other, _admin, environment, instance = _seed(guacamole_db)
+    with _app(
+        guacamole_db, user=operator, provider=FakeGuacamoleProvider(), event_authorized=True
+    ) as client:
+        lease = _acquire(client, environment.id)
+        first = _launch(client, str(lease["id"]), "stale-reconnect-first").json()
+        assert (
+            _connect(
+                client, first, instance.guacamole_connection_id, "stale-first-session"
+            ).status_code
+            == 200
+        )
+        disconnected = client.post(
+            "/api/v1/guacamole/events/disconnect",
+            json={"lease_id": lease["id"], "guacamole_session_id": "stale-first-session"},
+        )
+        assert disconnected.status_code == 200
+
+    with guacamole_db() as session:
+        item = session.get(WorkspaceInstance, instance.id)
+        assert item is not None
+        item.proxmox_last_synced_at = utcnow() - timedelta(hours=1)
+        session.commit()
+
+    snapshot = ProxmoxVmSnapshot(
+        node=instance.proxmox_node,
+        vm_id=instance.proxmox_vm_id,
+        name="redacted-refreshed-vm",
+        status=ProxmoxStatus.RUNNING,
+        uptime_seconds=120,
+        cpu_usage=0.1,
+        memory_used_bytes=1024,
+        memory_max_bytes=2048,
+        collected_at=utcnow(),
+    )
+    proxmox_provider = FakeProxmoxProvider(
+        {(instance.proxmox_node, instance.proxmox_vm_id): snapshot}
+    )
+    with _app(
+        guacamole_db,
+        user=operator,
+        provider=FakeGuacamoleProvider(),
+        proxmox_provider=proxmox_provider,
+        event_authorized=True,
+    ) as client:
+        second = _launch(client, str(lease["id"]), "stale-reconnect-second")
+        assert second.status_code == 200, second.text
+
+    assert proxmox_provider.calls == [(instance.proxmox_node, instance.proxmox_vm_id)]
+    with guacamole_db() as session:
+        refreshed = session.get(WorkspaceInstance, instance.id)
+        assert refreshed is not None
+        assert refreshed.proxmox_last_synced_at == snapshot.collected_at
+        loaded_lease = session.get(WorkspaceLease, uuid.UUID(str(lease["id"])))
+        assert loaded_lease is not None and loaded_lease.status == WorkspaceLeaseStatus.DISCONNECTED
+
+
+def test_disconnected_stale_snapshot_refresh_failure_fails_closed(guacamole_db) -> None:
+    operator, _other, _admin, environment, instance = _seed(guacamole_db)
+    with _app(
+        guacamole_db, user=operator, provider=FakeGuacamoleProvider(), event_authorized=True
+    ) as client:
+        lease = _acquire(client, environment.id)
+        first = _launch(client, str(lease["id"]), "failed-reconnect-first").json()
+        assert (
+            _connect(
+                client, first, instance.guacamole_connection_id, "failed-first-session"
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/api/v1/guacamole/events/disconnect",
+                json={"lease_id": lease["id"], "guacamole_session_id": "failed-first-session"},
+            ).status_code
+            == 200
+        )
+
+    with guacamole_db() as session:
+        item = session.get(WorkspaceInstance, instance.id)
+        assert item is not None
+        item.proxmox_last_synced_at = utcnow() - timedelta(hours=1)
+        session.commit()
+
+    proxmox_provider = FakeProxmoxProvider(
+        failures={
+            (instance.proxmox_node, instance.proxmox_vm_id): ProxmoxFailureReason.TIMEOUT,
+        }
+    )
+    with _app(
+        guacamole_db,
+        user=operator,
+        provider=FakeGuacamoleProvider(),
+        proxmox_provider=proxmox_provider,
+        event_authorized=True,
+    ) as client:
+        rejected = _launch(client, str(lease["id"]), "failed-reconnect-second")
+        assert rejected.status_code == 409
+        assert rejected.json()["error"]["code"] == "VM_EXTERNAL_STATUS_UNSAFE"
+
+    with guacamole_db() as session:
+        assert proxmox_provider.calls == [(instance.proxmox_node, instance.proxmox_vm_id)]
+        intents = session.scalars(select(GuacamoleLaunchIntent)).all()
+        assert len(intents) == 1
+        loaded_lease = session.get(WorkspaceLease, uuid.UUID(str(lease["id"])))
+        assert loaded_lease is not None and loaded_lease.status == WorkspaceLeaseStatus.DISCONNECTED
+
+
 def test_disconnected_lease_accepts_a_fresh_initial_redeem(guacamole_db) -> None:
     operator, _other, _admin, environment, instance = _seed(guacamole_db)
     provider = FakeGuacamoleProvider()
-    with _app(guacamole_db, user=operator, provider=provider, event_authorized=True) as client:
+    proxmox_provider = FakeProxmoxProvider()
+    with _app(
+        guacamole_db,
+        user=operator,
+        provider=provider,
+        proxmox_provider=proxmox_provider,
+        event_authorized=True,
+    ) as client:
         lease = _acquire(client, environment.id)
         first = _launch(client, str(lease["id"]), "fresh-reconnect-first").json()
         assert (
@@ -778,6 +906,7 @@ def test_disconnected_lease_accepts_a_fresh_initial_redeem(guacamole_db) -> None
         assert second_response.status_code == 200, second_response.text
         second = second_response.json()
         assert second["launch_reference"] != first["launch_reference"]
+        assert proxmox_provider.calls == []
 
         with guacamole_db() as session:
             with pytest.raises(AppError) as stale_authorization:

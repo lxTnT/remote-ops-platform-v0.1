@@ -3,6 +3,7 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 
 import {
+  type ApiFreshness,
   type CurrentUser,
   type DirectoryRemoteStatus,
   type Hospital,
@@ -32,6 +33,7 @@ const total = ref(0)
 const pageLoading = ref(false)
 const pageError = ref('')
 const pageNotice = ref('')
+const freshness = ref<ApiFreshness | null>(null)
 let requestSequence = 0
 let activeLoadCount = 0
 
@@ -105,6 +107,7 @@ async function load(
     if (requestId !== requestSequence) return
     if (requestedOffset > 0 && result.items.length === 0) {
       total.value = result.total
+      freshness.value = result.freshness ?? null
       pageNotice.value = '已到目录最后一页，当前页数据已保留。'
       state.value = 'ready'
       return
@@ -112,6 +115,7 @@ async function load(
     offset.value = requestedOffset
     hospitals.value = result.items
     total.value = result.total
+    freshness.value = result.freshness ?? null
     state.value = 'ready'
   } catch (error) {
     if (requestId !== requestSequence) return
@@ -211,7 +215,21 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
       <button class="primary-button" type="submit" :disabled="pageLoading">
         {{ pageLoading ? '搜索中…' : '搜索' }}
       </button>
+      <button
+        class="secondary-button"
+        type="button"
+        :disabled="pageLoading"
+        data-testid="refresh-directory"
+        @click="load(offset)"
+      >
+        {{ pageLoading ? '刷新中…' : '刷新状态' }}
+      </button>
     </form>
+
+    <p v-if="freshness" class="source-state freshness-status">
+      最近成功刷新：{{ formatDate(freshness.last_successful_refresh_at) }}；
+      服务端数据时间：{{ formatDate(freshness.data_updated_at) }}
+    </p>
 
     <div v-if="pageError" class="notice error-notice" role="alert">
       <span>{{ pageError }}</span>

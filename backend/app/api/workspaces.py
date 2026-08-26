@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
-from app.api.schema import ApiModel
+from app.api.schema import ApiFreshness, ApiModel, api_freshness
 from app.db.models import (
     AuditLog,
     GuacamoleLaunchIntentStatus,
@@ -129,6 +129,7 @@ class WorkspaceInstanceResponse(ApiModel):
     proxmox_last_synced_at: datetime | None
     proxmox_last_error_at: datetime | None
     proxmox_last_error_code: str | None
+    freshness: ApiFreshness
 
 
 class WorkspacePoolResponse(ApiModel):
@@ -365,6 +366,7 @@ class WorkspaceLeaseListResponse(ApiModel):
     offset: int
     limit: int
     total: int
+    freshness: ApiFreshness
 
 
 class GuacamoleLaunchResponse(ApiModel):
@@ -485,6 +487,7 @@ def _instance_response(instance: WorkspaceInstance) -> WorkspaceInstanceResponse
         proxmox_last_synced_at=instance.proxmox_last_synced_at,
         proxmox_last_error_at=instance.proxmox_last_error_at,
         proxmox_last_error_code=instance.proxmox_last_error_code,
+        freshness=api_freshness(instance.updated_at),
     )
 
 
@@ -1077,6 +1080,7 @@ def list_my_leases(
         offset=offset,
         limit=limit,
         total=int(total or 0),
+        freshness=api_freshness(*(lease.updated_at for lease in leases)),
     )
 
 
@@ -1142,6 +1146,7 @@ def launch(
     session: DBSession,
     user: CurrentUser,
     provider: GuacamoleProviderDependency,
+    proxmox_provider: ProxmoxProviderDependency,
 ) -> GuacamoleLaunchResponse:
     result = _launch_response(
         launch_lease(
@@ -1150,6 +1155,7 @@ def launch(
             user_id=user.id,
             idempotency_key=payload.idempotency_key,
             provider=provider,
+            proxmox_provider=proxmox_provider,
             source_ip=_source_ip(request),
         )
     )

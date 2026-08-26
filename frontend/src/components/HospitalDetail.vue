@@ -4,6 +4,7 @@ import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 
 import {
   ApiError,
+  type ApiFreshness,
   type CurrentUser,
   type EnvironmentType,
   type HospitalDetailsResponse,
@@ -29,11 +30,13 @@ const props = defineProps<{
 }>()
 
 const hospital = ref<HospitalDetailsResponse | null>(null)
+const freshness = ref<ApiFreshness | null>(null)
 const environments = ref<RemoteEnvironment[]>([])
 const pools = ref<WorkspacePool[]>([])
 const poolLoadError = ref('')
 const state = ref<'loading' | 'ready' | 'error' | 'forbidden'>('loading')
 const errorMessage = ref('')
+const refreshing = ref(false)
 const editing = ref<RemoteEnvironment | null>(null)
 const formOpen = ref(false)
 const saving = ref(false)
@@ -132,6 +135,7 @@ async function refreshAfterAcquired() {
   try {
     const result = await props.api.getHospital(props.id)
     hospital.value = result
+    freshness.value = result.freshness ?? null
     environments.value = result.remote_environments ?? []
     contractAvailable.value = result.remote_environments !== undefined
     if (contractAvailable.value && props.user.role !== 'ADMIN') {
@@ -305,12 +309,15 @@ async function loadPools(): Promise<void> {
   }
 }
 
-async function load() {
-  state.value = 'loading'
+async function load(preserveView = false) {
+  const hasVisibleData = hospital.value !== null
+  if (!preserveView || !hasVisibleData) state.value = 'loading'
+  refreshing.value = preserveView
   errorMessage.value = ''
   try {
     const result = await props.api.getHospital(props.id)
     hospital.value = result
+    freshness.value = result.freshness ?? null
     environments.value = result.remote_environments ?? []
     contractAvailable.value = result.remote_environments !== undefined
     await loadPools()
@@ -319,8 +326,15 @@ async function load() {
     }
     state.value = 'ready'
   } catch (error) {
-    state.value = isPermissionError(error) ? 'forbidden' : 'error'
+    state.value =
+      preserveView && hasVisibleData
+        ? 'ready'
+        : isPermissionError(error)
+          ? 'forbidden'
+          : 'error'
     errorMessage.value = safeErrorMessage(error, '医院详情加载失败')
+  } finally {
+    refreshing.value = false
   }
 }
 
@@ -384,6 +398,11 @@ onBeforeUnmount(() => {
           <p class="muted">
             医院主数据只读，名称和唯一标识由飞书同步结果决定。
           </p>
+          <p v-if="freshness" class="source-state freshness-status">
+            最近成功刷新：{{
+              formatDate(freshness.last_successful_refresh_at)
+            }}； 服务端数据时间：{{ formatDate(freshness.data_updated_at) }}
+          </p>
         </div>
         <span
           :class="[
@@ -402,6 +421,10 @@ onBeforeUnmount(() => {
           }}
         </span>
       </div>
+
+      <p v-if="errorMessage" class="notice error-notice" role="alert">
+        {{ errorMessage }}
+      </p>
 
       <div class="detail-grid">
         <section
@@ -572,6 +595,15 @@ onBeforeUnmount(() => {
               <h2 id="master-data-title">医院主数据</h2>
               <p class="muted">仅展示同步缓存，不提供新增、改名或删除操作。</p>
             </div>
+            <button
+              class="secondary-button"
+              type="button"
+              :disabled="refreshing"
+              data-testid="refresh-hospital"
+              @click="load(true)"
+            >
+              {{ refreshing ? '刷新中…' : '刷新状态' }}
+            </button>
           </div>
           <dl class="data-list">
             <div>

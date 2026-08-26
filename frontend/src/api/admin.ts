@@ -1,4 +1,4 @@
-import type { WorkspaceLeaseStatus } from './platform'
+import type { ApiFreshness, WorkspaceLeaseStatus } from './platform'
 
 export type AdminSnapshotState = 'FRESH' | 'STALE' | 'MISSING' | 'ERROR'
 export type AdminConsistency =
@@ -17,6 +17,7 @@ export interface AdminWorkspaceSummary {
   abnormal_count: number
   snapshot_stale_count: number
   active_lease_count: number
+  freshness?: ApiFreshness
 }
 
 export interface AdminSnapshot {
@@ -68,6 +69,7 @@ export interface AdminWorkspaceLeasePage {
   offset: number
   limit: number
   total: number
+  freshness?: ApiFreshness
 }
 
 export type AdminReleaseDeliveryStatus =

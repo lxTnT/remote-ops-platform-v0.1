@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Annotated
 from uuid import UUID
@@ -21,7 +21,7 @@ from app.api.remote_environments import (
     remote_environment_response,
     visible_environments,
 )
-from app.api.schema import ApiModel
+from app.api.schema import ApiFreshness, ApiModel, api_freshness
 from app.db.models import (
     Hospital,
     RemoteEnvironment,
@@ -63,6 +63,7 @@ class HospitalResponse(ApiModel):
 
 class HospitalDetailResponse(HospitalResponse):
     remote_environments: list[RemoteEnvironmentResponse] = Field(default_factory=list)
+    freshness: ApiFreshness
 
 
 class HospitalListResponse(ApiModel):
@@ -70,6 +71,7 @@ class HospitalListResponse(ApiModel):
     offset: int
     limit: int
     total: int
+    freshness: ApiFreshness
 
 
 class SyncRunResponse(ApiModel):
@@ -87,6 +89,7 @@ class SyncRunResponse(ApiModel):
     records_deactivated: int
     records_failed: int
     error_code: str | None
+    freshness: ApiFreshness | None = None
 
 
 class SyncErrorResponse(ApiModel):
@@ -104,6 +107,12 @@ class SyncErrorResponse(ApiModel):
 
 class SyncTriggerResponse(ApiModel):
     run: SyncRunResponse
+
+
+def _sync_run_response(run: SyncRun, *, now: datetime | None = None) -> SyncRunResponse:
+    refreshed_at = now or datetime.now(timezone.utc)
+    freshness = api_freshness(run.finished_at or run.started_at, now=refreshed_at)
+    return SyncRunResponse.model_validate(run).model_copy(update={"freshness": freshness})
 
 
 def _has_remote_environment(
@@ -179,6 +188,7 @@ def list_hospitals(
         offset=offset,
         limit=limit,
         total=total,
+        freshness=api_freshness(*(hospital.updated_at for hospital, _status in rows)),
     )
 
 
@@ -219,6 +229,10 @@ def get_hospital(
             )
             for environment in environments
         ],
+        freshness=api_freshness(
+            hospital.updated_at,
+            *(environment.updated_at for environment in environments),
+        ),
     )
 
 
@@ -241,20 +255,22 @@ def list_sync_runs(
     _admin: AdminUser,
     offset: int = Query(default=0, ge=0, le=100_000),
     limit: int = Query(default=20, ge=1, le=100),
-) -> list[SyncRun]:
-    return list(
+) -> list[SyncRunResponse]:
+    runs = list(
         session.scalars(
             select(SyncRun).order_by(SyncRun.started_at.desc()).offset(offset).limit(limit)
         ).all()
     )
+    refreshed_at = datetime.now(timezone.utc)
+    return [_sync_run_response(run, now=refreshed_at) for run in runs]
 
 
 @router.get("/sync/runs/{run_id}", response_model=SyncRunResponse, summary="Get one sync run")
-def get_sync_run(run_id: UUID, session: DBSession, _admin: AdminUser) -> SyncRun:
+def get_sync_run(run_id: UUID, session: DBSession, _admin: AdminUser) -> SyncRunResponse:
     run = session.get(SyncRun, run_id)
     if run is None:
         raise AppError("SYNC_RUN_NOT_FOUND", "Sync run not found", 404)
-    return run
+    return _sync_run_response(run)
 
 
 @router.get("/sync/errors", response_model=list[SyncErrorResponse], summary="List sync errors")

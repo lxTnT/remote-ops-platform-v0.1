@@ -9,7 +9,7 @@ import type {
   PlatformApi,
 } from '@/api/platform'
 import { safeErrorMessage } from '@/api/platform'
-import { formatApiDateTime } from '@/dateTime'
+import { formatApiDateTime, parseApiDateTime } from '@/dateTime'
 import type {
   AdminPlatformApi,
   AdminReleaseRecovery,
@@ -17,6 +17,8 @@ import type {
   AdminWorkspaceLeaseQuery,
   AdminWorkspaceSummary,
 } from '@/api/admin'
+import type { ApiFreshness } from '@/api/platform'
+import { createBoundedPolling } from '@/freshnessPolling'
 import { createIdempotencyKey } from '@/workspaceFlow'
 import StatePanel from './StatePanel.vue'
 
@@ -71,6 +73,8 @@ const recoveryDialog = ref<HTMLElement | null>(null)
 const dashboardHeading = ref<HTMLElement | null>(null)
 let returnFocus: HTMLElement | null = null
 let recoveryReturnFocus: HTMLElement | null = null
+const freshness = ref<ApiFreshness | null>(null)
+let mutationRevision = 0
 
 const longLeases = computed(() =>
   leases.value.filter(
@@ -329,16 +333,19 @@ async function loadFilterOptions(): Promise<void> {
 async function load(
   requestedOffset = offset.value,
   allowDuringForceRelease = false,
-) {
+  source: 'manual' | 'auto' = 'manual',
+): Promise<boolean> {
+  void source
   if (props.user.role !== 'ADMIN') {
     state.value = 'forbidden'
-    return
+    return false
   }
   if (
     requestInFlight.value ||
     (forceReleaseInFlight.value && !allowDuringForceRelease)
   )
-    return
+    return false
+  const requestRevision = mutationRevision
   requestInFlight.value = true
   const hasVisibleData = summary.value !== null || leases.value.length > 0
   if (!hasVisibleData) state.value = 'loading'
@@ -354,11 +361,14 @@ async function load(
       props.api.getAdminWorkspaceSummary(),
       props.api.listAdminWorkspaceLeases(leaseQuery(requestedOffset)),
     ])
+    if (requestRevision !== mutationRevision) return false
     summary.value = nextSummary
     leases.value = leasePage.items
     offset.value = leasePage.offset
     total.value = leasePage.total
+    freshness.value = leasePage.freshness ?? nextSummary.freshness ?? null
     state.value = 'ready'
+    return true
   } catch (error) {
     const message = safeErrorMessage(error, '看板加载失败')
     if (!hasVisibleData) {
@@ -367,16 +377,51 @@ async function load(
     } else {
       actionNotice.value = message
     }
+    return false
   } finally {
     refreshing.value = false
     requestInFlight.value = false
     if (pendingPopState) {
       pendingPopState = false
       readUrlState()
-      void load(offset.value)
+      void load(offset.value, false, 'manual')
     }
   }
 }
+
+function markMutationStarted(): void {
+  mutationRevision += 1
+}
+
+const hasActiveDashboardState = computed(
+  () =>
+    Boolean(summary.value?.active_lease_count) ||
+    leases.value.some((lease) =>
+      ['LEASED', 'IN_USE', 'DISCONNECTED', 'RELEASING'].includes(lease.status),
+    ),
+)
+
+const dashboardIntervalMs = computed(() =>
+  leases.value.some((lease) => lease.status === 'IN_USE') ? 15_000 : 5_000,
+)
+
+const polling = createBoundedPolling({
+  isActive: () =>
+    hasActiveDashboardState.value &&
+    !requestInFlight.value &&
+    !forceReleaseInFlight.value,
+  intervalMs: () => dashboardIntervalMs.value,
+  refresh: async () => load(offset.value, false, 'auto'),
+})
+
+const freshnessIsStale = computed(() => {
+  if (polling.stale.value) return true
+  const lastRefresh = freshness.value?.last_successful_refresh_at
+  const parsed = lastRefresh ? parseApiDateTime(lastRefresh) : null
+  return Boolean(
+    parsed && Date.now() - parsed.getTime() > dashboardIntervalMs.value * 2,
+  )
+})
 
 function handlePopState(): void {
   if (requestInFlight.value) {
@@ -489,6 +534,7 @@ async function retryReleaseRecovery(): Promise<void> {
     return
   }
   recoverySubmitting.value = true
+  markMutationStarted()
   recoveryError.value = ''
   try {
     recovery.value = await props.api.retryReleaseRecovery(lease.lease_id, {
@@ -560,6 +606,7 @@ async function submitForceRelease() {
   }
   releaseSubmitting.value = true
   forceReleaseInFlight.value = true
+  markMutationStarted()
   releaseError.value = ''
   actionNotice.value = ''
   try {
@@ -568,7 +615,7 @@ async function submitForceRelease() {
       confirmed: true,
     })
     selectedLease.value = null
-    await load(offset.value, true)
+    if (await load(offset.value, true)) polling.markFresh()
     const releaseStatus =
       typeof released === 'object' && released !== null && 'status' in released
         ? released.status
@@ -596,10 +643,13 @@ async function submitForceRelease() {
 
 onMounted(() => {
   readUrlState()
-  void load(offset.value)
+  void load(offset.value).finally(() => polling.start())
   window.addEventListener('popstate', handlePopState)
 })
-onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
+onBeforeUnmount(() => {
+  polling.stop()
+  window.removeEventListener('popstate', handlePopState)
+})
 </script>
 
 <template>
@@ -637,11 +687,24 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
         class="secondary-button"
         type="button"
         :disabled="requestInFlight || forceReleaseInFlight"
-        @click="() => load()"
+        @click="polling.refreshManually"
       >
         {{ refreshing ? '刷新中…' : '刷新' }}
       </button>
     </div>
+
+    <p
+      v-if="freshness || freshnessIsStale"
+      class="source-state freshness-status"
+      data-testid="dashboard-freshness"
+    >
+      最近成功刷新：{{
+        formatDate(freshness?.last_successful_refresh_at ?? null)
+      }}； 服务端数据时间：{{ formatDate(freshness?.data_updated_at ?? null) }}
+      <span v-if="freshnessIsStale" class="form-error">
+        状态可能陈旧，请点击“刷新”重试。
+      </span>
+    </p>
 
     <p v-if="actionNotice" class="notice" role="status">{{ actionNotice }}</p>
 
