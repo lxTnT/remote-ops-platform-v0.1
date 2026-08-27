@@ -21,6 +21,7 @@ import org.apache.guacamole.protocol.GuacamoleConfiguration;
 import org.apache.guacamole.protocol.GuacamoleInstruction;
 import org.apache.guacamole.protocol.GuacamoleProtocolVersion;
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Test;
 
 /** Regression coverage for the review findings in the POC runtime. */
@@ -74,7 +75,7 @@ public final class Fe01204TransferProtocolRegressionTest {
     public void downloadErrorBeforeEndCannotBecomeComplete() throws Exception {
         RecordingAuditStore audit = new RecordingAuditStore();
         Fe01204TransferProtocol protocol = protocol(audit);
-        MemorySocket raw = raw(new GuacamoleInstruction("body", "8", "text/plain", "in.txt"),
+        MemorySocket raw = raw(new GuacamoleInstruction("body", "object-8", "8", "text/plain", "in.txt"),
                 new GuacamoleInstruction("blob", "8", "aGk="),
                 new GuacamoleInstruction("ack", "8", "failed", "19"),
                 new GuacamoleInstruction("end", "8"));
@@ -104,7 +105,7 @@ public final class Fe01204TransferProtocolRegressionTest {
         Fe01204TransferProtocol downloadProtocol = protocol(downloadAudit);
         MemorySocket uploadRaw = raw();
         MemorySocket downloadRaw = raw(
-                new GuacamoleInstruction("body", "9", "text/plain", "download.txt"),
+                new GuacamoleInstruction("body", "object-9", "9", "text/plain", "download.txt"),
                 new GuacamoleInstruction("blob", "9", "aGk="));
         GuacamoleTunnel uploadTunnel = connect(uploadProtocol, uploadRaw);
         GuacamoleTunnel downloadTunnel = connect(downloadProtocol, downloadRaw);
@@ -116,12 +117,22 @@ public final class Fe01204TransferProtocolRegressionTest {
 
         Fe01204TransferProtocol.cancelAllActive("operator-kill");
 
-        Assert.assertTrue(uploadRaw.containsInstruction("ack", "3"));
+        Assert.assertTrue(uploadRaw.containsInstruction("end", "3"));
         Assert.assertTrue(uploadRaw.isOpen());
         Assert.assertTrue(downloadRaw.isOpen());
+        Assert.assertTrue(uploadTunnel.getSocket().getReader().available());
+        GuacamoleInstruction uploadAbort = uploadTunnel.getSocket().getReader()
+                .readInstruction();
+        Assert.assertEquals("ack", uploadAbort.getOpcode());
+        Assert.assertEquals(Arrays.asList("3", "operator-kill", "1"), uploadAbort.getArgs());
         Assert.assertTrue(downloadTunnel.getSocket().getReader().available());
-        Assert.assertEquals("error", downloadTunnel.getSocket().getReader()
-                .readInstruction().getOpcode());
+        GuacamoleInstruction downloadAbort = downloadTunnel.getSocket().getReader()
+                .readInstruction();
+        Assert.assertEquals("end", downloadAbort.getOpcode());
+        Assert.assertEquals(Collections.singletonList("9"), downloadAbort.getArgs());
+        Assert.assertTrue(downloadRaw.containsInstruction("ack", "9"));
+        Assert.assertFalse(uploadRaw.containsOpcode("error"));
+        Assert.assertFalse(downloadRaw.containsOpcode("error"));
         Assert.assertEquals(Fe01204TransferEventBridge.EventKind.CANCEL,
                 uploadAudit.events.get(1).getKind());
         Assert.assertEquals(Fe01204TransferEventBridge.EventKind.CANCEL,
@@ -248,6 +259,90 @@ public final class Fe01204TransferProtocolRegressionTest {
         }
     }
 
+    @Test
+    public void heldAuditChannelDoesNotFollowSwappedSymlink() throws Exception {
+        Path root = Files.createTempDirectory("fe01204-audit-root");
+        Path outside = Files.createTempDirectory("fe01204-audit-outside");
+        Path path = root.resolve("audit.jsonl");
+        Path outsidePath = outside.resolve("escaped.jsonl");
+        Fe01204AuditStore store = null;
+        try {
+            Files.write(path, new byte[0]);
+            store = Fe01204AuditStore.withinRoot(root, path);
+            Files.delete(path);
+            try {
+                Files.createSymbolicLink(path, outsidePath);
+            }
+            catch (UnsupportedOperationException exception) {
+                Assume.assumeTrue("symlink support is required", false);
+            }
+            catch (SecurityException exception) {
+                Assume.assumeTrue("symlink permission is required", false);
+            }
+            new Fe01204TransferEventBridge(store).start(context());
+            Assert.assertFalse("swapped symlink must not receive audit data",
+                    Files.exists(outsidePath));
+        }
+        finally {
+            if (store != null)
+                store.close();
+            deleteTree(root);
+            deleteTree(outside);
+        }
+    }
+
+    @Test
+    public void transferDirectoryGuardBindsOpaqueLeaseToRealPrecreatedDirectory()
+            throws Exception {
+        Path root = Files.createTempDirectory("fe01204-transfer-root");
+        String lease = "0123456789abcdef0123456789abcdef";
+        try {
+            Path leasePath = root.resolve(lease);
+            Files.createDirectories(leasePath);
+            Assert.assertEquals(leasePath.toRealPath(),
+                    Fe01204TransferDirectoryGuard.validate(root, DRIVE_PATH));
+            for (String invalid : new String[] {
+                    "/transfer/short", "/transfer/../outside", "/transfer/a/child",
+                    "/other/" + lease
+            }) {
+                try {
+                    Fe01204TransferDirectoryGuard.validate(root, invalid);
+                    Assert.fail("invalid transfer path must be rejected: " + invalid);
+                }
+                catch (IOException expected) {
+                    // expected
+                }
+            }
+            Path outside = Files.createTempDirectory("fe01204-transfer-outside");
+            try {
+                String escapedLease = "fedcba9876543210fedcba9876543210";
+                Path escaped = root.resolve(escapedLease);
+                try {
+                    Files.createSymbolicLink(escaped, outside);
+                }
+                catch (UnsupportedOperationException exception) {
+                    Assume.assumeTrue("symlink support is required", false);
+                }
+                catch (SecurityException exception) {
+                    Assume.assumeTrue("symlink permission is required", false);
+                }
+                try {
+                    Fe01204TransferDirectoryGuard.validate(root, "/transfer/" + escapedLease);
+                    Assert.fail("symlink lease directory must be rejected");
+                }
+                catch (IOException expected) {
+                    // expected
+                }
+            }
+            finally {
+                deleteTree(outside);
+            }
+        }
+        finally {
+            deleteTree(root);
+        }
+    }
+
     private static void assertRejectedAfterCancel(GuacamoleTunnel tunnel, String stream)
             throws Exception {
         try {
@@ -266,6 +361,30 @@ public final class Fe01204TransferProtocolRegressionTest {
         catch (GuacamoleException expected) {
             Assert.assertTrue(expected.getMessage().contains("FILE_TRANSFER_STREAM_"));
         }
+    }
+
+    private static Fe01204TransferEventBridge.EventContext context() {
+        return new Fe01204TransferEventBridge.EventContext(
+                "lease-redacted", "operator-redacted", "transfer-redacted",
+                Fe01204TransferEventBridge.Direction.UPLOAD, "txt", DIGEST);
+    }
+
+    private static void deleteTree(Path root) throws IOException {
+        if (!Files.exists(root, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            return;
+        java.nio.file.DirectoryStream<Path> children = Files.newDirectoryStream(root);
+        try {
+            for (Path child : children) {
+                if (Files.isDirectory(child, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                    deleteTree(child);
+                else
+                    Files.deleteIfExists(child);
+            }
+        }
+        finally {
+            children.close();
+        }
+        Files.deleteIfExists(root);
     }
 
     private static Fe01204TransferProtocol protocol(RecordingAuditStore audit) {
@@ -363,6 +482,14 @@ public final class Fe01204TransferProtocolRegressionTest {
             for (GuacamoleInstruction instruction : writes) {
                 if (opcode.equals(instruction.getOpcode()) && instruction.getArgs() != null
                         && instruction.getArgs().contains(stream))
+                    return true;
+            }
+            return false;
+        }
+
+        private boolean containsOpcode(String opcode) {
+            for (GuacamoleInstruction instruction : writes) {
+                if (opcode.equals(instruction.getOpcode()))
                     return true;
             }
             return false;

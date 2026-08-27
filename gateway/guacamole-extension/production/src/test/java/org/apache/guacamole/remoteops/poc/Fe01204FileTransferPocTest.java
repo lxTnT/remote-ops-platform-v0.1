@@ -255,7 +255,7 @@ public final class Fe01204FileTransferPocTest {
         final MemorySocket raw = new MemorySocket(
                 new GuacamoleInstruction("args", GuacamoleProtocolVersion.LATEST.toString()),
                 new GuacamoleInstruction("ready", "guac-connection"),
-                new GuacamoleInstruction("body", "2", "text/plain", "download.txt"),
+                new GuacamoleInstruction("body", "object-2", "2", "text/plain", "download.txt"),
                 new GuacamoleInstruction("blob", "2", "aGk="),
                 new GuacamoleInstruction("ack", "2", "ok", "1"));
         GuacamoleConfiguration configuration = new GuacamoleConfiguration();
@@ -299,7 +299,7 @@ public final class Fe01204FileTransferPocTest {
         final MemorySocket raw = new MemorySocket(
                 new GuacamoleInstruction("args", GuacamoleProtocolVersion.LATEST.toString()),
                 new GuacamoleInstruction("ready", "guac-connection"),
-                new GuacamoleInstruction("body", "8", "text/plain", "download.txt"),
+                new GuacamoleInstruction("body", "object-8", "8", "text/plain", "download.txt"),
                 new GuacamoleInstruction("blob", "8", "aGk="),
                 new GuacamoleInstruction("end", "8"),
                 new GuacamoleInstruction("ack", "7", "ok", "0"));

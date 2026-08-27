@@ -2,34 +2,78 @@
 package org.apache.guacamole.remoteops.poc;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
+import org.apache.guacamole.remoteops.JsonCodec;
 
 /** Structured JSONL audit sink for the isolated POC lifecycle. */
-public class Fe01204AuditStore {
+public class Fe01204AuditStore implements AutoCloseable {
 
     private final Path path;
     private final boolean configured;
+    /** Open once at initialization; persist never resolves or reopens path. */
+    private final FileChannel channel;
 
     /**
      * The default is intentionally unavailable unless an explicit POC audit
-     * path is configured.  It never silently writes to the process temp or a
-     * formal deployment directory.
+     * path is configured. It never silently writes to process temp or a formal
+     * deployment directory.
      */
     public Fe01204AuditStore() {
         this(configuredDefaultPath());
     }
 
+    /**
+     * Compatibility constructor for injected test sinks and explicit local
+     * paths. Runtime settings use {@link #withinRoot(Path, Path)} so the audit
+     * file is bound to the controlled POC root before opening.
+     */
     public Fe01204AuditStore(Path path) {
+        this(path, tryOpen(path));
+    }
+
+    private Fe01204AuditStore(Path path, FileChannel channel) {
         this.path = path;
-        this.configured = path != null;
+        this.channel = channel;
+        this.configured = path != null && channel != null;
+    }
+
+    /** Open a long-lived audit channel after validating root and target. */
+    static Fe01204AuditStore withinRoot(Path controlledRoot, Path auditPath)
+            throws IOException {
+        if (controlledRoot == null || auditPath == null)
+            throw new IOException("POC audit root and path are required");
+        Path requestedRoot = controlledRoot.toAbsolutePath().normalize();
+        if (!Files.isDirectory(requestedRoot, LinkOption.NOFOLLOW_LINKS)
+                || Files.isSymbolicLink(requestedRoot))
+            throw new IOException("POC audit root is not a real directory");
+        Path root = requestedRoot.toRealPath();
+        if (!requestedRoot.equals(root))
+            throw new IOException("POC audit root must not contain symlinks");
+        Path requested = auditPath.toAbsolutePath().normalize();
+        if (!requested.startsWith(root))
+            throw new IOException("POC audit path escapes the controlled root");
+        Path parent = requested.getParent();
+        if (parent == null || !Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("POC audit parent is not a real directory");
+        Path realParent = parent.toRealPath();
+        if (!realParent.equals(parent) || !realParent.startsWith(root))
+            throw new IOException("POC audit parent escapes the controlled root");
+        if (Files.isSymbolicLink(requested)
+                || (Files.exists(requested, LinkOption.NOFOLLOW_LINKS)
+                    && !Files.isRegularFile(requested, LinkOption.NOFOLLOW_LINKS)))
+            throw new IOException("POC audit path must be a regular non-symlink file");
+        return new Fe01204AuditStore(requested, openNoFollow(requested));
     }
 
     static Fe01204AuditStore unavailable() {
-        return new Fe01204AuditStore(null);
+        return new Fe01204AuditStore(null, null);
     }
 
     public synchronized void persist(Fe01204TransferEventBridge.TransferEvent event)
@@ -39,24 +83,28 @@ public class Fe01204AuditStore {
         if (!configured)
             throw new IOException("POC audit path is not configured");
         validate(event);
-        Path parent = path.getParent();
-        if (parent != null)
-            Files.createDirectories(parent);
         String line = "{"
-                + "\"event\":" + json(event.getKind().name())
-                + ",\"lease_id\":" + json(event.getContext().getLeaseId())
-                + ",\"operator_id\":" + json(event.getContext().getOperatorId())
-                + ",\"transfer_id\":" + json(event.getContext().getTransferId())
-                + ",\"direction\":" + json(event.getContext().getDirection().name())
-                + ",\"extension\":" + json(event.getContext().getExtension())
-                + ",\"filename_sha256\":" + json(
+                + "\"event\":" + JsonCodec.quote(event.getKind().name())
+                + ",\"lease_id\":" + JsonCodec.quote(event.getContext().getLeaseId())
+                + ",\"operator_id\":" + JsonCodec.quote(event.getContext().getOperatorId())
+                + ",\"transfer_id\":" + JsonCodec.quote(event.getContext().getTransferId())
+                + ",\"direction\":" + JsonCodec.quote(event.getContext().getDirection().name())
+                + ",\"extension\":" + JsonCodec.quote(event.getContext().getExtension())
+                + ",\"filename_sha256\":" + JsonCodec.quote(
                         event.getContext().getFileNameDigest())
                 + ",\"bytes\":" + event.getByteCount()
-                + ",\"reason\":" + json(event.getReasonCode())
+                + ",\"reason\":" + JsonCodec.quote(event.getReasonCode())
                 + "}\n";
-        Files.write(path, line.getBytes(StandardCharsets.UTF_8),
-                StandardOpenOption.CREATE, StandardOpenOption.WRITE,
-                StandardOpenOption.APPEND);
+        ByteBuffer bytes = ByteBuffer.wrap(line.getBytes(StandardCharsets.UTF_8));
+        while (bytes.hasRemaining())
+            channel.write(bytes);
+        channel.force(true);
+    }
+
+    @Override
+    public synchronized void close() throws IOException {
+        if (channel != null)
+            channel.close();
     }
 
     public Path getPath() {
@@ -69,6 +117,29 @@ public class Fe01204AuditStore {
             value = System.getenv("REMOTE_OPS_FE01204_POC_AUDIT_PATH");
         return value == null || value.trim().isEmpty()
                 ? null : Paths.get(value.trim());
+    }
+
+    private static FileChannel tryOpen(Path path) {
+        if (path == null)
+            return null;
+        try {
+            return openNoFollow(path.toAbsolutePath().normalize());
+        }
+        catch (IOException ignored) {
+            return null;
+        }
+    }
+
+    private static FileChannel openNoFollow(Path path)
+            throws IOException {
+        Path parent = path.getParent();
+        if (parent != null && !Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("POC audit parent is not a real directory");
+        if (Files.isSymbolicLink(path))
+            throw new IOException("POC audit path must not be a symlink");
+        return FileChannel.open(path, StandardOpenOption.CREATE,
+                StandardOpenOption.WRITE, StandardOpenOption.APPEND,
+                LinkOption.NOFOLLOW_LINKS);
     }
 
     private static void validate(Fe01204TransferEventBridge.TransferEvent event)
@@ -93,25 +164,4 @@ public class Fe01204AuditStore {
         }
     }
 
-    private static String json(String value) {
-        StringBuilder result = new StringBuilder("\"");
-        for (int index = 0; index < value.length(); index++) {
-            char character = value.charAt(index);
-            switch (character) {
-                case '"': result.append("\\\""); break;
-                case '\\': result.append("\\\\"); break;
-                case '\b': result.append("\\b"); break;
-                case '\f': result.append("\\f"); break;
-                case '\n': result.append("\\n"); break;
-                case '\r': result.append("\\r"); break;
-                case '\t': result.append("\\t"); break;
-                default:
-                    if (character < 0x20)
-                        result.append(String.format("\\u%04x", (int) character));
-                    else
-                        result.append(character);
-            }
-        }
-        return result.append('"').toString();
-    }
 }

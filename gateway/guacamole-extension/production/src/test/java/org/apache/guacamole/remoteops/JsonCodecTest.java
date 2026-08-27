@@ -2,6 +2,7 @@ package org.apache.guacamole.remoteops;
 
 import org.junit.Assert;
 import org.junit.Test;
+import java.util.Map;
 
 public class JsonCodecTest {
 
@@ -16,5 +17,14 @@ public class JsonCodecTest {
                 body);
         Assert.assertEquals("ticket-\"value",
                 JsonCodec.stringField(body, "browser_ticket"));
+    }
+
+    @Test
+    public void parsesQuotedAndFixedScalarEnvelopeValues() {
+        Map<String, String> values = JsonCodec.parseObject(
+                "{\"enabled\":true,\"count\":7,\"name\":\"quoted\\\"value\"}");
+        Assert.assertEquals("true", values.get("enabled"));
+        Assert.assertEquals("7", values.get("count"));
+        Assert.assertEquals("quoted\"value", values.get("name"));
     }
 }

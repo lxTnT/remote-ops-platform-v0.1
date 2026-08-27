@@ -5,24 +5,27 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.HttpURLConnection;
 import java.net.URLConnection;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.security.KeyStore;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.time.Instant;
-import java.util.LinkedHashMap;
 import java.util.Map;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
+import org.apache.guacamole.remoteops.JsonCodec;
 
 /**
  * Minimal server-to-server redeem client for the isolated POC companion
- * service.  It accepts only opaque lease metadata and never serializes target
+ * service. It accepts only opaque lease metadata and never serializes target
  * credentials into the browser response.
  */
 public final class Fe01204RedeemClient implements Fe01204LeaseRedeemer {
+
+    static final int MAX_RESPONSE_BYTES = 64 * 1024;
 
     private final Fe01204RuntimeSettings settings;
 
@@ -37,42 +40,53 @@ public final class Fe01204RedeemClient implements Fe01204LeaseRedeemer {
         required(ticket, "ticket");
         required(browserSession, "browser session");
         URLConnection connection = settings.getRedeemEndpoint().openConnection();
-        if (!(connection instanceof HttpURLConnection))
-            throw new IOException("POC redeem endpoint is not HTTP");
-        HttpURLConnection http = (HttpURLConnection) connection;
-        http.setInstanceFollowRedirects(false);
-        http.setRequestMethod("POST");
-        http.setConnectTimeout(5000);
-        http.setReadTimeout(5000);
-        http.setDoOutput(true);
-        http.setRequestProperty("Accept", "application/json");
-        http.setRequestProperty("Content-Type", "application/json");
-        http.setRequestProperty("Authorization", "Bearer " + settings.getRedeemSecret());
-        if (http instanceof HttpsURLConnection && settings.getRedeemCaPath() != null)
-            ((HttpsURLConnection) http).setSSLSocketFactory(createSslContext(
-                    settings.getRedeemCaPath()).getSocketFactory());
+        if (!(connection instanceof HttpsURLConnection))
+            throw new IOException("POC redeem endpoint is not HTTPS");
+        HttpsURLConnection https = (HttpsURLConnection) connection;
+        https.setInstanceFollowRedirects(false);
+        https.setRequestMethod("POST");
+        https.setConnectTimeout(5000);
+        https.setReadTimeout(5000);
+        https.setDoOutput(true);
+        https.setRequestProperty("Accept", "application/json");
+        https.setRequestProperty("Content-Type", "application/json");
+        https.setRequestProperty("Authorization", "Bearer " + settings.getRedeemSecret());
+        https.setSSLSocketFactory(createSslContext(settings.getRedeemCaPath())
+                .getSocketFactory());
 
-        byte[] request = jsonObject(
+        byte[] request = JsonCodec.object(
                 "ticket", ticket,
-                "browserSession", browserSession).getBytes("UTF-8");
-        OutputStream output = http.getOutputStream();
+                "browserSession", browserSession).getBytes(StandardCharsets.UTF_8);
         try {
-            output.write(request);
+            OutputStream output = https.getOutputStream();
+            try {
+                output.write(request);
+            }
+            finally {
+                output.close();
+            }
+            int status = https.getResponseCode();
+            InputStream input = status >= 200 && status < 300
+                    ? https.getInputStream() : https.getErrorStream();
+            String response = input == null ? "" : readUtf8Limited(input);
+            if (status < 200 || status >= 300)
+                throw new IOException("POC redeem HTTPS status " + status);
+            return parseResult(response, settings.getTransferRoot());
         }
         finally {
-            output.close();
+            https.disconnect();
         }
-        int status = http.getResponseCode();
-        InputStream input = status >= 200 && status < 300
-                ? http.getInputStream() : http.getErrorStream();
-        String response = input == null ? "" : readUtf8(input);
-        if (status < 200 || status >= 300)
-            throw new IOException("POC redeem HTTP status " + status);
-        return parseResult(response);
     }
 
-    private static Fe01204RedeemResult parseResult(String response) throws IOException {
-        Map<String, String> fields = parseFlatObject(response);
+    static Fe01204RedeemResult parseResult(String response, Path transferRoot)
+            throws IOException {
+        Map<String, String> fields;
+        try {
+            fields = JsonCodec.parseObject(response);
+        }
+        catch (IllegalArgumentException exception) {
+            throw new IOException("POC redeem response is invalid JSON", exception);
+        }
         String connectionId = required(first(fields, "connectionId", "connection_id"),
                 "connection id");
         String leaseId = required(first(fields, "leaseId", "lease_id"), "lease id");
@@ -85,6 +99,7 @@ public final class Fe01204RedeemClient implements Fe01204LeaseRedeemer {
         boolean upload = booleanField(fields, "uploadEnabled", "upload_enabled");
         boolean download = booleanField(fields, "downloadEnabled", "download_enabled");
         boolean createPath = booleanField(fields, "createDrivePath", "create_drive_path");
+        Fe01204TransferDirectoryGuard.validate(transferRoot, drivePath);
         try {
             return new Fe01204RedeemResult(connectionId, leaseId, launchReference, operation,
                     Instant.parse(expiresAt),
@@ -92,6 +107,28 @@ public final class Fe01204RedeemClient implements Fe01204LeaseRedeemer {
         }
         catch (RuntimeException exception) {
             throw new IOException("POC redeem response is invalid", exception);
+        }
+    }
+
+    /** Read a bounded UTF-8 response and fail closed before retaining excess bytes. */
+    static String readUtf8Limited(InputStream input) throws IOException {
+        if (input == null)
+            return "";
+        try {
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            byte[] buffer = new byte[4096];
+            int total = 0;
+            int read;
+            while ((read = input.read(buffer)) != -1) {
+                if (read > MAX_RESPONSE_BYTES - total)
+                    throw new IOException("POC redeem response is too large");
+                total += read;
+                output.write(buffer, 0, read);
+            }
+            return new String(output.toByteArray(), StandardCharsets.UTF_8);
+        }
+        finally {
+            input.close();
         }
     }
 
@@ -127,88 +164,9 @@ public final class Fe01204RedeemClient implements Fe01204LeaseRedeemer {
         }
     }
 
-    private static String jsonObject(String... fields) {
-        if ((fields.length & 1) != 0)
-            throw new IllegalArgumentException("JSON fields must be pairs");
-        StringBuilder result = new StringBuilder("{");
-        for (int index = 0; index < fields.length; index += 2) {
-            if (index > 0)
-                result.append(',');
-            result.append(jsonString(fields[index])).append(':')
-                    .append(jsonString(fields[index + 1]));
-        }
-        return result.append('}').toString();
-    }
-
-    private static String jsonString(String value) {
-        StringBuilder result = new StringBuilder("\"");
-        for (int index = 0; index < value.length(); index++) {
-            char character = value.charAt(index);
-            switch (character) {
-                case '"': result.append("\\\""); break;
-                case '\\': result.append("\\\\"); break;
-                case '\b': result.append("\\b"); break;
-                case '\f': result.append("\\f"); break;
-                case '\n': result.append("\\n"); break;
-                case '\r': result.append("\\r"); break;
-                case '\t': result.append("\\t"); break;
-                default:
-                    if (character < 0x20)
-                        result.append(String.format("\\u%04x", (int) character));
-                    else
-                        result.append(character);
-            }
-        }
-        return result.append('"').toString();
-    }
-
-    private static Map<String, String> parseFlatObject(String json) throws IOException {
-        if (json == null)
-            throw new IOException("POC redeem response is null");
-        Cursor cursor = new Cursor(json);
-        Map<String, String> values = new LinkedHashMap<String, String>();
-        cursor.skipWhitespace();
-        cursor.expect('{');
-        cursor.skipWhitespace();
-        if (cursor.peek('}')) {
-            cursor.advance();
-            cursor.finish();
-            return values;
-        }
-        while (true) {
-            String key = cursor.string();
-            cursor.skipWhitespace();
-            cursor.expect(':');
-            cursor.skipWhitespace();
-            String value = cursor.value();
-            if (values.put(key, value) != null)
-                throw new IOException("duplicate POC redeem field");
-            cursor.skipWhitespace();
-            if (cursor.peek('}')) {
-                cursor.advance();
-                cursor.finish();
-                return values;
-            }
-            cursor.expect(',');
-            cursor.skipWhitespace();
-        }
-    }
-
-    private static String readUtf8(InputStream input) throws IOException {
-        ByteArrayOutputStream output = new ByteArrayOutputStream();
-        byte[] buffer = new byte[4096];
-        int read;
-        try {
-            while ((read = input.read(buffer)) != -1)
-                output.write(buffer, 0, read);
-        }
-        finally {
-            input.close();
-        }
-        return new String(output.toByteArray(), "UTF-8");
-    }
-
-    private static SSLContext createSslContext(java.nio.file.Path caPath) throws Exception {
+    private static SSLContext createSslContext(Path caPath) throws Exception {
+        if (caPath == null)
+            throw new IOException("POC redeem CA is not configured");
         CertificateFactory factory = CertificateFactory.getInstance("X.509");
         Certificate certificate;
         try (InputStream input = java.nio.file.Files.newInputStream(caPath)) {
@@ -223,100 +181,5 @@ public final class Fe01204RedeemClient implements Fe01204LeaseRedeemer {
         SSLContext context = SSLContext.getInstance("TLS");
         context.init(null, trust.getTrustManagers(), null);
         return context;
-    }
-
-    private static final class Cursor {
-        private final String text;
-        private int index;
-
-        private Cursor(String text) {
-            this.text = text;
-        }
-
-        private void skipWhitespace() {
-            while (index < text.length() && Character.isWhitespace(text.charAt(index)))
-                index++;
-        }
-
-        private void expect(char expected) throws IOException {
-            if (index >= text.length() || text.charAt(index) != expected)
-                throw new IOException("invalid POC redeem JSON");
-            index++;
-        }
-
-        private boolean peek(char expected) {
-            return index < text.length() && text.charAt(index) == expected;
-        }
-
-        private void advance() {
-            index++;
-        }
-
-        private void finish() throws IOException {
-            skipWhitespace();
-            if (index != text.length())
-                throw new IOException("trailing POC redeem JSON");
-        }
-
-        private String string() throws IOException {
-            expect('"');
-            StringBuilder result = new StringBuilder();
-            while (index < text.length()) {
-                char character = text.charAt(index++);
-                if (character == '"')
-                    return result.toString();
-                if (character == '\\') {
-                    if (index >= text.length())
-                        throw new IOException("invalid POC redeem JSON escape");
-                    char escaped = text.charAt(index++);
-                    switch (escaped) {
-                        case '"': result.append('"'); break;
-                        case '\\': result.append('\\'); break;
-                        case '/': result.append('/'); break;
-                        case 'b': result.append('\b'); break;
-                        case 'f': result.append('\f'); break;
-                        case 'n': result.append('\n'); break;
-                        case 'r': result.append('\r'); break;
-                        case 't': result.append('\t'); break;
-                        case 'u': result.append(unicode()); break;
-                        default: throw new IOException("invalid POC redeem JSON escape");
-                    }
-                }
-                else if (character < 0x20)
-                    throw new IOException("control in POC redeem JSON");
-                else
-                    result.append(character);
-            }
-            throw new IOException("unterminated POC redeem JSON string");
-        }
-
-        private String value() throws IOException {
-            if (peek('"'))
-                return string();
-            int start = index;
-            while (index < text.length() && text.charAt(index) != ','
-                    && text.charAt(index) != '}')
-                index++;
-            String value = text.substring(start, index).trim();
-            if (value.isEmpty() || value.indexOf('{') >= 0 || value.indexOf('[') >= 0)
-                throw new IOException("invalid POC redeem JSON value");
-            if ("true".equals(value) || "false".equals(value)
-                    || "null".equals(value) || value.matches("-?[0-9]+(?:\\.[0-9]+)?"))
-                return value;
-            throw new IOException("invalid POC redeem JSON scalar");
-        }
-
-        private char unicode() throws IOException {
-            if (index + 4 > text.length())
-                throw new IOException("invalid POC redeem JSON unicode");
-            int value = 0;
-            for (int offset = 0; offset < 4; offset++) {
-                int digit = Character.digit(text.charAt(index++), 16);
-                if (digit < 0)
-                    throw new IOException("invalid POC redeem JSON unicode");
-                value = value * 16 + digit;
-            }
-            return (char) value;
-        }
     }
 }

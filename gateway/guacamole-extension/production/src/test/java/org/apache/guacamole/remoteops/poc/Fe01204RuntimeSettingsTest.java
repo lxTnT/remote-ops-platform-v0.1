@@ -1,18 +1,35 @@
 /* FE012-04 POC ONLY. */
 package org.apache.guacamole.remoteops.poc;
 
-import com.sun.net.httpserver.HttpExchange;
-import com.sun.net.httpserver.HttpServer;
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsParameters;
+import com.sun.net.httpserver.HttpsServer;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.KeyStore;
+import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
 import java.time.Instant;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
 import javax.servlet.http.Cookie;
+import sun.security.x509.AlgorithmId;
+import sun.security.x509.CertificateAlgorithmId;
+import sun.security.x509.CertificateSerialNumber;
+import sun.security.x509.CertificateValidity;
+import sun.security.x509.CertificateVersion;
+import sun.security.x509.CertificateX509Key;
+import sun.security.x509.X500Name;
+import sun.security.x509.X509CertImpl;
+import sun.security.x509.X509CertInfo;
 import org.apache.guacamole.net.RequestDetails;
 import org.apache.guacamole.net.auth.AuthenticatedUser;
 import org.apache.guacamole.net.auth.Connection;
@@ -28,6 +45,8 @@ public final class Fe01204RuntimeSettingsTest {
     private static final String ROOT_PROPERTY = "remoteops.fe01204.poc.runtime.root";
     private static final String CATALOG_PROPERTY = "remoteops.fe01204.poc.catalog.path";
     private static final String AUDIT_PROPERTY = "remoteops.fe01204.poc.audit.path";
+    private static final String TRANSFER_ROOT_PROPERTY =
+            "remoteops.fe01204.poc.transfer.root";
     private static final String ENDPOINT_PROPERTY = "remoteops.fe01204.poc.redeem.endpoint";
     private static final String SECRET_PROPERTY = "remoteops.fe01204.poc.redeem.secret";
     private static final String CA_PROPERTY = "remoteops.fe01204.poc.redeem.ca";
@@ -40,10 +59,31 @@ public final class Fe01204RuntimeSettingsTest {
         Files.write(catalog, ("connection.conn-01.protocol=rdp\n"
                 + "connection.conn-01.parameter.hostname=target.invalid\n")
                 .getBytes(StandardCharsets.UTF_8));
+        Path transferRoot = root.resolve("transfer");
+        Files.createDirectories(transferRoot.resolve(
+                "0123456789abcdef0123456789abcdef"));
         final AtomicReference<String> authorization = new AtomicReference<String>();
         final AtomicReference<String> request = new AtomicReference<String>();
-        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.createContext("/redeem", exchange -> {
+        KeyPairGenerator keyPairGenerator = KeyPairGenerator.getInstance("RSA");
+        keyPairGenerator.initialize(2048, new SecureRandom());
+        KeyPair keyPair = keyPairGenerator.generateKeyPair();
+        X509Certificate certificate = selfSigned(keyPair);
+        Path ca = root.resolve("poc-ca.der");
+        Files.write(ca, certificate.getEncoded());
+        KeyStore keyStore = createKeyStore(keyPair, certificate);
+        KeyManagerFactory keyManagers = KeyManagerFactory.getInstance(
+                KeyManagerFactory.getDefaultAlgorithm());
+        keyManagers.init(keyStore, "changeit".toCharArray());
+        SSLContext serverContext = SSLContext.getInstance("TLS");
+        serverContext.init(keyManagers.getKeyManagers(), null, null);
+        HttpsServer server = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setHttpsConfigurator(new HttpsConfigurator(serverContext) {
+            @Override
+            public void configure(HttpsParameters parameters) {
+                parameters.setSSLParameters(getSSLContext().getDefaultSSLParameters());
+            }
+        });
+        server.createContext("/v1/extension/redeem", exchange -> {
             authorization.set(exchange.getRequestHeaders().getFirst("Authorization"));
             request.set(read(exchange.getRequestBody()));
             byte[] response = ("{\"connectionId\":\"conn-01\","
@@ -66,10 +106,11 @@ public final class Fe01204RuntimeSettingsTest {
             set(ROOT_PROPERTY, root.toString());
             set(CATALOG_PROPERTY, catalog.toString());
             set(AUDIT_PROPERTY, root.resolve("audit.jsonl").toString());
-            set(ENDPOINT_PROPERTY, "http://127.0.0.1:" + server.getAddress().getPort()
-                    + "/redeem");
+            set(TRANSFER_ROOT_PROPERTY, transferRoot.toString());
+            set(ENDPOINT_PROPERTY, "https://localhost:" + server.getAddress().getPort()
+                    + "/v1/extension/redeem");
             set(SECRET_PROPERTY, "poc-secret");
-            clear(CA_PROPERTY);
+            set(CA_PROPERTY, ca.toString());
 
             Fe01204AuthenticationProvider provider = new Fe01204AuthenticationProvider();
             Map<String, GuacamoleConfiguration> configurations =
@@ -108,8 +149,10 @@ public final class Fe01204RuntimeSettingsTest {
             set(ROOT_PROPERTY, root.toString());
             set(CATALOG_PROPERTY, root.resolve("..").resolve("outside.properties").toString());
             set(AUDIT_PROPERTY, root.resolve("audit.jsonl").toString());
+            set(TRANSFER_ROOT_PROPERTY, root.toString());
             set(ENDPOINT_PROPERTY, "http://127.0.0.1/redeem");
             set(SECRET_PROPERTY, "poc-secret");
+            set(CA_PROPERTY, root.resolve("ca.der").toString());
             try {
                 Fe01204RuntimeSettings.fromEnvironment();
                 Assert.fail("catalog path escape must fail closed");
@@ -121,6 +164,58 @@ public final class Fe01204RuntimeSettingsTest {
         finally {
             clearAll();
             deleteTree(root);
+        }
+    }
+
+    @Test
+    public void redeemEndpointRequiresHttpsFixedPathAndExplicitCa() throws Exception {
+        Path root = Files.createTempDirectory("fe01204-endpoint");
+        try {
+            Path transfer = root.resolve("transfer");
+            Files.createDirectories(transfer);
+            Path catalog = root.resolve("catalog.properties");
+            Files.write(catalog, "connection.c.protocol=rdp\nconnection.c.parameter.hostname=x\n"
+                    .getBytes(StandardCharsets.UTF_8));
+            Path audit = root.resolve("audit.jsonl");
+            Path ca = root.resolve("ca.der");
+            Files.write(ca, new byte[] {1});
+            set(ROOT_PROPERTY, root.toString());
+            set(CATALOG_PROPERTY, catalog.toString());
+            set(AUDIT_PROPERTY, audit.toString());
+            set(TRANSFER_ROOT_PROPERTY, transfer.toString());
+            set(SECRET_PROPERTY, "secret");
+            set(CA_PROPERTY, ca.toString());
+            set(ENDPOINT_PROPERTY, "http://127.0.0.1/v1/extension/redeem");
+            assertSettingsRejected("HTTPS");
+            set(ENDPOINT_PROPERTY, "https://127.0.0.1/redeem");
+            assertSettingsRejected("fixed HTTPS origin");
+            set(ENDPOINT_PROPERTY, "https://127.0.0.1/v1/extension/redeem?redirect=1");
+            assertSettingsRejected("fixed HTTPS origin");
+            set(ENDPOINT_PROPERTY, "https://user@127.0.0.1/v1/extension/redeem");
+            assertSettingsRejected("fixed HTTPS origin");
+            clear(CA_PROPERTY);
+            set(ENDPOINT_PROPERTY, "https://127.0.0.1/v1/extension/redeem");
+            assertSettingsRejected("POC redeem CA");
+        }
+        finally {
+            clearAll();
+            deleteTree(root);
+        }
+    }
+
+    @Test
+    public void redeemResponseIsBoundedAt64KiB() throws Exception {
+        byte[] exact = new byte[Fe01204RedeemClient.MAX_RESPONSE_BYTES];
+        Assert.assertEquals(exact.length,
+                Fe01204RedeemClient.readUtf8Limited(new java.io.ByteArrayInputStream(exact))
+                        .getBytes(StandardCharsets.UTF_8).length);
+        byte[] oversized = new byte[Fe01204RedeemClient.MAX_RESPONSE_BYTES + 1];
+        try {
+            Fe01204RedeemClient.readUtf8Limited(new java.io.ByteArrayInputStream(oversized));
+            Assert.fail("oversized redeem response must fail closed");
+        }
+        catch (IOException expected) {
+            Assert.assertTrue(expected.getMessage().contains("too large"));
         }
     }
 
@@ -162,6 +257,7 @@ public final class Fe01204RuntimeSettingsTest {
         clear(ROOT_PROPERTY);
         clear(CATALOG_PROPERTY);
         clear(AUDIT_PROPERTY);
+        clear(TRANSFER_ROOT_PROPERTY);
         clear(ENDPOINT_PROPERTY);
         clear(SECRET_PROPERTY);
         clear(CA_PROPERTY);
@@ -183,5 +279,45 @@ public final class Fe01204RuntimeSettingsTest {
             children.close();
         }
         Files.deleteIfExists(root);
+    }
+
+    private static void assertSettingsRejected(String fragment) throws Exception {
+        try {
+            Fe01204RuntimeSettings.fromEnvironment();
+            Assert.fail("invalid redeem settings must fail closed");
+        }
+        catch (IOException expected) {
+            Assert.assertTrue(expected.getMessage().contains(fragment));
+        }
+    }
+
+    private static X509Certificate selfSigned(KeyPair keyPair) throws Exception {
+        long now = System.currentTimeMillis();
+        X500Name owner = new X500Name("CN=localhost");
+        X509CertInfo info = new X509CertInfo();
+        info.set(X509CertInfo.VERSION, new CertificateVersion(CertificateVersion.V3));
+        info.set(X509CertInfo.SERIAL_NUMBER,
+                new CertificateSerialNumber(new SecureRandom().nextInt() & 0x7fffffff));
+        info.set(X509CertInfo.SUBJECT, owner);
+        info.set(X509CertInfo.ISSUER, owner);
+        info.set(X509CertInfo.VALIDITY,
+                new CertificateValidity(new java.util.Date(now - 60000L),
+                        new java.util.Date(now + 300000L)));
+        info.set(X509CertInfo.KEY, new CertificateX509Key(keyPair.getPublic()));
+        info.set(X509CertInfo.ALGORITHM_ID,
+                new CertificateAlgorithmId(AlgorithmId.get("SHA256withRSA")));
+        X509CertImpl certificate = new X509CertImpl(info);
+        certificate.sign(keyPair.getPrivate(), "SHA256withRSA");
+        return certificate;
+    }
+
+    private static KeyStore createKeyStore(KeyPair keyPair, X509Certificate certificate)
+            throws Exception {
+        KeyStore keyStore = KeyStore.getInstance("JKS");
+        keyStore.load(null, null);
+        keyStore.setKeyEntry("poc", keyPair.getPrivate(),
+                "changeit".toCharArray(),
+                new java.security.cert.Certificate[] {certificate});
+        return keyStore;
     }
 }

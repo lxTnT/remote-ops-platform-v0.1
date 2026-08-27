@@ -73,9 +73,11 @@ final class Fe01204TransferInterpreter {
         String opcode = instruction.getOpcode();
         List<String> args = instruction.getArgs();
         if ("body".equals(opcode)) {
-            requireArgumentsExact(args, 3, "body");
+            requireArgumentsExact(args, 4, "body");
+            // Guacamole body is object, stream, mimetype, name.  The object
+            // token is retained on state; stream is the second argument.
             startTransfer(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD,
-                    args.get(0), null, args.get(2), "body");
+                    args.get(1), args.get(0), args.get(3), "body");
         }
         else if ("blob".equals(opcode)) {
             requireArgumentsExact(args, 2, "blob");

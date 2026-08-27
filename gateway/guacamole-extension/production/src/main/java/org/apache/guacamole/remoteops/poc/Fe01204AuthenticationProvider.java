@@ -166,7 +166,8 @@ public final class Fe01204AuthenticationProvider extends AbstractAuthenticationP
             return new RuntimeDependencies(
                     new Fe01204RedeemClient(settings),
                     ConnectionCatalog.from(settings.getCatalogPath()),
-                    new Fe01204AuditStore(settings.getAuditPath()));
+                    Fe01204AuditStore.withinRoot(settings.getRuntimeRoot(),
+                            settings.getAuditPath()));
         }
         catch (Exception exception) {
             // Guacamole must still be able to instantiate the extension

@@ -58,24 +58,29 @@ final class Fe01204TransferSocket extends DelegatingGuacamoleSocket
         }
         if (!safeReason.matches("[A-Za-z0-9_.:-]{1,96}"))
             safeReason = "TRANSFER_CANCELLED";
+        GuacamoleInstruction guacdAbort;
+        GuacamoleInstruction browserAbort;
+        if (direction == Fe01204TransferEventBridge.Direction.UPLOAD) {
+            // Upload data flows browser -> guacd.  End only this guacd stream,
+            // then make the browser observe a per-stream failed acknowledgement.
+            guacdAbort = new GuacamoleInstruction("end", streamId);
+            browserAbort = new GuacamoleInstruction("ack", streamId, safeReason, "1");
+        }
+        else {
+            // Download data flows guacd -> browser.  Inject a failed ack for
+            // this stream into guacd and end only this browser stream.  Never
+            // synthesize a global error or close the RDP socket.
+            guacdAbort = new GuacamoleInstruction("ack", streamId, safeReason, "1");
+            browserAbort = new GuacamoleInstruction("end", streamId);
+        }
         try {
-            if (direction == Fe01204TransferEventBridge.Direction.UPLOAD) {
-                // Upload is browser -> guacd, so acknowledge cancellation on
-                // that same outbound direction with a non-success status.
-                getDelegateSocket().getWriter().writeInstruction(new GuacamoleInstruction(
-                        "ack", streamId, safeReason, "1"));
-            }
-            else {
-                // A download is guacd -> browser.  Queue an exact abort for
-                // the reader rather than closing the RDP socket.
-                queuedServerAborts.offer(new GuacamoleInstruction(
-                        "error", safeReason, "1"));
-            }
+            getDelegateSocket().getWriter().writeInstruction(guacdAbort);
         }
         catch (Exception ignored) {
             // The audit cancellation remains authoritative even if guacd has
             // already gone away; never close or poison the RDP socket here.
         }
+        queuedServerAborts.offer(browserAbort);
     }
 
     GuacamoleInstruction pollQueuedAbort() {
