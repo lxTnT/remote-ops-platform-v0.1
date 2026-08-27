@@ -85,8 +85,15 @@ function Assert-Manifest([string]$StagePath) {
     $actualFiles = @(Get-ChildItem -LiteralPath $StagePath -Recurse -File | ForEach-Object {
         $_.FullName.Substring($StagePath.Length + 1).Replace('\', '/')
     } | Where-Object { $_ -ne 'MANIFEST-SHA256.txt' })
-    if (@($actualFiles | Sort-Object -CaseSensitive) -cne @($listed.Keys | Sort-Object -CaseSensitive)) {
-        Fail 'Manifest file set does not match package file set'
+    $sortedActual = @($actualFiles | Sort-Object -CaseSensitive)
+    $sortedListed = @($listed.Keys | Sort-Object -CaseSensitive)
+    if ($sortedActual.Count -ne $sortedListed.Count) {
+        Fail 'Manifest file set does not match package file count'
+    }
+    for ($index = 0; $index -lt $sortedActual.Count; $index++) {
+        if ($sortedActual[$index] -cne $sortedListed[$index]) {
+            Fail 'Manifest file set does not match package file set'
+        }
     }
 }
 
