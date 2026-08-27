@@ -7,6 +7,7 @@ package org.apache.guacamole.remoteops.poc;
 
 import java.util.Collections;
 import java.util.Map;
+import java.nio.file.Files;
 import org.apache.guacamole.GuacamoleException;
 import org.apache.guacamole.net.auth.AuthenticatedUser;
 import org.apache.guacamole.net.auth.AbstractAuthenticatedUser;
@@ -20,8 +21,6 @@ import org.apache.guacamole.protocol.GuacamoleConfiguration;
 import org.apache.guacamole.remoteops.ConnectionCatalog;
 import org.apache.guacamole.remoteops.CookieClaims;
 
-import java.io.ByteArrayInputStream;
-import java.nio.charset.StandardCharsets;
 
 /**
  * Resolves an opaque browser handoff through a server-side lease redeemer,
@@ -37,9 +36,8 @@ public final class Fe01204AuthenticationProvider extends AbstractAuthenticationP
 
     /** Public no-argument constructor required by Guacamole extension loading. */
     public Fe01204AuthenticationProvider() {
-        this(defaultRedeemer(), emptyCatalog(),
-                "remote_ops_guacamole_ticket", "remote_ops_browser_session",
-                new Fe01204AuditStore());
+        this(loadRuntimeDependencies(), "remote_ops_guacamole_ticket",
+                "remote_ops_browser_session");
     }
 
     public Fe01204AuthenticationProvider(
@@ -65,6 +63,17 @@ public final class Fe01204AuthenticationProvider extends AbstractAuthenticationP
         this.ticketCookieName = ticketCookieName;
         this.sessionCookieName = sessionCookieName;
         this.auditStore = auditStore;
+    }
+
+    private Fe01204AuthenticationProvider(RuntimeDependencies dependencies,
+            String ticketCookieName, String sessionCookieName) {
+        if (dependencies == null || ticketCookieName == null || sessionCookieName == null)
+            throw new IllegalArgumentException("POC provider runtime arguments are required");
+        this.redeemer = dependencies.redeemer;
+        this.catalog = dependencies.catalog;
+        this.ticketCookieName = ticketCookieName;
+        this.sessionCookieName = sessionCookieName;
+        this.auditStore = dependencies.auditStore;
     }
 
     @Override
@@ -130,6 +139,8 @@ public final class Fe01204AuthenticationProvider extends AbstractAuthenticationP
     }
 
     private ResolvedConnection resolve(Credentials credentials) throws Exception {
+        if (redeemer == null || catalog == null)
+            return null;
         CookieClaims cookies = CookieClaims.fromCredentials(
                 credentials, ticketCookieName, sessionCookieName);
         if (cookies == null)
@@ -146,23 +157,39 @@ public final class Fe01204AuthenticationProvider extends AbstractAuthenticationP
         return new ResolvedConnection(result, configuration);
     }
 
-    private static Fe01204LeaseRedeemer defaultRedeemer() {
-        return new Fe01204LeaseRedeemer() {
-            @Override
-            public Fe01204RedeemResult redeem(String ticket, String browserSession)
-                    throws Exception {
-                throw new IllegalStateException("FE012-04 POC redeemer is not configured");
-            }
-        };
-    }
-
-    private static ConnectionCatalog emptyCatalog() {
+    private static RuntimeDependencies loadRuntimeDependencies() {
         try {
-            return ConnectionCatalog.from(new ByteArrayInputStream(
-                    "".getBytes(StandardCharsets.UTF_8)));
+            Fe01204RuntimeSettings settings = Fe01204RuntimeSettings.fromEnvironment();
+            if (!Files.isRegularFile(settings.getCatalogPath())
+                    || !Files.isReadable(settings.getCatalogPath()))
+                throw new IllegalStateException("POC catalog is not readable");
+            return new RuntimeDependencies(
+                    new Fe01204RedeemClient(settings),
+                    ConnectionCatalog.from(settings.getCatalogPath()),
+                    new Fe01204AuditStore(settings.getAuditPath()));
         }
         catch (Exception exception) {
-            throw new IllegalStateException("Unable to initialize POC catalog", exception);
+            // Guacamole must still be able to instantiate the extension
+            // class.  An unavailable explicit runtime is fail-closed: no
+            // throwing fake redeemer and no empty catalog are exposed.
+            return RuntimeDependencies.unavailable();
+        }
+    }
+
+    private static final class RuntimeDependencies {
+        private final Fe01204LeaseRedeemer redeemer;
+        private final ConnectionCatalog catalog;
+        private final Fe01204AuditStore auditStore;
+
+        private RuntimeDependencies(Fe01204LeaseRedeemer redeemer,
+                ConnectionCatalog catalog, Fe01204AuditStore auditStore) {
+            this.redeemer = redeemer;
+            this.catalog = catalog;
+            this.auditStore = auditStore;
+        }
+
+        private static RuntimeDependencies unavailable() {
+            return new RuntimeDependencies(null, null, Fe01204AuditStore.unavailable());
         }
     }
 

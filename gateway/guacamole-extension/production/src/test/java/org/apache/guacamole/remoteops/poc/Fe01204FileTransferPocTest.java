@@ -177,7 +177,8 @@ public final class Fe01204FileTransferPocTest {
                 new Fe01204TransferEventBridge(audit), "lease-redacted", "operator-redacted");
         final MemorySocket raw = new MemorySocket(
                 new GuacamoleInstruction("args", GuacamoleProtocolVersion.LATEST.toString()),
-                new GuacamoleInstruction("ready", "guac-connection"));
+                new GuacamoleInstruction("ready", "guac-connection"),
+                new GuacamoleInstruction("ack", "1", "ok", "0"));
         GuacamoleConfiguration configuration = new GuacamoleConfiguration();
         configuration.setProtocol("rdp");
         configuration.setParameter("hostname", "target.invalid");
@@ -195,6 +196,7 @@ public final class Fe01204FileTransferPocTest {
         tunnel.getSocket().getWriter().writeInstruction(
                 new GuacamoleInstruction("blob", "1", "aGVsbG8="));
         tunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction("end", "1"));
+        Assert.assertEquals("ack", tunnel.getSocket().getReader().readInstruction().getOpcode());
 
         Assert.assertEquals(9, raw.writes.size());
         Assert.assertEquals("file", raw.writes.get(6).getOpcode());
@@ -299,7 +301,8 @@ public final class Fe01204FileTransferPocTest {
                 new GuacamoleInstruction("ready", "guac-connection"),
                 new GuacamoleInstruction("body", "8", "text/plain", "download.txt"),
                 new GuacamoleInstruction("blob", "8", "aGk="),
-                new GuacamoleInstruction("end", "8"));
+                new GuacamoleInstruction("end", "8"),
+                new GuacamoleInstruction("ack", "7", "ok", "0"));
         GuacamoleConfiguration configuration = new GuacamoleConfiguration();
         configuration.setProtocol("rdp");
         configuration.setParameter("hostname", "target.invalid");
@@ -310,7 +313,7 @@ public final class Fe01204FileTransferPocTest {
                 Collections.<String, String>emptyMap());
 
         tunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
-                "put", "7", "3", "application/octet-stream", "upload.bin"));
+                "put", "object-7", "7", "application/octet-stream", "upload.bin"));
         tunnel.getSocket().getWriter().writeInstruction(
                 new GuacamoleInstruction("blob", "7", "aGk="));
         tunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction("end", "7"));
@@ -318,16 +321,18 @@ public final class Fe01204FileTransferPocTest {
         Assert.assertEquals("body", reader.readInstruction().getOpcode());
         Assert.assertEquals("blob", reader.readInstruction().getOpcode());
         Assert.assertEquals("end", reader.readInstruction().getOpcode());
+        Assert.assertEquals("ack", reader.readInstruction().getOpcode());
 
         Assert.assertEquals(4, audit.events.size());
         Assert.assertEquals(Fe01204TransferEventBridge.EventKind.START,
                 audit.events.get(0).getKind());
-        Assert.assertEquals(Fe01204TransferEventBridge.EventKind.COMPLETE,
-                audit.events.get(1).getKind());
         Assert.assertEquals(Fe01204TransferEventBridge.EventKind.START,
+                audit.events.get(1).getKind());
+        Assert.assertEquals(Fe01204TransferEventBridge.EventKind.COMPLETE,
                 audit.events.get(2).getKind());
         Assert.assertEquals(Fe01204TransferEventBridge.EventKind.COMPLETE,
                 audit.events.get(3).getKind());
+        Assert.assertEquals(2L, audit.events.get(2).getByteCount());
         Assert.assertEquals(2L, audit.events.get(3).getByteCount());
         tunnel.close();
     }

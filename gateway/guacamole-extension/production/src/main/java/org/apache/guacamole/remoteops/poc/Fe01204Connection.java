@@ -84,7 +84,7 @@ public final class Fe01204Connection extends AbstractConnection {
         GuacamoleSocket decoratedSocket = transferProtocol.decorate(configuredSocket);
         activeConnections.incrementAndGet();
         lastActive = new Date();
-        return new Fe01204Tunnel(decoratedSocket, activeConnections, transferProtocol);
+        return new Fe01204Tunnel(decoratedSocket, activeConnections);
     }
 
     @Override
@@ -114,29 +114,24 @@ public final class Fe01204Connection extends AbstractConnection {
 
     private static final class Fe01204Tunnel extends SimpleGuacamoleTunnel {
         private final AtomicInteger activeConnections;
-        private final Fe01204TransferProtocol transferProtocol;
         private final AtomicBoolean counted = new AtomicBoolean(true);
 
-        private Fe01204Tunnel(GuacamoleSocket socket, AtomicInteger activeConnections,
-                Fe01204TransferProtocol transferProtocol) {
+        private Fe01204Tunnel(GuacamoleSocket socket, AtomicInteger activeConnections) {
             super(socket);
             this.activeConnections = activeConnections;
-            this.transferProtocol = transferProtocol;
         }
 
         @Override
         public void close() throws GuacamoleException {
             try {
-                transferProtocol.cancelAll("TUNNEL_CLOSED");
+                // SimpleGuacamoleTunnel closes only this decorated socket;
+                // its owner removes this live registration without touching
+                // sibling tunnels on the same protocol instance.
+                super.close();
             }
             finally {
-                try {
-                    super.close();
-                }
-                finally {
-                    if (counted.compareAndSet(true, false))
-                        activeConnections.decrementAndGet();
-                }
+                if (counted.compareAndSet(true, false))
+                    activeConnections.decrementAndGet();
             }
         }
     }

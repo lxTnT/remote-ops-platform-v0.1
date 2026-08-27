@@ -36,6 +36,10 @@ public final class Fe01204TransferEventBridge {
         emit(context, EventKind.CANCEL, 0L, "TRANSFER_CANCELLED");
     }
 
+    public void cancel(EventContext context, String reasonCode) throws Exception {
+        emit(context, EventKind.CANCEL, 0L, requiredReason(reasonCode));
+    }
+
     private void emit(EventContext context, EventKind kind, long byteCount, String reason)
             throws Exception {
         if (context == null)
@@ -48,7 +52,14 @@ public final class Fe01204TransferEventBridge {
     private static String requiredReason(String value) {
         if (value == null || value.trim().isEmpty())
             throw new IllegalArgumentException("reason code is required");
-        return value.trim();
+        for (int index = 0; index < value.length(); index++) {
+            if (Character.isISOControl(value.charAt(index)))
+                throw new IllegalArgumentException("reason code contains a control character");
+        }
+        String reason = value.trim();
+        if (!reason.matches("[A-Za-z0-9_.:-]{1,96}"))
+            throw new IllegalArgumentException("reason code is invalid");
+        return reason;
     }
 
     public enum Direction {
@@ -80,12 +91,12 @@ public final class Fe01204TransferEventBridge {
                 Direction direction,
                 String extension,
                 String fileNameDigest) {
-            this.leaseId = required(leaseId, "lease id");
-            this.operatorId = required(operatorId, "operator id");
-            this.transferId = required(transferId, "transfer id");
+            this.leaseId = requiredToken(leaseId, "lease id");
+            this.operatorId = requiredToken(operatorId, "operator id");
+            this.transferId = requiredToken(transferId, "transfer id");
             this.direction = direction;
-            this.extension = required(extension, "extension");
-            this.fileNameDigest = required(fileNameDigest, "file name digest");
+            this.extension = requiredToken(extension, "extension");
+            this.fileNameDigest = requiredToken(fileNameDigest, "file name digest");
             if (direction == null)
                 throw new IllegalArgumentException("direction is required");
             if (!fileNameDigest.matches("[0-9a-fA-F]{64}"))
@@ -149,9 +160,14 @@ public final class Fe01204TransferEventBridge {
         }
     }
 
-    private static String required(String value, String name) {
+    private static String requiredToken(String value, String name) {
         if (value == null || value.trim().isEmpty())
             throw new IllegalArgumentException(name + " is required");
-        return value.trim();
+        for (int index = 0; index < value.length(); index++) {
+            if (Character.isISOControl(value.charAt(index)))
+                throw new IllegalArgumentException(name + " contains a control character");
+        }
+        String normalized = value.trim();
+        return normalized;
     }
 }

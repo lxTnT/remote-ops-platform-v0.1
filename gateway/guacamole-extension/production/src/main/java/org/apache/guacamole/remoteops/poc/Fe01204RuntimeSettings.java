@@ -1,0 +1,176 @@
+/* FE012-04 POC ONLY. */
+package org.apache.guacamole.remoteops.poc;
+
+import java.io.IOException;
+import java.net.MalformedURLException;
+import java.net.URL;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+
+/**
+ * Explicit, isolated inputs for the non-production POC runtime.
+ *
+ * <p>The provider never falls back to a catalog, endpoint, or audit file
+ * owned by the formal deployment.  Missing or invalid settings make the
+ * provider unavailable (fail closed).  Existing files are resolved through
+ * their real parent so a symlink cannot escape the configured POC root.</p>
+ */
+public final class Fe01204RuntimeSettings {
+
+    private static final String RUNTIME_ROOT_PROPERTY =
+            "remoteops.fe01204.poc.runtime.root";
+    private static final String CATALOG_PROPERTY =
+            "remoteops.fe01204.poc.catalog.path";
+    private static final String AUDIT_PROPERTY =
+            "remoteops.fe01204.poc.audit.path";
+    private static final String ENDPOINT_PROPERTY =
+            "remoteops.fe01204.poc.redeem.endpoint";
+    private static final String SECRET_PROPERTY =
+            "remoteops.fe01204.poc.redeem.secret";
+    private static final String CA_PROPERTY =
+            "remoteops.fe01204.poc.redeem.ca";
+
+    private final Path runtimeRoot;
+    private final Path catalogPath;
+    private final Path auditPath;
+    private final URL redeemEndpoint;
+    private final String redeemSecret;
+    private final Path redeemCaPath;
+
+    private Fe01204RuntimeSettings(Path runtimeRoot, Path catalogPath, Path auditPath,
+            URL redeemEndpoint, String redeemSecret, Path redeemCaPath) {
+        this.runtimeRoot = runtimeRoot;
+        this.catalogPath = catalogPath;
+        this.auditPath = auditPath;
+        this.redeemEndpoint = redeemEndpoint;
+        this.redeemSecret = redeemSecret;
+        this.redeemCaPath = redeemCaPath;
+    }
+
+    /** Load only from explicit JVM properties or environment variables. */
+    public static Fe01204RuntimeSettings fromEnvironment() throws IOException {
+        String rootValue = setting(RUNTIME_ROOT_PROPERTY, "REMOTE_OPS_FE01204_POC_RUNTIME_ROOT");
+        String catalogValue = setting(CATALOG_PROPERTY, "REMOTE_OPS_FE01204_POC_CATALOG_PATH");
+        String auditValue = setting(AUDIT_PROPERTY, "REMOTE_OPS_FE01204_POC_AUDIT_PATH");
+        String endpointValue = setting(ENDPOINT_PROPERTY,
+                "REMOTE_OPS_FE01204_POC_REDEEM_ENDPOINT");
+        String secret = setting(SECRET_PROPERTY, "REMOTE_OPS_FE01204_POC_REDEEM_SECRET");
+        String caValue = setting(CA_PROPERTY, "REMOTE_OPS_FE01204_POC_REDEEM_CA");
+
+        String rootRequired = required(rootValue, "POC runtime root");
+        Path root = realDirectory(Paths.get(rootRequired), "POC runtime root");
+        Path catalog = containedPath(root, required(catalogValue, "POC catalog path"),
+                "POC catalog path");
+        Path audit = containedPath(root, required(auditValue, "POC audit path"),
+                "POC audit path");
+
+        URL endpoint;
+        try {
+            endpoint = new URL(required(endpointValue, "POC redeem endpoint"));
+        }
+        catch (MalformedURLException exception) {
+            throw new IOException("POC redeem endpoint is invalid", exception);
+        }
+        if (!("http".equalsIgnoreCase(endpoint.getProtocol())
+                || "https".equalsIgnoreCase(endpoint.getProtocol())))
+            throw new IOException("POC redeem endpoint must use HTTP(S)");
+        if (endpoint.getUserInfo() != null)
+            throw new IOException("POC redeem endpoint must not contain credentials");
+
+        String requiredSecret = required(secret, "POC redeem secret");
+        rejectControls(requiredSecret, "POC redeem secret");
+
+        Path ca = null;
+        if (caValue != null) {
+            rejectControls(caValue, "POC redeem CA");
+            if (!caValue.trim().isEmpty())
+                ca = containedExistingPath(root, caValue, "POC redeem CA");
+        }
+        return new Fe01204RuntimeSettings(root, catalog, audit, endpoint,
+                requiredSecret, ca);
+    }
+
+    public Path getRuntimeRoot() {
+        return runtimeRoot;
+    }
+
+    public Path getCatalogPath() {
+        return catalogPath;
+    }
+
+    public Path getAuditPath() {
+        return auditPath;
+    }
+
+    public URL getRedeemEndpoint() {
+        return redeemEndpoint;
+    }
+
+    public String getRedeemSecret() {
+        return redeemSecret;
+    }
+
+    /** Null means the JVM/system trust store is the explicit equivalent. */
+    public Path getRedeemCaPath() {
+        return redeemCaPath;
+    }
+
+    private static String setting(String property, String environment) {
+        String value = System.getProperty(property);
+        if (value == null || value.trim().isEmpty())
+            value = System.getenv(environment);
+        return value;
+    }
+
+    private static String required(String value, String name) throws IOException {
+        if (value == null || value.trim().isEmpty())
+            throw new IOException(name + " is not configured");
+        rejectControls(value, name);
+        return value.trim();
+    }
+
+    private static Path realDirectory(Path value, String name) throws IOException {
+        if (value.isAbsolute() == false)
+            value = value.toAbsolutePath();
+        if (!Files.isDirectory(value))
+            throw new IOException(name + " is not an existing directory");
+        return value.toRealPath();
+    }
+
+    private static Path containedPath(Path root, String value, String name) throws IOException {
+        Path requested = Paths.get(value);
+        if (!requested.isAbsolute())
+            requested = root.resolve(requested);
+        requested = requested.toAbsolutePath().normalize();
+        if (!requested.startsWith(root))
+            throw new IOException(name + " escapes the POC runtime root");
+
+        Path parent = requested.getParent();
+        if (parent == null)
+            throw new IOException(name + " has no parent");
+        if (!Files.isDirectory(parent))
+            throw new IOException(name + " parent is not an existing directory");
+        Path realParent = parent.toRealPath();
+        if (!realParent.startsWith(root))
+            throw new IOException(name + " symlink escapes the POC runtime root");
+        if (Files.exists(requested) && !requested.toRealPath().startsWith(root))
+            throw new IOException(name + " symlink escapes the POC runtime root");
+        return requested;
+    }
+
+    private static Path containedExistingPath(Path root, String value, String name)
+            throws IOException {
+        Path path = containedPath(root, value, name);
+        if (!Files.isRegularFile(path) || !Files.isReadable(path))
+            throw new IOException(name + " is not a readable file");
+        return path.toRealPath();
+    }
+
+    private static void rejectControls(String value, String name) throws IOException {
+        for (int index = 0; index < value.length(); index++) {
+            if (Character.isISOControl(value.charAt(index)))
+                throw new IOException(name + " contains a control character");
+        }
+    }
+}

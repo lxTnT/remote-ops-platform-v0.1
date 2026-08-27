@@ -1,0 +1,466 @@
+/* FE012-04 POC ONLY. */
+package org.apache.guacamole.remoteops.poc;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import org.apache.guacamole.GuacamoleException;
+import org.apache.guacamole.protocol.GuacamoleInstruction;
+
+/**
+ * Stateful interpreter for exact Guacamole file-transfer instructions.
+ * Socket decoration and the live-socket registry are deliberately outside
+ * this class so lifecycle, parsing, and state transitions do not diverge.
+ */
+final class Fe01204TransferInterpreter {
+
+    private final Fe01204DrivePolicy policy;
+    private final Fe01204TransferEventBridge eventBridge;
+    private final String leaseId;
+    private final String operatorId;
+    private final ConcurrentMap<String, TransferState> transfers =
+            new ConcurrentHashMap<String, TransferState>();
+    private final Object gate = new Object();
+
+    Fe01204TransferInterpreter(Fe01204DrivePolicy policy,
+            Fe01204TransferEventBridge eventBridge, String leaseId, String operatorId) {
+        if (policy == null || eventBridge == null || leaseId == null || operatorId == null)
+            throw new IllegalArgumentException("POC transfer protocol arguments are required");
+        this.policy = policy;
+        this.eventBridge = eventBridge;
+        this.leaseId = leaseId;
+        this.operatorId = operatorId;
+    }
+
+    void observeClient(Fe01204TransferSocket socket, GuacamoleInstruction instruction)
+            throws GuacamoleException {
+        requireInstruction(instruction);
+        String opcode = instruction.getOpcode();
+        List<String> args = instruction.getArgs();
+        if ("put".equals(opcode)) {
+            requireArgumentsExact(args, 4, "put");
+            // Guacamole's put object is args[0]; the stream key is args[1].
+            // Keep both values so an object identifier can never be confused
+            // with a stream identifier during cancellation or ack matching.
+            startTransfer(socket, Fe01204TransferEventBridge.Direction.UPLOAD,
+                    args.get(1), args.get(0), args.get(3), "put");
+        }
+        else if ("file".equals(opcode)) {
+            requireArgumentsExact(args, 3, "file");
+            startTransfer(socket, Fe01204TransferEventBridge.Direction.UPLOAD,
+                    args.get(0), null, args.get(2), "file");
+        }
+        else if ("blob".equals(opcode)) {
+            requireArgumentsExact(args, 2, "blob");
+            addBlob(socket, Fe01204TransferEventBridge.Direction.UPLOAD,
+                    args.get(0), args.get(1));
+        }
+        else if ("end".equals(opcode)) {
+            requireArgumentsExact(args, 1, "end");
+            endUpload(socket, args.get(0));
+        }
+    }
+
+    void observeServer(Fe01204TransferSocket socket, GuacamoleInstruction instruction)
+            throws GuacamoleException {
+        requireInstruction(instruction);
+        String opcode = instruction.getOpcode();
+        List<String> args = instruction.getArgs();
+        if ("body".equals(opcode)) {
+            requireArgumentsExact(args, 3, "body");
+            startTransfer(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD,
+                    args.get(0), null, args.get(2), "body");
+        }
+        else if ("blob".equals(opcode)) {
+            requireArgumentsExact(args, 2, "blob");
+            addBlob(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD,
+                    args.get(0), args.get(1));
+        }
+        else if ("end".equals(opcode)) {
+            requireArgumentsExact(args, 1, "end");
+            completeDownload(socket, args.get(0));
+        }
+        else if ("ack".equals(opcode)) {
+            requireArgumentsExact(args, 3, "ack");
+            acknowledgeUpload(socket, args.get(0), parseStatus(args.get(2), "ack code"));
+        }
+        else if ("error".equals(opcode)) {
+            if (args == null || (args.size() != 2 && args.size() != 3))
+                throw new GuacamoleException("Invalid error instruction");
+            if (args.size() == 2)
+                failAll("GUAC_ERROR_" + parseStatus(args.get(1), "error code"));
+            else
+                failAnyDirection(socket, args.get(0),
+                        "GUAC_ERROR_" + parseStatus(args.get(2), "error code"));
+        }
+    }
+
+    void cancelSocket(Fe01204TransferSocket socket, String reason) {
+        String safeReason = cancelReason(reason);
+        List<TransferState> cancelled = new ArrayList<TransferState>();
+        synchronized (gate) {
+            for (TransferState state : transfers.values()) {
+                if (state.socket == socket && transfers.remove(state.key, state)) {
+                    state.terminal = true;
+                    cancelled.add(state);
+                }
+            }
+        }
+        for (TransferState state : cancelled) {
+            try {
+                eventBridge.cancel(state.context, safeReason);
+            }
+            catch (Exception ignored) {
+                // Cancellation still sends the protocol abort and never
+                // closes the underlying RDP socket.
+            }
+            socket.sendAbort(state.direction, state.streamId, safeReason);
+        }
+    }
+
+    private static String cancelReason(String value) {
+        if (value == null)
+            return "TRANSFER_CANCELLED";
+        for (int index = 0; index < value.length(); index++) {
+            if (Character.isISOControl(value.charAt(index)))
+                return "TRANSFER_CANCELLED";
+        }
+        String normalized = value.trim();
+        return normalized.matches("[A-Za-z0-9_.:-]{1,96}")
+                ? normalized : "TRANSFER_CANCELLED";
+    }
+
+    int activeTransferCount() {
+        return transfers.size();
+    }
+
+    private void startTransfer(Fe01204TransferSocket socket,
+            Fe01204TransferEventBridge.Direction direction, String streamValue,
+            String objectId, String filename, String opcode) throws GuacamoleException {
+        String stream = streamId(streamValue);
+        String object = objectId == null ? null : objectId(objectId);
+        String safeFilename = validateFilename(filename);
+        if ((direction == Fe01204TransferEventBridge.Direction.UPLOAD
+                && !policy.isUploadEnabled())
+                || (direction == Fe01204TransferEventBridge.Direction.DOWNLOAD
+                && !policy.isDownloadEnabled()))
+            throw new GuacamoleException("FILE_TRANSFER_DIRECTION_DISABLED");
+        Fe01204TransferEventBridge.EventContext context = context(direction, stream, safeFilename);
+        TransferState state = new TransferState(key(direction, stream), socket, direction,
+                stream, object, context);
+        synchronized (gate) {
+            if (hasDirection(direction))
+                throw new GuacamoleException("FILE_TRANSFER_DIRECTION_BUSY");
+            try {
+                // Audit start is fail-closed and happens before the decorator
+                // forwards the first file instruction to guacd.
+                eventBridge.start(context);
+            }
+            catch (Exception exception) {
+                throw new GuacamoleException("TRANSFER_START_AUDIT_FAILED", exception);
+            }
+            transfers.put(state.key, state);
+        }
+    }
+
+    private void addBlob(Fe01204TransferSocket socket,
+            Fe01204TransferEventBridge.Direction direction,
+            String streamValue, String encoded) throws GuacamoleException {
+        String stream = streamId(streamValue);
+        TransferState state;
+        synchronized (gate) {
+            state = transfers.get(key(direction, stream));
+            if (state == null || state.socket != socket)
+                throw new GuacamoleException("FILE_TRANSFER_STREAM_NOT_STARTED");
+            if (state.terminal)
+                throw new GuacamoleException("FILE_TRANSFER_STREAM_TERMINATED");
+            try {
+                state.byteCount += Base64.getDecoder().decode(encoded).length;
+            }
+            catch (IllegalArgumentException exception) {
+                transfers.remove(state.key, state);
+                state.terminal = true;
+                try {
+                    eventBridge.fail(state.context, "INVALID_BLOB_BASE64");
+                }
+                catch (Exception auditException) {
+                    throw new GuacamoleException("TRANSFER_FAIL_AUDIT_FAILED", auditException);
+                }
+                throw new GuacamoleException("INVALID_BLOB_BASE64", exception);
+            }
+        }
+    }
+
+    private void endUpload(Fe01204TransferSocket socket, String streamValue)
+            throws GuacamoleException {
+        TransferState complete = null;
+        String stream = streamId(streamValue);
+        synchronized (gate) {
+            TransferState state = transfers.get(key(
+                    Fe01204TransferEventBridge.Direction.UPLOAD, stream));
+            if (state == null || state.socket != socket)
+                throw new GuacamoleException("FILE_TRANSFER_STREAM_NOT_STARTED");
+            if (state.terminal)
+                throw new GuacamoleException("FILE_TRANSFER_STREAM_TERMINATED");
+            state.clientEnded = true;
+            if (state.serverSuccessAck) {
+                transfers.remove(state.key, state);
+                state.terminal = true;
+                complete = state;
+            }
+        }
+        complete(complete);
+    }
+
+    private void acknowledgeUpload(Fe01204TransferSocket socket, String streamValue, int status)
+            throws GuacamoleException {
+        String stream = streamId(streamValue);
+        if (status != 0) {
+            failAnyDirection(socket, stream, "GUAC_ACK_" + status);
+            return;
+        }
+        TransferState complete = null;
+        synchronized (gate) {
+            TransferState state = transfers.get(key(
+                    Fe01204TransferEventBridge.Direction.UPLOAD, stream));
+            if (state == null || state.socket != socket)
+                return;
+            if (state.terminal)
+                return;
+            state.serverSuccessAck = true;
+            if (state.clientEnded) {
+                transfers.remove(state.key, state);
+                state.terminal = true;
+                complete = state;
+            }
+        }
+        complete(complete);
+    }
+
+    private void completeDownload(Fe01204TransferSocket socket, String streamValue)
+            throws GuacamoleException {
+        String stream = streamId(streamValue);
+        TransferState complete;
+        synchronized (gate) {
+            complete = transfers.get(key(
+                    Fe01204TransferEventBridge.Direction.DOWNLOAD, stream));
+            if (complete == null || complete.socket != socket)
+                throw new GuacamoleException("FILE_TRANSFER_STREAM_NOT_STARTED");
+            if (complete.terminal)
+                throw new GuacamoleException("FILE_TRANSFER_STREAM_TERMINATED");
+            transfers.remove(complete.key, complete);
+            complete.terminal = true;
+        }
+        complete(complete);
+    }
+
+    private void complete(TransferState state) throws GuacamoleException {
+        if (state == null)
+            return;
+        try {
+            eventBridge.complete(state.context, state.byteCount);
+        }
+        catch (Exception exception) {
+            throw new GuacamoleException("TRANSFER_COMPLETE_AUDIT_FAILED", exception);
+        }
+    }
+
+    private void failAnyDirection(Fe01204TransferSocket socket, String streamValue,
+            String reason) throws GuacamoleException {
+        String stream = streamId(streamValue);
+        TransferState state = null;
+        synchronized (gate) {
+            state = transfers.get(key(Fe01204TransferEventBridge.Direction.UPLOAD, stream));
+            if (state == null)
+                state = transfers.get(key(Fe01204TransferEventBridge.Direction.DOWNLOAD, stream));
+            if (state == null || state.socket != socket)
+                return;
+            transfers.remove(state.key, state);
+            state.terminal = true;
+        }
+        failState(state, reason);
+    }
+
+    private void failAll(String reason) throws GuacamoleException {
+        List<TransferState> failed = new ArrayList<TransferState>();
+        synchronized (gate) {
+            for (TransferState state : transfers.values()) {
+                if (transfers.remove(state.key, state)) {
+                    state.terminal = true;
+                    failed.add(state);
+                }
+            }
+        }
+        GuacamoleException failure = null;
+        for (TransferState state : failed) {
+            try {
+                failState(state, reason);
+            }
+            catch (GuacamoleException exception) {
+                failure = exception;
+            }
+        }
+        if (failure != null)
+            throw failure;
+    }
+
+    private void failState(TransferState state, String reason) throws GuacamoleException {
+        try {
+            eventBridge.fail(state.context, reason);
+        }
+        catch (Exception exception) {
+            throw new GuacamoleException("TRANSFER_FAIL_AUDIT_FAILED", exception);
+        }
+    }
+
+    private boolean hasDirection(Fe01204TransferEventBridge.Direction direction) {
+        for (TransferState state : transfers.values()) {
+            if (state.direction == direction)
+                return true;
+        }
+        return false;
+    }
+
+    private Fe01204TransferEventBridge.EventContext context(
+            Fe01204TransferEventBridge.Direction direction, String stream, String filename)
+            throws GuacamoleException {
+        String extension = "unknown";
+        int dot = filename.lastIndexOf('.');
+        if (dot >= 0 && dot + 1 < filename.length()) {
+            String candidate = filename.substring(dot + 1).replaceAll("[^A-Za-z0-9]", "");
+            if (!candidate.isEmpty() && candidate.length() <= 32)
+                extension = candidate.toLowerCase(Locale.ROOT);
+        }
+        return new Fe01204TransferEventBridge.EventContext(
+                leaseId, operatorId, stream, direction, extension, sha256(filename));
+    }
+
+    /**
+     * Lexical filename validation only.  Filesystem symlink/root escape is a
+     * deploy/runtime realpath concern and is intentionally not claimed here.
+     */
+    static String validateFilename(String value) throws GuacamoleException {
+        if (value == null || value.length() == 0 || value.length() > 255
+                || value.trim().isEmpty() || value.endsWith(" ") || value.endsWith("."))
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        if (value.indexOf('\0') >= 0 || value.indexOf('/') >= 0
+                || value.indexOf('\\') >= 0 || value.indexOf(':') >= 0
+                || value.indexOf('"') >= 0 || value.indexOf('*') >= 0
+                || value.indexOf('?') >= 0 || value.indexOf('<') >= 0
+                || value.indexOf('>') >= 0 || value.indexOf('|') >= 0
+                || value.contains(".."))
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        for (int index = 0; index < value.length(); index++) {
+            if (Character.isISOControl(value.charAt(index)) || value.charAt(index) == 0x7f)
+                throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        }
+        String base = value;
+        int dot = base.indexOf('.');
+        if (dot >= 0)
+            base = base.substring(0, dot);
+        base = base.replaceAll("[ .]+$", "");
+        String upper = base.toUpperCase(Locale.ROOT);
+        if ("CON".equals(upper) || "PRN".equals(upper) || "AUX".equals(upper)
+                || "NUL".equals(upper) || upper.matches("COM[1-9]")
+                || upper.matches("LPT[1-9]"))
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        return value;
+    }
+
+    private static String sha256(String value) throws GuacamoleException {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(value.getBytes(StandardCharsets.UTF_8));
+            StringBuilder result = new StringBuilder(64);
+            for (byte item : digest)
+                result.append(String.format("%02x", item & 0xff));
+            return result.toString();
+        }
+        catch (NoSuchAlgorithmException exception) {
+            throw new GuacamoleException("SHA-256 is unavailable", exception);
+        }
+    }
+
+    private static String streamId(String value) throws GuacamoleException {
+        if (value == null || !value.matches("[0-9]+"))
+            throw new GuacamoleException("FILE_TRANSFER_STREAM_ID_INVALID");
+        try {
+            long number = Long.parseLong(value);
+            if (number < 0 || number > Integer.MAX_VALUE)
+                throw new NumberFormatException();
+        }
+        catch (NumberFormatException exception) {
+            throw new GuacamoleException("FILE_TRANSFER_STREAM_ID_INVALID", exception);
+        }
+        return value;
+    }
+
+    private static String objectId(String value) throws GuacamoleException {
+        if (value == null || value.trim().isEmpty())
+            throw new GuacamoleException("FILE_TRANSFER_OBJECT_ID_INVALID");
+        for (int index = 0; index < value.length(); index++) {
+            if (Character.isISOControl(value.charAt(index)))
+                throw new GuacamoleException("FILE_TRANSFER_OBJECT_ID_INVALID");
+        }
+        return value;
+    }
+
+    private static int parseStatus(String value, String name) throws GuacamoleException {
+        try {
+            return Integer.decode(value);
+        }
+        catch (Exception exception) {
+            throw new GuacamoleException("Invalid " + name, exception);
+        }
+    }
+
+    private static void requireInstruction(GuacamoleInstruction instruction)
+            throws GuacamoleException {
+        if (instruction == null)
+            throw new GuacamoleException("POC protocol instruction is null");
+    }
+
+    private static void requireArgumentsExact(List<String> args, int count, String opcode)
+            throws GuacamoleException {
+        if (args == null || args.size() != count)
+            throw new GuacamoleException("Invalid " + opcode + " instruction");
+    }
+
+    private static String key(Fe01204TransferEventBridge.Direction direction, String stream) {
+        return direction.name() + ":" + stream;
+    }
+
+    static final class TransferState {
+        private final String key;
+        private final Fe01204TransferSocket socket;
+        private final Fe01204TransferEventBridge.Direction direction;
+        private final String streamId;
+        private final String objectId;
+        private final Fe01204TransferEventBridge.EventContext context;
+        private long byteCount;
+        private boolean clientEnded;
+        private boolean serverSuccessAck;
+        private boolean terminal;
+
+        private TransferState(String key, Fe01204TransferSocket socket,
+                Fe01204TransferEventBridge.Direction direction, String streamId,
+                String objectId, Fe01204TransferEventBridge.EventContext context) {
+            this.key = key;
+            this.socket = socket;
+            this.direction = direction;
+            this.streamId = streamId;
+            this.objectId = objectId;
+            this.context = context;
+        }
+
+        String getObjectId() {
+            return objectId;
+        }
+    }
+}
