@@ -491,9 +491,12 @@ def test_builder_and_validator_have_v04_complete_archive_contract() -> None:
     validator = (root / "validator/fe012_04_validator.py").read_text(encoding="utf-8")
     assert "v0.4.0" in builder
     assert "--no-cache" in builder
+    assert "SOURCE_DATE_EPOCH=315532800" in builder
     assert "src/main" in builder and "src/test" in builder
     assert "canonical" in builder.lower()
     assert 'runtime_image_count_contract = "runtime-image-count=4"' in validator
+    dockerfile = (root / "companion/Dockerfile").read_text(encoding="utf-8")
+    assert "ARG SOURCE_DATE_EPOCH=315532800" in dockerfile
 
 
 def test_rollback_remove_data_removes_opaque_lease_directories() -> None:

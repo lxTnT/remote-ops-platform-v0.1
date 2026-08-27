@@ -309,6 +309,7 @@ try {
         $dockerBuild = @(
             'build', '--platform', 'linux/amd64', '--pull=false', '--no-cache',
             '--provenance=false', '--sbom=false',
+            '--build-arg', 'SOURCE_DATE_EPOCH=315532800',
             '--tag', $buildTag,
             '--file', (Join-Path $stage 'companion\Dockerfile'), $stage
         )
