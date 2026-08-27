@@ -1,0 +1,115 @@
+name: ${FE012_04_POC_COMPOSE_PROJECT_NAME:-remote-ops-fe012-04-poc}
+
+# This Compose project is intentionally independent from deploy/p2-003's
+# formal project. Every resource name starts with remote-ops-fe012-04-poc.
+# It must never be pointed at a production network, volume, catalog, or JAR.
+services:
+  mysql:
+    image: mysql:${FE012_04_POC_MYSQL_VERSION:-8.0}
+    restart: "no"
+    environment:
+      MYSQL_DATABASE: ${FE012_04_POC_MYSQL_DATABASE:?set FE012_04_POC_MYSQL_DATABASE}
+      MYSQL_USER: ${FE012_04_POC_MYSQL_USER:?set FE012_04_POC_MYSQL_USER}
+      MYSQL_PASSWORD_FILE: /run/secrets/mysql_password
+      MYSQL_ROOT_PASSWORD_FILE: /run/secrets/mysql_root_password
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-storage-engine=InnoDB
+      - --default-time-zone=+00:00
+    secrets:
+      - mysql_password
+      - mysql_root_password
+    volumes:
+      - fe012-04-poc-mysql-data:/var/lib/mysql
+    networks:
+      - fe012-04-poc-db
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$(cat /run/secrets/mysql_root_password)\" --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  guacd:
+    image: guacamole/guacd:${FE012_04_POC_GUACAMOLE_VERSION:-1.6.0}
+    restart: "no"
+    networks:
+      - fe012-04-poc-guac-backend
+      - fe012-04-poc-rdp-egress
+    volumes:
+      - fe012-04-poc-transfer:/transfer
+    security_opt:
+      - no-new-privileges:true
+
+  guacamole:
+    image: guacamole/guacamole:${FE012_04_POC_GUACAMOLE_VERSION:-1.6.0}
+    restart: "no"
+    environment:
+      GUACD_HOSTNAME: guacd
+      MYSQL_HOSTNAME: mysql
+      MYSQL_DATABASE: ${FE012_04_POC_MYSQL_DATABASE:?set FE012_04_POC_MYSQL_DATABASE}
+      MYSQL_USERNAME: ${FE012_04_POC_MYSQL_USER:?set FE012_04_POC_MYSQL_USER}
+      MYSQL_PASSWORD_FILE: /run/secrets/mysql_password
+      WEBAPP_CONTEXT: guacamole
+      # The formal Gateway remains outside this isolated project. These
+      # names are informational inputs for the POC extension seam only.
+      REMOTE_OPS_POC_EXTENSION_KEY_FILE: /run/secrets/extension_key
+      REMOTE_OPS_POC_CONNECTION_CATALOG_FILE: /run/secrets/connection_catalog
+    secrets:
+      - mysql_password
+      - extension_key
+      - connection_catalog
+    volumes:
+      - ${FE012_04_POC_EXTENSION_JAR_HOST_PATH:?set FE012_04_POC_EXTENSION_JAR_HOST_PATH}:/etc/guacamole/extensions/remote-ops-fe012-04-poc.jar:ro
+    networks:
+      - fe012-04-poc-guac-backend
+      - fe012-04-poc-extension-control
+      - fe012-04-poc-operator-ingress
+    ports:
+      - "127.0.0.1:${FE012_04_POC_BIND_PORT:-8184}:8080"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      guacd:
+        condition: service_started
+    security_opt:
+      - no-new-privileges:true
+
+secrets:
+  mysql_password:
+    file: ${FE012_04_POC_MYSQL_PASSWORD_FILE:?set FE012_04_POC_MYSQL_PASSWORD_FILE}
+  mysql_root_password:
+    file: ${FE012_04_POC_MYSQL_ROOT_PASSWORD_FILE:?set FE012_04_POC_MYSQL_ROOT_PASSWORD_FILE}
+  extension_key:
+    file: ${FE012_04_POC_EXTENSION_KEY_FILE:?set FE012_04_POC_EXTENSION_KEY_FILE}
+  connection_catalog:
+    file: ${FE012_04_POC_CATALOG_HOST_PATH:?set FE012_04_POC_CATALOG_HOST_PATH}
+
+volumes:
+  fe012-04-poc-mysql-data:
+    name: remote-ops-fe012-04-poc-mysql-data
+  fe012-04-poc-transfer:
+    name: remote-ops-fe012-04-poc-transfer
+
+networks:
+  fe012-04-poc-db:
+    name: remote-ops-fe012-04-poc-db
+    internal: true
+  fe012-04-poc-guac-backend:
+    name: remote-ops-fe012-04-poc-guac-backend
+    internal: true
+  fe012-04-poc-extension-control:
+    name: remote-ops-fe012-04-poc-extension-control
+    internal: true
+  fe012-04-poc-rdp-egress:
+    name: remote-ops-fe012-04-poc-rdp-egress
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "true"
+      com.docker.network.bridge.enable_icc: "false"
+  fe012-04-poc-operator-ingress:
+    name: remote-ops-fe012-04-poc-operator-ingress
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+      com.docker.network.bridge.enable_icc: "false"
