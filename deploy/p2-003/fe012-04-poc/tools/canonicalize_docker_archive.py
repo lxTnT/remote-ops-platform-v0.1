@@ -12,10 +12,45 @@ from __future__ import annotations
 
 import argparse
 import io
+import json
 import tarfile
 from pathlib import Path
 
 EPOCH = 315532800  # 1980-01-01T00:00:00Z, representable by ZIP and tar.
+
+
+def canonical_payload(name: str, payload: bytes) -> bytes:
+    """Normalise only non-content-addressed archive index documents.
+
+    Docker Desktop may emit the same images in a different order in the
+    compatibility ``manifest.json`` array. OCI ``index.json`` descriptor
+    order is likewise not semantically significant. Blob bytes are never
+    rewritten because their filenames are their content digests.
+    """
+    if name not in {"manifest.json", "index.json", "oci-layout"}:
+        return payload
+
+    value = json.loads(payload.decode("utf-8"))
+    if name == "manifest.json":
+        if not isinstance(value, list):
+            raise ValueError("docker manifest.json must be an array")
+        value.sort(key=lambda entry: (
+            str(entry.get("Config", "")) if isinstance(entry, dict) else "",
+            json.dumps(entry, sort_keys=True, separators=(",", ":")),
+        ))
+    elif name == "index.json":
+        if not isinstance(value, dict):
+            raise ValueError("OCI index.json must be an object")
+        manifests = value.get("manifests")
+        if manifests is not None:
+            if not isinstance(manifests, list):
+                raise ValueError("OCI index manifests must be an array")
+            manifests.sort(key=lambda descriptor: (
+                str(descriptor.get("digest", "")) if isinstance(descriptor, dict) else "",
+                json.dumps(descriptor, sort_keys=True, separators=(",", ":")),
+            ))
+
+    return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
 
 
 def canonicalize(source: Path, destination: Path) -> None:
@@ -42,7 +77,7 @@ def canonicalize(source: Path, destination: Path) -> None:
                     data = source_tar.extractfile(member)
                     if data is None:
                         raise ValueError(f"docker archive member has no data: {member.name}")
-                    payload = data.read()
+                    payload = canonical_payload(member.name, data.read())
                     info.size = len(payload)
                     target_tar.addfile(info, io.BytesIO(payload))
                 else:

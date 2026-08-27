@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import importlib.util
 import json
 import os
 import re
@@ -497,6 +498,31 @@ def test_builder_and_validator_have_v04_complete_archive_contract() -> None:
     assert 'runtime_image_count_contract = "runtime-image-count=4"' in validator
     dockerfile = (root / "companion/Dockerfile").read_text(encoding="utf-8")
     assert "ARG SOURCE_DATE_EPOCH=315532800" in dockerfile
+
+
+def test_docker_archive_canonicalizer_sorts_top_level_image_entries() -> None:
+    tool = (
+        Path(__file__).parents[2]
+        / "deploy/p2-003/fe012-04-poc/tools/canonicalize_docker_archive.py"
+    )
+    spec = importlib.util.spec_from_file_location("fe01204_archive", tool)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    first = [
+        {"Config": "blobs/sha256/b", "RepoTags": None, "Layers": ["layer-b"]},
+        {"Config": "blobs/sha256/a", "RepoTags": None, "Layers": ["layer-a"]},
+    ]
+    second = list(reversed(first))
+    canonical_first = module.canonical_payload(
+        "manifest.json", json.dumps(first).encode("utf-8")
+    )
+    canonical_second = module.canonical_payload(
+        "manifest.json", json.dumps(second).encode("utf-8")
+    )
+    assert canonical_first == canonical_second
+    assert json.loads(canonical_first)[0]["Config"] == "blobs/sha256/a"
 
 
 def test_rollback_remove_data_removes_opaque_lease_directories() -> None:
