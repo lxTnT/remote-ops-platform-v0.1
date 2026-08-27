@@ -112,7 +112,9 @@ try {
             }
             if ($names.Contains($name)) { Fail "duplicate ZIP entry: $name" }
             [void]$names.Add($name)
-            if ($entry.LastWriteTime.DateTime.ToUniversalTime() -ne [DateTime]::Parse('1980-01-01T00:00:00Z').ToUniversalTime()) {
+            # ZIP/DOS timestamps have no timezone. Compare the stored local
+            # components so validation is stable across operator timezones.
+            if ($entry.LastWriteTime.DateTime -ne [DateTime]::Parse('1980-01-01T00:00:00')) {
                 Fail "ZIP entry timestamp is not fixed: $name"
             }
             if ($entry.ExternalAttributes -ne 0) { Fail "ZIP entry metadata is not fixed: $name" }
