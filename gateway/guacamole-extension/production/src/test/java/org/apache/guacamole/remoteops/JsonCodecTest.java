@@ -1,8 +1,8 @@
 package org.apache.guacamole.remoteops;
 
+import java.util.Map;
 import org.junit.Assert;
 import org.junit.Test;
-import java.util.Map;
 
 public class JsonCodecTest {
 
@@ -20,11 +20,19 @@ public class JsonCodecTest {
     }
 
     @Test
-    public void parsesQuotedAndFixedScalarEnvelopeValues() {
-        Map<String, String> values = JsonCodec.parseObject(
-                "{\"enabled\":true,\"count\":7,\"name\":\"quoted\\\"value\"}");
-        Assert.assertEquals("true", values.get("enabled"));
-        Assert.assertEquals("7", values.get("count"));
-        Assert.assertEquals("quoted\"value", values.get("name"));
+    public void rejectsNonStringEnvelopeValues() {
+        for (String json : new String[] {
+                "{\"enabled\":true}",
+                "{\"count\":7}",
+                "{\"nested\":{}}"
+        }) {
+            try {
+                Map<String, String> ignored = JsonCodec.parseObject(json);
+                Assert.fail("production JSON codec must reject " + json);
+            }
+            catch (IllegalArgumentException expected) {
+                // Production envelopes intentionally accept string values only.
+            }
+        }
     }
 }

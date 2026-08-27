@@ -3,20 +3,13 @@ package org.apache.guacamole.remoteops;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-/**
- * Small strict JSON codec for the fixed Gateway wire envelopes.
- *
- * <p>The public surface is deliberately limited to flat objects whose values
- * are returned as their textual JSON representation.  This is enough for the
- * fixed Gateway and FE012-04 POC envelopes without introducing a general JSON
- * object model into the extension.</p>
- */
-public final class JsonCodec {
+/** Small strict JSON codec for the fixed Gateway wire envelopes. */
+final class JsonCodec {
 
     private JsonCodec() {
     }
 
-    public static String object(String... fields) {
+    static String object(String... fields) {
         if (fields.length % 2 != 0)
             throw new IllegalArgumentException("JSON fields must be key/value pairs");
         StringBuilder result = new StringBuilder("{");
@@ -37,7 +30,7 @@ public final class JsonCodec {
         return value;
     }
 
-    public static Map<String, String> parseObject(String json) {
+    static Map<String, String> parseObject(String json) {
         if (json == null)
             throw new IllegalArgumentException("JSON is null");
         Cursor cursor = new Cursor(json);
@@ -56,7 +49,7 @@ public final class JsonCodec {
             cursor.skipWhitespace();
             cursor.expect(':');
             cursor.skipWhitespace();
-            String value = cursor.value();
+            String value = cursor.string();
             if (values.put(key, value) != null)
                 throw new IllegalArgumentException("duplicate JSON field");
             cursor.skipWhitespace();
@@ -71,8 +64,7 @@ public final class JsonCodec {
         }
     }
 
-    /** Quote one UTF-16 string as a JSON string value. */
-    public static String quote(String value) {
+    private static String quote(String value) {
         if (value == null)
             throw new IllegalArgumentException("JSON values must not be null");
         StringBuilder result = new StringBuilder("\"");
@@ -126,21 +118,6 @@ public final class JsonCodec {
         private void requireEnd() {
             if (index != text.length())
                 throw new IllegalArgumentException("trailing JSON content");
-        }
-
-        private String value() {
-            if (peek('"'))
-                return string();
-            int start = index;
-            while (index < text.length() && text.charAt(index) != ','
-                    && text.charAt(index) != '}')
-                index++;
-            String scalar = text.substring(start, index).trim();
-            if ("true".equals(scalar) || "false".equals(scalar)
-                    || "null".equals(scalar)
-                    || scalar.matches("-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"))
-                return scalar;
-            throw new IllegalArgumentException("invalid JSON scalar");
         }
 
         private String string() {

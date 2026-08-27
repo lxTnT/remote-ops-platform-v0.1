@@ -10,7 +10,6 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
-import org.apache.guacamole.remoteops.JsonCodec;
 
 /** Structured JSONL audit sink for the isolated POC lifecycle. */
 public class Fe01204AuditStore implements AutoCloseable {
@@ -84,16 +83,16 @@ public class Fe01204AuditStore implements AutoCloseable {
             throw new IOException("POC audit path is not configured");
         validate(event);
         String line = "{"
-                + "\"event\":" + JsonCodec.quote(event.getKind().name())
-                + ",\"lease_id\":" + JsonCodec.quote(event.getContext().getLeaseId())
-                + ",\"operator_id\":" + JsonCodec.quote(event.getContext().getOperatorId())
-                + ",\"transfer_id\":" + JsonCodec.quote(event.getContext().getTransferId())
-                + ",\"direction\":" + JsonCodec.quote(event.getContext().getDirection().name())
-                + ",\"extension\":" + JsonCodec.quote(event.getContext().getExtension())
-                + ",\"filename_sha256\":" + JsonCodec.quote(
+                + "\"event\":" + Fe01204JsonCodec.quote(event.getKind().name())
+                + ",\"lease_id\":" + Fe01204JsonCodec.quote(event.getContext().getLeaseId())
+                + ",\"operator_id\":" + Fe01204JsonCodec.quote(event.getContext().getOperatorId())
+                + ",\"transfer_id\":" + Fe01204JsonCodec.quote(event.getContext().getTransferId())
+                + ",\"direction\":" + Fe01204JsonCodec.quote(event.getContext().getDirection().name())
+                + ",\"extension\":" + Fe01204JsonCodec.quote(event.getContext().getExtension())
+                + ",\"filename_sha256\":" + Fe01204JsonCodec.quote(
                         event.getContext().getFileNameDigest())
                 + ",\"bytes\":" + event.getByteCount()
-                + ",\"reason\":" + JsonCodec.quote(event.getReasonCode())
+                + ",\"reason\":" + Fe01204JsonCodec.quote(event.getReasonCode())
                 + "}\n";
         ByteBuffer bytes = ByteBuffer.wrap(line.getBytes(StandardCharsets.UTF_8));
         while (bytes.hasRemaining())

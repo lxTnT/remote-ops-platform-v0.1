@@ -16,7 +16,6 @@ import java.util.Map;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
-import org.apache.guacamole.remoteops.JsonCodec;
 
 /**
  * Minimal server-to-server redeem client for the isolated POC companion
@@ -54,7 +53,7 @@ public final class Fe01204RedeemClient implements Fe01204LeaseRedeemer {
         https.setSSLSocketFactory(createSslContext(settings.getRedeemCaPath())
                 .getSocketFactory());
 
-        byte[] request = JsonCodec.object(
+        byte[] request = Fe01204JsonCodec.object(
                 "ticket", ticket,
                 "browserSession", browserSession).getBytes(StandardCharsets.UTF_8);
         try {
@@ -82,7 +81,7 @@ public final class Fe01204RedeemClient implements Fe01204LeaseRedeemer {
             throws IOException {
         Map<String, String> fields;
         try {
-            fields = JsonCodec.parseObject(response);
+            fields = Fe01204JsonCodec.parseObject(response);
         }
         catch (IllegalArgumentException exception) {
             throw new IOException("POC redeem response is invalid JSON", exception);
