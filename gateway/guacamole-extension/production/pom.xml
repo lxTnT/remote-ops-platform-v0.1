@@ -20,6 +20,7 @@
         <guacamole.version>1.6.0</guacamole.version>
         <junit.version>4.13.2</junit.version>
         <remoteops.sourceCommit>unknown</remoteops.sourceCommit>
+        <remoteops.poc.profile>false</remoteops.poc.profile>
     </properties>
 
     <dependencies>
@@ -53,6 +54,11 @@
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
                 <version>3.2.5</version>
+                <configuration>
+                    <systemPropertyVariables>
+                        <remoteops.poc.profile>${remoteops.poc.profile}</remoteops.poc.profile>
+                    </systemPropertyVariables>
+                </configuration>
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
@@ -69,4 +75,44 @@
             </plugin>
         </plugins>
     </build>
+
+    <!--
+        The default artifact remains the production extension.  This profile
+        is the only way to copy the isolated FE012-04 POC manifest to
+        Guacamole's required root guac-manifest.json name.
+    -->
+    <profiles>
+        <profile>
+            <id>fe012-04-poc</id>
+            <properties>
+                <remoteops.poc.profile>true</remoteops.poc.profile>
+            </properties>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-antrun-plugin</artifactId>
+                        <version>3.1.0</version>
+                        <executions>
+                            <execution>
+                                <id>install-isolated-poc-manifest</id>
+                                <phase>process-resources</phase>
+                                <goals>
+                                    <goal>run</goal>
+                                </goals>
+                                <configuration>
+                                    <target>
+                                        <copy
+                                            file="${project.basedir}/src/main/resources/guac-manifest-fe012-04-poc.json"
+                                            tofile="${project.build.outputDirectory}/guac-manifest.json"
+                                            overwrite="true" />
+                                    </target>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>

@@ -1,0 +1,8 @@
+{
+    "guacamoleVersion" : "1.6.0",
+    "name"             : "FE012-04 file-transfer runtime POC (non-production)",
+    "namespace"        : "remote-ops-fe012-04-poc",
+    "authProviders"    : [
+        "org.apache.guacamole.remoteops.poc.Fe01204AuthenticationProvider"
+    ]
+}

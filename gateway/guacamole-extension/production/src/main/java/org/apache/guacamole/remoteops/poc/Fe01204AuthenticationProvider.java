@@ -8,35 +8,63 @@ package org.apache.guacamole.remoteops.poc;
 import java.util.Collections;
 import java.util.Map;
 import org.apache.guacamole.GuacamoleException;
+import org.apache.guacamole.net.auth.AuthenticatedUser;
+import org.apache.guacamole.net.auth.AbstractAuthenticatedUser;
+import org.apache.guacamole.net.auth.AbstractAuthenticationProvider;
 import org.apache.guacamole.net.auth.Credentials;
-import org.apache.guacamole.net.auth.simple.SimpleAuthenticationProvider;
+import org.apache.guacamole.net.auth.AuthenticationProvider;
+import org.apache.guacamole.net.auth.User;
+import org.apache.guacamole.net.auth.UserContext;
+import org.apache.guacamole.net.auth.simple.SimpleUser;
 import org.apache.guacamole.protocol.GuacamoleConfiguration;
 import org.apache.guacamole.remoteops.ConnectionCatalog;
 import org.apache.guacamole.remoteops.CookieClaims;
+
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
 
 /**
  * Resolves an opaque browser handoff through a server-side lease redeemer,
  * then overlays the lease's drive policy onto a catalog configuration.
  */
-public final class Fe01204AuthenticationProvider extends SimpleAuthenticationProvider {
+public final class Fe01204AuthenticationProvider extends AbstractAuthenticationProvider {
 
     private final Fe01204LeaseRedeemer redeemer;
     private final ConnectionCatalog catalog;
     private final String ticketCookieName;
     private final String sessionCookieName;
+    private final Fe01204AuditStore auditStore;
+
+    /** Public no-argument constructor required by Guacamole extension loading. */
+    public Fe01204AuthenticationProvider() {
+        this(defaultRedeemer(), emptyCatalog(),
+                "remote_ops_guacamole_ticket", "remote_ops_browser_session",
+                new Fe01204AuditStore());
+    }
 
     public Fe01204AuthenticationProvider(
             Fe01204LeaseRedeemer redeemer,
             ConnectionCatalog catalog,
             String ticketCookieName,
             String sessionCookieName) {
+        this(redeemer, catalog, ticketCookieName, sessionCookieName,
+                new Fe01204AuditStore());
+    }
+
+    Fe01204AuthenticationProvider(
+            Fe01204LeaseRedeemer redeemer,
+            ConnectionCatalog catalog,
+            String ticketCookieName,
+            String sessionCookieName,
+            Fe01204AuditStore auditStore) {
         if (redeemer == null || catalog == null || ticketCookieName == null
-                || sessionCookieName == null)
+                || sessionCookieName == null || auditStore == null)
             throw new IllegalArgumentException("POC provider configuration is invalid");
         this.redeemer = redeemer;
         this.catalog = catalog;
         this.ticketCookieName = ticketCookieName;
         this.sessionCookieName = sessionCookieName;
+        this.auditStore = auditStore;
     }
 
     @Override
@@ -44,27 +72,139 @@ public final class Fe01204AuthenticationProvider extends SimpleAuthenticationPro
         return "remote-ops-fe012-04-poc";
     }
 
-    @Override
     public Map<String, GuacamoleConfiguration> getAuthorizedConfigurations(
             Credentials credentials) throws GuacamoleException {
-        CookieClaims cookies = CookieClaims.fromCredentials(
-                credentials, ticketCookieName, sessionCookieName);
-        if (cookies == null)
-            return null;
         try {
-            Fe01204RedeemResult result = redeemer.redeem(
-                    cookies.getTicket(), cookies.getBrowserSession());
-            GuacamoleConfiguration configuration = catalog.configurationFor(
-                    result.getConnectionId());
-            if (configuration == null)
+            ResolvedConnection resolved = resolve(credentials);
+            if (resolved == null)
                 return null;
-            result.getDrivePolicy().apply(configuration);
-            return Collections.singletonMap(result.getConnectionId(), configuration);
+            return Collections.singletonMap(resolved.result.getConnectionId(), resolved.configuration);
         }
         catch (Exception ignored) {
             // An unavailable or malformed POC redeemer must not expose a
             // catalog entry or partially configured connection.
             return null;
+        }
+    }
+
+    @Override
+    public AuthenticatedUser authenticateUser(Credentials credentials)
+            throws GuacamoleException {
+        try {
+            ResolvedConnection resolved = resolve(credentials);
+            return resolved == null ? null
+                    : new Fe01204AuthenticatedUser(this, credentials, resolved);
+        }
+        catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    @Override
+    public UserContext getUserContext(AuthenticatedUser authenticatedUser)
+            throws GuacamoleException {
+        if (authenticatedUser == null || authenticatedUser.getCredentials() == null)
+            return null;
+        try {
+            ResolvedConnection resolved = authenticatedUser instanceof Fe01204AuthenticatedUser
+                    ? ((Fe01204AuthenticatedUser) authenticatedUser).resolved
+                    : resolve(authenticatedUser.getCredentials());
+            if (resolved == null)
+                return null;
+            User user = new SimpleUser(authenticatedUser.getIdentifier());
+            Fe01204TransferProtocol protocol = new Fe01204TransferProtocol(
+                    resolved.result.getDrivePolicy(),
+                    new Fe01204TransferEventBridge(auditStore),
+                    resolved.result.getLeaseId(),
+                    authenticatedUser.getIdentifier());
+            Fe01204Connection connection = new Fe01204Connection(
+                    resolved.result.getConnectionId(),
+                    resolved.result.getConnectionId(),
+                    resolved.configuration,
+                    protocol);
+            return new Fe01204UserContext(this, user, connection);
+        }
+        catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private ResolvedConnection resolve(Credentials credentials) throws Exception {
+        CookieClaims cookies = CookieClaims.fromCredentials(
+                credentials, ticketCookieName, sessionCookieName);
+        if (cookies == null)
+            return null;
+        Fe01204RedeemResult result = redeemer.redeem(
+                cookies.getTicket(), cookies.getBrowserSession());
+        if (result == null)
+            return null;
+        GuacamoleConfiguration configuration = catalog.configurationFor(
+                result.getConnectionId());
+        if (configuration == null)
+            return null;
+        result.getDrivePolicy().apply(configuration);
+        return new ResolvedConnection(result, configuration);
+    }
+
+    private static Fe01204LeaseRedeemer defaultRedeemer() {
+        return new Fe01204LeaseRedeemer() {
+            @Override
+            public Fe01204RedeemResult redeem(String ticket, String browserSession)
+                    throws Exception {
+                throw new IllegalStateException("FE012-04 POC redeemer is not configured");
+            }
+        };
+    }
+
+    private static ConnectionCatalog emptyCatalog() {
+        try {
+            return ConnectionCatalog.from(new ByteArrayInputStream(
+                    "".getBytes(StandardCharsets.UTF_8)));
+        }
+        catch (Exception exception) {
+            throw new IllegalStateException("Unable to initialize POC catalog", exception);
+        }
+    }
+
+    private static final class ResolvedConnection {
+        private final Fe01204RedeemResult result;
+        private final GuacamoleConfiguration configuration;
+
+        private ResolvedConnection(Fe01204RedeemResult result,
+                GuacamoleConfiguration configuration) {
+            this.result = result;
+            this.configuration = configuration;
+        }
+    }
+
+    private static final class Fe01204AuthenticatedUser extends AbstractAuthenticatedUser {
+        private final AuthenticationProvider authenticationProvider;
+        private final Credentials credentials;
+        private final ResolvedConnection resolved;
+
+        private Fe01204AuthenticatedUser(AuthenticationProvider authenticationProvider,
+                Credentials credentials, ResolvedConnection resolved) {
+            this.authenticationProvider = authenticationProvider;
+            this.credentials = credentials;
+            this.resolved = resolved;
+            String username = credentials == null ? null : credentials.getUsername();
+            setIdentifier(username == null || username.trim().isEmpty()
+                    ? java.util.UUID.randomUUID().toString() : username);
+        }
+
+        @Override
+        public AuthenticationProvider getAuthenticationProvider() {
+            return authenticationProvider;
+        }
+
+        @Override
+        public Credentials getCredentials() {
+            return credentials;
+        }
+
+        @Override
+        public java.util.Set<String> getEffectiveUserGroups() {
+            return java.util.Collections.emptySet();
         }
     }
 }

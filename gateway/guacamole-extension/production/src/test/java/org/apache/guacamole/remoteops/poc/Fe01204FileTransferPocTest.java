@@ -7,10 +7,29 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.time.Instant;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.ByteArrayOutputStream;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedList;
+import java.util.Queue;
 import org.apache.guacamole.net.RequestDetails;
+import org.apache.guacamole.GuacamoleException;
+import org.apache.guacamole.io.GuacamoleReader;
+import org.apache.guacamole.io.GuacamoleWriter;
+import org.apache.guacamole.net.GuacamoleSocket;
+import org.apache.guacamole.net.GuacamoleTunnel;
+import org.apache.guacamole.net.auth.AuthenticatedUser;
+import org.apache.guacamole.net.auth.Connection;
 import org.apache.guacamole.net.auth.Credentials;
+import org.apache.guacamole.net.auth.UserContext;
 import org.apache.guacamole.remoteops.ConnectionCatalog;
 import org.apache.guacamole.protocol.GuacamoleConfiguration;
+import org.apache.guacamole.protocol.GuacamoleClientInformation;
+import org.apache.guacamole.protocol.GuacamoleInstruction;
+import org.apache.guacamole.protocol.GuacamoleProtocolVersion;
+import org.apache.guacamole.net.DelegatingGuacamoleSocket;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -91,6 +110,259 @@ public final class Fe01204FileTransferPocTest {
     }
 
     @Test
+    public void providerReturnsPocUserContextAndCustomConnection() throws Exception {
+        ConnectionCatalog catalog;
+        try {
+            catalog = ConnectionCatalog.from(new ByteArrayInputStream((
+                    "connection.conn-01.protocol=rdp\n"
+                    + "connection.conn-01.parameter.hostname=target.invalid\n")
+                    .getBytes(StandardCharsets.UTF_8)));
+        }
+        catch (Exception exception) {
+            throw new AssertionError(exception);
+        }
+        Fe01204LeaseRedeemer redeemer = new Fe01204LeaseRedeemer() {
+            @Override
+            public Fe01204RedeemResult redeem(String ticket, String browserSession) {
+                return new Fe01204RedeemResult(
+                        "conn-01", "lease-redacted", "launch-redacted", "INITIAL_REDEEM",
+                        Instant.now().plusSeconds(60),
+                        new Fe01204DrivePolicy(true, true, "RemoteOps", DRIVE_PATH, true));
+            }
+        };
+        Fe01204AuthenticationProvider provider = new Fe01204AuthenticationProvider(
+                redeemer, catalog, "remote_ops_guacamole_ticket", "remote_ops_browser_session");
+
+        AuthenticatedUser user = provider.authenticateUser(credentials());
+        UserContext context = provider.getUserContext(user);
+        Connection connection = context.getConnectionDirectory().get("conn-01");
+
+        Assert.assertTrue(context instanceof Fe01204UserContext);
+        Assert.assertTrue(connection instanceof Fe01204Connection);
+    }
+
+    @Test
+    public void pocProviderIsPubliclyInstantiableAndProfileManifestIsSeparate() throws Exception {
+        Assert.assertNotNull(new Fe01204AuthenticationProvider());
+        InputStream pocManifest = getClass().getClassLoader().getResourceAsStream(
+                "guac-manifest-fe012-04-poc.json");
+        Assert.assertNotNull("isolated POC manifest must be packaged", pocManifest);
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        byte[] buffer = new byte[256];
+        int read;
+        while ((read = pocManifest.read(buffer)) != -1)
+            bytes.write(buffer, 0, read);
+        String poc = new String(bytes.toByteArray(), StandardCharsets.UTF_8);
+        Assert.assertTrue(poc.contains("Fe01204AuthenticationProvider"));
+
+        InputStream productionManifest = getClass().getClassLoader().getResourceAsStream(
+                "guac-manifest.json");
+        Assert.assertNotNull(productionManifest);
+        bytes.reset();
+        while ((read = productionManifest.read(buffer)) != -1)
+            bytes.write(buffer, 0, read);
+        String rootManifest = new String(bytes.toByteArray(), StandardCharsets.UTF_8);
+        if (Boolean.getBoolean("remoteops.poc.profile"))
+            Assert.assertTrue(rootManifest.contains("Fe01204AuthenticationProvider"));
+        else
+            Assert.assertFalse(rootManifest.contains("Fe01204AuthenticationProvider"));
+    }
+
+    @Test
+    public void realConnectionConnectReturnsConfiguredSocketWithTransferDecorator()
+            throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = new Fe01204TransferProtocol(
+                new Fe01204DrivePolicy(true, true, "RemoteOps", DRIVE_PATH, true),
+                new Fe01204TransferEventBridge(audit), "lease-redacted", "operator-redacted");
+        final MemorySocket raw = new MemorySocket(
+                new GuacamoleInstruction("args", GuacamoleProtocolVersion.LATEST.toString()),
+                new GuacamoleInstruction("ready", "guac-connection"));
+        GuacamoleConfiguration configuration = new GuacamoleConfiguration();
+        configuration.setProtocol("rdp");
+        configuration.setParameter("hostname", "target.invalid");
+        Fe01204Connection connection = new Fe01204Connection(
+                "conn-01", "conn-01", configuration, protocol,
+                ignored -> raw);
+
+        GuacamoleTunnel tunnel = connection.connect(new GuacamoleClientInformation(),
+                Collections.<String, String>emptyMap());
+        Assert.assertTrue(tunnel.getSocket() instanceof DelegatingGuacamoleSocket);
+        Assert.assertTrue(tunnel.getSocket().getClass().getName().contains("Fe01204TransferSocket"));
+
+        tunnel.getSocket().getWriter().writeInstruction(
+                new GuacamoleInstruction("file", "1", "text/plain", "report.txt"));
+        tunnel.getSocket().getWriter().writeInstruction(
+                new GuacamoleInstruction("blob", "1", "aGVsbG8="));
+        tunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction("end", "1"));
+
+        Assert.assertEquals(9, raw.writes.size());
+        Assert.assertEquals("file", raw.writes.get(6).getOpcode());
+        Assert.assertEquals(2, audit.events.size());
+        Assert.assertEquals(Fe01204TransferEventBridge.EventKind.START,
+                audit.events.get(0).getKind());
+        Assert.assertEquals(Fe01204TransferEventBridge.EventKind.COMPLETE,
+                audit.events.get(1).getKind());
+        Assert.assertEquals(5L, audit.events.get(1).getByteCount());
+        tunnel.close();
+    }
+
+    @Test
+    public void auditStartFailureRejectsFirstFileBeforeForwardAndKeepsRdpOpen() throws Exception {
+        Fe01204AuditStore failing = new Fe01204AuditStore() {
+            @Override
+            public void persist(Fe01204TransferEventBridge.TransferEvent event) throws IOException {
+                throw new IOException("audit unavailable");
+            }
+        };
+        Fe01204TransferProtocol protocol = new Fe01204TransferProtocol(
+                new Fe01204DrivePolicy(true, true, "RemoteOps", DRIVE_PATH, true),
+                new Fe01204TransferEventBridge(failing), "lease-redacted", "operator-redacted");
+        final MemorySocket raw = new MemorySocket(
+                new GuacamoleInstruction("args", GuacamoleProtocolVersion.LATEST.toString()),
+                new GuacamoleInstruction("ready", "guac-connection"));
+        GuacamoleConfiguration configuration = new GuacamoleConfiguration();
+        configuration.setProtocol("rdp");
+        configuration.setParameter("hostname", "target.invalid");
+        Fe01204Connection connection = new Fe01204Connection(
+                "conn-01", "conn-01", configuration, protocol,
+                ignored -> raw);
+        GuacamoleTunnel tunnel = connection.connect(new GuacamoleClientInformation(),
+                Collections.<String, String>emptyMap());
+
+        try {
+            tunnel.getSocket().getWriter().writeInstruction(
+                    new GuacamoleInstruction("file", "7", "text/plain", "report.txt"));
+            Assert.fail("audit failure must reject file instruction");
+        }
+        catch (GuacamoleException expected) {
+            Assert.assertEquals("TRANSFER_START_AUDIT_FAILED", expected.getMessage());
+        }
+        Assert.assertTrue(raw.isOpen());
+        Assert.assertFalse(raw.containsOpcode("file"));
+        Assert.assertTrue(tunnel.isOpen());
+        tunnel.close();
+    }
+
+    @Test
+    public void exactProtocolParsesDownloadAndRejectsBusyDirection() throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = new Fe01204TransferProtocol(
+                new Fe01204DrivePolicy(true, true, "RemoteOps", DRIVE_PATH, true),
+                new Fe01204TransferEventBridge(audit), "lease-redacted", "operator-redacted");
+        final MemorySocket raw = new MemorySocket(
+                new GuacamoleInstruction("args", GuacamoleProtocolVersion.LATEST.toString()),
+                new GuacamoleInstruction("ready", "guac-connection"),
+                new GuacamoleInstruction("body", "2", "text/plain", "download.txt"),
+                new GuacamoleInstruction("blob", "2", "aGk="),
+                new GuacamoleInstruction("ack", "2", "ok", "1"));
+        GuacamoleConfiguration configuration = new GuacamoleConfiguration();
+        configuration.setProtocol("rdp");
+        configuration.setParameter("hostname", "target.invalid");
+        Fe01204Connection connection = new Fe01204Connection(
+                "conn-01", "conn-01", configuration, protocol,
+                ignored -> raw);
+        GuacamoleTunnel tunnel = connection.connect(new GuacamoleClientInformation(),
+                Collections.<String, String>emptyMap());
+        GuacamoleReader reader = tunnel.getSocket().getReader();
+        Assert.assertEquals("body", reader.readInstruction().getOpcode());
+        tunnel.getSocket().getReader();
+        Assert.assertEquals("blob", reader.readInstruction().getOpcode());
+        Assert.assertEquals("ack", reader.readInstruction().getOpcode());
+        Assert.assertEquals(Fe01204TransferEventBridge.EventKind.FAIL,
+                audit.events.get(audit.events.size() - 1).getKind());
+        // The second upload is blocked while an upload is active, proving the
+        // one-per-direction gate without affecting the download direction.
+        tunnel.getSocket().getWriter().writeInstruction(
+                new GuacamoleInstruction("file", "3", "text/plain", "upload.txt"));
+        try {
+            tunnel.getSocket().getWriter().writeInstruction(
+                    new GuacamoleInstruction("file", "4", "text/plain", "busy.txt"));
+            Assert.fail("second upload must be rejected by the direction gate");
+        }
+        catch (GuacamoleException expected) {
+            Assert.assertEquals("FILE_TRANSFER_DIRECTION_BUSY", expected.getMessage());
+        }
+        protocol.cancelAll("test-cancel");
+        Assert.assertTrue(raw.isOpen());
+        tunnel.close();
+    }
+
+    @Test
+    public void exactProtocolParsesPutAndDownloadEndInParallelDirections() throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = new Fe01204TransferProtocol(
+                new Fe01204DrivePolicy(true, true, "RemoteOps", DRIVE_PATH, true),
+                new Fe01204TransferEventBridge(audit), "lease-redacted", "operator-redacted");
+        final MemorySocket raw = new MemorySocket(
+                new GuacamoleInstruction("args", GuacamoleProtocolVersion.LATEST.toString()),
+                new GuacamoleInstruction("ready", "guac-connection"),
+                new GuacamoleInstruction("body", "8", "text/plain", "download.txt"),
+                new GuacamoleInstruction("blob", "8", "aGk="),
+                new GuacamoleInstruction("end", "8"));
+        GuacamoleConfiguration configuration = new GuacamoleConfiguration();
+        configuration.setProtocol("rdp");
+        configuration.setParameter("hostname", "target.invalid");
+        Fe01204Connection connection = new Fe01204Connection(
+                "conn-01", "conn-01", configuration, protocol,
+                ignored -> raw);
+        GuacamoleTunnel tunnel = connection.connect(new GuacamoleClientInformation(),
+                Collections.<String, String>emptyMap());
+
+        tunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
+                "put", "7", "3", "application/octet-stream", "upload.bin"));
+        tunnel.getSocket().getWriter().writeInstruction(
+                new GuacamoleInstruction("blob", "7", "aGk="));
+        tunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction("end", "7"));
+        GuacamoleReader reader = tunnel.getSocket().getReader();
+        Assert.assertEquals("body", reader.readInstruction().getOpcode());
+        Assert.assertEquals("blob", reader.readInstruction().getOpcode());
+        Assert.assertEquals("end", reader.readInstruction().getOpcode());
+
+        Assert.assertEquals(4, audit.events.size());
+        Assert.assertEquals(Fe01204TransferEventBridge.EventKind.START,
+                audit.events.get(0).getKind());
+        Assert.assertEquals(Fe01204TransferEventBridge.EventKind.COMPLETE,
+                audit.events.get(1).getKind());
+        Assert.assertEquals(Fe01204TransferEventBridge.EventKind.START,
+                audit.events.get(2).getKind());
+        Assert.assertEquals(Fe01204TransferEventBridge.EventKind.COMPLETE,
+                audit.events.get(3).getKind());
+        Assert.assertEquals(2L, audit.events.get(3).getByteCount());
+        tunnel.close();
+    }
+
+    @Test
+    public void disabledDirectionRejectsFileInstructionBeforeForward() throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = new Fe01204TransferProtocol(
+                new Fe01204DrivePolicy(false, true, "RemoteOps", DRIVE_PATH, true),
+                new Fe01204TransferEventBridge(audit), "lease-redacted", "operator-redacted");
+        final MemorySocket raw = new MemorySocket(
+                new GuacamoleInstruction("args", GuacamoleProtocolVersion.LATEST.toString()),
+                new GuacamoleInstruction("ready", "guac-connection"));
+        GuacamoleConfiguration configuration = new GuacamoleConfiguration();
+        configuration.setProtocol("rdp");
+        configuration.setParameter("hostname", "target.invalid");
+        Fe01204Connection connection = new Fe01204Connection(
+                "conn-01", "conn-01", configuration, protocol,
+                ignored -> raw);
+        GuacamoleTunnel tunnel = connection.connect(new GuacamoleClientInformation(),
+                Collections.<String, String>emptyMap());
+        try {
+            tunnel.getSocket().getWriter().writeInstruction(
+                    new GuacamoleInstruction("file", "11", "text/plain", "blocked.txt"));
+            Assert.fail("disabled upload must be rejected");
+        }
+        catch (GuacamoleException expected) {
+            Assert.assertEquals("FILE_TRANSFER_DIRECTION_DISABLED", expected.getMessage());
+        }
+        Assert.assertFalse(raw.containsOpcode("file"));
+        Assert.assertTrue(tunnel.isOpen());
+        tunnel.close();
+    }
+
+    @Test
     public void rejectsNonOpaqueOrEscapingLeasePaths() {
         for (String path : new String[] {
                 "/transfer/short",
@@ -110,54 +382,34 @@ public final class Fe01204FileTransferPocTest {
     }
 
     @Test
-    public void missingOrWatcherSourceFailsClosed() throws Exception {
+    public void auditPersistenceFailureFailsClosed() throws Exception {
         Fe01204TransferEventBridge.EventContext context = context();
+        Fe01204AuditStore failingStore = new Fe01204AuditStore() {
+            @Override
+            public void persist(Fe01204TransferEventBridge.TransferEvent event) throws IOException {
+                throw new IOException("audit unavailable");
+            }
+        };
         try {
-            new Fe01204TransferEventBridge(null).start(context);
-            Assert.fail("missing exact event source must fail closed");
+            new Fe01204TransferEventBridge(failingStore).start(context);
+            Assert.fail("audit persistence failure must fail closed");
         }
-        catch (IllegalStateException expected) {
-            Assert.assertEquals("EXACT_EVENT_SOURCE_UNAVAILABLE", expected.getMessage());
-        }
-
-        Fe01204TransferEventBridge.ExactEventSource watcher =
-                new Fe01204TransferEventBridge.ExactEventSource() {
-                    @Override
-                    public boolean isExact() {
-                        return false;
-                    }
-
-                    @Override
-                    public void emit(Fe01204TransferEventBridge.TransferEvent event) {
-                        Assert.fail("watcher approximation must not be called");
-                    }
-                };
-        try {
-            new Fe01204TransferEventBridge(watcher).complete(context, 1L);
-            Assert.fail("watcher approximation must fail closed");
-        }
-        catch (IllegalStateException expected) {
-            Assert.assertEquals("EXACT_EVENT_SOURCE_UNAVAILABLE", expected.getMessage());
+        catch (IOException expected) {
+            Assert.assertEquals("audit unavailable", expected.getMessage());
         }
     }
 
     @Test
-    public void exactSourceReceivesAllFourEventKindsWithoutRawFilename() throws Exception {
+    public void concreteAuditStoreReceivesAllFourEventKindsWithoutRawFilename() throws Exception {
         final List<Fe01204TransferEventBridge.TransferEvent> events =
                 new ArrayList<Fe01204TransferEventBridge.TransferEvent>();
-        Fe01204TransferEventBridge.ExactEventSource source =
-                new Fe01204TransferEventBridge.ExactEventSource() {
-                    @Override
-                    public boolean isExact() {
-                        return true;
-                    }
-
-                    @Override
-                    public void emit(Fe01204TransferEventBridge.TransferEvent event) {
-                        events.add(event);
-                    }
-                };
-        Fe01204TransferEventBridge bridge = new Fe01204TransferEventBridge(source);
+        Fe01204AuditStore store = new Fe01204AuditStore() {
+            @Override
+            public void persist(Fe01204TransferEventBridge.TransferEvent event) {
+                events.add(event);
+            }
+        };
+        Fe01204TransferEventBridge bridge = new Fe01204TransferEventBridge(store);
         Fe01204TransferEventBridge.EventContext context = context();
 
         bridge.start(context);
@@ -203,5 +455,103 @@ public final class Fe01204FileTransferPocTest {
                             return null;
                         });
         return new Credentials("operator-redacted", null, new RequestDetails(request));
+    }
+
+    private static final class RecordingAuditStore extends Fe01204AuditStore {
+        private final List<Fe01204TransferEventBridge.TransferEvent> events =
+                new ArrayList<Fe01204TransferEventBridge.TransferEvent>();
+
+        @Override
+        public void persist(Fe01204TransferEventBridge.TransferEvent event) {
+            events.add(event);
+        }
+    }
+
+    private static final class MemorySocket implements GuacamoleSocket {
+        private final Queue<GuacamoleInstruction> reads = new LinkedList<GuacamoleInstruction>();
+        private final List<GuacamoleInstruction> writes =
+                new ArrayList<GuacamoleInstruction>();
+        private final MemoryWriter writer = new MemoryWriter(writes);
+        private boolean open = true;
+
+        private MemorySocket(GuacamoleInstruction... instructions) {
+            reads.addAll(Arrays.asList(instructions));
+        }
+
+        @Override
+        public String getProtocol() {
+            return "rdp";
+        }
+
+        @Override
+        public GuacamoleReader getReader() {
+            return new GuacamoleReader() {
+                @Override
+                public boolean available() {
+                    return !reads.isEmpty();
+                }
+
+                @Override
+                public char[] read() throws GuacamoleException {
+                    GuacamoleInstruction instruction = readInstruction();
+                    return instruction == null ? null : instruction.toString().toCharArray();
+                }
+
+                @Override
+                public GuacamoleInstruction readInstruction() throws GuacamoleException {
+                    if (reads.isEmpty())
+                        throw new GuacamoleException("no queued test instruction");
+                    return reads.remove();
+                }
+            };
+        }
+
+        @Override
+        public GuacamoleWriter getWriter() {
+            return writer;
+        }
+
+        @Override
+        public void close() {
+            open = false;
+        }
+
+        @Override
+        public boolean isOpen() {
+            return open;
+        }
+
+        private boolean containsOpcode(String opcode) {
+            for (GuacamoleInstruction instruction : writes) {
+                if (opcode.equals(instruction.getOpcode()))
+                    return true;
+            }
+            return false;
+        }
+    }
+
+    private static final class MemoryWriter implements GuacamoleWriter {
+        private final List<GuacamoleInstruction> writes;
+
+        private MemoryWriter(List<GuacamoleInstruction> writes) {
+            this.writes = writes;
+        }
+
+        @Override
+        public void write(char[] chars, int offset, int length) throws GuacamoleException {
+            // The handshake and protocol tests use writeInstruction.  Raw
+            // writes are still accepted so this remains a real socket seam.
+        }
+
+        @Override
+        public void write(char[] chars) throws GuacamoleException {
+            write(chars, 0, chars.length);
+        }
+
+        @Override
+        public void writeInstruction(GuacamoleInstruction instruction)
+                throws GuacamoleException {
+            writes.add(instruction);
+        }
     }
 }

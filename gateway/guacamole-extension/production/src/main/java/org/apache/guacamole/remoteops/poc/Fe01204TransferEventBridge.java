@@ -1,24 +1,23 @@
-/*
- * FE012-04 POC ONLY. This class is intentionally outside the production
- * manifest and must not be used as a formal file-transfer implementation.
- */
+/* FE012-04 POC ONLY. */
 package org.apache.guacamole.remoteops.poc;
 
 /**
- * Boundary for exact Guacamole upload/download protocol events.
- *
- * <p>Guacamole 1.6 tunnel lifecycle listeners do not expose file-transfer
- * start/complete/fail/cancel events. The bridge therefore rejects a missing
- * or watcher-like source rather than treating filesystem changes as events.
- * A future production seam may be injected only after a real protocol event
- * source is proven in the company Windows POC.</p>
+ * Emits transfer lifecycle events from the Guacamole protocol decorator.
+ * This is deliberately a concrete audit boundary: the POC does not infer
+ * events from a filesystem watcher and does not expose raw filenames.
  */
 public final class Fe01204TransferEventBridge {
 
-    private final ExactEventSource source;
+    private final Fe01204AuditStore auditStore;
 
-    public Fe01204TransferEventBridge(ExactEventSource source) {
-        this.source = source;
+    public Fe01204TransferEventBridge() {
+        this(new Fe01204AuditStore());
+    }
+
+    public Fe01204TransferEventBridge(Fe01204AuditStore auditStore) {
+        if (auditStore == null)
+            throw new IllegalArgumentException("audit store is required");
+        this.auditStore = auditStore;
     }
 
     public void start(EventContext context) throws Exception {
@@ -39,30 +38,17 @@ public final class Fe01204TransferEventBridge {
 
     private void emit(EventContext context, EventKind kind, long byteCount, String reason)
             throws Exception {
-        requireExactSource();
         if (context == null)
             throw new IllegalArgumentException("event context is required");
         if (byteCount < 0)
             throw new IllegalArgumentException("byte count cannot be negative");
-        source.emit(new TransferEvent(context, kind, byteCount, reason));
-    }
-
-    private void requireExactSource() {
-        if (source == null || !source.isExact())
-            throw new IllegalStateException("EXACT_EVENT_SOURCE_UNAVAILABLE");
+        auditStore.persist(new TransferEvent(context, kind, byteCount, reason));
     }
 
     private static String requiredReason(String value) {
         if (value == null || value.trim().isEmpty())
             throw new IllegalArgumentException("reason code is required");
         return value.trim();
-    }
-
-    /** A source must be backed by exact protocol/extension events. */
-    public interface ExactEventSource {
-        boolean isExact();
-
-        void emit(TransferEvent event) throws Exception;
     }
 
     public enum Direction {

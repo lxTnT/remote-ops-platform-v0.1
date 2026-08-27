@@ -127,10 +127,16 @@ public final class ProductionTunnelEventListenerTest {
             while ((read = input.read(buffer)) != -1)
                 bytes.write(buffer, 0, read);
             String manifest = new String(bytes.toByteArray(), StandardCharsets.UTF_8);
-            Assert.assertTrue(manifest.contains(
-                    "org.apache.guacamole.remoteops.ProductionTunnelEventListener"));
-            Assert.assertTrue(manifest.contains(
-                    "org.apache.guacamole.remoteops.ProductionAuthenticationProvider"));
+            if (Boolean.getBoolean("remoteops.poc.profile")) {
+                Assert.assertTrue(manifest.contains(
+                        "org.apache.guacamole.remoteops.poc.Fe01204AuthenticationProvider"));
+            }
+            else {
+                Assert.assertTrue(manifest.contains(
+                        "org.apache.guacamole.remoteops.ProductionTunnelEventListener"));
+                Assert.assertTrue(manifest.contains(
+                        "org.apache.guacamole.remoteops.ProductionAuthenticationProvider"));
+            }
         }
         finally {
             input.close();
