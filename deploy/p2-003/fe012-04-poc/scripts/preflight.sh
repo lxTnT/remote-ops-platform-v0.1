@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 source "${SCRIPT_DIR}/common.sh"
 
 require_isolated_runtime
-for command_name in sha256sum stat find tr curl grep; do
+for command_name in sha256sum stat find tr curl grep openssl cmp; do
   require_command "${command_name}"
 done
 assert_runtime_paths
@@ -28,7 +28,24 @@ grep -q 'REMOTE_OPS_FE01204_POC_REDEEM_ENDPOINT: https://' <<<"${rendered}" \
   || fail 'Java POC redeem endpoint is not HTTPS'
 grep -q 'REMOTE_OPS_FE01204_POC_STATUS_ENDPOINT: https://' <<<"${rendered}" \
   || fail 'Java POC status endpoint is not HTTPS'
+grep -q 'REMOTE_OPS_FE01204_POC_ACTIVITY_SECRET' <<<"${rendered}" \
+  || fail 'Java POC activity secret environment contract is missing'
+grep -q 'POC_ACTIVITY_SECRET_FILE' <<<"${rendered}" \
+  || fail 'companion activity secret file contract is missing'
 grep -q '/bin/sh' <<<"${rendered}" || fail 'Guacamole wrapper must be invoked through /bin/sh'
+grep -q '600-fe01204-tls.sh' <<<"${rendered}" \
+  || fail 'Guacamole HTTPS connector hook is not mounted'
+grep -q 'Http11AprProtocol' "${ROOT_DIR}/scripts/tomcat-tls-entrypoint.sh" \
+  || fail 'Guacamole HTTPS connector must use Tomcat APR'
+grep -Eq '127\.0\.0\.1:[0-9]+:8443' <<<"${rendered}" \
+  || fail 'Guacamole host port must map to the internal HTTPS connector'
+if grep -Eq '127\.0\.0\.1:[0-9]+:8080' <<<"${rendered}"; then
+  fail 'plain HTTP Guacamole host binding is forbidden'
+fi
+grep -q 'target: /poc-runtime/ca/guacamole-key.pem' <<<"${rendered}" \
+  || fail 'Guacamole TLS private key mount is missing'
+grep -q 'target: /poc-runtime/ca/companion-ca.pem' <<<"${rendered}" \
+  || fail 'Guacamole TLS certificate mount is missing'
 
 for image_key in \
   FE012_04_POC_GUACAMOLE_IMAGE \
@@ -46,6 +63,10 @@ guacd_uid="$(env_value FE012_04_POC_GUACD_UID)"
 guacd_gid="$(env_value FE012_04_POC_GUACD_GID)"
 [[ "${guacd_uid}" =~ ^[0-9]+$ && "${guacd_gid}" =~ ^[0-9]+$ ]] \
   || fail 'guacd UID/GID must be numeric'
+guacamole_uid="$(env_value FE012_04_POC_GUACAMOLE_UID)"
+guacamole_gid="$(env_value FE012_04_POC_GUACAMOLE_GID)"
+[[ "${guacamole_uid}" =~ ^[0-9]+$ && "${guacamole_gid}" =~ ^[0-9]+$ ]] \
+  || fail 'Guacamole UID/GID must be numeric'
 transfer_root="$(runtime_path FE012_04_POC_TRANSFER_ROOT_HOST_PATH "$(env_value FE012_04_POC_TRANSFER_ROOT_HOST_PATH)")"
 root_mode="$(stat -c '%a' "${transfer_root}")"
 [[ "${root_mode}" == 555 ]] || fail 'transfer root must be mode 0555 so guacd cannot replace lease entries'
@@ -67,16 +88,44 @@ while IFS= read -r -d '' lease; do
   [[ ! -L "${lease}" ]] || fail 'lease directory is a symlink'
   name="$(basename "${lease}")"
   [[ "${name}" =~ ^[A-Za-z0-9_-]{24,64}$ ]] || fail 'lease directory name is not opaque'
-  [[ "$(stat -c '%a' "${lease}")" == 700 ]] || fail 'lease directory must be mode 0700'
+  [[ "$(stat -c '%a' "${lease}")" == 750 ]] || fail 'lease directory must be mode 0750'
   [[ "$(stat -c '%u' "${lease}")" == "${guacd_uid}" ]] || fail 'lease owner does not match guacd UID'
   [[ "$(stat -c '%g' "${lease}")" == "${guacd_gid}" ]] || fail 'lease group does not match guacd GID'
   lease_count=$((lease_count + 1))
 done < <(find "${transfer_root}" -mindepth 1 -maxdepth 1 -type d -print0)
 [[ "${lease_count}" -ge 1 ]] || fail 'no pre-created opaque lease directory exists'
 
-for key in FE012_04_POC_MYSQL_PASSWORD_FILE FE012_04_POC_MYSQL_ROOT_PASSWORD_FILE FE012_04_POC_REDEEM_SECRET_HOST_PATH; do
+for key in FE012_04_POC_MYSQL_PASSWORD_FILE FE012_04_POC_MYSQL_ROOT_PASSWORD_FILE \
+  FE012_04_POC_REDEEM_SECRET_HOST_PATH FE012_04_POC_ACTIVITY_SECRET_HOST_PATH; do
   assert_generated_secret "${key}"
 done
+
+companion_key="$(runtime_path FE012_04_POC_COMPANION_TLS_KEY_HOST_PATH "$(env_value FE012_04_POC_COMPANION_TLS_KEY_HOST_PATH)")"
+guacamole_key="$(runtime_path FE012_04_POC_GUACAMOLE_TLS_KEY_HOST_PATH "$(env_value FE012_04_POC_GUACAMOLE_TLS_KEY_HOST_PATH)")"
+[[ "$(stat -c '%a' "${companion_key}")" == 600 ]] || fail 'companion TLS key must be mode 0600'
+[[ "$(stat -c '%u' "${companion_key}")" == "${guacd_uid}" ]] || fail 'companion TLS key owner is wrong'
+[[ "$(stat -c '%g' "${companion_key}")" == "${guacd_gid}" ]] || fail 'companion TLS key group is wrong'
+[[ "$(stat -c '%a' "${guacamole_key}")" == 600 ]] || fail 'Guacamole TLS key must be mode 0600'
+[[ "$(stat -c '%u' "${guacamole_key}")" == "${guacamole_uid}" ]] || fail 'Guacamole TLS key owner is wrong'
+[[ "$(stat -c '%g' "${guacamole_key}")" == "${guacamole_gid}" ]] || fail 'Guacamole TLS key group is wrong'
+cmp -s "${companion_key}" "${guacamole_key}" || fail 'TLS key copies do not match'
+openssl rsa -in "${companion_key}" -check -noout >/dev/null 2>&1 \
+  || fail 'companion TLS private key is invalid'
+openssl x509 -in "$(runtime_path FE012_04_POC_REDEEM_CA_HOST_PATH "$(env_value FE012_04_POC_REDEEM_CA_HOST_PATH)")" -noout >/dev/null 2>&1 \
+  || fail 'TLS certificate is invalid'
+audit_path="$(runtime_path FE012_04_POC_AUDIT_HOST_PATH "$(env_value FE012_04_POC_AUDIT_HOST_PATH)")"
+[[ "$(stat -c '%a' "${audit_path}")" == 660 ]] || fail 'audit file must be mode 0660'
+[[ "$(stat -c '%u' "${audit_path}")" == "${guacd_uid}" ]] || fail 'audit owner does not match guacd UID'
+[[ "$(stat -c '%g' "${audit_path}")" == "${guacd_gid}" ]] || fail 'audit group does not match guacd GID'
+
+catalog_path="$(runtime_path FE012_04_POC_CATALOG_HOST_PATH "$(env_value FE012_04_POC_CATALOG_HOST_PATH)")"
+[[ "$(stat -c '%a' "${catalog_path}")" == 400 ]] || fail 'catalog must be mode 0400'
+[[ "$(stat -c '%u' "${catalog_path}")" == "${guacamole_uid}" ]] || fail 'catalog owner does not match Guacamole UID'
+[[ "$(stat -c '%g' "${catalog_path}")" == "${guacamole_gid}" ]] || fail 'catalog group does not match Guacamole GID'
+grep -qx 'connection.poc-connection.parameter.guacd-host=guacd' "${catalog_path}" \
+  || fail 'generated catalog must bind guacd by Compose DNS name'
+grep -qx 'connection.poc-connection.parameter.guacd-port=4822' "${catalog_path}" \
+  || fail 'generated catalog must bind guacd TCP port 4822'
 
 for key in FE012_04_POC_RDP_HOST_FILE FE012_04_POC_RDP_USERNAME_FILE FE012_04_POC_RDP_PASSWORD_FILE; do
   input="$(runtime_path "${key}" "$(env_value "${key}")")"

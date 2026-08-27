@@ -39,6 +39,7 @@ def make_state(tmp_path: Path) -> CompanionState:
         transfer_root=transfer,
         audit_path=runtime / "audit" / "audit.jsonl",
         redeem_secret="fixture-secret",
+        activity_secret="fixture-activity-secret",
         guacd_uid=lease_stat.st_uid,
         guacd_gid=lease_stat.st_gid,
     )
@@ -223,6 +224,7 @@ def test_runtime_symlink_escape_is_rejected(tmp_path: Path) -> None:
             transfer_root=transfer,
             audit_path=link / "audit.jsonl",
             redeem_secret="fixture-secret",
+            activity_secret="fixture-activity-secret",
             guacd_uid=lease.stat().st_uid,
             guacd_gid=lease.stat().st_gid,
         )
@@ -258,6 +260,7 @@ def test_lease_pool_rejects_a_symlink_placeholder(tmp_path: Path) -> None:
             transfer_root=transfer,
             audit_path=audit / "audit.jsonl",
             redeem_secret="fixture-secret",
+            activity_secret="fixture-activity-secret",
             guacd_uid=os.getuid() if hasattr(os, "getuid") else 0,
             guacd_gid=os.getgid() if hasattr(os, "getgid") else 0,
         )
@@ -275,3 +278,227 @@ def test_companion_rejects_transfer_root_replacement(tmp_path: Path) -> None:
             redeem_fixture(state)
     finally:
         state.close()
+
+
+def test_cleanup_requires_fresh_extension_activity_and_preserves_rdp(tmp_path: Path) -> None:
+    state = make_state(tmp_path)
+    transfer_root = tmp_path / "runtime" / "transfer"
+    try:
+        redeemed = redeem_fixture(state)
+        lease_id = str(redeemed["leaseId"])
+        with pytest.raises(CompanionError, match="LEASE_ACTIVITY_OPERATOR_FIELD_FORBIDDEN"):
+            state.cleanup_lease(lease_id, False)
+        with pytest.raises(CompanionError, match="LEASE_ACTIVITY_UNAVAILABLE"):
+            state.cleanup_lease(lease_id)
+
+        state.record_activity(
+            [
+                {
+                    "leaseId": lease_id,
+                    "activeTransferCount": 0,
+                    "rdpSocketCount": 1,
+                    "sequence": 1,
+                }
+            ]
+        )
+        status = state.activity_status(lease_id)
+        assert status["trusted"] is True
+        assert status["activeTransferCount"] == 0
+        assert status["rdpSocketCount"] == 1
+        assert status["cleanupAllowed"] is True
+
+        result = state.cleanup_lease(lease_id)
+        assert result["cleaned"] is True
+        assert not any((transfer_root / result["directory"]).iterdir())
+    finally:
+        state.close()
+
+
+def test_activity_endpoint_is_extension_only_and_cleanup_rejects_operator_active_false(
+    tmp_path: Path,
+) -> None:
+    state = make_state(tmp_path)
+    server = CompanionHTTPServer(("127.0.0.1", 0), state)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def send(
+        method: str,
+        path: str,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, list[tuple[str, str]], bytes]:
+        connection = http.client.HTTPConnection(*server.server_address, timeout=2)
+        try:
+            connection.request(method, path, body=body, headers=headers or {})
+            response = connection.getresponse()
+            return response.status, response.getheaders(), response.read()
+        finally:
+            connection.close()
+
+    try:
+        redeemed = redeem_fixture(state)
+        lease_id = str(redeemed["leaseId"])
+        operator_cleanup = json.dumps(
+            {"leaseId": lease_id, "active": False, "operatorId": "operator-redacted"}
+        ).encode("utf-8")
+        status, _headers, response = send(
+            "POST",
+            "/v1/lease/cleanup",
+            body=operator_cleanup,
+            headers={
+                "Authorization": "Bearer fixture-secret",
+                "Content-Type": "application/json",
+                "Content-Length": str(len(operator_cleanup)),
+            },
+        )
+        assert status == 400
+        assert json.loads(response) == {"error": "LEASE_ACTIVITY_OPERATOR_FIELD_FORBIDDEN"}
+
+        report = json.dumps(
+            {
+                "reports": [
+                    {
+                        "leaseId": lease_id,
+                        "activeTransferCount": 0,
+                        "rdpSocketCount": 1,
+                        "sequence": 1,
+                    }
+                ]
+            }
+        ).encode("utf-8")
+        status, _headers, response = send(
+            "POST",
+            "/v1/activity",
+            body=report,
+            headers={
+                "Authorization": "Bearer fixture-activity-secret",
+                "Content-Type": "application/json",
+                "Content-Length": str(len(report)),
+            },
+        )
+        assert status == 200
+        assert json.loads(response) == {"accepted": True, "ignored": []}
+
+        status, _headers, response = send(
+            "GET",
+            f"/v1/lease/status?leaseId={lease_id}",
+            headers={"Authorization": "Bearer fixture-secret"},
+        )
+        assert status == 200
+        assert json.loads(response)["cleanupAllowed"] is True
+
+        cleanup = json.dumps(
+            {"leaseId": lease_id, "operatorId": "operator-redacted"}
+        ).encode("utf-8")
+        status, _headers, response = send(
+            "POST",
+            "/v1/lease/cleanup",
+            body=cleanup,
+            headers={
+                "Authorization": "Bearer fixture-secret",
+                "Content-Type": "application/json",
+                "Content-Length": str(len(cleanup)),
+            },
+        )
+        assert status == 200
+        assert json.loads(response)["cleaned"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+        state.close()
+
+
+def test_closed_lease_activity_is_ignored_and_next_lease_stays_trusted(
+    tmp_path: Path,
+) -> None:
+    state = make_state(tmp_path)
+    try:
+        first = redeem_fixture(state)
+        first_id = str(first["leaseId"])
+        state.record_activity(
+            [
+                {
+                    "leaseId": first_id,
+                    "activeTransferCount": 0,
+                    "rdpSocketCount": 0,
+                    "sequence": 1,
+                }
+            ]
+        )
+        state.cleanup_lease(first_id)
+
+        second = redeem_fixture(state)
+        second_id = str(second["leaseId"])
+        result = state.record_activity(
+            [
+                {
+                    "leaseId": first_id,
+                    "activeTransferCount": 0,
+                    "rdpSocketCount": 0,
+                    "sequence": 2,
+                },
+                {
+                    "leaseId": second_id,
+                    "activeTransferCount": 0,
+                    "rdpSocketCount": 1,
+                    "sequence": 1,
+                },
+            ]
+        )
+        assert result == {"accepted": True, "ignored": [first_id]}
+        assert state.activity_status(second_id)["cleanupAllowed"] is True
+    finally:
+        state.close()
+
+
+def test_compose_and_scripts_bind_guacd_and_both_tls_names() -> None:
+    root = Path(__file__).parents[2] / "deploy/p2-003/fe012-04-poc"
+    compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
+    prepare = (root / "scripts/prepare.sh").read_text(encoding="utf-8")
+    cleanup = (root / "scripts/cleanup-leases.sh").read_text(encoding="utf-8")
+    tomcat_tls = (root / "scripts/tomcat-tls-entrypoint.sh").read_text(encoding="utf-8")
+    runbook = (root / "COMPANY-POC-RUNBOOK.md").read_text(encoding="utf-8")
+    assert 'target: /opt/guacamole/entrypoint.d/600-fe01204-tls.sh' in compose
+    assert 'target: /poc-runtime/ca/guacamole-key.pem' in compose
+    assert 'group_add:' in compose and 'FE012_04_POC_GUACD_GID' in compose
+    assert 'FE012_04_POC_GUACAMOLE_UID=1001' in (root / '.env.example').read_text(
+        encoding='utf-8'
+    )
+    assert 'id -u' in prepare and 'must run as root' in prepare
+    assert 'chmod 0400' in prepare and 'chown "${guacamole_uid}:${guacamole_gid}"' in prepare
+    assert 'guacamole-key.pem' in prepare and 'cmp -s' in prepare
+    assert 'target: /run/poc-tls/companion-key.pem' in compose
+    assert re.search(r'127\.0\.0\.1:\$\{FE012_04_POC_BIND_PORT:-8184\}:8443', compose)
+    assert 'Http11AprProtocol' in tomcat_tls
+    assert 'certificateFile' in tomcat_tls
+    assert 'certificateKeyFile' in tomcat_tls
+    assert '/poc-runtime/ca/companion-ca.pem' in tomcat_tls
+    assert '/poc-runtime/ca/guacamole-key.pem' in tomcat_tls
+    assert "parameter.guacd-host=guacd" in prepare
+    assert "parameter.guacd-port=4822" in prepare
+    assert "subjectAltName=DNS:companion,IP:127.0.0.1" in prepare
+    assert '"active":false' not in cleanup
+    assert "--cacert" in cleanup and "-k" not in cleanup
+    assert "https://127.0.0.1:8443/v1/browser/handoff" in runbook
+    assert "https://127.0.0.1:8184/guacamole" in runbook
+
+
+def test_builder_and_validator_have_v04_complete_archive_contract() -> None:
+    root = Path(__file__).parents[2] / "deploy/p2-003/fe012-04-poc"
+    builder = (root / "tools/build-poc-package.ps1").read_text(encoding="utf-8")
+    validator = (root / "validator/fe012_04_validator.py").read_text(encoding="utf-8")
+    assert "v0.4.0" in builder
+    assert "--no-cache" in builder
+    assert "src/main" in builder and "src/test" in builder
+    assert "canonical" in builder.lower()
+    assert 'runtime_image_count_contract = "runtime-image-count=4"' in validator
+
+
+def test_rollback_remove_data_removes_opaque_lease_directories() -> None:
+    rollback = (
+        Path(__file__).parents[2] / "deploy/p2-003/fe012-04-poc/scripts/rollback.sh"
+    ).read_text(encoding="utf-8")
+    assert "rmdir -- \"${lease}\"" in rollback
+    assert "lease directories removed" in rollback

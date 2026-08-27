@@ -7,8 +7,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $package = (Resolve-Path -LiteralPath $PackagePath).Path
 if ([IO.Path]::GetExtension($package) -ne '.zip') { throw 'POC package must be a ZIP' }
-if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY-v0\.3\.0') {
-    throw 'POC package must be the v0.3.0 POC-NON-DELIVERY package'
+if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY-v0\.4\.0') {
+    throw 'POC package must be the v0.4.0 POC-NON-DELIVERY package'
 }
 
 Add-Type -AssemblyName System.IO.Compression
@@ -142,15 +142,20 @@ try {
             'docker-compose.yml', 'companion/Dockerfile', 'scripts/common.sh', 'scripts/prepare.sh',
             'scripts/preflight.sh', 'scripts/deploy.sh', 'scripts/status.sh', 'scripts/rollback.sh',
             'scripts/cleanup.sh', 'scripts/cleanup-leases.sh', 'scripts/validate.sh', 'scripts/collect-evidence.sh',
-            'scripts/load-images.sh', 'scripts/guacamole-entrypoint.sh', 'validator/fe012_04_validator.py',
-            'templates/POC-12-FIELDS.template.md', 'tools/validate-poc-package.ps1',
+            'scripts/load-images.sh', 'scripts/guacamole-entrypoint.sh', 'scripts/tomcat-tls-entrypoint.sh',
+            'validator/fe012_04_validator.py',
+            'templates/POC-12-FIELDS.template.md', 'tools/canonicalize_docker_archive.py',
+            'tools/validate-poc-package.ps1',
             'tools/build-poc-package.ps1', 'runtime/extension/remote-ops-fe012-04-poc.jar',
             'runtime/catalog/.keep', 'runtime/secrets/.keep', 'runtime/ca/.keep',
             'runtime/audit/.keep', 'runtime/transfer/.keep', 'runtime/input/.keep',
             'runtime/input/README.txt', 'SOURCE-COMMIT.txt', 'POC-STATUS.txt',
             'MANIFEST-SHA256.txt', 'images/IMAGE-MANIFEST.txt',
-            'images/remote-ops-fe012-04-poc-companion.tar',
-            'source/gateway/app/poc/companion.py', 'source/gateway/tests/test_fe012_04_companion.py'
+            'images/remote-ops-fe012-04-poc-images.tar',
+            'source/gateway/app/poc/companion.py', 'source/gateway/tests/test_fe012_04_companion.py',
+            'source/gateway/guacamole-extension/production/src/main/java/org/apache/guacamole/remoteops/ExtensionGateway.java',
+            'source/gateway/guacamole-extension/production/src/test/java/org/apache/guacamole/remoteops/ConnectionCatalogTest.java',
+            'source/gateway/guacamole-extension/production/src/test/java/org/apache/guacamole/remoteops/poc/Fe01204TransferProtocolRegressionTest.java'
         )) { [void](Get-Entry $archive $required) }
 
         foreach ($entry in $entries) {
@@ -213,12 +218,31 @@ try {
     finally { $jar.Dispose() }
     $imageManifestPath = Join-Path $stage 'images/IMAGE-MANIFEST.txt'
     $imageManifest = Decode-Utf8 ([IO.File]::ReadAllBytes($imageManifestPath)) 'images/IMAGE-MANIFEST.txt' $true
+    if ($imageManifest -notmatch '(?m)^format=fe012-04-poc-image-manifest-v0\.4$') {
+        Fail 'IMAGE-MANIFEST format is not v0.4'
+    }
+    if ($imageManifest -notmatch '(?m)^archive-format=canonical-docker-save-v1$') {
+        Fail 'runtime image archive format is not canonical-docker-save-v1'
+    }
+    if ($imageManifest -notmatch '(?m)^runtime-image-count=4$') {
+        Fail 'runtime image manifest must contain exactly four images'
+    }
+    if ($imageManifest -notmatch '(?m)^reproducibility=two-no-cache-companion-builds-and-two-canonical-staging-archives$') {
+        Fail 'runtime image reproducibility contract is missing'
+    }
     $companionNameMatch = [regex]::Match($imageManifest, '(?m)^companion-image=([^\r\n]+)$')
     if (-not $companionNameMatch.Success -or $companionNameMatch.Groups[1].Value -notmatch '^[A-Za-z0-9./:_-]+$') {
         Fail 'companion image name is missing or invalid'
     }
     $companionDigestMatch = [regex]::Match($imageManifest, '(?m)^companion-image-digest=(sha256:[0-9a-f]{64})$')
     if (-not $companionDigestMatch.Success) { Fail 'companion image digest missing' }
+    foreach ($reproKey in @('companion-repro-image-digest-1', 'companion-repro-image-digest-2')) {
+        if ($imageManifest -notmatch "(?m)^${reproKey}=sha256:[0-9a-f]{64}$") {
+            Fail "${reproKey} is missing"
+        }
+        $reproValue = [regex]::Match($imageManifest, "(?m)^${reproKey}=(sha256:[0-9a-f]{64})$").Groups[1].Value
+        if ($reproValue -cne $companionDigestMatch.Groups[1].Value) { Fail 'companion no-cache image IDs differ' }
+    }
     if ($imageManifest -notmatch '(?m)^maven-image=maven:3\.9-eclipse-temurin-8@sha256:[0-9a-f]{64}$') { Fail 'Maven image is not digest pinned' }
     if ($imageManifest -notmatch '(?m)^python-image=python:3\.12-alpine@sha256:[0-9a-f]{64}$') { Fail 'Python image is not digest pinned' }
     foreach ($imageKey in @('guacamole-image', 'guacd-image', 'mysql-image')) {
@@ -234,14 +258,29 @@ try {
     if (-not $envCompanionDigest.Success -or $envCompanionDigest.Groups[1].Value -cne $companionDigestMatch.Groups[1].Value) {
         Fail 'companion image digest does not match IMAGE-MANIFEST.txt'
     }
-    $tarDigestMatch = [regex]::Match($imageManifest, '(?m)^companion-tar-sha256=([0-9a-f]{64})$')
-    if (-not $tarDigestMatch.Success) { Fail 'companion image tar digest missing' }
-    $tarHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $stage 'images/remote-ops-fe012-04-poc-companion.tar')).Hash.ToLowerInvariant()
-    if ($tarHash -ne $tarDigestMatch.Groups[1].Value) { Fail 'companion image tar digest mismatch' }
+    if ($names -contains 'images/remote-ops-fe012-04-poc-companion.tar') {
+        Fail 'stale companion-only image tar is present'
+    }
+    $tarDigestMatch = [regex]::Match($imageManifest, '(?m)^runtime-archive-sha256=([0-9a-f]{64})$')
+    if (-not $tarDigestMatch.Success) { Fail 'runtime image archive digest missing' }
+    if ($imageManifest -notmatch '(?m)^runtime-archive-file=remote-ops-fe012-04-poc-images\.tar$') {
+        Fail 'runtime image archive filename is not fixed'
+    }
+    $tarPath = Join-Path $stage 'images/remote-ops-fe012-04-poc-images.tar'
+    $tarHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $tarPath).Hash.ToLowerInvariant()
+    if ($tarHash -ne $tarDigestMatch.Groups[1].Value) { Fail 'runtime image archive digest mismatch' }
+    foreach ($imageKey in @('GUACAMOLE', 'GUACD', 'MYSQL')) {
+        $name = [regex]::Match($envText, "(?m)^FE012_04_POC_${imageKey}_IMAGE=([^\r\n]+)$").Groups[1].Value
+        $digest = [regex]::Match($envText, "(?m)^FE012_04_POC_${imageKey}_IMAGE_DIGEST=(sha256:[0-9a-f]{64})$").Groups[1].Value
+        $manifestKey = $imageKey.ToLowerInvariant() + '-image'
+        if ($imageManifest -notmatch "(?m)^${manifestKey}=" + [regex]::Escape("${name}@${digest}") + '$') {
+            Fail "${manifestKey} does not match .env.example"
+        }
+    }
 
     Assert-Manifest $stage
     Write-Output 'RESULT: PASS'
-    Write-Output 'REASON: v0.3 fixed ZIP metadata/order, strict text, placeholder-only runtime, image binding, Manifest and POC JAR verified'
+    Write-Output 'REASON: v0.4 fixed ZIP metadata/order, strict text, placeholder-only runtime, complete source, four-image archive, Manifest and POC JAR verified'
 }
 finally {
     if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }

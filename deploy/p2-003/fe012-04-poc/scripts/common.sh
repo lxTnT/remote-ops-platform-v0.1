@@ -97,8 +97,10 @@ assert_runtime_paths() {
     FE012_04_POC_AUDIT_HOST_PATH \
     FE012_04_POC_TRANSFER_ROOT_HOST_PATH \
     FE012_04_POC_REDEEM_SECRET_HOST_PATH \
+    FE012_04_POC_ACTIVITY_SECRET_HOST_PATH \
     FE012_04_POC_REDEEM_CA_HOST_PATH \
-    FE012_04_POC_COMPANION_TLS_KEY_HOST_PATH; do
+    FE012_04_POC_COMPANION_TLS_KEY_HOST_PATH \
+    FE012_04_POC_GUACAMOLE_TLS_KEY_HOST_PATH; do
     path="$(runtime_path "${key}" "$(env_value "${key}")")"
     case "${key}" in
       FE012_04_POC_TRANSFER_ROOT_HOST_PATH) [[ -d "${path}" ]] || fail "${key} is not a directory" ;;

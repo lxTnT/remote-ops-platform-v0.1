@@ -48,8 +48,10 @@ remove_generated_runtime() {
     "${runtime_root}/secrets/mysql_password" \
     "${runtime_root}/secrets/mysql_root_password" \
     "${runtime_root}/secrets/poc_redeem_secret" \
+    "${runtime_root}/secrets/poc_activity_secret" \
     "${runtime_root}/ca/companion-ca.pem" \
     "${runtime_root}/ca/companion-key.pem" \
+    "${runtime_root}/ca/guacamole-key.pem" \
     "${runtime_root}/audit/audit.jsonl" \
     "${runtime_root}/input/rdp_host" \
     "${runtime_root}/input/rdp_username" \
@@ -60,6 +62,7 @@ remove_generated_runtime() {
   while IFS= read -r -d '' lease; do
     [[ ! -L "${lease}" ]] || fail 'transfer lease is a symlink'
     remove_lease_contents "${lease}"
+    rmdir -- "${lease}" || fail 'failed to remove opaque lease directory'
   done < <(find "${runtime_root}/transfer" -mindepth 1 -maxdepth 1 -type d -print0)
 }
 
@@ -69,6 +72,7 @@ case "${1:-}" in
     printf 'RESULT: PASS\nREASON: isolated containers and networks stopped; runtime and named POC volume retained\n'
     ;;
   --remove-data)
+    [[ "$(id -u)" -eq 0 ]] || fail 'rollback --remove-data must run as root'
     [[ "${CONFIRM_FE012_04_REMOVE_DATA:-}" == 'REMOVE-FE012-04-POC-DATA' ]] \
       || fail 'set the exact confirmation variable to remove POC data'
     export_value="$(audit_export_value)"
@@ -83,7 +87,7 @@ case "${1:-}" in
     trap - EXIT
     compose down --remove-orphans --volumes
     remove_generated_runtime
-    printf 'RESULT: PASS\nREASON: POC containers/volume stopped, audit exported, generated runtime contents removed, lease directories retained\nAUDIT_EXPORT=%s\n' "${export_path}"
+    printf 'RESULT: PASS\nREASON: POC containers/volume stopped, audit exported, generated runtime contents and opaque lease directories removed\nAUDIT_EXPORT=%s\n' "${export_path}"
     ;;
   *)
     printf 'RESULT: PASS\nACTION: DRY_RUN\nREASON: no changes made; use --stop or explicitly confirmed --remove-data\n'

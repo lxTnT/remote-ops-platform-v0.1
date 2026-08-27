@@ -9,9 +9,15 @@ $pocRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $pocRoot '..\..\..')).Path
 $productionRelative = 'gateway\guacamole-extension\production'
 $jarName = 'remote-ops-fe012-04-poc.jar'
-$zipName = 'FE-012-04-POC-NON-DELIVERY-v0.3.0.zip'
+$zipName = 'FE-012-04-POC-NON-DELIVERY-v0.4.0.zip'
 $mavenImage = 'maven:3.9-eclipse-temurin-8@sha256:b595d84453cef0567168b65c0566743114a6a47d2ad7e7a712a20cf4f4555fd4'
-$companionImageName = 'remote-ops-fe012-04-poc-companion:v0.3.0'
+$pythonImage = 'python:3.12-alpine@sha256:d09d15e60962ca365d1cd544a48773bac9d33f2fb1b00f2aa0deec78ade7dc31'
+$guacamoleImage = 'guacamole/guacamole@sha256:f344085e618bb05e22b964b0208dbd06d3468275bac70206f93805245e067b40'
+$guacdImage = 'guacamole/guacd@sha256:8974eaa9ba32f713daf311e7cc8cd7e4cdfba1edea39eed75524e78ef4b08f4f'
+$mysqlImage = 'mysql@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b'
+$companionImageName = 'remote-ops-fe012-04-poc-companion:v0.4.0'
+$companionReproImageOne = 'remote-ops-fe012-04-poc-companion:v0.4.0-repro-1'
+$companionReproImageTwo = 'remote-ops-fe012-04-poc-companion:v0.4.0-repro-2'
 $lf = [string][char]10
 
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
@@ -46,12 +52,8 @@ function New-FixedSourceArchive([string]$SourceCommit, [string]$ArchivePath) {
         'gateway/tests/test_fe012_04_file_transfer_poc.py',
         'gateway/tests/test_fe012_04_companion.py',
         'gateway/guacamole-extension/production/pom.xml',
-        'gateway/guacamole-extension/production/src/main/java/org/apache/guacamole/remoteops/poc',
-        'gateway/guacamole-extension/production/src/main/java/org/apache/guacamole/remoteops/ConnectionCatalog.java',
-        'gateway/guacamole-extension/production/src/main/java/org/apache/guacamole/remoteops/CookieClaims.java',
-        'gateway/guacamole-extension/production/src/main/resources/guac-manifest-fe012-04-poc.json',
-        'gateway/guacamole-extension/production/src/main/resources/guac-manifest.json',
-        'gateway/guacamole-extension/production/src/test/java/org/apache/guacamole/remoteops/poc'
+        'gateway/guacamole-extension/production/src/main',
+        'gateway/guacamole-extension/production/src/test'
     )
     $gitArgs = @('archive', '--format=zip', "--output=$ArchivePath", $SourceCommit, '--') + $paths
     & git -C $repoRoot @gitArgs
@@ -78,6 +80,33 @@ function Invoke-Maven([string]$ProductionRoot, [bool]$PocProfile, [string]$Sourc
         if ($PocProfile) { Fail 'Docker Maven POC profile build failed' }
         Fail 'Docker Maven default build failed'
     }
+}
+
+function Assert-CompleteMavenTests([string]$ProductionRoot, [string]$ProfileLabel) {
+    $reportRoot = Join-Path $ProductionRoot 'target\surefire-reports'
+    $reports = @(Get-ChildItem -LiteralPath $reportRoot -Filter '*.txt' -File -ErrorAction SilentlyContinue)
+    if ($reports.Count -eq 0) { Fail "${ProfileLabel} Maven Surefire reports are missing" }
+    $total = 0
+    foreach ($report in $reports) {
+        $text = [IO.File]::ReadAllText($report.FullName)
+        $match = [regex]::Match($text, 'Tests run: (\d+), Failures: (\d+), Errors: (\d+), Skipped: (\d+)')
+        if ($match.Success) { $total += [int]$match.Groups[1].Value }
+    }
+    if ($total -lt 52) {
+        Fail "${ProfileLabel} Maven test count $total is below complete-suite minimum 52"
+    }
+    foreach ($className in @(
+        'ConnectionCatalogTest', 'CookieClaimsTest', 'JsonCodecTest',
+        'Fe01204FileTransferPocTest', 'Fe01204JsonCodecTest',
+        'Fe01204RuntimeSettingsTest', 'Fe01204TransferProtocolRegressionTest',
+        'ProductionTunnelEventListenerTest', 'SessionRevocationMonitorTest',
+        'SessionStatusSchedulerTest'
+    )) {
+        if (@($reports | Where-Object { $_.BaseName -like "*$className" }).Count -eq 0) {
+            Fail "${ProfileLabel} Maven test class is missing from Surefire reports: $className"
+        }
+    }
+    Write-Output "MAVEN_TESTS_${ProfileLabel.ToUpperInvariant()}=$total"
 }
 
 function Get-ImageId([string]$Image) {
@@ -205,6 +234,7 @@ try {
     $pocSourceRoot = Join-Path $sourceRoot 'deploy\p2-003\fe012-04-poc'
 
     Invoke-Maven $productionRoot $true $sourceCommit
+    Assert-CompleteMavenTests $productionRoot 'poc'
     $pocJar = Join-Path $productionRoot 'target\remote-ops-guacamole-extension-0.1.0.jar'
     if (-not (Test-Path -LiteralPath $pocJar -PathType Leaf)) { Fail 'POC Maven JAR is missing' }
     Assert-PocJar $pocJar $sourceCommit
@@ -212,6 +242,7 @@ try {
     Copy-BinaryEntry $pocJar $pocJarScratch
 
     Invoke-Maven $productionRoot $false $sourceCommit
+    Assert-CompleteMavenTests $productionRoot 'default'
     $defaultJar = Join-Path $productionRoot 'target\remote-ops-guacamole-extension-0.1.0.jar'
     if (-not (Test-Path -LiteralPath $defaultJar -PathType Leaf)) { Fail 'default Maven JAR is missing' }
     Assert-DefaultJar $defaultJar $sourceCommit
@@ -222,8 +253,10 @@ try {
         'scripts/preflight.sh', 'scripts/deploy.sh', 'scripts/status.sh', 'scripts/rollback.sh',
         'scripts/cleanup.sh', 'scripts/cleanup-leases.sh', 'scripts/validate.sh',
         'scripts/collect-evidence.sh', 'scripts/load-images.sh', 'scripts/guacamole-entrypoint.sh',
+        'scripts/tomcat-tls-entrypoint.sh',
         'validator/fe012_04_validator.py', 'templates/POC-12-FIELDS.template.md',
-        'tools/validate-poc-package.ps1', 'tools/build-poc-package.ps1'
+        'tools/canonicalize_docker_archive.py', 'tools/validate-poc-package.ps1',
+        'tools/build-poc-package.ps1'
     )
     foreach ($relative in $packageFiles) {
         Copy-TextEntry (Join-Path $pocSourceRoot ($relative -replace '/', '\')) `
@@ -241,24 +274,12 @@ try {
     }
     Copy-TextEntry (Join-Path $productionRoot 'pom.xml') `
         (Join-Path $stage 'source/gateway/guacamole-extension/production/pom.xml')
-    foreach ($folder in @(
-        'src\main\java\org\apache\guacamole\remoteops\poc',
-        'src\test\java\org\apache\guacamole\remoteops\poc'
-    )) {
-        foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $productionRoot $folder) -File | Sort-Object FullName)) {
+    foreach ($folder in @('src\main', 'src\test')) {
+        foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $productionRoot $folder) -Recurse -File | Sort-Object FullName)) {
             $relative = 'source/gateway/guacamole-extension/production/' +
                 $file.FullName.Substring($productionRoot.Length + 1).Replace('\', '/')
             Copy-TextEntry $file.FullName (Join-Path $stage ($relative -replace '/', '\'))
         }
-    }
-    foreach ($relative in @(
-        'src/main/java/org/apache/guacamole/remoteops/ConnectionCatalog.java',
-        'src/main/java/org/apache/guacamole/remoteops/CookieClaims.java',
-        'src/main/resources/guac-manifest-fe012-04-poc.json',
-        'src/main/resources/guac-manifest.json'
-    )) {
-        Copy-TextEntry (Join-Path $productionRoot ($relative -replace '/', '\')) `
-            (Join-Path $stage (('source/gateway/guacamole-extension/production/' + $relative) -replace '/', '\'))
     }
 
     Copy-BinaryEntry $pocJarScratch (Join-Path $stage ('runtime/extension/' + $jarName -replace '/', '\'))
@@ -271,17 +292,38 @@ try {
     Write-TextFile (Join-Path $stage 'SOURCE-COMMIT.txt') $sourceCommit
     Write-TextFile (Join-Path $stage 'POC-STATUS.txt') "POC ONLY / NON-DELIVERY / SOURCE-COMMIT=$sourceCommit / COMPANY=PENDING"
 
-    & docker image inspect 'python:3.12-alpine@sha256:d09d15e60962ca365d1cd544a48773bac9d33f2fb1b00f2aa0deec78ade7dc31' *> $null
-    if ($LASTEXITCODE -ne 0) { Fail 'fixed Python base image is unavailable' }
-    $dockerBuild = @(
-        'build', '--platform', 'linux/amd64', '--pull=false',
-        '--provenance=false', '--sbom=false',
-        '--tag', $companionImageName,
-        '--file', (Join-Path $stage 'companion\Dockerfile'), $stage
-    )
-    & docker @dockerBuild
-    if ($LASTEXITCODE -ne 0) { Fail 'fixed Python companion image build failed' }
+    foreach ($fixedImage in @($mavenImage, $pythonImage, $guacamoleImage, $guacdImage, $mysqlImage)) {
+        & docker image inspect $fixedImage *> $null
+        if ($LASTEXITCODE -ne 0) { Fail "fixed image is unavailable: $fixedImage" }
+        $platform = (& docker image inspect --format='{{.Os}}/{{.Architecture}}' $fixedImage).Trim()
+        if ($LASTEXITCODE -ne 0 -or $platform -ne 'linux/amd64') {
+            Fail "fixed image is not linux/amd64: $fixedImage"
+        }
+    }
+    if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
+        Fail 'Python is required to canonicalize the Docker archive'
+    }
+    # Build the exact source context twice without cache.  The image ID must
+    # match; a cache-dependent or timestamped image fails closed here.
+    foreach ($buildTag in @($companionReproImageOne, $companionReproImageTwo)) {
+        $dockerBuild = @(
+            'build', '--platform', 'linux/amd64', '--pull=false', '--no-cache',
+            '--provenance=false', '--sbom=false',
+            '--tag', $buildTag,
+            '--file', (Join-Path $stage 'companion\Dockerfile'), $stage
+        )
+        & docker @dockerBuild
+        if ($LASTEXITCODE -ne 0) { Fail "fixed Python companion image build failed: $buildTag" }
+    }
+    $companionImageIdOne = Get-ImageId $companionReproImageOne
+    $companionImageIdTwo = Get-ImageId $companionReproImageTwo
+    if ($companionImageIdOne -cne $companionImageIdTwo) {
+        Fail "no-cache companion image IDs differ: $companionImageIdOne / $companionImageIdTwo"
+    }
+    & docker image tag $companionReproImageTwo $companionImageName
+    if ($LASTEXITCODE -ne 0) { Fail 'could not assign the fixed companion image name' }
     $companionImageId = Get-ImageId $companionImageName
+    if ($companionImageId -cne $companionImageIdTwo) { Fail 'companion image tag changed its image ID' }
     $companionDigest = $companionImageId.Substring(7)
     $envPath = Join-Path $stage '.env.example'
     $envText = [IO.File]::ReadAllText($envPath, (New-Object Text.UTF8Encoding($false, $true)) )
@@ -292,21 +334,53 @@ try {
 
     $imageDirectory = Join-Path $stage 'images'
     New-Item -ItemType Directory -Path $imageDirectory -Force | Out-Null
-    $imageTar = Join-Path $imageDirectory 'remote-ops-fe012-04-poc-companion.tar'
-    & docker save --output $imageTar $companionImageName
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $imageTar -PathType Leaf)) {
-        Fail 'companion image export failed'
+    $rawImageTarOne = Join-Path $buildScratch 'runtime-images-1.raw.tar'
+    $rawImageTarTwo = Join-Path $buildScratch 'runtime-images-2.raw.tar'
+    $canonicalImageTarOne = Join-Path $buildScratch 'runtime-images-1.canonical.tar'
+    $canonicalImageTarTwo = Join-Path $buildScratch 'runtime-images-2.canonical.tar'
+    $runtimeImageRefs = @(
+        $guacamoleImage, $guacdImage, $mysqlImage,
+        "$companionImageName@$companionImageId"
+    )
+    foreach ($rawTar in @($rawImageTarOne, $rawImageTarTwo)) {
+        & docker save --output $rawTar @runtimeImageRefs
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $rawTar -PathType Leaf)) {
+            Fail "runtime image export failed: $rawTar"
+        }
     }
+    foreach ($pair in @(
+        @($rawImageTarOne, $canonicalImageTarOne),
+        @($rawImageTarTwo, $canonicalImageTarTwo)
+    )) {
+        & python (Join-Path $stage 'tools\canonicalize_docker_archive.py') $pair[0] $pair[1]
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $pair[1] -PathType Leaf)) {
+            Fail "could not canonicalize runtime image archive: $($pair[1])"
+        }
+    }
+    $canonicalHashOne = (Get-FileHash -Algorithm SHA256 -LiteralPath $canonicalImageTarOne).Hash.ToLowerInvariant()
+    $canonicalHashTwo = (Get-FileHash -Algorithm SHA256 -LiteralPath $canonicalImageTarTwo).Hash.ToLowerInvariant()
+    if ($canonicalHashOne -cne $canonicalHashTwo) {
+        Fail "canonical runtime image archives differ: $canonicalHashOne / $canonicalHashTwo"
+    }
+    $imageTar = Join-Path $imageDirectory 'remote-ops-fe012-04-poc-images.tar'
+    Copy-BinaryEntry $canonicalImageTarTwo $imageTar
     $imageTarHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $imageTar).Hash.ToLowerInvariant()
     $imageManifest = @(
+        'format=fe012-04-poc-image-manifest-v0.4',
+        'archive-format=canonical-docker-save-v1',
+        'runtime-image-count=4',
+        'reproducibility=two-no-cache-companion-builds-and-two-canonical-staging-archives',
+        "companion-repro-image-digest-1=$companionImageIdOne",
+        "companion-repro-image-digest-2=$companionImageIdTwo",
         "companion-image=$companionImageName",
         "companion-image-digest=$companionImageId",
-        "companion-tar-sha256=$imageTarHash",
+        "guacamole-image=$guacamoleImage",
+        "guacd-image=$guacdImage",
+        "mysql-image=$mysqlImage",
+        "runtime-archive-file=remote-ops-fe012-04-poc-images.tar",
+        "runtime-archive-sha256=$imageTarHash",
         "maven-image=$mavenImage",
-        'python-image=python:3.12-alpine@sha256:d09d15e60962ca365d1cd544a48773bac9d33f2fb1b00f2aa0deec78ade7dc31',
-        'guacamole-image=guacamole/guacamole@sha256:f344085e618bb05e22b964b0208dbd06d3468275bac70206f93805245e067b40',
-        'guacd-image=guacamole/guacd@sha256:8974eaa9ba32f713daf311e7cc8cd7e4cdfba1edea39eed75524e78ef4b08f4f',
-        'mysql-image=mysql@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b'
+        "python-image=$pythonImage"
     ) -join $lf
     Write-TextFile (Join-Path $imageDirectory 'IMAGE-MANIFEST.txt') ($imageManifest + $lf)
 

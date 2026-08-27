@@ -9,6 +9,8 @@ require_command openssl
 require_command install
 require_command stat
 require_command awk
+require_command cmp
+[[ "$(id -u)" -eq 0 ]] || fail 'prepare.sh must run as root to establish fixed runtime ownership'
 load_runtime_paths
 
 runtime_dir="${runtime_root}"
@@ -18,6 +20,14 @@ ca_dir="${runtime_dir}/ca"
 audit_dir="${runtime_dir}/audit"
 transfer_root="${runtime_dir}/transfer"
 input_root="$(runtime_path FE012_04_POC_INPUT_ROOT_HOST_PATH "$(env_value FE012_04_POC_INPUT_ROOT_HOST_PATH)")"
+guacd_uid="$(env_value FE012_04_POC_GUACD_UID)"
+guacd_gid="$(env_value FE012_04_POC_GUACD_GID)"
+guacamole_uid="$(env_value FE012_04_POC_GUACAMOLE_UID)"
+guacamole_gid="$(env_value FE012_04_POC_GUACAMOLE_GID)"
+[[ "${guacd_uid}" =~ ^[0-9]+$ && "${guacd_gid}" =~ ^[0-9]+$ ]] \
+  || fail 'guacd UID/GID must be numeric'
+[[ "${guacamole_uid}" =~ ^[0-9]+$ && "${guacamole_gid}" =~ ^[0-9]+$ ]] \
+  || fail 'Guacamole UID/GID must be numeric'
 
 for path in "${catalog_dir}" "${secret_dir}" "${ca_dir}" "${audit_dir}" "${transfer_root}"; do
   [[ -d "${path}" && ! -L "${path}" ]] || fail "runtime directory is not a real directory: ${path}"
@@ -92,6 +102,17 @@ write_random_secret() {
 write_random_secret "${secret_dir}/mysql_password"
 write_random_secret "${secret_dir}/mysql_root_password"
 write_random_secret "${secret_dir}/poc_redeem_secret"
+write_random_secret "${secret_dir}/poc_activity_secret"
+
+assert_tls_names() {
+  local san
+  san="$(openssl x509 -in "${ca_dir}/companion-ca.pem" -noout -ext subjectAltName 2>/dev/null)" \
+    || fail 'TLS certificate SAN extension is unavailable'
+  grep -Eq 'DNS:companion' <<<"${san}" \
+    || fail 'TLS certificate must contain DNS:companion SAN'
+  grep -Eq 'IP Address:127\.0\.0\.1' <<<"${san}" \
+    || fail 'TLS certificate must contain IP:127.0.0.1 SAN'
+}
 
 for key_file in "${ca_dir}/companion-ca.pem" "${ca_dir}/companion-key.pem"; do
   [[ ! -L "${key_file}" ]] || fail "TLS path is a symlink: ${key_file}"
@@ -111,7 +132,7 @@ else
     -keyout "${tls_tmp}/companion-key.pem" \
     -out "${tls_tmp}/companion-ca.pem" \
     -subj '/CN=companion' \
-    -addext 'subjectAltName=DNS:companion' >/dev/null 2>&1 \
+    -addext 'subjectAltName=DNS:companion,IP:127.0.0.1' >/dev/null 2>&1 \
     || fail 'CSPRNG TLS certificate generation failed'
   chmod 0600 "${tls_tmp}/companion-key.pem"
   chmod 0644 "${tls_tmp}/companion-ca.pem"
@@ -120,6 +141,26 @@ else
   rmdir -- "${tls_tmp}"
   trap - RETURN
 fi
+assert_tls_names
+
+guacamole_key_path="${ca_dir}/guacamole-key.pem"
+if [[ -e "${guacamole_key_path}" ]]; then
+  [[ -f "${guacamole_key_path}" && ! -L "${guacamole_key_path}" ]] \
+    || fail 'Guacamole TLS private key is not a regular file'
+  cmp -s "${ca_dir}/companion-key.pem" "${guacamole_key_path}" \
+    || fail 'Guacamole TLS key does not match the companion key'
+else
+  guacamole_key_tmp="$(mktemp "${ca_dir}/.guacamole-key.XXXXXX")"
+  trap 'rm -f -- "${guacamole_key_tmp}"' RETURN
+  install -m 0600 "${ca_dir}/companion-key.pem" "${guacamole_key_tmp}"
+  mv -- "${guacamole_key_tmp}" "${guacamole_key_path}"
+  trap - RETURN
+fi
+chmod 0600 "${ca_dir}/companion-key.pem" "${guacamole_key_path}"
+if [[ "$(id -u)" -eq 0 ]]; then
+  chown "${guacd_uid}:${guacd_gid}" "${ca_dir}/companion-key.pem"
+  chown "${guacamole_uid}:${guacamole_gid}" "${guacamole_key_path}"
+fi
 
 catalog_path="${catalog_dir}/connection-catalog.properties"
 catalog_tmp="$(mktemp "${catalog_path}.tmp.XXXXXX")"
@@ -127,6 +168,8 @@ trap 'rm -f -- "${catalog_tmp}"' RETURN
 umask 077
 {
   printf 'connection.poc-connection.protocol=rdp\n'
+  printf 'connection.poc-connection.parameter.guacd-host=guacd\n'
+  printf 'connection.poc-connection.parameter.guacd-port=4822\n'
   printf 'connection.poc-connection.parameter.hostname=%s\n' "$(escape_property "${rdp_host}")"
   printf 'connection.poc-connection.parameter.username=%s\n' "$(escape_property "${rdp_username}")"
   printf 'connection.poc-connection.parameter.password=%s\n' "$(escape_property "${rdp_password}")"
@@ -134,15 +177,15 @@ umask 077
 chmod 0600 "${catalog_tmp}"
 mv -f -- "${catalog_tmp}" "${catalog_path}"
 trap - RETURN
-chmod 0644 "${catalog_path}"
+chown "${guacamole_uid}:${guacamole_gid}" "${catalog_path}"
+chmod 0400 "${catalog_path}"
 
 [[ ! -L "${audit_dir}" && ! -L "${audit_dir}/audit.jsonl" ]] \
   || fail 'audit path is a symlink'
 touch "${audit_dir}/audit.jsonl"
 chmod 0660 "${audit_dir}/audit.jsonl"
 if [[ "$(id -u)" -eq 0 ]]; then
-  chown "$(env_value FE012_04_POC_GUACD_UID):$(env_value FE012_04_POC_GUACD_GID)" \
-    "${audit_dir}/audit.jsonl"
+  chown "${guacd_uid}:${guacd_gid}" "${audit_dir}/audit.jsonl"
 fi
 
 # The transfer parent is immutable to guacd. A small pool of opaque lease
@@ -164,9 +207,9 @@ while IFS= read -r -d '' lease; do
   [[ ! -L "${lease}" && -d "${lease}" ]] || fail 'lease directory is not real'
   name="$(basename "${lease}")"
   [[ "${name}" =~ ^[A-Za-z0-9_-]{24,64}$ ]] || fail 'lease directory name is not opaque'
-  chmod 0700 "${lease}"
+  chmod 0750 "${lease}"
   if [[ "$(id -u)" -eq 0 ]]; then
-    chown "$(env_value FE012_04_POC_GUACD_UID):$(env_value FE012_04_POC_GUACD_GID)" "${lease}"
+    chown "${guacd_uid}:${guacd_gid}" "${lease}"
   fi
   lease_count=$((lease_count + 1))
 done < <(find "${transfer_root}" -mindepth 1 -maxdepth 1 -type d -print0)
@@ -176,9 +219,9 @@ while [[ "${lease_count}" -lt 8 ]]; do
   if [[ -e "${lease_path}" ]]; then
     continue
   fi
-  install -d -m 0700 "${lease_path}"
+  install -d -m 0750 "${lease_path}"
   if [[ "$(id -u)" -eq 0 ]]; then
-    chown "$(env_value FE012_04_POC_GUACD_UID):$(env_value FE012_04_POC_GUACD_GID)" "${lease_path}"
+    chown "${guacd_uid}:${guacd_gid}" "${lease_path}"
   fi
   lease_count=$((lease_count + 1))
 done

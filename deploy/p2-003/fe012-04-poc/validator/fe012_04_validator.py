@@ -15,6 +15,7 @@ import os
 import re
 import stat
 import sys
+import tarfile
 import zipfile
 from pathlib import Path
 
@@ -46,7 +47,12 @@ LOCAL_FIELDS = (
 POC_PROVIDER = "org.apache.guacamole.remoteops.poc.Fe01204AuthenticationProvider"
 POC_CLASS_PREFIX = "org/apache/guacamole/remoteops/poc/"
 POC_JAR_RELATIVE = Path("runtime/extension/remote-ops-fe012-04-poc.jar")
-SECRET_NAMES = ("mysql_password", "mysql_root_password", "poc_redeem_secret")
+SECRET_NAMES = (
+    "mysql_password",
+    "mysql_root_password",
+    "poc_redeem_secret",
+    "poc_activity_secret",
+)
 IMAGE_KEYS = ("GUACAMOLE", "GUACD", "MYSQL", "COMPANION")
 LEASE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{24,64}$")
 TEXT_SUFFIXES = {
@@ -160,6 +166,15 @@ def validate_compose(compose_path: Path) -> None:
         raise ValidationError("isolated companion build is missing")
     if "POC_BIND_HOST: 0.0.0.0" not in compose:
         raise ValidationError("companion bind contract is missing")
+    if not re.search(
+        r'user:\s*"\$\{FE012_04_POC_GUACAMOLE_UID:-1001\}:\$\{FE012_04_POC_GUACAMOLE_GID:-1001\}"',
+        compose,
+    ):
+        raise ValidationError("Guacamole UID/GID must be explicit")
+    if not re.search(r"group_add:\s*\n\s*- \"\$\{FE012_04_POC_GUACD_GID:-1000\}\"", compose):
+        raise ValidationError("Guacamole supplemental guacd group is missing")
+    if not re.search(r"secrets:\s*\n\s*- poc_redeem_secret\s*\n\s*- poc_activity_secret", compose):
+        raise ValidationError("companion Docker secret mounts are missing")
     if "REMOTE_OPS_POC_" in compose:
         raise ValidationError("legacy non-isolated Java environment name is present")
     required_environment = (
@@ -171,6 +186,8 @@ def validate_compose(compose_path: Path) -> None:
         "REMOTE_OPS_FE01204_POC_REDEEM_CA",
         "REMOTE_OPS_FE01204_POC_STATUS_ENDPOINT",
         "REMOTE_OPS_FE01204_POC_STATUS_POLL_MILLIS",
+        "REMOTE_OPS_FE01204_POC_ACTIVITY_SECRET",
+        "POC_ACTIVITY_SECRET_FILE",
     )
     if any(name not in compose for name in required_environment):
         raise ValidationError("Java POC runtime environment contract is incomplete")
@@ -181,12 +198,48 @@ def validate_compose(compose_path: Path) -> None:
             raise ValidationError(f"POC {environment_name.lower()} is not HTTPS")
     if "watcher" in compose.lower():
         raise ValidationError("filesystem watcher is not an exact event source")
+    if "GUACD_HOSTNAME: guacd" not in compose:
+        raise ValidationError("Compose guacd DNS binding is missing")
+    if "/v1/activity" not in compose or "poc_activity_secret" not in compose:
+        raise ValidationError("authenticated activity reporting contract is missing")
     if not re.search(r"target:\s*/poc-runtime/transfer\s*\n\s*read_only:\s*false", compose):
         raise ValidationError("guacd transfer bind is missing")
     if "no-new-privileges:true" not in compose or "cap_drop:" not in compose:
         raise ValidationError("container hardening contract is incomplete")
     if not re.search(r"entrypoint:\s*\n\s*- /bin/sh", compose):
         raise ValidationError("Guacamole wrapper is not invoked through /bin/sh")
+    if "600-fe01204-tls.sh" not in compose:
+        raise ValidationError("Guacamole HTTPS connector hook is not mounted")
+    if not re.search(
+        r"127\.0\.0\.1:\$\{FE012_04_POC_BIND_PORT:-8184\}:8443", compose
+    ):
+        raise ValidationError("Guacamole host binding must target internal HTTPS port 8443")
+    if re.search(r"127\.0\.0\.1:[^\n]*:8080", compose):
+        raise ValidationError("plain HTTP Guacamole host binding is forbidden")
+    if not re.search(
+        r"target:\s*/poc-runtime/ca/guacamole-key\.pem\s*\n\s*read_only:\s*true",
+        compose,
+    ):
+        raise ValidationError("Guacamole TLS private key mount is missing or writable")
+    if not re.search(
+        r"target:\s*/run/poc-tls/companion-key\.pem\s*\n\s*read_only:\s*true",
+        compose,
+    ):
+        raise ValidationError("companion TLS private key mount is missing or writable")
+    hook = compose_path.parent / "scripts" / "tomcat-tls-entrypoint.sh"
+    if not hook.is_file():
+        raise ValidationError("Guacamole HTTPS connector hook is missing")
+    hook_text = read_utf8(hook, strict_lines=True)
+    for required in (
+        'port=\\"8443\\"',
+        "Http11AprProtocol",
+        "certificateFile",
+        "/poc-runtime/ca/companion-ca.pem",
+        "certificateKeyFile",
+        "/poc-runtime/ca/guacamole-key.pem",
+    ):
+        if required not in hook_text:
+            raise ValidationError(f"Guacamole HTTPS connector hook is incomplete: {required}")
     if not re.search(r"pull_policy:\s*never", compose):
         raise ValidationError("offline image pull policy is missing")
     image_lines = [line for line in compose.splitlines() if re.match(r"\s*image:", line)]
@@ -200,7 +253,7 @@ def validate_compose(compose_path: Path) -> None:
         if re.search(r"^\s*source:.*\.\.[\\/]", line):
             raise ValidationError("traversing host bind path is forbidden")
     if re.search(
-        r"^\s*FE012_04_POC_(?:MYSQL_PASSWORD|MYSQL_ROOT_PASSWORD|REDEEM_SECRET)=",
+        r"^\s*FE012_04_POC_(?:MYSQL_PASSWORD|MYSQL_ROOT_PASSWORD|REDEEM_SECRET|ACTIVITY_SECRET)=",
         compose,
         re.MULTILINE,
     ):
@@ -234,6 +287,7 @@ def validate_runtime(runtime_root: Path) -> tuple[Path, str]:
         Path("audit/audit.jsonl"),
         Path("ca/companion-ca.pem"),
         Path("ca/companion-key.pem"),
+        Path("ca/guacamole-key.pem"),
         Path("input/rdp_host"),
         Path("input/rdp_username"),
         Path("input/rdp_password"),
@@ -250,6 +304,10 @@ def validate_runtime(runtime_root: Path) -> tuple[Path, str]:
     catalog = read_utf8(
         runtime_root / "catalog/connection-catalog.properties", strict_lines=True
     )
+    if "connection.poc-connection.parameter.guacd-host=guacd\n" not in catalog:
+        raise ValidationError("runtime catalog must bind guacd to Compose DNS name")
+    if "connection.poc-connection.parameter.guacd-port=4822\n" not in catalog:
+        raise ValidationError("runtime catalog must bind guacd TCP port 4822")
     if re.search(r"(?i)synthetic\.invalid|POC-FIXTURE|CHANGE-ME", catalog):
         raise ValidationError("runtime catalog contains fixture/synthetic input")
     host = read_utf8(runtime_root / "input/rdp_host", strict_lines=True).strip()
@@ -265,6 +323,14 @@ def validate_runtime(runtime_root: Path) -> tuple[Path, str]:
         transfer_stat = transfer.stat()
         if stat.S_IMODE(transfer_stat.st_mode) != 0o555 or transfer_stat.st_uid != 0:
             raise ValidationError("transfer root must be root-owned mode 0555")
+        if stat.S_IMODE((runtime_root / "catalog/connection-catalog.properties").stat().st_mode) != 0o400:
+            raise ValidationError("catalog must be mode 0400")
+        for key_name in ("companion-key.pem", "guacamole-key.pem"):
+            key_path = ca / key_name
+            if stat.S_IMODE(key_path.stat().st_mode) != 0o600:
+                raise ValidationError(f"{key_name} must be mode 0600")
+        if (ca / "companion-key.pem").read_bytes() != (ca / "guacamole-key.pem").read_bytes():
+            raise ValidationError("companion and Guacamole TLS keys do not match")
     leases: list[Path] = []
     for entry in transfer.iterdir():
         if entry.name == ".keep":
@@ -279,8 +345,8 @@ def validate_runtime(runtime_root: Path) -> tuple[Path, str]:
     for lease in leases:
         if not LEASE_PATTERN.fullmatch(lease.name) or not lease.is_dir() or lease.is_symlink():
             raise ValidationError("transfer root contains an invalid lease entry")
-        if os.name != "nt" and stat.S_IMODE(lease.stat().st_mode) != 0o700:
-            raise ValidationError("lease directory must be mode 0700")
+        if os.name != "nt" and stat.S_IMODE(lease.stat().st_mode) != 0o750:
+            raise ValidationError("lease directory must be mode 0750")
     jar = ensure_within(runtime_root, runtime_root / "extension/remote-ops-fe012-04-poc.jar", "POC JAR")
     if not jar.is_file():
         raise ValidationError("POC runtime JAR is not a file")
@@ -353,41 +419,142 @@ def validate_jar(jar_path: Path, source_commit: str) -> None:
 
 
 def validate_images(package_root: Path) -> None:
+    runtime_image_count_contract = "runtime-image-count=4"
     manifest = package_root / "images/IMAGE-MANIFEST.txt"
-    tarball = package_root / "images/remote-ops-fe012-04-poc-companion.tar"
+    tarball = package_root / "images/remote-ops-fe012-04-poc-images.tar"
+    old_tarball = package_root / "images/remote-ops-fe012-04-poc-companion.tar"
     text = read_utf8(manifest, strict_lines=True)
+    values: dict[str, str] = {}
+    for line in text.splitlines():
+        if "=" not in line:
+            raise ValidationError(f"invalid IMAGE-MANIFEST line: {line}")
+        key, value = line.split("=", 1)
+        if not re.fullmatch(r"[a-z0-9-]+", key) or not value or key in values:
+            raise ValidationError(f"invalid or duplicate IMAGE-MANIFEST key: {key}")
+        values[key] = value
+    if values.get("format") != "fe012-04-poc-image-manifest-v0.4":
+        raise ValidationError("IMAGE-MANIFEST format is not v0.4")
+    if values.get("archive-format") != "canonical-docker-save-v1":
+        raise ValidationError("runtime image archive format is not canonical-docker-save-v1")
+    if f"runtime-image-count={values.get('runtime-image-count', '')}" != runtime_image_count_contract:
+        raise ValidationError("runtime image count must be exactly four")
+    if values.get("reproducibility") != (
+        "two-no-cache-companion-builds-and-two-canonical-staging-archives"
+    ):
+        raise ValidationError("runtime image reproducibility contract is missing")
     companion = re.search(
-        r"(?m)^companion-image=([A-Za-z0-9./:_-]+)$", text
+        r"^([A-Za-z0-9./:_-]+)$", values.get("companion-image", "")
     )
     if companion is None:
         raise ValidationError("companion image name is missing")
     companion_digest = re.search(
-        r"(?m)^companion-image-digest=(sha256:[0-9a-f]{64})$", text
+        r"^(sha256:[0-9a-f]{64})$", values.get("companion-image-digest", "")
     )
     if companion_digest is None:
         raise ValidationError("companion image digest is missing")
-    if not re.search(r"(?m)^maven-image=maven:3\.9-eclipse-temurin-8@sha256:[0-9a-f]{64}$", text):
+    if values.get("companion-repro-image-digest-1") != values.get("companion-image-digest") \
+            or values.get("companion-repro-image-digest-2") != values.get("companion-image-digest"):
+        raise ValidationError("companion no-cache image IDs are not equal")
+    if not re.fullmatch(
+        r"maven:3\.9-eclipse-temurin-8@sha256:[0-9a-f]{64}",
+        values.get("maven-image", ""),
+    ):
         raise ValidationError("Maven builder image is not fixed to a digest")
-    if not re.search(r"(?m)^python-image=python:3\.12-alpine@sha256:[0-9a-f]{64}$", text):
+    if not re.fullmatch(
+        r"python:3\.12-alpine@sha256:[0-9a-f]{64}", values.get("python-image", "")
+    ):
         raise ValidationError("Python base image is not fixed to a digest")
-    for image_name in ("guacamole-image", "guacd-image", "mysql-image"):
-        if not re.search(
-            rf"(?m)^{image_name}=[A-Za-z0-9./:_-]+@sha256:[0-9a-f]{{64}}$", text
-        ):
+    runtime_refs = {
+        "guacamole-image": values.get("guacamole-image", ""),
+        "guacd-image": values.get("guacd-image", ""),
+        "mysql-image": values.get("mysql-image", ""),
+        "companion-image": values.get("companion-image", "")
+        + "@"
+        + values.get("companion-image-digest", ""),
+    }
+    for image_name, image_ref in runtime_refs.items():
+        if not re.fullmatch(r"[A-Za-z0-9./:_-]+@sha256:[0-9a-f]{64}", image_ref):
             raise ValidationError(f"{image_name} is not fixed to a digest")
-    if not re.search(r"(?m)^companion-tar-sha256=[0-9a-f]{64}$", text):
-        raise ValidationError("companion image tar digest is missing")
+    archive_digest = values.get("runtime-archive-sha256", "")
+    if not re.fullmatch(r"[0-9a-f]{64}", archive_digest):
+        raise ValidationError("runtime image archive digest is missing")
+    if values.get("runtime-archive-file") != tarball.name:
+        raise ValidationError("runtime image archive filename is not fixed")
     if not tarball.is_file():
-        raise ValidationError("companion image tar is missing")
+        raise ValidationError("runtime image archive is missing")
+    if old_tarball.exists():
+        raise ValidationError("stale companion-only image tar is present")
     digest = hashlib.sha256(tarball.read_bytes()).hexdigest()
-    recorded = re.search(r"(?m)^companion-tar-sha256=([0-9a-f]{64})$", text)
-    if recorded is None or recorded.group(1) != digest:
-        raise ValidationError("companion image tar SHA does not match IMAGE-MANIFEST.txt")
+    if digest != archive_digest:
+        raise ValidationError("runtime image archive SHA does not match IMAGE-MANIFEST.txt")
+    try:
+        with tarfile.open(tarball, "r:*") as archive:
+            members = archive.getmembers()
+            names = {member.name for member in members}
+            manifest_members = [member for member in members if member.name == "manifest.json"]
+            if len(manifest_members) != 1:
+                raise ValidationError("runtime image archive must contain one manifest.json")
+            manifest_data = archive.extractfile(manifest_members[0])
+            if manifest_data is None:
+                raise ValidationError("runtime image archive manifest cannot be read")
+            try:
+                saved_images = json.loads(manifest_data.read(1024 * 1024).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                raise ValidationError("runtime image archive manifest is invalid JSON") from error
+            if not isinstance(saved_images, list) or len(saved_images) != 4:
+                raise ValidationError("runtime image archive must contain exactly four image records")
+            for image_ref in runtime_refs.values():
+                repository = image_ref.split("@", 1)[0]
+                matching = [
+                    item
+                    for item in saved_images
+                    if isinstance(item, dict)
+                    and any(
+                        isinstance(value, str)
+                        and (value.startswith(repository + ":") or value.startswith(repository + "@"))
+                        for key in ("RepoTags", "RepoDigests")
+                        for value in (item.get(key) or [])
+                    )
+                ]
+                if len(matching) != 1:
+                    raise ValidationError(
+                        f"runtime image archive is missing a distinct image record: {repository}"
+                    )
+                config_name = matching[0].get("Config")
+                if not isinstance(config_name, str) or config_name not in names:
+                    raise ValidationError(f"runtime image config is missing: {repository}")
+                config_file = archive.extractfile(config_name)
+                if config_file is None:
+                    raise ValidationError(f"runtime image config cannot be read: {repository}")
+                try:
+                    config = json.loads(config_file.read(1024 * 1024).decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                    raise ValidationError(f"runtime image config is invalid: {repository}") from error
+                if config.get("architecture") != "amd64" or config.get("os") != "linux":
+                    raise ValidationError(f"runtime image is not linux/amd64: {repository}")
+    except ValidationError:
+        raise
+    except (OSError, tarfile.TarError) as error:
+        raise ValidationError(f"runtime image archive inspection failed: {error}") from error
     env = validate_env_example(package_root / ".env.example")
     if env.get("FE012_04_POC_COMPANION_IMAGE") != companion.group(1):
         raise ValidationError("companion image name does not match .env.example")
     if env.get("FE012_04_POC_COMPANION_IMAGE_DIGEST") != companion_digest.group(1):
         raise ValidationError("companion image digest does not match .env.example")
+    env_refs = {
+        "guacamole-image": env.get("FE012_04_POC_GUACAMOLE_IMAGE", "")
+        + "@"
+        + env.get("FE012_04_POC_GUACAMOLE_IMAGE_DIGEST", ""),
+        "guacd-image": env.get("FE012_04_POC_GUACD_IMAGE", "")
+        + "@"
+        + env.get("FE012_04_POC_GUACD_IMAGE_DIGEST", ""),
+        "mysql-image": env.get("FE012_04_POC_MYSQL_IMAGE", "")
+        + "@"
+        + env.get("FE012_04_POC_MYSQL_IMAGE_DIGEST", ""),
+    }
+    for key, image_ref in env_refs.items():
+        if values.get(key) != image_ref:
+            raise ValidationError(f"{key} does not match .env.example")
 
 
 def validate_package(package_root: Path) -> tuple[Path, str]:
@@ -411,6 +578,34 @@ def validate_package(package_root: Path) -> tuple[Path, str]:
     source_pom = package_root / "source/gateway/guacamole-extension/production/pom.xml"
     if "fe012-04-poc" not in read_utf8(source_pom, strict_lines=True):
         raise ValidationError("bundled Maven source does not contain the POC profile")
+    source_root = package_root / "source/gateway/guacamole-extension/production"
+    main_sources = sorted((source_root / "src/main").rglob("*.java"))
+    test_sources = sorted((source_root / "src/test").rglob("*.java"))
+    if len(main_sources) < 20 or len(test_sources) < 10:
+        raise ValidationError(
+            "bundled Maven source is incomplete: expected full main/test source trees"
+        )
+    required_tests = {
+        "ConnectionCatalogTest.java",
+        "CookieClaimsTest.java",
+        "JsonCodecTest.java",
+        "Fe01204FileTransferPocTest.java",
+        "Fe01204JsonCodecTest.java",
+        "Fe01204RuntimeSettingsTest.java",
+        "Fe01204TransferProtocolRegressionTest.java",
+        "ProductionTunnelEventListenerTest.java",
+        "SessionRevocationMonitorTest.java",
+        "SessionStatusSchedulerTest.java",
+    }
+    if required_tests - {path.name for path in test_sources}:
+        missing = sorted(required_tests - {path.name for path in test_sources})
+        raise ValidationError("bundled Maven test classes are incomplete: " + ", ".join(missing))
+    for required in (
+        "tools/canonicalize_docker_archive.py",
+        "images/remote-ops-fe012-04-poc-images.tar",
+    ):
+        if not (package_root / required).is_file():
+            raise ValidationError(f"required v0.4 package entry is missing: {required}")
     for path in package_root.rglob("*"):
         if path.is_file() and path.suffix.lower() in TEXT_SUFFIXES:
             read_utf8(path, strict_lines=True)

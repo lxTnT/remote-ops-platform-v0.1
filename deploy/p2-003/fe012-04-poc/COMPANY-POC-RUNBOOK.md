@@ -25,16 +25,18 @@ JAR/catalog/volume/network，也不要从包外寻找或手工替换 JAR、cooki
 
 ```bash
 bash scripts/load-images.sh
-bash scripts/prepare.sh
+sudo bash scripts/prepare.sh
 bash scripts/preflight.sh
 bash scripts/validate.sh | tee runtime/results/local-contract.txt
 ```
 
 `load-images.sh` 先校验并加载包内 digest 固定的 companion image，并确认 Compose 所需镜像和
 `linux/amd64` 平台。随后 `prepare.sh` 只写包内 `runtime/`：从 IT 批准的临时 Windows RDP
-测试输入读取 host/username/password，生成 catalog、随机 MySQL/redeem secret、临时 companion
-CA/key、结构化 audit 文件，并预建 opaque lease 目录。transfer root 为 root-owned 0555；lease
-目录为配置的 guacd UID/GID、0700。若预检发现 symlink、root escape、绝对路径、正式物料路径、
+测试输入读取 host/username/password，生成 catalog、随机 MySQL/redeem/activity secret、临时 companion
+CA/key（SAN 必须同时包含 `DNS:companion` 和 `IP:127.0.0.1`）、结构化 audit 文件，并预建 opaque lease 目录。transfer root 为 root-owned 0555；lease
+目录为配置的 guacd UID/GID、0750；Guacamole 仅通过 supplemental guacd group 遍历/读取，不能写入
+租约目录。companion-key.pem 与 guacamole-key.pem 为相同 SAN 证书对应的独立 0600 私钥副本，分别
+归属 companion/guacd UID 与 Guacamole UID，并且只读挂载。若预检发现 symlink、root escape、绝对路径、
 缺失离线镜像或 lease 权限不符，停止。ZIP 本身不包含这些 secret、CA、真实 input 或 catalog。
 
 `validate.sh` 的 `LOCAL_CONTRACT_*` 只表示本机结构合同；公司 12 字段（包括 `POC_RESULT`）
@@ -52,7 +54,10 @@ Guacamole 使用包内 profile 构建的 `runtime/extension/remote-ops-fe012-04-
 `REMOTE_OPS_FE01204_POC_*` 环境变量读取包内 catalog、audit、transfer root、HTTPS redeem
 endpoint 和 CA。companion 只在 POC 网络监听；浏览器访问 `/v1/browser/handoff` 后取得
 HttpOnly、Secure、SameSite=Strict 的一次性 cookie，随后由扩展 redeem，不需要浏览器手工改
-storage 或导入 cookie。
+storage 或导入 cookie。宿主机受控入口固定先使用 companion 的
+`https://127.0.0.1:8443/v1/browser/handoff`，再打开 Guacamole 的
+`https://127.0.0.1:8184/guacamole/`；证书的 IP SAN 会让这些入口执行真实 hostname verification。Java 扩展到 companion 的内部请求
+仍固定使用 `https://companion:<port>/...`，不能改成 loopback。
 
 受临时 redeem secret 保护的 companion seam：
 
@@ -61,9 +66,41 @@ storage 或导入 cookie。
 - `GET/POST /v1/policy`：动态选择 `NO_FILE`、`UPLOAD_ONLY`、`DOWNLOAD_ONLY`、`BOTH`。
 - `POST /v1/audit`：结构化 JSONL 审计输入，字段校验和请求/响应 64 KiB 上限。
 - `POST /v1/kill-switch`：禁用新的 redeem 和活动文件流的 POC 取消 seam。
+- `POST /v1/activity`：仅同 JVM 扩展使用独立 activity secret 上报 lease 的活动传输数、RDP
+  socket 数和单调序列号；请求/响应均有有限大小和超时约束。
+- `GET /v1/lease/status?leaseId=<lease_id>`：operator 只能读取 companion 根据扩展上报维护的
+  fresh trusted 状态，不能提交 `active:false` 代替证明。
+- `POST /v1/lease/cleanup`：只接受 lease ID；companion 仅在 fresh trusted 且
+  `activeTransferCount=0` 时清理，`rdpSocketCount` 可以大于零，清理不会关闭 RDP/tunnel。
 
 所有 secret、ticket、session 只通过 HTTPS/HttpOnly 约束传递；禁止在 HTTP、URL、日志或回传
-报告中写入 secret、ticket、session、私钥、真实目标或原始文件名。
+报告中写入 secret、ticket、session、私钥、真实目标或原始文件名。Guacamole 容器的 Tomcat
+只启用内部 `8443` HTTPS connector，宿主机只将 loopback `8184` 映射到该 connector；不得
+通过 HTTP `8080` 打开浏览器入口。
+
+浏览器入口顺序固定为：先在同一浏览器访问
+`https://127.0.0.1:8443/v1/browser/handoff`，再打开
+`https://127.0.0.1:8184/guacamole/`。两步必须使用本包生成且经 SAN 校验的临时证书；不得
+手工写入、复制或修改 cookie，也不得改用匿名 Guacamole 入口。若浏览器尚未信任该临时 CA，
+按公司批准的临时 POC 流程完成证书信任后再继续，不能退回 HTTP。
+
+租约清理证据流程（不要伪造现场 PASS）：先从扩展成功的 `POST /v1/extension/redeem` 响应中
+记录脱敏的 `leaseId`，再由 operator 使用 CA 证书检查 companion 的可信状态；只有响应同时显示
+`trusted:true`、`activeTransferCount:0`、`cleanupAllowed:true` 才能调用 cleanup。示例：
+
+```bash
+lease_id='poc-lease-<16-lower-hex>'
+ca='runtime/ca/companion-ca.pem'
+secret="$(tr -d '\r\n' < runtime/secrets/poc_redeem_secret)"
+curl --fail --proto '=https' --tlsv1.2 --cacert "$ca" \
+  -H "Authorization: Bearer $secret" \
+  "https://127.0.0.1:${FE012_04_POC_COMPANION_BIND_PORT}/v1/lease/status?leaseId=${lease_id}"
+sudo bash scripts/cleanup-leases.sh "$lease_id"
+```
+
+保存 status 响应、cleanup 响应和脚本输出作为脱敏本机证据；不要把 activity secret、cookie、
+目标地址或原始文件名写入回传。`cleanup-leases.sh` 会再次通过受信状态门禁，operator 传入
+`active:false` 会被拒绝。
 
 ## 3. 隔离测试矩阵
 
@@ -100,7 +137,7 @@ bash scripts/rollback.sh --stop
 确认已备份脱敏结果且明确批准删除本 POC 数据后，才执行：
 
 ```bash
-CONFIRM_FE012_04_REMOVE_DATA=REMOVE-FE012-04-POC-DATA bash scripts/rollback.sh --remove-data
+sudo env CONFIRM_FE012_04_REMOVE_DATA=REMOVE-FE012-04-POC-DATA bash scripts/rollback.sh --remove-data
 ```
 
 脚本只操作显式 `remote-ops-fe012-04-poc` Compose 资源和包内 runtime；禁止 `docker system prune`、

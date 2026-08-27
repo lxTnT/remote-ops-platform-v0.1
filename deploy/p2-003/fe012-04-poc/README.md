@@ -42,7 +42,7 @@ docker compose --env-file deploy/p2-003/fe012-04-poc/.env.example `
   -f deploy/p2-003/fe012-04-poc/docker-compose.yml config
 ```
 
-临时包只能由 `tools/build-poc-package.ps1` 生成，名称必须为 v0.3.0 的
+临时包只能由 `tools/build-poc-package.ps1` 生成，名称必须为 v0.4.0 的
 `POC-NON-DELIVERY` 包，并通过 `tools/validate-poc-package.ps1`。builder 会从当前干净 Git
 HEAD 建立固定提交 archive，使用 digest 固定的 Maven/Python 输入构建并绑定 JAR/companion
 image，最后再次确认 HEAD 未变化且 worktree 干净。随机 secret、私钥、CA、真实 RDP input 和
