@@ -33,6 +33,10 @@ public final class Fe01204RuntimeSettings {
             "remoteops.fe01204.poc.redeem.secret";
     private static final String CA_PROPERTY =
             "remoteops.fe01204.poc.redeem.ca";
+    private static final String STATUS_ENDPOINT_PROPERTY =
+            "remoteops.fe01204.poc.status.endpoint";
+    private static final String POLL_MILLIS_PROPERTY =
+            "remoteops.fe01204.poc.status.poll.millis";
 
     private final Path runtimeRoot;
     private final Path catalogPath;
@@ -41,9 +45,12 @@ public final class Fe01204RuntimeSettings {
     private final URL redeemEndpoint;
     private final String redeemSecret;
     private final Path redeemCaPath;
+    private final URL statusEndpoint;
+    private final long statusPollMillis;
 
     private Fe01204RuntimeSettings(Path runtimeRoot, Path catalogPath, Path auditPath,
-            Path transferRoot, URL redeemEndpoint, String redeemSecret, Path redeemCaPath) {
+            Path transferRoot, URL redeemEndpoint, String redeemSecret, Path redeemCaPath,
+            URL statusEndpoint, long statusPollMillis) {
         this.runtimeRoot = runtimeRoot;
         this.catalogPath = catalogPath;
         this.auditPath = auditPath;
@@ -51,6 +58,8 @@ public final class Fe01204RuntimeSettings {
         this.redeemEndpoint = redeemEndpoint;
         this.redeemSecret = redeemSecret;
         this.redeemCaPath = redeemCaPath;
+        this.statusEndpoint = statusEndpoint;
+        this.statusPollMillis = statusPollMillis;
     }
 
     /** Load only from explicit JVM properties or environment variables. */
@@ -64,6 +73,10 @@ public final class Fe01204RuntimeSettings {
                 "REMOTE_OPS_FE01204_POC_REDEEM_ENDPOINT");
         String secret = setting(SECRET_PROPERTY, "REMOTE_OPS_FE01204_POC_REDEEM_SECRET");
         String caValue = setting(CA_PROPERTY, "REMOTE_OPS_FE01204_POC_REDEEM_CA");
+        String statusValue = setting(STATUS_ENDPOINT_PROPERTY,
+                "REMOTE_OPS_FE01204_POC_STATUS_ENDPOINT");
+        String pollValue = setting(POLL_MILLIS_PROPERTY,
+                "REMOTE_OPS_FE01204_POC_STATUS_POLL_MILLIS");
 
         String rootRequired = required(rootValue, "POC runtime root");
         Path root = realDirectory(Paths.get(rootRequired), "POC runtime root");
@@ -74,20 +87,18 @@ public final class Fe01204RuntimeSettings {
         Path transferRoot = containedExistingDirectory(root,
                 required(transferRootValue, "POC transfer root"), "POC transfer root");
 
-        URL endpoint;
-        try {
-            endpoint = new URL(required(endpointValue, "POC redeem endpoint"));
-        }
-        catch (MalformedURLException exception) {
-            throw new IOException("POC redeem endpoint is invalid", exception);
-        }
-        if (!"https".equalsIgnoreCase(endpoint.getProtocol()))
-            throw new IOException("POC redeem endpoint must use HTTPS");
-        if (endpoint.getHost() == null || endpoint.getHost().trim().isEmpty()
-                || endpoint.getUserInfo() != null || endpoint.getQuery() != null
-                || endpoint.getRef() != null
-                || !"/v1/extension/redeem".equals(endpoint.getPath()))
-            throw new IOException("POC redeem endpoint must be the fixed HTTPS origin");
+        URL endpoint = httpsEndpoint(required(endpointValue, "POC redeem endpoint"),
+                "/v1/extension/redeem", "POC redeem endpoint");
+        URL status = statusValue == null || statusValue.trim().isEmpty()
+                ? new URL(endpoint.getProtocol(), endpoint.getHost(), endpoint.getPort(),
+                        "/v1/status")
+                : httpsEndpoint(required(statusValue, "POC status endpoint"),
+                        "/v1/status", "POC status endpoint");
+        if (!endpoint.getHost().equalsIgnoreCase(status.getHost())
+                || effectivePort(endpoint) != effectivePort(status))
+            throw new IOException("POC status endpoint must share the redeem origin");
+
+        long pollMillis = parsePollMillis(pollValue);
 
         String requiredSecret = required(secret, "POC redeem secret");
         rejectControls(requiredSecret, "POC redeem secret");
@@ -95,7 +106,7 @@ public final class Fe01204RuntimeSettings {
         Path ca = containedExistingPath(root, required(caValue, "POC redeem CA"),
                 "POC redeem CA");
         return new Fe01204RuntimeSettings(root, catalog, audit, transferRoot, endpoint,
-                requiredSecret, ca);
+                requiredSecret, ca, status, pollMillis);
     }
 
     public Path getRuntimeRoot() {
@@ -127,6 +138,14 @@ public final class Fe01204RuntimeSettings {
         return redeemCaPath;
     }
 
+    public URL getStatusEndpoint() {
+        return statusEndpoint;
+    }
+
+    public long getStatusPollMillis() {
+        return statusPollMillis;
+    }
+
     private static String setting(String property, String environment) {
         String value = System.getProperty(property);
         if (value == null || value.trim().isEmpty())
@@ -139,6 +158,42 @@ public final class Fe01204RuntimeSettings {
             throw new IOException(name + " is not configured");
         rejectControls(value, name);
         return value.trim();
+    }
+
+    private static URL httpsEndpoint(String value, String path, String name)
+            throws IOException {
+        URL endpoint;
+        try {
+            endpoint = new URL(value);
+        }
+        catch (MalformedURLException exception) {
+            throw new IOException(name + " is invalid", exception);
+        }
+        if (!"https".equalsIgnoreCase(endpoint.getProtocol()))
+            throw new IOException(name + " must use HTTPS");
+        if (endpoint.getHost() == null || endpoint.getHost().trim().isEmpty()
+                || endpoint.getUserInfo() != null || endpoint.getQuery() != null
+                || endpoint.getRef() != null || !path.equals(endpoint.getPath()))
+            throw new IOException(name + " must use the fixed HTTPS origin");
+        return endpoint;
+    }
+
+    private static int effectivePort(URL endpoint) {
+        return endpoint.getPort() < 0 ? endpoint.getDefaultPort() : endpoint.getPort();
+    }
+
+    private static long parsePollMillis(String value) throws IOException {
+        if (value == null || value.trim().isEmpty())
+            return 1000L;
+        try {
+            long parsed = Long.parseLong(value.trim());
+            if (parsed < 250L || parsed > 30000L)
+                throw new NumberFormatException();
+            return parsed;
+        }
+        catch (NumberFormatException exception) {
+            throw new IOException("POC status poll interval must be 250..30000 ms", exception);
+        }
     }
 
     private static Path realDirectory(Path value, String name) throws IOException {

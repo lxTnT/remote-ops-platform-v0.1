@@ -106,6 +106,17 @@ assert_runtime_paths() {
       *) [[ -f "${path}" ]] || fail "${key} is not a file" ;;
     esac
   done
+  path="$(runtime_path FE012_04_POC_INPUT_ROOT_HOST_PATH "$(env_value FE012_04_POC_INPUT_ROOT_HOST_PATH)")"
+  [[ -d "${path}" ]] || fail 'POC input root is not a directory'
+}
+
+assert_generated_secret() {
+  local key="$1" path value
+  path="$(runtime_path "${key}" "$(env_value "${key}")")"
+  [[ -f "${path}" && ! -L "${path}" ]] || fail "${key} is not a regular file"
+  value="$(tr -d '\r\n' <"${path}")"
+  [[ "${value}" =~ ^[0-9a-f]{64}$ ]] || fail "${key} is not a generated 256-bit secret"
+  [[ "${value}" != *POC-FIXTURE* ]] || fail "${key} contains a fixture secret"
 }
 
 assert_poc_resource_names() {
@@ -117,4 +128,5 @@ assert_poc_resource_names() {
   fi
   grep -q '^  companion:' <<<"${rendered}" || fail 'POC companion service is missing'
   grep -q '^  guacd:' <<<"${rendered}" || fail 'guacd service is missing'
+  grep -q '@sha256:' <<<"${rendered}" || fail 'all runtime images must be digest-pinned'
 }

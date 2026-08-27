@@ -4,6 +4,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import threading
 from http.cookies import SimpleCookie
 from io import BytesIO
@@ -25,13 +26,21 @@ def make_state(tmp_path: Path) -> CompanionState:
     transfer = runtime / "transfer"
     (runtime / "audit").mkdir(parents=True)
     transfer.mkdir(parents=True)
+    leases = []
+    for index in range(8):
+        lease = transfer / f"{index:032x}"
+        lease.mkdir()
+        lease.chmod(0o700)
+        leases.append(lease)
+    transfer.chmod(0o555)
+    lease_stat = leases[0].stat()
     return CompanionState(
         runtime_root=runtime,
         transfer_root=transfer,
         audit_path=runtime / "audit" / "audit.jsonl",
         redeem_secret="fixture-secret",
-        guacd_uid=getattr(os, "getuid", lambda: 0)(),
-        guacd_gid=getattr(os, "getgid", lambda: 0)(),
+        guacd_uid=lease_stat.st_uid,
+        guacd_gid=lease_stat.st_gid,
     )
 
 
@@ -73,7 +82,7 @@ def test_kill_switch_is_fail_closed_without_touching_existing_runtime(tmp_path: 
         ticket, session = state.issue_handoff()
         with pytest.raises(CompanionError, match="GLOBAL_TRANSFER_DISABLED"):
             state.redeem(ticket, session)
-        assert list((tmp_path / "runtime" / "transfer").iterdir()) == []
+        assert len(list((tmp_path / "runtime" / "transfer").iterdir())) == 8
     finally:
         state.close()
 
@@ -198,6 +207,10 @@ def test_runtime_symlink_escape_is_rejected(tmp_path: Path) -> None:
     transfer = runtime / "transfer"
     outside = tmp_path / "outside"
     transfer.mkdir(parents=True)
+    lease = transfer / "0123456789abcdef0123456789abcdef"
+    lease.mkdir()
+    transfer.chmod(0o555)
+    lease.chmod(0o700)
     outside.mkdir()
     link = runtime / "audit"
     try:
@@ -210,4 +223,55 @@ def test_runtime_symlink_escape_is_rejected(tmp_path: Path) -> None:
             transfer_root=transfer,
             audit_path=link / "audit.jsonl",
             redeem_secret="fixture-secret",
+            guacd_uid=lease.stat().st_uid,
+            guacd_gid=lease.stat().st_gid,
         )
+
+
+def test_compose_companion_audit_bind_targets_the_audit_file() -> None:
+    compose = Path(__file__).parents[2] / "deploy/p2-003/fe012-04-poc/docker-compose.yml"
+    text = compose.read_text(encoding="utf-8")
+    companion = re.search(r"(?ms)^  companion:\n(.*?)(?=^  guacamole:)", text)
+    assert companion is not None
+    assert re.search(
+        r"source: \$\{FE012_04_POC_AUDIT_HOST_PATH[^\n]*\n"
+        r"\s+target: /poc-runtime/audit/audit\.jsonl",
+        companion.group(1),
+    )
+
+
+def test_lease_pool_rejects_a_symlink_placeholder(tmp_path: Path) -> None:
+    runtime = tmp_path / "runtime"
+    transfer = runtime / "transfer"
+    audit = runtime / "audit"
+    transfer.mkdir(parents=True)
+    audit.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    try:
+        (transfer / ".keep").symlink_to(outside / "keep")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation is unavailable")
+    with pytest.raises(CompanionError, match="LEASE_DIRECTORY_NOT_REAL"):
+        CompanionState(
+            runtime_root=runtime,
+            transfer_root=transfer,
+            audit_path=audit / "audit.jsonl",
+            redeem_secret="fixture-secret",
+            guacd_uid=os.getuid() if hasattr(os, "getuid") else 0,
+            guacd_gid=os.getgid() if hasattr(os, "getgid") else 0,
+        )
+
+
+def test_companion_rejects_transfer_root_replacement(tmp_path: Path) -> None:
+    state = make_state(tmp_path)
+    transfer = tmp_path / "runtime" / "transfer"
+    old_transfer = tmp_path / "runtime" / "transfer-old"
+    try:
+        transfer.rename(old_transfer)
+        transfer.mkdir()
+        transfer.chmod(0o555)
+        with pytest.raises(CompanionError, match="TRANSFER_ROOT_REPLACED"):
+            redeem_fixture(state)
+    finally:
+        state.close()

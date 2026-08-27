@@ -4,6 +4,7 @@ package org.apache.guacamole.remoteops.poc;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -11,6 +12,8 @@ import java.util.Collections;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Queue;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import org.apache.guacamole.GuacamoleException;
 import org.apache.guacamole.io.GuacamoleReader;
 import org.apache.guacamole.io.GuacamoleWriter;
@@ -21,11 +24,17 @@ import org.apache.guacamole.protocol.GuacamoleConfiguration;
 import org.apache.guacamole.protocol.GuacamoleInstruction;
 import org.apache.guacamole.protocol.GuacamoleProtocolVersion;
 import org.junit.Assert;
+import org.junit.After;
 import org.junit.Assume;
 import org.junit.Test;
 
 /** Regression coverage for the review findings in the POC runtime. */
 public final class Fe01204TransferProtocolRegressionTest {
+
+    @After
+    public void resetGlobalAdmissionGate() {
+        Fe01204TransferProtocol.setGlobalTransfersEnabled(true);
+    }
 
     private static final String DRIVE_PATH =
             "/transfer/0123456789abcdef0123456789abcdef";
@@ -146,6 +155,47 @@ public final class Fe01204TransferProtocolRegressionTest {
         Assert.assertEquals(1, Fe01204TransferProtocol.liveSocketCount());
         downloadTunnel.close();
         Assert.assertEquals(0, Fe01204TransferProtocol.liveSocketCount());
+    }
+
+    @Test
+    public void companionMonitorUsesTheLiveRegistryAndKeepsBothRdpSocketsOpen()
+            throws Exception {
+        Fe01204TransferProtocol.setGlobalTransfersEnabled(true);
+        RecordingAuditStore uploadAudit = new RecordingAuditStore();
+        RecordingAuditStore downloadAudit = new RecordingAuditStore();
+        Fe01204TransferProtocol uploadProtocol = protocol(uploadAudit);
+        Fe01204TransferProtocol downloadProtocol = protocol(downloadAudit);
+        MemorySocket uploadRaw = raw();
+        MemorySocket downloadRaw = raw(
+                new GuacamoleInstruction("body", "object-10", "10", "text/plain", "d.txt"),
+                new GuacamoleInstruction("blob", "10", "aGk="));
+        GuacamoleTunnel uploadTunnel = connect(uploadProtocol, uploadRaw);
+        GuacamoleTunnel downloadTunnel = connect(downloadProtocol, downloadRaw);
+        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
+        Fe01204CompanionMonitor monitor = new Fe01204CompanionMonitor(
+                () -> false, executor, 250L, false);
+        try {
+            uploadTunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
+                    "file", "6", "text/plain", "u.txt"));
+            downloadTunnel.getSocket().getReader().readInstruction();
+            downloadTunnel.getSocket().getReader().readInstruction();
+            Assert.assertEquals(2, Fe01204TransferProtocol.liveSocketCount());
+            monitor.pollOnce();
+            Assert.assertTrue(uploadRaw.isOpen());
+            Assert.assertTrue(downloadRaw.isOpen());
+            Assert.assertEquals("ack", uploadTunnel.getSocket().getReader()
+                    .readInstruction().getOpcode());
+            Assert.assertEquals("end", downloadTunnel.getSocket().getReader()
+                    .readInstruction().getOpcode());
+            Assert.assertFalse(uploadRaw.containsOpcode("error"));
+            Assert.assertFalse(downloadRaw.containsOpcode("error"));
+        }
+        finally {
+            monitor.close();
+            executor.shutdownNow();
+            uploadTunnel.close();
+            downloadTunnel.close();
+        }
     }
 
     @Test
@@ -340,6 +390,34 @@ public final class Fe01204TransferProtocolRegressionTest {
         }
         finally {
             deleteTree(root);
+        }
+    }
+
+    @Test
+    public void transferDirectoryGuardRejectsRootReplacement() throws Exception {
+        Path root = Files.createTempDirectory("fe01204-transfer-root-replace");
+        String lease = "0123456789abcdef0123456789abcdef";
+        Path oldRoot = root.resolveSibling(root.getFileName().toString() + "-old");
+        try {
+            Files.createDirectories(root.resolve(lease));
+            Fe01204TransferDirectoryGuard guard = new Fe01204TransferDirectoryGuard(root);
+            Object fileKey = Files.readAttributes(root,
+                    java.nio.file.attribute.BasicFileAttributes.class,
+                    LinkOption.NOFOLLOW_LINKS).fileKey();
+            Assume.assumeTrue("file-key support is required", fileKey != null);
+            Files.move(root, oldRoot);
+            Files.createDirectories(root.resolve(lease));
+            try {
+                guard.resolve(DRIVE_PATH);
+                Assert.fail("replaced transfer root must be rejected");
+            }
+            catch (IOException expected) {
+                Assert.assertTrue(expected.getMessage().contains("replaced"));
+            }
+        }
+        finally {
+            deleteTree(root);
+            deleteTree(oldRoot);
         }
     }
 

@@ -21,6 +21,12 @@ public final class Fe01204TransferRegistry {
 
     private static final Set<Target> LIVE_SOCKETS =
             Collections.newSetFromMap(new ConcurrentHashMap<Target, Boolean>());
+    /**
+     * A companion outage or kill switch blocks new transfers while leaving
+     * the RDP tunnel itself usable.  The value is deliberately process-local:
+     * only live POC sockets in this JVM may be cancelled.
+     */
+    private static volatile boolean transfersEnabled = true;
 
     private Fe01204TransferRegistry() {
     }
@@ -35,8 +41,17 @@ public final class Fe01204TransferRegistry {
             LIVE_SOCKETS.remove(target);
     }
 
+    static boolean transfersEnabled() {
+        return transfersEnabled;
+    }
+
+    static void setTransfersEnabled(boolean enabled) {
+        transfersEnabled = enabled;
+    }
+
     /** Externally callable POC-only kill switch. */
     public static void cancelAllActive(String reason) {
+        transfersEnabled = false;
         String value = reason == null ? "TRANSFER_CANCELLED" : reason;
         for (int index = 0; index < value.length(); index++) {
             if (Character.isISOControl(value.charAt(index))) {

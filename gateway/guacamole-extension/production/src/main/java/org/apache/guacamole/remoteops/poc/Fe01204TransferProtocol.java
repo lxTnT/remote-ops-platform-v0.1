@@ -65,6 +65,15 @@ public final class Fe01204TransferProtocol {
         Fe01204TransferRegistry.cancelAllActive(reason);
     }
 
+    /**
+     * Update the process-local admission gate after a successful companion
+     * status poll. Re-enabling never resurrects a transfer cancelled by the
+     * kill switch; it only permits a later transfer to start.
+     */
+    static void setGlobalTransfersEnabled(boolean enabled) {
+        Fe01204TransferRegistry.setTransfersEnabled(enabled);
+    }
+
     static int liveSocketCount() {
         return Fe01204TransferRegistry.liveSocketCount();
     }

@@ -148,6 +148,8 @@ final class Fe01204TransferInterpreter {
         String stream = streamId(streamValue);
         String object = objectId == null ? null : objectId(objectId);
         String safeFilename = validateFilename(filename);
+        if (!Fe01204TransferRegistry.transfersEnabled())
+            throw new GuacamoleException("FILE_TRANSFER_GLOBAL_DISABLED");
         if ((direction == Fe01204TransferEventBridge.Direction.UPLOAD
                 && !policy.isUploadEnabled())
                 || (direction == Fe01204TransferEventBridge.Direction.DOWNLOAD

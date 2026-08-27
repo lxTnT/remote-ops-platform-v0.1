@@ -24,15 +24,18 @@ JAR/catalog/volume/network，也不要从包外寻找或手工替换 JAR、cooki
 ## 1. 准备和本机门禁
 
 ```bash
+bash scripts/load-images.sh
 bash scripts/prepare.sh
 bash scripts/preflight.sh
 bash scripts/validate.sh | tee runtime/results/local-contract.txt
 ```
 
-`prepare.sh` 只写包内 `runtime/`：生成虚构 MySQL/redeem secret、合成 catalog、临时 companion
+`load-images.sh` 先校验并加载包内 digest 固定的 companion image，并确认 Compose 所需镜像和
+`linux/amd64` 平台。随后 `prepare.sh` 只写包内 `runtime/`：从 IT 批准的临时 Windows RDP
+测试输入读取 host/username/password，生成 catalog、随机 MySQL/redeem secret、临时 companion
 CA/key、结构化 audit 文件，并预建 opaque lease 目录。transfer root 为 root-owned 0555；lease
 目录为配置的 guacd UID/GID、0700。若预检发现 symlink、root escape、绝对路径、正式物料路径、
-缺失离线镜像或 lease 权限不符，停止。
+缺失离线镜像或 lease 权限不符，停止。ZIP 本身不包含这些 secret、CA、真实 input 或 catalog。
 
 `validate.sh` 的 `LOCAL_CONTRACT_*` 只表示本机结构合同；公司 12 字段（包括 `POC_RESULT`）
 默认并且在没有现场脱敏证据时全部为 `PENDING`。本机 Maven/Python/fixture PASS 不能替代

@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.regex.Pattern;
 
 /**
@@ -23,6 +24,7 @@ public final class Fe01204TransferDirectoryGuard {
             Pattern.compile("[A-Za-z0-9_-]{24,64}");
 
     private final Path root;
+    private final Object rootFileKey;
 
     public Fe01204TransferDirectoryGuard(Path transferRoot) throws IOException {
         if (transferRoot == null)
@@ -38,10 +40,13 @@ public final class Fe01204TransferDirectoryGuard {
         if (!requested.equals(real))
             throw new IOException("POC transfer root must not contain symlinks");
         this.root = real;
+        this.rootFileKey = Files.readAttributes(real, BasicFileAttributes.class,
+                LinkOption.NOFOLLOW_LINKS).fileKey();
     }
 
     /** Validate and return the real path of the pre-created opaque lease directory. */
     public Path resolve(String drivePath) throws IOException {
+        assertRootUnchanged();
         String leaseDirectory = leaseDirectory(drivePath);
         Path candidate = root.resolve(leaseDirectory).normalize();
         if (!root.equals(candidate.getParent()) || !candidate.startsWith(root))
@@ -54,6 +59,17 @@ public final class Fe01204TransferDirectoryGuard {
                 || !root.equals(real.getParent()))
             throw new IOException("POC lease directory escapes the transfer root");
         return real;
+    }
+
+    private void assertRootUnchanged() throws IOException {
+        if (Files.isSymbolicLink(root)
+                || !Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)
+                || !root.equals(root.toRealPath()))
+            throw new IOException("POC transfer root was replaced");
+        Object currentKey = Files.readAttributes(root, BasicFileAttributes.class,
+                LinkOption.NOFOLLOW_LINKS).fileKey();
+        if (rootFileKey != null && !rootFileKey.equals(currentKey))
+            throw new IOException("POC transfer root was replaced");
     }
 
     /** One-shot convenience API used at the redeem boundary. */

@@ -236,3 +236,17 @@ def test_lease_directory_is_random_isolated_and_exact_cleanup(tmp_path: Path) ->
     allocator.cleanup(first)
     assert not first.exists()
     assert second.is_dir()
+
+
+def test_lease_allocator_rejects_transfer_root_replacement(tmp_path: Path) -> None:
+    root = tmp_path / "transfer"
+    root.mkdir()
+    allocator = LeaseDirectoryAllocator(root)
+    replacement = tmp_path / "replacement"
+    replacement.mkdir()
+    (replacement / "0123456789abcdef0123456789abcdef").mkdir()
+    root.rename(tmp_path / "old-transfer")
+    replacement.rename(root)
+
+    with pytest.raises(TransferRejected, match="LEASE_DIRECTORY_ROOT_REPLACED"):
+        allocator.allocate()

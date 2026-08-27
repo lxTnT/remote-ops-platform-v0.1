@@ -33,6 +33,7 @@ public final class Fe01204AuthenticationProvider extends AbstractAuthenticationP
     private final String ticketCookieName;
     private final String sessionCookieName;
     private final Fe01204AuditStore auditStore;
+    private final Fe01204CompanionMonitor companionMonitor;
 
     /** Public no-argument constructor required by Guacamole extension loading. */
     public Fe01204AuthenticationProvider() {
@@ -63,6 +64,7 @@ public final class Fe01204AuthenticationProvider extends AbstractAuthenticationP
         this.ticketCookieName = ticketCookieName;
         this.sessionCookieName = sessionCookieName;
         this.auditStore = auditStore;
+        this.companionMonitor = null;
     }
 
     private Fe01204AuthenticationProvider(RuntimeDependencies dependencies,
@@ -74,6 +76,7 @@ public final class Fe01204AuthenticationProvider extends AbstractAuthenticationP
         this.ticketCookieName = ticketCookieName;
         this.sessionCookieName = sessionCookieName;
         this.auditStore = dependencies.auditStore;
+        this.companionMonitor = dependencies.monitor;
     }
 
     @Override
@@ -167,7 +170,8 @@ public final class Fe01204AuthenticationProvider extends AbstractAuthenticationP
                     new Fe01204RedeemClient(settings),
                     ConnectionCatalog.from(settings.getCatalogPath()),
                     Fe01204AuditStore.withinRoot(settings.getRuntimeRoot(),
-                            settings.getAuditPath()));
+                            settings.getAuditPath()),
+                    Fe01204CompanionMonitor.start(settings));
         }
         catch (Exception exception) {
             // Guacamole must still be able to instantiate the extension
@@ -181,16 +185,19 @@ public final class Fe01204AuthenticationProvider extends AbstractAuthenticationP
         private final Fe01204LeaseRedeemer redeemer;
         private final ConnectionCatalog catalog;
         private final Fe01204AuditStore auditStore;
+        private final Fe01204CompanionMonitor monitor;
 
         private RuntimeDependencies(Fe01204LeaseRedeemer redeemer,
-                ConnectionCatalog catalog, Fe01204AuditStore auditStore) {
+                ConnectionCatalog catalog, Fe01204AuditStore auditStore,
+                Fe01204CompanionMonitor monitor) {
             this.redeemer = redeemer;
             this.catalog = catalog;
             this.auditStore = auditStore;
+            this.monitor = monitor;
         }
 
         private static RuntimeDependencies unavailable() {
-            return new RuntimeDependencies(null, null, Fe01204AuditStore.unavailable());
+            return new RuntimeDependencies(null, null, Fe01204AuditStore.unavailable(), null);
         }
     }
 

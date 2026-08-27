@@ -7,8 +7,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $package = (Resolve-Path -LiteralPath $PackagePath).Path
 if ([IO.Path]::GetExtension($package) -ne '.zip') { throw 'POC package must be a ZIP' }
-if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY') {
-    throw 'POC package name must contain POC-NON-DELIVERY'
+if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY-v0\.3\.0') {
+    throw 'POC package must be the v0.3.0 POC-NON-DELIVERY package'
 }
 
 Add-Type -AssemblyName System.IO.Compression
@@ -25,22 +25,20 @@ function Get-EntryBytes([IO.Compression.ZipArchiveEntry]$Entry) {
     finally { $stream.Dispose(); $memory.Dispose() }
 }
 
-function Decode-Utf8([byte[]]$Bytes, [string]$Label, [bool]$StrictLines) {
+function Decode-Utf8([byte[]]$Bytes, [string]$Label, [bool]$StrictLines = $true) {
     if ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF) {
         Fail "UTF-8 BOM is forbidden: $Label"
     }
     if ($StrictLines -and ($Bytes -contains [byte]13)) { Fail "CRLF/CR is forbidden: $Label" }
-    if ($StrictLines -and $Bytes.Length -gt 0 -and $Bytes[$Bytes.Length - 1] -ne 10) {
+    if ($StrictLines -and ($Bytes.Length -eq 0 -or $Bytes[$Bytes.Length - 1] -ne 10)) {
         Fail "final LF is missing: $Label"
     }
-    try {
-        return (New-Object Text.UTF8Encoding($false, $true)).GetString($Bytes)
-    }
+    try { return (New-Object Text.UTF8Encoding($false, $true)).GetString($Bytes) }
     catch { Fail "file is not strict UTF-8: $Label" }
 }
 
-function Get-EntryText([IO.Compression.ZipArchiveEntry]$Entry, [bool]$StrictLines = $true) {
-    return Decode-Utf8 (Get-EntryBytes $Entry) $Entry.FullName $StrictLines
+function Get-EntryText([IO.Compression.ZipArchiveEntry]$Entry) {
+    return Decode-Utf8 (Get-EntryBytes $Entry) $Entry.FullName $true
 }
 
 function Get-Entry([IO.Compression.ZipArchive]$Archive, [string]$Name) {
@@ -49,12 +47,12 @@ function Get-Entry([IO.Compression.ZipArchive]$Archive, [string]$Name) {
     return $entry
 }
 
-function Compare-OrdinalLists([string[]]$Actual, [string[]]$Expected) {
-    if ($Actual.Count -ne $Expected.Count) { return $false }
-    for ($i = 0; $i -lt $Actual.Count; $i++) {
-        if ($Actual[$i] -cne $Expected[$i]) { return $false }
-    }
-    return $true
+function Get-ZipText([IO.Compression.ZipArchive]$Archive, [string]$Name) {
+    $entry = Get-Entry $Archive $Name
+    $stream = $entry.Open()
+    $reader = New-Object IO.StreamReader($stream, (New-Object Text.UTF8Encoding($false, $true)))
+    try { return $reader.ReadToEnd() }
+    finally { $reader.Dispose(); $stream.Dispose() }
 }
 
 function Get-OrdinalKey([string]$Value) {
@@ -67,6 +65,31 @@ function Sort-OrdinalNames([string[]]$Names) {
     } | Sort-Object -Property SortKey | ForEach-Object { $_.Name })
 }
 
+function Assert-Manifest([string]$StagePath) {
+    $manifestPath = Join-Path $StagePath 'MANIFEST-SHA256.txt'
+    $text = Decode-Utf8 ([IO.File]::ReadAllBytes($manifestPath)) 'MANIFEST-SHA256.txt' $true
+    $listed = @{}
+    foreach ($line in $text -split "`n") {
+        if ([string]::IsNullOrEmpty($line)) { continue }
+        if ($line -notmatch '^([0-9a-fA-F]{64})  ([^\s].+)$') { Fail "invalid Manifest line: $line" }
+        $relative = $Matches[2].Replace('\', '/')
+        if ($relative -eq 'MANIFEST-SHA256.txt' -or $listed.ContainsKey($relative)) {
+            Fail "duplicate/self Manifest path: $relative"
+        }
+        $path = Join-Path $StagePath ($relative -replace '/', '\')
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { Fail "Manifest entry missing: $relative" }
+        $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
+        if ($actual -ne $Matches[1].ToLowerInvariant()) { Fail "Manifest SHA mismatch: $relative" }
+        $listed[$relative] = $true
+    }
+    $actualFiles = @(Get-ChildItem -LiteralPath $StagePath -Recurse -File | ForEach-Object {
+        $_.FullName.Substring($StagePath.Length + 1).Replace('\', '/')
+    } | Where-Object { $_ -ne 'MANIFEST-SHA256.txt' })
+    if (@($actualFiles | Sort-Object -CaseSensitive) -cne @($listed.Keys | Sort-Object -CaseSensitive)) {
+        Fail 'Manifest file set does not match package file set'
+    }
+}
+
 try {
     $archive = [IO.Compression.ZipFile]::OpenRead($package)
     try {
@@ -75,50 +98,45 @@ try {
         $names = New-Object System.Collections.Generic.List[string]
         foreach ($entry in $entries) {
             $name = $entry.FullName.Replace('\', '/')
-            if ($name -ne $entry.FullName) { Fail "backslash package entry is forbidden: $name" }
-            if ($name.EndsWith('/')) { Fail "directory ZIP entry is forbidden: $name" }
+            if ($name -ne $entry.FullName) { Fail "backslash package entry: $name" }
+            if ($name.EndsWith('/')) { Fail "directory ZIP entry: $name" }
             if ($name.StartsWith('/') -or $name -match '^[A-Za-z]:') { Fail "absolute package entry: $name" }
             if ($name -match '(^|/)\.\.?(/|$)' -or $name.IndexOf([char]0) -ge 0) {
                 Fail "path traversal/NUL package entry: $name"
             }
-            if ($name -match '(^|/)(\.env|evidence)(/|$)' -or $name -match '\.zip$') {
+            if ($name -match '(?i)(^|/)(\.env|evidence)(/|$)' -or $name -match '(?i)\.zip$') {
                 Fail "forbidden POC package entry: $name"
             }
             if ($name -match '(?i)deploy/p2-003/(extensions|runtime)|remote-ops-guacamole\.jar|guac-mysql-data') {
                 Fail "formal P2-003 material entry: $name"
             }
             if ($names.Contains($name)) { Fail "duplicate ZIP entry: $name" }
-            $names.Add($name)
-            $expectedTime = [DateTime]::Parse('1980-01-01T00:00:00')
-            if ($entry.LastWriteTime.DateTime.Ticks -ne $expectedTime.Ticks) {
+            [void]$names.Add($name)
+            if ($entry.LastWriteTime.DateTime.ToUniversalTime() -ne [DateTime]::Parse('1980-01-01T00:00:00Z').ToUniversalTime()) {
                 Fail "ZIP entry timestamp is not fixed: $name"
             }
             if ($entry.ExternalAttributes -ne 0) { Fail "ZIP entry metadata is not fixed: $name" }
-            if ($name -notlike '*.jar') {
-                [void](Get-EntryText $entry $true)
-            }
+            if ($name -notlike '*.jar' -and $name -notlike '*.tar') { [void](Get-EntryText $entry) }
         }
-        $sorted = Sort-OrdinalNames $names.ToArray()
-        if (-not (Compare-OrdinalLists $names.ToArray() $sorted)) {
+        if ($names.ToArray() -cne (Sort-OrdinalNames $names.ToArray())) {
             Fail 'ZIP entry order is not deterministic ordinal order'
         }
 
-        $required = @(
+        foreach ($required in @(
             '.env.example', 'README.md', 'EXACT-EVENT-BOUNDARY.md', 'COMPANY-POC-RUNBOOK.md',
             'docker-compose.yml', 'companion/Dockerfile', 'scripts/common.sh', 'scripts/prepare.sh',
             'scripts/preflight.sh', 'scripts/deploy.sh', 'scripts/status.sh', 'scripts/rollback.sh',
-            'scripts/cleanup.sh', 'scripts/validate.sh', 'scripts/collect-evidence.sh',
-            'scripts/guacamole-entrypoint.sh', 'validator/fe012_04_validator.py',
+            'scripts/cleanup.sh', 'scripts/cleanup-leases.sh', 'scripts/validate.sh', 'scripts/collect-evidence.sh',
+            'scripts/load-images.sh', 'scripts/guacamole-entrypoint.sh', 'validator/fe012_04_validator.py',
             'templates/POC-12-FIELDS.template.md', 'tools/validate-poc-package.ps1',
             'tools/build-poc-package.ps1', 'runtime/extension/remote-ops-fe012-04-poc.jar',
-            'runtime/catalog/connection-catalog.properties', 'runtime/secrets/mysql_password',
-            'runtime/secrets/mysql_root_password', 'runtime/secrets/poc_redeem_secret',
-            'runtime/ca/README.txt', 'runtime/audit/.keep', 'runtime/transfer/.keep',
-            'SOURCE-COMMIT.txt', 'POC-STATUS.txt', 'MANIFEST-SHA256.txt',
-            'source/gateway/app/poc/companion.py',
-            'source/gateway/tests/test_fe012_04_companion.py'
-        )
-        foreach ($name in $required) { [void](Get-Entry $archive $name) }
+            'runtime/catalog/.keep', 'runtime/secrets/.keep', 'runtime/ca/.keep',
+            'runtime/audit/.keep', 'runtime/transfer/.keep', 'runtime/input/.keep',
+            'runtime/input/README.txt', 'SOURCE-COMMIT.txt', 'POC-STATUS.txt',
+            'MANIFEST-SHA256.txt', 'images/IMAGE-MANIFEST.txt',
+            'images/remote-ops-fe012-04-poc-companion.tar',
+            'source/gateway/app/poc/companion.py', 'source/gateway/tests/test_fe012_04_companion.py'
+        )) { [void](Get-Entry $archive $required) }
 
         foreach ($entry in $entries) {
             $destination = Join-Path $stage ($entry.FullName -replace '/', '\')
@@ -126,7 +144,8 @@ try {
             if ($parent) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
             $input = $entry.Open()
             try {
-                $output = [IO.File]::Open($destination, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                $output = [IO.File]::Open($destination, [IO.FileMode]::CreateNew,
+                    [IO.FileAccess]::Write, [IO.FileShare]::None)
                 try { $input.CopyTo($output) } finally { $output.Dispose() }
             }
             finally { $input.Dispose() }
@@ -134,78 +153,80 @@ try {
     }
     finally { $archive.Dispose() }
 
-    $manifestPath = Join-Path $stage 'MANIFEST-SHA256.txt'
-    $sourcePath = Join-Path $stage 'SOURCE-COMMIT.txt'
-    $manifestText = Decode-Utf8 ([IO.File]::ReadAllBytes($manifestPath)) 'MANIFEST-SHA256.txt' $true
-    $sourceCommit = (Decode-Utf8 ([IO.File]::ReadAllBytes($sourcePath)) 'SOURCE-COMMIT.txt' $true).Trim()
+    $sourceCommit = (Decode-Utf8 ([IO.File]::ReadAllBytes((Join-Path $stage 'SOURCE-COMMIT.txt'))) 'SOURCE-COMMIT.txt' $true).Trim()
     if ($sourceCommit -notmatch '^[0-9a-fA-F]{40}$') { Fail 'SOURCE-COMMIT.txt is not a full SHA' }
     $status = Decode-Utf8 ([IO.File]::ReadAllBytes((Join-Path $stage 'POC-STATUS.txt'))) 'POC-STATUS.txt' $true
     if ($status -notmatch 'NON-DELIVERY' -or $status -notmatch [regex]::Escape("SOURCE-COMMIT=$sourceCommit")) {
         Fail 'POC-STATUS.txt is not bound to SOURCE-COMMIT.txt'
     }
+    $envText = Get-Content -Raw -LiteralPath (Join-Path $stage '.env.example')
+    foreach ($suffix in @('GUACAMOLE', 'GUACD', 'MYSQL', 'COMPANION')) {
+        if ($envText -notmatch "(?m)^FE012_04_POC_${suffix}_IMAGE=[^@`r`n]+$") { Fail "${suffix} image name is invalid" }
+        if ($envText -notmatch "(?m)^FE012_04_POC_${suffix}_IMAGE_DIGEST=sha256:[0-9a-f]{64}$") { Fail "${suffix} image digest is invalid" }
+    }
+    if ($envText -match '(?i)POC-FIXTURE|synthetic\.invalid|CHANGE-ME') { Fail '.env.example contains fixture input' }
 
-    $listed = @{}
-    foreach ($line in $manifestText -split "`n") {
-        if ([string]::IsNullOrEmpty($line)) { continue }
-        if ($line -notmatch '^([0-9a-fA-F]{64})  (.+)$') { Fail "invalid Manifest line: $line" }
-        $relative = $Matches[2].Replace('\', '/')
-        if ($relative -eq 'MANIFEST-SHA256.txt' -or $listed.ContainsKey($relative)) {
-            Fail "invalid or duplicate Manifest path: $relative"
+    foreach ($path in @('runtime/catalog', 'runtime/secrets', 'runtime/ca', 'runtime/audit', 'runtime/transfer', 'runtime/input')) {
+        $directory = Join-Path $stage ($path -replace '/', '\')
+        foreach ($file in @(Get-ChildItem -LiteralPath $directory -File)) {
+            if ($path -eq 'runtime/ca' -and $file.Name -eq 'README.txt') { continue }
+            if ($path -eq 'runtime/input' -and $file.Name -eq 'README.txt') { continue }
+            if ($file.Name -ne '.keep') { Fail "runtime placeholder directory contains material: $path/$($file.Name)" }
         }
-        $path = Join-Path $stage ($relative -replace '/', '\')
-        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { Fail "Manifest entry is missing: $relative" }
-        $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
-        if ($actual -ne $Matches[1].ToLowerInvariant()) { Fail "Manifest SHA mismatch: $relative" }
-        $listed[$relative] = $true
     }
-    $actualFiles = @(Get-ChildItem -LiteralPath $stage -Recurse -File | ForEach-Object {
-        $_.FullName.Substring($stage.Length + 1).Replace('\', '/')
-    } | Where-Object { $_ -ne 'MANIFEST-SHA256.txt' } | Sort-Object -CaseSensitive)
-    $listedFiles = @($listed.Keys | Sort-Object -CaseSensitive)
-    if (-not (Compare-OrdinalLists $actualFiles $listedFiles)) {
-        Fail 'Manifest file set does not match package file set'
-    }
-
     $jarPath = Join-Path $stage 'runtime/extension/remote-ops-fe012-04-poc.jar'
     $jar = [IO.Compression.ZipFile]::OpenRead($jarPath)
     try {
         $jarNames = @($jar.Entries | ForEach-Object { $_.FullName })
-        foreach ($name in @(
+        foreach ($required in @(
             'META-INF/MANIFEST.MF', 'guac-manifest.json',
             'org/apache/guacamole/remoteops/poc/Fe01204AuthenticationProvider.class',
-            'org/apache/guacamole/remoteops/poc/Fe01204JsonCodec.class',
+            'org/apache/guacamole/remoteops/poc/Fe01204CompanionMonitor.class',
             'org/apache/guacamole/remoteops/poc/Fe01204TransferSocket.class',
-            'org/apache/guacamole/remoteops/poc/Fe01204TransferDirectoryGuard.class'
-        )) {
-            if ($jarNames -notcontains $name) { Fail "POC JAR entry is missing: $name" }
-        }
-        $jarManifest = Get-Entry $jar 'META-INF/MANIFEST.MF'
-        $jarManifestText = Get-EntryText $jarManifest $false
-        if ($jarManifestText -notmatch "(?m)^RemoteOps-Source-Commit:\s*$([regex]::Escape($sourceCommit))\s*$") {
+            'org/apache/guacamole/remoteops/poc/Fe01204TransferDirectoryGuard.class',
+            'org/apache/guacamole/remoteops/poc/Fe01204JsonCodec.class'
+        )) { if ($jarNames -notcontains $required) { Fail "POC JAR entry missing: $required" } }
+        $manifest = Get-ZipText $jar 'META-INF/MANIFEST.MF'
+        if ($manifest -notmatch "(?m)^RemoteOps-Source-Commit:\s*$([regex]::Escape($sourceCommit))\s*$") {
             Fail 'POC JAR source commit does not match SOURCE-COMMIT.txt'
         }
-        $guacManifestText = Get-EntryText (Get-Entry $jar 'guac-manifest.json') $false
-        if ($guacManifestText -notmatch [regex]::Escape('org.apache.guacamole.remoteops.poc.Fe01204AuthenticationProvider')) {
-            Fail 'POC root guac-manifest does not register the POC provider'
+        $guac = Get-ZipText $jar 'guac-manifest.json'
+        if ($guac -notmatch 'org\.apache\.guacamole\.remoteops\.poc\.Fe01204AuthenticationProvider') {
+            Fail 'POC root guac-manifest does not register provider'
         }
     }
     finally { $jar.Dispose() }
-
-    foreach ($secret in @('mysql_password', 'mysql_root_password', 'poc_redeem_secret')) {
-        $value = (Get-Content -Raw -LiteralPath (Join-Path $stage "runtime/secrets/$secret")).Trim()
-        if ($value -notlike 'POC-FIXTURE-*' -or $value -match 'BEGIN .*PRIVATE KEY') {
-            Fail "runtime secret is not a fictional fixture: $secret"
+    $imageManifestPath = Join-Path $stage 'images/IMAGE-MANIFEST.txt'
+    $imageManifest = Decode-Utf8 ([IO.File]::ReadAllBytes($imageManifestPath)) 'images/IMAGE-MANIFEST.txt' $true
+    $companionNameMatch = [regex]::Match($imageManifest, '(?m)^companion-image=([^\r\n]+)$')
+    if (-not $companionNameMatch.Success -or $companionNameMatch.Groups[1].Value -notmatch '^[A-Za-z0-9./:_-]+$') {
+        Fail 'companion image name is missing or invalid'
+    }
+    $companionDigestMatch = [regex]::Match($imageManifest, '(?m)^companion-image-digest=(sha256:[0-9a-f]{64})$')
+    if (-not $companionDigestMatch.Success) { Fail 'companion image digest missing' }
+    if ($imageManifest -notmatch '(?m)^maven-image=maven:3\.9-eclipse-temurin-8@sha256:[0-9a-f]{64}$') { Fail 'Maven image is not digest pinned' }
+    if ($imageManifest -notmatch '(?m)^python-image=python:3\.12-alpine@sha256:[0-9a-f]{64}$') { Fail 'Python image is not digest pinned' }
+    foreach ($imageKey in @('guacamole-image', 'guacd-image', 'mysql-image')) {
+        if ($imageManifest -notmatch "(?m)^${imageKey}=[A-Za-z0-9./:_-]+@sha256:[0-9a-f]{64}$") {
+            Fail "${imageKey} is not digest pinned"
         }
     }
-    $compose = Get-Content -Raw -LiteralPath (Join-Path $stage 'docker-compose.yml')
-    if ($compose -notmatch 'REMOTE_OPS_FE01204_POC_REDEEM_ENDPOINT:\s*https://') {
-        Fail 'bundled Compose redeem endpoint is not HTTPS'
+    $envCompanionName = [regex]::Match($envText, '(?m)^FE012_04_POC_COMPANION_IMAGE=([^\r\n]+)$')
+    $envCompanionDigest = [regex]::Match($envText, '(?m)^FE012_04_POC_COMPANION_IMAGE_DIGEST=(sha256:[0-9a-f]{64})$')
+    if (-not $envCompanionName.Success -or $envCompanionName.Groups[1].Value -cne $companionNameMatch.Groups[1].Value) {
+        Fail 'companion image name does not match IMAGE-MANIFEST.txt'
     }
-    if ($compose -match 'deploy/p2-003/(extensions|runtime)|remote-ops-guacamole\.jar|guac-mysql-data') {
-        Fail 'bundled Compose references formal P2-003 material'
+    if (-not $envCompanionDigest.Success -or $envCompanionDigest.Groups[1].Value -cne $companionDigestMatch.Groups[1].Value) {
+        Fail 'companion image digest does not match IMAGE-MANIFEST.txt'
     }
+    $tarDigestMatch = [regex]::Match($imageManifest, '(?m)^companion-tar-sha256=([0-9a-f]{64})$')
+    if (-not $tarDigestMatch.Success) { Fail 'companion image tar digest missing' }
+    $tarHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $stage 'images/remote-ops-fe012-04-poc-companion.tar')).Hash.ToLowerInvariant()
+    if ($tarHash -ne $tarDigestMatch.Groups[1].Value) { Fail 'companion image tar digest mismatch' }
+
+    Assert-Manifest $stage
     Write-Output 'RESULT: PASS'
-    Write-Output 'REASON: fixed ZIP metadata/order, strict UTF-8/LF text, Manifest, runtime isolation and POC JAR entries verified'
+    Write-Output 'REASON: v0.3 fixed ZIP metadata/order, strict text, placeholder-only runtime, image binding, Manifest and POC JAR verified'
 }
 finally {
     if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }

@@ -27,7 +27,7 @@
 
 - `docker-compose.yml`：只含 POC 命名的 MySQL、guacd、companion、Guacamole 服务。
 - `scripts/`：`prepare`、`preflight`、`deploy`、`status`、`validate`、`rollback`、`cleanup`、
-  脱敏采集，以及 Guacamole runtime env wrapper。
+  脱敏采集、离线镜像 load，以及 Guacamole runtime env wrapper。
 - `companion/`：POC companion 镜像定义；源码随包放在 `source/gateway/app/poc/companion.py`。
 - `validator/`：本机结构/路径/JAR 检查与分离的 `LOCAL_CONTRACT_*` 输出。
 - `templates/`：12 字段公司回传模板，默认全部 `PENDING`。
@@ -42,9 +42,11 @@ docker compose --env-file deploy/p2-003/fe012-04-poc/.env.example `
   -f deploy/p2-003/fe012-04-poc/docker-compose.yml config
 ```
 
-临时包只能由 `tools/build-poc-package.ps1` 生成，名称必须含 `POC-NON-DELIVERY`，并通过
-`tools/validate-poc-package.ps1`。builder 会从当前干净 Git HEAD 获取 SOURCE-COMMIT，先用
-`maven:3.9-eclipse-temurin-8` 的 POC profile 构建 JAR，再构建默认产物做 POC 排除负门禁。
+临时包只能由 `tools/build-poc-package.ps1` 生成，名称必须为 v0.3.0 的
+`POC-NON-DELIVERY` 包，并通过 `tools/validate-poc-package.ps1`。builder 会从当前干净 Git
+HEAD 建立固定提交 archive，使用 digest 固定的 Maven/Python 输入构建并绑定 JAR/companion
+image，最后再次确认 HEAD 未变化且 worktree 干净。随机 secret、私钥、CA、真实 RDP input 和
+由 input 生成的 catalog 只存在于解包后的 runtime，不进入 ZIP。
 
 ## 严格边界
 

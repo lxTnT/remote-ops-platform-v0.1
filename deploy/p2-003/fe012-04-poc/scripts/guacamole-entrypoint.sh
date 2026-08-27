@@ -5,7 +5,7 @@ set -eu
 # user. Read the POC secret before that drop, then expose only the exact Java
 # environment contract. The secret is never placed in a Compose file or URL.
 runtime_root=/poc-runtime
-secret_file="${runtime_root}/secrets/poc_redeem_secret"
+secret_file=/run/secrets/poc_redeem_secret
 [ -r "$secret_file" ] || {
     echo 'FE012-04 POC redeem secret is missing' >&2
     exit 78

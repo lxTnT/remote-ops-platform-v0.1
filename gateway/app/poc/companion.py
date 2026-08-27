@@ -18,6 +18,7 @@ import os
 import re
 import secrets
 import ssl
+import stat
 import threading
 import time
 from pathlib import Path
@@ -30,6 +31,7 @@ POLICIES = frozenset({"NO_FILE", "UPLOAD_ONLY", "DOWNLOAD_ONLY", "BOTH"})
 COOKIE_TICKET = "remote_ops_guacamole_ticket"
 COOKIE_SESSION = "remote_ops_browser_session"
 LEASE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{24,64}$")
+LEASE_MARKER = ".poc-lease-claimed"
 CONTROL_CHARS = frozenset(chr(value) for value in range(32)) | {chr(127)}
 
 
@@ -82,14 +84,6 @@ def _contained(root: Path, path: Path, label: str) -> Path:
     return candidate
 
 
-def _opaque_lease_name() -> str:
-    for _ in range(8):
-        value = secrets.token_urlsafe(24).replace("-", "_").replace("~", "_")
-        if LEASE_PATTERN.fullmatch(value):
-            return value
-    raise CompanionError(500, "LEASE_NAME_ALLOCATION_FAILED")
-
-
 class CompanionState:
     """Thread-safe state for synthetic grants, policy and audit output."""
 
@@ -107,8 +101,17 @@ class CompanionState:
         self.runtime_root = _secure_real_path(runtime_root, "runtime_root", directory=True)
         self.transfer_root = _contained(self.runtime_root, transfer_root, "transfer_root")
         self.transfer_root = _secure_real_path(self.transfer_root, "transfer_root", directory=True)
+        transfer_stat = os.stat(self.transfer_root, follow_symlinks=False)
+        self._transfer_identity = (transfer_stat.st_dev, transfer_stat.st_ino)
+        transfer_mode = stat.S_IMODE(transfer_stat.st_mode)
+        if os.name != "nt" and (transfer_mode != 0o555 or transfer_stat.st_uid != 0):
+            raise CompanionError(500, "TRANSFER_ROOT_PARENT_WRITABLE")
+        # prepare/preflight enforce root ownership and mode on the immutable
+        # parent; the companion runs as the configured guacd UID and writes
+        # only inside its already-owned lease children.
         self.audit_path = _contained(self.runtime_root, audit_path, "audit_path")
-        self.audit_path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        if not self.audit_path.parent.is_dir() or self.audit_path.parent.is_symlink():
+            raise CompanionError(500, "AUDIT_PARENT_UNAVAILABLE")
         if self.audit_path.is_symlink():
             raise CompanionError(500, "AUDIT_PATH_SYMLINK")
         self.redeem_secret = _required_text(redeem_secret, "redeem_secret")
@@ -123,6 +126,8 @@ class CompanionState:
         self._policy = policy
         self._enabled = True
         self._grants: dict[str, dict[str, Any]] = {}
+        self._leases: dict[str, Path] = {}
+        self._lease_pool = self._discover_lease_pool()
         self._lock = threading.RLock()
         flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY
         nofollow = getattr(os, "O_NOFOLLOW", 0)
@@ -132,6 +137,32 @@ class CompanionState:
     def close(self) -> None:
         with self._lock:
             self._audit_file.close()
+
+    def _discover_lease_pool(self) -> tuple[Path, ...]:
+        try:
+            children = sorted(self.transfer_root.iterdir(), key=lambda item: item.name)
+        except OSError as error:
+            raise CompanionError(500, "LEASE_POOL_UNAVAILABLE") from error
+        pool: list[Path] = []
+        for child in children:
+            if child.name == ".keep":
+                if child.is_symlink() or not child.is_file():
+                    raise CompanionError(500, "LEASE_DIRECTORY_NOT_REAL")
+                continue
+            if not LEASE_PATTERN.fullmatch(child.name):
+                raise CompanionError(500, "LEASE_DIRECTORY_NAME_INVALID")
+            if child.is_symlink() or not child.is_dir():
+                raise CompanionError(500, "LEASE_DIRECTORY_NOT_REAL")
+            mode = stat.S_IMODE(os.stat(child, follow_symlinks=False).st_mode)
+            if os.name != "nt" and mode != 0o700:
+                raise CompanionError(500, "LEASE_DIRECTORY_MODE_INVALID")
+            metadata = child.stat()
+            if metadata.st_uid != self.guacd_uid or metadata.st_gid != self.guacd_gid:
+                raise CompanionError(500, "LEASE_DIRECTORY_OWNER_INVALID")
+            pool.append(child)
+        if not pool:
+            raise CompanionError(500, "LEASE_POOL_EMPTY")
+        return tuple(pool)
 
     @property
     def policy(self) -> str:
@@ -179,31 +210,107 @@ class CompanionState:
                 raise CompanionError(401, "REDEEM_GRANT_INVALID")
             if grant["redeemed"] or time.monotonic() - grant["created"] > GRANT_TTL_SECONDS:
                 raise CompanionError(409, "REDEEM_GRANT_USED_OR_EXPIRED")
-            lease_name = _opaque_lease_name()
-            lease_path = self.transfer_root / lease_name
-            try:
-                lease_path.mkdir(mode=0o700)
-                if hasattr(os, "chown"):
-                    os.chown(lease_path, self.guacd_uid, self.guacd_gid)
-            except FileExistsError as error:
-                raise CompanionError(500, "LEASE_DIRECTORY_COLLISION") from error
-            except OSError as error:
-                raise CompanionError(500, "LEASE_DIRECTORY_CREATE_FAILED") from error
+            lease_id = "poc-lease-" + hashlib.sha256(ticket.encode()).hexdigest()[:16]
+            lease_name, lease_path = self._claim_lease(lease_id)
             grant["redeemed"] = True
+            grant["lease_id"] = lease_id
+            grant["lease_path"] = lease_path
+            self._leases[lease_id] = lease_path
             upload = self._policy in {"UPLOAD_ONLY", "BOTH"}
             download = self._policy in {"DOWNLOAD_ONLY", "BOTH"}
             return {
                 "connectionId": "poc-connection",
-                "leaseId": "poc-lease-" + hashlib.sha256(ticket.encode()).hexdigest()[:16],
+                "leaseId": lease_id,
                 "launchReference": "poc-launch-" + secrets.token_hex(8),
                 "operation": "INITIAL_REDEEM",
-                "expiresAt": "2030-01-01T00:00:00Z",
+                "expiresAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + GRANT_TTL_SECONDS)),
                 "uploadEnabled": upload,
                 "downloadEnabled": download,
                 "driveName": "RemoteOps 文件中转",
                 "drivePath": "/transfer/" + lease_name,
                 "createDrivePath": True,
             }
+
+    def _claim_lease(self, lease_id: str) -> tuple[str, Path]:
+        self._assert_transfer_root()
+        for lease_path in self._lease_pool:
+            if lease_path.is_symlink() or not lease_path.is_dir():
+                raise CompanionError(500, "LEASE_DIRECTORY_NOT_REAL")
+            marker = lease_path / LEASE_MARKER
+            try:
+                descriptor = os.open(
+                    marker,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                try:
+                    os.write(descriptor, lease_id.encode("ascii"))
+                finally:
+                    os.close(descriptor)
+                return lease_path.name, lease_path
+            except FileExistsError:
+                continue
+            except OSError as error:
+                raise CompanionError(500, "LEASE_CLAIM_FAILED") from error
+        raise CompanionError(409, "LEASE_POOL_EXHAUSTED")
+
+    def cleanup_lease(self, lease_id: str, active: Any) -> dict[str, Any]:
+        lease_id = _required_text(lease_id, "lease_id")
+        if not isinstance(active, bool):
+            raise CompanionError(400, "LEASE_ACTIVITY_REQUIRED")
+        if active:
+            raise CompanionError(409, "LEASE_TRANSFER_ACTIVE_OR_UNKNOWN")
+        with self._lock:
+            self._assert_transfer_root()
+            lease_path = self._leases.get(lease_id)
+            if lease_path is None:
+                raise CompanionError(404, "LEASE_NOT_FOUND")
+            self._assert_lease_path(lease_path)
+            try:
+                for child in list(lease_path.iterdir()):
+                    self._remove_lease_entry(child, lease_path)
+            except OSError as error:
+                raise CompanionError(409, "LEASE_CLEANUP_FAILED") from error
+            self._leases.pop(lease_id, None)
+            return {"cleaned": True, "leaseId": lease_id, "directory": lease_path.name}
+
+    def _assert_transfer_root(self) -> None:
+        if self.transfer_root.is_symlink() or not self.transfer_root.is_dir():
+            raise CompanionError(500, "TRANSFER_ROOT_INVALID")
+        try:
+            resolved = self.transfer_root.resolve(strict=True)
+            current = os.stat(resolved, follow_symlinks=False)
+        except OSError as error:
+            raise CompanionError(500, "TRANSFER_ROOT_UNAVAILABLE") from error
+        if resolved != self.transfer_root or (
+            current.st_dev,
+            current.st_ino,
+        ) != self._transfer_identity:
+            raise CompanionError(500, "TRANSFER_ROOT_REPLACED")
+        if os.name != "nt" and (
+            stat.S_IMODE(current.st_mode) != 0o555 or current.st_uid != 0
+        ):
+            raise CompanionError(500, "TRANSFER_ROOT_PARENT_WRITABLE")
+
+    def _assert_lease_path(self, lease_path: Path) -> None:
+        if lease_path.parent != self.transfer_root or lease_path.is_symlink() or not lease_path.is_dir():
+            raise CompanionError(500, "LEASE_DIRECTORY_ESCAPE")
+        real = lease_path.resolve(strict=True)
+        if real != lease_path or real.parent != self.transfer_root:
+            raise CompanionError(500, "LEASE_DIRECTORY_ESCAPE")
+
+    def _remove_lease_entry(self, path: Path, lease_root: Path) -> None:
+        if path.is_symlink():
+            raise CompanionError(409, "LEASE_SYMLINK_PRESENT")
+        if path.is_dir():
+            real = path.resolve(strict=True)
+            if real.parent != lease_root and not real.is_relative_to(lease_root):
+                raise CompanionError(500, "LEASE_CONTENT_ESCAPE")
+            for child in list(path.iterdir()):
+                self._remove_lease_entry(child, lease_root)
+            path.rmdir()
+            return
+        path.unlink()
 
     def record_audit(self, event: dict[str, Any]) -> None:
         allowed = {
@@ -239,6 +346,37 @@ class CompanionState:
         encoded = line.encode("utf-8")
         if len(encoded) > MAX_BODY_BYTES:
             raise CompanionError(413, "AUDIT_EVENT_TOO_LARGE")
+        with self._lock:
+            self._audit_file.write(line)
+            self._audit_file.flush()
+            os.fsync(self._audit_file.fileno())
+
+    def record_control(
+        self,
+        action: str,
+        operator_id: str,
+        *,
+        enabled: bool | None = None,
+        lease_id: str | None = None,
+    ) -> None:
+        action = _required_text(action, "action")
+        operator_id = _required_text(operator_id, "operator_id")
+        if enabled is not None and not isinstance(enabled, bool):
+            raise CompanionError(400, "CONTROL_ENABLED_INVALID")
+        if lease_id is not None:
+            lease_id = _required_text(lease_id, "lease_id")
+        event: dict[str, Any] = {
+            "event": "CONTROL",
+            "action": action,
+            "operator_id": operator_id,
+        }
+        if enabled is not None:
+            event["enabled"] = enabled
+        if lease_id is not None:
+            event["lease_id"] = lease_id
+        line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
+        if len(line.encode("utf-8")) > MAX_BODY_BYTES:
+            raise CompanionError(413, "CONTROL_EVENT_TOO_LARGE")
         with self._lock:
             self._audit_file.write(line)
             self._audit_file.flush()
@@ -316,7 +454,17 @@ class CompanionHandler(http.server.BaseHTTPRequestHandler):
                     "HttpOnly; Secure; SameSite=Strict",
                 ]
                 self._send_json(200, {"location": "/v1/browser/handoff"}, cookies)
+            elif path == "/v1/status":
+                _authorization(self, self.server.state)
+                self._send_json(
+                    200,
+                    {
+                        "enabled": self.server.state.enabled,
+                        "policy": self.server.state.policy,
+                    },
+                )
             elif path == "/v1/policy":
+                _authorization(self, self.server.state)
                 self._send_json(
                     200,
                     {"policy": self.server.state.policy, "enabled": self.server.state.enabled},
@@ -329,7 +477,13 @@ class CompanionHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         try:
-            if path in {"/v1/extension/redeem", "/v1/policy", "/v1/audit", "/v1/kill-switch"}:
+            if path in {
+                "/v1/extension/redeem",
+                "/v1/policy",
+                "/v1/audit",
+                "/v1/kill-switch",
+                "/v1/lease/cleanup",
+            }:
                 _authorization(self, self.server.state)
             payload = _read_json_body(self)
             if path == "/v1/extension/redeem":
@@ -339,14 +493,28 @@ class CompanionHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, result)
             elif path == "/v1/policy":
                 policy = _required_text(payload.get("policy"), "policy")
-                self._send_json(200, {"policy": self.server.state.set_policy(policy)})
+                value = self.server.state.set_policy(policy)
+                self.server.state.record_control(
+                    "POLICY_CHANGE", payload.get("operatorId", "poc-operator")
+                )
+                self._send_json(200, {"policy": value})
             elif path == "/v1/audit":
                 self.server.state.record_audit(payload)
                 self._send_json(202, {"accepted": True})
             elif path == "/v1/kill-switch":
-                self._send_json(
-                    200, {"enabled": self.server.state.set_enabled(payload.get("enabled"))}
+                enabled = self.server.state.set_enabled(payload.get("enabled"))
+                self.server.state.record_control(
+                    "KILL_SWITCH", payload.get("operatorId", "poc-operator"), enabled=enabled
                 )
+                self._send_json(200, {"enabled": enabled})
+            elif path == "/v1/lease/cleanup":
+                lease_id = payload.get("leaseId", payload.get("lease_id"))
+                result = self.server.state.cleanup_lease(lease_id, payload.get("active"))
+                self.server.state.record_control(
+                    "LEASE_CLEANUP", payload.get("operatorId", "poc-operator"),
+                    lease_id=result["leaseId"],
+                )
+                self._send_json(200, result)
             else:
                 self._send_json(404, {"error": "NOT_FOUND"})
         except CompanionError as error:

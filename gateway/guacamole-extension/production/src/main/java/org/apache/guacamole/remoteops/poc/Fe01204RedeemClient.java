@@ -163,7 +163,7 @@ public final class Fe01204RedeemClient implements Fe01204LeaseRedeemer {
         }
     }
 
-    private static SSLContext createSslContext(Path caPath) throws Exception {
+    static SSLContext createSslContext(Path caPath) throws Exception {
         if (caPath == null)
             throw new IOException("POC redeem CA is not configured");
         CertificateFactory factory = CertificateFactory.getInstance("X.509");

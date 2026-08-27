@@ -432,13 +432,30 @@ class LeaseDirectoryAllocator:
         self.root = root
         if not root.is_absolute() or root.is_symlink() or not root.is_dir():
             raise ValueError("lease directory root must be an existing absolute directory")
+        self._root_real = root.resolve(strict=True)
+        if self._root_real != root:
+            raise ValueError("lease directory root must not contain symlinks")
+        root_stat = root.stat()
+        self._root_identity = (root_stat.st_dev, root_stat.st_ino)
+
+    def _checked_root(self) -> Path:
+        if self.root.is_symlink() or not self.root.is_dir():
+            raise TransferRejected("LEASE_DIRECTORY_ROOT_INVALID")
+        resolved = self.root.resolve(strict=True)
+        if resolved != self._root_real:
+            raise TransferRejected("LEASE_DIRECTORY_ROOT_REPLACED")
+        current_stat = resolved.stat()
+        if (current_stat.st_dev, current_stat.st_ino) != self._root_identity:
+            raise TransferRejected("LEASE_DIRECTORY_ROOT_REPLACED")
+        return resolved
 
     def allocate(self) -> Path:
+        root = self._checked_root()
         for _ in range(8):
             name = secrets.token_urlsafe(24).replace("-", "_").replace("~", "_")
             if not LEASE_DIRECTORY_PATTERN.fullmatch(name):
                 continue
-            path = self.root / name
+            path = root / name
             try:
                 path.mkdir(mode=0o700)
             except FileExistsError:
@@ -447,7 +464,7 @@ class LeaseDirectoryAllocator:
         raise RuntimeError("could not allocate an opaque lease directory")
 
     def cleanup(self, path: Path) -> None:
-        resolved_root = self.root.resolve(strict=True)
+        resolved_root = self._checked_root()
         if path.is_symlink():
             raise TransferRejected("LEASE_DIRECTORY_SYMLINK")
         try:

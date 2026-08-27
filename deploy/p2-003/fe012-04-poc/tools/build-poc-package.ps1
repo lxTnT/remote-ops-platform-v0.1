@@ -7,9 +7,11 @@ param(
 $ErrorActionPreference = 'Stop'
 $pocRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $pocRoot '..\..\..')).Path
-$productionRoot = Join-Path $repoRoot 'gateway\guacamole-extension\production'
+$productionRelative = 'gateway\guacamole-extension\production'
 $jarName = 'remote-ops-fe012-04-poc.jar'
-$zipName = 'FE-012-04-POC-NON-DELIVERY-v0.2.0.zip'
+$zipName = 'FE-012-04-POC-NON-DELIVERY-v0.3.0.zip'
+$mavenImage = 'maven:3.9-eclipse-temurin-8@sha256:b595d84453cef0567168b65c0566743114a6a47d2ad7e7a712a20cf4f4555fd4'
+$companionImageName = 'remote-ops-fe012-04-poc-companion:v0.3.0'
 $lf = [string][char]10
 
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
@@ -37,35 +39,63 @@ function Get-SourceCommit {
     return $commit.ToLowerInvariant()
 }
 
-function Invoke-Maven([bool]$PocProfile, [string]$SourceCommit) {
-    $mvn = Get-Command mvn.exe -ErrorAction SilentlyContinue
-    $goals = @()
-    if ($PocProfile) { $goals += '-Pfe012-04-poc' }
-    $goals += "-Dremoteops.sourceCommit=$SourceCommit"
-    $goals += '-DskipTests=false'
-    $goals += 'clean'
-    $goals += 'package'
-    if ($null -ne $mvn) {
-        Push-Location $productionRoot
-        try {
-            & mvn @goals
-            if ($LASTEXITCODE -ne 0) { Fail 'Maven build failed' }
-        }
-        finally { Pop-Location }
-        return
+function New-FixedSourceArchive([string]$SourceCommit, [string]$ArchivePath) {
+    $paths = @(
+        'deploy/p2-003/fe012-04-poc',
+        'gateway/app/poc',
+        'gateway/tests/test_fe012_04_file_transfer_poc.py',
+        'gateway/tests/test_fe012_04_companion.py',
+        'gateway/guacamole-extension/production/pom.xml',
+        'gateway/guacamole-extension/production/src/main/java/org/apache/guacamole/remoteops/poc',
+        'gateway/guacamole-extension/production/src/main/java/org/apache/guacamole/remoteops/ConnectionCatalog.java',
+        'gateway/guacamole-extension/production/src/main/java/org/apache/guacamole/remoteops/CookieClaims.java',
+        'gateway/guacamole-extension/production/src/main/resources/guac-manifest-fe012-04-poc.json',
+        'gateway/guacamole-extension/production/src/main/resources/guac-manifest.json',
+        'gateway/guacamole-extension/production/src/test/java/org/apache/guacamole/remoteops/poc'
+    )
+    $gitArgs = @('archive', '--format=zip', "--output=$ArchivePath", $SourceCommit, '--') + $paths
+    & git -C $repoRoot @gitArgs
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $ArchivePath -PathType Leaf)) {
+        Fail 'could not create the fixed-commit source archive'
     }
-    $docker = Get-Command docker.exe -ErrorAction SilentlyContinue
-    if ($null -eq $docker) { Fail 'Maven and Docker are unavailable for the POC build' }
-    $mount = '{0}:/workspace' -f $productionRoot
-    $mavenCache = 'fe012-04-poc-m2-cache:/root/.m2'
-    $dockerArgs = @('run', '--rm', '-v', $mavenCache, '-v', $mount, '-w', '/workspace', 'maven:3.9-eclipse-temurin-8', 'mvn')
-    $dockerArgs += $goals
+}
+
+function Invoke-Maven([string]$ProductionRoot, [bool]$PocProfile, [string]$SourceCommit) {
+    & docker image inspect $mavenImage *> $null
+    if ($LASTEXITCODE -ne 0) { Fail "fixed Maven image is unavailable: $mavenImage" }
+    $mount = 'type=bind,source={0},target=/workspace' -f $ProductionRoot
+    $dockerArgs = @(
+        'run', '--rm', '--platform', 'linux/amd64',
+        '--mount', $mount,
+        '--mount', 'type=volume,source=fe012-04-poc-m2-cache,target=/root/.m2',
+        '--workdir', '/workspace', $mavenImage, 'mvn', '-B'
+    )
+    if ($PocProfile) { $dockerArgs += '-Pfe012-04-poc' }
+    $dockerArgs += "-Dremoteops.sourceCommit=$SourceCommit"
+    $dockerArgs += '-DskipTests=false', 'clean', 'test', 'package'
     & docker @dockerArgs
-    if ($LASTEXITCODE -ne 0) { Fail 'Docker Maven build failed' }
+    if ($LASTEXITCODE -ne 0) {
+        if ($PocProfile) { Fail 'Docker Maven POC profile build failed' }
+        Fail 'Docker Maven default build failed'
+    }
+}
+
+function Get-ImageId([string]$Image) {
+    $id = (& docker image inspect '--format={{.Id}}' $Image).Trim()
+    if ($LASTEXITCODE -ne 0 -or $id -notmatch '^sha256:[0-9a-fA-F]{64}$') {
+        Fail "cannot resolve a content-addressed image ID: $Image"
+    }
+    return $id.ToLowerInvariant()
 }
 
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+function Get-ZipEntryNames([string]$ZipPath) {
+    $archive = [IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try { return @($archive.Entries | ForEach-Object { $_.FullName }) }
+    finally { $archive.Dispose() }
+}
 
 function Get-ZipEntryText([string]$ZipPath, [string]$EntryName) {
     $archive = [IO.Compression.ZipFile]::OpenRead($ZipPath)
@@ -83,18 +113,13 @@ function Get-ZipEntryText([string]$ZipPath, [string]$EntryName) {
     finally { $archive.Dispose() }
 }
 
-function Get-ZipEntryNames([string]$ZipPath) {
-    $archive = [IO.Compression.ZipFile]::OpenRead($ZipPath)
-    try { return @($archive.Entries | ForEach-Object { $_.FullName }) }
-    finally { $archive.Dispose() }
-}
-
 function Assert-PocJar([string]$JarPath, [string]$SourceCommit) {
     $names = Get-ZipEntryNames $JarPath
     foreach ($required in @(
         'META-INF/MANIFEST.MF',
         'guac-manifest.json',
         'org/apache/guacamole/remoteops/poc/Fe01204AuthenticationProvider.class',
+        'org/apache/guacamole/remoteops/poc/Fe01204CompanionMonitor.class',
         'org/apache/guacamole/remoteops/poc/Fe01204JsonCodec.class',
         'org/apache/guacamole/remoteops/poc/Fe01204TransferSocket.class',
         'org/apache/guacamole/remoteops/poc/Fe01204TransferDirectoryGuard.class'
@@ -103,7 +128,7 @@ function Assert-PocJar([string]$JarPath, [string]$SourceCommit) {
     }
     $manifest = Get-ZipEntryText $JarPath 'META-INF/MANIFEST.MF'
     if ($manifest -notmatch "(?m)^RemoteOps-Source-Commit:\s*$SourceCommit\s*$") {
-        Fail 'POC JAR source commit does not match the package source'
+        Fail 'POC JAR source commit does not match the fixed source archive'
     }
     $guacManifest = Get-ZipEntryText $JarPath 'guac-manifest.json'
     if ($guacManifest -notmatch 'org\.apache\.guacamole\.remoteops\.poc\.Fe01204AuthenticationProvider') {
@@ -122,7 +147,7 @@ function Assert-DefaultJar([string]$JarPath, [string]$SourceCommit) {
     if ($names -notcontains 'guac-manifest.json') { Fail 'default JAR root guac-manifest is missing' }
     $manifest = Get-ZipEntryText $JarPath 'META-INF/MANIFEST.MF'
     if ($manifest -notmatch "(?m)^RemoteOps-Source-Commit:\s*$SourceCommit\s*$") {
-        Fail 'default JAR source commit does not match the package source'
+        Fail 'default JAR source commit does not match the fixed source archive'
     }
     $guacManifest = Get-ZipEntryText $JarPath 'guac-manifest.json'
     if ($guacManifest -match 'org\.apache\.guacamole\.remoteops\.poc') {
@@ -167,19 +192,25 @@ function Sort-OrdinalItems([object[]]$Items) {
 Assert-CleanTree
 $sourceCommit = Get-SourceCommit
 $buildScratch = Join-Path ([IO.Path]::GetTempPath()) ('fe012-04-poc-build-' + [guid]::NewGuid().ToString('N'))
+$sourceArchive = Join-Path $buildScratch 'source.zip'
+$sourceRoot = Join-Path $buildScratch 'source'
 $stage = Join-Path ([IO.Path]::GetTempPath()) ('fe012-04-poc-package-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $buildScratch | Out-Null
 New-Item -ItemType Directory -Path $stage | Out-Null
 
 try {
-    Invoke-Maven $true $sourceCommit
+    New-FixedSourceArchive $sourceCommit $sourceArchive
+    Expand-Archive -LiteralPath $sourceArchive -DestinationPath $sourceRoot
+    $productionRoot = Join-Path $sourceRoot $productionRelative
+
+    Invoke-Maven $productionRoot $true $sourceCommit
     $pocJar = Join-Path $productionRoot 'target\remote-ops-guacamole-extension-0.1.0.jar'
     if (-not (Test-Path -LiteralPath $pocJar -PathType Leaf)) { Fail 'POC Maven JAR is missing' }
     Assert-PocJar $pocJar $sourceCommit
     $pocJarScratch = Join-Path $buildScratch $jarName
     Copy-BinaryEntry $pocJar $pocJarScratch
 
-    Invoke-Maven $false $sourceCommit
+    Invoke-Maven $productionRoot $false $sourceCommit
     $defaultJar = Join-Path $productionRoot 'target\remote-ops-guacamole-extension-0.1.0.jar'
     if (-not (Test-Path -LiteralPath $defaultJar -PathType Leaf)) { Fail 'default Maven JAR is missing' }
     Assert-DefaultJar $defaultJar $sourceCommit
@@ -188,13 +219,14 @@ try {
         '.env.example', 'README.md', 'EXACT-EVENT-BOUNDARY.md', 'COMPANY-POC-RUNBOOK.md',
         'docker-compose.yml', 'companion/Dockerfile', 'scripts/common.sh', 'scripts/prepare.sh',
         'scripts/preflight.sh', 'scripts/deploy.sh', 'scripts/status.sh', 'scripts/rollback.sh',
-        'scripts/cleanup.sh', 'scripts/validate.sh', 'scripts/collect-evidence.sh',
-        'scripts/guacamole-entrypoint.sh', 'validator/fe012_04_validator.py',
-        'templates/POC-12-FIELDS.template.md', 'tools/validate-poc-package.ps1',
-        'tools/build-poc-package.ps1'
+        'scripts/cleanup.sh', 'scripts/cleanup-leases.sh', 'scripts/validate.sh',
+        'scripts/collect-evidence.sh', 'scripts/load-images.sh', 'scripts/guacamole-entrypoint.sh',
+        'validator/fe012_04_validator.py', 'templates/POC-12-FIELDS.template.md',
+        'tools/validate-poc-package.ps1', 'tools/build-poc-package.ps1'
     )
     foreach ($relative in $packageFiles) {
-        Copy-TextEntry (Join-Path $pocRoot ($relative -replace '/', '\')) (Join-Path $stage ($relative -replace '/', '\'))
+        Copy-TextEntry (Join-Path $sourceRoot ($relative -replace '/', '\')) `
+            (Join-Path $stage ($relative -replace '/', '\'))
     }
     foreach ($relative in @(
         'gateway/app/poc/__init__.py',
@@ -203,36 +235,78 @@ try {
         'gateway/tests/test_fe012_04_file_transfer_poc.py',
         'gateway/tests/test_fe012_04_companion.py'
     )) {
-        Copy-TextEntry (Join-Path $repoRoot ($relative -replace '/', '\')) (Join-Path $stage ('source/' + $relative -replace '/', '\'))
+        Copy-TextEntry (Join-Path $sourceRoot ($relative -replace '/', '\')) `
+            (Join-Path $stage ('source/' + $relative -replace '/', '\'))
     }
-    Copy-TextEntry (Join-Path $productionRoot 'pom.xml') (Join-Path $stage 'source/gateway/guacamole-extension/production/pom.xml')
-    foreach ($folder in @('src\main\java\org\apache\guacamole\remoteops\poc', 'src\test\java\org\apache\guacamole\remoteops\poc')) {
+    Copy-TextEntry (Join-Path $productionRoot 'pom.xml') `
+        (Join-Path $stage 'source/gateway/guacamole-extension/production/pom.xml')
+    foreach ($folder in @(
+        'src\main\java\org\apache\guacamole\remoteops\poc',
+        'src\test\java\org\apache\guacamole\remoteops\poc'
+    )) {
         foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $productionRoot $folder) -File | Sort-Object FullName)) {
-            $relative = 'source/gateway/guacamole-extension/production/' + $file.FullName.Substring($productionRoot.Length + 1).Replace('\', '/')
+            $relative = 'source/gateway/guacamole-extension/production/' +
+                $file.FullName.Substring($productionRoot.Length + 1).Replace('\', '/')
             Copy-TextEntry $file.FullName (Join-Path $stage ($relative -replace '/', '\'))
         }
     }
     foreach ($relative in @(
         'src/main/java/org/apache/guacamole/remoteops/ConnectionCatalog.java',
         'src/main/java/org/apache/guacamole/remoteops/CookieClaims.java',
-        'src/main/resources/guac-manifest-fe012-04-poc.json'
+        'src/main/resources/guac-manifest-fe012-04-poc.json',
+        'src/main/resources/guac-manifest.json'
     )) {
-        Copy-TextEntry (Join-Path $productionRoot ($relative -replace '/', '\')) (Join-Path $stage (('source/gateway/guacamole-extension/production/' + $relative) -replace '/', '\'))
+        Copy-TextEntry (Join-Path $productionRoot ($relative -replace '/', '\')) `
+            (Join-Path $stage (('source/gateway/guacamole-extension/production/' + $relative) -replace '/', '\'))
     }
 
     Copy-BinaryEntry $pocJarScratch (Join-Path $stage ('runtime/extension/' + $jarName -replace '/', '\'))
-    foreach ($directory in @('runtime/catalog', 'runtime/secrets', 'runtime/ca', 'runtime/audit', 'runtime/transfer')) {
+    foreach ($directory in @('runtime/catalog', 'runtime/secrets', 'runtime/ca', 'runtime/audit', 'runtime/transfer', 'runtime/input')) {
         New-Item -ItemType Directory -Path (Join-Path $stage ($directory -replace '/', '\')) -Force | Out-Null
+        Write-TextFile (Join-Path $stage ($directory + '/.keep' -replace '/', '\')) 'POC runtime material is created only after extraction.'
     }
-    Write-TextFile (Join-Path $stage 'runtime/catalog/connection-catalog.properties') ('connection.poc-connection.protocol=rdp' + $lf + 'connection.poc-connection.parameter.hostname=synthetic.invalid' + $lf + 'connection.poc-connection.parameter.username=synthetic-poc-user' + $lf)
-    Write-TextFile (Join-Path $stage 'runtime/secrets/mysql_password') 'POC-FIXTURE-MYSQL-PASSWORD'
-    Write-TextFile (Join-Path $stage 'runtime/secrets/mysql_root_password') 'POC-FIXTURE-MYSQL-ROOT-PASSWORD'
-    Write-TextFile (Join-Path $stage 'runtime/secrets/poc_redeem_secret') 'POC-FIXTURE-REDEEM-SECRET'
-    Write-TextFile (Join-Path $stage 'runtime/ca/README.txt') 'prepare.sh creates a temporary companion CA inside this runtime root.'
-    Write-TextFile (Join-Path $stage 'runtime/audit/.keep') 'POC audit output is created by prepare.sh.'
-    Write-TextFile (Join-Path $stage 'runtime/transfer/.keep') 'Opaque lease directories are pre-created by prepare.sh or companion redeem.'
+    Write-TextFile (Join-Path $stage 'runtime/ca/README.txt') 'prepare.sh creates a temporary companion CA inside this extracted runtime root.'
+    Write-TextFile (Join-Path $stage 'runtime/input/README.txt') 'Operator supplies controlled RDP host, username and password here before prepare.sh.'
     Write-TextFile (Join-Path $stage 'SOURCE-COMMIT.txt') $sourceCommit
-    Write-TextFile (Join-Path $stage 'POC-STATUS.txt') "POC ONLY / NON-DELIVERY / SOURCE-COMMIT=$sourceCommit"
+    Write-TextFile (Join-Path $stage 'POC-STATUS.txt') "POC ONLY / NON-DELIVERY / SOURCE-COMMIT=$sourceCommit / COMPANY=PENDING"
+
+    & docker image inspect 'python:3.12-alpine@sha256:d09d15e60962ca365d1cd544a48773bac9d33f2fb1b00f2aa0deec78ade7dc31' *> $null
+    if ($LASTEXITCODE -ne 0) { Fail 'fixed Python base image is unavailable' }
+    $dockerBuild = @(
+        'build', '--platform', 'linux/amd64', '--pull=false',
+        '--tag', $companionImageName,
+        '--file', (Join-Path $stage 'companion\Dockerfile'), $stage
+    )
+    & docker @dockerBuild
+    if ($LASTEXITCODE -ne 0) { Fail 'fixed Python companion image build failed' }
+    $companionImageId = Get-ImageId $companionImageName
+    $companionDigest = $companionImageId.Substring(7)
+    $envPath = Join-Path $stage '.env.example'
+    $envText = [IO.File]::ReadAllText($envPath, (New-Object Text.UTF8Encoding($false, $true)) )
+    $envText = [regex]::Replace($envText,
+        '(?m)^FE012_04_POC_COMPANION_IMAGE_DIGEST=sha256:[0-9a-f]{64}$',
+        "FE012_04_POC_COMPANION_IMAGE_DIGEST=$companionImageId")
+    Write-TextFile $envPath $envText
+
+    $imageDirectory = Join-Path $stage 'images'
+    New-Item -ItemType Directory -Path $imageDirectory -Force | Out-Null
+    $imageTar = Join-Path $imageDirectory 'remote-ops-fe012-04-poc-companion.tar'
+    & docker save --output $imageTar $companionImageName
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $imageTar -PathType Leaf)) {
+        Fail 'companion image export failed'
+    }
+    $imageTarHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $imageTar).Hash.ToLowerInvariant()
+    $imageManifest = @(
+        "companion-image=$companionImageName",
+        "companion-image-digest=$companionImageId",
+        "companion-tar-sha256=$imageTarHash",
+        "maven-image=$mavenImage",
+        'python-image=python:3.12-alpine@sha256:d09d15e60962ca365d1cd544a48773bac9d33f2fb1b00f2aa0deec78ade7dc31',
+        'guacamole-image=guacamole/guacamole@sha256:f344085e618bb05e22b964b0208dbd06d3468275bac70206f93805245e067b40',
+        'guacd-image=guacamole/guacd@sha256:8974eaa9ba32f713daf311e7cc8cd7e4cdfba1edea39eed75524e78ef4b08f4f',
+        'mysql-image=mysql@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b'
+    ) -join $lf
+    Write-TextFile (Join-Path $imageDirectory 'IMAGE-MANIFEST.txt') ($imageManifest + $lf)
 
     $stageItems = Sort-OrdinalItems @(Get-ChildItem -LiteralPath $stage -Recurse -File | ForEach-Object {
         [pscustomobject]@{ File = $_; Relative = $_.FullName.Substring($stage.Length + 1).Replace('\', '/') }
@@ -248,10 +322,16 @@ try {
     if ((Test-Path -LiteralPath $zipPath) -and -not $Force) { Fail "output exists: $zipPath" }
     if ((Test-Path -LiteralPath $shaPath) -and -not $Force) { Fail "output exists: $shaPath" }
     if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+    if (Test-Path -LiteralPath $shaPath) { Remove-Item -LiteralPath $shaPath -Force }
     $archive = [IO.Compression.ZipFile]::Open($zipPath, [IO.Compression.ZipArchiveMode]::Create)
     try {
         $fixedTime = [DateTimeOffset]::Parse('1980-01-01T00:00:00Z')
-        $allItems = Sort-OrdinalItems @($stageItems + [pscustomobject]@{ File = Get-Item (Join-Path $stage 'MANIFEST-SHA256.txt'); Relative = 'MANIFEST-SHA256.txt' })
+        $allItems = Sort-OrdinalItems @(
+            $stageItems + [pscustomobject]@{
+                File = Get-Item (Join-Path $stage 'MANIFEST-SHA256.txt')
+                Relative = 'MANIFEST-SHA256.txt'
+            }
+        )
         foreach ($item in $allItems) {
             $entry = $archive.CreateEntry($item.Relative, [IO.Compression.CompressionLevel]::NoCompression)
             $entry.LastWriteTime = $fixedTime
@@ -265,10 +345,19 @@ try {
     finally { $archive.Dispose() }
     $zipHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
     Write-TextFile $shaPath "$zipHash  $zipName"
-    & (Join-Path $PSScriptRoot 'validate-poc-package.ps1') -PackagePath $zipPath
+
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File `
+        (Join-Path $sourceRoot 'deploy\p2-003\fe012-04-poc\tools\validate-poc-package.ps1') `
+        -PackagePath $zipPath
+    if ($LASTEXITCODE -ne 0) { Fail 'actual ZIP validator rejected the generated POC package' }
+
+    $finalCommit = Get-SourceCommit
+    if ($finalCommit -ne $sourceCommit) { Fail 'HEAD changed during the fixed-commit package build' }
+    Assert-CleanTree
     Write-Output "PACKAGE=$zipPath"
     Write-Output "ZIP_SHA256=$zipHash"
     Write-Output "SOURCE_COMMIT=$sourceCommit"
+    Write-Output "COMPANION_IMAGE_DIGEST=$companionImageId"
 }
 finally {
     if (Test-Path -LiteralPath $buildScratch) { Remove-Item -LiteralPath $buildScratch -Recurse -Force }
