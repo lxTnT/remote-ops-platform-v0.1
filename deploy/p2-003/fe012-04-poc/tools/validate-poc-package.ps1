@@ -120,8 +120,14 @@ try {
             if ($entry.ExternalAttributes -ne 0) { Fail "ZIP entry metadata is not fixed: $name" }
             if ($name -notlike '*.jar' -and $name -notlike '*.tar') { [void](Get-EntryText $entry) }
         }
-        if ($names.ToArray() -cne (Sort-OrdinalNames $names.ToArray())) {
-            Fail 'ZIP entry order is not deterministic ordinal order'
+        $sortedNames = @(Sort-OrdinalNames $names.ToArray())
+        if ($names.Count -ne $sortedNames.Count) {
+            Fail 'ZIP entry order count is inconsistent'
+        }
+        for ($index = 0; $index -lt $names.Count; $index++) {
+            if ($names[$index] -cne $sortedNames[$index]) {
+                Fail 'ZIP entry order is not deterministic ordinal order'
+            }
         }
 
         foreach ($required in @(
