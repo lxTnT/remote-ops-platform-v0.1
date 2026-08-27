@@ -16,8 +16,6 @@ $guacamoleImage = 'guacamole/guacamole@sha256:f344085e618bb05e22b964b0208dbd06d3
 $guacdImage = 'guacamole/guacd@sha256:8974eaa9ba32f713daf311e7cc8cd7e4cdfba1edea39eed75524e78ef4b08f4f'
 $mysqlImage = 'mysql@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b'
 $companionImageName = 'remote-ops-fe012-04-poc-companion:v0.4.0'
-$companionReproImageOne = 'remote-ops-fe012-04-poc-companion:v0.4.0-repro-1'
-$companionReproImageTwo = 'remote-ops-fe012-04-poc-companion:v0.4.0-repro-2'
 $lf = [string][char]10
 
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
@@ -303,28 +301,52 @@ try {
     if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
         Fail 'Python is required to canonicalize the Docker archive'
     }
-    # Build the exact source context twice without cache.  The image ID must
-    # match; a cache-dependent or timestamped image fails closed here.
-    foreach ($buildTag in @($companionReproImageOne, $companionReproImageTwo)) {
+    # Build the exact source context twice without cache. BuildKit's ordinary
+    # daemon output can preserve a nondeterministic COPY-layer timestamp even
+    # when the image config Created field honors SOURCE_DATE_EPOCH. Exporting
+    # with rewrite-timestamp=true fixes both the config and layer tar metadata.
+    $companionRawOne = Join-Path $buildScratch 'companion-build-1.raw.tar'
+    $companionRawTwo = Join-Path $buildScratch 'companion-build-2.raw.tar'
+    $companionCanonicalOne = Join-Path $buildScratch 'companion-build-1.canonical.tar'
+    $companionCanonicalTwo = Join-Path $buildScratch 'companion-build-2.canonical.tar'
+    foreach ($buildOutput in @($companionRawOne, $companionRawTwo)) {
         $dockerBuild = @(
-            'build', '--platform', 'linux/amd64', '--pull=false', '--no-cache',
+            'buildx', 'build', '--platform', 'linux/amd64', '--pull=false', '--no-cache',
             '--provenance=false', '--sbom=false',
             '--build-arg', 'SOURCE_DATE_EPOCH=315532800',
-            '--tag', $buildTag,
+            '--tag', $companionImageName,
+            '--output', "type=docker,dest=$buildOutput,rewrite-timestamp=true",
             '--file', (Join-Path $stage 'companion\Dockerfile'), $stage
         )
         & docker @dockerBuild
-        if ($LASTEXITCODE -ne 0) { Fail "fixed Python companion image build failed: $buildTag" }
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $buildOutput -PathType Leaf)) {
+            Fail "fixed Python companion image build failed: $buildOutput"
+        }
     }
-    $companionImageIdOne = Get-ImageId $companionReproImageOne
-    $companionImageIdTwo = Get-ImageId $companionReproImageTwo
+    foreach ($pair in @(
+        @($companionRawOne, $companionCanonicalOne),
+        @($companionRawTwo, $companionCanonicalTwo)
+    )) {
+        & python (Join-Path $stage 'tools\canonicalize_docker_archive.py') $pair[0] $pair[1]
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $pair[1] -PathType Leaf)) {
+            Fail "could not canonicalize companion build archive: $($pair[1])"
+        }
+    }
+    $companionArchiveHashOne = (Get-FileHash -Algorithm SHA256 -LiteralPath $companionCanonicalOne).Hash.ToLowerInvariant()
+    $companionArchiveHashTwo = (Get-FileHash -Algorithm SHA256 -LiteralPath $companionCanonicalTwo).Hash.ToLowerInvariant()
+    if ($companionArchiveHashOne -cne $companionArchiveHashTwo) {
+        Fail "no-cache companion build archives differ: $companionArchiveHashOne / $companionArchiveHashTwo"
+    }
+    & docker load --input $companionCanonicalOne *> $null
+    if ($LASTEXITCODE -ne 0) { Fail 'first deterministic companion image load failed' }
+    $companionImageIdOne = Get-ImageId $companionImageName
+    & docker load --input $companionCanonicalTwo *> $null
+    if ($LASTEXITCODE -ne 0) { Fail 'second deterministic companion image load failed' }
+    $companionImageIdTwo = Get-ImageId $companionImageName
     if ($companionImageIdOne -cne $companionImageIdTwo) {
         Fail "no-cache companion image IDs differ: $companionImageIdOne / $companionImageIdTwo"
     }
-    & docker image tag $companionReproImageTwo $companionImageName
-    if ($LASTEXITCODE -ne 0) { Fail 'could not assign the fixed companion image name' }
-    $companionImageId = Get-ImageId $companionImageName
-    if ($companionImageId -cne $companionImageIdTwo) { Fail 'companion image tag changed its image ID' }
+    $companionImageId = $companionImageIdTwo
     $companionDigest = $companionImageId.Substring(7)
     $envPath = Join-Path $stage '.env.example'
     $envText = [IO.File]::ReadAllText($envPath, (New-Object Text.UTF8Encoding($false, $true)) )
