@@ -31,6 +31,8 @@ public final class Fe01204RuntimeSettings {
             "remoteops.fe01204.poc.redeem.endpoint";
     private static final String SECRET_PROPERTY =
             "remoteops.fe01204.poc.redeem.secret";
+    private static final String ACTIVITY_SECRET_PROPERTY =
+            "remoteops.fe01204.poc.activity.secret";
     private static final String CA_PROPERTY =
             "remoteops.fe01204.poc.redeem.ca";
     private static final String STATUS_ENDPOINT_PROPERTY =
@@ -44,19 +46,21 @@ public final class Fe01204RuntimeSettings {
     private final Path transferRoot;
     private final URL redeemEndpoint;
     private final String redeemSecret;
+    private final String activitySecret;
     private final Path redeemCaPath;
     private final URL statusEndpoint;
     private final long statusPollMillis;
 
     private Fe01204RuntimeSettings(Path runtimeRoot, Path catalogPath, Path auditPath,
             Path transferRoot, URL redeemEndpoint, String redeemSecret, Path redeemCaPath,
-            URL statusEndpoint, long statusPollMillis) {
+            URL statusEndpoint, long statusPollMillis, String activitySecret) {
         this.runtimeRoot = runtimeRoot;
         this.catalogPath = catalogPath;
         this.auditPath = auditPath;
         this.transferRoot = transferRoot;
         this.redeemEndpoint = redeemEndpoint;
         this.redeemSecret = redeemSecret;
+        this.activitySecret = activitySecret;
         this.redeemCaPath = redeemCaPath;
         this.statusEndpoint = statusEndpoint;
         this.statusPollMillis = statusPollMillis;
@@ -72,6 +76,8 @@ public final class Fe01204RuntimeSettings {
         String endpointValue = setting(ENDPOINT_PROPERTY,
                 "REMOTE_OPS_FE01204_POC_REDEEM_ENDPOINT");
         String secret = setting(SECRET_PROPERTY, "REMOTE_OPS_FE01204_POC_REDEEM_SECRET");
+        String activitySecret = setting(ACTIVITY_SECRET_PROPERTY,
+                "REMOTE_OPS_FE01204_POC_ACTIVITY_SECRET");
         String caValue = setting(CA_PROPERTY, "REMOTE_OPS_FE01204_POC_REDEEM_CA");
         String statusValue = setting(STATUS_ENDPOINT_PROPERTY,
                 "REMOTE_OPS_FE01204_POC_STATUS_ENDPOINT");
@@ -102,11 +108,13 @@ public final class Fe01204RuntimeSettings {
 
         String requiredSecret = required(secret, "POC redeem secret");
         rejectControls(requiredSecret, "POC redeem secret");
+        String requiredActivitySecret = required(activitySecret, "POC activity secret");
+        rejectControls(requiredActivitySecret, "POC activity secret");
 
         Path ca = containedExistingPath(root, required(caValue, "POC redeem CA"),
                 "POC redeem CA");
         return new Fe01204RuntimeSettings(root, catalog, audit, transferRoot, endpoint,
-                requiredSecret, ca, status, pollMillis);
+                requiredSecret, ca, status, pollMillis, requiredActivitySecret);
     }
 
     public Path getRuntimeRoot() {
@@ -132,6 +140,11 @@ public final class Fe01204RuntimeSettings {
 
     public String getRedeemSecret() {
         return redeemSecret;
+    }
+
+    /** Secret available only to the same-JVM extension activity reporter. */
+    public String getActivitySecret() {
+        return activitySecret;
     }
 
     public Path getRedeemCaPath() {

@@ -96,7 +96,10 @@ public final class Fe01204Connection extends AbstractConnection {
             throws GuacamoleException {
         String host = configuration.getParameter("guacd-host");
         if (host == null || host.trim().isEmpty())
-            host = "127.0.0.1";
+            // The POC runs Guacamole and guacd as separate Compose services.
+            // A loopback fallback would point at the Guacamole container itself
+            // and silently bypass the declared guacd service boundary.
+            host = "guacd";
         String portValue = configuration.getParameter("guacd-port");
         int port = 4822;
         if (portValue != null && !portValue.trim().isEmpty()) {

@@ -14,6 +14,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedList;
 import java.util.Queue;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.guacamole.net.RequestDetails;
 import org.apache.guacamole.GuacamoleException;
 import org.apache.guacamole.io.GuacamoleReader;
@@ -206,6 +207,37 @@ public final class Fe01204FileTransferPocTest {
         Assert.assertEquals(Fe01204TransferEventBridge.EventKind.COMPLETE,
                 audit.events.get(1).getKind());
         Assert.assertEquals(5L, audit.events.get(1).getByteCount());
+        tunnel.close();
+    }
+
+    @Test
+    public void connectionPassesComposeGuacdEndpointToSocketFactory() throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = new Fe01204TransferProtocol(
+                new Fe01204DrivePolicy(true, true, "RemoteOps", DRIVE_PATH, true),
+                new Fe01204TransferEventBridge(audit), "lease-redacted", "operator-redacted");
+        final AtomicReference<GuacamoleConfiguration> observed =
+                new AtomicReference<GuacamoleConfiguration>();
+        final MemorySocket raw = new MemorySocket(
+                new GuacamoleInstruction("args", GuacamoleProtocolVersion.LATEST.toString()),
+                new GuacamoleInstruction("ready", "guac-connection"));
+        GuacamoleConfiguration configuration = new GuacamoleConfiguration();
+        configuration.setProtocol("rdp");
+        configuration.setParameter("guacd-host", "guacd");
+        configuration.setParameter("guacd-port", "4822");
+        configuration.setParameter("hostname", "target.invalid");
+        Fe01204Connection connection = new Fe01204Connection(
+                "conn-01", "conn-01", configuration, protocol,
+                value -> {
+                    observed.set(value);
+                    return raw;
+                });
+
+        GuacamoleTunnel tunnel = connection.connect(new GuacamoleClientInformation(),
+                Collections.<String, String>emptyMap());
+        Assert.assertNotNull(observed.get());
+        Assert.assertEquals("guacd", observed.get().getParameter("guacd-host"));
+        Assert.assertEquals("4822", observed.get().getParameter("guacd-port"));
         tunnel.close();
     }
 

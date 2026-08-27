@@ -12,9 +12,10 @@ import org.apache.guacamole.protocol.GuacamoleInstruction;
  * a real ConfiguredGuacamoleSocket; this class then attaches the socket
  * decorator and routes instructions to the state interpreter.
  */
-public final class Fe01204TransferProtocol {
+public final class Fe01204TransferProtocol implements Fe01204TransferRegistry.ActivitySource {
 
     private final Fe01204TransferInterpreter interpreter;
+    private final String leaseId;
     private final Set<Fe01204TransferSocket> sockets =
             java.util.Collections.newSetFromMap(
                     new ConcurrentHashMap<Fe01204TransferSocket, Boolean>());
@@ -22,11 +23,13 @@ public final class Fe01204TransferProtocol {
     public Fe01204TransferProtocol(Fe01204DrivePolicy policy,
             Fe01204TransferEventBridge eventBridge, String leaseId, String operatorId) {
         interpreter = new Fe01204TransferInterpreter(policy, eventBridge, leaseId, operatorId);
+        this.leaseId = leaseId;
     }
 
     GuacamoleSocket decorate(GuacamoleSocket configuredSocket) {
         if (configuredSocket == null)
             throw new IllegalArgumentException("configured socket is required");
+        Fe01204TransferRegistry.registerActivitySource(this);
         Fe01204TransferSocket decorated = new Fe01204TransferSocket(configuredSocket, this);
         sockets.add(decorated);
         Fe01204TransferRegistry.register(decorated);
@@ -51,6 +54,8 @@ public final class Fe01204TransferProtocol {
         interpreter.cancelSocket(socket, "TUNNEL_CLOSED");
         sockets.remove(socket);
         Fe01204TransferRegistry.unregister(socket);
+        if (sockets.isEmpty())
+            Fe01204TransferRegistry.retireActivitySource(this);
     }
 
     /** Cancel all transfers on this connection without closing any RDP socket. */
@@ -80,5 +85,20 @@ public final class Fe01204TransferProtocol {
 
     int activeTransferCount() {
         return interpreter.activeTransferCount();
+    }
+
+    @Override
+    public String activityLeaseId() {
+        return leaseId;
+    }
+
+    @Override
+    public int activityTransferCount() {
+        return Math.min(1024, interpreter.activeTransferCount());
+    }
+
+    @Override
+    public int activityRdpSocketCount() {
+        return Math.min(1024, sockets.size());
     }
 }

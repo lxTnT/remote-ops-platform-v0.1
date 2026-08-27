@@ -2,9 +2,14 @@
 package org.apache.guacamole.remoteops.poc;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.URLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadFactory;
@@ -25,21 +30,34 @@ public final class Fe01204CompanionMonitor implements AutoCloseable {
         boolean isEnabled() throws Exception;
     }
 
+    interface ActivityReporter {
+        void report(Fe01204TransferRegistry.ActivitySnapshot[] snapshots) throws Exception;
+    }
+
     private final StatusClient client;
     private final ScheduledExecutorService executor;
     private final long intervalMillis;
     private final boolean ownsExecutor;
+    private final ActivityReporter reporter;
     private volatile ScheduledFuture<?> task;
 
     Fe01204CompanionMonitor(StatusClient client,
             ScheduledExecutorService executor, long intervalMillis, boolean ownsExecutor) {
+        this(client, executor, intervalMillis, ownsExecutor,
+                snapshots -> { /* test seam: no activity endpoint */ });
+    }
+
+    Fe01204CompanionMonitor(StatusClient client,
+            ScheduledExecutorService executor, long intervalMillis, boolean ownsExecutor,
+            ActivityReporter reporter) {
         if (client == null || executor == null || intervalMillis < 250L
-                || intervalMillis > 30000L)
+                || intervalMillis > 30000L || reporter == null)
             throw new IllegalArgumentException("POC companion monitor configuration is invalid");
         this.client = client;
         this.executor = executor;
         this.intervalMillis = intervalMillis;
         this.ownsExecutor = ownsExecutor;
+        this.reporter = reporter;
     }
 
     /** Start bounded polling; the first poll occurs after the configured interval. */
@@ -59,8 +77,10 @@ public final class Fe01204CompanionMonitor implements AutoCloseable {
         try {
             if (!client.isEnabled()) {
                 Fe01204TransferProtocol.cancelAllActive("COMPANION_KILL_SWITCH");
+                reportActivity();
                 return;
             }
+            reportActivity();
             Fe01204TransferProtocol.setGlobalTransfersEnabled(true);
         }
         catch (Exception ignored) {
@@ -68,6 +88,13 @@ public final class Fe01204CompanionMonitor implements AutoCloseable {
             // allowed.  Cancel current streams and fail closed for new ones.
             Fe01204TransferProtocol.cancelAllActive("COMPANION_STATUS_UNAVAILABLE");
         }
+    }
+
+    private void reportActivity() throws Exception {
+        Fe01204TransferRegistry.ActivitySnapshot[] snapshots =
+                Fe01204TransferRegistry.activitySnapshot();
+        reporter.report(snapshots);
+        Fe01204TransferRegistry.acknowledgeActivityReport(snapshots);
     }
 
     /** Start the monitor used by the no-argument Guacamole provider. */
@@ -90,7 +117,7 @@ public final class Fe01204CompanionMonitor implements AutoCloseable {
                 });
         Fe01204CompanionMonitor monitor = new Fe01204CompanionMonitor(
                 new HttpsStatusClient(settings), executor,
-                settings.getStatusPollMillis(), true);
+                settings.getStatusPollMillis(), true, new HttpsActivityReporter(settings));
         monitor.start();
         return monitor;
     }
@@ -137,6 +164,87 @@ public final class Fe01204CompanionMonitor implements AutoCloseable {
                 if (!"true".equals(enabled) && !"false".equals(enabled))
                     throw new IOException("POC status response is invalid");
                 return Boolean.parseBoolean(enabled);
+            }
+            finally {
+                https.disconnect();
+            }
+        }
+    }
+
+    /** Authenticated same-JVM activity proof sent over the internal DNS name. */
+    private static final class HttpsActivityReporter implements ActivityReporter {
+        private static final AtomicLong SEQUENCE = new AtomicLong();
+        private final Fe01204RuntimeSettings settings;
+        private final URL endpoint;
+
+        private HttpsActivityReporter(Fe01204RuntimeSettings settings) throws IOException {
+            this.settings = settings;
+            this.endpoint = new URL(settings.getStatusEndpoint().getProtocol(),
+                    settings.getStatusEndpoint().getHost(),
+                    settings.getStatusEndpoint().getPort(), "/v1/activity");
+        }
+
+        @Override
+        public void report(Fe01204TransferRegistry.ActivitySnapshot[] snapshots)
+                throws Exception {
+            if (snapshots == null || snapshots.length > 256)
+                throw new IOException("POC activity snapshot set is invalid");
+            long currentSequence = SEQUENCE.incrementAndGet();
+            if (currentSequence < 1L) {
+                SEQUENCE.set(1L);
+                currentSequence = 1L;
+            }
+            StringBuilder json = new StringBuilder("{\"reports\":[");
+            for (int index = 0; index < snapshots.length; index++) {
+                if (index > 0)
+                    json.append(',');
+                Fe01204TransferRegistry.ActivitySnapshot snapshot = snapshots[index];
+                if (snapshot == null || snapshot.getLeaseId() == null)
+                    throw new IOException("POC activity snapshot is invalid");
+                json.append("{\"leaseId\":")
+                        .append(Fe01204JsonCodec.quote(snapshot.getLeaseId()))
+                        .append(",\"activeTransferCount\":")
+                        .append(snapshot.getActiveTransferCount())
+                        .append(",\"rdpSocketCount\":")
+                        .append(snapshot.getRdpSocketCount())
+                        .append(",\"sequence\":")
+                        .append(currentSequence)
+                        .append('}');
+            }
+            byte[] request = json.append("]}").toString().getBytes(StandardCharsets.UTF_8);
+            if (request.length > Fe01204RedeemClient.MAX_RESPONSE_BYTES)
+                throw new IOException("POC activity request is too large");
+            URLConnection connection = endpoint.openConnection();
+            if (!(connection instanceof HttpsURLConnection))
+                throw new IOException("POC activity endpoint is not HTTPS");
+            HttpsURLConnection https = (HttpsURLConnection) connection;
+            https.setInstanceFollowRedirects(false);
+            https.setRequestMethod("POST");
+            https.setConnectTimeout(5000);
+            https.setReadTimeout(5000);
+            https.setDoOutput(true);
+            https.setFixedLengthStreamingMode(request.length);
+            https.setRequestProperty("Accept", "application/json");
+            https.setRequestProperty("Content-Type", "application/json");
+            https.setRequestProperty("Authorization", "Bearer "
+                    + settings.getActivitySecret());
+            https.setSSLSocketFactory(Fe01204RedeemClient.createSslContext(
+                    settings.getRedeemCaPath()).getSocketFactory());
+            try {
+                OutputStream output = https.getOutputStream();
+                try {
+                    output.write(request);
+                }
+                finally {
+                    output.close();
+                }
+                int status = https.getResponseCode();
+                InputStream input = status >= 200 && status < 300
+                        ? https.getInputStream() : https.getErrorStream();
+                if (input != null)
+                    Fe01204RedeemClient.readUtf8Limited(input);
+                if (status < 200 || status >= 300)
+                    throw new IOException("POC activity HTTPS status " + status);
             }
             finally {
                 https.disconnect();

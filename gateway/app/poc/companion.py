@@ -23,16 +23,20 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 MAX_BODY_BYTES = 64 * 1024
 GRANT_TTL_SECONDS = 60
+ACTIVITY_REPORT_TTL_SECONDS = 15
+ACTIVITY_MAX_REPORTS = 256
 POLICIES = frozenset({"NO_FILE", "UPLOAD_ONLY", "DOWNLOAD_ONLY", "BOTH"})
 COOKIE_TICKET = "remote_ops_guacamole_ticket"
 COOKIE_SESSION = "remote_ops_browser_session"
 LEASE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{24,64}$")
+LEASE_ID_PATTERN = re.compile(r"^poc-lease-[0-9a-f]{16}$")
 LEASE_MARKER = ".poc-lease-claimed"
 CONTROL_CHARS = frozenset(chr(value) for value in range(32)) | {chr(127)}
+_UNSET = object()
 
 
 class CompanionError(RuntimeError):
@@ -51,6 +55,13 @@ def _required_text(value: Any, field: str) -> str:
     if not value or any(character in CONTROL_CHARS for character in value):
         raise CompanionError(400, f"INVALID_{field.upper()}")
     return value
+
+
+def _required_lease_id(value: Any) -> str:
+    lease_id = _required_text(value, "lease_id")
+    if LEASE_ID_PATTERN.fullmatch(lease_id) is None:
+        raise CompanionError(400, "INVALID_LEASE_ID")
+    return lease_id
 
 
 def _secure_real_path(path: Path, label: str, *, directory: bool) -> Path:
@@ -94,6 +105,7 @@ class CompanionState:
         transfer_root: Path,
         audit_path: Path,
         redeem_secret: str,
+        activity_secret: str,
         guacd_uid: int = 1000,
         guacd_gid: int = 1000,
         policy: str = "BOTH",
@@ -115,6 +127,7 @@ class CompanionState:
         if self.audit_path.is_symlink():
             raise CompanionError(500, "AUDIT_PATH_SYMLINK")
         self.redeem_secret = _required_text(redeem_secret, "redeem_secret")
+        self.activity_secret = _required_text(activity_secret, "activity_secret")
         if not isinstance(guacd_uid, int) or guacd_uid < 0:
             raise CompanionError(500, "INVALID_GUACD_UID")
         if not isinstance(guacd_gid, int) or guacd_gid < 0:
@@ -127,6 +140,7 @@ class CompanionState:
         self._enabled = True
         self._grants: dict[str, dict[str, Any]] = {}
         self._leases: dict[str, Path] = {}
+        self._activity: dict[str, dict[str, int | float]] = {}
         self._lease_pool = self._discover_lease_pool()
         self._lock = threading.RLock()
         flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY
@@ -231,6 +245,85 @@ class CompanionState:
                 "createDrivePath": True,
             }
 
+    def record_activity(self, reports: Any) -> dict[str, Any]:
+        """Accept only extension-originated, monotonic live activity reports."""
+        if not isinstance(reports, list) or len(reports) > ACTIVITY_MAX_REPORTS:
+            raise CompanionError(400, "ACTIVITY_REPORTS_INVALID")
+        normalized: list[tuple[str, int, int, int]] = []
+        expected = {"leaseId", "activeTransferCount", "rdpSocketCount", "sequence"}
+        for report in reports:
+            if not isinstance(report, dict) or set(report) != expected:
+                raise CompanionError(400, "ACTIVITY_REPORT_FIELDS_INVALID")
+            lease_id = _required_lease_id(report.get("leaseId"))
+            counts: list[int] = []
+            for field, maximum in (
+                ("activeTransferCount", 1024),
+                ("rdpSocketCount", 1024),
+                ("sequence", 2**63 - 1),
+            ):
+                value = report.get(field)
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise CompanionError(400, f"ACTIVITY_{field.upper()}_INVALID")
+                if value > maximum:
+                    raise CompanionError(413, f"ACTIVITY_{field.upper()}_TOO_LARGE")
+                counts.append(value)
+            normalized.append((lease_id, counts[0], counts[1], counts[2]))
+        ignored: list[str] = []
+        with self._lock:
+            for lease_id, active_count, rdp_count, sequence in normalized:
+                if lease_id not in self._leases:
+                    # A Java monitor can briefly retain a closed protocol
+                    # object while the companion has already removed its
+                    # lease. Ignore that stale source without creating a new
+                    # lease or any trusted activity state.
+                    if lease_id not in ignored:
+                        ignored.append(lease_id)
+                    continue
+                previous = self._activity.get(lease_id)
+                if previous is not None:
+                    previous_sequence = int(previous["sequence"])
+                    if sequence < previous_sequence:
+                        raise CompanionError(409, "ACTIVITY_REPORT_REPLAYED")
+                    if sequence == previous_sequence and (
+                        int(previous["activeTransferCount"]) != active_count
+                        or int(previous["rdpSocketCount"]) != rdp_count
+                    ):
+                        raise CompanionError(409, "ACTIVITY_REPORT_REPLAYED")
+                self._activity[lease_id] = {
+                    "activeTransferCount": active_count,
+                    "rdpSocketCount": rdp_count,
+                    "sequence": sequence,
+                    "receivedAt": time.monotonic(),
+                }
+        return {"accepted": True, "ignored": ignored}
+
+    def activity_status(self, lease_id: Any) -> dict[str, Any]:
+        lease_id = _required_lease_id(lease_id)
+        with self._lock:
+            if lease_id not in self._leases:
+                raise CompanionError(404, "LEASE_NOT_FOUND")
+            report = self._activity.get(lease_id)
+            if report is None:
+                return {
+                    "leaseId": lease_id,
+                    "trusted": False,
+                    "activeTransferCount": None,
+                    "rdpSocketCount": None,
+                    "cleanupAllowed": False,
+                }
+            age = max(0.0, time.monotonic() - float(report["receivedAt"]))
+            trusted = age <= ACTIVITY_REPORT_TTL_SECONDS
+            active_count = int(report["activeTransferCount"])
+            return {
+                "leaseId": lease_id,
+                "trusted": trusted,
+                "activeTransferCount": active_count,
+                "rdpSocketCount": int(report["rdpSocketCount"]),
+                "sequence": int(report["sequence"]),
+                "ageSeconds": int(age),
+                "cleanupAllowed": trusted and active_count == 0,
+            }
+
     def _claim_lease(self, lease_id: str) -> tuple[str, Path]:
         self._assert_transfer_root()
         for lease_path in self._lease_pool:
@@ -254,17 +347,25 @@ class CompanionState:
                 raise CompanionError(500, "LEASE_CLAIM_FAILED") from error
         raise CompanionError(409, "LEASE_POOL_EXHAUSTED")
 
-    def cleanup_lease(self, lease_id: str, active: Any) -> dict[str, Any]:
-        lease_id = _required_text(lease_id, "lease_id")
-        if not isinstance(active, bool):
-            raise CompanionError(400, "LEASE_ACTIVITY_REQUIRED")
-        if active:
-            raise CompanionError(409, "LEASE_TRANSFER_ACTIVE_OR_UNKNOWN")
+    def cleanup_lease(self, lease_id: str, active: Any = _UNSET) -> dict[str, Any]:
+        if active is not _UNSET:
+            raise CompanionError(400, "LEASE_ACTIVITY_OPERATOR_FIELD_FORBIDDEN")
+        lease_id = _required_lease_id(lease_id)
         with self._lock:
             self._assert_transfer_root()
             lease_path = self._leases.get(lease_id)
             if lease_path is None:
                 raise CompanionError(404, "LEASE_NOT_FOUND")
+            report = self._activity.get(lease_id)
+            if report is None:
+                raise CompanionError(409, "LEASE_ACTIVITY_UNAVAILABLE")
+            age = time.monotonic() - float(report["receivedAt"])
+            if age > ACTIVITY_REPORT_TTL_SECONDS:
+                raise CompanionError(409, "LEASE_ACTIVITY_STALE")
+            active_count = int(report["activeTransferCount"])
+            if active_count != 0:
+                raise CompanionError(409, "LEASE_TRANSFER_ACTIVE_OR_UNKNOWN")
+            rdp_count = int(report["rdpSocketCount"])
             self._assert_lease_path(lease_path)
             try:
                 for child in list(lease_path.iterdir()):
@@ -272,7 +373,14 @@ class CompanionState:
             except OSError as error:
                 raise CompanionError(409, "LEASE_CLEANUP_FAILED") from error
             self._leases.pop(lease_id, None)
-            return {"cleaned": True, "leaseId": lease_id, "directory": lease_path.name}
+            self._activity.pop(lease_id, None)
+            return {
+                "cleaned": True,
+                "leaseId": lease_id,
+                "directory": lease_path.name,
+                "activeTransferCount": active_count,
+                "rdpSocketCount": rdp_count,
+            }
 
     def _assert_transfer_root(self) -> None:
         if self.transfer_root.is_symlink() or not self.transfer_root.is_dir():
@@ -413,6 +521,17 @@ def _authorization(handler: http.server.BaseHTTPRequestHandler, state: Companion
         raise CompanionError(401, "AUTHORIZATION_REQUIRED")
 
 
+def _activity_authorization(
+    handler: http.server.BaseHTTPRequestHandler, state: CompanionState
+) -> None:
+    header = handler.headers.get("Authorization", "")
+    prefix = "Bearer "
+    if not header.startswith(prefix) or not hmac.compare_digest(
+        header[len(prefix) :], state.activity_secret
+    ):
+        raise CompanionError(401, "ACTIVITY_AUTHORIZATION_REQUIRED")
+
+
 class CompanionHandler(http.server.BaseHTTPRequestHandler):
     """Small HTTP surface; the server socket is always wrapped in TLS."""
 
@@ -469,6 +588,13 @@ class CompanionHandler(http.server.BaseHTTPRequestHandler):
                     200,
                     {"policy": self.server.state.policy, "enabled": self.server.state.enabled},
                 )
+            elif path == "/v1/lease/status":
+                _authorization(self, self.server.state)
+                query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+                lease_ids = query.get("leaseId", [])
+                if len(lease_ids) != 1:
+                    raise CompanionError(400, "LEASE_ID_REQUIRED")
+                self._send_json(200, self.server.state.activity_status(lease_ids[0]))
             else:
                 self._send_json(404, {"error": "NOT_FOUND"})
         except CompanionError as error:
@@ -485,6 +611,8 @@ class CompanionHandler(http.server.BaseHTTPRequestHandler):
                 "/v1/lease/cleanup",
             }:
                 _authorization(self, self.server.state)
+            elif path == "/v1/activity":
+                _activity_authorization(self, self.server.state)
             payload = _read_json_body(self)
             if path == "/v1/extension/redeem":
                 result = self.server.state.redeem(
@@ -507,9 +635,14 @@ class CompanionHandler(http.server.BaseHTTPRequestHandler):
                     "KILL_SWITCH", payload.get("operatorId", "poc-operator"), enabled=enabled
                 )
                 self._send_json(200, {"enabled": enabled})
+            elif path == "/v1/activity":
+                result = self.server.state.record_activity(payload.get("reports"))
+                self._send_json(200, result)
             elif path == "/v1/lease/cleanup":
+                if "active" in payload:
+                    raise CompanionError(400, "LEASE_ACTIVITY_OPERATOR_FIELD_FORBIDDEN")
                 lease_id = payload.get("leaseId", payload.get("lease_id"))
-                result = self.server.state.cleanup_lease(lease_id, payload.get("active"))
+                result = self.server.state.cleanup_lease(lease_id)
                 self.server.state.record_control(
                     "LEASE_CLEANUP", payload.get("operatorId", "poc-operator"),
                     lease_id=result["leaseId"],
@@ -540,11 +673,13 @@ def create_server_from_environment() -> CompanionHTTPServer:
     transfer_root = Path(os.environ["REMOTE_OPS_FE01204_POC_TRANSFER_ROOT"])
     audit_path = Path(os.environ["REMOTE_OPS_FE01204_POC_AUDIT_PATH"])
     secret_path = Path(os.environ["POC_REDEEM_SECRET_FILE"])
+    activity_secret_path = Path(os.environ["POC_ACTIVITY_SECRET_FILE"])
     state = CompanionState(
         runtime_root=runtime_root,
         transfer_root=transfer_root,
         audit_path=audit_path,
         redeem_secret=_read_secret(secret_path),
+        activity_secret=_read_secret(activity_secret_path),
         guacd_uid=int(os.environ.get("POC_GUACD_UID", "1000")),
         guacd_gid=int(os.environ.get("POC_GUACD_GID", "1000")),
         policy=os.environ.get("POC_POLICY", "BOTH"),

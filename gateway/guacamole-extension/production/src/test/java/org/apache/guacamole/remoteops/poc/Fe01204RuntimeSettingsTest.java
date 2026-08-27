@@ -49,6 +49,8 @@ public final class Fe01204RuntimeSettingsTest {
             "remoteops.fe01204.poc.transfer.root";
     private static final String ENDPOINT_PROPERTY = "remoteops.fe01204.poc.redeem.endpoint";
     private static final String SECRET_PROPERTY = "remoteops.fe01204.poc.redeem.secret";
+    private static final String ACTIVITY_SECRET_PROPERTY =
+            "remoteops.fe01204.poc.activity.secret";
     private static final String CA_PROPERTY = "remoteops.fe01204.poc.redeem.ca";
 
     @Test
@@ -110,6 +112,7 @@ public final class Fe01204RuntimeSettingsTest {
             set(ENDPOINT_PROPERTY, "https://localhost:" + server.getAddress().getPort()
                     + "/v1/extension/redeem");
             set(SECRET_PROPERTY, "poc-secret");
+            set(ACTIVITY_SECRET_PROPERTY, "poc-activity-secret");
             set(CA_PROPERTY, ca.toString());
 
             Fe01204AuthenticationProvider provider = new Fe01204AuthenticationProvider();
@@ -152,6 +155,7 @@ public final class Fe01204RuntimeSettingsTest {
             set(TRANSFER_ROOT_PROPERTY, root.toString());
             set(ENDPOINT_PROPERTY, "http://127.0.0.1/redeem");
             set(SECRET_PROPERTY, "poc-secret");
+            set(ACTIVITY_SECRET_PROPERTY, "poc-activity-secret");
             set(CA_PROPERTY, root.resolve("ca.der").toString());
             try {
                 Fe01204RuntimeSettings.fromEnvironment();
@@ -184,6 +188,7 @@ public final class Fe01204RuntimeSettingsTest {
             set(AUDIT_PROPERTY, audit.toString());
             set(TRANSFER_ROOT_PROPERTY, transfer.toString());
             set(SECRET_PROPERTY, "secret");
+            set(ACTIVITY_SECRET_PROPERTY, "activity-secret");
             set(CA_PROPERTY, ca.toString());
             set(ENDPOINT_PROPERTY, "http://127.0.0.1/v1/extension/redeem");
             assertSettingsRejected("HTTPS");
@@ -260,6 +265,7 @@ public final class Fe01204RuntimeSettingsTest {
         clear(TRANSFER_ROOT_PROPERTY);
         clear(ENDPOINT_PROPERTY);
         clear(SECRET_PROPERTY);
+        clear(ACTIVITY_SECRET_PROPERTY);
         clear(CA_PROPERTY);
     }
 

@@ -2,7 +2,10 @@
 package org.apache.guacamole.remoteops.poc;
 
 import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -15,12 +18,59 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class Fe01204TransferRegistry {
 
+    /** Maximum number of live or awaiting-final-report lease sources. */
+    static final int MAX_ACTIVITY_SOURCES = 256;
+
     interface Target {
         void cancelActive(String reason);
     }
 
+    /** Same-JVM source of authenticated lease activity for the companion. */
+    interface ActivitySource {
+        String activityLeaseId();
+
+        int activityTransferCount();
+
+        int activityRdpSocketCount();
+    }
+
+    /** Immutable, bounded activity evidence sent to the companion. */
+    static final class ActivitySnapshot {
+        private final String leaseId;
+        private final int activeTransferCount;
+        private final int rdpSocketCount;
+
+        private ActivitySnapshot(String leaseId, int activeTransferCount,
+                int rdpSocketCount) {
+            this.leaseId = leaseId;
+            this.activeTransferCount = activeTransferCount;
+            this.rdpSocketCount = rdpSocketCount;
+        }
+
+        String getLeaseId() {
+            return leaseId;
+        }
+
+        int getActiveTransferCount() {
+            return activeTransferCount;
+        }
+
+        int getRdpSocketCount() {
+            return rdpSocketCount;
+        }
+    }
+
     private static final Set<Target> LIVE_SOCKETS =
             Collections.newSetFromMap(new ConcurrentHashMap<Target, Boolean>());
+    /* The active map owns only currently connected sources.  Retired sources
+     * become immutable zero snapshots, so a closed protocol can be collected
+     * without losing the final report.  Both maps are bounded by the same
+     * lock and capacity contract. */
+    private static final Object ACTIVITY_LOCK = new Object();
+    private static final Map<ActivitySource, Boolean> ACTIVITY_SOURCES =
+            new IdentityHashMap<ActivitySource, Boolean>();
+    private static final Map<String, ActivitySnapshot> RETIRED_ACTIVITY_SOURCES =
+            new TreeMap<String, ActivitySnapshot>();
     /**
      * A companion outage or kill switch blocks new transfers while leaving
      * the RDP tunnel itself usable.  The value is deliberately process-local:
@@ -39,6 +89,46 @@ public final class Fe01204TransferRegistry {
     static void unregister(Target target) {
         if (target != null)
             LIVE_SOCKETS.remove(target);
+    }
+
+    static void registerActivitySource(ActivitySource source) {
+        if (source != null) {
+            synchronized (ACTIVITY_LOCK) {
+                String leaseId = source.activityLeaseId();
+                if (leaseId != null)
+                    RETIRED_ACTIVITY_SOURCES.remove(leaseId);
+                if (!ACTIVITY_SOURCES.containsKey(source)
+                        && ACTIVITY_SOURCES.size() + RETIRED_ACTIVITY_SOURCES.size()
+                                >= MAX_ACTIVITY_SOURCES)
+                    throw new IllegalStateException(
+                            "FE012-04 activity registry is bounded");
+                ACTIVITY_SOURCES.put(source, Boolean.TRUE);
+            }
+        }
+    }
+
+    static void unregisterActivitySource(ActivitySource source) {
+        if (source != null) {
+            synchronized (ACTIVITY_LOCK) {
+                ACTIVITY_SOURCES.remove(source);
+                String leaseId = source.activityLeaseId();
+                if (leaseId != null)
+                    RETIRED_ACTIVITY_SOURCES.remove(leaseId);
+            }
+        }
+    }
+
+    /** Keep a final zero snapshot available until a monitor has acknowledged it. */
+    static void retireActivitySource(ActivitySource source) {
+        if (source != null) {
+            synchronized (ACTIVITY_LOCK) {
+                ACTIVITY_SOURCES.remove(source);
+                String leaseId = source.activityLeaseId();
+                if (leaseId != null && !leaseId.trim().isEmpty())
+                    RETIRED_ACTIVITY_SOURCES.put(leaseId,
+                            new ActivitySnapshot(leaseId, 0, 0));
+            }
+        }
     }
 
     static boolean transfersEnabled() {
@@ -74,5 +164,63 @@ public final class Fe01204TransferRegistry {
 
     static int liveSocketCount() {
         return LIVE_SOCKETS.size();
+    }
+
+    /**
+     * Aggregate only process-local extension state.  A source is registered
+     * when its lease protocol is created, so an idle lease is still reported
+     * as zero activity and can be distinguished from missing evidence.
+     */
+    static ActivitySnapshot[] activitySnapshot() {
+        Map<String, int[]> totals = new TreeMap<String, int[]>();
+        synchronized (ACTIVITY_LOCK) {
+            for (ActivitySource source : ACTIVITY_SOURCES.keySet()) {
+                String leaseId = source.activityLeaseId();
+                if (leaseId == null || leaseId.trim().isEmpty())
+                    continue;
+                int[] counts = totals.get(leaseId);
+                if (counts == null) {
+                    counts = new int[] {0, 0};
+                    totals.put(leaseId, counts);
+                }
+                counts[0] = boundedAdd(counts[0], source.activityTransferCount());
+                counts[1] = boundedAdd(counts[1], source.activityRdpSocketCount());
+            }
+            for (Map.Entry<String, ActivitySnapshot> entry
+                    : RETIRED_ACTIVITY_SOURCES.entrySet()) {
+                if (!totals.containsKey(entry.getKey()))
+                    totals.put(entry.getKey(), new int[] {0, 0});
+            }
+        }
+        ActivitySnapshot[] result = new ActivitySnapshot[totals.size()];
+        int index = 0;
+        for (Map.Entry<String, int[]> entry : totals.entrySet())
+            result[index++] = new ActivitySnapshot(entry.getKey(), entry.getValue()[0],
+                    entry.getValue()[1]);
+        return result;
+    }
+
+    /** Remove retired zero sources only after the HTTPS reporter succeeded. */
+    static void acknowledgeActivityReport(ActivitySnapshot[] snapshots) {
+        if (snapshots == null)
+            return;
+        Map<String, Boolean> zeroLeases = new TreeMap<String, Boolean>();
+        for (ActivitySnapshot snapshot : snapshots) {
+            if (snapshot != null && snapshot.getActiveTransferCount() == 0
+                    && snapshot.getRdpSocketCount() == 0)
+                zeroLeases.put(snapshot.getLeaseId(), Boolean.TRUE);
+        }
+        synchronized (ACTIVITY_LOCK) {
+            for (String leaseId : zeroLeases.keySet())
+                RETIRED_ACTIVITY_SOURCES.remove(leaseId);
+        }
+    }
+
+    private static int boundedAdd(int current, int value) {
+        if (value < 0)
+            return current;
+        if (value > 1024 - current)
+            return 1024;
+        return current + value;
     }
 }

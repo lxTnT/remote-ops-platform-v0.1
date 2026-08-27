@@ -199,6 +199,170 @@ public final class Fe01204TransferProtocolRegressionTest {
     }
 
     @Test
+    public void disabledCompanionStillPublishesPostCancelActivityWithoutClosingRdp()
+            throws Exception {
+        Fe01204TransferProtocol.setGlobalTransfersEnabled(true);
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit);
+        MemorySocket raw = raw();
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        final List<Fe01204TransferRegistry.ActivitySnapshot[]> reports =
+                new ArrayList<Fe01204TransferRegistry.ActivitySnapshot[]>();
+        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
+        Fe01204CompanionMonitor monitor = new Fe01204CompanionMonitor(
+                () -> false, executor, 250L, false,
+                snapshots -> reports.add(snapshots));
+        try {
+            tunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
+                    "file", "13", "text/plain", "cancelled.txt"));
+            monitor.pollOnce();
+            Assert.assertEquals(1, reports.size());
+            Assert.assertEquals(1, reports.get(0).length);
+            Assert.assertEquals(0, reports.get(0)[0].getActiveTransferCount());
+            Assert.assertEquals(1, reports.get(0)[0].getRdpSocketCount());
+            Assert.assertTrue(raw.isOpen());
+        }
+        finally {
+            monitor.close();
+            executor.shutdownNow();
+            tunnel.close();
+        }
+    }
+
+    @Test
+    public void activitySourceRegistryHasAConcreteBound() {
+        List<Fe01204TransferRegistry.ActivitySource> sources =
+                new ArrayList<Fe01204TransferRegistry.ActivitySource>();
+        try {
+            Fe01204TransferRegistry.ActivitySnapshot[] pending =
+                    Fe01204TransferRegistry.activitySnapshot();
+            Fe01204TransferRegistry.acknowledgeActivityReport(pending);
+            int existingCount = Fe01204TransferRegistry.activitySnapshot().length;
+            int available = Fe01204TransferRegistry.MAX_ACTIVITY_SOURCES - existingCount;
+            Assert.assertTrue("activity registry must leave room for the bound test", available > 0);
+            for (int index = 0; index < available; index++) {
+                final String leaseId = "lease-" + index;
+                Fe01204TransferRegistry.ActivitySource source =
+                        new Fe01204TransferRegistry.ActivitySource() {
+                            @Override
+                            public String activityLeaseId() {
+                                return leaseId;
+                            }
+
+                            @Override
+                            public int activityTransferCount() {
+                                return 0;
+                            }
+
+                            @Override
+                            public int activityRdpSocketCount() {
+                                return 1;
+                            }
+                        };
+                Fe01204TransferRegistry.registerActivitySource(source);
+                sources.add(source);
+            }
+            try {
+                Fe01204TransferRegistry.registerActivitySource(
+                        new Fe01204TransferRegistry.ActivitySource() {
+                            @Override
+                            public String activityLeaseId() {
+                                return "lease-overflow";
+                            }
+
+                            @Override
+                            public int activityTransferCount() {
+                                return 0;
+                            }
+
+                            @Override
+                            public int activityRdpSocketCount() {
+                                return 1;
+                            }
+                        });
+                Assert.fail("activity registry overflow must fail closed");
+            }
+            catch (IllegalStateException expected) {
+                Assert.assertTrue(expected.getMessage().contains("bounded"));
+            }
+            Assert.assertEquals(Fe01204TransferRegistry.MAX_ACTIVITY_SOURCES,
+                    Fe01204TransferRegistry.activitySnapshot().length);
+        }
+        finally {
+            for (Fe01204TransferRegistry.ActivitySource source : sources)
+                Fe01204TransferRegistry.unregisterActivitySource(source);
+        }
+    }
+
+    @Test
+    public void companionMonitorReportsSameJvmActivityBeforeOpeningAdmission()
+            throws Exception {
+        Fe01204TransferProtocol.setGlobalTransfersEnabled(true);
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit);
+        MemorySocket raw = raw();
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        final List<Fe01204TransferRegistry.ActivitySnapshot[]> reports =
+                new ArrayList<Fe01204TransferRegistry.ActivitySnapshot[]>();
+        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
+        Fe01204CompanionMonitor monitor = new Fe01204CompanionMonitor(
+                () -> true, executor, 250L, false,
+                snapshots -> reports.add(snapshots));
+        try {
+            tunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
+                    "file", "12", "text/plain", "activity.txt"));
+            monitor.pollOnce();
+            Assert.assertEquals(1, reports.size());
+            Fe01204TransferRegistry.ActivitySnapshot[] snapshot = reports.get(0);
+            Fe01204TransferRegistry.ActivitySnapshot leaseReport = null;
+            for (Fe01204TransferRegistry.ActivitySnapshot candidate : snapshot) {
+                if ("lease-redacted".equals(candidate.getLeaseId()))
+                    leaseReport = candidate;
+            }
+            Assert.assertNotNull("the live lease must be reported", leaseReport);
+            Assert.assertEquals(1, leaseReport.getActiveTransferCount());
+            Assert.assertEquals(1, leaseReport.getRdpSocketCount());
+            Assert.assertTrue(raw.isOpen());
+        }
+        finally {
+            monitor.close();
+            executor.shutdownNow();
+            tunnel.close();
+        }
+    }
+
+    @Test
+    public void finalSocketCloseProducesAcknowledgedZeroActivitySnapshot()
+            throws Exception {
+        Fe01204TransferProtocol.setGlobalTransfersEnabled(true);
+        Fe01204TransferProtocol protocol = protocol(new RecordingAuditStore());
+        GuacamoleTunnel tunnel = connect(protocol, raw());
+        final List<Fe01204TransferRegistry.ActivitySnapshot[]> reports =
+                new ArrayList<Fe01204TransferRegistry.ActivitySnapshot[]>();
+        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
+        Fe01204CompanionMonitor monitor = new Fe01204CompanionMonitor(
+                () -> true, executor, 250L, false,
+                snapshots -> reports.add(snapshots));
+        try {
+            monitor.pollOnce();
+            tunnel.close();
+            monitor.pollOnce();
+            Fe01204TransferRegistry.ActivitySnapshot[] finalReport = reports.get(1);
+            Assert.assertEquals(1, finalReport.length);
+            Assert.assertEquals("lease-redacted", finalReport[0].getLeaseId());
+            Assert.assertEquals(0, finalReport[0].getActiveTransferCount());
+            Assert.assertEquals(0, finalReport[0].getRdpSocketCount());
+            Assert.assertEquals(0, Fe01204TransferRegistry.activitySnapshot().length);
+        }
+        finally {
+            monitor.close();
+            executor.shutdownNow();
+            if (tunnel.isOpen())
+                tunnel.close();
+        }
+    }
+
+    @Test
     public void unconnectedProtocolDoesNotLeakIntoGlobalRegistry() {
         int before = Fe01204TransferProtocol.liveSocketCount();
         Fe01204TransferProtocol protocol = protocol(new RecordingAuditStore());
