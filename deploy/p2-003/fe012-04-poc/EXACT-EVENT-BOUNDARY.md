@@ -1,14 +1,18 @@
 # FE012-04 精确文件事件边界
 
-Guacamole 1.6 的公开 `Listener` 接口可观察 tunnel connect/close，但本 POC 当前没有公开、
-可审计的虚拟磁盘上传/下载 start、complete、fail、cancel 事件来源。目录新增、目录大小变化、
-定时扫描或 watcher 只能作为近似信号，不能写入正式审计，也不能证明“完成”或“取消”。
+本 POC 的 Java 连接在真实 `Connection.connect()` 返回的 tunnel socket 外包裹
+reader/writer decorator。decorator 只解释 Guacamole 文件流指令，不使用目录 watcher、定时扫描
+或文件出现/消失作为事件源：
 
-因此 Java `Fe01204TransferEventBridge` 只接受 `ExactEventSource`，并要求实现明确声明
-`isExact()=true`。source 缺失或声明为 watcher-like 时抛出稳定
-`EXACT_EVENT_SOURCE_UNAVAILABLE`；不会向租约状态机报告伪造的事件。Python `TransferController`
-使用同一门禁。
+- browser → guacd：`put` 的 object/stream、`file` 的 stream/mimetype/name、`blob`、`end`；
+- guacd → browser：`body`、`blob`、`end`、`ack`、`error`。
 
-公司 POC 只有在真实 Windows RDP 上拿到扩展/协议事件的 start/complete/fail/cancel 脱敏证据后，
-才能把两个准确事件字段改为 `PASS`。如果现场只能看到目录变化，字段必须为 `FAIL`，并停止正式
-文件传输实现。
+状态机按方向产生 `START`、`COMPLETE`、`FAIL`、`CANCEL`。开始审计必须在首条文件指令转发前
+持久化成功；失败立即拒绝该文件流但保留 RDP tunnel。上传只有 server success `ack` 后才完成，
+下载只有 exact `end` 且无先前失败才完成。全局 kill-switch 通过 per-stream abort/end 和失败 ack
+停止活动文件流，不发送 global error，也不关闭 RDP；之后的 blob/end 被拒绝。
+
+本机 Java tests 证明上述协议解释、方向门禁、并发和状态竞态，但没有替代公司 Windows/RDP
+现场证据。公司回传的 `UPLOAD_EVENT_ACCURATE`、`DOWNLOAD_EVENT_ACCURATE` 及其余 12 字段在
+未取得脱敏现场证据前必须为 `PENDING`。目录变化或 watcher 日志永远不能把准确事件字段改为
+`PASS`。

@@ -1,8 +1,7 @@
 name: ${FE012_04_POC_COMPOSE_PROJECT_NAME:-remote-ops-fe012-04-poc}
 
-# This Compose project is intentionally independent from deploy/p2-003's
-# formal project. Every resource name starts with remote-ops-fe012-04-poc.
-# It must never be pointed at a production network, volume, catalog, or JAR.
+# FE012-04 POC ONLY. This project is independent from deploy/p2-003's formal
+# Compose project. All bind mounts resolve to this package's runtime/ tree.
 services:
   mysql:
     image: mysql:${FE012_04_POC_MYSQL_VERSION:-8.0}
@@ -33,17 +32,67 @@ services:
   guacd:
     image: guacamole/guacd:${FE012_04_POC_GUACAMOLE_VERSION:-1.6.0}
     restart: "no"
+    user: "${FE012_04_POC_GUACD_UID:-1000}:${FE012_04_POC_GUACD_GID:-1000}"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      # The parent is mode 0555 and all lease children are pre-created mode
+      # 0700 for this UID. guacd can write file data but cannot replace a lease
+      # entry or create a sibling directory.
+      - type: bind
+        source: ${FE012_04_POC_TRANSFER_ROOT_HOST_PATH:?set FE012_04_POC_TRANSFER_ROOT_HOST_PATH}
+        target: /transfer
+        read_only: false
+        bind:
+          create_host_path: false
     networks:
       - fe012-04-poc-guac-backend
       - fe012-04-poc-rdp-egress
+
+  companion:
+    build:
+      context: .
+      dockerfile: companion/Dockerfile
+    restart: "no"
+    user: "0:0"
+    environment:
+      POC_BIND_HOST: 0.0.0.0
+      POC_BIND_PORT: ${FE012_04_POC_COMPANION_PORT:-8443}
+      POC_TLS_CERT: /poc-runtime/ca/companion-ca.pem
+      POC_TLS_KEY: /poc-runtime/ca/companion-key.pem
+      POC_REDEEM_SECRET_FILE: /poc-runtime/secrets/poc_redeem_secret
+      POC_GUACD_UID: ${FE012_04_POC_GUACD_UID:-1000}
+      POC_GUACD_GID: ${FE012_04_POC_GUACD_GID:-1000}
+      POC_POLICY: ${FE012_04_POC_POLICY:-BOTH}
+      REMOTE_OPS_FE01204_POC_RUNTIME_ROOT: /poc-runtime
+      REMOTE_OPS_FE01204_POC_CATALOG_PATH: /poc-runtime/catalog/connection-catalog.properties
+      REMOTE_OPS_FE01204_POC_AUDIT_PATH: /poc-runtime/audit/audit.jsonl
+      REMOTE_OPS_FE01204_POC_TRANSFER_ROOT: /poc-runtime/transfer
+      REMOTE_OPS_FE01204_POC_REDEEM_ENDPOINT: https://companion:${FE012_04_POC_COMPANION_PORT:-8443}/v1/extension/redeem
+      REMOTE_OPS_FE01204_POC_REDEEM_CA: /poc-runtime/ca/companion-ca.pem
     volumes:
-      - fe012-04-poc-transfer:/transfer
-    security_opt:
-      - no-new-privileges:true
+      - type: bind
+        source: ${FE012_04_POC_RUNTIME_ROOT_HOST_PATH:-runtime}
+        target: /poc-runtime
+        read_only: false
+        bind:
+          create_host_path: false
+    ports:
+      - "127.0.0.1:${FE012_04_POC_COMPANION_BIND_PORT:-8443}:${FE012_04_POC_COMPANION_PORT:-8443}"
+    networks:
+      - fe012-04-poc-extension-control
+      - fe012-04-poc-operator-ingress
 
   guacamole:
     image: guacamole/guacamole:${FE012_04_POC_GUACAMOLE_VERSION:-1.6.0}
     restart: "no"
+    entrypoint:
+      - /usr/local/bin/fe01204-entrypoint.sh
     environment:
       GUACD_HOSTNAME: guacd
       MYSQL_HOSTNAME: mysql
@@ -51,16 +100,34 @@ services:
       MYSQL_USERNAME: ${FE012_04_POC_MYSQL_USER:?set FE012_04_POC_MYSQL_USER}
       MYSQL_PASSWORD_FILE: /run/secrets/mysql_password
       WEBAPP_CONTEXT: guacamole
-      # The formal Gateway remains outside this isolated project. These
-      # names are informational inputs for the POC extension seam only.
-      REMOTE_OPS_POC_EXTENSION_KEY_FILE: /run/secrets/extension_key
-      REMOTE_OPS_POC_CONNECTION_CATALOG_FILE: /run/secrets/connection_catalog
+      REMOTE_OPS_FE01204_POC_RUNTIME_ROOT: /poc-runtime
+      REMOTE_OPS_FE01204_POC_CATALOG_PATH: /poc-runtime/catalog/connection-catalog.properties
+      REMOTE_OPS_FE01204_POC_AUDIT_PATH: /poc-runtime/audit/audit.jsonl
+      REMOTE_OPS_FE01204_POC_TRANSFER_ROOT: /poc-runtime/transfer
+      REMOTE_OPS_FE01204_POC_REDEEM_ENDPOINT: https://companion:${FE012_04_POC_COMPANION_PORT:-8443}/v1/extension/redeem
+      REMOTE_OPS_FE01204_POC_REDEEM_CA: /poc-runtime/ca/companion-ca.pem
     secrets:
       - mysql_password
-      - extension_key
-      - connection_catalog
+      - mysql_root_password
     volumes:
-      - ${FE012_04_POC_EXTENSION_JAR_HOST_PATH:?set FE012_04_POC_EXTENSION_JAR_HOST_PATH}:/etc/guacamole/extensions/remote-ops-fe012-04-poc.jar:ro
+      - type: bind
+        source: ${FE012_04_POC_EXTENSION_JAR_HOST_PATH:?set FE012_04_POC_EXTENSION_JAR_HOST_PATH}
+        target: /etc/guacamole/extensions/remote-ops-fe012-04-poc.jar
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FE012_04_POC_RUNTIME_ROOT_HOST_PATH:-runtime}
+        target: /poc-runtime
+        read_only: false
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./scripts/guacamole-entrypoint.sh
+        target: /usr/local/bin/fe01204-entrypoint.sh
+        read_only: true
+        bind:
+          create_host_path: false
     networks:
       - fe012-04-poc-guac-backend
       - fe012-04-poc-extension-control
@@ -72,6 +139,13 @@ services:
         condition: service_healthy
       guacd:
         condition: service_started
+      companion:
+        condition: service_started
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
 
@@ -80,16 +154,10 @@ secrets:
     file: ${FE012_04_POC_MYSQL_PASSWORD_FILE:?set FE012_04_POC_MYSQL_PASSWORD_FILE}
   mysql_root_password:
     file: ${FE012_04_POC_MYSQL_ROOT_PASSWORD_FILE:?set FE012_04_POC_MYSQL_ROOT_PASSWORD_FILE}
-  extension_key:
-    file: ${FE012_04_POC_EXTENSION_KEY_FILE:?set FE012_04_POC_EXTENSION_KEY_FILE}
-  connection_catalog:
-    file: ${FE012_04_POC_CATALOG_HOST_PATH:?set FE012_04_POC_CATALOG_HOST_PATH}
 
 volumes:
   fe012-04-poc-mysql-data:
     name: remote-ops-fe012-04-poc-mysql-data
-  fe012-04-poc-transfer:
-    name: remote-ops-fe012-04-poc-transfer
 
 networks:
   fe012-04-poc-db:

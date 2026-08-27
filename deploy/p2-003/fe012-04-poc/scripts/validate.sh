@@ -11,4 +11,5 @@ assert_poc_resource_names "${rendered}"
 
 python3 "${ROOT_DIR}/validator/fe012_04_validator.py" \
   --compose-file "${ROOT_DIR}/docker-compose.yml" \
-  --report-template "${ROOT_DIR}/templates/POC-12-FIELDS.template.md"
+  --report-template "${ROOT_DIR}/templates/POC-12-FIELDS.template.md" \
+  --runtime-root "${runtime_root}"

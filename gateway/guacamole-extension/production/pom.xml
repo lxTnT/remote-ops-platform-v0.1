@@ -66,8 +66,10 @@
                 <version>3.3.0</version>
                 <configuration>
                     <forceCreation>true</forceCreation>
+                    <outputTimestamp>1980-01-01T00:00:02Z</outputTimestamp>
                     <excludes>
                         <exclude>org/apache/guacamole/remoteops/poc/**</exclude>
+                        <exclude>guac-manifest-fe012-04-poc.json</exclude>
                     </excludes>
                     <archive>
                         <manifestEntries>

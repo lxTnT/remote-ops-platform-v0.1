@@ -28,6 +28,8 @@ env_value() {
 }
 
 project_name=""
+runtime_root=""
+runtime_real=""
 load_project_name() {
   project_name="$(env_value FE012_04_POC_COMPOSE_PROJECT_NAME)"
   [[ "${project_name}" =~ ^remote-ops-fe012-04-poc([a-z0-9-]*)$ ]] \
@@ -42,25 +44,77 @@ compose() {
 require_isolated_runtime() {
   require_command docker
   require_command awk
+  require_command realpath
   require_env_file
   load_project_name
   docker info >/dev/null 2>&1 || fail 'Docker daemon is not accessible'
   docker compose version >/dev/null 2>&1 || fail 'Docker Compose plugin is unavailable'
 }
 
-exact_path() {
+assert_relative_runtime_value() {
   local value="$1"
-  case "${value}" in
-    /*) realpath -m -- "${value}" ;;
-    *) realpath -m -- "${ROOT_DIR}/${value}" ;;
-  esac
+  [[ "${value}" != /* && "${value}" != [A-Za-z]:/* && "${value}" != [A-Za-z]:\\* && "${value}" != *'..'* ]] \
+    || fail 'runtime host paths must be relative, single-root paths without traversal'
+}
+
+load_runtime_paths() {
+  local value resolved
+  value="$(env_value FE012_04_POC_RUNTIME_ROOT_HOST_PATH)"
+  assert_relative_runtime_value "${value}"
+  [[ "${value}" == runtime ]] || fail 'runtime host root must be exactly runtime'
+  runtime_root="${ROOT_DIR}/${value}"
+  [[ -d "${runtime_root}" && ! -L "${runtime_root}" ]] \
+    || fail 'runtime root must be an existing non-symlink directory'
+  runtime_real="$(realpath -e -- "${runtime_root}")" || fail 'runtime root realpath failed'
+  [[ "${runtime_real}" == "${ROOT_DIR}/runtime" ]] \
+    || fail 'runtime root must resolve inside this POC package'
+}
+
+runtime_path() {
+  local key="$1" value="$2" expected resolved
+  assert_relative_runtime_value "${value}"
+  expected="${runtime_root}/${value#runtime/}"
+  if [[ "${value}" == runtime ]]; then
+    expected="${runtime_root}"
+  elif [[ "${value}" != runtime/* ]]; then
+    fail "${key} must be below runtime/"
+  fi
+  [[ -e "${expected}" && ! -L "${expected}" ]] \
+    || fail "${key} is missing or is a symlink"
+  resolved="$(realpath -e -- "${expected}")" || fail "${key} realpath failed"
+  [[ "${resolved}" == "${expected}" || "${resolved}" == "${runtime_real}"/* ]] \
+    || fail "${key} escapes runtime/"
+  [[ "${resolved}" == "${expected}" ]] || fail "${key} contains a symlink"
+  printf '%s' "${resolved}"
+}
+
+assert_runtime_paths() {
+  local key path
+  load_runtime_paths
+  for key in \
+    FE012_04_POC_EXTENSION_JAR_HOST_PATH \
+    FE012_04_POC_CATALOG_HOST_PATH \
+    FE012_04_POC_AUDIT_HOST_PATH \
+    FE012_04_POC_TRANSFER_ROOT_HOST_PATH \
+    FE012_04_POC_REDEEM_SECRET_HOST_PATH \
+    FE012_04_POC_REDEEM_CA_HOST_PATH \
+    FE012_04_POC_COMPANION_TLS_KEY_HOST_PATH; do
+    path="$(runtime_path "${key}" "$(env_value "${key}")")"
+    case "${key}" in
+      FE012_04_POC_TRANSFER_ROOT_HOST_PATH) [[ -d "${path}" ]] || fail "${key} is not a directory" ;;
+      FE012_04_POC_AUDIT_HOST_PATH) [[ -f "${path}" ]] || fail "${key} is not a file" ;;
+      *) [[ -f "${path}" ]] || fail "${key} is not a file" ;;
+    esac
+  done
 }
 
 assert_poc_resource_names() {
   local rendered="$1"
   grep -q 'remote-ops-fe012-04-poc-' <<<"${rendered}" \
     || fail 'rendered Compose resources are not POC namespaced'
-  if grep -Eq 'remote-ops-p2-003|guac-mysql-data|guac-transfer|app-mysql-data' <<<"${rendered}"; then
-    fail 'formal P2-003 resource name found in isolated POC Compose'
+  if grep -Eq 'remote-ops-p2-003|guac-mysql-data|guac-transfer|app-mysql-data|remote-ops-guacamole.jar' <<<"${rendered}"; then
+    fail 'formal P2-003 resource or JAR name found in isolated POC Compose'
   fi
+  grep -q '^  companion:' <<<"${rendered}" || fail 'POC companion service is missing'
+  grep -q '^  guacd:' <<<"${rendered}" || fail 'guacd service is missing'
 }
