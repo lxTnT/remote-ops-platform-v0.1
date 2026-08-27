@@ -275,6 +275,7 @@ try {
     if ($LASTEXITCODE -ne 0) { Fail 'fixed Python base image is unavailable' }
     $dockerBuild = @(
         'build', '--platform', 'linux/amd64', '--pull=false',
+        '--provenance=false', '--sbom=false',
         '--tag', $companionImageName,
         '--file', (Join-Path $stage 'companion\Dockerfile'), $stage
     )
