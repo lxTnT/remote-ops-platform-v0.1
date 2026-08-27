@@ -202,6 +202,7 @@ try {
     New-FixedSourceArchive $sourceCommit $sourceArchive
     Expand-Archive -LiteralPath $sourceArchive -DestinationPath $sourceRoot
     $productionRoot = Join-Path $sourceRoot $productionRelative
+    $pocSourceRoot = Join-Path $sourceRoot 'deploy\p2-003\fe012-04-poc'
 
     Invoke-Maven $productionRoot $true $sourceCommit
     $pocJar = Join-Path $productionRoot 'target\remote-ops-guacamole-extension-0.1.0.jar'
@@ -225,7 +226,7 @@ try {
         'tools/validate-poc-package.ps1', 'tools/build-poc-package.ps1'
     )
     foreach ($relative in $packageFiles) {
-        Copy-TextEntry (Join-Path $sourceRoot ($relative -replace '/', '\')) `
+        Copy-TextEntry (Join-Path $pocSourceRoot ($relative -replace '/', '\')) `
             (Join-Path $stage ($relative -replace '/', '\'))
     }
     foreach ($relative in @(
