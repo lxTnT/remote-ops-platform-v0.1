@@ -111,6 +111,16 @@ def test_companion_rejects_root_guacd_identity(tmp_path: Path) -> None:
             guacd_uid=1000,
             guacd_gid=0,
         )
+    with pytest.raises(CompanionError, match="INVALID_GUACD_UID"):
+        CompanionState(
+            runtime_root=runtime,
+            transfer_root=transfer,
+            audit_path=audit / "audit.jsonl",
+            redeem_secret="fixture-secret",
+            activity_secret="fixture-activity-secret",
+            guacd_uid=2147483648,
+            guacd_gid=1000,
+        )
 
 
 def test_kill_switch_is_fail_closed_without_touching_existing_runtime(tmp_path: Path) -> None:

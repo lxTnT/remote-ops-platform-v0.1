@@ -128,9 +128,19 @@ class CompanionState:
             raise CompanionError(500, "AUDIT_PATH_SYMLINK")
         self.redeem_secret = _required_text(redeem_secret, "redeem_secret")
         self.activity_secret = _required_text(activity_secret, "activity_secret")
-        if not isinstance(guacd_uid, int) or isinstance(guacd_uid, bool) or guacd_uid <= 0:
+        if (
+            not isinstance(guacd_uid, int)
+            or isinstance(guacd_uid, bool)
+            or guacd_uid <= 0
+            or guacd_uid > 2147483647
+        ):
             raise CompanionError(500, "INVALID_GUACD_UID")
-        if not isinstance(guacd_gid, int) or isinstance(guacd_gid, bool) or guacd_gid <= 0:
+        if (
+            not isinstance(guacd_gid, int)
+            or isinstance(guacd_gid, bool)
+            or guacd_gid <= 0
+            or guacd_gid > 2147483647
+        ):
             raise CompanionError(500, "INVALID_GUACD_GID")
         if policy not in POLICIES:
             raise CompanionError(500, "INVALID_POLICY")
