@@ -104,6 +104,20 @@ write_random_secret "${secret_dir}/mysql_root_password"
 write_random_secret "${secret_dir}/poc_redeem_secret"
 write_random_secret "${secret_dir}/poc_activity_secret"
 
+# Local Compose file secrets are bind-mounted and preserve the source file's
+# ownership/mode. Keep the root password root-only, while the three secrets
+# consumed by non-root POC containers are readable only by the fixed guacd
+# group (Guacamole receives that group through group_add).
+chown 0:0 "${secret_dir}/mysql_root_password"
+chmod 0600 "${secret_dir}/mysql_root_password"
+for shared_secret in \
+  "${secret_dir}/mysql_password" \
+  "${secret_dir}/poc_redeem_secret" \
+  "${secret_dir}/poc_activity_secret"; do
+  chown "0:${guacd_gid}" "${shared_secret}"
+  chmod 0440 "${shared_secret}"
+done
+
 assert_tls_names() {
   local san
   san="$(openssl x509 -in "${ca_dir}/companion-ca.pem" -noout -ext subjectAltName 2>/dev/null)" \

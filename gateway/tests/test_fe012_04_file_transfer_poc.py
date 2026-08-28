@@ -231,7 +231,7 @@ def test_lease_directory_is_random_isolated_and_exact_cleanup(tmp_path: Path) ->
     assert "lease-redacted" not in first.name
     assert "operator-redacted" not in first.name
     if os.name == "posix":
-        assert first.stat().st_mode & 0o777 == 0o700
+        assert first.stat().st_mode & 0o777 == 0o750
 
     allocator.cleanup(first)
     assert not first.exists()

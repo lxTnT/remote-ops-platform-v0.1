@@ -17,7 +17,8 @@
   `NO_FILE`、`UPLOAD_ONLY`、`DOWNLOAD_ONLY`、`BOTH`，`/v1/audit` 与 `/v1/kill-switch` 为
   受 secret 保护的运维 seam。请求/响应和审计行上限为 64 KiB，超限 fail-closed。
 - transfer root 由 `prepare.sh` 建立为 root-owned 0555；opaque lease 子目录预建为配置的
-  guacd UID/GID、0700。companion 只在该 root 下创建新的 lease，拒绝 symlink/root escape。
+  guacd UID/GID、0750。Guacamole 仅以 supplemental guacd group 做路径实在性校验，不能写入；
+  companion 拒绝 symlink/root escape。
 
 本机门禁只证明代码、JAR、Compose、路径和包格式合同；不能证明公司 Windows RDP、真实 guacd
 文件事件、虚拟盘行为或现场回滚。公司 12 个字段和 `POC_RESULT` 缺少脱敏现场证据时必须保持

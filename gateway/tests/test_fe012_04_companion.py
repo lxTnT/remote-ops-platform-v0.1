@@ -31,7 +31,7 @@ def make_state(tmp_path: Path) -> CompanionState:
     for index in range(8):
         lease = transfer / f"{index:032x}"
         lease.mkdir()
-        lease.chmod(0o700)
+        lease.chmod(0o750)
         leases.append(lease)
     transfer.chmod(0o555)
     lease_stat = leases[0].stat()
@@ -212,7 +212,7 @@ def test_runtime_symlink_escape_is_rejected(tmp_path: Path) -> None:
     lease = transfer / "0123456789abcdef0123456789abcdef"
     lease.mkdir()
     transfer.chmod(0o555)
-    lease.chmod(0o700)
+    lease.chmod(0o750)
     outside.mkdir()
     link = runtime / "audit"
     try:
@@ -469,6 +469,8 @@ def test_compose_and_scripts_bind_guacd_and_both_tls_names() -> None:
     )
     assert 'id -u' in prepare and 'must run as root' in prepare
     assert 'chmod 0400' in prepare and 'chown "${guacamole_uid}:${guacamole_gid}"' in prepare
+    assert 'chmod 0440 "${shared_secret}"' in prepare
+    assert 'chown "0:${guacd_gid}" "${shared_secret}"' in prepare
     assert 'guacamole-key.pem' in prepare and 'cmp -s' in prepare
     assert 'target: /run/poc-tls/companion-key.pem' in compose
     assert re.search(r'127\.0\.0\.1:\$\{FE012_04_POC_BIND_PORT:-8184\}:8443', compose)

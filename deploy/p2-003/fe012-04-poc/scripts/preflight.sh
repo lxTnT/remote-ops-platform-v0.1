@@ -99,6 +99,17 @@ for key in FE012_04_POC_MYSQL_PASSWORD_FILE FE012_04_POC_MYSQL_ROOT_PASSWORD_FIL
   FE012_04_POC_REDEEM_SECRET_HOST_PATH FE012_04_POC_ACTIVITY_SECRET_HOST_PATH; do
   assert_generated_secret "${key}"
 done
+root_secret="$(runtime_path FE012_04_POC_MYSQL_ROOT_PASSWORD_FILE "$(env_value FE012_04_POC_MYSQL_ROOT_PASSWORD_FILE)")"
+[[ "$(stat -c '%a' "${root_secret}")" == 600 ]] || fail 'MySQL root secret must be mode 0600'
+[[ "$(stat -c '%u:%g' "${root_secret}")" == 0:0 ]] || fail 'MySQL root secret owner must be root'
+for key in FE012_04_POC_MYSQL_PASSWORD_FILE FE012_04_POC_REDEEM_SECRET_HOST_PATH \
+  FE012_04_POC_ACTIVITY_SECRET_HOST_PATH; do
+  shared_secret="$(runtime_path "${key}" "$(env_value "${key}")")"
+  [[ "$(stat -c '%a' "${shared_secret}")" == 440 ]] || fail "shared secret must be mode 0440: ${key}"
+  [[ "$(stat -c '%u' "${shared_secret}")" == 0 ]] || fail "shared secret owner must be root: ${key}"
+  [[ "$(stat -c '%g' "${shared_secret}")" == "${guacd_gid}" ]] \
+    || fail "shared secret group must match guacd GID: ${key}"
+done
 
 companion_key="$(runtime_path FE012_04_POC_COMPANION_TLS_KEY_HOST_PATH "$(env_value FE012_04_POC_COMPANION_TLS_KEY_HOST_PATH)")"
 guacamole_key="$(runtime_path FE012_04_POC_GUACAMOLE_TLS_KEY_HOST_PATH "$(env_value FE012_04_POC_GUACAMOLE_TLS_KEY_HOST_PATH)")"

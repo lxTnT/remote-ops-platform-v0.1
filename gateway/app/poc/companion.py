@@ -168,7 +168,7 @@ class CompanionState:
             if child.is_symlink() or not child.is_dir():
                 raise CompanionError(500, "LEASE_DIRECTORY_NOT_REAL")
             mode = stat.S_IMODE(os.stat(child, follow_symlinks=False).st_mode)
-            if os.name != "nt" and mode != 0o700:
+            if os.name != "nt" and mode != 0o750:
                 raise CompanionError(500, "LEASE_DIRECTORY_MODE_INVALID")
             metadata = child.stat()
             if metadata.st_uid != self.guacd_uid or metadata.st_gid != self.guacd_gid:

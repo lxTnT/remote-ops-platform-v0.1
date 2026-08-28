@@ -457,7 +457,7 @@ class LeaseDirectoryAllocator:
                 continue
             path = root / name
             try:
-                path.mkdir(mode=0o700)
+                path.mkdir(mode=0o750)
             except FileExistsError:
                 continue
             return path

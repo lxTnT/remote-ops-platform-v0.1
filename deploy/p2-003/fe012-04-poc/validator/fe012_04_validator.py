@@ -347,6 +347,22 @@ def validate_runtime(runtime_root: Path) -> tuple[Path, str]:
             raise ValidationError("transfer root contains an invalid lease entry")
         if os.name != "nt" and stat.S_IMODE(lease.stat().st_mode) != 0o750:
             raise ValidationError("lease directory must be mode 0750")
+    if os.name != "nt":
+        guacd_gid = leases[0].stat().st_gid
+        root_secret = runtime_root / "secrets/mysql_root_password"
+        root_stat = root_secret.stat()
+        if stat.S_IMODE(root_stat.st_mode) != 0o600 or root_stat.st_uid != 0 or root_stat.st_gid != 0:
+            raise ValidationError("MySQL root secret must be root-owned mode 0600")
+        for secret_name in ("mysql_password", "poc_redeem_secret", "poc_activity_secret"):
+            secret_stat = (runtime_root / "secrets" / secret_name).stat()
+            if (
+                stat.S_IMODE(secret_stat.st_mode) != 0o440
+                or secret_stat.st_uid != 0
+                or secret_stat.st_gid != guacd_gid
+            ):
+                raise ValidationError(
+                    f"{secret_name} must be root-owned, guacd-group mode 0440"
+                )
     jar = ensure_within(runtime_root, runtime_root / "extension/remote-ops-fe012-04-poc.jar", "POC JAR")
     if not jar.is_file():
         raise ValidationError("POC runtime JAR is not a file")
