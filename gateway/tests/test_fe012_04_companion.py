@@ -640,6 +640,23 @@ def test_powershell_pending_contract_rejects_pass_and_crlf(tmp_path: Path) -> No
     assert subprocess.run(base, capture_output=True, text=True).returncode != 0
 
 
+def test_python_pending_contract_rejects_duplicate_company_field(tmp_path: Path) -> None:
+    tool = (
+        Path(__file__).parents[2]
+        / "deploy/p2-003/fe012-04-poc/validator/fe012_04_validator.py"
+    )
+    spec = importlib.util.spec_from_file_location("fe01204_validator_contract", tool)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    template = tmp_path / "template.md"
+    lines = [f"{field}=PENDING" for field in module.COMPANY_FIELDS]
+    lines.append("POC_RESULT=PENDING")
+    template.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    with pytest.raises(module.ValidationError, match="exactly once"):
+        module.validate_template(template)
+
+
 def test_portable_docker_config_digest_accepts_both_archive_layouts() -> None:
     tool = (
         Path(__file__).parents[2]

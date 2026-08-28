@@ -270,15 +270,17 @@ def validate_compose(compose_path: Path) -> None:
 
 def validate_template(template_path: Path) -> None:
     template = read_utf8(template_path, strict_lines=True)
-    missing = [
-        field
-        for field in COMPANY_FIELDS
-        if not re.search(rf"^{field}=PENDING$", template, re.MULTILINE)
-    ]
-    if missing:
+    invalid = []
+    for field in COMPANY_FIELDS:
+        values = re.findall(
+            rf"^{re.escape(field)}=(PASS|FAIL|PENDING)$", template, re.MULTILINE
+        )
+        if values != ["PENDING"]:
+            invalid.append(field)
+    if invalid:
         raise ValidationError(
-            "12-field template must initialize every company field to PENDING: "
-            + ", ".join(missing)
+            "12-field template must contain each company field exactly once as PENDING: "
+            + ", ".join(invalid)
         )
 
 
