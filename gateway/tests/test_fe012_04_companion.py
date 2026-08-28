@@ -575,6 +575,16 @@ def test_compose_port_validator_accepts_expanded_loopback_bindings() -> None:
         module.validate_bindings(rendered, guacamole_port=8184, companion_port=8443)
 
 
+def test_runtime_validator_initializes_the_isolated_runtime_root() -> None:
+    validate = (
+        Path(__file__).parents[2]
+        / "deploy/p2-003/fe012-04-poc/scripts/validate.sh"
+    ).read_text(encoding="utf-8")
+    assert validate.index("assert_runtime_paths") < validate.index(
+        'python3 "${ROOT_DIR}/validator/fe012_04_validator.py"'
+    )
+
+
 def test_docker_archive_canonicalizer_sorts_top_level_image_entries() -> None:
     tool = (
         Path(__file__).parents[2]

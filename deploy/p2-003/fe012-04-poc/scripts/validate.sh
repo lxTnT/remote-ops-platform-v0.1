@@ -6,6 +6,7 @@ source "${SCRIPT_DIR}/common.sh"
 
 require_isolated_runtime
 require_command python3
+assert_runtime_paths
 rendered="$(compose config)" || fail 'Compose configuration cannot be rendered'
 assert_poc_resource_names "${rendered}"
 
