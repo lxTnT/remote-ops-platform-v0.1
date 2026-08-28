@@ -507,6 +507,7 @@ def test_builder_and_validator_have_v04_complete_archive_contract() -> None:
     assert "runtime image archive must contain exactly four image records" in powershell_validator
     assert "runtime image archive is missing a distinct tagged image record" in powershell_validator
     assert 'runtime_image_count_contract = "runtime-image-count=4"' in validator
+    assert "value == repository" in validator
     dockerfile = (root / "companion/Dockerfile").read_text(encoding="utf-8")
     assert "ARG SOURCE_DATE_EPOCH=315532800" in dockerfile
 

@@ -511,7 +511,11 @@ def validate_images(package_root: Path) -> None:
                     if isinstance(item, dict)
                     and any(
                         isinstance(value, str)
-                        and (value.startswith(repository + ":") or value.startswith(repository + "@"))
+                        and (
+                            value == repository
+                            or value.startswith(repository + ":")
+                            or value.startswith(repository + "@")
+                        )
                         for key in ("RepoTags", "RepoDigests")
                         for value in (item.get(key) or [])
                     )
