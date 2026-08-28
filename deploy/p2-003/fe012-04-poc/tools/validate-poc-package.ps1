@@ -276,7 +276,10 @@ try {
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($savedManifestJson)) {
         Fail 'runtime image archive manifest cannot be read'
     }
-    try { $savedImages = @($savedManifestJson | ConvertFrom-Json) }
+    # Windows PowerShell 5.1 preserves a top-level JSON array when the
+    # conversion result is wrapped in @(...), producing a one-element outer
+    # array. Keep the direct conversion result so Count reflects image records.
+    try { $savedImages = ConvertFrom-Json -InputObject $savedManifestJson }
     catch { Fail 'runtime image archive manifest is invalid JSON' }
     if ($savedImages.Count -ne 4) { Fail 'runtime image archive must contain exactly four image records' }
     foreach ($expectedTag in @(
