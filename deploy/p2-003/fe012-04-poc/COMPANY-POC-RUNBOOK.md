@@ -39,6 +39,8 @@ CA/key（SAN 必须同时包含 `DNS:companion` 和 `IP:127.0.0.1`）、结构�
 目录为配置的 guacd UID/GID、0750；Guacamole 仅通过 supplemental guacd group 遍历/读取，不能写入
 租约目录。MySQL root secret 保持 root-owned 0600；mysql/redeem/activity 三个需要由非 root 容器读取的
 file secret 固定为 root-owned、guacd-group 0440，Guacamole 只通过 supplemental guacd group 读取。
+四个容器 UID/GID 配置都必须是 1 到 2147483647 的非 root 数值；任一 UID/GID 为 0 时，
+`prepare` 和 `preflight` 均 fail-closed，禁止通过 root 身份绕过 0750/0440 边界。
 companion-key.pem 与 guacamole-key.pem 为相同 SAN 证书对应的独立 0600 私钥副本，分别
 归属 companion/guacd UID 与 Guacamole UID，并且只读挂载。若预检发现 symlink、root escape、绝对路径、
 缺失离线镜像或 lease 权限不符，停止。ZIP 本身不包含这些 secret、CA、真实 input 或 catalog。

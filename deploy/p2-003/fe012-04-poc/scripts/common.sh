@@ -16,6 +16,17 @@ require_command() {
   command -v "$1" >/dev/null 2>&1 || fail "required command is missing: $1"
 }
 
+assert_non_root_identity() {
+  local label="$1" uid="$2" gid="$3" uid_number gid_number
+  [[ "${uid}" =~ ^[0-9]{1,10}$ && "${gid}" =~ ^[0-9]{1,10}$ ]] \
+    || fail "${label} UID/GID must be positive numeric values"
+  uid_number=$((10#${uid}))
+  gid_number=$((10#${gid}))
+  (( uid_number > 0 && uid_number <= 2147483647 \
+      && gid_number > 0 && gid_number <= 2147483647 )) \
+    || fail "${label} UID/GID must be non-root values between 1 and 2147483647"
+}
+
 require_env_file() {
   [[ -f "${ENV_FILE}" && -r "${ENV_FILE}" ]] || fail 'copy .env.example to .env first'
 }

@@ -24,10 +24,8 @@ guacd_uid="$(env_value FE012_04_POC_GUACD_UID)"
 guacd_gid="$(env_value FE012_04_POC_GUACD_GID)"
 guacamole_uid="$(env_value FE012_04_POC_GUACAMOLE_UID)"
 guacamole_gid="$(env_value FE012_04_POC_GUACAMOLE_GID)"
-[[ "${guacd_uid}" =~ ^[0-9]+$ && "${guacd_gid}" =~ ^[0-9]+$ ]] \
-  || fail 'guacd UID/GID must be numeric'
-[[ "${guacamole_uid}" =~ ^[0-9]+$ && "${guacamole_gid}" =~ ^[0-9]+$ ]] \
-  || fail 'Guacamole UID/GID must be numeric'
+assert_non_root_identity "guacd" "${guacd_uid}" "${guacd_gid}"
+assert_non_root_identity "Guacamole" "${guacamole_uid}" "${guacamole_gid}"
 
 for path in "${catalog_dir}" "${secret_dir}" "${ca_dir}" "${audit_dir}" "${transfer_root}"; do
   [[ -d "${path}" && ! -L "${path}" ]] || fail "runtime directory is not a real directory: ${path}"

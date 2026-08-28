@@ -5,6 +5,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'validate-pending-contract.ps1')
 $package = (Resolve-Path -LiteralPath $PackagePath).Path
 if ([IO.Path]::GetExtension($package) -ne '.zip') { throw 'POC package must be a ZIP' }
 if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY-v0\.4\.0') {
@@ -146,6 +147,7 @@ try {
             'validator/fe012_04_validator.py',
             'templates/POC-12-FIELDS.template.md', 'tools/canonicalize_docker_archive.py',
             'tools/verify_local_image.py', 'tools/validate_compose_ports.py',
+            'tools/validate-pending-contract.ps1',
             'tools/validate-poc-package.ps1',
             'tools/build-poc-package.ps1', 'runtime/extension/remote-ops-fe012-04-poc.jar',
             'runtime/catalog/.keep', 'runtime/secrets/.keep', 'runtime/ca/.keep',
@@ -176,10 +178,10 @@ try {
 
     $sourceCommit = (Decode-Utf8 ([IO.File]::ReadAllBytes((Join-Path $stage 'SOURCE-COMMIT.txt'))) 'SOURCE-COMMIT.txt' $true).Trim()
     if ($sourceCommit -notmatch '^[0-9a-fA-F]{40}$') { Fail 'SOURCE-COMMIT.txt is not a full SHA' }
-    $status = Decode-Utf8 ([IO.File]::ReadAllBytes((Join-Path $stage 'POC-STATUS.txt'))) 'POC-STATUS.txt' $true
-    if ($status -notmatch 'NON-DELIVERY' -or $status -notmatch [regex]::Escape("SOURCE-COMMIT=$sourceCommit")) {
-        Fail 'POC-STATUS.txt is not bound to SOURCE-COMMIT.txt'
-    }
+    Assert-PendingCompanyContract `
+        -StatusPath (Join-Path $stage 'POC-STATUS.txt') `
+        -TemplatePath (Join-Path $stage 'templates/POC-12-FIELDS.template.md') `
+        -SourceCommit $sourceCommit
     $envText = Get-Content -Raw -LiteralPath (Join-Path $stage '.env.example')
     foreach ($suffix in @('GUACAMOLE', 'GUACD', 'MYSQL', 'COMPANION')) {
         if ($envText -notmatch "(?m)^FE012_04_POC_${suffix}_IMAGE=[^@`r`n]+$") { Fail "${suffix} image name is invalid" }

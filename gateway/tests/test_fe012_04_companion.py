@@ -6,6 +6,8 @@ import importlib.util
 import json
 import os
 import re
+import shutil
+import subprocess
 import threading
 from http.cookies import SimpleCookie
 from io import BytesIO
@@ -35,14 +37,19 @@ def make_state(tmp_path: Path) -> CompanionState:
         leases.append(lease)
     transfer.chmod(0o555)
     lease_stat = leases[0].stat()
+    guacd_uid = lease_stat.st_uid if lease_stat.st_uid > 0 else 1000
+    guacd_gid = lease_stat.st_gid if lease_stat.st_gid > 0 else 1000
+    if os.name != "nt" and (lease_stat.st_uid == 0 or lease_stat.st_gid == 0):
+        for lease in leases:
+            os.chown(lease, guacd_uid, guacd_gid)
     return CompanionState(
         runtime_root=runtime,
         transfer_root=transfer,
         audit_path=runtime / "audit" / "audit.jsonl",
         redeem_secret="fixture-secret",
         activity_secret="fixture-activity-secret",
-        guacd_uid=lease_stat.st_uid,
-        guacd_gid=lease_stat.st_gid,
+        guacd_uid=guacd_uid,
+        guacd_gid=guacd_gid,
     )
 
 
@@ -75,6 +82,35 @@ def test_handoff_is_one_time_and_policy_is_dynamic(tmp_path: Path) -> None:
             assert (result["uploadEnabled"], result["downloadEnabled"]) == enabled
     finally:
         state.close()
+
+
+def test_companion_rejects_root_guacd_identity(tmp_path: Path) -> None:
+    runtime = tmp_path / "runtime"
+    transfer = runtime / "transfer"
+    audit = runtime / "audit"
+    transfer.mkdir(parents=True)
+    audit.mkdir()
+    transfer.chmod(0o555)
+    with pytest.raises(CompanionError, match="INVALID_GUACD_UID"):
+        CompanionState(
+            runtime_root=runtime,
+            transfer_root=transfer,
+            audit_path=audit / "audit.jsonl",
+            redeem_secret="fixture-secret",
+            activity_secret="fixture-activity-secret",
+            guacd_uid=0,
+            guacd_gid=1000,
+        )
+    with pytest.raises(CompanionError, match="INVALID_GUACD_GID"):
+        CompanionState(
+            runtime_root=runtime,
+            transfer_root=transfer,
+            audit_path=audit / "audit.jsonl",
+            redeem_secret="fixture-secret",
+            activity_secret="fixture-activity-secret",
+            guacd_uid=1000,
+            guacd_gid=0,
+        )
 
 
 def test_kill_switch_is_fail_closed_without_touching_existing_runtime(tmp_path: Path) -> None:
@@ -262,8 +298,8 @@ def test_lease_pool_rejects_a_symlink_placeholder(tmp_path: Path) -> None:
             audit_path=audit / "audit.jsonl",
             redeem_secret="fixture-secret",
             activity_secret="fixture-activity-secret",
-            guacd_uid=os.getuid() if hasattr(os, "getuid") else 0,
-            guacd_gid=os.getgid() if hasattr(os, "getgid") else 0,
+            guacd_uid=max(os.getuid(), 1) if hasattr(os, "getuid") else 1000,
+            guacd_gid=max(os.getgid(), 1) if hasattr(os, "getgid") else 1000,
         )
 
 
@@ -461,6 +497,7 @@ def test_compose_and_scripts_bind_guacd_and_both_tls_names() -> None:
     cleanup = (root / "scripts/cleanup-leases.sh").read_text(encoding="utf-8")
     tomcat_tls = (root / "scripts/tomcat-tls-entrypoint.sh").read_text(encoding="utf-8")
     runbook = (root / "COMPANY-POC-RUNBOOK.md").read_text(encoding="utf-8")
+    preflight = (root / "scripts/preflight.sh").read_text(encoding="utf-8")
     assert 'target: /opt/guacamole/entrypoint.d/600-fe01204-tls.sh' in compose
     assert 'target: /poc-runtime/ca/guacamole-key.pem' in compose
     assert 'group_add:' in compose and 'FE012_04_POC_GUACD_GID' in compose
@@ -468,6 +505,9 @@ def test_compose_and_scripts_bind_guacd_and_both_tls_names() -> None:
         encoding='utf-8'
     )
     assert 'id -u' in prepare and 'must run as root' in prepare
+    for script in (prepare, preflight):
+        assert 'assert_non_root_identity "guacd"' in script
+        assert 'assert_non_root_identity "Guacamole"' in script
     assert 'chmod 0400' in prepare and 'chown "${guacamole_uid}:${guacamole_gid}"' in prepare
     assert 'chmod 0440 "${shared_secret}"' in prepare
     assert 'chown "0:${guacd_gid}" "${shared_secret}"' in prepare
@@ -507,6 +547,8 @@ def test_builder_and_validator_have_v04_complete_archive_contract() -> None:
     powershell_validator = (root / "tools/validate-poc-package.ps1").read_text(
         encoding="utf-8"
     )
+    assert "Assert-PendingCompanyContract" in powershell_validator
+    assert "validate-pending-contract.ps1" in builder
     assert "runtime image archive must contain exactly four image records" in powershell_validator
     assert "runtime image archive is missing a distinct tagged image record" in powershell_validator
     assert 'runtime_image_count_contract = "runtime-image-count=4"' in validator
@@ -519,6 +561,73 @@ def test_builder_and_validator_have_v04_complete_archive_contract() -> None:
     assert "verify_local_image.py" in load_images
     dockerfile = (root / "companion/Dockerfile").read_text(encoding="utf-8")
     assert "ARG SOURCE_DATE_EPOCH=315532800" in dockerfile
+
+
+def test_powershell_pending_contract_rejects_pass_and_crlf(tmp_path: Path) -> None:
+    powershell = shutil.which("powershell.exe") or shutil.which("pwsh")
+    if powershell is None:
+        pytest.skip("PowerShell is unavailable")
+    root = Path(__file__).parents[2] / "deploy/p2-003/fe012-04-poc"
+    helper = root / "tools/validate-pending-contract.ps1"
+    status = tmp_path / "POC-STATUS.txt"
+    template = tmp_path / "POC-12-FIELDS.template.md"
+    source_commit = "a" * 40
+    status.write_bytes(
+        (
+            "POC ONLY / NON-DELIVERY / SOURCE-COMMIT="
+            f"{source_commit} / COMPANY=PENDING\n"
+        ).encode("utf-8")
+    )
+    fields = (
+        "POC_PACKAGE_OR_SOURCE_MATCH",
+        "DYNAMIC_LEASE_POLICY",
+        "WINDOWS_VIRTUAL_DRIVE",
+        "UPLOAD_EVENT_ACCURATE",
+        "DOWNLOAD_EVENT_ACCURATE",
+        "DIRECTION_BLOCKING",
+        "CONCURRENCY_LIMIT",
+        "GLOBAL_CANCEL",
+        "AUDIT_FAIL_CLOSED",
+        "LEASE_DIRECTORY_ISOLATION",
+        "CLEANUP_WITHOUT_RDP_BREAK",
+        "POC_RESULT",
+    )
+    pending = "".join(f"{field}=PENDING\n" for field in fields)
+    template.write_bytes(pending.encode("utf-8"))
+    command = (
+        f". '{helper}'; "
+        f"Assert-PendingCompanyContract -StatusPath '{status}' "
+        f"-TemplatePath '{template}' -SourceCommit '{source_commit}'"
+    )
+    base = [
+        powershell,
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        command,
+    ]
+    assert subprocess.run(base, capture_output=True, text=True).returncode == 0
+
+    status.write_bytes(
+        (
+            "POC ONLY / NON-DELIVERY / SOURCE-COMMIT="
+            f"{source_commit} / COMPANY=PASS\n"
+        ).encode("utf-8")
+    )
+    assert subprocess.run(base, capture_output=True, text=True).returncode != 0
+    status.write_bytes(
+        (
+            "POC ONLY / NON-DELIVERY / SOURCE-COMMIT="
+            f"{source_commit} / COMPANY=PENDING\n"
+        ).encode("utf-8")
+    )
+
+    template.write_bytes(pending.replace("POC_RESULT=PENDING", "POC_RESULT=PASS").encode("utf-8"))
+    assert subprocess.run(base, capture_output=True, text=True).returncode != 0
+
+    template.write_bytes(pending.replace("\n", "\r\n").encode("utf-8"))
+    assert subprocess.run(base, capture_output=True, text=True).returncode != 0
 
 
 def test_portable_docker_config_digest_accepts_both_archive_layouts() -> None:

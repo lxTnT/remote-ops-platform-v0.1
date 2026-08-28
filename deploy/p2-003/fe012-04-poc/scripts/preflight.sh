@@ -63,12 +63,10 @@ done
 
 guacd_uid="$(env_value FE012_04_POC_GUACD_UID)"
 guacd_gid="$(env_value FE012_04_POC_GUACD_GID)"
-[[ "${guacd_uid}" =~ ^[0-9]+$ && "${guacd_gid}" =~ ^[0-9]+$ ]] \
-  || fail 'guacd UID/GID must be numeric'
+assert_non_root_identity "guacd" "${guacd_uid}" "${guacd_gid}"
 guacamole_uid="$(env_value FE012_04_POC_GUACAMOLE_UID)"
 guacamole_gid="$(env_value FE012_04_POC_GUACAMOLE_GID)"
-[[ "${guacamole_uid}" =~ ^[0-9]+$ && "${guacamole_gid}" =~ ^[0-9]+$ ]] \
-  || fail 'Guacamole UID/GID must be numeric'
+assert_non_root_identity "Guacamole" "${guacamole_uid}" "${guacamole_gid}"
 transfer_root="$(runtime_path FE012_04_POC_TRANSFER_ROOT_HOST_PATH "$(env_value FE012_04_POC_TRANSFER_ROOT_HOST_PATH)")"
 root_mode="$(stat -c '%a' "${transfer_root}")"
 [[ "${root_mode}" == 555 ]] || fail 'transfer root must be mode 0555 so guacd cannot replace lease entries'

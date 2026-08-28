@@ -604,8 +604,13 @@ def validate_package(package_root: Path) -> tuple[Path, str]:
     if not re.fullmatch(r"[0-9a-fA-F]{40}", source_commit):
         raise ValidationError("SOURCE-COMMIT.txt is not a full SHA")
     status = read_utf8(package_root / "POC-STATUS.txt", strict_lines=True)
-    if f"SOURCE-COMMIT={source_commit}" not in status or "NON-DELIVERY" not in status:
-        raise ValidationError("POC-STATUS.txt is not bound to SOURCE-COMMIT.txt")
+    expected_status = (
+        f"POC ONLY / NON-DELIVERY / SOURCE-COMMIT={source_commit} / COMPANY=PENDING\n"
+    )
+    if status != expected_status:
+        raise ValidationError(
+            "POC-STATUS.txt must be exactly NON-DELIVERY and COMPANY=PENDING"
+        )
     validate_env_example(package_root / ".env.example")
     validate_compose(package_root / "docker-compose.yml")
     validate_template(package_root / "templates/POC-12-FIELDS.template.md")
@@ -641,6 +646,7 @@ def validate_package(package_root: Path) -> tuple[Path, str]:
         "tools/canonicalize_docker_archive.py",
         "tools/verify_local_image.py",
         "tools/validate_compose_ports.py",
+        "tools/validate-pending-contract.ps1",
         "images/remote-ops-fe012-04-poc-images.tar",
     ):
         if not (package_root / required).is_file():

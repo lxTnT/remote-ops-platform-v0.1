@@ -278,6 +278,7 @@ try {
         'validator/fe012_04_validator.py', 'templates/POC-12-FIELDS.template.md',
         'tools/canonicalize_docker_archive.py', 'tools/verify_local_image.py',
         'tools/validate_compose_ports.py',
+        'tools/validate-pending-contract.ps1',
         'tools/validate-poc-package.ps1',
         'tools/build-poc-package.ps1'
     )

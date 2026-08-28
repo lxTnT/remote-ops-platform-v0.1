@@ -107,6 +107,37 @@ public final class Fe01204TransferProtocolRegressionTest {
     }
 
     @Test
+    public void browserFailureAckImmediatelyFailsTheActiveDownload() throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit);
+        MemorySocket raw = raw(
+                new GuacamoleInstruction("body", "object-18", "18", "text/plain", "in.txt"),
+                new GuacamoleInstruction("end", "18"));
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        GuacamoleReader reader = tunnel.getSocket().getReader();
+        Assert.assertEquals("body", reader.readInstruction().getOpcode());
+
+        tunnel.getSocket().getWriter().writeInstruction(
+                new GuacamoleInstruction("ack", "18", "browser write failed", "19"));
+
+        Assert.assertTrue(raw.isOpen());
+        Assert.assertTrue(raw.containsInstruction("ack", "18"));
+        Assert.assertEquals(2, audit.events.size());
+        Assert.assertEquals(Fe01204TransferEventBridge.EventKind.FAIL,
+                audit.events.get(1).getKind());
+        Assert.assertEquals("GUAC_ACK_19", audit.events.get(1).getReasonCode());
+        try {
+            reader.readInstruction();
+            Assert.fail("end after browser failure ACK must be rejected");
+        }
+        catch (GuacamoleException expected) {
+            Assert.assertEquals("FILE_TRANSFER_STREAM_NOT_STARTED", expected.getMessage());
+        }
+        Assert.assertTrue(tunnel.isOpen());
+        tunnel.close();
+    }
+
+    @Test
     public void globalCancelAbortsTwoLiveTunnelsAndKeepsRdpOpen() throws Exception {
         RecordingAuditStore uploadAudit = new RecordingAuditStore();
         RecordingAuditStore downloadAudit = new RecordingAuditStore();

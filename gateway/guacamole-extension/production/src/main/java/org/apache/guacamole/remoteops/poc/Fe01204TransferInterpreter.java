@@ -65,6 +65,10 @@ final class Fe01204TransferInterpreter {
             requireArgumentsExact(args, 1, "end");
             endUpload(socket, args.get(0));
         }
+        else if ("ack".equals(opcode)) {
+            requireArgumentsExact(args, 3, "ack");
+            acknowledgeDownload(socket, args.get(0), parseStatus(args.get(2), "ack code"));
+        }
     }
 
     void observeServer(Fe01204TransferSocket socket, GuacamoleInstruction instruction)
@@ -247,6 +251,13 @@ final class Fe01204TransferInterpreter {
         complete(complete);
     }
 
+    private void acknowledgeDownload(Fe01204TransferSocket socket,
+            String streamValue, int status) throws GuacamoleException {
+        if (status != 0)
+            failDirection(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD,
+                    streamValue, "GUAC_ACK_" + status);
+    }
+
     private void completeDownload(Fe01204TransferSocket socket, String streamValue)
             throws GuacamoleException {
         String stream = streamId(streamValue);
@@ -283,6 +294,21 @@ final class Fe01204TransferInterpreter {
             state = transfers.get(key(Fe01204TransferEventBridge.Direction.UPLOAD, stream));
             if (state == null)
                 state = transfers.get(key(Fe01204TransferEventBridge.Direction.DOWNLOAD, stream));
+            if (state == null || state.socket != socket)
+                return;
+            transfers.remove(state.key, state);
+            state.terminal = true;
+        }
+        failState(state, reason);
+    }
+
+    private void failDirection(Fe01204TransferSocket socket,
+            Fe01204TransferEventBridge.Direction direction,
+            String streamValue, String reason) throws GuacamoleException {
+        String stream = streamId(streamValue);
+        TransferState state;
+        synchronized (gate) {
+            state = transfers.get(key(direction, stream));
             if (state == null || state.socket != socket)
                 return;
             transfers.remove(state.key, state);

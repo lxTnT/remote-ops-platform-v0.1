@@ -128,9 +128,9 @@ class CompanionState:
             raise CompanionError(500, "AUDIT_PATH_SYMLINK")
         self.redeem_secret = _required_text(redeem_secret, "redeem_secret")
         self.activity_secret = _required_text(activity_secret, "activity_secret")
-        if not isinstance(guacd_uid, int) or guacd_uid < 0:
+        if not isinstance(guacd_uid, int) or isinstance(guacd_uid, bool) or guacd_uid <= 0:
             raise CompanionError(500, "INVALID_GUACD_UID")
-        if not isinstance(guacd_gid, int) or guacd_gid < 0:
+        if not isinstance(guacd_gid, int) or isinstance(guacd_gid, bool) or guacd_gid <= 0:
             raise CompanionError(500, "INVALID_GUACD_GID")
         if policy not in POLICIES:
             raise CompanionError(500, "INVALID_POLICY")
@@ -171,7 +171,9 @@ class CompanionState:
             if os.name != "nt" and mode != 0o750:
                 raise CompanionError(500, "LEASE_DIRECTORY_MODE_INVALID")
             metadata = child.stat()
-            if metadata.st_uid != self.guacd_uid or metadata.st_gid != self.guacd_gid:
+            if os.name != "nt" and (
+                metadata.st_uid != self.guacd_uid or metadata.st_gid != self.guacd_gid
+            ):
                 raise CompanionError(500, "LEASE_DIRECTORY_OWNER_INVALID")
             pool.append(child)
         if not pool:
