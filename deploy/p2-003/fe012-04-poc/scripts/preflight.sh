@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 source "${SCRIPT_DIR}/common.sh"
 
 require_isolated_runtime
-for command_name in sha256sum stat find tr curl grep openssl cmp; do
+for command_name in sha256sum stat find tr curl grep openssl cmp python3; do
   require_command "${command_name}"
 done
 assert_runtime_paths
@@ -55,8 +55,14 @@ for image_key in \
   image="$(env_value "${image_key}")"
   digest="$(env_value "${image_key}_DIGEST")"
   [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "${image_key} digest is invalid"
-  docker image inspect "${image}@${digest}" >/dev/null 2>&1 \
-    || fail "offline digest-pinned image is missing: ${image}@${digest}"
+  manifest_key="$(tr '[:upper:]_' '[:lower:]-' <<<"${image_key#FE012_04_POC_}")-id"
+  expected_id="$(awk -F= -v key="${manifest_key}" '$1 == key {sub(/^[^=]*=/, ""); print; exit}' \
+    "${ROOT_DIR}/images/IMAGE-MANIFEST.txt")"
+  [[ "${expected_id}" =~ ^sha256:[0-9a-f]{64}$ ]] \
+    || fail "portable image ID is missing: ${manifest_key}"
+  python3 "${ROOT_DIR}/tools/verify_local_image.py" \
+    --image "${image}" --expected-config-digest "${expected_id}" >/dev/null \
+    || fail "offline image content check failed: ${image}"
 done
 
 guacd_uid="$(env_value FE012_04_POC_GUACD_UID)"
@@ -153,4 +159,4 @@ if grep -Eiq '(deploy/p2-003/(extensions|runtime)|remote-ops-guacamole\.jar|guac
   fail 'formal P2-003 material path is referenced by .env'
 fi
 
-printf 'RESULT: PASS\nREASON: digest-pinned images, generated secrets, real RDP input, immutable lease permissions and narrow mounts verified\n'
+printf 'RESULT: PASS\nREASON: source digests and loaded portable image IDs, generated secrets, real RDP input, immutable lease permissions and narrow mounts verified\n'

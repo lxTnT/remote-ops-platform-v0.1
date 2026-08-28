@@ -145,6 +145,7 @@ try {
             'scripts/load-images.sh', 'scripts/guacamole-entrypoint.sh', 'scripts/tomcat-tls-entrypoint.sh',
             'validator/fe012_04_validator.py',
             'templates/POC-12-FIELDS.template.md', 'tools/canonicalize_docker_archive.py',
+            'tools/verify_local_image.py',
             'tools/validate-poc-package.ps1',
             'tools/build-poc-package.ps1', 'runtime/extension/remote-ops-fe012-04-poc.jar',
             'runtime/catalog/.keep', 'runtime/secrets/.keep', 'runtime/ca/.keep',
@@ -183,6 +184,10 @@ try {
     foreach ($suffix in @('GUACAMOLE', 'GUACD', 'MYSQL', 'COMPANION')) {
         if ($envText -notmatch "(?m)^FE012_04_POC_${suffix}_IMAGE=[^@`r`n]+$") { Fail "${suffix} image name is invalid" }
         if ($envText -notmatch "(?m)^FE012_04_POC_${suffix}_IMAGE_DIGEST=sha256:[0-9a-f]{64}$") { Fail "${suffix} image digest is invalid" }
+        $imageName = [regex]::Match($envText, "(?m)^FE012_04_POC_${suffix}_IMAGE=([^`r`n]+)$").Groups[1].Value
+        if ($imageName -notmatch ':[A-Za-z0-9._-]+$' -or $imageName -match '(?i):(latest|main|dev)$') {
+            Fail "${suffix} image must use a non-floating explicit tag"
+        }
     }
     if ($envText -match '(?i)POC-FIXTURE|synthetic\.invalid|CHANGE-ME') { Fail '.env.example contains fixture input' }
 
@@ -250,6 +255,11 @@ try {
             Fail "${imageKey} is not digest pinned"
         }
     }
+    foreach ($imageKey in @('guacamole-image-id', 'guacd-image-id', 'mysql-image-id', 'companion-image-id')) {
+        if ($imageManifest -notmatch "(?m)^${imageKey}=sha256:[0-9a-f]{64}$") {
+            Fail "${imageKey} is missing"
+        }
+    }
     $envCompanionName = [regex]::Match($envText, '(?m)^FE012_04_POC_COMPANION_IMAGE=([^\r\n]+)$')
     $envCompanionDigest = [regex]::Match($envText, '(?m)^FE012_04_POC_COMPANION_IMAGE_DIGEST=(sha256:[0-9a-f]{64})$')
     if (-not $envCompanionName.Success -or $envCompanionName.Groups[1].Value -cne $companionNameMatch.Groups[1].Value) {
@@ -282,18 +292,32 @@ try {
     try { $savedImages = ConvertFrom-Json -InputObject $savedManifestJson }
     catch { Fail 'runtime image archive manifest is invalid JSON' }
     if ($savedImages.Count -ne 4) { Fail 'runtime image archive must contain exactly four image records' }
-    foreach ($expectedTag in @(
-        'guacamole/guacamole:1.6.0',
-        'guacamole/guacd:1.6.0',
-        'mysql:8.0',
-        $companionNameMatch.Groups[1].Value
-    )) {
+    $tagToIdKey = [ordered]@{
+        'guacamole/guacamole:1.6.0' = 'guacamole-image-id'
+        'guacamole/guacd:1.6.0' = 'guacd-image-id'
+        'mysql:8.0' = 'mysql-image-id'
+        $companionNameMatch.Groups[1].Value = 'companion-image-id'
+    }
+    foreach ($expectedTag in $tagToIdKey.Keys) {
         $matching = @($savedImages | Where-Object { @($_.RepoTags) -ccontains $expectedTag })
         if ($matching.Count -ne 1) {
             Fail "runtime image archive is missing a distinct tagged image record: $expectedTag"
         }
         if ([string]::IsNullOrWhiteSpace([string]$matching[0].Config)) {
             Fail "runtime image archive config is missing: $expectedTag"
+        }
+        $configPath = [string]$matching[0].Config
+        if ($configPath -match '^blobs/sha256/([0-9a-f]{64})$' -or
+            $configPath -match '^([0-9a-f]{64})\.json$') {
+            $configId = "sha256:$($Matches[1])"
+        }
+        else { Fail "runtime image archive config path is invalid: $expectedTag" }
+        $idKey = $tagToIdKey[$expectedTag]
+        $expectedId = [regex]::Match(
+            $imageManifest, "(?m)^$([regex]::Escape($idKey))=(sha256:[0-9a-f]{64})$"
+        ).Groups[1].Value
+        if ($configId -cne $expectedId) {
+            Fail "runtime image archive config digest mismatch: $expectedTag"
         }
     }
     foreach ($imageKey in @('GUACAMOLE', 'GUACD', 'MYSQL')) {

@@ -30,8 +30,10 @@ bash scripts/preflight.sh
 bash scripts/validate.sh | tee runtime/results/local-contract.txt
 ```
 
-`load-images.sh` 先校验并加载包内 digest 固定的 companion image，并确认 Compose 所需镜像和
-`linux/amd64` 平台。随后 `prepare.sh` 只写包内 `runtime/`：从 IT 批准的临时 Windows RDP
+`load-images.sh` 先校验完整镜像 TAR 的 SHA，加载四个显式版本标签，再以 Docker archive 的
+portable config digest 逐一复核实际本地镜像及 `linux/amd64` 平台；Compose 使用这些已验证标签和
+`pull_policy: never`，不使用 `docker load` 无法恢复的 registry RepoDigest。镜像原始 source digest
+仍记录在 Manifest 中用于构建来源绑定。随后 `prepare.sh` 只写包内 `runtime/`：从 IT 批准的临时 Windows RDP
 测试输入读取 host/username/password，生成 catalog、随机 MySQL/redeem/activity secret、临时 companion
 CA/key（SAN 必须同时包含 `DNS:companion` 和 `IP:127.0.0.1`）、结构化 audit 文件，并预建 opaque lease 目录。transfer root 为 root-owned 0555；lease
 目录为配置的 guacd UID/GID、0750；Guacamole 仅通过 supplemental guacd group 遍历/读取，不能写入

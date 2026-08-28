@@ -503,6 +503,7 @@ def test_builder_and_validator_have_v04_complete_archive_contract() -> None:
     assert "mysql:8.0" in builder
     assert "docker image tag" in builder
     assert "$guacamoleExportTag, $guacdExportTag, $mysqlExportTag" in builder
+    assert "Get-DockerArchiveConfigId" in builder
     powershell_validator = (root / "tools/validate-poc-package.ps1").read_text(
         encoding="utf-8"
     )
@@ -510,8 +511,28 @@ def test_builder_and_validator_have_v04_complete_archive_contract() -> None:
     assert "runtime image archive is missing a distinct tagged image record" in powershell_validator
     assert 'runtime_image_count_contract = "runtime-image-count=4"' in validator
     assert "value == repository" in validator
+    compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
+    image_lines = [line for line in compose.splitlines() if line.strip().startswith("image:")]
+    assert len(image_lines) == 4
+    assert all("_IMAGE:?set" in line and "_IMAGE_DIGEST" not in line for line in image_lines)
+    load_images = (root / "scripts/load-images.sh").read_text(encoding="utf-8")
+    assert "verify_local_image.py" in load_images
     dockerfile = (root / "companion/Dockerfile").read_text(encoding="utf-8")
     assert "ARG SOURCE_DATE_EPOCH=315532800" in dockerfile
+
+
+def test_portable_docker_config_digest_accepts_both_archive_layouts() -> None:
+    tool = (
+        Path(__file__).parents[2]
+        / "deploy/p2-003/fe012-04-poc/tools/verify_local_image.py"
+    )
+    spec = importlib.util.spec_from_file_location("fe01204_verify_image", tool)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    digest = "a" * 64
+    assert module.config_digest(f"blobs/sha256/{digest}") == f"sha256:{digest}"
+    assert module.config_digest(f"{digest}.json") == f"sha256:{digest}"
 
 
 def test_docker_archive_canonicalizer_sorts_top_level_image_entries() -> None:

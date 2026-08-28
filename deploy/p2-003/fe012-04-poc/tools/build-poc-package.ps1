@@ -12,9 +12,9 @@ $jarName = 'remote-ops-fe012-04-poc.jar'
 $zipName = 'FE-012-04-POC-NON-DELIVERY-v0.4.0.zip'
 $mavenImage = 'maven:3.9-eclipse-temurin-8@sha256:b595d84453cef0567168b65c0566743114a6a47d2ad7e7a712a20cf4f4555fd4'
 $pythonImage = 'python:3.12-alpine@sha256:d09d15e60962ca365d1cd544a48773bac9d33f2fb1b00f2aa0deec78ade7dc31'
-$guacamoleImage = 'guacamole/guacamole@sha256:f344085e618bb05e22b964b0208dbd06d3468275bac70206f93805245e067b40'
-$guacdImage = 'guacamole/guacd@sha256:8974eaa9ba32f713daf311e7cc8cd7e4cdfba1edea39eed75524e78ef4b08f4f'
-$mysqlImage = 'mysql@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b'
+$guacamoleImage = 'guacamole/guacamole:1.6.0@sha256:f344085e618bb05e22b964b0208dbd06d3468275bac70206f93805245e067b40'
+$guacdImage = 'guacamole/guacd:1.6.0@sha256:8974eaa9ba32f713daf311e7cc8cd7e4cdfba1edea39eed75524e78ef4b08f4f'
+$mysqlImage = 'mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b'
 $guacamoleExportTag = 'guacamole/guacamole:1.6.0'
 $guacdExportTag = 'guacamole/guacd:1.6.0'
 $mysqlExportTag = 'mysql:8.0'
@@ -116,6 +116,26 @@ function Get-ImageId([string]$Image) {
         Fail "cannot resolve a content-addressed image ID: $Image"
     }
     return $id.ToLowerInvariant()
+}
+
+function Get-DockerArchiveConfigId([string]$ArchivePath, [string]$ExpectedTag) {
+    if (-not (Get-Command tar.exe -ErrorAction SilentlyContinue)) {
+        Fail 'tar.exe is required to inspect the Docker archive'
+    }
+    $manifestJson = (& tar.exe -xOf $ArchivePath manifest.json) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($manifestJson)) {
+        Fail "Docker archive manifest cannot be read: $ArchivePath"
+    }
+    try { $records = ConvertFrom-Json -InputObject $manifestJson }
+    catch { Fail "Docker archive manifest is invalid JSON: $ArchivePath" }
+    $matching = @($records | Where-Object { @($_.RepoTags) -ccontains $ExpectedTag })
+    if ($matching.Count -ne 1) { Fail "Docker archive tag is not unique: $ExpectedTag" }
+    $configPath = [string]$matching[0].Config
+    if ($configPath -match '^blobs/sha256/([0-9a-f]{64})$' -or
+        $configPath -match '^([0-9a-f]{64})\.json$') {
+        return "sha256:$($Matches[1])"
+    }
+    Fail "Docker archive config path is not content-addressed: $ExpectedTag"
 }
 
 Add-Type -AssemblyName System.IO.Compression
@@ -256,7 +276,8 @@ try {
         'scripts/collect-evidence.sh', 'scripts/load-images.sh', 'scripts/guacamole-entrypoint.sh',
         'scripts/tomcat-tls-entrypoint.sh',
         'validator/fe012_04_validator.py', 'templates/POC-12-FIELDS.template.md',
-        'tools/canonicalize_docker_archive.py', 'tools/validate-poc-package.ps1',
+        'tools/canonicalize_docker_archive.py', 'tools/verify_local_image.py',
+        'tools/validate-poc-package.ps1',
         'tools/build-poc-package.ps1'
     )
     foreach ($relative in $packageFiles) {
@@ -410,6 +431,10 @@ try {
     if ($canonicalHashOne -cne $canonicalHashTwo) {
         Fail "canonical runtime image archives differ: $canonicalHashOne / $canonicalHashTwo"
     }
+    $guacamoleConfigId = Get-DockerArchiveConfigId $canonicalImageTarTwo $guacamoleExportTag
+    $guacdConfigId = Get-DockerArchiveConfigId $canonicalImageTarTwo $guacdExportTag
+    $mysqlConfigId = Get-DockerArchiveConfigId $canonicalImageTarTwo $mysqlExportTag
+    $companionConfigId = Get-DockerArchiveConfigId $canonicalImageTarTwo $companionImageName
     $imageTar = Join-Path $imageDirectory 'remote-ops-fe012-04-poc-images.tar'
     Copy-BinaryEntry $canonicalImageTarTwo $imageTar
     $imageTarHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $imageTar).Hash.ToLowerInvariant()
@@ -422,9 +447,13 @@ try {
         "companion-repro-image-digest-2=$companionImageIdTwo",
         "companion-image=$companionImageName",
         "companion-image-digest=$companionImageId",
+        "companion-image-id=$companionConfigId",
         "guacamole-image=$guacamoleImage",
+        "guacamole-image-id=$guacamoleConfigId",
         "guacd-image=$guacdImage",
+        "guacd-image-id=$guacdConfigId",
         "mysql-image=$mysqlImage",
+        "mysql-image-id=$mysqlConfigId",
         "runtime-archive-file=remote-ops-fe012-04-poc-images.tar",
         "runtime-archive-sha256=$imageTarHash",
         "maven-image=$mavenImage",

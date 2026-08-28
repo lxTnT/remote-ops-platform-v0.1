@@ -130,5 +130,9 @@ assert_poc_resource_names() {
   fi
   grep -q '^  companion:' <<<"${rendered}" || fail 'POC companion service is missing'
   grep -q '^  guacd:' <<<"${rendered}" || fail 'guacd service is missing'
-  grep -q '@sha256:' <<<"${rendered}" || fail 'all runtime images must be digest-pinned'
+  image_count="$(grep -c '^[[:space:]]*image:' <<<"${rendered}")"
+  [[ "${image_count}" == 4 ]] || fail 'rendered Compose must contain four runtime images'
+  if grep -Eiq 'image:.*:(latest|main|dev)([[:space:]]|$)' <<<"${rendered}"; then
+    fail 'rendered Compose contains a floating runtime tag'
+  fi
 }

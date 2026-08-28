@@ -4,7 +4,7 @@ name: ${FE012_04_POC_COMPOSE_PROJECT_NAME:-remote-ops-fe012-04-poc}
 # Compose project. All bind mounts resolve to this package's runtime/ tree.
 services:
   mysql:
-    image: "${FE012_04_POC_MYSQL_IMAGE:?set FE012_04_POC_MYSQL_IMAGE}@${FE012_04_POC_MYSQL_IMAGE_DIGEST:?set FE012_04_POC_MYSQL_IMAGE_DIGEST}"
+    image: "${FE012_04_POC_MYSQL_IMAGE:?set FE012_04_POC_MYSQL_IMAGE}"
     pull_policy: never
     restart: "no"
     environment:
@@ -31,7 +31,7 @@ services:
       retries: 30
 
   guacd:
-    image: "${FE012_04_POC_GUACD_IMAGE:?set FE012_04_POC_GUACD_IMAGE}@${FE012_04_POC_GUACD_IMAGE_DIGEST:?set FE012_04_POC_GUACD_IMAGE_DIGEST}"
+    image: "${FE012_04_POC_GUACD_IMAGE:?set FE012_04_POC_GUACD_IMAGE}"
     pull_policy: never
     restart: "no"
     user: "${FE012_04_POC_GUACD_UID:-1000}:${FE012_04_POC_GUACD_GID:-1000}"
@@ -57,7 +57,7 @@ services:
       - fe012-04-poc-rdp-egress
 
   companion:
-    image: "${FE012_04_POC_COMPANION_IMAGE:?set FE012_04_POC_COMPANION_IMAGE}@${FE012_04_POC_COMPANION_IMAGE_DIGEST:?set FE012_04_POC_COMPANION_IMAGE_DIGEST}"
+    image: "${FE012_04_POC_COMPANION_IMAGE:?set FE012_04_POC_COMPANION_IMAGE}"
     pull_policy: never
     build:
       context: .
@@ -125,7 +125,7 @@ services:
       - fe012-04-poc-operator-ingress
 
   guacamole:
-    image: "${FE012_04_POC_GUACAMOLE_IMAGE:?set FE012_04_POC_GUACAMOLE_IMAGE}@${FE012_04_POC_GUACAMOLE_IMAGE_DIGEST:?set FE012_04_POC_GUACAMOLE_IMAGE_DIGEST}"
+    image: "${FE012_04_POC_GUACAMOLE_IMAGE:?set FE012_04_POC_GUACAMOLE_IMAGE}"
     pull_policy: never
     restart: "no"
     entrypoint:

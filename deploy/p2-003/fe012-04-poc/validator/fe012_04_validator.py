@@ -142,7 +142,11 @@ def validate_env_example(path: Path) -> dict[str, str]:
         image = values.get(image_key, "")
         digest = values.get(digest_key, "")
         if not image or "@" in image or not re.fullmatch(r"[A-Za-z0-9./:_-]+", image):
-            raise ValidationError(f"{image_key} must be a name without a mutable tag digest")
+            raise ValidationError(f"{image_key} must be an explicit tagged name without @digest")
+        if not re.search(r":[A-Za-z0-9._-]+$", image) or re.search(
+            r":(?:latest|main|dev)$", image, re.IGNORECASE
+        ):
+            raise ValidationError(f"{image_key} must use a non-floating explicit tag")
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
             raise ValidationError(f"{digest_key} is not a fixed SHA-256 digest")
     if FORMAL_MATERIAL_RE.search(text):
@@ -243,8 +247,10 @@ def validate_compose(compose_path: Path) -> None:
     if not re.search(r"pull_policy:\s*never", compose):
         raise ValidationError("offline image pull policy is missing")
     image_lines = [line for line in compose.splitlines() if re.match(r"\s*image:", line)]
-    if len(image_lines) != 4 or any("_IMAGE_DIGEST" not in line for line in image_lines):
-        raise ValidationError("every service image must use its fixed digest variable")
+    if len(image_lines) != 4 or any("_IMAGE:?set" not in line for line in image_lines):
+        raise ValidationError("every service image must use its verified tagged-image variable")
+    if any("_IMAGE_DIGEST" in line or "@${" in line for line in image_lines):
+        raise ValidationError("Compose must not use registry digests that docker load cannot restore")
     if "source: ${FE012_04_POC_RUNTIME_ROOT_HOST_PATH" in compose:
         raise ValidationError("broad runtime bind mount is forbidden")
     for line in compose.splitlines():
@@ -491,6 +497,9 @@ def validate_images(package_root: Path) -> None:
     for image_name, image_ref in runtime_refs.items():
         if not re.fullmatch(r"[A-Za-z0-9./:_-]+@sha256:[0-9a-f]{64}", image_ref):
             raise ValidationError(f"{image_name} is not fixed to a digest")
+        image_id = values.get(image_name + "-id", "")
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+            raise ValidationError(f"{image_name} portable image ID is missing")
     archive_digest = values.get("runtime-archive-sha256", "")
     if not re.fullmatch(r"[0-9a-f]{64}", archive_digest):
         raise ValidationError("runtime image archive digest is missing")
@@ -519,7 +528,7 @@ def validate_images(package_root: Path) -> None:
                 raise ValidationError("runtime image archive manifest is invalid JSON") from error
             if not isinstance(saved_images, list) or len(saved_images) != 4:
                 raise ValidationError("runtime image archive must contain exactly four image records")
-            for image_ref in runtime_refs.values():
+            for image_name, image_ref in runtime_refs.items():
                 repository = image_ref.split("@", 1)[0]
                 matching = [
                     item
@@ -543,6 +552,14 @@ def validate_images(package_root: Path) -> None:
                 config_name = matching[0].get("Config")
                 if not isinstance(config_name, str) or config_name not in names:
                     raise ValidationError(f"runtime image config is missing: {repository}")
+                config_match = re.fullmatch(
+                    r"(?:blobs/sha256/)?([0-9a-f]{64})(?:\.json)?", config_name
+                )
+                expected_config = values.get(image_name + "-id", "").removeprefix("sha256:")
+                if config_match is None or config_match.group(1) != expected_config:
+                    raise ValidationError(
+                        f"runtime image config digest does not match manifest: {repository}"
+                    )
                 config_file = archive.extractfile(config_name)
                 if config_file is None:
                     raise ValidationError(f"runtime image config cannot be read: {repository}")
@@ -622,6 +639,7 @@ def validate_package(package_root: Path) -> tuple[Path, str]:
         raise ValidationError("bundled Maven test classes are incomplete: " + ", ".join(missing))
     for required in (
         "tools/canonicalize_docker_archive.py",
+        "tools/verify_local_image.py",
         "images/remote-ops-fe012-04-poc-images.tar",
     ):
         if not (package_root / required).is_file():

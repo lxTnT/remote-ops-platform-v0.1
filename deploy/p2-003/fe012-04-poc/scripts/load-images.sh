@@ -6,6 +6,7 @@ source "${SCRIPT_DIR}/common.sh"
 
 require_isolated_runtime
 require_command sha256sum
+require_command python3
 manifest="${ROOT_DIR}/images/IMAGE-MANIFEST.txt"
 tarball="${ROOT_DIR}/images/remote-ops-fe012-04-poc-images.tar"
 [[ -f "${manifest}" && ! -L "${manifest}" ]] || fail 'runtime image manifest is missing'
@@ -67,10 +68,12 @@ for image_key in \
     [[ "$(manifest_value "${manifest_key}")" == "${reference}" ]] \
       || fail "${image_key} does not match IMAGE-MANIFEST.txt"
   fi
-  docker image inspect "${reference}" >/dev/null 2>&1 \
-    || fail "offline image is not available at its recorded digest: ${image}@${digest}"
-  platform="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "${reference}")" \
-    || fail "cannot inspect platform for ${reference}"
-  [[ "${platform}" == 'linux/amd64' ]] || fail "offline image platform is not linux/amd64: ${reference}"
+  id_key="$(tr '[:upper:]_' '[:lower:]-' <<<"${image_key#FE012_04_POC_}")-id"
+  expected_id="$(manifest_value "${id_key}")"
+  [[ "${expected_id}" =~ ^sha256:[0-9a-f]{64}$ ]] \
+    || fail "portable image ID is invalid: ${id_key}"
+  python3 "${ROOT_DIR}/tools/verify_local_image.py" \
+    --image "${image}" --expected-config-digest "${expected_id}" >/dev/null \
+    || fail "loaded image does not match its portable image ID: ${image}"
 done
-printf 'RESULT: PASS\nREASON: offline digest-pinned POC images loaded, platform-checked and verified\n'
+printf 'RESULT: PASS\nREASON: verified archive loaded; four tagged images match portable config digests and linux/amd64\n'
