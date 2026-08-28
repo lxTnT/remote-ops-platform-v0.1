@@ -1,7 +1,7 @@
 # 项目状态
 
-更新时间：2026-08-26
-总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FILE_TRANSFER_POC_PENDING / IMPLEMENTATION_IN_PROGRESS
+更新时间：2026-08-28
+总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04_LOCAL_POC_READY / FILE_TRANSFER_COMPANY_POC_PENDING
 当前阶段：FE-012 内部试用资源配置、新鲜度/到期释放与租约级文件传输；FE-010 继续 deferred / POC_BLOCKED
 健康度：黄色（FE-012 资源配置、状态新鲜度、断开重连刷新和到期安全释放已本机实现并通过双轴审查；真实 Windows 文件传输 POC、正式文件传输、累计公司验证和最终包仍待完成）
 
@@ -26,6 +26,14 @@ disconnect witness，三种终态与 reuse 状态正交；只有当前代际、�
 通过才自动 READY，否则保持 CLEANUP_REQUIRED。worker 空闲事务、批次上界和日志计数已修复。
 本机后端全量 `343 passed, 12 skipped`、前端 `143 passed`，合并后定向 `78 passed, 1 skipped`，
 Spec/Standards 均无 finding；公司结果仍为 `PENDING`。
+
+FE012-04 已于 2026-08-28 完成本机隔离 POC 准备并合入 `main`：源码提交
+`a20238d34be88454702d50c0ada9b3f5767a7995`；非交付包
+`FE-012-04-POC-NON-DELIVERY-v0.4.0.zip` 的 SHA-256 为
+`391a2cf49f775485c23a346350854312fbd0477e41aa3844a5ec2410dd1f3138`。精确包已通过
+PowerShell/Python 包门禁、Linux 命名卷运行合同、空白 Docker daemon 离线加载，以及最终 Spec/
+Standards 双轴复审；这些结果只证明公司 POC 输入就绪。真实 Windows RDP 12 字段仍全部为
+`PENDING`，FE012-05 正式实现和最终累计 `v0.9.0-r1` 均未开始生成。
 
 并行准备：FE-011 r1 公司验证已因登录页坍缩阻断；本轮按 R2 任务书修复所有无侧栏认证状态、认证标题和
 用户名输入语义，修复根 Manifest UTF-8 LF 生成与 validator 负门禁，并把尚未公司验证的 FE-009C r3 矩阵纳入
