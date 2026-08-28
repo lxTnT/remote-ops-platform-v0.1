@@ -269,6 +269,30 @@ try {
     $tarPath = Join-Path $stage 'images/remote-ops-fe012-04-poc-images.tar'
     $tarHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $tarPath).Hash.ToLowerInvariant()
     if ($tarHash -ne $tarDigestMatch.Groups[1].Value) { Fail 'runtime image archive digest mismatch' }
+    if (-not (Get-Command tar.exe -ErrorAction SilentlyContinue)) {
+        Fail 'tar.exe is required to inspect the runtime image archive'
+    }
+    $savedManifestJson = (& tar.exe -xOf $tarPath manifest.json) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($savedManifestJson)) {
+        Fail 'runtime image archive manifest cannot be read'
+    }
+    try { $savedImages = @($savedManifestJson | ConvertFrom-Json) }
+    catch { Fail 'runtime image archive manifest is invalid JSON' }
+    if ($savedImages.Count -ne 4) { Fail 'runtime image archive must contain exactly four image records' }
+    foreach ($expectedTag in @(
+        'guacamole/guacamole:1.6.0',
+        'guacamole/guacd:1.6.0',
+        'mysql:8.0',
+        $companionNameMatch.Groups[1].Value
+    )) {
+        $matching = @($savedImages | Where-Object { @($_.RepoTags) -ccontains $expectedTag })
+        if ($matching.Count -ne 1) {
+            Fail "runtime image archive is missing a distinct tagged image record: $expectedTag"
+        }
+        if ([string]::IsNullOrWhiteSpace([string]$matching[0].Config)) {
+            Fail "runtime image archive config is missing: $expectedTag"
+        }
+    }
     foreach ($imageKey in @('GUACAMOLE', 'GUACD', 'MYSQL')) {
         $name = [regex]::Match($envText, "(?m)^FE012_04_POC_${imageKey}_IMAGE=([^\r\n]+)$").Groups[1].Value
         $digest = [regex]::Match($envText, "(?m)^FE012_04_POC_${imageKey}_IMAGE_DIGEST=(sha256:[0-9a-f]{64})$").Groups[1].Value
@@ -280,7 +304,7 @@ try {
 
     Assert-Manifest $stage
     Write-Output 'RESULT: PASS'
-    Write-Output 'REASON: v0.4 fixed ZIP metadata/order, strict text, placeholder-only runtime, complete source, four-image archive, Manifest and POC JAR verified'
+    Write-Output 'REASON: v0.4 fixed ZIP metadata/order, strict text, placeholder-only runtime, complete source, four tagged-image archive, Manifest and POC JAR verified'
 }
 finally {
     if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }

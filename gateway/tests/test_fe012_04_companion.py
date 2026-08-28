@@ -496,6 +496,16 @@ def test_builder_and_validator_have_v04_complete_archive_contract() -> None:
     assert "SOURCE_DATE_EPOCH=315532800" in builder
     assert "src/main" in builder and "src/test" in builder
     assert "canonical" in builder.lower()
+    assert "guacamole/guacamole:1.6.0" in builder
+    assert "guacamole/guacd:1.6.0" in builder
+    assert "mysql:8.0" in builder
+    assert "docker image tag" in builder
+    assert "$guacamoleExportTag, $guacdExportTag, $mysqlExportTag" in builder
+    powershell_validator = (root / "tools/validate-poc-package.ps1").read_text(
+        encoding="utf-8"
+    )
+    assert "runtime image archive must contain exactly four image records" in powershell_validator
+    assert "runtime image archive is missing a distinct tagged image record" in powershell_validator
     assert 'runtime_image_count_contract = "runtime-image-count=4"' in validator
     dockerfile = (root / "companion/Dockerfile").read_text(encoding="utf-8")
     assert "ARG SOURCE_DATE_EPOCH=315532800" in dockerfile

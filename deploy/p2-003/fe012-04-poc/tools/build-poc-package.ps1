@@ -15,6 +15,9 @@ $pythonImage = 'python:3.12-alpine@sha256:d09d15e60962ca365d1cd544a48773bac9d33f
 $guacamoleImage = 'guacamole/guacamole@sha256:f344085e618bb05e22b964b0208dbd06d3468275bac70206f93805245e067b40'
 $guacdImage = 'guacamole/guacd@sha256:8974eaa9ba32f713daf311e7cc8cd7e4cdfba1edea39eed75524e78ef4b08f4f'
 $mysqlImage = 'mysql@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b'
+$guacamoleExportTag = 'guacamole/guacamole:1.6.0'
+$guacdExportTag = 'guacamole/guacd:1.6.0'
+$mysqlExportTag = 'mysql:8.0'
 $companionImageName = 'remote-ops-fe012-04-poc-companion:v0.4.0'
 $lf = [string][char]10
 
@@ -361,9 +364,31 @@ try {
     $rawImageTarTwo = Join-Path $buildScratch 'runtime-images-2.raw.tar'
     $canonicalImageTarOne = Join-Path $buildScratch 'runtime-images-1.canonical.tar'
     $canonicalImageTarTwo = Join-Path $buildScratch 'runtime-images-2.canonical.tar'
+
+    # docker save of repository@digest references can emit records with null
+    # RepoTags. Such an archive contains the layers but cannot restore the
+    # names used by Compose on a clean offline host. Bind each fixed digest to
+    # its intended runtime tag, verify the tag still resolves to the exact
+    # fixed image, and export the tags.
+    foreach ($image in @(
+        @($guacamoleImage, $guacamoleExportTag),
+        @($guacdImage, $guacdExportTag),
+        @($mysqlImage, $mysqlExportTag)
+    )) {
+        $expectedId = Get-ImageId $image[0]
+        & docker image tag $image[0] $image[1]
+        if ($LASTEXITCODE -ne 0) { Fail "could not bind fixed image to export tag: $($image[1])" }
+        $taggedId = Get-ImageId $image[1]
+        if ($taggedId -cne $expectedId) {
+            Fail "export tag does not resolve to the fixed image: $($image[1])"
+        }
+    }
+    if ((Get-ImageId $companionImageName) -cne $companionImageId) {
+        Fail 'companion export tag does not resolve to the reproducible image'
+    }
     $runtimeImageRefs = @(
-        $guacamoleImage, $guacdImage, $mysqlImage,
-        "$companionImageName@$companionImageId"
+        $guacamoleExportTag, $guacdExportTag, $mysqlExportTag,
+        $companionImageName
     )
     foreach ($rawTar in @($rawImageTarOne, $rawImageTarTwo)) {
         & docker save --output $rawTar @runtimeImageRefs
