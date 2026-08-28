@@ -14,10 +14,11 @@ assert_runtime_paths
 
 rendered="$(compose config)" || fail 'Compose configuration cannot be rendered'
 assert_poc_resource_names "${rendered}"
-grep -q '127.0.0.1:' <<<"${rendered}" || fail 'Guacamole and companion must bind loopback only'
-if grep -Eq '(^|[[:space:]])(0\.0\.0\.0|::):' <<<"${rendered}"; then
-  fail 'public host binding is forbidden'
-fi
+rendered_json="$(compose config --format json)" || fail 'Compose JSON configuration cannot be rendered'
+python3 "${ROOT_DIR}/tools/validate_compose_ports.py" \
+  --guacamole-port "$(env_value FE012_04_POC_BIND_PORT)" \
+  --companion-port "$(env_value FE012_04_POC_COMPANION_BIND_PORT)" \
+  <<<"${rendered_json}" || fail 'Guacamole and companion HTTPS ingress must bind loopback only'
 if grep -Eiq 'image:.*:(latest|main|dev)(@|$)' <<<"${rendered}"; then
   fail 'floating image tag is forbidden'
 fi
@@ -37,11 +38,6 @@ grep -q '600-fe01204-tls.sh' <<<"${rendered}" \
   || fail 'Guacamole HTTPS connector hook is not mounted'
 grep -q 'Http11AprProtocol' "${ROOT_DIR}/scripts/tomcat-tls-entrypoint.sh" \
   || fail 'Guacamole HTTPS connector must use Tomcat APR'
-grep -Eq '127\.0\.0\.1:[0-9]+:8443' <<<"${rendered}" \
-  || fail 'Guacamole host port must map to the internal HTTPS connector'
-if grep -Eq '127\.0\.0\.1:[0-9]+:8080' <<<"${rendered}"; then
-  fail 'plain HTTP Guacamole host binding is forbidden'
-fi
 grep -q 'target: /poc-runtime/ca/guacamole-key.pem' <<<"${rendered}" \
   || fail 'Guacamole TLS private key mount is missing'
 grep -q 'target: /poc-runtime/ca/companion-ca.pem' <<<"${rendered}" \

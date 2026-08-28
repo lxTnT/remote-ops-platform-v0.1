@@ -535,6 +535,46 @@ def test_portable_docker_config_digest_accepts_both_archive_layouts() -> None:
     assert module.config_digest(f"{digest}.json") == f"sha256:{digest}"
 
 
+def test_compose_port_validator_accepts_expanded_loopback_bindings() -> None:
+    tool = (
+        Path(__file__).parents[2]
+        / "deploy/p2-003/fe012-04-poc/tools/validate_compose_ports.py"
+    )
+    spec = importlib.util.spec_from_file_location("fe01204_validate_ports", tool)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    rendered = {
+        "services": {
+            "companion": {
+                "ports": [
+                    {
+                        "host_ip": "127.0.0.1",
+                        "target": 8443,
+                        "published": "8443",
+                        "protocol": "tcp",
+                    }
+                ]
+            },
+            "guacamole": {
+                "ports": [
+                    {
+                        "host_ip": "127.0.0.1",
+                        "target": 8443,
+                        "published": "8184",
+                        "protocol": "tcp",
+                    }
+                ]
+            },
+        }
+    }
+    module.validate_bindings(rendered, guacamole_port=8184, companion_port=8443)
+
+    rendered["services"]["guacamole"]["ports"][0]["host_ip"] = "0.0.0.0"
+    with pytest.raises(ValueError, match="loopback"):
+        module.validate_bindings(rendered, guacamole_port=8184, companion_port=8443)
+
+
 def test_docker_archive_canonicalizer_sorts_top_level_image_entries() -> None:
     tool = (
         Path(__file__).parents[2]

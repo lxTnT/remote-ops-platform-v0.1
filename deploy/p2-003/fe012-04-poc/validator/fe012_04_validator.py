@@ -640,6 +640,7 @@ def validate_package(package_root: Path) -> tuple[Path, str]:
     for required in (
         "tools/canonicalize_docker_archive.py",
         "tools/verify_local_image.py",
+        "tools/validate_compose_ports.py",
         "images/remote-ops-fe012-04-poc-images.tar",
     ):
         if not (package_root / required).is_file():
