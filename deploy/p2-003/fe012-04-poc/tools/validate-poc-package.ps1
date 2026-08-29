@@ -19,6 +19,36 @@ New-Item -ItemType Directory -Path $stage | Out-Null
 
 function Fail([string]$Message) { throw $Message }
 
+function Invoke-NativeChecked {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FilePath,
+        [Parameter(Mandatory = $true)]
+        [string[]]$Arguments
+    )
+
+    # PowerShell 5.1 promotes native stderr to a NativeCommandError when the
+    # error policy is Stop.  The bundled Python unittest writes its progress
+    # dots to stderr even on success, so merge both native streams in this
+    # function's local scope, replay their text, and enforce the native exit
+    # code explicitly.  The caller's error policy is restored before return.
+    $previousErrorActionPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $nativeOutput = @(& $FilePath @Arguments 2>&1)
+        $nativeExitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
+    foreach ($item in $nativeOutput) {
+        Write-Output ([string]$item)
+    }
+    if ($nativeExitCode -ne 0) {
+        Fail "native command failed: $FilePath (exit code $nativeExitCode)"
+    }
+}
+
 function Get-EntryBytes([IO.Compression.ZipArchiveEntry]$Entry) {
     $stream = $Entry.Open()
     $memory = New-Object IO.MemoryStream
@@ -180,15 +210,18 @@ try {
 
     $python = Get-Command python -ErrorAction SilentlyContinue
     if ($null -eq $python) { Fail 'Python is required for the bundled FE012-04A validator' }
-    & $python.Source (Join-Path $stage 'validator/fe012_04_validator.py') `
-        --compose-file (Join-Path $stage 'docker-compose.yml') `
-        --report-template (Join-Path $stage 'templates/POC-12-FIELDS.template.md') `
-        --package-root $stage *> $null
-    if ($LASTEXITCODE -ne 0) { Fail 'bundled Python FE012-04A validator rejected the package' }
-    & $python.Source (Join-Path $stage 'tools/test_assembly_contract.py') *> $null
-    if ($LASTEXITCODE -ne 0) { Fail 'bundled FE012-04A assembly contract test rejected the package' }
-    & $python.Source (Join-Path $stage 'tools/test_entrypoint_secret.py') *> $null
-    if ($LASTEXITCODE -ne 0) { Fail 'bundled Guacamole entrypoint secret test rejected the package' }
+    Invoke-NativeChecked -FilePath $python.Source -Arguments @(
+        (Join-Path $stage 'validator/fe012_04_validator.py'),
+        '--compose-file', (Join-Path $stage 'docker-compose.yml'),
+        '--report-template', (Join-Path $stage 'templates/POC-12-FIELDS.template.md'),
+        '--package-root', $stage
+    )
+    Invoke-NativeChecked -FilePath $python.Source -Arguments @(
+        (Join-Path $stage 'tools/test_assembly_contract.py')
+    )
+    Invoke-NativeChecked -FilePath $python.Source -Arguments @(
+        (Join-Path $stage 'tools/test_entrypoint_secret.py')
+    )
 
     $sourceCommit = (Decode-Utf8 ([IO.File]::ReadAllBytes((Join-Path $stage 'SOURCE-COMMIT.txt'))) 'SOURCE-COMMIT.txt' $true).Trim()
     if ($sourceCommit -notmatch '^[0-9a-fA-F]{40}$') { Fail 'SOURCE-COMMIT.txt is not a full SHA' }

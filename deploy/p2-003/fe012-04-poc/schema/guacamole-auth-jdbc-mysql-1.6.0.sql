@@ -17,6 +17,10 @@
 -- under the License.
 --
 
+-- Schema provenance: guacamole/guacamole:1.6.0 image
+-- /opt/guacamole/extensions/guacamole-auth-jdbc/mysql/schema/001-create-schema.sql
+-- This POC intentionally carries image-001 only; do not add 002-create-admin-user.sql.
+
 --
 -- Table of connection groups. Each connection group has a name.
 --

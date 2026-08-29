@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
 ENTRYPOINT = (ROOT / "scripts/guacamole-entrypoint.sh").read_text(encoding="utf-8")
 REST_SMOKE = (ROOT / "scripts/smoke-rest-tree.sh").read_text(encoding="utf-8")
+PACKAGE_VALIDATOR = (ROOT / "tools/validate-poc-package.ps1").read_text(encoding="utf-8")
 SOURCE_PROVIDER = (
     ROOT.parent.parent.parent
     / "gateway/guacamole-extension/production/src/main/java/org/apache/guacamole/remoteops/poc/Fe01204AuthenticationProvider.java"
@@ -63,6 +64,12 @@ class AssemblyContractTest(unittest.TestCase):
         schema = ROOT / "schema/guacamole-auth-jdbc-mysql-1.6.0.sql"
         self.assertTrue(schema.is_file(), "locked Guacamole 1.6 schema is required")
         schema_text = schema.read_text(encoding="utf-8")
+        self.assertIn("-- Schema provenance: guacamole/guacamole:1.6.0 image", schema_text)
+        self.assertIn(
+            "-- /opt/guacamole/extensions/guacamole-auth-jdbc/mysql/schema/001-create-schema.sql",
+            schema_text,
+        )
+        self.assertNotRegex(schema_text, r"(?i)\bguacadmin\b")
         table_names = re.findall(r"CREATE TABLE\s+`?([a-z0-9_]+)", schema_text)
         self.assertEqual(23, len(set(table_names)))
         mysql = service_block("mysql")
@@ -97,6 +104,21 @@ class AssemblyContractTest(unittest.TestCase):
         self.assertIn('identifiers != ["poc-connection"]', REST_SMOKE)
         self.assertIn("token and", REST_SMOKE)
         self.assertIn("cookie jar never leave", REST_SMOKE)
+
+    def test_package_validator_handles_native_stderr_without_losing_exit_code(self) -> None:
+        helper = re.search(
+            r"(?ms)^function Invoke-NativeChecked\b.*?(?=^try \{)",
+            PACKAGE_VALIDATOR,
+        )
+        self.assertIsNotNone(
+            helper,
+            "package validator must centralize native command handling",
+        )
+        helper_text = helper.group(0)
+        self.assertIn("2>&1", helper_text)
+        self.assertRegex(helper_text, r"\$nativeExitCode\s*=\s*\$LASTEXITCODE")
+        self.assertRegex(helper_text, r"if\s*\(\s*\$nativeExitCode\s*-ne\s*0\s*\)")
+        self.assertIn("Invoke-NativeChecked -FilePath $python.Source", PACKAGE_VALIDATOR)
 
 
 if __name__ == "__main__":

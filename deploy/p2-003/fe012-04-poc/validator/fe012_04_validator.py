@@ -50,6 +50,10 @@ POC_JAR_RELATIVE = Path("runtime/extension/remote-ops-fe012-04-poc.jar")
 POC_PROJECT_NAME = "remote-ops-fe012-04-poc-v0-5-0"
 POC_VOLUME_NAME = "remote-ops-fe012-04-poc-v0-5-0-mysql-data"
 POC_SCHEMA_RELATIVE = Path("schema/guacamole-auth-jdbc-mysql-1.6.0.sql")
+POC_SCHEMA_PROVENANCE = (
+    "-- Schema provenance: guacamole/guacamole:1.6.0 image",
+    "-- /opt/guacamole/extensions/guacamole-auth-jdbc/mysql/schema/001-create-schema.sql",
+)
 SECRET_NAMES = (
     "mysql_password",
     "mysql_root_password",
@@ -176,6 +180,11 @@ def compose_service_block(compose: str, name: str) -> str:
 
 def validate_schema(schema_path: Path) -> None:
     schema = read_utf8(schema_path, strict_lines=True)
+    for marker in POC_SCHEMA_PROVENANCE:
+        if marker not in schema:
+            raise ValidationError(f"locked schema provenance marker is missing: {marker}")
+    if re.search(r"(?i)\bguacadmin\b", schema):
+        raise ValidationError("locked image-001 schema must not seed the default guacadmin user")
     table_names = re.findall(r"CREATE TABLE\s+`?([a-z0-9_]+)", schema)
     if len(set(table_names)) != 23:
         raise ValidationError(
