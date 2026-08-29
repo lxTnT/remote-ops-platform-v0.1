@@ -19,6 +19,12 @@ python3 "${ROOT_DIR}/tools/validate_compose_ports.py" \
   --guacamole-port "$(env_value FE012_04_POC_BIND_PORT)" \
   --companion-port "$(env_value FE012_04_POC_COMPANION_BIND_PORT)" \
   <<<"${rendered_json}" || fail 'Guacamole and companion HTTPS ingress must bind loopback only'
+python3 "${ROOT_DIR}/validator/fe012_04_validator.py" \
+  --compose-file "${ROOT_DIR}/docker-compose.yml" \
+  --report-template "${ROOT_DIR}/templates/POC-12-FIELDS.template.md" \
+  >/dev/null || fail 'static FE012-04A assembly contract rejected the Compose inputs'
+python3 "${ROOT_DIR}/tools/test_entrypoint_secret.py" \
+  || fail 'Guacamole entrypoint secret positive/negative test failed'
 if grep -Eiq 'image:.*:(latest|main|dev)(@|$)' <<<"${rendered}"; then
   fail 'floating image tag is forbidden'
 fi

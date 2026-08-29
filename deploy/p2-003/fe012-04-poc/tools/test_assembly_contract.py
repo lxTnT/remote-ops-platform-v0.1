@@ -17,10 +17,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
 ENTRYPOINT = (ROOT / "scripts/guacamole-entrypoint.sh").read_text(encoding="utf-8")
-AUTH_PROVIDER = (
+REST_SMOKE = (ROOT / "scripts/smoke-rest-tree.sh").read_text(encoding="utf-8")
+SOURCE_PROVIDER = (
     ROOT.parent.parent.parent
     / "gateway/guacamole-extension/production/src/main/java/org/apache/guacamole/remoteops/poc/Fe01204AuthenticationProvider.java"
-).read_text(encoding="utf-8")
+)
+PACKAGED_PROVIDER = (
+    ROOT
+    / "source/gateway/guacamole-extension/production/src/main/java/org/apache/guacamole/remoteops/poc/Fe01204AuthenticationProvider.java"
+)
+AUTH_PROVIDER = (SOURCE_PROVIDER if SOURCE_PROVIDER.is_file() else PACKAGED_PROVIDER).read_text(
+    encoding="utf-8"
+)
 
 
 def service_block(name: str) -> str:
@@ -75,12 +83,20 @@ class AssemblyContractTest(unittest.TestCase):
         self.assertIn("SimpleObjectPermissionSet", AUTH_PROVIDER)
         self.assertRegex(
             AUTH_PROVIDER,
-            r"getConnectionPermissions\(\).*?SimpleObjectPermissionSet",
+            r"(?s)getConnectionPermissions\(\).*?return new SimpleObjectPermissionSet",
         )
-        self.assertIn("ObjectPermission.Type.READ", AUTH_PROVIDER)
         self.assertNotIn("ObjectPermission.Type.UPDATE", AUTH_PROVIDER)
         self.assertNotIn("ObjectPermission.Type.DELETE", AUTH_PROVIDER)
         self.assertNotIn("ObjectPermission.Type.ADMINISTER", AUTH_PROVIDER)
+
+    def test_rest_smoke_covers_handoff_token_and_filtered_root_tree(self) -> None:
+        self.assertIn("/v1/browser/handoff", REST_SMOKE)
+        self.assertIn("/guacamole/api/tokens", REST_SMOKE)
+        self.assertIn("connectionGroups/ROOT/tree", REST_SMOKE)
+        self.assertIn("permission=READ", REST_SMOKE)
+        self.assertIn('identifiers != ["poc-connection"]', REST_SMOKE)
+        self.assertIn("token and", REST_SMOKE)
+        self.assertIn("cookie jar never leave", REST_SMOKE)
 
 
 if __name__ == "__main__":

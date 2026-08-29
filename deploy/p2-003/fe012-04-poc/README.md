@@ -32,7 +32,8 @@
 - `companion/`：POC companion 镜像定义；源码随包放在 `source/gateway/app/poc/companion.py`。
 - `validator/`：本机结构/路径/JAR 检查与分离的 `LOCAL_CONTRACT_*` 输出。
 - `templates/`：12 字段公司回传模板，默认全部 `PENDING`。
-- `tools/`：拒绝脏树、运行 Maven profile、固定 ZIP 元数据并验证归档的 builder/validator。
+- `tools/`：拒绝脏树、运行 Maven profile、固定 ZIP 元数据并验证归档的 builder/validator；
+  `test_assembly_contract.py` 是无需 Docker 即可运行的五项装配红绿门禁。
 
 ## 本机检查
 
@@ -43,11 +44,17 @@ docker compose --env-file deploy/p2-003/fe012-04-poc/.env.example `
   -f deploy/p2-003/fe012-04-poc/docker-compose.yml config
 ```
 
-临时包只能由 `tools/build-poc-package.ps1` 生成，名称必须为 v0.4.0 的
+临时包只能由 `tools/build-poc-package.ps1` 生成，名称必须为 v0.5.0 的
 `POC-NON-DELIVERY` 包，并通过 `tools/validate-poc-package.ps1`。builder 会从当前干净 Git
 HEAD 建立固定提交 archive，使用 digest 固定的 Maven/Python 输入构建并绑定 JAR/companion
-image，最后再次确认 HEAD 未变化且 worktree 干净。随机 secret、私钥、CA、真实 RDP input 和
+image，携带锁定的 Guacamole 1.6 MySQL schema，最后再次确认 HEAD 未变化且 worktree 干净。
+随机 secret、私钥、CA、真实 RDP input 和
 由 input 生成的 catalog 只存在于解包后的 runtime，不进入 ZIP。
+
+启动隔离 Compose 后，`scripts/validate.sh` 还会执行真实的
+`scripts/smoke-rest-tree.sh`：先访问 companion handoff，再用同一 cookie 请求 Guacamole
+token，最后读取 `connectionGroups/ROOT/tree?permission=READ`，要求恰好出现当前
+`poc-connection`。该烟测不会输出 token/cookie，不能在 Docker 守护进程不可用时用静态检查替代。
 
 ## 严格边界
 

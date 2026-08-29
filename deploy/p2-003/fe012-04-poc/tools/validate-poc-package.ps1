@@ -8,8 +8,8 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'validate-pending-contract.ps1')
 $package = (Resolve-Path -LiteralPath $PackagePath).Path
 if ([IO.Path]::GetExtension($package) -ne '.zip') { throw 'POC package must be a ZIP' }
-if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY-v0\.4\.0') {
-    throw 'POC package must be the v0.4.0 POC-NON-DELIVERY package'
+if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY-v0\.5\.0') {
+    throw 'POC package must be the v0.5.0 POC-NON-DELIVERY package'
 }
 
 Add-Type -AssemblyName System.IO.Compression
@@ -143,11 +143,13 @@ try {
             'docker-compose.yml', 'companion/Dockerfile', 'scripts/common.sh', 'scripts/prepare.sh',
             'scripts/preflight.sh', 'scripts/deploy.sh', 'scripts/status.sh', 'scripts/rollback.sh',
             'scripts/cleanup.sh', 'scripts/cleanup-leases.sh', 'scripts/validate.sh', 'scripts/collect-evidence.sh',
-            'scripts/load-images.sh', 'scripts/guacamole-entrypoint.sh', 'scripts/tomcat-tls-entrypoint.sh',
+            'scripts/load-images.sh', 'scripts/guacamole-entrypoint.sh', 'scripts/smoke-rest-tree.sh',
+            'scripts/tomcat-tls-entrypoint.sh', 'schema/guacamole-auth-jdbc-mysql-1.6.0.sql',
             'validator/fe012_04_validator.py',
             'templates/POC-12-FIELDS.template.md', 'tools/canonicalize_docker_archive.py',
             'tools/verify_local_image.py', 'tools/validate_compose_ports.py',
-            'tools/validate-pending-contract.ps1',
+            'tools/validate-pending-contract.ps1', 'tools/test_assembly_contract.py',
+            'tools/test_entrypoint_secret.py',
             'tools/validate-poc-package.ps1',
             'tools/build-poc-package.ps1', 'runtime/extension/remote-ops-fe012-04-poc.jar',
             'runtime/catalog/.keep', 'runtime/secrets/.keep', 'runtime/ca/.keep',
@@ -175,6 +177,18 @@ try {
         }
     }
     finally { $archive.Dispose() }
+
+    $python = Get-Command python -ErrorAction SilentlyContinue
+    if ($null -eq $python) { Fail 'Python is required for the bundled FE012-04A validator' }
+    & $python.Source (Join-Path $stage 'validator/fe012_04_validator.py') `
+        --compose-file (Join-Path $stage 'docker-compose.yml') `
+        --report-template (Join-Path $stage 'templates/POC-12-FIELDS.template.md') `
+        --package-root $stage *> $null
+    if ($LASTEXITCODE -ne 0) { Fail 'bundled Python FE012-04A validator rejected the package' }
+    & $python.Source (Join-Path $stage 'tools/test_assembly_contract.py') *> $null
+    if ($LASTEXITCODE -ne 0) { Fail 'bundled FE012-04A assembly contract test rejected the package' }
+    & $python.Source (Join-Path $stage 'tools/test_entrypoint_secret.py') *> $null
+    if ($LASTEXITCODE -ne 0) { Fail 'bundled Guacamole entrypoint secret test rejected the package' }
 
     $sourceCommit = (Decode-Utf8 ([IO.File]::ReadAllBytes((Join-Path $stage 'SOURCE-COMMIT.txt'))) 'SOURCE-COMMIT.txt' $true).Trim()
     if ($sourceCommit -notmatch '^[0-9a-fA-F]{40}$') { Fail 'SOURCE-COMMIT.txt is not a full SHA' }
@@ -225,8 +239,8 @@ try {
     finally { $jar.Dispose() }
     $imageManifestPath = Join-Path $stage 'images/IMAGE-MANIFEST.txt'
     $imageManifest = Decode-Utf8 ([IO.File]::ReadAllBytes($imageManifestPath)) 'images/IMAGE-MANIFEST.txt' $true
-    if ($imageManifest -notmatch '(?m)^format=fe012-04-poc-image-manifest-v0\.4$') {
-        Fail 'IMAGE-MANIFEST format is not v0.4'
+    if ($imageManifest -notmatch '(?m)^format=fe012-04-poc-image-manifest-v0\.5$') {
+        Fail 'IMAGE-MANIFEST format is not v0.5'
     }
     if ($imageManifest -notmatch '(?m)^archive-format=canonical-docker-save-v1$') {
         Fail 'runtime image archive format is not canonical-docker-save-v1'
@@ -333,7 +347,7 @@ try {
 
     Assert-Manifest $stage
     Write-Output 'RESULT: PASS'
-    Write-Output 'REASON: v0.4 fixed ZIP metadata/order, strict text, placeholder-only runtime, complete source, four tagged-image archive, Manifest and POC JAR verified'
+    Write-Output 'REASON: v0.5 fixed ZIP metadata/order, strict text, placeholder-only runtime, complete source, locked schema, deterministic Compose assembly, four tagged-image archive, Manifest and POC JAR verified'
 }
 finally {
     if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }

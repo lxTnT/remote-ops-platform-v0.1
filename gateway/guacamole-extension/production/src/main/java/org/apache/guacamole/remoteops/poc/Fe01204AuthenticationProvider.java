@@ -16,7 +16,9 @@ import org.apache.guacamole.net.auth.Credentials;
 import org.apache.guacamole.net.auth.AuthenticationProvider;
 import org.apache.guacamole.net.auth.User;
 import org.apache.guacamole.net.auth.UserContext;
+import org.apache.guacamole.net.auth.permission.ObjectPermissionSet;
 import org.apache.guacamole.net.auth.simple.SimpleUser;
+import org.apache.guacamole.net.auth.simple.SimpleObjectPermissionSet;
 import org.apache.guacamole.protocol.GuacamoleConfiguration;
 import org.apache.guacamole.remoteops.ConnectionCatalog;
 import org.apache.guacamole.remoteops.CookieClaims;
@@ -123,7 +125,19 @@ public final class Fe01204AuthenticationProvider extends AbstractAuthenticationP
                     : resolve(authenticatedUser.getCredentials());
             if (resolved == null)
                 return null;
-            User user = new SimpleUser(authenticatedUser.getIdentifier());
+            final String connectionIdentifier = resolved.result.getConnectionId();
+            // AbstractUserContext already builds ROOT from the connection
+            // directory.  The connection tree endpoint additionally filters
+            // children by the opaque user's effective connection permissions,
+            // so grant exactly one READ permission and nothing else.
+            User user = new SimpleUser(authenticatedUser.getIdentifier()) {
+                @Override
+                public ObjectPermissionSet getConnectionPermissions()
+                        throws GuacamoleException {
+                    return new SimpleObjectPermissionSet(
+                            Collections.singleton(connectionIdentifier));
+                }
+            };
             Fe01204TransferProtocol protocol = new Fe01204TransferProtocol(
                     resolved.result.getDrivePolicy(),
                     new Fe01204TransferEventBridge(auditStore),

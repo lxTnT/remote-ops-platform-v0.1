@@ -14,3 +14,9 @@ python3 "${ROOT_DIR}/validator/fe012_04_validator.py" \
   --compose-file "${ROOT_DIR}/docker-compose.yml" \
   --report-template "${ROOT_DIR}/templates/POC-12-FIELDS.template.md" \
   --runtime-root "${runtime_root}"
+
+# The static contract above cannot prove that Guacamole can authenticate the
+# browser handoff.  Run the real HTTPS handoff -> token -> ROOT tree path while
+# the isolated Compose stack is up; the smoke script never prints token/cookie
+# material.
+bash "${SCRIPT_DIR}/smoke-rest-tree.sh"

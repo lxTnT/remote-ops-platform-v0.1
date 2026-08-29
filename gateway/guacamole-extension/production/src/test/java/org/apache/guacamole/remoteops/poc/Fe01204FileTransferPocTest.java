@@ -25,6 +25,8 @@ import org.apache.guacamole.net.auth.AuthenticatedUser;
 import org.apache.guacamole.net.auth.Connection;
 import org.apache.guacamole.net.auth.Credentials;
 import org.apache.guacamole.net.auth.UserContext;
+import org.apache.guacamole.net.auth.permission.ObjectPermission;
+import org.apache.guacamole.net.auth.permission.ObjectPermissionSet;
 import org.apache.guacamole.remoteops.ConnectionCatalog;
 import org.apache.guacamole.protocol.GuacamoleConfiguration;
 import org.apache.guacamole.protocol.GuacamoleClientInformation;
@@ -140,6 +142,43 @@ public final class Fe01204FileTransferPocTest {
 
         Assert.assertTrue(context instanceof Fe01204UserContext);
         Assert.assertTrue(connection instanceof Fe01204Connection);
+    }
+
+    @Test
+    public void opaqueUserCanReadOnlyTheCurrentConnectionAndRootContainsIt()
+            throws Exception {
+        ConnectionCatalog catalog;
+        try {
+            catalog = ConnectionCatalog.from(new ByteArrayInputStream((
+                    "connection.conn-01.protocol=rdp\n"
+                    + "connection.conn-01.parameter.hostname=target.invalid\n"
+                    + "connection.other.protocol=rdp\n")
+                    .getBytes(StandardCharsets.UTF_8)));
+        }
+        catch (Exception exception) {
+            throw new AssertionError(exception);
+        }
+        Fe01204LeaseRedeemer redeemer = new Fe01204LeaseRedeemer() {
+            @Override
+            public Fe01204RedeemResult redeem(String ticket, String browserSession) {
+                return new Fe01204RedeemResult(
+                        "conn-01", "lease-redacted", "launch-redacted", "INITIAL_REDEEM",
+                        Instant.now().plusSeconds(60),
+                        new Fe01204DrivePolicy(false, false, "RemoteOps", DRIVE_PATH, true));
+            }
+        };
+        Fe01204AuthenticationProvider provider = new Fe01204AuthenticationProvider(
+                redeemer, catalog, "remote_ops_guacamole_ticket", "remote_ops_browser_session");
+
+        UserContext context = provider.getUserContext(provider.authenticateUser(credentials()));
+        ObjectPermissionSet permissions = context.self().getConnectionPermissions();
+        Assert.assertTrue(permissions.hasPermission(ObjectPermission.Type.READ, "conn-01"));
+        Assert.assertFalse(permissions.hasPermission(ObjectPermission.Type.READ, "other"));
+        Assert.assertFalse(permissions.hasPermission(ObjectPermission.Type.UPDATE, "conn-01"));
+        Assert.assertFalse(permissions.hasPermission(ObjectPermission.Type.DELETE, "conn-01"));
+        Assert.assertFalse(permissions.hasPermission(ObjectPermission.Type.ADMINISTER, "conn-01"));
+        Assert.assertEquals(Collections.singleton("conn-01"),
+                context.getRootConnectionGroup().getConnectionIdentifiers());
     }
 
     @Test

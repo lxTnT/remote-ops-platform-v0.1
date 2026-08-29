@@ -8,7 +8,8 @@ secret/CA；禁止医院 VPN、生产工作空间、正式 JAR、真实目标或
 
 ## 0. 校验包和目录
 
-在公司工作机的新目录中执行，包名、SHA 和包内容任一不匹配都立即停止：
+在公司工作机的新目录中执行，包名、SHA 和包内容任一不匹配都立即停止。v0.5.0 使用全新的
+Compose project 和 MySQL volume 名称，不能复用 v0.4.0 的现场目录或卷：
 
 ```bash
 sha256sum -c FE-012-04-POC-NON-DELIVERY-*.zip.sha256
@@ -27,7 +28,6 @@ JAR/catalog/volume/network，也不要从包外寻找或手工替换 JAR、cooki
 bash scripts/load-images.sh
 sudo bash scripts/prepare.sh
 bash scripts/preflight.sh
-bash scripts/validate.sh | tee runtime/results/local-contract.txt
 ```
 
 `load-images.sh` 先校验完整镜像 TAR 的 SHA，加载四个显式版本标签，再以 Docker archive 的
@@ -67,6 +67,13 @@ storage 或导入 cookie。宿主机受控入口固定先使用 companion 的
 `https://127.0.0.1:8184/guacamole/`；证书的 IP SAN 会让这些入口执行真实 hostname verification。Java 扩展到 companion 的内部请求
 仍固定使用 `https://companion:<port>/...`，不能改成 loopback。
 
+v0.5.0 的 MySQL 只加入 `fe012-04-poc-db`，不发布宿主机端口；Guacamole 同时通过该隔离
+db 网络访问 MySQL，并通过唯一的 `fe012-04-poc-extension-control` 网络访问 companion。
+首次使用全新的 v0.5.0 volume 时，MySQL 由包内锁定的 Guacamole 1.6 schema 自动初始化，
+不得执行现场手工 SQL 或 `docker network connect`。Guacamole wrapper 会把
+`/run/secrets/mysql_password` 安全翻译为官方镜像识别的 `MYSQL_PASSWORD`，缺失、空值、
+多行或控制字符均 fail-closed。
+
 受临时 redeem secret 保护的 companion seam：
 
 - `GET /v1/browser/handoff`：发放一次性 synthetic ticket/session cookie；不返回目标地址或凭据。
@@ -91,6 +98,17 @@ storage 或导入 cookie。宿主机受控入口固定先使用 companion 的
 `https://127.0.0.1:8184/guacamole/`。两步必须使用本包生成且经 SAN 校验的临时证书；不得
 手工写入、复制或修改 cookie，也不得改用匿名 Guacamole 入口。若浏览器尚未信任该临时 CA，
 按公司批准的临时 POC 流程完成证书信任后再继续，不能退回 HTTP。
+
+Compose 启动后执行一次真实 REST 树烟测（不得跳过）：
+
+```bash
+bash scripts/validate.sh | tee runtime/results/local-contract.txt
+```
+
+该命令先执行静态装配合同，再调用 `scripts/smoke-rest-tree.sh` 完成
+`handoff → Guacamole token → connectionGroups/ROOT/tree?permission=READ`，要求 ROOT 中
+恰好出现当前 `poc-connection`，并且不会将 token、cookie 或响应原文写入输出。烟测失败时
+不得进入 Windows RDP 文件传输矩阵。
 
 租约清理证据流程（不要伪造现场 PASS）：先从扩展成功的 `POST /v1/extension/redeem` 响应中
 记录脱敏的 `leaseId`，再由 operator 使用 CA 证书检查 companion 的可信状态；只有响应同时显示
