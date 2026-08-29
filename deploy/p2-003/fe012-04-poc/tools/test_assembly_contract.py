@@ -9,7 +9,10 @@ the authoritative executable gate when Docker is available.
 
 from __future__ import annotations
 
+import json
 import re
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -53,6 +56,18 @@ def service_block(name: str) -> str:
     if match is None:
         raise AssertionError(f"Compose service is missing: {name}")
     return match.group("body")
+
+
+def rest_tree_validator() -> str:
+    """Extract the exact inline JSON validator used by REST smoke."""
+
+    match = re.search(
+        r"(?ms)tree_payload=.*?python3 -c '(?P<script>.*?)'; then",
+        REST_SMOKE,
+    )
+    if match is None:
+        raise AssertionError("REST smoke must contain a JSON tree validator")
+    return match.group("script")
 
 
 class AssemblyContractTest(unittest.TestCase):
@@ -118,6 +133,60 @@ class AssemblyContractTest(unittest.TestCase):
         self.assertIn('identifiers != ["poc-connection"]', REST_SMOKE)
         self.assertIn("token and", REST_SMOKE)
         self.assertIn("cookie jar never leave", REST_SMOKE)
+
+    def test_rest_tree_contract_allows_omitted_empty_group_list(self) -> None:
+        script = rest_tree_validator()
+        payload = {
+            "identifier": "ROOT",
+            "childConnections": [{"identifier": "poc-connection"}],
+        }
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(
+            0,
+            result.returncode,
+            f"ROOT tree with omitted childConnectionGroups was rejected: {result.stderr}",
+        )
+
+    def test_rest_tree_contract_rejects_nonempty_or_nonlist_group_values(self) -> None:
+        script = rest_tree_validator()
+        for groups in ([{"identifier": "unexpected"}], {}, "unexpected", None):
+            payload = {
+                "identifier": "ROOT",
+                "childConnections": [{"identifier": "poc-connection"}],
+                "childConnectionGroups": groups,
+            }
+            result = subprocess.run(
+                [sys.executable, "-c", script],
+                input=json.dumps(payload),
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(0, result.returncode)
+
+    def test_rest_tree_contract_requires_exact_single_connection(self) -> None:
+        script = rest_tree_validator()
+        for connections in (
+            [],
+            [{"identifier": "other-connection"}],
+            [{"identifier": "poc-connection"}, {"identifier": "extra-connection"}],
+            [{"identifier": "poc-connection"}, {}],
+        ):
+            payload = {"identifier": "ROOT", "childConnections": connections}
+            result = subprocess.run(
+                [sys.executable, "-c", script],
+                input=json.dumps(payload),
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(0, result.returncode)
 
     def test_package_validator_handles_native_stderr_without_losing_exit_code(self) -> None:
         helper = re.search(

@@ -87,14 +87,18 @@ except (TypeError, ValueError):
 if tree.get("identifier") != "ROOT":
     raise SystemExit("ROOT_TREE_ROOT_MISSING")
 connections = tree.get("childConnections")
+# Guacamole 1.6 omits childConnectionGroups when the ROOT has no groups.
+# Missing is equivalent to an empty list; a present value must still be an
+# array and must be empty for this flat POC directory.
+groups_present = "childConnectionGroups" in tree
 groups = tree.get("childConnectionGroups")
-if not isinstance(connections, list) or not isinstance(groups, list):
+if not isinstance(connections, list) or (groups_present and not isinstance(groups, list)):
     raise SystemExit("ROOT_TREE_SHAPE_INVALID")
 identifiers = sorted(
     item.get("identifier") for item in connections
     if isinstance(item, dict) and isinstance(item.get("identifier"), str)
 )
-if identifiers != ["poc-connection"] or groups:
+if len(connections) != 1 or identifiers != ["poc-connection"] or (groups_present and groups):
     raise SystemExit("ROOT_TREE_CONNECTION_SCOPE_INVALID")
 '; then
   fail 'ROOT tree did not expose exactly the current poc-connection'
