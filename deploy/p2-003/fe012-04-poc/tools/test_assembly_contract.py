@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Fast, red-capable tests for the FE012-04A POC assembly contract.
+
+These tests intentionally inspect the package inputs rather than starting
+Docker.  They are the quick gate that catches the five v0.4 assembly defects
+before a candidate package is built.  The runtime Compose smoke test remains
+the authoritative executable gate when Docker is available.
+"""
+
+from __future__ import annotations
+
+import re
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+COMPOSE = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+ENTRYPOINT = (ROOT / "scripts/guacamole-entrypoint.sh").read_text(encoding="utf-8")
+AUTH_PROVIDER = (
+    ROOT.parent.parent.parent
+    / "gateway/guacamole-extension/production/src/main/java/org/apache/guacamole/remoteops/poc/Fe01204AuthenticationProvider.java"
+).read_text(encoding="utf-8")
+
+
+def service_block(name: str) -> str:
+    """Return the YAML block for one top-level Compose service."""
+
+    match = re.search(
+        rf"(?ms)^  {re.escape(name)}:\n(?P<body>.*?)(?=^  [a-z][a-z0-9-]*:\n|^secrets:\n)",
+        COMPOSE,
+    )
+    if match is None:
+        raise AssertionError(f"Compose service is missing: {name}")
+    return match.group("body")
+
+
+class AssemblyContractTest(unittest.TestCase):
+    def test_guacamole_has_explicit_database_network_and_mysql_has_no_host_port(self) -> None:
+        mysql = service_block("mysql")
+        guacamole = service_block("guacamole")
+        self.assertIn("- fe012-04-poc-db", mysql)
+        self.assertIn("- fe012-04-poc-db", guacamole)
+        self.assertNotRegex(mysql, r"(?m)^\s+ports:\s*$")
+        self.assertNotIn("fe012-04-poc-operator-ingress", mysql)
+        self.assertNotIn("fe012-04-poc-rdp-egress", mysql)
+
+    def test_guacamole_wrapper_translates_mysql_password_file_fail_closed(self) -> None:
+        self.assertIn("/run/secrets/mysql_password", ENTRYPOINT)
+        self.assertRegex(ENTRYPOINT, r"(?m)^export MYSQL_PASSWORD=")
+        self.assertRegex(ENTRYPOINT, r"(?m)(unset|MYSQL_PASSWORD_FILE)")
+        self.assertRegex(ENTRYPOINT, r"(?i)(newline|line|control)")
+
+    def test_fresh_database_volume_mounts_locked_guacamole_schema(self) -> None:
+        schema = ROOT / "schema/guacamole-auth-jdbc-mysql-1.6.0.sql"
+        self.assertTrue(schema.is_file(), "locked Guacamole 1.6 schema is required")
+        schema_text = schema.read_text(encoding="utf-8")
+        table_names = re.findall(r"CREATE TABLE\s+`?([a-z0-9_]+)", schema_text)
+        self.assertEqual(23, len(set(table_names)))
+        mysql = service_block("mysql")
+        self.assertIn("/docker-entrypoint-initdb.d/01-guacamole-schema.sql", mysql)
+        self.assertRegex(mysql, r"(?m)^\s+read_only:\s*true\s*$")
+        self.assertIn("remote-ops-fe012-04-poc-v0-5-0-mysql-data", COMPOSE)
+
+    def test_companion_has_one_deterministic_internal_hostname_path(self) -> None:
+        companion = service_block("companion")
+        guacamole = service_block("guacamole")
+        self.assertIn("- fe012-04-poc-extension-control", companion)
+        self.assertNotIn("- fe012-04-poc-operator-ingress", companion)
+        self.assertNotIn("- fe012-04-poc-operator-ingress", guacamole)
+        self.assertIn("fe012-04-poc-extension-control", guacamole)
+        self.assertIn("https://companion:", guacamole)
+
+    def test_opaque_user_grants_only_current_connection_read(self) -> None:
+        self.assertIn("SimpleObjectPermissionSet", AUTH_PROVIDER)
+        self.assertRegex(
+            AUTH_PROVIDER,
+            r"getConnectionPermissions\(\).*?SimpleObjectPermissionSet",
+        )
+        self.assertIn("ObjectPermission.Type.READ", AUTH_PROVIDER)
+        self.assertNotIn("ObjectPermission.Type.UPDATE", AUTH_PROVIDER)
+        self.assertNotIn("ObjectPermission.Type.DELETE", AUTH_PROVIDER)
+        self.assertNotIn("ObjectPermission.Type.ADMINISTER", AUTH_PROVIDER)
+
+
+if __name__ == "__main__":
+    unittest.main()
