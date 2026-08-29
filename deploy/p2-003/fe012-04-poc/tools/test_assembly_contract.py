@@ -120,6 +120,22 @@ class AssemblyContractTest(unittest.TestCase):
         self.assertRegex(helper_text, r"if\s*\(\s*\$nativeExitCode\s*-ne\s*0\s*\)")
         self.assertIn("Invoke-NativeChecked -FilePath $python.Source", PACKAGE_VALIDATOR)
 
+    def test_package_validator_replays_native_error_records_as_messages(self) -> None:
+        helper = re.search(
+            r"(?ms)^function Invoke-NativeChecked\b.*?(?=^try \{)",
+            PACKAGE_VALIDATOR,
+        )
+        self.assertIsNotNone(helper, "native command helper is required")
+        helper_text = helper.group(0)
+        self.assertIn("System.Management.Automation.ErrorRecord", helper_text)
+        self.assertRegex(helper_text, r"\$item\.Exception\.Message")
+        self.assertRegex(
+            helper_text,
+            r"if\s*\(\s*-not\s+\[string\]::IsNullOrEmpty\(\$message\)\s*\)",
+        )
+        self.assertNotIn("$message = $item.ToString()", helper_text)
+        self.assertIn("Write-Output ([string]$message)", helper_text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -42,7 +42,25 @@ function Invoke-NativeChecked {
         $ErrorActionPreference = $previousErrorActionPreference
     }
     foreach ($item in $nativeOutput) {
-        Write-Output ([string]$item)
+        $message = $null
+        if ($item -is [System.Management.Automation.ErrorRecord]) {
+            $message = $item.Exception.Message
+            if ([string]::IsNullOrEmpty($message) -and $null -ne $item.ErrorDetails) {
+                $message = $item.ErrorDetails.Message
+            }
+        }
+        elseif ($item -is [System.Exception]) {
+            $message = $item.Message
+        }
+        else {
+            $message = [string]$item
+        }
+        # An empty ErrorRecord can stringify to its wrapper type name
+        # (System.Management.Automation.RemoteException) in PowerShell 5.1.
+        # Do not replay that implementation detail as validator output.
+        if (-not [string]::IsNullOrEmpty($message)) {
+            Write-Output ([string]$message)
+        }
     }
     if ($nativeExitCode -ne 0) {
         Fail "native command failed: $FilePath (exit code $nativeExitCode)"
