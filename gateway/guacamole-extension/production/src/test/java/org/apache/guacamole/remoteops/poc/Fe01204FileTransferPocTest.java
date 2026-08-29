@@ -142,6 +142,7 @@ public final class Fe01204FileTransferPocTest {
 
         Assert.assertTrue(context instanceof Fe01204UserContext);
         Assert.assertTrue(connection instanceof Fe01204Connection);
+        Assert.assertEquals("ROOT", connection.getParentIdentifier());
     }
 
     @Test

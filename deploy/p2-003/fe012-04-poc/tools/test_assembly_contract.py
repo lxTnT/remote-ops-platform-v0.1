@@ -30,6 +30,17 @@ PACKAGED_PROVIDER = (
 AUTH_PROVIDER = (SOURCE_PROVIDER if SOURCE_PROVIDER.is_file() else PACKAGED_PROVIDER).read_text(
     encoding="utf-8"
 )
+SOURCE_CONNECTION = (
+    ROOT.parent.parent.parent
+    / "gateway/guacamole-extension/production/src/main/java/org/apache/guacamole/remoteops/poc/Fe01204Connection.java"
+)
+PACKAGED_CONNECTION = (
+    ROOT
+    / "source/gateway/guacamole-extension/production/src/main/java/org/apache/guacamole/remoteops/poc/Fe01204Connection.java"
+)
+CONNECTION = (SOURCE_CONNECTION if SOURCE_CONNECTION.is_file() else PACKAGED_CONNECTION).read_text(
+    encoding="utf-8"
+)
 
 
 def service_block(name: str) -> str:
@@ -95,6 +106,9 @@ class AssemblyContractTest(unittest.TestCase):
         self.assertNotIn("ObjectPermission.Type.UPDATE", AUTH_PROVIDER)
         self.assertNotIn("ObjectPermission.Type.DELETE", AUTH_PROVIDER)
         self.assertNotIn("ObjectPermission.Type.ADMINISTER", AUTH_PROVIDER)
+
+    def test_poc_connection_declares_root_parent_for_rest_tree(self) -> None:
+        self.assertRegex(CONNECTION, r'setParentIdentifier\(\s*"ROOT"\s*\)')
 
     def test_rest_smoke_covers_handoff_token_and_filtered_root_tree(self) -> None:
         self.assertIn("/v1/browser/handoff", REST_SMOKE)

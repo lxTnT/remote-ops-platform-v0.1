@@ -52,6 +52,11 @@ public final class Fe01204Connection extends AbstractConnection {
             throw new IllegalArgumentException("POC connection arguments are required");
         setIdentifier(identifier);
         setName(name);
+        // Guacamole's ConnectionGroupTree attaches a connection to the
+        // requested group using this public parent identifier.  The POC
+        // directory is flat, so its only visible connection belongs under
+        // the standard ROOT group.
+        setParentIdentifier("ROOT");
         setConfiguration(new GuacamoleConfiguration(configuration));
         this.transferProtocol = transferProtocol;
         this.socketFactory = socketFactory;
