@@ -58,7 +58,10 @@ require_isolated_runtime() {
   require_command realpath
   require_env_file
   load_project_name
-  docker info >/dev/null 2>&1 || fail 'Docker daemon is not accessible'
+  if ! docker info >/dev/null 2>&1; then
+    printf 'LOCAL_RUNTIME_PENDING=PENDING\n'
+    fail 'Docker daemon is not accessible'
+  fi
   docker compose version >/dev/null 2>&1 || fail 'Docker Compose plugin is unavailable'
 }
 

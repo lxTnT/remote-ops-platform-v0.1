@@ -276,7 +276,7 @@ try {
         'scripts/common.sh', 'scripts/prepare.sh',
         'scripts/preflight.sh', 'scripts/deploy.sh', 'scripts/status.sh', 'scripts/rollback.sh',
         'scripts/cleanup.sh', 'scripts/cleanup-leases.sh', 'scripts/validate.sh',
-        'scripts/smoke-rest-tree.sh',
+        'scripts/smoke-runtime-assembly.sh', 'scripts/smoke-rest-tree.sh',
         'scripts/collect-evidence.sh', 'scripts/load-images.sh', 'scripts/guacamole-entrypoint.sh',
         'scripts/tomcat-tls-entrypoint.sh',
         'validator/fe012_04_validator.py', 'templates/POC-12-FIELDS.template.md',

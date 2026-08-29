@@ -740,6 +740,7 @@ def validate_package(package_root: Path) -> tuple[Path, str]:
         "tools/test_assembly_contract.py",
         "tools/test_entrypoint_secret.py",
         "schema/guacamole-auth-jdbc-mysql-1.6.0.sql",
+        "scripts/smoke-runtime-assembly.sh",
         "scripts/smoke-rest-tree.sh",
         "images/remote-ops-fe012-04-poc-images.tar",
     ):

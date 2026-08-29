@@ -20,8 +20,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
 ENTRYPOINT = (ROOT / "scripts/guacamole-entrypoint.sh").read_text(encoding="utf-8")
+COMMON = (ROOT / "scripts/common.sh").read_text(encoding="utf-8")
+VALIDATE = (ROOT / "scripts/validate.sh").read_text(encoding="utf-8")
 REST_SMOKE = (ROOT / "scripts/smoke-rest-tree.sh").read_text(encoding="utf-8")
+RUNTIME_ASSEMBLY = (
+    ROOT / "scripts/smoke-runtime-assembly.sh"
+).read_text(encoding="utf-8") if (ROOT / "scripts/smoke-runtime-assembly.sh").is_file() else ""
 PACKAGE_VALIDATOR = (ROOT / "tools/validate-poc-package.ps1").read_text(encoding="utf-8")
+BUILDER = (ROOT / "tools/build-poc-package.ps1").read_text(encoding="utf-8")
+PYTHON_VALIDATOR = (ROOT / "validator/fe012_04_validator.py").read_text(encoding="utf-8")
+RUNBOOK = (ROOT / "COMPANY-POC-RUNBOOK.md").read_text(encoding="utf-8")
 SOURCE_PROVIDER = (
     ROOT.parent.parent.parent
     / "gateway/guacamole-extension/production/src/main/java/org/apache/guacamole/remoteops/poc/Fe01204AuthenticationProvider.java"
@@ -218,6 +226,61 @@ class AssemblyContractTest(unittest.TestCase):
         )
         self.assertNotIn("$message = $item.ToString()", helper_text)
         self.assertIn("Write-Output ([string]$message)", helper_text)
+
+    def test_validate_runs_runtime_assembly_before_rest_tree(self) -> None:
+        runtime_marker = "smoke-runtime-assembly.sh"
+        rest_marker = "smoke-rest-tree.sh"
+        self.assertIn(runtime_marker, VALIDATE)
+        self.assertIn(rest_marker, VALIDATE)
+        self.assertLess(VALIDATE.index(runtime_marker), VALIDATE.index(rest_marker))
+
+    def test_runtime_assembly_checks_services_schema_and_jdbc_errors(self) -> None:
+        self.assertTrue(RUNTIME_ASSEMBLY, "runtime assembly smoke script is required")
+        for service in ("mysql", "guacd", "guacamole", "companion"):
+            self.assertRegex(
+                RUNTIME_ASSEMBLY,
+                rf"(?m)\b{service}\b",
+                f"runtime assembly must check the {service} service",
+            )
+        self.assertIn("/run/secrets/mysql_root_password", RUNTIME_ASSEMBLY)
+        self.assertIn("information_schema.tables", RUNTIME_ASSEMBLY)
+        self.assertRegex(RUNTIME_ASSEMBLY, r"(?m)\b23\b")
+        self.assertRegex(
+            RUNTIME_ASSEMBLY,
+            re.compile(r"grep\s+-Eiq.*(?:JDBC|SQLException|database|schema)", re.I | re.S),
+        )
+
+    def test_runtime_assembly_fails_closed_without_printing_captured_logs_or_secret(self) -> None:
+        self.assertTrue(RUNTIME_ASSEMBLY, "runtime assembly smoke script is required")
+        self.assertRegex(RUNTIME_ASSEMBLY, r"(?m)\bfail\s+['\"]")
+        self.assertRegex(RUNTIME_ASSEMBLY, r"(?m)\bmktemp\b")
+        self.assertNotRegex(
+            RUNTIME_ASSEMBLY,
+            r"(?m)^\s*(?:cat|printf|echo)\s+[^\n]*(?:mysql_root_password|guacamole_log|db_error)",
+        )
+
+    def test_daemon_unavailable_emits_runtime_pending_before_failure(self) -> None:
+        marker = "LOCAL_RUNTIME_PENDING=PENDING"
+        daemon_reason = "Docker daemon is not accessible"
+        self.assertIn(marker, COMMON)
+        self.assertIn(daemon_reason, COMMON)
+        self.assertLess(COMMON.index(marker), COMMON.index(daemon_reason))
+
+    def test_package_contract_includes_runtime_assembly_smoke(self) -> None:
+        marker = "scripts/smoke-runtime-assembly.sh"
+        for label, text in (
+            ("builder", BUILDER),
+            ("PowerShell package validator", PACKAGE_VALIDATOR),
+            ("Python package validator", PYTHON_VALIDATOR),
+        ):
+            self.assertIn(marker, text, f"{label} must include the runtime assembly smoke script")
+
+    def test_runbook_cleanup_uses_versioned_v05_resources(self) -> None:
+        self.assertIn("remote-ops-fe012-04-poc-v0-5-0", RUNBOOK)
+        self.assertNotIn(
+            "只操作显式 `remote-ops-fe012-04-poc` Compose 资源",
+            RUNBOOK,
+        )
 
 
 if __name__ == "__main__":

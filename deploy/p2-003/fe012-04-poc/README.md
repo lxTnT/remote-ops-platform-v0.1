@@ -28,7 +28,8 @@
 
 - `docker-compose.yml`：只含 POC 命名的 MySQL、guacd、companion、Guacamole 服务。
 - `scripts/`：`prepare`、`preflight`、`deploy`、`status`、`validate`、`rollback`、`cleanup`、
-  脱敏采集、离线镜像 load，以及 Guacamole runtime env wrapper。
+  `smoke-runtime-assembly`、`smoke-rest-tree`、脱敏采集、离线镜像 load，以及 Guacamole runtime
+  env wrapper。
 - `companion/`：POC companion 镜像定义；源码随包放在 `source/gateway/app/poc/companion.py`。
 - `validator/`：本机结构/路径/JAR 检查与分离的 `LOCAL_CONTRACT_*` 输出。
 - `templates/`：12 字段公司回传模板，默认全部 `PENDING`。
@@ -51,10 +52,13 @@ image，携带锁定的 Guacamole 1.6 MySQL schema，最后再次确认 HEAD 未
 随机 secret、私钥、CA、真实 RDP input 和
 由 input 生成的 catalog 只存在于解包后的 runtime，不进入 ZIP。
 
-启动隔离 Compose 后，`scripts/validate.sh` 还会执行真实的
-`scripts/smoke-rest-tree.sh`：先访问 companion handoff，再用同一 cookie 请求 Guacamole
-token，最后读取 `connectionGroups/ROOT/tree?permission=READ`，要求恰好出现当前
-`poc-connection`。该烟测不会输出 token/cookie，不能在 Docker 守护进程不可用时用静态检查替代。
+启动隔离 Compose 后，`scripts/validate.sh` 先执行
+`scripts/smoke-runtime-assembly.sh`：确认 mysql、guacamole、companion（以及其依赖 guacd）处于
+运行状态，使用容器内 secret 查询 `guacamole_db` 恰好 23 张表，并拒绝 Guacamole JDBC/数据库
+初始化错误；随后再执行真实的 `scripts/smoke-rest-tree.sh`，访问 companion handoff、用同一 cookie
+请求 Guacamole token，最后读取 `connectionGroups/ROOT/tree?permission=READ`，要求恰好出现当前
+`poc-connection`。两段烟测都不会输出 token/cookie/secret，不能在 Docker 守护进程不可用时用
+静态检查替代。
 
 ## 严格边界
 

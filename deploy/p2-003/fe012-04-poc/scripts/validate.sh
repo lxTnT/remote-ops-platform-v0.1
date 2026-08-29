@@ -15,7 +15,11 @@ python3 "${ROOT_DIR}/validator/fe012_04_validator.py" \
   --report-template "${ROOT_DIR}/templates/POC-12-FIELDS.template.md" \
   --runtime-root "${runtime_root}"
 
-# The static contract above cannot prove that Guacamole can authenticate the
+# Prove the running Compose assembly before any browser handoff.  This catches
+# a healthy-looking container set whose database/schema/JDBC startup is broken.
+bash "${SCRIPT_DIR}/smoke-runtime-assembly.sh"
+
+# The runtime assembly gate cannot prove that Guacamole can authenticate the
 # browser handoff.  Run the real HTTPS handoff -> token -> ROOT tree path while
 # the isolated Compose stack is up; the smoke script never prints token/cookie
 # material.

@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# Runtime-only assembly gate.  It deliberately proves only the container,
+# database and Guacamole startup boundary.  The browser handoff and ROOT tree
+# contract are verified by smoke-rest-tree.sh immediately afterwards.
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+source "${SCRIPT_DIR}/common.sh"
+
+require_isolated_runtime
+require_command grep
+require_command mktemp
+assert_runtime_paths
+
+scratch_dir="$(mktemp -d "${runtime_root}/.runtime-assembly.XXXXXX")"
+trap 'rm -rf -- "${scratch_dir}"' EXIT
+compose_error="${scratch_dir}/compose.error"
+db_error="${scratch_dir}/database.error"
+guacamole_logs="${scratch_dir}/guacamole.log"
+guacamole_log_error="${scratch_dir}/guacamole-log.error"
+
+running_services="$(compose ps --status running --services 2>"${compose_error}")" \
+  || fail 'isolated Compose service status cannot be read'
+for service in mysql guacd guacamole companion; do
+  grep -Fqx "${service}" <<<"${running_services}" \
+    || fail "isolated Compose service is not running: ${service}"
+done
+
+database="$(env_value FE012_04_POC_MYSQL_DATABASE)"
+[[ "${database}" == guacamole_db ]] || fail 'runtime database must be guacamole_db'
+
+# Read the protected root password only inside the MySQL container.  It is
+# passed through MYSQL_PWD to the child mysql process and is never emitted in
+# command output, logs, or a failure message.
+table_count="$(compose exec -T mysql sh -c '
+  set -eu
+  password="$(cat /run/secrets/mysql_root_password)"
+  [ -n "${password}" ]
+  MYSQL_PWD="${password}" mysql --protocol=socket --user=root --database=guacamole_db \
+    --batch --skip-column-names \
+    --execute="SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE();"
+' 2>"${db_error}")" \
+  || fail 'Guacamole database table-count query failed'
+[[ "${table_count}" =~ ^23$ ]] \
+  || fail "Guacamole database schema must contain exactly 23 tables (observed ${table_count})"
+
+# Do not print logs.  Match only explicit JDBC/SQL/database/schema startup
+# failures; ordinary successful provider initialization and unrelated warnings
+# must not fail this gate.
+compose logs --no-color --no-log-prefix guacamole >"${guacamole_logs}" 2>"${guacamole_log_error}" \
+  || fail 'Guacamole runtime logs cannot be read'
+if grep -Eiq \
+  '(org\.apache\.guacamole\.auth\.jdbc.*(error|exception|fail|unable|cannot|refus)|JDBC.*(error|exception|fail|unable|cannot|refus)|SQL(State|Exception)?.*(error|exception|fail|unable|cannot|refus|denied)|MySQL.*(error|exception|fail|unable|cannot|refus|denied)|database.*(error|exception|fail|unable|cannot|refus|denied|missing|not found|does not exist|doesn.t exist)|schema.*(error|exception|fail|unable|cannot|refus|denied|missing|not found|does not exist|doesn.t exist)|(error|exception|failed|failure|unable|cannot|refused|denied).*(JDBC|SQL|MySQL|database|schema)|Communications link failure|Access denied for user|Unknown database|No suitable driver|Table .*doesn.t exist)' \
+  "${guacamole_logs}"; then
+  fail 'Guacamole logs contain an explicit JDBC/database initialization error'
+else
+  grep_status=$?
+  [[ "${grep_status}" -eq 1 ]] || fail 'Guacamole runtime logs cannot be inspected safely'
+fi
+
+printf 'RESULT: PASS\nREASON: mysql, guacamole and companion are running; guacamole_db has exactly 23 tables and no explicit JDBC/database startup error was logged\n'
