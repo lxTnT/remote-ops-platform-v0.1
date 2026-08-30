@@ -317,6 +317,13 @@ class AssemblyContractTest(unittest.TestCase):
         self.assertNotIn("$message = $item.ToString()", helper_text)
         self.assertIn("Write-Output ([string]$message)", helper_text)
 
+    def test_package_validator_disables_python_bytecode_side_effects(self) -> None:
+        self.assertGreaterEqual(
+            PACKAGE_VALIDATOR.count("'-B'"),
+            4,
+            "every bundled Python validation command must avoid creating __pycache__",
+        )
+
     def test_validate_runs_runtime_assembly_before_rest_tree(self) -> None:
         runtime_marker = "smoke-runtime-assembly.sh"
         rest_marker = "smoke-rest-tree.sh"

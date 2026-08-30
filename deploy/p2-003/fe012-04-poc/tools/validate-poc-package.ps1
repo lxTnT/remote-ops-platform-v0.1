@@ -232,18 +232,22 @@ try {
     $python = Get-Command python -ErrorAction SilentlyContinue
     if ($null -eq $python) { Fail 'Python is required for the bundled FE012-04A validator' }
     Invoke-NativeChecked -FilePath $python.Source -Arguments @(
+        '-B',
         (Join-Path $stage 'validator/fe012_04_validator.py'),
         '--compose-file', (Join-Path $stage 'docker-compose.yml'),
         '--report-template', (Join-Path $stage 'templates/POC-12-FIELDS.template.md'),
         '--package-root', $stage
     )
     Invoke-NativeChecked -FilePath $python.Source -Arguments @(
+        '-B',
         (Join-Path $stage 'tools/test_assembly_contract.py')
     )
     Invoke-NativeChecked -FilePath $python.Source -Arguments @(
+        '-B',
         (Join-Path $stage 'tools/test_entrypoint_secret.py')
     )
     Invoke-NativeChecked -FilePath $python.Source -Arguments @(
+        '-B',
         (Join-Path $stage 'tools/test_runtime_ingress.py')
     )
 
