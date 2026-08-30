@@ -1,7 +1,7 @@
 # 项目状态
 
 更新时间：2026-08-30
-总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04B_POC_PACKAGE_READY / FE012-04_COMPANY_REVALIDATION_PENDING
+总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04B_COMPANY_FAIL / FE012-04C_READY_FOR_IMPLEMENTATION
 当前阶段：FE-012 内部试用资源配置、新鲜度/到期释放与租约级文件传输；FE-010 继续 deferred / POC_BLOCKED
 健康度：黄色（FE-012 资源配置、状态新鲜度、断开重连刷新和到期安全释放已本机实现并通过双轴审查；真实 Windows 文件传输 POC、正式文件传输、累计公司验证和最终包仍待完成）
 
@@ -52,6 +52,14 @@ Windows RDP 12 字段重验继续为 `PENDING`，未解锁 FE012-05。
 `76e000702ee6eabbb34f6fa38cc8109d23d37d901f97491873d82e829aef70c0`。精确 ZIP 在空白 daemon
 完整通过 handoff→token→READ ROOT tree 和全部本机门禁，Spec/Standards 均 PASS；公司 Windows
 RDP 12 字段仍全部 `PENDING`，FE012-05 继续阻断。
+
+公司最新一轮对 v0.5.1 回传 `POC_RESULT=FAIL`：包与全部基础门禁 PASS，DEF-POC-01～06
+闭环；真实 RDP drive 根索引 `body(..., index MIME, "/")` 被传输解释器误当文件并以
+`FILE_TRANSFER_FILENAME_INVALID` 杀死 tunnel（DEF-POC-08）。现场还需手工向 prepare 产物补
+`security=nla`/`ignore-cert=true` 才能协商（DEF-POC-07）。本机已在现有 socket seam 确定性复现
+DEF-POC-08；FE012-04C 已冻结为协议元数据完整生命周期、真实下载分类、安全 catalog 参数和
+v0.5.2 非交付 POC 修复。公司报告中的 `DYNAMIC_LEASE_POLICY=PASS` 因未执行四策略应修订为
+`PENDING`。FE012-05 继续阻断。
 
 并行准备：FE-011 r1 公司验证已因登录页坍缩阻断；本轮按 R2 任务书修复所有无侧栏认证状态、认证标题和
 用户名输入语义，修复根 Manifest UTF-8 LF 生成与 validator 负门禁，并把尚未公司验证的 FE-009C r3 矩阵纳入

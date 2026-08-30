@@ -109,8 +109,10 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
 - 公司首轮 POC 因五个运行时装配缺陷停在 `POC_RESULT=PENDING`，随后又确认 v0.5.0 仅 internal 网络
   导致原生宿主端口未发布。FE012-04B v0.5.1 已在两张单成员非 internal ingress 上恢复 loopback
   原生发布，并用 runtime ownership gate 阻断旧容器/代理污染；精确包在空白 daemon 完整通过
-  handoff→token→READ ROOT tree 和双轴门禁。它仍是非交付 POC，必须公司重验 12 字段 PASS 才能
-  进入 FE012-05。
+  handoff→token→READ ROOT tree 和双轴门禁。公司重验确认 DEF-POC-01～06 已闭环，但真实 RDP drive
+  根索引被错误解释为下载文件，包内 catalog 亦缺少受控 NLA/证书参数，故 v0.5.1 最终为 FAIL。
+  FE012-04C 已冻结为协议元数据生命周期、真实下载分类与 catalog 合同修复，目标 v0.5.2 非交付 POC；
+  四策略和公司 12 字段全部 PASS 前不得进入 FE012-05。
 
 ## 阶段控制原则
 
