@@ -1,6 +1,6 @@
 # FE-012-04C：文件传输协议元数据流与 RDP 安全参数修复
 
-状态：`SCOPE_FROZEN / READY_FOR_IMPLEMENTATION / COMPANY_FAIL / NON-DELIVERY`
+状态：`LOCAL_GATES_PASS / DUAL_REVIEW_PASS / POC_PACKAGE_VALIDATOR_PASS / EXACT_RUNTIME_PENDING / COMPANY_PENDING / NON-DELIVERY`
 
 最后更新：2026-08-30
 
@@ -151,12 +151,12 @@ POC_RESULT=
 
 | ID | 验收项 | 本机 | 精确包 | 公司 |
 | --- | --- | --- | --- | --- |
-| 04C-01 | 根/嵌套 index metadata `body/blob/end` 透明且零审计 | PENDING | PENDING | PENDING |
-| 04C-02 | 元数据清理、stream 复用及与真实传输并存 | PENDING | PENDING | PENDING |
-| 04C-03 | server `body`/`file` 真实下载及安全叶子名 | PENDING | PENDING | PENDING |
-| 04C-04 | 方向/并发/kill-switch/audit/cancel 回归 | PENDING | PENDING | PENDING |
-| 04C-05 | catalog 固定 NLA 与受控 ignore-cert，负向门禁 | PENDING | PENDING | PENDING |
-| 04C-06 | v0.5.2 独立资源、Manifest/JAR/四镜像/SOURCE 一致 | PENDING | PENDING | PENDING |
+| 04C-01 | 根/嵌套 index metadata `body/blob/end` 透明且零审计 | PASS | PACKAGE_VALIDATOR_PASS / RUNTIME_PENDING | PENDING |
+| 04C-02 | 元数据清理、stream 复用及与真实传输并存 | PASS | PACKAGE_VALIDATOR_PASS / RUNTIME_PENDING | PENDING |
+| 04C-03 | server `body`/`file` 真实下载及安全叶子名 | PASS | PACKAGE_VALIDATOR_PASS / RUNTIME_PENDING | PENDING |
+| 04C-04 | 方向/并发/kill-switch/audit/cancel 回归 | PASS | PACKAGE_VALIDATOR_PASS / RUNTIME_PENDING | PENDING |
+| 04C-05 | catalog 固定 NLA 与受控 ignore-cert，负向门禁 | PASS | PACKAGE_VALIDATOR_PASS / RUNTIME_PENDING | PENDING |
+| 04C-06 | v0.5.2 独立资源、Manifest/JAR/四镜像/SOURCE 一致 | PASS | PACKAGE_VALIDATOR_PASS / RUNTIME_PENDING | PENDING |
 | 04C-07 | 公司四策略与真实 Windows 文件传输 12 字段 | 不适用 | 不适用 | PENDING |
 
 ## 9. 回滚与现场清理
@@ -166,3 +166,14 @@ POC_RESULT=
 - guac-backend 明文抓包可能包含 RDP 参数，禁止回传原始抓包；只允许脱敏后的最小指令片段；
 - 临时 CA 到期不等于从用户信任区删除，POC 结束后公司必须显式移除；
 - v0.5.1 保留为失败历史，不得修改后重用；v0.5.2 公司 PASS 前 FE012-05 继续阻断。
+
+## 10. 本轮实现结果
+
+- 实现提交：`946b508`、`20d173c`、`9c6c21c`；
+- Java default/POC profile：73 tests，零失败；Python 包合同：34 tests，零失败；
+- Spec/Standards 最终复审：PASS；
+- Windows 本机无可用 POSIX sh，相关 shell gate 明确为 `SKIPPED`；精确 ZIP 的空白 Linux daemon
+  load-images→prepare→preflight→deploy→status→validate 仍为 `PENDING`；
+- builder 与 PowerShell/Python package validator 已 PASS；最终 ZIP 必须从本状态提交后的冻结 SHA 重建，
+  不得沿用中间候选；
+- 公司四策略、真实 Windows RDP 与 12 字段保持 `PENDING`，不得启动 FE012-05。
