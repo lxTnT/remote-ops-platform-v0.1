@@ -112,8 +112,10 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
   handoff→token→READ ROOT tree 和双轴门禁。公司重验确认 DEF-POC-01～06 已闭环，但真实 RDP drive
   根索引被错误解释为下载文件，包内 catalog 亦缺少受控 NLA/证书参数，故 v0.5.1 最终为 FAIL。
   FE012-04C 已冻结为协议元数据生命周期、真实下载分类与 catalog 合同修复，目标 v0.5.2 非交付 POC；
-  当前 Java 73/73、Python 34/34、Spec/Standards 和 package validator 已 PASS；精确 Linux runtime
-  全链与公司四策略/12 字段仍 PENDING，全部 PASS 前不得进入 FE012-05。
+  v0.5.2 公司已通过完整部署门禁并关闭 DEF-POC-07/08，但真实 drive 又确认 guacd 无可写 HOME
+  导致 NLA 失败及 client-side metadata blob/end 未分类两个缺陷。FE012-04D 已冻结为双向 metadata
+  生命周期、guacd HOME 加固合同和 v0.5.3 非交付 POC；公司四策略/12 字段全部 PASS 前不得进入
+  FE012-05。
 
 ## 阶段控制原则
 

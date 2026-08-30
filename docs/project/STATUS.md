@@ -1,7 +1,7 @@
 # 项目状态
 
 更新时间：2026-08-30
-总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04B_COMPANY_FAIL / FE012-04C_LOCAL_AND_REVIEW_PASS / EXACT_RUNTIME_AND_COMPANY_PENDING
+总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04C_COMPANY_FAIL / FE012-04D_READY_FOR_IMPLEMENTATION
 当前阶段：FE-012 内部试用资源配置、新鲜度/到期释放与租约级文件传输；FE-010 继续 deferred / POC_BLOCKED
 健康度：黄色（FE-012 资源配置、状态新鲜度、断开重连刷新和到期安全释放已本机实现并通过双轴审查；真实 Windows 文件传输 POC、正式文件传输、累计公司验证和最终包仍待完成）
 
@@ -62,6 +62,13 @@ v0.5.2 资源隔离与负向门禁实现，Java 73/73、Python 34/34 和 Spec/St
 builder/package validator PASS；Windows 本机无 POSIX sh，精确 ZIP 的空白 Linux runtime 全链及公司
 Windows 四策略/12 字段仍为 `PENDING`。公司报告中的 `DYNAMIC_LEASE_POLICY=PASS` 因未执行四策略
 应修订为 `PENDING`。FE012-05 继续阻断。
+
+公司 v0.5.2 最终回传确认包/SOURCE/Manifest、完整部署门禁和 DEF-POC-07/08 均 PASS，但新增
+DEF-POC-09（guacd 无可写 HOME 导致 NLA/CredSSP 失败）与 DEF-POC-10（server metadata body
+注册后，client blob/end 被误送上传状态机并以 `FILE_TRANSFER_STREAM_NOT_STARTED` 杀死 tunnel）。
+公司通过 `/home/guacd` tmpfs 绕行实证 DEF-POC-09；本机已用完整 socket seam 确定性复现
+DEF-POC-10。FE012-04D 已冻结为双向 metadata 生命周期、guacd HOME 加固合同和 v0.5.3 非交付
+POC 修复；公司四策略与 12 字段 PASS 前 FE012-05 继续阻断。
 
 并行准备：FE-011 r1 公司验证已因登录页坍缩阻断；本轮按 R2 任务书修复所有无侧栏认证状态、认证标题和
 用户名输入语义，修复根 Manifest UTF-8 LF 生成与 validator 负门禁，并把尚未公司验证的 FE-009C r3 矩阵纳入
