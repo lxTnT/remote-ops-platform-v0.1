@@ -155,13 +155,8 @@ public final class Fe01204TransferProtocolRegressionTest {
             cancelProtocol.cancelAll("operator-kill");
             Assert.assertEquals(0, cancelProtocol.activeTransferCount());
             Assert.assertEquals(writesBeforeCancel, cancelRaw.writes.size());
-            try {
-                reader.readInstruction();
-                Assert.fail("metadata blob after cancel must not enter download state");
-            }
-            catch (GuacamoleException expected) {
-                Assert.assertEquals("FILE_TRANSFER_STREAM_NOT_STARTED", expected.getMessage());
-            }
+            Assert.assertEquals("blob", reader.readInstruction().getOpcode());
+            Assert.assertEquals("end", reader.readInstruction().getOpcode());
             Assert.assertTrue(cancelRaw.isOpen());
             Assert.assertTrue(cancelAudit.events.isEmpty());
         }
@@ -394,6 +389,73 @@ public final class Fe01204TransferProtocolRegressionTest {
             secondReader.readInstruction();
             secondReader.readInstruction();
             Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertTrue(audit.events.isEmpty());
+        }
+        finally {
+            first.close();
+            second.close();
+        }
+    }
+
+    @Test
+    public void realTransferCannotReuseActiveMetadataStreamOnSameSocket() throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit);
+        MemorySocket raw = raw(
+                new GuacamoleInstruction("body", "object-index", "39",
+                        FILESYSTEM_INDEX_MIME, "/nested"),
+                new GuacamoleInstruction("body", "object-file", "39", "text/plain",
+                        "/nested/report.txt"),
+                new GuacamoleInstruction("blob", "39", "e30="),
+                new GuacamoleInstruction("end", "39"));
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        try {
+            GuacamoleReader reader = tunnel.getSocket().getReader();
+            Assert.assertEquals("body", reader.readInstruction().getOpcode());
+            try {
+                reader.readInstruction();
+                Assert.fail("real transfer must not share an active metadata stream");
+            }
+            catch (GuacamoleException expected) {
+                Assert.assertEquals("FILE_TRANSFER_STREAM_BUSY", expected.getMessage());
+            }
+            Assert.assertEquals("blob", reader.readInstruction().getOpcode());
+            Assert.assertEquals("end", reader.readInstruction().getOpcode());
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertTrue(audit.events.isEmpty());
+            Assert.assertTrue(raw.isOpen());
+        }
+        finally {
+            tunnel.close();
+        }
+    }
+
+    @Test
+    public void socketErrorDoesNotClearAnotherSocketsMetadata() throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit);
+        MemorySocket firstRaw = raw(
+                new GuacamoleInstruction("body", "object-first", "40",
+                        FILESYSTEM_INDEX_MIME, "/first"),
+                new GuacamoleInstruction("error", "socket failed", "19"));
+        MemorySocket secondRaw = raw(
+                new GuacamoleInstruction("body", "object-second", "40",
+                        FILESYSTEM_INDEX_MIME, "/second"),
+                new GuacamoleInstruction("blob", "40", "e30="),
+                new GuacamoleInstruction("end", "40"));
+        GuacamoleTunnel first = connect(protocol, firstRaw);
+        GuacamoleTunnel second = connect(protocol, secondRaw);
+        try {
+            Assert.assertEquals("body", first.getSocket().getReader()
+                    .readInstruction().getOpcode());
+            Assert.assertEquals("body", second.getSocket().getReader()
+                    .readInstruction().getOpcode());
+            Assert.assertEquals("error", first.getSocket().getReader()
+                    .readInstruction().getOpcode());
+            Assert.assertEquals("blob", second.getSocket().getReader()
+                    .readInstruction().getOpcode());
+            Assert.assertEquals("end", second.getSocket().getReader()
+                    .readInstruction().getOpcode());
             Assert.assertTrue(audit.events.isEmpty());
         }
         finally {

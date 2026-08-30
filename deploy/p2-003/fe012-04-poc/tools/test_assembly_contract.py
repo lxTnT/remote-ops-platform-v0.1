@@ -408,8 +408,10 @@ class AssemblyContractTest(unittest.TestCase):
         )
         validate_catalog_contract(valid)
         for mutated in (
+            valid.replace(security_line + "\n", ""),
             valid.replace(security_line, "connection.poc-connection.parameter.security=rdp"),
             valid + "\n" + security_line,
+            valid.replace(ignore_cert_line + "\n", ""),
             valid.replace(ignore_cert_line, "connection.poc-connection.parameter.ignore-cert=false"),
             valid + "\n" + ignore_cert_line,
         ):

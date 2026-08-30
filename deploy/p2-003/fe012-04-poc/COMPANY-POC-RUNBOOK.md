@@ -9,7 +9,7 @@ secret/CA；禁止医院 VPN、生产工作空间、正式 JAR、真实目标或
 ## 0. 校验包和目录
 
 在公司工作机的新目录中执行，包名、SHA 和包内容任一不匹配都立即停止。v0.5.2 使用全新的
-Compose project 和 MySQL volume 名称，不能复用 v0.4.0 的现场目录或卷：
+Compose project 和 MySQL volume 名称，不能复用 v0.5.1 或更早版本的现场目录、catalog、网络或卷：
 
 ```bash
 sha256sum -c FE-012-04-POC-NON-DELIVERY-*.zip.sha256
@@ -175,6 +175,9 @@ cp templates/POC-12-FIELDS.template.md runtime/results/FE012-04-POC-回传报告
 业务 `PASS`，也不得把本机 `RESULT: PASS` 改写成 `POC_RESULT=PASS`。
 
 撤销临时授权和测试账号后：
+
+同时从用于本次 POC 的浏览器证书区和操作系统信任存储中显式移除临时 CA，并复核其已不存在。
+证书到期不等于完成移除；未取得清理证据时，清理字段保持 `PENDING`。
 
 ```bash
 bash scripts/rollback.sh --stop

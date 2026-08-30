@@ -6,11 +6,12 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import org.apache.guacamole.GuacamoleException;
@@ -30,15 +31,15 @@ final class Fe01204TransferInterpreter {
     private final Fe01204TransferEventBridge eventBridge;
     private final String leaseId;
     private final String operatorId;
-    private final ConcurrentMap<String, TransferState> transfers =
-            new ConcurrentHashMap<String, TransferState>();
+    private final ConcurrentMap<TransferKey, TransferState> transfers =
+            new ConcurrentHashMap<TransferKey, TransferState>();
     /**
      * Filesystem index streams are protocol metadata, not file transfers. The
      * socket identity is part of the key so a stream id from another tunnel
      * can never consume or terminate this tunnel's metadata state.
      */
-    private final Map<Fe01204TransferSocket, Map<String, MetadataState>> metadataStreams =
-            new IdentityHashMap<Fe01204TransferSocket, Map<String, MetadataState>>();
+    private final Map<Fe01204TransferSocket, Set<String>> metadataStreams =
+            new IdentityHashMap<Fe01204TransferSocket, Set<String>>();
     private final Object gate = new Object();
 
     Fe01204TransferInterpreter(Fe01204DrivePolicy policy,
@@ -126,8 +127,9 @@ final class Fe01204TransferInterpreter {
                 throw new GuacamoleException("Invalid error instruction");
             if (args.size() == 2)
                 {
-                    clearMetadata();
-                    failAll("GUAC_ERROR_" + parseStatus(args.get(1), "error code"));
+                    clearMetadata(socket);
+                    failSocket(socket,
+                            "GUAC_ERROR_" + parseStatus(args.get(1), "error code"));
                 }
             else {
                 String stream = streamId(args.get(0));
@@ -142,7 +144,6 @@ final class Fe01204TransferInterpreter {
         String safeReason = cancelReason(reason);
         List<TransferState> cancelled = new ArrayList<TransferState>();
         synchronized (gate) {
-            metadataStreams.remove(socket);
             for (TransferState state : transfers.values()) {
                 if (state.socket == socket && transfers.remove(state.key, state)) {
                     state.terminal = true;
@@ -192,9 +193,11 @@ final class Fe01204TransferInterpreter {
                 && !policy.isDownloadEnabled()))
             throw new GuacamoleException("FILE_TRANSFER_DIRECTION_DISABLED");
         Fe01204TransferEventBridge.EventContext context = context(direction, stream, safeFilename);
-        TransferState state = new TransferState(key(direction, stream), socket, direction,
+        TransferState state = new TransferState(key(socket, direction, stream), socket, direction,
                 stream, object, context);
         synchronized (gate) {
+            if (hasMetadata(socket, stream))
+                throw new GuacamoleException("FILE_TRANSFER_STREAM_BUSY");
             if (hasDirection(direction))
                 throw new GuacamoleException("FILE_TRANSFER_DIRECTION_BUSY");
             try {
@@ -212,21 +215,22 @@ final class Fe01204TransferInterpreter {
     private void startMetadata(Fe01204TransferSocket socket, String streamValue,
             String objectValue, String path) throws GuacamoleException {
         String stream = streamId(streamValue);
-        String object = objectId(objectValue);
+        objectId(objectValue);
         validateMetadataPath(path);
         synchronized (gate) {
-            if (transfers.containsKey(key(Fe01204TransferEventBridge.Direction.UPLOAD, stream))
-                    || transfers.containsKey(key(
+            if (transfers.containsKey(key(socket,
+                    Fe01204TransferEventBridge.Direction.UPLOAD, stream))
+                    || transfers.containsKey(key(socket,
                             Fe01204TransferEventBridge.Direction.DOWNLOAD, stream)))
                 throw new GuacamoleException("FILE_TRANSFER_STREAM_BUSY");
-            Map<String, MetadataState> socketStreams = metadataStreams.get(socket);
+            Set<String> socketStreams = metadataStreams.get(socket);
             if (socketStreams == null) {
-                socketStreams = new HashMap<String, MetadataState>();
+                socketStreams = new HashSet<String>();
                 metadataStreams.put(socket, socketStreams);
             }
-            if (socketStreams.containsKey(stream))
+            if (socketStreams.contains(stream))
                 throw new GuacamoleException("FILE_TRANSFER_STREAM_BUSY");
-            socketStreams.put(stream, new MetadataState(stream, object, path));
+            socketStreams.add(stream);
         }
     }
 
@@ -234,8 +238,8 @@ final class Fe01204TransferInterpreter {
             throws GuacamoleException {
         String stream = streamId(streamValue);
         synchronized (gate) {
-            Map<String, MetadataState> socketStreams = metadataStreams.get(socket);
-            return socketStreams != null && socketStreams.containsKey(stream);
+            Set<String> socketStreams = metadataStreams.get(socket);
+            return socketStreams != null && socketStreams.contains(stream);
         }
     }
 
@@ -249,8 +253,8 @@ final class Fe01204TransferInterpreter {
             int status) throws GuacamoleException {
         String stream = streamId(streamValue);
         synchronized (gate) {
-            Map<String, MetadataState> socketStreams = metadataStreams.get(socket);
-            if (socketStreams == null || !socketStreams.containsKey(stream))
+            Set<String> socketStreams = metadataStreams.get(socket);
+            if (socketStreams == null || !socketStreams.contains(stream))
                 return false;
             if (status != 0) {
                 socketStreams.remove(stream);
@@ -263,8 +267,8 @@ final class Fe01204TransferInterpreter {
 
     private boolean removeMetadata(Fe01204TransferSocket socket, String stream) {
         synchronized (gate) {
-            Map<String, MetadataState> socketStreams = metadataStreams.get(socket);
-            if (socketStreams == null || socketStreams.remove(stream) == null)
+            Set<String> socketStreams = metadataStreams.get(socket);
+            if (socketStreams == null || !socketStreams.remove(stream))
                 return false;
             if (socketStreams.isEmpty())
                 metadataStreams.remove(socket);
@@ -272,10 +276,15 @@ final class Fe01204TransferInterpreter {
         }
     }
 
-    private void clearMetadata() {
+    private void clearMetadata(Fe01204TransferSocket socket) {
         synchronized (gate) {
-            metadataStreams.clear();
+            metadataStreams.remove(socket);
         }
+    }
+
+    private boolean hasMetadata(Fe01204TransferSocket socket, String stream) {
+        Set<String> socketStreams = metadataStreams.get(socket);
+        return socketStreams != null && socketStreams.contains(stream);
     }
 
     private void addBlob(Fe01204TransferSocket socket,
@@ -284,7 +293,7 @@ final class Fe01204TransferInterpreter {
         String stream = streamId(streamValue);
         TransferState state;
         synchronized (gate) {
-            state = transfers.get(key(direction, stream));
+            state = transfers.get(key(socket, direction, stream));
             if (state == null || state.socket != socket)
                 throw new GuacamoleException("FILE_TRANSFER_STREAM_NOT_STARTED");
             if (state.terminal)
@@ -311,7 +320,7 @@ final class Fe01204TransferInterpreter {
         TransferState complete = null;
         String stream = streamId(streamValue);
         synchronized (gate) {
-            TransferState state = transfers.get(key(
+            TransferState state = transfers.get(key(socket,
                     Fe01204TransferEventBridge.Direction.UPLOAD, stream));
             if (state == null || state.socket != socket)
                 throw new GuacamoleException("FILE_TRANSFER_STREAM_NOT_STARTED");
@@ -336,7 +345,7 @@ final class Fe01204TransferInterpreter {
         }
         TransferState complete = null;
         synchronized (gate) {
-            TransferState state = transfers.get(key(
+            TransferState state = transfers.get(key(socket,
                     Fe01204TransferEventBridge.Direction.UPLOAD, stream));
             if (state == null || state.socket != socket)
                 return;
@@ -364,7 +373,7 @@ final class Fe01204TransferInterpreter {
         String stream = streamId(streamValue);
         TransferState complete;
         synchronized (gate) {
-            complete = transfers.get(key(
+            complete = transfers.get(key(socket,
                     Fe01204TransferEventBridge.Direction.DOWNLOAD, stream));
             if (complete == null || complete.socket != socket)
                 throw new GuacamoleException("FILE_TRANSFER_STREAM_NOT_STARTED");
@@ -392,9 +401,11 @@ final class Fe01204TransferInterpreter {
         String stream = streamId(streamValue);
         TransferState state = null;
         synchronized (gate) {
-            state = transfers.get(key(Fe01204TransferEventBridge.Direction.UPLOAD, stream));
+            state = transfers.get(key(socket,
+                    Fe01204TransferEventBridge.Direction.UPLOAD, stream));
             if (state == null)
-                state = transfers.get(key(Fe01204TransferEventBridge.Direction.DOWNLOAD, stream));
+                state = transfers.get(key(socket,
+                        Fe01204TransferEventBridge.Direction.DOWNLOAD, stream));
             if (state == null || state.socket != socket)
                 return;
             transfers.remove(state.key, state);
@@ -409,7 +420,7 @@ final class Fe01204TransferInterpreter {
         String stream = streamId(streamValue);
         TransferState state;
         synchronized (gate) {
-            state = transfers.get(key(direction, stream));
+            state = transfers.get(key(socket, direction, stream));
             if (state == null || state.socket != socket)
                 return;
             transfers.remove(state.key, state);
@@ -418,11 +429,12 @@ final class Fe01204TransferInterpreter {
         failState(state, reason);
     }
 
-    private void failAll(String reason) throws GuacamoleException {
+    private void failSocket(Fe01204TransferSocket socket, String reason)
+            throws GuacamoleException {
         List<TransferState> failed = new ArrayList<TransferState>();
         synchronized (gate) {
             for (TransferState state : transfers.values()) {
-                if (transfers.remove(state.key, state)) {
+                if (state.socket == socket && transfers.remove(state.key, state)) {
                     state.terminal = true;
                     failed.add(state);
                 }
@@ -619,12 +631,13 @@ final class Fe01204TransferInterpreter {
             throw new GuacamoleException("Invalid " + opcode + " instruction");
     }
 
-    private static String key(Fe01204TransferEventBridge.Direction direction, String stream) {
-        return direction.name() + ":" + stream;
+    private static TransferKey key(Fe01204TransferSocket socket,
+            Fe01204TransferEventBridge.Direction direction, String stream) {
+        return new TransferKey(socket, direction, stream);
     }
 
     static final class TransferState {
-        private final String key;
+        private final TransferKey key;
         private final Fe01204TransferSocket socket;
         private final Fe01204TransferEventBridge.Direction direction;
         private final String streamId;
@@ -635,7 +648,7 @@ final class Fe01204TransferInterpreter {
         private boolean serverSuccessAck;
         private boolean terminal;
 
-        private TransferState(String key, Fe01204TransferSocket socket,
+        private TransferState(TransferKey key, Fe01204TransferSocket socket,
                 Fe01204TransferEventBridge.Direction direction, String streamId,
                 String objectId, Fe01204TransferEventBridge.EventContext context) {
             this.key = key;
@@ -651,15 +664,34 @@ final class Fe01204TransferInterpreter {
         }
     }
 
-    private static final class MetadataState {
-        private final String streamId;
-        private final String objectId;
-        private final String path;
+    private static final class TransferKey {
+        private final Fe01204TransferSocket socket;
+        private final Fe01204TransferEventBridge.Direction direction;
+        private final String stream;
 
-        private MetadataState(String streamId, String objectId, String path) {
-            this.streamId = streamId;
-            this.objectId = objectId;
-            this.path = path;
+        private TransferKey(Fe01204TransferSocket socket,
+                Fe01204TransferEventBridge.Direction direction, String stream) {
+            this.socket = socket;
+            this.direction = direction;
+            this.stream = stream;
+        }
+
+        @Override
+        public boolean equals(Object value) {
+            if (this == value)
+                return true;
+            if (!(value instanceof TransferKey))
+                return false;
+            TransferKey other = (TransferKey) value;
+            return socket == other.socket && direction == other.direction
+                    && stream.equals(other.stream);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = System.identityHashCode(socket);
+            result = 31 * result + direction.hashCode();
+            return 31 * result + stream.hashCode();
         }
     }
 }
