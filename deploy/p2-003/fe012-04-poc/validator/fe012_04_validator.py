@@ -49,7 +49,10 @@ POC_CLASS_PREFIX = "org/apache/guacamole/remoteops/poc/"
 POC_JAR_RELATIVE = Path("runtime/extension/remote-ops-fe012-04-poc.jar")
 POC_PROJECT_NAME = "remote-ops-fe012-04-poc-v0-5-1"
 POC_VOLUME_NAME = "remote-ops-fe012-04-poc-v0-5-1-mysql-data"
-POC_INGRESS_NAME = "remote-ops-fe012-04-poc-v0-5-1-operator-ingress"
+POC_INGRESS_NAMES = {
+    "companion": "remote-ops-fe012-04-poc-v0-5-1-companion-ingress",
+    "guacamole": "remote-ops-fe012-04-poc-v0-5-1-guacamole-ingress",
+}
 POC_SCHEMA_RELATIVE = Path("schema/guacamole-auth-jdbc-mysql-1.6.0.sql")
 POC_SCHEMA_PROVENANCE = (
     "-- Schema provenance: guacamole/guacamole:1.6.0 image",
@@ -261,23 +264,29 @@ def validate_compose(compose_path: Path) -> None:
     if re.search(r"(?m)^\s+ports:\s*$", mysql):
         raise ValidationError("MySQL must not publish a host port")
     guacd = compose_service_block(compose, "guacd")
-    ingress = compose_network_block(compose, "fe012-04-poc-operator-ingress")
-    if re.search(r"(?m)^\s+internal:\s*true\s*$", ingress):
-        raise ValidationError("operator ingress must be non-internal so loopback publication is native")
-    if f"name: {POC_INGRESS_NAME}" not in ingress:
-        raise ValidationError("operator ingress must use the v0.5.1 versioned runtime name")
-    for option in (
-        'com.docker.network.bridge.enable_ip_masquerade: "false"',
-        'com.docker.network.bridge.enable_icc: "false"',
-    ):
-        if option not in ingress:
-            raise ValidationError("operator ingress bridge options must disable masquerade and ICC")
-    for service_name, service_text in (("companion", companion), ("guacamole", guacamole)):
-        if "- fe012-04-poc-operator-ingress" not in service_text:
-            raise ValidationError(f"{service_name} must join the operator ingress")
-    for service_name, service_text in (("mysql", mysql), ("guacd", guacd)):
-        if "- fe012-04-poc-operator-ingress" in service_text:
-            raise ValidationError(f"{service_name} must not join the operator ingress")
+    service_blocks = {
+        "mysql": mysql,
+        "guacd": guacd,
+        "companion": companion,
+        "guacamole": guacamole,
+    }
+    for browser_service in ("companion", "guacamole"):
+        network_key = f"fe012-04-poc-{browser_service}-ingress"
+        ingress = compose_network_block(compose, network_key)
+        if re.search(r"(?m)^\s+internal:\s*true\s*$", ingress):
+            raise ValidationError(f"{browser_service} ingress must be non-internal")
+        if f"name: {POC_INGRESS_NAMES[browser_service]}" not in ingress:
+            raise ValidationError(f"{browser_service} ingress runtime name is not exact")
+        for option in (
+            'com.docker.network.bridge.enable_ip_masquerade: "false"',
+            'com.docker.network.bridge.enable_icc: "false"',
+        ):
+            if option not in ingress:
+                raise ValidationError(f"{browser_service} ingress options are not fail-closed")
+        marker = f"- {network_key}"
+        members = {name for name, block in service_blocks.items() if marker in block}
+        if members != {browser_service}:
+            raise ValidationError(f"{browser_service} ingress must have exactly one service member")
     if "fe012-04-poc-rdp-egress" in mysql:
         raise ValidationError("MySQL must not use the RDP egress network")
     if "- fe012-04-poc-extension-control" not in companion or "- fe012-04-poc-extension-control" not in guacamole:

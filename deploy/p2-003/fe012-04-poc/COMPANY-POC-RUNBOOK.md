@@ -67,9 +67,9 @@ storage 或导入 cookie。宿主机受控入口固定先使用 companion 的
 `https://127.0.0.1:8184/guacamole/`；证书的 IP SAN 会让这些入口执行真实 hostname verification。Java 扩展到 companion 的内部请求
 仍固定使用 `https://companion:<port>/...`，不能改成 loopback。
 
-`companion` 与 `guacamole` 额外加入版本化的非 internal `fe012-04-poc-operator-ingress`，只用于
-Docker 把 8443/8184 发布到宿主 `127.0.0.1`；该网络关闭 masquerade 和 ICC，MySQL 与 guacd
-不得加入。`validate.sh` 会在任何宿主 curl 前检查当前 Compose 的精确容器 ID、标签、网络成员和
+`companion` 与 `guacamole` 分别加入版本化的非 internal 单成员 ingress，只用于 Docker 把
+8443/8184 发布到宿主 `127.0.0.1`；两张网络均关闭 masquerade 和 ICC，且不得被两个服务共享。
+MySQL 与 guacd 不得加入。`validate.sh` 会在任何宿主 curl 前检查当前 Compose 的精确容器 ID、标签、网络成员和
 `NetworkSettings.Ports`。不得运行包外代理、手工 `docker network connect` 或用其他 listener
 代替容器原生端口发布。
 

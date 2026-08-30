@@ -408,7 +408,7 @@ try {
 
     Assert-Manifest $stage
     Write-Output 'RESULT: PASS'
-    Write-Output 'REASON: v0.5 fixed ZIP metadata/order, strict text, placeholder-only runtime, complete source, locked schema, deterministic Compose assembly, four tagged-image archive, Manifest and POC JAR verified'
+    Write-Output 'REASON: v0.5.1 verifies native single-member loopback ingress, strict package metadata/text, deterministic Compose assembly, four tagged-image archives, Manifest and POC JAR'
 }
 finally {
     if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }

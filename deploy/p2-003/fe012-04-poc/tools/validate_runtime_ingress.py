@@ -10,17 +10,20 @@ from typing import Any
 
 
 PROJECT = "remote-ops-fe012-04-poc-v0-5-1"
-INGRESS = "remote-ops-fe012-04-poc-v0-5-1-operator-ingress"
+INGRESSES = {
+    "companion": "remote-ops-fe012-04-poc-v0-5-1-companion-ingress",
+    "guacamole": "remote-ops-fe012-04-poc-v0-5-1-guacamole-ingress",
+}
 EXPECTED_NETWORKS = {
     "companion": {
         "remote-ops-fe012-04-poc-v0-5-1-extension-control",
-        INGRESS,
+        INGRESSES["companion"],
     },
     "guacamole": {
         "remote-ops-fe012-04-poc-v0-5-1-guac-backend",
         "remote-ops-fe012-04-poc-v0-5-1-db",
         "remote-ops-fe012-04-poc-v0-5-1-extension-control",
-        INGRESS,
+        INGRESSES["guacamole"],
     },
 }
 
@@ -74,7 +77,8 @@ def _validate_container(
 def validate(
     companion: dict[str, Any],
     guacamole: dict[str, Any],
-    ingress: dict[str, Any],
+    companion_ingress: dict[str, Any],
+    guacamole_ingress: dict[str, Any],
     *,
     companion_id: str,
     guacamole_id: str,
@@ -93,27 +97,34 @@ def validate(
         expected_id=guacamole_id,
         host_port=guacamole_port,
     )
-    if ingress.get("Name") != INGRESS:
-        raise IngressValidationError("operator ingress network name is not versioned and exact")
-    if ingress.get("Internal") is not False:
-        raise IngressValidationError("operator ingress must be non-internal")
-    options = ingress.get("Options")
-    expected_options = {
-        "com.docker.network.bridge.enable_ip_masquerade": "false",
-        "com.docker.network.bridge.enable_icc": "false",
-    }
-    if not isinstance(options, dict) or any(options.get(key) != value for key, value in expected_options.items()):
-        raise IngressValidationError("operator ingress bridge options are not fail-closed")
-    members = ingress.get("Containers")
-    if not isinstance(members, dict) or set(members) != {companion_id, guacamole_id}:
-        raise IngressValidationError("operator ingress must contain exactly the two browser services")
+    for service, ingress, expected_id in (
+        ("companion", companion_ingress, companion_id),
+        ("guacamole", guacamole_ingress, guacamole_id),
+    ):
+        if ingress.get("Name") != INGRESSES[service]:
+            raise IngressValidationError(f"{service} ingress network name is not versioned and exact")
+        if ingress.get("Internal") is not False:
+            raise IngressValidationError(f"{service} ingress must be non-internal")
+        options = ingress.get("Options")
+        expected_options = {
+            "com.docker.network.bridge.enable_ip_masquerade": "false",
+            "com.docker.network.bridge.enable_icc": "false",
+        }
+        if not isinstance(options, dict) or any(
+            options.get(key) != value for key, value in expected_options.items()
+        ):
+            raise IngressValidationError(f"{service} ingress bridge options are not fail-closed")
+        members = ingress.get("Containers")
+        if not isinstance(members, dict) or set(members) != {expected_id}:
+            raise IngressValidationError(f"{service} ingress must contain exactly its browser service")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--companion-inspect", type=Path, required=True)
     parser.add_argument("--guacamole-inspect", type=Path, required=True)
-    parser.add_argument("--ingress-inspect", type=Path, required=True)
+    parser.add_argument("--companion-ingress-inspect", type=Path, required=True)
+    parser.add_argument("--guacamole-ingress-inspect", type=Path, required=True)
     parser.add_argument("--companion-id", required=True)
     parser.add_argument("--guacamole-id", required=True)
     parser.add_argument("--companion-port", type=int, required=True)
@@ -123,7 +134,8 @@ def main() -> int:
         validate(
             _single_record(args.companion_inspect, "companion"),
             _single_record(args.guacamole_inspect, "guacamole"),
-            _single_record(args.ingress_inspect, "operator ingress"),
+            _single_record(args.companion_ingress_inspect, "companion ingress"),
+            _single_record(args.guacamole_ingress_inspect, "guacamole ingress"),
             companion_id=args.companion_id,
             guacamole_id=args.guacamole_id,
             companion_port=args.companion_port,

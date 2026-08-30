@@ -24,12 +24,17 @@ DEF-POC-06 阻断。`companion` 和 `guacamole` 只挂 `internal: true` 网络�
 必须由本次 Compose 的精确容器发布；因此包外代理可以污染烟测。v0.5.0 的原生运行时 PASS 声明
 作废，不得作为 v0.5.1 证据继承。
 
+v0.5.1 首次精确包运行进一步确认：把两个服务同时加入一张 `ICC=false` 入口网会让 Guacamole 对
+`companion` 的解析落到不可达入口路径，导致 handoff 后 token 兑换返回 403。故任务范围在实现中
+收敛为两张单成员入口网；这不是扩大业务范围，而是同时满足原生端口发布与唯一内部控制路径的必要
+拓扑修正。
+
 另有文档缺陷：包外公司 AI 提示词误用了 FE-010 协作字段族。FE-012-04 的权威字段必须是本任务
 第 8 节列出的文件传输字段族。
 
 ## 2. 目标
 
-1. 恢复只服务于宿主 loopback HTTPS 的非 internal operator ingress；
+1. 恢复只服务于宿主 loopback HTTPS 的非 internal 单成员 ingress；
 2. 保持数据库、guacd、扩展控制和 RDP egress 的既有隔离边界；
 3. 在 REST smoke 前证明端口映射属于本次 Compose 的精确 `companion`/`guacamole` 容器；
 4. 防止旧容器、旧网络、宿主代理或其他 listener 伪造烟测 PASS；
@@ -40,10 +45,10 @@ DEF-POC-06 阻断。`companion` 和 `guacamole` 只挂 `internal: true` 网络�
 
 ### 3.1 网络拓扑
 
-- 新增 `fe012-04-poc-operator-ingress` 非 internal bridge；
+- 新增 `fe012-04-poc-companion-ingress` 与 `fe012-04-poc-guacamole-ingress` 两张非 internal bridge；
 - 固定 `com.docker.network.bridge.enable_ip_masquerade=false`；
 - 固定 `com.docker.network.bridge.enable_icc=false`；
-- 仅 `companion` 与 `guacamole` 加入该网络；
+- 每张入口网只包含对应的一个服务，两个浏览器服务不得共享入口网；
 - 两个宿主端口继续只绑定 `127.0.0.1`；
 - `extension-control` 仍是两服务按 `companion` hostname 通信的唯一内部控制路径；
 - MySQL 不加入 ingress/RDP 网络，guacd 不加入 ingress/db/extension-control 网络。
@@ -55,14 +60,14 @@ DEF-POC-06 阻断。`companion` 和 `guacamole` 只挂 `internal: true` 网络�
 - 对 `companion:8443` 和 `guacamole:8443` 检查 `docker inspect` 的宿主绑定分别等于
   `127.0.0.1:${FE012_04_POC_COMPANION_BIND_PORT}` 与
   `127.0.0.1:${FE012_04_POC_BIND_PORT}`；
-- 确认两个容器均加入 operator ingress，且运行时网络 options 与静态合同一致；
+- 确认两个容器分别加入自己的单成员 ingress，且运行时网络 options 与静态合同一致；
 - 该门禁必须在任何 127.0.0.1 curl 前运行；失败立即停止；
 - 门禁不得打印 Token、Cookie、密码、证书或真实 RDP 输入；
 - `deploy.sh` 对四个精确服务使用 `--force-recreate`，不允许旧容器保留额外网络。
 
 ### 3.3 防污染合同
 
-- 静态合同必须在删除 operator ingress、设为 internal、扩大成员、放宽 masquerade/ICC 时变红；
+- 静态合同必须在删除任一 ingress、设为 internal、共享/扩大成员、放宽 masquerade/ICC 时变红；
 - 运行时合同必须在端口未发布、发布到非 loopback、端口由错误容器/进程占用时变红；
 - 精确包验证只能调用包内脚本，不启动或依赖包外代理；
 - 从全新解压目录和 v0.5.1 独立 project/命名卷运行；不得复用 v0.5.0 容器、网络或数据卷。
@@ -88,7 +93,7 @@ DEF-POC-06 阻断。`companion` 和 `guacamole` 只挂 `internal: true` 网络�
 修复前必须有 agent 可运行的确定性红灯，至少覆盖：
 
 1. 当前 v0.5.0 Compose 的两个浏览器服务仅挂 internal 网络；
-2. validator 错误禁止非 internal operator ingress；
+2. validator 错误禁止非 internal 单成员 ingress；
 3. 缺少当前容器端口归属门禁；
 4. 部署没有 `--force-recreate`；
 5. 公司提示词字段与包内模板不一致。
@@ -114,7 +119,7 @@ DEF-POC-06 阻断。`companion` 和 `guacamole` 只挂 `internal: true` 网络�
 
 | ID | 验收项 | 本机 | 精确包 | 公司 |
 | --- | --- | --- | --- | --- |
-| 04B-01 | operator ingress 非 internal、两成员、masquerade/ICC 均关闭 | PENDING | PENDING | PENDING |
+| 04B-01 | 两张 ingress 非 internal、各仅一成员、masquerade/ICC 均关闭 | PENDING | PENDING | PENDING |
 | 04B-02 | 两个 loopback 端口由本次精确容器发布 | PENDING | PENDING | PENDING |
 | 04B-03 | internal-only、错误成员、错误端口归属负向门禁 | PENDING | PENDING | 不适用 |
 | 04B-04 | force-recreate 阻断旧容器/额外网络污染 | PENDING | PENDING | PENDING |

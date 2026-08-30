@@ -102,17 +102,19 @@ def rest_tree_validator() -> str:
 
 
 class AssemblyContractTest(unittest.TestCase):
-    def test_operator_ingress_is_non_internal_and_has_exact_browser_members(self) -> None:
-        ingress = network_block("fe012-04-poc-operator-ingress")
-        self.assertNotRegex(ingress, r"(?m)^\s+internal:\s*true\s*$")
-        self.assertIn('com.docker.network.bridge.enable_ip_masquerade: "false"', ingress)
-        self.assertIn('com.docker.network.bridge.enable_icc: "false"', ingress)
-        members = {
-            name
-            for name in ("mysql", "guacd", "companion", "guacamole")
-            if "- fe012-04-poc-operator-ingress" in service_block(name)
-        }
-        self.assertEqual({"companion", "guacamole"}, members)
+    def test_browser_ingresses_are_non_internal_and_single_member(self) -> None:
+        for service in ("companion", "guacamole"):
+            network_name = f"fe012-04-poc-{service}-ingress"
+            ingress = network_block(network_name)
+            self.assertNotRegex(ingress, r"(?m)^\s+internal:\s*true\s*$")
+            self.assertIn('com.docker.network.bridge.enable_ip_masquerade: "false"', ingress)
+            self.assertIn('com.docker.network.bridge.enable_icc: "false"', ingress)
+            members = {
+                name
+                for name in ("mysql", "guacd", "companion", "guacamole")
+                if f"- {network_name}" in service_block(name)
+            }
+            self.assertEqual({service}, members)
 
     def test_runtime_ingress_gate_owns_ports_before_rest_smoke(self) -> None:
         self.assertTrue(RUNTIME_INGRESS, "runtime ingress ownership gate is required")
@@ -121,7 +123,8 @@ class AssemblyContractTest(unittest.TestCase):
             "compose ps -q guacamole",
             ".NetworkSettings.Ports",
             "127.0.0.1",
-            "fe012-04-poc-operator-ingress",
+            "remote-ops-fe012-04-poc-v0-5-1-companion-ingress",
+            "remote-ops-fe012-04-poc-v0-5-1-guacamole-ingress",
         ):
             self.assertIn(marker, RUNTIME_INGRESS)
         ingress_marker = "assert-runtime-ingress.sh"
@@ -175,7 +178,7 @@ class AssemblyContractTest(unittest.TestCase):
         self.assertIn("- fe012-04-poc-db", mysql)
         self.assertIn("- fe012-04-poc-db", guacamole)
         self.assertNotRegex(mysql, r"(?m)^\s+ports:\s*$")
-        self.assertNotIn("fe012-04-poc-operator-ingress", mysql)
+        self.assertNotIn("-ingress", mysql)
         self.assertNotIn("fe012-04-poc-rdp-egress", mysql)
 
     def test_guacamole_wrapper_translates_mysql_password_file_fail_closed(self) -> None:
@@ -205,8 +208,10 @@ class AssemblyContractTest(unittest.TestCase):
         companion = service_block("companion")
         guacamole = service_block("guacamole")
         self.assertIn("- fe012-04-poc-extension-control", companion)
-        self.assertIn("- fe012-04-poc-operator-ingress", companion)
-        self.assertIn("- fe012-04-poc-operator-ingress", guacamole)
+        self.assertIn("- fe012-04-poc-companion-ingress", companion)
+        self.assertNotIn("- fe012-04-poc-guacamole-ingress", companion)
+        self.assertIn("- fe012-04-poc-guacamole-ingress", guacamole)
+        self.assertNotIn("- fe012-04-poc-companion-ingress", guacamole)
         self.assertIn("fe012-04-poc-extension-control", guacamole)
         self.assertIn("https://companion:", guacamole)
 

@@ -26,15 +26,20 @@ docker inspect "${companion_id}" >"${scratch}/companion.json" \
   || fail 'companion runtime inspect failed'
 docker inspect "${guacamole_id}" >"${scratch}/guacamole.json" \
   || fail 'Guacamole runtime inspect failed'
-docker network inspect remote-ops-fe012-04-poc-v0-5-1-operator-ingress \
-  >"${scratch}/ingress.json" || fail 'operator ingress runtime inspect failed'
+docker network inspect remote-ops-fe012-04-poc-v0-5-1-companion-ingress \
+  >"${scratch}/companion-ingress.json" || fail 'companion ingress runtime inspect failed'
+docker network inspect remote-ops-fe012-04-poc-v0-5-1-guacamole-ingress \
+  >"${scratch}/guacamole-ingress.json" || fail 'Guacamole ingress runtime inspect failed'
 
 # The validator checks .NetworkSettings.Ports, exact Compose labels and exact
-# fe012-04-poc-operator-ingress membership before any 127.0.0.1 smoke request.
+# single-member ingress ownership before any 127.0.0.1 smoke request. Keeping
+# the two host-ingress networks separate preserves extension-control as the
+# only shared companion hostname path.
 python3 "${ROOT_DIR}/tools/validate_runtime_ingress.py" \
   --companion-inspect "${scratch}/companion.json" \
   --guacamole-inspect "${scratch}/guacamole.json" \
-  --ingress-inspect "${scratch}/ingress.json" \
+  --companion-ingress-inspect "${scratch}/companion-ingress.json" \
+  --guacamole-ingress-inspect "${scratch}/guacamole-ingress.json" \
   --companion-id "${companion_id}" \
   --guacamole-id "${guacamole_id}" \
   --companion-port "${companion_port}" \

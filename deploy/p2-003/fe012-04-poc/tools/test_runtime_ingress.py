@@ -37,15 +37,15 @@ def container(service: str, container_id: str, networks: set[str], port: int) ->
     }
 
 
-def ingress() -> dict:
+def ingress(service: str, container_id: str) -> dict:
     return {
-        "Name": MODULE.INGRESS,
+        "Name": MODULE.INGRESSES[service],
         "Internal": False,
         "Options": {
             "com.docker.network.bridge.enable_ip_masquerade": "false",
             "com.docker.network.bridge.enable_icc": "false",
         },
-        "Containers": {COMPANION_ID: {}, GUACAMOLE_ID: {}},
+        "Containers": {container_id: {}},
     }
 
 
@@ -57,13 +57,15 @@ class RuntimeIngressTest(unittest.TestCase):
         self.guacamole = container(
             "guacamole", GUACAMOLE_ID, MODULE.EXPECTED_NETWORKS["guacamole"], 8184
         )
-        self.ingress = ingress()
+        self.companion_ingress = ingress("companion", COMPANION_ID)
+        self.guacamole_ingress = ingress("guacamole", GUACAMOLE_ID)
 
     def validate(self) -> None:
         MODULE.validate(
             self.companion,
             self.guacamole,
-            self.ingress,
+            self.companion_ingress,
+            self.guacamole_ingress,
             companion_id=COMPANION_ID,
             guacamole_id=GUACAMOLE_ID,
             companion_port=8443,
@@ -94,7 +96,7 @@ class RuntimeIngressTest(unittest.TestCase):
             self.validate()
 
     def test_internal_ingress_fails(self) -> None:
-        self.ingress["Internal"] = True
+        self.companion_ingress["Internal"] = True
         with self.assertRaises(MODULE.IngressValidationError):
             self.validate()
 
@@ -105,13 +107,19 @@ class RuntimeIngressTest(unittest.TestCase):
             MODULE.validate(
                 extra_container,
                 self.guacamole,
-                self.ingress,
+                self.companion_ingress,
+                self.guacamole_ingress,
                 companion_id=COMPANION_ID,
                 guacamole_id=GUACAMOLE_ID,
                 companion_port=8443,
                 guacamole_port=8184,
             )
-        self.ingress["Containers"]["c" * 64] = {}
+        self.guacamole_ingress["Containers"]["c" * 64] = {}
+        with self.assertRaises(MODULE.IngressValidationError):
+            self.validate()
+
+    def test_shared_browser_ingress_fails(self) -> None:
+        self.companion_ingress["Containers"][GUACAMOLE_ID] = {}
         with self.assertRaises(MODULE.IngressValidationError):
             self.validate()
 
