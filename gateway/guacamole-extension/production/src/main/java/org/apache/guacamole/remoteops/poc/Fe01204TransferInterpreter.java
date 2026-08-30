@@ -6,8 +6,11 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import org.apache.guacamole.GuacamoleException;
@@ -20,12 +23,22 @@ import org.apache.guacamole.protocol.GuacamoleInstruction;
  */
 final class Fe01204TransferInterpreter {
 
+    private static final String FILESYSTEM_INDEX_MIME =
+            "application/vnd.glyptodon.guacamole.stream-index+json";
+
     private final Fe01204DrivePolicy policy;
     private final Fe01204TransferEventBridge eventBridge;
     private final String leaseId;
     private final String operatorId;
     private final ConcurrentMap<String, TransferState> transfers =
             new ConcurrentHashMap<String, TransferState>();
+    /**
+     * Filesystem index streams are protocol metadata, not file transfers. The
+     * socket identity is part of the key so a stream id from another tunnel
+     * can never consume or terminate this tunnel's metadata state.
+     */
+    private final Map<Fe01204TransferSocket, Map<String, MetadataState>> metadataStreams =
+            new IdentityHashMap<Fe01204TransferSocket, Map<String, MetadataState>>();
     private final Object gate = new Object();
 
     Fe01204TransferInterpreter(Fe01204DrivePolicy policy,
@@ -67,7 +80,9 @@ final class Fe01204TransferInterpreter {
         }
         else if ("ack".equals(opcode)) {
             requireArgumentsExact(args, 3, "ack");
-            acknowledgeDownload(socket, args.get(0), parseStatus(args.get(2), "ack code"));
+            int status = parseStatus(args.get(2), "ack code");
+            if (!acknowledgeMetadata(socket, args.get(0), status))
+                acknowledgeDownload(socket, args.get(0), status);
         }
     }
 
@@ -80,17 +95,27 @@ final class Fe01204TransferInterpreter {
             requireArgumentsExact(args, 4, "body");
             // Guacamole body is object, stream, mimetype, name.  The object
             // token is retained on state; stream is the second argument.
+            if (FILESYSTEM_INDEX_MIME.equals(args.get(2)))
+                startMetadata(socket, args.get(1), args.get(0), args.get(3));
+            else
+                startTransfer(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD,
+                        args.get(1), args.get(0), safeDownloadFilename(args.get(3)), "body");
+        }
+        else if ("file".equals(opcode)) {
+            requireArgumentsExact(args, 3, "file");
             startTransfer(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD,
-                    args.get(1), args.get(0), args.get(3), "body");
+                    args.get(0), null, safeDownloadFilename(args.get(2)), "file");
         }
         else if ("blob".equals(opcode)) {
             requireArgumentsExact(args, 2, "blob");
-            addBlob(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD,
-                    args.get(0), args.get(1));
+            if (!consumeMetadataBlob(socket, args.get(0)))
+                addBlob(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD,
+                        args.get(0), args.get(1));
         }
         else if ("end".equals(opcode)) {
             requireArgumentsExact(args, 1, "end");
-            completeDownload(socket, args.get(0));
+            if (!completeMetadata(socket, args.get(0)))
+                completeDownload(socket, args.get(0));
         }
         else if ("ack".equals(opcode)) {
             requireArgumentsExact(args, 3, "ack");
@@ -100,10 +125,16 @@ final class Fe01204TransferInterpreter {
             if (args == null || (args.size() != 2 && args.size() != 3))
                 throw new GuacamoleException("Invalid error instruction");
             if (args.size() == 2)
-                failAll("GUAC_ERROR_" + parseStatus(args.get(1), "error code"));
-            else
-                failAnyDirection(socket, args.get(0),
-                        "GUAC_ERROR_" + parseStatus(args.get(2), "error code"));
+                {
+                    clearMetadata();
+                    failAll("GUAC_ERROR_" + parseStatus(args.get(1), "error code"));
+                }
+            else {
+                String stream = streamId(args.get(0));
+                if (!removeMetadata(socket, stream))
+                    failAnyDirection(socket, stream,
+                            "GUAC_ERROR_" + parseStatus(args.get(2), "error code"));
+            }
         }
     }
 
@@ -111,6 +142,7 @@ final class Fe01204TransferInterpreter {
         String safeReason = cancelReason(reason);
         List<TransferState> cancelled = new ArrayList<TransferState>();
         synchronized (gate) {
+            metadataStreams.remove(socket);
             for (TransferState state : transfers.values()) {
                 if (state.socket == socket && transfers.remove(state.key, state)) {
                     state.terminal = true;
@@ -174,6 +206,75 @@ final class Fe01204TransferInterpreter {
                 throw new GuacamoleException("TRANSFER_START_AUDIT_FAILED", exception);
             }
             transfers.put(state.key, state);
+        }
+    }
+
+    private void startMetadata(Fe01204TransferSocket socket, String streamValue,
+            String objectValue, String path) throws GuacamoleException {
+        String stream = streamId(streamValue);
+        String object = objectId(objectValue);
+        validateMetadataPath(path);
+        synchronized (gate) {
+            if (transfers.containsKey(key(Fe01204TransferEventBridge.Direction.UPLOAD, stream))
+                    || transfers.containsKey(key(
+                            Fe01204TransferEventBridge.Direction.DOWNLOAD, stream)))
+                throw new GuacamoleException("FILE_TRANSFER_STREAM_BUSY");
+            Map<String, MetadataState> socketStreams = metadataStreams.get(socket);
+            if (socketStreams == null) {
+                socketStreams = new HashMap<String, MetadataState>();
+                metadataStreams.put(socket, socketStreams);
+            }
+            if (socketStreams.containsKey(stream))
+                throw new GuacamoleException("FILE_TRANSFER_STREAM_BUSY");
+            socketStreams.put(stream, new MetadataState(stream, object, path));
+        }
+    }
+
+    private boolean consumeMetadataBlob(Fe01204TransferSocket socket, String streamValue)
+            throws GuacamoleException {
+        String stream = streamId(streamValue);
+        synchronized (gate) {
+            Map<String, MetadataState> socketStreams = metadataStreams.get(socket);
+            return socketStreams != null && socketStreams.containsKey(stream);
+        }
+    }
+
+    private boolean completeMetadata(Fe01204TransferSocket socket, String streamValue)
+            throws GuacamoleException {
+        String stream = streamId(streamValue);
+        return removeMetadata(socket, stream);
+    }
+
+    private boolean acknowledgeMetadata(Fe01204TransferSocket socket, String streamValue,
+            int status) throws GuacamoleException {
+        String stream = streamId(streamValue);
+        synchronized (gate) {
+            Map<String, MetadataState> socketStreams = metadataStreams.get(socket);
+            if (socketStreams == null || !socketStreams.containsKey(stream))
+                return false;
+            if (status != 0) {
+                socketStreams.remove(stream);
+                if (socketStreams.isEmpty())
+                    metadataStreams.remove(socket);
+            }
+            return true;
+        }
+    }
+
+    private boolean removeMetadata(Fe01204TransferSocket socket, String stream) {
+        synchronized (gate) {
+            Map<String, MetadataState> socketStreams = metadataStreams.get(socket);
+            if (socketStreams == null || socketStreams.remove(stream) == null)
+                return false;
+            if (socketStreams.isEmpty())
+                metadataStreams.remove(socket);
+            return true;
+        }
+    }
+
+    private void clearMetadata() {
+        synchronized (gate) {
+            metadataStreams.clear();
         }
     }
 
@@ -340,6 +441,62 @@ final class Fe01204TransferInterpreter {
             throw failure;
     }
 
+    private static String safeDownloadFilename(String objectPath) throws GuacamoleException {
+        if (objectPath == null || objectPath.length() == 0 || objectPath.length() > 4096)
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        if (objectPath.indexOf('\\') >= 0 || objectPath.indexOf('\0') >= 0)
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        String[] segments = objectPath.split("/", -1);
+        int first = objectPath.charAt(0) == '/' ? 1 : 0;
+        if (first == segments.length)
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        String leaf = null;
+        for (int index = first; index < segments.length; index++) {
+            String segment = segments[index];
+            validatePathSegment(segment, "FILE_TRANSFER_FILENAME_INVALID");
+            leaf = segment;
+        }
+        if (leaf == null)
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        // Only the leaf is used to derive the local transfer context. The
+        // object path is never passed to a filesystem writer.
+        validateFilename(leaf);
+        return leaf;
+    }
+
+    private static void validateMetadataPath(String path) throws GuacamoleException {
+        if (path == null || path.length() == 0 || path.length() > 4096)
+            throw new GuacamoleException("FILE_TRANSFER_METADATA_PATH_INVALID");
+        if ("/".equals(path))
+            return;
+        if (path.indexOf('\\') >= 0 || path.indexOf('\0') >= 0)
+            throw new GuacamoleException("FILE_TRANSFER_METADATA_PATH_INVALID");
+        String[] segments = path.split("/", -1);
+        int first = path.charAt(0) == '/' ? 1 : 0;
+        if (first == segments.length)
+            throw new GuacamoleException("FILE_TRANSFER_METADATA_PATH_INVALID");
+        for (int index = first; index < segments.length; index++) {
+            String segment = segments[index];
+            validatePathSegment(segment, "FILE_TRANSFER_METADATA_PATH_INVALID");
+        }
+    }
+
+    private static void validatePathSegment(String segment, String error)
+            throws GuacamoleException {
+        if (segment == null || segment.length() == 0 || segment.length() > 255
+                || segment.trim().isEmpty() || ".".equals(segment) || "..".equals(segment)
+                || segment.endsWith(" ") || segment.endsWith("."))
+            throw new GuacamoleException(error);
+        for (int index = 0; index < segment.length(); index++) {
+            char character = segment.charAt(index);
+            if (Character.isISOControl(character) || character == 0x7f
+                    || character == '\\' || character == ':' || character == '"'
+                    || character == '*' || character == '?' || character == '<'
+                    || character == '>' || character == '|')
+                throw new GuacamoleException(error);
+        }
+    }
+
     private void failState(TransferState state, String reason) throws GuacamoleException {
         try {
             eventBridge.fail(state.context, reason);
@@ -491,6 +648,18 @@ final class Fe01204TransferInterpreter {
 
         String getObjectId() {
             return objectId;
+        }
+    }
+
+    private static final class MetadataState {
+        private final String streamId;
+        private final String objectId;
+        private final String path;
+
+        private MetadataState(String streamId, String objectId, String path) {
+            this.streamId = streamId;
+            this.objectId = objectId;
+            this.path = path;
         }
     }
 }

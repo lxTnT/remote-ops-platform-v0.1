@@ -10,8 +10,10 @@
   `runtime/extension/remote-ops-fe012-04-poc.jar`；默认 Maven JAR 排除 POC classes 和
   `guac-manifest-fe012-04-poc.json`，profile JAR 才在根 `guac-manifest.json` 注册 POC provider。
 - `Connection.connect()` 返回的 tunnel socket 由 POC decorator 接入，按 Guacamole
-  reader/writer 协议精确解释 put/file/blob/end、ack/error，并保持 RDP tunnel 与文件流状态分离。
-  Java 测试覆盖方向、并发、审计 fail-closed、取消和失败竞态；公司现场 12 字段仍不由本机测试代填。
+  reader/writer 协议精确解释 put/file/body/blob/end、ack/error，并保持 RDP tunnel 与文件流状态分离。
+  filesystem index MIME 的根/嵌套 `body/blob/end` 透明通过，不进入传输审计、方向占用或 kill-switch；
+  server `body`/`file` 才进入受控下载状态机并只使用安全叶子名。Java 测试覆盖方向、并发、审计
+  fail-closed、取消、元数据生命周期和失败竞态；公司现场 12 字段仍不由本机测试代填。
 - companion 是隔离 HTTPS POC 服务：`/v1/browser/handoff` 设置 HttpOnly/Secure/SameSite=Strict
   的一次性 cookie，`/v1/extension/redeem` 返回合成租约和 drive 参数，`/v1/policy` 支持
   `NO_FILE`、`UPLOAD_ONLY`、`DOWNLOAD_ONLY`、`BOTH`，`/v1/audit` 与 `/v1/kill-switch` 为
@@ -45,7 +47,7 @@ docker compose --env-file deploy/p2-003/fe012-04-poc/.env.example `
   -f deploy/p2-003/fe012-04-poc/docker-compose.yml config
 ```
 
-临时包只能由 `tools/build-poc-package.ps1` 生成，名称必须为 v0.5.1 的
+临时包只能由 `tools/build-poc-package.ps1` 生成，名称必须为 v0.5.2 的
 `POC-NON-DELIVERY` 包，并通过 `tools/validate-poc-package.ps1`。builder 会从当前干净 Git
 HEAD 建立固定提交 archive，使用 digest 固定的 Maven/Python 输入构建并绑定 JAR/companion
 image，携带锁定的 Guacamole 1.6 MySQL schema，最后再次确认 HEAD 未变化且 worktree 干净。

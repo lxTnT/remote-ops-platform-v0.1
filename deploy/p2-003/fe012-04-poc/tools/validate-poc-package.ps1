@@ -8,8 +8,8 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'validate-pending-contract.ps1')
 $package = (Resolve-Path -LiteralPath $PackagePath).Path
 if ([IO.Path]::GetExtension($package) -ne '.zip') { throw 'POC package must be a ZIP' }
-if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY-v0\.5\.1') {
-    throw 'POC package must be the v0.5.1 POC-NON-DELIVERY package'
+if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY-v0\.5\.2') {
+    throw 'POC package must be the v0.5.2 POC-NON-DELIVERY package'
 }
 
 Add-Type -AssemblyName System.IO.Compression
@@ -268,6 +268,25 @@ try {
     }
     if ($envText -match '(?i)POC-FIXTURE|synthetic\.invalid|CHANGE-ME') { Fail '.env.example contains fixture input' }
 
+    $prepareText = Get-Content -Raw -LiteralPath (Join-Path $stage 'scripts/prepare.sh')
+    $securityMarker = "printf 'connection.poc-connection.parameter.security=nla\n'"
+    $ignoreCertMarker = "printf 'connection.poc-connection.parameter.ignore-cert=true\n'"
+    if ([regex]::Matches($prepareText, [regex]::Escape($securityMarker)).Count -ne 1) {
+        Fail 'prepare.sh must emit exactly one locked security=nla catalog line'
+    }
+    if ([regex]::Matches($prepareText, [regex]::Escape($ignoreCertMarker)).Count -ne 1) {
+        Fail 'prepare.sh must emit exactly one locked ignore-cert=true catalog line'
+    }
+    $preflightText = Get-Content -Raw -LiteralPath (Join-Path $stage 'scripts/preflight.sh')
+    foreach ($catalogLine in @(
+        'connection.poc-connection.parameter.security=nla',
+        'connection.poc-connection.parameter.ignore-cert=true'
+    )) {
+        if ($preflightText -notmatch [regex]::Escape($catalogLine)) {
+            Fail "preflight.sh is missing the locked catalog contract: $catalogLine"
+        }
+    }
+
     foreach ($path in @('runtime/catalog', 'runtime/secrets', 'runtime/ca', 'runtime/audit', 'runtime/transfer', 'runtime/input')) {
         $directory = Join-Path $stage ($path -replace '/', '\')
         foreach ($file in @(Get-ChildItem -LiteralPath $directory -File)) {
@@ -300,8 +319,8 @@ try {
     finally { $jar.Dispose() }
     $imageManifestPath = Join-Path $stage 'images/IMAGE-MANIFEST.txt'
     $imageManifest = Decode-Utf8 ([IO.File]::ReadAllBytes($imageManifestPath)) 'images/IMAGE-MANIFEST.txt' $true
-    if ($imageManifest -notmatch '(?m)^format=fe012-04-poc-image-manifest-v0\.5\.1$') {
-        Fail 'IMAGE-MANIFEST format is not v0.5.1'
+    if ($imageManifest -notmatch '(?m)^format=fe012-04-poc-image-manifest-v0\.5\.2$') {
+        Fail 'IMAGE-MANIFEST format is not v0.5.2'
     }
     if ($imageManifest -notmatch '(?m)^archive-format=canonical-docker-save-v1$') {
         Fail 'runtime image archive format is not canonical-docker-save-v1'
@@ -408,7 +427,7 @@ try {
 
     Assert-Manifest $stage
     Write-Output 'RESULT: PASS'
-    Write-Output 'REASON: v0.5.1 verifies native single-member loopback ingress, strict package metadata/text, deterministic Compose assembly, four tagged-image archives, Manifest and POC JAR'
+    Write-Output 'REASON: v0.5.2 verifies filesystem metadata routing, locked NLA catalog parameters, native single-member loopback ingress, strict package metadata/text, deterministic Compose assembly, four tagged-image archives, Manifest and POC JAR'
 }
 finally {
     if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }

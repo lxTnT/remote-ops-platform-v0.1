@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Fast, red-capable tests for the FE012-04B POC assembly contract.
+"""Fast, red-capable tests for the FE012-04C POC assembly contract.
 
 These tests intentionally inspect the package inputs rather than starting
-Docker.  They are the quick gate that catches the five v0.4 assembly defects
+Docker.  They are the quick gate that catches package assembly defects
 before a candidate package is built.  The runtime Compose smoke test remains
 the authoritative executable gate when Docker is available.
 """
@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
 ENTRYPOINT = (ROOT / "scripts/guacamole-entrypoint.sh").read_text(encoding="utf-8")
 COMMON = (ROOT / "scripts/common.sh").read_text(encoding="utf-8")
+PREPARE = (ROOT / "scripts/prepare.sh").read_text(encoding="utf-8")
+PREFLIGHT = (ROOT / "scripts/preflight.sh").read_text(encoding="utf-8")
 VALIDATE = (ROOT / "scripts/validate.sh").read_text(encoding="utf-8")
 REST_SMOKE = (ROOT / "scripts/smoke-rest-tree.sh").read_text(encoding="utf-8")
 DEPLOY = (ROOT / "scripts/deploy.sh").read_text(encoding="utf-8")
@@ -60,6 +62,9 @@ PACKAGED_CONNECTION = (
 CONNECTION = (SOURCE_CONNECTION if SOURCE_CONNECTION.is_file() else PACKAGED_CONNECTION).read_text(
     encoding="utf-8"
 )
+
+sys.path.insert(0, str(ROOT / "validator"))
+from fe012_04_validator import ValidationError, validate_catalog_contract
 
 
 def service_block(name: str) -> str:
@@ -123,8 +128,8 @@ class AssemblyContractTest(unittest.TestCase):
             "compose ps -q guacamole",
             ".NetworkSettings.Ports",
             "127.0.0.1",
-            "remote-ops-fe012-04-poc-v0-5-1-companion-ingress",
-            "remote-ops-fe012-04-poc-v0-5-1-guacamole-ingress",
+            "remote-ops-fe012-04-poc-v0-5-2-companion-ingress",
+            "remote-ops-fe012-04-poc-v0-5-2-guacamole-ingress",
         ):
             self.assertIn(marker, RUNTIME_INGRESS)
         ingress_marker = "assert-runtime-ingress.sh"
@@ -202,7 +207,7 @@ class AssemblyContractTest(unittest.TestCase):
         mysql = service_block("mysql")
         self.assertIn("/docker-entrypoint-initdb.d/01-guacamole-schema.sql", mysql)
         self.assertRegex(mysql, r"(?m)^\s+read_only:\s*true\s*$")
-        self.assertIn("remote-ops-fe012-04-poc-v0-5-1-mysql-data", COMPOSE)
+        self.assertIn("remote-ops-fe012-04-poc-v0-5-2-mysql-data", COMPOSE)
 
     def test_companion_has_one_deterministic_internal_hostname_path(self) -> None:
         companion = service_block("companion")
@@ -384,8 +389,35 @@ class AssemblyContractTest(unittest.TestCase):
         ):
             self.assertIn(marker, text, f"{label} must include the runtime assembly smoke script")
 
-    def test_runbook_cleanup_uses_versioned_v051_resources(self) -> None:
-        self.assertIn("remote-ops-fe012-04-poc-v0-5-1", RUNBOOK)
+    def test_catalog_security_contract_is_fixed_and_mutation_safe(self) -> None:
+        security_line = "connection.poc-connection.parameter.security=nla"
+        ignore_cert_line = "connection.poc-connection.parameter.ignore-cert=true"
+        self.assertEqual(1, PREPARE.count("printf '" + security_line + "\\n'"))
+        self.assertEqual(1, PREPARE.count("printf '" + ignore_cert_line + "\\n'"))
+        self.assertIn("security_count=", PREFLIGHT)
+        self.assertIn("ignore_cert_count=", PREFLIGHT)
+        self.assertIn(security_line, PREFLIGHT)
+        self.assertIn(ignore_cert_line, PREFLIGHT)
+        valid = "\n".join(
+            [
+                "connection.poc-connection.protocol=rdp",
+                security_line,
+                ignore_cert_line,
+                "connection.poc-connection.parameter.guacd-host=guacd",
+            ]
+        )
+        validate_catalog_contract(valid)
+        for mutated in (
+            valid.replace(security_line, "connection.poc-connection.parameter.security=rdp"),
+            valid + "\n" + security_line,
+            valid.replace(ignore_cert_line, "connection.poc-connection.parameter.ignore-cert=false"),
+            valid + "\n" + ignore_cert_line,
+        ):
+            with self.assertRaises(ValidationError):
+                validate_catalog_contract(mutated)
+
+    def test_runbook_cleanup_uses_versioned_v052_resources(self) -> None:
+        self.assertIn("remote-ops-fe012-04-poc-v0-5-2", RUNBOOK)
         self.assertNotIn(
             "只操作显式 `remote-ops-fe012-04-poc` Compose 资源",
             RUNBOOK,

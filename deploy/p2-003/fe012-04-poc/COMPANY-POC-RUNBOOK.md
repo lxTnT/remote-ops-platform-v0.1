@@ -8,7 +8,7 @@ secret/CA；禁止医院 VPN、生产工作空间、正式 JAR、真实目标或
 
 ## 0. 校验包和目录
 
-在公司工作机的新目录中执行，包名、SHA 和包内容任一不匹配都立即停止。v0.5.1 使用全新的
+在公司工作机的新目录中执行，包名、SHA 和包内容任一不匹配都立即停止。v0.5.2 使用全新的
 Compose project 和 MySQL volume 名称，不能复用 v0.4.0 的现场目录或卷：
 
 ```bash
@@ -47,6 +47,13 @@ companion-key.pem 与 guacamole-key.pem 为相同 SAN 证书对应的独立 0600
 归属 companion/guacd UID 与 Guacamole UID，并且只读挂载。若预检发现 symlink、root escape、绝对路径、
 缺失离线镜像或 lease 权限不符，停止。ZIP 本身不包含这些 secret、CA、真实 input 或 catalog。
 
+FE-012-04C 的 `prepare.sh` 会在每次生成 catalog 时固定写入且只写入一次
+`connection.poc-connection.parameter.security=nla` 与
+`connection.poc-connection.parameter.ignore-cert=true`。前者不得降级；后者是 D-054
+限定给本次隔离测试 VM、TEST/DEDICATED 和最小权限账号的短期证书例外。禁止手工编辑 catalog
+或复制该例外到医院、预生产、生产或正式 FE012-05；`preflight.sh` 与运行时 validator
+会对缺失、重复或放宽值 fail-closed。
+
 `validate.sh` 的 `LOCAL_CONTRACT_*` 只表示本机结构合同；公司 12 字段（包括 `POC_RESULT`）
 默认并且在没有现场脱敏证据时全部为 `PENDING`。本机 Maven/Python/fixture PASS 不能替代
 Windows/Guacamole 现场结果。
@@ -73,9 +80,9 @@ MySQL 与 guacd 不得加入。`validate.sh` 会在任何宿主 curl 前检查�
 `NetworkSettings.Ports`。不得运行包外代理、手工 `docker network connect` 或用其他 listener
 代替容器原生端口发布。
 
-v0.5.1 的 MySQL 只加入 `fe012-04-poc-db`，不发布宿主机端口；Guacamole 同时通过该隔离
+v0.5.2 的 MySQL 只加入 `fe012-04-poc-db`，不发布宿主机端口；Guacamole 同时通过该隔离
 db 网络访问 MySQL，并通过唯一的 `fe012-04-poc-extension-control` 网络访问 companion。
-首次使用全新的 v0.5.1 volume 时，MySQL 由包内锁定的 Guacamole 1.6 schema 自动初始化，
+首次使用全新的 v0.5.2 volume 时，MySQL 由包内锁定的 Guacamole 1.6 schema 自动初始化，
 不得执行现场手工 SQL 或 `docker network connect`。Guacamole wrapper 会把
 `/run/secrets/mysql_password` 安全翻译为官方镜像识别的 `MYSQL_PASSWORD`，缺失、空值、
 多行或控制字符均 fail-closed。
@@ -146,6 +153,12 @@ sudo bash scripts/cleanup-leases.sh "$lease_id"
 | `DOWNLOAD_ONLY` | 关 | 开 | 仅下载 |
 | `BOTH` | 开 | 开 | 两方向均可 |
 
+在 Windows 虚拟盘矩阵开始时，先浏览根目录和至少一个嵌套目录，确认 filesystem index 的
+`body/blob/end` 原样通过、不会产生上传/下载审计或占用传输额度，且 RDP tunnel 不断开；随后
+再下载真实文件并确认 server `body`/`file` 的事件只记录安全叶子名。目录对象不是文件，不能
+被当作失败下载或写入路径。若根目录浏览仍触发 `FILE_TRANSFER_FILENAME_INVALID`，立即停止，
+不得手工修改 JAR、catalog 或网络绕行。
+
 每个方向只允许一个活动传输；第二个必须稳定拒绝。对活动上传和下载各演练一次 kill-switch：
 文件流应产生方向正确的取消/失败结果并拒绝后续 blob/end，RDP tunnel 仍可用。开始审计写入
 失败时，首条文件指令不得转发，但 RDP 不得关闭。准确事件必须来自 Guacamole 协议 decorator
@@ -173,6 +186,6 @@ bash scripts/rollback.sh --stop
 sudo env CONFIRM_FE012_04_REMOVE_DATA=REMOVE-FE012-04-POC-DATA bash scripts/rollback.sh --remove-data
 ```
 
-脚本只操作显式 `remote-ops-fe012-04-poc-v0-5-1` Compose project 对应的 POC 资源（包括
-`remote-ops-fe012-04-poc-v0-5-1-mysql-data` volume）和包内 runtime；禁止 `docker system prune`、
+脚本只操作显式 `remote-ops-fe012-04-poc-v0-5-2` Compose project 对应的 POC 资源（包括
+`remote-ops-fe012-04-poc-v0-5-2-mysql-data` volume）和包内 runtime；禁止 `docker system prune`、
 宽泛 `docker network/volume rm` 或宽泛目录删除。清理结果不能证明正式 RDP、租约或文件传输已完成。

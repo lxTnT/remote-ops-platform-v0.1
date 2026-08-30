@@ -10,8 +10,8 @@ $repoRoot = (Resolve-Path -LiteralPath (Join-Path $pocRoot '..\..\..')).Path
 $productionRelative = 'gateway\guacamole-extension\production'
 $jarName = 'remote-ops-fe012-04-poc.jar'
 # Earlier candidates are retained only as historical context; this builder
-# emits the repaired v0.5.1 non-delivery candidate below.
-$zipName = 'FE-012-04-POC-NON-DELIVERY-v0.5.1.zip'
+# emits the FE-012-04C v0.5.2 non-delivery candidate below.
+$zipName = 'FE-012-04-POC-NON-DELIVERY-v0.5.2.zip'
 $mavenImage = 'maven:3.9-eclipse-temurin-8@sha256:b595d84453cef0567168b65c0566743114a6a47d2ad7e7a712a20cf4f4555fd4'
 $pythonImage = 'python:3.12-alpine@sha256:d09d15e60962ca365d1cd544a48773bac9d33f2fb1b00f2aa0deec78ade7dc31'
 $guacamoleImage = 'guacamole/guacamole:1.6.0@sha256:f344085e618bb05e22b964b0208dbd06d3468275bac70206f93805245e067b40'
@@ -20,7 +20,7 @@ $mysqlImage = 'mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86
 $guacamoleExportTag = 'guacamole/guacamole:1.6.0'
 $guacdExportTag = 'guacamole/guacd:1.6.0'
 $mysqlExportTag = 'mysql:8.0'
-$companionImageName = 'remote-ops-fe012-04-poc-companion:v0.5.1'
+$companionImageName = 'remote-ops-fe012-04-poc-companion:v0.5.2'
 $lf = [string][char]10
 
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
@@ -447,7 +447,7 @@ try {
     Copy-BinaryEntry $canonicalImageTarTwo $imageTar
     $imageTarHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $imageTar).Hash.ToLowerInvariant()
     $imageManifest = @(
-        'format=fe012-04-poc-image-manifest-v0.5.1',
+        'format=fe012-04-poc-image-manifest-v0.5.2',
         'archive-format=canonical-docker-save-v1',
         'runtime-image-count=4',
         'reproducibility=two-no-cache-companion-builds-and-two-canonical-staging-archives',

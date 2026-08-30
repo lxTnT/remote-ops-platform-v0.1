@@ -40,6 +40,367 @@ public final class Fe01204TransferProtocolRegressionTest {
             "/transfer/0123456789abcdef0123456789abcdef";
     private static final String DIGEST =
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    private static final String FILESYSTEM_INDEX_MIME =
+            "application/vnd.glyptodon.guacamole.stream-index+json";
+
+    @Test
+    public void filesystemRootIndexStreamPassesThroughWithoutTransferState() throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit);
+        MemorySocket raw = raw(
+                new GuacamoleInstruction("body", "object-root", "21", FILESYSTEM_INDEX_MIME, "/"),
+                new GuacamoleInstruction("blob", "21", "e30="),
+                new GuacamoleInstruction("end", "21"));
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        try {
+            GuacamoleReader reader = tunnel.getSocket().getReader();
+            GuacamoleInstruction body = reader.readInstruction();
+            Assert.assertEquals("body", body.getOpcode());
+            Assert.assertEquals(
+                    Arrays.asList("object-root", "21", FILESYSTEM_INDEX_MIME, "/"),
+                    body.getArgs());
+            GuacamoleInstruction blob = reader.readInstruction();
+            Assert.assertEquals("blob", blob.getOpcode());
+            Assert.assertEquals(Arrays.asList("21", "e30="), blob.getArgs());
+            GuacamoleInstruction end = reader.readInstruction();
+            Assert.assertEquals("end", end.getOpcode());
+            Assert.assertEquals(Collections.singletonList("21"), end.getArgs());
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertTrue(raw.isOpen());
+            Assert.assertTrue(tunnel.isOpen());
+            Assert.assertTrue("filesystem metadata must not create audit events",
+                    audit.events.isEmpty());
+        }
+        finally {
+            tunnel.close();
+        }
+    }
+
+    @Test
+    public void nestedIndexStreamIsTransparentAndStreamCanBeReusedForDownload()
+            throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit);
+        MemorySocket raw = raw(
+                new GuacamoleInstruction("body", "object-dir", "22", FILESYSTEM_INDEX_MIME,
+                        "/nested/dir"),
+                new GuacamoleInstruction("blob", "22", "not-base64"),
+                new GuacamoleInstruction("end", "22"),
+                new GuacamoleInstruction("body", "object-file", "22", "text/plain",
+                        "/nested/dir/report.txt"),
+                new GuacamoleInstruction("blob", "22", "aGk="),
+                new GuacamoleInstruction("end", "22"));
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        try {
+            GuacamoleReader reader = tunnel.getSocket().getReader();
+            reader.readInstruction();
+            reader.readInstruction();
+            reader.readInstruction();
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertTrue("metadata must not emit audit events", audit.events.isEmpty());
+
+            reader.readInstruction();
+            Assert.assertEquals(1, protocol.activeTransferCount());
+            reader.readInstruction();
+            reader.readInstruction();
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertEquals(2, audit.events.size());
+            Assert.assertEquals(Fe01204TransferEventBridge.EventKind.COMPLETE,
+                    audit.events.get(1).getKind());
+            Assert.assertEquals(2L, audit.events.get(1).getByteCount());
+        }
+        finally {
+            tunnel.close();
+        }
+    }
+
+    @Test
+    public void metadataErrorAndCancelCleanStateWithoutTransferSideEffects() throws Exception {
+        RecordingAuditStore errorAudit = new RecordingAuditStore();
+        Fe01204TransferProtocol errorProtocol = protocol(errorAudit);
+        MemorySocket errorRaw = raw(
+                new GuacamoleInstruction("body", "object-error", "23", FILESYSTEM_INDEX_MIME,
+                        "/nested"),
+                new GuacamoleInstruction("error", "23", "metadata-failed", "19"),
+                new GuacamoleInstruction("body", "object-file", "23", "text/plain",
+                        "after-error.txt"),
+                new GuacamoleInstruction("end", "23"));
+        GuacamoleTunnel errorTunnel = connect(errorProtocol, errorRaw);
+        try {
+            GuacamoleReader reader = errorTunnel.getSocket().getReader();
+            reader.readInstruction();
+            reader.readInstruction();
+            reader.readInstruction();
+            Assert.assertEquals(1, errorProtocol.activeTransferCount());
+            reader.readInstruction();
+            Assert.assertEquals(0, errorProtocol.activeTransferCount());
+            Assert.assertEquals(2, errorAudit.events.size());
+        }
+        finally {
+            errorTunnel.close();
+        }
+
+        RecordingAuditStore cancelAudit = new RecordingAuditStore();
+        Fe01204TransferProtocol cancelProtocol = protocol(cancelAudit);
+        MemorySocket cancelRaw = raw(
+                new GuacamoleInstruction("body", "object-cancel", "24", FILESYSTEM_INDEX_MIME,
+                        "/nested"),
+                new GuacamoleInstruction("blob", "24", "e30="),
+                new GuacamoleInstruction("end", "24"));
+        GuacamoleTunnel cancelTunnel = connect(cancelProtocol, cancelRaw);
+        try {
+            GuacamoleReader reader = cancelTunnel.getSocket().getReader();
+            reader.readInstruction();
+            int writesBeforeCancel = cancelRaw.writes.size();
+            cancelProtocol.cancelAll("operator-kill");
+            Assert.assertEquals(0, cancelProtocol.activeTransferCount());
+            Assert.assertEquals(writesBeforeCancel, cancelRaw.writes.size());
+            try {
+                reader.readInstruction();
+                Assert.fail("metadata blob after cancel must not enter download state");
+            }
+            catch (GuacamoleException expected) {
+                Assert.assertEquals("FILE_TRANSFER_STREAM_NOT_STARTED", expected.getMessage());
+            }
+            Assert.assertTrue(cancelRaw.isOpen());
+            Assert.assertTrue(cancelAudit.events.isEmpty());
+        }
+        finally {
+            cancelTunnel.close();
+        }
+    }
+
+    @Test
+    public void metadataAckPassesThroughAndFailureReleasesStreamForReuse() throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit);
+        MemorySocket raw = raw(
+                new GuacamoleInstruction("body", "object-root", "24",
+                        FILESYSTEM_INDEX_MIME, "/nested"));
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        try {
+            Assert.assertEquals("body", tunnel.getSocket().getReader()
+                    .readInstruction().getOpcode());
+            tunnel.getSocket().getWriter().writeInstruction(
+                    new GuacamoleInstruction("ack", "24", "metadata rejected", "19"));
+
+            raw.reads.add(new GuacamoleInstruction("body", "object-root", "24",
+                    "application/octet-stream", "/nested/report.txt"));
+            raw.reads.add(new GuacamoleInstruction("blob", "24", "YQ=="));
+            raw.reads.add(new GuacamoleInstruction("end", "24"));
+            Assert.assertEquals("body", tunnel.getSocket().getReader()
+                    .readInstruction().getOpcode());
+            Assert.assertEquals("blob", tunnel.getSocket().getReader()
+                    .readInstruction().getOpcode());
+            Assert.assertEquals("end", tunnel.getSocket().getReader()
+                    .readInstruction().getOpcode());
+            tunnel.getSocket().getWriter().writeInstruction(
+                    new GuacamoleInstruction("ack", "24", "ok", "0"));
+
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertTrue(raw.isOpen());
+            Assert.assertEquals(2, audit.events.size());
+            Assert.assertEquals(Fe01204TransferEventBridge.EventKind.START,
+                    audit.events.get(0).getKind());
+            Assert.assertEquals(Fe01204TransferEventBridge.EventKind.COMPLETE,
+                    audit.events.get(1).getKind());
+        }
+        finally {
+            tunnel.close();
+        }
+    }
+
+    @Test
+    public void serverFileAndBodyDownloadsUseOnlySafeLeafForAudit() throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit);
+        MemorySocket raw = raw(
+                new GuacamoleInstruction("file", "31", "application/pdf",
+                        "/nested/dir..name/report.pdf"),
+                new GuacamoleInstruction("blob", "31", "aGk="),
+                new GuacamoleInstruction("end", "31"),
+                new GuacamoleInstruction("body", "object-32", "32", "text/plain",
+                        "nested/reports/readme.txt"),
+                new GuacamoleInstruction("blob", "32", "aGk="),
+                new GuacamoleInstruction("end", "32"));
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        try {
+            GuacamoleReader reader = tunnel.getSocket().getReader();
+            reader.readInstruction();
+            Assert.assertEquals(1, audit.events.size());
+            Fe01204TransferEventBridge.EventContext first =
+                    audit.events.get(0).getContext();
+            Assert.assertEquals("pdf", first.getExtension());
+            Assert.assertEquals(digestOf("report.pdf"), first.getFileNameDigest());
+            Assert.assertNotEquals(digestOf("/nested/reports/report.pdf"),
+                    first.getFileNameDigest());
+            reader.readInstruction();
+            reader.readInstruction();
+            Assert.assertEquals(2, audit.events.size());
+            Assert.assertEquals(Fe01204TransferEventBridge.EventKind.COMPLETE,
+                    audit.events.get(1).getKind());
+
+            reader.readInstruction();
+            Assert.assertEquals(3, audit.events.size());
+            Fe01204TransferEventBridge.EventContext second =
+                    audit.events.get(2).getContext();
+            Assert.assertEquals("txt", second.getExtension());
+            Assert.assertEquals(digestOf("readme.txt"), second.getFileNameDigest());
+            reader.readInstruction();
+            reader.readInstruction();
+            Assert.assertEquals(4, audit.events.size());
+            Assert.assertEquals(0, protocol.activeTransferCount());
+        }
+        finally {
+            tunnel.close();
+        }
+    }
+
+    @Test
+    public void serverDownloadRejectsUnsafeObjectPathsBeforeAuditOrForwarding()
+            throws Exception {
+        for (String objectPath : new String[] {
+                "/", "folder/", "folder//report.txt", "folder/./report.txt",
+                "folder/../report.txt", "folder\\report.txt", "folder/\0report.txt",
+                "folder/.", "folder/.."
+        }) {
+            RecordingAuditStore audit = new RecordingAuditStore();
+            MemorySocket raw = raw(new GuacamoleInstruction(
+                    "body", "object-invalid", "33", "text/plain", objectPath));
+            GuacamoleTunnel tunnel = connect(protocol(audit), raw);
+            try {
+                try {
+                    tunnel.getSocket().getReader().readInstruction();
+                    Assert.fail("unsafe server path should be rejected: " + objectPath);
+                }
+                catch (GuacamoleException expected) {
+                    Assert.assertEquals("FILE_TRANSFER_FILENAME_INVALID",
+                            expected.getMessage());
+                }
+                Assert.assertTrue(raw.isOpen());
+                Assert.assertTrue(audit.events.isEmpty());
+            }
+            finally {
+                tunnel.close();
+            }
+        }
+    }
+
+    @Test
+    public void metadataBrowsingBypassesFilePolicyButRealDownloadRemainsFailClosed()
+            throws Exception {
+        Fe01204TransferProtocol.setGlobalTransfersEnabled(false);
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = new Fe01204TransferProtocol(
+                new Fe01204DrivePolicy(false, false, "RemoteOps", DRIVE_PATH, true),
+                new Fe01204TransferEventBridge(audit), "lease-redacted", "operator-redacted");
+        MemorySocket raw = raw(
+                new GuacamoleInstruction("body", "object-root", "34", FILESYSTEM_INDEX_MIME,
+                        "/"),
+                new GuacamoleInstruction("blob", "34", "not-base64"),
+                new GuacamoleInstruction("end", "34"),
+                new GuacamoleInstruction("body", "object-file", "35", "text/plain",
+                        "report.txt"));
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        try {
+            GuacamoleReader reader = tunnel.getSocket().getReader();
+            reader.readInstruction();
+            reader.readInstruction();
+            reader.readInstruction();
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertTrue(audit.events.isEmpty());
+            try {
+                reader.readInstruction();
+                Assert.fail("global gate must reject the real download");
+            }
+            catch (GuacamoleException expected) {
+                Assert.assertEquals("FILE_TRANSFER_GLOBAL_DISABLED", expected.getMessage());
+            }
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertTrue(audit.events.isEmpty());
+            Assert.assertTrue(raw.isOpen());
+        }
+        finally {
+            tunnel.close();
+            Fe01204TransferProtocol.setGlobalTransfersEnabled(true);
+        }
+    }
+
+    @Test
+    public void metadataStreamDoesNotConsumeDownloadDirectionSlot() throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit);
+        MemorySocket raw = raw(
+                new GuacamoleInstruction("body", "object-root", "36", FILESYSTEM_INDEX_MIME,
+                        "/"),
+                new GuacamoleInstruction("body", "object-file", "37", "text/plain",
+                        "report.txt"),
+                new GuacamoleInstruction("blob", "36", "not-base64"),
+                new GuacamoleInstruction("end", "36"),
+                new GuacamoleInstruction("blob", "37", "aGk="),
+                new GuacamoleInstruction("end", "37"));
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        try {
+            GuacamoleReader reader = tunnel.getSocket().getReader();
+            reader.readInstruction();
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            reader.readInstruction();
+            Assert.assertEquals(1, protocol.activeTransferCount());
+            reader.readInstruction();
+            reader.readInstruction();
+            Assert.assertEquals(1, protocol.activeTransferCount());
+            reader.readInstruction();
+            reader.readInstruction();
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertEquals(2, audit.events.size());
+        }
+        finally {
+            tunnel.close();
+        }
+    }
+
+    @Test
+    public void metadataStateIsScopedToSocketAndDuplicateStreamFailsClosed() throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit);
+        MemorySocket firstRaw = raw(
+                new GuacamoleInstruction("body", "object-first", "38", FILESYSTEM_INDEX_MIME,
+                        "/first"),
+                new GuacamoleInstruction("body", "object-duplicate", "38",
+                        FILESYSTEM_INDEX_MIME, "/duplicate"),
+                new GuacamoleInstruction("blob", "38", "not-base64"),
+                new GuacamoleInstruction("end", "38"));
+        MemorySocket secondRaw = raw(
+                new GuacamoleInstruction("body", "object-second", "38", FILESYSTEM_INDEX_MIME,
+                        "/second"),
+                new GuacamoleInstruction("blob", "38", "also-not-base64"),
+                new GuacamoleInstruction("end", "38"));
+        GuacamoleTunnel first = connect(protocol, firstRaw);
+        GuacamoleTunnel second = connect(protocol, secondRaw);
+        try {
+            GuacamoleReader firstReader = first.getSocket().getReader();
+            GuacamoleReader secondReader = second.getSocket().getReader();
+            firstReader.readInstruction();
+            secondReader.readInstruction();
+            try {
+                firstReader.readInstruction();
+                Assert.fail("duplicate metadata stream must be rejected");
+            }
+            catch (GuacamoleException expected) {
+                Assert.assertEquals("FILE_TRANSFER_STREAM_BUSY", expected.getMessage());
+            }
+            firstReader.readInstruction();
+            firstReader.readInstruction();
+            secondReader.readInstruction();
+            secondReader.readInstruction();
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertTrue(audit.events.isEmpty());
+        }
+        finally {
+            first.close();
+            second.close();
+        }
+    }
 
     @Test
     public void uploadCompletesOnlyAfterEndAndSuccessAck() throws Exception {
@@ -640,6 +1001,15 @@ public final class Fe01204TransferProtocolRegressionTest {
         return new Fe01204TransferEventBridge.EventContext(
                 "lease-redacted", "operator-redacted", "transfer-redacted",
                 Fe01204TransferEventBridge.Direction.UPLOAD, "txt", DIGEST);
+    }
+
+    private static String digestOf(String value) throws Exception {
+        byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(value.getBytes(StandardCharsets.UTF_8));
+        StringBuilder result = new StringBuilder(64);
+        for (byte item : digest)
+            result.append(String.format("%02x", item & 0xff));
+        return result.toString();
     }
 
     private static void deleteTree(Path root) throws IOException {

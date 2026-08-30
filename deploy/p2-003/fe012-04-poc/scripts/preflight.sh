@@ -139,6 +139,14 @@ catalog_path="$(runtime_path FE012_04_POC_CATALOG_HOST_PATH "$(env_value FE012_0
 [[ "$(stat -c '%a' "${catalog_path}")" == 400 ]] || fail 'catalog must be mode 0400'
 [[ "$(stat -c '%u' "${catalog_path}")" == "${guacamole_uid}" ]] || fail 'catalog owner does not match Guacamole UID'
 [[ "$(stat -c '%g' "${catalog_path}")" == "${guacamole_gid}" ]] || fail 'catalog group does not match Guacamole GID'
+security_count="$(grep -Ec '^[[:space:]]*connection\.poc-connection\.parameter\.security[[:space:]]*=' "${catalog_path}" || true)"
+[[ "${security_count}" == 1 ]] || fail 'generated catalog must contain exactly one security parameter'
+grep -qx 'connection.poc-connection.parameter.security=nla' "${catalog_path}" \
+  || fail 'generated catalog security parameter must remain NLA'
+ignore_cert_count="$(grep -Ec '^[[:space:]]*connection\.poc-connection\.parameter\.ignore-cert[[:space:]]*=' "${catalog_path}" || true)"
+[[ "${ignore_cert_count}" == 1 ]] || fail 'generated catalog must contain exactly one ignore-cert parameter'
+grep -qx 'connection.poc-connection.parameter.ignore-cert=true' "${catalog_path}" \
+  || fail 'generated catalog ignore-cert must remain the controlled true exception'
 grep -qx 'connection.poc-connection.parameter.guacd-host=guacd' "${catalog_path}" \
   || fail 'generated catalog must bind guacd by Compose DNS name'
 grep -qx 'connection.poc-connection.parameter.guacd-port=4822' "${catalog_path}" \

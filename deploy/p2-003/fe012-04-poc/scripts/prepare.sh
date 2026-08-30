@@ -180,6 +180,10 @@ trap 'rm -f -- "${catalog_tmp}"' RETURN
 umask 077
 {
   printf 'connection.poc-connection.protocol=rdp\n'
+  printf 'connection.poc-connection.parameter.security=nla\n'
+  # D-054: this short-lived certificate exception is only for the isolated
+  # company Windows test VM; it must never be copied to a formal catalog.
+  printf 'connection.poc-connection.parameter.ignore-cert=true\n'
   printf 'connection.poc-connection.parameter.guacd-host=guacd\n'
   printf 'connection.poc-connection.parameter.guacd-port=4822\n'
   printf 'connection.poc-connection.parameter.hostname=%s\n' "$(escape_property "${rdp_host}")"
