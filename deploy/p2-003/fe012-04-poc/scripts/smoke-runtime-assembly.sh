@@ -15,6 +15,7 @@ assert_runtime_paths
 scratch_dir="$(mktemp -d "${runtime_root}/.runtime-assembly.XXXXXX")"
 trap 'rm -rf -- "${scratch_dir}"' EXIT
 compose_error="${scratch_dir}/compose.error"
+network_error="${scratch_dir}/network.error"
 db_error="${scratch_dir}/database.error"
 guacamole_logs="${scratch_dir}/guacamole.log"
 guacamole_log_error="${scratch_dir}/guacamole-log.error"
@@ -28,6 +29,16 @@ done
 
 database="$(env_value FE012_04_POC_MYSQL_DATABASE)"
 [[ "${database}" == guacamole_db ]] || fail 'runtime database must be guacamole_db'
+
+# Prove the same DNS/TCP path that the JDBC provider uses.  Keep resolver and
+# socket diagnostics in the protected scratch directory so addresses and
+# environment details are not copied into the validation output.
+compose exec -T guacamole /usr/bin/bash -c '
+  set -eu
+  getent hosts mysql >/dev/null
+  timeout 5 /usr/bin/bash -c "exec 3<>/dev/tcp/mysql/3306; exec 3>&-; exec 3<&-"
+' >/dev/null 2>"${network_error}" \
+  || fail 'Guacamole cannot resolve or connect to the isolated MySQL service'
 
 # Read the protected root password only inside the MySQL container.  It is
 # passed through MYSQL_PWD to the child mysql process and is never emitted in
@@ -58,4 +69,4 @@ else
   [[ "${grep_status}" -eq 1 ]] || fail 'Guacamole runtime logs cannot be inspected safely'
 fi
 
-printf 'RESULT: PASS\nREASON: mysql, guacamole and companion are running; guacamole_db has exactly 23 tables and no explicit JDBC/database startup error was logged\n'
+printf 'RESULT: PASS\nREASON: mysql, guacamole and companion are running; Guacamole resolved and reached MySQL over TCP; guacamole_db has exactly 23 tables and no explicit JDBC/database startup error was logged\n'

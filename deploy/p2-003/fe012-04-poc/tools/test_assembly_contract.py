@@ -250,6 +250,13 @@ class AssemblyContractTest(unittest.TestCase):
             re.compile(r"grep\s+-Eiq.*(?:JDBC|SQLException|database|schema)", re.I | re.S),
         )
 
+    def test_runtime_assembly_proves_guacamole_to_mysql_dns_and_tcp(self) -> None:
+        self.assertIn("compose exec -T guacamole", RUNTIME_ASSEMBLY)
+        self.assertRegex(RUNTIME_ASSEMBLY, r"getent\s+hosts\s+mysql")
+        self.assertRegex(RUNTIME_ASSEMBLY, r"timeout\s+5\s+/usr/bin/bash")
+        self.assertIn("/dev/tcp/mysql/3306", RUNTIME_ASSEMBLY)
+        self.assertIn("network.error", RUNTIME_ASSEMBLY)
+
     def test_runtime_assembly_fails_closed_without_printing_captured_logs_or_secret(self) -> None:
         self.assertTrue(RUNTIME_ASSEMBLY, "runtime assembly smoke script is required")
         self.assertRegex(RUNTIME_ASSEMBLY, r"(?m)\bfail\s+['\"]")
