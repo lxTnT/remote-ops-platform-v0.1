@@ -1,8 +1,8 @@
 # FE-012-04D：双向文件系统元数据流与 guacd 可写 HOME 修复
 
-状态：`SCOPE_FROZEN / READY_FOR_IMPLEMENTATION / COMPANY_FAIL / NON-DELIVERY`
+状态：`IMPLEMENTED / LOCAL_GATES_PASS / REVIEW_PASS / PACKAGE_PENDING / COMPANY_PENDING / NON-DELIVERY`
 
-最后更新：2026-08-30
+最后更新：2026-08-31
 
 任务基线：`d3028e5d86a41e971aa525bfa2b1b0bf9506a2e6`
 
@@ -158,10 +158,10 @@ POC_RESULT=
 
 | ID | 验收项 | 本机 | 精确包 | 公司 |
 | --- | --- | --- | --- | --- |
-| 04D-01 | client metadata ack/blob/end 透明、零审计且可复用 | PENDING | PENDING | PENDING |
-| 04D-02 | 双向 metadata 生命周期、socket 隔离与未知流 fail-closed | PENDING | PENDING | PENDING |
-| 04D-03 | 真实上传/下载策略、并发、审计、取消全量回归 | PENDING | PENDING | PENDING |
-| 04D-04 | guacd `/home/guacd` tmpfs 与既有加固正负合同 | PENDING | PENDING | PENDING |
+| 04D-01 | client metadata ack/blob/end 透明、零审计且可复用 | PASS | PENDING | PENDING |
+| 04D-02 | 双向 metadata 生命周期、socket 隔离与未知流 fail-closed | PASS | PENDING | PENDING |
+| 04D-03 | 真实上传/下载策略、并发、审计、取消全量回归 | PASS | PENDING | PENDING |
+| 04D-04 | guacd `/home/guacd` tmpfs 与既有加固正负合同 | PASS | PENDING | PENDING |
 | 04D-05 | v0.5.3 资源/Manifest/JAR/四镜像/SOURCE 一致 | PENDING | PENDING | PENDING |
 | 04D-06 | 公司四策略、真实 Windows 文件传输 12 字段 | 不适用 | 不适用 | PENDING |
 
@@ -236,3 +236,8 @@ git diff --check                                                                
   `45/45 PASS`；Compose `config --quiet PASS`；POSIX shell syntax `PASS`；PowerShell AST
   parser `PASS`；`git diff --check PASS`。未生成 ZIP，精确包/Manifest/JAR/四镜像和公司字段仍为
   `PENDING`，需主代理完成双轴审查、合并冻结后再组包。
+
+最终 Spec/Standards 复审均为 `PASS`，上轮 server metadata ACK 与 guacd runtime Source/network
+两个硬问题已经关闭，未发现新的硬 finding。本文档随项目台账提交后形成最终组包冻结输入；精确
+ZIP 只有在该冻结提交上完成 builder、Manifest、JAR、四镜像、外层 SHA 和 package validator 后，
+04D-01～05 的“精确包”列才可按包级证据判定，不能由本机源码测试代签。

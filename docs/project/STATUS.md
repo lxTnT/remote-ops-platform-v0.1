@@ -1,7 +1,7 @@
 # 项目状态
 
-更新时间：2026-08-30
-总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04C_COMPANY_FAIL / FE012-04D_READY_FOR_IMPLEMENTATION
+更新时间：2026-08-31
+总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04C_COMPANY_FAIL / FE012-04D_LOCAL_PASS_REVIEW_PASS / PACKAGE_PENDING
 当前阶段：FE-012 内部试用资源配置、新鲜度/到期释放与租约级文件传输；FE-010 继续 deferred / POC_BLOCKED
 健康度：黄色（FE-012 资源配置、状态新鲜度、断开重连刷新和到期安全释放已本机实现并通过双轴审查；真实 Windows 文件传输 POC、正式文件传输、累计公司验证和最终包仍待完成）
 
@@ -67,8 +67,12 @@ Windows 四策略/12 字段仍为 `PENDING`。公司报告中的 `DYNAMIC_LEASE_
 DEF-POC-09（guacd 无可写 HOME 导致 NLA/CredSSP 失败）与 DEF-POC-10（server metadata body
 注册后，client blob/end 被误送上传状态机并以 `FILE_TRANSFER_STREAM_NOT_STARTED` 杀死 tunnel）。
 公司通过 `/home/guacd` tmpfs 绕行实证 DEF-POC-09；本机已用完整 socket seam 确定性复现
-DEF-POC-10。FE012-04D 已冻结为双向 metadata 生命周期、guacd HOME 加固合同和 v0.5.3 非交付
-POC 修复；公司四策略与 12 字段 PASS 前 FE012-05 继续阻断。
+DEF-POC-10。FE012-04D 已完成双向 metadata 生命周期、guacd HOME 加固合同和 v0.5.3 非交付
+POC 实现：server/client metadata ACK/blob/end、socket 隔离、未知流 fail-closed、真实传输回归均
+已通过；guacd 仅增加 `/home/guacd` tmpfs，运行时门禁精确验证受控 `/transfer` Source 与两张网络
+集合。Java default/POC 各 `79/79`、Gateway `106 passed / 4 skipped`、POC tools `45/45`，最终
+Spec/Standards 复审均 PASS。当前进入最终冻结组包，精确 ZIP 和公司四策略/12 字段仍为
+`PENDING`；公司全部 PASS 前 FE012-05 继续阻断。
 
 并行准备：FE-011 r1 公司验证已因登录页坍缩阻断；本轮按 R2 任务书修复所有无侧栏认证状态、认证标题和
 用户名输入语义，修复根 Manifest UTF-8 LF 生成与 validator 负门禁，并把尚未公司验证的 FE-009C r3 矩阵纳入
@@ -146,6 +150,9 @@ POC 修复；公司四策略与 12 字段 PASS 前 FE012-05 继续阻断。
    Linux JAR shell 门禁、双轴复审、发布冻结和组包。4df3569 中间候选已被本轮收口提交及最终 r2 三件套
    替代；公司累计验证仍待执行。不得把 FE-010 或新的运行时语义混入 FE-011；FE-009C 仅作为既有冻结能力
    的累计现场验证入口。
+8. FE012-04D 本机实现与最终双轴复审已 PASS；从包含最终项目台账的冻结提交唯一生成 v0.5.3
+   非交付 POC ZIP，完成包级 Manifest/JAR/四镜像/SOURCE/外层 SHA 验证后交公司按四策略和 12 字段
+   重验。不得复用 v0.5.2 目录、network、volume、catalog 或现场绕行。
 
 本轮验证安排已固化到 `docs/development/P2-CONTROLLED-VALIDATION-PLAN.md`，执行顺序为：交付包/数据库 → Proxmox只读状态 → Guacamole会话闭环。当前默认 Guacamole provider 未接入受控 gateway 时必须保持 fail-closed，不能把无配置或 Fake 结果写成真实连接通过。
 
