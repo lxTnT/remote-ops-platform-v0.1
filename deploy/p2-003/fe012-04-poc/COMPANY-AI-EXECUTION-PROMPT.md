@@ -1,8 +1,8 @@
-# FE-012-04C v0.5.2 公司 AI 执行说明
+# FE-012-04D v0.5.3 公司 AI 执行说明
 
-本轮只验证 `FE-012-04-POC-NON-DELIVERY-v0.5.2.zip`。它是非交付 POC，不是正式
+本轮只验证 `FE-012-04-POC-NON-DELIVERY-v0.5.3.zip`。它是非交付 POC，不是正式
 `v0.9.0-r1`，也不是 FE012-05。必须从全新目录、Compose project、网络、volume 和
-runtime 开始，不能复用 v0.5.1 或更早现场资源。
+runtime 开始，不能复用 v0.5.2 或更早现场资源。
 
 严格按包内 `COMPANY-POC-RUNBOOK.md` 执行：先校验外层 SHA、包内 Manifest 和
 `SOURCE-COMMIT.txt`，再依次执行 `load-images`、`prepare`、`preflight`、`deploy`、
@@ -19,6 +19,10 @@ connection.poc-connection.parameter.ignore-cert=true
 `security=nla` 不得降级。`ignore-cert=true` 仅限 D-054 约束的隔离公司 Windows 测试 VM、
 TEST/DEDICATED 和最小权限账号，不能复制到医院、预生产、生产或正式 FE012-05；缺失、重复、
 放宽值或现场手工编辑均为 FAIL。
+
+`guacd` 必须由包内 Compose 提供唯一 `/home/guacd` tmpfs，同时保留 `/tmp`、`read_only`、
+`cap_drop: ALL`、`no-new-privileges`、受控 `/transfer` bind 和网络隔离。该 tmpfs 只为
+FreeRDP NLA/CredSSP 的临时 HOME 状态服务，不得改成 rootfs、宽泛 `/home` 或持久化 bind mount。
 
 基础门禁 PASS 后，先在真实 Windows RDP 中浏览根目录和嵌套目录。确认 Guacamole filesystem
 index 的 `body/blob/end` 原样通过、零传输审计、零 active transfer、不会触发 kill-switch、
@@ -44,6 +48,6 @@ CLEANUP_WITHOUT_RDP_BREAK=PENDING
 POC_RESULT=PENDING
 ```
 
-回传两份 Markdown：本轮详细报告与 `CURRENT-VALIDATION.md`。顶部只能保留 v0.5.2 当前状态，
+回传两份 Markdown：本轮详细报告与 `CURRENT-VALIDATION.md`。顶部只能保留 v0.5.3 当前状态，
 历史结果放到后部；报告必须脱敏，不含真实 IP、域名、医院、VM、账号、凭据、Token、Cookie、
 证书、原始文件名、文件内容、原始抓包或日志原文。缺少公司现场证据不得写 `PASS`。

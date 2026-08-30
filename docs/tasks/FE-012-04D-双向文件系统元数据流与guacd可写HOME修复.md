@@ -173,3 +173,43 @@ POC_RESULT=
 - 原始明文 guac-stream/X.224 抓包不得回传；仅可提供方向、opcode、脱敏 object/stream、MIME 和
   顺序，不含 blob payload、凭据、hostname 或文件内容；
 - v0.5.2 保留失败历史，不得修改后重用；v0.5.3 公司 PASS 前 FE012-05 继续阻断。
+
+## 10. 实现执行记录（2026-08-31）
+
+本记录仅描述本地实现分支 `codex/fe012-04d-bidirectional-metadata`，基线为
+`a72f902548c1f2c0865fb60549009bf459285fff`；不代表精确 ZIP、公司现场或 Windows
+文件传输通过。
+
+- Slice A：先以 decorated socket 重放 `server body(index MIME) -> client success ack ->
+  client same-stream blob/end`，稳定得到 `FILE_TRANSFER_STREAM_NOT_STARTED`（RED）；增加
+  client metadata stream 的 `blob/end` 透明分类后，原样转发、状态清理与同 stream 复用通过
+  （GREEN）。
+- Slice B：client/server metadata `ack/blob/end/error` 按 socket+stream 生命周期处理；补充
+  client stream/socket error、未注册 client blob/end、兄弟 socket、metadata/真实流冲突与
+  close/cancel 回归。`Fe01204TransferProtocolRegressionTest` 为 `36/36 PASS`。
+- Slice C：Java POC 全量为 `77/77 PASS`（含真实上传/下载方向、策略、并发、审计、取消、
+  文件名与路径安全回归）；独立 Gateway Python 定向文件传输/companion 测试为 `29 PASS / 2
+  SKIP`。全量 Python 另有 3 个基线历史 v0.5.1 ingress 断言失败，因不属于本任务允许修改
+  路径未改动，详见执行交接。
+- Slice D：guacd 仅增加 `/home/guacd` tmpfs，保留 `/tmp`、`read_only`、`cap_drop: ALL`、
+  NNP、`/transfer` bind；新增结构化 `validate_guacd_mounts.py` 与缺失/重复/宽泛 HOME、
+  host-backed HOME、transfer 只读、rootfs/capability/NNP/额外挂载等负向测试。POC tools
+  装配全集为 `44/44 PASS`，Compose `config --quiet PASS`，POSIX shell syntax `PASS`。
+- Slice E：POC project、volume、ingress、companion tag、image manifest、包名和文档已统一
+  到 v0.5.3；builder、PowerShell/Python package validator 已纳入 guacd runtime validator
+  与测试。PowerShell 两个脚本 parser check `PASS`；未生成 ZIP，Manifest/JAR/四镜像和
+  package validator 的精确包门禁保持 `PENDING`。
+
+本地验证命令记录：
+
+```text
+docker ... mvn -B -Pfe012-04-poc '-Dremoteops.sourceCommit=a72f902548c1f2c0865fb60549009bf459285fff' clean test package  => 77/77 PASS
+docker ... mvn -B '-Dremoteops.sourceCommit=a72f902548c1f2c0865fb60549009bf459285fff' clean test            => 77/77 PASS
+python -B -m unittest discover -s deploy/p2-003/fe012-04-poc/tools -p 'test_*.py' -v          => 44/44 PASS
+docker compose ... config --quiet                                                               => PASS
+bash -n deploy/p2-003/fe012-04-poc/scripts/*.sh                                                   => PASS
+git diff --check                                                                                 => PASS
+```
+
+本记录不更新公司字段：`DYNAMIC_LEASE_POLICY`、`WINDOWS_VIRTUAL_DRIVE` 等公司证据仍为
+`PENDING`；需主代理完成双轴审查、修订历史 Python 测试范围后再决定是否冻结和组包。

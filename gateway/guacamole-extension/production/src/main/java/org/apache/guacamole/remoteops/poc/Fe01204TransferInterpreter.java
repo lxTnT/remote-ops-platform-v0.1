@@ -72,18 +72,23 @@ final class Fe01204TransferInterpreter {
         }
         else if ("blob".equals(opcode)) {
             requireArgumentsExact(args, 2, "blob");
-            addBlob(socket, Fe01204TransferEventBridge.Direction.UPLOAD,
-                    args.get(0), args.get(1));
+            if (!consumeMetadataBlob(socket, args.get(0)))
+                addBlob(socket, Fe01204TransferEventBridge.Direction.UPLOAD,
+                        args.get(0), args.get(1));
         }
         else if ("end".equals(opcode)) {
             requireArgumentsExact(args, 1, "end");
-            endUpload(socket, args.get(0));
+            if (!completeMetadata(socket, args.get(0)))
+                endUpload(socket, args.get(0));
         }
         else if ("ack".equals(opcode)) {
             requireArgumentsExact(args, 3, "ack");
             int status = parseStatus(args.get(2), "ack code");
             if (!acknowledgeMetadata(socket, args.get(0), status))
                 acknowledgeDownload(socket, args.get(0), status);
+        }
+        else if ("error".equals(opcode)) {
+            observeError(socket, args);
         }
     }
 
@@ -123,20 +128,30 @@ final class Fe01204TransferInterpreter {
             acknowledgeUpload(socket, args.get(0), parseStatus(args.get(2), "ack code"));
         }
         else if ("error".equals(opcode)) {
-            if (args == null || (args.size() != 2 && args.size() != 3))
-                throw new GuacamoleException("Invalid error instruction");
-            if (args.size() == 2)
-                {
-                    clearMetadata(socket);
-                    failSocket(socket,
-                            "GUAC_ERROR_" + parseStatus(args.get(1), "error code"));
-                }
-            else {
-                String stream = streamId(args.get(0));
-                if (!removeMetadata(socket, stream))
-                    failAnyDirection(socket, stream,
-                            "GUAC_ERROR_" + parseStatus(args.get(2), "error code"));
-            }
+            observeError(socket, args);
+        }
+    }
+
+    /**
+     * Error instructions have the same stream/socket scope in both
+     * directions.  Metadata is consumed first so a browser-side filesystem
+     * failure cannot be mistaken for a real file-transfer failure, while an
+     * unregistered stream still reaches the fail-closed transfer path.
+     */
+    private void observeError(Fe01204TransferSocket socket, List<String> args)
+            throws GuacamoleException {
+        if (args == null || (args.size() != 2 && args.size() != 3))
+            throw new GuacamoleException("Invalid error instruction");
+        if (args.size() == 2) {
+            clearMetadata(socket);
+            failSocket(socket,
+                    "GUAC_ERROR_" + parseStatus(args.get(1), "error code"));
+        }
+        else {
+            String stream = streamId(args.get(0));
+            if (!removeMetadata(socket, stream))
+                failAnyDirection(socket, stream,
+                        "GUAC_ERROR_" + parseStatus(args.get(2), "error code"));
         }
     }
 

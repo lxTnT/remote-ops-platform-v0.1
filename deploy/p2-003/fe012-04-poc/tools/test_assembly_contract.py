@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fast, red-capable tests for the FE012-04C POC assembly contract.
+"""Fast, red-capable tests for the FE012-04D POC assembly contract.
 
 These tests intentionally inspect the package inputs rather than starting
 Docker.  They are the quick gate that catches package assembly defects
@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -32,6 +34,9 @@ RUNTIME_INGRESS = (
 RUNTIME_ASSEMBLY = (
     ROOT / "scripts/smoke-runtime-assembly.sh"
 ).read_text(encoding="utf-8") if (ROOT / "scripts/smoke-runtime-assembly.sh").is_file() else ""
+GUACD_MOUNT_VALIDATOR = (
+    ROOT / "tools/validate_guacd_mounts.py"
+).read_text(encoding="utf-8") if (ROOT / "tools/validate_guacd_mounts.py").is_file() else ""
 PACKAGE_VALIDATOR = (ROOT / "tools/validate-poc-package.ps1").read_text(encoding="utf-8")
 BUILDER = (ROOT / "tools/build-poc-package.ps1").read_text(encoding="utf-8")
 PYTHON_VALIDATOR = (ROOT / "validator/fe012_04_validator.py").read_text(encoding="utf-8")
@@ -64,7 +69,7 @@ CONNECTION = (SOURCE_CONNECTION if SOURCE_CONNECTION.is_file() else PACKAGED_CON
 )
 
 sys.path.insert(0, str(ROOT / "validator"))
-from fe012_04_validator import ValidationError, validate_catalog_contract
+from fe012_04_validator import ValidationError, validate_catalog_contract, validate_compose
 
 
 def service_block(name: str) -> str:
@@ -128,8 +133,8 @@ class AssemblyContractTest(unittest.TestCase):
             "compose ps -q guacamole",
             ".NetworkSettings.Ports",
             "127.0.0.1",
-            "remote-ops-fe012-04-poc-v0-5-2-companion-ingress",
-            "remote-ops-fe012-04-poc-v0-5-2-guacamole-ingress",
+            "remote-ops-fe012-04-poc-v0-5-3-companion-ingress",
+            "remote-ops-fe012-04-poc-v0-5-3-guacamole-ingress",
         ):
             self.assertIn(marker, RUNTIME_INGRESS)
         ingress_marker = "assert-runtime-ingress.sh"
@@ -207,7 +212,49 @@ class AssemblyContractTest(unittest.TestCase):
         mysql = service_block("mysql")
         self.assertIn("/docker-entrypoint-initdb.d/01-guacamole-schema.sql", mysql)
         self.assertRegex(mysql, r"(?m)^\s+read_only:\s*true\s*$")
-        self.assertIn("remote-ops-fe012-04-poc-v0-5-2-mysql-data", COMPOSE)
+        self.assertIn("remote-ops-fe012-04-poc-v0-5-3-mysql-data", COMPOSE)
+
+    def test_guacd_home_tmpfs_preserves_the_container_hardening_boundary(self) -> None:
+        guacd = service_block("guacd")
+        self.assertEqual(1, guacd.count("- /home/guacd"))
+        self.assertRegex(guacd, r"(?ms)^    tmpfs:\n\s+- /tmp\n\s+- /home/guacd\n")
+        self.assertRegex(guacd, r"(?m)^    read_only:\s*true\s*$")
+        self.assertRegex(guacd, r"(?ms)^    cap_drop:\n\s+- ALL\n")
+        self.assertIn("- no-new-privileges:true", guacd)
+        self.assertIn("target: /transfer", guacd)
+        self.assertNotRegex(guacd, r"(?m)^\s*(?:source:|target:)\s*/home(?:/|\s*$)")
+
+    def test_guacd_home_and_hardening_mutations_fail_closed(self) -> None:
+        schema = ROOT / "schema/guacamole-auth-jdbc-mysql-1.6.0.sql"
+        entrypoint = ROOT / "scripts/guacamole-entrypoint.sh"
+        tls_hook = ROOT / "scripts/tomcat-tls-entrypoint.sh"
+
+        def assert_rejected(mutated: str) -> None:
+            with tempfile.TemporaryDirectory(prefix="fe012-04-compose-test-") as temporary:
+                temporary_root = Path(temporary)
+                compose_path = temporary_root / "docker-compose.yml"
+                compose_path.write_text(mutated, encoding="utf-8", newline="")
+                (temporary_root / "schema").mkdir()
+                (temporary_root / "scripts").mkdir()
+                shutil.copy2(schema, temporary_root / "schema" / schema.name)
+                shutil.copy2(entrypoint, temporary_root / "scripts" / entrypoint.name)
+                shutil.copy2(tls_hook, temporary_root / "scripts" / tls_hook.name)
+                with self.assertRaises(ValidationError):
+                    validate_compose(compose_path)
+
+        assert_rejected(COMPOSE.replace("      - /home/guacd\n", "", 1))
+        assert_rejected(COMPOSE.replace("      - /home/guacd\n", "      - /home/guacd\n      - /home/guacd\n", 1))
+        assert_rejected(COMPOSE.replace("      - /home/guacd\n", "      - /home\n", 1))
+        assert_rejected(COMPOSE.replace(
+            "    read_only: true\n    tmpfs:\n      - /tmp\n      - /home/guacd\n",
+            "    tmpfs:\n      - /tmp\n      - /home/guacd\n",
+            1,
+        ))
+        assert_rejected(COMPOSE.replace(
+            "    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n",
+            "    security_opt:\n      - no-new-privileges:true\n",
+            1,
+        ))
 
     def test_companion_has_one_deterministic_internal_hostname_path(self) -> None:
         companion = service_block("companion")
@@ -364,6 +411,28 @@ class AssemblyContractTest(unittest.TestCase):
         self.assertIn("/dev/tcp/mysql/3306", RUNTIME_ASSEMBLY)
         self.assertIn("network.error", RUNTIME_ASSEMBLY)
 
+    def test_runtime_assembly_validates_guacd_mounts_and_hardening(self) -> None:
+        self.assertIn("compose ps -q guacd", RUNTIME_ASSEMBLY)
+        self.assertIn("docker inspect", RUNTIME_ASSEMBLY)
+        self.assertIn("guacd.inspect.json", RUNTIME_ASSEMBLY)
+        self.assertIn("validate_guacd_mounts.py", RUNTIME_ASSEMBLY)
+        self.assertIn("/home/guacd", GUACD_MOUNT_VALIDATOR)
+        self.assertIn("ReadonlyRootfs", GUACD_MOUNT_VALIDATOR)
+        self.assertIn("CapDrop", GUACD_MOUNT_VALIDATOR)
+        self.assertIn("SecurityOpt", GUACD_MOUNT_VALIDATOR)
+
+    def test_guacd_mount_validator_is_packaged_and_validated(self) -> None:
+        for label, text in (
+            ("builder", BUILDER),
+            ("PowerShell package validator", PACKAGE_VALIDATOR),
+            ("Python package validator", PYTHON_VALIDATOR),
+        ):
+            self.assertIn(
+                "tools/validate_guacd_mounts.py",
+                text,
+                f"{label} must include the guacd mount validator",
+            )
+
     def test_runtime_assembly_fails_closed_without_printing_captured_logs_or_secret(self) -> None:
         self.assertTrue(RUNTIME_ASSEMBLY, "runtime assembly smoke script is required")
         self.assertRegex(RUNTIME_ASSEMBLY, r"(?m)\bfail\s+['\"]")
@@ -418,8 +487,8 @@ class AssemblyContractTest(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 validate_catalog_contract(mutated)
 
-    def test_runbook_cleanup_uses_versioned_v052_resources(self) -> None:
-        self.assertIn("remote-ops-fe012-04-poc-v0-5-2", RUNBOOK)
+    def test_runbook_cleanup_uses_versioned_v053_resources(self) -> None:
+        self.assertIn("remote-ops-fe012-04-poc-v0-5-3", RUNBOOK)
         self.assertNotIn(
             "只操作显式 `remote-ops-fe012-04-poc` Compose 资源",
             RUNBOOK,

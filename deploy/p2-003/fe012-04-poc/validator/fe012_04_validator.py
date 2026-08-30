@@ -47,11 +47,11 @@ LOCAL_FIELDS = (
 POC_PROVIDER = "org.apache.guacamole.remoteops.poc.Fe01204AuthenticationProvider"
 POC_CLASS_PREFIX = "org/apache/guacamole/remoteops/poc/"
 POC_JAR_RELATIVE = Path("runtime/extension/remote-ops-fe012-04-poc.jar")
-POC_PROJECT_NAME = "remote-ops-fe012-04-poc-v0-5-2"
-POC_VOLUME_NAME = "remote-ops-fe012-04-poc-v0-5-2-mysql-data"
+POC_PROJECT_NAME = "remote-ops-fe012-04-poc-v0-5-3"
+POC_VOLUME_NAME = "remote-ops-fe012-04-poc-v0-5-3-mysql-data"
 POC_INGRESS_NAMES = {
-    "companion": "remote-ops-fe012-04-poc-v0-5-2-companion-ingress",
-    "guacamole": "remote-ops-fe012-04-poc-v0-5-2-guacamole-ingress",
+    "companion": "remote-ops-fe012-04-poc-v0-5-3-companion-ingress",
+    "guacamole": "remote-ops-fe012-04-poc-v0-5-3-guacamole-ingress",
 }
 POC_SCHEMA_RELATIVE = Path("schema/guacamole-auth-jdbc-mysql-1.6.0.sql")
 POC_SCHEMA_PROVENANCE = (
@@ -186,9 +186,9 @@ def validate_env_example(path: Path) -> dict[str, str]:
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
             raise ValidationError(f"{digest_key} is not a fixed SHA-256 digest")
     if values.get("FE012_04_POC_COMPOSE_PROJECT_NAME") != POC_PROJECT_NAME:
-        raise ValidationError(".env.example must use the v0.5.2 isolated Compose project name")
-    if values.get("FE012_04_POC_COMPANION_IMAGE") != "remote-ops-fe012-04-poc-companion:v0.5.2":
-        raise ValidationError(".env.example must use the v0.5.2 companion image tag")
+        raise ValidationError(".env.example must use the v0.5.3 isolated Compose project name")
+    if values.get("FE012_04_POC_COMPANION_IMAGE") != "remote-ops-fe012-04-poc-companion:v0.5.3":
+        raise ValidationError(".env.example must use the v0.5.3 companion image tag")
     if FORMAL_MATERIAL_RE.search(text):
         raise ValidationError(".env.example references formal P2-003 material")
     if re.search(r"(?i)(POC-FIXTURE|synthetic\.invalid|CHANGE-ME)", text):
@@ -294,6 +294,22 @@ def validate_compose(compose_path: Path) -> None:
         "companion": companion,
         "guacamole": guacamole,
     }
+    tmpfs_match = re.search(
+        r"(?m)^    tmpfs:\n(?P<body>(?:      - [^\n]+\n)+)", guacd
+    )
+    tmpfs_entries = [] if tmpfs_match is None else [
+        line.strip()[2:] for line in tmpfs_match.group("body").splitlines()
+    ]
+    if tmpfs_entries != ["/tmp", "/home/guacd"]:
+        raise ValidationError("guacd must have exactly the /tmp and /home/guacd tmpfs mounts")
+    if re.search(r"(?m)^\s*(?:source:|target:)\s*/home(?:/|\s*$)", guacd):
+        raise ValidationError("guacd HOME must not be a bind or broad home mount")
+    if not re.search(r"(?m)^\s*read_only:\s*true\s*$", guacd):
+        raise ValidationError("guacd root filesystem must remain read-only")
+    if not re.search(r"(?ms)^\s*cap_drop:\s*\n\s*- ALL\s*$", guacd):
+        raise ValidationError("guacd must retain cap_drop ALL")
+    if not re.search(r"(?m)^\s*- no-new-privileges:true\s*$", guacd):
+        raise ValidationError("guacd must retain no-new-privileges")
     for browser_service in ("companion", "guacamole"):
         network_key = f"fe012-04-poc-{browser_service}-ingress"
         ingress = compose_network_block(compose, network_key)
@@ -323,7 +339,7 @@ def validate_compose(compose_path: Path) -> None:
     ):
         raise ValidationError("fresh MySQL volume must mount the locked schema read-only")
     if f"name: {POC_VOLUME_NAME}" not in compose:
-        raise ValidationError("MySQL volume must use the new v0.5.2 isolated name")
+        raise ValidationError("MySQL volume must use the new v0.5.3 isolated name")
     schema_path = compose_path.parent / POC_SCHEMA_RELATIVE
     if not schema_path.is_file():
         raise ValidationError("locked Guacamole 1.6 schema is missing beside Compose")
@@ -605,8 +621,8 @@ def validate_images(package_root: Path) -> None:
         if not re.fullmatch(r"[a-z0-9-]+", key) or not value or key in values:
             raise ValidationError(f"invalid or duplicate IMAGE-MANIFEST key: {key}")
         values[key] = value
-    if values.get("format") != "fe012-04-poc-image-manifest-v0.5.2":
-        raise ValidationError("IMAGE-MANIFEST format is not v0.5.2")
+    if values.get("format") != "fe012-04-poc-image-manifest-v0.5.3":
+        raise ValidationError("IMAGE-MANIFEST format is not v0.5.3")
     if values.get("archive-format") != "canonical-docker-save-v1":
         raise ValidationError("runtime image archive format is not canonical-docker-save-v1")
     if f"runtime-image-count={values.get('runtime-image-count', '')}" != runtime_image_count_contract:
@@ -798,10 +814,12 @@ def validate_package(package_root: Path) -> tuple[Path, str]:
         "tools/verify_local_image.py",
         "tools/validate_compose_ports.py",
         "tools/validate_runtime_ingress.py",
+        "tools/validate_guacd_mounts.py",
         "tools/validate-pending-contract.ps1",
         "tools/test_assembly_contract.py",
         "tools/test_entrypoint_secret.py",
         "tools/test_runtime_ingress.py",
+        "tools/test_guacd_mounts.py",
         "schema/guacamole-auth-jdbc-mysql-1.6.0.sql",
         "COMPANY-AI-EXECUTION-PROMPT.md",
         "scripts/assert-runtime-ingress.sh",
@@ -810,7 +828,7 @@ def validate_package(package_root: Path) -> tuple[Path, str]:
         "images/remote-ops-fe012-04-poc-images.tar",
     ):
         if not (package_root / required).is_file():
-            raise ValidationError(f"required v0.5.2 package entry is missing: {required}")
+            raise ValidationError(f"required v0.5.3 package entry is missing: {required}")
     validate_env_example(package_root / ".env.example")
     validate_compose(package_root / "docker-compose.yml")
     for path in package_root.rglob("*"):

@@ -8,8 +8,8 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'validate-pending-contract.ps1')
 $package = (Resolve-Path -LiteralPath $PackagePath).Path
 if ([IO.Path]::GetExtension($package) -ne '.zip') { throw 'POC package must be a ZIP' }
-if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY-v0\.5\.2') {
-    throw 'POC package must be the v0.5.2 POC-NON-DELIVERY package'
+if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY-v0\.5\.3') {
+    throw 'POC package must be the v0.5.3 POC-NON-DELIVERY package'
 }
 
 Add-Type -AssemblyName System.IO.Compression
@@ -199,8 +199,10 @@ try {
             'templates/POC-12-FIELDS.template.md', 'tools/canonicalize_docker_archive.py',
             'tools/verify_local_image.py', 'tools/validate_compose_ports.py',
             'tools/validate_runtime_ingress.py',
+            'tools/validate_guacd_mounts.py',
             'tools/validate-pending-contract.ps1', 'tools/test_assembly_contract.py',
             'tools/test_entrypoint_secret.py', 'tools/test_runtime_ingress.py',
+            'tools/test_guacd_mounts.py',
             'tools/validate-poc-package.ps1',
             'tools/build-poc-package.ps1', 'runtime/extension/remote-ops-fe012-04-poc.jar',
             'runtime/catalog/.keep', 'runtime/secrets/.keep', 'runtime/ca/.keep',
@@ -249,6 +251,10 @@ try {
     Invoke-NativeChecked -FilePath $python.Source -Arguments @(
         '-B',
         (Join-Path $stage 'tools/test_runtime_ingress.py')
+    )
+    Invoke-NativeChecked -FilePath $python.Source -Arguments @(
+        '-B',
+        (Join-Path $stage 'tools/test_guacd_mounts.py')
     )
 
     $sourceCommit = (Decode-Utf8 ([IO.File]::ReadAllBytes((Join-Path $stage 'SOURCE-COMMIT.txt'))) 'SOURCE-COMMIT.txt' $true).Trim()
@@ -319,8 +325,8 @@ try {
     finally { $jar.Dispose() }
     $imageManifestPath = Join-Path $stage 'images/IMAGE-MANIFEST.txt'
     $imageManifest = Decode-Utf8 ([IO.File]::ReadAllBytes($imageManifestPath)) 'images/IMAGE-MANIFEST.txt' $true
-    if ($imageManifest -notmatch '(?m)^format=fe012-04-poc-image-manifest-v0\.5\.2$') {
-        Fail 'IMAGE-MANIFEST format is not v0.5.2'
+    if ($imageManifest -notmatch '(?m)^format=fe012-04-poc-image-manifest-v0\.5\.3$') {
+        Fail 'IMAGE-MANIFEST format is not v0.5.3'
     }
     if ($imageManifest -notmatch '(?m)^archive-format=canonical-docker-save-v1$') {
         Fail 'runtime image archive format is not canonical-docker-save-v1'
@@ -427,7 +433,7 @@ try {
 
     Assert-Manifest $stage
     Write-Output 'RESULT: PASS'
-    Write-Output 'REASON: v0.5.2 verifies filesystem metadata routing, locked NLA catalog parameters, native single-member loopback ingress, strict package metadata/text, deterministic Compose assembly, four tagged-image archives, Manifest and POC JAR'
+    Write-Output 'REASON: v0.5.3 verifies bidirectional filesystem metadata routing, guacd writable HOME contract, locked NLA catalog parameters, native single-member loopback ingress, strict package metadata/text, deterministic Compose assembly, four tagged-image archives, Manifest and POC JAR'
 }
 finally {
     if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }

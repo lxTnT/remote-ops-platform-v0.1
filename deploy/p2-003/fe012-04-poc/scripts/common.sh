@@ -43,8 +43,8 @@ runtime_root=""
 runtime_real=""
 load_project_name() {
   project_name="$(env_value FE012_04_POC_COMPOSE_PROJECT_NAME)"
-  [[ "${project_name}" == remote-ops-fe012-04-poc-v0-5-2 ]] \
-    || fail 'Compose project name must be the isolated FE012-04 v0.5.2 name'
+  [[ "${project_name}" == remote-ops-fe012-04-poc-v0-5-3 ]] \
+    || fail 'Compose project name must be the isolated FE012-04 v0.5.3 name'
 }
 
 compose() {

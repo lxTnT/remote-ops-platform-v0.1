@@ -10,6 +10,7 @@ source "${SCRIPT_DIR}/common.sh"
 require_isolated_runtime
 require_command grep
 require_command mktemp
+require_command python3
 assert_runtime_paths
 
 scratch_dir="$(mktemp -d "${runtime_root}/.runtime-assembly.XXXXXX")"
@@ -19,6 +20,7 @@ network_error="${scratch_dir}/network.error"
 db_error="${scratch_dir}/database.error"
 guacamole_logs="${scratch_dir}/guacamole.log"
 guacamole_log_error="${scratch_dir}/guacamole-log.error"
+guacd_inspect="${scratch_dir}/guacd.inspect.json"
 
 running_services="$(compose ps --status running --services 2>"${compose_error}")" \
   || fail 'isolated Compose service status cannot be read'
@@ -26,6 +28,20 @@ for service in mysql guacd guacamole companion; do
   grep -Fqx "${service}" <<<"${running_services}" \
     || fail "isolated Compose service is not running: ${service}"
 done
+
+# Prove the running guacd container kept the exact writable surfaces needed by
+# FreeRDP.  The inspect payload stays in the protected scratch directory; the
+# validator emits only a PASS/FAIL contract result and never echoes sources,
+# IDs, or runtime environment details.
+guacd_id="$(compose ps -q guacd 2>"${compose_error}")" \
+  || fail 'isolated Compose guacd container ID cannot be read'
+[[ "${guacd_id}" =~ ^[0-9a-f]{64}$ ]] \
+  || fail 'isolated Compose guacd container ID is not exact'
+docker inspect "${guacd_id}" >"${guacd_inspect}" 2>"${compose_error}" \
+  || fail 'isolated Compose guacd inspect cannot be read'
+python3 "${ROOT_DIR}/tools/validate_guacd_mounts.py" \
+  --inspect "${guacd_inspect}" \
+  || fail 'guacd mount or hardening contract is not exact'
 
 database="$(env_value FE012_04_POC_MYSQL_DATABASE)"
 [[ "${database}" == guacamole_db ]] || fail 'runtime database must be guacamole_db'
