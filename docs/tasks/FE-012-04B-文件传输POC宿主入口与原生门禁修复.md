@@ -1,6 +1,6 @@
 # FE-012-04B：文件传输 POC 宿主入口与原生门禁修复
 
-状态：`SCOPE_FROZEN / READY_FOR_IMPLEMENTATION / COMPANY_BLOCKED / NON-DELIVERY`
+状态：`LOCAL_PASS / POC_PACKAGE_READY / COMPANY_PENDING / NON-DELIVERY`
 
 最后更新：2026-08-30
 
@@ -119,16 +119,30 @@ v0.5.1 首次精确包运行进一步确认：把两个服务同时加入一张 
 
 | ID | 验收项 | 本机 | 精确包 | 公司 |
 | --- | --- | --- | --- | --- |
-| 04B-01 | 两张 ingress 非 internal、各仅一成员、masquerade/ICC 均关闭 | PENDING | PENDING | PENDING |
-| 04B-02 | 两个 loopback 端口由本次精确容器发布 | PENDING | PENDING | PENDING |
-| 04B-03 | internal-only、错误成员、错误端口归属负向门禁 | PENDING | PENDING | 不适用 |
-| 04B-04 | force-recreate 阻断旧容器/额外网络污染 | PENDING | PENDING | PENDING |
-| 04B-05 | 原 DEF-POC-01～05 无回退，ROOT tree 烟测可达 | PENDING | PENDING | PENDING |
-| 04B-06 | 文件传输 12 字段在任务、模板和提示词完全一致 | PENDING | PENDING | PENDING |
-| 04B-07 | 精确 v0.5.1 ZIP/Manifest/四镜像/SOURCE-COMMIT 一致 | PENDING | PENDING | PENDING |
+| 04B-01 | 两张 ingress 非 internal、各仅一成员、masquerade/ICC 均关闭 | PASS | PASS | PENDING |
+| 04B-02 | 两个 loopback 端口由本次精确容器发布 | PASS | PASS | PENDING |
+| 04B-03 | internal-only、错误成员、错误端口归属负向门禁 | PASS | PASS | 不适用 |
+| 04B-04 | force-recreate 阻断旧容器/额外网络污染 | PASS | PASS | PENDING |
+| 04B-05 | 原 DEF-POC-01～05 无回退，ROOT tree 烟测可达 | PASS | PASS | PENDING |
+| 04B-06 | 文件传输 12 字段在任务、模板和提示词完全一致 | PASS | PASS | PENDING |
+| 04B-07 | 精确 v0.5.1 ZIP/Manifest/四镜像/SOURCE-COMMIT 一致 | PASS | PASS | PENDING |
 | 04B-08 | 公司真实 Windows RDP 文件传输矩阵 | 不适用 | 不适用 | PENDING |
 
-## 8. 公司 12 字段唯一口径
+## 8. 本机实现与审查结论
+
+- 冻结源码：`776aa99020e77f6d881170be7935293f75dfe216`；
+- 非交付 POC：`FE-012-04-POC-NON-DELIVERY-v0.5.1.zip`；
+- 外层 SHA-256：`76e000702ee6eabbb34f6fa38cc8109d23d37d901f97491873d82e829aef70c0`；
+- Java POC/default profile 各 `59 passed`，装配合同 `25 passed`，runtime ingress 单元/负向
+  `8 passed`；包内 validator、Manifest、四镜像和 JAR 校验 PASS；
+- 精确 ZIP 已在全新空白 Docker daemon 仅载入包内四镜像，并顺序通过 load-images、prepare、
+  preflight、deploy、status、validate；运行时确认 MySQL 23 表、Guacamole 到 MySQL DNS/TCP、两个
+  loopback 端口精确归属、两张入口网各一成员，以及 handoff→token→READ ROOT tree；
+- Spec 轴：PASS，无缺失、错误实现或范围扩张；Standards 轴：PASS，无文档标准违规或阻断性气味；
+- 以上只构成 `LOCAL_PASS / POC_PACKAGE_READY`。公司文件传输 12 字段全部保持 `PENDING`，不得由
+  本机模拟 RDP 结果代填，且不解锁 FE012-05。
+
+## 9. 公司 12 字段唯一口径
 
 ```text
 POC_PACKAGE_OR_SOURCE_MATCH=
@@ -148,7 +162,7 @@ POC_RESULT=
 任何未执行或证据不足字段保持 `PENDING`。只有包内门禁和全部真实 Windows RDP 业务证据满足任务书
 时才允许 `POC_RESULT=PASS`。
 
-## 9. 回滚与公司交接
+## 10. 回滚与公司交接
 
 - v0.5.1 使用全新目录、Compose project、网络和 MySQL 命名卷；
 - 任一门禁失败立即执行包内 `rollback.sh --stop` 并回传，不做现场绕行；

@@ -1,7 +1,7 @@
 # 项目状态
 
 更新时间：2026-08-30
-总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04A_POC_PACKAGE_READY / FE012-04_COMPANY_REVALIDATION_PENDING
+总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04B_POC_PACKAGE_READY / FE012-04_COMPANY_REVALIDATION_PENDING
 当前阶段：FE-012 内部试用资源配置、新鲜度/到期释放与租约级文件传输；FE-010 继续 deferred / POC_BLOCKED
 健康度：黄色（FE-012 资源配置、状态新鲜度、断开重连刷新和到期安全释放已本机实现并通过双轴审查；真实 Windows 文件传输 POC、正式文件传输、累计公司验证和最终包仍待完成）
 
@@ -43,6 +43,15 @@ Standards 双轴复审；这些结果只证明公司 POC 输入就绪。真实 W
 `45075df3d9f6820746c7750d87d247487a4404aa`，外层 SHA-256 为
 `4ba4eab7b096fd0e72a59c2382317713a7cdc2bc483aa4c2aafd42ad7892f15b`。它仍是非交付 POC；公司
 Windows RDP 12 字段重验继续为 `PENDING`，未解锁 FE012-05。
+
+公司随后确认 DEF-POC-06：v0.5.0 仅挂 internal 网络却保留 loopback `ports`，Docker 未形成宿主
+映射，故现场在 REST smoke 前 fail-closed 停止。FE012-04B v0.5.1 已恢复 Docker 原生 loopback
+发布，并把 companion/Guacamole 拆到两张单成员非 internal ingress，避免共享入口网重新引入
+`companion` DNS/ICC 歧义；runtime ownership gate 会在任何宿主 curl 前核验精确项目、容器、端口、
+网络和成员。冻结源码 `776aa99020e77f6d881170be7935293f75dfe216`，非交付包外层 SHA-256
+`76e000702ee6eabbb34f6fa38cc8109d23d37d901f97491873d82e829aef70c0`。精确 ZIP 在空白 daemon
+完整通过 handoff→token→READ ROOT tree 和全部本机门禁，Spec/Standards 均 PASS；公司 Windows
+RDP 12 字段仍全部 `PENDING`，FE012-05 继续阻断。
 
 并行准备：FE-011 r1 公司验证已因登录页坍缩阻断；本轮按 R2 任务书修复所有无侧栏认证状态、认证标题和
 用户名输入语义，修复根 Manifest UTF-8 LF 生成与 validator 负门禁，并把尚未公司验证的 FE-009C r3 矩阵纳入

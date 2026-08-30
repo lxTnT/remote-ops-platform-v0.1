@@ -106,9 +106,11 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
 - FE012-01～03 已本机通过；FE012-04 非交付 POC 已于 2026-08-28 绑定 `a20238d` 并完成本机包、
   离线镜像、运行合同和双轴门禁。下一里程碑是公司真实 Windows RDP 12 字段 POC；全部 PASS 前
   不启动 FE012-05，也不生成正式 `v0.9.0-r1`。
-- 公司 2026-08-29 首轮 POC 因五个运行时装配缺陷停在 `POC_RESULT=PENDING`；FE012-04A v0.5.0
-  已修复 db/password/schema/redeem 网络/连接 READ+ROOT 父标识，并通过精确包、全新 Compose、空白
-  daemon 与双轴门禁。修复版仍是非交付 POC，必须公司重验 12 字段 PASS 才能进入 FE012-05。
+- 公司首轮 POC 因五个运行时装配缺陷停在 `POC_RESULT=PENDING`，随后又确认 v0.5.0 仅 internal 网络
+  导致原生宿主端口未发布。FE012-04B v0.5.1 已在两张单成员非 internal ingress 上恢复 loopback
+  原生发布，并用 runtime ownership gate 阻断旧容器/代理污染；精确包在空白 daemon 完整通过
+  handoff→token→READ ROOT tree 和双轴门禁。它仍是非交付 POC，必须公司重验 12 字段 PASS 才能
+  进入 FE012-05。
 
 ## 阶段控制原则
 
