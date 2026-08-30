@@ -1,6 +1,6 @@
 # FE-012-04D：双向文件系统元数据流与 guacd 可写 HOME 修复
 
-状态：`IMPLEMENTED / LOCAL_GATES_PASS / REVIEW_PASS / PACKAGE_READY / COMPANY_PENDING / NON-DELIVERY`
+状态：`IMPLEMENTED / LOCAL_GATES_PASS / REVIEW_PASS / COMPANY_BLOCKED / SUPERSEDED_BY_FE-012-04E / NON-DELIVERY`
 
 最后更新：2026-08-31
 
@@ -244,3 +244,13 @@ ZIP 只有在该冻结提交上完成 builder、Manifest、JAR、四镜像、外
 
 最终组包门禁已按上述合同实际执行并通过，04D-01～05 的本机与精确包状态统一为 `PASS`；
 `PACKAGE_READY` 仅代表非交付 POC 输入可交公司重验，不改变 04D-06 及全部公司字段的 `PENDING`。
+
+## 12. v0.5.3 公司回传（2026-08-31）
+
+公司确认最终包 SHA、SOURCE、Manifest 97/97、load-images、prepare、preflight、deploy、status
+均 PASS；`validate` 在 guacd runtime mount 门禁 fail-closed 停止，浏览器/RDP/四策略未开始。
+DEF-POC-11 证明服务级短语法 tmpfs 位于 `HostConfig.Tmpfs`，而本任务 runtime validator 错误要求
+它必须位于 `.Mounts`；手工 inspect fixture 未覆盖真实 Docker 表示。prepare 同时仍缺显式
+`port=3389`，现场需要补参。因此 v0.5.3 最终为 `COMPANY_BLOCKED / POC_RESULT=PENDING`，其
+`PACKAGE_READY` 历史只表示交付前本机判定，已被现场结果取代。后续只由 FE-012-04E/v0.5.4
+处理，不修改或复用本包。
