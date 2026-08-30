@@ -163,6 +163,11 @@ final class Fe01204TransferInterpreter {
         }
     }
 
+    void closeSocket(Fe01204TransferSocket socket) {
+        cancelSocket(socket, "TUNNEL_CLOSED");
+        clearMetadata(socket);
+    }
+
     private static String cancelReason(String value) {
         if (value == null)
             return "TRANSFER_CANCELLED";
@@ -177,6 +182,15 @@ final class Fe01204TransferInterpreter {
 
     int activeTransferCount() {
         return transfers.size();
+    }
+
+    int metadataStreamCount() {
+        synchronized (gate) {
+            int count = 0;
+            for (Set<String> streams : metadataStreams.values())
+                count += streams.size();
+            return count;
+        }
     }
 
     private void startTransfer(Fe01204TransferSocket socket,

@@ -51,7 +51,7 @@ public final class Fe01204TransferProtocol implements Fe01204TransferRegistry.Ac
     }
 
     void closeSocket(Fe01204TransferSocket socket) {
-        interpreter.cancelSocket(socket, "TUNNEL_CLOSED");
+        interpreter.closeSocket(socket);
         sockets.remove(socket);
         Fe01204TransferRegistry.unregister(socket);
         if (sockets.isEmpty())
@@ -85,6 +85,10 @@ public final class Fe01204TransferProtocol implements Fe01204TransferRegistry.Ac
 
     int activeTransferCount() {
         return interpreter.activeTransferCount();
+    }
+
+    int metadataStreamCount() {
+        return interpreter.metadataStreamCount();
     }
 
     @Override

@@ -398,6 +398,83 @@ public final class Fe01204TransferProtocolRegressionTest {
     }
 
     @Test
+    public void metadataAndRealTransfersOnlyConflictOnTheSameSocketStream()
+            throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit);
+        MemorySocket metadataRaw = raw(
+                new GuacamoleInstruction("body", "object-meta", "41",
+                        FILESYSTEM_INDEX_MIME, "/nested"),
+                new GuacamoleInstruction("blob", "41", "e30="),
+                new GuacamoleInstruction("end", "41"));
+        MemorySocket siblingRaw = raw();
+        GuacamoleTunnel metadataTunnel = connect(protocol, metadataRaw);
+        GuacamoleTunnel siblingTunnel = connect(protocol, siblingRaw);
+        try {
+            GuacamoleReader metadataReader = metadataTunnel.getSocket().getReader();
+            metadataReader.readInstruction();
+            siblingTunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
+                    "file", "41", "text/plain", "sibling.txt"));
+            Assert.assertEquals(1, protocol.activeTransferCount());
+
+            try {
+                metadataTunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
+                        "file", "41", "text/plain", "same-socket.txt"));
+                Assert.fail("metadata and real transfer must conflict on one socket");
+            }
+            catch (GuacamoleException expected) {
+                Assert.assertEquals("FILE_TRANSFER_STREAM_BUSY", expected.getMessage());
+            }
+            Assert.assertEquals(1, protocol.activeTransferCount());
+            Assert.assertEquals("blob", metadataReader.readInstruction().getOpcode());
+            Assert.assertEquals("end", metadataReader.readInstruction().getOpcode());
+            Assert.assertEquals(1, audit.events.size());
+        }
+        finally {
+            protocol.cancelAll("operator-kill");
+            metadataTunnel.close();
+            siblingTunnel.close();
+        }
+    }
+
+    @Test
+    public void twoArgumentServerErrorOnlyFailsItsSocketAndPreservesSiblingTransfer()
+            throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit);
+        MemorySocket metadataRaw = raw(
+                new GuacamoleInstruction("body", "object-meta", "42",
+                        FILESYSTEM_INDEX_MIME, "/nested"),
+                new GuacamoleInstruction("error", "socket failed", "19"));
+        MemorySocket siblingRaw = raw(
+                new GuacamoleInstruction("body", "object-file", "43", "text/plain",
+                        "sibling.txt"),
+                new GuacamoleInstruction("blob", "43", "aGk="),
+                new GuacamoleInstruction("end", "43"));
+        GuacamoleTunnel metadataTunnel = connect(protocol, metadataRaw);
+        GuacamoleTunnel siblingTunnel = connect(protocol, siblingRaw);
+        try {
+            GuacamoleReader metadataReader = metadataTunnel.getSocket().getReader();
+            GuacamoleReader siblingReader = siblingTunnel.getSocket().getReader();
+            metadataReader.readInstruction();
+            siblingReader.readInstruction();
+            Assert.assertEquals(1, protocol.activeTransferCount());
+            metadataReader.readInstruction();
+            Assert.assertEquals(1, protocol.activeTransferCount());
+            siblingReader.readInstruction();
+            siblingReader.readInstruction();
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertEquals(2, audit.events.size());
+            Assert.assertEquals(Fe01204TransferEventBridge.EventKind.COMPLETE,
+                    audit.events.get(1).getKind());
+        }
+        finally {
+            metadataTunnel.close();
+            siblingTunnel.close();
+        }
+    }
+
+    @Test
     public void realTransferCannotReuseActiveMetadataStreamOnSameSocket() throws Exception {
         RecordingAuditStore audit = new RecordingAuditStore();
         Fe01204TransferProtocol protocol = protocol(audit);
@@ -462,6 +539,24 @@ public final class Fe01204TransferProtocolRegressionTest {
             first.close();
             second.close();
         }
+    }
+
+    @Test
+    public void closingSocketMidMetadataReleasesInternalState() throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit);
+        MemorySocket raw = raw(new GuacamoleInstruction("body", "object-close", "41",
+                FILESYSTEM_INDEX_MIME, "/nested"));
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        Assert.assertEquals("body", tunnel.getSocket().getReader()
+                .readInstruction().getOpcode());
+        Assert.assertEquals(1, protocol.metadataStreamCount());
+
+        tunnel.close();
+
+        Assert.assertEquals(0, protocol.metadataStreamCount());
+        Assert.assertEquals(0, protocol.activeTransferCount());
+        Assert.assertTrue(audit.events.isEmpty());
     }
 
     @Test
