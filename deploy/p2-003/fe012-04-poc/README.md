@@ -28,7 +28,7 @@
 
 - `docker-compose.yml`：只含 POC 命名的 MySQL、guacd、companion、Guacamole 服务。
 - `scripts/`：`prepare`、`preflight`、`deploy`、`status`、`validate`、`rollback`、`cleanup`、
-  `smoke-runtime-assembly`、`smoke-rest-tree`、脱敏采集、离线镜像 load，以及 Guacamole runtime
+  `smoke-runtime-assembly`、原生端口归属门禁、`smoke-rest-tree`、脱敏采集、离线镜像 load，以及 Guacamole runtime
   env wrapper。
 - `companion/`：POC companion 镜像定义；源码随包放在 `source/gateway/app/poc/companion.py`。
 - `validator/`：本机结构/路径/JAR 检查与分离的 `LOCAL_CONTRACT_*` 输出。
@@ -45,7 +45,7 @@ docker compose --env-file deploy/p2-003/fe012-04-poc/.env.example `
   -f deploy/p2-003/fe012-04-poc/docker-compose.yml config
 ```
 
-临时包只能由 `tools/build-poc-package.ps1` 生成，名称必须为 v0.5.0 的
+临时包只能由 `tools/build-poc-package.ps1` 生成，名称必须为 v0.5.1 的
 `POC-NON-DELIVERY` 包，并通过 `tools/validate-poc-package.ps1`。builder 会从当前干净 Git
 HEAD 建立固定提交 archive，使用 digest 固定的 Maven/Python 输入构建并绑定 JAR/companion
 image，携带锁定的 Guacamole 1.6 MySQL schema，最后再次确认 HEAD 未变化且 worktree 干净。
@@ -55,7 +55,8 @@ image，携带锁定的 Guacamole 1.6 MySQL schema，最后再次确认 HEAD 未
 启动隔离 Compose 后，`scripts/validate.sh` 先执行
 `scripts/smoke-runtime-assembly.sh`：确认 mysql、guacamole、companion（以及其依赖 guacd）处于
 运行状态，使用容器内 secret 查询 `guacamole_db` 恰好 23 张表，并拒绝 Guacamole JDBC/数据库
-初始化错误；随后再执行真实的 `scripts/smoke-rest-tree.sh`，访问 companion handoff、用同一 cookie
+初始化错误；随后 `scripts/assert-runtime-ingress.sh` 先确认宿主端口由当前精确容器原生发布，
+再执行真实的 `scripts/smoke-rest-tree.sh`，访问 companion handoff、用同一 cookie
 请求 Guacamole token，最后读取 `connectionGroups/ROOT/tree?permission=READ`，要求恰好出现当前
 `poc-connection`。两段烟测都不会输出 token/cookie/secret，不能在 Docker 守护进程不可用时用
 静态检查替代。

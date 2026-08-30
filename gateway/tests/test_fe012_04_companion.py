@@ -538,11 +538,11 @@ def test_compose_and_scripts_bind_guacd_and_both_tls_names() -> None:
     assert "https://127.0.0.1:8184/guacamole" in runbook
 
 
-def test_builder_and_validator_have_v04_complete_archive_contract() -> None:
+def test_builder_and_validator_have_v051_complete_archive_contract() -> None:
     root = Path(__file__).parents[2] / "deploy/p2-003/fe012-04-poc"
     builder = (root / "tools/build-poc-package.ps1").read_text(encoding="utf-8")
     validator = (root / "validator/fe012_04_validator.py").read_text(encoding="utf-8")
-    assert "v0.4.0" in builder
+    assert "v0.5.1" in builder
     assert "--no-cache" in builder
     assert "rewrite-timestamp=true" in builder
     assert "SOURCE_DATE_EPOCH=315532800" in builder
@@ -559,6 +559,10 @@ def test_builder_and_validator_have_v04_complete_archive_contract() -> None:
     )
     assert "Assert-PendingCompanyContract" in powershell_validator
     assert "validate-pending-contract.ps1" in builder
+    assert "assert-runtime-ingress.sh" in builder
+    assert "validate_runtime_ingress.py" in builder
+    assert "test_runtime_ingress.py" in builder
+    assert "COMPANY-AI-EXECUTION-PROMPT.md" in builder
     assert "runtime image archive must contain exactly four image records" in powershell_validator
     assert "runtime image archive is missing a distinct tagged image record" in powershell_validator
     assert 'runtime_image_count_contract = "runtime-image-count=4"' in validator
@@ -571,6 +575,68 @@ def test_builder_and_validator_have_v04_complete_archive_contract() -> None:
     assert "verify_local_image.py" in load_images
     dockerfile = (root / "companion/Dockerfile").read_text(encoding="utf-8")
     assert "ARG SOURCE_DATE_EPOCH=315532800" in dockerfile
+
+
+def test_v051_operator_ingress_and_runtime_ownership_gate_are_native() -> None:
+    root = Path(__file__).parents[2] / "deploy/p2-003/fe012-04-poc"
+    compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
+    deploy = (root / "scripts/deploy.sh").read_text(encoding="utf-8")
+    validate = (root / "scripts/validate.sh").read_text(encoding="utf-8")
+    runtime_gate = (root / "scripts/assert-runtime-ingress.sh").read_text(encoding="utf-8")
+    assert "remote-ops-fe012-04-poc-v0-5-1-operator-ingress" in compose
+    assert 'com.docker.network.bridge.enable_ip_masquerade: "false"' in compose
+    assert 'com.docker.network.bridge.enable_icc: "false"' in compose
+    assert "--force-recreate mysql guacd companion guacamole" in deploy
+    assert validate.index("assert-runtime-ingress.sh") < validate.index("smoke-rest-tree.sh")
+    assert "compose ps -q companion" in runtime_gate
+    assert "compose ps -q guacamole" in runtime_gate
+    assert ".NetworkSettings.Ports" in runtime_gate
+
+
+def test_v051_compose_validator_rejects_ingress_isolation_regressions(tmp_path: Path) -> None:
+    root = Path(__file__).parents[2] / "deploy/p2-003/fe012-04-poc"
+    tool = root / "validator/fe012_04_validator.py"
+    spec = importlib.util.spec_from_file_location("fe01204_ingress_validator", tool)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    compose_path = root / "docker-compose.yml"
+    compose = compose_path.read_text(encoding="utf-8")
+    module.validate_compose(compose_path)
+
+    mutations = {
+        "internal": compose.replace(
+            "  fe012-04-poc-operator-ingress:\n"
+            "    name: remote-ops-fe012-04-poc-v0-5-1-operator-ingress\n"
+            "    driver: bridge\n",
+            "  fe012-04-poc-operator-ingress:\n"
+            "    name: remote-ops-fe012-04-poc-v0-5-1-operator-ingress\n"
+            "    internal: true\n"
+            "    driver: bridge\n",
+        ),
+        "masquerade": compose.replace(
+            'com.docker.network.bridge.enable_ip_masquerade: "false"',
+            'com.docker.network.bridge.enable_ip_masquerade: "true"',
+        ),
+        "missing-member": compose.replace(
+            "      - fe012-04-poc-extension-control\n"
+            "      - fe012-04-poc-operator-ingress\n\n  guacamole:",
+            "      - fe012-04-poc-extension-control\n\n  guacamole:",
+        ),
+        "database-member": compose.replace(
+            "    networks:\n      - fe012-04-poc-db\n    healthcheck:",
+            "    networks:\n"
+            "      - fe012-04-poc-db\n"
+            "      - fe012-04-poc-operator-ingress\n"
+            "    healthcheck:",
+        ),
+    }
+    for name, mutated in mutations.items():
+        assert mutated != compose, f"mutation did not alter Compose: {name}"
+        candidate = tmp_path / f"{name}.yml"
+        candidate.write_text(mutated, encoding="utf-8", newline="\n")
+        with pytest.raises(module.ValidationError):
+            module.validate_compose(candidate)
 
 
 def test_powershell_pending_contract_rejects_pass_and_crlf(tmp_path: Path) -> None:

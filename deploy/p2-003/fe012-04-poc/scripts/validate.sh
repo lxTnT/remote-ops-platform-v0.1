@@ -19,6 +19,11 @@ python3 "${ROOT_DIR}/validator/fe012_04_validator.py" \
 # a healthy-looking container set whose database/schema/JDBC startup is broken.
 bash "${SCRIPT_DIR}/smoke-runtime-assembly.sh"
 
+# Prove that loopback ports are owned by this exact Compose project's
+# companion and Guacamole containers. A host-side proxy or stale listener
+# must never be able to satisfy the following REST smoke by itself.
+bash "${SCRIPT_DIR}/assert-runtime-ingress.sh"
+
 # The runtime assembly gate cannot prove that Guacamole can authenticate the
 # browser handoff.  Run the real HTTPS handoff -> token -> ROOT tree path while
 # the isolated Compose stack is up; the smoke script never prints token/cookie

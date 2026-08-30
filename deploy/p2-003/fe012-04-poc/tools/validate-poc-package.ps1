@@ -8,8 +8,8 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'validate-pending-contract.ps1')
 $package = (Resolve-Path -LiteralPath $PackagePath).Path
 if ([IO.Path]::GetExtension($package) -ne '.zip') { throw 'POC package must be a ZIP' }
-if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY-v0\.5\.0') {
-    throw 'POC package must be the v0.5.0 POC-NON-DELIVERY package'
+if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY-v0\.5\.1') {
+    throw 'POC package must be the v0.5.1 POC-NON-DELIVERY package'
 }
 
 Add-Type -AssemblyName System.IO.Compression
@@ -188,17 +188,19 @@ try {
 
         foreach ($required in @(
             '.env.example', 'README.md', 'EXACT-EVENT-BOUNDARY.md', 'COMPANY-POC-RUNBOOK.md',
+            'COMPANY-AI-EXECUTION-PROMPT.md',
             'docker-compose.yml', 'companion/Dockerfile', 'scripts/common.sh', 'scripts/prepare.sh',
             'scripts/preflight.sh', 'scripts/deploy.sh', 'scripts/status.sh', 'scripts/rollback.sh',
             'scripts/cleanup.sh', 'scripts/cleanup-leases.sh', 'scripts/validate.sh', 'scripts/collect-evidence.sh',
-            'scripts/load-images.sh', 'scripts/guacamole-entrypoint.sh', 'scripts/smoke-runtime-assembly.sh',
-            'scripts/smoke-rest-tree.sh',
+            'scripts/load-images.sh', 'scripts/guacamole-entrypoint.sh', 'scripts/assert-runtime-ingress.sh',
+            'scripts/smoke-runtime-assembly.sh', 'scripts/smoke-rest-tree.sh',
             'scripts/tomcat-tls-entrypoint.sh', 'schema/guacamole-auth-jdbc-mysql-1.6.0.sql',
             'validator/fe012_04_validator.py',
             'templates/POC-12-FIELDS.template.md', 'tools/canonicalize_docker_archive.py',
             'tools/verify_local_image.py', 'tools/validate_compose_ports.py',
+            'tools/validate_runtime_ingress.py',
             'tools/validate-pending-contract.ps1', 'tools/test_assembly_contract.py',
-            'tools/test_entrypoint_secret.py',
+            'tools/test_entrypoint_secret.py', 'tools/test_runtime_ingress.py',
             'tools/validate-poc-package.ps1',
             'tools/build-poc-package.ps1', 'runtime/extension/remote-ops-fe012-04-poc.jar',
             'runtime/catalog/.keep', 'runtime/secrets/.keep', 'runtime/ca/.keep',
@@ -240,6 +242,9 @@ try {
     )
     Invoke-NativeChecked -FilePath $python.Source -Arguments @(
         (Join-Path $stage 'tools/test_entrypoint_secret.py')
+    )
+    Invoke-NativeChecked -FilePath $python.Source -Arguments @(
+        (Join-Path $stage 'tools/test_runtime_ingress.py')
     )
 
     $sourceCommit = (Decode-Utf8 ([IO.File]::ReadAllBytes((Join-Path $stage 'SOURCE-COMMIT.txt'))) 'SOURCE-COMMIT.txt' $true).Trim()
@@ -291,8 +296,8 @@ try {
     finally { $jar.Dispose() }
     $imageManifestPath = Join-Path $stage 'images/IMAGE-MANIFEST.txt'
     $imageManifest = Decode-Utf8 ([IO.File]::ReadAllBytes($imageManifestPath)) 'images/IMAGE-MANIFEST.txt' $true
-    if ($imageManifest -notmatch '(?m)^format=fe012-04-poc-image-manifest-v0\.5$') {
-        Fail 'IMAGE-MANIFEST format is not v0.5'
+    if ($imageManifest -notmatch '(?m)^format=fe012-04-poc-image-manifest-v0\.5\.1$') {
+        Fail 'IMAGE-MANIFEST format is not v0.5.1'
     }
     if ($imageManifest -notmatch '(?m)^archive-format=canonical-docker-save-v1$') {
         Fail 'runtime image archive format is not canonical-docker-save-v1'

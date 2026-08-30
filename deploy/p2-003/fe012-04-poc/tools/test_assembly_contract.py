@@ -199,14 +199,14 @@ class AssemblyContractTest(unittest.TestCase):
         mysql = service_block("mysql")
         self.assertIn("/docker-entrypoint-initdb.d/01-guacamole-schema.sql", mysql)
         self.assertRegex(mysql, r"(?m)^\s+read_only:\s*true\s*$")
-        self.assertIn("remote-ops-fe012-04-poc-v0-5-0-mysql-data", COMPOSE)
+        self.assertIn("remote-ops-fe012-04-poc-v0-5-1-mysql-data", COMPOSE)
 
     def test_companion_has_one_deterministic_internal_hostname_path(self) -> None:
         companion = service_block("companion")
         guacamole = service_block("guacamole")
         self.assertIn("- fe012-04-poc-extension-control", companion)
-        self.assertNotIn("- fe012-04-poc-operator-ingress", companion)
-        self.assertNotIn("- fe012-04-poc-operator-ingress", guacamole)
+        self.assertIn("- fe012-04-poc-operator-ingress", companion)
+        self.assertIn("- fe012-04-poc-operator-ingress", guacamole)
         self.assertIn("fe012-04-poc-extension-control", guacamole)
         self.assertIn("https://companion:", guacamole)
 
@@ -372,8 +372,8 @@ class AssemblyContractTest(unittest.TestCase):
         ):
             self.assertIn(marker, text, f"{label} must include the runtime assembly smoke script")
 
-    def test_runbook_cleanup_uses_versioned_v05_resources(self) -> None:
-        self.assertIn("remote-ops-fe012-04-poc-v0-5-0", RUNBOOK)
+    def test_runbook_cleanup_uses_versioned_v051_resources(self) -> None:
+        self.assertIn("remote-ops-fe012-04-poc-v0-5-1", RUNBOOK)
         self.assertNotIn(
             "只操作显式 `remote-ops-fe012-04-poc` Compose 资源",
             RUNBOOK,

@@ -9,9 +9,9 @@ $pocRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $pocRoot '..\..\..')).Path
 $productionRelative = 'gateway\guacamole-extension\production'
 $jarName = 'remote-ops-fe012-04-poc.jar'
-# The v0.4.0 candidate is retained only as historical context; this builder
-# emits the repaired v0.5.0 non-delivery candidate below.
-$zipName = 'FE-012-04-POC-NON-DELIVERY-v0.5.0.zip'
+# Earlier candidates are retained only as historical context; this builder
+# emits the repaired v0.5.1 non-delivery candidate below.
+$zipName = 'FE-012-04-POC-NON-DELIVERY-v0.5.1.zip'
 $mavenImage = 'maven:3.9-eclipse-temurin-8@sha256:b595d84453cef0567168b65c0566743114a6a47d2ad7e7a712a20cf4f4555fd4'
 $pythonImage = 'python:3.12-alpine@sha256:d09d15e60962ca365d1cd544a48773bac9d33f2fb1b00f2aa0deec78ade7dc31'
 $guacamoleImage = 'guacamole/guacamole:1.6.0@sha256:f344085e618bb05e22b964b0208dbd06d3468275bac70206f93805245e067b40'
@@ -20,7 +20,7 @@ $mysqlImage = 'mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86
 $guacamoleExportTag = 'guacamole/guacamole:1.6.0'
 $guacdExportTag = 'guacamole/guacd:1.6.0'
 $mysqlExportTag = 'mysql:8.0'
-$companionImageName = 'remote-ops-fe012-04-poc-companion:v0.5.0'
+$companionImageName = 'remote-ops-fe012-04-poc-companion:v0.5.1'
 $lf = [string][char]10
 
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
@@ -272,19 +272,20 @@ try {
 
     $packageFiles = @(
         '.env.example', 'README.md', 'EXACT-EVENT-BOUNDARY.md', 'COMPANY-POC-RUNBOOK.md',
+        'COMPANY-AI-EXECUTION-PROMPT.md',
         'docker-compose.yml', 'companion/Dockerfile', 'schema/guacamole-auth-jdbc-mysql-1.6.0.sql',
         'scripts/common.sh', 'scripts/prepare.sh',
         'scripts/preflight.sh', 'scripts/deploy.sh', 'scripts/status.sh', 'scripts/rollback.sh',
         'scripts/cleanup.sh', 'scripts/cleanup-leases.sh', 'scripts/validate.sh',
-        'scripts/smoke-runtime-assembly.sh', 'scripts/smoke-rest-tree.sh',
+        'scripts/assert-runtime-ingress.sh', 'scripts/smoke-runtime-assembly.sh', 'scripts/smoke-rest-tree.sh',
         'scripts/collect-evidence.sh', 'scripts/load-images.sh', 'scripts/guacamole-entrypoint.sh',
         'scripts/tomcat-tls-entrypoint.sh',
         'validator/fe012_04_validator.py', 'templates/POC-12-FIELDS.template.md',
         'tools/canonicalize_docker_archive.py', 'tools/verify_local_image.py',
-        'tools/validate_compose_ports.py',
+        'tools/validate_compose_ports.py', 'tools/validate_runtime_ingress.py',
         'tools/validate-pending-contract.ps1',
         'tools/validate-poc-package.ps1', 'tools/test_assembly_contract.py',
-        'tools/test_entrypoint_secret.py',
+        'tools/test_entrypoint_secret.py', 'tools/test_runtime_ingress.py',
         'tools/build-poc-package.ps1'
     )
     foreach ($relative in $packageFiles) {
@@ -446,7 +447,7 @@ try {
     Copy-BinaryEntry $canonicalImageTarTwo $imageTar
     $imageTarHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $imageTar).Hash.ToLowerInvariant()
     $imageManifest = @(
-        'format=fe012-04-poc-image-manifest-v0.5',
+        'format=fe012-04-poc-image-manifest-v0.5.1',
         'archive-format=canonical-docker-save-v1',
         'runtime-image-count=4',
         'reproducibility=two-no-cache-companion-builds-and-two-canonical-staging-archives',

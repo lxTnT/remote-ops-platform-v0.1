@@ -8,7 +8,7 @@ secret/CA；禁止医院 VPN、生产工作空间、正式 JAR、真实目标或
 
 ## 0. 校验包和目录
 
-在公司工作机的新目录中执行，包名、SHA 和包内容任一不匹配都立即停止。v0.5.0 使用全新的
+在公司工作机的新目录中执行，包名、SHA 和包内容任一不匹配都立即停止。v0.5.1 使用全新的
 Compose project 和 MySQL volume 名称，不能复用 v0.4.0 的现场目录或卷：
 
 ```bash
@@ -67,9 +67,15 @@ storage 或导入 cookie。宿主机受控入口固定先使用 companion 的
 `https://127.0.0.1:8184/guacamole/`；证书的 IP SAN 会让这些入口执行真实 hostname verification。Java 扩展到 companion 的内部请求
 仍固定使用 `https://companion:<port>/...`，不能改成 loopback。
 
-v0.5.0 的 MySQL 只加入 `fe012-04-poc-db`，不发布宿主机端口；Guacamole 同时通过该隔离
+`companion` 与 `guacamole` 额外加入版本化的非 internal `fe012-04-poc-operator-ingress`，只用于
+Docker 把 8443/8184 发布到宿主 `127.0.0.1`；该网络关闭 masquerade 和 ICC，MySQL 与 guacd
+不得加入。`validate.sh` 会在任何宿主 curl 前检查当前 Compose 的精确容器 ID、标签、网络成员和
+`NetworkSettings.Ports`。不得运行包外代理、手工 `docker network connect` 或用其他 listener
+代替容器原生端口发布。
+
+v0.5.1 的 MySQL 只加入 `fe012-04-poc-db`，不发布宿主机端口；Guacamole 同时通过该隔离
 db 网络访问 MySQL，并通过唯一的 `fe012-04-poc-extension-control` 网络访问 companion。
-首次使用全新的 v0.5.0 volume 时，MySQL 由包内锁定的 Guacamole 1.6 schema 自动初始化，
+首次使用全新的 v0.5.1 volume 时，MySQL 由包内锁定的 Guacamole 1.6 schema 自动初始化，
 不得执行现场手工 SQL 或 `docker network connect`。Guacamole wrapper 会把
 `/run/secrets/mysql_password` 安全翻译为官方镜像识别的 `MYSQL_PASSWORD`，缺失、空值、
 多行或控制字符均 fail-closed。
@@ -105,7 +111,8 @@ Compose 启动后执行一次真实 REST 树烟测（不得跳过）：
 bash scripts/validate.sh | tee runtime/results/local-contract.txt
 ```
 
-该命令先执行静态装配合同，再调用 `scripts/smoke-rest-tree.sh` 完成
+该命令先执行静态装配合同和数据库运行时检查，再调用 `scripts/assert-runtime-ingress.sh` 证明
+两个 loopback 端口属于本轮精确容器，最后由 `scripts/smoke-rest-tree.sh` 完成
 `handoff → Guacamole token → connectionGroups/ROOT/tree?permission=READ`，要求 ROOT 中
 恰好出现当前 `poc-connection`，并且不会将 token、cookie 或响应原文写入输出。烟测失败时
 不得进入 Windows RDP 文件传输矩阵。
@@ -166,6 +173,6 @@ bash scripts/rollback.sh --stop
 sudo env CONFIRM_FE012_04_REMOVE_DATA=REMOVE-FE012-04-POC-DATA bash scripts/rollback.sh --remove-data
 ```
 
-脚本只操作显式 `remote-ops-fe012-04-poc-v0-5-0` Compose project 对应的 POC 资源（包括
-`remote-ops-fe012-04-poc-v0-5-0-mysql-data` volume）和包内 runtime；禁止 `docker system prune`、
+脚本只操作显式 `remote-ops-fe012-04-poc-v0-5-1` Compose project 对应的 POC 资源（包括
+`remote-ops-fe012-04-poc-v0-5-1-mysql-data` volume）和包内 runtime；禁止 `docker system prune`、
 宽泛 `docker network/volume rm` 或宽泛目录删除。清理结果不能证明正式 RDP、租约或文件传输已完成。

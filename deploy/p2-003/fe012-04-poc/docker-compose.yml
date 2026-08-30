@@ -1,4 +1,4 @@
-name: ${FE012_04_POC_COMPOSE_PROJECT_NAME:-remote-ops-fe012-04-poc-v0-5-0}
+name: ${FE012_04_POC_COMPOSE_PROJECT_NAME:-remote-ops-fe012-04-poc-v0-5-1}
 
 # FE012-04 POC ONLY. This project is independent from deploy/p2-003's formal
 # Compose project. All bind mounts resolve to this package's runtime/ tree.
@@ -130,6 +130,7 @@ services:
       - poc_activity_secret
     networks:
       - fe012-04-poc-extension-control
+      - fe012-04-poc-operator-ingress
 
   guacamole:
     image: "${FE012_04_POC_GUACAMOLE_IMAGE:?set FE012_04_POC_GUACAMOLE_IMAGE}"
@@ -215,6 +216,7 @@ services:
       - fe012-04-poc-guac-backend
       - fe012-04-poc-db
       - fe012-04-poc-extension-control
+      - fe012-04-poc-operator-ingress
     ports:
       - "127.0.0.1:${FE012_04_POC_BIND_PORT:-8184}:8443"
     depends_on:
@@ -245,21 +247,27 @@ secrets:
 
 volumes:
   fe012-04-poc-mysql-data:
-    name: remote-ops-fe012-04-poc-v0-5-0-mysql-data
+    name: remote-ops-fe012-04-poc-v0-5-1-mysql-data
 
 networks:
   fe012-04-poc-db:
-    name: remote-ops-fe012-04-poc-db
+    name: remote-ops-fe012-04-poc-v0-5-1-db
     internal: true
   fe012-04-poc-guac-backend:
-    name: remote-ops-fe012-04-poc-guac-backend
+    name: remote-ops-fe012-04-poc-v0-5-1-guac-backend
     internal: true
   fe012-04-poc-extension-control:
-    name: remote-ops-fe012-04-poc-extension-control
+    name: remote-ops-fe012-04-poc-v0-5-1-extension-control
     internal: true
   fe012-04-poc-rdp-egress:
-    name: remote-ops-fe012-04-poc-rdp-egress
+    name: remote-ops-fe012-04-poc-v0-5-1-rdp-egress
     driver: bridge
     driver_opts:
       com.docker.network.bridge.enable_ip_masquerade: "true"
+      com.docker.network.bridge.enable_icc: "false"
+  fe012-04-poc-operator-ingress:
+    name: remote-ops-fe012-04-poc-v0-5-1-operator-ingress
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
       com.docker.network.bridge.enable_icc: "false"

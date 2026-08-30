@@ -8,6 +8,6 @@ require_isolated_runtime
 bash "${SCRIPT_DIR}/prepare.sh"
 bash "${SCRIPT_DIR}/preflight.sh"
 
-compose up -d mysql guacd guacamole
+compose up -d --force-recreate mysql guacd companion guacamole
 compose ps
 printf 'RESULT: PASS\nREASON: only FE012-04 isolated POC services were started\n'
