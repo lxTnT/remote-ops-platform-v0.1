@@ -420,6 +420,15 @@ class AssemblyContractTest(unittest.TestCase):
         self.assertIn("ReadonlyRootfs", GUACD_MOUNT_VALIDATOR)
         self.assertIn("CapDrop", GUACD_MOUNT_VALIDATOR)
         self.assertIn("SecurityOpt", GUACD_MOUNT_VALIDATOR)
+        for marker in (
+            "FE012_04_POC_TRANSFER_ROOT_HOST_PATH",
+            "--transfer-source",
+            "--expected-network",
+            "remote-ops-fe012-04-poc-v0-5-3-guac-backend",
+            "remote-ops-fe012-04-poc-v0-5-3-rdp-egress",
+            "NetworkSettings",
+        ):
+            self.assertIn(marker, RUNTIME_ASSEMBLY + GUACD_MOUNT_VALIDATOR)
 
     def test_guacd_mount_validator_is_packaged_and_validated(self) -> None:
         for label, text in (

@@ -37,7 +37,9 @@
 - `templates/`：12 字段公司回传模板，默认全部 `PENDING`。
 - `tools/`：拒绝脏树、运行 Maven profile、固定 ZIP 元数据并验证归档的 builder/validator；
   `validate_guacd_mounts.py` 由运行时 smoke 读取受控 `docker inspect`，确认 `/home/guacd`
-  tmpfs 与容器加固边界未被放宽；`test_assembly_contract.py` 与对应单元测试是无需启动
+  tmpfs、`/transfer` 宿主 Source 与本轮 `runtime/transfer` realpath 精确一致，且 guacd
+  网络集合只包含版本化的 `guac-backend` 与 `rdp-egress`；缺失/额外/错误网络或路径会被
+  fail-closed；`test_assembly_contract.py` 与对应单元测试是无需启动
   POC 服务即可运行的装配红绿门禁。
 
 ## 本机检查

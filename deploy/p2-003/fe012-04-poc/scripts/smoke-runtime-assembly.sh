@@ -12,6 +12,7 @@ require_command grep
 require_command mktemp
 require_command python3
 assert_runtime_paths
+transfer_source="$(runtime_path FE012_04_POC_TRANSFER_ROOT_HOST_PATH "$(env_value FE012_04_POC_TRANSFER_ROOT_HOST_PATH)")"
 
 scratch_dir="$(mktemp -d "${runtime_root}/.runtime-assembly.XXXXXX")"
 trap 'rm -rf -- "${scratch_dir}"' EXIT
@@ -41,6 +42,9 @@ docker inspect "${guacd_id}" >"${guacd_inspect}" 2>"${compose_error}" \
   || fail 'isolated Compose guacd inspect cannot be read'
 python3 "${ROOT_DIR}/tools/validate_guacd_mounts.py" \
   --inspect "${guacd_inspect}" \
+  --transfer-source "${transfer_source}" \
+  --expected-network remote-ops-fe012-04-poc-v0-5-3-guac-backend \
+  --expected-network remote-ops-fe012-04-poc-v0-5-3-rdp-egress \
   || fail 'guacd mount or hardening contract is not exact'
 
 database="$(env_value FE012_04_POC_MYSQL_DATABASE)"

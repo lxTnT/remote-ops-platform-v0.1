@@ -63,7 +63,9 @@ FE-012-04D 的 `prepare.sh` 会在每次生成 catalog 时固定写入且只写�
 `validate.sh` 的 `LOCAL_CONTRACT_*` 只表示本机结构合同；其中
 `smoke-runtime-assembly.sh` 会读取当前 guacd 的受控 `docker inspect`，要求 `/tmp`、唯一
 `/home/guacd` tmpfs 与 `/transfer` bind 恰好存在，并复核 `read_only`、`cap_drop: ALL` 和
-`no-new-privileges:true`；公司 12 字段（包括 `POC_RESULT`）
+`no-new-privileges:true`。它还把 `/transfer` 的宿主 `Source` 与本轮 `runtime/transfer`
+realpath 精确比较，并要求 guacd 的网络集合恰为版本化的 `guac-backend` 与 `rdp-egress`
+两项；缺失、额外或错误网络以及其他宿主目录均 fail-closed。公司 12 字段（包括 `POC_RESULT`）
 默认并且在没有现场脱敏证据时全部为 `PENDING`。本机 Maven/Python/fixture PASS 不能替代
 Windows/Guacamole 现场结果。
 

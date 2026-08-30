@@ -44,8 +44,28 @@ def _require_exact_set(actual: Any, expected: set[str], label: str) -> None:
         raise GuacdMountValidationError(f"guacd {label} hardening is not exact")
 
 
-def validate(record: dict[str, Any]) -> None:
-    """Require exact guacd mounts and the unchanged container hardening."""
+def validate(
+    record: dict[str, Any], *, transfer_source: str, expected_networks: Any
+) -> None:
+    """Require exact guacd mounts, networks, and unchanged hardening.
+
+    ``transfer_source`` is supplied by the runtime gate after resolving the
+    controlled host directory.  It is intentionally compared byte-for-byte
+    with Docker's inspected bind source; a different host path must fail
+    closed even when it happens to expose the same files.
+    """
+
+    if not isinstance(transfer_source, str) or not transfer_source:
+        raise GuacdMountValidationError(
+            "guacd controlled transfer source is not exact"
+        )
+    if (
+        not isinstance(expected_networks, (list, tuple))
+        or any(not isinstance(name, str) or not name for name in expected_networks)
+        or len(set(expected_networks)) != len(expected_networks)
+    ):
+        raise GuacdMountValidationError("guacd expected network set is invalid")
+    expected_network_set = set(expected_networks)
 
     state = record.get("State")
     if not isinstance(state, dict) or state.get("Running") is not True:
@@ -95,14 +115,36 @@ def validate(record: dict[str, Any]) -> None:
         raise GuacdMountValidationError(
             "guacd /transfer must remain a writable controlled bind"
         )
+    if transfer.get("Source") != transfer_source:
+        raise GuacdMountValidationError(
+            "guacd /transfer source is not the controlled runtime directory"
+        )
+
+    network_settings = record.get("NetworkSettings")
+    if not isinstance(network_settings, dict):
+        raise GuacdMountValidationError("guacd network settings are missing")
+    networks = network_settings.get("Networks")
+    if (
+        not isinstance(networks, dict)
+        or any(not isinstance(name, str) for name in networks)
+        or set(networks) != expected_network_set
+        or len(networks) != len(expected_network_set)
+    ):
+        raise GuacdMountValidationError("guacd network set is not exact")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--inspect", type=Path, required=True)
+    parser.add_argument("--transfer-source", required=True)
+    parser.add_argument("--expected-network", action="append", required=True)
     args = parser.parse_args()
     try:
-        validate(_single_record(args.inspect))
+        validate(
+            _single_record(args.inspect),
+            transfer_source=args.transfer_source,
+            expected_networks=args.expected_network,
+        )
     except GuacdMountValidationError as exc:
         print(f"RESULT: FAIL\nREASON: {exc}", file=sys.stderr)
         return 1

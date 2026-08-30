@@ -213,3 +213,26 @@ git diff --check                                                                
 
 本记录不更新公司字段：`DYNAMIC_LEASE_POLICY`、`WINDOWS_VIRTUAL_DRIVE` 等公司证据仍为
 `PENDING`；需主代理完成双轴审查、修订历史 Python 测试范围后再决定是否冻结和组包。
+
+## 11. 双轴审查 follow-up（2026-08-31）
+
+本节修订第 10 节中的中间状态，记录同一实现分支在审查发现后的原子 follow-up；仍不代表
+精确 ZIP、公司现场或 Windows 文件传输通过。
+
+- Java ACK 顺序修复：`observeServer()` 现在先按 socket+stream 识别 metadata
+  `acknowledgeMetadata()`，只有未注册 metadata 才回退到原有 upload ACK 路径，因此未知 ACK
+  仍保持既有 fail-closed/忽略语义。新增 server success ACK 保持 metadata 至 `blob/end`、
+  server failure ACK 释放 stream 并允许真实上传复用的 decorated-socket 回归；新增 failure ACK
+  用例先观察到 metadata count `1` 而非 `0`（RED），修复后
+  `Fe01204TransferProtocolRegressionTest` 为 `38/38 PASS`。
+- guacd 运行时门禁修复：`validate_guacd_mounts.py` 现在精确比较 `/transfer` 宿主 `Source`
+  与本轮受控 `runtime/transfer` realpath，并要求 `NetworkSettings.Networks` 恰为 v0.5.3
+  `guac-backend` 与 `rdp-egress` 两项；smoke 传入两项预期网络及解析后的 source。错误 source、
+  缺少/额外/错误网络的负向 mutation 均先 RED，修复后 guacd/assembly 门禁通过。
+- Gateway companion 三个历史 v0.5.1 断言已升级为 v0.5.3 当前 ingress 合同，保留 internal、
+  masquerade、成员缺失和错误成员的 fail-closed mutation；全量 `gateway/tests` 为 `106 passed /
+  4 skipped`。
+- follow-up 本机门禁：Java default `79/79 PASS`；Java POC profile `79/79 PASS`；POC tools
+  `45/45 PASS`；Compose `config --quiet PASS`；POSIX shell syntax `PASS`；PowerShell AST
+  parser `PASS`；`git diff --check PASS`。未生成 ZIP，精确包/Manifest/JAR/四镜像和公司字段仍为
+  `PENDING`，需主代理完成双轴审查、合并冻结后再组包。

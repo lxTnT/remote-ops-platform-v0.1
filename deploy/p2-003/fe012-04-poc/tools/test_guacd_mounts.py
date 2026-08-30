@@ -16,6 +16,12 @@ if SPEC is None or SPEC.loader is None:
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
 
+TRANSFER_SOURCE = "/runtime/transfer"
+EXPECTED_NETWORKS = (
+    "remote-ops-fe012-04-poc-v0-5-3-guac-backend",
+    "remote-ops-fe012-04-poc-v0-5-3-rdp-egress",
+)
+
 
 def valid_record() -> dict:
     return {
@@ -35,23 +41,37 @@ def valid_record() -> dict:
             },
             {
                 "Type": "bind",
-                "Source": "/runtime/transfer",
+                "Source": TRANSFER_SOURCE,
                 "Destination": "/transfer",
                 "RW": True,
             },
         ],
+        "NetworkSettings": {
+            "Networks": {
+                EXPECTED_NETWORKS[0]: {},
+                EXPECTED_NETWORKS[1]: {},
+            }
+        },
     }
 
 
 class GuacdMountContractTest(unittest.TestCase):
     def test_exact_hardened_mounts_pass(self) -> None:
-        MODULE.validate(valid_record())
+        MODULE.validate(
+            valid_record(),
+            transfer_source=TRANSFER_SOURCE,
+            expected_networks=EXPECTED_NETWORKS,
+        )
 
     def assert_rejected(self, mutate) -> None:
         record = valid_record()
         mutate(record)
         with self.assertRaises(MODULE.GuacdMountValidationError):
-            MODULE.validate(record)
+            MODULE.validate(
+                record,
+                transfer_source=TRANSFER_SOURCE,
+                expected_networks=EXPECTED_NETWORKS,
+            )
 
     def test_missing_or_duplicate_home_fails(self) -> None:
         self.assert_rejected(
@@ -78,6 +98,30 @@ class GuacdMountContractTest(unittest.TestCase):
         self.assert_rejected(
             lambda record: record["Mounts"][2].update({"Type": "volume"})
         )
+
+    def test_transfer_source_and_network_set_are_exact(self) -> None:
+        self.assert_rejected(
+            lambda record: record["Mounts"][2].update(
+                {"Source": "/runtime/other-transfer"}
+            )
+        )
+        self.assert_rejected(
+            lambda record: record["NetworkSettings"]["Networks"].pop(
+                EXPECTED_NETWORKS[1]
+            )
+        )
+        self.assert_rejected(
+            lambda record: record["NetworkSettings"]["Networks"].update(
+                {"remote-ops-fe012-04-poc-v0-5-3-unexpected": {}}
+            )
+        )
+
+        def replace_network(record: dict) -> None:
+            networks = record["NetworkSettings"]["Networks"]
+            networks.pop(EXPECTED_NETWORKS[0])
+            networks["remote-ops-fe012-04-poc-v0-5-3-wrong"] = {}
+
+        self.assert_rejected(replace_network)
 
     def test_container_hardening_mutations_fail(self) -> None:
         self.assert_rejected(

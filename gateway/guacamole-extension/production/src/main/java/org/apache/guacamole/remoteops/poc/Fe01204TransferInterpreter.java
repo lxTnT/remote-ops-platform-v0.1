@@ -125,7 +125,9 @@ final class Fe01204TransferInterpreter {
         }
         else if ("ack".equals(opcode)) {
             requireArgumentsExact(args, 3, "ack");
-            acknowledgeUpload(socket, args.get(0), parseStatus(args.get(2), "ack code"));
+            int status = parseStatus(args.get(2), "ack code");
+            if (!acknowledgeMetadata(socket, args.get(0), status))
+                acknowledgeUpload(socket, args.get(0), status);
         }
         else if ("error".equals(opcode)) {
             observeError(socket, args);
