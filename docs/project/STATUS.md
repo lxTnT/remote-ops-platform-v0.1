@@ -1,7 +1,7 @@
 # 项目状态
 
 更新时间：2026-08-31
-总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04C_COMPANY_FAIL / FE012-04D_LOCAL_PASS_REVIEW_PASS / PACKAGE_PENDING
+总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04C_COMPANY_FAIL / FE012-04D_PACKAGE_READY / COMPANY_PENDING
 当前阶段：FE-012 内部试用资源配置、新鲜度/到期释放与租约级文件传输；FE-010 继续 deferred / POC_BLOCKED
 健康度：黄色（FE-012 资源配置、状态新鲜度、断开重连刷新和到期安全释放已本机实现并通过双轴审查；真实 Windows 文件传输 POC、正式文件传输、累计公司验证和最终包仍待完成）
 
@@ -71,8 +71,9 @@ DEF-POC-10。FE012-04D 已完成双向 metadata 生命周期、guacd HOME 加固
 POC 实现：server/client metadata ACK/blob/end、socket 隔离、未知流 fail-closed、真实传输回归均
 已通过；guacd 仅增加 `/home/guacd` tmpfs，运行时门禁精确验证受控 `/transfer` Source 与两张网络
 集合。Java default/POC 各 `79/79`、Gateway `106 passed / 4 skipped`、POC tools `45/45`，最终
-Spec/Standards 复审均 PASS。当前进入最终冻结组包，精确 ZIP 和公司四策略/12 字段仍为
-`PENDING`；公司全部 PASS 前 FE012-05 继续阻断。
+Spec/Standards 复审均 PASS。v0.5.3 精确 ZIP 的 Manifest/JAR/四镜像/SOURCE/外层 SHA 与 package
+validator 已通过，状态为 `PACKAGE_READY`；公司四策略/12 字段仍为 `PENDING`，公司全部 PASS 前
+FE012-05 继续阻断。
 
 并行准备：FE-011 r1 公司验证已因登录页坍缩阻断；本轮按 R2 任务书修复所有无侧栏认证状态、认证标题和
 用户名输入语义，修复根 Manifest UTF-8 LF 生成与 validator 负门禁，并把尚未公司验证的 FE-009C r3 矩阵纳入
