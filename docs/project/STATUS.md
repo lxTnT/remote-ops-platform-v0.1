@@ -1,7 +1,7 @@
 # 项目状态
 
-更新时间：2026-08-29
-总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04_COMPANY_POC_BLOCKED / FE012-04A_READY_FOR_IMPLEMENTATION
+更新时间：2026-08-30
+总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04A_POC_PACKAGE_READY / FE012-04_COMPANY_REVALIDATION_PENDING
 当前阶段：FE-012 内部试用资源配置、新鲜度/到期释放与租约级文件传输；FE-010 继续 deferred / POC_BLOCKED
 健康度：黄色（FE-012 资源配置、状态新鲜度、断开重连刷新和到期安全释放已本机实现并通过双轴审查；真实 Windows 文件传输 POC、正式文件传输、累计公司验证和最终包仍待完成）
 
@@ -38,8 +38,11 @@ Standards 双轴复审；这些结果只证明公司 POC 输入就绪。真实 W
 2026-08-29 公司 v0.4.0 回传为 `POC_RESULT=PENDING`：包/source/Manifest/四镜像和基础门禁通过，
 但 Guacamole 缓存栈存在 db 网络、password-file 翻译、schema 初始化、companion 多网络解析及 opaque
 用户 READ 权限五个装配缺陷，无法打开 RDP，11 个业务字段均无现场证据。前四项现场归因成立；
-第五项的精确根因是 `SimpleUser` 权限为空导致 UI 的 `permission=READ` 过滤连接。已冻结 FE012-04A
-修复任务和 handoff→token→ROOT tree 真实 Compose 烟测；本轮不是业务 FAIL，也未解锁 FE012-05。
+第五项由 `SimpleUser` 缺少当前连接 READ 权限和动态连接未声明 ROOT 父标识共同导致。FE012-04A
+修复版已于 2026-08-30 完成本机、精确包、全新 Compose、空白 daemon 和最终双轴门禁，绑定源码
+`45075df3d9f6820746c7750d87d247487a4404aa`，外层 SHA-256 为
+`4ba4eab7b096fd0e72a59c2382317713a7cdc2bc483aa4c2aafd42ad7892f15b`。它仍是非交付 POC；公司
+Windows RDP 12 字段重验继续为 `PENDING`，未解锁 FE012-05。
 
 并行准备：FE-011 r1 公司验证已因登录页坍缩阻断；本轮按 R2 任务书修复所有无侧栏认证状态、认证标题和
 用户名输入语义，修复根 Manifest UTF-8 LF 生成与 validator 负门禁，并把尚未公司验证的 FE-009C r3 矩阵纳入

@@ -1,12 +1,16 @@
 # FE-012-04A：文件传输 POC 现场装配修复
 
-状态：`SCOPE_FROZEN / READY_FOR_IMPLEMENTATION / COMPANY_BLOCKED / NON-DELIVERY`
+状态：`LOCAL_PASS / POC_PACKAGE_READY / COMPANY_PENDING / NON-DELIVERY`
 
-最后更新：2026-08-29
+最后更新：2026-08-30
 
 任务基线：`2559dbdc5903a00348665da119cccf04650d0e54`
 
 候选验证物：`FE-012-04-POC-NON-DELIVERY-v0.5.0.zip`
+
+验证源码：`45075df3d9f6820746c7750d87d247487a4404aa`
+
+候选包 SHA-256：`4ba4eab7b096fd0e72a59c2382317713a7cdc2bc483aa4c2aafd42ad7892f15b`
 
 变更分级：`RC-CRITICAL / POC_ONLY`
 
@@ -17,11 +21,11 @@
 矩阵被运行时装配缺陷阻断。12 字段只有 `POC_PACKAGE_OR_SOURCE_MATCH=PASS`，其余业务字段均为
 `PENDING`，`POC_RESULT=PENDING`；不得把本任务或本机修复写成公司 POC PASS。
 
-现场报告列出 DEF-POC-01～05。开发侧源码复核确认前四项成立；第五项症状成立，但精确根因不是
-“`UserContext` 未覆写 ROOT 组”：Guacamole 1.6 的 `AbstractUserContext` 默认 ROOT 组已包含
-`getConnectionDirectory()` 的连接，真正缺口是 POC 使用无权限的 `new SimpleUser(username)`，Web UI
-请求 ROOT tree 时按 `permission=READ` 过滤，导致连接被移除。修复必须授予且仅授予当前 opaque
-lease 对应连接的 READ 权限，并用 REST tree 烟测证明，不得只机械覆写 ROOT。
+现场报告列出 DEF-POC-01～05。开发侧源码复核确认前四项成立；第五项包含两个叠加缺口：POC 使用
+无权限的 `new SimpleUser(username)`，Web UI 按 `permission=READ` 过滤连接；同时动态连接未设置
+`parentIdentifier=ROOT`，Guacamole 1.6 的 REST tree 无法把已取回的连接挂到 ROOT。默认 ROOT 组本身
+并未缺失。修复必须同时授予且仅授予当前 opaque lease 连接 READ、声明 ROOT 父组，并用真实 REST
+tree 烟测证明，不能只验证 `getConnectionDirectory()`。
 
 权威 API 参考：
 
@@ -101,6 +105,7 @@ v0.5.0 POC 验证物，供公司从全新目录和全新命名卷重跑 12 字�
 - `smoke-runtime-assembly` 形状红灯复现：11 个测试中 1 个失败；
 - 本轮补充静态/负向合同在基线 `31340240533e3008e88046ce3ad4809e5d012a29` 上先得到
   18 个测试、6 个失败，随后由实现修复至 18 个全通过。
+- 最终 Guacamole→MySQL DNS/TCP 正向合同补齐后，装配合同为 19 个全通过。
 
 上述红灯均为个人开发环境的可重复合同证据；公司 Windows RDP 12 字段仍须按第 9 节从全新
 v0.5.0 目录重跑，不能由这些记录代填 `PASS`。
@@ -130,18 +135,27 @@ v0.5.0 目录重跑，不能由这些记录代填 `PASS`。
 
 | ID | 验收项 | 本机 | 包 | 公司 |
 | --- | --- | --- | --- | --- |
-| 04A-01 | Guacamole 显式 db 网络，MySQL 无宿主端口/跨域网络 | PENDING | PENDING | PENDING |
-| 04A-02 | password file 安全翻译，缺失/空值/换行负向门禁 | PENDING | PENDING | PENDING |
-| 04A-03 | 全新卷自动完成匹配 Guacamole 1.6 的 schema | PENDING | PENDING | PENDING |
-| 04A-04 | companion hostname 只走 extension-control，TLS redeem 稳定 | PENDING | PENDING | PENDING |
-| 04A-05 | opaque 用户只获当前连接 READ，ROOT tree 可见 | PENDING | PENDING | PENDING |
-| 04A-06 | handoff→token→ROOT tree 真实 Compose 烟测 | PENDING | PENDING | PENDING |
-| 04A-07 | 既有文件传输协议、方向、并发、audit、cleanup 单测无回退 | PENDING | PENDING | PENDING |
-| 04A-08 | 精确 v0.5.0 ZIP、Manifest、四镜像、SOURCE-COMMIT 一致 | PENDING | PENDING | PENDING |
+| 04A-01 | Guacamole 显式 db 网络，MySQL 无宿主端口/跨域网络 | PASS | PASS | PENDING |
+| 04A-02 | password file 安全翻译，缺失/空值/换行负向门禁 | PASS | PASS | PENDING |
+| 04A-03 | 全新卷自动完成匹配 Guacamole 1.6 的 schema | PASS | PASS | PENDING |
+| 04A-04 | companion hostname 只走 extension-control，TLS redeem 稳定 | PASS | PASS | PENDING |
+| 04A-05 | opaque 用户只获当前连接 READ，ROOT tree 可见 | PASS | PASS | PENDING |
+| 04A-06 | handoff→token→ROOT tree 真实 Compose 烟测 | PASS | PASS | PENDING |
+| 04A-07 | 既有文件传输协议、方向、并发、audit、cleanup 单测无回退 | PASS | PASS | PENDING |
+| 04A-08 | 精确 v0.5.0 ZIP、Manifest、四镜像、SOURCE-COMMIT 一致 | PASS | PASS | PENDING |
 | 04A-09 | 公司重新完成原 12 字段真实 Windows RDP 矩阵 | 不适用 | 不适用 | PENDING |
 
 本机和包门禁全部通过，只能把任务推进到 `LOCAL_PASS / POC_PACKAGE_READY / COMPANY_PENDING`。
 只有公司 12 字段全部有真实证据且 `POC_RESULT=PASS`，才能解锁 FE012-05。
+
+### 本机与包验证记录（2026-08-30）
+
+- Java POC/default profile 各 59 个测试通过；Gateway Python 30 个通过、2 个跳过；装配合同 19 个通过；
+- 精确 ZIP 的 PowerShell/Python 验证器、Manifest、SOURCE-COMMIT 与外层 SHA 一致；
+- 全新隔离 Compose 卷自动初始化 23 张表，Guacamole→MySQL DNS/TCP、JDBC 日志、companion TLS
+  redeem、handoff→token→READ ROOT tree 全部通过，ROOT 仅含 `poc-connection`；
+- 空白 Docker daemon 仅从包内归档载入 4 个锁定的 linux/amd64 镜像；
+- 最终 Spec 与 Standards 均 PASS。上述证据仍不是公司 Windows RDP 12 字段结果。
 
 ## 8. 提交与交接
 
