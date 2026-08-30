@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fast, red-capable tests for the FE012-04A POC assembly contract.
+"""Fast, red-capable tests for the FE012-04B POC assembly contract.
 
 These tests intentionally inspect the package inputs rather than starting
 Docker.  They are the quick gate that catches the five v0.4 assembly defects
@@ -23,6 +23,10 @@ ENTRYPOINT = (ROOT / "scripts/guacamole-entrypoint.sh").read_text(encoding="utf-
 COMMON = (ROOT / "scripts/common.sh").read_text(encoding="utf-8")
 VALIDATE = (ROOT / "scripts/validate.sh").read_text(encoding="utf-8")
 REST_SMOKE = (ROOT / "scripts/smoke-rest-tree.sh").read_text(encoding="utf-8")
+DEPLOY = (ROOT / "scripts/deploy.sh").read_text(encoding="utf-8")
+RUNTIME_INGRESS = (
+    ROOT / "scripts/assert-runtime-ingress.sh"
+).read_text(encoding="utf-8") if (ROOT / "scripts/assert-runtime-ingress.sh").is_file() else ""
 RUNTIME_ASSEMBLY = (
     ROOT / "scripts/smoke-runtime-assembly.sh"
 ).read_text(encoding="utf-8") if (ROOT / "scripts/smoke-runtime-assembly.sh").is_file() else ""
@@ -30,6 +34,10 @@ PACKAGE_VALIDATOR = (ROOT / "tools/validate-poc-package.ps1").read_text(encoding
 BUILDER = (ROOT / "tools/build-poc-package.ps1").read_text(encoding="utf-8")
 PYTHON_VALIDATOR = (ROOT / "validator/fe012_04_validator.py").read_text(encoding="utf-8")
 RUNBOOK = (ROOT / "COMPANY-POC-RUNBOOK.md").read_text(encoding="utf-8")
+COMPANY_PROMPT = (
+    ROOT / "COMPANY-AI-EXECUTION-PROMPT.md"
+).read_text(encoding="utf-8") if (ROOT / "COMPANY-AI-EXECUTION-PROMPT.md").is_file() else ""
+REPORT_TEMPLATE = (ROOT / "templates/POC-12-FIELDS.template.md").read_text(encoding="utf-8")
 SOURCE_PROVIDER = (
     ROOT.parent.parent.parent
     / "gateway/guacamole-extension/production/src/main/java/org/apache/guacamole/remoteops/poc/Fe01204AuthenticationProvider.java"
@@ -66,6 +74,21 @@ def service_block(name: str) -> str:
     return match.group("body")
 
 
+def network_block(name: str) -> str:
+    """Return one top-level Compose network definition."""
+
+    networks = COMPOSE.split("\nnetworks:\n", maxsplit=1)
+    if len(networks) != 2:
+        raise AssertionError("Compose top-level networks block is missing")
+    match = re.search(
+        rf"(?ms)^  {re.escape(name)}:\n(?P<body>.*?)(?=^  [a-z][a-z0-9-]*:\n|\Z)",
+        networks[1],
+    )
+    if match is None:
+        raise AssertionError(f"Compose network is missing: {name}")
+    return match.group("body")
+
+
 def rest_tree_validator() -> str:
     """Extract the exact inline JSON validator used by REST smoke."""
 
@@ -79,6 +102,73 @@ def rest_tree_validator() -> str:
 
 
 class AssemblyContractTest(unittest.TestCase):
+    def test_operator_ingress_is_non_internal_and_has_exact_browser_members(self) -> None:
+        ingress = network_block("fe012-04-poc-operator-ingress")
+        self.assertNotRegex(ingress, r"(?m)^\s+internal:\s*true\s*$")
+        self.assertIn('com.docker.network.bridge.enable_ip_masquerade: "false"', ingress)
+        self.assertIn('com.docker.network.bridge.enable_icc: "false"', ingress)
+        members = {
+            name
+            for name in ("mysql", "guacd", "companion", "guacamole")
+            if "- fe012-04-poc-operator-ingress" in service_block(name)
+        }
+        self.assertEqual({"companion", "guacamole"}, members)
+
+    def test_runtime_ingress_gate_owns_ports_before_rest_smoke(self) -> None:
+        self.assertTrue(RUNTIME_INGRESS, "runtime ingress ownership gate is required")
+        for marker in (
+            "compose ps -q companion",
+            "compose ps -q guacamole",
+            ".NetworkSettings.Ports",
+            "127.0.0.1",
+            "fe012-04-poc-operator-ingress",
+        ):
+            self.assertIn(marker, RUNTIME_INGRESS)
+        ingress_marker = "assert-runtime-ingress.sh"
+        rest_marker = "smoke-rest-tree.sh"
+        self.assertIn(ingress_marker, VALIDATE)
+        self.assertLess(VALIDATE.index(ingress_marker), VALIDATE.index(rest_marker))
+
+    def test_deploy_force_recreates_exact_services(self) -> None:
+        self.assertRegex(
+            DEPLOY,
+            r"compose\s+up\s+-d\s+--force-recreate\s+mysql\s+guacd\s+companion\s+guacamole",
+        )
+
+    def test_runtime_ingress_gate_is_packaged_and_validated(self) -> None:
+        marker = "scripts/assert-runtime-ingress.sh"
+        for label, text in (
+            ("builder", BUILDER),
+            ("PowerShell package validator", PACKAGE_VALIDATOR),
+            ("Python package validator", PYTHON_VALIDATOR),
+        ):
+            self.assertIn(marker, text, f"{label} must include the runtime ingress gate")
+
+    def test_runbook_and_template_use_only_file_transfer_company_fields(self) -> None:
+        self.assertTrue(COMPANY_PROMPT, "versioned company AI execution prompt is required")
+        file_transfer_fields = (
+            "POC_PACKAGE_OR_SOURCE_MATCH",
+            "DYNAMIC_LEASE_POLICY",
+            "WINDOWS_VIRTUAL_DRIVE",
+            "UPLOAD_EVENT_ACCURATE",
+            "DOWNLOAD_EVENT_ACCURATE",
+            "DIRECTION_BLOCKING",
+            "CONCURRENCY_LIMIT",
+            "GLOBAL_CANCEL",
+            "AUDIT_FAIL_CLOSED",
+            "LEASE_DIRECTORY_ISOLATION",
+            "CLEANUP_WITHOUT_RDP_BREAK",
+            "POC_RESULT",
+        )
+        for field in file_transfer_fields:
+            for label, text in (
+                ("report template", REPORT_TEMPLATE),
+                ("company AI prompt", COMPANY_PROMPT),
+            ):
+                self.assertIn(field, text, f"{label} is missing {field}")
+        for stale_field in ("OWNER_CONNECT", "SAME_CONNECTION", "HANDOFF_COUNT"):
+            self.assertNotIn(stale_field, RUNBOOK + REPORT_TEMPLATE + COMPANY_PROMPT)
+
     def test_guacamole_has_explicit_database_network_and_mysql_has_no_host_port(self) -> None:
         mysql = service_block("mysql")
         guacamole = service_block("guacamole")
