@@ -1,9 +1,9 @@
 # 项目状态
 
 更新时间：2026-08-31
-总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04F_COMPANY_FAIL / FE012-04G_SCOPE_FROZEN / IMPLEMENTATION_PENDING / RC2_REQUIRED / FE012-05_BLOCKED
+总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04F_COMPANY_FAIL / FE012-04G_LOCAL_IMPLEMENTED / REVIEW_PASS / LOCAL_STATIC_PASS / DOCKER_GATE_PENDING / RC2_REQUIRED / FE012-05_BLOCKED
 当前阶段：FE-012 内部试用资源配置、新鲜度/到期释放与租约级文件传输；FE-010 继续 deferred / POC_BLOCKED
-健康度：黄色（资源配置、状态新鲜度、断开重连刷新和到期安全释放已本机实现；rc1 真实文件传输 POC 因外来协议流误杀 tunnel 失败，04G 修复、rc2 精确包和公司验证仍待完成）
+健康度：黄色（资源配置、状态新鲜度、断开重连刷新和到期安全释放已本机实现；rc1 真实文件传输 POC 因外来协议流误杀 tunnel 失败，04G 修复、Maven/完整发布链、rc2 精确包和公司验证仍待完成）
 
 FE-012 已按 D-089/ADR-0066 冻结为下一个累计试用包：管理员资源配置闭环、页面状态新鲜度、
 DISCONNECTED 重连前按需 Proxmox 刷新、活动 RDP 到期自动受控撤销、安全完成后自动复用，以及
@@ -100,9 +100,10 @@ stat/create/remove、Compose/Shell/PowerShell 和 diff-check 均通过。首轮 
 
 公司 rc1 随后回传 `POC_RESULT=FAIL`。五次真实会话均在服务端未注册 `blob` 到达时抛出
 `FILE_TRANSFER_STREAM_NOT_STARTED`；公司协议实验确认该流属于 clipboard/audio 等外来伴生流，
-并勘误此前 ACK 跨流定性。当前 D-091/FE-012-04G 已冻结：按 R1-R4 放行未注册结构合法流量，
-保持自有流拒绝和审计 fail-closed，补含真实外来流的 client/server 回放及四策略回归；执行器
-实现和双轴审查完成前不组 rc2，FE012-05 继续阻断。
+并勘误此前 ACK 跨流定性。当前 D-091/FE-012-04G 已按 R1-R4 完成外来结构合法流量放行、
+自有流拒绝和审计 fail-closed、client/server 回放及四策略/终态/隔离回归；执行器和主代理提交
+已双轴审查，POC tools/companion 静态门禁通过，Docker/Maven/精确 rc2 包仍待完成，FE012-05
+继续阻断。
 
 并行准备：FE-011 r1 公司验证已因登录页坍缩阻断；本轮按 R2 任务书修复所有无侧栏认证状态、认证标题和
 用户名输入语义，修复根 Manifest UTF-8 LF 生成与 validator 负门禁，并把尚未公司验证的 FE-009C r3 矩阵纳入

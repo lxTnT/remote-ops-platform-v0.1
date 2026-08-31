@@ -124,9 +124,10 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
   12 字段全部 PASS 前不得进入 FE012-05。
   FE012-04F 实现、本机全量门禁和最终 Spec/Standards 复审曾 PASS，但公司 rc1 真实会话已 FAIL。
   公司随后以协议实验正式勘误根因：未注册 audio/clipboard 等外来流的 blob/end/ack/error 被误送
-  文件传输状态机。当前按 D-091 冻结 FE012-04G，先完成 R1-R4 解释器修复和含真实外来流的回归，
-  再从新冻结 SHA 生成隔离的 `v0.5.5-rc2` 非交付 POC；本机 PASS、精确 ZIP 四联和公司真实证据
-  仍严格分层，FE012-05 继续阻断。
+  文件传输状态机。FE012-04G 已完成 R1-R4 解释器修复、client/server 真实序列回放、四策略和
+  终态/隔离负向回归；执行器与主代理提交、Spec/Standards 审查和 POC tools/companion 静态门禁
+  已完成。Docker/Maven/完整发布链和隔离 `v0.5.5-rc2` 非交付 POC 仍待本机引擎恢复后执行，
+  本机 PASS、精确 ZIP 四联和公司真实证据继续严格分层，FE012-05 继续阻断。
 
 ## 阶段控制原则
 

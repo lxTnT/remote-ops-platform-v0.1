@@ -263,9 +263,10 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
   必须用候选 ZIP 内精确 guacd 做 uid 1000 写入探针，以有界 metadata 终态幂等和脱敏诊断缩小未知
   指令风险，并由公司对同一 RC 字节执行 5 分钟、RDPDR、BOTH 和审计。不得用本机 PASS 关闭本风险。
 
-- **R-101 / OPEN / P0 / FE01204_FOREIGN_STREAM_SEMANTICS**：公司 rc1 五次真实浏览器会话证明，
+- **R-101 / MITIGATED_LOCAL / P0 / FE01204_FOREIGN_STREAM_SEMANTICS**：公司 rc1 五次真实浏览器会话证明，
   Guacamole 伴生的 `audio`/`clipboard`/`audioinput` 等未注册流会把后续 `blob/end/ack/error`
   误送文件传输解释器，抛 `FILE_TRANSFER_STREAM_NOT_STARTED` 并杀死 tunnel；mock 未覆盖这些指令，
-  因而不能替代真实协议回放。FE-012-04G 必须只对自身注册流执行策略/审计/fail-closed，其余结构合法
-  流量原样转发；回归向量必须包含真实外来流和四策略自有流，随后由公司在同一 rc2 ZIP 上验证 5 分钟
-  RDPDR、BOTH 双向文件和 12 字段。未取得公司证据前风险保持 OPEN。
+  因而不能替代真实协议回放。FE-012-04G 已按 R1-R4 让结构合法的未注册流原样转发，仅对自身注册流
+  执行策略/审计/fail-closed，并加入 client/server 真实外来流向量、四策略和终态/隔离负向回归；
+  Spec/Standards 与静态门禁已通过，Docker/Maven、精确 rc2 包和公司 5 分钟、RDPDR、BOTH 双向
+  文件及 12 字段证据仍待完成，故风险暂不关闭。
