@@ -96,6 +96,7 @@
 | D-087 | ACCEPTED / LOCAL_GATES_PASS / PACKAGE_PENDING / COMPANY_PENDING | 首个运维受控试用包采用申请前按需Proxmox刷新 | r3继承FE-009B并增加两阶段按需刷新：只刷新缺失/过期候选，外部I/O不持租约锁，刷新后重新进入既有事务；DEDICATED最多1个、POOL最多2个。同幂等键的可重试外部状态失败安全 reopen，provider 单次调用硬上限10秒、单次申请刷新预算硬上限20秒。保留900秒fail-closed、只读PVE权限和管理员手动刷新；周期worker、PVE启停、FE-010和完整视觉重构延期。详见ADR-0064、FE-009C。 |
 | D-088 | ACCEPTED / VISUAL_DIRECTION_SELECTED | FE-011 采用“角色任务侧栏”完成渐进前端重构 | 保留 Vue、三个独立路由、API、权限和租约状态机；用户从三套同内容方向中选择第一套 16:9、1920×1080 修订版。1920×1080 仅为主要设计视口，1440×900、1366×768 和更窄桌面必须响应式重排；表格不得推宽整页。中文主标签、次级诊断码和危险操作合同保持；不纳入自动刷新、PVE启停、FE-010、文件传输或权限模型。详见 ADR-0065、FE-011 和视觉方向选择记录。 |
 | D-089 | ACCEPTED / SCOPE_FROZEN / IMPLEMENTATION_PENDING | FE-012 以资源配置、新鲜度/到期释放和租约文件传输形成内部试用累计包 | 服务端统一资源配置评估；申请和 DISCONNECTED 新会话按需刷新 PVE；到期立即复用受控 force-release 链关闭 RDP。释放原因与复用状态正交，主动/到期/强制释放在 revoke、会话、文件清理、PVE 和绑定门禁全部成功时自动 READY，只有真实异常才人工复核。文件传输采用租约隔离 RDP virtual drive，新环境上传开/下载关、既有双向关；接受不扫描/不限扩展名/无单文件与租约额度的内部长期策略，但保留路径、磁盘、并发、审计、kill switch 和清理。真实 Windows RDP POC PASS 前不得正式实现或生成最终 `v0.9.0-r1`。详见 ADR-0066、FE-012。 |
+| D-090 | ACCEPTED / RC_ONLY / COMPANY_PENDING | FE-012-04F 采用证据分层和字节级两阶段 RC 收口真实文件传输 POC | 已确认修复仅包括 guacd uid 1000 的 tmpfs 可写性；公司六步协议序列必须冻结，但“第二个成功 ACK 抛 FILE_TRANSFER_STREAM_NOT_STARTED”与当前源码/包内字节码不一致，不作为已确认根因。解释器在既有公共 seam 内增加 socket-scoped、有容量/TTL 上限且可被合法新流覆盖的 metadata 终态幂等及脱敏异常诊断，未知流继续 fail-closed。先生成唯一 `v0.5.5-rc1` 非交付候选，公司用同一字节完成真实 Windows 5 分钟、RDPDR、BOTH 上传下载和审计；PASS 直接认定原 RC，不重建，FAIL 才另开 rc2。FE012-05 继续阻断。 |
 
 ## 待决策事项
 

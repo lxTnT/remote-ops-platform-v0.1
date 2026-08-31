@@ -117,8 +117,11 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
   生命周期、guacd HOME 加固、受控 transfer Source/精确网络运行时合同和 v0.5.3 非交付 POC 本机
   实现，Java/Gateway/POC tools 与双轴复审 PASS；但公司 v0.5.3 runtime validate 证明短语法 tmpfs
   与 `.Mounts` 门禁互斥，catalog 仍缺显式 port，故更新为 `COMPANY_BLOCKED`。FE012-04E 冻结
-  v0.5.4 长语法 tmpfs、原样 catalog 和候选 ZIP 真实 Docker runtime 硬门禁已完成本机实现与发布链实证；
-  制品有效性仅由 ZIP/外层 SHA/包内 SOURCE/Manifest 四联复核判定，公司四策略/12 字段全部 PASS 前不得进入 FE012-05。
+  v0.5.4 长语法 tmpfs、原样 catalog 和候选 ZIP 真实 Docker runtime 硬门禁已完成本机实现与发布链实证，
+  但公司确认 uid 1000 对 HOME 不可写且真实 RDP 仍失败。FE012-04F 按 D-090 冻结 tmpfs 真实可写、
+  metadata 有界终态幂等、脱敏诊断和字节级 `v0.5.5-rc1` 两阶段现场门禁；制品有效性仅由
+  ZIP/外层 SHA/包内 SOURCE/Manifest 四联复核判定，公司真实 Windows 5 分钟、RDPDR、BOTH 和
+  12 字段全部 PASS 前不得进入 FE012-05。
 
 ## 阶段控制原则
 

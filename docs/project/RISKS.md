@@ -257,3 +257,8 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
 - **R-099 / OPEN / P1 / STATUS_REFRESH**：多页面轮询或重连时外部刷新若不受页面可见性、失败熔断、
   事务锁和 provider 预算约束，会放大 API/PVE 负载并以旧响应覆盖新动作。FE-012 采用可见性有界
   5s/15s 轮询、三失败熔断和动作后即时刷新；PVE 外部 I/O 保持事务外、刷新后事务内重新校验。
+- **R-100 / OPEN / P0 / FE01204_RUNTIME_EVIDENCE**：FE012-04 连续现场失败说明结构校验和单元测试
+  不能替代真实 guacd/Guacamole/浏览器/Windows RDP 接线。v0.5.4 已证实 uid 1000 HOME 不可写；
+  现场六步协议序列已取得，但对第二成功 ACK 的异常归因与源码/包内字节码不一致。FE-012-04F
+  必须用候选 ZIP 内精确 guacd 做 uid 1000 写入探针，以有界 metadata 终态幂等和脱敏诊断缩小未知
+  指令风险，并由公司对同一 RC 字节执行 5 分钟、RDPDR、BOTH 和审计。不得用本机 PASS 关闭本风险。

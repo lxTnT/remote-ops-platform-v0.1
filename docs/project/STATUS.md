@@ -1,7 +1,7 @@
 # 项目状态
 
 更新时间：2026-08-31
-总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04D_COMPANY_BLOCKED / FE012-04E_LOCAL_GATES_PASS / PACKAGE_BUILD_GATES_READY
+总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04E_COMPANY_BLOCKED / FE012-04F_READY_FOR_IMPLEMENTATION / RC_ONLY
 当前阶段：FE-012 内部试用资源配置、新鲜度/到期释放与租约级文件传输；FE-010 继续 deferred / POC_BLOCKED
 健康度：黄色（FE-012 资源配置、状态新鲜度、断开重连刷新和到期安全释放已本机实现并通过双轴审查；真实 Windows 文件传输 POC、正式文件传输、累计公司验证和最终包仍待完成）
 
@@ -82,6 +82,15 @@ Compose/Shell/PowerShell/diff-check 通过；隔离候选的 builder、包级 va
 runtime/cleanup 发布链也已实证。具体制品是否有效只以同目录 ZIP、外层 SHA、包内 SOURCE
 和 Manifest 四联复核为准，Git 台账不记录动态生成状态。公司四策略/12 字段全部 PASS 前
 FE012-05 继续阻断。
+
+公司 v0.5.4 补充回传已勘误旧的 server blob/end 分流和 catalog port 结论：两项在包内已存在。
+现场确认的缺陷是长语法 `/home/guacd` tmpfs 为 root:root/0755，uid 1000 不可写；同时捕获到
+`body(index,"/")→ack(0)→blob→end→ack(0)→error(769)`。公司把第二成功 ACK 归因为
+`FILE_TRANSFER_STREAM_NOT_STARTED`，但当前源码及包内字节码对成功 ACK 直接返回，本机精确序列也
+不会抛错，因此该归因不记为已确认根因。D-090/FE-012-04F 已冻结：修复 tmpfs 真实可写性，增加
+socket-scoped、有容量/TTL 上限且可被合法新流覆盖的 metadata 终态幂等和脱敏诊断，并以同一字节
+`v0.5.5-rc1` 执行公司真实 Windows 5 分钟、RDPDR、BOTH 与 12 字段门禁。公司 PASS 前 FE012-05
+继续阻断。
 
 并行准备：FE-011 r1 公司验证已因登录页坍缩阻断；本轮按 R2 任务书修复所有无侧栏认证状态、认证标题和
 用户名输入语义，修复根 Manifest UTF-8 LF 生成与 validator 负门禁，并把尚未公司验证的 FE-009C r3 矩阵纳入
