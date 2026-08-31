@@ -551,6 +551,8 @@ class AssemblyContractTest(unittest.TestCase):
         self.assertLess(down, containers)
         self.assertLess(containers, networks)
         self.assertIn("function Assert-NetworkAbsent", PACKAGE_RUNTIME_GATE)
+        self.assertIn("function Reduce-DiagnosticStage", PACKAGE_RUNTIME_GATE)
+        self.assertIn("diagnostic stage reduction", cleanup)
         self.assertGreaterEqual(cleanup.count("cleanupErrors.Add"), 3)
         self.assertIn("RUNTIME_GATE_DIAGNOSTIC_STAGE=", cleanup)
         self.assertRegex(cleanup, r"\$cleanupErrors\.Count\s+-eq\s+0")

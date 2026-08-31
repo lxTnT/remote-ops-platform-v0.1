@@ -145,6 +145,23 @@ function Assert-NetworkAbsent {
     if ($networkExitCode -ne 1) { Fail "candidate runtime cleanup network check failed: $NetworkName" }
 }
 
+function Reduce-DiagnosticStage {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$StagePath,
+        [Parameter(Mandatory = $true)]
+        [string[]]$KeepPaths
+    )
+
+    if (-not (Test-Path -LiteralPath $StagePath -PathType Container)) { return }
+    $keep = @($KeepPaths | ForEach-Object { [IO.Path]::GetFullPath($_) })
+    foreach ($child in @(Get-ChildItem -LiteralPath $StagePath -Force)) {
+        if ($keep -notcontains ([IO.Path]::GetFullPath($child.FullName))) {
+            Remove-Item -LiteralPath $child.FullName -Recurse -Force
+        }
+    }
+}
+
 $package = (Resolve-Path -LiteralPath $PackagePath).Path
 if ([IO.Path]::GetExtension($package) -ne '.zip') { Fail 'candidate package must be a ZIP' }
 if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY-v0\.5\.4') {
@@ -286,6 +303,14 @@ finally {
     }
 
     if ($cleanupErrors.Count -gt 0) {
+        try {
+            # Keep only the Compose/env contract and inspect scratch needed to
+            # diagnose cleanup; generated runtime data and image archives are removed.
+            Reduce-DiagnosticStage -StagePath $stage -KeepPaths @($composePath, $envPath, $scratch)
+        }
+        catch {
+            [void]$cleanupErrors.Add("diagnostic stage reduction: $($_.Exception.Message)")
+        }
         $cleanupError = ($cleanupErrors.ToArray() -join '; ')
         # The stage contains only the candidate and non-sensitive placeholders;
         # retaining it makes cleanup failures diagnosable without printing data.
