@@ -301,6 +301,7 @@ public final class Fe01204TransferProtocolRegressionTest {
         GuacamoleTunnel tunnel = connect(protocol, raw);
         try {
             GuacamoleReader reader = tunnel.getSocket().getReader();
+            GuacamoleWriter writer = tunnel.getSocket().getWriter();
             Assert.assertEquals("body", reader.readInstruction().getOpcode());
             Assert.assertEquals("blob", reader.readInstruction().getOpcode());
             Assert.assertEquals("end", reader.readInstruction().getOpcode());
@@ -312,6 +313,17 @@ public final class Fe01204TransferProtocolRegressionTest {
             Assert.assertTrue(raw.isOpen());
             Assert.assertTrue(tunnel.isOpen());
             Assert.assertEquals(1, protocol.transferTerminalCount());
+
+            // A successful terminal is only a late-data guard. Protocol
+            // control duplicates (ACK/error) remain transparent and must not
+            // be confused with the blocked-stream tombstone used by policy
+            // or audit refusals.
+            int writesBeforeTerminalControl = raw.writes.size();
+            writer.writeInstruction(new GuacamoleInstruction(
+                    "ack", "904", "late-success", "0"));
+            writer.writeInstruction(new GuacamoleInstruction(
+                    "error", "904", "late-success", "19"));
+            Assert.assertEquals(writesBeforeTerminalControl + 2, raw.writes.size());
         }
         finally {
             tunnel.close();
@@ -2215,6 +2227,41 @@ public final class Fe01204TransferProtocolRegressionTest {
             Assert.assertEquals(0, protocol.transferTerminalCount());
             Assert.assertEquals(1, protocol.metadataTerminalCount());
             Assert.assertEquals(2, audit.events.size());
+            Assert.assertTrue(raw.isOpen());
+            Assert.assertTrue(tunnel.isOpen());
+        }
+        finally {
+            tunnel.close();
+        }
+    }
+
+    @Test
+    public void completedTransferTerminalDoesNotBlockOppositeDirectionReuse() throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit);
+        MemorySocket raw = raw(
+                new GuacamoleInstruction("body", "object-download", "67", "text/plain",
+                        "download.txt"),
+                new GuacamoleInstruction("blob", "67", "aGk="),
+                new GuacamoleInstruction("end", "67"));
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        try {
+            GuacamoleReader reader = tunnel.getSocket().getReader();
+            Assert.assertEquals("body", reader.readInstruction().getOpcode());
+            Assert.assertEquals("blob", reader.readInstruction().getOpcode());
+            Assert.assertEquals("end", reader.readInstruction().getOpcode());
+            Assert.assertEquals(1, protocol.transferTerminalCount());
+
+            raw.reads.add(new GuacamoleInstruction("ack", "67", "upload-ready", "0"));
+            GuacamoleWriter writer = tunnel.getSocket().getWriter();
+            writer.writeInstruction(new GuacamoleInstruction(
+                    "file", "67", "text/plain", "upload.txt"));
+            writer.writeInstruction(new GuacamoleInstruction("blob", "67", "aGk="));
+            writer.writeInstruction(new GuacamoleInstruction("end", "67"));
+            Assert.assertEquals("ack", reader.readInstruction().getOpcode());
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertEquals(1, protocol.transferTerminalCount());
+            Assert.assertEquals(4, audit.events.size());
             Assert.assertTrue(raw.isOpen());
             Assert.assertTrue(tunnel.isOpen());
         }
