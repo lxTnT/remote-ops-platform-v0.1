@@ -164,8 +164,8 @@ function Reduce-DiagnosticStage {
 
 $package = (Resolve-Path -LiteralPath $PackagePath).Path
 if ([IO.Path]::GetExtension($package) -ne '.zip') { Fail 'candidate package must be a ZIP' }
-if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY-v0\.5\.5-rc1') {
-    Fail 'candidate package must be the v0.5.5-rc1 POC-NON-DELIVERY package'
+if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY-v0\.5\.5-rc2') {
+    Fail 'candidate package must be the v0.5.5-rc2 POC-NON-DELIVERY package'
 }
 
 $docker = Assert-NativeCommand 'docker'
@@ -179,8 +179,8 @@ $imageArchive = Join-Path $stage 'images\remote-ops-fe012-04-poc-images.tar'
 $projectName = 'fe012-04-runtime-gate-' + [guid]::NewGuid().ToString('N')
 $composeBase = @('compose', '--project-directory', $stage, '--env-file', $envPath, '--project-name', $projectName, '-f', $composePath)
 $networkNames = @(
-    'remote-ops-fe012-04-poc-v0-5-5-rc1-guac-backend',
-    'remote-ops-fe012-04-poc-v0-5-5-rc1-rdp-egress'
+    'remote-ops-fe012-04-poc-v0-5-5-rc2-guac-backend',
+    'remote-ops-fe012-04-poc-v0-5-5-rc2-rdp-egress'
 )
 $composeStarted = $false
 $primaryError = $null

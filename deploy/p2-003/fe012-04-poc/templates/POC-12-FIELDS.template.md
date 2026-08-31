@@ -1,4 +1,4 @@
-# FE012-04 文件传输 POC 脱敏回传模板
+# FE012-04G v0.5.5-rc2 文件传输 POC 脱敏回传模板
 
 > 只在公司隔离环境复制并填写。回传前确认不含真实 IP、域名、医院名、VM 名称/ID、账号、
 > 密码、Token、Cookie、证书内容、原始文件名、文件内容、屏幕截图或日志原文。每个字段只填
@@ -44,3 +44,10 @@ LOCAL_CONTRACT_EXACT_PROTOCOL_SOURCE=PENDING
 - 精确事件来源：`Guacamole 协议/扩展事件 / 未提供；禁止写 watcher 推断`
 - 失败原因码：`稳定码，不填异常原文`
 - 回滚/清理结果：`PASS / FAIL / NOT_RUN`
+
+## rc2 外来协议流证据
+
+- 真实向量：`filesystem → stream-index body/ack → audio → clipboard → 未注册 blob/end/ack/error`
+- client/server 两方向：`PASS / FAIL / PENDING`
+- tunnel/RDP 保活且无 `FILE_TRANSFER_STREAM_NOT_STARTED`：`PASS / FAIL / PENDING`
+- 事件来源：`Guacamole 协议 decorator / 扩展事件；禁止 watcher 推断`

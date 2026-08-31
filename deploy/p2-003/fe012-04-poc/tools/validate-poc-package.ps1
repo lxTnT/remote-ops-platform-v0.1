@@ -8,8 +8,8 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'validate-pending-contract.ps1')
 $package = (Resolve-Path -LiteralPath $PackagePath).Path
 if ([IO.Path]::GetExtension($package) -ne '.zip') { throw 'POC package must be a ZIP' }
-if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY-v0\.5\.5-rc1') {
-    throw 'POC package must be the v0.5.5-rc1 POC-NON-DELIVERY package'
+if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY-v0\.5\.5-rc2') {
+    throw 'POC package must be the v0.5.5-rc2 POC-NON-DELIVERY package'
 }
 
 Add-Type -AssemblyName System.IO.Compression
@@ -346,8 +346,8 @@ try {
     finally { $jar.Dispose() }
     $imageManifestPath = Join-Path $stage 'images/IMAGE-MANIFEST.txt'
     $imageManifest = Decode-Utf8 ([IO.File]::ReadAllBytes($imageManifestPath)) 'images/IMAGE-MANIFEST.txt' $true
-    if ($imageManifest -notmatch '(?m)^format=fe012-04-poc-image-manifest-v0\.5\.5-rc1$') {
-        Fail 'IMAGE-MANIFEST format is not v0.5.5-rc1'
+    if ($imageManifest -notmatch '(?m)^format=fe012-04-poc-image-manifest-v0\.5\.5-rc2$') {
+        Fail 'IMAGE-MANIFEST format is not v0.5.5-rc2'
     }
     if ($imageManifest -notmatch '(?m)^archive-format=canonical-docker-save-v1$') {
         Fail 'runtime image archive format is not canonical-docker-save-v1'
@@ -465,7 +465,7 @@ try {
         '-PackagePath', $package
     )
     Write-Output 'RESULT: PASS'
-    Write-Output 'REASON: v0.5.5-rc1 verifies bidirectional filesystem metadata routing, guacd writable HOME contract, locked NLA catalog parameters, native single-member loopback ingress, strict package metadata/text, deterministic Compose assembly, four tagged-image archives, Manifest and POC JAR'
+    Write-Output 'REASON: v0.5.5-rc2 verifies bidirectional filesystem metadata routing, guacd writable HOME contract, locked NLA catalog parameters, native single-member loopback ingress, strict package metadata/text, deterministic Compose assembly, four tagged-image archives, Manifest and POC JAR'
 }
 finally {
     if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }

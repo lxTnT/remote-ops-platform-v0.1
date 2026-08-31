@@ -1,6 +1,6 @@
-# FE-012-04F v0.5.5-rc1 公司 AI 执行说明
+# FE-012-04G v0.5.5-rc2 公司 AI 执行说明
 
-本轮只验证 `FE-012-04-POC-NON-DELIVERY-v0.5.5-rc1.zip`。它是非交付 POC，不是正式
+本轮只验证 `FE-012-04-POC-NON-DELIVERY-v0.5.5-rc2.zip`。它是非交付 POC，不是正式
 `v0.9.0-r1`，也不是 FE012-05。必须从全新目录、Compose project、网络、volume 和
 runtime 开始，不能复用 v0.5.4 或更早现场资源。
 
@@ -30,9 +30,16 @@ FreeRDP NLA/CredSSP 的临时 HOME 状态服务，不得改成 rootfs、宽泛 `
 现场协议回归必须保留并记录以下脱敏控制序列：server `body(index,"/")` → client
 `ack(status=0)` → server `blob` → server `end` → client 第二个 `ack(status=0)` → server
 `error(769)`。第二个成功 ACK 不能被解释为用户文件传输、不能写入审计、不能改变方向占用，
-也不能单独关闭 RDP tunnel；最终 `error` 只按现场真实结果记录，不能把本机控制回归写成公司
-根因结论。浏览器根目录和嵌套目录产生的 metadata `blob/end` 必须与真实文件 `body/file`
-分流验证，不能用虚构 unknown stream 放宽 fail-closed。
+也不能单独关闭 RDP tunnel；最终 `error(769)` 只按现场真实结果记录，不能把本机控制回归写成
+公司根因结论。
+
+rc2 的决定性回归是完整外来协议向量：`filesystem` → stream-index `body/ack` → `audio` →
+`clipboard` → 未注册流 `blob/end/ack`（可含流级 `error`）。这些结构合法且不属于本扩展注册的
+流必须全部原样转发、零 transfer/audit 副作用、RDP tunnel 保持可用；不得再出现
+`FILE_TRANSFER_STREAM_NOT_STARTED`。该规则同时覆盖 client/server 两个方向。只有扩展自身注册的
+文件传输/metadata/终态流才执行方向策略、审计和 fail-closed；错误参数、错误编码和真正解析错误
+仍应按既有门禁处理。浏览器根目录和嵌套目录的 metadata `blob/end` 必须与真实文件 `body/file`
+分流验证，不能以静态 mock 或 watcher 结果代替协议证据。
 
 候选包的本机包级门禁还必须实际从 ZIP 解压目录加载包内镜像，仅启动 `guacd`，读取真实
 `docker inspect`，并调用包内 `validate_guacd_mounts.py`。Docker Desktop 的 bind Source
@@ -64,6 +71,6 @@ CLEANUP_WITHOUT_RDP_BREAK=PENDING
 POC_RESULT=PENDING
 ```
 
-回传两份 Markdown：本轮详细报告与 `CURRENT-VALIDATION.md`。顶部只能保留 v0.5.5-rc1 当前状态，
+回传两份 Markdown：本轮详细报告与 `CURRENT-VALIDATION.md`。顶部只能保留 v0.5.5-rc2 当前状态，
 历史结果放到后部；报告必须脱敏，不含真实 IP、域名、医院、VM、账号、凭据、Token、Cookie、
 证书、原始文件名、文件内容、原始抓包或日志原文。缺少公司现场证据不得写 `PASS`。

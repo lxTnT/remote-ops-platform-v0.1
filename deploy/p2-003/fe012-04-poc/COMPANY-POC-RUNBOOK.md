@@ -8,7 +8,7 @@ secret/CA；禁止医院 VPN、生产工作空间、正式 JAR、真实目标或
 
 ## 0. 校验包和目录
 
-在公司工作机的新目录中执行，包名、SHA 和包内容任一不匹配都立即停止。v0.5.5-rc1 使用全新的
+在公司工作机的新目录中执行，包名、SHA 和包内容任一不匹配都立即停止。v0.5.5-rc2 使用全新的
 Compose project 和 MySQL volume 名称，不能复用 v0.5.4 或更早版本的现场目录、catalog、网络或卷：
 
 ```bash
@@ -55,7 +55,7 @@ companion-key.pem 与 guacamole-key.pem 为相同 SAN 证书对应的独立 0600
 归属 companion/guacd UID 与 Guacamole UID，并且只读挂载。若预检发现 symlink、root escape、绝对路径、
 缺失离线镜像或 lease 权限不符，停止。ZIP 本身不包含这些 secret、CA、真实 input 或 catalog。
 
-FE-012-04F 的 `prepare.sh` 会在每次生成 catalog 时固定写入且只写入一次
+FE-012-04G 的 `prepare.sh` 会在每次生成 catalog 时固定写入且只写入一次
 `connection.poc-connection.parameter.security=nla`、
 `connection.poc-connection.parameter.ignore-cert=true` 与
 `connection.poc-connection.parameter.port=3389`。前者不得降级；后者是 D-054
@@ -97,9 +97,9 @@ MySQL 与 guacd 不得加入。`validate.sh` 会在任何宿主 curl 前检查�
 `NetworkSettings.Ports`。不得运行包外代理、手工 `docker network connect` 或用其他 listener
 代替容器原生端口发布。
 
-v0.5.5-rc1 的 MySQL 只加入 `fe012-04-poc-db`，不发布宿主机端口；Guacamole 同时通过该隔离
+v0.5.5-rc2 的 MySQL 只加入 `fe012-04-poc-db`，不发布宿主机端口；Guacamole 同时通过该隔离
 db 网络访问 MySQL，并通过唯一的 `fe012-04-poc-extension-control` 网络访问 companion。
-首次使用全新的 v0.5.5-rc1 volume 时，MySQL 由包内锁定的 Guacamole 1.6 schema 自动初始化，
+首次使用全新的 v0.5.5-rc2 volume 时，MySQL 由包内锁定的 Guacamole 1.6 schema 自动初始化，
 不得执行现场手工 SQL 或 `docker network connect`。Guacamole wrapper 会把
 `/run/secrets/mysql_password` 安全翻译为官方镜像识别的 `MYSQL_PASSWORD`，缺失、空值、
 多行或控制字符均 fail-closed。
@@ -171,10 +171,14 @@ sudo bash scripts/cleanup-leases.sh "$lease_id"
 | `BOTH` | 开 | 开 | 两方向均可 |
 
 在 Windows 虚拟盘矩阵开始时，先浏览根目录和至少一个嵌套目录，确认 filesystem index 的
-`body/blob/end` 原样通过、不会产生上传/下载审计或占用传输额度，且 RDP tunnel 不断开；随后
-再下载真实文件并确认 server `body`/`file` 的事件只记录安全叶子名。目录对象不是文件，不能
-被当作失败下载或写入路径。若根目录浏览仍触发 `FILE_TRANSFER_FILENAME_INVALID`，立即停止，
-不得手工修改 JAR、catalog 或网络绕行。
+`body/blob/end` 原样通过、不会产生上传/下载审计或占用传输额度，且 RDP tunnel 不断开。随后
+必须观察并记录 rc2 外来流向量：`audio`、`clipboard`、`audioinput` 声明后的未注册
+`blob/end/ack`（可含流级 `error`）全部原样透传，不能出现 `FILE_TRANSFER_STREAM_NOT_STARTED`，
+也不能关闭 RDP tunnel 或产生 transfer/audit 副作用；client/server 两个方向都要覆盖。只有扩展
+自身注册的文件传输/metadata/终态流才执行方向策略、审计和 fail-closed；错误参数、错误编码和
+真正解析错误仍应按门禁失败。随后再下载真实文件并确认 server `body`/`file` 的事件只记录安全
+叶子名。目录对象不是文件，不能被当作失败下载或写入路径。若根目录浏览仍触发
+`FILE_TRANSFER_FILENAME_INVALID`，立即停止，不得手工修改 JAR、catalog 或网络绕行。
 
 每个方向只允许一个活动传输；第二个必须稳定拒绝。对活动上传和下载各演练一次 kill-switch：
 文件流应产生方向正确的取消/失败结果并拒绝后续 blob/end，RDP tunnel 仍可用。开始审计写入
@@ -206,6 +210,6 @@ bash scripts/rollback.sh --stop
 sudo env CONFIRM_FE012_04_REMOVE_DATA=REMOVE-FE012-04-POC-DATA bash scripts/rollback.sh --remove-data
 ```
 
-脚本只操作显式 `remote-ops-fe012-04-poc-v0-5-5-rc1` Compose project 对应的 POC 资源（包括
-`remote-ops-fe012-04-poc-v0-5-5-rc1-mysql-data` volume）和包内 runtime；禁止 `docker system prune`、
+脚本只操作显式 `remote-ops-fe012-04-poc-v0-5-5-rc2` Compose project 对应的 POC 资源（包括
+`remote-ops-fe012-04-poc-v0-5-5-rc2-mysql-data` volume）和包内 runtime；禁止 `docker system prune`、
 宽泛 `docker network/volume rm` 或宽泛目录删除。清理结果不能证明正式 RDP、租约或文件传输已完成。

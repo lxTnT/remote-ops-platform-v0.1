@@ -132,36 +132,43 @@ final class Fe01204TransferInterpreter {
         else if ("blob".equals(opcode)) {
             requireArgumentsExact(args, 2, "blob");
             String stream = streamId(args.get(0));
-            if (isMetadataTerminal(socket, stream))
+            if (isMetadataTerminal(socket, stream)) {
+                emitLateStreamDiagnostic("CLIENT", socket, instruction);
+                return false;
+            }
+            if (consumeMetadataBlob(socket, args.get(0), MetadataDataDirection.CLIENT))
                 return true;
-            if (!isRegisteredStream(socket, stream)) {
+            if (!hasTransfer(socket, Fe01204TransferEventBridge.Direction.UPLOAD, stream)) {
                 validateBlobEncoding(args.get(1));
                 return true;
             }
-            if (!consumeMetadataBlob(socket, args.get(0), MetadataDataDirection.CLIENT))
-                addBlob(socket, Fe01204TransferEventBridge.Direction.UPLOAD,
-                        args.get(0), args.get(1));
+            addBlob(socket, Fe01204TransferEventBridge.Direction.UPLOAD,
+                    args.get(0), args.get(1));
             return true;
         }
         else if ("end".equals(opcode)) {
             requireArgumentsExact(args, 1, "end");
             String stream = streamId(args.get(0));
-            if (isMetadataTerminal(socket, stream))
+            if (isMetadataTerminal(socket, stream)) {
+                emitLateStreamDiagnostic("CLIENT", socket, instruction);
+                return false;
+            }
+            if (completeMetadata(socket, args.get(0), MetadataDataDirection.CLIENT))
                 return true;
-            if (!isRegisteredStream(socket, stream))
+            if (!hasTransfer(socket, Fe01204TransferEventBridge.Direction.UPLOAD, stream))
                 return true;
-            if (!completeMetadata(socket, args.get(0), MetadataDataDirection.CLIENT))
-                endUpload(socket, args.get(0));
+            endUpload(socket, args.get(0));
             return true;
         }
         else if ("ack".equals(opcode)) {
             requireArgumentsExact(args, 3, "ack");
             String stream = streamId(args.get(0));
             int status = parseStatus(args.get(2), "ack code");
-            if (!isRegisteredStream(socket, stream))
+            if (acknowledgeMetadata(socket, args.get(0), MetadataDataDirection.CLIENT, status))
                 return true;
-            if (!acknowledgeMetadata(socket, args.get(0), MetadataDataDirection.CLIENT, status))
-                acknowledgeDownload(socket, args.get(0), status);
+            if (!hasTransfer(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD, stream))
+                return true;
+            acknowledgeDownload(socket, args.get(0), status);
             return true;
         }
         else if ("error".equals(opcode)) {
@@ -207,36 +214,43 @@ final class Fe01204TransferInterpreter {
         else if ("blob".equals(opcode)) {
             requireArgumentsExact(args, 2, "blob");
             String stream = streamId(args.get(0));
-            if (isMetadataTerminal(socket, stream))
+            if (isMetadataTerminal(socket, stream)) {
+                emitLateStreamDiagnostic("SERVER", socket, instruction);
+                return false;
+            }
+            if (consumeMetadataBlob(socket, args.get(0), MetadataDataDirection.SERVER))
                 return true;
-            if (!isRegisteredStream(socket, stream)) {
+            if (!hasTransfer(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD, stream)) {
                 validateBlobEncoding(args.get(1));
                 return true;
             }
-            if (!consumeMetadataBlob(socket, args.get(0), MetadataDataDirection.SERVER))
-                addBlob(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD,
-                        args.get(0), args.get(1));
+            addBlob(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD,
+                    args.get(0), args.get(1));
             return true;
         }
         else if ("end".equals(opcode)) {
             requireArgumentsExact(args, 1, "end");
             String stream = streamId(args.get(0));
-            if (isMetadataTerminal(socket, stream))
+            if (isMetadataTerminal(socket, stream)) {
+                emitLateStreamDiagnostic("SERVER", socket, instruction);
+                return false;
+            }
+            if (completeMetadata(socket, args.get(0), MetadataDataDirection.SERVER))
                 return true;
-            if (!isRegisteredStream(socket, stream))
+            if (!hasTransfer(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD, stream))
                 return true;
-            if (!completeMetadata(socket, args.get(0), MetadataDataDirection.SERVER))
-                completeDownload(socket, args.get(0));
+            completeDownload(socket, args.get(0));
             return true;
         }
         else if ("ack".equals(opcode)) {
             requireArgumentsExact(args, 3, "ack");
             String stream = streamId(args.get(0));
             int status = parseStatus(args.get(2), "ack code");
-            if (!isRegisteredStream(socket, stream))
+            if (acknowledgeMetadata(socket, args.get(0), MetadataDataDirection.SERVER, status))
                 return true;
-            if (!acknowledgeMetadata(socket, args.get(0), MetadataDataDirection.SERVER, status))
-                acknowledgeUpload(socket, args.get(0), status);
+            if (!hasTransfer(socket, Fe01204TransferEventBridge.Direction.UPLOAD, stream))
+                return true;
+            acknowledgeUpload(socket, args.get(0), status);
             return true;
         }
         else if ("error".equals(opcode)) {
@@ -248,9 +262,10 @@ final class Fe01204TransferInterpreter {
 
     /**
      * Error instructions have the same stream/socket scope in both
-     * directions.  Metadata is consumed first so a browser-side filesystem
-     * failure cannot be mistaken for a real file-transfer failure, while an
-     * unregistered stream still reaches the fail-closed transfer path.
+     * directions. Metadata is consumed first so a browser-side filesystem
+     * failure cannot be mistaken for a real file-transfer failure. An
+     * unregistered stream is outside this extension's state machine and is
+     * therefore forwarded without transfer or audit side effects.
      */
     private void observeError(Fe01204TransferSocket socket, List<String> args)
             throws GuacamoleException {
@@ -264,7 +279,7 @@ final class Fe01204TransferInterpreter {
         else {
             String stream = streamId(args.get(0));
             int status = parseStatus(args.get(2), "error code");
-            if (!isRegisteredStream(socket, stream))
+            if (!hasRegisteredStream(socket, stream))
                 return;
             if (!removeMetadata(socket, stream))
                 failAnyDirection(socket, stream, "GUAC_ERROR_" + status);
@@ -357,7 +372,7 @@ final class Fe01204TransferInterpreter {
      * a stream.  A stream number alone is never sufficient: both the socket
      * identity and transfer direction remain part of the ownership boundary.
      */
-    private boolean isRegisteredStream(Fe01204TransferSocket socket, String stream) {
+    private boolean hasRegisteredStream(Fe01204TransferSocket socket, String stream) {
         synchronized (gate) {
             purgeExpiredMetadataTerminals();
             return hasMetadata(socket, stream)
@@ -367,6 +382,19 @@ final class Fe01204TransferInterpreter {
                     || transfers.containsKey(key(socket,
                             Fe01204TransferEventBridge.Direction.DOWNLOAD, stream));
         }
+    }
+
+    private boolean hasTransfer(Fe01204TransferSocket socket,
+            Fe01204TransferEventBridge.Direction direction, String stream) {
+        synchronized (gate) {
+            return transfers.containsKey(key(socket, direction, stream));
+        }
+    }
+
+    private void emitLateStreamDiagnostic(String direction, Fe01204TransferSocket socket,
+            GuacamoleInstruction instruction) {
+        emitDiagnostic(direction, socket, instruction,
+                new GuacamoleException("FOREIGN_OR_LATE_STREAM_DROPPED"));
     }
 
     private boolean isMetadataTerminal(Fe01204TransferSocket socket, String stream) {
@@ -514,14 +542,12 @@ final class Fe01204TransferInterpreter {
             }
             MetadataTerminal terminal = metadataTerminals.get(
                     new MetadataTerminalKey(socket, stream));
-            // Only a successful late ACK from the reverse direction is a
-            // permitted terminal duplicate.  Same-side ACKs and failed ACKs
-            // continue into the normal fail-closed transfer path.
-            if (terminal != null) {
-                if (terminal.dataDirection == ackDirection)
-                    throw new GuacamoleException("FILE_TRANSFER_STREAM_NOT_STARTED");
-                return status == 0;
-            }
+            // A terminal metadata record is no longer an active transfer.
+            // Any structurally valid late ACK is therefore consumed as a
+            // harmless protocol duplicate; it must never fall through to a
+            // transfer failure path merely because its direction differs.
+            if (terminal != null)
+                return true;
             return false;
         }
     }

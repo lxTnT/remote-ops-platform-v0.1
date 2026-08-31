@@ -141,14 +141,21 @@ final class Fe01204TransferSocket extends DelegatingGuacamoleSocket
 
         @Override
         public GuacamoleInstruction readInstruction() throws GuacamoleException {
-            GuacamoleInstruction abort = socket.pollQueuedAbort();
-            if (abort != null)
-                return abort;
-            GuacamoleInstruction instruction = delegate.readInstruction();
-            if (socket.owner.observeServer(socket, instruction))
-                return instruction;
-            GuacamoleInstruction replacement = socket.pollQueuedAbort();
-            return replacement == null ? instruction : replacement;
+            while (true) {
+                GuacamoleInstruction abort = socket.pollQueuedAbort();
+                if (abort != null)
+                    return abort;
+                GuacamoleInstruction instruction = delegate.readInstruction();
+                if (instruction == null)
+                    return null;
+                if (socket.owner.observeServer(socket, instruction))
+                    return instruction;
+                GuacamoleInstruction replacement = socket.pollQueuedAbort();
+                if (replacement != null)
+                    return replacement;
+                // A terminal late frame is deliberately dropped without a
+                // synthetic abort. Continue to the next protocol frame.
+            }
         }
     }
 

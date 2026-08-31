@@ -10,7 +10,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Bounded diagnostics for protocol rejections.  The event deliberately has a
+ * Bounded diagnostics for protocol rejections and late-stream drops. The
+ * event deliberately has a
  * small, fixed field set so an exception path cannot accidentally log an
  * instruction argument, payload, path, or raw socket identity.
  */
@@ -147,6 +148,8 @@ final class Fe01204TransferDiagnostics {
 
     private static String stableErrorCode(GuacamoleException failure) {
         String message = failure == null ? null : failure.getMessage();
+        if ("FOREIGN_OR_LATE_STREAM_DROPPED".equals(message))
+            return message;
         if (message != null && message.matches(
                 "(?:FILE_TRANSFER|TRANSFER|GUAC_ERROR|GUAC_ACK)_[A-Z0-9_.:-]{1,80}"))
             return message;

@@ -18,8 +18,8 @@ SPEC.loader.exec_module(MODULE)
 
 TRANSFER_SOURCE = "/runtime/transfer"
 EXPECTED_NETWORKS = (
-    "remote-ops-fe012-04-poc-v0-5-5-rc1-guac-backend",
-    "remote-ops-fe012-04-poc-v0-5-5-rc1-rdp-egress",
+    "remote-ops-fe012-04-poc-v0-5-5-rc2-guac-backend",
+    "remote-ops-fe012-04-poc-v0-5-5-rc2-rdp-egress",
 )
 
 
@@ -112,14 +112,14 @@ class GuacdMountContractTest(unittest.TestCase):
         )
         self.assert_rejected(
             lambda record: record["NetworkSettings"]["Networks"].update(
-                {"remote-ops-fe012-04-poc-v0-5-5-rc1-unexpected": {}}
+                {"remote-ops-fe012-04-poc-v0-5-5-rc2-unexpected": {}}
             )
         )
 
         def replace_network(record: dict) -> None:
             networks = record["NetworkSettings"]["Networks"]
             networks.pop(EXPECTED_NETWORKS[0])
-            networks["remote-ops-fe012-04-poc-v0-5-5-rc1-wrong"] = {}
+            networks["remote-ops-fe012-04-poc-v0-5-5-rc2-wrong"] = {}
 
         self.assert_rejected(replace_network)
 

@@ -538,11 +538,11 @@ def test_compose_and_scripts_bind_guacd_and_both_tls_names() -> None:
     assert "https://127.0.0.1:8184/guacamole" in runbook
 
 
-def test_builder_and_validator_have_v055rc1_complete_archive_contract() -> None:
+def test_builder_and_validator_have_v055rc2_complete_archive_contract() -> None:
     root = Path(__file__).parents[2] / "deploy/p2-003/fe012-04-poc"
     builder = (root / "tools/build-poc-package.ps1").read_text(encoding="utf-8")
     validator = (root / "validator/fe012_04_validator.py").read_text(encoding="utf-8")
-    assert "v0.5.5-rc1" in builder
+    assert "v0.5.5-rc2" in builder
     assert "--no-cache" in builder
     assert "rewrite-timestamp=true" in builder
     assert "SOURCE_DATE_EPOCH=315532800" in builder
@@ -605,14 +605,14 @@ def test_operational_build_and_validation_files_reject_stale_rc_residue(
             assert_current_rc(candidate)
 
 
-def test_v055rc1_operator_ingress_and_runtime_ownership_gate_are_native() -> None:
+def test_v055rc2_operator_ingress_and_runtime_ownership_gate_are_native() -> None:
     root = Path(__file__).parents[2] / "deploy/p2-003/fe012-04-poc"
     compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
     deploy = (root / "scripts/deploy.sh").read_text(encoding="utf-8")
     validate = (root / "scripts/validate.sh").read_text(encoding="utf-8")
     runtime_gate = (root / "scripts/assert-runtime-ingress.sh").read_text(encoding="utf-8")
-    assert "remote-ops-fe012-04-poc-v0-5-5-rc1-companion-ingress" in compose
-    assert "remote-ops-fe012-04-poc-v0-5-5-rc1-guacamole-ingress" in compose
+    assert "remote-ops-fe012-04-poc-v0-5-5-rc2-companion-ingress" in compose
+    assert "remote-ops-fe012-04-poc-v0-5-5-rc2-guacamole-ingress" in compose
     assert 'com.docker.network.bridge.enable_ip_masquerade: "false"' in compose
     assert 'com.docker.network.bridge.enable_icc: "false"' in compose
     assert "--force-recreate mysql guacd companion guacamole" in deploy
@@ -622,7 +622,7 @@ def test_v055rc1_operator_ingress_and_runtime_ownership_gate_are_native() -> Non
     assert ".NetworkSettings.Ports" in runtime_gate
 
 
-def test_v055rc1_compose_validator_rejects_ingress_isolation_regressions(tmp_path: Path) -> None:
+def test_v055rc2_compose_validator_rejects_ingress_isolation_regressions(tmp_path: Path) -> None:
     root = Path(__file__).parents[2] / "deploy/p2-003/fe012-04-poc"
     tool = root / "validator/fe012_04_validator.py"
     spec = importlib.util.spec_from_file_location("fe01204_ingress_validator", tool)
@@ -636,10 +636,10 @@ def test_v055rc1_compose_validator_rejects_ingress_isolation_regressions(tmp_pat
     mutations = {
         "internal": compose.replace(
             "  fe012-04-poc-companion-ingress:\n"
-            "    name: remote-ops-fe012-04-poc-v0-5-5-rc1-companion-ingress\n"
+            "    name: remote-ops-fe012-04-poc-v0-5-5-rc2-companion-ingress\n"
             "    driver: bridge\n",
             "  fe012-04-poc-companion-ingress:\n"
-            "    name: remote-ops-fe012-04-poc-v0-5-5-rc1-companion-ingress\n"
+            "    name: remote-ops-fe012-04-poc-v0-5-5-rc2-companion-ingress\n"
             "    internal: true\n"
             "    driver: bridge\n",
         ),

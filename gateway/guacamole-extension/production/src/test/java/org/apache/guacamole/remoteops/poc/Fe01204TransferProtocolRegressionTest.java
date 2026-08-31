@@ -430,7 +430,7 @@ public final class Fe01204TransferProtocolRegressionTest {
     }
 
     @Test
-    public void oppositeDirectionMetadataBlobAndEndRemainFailClosed() throws Exception {
+    public void oppositeDirectionMetadataBlobAndEndRemainTransparent() throws Exception {
         RecordingAuditStore audit = new RecordingAuditStore();
         Fe01204TransferProtocol protocol = protocol(audit);
         MemorySocket raw = raw(
@@ -444,49 +444,9 @@ public final class Fe01204TransferProtocolRegressionTest {
             tunnel.getSocket().getWriter().writeInstruction(
                     new GuacamoleInstruction("ack", "51", "ok", "0"));
 
-            // Metadata data travels server -> client.  A same-stream client
-            // blob/end is an invalid direction and must not be absorbed as a
-            // user upload or metadata duplicate.
-            try {
-                tunnel.getSocket().getWriter().writeInstruction(
-                        new GuacamoleInstruction("blob", "51", "e30="));
-                Assert.fail("opposite-direction metadata blob must be rejected");
-            }
-            catch (GuacamoleException expected) {
-                Assert.assertEquals("FILE_TRANSFER_STREAM_NOT_STARTED",
-                        expected.getMessage());
-            }
-            try {
-                tunnel.getSocket().getWriter().writeInstruction(
-                        new GuacamoleInstruction("end", "51"));
-                Assert.fail("opposite-direction metadata end must be rejected");
-            }
-            catch (GuacamoleException expected) {
-                Assert.assertEquals("FILE_TRANSFER_STREAM_NOT_STARTED",
-                        expected.getMessage());
-            }
-
-            Assert.assertEquals(0, protocol.activeTransferCount());
-            Assert.assertEquals(1, protocol.metadataStreamCount());
-            Assert.assertEquals("blob", reader.readInstruction().getOpcode());
-            Assert.assertEquals("end", reader.readInstruction().getOpcode());
-            Assert.assertEquals(0, protocol.metadataStreamCount());
-
-            // Once the server data side is terminal, the same-direction
-            // server ACK is not a permitted duplicate and remains fail closed.
-            raw.reads.add(new GuacamoleInstruction("ack", "51", "wrong side", "0"));
-            try {
-                reader.readInstruction();
-                Assert.fail("same-direction metadata ACK must be rejected");
-            }
-            catch (GuacamoleException expected) {
-                Assert.assertEquals("FILE_TRANSFER_STREAM_NOT_STARTED",
-                        expected.getMessage());
-            }
-
-            // Terminal data duplicates from the opposite side are also
-            // protocol-transparent.  They must not be mistaken for a new
-            // upload, and must not kill the tunnel.
+            // Metadata data travels server -> client. A same-stream client
+            // blob/end is outside the client-side registration and must be
+            // forwarded rather than interpreted as an upload.
             tunnel.getSocket().getWriter().writeInstruction(
                     new GuacamoleInstruction("blob", "51", "e30="));
             tunnel.getSocket().getWriter().writeInstruction(
@@ -494,10 +454,31 @@ public final class Fe01204TransferProtocolRegressionTest {
             Assert.assertTrue(raw.containsInstruction("blob", "51"));
             Assert.assertTrue(raw.containsInstruction("end", "51"));
 
-            // The reverse-direction success ACK is the only terminal duplicate
-            // allowed after the server data side has completed.
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertEquals(1, protocol.metadataStreamCount());
+            Assert.assertEquals("blob", reader.readInstruction().getOpcode());
+            Assert.assertEquals("end", reader.readInstruction().getOpcode());
+            Assert.assertEquals(0, protocol.metadataStreamCount());
+
+            // Once the server data side is terminal, a structurally valid ACK
+            // is a harmless late duplicate and must not kill the tunnel.
+            raw.reads.add(new GuacamoleInstruction("ack", "51", "wrong side", "0"));
+            Assert.assertEquals("ack", reader.readInstruction().getOpcode());
+
+            // Terminal data duplicates are diagnosed and dropped. They must
+            // not be mistaken for a new upload or reach the raw socket.
+            int writesBeforeLate = raw.writes.size();
+            tunnel.getSocket().getWriter().writeInstruction(
+                    new GuacamoleInstruction("blob", "51", "e30="));
+            tunnel.getSocket().getWriter().writeInstruction(
+                    new GuacamoleInstruction("end", "51"));
+            Assert.assertEquals(writesBeforeLate, raw.writes.size());
+
+            // Terminal ACKs are consumed as harmless duplicates and remain
+            // transparent in either direction.
             tunnel.getSocket().getWriter().writeInstruction(
                     new GuacamoleInstruction("ack", "51", "late", "0"));
+            Assert.assertTrue(raw.containsInstruction("ack", "51"));
             Assert.assertTrue(raw.isOpen());
             Assert.assertTrue(tunnel.isOpen());
             Assert.assertTrue("filesystem metadata must not create audit events",
@@ -546,9 +527,11 @@ public final class Fe01204TransferProtocolRegressionTest {
     }
 
     @Test
-    public void duplicateMetadataBlobAndEndAfterTerminalRemainTransparent() throws Exception {
+    public void duplicateMetadataBlobAndEndAfterTerminalAreDroppedWithDiagnostic() throws Exception {
         RecordingAuditStore audit = new RecordingAuditStore();
-        Fe01204TransferProtocol protocol = protocol(audit);
+        final List<Fe01204TransferDiagnostics.Event> diagnostics =
+                new ArrayList<Fe01204TransferDiagnostics.Event>();
+        Fe01204TransferProtocol protocol = protocol(audit, diagnostics::add);
         MemorySocket raw = raw(
                 new GuacamoleInstruction("body", "object-root", "57", FILESYSTEM_INDEX_MIME, "/"),
                 new GuacamoleInstruction("blob", "57", "e30="),
@@ -556,15 +539,20 @@ public final class Fe01204TransferProtocolRegressionTest {
                 // A browser/guacd implementation may repeat terminal metadata
                 // instructions after the stream has already been closed.
                 new GuacamoleInstruction("blob", "57", "not-base64"),
-                new GuacamoleInstruction("end", "57"));
+                new GuacamoleInstruction("end", "57"),
+                new GuacamoleInstruction("sync", "after-late-metadata"));
         GuacamoleTunnel tunnel = connect(protocol, raw);
         try {
             GuacamoleReader reader = tunnel.getSocket().getReader();
             Assert.assertEquals("body", reader.readInstruction().getOpcode());
             Assert.assertEquals("blob", reader.readInstruction().getOpcode());
             Assert.assertEquals("end", reader.readInstruction().getOpcode());
-            Assert.assertEquals("blob", reader.readInstruction().getOpcode());
-            Assert.assertEquals("end", reader.readInstruction().getOpcode());
+            Assert.assertEquals("sync", reader.readInstruction().getOpcode());
+            Assert.assertEquals(2, diagnostics.size());
+            for (Fe01204TransferDiagnostics.Event event : diagnostics) {
+                Assert.assertEquals("FOREIGN_OR_LATE_STREAM_DROPPED", event.getErrorCode());
+                Assert.assertTrue(event.isRecentTerminal());
+            }
             Assert.assertEquals(0, protocol.activeTransferCount());
             Assert.assertTrue(raw.isOpen());
             Assert.assertTrue(tunnel.isOpen());
@@ -577,7 +565,7 @@ public final class Fe01204TransferProtocolRegressionTest {
     }
 
     @Test
-    public void failedAckAfterMetadataTerminalIsNotAbsorbedAsSuccess() throws Exception {
+    public void failedAckAfterMetadataTerminalIsHarmlessDuplicate() throws Exception {
         RecordingAuditStore audit = new RecordingAuditStore();
         Fe01204TransferProtocol protocol = protocol(audit);
         MemorySocket raw = raw(
@@ -585,27 +573,21 @@ public final class Fe01204TransferProtocolRegressionTest {
                         FILESYSTEM_INDEX_MIME, "/"),
                 new GuacamoleInstruction("blob", "63", "e30="),
                 new GuacamoleInstruction("end", "63"),
-                new GuacamoleInstruction("blob", "63", "e30="));
+                new GuacamoleInstruction("blob", "63", "e30="),
+                new GuacamoleInstruction("sync", "after-ack"));
         GuacamoleTunnel tunnel = connect(protocol, raw);
         try {
             GuacamoleReader reader = tunnel.getSocket().getReader();
             readMetadata(reader);
             Assert.assertEquals(1, protocol.metadataTerminalCount());
 
-            // A failed ACK is not a permitted terminal duplicate.  With no
-            // active user transfer it must fail closed without removing the
-            // recent terminal that protects the late metadata blob.
-            try {
-                tunnel.getSocket().getWriter().writeInstruction(
-                        new GuacamoleInstruction("ack", "63", "metadata failed", "19"));
-                Assert.fail("failed ACK for metadata terminal must be rejected");
-            }
-            catch (GuacamoleException expected) {
-                Assert.assertEquals("FILE_TRANSFER_STREAM_NOT_STARTED",
-                        expected.getMessage());
-            }
+            // A failed ACK after terminal metadata is a structurally valid
+            // late duplicate. It must not fall through to transfer failure or
+            // kill the tunnel.
+            tunnel.getSocket().getWriter().writeInstruction(
+                    new GuacamoleInstruction("ack", "63", "metadata failed", "19"));
             Assert.assertEquals(1, protocol.metadataTerminalCount());
-            Assert.assertEquals("blob", reader.readInstruction().getOpcode());
+            Assert.assertEquals("sync", reader.readInstruction().getOpcode());
             Assert.assertTrue(raw.isOpen());
             Assert.assertEquals(0, protocol.activeTransferCount());
             Assert.assertTrue(audit.events.isEmpty());
@@ -624,7 +606,7 @@ public final class Fe01204TransferProtocolRegressionTest {
                         FILESYSTEM_INDEX_MIME, "/"),
                 new GuacamoleInstruction("blob", "65", "e30="),
                 new GuacamoleInstruction("end", "65"),
-                // Same-direction terminal duplicates, including a valid blob.
+                // Same-direction terminal duplicates are consumed and dropped.
                 new GuacamoleInstruction("blob", "65", "e30="),
                 new GuacamoleInstruction("end", "65"));
         GuacamoleTunnel tunnel = connect(protocol, raw);
@@ -634,15 +616,14 @@ public final class Fe01204TransferProtocolRegressionTest {
             Assert.assertEquals("blob", reader.readInstruction().getOpcode());
             Assert.assertEquals("end", reader.readInstruction().getOpcode());
 
-            // A terminal stream remains scoped to this socket, but a late
-            // frame from the opposite side must also be a no-op rather than
-            // entering the real transfer fail-closed path.
+            // A terminal stream remains scoped to this socket. Late data is
+            // diagnosed and dropped rather than entering a new transfer.
+            int writesBeforeLate = raw.writes.size();
             tunnel.getSocket().getWriter().writeInstruction(
                     new GuacamoleInstruction("blob", "65", "e30="));
             tunnel.getSocket().getWriter().writeInstruction(
                     new GuacamoleInstruction("end", "65"));
-            Assert.assertTrue(raw.containsInstruction("blob", "65"));
-            Assert.assertTrue(raw.containsInstruction("end", "65"));
+            Assert.assertEquals(writesBeforeLate, raw.writes.size());
             Assert.assertEquals(0, protocol.activeTransferCount());
             Assert.assertEquals(0, protocol.metadataStreamCount());
             Assert.assertEquals(1, protocol.metadataTerminalCount());

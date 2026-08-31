@@ -47,11 +47,11 @@ LOCAL_FIELDS = (
 POC_PROVIDER = "org.apache.guacamole.remoteops.poc.Fe01204AuthenticationProvider"
 POC_CLASS_PREFIX = "org/apache/guacamole/remoteops/poc/"
 POC_JAR_RELATIVE = Path("runtime/extension/remote-ops-fe012-04-poc.jar")
-POC_PROJECT_NAME = "remote-ops-fe012-04-poc-v0-5-5-rc1"
-POC_VOLUME_NAME = "remote-ops-fe012-04-poc-v0-5-5-rc1-mysql-data"
+POC_PROJECT_NAME = "remote-ops-fe012-04-poc-v0-5-5-rc2"
+POC_VOLUME_NAME = "remote-ops-fe012-04-poc-v0-5-5-rc2-mysql-data"
 POC_INGRESS_NAMES = {
-    "companion": "remote-ops-fe012-04-poc-v0-5-5-rc1-companion-ingress",
-    "guacamole": "remote-ops-fe012-04-poc-v0-5-5-rc1-guacamole-ingress",
+    "companion": "remote-ops-fe012-04-poc-v0-5-5-rc2-companion-ingress",
+    "guacamole": "remote-ops-fe012-04-poc-v0-5-5-rc2-guacamole-ingress",
 }
 POC_SCHEMA_RELATIVE = Path("schema/guacamole-auth-jdbc-mysql-1.6.0.sql")
 POC_RUNTIME_GATE_RELATIVE = Path("tools/validate-package-runtime.ps1")
@@ -189,9 +189,9 @@ def validate_env_example(path: Path) -> dict[str, str]:
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
             raise ValidationError(f"{digest_key} is not a fixed SHA-256 digest")
     if values.get("FE012_04_POC_COMPOSE_PROJECT_NAME") != POC_PROJECT_NAME:
-        raise ValidationError(".env.example must use the v0.5.5-rc1 isolated Compose project name")
-    if values.get("FE012_04_POC_COMPANION_IMAGE") != "remote-ops-fe012-04-poc-companion:v0.5.5-rc1":
-        raise ValidationError(".env.example must use the v0.5.5-rc1 companion image tag")
+        raise ValidationError(".env.example must use the v0.5.5-rc2 isolated Compose project name")
+    if values.get("FE012_04_POC_COMPANION_IMAGE") != "remote-ops-fe012-04-poc-companion:v0.5.5-rc2":
+        raise ValidationError(".env.example must use the v0.5.5-rc2 companion image tag")
     if FORMAL_MATERIAL_RE.search(text):
         raise ValidationError(".env.example references formal P2-003 material")
     if re.search(r"(?i)(POC-FIXTURE|synthetic\.invalid|CHANGE-ME)", text):
@@ -423,7 +423,7 @@ def validate_compose(compose_path: Path) -> None:
     ):
         raise ValidationError("fresh MySQL volume must mount the locked schema read-only")
     if f"name: {POC_VOLUME_NAME}" not in compose:
-        raise ValidationError("MySQL volume must use the new v0.5.5-rc1 isolated name")
+        raise ValidationError("MySQL volume must use the new v0.5.5-rc2 isolated name")
     schema_path = compose_path.parent / POC_SCHEMA_RELATIVE
     if not schema_path.is_file():
         raise ValidationError("locked Guacamole 1.6 schema is missing beside Compose")
@@ -706,8 +706,8 @@ def validate_images(package_root: Path) -> None:
         if not re.fullmatch(r"[a-z0-9-]+", key) or not value or key in values:
             raise ValidationError(f"invalid or duplicate IMAGE-MANIFEST key: {key}")
         values[key] = value
-    if values.get("format") != "fe012-04-poc-image-manifest-v0.5.5-rc1":
-        raise ValidationError("IMAGE-MANIFEST format is not v0.5.5-rc1")
+    if values.get("format") != "fe012-04-poc-image-manifest-v0.5.5-rc2":
+        raise ValidationError("IMAGE-MANIFEST format is not v0.5.5-rc2")
     if values.get("archive-format") != "canonical-docker-save-v1":
         raise ValidationError("runtime image archive format is not canonical-docker-save-v1")
     if f"runtime-image-count={values.get('runtime-image-count', '')}" != runtime_image_count_contract:
@@ -894,6 +894,35 @@ def validate_package(package_root: Path) -> tuple[Path, str]:
     if required_tests - {path.name for path in test_sources}:
         missing = sorted(required_tests - {path.name for path in test_sources})
         raise ValidationError("bundled Maven test classes are incomplete: " + ", ".join(missing))
+    protocol_docs = {
+        "COMPANY-AI-EXECUTION-PROMPT.md": (
+            "audio",
+            "clipboard",
+            "未注册流",
+            "FILE_TRANSFER_STREAM_NOT_STARTED",
+            "client/server",
+        ),
+        "COMPANY-POC-RUNBOOK.md": (
+            "audio",
+            "clipboard",
+            "未注册",
+            "FILE_TRANSFER_STREAM_NOT_STARTED",
+            "client/server",
+        ),
+        "templates/POC-12-FIELDS.template.md": (
+            "rc2 外来协议流证据",
+            "audio",
+            "clipboard",
+        ),
+    }
+    for relative, markers in protocol_docs.items():
+        document = read_utf8(package_root / relative, strict_lines=True)
+        missing_markers = [marker for marker in markers if marker not in document]
+        if missing_markers:
+            raise ValidationError(
+                f"{relative} is missing rc2 foreign-stream evidence markers: "
+                + ", ".join(missing_markers)
+            )
     for required in (
         "tools/canonicalize_docker_archive.py",
         "tools/verify_local_image.py",
@@ -914,7 +943,7 @@ def validate_package(package_root: Path) -> tuple[Path, str]:
         "images/remote-ops-fe012-04-poc-images.tar",
     ):
         if not (package_root / required).is_file():
-            raise ValidationError(f"required v0.5.5-rc1 package entry is missing: {required}")
+            raise ValidationError(f"required v0.5.5-rc2 package entry is missing: {required}")
     runtime_gate = read_utf8(package_root / POC_RUNTIME_GATE_RELATIVE, strict_lines=True)
     for marker in (
         "Expand-Archive",

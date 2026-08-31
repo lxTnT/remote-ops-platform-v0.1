@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fast, red-capable tests for the FE012-04F POC assembly contract.
+"""Fast, red-capable tests for the FE012-04G POC assembly contract.
 
 These tests intentionally inspect the package inputs rather than starting
 Docker.  They are the quick gate that catches package assembly defects
@@ -137,8 +137,8 @@ class AssemblyContractTest(unittest.TestCase):
             "compose ps -q guacamole",
             ".NetworkSettings.Ports",
             "127.0.0.1",
-            "remote-ops-fe012-04-poc-v0-5-5-rc1-companion-ingress",
-            "remote-ops-fe012-04-poc-v0-5-5-rc1-guacamole-ingress",
+            "remote-ops-fe012-04-poc-v0-5-5-rc2-companion-ingress",
+            "remote-ops-fe012-04-poc-v0-5-5-rc2-guacamole-ingress",
         ):
             self.assertIn(marker, RUNTIME_INGRESS)
         ingress_marker = "assert-runtime-ingress.sh"
@@ -186,6 +186,19 @@ class AssemblyContractTest(unittest.TestCase):
         for stale_field in ("OWNER_CONNECT", "SAME_CONNECTION", "HANDOFF_COUNT"):
             self.assertNotIn(stale_field, RUNBOOK + REPORT_TEMPLATE + COMPANY_PROMPT)
 
+    def test_rc2_foreign_stream_vector_is_in_company_contract(self) -> None:
+        for label, text in (
+            ("runbook", RUNBOOK),
+            ("company AI prompt", COMPANY_PROMPT),
+            ("report template", REPORT_TEMPLATE),
+        ):
+            for marker in ("audio", "clipboard"):
+                self.assertIn(marker, text, f"{label} is missing rc2 marker {marker}")
+        self.assertIn("未注册流", COMPANY_PROMPT)
+        self.assertIn("FILE_TRANSFER_STREAM_NOT_STARTED", COMPANY_PROMPT)
+        self.assertIn("client/server", COMPANY_PROMPT)
+        self.assertIn("FILE_TRANSFER_STREAM_NOT_STARTED", RUNBOOK)
+
     def test_guacamole_has_explicit_database_network_and_mysql_has_no_host_port(self) -> None:
         mysql = service_block("mysql")
         guacamole = service_block("guacamole")
@@ -216,7 +229,7 @@ class AssemblyContractTest(unittest.TestCase):
         mysql = service_block("mysql")
         self.assertIn("/docker-entrypoint-initdb.d/01-guacamole-schema.sql", mysql)
         self.assertRegex(mysql, r"(?m)^\s+read_only:\s*true\s*$")
-        self.assertIn("remote-ops-fe012-04-poc-v0-5-5-rc1-mysql-data", COMPOSE)
+        self.assertIn("remote-ops-fe012-04-poc-v0-5-5-rc2-mysql-data", COMPOSE)
 
     def test_guacd_home_tmpfs_preserves_the_container_hardening_boundary(self) -> None:
         guacd = service_block("guacd")
@@ -488,8 +501,8 @@ class AssemblyContractTest(unittest.TestCase):
             "FE012_04_POC_TRANSFER_ROOT_HOST_PATH",
             "--transfer-source",
             "--expected-network",
-            "remote-ops-fe012-04-poc-v0-5-5-rc1-guac-backend",
-            "remote-ops-fe012-04-poc-v0-5-5-rc1-rdp-egress",
+            "remote-ops-fe012-04-poc-v0-5-5-rc2-guac-backend",
+            "remote-ops-fe012-04-poc-v0-5-5-rc2-rdp-egress",
             "NetworkSettings",
         ):
             self.assertIn(marker, RUNTIME_ASSEMBLY + GUACD_MOUNT_VALIDATOR)
@@ -665,8 +678,8 @@ class AssemblyContractTest(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 validate_catalog_contract(mutated)
 
-    def test_runbook_cleanup_uses_versioned_v055rc1_resources(self) -> None:
-        self.assertIn("remote-ops-fe012-04-poc-v0-5-5-rc1", RUNBOOK)
+    def test_runbook_cleanup_uses_versioned_v055rc2_resources(self) -> None:
+        self.assertIn("remote-ops-fe012-04-poc-v0-5-5-rc2", RUNBOOK)
         self.assertNotIn("remote-ops-fe012-04-poc-v0-5-4", RUNBOOK)
         self.assertNotIn(
             "只操作显式 `remote-ops-fe012-04-poc` Compose 资源",
