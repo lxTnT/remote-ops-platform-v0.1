@@ -622,9 +622,9 @@ final class Fe01204TransferInterpreter {
         synchronized (gate) {
             state = transfers.get(key(socket, direction, stream));
             if (state == null || state.socket != socket)
-                throw new GuacamoleException("FILE_TRANSFER_STREAM_NOT_STARTED");
+                return;
             if (state.terminal)
-                throw new GuacamoleException("FILE_TRANSFER_STREAM_TERMINATED");
+                return;
             try {
                 state.byteCount += Base64.getDecoder().decode(encoded).length;
             }
@@ -650,9 +650,9 @@ final class Fe01204TransferInterpreter {
             TransferState state = transfers.get(key(socket,
                     Fe01204TransferEventBridge.Direction.UPLOAD, stream));
             if (state == null || state.socket != socket)
-                throw new GuacamoleException("FILE_TRANSFER_STREAM_NOT_STARTED");
+                return;
             if (state.terminal)
-                throw new GuacamoleException("FILE_TRANSFER_STREAM_TERMINATED");
+                return;
             state.clientEnded = true;
             if (state.serverSuccessAck) {
                 transfers.remove(state.key, state);
@@ -668,7 +668,7 @@ final class Fe01204TransferInterpreter {
         String stream = streamId(streamValue);
         if (status != 0) {
             if (!failAnyDirection(socket, stream, "GUAC_ACK_" + status))
-                throw new GuacamoleException("FILE_TRANSFER_STREAM_NOT_STARTED");
+                return;
             return;
         }
         TransferState complete = null;
@@ -705,9 +705,9 @@ final class Fe01204TransferInterpreter {
             complete = transfers.get(key(socket,
                     Fe01204TransferEventBridge.Direction.DOWNLOAD, stream));
             if (complete == null || complete.socket != socket)
-                throw new GuacamoleException("FILE_TRANSFER_STREAM_NOT_STARTED");
+                return;
             if (complete.terminal)
-                throw new GuacamoleException("FILE_TRANSFER_STREAM_TERMINATED");
+                return;
             transfers.remove(complete.key, complete);
             complete.terminal = true;
         }
