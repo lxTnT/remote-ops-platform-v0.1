@@ -37,7 +37,8 @@
 - `templates/`：12 字段公司回传模板，默认全部 `PENDING`。
 - `tools/`：拒绝脏树、运行 Maven profile、固定 ZIP 元数据并验证归档的 builder/validator；
   `validate-package-runtime.ps1` 从候选 ZIP 解压目录加载包内镜像并只启动 guacd，读取真实
-  `docker inspect` 后调用 `validate_guacd_mounts.py`。该 validator 确认 `/home/guacd`
+  `docker inspect` 后调用 `validate_guacd_mounts.py`，再以 uid/gid `1000:1000` 对 `/tmp`
+  与 `/home/guacd` 执行 stat/create/remove 写入探针。该 validator 确认 `/home/guacd`
   tmpfs、`/transfer` 宿主 Source 与本轮 `runtime/transfer` realpath 的规范化等价关系，且
   guacd 网络集合只包含版本化的 `guac-backend` 与 `rdp-egress`；缺失/额外/错误网络或路径
   会被 fail-closed。Windows Docker Desktop 的 drive/slash/VM 前缀只做受限路径规范化，期望
@@ -54,7 +55,7 @@ docker compose --env-file deploy/p2-003/fe012-04-poc/.env.example `
   -f deploy/p2-003/fe012-04-poc/docker-compose.yml config
 ```
 
-临时包只能由 `tools/build-poc-package.ps1` 生成，名称必须为 v0.5.4 的
+临时包只能由 `tools/build-poc-package.ps1` 生成，名称必须为 v0.5.5-rc1 的
 `POC-NON-DELIVERY` 包，并通过 `tools/validate-poc-package.ps1`。builder 会从当前干净 Git
 HEAD 建立固定提交 archive，使用 digest 固定的 Maven/Python 输入构建并绑定 JAR/companion
 image，携带锁定的 Guacamole 1.6 MySQL schema，最后再次确认 HEAD 未变化且 worktree 干净。

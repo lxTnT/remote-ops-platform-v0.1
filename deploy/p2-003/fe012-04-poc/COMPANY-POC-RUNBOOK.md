@@ -8,8 +8,8 @@ secret/CA；禁止医院 VPN、生产工作空间、正式 JAR、真实目标或
 
 ## 0. 校验包和目录
 
-在公司工作机的新目录中执行，包名、SHA 和包内容任一不匹配都立即停止。v0.5.4 使用全新的
-Compose project 和 MySQL volume 名称，不能复用 v0.5.3 或更早版本的现场目录、catalog、网络或卷：
+在公司工作机的新目录中执行，包名、SHA 和包内容任一不匹配都立即停止。v0.5.5-rc1 使用全新的
+Compose project 和 MySQL volume 名称，不能复用 v0.5.4 或更早版本的现场目录、catalog、网络或卷：
 
 ```bash
 sha256sum -c FE-012-04-POC-NON-DELIVERY-*.zip.sha256
@@ -22,7 +22,9 @@ cp .env.example .env
 不要执行正式 `deploy/p2-003/scripts/ubuntu-deploy.sh`，不要使用正式 Compose project、
 JAR/catalog/volume/network，也不要从包外寻找或手工替换 JAR、cookie、storage 文件。
 
-本轮 `guacd` 只额外使用包内 Compose 声明的 `/home/guacd` tmpfs，并同时保留 `/tmp`。
+本轮 `guacd` 只额外使用包内 Compose 声明的 `/home/guacd` tmpfs，并同时保留 `/tmp`，两个
+tmpfs 均显式声明 mode `01777`。`smoke-runtime-assembly.sh` 与候选 ZIP runtime gate
+会以容器内 uid/gid `1000:1000` 对两个目录分别执行 stat、创建和删除探针；任一失败即停止。
 该 HOME 是 FreeRDP NLA/CredSSP 所需的临时状态目录；它不是持久化数据盘，也不得替换为
 rootfs 可写、宽泛 `/home` 挂载或包外 bind。`guacd` 的 `read_only`、`cap_drop: ALL`、
 `no-new-privileges:true`、受控 `/transfer` bind 和网络隔离必须原样保留；缺失、重复、路径放宽
@@ -53,7 +55,7 @@ companion-key.pem 与 guacamole-key.pem 为相同 SAN 证书对应的独立 0600
 归属 companion/guacd UID 与 Guacamole UID，并且只读挂载。若预检发现 symlink、root escape、绝对路径、
 缺失离线镜像或 lease 权限不符，停止。ZIP 本身不包含这些 secret、CA、真实 input 或 catalog。
 
-FE-012-04E 的 `prepare.sh` 会在每次生成 catalog 时固定写入且只写入一次
+FE-012-04F 的 `prepare.sh` 会在每次生成 catalog 时固定写入且只写入一次
 `connection.poc-connection.parameter.security=nla`、
 `connection.poc-connection.parameter.ignore-cert=true` 与
 `connection.poc-connection.parameter.port=3389`。前者不得降级；后者是 D-054
@@ -95,9 +97,9 @@ MySQL 与 guacd 不得加入。`validate.sh` 会在任何宿主 curl 前检查�
 `NetworkSettings.Ports`。不得运行包外代理、手工 `docker network connect` 或用其他 listener
 代替容器原生端口发布。
 
-v0.5.4 的 MySQL 只加入 `fe012-04-poc-db`，不发布宿主机端口；Guacamole 同时通过该隔离
+v0.5.5-rc1 的 MySQL 只加入 `fe012-04-poc-db`，不发布宿主机端口；Guacamole 同时通过该隔离
 db 网络访问 MySQL，并通过唯一的 `fe012-04-poc-extension-control` 网络访问 companion。
-首次使用全新的 v0.5.4 volume 时，MySQL 由包内锁定的 Guacamole 1.6 schema 自动初始化，
+首次使用全新的 v0.5.5-rc1 volume 时，MySQL 由包内锁定的 Guacamole 1.6 schema 自动初始化，
 不得执行现场手工 SQL 或 `docker network connect`。Guacamole wrapper 会把
 `/run/secrets/mysql_password` 安全翻译为官方镜像识别的 `MYSQL_PASSWORD`，缺失、空值、
 多行或控制字符均 fail-closed。
@@ -204,6 +206,6 @@ bash scripts/rollback.sh --stop
 sudo env CONFIRM_FE012_04_REMOVE_DATA=REMOVE-FE012-04-POC-DATA bash scripts/rollback.sh --remove-data
 ```
 
-脚本只操作显式 `remote-ops-fe012-04-poc-v0-5-4` Compose project 对应的 POC 资源（包括
-`remote-ops-fe012-04-poc-v0-5-4-mysql-data` volume）和包内 runtime；禁止 `docker system prune`、
+脚本只操作显式 `remote-ops-fe012-04-poc-v0-5-5-rc1` Compose project 对应的 POC 资源（包括
+`remote-ops-fe012-04-poc-v0-5-5-rc1-mysql-data` volume）和包内 runtime；禁止 `docker system prune`、
 宽泛 `docker network/volume rm` 或宽泛目录删除。清理结果不能证明正式 RDP、租约或文件传输已完成。

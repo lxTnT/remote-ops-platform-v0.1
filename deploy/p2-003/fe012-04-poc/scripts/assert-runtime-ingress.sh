@@ -26,9 +26,9 @@ docker inspect "${companion_id}" >"${scratch}/companion.json" \
   || fail 'companion runtime inspect failed'
 docker inspect "${guacamole_id}" >"${scratch}/guacamole.json" \
   || fail 'Guacamole runtime inspect failed'
-docker network inspect remote-ops-fe012-04-poc-v0-5-4-companion-ingress \
+docker network inspect remote-ops-fe012-04-poc-v0-5-5-rc1-companion-ingress \
   >"${scratch}/companion-ingress.json" || fail 'companion ingress runtime inspect failed'
-docker network inspect remote-ops-fe012-04-poc-v0-5-4-guacamole-ingress \
+docker network inspect remote-ops-fe012-04-poc-v0-5-5-rc1-guacamole-ingress \
   >"${scratch}/guacamole-ingress.json" || fail 'Guacamole ingress runtime inspect failed'
 
 # The validator checks .NetworkSettings.Ports, exact Compose labels and exact

@@ -1,8 +1,8 @@
-# FE-012-04E v0.5.4 公司 AI 执行说明
+# FE-012-04F v0.5.5-rc1 公司 AI 执行说明
 
-本轮只验证 `FE-012-04-POC-NON-DELIVERY-v0.5.4.zip`。它是非交付 POC，不是正式
+本轮只验证 `FE-012-04-POC-NON-DELIVERY-v0.5.5-rc1.zip`。它是非交付 POC，不是正式
 `v0.9.0-r1`，也不是 FE012-05。必须从全新目录、Compose project、网络、volume 和
-runtime 开始，不能复用 v0.5.3 或更早现场资源。
+runtime 开始，不能复用 v0.5.4 或更早现场资源。
 
 严格按包内 `COMPANY-POC-RUNBOOK.md` 执行：先校验外层 SHA、包内 Manifest 和
 `SOURCE-COMMIT.txt`，再依次执行 `load-images`、`prepare`、`preflight`、`deploy`、
@@ -21,9 +21,18 @@ connection.poc-connection.parameter.port=3389
 TEST/DEDICATED 和最小权限账号，不能复制到医院、预生产、生产或正式 FE012-05；缺失、重复、
 放宽值或现场手工编辑均为 FAIL。
 
-`guacd` 必须由包内 Compose 提供唯一 `/home/guacd` tmpfs，同时保留 `/tmp`、`read_only`、
+`guacd` 必须由包内 Compose 提供唯一 `/home/guacd` tmpfs，同时保留 `/tmp`；两个 tmpfs
+都必须显式声明 mode `01777`，且包内 runtime gate 必须使用容器内 `1000:1000` 实际
+stat、创建和删除临时文件后才能继续。还必须保留 `read_only`、
 `cap_drop: ALL`、`no-new-privileges`、受控 `/transfer` bind 和网络隔离。该 tmpfs 只为
 FreeRDP NLA/CredSSP 的临时 HOME 状态服务，不得改成 rootfs、宽泛 `/home` 或持久化 bind mount。
+
+现场协议回归必须保留并记录以下脱敏控制序列：server `body(index,"/")` → client
+`ack(status=0)` → server `blob` → server `end` → client 第二个 `ack(status=0)` → server
+`error(769)`。第二个成功 ACK 不能被解释为用户文件传输、不能写入审计、不能改变方向占用，
+也不能单独关闭 RDP tunnel；最终 `error` 只按现场真实结果记录，不能把本机控制回归写成公司
+根因结论。浏览器根目录和嵌套目录产生的 metadata `blob/end` 必须与真实文件 `body/file`
+分流验证，不能用虚构 unknown stream 放宽 fail-closed。
 
 候选包的本机包级门禁还必须实际从 ZIP 解压目录加载包内镜像，仅启动 `guacd`，读取真实
 `docker inspect`，并调用包内 `validate_guacd_mounts.py`。Docker Desktop 的 bind Source
@@ -55,6 +64,6 @@ CLEANUP_WITHOUT_RDP_BREAK=PENDING
 POC_RESULT=PENDING
 ```
 
-回传两份 Markdown：本轮详细报告与 `CURRENT-VALIDATION.md`。顶部只能保留 v0.5.4 当前状态，
+回传两份 Markdown：本轮详细报告与 `CURRENT-VALIDATION.md`。顶部只能保留 v0.5.5-rc1 当前状态，
 历史结果放到后部；报告必须脱敏，不含真实 IP、域名、医院、VM、账号、凭据、Token、Cookie、
 证书、原始文件名、文件内容、原始抓包或日志原文。缺少公司现场证据不得写 `PASS`。

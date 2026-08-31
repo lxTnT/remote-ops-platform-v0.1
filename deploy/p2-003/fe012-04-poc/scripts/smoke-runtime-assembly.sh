@@ -43,9 +43,24 @@ docker inspect "${guacd_id}" >"${guacd_inspect}" 2>"${compose_error}" \
 python3 "${ROOT_DIR}/tools/validate_guacd_mounts.py" \
   --inspect "${guacd_inspect}" \
   --transfer-source "${transfer_source}" \
-  --expected-network remote-ops-fe012-04-poc-v0-5-4-guac-backend \
-  --expected-network remote-ops-fe012-04-poc-v0-5-4-rdp-egress \
+  --expected-network remote-ops-fe012-04-poc-v0-5-5-rc1-guac-backend \
+  --expected-network remote-ops-fe012-04-poc-v0-5-5-rc1-rdp-egress \
   || fail 'guacd mount or hardening contract is not exact'
+
+# Docker inspect confirms the mount shape, while this real container probe
+# proves uid 1000 can write, create and remove markers on both tmpfs surfaces
+# used by FreeRDP.
+compose exec -T --user 1000:1000 guacd /bin/sh -c '
+  set -eu
+  for path in /tmp /home/guacd; do
+    mode="$(stat -c "%a" "${path}")"
+    [ "${mode}" = "1777" ]
+    probe="${path}/.remoteops-fe01204-tmpfs-probe"
+    (umask 077; : > "${probe}")
+    rm -f "${probe}"
+  done
+' >/dev/null 2>"${compose_error}" \
+  || fail 'guacd uid1000 tmpfs write probe failed'
 
 database="$(env_value FE012_04_POC_MYSQL_DATABASE)"
 [[ "${database}" == guacamole_db ]] || fail 'runtime database must be guacamole_db'

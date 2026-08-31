@@ -2,6 +2,7 @@
 package org.apache.guacamole.remoteops.poc;
 
 import java.util.Set;
+import java.util.function.LongSupplier;
 import java.util.concurrent.ConcurrentHashMap;
 import org.apache.guacamole.GuacamoleException;
 import org.apache.guacamole.net.GuacamoleSocket;
@@ -22,7 +23,26 @@ public final class Fe01204TransferProtocol implements Fe01204TransferRegistry.Ac
 
     public Fe01204TransferProtocol(Fe01204DrivePolicy policy,
             Fe01204TransferEventBridge eventBridge, String leaseId, String operatorId) {
-        interpreter = new Fe01204TransferInterpreter(policy, eventBridge, leaseId, operatorId);
+        this(policy, eventBridge, leaseId, operatorId, System::nanoTime,
+                Fe01204TransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
+                Fe01204TransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
+                Fe01204TransferDiagnostics.loggingSink());
+    }
+
+    Fe01204TransferProtocol(Fe01204DrivePolicy policy,
+            Fe01204TransferEventBridge eventBridge, String leaseId, String operatorId,
+            LongSupplier clockNanos, int metadataTerminalCapacity,
+            long metadataTerminalTtlNanos) {
+        this(policy, eventBridge, leaseId, operatorId, clockNanos, metadataTerminalCapacity,
+                metadataTerminalTtlNanos, Fe01204TransferDiagnostics.loggingSink());
+    }
+
+    Fe01204TransferProtocol(Fe01204DrivePolicy policy,
+            Fe01204TransferEventBridge eventBridge, String leaseId, String operatorId,
+            LongSupplier clockNanos, int metadataTerminalCapacity,
+            long metadataTerminalTtlNanos, Fe01204TransferDiagnostics.Sink diagnostics) {
+        interpreter = new Fe01204TransferInterpreter(policy, eventBridge, leaseId, operatorId,
+                clockNanos, metadataTerminalCapacity, metadataTerminalTtlNanos, diagnostics);
         this.leaseId = leaseId;
     }
 
@@ -89,6 +109,10 @@ public final class Fe01204TransferProtocol implements Fe01204TransferRegistry.Ac
 
     int metadataStreamCount() {
         return interpreter.metadataStreamCount();
+    }
+
+    int metadataTerminalCount() {
+        return interpreter.metadataTerminalCount();
     }
 
     @Override

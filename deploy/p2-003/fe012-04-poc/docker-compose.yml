@@ -1,4 +1,4 @@
-name: ${FE012_04_POC_COMPOSE_PROJECT_NAME:-remote-ops-fe012-04-poc-v0-5-4}
+name: ${FE012_04_POC_COMPOSE_PROJECT_NAME:-remote-ops-fe012-04-poc-v0-5-5-rc1}
 
 # FE012-04 POC ONLY. This project is independent from deploy/p2-003's formal
 # Compose project. All bind mounts resolve to this package's runtime/ tree.
@@ -51,8 +51,12 @@ services:
     volumes:
       - type: tmpfs
         target: /tmp
+        tmpfs:
+          mode: 01777
       - type: tmpfs
         target: /home/guacd
+        tmpfs:
+          mode: 01777
       # The parent is mode 0555 and all lease children are pre-created mode
       # 0750 for this UID/group. guacd can write file data but cannot replace a lease
       # entry or create a sibling directory.
@@ -249,32 +253,32 @@ secrets:
 
 volumes:
   fe012-04-poc-mysql-data:
-    name: remote-ops-fe012-04-poc-v0-5-4-mysql-data
+    name: remote-ops-fe012-04-poc-v0-5-5-rc1-mysql-data
 
 networks:
   fe012-04-poc-db:
-    name: remote-ops-fe012-04-poc-v0-5-4-db
+    name: remote-ops-fe012-04-poc-v0-5-5-rc1-db
     internal: true
   fe012-04-poc-guac-backend:
-    name: remote-ops-fe012-04-poc-v0-5-4-guac-backend
+    name: remote-ops-fe012-04-poc-v0-5-5-rc1-guac-backend
     internal: true
   fe012-04-poc-extension-control:
-    name: remote-ops-fe012-04-poc-v0-5-4-extension-control
+    name: remote-ops-fe012-04-poc-v0-5-5-rc1-extension-control
     internal: true
   fe012-04-poc-rdp-egress:
-    name: remote-ops-fe012-04-poc-v0-5-4-rdp-egress
+    name: remote-ops-fe012-04-poc-v0-5-5-rc1-rdp-egress
     driver: bridge
     driver_opts:
       com.docker.network.bridge.enable_ip_masquerade: "true"
       com.docker.network.bridge.enable_icc: "false"
   fe012-04-poc-companion-ingress:
-    name: remote-ops-fe012-04-poc-v0-5-4-companion-ingress
+    name: remote-ops-fe012-04-poc-v0-5-5-rc1-companion-ingress
     driver: bridge
     driver_opts:
       com.docker.network.bridge.enable_ip_masquerade: "false"
       com.docker.network.bridge.enable_icc: "false"
   fe012-04-poc-guacamole-ingress:
-    name: remote-ops-fe012-04-poc-v0-5-4-guacamole-ingress
+    name: remote-ops-fe012-04-poc-v0-5-5-rc1-guacamole-ingress
     driver: bridge
     driver_opts:
       com.docker.network.bridge.enable_ip_masquerade: "false"

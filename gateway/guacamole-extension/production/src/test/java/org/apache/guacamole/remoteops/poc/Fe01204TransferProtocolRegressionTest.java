@@ -14,6 +14,8 @@ import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 import org.apache.guacamole.GuacamoleException;
 import org.apache.guacamole.io.GuacamoleReader;
 import org.apache.guacamole.io.GuacamoleWriter;
@@ -109,6 +111,264 @@ public final class Fe01204TransferProtocolRegressionTest {
             Assert.assertTrue(tunnel.isOpen());
             Assert.assertTrue("filesystem metadata must not create audit events",
                     audit.events.isEmpty());
+        }
+        finally {
+            tunnel.close();
+        }
+    }
+
+    @Test
+    public void companySixStepMetadataSequenceKeepsLateAckTransparent() throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit);
+        MemorySocket raw = raw(
+                // Server body(index, "/") -> client ack(0) -> server blob ->
+                // server end -> client ack(0) -> server error.  The final
+                // error is queued as control evidence from the field trace;
+                // importantly, the late ACK itself must not create it or kill
+                // the decorated socket.
+                new GuacamoleInstruction("body", "object-root", "54",
+                        FILESYSTEM_INDEX_MIME, "/"),
+                new GuacamoleInstruction("blob", "54", "e30="),
+                new GuacamoleInstruction("end", "54"),
+                new GuacamoleInstruction("error", "metadata control evidence", "769"));
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        try {
+            GuacamoleReader reader = tunnel.getSocket().getReader();
+            Assert.assertEquals("body", reader.readInstruction().getOpcode());
+            tunnel.getSocket().getWriter().writeInstruction(
+                    new GuacamoleInstruction("ack", "54", "metadata ready", "0"));
+            Assert.assertEquals("blob", reader.readInstruction().getOpcode());
+            Assert.assertEquals("end", reader.readInstruction().getOpcode());
+            tunnel.getSocket().getWriter().writeInstruction(
+                    new GuacamoleInstruction("ack", "54", "metadata closed", "0"));
+            Assert.assertEquals("error", reader.readInstruction().getOpcode());
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertEquals(0, protocol.metadataStreamCount());
+            Assert.assertEquals(0, audit.events.size());
+            Assert.assertTrue(raw.isOpen());
+            Assert.assertTrue(tunnel.isOpen());
+        }
+        finally {
+            tunnel.close();
+        }
+    }
+
+    @Test
+    public void duplicateMetadataBlobAndEndAfterTerminalRemainTransparent() throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit);
+        MemorySocket raw = raw(
+                new GuacamoleInstruction("body", "object-root", "57", FILESYSTEM_INDEX_MIME, "/"),
+                new GuacamoleInstruction("blob", "57", "e30="),
+                new GuacamoleInstruction("end", "57"),
+                // A browser/guacd implementation may repeat terminal metadata
+                // instructions after the stream has already been closed.
+                new GuacamoleInstruction("blob", "57", "not-base64"),
+                new GuacamoleInstruction("end", "57"));
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        try {
+            GuacamoleReader reader = tunnel.getSocket().getReader();
+            Assert.assertEquals("body", reader.readInstruction().getOpcode());
+            Assert.assertEquals("blob", reader.readInstruction().getOpcode());
+            Assert.assertEquals("end", reader.readInstruction().getOpcode());
+            Assert.assertEquals("blob", reader.readInstruction().getOpcode());
+            Assert.assertEquals("end", reader.readInstruction().getOpcode());
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertTrue(raw.isOpen());
+            Assert.assertTrue(tunnel.isOpen());
+            Assert.assertTrue("metadata terminal instructions must not emit audit events",
+                    audit.events.isEmpty());
+        }
+        finally {
+            tunnel.close();
+        }
+    }
+
+    @Test
+    public void failedAckAfterMetadataTerminalIsNotAbsorbedAsSuccess() throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit);
+        MemorySocket raw = raw(
+                new GuacamoleInstruction("body", "object-root", "63",
+                        FILESYSTEM_INDEX_MIME, "/"),
+                new GuacamoleInstruction("blob", "63", "e30="),
+                new GuacamoleInstruction("end", "63"),
+                new GuacamoleInstruction("blob", "63", "e30="));
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        try {
+            GuacamoleReader reader = tunnel.getSocket().getReader();
+            readMetadata(reader);
+            Assert.assertEquals(1, protocol.metadataTerminalCount());
+
+            // A failed ACK is not a permitted terminal duplicate. It must
+            // follow the existing non-metadata ACK path without removing the
+            // recent terminal that protects the late metadata blob.
+            tunnel.getSocket().getWriter().writeInstruction(
+                    new GuacamoleInstruction("ack", "63", "metadata failed", "19"));
+            Assert.assertEquals(1, protocol.metadataTerminalCount());
+            Assert.assertEquals("blob", reader.readInstruction().getOpcode());
+            Assert.assertTrue(raw.isOpen());
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertTrue(audit.events.isEmpty());
+        }
+        finally {
+            tunnel.close();
+        }
+    }
+
+    @Test
+    public void metadataTerminalStateIsBoundedAndExpiresWithoutSleep() throws Exception {
+        AtomicLong clock = new AtomicLong(1_000L);
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit, clock::get, 2, 10L);
+        MemorySocket firstRaw = raw(
+                new GuacamoleInstruction("body", "object-first", "58", FILESYSTEM_INDEX_MIME, "/"),
+                new GuacamoleInstruction("blob", "58", "e30="),
+                new GuacamoleInstruction("end", "58"));
+        MemorySocket secondRaw = raw(
+                new GuacamoleInstruction("body", "object-second", "59", FILESYSTEM_INDEX_MIME, "/"),
+                new GuacamoleInstruction("blob", "59", "e30="),
+                new GuacamoleInstruction("end", "59"));
+        MemorySocket thirdRaw = raw(
+                new GuacamoleInstruction("body", "object-third", "60", FILESYSTEM_INDEX_MIME, "/"),
+                new GuacamoleInstruction("blob", "60", "e30="),
+                new GuacamoleInstruction("end", "60"));
+        GuacamoleTunnel first = connect(protocol, firstRaw);
+        GuacamoleTunnel second = connect(protocol, secondRaw);
+        GuacamoleTunnel third = connect(protocol, thirdRaw);
+        try {
+            GuacamoleReader firstReader = first.getSocket().getReader();
+            GuacamoleReader secondReader = second.getSocket().getReader();
+            GuacamoleReader thirdReader = third.getSocket().getReader();
+            readMetadata(firstReader);
+            readMetadata(secondReader);
+            Assert.assertEquals(2, protocol.metadataTerminalCount());
+            readMetadata(thirdReader);
+            Assert.assertEquals(2, protocol.metadataTerminalCount());
+
+            // Capacity eviction makes the first socket's old stream unknown.
+            firstRaw.reads.add(new GuacamoleInstruction("blob", "58", "e30="));
+            try {
+                firstReader.readInstruction();
+                Assert.fail("evicted metadata terminal must fail closed");
+            }
+            catch (GuacamoleException expected) {
+                Assert.assertEquals("FILE_TRANSFER_STREAM_NOT_STARTED", expected.getMessage());
+            }
+
+            clock.addAndGet(11L);
+            Assert.assertEquals(0, protocol.metadataTerminalCount());
+            secondRaw.reads.add(new GuacamoleInstruction("end", "59"));
+            try {
+                secondReader.readInstruction();
+                Assert.fail("expired metadata terminal must fail closed");
+            }
+            catch (GuacamoleException expected) {
+                Assert.assertEquals("FILE_TRANSFER_STREAM_NOT_STARTED", expected.getMessage());
+            }
+        }
+        finally {
+            first.close();
+            second.close();
+            third.close();
+        }
+    }
+
+    @Test
+    public void metadataTerminalIsImmediatelyReplacedByLegitimateStreamReuse() throws Exception {
+        AtomicLong clock = new AtomicLong(2_000L);
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit, clock::get, 8, 100L);
+        MemorySocket raw = raw(
+                new GuacamoleInstruction("body", "object-index", "61", FILESYSTEM_INDEX_MIME, "/"),
+                new GuacamoleInstruction("blob", "61", "e30="),
+                new GuacamoleInstruction("end", "61"),
+                new GuacamoleInstruction("body", "object-file", "61", "text/plain", "report.txt"),
+                new GuacamoleInstruction("blob", "61", "aGk="),
+                new GuacamoleInstruction("end", "61"));
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        try {
+            GuacamoleReader reader = tunnel.getSocket().getReader();
+            readMetadata(reader);
+            Assert.assertEquals(1, protocol.metadataTerminalCount());
+            Assert.assertEquals("body", reader.readInstruction().getOpcode());
+            Assert.assertEquals(0, protocol.metadataTerminalCount());
+            Assert.assertEquals("blob", reader.readInstruction().getOpcode());
+            Assert.assertEquals("end", reader.readInstruction().getOpcode());
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertEquals(2, audit.events.size());
+        }
+        finally {
+            tunnel.close();
+        }
+    }
+
+    @Test
+    public void metadataTerminalIsSocketScopedAndClearedOnSocketClose() throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit);
+        MemorySocket firstRaw = raw(
+                new GuacamoleInstruction("body", "object-first", "62", FILESYSTEM_INDEX_MIME, "/"),
+                new GuacamoleInstruction("blob", "62", "e30="),
+                new GuacamoleInstruction("end", "62"));
+        MemorySocket secondRaw = raw();
+        GuacamoleTunnel first = connect(protocol, firstRaw);
+        GuacamoleTunnel second = connect(protocol, secondRaw);
+        try {
+            GuacamoleReader firstReader = first.getSocket().getReader();
+            readMetadata(firstReader);
+            Assert.assertEquals(1, protocol.metadataTerminalCount());
+            try {
+                second.getSocket().getWriter().writeInstruction(
+                        new GuacamoleInstruction("blob", "62", "e30="));
+                Assert.fail("a terminal from another socket must not be consumed");
+            }
+            catch (GuacamoleException expected) {
+                Assert.assertEquals("FILE_TRANSFER_STREAM_NOT_STARTED", expected.getMessage());
+            }
+            first.close();
+            Assert.assertEquals(0, protocol.metadataTerminalCount());
+        }
+        finally {
+            if (first.isOpen())
+                first.close();
+            second.close();
+        }
+    }
+
+    @Test
+    public void protocolRejectsUnknownStreamAndEmitsOnlyBoundedDiagnosticFields()
+            throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        final List<Fe01204TransferDiagnostics.Event> diagnostics =
+                new ArrayList<Fe01204TransferDiagnostics.Event>();
+        Fe01204TransferProtocol protocol = protocol(audit, diagnostics::add);
+        MemorySocket raw = raw();
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        try {
+            try {
+                tunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
+                        "blob", "63", "payload=/secret/report.txt"));
+                Assert.fail("unknown transfer stream must remain fail closed");
+            }
+            catch (GuacamoleException expected) {
+                Assert.assertEquals("FILE_TRANSFER_STREAM_NOT_STARTED", expected.getMessage());
+            }
+            Assert.assertEquals(1, diagnostics.size());
+            Fe01204TransferDiagnostics.Event event = diagnostics.get(0);
+            Assert.assertEquals("CLIENT", event.getDirection());
+            Assert.assertEquals("blob", event.getOpcode());
+            Assert.assertEquals("63", event.getStream());
+            Assert.assertEquals("FILE_TRANSFER_STREAM_NOT_STARTED", event.getErrorCode());
+            Assert.assertFalse(event.isActive());
+            Assert.assertFalse(event.isRecentTerminal());
+            Assert.assertEquals(16, event.getSocketDigest().length());
+            Assert.assertFalse(event.toString().contains("payload"));
+            Assert.assertFalse(event.toString().contains("secret"));
+            Assert.assertFalse(event.toString().contains("report.txt"));
+            Assert.assertTrue(raw.isOpen());
+            Assert.assertTrue(tunnel.isOpen());
         }
         finally {
             tunnel.close();
@@ -1419,6 +1679,31 @@ public final class Fe01204TransferProtocolRegressionTest {
         return new Fe01204TransferProtocol(
                 new Fe01204DrivePolicy(true, true, "RemoteOps", DRIVE_PATH, true),
                 new Fe01204TransferEventBridge(audit), "lease-redacted", "operator-redacted");
+    }
+
+    private static Fe01204TransferProtocol protocol(RecordingAuditStore audit,
+            LongSupplier clock, int terminalCapacity, long terminalTtlNanos) {
+        return new Fe01204TransferProtocol(
+                new Fe01204DrivePolicy(true, true, "RemoteOps", DRIVE_PATH, true),
+                new Fe01204TransferEventBridge(audit), "lease-redacted", "operator-redacted",
+                clock, terminalCapacity, terminalTtlNanos);
+    }
+
+    private static Fe01204TransferProtocol protocol(RecordingAuditStore audit,
+            Fe01204TransferDiagnostics.Sink diagnostics) {
+        return new Fe01204TransferProtocol(
+                new Fe01204DrivePolicy(true, true, "RemoteOps", DRIVE_PATH, true),
+                new Fe01204TransferEventBridge(audit), "lease-redacted", "operator-redacted",
+                System::nanoTime,
+                Fe01204TransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
+                Fe01204TransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
+                diagnostics);
+    }
+
+    private static void readMetadata(GuacamoleReader reader) throws Exception {
+        Assert.assertEquals("body", reader.readInstruction().getOpcode());
+        Assert.assertEquals("blob", reader.readInstruction().getOpcode());
+        Assert.assertEquals("end", reader.readInstruction().getOpcode());
     }
 
     private static GuacamoleTunnel connect(Fe01204TransferProtocol protocol, MemorySocket raw)

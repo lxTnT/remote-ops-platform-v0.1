@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fast, red-capable tests for the FE012-04D POC assembly contract.
+"""Fast, red-capable tests for the FE012-04F POC assembly contract.
 
 These tests intentionally inspect the package inputs rather than starting
 Docker.  They are the quick gate that catches package assembly defects
@@ -136,8 +136,8 @@ class AssemblyContractTest(unittest.TestCase):
             "compose ps -q guacamole",
             ".NetworkSettings.Ports",
             "127.0.0.1",
-            "remote-ops-fe012-04-poc-v0-5-4-companion-ingress",
-            "remote-ops-fe012-04-poc-v0-5-4-guacamole-ingress",
+            "remote-ops-fe012-04-poc-v0-5-5-rc1-companion-ingress",
+            "remote-ops-fe012-04-poc-v0-5-5-rc1-guacamole-ingress",
         ):
             self.assertIn(marker, RUNTIME_INGRESS)
         ingress_marker = "assert-runtime-ingress.sh"
@@ -215,17 +215,18 @@ class AssemblyContractTest(unittest.TestCase):
         mysql = service_block("mysql")
         self.assertIn("/docker-entrypoint-initdb.d/01-guacamole-schema.sql", mysql)
         self.assertRegex(mysql, r"(?m)^\s+read_only:\s*true\s*$")
-        self.assertIn("remote-ops-fe012-04-poc-v0-5-4-mysql-data", COMPOSE)
+        self.assertIn("remote-ops-fe012-04-poc-v0-5-5-rc1-mysql-data", COMPOSE)
 
     def test_guacd_home_tmpfs_preserves_the_container_hardening_boundary(self) -> None:
         guacd = service_block("guacd")
         self.assertEqual(1, guacd.count("target: /home/guacd"))
+        self.assertEqual(2, guacd.count("mode: 01777"))
         self.assertNotRegex(guacd, r"(?m)^    tmpfs:\s*$")
         self.assertRegex(
             guacd,
             r"(?ms)^    volumes:\n"
-            r"\s+- type: tmpfs\n\s+target: /tmp\n"
-            r"\s+- type: tmpfs\n\s+target: /home/guacd\n",
+            r"\s+- type: tmpfs\n\s+target: /tmp\n\s+tmpfs:\n\s+mode: 01777\n"
+            r"\s+- type: tmpfs\n\s+target: /home/guacd\n\s+tmpfs:\n\s+mode: 01777\n",
         )
         self.assertRegex(guacd, r"(?m)^    read_only:\s*true\s*$")
         self.assertRegex(guacd, r"(?ms)^    cap_drop:\n\s+- ALL\n")
@@ -253,7 +254,9 @@ class AssemblyContractTest(unittest.TestCase):
 
         short_syntax = COMPOSE.replace(
             "    volumes:\n      - type: tmpfs\n        target: /tmp\n"
-            "      - type: tmpfs\n        target: /home/guacd\n",
+            "        tmpfs:\n          mode: 01777\n"
+            "      - type: tmpfs\n        target: /home/guacd\n"
+            "        tmpfs:\n          mode: 01777\n",
             "    tmpfs:\n      - /tmp\n      - /home/guacd\n    volumes:\n",
             1,
         )
@@ -261,6 +264,21 @@ class AssemblyContractTest(unittest.TestCase):
         assert_rejected(COMPOSE.replace(
             "        target: /home/guacd\n",
             "        target: /home/guacd\n        target: /home/guacd\n",
+            1,
+        ))
+        assert_rejected(COMPOSE.replace(
+            "        target: /home/guacd\n        tmpfs:\n          mode: 01777\n",
+            "        target: /home/guacd\n",
+            1,
+        ))
+        assert_rejected(COMPOSE.replace(
+            "          mode: 01777\n",
+            "          mode: 0755\n",
+            1,
+        ))
+        assert_rejected(COMPOSE.replace(
+            "          mode: 01777\n",
+            "          mode: 01777\n          size: 1m\n",
             1,
         ))
         assert_rejected(COMPOSE.replace(
@@ -469,8 +487,8 @@ class AssemblyContractTest(unittest.TestCase):
             "FE012_04_POC_TRANSFER_ROOT_HOST_PATH",
             "--transfer-source",
             "--expected-network",
-            "remote-ops-fe012-04-poc-v0-5-4-guac-backend",
-            "remote-ops-fe012-04-poc-v0-5-4-rdp-egress",
+            "remote-ops-fe012-04-poc-v0-5-5-rc1-guac-backend",
+            "remote-ops-fe012-04-poc-v0-5-5-rc1-rdp-egress",
             "NetworkSettings",
         ):
             self.assertIn(marker, RUNTIME_ASSEMBLY + GUACD_MOUNT_VALIDATOR)
@@ -540,6 +558,12 @@ class AssemblyContractTest(unittest.TestCase):
         self.assertRegex(PACKAGE_RUNTIME_GATE, r"(?i)docker\s+compose\s+version")
         self.assertRegex(PACKAGE_RUNTIME_GATE, r"(?i)remove-orphans")
         self.assertRegex(PACKAGE_RUNTIME_GATE, r"(?i)residual|residue|leftover|remaining")
+
+    def test_guacd_runtime_gate_proves_uid1000_write_and_cleanup_for_both_tmpfs(self) -> None:
+        for marker in ("--user", "1000:1000", "stat", "create", "remove", "/tmp", "/home/guacd"):
+            self.assertIn(marker, PACKAGE_RUNTIME_GATE)
+        for marker in ("--user", "1000:1000", "stat", "create", "remove", "/tmp", "/home/guacd"):
+            self.assertIn(marker, RUNTIME_ASSEMBLY)
 
     def test_runtime_cleanup_aggregates_independent_checks_and_retains_diagnostics(self) -> None:
         self.assertTrue(PACKAGE_RUNTIME_GATE, "candidate ZIP runtime gate is required")
@@ -611,9 +635,9 @@ class AssemblyContractTest(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 validate_catalog_contract(mutated)
 
-    def test_runbook_cleanup_uses_versioned_v054_resources(self) -> None:
-        self.assertIn("remote-ops-fe012-04-poc-v0-5-4", RUNBOOK)
-        self.assertNotIn("remote-ops-fe012-04-poc-v0-5-3", RUNBOOK)
+    def test_runbook_cleanup_uses_versioned_v055rc1_resources(self) -> None:
+        self.assertIn("remote-ops-fe012-04-poc-v0-5-5-rc1", RUNBOOK)
+        self.assertNotIn("remote-ops-fe012-04-poc-v0-5-4", RUNBOOK)
         self.assertNotIn(
             "只操作显式 `remote-ops-fe012-04-poc` Compose 资源",
             RUNBOOK,

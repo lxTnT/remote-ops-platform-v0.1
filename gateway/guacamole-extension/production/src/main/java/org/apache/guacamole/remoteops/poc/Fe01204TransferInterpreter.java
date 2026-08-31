@@ -8,12 +8,16 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 import org.apache.guacamole.GuacamoleException;
 import org.apache.guacamole.protocol.GuacamoleInstruction;
 
@@ -26,6 +30,8 @@ final class Fe01204TransferInterpreter {
 
     private static final String FILESYSTEM_INDEX_MIME =
             "application/vnd.glyptodon.guacamole.stream-index+json";
+    static final int DEFAULT_METADATA_TERMINAL_CAPACITY = 256;
+    static final long DEFAULT_METADATA_TERMINAL_TTL_NANOS = TimeUnit.SECONDS.toNanos(5L);
 
     private final Fe01204DrivePolicy policy;
     private final Fe01204TransferEventBridge eventBridge;
@@ -40,20 +46,66 @@ final class Fe01204TransferInterpreter {
      */
     private final Map<Fe01204TransferSocket, Set<String>> metadataStreams =
             new IdentityHashMap<Fe01204TransferSocket, Set<String>>();
+    /**
+     * Recently completed metadata streams absorb only protocol-terminal
+     * duplicates. Access order makes the capacity bound deterministic while
+     * the identity socket key prevents a stream number from crossing tunnels.
+     */
+    private final LinkedHashMap<MetadataTerminalKey, Long> metadataTerminals =
+            new LinkedHashMap<MetadataTerminalKey, Long>(16, 0.75f, true);
+    private final LongSupplier clockNanos;
+    private final int metadataTerminalCapacity;
+    private final long metadataTerminalTtlNanos;
+    private final Fe01204TransferDiagnostics.Sink diagnostics;
     private final Object gate = new Object();
 
     Fe01204TransferInterpreter(Fe01204DrivePolicy policy,
             Fe01204TransferEventBridge eventBridge, String leaseId, String operatorId) {
+        this(policy, eventBridge, leaseId, operatorId, System::nanoTime,
+                DEFAULT_METADATA_TERMINAL_CAPACITY, DEFAULT_METADATA_TERMINAL_TTL_NANOS,
+                Fe01204TransferDiagnostics.loggingSink());
+    }
+
+    Fe01204TransferInterpreter(Fe01204DrivePolicy policy,
+            Fe01204TransferEventBridge eventBridge, String leaseId, String operatorId,
+            LongSupplier clockNanos, int metadataTerminalCapacity,
+            long metadataTerminalTtlNanos) {
+        this(policy, eventBridge, leaseId, operatorId, clockNanos, metadataTerminalCapacity,
+                metadataTerminalTtlNanos, Fe01204TransferDiagnostics.loggingSink());
+    }
+
+    Fe01204TransferInterpreter(Fe01204DrivePolicy policy,
+            Fe01204TransferEventBridge eventBridge, String leaseId, String operatorId,
+            LongSupplier clockNanos, int metadataTerminalCapacity,
+            long metadataTerminalTtlNanos, Fe01204TransferDiagnostics.Sink diagnostics) {
         if (policy == null || eventBridge == null || leaseId == null || operatorId == null)
             throw new IllegalArgumentException("POC transfer protocol arguments are required");
+        if (clockNanos == null || diagnostics == null || metadataTerminalCapacity < 1
+                || metadataTerminalTtlNanos < 1L)
+            throw new IllegalArgumentException("POC metadata terminal bounds are required");
         this.policy = policy;
         this.eventBridge = eventBridge;
         this.leaseId = leaseId;
         this.operatorId = operatorId;
+        this.clockNanos = clockNanos;
+        this.metadataTerminalCapacity = metadataTerminalCapacity;
+        this.metadataTerminalTtlNanos = metadataTerminalTtlNanos;
+        this.diagnostics = diagnostics;
     }
 
     void observeClient(Fe01204TransferSocket socket, GuacamoleInstruction instruction)
             throws GuacamoleException {
+        try {
+            observeClientInstruction(socket, instruction);
+        }
+        catch (GuacamoleException failure) {
+            emitDiagnostic("CLIENT", socket, instruction, failure);
+            throw failure;
+        }
+    }
+
+    private void observeClientInstruction(Fe01204TransferSocket socket,
+            GuacamoleInstruction instruction) throws GuacamoleException {
         requireInstruction(instruction);
         String opcode = instruction.getOpcode();
         List<String> args = instruction.getArgs();
@@ -94,6 +146,17 @@ final class Fe01204TransferInterpreter {
 
     void observeServer(Fe01204TransferSocket socket, GuacamoleInstruction instruction)
             throws GuacamoleException {
+        try {
+            observeServerInstruction(socket, instruction);
+        }
+        catch (GuacamoleException failure) {
+            emitDiagnostic("SERVER", socket, instruction, failure);
+            throw failure;
+        }
+    }
+
+    private void observeServerInstruction(Fe01204TransferSocket socket,
+            GuacamoleInstruction instruction) throws GuacamoleException {
         requireInstruction(instruction);
         String opcode = instruction.getOpcode();
         List<String> args = instruction.getArgs();
@@ -210,6 +273,34 @@ final class Fe01204TransferInterpreter {
         }
     }
 
+    private void emitDiagnostic(String direction, Fe01204TransferSocket socket,
+            GuacamoleInstruction instruction, GuacamoleException failure) {
+        boolean active = false;
+        boolean recentTerminal = false;
+        String stream = Fe01204TransferDiagnostics.safeStream(instruction);
+        if (socket != null && !"UNKNOWN".equals(stream)) {
+            synchronized (gate) {
+                purgeExpiredMetadataTerminals();
+                active = hasMetadata(socket, stream)
+                        || transfers.containsKey(key(socket,
+                                Fe01204TransferEventBridge.Direction.UPLOAD, stream))
+                        || transfers.containsKey(key(socket,
+                                Fe01204TransferEventBridge.Direction.DOWNLOAD, stream));
+                recentTerminal = metadataTerminals.containsKey(
+                        new MetadataTerminalKey(socket, stream));
+            }
+        }
+        Fe01204TransferDiagnostics.emit(diagnostics, direction, instruction, socket, failure,
+                active, recentTerminal);
+    }
+
+    int metadataTerminalCount() {
+        synchronized (gate) {
+            purgeExpiredMetadataTerminals();
+            return metadataTerminals.size();
+        }
+    }
+
     private void startTransfer(Fe01204TransferSocket socket,
             Fe01204TransferEventBridge.Direction direction, String streamValue,
             String objectId, String filename, String opcode) throws GuacamoleException {
@@ -231,6 +322,10 @@ final class Fe01204TransferInterpreter {
                 throw new GuacamoleException("FILE_TRANSFER_STREAM_BUSY");
             if (hasDirection(direction))
                 throw new GuacamoleException("FILE_TRANSFER_DIRECTION_BUSY");
+            // A valid new transfer supersedes a prior metadata terminal with
+            // the same socket/stream key. This keeps stream reuse explicit and
+            // prevents a stale terminal from swallowing the new transfer.
+            forgetMetadataTerminal(socket, stream);
             try {
                 // Audit start is fail-closed and happens before the decorator
                 // forwards the first file instruction to guacd.
@@ -254,6 +349,7 @@ final class Fe01204TransferInterpreter {
                     || transfers.containsKey(key(socket,
                             Fe01204TransferEventBridge.Direction.DOWNLOAD, stream)))
                 throw new GuacamoleException("FILE_TRANSFER_STREAM_BUSY");
+            forgetMetadataTerminal(socket, stream);
             Set<String> socketStreams = metadataStreams.get(socket);
             if (socketStreams == null) {
                 socketStreams = new HashSet<String>();
@@ -269,30 +365,47 @@ final class Fe01204TransferInterpreter {
             throws GuacamoleException {
         String stream = streamId(streamValue);
         synchronized (gate) {
+            purgeExpiredMetadataTerminals();
             Set<String> socketStreams = metadataStreams.get(socket);
-            return socketStreams != null && socketStreams.contains(stream);
+            return (socketStreams != null && socketStreams.contains(stream))
+                    || metadataTerminals.containsKey(new MetadataTerminalKey(socket, stream));
         }
     }
 
     private boolean completeMetadata(Fe01204TransferSocket socket, String streamValue)
             throws GuacamoleException {
         String stream = streamId(streamValue);
-        return removeMetadata(socket, stream);
+        synchronized (gate) {
+            purgeExpiredMetadataTerminals();
+            Set<String> socketStreams = metadataStreams.get(socket);
+            if (socketStreams != null && socketStreams.remove(stream)) {
+                if (socketStreams.isEmpty())
+                    metadataStreams.remove(socket);
+                rememberMetadataTerminal(socket, stream);
+                return true;
+            }
+            return metadataTerminals.containsKey(new MetadataTerminalKey(socket, stream));
+        }
     }
 
     private boolean acknowledgeMetadata(Fe01204TransferSocket socket, String streamValue,
             int status) throws GuacamoleException {
         String stream = streamId(streamValue);
         synchronized (gate) {
+            purgeExpiredMetadataTerminals();
             Set<String> socketStreams = metadataStreams.get(socket);
-            if (socketStreams == null || !socketStreams.contains(stream))
-                return false;
-            if (status != 0) {
-                socketStreams.remove(stream);
-                if (socketStreams.isEmpty())
-                    metadataStreams.remove(socket);
+            if (socketStreams != null && socketStreams.contains(stream)) {
+                if (status != 0) {
+                    socketStreams.remove(stream);
+                    if (socketStreams.isEmpty())
+                        metadataStreams.remove(socket);
+                }
+                return true;
             }
-            return true;
+            // Only a successful late ACK is a permitted terminal duplicate.
+            // Failed ACKs continue into the normal fail-closed transfer path.
+            return status == 0
+                    && metadataTerminals.containsKey(new MetadataTerminalKey(socket, stream));
         }
     }
 
@@ -310,6 +423,35 @@ final class Fe01204TransferInterpreter {
     private void clearMetadata(Fe01204TransferSocket socket) {
         synchronized (gate) {
             metadataStreams.remove(socket);
+            Iterator<MetadataTerminalKey> terminals = metadataTerminals.keySet().iterator();
+            while (terminals.hasNext()) {
+                if (terminals.next().socket == socket)
+                    terminals.remove();
+            }
+        }
+    }
+
+    private void forgetMetadataTerminal(Fe01204TransferSocket socket, String stream) {
+        purgeExpiredMetadataTerminals();
+        metadataTerminals.remove(new MetadataTerminalKey(socket, stream));
+    }
+
+    private void rememberMetadataTerminal(Fe01204TransferSocket socket, String stream) {
+        purgeExpiredMetadataTerminals();
+        metadataTerminals.put(new MetadataTerminalKey(socket, stream), clockNanos.getAsLong());
+        while (metadataTerminals.size() > metadataTerminalCapacity)
+            metadataTerminals.remove(metadataTerminals.keySet().iterator().next());
+    }
+
+    private void purgeExpiredMetadataTerminals() {
+        long now = clockNanos.getAsLong();
+        Iterator<Map.Entry<MetadataTerminalKey, Long>> terminals =
+                metadataTerminals.entrySet().iterator();
+        while (terminals.hasNext()) {
+            Long closedAt = terminals.next().getValue();
+            if (closedAt != null && now >= closedAt
+                    && now - closedAt >= metadataTerminalTtlNanos)
+                terminals.remove();
         }
     }
 
@@ -723,6 +865,31 @@ final class Fe01204TransferInterpreter {
             int result = System.identityHashCode(socket);
             result = 31 * result + direction.hashCode();
             return 31 * result + stream.hashCode();
+        }
+    }
+
+    private static final class MetadataTerminalKey {
+        private final Fe01204TransferSocket socket;
+        private final String stream;
+
+        private MetadataTerminalKey(Fe01204TransferSocket socket, String stream) {
+            this.socket = socket;
+            this.stream = stream;
+        }
+
+        @Override
+        public boolean equals(Object value) {
+            if (this == value)
+                return true;
+            if (!(value instanceof MetadataTerminalKey))
+                return false;
+            MetadataTerminalKey other = (MetadataTerminalKey) value;
+            return socket == other.socket && stream.equals(other.stream);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * System.identityHashCode(socket) + stream.hashCode();
         }
     }
 }

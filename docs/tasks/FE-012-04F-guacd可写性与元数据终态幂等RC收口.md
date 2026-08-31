@@ -139,12 +139,57 @@ socket 未关闭。测试必须注明该序列当前是控制证据，不能伪�
 
 | ID | 验收项 | 本机 | 精确 RC | 公司 |
 | --- | --- | --- | --- | --- |
-| 04F-01 | tmpfs mode 与 uid 1000 真实可写/清理 | PENDING | PENDING | PENDING |
-| 04F-02 | 六步序列含第二 ACK 透明且零审计 | PENDING | PENDING | PENDING |
-| 04F-03 | 终态幂等、复用、容量/TTL/socket 隔离矩阵 | PENDING | PENDING | PENDING |
-| 04F-04 | 脱敏异常诊断完整且无敏感泄漏 | PENDING | PENDING | PENDING |
+| 04F-01 | tmpfs mode 与 uid 1000 真实可写/清理 | STATIC_PASS / ZIP_PENDING | PENDING | PENDING |
+| 04F-02 | 六步序列含第二 ACK 透明且零审计 | PASS | PENDING | PENDING |
+| 04F-03 | 终态幂等、复用、容量/TTL/socket 隔离矩阵 | PASS | PENDING | PENDING |
+| 04F-04 | 脱敏异常诊断完整且无敏感泄漏 | PASS | PENDING | PENDING |
 | 04F-05 | RC SOURCE/Manifest/JAR/四镜像/SHA 一致 | 不适用 | PENDING | PENDING |
 | 04F-06 | 真实 Windows 5 分钟、RDPDR、BOTH 与 12 字段 | 不适用 | 不适用 | PENDING |
 
 04F-01～04 本机通过为 `LOCAL_GATES_PASS`；精确 RC 和审查通过为 `RC_READY / COMPANY_PENDING`；
 公司完整通过才是 `COMPANY_PASS` 并允许重新评估 FE012-05。任何现场 FAIL 保持阻断。
+
+## 9. FE-012-04F 实现记录（执行候选，2026-08-31）
+
+本记录适用于分支 `codex/fe012-04f-rc1`、独立 worktree
+`F:\codex_worktree\fe012-04f-rc1`，执行基线为
+`25476fa3885189cfe7e51d0d0f4670e560ff55b2`。本记录不代表精确 ZIP、公司现场或真实
+Windows RDP 通过；实现提交 SHA 以执行器原子提交及交接报告为准。
+
+- Slice A：Compose 的 `/tmp` 与 `/home/guacd` 保持无 source 的长语法 tmpfs，并显式声明
+  `mode: 01777`；静态 validator 只接受两条精确 mode、唯一 `/transfer` bind。新增候选
+  runtime gate 与 assembly smoke 的 `1000:1000` 容器内 stat/create/remove 探针；使用
+  `guacamole/guacd:1.6.0` 本机镜像显式 `/bin/sh` 探针实测两目录 `GUACD_TMPFS_PROBE=PASS`。
+- Slice B：通过公共 decorated-socket seam 固定公司序列
+  `server body(index,"/") -> client ack(0) -> server blob -> server end -> client ack(0) ->
+  server error(769)`，第二个成功 ACK 透明、无用户 transfer/audit、副作用且 socket/tunnel
+  保持打开。该测试是现场控制证据回归，不伪称该序列先 RED。
+- Slice C：metadata recent-terminal 按 socket identity + stream 绑定，默认容量 256、TTL
+  5 秒，socket close 清理；同键合法新 `body/file/put` 立即淘汰旧终态。覆盖重复 blob/end、
+  late success ACK、失败 ACK、跨 socket、容量淘汰、TTL 过期和真实流复用；TDD 首个重复
+  metadata blob 先以 `FILE_TRANSFER_STREAM_NOT_STARTED` RED，最小实现后 GREEN。
+- Slice D：异常诊断只保留 direction/opcode/数字 stream/不可逆 16 hex socket digest/
+  active/recent-terminal/fixed error code，测试证明 payload、路径和原始 socket 值不出现在
+  诊断事件中；诊断 sink 异常不会替换原始 fail-closed 异常。POC JAR builder、PowerShell
+  validator 和 Python validator 均要求 `Fe01204TransferDiagnostics.class`。
+- Slice E：POC project、volume、ingress、companion tag、image manifest、包名、README、
+  runbook、AI 执行说明统一为 `v0.5.5-rc1`，保留唯一 `port=3389` 合同。未生成 ZIP；精确
+  Manifest/SOURCE/JAR/四镜像/外层 SHA 与候选 ZIP runtime gate 仍由主代理在组包阶段执行。
+
+本机门禁记录：
+
+```text
+docker ... mvn -B -DskipTests=false clean test package                    => 86/86 PASS
+docker ... mvn -B -Pfe012-04-poc -DskipTests=false clean test package      => 86/86 PASS
+docker ... mvn -B -Pfe012-04-poc -Dtest=Fe01204TransferProtocolRegressionTest test => 45/45 PASS
+PYTHONPATH=gateway python -m pytest -q gateway/tests                    => 106 passed / 4 skipped
+python -m unittest discover -s deploy/p2-003/fe012-04-poc/tools -p 'test_*.py' => 51/51 PASS
+docker compose ... config --quiet                                        => PASS
+guacd uid1000 tmpfs stat/create/remove probe                             => PASS (local tagged image)
+git diff --check                                                         => PASS
+```
+
+剩余发布门禁：在原子提交后执行 Shell 语法、PowerShell AST、完整 diff 检查，按最终 SHA
+运行 builder 生成唯一候选 ZIP，再完成 package validator、Manifest UTF-8/LF、SOURCE/JAR/
+四镜像/外层 SHA 和候选 ZIP 真实 Docker runtime gate。公司 12 字段和真实 Windows/RDPDR
+结果保持 `PENDING`。

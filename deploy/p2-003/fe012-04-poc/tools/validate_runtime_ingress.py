@@ -9,20 +9,20 @@ from pathlib import Path
 from typing import Any
 
 
-PROJECT = "remote-ops-fe012-04-poc-v0-5-4"
+PROJECT = "remote-ops-fe012-04-poc-v0-5-5-rc1"
 INGRESSES = {
-    "companion": "remote-ops-fe012-04-poc-v0-5-4-companion-ingress",
-    "guacamole": "remote-ops-fe012-04-poc-v0-5-4-guacamole-ingress",
+    "companion": "remote-ops-fe012-04-poc-v0-5-5-rc1-companion-ingress",
+    "guacamole": "remote-ops-fe012-04-poc-v0-5-5-rc1-guacamole-ingress",
 }
 EXPECTED_NETWORKS = {
     "companion": {
-        "remote-ops-fe012-04-poc-v0-5-4-extension-control",
+        "remote-ops-fe012-04-poc-v0-5-5-rc1-extension-control",
         INGRESSES["companion"],
     },
     "guacamole": {
-        "remote-ops-fe012-04-poc-v0-5-4-guac-backend",
-        "remote-ops-fe012-04-poc-v0-5-4-db",
-        "remote-ops-fe012-04-poc-v0-5-4-extension-control",
+        "remote-ops-fe012-04-poc-v0-5-5-rc1-guac-backend",
+        "remote-ops-fe012-04-poc-v0-5-5-rc1-db",
+        "remote-ops-fe012-04-poc-v0-5-5-rc1-extension-control",
         INGRESSES["guacamole"],
     },
 }

@@ -47,11 +47,11 @@ LOCAL_FIELDS = (
 POC_PROVIDER = "org.apache.guacamole.remoteops.poc.Fe01204AuthenticationProvider"
 POC_CLASS_PREFIX = "org/apache/guacamole/remoteops/poc/"
 POC_JAR_RELATIVE = Path("runtime/extension/remote-ops-fe012-04-poc.jar")
-POC_PROJECT_NAME = "remote-ops-fe012-04-poc-v0-5-4"
-POC_VOLUME_NAME = "remote-ops-fe012-04-poc-v0-5-4-mysql-data"
+POC_PROJECT_NAME = "remote-ops-fe012-04-poc-v0-5-5-rc1"
+POC_VOLUME_NAME = "remote-ops-fe012-04-poc-v0-5-5-rc1-mysql-data"
 POC_INGRESS_NAMES = {
-    "companion": "remote-ops-fe012-04-poc-v0-5-4-companion-ingress",
-    "guacamole": "remote-ops-fe012-04-poc-v0-5-4-guacamole-ingress",
+    "companion": "remote-ops-fe012-04-poc-v0-5-5-rc1-companion-ingress",
+    "guacamole": "remote-ops-fe012-04-poc-v0-5-5-rc1-guacamole-ingress",
 }
 POC_SCHEMA_RELATIVE = Path("schema/guacamole-auth-jdbc-mysql-1.6.0.sql")
 POC_RUNTIME_GATE_RELATIVE = Path("tools/validate-package-runtime.ps1")
@@ -189,9 +189,9 @@ def validate_env_example(path: Path) -> dict[str, str]:
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
             raise ValidationError(f"{digest_key} is not a fixed SHA-256 digest")
     if values.get("FE012_04_POC_COMPOSE_PROJECT_NAME") != POC_PROJECT_NAME:
-        raise ValidationError(".env.example must use the v0.5.4 isolated Compose project name")
-    if values.get("FE012_04_POC_COMPANION_IMAGE") != "remote-ops-fe012-04-poc-companion:v0.5.4":
-        raise ValidationError(".env.example must use the v0.5.4 companion image tag")
+        raise ValidationError(".env.example must use the v0.5.5-rc1 isolated Compose project name")
+    if values.get("FE012_04_POC_COMPANION_IMAGE") != "remote-ops-fe012-04-poc-companion:v0.5.5-rc1":
+        raise ValidationError(".env.example must use the v0.5.5-rc1 companion image tag")
     if FORMAL_MATERIAL_RE.search(text):
         raise ValidationError(".env.example references formal P2-003 material")
     if re.search(r"(?i)(POC-FIXTURE|synthetic\.invalid|CHANGE-ME)", text):
@@ -327,6 +327,11 @@ def validate_compose(compose_path: Path) -> None:
             property_match = re.match(r"^        ([A-Za-z_][A-Za-z0-9_-]*):\s*(.*)$", line)
             if property_match:
                 key, value = property_match.groups()
+                if current.get("type") == "tmpfs" and key == "tmpfs" \
+                        and value.strip() == "":
+                    # `tmpfs:` is the long-form namespace; only its nested
+                    # mode belongs to the normalized entry contract.
+                    continue
                 if key in current:
                     raise ValidationError("guacd volume property is duplicated")
                 current[key] = value.strip()
@@ -334,12 +339,19 @@ def validate_compose(compose_path: Path) -> None:
             nested_match = re.match(r"^          ([A-Za-z_][A-Za-z0-9_-]*):\s*(.*)$", line)
             if nested_match:
                 key, value = nested_match.groups()
-                if current.get("bind") != "" or key != "create_host_path" or value.strip() != "false":
-                    raise ValidationError("guacd nested volume property is invalid")
-                if "bind.create_host_path" in current:
-                    raise ValidationError("guacd nested volume property is duplicated")
-                current["bind.create_host_path"] = value.strip()
-                continue
+                if current.get("bind") == "" and key == "create_host_path" \
+                        and value.strip() == "false":
+                    if "bind.create_host_path" in current:
+                        raise ValidationError("guacd nested volume property is duplicated")
+                    current["bind.create_host_path"] = value.strip()
+                    continue
+                if current.get("type") == "tmpfs" and key == "mode" \
+                        and value.strip().strip("\"'") == "01777":
+                    if "tmpfs.mode" in current:
+                        raise ValidationError("guacd tmpfs mode is duplicated")
+                    current["tmpfs.mode"] = value.strip().strip("\"'")
+                    continue
+                raise ValidationError("guacd nested volume property is invalid")
             if line.strip() and not line.lstrip().startswith("#"):
                 raise ValidationError("guacd volume property is malformed")
         return entries
@@ -348,8 +360,9 @@ def validate_compose(compose_path: Path) -> None:
     tmpfs_entries = [entry for entry in volumes if entry.get("type") == "tmpfs"]
     if len(volumes) != 3 or len(tmpfs_entries) != 2:
         raise ValidationError("guacd must expose exactly two long-form tmpfs mounts and one bind")
-    if any(set(entry) != {"type", "target"} for entry in tmpfs_entries):
-        raise ValidationError("guacd tmpfs mounts must not declare a source or extra property")
+    if any(set(entry) != {"type", "target", "tmpfs.mode"}
+           or entry.get("tmpfs.mode") != "01777" for entry in tmpfs_entries):
+        raise ValidationError("guacd tmpfs mounts must declare only mode 01777")
     if [entry.get("target") for entry in tmpfs_entries] != ["/tmp", "/home/guacd"]:
         raise ValidationError("guacd must have exactly ordered /tmp and /home/guacd tmpfs mounts")
     transfer_entries = [entry for entry in volumes if entry.get("target") == "/transfer"]
@@ -410,7 +423,7 @@ def validate_compose(compose_path: Path) -> None:
     ):
         raise ValidationError("fresh MySQL volume must mount the locked schema read-only")
     if f"name: {POC_VOLUME_NAME}" not in compose:
-        raise ValidationError("MySQL volume must use the new v0.5.4 isolated name")
+        raise ValidationError("MySQL volume must use the new v0.5.5-rc1 isolated name")
     schema_path = compose_path.parent / POC_SCHEMA_RELATIVE
     if not schema_path.is_file():
         raise ValidationError("locked Guacamole 1.6 schema is missing beside Compose")
@@ -655,6 +668,7 @@ def validate_jar(jar_path: Path, source_commit: str) -> None:
         f"{POC_CLASS_PREFIX}Fe01204TransferSocket.class",
         f"{POC_CLASS_PREFIX}Fe01204TransferDirectoryGuard.class",
         f"{POC_CLASS_PREFIX}Fe01204JsonCodec.class",
+        f"{POC_CLASS_PREFIX}Fe01204TransferDiagnostics.class",
     }
     try:
         with zipfile.ZipFile(jar_path) as jar:
@@ -692,8 +706,8 @@ def validate_images(package_root: Path) -> None:
         if not re.fullmatch(r"[a-z0-9-]+", key) or not value or key in values:
             raise ValidationError(f"invalid or duplicate IMAGE-MANIFEST key: {key}")
         values[key] = value
-    if values.get("format") != "fe012-04-poc-image-manifest-v0.5.4":
-        raise ValidationError("IMAGE-MANIFEST format is not v0.5.4")
+    if values.get("format") != "fe012-04-poc-image-manifest-v0.5.5-rc1":
+        raise ValidationError("IMAGE-MANIFEST format is not v0.5.5-rc1")
     if values.get("archive-format") != "canonical-docker-save-v1":
         raise ValidationError("runtime image archive format is not canonical-docker-save-v1")
     if f"runtime-image-count={values.get('runtime-image-count', '')}" != runtime_image_count_contract:
@@ -900,7 +914,7 @@ def validate_package(package_root: Path) -> tuple[Path, str]:
         "images/remote-ops-fe012-04-poc-images.tar",
     ):
         if not (package_root / required).is_file():
-            raise ValidationError(f"required v0.5.4 package entry is missing: {required}")
+            raise ValidationError(f"required v0.5.5-rc1 package entry is missing: {required}")
     runtime_gate = read_utf8(package_root / POC_RUNTIME_GATE_RELATIVE, strict_lines=True)
     for marker in (
         "Expand-Archive",

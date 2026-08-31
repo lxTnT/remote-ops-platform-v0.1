@@ -164,8 +164,8 @@ function Reduce-DiagnosticStage {
 
 $package = (Resolve-Path -LiteralPath $PackagePath).Path
 if ([IO.Path]::GetExtension($package) -ne '.zip') { Fail 'candidate package must be a ZIP' }
-if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY-v0\.5\.4') {
-    Fail 'candidate package must be the v0.5.4 POC-NON-DELIVERY package'
+if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY-v0\.5\.5-rc1') {
+    Fail 'candidate package must be the v0.5.5-rc1 POC-NON-DELIVERY package'
 }
 
 $docker = Assert-NativeCommand 'docker'
@@ -179,8 +179,8 @@ $imageArchive = Join-Path $stage 'images\remote-ops-fe012-04-poc-images.tar'
 $projectName = 'fe012-04-runtime-gate-' + [guid]::NewGuid().ToString('N')
 $composeBase = @('compose', '--project-directory', $stage, '--env-file', $envPath, '--project-name', $projectName, '-f', $composePath)
 $networkNames = @(
-    'remote-ops-fe012-04-poc-v0-5-4-guac-backend',
-    'remote-ops-fe012-04-poc-v0-5-4-rdp-egress'
+    'remote-ops-fe012-04-poc-v0-5-5-rc1-guac-backend',
+    'remote-ops-fe012-04-poc-v0-5-5-rc1-rdp-egress'
 )
 $composeStarted = $false
 $primaryError = $null
@@ -257,6 +257,24 @@ try {
         '--expected-network', $networkNames[0],
         '--expected-network', $networkNames[1]
     ) -Label 'candidate guacd runtime contract'
+
+    # Docker inspect confirms the mount shape, but it cannot prove that the
+    # image's uid 1000 can write the two tmpfs surfaces that FreeRDP uses.
+    # Execute the probe inside the candidate container, create and remove each
+    # marker immediately; no path or container detail is emitted by this gate.
+    $guacdWriteProbe = @'
+set -eu
+for path in /tmp /home/guacd; do
+    mode="$(stat -c '%a' "$path")"
+    [ "$mode" = "1777" ]
+    probe="$path/.remoteops-fe01204-tmpfs-probe"
+    (umask 077; : > "$probe")
+    rm -f "$probe"
+done
+'@
+    $null = Invoke-NativeChecked -FilePath $docker -Arguments ($composeBase + @(
+        'exec', '-T', '--user', '1000:1000', 'guacd', '/bin/sh', '-c', $guacdWriteProbe
+    )) -Label 'candidate guacd uid1000 tmpfs write probe'
 }
 catch {
     $primaryError = $_.Exception.Message
