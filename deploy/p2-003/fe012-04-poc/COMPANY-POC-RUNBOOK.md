@@ -8,7 +8,7 @@ secret/CA；禁止医院 VPN、生产工作空间、正式 JAR、真实目标或
 
 ## 0. 校验包和目录
 
-在公司工作机的新目录中执行，包名、SHA 和包内容任一不匹配都立即停止。v0.5.5-rc2 使用全新的
+在公司工作机的新目录中执行，包名、SHA 和包内容任一不匹配都立即停止。v0.5.5-rc3 使用全新的
 Compose project 和 MySQL volume 名称，不能复用任何旧 RC 或更早版本的现场目录、catalog、网络或卷：
 
 ```bash
@@ -55,7 +55,7 @@ companion-key.pem 与 guacamole-key.pem 为相同 SAN 证书对应的独立 0600
 归属 companion/guacd UID 与 Guacamole UID，并且只读挂载。若预检发现 symlink、root escape、绝对路径、
 缺失离线镜像或 lease 权限不符，停止。ZIP 本身不包含这些 secret、CA、真实 input 或 catalog。
 
-FE-012-04G 的 `prepare.sh` 会在每次生成 catalog 时固定写入且只写入一次
+FE-012-04H 的 `prepare.sh` 会在每次生成 catalog 时固定写入且只写入一次
 `connection.poc-connection.parameter.security=nla`、
 `connection.poc-connection.parameter.ignore-cert=true` 与
 `connection.poc-connection.parameter.port=3389`。前者不得降级；后者是 D-054
@@ -97,9 +97,9 @@ MySQL 与 guacd 不得加入。`validate.sh` 会在任何宿主 curl 前检查�
 `NetworkSettings.Ports`。不得运行包外代理、手工 `docker network connect` 或用其他 listener
 代替容器原生端口发布。
 
-v0.5.5-rc2 的 MySQL 只加入 `fe012-04-poc-db`，不发布宿主机端口；Guacamole 同时通过该隔离
+v0.5.5-rc3 的 MySQL 只加入 `fe012-04-poc-db`，不发布宿主机端口；Guacamole 同时通过该隔离
 db 网络访问 MySQL，并通过唯一的 `fe012-04-poc-extension-control` 网络访问 companion。
-首次使用全新的 v0.5.5-rc2 volume 时，MySQL 由包内锁定的 Guacamole 1.6 schema 自动初始化，
+首次使用全新的 v0.5.5-rc3 volume 时，MySQL 由包内锁定的 Guacamole 1.6 schema 自动初始化，
 不得执行现场手工 SQL 或 `docker network connect`。Guacamole wrapper 会把
 `/run/secrets/mysql_password` 安全翻译为官方镜像识别的 `MYSQL_PASSWORD`，缺失、空值、
 多行或控制字符均 fail-closed。
@@ -117,6 +117,16 @@ db 网络访问 MySQL，并通过唯一的 `fe012-04-poc-extension-control` 网�
   fresh trusted 状态，不能提交 `active:false` 代替证明。
 - `POST /v1/lease/cleanup`：只接受 lease ID；companion 仅在 fresh trusted 且
   `activeTransferCount=0` 时清理，`rdpSocketCount` 可以大于零，清理不会关闭 RDP/tunnel。
+
+`/v1/kill-switch` 的请求体必须严格为 `{"killSwitchEnabled":true|false}`：`true` 立即取消活动
+文件流并阻断新流，`false` 只恢复新流准入；旧 `enabled` 字段必须返回 400。`/v1/status` 必须
+同时返回互为反值的 `killSwitchEnabled` 和 `transferEnabled`。开启、观察活动流取消、验证 RDP
+仍存活、关闭并验证新流恢复，均须保留 HTTPS→Java monitor→live registry 的脱敏证据。
+
+审计故障注入仅用于专门门禁：正常传输回归后执行
+`sudo bash scripts/arm-audit-fault.sh <new-ascii-generation>`。下一条 START 必须在首条协议
+指令转发前逐流失败，同一 generation 不重复，未重新 arm 的下一条传输恢复，且 RDP 不断开。
+该 marker 由 Guacamole 只读窄挂载读取；禁止手工改容器/JAR 或把 generation 原文写入回传。
 
 所有 secret、ticket、session 只通过 HTTPS/HttpOnly 约束传递；禁止在 HTTP、URL、日志或回传
 报告中写入 secret、ticket、session、私钥、真实目标或原始文件名。Guacamole 容器的 Tomcat
@@ -210,6 +220,6 @@ bash scripts/rollback.sh --stop
 sudo env CONFIRM_FE012_04_REMOVE_DATA=REMOVE-FE012-04-POC-DATA bash scripts/rollback.sh --remove-data
 ```
 
-脚本只操作显式 `remote-ops-fe012-04-poc-v0-5-5-rc2` Compose project 对应的 POC 资源（包括
-`remote-ops-fe012-04-poc-v0-5-5-rc2-mysql-data` volume）和包内 runtime；禁止 `docker system prune`、
+脚本只操作显式 `remote-ops-fe012-04-poc-v0-5-5-rc3` Compose project 对应的 POC 资源（包括
+`remote-ops-fe012-04-poc-v0-5-5-rc3-mysql-data` volume）和包内 runtime；禁止 `docker system prune`、
 宽泛 `docker network/volume rm` 或宽泛目录删除。清理结果不能证明正式 RDP、租约或文件传输已完成。

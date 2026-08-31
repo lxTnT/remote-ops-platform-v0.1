@@ -18,6 +18,7 @@ catalog_dir="${runtime_dir}/catalog"
 secret_dir="${runtime_dir}/secrets"
 ca_dir="${runtime_dir}/ca"
 audit_dir="${runtime_dir}/audit"
+audit_fault_dir="$(runtime_path FE012_04_POC_AUDIT_FAULT_HOST_PATH "$(env_value FE012_04_POC_AUDIT_FAULT_HOST_PATH)")"
 transfer_root="${runtime_dir}/transfer"
 input_root="$(runtime_path FE012_04_POC_INPUT_ROOT_HOST_PATH "$(env_value FE012_04_POC_INPUT_ROOT_HOST_PATH)")"
 guacd_uid="$(env_value FE012_04_POC_GUACD_UID)"
@@ -27,7 +28,7 @@ guacamole_gid="$(env_value FE012_04_POC_GUACAMOLE_GID)"
 assert_non_root_identity "guacd" "${guacd_uid}" "${guacd_gid}"
 assert_non_root_identity "Guacamole" "${guacamole_uid}" "${guacamole_gid}"
 
-for path in "${catalog_dir}" "${secret_dir}" "${ca_dir}" "${audit_dir}" "${transfer_root}"; do
+for path in "${catalog_dir}" "${secret_dir}" "${ca_dir}" "${audit_dir}" "${audit_fault_dir}" "${transfer_root}"; do
   [[ -d "${path}" && ! -L "${path}" ]] || fail "runtime directory is not a real directory: ${path}"
 done
 [[ -d "${input_root}" && ! -L "${input_root}" ]] || fail 'runtime input root is not a real directory'
@@ -203,6 +204,26 @@ touch "${audit_dir}/audit.jsonl"
 chmod 0660 "${audit_dir}/audit.jsonl"
 if [[ "$(id -u)" -eq 0 ]]; then
   chown "${guacd_uid}:${guacd_gid}" "${audit_dir}/audit.jsonl"
+fi
+
+# The audit-fault control is a narrow, read-only directory.  It starts
+# unarmed (no generation marker); the separately controlled arm script writes
+# one ASCII generation atomically for the next START only.
+[[ ! -L "${audit_fault_dir}" ]] || fail 'audit fault directory is a symlink'
+chmod 0555 "${audit_fault_dir}"
+if [[ "$(id -u)" -eq 0 ]]; then
+  chown 0:0 "${audit_fault_dir}"
+fi
+if [[ -e "${audit_fault_dir}/generation" ]]; then
+  [[ -f "${audit_fault_dir}/generation" && ! -L "${audit_fault_dir}/generation" ]] \
+    || fail 'audit fault generation marker is not a regular file'
+  generation_value="$(tr -d '\r\n' <"${audit_fault_dir}/generation")"
+  [[ "${generation_value}" =~ ^[A-Za-z0-9._-]{1,64}$ ]] \
+    || fail 'audit fault generation marker must be restricted ASCII'
+  chmod 0644 "${audit_fault_dir}/generation"
+  if [[ "$(id -u)" -eq 0 ]]; then
+    chown 0:0 "${audit_fault_dir}/generation"
+  fi
 fi
 
 # The transfer parent is immutable to guacd. A small pool of opaque lease

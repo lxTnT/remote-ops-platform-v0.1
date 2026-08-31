@@ -147,7 +147,10 @@ class CompanionState:
         self.guacd_uid = guacd_uid
         self.guacd_gid = guacd_gid
         self._policy = policy
-        self._enabled = True
+        # The control-plane field is deliberately named from the safety
+        # perspective.  A true kill switch means transfers are disabled;
+        # there is no ambiguous "enabled" state at the HTTP boundary.
+        self._kill_switch_enabled = False
         self._grants: dict[str, dict[str, Any]] = {}
         self._leases: dict[str, Path] = {}
         self._activity: dict[str, dict[str, int | float]] = {}
@@ -196,9 +199,14 @@ class CompanionState:
             return self._policy
 
     @property
-    def enabled(self) -> bool:
+    def kill_switch_enabled(self) -> bool:
         with self._lock:
-            return self._enabled
+            return self._kill_switch_enabled
+
+    @property
+    def transfer_enabled(self) -> bool:
+        with self._lock:
+            return not self._kill_switch_enabled
 
     def issue_handoff(self) -> tuple[str, str]:
         ticket = secrets.token_urlsafe(24)
@@ -218,18 +226,18 @@ class CompanionState:
             self._policy = policy
             return self._policy
 
-    def set_enabled(self, enabled: bool) -> bool:
+    def set_kill_switch_enabled(self, enabled: bool) -> bool:
         if not isinstance(enabled, bool):
-            raise CompanionError(400, "INVALID_ENABLED")
+            raise CompanionError(400, "INVALID_KILL_SWITCH_ENABLED")
         with self._lock:
-            self._enabled = enabled
-            return self._enabled
+            self._kill_switch_enabled = enabled
+            return self._kill_switch_enabled
 
     def redeem(self, ticket: str, browser_session: str) -> dict[str, Any]:
         ticket = _required_text(ticket, "ticket")
         browser_session = _required_text(browser_session, "browser_session")
         with self._lock:
-            if not self._enabled:
+            if not self.transfer_enabled:
                 raise CompanionError(409, "GLOBAL_TRANSFER_DISABLED")
             grant = self._grants.get(ticket)
             if grant is None or not hmac.compare_digest(grant["session"], browser_session):
@@ -250,6 +258,7 @@ class CompanionState:
                 "launchReference": "poc-launch-" + secrets.token_hex(8),
                 "operation": "INITIAL_REDEEM",
                 "expiresAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + GRANT_TTL_SECONDS)),
+                "policy": self._policy,
                 "uploadEnabled": upload,
                 "downloadEnabled": download,
                 "driveName": "RemoteOps 文件中转",
@@ -476,13 +485,13 @@ class CompanionState:
         action: str,
         operator_id: str,
         *,
-        enabled: bool | None = None,
+        kill_switch_enabled: bool | None = None,
         lease_id: str | None = None,
     ) -> None:
         action = _required_text(action, "action")
         operator_id = _required_text(operator_id, "operator_id")
-        if enabled is not None and not isinstance(enabled, bool):
-            raise CompanionError(400, "CONTROL_ENABLED_INVALID")
+        if kill_switch_enabled is not None and not isinstance(kill_switch_enabled, bool):
+            raise CompanionError(400, "CONTROL_KILL_SWITCH_ENABLED_INVALID")
         if lease_id is not None:
             lease_id = _required_text(lease_id, "lease_id")
         event: dict[str, Any] = {
@@ -490,8 +499,8 @@ class CompanionState:
             "action": action,
             "operator_id": operator_id,
         }
-        if enabled is not None:
-            event["enabled"] = enabled
+        if kill_switch_enabled is not None:
+            event["kill_switch_enabled"] = kill_switch_enabled
         if lease_id is not None:
             event["lease_id"] = lease_id
         line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
@@ -590,7 +599,8 @@ class CompanionHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(
                     200,
                     {
-                        "enabled": self.server.state.enabled,
+                        "killSwitchEnabled": self.server.state.kill_switch_enabled,
+                        "transferEnabled": self.server.state.transfer_enabled,
                         "policy": self.server.state.policy,
                     },
                 )
@@ -598,7 +608,11 @@ class CompanionHandler(http.server.BaseHTTPRequestHandler):
                 _authorization(self, self.server.state)
                 self._send_json(
                     200,
-                    {"policy": self.server.state.policy, "enabled": self.server.state.enabled},
+                    {
+                        "policy": self.server.state.policy,
+                        "killSwitchEnabled": self.server.state.kill_switch_enabled,
+                        "transferEnabled": self.server.state.transfer_enabled,
+                    },
                 )
             elif path == "/v1/lease/status":
                 _authorization(self, self.server.state)
@@ -642,11 +656,17 @@ class CompanionHandler(http.server.BaseHTTPRequestHandler):
                 self.server.state.record_audit(payload)
                 self._send_json(202, {"accepted": True})
             elif path == "/v1/kill-switch":
-                enabled = self.server.state.set_enabled(payload.get("enabled"))
-                self.server.state.record_control(
-                    "KILL_SWITCH", payload.get("operatorId", "poc-operator"), enabled=enabled
+                if set(payload) != {"killSwitchEnabled"}:
+                    raise CompanionError(400, "KILL_SWITCH_FIELDS_INVALID")
+                kill_switch_enabled = self.server.state.set_kill_switch_enabled(
+                    payload.get("killSwitchEnabled")
                 )
-                self._send_json(200, {"enabled": enabled})
+                self.server.state.record_control(
+                    "KILL_SWITCH",
+                    "poc-operator",
+                    kill_switch_enabled=kill_switch_enabled,
+                )
+                self._send_json(200, {"killSwitchEnabled": kill_switch_enabled})
             elif path == "/v1/activity":
                 result = self.server.state.record_activity(payload.get("reports"))
                 self._send_json(200, result)

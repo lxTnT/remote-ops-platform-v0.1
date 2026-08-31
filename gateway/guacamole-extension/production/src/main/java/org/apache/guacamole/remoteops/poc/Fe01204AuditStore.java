@@ -10,6 +10,12 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import org.apache.guacamole.protocol.GuacamoleConfiguration;
 
 /** Structured JSONL audit sink for the isolated POC lifecycle. */
 public class Fe01204AuditStore implements AutoCloseable {
@@ -18,6 +24,8 @@ public class Fe01204AuditStore implements AutoCloseable {
     private final boolean configured;
     /** Open once at initialization; persist never resolves or reopens path. */
     private final FileChannel channel;
+    /** One policy diagnostic per lease while this provider process is alive. */
+    private final Set<String> policySnapshotLeaseDigests = new HashSet<String>();
 
     /**
      * The default is intentionally unavailable unless an explicit POC audit
@@ -100,6 +108,50 @@ public class Fe01204AuditStore implements AutoCloseable {
         channel.force(true);
     }
 
+    /**
+     * Persist a redacted redeem-to-configuration policy diagnostic once for a
+     * fresh lease.  The line intentionally contains only an irreversible
+     * lease digest, the four-value policy and boolean Guacamole parameters;
+     * drive names, paths, tickets and target metadata never enter this file.
+     */
+    public synchronized void persistPolicySnapshot(Fe01204RedeemResult result,
+            GuacamoleConfiguration configuration) throws IOException {
+        if (result == null || configuration == null)
+            throw new IllegalArgumentException("policy snapshot arguments are required");
+        if (!configured)
+            throw new IOException("POC audit path is not configured");
+        String leaseDigest = sha256(result.getLeaseId());
+        if (policySnapshotLeaseDigests.contains(leaseDigest))
+            return;
+        Fe01204DrivePolicy policy = result.getDrivePolicy();
+        Map<String, String> expected = policy.toParameters();
+        String enableDrive = requiredBooleanParameter(configuration, "enable-drive",
+                expected.get("enable-drive"));
+        String disableUpload = requiredBooleanParameter(configuration, "disable-upload",
+                expected.get("disable-upload"));
+        String disableDownload = requiredBooleanParameter(configuration, "disable-download",
+                expected.get("disable-download"));
+        String createDrivePath = requiredBooleanParameter(configuration, "create-drive-path",
+                expected.get("create-drive-path"));
+        String line = "{"
+                + "\"event\":\"POLICY_SNAPSHOT\""
+                + ",\"source\":\"COMPANION_REDEEM_TO_GUACAMOLE\""
+                + ",\"lease_digest\":" + Fe01204JsonCodec.quote(leaseDigest)
+                + ",\"policy\":" + Fe01204JsonCodec.quote(result.getPolicy())
+                + ",\"upload_enabled\":" + policy.isUploadEnabled()
+                + ",\"download_enabled\":" + policy.isDownloadEnabled()
+                + ",\"enable_drive\":" + enableDrive
+                + ",\"disable_upload\":" + disableUpload
+                + ",\"disable_download\":" + disableDownload
+                + ",\"create_drive_path\":" + createDrivePath
+                + "}\n";
+        ByteBuffer bytes = ByteBuffer.wrap(line.getBytes(StandardCharsets.UTF_8));
+        while (bytes.hasRemaining())
+            channel.write(bytes);
+        channel.force(true);
+        policySnapshotLeaseDigests.add(leaseDigest);
+    }
+
     @Override
     public synchronized void close() throws IOException {
         if (channel != null)
@@ -108,6 +160,10 @@ public class Fe01204AuditStore implements AutoCloseable {
 
     public Path getPath() {
         return path;
+    }
+
+    boolean isConfigured() {
+        return configured;
     }
 
     private static Path configuredDefaultPath() {
@@ -160,6 +216,30 @@ public class Fe01204AuditStore implements AutoCloseable {
         for (int index = 0; index < value.length(); index++) {
             if (Character.isISOControl(value.charAt(index)))
                 throw new IOException("audit " + field + " contains a control character");
+        }
+    }
+
+    private static String requiredBooleanParameter(GuacamoleConfiguration configuration,
+            String name, String expected) throws IOException {
+        String value = configuration.getParameter(name);
+        if (!("true".equals(value) || "false".equals(value)) || !expected.equals(value))
+            throw new IOException("policy snapshot parameter is invalid: " + name);
+        return value;
+    }
+
+    private static String sha256(String value) throws IOException {
+        if (value == null || value.trim().isEmpty())
+            throw new IOException("policy snapshot lease is missing");
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(value.getBytes(StandardCharsets.UTF_8));
+            StringBuilder result = new StringBuilder(64);
+            for (byte item : digest)
+                result.append(String.format("%02x", item & 0xff));
+            return result.toString();
+        }
+        catch (NoSuchAlgorithmException exception) {
+            throw new IOException("SHA-256 is unavailable", exception);
         }
     }
 

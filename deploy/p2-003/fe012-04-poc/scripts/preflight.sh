@@ -135,6 +135,16 @@ audit_path="$(runtime_path FE012_04_POC_AUDIT_HOST_PATH "$(env_value FE012_04_PO
 [[ "$(stat -c '%u' "${audit_path}")" == "${guacd_uid}" ]] || fail 'audit owner does not match guacd UID'
 [[ "$(stat -c '%g' "${audit_path}")" == "${guacd_gid}" ]] || fail 'audit group does not match guacd GID'
 
+audit_fault_dir="$(runtime_path FE012_04_POC_AUDIT_FAULT_HOST_PATH "$(env_value FE012_04_POC_AUDIT_FAULT_HOST_PATH)")"
+[[ -d "${audit_fault_dir}" && ! -L "${audit_fault_dir}" ]] || fail 'audit fault directory is missing or is a symlink'
+[[ "$(stat -c '%u:%a' "${audit_fault_dir}")" == '0:555' ]] || fail 'audit fault directory must be root-owned mode 0555'
+if [[ -e "${audit_fault_dir}/generation" ]]; then
+  [[ -f "${audit_fault_dir}/generation" && ! -L "${audit_fault_dir}/generation" ]] || fail 'audit fault generation marker is not a regular file'
+  generation_value="$(tr -d '\r\n' <"${audit_fault_dir}/generation")"
+  [[ "${generation_value}" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || fail 'audit fault generation marker is invalid'
+  [[ "$(stat -c '%u:%a' "${audit_fault_dir}/generation")" == '0:644' ]] || fail 'audit fault generation marker must be root-owned mode 0644'
+fi
+
 catalog_path="$(runtime_path FE012_04_POC_CATALOG_HOST_PATH "$(env_value FE012_04_POC_CATALOG_HOST_PATH)")"
 [[ "$(stat -c '%a' "${catalog_path}")" == 400 ]] || fail 'catalog must be mode 0400'
 [[ "$(stat -c '%u' "${catalog_path}")" == "${guacamole_uid}" ]] || fail 'catalog owner does not match Guacamole UID'

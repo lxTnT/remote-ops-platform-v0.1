@@ -36,6 +36,7 @@ public final class Fe01204AuthenticationProvider extends AbstractAuthenticationP
     private final String sessionCookieName;
     private final Fe01204AuditStore auditStore;
     private final Fe01204CompanionMonitor companionMonitor;
+    private final Fe01204AuditStartFault auditStartFault;
 
     /** Public no-argument constructor required by Guacamole extension loading. */
     public Fe01204AuthenticationProvider() {
@@ -67,6 +68,7 @@ public final class Fe01204AuthenticationProvider extends AbstractAuthenticationP
         this.sessionCookieName = sessionCookieName;
         this.auditStore = auditStore;
         this.companionMonitor = null;
+        this.auditStartFault = () -> null;
     }
 
     private Fe01204AuthenticationProvider(RuntimeDependencies dependencies,
@@ -79,6 +81,7 @@ public final class Fe01204AuthenticationProvider extends AbstractAuthenticationP
         this.sessionCookieName = sessionCookieName;
         this.auditStore = dependencies.auditStore;
         this.companionMonitor = dependencies.monitor;
+        this.auditStartFault = dependencies.auditStartFault;
     }
 
     @Override
@@ -142,7 +145,12 @@ public final class Fe01204AuthenticationProvider extends AbstractAuthenticationP
                     resolved.result.getDrivePolicy(),
                     new Fe01204TransferEventBridge(auditStore),
                     resolved.result.getLeaseId(),
-                    authenticatedUser.getIdentifier());
+                    authenticatedUser.getIdentifier(),
+                    System::nanoTime,
+                    Fe01204TransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
+                    Fe01204TransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
+                    Fe01204TransferDiagnostics.loggingSink(),
+                    auditStartFault);
             Fe01204Connection connection = new Fe01204Connection(
                     resolved.result.getConnectionId(),
                     resolved.result.getConnectionId(),
@@ -171,6 +179,11 @@ public final class Fe01204AuthenticationProvider extends AbstractAuthenticationP
         if (configuration == null)
             return null;
         result.getDrivePolicy().apply(configuration);
+        // Keep one redacted policy snapshot per fresh lease after the final
+        // Guacamole configuration has been assembled.  A failure to record
+        // this diagnostic keeps the POC provider fail-closed.
+        if (auditStore.isConfigured())
+            auditStore.persistPolicySnapshot(result, configuration);
         return new ResolvedConnection(result, configuration);
     }
 
@@ -185,7 +198,11 @@ public final class Fe01204AuthenticationProvider extends AbstractAuthenticationP
                     ConnectionCatalog.from(settings.getCatalogPath()),
                     Fe01204AuditStore.withinRoot(settings.getRuntimeRoot(),
                             settings.getAuditPath()),
-                    Fe01204CompanionMonitor.start(settings));
+                    Fe01204CompanionMonitor.start(settings),
+                    settings.getAuditFaultGenerationPath() == null
+                            ? () -> null
+                            : new Fe01204AuditStartFaultInjector(
+                                    settings.getAuditFaultGenerationPath()));
         }
         catch (Exception exception) {
             // Guacamole must still be able to instantiate the extension
@@ -200,18 +217,22 @@ public final class Fe01204AuthenticationProvider extends AbstractAuthenticationP
         private final ConnectionCatalog catalog;
         private final Fe01204AuditStore auditStore;
         private final Fe01204CompanionMonitor monitor;
+        private final Fe01204AuditStartFault auditStartFault;
 
         private RuntimeDependencies(Fe01204LeaseRedeemer redeemer,
                 ConnectionCatalog catalog, Fe01204AuditStore auditStore,
-                Fe01204CompanionMonitor monitor) {
+                Fe01204CompanionMonitor monitor,
+                Fe01204AuditStartFault auditStartFault) {
             this.redeemer = redeemer;
             this.catalog = catalog;
             this.auditStore = auditStore;
             this.monitor = monitor;
+            this.auditStartFault = auditStartFault;
         }
 
         private static RuntimeDependencies unavailable() {
-            return new RuntimeDependencies(null, null, Fe01204AuditStore.unavailable(), null);
+            return new RuntimeDependencies(null, null, Fe01204AuditStore.unavailable(), null,
+                    () -> null);
         }
     }
 

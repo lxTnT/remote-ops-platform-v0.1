@@ -47,11 +47,11 @@ LOCAL_FIELDS = (
 POC_PROVIDER = "org.apache.guacamole.remoteops.poc.Fe01204AuthenticationProvider"
 POC_CLASS_PREFIX = "org/apache/guacamole/remoteops/poc/"
 POC_JAR_RELATIVE = Path("runtime/extension/remote-ops-fe012-04-poc.jar")
-POC_PROJECT_NAME = "remote-ops-fe012-04-poc-v0-5-5-rc2"
-POC_VOLUME_NAME = "remote-ops-fe012-04-poc-v0-5-5-rc2-mysql-data"
+POC_PROJECT_NAME = "remote-ops-fe012-04-poc-v0-5-5-rc3"
+POC_VOLUME_NAME = "remote-ops-fe012-04-poc-v0-5-5-rc3-mysql-data"
 POC_INGRESS_NAMES = {
-    "companion": "remote-ops-fe012-04-poc-v0-5-5-rc2-companion-ingress",
-    "guacamole": "remote-ops-fe012-04-poc-v0-5-5-rc2-guacamole-ingress",
+    "companion": "remote-ops-fe012-04-poc-v0-5-5-rc3-companion-ingress",
+    "guacamole": "remote-ops-fe012-04-poc-v0-5-5-rc3-guacamole-ingress",
 }
 POC_SCHEMA_RELATIVE = Path("schema/guacamole-auth-jdbc-mysql-1.6.0.sql")
 POC_RUNTIME_GATE_RELATIVE = Path("tools/validate-package-runtime.ps1")
@@ -189,9 +189,9 @@ def validate_env_example(path: Path) -> dict[str, str]:
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
             raise ValidationError(f"{digest_key} is not a fixed SHA-256 digest")
     if values.get("FE012_04_POC_COMPOSE_PROJECT_NAME") != POC_PROJECT_NAME:
-        raise ValidationError(".env.example must use the v0.5.5-rc2 isolated Compose project name")
-    if values.get("FE012_04_POC_COMPANION_IMAGE") != "remote-ops-fe012-04-poc-companion:v0.5.5-rc2":
-        raise ValidationError(".env.example must use the v0.5.5-rc2 companion image tag")
+        raise ValidationError(".env.example must use the v0.5.5-rc3 isolated Compose project name")
+    if values.get("FE012_04_POC_COMPANION_IMAGE") != "remote-ops-fe012-04-poc-companion:v0.5.5-rc3":
+        raise ValidationError(".env.example must use the v0.5.5-rc3 companion image tag")
     if FORMAL_MATERIAL_RE.search(text):
         raise ValidationError(".env.example references formal P2-003 material")
     if re.search(r"(?i)(POC-FIXTURE|synthetic\.invalid|CHANGE-ME)", text):
@@ -423,7 +423,7 @@ def validate_compose(compose_path: Path) -> None:
     ):
         raise ValidationError("fresh MySQL volume must mount the locked schema read-only")
     if f"name: {POC_VOLUME_NAME}" not in compose:
-        raise ValidationError("MySQL volume must use the new v0.5.5-rc2 isolated name")
+        raise ValidationError("MySQL volume must use the new v0.5.5-rc3 isolated name")
     schema_path = compose_path.parent / POC_SCHEMA_RELATIVE
     if not schema_path.is_file():
         raise ValidationError("locked Guacamole 1.6 schema is missing beside Compose")
@@ -434,6 +434,7 @@ def validate_compose(compose_path: Path) -> None:
         "REMOTE_OPS_FE01204_POC_CATALOG_PATH",
         "REMOTE_OPS_FE01204_POC_AUDIT_PATH",
         "REMOTE_OPS_FE01204_POC_TRANSFER_ROOT",
+        "REMOTE_OPS_FE01204_POC_AUDIT_FAULT_GENERATION",
         "REMOTE_OPS_FE01204_POC_REDEEM_ENDPOINT",
         "REMOTE_OPS_FE01204_POC_REDEEM_CA",
         "REMOTE_OPS_FE01204_POC_STATUS_ENDPOINT",
@@ -468,6 +469,17 @@ def validate_compose(compose_path: Path) -> None:
         raise ValidationError("Guacamole host binding must target internal HTTPS port 8443")
     if re.search(r"127\.0\.0\.1:[^\n]*:8080", compose):
         raise ValidationError("plain HTTP Guacamole host binding is forbidden")
+    if not re.search(
+        r"REMOTE_OPS_FE01204_POC_AUDIT_FAULT_GENERATION:\s*/poc-runtime/audit-fault/generation",
+        guacamole,
+    ):
+        raise ValidationError("Guacamole audit-fault generation environment is missing")
+    if not re.search(
+        r"source:\s*\$\{FE012_04_POC_AUDIT_FAULT_HOST_PATH:\?set FE012_04_POC_AUDIT_FAULT_HOST_PATH\}\s*\n"
+        r"\s*target:\s*/poc-runtime/audit-fault\s*\n\s*read_only:\s*true\s*\n\s*bind:\s*\n\s*create_host_path:\s*false",
+        guacamole,
+    ):
+        raise ValidationError("Guacamole audit-fault control must be a read-only narrow bind")
     if not re.search(
         r"target:\s*/poc-runtime/ca/guacamole-key\.pem\s*\n\s*read_only:\s*true",
         compose,
@@ -572,14 +584,33 @@ def validate_runtime(runtime_root: Path) -> tuple[Path, str]:
         raise ValidationError("runtime RDP host is synthetic or loopback")
     transfer = ensure_within(runtime_root, runtime_root / "transfer", "transfer root")
     audit = ensure_within(runtime_root, runtime_root / "audit", "audit root")
+    audit_fault = ensure_within(runtime_root, runtime_root / "audit-fault", "audit fault root")
     ca = ensure_within(runtime_root, runtime_root / "ca", "CA root")
-    for directory, label in ((transfer, "transfer root"), (audit, "audit root"), (ca, "CA root")):
+    for directory, label in (
+        (transfer, "transfer root"),
+        (audit, "audit root"),
+        (audit_fault, "audit fault root"),
+        (ca, "CA root"),
+    ):
         if not directory.is_dir():
             raise ValidationError(f"{label} is not a directory")
     if os.name != "nt":
         transfer_stat = transfer.stat()
         if stat.S_IMODE(transfer_stat.st_mode) != 0o555 or transfer_stat.st_uid != 0:
             raise ValidationError("transfer root must be root-owned mode 0555")
+        audit_fault_stat = audit_fault.stat()
+        if stat.S_IMODE(audit_fault_stat.st_mode) != 0o555 or audit_fault_stat.st_uid != 0:
+            raise ValidationError("audit fault root must be root-owned mode 0555")
+        marker = audit_fault / "generation"
+        if marker.exists():
+            if marker.is_symlink() or not marker.is_file():
+                raise ValidationError("audit fault generation marker is not a regular file")
+            marker_value = read_utf8(marker, strict_lines=True).strip()
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", marker_value):
+                raise ValidationError("audit fault generation marker is invalid")
+            marker_stat = marker.stat()
+            if stat.S_IMODE(marker_stat.st_mode) != 0o644 or marker_stat.st_uid != 0:
+                raise ValidationError("audit fault generation marker must be root-owned mode 0644")
         if stat.S_IMODE((runtime_root / "catalog/connection-catalog.properties").stat().st_mode) != 0o400:
             raise ValidationError("catalog must be mode 0400")
         for key_name in ("companion-key.pem", "guacamole-key.pem"):
@@ -633,6 +664,7 @@ def validate_package_runtime(package_root: Path) -> Path:
         "secrets": {".keep"},
         "ca": {".keep", "README.txt"},
         "audit": {".keep"},
+        "audit-fault": {".keep", "README.txt"},
         "transfer": {".keep"},
         "input": {".keep", "README.txt"},
         "extension": {"remote-ops-fe012-04-poc.jar"},
@@ -669,6 +701,8 @@ def validate_jar(jar_path: Path, source_commit: str) -> None:
         f"{POC_CLASS_PREFIX}Fe01204TransferDirectoryGuard.class",
         f"{POC_CLASS_PREFIX}Fe01204JsonCodec.class",
         f"{POC_CLASS_PREFIX}Fe01204TransferDiagnostics.class",
+        f"{POC_CLASS_PREFIX}Fe01204AuditStartFault.class",
+        f"{POC_CLASS_PREFIX}Fe01204AuditStartFaultInjector.class",
     }
     try:
         with zipfile.ZipFile(jar_path) as jar:
@@ -706,8 +740,8 @@ def validate_images(package_root: Path) -> None:
         if not re.fullmatch(r"[a-z0-9-]+", key) or not value or key in values:
             raise ValidationError(f"invalid or duplicate IMAGE-MANIFEST key: {key}")
         values[key] = value
-    if values.get("format") != "fe012-04-poc-image-manifest-v0.5.5-rc2":
-        raise ValidationError("IMAGE-MANIFEST format is not v0.5.5-rc2")
+    if values.get("format") != "fe012-04-poc-image-manifest-v0.5.5-rc3":
+        raise ValidationError("IMAGE-MANIFEST format is not v0.5.5-rc3")
     if values.get("archive-format") != "canonical-docker-save-v1":
         raise ValidationError("runtime image archive format is not canonical-docker-save-v1")
     if f"runtime-image-count={values.get('runtime-image-count', '')}" != runtime_image_count_contract:
@@ -938,12 +972,13 @@ def validate_package(package_root: Path) -> tuple[Path, str]:
         "schema/guacamole-auth-jdbc-mysql-1.6.0.sql",
         "COMPANY-AI-EXECUTION-PROMPT.md",
         "scripts/assert-runtime-ingress.sh",
+        "scripts/arm-audit-fault.sh",
         "scripts/smoke-runtime-assembly.sh",
         "scripts/smoke-rest-tree.sh",
         "images/remote-ops-fe012-04-poc-images.tar",
     ):
         if not (package_root / required).is_file():
-            raise ValidationError(f"required v0.5.5-rc2 package entry is missing: {required}")
+            raise ValidationError(f"required v0.5.5-rc3 package entry is missing: {required}")
     runtime_gate = read_utf8(package_root / POC_RUNTIME_GATE_RELATIVE, strict_lines=True)
     for marker in (
         "Expand-Archive",

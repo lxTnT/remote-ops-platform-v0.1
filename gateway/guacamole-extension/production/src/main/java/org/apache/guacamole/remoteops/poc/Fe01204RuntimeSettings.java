@@ -39,6 +39,8 @@ public final class Fe01204RuntimeSettings {
             "remoteops.fe01204.poc.status.endpoint";
     private static final String POLL_MILLIS_PROPERTY =
             "remoteops.fe01204.poc.status.poll.millis";
+    private static final String AUDIT_FAULT_GENERATION_PROPERTY =
+            "remoteops.fe01204.poc.audit.fault.generation";
 
     private final Path runtimeRoot;
     private final Path catalogPath;
@@ -50,10 +52,12 @@ public final class Fe01204RuntimeSettings {
     private final Path redeemCaPath;
     private final URL statusEndpoint;
     private final long statusPollMillis;
+    private final Path auditFaultGenerationPath;
 
     private Fe01204RuntimeSettings(Path runtimeRoot, Path catalogPath, Path auditPath,
             Path transferRoot, URL redeemEndpoint, String redeemSecret, Path redeemCaPath,
-            URL statusEndpoint, long statusPollMillis, String activitySecret) {
+            URL statusEndpoint, long statusPollMillis, String activitySecret,
+            Path auditFaultGenerationPath) {
         this.runtimeRoot = runtimeRoot;
         this.catalogPath = catalogPath;
         this.auditPath = auditPath;
@@ -64,6 +68,7 @@ public final class Fe01204RuntimeSettings {
         this.redeemCaPath = redeemCaPath;
         this.statusEndpoint = statusEndpoint;
         this.statusPollMillis = statusPollMillis;
+        this.auditFaultGenerationPath = auditFaultGenerationPath;
     }
 
     /** Load only from explicit JVM properties or environment variables. */
@@ -83,6 +88,8 @@ public final class Fe01204RuntimeSettings {
                 "REMOTE_OPS_FE01204_POC_STATUS_ENDPOINT");
         String pollValue = setting(POLL_MILLIS_PROPERTY,
                 "REMOTE_OPS_FE01204_POC_STATUS_POLL_MILLIS");
+        String auditFaultValue = setting(AUDIT_FAULT_GENERATION_PROPERTY,
+                "REMOTE_OPS_FE01204_POC_AUDIT_FAULT_GENERATION");
 
         String rootRequired = required(rootValue, "POC runtime root");
         Path root = realDirectory(Paths.get(rootRequired), "POC runtime root");
@@ -106,6 +113,12 @@ public final class Fe01204RuntimeSettings {
 
         long pollMillis = parsePollMillis(pollValue);
 
+        Path auditFaultGeneration = null;
+        if (auditFaultValue != null && !auditFaultValue.trim().isEmpty())
+            auditFaultGeneration = containedPath(root,
+                    required(auditFaultValue, "POC audit fault generation"),
+                    "POC audit fault generation");
+
         String requiredSecret = required(secret, "POC redeem secret");
         rejectControls(requiredSecret, "POC redeem secret");
         String requiredActivitySecret = required(activitySecret, "POC activity secret");
@@ -114,7 +127,8 @@ public final class Fe01204RuntimeSettings {
         Path ca = containedExistingPath(root, required(caValue, "POC redeem CA"),
                 "POC redeem CA");
         return new Fe01204RuntimeSettings(root, catalog, audit, transferRoot, endpoint,
-                requiredSecret, ca, status, pollMillis, requiredActivitySecret);
+                requiredSecret, ca, status, pollMillis, requiredActivitySecret,
+                auditFaultGeneration);
     }
 
     public Path getRuntimeRoot() {
@@ -157,6 +171,11 @@ public final class Fe01204RuntimeSettings {
 
     public long getStatusPollMillis() {
         return statusPollMillis;
+    }
+
+    /** Optional read-only POC audit-fault generation marker. */
+    public Path getAuditFaultGenerationPath() {
+        return auditFaultGenerationPath;
     }
 
     private static String setting(String property, String environment) {

@@ -43,8 +43,8 @@ docker inspect "${guacd_id}" >"${guacd_inspect}" 2>"${compose_error}" \
 python3 "${ROOT_DIR}/tools/validate_guacd_mounts.py" \
   --inspect "${guacd_inspect}" \
   --transfer-source "${transfer_source}" \
-  --expected-network remote-ops-fe012-04-poc-v0-5-5-rc2-guac-backend \
-  --expected-network remote-ops-fe012-04-poc-v0-5-5-rc2-rdp-egress \
+  --expected-network remote-ops-fe012-04-poc-v0-5-5-rc3-guac-backend \
+  --expected-network remote-ops-fe012-04-poc-v0-5-5-rc3-rdp-egress \
   || fail 'guacd mount or hardening contract is not exact'
 
 # Docker inspect confirms the mount shape, while this real container probe

@@ -52,6 +52,8 @@ public final class Fe01204RuntimeSettingsTest {
     private static final String ACTIVITY_SECRET_PROPERTY =
             "remoteops.fe01204.poc.activity.secret";
     private static final String CA_PROPERTY = "remoteops.fe01204.poc.redeem.ca";
+    private static final String AUDIT_FAULT_GENERATION_PROPERTY =
+            "remoteops.fe01204.poc.audit.fault.generation";
 
     @Test
     public void noArgumentProviderLoadsCatalogAndResolvesThroughCompanionEndpoint()
@@ -93,6 +95,7 @@ public final class Fe01204RuntimeSettingsTest {
                     + "\"launchReference\":\"launch-redacted\","
                     + "\"operation\":\"INITIAL_REDEEM\","
                     + "\"expiresAt\":\"" + Instant.now().plusSeconds(60) + "\","
+                    + "\"policy\":\"UPLOAD_ONLY\","
                     + "\"uploadEnabled\":true,\"downloadEnabled\":false,"
                     + "\"driveName\":\"RemoteOps\","
                     + "\"drivePath\":\"/transfer/0123456789abcdef0123456789abcdef\","
@@ -126,6 +129,17 @@ public final class Fe01204RuntimeSettingsTest {
             Assert.assertTrue(context instanceof Fe01204UserContext);
             Assert.assertTrue(context.getConnectionDirectory().get("conn-01")
                     instanceof Fe01204Connection);
+            GuacamoleConfiguration resolved = configurations.get("conn-01");
+            Assert.assertEquals("true", resolved.getParameter("enable-drive"));
+            Assert.assertEquals("false", resolved.getParameter("disable-upload"));
+            Assert.assertEquals("true", resolved.getParameter("disable-download"));
+            String audit = new String(Files.readAllBytes(root.resolve("audit.jsonl")),
+                    StandardCharsets.UTF_8);
+            Assert.assertEquals(1, countOccurrences(audit, "\"event\":\"POLICY_SNAPSHOT\""));
+            Assert.assertTrue(audit.contains("\"policy\":\"UPLOAD_ONLY\""));
+            Assert.assertFalse(audit.contains("lease-redacted"));
+            Assert.assertFalse(audit.contains("/transfer/"));
+            Assert.assertFalse(audit.contains("RemoteOps"));
             Assert.assertEquals("Bearer poc-secret", authorization.get());
             Assert.assertTrue(request.get().contains("ticket-redacted"));
             Assert.assertTrue(request.get().contains("session-redacted"));
@@ -258,6 +272,16 @@ public final class Fe01204RuntimeSettingsTest {
         System.clearProperty(key);
     }
 
+    private static int countOccurrences(String value, String needle) {
+        int count = 0;
+        int offset = 0;
+        while ((offset = value.indexOf(needle, offset)) >= 0) {
+            count++;
+            offset += needle.length();
+        }
+        return count;
+    }
+
     private static void clearAll() {
         clear(ROOT_PROPERTY);
         clear(CATALOG_PROPERTY);
@@ -267,6 +291,7 @@ public final class Fe01204RuntimeSettingsTest {
         clear(SECRET_PROPERTY);
         clear(ACTIVITY_SECRET_PROPERTY);
         clear(CA_PROPERTY);
+        clear(AUDIT_FAULT_GENERATION_PROPERTY);
     }
 
     private static void deleteTree(Path root) throws IOException {

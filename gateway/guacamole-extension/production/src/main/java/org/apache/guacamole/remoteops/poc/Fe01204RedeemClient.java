@@ -79,29 +79,35 @@ public final class Fe01204RedeemClient implements Fe01204LeaseRedeemer {
 
     static Fe01204RedeemResult parseResult(String response, Path transferRoot)
             throws IOException {
-        Map<String, String> fields;
+        Map<String, Fe01204JsonCodec.JsonValue> typedFields;
         try {
-            fields = Fe01204JsonCodec.parseObject(response);
+            typedFields = Fe01204JsonCodec.parseTypedObject(response);
         }
         catch (IllegalArgumentException exception) {
             throw new IOException("POC redeem response is invalid JSON", exception);
         }
-        String connectionId = required(first(fields, "connectionId", "connection_id"),
+        String connectionId = required(firstString(typedFields, "connectionId", "connection_id"),
                 "connection id");
-        String leaseId = required(first(fields, "leaseId", "lease_id"), "lease id");
-        String launchReference = required(first(fields, "launchReference", "launch_reference"),
+        String leaseId = required(firstString(typedFields, "leaseId", "lease_id"), "lease id");
+        String launchReference = required(firstString(typedFields,
+                "launchReference", "launch_reference"),
                 "launch reference");
-        String operation = required(fields.get("operation"), "operation");
-        String expiresAt = required(first(fields, "expiresAt", "expires_at"), "expiry");
-        String driveName = required(first(fields, "driveName", "drive_name"), "drive name");
-        String drivePath = required(first(fields, "drivePath", "drive_path"), "drive path");
-        boolean upload = booleanField(fields, "uploadEnabled", "upload_enabled");
-        boolean download = booleanField(fields, "downloadEnabled", "download_enabled");
-        boolean createPath = booleanField(fields, "createDrivePath", "create_drive_path");
+        String operation = required(stringField(typedFields, "operation"), "operation");
+        String expiresAt = required(firstString(typedFields, "expiresAt", "expires_at"),
+                "expiry");
+        String policy = required(stringField(typedFields, "policy"), "policy");
+        String driveName = required(firstString(typedFields, "driveName", "drive_name"),
+                "drive name");
+        String drivePath = required(firstString(typedFields, "drivePath", "drive_path"),
+                "drive path");
+        boolean upload = booleanField(typedFields, "uploadEnabled", "upload_enabled");
+        boolean download = booleanField(typedFields, "downloadEnabled", "download_enabled");
+        boolean createPath = booleanField(typedFields, "createDrivePath", "create_drive_path");
         Fe01204TransferDirectoryGuard.validate(transferRoot, drivePath);
         try {
             return new Fe01204RedeemResult(connectionId, leaseId, launchReference, operation,
                     Instant.parse(expiresAt),
+                    policy,
                     new Fe01204DrivePolicy(upload, download, driveName, drivePath, createPath));
         }
         catch (RuntimeException exception) {
@@ -131,18 +137,30 @@ public final class Fe01204RedeemClient implements Fe01204LeaseRedeemer {
         }
     }
 
-    private static boolean booleanField(Map<String, String> fields, String... names)
+    private static boolean booleanField(
+            Map<String, Fe01204JsonCodec.JsonValue> fields, String... names)
             throws IOException {
-        String value = first(fields, names);
-        if (value == null || !("true".equalsIgnoreCase(value)
-                || "false".equalsIgnoreCase(value)))
+        Fe01204JsonCodec.JsonValue value = firstValue(fields, names);
+        if (value == null || !value.isBoolean())
             throw new IOException("POC redeem response boolean is invalid");
-        return Boolean.parseBoolean(value);
+        return Boolean.parseBoolean(value.asText());
     }
 
-    private static String first(Map<String, String> fields, String... names) {
+    private static String stringField(
+            Map<String, Fe01204JsonCodec.JsonValue> fields, String name) {
+        return firstString(fields, name);
+    }
+
+    private static String firstString(
+            Map<String, Fe01204JsonCodec.JsonValue> fields, String... names) {
+        Fe01204JsonCodec.JsonValue value = firstValue(fields, names);
+        return value != null && value.isString() ? value.asText() : null;
+    }
+
+    private static Fe01204JsonCodec.JsonValue firstValue(
+            Map<String, Fe01204JsonCodec.JsonValue> fields, String... names) {
         for (String name : names) {
-            String value = fields.get(name);
+            Fe01204JsonCodec.JsonValue value = fields.get(name);
             if (value != null)
                 return value;
         }

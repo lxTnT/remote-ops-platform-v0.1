@@ -75,6 +75,7 @@ final class Fe01204TransferInterpreter {
     private final int metadataTerminalCapacity;
     private final long metadataTerminalTtlNanos;
     private final Fe01204TransferDiagnostics.Sink diagnostics;
+    private final Fe01204AuditStartFault auditStartFault;
     private final Object gate = new Object();
 
     Fe01204TransferInterpreter(Fe01204DrivePolicy policy,
@@ -96,9 +97,19 @@ final class Fe01204TransferInterpreter {
             Fe01204TransferEventBridge eventBridge, String leaseId, String operatorId,
             LongSupplier clockNanos, int metadataTerminalCapacity,
             long metadataTerminalTtlNanos, Fe01204TransferDiagnostics.Sink diagnostics) {
+        this(policy, eventBridge, leaseId, operatorId, clockNanos, metadataTerminalCapacity,
+                metadataTerminalTtlNanos, diagnostics, () -> null);
+    }
+
+    Fe01204TransferInterpreter(Fe01204DrivePolicy policy,
+            Fe01204TransferEventBridge eventBridge, String leaseId, String operatorId,
+            LongSupplier clockNanos, int metadataTerminalCapacity,
+            long metadataTerminalTtlNanos, Fe01204TransferDiagnostics.Sink diagnostics,
+            Fe01204AuditStartFault auditStartFault) {
         if (policy == null || eventBridge == null || leaseId == null || operatorId == null)
             throw new IllegalArgumentException("POC transfer protocol arguments are required");
-        if (clockNanos == null || diagnostics == null || metadataTerminalCapacity < 1
+        if (clockNanos == null || diagnostics == null || auditStartFault == null
+                || metadataTerminalCapacity < 1
                 || metadataTerminalTtlNanos < 1L)
             throw new IllegalArgumentException("POC metadata terminal bounds are required");
         this.policy = policy;
@@ -109,6 +120,7 @@ final class Fe01204TransferInterpreter {
         this.metadataTerminalCapacity = metadataTerminalCapacity;
         this.metadataTerminalTtlNanos = metadataTerminalTtlNanos;
         this.diagnostics = diagnostics;
+        this.auditStartFault = auditStartFault;
     }
 
     boolean observeClient(Fe01204TransferSocket socket, GuacamoleInstruction instruction)
@@ -150,8 +162,8 @@ final class Fe01204TransferInterpreter {
             requireArgumentsExact(args, 2, "blob");
             String stream = streamId(args.get(0));
             if (isMetadataTerminal(socket, stream)
-                    || isTransferTerminal(socket,
-                    Fe01204TransferEventBridge.Direction.UPLOAD, stream)) {
+                    || (!hasMetadata(socket, stream) && isTransferTerminal(socket,
+                    Fe01204TransferEventBridge.Direction.UPLOAD, stream))) {
                 emitLateStreamDiagnostic("CLIENT", socket, instruction);
                 return false;
             }
@@ -168,8 +180,8 @@ final class Fe01204TransferInterpreter {
             requireArgumentsExact(args, 1, "end");
             String stream = streamId(args.get(0));
             if (isMetadataTerminal(socket, stream)
-                    || isTransferTerminal(socket,
-                    Fe01204TransferEventBridge.Direction.UPLOAD, stream)) {
+                    || (!hasMetadata(socket, stream) && isTransferTerminal(socket,
+                    Fe01204TransferEventBridge.Direction.UPLOAD, stream))) {
                 emitLateStreamDiagnostic("CLIENT", socket, instruction);
                 return false;
             }
@@ -184,7 +196,8 @@ final class Fe01204TransferInterpreter {
             requireArgumentsExact(args, 3, "ack");
             String stream = streamId(args.get(0));
             int status = parseStatus(args.get(2), "ack code");
-            if (hasBlockingTransferTerminal(socket, stream)) {
+            if (hasBlockingTransferTerminal(socket, stream)
+                    && !hasMetadata(socket, stream)) {
                 emitLateStreamDiagnostic("CLIENT", socket, instruction);
                 return false;
             }
@@ -248,8 +261,8 @@ final class Fe01204TransferInterpreter {
             requireArgumentsExact(args, 2, "blob");
             String stream = streamId(args.get(0));
             if (isMetadataTerminal(socket, stream)
-                    || isTransferTerminal(socket,
-                    Fe01204TransferEventBridge.Direction.DOWNLOAD, stream)) {
+                    || (!hasMetadata(socket, stream) && isTransferTerminal(socket,
+                    Fe01204TransferEventBridge.Direction.DOWNLOAD, stream))) {
                 emitLateStreamDiagnostic("SERVER", socket, instruction);
                 return false;
             }
@@ -266,8 +279,8 @@ final class Fe01204TransferInterpreter {
             requireArgumentsExact(args, 1, "end");
             String stream = streamId(args.get(0));
             if (isMetadataTerminal(socket, stream)
-                    || isTransferTerminal(socket,
-                    Fe01204TransferEventBridge.Direction.DOWNLOAD, stream)) {
+                    || (!hasMetadata(socket, stream) && isTransferTerminal(socket,
+                    Fe01204TransferEventBridge.Direction.DOWNLOAD, stream))) {
                 emitLateStreamDiagnostic("SERVER", socket, instruction);
                 return false;
             }
@@ -282,7 +295,8 @@ final class Fe01204TransferInterpreter {
             requireArgumentsExact(args, 3, "ack");
             String stream = streamId(args.get(0));
             int status = parseStatus(args.get(2), "ack code");
-            if (hasBlockingTransferTerminal(socket, stream)) {
+            if (hasBlockingTransferTerminal(socket, stream)
+                    && !hasMetadata(socket, stream)) {
                 emitLateStreamDiagnostic("SERVER", socket, instruction);
                 return false;
             }
@@ -325,7 +339,8 @@ final class Fe01204TransferInterpreter {
         else {
             String stream = streamId(args.get(0));
             int status = parseStatus(args.get(2), "error code");
-            if (hasBlockingTransferTerminal(socket, stream)) {
+            if (hasBlockingTransferTerminal(socket, stream)
+                    && !hasMetadata(socket, stream)) {
                 emitLateStreamDiagnostic("ERROR", socket,
                         new GuacamoleInstruction("error", args.get(0), args.get(1), args.get(2)));
                 return false;
@@ -479,7 +494,14 @@ final class Fe01204TransferInterpreter {
             String objectId, String filename, String opcode) throws GuacamoleException {
         String stream = streamId(streamValue);
         String object = objectId == null ? null : objectId(objectId);
-        String safeFilename = validateFilename(filename);
+        // A browser put names the remote object path in the filename slot.
+        // Resolve the path only for the upload opcode, retaining the
+        // irreversible leaf for the audit context.  The legacy file opcode
+        // carries a leaf name and remains subject to the strict leaf-only
+        // contract.
+        String safeFilename = direction == Fe01204TransferEventBridge.Direction.UPLOAD
+                && "put".equals(opcode) ? safeUploadFilename(filename)
+                : validateFilename(filename);
         Fe01204TransferEventBridge.EventContext context = context(direction, stream, safeFilename);
         TransferState state = new TransferState(key(socket, direction, stream), socket, direction,
                 stream, object, context);
@@ -500,10 +522,34 @@ final class Fe01204TransferInterpreter {
                     rejectTransfer(socket, direction, stream, "FILE_TRANSFER_DIRECTION_DISABLED");
                     return false;
                 }
-                if (hasMetadata(socket, stream))
-                    throw new GuacamoleException("FILE_TRANSFER_STREAM_BUSY");
-                if (hasDirection(direction))
-                    throw new GuacamoleException("FILE_TRANSFER_DIRECTION_BUSY");
+                if (hasMetadata(socket, stream)) {
+                    rejectTransfer(socket, direction, stream, "FILE_TRANSFER_STREAM_BUSY");
+                    return false;
+                }
+                if (hasDirection(direction)) {
+                    rejectTransfer(socket, direction, stream, "FILE_TRANSFER_DIRECTION_BUSY");
+                    return false;
+                }
+                try {
+                    // The POC fault seam is read-only and deterministic. It
+                    // executes before the real audit call so an injected
+                    // failure never creates a misleading START record.
+                    String generationDigest = auditStartFault.consumeGeneration();
+                    if (generationDigest != null) {
+                        Fe01204TransferDiagnostics.emitAuditStartFailure(
+                                diagnostics, generationDigest);
+                        rememberTransferTerminal(socket, direction, stream);
+                        socket.sendAbort(direction, stream, "AUDIT_START_FAILURE_INJECTED");
+                        return false;
+                    }
+                }
+                catch (Exception exception) {
+                    // An invalid/unavailable fault control is itself a
+                    // fail-closed per-stream refusal, never a tunnel error.
+                    rememberTransferTerminal(socket, direction, stream);
+                    socket.sendAbort(direction, stream, "AUDIT_START_FAULT_CONTROL_INVALID");
+                    return false;
+                }
                 try {
                     // Audit start is fail-closed and happens before the decorator
                     // forwards the first file instruction to guacd.
@@ -1021,6 +1067,37 @@ final class Fe01204TransferInterpreter {
         return leaf;
     }
 
+    /**
+     * Resolve an upload object path to the safe leaf used by the local
+     * transfer context.  Guacamole emits one or more leading slash markers
+     * for the virtual-drive root; those markers are not filesystem input.
+     * Every remaining segment is validated so an internal empty segment or
+     * traversal component cannot be smuggled into the guacd drive.
+     */
+    private static String safeUploadFilename(String objectPath) throws GuacamoleException {
+        if (objectPath == null || objectPath.length() == 0 || objectPath.length() > 4096)
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        if (objectPath.indexOf('\\') >= 0 || objectPath.indexOf('\0') >= 0)
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        int first = 0;
+        while (first < objectPath.length() && objectPath.charAt(first) == '/')
+            first++;
+        if (first == objectPath.length())
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        String[] segments = objectPath.substring(first).split("/", -1);
+        String leaf = null;
+        for (String segment : segments) {
+            validatePathSegment(segment, "FILE_TRANSFER_FILENAME_INVALID");
+            leaf = segment;
+        }
+        if (leaf == null)
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        // validateFilename retains the stricter historical leaf rules (for
+        // example rejecting a double-dot filename and Windows device names).
+        validateFilename(leaf);
+        return leaf;
+    }
+
     private static void validateMetadataPath(String path) throws GuacamoleException {
         if (path == null || path.length() == 0 || path.length() > 4096)
             throw new GuacamoleException("FILE_TRANSFER_METADATA_PATH_INVALID");
@@ -1052,6 +1129,16 @@ final class Fe01204TransferInterpreter {
                     || character == '>' || character == '|')
                 throw new GuacamoleException(error);
         }
+        String base = segment;
+        int dot = base.indexOf('.');
+        if (dot >= 0)
+            base = base.substring(0, dot);
+        base = base.replaceAll("[ .]+$", "");
+        String upper = base.toUpperCase(Locale.ROOT);
+        if ("CON".equals(upper) || "PRN".equals(upper) || "AUX".equals(upper)
+                || "NUL".equals(upper) || upper.matches("COM[1-9]")
+                || upper.matches("LPT[1-9]"))
+            throw new GuacamoleException(error);
     }
 
     private void failState(TransferState state, String reason) {
