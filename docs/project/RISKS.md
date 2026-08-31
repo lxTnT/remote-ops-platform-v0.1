@@ -278,4 +278,6 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
   过宽则可能引入路径穿越；BUSY 抛异常会扩大为整个 RDP 中断；`enabled` 同时被理解为开关启用和传输
   启用会导致应急操作反向；无确定性注入则审计 fail-closed 无法复验。04H 通过安全路径规范、逐流
   abort、显式 `killSwitchEnabled`/`transferEnabled`、generation 一次性注入及租约冻结策略快照收口。
-  方向策略当前只有症状，禁止在缺少同一 fresh lease 的参数与时序证据时盲改映射。
+  方向策略当前只有症状，禁止在缺少同一 fresh lease 的参数与时序证据时盲改映射。实现已合入本地
+  `main` 并通过本机门禁与 Spec/Standards 复审；唯一 rc3 ZIP、Delivery review 和公司真实 Guacamole/
+  Windows RDP 证据仍为 PENDING，不能关闭本风险，FE012-05 继续阻断。

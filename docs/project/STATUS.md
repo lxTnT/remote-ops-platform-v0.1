@@ -1,9 +1,9 @@
 # 项目状态
 
 更新时间：2026-09-01
-总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04G_RC2_COMPANY_FAIL / FE012-04H_SCOPE_FROZEN / IMPLEMENTATION_NOT_STARTED / RC3_REQUIRED / COMPANY_PENDING / NON-DELIVERY / FE012-05_BLOCKED
+总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04G_RC2_COMPANY_FAIL / FE012-04H_LOCAL_IMPLEMENTED / REVIEW_PASS / LOCAL_GATES_PASS / RC3_BUILD_PENDING / COMPANY_PENDING / NON-DELIVERY / FE012-05_BLOCKED
 当前阶段：FE-012 内部试用资源配置、新鲜度/到期释放与租约级文件传输；FE-010 继续 deferred / POC_BLOCKED
-健康度：黄色（资源配置、状态新鲜度、断开重连刷新和到期安全释放已本机实现；rc2 已在公司证明外来协议流误杀修复有效，但因上传路径、逐流 BUSY、紧急开关语义和审计故障注入缺口仍 FAIL；04H 已冻结 rc3 范围，尚未实现）
+健康度：黄色（资源配置、状态新鲜度、断开重连刷新和到期安全释放已本机实现；rc2 已在公司证明外来协议流误杀修复有效，但因上传路径、逐流 BUSY、紧急开关语义和审计故障注入缺口仍 FAIL；04H 代码实现和本机门禁已完成并通过双轴复审，rc3 尚未组包，公司验证仍待执行）
 
 FE-012 已按 D-089/ADR-0066 冻结为下一个累计试用包：管理员资源配置闭环、页面状态新鲜度、
 DISCONNECTED 重连前按需 Proxmox 刷新、活动 RDP 到期自动受控撤销、安全完成后自动复用，以及
@@ -104,8 +104,11 @@ stat/create/remove、Compose/Shell/PowerShell 和 diff-check 均通过。首轮 
 复验也确认该原始 tunnel 终止缺陷已关闭，同时真实下载、清理、租约隔离与 NLA 通过；但 rc2 最终
 `POC_RESULT=FAIL`，暴露上传路径名被拒绝、BUSY 异常杀 tunnel、紧急开关 API 字段语义反转及缺少
 确定性审计故障注入。方向策略目前只确认症状，现场 JSONL 时序不足以支持根因结论。D-092/
-FE-012-04H 已冻结 rc3 的修复、诊断与完整现场矩阵，状态为 `IMPLEMENTATION_NOT_STARTED`；FE012-05
-继续阻断。
+FE-012-04H 已完成 rc3 的修复、诊断与本机门禁：`f5312c56` 初始实现与
+`966816a3` follow-up 已合入本地 `main`；Java default/POC 各 115/115、Gateway 107 passed/4 skipped、
+POC tools 与装配/runtime ingress 门禁通过，Spec/Standards 复审无 finding。唯一 `v0.5.5-rc3` 非交付
+POC 尚待从最终冻结 SHA 组包，Delivery review 与公司真实 Windows RDP/Guacamole 12 字段仍为
+`PENDING`；FE012-05 继续阻断。
 
 并行准备：FE-011 r1 公司验证已因登录页坍缩阻断；本轮按 R2 任务书修复所有无侧栏认证状态、认证标题和
 用户名输入语义，修复根 Manifest UTF-8 LF 生成与 validator 负门禁，并把尚未公司验证的 FE-009C r3 矩阵纳入
