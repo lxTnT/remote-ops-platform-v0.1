@@ -259,15 +259,15 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
   5s/15s 轮询、三失败熔断和动作后即时刷新；PVE 外部 I/O 保持事务外、刷新后事务内重新校验。
 - **R-100 / OPEN / P0 / FE01204_RUNTIME_EVIDENCE**：FE012-04 连续现场失败说明结构校验和单元测试
   不能替代真实 guacd/Guacamole/浏览器/Windows RDP 接线。v0.5.4 已证实 uid 1000 HOME 不可写；
-  现场六步协议序列已取得，但对第二成功 ACK 的异常归因与源码/包内字节码不一致。FE-012-04F
-  必须用候选 ZIP 内精确 guacd 做 uid 1000 写入探针，以有界 metadata 终态幂等和脱敏诊断缩小未知
-  指令风险，并由公司对同一 RC 字节执行 5 分钟、RDPDR、BOTH 和审计。不得用本机 PASS 关闭本风险。
+  rc1 协议实验已将误杀根因勘误为未注册 audio/clipboard 等外来流进入文件传输状态机。rc2
+  已在本机完成 R1-R4 回归和发布链门禁，但仍必须由公司对同一字节执行全新资源、真实浏览器
+  5 分钟、RDPDR、BOTH 和审计验证；不得用本机 PASS 关闭本风险。
 
-- **R-101 / MITIGATED_LOCAL / P0 / FE01204_FOREIGN_STREAM_SEMANTICS**：公司 rc1 五次真实浏览器会话证明，
-  Guacamole 伴生的 `audio`/`clipboard`/`audioinput` 等未注册流会把后续 `blob/end/ack/error`
-  误送文件传输解释器，抛 `FILE_TRANSFER_STREAM_NOT_STARTED` 并杀死 tunnel；mock 未覆盖这些指令，
-  因而不能替代真实协议回放。FE-012-04G 已按 R1-R4 让结构合法的未注册流原样转发，仅对自身注册流
-  执行策略/审计/fail-closed，并加入 client/server 真实外来流向量、四策略和终态/隔离负向回归；
-  初轮 Spec/Standards 发现审计失败逐流 abort、传输终态迟到帧、有界分帧缓冲和 stale-RC 负测缺口，
-  当前实现正在 follow-up 复审，尚不能写成最终 review PASS。POC tools/companion 静态门禁已通过，
-  完整发布链、精确 rc2 包和公司 5 分钟、RDPDR、BOTH 双向文件及 12 字段证据仍待完成，故风险暂不关闭。
+- **R-101 / MITIGATED_LOCAL / COMPANY_PENDING / P0 / FE01204_FOREIGN_STREAM_SEMANTICS**：公司 rc1 五次真实浏览器
+  会话证明，Guacamole 伴生的 `audio`/`clipboard`/`audioinput` 等未注册流会把后续
+  `blob/end/ack/error` 误送文件传输解释器，抛 `FILE_TRANSFER_STREAM_NOT_STARTED` 并杀死 tunnel；
+  mock 未覆盖这些指令，因而不能替代真实协议回放。FE-012-04G 已按 R1-R4 让结构合法的未注册流
+  原样转发，仅对自身注册流执行策略/审计/fail-closed，并加入 client/server 真实外来流向量、四策略、
+  终态/隔离、全局 kill-switch/admission 串行化和 canonical packageFiles stale-RC 全包扫描回归；
+  本机 Spec/Standards 双轴与发布链门禁通过，精确 rc2 POC 已可交公司，真实 5 分钟、RDPDR、BOTH
+  双向文件及 12 字段证据仍待取得，故风险保持 COMPANY_PENDING。
