@@ -150,6 +150,8 @@ final class Fe01204TransferDiagnostics {
         String message = failure == null ? null : failure.getMessage();
         if ("FOREIGN_OR_LATE_STREAM_DROPPED".equals(message))
             return message;
+        if ("INSTRUCTION_BUFFER_LIMIT_EXCEEDED".equals(message))
+            return message;
         if (message != null && message.matches(
                 "(?:FILE_TRANSFER|TRANSFER|GUAC_ERROR|GUAC_ACK)_[A-Z0-9_.:-]{1,80}"))
             return message;

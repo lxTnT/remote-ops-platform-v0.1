@@ -141,15 +141,16 @@ public final class Fe01204TransferProtocolRegressionTest {
                 new GuacamoleInstruction("ack", "902", "foreign ack", "19"),
                 new GuacamoleInstruction("error", "902", "foreign error", "769")
             };
+            int writesBeforeForeign = raw.writes.size();
             for (GuacamoleInstruction instruction : foreign)
                 tunnel.getSocket().getWriter().writeInstruction(instruction);
 
-            Assert.assertEquals(foreign.length, raw.writes.size() - 6);
+            Assert.assertEquals(foreign.length, raw.writes.size() - writesBeforeForeign);
             for (int index = 0; index < foreign.length; index++) {
                 Assert.assertEquals(foreign[index].getOpcode(),
-                        raw.writes.get(index + 6).getOpcode());
+                        raw.writes.get(index + writesBeforeForeign).getOpcode());
                 Assert.assertEquals(foreign[index].getArgs(),
-                        raw.writes.get(index + 6).getArgs());
+                        raw.writes.get(index + writesBeforeForeign).getArgs());
             }
             Assert.assertEquals(0, protocol.activeTransferCount());
             Assert.assertEquals(0, protocol.metadataStreamCount());
@@ -202,12 +203,44 @@ public final class Fe01204TransferProtocolRegressionTest {
     }
 
     @Test
+    public void oversizedFragmentedFrameFailsClosedWithoutClosingTunnel() throws Exception {
+        Fe01204TransferProtocol protocol = protocol(new RecordingAuditStore());
+        MemorySocket raw = raw();
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        try {
+            GuacamoleWriter writer = tunnel.getSocket().getWriter();
+            String header = Integer.toString(Fe01204TransferSocket.MAX_INSTRUCTION_BUFFER_CHARS)
+                    + ".";
+            writer.write(header.toCharArray());
+            char[] chunk = new char[Fe01204TransferSocket.MAX_INSTRUCTION_BUFFER_CHARS
+                    - header.length()];
+            Arrays.fill(chunk, 'x');
+            writer.write(chunk);
+            try {
+                writer.write(new char[] {'x'});
+                Assert.fail("incomplete frame must be bounded");
+            }
+            catch (GuacamoleException expected) {
+                Assert.assertEquals("INSTRUCTION_BUFFER_LIMIT_EXCEEDED",
+                        expected.getMessage());
+            }
+            Assert.assertTrue(raw.isOpen());
+            Assert.assertTrue(tunnel.isOpen());
+            Assert.assertEquals("", raw.rawWrites.toString());
+        }
+        finally {
+            tunnel.close();
+        }
+    }
+
+    @Test
     public void foreignStreamStillRejectsMalformedEncodingAndArguments() throws Exception {
         RecordingAuditStore audit = new RecordingAuditStore();
         Fe01204TransferProtocol protocol = protocol(audit);
         MemorySocket raw = raw();
         GuacamoleTunnel tunnel = connect(protocol, raw);
         try {
+            int writesBeforeInvalid = raw.writes.size();
             try {
                 tunnel.getSocket().getWriter().writeInstruction(
                         new GuacamoleInstruction("blob", "903", "not-base64"));
@@ -232,7 +265,7 @@ public final class Fe01204TransferProtocolRegressionTest {
             catch (GuacamoleException expected) {
                 Assert.assertEquals("Invalid error code", expected.getMessage());
             }
-            Assert.assertEquals(6, raw.writes.size());
+            Assert.assertEquals(writesBeforeInvalid, raw.writes.size());
             Assert.assertEquals(0, protocol.activeTransferCount());
             Assert.assertEquals(0, protocol.metadataStreamCount());
             Assert.assertTrue(raw.isOpen());
@@ -253,21 +286,22 @@ public final class Fe01204TransferProtocolRegressionTest {
                 new GuacamoleInstruction("blob", "904", "aGk="),
                 new GuacamoleInstruction("end", "904"),
                 new GuacamoleInstruction("blob", "904", "aGk="),
-                new GuacamoleInstruction("end", "904"));
+                new GuacamoleInstruction("end", "904"),
+                new GuacamoleInstruction("sync", "after-terminal"));
         GuacamoleTunnel tunnel = connect(protocol, raw);
         try {
             GuacamoleReader reader = tunnel.getSocket().getReader();
             Assert.assertEquals("body", reader.readInstruction().getOpcode());
             Assert.assertEquals("blob", reader.readInstruction().getOpcode());
             Assert.assertEquals("end", reader.readInstruction().getOpcode());
-            Assert.assertEquals("blob", reader.readInstruction().getOpcode());
-            Assert.assertEquals("end", reader.readInstruction().getOpcode());
+            Assert.assertEquals("sync", reader.readInstruction().getOpcode());
             Assert.assertEquals(2, audit.events.size());
             Assert.assertEquals(Fe01204TransferEventBridge.EventKind.COMPLETE,
                     audit.events.get(1).getKind());
             Assert.assertEquals(0, protocol.activeTransferCount());
             Assert.assertTrue(raw.isOpen());
             Assert.assertTrue(tunnel.isOpen());
+            Assert.assertEquals(1, protocol.transferTerminalCount());
         }
         finally {
             tunnel.close();
@@ -288,10 +322,25 @@ public final class Fe01204TransferProtocolRegressionTest {
             writer.writeInstruction(new GuacamoleInstruction("end", "905"));
             Assert.assertEquals("ack", tunnel.getSocket().getReader()
                     .readInstruction().getOpcode());
+            int writesBeforeLate = raw.writes.size();
             writer.writeInstruction(new GuacamoleInstruction("blob", "905", "aGk="));
             writer.writeInstruction(new GuacamoleInstruction("end", "905"));
+            Assert.assertEquals(writesBeforeLate, raw.writes.size());
             Assert.assertEquals(2, audit.events.size());
             Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertEquals(1, protocol.transferTerminalCount());
+            // A valid new transfer explicitly reuses the stream and replaces
+            // the bounded terminal marker instead of being swallowed as late.
+            raw.reads.add(new GuacamoleInstruction("ack", "905", "ok", "0"));
+            writer.writeInstruction(new GuacamoleInstruction(
+                    "file", "905", "text/plain", "reused.txt"));
+            writer.writeInstruction(new GuacamoleInstruction("blob", "905", "aGk="));
+            writer.writeInstruction(new GuacamoleInstruction("end", "905"));
+            Assert.assertEquals("ack", tunnel.getSocket().getReader()
+                    .readInstruction().getOpcode());
+            Assert.assertEquals(4, audit.events.size());
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertEquals(1, protocol.transferTerminalCount());
             Assert.assertTrue(raw.isOpen());
             Assert.assertTrue(tunnel.isOpen());
         }
@@ -1527,13 +1576,16 @@ public final class Fe01204TransferProtocolRegressionTest {
         MemorySocket raw = raw(new GuacamoleInstruction("body", "object-8", "8", "text/plain", "in.txt"),
                 new GuacamoleInstruction("blob", "8", "aGk="),
                 new GuacamoleInstruction("ack", "8", "failed", "19"),
-                new GuacamoleInstruction("end", "8"));
+                new GuacamoleInstruction("end", "8"),
+                new GuacamoleInstruction("sync", "after-failure"));
         GuacamoleTunnel tunnel = connect(protocol, raw);
         GuacamoleReader reader = tunnel.getSocket().getReader();
         reader.readInstruction();
         reader.readInstruction();
         reader.readInstruction();
-        Assert.assertEquals("end", reader.readInstruction().getOpcode());
+        // The terminal end is a late registered frame and must be dropped;
+        // the sentinel proves the tunnel remains usable afterwards.
+        Assert.assertEquals("sync", reader.readInstruction().getOpcode());
         Assert.assertEquals(2, audit.events.size());
         Assert.assertEquals(Fe01204TransferEventBridge.EventKind.FAIL,
                 audit.events.get(1).getKind());
@@ -1546,7 +1598,8 @@ public final class Fe01204TransferProtocolRegressionTest {
         Fe01204TransferProtocol protocol = protocol(audit);
         MemorySocket raw = raw(
                 new GuacamoleInstruction("body", "object-18", "18", "text/plain", "in.txt"),
-                new GuacamoleInstruction("end", "18"));
+                new GuacamoleInstruction("end", "18"),
+                new GuacamoleInstruction("sync", "after-failure"));
         GuacamoleTunnel tunnel = connect(protocol, raw);
         GuacamoleReader reader = tunnel.getSocket().getReader();
         Assert.assertEquals("body", reader.readInstruction().getOpcode());
@@ -1560,7 +1613,9 @@ public final class Fe01204TransferProtocolRegressionTest {
         Assert.assertEquals(Fe01204TransferEventBridge.EventKind.FAIL,
                 audit.events.get(1).getKind());
         Assert.assertEquals("GUAC_ACK_19", audit.events.get(1).getReasonCode());
-        Assert.assertEquals("end", reader.readInstruction().getOpcode());
+        // The server's terminal end is a late frame after the browser's
+        // failure ACK and is dropped without closing the RDP tunnel.
+        Assert.assertEquals("sync", reader.readInstruction().getOpcode());
         Assert.assertTrue(tunnel.isOpen());
         tunnel.close();
     }
@@ -1608,8 +1663,8 @@ public final class Fe01204TransferProtocolRegressionTest {
         Assert.assertEquals("operator-kill", uploadAudit.events.get(1).getReasonCode());
         Assert.assertEquals("operator-kill", downloadAudit.events.get(1).getReasonCode());
 
-        assertLateAfterCancel(uploadTunnel, "3");
-        assertLateAfterCancel(downloadTunnel, "9");
+        assertLateUploadAfterCancel(uploadTunnel, uploadRaw, "3");
+        assertLateDownloadAfterCancel(downloadTunnel, downloadRaw, "9");
         uploadTunnel.close();
         Assert.assertEquals(1, Fe01204TransferProtocol.liveSocketCount());
         downloadTunnel.close();
@@ -2044,12 +2099,26 @@ public final class Fe01204TransferProtocolRegressionTest {
         }
     }
 
-    private static void assertLateAfterCancel(GuacamoleTunnel tunnel, String stream)
+    private static void assertLateUploadAfterCancel(GuacamoleTunnel tunnel, MemorySocket raw,
+            String stream)
             throws Exception {
+        int writesBeforeLate = raw.writes.size();
         tunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
                 "blob", stream, "aGk="));
         tunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
                 "end", stream));
+        Assert.assertEquals("cancelled transfer late frames must be dropped",
+                writesBeforeLate, raw.writes.size());
+        Assert.assertTrue(tunnel.isOpen());
+    }
+
+    private static void assertLateDownloadAfterCancel(GuacamoleTunnel tunnel, MemorySocket raw,
+            String stream) throws Exception {
+        raw.reads.add(new GuacamoleInstruction("blob", stream, "aGk="));
+        raw.reads.add(new GuacamoleInstruction("end", stream));
+        raw.reads.add(new GuacamoleInstruction("sync", "after-cancel"));
+        GuacamoleReader reader = tunnel.getSocket().getReader();
+        Assert.assertEquals("sync", reader.readInstruction().getOpcode());
         Assert.assertTrue(tunnel.isOpen());
     }
 

@@ -588,7 +588,10 @@ def test_operational_build_and_validation_files_reject_stale_rc_residue(
         root / "tools/validate_guacd_mounts.py",
         root / "validator/fe012_04_validator.py",
     )
-    stale_rc = re.compile(r"v0[.]5[.][0-4](?![0-9])|v0-5-[0-4](?![0-9-])")
+    stale_rc = re.compile(
+        r"v0[.]5[.](?:0|1|2|3|4|5-rc1)(?![0-9])|"
+        r"v0-5-(?:0|1|2|3|4|5-rc1)(?![0-9-])"
+    )
 
     def assert_current_rc(path: Path) -> None:
         text = path.read_text(encoding="utf-8")
@@ -596,13 +599,14 @@ def test_operational_build_and_validation_files_reject_stale_rc_residue(
 
     for source in operational_files:
         assert_current_rc(source)
-        candidate = tmp_path / source.name
-        candidate.write_text(
-            source.read_text(encoding="utf-8") + "\n# stale candidate v0.5.4\n",
-            encoding="utf-8",
-        )
-        with pytest.raises(AssertionError):
-            assert_current_rc(candidate)
+        for index, stale in enumerate(("v0.5.4", "v0.5.5-rc1")):
+            candidate = tmp_path / f"{source.name}.{index}"
+            candidate.write_text(
+                source.read_text(encoding="utf-8") + f"\n# stale candidate {stale}\n",
+                encoding="utf-8",
+            )
+            with pytest.raises(AssertionError):
+                assert_current_rc(candidate)
 
 
 def test_v055rc2_operator_ingress_and_runtime_ownership_gate_are_native() -> None:

@@ -60,6 +60,9 @@ final class Fe01204TransferInterpreter {
      */
     private final LinkedHashMap<MetadataTerminalKey, MetadataTerminal> metadataTerminals =
             new LinkedHashMap<MetadataTerminalKey, MetadataTerminal>(16, 0.75f, true);
+    /** Recently completed real transfers absorb same-direction late data. */
+    private final LinkedHashMap<TransferTerminalKey, TransferTerminal> transferTerminals =
+            new LinkedHashMap<TransferTerminalKey, TransferTerminal>(16, 0.75f, true);
     private final LongSupplier clockNanos;
     private final int metadataTerminalCapacity;
     private final long metadataTerminalTtlNanos;
@@ -132,7 +135,9 @@ final class Fe01204TransferInterpreter {
         else if ("blob".equals(opcode)) {
             requireArgumentsExact(args, 2, "blob");
             String stream = streamId(args.get(0));
-            if (isMetadataTerminal(socket, stream)) {
+            if (isMetadataTerminal(socket, stream)
+                    || isTransferTerminal(socket,
+                    Fe01204TransferEventBridge.Direction.UPLOAD, stream)) {
                 emitLateStreamDiagnostic("CLIENT", socket, instruction);
                 return false;
             }
@@ -142,14 +147,15 @@ final class Fe01204TransferInterpreter {
                 validateBlobEncoding(args.get(1));
                 return true;
             }
-            addBlob(socket, Fe01204TransferEventBridge.Direction.UPLOAD,
+            return addBlob(socket, Fe01204TransferEventBridge.Direction.UPLOAD,
                     args.get(0), args.get(1));
-            return true;
         }
         else if ("end".equals(opcode)) {
             requireArgumentsExact(args, 1, "end");
             String stream = streamId(args.get(0));
-            if (isMetadataTerminal(socket, stream)) {
+            if (isMetadataTerminal(socket, stream)
+                    || isTransferTerminal(socket,
+                    Fe01204TransferEventBridge.Direction.UPLOAD, stream)) {
                 emitLateStreamDiagnostic("CLIENT", socket, instruction);
                 return false;
             }
@@ -220,7 +226,9 @@ final class Fe01204TransferInterpreter {
         else if ("blob".equals(opcode)) {
             requireArgumentsExact(args, 2, "blob");
             String stream = streamId(args.get(0));
-            if (isMetadataTerminal(socket, stream)) {
+            if (isMetadataTerminal(socket, stream)
+                    || isTransferTerminal(socket,
+                    Fe01204TransferEventBridge.Direction.DOWNLOAD, stream)) {
                 emitLateStreamDiagnostic("SERVER", socket, instruction);
                 return false;
             }
@@ -230,14 +238,15 @@ final class Fe01204TransferInterpreter {
                 validateBlobEncoding(args.get(1));
                 return true;
             }
-            addBlob(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD,
+            return addBlob(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD,
                     args.get(0), args.get(1));
-            return true;
         }
         else if ("end".equals(opcode)) {
             requireArgumentsExact(args, 1, "end");
             String stream = streamId(args.get(0));
-            if (isMetadataTerminal(socket, stream)) {
+            if (isMetadataTerminal(socket, stream)
+                    || isTransferTerminal(socket,
+                    Fe01204TransferEventBridge.Direction.DOWNLOAD, stream)) {
                 emitLateStreamDiagnostic("SERVER", socket, instruction);
                 return false;
             }
@@ -305,6 +314,7 @@ final class Fe01204TransferInterpreter {
             for (TransferState state : transfers.values()) {
                 if (state.socket == socket && transfers.remove(state.key, state)) {
                     state.terminal = true;
+                    rememberTransferTerminal(state);
                     cancelled.add(state);
                 }
             }
@@ -358,14 +368,15 @@ final class Fe01204TransferInterpreter {
         String stream = Fe01204TransferDiagnostics.safeStream(instruction);
         if (socket != null && !"UNKNOWN".equals(stream)) {
             synchronized (gate) {
-                purgeExpiredMetadataTerminals();
+                purgeExpiredTerminals();
                 active = hasMetadata(socket, stream)
                         || transfers.containsKey(key(socket,
                                 Fe01204TransferEventBridge.Direction.UPLOAD, stream))
                         || transfers.containsKey(key(socket,
                                 Fe01204TransferEventBridge.Direction.DOWNLOAD, stream));
                 recentTerminal = metadataTerminals.containsKey(
-                        new MetadataTerminalKey(socket, stream));
+                        new MetadataTerminalKey(socket, stream))
+                        || hasTransferTerminal(socket, stream);
             }
         }
         Fe01204TransferDiagnostics.emit(diagnostics, direction, instruction, socket, failure,
@@ -379,6 +390,13 @@ final class Fe01204TransferInterpreter {
         }
     }
 
+    int transferTerminalCount() {
+        synchronized (gate) {
+            purgeExpiredTransferTerminals();
+            return transferTerminals.size();
+        }
+    }
+
     /**
      * Return whether this socket owns any live or recently terminal state for
      * a stream.  A stream number alone is never sufficient: both the socket
@@ -386,9 +404,10 @@ final class Fe01204TransferInterpreter {
      */
     private boolean hasRegisteredStream(Fe01204TransferSocket socket, String stream) {
         synchronized (gate) {
-            purgeExpiredMetadataTerminals();
+            purgeExpiredTerminals();
             return hasMetadata(socket, stream)
                     || metadataTerminals.containsKey(new MetadataTerminalKey(socket, stream))
+                    || hasTransferTerminal(socket, stream)
                     || transfers.containsKey(key(socket,
                             Fe01204TransferEventBridge.Direction.UPLOAD, stream))
                     || transfers.containsKey(key(socket,
@@ -413,6 +432,14 @@ final class Fe01204TransferInterpreter {
         synchronized (gate) {
             purgeExpiredMetadataTerminals();
             return metadataTerminals.containsKey(new MetadataTerminalKey(socket, stream));
+        }
+    }
+
+    private boolean isTransferTerminal(Fe01204TransferSocket socket,
+            Fe01204TransferEventBridge.Direction direction, String stream) {
+        synchronized (gate) {
+            purgeExpiredTransferTerminals();
+            return transferTerminals.containsKey(new TransferTerminalKey(socket, direction, stream));
         }
     }
 
@@ -441,18 +468,22 @@ final class Fe01204TransferInterpreter {
                 throw new GuacamoleException("FILE_TRANSFER_STREAM_BUSY");
             if (hasDirection(direction))
                 throw new GuacamoleException("FILE_TRANSFER_DIRECTION_BUSY");
-            // A valid new transfer supersedes a prior metadata terminal with
-            // the same socket/stream key. This keeps stream reuse explicit and
-            // prevents a stale terminal from swallowing the new transfer.
-            forgetMetadataTerminal(socket, stream);
             try {
                 // Audit start is fail-closed and happens before the decorator
                 // forwards the first file instruction to guacd.
                 eventBridge.start(context);
             }
             catch (Exception exception) {
-                throw new GuacamoleException("TRANSFER_START_AUDIT_FAILED", exception);
+                // An audit outage is a per-transfer policy refusal. Do not let
+                // the socket decorator turn it into a tunnel failure.
+                socket.sendAbort(direction, stream, "TRANSFER_START_AUDIT_FAILED");
+                return false;
             }
+            // A valid new transfer supersedes a prior terminal record with the
+            // same socket/direction/stream key. This keeps stream reuse explicit
+            // and prevents a stale terminal from swallowing the new transfer.
+            forgetMetadataTerminal(socket, stream);
+            forgetTransferTerminal(socket, direction, stream);
             transfers.put(state.key, state);
         }
         return true;
@@ -583,12 +614,24 @@ final class Fe01204TransferInterpreter {
                 if (terminals.next().socket == socket)
                     terminals.remove();
             }
+            Iterator<TransferTerminalKey> transferTerminalKeys =
+                    transferTerminals.keySet().iterator();
+            while (transferTerminalKeys.hasNext()) {
+                if (transferTerminalKeys.next().socket == socket)
+                    transferTerminalKeys.remove();
+            }
         }
     }
 
     private void forgetMetadataTerminal(Fe01204TransferSocket socket, String stream) {
         purgeExpiredMetadataTerminals();
         metadataTerminals.remove(new MetadataTerminalKey(socket, stream));
+    }
+
+    private void forgetTransferTerminal(Fe01204TransferSocket socket,
+            Fe01204TransferEventBridge.Direction direction, String stream) {
+        purgeExpiredTransferTerminals();
+        transferTerminals.remove(new TransferTerminalKey(socket, direction, stream));
     }
 
     private void rememberMetadataTerminal(Fe01204TransferSocket socket, String stream,
@@ -626,7 +669,47 @@ final class Fe01204TransferInterpreter {
         }
     }
 
-    private void addBlob(Fe01204TransferSocket socket,
+    private void purgeExpiredTransferTerminals() {
+        long now = clockNanos.getAsLong();
+        Iterator<Map.Entry<TransferTerminalKey, TransferTerminal>> terminals =
+                transferTerminals.entrySet().iterator();
+        while (terminals.hasNext()) {
+            TransferTerminal terminal = terminals.next().getValue();
+            long closedAt = terminal.closedAtNanos;
+            if (now >= closedAt && now - closedAt >= metadataTerminalTtlNanos)
+                terminals.remove();
+        }
+    }
+
+    private void purgeExpiredTerminals() {
+        purgeExpiredMetadataTerminals();
+        purgeExpiredTransferTerminals();
+    }
+
+    /** Must be called while holding {@link #gate}. */
+    private boolean hasTransferTerminal(Fe01204TransferSocket socket, String stream) {
+        for (TransferTerminalKey key : transferTerminals.keySet()) {
+            if (key.socket == socket && key.stream.equals(stream))
+                return true;
+        }
+        return false;
+    }
+
+    private void rememberTransferTerminal(TransferState state) {
+        if (state != null)
+            rememberTransferTerminal(state.socket, state.direction, state.streamId);
+    }
+
+    private void rememberTransferTerminal(Fe01204TransferSocket socket,
+            Fe01204TransferEventBridge.Direction direction, String stream) {
+        purgeExpiredTransferTerminals();
+        transferTerminals.put(new TransferTerminalKey(socket, direction, stream),
+                new TransferTerminal(clockNanos.getAsLong()));
+        while (transferTerminals.size() > metadataTerminalCapacity)
+            transferTerminals.remove(transferTerminals.keySet().iterator().next());
+    }
+
+    private boolean addBlob(Fe01204TransferSocket socket,
             Fe01204TransferEventBridge.Direction direction,
             String streamValue, String encoded) throws GuacamoleException {
         String stream = streamId(streamValue);
@@ -634,24 +717,31 @@ final class Fe01204TransferInterpreter {
         synchronized (gate) {
             state = transfers.get(key(socket, direction, stream));
             if (state == null || state.socket != socket)
-                return;
+                return true;
             if (state.terminal)
-                return;
+                return false;
             try {
                 state.byteCount += Base64.getDecoder().decode(encoded).length;
             }
             catch (IllegalArgumentException exception) {
                 transfers.remove(state.key, state);
                 state.terminal = true;
+                rememberTransferTerminal(state);
+                boolean auditOk = true;
                 try {
                     eventBridge.fail(state.context, "INVALID_BLOB_BASE64");
                 }
                 catch (Exception auditException) {
-                    throw new GuacamoleException("TRANSFER_FAIL_AUDIT_FAILED", auditException);
+                    auditOk = false;
+                    socket.sendAbort(state.direction, state.streamId,
+                            "TRANSFER_FAIL_AUDIT_FAILED");
                 }
+                if (!auditOk)
+                    return false;
                 throw new GuacamoleException("INVALID_BLOB_BASE64", exception);
             }
         }
+        return true;
     }
 
     private void endUpload(Fe01204TransferSocket socket, String streamValue)
@@ -669,6 +759,7 @@ final class Fe01204TransferInterpreter {
             if (state.serverSuccessAck) {
                 transfers.remove(state.key, state);
                 state.terminal = true;
+                rememberTransferTerminal(state);
                 complete = state;
             }
         }
@@ -695,6 +786,7 @@ final class Fe01204TransferInterpreter {
             if (state.clientEnded) {
                 transfers.remove(state.key, state);
                 state.terminal = true;
+                rememberTransferTerminal(state);
                 complete = state;
             }
         }
@@ -722,18 +814,20 @@ final class Fe01204TransferInterpreter {
                 return;
             transfers.remove(complete.key, complete);
             complete.terminal = true;
+            rememberTransferTerminal(complete);
         }
         complete(complete);
     }
 
-    private void complete(TransferState state) throws GuacamoleException {
+    private void complete(TransferState state) {
         if (state == null)
             return;
         try {
             eventBridge.complete(state.context, state.byteCount);
         }
         catch (Exception exception) {
-            throw new GuacamoleException("TRANSFER_COMPLETE_AUDIT_FAILED", exception);
+            state.socket.sendAbort(state.direction, state.streamId,
+                    "TRANSFER_COMPLETE_AUDIT_FAILED");
         }
     }
 
@@ -751,6 +845,7 @@ final class Fe01204TransferInterpreter {
                 return false;
             transfers.remove(state.key, state);
             state.terminal = true;
+            rememberTransferTerminal(state);
         }
         failState(state, reason);
         return true;
@@ -767,6 +862,7 @@ final class Fe01204TransferInterpreter {
                 return false;
             transfers.remove(state.key, state);
             state.terminal = true;
+            rememberTransferTerminal(state);
         }
         failState(state, reason);
         return true;
@@ -779,21 +875,13 @@ final class Fe01204TransferInterpreter {
             for (TransferState state : transfers.values()) {
                 if (state.socket == socket && transfers.remove(state.key, state)) {
                     state.terminal = true;
+                    rememberTransferTerminal(state);
                     failed.add(state);
                 }
             }
         }
-        GuacamoleException failure = null;
-        for (TransferState state : failed) {
-            try {
-                failState(state, reason);
-            }
-            catch (GuacamoleException exception) {
-                failure = exception;
-            }
-        }
-        if (failure != null)
-            throw failure;
+        for (TransferState state : failed)
+            failState(state, reason);
     }
 
     private static String safeDownloadFilename(String objectPath) throws GuacamoleException {
@@ -852,12 +940,13 @@ final class Fe01204TransferInterpreter {
         }
     }
 
-    private void failState(TransferState state, String reason) throws GuacamoleException {
+    private void failState(TransferState state, String reason) {
         try {
             eventBridge.fail(state.context, reason);
         }
         catch (Exception exception) {
-            throw new GuacamoleException("TRANSFER_FAIL_AUDIT_FAILED", exception);
+            state.socket.sendAbort(state.direction, state.streamId,
+                    "TRANSFER_FAIL_AUDIT_FAILED");
         }
     }
 
@@ -1069,6 +1158,45 @@ final class Fe01204TransferInterpreter {
 
         private MetadataTerminal(MetadataDataDirection dataDirection, long closedAtNanos) {
             this.dataDirection = dataDirection;
+            this.closedAtNanos = closedAtNanos;
+        }
+    }
+
+    private static final class TransferTerminalKey {
+        private final Fe01204TransferSocket socket;
+        private final Fe01204TransferEventBridge.Direction direction;
+        private final String stream;
+
+        private TransferTerminalKey(Fe01204TransferSocket socket,
+                Fe01204TransferEventBridge.Direction direction, String stream) {
+            this.socket = socket;
+            this.direction = direction;
+            this.stream = stream;
+        }
+
+        @Override
+        public boolean equals(Object value) {
+            if (this == value)
+                return true;
+            if (!(value instanceof TransferTerminalKey))
+                return false;
+            TransferTerminalKey other = (TransferTerminalKey) value;
+            return socket == other.socket && direction == other.direction
+                    && stream.equals(other.stream);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = System.identityHashCode(socket);
+            result = 31 * result + direction.hashCode();
+            return 31 * result + stream.hashCode();
+        }
+    }
+
+    private static final class TransferTerminal {
+        private final long closedAtNanos;
+
+        private TransferTerminal(long closedAtNanos) {
             this.closedAtNanos = closedAtNanos;
         }
     }

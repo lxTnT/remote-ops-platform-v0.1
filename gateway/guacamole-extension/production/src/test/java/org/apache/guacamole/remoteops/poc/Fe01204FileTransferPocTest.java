@@ -232,6 +232,7 @@ public final class Fe01204FileTransferPocTest {
         Assert.assertTrue(tunnel.getSocket() instanceof DelegatingGuacamoleSocket);
         Assert.assertTrue(tunnel.getSocket().getClass().getName().contains("Fe01204TransferSocket"));
 
+        int writesBeforeTransfer = raw.writes.size();
         tunnel.getSocket().getWriter().writeInstruction(
                 new GuacamoleInstruction("file", "1", "text/plain", "report.txt"));
         tunnel.getSocket().getWriter().writeInstruction(
@@ -239,8 +240,8 @@ public final class Fe01204FileTransferPocTest {
         tunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction("end", "1"));
         Assert.assertEquals("ack", tunnel.getSocket().getReader().readInstruction().getOpcode());
 
-        Assert.assertEquals(9, raw.writes.size());
-        Assert.assertEquals("file", raw.writes.get(6).getOpcode());
+        Assert.assertEquals(3, raw.writes.size() - writesBeforeTransfer);
+        Assert.assertEquals("file", raw.writes.get(writesBeforeTransfer).getOpcode());
         Assert.assertEquals(2, audit.events.size());
         Assert.assertEquals(Fe01204TransferEventBridge.EventKind.START,
                 audit.events.get(0).getKind());
@@ -304,14 +305,12 @@ public final class Fe01204FileTransferPocTest {
         GuacamoleTunnel tunnel = connection.connect(new GuacamoleClientInformation(),
                 Collections.<String, String>emptyMap());
 
-        try {
-            tunnel.getSocket().getWriter().writeInstruction(
-                    new GuacamoleInstruction("file", "7", "text/plain", "report.txt"));
-            Assert.fail("audit failure must reject file instruction");
-        }
-        catch (GuacamoleException expected) {
-            Assert.assertEquals("TRANSFER_START_AUDIT_FAILED", expected.getMessage());
-        }
+        tunnel.getSocket().getWriter().writeInstruction(
+                new GuacamoleInstruction("file", "7", "text/plain", "report.txt"));
+        GuacamoleInstruction abort = tunnel.getSocket().getReader().readInstruction();
+        Assert.assertEquals("ack", abort.getOpcode());
+        Assert.assertEquals(Arrays.asList("7", "TRANSFER_START_AUDIT_FAILED", "1"),
+                abort.getArgs());
         Assert.assertTrue(raw.isOpen());
         Assert.assertFalse(raw.containsOpcode("file"));
         Assert.assertTrue(tunnel.isOpen());
@@ -360,6 +359,50 @@ public final class Fe01204FileTransferPocTest {
         protocol.cancelAll("test-cancel");
         Assert.assertTrue(raw.isOpen());
         tunnel.close();
+    }
+
+    @Test
+    public void auditCompleteFailureUsesPerStreamAbortAndKeepsRdpOpen() throws Exception {
+        Fe01204AuditStore failing = new Fe01204AuditStore() {
+            @Override
+            public void persist(Fe01204TransferEventBridge.TransferEvent event)
+                    throws IOException {
+                if (event.getKind() == Fe01204TransferEventBridge.EventKind.COMPLETE)
+                    throw new IOException("audit unavailable");
+            }
+        };
+        Fe01204TransferProtocol protocol = new Fe01204TransferProtocol(
+                new Fe01204DrivePolicy(true, true, "RemoteOps", DRIVE_PATH, true),
+                new Fe01204TransferEventBridge(failing), "lease-redacted", "operator-redacted");
+        final MemorySocket raw = new MemorySocket(
+                new GuacamoleInstruction("args", GuacamoleProtocolVersion.LATEST.toString()),
+                new GuacamoleInstruction("ready", "guac-connection"),
+                new GuacamoleInstruction("ack", "8", "ok", "0"));
+        GuacamoleConfiguration configuration = new GuacamoleConfiguration();
+        configuration.setProtocol("rdp");
+        configuration.setParameter("hostname", "target.invalid");
+        GuacamoleTunnel tunnel = new Fe01204Connection(
+                "conn-01", "conn-01", configuration, protocol, ignored -> raw)
+                .connect(new GuacamoleClientInformation(), Collections.<String, String>emptyMap());
+        try {
+            GuacamoleWriter writer = tunnel.getSocket().getWriter();
+            writer.writeInstruction(new GuacamoleInstruction(
+                    "file", "8", "text/plain", "complete.txt"));
+            writer.writeInstruction(new GuacamoleInstruction("blob", "8", "aGk="));
+            writer.writeInstruction(new GuacamoleInstruction("end", "8"));
+            Assert.assertEquals("ack", tunnel.getSocket().getReader().readInstruction().getOpcode());
+            GuacamoleInstruction abort = tunnel.getSocket().getReader().readInstruction();
+            Assert.assertEquals("ack", abort.getOpcode());
+            Assert.assertEquals(Arrays.asList("8", "TRANSFER_COMPLETE_AUDIT_FAILED", "1"),
+                    abort.getArgs());
+            Assert.assertTrue(raw.containsOpcode("file"));
+            Assert.assertTrue(raw.containsOpcode("end"));
+            Assert.assertTrue(raw.isOpen());
+            Assert.assertTrue(tunnel.isOpen());
+        }
+        finally {
+            tunnel.close();
+        }
     }
 
     @Test

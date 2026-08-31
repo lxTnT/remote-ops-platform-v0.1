@@ -115,6 +115,10 @@ public final class Fe01204TransferProtocol implements Fe01204TransferRegistry.Ac
         return interpreter.metadataTerminalCount();
     }
 
+    int transferTerminalCount() {
+        return interpreter.transferTerminalCount();
+    }
+
     @Override
     public String activityLeaseId() {
         return leaseId;

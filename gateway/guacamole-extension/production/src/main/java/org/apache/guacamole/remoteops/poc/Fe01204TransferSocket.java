@@ -16,6 +16,13 @@ import org.apache.guacamole.protocol.GuacamoleParser;
 final class Fe01204TransferSocket extends DelegatingGuacamoleSocket
         implements Fe01204TransferRegistry.Target {
 
+    /**
+     * Bound an incomplete frame before parsing it.  Guacamole file chunks are
+     * normally small, while an attacker-controlled length prefix must not make
+     * a tunnel retain an unbounded StringBuilder.
+     */
+    static final int MAX_INSTRUCTION_BUFFER_CHARS = 4 * 1024 * 1024;
+
     private final Fe01204TransferProtocol owner;
     private final Queue<GuacamoleInstruction> queuedServerAborts =
             new ConcurrentLinkedQueue<GuacamoleInstruction>();
@@ -205,6 +212,9 @@ final class Fe01204TransferSocket extends DelegatingGuacamoleSocket
                 throw new GuacamoleException("Invalid null instruction buffer");
             if (offset < 0 || length < 0 || offset > chars.length - length)
                 throw new GuacamoleException("Invalid instruction buffer range");
+            if (length > MAX_INSTRUCTION_BUFFER_CHARS
+                    || pending.length() > MAX_INSTRUCTION_BUFFER_CHARS - length)
+                throw new GuacamoleException("INSTRUCTION_BUFFER_LIMIT_EXCEEDED");
             pending.append(chars, offset, length);
             while (true) {
                 int frameLength = completeFrameLength();
