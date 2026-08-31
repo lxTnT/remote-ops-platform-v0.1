@@ -6,7 +6,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.HashSet;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -28,6 +28,11 @@ import org.apache.guacamole.protocol.GuacamoleInstruction;
  */
 final class Fe01204TransferInterpreter {
 
+    private enum MetadataDataDirection {
+        CLIENT,
+        SERVER
+    }
+
     private static final String FILESYSTEM_INDEX_MIME =
             "application/vnd.glyptodon.guacamole.stream-index+json";
     static final int DEFAULT_METADATA_TERMINAL_CAPACITY = 256;
@@ -41,18 +46,20 @@ final class Fe01204TransferInterpreter {
             new ConcurrentHashMap<TransferKey, TransferState>();
     /**
      * Filesystem index streams are protocol metadata, not file transfers. The
-     * socket identity is part of the key so a stream id from another tunnel
-     * can never consume or terminate this tunnel's metadata state.
+     * socket identity and data direction are part of the state so a stream id
+     * from another tunnel or direction can never consume or terminate this
+     * tunnel's metadata state.
      */
-    private final Map<Fe01204TransferSocket, Set<String>> metadataStreams =
-            new IdentityHashMap<Fe01204TransferSocket, Set<String>>();
+    private final Map<Fe01204TransferSocket, Map<String, MetadataDataDirection>> metadataStreams =
+            new IdentityHashMap<Fe01204TransferSocket, Map<String, MetadataDataDirection>>();
     /**
      * Recently completed metadata streams absorb only protocol-terminal
-     * duplicates. Access order makes the capacity bound deterministic while
-     * the identity socket key prevents a stream number from crossing tunnels.
+     * duplicates from the same data direction. Access order makes the capacity
+     * bound deterministic while the identity socket key prevents a stream
+     * number from crossing tunnels.
      */
-    private final LinkedHashMap<MetadataTerminalKey, Long> metadataTerminals =
-            new LinkedHashMap<MetadataTerminalKey, Long>(16, 0.75f, true);
+    private final LinkedHashMap<MetadataTerminalKey, MetadataTerminal> metadataTerminals =
+            new LinkedHashMap<MetadataTerminalKey, MetadataTerminal>(16, 0.75f, true);
     private final LongSupplier clockNanos;
     private final int metadataTerminalCapacity;
     private final long metadataTerminalTtlNanos;
@@ -124,19 +131,19 @@ final class Fe01204TransferInterpreter {
         }
         else if ("blob".equals(opcode)) {
             requireArgumentsExact(args, 2, "blob");
-            if (!consumeMetadataBlob(socket, args.get(0)))
+            if (!consumeMetadataBlob(socket, args.get(0), MetadataDataDirection.CLIENT))
                 addBlob(socket, Fe01204TransferEventBridge.Direction.UPLOAD,
                         args.get(0), args.get(1));
         }
         else if ("end".equals(opcode)) {
             requireArgumentsExact(args, 1, "end");
-            if (!completeMetadata(socket, args.get(0)))
+            if (!completeMetadata(socket, args.get(0), MetadataDataDirection.CLIENT))
                 endUpload(socket, args.get(0));
         }
         else if ("ack".equals(opcode)) {
             requireArgumentsExact(args, 3, "ack");
             int status = parseStatus(args.get(2), "ack code");
-            if (!acknowledgeMetadata(socket, args.get(0), status))
+            if (!acknowledgeMetadata(socket, args.get(0), MetadataDataDirection.CLIENT, status))
                 acknowledgeDownload(socket, args.get(0), status);
         }
         else if ("error".equals(opcode)) {
@@ -165,7 +172,8 @@ final class Fe01204TransferInterpreter {
             // Guacamole body is object, stream, mimetype, name.  The object
             // token is retained on state; stream is the second argument.
             if (FILESYSTEM_INDEX_MIME.equals(args.get(2)))
-                startMetadata(socket, args.get(1), args.get(0), args.get(3));
+                startMetadata(socket, args.get(1), MetadataDataDirection.SERVER,
+                        args.get(0), args.get(3));
             else
                 startTransfer(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD,
                         args.get(1), args.get(0), safeDownloadFilename(args.get(3)), "body");
@@ -177,19 +185,19 @@ final class Fe01204TransferInterpreter {
         }
         else if ("blob".equals(opcode)) {
             requireArgumentsExact(args, 2, "blob");
-            if (!consumeMetadataBlob(socket, args.get(0)))
+            if (!consumeMetadataBlob(socket, args.get(0), MetadataDataDirection.SERVER))
                 addBlob(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD,
                         args.get(0), args.get(1));
         }
         else if ("end".equals(opcode)) {
             requireArgumentsExact(args, 1, "end");
-            if (!completeMetadata(socket, args.get(0)))
+            if (!completeMetadata(socket, args.get(0), MetadataDataDirection.SERVER))
                 completeDownload(socket, args.get(0));
         }
         else if ("ack".equals(opcode)) {
             requireArgumentsExact(args, 3, "ack");
             int status = parseStatus(args.get(2), "ack code");
-            if (!acknowledgeMetadata(socket, args.get(0), status))
+            if (!acknowledgeMetadata(socket, args.get(0), MetadataDataDirection.SERVER, status))
                 acknowledgeUpload(socket, args.get(0), status);
         }
         else if ("error".equals(opcode)) {
@@ -267,7 +275,7 @@ final class Fe01204TransferInterpreter {
     int metadataStreamCount() {
         synchronized (gate) {
             int count = 0;
-            for (Set<String> streams : metadataStreams.values())
+            for (Map<String, MetadataDataDirection> streams : metadataStreams.values())
                 count += streams.size();
             return count;
         }
@@ -339,8 +347,11 @@ final class Fe01204TransferInterpreter {
     }
 
     private void startMetadata(Fe01204TransferSocket socket, String streamValue,
-            String objectValue, String path) throws GuacamoleException {
+            MetadataDataDirection dataDirection, String objectValue, String path)
+            throws GuacamoleException {
         String stream = streamId(streamValue);
+        if (dataDirection == null)
+            throw new GuacamoleException("FILE_TRANSFER_STREAM_DIRECTION_INVALID");
         objectId(objectValue);
         validateMetadataPath(path);
         synchronized (gate) {
@@ -350,51 +361,66 @@ final class Fe01204TransferInterpreter {
                             Fe01204TransferEventBridge.Direction.DOWNLOAD, stream)))
                 throw new GuacamoleException("FILE_TRANSFER_STREAM_BUSY");
             forgetMetadataTerminal(socket, stream);
-            Set<String> socketStreams = metadataStreams.get(socket);
+            Map<String, MetadataDataDirection> socketStreams = metadataStreams.get(socket);
             if (socketStreams == null) {
-                socketStreams = new HashSet<String>();
+                socketStreams = new HashMap<String, MetadataDataDirection>();
                 metadataStreams.put(socket, socketStreams);
             }
-            if (socketStreams.contains(stream))
+            if (socketStreams.containsKey(stream))
                 throw new GuacamoleException("FILE_TRANSFER_STREAM_BUSY");
-            socketStreams.add(stream);
+            socketStreams.put(stream, dataDirection);
         }
     }
 
-    private boolean consumeMetadataBlob(Fe01204TransferSocket socket, String streamValue)
-            throws GuacamoleException {
+    private boolean consumeMetadataBlob(Fe01204TransferSocket socket, String streamValue,
+            MetadataDataDirection dataDirection) throws GuacamoleException {
         String stream = streamId(streamValue);
+        if (dataDirection == null)
+            throw new GuacamoleException("FILE_TRANSFER_STREAM_DIRECTION_INVALID");
         synchronized (gate) {
             purgeExpiredMetadataTerminals();
-            Set<String> socketStreams = metadataStreams.get(socket);
-            return (socketStreams != null && socketStreams.contains(stream))
-                    || metadataTerminals.containsKey(new MetadataTerminalKey(socket, stream));
+            Map<String, MetadataDataDirection> socketStreams = metadataStreams.get(socket);
+            MetadataDataDirection activeDirection = socketStreams == null
+                    ? null : socketStreams.get(stream);
+            MetadataTerminal terminal = metadataTerminals.get(
+                    new MetadataTerminalKey(socket, stream));
+            return activeDirection == dataDirection
+                    || (terminal != null && terminal.dataDirection == dataDirection);
         }
     }
 
-    private boolean completeMetadata(Fe01204TransferSocket socket, String streamValue)
-            throws GuacamoleException {
+    private boolean completeMetadata(Fe01204TransferSocket socket, String streamValue,
+            MetadataDataDirection dataDirection) throws GuacamoleException {
         String stream = streamId(streamValue);
+        if (dataDirection == null)
+            throw new GuacamoleException("FILE_TRANSFER_STREAM_DIRECTION_INVALID");
         synchronized (gate) {
             purgeExpiredMetadataTerminals();
-            Set<String> socketStreams = metadataStreams.get(socket);
-            if (socketStreams != null && socketStreams.remove(stream)) {
+            Map<String, MetadataDataDirection> socketStreams = metadataStreams.get(socket);
+            if (socketStreams != null && socketStreams.get(stream) == dataDirection) {
+                socketStreams.remove(stream);
                 if (socketStreams.isEmpty())
                     metadataStreams.remove(socket);
-                rememberMetadataTerminal(socket, stream);
+                rememberMetadataTerminal(socket, stream, dataDirection);
                 return true;
             }
-            return metadataTerminals.containsKey(new MetadataTerminalKey(socket, stream));
+            MetadataTerminal terminal = metadataTerminals.get(
+                    new MetadataTerminalKey(socket, stream));
+            return terminal != null && terminal.dataDirection == dataDirection;
         }
     }
 
     private boolean acknowledgeMetadata(Fe01204TransferSocket socket, String streamValue,
-            int status) throws GuacamoleException {
+            MetadataDataDirection ackDirection, int status) throws GuacamoleException {
         String stream = streamId(streamValue);
+        if (ackDirection == null)
+            throw new GuacamoleException("FILE_TRANSFER_STREAM_DIRECTION_INVALID");
         synchronized (gate) {
             purgeExpiredMetadataTerminals();
-            Set<String> socketStreams = metadataStreams.get(socket);
-            if (socketStreams != null && socketStreams.contains(stream)) {
+            Map<String, MetadataDataDirection> socketStreams = metadataStreams.get(socket);
+            MetadataDataDirection activeDirection = socketStreams == null
+                    ? null : socketStreams.get(stream);
+            if (activeDirection != null) {
                 if (status != 0) {
                     socketStreams.remove(stream);
                     if (socketStreams.isEmpty())
@@ -402,17 +428,24 @@ final class Fe01204TransferInterpreter {
                 }
                 return true;
             }
-            // Only a successful late ACK is a permitted terminal duplicate.
-            // Failed ACKs continue into the normal fail-closed transfer path.
-            return status == 0
-                    && metadataTerminals.containsKey(new MetadataTerminalKey(socket, stream));
+            MetadataTerminal terminal = metadataTerminals.get(
+                    new MetadataTerminalKey(socket, stream));
+            // Only a successful late ACK from the reverse direction is a
+            // permitted terminal duplicate.  Same-side ACKs and failed ACKs
+            // continue into the normal fail-closed transfer path.
+            if (terminal != null) {
+                if (terminal.dataDirection == ackDirection)
+                    throw new GuacamoleException("FILE_TRANSFER_STREAM_NOT_STARTED");
+                return status == 0;
+            }
+            return false;
         }
     }
 
     private boolean removeMetadata(Fe01204TransferSocket socket, String stream) {
         synchronized (gate) {
-            Set<String> socketStreams = metadataStreams.get(socket);
-            if (socketStreams == null || !socketStreams.remove(stream))
+            Map<String, MetadataDataDirection> socketStreams = metadataStreams.get(socket);
+            if (socketStreams == null || socketStreams.remove(stream) == null)
                 return false;
             if (socketStreams.isEmpty())
                 metadataStreams.remove(socket);
@@ -436,28 +469,30 @@ final class Fe01204TransferInterpreter {
         metadataTerminals.remove(new MetadataTerminalKey(socket, stream));
     }
 
-    private void rememberMetadataTerminal(Fe01204TransferSocket socket, String stream) {
+    private void rememberMetadataTerminal(Fe01204TransferSocket socket, String stream,
+            MetadataDataDirection dataDirection) {
         purgeExpiredMetadataTerminals();
-        metadataTerminals.put(new MetadataTerminalKey(socket, stream), clockNanos.getAsLong());
+        metadataTerminals.put(new MetadataTerminalKey(socket, stream),
+                new MetadataTerminal(dataDirection, clockNanos.getAsLong()));
         while (metadataTerminals.size() > metadataTerminalCapacity)
             metadataTerminals.remove(metadataTerminals.keySet().iterator().next());
     }
 
     private void purgeExpiredMetadataTerminals() {
         long now = clockNanos.getAsLong();
-        Iterator<Map.Entry<MetadataTerminalKey, Long>> terminals =
+        Iterator<Map.Entry<MetadataTerminalKey, MetadataTerminal>> terminals =
                 metadataTerminals.entrySet().iterator();
         while (terminals.hasNext()) {
-            Long closedAt = terminals.next().getValue();
-            if (closedAt != null && now >= closedAt
-                    && now - closedAt >= metadataTerminalTtlNanos)
+            MetadataTerminal terminal = terminals.next().getValue();
+            long closedAt = terminal.closedAtNanos;
+            if (now >= closedAt && now - closedAt >= metadataTerminalTtlNanos)
                 terminals.remove();
         }
     }
 
     private boolean hasMetadata(Fe01204TransferSocket socket, String stream) {
-        Set<String> socketStreams = metadataStreams.get(socket);
-        return socketStreams != null && socketStreams.contains(stream);
+        Map<String, MetadataDataDirection> socketStreams = metadataStreams.get(socket);
+        return socketStreams != null && socketStreams.containsKey(stream);
     }
 
     private void addBlob(Fe01204TransferSocket socket,
@@ -513,7 +548,8 @@ final class Fe01204TransferInterpreter {
             throws GuacamoleException {
         String stream = streamId(streamValue);
         if (status != 0) {
-            failAnyDirection(socket, stream, "GUAC_ACK_" + status);
+            if (!failAnyDirection(socket, stream, "GUAC_ACK_" + status))
+                throw new GuacamoleException("FILE_TRANSFER_STREAM_NOT_STARTED");
             return;
         }
         TransferState complete = null;
@@ -536,9 +572,10 @@ final class Fe01204TransferInterpreter {
 
     private void acknowledgeDownload(Fe01204TransferSocket socket,
             String streamValue, int status) throws GuacamoleException {
-        if (status != 0)
-            failDirection(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD,
-                    streamValue, "GUAC_ACK_" + status);
+        if (status != 0 && !failDirection(socket,
+                Fe01204TransferEventBridge.Direction.DOWNLOAD,
+                streamValue, "GUAC_ACK_" + status))
+            throw new GuacamoleException("FILE_TRANSFER_STREAM_NOT_STARTED");
     }
 
     private void completeDownload(Fe01204TransferSocket socket, String streamValue)
@@ -569,7 +606,7 @@ final class Fe01204TransferInterpreter {
         }
     }
 
-    private void failAnyDirection(Fe01204TransferSocket socket, String streamValue,
+    private boolean failAnyDirection(Fe01204TransferSocket socket, String streamValue,
             String reason) throws GuacamoleException {
         String stream = streamId(streamValue);
         TransferState state = null;
@@ -580,14 +617,15 @@ final class Fe01204TransferInterpreter {
                 state = transfers.get(key(socket,
                         Fe01204TransferEventBridge.Direction.DOWNLOAD, stream));
             if (state == null || state.socket != socket)
-                return;
+                return false;
             transfers.remove(state.key, state);
             state.terminal = true;
         }
         failState(state, reason);
+        return true;
     }
 
-    private void failDirection(Fe01204TransferSocket socket,
+    private boolean failDirection(Fe01204TransferSocket socket,
             Fe01204TransferEventBridge.Direction direction,
             String streamValue, String reason) throws GuacamoleException {
         String stream = streamId(streamValue);
@@ -595,11 +633,12 @@ final class Fe01204TransferInterpreter {
         synchronized (gate) {
             state = transfers.get(key(socket, direction, stream));
             if (state == null || state.socket != socket)
-                return;
+                return false;
             transfers.remove(state.key, state);
             state.terminal = true;
         }
         failState(state, reason);
+        return true;
     }
 
     private void failSocket(Fe01204TransferSocket socket, String reason)
@@ -890,6 +929,16 @@ final class Fe01204TransferInterpreter {
         @Override
         public int hashCode() {
             return 31 * System.identityHashCode(socket) + stream.hashCode();
+        }
+    }
+
+    private static final class MetadataTerminal {
+        private final MetadataDataDirection dataDirection;
+        private final long closedAtNanos;
+
+        private MetadataTerminal(MetadataDataDirection dataDirection, long closedAtNanos) {
+            this.dataDirection = dataDirection;
+            this.closedAtNanos = closedAtNanos;
         }
     }
 }

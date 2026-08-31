@@ -577,6 +577,34 @@ def test_builder_and_validator_have_v055rc1_complete_archive_contract() -> None:
     assert "ARG SOURCE_DATE_EPOCH=315532800" in dockerfile
 
 
+def test_operational_build_and_validation_files_reject_stale_rc_residue(
+    tmp_path: Path,
+) -> None:
+    root = Path(__file__).parents[2] / "deploy/p2-003/fe012-04-poc"
+    operational_files = (
+        root / "tools/build-poc-package.ps1",
+        root / "tools/validate-poc-package.ps1",
+        root / "tools/validate-package-runtime.ps1",
+        root / "tools/validate_guacd_mounts.py",
+        root / "validator/fe012_04_validator.py",
+    )
+    stale_rc = re.compile(r"v0[.]5[.][0-4](?![0-9])|v0-5-[0-4](?![0-9-])")
+
+    def assert_current_rc(path: Path) -> None:
+        text = path.read_text(encoding="utf-8")
+        assert not stale_rc.search(text), f"stale RC residue in {path.name}"
+
+    for source in operational_files:
+        assert_current_rc(source)
+        candidate = tmp_path / source.name
+        candidate.write_text(
+            source.read_text(encoding="utf-8") + "\n# stale candidate v0.5.4\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(AssertionError):
+            assert_current_rc(candidate)
+
+
 def test_v055rc1_operator_ingress_and_runtime_ownership_gate_are_native() -> None:
     root = Path(__file__).parents[2] / "deploy/p2-003/fe012-04-poc"
     compose = (root / "docker-compose.yml").read_text(encoding="utf-8")

@@ -79,34 +79,81 @@ public final class Fe01204TransferProtocolRegressionTest {
     }
 
     @Test
-    public void clientMetadataBlobAndEndPassThroughAfterServerIndexAck() throws Exception {
+    public void oppositeDirectionMetadataBlobAndEndRemainFailClosed() throws Exception {
         RecordingAuditStore audit = new RecordingAuditStore();
         Fe01204TransferProtocol protocol = protocol(audit);
-        MemorySocket raw = raw(new GuacamoleInstruction(
-                "body", "object-root", "51", FILESYSTEM_INDEX_MIME, "/"));
+        MemorySocket raw = raw(
+                new GuacamoleInstruction("body", "object-root", "51", FILESYSTEM_INDEX_MIME, "/"),
+                new GuacamoleInstruction("blob", "51", "e30="),
+                new GuacamoleInstruction("end", "51"));
         GuacamoleTunnel tunnel = connect(protocol, raw);
         try {
             GuacamoleReader reader = tunnel.getSocket().getReader();
             Assert.assertEquals("body", reader.readInstruction().getOpcode());
-            int writesBeforeMetadata = raw.writes.size();
             tunnel.getSocket().getWriter().writeInstruction(
                     new GuacamoleInstruction("ack", "51", "ok", "0"));
 
-            // This is the company-reported decorated-socket failure sequence:
-            // a filesystem index body is acknowledged, then a same-stream
-            // client blob/end must remain metadata rather than entering the
-            // upload state machine.
-            tunnel.getSocket().getWriter().writeInstruction(
-                    new GuacamoleInstruction("blob", "51", "e30="));
-            tunnel.getSocket().getWriter().writeInstruction(
-                    new GuacamoleInstruction("end", "51"));
+            // Metadata data travels server -> client.  A same-stream client
+            // blob/end is an invalid direction and must not be absorbed as a
+            // user upload or metadata duplicate.
+            try {
+                tunnel.getSocket().getWriter().writeInstruction(
+                        new GuacamoleInstruction("blob", "51", "e30="));
+                Assert.fail("opposite-direction metadata blob must be rejected");
+            }
+            catch (GuacamoleException expected) {
+                Assert.assertEquals("FILE_TRANSFER_STREAM_NOT_STARTED",
+                        expected.getMessage());
+            }
+            try {
+                tunnel.getSocket().getWriter().writeInstruction(
+                        new GuacamoleInstruction("end", "51"));
+                Assert.fail("opposite-direction metadata end must be rejected");
+            }
+            catch (GuacamoleException expected) {
+                Assert.assertEquals("FILE_TRANSFER_STREAM_NOT_STARTED",
+                        expected.getMessage());
+            }
 
             Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertEquals(1, protocol.metadataStreamCount());
+            Assert.assertEquals("blob", reader.readInstruction().getOpcode());
+            Assert.assertEquals("end", reader.readInstruction().getOpcode());
             Assert.assertEquals(0, protocol.metadataStreamCount());
-            Assert.assertEquals(writesBeforeMetadata + 3, raw.writes.size());
-            Assert.assertEquals("ack", raw.writes.get(writesBeforeMetadata).getOpcode());
-            Assert.assertEquals("blob", raw.writes.get(writesBeforeMetadata + 1).getOpcode());
-            Assert.assertEquals("end", raw.writes.get(writesBeforeMetadata + 2).getOpcode());
+
+            // Once the server data side is terminal, the same-direction
+            // server ACK is not a permitted duplicate and remains fail closed.
+            raw.reads.add(new GuacamoleInstruction("ack", "51", "wrong side", "0"));
+            try {
+                reader.readInstruction();
+                Assert.fail("same-direction metadata ACK must be rejected");
+            }
+            catch (GuacamoleException expected) {
+                Assert.assertEquals("FILE_TRANSFER_STREAM_NOT_STARTED",
+                        expected.getMessage());
+            }
+
+            // Terminal data duplicates from the opposite side must not be
+            // mistaken for metadata; only the reverse-direction success ACK
+            // below is allowed.
+            for (GuacamoleInstruction invalid : new GuacamoleInstruction[] {
+                    new GuacamoleInstruction("blob", "51", "e30="),
+                    new GuacamoleInstruction("end", "51")
+            }) {
+                try {
+                    tunnel.getSocket().getWriter().writeInstruction(invalid);
+                    Assert.fail("opposite-direction terminal data must be rejected");
+                }
+                catch (GuacamoleException expected) {
+                    Assert.assertEquals("FILE_TRANSFER_STREAM_NOT_STARTED",
+                            expected.getMessage());
+                }
+            }
+
+            // The reverse-direction success ACK is the only terminal duplicate
+            // allowed after the server data side has completed.
+            tunnel.getSocket().getWriter().writeInstruction(
+                    new GuacamoleInstruction("ack", "51", "late", "0"));
             Assert.assertTrue(raw.isOpen());
             Assert.assertTrue(tunnel.isOpen());
             Assert.assertTrue("filesystem metadata must not create audit events",
@@ -201,16 +248,58 @@ public final class Fe01204TransferProtocolRegressionTest {
             readMetadata(reader);
             Assert.assertEquals(1, protocol.metadataTerminalCount());
 
-            // A failed ACK is not a permitted terminal duplicate. It must
-            // follow the existing non-metadata ACK path without removing the
+            // A failed ACK is not a permitted terminal duplicate.  With no
+            // active user transfer it must fail closed without removing the
             // recent terminal that protects the late metadata blob.
-            tunnel.getSocket().getWriter().writeInstruction(
-                    new GuacamoleInstruction("ack", "63", "metadata failed", "19"));
+            try {
+                tunnel.getSocket().getWriter().writeInstruction(
+                        new GuacamoleInstruction("ack", "63", "metadata failed", "19"));
+                Assert.fail("failed ACK for metadata terminal must be rejected");
+            }
+            catch (GuacamoleException expected) {
+                Assert.assertEquals("FILE_TRANSFER_STREAM_NOT_STARTED",
+                        expected.getMessage());
+            }
             Assert.assertEquals(1, protocol.metadataTerminalCount());
             Assert.assertEquals("blob", reader.readInstruction().getOpcode());
             Assert.assertTrue(raw.isOpen());
             Assert.assertEquals(0, protocol.activeTransferCount());
             Assert.assertTrue(audit.events.isEmpty());
+        }
+        finally {
+            tunnel.close();
+        }
+    }
+
+    @Test
+    public void unknownFailedAckIsFailClosedButActiveTransferFailureStillRevokes()
+            throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit);
+        MemorySocket raw = raw();
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        try {
+            GuacamoleReader reader = tunnel.getSocket().getReader();
+            try {
+                tunnel.getSocket().getWriter().writeInstruction(
+                        new GuacamoleInstruction("ack", "64", "unknown failed", "19"));
+                Assert.fail("unknown failed ACK must be rejected");
+            }
+            catch (GuacamoleException expected) {
+                Assert.assertEquals("FILE_TRANSFER_STREAM_NOT_STARTED",
+                        expected.getMessage());
+            }
+
+            tunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
+                    "file", "64", "text/plain", "after-unknown.txt"));
+            raw.reads.add(new GuacamoleInstruction("ack", "64", "active failed", "19"));
+            Assert.assertEquals("ack", reader.readInstruction().getOpcode());
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertEquals(2, audit.events.size());
+            Assert.assertEquals(Fe01204TransferEventBridge.EventKind.FAIL,
+                    audit.events.get(1).getKind());
+            Assert.assertEquals("GUAC_ACK_19", audit.events.get(1).getReasonCode());
+            Assert.assertTrue(raw.isOpen());
         }
         finally {
             tunnel.close();
@@ -349,7 +438,8 @@ public final class Fe01204TransferProtocolRegressionTest {
         try {
             try {
                 tunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
-                        "blob", "63", "payload=/secret/report.txt"));
+                        "blob", "63",
+                        "payload=/secret/report.txt ip=198.51.100.24 account=alice@example.invalid"));
                 Assert.fail("unknown transfer stream must remain fail closed");
             }
             catch (GuacamoleException expected) {
@@ -367,6 +457,9 @@ public final class Fe01204TransferProtocolRegressionTest {
             Assert.assertFalse(event.toString().contains("payload"));
             Assert.assertFalse(event.toString().contains("secret"));
             Assert.assertFalse(event.toString().contains("report.txt"));
+            Assert.assertFalse(event.toString().contains("198.51.100.24"));
+            Assert.assertFalse(event.toString().contains("alice@example.invalid"));
+            Assert.assertFalse(event.toString().contains(raw.toString()));
             Assert.assertTrue(raw.isOpen());
             Assert.assertTrue(tunnel.isOpen());
         }
@@ -1746,6 +1839,12 @@ public final class Fe01204TransferProtocolRegressionTest {
 
         private MemorySocket(GuacamoleInstruction... instructions) {
             reads.addAll(Arrays.asList(instructions));
+        }
+
+        @Override
+        public String toString() {
+            return "raw-socket-secret=socket-raw-value account=alice@example.invalid"
+                    + " ip=198.51.100.24";
         }
 
         @Override

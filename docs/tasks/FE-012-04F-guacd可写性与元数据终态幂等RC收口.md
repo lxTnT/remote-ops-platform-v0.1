@@ -1,6 +1,6 @@
 # FE-012-04F：guacd 可写性与元数据终态幂等 RC 收口
 
-状态：`SCOPE_FROZEN / READY_FOR_IMPLEMENTATION / RC_ONLY / COMPANY_PENDING / FE012-05_BLOCKED`
+状态：`SCOPE_FROZEN / LOCAL_GATES_PASS / RC_REQUIRED / COMPANY_PENDING / FE012-05_BLOCKED`
 
 最后更新：2026-08-31
 
@@ -79,8 +79,9 @@ socket 未关闭。测试必须注明该序列当前是控制证据，不能伪�
 
 ### Slice C：metadata 终态幂等
 
-- active 命中时按现有 metadata 生命周期处理；
-- recent-terminal 只吸收协议允许的同 socket、同 stream 迟到/重复成功 ACK、blob、end；
+- active 命中时按现有 metadata 生命周期处理；metadata 的 data direction 由首次
+  `body(index)` 建立，终态只吸收同 socket、同 stream、同 data direction 的迟到/重复
+  blob/end；反方向仅允许成功 late ACK；
 - 失败 ACK、跨 socket、未知流和非法方向继续既有 fail-closed 语义；
 - 新合法 `body/file/put` 先使同键旧终态失效，再启动新 metadata/真实传输；
 - 状态按固定 TTL、固定最大条目和 socket close 清理；测试使用可控 clock/容量 seam，不使用 sleep。
@@ -139,7 +140,7 @@ socket 未关闭。测试必须注明该序列当前是控制证据，不能伪�
 
 | ID | 验收项 | 本机 | 精确 RC | 公司 |
 | --- | --- | --- | --- | --- |
-| 04F-01 | tmpfs mode 与 uid 1000 真实可写/清理 | STATIC_PASS / ZIP_PENDING | PENDING | PENDING |
+| 04F-01 | tmpfs mode 与 uid 1000 真实可写/清理 | LOCAL_STATIC_PASS | RC_RUNTIME_REQUIRED | PENDING |
 | 04F-02 | 六步序列含第二 ACK 透明且零审计 | PASS | PENDING | PENDING |
 | 04F-03 | 终态幂等、复用、容量/TTL/socket 隔离矩阵 | PASS | PENDING | PENDING |
 | 04F-04 | 脱敏异常诊断完整且无敏感泄漏 | PASS | PENDING | PENDING |
@@ -149,7 +150,7 @@ socket 未关闭。测试必须注明该序列当前是控制证据，不能伪�
 04F-01～04 本机通过为 `LOCAL_GATES_PASS`；精确 RC 和审查通过为 `RC_READY / COMPANY_PENDING`；
 公司完整通过才是 `COMPANY_PASS` 并允许重新评估 FE012-05。任何现场 FAIL 保持阻断。
 
-## 9. FE-012-04F 实现记录（执行候选，2026-08-31）
+## 9. FE-012-04F 实现与本机门禁记录（2026-08-31）
 
 本记录适用于分支 `codex/fe012-04f-rc1`、独立 worktree
 `F:\codex_worktree\fe012-04f-rc1`，执行基线为
@@ -164,32 +165,54 @@ Windows RDP 通过；实现提交 SHA 以执行器原子提交及交接报告为
   `server body(index,"/") -> client ack(0) -> server blob -> server end -> client ack(0) ->
   server error(769)`，第二个成功 ACK 透明、无用户 transfer/audit、副作用且 socket/tunnel
   保持打开。该测试是现场控制证据回归，不伪称该序列先 RED。
-- Slice C：metadata recent-terminal 按 socket identity + stream 绑定，默认容量 256、TTL
-  5 秒，socket close 清理；同键合法新 `body/file/put` 立即淘汰旧终态。覆盖重复 blob/end、
-  late success ACK、失败 ACK、跨 socket、容量淘汰、TTL 过期和真实流复用；TDD 首个重复
-  metadata blob 先以 `FILE_TRANSFER_STREAM_NOT_STARTED` RED，最小实现后 GREEN。
+- Slice C：metadata recent-terminal 按 socket identity + stream + data direction 绑定，默认
+  容量 256、TTL 5 秒，socket close 清理；同键合法新 `body/file/put` 立即淘汰旧终态。
+  同方向重复 blob/end 与反方向成功 late ACK可吸收；反方向 blob/end、同方向 ACK、失败 ACK、
+  跨 socket、容量淘汰、TTL 过期和真实流复用均有负向覆盖。TDD 首个重复 metadata blob
+  先以 `FILE_TRANSFER_STREAM_NOT_STARTED` RED，最小实现后 GREEN。
 - Slice D：异常诊断只保留 direction/opcode/数字 stream/不可逆 16 hex socket digest/
   active/recent-terminal/fixed error code，测试证明 payload、路径和原始 socket 值不出现在
   诊断事件中；诊断 sink 异常不会替换原始 fail-closed 异常。POC JAR builder、PowerShell
   validator 和 Python validator 均要求 `Fe01204TransferDiagnostics.class`。
 - Slice E：POC project、volume、ingress、companion tag、image manifest、包名、README、
-  runbook、AI 执行说明统一为 `v0.5.5-rc1`，保留唯一 `port=3389` 合同。未生成 ZIP；精确
-  Manifest/SOURCE/JAR/四镜像/外层 SHA 与候选 ZIP runtime gate 仍由主代理在组包阶段执行。
+  runbook、AI 执行说明统一为 `v0.5.5-rc1`，保留唯一 `port=3389` 合同。精确 RC 的
+  Manifest/SOURCE/JAR/四镜像/外层 SHA 与 ZIP runtime gate 遵循第 6～8 节发布冻结门禁。
 
 本机门禁记录：
 
 ```text
-docker ... mvn -B -DskipTests=false clean test package                    => 86/86 PASS
-docker ... mvn -B -Pfe012-04-poc -DskipTests=false clean test package      => 86/86 PASS
-docker ... mvn -B -Pfe012-04-poc -Dtest=Fe01204TransferProtocolRegressionTest test => 45/45 PASS
-PYTHONPATH=gateway python -m pytest -q gateway/tests                    => 106 passed / 4 skipped
+docker ... mvn -B -DskipTests=false clean test package                    => 87/87 PASS
+docker ... mvn -B -Pfe012-04-poc -DskipTests=false clean test package      => 87/87 PASS
+docker ... mvn -B -Pfe012-04-poc -Dtest=Fe01204TransferProtocolRegressionTest test => 46/46 PASS
+PYTHONPATH=gateway python -m pytest -q gateway/tests                    => 107 passed / 4 skipped
 python -m unittest discover -s deploy/p2-003/fe012-04-poc/tools -p 'test_*.py' => 51/51 PASS
 docker compose ... config --quiet                                        => PASS
 guacd uid1000 tmpfs stat/create/remove probe                             => PASS (local tagged image)
+Git Bash `bash -n` on 16 POC shell scripts                             => PASS
+PowerShell AST parse on 3 POC PowerShell scripts                       => PASS
 git diff --check                                                         => PASS
 ```
 
-剩余发布门禁：在原子提交后执行 Shell 语法、PowerShell AST、完整 diff 检查，按最终 SHA
-运行 builder 生成唯一候选 ZIP，再完成 package validator、Manifest UTF-8/LF、SOURCE/JAR/
-四镜像/外层 SHA 和候选 ZIP 真实 Docker runtime gate。公司 12 字段和真实 Windows/RDPDR
-结果保持 `PENDING`。
+发布冻结门禁：主代理必须从实现提交执行 Shell 语法、PowerShell AST、完整 diff 检查，
+再运行 builder 生成唯一精确 RC ZIP，并完成 package validator、Manifest UTF-8/LF、
+SOURCE/JAR/四镜像/外层 SHA 与 ZIP 真实 Docker runtime gate。公司 12 字段和真实
+Windows/RDPDR 结果保持 `PENDING`。
+
+## 10. FE-012-04F 双轴审查修复记录（2026-08-31）
+
+首轮 Spec/Standards 审查发现三类必须闭环的缺口，已在同一分支追加修复：
+
+- `tools/validate-poc-package.ps1` 的 `IMAGE-MANIFEST` 正确要求
+  `fe012-04-poc-image-manifest-v0.5.5-rc1`；Gateway contract 增加构建器和校验器
+  操作文件的旧 RC 残留定向负测，历史任务记录不参与该检查。
+- metadata 终态记录 data direction。只有完成侧的重复 blob/end 可吸收；反方向 blob/end、
+  同方向 ACK、跨 socket 和未知流维持 `FILE_TRANSFER_STREAM_NOT_STARTED`；反方向成功
+  late ACK 保持现场六步序列兼容。无 active user transfer 时失败 ACK 也固定 fail-closed；
+  active user transfer 的失败 ACK 继续走原有 fail/revoke 审计路径。
+- 诊断回归增加虚构 IP、账号和 raw socket 字符串，验证事件及日志文本均不包含这些值；
+  实现记录和验收矩阵改用稳定的 `LOCAL_GATES_PASS / RC_REQUIRED / COMPANY_PENDING`
+  状态，不用构建时瞬态描述。
+
+修复后本机状态：`LOCAL_GATES_PASS / RC_REQUIRED / COMPANY_PENDING`。公司字段仍为
+`PENDING`；真实 Windows/RDPDR、BOTH 双向传输与精确 RC 现场门禁须由发布冻结和公司验证
+分别完成，不能以本机测试替代。

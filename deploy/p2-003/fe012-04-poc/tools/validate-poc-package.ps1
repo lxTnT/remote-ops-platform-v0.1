@@ -346,7 +346,7 @@ try {
     finally { $jar.Dispose() }
     $imageManifestPath = Join-Path $stage 'images/IMAGE-MANIFEST.txt'
     $imageManifest = Decode-Utf8 ([IO.File]::ReadAllBytes($imageManifestPath)) 'images/IMAGE-MANIFEST.txt' $true
-    if ($imageManifest -notmatch '(?m)^format=fe012-04-poc-image-manifest-v0\.5\.4$') {
+    if ($imageManifest -notmatch '(?m)^format=fe012-04-poc-image-manifest-v0\.5\.5-rc1$') {
         Fail 'IMAGE-MANIFEST format is not v0.5.5-rc1'
     }
     if ($imageManifest -notmatch '(?m)^archive-format=canonical-docker-save-v1$') {
