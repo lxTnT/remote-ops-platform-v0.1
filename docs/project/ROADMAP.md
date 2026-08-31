@@ -125,10 +125,11 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
   FE012-04F 实现、本机全量门禁和最终 Spec/Standards 复审曾 PASS，但公司 rc1 真实会话已 FAIL。
   公司随后以协议实验正式勘误根因：未注册 audio/clipboard 等外来流的 blob/end/ack/error 被误送
   文件传输状态机。FE012-04G 已完成 R1-R4 解释器修复、client/server 真实序列回放、四策略和
-  终态/隔离负向回归；follow-up 又收口了审计失败逐流 abort、传输终态迟到帧、有界分帧缓冲、
-  全局 kill-switch/admission 串行化及 stale-RC canonical packageFiles 全包扫描，双轴复审无未关闭
-  P0/P1/P2。Java/Gateway/Compose/脚本/Manifest、精确发布链和隔离 `v0.5.5-rc2` 非交付 POC
-  均需从最终冻结 SHA 生成；本机 PASS、精确 ZIP 四联和公司真实证据继续严格分层，FE012-05 继续阻断。
+  终态/隔离负向回归；公司 rc2 已确认外来协议流不再杀 tunnel，真实下载、清理、租约隔离和 NLA
+  通过，但整体仍因上传路径、BUSY 异常、紧急开关字段反义和审计故障注入缺口而 FAIL。FE-012-04H
+  已冻结 `v0.5.5-rc3` 的安全路径解析、逐流拒绝、显式紧急开关、租约策略诊断与一次性审计故障注入；
+  方向策略只诊断不盲修。04H 当前尚未实现、组包或交公司，本机 PASS、精确 ZIP 四联和公司真实证据
+  继续严格分层，FE012-05 继续阻断。
 
 ## 阶段控制原则
 

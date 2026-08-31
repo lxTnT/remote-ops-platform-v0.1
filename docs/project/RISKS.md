@@ -259,15 +259,23 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
   5s/15s 轮询、三失败熔断和动作后即时刷新；PVE 外部 I/O 保持事务外、刷新后事务内重新校验。
 - **R-100 / OPEN / P0 / FE01204_RUNTIME_EVIDENCE**：FE012-04 连续现场失败说明结构校验和单元测试
   不能替代真实 guacd/Guacamole/浏览器/Windows RDP 接线。v0.5.4 已证实 uid 1000 HOME 不可写；
-  rc1 协议实验已将误杀根因勘误为未注册 audio/clipboard 等外来流进入文件传输状态机。rc2
-  已在本机完成 R1-R4 回归和发布链门禁，但仍必须由公司对同一字节执行全新资源、真实浏览器
-  5 分钟、RDPDR、BOTH 和审计验证；不得用本机 PASS 关闭本风险。
+  rc1 协议实验已将误杀根因勘误为未注册 audio/clipboard 等外来流进入文件传输状态机。公司 rc2
+  已证明该原始缺陷关闭，但又在真实上传、并发拒绝、紧急开关和审计故障场景暴露合同缺口，整体
+  `POC_RESULT=FAIL`。04H/rc3 仍必须对同一字节执行全新资源、真实浏览器 5 分钟、RDPDR、四策略、
+  BOTH、紧急开关、审计故障注入和清理；不得用本机 PASS 关闭本风险。
 
-- **R-101 / MITIGATED_LOCAL / COMPANY_PENDING / P0 / FE01204_FOREIGN_STREAM_SEMANTICS**：公司 rc1 五次真实浏览器
+- **R-101 / MITIGATED_COMPANY / RC3_REGRESSION_REQUIRED / P0 / FE01204_FOREIGN_STREAM_SEMANTICS**：公司 rc1 五次真实浏览器
   会话证明，Guacamole 伴生的 `audio`/`clipboard`/`audioinput` 等未注册流会把后续
   `blob/end/ack/error` 误送文件传输解释器，抛 `FILE_TRANSFER_STREAM_NOT_STARTED` 并杀死 tunnel；
   mock 未覆盖这些指令，因而不能替代真实协议回放。FE-012-04G 已按 R1-R4 让结构合法的未注册流
   原样转发，仅对自身注册流执行策略/审计/fail-closed，并加入 client/server 真实外来流向量、四策略、
   终态/隔离、全局 kill-switch/admission 串行化和 canonical packageFiles stale-RC 全包扫描回归；
-  本机 Spec/Standards 双轴与发布链门禁通过，精确 rc2 POC 已可交公司，真实 5 分钟、RDPDR、BOTH
-  双向文件及 12 字段证据仍待取得，故风险保持 COMPANY_PENDING。
+  公司 rc2 已确认外来流不再杀 tunnel，故原缺陷已取得现场缓解证据；rc3 修改同一解释器和控制链，
+  仍须将真实外来流与 5 分钟 tunnel 存活纳入回归，避免收口其他缺陷时重新引入。
+
+- **R-102 / OPEN / P0 / FE01204_RC3_CONTROL_CONTRACTS**：rc2 公司证据显示上传文件名、BUSY 拒绝、
+  紧急开关 API 和审计失败验证仍存在控制合同风险。路径解析若过严会拒绝 Guacamole 合法根路径名，
+  过宽则可能引入路径穿越；BUSY 抛异常会扩大为整个 RDP 中断；`enabled` 同时被理解为开关启用和传输
+  启用会导致应急操作反向；无确定性注入则审计 fail-closed 无法复验。04H 通过安全路径规范、逐流
+  abort、显式 `killSwitchEnabled`/`transferEnabled`、generation 一次性注入及租约冻结策略快照收口。
+  方向策略当前只有症状，禁止在缺少同一 fresh lease 的参数与时序证据时盲改映射。
