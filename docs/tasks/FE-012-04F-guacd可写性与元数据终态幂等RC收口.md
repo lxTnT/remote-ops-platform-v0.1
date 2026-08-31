@@ -234,3 +234,12 @@ Windows/RDPDR 结果保持 `PENDING`。
 再以 uid/gid 1000 执行该固定脚本。assembly contract 固定 write→copy→exec 顺序并禁止旧 `sh -c`
 路径；uid1000、mode 1777、stat/create/remove 的实质门禁未被跳过或放宽。该修复须随新的冻结 SHA
 重新执行完整精确 RC 构建。
+
+后续冻结重建还在构建前置检查发现 Docker Desktop 经 `docker load` 后只稳定保留
+`repository@digest`，不再解析本地 `repository:tag@digest`，即使 tag 和 image ID 内容均未变化。
+构建器从 Maven/Python 各自唯一的 digest 变量派生规范的 `repository@sha256` 执行引用和原
+tag+digest IMAGE-MANIFEST 记录；同一个 Python 执行引用还通过受控 `PYTHON_BASE_IMAGE` build arg
+进入 companion 的真实 BuildKit `FROM` 数据流。Dockerfile 保留相同 digest 的 canonical 默认值，
+供包内独立结构检查使用。执行与记录不再重复硬编码，未改为浮动 tag 或 image ID 猜测。
+assembly contract 固定实际引用与记录引用，新的冻结 SHA 必须重跑 Maven、可重复 companion 构建、
+包级 validator 和真实 candidate runtime gate。

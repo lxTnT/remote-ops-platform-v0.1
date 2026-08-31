@@ -42,6 +42,7 @@ GUACD_MOUNT_VALIDATOR = (
 ).read_text(encoding="utf-8") if (ROOT / "tools/validate_guacd_mounts.py").is_file() else ""
 PACKAGE_VALIDATOR = (ROOT / "tools/validate-poc-package.ps1").read_text(encoding="utf-8")
 BUILDER = (ROOT / "tools/build-poc-package.ps1").read_text(encoding="utf-8")
+COMPANION_DOCKERFILE = (ROOT / "companion/Dockerfile").read_text(encoding="utf-8")
 PYTHON_VALIDATOR = (ROOT / "validator/fe012_04_validator.py").read_text(encoding="utf-8")
 RUNBOOK = (ROOT / "COMPANY-POC-RUNBOOK.md").read_text(encoding="utf-8")
 COMPANY_PROMPT = (
@@ -574,6 +575,28 @@ class AssemblyContractTest(unittest.TestCase):
         self.assertLess(PACKAGE_RUNTIME_GATE.index(write_probe), PACKAGE_RUNTIME_GATE.index(copy_probe))
         self.assertLess(PACKAGE_RUNTIME_GATE.index(copy_probe), PACKAGE_RUNTIME_GATE.index(invoke_probe))
         self.assertNotIn("'/bin/sh', '-c', $guacdWriteProbe", PACKAGE_RUNTIME_GATE)
+
+    def test_builder_uses_local_stable_repo_digest_refs_for_build_images(self) -> None:
+        maven_digest = re.search(r"\$mavenDigest = '(sha256:[0-9a-f]{64})'", BUILDER)
+        python_digest = re.search(r"\$pythonDigest = '(sha256:[0-9a-f]{64})'", BUILDER)
+        self.assertIsNotNone(maven_digest)
+        self.assertIsNotNone(python_digest)
+        self.assertIn('$mavenImage = "maven@$mavenDigest"', BUILDER)
+        self.assertIn(
+            '$mavenImageRecord = "maven:3.9-eclipse-temurin-8@$mavenDigest"', BUILDER
+        )
+        self.assertIn('$pythonImage = "python@$pythonDigest"', BUILDER)
+        self.assertIn(
+            '$pythonImageRecord = "python:3.12-alpine@$pythonDigest"', BUILDER
+        )
+        self.assertIn('"maven-image=$mavenImageRecord"', BUILDER)
+        self.assertIn('"python-image=$pythonImageRecord"', BUILDER)
+        self.assertIn("'--build-arg', \"PYTHON_BASE_IMAGE=$pythonImage\"", BUILDER)
+        self.assertRegex(
+            COMPANION_DOCKERFILE,
+            rf"(?m)^ARG PYTHON_BASE_IMAGE=python@{re.escape(python_digest.group(1))}$",
+        )
+        self.assertIn("FROM ${PYTHON_BASE_IMAGE}", COMPANION_DOCKERFILE)
 
     def test_runtime_cleanup_aggregates_independent_checks_and_retains_diagnostics(self) -> None:
         self.assertTrue(PACKAGE_RUNTIME_GATE, "candidate ZIP runtime gate is required")
