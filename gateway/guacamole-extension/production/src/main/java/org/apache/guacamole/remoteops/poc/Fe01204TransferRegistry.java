@@ -72,6 +72,13 @@ public final class Fe01204TransferRegistry {
     private static final Map<String, ActivitySnapshot> RETIRED_ACTIVITY_SOURCES =
             new TreeMap<String, ActivitySnapshot>();
     /**
+     * Serializes the process-wide kill switch with transfer admission. The
+     * interpreter holds this lock through its admission decision and insert;
+     * cancellation only holds it while publishing the disabled state, then
+     * cancels each live socket outside the lock to avoid lock inversion.
+     */
+    private static final Object ADMISSION_LOCK = new Object();
+    /**
      * A companion outage or kill switch blocks new transfers while leaving
      * the RDP tunnel itself usable.  The value is deliberately process-local:
      * only live POC sockets in this JVM may be cancelled.
@@ -132,16 +139,24 @@ public final class Fe01204TransferRegistry {
     }
 
     static boolean transfersEnabled() {
-        return transfersEnabled;
+        synchronized (ADMISSION_LOCK) {
+            return transfersEnabled;
+        }
     }
 
     static void setTransfersEnabled(boolean enabled) {
-        transfersEnabled = enabled;
+        synchronized (ADMISSION_LOCK) {
+            transfersEnabled = enabled;
+        }
+    }
+
+    /** Package-private seam shared by the interpreter's admission gate. */
+    static Object admissionLock() {
+        return ADMISSION_LOCK;
     }
 
     /** Externally callable POC-only kill switch. */
     public static void cancelAllActive(String reason) {
-        transfersEnabled = false;
         String value = reason == null ? "TRANSFER_CANCELLED" : reason;
         for (int index = 0; index < value.length(); index++) {
             if (Character.isISOControl(value.charAt(index))) {
@@ -151,6 +166,9 @@ public final class Fe01204TransferRegistry {
         }
         if (value.trim().isEmpty())
             value = "TRANSFER_CANCELLED";
+        synchronized (ADMISSION_LOCK) {
+            transfersEnabled = false;
+        }
         for (Target target : LIVE_SOCKETS.toArray(new Target[LIVE_SOCKETS.size()])) {
             try {
                 target.cancelActive(value);

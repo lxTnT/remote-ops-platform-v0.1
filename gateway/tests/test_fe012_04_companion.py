@@ -581,19 +581,18 @@ def test_operational_build_and_validation_files_reject_stale_rc_residue(
     tmp_path: Path,
 ) -> None:
     root = Path(__file__).parents[2] / "deploy/p2-003/fe012-04-poc"
-    operational_files = (
-        root / ".env.example",
-        root / "COMPANY-AI-EXECUTION-PROMPT.md",
-        root / "COMPANY-POC-RUNBOOK.md",
-        root / "README.md",
-        root / "EXACT-EVENT-BOUNDARY.md",
-        root / "docker-compose.yml",
-        root / "tools/build-poc-package.ps1",
-        root / "tools/validate-poc-package.ps1",
-        root / "tools/validate-package-runtime.ps1",
-        root / "tools/validate_guacd_mounts.py",
-        root / "validator/fe012_04_validator.py",
+    builder = (root / "tools/build-poc-package.ps1").read_text(encoding="utf-8")
+    package_files_match = re.search(
+        r"\$packageFiles\s*=\s*@\((.*?)\n\s*\)", builder, re.DOTALL
     )
+    assert package_files_match, "builder must expose the canonical package file list"
+    package_relatives = re.findall(r"'([^']+)'", package_files_match.group(1))
+    assert package_relatives, "canonical package file list must not be empty"
+    assert len(package_relatives) == len(set(package_relatives)), (
+        "canonical package file list must not contain duplicates"
+    )
+    operational_files = tuple(root / relative for relative in package_relatives)
+    assert all(path.is_file() for path in operational_files)
     stale_rc = re.compile(
         r"v0[.]5[.](?:0|1|2|3|4|5-rc1)(?![0-9])|"
         r"v0-5-(?:0|1|2|3|4|5-rc1)(?![0-9-])"

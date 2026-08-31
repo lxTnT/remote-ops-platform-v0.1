@@ -12,9 +12,12 @@ import java.util.Collections;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Queue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 import org.apache.guacamole.GuacamoleException;
 import org.apache.guacamole.io.GuacamoleReader;
@@ -1754,6 +1757,71 @@ public final class Fe01204TransferProtocolRegressionTest {
         Assert.assertEquals(1, Fe01204TransferProtocol.liveSocketCount());
         downloadTunnel.close();
         Assert.assertEquals(0, Fe01204TransferProtocol.liveSocketCount());
+    }
+
+    @Test
+    public void globalCancelAndAdmissionAreSerialized() throws Exception {
+        Fe01204TransferProtocol.setGlobalTransfersEnabled(true);
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit);
+        MemorySocket raw = raw();
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        CountDownLatch writerStarted = new CountDownLatch(1);
+        CountDownLatch cancelStarted = new CountDownLatch(1);
+        CountDownLatch writerDone = new CountDownLatch(1);
+        CountDownLatch cancelDone = new CountDownLatch(1);
+        AtomicReference<Throwable> failure = new AtomicReference<Throwable>();
+        Thread writer = new Thread(() -> {
+            writerStarted.countDown();
+            try {
+                tunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
+                        "file", "84", "text/plain", "race.txt"));
+            }
+            catch (Throwable exception) {
+                failure.compareAndSet(null, exception);
+            }
+            finally {
+                writerDone.countDown();
+            }
+        });
+        Thread canceller = new Thread(() -> {
+            cancelStarted.countDown();
+            try {
+                Fe01204TransferProtocol.cancelAllActive("race-cancel");
+            }
+            catch (Throwable exception) {
+                failure.compareAndSet(null, exception);
+            }
+            finally {
+                cancelDone.countDown();
+            }
+        });
+        try {
+            // Hold the shared admission lock while both operations are
+            // launched. Whichever thread acquires it first is the linearized
+            // winner; the other must observe the resulting terminal state and
+            // no transfer may remain after both complete.
+            synchronized (Fe01204TransferRegistry.admissionLock()) {
+                writer.start();
+                canceller.start();
+                Assert.assertTrue(writerStarted.await(2L, TimeUnit.SECONDS));
+                Assert.assertTrue(cancelStarted.await(2L, TimeUnit.SECONDS));
+            }
+            Assert.assertTrue(writerDone.await(2L, TimeUnit.SECONDS));
+            Assert.assertTrue(cancelDone.await(2L, TimeUnit.SECONDS));
+            Assert.assertNull(failure.get());
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertFalse(Fe01204TransferRegistry.transfersEnabled());
+            Assert.assertTrue(raw.isOpen());
+            Assert.assertTrue(tunnel.isOpen());
+        }
+        finally {
+            if (writer.isAlive())
+                writer.interrupt();
+            if (canceller.isAlive())
+                canceller.interrupt();
+            tunnel.close();
+        }
     }
 
     @Test

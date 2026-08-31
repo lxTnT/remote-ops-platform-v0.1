@@ -480,47 +480,53 @@ final class Fe01204TransferInterpreter {
         String stream = streamId(streamValue);
         String object = objectId == null ? null : objectId(objectId);
         String safeFilename = validateFilename(filename);
-        if (!Fe01204TransferRegistry.transfersEnabled()) {
-            rejectTransfer(socket, direction, stream, "FILE_TRANSFER_GLOBAL_DISABLED");
-            return false;
-        }
-        if ((direction == Fe01204TransferEventBridge.Direction.UPLOAD
-                && !policy.isUploadEnabled())
-                || (direction == Fe01204TransferEventBridge.Direction.DOWNLOAD
-                && !policy.isDownloadEnabled())) {
-            rejectTransfer(socket, direction, stream, "FILE_TRANSFER_DIRECTION_DISABLED");
-            return false;
-        }
         Fe01204TransferEventBridge.EventContext context = context(direction, stream, safeFilename);
         TransferState state = new TransferState(key(socket, direction, stream), socket, direction,
                 stream, object, context);
         synchronized (gate) {
-            if (hasMetadata(socket, stream))
-                throw new GuacamoleException("FILE_TRANSFER_STREAM_BUSY");
-            if (hasDirection(direction))
-                throw new GuacamoleException("FILE_TRANSFER_DIRECTION_BUSY");
-            try {
-                // Audit start is fail-closed and happens before the decorator
-                // forwards the first file instruction to guacd.
-                eventBridge.start(context);
+            synchronized (Fe01204TransferRegistry.admissionLock()) {
+                // Global cancellation and transfer admission share the registry's
+                // process-wide lock below. The registry flips the switch before
+                // asking each live socket to cancel; holding it through admission
+                // prevents a racing caller from inserting after cancellation.
+                if (!Fe01204TransferRegistry.transfersEnabled()) {
+                    rejectTransfer(socket, direction, stream, "FILE_TRANSFER_GLOBAL_DISABLED");
+                    return false;
+                }
+                if ((direction == Fe01204TransferEventBridge.Direction.UPLOAD
+                        && !policy.isUploadEnabled())
+                        || (direction == Fe01204TransferEventBridge.Direction.DOWNLOAD
+                        && !policy.isDownloadEnabled())) {
+                    rejectTransfer(socket, direction, stream, "FILE_TRANSFER_DIRECTION_DISABLED");
+                    return false;
+                }
+                if (hasMetadata(socket, stream))
+                    throw new GuacamoleException("FILE_TRANSFER_STREAM_BUSY");
+                if (hasDirection(direction))
+                    throw new GuacamoleException("FILE_TRANSFER_DIRECTION_BUSY");
+                try {
+                    // Audit start is fail-closed and happens before the decorator
+                    // forwards the first file instruction to guacd.
+                    eventBridge.start(context);
+                }
+                catch (Exception exception) {
+                    // An audit outage is a per-transfer policy refusal. Do not let
+                    // the socket decorator turn it into a tunnel failure.
+                    rememberTransferTerminal(socket, direction, stream);
+                    socket.sendAbort(direction, stream, "TRANSFER_START_AUDIT_FAILED");
+                    return false;
+                }
+                // A valid new transfer supersedes a prior terminal record with the
+                // same socket/stream identity in either direction. This keeps
+                // stream reuse explicit and prevents an opposite-direction stale
+                // terminal from swallowing the new transfer's control frames.
+                forgetMetadataTerminal(socket, stream);
+                forgetTransferTerminal(socket,
+                        Fe01204TransferEventBridge.Direction.UPLOAD, stream);
+                forgetTransferTerminal(socket,
+                        Fe01204TransferEventBridge.Direction.DOWNLOAD, stream);
+                transfers.put(state.key, state);
             }
-            catch (Exception exception) {
-                // An audit outage is a per-transfer policy refusal. Do not let
-                // the socket decorator turn it into a tunnel failure.
-                rememberTransferTerminal(socket, direction, stream);
-                socket.sendAbort(direction, stream, "TRANSFER_START_AUDIT_FAILED");
-                return false;
-            }
-            // A valid new transfer supersedes a prior terminal record with the
-            // same socket/stream identity in either direction. This keeps
-            // stream reuse explicit and prevents an opposite-direction stale
-            // terminal from swallowing the new transfer's control frames.
-            forgetMetadataTerminal(socket, stream);
-            forgetTransferTerminal(socket,
-                    Fe01204TransferEventBridge.Direction.UPLOAD, stream);
-            forgetTransferTerminal(socket,
-                    Fe01204TransferEventBridge.Direction.DOWNLOAD, stream);
-            transfers.put(state.key, state);
         }
         return true;
     }

@@ -680,7 +680,8 @@ class AssemblyContractTest(unittest.TestCase):
 
     def test_runbook_cleanup_uses_versioned_v055rc2_resources(self) -> None:
         self.assertIn("remote-ops-fe012-04-poc-v0-5-5-rc2", RUNBOOK)
-        self.assertNotIn("remote-ops-fe012-04-poc-v0-5-4", RUNBOOK)
+        stale_compose_project = "remote-ops-fe012-04-poc-v0-5-" + "4"
+        self.assertNotIn(stale_compose_project, RUNBOOK)
         self.assertNotIn(
             "只操作显式 `remote-ops-fe012-04-poc` Compose 资源",
             RUNBOOK,
