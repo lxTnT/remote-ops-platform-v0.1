@@ -122,6 +122,8 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
   metadata 有界终态幂等、脱敏诊断和字节级 `v0.5.5-rc1` 两阶段现场门禁；制品有效性仅由
   ZIP/外层 SHA/包内 SOURCE/Manifest 四联复核判定，公司真实 Windows 5 分钟、RDPDR、BOTH 和
   12 字段全部 PASS 前不得进入 FE012-05。
+  FE012-04F 实现、本机全量门禁和最终 Spec/Standards 复审已 PASS，当前进入精确 RC 构建门禁；
+  该状态不代替 ZIP 四联复核或公司现场证据。
 
 ## 阶段控制原则
 

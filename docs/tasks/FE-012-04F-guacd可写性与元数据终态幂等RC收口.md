@@ -1,6 +1,6 @@
 # FE-012-04F：guacd 可写性与元数据终态幂等 RC 收口
 
-状态：`SCOPE_FROZEN / LOCAL_GATES_PASS / RC_REQUIRED / COMPANY_PENDING / FE012-05_BLOCKED`
+状态：`SCOPE_FROZEN / LOCAL_GATES_PASS / REVIEW_PASS / RC_BUILD_GATES_READY / COMPANY_PENDING / FE012-05_BLOCKED`
 
 最后更新：2026-08-31
 
@@ -220,3 +220,7 @@ Windows/RDPDR 结果保持 `PENDING`。
 修复后本机状态：`LOCAL_GATES_PASS / RC_REQUIRED / COMPANY_PENDING`。公司字段仍为
 `PENDING`；真实 Windows/RDPDR、BOTH 双向传输与精确 RC 现场门禁须由发布冻结和公司验证
 分别完成，不能以本机测试替代。
+
+最终 Spec 与 Standards 复审均为 `PASS`，无未关闭 P0/P1 finding。该结论将任务推进到
+`RC_BUILD_GATES_READY`，不提前改变精确 RC 或公司字段；二者仍分别由包级四联复核和公司现场
+证据判定。

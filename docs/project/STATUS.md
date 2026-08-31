@@ -1,7 +1,7 @@
 # 项目状态
 
 更新时间：2026-08-31
-总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04E_COMPANY_BLOCKED / FE012-04F_READY_FOR_IMPLEMENTATION / RC_ONLY
+总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04E_COMPANY_BLOCKED / FE012-04F_LOCAL_GATES_PASS / REVIEW_PASS / RC_BUILD_GATES_READY
 当前阶段：FE-012 内部试用资源配置、新鲜度/到期释放与租约级文件传输；FE-010 继续 deferred / POC_BLOCKED
 健康度：黄色（FE-012 资源配置、状态新鲜度、断开重连刷新和到期安全释放已本机实现并通过双轴审查；真实 Windows 文件传输 POC、正式文件传输、累计公司验证和最终包仍待完成）
 
@@ -91,6 +91,12 @@ FE012-05 继续阻断。
 socket-scoped、有容量/TTL 上限且可被合法新流覆盖的 metadata 终态幂等和脱敏诊断，并以同一字节
 `v0.5.5-rc1` 执行公司真实 Windows 5 分钟、RDPDR、BOTH 与 12 字段门禁。公司 PASS 前 FE012-05
 继续阻断。
+
+FE012-04F 已完成实现与两轮审查闭环：Java default/POC 各 `87/87`、协议公共 seam `46/46`、
+Gateway `107 passed / 4 skipped`、POC tools `51/51`，真实本机 guacd uid1000 两个 tmpfs
+stat/create/remove、Compose/Shell/PowerShell 和 diff-check 均通过。首轮 Manifest 版本残留、终态
+方向/失败 ACK、诊断脱敏和动态台账 finding 已全部关闭；最终 Spec/Standards 均 PASS。当前只推进到
+`RC_BUILD_GATES_READY`，精确 RC 四联复核和公司真实 Windows 字段仍为 `PENDING`。
 
 并行准备：FE-011 r1 公司验证已因登录页坍缩阻断；本轮按 R2 任务书修复所有无侧栏认证状态、认证标题和
 用户名输入语义，修复根 Manifest UTF-8 LF 生成与 validator 负门禁，并把尚未公司验证的 FE-009C r3 矩阵纳入
