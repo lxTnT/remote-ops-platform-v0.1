@@ -1,6 +1,6 @@
 # FE-012-04E：Docker tmpfs 运行时一致性与原样执行收口
 
-状态：`SCOPE_FROZEN / READY_FOR_IMPLEMENTATION / COMPANY_BLOCKED / NON-DELIVERY`
+状态：`SCOPE_FROZEN / IMPLEMENTED_LOCAL_GATES_PASS / PACKAGE_CANDIDATE_PASS / COMPANY_BLOCKED / NON-DELIVERY`
 
 最后更新：2026-08-31
 
@@ -161,3 +161,33 @@ project、volume、两张 ingress、guacd/companion tag、image manifest、包�
 - 候选 ZIP 的真实 Docker gate、包级 validator 与双轴审查全部 PASS：`PACKAGE_READY`；
 - 公司完整 12 字段全部 PASS：`COMPANY_PASS`，届时才可评估解锁 FE012-05；
 - v0.5.4 产生后，v0.5.3 永久保留为 `COMPANY_BLOCKED` 历史，不覆盖、不修改、不复用。
+
+## 11. FE-012-04E 实现记录（执行候选）
+
+- 分支：`codex/fe012-04e-runtime-contract`；基线：`2ecf53b`；实现提交以本次原子 Git
+  交接记录为准；实现仅限 FE012-04 POC。
+  装配、validator、builder/package tooling、必要 POC Gateway 测试和本任务书。
+- TDD RED：新增合同首先证明短语法 `tmpfs:`、缺失/重复/host source、错误
+  `/transfer` source、`create_host_path`、安全降级、catalog 缺 port 和缺 runtime gate
+  会被旧门禁放过或无法执行；新增 Docker Desktop drive/slash/VM Source 规范化测试先以
+  `guacd /transfer source is not the controlled runtime directory` 失败。
+- TDD GREEN：Compose 仅保留 `/tmp`、`/home/guacd` 两个无 source 的长语法 `type: tmpfs`
+  及唯一受控 `/transfer` bind；prepare/preflight/Python/assembly/package 固定唯一
+  `connection.poc-connection.parameter.port=3389`；runtime validator 精确检查三 mount、
+  hardening 和两网络，且对 Docker Desktop 允许的受限 Source 表示做规范化等价比较，期望值
+  仍来自独立解析的本轮 runtime 目录；package validator 强制调用候选 ZIP runtime gate。
+- 本机静态/单元门禁：POC tools `48/48`；Gateway `106 passed/4 skipped`；Java default
+  `79/79`；Java POC `79/79`；Compose config PASS；Git Bash `16` 个脚本语法 PASS；
+  PowerShell AST `4` 个脚本 PASS；`git diff --check` PASS。Java 行为未改动；公司
+  Windows/RDP 12 字段保持 `PENDING`。
+- 临时候选 ZIP（仅系统 Temp，不是交付物）在提交
+  `f0bc5c705aec12b8f4f9954667fea3262edb291f` 上构建，包级 validator 与真实 Docker
+  runtime gate PASS；ZIP SHA-256 为
+  `4797ba42812056725cc2d655cd6b3501cb8e5a2494115c0df5bc7b25b5d27e57`。gate 从 ZIP
+  解压目录加载包内镜像，只启动 guacd，真实 inspect 的三 mount、hardening、两网络均
+  通过，finally 精确清理后无本轮容器/网络残留。
+- 对同一候选 ZIP 做的短语法回退（只将 guacd 两个 tmpfs 改回服务级 `tmpfs:`）使真实
+  runtime gate 以 exit `1` 稳定 RED，且清理后无残留；证明门禁没有同时接受短/长两套表示。
+- 候选 ZIP、正式包、主线整合和公司验证不在本执行器范围；最终 `PACKAGE_READY` 由主代理
+  在双轴审查、主线冻结和重新组包后判定。上述临时 ZIP 和短语法变体均已清理，不进入 Git
+  或 `evidence/`。

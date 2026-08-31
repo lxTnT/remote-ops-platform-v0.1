@@ -43,8 +43,8 @@ docker inspect "${guacd_id}" >"${guacd_inspect}" 2>"${compose_error}" \
 python3 "${ROOT_DIR}/tools/validate_guacd_mounts.py" \
   --inspect "${guacd_inspect}" \
   --transfer-source "${transfer_source}" \
-  --expected-network remote-ops-fe012-04-poc-v0-5-3-guac-backend \
-  --expected-network remote-ops-fe012-04-poc-v0-5-3-rdp-egress \
+  --expected-network remote-ops-fe012-04-poc-v0-5-4-guac-backend \
+  --expected-network remote-ops-fe012-04-poc-v0-5-4-rdp-egress \
   || fail 'guacd mount or hardening contract is not exact'
 
 database="$(env_value FE012_04_POC_MYSQL_DATABASE)"

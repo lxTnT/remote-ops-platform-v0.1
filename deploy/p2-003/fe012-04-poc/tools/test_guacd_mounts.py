@@ -18,8 +18,8 @@ SPEC.loader.exec_module(MODULE)
 
 TRANSFER_SOURCE = "/runtime/transfer"
 EXPECTED_NETWORKS = (
-    "remote-ops-fe012-04-poc-v0-5-3-guac-backend",
-    "remote-ops-fe012-04-poc-v0-5-3-rdp-egress",
+    "remote-ops-fe012-04-poc-v0-5-4-guac-backend",
+    "remote-ops-fe012-04-poc-v0-5-4-rdp-egress",
 )
 
 
@@ -112,16 +112,35 @@ class GuacdMountContractTest(unittest.TestCase):
         )
         self.assert_rejected(
             lambda record: record["NetworkSettings"]["Networks"].update(
-                {"remote-ops-fe012-04-poc-v0-5-3-unexpected": {}}
+                {"remote-ops-fe012-04-poc-v0-5-4-unexpected": {}}
             )
         )
 
         def replace_network(record: dict) -> None:
             networks = record["NetworkSettings"]["Networks"]
             networks.pop(EXPECTED_NETWORKS[0])
-            networks["remote-ops-fe012-04-poc-v0-5-3-wrong"] = {}
+            networks["remote-ops-fe012-04-poc-v0-5-4-wrong"] = {}
 
         self.assert_rejected(replace_network)
+
+    def test_docker_desktop_source_spellings_are_canonicalized(self) -> None:
+        record = valid_record()
+        record["Mounts"][2]["Source"] = (
+            "/run/desktop/mnt/host/f/Temp/FE012/transfer"
+        )
+        MODULE.validate(
+            record,
+            transfer_source=r"F:\Temp\FE012\transfer",
+            expected_networks=EXPECTED_NETWORKS,
+        )
+
+        record = valid_record()
+        record["Mounts"][2]["Source"] = r"f:\temp\fe012\transfer"
+        MODULE.validate(
+            record,
+            transfer_source=r"F:\Temp\FE012\transfer",
+            expected_networks=EXPECTED_NETWORKS,
+        )
 
     def test_container_hardening_mutations_fail(self) -> None:
         self.assert_rejected(

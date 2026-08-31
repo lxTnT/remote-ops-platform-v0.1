@@ -147,6 +147,10 @@ ignore_cert_count="$(grep -Ec '^[[:space:]]*connection\.poc-connection\.paramete
 [[ "${ignore_cert_count}" == 1 ]] || fail 'generated catalog must contain exactly one ignore-cert parameter'
 grep -qx 'connection.poc-connection.parameter.ignore-cert=true' "${catalog_path}" \
   || fail 'generated catalog ignore-cert must remain the controlled true exception'
+port_count="$(grep -Ec '^[[:space:]]*connection\.poc-connection\.parameter\.port[[:space:]]*=' "${catalog_path}" || true)"
+[[ "${port_count}" == 1 ]] || fail 'generated catalog must contain exactly one port parameter'
+grep -qx 'connection.poc-connection.parameter.port=3389' "${catalog_path}" \
+  || fail 'generated catalog port must remain the fixed RDP port 3389'
 grep -qx 'connection.poc-connection.parameter.guacd-host=guacd' "${catalog_path}" \
   || fail 'generated catalog must bind guacd by Compose DNS name'
 grep -qx 'connection.poc-connection.parameter.guacd-port=4822' "${catalog_path}" \

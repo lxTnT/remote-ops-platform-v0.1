@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import posixpath
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -42,6 +44,36 @@ def _require_exact_set(actual: Any, expected: set[str], label: str) -> None:
         or len(actual) != len(expected)
     ):
         raise GuacdMountValidationError(f"guacd {label} hardening is not exact")
+
+
+def _normalize_host_source(value: Any) -> str:
+    """Normalize Docker Desktop and native host spellings for one comparison.
+
+    Docker Desktop can report a Windows bind source as a drive path, a slash
+    variant, or its Linux VM's ``/run/desktop/mnt/host/<drive>/...`` path.
+    These spellings are equivalent only after the drive/path grammar is
+    normalized.  POSIX paths remain case-sensitive; no filesystem lookup or
+    value derived from the inspected container is used to establish the
+    expected source.
+    """
+
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    path = value.strip().replace("\\", "/")
+    if path.startswith("//?/"):
+        path = path[4:]
+    desktop_prefix = "/run/desktop/mnt/host/"
+    if path.lower().startswith(desktop_prefix):
+        remainder = path[len(desktop_prefix) :]
+        drive, separator, tail = remainder.partition("/")
+        if separator and re.fullmatch(r"[A-Za-z]", drive):
+            path = f"{drive.upper()}:/{tail}"
+    elif re.match(r"^/[A-Za-z]/", path):
+        path = f"{path[1].upper()}:/{path[3:]}"
+    path = posixpath.normpath(path)
+    if re.fullmatch(r"[A-Za-z]:.*", path):
+        return path.casefold().rstrip("/")
+    return path
 
 
 def validate(
@@ -115,7 +147,9 @@ def validate(
         raise GuacdMountValidationError(
             "guacd /transfer must remain a writable controlled bind"
         )
-    if transfer.get("Source") != transfer_source:
+    if _normalize_host_source(transfer.get("Source")) != _normalize_host_source(
+        transfer_source
+    ):
         raise GuacdMountValidationError(
             "guacd /transfer source is not the controlled runtime directory"
         )

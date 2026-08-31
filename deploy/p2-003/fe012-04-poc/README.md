@@ -36,11 +36,14 @@
 - `validator/`：本机结构/路径/JAR 检查与分离的 `LOCAL_CONTRACT_*` 输出。
 - `templates/`：12 字段公司回传模板，默认全部 `PENDING`。
 - `tools/`：拒绝脏树、运行 Maven profile、固定 ZIP 元数据并验证归档的 builder/validator；
-  `validate_guacd_mounts.py` 由运行时 smoke 读取受控 `docker inspect`，确认 `/home/guacd`
-  tmpfs、`/transfer` 宿主 Source 与本轮 `runtime/transfer` realpath 精确一致，且 guacd
-  网络集合只包含版本化的 `guac-backend` 与 `rdp-egress`；缺失/额外/错误网络或路径会被
-  fail-closed；`test_assembly_contract.py` 与对应单元测试是无需启动
-  POC 服务即可运行的装配红绿门禁。
+  `validate-package-runtime.ps1` 从候选 ZIP 解压目录加载包内镜像并只启动 guacd，读取真实
+  `docker inspect` 后调用 `validate_guacd_mounts.py`。该 validator 确认 `/home/guacd`
+  tmpfs、`/transfer` 宿主 Source 与本轮 `runtime/transfer` realpath 的规范化等价关系，且
+  guacd 网络集合只包含版本化的 `guac-backend` 与 `rdp-egress`；缺失/额外/错误网络或路径
+  会被 fail-closed。Windows Docker Desktop 的 drive/slash/VM 前缀只做受限路径规范化，期望
+  值仍来自本轮独立解析的 runtime 目录，不能用 inspect 自身反推。候选 gate 必须完成
+  `finally` 精确清理并确认无容器/网络残留；`test_assembly_contract.py` 与对应单元测试是
+  无需启动 POC 服务即可运行的装配红绿门禁。
 
 ## 本机检查
 
@@ -51,10 +54,13 @@ docker compose --env-file deploy/p2-003/fe012-04-poc/.env.example `
   -f deploy/p2-003/fe012-04-poc/docker-compose.yml config
 ```
 
-临时包只能由 `tools/build-poc-package.ps1` 生成，名称必须为 v0.5.3 的
+临时包只能由 `tools/build-poc-package.ps1` 生成，名称必须为 v0.5.4 的
 `POC-NON-DELIVERY` 包，并通过 `tools/validate-poc-package.ps1`。builder 会从当前干净 Git
 HEAD 建立固定提交 archive，使用 digest 固定的 Maven/Python 输入构建并绑定 JAR/companion
 image，携带锁定的 Guacamole 1.6 MySQL schema，最后再次确认 HEAD 未变化且 worktree 干净。
+包级 validator 会强制执行候选 ZIP 的真实 Docker runtime gate；Docker 不可用、gate 未执行或
+清理不完整均不得输出成功结果。`prepare.sh` 还会原样生成唯一的
+`connection.poc-connection.parameter.port=3389`，现场无需手工补 catalog 参数。
 随机 secret、私钥、CA、真实 RDP input 和
 由 input 生成的 catalog 只存在于解包后的 runtime，不进入 ZIP。
 

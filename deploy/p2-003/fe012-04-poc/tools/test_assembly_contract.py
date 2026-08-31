@@ -34,6 +34,9 @@ RUNTIME_INGRESS = (
 RUNTIME_ASSEMBLY = (
     ROOT / "scripts/smoke-runtime-assembly.sh"
 ).read_text(encoding="utf-8") if (ROOT / "scripts/smoke-runtime-assembly.sh").is_file() else ""
+PACKAGE_RUNTIME_GATE = (
+    ROOT / "tools/validate-package-runtime.ps1"
+).read_text(encoding="utf-8") if (ROOT / "tools/validate-package-runtime.ps1").is_file() else ""
 GUACD_MOUNT_VALIDATOR = (
     ROOT / "tools/validate_guacd_mounts.py"
 ).read_text(encoding="utf-8") if (ROOT / "tools/validate_guacd_mounts.py").is_file() else ""
@@ -133,8 +136,8 @@ class AssemblyContractTest(unittest.TestCase):
             "compose ps -q guacamole",
             ".NetworkSettings.Ports",
             "127.0.0.1",
-            "remote-ops-fe012-04-poc-v0-5-3-companion-ingress",
-            "remote-ops-fe012-04-poc-v0-5-3-guacamole-ingress",
+            "remote-ops-fe012-04-poc-v0-5-4-companion-ingress",
+            "remote-ops-fe012-04-poc-v0-5-4-guacamole-ingress",
         ):
             self.assertIn(marker, RUNTIME_INGRESS)
         ingress_marker = "assert-runtime-ingress.sh"
@@ -212,17 +215,23 @@ class AssemblyContractTest(unittest.TestCase):
         mysql = service_block("mysql")
         self.assertIn("/docker-entrypoint-initdb.d/01-guacamole-schema.sql", mysql)
         self.assertRegex(mysql, r"(?m)^\s+read_only:\s*true\s*$")
-        self.assertIn("remote-ops-fe012-04-poc-v0-5-3-mysql-data", COMPOSE)
+        self.assertIn("remote-ops-fe012-04-poc-v0-5-4-mysql-data", COMPOSE)
 
     def test_guacd_home_tmpfs_preserves_the_container_hardening_boundary(self) -> None:
         guacd = service_block("guacd")
-        self.assertEqual(1, guacd.count("- /home/guacd"))
-        self.assertRegex(guacd, r"(?ms)^    tmpfs:\n\s+- /tmp\n\s+- /home/guacd\n")
+        self.assertEqual(1, guacd.count("target: /home/guacd"))
+        self.assertNotRegex(guacd, r"(?m)^    tmpfs:\s*$")
+        self.assertRegex(
+            guacd,
+            r"(?ms)^    volumes:\n"
+            r"\s+- type: tmpfs\n\s+target: /tmp\n"
+            r"\s+- type: tmpfs\n\s+target: /home/guacd\n",
+        )
         self.assertRegex(guacd, r"(?m)^    read_only:\s*true\s*$")
         self.assertRegex(guacd, r"(?ms)^    cap_drop:\n\s+- ALL\n")
         self.assertIn("- no-new-privileges:true", guacd)
         self.assertIn("target: /transfer", guacd)
-        self.assertNotRegex(guacd, r"(?m)^\s*(?:source:|target:)\s*/home(?:/|\s*$)")
+        self.assertNotRegex(guacd, r"(?m)^\s*(?:source:|target:)\s*/home/?\s*$")
 
     def test_guacd_home_and_hardening_mutations_fail_closed(self) -> None:
         schema = ROOT / "schema/guacamole-auth-jdbc-mysql-1.6.0.sql"
@@ -242,12 +251,48 @@ class AssemblyContractTest(unittest.TestCase):
                 with self.assertRaises(ValidationError):
                     validate_compose(compose_path)
 
-        assert_rejected(COMPOSE.replace("      - /home/guacd\n", "", 1))
-        assert_rejected(COMPOSE.replace("      - /home/guacd\n", "      - /home/guacd\n      - /home/guacd\n", 1))
-        assert_rejected(COMPOSE.replace("      - /home/guacd\n", "      - /home\n", 1))
+        short_syntax = COMPOSE.replace(
+            "    volumes:\n      - type: tmpfs\n        target: /tmp\n"
+            "      - type: tmpfs\n        target: /home/guacd\n",
+            "    tmpfs:\n      - /tmp\n      - /home/guacd\n    volumes:\n",
+            1,
+        )
+        assert_rejected(short_syntax)
         assert_rejected(COMPOSE.replace(
-            "    read_only: true\n    tmpfs:\n      - /tmp\n      - /home/guacd\n",
-            "    tmpfs:\n      - /tmp\n      - /home/guacd\n",
+            "        target: /home/guacd\n",
+            "        target: /home/guacd\n        target: /home/guacd\n",
+            1,
+        ))
+        assert_rejected(COMPOSE.replace(
+            "        target: /home/guacd\n",
+            "        target: /home\n",
+            1,
+        ))
+        assert_rejected(COMPOSE.replace(
+            "      - type: tmpfs\n        target: /home/guacd\n",
+            "      - type: tmpfs\n        source: /host/home\n        target: /home/guacd\n",
+            1,
+        ))
+        assert_rejected(COMPOSE.replace(
+            "${FE012_04_POC_TRANSFER_ROOT_HOST_PATH:?set FE012_04_POC_TRANSFER_ROOT_HOST_PATH}",
+            "${FE012_04_POC_RUNTIME_ROOT_HOST_PATH:?set FE012_04_POC_RUNTIME_ROOT_HOST_PATH}",
+            1,
+        ))
+        assert_rejected(COMPOSE.replace(
+            "        source: ${FE012_04_POC_TRANSFER_ROOT_HOST_PATH:?set FE012_04_POC_TRANSFER_ROOT_HOST_PATH}\n"
+            "        target: /transfer\n"
+            "        read_only: false\n"
+            "        bind:\n"
+            "          create_host_path: false\n",
+            "        source: ${FE012_04_POC_TRANSFER_ROOT_HOST_PATH:?set FE012_04_POC_TRANSFER_ROOT_HOST_PATH}\n"
+            "        target: /transfer\n"
+            "        read_only: false\n"
+            "        bind:\n"
+            "          create_host_path: true\n",
+        ))
+        assert_rejected(COMPOSE.replace(
+            "    read_only: true\n    cap_drop:",
+            "    cap_drop:",
             1,
         ))
         assert_rejected(COMPOSE.replace(
@@ -424,8 +469,8 @@ class AssemblyContractTest(unittest.TestCase):
             "FE012_04_POC_TRANSFER_ROOT_HOST_PATH",
             "--transfer-source",
             "--expected-network",
-            "remote-ops-fe012-04-poc-v0-5-3-guac-backend",
-            "remote-ops-fe012-04-poc-v0-5-3-rdp-egress",
+            "remote-ops-fe012-04-poc-v0-5-4-guac-backend",
+            "remote-ops-fe012-04-poc-v0-5-4-rdp-egress",
             "NetworkSettings",
         ):
             self.assertIn(marker, RUNTIME_ASSEMBLY + GUACD_MOUNT_VALIDATOR)
@@ -467,20 +512,54 @@ class AssemblyContractTest(unittest.TestCase):
         ):
             self.assertIn(marker, text, f"{label} must include the runtime assembly smoke script")
 
+    def test_candidate_zip_runtime_gate_is_mandatory_and_uses_real_package_runtime(self) -> None:
+        self.assertTrue(PACKAGE_RUNTIME_GATE, "candidate ZIP runtime gate is required")
+        for marker in (
+            "Expand-Archive",
+            "images\\remote-ops-fe012-04-poc-images.tar",
+            "docker load",
+            "docker compose",
+            "guacd",
+            "--no-deps",
+            "docker inspect",
+            "validate_guacd_mounts.py",
+            "finally",
+            "cleanup",
+        ):
+            self.assertIn(marker, PACKAGE_RUNTIME_GATE)
+        self.assertIn("validate-package-runtime.ps1", BUILDER)
+        self.assertIn("validate-package-runtime.ps1", PACKAGE_VALIDATOR)
+        self.assertIn("tools/validate-package-runtime.ps1", PYTHON_VALIDATOR)
+        self.assertNotRegex(PACKAGE_RUNTIME_GATE, r"(?i)SKIP|PENDING")
+        self.assertIn("Write-Utf8Lf $inspectPath", PACKAGE_RUNTIME_GATE)
+        self.assertNotIn("1> $inspectPath", PACKAGE_RUNTIME_GATE)
+
+    def test_candidate_zip_runtime_gate_rejects_missing_daemon_and_cleanup_residue(self) -> None:
+        self.assertTrue(PACKAGE_RUNTIME_GATE, "candidate ZIP runtime gate is required")
+        self.assertRegex(PACKAGE_RUNTIME_GATE, r"(?i)docker\s+info")
+        self.assertRegex(PACKAGE_RUNTIME_GATE, r"(?i)docker\s+compose\s+version")
+        self.assertRegex(PACKAGE_RUNTIME_GATE, r"(?i)remove-orphans")
+        self.assertRegex(PACKAGE_RUNTIME_GATE, r"(?i)residual|residue|leftover|remaining")
+
     def test_catalog_security_contract_is_fixed_and_mutation_safe(self) -> None:
         security_line = "connection.poc-connection.parameter.security=nla"
         ignore_cert_line = "connection.poc-connection.parameter.ignore-cert=true"
+        port_line = "connection.poc-connection.parameter.port=3389"
         self.assertEqual(1, PREPARE.count("printf '" + security_line + "\\n'"))
         self.assertEqual(1, PREPARE.count("printf '" + ignore_cert_line + "\\n'"))
+        self.assertEqual(1, PREPARE.count("printf '" + port_line + "\\n'"))
         self.assertIn("security_count=", PREFLIGHT)
         self.assertIn("ignore_cert_count=", PREFLIGHT)
+        self.assertIn("port_count=", PREFLIGHT)
         self.assertIn(security_line, PREFLIGHT)
         self.assertIn(ignore_cert_line, PREFLIGHT)
+        self.assertIn(port_line, PREFLIGHT)
         valid = "\n".join(
             [
                 "connection.poc-connection.protocol=rdp",
                 security_line,
                 ignore_cert_line,
+                port_line,
                 "connection.poc-connection.parameter.guacd-host=guacd",
             ]
         )
@@ -492,12 +571,16 @@ class AssemblyContractTest(unittest.TestCase):
             valid.replace(ignore_cert_line + "\n", ""),
             valid.replace(ignore_cert_line, "connection.poc-connection.parameter.ignore-cert=false"),
             valid + "\n" + ignore_cert_line,
+            valid.replace(port_line + "\n", ""),
+            valid.replace(port_line, "connection.poc-connection.parameter.port=3389\n" + port_line),
+            valid.replace(port_line, "connection.poc-connection.parameter.port=3380"),
         ):
             with self.assertRaises(ValidationError):
                 validate_catalog_contract(mutated)
 
-    def test_runbook_cleanup_uses_versioned_v053_resources(self) -> None:
-        self.assertIn("remote-ops-fe012-04-poc-v0-5-3", RUNBOOK)
+    def test_runbook_cleanup_uses_versioned_v054_resources(self) -> None:
+        self.assertIn("remote-ops-fe012-04-poc-v0-5-4", RUNBOOK)
+        self.assertNotIn("remote-ops-fe012-04-poc-v0-5-3", RUNBOOK)
         self.assertNotIn(
             "只操作显式 `remote-ops-fe012-04-poc` Compose 资源",
             RUNBOOK,

@@ -47,13 +47,14 @@ LOCAL_FIELDS = (
 POC_PROVIDER = "org.apache.guacamole.remoteops.poc.Fe01204AuthenticationProvider"
 POC_CLASS_PREFIX = "org/apache/guacamole/remoteops/poc/"
 POC_JAR_RELATIVE = Path("runtime/extension/remote-ops-fe012-04-poc.jar")
-POC_PROJECT_NAME = "remote-ops-fe012-04-poc-v0-5-3"
-POC_VOLUME_NAME = "remote-ops-fe012-04-poc-v0-5-3-mysql-data"
+POC_PROJECT_NAME = "remote-ops-fe012-04-poc-v0-5-4"
+POC_VOLUME_NAME = "remote-ops-fe012-04-poc-v0-5-4-mysql-data"
 POC_INGRESS_NAMES = {
-    "companion": "remote-ops-fe012-04-poc-v0-5-3-companion-ingress",
-    "guacamole": "remote-ops-fe012-04-poc-v0-5-3-guacamole-ingress",
+    "companion": "remote-ops-fe012-04-poc-v0-5-4-companion-ingress",
+    "guacamole": "remote-ops-fe012-04-poc-v0-5-4-guacamole-ingress",
 }
 POC_SCHEMA_RELATIVE = Path("schema/guacamole-auth-jdbc-mysql-1.6.0.sql")
+POC_RUNTIME_GATE_RELATIVE = Path("tools/validate-package-runtime.ps1")
 POC_SCHEMA_PROVENANCE = (
     "-- Schema provenance: guacamole/guacamole:1.6.0 image",
     "-- /opt/guacamole/extensions/guacamole-auth-jdbc/mysql/schema/001-create-schema.sql",
@@ -91,6 +92,7 @@ class ValidationError(RuntimeError):
 
 CATALOG_SECURITY_LINE = "connection.poc-connection.parameter.security=nla"
 CATALOG_IGNORE_CERT_LINE = "connection.poc-connection.parameter.ignore-cert=true"
+CATALOG_PORT_LINE = "connection.poc-connection.parameter.port=3389"
 
 
 def validate_catalog_contract(catalog: str) -> None:
@@ -100,6 +102,7 @@ def validate_catalog_contract(catalog: str) -> None:
     checks = (
         ("security", CATALOG_SECURITY_LINE),
         ("ignore-cert", CATALOG_IGNORE_CERT_LINE),
+        ("port", CATALOG_PORT_LINE),
     )
     for label, expected in checks:
         prefix = expected.rsplit("=", 1)[0]
@@ -186,9 +189,9 @@ def validate_env_example(path: Path) -> dict[str, str]:
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
             raise ValidationError(f"{digest_key} is not a fixed SHA-256 digest")
     if values.get("FE012_04_POC_COMPOSE_PROJECT_NAME") != POC_PROJECT_NAME:
-        raise ValidationError(".env.example must use the v0.5.3 isolated Compose project name")
-    if values.get("FE012_04_POC_COMPANION_IMAGE") != "remote-ops-fe012-04-poc-companion:v0.5.3":
-        raise ValidationError(".env.example must use the v0.5.3 companion image tag")
+        raise ValidationError(".env.example must use the v0.5.4 isolated Compose project name")
+    if values.get("FE012_04_POC_COMPANION_IMAGE") != "remote-ops-fe012-04-poc-companion:v0.5.4":
+        raise ValidationError(".env.example must use the v0.5.4 companion image tag")
     if FORMAL_MATERIAL_RE.search(text):
         raise ValidationError(".env.example references formal P2-003 material")
     if re.search(r"(?i)(POC-FIXTURE|synthetic\.invalid|CHANGE-ME)", text):
@@ -294,15 +297,83 @@ def validate_compose(compose_path: Path) -> None:
         "companion": companion,
         "guacamole": guacamole,
     }
-    tmpfs_match = re.search(
-        r"(?m)^    tmpfs:\n(?P<body>(?:      - [^\n]+\n)+)", guacd
-    )
-    tmpfs_entries = [] if tmpfs_match is None else [
-        line.strip()[2:] for line in tmpfs_match.group("body").splitlines()
-    ]
-    if tmpfs_entries != ["/tmp", "/home/guacd"]:
-        raise ValidationError("guacd must have exactly the /tmp and /home/guacd tmpfs mounts")
-    if re.search(r"(?m)^\s*(?:source:|target:)\s*/home(?:/|\s*$)", guacd):
+    if re.search(r"(?m)^    tmpfs:\s*$", guacd):
+        raise ValidationError("guacd must use long-form type: tmpfs mounts")
+
+    def volume_entries(service: str) -> list[dict[str, str]]:
+        match = re.search(
+            r"(?ms)^    volumes:\n(?P<body>.*?)(?=^    [a-z_][a-z0-9_-]*:\s*$|\Z)",
+            service,
+        )
+        if match is None:
+            raise ValidationError("guacd volumes section is missing")
+        entries: list[dict[str, str]] = []
+        current: dict[str, str] | None = None
+        for line in match.group("body").splitlines():
+            if re.match(r"^      - ", line):
+                current = {}
+                entries.append(current)
+                value = line[8:].strip()
+                if ":" in value:
+                    key, scalar = value.split(":", 1)
+                    current[key.strip()] = scalar.strip()
+                else:
+                    current["short"] = value
+                continue
+            if current is None:
+                if line.strip() and not line.lstrip().startswith("#"):
+                    raise ValidationError("guacd volumes entry is malformed")
+                continue
+            property_match = re.match(r"^        ([A-Za-z_][A-Za-z0-9_-]*):\s*(.*)$", line)
+            if property_match:
+                key, value = property_match.groups()
+                if key in current:
+                    raise ValidationError("guacd volume property is duplicated")
+                current[key] = value.strip()
+                continue
+            nested_match = re.match(r"^          ([A-Za-z_][A-Za-z0-9_-]*):\s*(.*)$", line)
+            if nested_match:
+                key, value = nested_match.groups()
+                if current.get("bind") != "" or key != "create_host_path" or value.strip() != "false":
+                    raise ValidationError("guacd nested volume property is invalid")
+                if "bind.create_host_path" in current:
+                    raise ValidationError("guacd nested volume property is duplicated")
+                current["bind.create_host_path"] = value.strip()
+                continue
+            if line.strip() and not line.lstrip().startswith("#"):
+                raise ValidationError("guacd volume property is malformed")
+        return entries
+
+    volumes = volume_entries(guacd)
+    tmpfs_entries = [entry for entry in volumes if entry.get("type") == "tmpfs"]
+    if len(volumes) != 3 or len(tmpfs_entries) != 2:
+        raise ValidationError("guacd must expose exactly two long-form tmpfs mounts and one bind")
+    if any(set(entry) != {"type", "target"} for entry in tmpfs_entries):
+        raise ValidationError("guacd tmpfs mounts must not declare a source or extra property")
+    if [entry.get("target") for entry in tmpfs_entries] != ["/tmp", "/home/guacd"]:
+        raise ValidationError("guacd must have exactly ordered /tmp and /home/guacd tmpfs mounts")
+    transfer_entries = [entry for entry in volumes if entry.get("target") == "/transfer"]
+    if len(transfer_entries) != 1:
+        raise ValidationError("guacd must have exactly one /transfer bind mount")
+    transfer_entry = transfer_entries[0]
+    if set(transfer_entry) != {
+        "type",
+        "source",
+        "target",
+        "read_only",
+        "bind",
+        "bind.create_host_path",
+    }:
+        raise ValidationError("guacd /transfer bind properties are not exact")
+    if (
+        transfer_entry.get("type") != "bind"
+        or transfer_entry.get("source")
+        != "${FE012_04_POC_TRANSFER_ROOT_HOST_PATH:?set FE012_04_POC_TRANSFER_ROOT_HOST_PATH}"
+        or transfer_entry.get("read_only") != "false"
+        or transfer_entry.get("bind.create_host_path") != "false"
+    ):
+        raise ValidationError("guacd /transfer must remain a writable bind mount")
+    if re.search(r"(?m)^\s*(?:source:|target:)\s*/home/?\s*$", guacd):
         raise ValidationError("guacd HOME must not be a bind or broad home mount")
     if not re.search(r"(?m)^\s*read_only:\s*true\s*$", guacd):
         raise ValidationError("guacd root filesystem must remain read-only")
@@ -339,7 +410,7 @@ def validate_compose(compose_path: Path) -> None:
     ):
         raise ValidationError("fresh MySQL volume must mount the locked schema read-only")
     if f"name: {POC_VOLUME_NAME}" not in compose:
-        raise ValidationError("MySQL volume must use the new v0.5.3 isolated name")
+        raise ValidationError("MySQL volume must use the new v0.5.4 isolated name")
     schema_path = compose_path.parent / POC_SCHEMA_RELATIVE
     if not schema_path.is_file():
         raise ValidationError("locked Guacamole 1.6 schema is missing beside Compose")
@@ -621,8 +692,8 @@ def validate_images(package_root: Path) -> None:
         if not re.fullmatch(r"[a-z0-9-]+", key) or not value or key in values:
             raise ValidationError(f"invalid or duplicate IMAGE-MANIFEST key: {key}")
         values[key] = value
-    if values.get("format") != "fe012-04-poc-image-manifest-v0.5.3":
-        raise ValidationError("IMAGE-MANIFEST format is not v0.5.3")
+    if values.get("format") != "fe012-04-poc-image-manifest-v0.5.4":
+        raise ValidationError("IMAGE-MANIFEST format is not v0.5.4")
     if values.get("archive-format") != "canonical-docker-save-v1":
         raise ValidationError("runtime image archive format is not canonical-docker-save-v1")
     if f"runtime-image-count={values.get('runtime-image-count', '')}" != runtime_image_count_contract:
@@ -815,6 +886,7 @@ def validate_package(package_root: Path) -> tuple[Path, str]:
         "tools/validate_compose_ports.py",
         "tools/validate_runtime_ingress.py",
         "tools/validate_guacd_mounts.py",
+        "tools/validate-package-runtime.ps1",
         "tools/validate-pending-contract.ps1",
         "tools/test_assembly_contract.py",
         "tools/test_entrypoint_secret.py",
@@ -828,7 +900,24 @@ def validate_package(package_root: Path) -> tuple[Path, str]:
         "images/remote-ops-fe012-04-poc-images.tar",
     ):
         if not (package_root / required).is_file():
-            raise ValidationError(f"required v0.5.3 package entry is missing: {required}")
+            raise ValidationError(f"required v0.5.4 package entry is missing: {required}")
+    runtime_gate = read_utf8(package_root / POC_RUNTIME_GATE_RELATIVE, strict_lines=True)
+    for marker in (
+        "Expand-Archive",
+        "images\\remote-ops-fe012-04-poc-images.tar",
+        "docker load",
+        "docker compose",
+        "guacd",
+        "--no-deps",
+        "docker inspect",
+        "validate_guacd_mounts.py",
+        "finally",
+        "remove-orphans",
+    ):
+        if marker not in runtime_gate:
+            raise ValidationError(f"candidate ZIP runtime gate is missing: {marker}")
+    if re.search(r"(?i)\b(?:skip|pending)\b", runtime_gate):
+        raise ValidationError("candidate ZIP runtime gate must not permit skipped or pending execution")
     validate_env_example(package_root / ".env.example")
     validate_compose(package_root / "docker-compose.yml")
     for path in package_root.rglob("*"):

@@ -8,8 +8,8 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'validate-pending-contract.ps1')
 $package = (Resolve-Path -LiteralPath $PackagePath).Path
 if ([IO.Path]::GetExtension($package) -ne '.zip') { throw 'POC package must be a ZIP' }
-if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY-v0\.5\.3') {
-    throw 'POC package must be the v0.5.3 POC-NON-DELIVERY package'
+if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY-v0\.5\.4') {
+    throw 'POC package must be the v0.5.4 POC-NON-DELIVERY package'
 }
 
 Add-Type -AssemblyName System.IO.Compression
@@ -200,6 +200,7 @@ try {
             'tools/verify_local_image.py', 'tools/validate_compose_ports.py',
             'tools/validate_runtime_ingress.py',
             'tools/validate_guacd_mounts.py',
+            'tools/validate-package-runtime.ps1',
             'tools/validate-pending-contract.ps1', 'tools/test_assembly_contract.py',
             'tools/test_entrypoint_secret.py', 'tools/test_runtime_ingress.py',
             'tools/test_guacd_mounts.py',
@@ -283,14 +284,33 @@ try {
     if ([regex]::Matches($prepareText, [regex]::Escape($ignoreCertMarker)).Count -ne 1) {
         Fail 'prepare.sh must emit exactly one locked ignore-cert=true catalog line'
     }
+    $portMarker = "printf 'connection.poc-connection.parameter.port=3389\n'"
+    if ([regex]::Matches($prepareText, [regex]::Escape($portMarker)).Count -ne 1) {
+        Fail 'prepare.sh must emit exactly one locked port=3389 catalog line'
+    }
     $preflightText = Get-Content -Raw -LiteralPath (Join-Path $stage 'scripts/preflight.sh')
     foreach ($catalogLine in @(
         'connection.poc-connection.parameter.security=nla',
-        'connection.poc-connection.parameter.ignore-cert=true'
+        'connection.poc-connection.parameter.ignore-cert=true',
+        'connection.poc-connection.parameter.port=3389'
     )) {
         if ($preflightText -notmatch [regex]::Escape($catalogLine)) {
             Fail "preflight.sh is missing the locked catalog contract: $catalogLine"
         }
+    }
+
+    $runtimeGateText = Get-Content -Raw -LiteralPath (Join-Path $stage 'tools/validate-package-runtime.ps1')
+    foreach ($runtimeGateMarker in @(
+        'Expand-Archive', 'images\remote-ops-fe012-04-poc-images.tar', 'docker load',
+        'docker compose', 'guacd', '--no-deps', 'docker inspect',
+        'validate_guacd_mounts.py', 'finally', 'remove-orphans'
+    )) {
+        if ($runtimeGateText -notlike "*$runtimeGateMarker*") {
+            Fail "candidate ZIP runtime gate is missing required marker: $runtimeGateMarker"
+        }
+    }
+    if ($runtimeGateText -match '(?i)\b(?:skip|pending)\b') {
+        Fail 'candidate ZIP runtime gate must not permit skipped or pending execution'
     }
 
     foreach ($path in @('runtime/catalog', 'runtime/secrets', 'runtime/ca', 'runtime/audit', 'runtime/transfer', 'runtime/input')) {
@@ -325,8 +345,8 @@ try {
     finally { $jar.Dispose() }
     $imageManifestPath = Join-Path $stage 'images/IMAGE-MANIFEST.txt'
     $imageManifest = Decode-Utf8 ([IO.File]::ReadAllBytes($imageManifestPath)) 'images/IMAGE-MANIFEST.txt' $true
-    if ($imageManifest -notmatch '(?m)^format=fe012-04-poc-image-manifest-v0\.5\.3$') {
-        Fail 'IMAGE-MANIFEST format is not v0.5.3'
+    if ($imageManifest -notmatch '(?m)^format=fe012-04-poc-image-manifest-v0\.5\.4$') {
+        Fail 'IMAGE-MANIFEST format is not v0.5.4'
     }
     if ($imageManifest -notmatch '(?m)^archive-format=canonical-docker-save-v1$') {
         Fail 'runtime image archive format is not canonical-docker-save-v1'
@@ -432,8 +452,19 @@ try {
     }
 
     Assert-Manifest $stage
+
+    # Package validation is also the release gate: static ZIP checks are not
+    # sufficient unless this exact extracted candidate starts guacd and passes
+    # the real Docker inspect/cleanup gate.
+    $runtimeGatePath = Join-Path $stage 'tools/validate-package-runtime.ps1'
+    $powershell = Get-Command powershell.exe -ErrorAction SilentlyContinue
+    if ($null -eq $powershell) { Fail 'Windows PowerShell is required for the candidate runtime gate' }
+    Invoke-NativeChecked -FilePath $powershell.Source -Arguments @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $runtimeGatePath,
+        '-PackagePath', $package
+    )
     Write-Output 'RESULT: PASS'
-    Write-Output 'REASON: v0.5.3 verifies bidirectional filesystem metadata routing, guacd writable HOME contract, locked NLA catalog parameters, native single-member loopback ingress, strict package metadata/text, deterministic Compose assembly, four tagged-image archives, Manifest and POC JAR'
+    Write-Output 'REASON: v0.5.4 verifies bidirectional filesystem metadata routing, guacd writable HOME contract, locked NLA catalog parameters, native single-member loopback ingress, strict package metadata/text, deterministic Compose assembly, four tagged-image archives, Manifest and POC JAR'
 }
 finally {
     if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
