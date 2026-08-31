@@ -776,7 +776,8 @@ final class Fe01204TransferInterpreter {
     private void rememberTransferTerminal(TransferState state,
             TransferTerminalOutcome outcome) {
         if (state != null)
-            rememberTransferTerminal(state.socket, state.direction, state.streamId, outcome);
+            rememberTransferTerminal(state.socket, state.direction, state.streamId,
+                    outcome, state);
     }
 
     private void rememberTransferTerminal(Fe01204TransferSocket socket,
@@ -787,9 +788,15 @@ final class Fe01204TransferInterpreter {
     private void rememberTransferTerminal(Fe01204TransferSocket socket,
             Fe01204TransferEventBridge.Direction direction, String stream,
             TransferTerminalOutcome outcome) {
+        rememberTransferTerminal(socket, direction, stream, outcome, null);
+    }
+
+    private void rememberTransferTerminal(Fe01204TransferSocket socket,
+            Fe01204TransferEventBridge.Direction direction, String stream,
+            TransferTerminalOutcome outcome, TransferState sourceState) {
         purgeExpiredTransferTerminals();
         transferTerminals.put(new TransferTerminalKey(socket, direction, stream),
-                new TransferTerminal(outcome, clockNanos.getAsLong()));
+                new TransferTerminal(outcome, sourceState, clockNanos.getAsLong()));
         while (transferTerminals.size() > metadataTerminalCapacity)
             transferTerminals.remove(transferTerminals.keySet().iterator().next());
     }
@@ -911,14 +918,24 @@ final class Fe01204TransferInterpreter {
             eventBridge.complete(state.context, state.byteCount);
         }
         catch (Exception exception) {
+            boolean ownsTerminal = false;
             synchronized (gate) {
                 // Completion audit failure changes the terminal outcome from
                 // a late-data-only marker to a blocked stream so retries do
-                // not leak instructions after the per-stream abort.
-                rememberTransferTerminal(state, TransferTerminalOutcome.BLOCKED);
+                // not leak instructions after the per-stream abort. Do not
+                // touch a newer transfer that legitimately reused the same
+                // socket/stream while the audit callback was in flight.
+                TransferTerminal terminal = transferTerminals.get(
+                        new TransferTerminalKey(state.socket, state.direction, state.streamId));
+                if (terminal != null && terminal.sourceState == state
+                        && !transfers.containsKey(state.key)) {
+                    rememberTransferTerminal(state, TransferTerminalOutcome.BLOCKED);
+                    ownsTerminal = true;
+                }
             }
-            state.socket.sendAbort(state.direction, state.streamId,
-                    "TRANSFER_COMPLETE_AUDIT_FAILED");
+            if (ownsTerminal)
+                state.socket.sendAbort(state.direction, state.streamId,
+                        "TRANSFER_COMPLETE_AUDIT_FAILED");
         }
     }
 
@@ -1286,10 +1303,13 @@ final class Fe01204TransferInterpreter {
 
     private static final class TransferTerminal {
         private final TransferTerminalOutcome outcome;
+        private final TransferState sourceState;
         private final long closedAtNanos;
 
-        private TransferTerminal(TransferTerminalOutcome outcome, long closedAtNanos) {
+        private TransferTerminal(TransferTerminalOutcome outcome, TransferState sourceState,
+                long closedAtNanos) {
             this.outcome = outcome;
+            this.sourceState = sourceState;
             this.closedAtNanos = closedAtNanos;
         }
     }
