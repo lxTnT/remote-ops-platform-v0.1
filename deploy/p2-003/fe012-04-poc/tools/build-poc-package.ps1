@@ -29,6 +29,13 @@ if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
 $zipPath = Join-Path $OutputDirectory $zipName
 $shaPath = "$zipPath.sha256"
+$candidateToken = [guid]::NewGuid().ToString('N')
+$candidateZipName = $zipName -replace '\.zip$', ".candidate-$candidateToken.zip"
+$candidateZipPath = Join-Path $OutputDirectory $candidateZipName
+$candidateShaPath = "$candidateZipPath.sha256"
+$formalZipCreated = $false
+$formalShaCreated = $false
+$buildSucceeded = $false
 
 function Fail([string]$Message) {
     throw $Message
@@ -484,9 +491,7 @@ try {
     New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
     if ((Test-Path -LiteralPath $zipPath) -and -not $Force) { Fail "output exists: $zipPath" }
     if ((Test-Path -LiteralPath $shaPath) -and -not $Force) { Fail "output exists: $shaPath" }
-    if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
-    if (Test-Path -LiteralPath $shaPath) { Remove-Item -LiteralPath $shaPath -Force }
-    $archive = [IO.Compression.ZipFile]::Open($zipPath, [IO.Compression.ZipArchiveMode]::Create)
+    $archive = [IO.Compression.ZipFile]::Open($candidateZipPath, [IO.Compression.ZipArchiveMode]::Create)
     try {
         $fixedTime = [DateTimeOffset]::Parse('1980-01-01T00:00:00Z')
         $allItems = Sort-OrdinalItems @(
@@ -506,23 +511,49 @@ try {
         }
     }
     finally { $archive.Dispose() }
-    $zipHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
-    Write-TextFile $shaPath "$zipHash  $zipName"
+    $zipHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $candidateZipPath).Hash.ToLowerInvariant()
+    Write-TextFile $candidateShaPath "$zipHash  $zipName"
 
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File `
         (Join-Path $sourceRoot 'deploy\p2-003\fe012-04-poc\tools\validate-poc-package.ps1') `
-        -PackagePath $zipPath
+        -PackagePath $candidateZipPath
     if ($LASTEXITCODE -ne 0) { Fail 'actual ZIP validator rejected the generated POC package' }
 
     $finalCommit = Get-SourceCommit
     if ($finalCommit -ne $sourceCommit) { Fail 'HEAD changed during the fixed-commit package build' }
     Assert-CleanTree
+
+    # Only after every package and source gate succeeds is the candidate
+    # promoted to the formal package names. A failed runtime gate therefore
+    # cannot leave a formal ZIP or SHA-256 sidecar behind.
+    if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+    if (Test-Path -LiteralPath $shaPath) { Remove-Item -LiteralPath $shaPath -Force }
+    Move-Item -LiteralPath $candidateZipPath -Destination $zipPath
+    $formalZipCreated = $true
+    Move-Item -LiteralPath $candidateShaPath -Destination $shaPath
+    $formalShaCreated = $true
+    $zipHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+    $buildSucceeded = $true
     Write-Output "PACKAGE=$zipPath"
     Write-Output "ZIP_SHA256=$zipHash"
     Write-Output "SOURCE_COMMIT=$sourceCommit"
     Write-Output "COMPANION_IMAGE_DIGEST=$companionImageId"
 }
 finally {
+    if (-not $buildSucceeded) {
+        if ($formalZipCreated -and (Test-Path -LiteralPath $zipPath)) {
+            Remove-Item -LiteralPath $zipPath -Force
+        }
+        if ($formalShaCreated -and (Test-Path -LiteralPath $shaPath)) {
+            Remove-Item -LiteralPath $shaPath -Force
+        }
+    }
+    if (Test-Path -LiteralPath $candidateZipPath) {
+        Remove-Item -LiteralPath $candidateZipPath -Force
+    }
+    if (Test-Path -LiteralPath $candidateShaPath) {
+        Remove-Item -LiteralPath $candidateShaPath -Force
+    }
     if (Test-Path -LiteralPath $buildScratch) { Remove-Item -LiteralPath $buildScratch -Recurse -Force }
     if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 }

@@ -124,9 +124,25 @@ function Set-RuntimeEnv([hashtable]$Example, [string]$Path, [string]$ProjectName
     Write-Utf8Lf $Path (($lines -join [string][char]10) + [string][char]10)
 }
 
-function Assert-CommandOutputEmpty([string[]]$Output, [string]$Label) {
-    $text = (($Output | ForEach-Object { [string]$_ }) -join [Environment]::NewLine).Trim()
-    if (-not [string]::IsNullOrEmpty($text)) { Fail "$Label has residual resources" }
+function Assert-NetworkAbsent {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Docker,
+        [Parameter(Mandatory = $true)]
+        [string]$NetworkName
+    )
+
+    $previousErrorActionPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $null = @(& $Docker network inspect $NetworkName 2>&1)
+        $networkExitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
+    if ($networkExitCode -eq 0) { Fail "candidate runtime cleanup left residual network: $NetworkName" }
+    if ($networkExitCode -ne 1) { Fail "candidate runtime cleanup network check failed: $NetworkName" }
 }
 
 $package = (Resolve-Path -LiteralPath $PackagePath).Path
@@ -152,6 +168,7 @@ $networkNames = @(
 $composeStarted = $false
 $primaryError = $null
 $cleanupError = $null
+$cleanupErrors = New-Object System.Collections.Generic.List[string]
 
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 New-Item -ItemType Directory -Path $scratch -Force | Out-Null
@@ -228,34 +245,57 @@ catch {
     $primaryError = $_.Exception.Message
 }
 finally {
-    try {
-        if ($composeStarted) {
+    $cleanupErrors.Clear()
+    if ($composeStarted) {
+        try {
             $null = Invoke-NativeChecked -FilePath $docker -Arguments ($composeBase + @('down', '--remove-orphans')) -Label 'candidate runtime cleanup'
         }
+        catch {
+            [void]$cleanupErrors.Add("down: $($_.Exception.Message)")
+        }
+    }
+
+    try {
         $remainingContainers = Invoke-NativeTextChecked -FilePath $docker -Arguments @('ps', '-aq', '--filter', "label=com.docker.compose.project=$projectName") -Label 'candidate container residue check'
-        if (-not [string]::IsNullOrEmpty($remainingContainers)) { Fail 'candidate runtime cleanup left residual containers' }
-        foreach ($network in $networkNames) {
-            $previousErrorActionPreference = $ErrorActionPreference
-            try {
-                $ErrorActionPreference = 'Continue'
-                $null = @(& $docker network inspect $network 2>&1)
-                $networkExitCode = $LASTEXITCODE
-            }
-            finally {
-                $ErrorActionPreference = $previousErrorActionPreference
-            }
-            if ($networkExitCode -eq 0) { Fail "candidate runtime cleanup left residual network: $network" }
-            if ($networkExitCode -ne 1) { Fail "candidate runtime cleanup network check failed: $network" }
+        if (-not [string]::IsNullOrEmpty($remainingContainers)) {
+            [void]$cleanupErrors.Add('containers: candidate runtime cleanup left residual containers')
         }
     }
     catch {
-        $cleanupError = $_.Exception.Message
+        [void]$cleanupErrors.Add("containers: $($_.Exception.Message)")
     }
-    if (Test-Path -LiteralPath $stage) {
-        Remove-Item -LiteralPath $stage -Recurse -Force
+
+    foreach ($network in $networkNames) {
+        try {
+            Assert-NetworkAbsent -Docker $docker -NetworkName $network
+        }
+        catch {
+            [void]$cleanupErrors.Add("network ${network}: $($_.Exception.Message)")
+        }
+    }
+
+    if ($cleanupErrors.Count -eq 0) {
+        try {
+            if (Test-Path -LiteralPath $stage) {
+                Remove-Item -LiteralPath $stage -Recurse -Force
+            }
+        }
+        catch {
+            [void]$cleanupErrors.Add("stage removal: $($_.Exception.Message)")
+        }
+    }
+
+    if ($cleanupErrors.Count -gt 0) {
+        $cleanupError = ($cleanupErrors.ToArray() -join '; ')
+        # The stage contains only the candidate and non-sensitive placeholders;
+        # retaining it makes cleanup failures diagnosable without printing data.
+        Write-Output "RUNTIME_GATE_DIAGNOSTIC_STAGE=$stage"
     }
 }
 
+if ($null -ne $cleanupError -and $null -ne $primaryError) {
+    Fail "candidate ZIP runtime gate failed: $primaryError; cleanup failed: $cleanupError"
+}
 if ($null -ne $cleanupError) { Fail "candidate runtime cleanup failed: $cleanupError" }
 if ($null -ne $primaryError) { Fail "candidate ZIP runtime gate failed: $primaryError" }
 Write-Output 'PACKAGE_RUNTIME_GATE=PASS'

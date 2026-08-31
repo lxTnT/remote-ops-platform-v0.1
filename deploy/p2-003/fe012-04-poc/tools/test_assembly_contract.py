@@ -541,6 +541,37 @@ class AssemblyContractTest(unittest.TestCase):
         self.assertRegex(PACKAGE_RUNTIME_GATE, r"(?i)remove-orphans")
         self.assertRegex(PACKAGE_RUNTIME_GATE, r"(?i)residual|residue|leftover|remaining")
 
+    def test_runtime_cleanup_aggregates_independent_checks_and_retains_diagnostics(self) -> None:
+        self.assertTrue(PACKAGE_RUNTIME_GATE, "candidate ZIP runtime gate is required")
+        cleanup_start = PACKAGE_RUNTIME_GATE.index("finally")
+        cleanup = PACKAGE_RUNTIME_GATE[cleanup_start:]
+        down = cleanup.index("candidate runtime cleanup")
+        containers = cleanup.index("candidate container residue check")
+        networks = cleanup.index("Assert-NetworkAbsent -Docker $docker -NetworkName $network")
+        self.assertLess(down, containers)
+        self.assertLess(containers, networks)
+        self.assertIn("function Assert-NetworkAbsent", PACKAGE_RUNTIME_GATE)
+        self.assertGreaterEqual(cleanup.count("cleanupErrors.Add"), 3)
+        self.assertIn("RUNTIME_GATE_DIAGNOSTIC_STAGE=", cleanup)
+        self.assertRegex(cleanup, r"\$cleanupErrors\.Count\s+-eq\s+0")
+        stage_delete = cleanup.rfind("Remove-Item -LiteralPath $stage")
+        self.assertGreater(stage_delete, cleanup.index("$cleanupErrors.Count -eq 0"))
+
+    def test_builder_runtime_failure_cleans_candidate_before_formal_promotion(self) -> None:
+        self.assertIn("$candidateZipPath", BUILDER)
+        self.assertIn("$candidateShaPath", BUILDER)
+        runtime_gate = BUILDER.index("-PackagePath $candidateZipPath")
+        promotion = BUILDER.index("Move-Item -LiteralPath $candidateZipPath")
+        self.assertLess(runtime_gate, promotion)
+        self.assertLess(BUILDER.rfind("Assert-CleanTree"), promotion)
+        self.assertIn("Move-Item -LiteralPath $candidateShaPath", BUILDER)
+        self.assertRegex(
+            BUILDER,
+            r"(?s)finally\s*\{.*?Remove-Item -LiteralPath \$candidateZipPath.*?Remove-Item -LiteralPath \$candidateShaPath",
+        )
+        self.assertIn("$formalZipCreated", BUILDER)
+        self.assertIn("$formalShaCreated", BUILDER)
+
     def test_catalog_security_contract_is_fixed_and_mutation_safe(self) -> None:
         security_line = "connection.poc-connection.parameter.security=nla"
         ignore_cert_line = "connection.poc-connection.parameter.ignore-cert=true"

@@ -148,9 +148,9 @@ project、volume、两张 ingress、guacd/companion tag、image manifest、包�
 
 | ID | 验收项 | 本机 | 精确包 | 公司 |
 | --- | --- | --- | --- | --- |
-| 04E-01 | catalog 固定唯一 `port=3389` 且原样执行 | PENDING | PENDING | PENDING |
-| 04E-02 | guacd 两个长语法 tmpfs 与既有加固静态合同 | PENDING | PENDING | PENDING |
-| 04E-03 | 候选 ZIP 真实 Docker inspect/cleanup 硬门禁 | PENDING | PENDING | PENDING |
+| 04E-01 | catalog 固定唯一 `port=3389` 且原样执行 | PASS | PENDING | PENDING |
+| 04E-02 | guacd 两个长语法 tmpfs 与既有加固静态合同 | PASS | PENDING | PENDING |
+| 04E-03 | 候选 ZIP 真实 Docker inspect/cleanup 硬门禁 | PASS | PASS（临时候选精确包） | PENDING |
 | 04E-04 | v0.5.4 Manifest/JAR/四镜像/SOURCE/外层 SHA 一致 | PENDING | PENDING | PENDING |
 | 04E-05 | 公司四策略、真实 Windows 文件传输 12 字段 | 不适用 | 不适用 | PENDING |
 
