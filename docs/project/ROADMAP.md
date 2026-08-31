@@ -122,8 +122,11 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
   metadata 有界终态幂等、脱敏诊断和字节级 `v0.5.5-rc1` 两阶段现场门禁；制品有效性仅由
   ZIP/外层 SHA/包内 SOURCE/Manifest 四联复核判定，公司真实 Windows 5 分钟、RDPDR、BOTH 和
   12 字段全部 PASS 前不得进入 FE012-05。
-  FE012-04F 实现、本机全量门禁和最终 Spec/Standards 复审已 PASS，当前进入精确 RC 构建门禁；
-  该状态不代替 ZIP 四联复核或公司现场证据。
+  FE012-04F 实现、本机全量门禁和最终 Spec/Standards 复审曾 PASS，但公司 rc1 真实会话已 FAIL。
+  公司随后以协议实验正式勘误根因：未注册 audio/clipboard 等外来流的 blob/end/ack/error 被误送
+  文件传输状态机。当前按 D-091 冻结 FE012-04G，先完成 R1-R4 解释器修复和含真实外来流的回归，
+  再从新冻结 SHA 生成隔离的 `v0.5.5-rc2` 非交付 POC；本机 PASS、精确 ZIP 四联和公司真实证据
+  仍严格分层，FE012-05 继续阻断。
 
 ## 阶段控制原则
 
