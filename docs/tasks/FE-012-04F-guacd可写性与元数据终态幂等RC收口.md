@@ -229,11 +229,12 @@ Windows/RDPDR 结果保持 `PENDING`。
 多行 here-string 直接作为 `docker compose exec ... /bin/sh -c` 的 native 参数时以 exit 2 失败；
 仅移除 CR 后的第二次候选门禁仍以相同 exit 2 阻断，证明根因不只是文件换行。两次构建均未提升
 候选文件，cleanup 后无本轮容器/网络残留；同一 guacd 镜像的受控直接容器实验已证明 `/bin/sh`、
-`stat`、两个 mode 1777 tmpfs 和 uid1000 create/remove 本身 PASS。发布链因此不再传递多行 native
-参数，而是以现有 `Write-Utf8Lf` 在 gate scratch 生成脚本、`docker compose cp` 到候选容器的 `/tmp`，
-再以 uid/gid 1000 执行该固定脚本。assembly contract 固定 write→copy→exec 顺序并禁止旧 `sh -c`
-路径；uid1000、mode 1777、stat/create/remove 的实质门禁未被跳过或放宽。该修复须随新的冻结 SHA
-重新执行完整精确 RC 构建。
+`stat`、两个 mode 1777 tmpfs 和 uid1000 create/remove 本身 PASS。进一步隔离确认 `docker cp`
+无法写入候选 read-only 容器的 tmpfs 或根层，脚本在目标路径不可见并导致 exit 2。发布链现以单行
+shell 命令作为一个 native 参数，通过 `docker compose exec -T --user 1000:1000 guacd /bin/sh -c`
+直接执行；命令分别验证两个 tmpfs 的 mode 1777 及 uid1000 create/remove。assembly contract 固定
+单行参数、拒绝多行 here-string 和 `docker cp` 绕行；uid1000、mode 1777、stat/create/remove 的
+实质门禁未被跳过或放宽。该修复须随新的冻结 SHA 重新执行完整精确 RC 构建。
 
 后续冻结重建还在构建前置检查发现 Docker Desktop 经 `docker load` 后只稳定保留
 `repository@digest`，不再解析本地 `repository:tag@digest`，即使 tag 和 image ID 内容均未变化。

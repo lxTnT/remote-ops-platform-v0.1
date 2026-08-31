@@ -566,15 +566,12 @@ class AssemblyContractTest(unittest.TestCase):
         for marker in ("--user", "1000:1000", "stat", "create", "remove", "/tmp", "/home/guacd"):
             self.assertIn(marker, RUNTIME_ASSEMBLY)
 
-    def test_windows_runtime_gate_stages_lf_shell_probe_before_exec(self) -> None:
-        write_probe = "Write-Utf8Lf $guacdWriteProbePath $guacdWriteProbe"
-        copy_probe = "'cp', $guacdWriteProbePath"
-        invoke_probe = "'/bin/sh', $guacdWriteProbeContainerPath"
-        for marker in (write_probe, copy_probe, invoke_probe):
+    def test_windows_runtime_gate_uses_single_line_shell_probe_before_exec(self) -> None:
+        invoke_probe = "'/bin/sh', '-c', $guacdWriteProbe"
+        for marker in ("$guacdWriteProbe = 'set -eu;", invoke_probe):
             self.assertIn(marker, PACKAGE_RUNTIME_GATE)
-        self.assertLess(PACKAGE_RUNTIME_GATE.index(write_probe), PACKAGE_RUNTIME_GATE.index(copy_probe))
-        self.assertLess(PACKAGE_RUNTIME_GATE.index(copy_probe), PACKAGE_RUNTIME_GATE.index(invoke_probe))
-        self.assertNotIn("'/bin/sh', '-c', $guacdWriteProbe", PACKAGE_RUNTIME_GATE)
+        self.assertNotIn("@'\nset -eu", PACKAGE_RUNTIME_GATE)
+        self.assertNotIn("'cp', $guacdWriteProbePath", PACKAGE_RUNTIME_GATE)
 
     def test_builder_uses_local_stable_repo_digest_refs_for_build_images(self) -> None:
         maven_digest = re.search(r"\$mavenDigest = '(sha256:[0-9a-f]{64})'", BUILDER)

@@ -262,28 +262,12 @@ try {
     # image's uid 1000 can write the two tmpfs surfaces that FreeRDP uses.
     # Execute the probe inside the candidate container, create and remove each
     # marker immediately; no path or container detail is emitted by this gate.
-$guacdWriteProbe = @'
-set -eu
-for path in /tmp /home/guacd; do
-    mode="$(stat -c '%a' "$path")"
-    [ "$mode" = "1777" ]
-    probe="$path/.remoteops-fe01204-tmpfs-probe"
-    (umask 077; : > "$probe")
-    rm -f "$probe"
-done
-'@
-    # Windows PowerShell 5.1 cannot safely serialize this multiline shell
-    # program as one native `docker compose exec ... sh -c` argument. Stage an
-    # explicitly UTF-8/LF script in the exact candidate container instead;
-    # the actual checks still execute as uid/gid 1000.
-    $guacdWriteProbePath = Join-Path $scratch 'guacd-write-probe.sh'
-    $guacdWriteProbeContainerPath = '/tmp/.remoteops-fe01204-write-probe.sh'
-    Write-Utf8Lf $guacdWriteProbePath $guacdWriteProbe
+    # Keep the command a single native argument. Windows PowerShell 5.1 can
+    # corrupt multiline shell programs, while a single-line command preserves
+    # the exact uid1000 checks without needing to copy into a read-only rootfs.
+    $guacdWriteProbe = 'set -eu; stat -c %a /tmp | grep -qx 1777; : > /tmp/.remoteops-fe01204-tmpfs-probe; rm -f /tmp/.remoteops-fe01204-tmpfs-probe; stat -c %a /home/guacd | grep -qx 1777; : > /home/guacd/.remoteops-fe01204-tmpfs-probe; rm -f /home/guacd/.remoteops-fe01204-tmpfs-probe'
     $null = Invoke-NativeChecked -FilePath $docker -Arguments ($composeBase + @(
-        'cp', $guacdWriteProbePath, "guacd:$guacdWriteProbeContainerPath"
-    )) -Label 'candidate guacd tmpfs write probe staging'
-    $null = Invoke-NativeChecked -FilePath $docker -Arguments ($composeBase + @(
-        'exec', '-T', '--user', '1000:1000', 'guacd', '/bin/sh', $guacdWriteProbeContainerPath
+        'exec', '-T', '--user', '1000:1000', 'guacd', '/bin/sh', '-c', $guacdWriteProbe
     )) -Label 'candidate guacd uid1000 tmpfs write probe'
 }
 catch {
