@@ -1,6 +1,6 @@
 # FE-012-04E：Docker tmpfs 运行时一致性与原样执行收口
 
-状态：`SCOPE_FROZEN / IMPLEMENTED_LOCAL_GATES_PASS / PACKAGE_CANDIDATE_PASS / COMPANY_BLOCKED / NON-DELIVERY`
+状态：`SCOPE_FROZEN / IMPLEMENTED_LOCAL_GATES_PASS / REVIEW_PENDING / PACKAGE_PENDING / COMPANY_BLOCKED / NON-DELIVERY`
 
 最后更新：2026-08-31
 
@@ -150,7 +150,7 @@ project、volume、两张 ingress、guacd/companion tag、image manifest、包�
 | --- | --- | --- | --- | --- |
 | 04E-01 | catalog 固定唯一 `port=3389` 且原样执行 | PASS | PENDING | PENDING |
 | 04E-02 | guacd 两个长语法 tmpfs 与既有加固静态合同 | PASS | PENDING | PENDING |
-| 04E-03 | 候选 ZIP 真实 Docker inspect/cleanup 硬门禁 | PASS | PASS（临时候选精确包） | PENDING |
+| 04E-03 | 候选 ZIP 真实 Docker inspect/cleanup 硬门禁 | PASS | PENDING（当前 HEAD 尚未重建） | PENDING |
 | 04E-04 | v0.5.4 Manifest/JAR/四镜像/SOURCE/外层 SHA 一致 | PENDING | PENDING | PENDING |
 | 04E-05 | 公司四策略、真实 Windows 文件传输 12 字段 | 不适用 | 不适用 | PENDING |
 
@@ -164,8 +164,8 @@ project、volume、两张 ingress、guacd/companion tag、image manifest、包�
 
 ## 11. FE-012-04E 实现记录（执行候选）
 
-- 分支：`codex/fe012-04e-runtime-contract`；基线：`2ecf53b`；本轮补丁提交：
-  `e916da4e957f09b523d8b359b7c2fe53b70e5209`；实现仅限 FE012-04 POC。
+- 分支：`codex/fe012-04e-runtime-contract`；基线：`2ecf53b`；当前实现提交：
+  `4b63e639ec2a485242789686202b0f68c2761ece`；实现仅限 FE012-04 POC。
   装配、validator、builder/package tooling、必要 POC Gateway 测试和本任务书。
 - TDD RED：新增合同首先证明短语法 `tmpfs:`、缺失/重复/host source、错误
   `/transfer` source、`create_host_path`、安全降级、catalog 缺 port 和缺 runtime gate
@@ -180,12 +180,10 @@ project、volume、两张 ingress、guacd/companion tag、image manifest、包�
   `79/79`；Java POC `79/79`；Compose config PASS；Git Bash `16` 个脚本语法 PASS；
   PowerShell AST `4` 个脚本 PASS；`git diff --check` PASS。Java 行为未改动；公司
   Windows/RDP 12 字段保持 `PENDING`。
-- 本轮临时候选 ZIP（仅系统 Temp，不是交付物）在提交
-  `e916da4e957f09b523d8b359b7c2fe53b70e5209` 上构建，builder、包级 validator 与真实
-  Docker runtime gate PASS；ZIP SHA-256 为
-  `22c25aeac2754640f1b94751786ac1d871cd495396c5e38264377b4aa3e6e072`。gate 从 ZIP
-  解压目录加载包内镜像，只启动 guacd，真实 inspect 的三 mount、hardening、两网络均
-  通过，finally 精确清理后无本轮容器/网络残留。
+- 历史临时候选 ZIP（仅系统 Temp，不是交付物）曾在提交
+  `e916da4e957f09b523d8b359b7c2fe53b70e5209` 上通过 builder、包级 validator 与真实 Docker runtime
+  gate；但后续 `4b63e63` 修改了包内 runtime gate，故该候选证据已失效，不再记为
+  当前精确包 PASS。必须从最新冻结 SHA 重建、重跑真实 Docker gate 后才能升级。
 - builder 失败路径已改为临时候选 ZIP/SHA，只有包级 validator、最终提交和 clean-tree
   全部通过后才提升为正式名称；新增负向合同测试证明 runtime gate 失败路径清理候选物，
   不会提前留下正式 ZIP/SHA。runtime cleanup 的 down、容器残留、两张网络残留检查现在
