@@ -79,9 +79,10 @@ socket 未关闭。测试必须注明该序列当前是控制证据，不能伪�
 
 ### Slice C：metadata 终态幂等
 
-- active 命中时按现有 metadata 生命周期处理；metadata 的 data direction 由首次
-  `body(index)` 建立，终态只吸收同 socket、同 stream、同 data direction 的迟到/重复
-  blob/end；反方向仅允许成功 late ACK；
+- active 命中时只接受与 metadata data direction 相反的 ACK；同方向成功/失败 ACK 均以
+  `FILE_TRANSFER_STREAM_NOT_STARTED` fail-closed，且不删除 active metadata。metadata 的
+  data direction 由首次 `body(index)` 建立，终态只吸收同 socket、同 stream、同 data
+  direction 的迟到/重复 blob/end；反方向仅允许成功 late ACK；
 - 失败 ACK、跨 socket、未知流和非法方向继续既有 fail-closed 语义；
 - 新合法 `body/file/put` 先使同键旧终态失效，再启动新 metadata/真实传输；
 - 状态按固定 TTL、固定最大条目和 socket close 清理；测试使用可控 clock/容量 seam，不使用 sleep。
@@ -212,6 +213,9 @@ Windows/RDPDR 结果保持 `PENDING`。
 - 诊断回归增加虚构 IP、账号和 raw socket 字符串，验证事件及日志文本均不包含这些值；
   实现记录和验收矩阵改用稳定的 `LOCAL_GATES_PASS / RC_REQUIRED / COMPANY_PENDING`
   状态，不用构建时瞬态描述。
+- 最终 Spec 复审补齐 active metadata ACK 方向门禁：公共 decorated-socket seam 新增同方向
+  success/failure ACK 回归；两者均保持 active metadata，随后合法反向 ACK 与 blob/end
+  仍可完成，目标回归保持 `46/46 PASS`，Java default/POC 保持 `87/87 PASS`。
 
 修复后本机状态：`LOCAL_GATES_PASS / RC_REQUIRED / COMPANY_PENDING`。公司字段仍为
 `PENDING`；真实 Windows/RDPDR、BOTH 双向传输与精确 RC 现场门禁须由发布冻结和公司验证

@@ -421,6 +421,12 @@ final class Fe01204TransferInterpreter {
             MetadataDataDirection activeDirection = socketStreams == null
                     ? null : socketStreams.get(stream);
             if (activeDirection != null) {
+                // ACKs belong to the opposite side of the data stream.  A
+                // same-direction ACK is an invalid protocol ordering and
+                // must not release the active metadata reservation, whether
+                // the status is success or failure.
+                if (activeDirection == ackDirection)
+                    throw new GuacamoleException("FILE_TRANSFER_STREAM_NOT_STARTED");
                 if (status != 0) {
                     socketStreams.remove(stream);
                     if (socketStreams.isEmpty())

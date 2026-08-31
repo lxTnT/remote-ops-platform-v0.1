@@ -547,35 +547,40 @@ public final class Fe01204TransferProtocolRegressionTest {
     }
 
     @Test
-    public void serverMetadataSuccessAckKeepsStreamUntilEnd() throws Exception {
+    public void activeMetadataSameDirectionSuccessAckFailsClosedAndReverseCompletes()
+            throws Exception {
         RecordingAuditStore audit = new RecordingAuditStore();
         Fe01204TransferProtocol protocol = protocol(audit);
         MemorySocket raw = raw(
                 new GuacamoleInstruction("body", "object-success", "55",
                         FILESYSTEM_INDEX_MIME, "/nested"),
-                new GuacamoleInstruction("ack", "55", "metadata ready", "0"));
+                new GuacamoleInstruction("ack", "55", "same direction", "0"),
+                new GuacamoleInstruction("blob", "55", "e30="),
+                new GuacamoleInstruction("end", "55"));
         GuacamoleTunnel tunnel = connect(protocol, raw);
         try {
             GuacamoleReader reader = tunnel.getSocket().getReader();
             Assert.assertEquals("body", reader.readInstruction().getOpcode());
-            Assert.assertEquals("ack", reader.readInstruction().getOpcode());
-            Assert.assertEquals(1, protocol.metadataStreamCount());
-
             try {
-                tunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
-                        "file", "55", "text/plain", "same-stream.txt"));
-                Assert.fail("successful metadata ack must keep stream reserved until end");
+                reader.readInstruction();
+                Assert.fail("same-direction successful metadata ACK must be rejected");
             }
             catch (GuacamoleException expected) {
-                Assert.assertEquals("FILE_TRANSFER_STREAM_BUSY", expected.getMessage());
+                Assert.assertEquals("FILE_TRANSFER_STREAM_NOT_STARTED",
+                        expected.getMessage());
             }
 
-            raw.reads.add(new GuacamoleInstruction("blob", "55", "e30="));
-            raw.reads.add(new GuacamoleInstruction("end", "55"));
+            // The invalid ACK must not release active metadata.  A legal
+            // client-side ACK then allows the server metadata stream to finish.
+            Assert.assertEquals(1, protocol.metadataStreamCount());
+
+            tunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
+                    "ack", "55", "reverse direction", "0"));
             Assert.assertEquals("blob", reader.readInstruction().getOpcode());
             Assert.assertEquals("end", reader.readInstruction().getOpcode());
             Assert.assertEquals(0, protocol.metadataStreamCount());
             Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertEquals(1, protocol.metadataTerminalCount());
             Assert.assertTrue(raw.isOpen());
             Assert.assertTrue(audit.events.isEmpty());
         }
@@ -585,36 +590,40 @@ public final class Fe01204TransferProtocolRegressionTest {
     }
 
     @Test
-    public void serverMetadataFailureAckReleasesStreamForRealUpload() throws Exception {
+    public void activeMetadataSameDirectionFailureAckFailsClosedAndReverseCompletes()
+            throws Exception {
         RecordingAuditStore audit = new RecordingAuditStore();
         Fe01204TransferProtocol protocol = protocol(audit);
         MemorySocket raw = raw(
                 new GuacamoleInstruction("body", "object-failure", "56",
                         FILESYSTEM_INDEX_MIME, "/nested"),
-                new GuacamoleInstruction("ack", "56", "metadata rejected", "19"));
+                new GuacamoleInstruction("ack", "56", "same direction failed", "19"),
+                new GuacamoleInstruction("blob", "56", "e30="),
+                new GuacamoleInstruction("end", "56"));
         GuacamoleTunnel tunnel = connect(protocol, raw);
         try {
             GuacamoleReader reader = tunnel.getSocket().getReader();
             Assert.assertEquals("body", reader.readInstruction().getOpcode());
-            Assert.assertEquals("ack", reader.readInstruction().getOpcode());
-            Assert.assertEquals(0, protocol.metadataStreamCount());
-            Assert.assertTrue(audit.events.isEmpty());
+            try {
+                reader.readInstruction();
+                Assert.fail("same-direction failed metadata ACK must be rejected");
+            }
+            catch (GuacamoleException expected) {
+                Assert.assertEquals("FILE_TRANSFER_STREAM_NOT_STARTED",
+                        expected.getMessage());
+            }
 
+            // Even a failed same-direction ACK cannot delete the active
+            // metadata reservation or turn the following bytes into a user
+            // transfer.  The legal reverse ACK completes the same stream.
+            Assert.assertEquals(1, protocol.metadataStreamCount());
             tunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
-                    "file", "56", "text/plain", "after-failure.txt"));
-            tunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
-                    "blob", "56", "aGk="));
-            tunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
-                    "end", "56"));
-            Assert.assertEquals(1, protocol.activeTransferCount());
-            raw.reads.add(new GuacamoleInstruction("ack", "56", "ok", "0"));
-            Assert.assertEquals("ack", reader.readInstruction().getOpcode());
-            Assert.assertEquals(0, protocol.activeTransferCount());
-            Assert.assertEquals(2, audit.events.size());
-            Assert.assertEquals(Fe01204TransferEventBridge.EventKind.START,
-                    audit.events.get(0).getKind());
-            Assert.assertEquals(Fe01204TransferEventBridge.EventKind.COMPLETE,
-                    audit.events.get(1).getKind());
+                    "ack", "56", "reverse direction", "0"));
+            Assert.assertEquals("blob", reader.readInstruction().getOpcode());
+            Assert.assertEquals("end", reader.readInstruction().getOpcode());
+            Assert.assertEquals(0, protocol.metadataStreamCount());
+            Assert.assertEquals(1, protocol.metadataTerminalCount());
+            Assert.assertTrue(audit.events.isEmpty());
             Assert.assertTrue(raw.isOpen());
         }
         finally {
