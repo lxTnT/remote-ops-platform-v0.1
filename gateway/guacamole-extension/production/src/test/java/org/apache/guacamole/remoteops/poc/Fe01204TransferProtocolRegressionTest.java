@@ -608,17 +608,20 @@ public final class Fe01204TransferProtocolRegressionTest {
                 new GuacamoleInstruction("end", "65"),
                 // Same-direction terminal duplicates are consumed and dropped.
                 new GuacamoleInstruction("blob", "65", "e30="),
-                new GuacamoleInstruction("end", "65"));
+                new GuacamoleInstruction("end", "65"),
+                new GuacamoleInstruction("sync", "after-terminal"));
         GuacamoleTunnel tunnel = connect(protocol, raw);
         try {
             GuacamoleReader reader = tunnel.getSocket().getReader();
             readMetadata(reader);
-            Assert.assertEquals("blob", reader.readInstruction().getOpcode());
-            Assert.assertEquals("end", reader.readInstruction().getOpcode());
 
             // A terminal stream remains scoped to this socket. Late data is
             // diagnosed and dropped rather than entering a new transfer.
             int writesBeforeLate = raw.writes.size();
+            Assert.assertEquals("sync", reader.readInstruction().getOpcode());
+            // The duplicate frames above are consumed by the reader.  The
+            // sync sentinel proves the reader continued past both drops
+            // without turning an empty queue into a tunnel failure.
             tunnel.getSocket().getWriter().writeInstruction(
                     new GuacamoleInstruction("blob", "65", "e30="));
             tunnel.getSocket().getWriter().writeInstruction(

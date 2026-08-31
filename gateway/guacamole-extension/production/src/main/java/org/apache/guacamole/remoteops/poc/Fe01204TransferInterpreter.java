@@ -166,7 +166,13 @@ final class Fe01204TransferInterpreter {
             int status = parseStatus(args.get(2), "ack code");
             if (acknowledgeMetadata(socket, args.get(0), MetadataDataDirection.CLIENT, status))
                 return true;
-            if (!hasTransfer(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD, stream))
+            // A client ACK is the normal response for a server download.  If
+            // the same socket/stream is an upload, preserve the historical
+            // fail-closed same-direction handling instead of treating it as
+            // an unrelated external stream.  An actually unregistered stream
+            // remains transparent under R1.
+            if (!hasTransfer(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD, stream)
+                    && !hasTransfer(socket, Fe01204TransferEventBridge.Direction.UPLOAD, stream))
                 return true;
             acknowledgeDownload(socket, args.get(0), status);
             return true;
@@ -248,7 +254,13 @@ final class Fe01204TransferInterpreter {
             int status = parseStatus(args.get(2), "ack code");
             if (acknowledgeMetadata(socket, args.get(0), MetadataDataDirection.SERVER, status))
                 return true;
-            if (!hasTransfer(socket, Fe01204TransferEventBridge.Direction.UPLOAD, stream))
+            // Server ACKs retain the pre-existing transfer semantics: a
+            // non-zero ACK fails whichever registered transfer owns the
+            // stream (including a download), while a success ACK can advance
+            // an upload.  Only a truly unregistered stream is external and
+            // therefore transparent under R1.
+            if (!hasTransfer(socket, Fe01204TransferEventBridge.Direction.UPLOAD, stream)
+                    && !hasTransfer(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD, stream))
                 return true;
             acknowledgeUpload(socket, args.get(0), status);
             return true;
