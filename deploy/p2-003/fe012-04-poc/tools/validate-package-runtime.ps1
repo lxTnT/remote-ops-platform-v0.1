@@ -272,12 +272,18 @@ for path in /tmp /home/guacd; do
     rm -f "$probe"
 done
 '@
-    # A Windows checkout gives this PowerShell here-string CRLF line endings.
-    # Passing those bytes directly to Linux `/bin/sh -c` makes `set -eu\r`
-    # fail with exit 2 before the actual uid 1000 write checks run.
-    $guacdWriteProbe = $guacdWriteProbe -replace "`r", ""
+    # Windows PowerShell 5.1 cannot safely serialize this multiline shell
+    # program as one native `docker compose exec ... sh -c` argument. Stage an
+    # explicitly UTF-8/LF script in the exact candidate container instead;
+    # the actual checks still execute as uid/gid 1000.
+    $guacdWriteProbePath = Join-Path $scratch 'guacd-write-probe.sh'
+    $guacdWriteProbeContainerPath = '/tmp/.remoteops-fe01204-write-probe.sh'
+    Write-Utf8Lf $guacdWriteProbePath $guacdWriteProbe
     $null = Invoke-NativeChecked -FilePath $docker -Arguments ($composeBase + @(
-        'exec', '-T', '--user', '1000:1000', 'guacd', '/bin/sh', '-c', $guacdWriteProbe
+        'cp', $guacdWriteProbePath, "guacd:$guacdWriteProbeContainerPath"
+    )) -Label 'candidate guacd tmpfs write probe staging'
+    $null = Invoke-NativeChecked -FilePath $docker -Arguments ($composeBase + @(
+        'exec', '-T', '--user', '1000:1000', 'guacd', '/bin/sh', $guacdWriteProbeContainerPath
     )) -Label 'candidate guacd uid1000 tmpfs write probe'
 }
 catch {

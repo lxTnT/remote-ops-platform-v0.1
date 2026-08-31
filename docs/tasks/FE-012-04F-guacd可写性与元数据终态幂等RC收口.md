@@ -225,8 +225,12 @@ Windows/RDPDR 结果保持 `PENDING`。
 `RC_BUILD_GATES_READY`，不提前改变精确 RC 或公司字段；二者仍分别由包级四联复核和公司现场
 证据判定。
 
-首次精确 RC 构建在候选 ZIP 的真实 guacd runtime gate 处 fail-closed：Windows checkout 的
-PowerShell here-string 以 CRLF 传入 Linux `/bin/sh -c`，使 `set -eu\r` 在实际写入探针前以 exit 2
-退出。构建器没有提升候选文件，且 cleanup 后无本轮容器/网络残留。发布链现于 exec 前显式移除
-CR，并由 assembly contract 固定“归一化先于 uid1000 probe”；uid1000、mode 1777、stat/create/
-remove 的实质门禁未被跳过或放宽。该修复须随新的冻结 SHA 重新执行完整精确 RC 构建。
+首次精确 RC 构建在候选 ZIP 的真实 guacd runtime gate 处 fail-closed：Windows PowerShell 5.1 将
+多行 here-string 直接作为 `docker compose exec ... /bin/sh -c` 的 native 参数时以 exit 2 失败；
+仅移除 CR 后的第二次候选门禁仍以相同 exit 2 阻断，证明根因不只是文件换行。两次构建均未提升
+候选文件，cleanup 后无本轮容器/网络残留；同一 guacd 镜像的受控直接容器实验已证明 `/bin/sh`、
+`stat`、两个 mode 1777 tmpfs 和 uid1000 create/remove 本身 PASS。发布链因此不再传递多行 native
+参数，而是以现有 `Write-Utf8Lf` 在 gate scratch 生成脚本、`docker compose cp` 到候选容器的 `/tmp`，
+再以 uid/gid 1000 执行该固定脚本。assembly contract 固定 write→copy→exec 顺序并禁止旧 `sh -c`
+路径；uid1000、mode 1777、stat/create/remove 的实质门禁未被跳过或放宽。该修复须随新的冻结 SHA
+重新执行完整精确 RC 构建。

@@ -565,12 +565,15 @@ class AssemblyContractTest(unittest.TestCase):
         for marker in ("--user", "1000:1000", "stat", "create", "remove", "/tmp", "/home/guacd"):
             self.assertIn(marker, RUNTIME_ASSEMBLY)
 
-    def test_windows_runtime_gate_normalizes_inline_shell_probe_to_lf_before_exec(self) -> None:
-        normalization = '$guacdWriteProbe = $guacdWriteProbe -replace "`r", ""'
-        invocation = "'candidate guacd uid1000 tmpfs write probe'"
-        self.assertIn(normalization, PACKAGE_RUNTIME_GATE)
-        self.assertIn(invocation, PACKAGE_RUNTIME_GATE)
-        self.assertLess(PACKAGE_RUNTIME_GATE.index(normalization), PACKAGE_RUNTIME_GATE.index(invocation))
+    def test_windows_runtime_gate_stages_lf_shell_probe_before_exec(self) -> None:
+        write_probe = "Write-Utf8Lf $guacdWriteProbePath $guacdWriteProbe"
+        copy_probe = "'cp', $guacdWriteProbePath"
+        invoke_probe = "'/bin/sh', $guacdWriteProbeContainerPath"
+        for marker in (write_probe, copy_probe, invoke_probe):
+            self.assertIn(marker, PACKAGE_RUNTIME_GATE)
+        self.assertLess(PACKAGE_RUNTIME_GATE.index(write_probe), PACKAGE_RUNTIME_GATE.index(copy_probe))
+        self.assertLess(PACKAGE_RUNTIME_GATE.index(copy_probe), PACKAGE_RUNTIME_GATE.index(invoke_probe))
+        self.assertNotIn("'/bin/sh', '-c', $guacdWriteProbe", PACKAGE_RUNTIME_GATE)
 
     def test_runtime_cleanup_aggregates_independent_checks_and_retains_diagnostics(self) -> None:
         self.assertTrue(PACKAGE_RUNTIME_GATE, "candidate ZIP runtime gate is required")
