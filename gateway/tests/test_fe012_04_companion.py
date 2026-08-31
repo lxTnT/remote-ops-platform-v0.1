@@ -582,6 +582,12 @@ def test_operational_build_and_validation_files_reject_stale_rc_residue(
 ) -> None:
     root = Path(__file__).parents[2] / "deploy/p2-003/fe012-04-poc"
     operational_files = (
+        root / ".env.example",
+        root / "COMPANY-AI-EXECUTION-PROMPT.md",
+        root / "COMPANY-POC-RUNBOOK.md",
+        root / "README.md",
+        root / "EXACT-EVENT-BOUNDARY.md",
+        root / "docker-compose.yml",
         root / "tools/build-poc-package.ps1",
         root / "tools/validate-poc-package.ps1",
         root / "tools/validate-package-runtime.ps1",

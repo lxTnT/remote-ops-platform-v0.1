@@ -9,7 +9,7 @@ secret/CA；禁止医院 VPN、生产工作空间、正式 JAR、真实目标或
 ## 0. 校验包和目录
 
 在公司工作机的新目录中执行，包名、SHA 和包内容任一不匹配都立即停止。v0.5.5-rc2 使用全新的
-Compose project 和 MySQL volume 名称，不能复用 v0.5.4 或更早版本的现场目录、catalog、网络或卷：
+Compose project 和 MySQL volume 名称，不能复用任何旧 RC 或更早版本的现场目录、catalog、网络或卷：
 
 ```bash
 sha256sum -c FE-012-04-POC-NON-DELIVERY-*.zip.sha256

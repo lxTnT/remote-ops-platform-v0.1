@@ -2,7 +2,7 @@
 
 本轮只验证 `FE-012-04-POC-NON-DELIVERY-v0.5.5-rc2.zip`。它是非交付 POC，不是正式
 `v0.9.0-r1`，也不是 FE012-05。必须从全新目录、Compose project、网络、volume 和
-runtime 开始，不能复用 v0.5.4 或更早现场资源。
+runtime 开始，不能复用任何旧 RC 或更早现场资源。
 
 严格按包内 `COMPANY-POC-RUNBOOK.md` 执行：先校验外层 SHA、包内 Manifest 和
 `SOURCE-COMMIT.txt`，再依次执行 `load-images`、`prepare`、`preflight`、`deploy`、

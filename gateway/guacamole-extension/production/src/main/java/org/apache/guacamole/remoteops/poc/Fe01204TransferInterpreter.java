@@ -106,7 +106,13 @@ final class Fe01204TransferInterpreter {
     boolean observeClient(Fe01204TransferSocket socket, GuacamoleInstruction instruction)
             throws GuacamoleException {
         try {
-            return observeClientInstruction(socket, instruction);
+            // Route and mutate one instruction under the same gate used by
+            // cancellation/terminal transitions. This makes the ownership
+            // decision atomic: a close cannot remove a state after the
+            // route check but before its blob/end/ack transition runs.
+            synchronized (gate) {
+                return observeClientInstruction(socket, instruction);
+            }
         }
         catch (GuacamoleException failure) {
             emitDiagnostic("CLIENT", socket, instruction, failure);
@@ -170,6 +176,10 @@ final class Fe01204TransferInterpreter {
             requireArgumentsExact(args, 3, "ack");
             String stream = streamId(args.get(0));
             int status = parseStatus(args.get(2), "ack code");
+            if (hasTransferTerminal(socket, stream)) {
+                emitLateStreamDiagnostic("CLIENT", socket, instruction);
+                return false;
+            }
             if (acknowledgeMetadata(socket, args.get(0), MetadataDataDirection.CLIENT, status))
                 return true;
             // A client ACK is the normal response for a server download.  If
@@ -184,8 +194,7 @@ final class Fe01204TransferInterpreter {
             return true;
         }
         else if ("error".equals(opcode)) {
-            observeError(socket, args);
-            return true;
+            return observeError(socket, args);
         }
         return true;
     }
@@ -193,7 +202,11 @@ final class Fe01204TransferInterpreter {
     boolean observeServer(Fe01204TransferSocket socket, GuacamoleInstruction instruction)
             throws GuacamoleException {
         try {
-            return observeServerInstruction(socket, instruction);
+            // Keep server-side routing atomic with cancellation and terminal
+            // tombstone updates for the same socket/stream identity.
+            synchronized (gate) {
+                return observeServerInstruction(socket, instruction);
+            }
         }
         catch (GuacamoleException failure) {
             emitDiagnostic("SERVER", socket, instruction, failure);
@@ -261,6 +274,10 @@ final class Fe01204TransferInterpreter {
             requireArgumentsExact(args, 3, "ack");
             String stream = streamId(args.get(0));
             int status = parseStatus(args.get(2), "ack code");
+            if (hasTransferTerminal(socket, stream)) {
+                emitLateStreamDiagnostic("SERVER", socket, instruction);
+                return false;
+            }
             if (acknowledgeMetadata(socket, args.get(0), MetadataDataDirection.SERVER, status))
                 return true;
             // Server ACKs retain the pre-existing transfer semantics: a
@@ -275,8 +292,7 @@ final class Fe01204TransferInterpreter {
             return true;
         }
         else if ("error".equals(opcode)) {
-            observeError(socket, args);
-            return true;
+            return observeError(socket, args);
         }
         return true;
     }
@@ -288,7 +304,7 @@ final class Fe01204TransferInterpreter {
      * unregistered stream is outside this extension's state machine and is
      * therefore forwarded without transfer or audit side effects.
      */
-    private void observeError(Fe01204TransferSocket socket, List<String> args)
+    private boolean observeError(Fe01204TransferSocket socket, List<String> args)
             throws GuacamoleException {
         if (args == null || (args.size() != 2 && args.size() != 3))
             throw new GuacamoleException("Invalid error instruction");
@@ -296,14 +312,21 @@ final class Fe01204TransferInterpreter {
             clearMetadata(socket);
             failSocket(socket,
                     "GUAC_ERROR_" + parseStatus(args.get(1), "error code"));
+            return true;
         }
         else {
             String stream = streamId(args.get(0));
             int status = parseStatus(args.get(2), "error code");
+            if (hasTransferTerminal(socket, stream)) {
+                emitLateStreamDiagnostic("ERROR", socket,
+                        new GuacamoleInstruction("error", args.get(0), args.get(1), args.get(2)));
+                return false;
+            }
             if (!hasRegisteredStream(socket, stream))
-                return;
-            if (!removeMetadata(socket, stream))
+                return true;
+            if (removeMetadata(socket, stream) == null)
                 failAnyDirection(socket, stream, "GUAC_ERROR_" + status);
+            return true;
         }
     }
 
@@ -476,6 +499,7 @@ final class Fe01204TransferInterpreter {
             catch (Exception exception) {
                 // An audit outage is a per-transfer policy refusal. Do not let
                 // the socket decorator turn it into a tunnel failure.
+                rememberTransferTerminal(socket, direction, stream);
                 socket.sendAbort(direction, stream, "TRANSFER_START_AUDIT_FAILED");
                 return false;
             }
@@ -489,9 +513,15 @@ final class Fe01204TransferInterpreter {
         return true;
     }
 
-    private static void rejectTransfer(Fe01204TransferSocket socket,
-            Fe01204TransferEventBridge.Direction direction, String stream, String reason)
-            {
+    private void rejectTransfer(Fe01204TransferSocket socket,
+            Fe01204TransferEventBridge.Direction direction, String stream, String reason) {
+        synchronized (gate) {
+            // A rejected stream is terminal from this decorator's point of
+            // view.  Absorb subsequent blob/end frames until an explicitly
+            // accepted new transfer removes the marker, while leaving the
+            // underlying RDP tunnel alive.
+            rememberTransferTerminal(socket, direction, stream);
+        }
         socket.sendAbort(direction, stream, reason);
     }
 
@@ -510,6 +540,13 @@ final class Fe01204TransferInterpreter {
                             Fe01204TransferEventBridge.Direction.DOWNLOAD, stream)))
                 throw new GuacamoleException("FILE_TRANSFER_STREAM_BUSY");
             forgetMetadataTerminal(socket, stream);
+            // A newly registered metadata stream explicitly reuses the
+            // socket/stream identity and therefore supersedes either
+            // direction's bounded transfer tombstone.
+            forgetTransferTerminal(socket,
+                    Fe01204TransferEventBridge.Direction.UPLOAD, stream);
+            forgetTransferTerminal(socket,
+                    Fe01204TransferEventBridge.Direction.DOWNLOAD, stream);
             Map<String, MetadataDataDirection> socketStreams = metadataStreams.get(socket);
             if (socketStreams == null) {
                 socketStreams = new HashMap<String, MetadataDataDirection>();
@@ -580,6 +617,10 @@ final class Fe01204TransferInterpreter {
                     socketStreams.remove(stream);
                     if (socketStreams.isEmpty())
                         metadataStreams.remove(socket);
+                    // A failed metadata handshake is terminal too. This
+                    // absorbs the browser/guacd late blob/end pair instead of
+                    // misclassifying it as an external file stream.
+                    rememberMetadataTerminal(socket, stream, activeDirection);
                 }
                 return true;
             }
@@ -595,14 +636,21 @@ final class Fe01204TransferInterpreter {
         }
     }
 
-    private boolean removeMetadata(Fe01204TransferSocket socket, String stream) {
+    private MetadataDataDirection removeMetadata(Fe01204TransferSocket socket, String stream) {
         synchronized (gate) {
             Map<String, MetadataDataDirection> socketStreams = metadataStreams.get(socket);
-            if (socketStreams == null || socketStreams.remove(stream) == null)
-                return false;
+            if (socketStreams == null)
+                return null;
+            MetadataDataDirection removed = socketStreams.remove(stream);
+            if (removed == null)
+                return null;
             if (socketStreams.isEmpty())
                 metadataStreams.remove(socket);
-            return true;
+            // Errors terminate the metadata stream just like end. Keep a
+            // bounded tombstone so subsequent protocol-terminal duplicates
+            // are diagnosed and dropped without closing the tunnel.
+            rememberMetadataTerminal(socket, stream, removed);
+            return removed;
         }
     }
 
@@ -688,6 +736,7 @@ final class Fe01204TransferInterpreter {
 
     /** Must be called while holding {@link #gate}. */
     private boolean hasTransferTerminal(Fe01204TransferSocket socket, String stream) {
+        purgeExpiredTransferTerminals();
         for (TransferTerminalKey key : transferTerminals.keySet()) {
             if (key.socket == socket && key.stream.equals(stream))
                 return true;

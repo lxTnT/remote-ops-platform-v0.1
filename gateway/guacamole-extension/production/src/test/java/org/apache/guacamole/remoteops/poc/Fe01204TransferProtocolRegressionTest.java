@@ -106,10 +106,20 @@ public final class Fe01204TransferProtocolRegressionTest {
                     new GuacamoleInstruction("ack", "21", "metadata ready", "0"));
             Assert.assertEquals("blob", reader.readInstruction().getOpcode());
             Assert.assertEquals("end", reader.readInstruction().getOpcode());
-            for (String opcode : new String[] {
-                    "audio", "clipboard", "audioinput", "blob", "end", "ack", "error"
-            })
-                Assert.assertEquals(opcode, reader.readInstruction().getOpcode());
+            GuacamoleInstruction[] forwardedForeign = new GuacamoleInstruction[] {
+                    new GuacamoleInstruction("audio", "audio-1"),
+                    new GuacamoleInstruction("clipboard", "clipboard-1"),
+                    new GuacamoleInstruction("audioinput", "audioinput-1"),
+                    new GuacamoleInstruction("blob", "901", "e30="),
+                    new GuacamoleInstruction("end", "901"),
+                    new GuacamoleInstruction("ack", "901", "foreign ack", "19"),
+                    new GuacamoleInstruction("error", "901", "foreign error", "769")
+            };
+            for (GuacamoleInstruction expected : forwardedForeign) {
+                GuacamoleInstruction actual = reader.readInstruction();
+                Assert.assertEquals(expected.getOpcode(), actual.getOpcode());
+                Assert.assertEquals(expected.getArgs(), actual.getArgs());
+            }
             Assert.assertEquals(0, protocol.activeTransferCount());
             Assert.assertEquals(0, protocol.metadataStreamCount());
             Assert.assertTrue(raw.isOpen());
@@ -364,6 +374,17 @@ public final class Fe01204TransferProtocolRegressionTest {
             Assert.assertFalse(uploadRaw.containsInstruction("file", "906"));
             Assert.assertEquals(Arrays.asList("906", "FILE_TRANSFER_DIRECTION_DISABLED", "1"),
                     uploadTunnel.getSocket().getReader().readInstruction().getArgs());
+            int uploadWritesBeforeLate = uploadRaw.writes.size();
+            uploadTunnel.getSocket().getWriter().writeInstruction(
+                    new GuacamoleInstruction("blob", "906", "aGk="));
+            uploadTunnel.getSocket().getWriter().writeInstruction(
+                    new GuacamoleInstruction("end", "906"));
+            uploadTunnel.getSocket().getWriter().writeInstruction(
+                    new GuacamoleInstruction("ack", "906", "late", "0"));
+            uploadTunnel.getSocket().getWriter().writeInstruction(
+                    new GuacamoleInstruction("error", "906", "late", "19"));
+            Assert.assertEquals("a rejected upload stream must absorb late data",
+                    uploadWritesBeforeLate, uploadRaw.writes.size());
             Assert.assertTrue(uploadRaw.isOpen());
             Assert.assertTrue(uploadTunnel.isOpen());
             Assert.assertTrue(uploadAudit.events.isEmpty());
@@ -385,6 +406,13 @@ public final class Fe01204TransferProtocolRegressionTest {
             Assert.assertEquals("end", downloadAbort.getOpcode());
             Assert.assertEquals(Collections.singletonList("907"), downloadAbort.getArgs());
             Assert.assertTrue(downloadRaw.containsInstruction("ack", "907"));
+            downloadRaw.reads.add(new GuacamoleInstruction("blob", "907", "aGk="));
+            downloadRaw.reads.add(new GuacamoleInstruction("end", "907"));
+            downloadRaw.reads.add(new GuacamoleInstruction("ack", "907", "late", "0"));
+            downloadRaw.reads.add(new GuacamoleInstruction("error", "907", "late", "19"));
+            downloadRaw.reads.add(new GuacamoleInstruction("sync", "after-rejection"));
+            Assert.assertEquals("sync", downloadTunnel.getSocket().getReader()
+                    .readInstruction().getOpcode());
             Assert.assertTrue(downloadRaw.isOpen());
             Assert.assertTrue(downloadTunnel.isOpen());
             Assert.assertTrue(downloadAudit.events.isEmpty());
@@ -1140,6 +1168,44 @@ public final class Fe01204TransferProtocolRegressionTest {
     }
 
     @Test
+    public void failedMetadataStreamAbsorbsLateDataWithoutKillingTunnel() throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        final List<Fe01204TransferDiagnostics.Event> diagnostics =
+                new ArrayList<Fe01204TransferDiagnostics.Event>();
+        Fe01204TransferProtocol protocol = protocol(audit, diagnostics::add);
+        MemorySocket raw = raw(
+                new GuacamoleInstruction("body", "object-error", "25", FILESYSTEM_INDEX_MIME,
+                        "/"),
+                new GuacamoleInstruction("error", "25", "metadata-failed", "19"),
+                // The browser/guacd pair observed in the field can arrive
+                // after the metadata error has already released the stream.
+                new GuacamoleInstruction("blob", "25", "not-base64"),
+                new GuacamoleInstruction("end", "25"),
+                new GuacamoleInstruction("sync", "after-metadata-error"));
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        try {
+            GuacamoleReader reader = tunnel.getSocket().getReader();
+            Assert.assertEquals("body", reader.readInstruction().getOpcode());
+            Assert.assertEquals("error", reader.readInstruction().getOpcode());
+            Assert.assertEquals("sync", reader.readInstruction().getOpcode());
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertEquals(0, protocol.metadataStreamCount());
+            Assert.assertEquals(1, protocol.metadataTerminalCount());
+            Assert.assertEquals(2, diagnostics.size());
+            for (Fe01204TransferDiagnostics.Event event : diagnostics) {
+                Assert.assertEquals("FOREIGN_OR_LATE_STREAM_DROPPED", event.getErrorCode());
+                Assert.assertTrue(event.isRecentTerminal());
+            }
+            Assert.assertTrue(audit.events.isEmpty());
+            Assert.assertTrue(raw.isOpen());
+            Assert.assertTrue(tunnel.isOpen());
+        }
+        finally {
+            tunnel.close();
+        }
+    }
+
+    @Test
     public void metadataAckPassesThroughAndFailureReleasesStreamForReuse() throws Exception {
         RecordingAuditStore audit = new RecordingAuditStore();
         Fe01204TransferProtocol protocol = protocol(audit);
@@ -1152,6 +1218,13 @@ public final class Fe01204TransferProtocolRegressionTest {
                     .readInstruction().getOpcode());
             tunnel.getSocket().getWriter().writeInstruction(
                     new GuacamoleInstruction("ack", "24", "metadata rejected", "19"));
+
+            raw.reads.add(new GuacamoleInstruction("blob", "24", "not-base64"));
+            raw.reads.add(new GuacamoleInstruction("end", "24"));
+            raw.reads.add(new GuacamoleInstruction("sync", "after-metadata-ack-error"));
+            Assert.assertEquals("sync", tunnel.getSocket().getReader()
+                    .readInstruction().getOpcode());
+            Assert.assertEquals(1, protocol.metadataTerminalCount());
 
             raw.reads.add(new GuacamoleInstruction("body", "object-root", "24",
                     "application/octet-stream", "/nested/report.txt"));
@@ -2110,6 +2183,44 @@ public final class Fe01204TransferProtocolRegressionTest {
         Assert.assertEquals("cancelled transfer late frames must be dropped",
                 writesBeforeLate, raw.writes.size());
         Assert.assertTrue(tunnel.isOpen());
+    }
+
+    @Test
+    public void transferTerminalIsClearedWhenTheSameStreamStartsMetadata() throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit);
+        MemorySocket raw = raw(
+                new GuacamoleInstruction("body", "object-file", "66", "text/plain",
+                        "report.txt"),
+                new GuacamoleInstruction("blob", "66", "aGk="),
+                new GuacamoleInstruction("end", "66"),
+                new GuacamoleInstruction("body", "object-index", "66",
+                        FILESYSTEM_INDEX_MIME, "/"),
+                new GuacamoleInstruction("blob", "66", "e30="),
+                new GuacamoleInstruction("end", "66"),
+                new GuacamoleInstruction("sync", "after-transfer-metadata-reuse"));
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        try {
+            GuacamoleReader reader = tunnel.getSocket().getReader();
+            Assert.assertEquals("body", reader.readInstruction().getOpcode());
+            Assert.assertEquals("blob", reader.readInstruction().getOpcode());
+            Assert.assertEquals("end", reader.readInstruction().getOpcode());
+            Assert.assertEquals(1, protocol.transferTerminalCount());
+            Assert.assertEquals("body", reader.readInstruction().getOpcode());
+            Assert.assertEquals("blob", reader.readInstruction().getOpcode());
+            Assert.assertEquals("end", reader.readInstruction().getOpcode());
+            Assert.assertEquals("sync", reader.readInstruction().getOpcode());
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertEquals(0, protocol.metadataStreamCount());
+            Assert.assertEquals(0, protocol.transferTerminalCount());
+            Assert.assertEquals(1, protocol.metadataTerminalCount());
+            Assert.assertEquals(2, audit.events.size());
+            Assert.assertTrue(raw.isOpen());
+            Assert.assertTrue(tunnel.isOpen());
+        }
+        finally {
+            tunnel.close();
+        }
     }
 
     private static void assertLateDownloadAfterCancel(GuacamoleTunnel tunnel, MemorySocket raw,

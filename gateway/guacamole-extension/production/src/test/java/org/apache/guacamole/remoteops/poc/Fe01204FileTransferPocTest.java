@@ -311,6 +311,13 @@ public final class Fe01204FileTransferPocTest {
         Assert.assertEquals("ack", abort.getOpcode());
         Assert.assertEquals(Arrays.asList("7", "TRANSFER_START_AUDIT_FAILED", "1"),
                 abort.getArgs());
+        int writesBeforeLate = raw.writes.size();
+        tunnel.getSocket().getWriter().writeInstruction(
+                new GuacamoleInstruction("blob", "7", "aGk="));
+        tunnel.getSocket().getWriter().writeInstruction(
+                new GuacamoleInstruction("end", "7"));
+        Assert.assertEquals("audit-refused streams absorb late data",
+                writesBeforeLate, raw.writes.size());
         Assert.assertTrue(raw.isOpen());
         Assert.assertFalse(raw.containsOpcode("file"));
         Assert.assertTrue(tunnel.isOpen());
