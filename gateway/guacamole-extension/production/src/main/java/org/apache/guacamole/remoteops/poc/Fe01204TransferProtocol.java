@@ -41,18 +41,8 @@ public final class Fe01204TransferProtocol implements Fe01204TransferRegistry.Ac
             Fe01204TransferEventBridge eventBridge, String leaseId, String operatorId,
             LongSupplier clockNanos, int metadataTerminalCapacity,
             long metadataTerminalTtlNanos, Fe01204TransferDiagnostics.Sink diagnostics) {
-        this(policy, eventBridge, leaseId, operatorId, clockNanos, metadataTerminalCapacity,
-                metadataTerminalTtlNanos, diagnostics, () -> null);
-    }
-
-    Fe01204TransferProtocol(Fe01204DrivePolicy policy,
-            Fe01204TransferEventBridge eventBridge, String leaseId, String operatorId,
-            LongSupplier clockNanos, int metadataTerminalCapacity,
-            long metadataTerminalTtlNanos, Fe01204TransferDiagnostics.Sink diagnostics,
-            Fe01204AuditStartFault auditStartFault) {
         interpreter = new Fe01204TransferInterpreter(policy, eventBridge, leaseId, operatorId,
-                clockNanos, metadataTerminalCapacity, metadataTerminalTtlNanos, diagnostics,
-                auditStartFault);
+                clockNanos, metadataTerminalCapacity, metadataTerminalTtlNanos, diagnostics);
         this.leaseId = leaseId;
     }
 

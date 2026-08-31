@@ -26,6 +26,8 @@ public class Fe01204AuditStore implements AutoCloseable {
     private final FileChannel channel;
     /** One policy diagnostic per lease while this provider process is alive. */
     private final Set<String> policySnapshotLeaseDigests = new HashSet<String>();
+    /** Optional POC-only read-only fault seam, owned by the persist boundary. */
+    private final Fe01204AuditStartFault auditStartFault;
 
     /**
      * The default is intentionally unavailable unless an explicit POC audit
@@ -33,7 +35,7 @@ public class Fe01204AuditStore implements AutoCloseable {
      * deployment directory.
      */
     public Fe01204AuditStore() {
-        this(configuredDefaultPath());
+        this(configuredDefaultPath(), noAuditStartFault());
     }
 
     /**
@@ -42,20 +44,37 @@ public class Fe01204AuditStore implements AutoCloseable {
      * file is bound to the controlled POC root before opening.
      */
     public Fe01204AuditStore(Path path) {
-        this(path, tryOpen(path));
+        this(path, noAuditStartFault());
     }
 
-    private Fe01204AuditStore(Path path, FileChannel channel) {
+    /** POC-only constructor binding a read-only audit fault to this sink. */
+    Fe01204AuditStore(Path path, Fe01204AuditStartFault auditStartFault) {
+        this(path, tryOpen(path), auditStartFault);
+    }
+
+    private Fe01204AuditStore(Path path, FileChannel channel,
+            Fe01204AuditStartFault auditStartFault) {
+        if (auditStartFault == null)
+            throw new IllegalArgumentException("audit start fault seam is invalid");
         this.path = path;
         this.channel = channel;
         this.configured = path != null && channel != null;
+        this.auditStartFault = auditStartFault;
     }
 
     /** Open a long-lived audit channel after validating root and target. */
     static Fe01204AuditStore withinRoot(Path controlledRoot, Path auditPath)
             throws IOException {
+        return withinRoot(controlledRoot, auditPath, noAuditStartFault());
+    }
+
+    /** Open a long-lived audit channel with an optional POC fault seam. */
+    static Fe01204AuditStore withinRoot(Path controlledRoot, Path auditPath,
+            Fe01204AuditStartFault auditStartFault) throws IOException {
         if (controlledRoot == null || auditPath == null)
             throw new IOException("POC audit root and path are required");
+        if (auditStartFault == null)
+            throw new IOException("POC audit fault seam is invalid");
         Path requestedRoot = controlledRoot.toAbsolutePath().normalize();
         if (!Files.isDirectory(requestedRoot, LinkOption.NOFOLLOW_LINKS)
                 || Files.isSymbolicLink(requestedRoot))
@@ -76,11 +95,11 @@ public class Fe01204AuditStore implements AutoCloseable {
                 || (Files.exists(requested, LinkOption.NOFOLLOW_LINKS)
                     && !Files.isRegularFile(requested, LinkOption.NOFOLLOW_LINKS)))
             throw new IOException("POC audit path must be a regular non-symlink file");
-        return new Fe01204AuditStore(requested, openNoFollow(requested));
+        return new Fe01204AuditStore(requested, openNoFollow(requested), auditStartFault);
     }
 
     static Fe01204AuditStore unavailable() {
-        return new Fe01204AuditStore(null, null);
+        return new Fe01204AuditStore(null, null, noAuditStartFault());
     }
 
     public synchronized void persist(Fe01204TransferEventBridge.TransferEvent event)
@@ -90,6 +109,8 @@ public class Fe01204AuditStore implements AutoCloseable {
         if (!configured)
             throw new IOException("POC audit path is not configured");
         validate(event);
+        if (event.getKind() == Fe01204TransferEventBridge.EventKind.START)
+            injectAuditStartFailureIfArmed();
         String line = "{"
                 + "\"event\":" + Fe01204JsonCodec.quote(event.getKind().name())
                 + ",\"lease_id\":" + Fe01204JsonCodec.quote(event.getContext().getLeaseId())
@@ -172,6 +193,27 @@ public class Fe01204AuditStore implements AutoCloseable {
             value = System.getenv("REMOTE_OPS_FE01204_POC_AUDIT_PATH");
         return value == null || value.trim().isEmpty()
                 ? null : Paths.get(value.trim());
+    }
+
+    private static Fe01204AuditStartFault noAuditStartFault() {
+        return () -> null;
+    }
+
+    private void injectAuditStartFailureIfArmed() throws IOException {
+        try {
+            String generationDigest = auditStartFault.consumeGeneration();
+            if (generationDigest != null)
+                throw new Fe01204AuditStartFailure(generationDigest);
+        }
+        catch (Fe01204AuditStartFailure failure) {
+            throw failure;
+        }
+        catch (IOException failure) {
+            throw new Fe01204AuditStartFaultControlFailure(failure);
+        }
+        catch (RuntimeException failure) {
+            throw new Fe01204AuditStartFaultControlFailure(failure);
+        }
     }
 
     private static FileChannel tryOpen(Path path) {

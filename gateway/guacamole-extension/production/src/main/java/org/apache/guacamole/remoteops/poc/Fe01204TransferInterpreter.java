@@ -75,7 +75,6 @@ final class Fe01204TransferInterpreter {
     private final int metadataTerminalCapacity;
     private final long metadataTerminalTtlNanos;
     private final Fe01204TransferDiagnostics.Sink diagnostics;
-    private final Fe01204AuditStartFault auditStartFault;
     private final Object gate = new Object();
 
     Fe01204TransferInterpreter(Fe01204DrivePolicy policy,
@@ -97,18 +96,9 @@ final class Fe01204TransferInterpreter {
             Fe01204TransferEventBridge eventBridge, String leaseId, String operatorId,
             LongSupplier clockNanos, int metadataTerminalCapacity,
             long metadataTerminalTtlNanos, Fe01204TransferDiagnostics.Sink diagnostics) {
-        this(policy, eventBridge, leaseId, operatorId, clockNanos, metadataTerminalCapacity,
-                metadataTerminalTtlNanos, diagnostics, () -> null);
-    }
-
-    Fe01204TransferInterpreter(Fe01204DrivePolicy policy,
-            Fe01204TransferEventBridge eventBridge, String leaseId, String operatorId,
-            LongSupplier clockNanos, int metadataTerminalCapacity,
-            long metadataTerminalTtlNanos, Fe01204TransferDiagnostics.Sink diagnostics,
-            Fe01204AuditStartFault auditStartFault) {
         if (policy == null || eventBridge == null || leaseId == null || operatorId == null)
             throw new IllegalArgumentException("POC transfer protocol arguments are required");
-        if (clockNanos == null || diagnostics == null || auditStartFault == null
+        if (clockNanos == null || diagnostics == null
                 || metadataTerminalCapacity < 1
                 || metadataTerminalTtlNanos < 1L)
             throw new IllegalArgumentException("POC metadata terminal bounds are required");
@@ -120,7 +110,6 @@ final class Fe01204TransferInterpreter {
         this.metadataTerminalCapacity = metadataTerminalCapacity;
         this.metadataTerminalTtlNanos = metadataTerminalTtlNanos;
         this.diagnostics = diagnostics;
-        this.auditStartFault = auditStartFault;
     }
 
     boolean observeClient(Fe01204TransferSocket socket, GuacamoleInstruction instruction)
@@ -531,29 +520,23 @@ final class Fe01204TransferInterpreter {
                     return false;
                 }
                 try {
-                    // The POC fault seam is read-only and deterministic. It
-                    // executes before the real audit call so an injected
-                    // failure never creates a misleading START record.
-                    String generationDigest = auditStartFault.consumeGeneration();
-                    if (generationDigest != null) {
-                        Fe01204TransferDiagnostics.emitAuditStartFailure(
-                                diagnostics, generationDigest);
-                        rememberTransferTerminal(socket, direction, stream);
-                        socket.sendAbort(direction, stream, "AUDIT_START_FAILURE_INJECTED");
-                        return false;
-                    }
+                    // Audit start is fail-closed and happens before the decorator
+                    // forwards the first file instruction to guacd.
+                    eventBridge.start(context);
                 }
-                catch (Exception exception) {
+                catch (Fe01204AuditStartFailure exception) {
+                    Fe01204TransferDiagnostics.emitAuditStartFailure(
+                            diagnostics, exception.getGenerationDigest());
+                    rememberTransferTerminal(socket, direction, stream);
+                    socket.sendAbort(direction, stream, "AUDIT_START_FAILURE_INJECTED");
+                    return false;
+                }
+                catch (Fe01204AuditStartFaultControlFailure exception) {
                     // An invalid/unavailable fault control is itself a
                     // fail-closed per-stream refusal, never a tunnel error.
                     rememberTransferTerminal(socket, direction, stream);
                     socket.sendAbort(direction, stream, "AUDIT_START_FAULT_CONTROL_INVALID");
                     return false;
-                }
-                try {
-                    // Audit start is fail-closed and happens before the decorator
-                    // forwards the first file instruction to guacd.
-                    eventBridge.start(context);
                 }
                 catch (Exception exception) {
                     // An audit outage is a per-transfer policy refusal. Do not let

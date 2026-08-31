@@ -1804,14 +1804,15 @@ public final class Fe01204TransferProtocolRegressionTest {
         Files.write(marker, "generation-a".getBytes(StandardCharsets.US_ASCII));
         Fe01204AuditStartFaultInjector injector =
                 new Fe01204AuditStartFaultInjector(marker);
-        RecordingAuditStore audit = new RecordingAuditStore();
+        Path auditPath = directory.resolve("audit.jsonl");
+        Fe01204AuditStore audit = new Fe01204AuditStore(auditPath, injector);
         Fe01204TransferProtocol protocol = new Fe01204TransferProtocol(
                 new Fe01204DrivePolicy(true, true, "RemoteOps", DRIVE_PATH, true),
                 new Fe01204TransferEventBridge(audit), "lease-redacted", "operator-redacted",
                 System::nanoTime,
                 Fe01204TransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
                 Fe01204TransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
-                Fe01204TransferDiagnostics.loggingSink(), injector);
+                Fe01204TransferDiagnostics.loggingSink());
         MemorySocket raw = raw();
         GuacamoleTunnel tunnel = connect(protocol, raw);
         try {
@@ -1824,7 +1825,7 @@ public final class Fe01204TransferProtocolRegressionTest {
             Assert.assertEquals(Arrays.asList("81", "AUDIT_START_FAILURE_INJECTED", "1"),
                     abort.getArgs());
             Assert.assertEquals(0, protocol.activeTransferCount());
-            Assert.assertTrue(audit.events.isEmpty());
+            Assert.assertEquals(0L, Files.size(auditPath));
             Assert.assertTrue(raw.isOpen());
             Assert.assertTrue(tunnel.isOpen());
 
@@ -1833,12 +1834,118 @@ public final class Fe01204TransferProtocolRegressionTest {
             tunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
                     "file", "82", "text/plain", "recovered.txt"));
             Assert.assertTrue(raw.containsInstruction("file", "82"));
-            Assert.assertEquals(1, audit.events.size());
+            Assert.assertTrue(new String(Files.readAllBytes(auditPath), StandardCharsets.UTF_8)
+                    .contains("\"event\":\"START\""));
             Assert.assertTrue(raw.isOpen());
             Assert.assertTrue(tunnel.isOpen());
         }
         finally {
             tunnel.close();
+            audit.close();
+            deleteTree(directory);
+        }
+    }
+
+    @Test
+    public void auditStartFaultIsRaisedAtPersistBoundaryAndThenConsumed() throws Exception {
+        Path directory = Files.createTempDirectory("fe01204-audit-fault-boundary");
+        Path marker = directory.resolve("generation");
+        Path auditPath = directory.resolve("audit.jsonl");
+        Files.write(marker, "generation-boundary".getBytes(StandardCharsets.US_ASCII));
+        Fe01204AuditStore audit = new Fe01204AuditStore(auditPath,
+                new Fe01204AuditStartFaultInjector(marker));
+        Fe01204TransferEventBridge bridge = new Fe01204TransferEventBridge(audit);
+        try {
+            try {
+                bridge.start(context());
+                Assert.fail("armed generation must fail at START persistence");
+            }
+            catch (Fe01204AuditStartFailure expected) {
+                Assert.assertEquals("AUDIT_START_FAILURE_INJECTED", expected.getMessage());
+                Assert.assertTrue(expected.getGenerationDigest().matches("[0-9a-f]{16}"));
+            }
+            Assert.assertEquals(0L, Files.size(auditPath));
+            bridge.start(context());
+            Assert.assertTrue(new String(Files.readAllBytes(auditPath), StandardCharsets.UTF_8)
+                    .contains("\"event\":\"START\""));
+        }
+        finally {
+            audit.close();
+            deleteTree(directory);
+        }
+    }
+
+    @Test
+    public void auditStartFaultGenerationDoesNotRearmAfterLongProcessOrLeaseActivity()
+            throws Exception {
+        Fe01204TransferProtocol.setGlobalTransfersEnabled(true);
+        Path directory = Files.createTempDirectory("fe01204-audit-fault-long-lived");
+        Path marker = directory.resolve("generation");
+        Files.write(marker, "generation-a".getBytes(StandardCharsets.US_ASCII));
+        Fe01204AuditStartFaultInjector injector =
+                new Fe01204AuditStartFaultInjector(marker);
+        Path firstAuditPath = directory.resolve("first-audit.jsonl");
+        Fe01204AuditStore firstAudit = new Fe01204AuditStore(firstAuditPath, injector);
+        Fe01204TransferProtocol firstProtocol = new Fe01204TransferProtocol(
+                new Fe01204DrivePolicy(true, true, "RemoteOps", DRIVE_PATH, true),
+                new Fe01204TransferEventBridge(firstAudit), "lease-first", "operator-redacted",
+                System::nanoTime,
+                Fe01204TransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
+                Fe01204TransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
+                Fe01204TransferDiagnostics.loggingSink());
+        MemorySocket firstRaw = raw();
+        GuacamoleTunnel firstTunnel = connect(firstProtocol, firstRaw);
+        GuacamoleTunnel secondTunnel = null;
+        Fe01204AuditStore secondAudit = null;
+        try {
+            firstTunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
+                    "file", "100", "text/plain", "initial.txt"));
+            Assert.assertFalse(firstRaw.containsInstruction("file", "100"));
+
+            // More than the old bounded remember-set capacity must not make the
+            // original generation arm again in this JVM.
+            for (int index = 0; index < 64; index++) {
+                String generation = "generation-" + index;
+                Files.write(marker, generation.getBytes(StandardCharsets.US_ASCII));
+                String stream = Integer.toString(101 + index);
+                firstTunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
+                        "file", stream, "text/plain", "intermediate-" + stream + ".txt"));
+                Assert.assertFalse(firstRaw.containsInstruction("file", stream));
+            }
+
+            Files.write(marker, "generation-a".getBytes(StandardCharsets.US_ASCII));
+            firstTunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
+                    "file", "200", "text/plain", "same-generation.txt"));
+            Assert.assertTrue(firstRaw.containsInstruction("file", "200"));
+            Assert.assertTrue(new String(Files.readAllBytes(firstAuditPath),
+                    StandardCharsets.UTF_8).contains("\"event\":\"START\""));
+
+            // Reusing the same injector across a distinct lease/activity must
+            // retain the process-lifetime one-shot decision.
+            Path secondAuditPath = directory.resolve("second-audit.jsonl");
+            secondAudit = new Fe01204AuditStore(secondAuditPath, injector);
+            Fe01204TransferProtocol secondProtocol = new Fe01204TransferProtocol(
+                    new Fe01204DrivePolicy(true, true, "RemoteOps", DRIVE_PATH, true),
+                    new Fe01204TransferEventBridge(secondAudit), "lease-second",
+                    "operator-redacted", System::nanoTime,
+                    Fe01204TransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
+                    Fe01204TransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
+                    Fe01204TransferDiagnostics.loggingSink());
+            MemorySocket secondRaw = raw();
+            secondTunnel = connect(secondProtocol, secondRaw);
+            secondTunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
+                    "file", "300", "text/plain", "cross-lease.txt"));
+            Assert.assertTrue(secondRaw.containsInstruction("file", "300"));
+            Assert.assertTrue(new String(Files.readAllBytes(secondAuditPath),
+                    StandardCharsets.UTF_8).contains("\"event\":\"START\""));
+        }
+        finally {
+            if (secondTunnel != null)
+                secondTunnel.close();
+            if (secondAudit != null)
+                secondAudit.close();
+            firstTunnel.close();
+            firstAudit.close();
             deleteTree(directory);
         }
     }

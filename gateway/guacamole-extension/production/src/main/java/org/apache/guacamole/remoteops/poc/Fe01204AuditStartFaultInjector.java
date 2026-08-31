@@ -12,21 +12,22 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.LinkedHashSet;
+import java.util.HashSet;
 import java.util.Set;
 
 /**
  * Consumes a narrow, operator-created ASCII generation marker without ever
- * writing it.  A marker generation is remembered in a bounded set so a
- * repeated START cannot keep failing after the one-shot arm is consumed.
+ * writing it. A process-lifetime generation set is intentionally unbounded:
+ * bounding it would allow an old generation to arm again after eviction.
+ * The marker controls only the next persisted START, while the JVM owns the
+ * irreversible consumed-generation decision for all leases and activities.
  */
 final class Fe01204AuditStartFaultInjector implements Fe01204AuditStartFault {
 
     private static final int MAX_GENERATION_BYTES = 64;
-    private static final int MAX_REMEMBERED_GENERATIONS = 64;
 
     private final Path markerPath;
-    private final Set<String> consumedGenerations = new LinkedHashSet<String>();
+    private final Set<String> consumedGenerations = new HashSet<String>();
 
     Fe01204AuditStartFaultInjector(Path markerPath) {
         if (markerPath == null)
@@ -69,8 +70,6 @@ final class Fe01204AuditStartFaultInjector implements Fe01204AuditStartFault {
         if (consumedGenerations.contains(generation))
             return null;
         consumedGenerations.add(generation);
-        while (consumedGenerations.size() > MAX_REMEMBERED_GENERATIONS)
-            consumedGenerations.remove(consumedGenerations.iterator().next());
         return digest(generation);
     }
 

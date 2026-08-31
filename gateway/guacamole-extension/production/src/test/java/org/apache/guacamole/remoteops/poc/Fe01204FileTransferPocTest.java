@@ -587,66 +587,6 @@ public final class Fe01204FileTransferPocTest {
         java.nio.file.Files.deleteIfExists(directory);
     }
 
-    @Test
-    public void allFreshRedeemPoliciesReachFinalConfigurationWithoutForcingBoth()
-            throws Exception {
-        java.nio.file.Path directory = java.nio.file.Files.createTempDirectory(
-                "fe01204-policy-matrix");
-        java.nio.file.Path transferRoot = java.nio.file.Files.createDirectory(
-                directory.resolve("transfer"));
-        java.nio.file.Path auditPath = directory.resolve("audit.jsonl");
-        Fe01204AuditStore store = new Fe01204AuditStore(auditPath);
-        String[] policies = {"NO_FILE", "UPLOAD_ONLY", "DOWNLOAD_ONLY", "BOTH"};
-        boolean[][] expected = {
-                {false, false}, {true, false}, {false, true}, {true, true}
-        };
-        String audit;
-        try {
-            for (int index = 0; index < policies.length; index++) {
-                String lease = "0000000000000000000000000000000" + index;
-                java.nio.file.Files.createDirectory(transferRoot.resolve(lease));
-                String response = "{\"connectionId\":\"connection\","
-                        + "\"leaseId\":\"lease-" + index + "\","
-                        + "\"launchReference\":\"launch-" + index + "\","
-                        + "\"operation\":\"INITIAL_REDEEM\","
-                        + "\"expiresAt\":\"2030-01-01T00:00:00Z\","
-                        + "\"policy\":\"" + policies[index] + "\","
-                        + "\"uploadEnabled\":" + expected[index][0] + ","
-                        + "\"downloadEnabled\":" + expected[index][1] + ","
-                        + "\"driveName\":\"RemoteOps 文件中转\","
-                        + "\"drivePath\":\"/transfer/" + lease + "\","
-                        + "\"createDrivePath\":true}";
-                Fe01204RedeemResult result = Fe01204RedeemClient.parseResult(
-                        response, transferRoot);
-                GuacamoleConfiguration configuration = new GuacamoleConfiguration();
-                configuration.setParameter("hostname", "target.invalid");
-                result.getDrivePolicy().apply(configuration);
-                Assert.assertEquals(policies[index], result.getPolicy());
-                Assert.assertEquals(Boolean.toString(expected[index][0]),
-                        Boolean.toString(result.getDrivePolicy().isUploadEnabled()));
-                Assert.assertEquals(Boolean.toString(expected[index][1]),
-                        Boolean.toString(result.getDrivePolicy().isDownloadEnabled()));
-                Assert.assertEquals(Boolean.toString(expected[index][0]
-                                || expected[index][1]), configuration.getParameter("enable-drive"));
-                Assert.assertEquals(Boolean.toString(!expected[index][0]),
-                        configuration.getParameter("disable-upload"));
-                Assert.assertEquals(Boolean.toString(!expected[index][1]),
-                        configuration.getParameter("disable-download"));
-                Assert.assertEquals("true", configuration.getParameter("create-drive-path"));
-                store.persistPolicySnapshot(result, configuration);
-            }
-        }
-        finally {
-            store.close();
-        }
-        audit = new String(java.nio.file.Files.readAllBytes(auditPath), StandardCharsets.UTF_8);
-        Assert.assertEquals(4, countOccurrences(audit, "\"event\":\"POLICY_SNAPSHOT\""));
-        Assert.assertFalse(audit.contains("/transfer/"));
-        Assert.assertFalse(audit.contains("RemoteOps"));
-        Assert.assertFalse(audit.contains("lease-0"));
-        deleteTree(directory);
-    }
-
     private static void deleteTree(java.nio.file.Path root) throws IOException {
         if (!java.nio.file.Files.exists(root))
             return;

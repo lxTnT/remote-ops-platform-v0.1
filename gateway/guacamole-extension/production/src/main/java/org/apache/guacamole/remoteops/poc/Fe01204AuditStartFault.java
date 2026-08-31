@@ -12,3 +12,26 @@ interface Fe01204AuditStartFault {
      */
     String consumeGeneration() throws IOException;
 }
+
+/** Fixed POC-only failure raised from the audit persistence boundary. */
+final class Fe01204AuditStartFailure extends IOException {
+
+    private final String generationDigest;
+
+    Fe01204AuditStartFailure(String generationDigest) {
+        super("AUDIT_START_FAILURE_INJECTED");
+        this.generationDigest = generationDigest;
+    }
+
+    String getGenerationDigest() {
+        return generationDigest;
+    }
+}
+
+/** Fixed POC-only failure for an invalid or unavailable fault control. */
+final class Fe01204AuditStartFaultControlFailure extends IOException {
+
+    Fe01204AuditStartFaultControlFailure(Throwable cause) {
+        super("AUDIT_START_FAULT_CONTROL_INVALID", cause);
+    }
+}

@@ -17,6 +17,7 @@ import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
 import java.time.Instant;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
@@ -152,6 +153,119 @@ public final class Fe01204RuntimeSettingsTest {
     }
 
     @Test
+    public void companionHttpsRedeemReachesFinalConfigurationForEveryFreshPolicy()
+            throws Exception {
+        Path root = Files.createTempDirectory("fe01204-cross-layer");
+        Path catalog = root.resolve("connection-catalog.properties");
+        Files.write(catalog, "connection.conn-01.protocol=rdp\n"
+                .concat("connection.conn-01.parameter.hostname=target.invalid\n")
+                .getBytes(StandardCharsets.UTF_8));
+        Path transferRoot = Files.createDirectory(root.resolve("transfer"));
+        String[] policies = {"NO_FILE", "UPLOAD_ONLY", "DOWNLOAD_ONLY", "BOTH"};
+        boolean[][] expected = {
+                {false, false}, {true, false}, {false, true}, {true, true}
+        };
+        for (int index = 0; index < policies.length; index++)
+            Files.createDirectory(transferRoot.resolve(opaqueLease(index)));
+
+        KeyPairGenerator keyPairGenerator = KeyPairGenerator.getInstance("RSA");
+        keyPairGenerator.initialize(2048, new SecureRandom());
+        KeyPair keyPair = keyPairGenerator.generateKeyPair();
+        X509Certificate certificate = selfSigned(keyPair);
+        Path ca = root.resolve("poc-ca.der");
+        Files.write(ca, certificate.getEncoded());
+        KeyStore keyStore = createKeyStore(keyPair, certificate);
+        KeyManagerFactory keyManagers = KeyManagerFactory.getInstance(
+                KeyManagerFactory.getDefaultAlgorithm());
+        keyManagers.init(keyStore, "changeit".toCharArray());
+        SSLContext serverContext = SSLContext.getInstance("TLS");
+        serverContext.init(keyManagers.getKeyManagers(), null, null);
+        final AtomicInteger requestCount = new AtomicInteger();
+        final AtomicReference<String> requestBodies = new AtomicReference<String>();
+        HttpsServer server = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setHttpsConfigurator(new HttpsConfigurator(serverContext) {
+            @Override
+            public void configure(HttpsParameters parameters) {
+                parameters.setSSLParameters(getSSLContext().getDefaultSSLParameters());
+            }
+        });
+        server.createContext("/v1/extension/redeem", exchange -> {
+            int index = requestCount.getAndIncrement();
+            requestBodies.set(read(exchange.getRequestBody()));
+            if (index >= policies.length) {
+                exchange.sendResponseHeaders(409, 0);
+                exchange.close();
+                return;
+            }
+            byte[] response = companionRedeemResponse(policies[index], expected[index][0],
+                    expected[index][1], opaqueLease(index)).getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, response.length);
+            exchange.getResponseBody().write(response);
+            exchange.close();
+        });
+        server.start();
+        Fe01204AuditStore store = null;
+        try {
+            set(ROOT_PROPERTY, root.toString());
+            set(CATALOG_PROPERTY, catalog.toString());
+            set(AUDIT_PROPERTY, root.resolve("audit.jsonl").toString());
+            set(TRANSFER_ROOT_PROPERTY, transferRoot.toString());
+            set(ENDPOINT_PROPERTY, "https://localhost:" + server.getAddress().getPort()
+                    + "/v1/extension/redeem");
+            set(SECRET_PROPERTY, "poc-secret");
+            set(ACTIVITY_SECRET_PROPERTY, "poc-activity-secret");
+            set(CA_PROPERTY, ca.toString());
+
+            Fe01204RuntimeSettings settings = Fe01204RuntimeSettings.fromEnvironment();
+            Fe01204RedeemClient client = new Fe01204RedeemClient(settings);
+            store = new Fe01204AuditStore(settings.getAuditPath());
+            for (int index = 0; index < policies.length; index++) {
+                // This repository-owned HTTPS server is the reusable in-process
+                // companion seam. It exercises the JSON/HTTPS boundary, but is
+                // explicitly not evidence of the company companion runtime.
+                Fe01204RedeemResult result = client.redeem(
+                        "ticket-" + index, "session-" + index);
+                GuacamoleConfiguration configuration = new GuacamoleConfiguration();
+                configuration.setParameter("hostname", "target.invalid");
+                result.getDrivePolicy().apply(configuration);
+                Assert.assertEquals(policies[index], result.getPolicy());
+                Assert.assertEquals(expected[index][0],
+                        result.getDrivePolicy().isUploadEnabled());
+                Assert.assertEquals(expected[index][1],
+                        result.getDrivePolicy().isDownloadEnabled());
+                Assert.assertEquals(Boolean.toString(expected[index][0]
+                        || expected[index][1]), configuration.getParameter("enable-drive"));
+                Assert.assertEquals(Boolean.toString(!expected[index][0]),
+                        configuration.getParameter("disable-upload"));
+                Assert.assertEquals(Boolean.toString(!expected[index][1]),
+                        configuration.getParameter("disable-download"));
+                Assert.assertEquals("RemoteOps 文件中转", configuration.getParameter("drive-name"));
+                Assert.assertEquals("/transfer/" + opaqueLease(index),
+                        configuration.getParameter("drive-path"));
+                Assert.assertEquals("true", configuration.getParameter("create-drive-path"));
+                store.persistPolicySnapshot(result, configuration);
+            }
+            Assert.assertEquals(policies.length, requestCount.get());
+            Assert.assertTrue(requestBodies.get().contains("ticket-3"));
+            Assert.assertTrue(requestBodies.get().contains("session-3"));
+            String audit = new String(Files.readAllBytes(settings.getAuditPath()),
+                    StandardCharsets.UTF_8);
+            Assert.assertEquals(4, countOccurrences(audit, "\"event\":\"POLICY_SNAPSHOT\""));
+            Assert.assertFalse(audit.contains("lease-"));
+            Assert.assertFalse(audit.contains("/transfer/"));
+            Assert.assertFalse(audit.contains("RemoteOps"));
+        }
+        finally {
+            if (store != null)
+                store.close();
+            server.stop(0);
+            clearAll();
+            deleteTree(root);
+        }
+    }
+
+    @Test
     public void missingRuntimeConfigurationInstantiatesButResolvesNothing() throws Exception {
         clearAll();
         Fe01204AuthenticationProvider provider = new Fe01204AuthenticationProvider();
@@ -262,6 +376,25 @@ public final class Fe01204RuntimeSettingsTest {
         while ((count = input.read(buffer)) != -1)
             output.write(buffer, 0, count);
         return new String(output.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    private static String opaqueLease(int index) {
+        return String.format("%032x", index + 1);
+    }
+
+    private static String companionRedeemResponse(String policy, boolean upload,
+            boolean download, String leaseDirectory) {
+        return "{\"connectionId\":\"conn-01\","
+                + "\"leaseId\":\"lease-" + leaseDirectory + "\","
+                + "\"launchReference\":\"launch-" + leaseDirectory + "\","
+                + "\"operation\":\"INITIAL_REDEEM\","
+                + "\"expiresAt\":\"2030-01-01T00:00:00Z\","
+                + "\"policy\":\"" + policy + "\","
+                + "\"uploadEnabled\":" + upload + ","
+                + "\"downloadEnabled\":" + download + ","
+                + "\"driveName\":\"RemoteOps 文件中转\","
+                + "\"drivePath\":\"/transfer/" + leaseDirectory + "\","
+                + "\"createDrivePath\":true}";
     }
 
     private static void set(String key, String value) {
