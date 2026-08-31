@@ -82,6 +82,17 @@ public final class Fe01204DrivePolicy {
         return createDrivePath;
     }
 
+    /** Return the explicit four-value policy represented by this lease. */
+    public String getPolicyName() {
+        if (!uploadEnabled && !downloadEnabled)
+            return "NO_FILE";
+        if (uploadEnabled && !downloadEnabled)
+            return "UPLOAD_ONLY";
+        if (!uploadEnabled && downloadEnabled)
+            return "DOWNLOAD_ONLY";
+        return "BOTH";
+    }
+
     private static String requiredDriveName(String value) {
         if (value == null || value.trim().isEmpty() || value.indexOf('\0') >= 0
                 || value.length() > 128)

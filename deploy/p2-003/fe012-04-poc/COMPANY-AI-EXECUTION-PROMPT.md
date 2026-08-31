@@ -1,6 +1,6 @@
-# FE-012-04G v0.5.5-rc2 公司 AI 执行说明
+# FE-012-04H v0.5.5-rc3 公司 AI 执行说明
 
-本轮只验证 `FE-012-04-POC-NON-DELIVERY-v0.5.5-rc2.zip`。它是非交付 POC，不是正式
+本轮只验证 `FE-012-04-POC-NON-DELIVERY-v0.5.5-rc3.zip`。它是非交付 POC，不是正式
 `v0.9.0-r1`，也不是 FE012-05。必须从全新目录、Compose project、网络、volume 和
 runtime 开始，不能复用任何旧 RC 或更早现场资源。
 
@@ -54,6 +54,18 @@ index 的 `body/blob/end` 原样通过、零传输审计、零 active transfer�
 `NO_FILE`、`UPLOAD_ONLY`、`DOWNLOAD_ONLY`、`BOTH` 四策略各用 fresh handoff 验证方向阻断、
 同方向上限、取消、审计 fail-closed、租约目录隔离和清理不破坏 RDP。
 
+紧急开关只使用显式 JSON 字段：`POST /v1/kill-switch` 的请求体必须是
+`{"killSwitchEnabled":true}`（立即取消活动文件流并阻断新流）或
+`{"killSwitchEnabled":false}`（仅恢复新流准入）；旧 `enabled` 字段必须得到稳定 400。
+`GET /v1/status` 必须同时返回互为反值的 `killSwitchEnabled` 与 `transferEnabled`，不得以
+日志、前端状态或手工修改代替 HTTPS→Java monitor→live socket 证据。
+
+审计故障注入只在明确的 POC 门禁中执行。先完成正常文件传输回归，再由 root 在包内执行
+`sudo bash scripts/arm-audit-fault.sh <new-ascii-generation>`；下一条 START 必须逐流失败且
+首条指令不转发，RDP 保持连接，同一 generation 不重复失败，未重新 arm 的下一条传输恢复。
+marker 通过 Guacamole 的只读窄挂载进入 JVM，禁止手工改 JAR、写入容器或把 generation 写入
+报告；只回传固定错误码和脱敏摘要。
+
 公司 12 字段唯一口径：
 
 ```text
@@ -71,6 +83,6 @@ CLEANUP_WITHOUT_RDP_BREAK=PENDING
 POC_RESULT=PENDING
 ```
 
-回传两份 Markdown：本轮详细报告与 `CURRENT-VALIDATION.md`。顶部只能保留 v0.5.5-rc2 当前状态，
+回传两份 Markdown：本轮详细报告与 `CURRENT-VALIDATION.md`。顶部只能保留 v0.5.5-rc3 当前状态，
 历史结果放到后部；报告必须脱敏，不含真实 IP、域名、医院、VM、账号、凭据、Token、Cookie、
 证书、原始文件名、文件内容、原始抓包或日志原文。缺少公司现场证据不得写 `PASS`。

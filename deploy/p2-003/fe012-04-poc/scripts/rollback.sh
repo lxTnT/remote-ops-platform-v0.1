@@ -53,6 +53,7 @@ remove_generated_runtime() {
     "${runtime_root}/ca/companion-key.pem" \
     "${runtime_root}/ca/guacamole-key.pem" \
     "${runtime_root}/audit/audit.jsonl" \
+    "${runtime_root}/audit-fault/generation" \
     "${runtime_root}/input/rdp_host" \
     "${runtime_root}/input/rdp_username" \
     "${runtime_root}/input/rdp_password"; do

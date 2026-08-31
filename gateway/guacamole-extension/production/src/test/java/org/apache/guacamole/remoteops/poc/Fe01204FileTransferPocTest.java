@@ -355,14 +355,13 @@ public final class Fe01204FileTransferPocTest {
         // one-per-direction gate without affecting the download direction.
         tunnel.getSocket().getWriter().writeInstruction(
                 new GuacamoleInstruction("file", "3", "text/plain", "upload.txt"));
-        try {
-            tunnel.getSocket().getWriter().writeInstruction(
-                    new GuacamoleInstruction("file", "4", "text/plain", "busy.txt"));
-            Assert.fail("second upload must be rejected by the direction gate");
-        }
-        catch (GuacamoleException expected) {
-            Assert.assertEquals("FILE_TRANSFER_DIRECTION_BUSY", expected.getMessage());
-        }
+        tunnel.getSocket().getWriter().writeInstruction(
+                new GuacamoleInstruction("file", "4", "text/plain", "busy.txt"));
+        Assert.assertTrue(raw.containsOpcode("end"));
+        GuacamoleInstruction busyAbort = tunnel.getSocket().getReader().readInstruction();
+        Assert.assertEquals("ack", busyAbort.getOpcode());
+        Assert.assertEquals(Arrays.asList("4", "FILE_TRANSFER_DIRECTION_BUSY", "1"),
+                busyAbort.getArgs());
         protocol.cancelAll("test-cancel");
         Assert.assertTrue(raw.isOpen());
         tunnel.close();
@@ -552,6 +551,65 @@ public final class Fe01204FileTransferPocTest {
                 events.get(3).getKind());
         Assert.assertEquals(7L, events.get(1).getByteCount());
         Assert.assertEquals(DIGEST, events.get(0).getContext().getFileNameDigest());
+    }
+
+    @Test
+    public void policySnapshotIsRedactedAndEmittedOncePerLease() throws Exception {
+        java.nio.file.Path directory = java.nio.file.Files.createTempDirectory(
+                "fe01204-policy-snapshot");
+        java.nio.file.Path auditPath = directory.resolve("audit.jsonl");
+        Fe01204DrivePolicy policy = new Fe01204DrivePolicy(
+                true, false, "RemoteOps 文件中转",
+                "/transfer/0123456789abcdef0123456789abcdef", true);
+        Fe01204RedeemResult result = new Fe01204RedeemResult(
+                "conn-redacted", "lease-redacted", "launch-redacted", "INITIAL_REDEEM",
+                Instant.now().plusSeconds(60), "UPLOAD_ONLY", policy);
+        GuacamoleConfiguration configuration = new GuacamoleConfiguration();
+        policy.apply(configuration);
+        Fe01204AuditStore store = new Fe01204AuditStore(auditPath);
+        try {
+            store.persistPolicySnapshot(result, configuration);
+            store.persistPolicySnapshot(result, configuration);
+        }
+        finally {
+            store.close();
+        }
+        String line = new String(java.nio.file.Files.readAllBytes(auditPath),
+                StandardCharsets.UTF_8);
+        Assert.assertEquals(1, countOccurrences(line, "\"event\":\"POLICY_SNAPSHOT\""));
+        Assert.assertTrue(line.contains("\"policy\":\"UPLOAD_ONLY\""));
+        Assert.assertTrue(line.contains("\"upload_enabled\":true"));
+        Assert.assertTrue(line.contains("\"download_enabled\":false"));
+        Assert.assertFalse(line.contains("lease-redacted"));
+        Assert.assertFalse(line.contains("/transfer/"));
+        Assert.assertFalse(line.contains("RemoteOps"));
+        java.nio.file.Files.deleteIfExists(auditPath);
+        java.nio.file.Files.deleteIfExists(directory);
+    }
+
+    private static void deleteTree(java.nio.file.Path root) throws IOException {
+        if (!java.nio.file.Files.exists(root))
+            return;
+        try (java.nio.file.DirectoryStream<java.nio.file.Path> children =
+                java.nio.file.Files.newDirectoryStream(root)) {
+            for (java.nio.file.Path child : children) {
+                if (java.nio.file.Files.isDirectory(child))
+                    deleteTree(child);
+                else
+                    java.nio.file.Files.deleteIfExists(child);
+            }
+        }
+        java.nio.file.Files.deleteIfExists(root);
+    }
+
+    private static int countOccurrences(String value, String needle) {
+        int count = 0;
+        int offset = 0;
+        while ((offset = value.indexOf(needle, offset)) >= 0) {
+            count++;
+            offset += needle.length();
+        }
+        return count;
     }
 
     private static Fe01204TransferEventBridge.EventContext context() {

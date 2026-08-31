@@ -8,8 +8,8 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'validate-pending-contract.ps1')
 $package = (Resolve-Path -LiteralPath $PackagePath).Path
 if ([IO.Path]::GetExtension($package) -ne '.zip') { throw 'POC package must be a ZIP' }
-if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY-v0\.5\.5-rc2') {
-    throw 'POC package must be the v0.5.5-rc2 POC-NON-DELIVERY package'
+if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY-v0\.5\.5-rc3') {
+    throw 'POC package must be the v0.5.5-rc3 POC-NON-DELIVERY package'
 }
 
 Add-Type -AssemblyName System.IO.Compression
@@ -193,7 +193,7 @@ try {
             'scripts/preflight.sh', 'scripts/deploy.sh', 'scripts/status.sh', 'scripts/rollback.sh',
             'scripts/cleanup.sh', 'scripts/cleanup-leases.sh', 'scripts/validate.sh', 'scripts/collect-evidence.sh',
             'scripts/load-images.sh', 'scripts/guacamole-entrypoint.sh', 'scripts/assert-runtime-ingress.sh',
-            'scripts/smoke-runtime-assembly.sh', 'scripts/smoke-rest-tree.sh',
+            'scripts/smoke-runtime-assembly.sh', 'scripts/smoke-rest-tree.sh', 'scripts/arm-audit-fault.sh',
             'scripts/tomcat-tls-entrypoint.sh', 'schema/guacamole-auth-jdbc-mysql-1.6.0.sql',
             'validator/fe012_04_validator.py',
             'templates/POC-12-FIELDS.template.md', 'tools/canonicalize_docker_archive.py',
@@ -207,7 +207,8 @@ try {
             'tools/validate-poc-package.ps1',
             'tools/build-poc-package.ps1', 'runtime/extension/remote-ops-fe012-04-poc.jar',
             'runtime/catalog/.keep', 'runtime/secrets/.keep', 'runtime/ca/.keep',
-            'runtime/audit/.keep', 'runtime/transfer/.keep', 'runtime/input/.keep',
+            'runtime/audit/.keep', 'runtime/audit-fault/.keep', 'runtime/audit-fault/README.txt',
+            'runtime/transfer/.keep', 'runtime/input/.keep',
             'runtime/input/README.txt', 'SOURCE-COMMIT.txt', 'POC-STATUS.txt',
             'MANIFEST-SHA256.txt', 'images/IMAGE-MANIFEST.txt',
             'images/remote-ops-fe012-04-poc-images.tar',
@@ -313,10 +314,11 @@ try {
         Fail 'candidate ZIP runtime gate must not permit skipped or pending execution'
     }
 
-    foreach ($path in @('runtime/catalog', 'runtime/secrets', 'runtime/ca', 'runtime/audit', 'runtime/transfer', 'runtime/input')) {
+    foreach ($path in @('runtime/catalog', 'runtime/secrets', 'runtime/ca', 'runtime/audit', 'runtime/audit-fault', 'runtime/transfer', 'runtime/input')) {
         $directory = Join-Path $stage ($path -replace '/', '\')
         foreach ($file in @(Get-ChildItem -LiteralPath $directory -File)) {
             if ($path -eq 'runtime/ca' -and $file.Name -eq 'README.txt') { continue }
+            if ($path -eq 'runtime/audit-fault' -and $file.Name -eq 'README.txt') { continue }
             if ($path -eq 'runtime/input' -and $file.Name -eq 'README.txt') { continue }
             if ($file.Name -ne '.keep') { Fail "runtime placeholder directory contains material: $path/$($file.Name)" }
         }
@@ -332,7 +334,9 @@ try {
             'org/apache/guacamole/remoteops/poc/Fe01204TransferSocket.class',
             'org/apache/guacamole/remoteops/poc/Fe01204TransferDirectoryGuard.class',
             'org/apache/guacamole/remoteops/poc/Fe01204JsonCodec.class',
-            'org/apache/guacamole/remoteops/poc/Fe01204TransferDiagnostics.class'
+            'org/apache/guacamole/remoteops/poc/Fe01204TransferDiagnostics.class',
+            'org/apache/guacamole/remoteops/poc/Fe01204AuditStartFault.class',
+            'org/apache/guacamole/remoteops/poc/Fe01204AuditStartFaultInjector.class'
         )) { if ($jarNames -notcontains $required) { Fail "POC JAR entry missing: $required" } }
         $manifest = Get-ZipText $jar 'META-INF/MANIFEST.MF'
         if ($manifest -notmatch "(?m)^RemoteOps-Source-Commit:\s*$([regex]::Escape($sourceCommit))\s*$") {
@@ -346,8 +350,8 @@ try {
     finally { $jar.Dispose() }
     $imageManifestPath = Join-Path $stage 'images/IMAGE-MANIFEST.txt'
     $imageManifest = Decode-Utf8 ([IO.File]::ReadAllBytes($imageManifestPath)) 'images/IMAGE-MANIFEST.txt' $true
-    if ($imageManifest -notmatch '(?m)^format=fe012-04-poc-image-manifest-v0\.5\.5-rc2$') {
-        Fail 'IMAGE-MANIFEST format is not v0.5.5-rc2'
+    if ($imageManifest -notmatch '(?m)^format=fe012-04-poc-image-manifest-v0\.5\.5-rc3$') {
+        Fail 'IMAGE-MANIFEST format is not v0.5.5-rc3'
     }
     if ($imageManifest -notmatch '(?m)^archive-format=canonical-docker-save-v1$') {
         Fail 'runtime image archive format is not canonical-docker-save-v1'
@@ -465,7 +469,7 @@ try {
         '-PackagePath', $package
     )
     Write-Output 'RESULT: PASS'
-    Write-Output 'REASON: v0.5.5-rc2 verifies bidirectional filesystem metadata routing, guacd writable HOME contract, locked NLA catalog parameters, native single-member loopback ingress, strict package metadata/text, deterministic Compose assembly, four tagged-image archives, Manifest and POC JAR'
+    Write-Output 'REASON: v0.5.5-rc3 verifies bidirectional filesystem metadata routing, guacd writable HOME contract, locked NLA catalog parameters, native single-member loopback ingress, strict package metadata/text, deterministic Compose assembly, four tagged-image archives, Manifest and POC JAR'
 }
 finally {
     if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }

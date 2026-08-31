@@ -43,8 +43,8 @@ runtime_root=""
 runtime_real=""
 load_project_name() {
   project_name="$(env_value FE012_04_POC_COMPOSE_PROJECT_NAME)"
-  [[ "${project_name}" == remote-ops-fe012-04-poc-v0-5-5-rc2 ]] \
-    || fail 'Compose project name must be the isolated FE012-04 v0.5.5-rc2 name'
+  [[ "${project_name}" == remote-ops-fe012-04-poc-v0-5-5-rc3 ]] \
+    || fail 'Compose project name must be the isolated FE012-04 v0.5.5-rc3 name'
 }
 
 compose() {
@@ -110,6 +110,7 @@ assert_runtime_paths() {
     FE012_04_POC_CATALOG_HOST_PATH \
     FE012_04_POC_AUDIT_HOST_PATH \
     FE012_04_POC_TRANSFER_ROOT_HOST_PATH \
+    FE012_04_POC_AUDIT_FAULT_HOST_PATH \
     FE012_04_POC_REDEEM_SECRET_HOST_PATH \
     FE012_04_POC_ACTIVITY_SECRET_HOST_PATH \
     FE012_04_POC_REDEEM_CA_HOST_PATH \
@@ -117,7 +118,7 @@ assert_runtime_paths() {
     FE012_04_POC_GUACAMOLE_TLS_KEY_HOST_PATH; do
     path="$(runtime_path "${key}" "$(env_value "${key}")")"
     case "${key}" in
-      FE012_04_POC_TRANSFER_ROOT_HOST_PATH) [[ -d "${path}" ]] || fail "${key} is not a directory" ;;
+      FE012_04_POC_TRANSFER_ROOT_HOST_PATH|FE012_04_POC_AUDIT_FAULT_HOST_PATH) [[ -d "${path}" ]] || fail "${key} is not a directory" ;;
       FE012_04_POC_AUDIT_HOST_PATH) [[ -f "${path}" ]] || fail "${key} is not a file" ;;
       *) [[ -f "${path}" ]] || fail "${key} is not a file" ;;
     esac

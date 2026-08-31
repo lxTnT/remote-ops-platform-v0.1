@@ -24,10 +24,25 @@ final class Fe01204TransferDiagnostics {
 
     interface Sink {
         void rejected(Event event);
+
+        default void auditStartFailure(String generationDigest) {
+            // Optional POC-only diagnostic hook.
+        }
     }
 
     static Sink loggingSink() {
-        return event -> LOGGER.warn("FE01204_TRANSFER_REJECT {}", event);
+        return new Sink() {
+            @Override
+            public void rejected(Event event) {
+                LOGGER.warn("FE01204_TRANSFER_REJECT {}", event);
+            }
+
+            @Override
+            public void auditStartFailure(String generationDigest) {
+                LOGGER.warn("FE01204_TRANSFER_REJECT error_code=AUDIT_START_FAILURE_INJECTED"
+                        + " generation={}", generationDigest);
+            }
+        };
     }
 
     static Event rejected(String direction, GuacamoleInstruction instruction,
@@ -114,6 +129,18 @@ final class Fe01204TransferDiagnostics {
         }
         catch (RuntimeException ignored) {
             // Diagnostics must never replace the original protocol rejection.
+        }
+    }
+
+    static void emitAuditStartFailure(Sink sink, String generationDigest) {
+        if (sink == null || generationDigest == null
+                || !generationDigest.matches("[0-9a-f]{16}"))
+            return;
+        try {
+            sink.auditStartFailure(generationDigest);
+        }
+        catch (RuntimeException ignored) {
+            // Diagnostics must never replace the protocol refusal.
         }
     }
 

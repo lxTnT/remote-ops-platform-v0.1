@@ -159,16 +159,56 @@ public final class Fe01204CompanionMonitor implements AutoCloseable {
                     throw new IOException("POC status HTTPS status " + status);
                 String response = Fe01204RedeemClient.readUtf8Limited(
                         https.getInputStream());
-                Map<String, String> fields = Fe01204JsonCodec.parseObject(response);
-                String enabled = fields.get("enabled");
-                if (!"true".equals(enabled) && !"false".equals(enabled))
-                    throw new IOException("POC status response is invalid");
-                return Boolean.parseBoolean(enabled);
+                return transferEnabledFromJson(response);
             }
             finally {
                 https.disconnect();
             }
         }
+    }
+
+    /**
+     * Parse the explicit companion status contract.  The monitor consumes
+     * transferEnabled, while killSwitchEnabled is checked as an independent
+     * safety invariant so an ambiguous or stale response fails closed.
+     */
+    static boolean transferEnabledFromStatus(Map<String, String> fields)
+            throws IOException {
+        if (fields == null || fields.containsKey("enabled"))
+            throw new IOException("POC status response is invalid");
+        String killSwitch = fields.get("killSwitchEnabled");
+        String transfer = fields.get("transferEnabled");
+        if (!("true".equals(killSwitch) || "false".equals(killSwitch))
+                || !("true".equals(transfer) || "false".equals(transfer)))
+            throw new IOException("POC status response is invalid");
+        boolean killSwitchEnabled = Boolean.parseBoolean(killSwitch);
+        boolean transferEnabled = Boolean.parseBoolean(transfer);
+        if (killSwitchEnabled == transferEnabled)
+            throw new IOException("POC status response is inconsistent");
+        return transferEnabled;
+    }
+
+    /** Parse status JSON without accepting quoted boolean look-alikes. */
+    static boolean transferEnabledFromJson(String response) throws IOException {
+        Map<String, Fe01204JsonCodec.JsonValue> fields;
+        try {
+            fields = Fe01204JsonCodec.parseTypedObject(response);
+        }
+        catch (IllegalArgumentException exception) {
+            throw new IOException("POC status response is invalid", exception);
+        }
+        if (fields.containsKey("enabled"))
+            throw new IOException("POC status response is invalid");
+        Fe01204JsonCodec.JsonValue killSwitch = fields.get("killSwitchEnabled");
+        Fe01204JsonCodec.JsonValue transfer = fields.get("transferEnabled");
+        if (killSwitch == null || transfer == null
+                || !killSwitch.isBoolean() || !transfer.isBoolean())
+            throw new IOException("POC status response is invalid");
+        boolean killSwitchEnabled = Boolean.parseBoolean(killSwitch.asText());
+        boolean transferEnabled = Boolean.parseBoolean(transfer.asText());
+        if (killSwitchEnabled == transferEnabled)
+            throw new IOException("POC status response is inconsistent");
+        return transferEnabled;
     }
 
     /** Authenticated same-JVM activity proof sent over the internal DNS name. */

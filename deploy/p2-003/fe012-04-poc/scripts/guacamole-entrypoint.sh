@@ -60,6 +60,7 @@ export REMOTE_OPS_FE01204_POC_RUNTIME_ROOT="$runtime_root"
 export REMOTE_OPS_FE01204_POC_CATALOG_PATH="${runtime_root}/catalog/connection-catalog.properties"
 export REMOTE_OPS_FE01204_POC_AUDIT_PATH="${runtime_root}/audit/audit.jsonl"
 export REMOTE_OPS_FE01204_POC_TRANSFER_ROOT="${runtime_root}/transfer"
+export REMOTE_OPS_FE01204_POC_AUDIT_FAULT_GENERATION="${runtime_root}/audit-fault/generation"
 export REMOTE_OPS_FE01204_POC_REDEEM_CA="${runtime_root}/ca/companion-ca.pem"
 
 exec /opt/guacamole/bin/entrypoint.sh "$@"

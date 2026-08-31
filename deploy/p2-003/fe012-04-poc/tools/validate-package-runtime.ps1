@@ -164,8 +164,8 @@ function Reduce-DiagnosticStage {
 
 $package = (Resolve-Path -LiteralPath $PackagePath).Path
 if ([IO.Path]::GetExtension($package) -ne '.zip') { Fail 'candidate package must be a ZIP' }
-if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY-v0\.5\.5-rc2') {
-    Fail 'candidate package must be the v0.5.5-rc2 POC-NON-DELIVERY package'
+if ([IO.Path]::GetFileName($package) -notmatch 'POC-NON-DELIVERY-v0\.5\.5-rc3') {
+    Fail 'candidate package must be the v0.5.5-rc3 POC-NON-DELIVERY package'
 }
 
 $docker = Assert-NativeCommand 'docker'
@@ -179,8 +179,8 @@ $imageArchive = Join-Path $stage 'images\remote-ops-fe012-04-poc-images.tar'
 $projectName = 'fe012-04-runtime-gate-' + [guid]::NewGuid().ToString('N')
 $composeBase = @('compose', '--project-directory', $stage, '--env-file', $envPath, '--project-name', $projectName, '-f', $composePath)
 $networkNames = @(
-    'remote-ops-fe012-04-poc-v0-5-5-rc2-guac-backend',
-    'remote-ops-fe012-04-poc-v0-5-5-rc2-rdp-egress'
+    'remote-ops-fe012-04-poc-v0-5-5-rc3-guac-backend',
+    'remote-ops-fe012-04-poc-v0-5-5-rc3-rdp-egress'
 )
 $composeStarted = $false
 $primaryError = $null
@@ -197,7 +197,7 @@ try {
 
     $example = Get-EnvExample (Join-Path $stage '.env.example')
     Set-RuntimeEnv $example $envPath $projectName $runtimeRoot
-    foreach ($directory in @('catalog', 'secrets', 'ca', 'audit', 'transfer', 'input', 'extension')) {
+    foreach ($directory in @('catalog', 'secrets', 'ca', 'audit', 'audit-fault', 'transfer', 'input', 'extension')) {
         New-Item -ItemType Directory -Path (Join-Path $runtimeRoot $directory) -Force | Out-Null
     }
     foreach ($secret in @('mysql_password', 'mysql_root_password', 'poc_redeem_secret', 'poc_activity_secret')) {

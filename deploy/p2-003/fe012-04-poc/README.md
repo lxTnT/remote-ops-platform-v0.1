@@ -20,6 +20,10 @@
   的一次性 cookie，`/v1/extension/redeem` 返回合成租约和 drive 参数，`/v1/policy` 支持
   `NO_FILE`、`UPLOAD_ONLY`、`DOWNLOAD_ONLY`、`BOTH`，`/v1/audit` 与 `/v1/kill-switch` 为
   受 secret 保护的运维 seam。请求/响应和审计行上限为 64 KiB，超限 fail-closed。
+  `/v1/kill-switch` 只接受 `{"killSwitchEnabled":true|false}`；`true` 取消活动文件流并阻断新流，
+  `false` 只恢复新流准入。`/v1/status` 同时返回互为反值的 `killSwitchEnabled` 与 `transferEnabled`，
+  旧 `enabled` 字段不会被兼容。`runtime/audit-fault` 是只读窄挂载，只有包内
+  `scripts/arm-audit-fault.sh` 可原子写入受限 ASCII generation，用于下一次 START 的一次性 POC 注入。
 - transfer root 由 `prepare.sh` 建立为 root-owned 0555；opaque lease 子目录预建为配置的
   guacd UID/GID、0750。Guacamole 仅以 supplemental guacd group 做路径实在性校验，不能写入；
   companion 拒绝 symlink/root escape。
@@ -32,6 +36,7 @@
 
 - `docker-compose.yml`：只含 POC 命名的 MySQL、guacd、companion、Guacamole 服务。
 - `scripts/`：`prepare`、`preflight`、`deploy`、`status`、`validate`、`rollback`、`cleanup`、
+  `arm-audit-fault`、
   `smoke-runtime-assembly`、原生端口归属门禁、`smoke-rest-tree`、脱敏采集、离线镜像 load，以及 Guacamole runtime
   env wrapper。
 - `companion/`：POC companion 镜像定义；源码随包放在 `source/gateway/app/poc/companion.py`。
@@ -57,7 +62,7 @@ docker compose --env-file deploy/p2-003/fe012-04-poc/.env.example `
   -f deploy/p2-003/fe012-04-poc/docker-compose.yml config
 ```
 
-临时包只能由 `tools/build-poc-package.ps1` 生成，名称必须为 v0.5.5-rc2 的
+临时包只能由 `tools/build-poc-package.ps1` 生成，名称必须为 v0.5.5-rc3 的
 `POC-NON-DELIVERY` 包，并通过 `tools/validate-poc-package.ps1`。builder 会从当前干净 Git
 HEAD 建立固定提交 archive，使用 digest 固定的 Maven/Python 输入构建并绑定 JAR/companion
 image，携带锁定的 Guacamole 1.6 MySQL schema，最后再次确认 HEAD 未变化且 worktree 干净。

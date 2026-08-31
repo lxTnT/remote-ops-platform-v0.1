@@ -126,7 +126,9 @@ def test_companion_rejects_root_guacd_identity(tmp_path: Path) -> None:
 def test_kill_switch_is_fail_closed_without_touching_existing_runtime(tmp_path: Path) -> None:
     state = make_state(tmp_path)
     try:
-        state.set_enabled(False)
+        state.set_kill_switch_enabled(True)
+        assert state.kill_switch_enabled is True
+        assert state.transfer_enabled is False
         ticket, session = state.issue_handoff()
         with pytest.raises(CompanionError, match="GLOBAL_TRANSFER_DISABLED"):
             state.redeem(ticket, session)
@@ -230,6 +232,8 @@ def test_http_handoff_redeem_and_kill_switch_use_cookie_and_secret_seams(
         status, _headers, _response_body = send("POST", "/v1/kill-switch", body=b"{}")
         assert status == 401
 
+        # The old ambiguous field is a stable contract error.  The endpoint
+        # accepts exactly one explicit kill-switch field.
         body = json.dumps({"enabled": False}).encode("utf-8")
         status, _headers, response_body = send(
             "POST",
@@ -241,8 +245,45 @@ def test_http_handoff_redeem_and_kill_switch_use_cookie_and_secret_seams(
                 "Content-Length": str(len(body)),
             },
         )
+        assert status == 400
+        assert json.loads(response_body) == {"error": "KILL_SWITCH_FIELDS_INVALID"}
+
+        body = json.dumps({"killSwitchEnabled": True}).encode("utf-8")
+        status, _headers, response_body = send(
+            "POST",
+            "/v1/kill-switch",
+            body=body,
+            headers={
+                "Authorization": "Bearer fixture-secret",
+                "Content-Type": "application/json",
+                "Content-Length": str(len(body)),
+            },
+        )
         assert status == 200
-        assert json.loads(response_body) == {"enabled": False}
+        assert json.loads(response_body) == {"killSwitchEnabled": True}
+
+        status, _headers, response_body = send(
+            "GET",
+            "/v1/status",
+            headers={"Authorization": "Bearer fixture-secret"},
+        )
+        assert status == 200
+        assert json.loads(response_body)["killSwitchEnabled"] is True
+        assert json.loads(response_body)["transferEnabled"] is False
+
+        body = json.dumps({"killSwitchEnabled": False}).encode("utf-8")
+        status, _headers, response_body = send(
+            "POST",
+            "/v1/kill-switch",
+            body=body,
+            headers={
+                "Authorization": "Bearer fixture-secret",
+                "Content-Type": "application/json",
+                "Content-Length": str(len(body)),
+            },
+        )
+        assert status == 200
+        assert json.loads(response_body) == {"killSwitchEnabled": False}
     finally:
         server.shutdown()
         server.server_close()
@@ -538,11 +579,11 @@ def test_compose_and_scripts_bind_guacd_and_both_tls_names() -> None:
     assert "https://127.0.0.1:8184/guacamole" in runbook
 
 
-def test_builder_and_validator_have_v055rc2_complete_archive_contract() -> None:
+def test_builder_and_validator_have_v055rc3_complete_archive_contract() -> None:
     root = Path(__file__).parents[2] / "deploy/p2-003/fe012-04-poc"
     builder = (root / "tools/build-poc-package.ps1").read_text(encoding="utf-8")
     validator = (root / "validator/fe012_04_validator.py").read_text(encoding="utf-8")
-    assert "v0.5.5-rc2" in builder
+    assert "v0.5.5-rc3" in builder
     assert "--no-cache" in builder
     assert "rewrite-timestamp=true" in builder
     assert "SOURCE_DATE_EPOCH=315532800" in builder
@@ -614,14 +655,14 @@ def test_operational_build_and_validation_files_reject_stale_rc_residue(
                 assert_current_rc(candidate)
 
 
-def test_v055rc2_operator_ingress_and_runtime_ownership_gate_are_native() -> None:
+def test_v055rc3_operator_ingress_and_runtime_ownership_gate_are_native() -> None:
     root = Path(__file__).parents[2] / "deploy/p2-003/fe012-04-poc"
     compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
     deploy = (root / "scripts/deploy.sh").read_text(encoding="utf-8")
     validate = (root / "scripts/validate.sh").read_text(encoding="utf-8")
     runtime_gate = (root / "scripts/assert-runtime-ingress.sh").read_text(encoding="utf-8")
-    assert "remote-ops-fe012-04-poc-v0-5-5-rc2-companion-ingress" in compose
-    assert "remote-ops-fe012-04-poc-v0-5-5-rc2-guacamole-ingress" in compose
+    assert "remote-ops-fe012-04-poc-v0-5-5-rc3-companion-ingress" in compose
+    assert "remote-ops-fe012-04-poc-v0-5-5-rc3-guacamole-ingress" in compose
     assert 'com.docker.network.bridge.enable_ip_masquerade: "false"' in compose
     assert 'com.docker.network.bridge.enable_icc: "false"' in compose
     assert "--force-recreate mysql guacd companion guacamole" in deploy
@@ -631,7 +672,7 @@ def test_v055rc2_operator_ingress_and_runtime_ownership_gate_are_native() -> Non
     assert ".NetworkSettings.Ports" in runtime_gate
 
 
-def test_v055rc2_compose_validator_rejects_ingress_isolation_regressions(tmp_path: Path) -> None:
+def test_v055rc3_compose_validator_rejects_ingress_isolation_regressions(tmp_path: Path) -> None:
     root = Path(__file__).parents[2] / "deploy/p2-003/fe012-04-poc"
     tool = root / "validator/fe012_04_validator.py"
     spec = importlib.util.spec_from_file_location("fe01204_ingress_validator", tool)
@@ -645,10 +686,10 @@ def test_v055rc2_compose_validator_rejects_ingress_isolation_regressions(tmp_pat
     mutations = {
         "internal": compose.replace(
             "  fe012-04-poc-companion-ingress:\n"
-            "    name: remote-ops-fe012-04-poc-v0-5-5-rc2-companion-ingress\n"
+            "    name: remote-ops-fe012-04-poc-v0-5-5-rc3-companion-ingress\n"
             "    driver: bridge\n",
             "  fe012-04-poc-companion-ingress:\n"
-            "    name: remote-ops-fe012-04-poc-v0-5-5-rc2-companion-ingress\n"
+            "    name: remote-ops-fe012-04-poc-v0-5-5-rc3-companion-ingress\n"
             "    internal: true\n"
             "    driver: bridge\n",
         ),

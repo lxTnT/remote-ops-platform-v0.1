@@ -1,24 +1,40 @@
 /* FE012-04 POC ONLY. */
 package org.apache.guacamole.remoteops.poc;
 
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsParameters;
+import com.sun.net.httpserver.HttpsServer;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.KeyStore;
+import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
 import org.apache.guacamole.GuacamoleException;
 import org.apache.guacamole.io.GuacamoleReader;
 import org.apache.guacamole.io.GuacamoleWriter;
@@ -32,6 +48,15 @@ import org.junit.Assert;
 import org.junit.After;
 import org.junit.Assume;
 import org.junit.Test;
+import sun.security.x509.AlgorithmId;
+import sun.security.x509.CertificateAlgorithmId;
+import sun.security.x509.CertificateSerialNumber;
+import sun.security.x509.CertificateValidity;
+import sun.security.x509.CertificateVersion;
+import sun.security.x509.CertificateX509Key;
+import sun.security.x509.X500Name;
+import sun.security.x509.X509CertImpl;
+import sun.security.x509.X509CertInfo;
 
 /** Regression coverage for the review findings in the POC runtime. */
 public final class Fe01204TransferProtocolRegressionTest {
@@ -129,6 +154,42 @@ public final class Fe01204TransferProtocolRegressionTest {
             Assert.assertTrue(tunnel.isOpen());
             Assert.assertTrue("foreign streams must not create transfer audit events",
                     audit.events.isEmpty());
+        }
+        finally {
+            tunnel.close();
+        }
+    }
+
+    @Test
+    public void lateMetadataAckAfterServerEndIsTransparent() throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit);
+        MemorySocket raw = raw(
+                new GuacamoleInstruction("body", "object-root", "23", FILESYSTEM_INDEX_MIME,
+                        "/"),
+                new GuacamoleInstruction("blob", "23", "e30="),
+                new GuacamoleInstruction("end", "23"));
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        try {
+            GuacamoleReader reader = tunnel.getSocket().getReader();
+            GuacamoleWriter writer = tunnel.getSocket().getWriter();
+            Assert.assertEquals("body", reader.readInstruction().getOpcode());
+            writer.writeInstruction(new GuacamoleInstruction(
+                    "ack", "23", "metadata-ready", "0"));
+            Assert.assertEquals("blob", reader.readInstruction().getOpcode());
+            Assert.assertEquals("end", reader.readInstruction().getOpcode());
+
+            // Real browsers can emit a second ACK after guacd has already
+            // closed the filesystem index stream.  The bounded metadata
+            // tombstone consumes it instead of falling through to the
+            // download ACK path and killing the decorated tunnel.
+            writer.writeInstruction(new GuacamoleInstruction(
+                    "ack", "23", "metadata-late", "0"));
+            Assert.assertEquals(0, protocol.metadataStreamCount());
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertTrue(raw.isOpen());
+            Assert.assertTrue(tunnel.isOpen());
+            Assert.assertTrue(audit.events.isEmpty());
         }
         finally {
             tunnel.close();
@@ -1476,14 +1537,12 @@ public final class Fe01204TransferProtocolRegressionTest {
                     "file", "41", "text/plain", "sibling.txt"));
             Assert.assertEquals(1, protocol.activeTransferCount());
 
-            try {
-                metadataTunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
-                        "file", "41", "text/plain", "same-socket.txt"));
-                Assert.fail("metadata and real transfer must conflict on one socket");
-            }
-            catch (GuacamoleException expected) {
-                Assert.assertEquals("FILE_TRANSFER_STREAM_BUSY", expected.getMessage());
-            }
+            metadataTunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
+                    "file", "41", "text/plain", "same-socket.txt"));
+            GuacamoleInstruction abort = metadataReader.readInstruction();
+            Assert.assertEquals("ack", abort.getOpcode());
+            Assert.assertEquals(Arrays.asList("41", "FILE_TRANSFER_STREAM_BUSY", "1"),
+                    abort.getArgs());
             Assert.assertEquals(1, protocol.activeTransferCount());
             Assert.assertEquals("blob", metadataReader.readInstruction().getOpcode());
             Assert.assertEquals("end", metadataReader.readInstruction().getOpcode());
@@ -1548,13 +1607,8 @@ public final class Fe01204TransferProtocolRegressionTest {
         try {
             GuacamoleReader reader = tunnel.getSocket().getReader();
             Assert.assertEquals("body", reader.readInstruction().getOpcode());
-            try {
-                reader.readInstruction();
-                Assert.fail("real transfer must not share an active metadata stream");
-            }
-            catch (GuacamoleException expected) {
-                Assert.assertEquals("FILE_TRANSFER_STREAM_BUSY", expected.getMessage());
-            }
+            Assert.assertEquals("end", reader.readInstruction().getOpcode());
+            Assert.assertTrue(raw.containsInstruction("ack", "39"));
             Assert.assertEquals("blob", reader.readInstruction().getOpcode());
             Assert.assertEquals("end", reader.readInstruction().getOpcode());
             Assert.assertEquals(0, protocol.activeTransferCount());
@@ -1706,6 +1760,194 @@ public final class Fe01204TransferProtocolRegressionTest {
         Assert.assertEquals("sync", reader.readInstruction().getOpcode());
         Assert.assertTrue(tunnel.isOpen());
         tunnel.close();
+    }
+
+    @Test
+    public void companionStatusRequiresExplicitInverseKillSwitchContract() throws Exception {
+        Map<String, String> enabled = new HashMap<String, String>();
+        enabled.put("killSwitchEnabled", "false");
+        enabled.put("transferEnabled", "true");
+        Assert.assertTrue(Fe01204CompanionMonitor.transferEnabledFromStatus(enabled));
+
+        Map<String, String> disabled = new HashMap<String, String>();
+        disabled.put("killSwitchEnabled", "true");
+        disabled.put("transferEnabled", "false");
+        Assert.assertFalse(Fe01204CompanionMonitor.transferEnabledFromStatus(disabled));
+
+        Map<String, String> old = new HashMap<String, String>();
+        old.put("enabled", "true");
+        try {
+            Fe01204CompanionMonitor.transferEnabledFromStatus(old);
+            Assert.fail("ambiguous status field must be rejected");
+        }
+        catch (IOException expected) {
+            Assert.assertEquals("POC status response is invalid", expected.getMessage());
+        }
+
+        Map<String, String> inconsistent = new HashMap<String, String>();
+        inconsistent.put("killSwitchEnabled", "true");
+        inconsistent.put("transferEnabled", "true");
+        try {
+            Fe01204CompanionMonitor.transferEnabledFromStatus(inconsistent);
+            Assert.fail("inconsistent status must be rejected");
+        }
+        catch (IOException expected) {
+            Assert.assertEquals("POC status response is inconsistent", expected.getMessage());
+        }
+    }
+
+    @Test
+    public void auditStartFaultIsOneShotByAsciiGenerationAndKeepsRdpAlive() throws Exception {
+        Fe01204TransferProtocol.setGlobalTransfersEnabled(true);
+        Path directory = Files.createTempDirectory("fe01204-audit-fault");
+        Path marker = directory.resolve("generation");
+        Files.write(marker, "generation-a".getBytes(StandardCharsets.US_ASCII));
+        Fe01204AuditStartFaultInjector injector =
+                new Fe01204AuditStartFaultInjector(marker);
+        Path auditPath = directory.resolve("audit.jsonl");
+        Fe01204AuditStore audit = new Fe01204AuditStore(auditPath, injector);
+        Fe01204TransferProtocol protocol = new Fe01204TransferProtocol(
+                new Fe01204DrivePolicy(true, true, "RemoteOps", DRIVE_PATH, true),
+                new Fe01204TransferEventBridge(audit), "lease-redacted", "operator-redacted",
+                System::nanoTime,
+                Fe01204TransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
+                Fe01204TransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
+                Fe01204TransferDiagnostics.loggingSink());
+        MemorySocket raw = raw();
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        try {
+            tunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
+                    "file", "81", "text/plain", "injected.txt"));
+            Assert.assertFalse(raw.containsInstruction("file", "81"));
+            Assert.assertTrue(raw.containsInstruction("end", "81"));
+            GuacamoleInstruction abort = tunnel.getSocket().getReader().readInstruction();
+            Assert.assertEquals("ack", abort.getOpcode());
+            Assert.assertEquals(Arrays.asList("81", "AUDIT_START_FAILURE_INJECTED", "1"),
+                    abort.getArgs());
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertEquals(0L, Files.size(auditPath));
+            Assert.assertTrue(raw.isOpen());
+            Assert.assertTrue(tunnel.isOpen());
+
+            // The same marker is not an arm a second time.  The next start
+            // reaches guacd and proves normal admission recovered.
+            tunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
+                    "file", "82", "text/plain", "recovered.txt"));
+            Assert.assertTrue(raw.containsInstruction("file", "82"));
+            Assert.assertTrue(new String(Files.readAllBytes(auditPath), StandardCharsets.UTF_8)
+                    .contains("\"event\":\"START\""));
+            Assert.assertTrue(raw.isOpen());
+            Assert.assertTrue(tunnel.isOpen());
+        }
+        finally {
+            tunnel.close();
+            audit.close();
+            deleteTree(directory);
+        }
+    }
+
+    @Test
+    public void auditStartFaultIsRaisedAtPersistBoundaryAndThenConsumed() throws Exception {
+        Path directory = Files.createTempDirectory("fe01204-audit-fault-boundary");
+        Path marker = directory.resolve("generation");
+        Path auditPath = directory.resolve("audit.jsonl");
+        Files.write(marker, "generation-boundary".getBytes(StandardCharsets.US_ASCII));
+        Fe01204AuditStore audit = new Fe01204AuditStore(auditPath,
+                new Fe01204AuditStartFaultInjector(marker));
+        Fe01204TransferEventBridge bridge = new Fe01204TransferEventBridge(audit);
+        try {
+            try {
+                bridge.start(context());
+                Assert.fail("armed generation must fail at START persistence");
+            }
+            catch (Fe01204AuditStartFailure expected) {
+                Assert.assertEquals("AUDIT_START_FAILURE_INJECTED", expected.getMessage());
+                Assert.assertTrue(expected.getGenerationDigest().matches("[0-9a-f]{16}"));
+            }
+            Assert.assertEquals(0L, Files.size(auditPath));
+            bridge.start(context());
+            Assert.assertTrue(new String(Files.readAllBytes(auditPath), StandardCharsets.UTF_8)
+                    .contains("\"event\":\"START\""));
+        }
+        finally {
+            audit.close();
+            deleteTree(directory);
+        }
+    }
+
+    @Test
+    public void auditStartFaultGenerationDoesNotRearmAfterLongProcessOrLeaseActivity()
+            throws Exception {
+        Fe01204TransferProtocol.setGlobalTransfersEnabled(true);
+        Path directory = Files.createTempDirectory("fe01204-audit-fault-long-lived");
+        Path marker = directory.resolve("generation");
+        Files.write(marker, "generation-a".getBytes(StandardCharsets.US_ASCII));
+        Fe01204AuditStartFaultInjector injector =
+                new Fe01204AuditStartFaultInjector(marker);
+        Path firstAuditPath = directory.resolve("first-audit.jsonl");
+        Fe01204AuditStore firstAudit = new Fe01204AuditStore(firstAuditPath, injector);
+        Fe01204TransferProtocol firstProtocol = new Fe01204TransferProtocol(
+                new Fe01204DrivePolicy(true, true, "RemoteOps", DRIVE_PATH, true),
+                new Fe01204TransferEventBridge(firstAudit), "lease-first", "operator-redacted",
+                System::nanoTime,
+                Fe01204TransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
+                Fe01204TransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
+                Fe01204TransferDiagnostics.loggingSink());
+        MemorySocket firstRaw = raw();
+        GuacamoleTunnel firstTunnel = connect(firstProtocol, firstRaw);
+        GuacamoleTunnel secondTunnel = null;
+        Fe01204AuditStore secondAudit = null;
+        try {
+            firstTunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
+                    "file", "100", "text/plain", "initial.txt"));
+            Assert.assertFalse(firstRaw.containsInstruction("file", "100"));
+
+            // More than the old bounded remember-set capacity must not make the
+            // original generation arm again in this JVM.
+            for (int index = 0; index < 64; index++) {
+                String generation = "generation-" + index;
+                Files.write(marker, generation.getBytes(StandardCharsets.US_ASCII));
+                String stream = Integer.toString(101 + index);
+                firstTunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
+                        "file", stream, "text/plain", "intermediate-" + stream + ".txt"));
+                Assert.assertFalse(firstRaw.containsInstruction("file", stream));
+            }
+
+            Files.write(marker, "generation-a".getBytes(StandardCharsets.US_ASCII));
+            firstTunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
+                    "file", "200", "text/plain", "same-generation.txt"));
+            Assert.assertTrue(firstRaw.containsInstruction("file", "200"));
+            Assert.assertTrue(new String(Files.readAllBytes(firstAuditPath),
+                    StandardCharsets.UTF_8).contains("\"event\":\"START\""));
+
+            // Reusing the same injector across a distinct lease/activity must
+            // retain the process-lifetime one-shot decision.
+            Path secondAuditPath = directory.resolve("second-audit.jsonl");
+            secondAudit = new Fe01204AuditStore(secondAuditPath, injector);
+            Fe01204TransferProtocol secondProtocol = new Fe01204TransferProtocol(
+                    new Fe01204DrivePolicy(true, true, "RemoteOps", DRIVE_PATH, true),
+                    new Fe01204TransferEventBridge(secondAudit), "lease-second",
+                    "operator-redacted", System::nanoTime,
+                    Fe01204TransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
+                    Fe01204TransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
+                    Fe01204TransferDiagnostics.loggingSink());
+            MemorySocket secondRaw = raw();
+            secondTunnel = connect(secondProtocol, secondRaw);
+            secondTunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
+                    "file", "300", "text/plain", "cross-lease.txt"));
+            Assert.assertTrue(secondRaw.containsInstruction("file", "300"));
+            Assert.assertTrue(new String(Files.readAllBytes(secondAuditPath),
+                    StandardCharsets.UTF_8).contains("\"event\":\"START\""));
+        }
+        finally {
+            if (secondTunnel != null)
+                secondTunnel.close();
+            if (secondAudit != null)
+                secondAudit.close();
+            firstTunnel.close();
+            firstAudit.close();
+            deleteTree(directory);
+        }
     }
 
     @Test
@@ -1862,6 +2104,133 @@ public final class Fe01204TransferProtocolRegressionTest {
             executor.shutdownNow();
             uploadTunnel.close();
             downloadTunnel.close();
+        }
+    }
+
+    @Test
+    public void httpsCompanionStatusCancelsAndReopensOnlyNewStreams() throws Exception {
+        Fe01204TransferProtocol.setGlobalTransfersEnabled(true);
+        Path root = Files.createTempDirectory("fe01204-https-monitor");
+        Path transferRoot = Files.createDirectories(root.resolve("transfer"));
+        Path catalog = root.resolve("catalog.properties");
+        Files.write(catalog, "connection.c.protocol=rdp\nconnection.c.parameter.hostname=x\n"
+                .getBytes(StandardCharsets.UTF_8));
+        Path auditPath = root.resolve("audit.jsonl");
+        KeyPairGenerator keyPairGenerator = KeyPairGenerator.getInstance("RSA");
+        keyPairGenerator.initialize(2048, new SecureRandom());
+        KeyPair keyPair = keyPairGenerator.generateKeyPair();
+        X509Certificate certificate = selfSigned(keyPair);
+        Path ca = root.resolve("poc-ca.der");
+        Files.write(ca, certificate.getEncoded());
+        KeyStore keyStore = createKeyStore(keyPair, certificate);
+        KeyManagerFactory keyManagers = KeyManagerFactory.getInstance(
+                KeyManagerFactory.getDefaultAlgorithm());
+        keyManagers.init(keyStore, "changeit".toCharArray());
+        SSLContext serverContext = SSLContext.getInstance("TLS");
+        serverContext.init(keyManagers.getKeyManagers(), null, null);
+        final AtomicBoolean killSwitch = new AtomicBoolean(false);
+        final AtomicReference<String> statusAuthorization = new AtomicReference<String>();
+        final AtomicReference<String> activityAuthorization = new AtomicReference<String>();
+        HttpsServer server = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setHttpsConfigurator(new HttpsConfigurator(serverContext) {
+            @Override
+            public void configure(HttpsParameters parameters) {
+                parameters.setSSLParameters(getSSLContext().getDefaultSSLParameters());
+            }
+        });
+        server.createContext("/v1/status", exchange -> {
+            statusAuthorization.set(exchange.getRequestHeaders().getFirst("Authorization"));
+            String response = killSwitch.get()
+                    ? "{\"killSwitchEnabled\":true,\"transferEnabled\":false}"
+                    : "{\"killSwitchEnabled\":false,\"transferEnabled\":true}";
+            sendJson(exchange, response);
+        });
+        server.createContext("/v1/activity", exchange -> {
+            activityAuthorization.set(exchange.getRequestHeaders().getFirst("Authorization"));
+            drain(exchange.getRequestBody());
+            sendJson(exchange, "{\"accepted\":true}");
+        });
+        server.start();
+
+        Fe01204CompanionMonitor monitor = null;
+        Fe01204AuditStore audit = null;
+        GuacamoleTunnel tunnel = null;
+        try {
+            setProperty("remoteops.fe01204.poc.runtime.root", root.toString());
+            setProperty("remoteops.fe01204.poc.catalog.path", catalog.toString());
+            setProperty("remoteops.fe01204.poc.audit.path", auditPath.toString());
+            setProperty("remoteops.fe01204.poc.transfer.root", transferRoot.toString());
+            setProperty("remoteops.fe01204.poc.redeem.endpoint",
+                    "https://localhost:" + server.getAddress().getPort()
+                            + "/v1/extension/redeem");
+            setProperty("remoteops.fe01204.poc.status.endpoint",
+                    "https://localhost:" + server.getAddress().getPort() + "/v1/status");
+            setProperty("remoteops.fe01204.poc.redeem.secret", "poc-secret");
+            setProperty("remoteops.fe01204.poc.activity.secret", "poc-activity-secret");
+            setProperty("remoteops.fe01204.poc.redeem.ca", ca.toString());
+            setProperty("remoteops.fe01204.poc.status.poll.millis", "30000");
+            Fe01204RuntimeSettings settings = Fe01204RuntimeSettings.fromEnvironment();
+            monitor = Fe01204CompanionMonitor.start(settings);
+            // The first healthy HTTPS status proof opens admission for new
+            // streams; the delayed scheduled poll cannot race this test.
+            monitor.pollOnce();
+
+            audit = new Fe01204AuditStore(root.resolve("transfer-events.jsonl"));
+            Fe01204TransferProtocol protocol = new Fe01204TransferProtocol(
+                    new Fe01204DrivePolicy(true, true, "RemoteOps", DRIVE_PATH, true),
+                    new Fe01204TransferEventBridge(audit), "lease-redacted", "operator-redacted");
+            MemorySocket raw = raw();
+            tunnel = connect(protocol, raw);
+            GuacamoleWriter writer = tunnel.getSocket().getWriter();
+            writer.writeInstruction(new GuacamoleInstruction(
+                    "file", "301", "text/plain", "before-kill.txt"));
+            Assert.assertTrue(raw.containsInstruction("file", "301"));
+
+            killSwitch.set(true);
+            monitor.pollOnce();
+            GuacamoleInstruction cancel = tunnel.getSocket().getReader().readInstruction();
+            Assert.assertEquals("ack", cancel.getOpcode());
+            Assert.assertEquals(Arrays.asList("301", "COMPANION_KILL_SWITCH", "1"),
+                    cancel.getArgs());
+            Assert.assertEquals(0, protocol.activeTransferCount());
+
+            writer.writeInstruction(new GuacamoleInstruction(
+                    "file", "302", "text/plain", "blocked.txt"));
+            GuacamoleInstruction blocked = tunnel.getSocket().getReader().readInstruction();
+            Assert.assertEquals("ack", blocked.getOpcode());
+            Assert.assertEquals(Arrays.asList("302", "FILE_TRANSFER_GLOBAL_DISABLED", "1"),
+                    blocked.getArgs());
+            Assert.assertFalse(raw.containsInstruction("file", "302"));
+
+            killSwitch.set(false);
+            monitor.pollOnce();
+            writer.writeInstruction(new GuacamoleInstruction(
+                    "file", "303", "text/plain", "after-recovery.txt"));
+            Assert.assertTrue(raw.containsInstruction("file", "303"));
+            Assert.assertTrue(raw.isOpen());
+            Assert.assertTrue(tunnel.isOpen());
+            Assert.assertEquals("Bearer poc-secret", statusAuthorization.get());
+            Assert.assertEquals("Bearer poc-activity-secret", activityAuthorization.get());
+        }
+        finally {
+            if (tunnel != null && tunnel.isOpen())
+                tunnel.close();
+            if (audit != null)
+                audit.close();
+            if (monitor != null)
+                monitor.close();
+            server.stop(0);
+            clearProperty("remoteops.fe01204.poc.runtime.root");
+            clearProperty("remoteops.fe01204.poc.catalog.path");
+            clearProperty("remoteops.fe01204.poc.audit.path");
+            clearProperty("remoteops.fe01204.poc.transfer.root");
+            clearProperty("remoteops.fe01204.poc.redeem.endpoint");
+            clearProperty("remoteops.fe01204.poc.status.endpoint");
+            clearProperty("remoteops.fe01204.poc.redeem.secret");
+            clearProperty("remoteops.fe01204.poc.activity.secret");
+            clearProperty("remoteops.fe01204.poc.redeem.ca");
+            clearProperty("remoteops.fe01204.poc.status.poll.millis");
+            deleteTree(root);
         }
     }
 
@@ -2073,6 +2442,94 @@ public final class Fe01204TransferProtocolRegressionTest {
             }
             Assert.assertFalse(raw.containsInstruction("file", "1"));
             Assert.assertTrue(audit.events.isEmpty());
+            tunnel.close();
+        }
+    }
+
+    @Test
+    public void putAcceptsRootAndNestedObjectPathsButAuditsOnlyLeaf() throws Exception {
+        for (String objectPath : new String[] {
+                "//up.txt", "/big.bin", "/nested/path/report.txt", "nested/report.txt"
+        }) {
+            RecordingAuditStore audit = new RecordingAuditStore();
+            MemorySocket raw = raw();
+            GuacamoleTunnel tunnel = connect(protocol(audit), raw);
+            try {
+                tunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
+                        "put", "object-61", "61", "text/plain", objectPath));
+                Assert.assertTrue("valid put path must reach guacd: " + objectPath,
+                        raw.containsInstruction("put", "61"));
+                Assert.assertEquals(1, audit.events.size());
+                Assert.assertEquals(digestOf(objectPath.substring(objectPath.lastIndexOf('/') + 1)),
+                        audit.events.get(0).getContext().getFileNameDigest());
+                Assert.assertFalse("raw path must not enter audit event",
+                        audit.events.get(0).getContext().getFileNameDigest()
+                                .contains(objectPath));
+                Assert.assertTrue(raw.isOpen());
+                Assert.assertTrue(tunnel.isOpen());
+            }
+            finally {
+                tunnel.close();
+            }
+        }
+    }
+
+    @Test
+    public void putRejectsUnsafeSegmentsBeforeForwardingOrAuditing() throws Exception {
+        String longSegment = new String(new char[256]).replace('\0', 'x');
+        String longPath = "/" + new String(new char[4090]).replace('\0', 'x') + ".txt";
+        for (String objectPath : new String[] {
+                "/nested//report.txt", "/nested/./report.txt", "/nested/../report.txt",
+                "/nested\\report.txt", "/nested/\0report.txt", "/nested:dir/report.txt",
+                "/nested/*/report.txt", "/nested/report.txt ", "/nested/report.txt.",
+                "/CON/report.txt", "/nested/CON.txt", "/nested/" + longSegment + ".txt",
+                longPath
+        }) {
+            RecordingAuditStore audit = new RecordingAuditStore();
+            MemorySocket raw = raw();
+            GuacamoleTunnel tunnel = connect(protocol(audit), raw);
+            try {
+                tunnel.getSocket().getWriter().writeInstruction(new GuacamoleInstruction(
+                        "put", "object-62", "62", "text/plain", objectPath));
+                Assert.fail("unsafe put path should be rejected: " + objectPath);
+            }
+            catch (GuacamoleException expected) {
+                Assert.assertEquals("FILE_TRANSFER_FILENAME_INVALID", expected.getMessage());
+            }
+            Assert.assertFalse(raw.containsInstruction("put", "62"));
+            Assert.assertTrue(audit.events.isEmpty());
+            Assert.assertTrue(raw.isOpen());
+            Assert.assertTrue(tunnel.isOpen());
+            tunnel.close();
+        }
+    }
+
+    @Test
+    public void busyTransferIsRejectedPerStreamWithoutKillingTunnel() throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit);
+        MemorySocket raw = raw();
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        try {
+            GuacamoleWriter writer = tunnel.getSocket().getWriter();
+            writer.writeInstruction(new GuacamoleInstruction(
+                    "file", "71", "text/plain", "first.txt"));
+            writer.writeInstruction(new GuacamoleInstruction(
+                    "file", "72", "text/plain", "second.txt"));
+
+            Assert.assertTrue(raw.containsInstruction("file", "71"));
+            Assert.assertFalse(raw.containsInstruction("file", "72"));
+            Assert.assertTrue("busy upload must end only its guacd stream",
+                    raw.containsInstruction("end", "72"));
+            GuacamoleInstruction abort = tunnel.getSocket().getReader().readInstruction();
+            Assert.assertEquals("ack", abort.getOpcode());
+            Assert.assertEquals(Arrays.asList("72", "FILE_TRANSFER_DIRECTION_BUSY", "1"),
+                    abort.getArgs());
+            Assert.assertEquals(1, protocol.activeTransferCount());
+            Assert.assertTrue(raw.isOpen());
+            Assert.assertTrue(tunnel.isOpen());
+        }
+        finally {
             tunnel.close();
         }
     }
@@ -2361,6 +2818,65 @@ public final class Fe01204TransferProtocolRegressionTest {
         for (byte item : digest)
             result.append(String.format("%02x", item & 0xff));
         return result.toString();
+    }
+
+    private static void setProperty(String key, String value) {
+        System.setProperty(key, value);
+    }
+
+    private static void clearProperty(String key) {
+        System.clearProperty(key);
+    }
+
+    private static void sendJson(com.sun.net.httpserver.HttpExchange exchange, String value)
+            throws IOException {
+        byte[] response = value.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "application/json");
+        exchange.sendResponseHeaders(200, response.length);
+        OutputStream output = exchange.getResponseBody();
+        try {
+            output.write(response);
+        }
+        finally {
+            output.close();
+        }
+    }
+
+    private static void drain(InputStream input) throws IOException {
+        byte[] buffer = new byte[256];
+        while (input.read(buffer) != -1) {
+            // Drain the bounded activity request before sending its response.
+        }
+        input.close();
+    }
+
+    private static X509Certificate selfSigned(KeyPair keyPair) throws Exception {
+        long now = System.currentTimeMillis();
+        X500Name owner = new X500Name("CN=localhost");
+        X509CertInfo info = new X509CertInfo();
+        info.set(X509CertInfo.VERSION, new CertificateVersion(CertificateVersion.V3));
+        info.set(X509CertInfo.SERIAL_NUMBER,
+                new CertificateSerialNumber(new SecureRandom().nextInt() & 0x7fffffff));
+        info.set(X509CertInfo.SUBJECT, owner);
+        info.set(X509CertInfo.ISSUER, owner);
+        info.set(X509CertInfo.VALIDITY,
+                new CertificateValidity(new java.util.Date(now - 60000L),
+                        new java.util.Date(now + 300000L)));
+        info.set(X509CertInfo.KEY, new CertificateX509Key(keyPair.getPublic()));
+        info.set(X509CertInfo.ALGORITHM_ID,
+                new CertificateAlgorithmId(AlgorithmId.get("SHA256withRSA")));
+        X509CertImpl certificate = new X509CertImpl(info);
+        certificate.sign(keyPair.getPrivate(), "SHA256withRSA");
+        return certificate;
+    }
+
+    private static KeyStore createKeyStore(KeyPair keyPair, X509Certificate certificate)
+            throws Exception {
+        KeyStore keyStore = KeyStore.getInstance("JKS");
+        keyStore.load(null, null);
+        keyStore.setKeyEntry("poc", keyPair.getPrivate(), "changeit".toCharArray(),
+                new java.security.cert.Certificate[] {certificate});
+        return keyStore;
     }
 
     private static void deleteTree(Path root) throws IOException {

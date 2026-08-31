@@ -142,7 +142,11 @@ public final class Fe01204AuthenticationProvider extends AbstractAuthenticationP
                     resolved.result.getDrivePolicy(),
                     new Fe01204TransferEventBridge(auditStore),
                     resolved.result.getLeaseId(),
-                    authenticatedUser.getIdentifier());
+                    authenticatedUser.getIdentifier(),
+                    System::nanoTime,
+                    Fe01204TransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
+                    Fe01204TransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
+                    Fe01204TransferDiagnostics.loggingSink());
             Fe01204Connection connection = new Fe01204Connection(
                     resolved.result.getConnectionId(),
                     resolved.result.getConnectionId(),
@@ -171,6 +175,11 @@ public final class Fe01204AuthenticationProvider extends AbstractAuthenticationP
         if (configuration == null)
             return null;
         result.getDrivePolicy().apply(configuration);
+        // Keep one redacted policy snapshot per fresh lease after the final
+        // Guacamole configuration has been assembled.  A failure to record
+        // this diagnostic keeps the POC provider fail-closed.
+        if (auditStore.isConfigured())
+            auditStore.persistPolicySnapshot(result, configuration);
         return new ResolvedConnection(result, configuration);
     }
 
@@ -180,11 +189,16 @@ public final class Fe01204AuthenticationProvider extends AbstractAuthenticationP
             if (!Files.isRegularFile(settings.getCatalogPath())
                     || !Files.isReadable(settings.getCatalogPath()))
                 throw new IllegalStateException("POC catalog is not readable");
+            Fe01204AuditStartFault auditStartFault =
+                    settings.getAuditFaultGenerationPath() == null
+                            ? () -> null
+                            : new Fe01204AuditStartFaultInjector(
+                                    settings.getAuditFaultGenerationPath());
             return new RuntimeDependencies(
                     new Fe01204RedeemClient(settings),
                     ConnectionCatalog.from(settings.getCatalogPath()),
                     Fe01204AuditStore.withinRoot(settings.getRuntimeRoot(),
-                            settings.getAuditPath()),
+                            settings.getAuditPath(), auditStartFault),
                     Fe01204CompanionMonitor.start(settings));
         }
         catch (Exception exception) {

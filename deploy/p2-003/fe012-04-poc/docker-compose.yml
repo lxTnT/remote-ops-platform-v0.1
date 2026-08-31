@@ -1,4 +1,4 @@
-name: ${FE012_04_POC_COMPOSE_PROJECT_NAME:-remote-ops-fe012-04-poc-v0-5-5-rc2}
+name: ${FE012_04_POC_COMPOSE_PROJECT_NAME:-remote-ops-fe012-04-poc-v0-5-5-rc3}
 
 # FE012-04 POC ONLY. This project is independent from deploy/p2-003's formal
 # Compose project. All bind mounts resolve to this package's runtime/ tree.
@@ -159,6 +159,7 @@ services:
       REMOTE_OPS_FE01204_POC_CATALOG_PATH: /poc-runtime/catalog/connection-catalog.properties
       REMOTE_OPS_FE01204_POC_AUDIT_PATH: /poc-runtime/audit/audit.jsonl
       REMOTE_OPS_FE01204_POC_TRANSFER_ROOT: /poc-runtime/transfer
+      REMOTE_OPS_FE01204_POC_AUDIT_FAULT_GENERATION: /poc-runtime/audit-fault/generation
       REMOTE_OPS_FE01204_POC_REDEEM_ENDPOINT: https://companion:${FE012_04_POC_COMPANION_PORT:-8443}/v1/extension/redeem
       REMOTE_OPS_FE01204_POC_REDEEM_CA: /poc-runtime/ca/companion-ca.pem
       REMOTE_OPS_FE01204_POC_STATUS_ENDPOINT: https://companion:${FE012_04_POC_COMPANION_PORT:-8443}/v1/status
@@ -191,6 +192,12 @@ services:
       - type: bind
         source: ${FE012_04_POC_TRANSFER_ROOT_HOST_PATH:?set FE012_04_POC_TRANSFER_ROOT_HOST_PATH}
         target: /poc-runtime/transfer
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FE012_04_POC_AUDIT_FAULT_HOST_PATH:?set FE012_04_POC_AUDIT_FAULT_HOST_PATH}
+        target: /poc-runtime/audit-fault
         read_only: true
         bind:
           create_host_path: false
@@ -253,32 +260,32 @@ secrets:
 
 volumes:
   fe012-04-poc-mysql-data:
-    name: remote-ops-fe012-04-poc-v0-5-5-rc2-mysql-data
+    name: remote-ops-fe012-04-poc-v0-5-5-rc3-mysql-data
 
 networks:
   fe012-04-poc-db:
-    name: remote-ops-fe012-04-poc-v0-5-5-rc2-db
+    name: remote-ops-fe012-04-poc-v0-5-5-rc3-db
     internal: true
   fe012-04-poc-guac-backend:
-    name: remote-ops-fe012-04-poc-v0-5-5-rc2-guac-backend
+    name: remote-ops-fe012-04-poc-v0-5-5-rc3-guac-backend
     internal: true
   fe012-04-poc-extension-control:
-    name: remote-ops-fe012-04-poc-v0-5-5-rc2-extension-control
+    name: remote-ops-fe012-04-poc-v0-5-5-rc3-extension-control
     internal: true
   fe012-04-poc-rdp-egress:
-    name: remote-ops-fe012-04-poc-v0-5-5-rc2-rdp-egress
+    name: remote-ops-fe012-04-poc-v0-5-5-rc3-rdp-egress
     driver: bridge
     driver_opts:
       com.docker.network.bridge.enable_ip_masquerade: "true"
       com.docker.network.bridge.enable_icc: "false"
   fe012-04-poc-companion-ingress:
-    name: remote-ops-fe012-04-poc-v0-5-5-rc2-companion-ingress
+    name: remote-ops-fe012-04-poc-v0-5-5-rc3-companion-ingress
     driver: bridge
     driver_opts:
       com.docker.network.bridge.enable_ip_masquerade: "false"
       com.docker.network.bridge.enable_icc: "false"
   fe012-04-poc-guacamole-ingress:
-    name: remote-ops-fe012-04-poc-v0-5-5-rc2-guacamole-ingress
+    name: remote-ops-fe012-04-poc-v0-5-5-rc3-guacamole-ingress
     driver: bridge
     driver_opts:
       com.docker.network.bridge.enable_ip_masquerade: "false"

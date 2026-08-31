@@ -32,12 +32,25 @@ final class Fe01204JsonCodec {
     }
 
     static Map<String, String> parseObject(String json) {
+        Map<String, JsonValue> typed = parseTypedObject(json);
+        Map<String, String> values = new LinkedHashMap<String, String>();
+        for (Map.Entry<String, JsonValue> entry : typed.entrySet())
+            values.put(entry.getKey(), entry.getValue().asText());
+        return values;
+    }
+
+    /**
+     * Parse the flat envelope while retaining the JSON scalar type.  The
+     * status and redeem contracts distinguish a JSON boolean from a quoted
+     * string containing the same characters.
+     */
+    static Map<String, JsonValue> parseTypedObject(String json) {
         if (json == null)
             throw new IllegalArgumentException("JSON is null");
         Cursor cursor = new Cursor(json);
         cursor.skipWhitespace();
         cursor.expect('{');
-        Map<String, String> values = new LinkedHashMap<String, String>();
+        Map<String, JsonValue> values = new LinkedHashMap<String, JsonValue>();
         cursor.skipWhitespace();
         if (cursor.peek('}')) {
             cursor.advance();
@@ -50,7 +63,7 @@ final class Fe01204JsonCodec {
             cursor.skipWhitespace();
             cursor.expect(':');
             cursor.skipWhitespace();
-            String value = cursor.value();
+            JsonValue value = cursor.value();
             if (values.put(key, value) != null)
                 throw new IllegalArgumentException("duplicate JSON field");
             cursor.skipWhitespace();
@@ -89,6 +102,30 @@ final class Fe01204JsonCodec {
         return result.append('"').toString();
     }
 
+    static final class JsonValue {
+        private enum Kind { STRING, BOOLEAN, NUMBER, NULL }
+
+        private final Kind kind;
+        private final String text;
+
+        private JsonValue(Kind kind, String text) {
+            this.kind = kind;
+            this.text = text;
+        }
+
+        boolean isString() {
+            return kind == Kind.STRING;
+        }
+
+        boolean isBoolean() {
+            return kind == Kind.BOOLEAN;
+        }
+
+        String asText() {
+            return text;
+        }
+    }
+
     private static final class Cursor {
         private final String text;
         private int index;
@@ -121,18 +158,20 @@ final class Fe01204JsonCodec {
                 throw new IllegalArgumentException("trailing JSON content");
         }
 
-        private String value() {
+        private JsonValue value() {
             if (peek('"'))
-                return string();
+                return new JsonValue(JsonValue.Kind.STRING, string());
             int start = index;
             while (index < text.length() && text.charAt(index) != ','
                     && text.charAt(index) != '}')
                 index++;
             String scalar = text.substring(start, index).trim();
-            if ("true".equals(scalar) || "false".equals(scalar)
-                    || "null".equals(scalar)
-                    || scalar.matches("-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"))
-                return scalar;
+            if ("true".equals(scalar) || "false".equals(scalar))
+                return new JsonValue(JsonValue.Kind.BOOLEAN, scalar);
+            if ("null".equals(scalar))
+                return new JsonValue(JsonValue.Kind.NULL, scalar);
+            if (scalar.matches("-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"))
+                return new JsonValue(JsonValue.Kind.NUMBER, scalar);
             throw new IllegalArgumentException("invalid JSON scalar");
         }
 
