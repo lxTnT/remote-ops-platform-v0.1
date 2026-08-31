@@ -224,3 +224,9 @@ Windows/RDPDR 结果保持 `PENDING`。
 最终 Spec 与 Standards 复审均为 `PASS`，无未关闭 P0/P1 finding。该结论将任务推进到
 `RC_BUILD_GATES_READY`，不提前改变精确 RC 或公司字段；二者仍分别由包级四联复核和公司现场
 证据判定。
+
+首次精确 RC 构建在候选 ZIP 的真实 guacd runtime gate 处 fail-closed：Windows checkout 的
+PowerShell here-string 以 CRLF 传入 Linux `/bin/sh -c`，使 `set -eu\r` 在实际写入探针前以 exit 2
+退出。构建器没有提升候选文件，且 cleanup 后无本轮容器/网络残留。发布链现于 exec 前显式移除
+CR，并由 assembly contract 固定“归一化先于 uid1000 probe”；uid1000、mode 1777、stat/create/
+remove 的实质门禁未被跳过或放宽。该修复须随新的冻结 SHA 重新执行完整精确 RC 构建。

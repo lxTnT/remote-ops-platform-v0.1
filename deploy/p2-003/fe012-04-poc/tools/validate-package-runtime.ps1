@@ -262,7 +262,7 @@ try {
     # image's uid 1000 can write the two tmpfs surfaces that FreeRDP uses.
     # Execute the probe inside the candidate container, create and remove each
     # marker immediately; no path or container detail is emitted by this gate.
-    $guacdWriteProbe = @'
+$guacdWriteProbe = @'
 set -eu
 for path in /tmp /home/guacd; do
     mode="$(stat -c '%a' "$path")"
@@ -272,6 +272,10 @@ for path in /tmp /home/guacd; do
     rm -f "$probe"
 done
 '@
+    # A Windows checkout gives this PowerShell here-string CRLF line endings.
+    # Passing those bytes directly to Linux `/bin/sh -c` makes `set -eu\r`
+    # fail with exit 2 before the actual uid 1000 write checks run.
+    $guacdWriteProbe = $guacdWriteProbe -replace "`r", ""
     $null = Invoke-NativeChecked -FilePath $docker -Arguments ($composeBase + @(
         'exec', '-T', '--user', '1000:1000', 'guacd', '/bin/sh', '-c', $guacdWriteProbe
     )) -Label 'candidate guacd uid1000 tmpfs write probe'

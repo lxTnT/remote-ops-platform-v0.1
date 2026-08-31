@@ -565,6 +565,13 @@ class AssemblyContractTest(unittest.TestCase):
         for marker in ("--user", "1000:1000", "stat", "create", "remove", "/tmp", "/home/guacd"):
             self.assertIn(marker, RUNTIME_ASSEMBLY)
 
+    def test_windows_runtime_gate_normalizes_inline_shell_probe_to_lf_before_exec(self) -> None:
+        normalization = '$guacdWriteProbe = $guacdWriteProbe -replace "`r", ""'
+        invocation = "'candidate guacd uid1000 tmpfs write probe'"
+        self.assertIn(normalization, PACKAGE_RUNTIME_GATE)
+        self.assertIn(invocation, PACKAGE_RUNTIME_GATE)
+        self.assertLess(PACKAGE_RUNTIME_GATE.index(normalization), PACKAGE_RUNTIME_GATE.index(invocation))
+
     def test_runtime_cleanup_aggregates_independent_checks_and_retains_diagnostics(self) -> None:
         self.assertTrue(PACKAGE_RUNTIME_GATE, "candidate ZIP runtime gate is required")
         cleanup_start = PACKAGE_RUNTIME_GATE.index("finally")
