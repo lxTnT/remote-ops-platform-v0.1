@@ -268,5 +268,6 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
   误送文件传输解释器，抛 `FILE_TRANSFER_STREAM_NOT_STARTED` 并杀死 tunnel；mock 未覆盖这些指令，
   因而不能替代真实协议回放。FE-012-04G 已按 R1-R4 让结构合法的未注册流原样转发，仅对自身注册流
   执行策略/审计/fail-closed，并加入 client/server 真实外来流向量、四策略和终态/隔离负向回归；
-  Spec/Standards 与静态门禁已通过，Docker/Maven、精确 rc2 包和公司 5 分钟、RDPDR、BOTH 双向
+  Spec/Standards、POC tools/companion 静态门禁和 Java default/POC `96/96` 已通过，完整发布链、
+  精确 rc2 包和公司 5 分钟、RDPDR、BOTH 双向
   文件及 12 字段证据仍待完成，故风险暂不关闭。

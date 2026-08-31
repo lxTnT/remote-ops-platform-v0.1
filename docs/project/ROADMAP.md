@@ -125,8 +125,9 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
   FE012-04F 实现、本机全量门禁和最终 Spec/Standards 复审曾 PASS，但公司 rc1 真实会话已 FAIL。
   公司随后以协议实验正式勘误根因：未注册 audio/clipboard 等外来流的 blob/end/ack/error 被误送
   文件传输状态机。FE012-04G 已完成 R1-R4 解释器修复、client/server 真实序列回放、四策略和
-  终态/隔离负向回归；执行器与主代理提交、Spec/Standards 审查和 POC tools/companion 静态门禁
-  已完成。Docker/Maven/完整发布链和隔离 `v0.5.5-rc2` 非交付 POC 仍待本机引擎恢复后执行，
+  终态/隔离负向回归；执行器与主代理提交、Spec/Standards 审查、POC tools/companion 静态门禁和
+  Java default/POC `96/96` 已完成。完整 Gateway/Compose/脚本/Manifest、精确发布链和隔离
+  `v0.5.5-rc2` 非交付 POC 仍待执行，
   本机 PASS、精确 ZIP 四联和公司真实证据继续严格分层，FE012-05 继续阻断。
 
 ## 阶段控制原则
