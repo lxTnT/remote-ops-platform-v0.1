@@ -1,7 +1,7 @@
 # 项目状态
 
 更新时间：2026-08-31
-总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04D_COMPANY_BLOCKED / FE012-04E_LOCAL_GATES_PASS / PACKAGE_PENDING
+总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04D_COMPANY_BLOCKED / FE012-04E_LOCAL_GATES_PASS / PACKAGE_BUILD_GATES_READY
 当前阶段：FE-012 内部试用资源配置、新鲜度/到期释放与租约级文件传输；FE-010 继续 deferred / POC_BLOCKED
 健康度：黄色（FE-012 资源配置、状态新鲜度、断开重连刷新和到期安全释放已本机实现并通过双轴审查；真实 Windows 文件传输 POC、正式文件传输、累计公司验证和最终包仍待完成）
 
@@ -14,7 +14,7 @@ DISCONNECTED 重连前按需 Proxmox 刷新、活动 RDP 到期自动受控撤�
 FE012-01 已于 2026-08-26 合入本地 `main`：环境启用与申请共用批量资源评估器，POOL 异常成员
 隔离、活动事实重绑定保护、管理员检查清单和普通用户脱敏状态码已完成。本机后端全量
 `319 passed, 12 skipped`、前端 `125 passed`，合并后定向回归 `61 passed`，Spec/Standards 均 PASS；
-公司字段继续为 `PENDING`，不代表现场通过，也未生成 FE-012 ZIP。
+公司字段继续为 `PENDING`，不代表现场通过；该切片不单独形成正式交付物。
 
 FE012-02 已于 2026-08-27 合入本地 `main`：相关页面采用可见性感知的 5s/15s 有界轮询、三失败
 熔断、服务端时间校准和旧请求竞态保护；`DISCONNECTED` 重连前对精确实例执行事务外按需 PVE
@@ -78,8 +78,10 @@ DEF-POC-11 fail-closed 停止；catalog 还缺显式 `port=3389`。v0.5.3 已更
 `COMPANY_BLOCKED`。FE012-04E 已完成 v0.5.4 长语法 tmpfs、显式 `port=3389`、从候选 ZIP
 启动精确 guacd 的真实 Docker inspect/cleanup 硬门禁以及失败不留伪成品的发布链修复。
 本机 POC tools `50/50`、Gateway `106 passed / 4 skipped`、Java default/POC 各 `79/79`、
-Compose/Shell/PowerShell/diff-check 通过；当前正在对最新冻结 SHA 重建精确候选包，包级和
-公司字段仍为 `PENDING`。公司四策略/12 字段全部 PASS 前 FE012-05 继续阻断。
+Compose/Shell/PowerShell/diff-check 通过；隔离候选的 builder、包级 validator、真实 Docker
+runtime/cleanup 发布链也已实证。具体制品是否有效只以同目录 ZIP、外层 SHA、包内 SOURCE
+和 Manifest 四联复核为准，Git 台账不记录动态生成状态。公司四策略/12 字段全部 PASS 前
+FE012-05 继续阻断。
 
 并行准备：FE-011 r1 公司验证已因登录页坍缩阻断；本轮按 R2 任务书修复所有无侧栏认证状态、认证标题和
 用户名输入语义，修复根 Manifest UTF-8 LF 生成与 validator 负门禁，并把尚未公司验证的 FE-009C r3 矩阵纳入
@@ -157,8 +159,8 @@ Compose/Shell/PowerShell/diff-check 通过；当前正在对最新冻结 SHA 重
    Linux JAR shell 门禁、双轴复审、发布冻结和组包。4df3569 中间候选已被本轮收口提交及最终 r2 三件套
    替代；公司累计验证仍待执行。不得把 FE-010 或新的运行时语义混入 FE-011；FE-009C 仅作为既有冻结能力
    的累计现场验证入口。
-8. FE012-04D v0.5.3 已因 DEF-POC-11 在公司 runtime validate 阶段阻断；FE012-04E 源码与
-   本机门禁已完成，下一步从最新冻结 SHA 重建并验证唯一 v0.5.4 非交付 POC 包。
+8. FE012-04D v0.5.3 已因 DEF-POC-11 在公司 runtime validate 阶段阻断；FE012-04E 源码、
+   本机门禁、发布链实证与双轴审查已完成。v0.5.4 制品有效性只由四联复核判定；
    不得复用 v0.5.3 目录、network、volume、catalog 或现场绕行。
 
 本轮验证安排已固化到 `docs/development/P2-CONTROLLED-VALIDATION-PLAN.md`，执行顺序为：交付包/数据库 → Proxmox只读状态 → Guacamole会话闭环。当前默认 Guacamole provider 未接入受控 gateway 时必须保持 fail-closed，不能把无配置或 Fake 结果写成真实连接通过。

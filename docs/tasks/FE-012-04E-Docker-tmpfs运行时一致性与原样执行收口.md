@@ -1,6 +1,6 @@
 # FE-012-04E：Docker tmpfs 运行时一致性与原样执行收口
 
-状态：`SCOPE_FROZEN / IMPLEMENTED_LOCAL_GATES_PASS / REVIEW_PENDING / PACKAGE_PENDING / COMPANY_BLOCKED / NON-DELIVERY`
+状态：`SCOPE_FROZEN / LOCAL_GATES_PASS / REVIEW_PASS / PACKAGE_BUILD_GATES_READY / COMPANY_BLOCKED / NON-DELIVERY`
 
 最后更新：2026-08-31
 
@@ -146,12 +146,12 @@ project、volume、两张 ingress、guacd/companion tag、image manifest、包�
 
 ## 9. 验收矩阵
 
-| ID | 验收项 | 本机 | 精确包 | 公司 |
+| ID | 验收项 | 本机 | 精确包门禁 | 公司 |
 | --- | --- | --- | --- | --- |
-| 04E-01 | catalog 固定唯一 `port=3389` 且原样执行 | PASS | PENDING | PENDING |
-| 04E-02 | guacd 两个长语法 tmpfs 与既有加固静态合同 | PASS | PENDING | PENDING |
-| 04E-03 | 候选 ZIP 真实 Docker inspect/cleanup 硬门禁 | PASS | PENDING（当前 HEAD 尚未重建） | PENDING |
-| 04E-04 | v0.5.4 Manifest/JAR/四镜像/SOURCE/外层 SHA 一致 | PENDING | PENDING | PENDING |
+| 04E-01 | catalog 固定唯一 `port=3389` 且原样执行 | PASS | 构建时强制执行 | PENDING |
+| 04E-02 | guacd 两个长语法 tmpfs 与既有加固静态合同 | PASS | 构建时强制执行 | PENDING |
+| 04E-03 | 候选 ZIP 真实 Docker inspect/cleanup 硬门禁 | PASS | 不可跳过；制品四联复核 | PENDING |
+| 04E-04 | v0.5.4 Manifest/JAR/四镜像/SOURCE/外层 SHA 一致 | 不适用 | 制品四联复核 | PENDING |
 | 04E-05 | 公司四策略、真实 Windows 文件传输 12 字段 | 不适用 | 不适用 | PENDING |
 
 ## 10. 发布判定规则
@@ -180,10 +180,11 @@ project、volume、两张 ingress、guacd/companion tag、image manifest、包�
   `79/79`；Java POC `79/79`；Compose config PASS；Git Bash `16` 个脚本语法 PASS；
   PowerShell AST `4` 个脚本 PASS；`git diff --check` PASS。Java 行为未改动；公司
   Windows/RDP 12 字段保持 `PENDING`。
-- 历史临时候选 ZIP（仅系统 Temp，不是交付物）曾在提交
-  `e916da4e957f09b523d8b359b7c2fe53b70e5209` 上通过 builder、包级 validator 与真实 Docker runtime
-  gate；但后续 `4b63e63` 修改了包内 runtime gate，故该候选证据已失效，不再记为
-  当前精确包 PASS。必须从最新冻结 SHA 重建、重跑真实 Docker gate 后才能升级。
+- 发布链实证（仅隔离候选，不是交付物）已在提交
+  `f41ac29d52116ccb26b5d2dafd39559566a5e8fa` 上通过 builder、包级 validator 与真实 Docker
+  runtime gate，候选 SHA-256 为
+  `44e9dd2c2de997d97047c867f7f0cfd3a576d7b7ed3200faa07cc285a27d62a5`。该记录只证明发布链门禁，
+  不代替任何后续制品的 ZIP/外层 SHA/包内 SOURCE/Manifest 四联复核。
 - builder 失败路径已改为临时候选 ZIP/SHA，只有包级 validator、最终提交和 clean-tree
   全部通过后才提升为正式名称；新增负向合同测试证明 runtime gate 失败路径清理候选物，
   不会提前留下正式 ZIP/SHA。runtime cleanup 的 down、容器残留、两张网络残留检查现在
