@@ -197,7 +197,6 @@ final class Fe01204TransferSocket extends DelegatingGuacamoleSocket
      * retain and later forward a partial frame exactly as received.
      */
     private static final class InstructionBuffer {
-        private static final int MAX_ELEMENTS = 64;
         private final StringBuilder pending = new StringBuilder();
 
         private void append(char[] chars, int offset, int length,
@@ -233,12 +232,9 @@ final class Fe01204TransferSocket extends DelegatingGuacamoleSocket
         /** Return zero when the pending prefix is valid but incomplete. */
         private int completeFrameLength() throws GuacamoleException {
             int index = 0;
-            int elementCount = 0;
             while (true) {
                 if (index >= pending.length())
                     return 0;
-                if (++elementCount > MAX_ELEMENTS)
-                    throw new GuacamoleException("Instruction contains too many elements.");
                 int length = 0;
                 boolean hasDigits = false;
                 while (index < pending.length()) {
