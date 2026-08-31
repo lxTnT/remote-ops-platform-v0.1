@@ -100,10 +100,10 @@ final class Fe01204TransferInterpreter {
         this.diagnostics = diagnostics;
     }
 
-    void observeClient(Fe01204TransferSocket socket, GuacamoleInstruction instruction)
+    boolean observeClient(Fe01204TransferSocket socket, GuacamoleInstruction instruction)
             throws GuacamoleException {
         try {
-            observeClientInstruction(socket, instruction);
+            return observeClientInstruction(socket, instruction);
         }
         catch (GuacamoleException failure) {
             emitDiagnostic("CLIENT", socket, instruction, failure);
@@ -111,7 +111,7 @@ final class Fe01204TransferInterpreter {
         }
     }
 
-    private void observeClientInstruction(Fe01204TransferSocket socket,
+    private boolean observeClientInstruction(Fe01204TransferSocket socket,
             GuacamoleInstruction instruction) throws GuacamoleException {
         requireInstruction(instruction);
         String opcode = instruction.getOpcode();
@@ -121,40 +121,60 @@ final class Fe01204TransferInterpreter {
             // Guacamole's put object is args[0]; the stream key is args[1].
             // Keep both values so an object identifier can never be confused
             // with a stream identifier during cancellation or ack matching.
-            startTransfer(socket, Fe01204TransferEventBridge.Direction.UPLOAD,
+            return startTransfer(socket, Fe01204TransferEventBridge.Direction.UPLOAD,
                     args.get(1), args.get(0), args.get(3), "put");
         }
         else if ("file".equals(opcode)) {
             requireArgumentsExact(args, 3, "file");
-            startTransfer(socket, Fe01204TransferEventBridge.Direction.UPLOAD,
+            return startTransfer(socket, Fe01204TransferEventBridge.Direction.UPLOAD,
                     args.get(0), null, args.get(2), "file");
         }
         else if ("blob".equals(opcode)) {
             requireArgumentsExact(args, 2, "blob");
+            String stream = streamId(args.get(0));
+            if (isMetadataTerminal(socket, stream))
+                return true;
+            if (!isRegisteredStream(socket, stream)) {
+                validateBlobEncoding(args.get(1));
+                return true;
+            }
             if (!consumeMetadataBlob(socket, args.get(0), MetadataDataDirection.CLIENT))
                 addBlob(socket, Fe01204TransferEventBridge.Direction.UPLOAD,
                         args.get(0), args.get(1));
+            return true;
         }
         else if ("end".equals(opcode)) {
             requireArgumentsExact(args, 1, "end");
+            String stream = streamId(args.get(0));
+            if (isMetadataTerminal(socket, stream))
+                return true;
+            if (!isRegisteredStream(socket, stream))
+                return true;
             if (!completeMetadata(socket, args.get(0), MetadataDataDirection.CLIENT))
                 endUpload(socket, args.get(0));
+            return true;
         }
         else if ("ack".equals(opcode)) {
             requireArgumentsExact(args, 3, "ack");
+            String stream = streamId(args.get(0));
             int status = parseStatus(args.get(2), "ack code");
+            if (!isRegisteredStream(socket, stream))
+                return true;
             if (!acknowledgeMetadata(socket, args.get(0), MetadataDataDirection.CLIENT, status))
                 acknowledgeDownload(socket, args.get(0), status);
+            return true;
         }
         else if ("error".equals(opcode)) {
             observeError(socket, args);
+            return true;
         }
+        return true;
     }
 
-    void observeServer(Fe01204TransferSocket socket, GuacamoleInstruction instruction)
+    boolean observeServer(Fe01204TransferSocket socket, GuacamoleInstruction instruction)
             throws GuacamoleException {
         try {
-            observeServerInstruction(socket, instruction);
+            return observeServerInstruction(socket, instruction);
         }
         catch (GuacamoleException failure) {
             emitDiagnostic("SERVER", socket, instruction, failure);
@@ -162,7 +182,7 @@ final class Fe01204TransferInterpreter {
         }
     }
 
-    private void observeServerInstruction(Fe01204TransferSocket socket,
+    private boolean observeServerInstruction(Fe01204TransferSocket socket,
             GuacamoleInstruction instruction) throws GuacamoleException {
         requireInstruction(instruction);
         String opcode = instruction.getOpcode();
@@ -175,34 +195,55 @@ final class Fe01204TransferInterpreter {
                 startMetadata(socket, args.get(1), MetadataDataDirection.SERVER,
                         args.get(0), args.get(3));
             else
-                startTransfer(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD,
+                return startTransfer(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD,
                         args.get(1), args.get(0), safeDownloadFilename(args.get(3)), "body");
+            return true;
         }
         else if ("file".equals(opcode)) {
             requireArgumentsExact(args, 3, "file");
-            startTransfer(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD,
+            return startTransfer(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD,
                     args.get(0), null, safeDownloadFilename(args.get(2)), "file");
         }
         else if ("blob".equals(opcode)) {
             requireArgumentsExact(args, 2, "blob");
+            String stream = streamId(args.get(0));
+            if (isMetadataTerminal(socket, stream))
+                return true;
+            if (!isRegisteredStream(socket, stream)) {
+                validateBlobEncoding(args.get(1));
+                return true;
+            }
             if (!consumeMetadataBlob(socket, args.get(0), MetadataDataDirection.SERVER))
                 addBlob(socket, Fe01204TransferEventBridge.Direction.DOWNLOAD,
                         args.get(0), args.get(1));
+            return true;
         }
         else if ("end".equals(opcode)) {
             requireArgumentsExact(args, 1, "end");
+            String stream = streamId(args.get(0));
+            if (isMetadataTerminal(socket, stream))
+                return true;
+            if (!isRegisteredStream(socket, stream))
+                return true;
             if (!completeMetadata(socket, args.get(0), MetadataDataDirection.SERVER))
                 completeDownload(socket, args.get(0));
+            return true;
         }
         else if ("ack".equals(opcode)) {
             requireArgumentsExact(args, 3, "ack");
+            String stream = streamId(args.get(0));
             int status = parseStatus(args.get(2), "ack code");
+            if (!isRegisteredStream(socket, stream))
+                return true;
             if (!acknowledgeMetadata(socket, args.get(0), MetadataDataDirection.SERVER, status))
                 acknowledgeUpload(socket, args.get(0), status);
+            return true;
         }
         else if ("error".equals(opcode)) {
             observeError(socket, args);
+            return true;
         }
+        return true;
     }
 
     /**
@@ -222,9 +263,11 @@ final class Fe01204TransferInterpreter {
         }
         else {
             String stream = streamId(args.get(0));
+            int status = parseStatus(args.get(2), "error code");
+            if (!isRegisteredStream(socket, stream))
+                return;
             if (!removeMetadata(socket, stream))
-                failAnyDirection(socket, stream,
-                        "GUAC_ERROR_" + parseStatus(args.get(2), "error code"));
+                failAnyDirection(socket, stream, "GUAC_ERROR_" + status);
         }
     }
 
@@ -309,19 +352,47 @@ final class Fe01204TransferInterpreter {
         }
     }
 
-    private void startTransfer(Fe01204TransferSocket socket,
+    /**
+     * Return whether this socket owns any live or recently terminal state for
+     * a stream.  A stream number alone is never sufficient: both the socket
+     * identity and transfer direction remain part of the ownership boundary.
+     */
+    private boolean isRegisteredStream(Fe01204TransferSocket socket, String stream) {
+        synchronized (gate) {
+            purgeExpiredMetadataTerminals();
+            return hasMetadata(socket, stream)
+                    || metadataTerminals.containsKey(new MetadataTerminalKey(socket, stream))
+                    || transfers.containsKey(key(socket,
+                            Fe01204TransferEventBridge.Direction.UPLOAD, stream))
+                    || transfers.containsKey(key(socket,
+                            Fe01204TransferEventBridge.Direction.DOWNLOAD, stream));
+        }
+    }
+
+    private boolean isMetadataTerminal(Fe01204TransferSocket socket, String stream) {
+        synchronized (gate) {
+            purgeExpiredMetadataTerminals();
+            return metadataTerminals.containsKey(new MetadataTerminalKey(socket, stream));
+        }
+    }
+
+    private boolean startTransfer(Fe01204TransferSocket socket,
             Fe01204TransferEventBridge.Direction direction, String streamValue,
             String objectId, String filename, String opcode) throws GuacamoleException {
         String stream = streamId(streamValue);
         String object = objectId == null ? null : objectId(objectId);
         String safeFilename = validateFilename(filename);
-        if (!Fe01204TransferRegistry.transfersEnabled())
-            throw new GuacamoleException("FILE_TRANSFER_GLOBAL_DISABLED");
+        if (!Fe01204TransferRegistry.transfersEnabled()) {
+            rejectTransfer(socket, direction, stream, "FILE_TRANSFER_GLOBAL_DISABLED");
+            return false;
+        }
         if ((direction == Fe01204TransferEventBridge.Direction.UPLOAD
                 && !policy.isUploadEnabled())
                 || (direction == Fe01204TransferEventBridge.Direction.DOWNLOAD
-                && !policy.isDownloadEnabled()))
-            throw new GuacamoleException("FILE_TRANSFER_DIRECTION_DISABLED");
+                && !policy.isDownloadEnabled())) {
+            rejectTransfer(socket, direction, stream, "FILE_TRANSFER_DIRECTION_DISABLED");
+            return false;
+        }
         Fe01204TransferEventBridge.EventContext context = context(direction, stream, safeFilename);
         TransferState state = new TransferState(key(socket, direction, stream), socket, direction,
                 stream, object, context);
@@ -344,6 +415,13 @@ final class Fe01204TransferInterpreter {
             }
             transfers.put(state.key, state);
         }
+        return true;
+    }
+
+    private static void rejectTransfer(Fe01204TransferSocket socket,
+            Fe01204TransferEventBridge.Direction direction, String stream, String reason)
+            {
+        socket.sendAbort(direction, stream, reason);
     }
 
     private void startMetadata(Fe01204TransferSocket socket, String streamValue,
@@ -499,6 +577,15 @@ final class Fe01204TransferInterpreter {
     private boolean hasMetadata(Fe01204TransferSocket socket, String stream) {
         Map<String, MetadataDataDirection> socketStreams = metadataStreams.get(socket);
         return socketStreams != null && socketStreams.containsKey(stream);
+    }
+
+    private static void validateBlobEncoding(String encoded) throws GuacamoleException {
+        try {
+            Base64.getDecoder().decode(encoded);
+        }
+        catch (IllegalArgumentException exception) {
+            throw new GuacamoleException("INVALID_BLOB_BASE64", exception);
+        }
     }
 
     private void addBlob(Fe01204TransferSocket socket,

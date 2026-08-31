@@ -106,7 +106,7 @@ final class Fe01204TransferSocket extends DelegatingGuacamoleSocket
     private static final class Reader implements GuacamoleReader {
         private final GuacamoleReader delegate;
         private final Fe01204TransferSocket socket;
-        private final GuacamoleParser parser = new GuacamoleParser();
+        private final InstructionBuffer frames = new InstructionBuffer();
 
         private Reader(GuacamoleReader delegate, Fe01204TransferSocket socket) {
             this.delegate = delegate;
@@ -124,12 +124,19 @@ final class Fe01204TransferSocket extends DelegatingGuacamoleSocket
             if (abort != null)
                 return abort.toString().toCharArray();
             char[] chars = delegate.read();
-            if (chars != null) {
-                parser.append(chars);
-                while (parser.hasNext())
-                    socket.owner.observeServer(socket, parser.next());
-            }
-            return chars;
+            if (chars == null)
+                return null;
+            StringBuilder forwarded = new StringBuilder(chars.length);
+            frames.append(chars, 0, chars.length, (encoded, instruction) -> {
+                if (socket.owner.observeServer(socket, instruction))
+                    forwarded.append(encoded);
+                else {
+                    GuacamoleInstruction replacement = socket.pollQueuedAbort();
+                    if (replacement != null)
+                        forwarded.append(replacement.toString());
+                }
+            });
+            return forwarded.toString().toCharArray();
         }
 
         @Override
@@ -138,15 +145,17 @@ final class Fe01204TransferSocket extends DelegatingGuacamoleSocket
             if (abort != null)
                 return abort;
             GuacamoleInstruction instruction = delegate.readInstruction();
-            socket.owner.observeServer(socket, instruction);
-            return instruction;
+            if (socket.owner.observeServer(socket, instruction))
+                return instruction;
+            GuacamoleInstruction replacement = socket.pollQueuedAbort();
+            return replacement == null ? instruction : replacement;
         }
     }
 
     private static final class Writer implements GuacamoleWriter {
         private final GuacamoleWriter delegate;
         private final Fe01204TransferSocket socket;
-        private final GuacamoleParser parser = new GuacamoleParser();
+        private final InstructionBuffer frames = new InstructionBuffer();
 
         private Writer(GuacamoleWriter delegate, Fe01204TransferSocket socket) {
             this.delegate = delegate;
@@ -155,10 +164,10 @@ final class Fe01204TransferSocket extends DelegatingGuacamoleSocket
 
         @Override
         public void write(char[] chars, int offset, int length) throws GuacamoleException {
-            parser.append(chars, offset, length);
-            while (parser.hasNext())
-                socket.owner.observeClient(socket, parser.next());
-            delegate.write(chars, offset, length);
+            frames.append(chars, offset, length, (encoded, instruction) -> {
+                if (socket.owner.observeClient(socket, instruction))
+                    delegate.write(encoded.toCharArray(), 0, encoded.length());
+            });
         }
 
         @Override
@@ -169,8 +178,113 @@ final class Fe01204TransferSocket extends DelegatingGuacamoleSocket
         @Override
         public void writeInstruction(GuacamoleInstruction instruction)
                 throws GuacamoleException {
-            socket.owner.observeClient(socket, instruction);
-            delegate.writeInstruction(instruction);
+            if (socket.owner.observeClient(socket, instruction))
+                delegate.writeInstruction(instruction);
         }
+    }
+
+    /**
+     * Buffers raw Guacamole characters until complete length-prefixed
+     * instructions are available.  The decorator must inspect complete
+     * instructions to suppress a policy-rejected file/body frame, but it must
+     * retain and later forward a partial frame exactly as received.
+     */
+    private static final class InstructionBuffer {
+        private static final int MAX_ELEMENTS = 64;
+        private final StringBuilder pending = new StringBuilder();
+
+        private void append(char[] chars, int offset, int length,
+                InstructionConsumer consumer) throws GuacamoleException {
+            if (chars == null)
+                throw new GuacamoleException("Invalid null instruction buffer");
+            if (offset < 0 || length < 0 || offset > chars.length - length)
+                throw new GuacamoleException("Invalid instruction buffer range");
+            pending.append(chars, offset, length);
+            while (true) {
+                int frameLength = completeFrameLength();
+                if (frameLength == 0)
+                    return;
+                String encoded = pending.substring(0, frameLength);
+                pending.delete(0, frameLength);
+                GuacamoleParser parser = new GuacamoleParser();
+                char[] frame = encoded.toCharArray();
+                int frameOffset = 0;
+                while (frameOffset < frame.length) {
+                    int consumed = parser.append(frame, frameOffset,
+                            frame.length - frameOffset);
+                    if (consumed < 1)
+                        throw new GuacamoleException("Invalid complete instruction");
+                    frameOffset += consumed;
+                }
+                GuacamoleInstruction instruction = parser.next();
+                if (instruction == null)
+                    throw new GuacamoleException("Invalid complete instruction");
+                consumer.accept(encoded, instruction);
+            }
+        }
+
+        /** Return zero when the pending prefix is valid but incomplete. */
+        private int completeFrameLength() throws GuacamoleException {
+            int index = 0;
+            int elementCount = 0;
+            while (true) {
+                if (index >= pending.length())
+                    return 0;
+                if (++elementCount > MAX_ELEMENTS)
+                    throw new GuacamoleException("Instruction contains too many elements.");
+                int length = 0;
+                boolean hasDigits = false;
+                while (index < pending.length()) {
+                    char current = pending.charAt(index);
+                    if (current >= '0' && current <= '9') {
+                        hasDigits = true;
+                        if (length > (Integer.MAX_VALUE - (current - '0')) / 10)
+                            throw new GuacamoleException("Instruction length is too large.");
+                        length = length * 10 + current - '0';
+                        index++;
+                    }
+                    else
+                        break;
+                }
+                if (!hasDigits)
+                    throw new GuacamoleException("Non-numeric character in element length.");
+                if (index >= pending.length())
+                    return 0;
+                if (pending.charAt(index) != '.')
+                    throw new GuacamoleException("Non-numeric character in element length.");
+                index++;
+
+                int codePoints = 0;
+                while (codePoints < length) {
+                    if (index >= pending.length())
+                        return 0;
+                    char current = pending.charAt(index);
+                    if (Character.isHighSurrogate(current)) {
+                        if (index + 1 >= pending.length())
+                            return 0;
+                        if (!Character.isLowSurrogate(pending.charAt(index + 1)))
+                            throw new GuacamoleException("Invalid surrogate in instruction.");
+                        index += 2;
+                    }
+                    else
+                        index++;
+                    codePoints++;
+                }
+                if (index >= pending.length())
+                    return 0;
+                char terminator = pending.charAt(index++);
+                if (terminator == ';')
+                    return index;
+                if (terminator != ',')
+                    throw new GuacamoleException(
+                            "Element terminator of instruction was not ';' nor ','.");
+            }
+        }
+    }
+
+    @FunctionalInterface
+    private interface InstructionConsumer {
+        void accept(String encoded, GuacamoleInstruction instruction)
+                throws GuacamoleException;
     }
 }

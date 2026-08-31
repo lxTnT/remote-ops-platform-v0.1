@@ -56,14 +56,14 @@ public final class Fe01204TransferProtocol implements Fe01204TransferRegistry.Ac
         return decorated;
     }
 
-    void observeClient(Fe01204TransferSocket socket, GuacamoleInstruction instruction)
+    boolean observeClient(Fe01204TransferSocket socket, GuacamoleInstruction instruction)
             throws GuacamoleException {
-        interpreter.observeClient(socket, instruction);
+        return interpreter.observeClient(socket, instruction);
     }
 
-    void observeServer(Fe01204TransferSocket socket, GuacamoleInstruction instruction)
+    boolean observeServer(Fe01204TransferSocket socket, GuacamoleInstruction instruction)
             throws GuacamoleException {
-        interpreter.observeServer(socket, instruction);
+        return interpreter.observeServer(socket, instruction);
     }
 
     void cancelSocket(Fe01204TransferSocket socket, String reason) {

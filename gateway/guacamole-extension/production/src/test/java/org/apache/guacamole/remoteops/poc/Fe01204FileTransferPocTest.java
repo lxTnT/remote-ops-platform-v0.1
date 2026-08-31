@@ -426,15 +426,12 @@ public final class Fe01204FileTransferPocTest {
                 ignored -> raw);
         GuacamoleTunnel tunnel = connection.connect(new GuacamoleClientInformation(),
                 Collections.<String, String>emptyMap());
-        try {
-            tunnel.getSocket().getWriter().writeInstruction(
-                    new GuacamoleInstruction("file", "11", "text/plain", "blocked.txt"));
-            Assert.fail("disabled upload must be rejected");
-        }
-        catch (GuacamoleException expected) {
-            Assert.assertEquals("FILE_TRANSFER_DIRECTION_DISABLED", expected.getMessage());
-        }
+        tunnel.getSocket().getWriter().writeInstruction(
+                new GuacamoleInstruction("file", "11", "text/plain", "blocked.txt"));
+        Assert.assertTrue(raw.containsOpcode("end"));
         Assert.assertFalse(raw.containsOpcode("file"));
+        Assert.assertEquals(Arrays.asList("11", "FILE_TRANSFER_DIRECTION_DISABLED", "1"),
+                tunnel.getSocket().getReader().readInstruction().getArgs());
         Assert.assertTrue(tunnel.isOpen());
         tunnel.close();
     }
