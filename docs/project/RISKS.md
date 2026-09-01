@@ -292,3 +292,15 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
   选择器，初版 `uploadFiles` 胶水注入又产生测试伪影。因此 POC PASS 不等于用户可见上传 UX 已验收。
   FE012-05 必须保持入口为 Guacamole 菜单/Windows 虚拟盘；FE012-06 公司累计验收必须由人工使用原生
   文件选择器或拖放完成上传并执行下载，缺证据时保持 PENDING，不允许用协议注入单独关闭本风险。
+
+- **R-104 / MITIGATED_LOCAL / P1 / RELEASE_VALIDATOR**：FE012-05B/FIX-04 的真实源码树曾触发
+  FE-009 delivery validator 敏感扫描误报，导致发布门禁无法证明当前源码树；过宽的解析器豁免又可能让
+  硬编码值绕过扫描。2026-09-02 已将豁免收紧为非引号 `setting(*_PROPERTY|*_ENV)` 标识符，并加入
+  多行 resolver 正向、`setting(硬编码` 和开放括号硬编码负向回归；完整 `test-fe009-validator.ps1`
+  通过。后续任何 validator/打包脚本变化仍须在最终冻结 SHA 上重跑正负门禁，不能以旧 JAR 或旧包代签。
+
+- **R-105 / OPEN / P0 / FE012_RELEASE_BINDING**：若镜像、生产 JAR、Manifest、SOURCE-COMMIT、任务/手册
+  或外层 ZIP 来自不同提交，现场可能运行未审查代码或无法安全 rollback。FE012-07 必须使用 clean main
+  冻结 SHA、专用 builder/validator、唯一 `v0.9.0-r1` 包和外层 SHA；发布后任何包内变更立即使包失效并
+  重新冻结。公司现场累计浏览器、原生文件选择器、真实 RDP、审计/清理和 rollback/redeploy 证据取得前
+  保持 `COMPANY_PENDING`。

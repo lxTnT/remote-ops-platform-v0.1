@@ -1,7 +1,7 @@
 # 项目路线图
 
-更新时间：2026-08-31
-项目阶段：Phase 3 FE-009C 受控试用候选验证 — FE-011 前端重构准备，FE-010 延期
+更新时间：2026-09-02
+项目阶段：Phase 3 FE-012 累计试用发布收口 — 生产接线已实现，冻结/唯一交付包/公司验收待完成，FE-010 延期
 
 ## 总体目标
 
@@ -105,8 +105,8 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
   启停、域账号和 FE-010 不进入本轮。
 - FE012-01～03 已本机通过；FE012-04H 的精确 `v0.5.5-rc3` 非交付 POC 已绑定 SOURCE
   `4af238c1…` 和 SHA-256 `ef2238ff…`，公司真实 Guacamole/guacd/Windows RDP/RDPDR/Compose
-  完成 11/11 与 `POC_RESULT=PASS`。文件传输正式实现前置门禁已关闭；下一里程碑是执行
-  FE012-05 正式化任务，不提前生成正式 `v0.9.0-r1`。
+  完成 11/11 与 `POC_RESULT=PASS`。文件传输正式实现前置门禁已关闭；FE012-05B/FIX-01～04 已完成
+  正式生产实现、主线整合和双轴复审，当前转入 FE012-07 发布链与冻结。
 - 公司首轮 POC 因五个运行时装配缺陷停在 `POC_RESULT=PENDING`，随后又确认 v0.5.0 仅 internal 网络
   导致原生宿主端口未发布。FE012-04B v0.5.1 已在两张单成员非 internal ingress 上恢复 loopback
   原生发布，并用 runtime ownership gate 阻断旧容器/代理污染；精确包在空白 daemon 完整通过
@@ -132,7 +132,17 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
   方向策略只诊断不盲修。04H 已完成实现、本机门禁、Spec/Standards 复审、精确组包和公司真实栈
   11/11 PASS；fresh UPLOAD_ONLY 的策略快照及 25 字节协议上传证明映射正确，初版 DEF-POC-16 撤销
   为测试方法伪影，无 rc4。FE012-05 已解除阻断并冻结正式化任务书；原生 Guacamole 文件选择器人工
-  UX、生产接线、累计公司验收和 rollback/redeploy 仍是后续硬门禁。
+  UX、累计公司验收和 rollback/redeploy 仍是后续硬门禁。
+
+### M6：FE-012 累计试用发布收口（2026-09-02）
+
+- 本机已完成正式租约级文件传输、全局/租约取消作用域、代际竞态、生产 JAR 元数据和回滚输入摘要；
+  主线第七轮 Spec/Standards 复审为 `P0=0 / P1=0 / P2=0`。
+- 旧 FE-009 validator 的真实源码树敏感扫描误报已修复，并通过多行 resolver 正向与硬编码括号负向；
+  当前唯一公司入口为 FE-012 累计试用手册。
+- 下一顺序固定为：FE012-07 builder/validator 合同 → Docker linux/amd64 镜像与生产 JAR 重建 → 发布冻结
+  SHA → 唯一 `FE-012-remote-ops-v0.9.0-r1.zip` → 公司累计浏览器/RDP/文件传输/rollback 验收。公司
+  现场证据取得前，不关闭 FE012 风险或标记 Phase 3 完成。
 
 ## 阶段控制原则
 

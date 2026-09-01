@@ -80,6 +80,22 @@
 - Backend 全量 format 仅剩既有无关迁移 `0014/0015` 漂移，未重排无关文件；公司 Java/Compose、真实 MySQL/PVE、浏览器/Guacamole/RDP、rollback、包级 smoke 和受控试用保持 `PENDING`。
 - FE-009C 申请前按需刷新必须保持 900 秒 fail-closed、DEDICATED≤1、POOL≤2、只读 PVE、事务外 provider I/O 和刷新后原租约事务重校验；不得以本机 fake/SQLite/模板替代公司证据。
 
+### FE-012 v0.9.0-r1 累计内部试用发布补充
+
+- FE012-05B/FIX-01～04 已合入 `main` 并完成 Spec/Standards 双轴复审；旧 FE-009 validator 的真实源码树
+  敏感扫描误报已修复，白名单仅接受 Java 源文件中的非引号 `setting(*_PROPERTY|*_ENV)` 标识符解析器引用，硬编码/引号值
+  继续 fail-closed。`test-fe009-validator.ps1` 正向/负向回归必须保持 PASS。
+- FE012-07 使用专用 `tools/build-fe012-package.ps1` 和 `tools/validate-delivery-package.ps1` 生成
+  唯一 `FE-012-remote-ops-v0.9.0-r1.zip`。包内必须包含 backend/gateway/frontend、正式 `deploy/p2-003`
+  （不含 `fe012-04-poc`）、生产扩展 JAR、linux/amd64 离线镜像、FE012 任务/ADR/报告/公司手册；必须
+  排除 evidence、`.agents`、`docs/project`、POC 目录、真实凭据和嵌套 ZIP。
+- 根 `SOURCE-COMMIT.txt`、镜像 `SOURCE-COMMIT.txt`/`MANIFEST.json`、JAR Manifest/sidecar、根
+  `MANIFEST-SHA256.txt` 与外层 `.zip.sha256` 必须绑定同一个完整冻结 SHA；部署文本和根 Manifest 必须
+  UTF-8 无 BOM、LF-only。冻结后任何包内代码、脚本、合同或文档变化都使包失效，必须重新冻结和重建。
+- 公司唯一执行入口为 `docs/development/FE-012-公司累计试用执行手册.md`。公司只导入包内镜像，不 pull/build；
+  现场必须完成人工累计浏览器、真实 Windows RDP/RDPDR、原生 Guacamole 文件选择器上传/下载、四策略、
+  并发/磁盘/kill switch、审计/清理和 rollback/redeploy。未取得脱敏证据的字段保持 `COMPANY_PENDING`。
+
 ## 五、公司环境验收
 
 - 公司 Ubuntu、预生产、医院网络和生产环境必须分别记录证据。

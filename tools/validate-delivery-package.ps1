@@ -113,9 +113,12 @@ function Assert-NoSensitivePackageContent {
             # The production Java settings resolver is the only approved
             # multiline call form. Its bare-scan capture stops before the
             # first comma/semicolon; allow only an unquoted *_PROPERTY/*_ENV
-            # identifier and never a quoted/literal value.
+            # identifier in a Java source file and never a quoted/literal
+            # value. Restricting this to Java prevents a configuration file
+            # (or another source language) from disguising a literal as a
+            # resolver call.
             $isVariableReference = $value -match '^\$\{[A-Za-z_][A-Za-z0-9_]*\}$' -or
-                (-not $isQuotedValue -and $value -match '^setting\([A-Za-z_][A-Za-z0-9_.]*(?:_PROPERTY|_ENV)(?:,|\))?$')
+                (-not $isQuotedValue -and $item.File.Extension -eq '.java' -and $value -match '^setting\([A-Za-z_][A-Za-z0-9_.]*(?:_PROPERTY|_ENV)(?:,|\))?$')
             $dotCount = @($value.ToCharArray() | Where-Object { $_ -eq '.' }).Count
             $isCodeReference = -not $isQuotedValue -and $item.File.Extension -in $codeReferenceExtensions -and $dotCount -eq 1 -and $value -match '^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*$'
             if (-not $isVariableReference -and -not $isCodeReference -and $value -notmatch $placeholderPattern -and -not ($item.Relative -match $controlledTestPathPattern -and $value -match $controlledTestPlaceholderPattern)) {

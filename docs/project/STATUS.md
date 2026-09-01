@@ -1,16 +1,17 @@
 # 项目状态
 
-更新时间：2026-09-01
-总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04H_POC_COMPANY_PASS / FE012-05_READY_FOR_IMPLEMENTATION / PACKAGE_PENDING / COMPANY_FORMAL_PENDING
-当前阶段：FE-012 内部试用资源配置、新鲜度/到期释放与租约级文件传输；FE-010 继续 deferred / POC_BLOCKED
-健康度：黄色（资源配置、状态新鲜度、断开重连刷新和到期安全释放已本机实现；文件传输 rc3 非交付 POC 已取得公司真实栈 11/11 与 POC_RESULT=PASS，正式化前置门禁解除；FE012-05 尚未实现，累计 v0.9.0-r1、公司正式验收和回滚仍待完成）
+更新时间：2026-09-02
+总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04H_POC_COMPANY_PASS / FE012-05_LOCAL_IMPLEMENTED_REVIEW_PASS / FE012-06_RELEASE_PREP / PACKAGE_PENDING / COMPANY_PENDING
+当前阶段：FE-012 累计试用发布收口（生产文件传输、发布链、冻结与唯一交付包）；FE-010 继续 deferred / POC_BLOCKED
+健康度：黄色（FE012-05B/FIX-01～04 已实现、主线整合并完成双轴复审；旧 FE-009 validator 误报已修复；生产 JAR/离线镜像/最终 ZIP 仍须在冻结 SHA 重建，真实公司累计验收和回滚仍待完成）
 
 FE-012 已按 D-089/ADR-0066 冻结为下一个累计试用包：管理员资源配置闭环、页面状态新鲜度、
 DISCONNECTED 重连前按需 Proxmox 刷新、活动 RDP 到期自动受控撤销、安全完成后自动复用，以及
 租约级 Guacamole 文件传输。文件传输接受内部长期“不扫描/不限扩展名/无单文件与租约额度”策略，
- 但必须保留身份、路径、隔离、磁盘、并发、审计、kill switch 和清理门禁。真实 Windows RDP POC
- 已由 rc3 公司 11/11 PASS 关闭前置阻断；现在只授权 FE012-05 正式化实现，仍不得提前生成最终
- `v0.9.0-r1`。到期弹窗和飞书提醒不进入本包。
+  但必须保留身份、路径、隔离、磁盘、并发、审计、kill switch 和清理门禁。真实 Windows RDP POC
+  已由 rc3 公司 11/11 PASS 关闭前置阻断。FE012-05B/FIX-01～04 已合入本地 `main`，并完成同 socket
+  代际取消、全局/租约作用域和 JAR 元数据的双轴复审；当前正在完成 FE012-07 发布链、最终冻结和唯一
+  `v0.9.0-r1`。到期弹窗和飞书提醒不进入本包。
 
 FE012-01 已于 2026-08-26 合入本地 `main`：环境启用与申请共用批量资源评估器，POOL 异常成员
 隔离、活动事实重绑定保护、管理员检查清单和普通用户脱敏状态码已完成。本机后端全量
@@ -116,6 +117,19 @@ rollback/redeploy 仍为后续硬门禁。
 唯一累计公司说明。实际三个页面仍独立渲染，1920×1080 不是固定 CSS 宽高；浏览器渲染与 Linux JAR shell
 门禁已固化并通过，4df3569 是被本轮收口提交替代的中间候选，最终冻结 SHA/镜像/Manifest/ZIP 已重新绑定；
 公司累计验证、回滚和知识库/飞书同步仍待完成。
+
+## FE-012 本机实现与发布交接（2026-09-02）
+
+- FE012-05B/FIX-01～04 已按原子提交合入本地 `main`；当前实现提交为 `112fd9e`，发布链会在最终
+  冻结前继续产生提交。全局/租约取消作用域、单调版本、代际证明、CONNECTED TTL、同 socket 新旧
+  传输隔离、生产 JAR 元数据和回滚输入摘要均已完成本机回归。
+- 主代理第七轮 Spec/Standards 双轴复审：`P0=0 / P1=0 / P2=0`，无新增 smell。旧 FE-009 validator
+  真实源码树误报已修复，白名单仅放行非引号 `setting(*_PROPERTY|*_ENV)` 解析器引用；完整
+  `test-fe009-validator.ps1`（含硬编码开放括号负向）为 `RESULT: PASS`。
+- FE012 公司执行唯一入口已新增 `docs/development/FE-012-公司累计试用执行手册.md`。FE012-07 正在
+  完成专用 builder/validator/合同测试；生产 JAR、离线镜像、冻结 SHA、唯一 ZIP 与外层 SHA 未生成前，
+  交付状态保持 `PACKAGE_PENDING`，公司浏览器、真实 RDP 文件选择器、审计/清理和 rollback/redeploy 保持
+  `COMPANY_PENDING`。
 
 ## 已完成
 

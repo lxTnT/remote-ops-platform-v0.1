@@ -259,7 +259,7 @@ try {
     }
     # A multiline resolver reference must not be mistaken for a hardcoded
     # secret merely because the bare-scan capture stops at its first comma.
-    $multilineResolverFixture = Join-Path $sourceTreeDir 'source-tree/gateway/tests/test_multiline_resolver_reference.py'
+    $multilineResolverFixture = Join-Path $sourceTreeDir 'source-tree/gateway/tests/test_multiline_resolver_reference.java'
     [IO.File]::WriteAllText($multilineResolverFixture, ('SECRET = setting(SAFE_PROPERTY,' + [Environment]::NewLine + '    "SAFE_ENV")' + [Environment]::NewLine), $utf8)
     Rebuild-TestZip -Directory $sourceTreeDir -ZipPath $sourceTreeZip
     $sourceTreeResult = Invoke-Validator -ZipPath $sourceTreeZip
@@ -315,6 +315,8 @@ try {
         @{ Name = 'quoted-code-dotted-identifier'; File = 'settings.py'; Text = 'TOKEN = "abcdefghijklmnop.qrstuvwxyzabcdef"' },
         @{ Name = 'quoted-open-paren'; File = 'settings.py'; Text = 'TOKEN = "abcdefghijklmnop("' },
         @{ Name = 'quoted-setting-prefix'; File = 'settings.py'; Text = 'TOKEN = "setting(abcdefghijklmnop"' },
+        @{ Name = 'bare-setting-resolver-in-env'; File = '.env.example'; Text = 'SECRET=setting(abcdefghijklmnop_PROPERTY' },
+        @{ Name = 'bare-setting-resolver-in-python'; File = 'settings.py'; Text = 'SECRET = setting(abcdefghijklmnop_PROPERTY' },
         @{ Name = 'password-bang'; File = 'Dockerfile'; Text = 'MYSQL_PASSWORD=ProdSecret123456789!' },
         @{ Name = 'test-production-quoted'; File = 'config.json'; Text = '{"secret":"test-production-live-secret-987654"}' },
         @{ Name = 'env-unquoted'; File = '.env.example'; Text = 'MYSQL_PASSWORD=ProdSecret123456789' },
