@@ -120,14 +120,14 @@ rollback/redeploy 仍为后续硬门禁。
 
 ## FE-012 本机实现与发布交接（2026-09-02）
 
-- FE012-05B/FIX-01～04 已按原子提交合入本地 `main`；当前实现提交为 `112fd9e`，发布链会在最终
-  冻结前继续产生提交。全局/租约取消作用域、单调版本、代际证明、CONNECTED TTL、同 socket 新旧
+- FE012-05B/FIX-01～04 与 FE012-07 发布链已按原子提交合入本地 `main`；当前发布链提交为 `a44efbc`，
+  最终冻结前仍会记录新的绑定提交。全局/租约取消作用域、单调版本、代际证明、CONNECTED TTL、同 socket 新旧
   传输隔离、生产 JAR 元数据和回滚输入摘要均已完成本机回归。
 - 主代理第七轮 Spec/Standards 双轴复审：`P0=0 / P1=0 / P2=0`，无新增 smell。旧 FE-009 validator
   真实源码树误报已修复，白名单仅放行非引号 `setting(*_PROPERTY|*_ENV)` 解析器引用；完整
   `test-fe009-validator.ps1`（含硬编码开放括号负向）为 `RESULT: PASS`。
-- FE012 公司执行唯一入口已新增 `docs/development/FE-012-公司累计试用执行手册.md`。FE012-07 正在
-  完成专用 builder/validator/合同测试；生产 JAR、离线镜像、冻结 SHA、唯一 ZIP 与外层 SHA 未生成前，
+- FE012 公司执行唯一入口已新增 `docs/development/FE-012-公司累计试用执行手册.md`。FE012-07 专用
+  builder/validator/合同测试已通过；生产 JAR、离线镜像、冻结 SHA、唯一 ZIP 与外层 SHA 未生成前，
   交付状态保持 `PACKAGE_PENDING`，公司浏览器、真实 RDP 文件选择器、审计/清理和 rollback/redeploy 保持
   `COMPANY_PENDING`。
 
