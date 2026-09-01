@@ -3,6 +3,7 @@ param()
 
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+Import-Module (Join-Path $repo 'tools/P2ArtifactIdentity.psm1') -Force
 
 function Read-Repo([string]$Path) {
     $resolved = Join-Path $repo $Path
@@ -152,6 +153,11 @@ $artifactInput = $artifactInputManifest | ConvertFrom-Json
 if (@($artifactInput.tracked_files) -notcontains 'tools/validate-fe009-production-jar.ps1') {
     throw 'FE-012-05B artifact input manifest must register the production JAR validator'
 }
+if (@($artifactInput.PSObject.Properties.Name) -notcontains 'tracked_file_metadata') {
+    throw 'FE-012-05B artifact input manifest must declare tracked_file_metadata'
+}
+Assert-ArtifactInputMetadata -Repository $repo -SourceCommit ((git -C $repo rev-parse HEAD).Trim()) -Descriptor $artifactInput |
+    Out-Null
 
 Require $validator "SENSITIVE_SCAN_DECODE_FAILED" 'strict sensitive scan UTF-8 failure'
 Require $validator 'placeholderPattern' 'explicit sensitive-scan placeholder allowlist'

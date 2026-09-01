@@ -41,6 +41,77 @@ function Get-ArtifactDescriptorFromCommit {
     catch { throw "artifact descriptor JSON is invalid: $DescriptorRelativePath" }
 }
 
+function Assert-ArtifactInputMetadata {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [string]$Repository,
+        [Parameter(Mandatory = $true)] [string]$SourceCommit,
+        [Parameter(Mandatory = $true)] [object]$Descriptor
+    )
+
+    $metadataProperty = @($Descriptor.PSObject.Properties |
+        Where-Object { $_.Name -eq 'tracked_file_metadata' })
+    # Existing image descriptors predate the metadata extension.  They remain
+    # valid until they opt into the explicit path/purpose/summary contract.
+    if ($metadataProperty.Count -eq 0) { return }
+
+    $files = @($Descriptor.tracked_files)
+    $metadata = @($Descriptor.tracked_file_metadata)
+    if ($metadata.Count -ne $files.Count) {
+        throw 'artifact input metadata count must match tracked_files count'
+    }
+
+    $filePaths = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::Ordinal)
+    foreach ($fileValue in $files) {
+        $file = Assert-ArtifactSafePath -Path ([string]$fileValue)
+        if (-not $filePaths.Add($file)) {
+            throw "duplicate tracked_files path: $file"
+        }
+    }
+
+    $metadataPaths = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::Ordinal)
+    foreach ($item in $metadata) {
+        if ($null -eq $item -or $item -isnot [pscustomobject]) {
+            throw 'artifact input metadata item must be an object'
+        }
+        $properties = @($item.PSObject.Properties.Name)
+        foreach ($property in $properties) {
+            if ($property -notin @('path', 'purpose', 'summary')) {
+                throw "unknown artifact input metadata field: $property"
+            }
+        }
+        foreach ($required in @('path', 'purpose', 'summary')) {
+            if ($properties -notcontains $required) {
+                throw "artifact input metadata field is missing: $required"
+            }
+        }
+        if ($item.purpose -isnot [string] -or [string]::IsNullOrWhiteSpace($item.purpose)) {
+            throw 'artifact input metadata purpose must be non-empty text'
+        }
+        if ($item.summary -isnot [string] -or [string]::IsNullOrWhiteSpace($item.summary)) {
+            throw 'artifact input metadata summary must be non-empty text'
+        }
+        $path = Assert-ArtifactSafePath -Path ([string]$item.path)
+        if (-not $filePaths.Contains($path)) {
+            throw "artifact input metadata path is extra: $path"
+        }
+        if (-not $metadataPaths.Add($path)) {
+            throw "duplicate artifact input metadata path: $path"
+        }
+        $fileType = (@(Invoke-ArtifactGit -Repository $Repository -Arguments @(
+                    'cat-file', '-t', "$SourceCommit`:$path")))[0].Trim()
+        if ($fileType -ne 'blob') {
+            throw "artifact input metadata path is not a tracked file: $path"
+        }
+    }
+
+    foreach ($file in $filePaths) {
+        if (-not $metadataPaths.Contains($file)) {
+            throw "artifact input metadata is missing for tracked file: $file"
+        }
+    }
+}
+
 function Get-ArtifactDescriptorPaths {
     param(
         [Parameter(Mandatory = $true)] [string]$Repository,
@@ -49,7 +120,7 @@ function Get-ArtifactDescriptorPaths {
         [Parameter(Mandatory = $true)] [object]$Descriptor
     )
 
-    $allowedProperties = @('schema_version', 'artifact_id', 'artifact_type', 'tracked_roots', 'tracked_files')
+    $allowedProperties = @('schema_version', 'artifact_id', 'artifact_type', 'tracked_roots', 'tracked_files', 'tracked_file_metadata')
     foreach ($property in @($Descriptor.PSObject.Properties.Name)) {
         if ($property -notin $allowedProperties) { throw "unknown artifact descriptor field: $property" }
     }
@@ -59,6 +130,7 @@ function Get-ArtifactDescriptorPaths {
     $roots = @($Descriptor.tracked_roots)
     $files = @($Descriptor.tracked_files)
     if ($roots.Count -eq 0 -and $files.Count -eq 0) { throw 'artifact descriptor must select at least one tracked path' }
+    Assert-ArtifactInputMetadata -Repository $Repository -SourceCommit $SourceCommit -Descriptor $Descriptor
 
     $selected = New-Object System.Collections.Generic.List[string]
     $selectors = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::Ordinal)
@@ -386,4 +458,4 @@ function Compare-P2ArtifactBindingShadow {
     return New-Object PSObject -Property ([ordered]@{ result = $overall; artifacts = @($rows.ToArray()) })
 }
 
-Export-ModuleMember -Function Get-P2ArtifactInputIdentity, Assert-P2ArtifactManifestV2, Compare-P2ArtifactBindingShadow
+Export-ModuleMember -Function Get-P2ArtifactInputIdentity, Assert-P2ArtifactManifestV2, Compare-P2ArtifactBindingShadow, Assert-ArtifactInputMetadata

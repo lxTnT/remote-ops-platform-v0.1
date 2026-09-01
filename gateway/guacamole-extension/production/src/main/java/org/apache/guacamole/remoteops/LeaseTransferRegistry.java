@@ -231,8 +231,13 @@ public final class LeaseTransferRegistry {
                 cancelGlobal = true;
             }
             else if (globalStateVersion > version) {
+                /* A rollback of the process-wide snapshot is itself unsafe;
+                 * do not downgrade it to a fence for only the observer's
+                 * lease.  The RDP sockets remain registered, while every
+                 * active transfer is cancelled and new admission stays off. */
+                transfersEnabled = false;
                 setLeaseFenceLocked(leaseId, false, globalStateVersion);
-                cancelLease = true;
+                cancelGlobal = true;
             }
             else {
                 if (globalStateVersion == version

@@ -8,5 +8,17 @@
   "tracked_files": [
     "tools/build-fe009-production-jar.ps1",
     "tools/validate-fe009-production-jar.ps1"
+  ],
+  "tracked_file_metadata": [
+    {
+      "path": "tools/build-fe009-production-jar.ps1",
+      "purpose": "Defines the reproducible production Guacamole extension JAR build.",
+      "summary": "Pins the Maven image and platform, requires a clean frozen HEAD, runs tests/package, and invokes the production validator."
+    },
+    {
+      "path": "tools/validate-fe009-production-jar.ps1",
+      "purpose": "Validates the production JAR before it can enter a release package.",
+      "summary": "Checks the Manifest source commit, required formal classes, POC exclusions, and Surefire test results."
+    }
   ]
 }

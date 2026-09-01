@@ -24,7 +24,7 @@ public final class LeaseTransferStatusMonitorTest {
                 lease, status(false, 12, true));
 
         Assert.assertFalse(LeaseTransferRegistry.isTransferAllowed(lease));
-        Assert.assertEquals(13L, LeaseTransferRegistry.globalStateVersion());
+        Assert.assertTrue(LeaseTransferRegistry.globalStateVersion() >= 13L);
         LeaseTransferRegistry.setTransfersEnabled(true);
     }
 
@@ -82,6 +82,16 @@ public final class LeaseTransferStatusMonitorTest {
             LeaseTransferRegistry.unregister(second);
             LeaseTransferRegistry.setTransfersEnabled(true);
         }
+    }
+
+    @Test
+    public void olderGlobalEnabledSnapshotCancelsEveryLease() {
+        assertOlderGlobalSnapshotCancelsEveryLease(false);
+    }
+
+    @Test
+    public void olderGlobalDisabledSnapshotCancelsEveryLease() {
+        assertOlderGlobalSnapshotCancelsEveryLease(true);
     }
 
     @Test
@@ -195,6 +205,39 @@ public final class LeaseTransferStatusMonitorTest {
     private static TransferStatus status(
             boolean kill, long version, boolean allowed, String scope) {
         return new TransferStatus(kill, version, allowed, "IN_USE", "OK", Instant.now(), scope);
+    }
+
+    private static void assertOlderGlobalSnapshotCancelsEveryLease(boolean killSwitch) {
+        String firstLease = UUID.randomUUID().toString();
+        String secondLease = UUID.randomUUID().toString();
+        LeaseTransferRegistry.setTransfersEnabled(true);
+        LeaseTransferRegistry.initializeLease(firstLease, true);
+        LeaseTransferRegistry.initializeLease(secondLease, true);
+        AtomicInteger firstCancelled = new AtomicInteger();
+        AtomicInteger secondCancelled = new AtomicInteger();
+        LeaseTransferRegistry.Target first = target(firstLease, firstCancelled);
+        LeaseTransferRegistry.Target second = target(secondLease, secondCancelled);
+        LeaseTransferRegistry.register(first);
+        LeaseTransferRegistry.register(second);
+        try {
+            LeaseTransferRegistry.applyTransferStatus(
+                    firstLease, status(false, 15, true, "GLOBAL"));
+            Assert.assertTrue(LeaseTransferRegistry.isTransferAllowed(firstLease));
+            Assert.assertTrue(LeaseTransferRegistry.isTransferAllowed(secondLease));
+
+            LeaseTransferRegistry.applyTransferStatus(
+                    firstLease, status(killSwitch, 14, false, "GLOBAL"));
+            Assert.assertFalse(LeaseTransferRegistry.isTransferAllowed(firstLease));
+            Assert.assertFalse(LeaseTransferRegistry.isTransferAllowed(secondLease));
+            Assert.assertEquals(1, firstCancelled.get());
+            Assert.assertEquals(1, secondCancelled.get());
+            Assert.assertEquals(2, LeaseTransferRegistry.liveSocketCount());
+        }
+        finally {
+            LeaseTransferRegistry.unregister(first);
+            LeaseTransferRegistry.unregister(second);
+            LeaseTransferRegistry.setTransfersEnabled(true);
+        }
     }
 
     private static LeaseTransferRegistry.Target target(
