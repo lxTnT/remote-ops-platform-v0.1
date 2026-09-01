@@ -54,6 +54,11 @@ final class LeaseTransferSocket extends DelegatingGuacamoleSocket
     }
 
     @Override
+    public void cancelActive(String reason, long maxTransferEpoch) {
+        owner.cancelSocket(this, reason, maxTransferEpoch);
+    }
+
+    @Override
     public String transferLeaseId() {
         return owner.leaseId();
     }

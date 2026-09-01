@@ -354,11 +354,17 @@ final class LeaseTransferInterpreter {
     }
 
     void cancelSocket(LeaseTransferSocket socket, String reason) {
+        cancelSocket(socket, reason, Long.MAX_VALUE);
+    }
+
+    void cancelSocket(LeaseTransferSocket socket, String reason,
+            long maxTransferEpoch) {
         String safeReason = cancelReason(reason);
         List<TransferState> cancelled = new ArrayList<TransferState>();
         synchronized (gate) {
             for (TransferState state : transfers.values()) {
-                if (state.socket == socket && transfers.remove(state.key, state)) {
+                if (state.socket == socket && state.transferEpoch <= maxTransferEpoch
+                        && transfers.remove(state.key, state)) {
                     state.terminal = true;
                     rememberTransferTerminal(state);
                     cancelled.add(state);
@@ -536,8 +542,6 @@ final class LeaseTransferInterpreter {
             }
         }
         LeaseTransferEventBridge.EventContext context = context(direction, stream, safeFilename);
-        TransferState state = new TransferState(key(socket, direction, stream), socket, direction,
-                stream, object, context);
         synchronized (gate) {
             synchronized (LeaseTransferRegistry.admissionLock()) {
                 // Global cancellation and transfer admission share the registry's
@@ -584,6 +588,10 @@ final class LeaseTransferInterpreter {
                         LeaseTransferEventBridge.Direction.UPLOAD, stream);
                 forgetTransferTerminal(socket,
                         LeaseTransferEventBridge.Direction.DOWNLOAD, stream);
+                TransferState state = new TransferState(
+                        key(socket, direction, stream), socket, direction,
+                        stream, object, context,
+                        LeaseTransferRegistry.globalTransferEpoch());
                 transfers.put(state.key, state);
             }
         }
@@ -1300,6 +1308,7 @@ final class LeaseTransferInterpreter {
         private final String streamId;
         private final String objectId;
         private final LeaseTransferEventBridge.EventContext context;
+        private final long transferEpoch;
         private long byteCount;
         private boolean clientEnded;
         private boolean serverSuccessAck;
@@ -1307,13 +1316,15 @@ final class LeaseTransferInterpreter {
 
         private TransferState(TransferKey key, LeaseTransferSocket socket,
                 LeaseTransferEventBridge.Direction direction, String streamId,
-                String objectId, LeaseTransferEventBridge.EventContext context) {
+                String objectId, LeaseTransferEventBridge.EventContext context,
+                long transferEpoch) {
             this.key = key;
             this.socket = socket;
             this.direction = direction;
             this.streamId = streamId;
             this.objectId = objectId;
             this.context = context;
+            this.transferEpoch = transferEpoch;
         }
 
         String getObjectId() {

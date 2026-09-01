@@ -111,6 +111,11 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
         interpreter.cancelSocket(socket, reason);
     }
 
+    void cancelSocket(LeaseTransferSocket socket, String reason,
+            long maxTransferEpoch) {
+        interpreter.cancelSocket(socket, reason, maxTransferEpoch);
+    }
+
     void closeSocket(LeaseTransferSocket socket) {
         interpreter.closeSocket(socket);
         sockets.remove(socket);
