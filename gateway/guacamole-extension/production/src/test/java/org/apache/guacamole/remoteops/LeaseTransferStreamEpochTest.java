@@ -102,6 +102,58 @@ public final class LeaseTransferStreamEpochTest {
         }
     }
 
+    @Test
+    public void laterGlobalDisableCancelsNewEpochTransferWithoutClosingRdp()
+            throws Exception {
+        String leaseId = UUID.randomUUID().toString();
+        List<String> cancelledTransfers =
+                Collections.synchronizedList(new ArrayList<String>());
+        LeaseTransferEventBridge bridge = new LeaseTransferEventBridge(
+                (context, kind, byteCount, reasonCode) -> {
+                    if (kind == LeaseTransferEventBridge.EventKind.CANCEL)
+                        cancelledTransfers.add(context.getTransferId());
+                });
+        LeaseTransferProtocol protocol = new LeaseTransferProtocol(
+                new LeaseDrivePolicy(true, true, "RemoteOps 文件中转", DRIVE_PATH, true),
+                bridge, leaseId, "operator-redacted");
+        MemorySocket raw = new MemorySocket();
+        LeaseTransferSocket socket = null;
+        LeaseTransferRegistry.setTransfersEnabled(true);
+        LeaseTransferRegistry.initializeLease(leaseId, true);
+        try {
+            socket = (LeaseTransferSocket) protocol.decorate(raw);
+            long enabledVersion = Math.max(100L,
+                    LeaseTransferRegistry.globalStateVersion() + 1L);
+            LeaseTransferRegistry.applyTransferStatus(leaseId,
+                    new TransferStatus(false, enabledVersion, true, "IN_USE", "OK",
+                            Instant.now(), "GLOBAL"));
+            Assert.assertTrue(LeaseTransferRegistry.isTransferAllowed(leaseId));
+
+            Assert.assertTrue(protocol.observeClient(socket,
+                    new GuacamoleInstruction("file", "7", "text/plain",
+                            "new-epoch.txt")));
+            Assert.assertEquals(1, protocol.activeTransferCount());
+
+            // A newer global unsafe snapshot is allowed to cancel this newer
+            // transfer, but must retain the underlying RDP socket.
+            LeaseTransferRegistry.applyTransferStatus(leaseId,
+                    new TransferStatus(true, enabledVersion + 1L, false, "IN_USE",
+                            "KILL_SWITCH", Instant.now(), "GLOBAL"));
+
+            Assert.assertFalse(LeaseTransferRegistry.isTransferAllowed(leaseId));
+            Assert.assertEquals(Collections.singletonList("7"), cancelledTransfers);
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertTrue(raw.containsInstruction("end", "7"));
+            Assert.assertTrue(raw.isOpen());
+            Assert.assertEquals(1, LeaseTransferRegistry.liveSocketCount());
+        }
+        finally {
+            if (socket != null && socket.isOpen())
+                socket.close();
+            LeaseTransferRegistry.setTransfersEnabled(true);
+        }
+    }
+
     private static final class MemorySocket implements GuacamoleSocket {
         private final List<GuacamoleInstruction> writes =
                 Collections.synchronizedList(new ArrayList<GuacamoleInstruction>());
