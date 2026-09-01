@@ -1,9 +1,9 @@
 # 项目状态
 
 更新时间：2026-09-02
-总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04H_POC_COMPANY_PASS / FE012-05_LOCAL_IMPLEMENTED_REVIEW_PASS / FE012-06_RELEASE_PREP / PACKAGE_PENDING / COMPANY_PENDING
-当前阶段：FE-012 累计试用发布收口（生产文件传输、发布链、冻结与唯一交付包）；FE-010 继续 deferred / POC_BLOCKED
-健康度：黄色（FE012-05B/FIX-01～04 已实现、主线整合并完成双轴复审；旧 FE-009 validator 误报已修复；生产 JAR/离线镜像/最终 ZIP 仍须在冻结 SHA 重建，真实公司累计验收和回滚仍待完成）
+总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04H_POC_COMPANY_PASS / FE012-05_LOCAL_IMPLEMENTED_REVIEW_PASS / FE012-07_INPUTS_FROZEN / PACKAGE_PENDING / COMPANY_PENDING
+当前阶段：FE-012 累计试用发布收口（生产文件传输、发布链、冻结与唯一交付包）；输入已冻结，后续只按冻结 SHA 构建制品；FE-010 继续 deferred / POC_BLOCKED
+健康度：黄色（FE012-05B/FIX-01～04 已实现、主线整合并完成双轴复审；旧 FE-009 validator 误报已修复；生产 JAR/离线镜像/最终 ZIP 正在按冻结 SHA 重建，真实公司累计验收和回滚仍待完成）
 
 FE-012 已按 D-089/ADR-0066 冻结为下一个累计试用包：管理员资源配置闭环、页面状态新鲜度、
 DISCONNECTED 重连前按需 Proxmox 刷新、活动 RDP 到期自动受控撤销、安全完成后自动复用，以及
@@ -120,16 +120,17 @@ rollback/redeploy 仍为后续硬门禁。
 
 ## FE-012 本机实现与发布交接（2026-09-02）
 
-- FE012-05B/FIX-01～04 与 FE012-07 发布链已按原子提交合入本地 `main`；当前发布链提交为 `a44efbc`，
-  最终冻结前仍会记录新的绑定提交。全局/租约取消作用域、单调版本、代际证明、CONNECTED TTL、同 socket 新旧
-  传输隔离、生产 JAR 元数据和回滚输入摘要均已完成本机回归。
+- FE012-05B/FIX-01～04 与 FE012-07 发布链已按原子提交合入本地 `main`；本次提交将包相关输入冻结。
+  后续生产 JAR、linux/amd64 镜像与唯一 ZIP 只允许从该冻结 SHA 构建，不再提交影响包内容的源码或文档。
+  全局/租约取消作用域、单调版本、代际证明、CONNECTED TTL、同 socket 新旧传输隔离、生产 JAR 元数据和
+  回滚输入摘要均已完成本机回归。
 - 主代理第七轮 Spec/Standards 双轴复审：`P0=0 / P1=0 / P2=0`，无新增 smell。旧 FE-009 validator
   真实源码树误报已修复，白名单仅放行非引号 `setting(*_PROPERTY|*_ENV)` 解析器引用；完整
   `test-fe009-validator.ps1`（含硬编码开放括号负向）为 `RESULT: PASS`。
 - FE012 公司执行唯一入口已新增 `docs/development/FE-012-公司累计试用执行手册.md`。FE012-07 专用
-  builder/validator/合同测试已通过；生产 JAR、离线镜像、冻结 SHA、唯一 ZIP 与外层 SHA 未生成前，
-  交付状态保持 `PACKAGE_PENDING`，公司浏览器、真实 RDP 文件选择器、审计/清理和 rollback/redeploy 保持
-  `COMPANY_PENDING`。
+  builder/validator/合同测试已通过；生产 JAR、离线镜像、唯一 ZIP 与外层 SHA 将在本次冻结 SHA 上重建，
+  交付状态在制品生成前保持 `PACKAGE_PENDING`，公司浏览器、真实 RDP 文件选择器、审计/清理和
+  rollback/redeploy 保持 `COMPANY_PENDING`。
 
 ## 已完成
 
