@@ -109,7 +109,11 @@ function Assert-NoSensitivePackageContent {
         $secretMatches = @([regex]::Matches($text, $quotedSecretPattern)) + @([regex]::Matches($text, $bareSecretPattern))
         foreach ($match in $secretMatches) {
             $value = if ($match.Groups.Count -gt 3 -and $match.Groups[3].Success) { $match.Groups[3].Value } else { $match.Groups[2].Value }
-            $isVariableReference = $value -match '^\$\{[A-Za-z_][A-Za-z0-9_]*\}$' -or $value -match '^[A-Za-z_][A-Za-z0-9_]*\([^\r\n]*\)$'
+            # The production Java settings resolver is the only approved
+            # multiline call form. Its bare-scan capture stops before the
+            # first comma/semicolon; do not generalize this exemption to
+            # arbitrary function names or literal argument expressions.
+            $isVariableReference = $value -match '^\$\{[A-Za-z_][A-Za-z0-9_]*\}$' -or $value -match '^setting\([A-Za-z_][A-Za-z0-9_.]*(?:,|\))?$'
             $dotCount = @($value.ToCharArray() | Where-Object { $_ -eq '.' }).Count
             $isQuotedValue = $match.Groups.Count -gt 3 -and $match.Groups[3].Success
             $isCodeReference = -not $isQuotedValue -and $item.File.Extension -in $codeReferenceExtensions -and $dotCount -eq 1 -and $value -match '^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*$'

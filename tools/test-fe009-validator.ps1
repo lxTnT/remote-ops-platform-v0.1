@@ -257,6 +257,10 @@ try {
     foreach ($requiredSourceFile in @('source-tree/backend/tests/test_local_auth.py', 'source-tree/gateway/tests/test_worker.py', 'source-tree/frontend/src/components/AdminUsers.test.ts')) {
         if (-not (Test-Path -LiteralPath (Join-Path $sourceTreeDir $requiredSourceFile) -PathType Leaf)) { throw "real source tree fixture omitted required test file: $requiredSourceFile" }
     }
+    # A multiline resolver reference must not be mistaken for a hardcoded
+    # secret merely because the bare-scan capture stops at its first comma.
+    $multilineResolverFixture = Join-Path $sourceTreeDir 'source-tree/gateway/tests/test_multiline_resolver_reference.py'
+    [IO.File]::WriteAllText($multilineResolverFixture, ('SECRET = setting(SAFE_PROPERTY,' + [Environment]::NewLine + '    "SAFE_ENV")' + [Environment]::NewLine), $utf8)
     Rebuild-TestZip -Directory $sourceTreeDir -ZipPath $sourceTreeZip
     $sourceTreeResult = Invoke-Validator -ZipPath $sourceTreeZip
     if ($sourceTreeResult.ExitCode -ne 0 -or $sourceTreeResult.Output -notmatch 'RESULT: PASS') { throw "real FE-009A source tree sensitive scan regression failed`n$($sourceTreeResult.Output)" }
@@ -309,6 +313,7 @@ try {
         @{ Name = 'env-dotted-identifier'; File = '.env'; Text = 'TOKEN=abcdefghijklmnop.qrstuvwxyzabcdef' },
         @{ Name = 'json-dotted-identifier'; File = 'config.json'; Text = '{"token":"abcdefghijklmnop.qrstuvwxyzabcdef"}' },
         @{ Name = 'quoted-code-dotted-identifier'; File = 'settings.py'; Text = 'TOKEN = "abcdefghijklmnop.qrstuvwxyzabcdef"' },
+        @{ Name = 'quoted-open-paren'; File = 'settings.py'; Text = 'TOKEN = "abcdefghijklmnop("' },
         @{ Name = 'password-bang'; File = 'Dockerfile'; Text = 'MYSQL_PASSWORD=ProdSecret123456789!' },
         @{ Name = 'test-production-quoted'; File = 'config.json'; Text = '{"secret":"test-production-live-secret-987654"}' },
         @{ Name = 'env-unquoted'; File = '.env.example'; Text = 'MYSQL_PASSWORD=ProdSecret123456789' },
@@ -338,7 +343,7 @@ try {
     Assert-ValidatorFail (Invoke-Validator $decodeZip) 'SENSITIVE_SCAN_DECODE_FAILED' 'non-UTF8 text'
 
     Write-Output 'RESULT: PASS'
-    Write-Output 'CHECK: FE-009C validator r3 positive, root Manifest UTF-8 LF positive/negative, exact docs, wrong-version/duplicate/legacy-entry negatives, sensitive source extensions, UTF-8 decode and provenance gates'
+    Write-Output 'CHECK: FE-009C validator r3 positive, root Manifest UTF-8 LF positive/negative, exact docs, wrong-version/duplicate/legacy-entry negatives, sensitive source extensions including multiline resolver references, UTF-8 decode and provenance gates'
 }
 finally {
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
