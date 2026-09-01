@@ -53,6 +53,11 @@ final class LeaseTransferSocket extends DelegatingGuacamoleSocket
         owner.cancelSocket(this, reason);
     }
 
+    @Override
+    public String transferLeaseId() {
+        return owner.leaseId();
+    }
+
     void sendAbort(LeaseTransferEventBridge.Direction direction, String streamId,
             String reason) {
         String safeReason = reason == null ? "TRANSFER_CANCELLED" : reason;

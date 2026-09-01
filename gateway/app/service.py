@@ -22,6 +22,7 @@ from app.schemas import (
     ExtensionTransferEventRequest,
     Operation,
     TransferPolicyResponse,
+    TransferStatusResponse,
 )
 from app.security import derived_opaque, digest
 from app.store import (
@@ -163,6 +164,10 @@ class ControlPort(Protocol):
     def transfer_policy(
         self, *, lease_id: UUID, launch_reference: str
     ) -> TransferPolicyResponse: ...
+
+    def transfer_status(
+        self, *, lease_id: UUID, launch_reference: str
+    ) -> TransferStatusResponse: ...
 
 
 def _opaque(settings: Settings, label: str) -> str:
@@ -374,6 +379,38 @@ class GatewayService:
         if ticket.state == TicketState.CONSUMED and browser.active:
             return "ACTIVE"
         return "EXPIRED"
+
+    def extension_transfer_status(
+        self, *, raw_ticket: str, browser_session: str
+    ) -> TransferStatusResponse:
+        """Resolve the current launch and fetch an uncached transfer fence."""
+
+        _ticket, _session, launch = self._extension_context(
+            raw_ticket=raw_ticket,
+            browser_session=browser_session,
+            allow_revoked_ticket=True,
+        )
+        transfer_status = getattr(self.control, "transfer_status", None)
+        if transfer_status is None:
+            raise GatewayError(
+                "CONTROL_API_VERSION_MISMATCH",
+                "Control API transfer status is unavailable",
+                503,
+            )
+        status = transfer_status(
+            lease_id=launch.lease_id,
+            launch_reference=launch.launch_reference,
+        )
+        if not isinstance(status, TransferStatusResponse):
+            try:
+                status = TransferStatusResponse.model_validate(status)
+            except Exception as exc:
+                raise GatewayError(
+                    "CONTROL_API_VERSION_MISMATCH",
+                    "Control API transfer status is invalid",
+                    503,
+                ) from exc
+        return status
 
     def _check_browser_origin(self, origin: str | None) -> None:
         allowed = {str(item).rstrip("/") for item in self.settings.browser_allowed_origins}

@@ -46,6 +46,7 @@ def _create_tables() -> None:
             "file_transfer_settings",
             sa.Column("id", sa.String(length=16), nullable=False),
             sa.Column("kill_switch_enabled", sa.Boolean(), nullable=False, server_default="0"),
+            sa.Column("state_version", sa.BigInteger(), nullable=False, server_default="0"),
             sa.Column("updated_by", UUIDBinary(), nullable=True),
             sa.Column("updated_at", _datetime(), nullable=False, server_default=_now_default()),
             sa.ForeignKeyConstraint(
@@ -54,6 +55,11 @@ def _create_tables() -> None:
             sa.PrimaryKeyConstraint("id", name="pk_file_transfer_settings"),
             mysql_engine="InnoDB",
             mysql_charset="utf8mb4",
+        )
+    else:
+        _add_column_if_missing(
+            "file_transfer_settings",
+            sa.Column("state_version", sa.BigInteger(), nullable=False, server_default="0"),
         )
     if not inspector.has_table("file_transfer_records"):
         op.create_table(
@@ -180,14 +186,14 @@ def upgrade() -> None:
         bind.execute(
             sa.text(
                 "INSERT IGNORE INTO file_transfer_settings "
-                "(id, kill_switch_enabled) VALUES ('global', 0)"
+                "(id, kill_switch_enabled, state_version) VALUES ('global', 0, 0)"
             )
         )
     else:
         bind.execute(
             sa.text(
                 "INSERT OR IGNORE INTO file_transfer_settings "
-                "(id, kill_switch_enabled) VALUES ('global', 0)"
+                "(id, kill_switch_enabled, state_version) VALUES ('global', 0, 0)"
             )
         )
 
@@ -196,4 +202,29 @@ def downgrade() -> None:
     # Compatibility rollback must not discard transfer audit, lease snapshots,
     # or kill-switch state.  Older binaries ignore these additive columns and
     # keep file transfer disabled through their existing configuration.
-    return
+    # This compatibility downgrade intentionally keeps the additive transfer
+    # tables, audit/outbox rows and lease directory references.  Older
+    # binaries do not understand the columns, so force both the global and
+    # per-lease/environment admission flags closed before handing control
+    # back.  No destructive DROP is allowed here.
+    bind = op.get_bind()
+    for table, columns in (
+        ("remote_environments", ("file_upload_enabled", "file_download_enabled")),
+        ("workspace_leases", ("file_upload_enabled", "file_download_enabled")),
+    ):
+        if sa.inspect(bind).has_table(table):
+            existing = {item["name"] for item in sa.inspect(bind).get_columns(table)}
+            present = [column for column in columns if column in existing]
+            if present:
+                bind.execute(
+                    sa.text(
+                        "UPDATE " + table + " SET " +
+                        ", ".join(column + " = 0" for column in present)
+                    )
+                )
+    if sa.inspect(bind).has_table("file_transfer_settings"):
+        bind.execute(
+            sa.text(
+                "UPDATE file_transfer_settings SET kill_switch_enabled = 1"
+            )
+        )

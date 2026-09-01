@@ -926,7 +926,8 @@ onBeforeUnmount(() => {
             活动传输 {{ transferSettings.active_transfer_count }} 个
           </span>
           <span class="source-state">
-            最后修改：{{ formatDate(transferSettings.updated_at) }}
+            最后修改：{{ transferSettings.updated_by_name }} ·
+            {{ formatDate(transferSettings.updated_at) }}
           </span>
         </div>
         <button

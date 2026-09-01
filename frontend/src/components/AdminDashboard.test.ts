@@ -133,6 +133,32 @@ describe('AdminDashboard', () => {
     ).toBeDefined()
   })
 
+  it('shows the redacted last editor for the file-transfer kill switch', async () => {
+    const api = apiWith({
+      getFileTransferSettings: vi.fn().mockResolvedValue({
+        kill_switch_enabled: false,
+        state_version: 7,
+        state_available: true,
+        updated_by: 'admin-redacted',
+        updated_by_name: '脱敏管理员',
+        updated_at: '2026-09-01T00:00:00Z',
+        active_transfer_count: 0,
+        freshness: {
+          state: 'FRESH',
+          last_successful_refresh_at: '2026-09-01T00:00:00Z',
+          age_seconds: 0,
+          max_age_seconds: 900,
+        },
+      }),
+    })
+    const wrapper = mount(AdminDashboard, { props: { api, user: admin } })
+    await flushPromises()
+
+    const panel = wrapper.get('[data-testid="file-transfer-settings"]')
+    expect(panel.text()).toContain('最后修改：脱敏管理员')
+    expect(panel.text()).toContain('2026年9月1日')
+  })
+
   it('sends readable filter selections as controlled query parameters and resets pagination', async () => {
     const listAdminWorkspaceLeases = vi
       .fn()

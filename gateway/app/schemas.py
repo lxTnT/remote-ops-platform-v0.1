@@ -142,6 +142,22 @@ class TransferPolicyResponse(StrictModel):
     file_transfer_kill_switch_enabled: bool
 
 
+class TransferStatusResponse(StrictModel):
+    """Versioned live transfer admission state from the control API."""
+
+    contract_version: Literal["v1"]
+    kill_switch_enabled: bool
+    state_version: int = Field(ge=0, le=(1 << 63) - 1)
+    lease_transfer_allowed: bool
+    lease_status: Literal["LEASED", "IN_USE", "DISCONNECTED"]
+    reason_code: str = Field(
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Z0-9][A-Z0-9_]{0,63}$",
+    )
+    observed_at: datetime
+
+
 class ExtensionEventRequest(StrictModel):
     """Lifecycle event envelope accepted from the production extension."""
 
@@ -185,3 +201,7 @@ class ExtensionSessionStatusRequest(StrictModel):
 
 class ExtensionSessionStatusResponse(StrictModel):
     status: Literal["ACTIVE", "REVOKED", "EXPIRED"]
+
+
+class ExtensionTransferStatusResponse(TransferStatusResponse):
+    """Live status returned to the production extension without caching."""

@@ -265,8 +265,10 @@ export interface WorkspaceLease {
 
 export interface FileTransferSettings {
   kill_switch_enabled: boolean
+  state_version: number
   state_available: boolean
   updated_by: string | null
+  updated_by_name: string
   updated_at: string | null
   active_transfer_count: number
   freshness: ApiFreshness

@@ -1,0 +1,144 @@
+package org.apache.guacamole.remoteops;
+
+import java.time.Instant;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * Bounded live transfer-status poller for one authenticated lease tunnel.
+ *
+ * <p>The poller owns no RDP lifecycle.  A failed/expired status only fences
+ * the corresponding transfer registry entry and asks its active file streams
+ * to abort.  The tunnel remains available for a status or reconnect action.</p>
+ */
+final class LeaseTransferStatusMonitor implements AutoCloseable {
+
+    private static final Logger LOGGER =
+            LoggerFactory.getLogger(LeaseTransferStatusMonitor.class);
+    private static final long MIN_FRESHNESS_MILLIS = 30_000L;
+
+    interface StatusSource {
+        TransferStatus fetch() throws Exception;
+    }
+
+    private final String leaseId;
+    private final StatusSource source;
+    private final ScheduledExecutorService executor;
+    private final long intervalMillis;
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final Object lifecycleLock = new Object();
+    private boolean started;
+    private volatile ScheduledFuture<?> future;
+
+    LeaseTransferStatusMonitor(String leaseId, ExtensionGateway gateway,
+            String ticket, String browserSession, ScheduledExecutorService executor,
+            long intervalMillis) {
+        this(leaseId, new GatewayStatusSource(gateway, ticket, browserSession), executor,
+                intervalMillis);
+    }
+
+    LeaseTransferStatusMonitor(String leaseId, StatusSource source,
+            ScheduledExecutorService executor, long intervalMillis) {
+        if (leaseId == null || leaseId.trim().isEmpty() || source == null || executor == null
+                || intervalMillis <= 0)
+            throw new IllegalArgumentException("transfer status monitor configuration is invalid");
+        this.leaseId = leaseId;
+        this.source = source;
+        this.executor = executor;
+        this.intervalMillis = intervalMillis;
+    }
+
+    void start() {
+        synchronized (lifecycleLock) {
+            // A protocol can decorate more than one Guacamole socket for a
+            // shared connection.  One monitor per protocol keeps polling
+            // bounded and avoids duplicate cancellation races.
+            if (closed.get() || started)
+                return;
+            started = true;
+        }
+        // The first check is synchronous: a stream must not be admitted while
+        // the initial redeem snapshot is already stale or revoked.
+        checkOnce();
+        synchronized (lifecycleLock) {
+            if (closed.get())
+                return;
+            try {
+                future = executor.scheduleWithFixedDelay(new Runnable() {
+                    @Override
+                    public void run() {
+                        checkOnce();
+                    }
+                }, intervalMillis, intervalMillis, TimeUnit.MILLISECONDS);
+            }
+            catch (RuntimeException failure) {
+                // A rejected scheduler is equivalent to an unavailable
+                // control status source.  Fence only this lease and keep the
+                // RDP tunnel alive instead of failing connection setup.
+                LeaseTransferRegistry.disableLease(leaseId, "TRANSFER_STATUS_UNAVAILABLE");
+            }
+        }
+    }
+
+    private void checkOnce() {
+        if (closed.get())
+            return;
+        try {
+            TransferStatus status = source.fetch();
+            if (!fresh(status)) {
+                throw new IllegalStateException("transfer status is stale");
+            }
+            LeaseTransferRegistry.applyTransferStatus(leaseId, status);
+        }
+        catch (Exception failure) {
+            // Status failure is a transfer-only fail-closed condition.  The
+            // registry targets this lease and never closes its RDP socket.
+            LOGGER.warn("REMOTE_OPS_TRANSFER_STATUS_FAILED reason=STATUS_UNAVAILABLE");
+            LeaseTransferRegistry.disableLease(leaseId, "TRANSFER_STATUS_UNAVAILABLE");
+        }
+    }
+
+    private static boolean fresh(TransferStatus status) {
+        if (status == null || status.getObservedAt() == null)
+            return false;
+        long age = java.time.Duration.between(status.getObservedAt(), Instant.now()).toMillis();
+        return age >= 0L && age <= MIN_FRESHNESS_MILLIS;
+    }
+
+    @Override
+    public void close() {
+        ScheduledFuture<?> current;
+        synchronized (lifecycleLock) {
+            if (!closed.compareAndSet(false, true))
+                return;
+            current = future;
+            future = null;
+        }
+        if (current != null)
+            current.cancel(false);
+    }
+
+    private static final class GatewayStatusSource implements StatusSource {
+        private final ExtensionGateway gateway;
+        private final String ticket;
+        private final String browserSession;
+
+        private GatewayStatusSource(ExtensionGateway gateway, String ticket,
+                String browserSession) {
+            if (gateway == null || ticket == null || browserSession == null)
+                throw new IllegalArgumentException("transfer status gateway arguments are required");
+            this.gateway = gateway;
+            this.ticket = ticket;
+            this.browserSession = browserSession;
+        }
+
+        @Override
+        public TransferStatus fetch() throws Exception {
+            return gateway.transferStatus(ticket, browserSession);
+        }
+    }
+}

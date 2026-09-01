@@ -56,4 +56,12 @@ public class JsonCodecTest {
             }
         }
     }
+
+    @Test
+    public void parsesIntegerStateFenceOnlyThroughTransferStatusEnvelope() {
+        Map<String, String> values = JsonCodec.parseScalarObjectWithIntegers(
+                "{\"state_version\":7,\"enabled\":false}");
+        Assert.assertEquals("7", values.get("state_version"));
+        Assert.assertEquals("false", values.get("enabled"));
+    }
 }

@@ -24,6 +24,7 @@ from app.db.base import Base
 from app.db.models import (
     AuditLog,
     EnvironmentType,
+    FileTransferSetting,
     GuacamoleLaunchClaim,
     GuacamoleLaunchIntent,
     GuacamoleLaunchIntentStatus,
@@ -55,6 +56,7 @@ from app.proxmox.provider import (
 )
 from app.workspaces.reuse import (
     DIRECTORY_CLEANUP_FAILED,
+    DIRECTORY_NOT_REQUIRED,
     FILE_TRANSFER_DISABLED_NO_DIRECTORY,
     LeaseDirectoryCleanupResult,
     NoopLeaseDirectoryCleaner,
@@ -168,6 +170,29 @@ def _client(
     if proxmox_provider is not None:
         application.dependency_overrides[get_proxmox_provider] = lambda: proxmox_provider
     return TestClient(application)
+
+
+def test_file_transfer_settings_exposes_redacted_editor_name(workspace_db) -> None:
+    operator, admin, _environment, _instance, _ = _seed(workspace_db)
+    with workspace_db() as session:
+        session.add(
+            FileTransferSetting(
+                id="global",
+                kill_switch_enabled=False,
+                state_version=4,
+                updated_by=admin.id,
+            )
+        )
+        session.commit()
+
+    client = _client(workspace_db, user=operator, admin=admin)
+    response = client.get("/api/v1/file-transfer/settings")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["state_version"] == 4
+    assert body["updated_by"] == str(admin.id)
+    assert body["updated_by_name"] == "脱敏管理员"
 
 
 class _SequencedProxmoxProvider:
@@ -2295,40 +2320,75 @@ def test_release_directory_cleanup_failure_is_fail_closed(workspace_db, raises: 
 
 
 def test_noop_directory_cleaner_proves_disabled_without_configured_root() -> None:
-    result = NoopLeaseDirectoryCleaner(file_transfer_enabled=False).cleanup(uuid.uuid4())
+    result = NoopLeaseDirectoryCleaner(
+        file_transfer_enabled=False,
+        directory_name_for_lease=lambda _lease_id: None,
+        lease_requires_directory=lambda _lease_id: False,
+    ).cleanup(uuid.uuid4())
 
     assert result.success is True
-    assert result.reason_code == FILE_TRANSFER_DISABLED_NO_DIRECTORY
+    assert result.reason_code == DIRECTORY_NOT_REQUIRED
     assert result.performed is False
 
 
-def test_noop_directory_cleaner_proves_exact_path_absent_without_creating_root(tmp_path) -> None:
+def test_noop_directory_cleaner_rejects_missing_transfer_root(tmp_path) -> None:
     root = tmp_path / "transfer-root"
     result = NoopLeaseDirectoryCleaner(
         file_transfer_enabled=False,
         directory_root=str(root),
+        directory_name_for_lease=lambda _lease_id: "opaque-directory-name-00000001",
+        lease_requires_directory=lambda _lease_id: True,
+    ).cleanup(uuid.uuid4())
+
+    assert result.success is False
+    assert result.reason_code == DIRECTORY_CLEANUP_FAILED
+    assert result.performed is False
+    assert not root.exists()
+
+
+def test_noop_directory_cleaner_proves_opaque_path_absent_without_mutating_root(tmp_path) -> None:
+    root = tmp_path / "transfer-root"
+    root.mkdir()
+    result = NoopLeaseDirectoryCleaner(
+        file_transfer_enabled=False,
+        directory_root=str(root),
+        directory_name_for_lease=lambda _lease_id: "opaque-directory-name-00000001",
+        lease_requires_directory=lambda _lease_id: True,
     ).cleanup(uuid.uuid4())
 
     assert result.success is True
     assert result.reason_code == FILE_TRANSFER_DISABLED_NO_DIRECTORY
     assert result.performed is False
-    assert not root.exists()
+    assert not (root / "opaque-directory-name-00000001").exists()
 
 
 def test_noop_directory_cleaner_rejects_existing_exact_lease_directory(tmp_path) -> None:
     lease_id = uuid.uuid4()
-    lease_directory = tmp_path / str(lease_id)
+    directory_name = "opaque-directory-name-00000001"
+    lease_directory = tmp_path / directory_name
     lease_directory.mkdir()
 
     result = NoopLeaseDirectoryCleaner(
         file_transfer_enabled=False,
         directory_root=str(tmp_path),
+        directory_name_for_lease=lambda _lease_id: directory_name,
+        lease_requires_directory=lambda _lease_id: True,
     ).cleanup(lease_id)
 
     assert result.success is False
     assert result.reason_code == DIRECTORY_CLEANUP_FAILED
     assert result.performed is False
     assert lease_directory.is_dir()
+
+
+def test_noop_directory_cleaner_never_derives_path_from_lease_uuid(tmp_path) -> None:
+    result = NoopLeaseDirectoryCleaner(
+        file_transfer_enabled=False,
+        directory_root=str(tmp_path),
+    ).cleanup(uuid.uuid4())
+
+    assert result.success is False
+    assert result.reason_code == DIRECTORY_CLEANUP_FAILED
 
 
 def test_noop_directory_cleaner_rejects_enabled_transfer_without_real_cleaner() -> None:

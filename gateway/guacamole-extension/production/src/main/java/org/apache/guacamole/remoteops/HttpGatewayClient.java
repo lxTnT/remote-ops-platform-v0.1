@@ -110,6 +110,35 @@ public final class HttpGatewayClient implements ExtensionGateway {
     }
 
     @Override
+    public TransferStatus transferStatus(String ticket, String browserSession) throws Exception {
+        String body = JsonCodec.object(
+                "browser_ticket", require(ticket, "ticket"),
+                "browser_session", require(browserSession, "browser session"));
+        Map<String, String> response = JsonCodec.parseScalarObjectWithIntegers(
+                postRaw("/v1/extension/transfer-status", body));
+        requireExactKeys(response, "contract_version", "kill_switch_enabled", "state_version",
+                "lease_transfer_allowed", "lease_status", "reason_code", "observed_at");
+        if (!"v1".equals(response.get("contract_version")))
+            throw new IllegalArgumentException("Gateway transfer status version is invalid");
+        boolean killSwitch = booleanField(response, "kill_switch_enabled");
+        boolean leaseAllowed = booleanField(response, "lease_transfer_allowed");
+        long stateVersion;
+        try {
+            stateVersion = Long.parseLong(require(response.get("state_version"), "state version"));
+        }
+        catch (NumberFormatException exception) {
+            throw new IllegalArgumentException("Gateway transfer state version is invalid", exception);
+        }
+        if (stateVersion < 0)
+            throw new IllegalArgumentException("Gateway transfer state version is invalid");
+        String leaseStatus = require(response.get("lease_status"), "lease status");
+        String reasonCode = require(response.get("reason_code"), "reason code");
+        Instant observedAt = Instant.parse(require(response.get("observed_at"), "observed time"));
+        return new TransferStatus(killSwitch, stateVersion, leaseAllowed,
+                leaseStatus, reasonCode, observedAt);
+    }
+
+    @Override
     public void sendEvent(
             String ticket,
             String browserSession,

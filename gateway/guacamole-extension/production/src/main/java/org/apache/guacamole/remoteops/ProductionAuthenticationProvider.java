@@ -30,6 +30,7 @@ public final class ProductionAuthenticationProvider extends AbstractAuthenticati
     private final ConnectionCatalog catalog;
     private final String ticketCookieName;
     private final String sessionCookieName;
+    private final int transferStatusPollMillis;
 
     /** Guacamole extension manifest constructor. */
     public ProductionAuthenticationProvider() {
@@ -46,6 +47,8 @@ public final class ProductionAuthenticationProvider extends AbstractAuthenticati
                 ? RuntimeSettings.DEFAULT_TICKET_COOKIE : runtime.getTicketCookieName();
         sessionCookieName = runtime == null
                 ? RuntimeSettings.DEFAULT_SESSION_COOKIE : runtime.getSessionCookieName();
+        transferStatusPollMillis = runtime == null
+                ? 2000 : runtime.getTransferStatusPollMillis();
     }
 
     /** Injectable constructor used by local contract tests. */
@@ -61,6 +64,7 @@ public final class ProductionAuthenticationProvider extends AbstractAuthenticati
         this.catalog = catalog;
         this.ticketCookieName = ticketCookieName;
         this.sessionCookieName = sessionCookieName;
+        this.transferStatusPollMillis = 2000;
     }
 
     @Override
@@ -114,8 +118,8 @@ public final class ProductionAuthenticationProvider extends AbstractAuthenticati
             final String operatorId = authenticatedUser.getIdentifier();
             final UUID leaseId = resolved.result.getLeaseId();
             final boolean killSwitch = resolved.result.isKillSwitchEnabled();
-            if (killSwitch)
-                LeaseTransferRegistry.setTransfersEnabled(false);
+            final boolean policyEnabled = policy.isUploadEnabled() || policy.isDownloadEnabled();
+            LeaseTransferRegistry.initializeLease(leaseId.toString(), !killSwitch && policyEnabled);
             return new LeaseTransferUserContext(
                     this,
                     user,
@@ -124,14 +128,33 @@ public final class ProductionAuthenticationProvider extends AbstractAuthenticati
                             connectionIdentifier,
                             resolved.configuration,
                             guacamoleSessionId -> {
-                                if (!killSwitch)
-                                    LeaseTransferRegistry.setTransfersEnabled(true);
+                                LeaseTransferPathResolver pathResolver = null;
+                                if (policy.getDrivePath() != null) {
+                                    try {
+                                        pathResolver = LeaseTransferPathResolver.fromDrivePath(
+                                                policy.getDrivePath());
+                                    }
+                                    catch (IllegalArgumentException ignored) {
+                                        // Keep RDP available.  Each own file
+                                        // stream will fail closed on path proof.
+                                        pathResolver = LeaseTransferPathResolver.unavailable();
+                                    }
+                                }
+                                LeaseTransferStatusMonitor monitor =
+                                        new LeaseTransferStatusMonitor(
+                                                leaseId.toString(), gateway, ticket,
+                                                browserSession,
+                                                ProductionTunnelEventListener
+                                                        .transferStatusExecutor(),
+                                                transferStatusPollMillis);
                                 return new LeaseTransferProtocol(
                                         policy,
                                         new LeaseTransferEventBridge(
                                                 gateway, ticket, browserSession, guacamoleSessionId),
                                         leaseId.toString(),
-                                        operatorId);
+                                        operatorId,
+                                        pathResolver,
+                                        monitor);
                             }));
         }
         catch (Exception ignored) {

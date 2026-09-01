@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import secrets
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
@@ -53,6 +53,7 @@ from app.proxmox.service import refresh_workspace_instance
 from app.workspaces.file_transfer import (
     DRIVE_NAME,
     GLOBAL_SETTING_ID,
+    MAX_TRANSFER_STATE_VERSION,
     derive_policy_label,
     policy_path_for_lease,
 )
@@ -488,6 +489,8 @@ class GuacamoleTransferPolicyRequest(ApiModel):
 
 
 class GuacamoleTransferPolicyResponse(ApiModel):
+    model_config = ConfigDict(extra="forbid")
+
     file_upload_enabled: bool
     file_download_enabled: bool
     file_transfer_label: str
@@ -495,6 +498,24 @@ class GuacamoleTransferPolicyResponse(ApiModel):
     file_transfer_drive_path: str | None
     file_transfer_create_drive_path: bool
     file_transfer_kill_switch_enabled: bool
+
+
+class GuacamoleTransferStatusResponse(ApiModel):
+    """Versioned server-to-server transfer admission status."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    contract_version: Literal["v1"] = "v1"
+    kill_switch_enabled: bool
+    state_version: int = Field(ge=0, le=MAX_TRANSFER_STATE_VERSION)
+    lease_transfer_allowed: bool
+    lease_status: WorkspaceLeaseStatus
+    reason_code: str = Field(
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Z0-9][A-Z0-9_]{0,63}$",
+    )
+    observed_at: datetime
 
 
 class GuacamoleCommitRequest(ApiModel):
@@ -1378,10 +1399,10 @@ def guacamole_transfer_policy(
             GuacamoleLaunchIntent.launch_reference == payload.launch_reference,
         )
     )
-    if intent is None or lease.status in {
-        WorkspaceLeaseStatus.RELEASED,
-        WorkspaceLeaseStatus.EXPIRED,
-        WorkspaceLeaseStatus.FORCE_RELEASED,
+    if intent is None or lease.status not in {
+        WorkspaceLeaseStatus.LEASED,
+        WorkspaceLeaseStatus.IN_USE,
+        WorkspaceLeaseStatus.DISCONNECTED,
     }:
         raise AppError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", status_code=409)
     upload = bool(lease.file_upload_enabled)
@@ -1400,6 +1421,80 @@ def guacamole_transfer_policy(
     )
     _no_store(response)
     return return_model
+
+
+@router.post(
+    "/guacamole/transfer-status",
+    response_model=GuacamoleTransferStatusResponse,
+    dependencies=[Depends(require_guacamole_control)],
+)
+def guacamole_transfer_status(
+    payload: GuacamoleTransferPolicyRequest,
+    response: Response,
+    session: DBSession,
+) -> GuacamoleTransferStatusResponse:
+    """Return the current, versioned transfer gate for one live launch."""
+
+    lease = session.scalar(
+        select(WorkspaceLease).where(WorkspaceLease.id == payload.lease_id)
+    )
+    if lease is None:
+        raise AppError("LEASE_NOT_FOUND", "Workspace lease not found", status_code=404)
+    intent = session.scalar(
+        select(GuacamoleLaunchIntent.id).where(
+            GuacamoleLaunchIntent.lease_id == lease.id,
+            GuacamoleLaunchIntent.launch_reference == payload.launch_reference,
+        )
+    )
+    if intent is None or lease.status not in {
+        WorkspaceLeaseStatus.LEASED,
+        WorkspaceLeaseStatus.IN_USE,
+        WorkspaceLeaseStatus.DISCONNECTED,
+    }:
+        raise AppError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", status_code=409)
+
+    setting = session.get(FileTransferSetting, GLOBAL_SETTING_ID)
+    now = datetime.now(timezone.utc)
+    if setting is None:
+        state_version = 0
+        kill_switch_enabled = True
+        allowed = False
+        reason_code = "GLOBAL_TRANSFER_STATE_UNAVAILABLE"
+    else:
+        try:
+            state_version = int(setting.state_version)
+        except (TypeError, ValueError, OverflowError):
+            state_version = 0
+            kill_switch_enabled = True
+            allowed = False
+            reason_code = "GLOBAL_TRANSFER_STATE_UNAVAILABLE"
+        else:
+            kill_switch_enabled = bool(setting.kill_switch_enabled)
+            if state_version < 0 or state_version > MAX_TRANSFER_STATE_VERSION:
+                state_version = 0
+                kill_switch_enabled = True
+                allowed = False
+                reason_code = "GLOBAL_TRANSFER_STATE_UNAVAILABLE"
+            elif kill_switch_enabled:
+                allowed = False
+                reason_code = "GLOBAL_TRANSFER_DISABLED"
+            elif not (lease.file_upload_enabled or lease.file_download_enabled):
+                allowed = False
+                reason_code = "FILE_TRANSFER_NOT_ENABLED"
+            else:
+                allowed = True
+                reason_code = "OK"
+    result = GuacamoleTransferStatusResponse(
+        contract_version="v1",
+        kill_switch_enabled=kill_switch_enabled,
+        state_version=state_version,
+        lease_transfer_allowed=allowed,
+        lease_status=lease.status,
+        reason_code=reason_code,
+        observed_at=now,
+    )
+    _no_store(response)
+    return result
 
 
 @router.post(

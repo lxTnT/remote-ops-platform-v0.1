@@ -40,8 +40,10 @@ class FileTransferSettingResponse(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     kill_switch_enabled: bool
+    state_version: int
     state_available: bool
     updated_by: UUID | None
+    updated_by_name: str
     updated_at: datetime | None
     active_transfer_count: int
     freshness: ApiFreshness
@@ -108,6 +110,32 @@ def _service(session: Session) -> FileTransferService:
         transfer_root=settings.file_transfer_directory_root,
         volume_limit_ratio=settings.file_transfer_volume_limit_ratio,
         host_min_free_bytes=settings.file_transfer_host_min_free_bytes,
+    )
+
+
+def _updated_by_name(session: Session, setting: FileTransferSetting | None) -> str:
+    """Return a safe display label without leaking an actor UUID."""
+
+    if setting is None or setting.updated_by is None:
+        return "系统"
+    actor = session.get(User, setting.updated_by)
+    return actor.name if actor is not None and actor.name.strip() else "未知"
+
+
+def _settings_response(
+    session: Session,
+    setting: FileTransferSetting | None,
+    active_count: int,
+) -> FileTransferSettingResponse:
+    return FileTransferSettingResponse(
+        kill_switch_enabled=bool(setting.kill_switch_enabled) if setting else True,
+        state_version=int(setting.state_version) if setting else 0,
+        state_available=setting is not None,
+        updated_by=setting.updated_by if setting else None,
+        updated_by_name=_updated_by_name(session, setting),
+        updated_at=setting.updated_at if setting else None,
+        active_transfer_count=active_count,
+        freshness=api_freshness(setting.updated_at if setting else None),
     )
 
 
@@ -192,14 +220,7 @@ def get_file_transfer_settings(
         or 0
     )
     _no_store(response)
-    return FileTransferSettingResponse(
-        kill_switch_enabled=bool(setting.kill_switch_enabled) if setting else True,
-        state_available=setting is not None,
-        updated_by=setting.updated_by if setting else None,
-        updated_at=setting.updated_at if setting else None,
-        active_transfer_count=active_count,
-        freshness=api_freshness(setting.updated_at if setting else None),
-    )
+    return _settings_response(session, setting, active_count)
 
 
 @router.patch("/file-transfer/settings", response_model=FileTransferSettingResponse)
@@ -236,14 +257,7 @@ def update_file_transfer_settings(
         )
         or 0
     )
-    return FileTransferSettingResponse(
-        kill_switch_enabled=bool(setting.kill_switch_enabled),
-        state_available=True,
-        updated_by=setting.updated_by,
-        updated_at=setting.updated_at,
-        active_transfer_count=active_count,
-        freshness=api_freshness(setting.updated_at),
-    )
+    return _settings_response(session, setting, active_count)
 
 
 @router.get("/leases/{lease_id}/file-transfers", response_model=list[FileTransferRecordResponse])

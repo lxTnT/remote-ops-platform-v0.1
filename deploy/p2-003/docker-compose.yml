@@ -476,6 +476,10 @@ services:
     # copies the read-only inputs into a private temporary directory and drops
     # privileges before invoking the official entrypoint.
     user: "0:0"
+    # The entrypoint drops to the unprivileged guacamole user.  Keep the
+    # shared transfer volume read-only here while granting only the group
+    # needed to stat/read the opaque lease directory.
+    group_add: ["1000"]
     entrypoint: ["/bin/bash", "/run/remote-ops/guacamole-entrypoint.sh"]
     environment:
       GUACD_HOSTNAME: guacd
@@ -491,10 +495,12 @@ services:
       REMOTE_OPS_TICKET_COOKIE_NAME: remote_ops_guacamole_ticket
       REMOTE_OPS_SESSION_COOKIE_NAME: remote_ops_browser_session
       REMOTE_OPS_SESSION_STATUS_POLL_MILLIS: ${GUACAMOLE_SESSION_STATUS_POLL_MILLIS:-2000}
+      REMOTE_OPS_TRANSFER_STATUS_POLL_MILLIS: ${GUACAMOLE_TRANSFER_STATUS_POLL_MILLIS:-2000}
     secrets: [guac_db_password, extension_key, gateway_tls_ca, guac_connection_catalog]
     volumes:
       - ${GUACAMOLE_ENTRYPOINT_HOST_PATH:?set GUACAMOLE_ENTRYPOINT_HOST_PATH}:/run/remote-ops/guacamole-entrypoint.sh:ro
       - ${GUACAMOLE_EXTENSION_JAR_HOST_PATH:?set GUACAMOLE_EXTENSION_JAR_HOST_PATH}:/etc/guacamole/extensions/remote-ops-guacamole.jar:ro
+      - guac-transfer:/transfer:ro
     networks: [guac-backend, operator-ingress, guac-extension-control]
     depends_on:
       guac-db-init: {condition: service_completed_successfully}

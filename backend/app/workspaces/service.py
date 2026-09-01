@@ -982,12 +982,22 @@ def acquire_lease(
             started_at=now,
             expected_end_at=now + timedelta(minutes=minutes),
             last_activity_at=now,
-            # Freeze the environment policy at acquisition time.  The
-            # directory component is opaque and is never a host path or a
-            # browser-visible identifier.
-            file_upload_enabled=bool(environment.file_upload_enabled),
-            file_download_enabled=bool(environment.file_download_enabled),
-            transfer_directory_name=new_lease_directory_name(),
+            # Freeze only the policy that is actually enabled by the runtime.
+            # An environment may retain its per-direction preference while
+            # the formal transfer subsystem is disabled; such leases must not
+            # acquire a directory reference that the release path cannot
+            # prove or clean.  A non-null directory name therefore always
+            # means that the transfer runtime was enabled at acquisition.
+            file_upload_enabled=bool(settings.file_transfer_enabled)
+            and bool(environment.file_upload_enabled),
+            file_download_enabled=bool(settings.file_transfer_enabled)
+            and bool(environment.file_download_enabled),
+            transfer_directory_name=(
+                new_lease_directory_name()
+                if settings.file_transfer_enabled
+                and (environment.file_upload_enabled or environment.file_download_enabled)
+                else None
+            ),
         )
         _ensure_release_binding_fingerprint(
             session,

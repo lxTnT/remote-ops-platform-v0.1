@@ -678,6 +678,12 @@ class FileTransferSetting(Base):
     kill_switch_enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="0"
     )
+    # A durable fence for extension status polling.  It is incremented for
+    # every explicit administrator write, including an idempotent write of
+    # the same value, so an old response can never reopen transfers.
+    state_version: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
     updated_by: Mapped[uuid.UUID | None] = mapped_column(
         UUIDBinary(), ForeignKey("users.id", name="fk_file_transfer_settings_updated_by")
     )

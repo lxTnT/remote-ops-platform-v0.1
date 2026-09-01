@@ -11,10 +11,18 @@ from urllib.parse import urljoin
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import UUID
 
+from pydantic import ValidationError
+
 from app.canonical import canonical_json_bytes
 from app.config import Settings
 from app.errors import GatewayError
-from app.schemas import AuthorizeResponse, CommitResponse, Operation, TransferPolicyResponse
+from app.schemas import (
+    AuthorizeResponse,
+    CommitResponse,
+    Operation,
+    TransferPolicyResponse,
+    TransferStatusResponse,
+)
 
 
 @dataclass(frozen=True)
@@ -157,6 +165,45 @@ class ControlClient:
                 503,
             )
         return TransferPolicyResponse.model_validate(body)
+
+    def transfer_status(
+        self, *, lease_id: UUID, launch_reference: str
+    ) -> TransferStatusResponse:
+        body = self._json(
+            "/api/v1/guacamole/transfer-status",
+            {"lease_id": str(lease_id), "launch_reference": launch_reference},
+            key="X-Guacamole-Control-Key",
+        )
+        required = {
+            "contract_version",
+            "kill_switch_enabled",
+            "state_version",
+            "lease_transfer_allowed",
+            "lease_status",
+            "reason_code",
+            "observed_at",
+        }
+        if required != body.keys():
+            raise GatewayError(
+                "CONTROL_API_VERSION_MISMATCH",
+                "Control API transfer status contract is unavailable",
+                503,
+            )
+        try:
+            status = TransferStatusResponse.model_validate(body)
+        except ValidationError as exc:
+            raise GatewayError(
+                "CONTROL_API_VERSION_MISMATCH",
+                "Control API transfer status contract is invalid",
+                503,
+            ) from exc
+        if status.kill_switch_enabled and status.lease_transfer_allowed:
+            raise GatewayError(
+                "CONTROL_API_VERSION_MISMATCH",
+                "Control API transfer status is contradictory",
+                503,
+            )
+        return status
 
     def commit(
         self,

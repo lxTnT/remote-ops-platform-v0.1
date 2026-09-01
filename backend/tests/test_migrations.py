@@ -79,6 +79,10 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
             "file_download_enabled",
             "transfer_directory_name",
         } <= lease_columns
+        transfer_setting_columns = {
+            column["name"] for column in inspect(engine).get_columns("file_transfer_settings")
+        }
+        assert "state_version" in transfer_setting_columns
         environment_columns = {
             column["name"] for column in inspect(engine).get_columns("remote_environments")
         }
@@ -163,6 +167,19 @@ def test_fe009a_downgrade_and_reupgrade_retains_release_fence_data(tmp_path, mon
         )
         connection.execute(
             text(
+                "UPDATE workspace_leases SET file_upload_enabled = 1, "
+                "file_download_enabled = 1 WHERE id = :id"
+            ),
+            {"id": lease_id},
+        )
+        connection.execute(
+            text(
+                "UPDATE file_transfer_settings SET kill_switch_enabled = 0, "
+                "state_version = 9 WHERE id = 'global'"
+            )
+        )
+        connection.execute(
+            text(
                 "INSERT INTO guacamole_revoke_outbox "
                 "(id, lease_id, launch_reference, reason, status, required_for_release, "
                 "release_generation, rearm_count) VALUES "
@@ -205,6 +222,19 @@ def test_fe009a_downgrade_and_reupgrade_retains_release_fence_data(tmp_path, mon
                 {"id": outbox_id},
             ).one()
             assert retained_outbox == (1, 9, 2)
+            assert connection.execute(
+                text(
+                    "SELECT file_upload_enabled, file_download_enabled "
+                    "FROM workspace_leases WHERE id = :id"
+                ),
+                {"id": lease_id},
+            ).one() == (0, 0)
+            assert connection.execute(
+                text(
+                    "SELECT kill_switch_enabled, state_version "
+                    "FROM file_transfer_settings WHERE id = 'global'"
+                )
+            ).one() == (1, 9)
     finally:
         engine.dispose()
 
@@ -230,6 +260,19 @@ def test_fe009a_downgrade_and_reupgrade_retains_release_fence_data(tmp_path, mon
                 ).scalar_one()
                 == 2
             )
+            assert connection.execute(
+                text(
+                    "SELECT file_upload_enabled, file_download_enabled "
+                    "FROM workspace_leases WHERE id = :id"
+                ),
+                {"id": lease_id},
+            ).one() == (0, 0)
+            assert connection.execute(
+                text(
+                    "SELECT kill_switch_enabled, state_version "
+                    "FROM file_transfer_settings WHERE id = 'global'"
+                )
+            ).one() == (1, 9)
     finally:
         engine.dispose()
         get_settings.cache_clear()

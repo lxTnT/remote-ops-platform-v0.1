@@ -71,6 +71,20 @@ final class JsonCodec {
      * arrays, and arbitrary numbers are rejected.
      */
     static Map<String, String> parseScalarObject(String json) {
+        return parseScalarObject(json, false);
+    }
+
+    /**
+     * Parse a flat response which also carries bounded JSON integer fields.
+     * The live transfer-status contract uses a numeric state fence; keep this
+     * opt-in so the older redeem envelope remains string/boolean/null strict.
+     */
+    static Map<String, String> parseScalarObjectWithIntegers(String json) {
+        return parseScalarObject(json, true);
+    }
+
+    private static Map<String, String> parseScalarObject(String json,
+            boolean allowIntegers) {
         if (json == null)
             throw new IllegalArgumentException("JSON is null");
         Cursor cursor = new Cursor(json);
@@ -89,7 +103,7 @@ final class JsonCodec {
             cursor.skipWhitespace();
             cursor.expect(':');
             cursor.skipWhitespace();
-            String value = cursor.scalar();
+            String value = cursor.scalar(allowIntegers);
             if (values.containsKey(key))
                 throw new IllegalArgumentException("duplicate JSON field");
             values.put(key, value);
@@ -193,7 +207,7 @@ final class JsonCodec {
             throw new IllegalArgumentException("unterminated JSON string");
         }
 
-        private String scalar() {
+        private String scalar(boolean allowIntegers) {
             if (peek('"'))
                 return string();
             int start = index;
@@ -203,6 +217,8 @@ final class JsonCodec {
             String value = text.substring(start, index).trim();
             if ("true".equals(value) || "false".equals(value) || "null".equals(value))
                 return "null".equals(value) ? null : value;
+            if (allowIntegers && value.matches("-?(0|[1-9][0-9]*)"))
+                return value;
             throw new IllegalArgumentException("invalid JSON scalar");
         }
 

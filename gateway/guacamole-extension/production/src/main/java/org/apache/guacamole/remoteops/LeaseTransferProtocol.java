@@ -16,6 +16,7 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
 
     private final LeaseTransferInterpreter interpreter;
     private final String leaseId;
+    private final LeaseTransferStatusMonitor statusMonitor;
     private final Set<LeaseTransferSocket> sockets =
             java.util.Collections.newSetFromMap(
                     new ConcurrentHashMap<LeaseTransferSocket, Boolean>());
@@ -25,7 +26,26 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
         this(policy, eventBridge, leaseId, operatorId, System::nanoTime,
                 LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
                 LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
-                LeaseTransferDiagnostics.loggingSink());
+                LeaseTransferDiagnostics.loggingSink(), null, null);
+    }
+
+    public LeaseTransferProtocol(LeaseDrivePolicy policy,
+            LeaseTransferEventBridge eventBridge, String leaseId, String operatorId,
+            LeaseTransferPathResolver pathResolver) {
+        this(policy, eventBridge, leaseId, operatorId, System::nanoTime,
+                LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
+                LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
+                LeaseTransferDiagnostics.loggingSink(), pathResolver, null);
+    }
+
+    LeaseTransferProtocol(LeaseDrivePolicy policy,
+            LeaseTransferEventBridge eventBridge, String leaseId, String operatorId,
+            LeaseTransferPathResolver pathResolver,
+            LeaseTransferStatusMonitor statusMonitor) {
+        this(policy, eventBridge, leaseId, operatorId, System::nanoTime,
+                LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
+                LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
+                LeaseTransferDiagnostics.loggingSink(), pathResolver, statusMonitor);
     }
 
     LeaseTransferProtocol(LeaseDrivePolicy policy,
@@ -33,22 +53,44 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
             LongSupplier clockNanos, int metadataTerminalCapacity,
             long metadataTerminalTtlNanos) {
         this(policy, eventBridge, leaseId, operatorId, clockNanos, metadataTerminalCapacity,
-                metadataTerminalTtlNanos, LeaseTransferDiagnostics.loggingSink());
+                metadataTerminalTtlNanos, LeaseTransferDiagnostics.loggingSink(), null, null);
     }
 
     LeaseTransferProtocol(LeaseDrivePolicy policy,
             LeaseTransferEventBridge eventBridge, String leaseId, String operatorId,
             LongSupplier clockNanos, int metadataTerminalCapacity,
             long metadataTerminalTtlNanos, LeaseTransferDiagnostics.Sink diagnostics) {
+        this(policy, eventBridge, leaseId, operatorId, clockNanos, metadataTerminalCapacity,
+                metadataTerminalTtlNanos, diagnostics, null, null);
+    }
+
+    LeaseTransferProtocol(LeaseDrivePolicy policy,
+            LeaseTransferEventBridge eventBridge, String leaseId, String operatorId,
+            LongSupplier clockNanos, int metadataTerminalCapacity,
+            long metadataTerminalTtlNanos, LeaseTransferDiagnostics.Sink diagnostics,
+            LeaseTransferPathResolver pathResolver) {
+        this(policy, eventBridge, leaseId, operatorId, clockNanos, metadataTerminalCapacity,
+                metadataTerminalTtlNanos, diagnostics, pathResolver, null);
+    }
+
+    LeaseTransferProtocol(LeaseDrivePolicy policy,
+            LeaseTransferEventBridge eventBridge, String leaseId, String operatorId,
+            LongSupplier clockNanos, int metadataTerminalCapacity,
+            long metadataTerminalTtlNanos, LeaseTransferDiagnostics.Sink diagnostics,
+            LeaseTransferPathResolver pathResolver, LeaseTransferStatusMonitor statusMonitor) {
         interpreter = new LeaseTransferInterpreter(policy, eventBridge, leaseId, operatorId,
-                clockNanos, metadataTerminalCapacity, metadataTerminalTtlNanos, diagnostics);
+                clockNanos, metadataTerminalCapacity, metadataTerminalTtlNanos, diagnostics,
+                pathResolver);
         this.leaseId = leaseId;
+        this.statusMonitor = statusMonitor;
     }
 
     GuacamoleSocket decorate(GuacamoleSocket configuredSocket) {
         if (configuredSocket == null)
             throw new IllegalArgumentException("configured socket is required");
         LeaseTransferRegistry.registerActivitySource(this);
+        if (statusMonitor != null)
+            statusMonitor.start();
         LeaseTransferSocket decorated = new LeaseTransferSocket(configuredSocket, this);
         sockets.add(decorated);
         LeaseTransferRegistry.register(decorated);
@@ -73,8 +115,11 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
         interpreter.closeSocket(socket);
         sockets.remove(socket);
         LeaseTransferRegistry.unregister(socket);
-        if (sockets.isEmpty())
+        if (sockets.isEmpty()) {
+            if (statusMonitor != null)
+                statusMonitor.close();
             LeaseTransferRegistry.retireActivitySource(this);
+        }
     }
 
     /** Cancel all transfers on this connection without closing any RDP socket. */
@@ -82,6 +127,10 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
         for (LeaseTransferSocket socket : sockets.toArray(
                 new LeaseTransferSocket[sockets.size()]))
             socket.cancelActive(reason);
+    }
+
+    String leaseId() {
+        return leaseId;
     }
 
     /** Global transfer kill switch; only live decorated tunnel sockets are targeted. */
@@ -96,6 +145,10 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
      */
     static void setGlobalTransfersEnabled(boolean enabled) {
         LeaseTransferRegistry.setTransfersEnabled(enabled);
+    }
+
+    static void applyTransferStatus(String leaseId, TransferStatus status) {
+        LeaseTransferRegistry.applyTransferStatus(leaseId, status);
     }
 
     static int liveSocketCount() {

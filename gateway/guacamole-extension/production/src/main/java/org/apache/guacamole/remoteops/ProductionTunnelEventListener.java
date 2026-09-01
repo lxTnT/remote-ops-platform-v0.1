@@ -34,6 +34,10 @@ public final class ProductionTunnelEventListener implements Listener {
                 }
             });
 
+    static ScheduledExecutorService transferStatusExecutor() {
+        return STATUS_EXECUTOR;
+    }
+
     private final ExtensionGateway gateway;
     private final String ticketCookieName;
     private final String sessionCookieName;

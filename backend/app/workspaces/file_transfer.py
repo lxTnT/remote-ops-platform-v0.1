@@ -46,6 +46,7 @@ MIN_HOST_FREE_BYTES = 20 * 1024**3
 GLOBAL_SETTING_ID = "global"
 TRANSFER_ROOT_NAME = "/transfer"
 DRIVE_NAME = "RemoteOps 文件中转"
+MAX_TRANSFER_STATE_VERSION = (1 << 63) - 1
 
 _WINDOWS_RESERVED_NAMES = {
     "CON",
@@ -242,8 +243,18 @@ class FileTransferService:
         actor_user_id: UUID | None = None,
         source_ip: str | None = None,
     ) -> int:
-        setting = self._setting()
+        setting = self.session.scalar(
+            select(FileTransferSetting)
+            .where(FileTransferSetting.id == GLOBAL_SETTING_ID)
+            .with_for_update()
+        )
+        if setting is None:
+            raise ValueError("GLOBAL_TRANSFER_STATE_UNAVAILABLE")
+        current_version = int(setting.state_version)
+        if current_version < 0 or current_version >= MAX_TRANSFER_STATE_VERSION:
+            raise ValueError("GLOBAL_TRANSFER_STATE_UNAVAILABLE")
         setting.kill_switch_enabled = bool(enabled)
+        setting.state_version = current_version + 1
         setting.updated_by = actor_user_id
         # Flush before cancelling so the same transaction has an unambiguous
         # fence for new protocol events.
@@ -572,25 +583,43 @@ class LeaseTransferDirectoryCleaner:
         transfer_root: Path | str | None,
         directory_name_for_lease: Callable[[UUID], str | None],
     ):
-        self.transfer_root = Path(transfer_root).resolve(strict=False) if transfer_root else None
+        # Keep the configured path lexical until cleanup can prove that the
+        # mounted root itself is a real, non-symlink directory.  Resolving in
+        # the constructor would erase that evidence and could turn a host
+        # symlink into an apparently trusted cleanup root.
+        self.transfer_root = Path(transfer_root) if transfer_root else None
         self.directory_name_for_lease = directory_name_for_lease
 
     def cleanup(self, lease_id: UUID) -> LeaseDirectoryCleanupResult:
         if self.transfer_root is None:
             return LeaseDirectoryCleanupResult(False, "DIRECTORY_CLEANUP_FAILED")
+        if (
+            not self.transfer_root.is_absolute()
+            or self.transfer_root.is_symlink()
+            or not self.transfer_root.exists()
+            or not self.transfer_root.is_dir()
+        ):
+            return LeaseDirectoryCleanupResult(False, "DIRECTORY_CLEANUP_FAILED")
         name = self.directory_name_for_lease(lease_id)
         if not name:
             return LeaseDirectoryCleanupResult(False, "DIRECTORY_CLEANUP_FAILED")
-        directory = lease_directory_path(self.transfer_root, name)
+        try:
+            real_root = self.transfer_root.resolve(strict=True)
+            directory = lease_directory_path(real_root, name)
+        except (OSError, ValueError):
+            return LeaseDirectoryCleanupResult(False, "DIRECTORY_CLEANUP_FAILED")
         if not directory.exists() and not directory.is_symlink():
             return LeaseDirectoryCleanupResult(True, "DIRECTORY_ALREADY_ABSENT")
         if directory.is_symlink() or not directory.is_dir():
             return LeaseDirectoryCleanupResult(False, "DIRECTORY_CLEANUP_FAILED")
         # Re-check the real path immediately before removal.  A replaced
         # symlink must never turn a cleanup request into an outside delete.
-        if directory.resolve(strict=False).parent != self.transfer_root:
+        if directory.resolve(strict=False).parent != real_root:
             return LeaseDirectoryCleanupResult(False, "DIRECTORY_CLEANUP_FAILED")
-        shutil.rmtree(directory)
+        try:
+            shutil.rmtree(directory)
+        except OSError:
+            return LeaseDirectoryCleanupResult(False, "DIRECTORY_CLEANUP_FAILED")
         if directory.exists() or directory.is_symlink():
             return LeaseDirectoryCleanupResult(False, "DIRECTORY_CLEANUP_FAILED")
         return LeaseDirectoryCleanupResult(True, "DIRECTORY_CLEANED", performed=True)
@@ -622,6 +651,7 @@ __all__ = [
     "DRIVE_NAME",
     "GLOBAL_SETTING_ID",
     "LeaseTransferDirectoryCleaner",
+    "MAX_TRANSFER_STATE_VERSION",
     "MAX_VOLUME_USAGE_RATIO",
     "MIN_HOST_FREE_BYTES",
     "FILE_NAME_DIGEST_PATTERN",

@@ -49,6 +49,7 @@ final class LeaseTransferInterpreter {
     private final LeaseTransferEventBridge eventBridge;
     private final String leaseId;
     private final String operatorId;
+    private final LeaseTransferPathResolver pathResolver;
     private final ConcurrentMap<TransferKey, TransferState> transfers =
             new ConcurrentHashMap<TransferKey, TransferState>();
     /**
@@ -95,6 +96,15 @@ final class LeaseTransferInterpreter {
             LeaseTransferEventBridge eventBridge, String leaseId, String operatorId,
             LongSupplier clockNanos, int metadataTerminalCapacity,
             long metadataTerminalTtlNanos, LeaseTransferDiagnostics.Sink diagnostics) {
+        this(policy, eventBridge, leaseId, operatorId, clockNanos,
+                metadataTerminalCapacity, metadataTerminalTtlNanos, diagnostics, null);
+    }
+
+    LeaseTransferInterpreter(LeaseDrivePolicy policy,
+            LeaseTransferEventBridge eventBridge, String leaseId, String operatorId,
+            LongSupplier clockNanos, int metadataTerminalCapacity,
+            long metadataTerminalTtlNanos, LeaseTransferDiagnostics.Sink diagnostics,
+            LeaseTransferPathResolver pathResolver) {
         if (policy == null || eventBridge == null || leaseId == null || operatorId == null)
             throw new IllegalArgumentException("formal lease transfer protocol arguments are required");
         if (clockNanos == null || diagnostics == null
@@ -109,6 +119,7 @@ final class LeaseTransferInterpreter {
         this.metadataTerminalCapacity = metadataTerminalCapacity;
         this.metadataTerminalTtlNanos = metadataTerminalTtlNanos;
         this.diagnostics = diagnostics;
+        this.pathResolver = pathResolver;
     }
 
     boolean observeClient(LeaseTransferSocket socket, GuacamoleInstruction instruction)
@@ -139,12 +150,12 @@ final class LeaseTransferInterpreter {
             // Keep both values so an object identifier can never be confused
             // with a stream identifier during cancellation or ack matching.
             return startTransfer(socket, LeaseTransferEventBridge.Direction.UPLOAD,
-                    args.get(1), args.get(0), args.get(3), "put");
+                    args.get(1), args.get(0), args.get(3), "put", args.get(3));
         }
         else if ("file".equals(opcode)) {
             requireArgumentsExact(args, 3, "file");
             return startTransfer(socket, LeaseTransferEventBridge.Direction.UPLOAD,
-                    args.get(0), null, args.get(2), "file");
+                    args.get(0), null, args.get(2), "file", args.get(2));
         }
         else if ("blob".equals(opcode)) {
             requireArgumentsExact(args, 2, "blob");
@@ -237,13 +248,14 @@ final class LeaseTransferInterpreter {
                         args.get(0), args.get(3));
             else
                 return startTransfer(socket, LeaseTransferEventBridge.Direction.DOWNLOAD,
-                        args.get(1), args.get(0), safeDownloadFilename(args.get(3)), "body");
+                        args.get(1), args.get(0), safeDownloadFilename(args.get(3)), "body",
+                        args.get(3));
             return true;
         }
         else if ("file".equals(opcode)) {
             requireArgumentsExact(args, 3, "file");
             return startTransfer(socket, LeaseTransferEventBridge.Direction.DOWNLOAD,
-                    args.get(0), null, safeDownloadFilename(args.get(2)), "file");
+                    args.get(0), null, safeDownloadFilename(args.get(2)), "file", args.get(2));
         }
         else if ("blob".equals(opcode)) {
             requireArgumentsExact(args, 2, "blob");
@@ -480,6 +492,13 @@ final class LeaseTransferInterpreter {
     private boolean startTransfer(LeaseTransferSocket socket,
             LeaseTransferEventBridge.Direction direction, String streamValue,
             String objectId, String filename, String opcode) throws GuacamoleException {
+        return startTransfer(socket, direction, streamValue, objectId, filename, opcode, filename);
+    }
+
+    private boolean startTransfer(LeaseTransferSocket socket,
+            LeaseTransferEventBridge.Direction direction, String streamValue,
+            String objectId, String filename, String opcode, String pathValue)
+            throws GuacamoleException {
         String stream = streamId(streamValue);
         String object = objectId == null ? null : objectId(objectId);
         // A browser put names the remote object path in the filename slot.
@@ -487,9 +506,35 @@ final class LeaseTransferInterpreter {
         // irreversible leaf for the audit context.  The legacy file opcode
         // carries a leaf name and remains subject to the strict leaf-only
         // contract.
-        String safeFilename = direction == LeaseTransferEventBridge.Direction.UPLOAD
-                && "put".equals(opcode) ? safeUploadFilename(filename)
-                : validateFilename(filename);
+        String safeFilename;
+        try {
+            safeFilename = direction == LeaseTransferEventBridge.Direction.UPLOAD
+                    && "put".equals(opcode) ? safeUploadFilename(filename)
+                    : validateFilename(filename);
+        }
+        catch (GuacamoleException failure) {
+            // Once a production resolver is active, malformed or
+            // unverifiable object paths are per-stream failures.  Preserve
+            // the RDP tunnel and let the browser observe the stream abort.
+            if (pathResolver != null) {
+                rejectTransfer(socket, direction, stream, "FILE_TRANSFER_PATH_UNAVAILABLE");
+                return false;
+            }
+            throw failure;
+        }
+        if (pathResolver != null) {
+            try {
+                String relativePath = resolverPath(pathValue);
+                if (direction == LeaseTransferEventBridge.Direction.UPLOAD)
+                    pathResolver.resolveUpload(relativePath);
+                else
+                    pathResolver.resolveDownload(relativePath);
+            }
+            catch (GuacamoleException | IllegalArgumentException failure) {
+                rejectTransfer(socket, direction, stream, "FILE_TRANSFER_PATH_UNAVAILABLE");
+                return false;
+            }
+        }
         LeaseTransferEventBridge.EventContext context = context(direction, stream, safeFilename);
         TransferState state = new TransferState(key(socket, direction, stream), socket, direction,
                 stream, object, context);
@@ -499,7 +544,7 @@ final class LeaseTransferInterpreter {
                 // process-wide lock below. The registry flips the switch before
                 // asking each live socket to cancel; holding it through admission
                 // prevents a racing caller from inserting after cancellation.
-                if (!LeaseTransferRegistry.transfersEnabled()) {
+                if (!LeaseTransferRegistry.isTransferAllowed(leaseId)) {
                     rejectTransfer(socket, direction, stream, "FILE_TRANSFER_GLOBAL_DISABLED");
                     return false;
                 }
@@ -1033,6 +1078,17 @@ final class LeaseTransferInterpreter {
         // object path is never passed to a filesystem writer.
         validateFilename(leaf);
         return leaf;
+    }
+
+    private static String resolverPath(String value) throws GuacamoleException {
+        if (value == null)
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        int first = 0;
+        while (first < value.length() && value.charAt(first) == '/')
+            first++;
+        if (first == value.length())
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        return value.substring(first);
     }
 
     /**

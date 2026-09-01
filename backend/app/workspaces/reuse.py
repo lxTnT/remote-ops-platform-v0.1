@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -49,6 +51,8 @@ CONFIGURATION_INVALID = "CONFIGURATION_INVALID"
 PROXMOX_UNSAFE = "PROXMOX_UNSAFE"
 DIRECTORY_CLEANUP_FAILED = "DIRECTORY_CLEANUP_FAILED"
 FILE_TRANSFER_DISABLED_NO_DIRECTORY = "FILE_TRANSFER_DISABLED_NO_DIRECTORY"
+DIRECTORY_NOT_REQUIRED = "DIRECTORY_NOT_REQUIRED"
+_OPAQUE_DIRECTORY_PATTERN = re.compile(r"^[A-Za-z0-9_-]{24,64}$")
 
 
 class LeaseDirectoryCleaner(Protocol):
@@ -68,9 +72,10 @@ class NoopLeaseDirectoryCleaner:
     """Prove that no transfer directory needs cleanup without mutating data.
 
     This adapter is intentionally not a cleanup implementation.  It is only
-    safe while file transfer is disabled and the configured, exact per-lease
-    directory can be proven absent.  A configured root is never traversed or
-    created; at most the UUID-derived lease path is inspected.
+    safe while file transfer is disabled and the configured, exact opaque
+    per-lease directory can be proven absent.  A configured root is never
+    traversed or created.  The directory identity must come from the lease
+    metadata callback; a lease UUID is never a directory fallback.
     """
 
     def __init__(
@@ -78,9 +83,13 @@ class NoopLeaseDirectoryCleaner:
         *,
         file_transfer_enabled: bool = False,
         directory_root: str | None = None,
+        directory_name_for_lease: Callable[[UUID], str | None] | None = None,
+        lease_requires_directory: Callable[[UUID], bool] | None = None,
     ) -> None:
         self._file_transfer_enabled = file_transfer_enabled
         self._directory_root = directory_root
+        self._directory_name_for_lease = directory_name_for_lease
+        self._lease_requires_directory = lease_requires_directory
 
     def cleanup(self, lease_id: UUID) -> LeaseDirectoryCleanupResult:
         if self._file_transfer_enabled:
@@ -89,27 +98,74 @@ class NoopLeaseDirectoryCleaner:
                 reason_code=DIRECTORY_CLEANUP_FAILED,
                 performed=False,
             )
-        if self._directory_root is None:
-            return LeaseDirectoryCleanupResult(
-                success=True,
-                reason_code=FILE_TRANSFER_DISABLED_NO_DIRECTORY,
-                performed=False,
-            )
         try:
+            if self._directory_name_for_lease is not None:
+                name = self._directory_name_for_lease(lease_id)
+                requires_directory = (
+                    bool(self._lease_requires_directory(lease_id))
+                    if self._lease_requires_directory is not None
+                    else bool(name)
+                )
+                # A non-null metadata value is always a path claim, even for
+                # a legacy lease whose direction flags are now off.  Validate
+                # it before combining it with the configured root; the
+                # ``requires_directory`` callback only decides whether a
+                # null value is acceptable.
+                if name is not None and (
+                    not isinstance(name, str) or not _OPAQUE_DIRECTORY_PATTERN.fullmatch(name)
+                ):
+                    return LeaseDirectoryCleanupResult(
+                        success=False,
+                        reason_code=DIRECTORY_CLEANUP_FAILED,
+                        performed=False,
+                    )
+                if name is None:
+                    # Only a historical, direction-off lease with no opaque
+                    # reference can pass without proving a root.
+                    if requires_directory:
+                        return LeaseDirectoryCleanupResult(
+                            success=False,
+                            reason_code=DIRECTORY_CLEANUP_FAILED,
+                            performed=False,
+                        )
+                    return LeaseDirectoryCleanupResult(
+                        success=True,
+                        reason_code=DIRECTORY_NOT_REQUIRED,
+                        performed=False,
+                    )
+            else:
+                # With a configured root, an absent metadata seam is itself
+                # an unverifiable cleanup boundary.  Never derive a path from
+                # the lease UUID: doing so could mark a real opaque directory
+                # as clean and incorrectly make the instance reusable.
+                return LeaseDirectoryCleanupResult(
+                    success=False,
+                    reason_code=DIRECTORY_CLEANUP_FAILED,
+                    performed=False,
+                )
+            if self._directory_root is None:
+                # A non-null opaque lease directory cannot be proved or
+                # removed without its mounted root.  Keep the reuse decision
+                # fail-closed until deployment restores that root.
+                return LeaseDirectoryCleanupResult(
+                    success=False,
+                    reason_code=DIRECTORY_CLEANUP_FAILED,
+                    performed=False,
+                )
             root = Path(self._directory_root)
-            if not root.is_absolute():
+            if not root.is_absolute() or root.is_symlink():
                 return LeaseDirectoryCleanupResult(
                     success=False,
                     reason_code=DIRECTORY_CLEANUP_FAILED,
                     performed=False,
                 )
-            if root.exists() and not root.is_dir():
+            if not root.exists() or not root.is_dir():
                 return LeaseDirectoryCleanupResult(
                     success=False,
                     reason_code=DIRECTORY_CLEANUP_FAILED,
                     performed=False,
                 )
-            lease_directory = root / str(lease_id)
+            lease_directory = root / name
             # ``is_symlink`` also catches a broken lease-directory link, which
             # must not be treated as an absent directory.
             if lease_directory.exists() or lease_directory.is_symlink():
@@ -394,6 +450,19 @@ def evaluate_reuse(
             cleaner = NoopLeaseDirectoryCleaner(
                 file_transfer_enabled=settings.file_transfer_enabled,
                 directory_root=settings.file_transfer_directory_root,
+                directory_name_for_lease=lambda lease_id: (
+                    session.get(WorkspaceLease, lease_id).transfer_directory_name
+                    if session.get(WorkspaceLease, lease_id) is not None
+                    else None
+                ),
+                lease_requires_directory=lambda lease_id: (
+                    bool(
+                        session.get(WorkspaceLease, lease_id).file_upload_enabled
+                        or session.get(WorkspaceLease, lease_id).file_download_enabled
+                    )
+                    if session.get(WorkspaceLease, lease_id) is not None
+                    else True
+                ),
             )
     else:
         cleaner = directory_cleaner
@@ -429,6 +498,7 @@ __all__ = [
     "BINDING_DRIFT",
     "CONFIGURATION_INVALID",
     "DIRECTORY_CLEANUP_FAILED",
+    "DIRECTORY_NOT_REQUIRED",
     "EXTERNAL_SESSION_FACT",
     "FILE_TRANSFER_DISABLED_NO_DIRECTORY",
     "LeaseDirectoryCleanupResult",

@@ -22,6 +22,11 @@ public final class LeaseTransferRegistry {
 
     interface Target {
         void cancelActive(String reason);
+
+        /** Lease identity used to keep status failures scoped to one tunnel. */
+        default String transferLeaseId() {
+            return null;
+        }
     }
 
     /** Same-JVM source of authenticated lease activity for the control plane. */
@@ -83,6 +88,9 @@ public final class LeaseTransferRegistry {
      * only live sockets in this JVM may be cancelled.
      */
     private static volatile boolean transfersEnabled = true;
+    private static long globalStateVersion = -1L;
+    private static final Map<String, LeaseFence> LEASE_FENCES =
+            new ConcurrentHashMap<String, LeaseFence>();
 
     private LeaseTransferRegistry() {
     }
@@ -146,6 +154,95 @@ public final class LeaseTransferRegistry {
     static void setTransfersEnabled(boolean enabled) {
         synchronized (ADMISSION_LOCK) {
             transfersEnabled = enabled;
+            if (enabled)
+                globalStateVersion = Math.max(globalStateVersion, 0L);
+        }
+    }
+
+    /**
+     * Seed a newly created protocol with the redeem-time state.  The first
+     * live status poll remains authoritative and may tighten this fence.
+     */
+    static void initializeLease(String leaseId, boolean enabled) {
+        if (leaseId == null || leaseId.trim().isEmpty())
+            return;
+        synchronized (ADMISSION_LOCK) {
+            setLeaseFenceLocked(leaseId, enabled, globalStateVersion);
+        }
+    }
+
+    /** Apply one validated status snapshot with a monotonic global fence. */
+    static void applyTransferStatus(String leaseId, TransferStatus status) {
+        if (leaseId == null || leaseId.trim().isEmpty() || status == null)
+            return;
+        boolean cancelLease = false;
+        synchronized (ADMISSION_LOCK) {
+            long version = status.getStateVersion();
+            if (globalStateVersion > version) {
+                setLeaseFenceLocked(leaseId, false, globalStateVersion);
+                cancelLease = true;
+            }
+            else {
+                if (globalStateVersion == version
+                        && transfersEnabled != !status.isKillSwitchEnabled()) {
+                    // Same-version contradictory snapshots are not safe to
+                    // merge.  Disable the process until a newer version is
+                    // observed rather than letting an old enabled response
+                    // reopen a disabled process.
+                    transfersEnabled = false;
+                    setLeaseFenceLocked(leaseId, false, version);
+                    cancelLease = true;
+                }
+                else {
+                    if (version >= globalStateVersion) {
+                        globalStateVersion = version;
+                        transfersEnabled = !status.isKillSwitchEnabled();
+                    }
+                    boolean allowed = transfersEnabled
+                            && status.isLeaseTransferAllowed()
+                            && isActiveLeaseStatus(status.getLeaseStatus());
+                    setLeaseFenceLocked(leaseId, allowed, version);
+                    cancelLease = !allowed;
+                }
+            }
+        }
+        if (cancelLease)
+            cancelLeaseTargets(leaseId, "TRANSFER_STATUS_DISABLED");
+    }
+
+    static void disableLease(String leaseId, String reason) {
+        if (leaseId == null || leaseId.trim().isEmpty())
+            return;
+        synchronized (ADMISSION_LOCK) {
+            LeaseFence current = LEASE_FENCES.get(leaseId);
+            setLeaseFenceLocked(leaseId, false, current == null ? globalStateVersion : current.version);
+        }
+        cancelLeaseTargets(leaseId, reason);
+    }
+
+    static void enableLease(String leaseId) {
+        if (leaseId == null || leaseId.trim().isEmpty())
+            return;
+        synchronized (ADMISSION_LOCK) {
+            if (!transfersEnabled)
+                return;
+            LeaseFence current = LEASE_FENCES.get(leaseId);
+            setLeaseFenceLocked(leaseId, true, current == null ? globalStateVersion : current.version);
+        }
+    }
+
+    static boolean isTransferAllowed(String leaseId) {
+        synchronized (ADMISSION_LOCK) {
+            if (!transfersEnabled)
+                return false;
+            LeaseFence fence = LEASE_FENCES.get(leaseId);
+            return fence == null || fence.allowed;
+        }
+    }
+
+    static long globalStateVersion() {
+        synchronized (ADMISSION_LOCK) {
+            return globalStateVersion;
         }
     }
 
@@ -167,6 +264,7 @@ public final class LeaseTransferRegistry {
             value = "TRANSFER_CANCELLED";
         synchronized (ADMISSION_LOCK) {
             transfersEnabled = false;
+            globalStateVersion = Math.max(globalStateVersion, 0L);
         }
         for (Target target : LIVE_SOCKETS.toArray(new Target[LIVE_SOCKETS.size()])) {
             try {
@@ -181,6 +279,42 @@ public final class LeaseTransferRegistry {
 
     static int liveSocketCount() {
         return LIVE_SOCKETS.size();
+    }
+
+    private static void setLeaseFenceLocked(String leaseId, boolean allowed, long version) {
+        if (LEASE_FENCES.size() >= MAX_ACTIVITY_SOURCES && !LEASE_FENCES.containsKey(leaseId)) {
+            String first = LEASE_FENCES.keySet().iterator().next();
+            LEASE_FENCES.remove(first);
+        }
+        LEASE_FENCES.put(leaseId, new LeaseFence(allowed, version));
+    }
+
+    private static boolean isActiveLeaseStatus(String status) {
+        return "LEASED".equals(status) || "IN_USE".equals(status)
+                || "DISCONNECTED".equals(status);
+    }
+
+    private static void cancelLeaseTargets(String leaseId, String reason) {
+        for (Target target : LIVE_SOCKETS.toArray(new Target[LIVE_SOCKETS.size()])) {
+            if (leaseId.equals(target.transferLeaseId())) {
+                try {
+                    target.cancelActive(reason);
+                }
+                catch (RuntimeException ignored) {
+                    // One broken tunnel must not prevent sibling cancellation.
+                }
+            }
+        }
+    }
+
+    private static final class LeaseFence {
+        private final boolean allowed;
+        private final long version;
+
+        private LeaseFence(boolean allowed, long version) {
+            this.allowed = allowed;
+            this.version = version;
+        }
     }
 
     /**

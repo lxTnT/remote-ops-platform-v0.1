@@ -421,6 +421,28 @@ assert_guacamole_secret_runtime() {
 guacamole_id="$(container_id guacamole)"
 assert_guacamole_secret_runtime "$guacamole_id"
 
+# The API and revoke worker own the writable lifecycle side of the shared
+# volume; guacd is the only protocol writer. Guacamole receives the identical
+# named volume read-only for runtime realpath proofs. Validate Docker's
+# resolved Mounts and supplementary group rather than trusting Compose text.
+assert_transfer_volume_contract() {
+  local service="$1" expected_rw="$2" id actual expected group_add
+  id="$(container_id "$service")"
+  actual="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/transfer"}}{{.Name}}|{{.Type}}|{{.RW}}{{end}}{{end}}' "$id" | tr -d '\r')"
+  expected="${transfer_volume_name}|volume|${expected_rw}"
+  [[ "$actual" == "$expected" ]] || fail "$service /transfer mount mismatch"
+}
+
+transfer_volume_name="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/transfer"}}{{.Name}}{{end}}{{end}}' "$guacd_id" | tr -d '\r')"
+[[ -n "$transfer_volume_name" ]] || fail "guacd transfer volume name is missing"
+assert_transfer_volume_contract api true
+assert_transfer_volume_contract revoke-worker true
+assert_transfer_volume_contract guacd true
+assert_transfer_volume_contract guacamole false
+group_add="$(docker inspect -f '{{json .HostConfig.GroupAdd}}' "$guacamole_id" | tr -d '\r')"
+[[ "$group_add" == *'"1000"'* ]] || fail "guacamole supplementary transfer group is missing"
+echo "CHECK: transfer-volume-contract=PASS"
+
 # The one-shot sync command must use the image-delivered helper, not rely on a
 # host-side workaround.  Check both executable permission and a no-output
 # invocation that proves the helper can load the controlled DB environment.

@@ -9,6 +9,11 @@ public interface ExtensionGateway {
 
     String sessionStatus(String ticket, String browserSession) throws Exception;
 
+    /** Fetch uncached, versioned transfer admission state for this browser launch. */
+    default TransferStatus transferStatus(String ticket, String browserSession) throws Exception {
+        throw new UnsupportedOperationException("transfer status source is unavailable");
+    }
+
     void sendEvent(
             String ticket,
             String browserSession,
