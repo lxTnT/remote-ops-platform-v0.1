@@ -314,6 +314,7 @@ try {
         @{ Name = 'json-dotted-identifier'; File = 'config.json'; Text = '{"token":"abcdefghijklmnop.qrstuvwxyzabcdef"}' },
         @{ Name = 'quoted-code-dotted-identifier'; File = 'settings.py'; Text = 'TOKEN = "abcdefghijklmnop.qrstuvwxyzabcdef"' },
         @{ Name = 'quoted-open-paren'; File = 'settings.py'; Text = 'TOKEN = "abcdefghijklmnop("' },
+        @{ Name = 'quoted-setting-prefix'; File = 'settings.py'; Text = 'TOKEN = "setting(abcdefghijklmnop"' },
         @{ Name = 'password-bang'; File = 'Dockerfile'; Text = 'MYSQL_PASSWORD=ProdSecret123456789!' },
         @{ Name = 'test-production-quoted'; File = 'config.json'; Text = '{"secret":"test-production-live-secret-987654"}' },
         @{ Name = 'env-unquoted'; File = '.env.example'; Text = 'MYSQL_PASSWORD=ProdSecret123456789' },

@@ -109,13 +109,14 @@ function Assert-NoSensitivePackageContent {
         $secretMatches = @([regex]::Matches($text, $quotedSecretPattern)) + @([regex]::Matches($text, $bareSecretPattern))
         foreach ($match in $secretMatches) {
             $value = if ($match.Groups.Count -gt 3 -and $match.Groups[3].Success) { $match.Groups[3].Value } else { $match.Groups[2].Value }
+            $isQuotedValue = $match.Groups.Count -gt 3 -and $match.Groups[3].Success
             # The production Java settings resolver is the only approved
             # multiline call form. Its bare-scan capture stops before the
-            # first comma/semicolon; do not generalize this exemption to
-            # arbitrary function names or literal argument expressions.
-            $isVariableReference = $value -match '^\$\{[A-Za-z_][A-Za-z0-9_]*\}$' -or $value -match '^setting\([A-Za-z_][A-Za-z0-9_.]*(?:,|\))?$'
+            # first comma/semicolon; allow only an unquoted *_PROPERTY/*_ENV
+            # identifier and never a quoted/literal value.
+            $isVariableReference = $value -match '^\$\{[A-Za-z_][A-Za-z0-9_]*\}$' -or
+                (-not $isQuotedValue -and $value -match '^setting\([A-Za-z_][A-Za-z0-9_.]*(?:_PROPERTY|_ENV)(?:,|\))?$')
             $dotCount = @($value.ToCharArray() | Where-Object { $_ -eq '.' }).Count
-            $isQuotedValue = $match.Groups.Count -gt 3 -and $match.Groups[3].Success
             $isCodeReference = -not $isQuotedValue -and $item.File.Extension -in $codeReferenceExtensions -and $dotCount -eq 1 -and $value -match '^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*$'
             if (-not $isVariableReference -and -not $isCodeReference -and $value -notmatch $placeholderPattern -and -not ($item.Relative -match $controlledTestPathPattern -and $value -match $controlledTestPlaceholderPattern)) {
                 throw 'Delivery ZIP contains sensitive file or content'
