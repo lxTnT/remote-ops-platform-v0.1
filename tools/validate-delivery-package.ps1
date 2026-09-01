@@ -15,6 +15,8 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $zip = (Resolve-Path -LiteralPath $ZipPath).Path
 $isFe009Package = $false
+$isFe011Package = $false
+$isFe012Package = $false
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('delivery-package-check-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 
@@ -193,7 +195,12 @@ try {
         $_.Relative -match '^docs/adr/ADR-00(58|60|61|62|64)-'
     }).Count -gt 0
     $fe009Marker = $readmeText -match '(?im)^ReleaseFamily:\s*FE-009\s*$'
-    if ($fe009PathSignal -and -not $fe009Marker) { throw 'FE-009 package metadata is missing' }
+    $fe012PathSignal = @($packageFiles | Where-Object {
+        $_.Relative -match '^docs/(tasks|development|reports)/FE-012-' -or
+        $_.Relative -match '^docs/adr/ADR-0066-'
+    }).Count -gt 0
+    $fe012Marker = $readmeText -match '(?im)^ReleaseFamily:\s*FE-012\s*$'
+    if ($fe009PathSignal -and -not $fe009Marker -and -not $fe012Marker) { throw 'FE-009 package metadata is missing' }
     $isFe009Package = $fe009Marker
     if ($isFe009Package -and $readmeText -notmatch '(?im)^Package-Version:\s*0\.7\.0-r3\s*$') {
         throw 'FE-009 package version must be 0.7.0-r3'
@@ -203,10 +210,15 @@ try {
         $_.Relative -match '^docs/adr/ADR-0065-'
     }).Count -gt 0
     $fe011Marker = $readmeText -match '(?im)^ReleaseFamily:\s*FE-011\s*$'
-    if ($fe011PathSignal -and -not $fe011Marker) { throw 'FE-011 package metadata is missing' }
+    if ($fe011PathSignal -and -not $fe011Marker -and -not $fe012Marker) { throw 'FE-011 package metadata is missing' }
     $isFe011Package = $fe011Marker
     if ($isFe011Package -and $readmeText -notmatch '(?im)^Package-Version:\s*0\.8\.0-r2\s*$') {
         throw 'FE-011 package version must be 0.8.0-r2'
+    }
+    if ($fe012PathSignal -and -not $fe012Marker) { throw 'FE-012 package metadata is missing' }
+    $isFe012Package = $fe012Marker
+    if ($isFe012Package -and $readmeText -notmatch '(?im)^Package-Version:\s*0\.9\.0-r1\s*$') {
+        throw 'FE-012 package version must be 0.9.0-r1'
     }
 
     $forbiddenProjectDocs = @(Get-ChildItem -LiteralPath $tmp -Recurse -File | Where-Object {
@@ -311,6 +323,62 @@ try {
             if ($guideText -notmatch [regex]::Escape($marker)) {
                 throw "FE-011 cumulative company guide is missing $marker"
             }
+        }
+    }
+
+    if ($isFe012Package) {
+        $forbiddenFe012 = @($packageFiles | Where-Object {
+            $_.Relative -match '^deploy/p2-003/fe012-04-poc(?:/|$)' -or
+            $_.Relative -match '^gateway/app/poc(?:/|$)' -or
+            $_.Relative -match '^gateway/tests/.*poc' -or
+            $_.Relative -match '^gateway/guacamole-extension/poc(?:/|$)' -or
+            $_.Relative -match '^gateway/guacamole-extension/production/.*/poc(?:/|$)' -or
+            $_.Relative -match '^gateway/guacamole-extension/production/.*/.*poc.*$' -or
+            $_.Relative -match '^deploy/p2-003/offline-images/.*poc.*' -or
+            $_.Relative -match '^extensions/.*poc.*\.(jar|sha256)$'
+        })
+        if ($forbiddenFe012.Count -gt 0) {
+            throw "FE-012 package contains excluded POC entries: $($forbiddenFe012.Relative -join ', ')"
+        }
+
+        $fe012TaskFiles = @($packageFiles | Where-Object { $_.Relative -like 'docs/tasks/FE-012-*.md' })
+        if ($fe012TaskFiles.Count -lt 1) { throw 'FE-012 package must contain at least one FE-012 task document' }
+        foreach ($required in @(
+            'docs/tasks/FE-012-05-*.md',
+            'docs/adr/ADR-0066-*.md'
+        )) {
+            $matches = @($packageFiles | Where-Object { $_.Relative -like $required })
+            if ($matches.Count -ne 1) { throw "FE-012 package must contain exactly one $required (found $($matches.Count))" }
+        }
+        $fe012Guides = @($packageFiles | Where-Object {
+            $_.Relative -like 'docs/development/FE-012-*.md' -and
+            (Get-Content -Raw -LiteralPath $_.File.FullName) -match 'FE012_COMPANY_ENTRY=YES'
+        })
+        if ($fe012Guides.Count -ne 1) {
+            throw 'FE-012 package must contain exactly one FE-012 company entry'
+        }
+        if ($readmeText -notmatch 'FE-012-.*\.md first; it is the only FE-012 company entry' -or
+            $readmeText -notmatch 'FE-012-04 POC is not included') {
+            throw 'FE-012 package README must identify the only company entry and exclude FE-012-04 POC'
+        }
+
+        # FE-012 is the cumulative trial release.  Keep the earlier validated
+        # FE-009C and FE-011 documents in the package, while their markers are
+        # represented by the single FE-012 README family marker above.
+        foreach ($required in @(
+            'docs/tasks/FE-009A-*.md',
+            'docs/tasks/FE-009B-*.md',
+            'docs/tasks/FE-009C-*.md',
+            'docs/adr/ADR-0061-*.md',
+            'docs/adr/ADR-0062-*.md',
+            'docs/adr/ADR-0064-*.md',
+            'docs/development/FE-009C-*.md',
+            'docs/tasks/FE-011-*.md',
+            'docs/adr/ADR-0065-*.md',
+            'docs/development/FE-011-*.md'
+        )) {
+            $matches = @($packageFiles | Where-Object { $_.Relative -like $required })
+            if ($matches.Count -lt 1) { throw "FE-012 cumulative package is missing $required" }
         }
     }
 

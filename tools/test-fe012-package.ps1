@@ -1,0 +1,274 @@
+[CmdletBinding()]
+param()
+
+$ErrorActionPreference = 'Stop'
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$validator = Join-Path $repo 'tools/validate-delivery-package.ps1'
+$builder = Join-Path $repo 'tools/build-fe012-package.ps1'
+$root = Join-Path ([IO.Path]::GetTempPath()) ('fe012-package-contract-' + [guid]::NewGuid().ToString('N'))
+$utf8 = New-Object Text.UTF8Encoding($false)
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+function Require-Text {
+    param([string]$Path, [string]$Pattern, [string]$Reason)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "missing FE-012 release-chain file: $Path" }
+    $text = [IO.File]::ReadAllText($Path)
+    if ($text -notmatch $Pattern) { throw "FE-012 release-chain contract missing: $Reason" }
+}
+
+function New-TestJar {
+    param([string]$Path, [string]$SourceCommit)
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    $archive = New-Object IO.Compression.ZipArchive($stream, [IO.Compression.ZipArchiveMode]::Create, $false)
+    try {
+        $entry = $archive.CreateEntry('META-INF/MANIFEST.MF')
+        $writer = New-Object IO.StreamWriter($entry.Open(), [Text.Encoding]::ASCII)
+        try { $writer.Write("Manifest-Version: 1.0`r`nRemoteOps-Source-Commit: $SourceCommit`r`n`r`n") }
+        finally { $writer.Dispose() }
+    }
+    finally { $archive.Dispose(); $stream.Dispose() }
+}
+
+function New-TestZip {
+    param([string]$Directory, [string]$ZipPath)
+    $stream = [IO.File]::Open($ZipPath, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    $archive = New-Object IO.Compression.ZipArchive($stream, [IO.Compression.ZipArchiveMode]::Create, $false)
+    try {
+        foreach ($file in @(Get-ChildItem -LiteralPath $Directory -Recurse -File)) {
+            $relative = $file.FullName.Substring($Directory.Length + 1).Replace('\', '/')
+            $entry = $archive.CreateEntry($relative, [IO.Compression.CompressionLevel]::Optimal)
+            $input = [IO.File]::OpenRead($file.FullName)
+            $output = $null
+            try { $output = $entry.Open(); $input.CopyTo($output) }
+            finally { if ($null -ne $output) { $output.Dispose() }; $input.Dispose() }
+        }
+    }
+    finally { $archive.Dispose(); $stream.Dispose() }
+}
+
+function Write-TestManifestSha {
+    param([string]$Directory)
+    $manifestPath = Join-Path $Directory 'MANIFEST-SHA256.txt'
+    $rows = @(Get-ChildItem -LiteralPath $Directory -Recurse -File |
+        Where-Object { $_.FullName -ne $manifestPath } |
+        ForEach-Object {
+            $relative = $_.FullName.Substring($Directory.Length + 1).Replace('\', '/')
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+            "$hash  $relative"
+        } | Sort-Object)
+    [IO.File]::WriteAllText($manifestPath, (($rows -join "`n") + "`n"), $utf8)
+}
+
+function Rebuild-TestZip {
+    param([string]$Directory, [string]$ZipPath)
+    if (Test-Path -LiteralPath $ZipPath) { Remove-Item -LiteralPath $ZipPath -Force }
+    Write-TestManifestSha -Directory $Directory
+    New-TestZip -Directory $Directory -ZipPath $ZipPath
+}
+
+function New-TestImageManifest {
+    param([string]$ImageDirectory, [string]$SourceCommit)
+    $archives = @(
+        'remote-ops_api_fe012-test-linux-amd64.tar',
+        'remote-ops_gateway_fe012-test-linux-amd64.tar',
+        'mysql_8.4-linux-amd64.tar',
+        'mysql_8.0-linux-amd64.tar',
+        'guacamole_guacamole_1.6.0-linux-amd64.tar',
+        'guacamole_guacd_1.6.0-linux-amd64.tar',
+        'remote-ops_frontend_fe012-test-linux-amd64.tar',
+        'nginx_1.27-alpine-linux-amd64.tar'
+    )
+    $images = @(
+        'remote-ops/api:fe012-test',
+        'remote-ops/gateway:fe012-test',
+        'mysql:8.4',
+        'mysql:8.0',
+        'guacamole/guacamole:1.6.0',
+        'guacamole/guacd:1.6.0',
+        'remote-ops/frontend:fe012-test',
+        'nginx:1.27-alpine'
+    )
+    $entries = @()
+    for ($index = 0; $index -lt $archives.Count; $index++) {
+        $archivePath = Join-Path $ImageDirectory $archives[$index]
+        [IO.File]::WriteAllText($archivePath, "fixture-$index`n", [Text.Encoding]::ASCII)
+        $official = $index -ge 2 -and $index -ne 6
+        $entries += [ordered]@{
+            image = $images[$index]
+            image_id = "sha256:$('a' * 64)"
+            platform = 'linux/amd64'
+            source_commit = $SourceCommit
+            repo_digest = if ($official) { "$($images[$index].Split(':')[0])@sha256:$('d' * 64)" } else { '' }
+            build_mode = if ($official) { 'official' } else { 'online' }
+            baseline_image_id = ''
+            baseline_original_revision = ''
+            baseline_reference = ''
+            archive = $archives[$index]
+            sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $archivePath).Hash.ToLowerInvariant()
+        }
+    }
+    [IO.File]::WriteAllText((Join-Path $ImageDirectory 'MANIFEST.json'), (($entries | ConvertTo-Json -Depth 6) + "`n"), $utf8)
+    [IO.File]::WriteAllText((Join-Path $ImageDirectory 'SOURCE-COMMIT.txt'), "$SourceCommit`n", [Text.Encoding]::ASCII)
+}
+
+function New-TestPackage {
+    param(
+        [string]$Directory,
+        [string]$ZipPath,
+        [string]$SourceCommit,
+        [string]$Version = '0.9.0-r1',
+        [bool]$DuplicateCompanyGuide = $false,
+        [bool]$IncludePoc = $false
+    )
+    New-Item -ItemType Directory -Force -Path $Directory | Out-Null
+    $imageDirectory = Join-Path $Directory 'deploy/p2-003/offline-images'
+    New-Item -ItemType Directory -Force -Path $imageDirectory | Out-Null
+    New-TestImageManifest -ImageDirectory $imageDirectory -SourceCommit $SourceCommit
+    $envDirectory = Join-Path $Directory 'deploy/p2-003'
+    [IO.File]::WriteAllText((Join-Path $envDirectory '.env.example'), "API_IMAGE=remote-ops/api:fe012-test`nGATEWAY_IMAGE=remote-ops/gateway:fe012-test`nFRONTEND_IMAGE=remote-ops/frontend:fe012-test`n", $utf8)
+
+    New-Item -ItemType Directory -Force -Path (Join-Path $Directory 'extensions') | Out-Null
+    $jarPath = Join-Path $Directory 'extensions/remote-ops-guacamole.jar'
+    New-TestJar -Path $jarPath -SourceCommit $SourceCommit
+    $jarHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $jarPath).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText((Join-Path $Directory 'extensions/remote-ops-guacamole.jar.sha256'), "$jarHash  remote-ops-guacamole.jar`n", [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllText((Join-Path $Directory 'SOURCE-COMMIT.txt'), "$SourceCommit`n", [Text.Encoding]::ASCII)
+
+    $readme = @(
+        "# FE-012 Remote Ops cumulative internal pilot delivery v$Version",
+        '',
+        'ReleaseFamily: FE-012',
+        "Package-Version: $Version",
+        "Source Git commit: $SourceCommit",
+        'Company execution entry: read docs/development/FE-012-company-guide.md first; it is the only FE-012 company entry.',
+        'FE-012-04 POC is not included.',
+        'Do not add real credentials, hospital data, IPs, tokens, certificates or runtime logs to this package.'
+    ) -join "`n"
+    [IO.File]::WriteAllText((Join-Path $Directory 'P2-003-DELIVERY-README.md'), "$readme`n", $utf8)
+
+    foreach ($relative in @(
+        'docs/tasks/FE-009A-support.md',
+        'docs/tasks/FE-009B-support.md',
+        'docs/tasks/FE-009C-support.md',
+        'docs/tasks/FE-009-history.md',
+        'docs/adr/ADR-0058-support.md',
+        'docs/adr/ADR-0060-support.md',
+        'docs/adr/ADR-0061-support.md',
+        'docs/adr/ADR-0062-support.md',
+        'docs/adr/ADR-0064-support.md',
+        'docs/development/FE-009A-support.md',
+        'docs/development/FE-009B-support.md',
+        'docs/development/FE-009C-support.md',
+        'docs/reports/FE-009A-support.md',
+        'docs/reports/FE-009B-support.md',
+        'docs/reports/FE-009C-support.md',
+        'docs/reports/FE-009-history.md',
+        'docs/tasks/FE-011-support.md',
+        'docs/tasks/FE-011-R2-support.md',
+        'docs/adr/ADR-0065-support.md',
+        'docs/development/FE-011-support.md',
+        'docs/reports/FE-011-support.md',
+        'docs/tasks/FE-012-main.md',
+        'docs/tasks/FE-012-05-task.md',
+        'docs/tasks/FE-012-07-task.md',
+        'docs/adr/ADR-0066-fe012.md',
+        'docs/reports/FE-012-matrix.md'
+    )) {
+        $path = Join-Path $Directory $relative
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
+        [IO.File]::WriteAllText($path, "FE-012 cumulative release fixture`n", $utf8)
+    }
+    $companyGuide = Join-Path $Directory 'docs/development/FE-012-company-guide.md'
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $companyGuide) | Out-Null
+    [IO.File]::WriteAllText($companyGuide, "FE012_COMPANY_ENTRY=YES`nPackage-Version: $Version`n", $utf8)
+    if ($DuplicateCompanyGuide) {
+        [IO.File]::WriteAllText((Join-Path $Directory 'docs/development/FE-012-company-guide-duplicate.md'), "FE012_COMPANY_ENTRY=YES`n", $utf8)
+    }
+    if ($IncludePoc) {
+        $poc = Join-Path $Directory 'deploy/p2-003/fe012-04-poc/README.md'
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $poc) | Out-Null
+        [IO.File]::WriteAllText($poc, 'POC must not be packaged.' + "`n", $utf8)
+        $pocManifest = Join-Path $Directory 'gateway/guacamole-extension/production/src/main/resources/guac-manifest-fe012-04-poc.json'
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $pocManifest) | Out-Null
+        [IO.File]::WriteAllText($pocManifest, '{"poc":true}' + "`n", $utf8)
+    }
+    Rebuild-TestZip -Directory $Directory -ZipPath $ZipPath
+}
+
+function Invoke-Validator {
+    param([string]$ZipPath)
+    $ps51 = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    if (-not (Test-Path -LiteralPath $ps51 -PathType Leaf)) { $ps51 = (Get-Command pwsh.exe).Source }
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $validator -ZipPath $ZipPath 2>&1 | Out-String)
+        $exitCode = $LASTEXITCODE
+    }
+    finally { $ErrorActionPreference = $old }
+    return [pscustomobject]@{ Output = $output; ExitCode = $exitCode }
+}
+
+function Assert-ValidatorFail {
+    param([object]$Result, [string]$Pattern, [string]$Reason)
+    if ($Result.ExitCode -eq 0 -or $Result.Output -notmatch $Pattern) {
+        throw "FE-012 validator negative fixture was accepted: $Reason`n$($Result.Output)"
+    }
+}
+
+Require-Text $builder 'FE-012' 'FE-012 builder family marker'
+Require-Text $builder 'FE-012-remote-ops-v0\.9\.0-r1\.zip' 'fixed FE-012 bundle name'
+Require-Text $builder 'deploy/p2-003/fe012-04-poc' 'POC exclusion in builder'
+Require-Text $builder 'Publish-P2ValidatedPackage' 'atomic validated publish'
+Require-Text $validator 'isFe012Package' 'FE-012 validator branch'
+Require-Text $validator 'FE-012 package version must be 0\.9\.0-r1' 'FE-012 fixed version'
+Require-Text $validator 'FE-012 company entry' 'FE-012 company entry gate'
+Require-Text $validator 'fe012-04-poc' 'FE-012 POC exclusion gate'
+
+$ps51 = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
+if (-not (Test-Path -LiteralPath $ps51 -PathType Leaf)) { $ps51 = (Get-Command pwsh.exe).Source }
+$previousPreference = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+try {
+    $builderWrongVersion = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder `
+        -Version '0.9.0-r2' -ImageDirectory missing -ExtensionJar missing -ImageTag fe012-test 2>&1 | Out-String)
+    $builderWrongExitCode = $LASTEXITCODE
+}
+finally { $ErrorActionPreference = $previousPreference }
+if ($builderWrongExitCode -eq 0 -or $builderWrongVersion -notmatch 'FE-012 package version must be 0\.9\.0-r1') {
+    throw "FE-012 builder wrong-version negative gate was not enforced`n$builderWrongVersion"
+}
+
+New-Item -ItemType Directory -Force -Path $root | Out-Null
+try {
+    $sourceCommit = 'a' * 40
+    $positiveDirectory = Join-Path $root 'positive'
+    $positiveZip = Join-Path $root 'FE-012-remote-ops-v0.9.0-r1.zip'
+    New-TestPackage -Directory $positiveDirectory -ZipPath $positiveZip -SourceCommit $sourceCommit
+    $positive = Invoke-Validator -ZipPath $positiveZip
+    if ($positive.ExitCode -ne 0 -or $positive.Output -notmatch 'RESULT: PASS') {
+        throw "FE-012 positive fixture did not pass`n$($positive.Output)"
+    }
+
+    $wrongVersionDirectory = Join-Path $root 'wrong-version'
+    $wrongVersionZip = Join-Path $root 'FE-012-wrong-version.zip'
+    New-TestPackage -Directory $wrongVersionDirectory -ZipPath $wrongVersionZip -SourceCommit $sourceCommit -Version '0.9.0-r2'
+    Assert-ValidatorFail (Invoke-Validator $wrongVersionZip) 'FE-012 package version must be 0\.9\.0-r1' 'wrong version'
+
+    $duplicateDirectory = Join-Path $root 'duplicate-entry'
+    $duplicateZip = Join-Path $root 'FE-012-duplicate-entry.zip'
+    New-TestPackage -Directory $duplicateDirectory -ZipPath $duplicateZip -SourceCommit $sourceCommit -DuplicateCompanyGuide:$true
+    Assert-ValidatorFail (Invoke-Validator $duplicateZip) 'exactly one FE-012 company entry' 'duplicate company guide'
+
+    $pocDirectory = Join-Path $root 'poc-entry'
+    $pocZip = Join-Path $root 'FE-012-poc-entry.zip'
+    New-TestPackage -Directory $pocDirectory -ZipPath $pocZip -SourceCommit $sourceCommit -IncludePoc:$true
+    Assert-ValidatorFail (Invoke-Validator $pocZip) 'FE-012 package contains excluded POC' 'POC runtime directory'
+
+    Write-Output 'RESULT: PASS'
+    Write-Output 'CHECK: FE-012 release builder static contracts, positive validator, fixed-version/duplicate-entry/POC negative gates'
+}
+finally {
+    if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+}
