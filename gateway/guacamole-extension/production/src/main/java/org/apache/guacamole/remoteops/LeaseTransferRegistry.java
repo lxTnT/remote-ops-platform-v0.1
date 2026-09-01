@@ -89,6 +89,13 @@ public final class LeaseTransferRegistry {
      */
     private static volatile boolean transfersEnabled = true;
     private static long globalStateVersion = -1L;
+    /** Monotonic process-local generation for global cancellation proofs. */
+    private static long globalStateEpoch;
+    /** Registration generation for each live target, guarded by ADMISSION_LOCK. */
+    private static final Map<Target, Long> TARGET_EPOCHS =
+            new IdentityHashMap<Target, Long>();
+    /** Package-private deterministic seam for the global-cancellation race test. */
+    private static volatile Runnable globalCancellationSnapshotHookForTesting;
     private static final Map<String, LeaseFence> LEASE_FENCES =
             new ConcurrentHashMap<String, LeaseFence>();
 
@@ -96,13 +103,21 @@ public final class LeaseTransferRegistry {
     }
 
     static void register(Target target) {
-        if (target != null)
-            LIVE_SOCKETS.add(target);
+        if (target != null) {
+            synchronized (ADMISSION_LOCK) {
+                LIVE_SOCKETS.add(target);
+                TARGET_EPOCHS.put(target, globalStateEpoch);
+            }
+        }
     }
 
     static void unregister(Target target) {
-        if (target != null)
-            LIVE_SOCKETS.remove(target);
+        if (target != null) {
+            synchronized (ADMISSION_LOCK) {
+                LIVE_SOCKETS.remove(target);
+                TARGET_EPOCHS.remove(target);
+            }
+        }
     }
 
     static void registerActivitySource(ActivitySource source) {
@@ -153,6 +168,8 @@ public final class LeaseTransferRegistry {
 
     static void setTransfersEnabled(boolean enabled) {
         synchronized (ADMISSION_LOCK) {
+            if (transfersEnabled != enabled)
+                advanceGlobalStateEpochLocked();
             transfersEnabled = enabled;
             if (enabled)
                 globalStateVersion = Math.max(globalStateVersion, 0L);
@@ -216,7 +233,7 @@ public final class LeaseTransferRegistry {
 
     /** Apply a process-wide status/fence while retaining RDP sockets. */
     private static void applyGlobalScopedStatus(String leaseId, TransferStatus status) {
-        boolean cancelGlobal = false;
+        CancellationRequest cancelGlobal = null;
         boolean cancelLease = false;
         synchronized (ADMISSION_LOCK) {
             long version = status.getStateVersion();
@@ -227,8 +244,9 @@ public final class LeaseTransferRegistry {
             if (status.isKillSwitchEnabled()) {
                 globalStateVersion = Math.max(globalStateVersion, version);
                 transfersEnabled = false;
+                advanceGlobalStateEpochLocked();
                 setLeaseFenceLocked(leaseId, false, globalStateVersion);
-                cancelGlobal = true;
+                cancelGlobal = captureGlobalCancellationLocked();
             }
             else if (globalStateVersion > version) {
                 /* A rollback of the process-wide snapshot is itself unsafe;
@@ -236,8 +254,9 @@ public final class LeaseTransferRegistry {
                  * lease.  The RDP sockets remain registered, while every
                  * active transfer is cancelled and new admission stays off. */
                 transfersEnabled = false;
+                advanceGlobalStateEpochLocked();
                 setLeaseFenceLocked(leaseId, false, globalStateVersion);
-                cancelGlobal = true;
+                cancelGlobal = captureGlobalCancellationLocked();
             }
             else {
                 if (globalStateVersion == version
@@ -247,13 +266,15 @@ public final class LeaseTransferRegistry {
                     // observed rather than letting an old enabled response
                     // reopen a disabled process.
                     transfersEnabled = false;
+                    advanceGlobalStateEpochLocked();
                     setLeaseFenceLocked(leaseId, false, version);
-                    cancelGlobal = true;
+                    cancelGlobal = captureGlobalCancellationLocked();
                 }
                 else {
                     if (version >= globalStateVersion) {
                         globalStateVersion = version;
                         transfersEnabled = !status.isKillSwitchEnabled();
+                        advanceGlobalStateEpochLocked();
                     }
                     boolean allowed = transfersEnabled
                             && status.isLeaseTransferAllowed()
@@ -263,8 +284,8 @@ public final class LeaseTransferRegistry {
                 }
             }
         }
-        if (cancelGlobal)
-            cancelAllActive("TRANSFER_STATUS_DISABLED");
+        if (cancelGlobal != null)
+            cancelGlobalTargets(cancelGlobal, "TRANSFER_STATUS_DISABLED");
         else if (cancelLease)
             cancelLeaseTargets(leaseId, "TRANSFER_STATUS_DISABLED");
     }
@@ -310,6 +331,10 @@ public final class LeaseTransferRegistry {
         return ADMISSION_LOCK;
     }
 
+    static void setGlobalCancellationSnapshotHookForTesting(Runnable hook) {
+        globalCancellationSnapshotHookForTesting = hook;
+    }
+
     /** Externally callable transfer kill switch. */
     public static void cancelAllActive(String reason) {
         String value = reason == null ? "TRANSFER_CANCELLED" : reason;
@@ -321,19 +346,14 @@ public final class LeaseTransferRegistry {
         }
         if (value.trim().isEmpty())
             value = "TRANSFER_CANCELLED";
+        CancellationRequest request;
         synchronized (ADMISSION_LOCK) {
             transfersEnabled = false;
             globalStateVersion = Math.max(globalStateVersion, 0L);
+            advanceGlobalStateEpochLocked();
+            request = captureGlobalCancellationLocked();
         }
-        for (Target target : LIVE_SOCKETS.toArray(new Target[LIVE_SOCKETS.size()])) {
-            try {
-                target.cancelActive(value);
-            }
-            catch (RuntimeException ignored) {
-                // One broken test tunnel must not prevent cancellation of the
-                // remaining live tunnel sockets.
-            }
-        }
+        cancelGlobalTargets(request, value);
     }
 
     static int liveSocketCount() {
@@ -363,6 +383,63 @@ public final class LeaseTransferRegistry {
                     // One broken tunnel must not prevent sibling cancellation.
                 }
             }
+        }
+    }
+
+    private static long advanceGlobalStateEpochLocked() {
+        if (globalStateEpoch < Long.MAX_VALUE)
+            globalStateEpoch++;
+        return globalStateEpoch;
+    }
+
+    private static CancellationRequest captureGlobalCancellationLocked() {
+        Map<Target, Long> targets = new IdentityHashMap<Target, Long>();
+        for (Target target : LIVE_SOCKETS) {
+            Long registrationEpoch = TARGET_EPOCHS.get(target);
+            if (registrationEpoch != null)
+                targets.put(target, registrationEpoch);
+        }
+        return new CancellationRequest(globalStateEpoch, targets);
+    }
+
+    /**
+     * Cancel only target registrations proven to belong to this global epoch.
+     * Callbacks remain outside ADMISSION_LOCK; a newer epoch can therefore
+     * admit/register without waiting for a slow RDP callback, and a target
+     * re-registered by that newer epoch cannot be reached by this request.
+     */
+    private static void cancelGlobalTargets(CancellationRequest request, String reason) {
+        Runnable hook = globalCancellationSnapshotHookForTesting;
+        if (hook != null)
+            hook.run();
+        for (Map.Entry<Target, Long> entry : request.targets.entrySet()) {
+            Target target = entry.getKey();
+            boolean currentRegistration;
+            synchronized (ADMISSION_LOCK) {
+                Long currentEpoch = TARGET_EPOCHS.get(target);
+                currentRegistration = currentEpoch != null
+                        && currentEpoch.longValue() == entry.getValue().longValue()
+                        && entry.getValue().longValue() <= request.epoch;
+            }
+            if (!currentRegistration)
+                continue;
+            try {
+                target.cancelActive(reason);
+            }
+            catch (RuntimeException ignored) {
+                // One broken test tunnel must not prevent cancellation of the
+                // remaining live tunnel sockets.
+            }
+        }
+    }
+
+    private static final class CancellationRequest {
+        private final long epoch;
+        private final Map<Target, Long> targets;
+
+        private CancellationRequest(long epoch, Map<Target, Long> targets) {
+            this.epoch = epoch;
+            this.targets = targets;
         }
     }
 

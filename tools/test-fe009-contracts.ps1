@@ -156,7 +156,8 @@ if (@($artifactInput.tracked_files) -notcontains 'tools/validate-fe009-productio
 if (@($artifactInput.PSObject.Properties.Name) -notcontains 'tracked_file_metadata') {
     throw 'FE-012-05B artifact input manifest must declare tracked_file_metadata'
 }
-Assert-ArtifactInputMetadata -Repository $repo -SourceCommit ((git -C $repo rev-parse HEAD).Trim()) -Descriptor $artifactInput |
+$artifactSourceCommit = (git -C $repo rev-parse HEAD).Trim()
+Get-P2ArtifactInputIdentity -Repository $repo -SourceCommit $artifactSourceCommit -ArtifactId 'guacamole-extension-jar' |
     Out-Null
 
 Require $validator "SENSITIVE_SCAN_DECODE_FAILED" 'strict sensitive scan UTF-8 failure'

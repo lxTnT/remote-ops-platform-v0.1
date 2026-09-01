@@ -51,9 +51,16 @@ function Assert-ArtifactInputMetadata {
 
     $metadataProperty = @($Descriptor.PSObject.Properties |
         Where-Object { $_.Name -eq 'tracked_file_metadata' })
-    # Existing image descriptors predate the metadata extension.  They remain
-    # valid until they opt into the explicit path/purpose/summary contract.
-    if ($metadataProperty.Count -eq 0) { return }
+    $requiresMetadata = [string]$Descriptor.artifact_id -eq 'guacamole-extension-jar' -and
+        [string]$Descriptor.artifact_type -eq 'jar'
+    # Historical image descriptors predate this extension.  Keep those
+    # descriptors compatible, while the FE-012 production JAR is mandatory.
+    if ($metadataProperty.Count -eq 0) {
+        if ($requiresMetadata) {
+            throw 'FE-012 guacamole-extension-jar descriptor must declare tracked_file_metadata'
+        }
+        return
+    }
 
     $files = @($Descriptor.tracked_files)
     $metadata = @($Descriptor.tracked_file_metadata)
@@ -458,4 +465,4 @@ function Compare-P2ArtifactBindingShadow {
     return New-Object PSObject -Property ([ordered]@{ result = $overall; artifacts = @($rows.ToArray()) })
 }
 
-Export-ModuleMember -Function Get-P2ArtifactInputIdentity, Assert-P2ArtifactManifestV2, Compare-P2ArtifactBindingShadow, Assert-ArtifactInputMetadata
+Export-ModuleMember -Function Get-P2ArtifactInputIdentity, Assert-P2ArtifactManifestV2, Compare-P2ArtifactBindingShadow
