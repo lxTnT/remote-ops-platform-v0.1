@@ -113,6 +113,7 @@ function Copy-Fe012Docs {
     Copy-TrackedFilesByPattern 'docs/tasks' 'FE-012-*.md'
     Copy-TrackedFilesByPattern 'docs/adr' 'ADR-0066-*.md'
     Copy-TrackedFilesByPattern 'docs/development' 'FE-012-*.md'
+    Copy-TrackedFilesByPattern 'docs/reports' 'FE-012-*.md'
 }
 
 function Normalize-DeploymentText {
@@ -254,7 +255,7 @@ try {
         "Source Git commit: $sourceCommit",
         'Images are linux/amd64 offline TARs; the company Ubuntu host must not pull or build images.',
         'This package contains the cumulative FE-009C, FE-011 and FE-012 internal trial runtime and release evidence.',
-        'The formal production extension JAR is bound to the same frozen source commit; FE-012-04 POC runtime material is excluded.',
+        'The formal production extension JAR is bound to the same frozen source commit; FE-012-04 POC is not included.',
         "Company execution entry: read $companyGuideRelative first; it is the only FE-012 company entry.",
         'Do not add real credentials, hospital data, IPs, tokens, certificates or runtime logs to this package.',
         'Company browser, Windows RDP, file transfer, audit, cleanup and rollback evidence remain COMPANY_PENDING until the entry manual is executed.'

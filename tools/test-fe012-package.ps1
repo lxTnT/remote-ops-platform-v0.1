@@ -221,11 +221,13 @@ Require-Text $builder 'FE-012' 'FE-012 builder family marker'
 Require-Text $builder 'FE-012-remote-ops-v0\.9\.0-r1\.zip' 'fixed FE-012 bundle name'
 Require-Text $builder 'deploy/p2-003/fe012-04-poc' 'POC exclusion in builder'
 Require-Text $builder 'deploy/p2-003/offline-images(?:/|\$)' 'historical offline image exclusion in builder'
+Require-Text $builder "Copy-TrackedFilesByPattern 'docs/reports'" 'FE-012 report selection in builder'
 Require-Text $builder 'Publish-P2ValidatedPackage' 'atomic validated publish'
 Require-Text $validator 'isFe012Package' 'FE-012 validator branch'
 Require-Text $validator 'FE-012 package version must be 0\.9\.0-r1' 'FE-012 fixed version'
 Require-Text $validator 'FE-012 company entry' 'FE-012 company entry gate'
 Require-Text $validator 'fe012-04-poc' 'FE-012 POC exclusion gate'
+Require-Text $validator 'docs/reports/FE-012-\*\.md' 'FE-012 report presence gate'
 
 $ps51 = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
 if (-not (Test-Path -LiteralPath $ps51 -PathType Leaf)) { $ps51 = (Get-Command pwsh.exe).Source }

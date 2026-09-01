@@ -345,7 +345,8 @@ try {
         if ($fe012TaskFiles.Count -lt 1) { throw 'FE-012 package must contain at least one FE-012 task document' }
         foreach ($required in @(
             'docs/tasks/FE-012-05-*.md',
-            'docs/adr/ADR-0066-*.md'
+            'docs/adr/ADR-0066-*.md',
+            'docs/reports/FE-012-*.md'
         )) {
             $matches = @($packageFiles | Where-Object { $_.Relative -like $required })
             if ($matches.Count -ne 1) { throw "FE-012 package must contain exactly one $required (found $($matches.Count))" }
