@@ -14,7 +14,7 @@ from uuid import UUID
 from app.canonical import canonical_json_bytes
 from app.config import Settings
 from app.errors import GatewayError
-from app.schemas import AuthorizeResponse, CommitResponse, Operation
+from app.schemas import AuthorizeResponse, CommitResponse, Operation, TransferPolicyResponse
 
 
 @dataclass(frozen=True)
@@ -113,11 +113,50 @@ class ControlClient:
             "redeem_attempt_id": str(redeem_attempt_id),
             "operation": operation.value,
         }
-        return AuthorizeResponse.model_validate(
-            self._json(
-                "/api/v1/guacamole/launch-authorizations", payload, key="X-Guacamole-Control-Key"
-            )
+        body = self._json(
+            "/api/v1/guacamole/launch-authorizations", payload, key="X-Guacamole-Control-Key"
         )
+        required = {
+            "file_upload_enabled",
+            "file_download_enabled",
+            "file_transfer_label",
+            "file_transfer_drive_name",
+            "file_transfer_drive_path",
+            "file_transfer_create_drive_path",
+            "file_transfer_kill_switch_enabled",
+        }
+        if not required <= body.keys():
+            raise GatewayError(
+                "CONTROL_API_VERSION_MISMATCH",
+                "Control API transfer contract is unavailable",
+                503,
+            )
+        return AuthorizeResponse.model_validate(body)
+
+    def transfer_policy(
+        self, *, lease_id: UUID, launch_reference: str
+    ) -> TransferPolicyResponse:
+        body = self._json(
+            "/api/v1/guacamole/transfer-policy",
+            {"lease_id": str(lease_id), "launch_reference": launch_reference},
+            key="X-Guacamole-Control-Key",
+        )
+        required = {
+            "file_upload_enabled",
+            "file_download_enabled",
+            "file_transfer_label",
+            "file_transfer_drive_name",
+            "file_transfer_drive_path",
+            "file_transfer_create_drive_path",
+            "file_transfer_kill_switch_enabled",
+        }
+        if not required <= body.keys():
+            raise GatewayError(
+                "CONTROL_API_VERSION_MISMATCH",
+                "Control API transfer contract is unavailable",
+                503,
+            )
+        return TransferPolicyResponse.model_validate(body)
 
     def commit(
         self,

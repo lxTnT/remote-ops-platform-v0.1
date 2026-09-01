@@ -67,6 +67,20 @@ class Settings(BaseSettings):
     # disabled state has no configured per-lease directory root.
     file_transfer_enabled: bool = False
     file_transfer_directory_root: str | None = None
+    # These are admission thresholds, not caller-supplied measurements.  They
+    # may be made stricter for a deployment, but never weaker than the formal
+    # 80%/20 GiB safety contract.
+    file_transfer_volume_limit_ratio: float = Field(default=0.80, gt=0, le=0.80)
+    file_transfer_host_min_free_bytes: int = Field(
+        default=20 * 1024**3, ge=20 * 1024**3
+    )
+    # The official guacd image runs with uid/gid 1000.  The API creates the
+    # opaque lease directory as root-owned and grants only this group access.
+    file_transfer_directory_gid: int = Field(default=1000, ge=0, le=2**31 - 1)
+    file_transfer_outbox_retry_seconds: int = Field(default=15, ge=1, le=3600)
+    file_transfer_outbox_lease_seconds: int = Field(default=30, ge=5, le=300)
+    file_transfer_outbox_max_attempts: int = Field(default=10, ge=1, le=100)
+    file_transfer_release_wait_seconds: int = Field(default=30, ge=1, le=300)
     workspace_expiry_scan_batch_size: int = Field(default=100, ge=1, le=1000)
     workspace_release_finalize_batch_size: int = Field(default=100, ge=1, le=1000)
     workspace_renewal_max_seconds: int = Field(default=86_400, ge=60, le=172_800)
@@ -147,6 +161,14 @@ class Settings(BaseSettings):
             or "#" in str(self.proxmox_api_base_url)
         ):
             raise ValueError("APP_PROXMOX_API_BASE_URL must include the /api2/json prefix")
+        return self
+
+    @model_validator(mode="after")
+    def validate_file_transfer_runtime(self) -> "Settings":
+        if self.file_transfer_enabled and not self.file_transfer_directory_root:
+            raise ValueError(
+                "APP_FILE_TRANSFER_DIRECTORY_ROOT is required when file transfer is enabled"
+            )
         return self
 
 

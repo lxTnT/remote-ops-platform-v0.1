@@ -11,6 +11,8 @@ public final class RedeemResult {
     private final String launchReference;
     private final String operation;
     private final Instant expiresAt;
+    private final LeaseDrivePolicy drivePolicy;
+    private final boolean killSwitchEnabled;
 
     public RedeemResult(
             String connectionId,
@@ -18,11 +20,31 @@ public final class RedeemResult {
             String launchReference,
             String operation,
             Instant expiresAt) {
+        this(connectionId, leaseId, launchReference, operation, expiresAt,
+                new LeaseDrivePolicy(false, false, "RemoteOps 文件中转", null, true), true);
+    }
+
+    public RedeemResult(
+            String connectionId,
+            UUID leaseId,
+            String launchReference,
+            String operation,
+            Instant expiresAt,
+            LeaseDrivePolicy drivePolicy,
+            boolean killSwitchEnabled) {
         this.connectionId = require(connectionId, "connectionId");
+        if (leaseId == null)
+            throw new IllegalArgumentException("leaseId is required");
         this.leaseId = leaseId;
         this.launchReference = require(launchReference, "launchReference");
         this.operation = require(operation, "operation");
+        if (expiresAt == null)
+            throw new IllegalArgumentException("expiresAt is required");
+        if (drivePolicy == null)
+            throw new IllegalArgumentException("drivePolicy is required");
         this.expiresAt = expiresAt;
+        this.drivePolicy = drivePolicy;
+        this.killSwitchEnabled = killSwitchEnabled;
     }
 
     public String getConnectionId() {
@@ -43,6 +65,14 @@ public final class RedeemResult {
 
     public Instant getExpiresAt() {
         return expiresAt;
+    }
+
+    public LeaseDrivePolicy getDrivePolicy() {
+        return drivePolicy;
+    }
+
+    public boolean isKillSwitchEnabled() {
+        return killSwitchEnabled;
     }
 
     private static String require(String value, String name) {

@@ -64,6 +64,47 @@ final class JsonCodec {
         }
     }
 
+    /**
+     * Parse the bounded scalar response envelope used by the formal transfer
+     * contract.  Requests remain string-only; this response seam additionally
+     * accepts JSON booleans and null for policy flags/path.  Nested values,
+     * arrays, and arbitrary numbers are rejected.
+     */
+    static Map<String, String> parseScalarObject(String json) {
+        if (json == null)
+            throw new IllegalArgumentException("JSON is null");
+        Cursor cursor = new Cursor(json);
+        cursor.skipWhitespace();
+        cursor.expect('{');
+        Map<String, String> values = new LinkedHashMap<String, String>();
+        cursor.skipWhitespace();
+        if (cursor.peek('}')) {
+            cursor.advance();
+            cursor.skipWhitespace();
+            cursor.requireEnd();
+            return values;
+        }
+        while (true) {
+            String key = cursor.string();
+            cursor.skipWhitespace();
+            cursor.expect(':');
+            cursor.skipWhitespace();
+            String value = cursor.scalar();
+            if (values.containsKey(key))
+                throw new IllegalArgumentException("duplicate JSON field");
+            values.put(key, value);
+            cursor.skipWhitespace();
+            if (cursor.peek('}')) {
+                cursor.advance();
+                cursor.skipWhitespace();
+                cursor.requireEnd();
+                return values;
+            }
+            cursor.expect(',');
+            cursor.skipWhitespace();
+        }
+    }
+
     private static String quote(String value) {
         if (value == null)
             throw new IllegalArgumentException("JSON values must not be null");
@@ -150,6 +191,19 @@ final class JsonCodec {
                     result.append(character);
             }
             throw new IllegalArgumentException("unterminated JSON string");
+        }
+
+        private String scalar() {
+            if (peek('"'))
+                return string();
+            int start = index;
+            while (index < text.length() && text.charAt(index) != ','
+                    && text.charAt(index) != '}')
+                index++;
+            String value = text.substring(start, index).trim();
+            if ("true".equals(value) || "false".equals(value) || "null".equals(value))
+                return "null".equals(value) ? null : value;
+            throw new IllegalArgumentException("invalid JSON scalar");
         }
 
         private char unicode() {

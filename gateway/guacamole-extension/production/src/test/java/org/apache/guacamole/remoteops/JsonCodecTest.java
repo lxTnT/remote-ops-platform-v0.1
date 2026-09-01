@@ -35,4 +35,25 @@ public class JsonCodecTest {
             }
         }
     }
+
+    @Test
+    public void parsesOnlyFlatPolicyScalarsForTheTransferResponse() {
+        Map<String, String> values = JsonCodec.parseScalarObject(
+                "{\"enabled\":true,\"drive_path\":null}");
+        Assert.assertEquals("true", values.get("enabled"));
+        Assert.assertNull(values.get("drive_path"));
+        for (String json : new String[] {
+                "{\"nested\":{}}",
+                "{\"items\":[]}",
+                "{\"count\":7}"
+        }) {
+            try {
+                JsonCodec.parseScalarObject(json);
+                Assert.fail("nested or numeric transfer response must be rejected");
+            }
+            catch (IllegalArgumentException expected) {
+                // fail closed on an unexpected response shape
+            }
+        }
+    }
 }

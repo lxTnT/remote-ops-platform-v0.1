@@ -1,4 +1,4 @@
-import type { ApiFreshness, WorkspaceLeaseStatus } from './platform'
+import type { ApiFreshness, FileTransferSettings, WorkspaceLeaseStatus } from './platform'
 
 export type AdminSnapshotState = 'FRESH' | 'STALE' | 'MISSING' | 'ERROR'
 export type AdminConsistency =
@@ -139,4 +139,8 @@ export interface AdminPlatformApi {
     leaseId: string,
     input: { idempotency_key: string },
   ): Promise<AdminReleaseRecovery>
+  getFileTransferSettings?(): Promise<FileTransferSettings>
+  updateFileTransferSettings?(input: {
+    kill_switch_enabled: boolean
+  }): Promise<FileTransferSettings>
 }

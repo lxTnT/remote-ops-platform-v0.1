@@ -50,6 +50,9 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
             "guacamole_revoke_outbox",
             "workspace_lease_release_retries",
             "p2_003e_readiness_gates",
+            "file_transfer_settings",
+            "file_transfer_records",
+            "file_transfer_outbox",
         } <= tables
         assert inspect(engine).get_foreign_keys("workspace_lease_release_retries") == []
         assert not WorkspaceLeaseReleaseRetry.__table__.foreign_keys
@@ -72,7 +75,14 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
             "release_generation",
             "release_retry_key_hash",
             "release_binding_fingerprint",
+            "file_upload_enabled",
+            "file_download_enabled",
+            "transfer_directory_name",
         } <= lease_columns
+        environment_columns = {
+            column["name"] for column in inspect(engine).get_columns("remote_environments")
+        }
+        assert {"file_upload_enabled", "file_download_enabled"} <= environment_columns
         revoke_columns = {
             column["name"] for column in inspect(engine).get_columns("guacamole_revoke_outbox")
         }
@@ -90,7 +100,7 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "20260827_0020"
+                == "20260901_0021"
             )
     finally:
         engine.dispose()
@@ -101,6 +111,9 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
         assert set(inspect(engine).get_table_names()) == {
             "alembic_version",
             "workspace_lease_release_retries",
+            "file_transfer_settings",
+            "file_transfer_records",
+            "file_transfer_outbox",
         }
     finally:
         engine.dispose()
@@ -201,7 +214,7 @@ def test_fe009a_downgrade_and_reupgrade_retains_release_fence_data(tmp_path, mon
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "20260827_0020"
+                == "20260901_0021"
             )
             assert connection.execute(
                 text(

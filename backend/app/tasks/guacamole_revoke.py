@@ -332,21 +332,35 @@ def run_worker_iteration(
 
     if proxmox_provider is None and directory_cleaner is None:
         expire_due_leases(session, now=now)
-        return run_revoke_once(session, provider, settings=settings, now=now)
-    expire_due_leases(
-        session,
-        now=now,
-        proxmox_provider=proxmox_provider,
-        directory_cleaner=directory_cleaner,
-    )
-    return run_revoke_once(
-        session,
-        provider,
-        settings=settings,
-        now=now,
-        proxmox_provider=proxmox_provider,
-        directory_cleaner=directory_cleaner,
-    )
+        result = run_revoke_once(session, provider, settings=settings, now=now)
+    else:
+        expire_due_leases(
+            session,
+            now=now,
+            proxmox_provider=proxmox_provider,
+            directory_cleaner=directory_cleaner,
+        )
+        result = run_revoke_once(
+            session,
+            provider,
+            settings=settings,
+            now=now,
+            proxmox_provider=proxmox_provider,
+            directory_cleaner=directory_cleaner,
+        )
+    if settings.file_transfer_enabled:
+        # Transfer terminal events are already durable before protocol bytes
+        # are forwarded.  This bounded pass advances their retryable outbox
+        # state without adding another network/browser side effect.
+        from app.tasks.file_transfer import drain_file_transfer_outbox
+
+        drain_file_transfer_outbox(
+            session,
+            settings=settings,
+            limit=settings.workspace_release_finalize_batch_size,
+            now=now,
+        )
+    return result
 
 
 def run_scheduled_revoke_worker() -> None:
@@ -386,6 +400,15 @@ def run_scheduled_revoke_worker() -> None:
                     now=current,
                     proxmox_provider=proxmox_provider,
                 )
+                if settings.file_transfer_enabled:
+                    from app.tasks.file_transfer import drain_file_transfer_outbox
+
+                    drain_file_transfer_outbox(
+                        session,
+                        settings=settings,
+                        limit=settings.workspace_release_finalize_batch_size,
+                        now=current,
+                    )
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as exc:

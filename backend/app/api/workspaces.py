@@ -19,6 +19,8 @@ from app.api.errors import AppError
 from app.api.schema import ApiFreshness, ApiModel, api_freshness
 from app.db.models import (
     AuditLog,
+    FileTransferSetting,
+    GuacamoleLaunchIntent,
     GuacamoleLaunchIntentStatus,
     ProxmoxStatus,
     RemoteEnvironment,
@@ -48,6 +50,12 @@ from app.guacamole.service import (
 )
 from app.proxmox.provider import ProxmoxProvider
 from app.proxmox.service import refresh_workspace_instance
+from app.workspaces.file_transfer import (
+    DRIVE_NAME,
+    GLOBAL_SETTING_ID,
+    derive_policy_label,
+    policy_path_for_lease,
+)
 from app.workspaces.resource_evaluator import instance_has_active_facts
 from app.workspaces.service import (
     acquire_lease_with_on_demand_refresh,
@@ -370,6 +378,13 @@ class WorkspaceLeaseResponse(ApiModel):
     hospital_name: str | None = None
     environment_name: str | None = None
     workspace_name: str | None = None
+    file_upload_enabled: bool = False
+    file_download_enabled: bool = False
+    file_transfer_label: str = "NO_FILE"
+    file_transfer_available: bool = False
+    file_transfer_reason_code: str | None = None
+    # This is an opaque Guacamole declaration, never a host path.
+    file_transfer_drive_path: str | None = None
 
 
 class WorkspaceLeaseListResponse(ApiModel):
@@ -456,6 +471,30 @@ class GuacamoleAuthorizeResponse(ApiModel):
     lease_status: WorkspaceLeaseStatus
     expires_at: datetime
     claim_expires_at: datetime
+    file_upload_enabled: bool
+    file_download_enabled: bool
+    file_transfer_label: str
+    file_transfer_drive_name: str
+    file_transfer_drive_path: str | None
+    file_transfer_create_drive_path: bool
+    file_transfer_kill_switch_enabled: bool
+
+
+class GuacamoleTransferPolicyRequest(ApiModel):
+    model_config = ConfigDict(extra="forbid")
+
+    lease_id: UUID
+    launch_reference: str = Field(min_length=1, max_length=255)
+
+
+class GuacamoleTransferPolicyResponse(ApiModel):
+    file_upload_enabled: bool
+    file_download_enabled: bool
+    file_transfer_label: str
+    file_transfer_drive_name: str
+    file_transfer_drive_path: str | None
+    file_transfer_create_drive_path: bool
+    file_transfer_kill_switch_enabled: bool
 
 
 class GuacamoleCommitRequest(ApiModel):
@@ -525,9 +564,23 @@ def _pool_response(session: Session, pool: WorkspacePool) -> WorkspacePoolRespon
 
 
 def _lease_response(lease: WorkspaceLease) -> WorkspaceLeaseResponse:
+    upload = bool(lease.file_upload_enabled)
+    download = bool(lease.file_download_enabled)
+    label = derive_policy_label(upload, download)
     return WorkspaceLeaseResponse(
         **WorkspaceLeaseResponse.model_validate(lease).model_dump(
-            exclude={"hospital_name", "environment_name", "workspace_name", "workspace_policy"}
+            exclude={
+                "hospital_name",
+                "environment_name",
+                "workspace_name",
+                "workspace_policy",
+                "file_upload_enabled",
+                "file_download_enabled",
+                "file_transfer_label",
+                "file_transfer_available",
+                "file_transfer_reason_code",
+                "file_transfer_drive_path",
+            }
         ),
         hospital_name=(
             lease.remote_environment.hospital.name
@@ -545,6 +598,14 @@ def _lease_response(lease: WorkspaceLease) -> WorkspaceLeaseResponse:
             lease.remote_environment.workspace_policy
             if lease.remote_environment is not None
             else None
+        ),
+        file_upload_enabled=upload,
+        file_download_enabled=download,
+        file_transfer_label=label,
+        file_transfer_available=label != "NO_FILE",
+        file_transfer_reason_code=None if label != "NO_FILE" else "FILE_TRANSFER_NOT_ENABLED",
+        file_transfer_drive_path=(
+            str(policy_path_for_lease(lease)) if label != "NO_FILE" else None
         ),
     )
 
@@ -1256,9 +1317,89 @@ def guacamole_authorize(
         lease_status=authorization_result.lease.status,
         expires_at=authorization_result.intent.expires_at,
         claim_expires_at=authorization_result.claim.claim_expires_at,
+        file_upload_enabled=bool(authorization_result.lease.file_upload_enabled),
+        file_download_enabled=bool(authorization_result.lease.file_download_enabled),
+        file_transfer_label=derive_policy_label(
+            bool(authorization_result.lease.file_upload_enabled),
+            bool(authorization_result.lease.file_download_enabled),
+        ),
+        file_transfer_drive_name=DRIVE_NAME,
+        file_transfer_drive_path=(
+            str(policy_path_for_lease(authorization_result.lease))
+            if authorization_result.lease.file_upload_enabled
+            or authorization_result.lease.file_download_enabled
+            else None
+        ),
+        file_transfer_create_drive_path=True,
+        # A missing singleton is a fail-closed response for the extension.  A
+        # fully migrated database always has the explicit global row.
+        file_transfer_kill_switch_enabled=(
+            bool(
+                (session.get(FileTransferSetting, GLOBAL_SETTING_ID)).kill_switch_enabled
+            )
+            if session.get(FileTransferSetting, GLOBAL_SETTING_ID) is not None
+            else True
+        ),
     )
     _no_store(response)
     return response_model
+
+
+@router.post(
+    "/guacamole/transfer-policy",
+    response_model=GuacamoleTransferPolicyResponse,
+    dependencies=[Depends(require_guacamole_control)],
+)
+def guacamole_transfer_policy(
+    payload: GuacamoleTransferPolicyRequest,
+    response: Response,
+    session: DBSession,
+) -> GuacamoleTransferPolicyResponse:
+    """Return the lease-frozen extension policy over the control channel.
+
+    This endpoint is server-to-server only.  It is intentionally separate
+    from browser responses so the host path, lease identity, and catalog
+    remain outside the browser trust boundary.
+    """
+
+    lease = session.scalar(
+        select(WorkspaceLease)
+        .where(
+            WorkspaceLease.id == payload.lease_id,
+            WorkspaceLease.id.is_not(None),
+        )
+        .with_for_update()
+    )
+    if lease is None:
+        raise AppError("LEASE_NOT_FOUND", "Workspace lease not found", status_code=404)
+    intent = session.scalar(
+        select(GuacamoleLaunchIntent.id).where(
+            GuacamoleLaunchIntent.lease_id == lease.id,
+            GuacamoleLaunchIntent.launch_reference == payload.launch_reference,
+        )
+    )
+    if intent is None or lease.status in {
+        WorkspaceLeaseStatus.RELEASED,
+        WorkspaceLeaseStatus.EXPIRED,
+        WorkspaceLeaseStatus.FORCE_RELEASED,
+    }:
+        raise AppError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", status_code=409)
+    upload = bool(lease.file_upload_enabled)
+    download = bool(lease.file_download_enabled)
+    setting = session.get(FileTransferSetting, GLOBAL_SETTING_ID)
+    return_model = GuacamoleTransferPolicyResponse(
+        file_upload_enabled=upload,
+        file_download_enabled=download,
+        file_transfer_label=derive_policy_label(upload, download),
+        file_transfer_drive_name=DRIVE_NAME,
+        file_transfer_drive_path=(
+            str(policy_path_for_lease(lease)) if upload or download else None
+        ),
+        file_transfer_create_drive_path=True,
+        file_transfer_kill_switch_enabled=bool(setting.kill_switch_enabled) if setting else True,
+    )
+    _no_store(response)
+    return return_model
 
 
 @router.post(

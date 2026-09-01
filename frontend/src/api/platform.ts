@@ -45,6 +45,11 @@ export type WorkspaceLeaseStatus =
   | 'FORCE_RELEASED'
 export type GuacamoleLaunchStatus =
   'PENDING' | 'CONNECTED' | 'FAILED' | 'EXPIRED'
+export type FileTransferPolicyLabel =
+  | 'NO_FILE'
+  | 'UPLOAD_ONLY'
+  | 'DOWNLOAD_ONLY'
+  | 'BOTH'
 
 export interface ApiFreshness {
   server_time: string
@@ -126,6 +131,8 @@ export interface RemoteEnvironment {
   workspace_pool_id?: string | null
   status: RemoteEnvironmentStatus
   instructions: string | null
+  file_upload_enabled?: boolean
+  file_download_enabled?: boolean
   vpn_entry_configured?: boolean | null
   bastion_configured?: boolean | null
   credential_configured?: boolean | null
@@ -248,6 +255,21 @@ export interface WorkspaceLease {
   hospital_name?: string | null
   environment_name?: string | null
   workspace_name?: string | null
+  file_upload_enabled?: boolean
+  file_download_enabled?: boolean
+  file_transfer_label?: FileTransferPolicyLabel
+  file_transfer_available?: boolean
+  file_transfer_reason_code?: string | null
+  file_transfer_drive_path?: string | null
+}
+
+export interface FileTransferSettings {
+  kill_switch_enabled: boolean
+  state_available: boolean
+  updated_by: string | null
+  updated_at: string | null
+  active_transfer_count: number
+  freshness: ApiFreshness
 }
 
 export interface WorkspaceLeasePage {
@@ -344,6 +366,8 @@ export interface RemoteEnvironmentInput {
   workspace_pool_id?: string | null
   status: RemoteEnvironmentStatus
   instructions: string | null
+  file_upload_enabled?: boolean
+  file_download_enabled?: boolean
 }
 
 /** Fields accepted by the partial update endpoint. The hospital relationship
@@ -778,6 +802,15 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
 
   getAdminWorkspaceSummary: () =>
     request<AdminWorkspaceSummary>('/api/v1/admin/workspaces/summary'),
+
+  getFileTransferSettings: () =>
+    request<FileTransferSettings>('/api/v1/file-transfer/settings'),
+
+  updateFileTransferSettings: (input) =>
+    request<FileTransferSettings>('/api/v1/file-transfer/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(input),
+    }),
 
   listAdminWorkspaceLeases: (query = {}) =>
     request<AdminWorkspaceLeasePage>(

@@ -7,6 +7,7 @@ import type {
   Hospital,
   LocalUser,
   PlatformApi,
+  FileTransferSettings,
 } from '@/api/platform'
 import { safeErrorMessage } from '@/api/platform'
 import { formatApiDateTime, freshnessAgeMs } from '@/dateTime'
@@ -61,6 +62,10 @@ const hospitals = ref<Hospital[]>([])
 const users = ref<LocalUser[]>([])
 const filterOptionsLoading = ref(false)
 const filterOptionsError = ref('')
+const transferSettings = ref<FileTransferSettings | null>(null)
+const transferSettingsLoading = ref(false)
+const transferSettingsSaving = ref(false)
+const transferSettingsError = ref('')
 let filterOptionsLoaded = false
 let filterOptionsRequest: Promise<void> | null = null
 let pendingPopState = false
@@ -77,6 +82,52 @@ const freshness = ref<ApiFreshness | null>(null)
 const freshnessReceivedAt = ref<number | null>(null)
 let mutationRevision = 0
 let activeLoadCount = 0
+
+async function loadTransferSettings(): Promise<void> {
+  if (!props.api.getFileTransferSettings) return
+  transferSettingsLoading.value = true
+  transferSettingsError.value = ''
+  try {
+    transferSettings.value = await props.api.getFileTransferSettings()
+  } catch (error) {
+    transferSettings.value = null
+    transferSettingsError.value = safeErrorMessage(
+      error,
+      '文件中转状态暂时无法读取。',
+    )
+  } finally {
+    transferSettingsLoading.value = false
+  }
+}
+
+async function toggleTransferKillSwitch(): Promise<void> {
+  if (!props.api.updateFileTransferSettings || !transferSettings.value) return
+  const next = !transferSettings.value.kill_switch_enabled
+  if (
+    next &&
+    typeof window !== 'undefined' &&
+    !window.confirm('开启后会立即取消活动文件传输，但不会关闭 RDP。确认开启吗？')
+  ) {
+    return
+  }
+  transferSettingsSaving.value = true
+  transferSettingsError.value = ''
+  try {
+    transferSettings.value = await props.api.updateFileTransferSettings({
+      kill_switch_enabled: next,
+    })
+    actionNotice.value = next
+      ? '文件中转紧急开关已开启，活动传输已取消。'
+      : '文件中转紧急开关已关闭，新传输可以按租约策略恢复。'
+  } catch (error) {
+    transferSettingsError.value = safeErrorMessage(
+      error,
+      '文件中转紧急开关更新失败。',
+    )
+  } finally {
+    transferSettingsSaving.value = false
+  }
+}
 
 const longLeases = computed(() =>
   leases.value.filter(
@@ -656,6 +707,7 @@ let mounted = false
 onMounted(() => {
   mounted = true
   readUrlState()
+  void loadTransferSettings()
   void load(offset.value).finally(() => {
     if (mounted) polling.start()
   })
@@ -828,6 +880,80 @@ onBeforeUnmount(() => {
         <span>快照异常</span><strong>{{ summary.snapshot_stale_count }}</strong>
       </article>
     </div>
+
+    <section
+      v-if="api.getFileTransferSettings"
+      class="panel transfer-settings-panel"
+      aria-labelledby="transfer-settings-title"
+      data-testid="file-transfer-settings"
+    >
+      <div class="panel-heading">
+        <div>
+          <h2 id="transfer-settings-title">文件中转紧急开关</h2>
+          <p class="muted">
+            仅影响文件传输，不会关闭现有 RDP；开启后会取消活动传输并阻断新传输。
+          </p>
+        </div>
+        <button
+          class="secondary-button"
+          type="button"
+          :disabled="
+            transferSettingsLoading ||
+            transferSettingsSaving ||
+            !transferSettings?.state_available
+          "
+          @click="loadTransferSettings"
+        >
+          {{ transferSettingsLoading ? '读取中…' : '刷新状态' }}
+        </button>
+      </div>
+      <p v-if="transferSettingsError" class="form-error" role="alert">
+        {{ transferSettingsError }}
+      </p>
+      <template v-if="transferSettings">
+        <div class="transfer-settings-summary">
+          <span
+            :class="[
+              'status-pill',
+              transferSettings.kill_switch_enabled
+                ? 'status-error'
+                : 'status-enabled',
+            ]"
+          >
+            {{ transferSettings.kill_switch_enabled ? '已停止传输' : '正常' }}
+          </span>
+          <span class="source-state">
+            活动传输 {{ transferSettings.active_transfer_count }} 个
+          </span>
+          <span class="source-state">
+            最后修改：{{ formatDate(transferSettings.updated_at) }}
+          </span>
+        </div>
+        <button
+          v-if="api.updateFileTransferSettings"
+          class="secondary-button"
+          type="button"
+          :disabled="
+            transferSettingsSaving ||
+            transferSettingsLoading ||
+            !transferSettings.state_available
+          "
+          data-testid="toggle-file-transfer-kill-switch"
+          @click="toggleTransferKillSwitch"
+        >
+          {{
+            transferSettingsSaving
+              ? '更新中…'
+              : transferSettings.kill_switch_enabled
+                ? '关闭紧急开关'
+                : '开启紧急开关'
+          }}
+        </button>
+      </template>
+      <p v-else-if="!transferSettingsLoading" class="muted">
+        文件中转状态暂时不可用，系统按安全策略阻断新传输。
+      </p>
+    </section>
 
     <div v-if="longLeases.length" class="notice warning-notice" role="status">
       有

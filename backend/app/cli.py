@@ -12,6 +12,7 @@ from sqlalchemy import func, select
 from app.auth.local import hash_password, normalize_username, validate_password
 from app.core.config import get_settings
 from app.db.models import (
+    FileTransferSetting,
     LocalCredential,
     User,
     UserIdentity,
@@ -21,6 +22,10 @@ from app.db.models import (
 )
 from app.db.session import SessionLocal
 from app.p2_003e_readiness import run_empty_mysql84_probe, run_readiness, run_readiness_gate
+from app.workspaces.file_transfer import (
+    GLOBAL_SETTING_ID,
+    FileTransferService,
+)
 
 
 def bootstrap_admin(username: str) -> int:
@@ -73,6 +78,41 @@ def bootstrap_admin(username: str) -> int:
     return 0
 
 
+def set_file_transfer_kill_switch(enabled: bool) -> int:
+    """Fence protocol transfers before an operational rollback.
+
+    This command intentionally accepts no actor or browser values.  Rollback
+    is a host operation, so the nullable audit actor records an explicit
+    system action while the persisted setting and cancellations remain the
+    authoritative fence.
+    """
+
+    try:
+        settings = get_settings()
+        with SessionLocal() as session:
+            setting = session.get(FileTransferSetting, GLOBAL_SETTING_ID)
+            if setting is None:
+                print("RESULT: FAIL")
+                print("REASON: file-transfer kill-switch state is unavailable")
+                return 1
+            service = FileTransferService(
+                session,
+                transfer_root=settings.file_transfer_directory_root,
+                volume_limit_ratio=settings.file_transfer_volume_limit_ratio,
+                host_min_free_bytes=settings.file_transfer_host_min_free_bytes,
+            )
+            cancelled = service.set_kill_switch(enabled=enabled)
+            session.commit()
+    except Exception:
+        print("RESULT: FAIL")
+        print("REASON: file-transfer kill-switch operation failed")
+        return 1
+    print("RESULT: PASS")
+    print(f"KILL_SWITCH_ENABLED: {str(bool(enabled)).lower()}")
+    print(f"CANCELLED_COUNT: {cancelled}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="remote-ops")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -85,6 +125,10 @@ def main() -> int:
     readiness_gate.add_argument("--fixture-file", required=True)
     readiness_gate.add_argument("--catalog-file", required=True)
     subparsers.add_parser("p2-003e-empty-mysql84-probe")
+    kill_switch = subparsers.add_parser("file-transfer-kill-switch")
+    kill_mode = kill_switch.add_mutually_exclusive_group(required=True)
+    kill_mode.add_argument("--enabled", action="store_true")
+    kill_mode.add_argument("--disabled", action="store_true")
     args = parser.parse_args()
     if args.command == "bootstrap-admin":
         return bootstrap_admin(args.username)
@@ -107,6 +151,8 @@ def main() -> int:
     if args.command == "p2-003e-empty-mysql84-probe":
         with SessionLocal() as session:
             return run_empty_mysql84_probe(settings=get_settings(), session=session)
+    if args.command == "file-transfer-kill-switch":
+        return set_file_transfer_kill_switch(args.enabled)
     return 1
 
 

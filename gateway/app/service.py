@@ -19,7 +19,9 @@ from app.schemas import (
     CommitResponse,
     ConnectEvent,
     DisconnectEvent,
+    ExtensionTransferEventRequest,
     Operation,
+    TransferPolicyResponse,
 )
 from app.security import derived_opaque, digest
 from app.store import (
@@ -158,6 +160,10 @@ class ControlPort(Protocol):
 
     def send_event(self, *, event_type: str, payload: dict[str, object]) -> EventSendResult: ...
 
+    def transfer_policy(
+        self, *, lease_id: UUID, launch_reference: str
+    ) -> TransferPolicyResponse: ...
+
 
 def _opaque(settings: Settings, label: str) -> str:
     return derived_opaque(settings.gateway_key.get_secret_value(), label)
@@ -183,6 +189,13 @@ class ExtensionRedeem:
     launch_reference: str
     operation: Operation
     expires_at: datetime
+    file_upload_enabled: bool = False
+    file_download_enabled: bool = False
+    file_transfer_label: str = "NO_FILE"
+    file_transfer_drive_name: str = "RemoteOps 文件中转"
+    file_transfer_drive_path: str | None = None
+    file_transfer_create_drive_path: bool = True
+    file_transfer_kill_switch_enabled: bool = True
 
 
 def _canonical_hash(payload: Mapping[str, object]) -> str:
@@ -249,6 +262,35 @@ def _validate_authorize_response(
         or claim_expires_at > expires_at
     ):
         raise GatewayError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
+    expected_label = (
+        "BOTH"
+        if response.file_upload_enabled and response.file_download_enabled
+        else "UPLOAD_ONLY"
+        if response.file_upload_enabled
+        else "DOWNLOAD_ONLY"
+        if response.file_download_enabled
+        else "NO_FILE"
+    )
+    if response.file_transfer_label != expected_label:
+        raise GatewayError(
+            "CONTROL_API_VERSION_MISMATCH",
+            "Control API transfer policy is inconsistent",
+            503,
+        )
+    if expected_label == "NO_FILE" and response.file_transfer_drive_path is not None:
+        raise GatewayError(
+            "CONTROL_API_VERSION_MISMATCH",
+            "Control API transfer policy is inconsistent",
+            503,
+        )
+    if response.file_transfer_drive_path is not None and not (
+        response.file_transfer_drive_path.startswith("/transfer/")
+    ):
+        raise GatewayError(
+            "CONTROL_API_VERSION_MISMATCH",
+            "Control API transfer policy is inconsistent",
+            503,
+        )
 
 
 class GatewayService:
@@ -264,6 +306,10 @@ class GatewayService:
         self.store = store or MemoryStore()
         self.control = control or ControlClient(settings)
         self.adapter = adapter
+        # The policy is also fetched from the API during extension redeem, so
+        # this cache only avoids an extra round trip during one Gateway
+        # process.  It is not a source of truth and is safe to lose on restart.
+        self._transfer_policies: dict[str, TransferPolicyResponse] = {}
 
     def issue_launch(
         self,
@@ -401,6 +447,15 @@ class GatewayService:
             operation=operation,
         )
         _validate_authorize_response(claim_response, launch=launch, operation=operation)
+        self._transfer_policies[launch.launch_reference] = TransferPolicyResponse(
+            file_upload_enabled=claim_response.file_upload_enabled,
+            file_download_enabled=claim_response.file_download_enabled,
+            file_transfer_label=claim_response.file_transfer_label,
+            file_transfer_drive_name=claim_response.file_transfer_drive_name,
+            file_transfer_drive_path=claim_response.file_transfer_drive_path,
+            file_transfer_create_drive_path=claim_response.file_transfer_create_drive_path,
+            file_transfer_kill_switch_enabled=claim_response.file_transfer_kill_switch_enabled,
+        )
         claim = self.store.find_claim_by_id(claim_response.authorization_id)
         if claim is None:
             claim = ClaimRecord(
@@ -720,12 +775,33 @@ class GatewayService:
             raise GatewayError(
                 "GUACAMOLE_CATALOG_BINDING_MISMATCH", "Guacamole catalog binding failed", 409
             )
+        policy = self._transfer_policies.get(launch.launch_reference)
+        if policy is None:
+            transfer_policy = getattr(self.control, "transfer_policy", None)
+            if transfer_policy is None:
+                raise GatewayError(
+                    "CONTROL_API_VERSION_MISMATCH",
+                    "Control API transfer policy is unavailable",
+                    503,
+                )
+            policy = transfer_policy(
+                lease_id=launch.lease_id,
+                launch_reference=launch.launch_reference,
+            )
+            self._transfer_policies[launch.launch_reference] = policy
         return ExtensionRedeem(
             connection_id=launch.connection_id,
             lease_id=launch.lease_id,
             launch_reference=launch.launch_reference,
             operation=Operation(ticket.operation),
             expires_at=_utc(launch.expires_at),
+            file_upload_enabled=policy.file_upload_enabled,
+            file_download_enabled=policy.file_download_enabled,
+            file_transfer_label=policy.file_transfer_label,
+            file_transfer_drive_name=policy.file_transfer_drive_name,
+            file_transfer_drive_path=policy.file_transfer_drive_path,
+            file_transfer_create_drive_path=policy.file_transfer_create_drive_path,
+            file_transfer_kill_switch_enabled=policy.file_transfer_kill_switch_enabled,
         )
 
     def extension_event(
@@ -765,6 +841,44 @@ class GatewayService:
                 launch_reference=launch.launch_reference,
             )
         return self.store.enqueue_extension_event(event, ticket_digest=digest(raw_ticket))
+
+    def extension_transfer_event(
+        self, payload: ExtensionTransferEventRequest
+    ) -> OutboxEvent:
+        """Persist an authenticated protocol transfer event for API delivery."""
+
+        _ticket, _session, launch = self._extension_context(
+            raw_ticket=payload.browser_ticket,
+            browser_session=payload.browser_session,
+            allow_revoked_ticket=True,
+        )
+        # The extension has already reduced the display name to a stable
+        # digest. Keep the raw filename outside Gateway and every retryable
+        # outbox body.
+        body = payload.model_dump(
+            mode="json", exclude={"browser_ticket", "browser_session"}
+        )
+        body.update(
+            {
+                "lease_id": str(launch.lease_id),
+                "launch_reference": launch.launch_reference,
+            }
+        )
+        event = OutboxEvent(
+            event_id=uuid4(),
+            event_key=(
+                f"transfer|{launch.lease_id}|{payload.transfer_id}|{payload.status}"
+            ),
+            event_type="transfer",
+            lease_id=launch.lease_id,
+            launch_reference=launch.launch_reference,
+            guacamole_session_id=payload.guacamole_session_id,
+            body=body,
+            body_sha256=_canonical_hash(body),
+        )
+        return self.store.enqueue_extension_event(
+            event, ticket_digest=digest(payload.browser_ticket)
+        )
 
     @staticmethod
     def _connect_event_row(event: ConnectEvent) -> OutboxEvent:

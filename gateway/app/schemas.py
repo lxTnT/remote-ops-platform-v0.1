@@ -66,6 +66,17 @@ class AuthorizeResponse(StrictModel):
     lease_status: str
     expires_at: datetime
     claim_expires_at: datetime
+    # Transfer fields are optional only for in-process legacy test doubles;
+    # the HTTP ControlClient enforces their presence before parsing so an old
+    # API/JAR combination remains fail-closed.  Safe defaults never enable a
+    # direction or synthesize a BOTH policy.
+    file_upload_enabled: bool = False
+    file_download_enabled: bool = False
+    file_transfer_label: str = "NO_FILE"
+    file_transfer_drive_name: str = "RemoteOps 文件中转"
+    file_transfer_drive_path: str | None = None
+    file_transfer_create_drive_path: bool = True
+    file_transfer_kill_switch_enabled: bool = True
 
 
 class CommitResponse(StrictModel):
@@ -112,6 +123,23 @@ class ExtensionRedeemResponse(StrictModel):
     launch_reference: str = Field(min_length=1, max_length=255)
     operation: Operation
     expires_at: datetime
+    file_upload_enabled: bool = False
+    file_download_enabled: bool = False
+    file_transfer_label: str = "NO_FILE"
+    file_transfer_drive_name: str = "RemoteOps 文件中转"
+    file_transfer_drive_path: str | None = None
+    file_transfer_create_drive_path: bool = True
+    file_transfer_kill_switch_enabled: bool = True
+
+
+class TransferPolicyResponse(StrictModel):
+    file_upload_enabled: bool
+    file_download_enabled: bool
+    file_transfer_label: str
+    file_transfer_drive_name: str
+    file_transfer_drive_path: str | None
+    file_transfer_create_drive_path: bool
+    file_transfer_kill_switch_enabled: bool
 
 
 class ExtensionEventRequest(StrictModel):
@@ -127,6 +155,27 @@ class ExtensionEventRequest(StrictModel):
 class ExtensionEventResponse(StrictModel):
     event_id: UUID
     status: EventState
+
+
+class ExtensionTransferEventRequest(StrictModel):
+    """Authenticated exact protocol transfer event from the Java extension."""
+
+    browser_ticket: str = Field(min_length=1, max_length=512)
+    browser_session: str = Field(min_length=1, max_length=512)
+    guacamole_session_id: str = Field(min_length=1, max_length=255)
+    transfer_id: str = Field(min_length=1, max_length=255, pattern=r"^[A-Za-z0-9._:-]{1,255}$")
+    direction: Literal["UPLOAD", "DOWNLOAD"]
+    status: Literal["STARTED", "COMPLETED", "FAILED", "CANCELLED"]
+    byte_count: int = Field(default=0, ge=0)
+    extension: str = Field(
+        min_length=1,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$",
+    )
+    reason_code: str = Field(min_length=1, max_length=64)
+    # The extension derives this digest before crossing the control-plane
+    # boundary. Raw filenames are never accepted by or persisted in Gateway.
+    file_name_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class ExtensionSessionStatusRequest(StrictModel):

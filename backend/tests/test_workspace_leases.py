@@ -2340,7 +2340,7 @@ def test_noop_directory_cleaner_rejects_enabled_transfer_without_real_cleaner() 
 
 
 def test_release_default_directory_gate_is_fail_closed_when_transfer_enabled(
-    workspace_db, monkeypatch
+    workspace_db, monkeypatch, tmp_path
 ) -> None:
     import app.workspaces.reuse as reuse_module
 
@@ -2348,7 +2348,11 @@ def test_release_default_directory_gate_is_fail_closed_when_transfer_enabled(
     monkeypatch.setattr(
         reuse_module,
         "get_settings",
-        lambda: Settings(database_url="sqlite:///ignored", file_transfer_enabled=True),
+        lambda: Settings(
+            database_url="sqlite:///ignored",
+            file_transfer_enabled=True,
+            file_transfer_directory_root=str(tmp_path),
+        ),
     )
     now = utcnow()
     with workspace_db() as session:

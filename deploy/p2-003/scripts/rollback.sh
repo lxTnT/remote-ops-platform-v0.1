@@ -114,6 +114,17 @@ manifest_sidecar_sha="$(awk '
 # package. Named volumes are intentionally retained for database, audit,
 # outbox, release-fence and retry state.
 COMPOSE=(docker compose --project-directory "$ROOT_DIR" --env-file "$ROOT_DIR/.env" -f "$ROOT_DIR/docker-compose.yml")
+
+enable_file_transfer_kill_switch() {
+  # Fence active protocol streams before containers are stopped. The command
+  # emits only redacted RESULT/KILL_SWITCH_ENABLED/CANCELLED_COUNT fields;
+  # unavailable state is a hard rollback failure rather than permission to
+  # proceed.
+  "${COMPOSE[@]}" --profile admin run --rm --no-deps --pull never -T admin-cli \
+    python -m app.cli file-transfer-kill-switch --enabled || fail
+}
+
+enable_file_transfer_kill_switch
 "${COMPOSE[@]}" down --remove-orphans
 
 (

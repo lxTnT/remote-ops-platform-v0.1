@@ -87,6 +87,8 @@ class RemoteEnvironmentResponse(BaseModel):
     workspace_pool_id: UUID | None
     status: RemoteEnvironmentStatus
     instructions: str | None
+    file_upload_enabled: bool
+    file_download_enabled: bool
     vpn_entry_configured: bool
     bastion_configured: bool
     computed_state: str
@@ -123,6 +125,8 @@ class RemoteEnvironmentCreate(BaseModel):
     workspace_pool_id: UUID | None = None
     status: RemoteEnvironmentStatus
     instructions: str | None = Field(default=None, max_length=2000)
+    file_upload_enabled: bool = True
+    file_download_enabled: bool = False
 
     @field_validator("name")
     @classmethod
@@ -146,6 +150,8 @@ class RemoteEnvironmentPatch(BaseModel):
     workspace_pool_id: UUID | None = None
     status: RemoteEnvironmentStatus | None = None
     instructions: str | None = Field(default=None, max_length=2000)
+    file_upload_enabled: bool | None = None
+    file_download_enabled: bool | None = None
 
     @field_validator("name")
     @classmethod
@@ -157,7 +163,14 @@ class RemoteEnvironmentPatch(BaseModel):
 
     @model_validator(mode="after")
     def reject_null_for_non_nullable_fields(self) -> RemoteEnvironmentPatch:
-        for field_name in ("name", "environment_type", "workspace_policy", "status"):
+        for field_name in (
+            "name",
+            "environment_type",
+            "workspace_policy",
+            "status",
+            "file_upload_enabled",
+            "file_download_enabled",
+        ):
             if field_name in self.model_fields_set and getattr(self, field_name) is None:
                 raise ValueError(f"{field_name} cannot be null")
         return self
@@ -251,6 +264,8 @@ def remote_environment_response(
         workspace_pool_id=environment.workspace_pool_id,
         status=environment.status,
         instructions=environment.instructions,
+        file_upload_enabled=bool(environment.file_upload_enabled),
+        file_download_enabled=bool(environment.file_download_enabled),
         vpn_entry_configured=bool(environment.vpn_entry),
         bastion_configured=bool(environment.bastion_url),
         computed_state=computed_state,

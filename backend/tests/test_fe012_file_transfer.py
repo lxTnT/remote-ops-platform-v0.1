@@ -1,0 +1,287 @@
+from __future__ import annotations
+
+import os
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+from sqlalchemy import create_engine, update
+from sqlalchemy.orm import Session
+
+from app.core.config import Settings
+from app.db.base import Base
+from app.db.models import (
+    EnvironmentType,
+    FileTransferOutbox,
+    FileTransferSetting,
+    Hospital,
+    RemoteEnvironment,
+    RemoteEnvironmentStatus,
+    TransferDirection,
+    TransferStatus,
+    User,
+    UserRole,
+    UserStatus,
+    WorkspaceLease,
+    WorkspaceLeaseStatus,
+    WorkspacePolicy,
+)
+from app.tasks.file_transfer import (
+    DEAD_LETTER,
+    DELIVERED,
+    RETRYABLE,
+    drain_file_transfer_outbox,
+    run_file_transfer_outbox_once,
+)
+from app.workspaces.file_transfer import (
+    FileTransferService,
+    derive_policy_label,
+    lease_directory_path,
+    new_lease_directory_name,
+    prepare_lease_directory,
+    validate_transfer_path,
+)
+
+
+@pytest.fixture
+def session() -> Session:
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    with Session(engine) as value:
+        yield value
+    Base.metadata.drop_all(engine)
+    engine.dispose()
+
+
+def _lease(session: Session, *, upload: bool = True, download: bool = False) -> WorkspaceLease:
+    user = User(id=uuid.uuid4(), name="operator", role=UserRole.OPERATOR, status=UserStatus.ACTIVE)
+    hospital = Hospital(
+        id=uuid.uuid4(),
+        external_hospital_id="hospital-external",
+        feishu_record_id="record",
+        name="hospital",
+    )
+    environment = RemoteEnvironment(
+        id=uuid.uuid4(),
+        hospital_id=hospital.id,
+        name="environment",
+        environment_type=EnvironmentType.TEST,
+        workspace_policy=WorkspacePolicy.DEDICATED,
+        status=RemoteEnvironmentStatus.ENABLED,
+        file_upload_enabled=upload,
+        file_download_enabled=download,
+    )
+    lease = WorkspaceLease(
+        id=uuid.uuid4(),
+        workspace_instance_id=uuid.uuid4(),
+        remote_environment_id=environment.id,
+        user_id=user.id,
+        status=WorkspaceLeaseStatus.LEASED,
+        expected_end_at=datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=1),
+        file_upload_enabled=upload,
+        file_download_enabled=download,
+        transfer_directory_name=new_lease_directory_name(),
+    )
+    # The model helper is intentionally only a test convenience; the service
+    # path supplies a real future expiry when acquiring a lease.
+    session.add_all([user, hospital, environment, lease])
+    session.commit()
+    return lease
+
+
+def test_policy_label_is_derived_from_two_flags() -> None:
+    assert derive_policy_label(False, False) == "NO_FILE"
+    assert derive_policy_label(True, False) == "UPLOAD_ONLY"
+    assert derive_policy_label(False, True) == "DOWNLOAD_ONLY"
+    assert derive_policy_label(True, True) == "BOTH"
+
+
+def test_lease_directory_name_and_path_are_opaque_and_contained(tmp_path: Path) -> None:
+    root = tmp_path / "transfer"
+    root.mkdir()
+    name = new_lease_directory_name()
+    path = lease_directory_path(root, name)
+    assert path.parent == root.resolve()
+    assert path.name == name
+    with pytest.raises(ValueError):
+        lease_directory_path(root, "../escape")
+
+
+@pytest.mark.parametrize("value", ["../secret.txt", r"a\\b.txt", "CON.txt", "a\x00.txt", "/tmp/x"])
+def test_transfer_path_rejects_escape_and_windows_dangerous_names(value: str) -> None:
+    with pytest.raises(ValueError):
+        validate_transfer_path(value, Path("/transfer/opaque-lease"))
+
+
+def test_start_and_terminal_events_are_persisted_idempotently(
+    session: Session, tmp_path: Path
+) -> None:
+    lease = _lease(session, upload=True)
+    setting = FileTransferSetting(id="global", kill_switch_enabled=False)
+    session.add(setting)
+    session.commit()
+    service = FileTransferService(session, transfer_root=tmp_path, host_free_bytes=30 * 1024**3)
+    record = service.start(
+        lease=lease,
+        operator_id=lease.user_id,
+        transfer_id="transfer-1",
+        direction=TransferDirection.UPLOAD,
+        file_name="safe.txt",
+        extension="txt",
+    )
+    assert record.status == TransferStatus.STARTED
+    completed = service.terminal(
+        transfer_id=record.id,
+        status=TransferStatus.COMPLETED,
+        byte_count=25,
+        reason_code="TRANSFER_COMPLETED",
+    )
+    replay = service.terminal(
+        transfer_id=record.id,
+        status=TransferStatus.FAILED,
+        byte_count=99,
+        reason_code="LATE_FRAME",
+    )
+    assert completed.id == replay.id
+    assert replay.status == TransferStatus.COMPLETED
+    assert replay.byte_count == 25
+    assert len(record.outbox_events) == 2
+
+
+def test_start_accepts_opaque_filename_digest_from_gateway(
+    session: Session, tmp_path: Path
+) -> None:
+    lease = _lease(session, upload=True)
+    session.add(FileTransferSetting(id="global", kill_switch_enabled=False))
+    session.commit()
+    service = FileTransferService(session, transfer_root=tmp_path, host_free_bytes=30 * 1024**3)
+
+    record = service.start(
+        lease=lease,
+        operator_id=lease.user_id,
+        transfer_id="gateway-digest-1",
+        direction=TransferDirection.UPLOAD,
+        file_name_digest="a" * 64,
+        extension="txt",
+    )
+
+    assert record.file_name_digest == "a" * 64
+
+
+def test_direction_and_kill_switch_are_fail_closed_without_touching_rdp(
+    session: Session, tmp_path: Path
+) -> None:
+    lease = _lease(session, upload=False, download=False)
+    session.add(FileTransferSetting(id="global", kill_switch_enabled=True))
+    session.commit()
+    service = FileTransferService(session, transfer_root=tmp_path, host_free_bytes=30 * 1024**3)
+    with pytest.raises(ValueError, match="GLOBAL_TRANSFER_DISABLED"):
+        service.start(
+            lease=lease,
+            operator_id=lease.user_id,
+            transfer_id="blocked",
+            direction=TransferDirection.UPLOAD,
+            file_name="safe.txt",
+            extension="txt",
+        )
+
+
+def test_prepare_lease_directory_is_private_and_group_writable(tmp_path: Path) -> None:
+    root = tmp_path / "transfer"
+    root.mkdir()
+    directory = prepare_lease_directory(root, new_lease_directory_name())
+    assert directory.parent == root.resolve()
+    mode = directory.stat().st_mode & 0o777
+    assert mode & 0o700 == 0o700
+    if os.name != "nt":
+        assert mode == 0o770
+    directory.rmdir()
+
+
+def _started_transfer(session: Session, tmp_path: Path):
+    lease = _lease(session, upload=True)
+    session.add(FileTransferSetting(id="global", kill_switch_enabled=False))
+    session.commit()
+    service = FileTransferService(session, transfer_root=tmp_path, host_free_bytes=30 * 1024**3)
+    record = service.start(
+        lease=lease,
+        operator_id=lease.user_id,
+        transfer_id=f"outbox-{uuid.uuid4().hex}",
+        direction=TransferDirection.UPLOAD,
+        file_name_digest="b" * 64,
+        extension="txt",
+    )
+    event_id = record.outbox_events[0].id
+    session.commit()
+    return record, event_id
+
+
+def test_outbox_delivery_is_bounded_and_idempotent(session: Session, tmp_path: Path) -> None:
+    _record, event_id = _started_transfer(session, tmp_path)
+    settings = Settings(database_url="sqlite:///ignored")
+    seen: list[dict[str, object]] = []
+    row = run_file_transfer_outbox_once(
+        session,
+        settings=settings,
+        consumer=lambda payload: seen.append(dict(payload)),
+    )
+    assert row is not None
+    assert row.__dict__.get("_last_delivery_status") == DELIVERED
+    session.rollback()
+    delivered = session.get(FileTransferOutbox, event_id)
+    assert delivered is not None and delivered.status == DELIVERED
+    assert len(seen) == 1
+    session.rollback()
+    assert drain_file_transfer_outbox(session, settings=settings) == 0
+
+
+def test_outbox_delivery_retries_then_dead_letters(session: Session, tmp_path: Path) -> None:
+    _record, event_id = _started_transfer(session, tmp_path)
+    settings = Settings(
+        database_url="sqlite:///ignored",
+        file_transfer_outbox_max_attempts=2,
+        file_transfer_outbox_retry_seconds=1,
+    )
+    row = run_file_transfer_outbox_once(
+        session,
+        settings=settings,
+        consumer=lambda _payload: (_ for _ in ()).throw(RuntimeError("sink")),
+    )
+    assert row is not None and row.__dict__.get("_last_delivery_status") == RETRYABLE
+    session.rollback()
+    retryable = session.get(FileTransferOutbox, event_id)
+    assert retryable is not None and retryable.status == RETRYABLE
+    retry_at = retryable.next_attempt_at
+    session.rollback()
+    row = run_file_transfer_outbox_once(
+        session,
+        settings=settings,
+        consumer=lambda _payload: (_ for _ in ()).throw(RuntimeError("sink")),
+        now=retry_at + timedelta(seconds=1),
+    )
+    assert row is not None and row.__dict__.get("_last_delivery_status") == DEAD_LETTER
+    session.rollback()
+    dead = session.get(FileTransferOutbox, event_id)
+    assert dead is not None and dead.status == DEAD_LETTER and dead.attempts == 2
+
+
+def test_outbox_expired_claim_is_recovered(session: Session, tmp_path: Path) -> None:
+    _record, event_id = _started_transfer(session, tmp_path)
+    session.execute(
+        update(FileTransferOutbox)
+        .where(FileTransferOutbox.id == event_id)
+        .values(
+            status="IN_FLIGHT",
+            lease_owner="crashed-worker",
+            lease_expires_at=datetime.now(timezone.utc).replace(tzinfo=None)
+            - timedelta(seconds=1),
+        )
+    )
+    session.commit()
+    row = run_file_transfer_outbox_once(
+        session,
+        settings=Settings(database_url="sqlite:///ignored"),
+        now=datetime.now(timezone.utc).replace(tzinfo=None),
+    )
+    assert row is not None and row.__dict__.get("_last_delivery_status") == DELIVERED

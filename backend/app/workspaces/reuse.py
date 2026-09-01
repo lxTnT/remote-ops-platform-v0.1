@@ -375,10 +375,26 @@ def evaluate_reuse(
 
     if directory_cleaner is None:
         settings = get_settings()
-        cleaner: LeaseDirectoryCleaner = NoopLeaseDirectoryCleaner(
-            file_transfer_enabled=settings.file_transfer_enabled,
-            directory_root=settings.file_transfer_directory_root,
-        )
+        if settings.file_transfer_enabled and settings.file_transfer_directory_root:
+            # Keep the default release path safe without making callers know
+            # how the opaque lease directory is stored.  The import is lazy
+            # to avoid a module cycle between the reuse protocol and the
+            # concrete cleaner.
+            from app.workspaces.file_transfer import LeaseTransferDirectoryCleaner
+
+            cleaner = LeaseTransferDirectoryCleaner(
+                settings.file_transfer_directory_root,
+                lambda lease_id: (
+                    session.get(WorkspaceLease, lease_id).transfer_directory_name
+                    if session.get(WorkspaceLease, lease_id) is not None
+                    else None
+                ),
+            )
+        else:
+            cleaner = NoopLeaseDirectoryCleaner(
+                file_transfer_enabled=settings.file_transfer_enabled,
+                directory_root=settings.file_transfer_directory_root,
+            )
     else:
         cleaner = directory_cleaner
     try:

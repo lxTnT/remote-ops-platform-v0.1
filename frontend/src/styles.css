@@ -730,6 +730,25 @@ h3 {
 .environment-form textarea {
   resize: vertical;
 }
+.transfer-policy-fieldset {
+  border: 1px solid var(--fe-border);
+  border-radius: 10px;
+  padding: 12px 14px 14px;
+}
+.transfer-policy-fieldset legend {
+  padding: 0 5px;
+  font-weight: 700;
+}
+.transfer-settings-panel {
+  display: grid;
+  gap: 12px;
+}
+.transfer-settings-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
 .form-error {
   grid-column: 1 / -1;
   margin: 0;

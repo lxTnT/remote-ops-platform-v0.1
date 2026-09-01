@@ -15,6 +15,7 @@ from app.schemas import (
     ExtensionRedeemResponse,
     ExtensionSessionStatusRequest,
     ExtensionSessionStatusResponse,
+    ExtensionTransferEventRequest,
     LaunchRequest,
     LaunchResponse,
     ReconnectRequest,
@@ -255,6 +256,13 @@ def _register_routes(application: FastAPI, settings: Settings, service: GatewayS
             launch_reference=result.launch_reference,
             operation=result.operation,
             expires_at=result.expires_at,
+            file_upload_enabled=result.file_upload_enabled,
+            file_download_enabled=result.file_download_enabled,
+            file_transfer_label=result.file_transfer_label,
+            file_transfer_drive_name=result.file_transfer_drive_name,
+            file_transfer_drive_path=result.file_transfer_drive_path,
+            file_transfer_create_drive_path=result.file_transfer_create_drive_path,
+            file_transfer_kill_switch_enabled=result.file_transfer_kill_switch_enabled,
         )
 
     @application.post("/v1/extension/events", response_model=ExtensionEventResponse)
@@ -280,6 +288,26 @@ def _register_routes(application: FastAPI, settings: Settings, service: GatewayS
             guacamole_session_id=payload.guacamole_session_id,
             disconnect_reason=payload.disconnect_reason,
         )
+        no_store(response)
+        return ExtensionEventResponse(event_id=event.event_id, status=event.status)
+
+    @application.post("/v1/extension/transfer-events", response_model=ExtensionEventResponse)
+    def extension_transfer_event(
+        payload: ExtensionTransferEventRequest,
+        response: Response,
+        x_guacamole_extension_key: str | None = Header(default=None),
+    ) -> ExtensionEventResponse:
+        expected = (
+            settings.extension_key.get_secret_value()
+            if settings.extension_key is not None
+            else None
+        )
+        require_key(
+            x_guacamole_extension_key,
+            expected,
+            "GUACAMOLE_EXTENSION_UNAUTHORIZED",
+        )
+        event = service.extension_transfer_event(payload)
         no_store(response)
         return ExtensionEventResponse(event_id=event.event_id, status=event.status)
 

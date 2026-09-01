@@ -77,6 +77,8 @@ const emptyForm = (): RemoteEnvironmentForm => ({
   workspace_pool_id: null,
   status: 'CONFIGURING',
   instructions: null,
+  file_upload_enabled: true,
+  file_download_enabled: false,
 })
 
 const form = reactive<RemoteEnvironmentForm>(emptyForm())
@@ -116,6 +118,17 @@ function configuredLabel(value: boolean | null | undefined): string {
   if (value === true) return '已配置'
   if (value === false) return '未配置'
   return '待后端返回'
+}
+
+function transferPolicyLabel(
+  upload: boolean | undefined,
+  download: boolean | undefined,
+): string {
+  if (upload === undefined || download === undefined) return '待后端返回'
+  if (upload && download) return '双向'
+  if (upload) return '仅上传'
+  if (download) return '仅下载'
+  return '未启用'
 }
 
 function environmentAvailability(
@@ -204,6 +217,8 @@ function resetForm(environment?: RemoteEnvironment) {
         workspace_pool_id: environment.workspace_pool_id ?? null,
         status: environment.status,
         instructions: environment.instructions,
+        file_upload_enabled: environment.file_upload_enabled ?? false,
+        file_download_enabled: environment.file_download_enabled ?? false,
       }
     : emptyForm()
   Object.assign(form, next)
@@ -635,6 +650,19 @@ onBeforeUnmount(() => {
                     {{ configuredLabel(environment.credential_configured) }}
                   </dd>
                 </div>
+                <div>
+                  <dt>文件中转</dt>
+                  <dd
+                    data-testid="environment-file-transfer-policy"
+                  >
+                    {{
+                      transferPolicyLabel(
+                        environment.file_upload_enabled,
+                        environment.file_download_enabled,
+                      )
+                    }}
+                  </dd>
+                </div>
               </dl>
               <p v-if="environment.instructions" class="instructions">
                 {{ environment.instructions }}
@@ -813,6 +841,20 @@ onBeforeUnmount(() => {
                 <option value="DISABLED">停用</option>
               </select></label
             >
+            <fieldset class="full-width transfer-policy-fieldset">
+              <legend>文件中转策略</legend>
+              <p class="muted">
+                只影响新申请的租约；已申请的租约会保留原有策略。默认仅允许上传。
+              </p>
+              <label class="checkbox-label">
+                <input v-model="form.file_upload_enabled" type="checkbox" />
+                允许上传到 Windows 文件中转目录
+              </label>
+              <label class="checkbox-label">
+                <input v-model="form.file_download_enabled" type="checkbox" />
+                允许从 Windows 文件中转目录下载
+              </label>
+            </fieldset>
             <label class="full-width"
               >使用说明<textarea
                 v-model="form.instructions"

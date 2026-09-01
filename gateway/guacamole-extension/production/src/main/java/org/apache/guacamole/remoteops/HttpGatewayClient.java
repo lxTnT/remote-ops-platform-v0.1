@@ -60,21 +60,40 @@ public final class HttpGatewayClient implements ExtensionGateway {
                 "browser_ticket", require(ticket, "ticket"),
                 "browser_session", require(browserSession, "browser session"),
                 "catalog_digest", requireDigest(catalogDigest));
-        Map<String, String> response = post("/v1/extension/redeem", body);
+        Map<String, String> response = JsonCodec.parseScalarObject(
+                postRaw("/v1/extension/redeem", body));
         requireExactKeys(response, "connection_id", "lease_id", "launch_reference",
-                "operation", "expires_at");
+                "operation", "expires_at", "file_upload_enabled",
+                "file_download_enabled", "file_transfer_label", "file_transfer_drive_name",
+                "file_transfer_drive_path", "file_transfer_create_drive_path",
+                "file_transfer_kill_switch_enabled");
         String operation = response.get("operation");
         if (!"INITIAL_REDEEM".equals(operation) && !"RECONNECT".equals(operation))
             throw new IllegalArgumentException("Gateway operation is invalid");
         Instant expiresAt = Instant.parse(response.get("expires_at"));
         if (!expiresAt.isAfter(Instant.now()))
             throw new IllegalArgumentException("Gateway launch has expired");
+        boolean upload = booleanField(response, "file_upload_enabled");
+        boolean download = booleanField(response, "file_download_enabled");
+        boolean createPath = booleanField(response, "file_transfer_create_drive_path");
+        boolean killSwitch = booleanField(response, "file_transfer_kill_switch_enabled");
+        String drivePath = response.get("file_transfer_drive_path");
+        LeaseDrivePolicy drivePolicy = new LeaseDrivePolicy(
+                upload,
+                download,
+                require(response.get("file_transfer_drive_name"), "drive name"),
+                drivePath,
+                createPath);
+        if (!drivePolicy.getPolicyName().equals(response.get("file_transfer_label")))
+            throw new IllegalArgumentException("Gateway transfer policy is inconsistent");
         return new RedeemResult(
                 response.get("connection_id"),
                 UUID.fromString(response.get("lease_id")),
                 response.get("launch_reference"),
                 operation,
-                expiresAt);
+                expiresAt,
+                drivePolicy,
+                killSwitch);
     }
 
     @Override
@@ -109,6 +128,37 @@ public final class HttpGatewayClient implements ExtensionGateway {
         require(response.get("status"), "event status");
     }
 
+    @Override
+    public void sendTransferEvent(
+            String ticket,
+            String browserSession,
+            String guacamoleSessionId,
+            String transferId,
+            String direction,
+            String status,
+            long byteCount,
+            String extension,
+            String reasonCode,
+            String fileNameDigest) throws Exception {
+        if (byteCount < 0)
+            throw new IllegalArgumentException("byte count cannot be negative");
+        String body = JsonCodec.object(
+                "browser_ticket", require(ticket, "ticket"),
+                "browser_session", require(browserSession, "browser session"),
+                "guacamole_session_id", require(guacamoleSessionId, "Guacamole session id"),
+                "transfer_id", require(transferId, "transfer id"),
+                "direction", require(direction, "direction"),
+                "status", require(status, "status"),
+                "byte_count", String.valueOf(byteCount),
+                "extension", require(extension, "extension"),
+                "reason_code", require(reasonCode, "reason code"),
+                "file_name_digest", requireDigest(fileNameDigest));
+        Map<String, String> response = post("/v1/extension/transfer-events", body);
+        requireExactKeys(response, "event_id", "status");
+        UUID.fromString(response.get("event_id"));
+        require(response.get("status"), "transfer event status");
+    }
+
     private Map<String, String> post(String path, String body) throws Exception {
         Exception last = null;
         for (int attempt = 0; attempt < 3; attempt++) {
@@ -134,6 +184,69 @@ public final class HttpGatewayClient implements ExtensionGateway {
             }
         }
         throw last == null ? new IOException("Gateway request failed") : last;
+    }
+
+    private String postRaw(String path, String body) throws Exception {
+        Exception last = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            try {
+                return postOnceRaw(path, body);
+            }
+            catch (HttpStatusException exception) {
+                if (!exception.isRetryable() || attempt == 2)
+                    throw exception;
+                last = exception;
+            }
+            catch (IOException exception) {
+                if (attempt == 2)
+                    throw exception;
+                last = exception;
+            }
+            try {
+                Thread.sleep(50L * (attempt + 1));
+            }
+            catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                throw exception;
+            }
+        }
+        throw last == null ? new IOException("Gateway request failed") : last;
+    }
+
+    private String postOnceRaw(String path, String body) throws Exception {
+        URL url = new URL(baseUrl + path);
+        HttpURLConnection rawConnection = (HttpURLConnection) url.openConnection();
+        if (!(rawConnection instanceof HttpsURLConnection))
+            throw new IOException("Gateway connection is not HTTPS");
+        HttpsURLConnection connection = (HttpsURLConnection) rawConnection;
+        connection.setSSLSocketFactory(sslContext.getSocketFactory());
+        connection.setInstanceFollowRedirects(false);
+        connection.setRequestMethod("POST");
+        connection.setConnectTimeout(timeoutMillis);
+        connection.setReadTimeout(timeoutMillis);
+        connection.setDoOutput(true);
+        connection.setRequestProperty("Accept", "application/json");
+        connection.setRequestProperty("Content-Type", "application/json");
+        connection.setRequestProperty("Cache-Control", "no-store");
+        connection.setRequestProperty("X-Guacamole-Extension-Key", extensionKey);
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        try {
+            OutputStream output = connection.getOutputStream();
+            try {
+                output.write(bytes);
+            }
+            finally {
+                output.close();
+            }
+            int status = connection.getResponseCode();
+            String response = readResponse(connection, status);
+            if (status < 200 || status >= 300)
+                throw new HttpStatusException(status);
+            return response;
+        }
+        finally {
+            connection.disconnect();
+        }
     }
 
     private Map<String, String> postOnce(String path, String body) throws Exception {
@@ -199,6 +312,13 @@ public final class HttpGatewayClient implements ExtensionGateway {
         Set<String> expected = new HashSet<String>(Arrays.asList(keys));
         if (!values.keySet().equals(expected))
             throw new IllegalArgumentException("Gateway response envelope is invalid");
+    }
+
+    private static boolean booleanField(Map<String, String> values, String name) {
+        String value = values.get(name);
+        if (!"true".equals(value) && !"false".equals(value))
+            throw new IllegalArgumentException("Gateway boolean field is invalid: " + name);
+        return Boolean.parseBoolean(value);
     }
 
     private static String stripTrailingSlash(String value) {

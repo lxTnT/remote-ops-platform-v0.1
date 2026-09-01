@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
@@ -13,7 +14,7 @@ from app.client import EventSendResult
 from app.config import Settings
 from app.errors import GatewayError
 from app.models import BrowserSessionRow, EventRow
-from app.schemas import AuthorizeResponse, CommitResponse, Operation
+from app.schemas import AuthorizeResponse, CommitResponse, ExtensionTransferEventRequest, Operation
 from app.security import digest
 from app.service import GatewayService, GatewayStore
 from app.sql_store import SqlAlchemyStore
@@ -257,7 +258,47 @@ def test_extension_redeem_http_response_is_authenticated_and_narrow() -> None:
         "launch_reference",
         "operation",
         "expires_at",
+        "file_upload_enabled",
+        "file_download_enabled",
+        "file_transfer_label",
+        "file_transfer_drive_name",
+        "file_transfer_drive_path",
+        "file_transfer_create_drive_path",
+        "file_transfer_kill_switch_enabled",
     }
+
+
+def test_extension_transfer_event_persists_only_filename_digest() -> None:
+    service, store, _control, lease_id, launch_reference = _issued_service()
+    redirect = service.redeem(
+        launch_reference=launch_reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+
+    file_name_digest = hashlib.sha256(b"customer-secret.txt").hexdigest()
+    event = service.extension_transfer_event(
+        ExtensionTransferEventRequest(
+            browser_ticket=redirect.ticket,
+            browser_session=redirect.browser_session,
+            guacamole_session_id="tunnel-transfer-01",
+            transfer_id="transfer-01",
+            direction="UPLOAD",
+            status="STARTED",
+            byte_count=0,
+            extension="txt",
+            reason_code="TRANSFER_STARTED",
+            file_name_digest=file_name_digest,
+        )
+    )
+
+    persisted = store.find_event(event.event_key)
+    assert persisted is not None
+    assert "file_name" not in persisted.body
+    assert persisted.body["file_name_digest"] == file_name_digest
+    assert len(str(persisted.body["file_name_digest"])) == 64
+    assert str(UUID(lease_id)) == persisted.body["lease_id"]
 
 
 def test_extension_event_rejection_logs_a_fixed_diagnostic_reason(caplog) -> None:

@@ -117,6 +117,24 @@ function statusLabel(lease: WorkspaceLease): string {
   }[lease.status]
 }
 
+function transferPolicyLabel(lease: WorkspaceLease): string {
+  if (lease.file_transfer_label) {
+    return {
+      NO_FILE: '未启用',
+      UPLOAD_ONLY: '仅上传',
+      DOWNLOAD_ONLY: '仅下载',
+      BOTH: '双向',
+    }[lease.file_transfer_label]
+  }
+  if (lease.file_upload_enabled === undefined || lease.file_download_enabled === undefined) {
+    return '状态待确认'
+  }
+  if (lease.file_upload_enabled && lease.file_download_enabled) return '双向'
+  if (lease.file_upload_enabled) return '仅上传'
+  if (lease.file_download_enabled) return '仅下载'
+  return '未启用'
+}
+
 function canEnter(lease: WorkspaceLease): boolean {
   return (
     ['LEASED', 'IN_USE', 'DISCONNECTED'].includes(lease.status) &&
@@ -599,6 +617,16 @@ onBeforeUnmount(() => {
           <div v-if="lease.reason">
             <dt>使用原因</dt>
             <dd>{{ lease.reason }}</dd>
+          </div>
+          <div>
+            <dt>文件中转</dt>
+            <dd>
+              {{ transferPolicyLabel(lease) }}
+              <span
+                v-if="lease.file_transfer_available === false && lease.file_transfer_reason_code"
+                class="muted"
+              >（{{ lease.file_transfer_reason_code }}）</span>
+            </dd>
           </div>
         </dl>
         <div class="session-actions">

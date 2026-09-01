@@ -15,4 +15,23 @@ public interface ExtensionGateway {
             String eventType,
             UUID guacamoleSessionId,
             String disconnectReason) throws Exception;
+
+    /**
+     * Send one protocol-observed transfer transition.  Implementations must
+     * treat the filename value as an irreversible digest, never as a display
+     * name or a filesystem path.
+     */
+    default void sendTransferEvent(
+            String ticket,
+            String browserSession,
+            String guacamoleSessionId,
+            String transferId,
+            String direction,
+            String status,
+            long byteCount,
+            String extension,
+            String reasonCode,
+            String fileNameDigest) throws Exception {
+        throw new UnsupportedOperationException("transfer event sink is unavailable");
+    }
 }

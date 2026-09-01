@@ -166,6 +166,22 @@ class WorkspaceLeaseStatus(str, Enum):
     FORCE_RELEASED = "FORCE_RELEASED"
 
 
+class TransferDirection(str, Enum):
+    """The two protocol directions owned by the RemoteOps extension."""
+
+    UPLOAD = "UPLOAD"
+    DOWNLOAD = "DOWNLOAD"
+
+
+class TransferStatus(str, Enum):
+    """Durable transfer state; STARTED is the only active state."""
+
+    STARTED = "STARTED"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
 class GuacamoleLaunchIntentStatus(str, Enum):
     PENDING = "PENDING"
     CONNECTED = "CONNECTED"
@@ -436,6 +452,15 @@ class RemoteEnvironment(TimestampMixin, Base):
         default=RemoteEnvironmentStatus.CONFIGURING,
     )
     instructions: Mapped[str | None] = mapped_column(Text)
+    # File-transfer policy is intentionally independent per direction.  The
+    # additive migration writes both flags off for existing environments;
+    # application defaults only apply to newly created environments.
+    file_upload_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="1"
+    )
+    file_download_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
 
     hospital: Mapped[Hospital] = relationship(back_populates="remote_environments")
     workspace_pool: Mapped[WorkspacePool | None] = relationship(
@@ -617,6 +642,15 @@ class WorkspaceLease(TimestampMixin, Base):
     # may only return a member to the allocator when this identity is still
     # unchanged; otherwise the member remains fail-closed for review.
     release_binding_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    # Immutable file-transfer snapshot.  The directory name is opaque and is
+    # resolved by the controlled service only; it is never a host path.
+    file_upload_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    file_download_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    transfer_directory_name: Mapped[str | None] = mapped_column(String(64))
 
     workspace_instance: Mapped[WorkspaceInstance] = relationship(back_populates="leases")
     remote_environment: Mapped[RemoteEnvironment] = relationship(back_populates="leases")
@@ -629,6 +663,133 @@ class WorkspaceLease(TimestampMixin, Base):
         back_populates="lease"
     )
     renewal_records: Mapped[list[WorkspaceLeaseRenewal]] = relationship(back_populates="lease")
+    transfer_records: Mapped[list[FileTransferRecord]] = relationship(
+        back_populates="lease", cascade="all, delete-orphan"
+    )
+
+
+class FileTransferSetting(Base):
+    """Persistent singleton for the formal global transfer kill switch."""
+
+    __tablename__ = "file_transfer_settings"
+    __table_args__ = table_args()
+
+    id: Mapped[str] = mapped_column(String(16), primary_key=True)
+    kill_switch_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDBinary(), ForeignKey("users.id", name="fk_file_transfer_settings_updated_by")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DATETIME(fsp=6), nullable=False, default=utcnow, onupdate=utcnow,
+        server_default=CurrentTimestamp6()
+    )
+
+
+class FileTransferRecord(Base):
+    """One protocol-observed file transfer, with exactly one terminal state."""
+
+    __tablename__ = "file_transfer_records"
+    __table_args__ = table_args(
+        UniqueConstraint("transfer_id", name="uq_file_transfer_records_transfer_id"),
+        CheckConstraint("byte_count >= 0", name="ck_file_transfer_records_byte_count"),
+        Index("ix_file_transfer_records_lease_direction_status", "lease_id", "direction", "status"),
+        Index("ix_file_transfer_records_started_at", "started_at"),
+    )
+
+    id = uuid_column()
+    transfer_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    lease_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey(
+            "workspace_leases.id",
+            name="fk_file_transfer_records_lease",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    operator_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey("users.id", name="fk_file_transfer_records_operator", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    direction: Mapped[TransferDirection] = mapped_column(
+        SAEnum(
+            TransferDirection,
+            name="file_transfer_direction",
+            native_enum=False,
+            create_constraint=True,
+        ),
+        nullable=False,
+    )
+    status: Mapped[TransferStatus] = mapped_column(
+        SAEnum(
+            TransferStatus,
+            name="file_transfer_status",
+            native_enum=False,
+            create_constraint=True,
+        ),
+        nullable=False,
+        default=TransferStatus.STARTED,
+    )
+    extension: Mapped[str] = mapped_column(String(128), nullable=False)
+    file_name_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    byte_count: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    reason_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    started_at: Mapped[datetime] = mapped_column(
+        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=CurrentTimestamp6()
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+
+    lease: Mapped[WorkspaceLease] = relationship(back_populates="transfer_records")
+    outbox_events: Mapped[list[FileTransferOutbox]] = relationship(
+        back_populates="transfer", cascade="all, delete-orphan"
+    )
+
+
+class FileTransferOutbox(Base):
+    """Reliable delivery record for transfer terminal events."""
+
+    __tablename__ = "file_transfer_outbox"
+    __table_args__ = table_args(
+        UniqueConstraint("transfer_id", "event_kind", name="uq_file_transfer_outbox_event"),
+        CheckConstraint(
+            "event_kind IN ('START', 'COMPLETED', 'FAILED', 'CANCELLED')",
+            name="ck_file_transfer_outbox_event_kind",
+        ),
+        CheckConstraint(
+            "status IN ('READY', 'IN_FLIGHT', 'DELIVERED', 'RETRYABLE', 'DEAD_LETTER')",
+            name="ck_file_transfer_outbox_status",
+        ),
+        Index("ix_file_transfer_outbox_status_next", "status", "next_attempt_at"),
+    )
+
+    id = uuid_column()
+    transfer_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey(
+            "file_transfer_records.id",
+            name="fk_file_transfer_outbox_transfer",
+            ondelete="CASCADE",
+        ),
+        nullable=False,
+    )
+    event_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="READY")
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=CurrentTimestamp6()
+    )
+    delivered_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    last_error_code: Mapped[str | None] = mapped_column(String(64))
+    lease_owner: Mapped[str | None] = mapped_column(String(64))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+
+    transfer: Mapped[FileTransferRecord] = relationship(back_populates="outbox_events")
 
 
 class WorkspaceLeaseSlot(Base):
@@ -1044,6 +1205,9 @@ class AuthSession(Base):
 __all__ = [
     "AuditLog",
     "AuthSession",
+    "FileTransferOutbox",
+    "FileTransferRecord",
+    "FileTransferSetting",
     "LocalCredential",
     "EnvironmentType",
     "GuacamoleLaunchIntent",
@@ -1058,6 +1222,8 @@ __all__ = [
     "SyncError",
     "SyncRun",
     "SyncRunStatus",
+    "TransferDirection",
+    "TransferStatus",
     "User",
     "UserIdentity",
     "UserIdentityProvider",

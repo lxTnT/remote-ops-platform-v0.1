@@ -8,6 +8,7 @@ from app import __version__
 from app.api.admin_workspaces import router as admin_workspaces_router
 from app.api.auth import router as auth_router
 from app.api.errors import error_response, register_error_handlers
+from app.api.file_transfers import router as file_transfers_router
 from app.api.health import router as health_router
 from app.api.local_auth import router as local_auth_router
 from app.api.p2_003e_acceptance import router as p2_003e_acceptance_router
@@ -74,6 +75,7 @@ def create_app() -> FastAPI:
     application.include_router(local_auth_router)
     application.include_router(sync_router)
     application.include_router(remote_environments_router)
+    application.include_router(file_transfers_router)
     application.include_router(workspaces_router)
     application.include_router(admin_workspaces_router)
     application.include_router(p2_003e_acceptance_router)

@@ -1,0 +1,1377 @@
+package org.apache.guacamole.remoteops;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
+import org.apache.guacamole.GuacamoleException;
+import org.apache.guacamole.protocol.GuacamoleInstruction;
+
+/**
+ * Stateful interpreter for exact Guacamole file-transfer instructions.
+ * Socket decoration and the live-socket registry are deliberately outside
+ * this class so lifecycle, parsing, and state transitions do not diverge.
+ */
+final class LeaseTransferInterpreter {
+
+    private enum MetadataDataDirection {
+        CLIENT,
+        SERVER
+    }
+
+    /** Whether a terminal stream must absorb all later stream instructions. */
+    private enum TransferTerminalOutcome {
+        /** Policy/audit/cancel failure: drop later blob/end/ack/error. */
+        BLOCKED,
+        /** Successful completion: only late data frames are terminal. */
+        COMPLETED
+    }
+
+    private static final String FILESYSTEM_INDEX_MIME =
+            "application/vnd.glyptodon.guacamole.stream-index+json";
+    static final int DEFAULT_METADATA_TERMINAL_CAPACITY = 256;
+    static final long DEFAULT_METADATA_TERMINAL_TTL_NANOS = TimeUnit.SECONDS.toNanos(5L);
+
+    private final LeaseDrivePolicy policy;
+    private final LeaseTransferEventBridge eventBridge;
+    private final String leaseId;
+    private final String operatorId;
+    private final ConcurrentMap<TransferKey, TransferState> transfers =
+            new ConcurrentHashMap<TransferKey, TransferState>();
+    /**
+     * Filesystem index streams are protocol metadata, not file transfers. The
+     * socket identity and data direction are part of the state so a stream id
+     * from another tunnel or direction can never consume or terminate this
+     * tunnel's metadata state.
+     */
+    private final Map<LeaseTransferSocket, Map<String, MetadataDataDirection>> metadataStreams =
+            new IdentityHashMap<LeaseTransferSocket, Map<String, MetadataDataDirection>>();
+    /**
+     * Recently completed metadata streams absorb only protocol-terminal
+     * duplicates from the same data direction. Access order makes the capacity
+     * bound deterministic while the identity socket key prevents a stream
+     * number from crossing tunnels.
+     */
+    private final LinkedHashMap<MetadataTerminalKey, MetadataTerminal> metadataTerminals =
+            new LinkedHashMap<MetadataTerminalKey, MetadataTerminal>(16, 0.75f, true);
+    /** Recently completed real transfers absorb same-direction late data. */
+    private final LinkedHashMap<TransferTerminalKey, TransferTerminal> transferTerminals =
+            new LinkedHashMap<TransferTerminalKey, TransferTerminal>(16, 0.75f, true);
+    private final LongSupplier clockNanos;
+    private final int metadataTerminalCapacity;
+    private final long metadataTerminalTtlNanos;
+    private final LeaseTransferDiagnostics.Sink diagnostics;
+    private final Object gate = new Object();
+
+    LeaseTransferInterpreter(LeaseDrivePolicy policy,
+            LeaseTransferEventBridge eventBridge, String leaseId, String operatorId) {
+        this(policy, eventBridge, leaseId, operatorId, System::nanoTime,
+                DEFAULT_METADATA_TERMINAL_CAPACITY, DEFAULT_METADATA_TERMINAL_TTL_NANOS,
+                LeaseTransferDiagnostics.loggingSink());
+    }
+
+    LeaseTransferInterpreter(LeaseDrivePolicy policy,
+            LeaseTransferEventBridge eventBridge, String leaseId, String operatorId,
+            LongSupplier clockNanos, int metadataTerminalCapacity,
+            long metadataTerminalTtlNanos) {
+        this(policy, eventBridge, leaseId, operatorId, clockNanos, metadataTerminalCapacity,
+                metadataTerminalTtlNanos, LeaseTransferDiagnostics.loggingSink());
+    }
+
+    LeaseTransferInterpreter(LeaseDrivePolicy policy,
+            LeaseTransferEventBridge eventBridge, String leaseId, String operatorId,
+            LongSupplier clockNanos, int metadataTerminalCapacity,
+            long metadataTerminalTtlNanos, LeaseTransferDiagnostics.Sink diagnostics) {
+        if (policy == null || eventBridge == null || leaseId == null || operatorId == null)
+            throw new IllegalArgumentException("formal lease transfer protocol arguments are required");
+        if (clockNanos == null || diagnostics == null
+                || metadataTerminalCapacity < 1
+                || metadataTerminalTtlNanos < 1L)
+            throw new IllegalArgumentException("formal metadata terminal bounds are required");
+        this.policy = policy;
+        this.eventBridge = eventBridge;
+        this.leaseId = leaseId;
+        this.operatorId = operatorId;
+        this.clockNanos = clockNanos;
+        this.metadataTerminalCapacity = metadataTerminalCapacity;
+        this.metadataTerminalTtlNanos = metadataTerminalTtlNanos;
+        this.diagnostics = diagnostics;
+    }
+
+    boolean observeClient(LeaseTransferSocket socket, GuacamoleInstruction instruction)
+            throws GuacamoleException {
+        try {
+            // Route and mutate one instruction under the same gate used by
+            // cancellation/terminal transitions. This makes the ownership
+            // decision atomic: a close cannot remove a state after the
+            // route check but before its blob/end/ack transition runs.
+            synchronized (gate) {
+                return observeClientInstruction(socket, instruction);
+            }
+        }
+        catch (GuacamoleException failure) {
+            emitDiagnostic("CLIENT", socket, instruction, failure);
+            throw failure;
+        }
+    }
+
+    private boolean observeClientInstruction(LeaseTransferSocket socket,
+            GuacamoleInstruction instruction) throws GuacamoleException {
+        requireInstruction(instruction);
+        String opcode = instruction.getOpcode();
+        List<String> args = instruction.getArgs();
+        if ("put".equals(opcode)) {
+            requireArgumentsExact(args, 4, "put");
+            // Guacamole's put object is args[0]; the stream key is args[1].
+            // Keep both values so an object identifier can never be confused
+            // with a stream identifier during cancellation or ack matching.
+            return startTransfer(socket, LeaseTransferEventBridge.Direction.UPLOAD,
+                    args.get(1), args.get(0), args.get(3), "put");
+        }
+        else if ("file".equals(opcode)) {
+            requireArgumentsExact(args, 3, "file");
+            return startTransfer(socket, LeaseTransferEventBridge.Direction.UPLOAD,
+                    args.get(0), null, args.get(2), "file");
+        }
+        else if ("blob".equals(opcode)) {
+            requireArgumentsExact(args, 2, "blob");
+            String stream = streamId(args.get(0));
+            if (isMetadataTerminal(socket, stream)
+                    || (!hasMetadata(socket, stream) && isTransferTerminal(socket,
+                    LeaseTransferEventBridge.Direction.UPLOAD, stream))) {
+                emitLateStreamDiagnostic("CLIENT", socket, instruction);
+                return false;
+            }
+            if (consumeMetadataBlob(socket, args.get(0), MetadataDataDirection.CLIENT))
+                return true;
+            if (!hasTransfer(socket, LeaseTransferEventBridge.Direction.UPLOAD, stream)) {
+                validateBlobEncoding(args.get(1));
+                return true;
+            }
+            return addBlob(socket, LeaseTransferEventBridge.Direction.UPLOAD,
+                    args.get(0), args.get(1));
+        }
+        else if ("end".equals(opcode)) {
+            requireArgumentsExact(args, 1, "end");
+            String stream = streamId(args.get(0));
+            if (isMetadataTerminal(socket, stream)
+                    || (!hasMetadata(socket, stream) && isTransferTerminal(socket,
+                    LeaseTransferEventBridge.Direction.UPLOAD, stream))) {
+                emitLateStreamDiagnostic("CLIENT", socket, instruction);
+                return false;
+            }
+            if (completeMetadata(socket, args.get(0), MetadataDataDirection.CLIENT))
+                return true;
+            if (!hasTransfer(socket, LeaseTransferEventBridge.Direction.UPLOAD, stream))
+                return true;
+            endUpload(socket, args.get(0));
+            return true;
+        }
+        else if ("ack".equals(opcode)) {
+            requireArgumentsExact(args, 3, "ack");
+            String stream = streamId(args.get(0));
+            int status = parseStatus(args.get(2), "ack code");
+            if (hasBlockingTransferTerminal(socket, stream)
+                    && !hasMetadata(socket, stream)) {
+                emitLateStreamDiagnostic("CLIENT", socket, instruction);
+                return false;
+            }
+            if (acknowledgeMetadata(socket, args.get(0), MetadataDataDirection.CLIENT, status))
+                return true;
+            // A client ACK is the normal response for a server download.  If
+            // the same socket/stream is an upload, preserve the historical
+            // fail-closed same-direction handling instead of treating it as
+            // an unrelated external stream.  An actually unregistered stream
+            // remains transparent under R1.
+            if (!hasTransfer(socket, LeaseTransferEventBridge.Direction.DOWNLOAD, stream)
+                    && !hasTransfer(socket, LeaseTransferEventBridge.Direction.UPLOAD, stream))
+                return true;
+            acknowledgeDownload(socket, args.get(0), status);
+            return true;
+        }
+        else if ("error".equals(opcode)) {
+            return observeError(socket, args);
+        }
+        return true;
+    }
+
+    boolean observeServer(LeaseTransferSocket socket, GuacamoleInstruction instruction)
+            throws GuacamoleException {
+        try {
+            // Keep server-side routing atomic with cancellation and terminal
+            // tombstone updates for the same socket/stream identity.
+            synchronized (gate) {
+                return observeServerInstruction(socket, instruction);
+            }
+        }
+        catch (GuacamoleException failure) {
+            emitDiagnostic("SERVER", socket, instruction, failure);
+            throw failure;
+        }
+    }
+
+    private boolean observeServerInstruction(LeaseTransferSocket socket,
+            GuacamoleInstruction instruction) throws GuacamoleException {
+        requireInstruction(instruction);
+        String opcode = instruction.getOpcode();
+        List<String> args = instruction.getArgs();
+        if ("body".equals(opcode)) {
+            requireArgumentsExact(args, 4, "body");
+            // Guacamole body is object, stream, mimetype, name.  The object
+            // token is retained on state; stream is the second argument.
+            if (FILESYSTEM_INDEX_MIME.equals(args.get(2)))
+                startMetadata(socket, args.get(1), MetadataDataDirection.SERVER,
+                        args.get(0), args.get(3));
+            else
+                return startTransfer(socket, LeaseTransferEventBridge.Direction.DOWNLOAD,
+                        args.get(1), args.get(0), safeDownloadFilename(args.get(3)), "body");
+            return true;
+        }
+        else if ("file".equals(opcode)) {
+            requireArgumentsExact(args, 3, "file");
+            return startTransfer(socket, LeaseTransferEventBridge.Direction.DOWNLOAD,
+                    args.get(0), null, safeDownloadFilename(args.get(2)), "file");
+        }
+        else if ("blob".equals(opcode)) {
+            requireArgumentsExact(args, 2, "blob");
+            String stream = streamId(args.get(0));
+            if (isMetadataTerminal(socket, stream)
+                    || (!hasMetadata(socket, stream) && isTransferTerminal(socket,
+                    LeaseTransferEventBridge.Direction.DOWNLOAD, stream))) {
+                emitLateStreamDiagnostic("SERVER", socket, instruction);
+                return false;
+            }
+            if (consumeMetadataBlob(socket, args.get(0), MetadataDataDirection.SERVER))
+                return true;
+            if (!hasTransfer(socket, LeaseTransferEventBridge.Direction.DOWNLOAD, stream)) {
+                validateBlobEncoding(args.get(1));
+                return true;
+            }
+            return addBlob(socket, LeaseTransferEventBridge.Direction.DOWNLOAD,
+                    args.get(0), args.get(1));
+        }
+        else if ("end".equals(opcode)) {
+            requireArgumentsExact(args, 1, "end");
+            String stream = streamId(args.get(0));
+            if (isMetadataTerminal(socket, stream)
+                    || (!hasMetadata(socket, stream) && isTransferTerminal(socket,
+                    LeaseTransferEventBridge.Direction.DOWNLOAD, stream))) {
+                emitLateStreamDiagnostic("SERVER", socket, instruction);
+                return false;
+            }
+            if (completeMetadata(socket, args.get(0), MetadataDataDirection.SERVER))
+                return true;
+            if (!hasTransfer(socket, LeaseTransferEventBridge.Direction.DOWNLOAD, stream))
+                return true;
+            completeDownload(socket, args.get(0));
+            return true;
+        }
+        else if ("ack".equals(opcode)) {
+            requireArgumentsExact(args, 3, "ack");
+            String stream = streamId(args.get(0));
+            int status = parseStatus(args.get(2), "ack code");
+            if (hasBlockingTransferTerminal(socket, stream)
+                    && !hasMetadata(socket, stream)) {
+                emitLateStreamDiagnostic("SERVER", socket, instruction);
+                return false;
+            }
+            if (acknowledgeMetadata(socket, args.get(0), MetadataDataDirection.SERVER, status))
+                return true;
+            // Server ACKs retain the pre-existing transfer semantics: a
+            // non-zero ACK fails whichever registered transfer owns the
+            // stream (including a download), while a success ACK can advance
+            // an upload.  Only a truly unregistered stream is external and
+            // therefore transparent under R1.
+            if (!hasTransfer(socket, LeaseTransferEventBridge.Direction.UPLOAD, stream)
+                    && !hasTransfer(socket, LeaseTransferEventBridge.Direction.DOWNLOAD, stream))
+                return true;
+            acknowledgeUpload(socket, args.get(0), status);
+            return true;
+        }
+        else if ("error".equals(opcode)) {
+            return observeError(socket, args);
+        }
+        return true;
+    }
+
+    /**
+     * Error instructions have the same stream/socket scope in both
+     * directions. Metadata is consumed first so a browser-side filesystem
+     * failure cannot be mistaken for a real file-transfer failure. An
+     * unregistered stream is outside this extension's state machine and is
+     * therefore forwarded without transfer or audit side effects.
+     */
+    private boolean observeError(LeaseTransferSocket socket, List<String> args)
+            throws GuacamoleException {
+        if (args == null || (args.size() != 2 && args.size() != 3))
+            throw new GuacamoleException("Invalid error instruction");
+        if (args.size() == 2) {
+            clearMetadata(socket);
+            failSocket(socket,
+                    "GUAC_ERROR_" + parseStatus(args.get(1), "error code"));
+            return true;
+        }
+        else {
+            String stream = streamId(args.get(0));
+            int status = parseStatus(args.get(2), "error code");
+            if (hasBlockingTransferTerminal(socket, stream)
+                    && !hasMetadata(socket, stream)) {
+                emitLateStreamDiagnostic("ERROR", socket,
+                        new GuacamoleInstruction("error", args.get(0), args.get(1), args.get(2)));
+                return false;
+            }
+            if (!hasRegisteredStream(socket, stream))
+                return true;
+            if (removeMetadata(socket, stream) == null)
+                failAnyDirection(socket, stream, "GUAC_ERROR_" + status);
+            return true;
+        }
+    }
+
+    void cancelSocket(LeaseTransferSocket socket, String reason) {
+        String safeReason = cancelReason(reason);
+        List<TransferState> cancelled = new ArrayList<TransferState>();
+        synchronized (gate) {
+            for (TransferState state : transfers.values()) {
+                if (state.socket == socket && transfers.remove(state.key, state)) {
+                    state.terminal = true;
+                    rememberTransferTerminal(state);
+                    cancelled.add(state);
+                }
+            }
+        }
+        for (TransferState state : cancelled) {
+            try {
+                eventBridge.cancel(state.context, safeReason);
+            }
+            catch (Exception ignored) {
+                // Cancellation still sends the protocol abort and never
+                // closes the underlying RDP socket.
+            }
+            socket.sendAbort(state.direction, state.streamId, safeReason);
+        }
+    }
+
+    void closeSocket(LeaseTransferSocket socket) {
+        cancelSocket(socket, "TUNNEL_CLOSED");
+        clearMetadata(socket);
+    }
+
+    private static String cancelReason(String value) {
+        if (value == null)
+            return "TRANSFER_CANCELLED";
+        for (int index = 0; index < value.length(); index++) {
+            if (Character.isISOControl(value.charAt(index)))
+                return "TRANSFER_CANCELLED";
+        }
+        String normalized = value.trim();
+        return normalized.matches("[A-Za-z0-9_.:-]{1,96}")
+                ? normalized : "TRANSFER_CANCELLED";
+    }
+
+    int activeTransferCount() {
+        return transfers.size();
+    }
+
+    int metadataStreamCount() {
+        synchronized (gate) {
+            int count = 0;
+            for (Map<String, MetadataDataDirection> streams : metadataStreams.values())
+                count += streams.size();
+            return count;
+        }
+    }
+
+    private void emitDiagnostic(String direction, LeaseTransferSocket socket,
+            GuacamoleInstruction instruction, GuacamoleException failure) {
+        boolean active = false;
+        boolean recentTerminal = false;
+        String stream = LeaseTransferDiagnostics.safeStream(instruction);
+        if (socket != null && !"UNKNOWN".equals(stream)) {
+            synchronized (gate) {
+                purgeExpiredTerminals();
+                active = hasMetadata(socket, stream)
+                        || transfers.containsKey(key(socket,
+                                LeaseTransferEventBridge.Direction.UPLOAD, stream))
+                        || transfers.containsKey(key(socket,
+                                LeaseTransferEventBridge.Direction.DOWNLOAD, stream));
+                recentTerminal = metadataTerminals.containsKey(
+                        new MetadataTerminalKey(socket, stream))
+                        || hasTransferTerminal(socket, stream);
+            }
+        }
+        LeaseTransferDiagnostics.emit(diagnostics, direction, instruction, socket, failure,
+                active, recentTerminal);
+    }
+
+    int metadataTerminalCount() {
+        synchronized (gate) {
+            purgeExpiredMetadataTerminals();
+            return metadataTerminals.size();
+        }
+    }
+
+    int transferTerminalCount() {
+        synchronized (gate) {
+            purgeExpiredTransferTerminals();
+            return transferTerminals.size();
+        }
+    }
+
+    /**
+     * Return whether this socket owns any live or recently terminal state for
+     * a stream.  A stream number alone is never sufficient: both the socket
+     * identity and transfer direction remain part of the ownership boundary.
+     */
+    private boolean hasRegisteredStream(LeaseTransferSocket socket, String stream) {
+        synchronized (gate) {
+            purgeExpiredTerminals();
+            return hasMetadata(socket, stream)
+                    || metadataTerminals.containsKey(new MetadataTerminalKey(socket, stream))
+                    || hasTransferTerminal(socket, stream)
+                    || transfers.containsKey(key(socket,
+                            LeaseTransferEventBridge.Direction.UPLOAD, stream))
+                    || transfers.containsKey(key(socket,
+                            LeaseTransferEventBridge.Direction.DOWNLOAD, stream));
+        }
+    }
+
+    private boolean hasTransfer(LeaseTransferSocket socket,
+            LeaseTransferEventBridge.Direction direction, String stream) {
+        synchronized (gate) {
+            return transfers.containsKey(key(socket, direction, stream));
+        }
+    }
+
+    private void emitLateStreamDiagnostic(String direction, LeaseTransferSocket socket,
+            GuacamoleInstruction instruction) {
+        emitDiagnostic(direction, socket, instruction,
+                new GuacamoleException("FOREIGN_OR_LATE_STREAM_DROPPED"));
+    }
+
+    private boolean isMetadataTerminal(LeaseTransferSocket socket, String stream) {
+        synchronized (gate) {
+            purgeExpiredMetadataTerminals();
+            return metadataTerminals.containsKey(new MetadataTerminalKey(socket, stream));
+        }
+    }
+
+    private boolean isTransferTerminal(LeaseTransferSocket socket,
+            LeaseTransferEventBridge.Direction direction, String stream) {
+        synchronized (gate) {
+            purgeExpiredTransferTerminals();
+            return transferTerminals.containsKey(new TransferTerminalKey(socket, direction, stream));
+        }
+    }
+
+    private boolean startTransfer(LeaseTransferSocket socket,
+            LeaseTransferEventBridge.Direction direction, String streamValue,
+            String objectId, String filename, String opcode) throws GuacamoleException {
+        String stream = streamId(streamValue);
+        String object = objectId == null ? null : objectId(objectId);
+        // A browser put names the remote object path in the filename slot.
+        // Resolve the path only for the upload opcode, retaining the
+        // irreversible leaf for the audit context.  The legacy file opcode
+        // carries a leaf name and remains subject to the strict leaf-only
+        // contract.
+        String safeFilename = direction == LeaseTransferEventBridge.Direction.UPLOAD
+                && "put".equals(opcode) ? safeUploadFilename(filename)
+                : validateFilename(filename);
+        LeaseTransferEventBridge.EventContext context = context(direction, stream, safeFilename);
+        TransferState state = new TransferState(key(socket, direction, stream), socket, direction,
+                stream, object, context);
+        synchronized (gate) {
+            synchronized (LeaseTransferRegistry.admissionLock()) {
+                // Global cancellation and transfer admission share the registry's
+                // process-wide lock below. The registry flips the switch before
+                // asking each live socket to cancel; holding it through admission
+                // prevents a racing caller from inserting after cancellation.
+                if (!LeaseTransferRegistry.transfersEnabled()) {
+                    rejectTransfer(socket, direction, stream, "FILE_TRANSFER_GLOBAL_DISABLED");
+                    return false;
+                }
+                if ((direction == LeaseTransferEventBridge.Direction.UPLOAD
+                        && !policy.isUploadEnabled())
+                        || (direction == LeaseTransferEventBridge.Direction.DOWNLOAD
+                        && !policy.isDownloadEnabled())) {
+                    rejectTransfer(socket, direction, stream, "FILE_TRANSFER_DIRECTION_DISABLED");
+                    return false;
+                }
+                if (hasMetadata(socket, stream)) {
+                    rejectTransfer(socket, direction, stream, "FILE_TRANSFER_STREAM_BUSY");
+                    return false;
+                }
+                if (hasDirection(direction)) {
+                    rejectTransfer(socket, direction, stream, "FILE_TRANSFER_DIRECTION_BUSY");
+                    return false;
+                }
+                try {
+                    // Audit start is fail-closed and happens before the decorator
+                    // forwards the first file instruction to guacd.
+                    eventBridge.start(context);
+                }
+                catch (Exception exception) {
+                    // An audit outage is a per-transfer policy refusal. Do not let
+                    // the socket decorator turn it into a tunnel failure.
+                    rememberTransferTerminal(socket, direction, stream);
+                    socket.sendAbort(direction, stream, "TRANSFER_START_AUDIT_FAILED");
+                    return false;
+                }
+                // A valid new transfer supersedes a prior terminal record with the
+                // same socket/stream identity in either direction. This keeps
+                // stream reuse explicit and prevents an opposite-direction stale
+                // terminal from swallowing the new transfer's control frames.
+                forgetMetadataTerminal(socket, stream);
+                forgetTransferTerminal(socket,
+                        LeaseTransferEventBridge.Direction.UPLOAD, stream);
+                forgetTransferTerminal(socket,
+                        LeaseTransferEventBridge.Direction.DOWNLOAD, stream);
+                transfers.put(state.key, state);
+            }
+        }
+        return true;
+    }
+
+    private void rejectTransfer(LeaseTransferSocket socket,
+            LeaseTransferEventBridge.Direction direction, String stream, String reason) {
+        synchronized (gate) {
+            // A rejected stream is terminal from this decorator's point of
+            // view.  Absorb subsequent blob/end frames until an explicitly
+            // accepted new transfer removes the marker, while leaving the
+            // underlying RDP tunnel alive.
+            rememberTransferTerminal(socket, direction, stream);
+        }
+        socket.sendAbort(direction, stream, reason);
+    }
+
+    private void startMetadata(LeaseTransferSocket socket, String streamValue,
+            MetadataDataDirection dataDirection, String objectValue, String path)
+            throws GuacamoleException {
+        String stream = streamId(streamValue);
+        if (dataDirection == null)
+            throw new GuacamoleException("FILE_TRANSFER_STREAM_DIRECTION_INVALID");
+        objectId(objectValue);
+        validateMetadataPath(path);
+        synchronized (gate) {
+            if (transfers.containsKey(key(socket,
+                    LeaseTransferEventBridge.Direction.UPLOAD, stream))
+                    || transfers.containsKey(key(socket,
+                            LeaseTransferEventBridge.Direction.DOWNLOAD, stream)))
+                throw new GuacamoleException("FILE_TRANSFER_STREAM_BUSY");
+            forgetMetadataTerminal(socket, stream);
+            // A newly registered metadata stream explicitly reuses the
+            // socket/stream identity and therefore supersedes either
+            // direction's bounded transfer tombstone.
+            forgetTransferTerminal(socket,
+                    LeaseTransferEventBridge.Direction.UPLOAD, stream);
+            forgetTransferTerminal(socket,
+                    LeaseTransferEventBridge.Direction.DOWNLOAD, stream);
+            Map<String, MetadataDataDirection> socketStreams = metadataStreams.get(socket);
+            if (socketStreams == null) {
+                socketStreams = new HashMap<String, MetadataDataDirection>();
+                metadataStreams.put(socket, socketStreams);
+            }
+            if (socketStreams.containsKey(stream))
+                throw new GuacamoleException("FILE_TRANSFER_STREAM_BUSY");
+            socketStreams.put(stream, dataDirection);
+        }
+    }
+
+    private boolean consumeMetadataBlob(LeaseTransferSocket socket, String streamValue,
+            MetadataDataDirection dataDirection) throws GuacamoleException {
+        String stream = streamId(streamValue);
+        if (dataDirection == null)
+            throw new GuacamoleException("FILE_TRANSFER_STREAM_DIRECTION_INVALID");
+        synchronized (gate) {
+            purgeExpiredMetadataTerminals();
+            Map<String, MetadataDataDirection> socketStreams = metadataStreams.get(socket);
+            MetadataDataDirection activeDirection = socketStreams == null
+                    ? null : socketStreams.get(stream);
+            MetadataTerminal terminal = metadataTerminals.get(
+                    new MetadataTerminalKey(socket, stream));
+            return activeDirection == dataDirection
+                    || (terminal != null && terminal.dataDirection == dataDirection);
+        }
+    }
+
+    private boolean completeMetadata(LeaseTransferSocket socket, String streamValue,
+            MetadataDataDirection dataDirection) throws GuacamoleException {
+        String stream = streamId(streamValue);
+        if (dataDirection == null)
+            throw new GuacamoleException("FILE_TRANSFER_STREAM_DIRECTION_INVALID");
+        synchronized (gate) {
+            purgeExpiredMetadataTerminals();
+            Map<String, MetadataDataDirection> socketStreams = metadataStreams.get(socket);
+            if (socketStreams != null && socketStreams.get(stream) == dataDirection) {
+                socketStreams.remove(stream);
+                if (socketStreams.isEmpty())
+                    metadataStreams.remove(socket);
+                rememberMetadataTerminal(socket, stream, dataDirection);
+                return true;
+            }
+            MetadataTerminal terminal = metadataTerminals.get(
+                    new MetadataTerminalKey(socket, stream));
+            return terminal != null && terminal.dataDirection == dataDirection;
+        }
+    }
+
+    private boolean acknowledgeMetadata(LeaseTransferSocket socket, String streamValue,
+            MetadataDataDirection ackDirection, int status) throws GuacamoleException {
+        String stream = streamId(streamValue);
+        if (ackDirection == null)
+            throw new GuacamoleException("FILE_TRANSFER_STREAM_DIRECTION_INVALID");
+        synchronized (gate) {
+            purgeExpiredMetadataTerminals();
+            Map<String, MetadataDataDirection> socketStreams = metadataStreams.get(socket);
+            MetadataDataDirection activeDirection = socketStreams == null
+                    ? null : socketStreams.get(stream);
+            if (activeDirection != null) {
+                // ACKs belong to the opposite side of the data stream.  A
+                // same-direction ACK is an invalid protocol ordering and
+                // must not release the active metadata reservation, whether
+                // the status is success or failure.
+                if (activeDirection == ackDirection)
+                    throw new GuacamoleException("FILE_TRANSFER_STREAM_NOT_STARTED");
+                if (status != 0) {
+                    socketStreams.remove(stream);
+                    if (socketStreams.isEmpty())
+                        metadataStreams.remove(socket);
+                    // A failed metadata handshake is terminal too. This
+                    // absorbs the browser/guacd late blob/end pair instead of
+                    // misclassifying it as an external file stream.
+                    rememberMetadataTerminal(socket, stream, activeDirection);
+                }
+                return true;
+            }
+            MetadataTerminal terminal = metadataTerminals.get(
+                    new MetadataTerminalKey(socket, stream));
+            // A terminal metadata record is no longer an active transfer.
+            // Any structurally valid late ACK is therefore consumed as a
+            // harmless protocol duplicate; it must never fall through to a
+            // transfer failure path merely because its direction differs.
+            if (terminal != null)
+                return true;
+            return false;
+        }
+    }
+
+    private MetadataDataDirection removeMetadata(LeaseTransferSocket socket, String stream) {
+        synchronized (gate) {
+            Map<String, MetadataDataDirection> socketStreams = metadataStreams.get(socket);
+            if (socketStreams == null)
+                return null;
+            MetadataDataDirection removed = socketStreams.remove(stream);
+            if (removed == null)
+                return null;
+            if (socketStreams.isEmpty())
+                metadataStreams.remove(socket);
+            // Errors terminate the metadata stream just like end. Keep a
+            // bounded tombstone so subsequent protocol-terminal duplicates
+            // are diagnosed and dropped without closing the tunnel.
+            rememberMetadataTerminal(socket, stream, removed);
+            return removed;
+        }
+    }
+
+    private void clearMetadata(LeaseTransferSocket socket) {
+        synchronized (gate) {
+            metadataStreams.remove(socket);
+            Iterator<MetadataTerminalKey> terminals = metadataTerminals.keySet().iterator();
+            while (terminals.hasNext()) {
+                if (terminals.next().socket == socket)
+                    terminals.remove();
+            }
+            Iterator<TransferTerminalKey> transferTerminalKeys =
+                    transferTerminals.keySet().iterator();
+            while (transferTerminalKeys.hasNext()) {
+                if (transferTerminalKeys.next().socket == socket)
+                    transferTerminalKeys.remove();
+            }
+        }
+    }
+
+    private void forgetMetadataTerminal(LeaseTransferSocket socket, String stream) {
+        purgeExpiredMetadataTerminals();
+        metadataTerminals.remove(new MetadataTerminalKey(socket, stream));
+    }
+
+    private void forgetTransferTerminal(LeaseTransferSocket socket,
+            LeaseTransferEventBridge.Direction direction, String stream) {
+        purgeExpiredTransferTerminals();
+        transferTerminals.remove(new TransferTerminalKey(socket, direction, stream));
+    }
+
+    private void rememberMetadataTerminal(LeaseTransferSocket socket, String stream,
+            MetadataDataDirection dataDirection) {
+        purgeExpiredMetadataTerminals();
+        metadataTerminals.put(new MetadataTerminalKey(socket, stream),
+                new MetadataTerminal(dataDirection, clockNanos.getAsLong()));
+        while (metadataTerminals.size() > metadataTerminalCapacity)
+            metadataTerminals.remove(metadataTerminals.keySet().iterator().next());
+    }
+
+    private void purgeExpiredMetadataTerminals() {
+        long now = clockNanos.getAsLong();
+        Iterator<Map.Entry<MetadataTerminalKey, MetadataTerminal>> terminals =
+                metadataTerminals.entrySet().iterator();
+        while (terminals.hasNext()) {
+            MetadataTerminal terminal = terminals.next().getValue();
+            long closedAt = terminal.closedAtNanos;
+            if (now >= closedAt && now - closedAt >= metadataTerminalTtlNanos)
+                terminals.remove();
+        }
+    }
+
+    private boolean hasMetadata(LeaseTransferSocket socket, String stream) {
+        Map<String, MetadataDataDirection> socketStreams = metadataStreams.get(socket);
+        return socketStreams != null && socketStreams.containsKey(stream);
+    }
+
+    private static void validateBlobEncoding(String encoded) throws GuacamoleException {
+        try {
+            Base64.getDecoder().decode(encoded);
+        }
+        catch (IllegalArgumentException exception) {
+            throw new GuacamoleException("INVALID_BLOB_BASE64", exception);
+        }
+    }
+
+    private void purgeExpiredTransferTerminals() {
+        long now = clockNanos.getAsLong();
+        Iterator<Map.Entry<TransferTerminalKey, TransferTerminal>> terminals =
+                transferTerminals.entrySet().iterator();
+        while (terminals.hasNext()) {
+            TransferTerminal terminal = terminals.next().getValue();
+            long closedAt = terminal.closedAtNanos;
+            if (now >= closedAt && now - closedAt >= metadataTerminalTtlNanos)
+                terminals.remove();
+        }
+    }
+
+    private void purgeExpiredTerminals() {
+        purgeExpiredMetadataTerminals();
+        purgeExpiredTransferTerminals();
+    }
+
+    /** Must be called while holding {@link #gate}. */
+    private boolean hasTransferTerminal(LeaseTransferSocket socket, String stream) {
+        purgeExpiredTransferTerminals();
+        for (TransferTerminalKey key : transferTerminals.keySet()) {
+            if (key.socket == socket && key.stream.equals(stream))
+                return true;
+        }
+        return false;
+    }
+
+    /** Must be called while holding {@link #gate}. */
+    private boolean hasBlockingTransferTerminal(LeaseTransferSocket socket, String stream) {
+        purgeExpiredTransferTerminals();
+        for (Map.Entry<TransferTerminalKey, TransferTerminal> entry
+                : transferTerminals.entrySet()) {
+            TransferTerminalKey key = entry.getKey();
+            if (key.socket == socket && key.stream.equals(stream)
+                    && entry.getValue().outcome == TransferTerminalOutcome.BLOCKED)
+                return true;
+        }
+        return false;
+    }
+
+    private void rememberTransferTerminal(TransferState state) {
+        rememberTransferTerminal(state, TransferTerminalOutcome.BLOCKED);
+    }
+
+    private void rememberTransferTerminal(TransferState state,
+            TransferTerminalOutcome outcome) {
+        if (state != null)
+            rememberTransferTerminal(state.socket, state.direction, state.streamId,
+                    outcome, state);
+    }
+
+    private void rememberTransferTerminal(LeaseTransferSocket socket,
+            LeaseTransferEventBridge.Direction direction, String stream) {
+        rememberTransferTerminal(socket, direction, stream, TransferTerminalOutcome.BLOCKED);
+    }
+
+    private void rememberTransferTerminal(LeaseTransferSocket socket,
+            LeaseTransferEventBridge.Direction direction, String stream,
+            TransferTerminalOutcome outcome) {
+        rememberTransferTerminal(socket, direction, stream, outcome, null);
+    }
+
+    private void rememberTransferTerminal(LeaseTransferSocket socket,
+            LeaseTransferEventBridge.Direction direction, String stream,
+            TransferTerminalOutcome outcome, TransferState sourceState) {
+        purgeExpiredTransferTerminals();
+        transferTerminals.put(new TransferTerminalKey(socket, direction, stream),
+                new TransferTerminal(outcome, sourceState, clockNanos.getAsLong()));
+        while (transferTerminals.size() > metadataTerminalCapacity)
+            transferTerminals.remove(transferTerminals.keySet().iterator().next());
+    }
+
+    private boolean addBlob(LeaseTransferSocket socket,
+            LeaseTransferEventBridge.Direction direction,
+            String streamValue, String encoded) throws GuacamoleException {
+        String stream = streamId(streamValue);
+        TransferState state;
+        synchronized (gate) {
+            state = transfers.get(key(socket, direction, stream));
+            if (state == null || state.socket != socket)
+                return true;
+            if (state.terminal)
+                return false;
+            try {
+                state.byteCount += Base64.getDecoder().decode(encoded).length;
+            }
+            catch (IllegalArgumentException exception) {
+                transfers.remove(state.key, state);
+                state.terminal = true;
+                rememberTransferTerminal(state);
+                boolean auditOk = true;
+                try {
+                    eventBridge.fail(state.context, "INVALID_BLOB_BASE64");
+                }
+                catch (Exception auditException) {
+                    auditOk = false;
+                    socket.sendAbort(state.direction, state.streamId,
+                            "TRANSFER_FAIL_AUDIT_FAILED");
+                }
+                if (!auditOk)
+                    return false;
+                throw new GuacamoleException("INVALID_BLOB_BASE64", exception);
+            }
+        }
+        return true;
+    }
+
+    private void endUpload(LeaseTransferSocket socket, String streamValue)
+            throws GuacamoleException {
+        TransferState complete = null;
+        String stream = streamId(streamValue);
+        synchronized (gate) {
+            TransferState state = transfers.get(key(socket,
+                    LeaseTransferEventBridge.Direction.UPLOAD, stream));
+            if (state == null || state.socket != socket)
+                return;
+            if (state.terminal)
+                return;
+            state.clientEnded = true;
+            if (state.serverSuccessAck) {
+                transfers.remove(state.key, state);
+                state.terminal = true;
+                rememberTransferTerminal(state, TransferTerminalOutcome.COMPLETED);
+                complete = state;
+            }
+        }
+        complete(complete);
+    }
+
+    private void acknowledgeUpload(LeaseTransferSocket socket, String streamValue, int status)
+            throws GuacamoleException {
+        String stream = streamId(streamValue);
+        if (status != 0) {
+            if (!failAnyDirection(socket, stream, "GUAC_ACK_" + status))
+                return;
+            return;
+        }
+        TransferState complete = null;
+        synchronized (gate) {
+            TransferState state = transfers.get(key(socket,
+                    LeaseTransferEventBridge.Direction.UPLOAD, stream));
+            if (state == null || state.socket != socket)
+                return;
+            if (state.terminal)
+                return;
+            state.serverSuccessAck = true;
+            if (state.clientEnded) {
+                transfers.remove(state.key, state);
+                state.terminal = true;
+                rememberTransferTerminal(state, TransferTerminalOutcome.COMPLETED);
+                complete = state;
+            }
+        }
+        complete(complete);
+    }
+
+    private void acknowledgeDownload(LeaseTransferSocket socket,
+            String streamValue, int status) throws GuacamoleException {
+        if (status != 0 && !failDirection(socket,
+                LeaseTransferEventBridge.Direction.DOWNLOAD,
+                streamValue, "GUAC_ACK_" + status))
+            throw new GuacamoleException("FILE_TRANSFER_STREAM_NOT_STARTED");
+    }
+
+    private void completeDownload(LeaseTransferSocket socket, String streamValue)
+            throws GuacamoleException {
+        String stream = streamId(streamValue);
+        TransferState complete;
+        synchronized (gate) {
+            complete = transfers.get(key(socket,
+                    LeaseTransferEventBridge.Direction.DOWNLOAD, stream));
+            if (complete == null || complete.socket != socket)
+                return;
+            if (complete.terminal)
+                return;
+            transfers.remove(complete.key, complete);
+            complete.terminal = true;
+            rememberTransferTerminal(complete, TransferTerminalOutcome.COMPLETED);
+        }
+        complete(complete);
+    }
+
+    private void complete(TransferState state) {
+        if (state == null)
+            return;
+        try {
+            eventBridge.complete(state.context, state.byteCount);
+        }
+        catch (Exception exception) {
+            boolean ownsTerminal = false;
+            synchronized (gate) {
+                // Completion audit failure changes the terminal outcome from
+                // a late-data-only marker to a blocked stream so retries do
+                // not leak instructions after the per-stream abort. Do not
+                // touch a newer transfer that legitimately reused the same
+                // socket/stream while the audit callback was in flight.
+                TransferTerminal terminal = transferTerminals.get(
+                        new TransferTerminalKey(state.socket, state.direction, state.streamId));
+                if (terminal != null && terminal.sourceState == state
+                        && !transfers.containsKey(state.key)) {
+                    rememberTransferTerminal(state, TransferTerminalOutcome.BLOCKED);
+                    ownsTerminal = true;
+                }
+            }
+            if (ownsTerminal)
+                state.socket.sendAbort(state.direction, state.streamId,
+                        "TRANSFER_COMPLETE_AUDIT_FAILED");
+        }
+    }
+
+    private boolean failAnyDirection(LeaseTransferSocket socket, String streamValue,
+            String reason) throws GuacamoleException {
+        String stream = streamId(streamValue);
+        TransferState state = null;
+        synchronized (gate) {
+            state = transfers.get(key(socket,
+                    LeaseTransferEventBridge.Direction.UPLOAD, stream));
+            if (state == null)
+                state = transfers.get(key(socket,
+                        LeaseTransferEventBridge.Direction.DOWNLOAD, stream));
+            if (state == null || state.socket != socket)
+                return false;
+            transfers.remove(state.key, state);
+            state.terminal = true;
+            rememberTransferTerminal(state);
+        }
+        failState(state, reason);
+        return true;
+    }
+
+    private boolean failDirection(LeaseTransferSocket socket,
+            LeaseTransferEventBridge.Direction direction,
+            String streamValue, String reason) throws GuacamoleException {
+        String stream = streamId(streamValue);
+        TransferState state;
+        synchronized (gate) {
+            state = transfers.get(key(socket, direction, stream));
+            if (state == null || state.socket != socket)
+                return false;
+            transfers.remove(state.key, state);
+            state.terminal = true;
+            rememberTransferTerminal(state);
+        }
+        failState(state, reason);
+        return true;
+    }
+
+    private void failSocket(LeaseTransferSocket socket, String reason)
+            throws GuacamoleException {
+        List<TransferState> failed = new ArrayList<TransferState>();
+        synchronized (gate) {
+            for (TransferState state : transfers.values()) {
+                if (state.socket == socket && transfers.remove(state.key, state)) {
+                    state.terminal = true;
+                    rememberTransferTerminal(state);
+                    failed.add(state);
+                }
+            }
+        }
+        for (TransferState state : failed)
+            failState(state, reason);
+    }
+
+    private static String safeDownloadFilename(String objectPath) throws GuacamoleException {
+        if (objectPath == null || objectPath.length() == 0 || objectPath.length() > 4096)
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        if (objectPath.indexOf('\\') >= 0 || objectPath.indexOf('\0') >= 0)
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        String[] segments = objectPath.split("/", -1);
+        int first = objectPath.charAt(0) == '/' ? 1 : 0;
+        if (first == segments.length)
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        String leaf = null;
+        for (int index = first; index < segments.length; index++) {
+            String segment = segments[index];
+            validatePathSegment(segment, "FILE_TRANSFER_FILENAME_INVALID");
+            leaf = segment;
+        }
+        if (leaf == null)
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        // Only the leaf is used to derive the local transfer context. The
+        // object path is never passed to a filesystem writer.
+        validateFilename(leaf);
+        return leaf;
+    }
+
+    /**
+     * Resolve an upload object path to the safe leaf used by the local
+     * transfer context.  Guacamole emits one or more leading slash markers
+     * for the virtual-drive root; those markers are not filesystem input.
+     * Every remaining segment is validated so an internal empty segment or
+     * traversal component cannot be smuggled into the guacd drive.
+     */
+    private static String safeUploadFilename(String objectPath) throws GuacamoleException {
+        if (objectPath == null || objectPath.length() == 0 || objectPath.length() > 4096)
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        if (objectPath.indexOf('\\') >= 0 || objectPath.indexOf('\0') >= 0)
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        int first = 0;
+        while (first < objectPath.length() && objectPath.charAt(first) == '/')
+            first++;
+        if (first == objectPath.length())
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        String[] segments = objectPath.substring(first).split("/", -1);
+        String leaf = null;
+        for (String segment : segments) {
+            validatePathSegment(segment, "FILE_TRANSFER_FILENAME_INVALID");
+            leaf = segment;
+        }
+        if (leaf == null)
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        // validateFilename retains the stricter historical leaf rules (for
+        // example rejecting a double-dot filename and Windows device names).
+        validateFilename(leaf);
+        return leaf;
+    }
+
+    private static void validateMetadataPath(String path) throws GuacamoleException {
+        if (path == null || path.length() == 0 || path.length() > 4096)
+            throw new GuacamoleException("FILE_TRANSFER_METADATA_PATH_INVALID");
+        if ("/".equals(path))
+            return;
+        if (path.indexOf('\\') >= 0 || path.indexOf('\0') >= 0)
+            throw new GuacamoleException("FILE_TRANSFER_METADATA_PATH_INVALID");
+        String[] segments = path.split("/", -1);
+        int first = path.charAt(0) == '/' ? 1 : 0;
+        if (first == segments.length)
+            throw new GuacamoleException("FILE_TRANSFER_METADATA_PATH_INVALID");
+        for (int index = first; index < segments.length; index++) {
+            String segment = segments[index];
+            validatePathSegment(segment, "FILE_TRANSFER_METADATA_PATH_INVALID");
+        }
+    }
+
+    private static void validatePathSegment(String segment, String error)
+            throws GuacamoleException {
+        if (segment == null || segment.length() == 0 || segment.length() > 255
+                || segment.trim().isEmpty() || ".".equals(segment) || "..".equals(segment)
+                || segment.endsWith(" ") || segment.endsWith("."))
+            throw new GuacamoleException(error);
+        for (int index = 0; index < segment.length(); index++) {
+            char character = segment.charAt(index);
+            if (Character.isISOControl(character) || character == 0x7f
+                    || character == '\\' || character == ':' || character == '"'
+                    || character == '*' || character == '?' || character == '<'
+                    || character == '>' || character == '|')
+                throw new GuacamoleException(error);
+        }
+        String base = segment;
+        int dot = base.indexOf('.');
+        if (dot >= 0)
+            base = base.substring(0, dot);
+        base = base.replaceAll("[ .]+$", "");
+        String upper = base.toUpperCase(Locale.ROOT);
+        if ("CON".equals(upper) || "PRN".equals(upper) || "AUX".equals(upper)
+                || "NUL".equals(upper) || upper.matches("COM[1-9]")
+                || upper.matches("LPT[1-9]"))
+            throw new GuacamoleException(error);
+    }
+
+    private void failState(TransferState state, String reason) {
+        try {
+            eventBridge.fail(state.context, reason);
+        }
+        catch (Exception exception) {
+            state.socket.sendAbort(state.direction, state.streamId,
+                    "TRANSFER_FAIL_AUDIT_FAILED");
+        }
+    }
+
+    private boolean hasDirection(LeaseTransferEventBridge.Direction direction) {
+        for (TransferState state : transfers.values()) {
+            if (state.direction == direction)
+                return true;
+        }
+        return false;
+    }
+
+    private LeaseTransferEventBridge.EventContext context(
+            LeaseTransferEventBridge.Direction direction, String stream, String filename)
+            throws GuacamoleException {
+        String extension = "unknown";
+        int dot = filename.lastIndexOf('.');
+        if (dot >= 0 && dot + 1 < filename.length()) {
+            String candidate = filename.substring(dot + 1).replaceAll("[^A-Za-z0-9]", "");
+            if (!candidate.isEmpty() && candidate.length() <= 32)
+                extension = candidate.toLowerCase(Locale.ROOT);
+        }
+        return new LeaseTransferEventBridge.EventContext(
+                leaseId, operatorId, stream, direction, extension, sha256(filename));
+    }
+
+    /**
+     * Lexical filename validation only.  Filesystem symlink/root escape is a
+     * deploy/runtime realpath concern and is intentionally not claimed here.
+     */
+    static String validateFilename(String value) throws GuacamoleException {
+        if (value == null || value.length() == 0 || value.length() > 255
+                || value.trim().isEmpty() || value.endsWith(" ") || value.endsWith("."))
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        if (value.indexOf('\0') >= 0 || value.indexOf('/') >= 0
+                || value.indexOf('\\') >= 0 || value.indexOf(':') >= 0
+                || value.indexOf('"') >= 0 || value.indexOf('*') >= 0
+                || value.indexOf('?') >= 0 || value.indexOf('<') >= 0
+                || value.indexOf('>') >= 0 || value.indexOf('|') >= 0
+                || value.contains(".."))
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        for (int index = 0; index < value.length(); index++) {
+            if (Character.isISOControl(value.charAt(index)) || value.charAt(index) == 0x7f)
+                throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        }
+        String base = value;
+        int dot = base.indexOf('.');
+        if (dot >= 0)
+            base = base.substring(0, dot);
+        base = base.replaceAll("[ .]+$", "");
+        String upper = base.toUpperCase(Locale.ROOT);
+        if ("CON".equals(upper) || "PRN".equals(upper) || "AUX".equals(upper)
+                || "NUL".equals(upper) || upper.matches("COM[1-9]")
+                || upper.matches("LPT[1-9]"))
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        return value;
+    }
+
+    private static String sha256(String value) throws GuacamoleException {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(value.getBytes(StandardCharsets.UTF_8));
+            StringBuilder result = new StringBuilder(64);
+            for (byte item : digest)
+                result.append(String.format("%02x", item & 0xff));
+            return result.toString();
+        }
+        catch (NoSuchAlgorithmException exception) {
+            throw new GuacamoleException("SHA-256 is unavailable", exception);
+        }
+    }
+
+    private static String streamId(String value) throws GuacamoleException {
+        if (value == null || !value.matches("[0-9]+"))
+            throw new GuacamoleException("FILE_TRANSFER_STREAM_ID_INVALID");
+        try {
+            long number = Long.parseLong(value);
+            if (number < 0 || number > Integer.MAX_VALUE)
+                throw new NumberFormatException();
+        }
+        catch (NumberFormatException exception) {
+            throw new GuacamoleException("FILE_TRANSFER_STREAM_ID_INVALID", exception);
+        }
+        return value;
+    }
+
+    private static String objectId(String value) throws GuacamoleException {
+        if (value == null || value.trim().isEmpty())
+            throw new GuacamoleException("FILE_TRANSFER_OBJECT_ID_INVALID");
+        for (int index = 0; index < value.length(); index++) {
+            if (Character.isISOControl(value.charAt(index)))
+                throw new GuacamoleException("FILE_TRANSFER_OBJECT_ID_INVALID");
+        }
+        return value;
+    }
+
+    private static int parseStatus(String value, String name) throws GuacamoleException {
+        try {
+            return Integer.decode(value);
+        }
+        catch (Exception exception) {
+            throw new GuacamoleException("Invalid " + name, exception);
+        }
+    }
+
+    private static void requireInstruction(GuacamoleInstruction instruction)
+            throws GuacamoleException {
+        if (instruction == null)
+            throw new GuacamoleException("formal protocol instruction is null");
+    }
+
+    private static void requireArgumentsExact(List<String> args, int count, String opcode)
+            throws GuacamoleException {
+        if (args == null || args.size() != count)
+            throw new GuacamoleException("Invalid " + opcode + " instruction");
+    }
+
+    private static TransferKey key(LeaseTransferSocket socket,
+            LeaseTransferEventBridge.Direction direction, String stream) {
+        return new TransferKey(socket, direction, stream);
+    }
+
+    static final class TransferState {
+        private final TransferKey key;
+        private final LeaseTransferSocket socket;
+        private final LeaseTransferEventBridge.Direction direction;
+        private final String streamId;
+        private final String objectId;
+        private final LeaseTransferEventBridge.EventContext context;
+        private long byteCount;
+        private boolean clientEnded;
+        private boolean serverSuccessAck;
+        private boolean terminal;
+
+        private TransferState(TransferKey key, LeaseTransferSocket socket,
+                LeaseTransferEventBridge.Direction direction, String streamId,
+                String objectId, LeaseTransferEventBridge.EventContext context) {
+            this.key = key;
+            this.socket = socket;
+            this.direction = direction;
+            this.streamId = streamId;
+            this.objectId = objectId;
+            this.context = context;
+        }
+
+        String getObjectId() {
+            return objectId;
+        }
+    }
+
+    private static final class TransferKey {
+        private final LeaseTransferSocket socket;
+        private final LeaseTransferEventBridge.Direction direction;
+        private final String stream;
+
+        private TransferKey(LeaseTransferSocket socket,
+                LeaseTransferEventBridge.Direction direction, String stream) {
+            this.socket = socket;
+            this.direction = direction;
+            this.stream = stream;
+        }
+
+        @Override
+        public boolean equals(Object value) {
+            if (this == value)
+                return true;
+            if (!(value instanceof TransferKey))
+                return false;
+            TransferKey other = (TransferKey) value;
+            return socket == other.socket && direction == other.direction
+                    && stream.equals(other.stream);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = System.identityHashCode(socket);
+            result = 31 * result + direction.hashCode();
+            return 31 * result + stream.hashCode();
+        }
+    }
+
+    private static final class MetadataTerminalKey {
+        private final LeaseTransferSocket socket;
+        private final String stream;
+
+        private MetadataTerminalKey(LeaseTransferSocket socket, String stream) {
+            this.socket = socket;
+            this.stream = stream;
+        }
+
+        @Override
+        public boolean equals(Object value) {
+            if (this == value)
+                return true;
+            if (!(value instanceof MetadataTerminalKey))
+                return false;
+            MetadataTerminalKey other = (MetadataTerminalKey) value;
+            return socket == other.socket && stream.equals(other.stream);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * System.identityHashCode(socket) + stream.hashCode();
+        }
+    }
+
+    private static final class MetadataTerminal {
+        private final MetadataDataDirection dataDirection;
+        private final long closedAtNanos;
+
+        private MetadataTerminal(MetadataDataDirection dataDirection, long closedAtNanos) {
+            this.dataDirection = dataDirection;
+            this.closedAtNanos = closedAtNanos;
+        }
+    }
+
+    private static final class TransferTerminalKey {
+        private final LeaseTransferSocket socket;
+        private final LeaseTransferEventBridge.Direction direction;
+        private final String stream;
+
+        private TransferTerminalKey(LeaseTransferSocket socket,
+                LeaseTransferEventBridge.Direction direction, String stream) {
+            this.socket = socket;
+            this.direction = direction;
+            this.stream = stream;
+        }
+
+        @Override
+        public boolean equals(Object value) {
+            if (this == value)
+                return true;
+            if (!(value instanceof TransferTerminalKey))
+                return false;
+            TransferTerminalKey other = (TransferTerminalKey) value;
+            return socket == other.socket && direction == other.direction
+                    && stream.equals(other.stream);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = System.identityHashCode(socket);
+            result = 31 * result + direction.hashCode();
+            return 31 * result + stream.hashCode();
+        }
+    }
+
+    private static final class TransferTerminal {
+        private final TransferTerminalOutcome outcome;
+        private final TransferState sourceState;
+        private final long closedAtNanos;
+
+        private TransferTerminal(TransferTerminalOutcome outcome, TransferState sourceState,
+                long closedAtNanos) {
+            this.outcome = outcome;
+            this.sourceState = sourceState;
+            this.closedAtNanos = closedAtNanos;
+        }
+    }
+}

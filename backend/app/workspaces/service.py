@@ -12,6 +12,7 @@ import json
 import logging
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, NoReturn
 from uuid import UUID, uuid4
 
@@ -47,6 +48,11 @@ from app.db.models import (
 )
 from app.proxmox.provider import PROXMOX_CALL_TIMEOUT_MAX_SECONDS, ProxmoxProvider
 from app.proxmox.service import refresh_workspace_instance
+from app.workspaces.file_transfer import (
+    cancel_lease_transfers,
+    new_lease_directory_name,
+    prepare_lease_directory,
+)
 from app.workspaces.resource_evaluator import (
     RemoteEnvironmentEvaluation,
     evaluate_remote_environment,
@@ -817,6 +823,25 @@ def acquire_lease(
     acquisition_record: WorkspaceLeaseAcquisition | None = None
     acquisition_record_new = False
     acquisition_outcome_committed = False
+    prepared_transfer_directory: Path | None = None
+
+    def remove_prepared_transfer_directory() -> None:
+        """Remove only the empty directory created by this failed request."""
+
+        nonlocal prepared_transfer_directory
+        directory = prepared_transfer_directory
+        if directory is None:
+            return
+        try:
+            if directory.is_dir() and not directory.is_symlink():
+                directory.rmdir()
+        except OSError:
+            # A failed acquisition must not recursively delete anything.  If a
+            # concurrent actor has already populated/replaced this path, the
+            # normal release/reuse cleanup gate will keep the instance closed.
+            pass
+        finally:
+            prepared_transfer_directory = None
     pending_inconsistency_audits: list[tuple[UUID, dict[str, Any]]] = []
     try:
         reason = (reason or "").strip()
@@ -957,6 +982,12 @@ def acquire_lease(
             started_at=now,
             expected_end_at=now + timedelta(minutes=minutes),
             last_activity_at=now,
+            # Freeze the environment policy at acquisition time.  The
+            # directory component is opaque and is never a host path or a
+            # browser-visible identifier.
+            file_upload_enabled=bool(environment.file_upload_enabled),
+            file_download_enabled=bool(environment.file_download_enabled),
+            transfer_directory_name=new_lease_directory_name(),
         )
         _ensure_release_binding_fingerprint(
             session,
@@ -968,6 +999,19 @@ def acquire_lease(
             with session.begin_nested():
                 session.add(lease)
                 session.flush()
+                if settings.file_transfer_enabled and settings.file_transfer_directory_root:
+                    try:
+                        prepared_transfer_directory = prepare_lease_directory(
+                            settings.file_transfer_directory_root,
+                            lease.transfer_directory_name,
+                            group_id=settings.file_transfer_directory_gid,
+                        )
+                    except ValueError as exc:
+                        raise AppError(
+                            "TRANSFER_DIRECTORY_UNAVAILABLE",
+                            "File-transfer storage is unavailable",
+                            status_code=503,
+                        ) from exc
                 selected.status = WorkspaceInstanceStatus.LEASED
                 session.add(
                     WorkspaceLeaseSlot(workspace_instance_id=selected.id, lease_id=lease.id)
@@ -1017,6 +1061,7 @@ def acquire_lease(
         session.commit()
         return lease
     except AppError as error:
+        remove_prepared_transfer_directory()
         if acquisition_outcome_committed:
             raise
         if acquisition_record_new and acquisition_record is not None:
@@ -1056,6 +1101,7 @@ def acquire_lease(
         )
         raise AssertionError("unreachable") from error
     except IntegrityError as exc:
+        remove_prepared_transfer_directory()
         if _retry_acquisition_id is not None:
             _restore_retryable_acquisition(session, _retry_acquisition_id)
         else:
@@ -1081,6 +1127,7 @@ def acquire_lease(
         )
         raise AppError(error_code, message, status_code) from exc
     except Exception:
+        remove_prepared_transfer_directory()
         if _retry_acquisition_id is not None:
             _restore_retryable_acquisition(session, _retry_acquisition_id)
         raise
@@ -1324,6 +1371,16 @@ def release_lease(
             required_for_release=True,
             release_generation=lease.release_generation,
         )
+        # Force/expiry release fences file streams immediately. An ordinary
+        # release leaves a live stream alone for the bounded completion gate;
+        # this avoids truncating a transfer merely because the user clicked
+        # release and lets the worker cancel it only after the grace window.
+        if force or expired_at_request:
+            cancel_lease_transfers(
+                session,
+                lease.id,
+                reason_code="TRANSFER_FORCE_CANCELLED" if force else "TRANSFER_EXPIRED",
+            )
         action = "LEASE_FORCE_RELEASE_REQUESTED" if force else "LEASE_RELEASE_REQUESTED"
         summary = {
             "from_status": previous_status.value,
@@ -1370,6 +1427,7 @@ def release_lease(
                 "GUACAMOLE_REVOKE_PENDING",
                 "LEASE_DISCONNECT_WITNESS_REQUIRED",
                 "LEASE_SESSIONS_ACTIVE",
+                "FILE_TRANSFER_PENDING",
             }:
                 raise
             session.rollback()
@@ -1771,6 +1829,46 @@ def complete_release(
         return lease
     if lease.status != WorkspaceLeaseStatus.RELEASING:
         raise AppError("LEASE_STATE_CONFLICT", "Lease is not waiting for release", status_code=409)
+
+    # A normal release gives protocol-observed streams a bounded opportunity
+    # to finish. Force and expiry paths are different safety fences and cancel
+    # immediately. No transfer watcher or browser signal is used here: the
+    # durable START row is the sole concurrency fact.
+    from app.workspaces.file_transfer import MIN_HOST_FREE_BYTES, FileTransferService
+
+    transfer_service = FileTransferService(
+        session,
+        transfer_root=Path("."),
+        host_free_bytes=MIN_HOST_FREE_BYTES,
+    )
+    active_transfer_count = transfer_service.active_count(lease.id)
+    if active_transfer_count:
+        immediate_cancel = lease.force_release_requested or lease.release_reason == "lease_expired"
+        if immediate_cancel:
+            cancel_lease_transfers(
+                session,
+                lease.id,
+                reason_code=(
+                    "TRANSFER_FORCE_CANCELLED"
+                    if lease.force_release_requested
+                    else "TRANSFER_EXPIRED"
+                ),
+            )
+            session.flush()
+        else:
+            now = _now()
+            release_started_at = lease.last_activity_at or lease.updated_at
+            deadline = release_started_at + timedelta(
+                seconds=get_settings().file_transfer_release_wait_seconds
+            )
+            if now < deadline:
+                raise AppError(
+                    "FILE_TRANSFER_PENDING",
+                    "File transfers are still finishing",
+                    status_code=409,
+                )
+            cancel_lease_transfers(session, lease.id, reason_code="TRANSFER_RELEASE_TIMEOUT")
+            session.flush()
 
     active_session = _active_session_exists(session, lease.id)
     external_session = _external_session_may_exist(session, lease.id)
@@ -2284,6 +2382,7 @@ def expire_due_leases(
             required_for_release=True,
             release_generation=lease.release_generation,
         )
+        cancel_lease_transfers(session, lease.id, reason_code="TRANSFER_EXPIRED")
         _audit(
             session,
             actor_user_id=None,
