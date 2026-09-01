@@ -1,15 +1,16 @@
 # 项目状态
 
 更新时间：2026-09-01
-总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04G_RC2_COMPANY_FAIL / FE012-04H_LOCAL_IMPLEMENTED / REVIEW_PASS / LOCAL_GATES_PASS / RC3_BUILD_PENDING / COMPANY_PENDING / NON-DELIVERY / FE012-05_BLOCKED
+总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04H_POC_COMPANY_PASS / FE012-05_READY_FOR_IMPLEMENTATION / PACKAGE_PENDING / COMPANY_FORMAL_PENDING
 当前阶段：FE-012 内部试用资源配置、新鲜度/到期释放与租约级文件传输；FE-010 继续 deferred / POC_BLOCKED
-健康度：黄色（资源配置、状态新鲜度、断开重连刷新和到期安全释放已本机实现；rc2 已在公司证明外来协议流误杀修复有效，但因上传路径、逐流 BUSY、紧急开关语义和审计故障注入缺口仍 FAIL；04H 代码实现和本机门禁已完成并通过双轴复审，rc3 尚未组包，公司验证仍待执行）
+健康度：黄色（资源配置、状态新鲜度、断开重连刷新和到期安全释放已本机实现；文件传输 rc3 非交付 POC 已取得公司真实栈 11/11 与 POC_RESULT=PASS，正式化前置门禁解除；FE012-05 尚未实现，累计 v0.9.0-r1、公司正式验收和回滚仍待完成）
 
 FE-012 已按 D-089/ADR-0066 冻结为下一个累计试用包：管理员资源配置闭环、页面状态新鲜度、
 DISCONNECTED 重连前按需 Proxmox 刷新、活动 RDP 到期自动受控撤销、安全完成后自动复用，以及
 租约级 Guacamole 文件传输。文件传输接受内部长期“不扫描/不限扩展名/无单文件与租约额度”策略，
-但必须保留身份、路径、隔离、磁盘、并发、审计、kill switch 和清理门禁；真实 Windows RDP POC
-未 PASS 前不得正式实现或生成最终 `v0.9.0-r1`。到期弹窗和飞书提醒不进入本包。
+ 但必须保留身份、路径、隔离、磁盘、并发、审计、kill switch 和清理门禁。真实 Windows RDP POC
+ 已由 rc3 公司 11/11 PASS 关闭前置阻断；现在只授权 FE012-05 正式化实现，仍不得提前生成最终
+ `v0.9.0-r1`。到期弹窗和飞书提醒不进入本包。
 
 FE012-01 已于 2026-08-26 合入本地 `main`：环境启用与申请共用批量资源评估器，POOL 异常成员
 隔离、活动事实重绑定保护、管理员检查清单和普通用户脱敏状态码已完成。本机后端全量
@@ -98,17 +99,17 @@ stat/create/remove、Compose/Shell/PowerShell 和 diff-check 均通过。首轮 
 方向/失败 ACK、诊断脱敏和动态台账 finding 已全部关闭；最终 Spec/Standards 均 PASS。当前只推进到
 `RC_BUILD_GATES_READY`，精确 RC 四联复核和公司真实 Windows 字段仍为 `PENDING`。
 
-公司 rc1 随后回传 `POC_RESULT=FAIL`。五次真实会话均在服务端未注册 `blob` 到达时抛出
-`FILE_TRANSFER_STREAM_NOT_STARTED`；公司协议实验确认该流属于 clipboard/audio 等外来伴生流，
-并勘误此前 ACK 跨流定性。D-091/FE-012-04G 已按 R1-R4 完成外来结构合法流量放行，公司 rc2
-复验也确认该原始 tunnel 终止缺陷已关闭，同时真实下载、清理、租约隔离与 NLA 通过；但 rc2 最终
-`POC_RESULT=FAIL`，暴露上传路径名被拒绝、BUSY 异常杀 tunnel、紧急开关 API 字段语义反转及缺少
-确定性审计故障注入。方向策略目前只确认症状，现场 JSONL 时序不足以支持根因结论。D-092/
-FE-012-04H 已完成 rc3 的修复、诊断与本机门禁：`f5312c56` 初始实现与
-`966816a3` follow-up 已合入本地 `main`；Java default/POC 各 115/115、Gateway 107 passed/4 skipped、
-POC tools 与装配/runtime ingress 门禁通过，Spec/Standards 复审无 finding。唯一 `v0.5.5-rc3` 非交付
-POC 尚待从最终冻结 SHA 组包，Delivery review 与公司真实 Windows RDP/Guacamole 12 字段仍为
-`PENDING`；FE012-05 继续阻断。
+公司 rc1 随后回传 `POC_RESULT=FAIL`，协议实验确认未注册 clipboard/audio 等外来伴生流被误送
+文件传输状态机；D-091/FE-012-04G 修复后，rc2 证明原 tunnel 终止缺陷关闭，但又暴露上传路径、
+逐流 BUSY、紧急开关字段和审计故障注入缺口。D-092/FE-012-04H 已完成 rc3 修复、诊断、本机门禁
+和双轴复审，并从 SOURCE `4af238c1beb8041d53353e45b585eb52ab1cffd8` 生成
+`FE-012-04-POC-NON-DELIVERY-v0.5.5-rc3.zip`（SHA-256
+`ef2238ffc68ac59159fdb92b87df243f94d7f14c2d8e931856bff539aa8b81b4`）。公司真实 Guacamole 1.6/
+guacd/Windows RDP/RDPDR/Compose 复验取得 11 个业务分项及 `POC_RESULT=PASS`；fresh UPLOAD_ONLY
+协议上传 25 字节落盘并形成 START/COMPLETE 审计，初版 DEF-POC-16 撤销为自动化注入测试伪影。
+rc3 获得字节级认定，无 rc4；FE012-04H 关闭，FE012-05 正式化任务已冻结为
+`READY_FOR_IMPLEMENTATION`。原生 Guacamole 文件选择器人工 UX、正式生产接线、累计公司验收和
+rollback/redeploy 仍为后续硬门禁。
 
 并行准备：FE-011 r1 公司验证已因登录页坍缩阻断；本轮按 R2 任务书修复所有无侧栏认证状态、认证标题和
 用户名输入语义，修复根 Manifest UTF-8 LF 生成与 validator 负门禁，并把尚未公司验证的 FE-009C r3 矩阵纳入

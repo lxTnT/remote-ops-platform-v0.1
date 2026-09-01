@@ -250,34 +250,45 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
   默认开启上传，恶意或超大文件可能进入受控 Windows、耗尽中转卷或扩大敏感文件留存。FE-012 不宣称
   内容安全，必须以随机租约目录、路径/symlink 防逃逸、每方向并发 1、80%/20GB 双阈值、全局 kill
   switch、不可逆文件名审计、终态清理和不纳入备份降低风险；公司安全边界变化时必须重新决策。
-- **R-098 / OPEN / P0 / FILE_TRANSFER_POC**：Guacamole 现有生产 Listener 只观察 tunnel 生命周期，
+- **R-098 / CLOSED_BY_RC3_COMPANY_PASS / P0 / FILE_TRANSFER_POC**：Guacamole 现有生产 Listener 只观察 tunnel 生命周期，
   静态 catalog 也不能证明租约级动态方向策略；用文件系统 watcher 推断事件会产生遗漏、误报和无法
   fail-closed 的审计。FE012-04 必须在真实 Guacamole 1.6 + Windows RDP 证明动态参数、准确上传/下载
-  事件、取消和清理；POC FAIL/PENDING 时停止正式实现且不得生成最终包。
+  事件、取消和清理；POC FAIL/PENDING 时停止正式实现且不得生成最终包。2026-09-01 公司以精确
+  rc3 在真实 Guacamole/guacd/Windows RDP/RDPDR 完成 11/11 与 `POC_RESULT=PASS`，本风险的正式实现
+  前置条件已满足；正式生产接线和累计验收由 FE012-05/06 的独立门禁继续控制。
 - **R-099 / OPEN / P1 / STATUS_REFRESH**：多页面轮询或重连时外部刷新若不受页面可见性、失败熔断、
   事务锁和 provider 预算约束，会放大 API/PVE 负载并以旧响应覆盖新动作。FE-012 采用可见性有界
   5s/15s 轮询、三失败熔断和动作后即时刷新；PVE 外部 I/O 保持事务外、刷新后事务内重新校验。
-- **R-100 / OPEN / P0 / FE01204_RUNTIME_EVIDENCE**：FE012-04 连续现场失败说明结构校验和单元测试
+- **R-100 / MITIGATED_BY_RC3_COMPANY_PASS / FORMAL_REGRESSION_REQUIRED / P0 / FE01204_RUNTIME_EVIDENCE**：FE012-04 连续现场失败说明结构校验和单元测试
   不能替代真实 guacd/Guacamole/浏览器/Windows RDP 接线。v0.5.4 已证实 uid 1000 HOME 不可写；
   rc1 协议实验已将误杀根因勘误为未注册 audio/clipboard 等外来流进入文件传输状态机。公司 rc2
   已证明该原始缺陷关闭，但又在真实上传、并发拒绝、紧急开关和审计故障场景暴露合同缺口，整体
   `POC_RESULT=FAIL`。04H/rc3 仍必须对同一字节执行全新资源、真实浏览器 5 分钟、RDPDR、四策略、
-  BOTH、紧急开关、审计故障注入和清理；不得用本机 PASS 关闭本风险。
+  BOTH、紧急开关、审计故障注入和清理；不得用本机 PASS 关闭本风险。rc3 已按该合同在公司真实栈
+  取得 11/11 PASS，故运行时证据缺口已缓解；FE012-05 正式生产组合和 FE012-06 累计验收必须重跑
+  受影响锚点，不能直接继承 POC PASS。
 
-- **R-101 / MITIGATED_COMPANY / RC3_REGRESSION_REQUIRED / P0 / FE01204_FOREIGN_STREAM_SEMANTICS**：公司 rc1 五次真实浏览器
+- **R-101 / MITIGATED_COMPANY / RC3_PASS / FORMAL_REGRESSION_REQUIRED / P0 / FE01204_FOREIGN_STREAM_SEMANTICS**：公司 rc1 五次真实浏览器
   会话证明，Guacamole 伴生的 `audio`/`clipboard`/`audioinput` 等未注册流会把后续
   `blob/end/ack/error` 误送文件传输解释器，抛 `FILE_TRANSFER_STREAM_NOT_STARTED` 并杀死 tunnel；
   mock 未覆盖这些指令，因而不能替代真实协议回放。FE-012-04G 已按 R1-R4 让结构合法的未注册流
   原样转发，仅对自身注册流执行策略/审计/fail-closed，并加入 client/server 真实外来流向量、四策略、
   终态/隔离、全局 kill-switch/admission 串行化和 canonical packageFiles stale-RC 全包扫描回归；
   公司 rc2 已确认外来流不再杀 tunnel，故原缺陷已取得现场缓解证据；rc3 修改同一解释器和控制链，
-  仍须将真实外来流与 5 分钟 tunnel 存活纳入回归，避免收口其他缺陷时重新引入。
+  已在 rc3 将真实外来流与 5 分钟 tunnel 存活纳入回归并通过；FE012-05 深化生产模块时仍须保留
+  捕获向量和 client/server 双向回归，避免重构重新引入。
 
-- **R-102 / OPEN / P0 / FE01204_RC3_CONTROL_CONTRACTS**：rc2 公司证据显示上传文件名、BUSY 拒绝、
+- **R-102 / MITIGATED_BY_RC3_COMPANY_PASS / FORMAL_REGRESSION_REQUIRED / P0 / FE01204_RC3_CONTROL_CONTRACTS**：rc2 公司证据显示上传文件名、BUSY 拒绝、
   紧急开关 API 和审计失败验证仍存在控制合同风险。路径解析若过严会拒绝 Guacamole 合法根路径名，
   过宽则可能引入路径穿越；BUSY 抛异常会扩大为整个 RDP 中断；`enabled` 同时被理解为开关启用和传输
   启用会导致应急操作反向；无确定性注入则审计 fail-closed 无法复验。04H 通过安全路径规范、逐流
   abort、显式 `killSwitchEnabled`/`transferEnabled`、generation 一次性注入及租约冻结策略快照收口。
   方向策略当前只有症状，禁止在缺少同一 fresh lease 的参数与时序证据时盲改映射。实现已合入本地
-  `main` 并通过本机门禁与 Spec/Standards 复审；唯一 rc3 ZIP、Delivery review 和公司真实 Guacamole/
-  Windows RDP 证据仍为 PENDING，不能关闭本风险，FE012-05 继续阻断。
+  `main` 并通过本机门禁与 Spec/Standards 复审；rc3 精确 ZIP 已在公司真实 Guacamole/Windows RDP
+  取得路径、逐流 BUSY、kill switch、审计故障和四策略 PASS。FE012-05 阻断解除，但生产 JAR、正式
+  outbox/API/worker/Compose 与累计回滚仍需独立回归。
+- **R-103 / OPEN / P1 / NATIVE_FILE_TRANSFER_UX**：rc3 的 fresh UPLOAD_ONLY 通过浏览器内协议级
+  `createOutputStream→put/blob/end` 证明服务端产品链路和审计正确，但公司自动化工具无法操作原生文件
+  选择器，初版 `uploadFiles` 胶水注入又产生测试伪影。因此 POC PASS 不等于用户可见上传 UX 已验收。
+  FE012-05 必须保持入口为 Guacamole 菜单/Windows 虚拟盘；FE012-06 公司累计验收必须由人工使用原生
+  文件选择器或拖放完成上传并执行下载，缺证据时保持 PENDING，不允许用协议注入单独关闭本风险。

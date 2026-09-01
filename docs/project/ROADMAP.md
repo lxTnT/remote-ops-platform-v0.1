@@ -103,9 +103,10 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
   按需 PVE 刷新和活动 RDP 到期受控撤销；文件传输必须先通过本机及公司真实 Windows RDP POC，
   再进入正式租约策略、审计和清理实现。最终只生成一个 `v0.9.0-r1`，到期弹窗、飞书提醒、PVE
   启停、域账号和 FE-010 不进入本轮。
-- FE012-01～03 已本机通过；FE012-04 非交付 POC 已于 2026-08-28 绑定 `a20238d` 并完成本机包、
-  离线镜像、运行合同和双轴门禁。下一里程碑是公司真实 Windows RDP 12 字段 POC；全部 PASS 前
-  不启动 FE012-05，也不生成正式 `v0.9.0-r1`。
+- FE012-01～03 已本机通过；FE012-04H 的精确 `v0.5.5-rc3` 非交付 POC 已绑定 SOURCE
+  `4af238c1…` 和 SHA-256 `ef2238ff…`，公司真实 Guacamole/guacd/Windows RDP/RDPDR/Compose
+  完成 11/11 与 `POC_RESULT=PASS`。文件传输正式实现前置门禁已关闭；下一里程碑是执行
+  FE012-05 正式化任务，不提前生成正式 `v0.9.0-r1`。
 - 公司首轮 POC 因五个运行时装配缺陷停在 `POC_RESULT=PENDING`，随后又确认 v0.5.0 仅 internal 网络
   导致原生宿主端口未发布。FE012-04B v0.5.1 已在两张单成员非 internal ingress 上恢复 loopback
   原生发布，并用 runtime ownership gate 阻断旧容器/代理污染；精确包在空白 daemon 完整通过
@@ -128,8 +129,10 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
   终态/隔离负向回归；公司 rc2 已确认外来协议流不再杀 tunnel，真实下载、清理、租约隔离和 NLA
   通过，但整体仍因上传路径、BUSY 异常、紧急开关字段反义和审计故障注入缺口而 FAIL。FE-012-04H
   已冻结 `v0.5.5-rc3` 的安全路径解析、逐流拒绝、显式紧急开关、租约策略诊断与一次性审计故障注入；
-  方向策略只诊断不盲修。04H 已完成实现并通过本机门禁及 Spec/Standards 复审；唯一精确 ZIP、Delivery
-  review 和公司真实证据仍为 PENDING，继续严格分层，FE012-05 继续阻断。
+  方向策略只诊断不盲修。04H 已完成实现、本机门禁、Spec/Standards 复审、精确组包和公司真实栈
+  11/11 PASS；fresh UPLOAD_ONLY 的策略快照及 25 字节协议上传证明映射正确，初版 DEF-POC-16 撤销
+  为测试方法伪影，无 rc4。FE012-05 已解除阻断并冻结正式化任务书；原生 Guacamole 文件选择器人工
+  UX、生产接线、累计公司验收和 rollback/redeploy 仍是后续硬门禁。
 
 ## 阶段控制原则
 
