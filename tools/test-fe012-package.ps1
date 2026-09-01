@@ -220,6 +220,7 @@ function Assert-ValidatorFail {
 Require-Text $builder 'FE-012' 'FE-012 builder family marker'
 Require-Text $builder 'FE-012-remote-ops-v0\.9\.0-r1\.zip' 'fixed FE-012 bundle name'
 Require-Text $builder 'deploy/p2-003/fe012-04-poc' 'POC exclusion in builder'
+Require-Text $builder 'deploy/p2-003/offline-images(?:/|\$)' 'historical offline image exclusion in builder'
 Require-Text $builder 'Publish-P2ValidatedPackage' 'atomic validated publish'
 Require-Text $validator 'isFe012Package' 'FE-012 validator branch'
 Require-Text $validator 'FE-012 package version must be 0\.9\.0-r1' 'FE-012 fixed version'

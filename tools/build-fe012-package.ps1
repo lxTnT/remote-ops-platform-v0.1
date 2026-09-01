@@ -31,6 +31,10 @@ function Test-Fe012ExcludedPath {
     param([string]$RelativePath)
     $path = $RelativePath.Replace('\', '/')
     return $path -match '^deploy/p2-003/fe012-04-poc(?:/|$)' -or
+        # The repository's historical offline-images directory is an input
+        # from an earlier release.  Copy only the freshly validated image
+        # set below so stale tar archives cannot accompany the new Manifest.
+        $path -match '^deploy/p2-003/offline-images(?:/|$)' -or
         $path -match '^gateway/app/poc(?:/|$)' -or
         $path -match '^gateway/tests/.*poc' -or
         $path -match '^gateway/guacamole-extension/poc(?:/|$)' -or
