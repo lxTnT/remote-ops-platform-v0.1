@@ -175,6 +175,47 @@ public final class LeaseTransferRegistry {
     static void applyTransferStatus(String leaseId, TransferStatus status) {
         if (leaseId == null || leaseId.trim().isEmpty() || status == null)
             return;
+        if ("LEASE".equals(status.getScope())) {
+            applyLeaseScopedStatus(leaseId, status);
+            return;
+        }
+        applyGlobalScopedStatus(leaseId, status);
+    }
+
+    /** Apply a status whose unsafe result is limited to one authenticated lease. */
+    private static void applyLeaseScopedStatus(String leaseId, TransferStatus status) {
+        boolean cancelLease = false;
+        synchronized (ADMISSION_LOCK) {
+            LeaseFence current = LEASE_FENCES.get(leaseId);
+            long version = status.getStateVersion();
+            boolean allowed = transfersEnabled && status.isLeaseTransferAllowed()
+                    && isActiveLeaseStatus(status.getLeaseStatus());
+            /* Lease snapshots cannot move the process-wide fence.  A stale
+             * allowed snapshot must not reopen a lease already tightened by a
+             * newer lease snapshot or a global kill switch. */
+            if (current != null && version < current.version) {
+                if (!allowed) {
+                    setLeaseFenceLocked(leaseId, false, current.version);
+                    cancelLease = true;
+                }
+            }
+            else if (current != null && version == current.version
+                    && !current.allowed && allowed) {
+                // Same-version contradictory lease snapshots fail closed.
+                setLeaseFenceLocked(leaseId, false, current.version);
+                cancelLease = true;
+            }
+            else {
+                setLeaseFenceLocked(leaseId, allowed, version);
+                cancelLease = !allowed;
+            }
+        }
+        if (cancelLease)
+            cancelLeaseTargets(leaseId, "TRANSFER_STATUS_DISABLED");
+    }
+
+    /** Apply a process-wide status/fence while retaining RDP sockets. */
+    private static void applyGlobalScopedStatus(String leaseId, TransferStatus status) {
         boolean cancelGlobal = false;
         boolean cancelLease = false;
         synchronized (ADMISSION_LOCK) {

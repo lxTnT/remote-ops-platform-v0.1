@@ -600,10 +600,11 @@ class SqlAlchemyStore:
     def reap_expired_unconnected_sessions(self, *, now: datetime, grace_seconds: int) -> int:
         """Deactivate failed browser handoffs without killing known tunnels.
 
-        ``expires_at`` is the authorization bound, not a tunnel lifetime.  A
-        connect outbox fact therefore protects a session from this cleanup;
-        only an expired session with no non-terminal connect event is safe to
-        mark inactive.
+        ``expires_at`` is the connected lease boundary after authorize.  The
+        one-time handoff remains bounded by the browser ticket.  A connect
+        outbox fact protects an established session from this cleanup; only an
+        expired session with no non-terminal connect event is safe to mark
+        inactive.
         """
 
         cutoff = _naive(now - timedelta(seconds=grace_seconds))

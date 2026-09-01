@@ -57,6 +57,34 @@ public final class LeaseTransferStatusMonitorTest {
     }
 
     @Test
+    public void leaseScopedDisabledStatusCancelsOnlyTargetLease() {
+        String firstLease = UUID.randomUUID().toString();
+        String secondLease = UUID.randomUUID().toString();
+        LeaseTransferRegistry.setTransfersEnabled(true);
+        LeaseTransferRegistry.initializeLease(firstLease, true);
+        LeaseTransferRegistry.initializeLease(secondLease, true);
+        AtomicInteger firstCancelled = new AtomicInteger();
+        AtomicInteger secondCancelled = new AtomicInteger();
+        LeaseTransferRegistry.Target first = target(firstLease, firstCancelled);
+        LeaseTransferRegistry.Target second = target(secondLease, secondCancelled);
+        LeaseTransferRegistry.register(first);
+        LeaseTransferRegistry.register(second);
+        try {
+            LeaseTransferRegistry.applyTransferStatus(
+                    firstLease, status(false, 17, false, "LEASE"));
+            Assert.assertFalse(LeaseTransferRegistry.isTransferAllowed(firstLease));
+            Assert.assertTrue(LeaseTransferRegistry.isTransferAllowed(secondLease));
+            Assert.assertEquals(1, firstCancelled.get());
+            Assert.assertEquals(0, secondCancelled.get());
+        }
+        finally {
+            LeaseTransferRegistry.unregister(first);
+            LeaseTransferRegistry.unregister(second);
+            LeaseTransferRegistry.setTransfersEnabled(true);
+        }
+    }
+
+    @Test
     public void statusFailureCancelsEveryLeaseButLeavesRdpTargetsRegistered() {
         String firstLease = UUID.randomUUID().toString();
         String secondLease = UUID.randomUUID().toString();
@@ -161,7 +189,12 @@ public final class LeaseTransferStatusMonitorTest {
 
     private static TransferStatus status(
             boolean kill, long version, boolean allowed, Instant observedAt) {
-        return new TransferStatus(kill, version, allowed, "IN_USE", "OK", observedAt);
+        return new TransferStatus(kill, version, allowed, "IN_USE", "OK", observedAt, "GLOBAL");
+    }
+
+    private static TransferStatus status(
+            boolean kill, long version, boolean allowed, String scope) {
+        return new TransferStatus(kill, version, allowed, "IN_USE", "OK", Instant.now(), scope);
     }
 
     private static LeaseTransferRegistry.Target target(

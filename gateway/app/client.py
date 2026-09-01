@@ -24,6 +24,14 @@ from app.schemas import (
     TransferStatusResponse,
 )
 
+LEASE_SCOPED_CONTROL_ERRORS = frozenset(
+    {
+        "LEASE_TRANSFER_NOT_ACTIVE",
+        "GUACAMOLE_LAUNCH_NOT_ACTIVE",
+        "GUACAMOLE_BROWSER_SESSION_REVOKED",
+    }
+)
+
 
 @dataclass(frozen=True)
 class EventSendResult:
@@ -91,6 +99,20 @@ class ControlClient:
                     "CONTROL_API_REDIRECT", "Control API redirect was rejected", 503
                 ) from exc
             status = 409 if exc.code == 409 else 503 if exc.code >= 500 else exc.code
+            if path == "/api/v1/guacamole/transfer-status" and exc.code == 409:
+                try:
+                    error_body = json.loads(exc.read(64 * 1024).decode("utf-8"))
+                except (OSError, ValueError, UnicodeError):
+                    error_body = None
+                error = error_body.get("error") if isinstance(error_body, dict) else None
+                error_code = error.get("code") if isinstance(error, dict) else None
+                if error_code in LEASE_SCOPED_CONTROL_ERRORS:
+                    raise GatewayError(
+                        str(error_code),
+                        "Control API rejected the lease transfer context",
+                        409,
+                        failure_scope="LEASE",
+                    ) from exc
             if key == "X-Guacamole-Control-Key" and exc.code == 401:
                 raise GatewayError(
                     "GUACAMOLE_CONTROL_UNAUTHORIZED", "Gateway control is unauthorized", 401
@@ -132,6 +154,7 @@ class ControlClient:
             "file_transfer_drive_path",
             "file_transfer_create_drive_path",
             "file_transfer_kill_switch_enabled",
+            "connected_expires_at",
         }
         if not required <= body.keys():
             raise GatewayError(
@@ -176,6 +199,7 @@ class ControlClient:
         )
         required = {
             "contract_version",
+            "scope",
             "kill_switch_enabled",
             "state_version",
             "lease_transfer_allowed",
@@ -201,6 +225,12 @@ class ControlClient:
             raise GatewayError(
                 "CONTROL_API_VERSION_MISMATCH",
                 "Control API transfer status is contradictory",
+                503,
+            )
+        if status.scope == "LEASE" and status.kill_switch_enabled:
+            raise GatewayError(
+                "CONTROL_API_VERSION_MISMATCH",
+                "Control API transfer status scope is contradictory",
                 503,
             )
         return status

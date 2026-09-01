@@ -65,6 +65,9 @@ class AuthorizeResponse(StrictModel):
     operation: Operation
     lease_status: str
     expires_at: datetime
+    # ``expires_at`` is the one-time handoff/launch bound.  A consumed
+    # CONNECTED session uses this independent lease boundary instead.
+    connected_expires_at: datetime
     claim_expires_at: datetime
     # Transfer fields are optional only for in-process legacy test doubles;
     # the HTTP ControlClient enforces their presence before parsing so an old
@@ -146,10 +149,13 @@ class TransferStatusResponse(StrictModel):
     """Versioned live transfer admission state from the control API."""
 
     contract_version: Literal["v1"]
+    # Explicitly identifies which activity set the receiver must fence when
+    # this status is unsafe.  It is never inferred from a reason string.
+    scope: Literal["LEASE", "GLOBAL"]
     kill_switch_enabled: bool
     state_version: int = Field(ge=0, le=(1 << 63) - 1)
     lease_transfer_allowed: bool
-    lease_status: Literal["LEASED", "IN_USE", "DISCONNECTED"]
+    lease_status: Literal["LEASED", "IN_USE", "DISCONNECTED", "UNKNOWN"]
     reason_code: str = Field(
         min_length=1,
         max_length=64,

@@ -3,12 +3,10 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
-import pytest
 from pydantic import AnyHttpUrl, SecretStr
 
 from app.adapters import FakeGuacamoleAdapter
 from app.config import Settings
-from app.errors import GatewayError
 from app.schemas import TransferStatusResponse
 from app.security import digest
 from app.service import GatewayService
@@ -29,6 +27,7 @@ class _StatusControl:
             operation=operation,
             lease_status="LEASED" if operation.value == "INITIAL_REDEEM" else "DISCONNECTED",
             expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            connected_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
             claim_expires_at=datetime.now(timezone.utc) + timedelta(seconds=30),
         )
 
@@ -50,6 +49,7 @@ class _StatusControl:
         del lease_id, launch_reference
         return TransferStatusResponse(
             contract_version="v1",
+            scope="LEASE",
             kill_switch_enabled=False,
             state_version=3,
             lease_transfer_allowed=True,
@@ -111,44 +111,72 @@ def test_transfer_status_accepts_consumed_ticket_and_does_not_use_launch_ttl() -
     assert lease_id == launch.lease_id
 
 
-def test_revoked_launch_is_rejected_before_transfer_status_control_call() -> None:
+def test_connected_browser_session_uses_connected_lifetime_not_handoff_ttl() -> None:
+    service, store, _lease_id, reference, redirect = _connected_context()
+    launch = store.get_launch(reference)
+    session = store.find_session_by_digest(digest(redirect.browser_session))
+    assert launch is not None
+    assert session is not None
+
+    # A consumed CONNECTED session must outlive the one-time handoff window.
+    # The current implementation uses the launch expiry for both values, so
+    # this assertion is intentionally RED until the connected boundary is
+    # carried by the authorize response.
+    assert session.expires_at > launch.expires_at + timedelta(seconds=30)
+
+
+def test_lease_unsafe_transfer_status_is_typed_instead_of_raised() -> None:
     service, store, lease_id, reference, redirect = _connected_context()
     service.revoke_launch(launch_reference=reference, lease_id=lease_id)
     launch = store.get_launch(reference)
     assert launch is not None and launch.state == LaunchState.REVOKED
 
-    with pytest.raises(GatewayError) as caught:
-        service.extension_transfer_status(
-            raw_ticket=redirect.ticket, browser_session=redirect.browser_session
-        )
+    status = service.extension_transfer_status(
+        raw_ticket=redirect.ticket, browser_session=redirect.browser_session
+    )
 
-    assert caught.value.code == "GUACAMOLE_LAUNCH_NOT_ACTIVE"
+    assert status.scope == "LEASE"
+    assert status.lease_transfer_allowed is False
 
 
-def test_inactive_browser_session_is_rejected_as_lease_unsafe() -> None:
+def test_revoked_launch_is_typed_lease_unsafe_before_control_call() -> None:
+    service, store, lease_id, reference, redirect = _connected_context()
+    service.revoke_launch(launch_reference=reference, lease_id=lease_id)
+    launch = store.get_launch(reference)
+    assert launch is not None and launch.state == LaunchState.REVOKED
+
+    status = service.extension_transfer_status(
+        raw_ticket=redirect.ticket, browser_session=redirect.browser_session
+    )
+
+    assert status.scope == "LEASE"
+    assert status.reason_code == "GUACAMOLE_LAUNCH_NOT_ACTIVE"
+
+
+def test_inactive_browser_session_is_typed_as_lease_unsafe() -> None:
     service, store, _lease_id, reference, redirect = _connected_context()
     session = store.find_session_by_digest(digest(redirect.browser_session))
     assert session is not None
     session.active = False
 
-    with pytest.raises(GatewayError) as caught:
-        service.extension_transfer_status(
-            raw_ticket=redirect.ticket, browser_session=redirect.browser_session
-        )
+    status = service.extension_transfer_status(
+        raw_ticket=redirect.ticket, browser_session=redirect.browser_session
+    )
 
-    assert caught.value.code == "GUACAMOLE_BROWSER_SESSION_REVOKED"
+    assert status.scope == "LEASE"
+    assert status.reason_code == "GUACAMOLE_BROWSER_SESSION_REVOKED"
     assert store.get_launch(reference) is not None
 
 
-def test_revoked_ticket_is_not_treated_as_consumed_for_transfer_status() -> None:
+def test_revoked_ticket_is_typed_as_lease_unsafe_for_transfer_status() -> None:
     service, store, _lease_id, _reference, redirect = _connected_context()
     store.revoke_ticket(digest(redirect.ticket))
     ticket = store.find_ticket(digest(redirect.ticket))
     assert ticket is not None and ticket.state == TicketState.REVOKED
 
-    with pytest.raises(GatewayError) as caught:
-        service.extension_transfer_status(
-            raw_ticket=redirect.ticket, browser_session=redirect.browser_session
-        )
+    status = service.extension_transfer_status(
+        raw_ticket=redirect.ticket, browser_session=redirect.browser_session
+    )
 
-    assert caught.value.code == "GUACAMOLE_BROWSER_SESSION_REVOKED"
+    assert status.scope == "LEASE"
+    assert status.reason_code == "GUACAMOLE_BROWSER_SESSION_REVOKED"

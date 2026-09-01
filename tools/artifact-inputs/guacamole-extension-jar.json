@@ -6,6 +6,7 @@
     "gateway/guacamole-extension/production"
   ],
   "tracked_files": [
-    "tools/build-fe009-production-jar.ps1"
+    "tools/build-fe009-production-jar.ps1",
+    "tools/validate-fe009-production-jar.ps1"
   ]
 }

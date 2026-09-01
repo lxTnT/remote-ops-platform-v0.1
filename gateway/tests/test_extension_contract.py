@@ -52,6 +52,7 @@ class _Control:
             operation=operation,
             lease_status="LEASED" if operation == Operation.INITIAL_REDEEM else "DISCONNECTED",
             expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            connected_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
             claim_expires_at=datetime.now(timezone.utc) + timedelta(seconds=30),
         )
 

@@ -116,7 +116,7 @@ public final class HttpGatewayClient implements ExtensionGateway {
                 "browser_session", require(browserSession, "browser session"));
         Map<String, String> response = JsonCodec.parseScalarObjectWithIntegers(
                 postRaw("/v1/extension/transfer-status", body));
-        requireExactKeys(response, "contract_version", "kill_switch_enabled", "state_version",
+        requireExactKeys(response, "contract_version", "scope", "kill_switch_enabled", "state_version",
                 "lease_transfer_allowed", "lease_status", "reason_code", "observed_at");
         if (!"v1".equals(response.get("contract_version")))
             throw new IllegalArgumentException("Gateway transfer status version is invalid");
@@ -135,7 +135,8 @@ public final class HttpGatewayClient implements ExtensionGateway {
         String reasonCode = require(response.get("reason_code"), "reason code");
         Instant observedAt = Instant.parse(require(response.get("observed_at"), "observed time"));
         return new TransferStatus(killSwitch, stateVersion, leaseAllowed,
-                leaseStatus, reasonCode, observedAt);
+                leaseStatus, reasonCode, observedAt,
+                require(response.get("scope"), "transfer status scope"));
     }
 
     @Override

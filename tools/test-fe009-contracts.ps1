@@ -42,6 +42,7 @@ $packageTest = Read-Repo 'tools/test-fe009-package-ps51.ps1'
 $jarBuilder = Read-Repo 'tools/build-fe009-production-jar.ps1'
 $jarValidator = Read-Repo 'tools/validate-fe009-production-jar.ps1'
 $mysqlGate = Read-Repo 'tools/test-fe012-05b-mysql.ps1'
+$artifactInputManifest = Read-Repo 'tools/artifact-inputs/guacamole-extension-jar.json'
 
 $taskFile = Find-OneRepoFile 'docs/tasks' 'FE-009A-*.md' 'FE-009A task'
 $adrFile = Find-OneRepoFile 'docs/adr' 'ADR-0061-*.md' 'ADR-0061'
@@ -147,6 +148,10 @@ Require $mysqlGate '--platform.*linux/amd64' 'FE-012-05B MySQL linux/amd64 gate'
 Require $mysqlGate 'refusing implicit pull' 'FE-012-05B no-implicit-pull MySQL gate'
 Require $mysqlGate 'test_fe012_05b_mysql_migration.py' 'FE-012-05B migration gate'
 Require $mysqlGate 'test_fe012_05b_mysql_barrier.py' 'FE-012-05B concurrency gate'
+$artifactInput = $artifactInputManifest | ConvertFrom-Json
+if (@($artifactInput.tracked_files) -notcontains 'tools/validate-fe009-production-jar.ps1') {
+    throw 'FE-012-05B artifact input manifest must register the production JAR validator'
+}
 
 Require $validator "SENSITIVE_SCAN_DECODE_FAILED" 'strict sensitive scan UTF-8 failure'
 Require $validator 'placeholderPattern' 'explicit sensitive-scan placeholder allowlist'

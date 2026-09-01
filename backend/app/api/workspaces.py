@@ -471,6 +471,9 @@ class GuacamoleAuthorizeResponse(ApiModel):
     operation: str
     lease_status: WorkspaceLeaseStatus
     expires_at: datetime
+    # The launch expiry only bounds the one-time handoff.  Once CONNECTED,
+    # Gateway must use the lease's independent lifecycle boundary.
+    connected_expires_at: datetime
     claim_expires_at: datetime
     file_upload_enabled: bool
     file_download_enabled: bool
@@ -506,6 +509,7 @@ class GuacamoleTransferStatusResponse(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     contract_version: Literal["v1"] = "v1"
+    scope: Literal["LEASE", "GLOBAL"]
     kill_switch_enabled: bool
     state_version: int = Field(ge=0, le=MAX_TRANSFER_STATE_VERSION)
     lease_transfer_allowed: bool
@@ -1337,6 +1341,7 @@ def guacamole_authorize(
         operation=authorization_result.claim.operation,
         lease_status=authorization_result.lease.status,
         expires_at=authorization_result.intent.expires_at,
+        connected_expires_at=authorization_result.lease.expected_end_at,
         claim_expires_at=authorization_result.claim.claim_expires_at,
         file_upload_enabled=bool(authorization_result.lease.file_upload_enabled),
         file_download_enabled=bool(authorization_result.lease.file_download_enabled),
@@ -1428,11 +1433,13 @@ def guacamole_transfer_status(
 
     setting = session.get(FileTransferSetting, GLOBAL_SETTING_ID)
     now = datetime.now(timezone.utc)
+    scope: Literal["LEASE", "GLOBAL"]
     if setting is None:
         state_version = 0
         kill_switch_enabled = True
         allowed = False
         reason_code = "GLOBAL_TRANSFER_STATE_UNAVAILABLE"
+        scope = "GLOBAL"
     else:
         try:
             state_version = int(setting.state_version)
@@ -1441,6 +1448,7 @@ def guacamole_transfer_status(
             kill_switch_enabled = True
             allowed = False
             reason_code = "GLOBAL_TRANSFER_STATE_UNAVAILABLE"
+            scope = "GLOBAL"
         else:
             kill_switch_enabled = bool(setting.kill_switch_enabled)
             if state_version < 0 or state_version > MAX_TRANSFER_STATE_VERSION:
@@ -1448,17 +1456,22 @@ def guacamole_transfer_status(
                 kill_switch_enabled = True
                 allowed = False
                 reason_code = "GLOBAL_TRANSFER_STATE_UNAVAILABLE"
+                scope = "GLOBAL"
             elif kill_switch_enabled:
                 allowed = False
                 reason_code = "GLOBAL_TRANSFER_DISABLED"
+                scope = "GLOBAL"
             elif not (lease.file_upload_enabled or lease.file_download_enabled):
                 allowed = False
                 reason_code = "FILE_TRANSFER_NOT_ENABLED"
+                scope = "LEASE"
             else:
                 allowed = True
                 reason_code = "OK"
+                scope = "LEASE"
     result = GuacamoleTransferStatusResponse(
         contract_version="v1",
+        scope=scope,
         kill_switch_enabled=kill_switch_enabled,
         state_version=state_version,
         lease_transfer_allowed=allowed,

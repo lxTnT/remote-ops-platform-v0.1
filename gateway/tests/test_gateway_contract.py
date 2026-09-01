@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import json
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from email.message import Message
@@ -57,6 +59,7 @@ class FakeControl:
             operation=operation,
             lease_status="LEASED" if operation == Operation.INITIAL_REDEEM else "DISCONNECTED",
             expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            connected_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
             claim_expires_at=datetime.now(timezone.utc) + timedelta(seconds=30),
         )
 
@@ -538,6 +541,31 @@ def test_control_client_rejects_redirect_response() -> None:
             operation=Operation.INITIAL_REDEEM,
         )
     assert error.value.code == "CONTROL_API_REDIRECT"
+
+
+def test_control_client_marks_known_transfer_context_failure_as_lease_scoped() -> None:
+    service, _, _ = make_service()
+
+    def lease_failure_opener(*args: object, **kwargs: object) -> NoReturn:
+        del args, kwargs
+        body = json.dumps(
+            {"error": {"code": "GUACAMOLE_BROWSER_SESSION_REVOKED"}}
+        ).encode("utf-8")
+        raise HTTPError(
+            "https://api.test/api/v1/guacamole/transfer-status",
+            409,
+            "lease unsafe",
+            Message(),
+            io.BytesIO(body),
+        )
+
+    client = ControlClient(
+        service.settings, opener=cast(Callable[..., HTTPResponse], lease_failure_opener)
+    )
+    with pytest.raises(GatewayError) as error:
+        client.transfer_status(lease_id=uuid4(), launch_reference="remote-launch:test")
+    assert error.value.code == "GUACAMOLE_BROWSER_SESSION_REVOKED"
+    assert error.value.failure_scope == "LEASE"
 
 
 def test_sql_outbox_restart_sends_the_persisted_canonical_bytes(tmp_path: Path) -> None:

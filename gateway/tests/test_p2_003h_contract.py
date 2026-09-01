@@ -56,6 +56,7 @@ class _Control:
                 else "DISCONNECTED"
             ),
             expires_at=now + timedelta(minutes=5),
+            connected_expires_at=now + timedelta(hours=1),
             claim_expires_at=now + timedelta(seconds=30),
         )
 

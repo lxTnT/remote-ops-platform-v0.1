@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Literal
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -37,6 +38,7 @@ class GatewayError(Exception):
         *,
         diagnostic_reason: str | None = None,
         diagnostic_tunnel_hash: str | None = None,
+        failure_scope: Literal["LEASE", "GLOBAL"] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -44,6 +46,7 @@ class GatewayError(Exception):
         self.status_code = status_code
         self.diagnostic_reason = diagnostic_reason
         self.diagnostic_tunnel_hash = diagnostic_tunnel_hash
+        self.failure_scope = failure_scope
 
 
 def error_response(status_code: int, code: str, message: str) -> JSONResponse:

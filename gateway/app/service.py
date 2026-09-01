@@ -179,7 +179,7 @@ class BrowserRedirect:
     location: str
     ticket: str
     browser_session: str
-    # The logical browser session survives until the launch contract expires;
+    # The logical browser session survives until the connected lease boundary;
     # the one-time ticket has its own shorter, configurable handoff window.
     browser_cookie_max_age: int
     ticket_cookie_max_age: int
@@ -254,6 +254,7 @@ def _validate_authorize_response(
         {"LEASED", "DISCONNECTED"} if operation == Operation.INITIAL_REDEEM else {"DISCONNECTED"}
     )
     expires_at = _utc(response.expires_at)
+    connected_expires_at = _utc(response.connected_expires_at)
     claim_expires_at = _utc(response.claim_expires_at)
     launch_expires_at = _utc(launch.expires_at)
     if (
@@ -263,6 +264,8 @@ def _validate_authorize_response(
         or response.lease_status not in expected_statuses
         or expires_at <= utcnow()
         or expires_at > launch_expires_at + timedelta(seconds=2)
+        or connected_expires_at <= utcnow()
+        or connected_expires_at + timedelta(seconds=2) < expires_at
         or claim_expires_at <= utcnow()
         or claim_expires_at > expires_at
     ):
@@ -385,12 +388,17 @@ class GatewayService:
     ) -> TransferStatusResponse:
         """Resolve the current launch and fetch an uncached transfer fence."""
 
-        ticket, session, launch = self._extension_context(
-            raw_ticket=raw_ticket,
-            browser_session=browser_session,
-            allow_revoked_ticket=True,
-        )
-        self._require_live_transfer_context(ticket=ticket, session=session, launch=launch)
+        try:
+            ticket, session, launch = self._extension_context(
+                raw_ticket=raw_ticket,
+                browser_session=browser_session,
+                allow_revoked_ticket=True,
+            )
+            self._require_live_transfer_context(ticket=ticket, session=session, launch=launch)
+        except GatewayError as exc:
+            if exc.failure_scope == "LEASE":
+                return self._lease_unsafe_transfer_status(exc.code)
+            raise
         transfer_status = getattr(self.control, "transfer_status", None)
         if transfer_status is None:
             raise GatewayError(
@@ -398,10 +406,15 @@ class GatewayService:
                 "Control API transfer status is unavailable",
                 503,
             )
-        status = transfer_status(
-            lease_id=launch.lease_id,
-            launch_reference=launch.launch_reference,
-        )
+        try:
+            status = transfer_status(
+                lease_id=launch.lease_id,
+                launch_reference=launch.launch_reference,
+            )
+        except GatewayError as exc:
+            if exc.failure_scope == "LEASE":
+                return self._lease_unsafe_transfer_status(exc.code)
+            raise
         if not isinstance(status, TransferStatusResponse):
             try:
                 status = TransferStatusResponse.model_validate(status)
@@ -411,7 +424,43 @@ class GatewayService:
                     "Control API transfer status is invalid",
                     503,
                 ) from exc
+        if status.scope == "LEASE" and status.kill_switch_enabled:
+            raise GatewayError(
+                "CONTROL_API_VERSION_MISMATCH",
+                "Control API transfer status scope is contradictory",
+                503,
+            )
         return status
+
+    @staticmethod
+    def _lease_unsafe_transfer_status(reason_code: str) -> TransferStatusResponse:
+        """Return a typed fence for a verified single-lease failure.
+
+        The Java extension must not infer cancellation scope from an HTTP
+        status or a free-form reason.  This response is deliberately
+        fail-closed and contains no policy that could admit a new stream.
+        """
+
+        safe_reason = (
+            reason_code
+            if (
+                reason_code
+                and reason_code.isascii()
+                and reason_code == reason_code.upper()
+                and reason_code.replace("_", "").isalnum()
+            )
+            else "LEASE_TRANSFER_CONTEXT_REVOKED"
+        )
+        return TransferStatusResponse(
+            contract_version="v1",
+            scope="LEASE",
+            kill_switch_enabled=False,
+            state_version=0,
+            lease_transfer_allowed=False,
+            lease_status="UNKNOWN",
+            reason_code=safe_reason[:64],
+            observed_at=utcnow(),
+        )
 
     @staticmethod
     def _require_live_transfer_context(
@@ -430,18 +479,21 @@ class GatewayService:
                 "GUACAMOLE_LAUNCH_NOT_ACTIVE",
                 "Guacamole launch is not active",
                 409,
+                failure_scope="LEASE",
             )
         if ticket.state != TicketState.CONSUMED:
             raise GatewayError(
                 "GUACAMOLE_BROWSER_SESSION_REVOKED",
                 "Guacamole browser session is not active",
                 409,
+                failure_scope="LEASE",
             )
         if not session.active or session.expires_at <= utcnow():
             raise GatewayError(
                 "GUACAMOLE_BROWSER_SESSION_REVOKED",
                 "Guacamole browser session is not active",
                 409,
+                failure_scope="LEASE",
             )
 
     def _check_browser_origin(self, origin: str | None) -> None:
@@ -516,6 +568,15 @@ class GatewayService:
             operation=operation,
         )
         _validate_authorize_response(claim_response, launch=launch, operation=operation)
+        connected_expires_at = _utc(claim_response.connected_expires_at)
+        persisted_session = self.store.get_session(session.id)
+        if persisted_session is None:
+            # The initial session is not durable yet, so replace the launch
+            # handoff placeholder with the lease/CONNECTED boundary.
+            session.expires_at = connected_expires_at
+        elif session.expires_at > connected_expires_at:
+            # A reconnect must never extend an already-established session.
+            session.expires_at = connected_expires_at
         self._transfer_policies[launch.launch_reference] = TransferPolicyResponse(
             file_upload_enabled=claim_response.file_upload_enabled,
             file_download_enabled=claim_response.file_download_enabled,
