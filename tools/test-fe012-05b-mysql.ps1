@@ -1,0 +1,115 @@
+[CmdletBinding()]
+param()
+
+$ErrorActionPreference = 'Stop'
+$mysqlImage = 'mysql@sha256:b3b90af2a6552ae30c266fdb7d5dd55f3afb72404bb78d37fe8a23eb857fd3fb'
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$suffix = [guid]::NewGuid().ToString('N').Substring(0, 12)
+$network = "remoteops-fe012-05b-net-$suffix"
+$container = "remoteops-fe012-05b-mysql-$suffix"
+$database = 'remote_ops'
+$user = "fe01205b_$suffix"
+$rootPassword = "Root-Fe01205B-$suffix"
+$userPassword = "User-Fe01205B-$suffix"
+$networkCreated = $false
+$containerCreated = $false
+$oldDatabaseUrl = $env:APP_DATABASE_URL
+$oldRunMySql = $env:RUN_MYSQL_RUNTIME_TESTS
+$oldRunBarrier = $env:RUN_FE012_05B_MYSQL
+$oldPythonPath = $env:PYTHONPATH
+
+function Invoke-Docker([string[]]$Arguments) {
+    $oldPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & docker @Arguments 2>&1 | Out-String
+        $exitCode = $LASTEXITCODE
+    }
+    finally { $ErrorActionPreference = $oldPreference }
+    return [pscustomobject]@{ ExitCode = $exitCode; Output = $output }
+}
+
+function Require-Docker([string[]]$Arguments, [string]$Failure) {
+    $result = Invoke-Docker $Arguments
+    if ($result.ExitCode -ne 0) { throw $Failure }
+    return $result.Output.Trim()
+}
+
+try {
+    $null = Get-Command docker -ErrorAction Stop
+    $inspect = Invoke-Docker @('image', 'inspect', $mysqlImage)
+    if ($inspect.ExitCode -ne 0) {
+        throw 'Fixed MySQL 8.4 image is unavailable; refusing implicit pull'
+    }
+    $digests = Require-Docker @('image', 'inspect', $mysqlImage, '--format', '{{json .RepoDigests}}') `
+        'Fixed MySQL 8.4 digest could not be verified'
+    if ($digests -notmatch [regex]::Escape($mysqlImage)) {
+        throw 'Fixed MySQL 8.4 digest could not be verified'
+    }
+
+    $null = Require-Docker @('network', 'create', '--driver', 'bridge', $network) `
+        'Unable to create the isolated MySQL network'
+    $networkCreated = $true
+    $containerId = Require-Docker @(
+        'run', '--detach', '--platform', 'linux/amd64', '--name', $container,
+        '--network', $network, '--env', "MYSQL_ROOT_PASSWORD=$rootPassword",
+        '--env', "MYSQL_DATABASE=$database", '--env', "MYSQL_USER=$user",
+        '--env', "MYSQL_PASSWORD=$userPassword", '--publish', '127.0.0.1::3306', $mysqlImage
+    ) 'Unable to start the isolated MySQL 8.4 container'
+    if ([string]::IsNullOrWhiteSpace($containerId)) { throw 'MySQL container did not return an ID' }
+    $containerCreated = $true
+
+    $portOutput = Require-Docker @('port', $container, '3306/tcp') `
+        'Unable to resolve the isolated MySQL loopback port'
+    if ($portOutput -notmatch '127\.0\.0\.1:(\d+)') {
+        throw 'Isolated MySQL container did not publish a loopback port'
+    }
+    $port = $Matches[1]
+    $ready = $false
+    for ($attempt = 0; $attempt -lt 45; $attempt++) {
+        $ping = Invoke-Docker @(
+            'exec', $container, 'mysqladmin', 'ping', '-h127.0.0.1', '-uroot',
+            "-p$rootPassword", '--silent'
+        )
+        if ($ping.ExitCode -eq 0) {
+            $ready = $true
+            break
+        }
+        Start-Sleep -Seconds 2
+    }
+    if (-not $ready) { throw 'Isolated MySQL 8.4 did not become ready within 90 seconds' }
+
+    $env:APP_DATABASE_URL = "mysql+pymysql://$user`:$userPassword@127.0.0.1`:$port/$database`?charset=utf8mb4"
+    $env:RUN_MYSQL_RUNTIME_TESTS = '1'
+    $env:RUN_FE012_05B_MYSQL = '1'
+    $env:PYTHONPATH = Join-Path $repo 'backend'
+    Push-Location $repo
+    try {
+        & python -m pytest -q `
+            backend/tests/test_fe012_05b_mysql_migration.py `
+            backend/tests/test_fe012_05b_mysql_barrier.py
+        if ($LASTEXITCODE -ne 0) { throw 'FE-012-05B isolated MySQL gates failed' }
+    }
+    finally { Pop-Location }
+
+    Write-Output 'RESULT: PASS'
+    Write-Output "MYSQL_IMAGE=$mysqlImage"
+    Write-Output 'MYSQL_PLATFORM=linux/amd64'
+    Write-Output 'CHECK: MySQL 8.4 migration retention and dual-transaction barrier'
+}
+finally {
+    if ($containerCreated) {
+        $null = Invoke-Docker @('rm', '--force', $container)
+    }
+    if ($networkCreated) {
+        $null = Invoke-Docker @('network', 'rm', $network)
+    }
+    if ($null -eq $oldDatabaseUrl) { Remove-Item Env:APP_DATABASE_URL -ErrorAction SilentlyContinue }
+    else { $env:APP_DATABASE_URL = $oldDatabaseUrl }
+    if ($null -eq $oldRunMySql) { Remove-Item Env:RUN_MYSQL_RUNTIME_TESTS -ErrorAction SilentlyContinue }
+    else { $env:RUN_MYSQL_RUNTIME_TESTS = $oldRunMySql }
+    if ($null -eq $oldRunBarrier) { Remove-Item Env:RUN_FE012_05B_MYSQL -ErrorAction SilentlyContinue }
+    else { $env:RUN_FE012_05B_MYSQL = $oldRunBarrier }
+    if ($null -eq $oldPythonPath) { Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue }
+    else { $env:PYTHONPATH = $oldPythonPath }
+}

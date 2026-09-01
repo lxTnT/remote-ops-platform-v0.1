@@ -385,11 +385,12 @@ class GatewayService:
     ) -> TransferStatusResponse:
         """Resolve the current launch and fetch an uncached transfer fence."""
 
-        _ticket, _session, launch = self._extension_context(
+        ticket, session, launch = self._extension_context(
             raw_ticket=raw_ticket,
             browser_session=browser_session,
             allow_revoked_ticket=True,
         )
+        self._require_live_transfer_context(ticket=ticket, session=session, launch=launch)
         transfer_status = getattr(self.control, "transfer_status", None)
         if transfer_status is None:
             raise GatewayError(
@@ -411,6 +412,37 @@ class GatewayService:
                     503,
                 ) from exc
         return status
+
+    @staticmethod
+    def _require_live_transfer_context(
+        *, ticket: BrowserTicket, session: BrowserSession, launch: LaunchRecord
+    ) -> None:
+        """Apply the strict context predicate for file-transfer operations.
+
+        A consumed one-time ticket may continue polling while its connected
+        tunnel is alive.  A revoked ticket, revoked launch, or inactive/expired
+        browser session is a lease-scoped unsafe condition and must never be
+        mapped to an allowed transfer response.
+        """
+
+        if launch.state != LaunchState.ISSUED:
+            raise GatewayError(
+                "GUACAMOLE_LAUNCH_NOT_ACTIVE",
+                "Guacamole launch is not active",
+                409,
+            )
+        if ticket.state != TicketState.CONSUMED:
+            raise GatewayError(
+                "GUACAMOLE_BROWSER_SESSION_REVOKED",
+                "Guacamole browser session is not active",
+                409,
+            )
+        if not session.active or session.expires_at <= utcnow():
+            raise GatewayError(
+                "GUACAMOLE_BROWSER_SESSION_REVOKED",
+                "Guacamole browser session is not active",
+                409,
+            )
 
     def _check_browser_origin(self, origin: str | None) -> None:
         allowed = {str(item).rstrip("/") for item in self.settings.browser_allowed_origins}
@@ -884,11 +916,12 @@ class GatewayService:
     ) -> OutboxEvent:
         """Persist an authenticated protocol transfer event for API delivery."""
 
-        _ticket, _session, launch = self._extension_context(
+        ticket, session, launch = self._extension_context(
             raw_ticket=payload.browser_ticket,
             browser_session=payload.browser_session,
             allow_revoked_ticket=True,
         )
+        self._require_live_transfer_context(ticket=ticket, session=session, launch=launch)
         # The extension has already reduced the display name to a stable
         # digest. Keep the raw filename outside Gateway and every retryable
         # outbox body.

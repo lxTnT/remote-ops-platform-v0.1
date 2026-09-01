@@ -20,7 +20,6 @@ from app.api.schema import ApiFreshness, ApiModel, api_freshness
 from app.db.models import (
     AuditLog,
     FileTransferSetting,
-    GuacamoleLaunchIntent,
     GuacamoleLaunchIntentStatus,
     ProxmoxStatus,
     RemoteEnvironment,
@@ -47,6 +46,7 @@ from app.guacamole.service import (
     launch_lease,
     record_connect_event,
     record_disconnect_event,
+    resolve_transfer_launch_context,
 )
 from app.proxmox.provider import ProxmoxProvider
 from app.proxmox.service import refresh_workspace_instance
@@ -1383,28 +1383,12 @@ def guacamole_transfer_policy(
     remain outside the browser trust boundary.
     """
 
-    lease = session.scalar(
-        select(WorkspaceLease)
-        .where(
-            WorkspaceLease.id == payload.lease_id,
-            WorkspaceLease.id.is_not(None),
-        )
-        .with_for_update()
+    context = resolve_transfer_launch_context(
+        session,
+        lease_id=payload.lease_id,
+        launch_reference=payload.launch_reference,
     )
-    if lease is None:
-        raise AppError("LEASE_NOT_FOUND", "Workspace lease not found", status_code=404)
-    intent = session.scalar(
-        select(GuacamoleLaunchIntent.id).where(
-            GuacamoleLaunchIntent.lease_id == lease.id,
-            GuacamoleLaunchIntent.launch_reference == payload.launch_reference,
-        )
-    )
-    if intent is None or lease.status not in {
-        WorkspaceLeaseStatus.LEASED,
-        WorkspaceLeaseStatus.IN_USE,
-        WorkspaceLeaseStatus.DISCONNECTED,
-    }:
-        raise AppError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", status_code=409)
+    lease = context.lease
     upload = bool(lease.file_upload_enabled)
     download = bool(lease.file_download_enabled)
     setting = session.get(FileTransferSetting, GLOBAL_SETTING_ID)
@@ -1435,23 +1419,12 @@ def guacamole_transfer_status(
 ) -> GuacamoleTransferStatusResponse:
     """Return the current, versioned transfer gate for one live launch."""
 
-    lease = session.scalar(
-        select(WorkspaceLease).where(WorkspaceLease.id == payload.lease_id)
+    context = resolve_transfer_launch_context(
+        session,
+        lease_id=payload.lease_id,
+        launch_reference=payload.launch_reference,
     )
-    if lease is None:
-        raise AppError("LEASE_NOT_FOUND", "Workspace lease not found", status_code=404)
-    intent = session.scalar(
-        select(GuacamoleLaunchIntent.id).where(
-            GuacamoleLaunchIntent.lease_id == lease.id,
-            GuacamoleLaunchIntent.launch_reference == payload.launch_reference,
-        )
-    )
-    if intent is None or lease.status not in {
-        WorkspaceLeaseStatus.LEASED,
-        WorkspaceLeaseStatus.IN_USE,
-        WorkspaceLeaseStatus.DISCONNECTED,
-    }:
-        raise AppError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", status_code=409)
+    lease = context.lease
 
     setting = session.get(FileTransferSetting, GLOBAL_SETTING_ID)
     now = datetime.now(timezone.utc)

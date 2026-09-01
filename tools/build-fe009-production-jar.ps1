@@ -4,6 +4,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$mavenImage = 'maven@sha256:b595d84453cef0567168b65c0566743114a6a47d2ad7e7a712a20cf4f4555fd4'
+$mavenCacheVolume = 'remoteops-fe009-production-maven-cache'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $productionRoot = (Resolve-Path (Join-Path $repoRoot 'gateway/guacamole-extension/production')).Path
 $head = (git -C $repoRoot rev-parse HEAD).Trim()
@@ -14,30 +16,37 @@ $worktreeStatus = @(git -C $repoRoot status --porcelain --untracked-files=all)
 if ($worktreeStatus.Count -gt 0) { throw 'Frozen worktree must be clean before production JAR build' }
 if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw 'Docker is required for the production JAR build' }
 
+$imageInspect = @(& docker image inspect $mavenImage 2>&1)
+if ($LASTEXITCODE -ne 0 -or $imageInspect.Count -eq 0) {
+    throw 'Fixed Docker Maven image is unavailable; refusing implicit pull'
+}
+$repoDigests = (& docker image inspect $mavenImage --format '{{json .RepoDigests}}' 2>&1 | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $repoDigests -notmatch [regex]::Escape($mavenImage)) {
+    throw 'Fixed Docker Maven digest could not be verified'
+}
+$previousPreference = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+try {
+    & docker volume inspect $mavenCacheVolume *> $null
+    $volumeInspectExitCode = $LASTEXITCODE
+}
+finally { $ErrorActionPreference = $previousPreference }
+if ($volumeInspectExitCode -ne 0) {
+    $null = & docker volume create $mavenCacheVolume 2>&1
+    if ($LASTEXITCODE -ne 0) { throw 'Unable to create isolated Maven cache volume' }
+}
 $mountSource = $productionRoot.Replace('\', '/')
-& docker run --rm --mount "type=bind,source=$mountSource,target=/workspace" -w /workspace `
-    maven:3.9-eclipse-temurin-8 mvn -B -q "-Dremoteops.sourceCommit=$head" "-Djar.forceCreation=true" clean test package
+& docker run --rm --platform linux/amd64 `
+    --mount "type=bind,source=$mountSource,target=/workspace" `
+    --mount "type=volume,source=$mavenCacheVolume,target=/root/.m2" `
+    -w /workspace $mavenImage mvn -B -q "-Dremoteops.sourceCommit=$head" "-Djar.forceCreation=true" clean test package
 if ($LASTEXITCODE -ne 0) { throw 'Docker Maven production JAR build failed' }
 
 $jarPath = Join-Path $productionRoot 'target/remote-ops-guacamole-extension-0.1.0.jar'
 if (-not (Test-Path -LiteralPath $jarPath -PathType Leaf)) { throw 'Production JAR was not built' }
-Add-Type -AssemblyName System.IO.Compression
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$archive = $null
-try {
-    $archive = [IO.Compression.ZipFile]::OpenRead($jarPath)
-    $entry = @($archive.Entries | Where-Object { $_.FullName -ieq 'META-INF/MANIFEST.MF' })
-    if ($entry.Count -ne 1) { throw 'Production JAR Manifest source binding is invalid' }
-    $reader = New-Object IO.StreamReader($entry[0].Open(), [Text.Encoding]::UTF8)
-    try { $manifest = $reader.ReadToEnd() } finally { $reader.Dispose() }
-    $matches = [regex]::Matches($manifest, '(?im)^RemoteOps-Source-Commit:\s*([0-9a-f]{40})\s*$')
-    if ($matches.Count -ne 1 -or $matches[0].Groups[1].Value -ne $head) {
-        throw 'Production JAR Manifest source binding is invalid'
-    }
+$validator = Join-Path $PSScriptRoot 'validate-fe009-production-jar.ps1'
+if (-not (Test-Path -LiteralPath $validator -PathType Leaf)) {
+    throw 'Production JAR validator is missing'
 }
-finally {
-    if ($null -ne $archive) { $archive.Dispose() }
-}
-Write-Output 'RESULT: PASS'
-Write-Output "SOURCE_COMMIT=$head"
-Write-Output "JAR=$jarPath"
+& $validator -JarPath $jarPath -SourceCommit $head -ProductionRoot $productionRoot
+if ($LASTEXITCODE -ne 0) { throw 'Production JAR content validation failed' }

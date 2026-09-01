@@ -77,9 +77,10 @@ final class LeaseTransferStatusMonitor implements AutoCloseable {
             }
             catch (RuntimeException failure) {
                 // A rejected scheduler is equivalent to an unavailable
-                // control status source.  Fence only this lease and keep the
-                // RDP tunnel alive instead of failing connection setup.
-                LeaseTransferRegistry.disableLease(leaseId, "TRANSFER_STATUS_UNAVAILABLE");
+                // control status source.  A scheduler failure makes the
+                // process-wide status untrustworthy: cancel active transfer
+                // streams for every lease while leaving all RDP tunnels alive.
+                LeaseTransferRegistry.cancelAllActive("TRANSFER_STATUS_UNAVAILABLE");
             }
         }
     }
@@ -95,10 +96,11 @@ final class LeaseTransferStatusMonitor implements AutoCloseable {
             LeaseTransferRegistry.applyTransferStatus(leaseId, status);
         }
         catch (Exception failure) {
-            // Status failure is a transfer-only fail-closed condition.  The
-            // registry targets this lease and never closes its RDP socket.
+            // Status failure is a process-wide transfer-only fail-closed
+            // condition.  The registry cancels active streams for every lease
+            // and never closes any RDP socket.
             LOGGER.warn("REMOTE_OPS_TRANSFER_STATUS_FAILED reason=STATUS_UNAVAILABLE");
-            LeaseTransferRegistry.disableLease(leaseId, "TRANSFER_STATUS_UNAVAILABLE");
+            LeaseTransferRegistry.cancelAllActive("TRANSFER_STATUS_UNAVAILABLE");
         }
     }
 

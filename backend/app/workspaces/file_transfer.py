@@ -233,6 +233,30 @@ class FileTransferService:
             raise ValueError("GLOBAL_TRANSFER_STATE_UNAVAILABLE")
         return setting
 
+    def _locked_setting(self) -> FileTransferSetting:
+        """Lock and validate the sole global setting row for one transaction.
+
+        File-transfer admission and the administrator kill switch must use
+        the same database lock order.  Keeping this helper explicit prevents a
+        later caller from accidentally checking an unlocked snapshot before
+        it locks transfer records.
+        """
+
+        setting = self.session.scalar(
+            select(FileTransferSetting)
+            .where(FileTransferSetting.id == GLOBAL_SETTING_ID)
+            .with_for_update()
+        )
+        if setting is None:
+            raise ValueError("GLOBAL_TRANSFER_STATE_UNAVAILABLE")
+        try:
+            state_version = int(setting.state_version)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("GLOBAL_TRANSFER_STATE_UNAVAILABLE") from exc
+        if state_version < 0 or state_version >= MAX_TRANSFER_STATE_VERSION:
+            raise ValueError("GLOBAL_TRANSFER_STATE_UNAVAILABLE")
+        return setting
+
     def kill_switch_enabled(self) -> bool:
         return bool(self._setting().kill_switch_enabled)
 
@@ -243,16 +267,10 @@ class FileTransferService:
         actor_user_id: UUID | None = None,
         source_ip: str | None = None,
     ) -> int:
-        setting = self.session.scalar(
-            select(FileTransferSetting)
-            .where(FileTransferSetting.id == GLOBAL_SETTING_ID)
-            .with_for_update()
-        )
-        if setting is None:
-            raise ValueError("GLOBAL_TRANSFER_STATE_UNAVAILABLE")
+        # The global setting row is always the first lock in this service.
+        # ``cancel_active`` then locks transfer records, matching ``start``.
+        setting = self._locked_setting()
         current_version = int(setting.state_version)
-        if current_version < 0 or current_version >= MAX_TRANSFER_STATE_VERSION:
-            raise ValueError("GLOBAL_TRANSFER_STATE_UNAVAILABLE")
         setting.kill_switch_enabled = bool(enabled)
         setting.state_version = current_version + 1
         setting.updated_by = actor_user_id
@@ -353,9 +371,13 @@ class FileTransferService:
         return opaque_file_name_digest(file_name)
 
     def _assert_direction_enabled(
-        self, lease: WorkspaceLease, direction: TransferDirection
+        self,
+        lease: WorkspaceLease,
+        direction: TransferDirection,
+        *,
+        setting: FileTransferSetting | None = None,
     ) -> None:
-        if self.kill_switch_enabled():
+        if bool((setting or self._setting()).kill_switch_enabled):
             raise ValueError("GLOBAL_TRANSFER_DISABLED")
         enabled = (
             bool(lease.file_upload_enabled)
@@ -380,6 +402,11 @@ class FileTransferService:
     ) -> FileTransferRecord:
         """Persist START before the caller forwards any file bytes."""
 
+        # Hold the global row lock for the whole admission transaction.  The
+        # administrator kill switch takes this same lock before it locks
+        # transfer records, so either ordering is safe and no START can
+        # escape after a committed global disable.
+        setting = self._locked_setting()
         try:
             direction = TransferDirection(direction)
         except (TypeError, ValueError) as exc:
@@ -400,7 +427,7 @@ class FileTransferService:
             file_name=file_name,
             file_name_digest=file_name_digest,
         )
-        self._assert_direction_enabled(lease, direction)
+        self._assert_direction_enabled(lease, direction, setting=setting)
         self._check_disk()
         existing = self.session.scalar(
             select(FileTransferRecord)

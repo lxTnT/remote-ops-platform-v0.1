@@ -26,8 +26,8 @@ from app.db.models import (
     User,
     UserRole,
     WorkspaceLease,
-    WorkspaceLeaseStatus,
 )
+from app.guacamole.service import resolve_transfer_launch_context
 from app.workspaces.file_transfer import GLOBAL_SETTING_ID, FileTransferService
 
 router = APIRouter(prefix="/api/v1", tags=["file-transfer"])
@@ -166,34 +166,21 @@ def _translate_transfer_error(error: ValueError) -> AppError:
 
 
 def _lease_for_event(session: Session, payload: FileTransferEventRequest) -> WorkspaceLease:
-    lease = session.scalar(
-        select(WorkspaceLease).where(WorkspaceLease.id == payload.lease_id).with_for_update()
-    )
-    if lease is None or lease.status in {
-        WorkspaceLeaseStatus.RELEASED,
-        WorkspaceLeaseStatus.EXPIRED,
-        WorkspaceLeaseStatus.FORCE_RELEASED,
-    }:
-        raise AppError("REMOTE_EVENT_UNAUTHORIZED", "Remote event is not authorized", 401)
-    from app.db.models import GuacamoleLaunchIntent
-
-    if (
-        session.scalar(
-            select(GuacamoleLaunchIntent.id).where(
-                GuacamoleLaunchIntent.lease_id == lease.id,
-                GuacamoleLaunchIntent.launch_reference == payload.launch_reference,
-            )
+    try:
+        context = resolve_transfer_launch_context(
+            session,
+            lease_id=payload.lease_id,
+            launch_reference=payload.launch_reference,
+            guacamole_session_id=payload.guacamole_session_id,
         )
-        is None
-    ):
-        raise AppError("REMOTE_EVENT_UNAUTHORIZED", "Remote event is not authorized", 401)
+    except AppError as error:
+        # The event channel intentionally does not disclose which launch or
+        # session fact failed; its stable external contract is unauthorized.
+        raise AppError(
+            "REMOTE_EVENT_UNAUTHORIZED", "Remote event is not authorized", 401
+        ) from error
+    lease = context.lease
     if payload.status == "STARTED":
-        if lease.status not in {
-            WorkspaceLeaseStatus.LEASED,
-            WorkspaceLeaseStatus.IN_USE,
-            WorkspaceLeaseStatus.DISCONNECTED,
-        }:
-            raise AppError("REMOTE_EVENT_UNAUTHORIZED", "Remote event is not authorized", 401)
         active = session.scalar(
             select(RemoteSession.id).where(
                 RemoteSession.lease_id == lease.id,

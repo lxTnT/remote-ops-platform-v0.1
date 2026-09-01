@@ -40,6 +40,8 @@ $validator = Read-Repo 'tools/validate-delivery-package.ps1'
 $validatorTest = Read-Repo 'tools/test-fe009-validator.ps1'
 $packageTest = Read-Repo 'tools/test-fe009-package-ps51.ps1'
 $jarBuilder = Read-Repo 'tools/build-fe009-production-jar.ps1'
+$jarValidator = Read-Repo 'tools/validate-fe009-production-jar.ps1'
+$mysqlGate = Read-Repo 'tools/test-fe012-05b-mysql.ps1'
 
 $taskFile = Find-OneRepoFile 'docs/tasks' 'FE-009A-*.md' 'FE-009A task'
 $adrFile = Find-OneRepoFile 'docs/adr' 'ADR-0061-*.md' 'ADR-0061'
@@ -123,10 +125,28 @@ Require $validator 'FE-009 package README must identify' 'FE-009 README validato
 Require $validator 'old FE-009 company runbook' 'validator old execution entry exclusion'
 
 Require $jarBuilder 'remoteops.sourceCommit' 'production JAR frozen source injection'
-Require $jarBuilder 'maven:3.9-eclipse-temurin-8' 'production JAR Docker Maven image'
+Require $jarBuilder 'maven@sha256:b595d84453cef0567168b65c0566743114a6a47d2ad7e7a712a20cf4f4555fd4' 'production JAR fixed Docker Maven digest'
+Require $jarBuilder '--platform linux/amd64' 'production JAR linux/amd64 builder platform'
+Require $jarBuilder 'docker image inspect' 'production JAR no-implicit-pull image gate'
+Require $jarBuilder 'remoteops-fe009-production-maven-cache' 'production JAR isolated Maven cache'
 Require $jarBuilder 'SourceCommit must equal frozen HEAD' 'production JAR frozen HEAD guard'
 Require $jarBuilder 'Frozen worktree must be clean before production JAR build' 'production JAR clean worktree guard'
 Require $jarBuilder 'clean test package' 'production JAR clean Maven build'
+Forbid $jarBuilder 'maven:3\.9-eclipse-temurin-8' 'production JAR must not use floating Maven tag'
+Require $jarValidator 'RemoteOps-Source-Commit' 'production JAR Manifest source binding'
+Require $jarValidator 'ProductionAuthenticationProvider' 'production provider content gate'
+Require $jarValidator 'ProductionTunnelEventListener' 'production listener content gate'
+Require $jarValidator 'LeaseTransferStatusMonitor' 'production transfer monitor content gate'
+Require $jarValidator 'LeaseTransferRegistry' 'production transfer registry content gate'
+Require $jarValidator 'LeaseTransferPathResolver' 'production path resolver content gate'
+Require $jarValidator 'LeaseTransferProtocol' 'production protocol content gate'
+Require $jarValidator 'guac-manifest-fe012-04-poc' 'POC manifest exclusion gate'
+Require $jarValidator 'Surefire reports' 'production Surefire gate'
+Require $mysqlGate 'mysql@sha256:b3b90af2a6552ae30c266fdb7d5dd55f3afb72404bb78d37fe8a23eb857fd3fb' 'FE-012-05B fixed MySQL digest'
+Require $mysqlGate '--platform.*linux/amd64' 'FE-012-05B MySQL linux/amd64 gate'
+Require $mysqlGate 'refusing implicit pull' 'FE-012-05B no-implicit-pull MySQL gate'
+Require $mysqlGate 'test_fe012_05b_mysql_migration.py' 'FE-012-05B migration gate'
+Require $mysqlGate 'test_fe012_05b_mysql_barrier.py' 'FE-012-05B concurrency gate'
 
 Require $validator "SENSITIVE_SCAN_DECODE_FAILED" 'strict sensitive scan UTF-8 failure'
 Require $validator 'placeholderPattern' 'explicit sensitive-scan placeholder allowlist'
@@ -199,7 +219,7 @@ Require $kbLog 'v0\.7\.0-r2' 'knowledge-base log release version'
 foreach ($file in @($taskFile, $adrFile, $matrixFile, $manualFile, $historicalTaskFile, $historicalReportFile, $currentTaskFile, $currentMatrixFile, $currentManualFile, $adr58, $adr60, $adr64, $oldManual)) {
     Require-Tracked (Relative $file)
 }
-foreach ($path in @('tools/test-fe009-validator.ps1', 'tools/test-fe009-production-jar.ps1', 'tools/build-fe009-production-jar.ps1')) {
+foreach ($path in @('tools/test-fe009-validator.ps1', 'tools/test-fe009-production-jar.ps1', 'tools/build-fe009-production-jar.ps1', 'tools/validate-fe009-production-jar.ps1', 'tools/test-fe012-05b-mysql.ps1')) {
     Require-Tracked $path
 }
 

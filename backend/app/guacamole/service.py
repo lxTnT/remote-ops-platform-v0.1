@@ -80,6 +80,21 @@ class GuacamoleAuthorizationResult:
     intent: GuacamoleLaunchIntent
 
 
+@dataclass(frozen=True)
+class TransferLaunchContext:
+    """Validated lease/launch context used by the transfer control APIs.
+
+    ``PENDING`` is the short bootstrap window before a tunnel has connected.
+    ``CONNECTED`` is a durable session state; its original handoff expiry is
+    not reused as a session lifetime.  Callers that already know a Guacamole
+    session id can pass it to bind the context to that exact live session.
+    """
+
+    lease: WorkspaceLease
+    intent: GuacamoleLaunchIntent
+    remote_session: RemoteSession | None
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
@@ -87,6 +102,75 @@ def _now() -> datetime:
 def _ensure_lease_not_expired(lease: WorkspaceLease) -> None:
     if lease.expected_end_at <= _now():
         raise AppError("LEASE_EXPIRED", "Workspace lease has expired", 409)
+
+
+def resolve_transfer_launch_context(
+    session: Session,
+    *,
+    lease_id: UUID,
+    launch_reference: str,
+    guacamole_session_id: str | None = None,
+    now: datetime | None = None,
+) -> TransferLaunchContext:
+    """Resolve the single launch predicate shared by transfer endpoints.
+
+    The resolver deliberately does not accept a caller-supplied URL or a
+    cached policy.  A pending intent must still be inside its authorization
+    window; a connected intent instead requires a live RemoteSession and is
+    allowed to outlive the original handoff expiry.  Terminal or mismatched
+    contexts fail closed with stable reason codes.
+    """
+
+    current_value = now or _now()
+    current = (
+        current_value.astimezone(timezone.utc).replace(tzinfo=None)
+        if current_value.tzinfo is not None
+        else current_value
+    )
+    lease = session.get(WorkspaceLease, lease_id)
+    if lease is None:
+        raise AppError("LEASE_TRANSFER_NOT_ACTIVE", "Workspace lease is not active", 409)
+    if lease.status not in ACTIVE_LEASE_STATUSES or lease.expected_end_at <= current:
+        raise AppError("LEASE_TRANSFER_NOT_ACTIVE", "Workspace lease is not active", 409)
+    intent = session.scalar(
+        select(GuacamoleLaunchIntent).where(
+            GuacamoleLaunchIntent.lease_id == lease.id,
+            GuacamoleLaunchIntent.launch_reference == launch_reference,
+        )
+    )
+    if intent is None or intent.status in {
+        GuacamoleLaunchIntentStatus.FAILED,
+        GuacamoleLaunchIntentStatus.EXPIRED,
+    }:
+        raise AppError("GUACAMOLE_LAUNCH_NOT_ACTIVE", "Guacamole launch is not active", 409)
+    if intent.status == GuacamoleLaunchIntentStatus.PENDING:
+        if intent.expires_at <= current or guacamole_session_id is not None:
+            raise AppError("GUACAMOLE_LAUNCH_NOT_ACTIVE", "Guacamole launch is not active", 409)
+        return TransferLaunchContext(lease=lease, intent=intent, remote_session=None)
+
+    # CONNECTED is a session state, not a second handoff window.  Require a
+    # live durable session so a revoked/disconnected browser cannot keep the
+    # transfer channel alive merely by replaying the old launch reference.
+    session_query = select(RemoteSession).where(
+        RemoteSession.lease_id == lease.id,
+        RemoteSession.disconnected_at.is_(None),
+    )
+    if guacamole_session_id is not None:
+        session_query = session_query.where(
+            RemoteSession.guacamole_session_id == guacamole_session_id
+        )
+    remote_session = session.scalar(session_query)
+    if remote_session is None:
+        raise AppError(
+            "GUACAMOLE_BROWSER_SESSION_REVOKED",
+            "Guacamole browser session is not active",
+            409,
+        )
+    return TransferLaunchContext(
+        lease=lease,
+        intent=intent,
+        remote_session=remote_session,
+    )
 
 
 def _audit(

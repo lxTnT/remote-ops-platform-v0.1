@@ -29,7 +29,7 @@ public final class LeaseTransferStatusMonitorTest {
     }
 
     @Test
-    public void statusFailureCancelsOnlyTheAffectedLease() {
+    public void globalDisabledStatusCancelsEveryLease() {
         String firstLease = UUID.randomUUID().toString();
         String secondLease = UUID.randomUUID().toString();
         LeaseTransferRegistry.setTransfersEnabled(true);
@@ -42,11 +42,84 @@ public final class LeaseTransferStatusMonitorTest {
         LeaseTransferRegistry.register(first);
         LeaseTransferRegistry.register(second);
         try {
-            LeaseTransferRegistry.disableLease(firstLease, "TRANSFER_STATUS_UNAVAILABLE");
+            LeaseTransferRegistry.applyTransferStatus(
+                    firstLease, status(true, 15, false));
             Assert.assertFalse(LeaseTransferRegistry.isTransferAllowed(firstLease));
-            Assert.assertTrue(LeaseTransferRegistry.isTransferAllowed(secondLease));
+            Assert.assertFalse(LeaseTransferRegistry.isTransferAllowed(secondLease));
             Assert.assertEquals(1, firstCancelled.get());
-            Assert.assertEquals(0, secondCancelled.get());
+            Assert.assertEquals(1, secondCancelled.get());
+        }
+        finally {
+            LeaseTransferRegistry.unregister(first);
+            LeaseTransferRegistry.unregister(second);
+            LeaseTransferRegistry.setTransfersEnabled(true);
+        }
+    }
+
+    @Test
+    public void statusFailureCancelsEveryLeaseButLeavesRdpTargetsRegistered() {
+        String firstLease = UUID.randomUUID().toString();
+        String secondLease = UUID.randomUUID().toString();
+        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
+        AtomicInteger firstCancelled = new AtomicInteger();
+        AtomicInteger secondCancelled = new AtomicInteger();
+        LeaseTransferRegistry.setTransfersEnabled(true);
+        LeaseTransferRegistry.initializeLease(firstLease, true);
+        LeaseTransferRegistry.initializeLease(secondLease, true);
+        LeaseTransferRegistry.Target first = target(firstLease, firstCancelled);
+        LeaseTransferRegistry.Target second = target(secondLease, secondCancelled);
+        LeaseTransferRegistry.register(first);
+        LeaseTransferRegistry.register(second);
+        try {
+            LeaseTransferStatusMonitor monitor = new LeaseTransferStatusMonitor(
+                    firstLease,
+                    () -> { throw new IllegalStateException("status unavailable"); },
+                    executor,
+                    1000L);
+            monitor.start();
+            Assert.assertFalse(LeaseTransferRegistry.isTransferAllowed(firstLease));
+            Assert.assertFalse(LeaseTransferRegistry.isTransferAllowed(secondLease));
+            Assert.assertEquals(1, firstCancelled.get());
+            Assert.assertEquals(1, secondCancelled.get());
+            Assert.assertEquals(2, LeaseTransferRegistry.liveSocketCount());
+            monitor.close();
+        }
+        finally {
+            LeaseTransferRegistry.unregister(first);
+            LeaseTransferRegistry.unregister(second);
+            LeaseTransferRegistry.setTransfersEnabled(true);
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void schedulerRejectionCancelsEveryLeaseButLeavesRdpTargetsRegistered() {
+        String firstLease = UUID.randomUUID().toString();
+        String secondLease = UUID.randomUUID().toString();
+        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
+        executor.shutdownNow();
+        AtomicInteger firstCancelled = new AtomicInteger();
+        AtomicInteger secondCancelled = new AtomicInteger();
+        LeaseTransferRegistry.setTransfersEnabled(true);
+        LeaseTransferRegistry.initializeLease(firstLease, true);
+        LeaseTransferRegistry.initializeLease(secondLease, true);
+        LeaseTransferRegistry.Target first = target(firstLease, firstCancelled);
+        LeaseTransferRegistry.Target second = target(secondLease, secondCancelled);
+        LeaseTransferRegistry.register(first);
+        LeaseTransferRegistry.register(second);
+        try {
+            LeaseTransferStatusMonitor monitor = new LeaseTransferStatusMonitor(
+                    firstLease,
+                    () -> status(false, 16, true),
+                    executor,
+                    1000L);
+            monitor.start();
+            Assert.assertFalse(LeaseTransferRegistry.isTransferAllowed(firstLease));
+            Assert.assertFalse(LeaseTransferRegistry.isTransferAllowed(secondLease));
+            Assert.assertEquals(1, firstCancelled.get());
+            Assert.assertEquals(1, secondCancelled.get());
+            Assert.assertEquals(2, LeaseTransferRegistry.liveSocketCount());
+            monitor.close();
         }
         finally {
             LeaseTransferRegistry.unregister(first);

@@ -175,10 +175,21 @@ public final class LeaseTransferRegistry {
     static void applyTransferStatus(String leaseId, TransferStatus status) {
         if (leaseId == null || leaseId.trim().isEmpty() || status == null)
             return;
+        boolean cancelGlobal = false;
         boolean cancelLease = false;
         synchronized (ADMISSION_LOCK) {
             long version = status.getStateVersion();
-            if (globalStateVersion > version) {
+            /* A kill switch assertion is process-wide, regardless of which
+             * lease carried the observation or whether its snapshot is older
+             * than the current fence.  One tunnel must not remain an escape
+             * hatch for a global unsafe state. */
+            if (status.isKillSwitchEnabled()) {
+                globalStateVersion = Math.max(globalStateVersion, version);
+                transfersEnabled = false;
+                setLeaseFenceLocked(leaseId, false, globalStateVersion);
+                cancelGlobal = true;
+            }
+            else if (globalStateVersion > version) {
                 setLeaseFenceLocked(leaseId, false, globalStateVersion);
                 cancelLease = true;
             }
@@ -191,7 +202,7 @@ public final class LeaseTransferRegistry {
                     // reopen a disabled process.
                     transfersEnabled = false;
                     setLeaseFenceLocked(leaseId, false, version);
-                    cancelLease = true;
+                    cancelGlobal = true;
                 }
                 else {
                     if (version >= globalStateVersion) {
@@ -206,7 +217,9 @@ public final class LeaseTransferRegistry {
                 }
             }
         }
-        if (cancelLease)
+        if (cancelGlobal)
+            cancelAllActive("TRANSFER_STATUS_DISABLED");
+        else if (cancelLease)
             cancelLeaseTargets(leaseId, "TRANSFER_STATUS_DISABLED");
     }
 
