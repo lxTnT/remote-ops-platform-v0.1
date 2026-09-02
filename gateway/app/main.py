@@ -23,6 +23,7 @@ from app.schemas import (
     RedeemRequest,
     RevokeRequest,
     RevokeResponse,
+    TransferStatusResponse,
 )
 from app.security import constant_time_equals
 from app.service import GatewayService
@@ -62,6 +63,27 @@ def no_store(response: Response) -> None:
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
+
+
+def _extension_transfer_status(status: TransferStatusResponse) -> ExtensionTransferStatusResponse:
+    """Adapt the service contract to the extension response contract once."""
+
+    if not isinstance(status, TransferStatusResponse):
+        raise GatewayError(
+            "CONTROL_API_VERSION_MISMATCH",
+            "Control API transfer status is invalid",
+            503,
+        )
+    return ExtensionTransferStatusResponse(
+        contract_version=status.contract_version,
+        scope=status.scope,
+        kill_switch_enabled=status.kill_switch_enabled,
+        state_version=status.state_version,
+        lease_transfer_allowed=status.lease_transfer_allowed,
+        lease_status=status.lease_status,
+        reason_code=status.reason_code,
+        observed_at=status.observed_at,
+    )
 
 
 def rotate_browser_cookie(
@@ -336,7 +358,7 @@ def _register_routes(application: FastAPI, settings: Settings, service: GatewayS
             browser_session=payload.browser_session,
         )
         no_store(response)
-        return ExtensionTransferStatusResponse.model_validate(status)
+        return _extension_transfer_status(status)
 
     @application.post("/v1/extension/session-status", response_model=ExtensionSessionStatusResponse)
     def extension_session_status(

@@ -34,10 +34,18 @@ class LaunchResponse(StrictModel):
     launch_reference: str
 
 
+class RevokeReason(str, Enum):
+    LEASE_RELEASED = "LEASE_RELEASED"
+    LEASE_EXPIRED = "LEASE_EXPIRED"
+    FORCE_RELEASED = "FORCE_RELEASED"
+    USER_DISCONNECT = "USER_DISCONNECT"
+    NEW_SESSION_AFTER_DISCONNECT = "NEW_SESSION_AFTER_DISCONNECT"
+
+
 class RevokeRequest(StrictModel):
     lease_id: UUID
     launch_reference: str = Field(min_length=1, max_length=255)
-    reason: str = Field(pattern="^(LEASE_RELEASED|LEASE_EXPIRED|FORCE_RELEASED|USER_DISCONNECT)$")
+    reason: RevokeReason
 
     @field_validator("launch_reference")
     @classmethod

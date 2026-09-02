@@ -22,7 +22,14 @@ from app.client import ControlClient, EventSendResult
 from app.config import Settings
 from app.errors import GatewayError
 from app.models import LaunchRow
-from app.schemas import AuthorizeResponse, CommitResponse, ConnectEvent, DisconnectEvent, Operation
+from app.schemas import (
+    AuthorizeResponse,
+    CommitResponse,
+    ConnectEvent,
+    DisconnectEvent,
+    Operation,
+    RevokeRequest,
+)
 from app.service import EventWorker, GatewayService
 from app.sql_store import SqlAlchemyStore
 from app.store import EventState, MemoryStore
@@ -293,6 +300,22 @@ def test_revoke_is_exactly_idempotent_but_wrong_lease_remains_conflict() -> None
         service.revoke_launch(launch_reference=reference, lease_id=uuid4())
     assert error.value.status_code == 409
     assert error.value.code == "GUACAMOLE_SESSION_CONFLICT"
+
+
+def test_revoke_reason_schema_accepts_housekeeping_and_rejects_unknown() -> None:
+    request = RevokeRequest(
+        lease_id=uuid4(),
+        launch_reference="remote-launch:housekeeping",
+        reason="NEW_SESSION_AFTER_DISCONNECT",
+    )
+    assert request.reason == "NEW_SESSION_AFTER_DISCONNECT"
+
+    with pytest.raises(ValueError):
+        RevokeRequest(
+            lease_id=request.lease_id,
+            launch_reference=request.launch_reference,
+            reason="UNSAFE_REASON",
+        )
 
 
 def test_expired_issued_reference_cannot_be_reused() -> None:

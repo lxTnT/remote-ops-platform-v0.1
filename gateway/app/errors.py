@@ -87,6 +87,15 @@ def register_error_handlers(app: FastAPI) -> None:
                 )
             else:
                 logger.warning("EXTENSION_EVENT_REJECTED reason=%s", reason)
+        elif (
+            request.url.path == "/v1/extension/events"
+            and exc.status_code >= 500
+            and exc.diagnostic_reason == "EVENT_LOCK_CONFLICT"
+        ):
+            # A temporary advisory-lock collision is retryable by the
+            # extension.  Keep this alert fixed and redacted: no ticket,
+            # cookie, lease, tunnel ID or upstream exception is emitted.
+            logger.warning("EXTENSION_EVENT_RETRYABLE reason=EVENT_LOCK_CONFLICT")
         return error_response(exc.status_code, exc.code, exc.message)
 
     @app.exception_handler(RequestValidationError)

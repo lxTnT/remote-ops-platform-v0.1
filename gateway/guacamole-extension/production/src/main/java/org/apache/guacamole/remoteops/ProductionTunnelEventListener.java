@@ -1,5 +1,6 @@
 package org.apache.guacamole.remoteops;
 
+import java.io.IOException;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -23,6 +24,8 @@ public final class ProductionTunnelEventListener implements Listener {
             LoggerFactory.getLogger(ProductionTunnelEventListener.class);
 
     private static final long DEFAULT_STATUS_POLL_MILLIS = 2000L;
+    private static final int MAX_DISCONNECT_DELIVERY_ATTEMPTS = 3;
+    private static final long DISCONNECT_RETRY_DELAY_MILLIS = 50L;
     private static final int STATUS_WORKER_THREADS = 4;
     private static final ScheduledExecutorService STATUS_EXECUTOR =
             Executors.newScheduledThreadPool(STATUS_WORKER_THREADS, new ThreadFactory() {
@@ -137,12 +140,20 @@ public final class ProductionTunnelEventListener implements Listener {
         if (disconnect)
             stopStatusChecks(tunnelId);
         try {
-            gateway.sendEvent(
-                    cookies.getTicket(),
-                    cookies.getBrowserSession(),
-                    disconnect ? "disconnect" : "connect",
-                    tunnelId,
-                    disconnect ? "unknown" : null);
+            if (disconnect) {
+                sendDisconnectEvent(
+                        cookies.getTicket(),
+                        cookies.getBrowserSession(),
+                        tunnelId);
+            }
+            else {
+                gateway.sendEvent(
+                        cookies.getTicket(),
+                        cookies.getBrowserSession(),
+                        "connect",
+                        tunnelId,
+                        null);
+            }
             if (!disconnect) {
                 startStatusChecks(tunnel, tunnelId, cookies);
             }
@@ -155,6 +166,59 @@ public final class ProductionTunnelEventListener implements Listener {
             // local success that could leave an active lease untracked.
             throw new GuacamoleException("Remote Ops event sink failed");
         }
+    }
+
+    /**
+     * Deliver a close event with a small, typed retry budget.  The HTTP client
+     * deliberately exposes one attempt for this endpoint so that the listener
+     * owns the terminal-event retry policy and can fail closed after a fixed
+     * number of attempts.  A 409 is a security/domain rejection and is never
+     * retried; transport failures and retryable HTTP statuses are temporary.
+     */
+    private void sendDisconnectEvent(
+            String ticket,
+            String browserSession,
+            UUID tunnelId) throws Exception {
+        Exception last = null;
+        for (int attempt = 0; attempt < MAX_DISCONNECT_DELIVERY_ATTEMPTS; attempt++) {
+            try {
+                gateway.sendEvent(ticket, browserSession, "disconnect", tunnelId, "unknown");
+                return;
+            }
+            catch (HttpGatewayClient.HttpStatusException exception) {
+                if (!exception.isRetryable()) {
+                    LOGGER.warn(
+                            "REMOTE_OPS_EVENT_DELIVERY_FAILED type=disconnect "
+                                    + "outcome=REJECTED reason=NON_RETRYABLE");
+                    throw exception;
+                }
+                last = exception;
+            }
+            catch (IOException exception) {
+                last = exception;
+            }
+            catch (Exception exception) {
+                LOGGER.warn(
+                        "REMOTE_OPS_EVENT_DELIVERY_FAILED type=disconnect "
+                                + "outcome=REJECTED reason=NON_RETRYABLE");
+                throw exception;
+            }
+
+            if (attempt + 1 == MAX_DISCONNECT_DELIVERY_ATTEMPTS) {
+                LOGGER.warn(
+                        "REMOTE_OPS_EVENT_DELIVERY_FAILED type=disconnect "
+                                + "outcome=RETRY_EXHAUSTED");
+                throw last == null ? new IOException("terminal event delivery failed") : last;
+            }
+            try {
+                Thread.sleep(DISCONNECT_RETRY_DELAY_MILLIS * (attempt + 1));
+            }
+            catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                throw exception;
+            }
+        }
+        throw new IOException("terminal event delivery failed");
     }
 
     private void startStatusChecks(

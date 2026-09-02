@@ -162,7 +162,10 @@ def _issue(service: GatewayService, *, minutes: int = 5) -> tuple[UUID, str]:
     return lease_id, launch_reference
 
 
-@pytest.mark.parametrize("reason", ["LEASE_RELEASED", "LEASE_EXPIRED", "FORCE_RELEASED"])
+@pytest.mark.parametrize(
+    "reason",
+    ["LEASE_RELEASED", "LEASE_EXPIRED", "FORCE_RELEASED", "NEW_SESSION_AFTER_DISCONNECT"],
+)
 def test_revoke_reason_reaches_gateway_service_and_http_store(reason: str) -> None:
     store = _ReasonStore()
     service, _ = _service(store=store)

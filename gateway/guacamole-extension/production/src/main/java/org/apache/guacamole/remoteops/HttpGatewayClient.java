@@ -152,7 +152,10 @@ public final class HttpGatewayClient implements ExtensionGateway {
                 "event_type", require(eventType, "event type"),
                 "guacamole_session_id", String.valueOf(guacamoleSessionId),
                 "disconnect_reason", disconnectReason == null ? "" : disconnectReason);
-        Map<String, String> response = post("/v1/extension/events", body);
+        // Terminal disconnect retry policy belongs to the listener, which can
+        // fail closed with a fixed attempt budget.  Keep this method to one
+        // HTTP attempt so a retryable 5xx remains typed for that seam.
+        Map<String, String> response = postOnce("/v1/extension/events", body);
         requireExactKeys(response, "event_id", "status");
         UUID.fromString(response.get("event_id"));
         require(response.get("status"), "event status");
@@ -371,15 +374,15 @@ public final class HttpGatewayClient implements ExtensionGateway {
         return digest;
     }
 
-    private static final class HttpStatusException extends IOException {
+    static final class HttpStatusException extends IOException {
         private final int status;
 
-        private HttpStatusException(int status) {
+        HttpStatusException(int status) {
             super("Gateway returned HTTP status " + status);
             this.status = status;
         }
 
-        private boolean isRetryable() {
+        boolean isRetryable() {
             return status == 408 || status == 429 || status >= 500;
         }
     }

@@ -533,7 +533,7 @@ class MemoryStore:
                 predecessor = (
                     self.events.get(event.predecessor_key) if event.predecessor_key else None
                 )
-                if event.event_type != "disconnect" or predecessor is None:
+                if event.event_type != "disconnect":
                     raise GatewayError(
                         "GUACAMOLE_SESSION_CONFLICT",
                         "Guacamole session conflicts",
@@ -543,6 +543,14 @@ class MemoryStore:
                             event.guacamole_session_id.encode("utf-8")
                         ).hexdigest()[:12],
                     )
+                if predecessor is None:
+                    # A revoked launch may close before its asynchronous
+                    # connect event is durable.  The ticket/session/lease and
+                    # tunnel checks above already prove the close identity;
+                    # do not retain the synthetic predecessor marker, or the
+                    # worker would wait forever for a connect that can no
+                    # longer be accepted.
+                    event.predecessor_key = None
             if event.event_type == "connect" and (
                 launch.state != LaunchState.ISSUED or launch.expires_at <= utcnow()
             ):

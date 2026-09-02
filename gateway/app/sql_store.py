@@ -52,6 +52,19 @@ class SqlAlchemyStore:
     def __init__(self, database_url: str) -> None:
         self.engine = create_engine(database_url, pool_pre_ping=True)
         self.sessions = sessionmaker(bind=self.engine, class_=Session, expire_on_commit=False)
+        # MySQL waits only briefly for the per-tunnel advisory lock.  A
+        # caller that receives the explicit 503 can retry with its own bounded
+        # policy; this prevents a close event from tying up a worker while a
+        # competing lifecycle transaction is finishing.  Tests may set this
+        # private seam to zero to inject a deterministic collision.
+        self._event_lock_timeout_seconds = 10
+
+    @staticmethod
+    def _event_lock_name(guacamole_session_id: str) -> str:
+        return (
+            "remote-ops-gateway:"
+            + hashlib.sha256(guacamole_session_id.encode("utf-8")).hexdigest()[:32]
+        )
 
     def initialize_schema(self) -> None:
         Base.metadata.create_all(self.engine)
@@ -798,21 +811,24 @@ class SqlAlchemyStore:
         """
 
         with self.sessions() as session:
-            lock_name = (
-                "remote-ops-gateway:"
-                + hashlib.sha256(item.guacamole_session_id.encode("utf-8")).hexdigest()[:32]
-            )
+            lock_name = self._event_lock_name(item.guacamole_session_id)
             mysql_lock = session.get_bind().dialect.name == "mysql"
             acquired = (
-                session.scalar(text("SELECT GET_LOCK(:lock_name, 10)"), {"lock_name": lock_name})
+                session.scalar(
+                    text("SELECT GET_LOCK(:lock_name, :lock_timeout)"),
+                    {
+                        "lock_name": lock_name,
+                        "lock_timeout": self._event_lock_timeout_seconds,
+                    },
+                )
                 if mysql_lock
                 else 1
             )
             if acquired != 1:
                 raise GatewayError(
-                    "GUACAMOLE_SESSION_CONFLICT",
-                    "Guacamole session conflicts",
-                    409,
+                    "EVENT_LOCK_CONFLICT",
+                    "Gateway event persistence is temporarily unavailable",
+                    503,
                     diagnostic_reason="EVENT_LOCK_CONFLICT",
                     diagnostic_tunnel_hash=lock_name.rsplit(":", 1)[-1][:12],
                 )
@@ -894,7 +910,7 @@ class SqlAlchemyStore:
                         if item.predecessor_key
                         else None
                     )
-                    if item.event_type != "disconnect" or predecessor is None:
+                    if item.event_type != "disconnect":
                         raise GatewayError(
                             "GUACAMOLE_SESSION_CONFLICT",
                             "Guacamole session conflicts",
@@ -904,6 +920,13 @@ class SqlAlchemyStore:
                                 item.guacamole_session_id.encode("utf-8")
                             ).hexdigest()[:12],
                         )
+                    if predecessor is None:
+                        # The close may legitimately overtake a connect event
+                        # that was never committed.  The atomic identity checks
+                        # above prove this is the same revoked launch; clear
+                        # the synthetic predecessor so the worker can deliver
+                        # the positive close witness instead of waiting forever.
+                        item.predecessor_key = None
                 if item.event_type == "connect" and (
                     launch.state != LaunchState.ISSUED.value
                     or _aware(launch.expires_at) <= utcnow()

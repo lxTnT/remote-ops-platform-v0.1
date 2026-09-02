@@ -35,6 +35,23 @@ class GuacamoleFailureReason(str, Enum):
     TLS_ERROR = "tls_error"
 
 
+class GuacamoleRevokeReason(str, Enum):
+    """Finite reason contract shared by the backend and Gateway revoke seam."""
+
+    LEASE_RELEASED = "LEASE_RELEASED"
+    LEASE_EXPIRED = "LEASE_EXPIRED"
+    FORCE_RELEASED = "FORCE_RELEASED"
+    USER_DISCONNECT = "USER_DISCONNECT"
+    NEW_SESSION_AFTER_DISCONNECT = "NEW_SESSION_AFTER_DISCONNECT"
+
+
+def _revoke_reason(value: str) -> GuacamoleRevokeReason:
+    try:
+        return GuacamoleRevokeReason(value)
+    except (TypeError, ValueError) as exc:
+        raise GuacamoleProviderError(GuacamoleFailureReason.MALFORMED_RESPONSE) from exc
+
+
 @dataclass(frozen=True)
 class GuacamoleLaunch:
     """Normalized pending-entry result; no session ID/token is exposed."""
@@ -298,6 +315,7 @@ class HttpGuacamoleGatewayProvider:
         return GuacamoleLaunch(launch_reference=launch_reference)
 
     def revoke(self, *, lease_id: UUID, launch_reference: str, reason: str) -> None:
+        revoke_reason = _revoke_reason(reason)
         if not launch_reference.strip() or len(launch_reference) > 255:
             raise GuacamoleProviderError(GuacamoleFailureReason.MALFORMED_RESPONSE)
         gateway_url = self._settings.guacamole_gateway_url
@@ -312,7 +330,7 @@ class HttpGuacamoleGatewayProvider:
                 {
                     "lease_id": str(lease_id),
                     "launch_reference": launch_reference,
-                    "reason": reason,
+                    "reason": revoke_reason.value,
                 },
                 separators=(",", ":"),
             ).encode("utf-8"),
@@ -401,7 +419,8 @@ class FakeGuacamoleProvider:
         return GuacamoleLaunch(launch_reference=launch_reference)
 
     def revoke(self, *, lease_id: UUID, launch_reference: str, reason: str) -> None:
-        del lease_id, reason
+        del lease_id
+        _revoke_reason(reason)
         if launch_reference in self.failures:
             raise GuacamoleProviderError(self.failures[launch_reference])
 
@@ -409,6 +428,7 @@ class FakeGuacamoleProvider:
 __all__ = [
     "FakeGuacamoleProvider",
     "GuacamoleFailureReason",
+    "GuacamoleRevokeReason",
     "GuacamoleLaunch",
     "GuacamoleProvider",
     "GuacamoleProviderError",

@@ -3,18 +3,26 @@ from __future__ import annotations
 import hashlib
 import os
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import AnyHttpUrl, SecretStr
+from sqlalchemy import select, text
 
 from app.adapters import FakeGuacamoleAdapter
 from app.client import EventSendResult
 from app.config import Settings
 from app.errors import GatewayError
 from app.models import BrowserSessionRow, EventRow
-from app.schemas import AuthorizeResponse, CommitResponse, ExtensionTransferEventRequest, Operation
+from app.schemas import (
+    AuthorizeResponse,
+    CommitResponse,
+    ExtensionTransferEventRequest,
+    Operation,
+    TransferStatusResponse,
+)
 from app.security import digest
 from app.service import GatewayService, GatewayStore
 from app.sql_store import SqlAlchemyStore
@@ -125,6 +133,23 @@ class _RevokingStore(MemoryStore):
         return super().enqueue_extension_event(event, ticket_digest=ticket_digest)
 
 
+class _MysqlLockConflictSession:
+    """Small SQL seam double for the deterministic lock classification test."""
+
+    def __enter__(self):  # type: ignore[no-untyped-def]
+        return self
+
+    def __exit__(self, *args):  # type: ignore[no-untyped-def]
+        del args
+
+    def get_bind(self):  # type: ignore[no-untyped-def]
+        return SimpleNamespace(dialect=SimpleNamespace(name="mysql"))
+
+    def scalar(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        del args, kwargs
+        return 0
+
+
 def test_extension_redeem_returns_only_the_server_side_connection_mapping() -> None:
     service, _store, _control, lease_id, launch_reference = _issued_service()
     redirect = service.redeem(
@@ -152,6 +177,84 @@ def test_extension_redeem_returns_only_the_server_side_connection_mapping() -> N
         catalog_digest=CATALOG_DIGEST,
     )
     assert replay == result
+
+
+def test_transfer_status_http_adapter_normalizes_service_base_model() -> None:
+    """The real HTTP seam must adapt the service's base response explicitly."""
+
+    service, _store, _control, _lease_id, _launch_reference = _issued_service()
+    redirect = service.redeem(
+        launch_reference=_launch_reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+    service.extension_transfer_status = lambda **_: TransferStatusResponse(  # type: ignore[method-assign]
+        contract_version="v1",
+        scope="LEASE",
+        kill_switch_enabled=False,
+        state_version=7,
+        lease_transfer_allowed=True,
+        lease_status="IN_USE",
+        reason_code="OK",
+        observed_at=datetime.now(timezone.utc),
+    )
+    client = TestClient(create_app(service.settings, configured_service=service))
+
+    response = client.post(
+        "/v1/extension/transfer-status",
+        json={
+            "browser_ticket": redirect.ticket,
+            "browser_session": redirect.browser_session,
+        },
+        headers={
+            "X-Guacamole-Extension-Key": service.settings.extension_key.get_secret_value()
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    body = response.json()
+    assert set(body) == {
+        "contract_version",
+        "scope",
+        "kill_switch_enabled",
+        "state_version",
+        "lease_transfer_allowed",
+        "lease_status",
+        "reason_code",
+        "observed_at",
+    }
+    assert body["contract_version"] == "v1"
+    assert body["scope"] == "LEASE"
+    assert body["kill_switch_enabled"] is False
+    assert body["state_version"] == 7
+    assert body["lease_transfer_allowed"] is True
+    assert body["lease_status"] == "IN_USE"
+    assert body["reason_code"] == "OK"
+    datetime.fromisoformat(body["observed_at"].replace("Z", "+00:00"))
+
+
+def test_mysql_event_lock_conflict_is_retryable_and_redacted() -> None:
+    store = SqlAlchemyStore("sqlite+pysqlite:///:memory:")
+    store.sessions = _MysqlLockConflictSession  # type: ignore[method-assign,assignment]
+    event = OutboxEvent(
+        event_id=uuid4(),
+        event_key="disconnect|lease|tunnel",
+        event_type="disconnect",
+        lease_id=uuid4(),
+        launch_reference="remote-launch:redacted",
+        guacamole_session_id="tunnel-redacted",
+        body={"event_type": "disconnect"},
+        body_sha256="a" * 64,
+    )
+
+    with pytest.raises(GatewayError) as error:
+        store.enqueue_extension_event(event, ticket_digest="b" * 64)
+
+    assert error.value.code == "EVENT_LOCK_CONFLICT"
+    assert error.value.status_code == 503
+    assert error.value.diagnostic_reason == "EVENT_LOCK_CONFLICT"
 
 
 def test_extension_redeem_rejects_wrong_browser_session() -> None:
@@ -336,6 +439,41 @@ def test_extension_event_rejection_logs_a_fixed_diagnostic_reason(caplog) -> Non
     )
     assert all(redirect.ticket not in message for message in messages)
     assert all(redirect.browser_session not in message for message in messages)
+
+
+def test_extension_event_lock_conflict_logs_retryable_without_identifiers(caplog) -> None:
+    service, _store, _control, _lease_id, _launch_reference = _issued_service()
+    client = TestClient(create_app(service.settings, configured_service=service))
+    tunnel_id = "lock-conflict-tunnel-redacted"
+
+    def raise_lock_conflict(**_kwargs):
+        raise GatewayError(
+            "EVENT_LOCK_CONFLICT",
+            "Gateway event persistence is temporarily unavailable",
+            503,
+            diagnostic_reason="EVENT_LOCK_CONFLICT",
+        )
+
+    service.extension_event = raise_lock_conflict  # type: ignore[method-assign]
+    caplog.set_level("WARNING", logger="app.errors")
+    response = client.post(
+        "/v1/extension/events",
+        json={
+            "browser_ticket": "ticket-redacted",
+            "browser_session": "session-redacted",
+            "event_type": "disconnect",
+            "guacamole_session_id": tunnel_id,
+            "disconnect_reason": "server",
+        },
+        headers={"X-Guacamole-Extension-Key": service.settings.extension_key.get_secret_value()},
+    )
+
+    assert response.status_code == 503
+    messages = [record.getMessage() for record in caplog.records]
+    assert "EXTENSION_EVENT_RETRYABLE reason=EVENT_LOCK_CONFLICT" in messages
+    assert all("ticket-redacted" not in message for message in messages)
+    assert all("session-redacted" not in message for message in messages)
+    assert all(tunnel_id not in message for message in messages)
 
 
 def test_extension_event_cross_lease_rejection_logs_tunnel_hash(caplog) -> None:
@@ -844,6 +982,87 @@ def test_mysql_store_revoke_sets_browser_session_active_zero() -> None:
     store.engine.dispose()
 
 
+@pytest.mark.skipif(
+    os.getenv("RUN_GATEWAY_MYSQL_RUNTIME_TESTS") != "1",
+    reason="live Gateway MySQL lock probe is explicitly enabled",
+)
+def test_mysql_store_lock_conflict_is_retryable_then_exactly_once() -> None:
+    """A real advisory-lock collision is retryable and cannot duplicate a close."""
+
+    database_url = os.environ["GATEWAY_RUNTIME_DATABASE_URL"]
+    store = SqlAlchemyStore(database_url)
+    store.initialize_schema()
+    service, _store = make_extension_service(store, database_url=database_url)
+    lease_id = uuid4()
+    launch_reference = f"remote-launch:mysql-lock-{uuid4()}"
+    tunnel_id = f"mysql-lock-tunnel-{uuid4()}"
+    service.issue_launch(
+        connection_id="workspace-connection-mysql-lock",
+        lease_id=lease_id,
+        launch_reference=launch_reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        catalog_digest=CATALOG_DIGEST,
+    )
+    redirect = service.redeem(
+        launch_reference=launch_reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+    service.revoke_launch(
+        launch_reference=launch_reference,
+        lease_id=lease_id,
+        reason="FORCE_RELEASED",
+    )
+
+    lock_name = store._event_lock_name(tunnel_id)
+    store._event_lock_timeout_seconds = 0
+    try:
+        with store.engine.connect() as lock_connection:
+            acquired = lock_connection.scalar(
+                text("SELECT GET_LOCK(:lock_name, 0)"), {"lock_name": lock_name}
+            )
+            assert acquired == 1
+            with pytest.raises(GatewayError) as conflict:
+                service.extension_event(
+                    raw_ticket=redirect.ticket,
+                    browser_session=redirect.browser_session,
+                    event_type="disconnect",
+                    guacamole_session_id=tunnel_id,
+                    disconnect_reason="server",
+                )
+            assert conflict.value.code == "EVENT_LOCK_CONFLICT"
+            assert conflict.value.status_code == 503
+            assert conflict.value.diagnostic_reason == "EVENT_LOCK_CONFLICT"
+            assert lock_connection.scalar(
+                text("SELECT RELEASE_LOCK(:lock_name)"), {"lock_name": lock_name}
+            ) == 1
+
+        accepted = service.extension_event(
+            raw_ticket=redirect.ticket,
+            browser_session=redirect.browser_session,
+            event_type="disconnect",
+            guacamole_session_id=tunnel_id,
+            disconnect_reason="server",
+        )
+        replay = service.extension_event(
+            raw_ticket=redirect.ticket,
+            browser_session=redirect.browser_session,
+            event_type="disconnect",
+            guacamole_session_id=tunnel_id,
+            disconnect_reason="server",
+        )
+        assert accepted.event_id == replay.event_id
+        with store.sessions() as session:
+            rows = session.scalars(
+                select(EventRow).where(EventRow.event_key == accepted.event_key)
+            ).all()
+        assert len(rows) == 1
+        assert rows[0].predecessor_key is None
+    finally:
+        store.engine.dispose()
+
+
 def test_extension_session_status_remains_active_after_launch_authorization_ttl() -> None:
     service, store, _control, _lease_id, launch_reference = _issued_service()
     redirect = service.redeem(
@@ -973,6 +1192,49 @@ def test_sql_store_extension_redeem_rejects_catalog_changed_after_handoff(tmp_pa
         store.engine.dispose()
 
 
+def test_sql_store_revoked_terminal_disconnect_without_predecessor_is_durable(tmp_path) -> None:
+    database_url = f"sqlite+pysqlite:///{(tmp_path / 'gateway-revoked-disconnect.db').as_posix()}"
+    store = SqlAlchemyStore(database_url)
+    store.initialize_schema()
+    service, _store = make_extension_service(store, database_url=database_url)
+    lease_id = uuid4()
+    launch_reference = f"remote-launch:{uuid4()}"
+    service.issue_launch(
+        connection_id="workspace-connection-sql-revoked",
+        lease_id=lease_id,
+        launch_reference=launch_reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        catalog_digest=CATALOG_DIGEST,
+    )
+    redirect = service.redeem(
+        launch_reference=launch_reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+    service.revoke_launch(
+        launch_reference=launch_reference,
+        lease_id=lease_id,
+        reason="FORCE_RELEASED",
+    )
+
+    try:
+        disconnect = service.extension_event(
+            raw_ticket=redirect.ticket,
+            browser_session=redirect.browser_session,
+            event_type="disconnect",
+            guacamole_session_id="sql-revoked-no-connect",
+            disconnect_reason="server",
+        )
+        assert disconnect.predecessor_key is None
+        with store.sessions() as session:
+            row = session.scalar(select(EventRow).where(EventRow.event_key == disconnect.event_key))
+        assert row is not None
+        assert row.predecessor_key is None
+    finally:
+        store.engine.dispose()
+
+
 def test_extension_disconnect_uses_the_same_ticket_mapping_and_deduplicates() -> None:
     service, _store, _control, _lease_id, launch_reference = _issued_service()
     redirect = service.redeem(
@@ -1098,6 +1360,35 @@ def test_revoked_tunnel_accepts_disconnect_after_durable_connect_event() -> None
     )
 
     assert disconnect.predecessor_key == connect.event_key
+
+
+def test_revoked_tunnel_accepts_terminal_disconnect_without_connect_predecessor() -> None:
+    """A verified close must not wait forever for a lost connect outbox row."""
+
+    service, store, _control, lease_id, launch_reference = _issued_service()
+    redirect = service.redeem(
+        launch_reference=launch_reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+    service.revoke_launch(
+        launch_reference=launch_reference,
+        lease_id=UUID(lease_id),
+        reason="FORCE_RELEASED",
+    )
+
+    disconnect = service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="disconnect",
+        guacamole_session_id="revoked-no-connect-tunnel",
+        disconnect_reason="server",
+    )
+
+    assert disconnect.event_type == "disconnect"
+    assert disconnect.predecessor_key is None
+    assert store.events[disconnect.event_key].status == EventState.READY
 
 
 def test_revoked_ticket_cannot_create_a_new_extension_event() -> None:

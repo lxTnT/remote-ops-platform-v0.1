@@ -1,6 +1,10 @@
 package org.apache.guacamole.remoteops;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -8,9 +12,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
-import java.io.InputStream;
-import java.io.ByteArrayOutputStream;
-import java.nio.charset.StandardCharsets;
 import org.apache.guacamole.GuacamoleException;
 import org.apache.guacamole.io.GuacamoleReader;
 import org.apache.guacamole.io.GuacamoleWriter;
@@ -80,6 +81,86 @@ public final class ProductionTunnelEventListenerTest {
                     "a short-lived tunnel must still prove one status check",
                     1,
                     gateway.statusChecks);
+        }
+        finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void closeRetriesRetryableDeliveryFailureBeforeAcceptingDisconnect() throws Exception {
+        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
+        try {
+            RetryableFailureGateway gateway = new RetryableFailureGateway(2);
+            ProductionTunnelEventListener listener = new ProductionTunnelEventListener(
+                    gateway,
+                    "remote_ops_guacamole_ticket",
+                    "remote_ops_browser_session",
+                    executor,
+                    60000L);
+
+            listener.handleEvent(new TunnelCloseEvent(null, credentials(), new RecordingTunnel()));
+
+            Assert.assertEquals("a retryable close must be delivered after a bounded retry",
+                    3,
+                    gateway.sendEventAttempts);
+            Assert.assertEquals(1, gateway.events.size());
+            Assert.assertEquals("disconnect", gateway.events.get(0));
+        }
+        finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void closeExhaustionFailsClosedAfterBoundedRetryAttempts() throws Exception {
+        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
+        try {
+            RetryableFailureGateway gateway = new RetryableFailureGateway(Integer.MAX_VALUE);
+            ProductionTunnelEventListener listener = new ProductionTunnelEventListener(
+                    gateway,
+                    "remote_ops_guacamole_ticket",
+                    "remote_ops_browser_session",
+                    executor,
+                    60000L);
+
+            try {
+                listener.handleEvent(new TunnelCloseEvent(null, credentials(), new RecordingTunnel()));
+                Assert.fail("an exhausted terminal event must fail closed");
+            }
+            catch (GuacamoleException expected) {
+                // The listener must not invent local success after the retry budget is exhausted.
+            }
+
+            Assert.assertEquals(3, gateway.sendEventAttempts);
+            Assert.assertTrue(gateway.events.isEmpty());
+        }
+        finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void closeDoesNotRetryPermanentGatewayRejection() throws Exception {
+        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
+        try {
+            PermanentFailureGateway gateway = new PermanentFailureGateway();
+            ProductionTunnelEventListener listener = new ProductionTunnelEventListener(
+                    gateway,
+                    "remote_ops_guacamole_ticket",
+                    "remote_ops_browser_session",
+                    executor,
+                    60000L);
+
+            try {
+                listener.handleEvent(new TunnelCloseEvent(null, credentials(), new RecordingTunnel()));
+                Assert.fail("a permanent gateway rejection must fail closed");
+            }
+            catch (GuacamoleException expected) {
+                // A security/domain rejection must not be hidden by a retry.
+            }
+
+            Assert.assertEquals(1, gateway.sendEventAttempts);
         }
         finally {
             executor.shutdownNow();
@@ -203,8 +284,8 @@ public final class ProductionTunnelEventListenerTest {
                 });
     }
 
-    private static final class RecordingGateway implements ExtensionGateway {
-        private final List<String> events = new ArrayList<String>();
+    private static class RecordingGateway implements ExtensionGateway {
+        protected final List<String> events = new ArrayList<String>();
         private final String status;
         private volatile int statusChecks;
 
@@ -235,8 +316,52 @@ public final class ProductionTunnelEventListenerTest {
                 String browserSession,
                 String eventType,
                 UUID guacamoleSessionId,
-                String disconnectReason) {
+                String disconnectReason) throws Exception {
             events.add(eventType);
+        }
+    }
+
+    private static final class RetryableFailureGateway extends RecordingGateway {
+        private int failuresRemaining;
+        private int sendEventAttempts;
+
+        private RetryableFailureGateway(int failuresRemaining) {
+            super("ACTIVE");
+            this.failuresRemaining = failuresRemaining;
+        }
+
+        @Override
+        public synchronized void sendEvent(
+                String ticket,
+                String browserSession,
+                String eventType,
+                UUID guacamoleSessionId,
+                String disconnectReason) throws Exception {
+            sendEventAttempts++;
+            if (failuresRemaining > 0) {
+                failuresRemaining--;
+                throw new IOException("synthetic retryable delivery failure");
+            }
+            super.sendEvent(ticket, browserSession, eventType, guacamoleSessionId, disconnectReason);
+        }
+    }
+
+    private static final class PermanentFailureGateway extends RecordingGateway {
+        private int sendEventAttempts;
+
+        private PermanentFailureGateway() {
+            super("ACTIVE");
+        }
+
+        @Override
+        public synchronized void sendEvent(
+                String ticket,
+                String browserSession,
+                String eventType,
+                UUID guacamoleSessionId,
+                String disconnectReason) throws Exception {
+            sendEventAttempts++;
+            throw new HttpGatewayClient.HttpStatusException(409);
         }
     }
 

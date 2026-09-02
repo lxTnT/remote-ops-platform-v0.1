@@ -13,6 +13,7 @@ from app.core.config import Settings
 from app.guacamole.provider import (
     GuacamoleFailureReason,
     GuacamoleProviderError,
+    GuacamoleRevokeReason,
     HttpGuacamoleGatewayProvider,
 )
 
@@ -274,6 +275,33 @@ def test_revoke_oserror_is_retryable_transport_failure(tmp_path: Path) -> None:
             reason="LEASE_RELEASED",
         )
     assert error.value.reason == GuacamoleFailureReason.UNAVAILABLE
+
+
+def test_revoke_reason_contract_includes_housekeeping_and_rejects_unknown(tmp_path: Path) -> None:
+    calls: list[object] = []
+
+    def opener(request, *, timeout, context):  # type: ignore[no-untyped-def]
+        del timeout, context
+        calls.append(json.loads(request.data))
+        return _Response(
+            b'{"launch_reference":"remote-launch:one","status":"REVOKED"}'
+        )
+
+    provider = HttpGuacamoleGatewayProvider(_settings(tmp_path), opener=opener)
+    provider.revoke(
+        lease_id=uuid.uuid4(),
+        launch_reference="remote-launch:one",
+        reason=GuacamoleRevokeReason.NEW_SESSION_AFTER_DISCONNECT.value,
+    )
+    assert calls[0]["reason"] == "NEW_SESSION_AFTER_DISCONNECT"
+
+    with pytest.raises(GuacamoleProviderError) as error:
+        provider.revoke(
+            lease_id=uuid.uuid4(),
+            launch_reference="remote-launch:one",
+            reason="UNSAFE_REASON",
+        )
+    assert error.value.reason == GuacamoleFailureReason.MALFORMED_RESPONSE
 
 
 def test_http_gateway_provider_maps_unexpected_transport_errors_to_unavailable(
