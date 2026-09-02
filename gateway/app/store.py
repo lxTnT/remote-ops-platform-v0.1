@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import threading
 from collections.abc import Iterable
@@ -47,36 +48,88 @@ def pending_connect_key(
 ) -> str:
     """Stable predecessor marker used when disconnect arrives first.
 
-    Extension events carry the digest of the exact browser ticket that was
-    authenticated for the close.  Keep that digest in the internal
-    predecessor marker (rather than the event body) so it survives an outbox
-    restart without being sent to the control API.  The three-part form is
-    retained for legacy/internal events that have no ticket identity.
+    The versioned payload encodes the tunnel identifier so a ``|`` in a
+    Guacamole session ID cannot change the marker's field boundaries.  The
+    digest of the exact browser ticket is kept in this internal marker rather
+    than the event body, so it survives an outbox restart without being sent
+    to the control API.
     """
 
-    marker = f"connect-pending|{lease_id}|{guacamole_session_id}"
+    encoded_session = base64.urlsafe_b64encode(
+        guacamole_session_id.encode("utf-8")
+    ).decode("ascii").rstrip("=")
+    marker = f"connect-pending-v2|{lease_id}|{encoded_session}"
     return f"{marker}|ticket={ticket_digest}" if ticket_digest else marker
 
 
 def parse_pending_connect_key(value: str) -> tuple[UUID, str, str | None] | None:
-    """Parse both legacy and ticket-bound pending-connect markers."""
+    """Parse versioned and legacy pending-connect markers.
 
-    parts = value.split("|")
-    if len(parts) not in {3, 4} or parts[0] != "connect-pending":
-        return None
-    ticket_digest: str | None = None
-    if len(parts) == 4:
-        if not parts[3].startswith("ticket="):
+    The legacy form is parsed with a fixed two-delimiter split so old rows
+    whose raw tunnel identifier contains ``|`` remain readable.  The v2 form
+    uses URL-safe base64 and a version prefix to keep new rows unambiguous.
+    """
+
+    if value.startswith("connect-pending-v2|"):
+        parts = value.split("|", 3)
+        if len(parts) not in {3, 4} or parts[0] != "connect-pending-v2":
             return None
-        ticket_digest = parts[3][len("ticket=") :]
-        if len(ticket_digest) != 64 or any(
-            character not in "0123456789abcdef" for character in ticket_digest
+        encoded_session = parts[2]
+        if not encoded_session or any(
+            character not in "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_"
+            for character in encoded_session
         ):
             return None
+        try:
+            session_id = base64.urlsafe_b64decode(
+                encoded_session + "=" * (-len(encoded_session) % 4)
+            ).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return None
+        ticket_digest = _parse_ticket_marker(parts[3] if len(parts) == 4 else None)
+        if len(parts) == 4 and ticket_digest is None:
+            return None
+    elif value.startswith("connect-pending|"):
+        parts = value.split("|", 2)
+        if len(parts) != 3 or parts[0] != "connect-pending":
+            return None
+        legacy_identity = _split_legacy_session_and_ticket(parts[2])
+        if legacy_identity is None:
+            return None
+        session_id, ticket_digest = legacy_identity
+    else:
+        return None
     try:
-        return UUID(parts[1]), parts[2], ticket_digest
+        lease_id = UUID(parts[1])
     except (ValueError, IndexError):
         return None
+    return lease_id, session_id, ticket_digest
+
+
+def _parse_ticket_marker(value: str | None) -> str | None:
+    if value is None or not value.startswith("ticket="):
+        return None
+    ticket_digest = value[len("ticket=") :]
+    if len(ticket_digest) != 64 or any(
+        character not in "0123456789abcdef" for character in ticket_digest
+    ):
+        return None
+    return ticket_digest
+
+
+def _split_legacy_session_and_ticket(value: str) -> tuple[str, str | None] | None:
+    marker = "|ticket="
+    if marker not in value:
+        return value, None
+    session_id, raw_ticket_digest = value.rsplit(marker, 1)
+    ticket_digest = _parse_ticket_marker(f"ticket={raw_ticket_digest}")
+    if ticket_digest is None:
+        return None
+    return session_id, ticket_digest
+
+
+def is_pending_connect_key(value: str) -> bool:
+    return value.startswith(("connect-pending|", "connect-pending-v2|"))
 
 
 @dataclass
@@ -508,6 +561,16 @@ class MemoryStore:
                         ).hexdigest()[:12],
                     )
                 return existing
+            if event.event_type == "connect" and self._has_terminal_disconnect(event):
+                raise GatewayError(
+                    "GUACAMOLE_SESSION_CONFLICT",
+                    "Guacamole session conflicts",
+                    409,
+                    diagnostic_reason="TERMINAL_DISCONNECT_ORDER",
+                    diagnostic_tunnel_hash=hashlib.sha256(
+                        event.guacamole_session_id.encode("utf-8")
+                    ).hexdigest()[:12],
+                )
             self.events[event.event_key] = event
             return event
 
@@ -578,6 +641,16 @@ class MemoryStore:
                         ).hexdigest()[:12],
                     )
                 return existing
+            if event.event_type == "connect" and self._has_terminal_disconnect(event):
+                raise GatewayError(
+                    "GUACAMOLE_SESSION_CONFLICT",
+                    "Guacamole session conflicts",
+                    409,
+                    diagnostic_reason="TERMINAL_DISCONNECT_ORDER",
+                    diagnostic_tunnel_hash=hashlib.sha256(
+                        event.guacamole_session_id.encode("utf-8")
+                    ).hexdigest()[:12],
+                )
             if ticket.state == TicketState.REVOKED or launch.state == LaunchState.REVOKED:
                 predecessor = (
                     self.events.get(event.predecessor_key) if event.predecessor_key else None
@@ -642,7 +715,7 @@ class MemoryStore:
                 ):
                     continue
                 if event.predecessor_key:
-                    if event.predecessor_key.startswith("connect-pending|"):
+                    if is_pending_connect_key(event.predecessor_key):
                         pending_identity = parse_pending_connect_key(event.predecessor_key)
                         predecessor: OutboxEvent | None = None
                         if pending_identity is not None:
@@ -675,6 +748,7 @@ class MemoryStore:
                         if (
                             predecessor is None
                             and event.event_type == "disconnect"
+                            and pending_identity is not None
                             and (launch_revoked or ticket_revoked)
                         ):
                             # The close was durably accepted before the
@@ -774,4 +848,17 @@ class MemoryStore:
             and session is not None
             and session.launch_reference == event.launch_reference
             and session.lease_id == event.lease_id
+        )
+
+    def _has_terminal_disconnect(self, event: OutboxEvent) -> bool:
+        """Return whether this exact launch already closed this tunnel."""
+
+        return bool(event.launch_reference) and any(
+            item.event_type == "disconnect"
+            and item.lease_id == event.lease_id
+            and item.launch_reference == event.launch_reference
+            and item.guacamole_session_id == event.guacamole_session_id
+            and item.predecessor_key is None
+            and item.status == EventState.DELIVERED
+            for item in self.events.values()
         )

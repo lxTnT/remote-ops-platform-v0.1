@@ -29,6 +29,7 @@ from app.store import (
     LaunchState,
     OutboxEvent,
     TicketState,
+    is_pending_connect_key,
     parse_pending_connect_key,
     utcnow,
 )
@@ -769,6 +770,29 @@ class SqlAlchemyStore:
                     session.commit()
                     raise GatewayError("EVENT_PAYLOAD_CONFLICT", "Event payload conflicts", 409)
                 return self._event(row)
+            if item.event_type == "connect" and item.launch_reference:
+                terminal_disconnect = session.scalar(
+                    select(EventRow.event_id)
+                    .where(
+                        EventRow.event_type == "disconnect",
+                        EventRow.lease_id == item.lease_id,
+                        EventRow.launch_reference == item.launch_reference,
+                        EventRow.guacamole_session_id == item.guacamole_session_id,
+                        EventRow.predecessor_key.is_(None),
+                        EventRow.status == EventState.DELIVERED.value,
+                    )
+                    .with_for_update()
+                )
+                if terminal_disconnect is not None:
+                    raise GatewayError(
+                        "GUACAMOLE_SESSION_CONFLICT",
+                        "Guacamole session conflicts",
+                        409,
+                        diagnostic_reason="TERMINAL_DISCONNECT_ORDER",
+                        diagnostic_tunnel_hash=hashlib.sha256(
+                            item.guacamole_session_id.encode("utf-8")
+                        ).hexdigest()[:12],
+                    )
             session.add(
                 EventRow(
                     event_id=item.event_id,
@@ -928,6 +952,29 @@ class SqlAlchemyStore:
                             ).hexdigest()[:12],
                         )
                     return self._event(row)
+                if item.event_type == "connect" and item.launch_reference:
+                    terminal_disconnect = session.scalar(
+                        select(EventRow.event_id)
+                        .where(
+                            EventRow.event_type == "disconnect",
+                            EventRow.lease_id == item.lease_id,
+                            EventRow.launch_reference == item.launch_reference,
+                            EventRow.guacamole_session_id == item.guacamole_session_id,
+                            EventRow.predecessor_key.is_(None),
+                            EventRow.status == EventState.DELIVERED.value,
+                        )
+                        .limit(1)
+                    )
+                    if terminal_disconnect is not None:
+                        raise GatewayError(
+                            "GUACAMOLE_SESSION_CONFLICT",
+                            "Guacamole session conflicts",
+                            409,
+                            diagnostic_reason="TERMINAL_DISCONNECT_ORDER",
+                            diagnostic_tunnel_hash=hashlib.sha256(
+                                item.guacamole_session_id.encode("utf-8")
+                            ).hexdigest()[:12],
+                        )
                 if (
                     ticket.state == TicketState.REVOKED.value
                     or launch.state == LaunchState.REVOKED.value
@@ -1094,7 +1141,8 @@ class SqlAlchemyStore:
             for row in candidates:
                 if row.predecessor_key:
                     ticket_digest: str | None = None
-                    if row.predecessor_key.startswith("connect-pending|"):
+                    pending_identity: tuple[UUID, str, str | None] | None = None
+                    if is_pending_connect_key(row.predecessor_key):
                         pending_identity = parse_pending_connect_key(row.predecessor_key)
                         if pending_identity is None:
                             predecessor = None
@@ -1148,7 +1196,8 @@ class SqlAlchemyStore:
                     if (
                         predecessor is None
                         and row.event_type == "disconnect"
-                        and row.predecessor_key.startswith("connect-pending|")
+                        and is_pending_connect_key(row.predecessor_key)
+                        and pending_identity is not None
                         and (launch_revoked or ticket_revoked)
                     ):
                         # The close was durably accepted before the lifecycle
@@ -1159,7 +1208,7 @@ class SqlAlchemyStore:
                         # predecessor that cannot ever be delivered.
                         row.predecessor_key = None
                     elif predecessor != EventState.DELIVERED.value:
-                        if row.predecessor_key.startswith("connect-pending|") and now - _aware(
+                        if is_pending_connect_key(row.predecessor_key) and now - _aware(
                             row.created_at
                         ) >= timedelta(seconds=deadline_seconds):
                             row.status = EventState.DEAD_LETTER.value

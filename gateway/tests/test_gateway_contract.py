@@ -34,7 +34,13 @@ from app.schemas import (
 from app.security import digest
 from app.service import EventWorker, GatewayService
 from app.sql_store import SqlAlchemyStore
-from app.store import EventState, LaunchState, MemoryStore
+from app.store import (
+    EventState,
+    LaunchState,
+    MemoryStore,
+    parse_pending_connect_key,
+    pending_connect_key,
+)
 
 
 class FakeControl:
@@ -533,8 +539,8 @@ def test_disconnect_queued_before_revoke_does_not_wait_for_revoked_connect() -> 
         guacamole_session_id="queued-before-revoke",
         disconnect_reason="server",
     )
-    assert disconnect.predecessor_key == (
-        f"connect-pending|{lease_id}|queued-before-revoke|ticket={digest(redirect.ticket)}"
+    assert disconnect.predecessor_key == pending_connect_key(
+        lease_id, "queued-before-revoke", ticket_digest=digest(redirect.ticket)
     )
 
     service.revoke_launch(
@@ -572,9 +578,8 @@ def test_disconnect_queued_before_ticket_revoke_does_not_wait_for_connect() -> N
         guacamole_session_id="queued-before-ticket-revoke",
         disconnect_reason="server",
     )
-    assert disconnect.predecessor_key == (
-        f"connect-pending|{lease_id}|queued-before-ticket-revoke|"
-        f"ticket={digest(redirect.ticket)}"
+    assert disconnect.predecessor_key == pending_connect_key(
+        lease_id, "queued-before-ticket-revoke", ticket_digest=digest(redirect.ticket)
     )
 
     store.revoke_ticket(digest(redirect.ticket))
@@ -588,6 +593,137 @@ def test_disconnect_queued_before_ticket_revoke_does_not_wait_for_connect() -> N
     assert delivered.event_type == "disconnect"
     assert store.events[disconnect.event_key].status == EventState.DELIVERED
     assert [item["event_type"] for item in control.events] == ["disconnect"]
+
+
+def test_ticket_revoked_terminal_disconnect_fences_later_connect() -> None:
+    """A later connect cannot reopen a tunnel after a ticket-only close."""
+
+    service, store, control = make_custom_service(
+        MemoryStore(), adapter=FakeGuacamoleAdapter()
+    )
+    lease_id, reference = issue(service)
+    first = service.redeem(
+        launch_reference=reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=first.ticket, browser_cookie=first.browser_session)
+    second = service.redeem(
+        launch_reference=reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=second.ticket, browser_cookie=second.browser_session)
+
+    tunnel = "terminal-fence-tunnel"
+    disconnect = service.extension_event(
+        raw_ticket=second.ticket,
+        browser_session=second.browser_session,
+        event_type="disconnect",
+        guacamole_session_id=tunnel,
+        disconnect_reason="server",
+    )
+    assert disconnect.predecessor_key == pending_connect_key(
+        lease_id, tunnel, ticket_digest=digest(second.ticket)
+    )
+    store.revoke_ticket(digest(second.ticket))
+    worker = EventWorker(service.settings, store, control)
+    delivered = worker.run_once()
+    assert delivered is not None and delivered.event_id == disconnect.event_id
+    assert store.events[disconnect.event_key].predecessor_key is None
+
+    with pytest.raises(GatewayError) as error:
+        service.extension_event(
+            raw_ticket=first.ticket,
+            browser_session=first.browser_session,
+            event_type="connect",
+            guacamole_session_id=tunnel,
+        )
+    assert error.value.code == "GUACAMOLE_SESSION_CONFLICT"
+    assert error.value.diagnostic_reason == "TERMINAL_DISCONNECT_ORDER"
+    assert [item["event_type"] for item in control.events] == ["disconnect"]
+
+
+def test_disconnect_first_without_revoke_allows_later_connect_and_disconnect() -> None:
+    """An ordinary pending close still permits its delayed connect witness."""
+
+    service, store, control = make_custom_service(
+        MemoryStore(), adapter=FakeGuacamoleAdapter()
+    )
+    lease_id, reference = issue(service)
+    redirect = service.redeem(
+        launch_reference=reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+    tunnel = "normal|delayed-connect-tunnel"
+
+    disconnect = service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="disconnect",
+        guacamole_session_id=tunnel,
+        disconnect_reason="server",
+    )
+    worker = EventWorker(service.settings, store, control)
+    assert worker.run_once() is None
+
+    connect = service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="connect",
+        guacamole_session_id=tunnel,
+    )
+    assert worker.run_once() is not None
+    assert worker.run_once() is not None
+    assert store.events[connect.event_key].status == EventState.DELIVERED
+    assert store.events[disconnect.event_key].status == EventState.DELIVERED
+    assert [item["event_type"] for item in control.events] == ["connect", "disconnect"]
+
+
+def test_pending_connect_marker_round_trips_pipe_and_legacy_forms() -> None:
+    lease_id = uuid4()
+    session_id = "legacy|session|with|pipes"
+    ticket_digest = "a" * 64
+
+    marker = pending_connect_key(lease_id, session_id, ticket_digest=ticket_digest)
+    assert parse_pending_connect_key(marker) == (lease_id, session_id, ticket_digest)
+
+    legacy = f"connect-pending|{lease_id}|{session_id}"
+    assert parse_pending_connect_key(legacy) == (lease_id, session_id, None)
+    legacy_bound = f"{legacy}|ticket={ticket_digest}"
+    assert parse_pending_connect_key(legacy_bound) == (lease_id, session_id, ticket_digest)
+
+
+def test_memory_legacy_pipe_marker_allows_delayed_connect() -> None:
+    service, store, control = make_service()
+    lease_id, reference = issue(service)
+    tunnel = "legacy|pipe-tunnel"
+    disconnect = service.receive_disconnect(
+        DisconnectEvent(
+            lease_id=lease_id,
+            guacamole_session_id=tunnel,
+            disconnect_reason="server",
+        )
+    )
+    store.events[disconnect.event_key].predecessor_key = (
+        f"connect-pending|{lease_id}|{tunnel}"
+    )
+    service.receive_connect(
+        ConnectEvent(
+            lease_id=lease_id,
+            connection_id="conn-legacy-pipe",
+            launch_reference=reference,
+            guacamole_session_id=tunnel,
+        )
+    )
+
+    worker = EventWorker(service.settings, store, control)
+    assert worker.run_once() is not None
+    assert worker.run_once() is not None
+    assert store.events[disconnect.event_key].status == EventState.DELIVERED
+    assert [item["event_type"] for item in control.events] == ["connect", "disconnect"]
 
 
 def test_ticket_revoke_only_fences_the_exact_disconnect_ticket() -> None:

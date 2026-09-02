@@ -19,6 +19,8 @@ from app.models import BrowserSessionRow, BrowserTicketRow, EventRow
 from app.schemas import (
     AuthorizeResponse,
     CommitResponse,
+    ConnectEvent,
+    DisconnectEvent,
     ExtensionTransferEventRequest,
     Operation,
     TransferStatusResponse,
@@ -33,6 +35,7 @@ from app.store import (
     LaunchState,
     MemoryStore,
     OutboxEvent,
+    pending_connect_key,
 )
 
 # ``app.main`` exposes the production ASGI application and therefore reads its
@@ -1316,9 +1319,8 @@ def test_sql_disconnect_queued_before_revoke_reaches_worker_without_connect(tmp_
         guacamole_session_id="sql-queued-before-revoke",
         disconnect_reason="server",
     )
-    assert disconnect.predecessor_key == (
-        f"connect-pending|{lease_id}|sql-queued-before-revoke|"
-        f"ticket={digest(redirect.ticket)}"
+    assert disconnect.predecessor_key == pending_connect_key(
+        lease_id, "sql-queued-before-revoke", ticket_digest=digest(redirect.ticket)
     )
 
     service.revoke_launch(
@@ -1372,9 +1374,8 @@ def test_sql_disconnect_queued_before_ticket_revoke_reaches_worker_without_conne
         guacamole_session_id="sql-queued-before-ticket-revoke",
         disconnect_reason="server",
     )
-    assert disconnect.predecessor_key == (
-        f"connect-pending|{lease_id}|sql-queued-before-ticket-revoke|"
-        f"ticket={digest(redirect.ticket)}"
+    assert disconnect.predecessor_key == pending_connect_key(
+        lease_id, "sql-queued-before-ticket-revoke", ticket_digest=digest(redirect.ticket)
     )
 
     store.revoke_ticket(digest(redirect.ticket))
@@ -1458,9 +1459,8 @@ def test_sql_ticket_revoke_does_not_cross_lease_for_predecessor_bypass(tmp_path)
         assert worker.run_once() is None
         persisted = store.find_event(disconnect.event_key)
         assert persisted is not None
-        assert persisted.predecessor_key == (
-            f"connect-pending|{lease_id}|sql-cross-lease-ticket|"
-            f"ticket={digest(redirect.ticket)}"
+        assert persisted.predecessor_key == pending_connect_key(
+            lease_id, "sql-cross-lease-ticket", ticket_digest=digest(redirect.ticket)
         )
     finally:
         store.engine.dispose()
@@ -1576,6 +1576,163 @@ def test_sql_disconnect_idempotency_is_bound_to_launch_reference(tmp_path) -> No
         assert replay.event_id == first.event_id
         assert second.event_id != first.event_id
         assert second.launch_reference == second_reference
+    finally:
+        store.engine.dispose()
+
+
+def test_sql_ticket_revoked_terminal_disconnect_fences_later_connect(tmp_path) -> None:
+    """SQL must reject reopening a tunnel after a ticket-only close delivered."""
+
+    database_url = f"sqlite+pysqlite:///{(tmp_path / 'gateway-terminal-fence.db').as_posix()}"
+    store = SqlAlchemyStore(database_url)
+    store.initialize_schema()
+    service, _store = make_extension_service(store, database_url=database_url)
+    lease_id = uuid4()
+    launch_reference = f"remote-launch:{uuid4()}"
+    service.issue_launch(
+        connection_id="workspace-connection-sql-terminal-fence",
+        lease_id=lease_id,
+        launch_reference=launch_reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        catalog_digest=CATALOG_DIGEST,
+    )
+    first_redirect = service.redeem(
+        launch_reference=launch_reference, attempt_id=uuid4(), origin="https://ops.test"
+    )
+    service.consume_ticket(
+        raw_ticket=first_redirect.ticket, browser_cookie=first_redirect.browser_session
+    )
+    second_redirect = service.redeem(
+        launch_reference=launch_reference, attempt_id=uuid4(), origin="https://ops.test"
+    )
+    service.consume_ticket(
+        raw_ticket=second_redirect.ticket, browser_cookie=second_redirect.browser_session
+    )
+
+    tunnel = "sql-terminal-fence-tunnel"
+    disconnect = service.extension_event(
+        raw_ticket=second_redirect.ticket,
+        browser_session=second_redirect.browser_session,
+        event_type="disconnect",
+        guacamole_session_id=tunnel,
+        disconnect_reason="server",
+    )
+    assert disconnect.predecessor_key == pending_connect_key(
+        lease_id, tunnel, ticket_digest=digest(second_redirect.ticket)
+    )
+    store.revoke_ticket(digest(second_redirect.ticket))
+
+    try:
+        worker = EventWorker(service.settings, store, service.control)
+        delivered = worker.run_once()
+        assert delivered is not None and delivered.event_id == disconnect.event_id
+        persisted = store.find_event(disconnect.event_key)
+        assert persisted is not None and persisted.predecessor_key is None
+
+        with pytest.raises(GatewayError) as error:
+            service.extension_event(
+                raw_ticket=first_redirect.ticket,
+                browser_session=first_redirect.browser_session,
+                event_type="connect",
+                guacamole_session_id=tunnel,
+            )
+        assert error.value.code == "GUACAMOLE_SESSION_CONFLICT"
+        assert error.value.diagnostic_reason == "TERMINAL_DISCONNECT_ORDER"
+    finally:
+        store.engine.dispose()
+
+
+def test_sql_disconnect_first_without_revoke_allows_later_connect_and_disconnect(tmp_path) -> None:
+    """SQL must retain the ordinary delayed-connect ordering contract."""
+
+    database_url = f"sqlite+pysqlite:///{(tmp_path / 'gateway-delayed-connect.db').as_posix()}"
+    store = SqlAlchemyStore(database_url)
+    store.initialize_schema()
+    service, _store = make_extension_service(store, database_url=database_url)
+    lease_id = uuid4()
+    launch_reference = f"remote-launch:{uuid4()}"
+    service.issue_launch(
+        connection_id="workspace-connection-sql-delayed-connect",
+        lease_id=lease_id,
+        launch_reference=launch_reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        catalog_digest=CATALOG_DIGEST,
+    )
+    redirect = service.redeem(
+        launch_reference=launch_reference, attempt_id=uuid4(), origin="https://ops.test"
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+    tunnel = "sql|normal|delayed-connect"
+
+    disconnect = service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="disconnect",
+        guacamole_session_id=tunnel,
+        disconnect_reason="server",
+    )
+    try:
+        worker = EventWorker(service.settings, store, service.control)
+        assert worker.run_once() is None
+
+        connect = service.extension_event(
+            raw_ticket=redirect.ticket,
+            browser_session=redirect.browser_session,
+            event_type="connect",
+            guacamole_session_id=tunnel,
+        )
+        assert worker.run_once() is not None
+        assert worker.run_once() is not None
+        assert store.find_event(connect.event_key).status == EventState.DELIVERED  # type: ignore[union-attr]
+        assert store.find_event(disconnect.event_key).status == EventState.DELIVERED  # type: ignore[union-attr]
+    finally:
+        store.engine.dispose()
+
+
+def test_sql_legacy_pipe_marker_allows_delayed_connect(tmp_path) -> None:
+    """Rows written with the pre-length legacy marker remain processable."""
+
+    database_url = f"sqlite+pysqlite:///{(tmp_path / 'gateway-legacy-pipe.db').as_posix()}"
+    store = SqlAlchemyStore(database_url)
+    store.initialize_schema()
+    service, _store = make_extension_service(store, database_url=database_url)
+    lease_id = uuid4()
+    launch_reference = f"remote-launch:{uuid4()}"
+    service.issue_launch(
+        connection_id="workspace-connection-sql-legacy-pipe",
+        lease_id=lease_id,
+        launch_reference=launch_reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        catalog_digest=CATALOG_DIGEST,
+    )
+    tunnel = "legacy|pipe|sql-tunnel"
+    disconnect = service.receive_disconnect(
+        DisconnectEvent(
+            lease_id=lease_id,
+            guacamole_session_id=tunnel,
+            disconnect_reason="server",
+        )
+    )
+    with store.sessions() as session:
+        row = session.scalar(select(EventRow).where(EventRow.event_key == disconnect.event_key))
+        assert row is not None
+        row.predecessor_key = f"connect-pending|{lease_id}|{tunnel}"
+        session.commit()
+    service.receive_connect(
+        ConnectEvent(
+            lease_id=lease_id,
+            connection_id="conn-sql-legacy-pipe",
+            launch_reference=launch_reference,
+            guacamole_session_id=tunnel,
+        )
+    )
+
+    try:
+        worker = EventWorker(service.settings, store, service.control)
+        assert worker.run_once() is not None
+        assert worker.run_once() is not None
+        persisted = store.find_event(disconnect.event_key)
+        assert persisted is not None and persisted.status == EventState.DELIVERED
     finally:
         store.engine.dispose()
 
