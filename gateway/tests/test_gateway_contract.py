@@ -688,12 +688,31 @@ def test_pending_connect_marker_round_trips_pipe_and_legacy_forms() -> None:
     ticket_digest = "a" * 64
 
     marker = pending_connect_key(lease_id, session_id, ticket_digest=ticket_digest)
-    assert parse_pending_connect_key(marker) == (lease_id, session_id, ticket_digest)
+    assert len(marker.encode("utf-8")) < 768
+    assert session_id not in marker
+    assert parse_pending_connect_key(marker) is None
+    assert parse_pending_connect_key(
+        marker, guacamole_session_id=session_id
+    ) == (lease_id, session_id, ticket_digest)
 
     legacy = f"connect-pending|{lease_id}|{session_id}"
-    assert parse_pending_connect_key(legacy) == (lease_id, session_id, None)
+    assert parse_pending_connect_key(legacy, guacamole_session_id=session_id) == (
+        lease_id,
+        session_id,
+        None,
+    )
     legacy_bound = f"{legacy}|ticket={ticket_digest}"
-    assert parse_pending_connect_key(legacy_bound) == (lease_id, session_id, ticket_digest)
+    assert parse_pending_connect_key(legacy_bound) is None
+    assert parse_pending_connect_key(
+        legacy_bound, guacamole_session_id=session_id
+    ) == (lease_id, session_id, ticket_digest)
+
+
+def test_pending_connect_marker_bounds_utf8_session_length() -> None:
+    marker = pending_connect_key(uuid4(), "中" * 255, ticket_digest="b" * 64)
+    assert len(marker.encode("utf-8")) < 768
+    assert "中" not in marker
+    assert parse_pending_connect_key(marker, guacamole_session_id="中" * 255) is not None
 
 
 def test_memory_legacy_pipe_marker_allows_delayed_connect() -> None:
@@ -764,6 +783,44 @@ def test_ticket_revoke_only_fences_the_exact_disconnect_ticket() -> None:
     assert delivered is not None
     assert delivered.event_id == disconnect.event_id
     assert [item["event_type"] for item in control.events] == ["disconnect"]
+
+
+def test_legacy_session_ticket_suffix_is_not_mistaken_for_ticket_binding() -> None:
+    """A legacy session suffix cannot authorize an unrelated revoked ticket."""
+
+    service, store, control = make_custom_service(
+        MemoryStore(), adapter=FakeGuacamoleAdapter()
+    )
+    lease_id, reference = issue(service)
+    first = service.redeem(
+        launch_reference=reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=first.ticket, browser_cookie=first.browser_session)
+    second = service.redeem(
+        launch_reference=reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=second.ticket, browser_cookie=second.browser_session)
+
+    tunnel = f"legacy-session|ticket={digest(second.ticket)}"
+    disconnect = service.extension_event(
+        raw_ticket=first.ticket,
+        browser_session=first.browser_session,
+        event_type="disconnect",
+        guacamole_session_id=tunnel,
+        disconnect_reason="server",
+    )
+    store.events[disconnect.event_key].predecessor_key = (
+        f"connect-pending|{lease_id}|{tunnel}"
+    )
+    store.revoke_ticket(digest(second.ticket))
+
+    worker = EventWorker(service.settings, store, control)
+    assert worker.run_once() is None
+    assert store.events[disconnect.event_key].predecessor_key is not None
 
 
 def test_event_payload_conflict_preserves_existing_event_state() -> None:

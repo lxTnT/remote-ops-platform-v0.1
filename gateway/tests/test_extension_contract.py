@@ -1737,6 +1737,105 @@ def test_sql_legacy_pipe_marker_allows_delayed_connect(tmp_path) -> None:
         store.engine.dispose()
 
 
+def test_sql_legacy_session_ticket_suffix_is_not_mistaken_for_ticket_binding(tmp_path) -> None:
+    """A legacy session suffix cannot authorize an unrelated revoked ticket."""
+
+    database_url = (
+        f"sqlite+pysqlite:///{(tmp_path / 'gateway-legacy-ticket-suffix.db').as_posix()}"
+    )
+    store = SqlAlchemyStore(database_url)
+    store.initialize_schema()
+    service, _store = make_extension_service(store, database_url=database_url)
+    lease_id = uuid4()
+    launch_reference = f"remote-launch:{uuid4()}"
+    service.issue_launch(
+        connection_id="workspace-connection-sql-legacy-ticket-suffix",
+        lease_id=lease_id,
+        launch_reference=launch_reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        catalog_digest=CATALOG_DIGEST,
+    )
+    first_redirect = service.redeem(
+        launch_reference=launch_reference, attempt_id=uuid4(), origin="https://ops.test"
+    )
+    service.consume_ticket(
+        raw_ticket=first_redirect.ticket, browser_cookie=first_redirect.browser_session
+    )
+    second_redirect = service.redeem(
+        launch_reference=launch_reference, attempt_id=uuid4(), origin="https://ops.test"
+    )
+    service.consume_ticket(
+        raw_ticket=second_redirect.ticket, browser_cookie=second_redirect.browser_session
+    )
+
+    tunnel = f"legacy-session|ticket={digest(second_redirect.ticket)}"
+    disconnect = service.extension_event(
+        raw_ticket=first_redirect.ticket,
+        browser_session=first_redirect.browser_session,
+        event_type="disconnect",
+        guacamole_session_id=tunnel,
+        disconnect_reason="server",
+    )
+    with store.sessions() as session:
+        row = session.scalar(select(EventRow).where(EventRow.event_key == disconnect.event_key))
+        assert row is not None
+        row.predecessor_key = f"connect-pending|{lease_id}|{tunnel}"
+        session.commit()
+    store.revoke_ticket(digest(second_redirect.ticket))
+
+    try:
+        worker = EventWorker(service.settings, store, service.control)
+        assert worker.run_once() is None
+        persisted = store.find_event(disconnect.event_key)
+        assert persisted is not None
+        assert persisted.predecessor_key is not None
+    finally:
+        store.engine.dispose()
+
+
+def test_sql_pending_connect_marker_bounds_utf8_session_length(tmp_path) -> None:
+    """The persisted marker stays below the MySQL predecessor column limit."""
+
+    database_url = f"sqlite+pysqlite:///{(tmp_path / 'gateway-marker-length.db').as_posix()}"
+    store = SqlAlchemyStore(database_url)
+    store.initialize_schema()
+    service, _store = make_extension_service(store, database_url=database_url)
+    lease_id = uuid4()
+    launch_reference = f"remote-launch:{uuid4()}"
+    service.issue_launch(
+        connection_id="workspace-connection-sql-marker-length",
+        lease_id=lease_id,
+        launch_reference=launch_reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        catalog_digest=CATALOG_DIGEST,
+    )
+    redirect = service.redeem(
+        launch_reference=launch_reference, attempt_id=uuid4(), origin="https://ops.test"
+    )
+    service.consume_ticket(
+        raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session
+    )
+    tunnel = "中" * 255
+    disconnect = service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="disconnect",
+        guacamole_session_id=tunnel,
+        disconnect_reason="server",
+    )
+
+    try:
+        assert disconnect.predecessor_key is not None
+        assert len(disconnect.predecessor_key.encode("utf-8")) < 768
+        assert "中" not in disconnect.predecessor_key
+        with store.sessions() as session:
+            row = session.scalar(select(EventRow).where(EventRow.event_key == disconnect.event_key))
+            assert row is not None
+            assert row.predecessor_key == disconnect.predecessor_key
+    finally:
+        store.engine.dispose()
+
+
 def test_extension_disconnect_uses_the_same_ticket_mapping_and_deduplicates() -> None:
     service, _store, _control, _lease_id, launch_reference = _issued_service()
     redirect = service.redeem(

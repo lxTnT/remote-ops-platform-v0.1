@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import hashlib
 import threading
 from collections.abc import Iterable
@@ -48,61 +47,84 @@ def pending_connect_key(
 ) -> str:
     """Stable predecessor marker used when disconnect arrives first.
 
-    The versioned payload encodes the tunnel identifier so a ``|`` in a
-    Guacamole session ID cannot change the marker's field boundaries.  The
-    digest of the exact browser ticket is kept in this internal marker rather
-    than the event body, so it survives an outbox restart without being sent
-    to the control API.
+    New rows retain only a fixed-size digest of the tunnel identifier, so a
+    long UTF-8 Guacamole session ID cannot overflow ``EventRow.predecessor_key``
+    or change marker field boundaries.  The digest of the exact browser ticket
+    is kept in this internal marker rather than the event body, so it survives
+    an outbox restart without being sent to the control API.  Claimers must
+    supply the event's persisted session ID to prove the digest before using
+    the marker as a predecessor identity.
     """
 
-    encoded_session = base64.urlsafe_b64encode(
-        guacamole_session_id.encode("utf-8")
-    ).decode("ascii").rstrip("=")
-    marker = f"connect-pending-v2|{lease_id}|{encoded_session}"
+    session_digest = hashlib.sha256(guacamole_session_id.encode("utf-8")).hexdigest()
+    marker = f"connect-pending-v3|{lease_id}|session-sha256={session_digest}"
     return f"{marker}|ticket={ticket_digest}" if ticket_digest else marker
 
 
-def parse_pending_connect_key(value: str) -> tuple[UUID, str, str | None] | None:
-    """Parse versioned and legacy pending-connect markers.
+def parse_pending_connect_key(
+    value: str,
+    *,
+    guacamole_session_id: str | None = None,
+) -> tuple[UUID, str, str | None] | None:
+    """Parse pending-connect markers with an exact session identity anchor.
 
-    The legacy form is parsed with a fixed two-delimiter split so old rows
-    whose raw tunnel identifier contains ``|`` remain readable.  The v2 form
-    uses URL-safe base64 and a version prefix to keep new rows unambiguous.
+    The v3 form stores only a SHA-256 session digest.  It is intentionally
+    unusable without the event row's exact session ID; the caller must provide
+    that ID so a digest cannot be substituted for an unrelated tunnel.
+
+    Legacy rows are anchored against the complete persisted session string
+    before an optional ticket suffix is considered.  This avoids interpreting
+    a legitimate session ending in ``|ticket=<digest>`` as a ticket-bound
+    marker.  Without an anchor, legacy rows containing a ticket-looking
+    suffix fail closed because their identity cannot be proven.
     """
 
-    if value.startswith("connect-pending-v2|"):
+    if value.startswith("connect-pending-v3|"):
         parts = value.split("|", 3)
-        if len(parts) not in {3, 4} or parts[0] != "connect-pending-v2":
+        if len(parts) not in {3, 4} or parts[0] != "connect-pending-v3":
             return None
-        encoded_session = parts[2]
-        if not encoded_session or any(
-            character not in "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_"
-            for character in encoded_session
+        raw_session_digest = parts[2]
+        prefix = "session-sha256="
+        if not raw_session_digest.startswith(prefix):
+            return None
+        session_digest = raw_session_digest[len(prefix) :]
+        if len(session_digest) != 64 or any(
+            character not in "0123456789abcdef" for character in session_digest
         ):
             return None
-        try:
-            session_id = base64.urlsafe_b64decode(
-                encoded_session + "=" * (-len(encoded_session) % 4)
-            ).decode("utf-8")
-        except (ValueError, UnicodeDecodeError):
+        if guacamole_session_id is None or _session_digest(guacamole_session_id) != session_digest:
             return None
         ticket_digest = _parse_ticket_marker(parts[3] if len(parts) == 4 else None)
         if len(parts) == 4 and ticket_digest is None:
             return None
+        session_id = guacamole_session_id
     elif value.startswith("connect-pending|"):
         parts = value.split("|", 2)
         if len(parts) != 3 or parts[0] != "connect-pending":
             return None
-        legacy_identity = _split_legacy_session_and_ticket(parts[2])
-        if legacy_identity is None:
-            return None
-        session_id, ticket_digest = legacy_identity
+        session_id = parts[2]
+        ticket_digest = None
     else:
         return None
     try:
         lease_id = UUID(parts[1])
     except (ValueError, IndexError):
         return None
+    if value.startswith("connect-pending|"):
+        assert session_id is not None
+        if guacamole_session_id is not None:
+            legacy_base = f"connect-pending|{lease_id}|{guacamole_session_id}"
+            if value == legacy_base:
+                return lease_id, guacamole_session_id, None
+            ticket_prefix = f"{legacy_base}|"
+            if not value.startswith(ticket_prefix):
+                return None
+            ticket_digest = _parse_ticket_marker(value[len(legacy_base) + 1 :])
+            if ticket_digest is None:
+                return None
+            return lease_id, guacamole_session_id, ticket_digest
+        if "|ticket=" in session_id:
+            return None
     return lease_id, session_id, ticket_digest
 
 
@@ -117,19 +139,12 @@ def _parse_ticket_marker(value: str | None) -> str | None:
     return ticket_digest
 
 
-def _split_legacy_session_and_ticket(value: str) -> tuple[str, str | None] | None:
-    marker = "|ticket="
-    if marker not in value:
-        return value, None
-    session_id, raw_ticket_digest = value.rsplit(marker, 1)
-    ticket_digest = _parse_ticket_marker(f"ticket={raw_ticket_digest}")
-    if ticket_digest is None:
-        return None
-    return session_id, ticket_digest
+def _session_digest(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 def is_pending_connect_key(value: str) -> bool:
-    return value.startswith(("connect-pending|", "connect-pending-v2|"))
+    return value.startswith(("connect-pending|", "connect-pending-v3|"))
 
 
 @dataclass
@@ -716,7 +731,10 @@ class MemoryStore:
                     continue
                 if event.predecessor_key:
                     if is_pending_connect_key(event.predecessor_key):
-                        pending_identity = parse_pending_connect_key(event.predecessor_key)
+                        pending_identity = parse_pending_connect_key(
+                            event.predecessor_key,
+                            guacamole_session_id=event.guacamole_session_id,
+                        )
                         predecessor: OutboxEvent | None = None
                         if pending_identity is not None:
                             pending_lease_id, session_id, ticket_digest = pending_identity

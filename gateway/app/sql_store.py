@@ -1143,7 +1143,10 @@ class SqlAlchemyStore:
                     ticket_digest: str | None = None
                     pending_identity: tuple[UUID, str, str | None] | None = None
                     if is_pending_connect_key(row.predecessor_key):
-                        pending_identity = parse_pending_connect_key(row.predecessor_key)
+                        pending_identity = parse_pending_connect_key(
+                            row.predecessor_key,
+                            guacamole_session_id=row.guacamole_session_id,
+                        )
                         if pending_identity is None:
                             predecessor = None
                         else:
