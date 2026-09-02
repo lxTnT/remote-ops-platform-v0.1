@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import type { PlatformApi } from '@/api/platform'
+import { ApiError, type PlatformApi } from '@/api/platform'
 
 import HospitalDetail from './HospitalDetail.vue'
 
@@ -362,6 +362,282 @@ describe('HospitalDetail', () => {
     expect(
       wrapper.get('[data-testid="environment-availability-code"]').text(),
     ).toBe('状态码：VM_EXTERNAL_STATUS_UNSAFE')
+  })
+
+  it('opens the request modal when application-time refresh is required', async () => {
+    const getHospital = vi.fn().mockResolvedValue({
+      ...operatorHospital,
+      remote_environments: [
+        {
+          ...operatorHospital.remote_environments[0],
+          computed_state: 'UNAVAILABLE' as const,
+          requestable: false,
+          availability_error_code: 'VM_EXTERNAL_STATUS_UNSAFE',
+          availability_message: '工作空间状态待确认，请稍后重试。',
+        },
+      ],
+    })
+    const wrapper = mount(HospitalDetail, {
+      props: {
+        api: apiWith(getHospital),
+        user: operator,
+        id: operatorHospital.id,
+      },
+    })
+    await flushPromises()
+
+    const button = wrapper.get('button.primary-button')
+    expect(button.attributes('disabled')).toBeUndefined()
+    expect(button.text()).toContain('申请时自动刷新状态')
+
+    await button.trigger('click')
+    expect(wrapper.find('.workspace-request-modal').exists()).toBe(true)
+  })
+
+  it('keeps the request disabled when the workspace VM is offline', async () => {
+    const getHospital = vi.fn().mockResolvedValue({
+      ...operatorHospital,
+      remote_environments: [
+        {
+          ...operatorHospital.remote_environments[0],
+          computed_state: 'UNAVAILABLE' as const,
+          requestable: false,
+          availability_error_code: 'VM_OFFLINE',
+          availability_message: '当前工作空间暂不可用，请稍后重试。',
+        },
+      ],
+    })
+    const wrapper = mount(HospitalDetail, {
+      props: {
+        api: apiWith(getHospital),
+        user: operator,
+        id: operatorHospital.id,
+      },
+    })
+    await flushPromises()
+
+    const button = wrapper.get('button.primary-button')
+    expect(button.attributes('disabled')).toBeDefined()
+    expect(button.text()).toBe('暂不可用')
+    expect(wrapper.find('.workspace-request-modal').exists()).toBe(false)
+  })
+
+  it('keeps the request disabled when the workspace is busy', async () => {
+    const getHospital = vi.fn().mockResolvedValue({
+      ...operatorHospital,
+      remote_environments: [
+        {
+          ...operatorHospital.remote_environments[0],
+          computed_state: 'UNAVAILABLE' as const,
+          requestable: false,
+          availability_error_code: 'WORKSPACE_BUSY',
+          availability_message: '当前没有可用工作空间，请稍后重试。',
+        },
+      ],
+    })
+    const wrapper = mount(HospitalDetail, {
+      props: {
+        api: apiWith(getHospital),
+        user: operator,
+        id: operatorHospital.id,
+      },
+    })
+    await flushPromises()
+
+    const button = wrapper.get('button.primary-button')
+    expect(button.attributes('disabled')).toBeDefined()
+    expect(wrapper.find('.workspace-request-modal').exists()).toBe(false)
+  })
+
+  it('keeps disabled environments closed even when their external state is unsafe', async () => {
+    const getHospital = vi.fn().mockResolvedValue({
+      ...operatorHospital,
+      remote_environments: [
+        {
+          ...operatorHospital.remote_environments[0],
+          status: 'DISABLED' as const,
+          computed_state: 'UNAVAILABLE' as const,
+          requestable: false,
+          availability_error_code: 'VM_EXTERNAL_STATUS_UNSAFE',
+        },
+      ],
+    })
+    const wrapper = mount(HospitalDetail, {
+      props: {
+        api: apiWith(getHospital),
+        user: operator,
+        id: operatorHospital.id,
+      },
+    })
+    await flushPromises()
+
+    const button = wrapper.get('button.primary-button')
+    expect(button.attributes('disabled')).toBeDefined()
+    expect(button.text()).toBe('暂不可用')
+    expect(wrapper.find('.workspace-request-modal').exists()).toBe(false)
+  })
+
+  it.each([
+    {
+      scenario: 'configuration errors',
+      workspacePolicy: 'DEDICATED' as const,
+      errorCode: 'WORKSPACE_INCOMPATIBLE',
+      message: '当前工作空间配置暂不可用，请联系管理员。',
+    },
+    {
+      scenario: 'a shared pool without a safe member',
+      workspacePolicy: 'POOL' as const,
+      errorCode: 'WORKSPACE_POOL_COMPATIBILITY_UNAVAILABLE',
+      message: '当前共享池配置暂不可用，请联系管理员。',
+    },
+  ])(
+    'keeps the request disabled for $scenario',
+    async ({ workspacePolicy, errorCode, message }) => {
+      const getHospital = vi.fn().mockResolvedValue({
+        ...operatorHospital,
+        remote_environments: [
+          {
+            ...operatorHospital.remote_environments[0],
+            workspace_policy: workspacePolicy,
+            computed_state: 'CONFIGURATION_ERROR' as const,
+            requestable: false,
+            availability_error_code: errorCode,
+            availability_message: message,
+          },
+        ],
+      })
+      const wrapper = mount(HospitalDetail, {
+        props: {
+          api: apiWith(getHospital),
+          user: operator,
+          id: operatorHospital.id,
+        },
+      })
+      await flushPromises()
+
+      const button = wrapper.get('button.primary-button')
+      expect(button.attributes('disabled')).toBeDefined()
+      expect(wrapper.find('.workspace-request-modal').exists()).toBe(false)
+    },
+  )
+
+  it('keeps requestable environments available for the existing request flow', async () => {
+    const getHospital = vi.fn().mockResolvedValue(operatorHospital)
+    const wrapper = mount(HospitalDetail, {
+      props: {
+        api: apiWith(getHospital),
+        user: operator,
+        id: operatorHospital.id,
+      },
+    })
+    await flushPromises()
+
+    const button = wrapper.get('button.primary-button')
+    expect(button.attributes('disabled')).toBeUndefined()
+    expect(button.text()).toBe('申请工作空间')
+  })
+
+  it.each([
+    {
+      scenario: 'an unknown availability error',
+      availability_error_code: 'UNRECOGNIZED_AVAILABILITY_ERROR',
+    },
+    {
+      scenario: 'a missing availability error contract',
+      availability_error_code: null,
+    },
+  ])(
+    'fails closed for $scenario even when computed state is UNAVAILABLE',
+    async ({ availability_error_code }) => {
+      const getHospital = vi.fn().mockResolvedValue({
+        ...operatorHospital,
+        remote_environments: [
+          {
+            ...operatorHospital.remote_environments[0],
+            computed_state: 'UNAVAILABLE' as const,
+            requestable: false,
+            availability_error_code,
+          },
+        ],
+      })
+      const wrapper = mount(HospitalDetail, {
+        props: {
+          api: apiWith(getHospital),
+          user: operator,
+          id: operatorHospital.id,
+        },
+      })
+      await flushPromises()
+
+      const button = wrapper.get('button.primary-button')
+      expect(button.attributes('disabled')).toBeDefined()
+      expect(wrapper.find('.workspace-request-modal').exists()).toBe(false)
+    },
+  )
+
+  it('fails closed when the backend omits the requestability contract', async () => {
+    const getHospital = vi.fn().mockResolvedValue({
+      ...operatorHospital,
+      remote_environments: [
+        {
+          ...operatorHospital.remote_environments[0],
+          computed_state: 'UNAVAILABLE' as const,
+          requestable: undefined,
+        },
+      ],
+    })
+    const wrapper = mount(HospitalDetail, {
+      props: {
+        api: apiWith(getHospital),
+        user: operator,
+        id: operatorHospital.id,
+      },
+    })
+    await flushPromises()
+
+    const button = wrapper.get('button.primary-button')
+    expect(button.attributes('disabled')).toBeDefined()
+    expect(button.text()).toBe('状态待确认')
+    expect(wrapper.find('.workspace-request-modal').exists()).toBe(false)
+  })
+
+  it('keeps an application-time refresh 409 visible without claiming success', async () => {
+    const getHospital = vi.fn().mockResolvedValue({
+      ...operatorHospital,
+      remote_environments: [
+        {
+          ...operatorHospital.remote_environments[0],
+          computed_state: 'UNAVAILABLE' as const,
+          requestable: false,
+          availability_error_code: 'VM_EXTERNAL_STATUS_UNSAFE',
+          availability_message: '工作空间状态待确认，请稍后重试。',
+        },
+      ],
+    })
+    const api = apiWith(getHospital)
+    const acquireLease = vi
+      .fn()
+      .mockRejectedValue(
+        new ApiError(409, 'VM_EXTERNAL_STATUS_UNSAFE', 'unsafe'),
+      )
+    api.acquireLease = acquireLease
+    const wrapper = mount(HospitalDetail, {
+      props: { api, user: operator, id: operatorHospital.id },
+    })
+    await flushPromises()
+
+    await wrapper.get('button.primary-button').trigger('click')
+    await wrapper.get('textarea').setValue('脱敏验证')
+    await wrapper.get('.workspace-request-modal form').trigger('submit')
+    await flushPromises()
+
+    expect(acquireLease).toHaveBeenCalledOnce()
+    expect(wrapper.find('.workspace-request-modal').exists()).toBe(true)
+    expect(
+      wrapper.get('[data-testid="workspace-connection-failure"]').text(),
+    ).toBe('工作空间外部状态未通过安全检查，暂时无法申请。')
+    expect(api.openBrowserHandoff).not.toHaveBeenCalled()
+    expect(wrapper.text()).not.toContain('工作空间已在新标签页打开')
   })
 
   it('does not send hospital_id when updating an existing environment', async () => {

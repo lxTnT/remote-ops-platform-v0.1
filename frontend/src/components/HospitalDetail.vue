@@ -64,7 +64,7 @@ let detailMutationRevision = 0
 let mounted = false
 
 type WorkspaceAvailability =
-  'loading' | 'available' | 'busy' | 'offline' | 'unknown'
+  'loading' | 'available' | 'refreshable' | 'busy' | 'offline' | 'unknown'
 
 type RemoteEnvironmentForm = Omit<RemoteEnvironmentInput, 'hospital_id'>
 
@@ -100,6 +100,7 @@ const statusLabels: Record<RemoteEnvironmentStatus, string> = {
 const availabilityLabels: Record<WorkspaceAvailability, string> = {
   loading: '检查工作空间…',
   available: '可申请',
+  refreshable: '申请工作空间（申请时自动刷新状态）',
   busy: '当前占用',
   offline: '暂不可用',
   unknown: '状态待确认',
@@ -136,6 +137,12 @@ function environmentAvailability(
 ): WorkspaceAvailability {
   if (environment.requestable === true) return 'available'
   if (environment.requestable === false) {
+    if (
+      environment.status === 'ENABLED' &&
+      environment.availability_error_code === 'VM_EXTERNAL_STATUS_UNSAFE'
+    ) {
+      return 'refreshable'
+    }
     return environment.computed_state === 'CONFIGURATION_ERROR'
       ? 'unknown'
       : 'offline'
@@ -652,9 +659,7 @@ onBeforeUnmount(() => {
                 </div>
                 <div>
                   <dt>文件中转</dt>
-                  <dd
-                    data-testid="environment-file-transfer-policy"
-                  >
+                  <dd data-testid="environment-file-transfer-policy">
                     {{
                       transferPolicyLabel(
                         environment.file_upload_enabled,
@@ -673,7 +678,9 @@ onBeforeUnmount(() => {
                   type="button"
                   :disabled="
                     environment.status !== 'ENABLED' ||
-                    availability[environment.id] !== 'available'
+                    !['available', 'refreshable'].includes(
+                      availability[environment.id] || 'unknown',
+                    )
                   "
                   @click="openRequest(environment, $event)"
                 >
