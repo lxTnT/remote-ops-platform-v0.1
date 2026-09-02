@@ -1,7 +1,7 @@
 # 项目路线图
 
-更新时间：2026-09-02
-项目阶段：Phase 3 FE-012 公司阻断收口 — v0.9.0-r1 COMPANY_FAIL，FE012-09 任务书已冻结、实现待开始，FE-010 延期
+更新时间：2026-09-03
+项目阶段：Phase 3 FE-012 发布再冻结准备 — FE012-09 本机实现/双轴审查/主线集成完成，v0.9.0-r2 PACKAGE_PENDING，FE-010 延期
 
 ## 总体目标
 
@@ -143,9 +143,10 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
 - `v0.9.0-r1` 已完成精确组包并进入公司干净基线累计验收；部署、浏览器、资源、到期和复用矩阵通过，
   但 transfer-status HTTP 模型错配使文件传输整体 BLOCKED，terminal disconnect 丢失造成释放死锁，
   因此校准为 `COMPANY_FAIL / PACKAGE_SUPERSEDED`。
-- 下一顺序固定为：FE012-09 单一原子修复 → HTTP/MySQL/Java 真实 seam 与全量门禁 → Spec/Standards 双轴
-  审查 → 主线集成 → 重新冻结并生成唯一 `v0.9.0-r2` → 公司受影响矩阵与 rollback/redeploy 补验。r2
-  生成前不关闭 FE012 风险或标记 Phase 3 完成。
+- FE012-09 已完成单一原子修复、HTTP/MySQL/Java 真实 seam 与全量门禁、五轮 Spec/Standards 收敛复审及
+  主线集成；最终双轴为 `P0=0 / P1=0 / P2=0`。
+- 下一顺序固定为：更新冻结输入 → 从新的 clean `main` SHA 生成唯一 `v0.9.0-r2` → 公司受影响矩阵与
+  rollback/redeploy 补验。r2 生成前不关闭 FE012 风险或标记 Phase 3 完成。
 
 ## 阶段控制原则
 

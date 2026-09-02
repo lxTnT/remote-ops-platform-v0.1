@@ -307,15 +307,15 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
 
 ## 2026-09-02：FE-012 v0.9.0-r1 公司阻断
 
-- **R-106 / OPEN / P1 / FILE_TRANSFER_RUNTIME_WIRING / RELEASE_BLOCKING**：正式 Gateway HTTP adapter
+- **R-106 / MITIGATED_LOCAL / P1 / FILE_TRANSFER_RUNTIME_WIRING / COMPANY_PENDING**：正式 Gateway HTTP adapter
   把 `TransferStatusResponse` 基类实例直接校验为 `ExtensionTransferStatusResponse` 子类，Pydantic v2 返回
   ValidationError/500；service-only 测试未穿过真实 route，导致本机假绿和现场 `STATUS_UNAVAILABLE` 洪泛，
-  文件传输整体不可用。FE-012-09 必须增加 route-level 回归并恢复原生上传/下载与审计，公司复验前保持阻断。
-- **R-107 / OPEN / P1 / TERMINAL_EVENT_DURABILITY / RELEASE_BLOCKING**：terminal disconnect 在 revoked
+  文件传输整体不可用。FE-012-09 已增加真实 route 回归并完成本机修复；公司 r2 复验前不关闭风险。
+- **R-107 / MITIGATED_LOCAL / P1 / TERMINAL_EVENT_DURABILITY / COMPANY_PENDING**：terminal disconnect 在 revoked
   predecessor 缺失或 MySQL advisory lock 冲突时以永久 409 丢失，Java close 事件没有相应可靠重试，backend
   缺少 `disconnected_at` 后持续卡 `RELEASING`/`IN_USE`，实例无法安全复用。修复只能对已认证、同
   launch/lease/tunnel 的 disconnect 建立 durable/retryable 路径；cross-lease、旧票新 connect、payload conflict
-  和真实 witness 门禁不得放宽。
-- **R-108 / OPEN / P3 / REVOKE_REASON_DRIFT**：backend 产生 `NEW_SESSION_AFTER_DISCONNECT` housekeeping
+  和真实 witness 门禁不得放宽。精确身份、终态围栏、MySQL/Java 有界重试已本机闭环，公司 r2 仍待验证。
+- **R-108 / MITIGATED_LOCAL / P3 / REVOKE_REASON_DRIFT / COMPANY_PENDING**：backend 产生 `NEW_SESSION_AFTER_DISCONNECT` housekeeping
   revoke，Gateway reason 枚举拒绝并形成永久死信。它不属于 current release generation，不阻断已验证的当前
-  释放，但会积累陈旧 launch 和运维噪声；FE-012-09 对齐有限枚举并保留 wrong lease/reference 负向门禁。
+  释放，但会积累陈旧 launch 和运维噪声；FE-012-09 已对齐版本化有限枚举并保留 wrong lease/reference 负向门禁，公司 r2 待验证。

@@ -1,9 +1,9 @@
 # 项目状态
 
-更新时间：2026-09-02
-总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-08_LOCAL_IMPLEMENTED_REVIEW_PASS / FE012-09_SCOPE_FROZEN / v0.9.0-r1_COMPANY_FAIL / PACKAGE_SUPERSEDED
-当前阶段：FE-012 正式包公司阻断收口；FE-012-09 任务书已冻结、实现未开始；FE-010 继续 deferred / POC_BLOCKED
-健康度：红色（v0.9.0-r1 公司干净基线确认文件传输整体不可用和 terminal disconnect 丢失导致释放死锁；修复、双轴审查、重新冻结和公司补验前禁止试用发布）
+更新时间：2026-09-03
+总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-09_LOCAL_IMPLEMENTED_REVIEW_PASS / MAIN_INTEGRATED / PACKAGE_PENDING / COMPANY_PENDING
+当前阶段：FE-012 正式包公司阻断已完成本机修复与主线集成，下一步重新冻结并生成唯一 v0.9.0-r2；FE-010 继续 deferred / POC_BLOCKED
+健康度：黄色（v0.9.0-r1 仍为 COMPANY_FAIL/PACKAGE_SUPERSEDED；本机阻断修复和双轴审查已完成，但新包及公司真实矩阵尚未验证）
 
 FE-012 已按 D-089/ADR-0066 冻结为下一个累计试用包：管理员资源配置闭环、页面状态新鲜度、
 DISCONNECTED 重连前按需 Proxmox 刷新、活动 RDP 到期自动受控撤销、安全完成后自动复用，以及
@@ -157,8 +157,13 @@ rollback/redeploy 仍为后续硬门禁。
 - `docs/tasks/FE-012-09-v0.9.0-r1公司阻断修复与终态事件可靠性收口.md` 已冻结：统一修复 transfer-status
   route、terminal event durable intake/lock retry 和 revoke reason；FE-012-08 只作携带回归。不得宽泛放开
   revoked/cross-lease 门禁，不得伪造 disconnect witness。
-- 当前只生成任务书和台账，未安排实现、未生成 `v0.9.0-r2`。公司回传 `CURRENT-VALIDATION.md` 仍需把正式
-  包当前状态置顶，并将有两个 P1 的发布结论从泛化 `PENDING` 校准为 `COMPANY_FAIL/PACKAGE_SUPERSEDED`。
+- FE012-09 已于 2026-09-03 完成本机实现、五轮收敛复审和主线集成，代码 HEAD `462cbd7`。HTTP route、
+  terminal disconnect 精确身份/终态围栏、MySQL lock retry、Java 有界重试与 reason 合同均已闭环；最终
+  Spec/Standards 为 `P0=0 / P1=0 / P2=0`。
+- 本机 Gateway `144 passed, 5 skipped`、backend `369 passed, 14 skipped`、前端 `155 passed`，Java 两个
+  profile 与 MySQL 8.4 真实门禁 PASS。全仓静态检查仅保留固定点已有历史债，受影响文件无新增问题。
+- 尚未生成 `v0.9.0-r2`；r1 继续 `COMPANY_FAIL/PACKAGE_SUPERSEDED`，新实现保持 `PACKAGE_PENDING /
+  COMPANY_PENDING`，不得把本机结果写成公司通过。
 
 ## 已完成
 
