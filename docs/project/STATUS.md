@@ -1,9 +1,9 @@
 # 项目状态
 
 更新时间：2026-09-02
-总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04H_POC_COMPANY_PASS / FE012-05_LOCAL_IMPLEMENTED_REVIEW_PASS / FE012-07_PACKAGE_READY / FE012-08_IMPLEMENTATION_PENDING / PACKAGE_SUPERSEDED / COMPANY_PENDING
+总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04H_POC_COMPANY_PASS / FE012-05_LOCAL_IMPLEMENTED_REVIEW_PASS / FE012-07_PACKAGE_READY / FE012-08_LOCAL_IMPLEMENTED_REVIEW_PASS / PACKAGE_SUPERSEDED / COMPANY_PENDING
 当前阶段：FE-012 试用包缺陷收口（申请前刷新前端可达性）；仅处理 FE-012-08，其他修复暂不安排；FE-010 继续 deferred / POC_BLOCKED
-健康度：黄色（FE012-08 已确认 P1 前端门禁缺陷；v0.9.0-r1 暂视为 superseded，等待单一修复任务完成、双轴审查和重新冻结；公司累计验收暂不继续）
+健康度：黄色（FE012-08 单一 P1 前端门禁修复已完成本机实现与双轴审查；v0.9.0-r1 仍为 superseded，等待重新冻结和公司补验；公司累计验收暂不继续）
 
 FE-012 已按 D-089/ADR-0066 冻结为下一个累计试用包：管理员资源配置闭环、页面状态新鲜度、
 DISCONNECTED 重连前按需 Proxmox 刷新、活动 RDP 到期自动受控撤销、安全完成后自动复用，以及
@@ -139,8 +139,12 @@ rollback/redeploy 仍为后续硬门禁。
 - 修复范围已冻结为单一前端门禁任务 `docs/tasks/FE-012-08-申请前刷新前端门禁修复.md`：仅允许该
   可重试外部状态打开现有申请弹窗，其他配置错误、离线、占用和未知状态继续 fail-closed；不修改后端
   刷新语义，不安排其他优化。
-- `FE-012-remote-ops-v0.9.0-r1.zip` 在该 P1 缺陷修复完成并重新冻结前标记为 `PACKAGE_SUPERSEDED`；
-  修复交接、双轴审查、重新组包和公司补验均待后续单独完成。
+- FE012-08 已由本地 `main` 提交 `b4ae5f4` 完成：仅在 `ENABLED + VM_EXTERNAL_STATUS_UNSAFE` 时将医院详情页
+  申请按钮置为可点击并提示“申请时自动刷新状态”；配置错误、离线、占用、停用和未知状态继续禁用，后端
+  409/fail-closed 语义未变。定向/全量前端测试、类型检查、Lint 和目标文件格式检查通过；全仓格式检查仍有
+  4 个既有未触碰文件的基线问题。
+- `FE-012-remote-ops-v0.9.0-r1.zip` 在重新冻结前仍为 `PACKAGE_SUPERSEDED`；本轮不生成 ZIP/JAR/镜像，
+  不安排其他修复，公司补验保持 `PENDING`。
 
 ## 已完成
 
