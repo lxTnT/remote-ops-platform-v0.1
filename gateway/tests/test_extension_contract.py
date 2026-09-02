@@ -1317,7 +1317,8 @@ def test_sql_disconnect_queued_before_revoke_reaches_worker_without_connect(tmp_
         disconnect_reason="server",
     )
     assert disconnect.predecessor_key == (
-        f"connect-pending|{lease_id}|sql-queued-before-revoke"
+        f"connect-pending|{lease_id}|sql-queued-before-revoke|"
+        f"ticket={digest(redirect.ticket)}"
     )
 
     service.revoke_launch(
@@ -1372,7 +1373,8 @@ def test_sql_disconnect_queued_before_ticket_revoke_reaches_worker_without_conne
         disconnect_reason="server",
     )
     assert disconnect.predecessor_key == (
-        f"connect-pending|{lease_id}|sql-queued-before-ticket-revoke"
+        f"connect-pending|{lease_id}|sql-queued-before-ticket-revoke|"
+        f"ticket={digest(redirect.ticket)}"
     )
 
     store.revoke_ticket(digest(redirect.ticket))
@@ -1457,8 +1459,123 @@ def test_sql_ticket_revoke_does_not_cross_lease_for_predecessor_bypass(tmp_path)
         persisted = store.find_event(disconnect.event_key)
         assert persisted is not None
         assert persisted.predecessor_key == (
-            f"connect-pending|{lease_id}|sql-cross-lease-ticket"
+            f"connect-pending|{lease_id}|sql-cross-lease-ticket|"
+            f"ticket={digest(redirect.ticket)}"
         )
+    finally:
+        store.engine.dispose()
+
+
+def test_sql_ticket_revoke_only_fences_the_exact_disconnect_ticket(tmp_path) -> None:
+    """SQL ordering must not use another ticket from the same launch."""
+
+    database_url = f"sqlite+pysqlite:///{(tmp_path / 'gateway-ticket-identity.db').as_posix()}"
+    store = SqlAlchemyStore(database_url)
+    store.initialize_schema()
+    service, _store = make_extension_service(store, database_url=database_url)
+    lease_id = uuid4()
+    launch_reference = f"remote-launch:{uuid4()}"
+    service.issue_launch(
+        connection_id="workspace-connection-sql-ticket-identity",
+        lease_id=lease_id,
+        launch_reference=launch_reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        catalog_digest=CATALOG_DIGEST,
+    )
+    first_redirect = service.redeem(
+        launch_reference=launch_reference, attempt_id=uuid4(), origin="https://ops.test"
+    )
+    service.consume_ticket(
+        raw_ticket=first_redirect.ticket, browser_cookie=first_redirect.browser_session
+    )
+    second_redirect = service.redeem(
+        launch_reference=launch_reference, attempt_id=uuid4(), origin="https://ops.test"
+    )
+    service.consume_ticket(
+        raw_ticket=second_redirect.ticket, browser_cookie=second_redirect.browser_session
+    )
+
+    store.revoke_ticket(digest(first_redirect.ticket))
+    disconnect = service.extension_event(
+        raw_ticket=second_redirect.ticket,
+        browser_session=second_redirect.browser_session,
+        event_type="disconnect",
+        guacamole_session_id="sql-ticket-identity-tunnel",
+        disconnect_reason="server",
+    )
+
+    try:
+        worker = EventWorker(service.settings, store, service.control)
+        assert worker.run_once() is None
+        persisted = store.find_event(disconnect.event_key)
+        assert persisted is not None
+        assert persisted.predecessor_key is not None
+
+        store.revoke_ticket(digest(second_redirect.ticket))
+        delivered = worker.run_once()
+        assert delivered is not None
+        assert delivered.event_id == disconnect.event_id
+    finally:
+        store.engine.dispose()
+
+
+def test_sql_disconnect_idempotency_is_bound_to_launch_reference(tmp_path) -> None:
+    """SQL exact replay is per launch even when lease and tunnel are reused."""
+
+    database_url = f"sqlite+pysqlite:///{(tmp_path / 'gateway-launch-identity.db').as_posix()}"
+    store = SqlAlchemyStore(database_url)
+    store.initialize_schema()
+    service, _store = make_extension_service(store, database_url=database_url)
+    lease_id = uuid4()
+    first_reference = f"remote-launch:{uuid4()}"
+    second_reference = f"remote-launch:{uuid4()}"
+    for reference in (first_reference, second_reference):
+        service.issue_launch(
+            connection_id="workspace-connection-sql-launch-identity",
+            lease_id=lease_id,
+            launch_reference=reference,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            catalog_digest=CATALOG_DIGEST,
+        )
+    first_redirect = service.redeem(
+        launch_reference=first_reference, attempt_id=uuid4(), origin="https://ops.test"
+    )
+    second_redirect = service.redeem(
+        launch_reference=second_reference, attempt_id=uuid4(), origin="https://ops.test"
+    )
+    service.consume_ticket(
+        raw_ticket=first_redirect.ticket, browser_cookie=first_redirect.browser_session
+    )
+    service.consume_ticket(
+        raw_ticket=second_redirect.ticket, browser_cookie=second_redirect.browser_session
+    )
+
+    try:
+        first = service.extension_event(
+            raw_ticket=first_redirect.ticket,
+            browser_session=first_redirect.browser_session,
+            event_type="disconnect",
+            guacamole_session_id="sql-same-tunnel-different-launch",
+            disconnect_reason="server",
+        )
+        replay = service.extension_event(
+            raw_ticket=first_redirect.ticket,
+            browser_session=first_redirect.browser_session,
+            event_type="disconnect",
+            guacamole_session_id="sql-same-tunnel-different-launch",
+            disconnect_reason="server",
+        )
+        second = service.extension_event(
+            raw_ticket=second_redirect.ticket,
+            browser_session=second_redirect.browser_session,
+            event_type="disconnect",
+            guacamole_session_id="sql-same-tunnel-different-launch",
+            disconnect_reason="server",
+        )
+
+        assert replay.event_id == first.event_id
+        assert second.event_id != first.event_id
+        assert second.launch_reference == second_reference
     finally:
         store.engine.dispose()
 
@@ -1493,6 +1610,62 @@ def test_extension_disconnect_uses_the_same_ticket_mapping_and_deduplicates() ->
     )
     assert first.event_id == replay.event_id
     assert first.predecessor_key is not None
+
+
+def test_extension_disconnect_idempotency_is_bound_to_launch_reference() -> None:
+    """A reused tunnel id in another launch gets a distinct terminal fact."""
+
+    service, store = make_extension_service()
+    lease_id = uuid4()
+    first_reference = f"remote-launch:{uuid4()}"
+    second_reference = f"remote-launch:{uuid4()}"
+    for reference in (first_reference, second_reference):
+        service.issue_launch(
+            connection_id="workspace-connection-launch-identity",
+            lease_id=lease_id,
+            launch_reference=reference,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            catalog_digest=CATALOG_DIGEST,
+        )
+    first_redirect = service.redeem(
+        launch_reference=first_reference, attempt_id=uuid4(), origin="https://ops.test"
+    )
+    second_redirect = service.redeem(
+        launch_reference=second_reference, attempt_id=uuid4(), origin="https://ops.test"
+    )
+    service.consume_ticket(
+        raw_ticket=first_redirect.ticket, browser_cookie=first_redirect.browser_session
+    )
+    service.consume_ticket(
+        raw_ticket=second_redirect.ticket, browser_cookie=second_redirect.browser_session
+    )
+
+    first = service.extension_event(
+        raw_ticket=first_redirect.ticket,
+        browser_session=first_redirect.browser_session,
+        event_type="disconnect",
+        guacamole_session_id="same-tunnel-different-launch",
+        disconnect_reason="server",
+    )
+    replay = service.extension_event(
+        raw_ticket=first_redirect.ticket,
+        browser_session=first_redirect.browser_session,
+        event_type="disconnect",
+        guacamole_session_id="same-tunnel-different-launch",
+        disconnect_reason="server",
+    )
+    second = service.extension_event(
+        raw_ticket=second_redirect.ticket,
+        browser_session=second_redirect.browser_session,
+        event_type="disconnect",
+        guacamole_session_id="same-tunnel-different-launch",
+        disconnect_reason="server",
+    )
+
+    assert replay.event_id == first.event_id
+    assert second.event_id != first.event_id
+    assert second.launch_reference == second_reference
+    assert len(store.events) == 2
 
 
 def test_extension_event_replay_after_release_returns_existing_event() -> None:

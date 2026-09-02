@@ -29,6 +29,7 @@ from app.store import (
     LaunchState,
     OutboxEvent,
     TicketState,
+    parse_pending_connect_key,
     utcnow,
 )
 
@@ -649,15 +650,22 @@ class SqlAlchemyStore:
             session.commit()
         return changed
 
-    def find_connect_event_key(self, *, lease_id: UUID, guacamole_session_id: str) -> str | None:
+    def find_connect_event_key(
+        self,
+        *,
+        lease_id: UUID,
+        guacamole_session_id: str,
+        launch_reference: str | None = None,
+    ) -> str | None:
         with self.sessions() as session:
-            row = session.scalar(
-                select(EventRow.event_key).where(
-                    EventRow.event_type == "connect",
-                    EventRow.lease_id == lease_id,
-                    EventRow.guacamole_session_id == guacamole_session_id,
-                )
-            )
+            filters = [
+                EventRow.event_type == "connect",
+                EventRow.lease_id == lease_id,
+                EventRow.guacamole_session_id == guacamole_session_id,
+            ]
+            if launch_reference is not None:
+                filters.append(EventRow.launch_reference == launch_reference)
+            row = session.scalar(select(EventRow.event_key).where(*filters))
             return row
 
     def find_event(self, event_key: str) -> OutboxEvent | None:
@@ -890,6 +898,19 @@ class SqlAlchemyStore:
                 row = session.scalar(
                     select(EventRow).where(EventRow.event_key == item.event_key).with_for_update()
                 )
+                if row is None and item.event_type == "disconnect" and item.launch_reference:
+                    # Preserve exact replay for rows written before the
+                    # launch-scoped key was introduced.  The row's persisted
+                    # launch reference must still match; never guess from a
+                    # lease/tunnel pair alone.
+                    legacy_key = f"disconnect|{item.lease_id}|{item.guacamole_session_id}"
+                    legacy = session.scalar(
+                        select(EventRow)
+                        .where(EventRow.event_key == legacy_key)
+                        .with_for_update()
+                    )
+                    if legacy is not None and legacy.launch_reference == item.launch_reference:
+                        row = legacy
                 if row is not None:
                     if row.body_sha256 != item.body_sha256:
                         row.status = EventState.DEAD_LETTER.value
@@ -1072,18 +1093,25 @@ class SqlAlchemyStore:
             ).all()
             for row in candidates:
                 if row.predecessor_key:
+                    ticket_digest: str | None = None
                     if row.predecessor_key.startswith("connect-pending|"):
-                        _, lease_text, session_id = row.predecessor_key.split("|", 2)
-                        try:
+                        pending_identity = parse_pending_connect_key(row.predecessor_key)
+                        if pending_identity is None:
+                            predecessor = None
+                        else:
+                            pending_lease_id, session_id, ticket_digest = pending_identity
                             predecessor = session.scalar(
                                 select(EventRow.status).where(
                                     EventRow.event_type == "connect",
-                                    EventRow.lease_id == UUID(lease_text),
+                                    EventRow.lease_id == pending_lease_id,
                                     EventRow.guacamole_session_id == session_id,
+                                    *(
+                                        [EventRow.launch_reference == row.launch_reference]
+                                        if row.launch_reference
+                                        else []
+                                    ),
                                 )
                             )
-                        except ValueError:
-                            predecessor = None
                     else:
                         predecessor = session.scalar(
                             select(EventRow.status).where(EventRow.event_key == row.predecessor_key)
@@ -1097,23 +1125,26 @@ class SqlAlchemyStore:
                         )
                         == LaunchState.REVOKED.value
                     )
-                    ticket_revoked = (
-                        session.scalar(
-                            select(BrowserTicketRow.ticket_digest)
-                            .join(
-                                BrowserSessionRow,
-                                BrowserSessionRow.id == BrowserTicketRow.session_id,
+                    ticket_revoked = False
+                    if ticket_digest is not None:
+                        ticket_revoked = (
+                            session.scalar(
+                                select(BrowserTicketRow.ticket_digest)
+                                .join(
+                                    BrowserSessionRow,
+                                    BrowserSessionRow.id == BrowserTicketRow.session_id,
+                                )
+                                .where(
+                                    BrowserTicketRow.ticket_digest == ticket_digest,
+                                    BrowserTicketRow.launch_reference == row.launch_reference,
+                                    BrowserTicketRow.state == TicketState.REVOKED.value,
+                                    BrowserSessionRow.launch_reference == row.launch_reference,
+                                    BrowserSessionRow.lease_id == row.lease_id,
+                                )
+                                .limit(1)
                             )
-                            .where(
-                                BrowserTicketRow.launch_reference == row.launch_reference,
-                                BrowserTicketRow.state == TicketState.REVOKED.value,
-                                BrowserSessionRow.launch_reference == row.launch_reference,
-                                BrowserSessionRow.lease_id == row.lease_id,
-                            )
-                            .limit(1)
+                            is not None
                         )
-                        is not None
-                    )
                     if (
                         predecessor is None
                         and row.event_type == "disconnect"

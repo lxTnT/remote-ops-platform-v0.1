@@ -39,10 +39,44 @@ class EventState(str, Enum):
     CANCELLED = "CANCELLED"
 
 
-def pending_connect_key(lease_id: UUID, guacamole_session_id: str) -> str:
-    """Stable predecessor marker used when disconnect arrives first."""
+def pending_connect_key(
+    lease_id: UUID,
+    guacamole_session_id: str,
+    *,
+    ticket_digest: str | None = None,
+) -> str:
+    """Stable predecessor marker used when disconnect arrives first.
 
-    return f"connect-pending|{lease_id}|{guacamole_session_id}"
+    Extension events carry the digest of the exact browser ticket that was
+    authenticated for the close.  Keep that digest in the internal
+    predecessor marker (rather than the event body) so it survives an outbox
+    restart without being sent to the control API.  The three-part form is
+    retained for legacy/internal events that have no ticket identity.
+    """
+
+    marker = f"connect-pending|{lease_id}|{guacamole_session_id}"
+    return f"{marker}|ticket={ticket_digest}" if ticket_digest else marker
+
+
+def parse_pending_connect_key(value: str) -> tuple[UUID, str, str | None] | None:
+    """Parse both legacy and ticket-bound pending-connect markers."""
+
+    parts = value.split("|")
+    if len(parts) not in {3, 4} or parts[0] != "connect-pending":
+        return None
+    ticket_digest: str | None = None
+    if len(parts) == 4:
+        if not parts[3].startswith("ticket="):
+            return None
+        ticket_digest = parts[3][len("ticket=") :]
+        if len(ticket_digest) != 64 or any(
+            character not in "0123456789abcdef" for character in ticket_digest
+        ):
+            return None
+    try:
+        return UUID(parts[1]), parts[2], ticket_digest
+    except (ValueError, IndexError):
+        return None
 
 
 @dataclass
@@ -398,7 +432,13 @@ class MemoryStore:
                 changed += 1
         return changed
 
-    def find_connect_event_key(self, *, lease_id: UUID, guacamole_session_id: str) -> str | None:
+    def find_connect_event_key(
+        self,
+        *,
+        lease_id: UUID,
+        guacamole_session_id: str,
+        launch_reference: str | None = None,
+    ) -> str | None:
         return next(
             (
                 item.event_key
@@ -406,6 +446,7 @@ class MemoryStore:
                 if item.event_type == "connect"
                 and item.lease_id == lease_id
                 and item.guacamole_session_id == guacamole_session_id
+                and (launch_reference is None or item.launch_reference == launch_reference)
             ),
             None,
         )
@@ -513,6 +554,14 @@ class MemoryStore:
                     ).hexdigest()[:12],
                 )
             existing = self.events.get(event.event_key)
+            if existing is None and event.event_type == "disconnect" and event.launch_reference:
+                # Rows written by the pre-launch-scoped key remain replayable
+                # after upgrade, but only when their persisted launch identity
+                # proves they belong to this exact request.
+                legacy_key = f"disconnect|{event.lease_id}|{event.guacamole_session_id}"
+                legacy = self.events.get(legacy_key)
+                if legacy is not None and legacy.launch_reference == event.launch_reference:
+                    existing = legacy
             if existing is not None:
                 if existing.body_sha256 != event.body_sha256:
                     existing.status = EventState.DEAD_LETTER
@@ -594,24 +643,35 @@ class MemoryStore:
                     continue
                 if event.predecessor_key:
                     if event.predecessor_key.startswith("connect-pending|"):
-                        _, lease_text, session_id = event.predecessor_key.split("|", 2)
-                        predecessor: OutboxEvent | None = next(
-                            (
-                                item
-                                for item in self.events.values()
-                                if item.event_type == "connect"
-                                and str(item.lease_id) == lease_text
-                                and item.guacamole_session_id == session_id
-                            ),
-                            None,
-                        )
+                        pending_identity = parse_pending_connect_key(event.predecessor_key)
+                        predecessor: OutboxEvent | None = None
+                        if pending_identity is not None:
+                            pending_lease_id, session_id, ticket_digest = pending_identity
+                            predecessor = next(
+                                (
+                                    item
+                                    for item in self.events.values()
+                                    if item.event_type == "connect"
+                                    and item.lease_id == pending_lease_id
+                                    and (
+                                        not event.launch_reference
+                                        or item.launch_reference == event.launch_reference
+                                    )
+                                    and item.guacamole_session_id == session_id
+                                ),
+                                None,
+                            )
+                        else:
+                            ticket_digest = None
                         launch = self.launches.get(event.launch_reference)
                         launch_revoked = (
                             launch is not None
                             and launch.lease_id == event.lease_id
                             and launch.state == LaunchState.REVOKED
                         )
-                        ticket_revoked = self._has_revoked_ticket_for_event(event)
+                        ticket_revoked = self._has_revoked_ticket_for_event(
+                            event, ticket_digest=ticket_digest
+                        )
                         if (
                             predecessor is None
                             and event.event_type == "disconnect"
@@ -698,21 +758,20 @@ class MemoryStore:
     def all_events(self) -> Iterable[OutboxEvent]:
         return tuple(self.events.values())
 
-    def _has_revoked_ticket_for_event(self, event: OutboxEvent) -> bool:
-        """Return whether a revoked ticket belongs to this launch and lease.
+    def _has_revoked_ticket_for_event(
+        self, event: OutboxEvent, *, ticket_digest: str | None
+    ) -> bool:
+        """Return whether the exact ticket bound to the event is revoked."""
 
-        The event row intentionally does not retain a bearer ticket.  The
-        launch/session relationship is the durable association available to
-        the outbox, so require both references (including the session lease)
-        before a ticket can act as a lifecycle fence.  A ticket from another
-        launch or lease must never release this event.
-        """
-
-        return any(
-            ticket.state == TicketState.REVOKED
-            and ticket.launch_reference == event.launch_reference
-            and (session := self.sessions.get(ticket.session_id)) is not None
+        if ticket_digest is None:
+            return False
+        ticket = self.tickets.get(ticket_digest)
+        if ticket is None or ticket.state != TicketState.REVOKED:
+            return False
+        session = self.sessions.get(ticket.session_id)
+        return bool(
+            ticket.launch_reference == event.launch_reference
+            and session is not None
             and session.launch_reference == event.launch_reference
             and session.lease_id == event.lease_id
-            for ticket in self.tickets.values()
         )

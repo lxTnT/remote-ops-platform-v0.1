@@ -95,7 +95,11 @@ class GatewayStore(Protocol):
     def reap_expired_unconnected_sessions(self, *, now: datetime, grace_seconds: int) -> int: ...
 
     def find_connect_event_key(
-        self, *, lease_id: UUID, guacamole_session_id: str
+        self,
+        *,
+        lease_id: UUID,
+        guacamole_session_id: str,
+        launch_reference: str | None = None,
     ) -> str | None: ...
 
     def find_event(self, event_key: str) -> OutboxEvent | None: ...
@@ -945,7 +949,7 @@ class GatewayService:
     ) -> OutboxEvent:
         """Resolve an extension event and enqueue it durably after validation."""
 
-        _ticket, _session, launch = self._extension_context(
+        ticket, _session, launch = self._extension_context(
             raw_ticket=raw_ticket,
             browser_session=browser_session,
             allow_revoked_ticket=True,
@@ -969,6 +973,7 @@ class GatewayService:
                     disconnect_reason=disconnect_reason,
                 ),
                 launch_reference=launch.launch_reference,
+                ticket_digest=ticket.ticket_digest,
             )
         return self.store.enqueue_extension_event(event, ticket_digest=digest(raw_ticket))
 
@@ -1026,18 +1031,32 @@ class GatewayService:
         )
 
     def _disconnect_event_row(
-        self, event: DisconnectEvent, *, launch_reference: str = ""
+        self,
+        event: DisconnectEvent,
+        *,
+        launch_reference: str = "",
+        ticket_digest: str | None = None,
     ) -> OutboxEvent:
         reason = (event.disconnect_reason or "unknown").strip().lower()
         if reason not in {"client", "server", "timeout", "network", "unknown"}:
             reason = "unknown"
         payload = {**event.model_dump(mode="json"), "disconnect_reason": reason}
-        key = f"disconnect|{event.lease_id}|{event.guacamole_session_id}"
+        key = (
+            f"disconnect|{event.lease_id}|{launch_reference}|{event.guacamole_session_id}"
+            if launch_reference
+            else f"disconnect|{event.lease_id}|{event.guacamole_session_id}"
+        )
         predecessor = self.store.find_connect_event_key(
-            lease_id=event.lease_id, guacamole_session_id=event.guacamole_session_id
+            lease_id=event.lease_id,
+            guacamole_session_id=event.guacamole_session_id,
+            launch_reference=launch_reference or None,
         )
         if predecessor is None:
-            predecessor = pending_connect_key(event.lease_id, event.guacamole_session_id)
+            predecessor = pending_connect_key(
+                event.lease_id,
+                event.guacamole_session_id,
+                ticket_digest=ticket_digest,
+            )
         return OutboxEvent(
             event_id=uuid4(),
             event_key=key,

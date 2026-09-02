@@ -533,7 +533,9 @@ def test_disconnect_queued_before_revoke_does_not_wait_for_revoked_connect() -> 
         guacamole_session_id="queued-before-revoke",
         disconnect_reason="server",
     )
-    assert disconnect.predecessor_key == f"connect-pending|{lease_id}|queued-before-revoke"
+    assert disconnect.predecessor_key == (
+        f"connect-pending|{lease_id}|queued-before-revoke|ticket={digest(redirect.ticket)}"
+    )
 
     service.revoke_launch(
         launch_reference=reference,
@@ -571,7 +573,8 @@ def test_disconnect_queued_before_ticket_revoke_does_not_wait_for_connect() -> N
         disconnect_reason="server",
     )
     assert disconnect.predecessor_key == (
-        f"connect-pending|{lease_id}|queued-before-ticket-revoke"
+        f"connect-pending|{lease_id}|queued-before-ticket-revoke|"
+        f"ticket={digest(redirect.ticket)}"
     )
 
     store.revoke_ticket(digest(redirect.ticket))
@@ -584,6 +587,46 @@ def test_disconnect_queued_before_ticket_revoke_does_not_wait_for_connect() -> N
     assert delivered is not None
     assert delivered.event_type == "disconnect"
     assert store.events[disconnect.event_key].status == EventState.DELIVERED
+    assert [item["event_type"] for item in control.events] == ["disconnect"]
+
+
+def test_ticket_revoke_only_fences_the_exact_disconnect_ticket() -> None:
+    """An unrelated revoked ticket from the same launch cannot bypass ordering."""
+
+    service, store, control = make_custom_service(
+        MemoryStore(), adapter=FakeGuacamoleAdapter()
+    )
+    lease_id, reference = issue(service)
+    first = service.redeem(
+        launch_reference=reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=first.ticket, browser_cookie=first.browser_session)
+    second = service.redeem(
+        launch_reference=reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=second.ticket, browser_cookie=second.browser_session)
+
+    store.revoke_ticket(digest(first.ticket))
+    disconnect = service.extension_event(
+        raw_ticket=second.ticket,
+        browser_session=second.browser_session,
+        event_type="disconnect",
+        guacamole_session_id="ticket-identity-tunnel",
+        disconnect_reason="server",
+    )
+
+    worker = EventWorker(service.settings, store, control)
+    assert worker.run_once() is None
+    assert store.events[disconnect.event_key].predecessor_key is not None
+
+    store.revoke_ticket(digest(second.ticket))
+    delivered = worker.run_once()
+    assert delivered is not None
+    assert delivered.event_id == disconnect.event_id
     assert [item["event_type"] for item in control.events] == ["disconnect"]
 
 
