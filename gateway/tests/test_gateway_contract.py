@@ -28,11 +28,13 @@ from app.schemas import (
     ConnectEvent,
     DisconnectEvent,
     Operation,
+    RevokeReason,
     RevokeRequest,
 )
+from app.security import digest
 from app.service import EventWorker, GatewayService
 from app.sql_store import SqlAlchemyStore
-from app.store import EventState, MemoryStore
+from app.store import EventState, LaunchState, MemoryStore
 
 
 class FakeControl:
@@ -309,13 +311,25 @@ def test_revoke_reason_schema_accepts_housekeeping_and_rejects_unknown() -> None
         reason="NEW_SESSION_AFTER_DISCONNECT",
     )
     assert request.reason == "NEW_SESSION_AFTER_DISCONNECT"
-
     with pytest.raises(ValueError):
         RevokeRequest(
             lease_id=request.lease_id,
             launch_reference=request.launch_reference,
             reason="UNSAFE_REASON",
         )
+
+
+def test_gateway_revoke_reason_enum_matches_versioned_contract_fixture() -> None:
+    fixture = json.loads(
+        (Path(__file__).parents[2] / "gateway" / "contracts" / "revoke-reasons.json").read_text(
+            encoding="utf-8"
+        )
+    )
+
+    assert fixture["contract"] == "remote-ops-guacamole-revoke-reason"
+    assert fixture["version"] == "v1"
+    assert fixture["reasons"] == [reason.value for reason in RevokeReason]
+    assert len(fixture["reasons"]) == len(set(fixture["reasons"]))
 
 
 def test_expired_issued_reference_cannot_be_reused() -> None:
@@ -497,6 +511,80 @@ def test_disconnect_arriving_before_connect_waits_for_the_connect_event() -> Non
     worker.run_once()
     assert [item["event_type"] for item in control.events] == ["connect", "disconnect"]
     assert store.events[disconnect.event_key].status == EventState.DELIVERED
+
+
+def test_disconnect_queued_before_revoke_does_not_wait_for_revoked_connect() -> None:
+    """A validated close queued before revoke must still reach the worker."""
+
+    service, store, control = make_custom_service(
+        MemoryStore(), adapter=FakeGuacamoleAdapter()
+    )
+    lease_id, reference = issue(service)
+    redirect = service.redeem(
+        launch_reference=reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+    disconnect = service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="disconnect",
+        guacamole_session_id="queued-before-revoke",
+        disconnect_reason="server",
+    )
+    assert disconnect.predecessor_key == f"connect-pending|{lease_id}|queued-before-revoke"
+
+    service.revoke_launch(
+        launch_reference=reference,
+        lease_id=lease_id,
+        reason="FORCE_RELEASED",
+    )
+
+    worker = EventWorker(service.settings, store, control)
+    delivered = worker.run_once()
+
+    assert delivered is not None
+    assert delivered.event_type == "disconnect"
+    assert store.events[disconnect.event_key].status == EventState.DELIVERED
+    assert [item["event_type"] for item in control.events] == ["disconnect"]
+
+
+def test_disconnect_queued_before_ticket_revoke_does_not_wait_for_connect() -> None:
+    """A ticket-only revoke fences its already-authenticated terminal close."""
+
+    service, store, control = make_custom_service(
+        MemoryStore(), adapter=FakeGuacamoleAdapter()
+    )
+    lease_id, reference = issue(service)
+    redirect = service.redeem(
+        launch_reference=reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+    disconnect = service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="disconnect",
+        guacamole_session_id="queued-before-ticket-revoke",
+        disconnect_reason="server",
+    )
+    assert disconnect.predecessor_key == (
+        f"connect-pending|{lease_id}|queued-before-ticket-revoke"
+    )
+
+    store.revoke_ticket(digest(redirect.ticket))
+    launch = store.get_launch(reference)
+    assert launch is not None and launch.state == LaunchState.ISSUED
+
+    worker = EventWorker(service.settings, store, control)
+    delivered = worker.run_once()
+
+    assert delivered is not None
+    assert delivered.event_type == "disconnect"
+    assert store.events[disconnect.event_key].status == EventState.DELIVERED
+    assert [item["event_type"] for item in control.events] == ["disconnect"]
 
 
 def test_event_payload_conflict_preserves_existing_event_state() -> None:

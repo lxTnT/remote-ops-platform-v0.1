@@ -304,6 +304,19 @@ def test_revoke_reason_contract_includes_housekeeping_and_rejects_unknown(tmp_pa
     assert error.value.reason == GuacamoleFailureReason.MALFORMED_RESPONSE
 
 
+def test_backend_revoke_reason_enum_matches_versioned_contract_fixture() -> None:
+    fixture = json.loads(
+        (Path(__file__).parents[2] / "gateway" / "contracts" / "revoke-reasons.json").read_text(
+            encoding="utf-8"
+        )
+    )
+
+    assert fixture["contract"] == "remote-ops-guacamole-revoke-reason"
+    assert fixture["version"] == "v1"
+    assert fixture["reasons"] == [reason.value for reason in GuacamoleRevokeReason]
+    assert len(fixture["reasons"]) == len(set(fixture["reasons"]))
+
+
 def test_http_gateway_provider_maps_unexpected_transport_errors_to_unavailable(
     tmp_path: Path,
 ) -> None:

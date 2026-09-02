@@ -1,6 +1,5 @@
 package org.apache.guacamole.remoteops;
 
-import java.io.IOException;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -182,19 +181,16 @@ public final class ProductionTunnelEventListener implements Listener {
         Exception last = null;
         for (int attempt = 0; attempt < MAX_DISCONNECT_DELIVERY_ATTEMPTS; attempt++) {
             try {
-                gateway.sendEvent(ticket, browserSession, "disconnect", tunnelId, "unknown");
+                gateway.sendTerminalDisconnect(ticket, browserSession, tunnelId, "unknown");
                 return;
             }
-            catch (HttpGatewayClient.HttpStatusException exception) {
+            catch (ExtensionGateway.TerminalEventDeliveryException exception) {
                 if (!exception.isRetryable()) {
                     LOGGER.warn(
                             "REMOTE_OPS_EVENT_DELIVERY_FAILED type=disconnect "
                                     + "outcome=REJECTED reason=NON_RETRYABLE");
                     throw exception;
                 }
-                last = exception;
-            }
-            catch (IOException exception) {
                 last = exception;
             }
             catch (Exception exception) {
@@ -208,7 +204,10 @@ public final class ProductionTunnelEventListener implements Listener {
                 LOGGER.warn(
                         "REMOTE_OPS_EVENT_DELIVERY_FAILED type=disconnect "
                                 + "outcome=RETRY_EXHAUSTED");
-                throw last == null ? new IOException("terminal event delivery failed") : last;
+                throw last == null
+                        ? ExtensionGateway.TerminalEventDeliveryException.retryable(
+                                new Exception("terminal event delivery failed"))
+                        : last;
             }
             try {
                 Thread.sleep(DISCONNECT_RETRY_DELAY_MILLIS * (attempt + 1));
@@ -218,7 +217,8 @@ public final class ProductionTunnelEventListener implements Listener {
                 throw exception;
             }
         }
-        throw new IOException("terminal event delivery failed");
+        throw ExtensionGateway.TerminalEventDeliveryException.retryable(
+                new Exception("terminal event delivery failed"));
     }
 
     private void startStatusChecks(

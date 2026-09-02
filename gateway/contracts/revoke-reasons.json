@@ -1,0 +1,11 @@
+{
+  "contract": "remote-ops-guacamole-revoke-reason",
+  "version": "v1",
+  "reasons": [
+    "LEASE_RELEASED",
+    "LEASE_EXPIRED",
+    "FORCE_RELEASED",
+    "USER_DISCONNECT",
+    "NEW_SESSION_AFTER_DISCONNECT"
+  ]
+}

@@ -146,19 +146,44 @@ public final class HttpGatewayClient implements ExtensionGateway {
             String eventType,
             UUID guacamoleSessionId,
             String disconnectReason) throws Exception {
-        String body = JsonCodec.object(
-                "browser_ticket", require(ticket, "ticket"),
-                "browser_session", require(browserSession, "browser session"),
-                "event_type", require(eventType, "event type"),
-                "guacamole_session_id", String.valueOf(guacamoleSessionId),
-                "disconnect_reason", disconnectReason == null ? "" : disconnectReason);
-        // Terminal disconnect retry policy belongs to the listener, which can
-        // fail closed with a fixed attempt budget.  Keep this method to one
-        // HTTP attempt so a retryable 5xx remains typed for that seam.
-        Map<String, String> response = postOnce("/v1/extension/events", body);
+        Map<String, String> response = post("/v1/extension/events", eventBody(
+                ticket, browserSession, eventType, guacamoleSessionId, disconnectReason));
         requireExactKeys(response, "event_id", "status");
         UUID.fromString(response.get("event_id"));
         require(response.get("status"), "event status");
+    }
+
+    @Override
+    public void sendTerminalDisconnect(
+            String ticket,
+            String browserSession,
+            UUID guacamoleSessionId,
+            String disconnectReason) throws ExtensionGateway.TerminalEventDeliveryException {
+        String body;
+        try {
+            body = eventBody(ticket, browserSession, "disconnect", guacamoleSessionId,
+                    disconnectReason);
+        }
+        catch (Exception exception) {
+            throw ExtensionGateway.TerminalEventDeliveryException.permanent(exception);
+        }
+        try {
+            Map<String, String> response = postOnce("/v1/extension/events", body);
+            requireExactKeys(response, "event_id", "status");
+            UUID.fromString(response.get("event_id"));
+            require(response.get("status"), "event status");
+        }
+        catch (HttpStatusException exception) {
+            if (exception.isRetryable())
+                throw ExtensionGateway.TerminalEventDeliveryException.retryable(exception);
+            throw ExtensionGateway.TerminalEventDeliveryException.permanent(exception);
+        }
+        catch (IOException exception) {
+            throw ExtensionGateway.TerminalEventDeliveryException.retryable(exception);
+        }
+        catch (Exception exception) {
+            throw ExtensionGateway.TerminalEventDeliveryException.permanent(exception);
+        }
     }
 
     @Override
@@ -217,6 +242,20 @@ public final class HttpGatewayClient implements ExtensionGateway {
             }
         }
         throw last == null ? new IOException("Gateway request failed") : last;
+    }
+
+    private static String eventBody(
+            String ticket,
+            String browserSession,
+            String eventType,
+            UUID guacamoleSessionId,
+            String disconnectReason) {
+        return JsonCodec.object(
+                "browser_ticket", require(ticket, "ticket"),
+                "browser_session", require(browserSession, "browser session"),
+                "event_type", require(eventType, "event type"),
+                "guacamole_session_id", String.valueOf(guacamoleSessionId),
+                "disconnect_reason", disconnectReason == null ? "" : disconnectReason);
     }
 
     private String postRaw(String path, String body) throws Exception {

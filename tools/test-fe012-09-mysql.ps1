@@ -13,6 +13,8 @@ $rootPassword = "Root-Fe01209-$suffix"
 $userPassword = "User-Fe01209-$suffix"
 $networkCreated = $false
 $containerCreated = $false
+$cleanupFailures = @()
+$gatePassed = $false
 $oldGatewayDatabaseUrl = $env:GATEWAY_RUNTIME_DATABASE_URL
 $oldRunGateway = $env:RUN_GATEWAY_MYSQL_RUNTIME_TESTS
 $oldPythonPath = $env:PYTHONPATH
@@ -50,7 +52,7 @@ try {
         'Unable to create the isolated Gateway MySQL network'
     $networkCreated = $true
     $containerId = Require-Docker @(
-        'run', '--detach', '--platform', 'linux/amd64', '--name', $container,
+        'run', '--pull=never', '--detach', '--platform', 'linux/amd64', '--name', $container,
         '--network', $network, '--env', "MYSQL_ROOT_PASSWORD=$rootPassword",
         '--env', "MYSQL_DATABASE=$database", '--env', "MYSQL_USER=$user",
         '--env', "MYSQL_PASSWORD=$userPassword", '--publish', '127.0.0.1::3306', $mysqlImage
@@ -92,17 +94,28 @@ try {
     }
     finally { Pop-Location }
 
-    Write-Output 'RESULT: PASS'
-    Write-Output "MYSQL_IMAGE=$mysqlImage"
-    Write-Output 'MYSQL_PLATFORM=linux/amd64'
-    Write-Output 'CHECK: Gateway MySQL 8.4 advisory-lock conflict, exact replay, and migration gates'
+    $gatePassed = $true
 }
 finally {
     if ($containerCreated) {
-        $null = Invoke-Docker @('rm', '--force', $container)
+        $containerCleanup = Invoke-Docker @('rm', '--force', $container)
+        if ($containerCleanup.ExitCode -ne 0) {
+            $cleanupFailures += 'container removal'
+            Write-Output 'CLEANUP container=FAIL'
+        }
+        else {
+            Write-Output 'CLEANUP container=PASS'
+        }
     }
     if ($networkCreated) {
-        $null = Invoke-Docker @('network', 'rm', $network)
+        $networkCleanup = Invoke-Docker @('network', 'rm', $network)
+        if ($networkCleanup.ExitCode -ne 0) {
+            $cleanupFailures += 'network removal'
+            Write-Output 'CLEANUP network=FAIL'
+        }
+        else {
+            Write-Output 'CLEANUP network=PASS'
+        }
     }
     if ($null -eq $oldGatewayDatabaseUrl) { Remove-Item Env:GATEWAY_RUNTIME_DATABASE_URL -ErrorAction SilentlyContinue }
     else { $env:GATEWAY_RUNTIME_DATABASE_URL = $oldGatewayDatabaseUrl }
@@ -110,4 +123,17 @@ finally {
     else { $env:RUN_GATEWAY_MYSQL_RUNTIME_TESTS = $oldRunGateway }
     if ($null -eq $oldPythonPath) { Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue }
     else { $env:PYTHONPATH = $oldPythonPath }
+    if ($cleanupFailures.Count -gt 0) {
+        Write-Output 'RESULT: FAIL'
+        throw ('MySQL gate cleanup failed: ' + ($cleanupFailures -join ', '))
+    }
+    if ($gatePassed) {
+        Write-Output 'RESULT: PASS'
+        Write-Output "MYSQL_IMAGE=$mysqlImage"
+        Write-Output 'MYSQL_PLATFORM=linux/amd64'
+        Write-Output 'CHECK: Gateway MySQL 8.4 advisory-lock conflict, exact replay, and migration gates'
+    }
+    else {
+        Write-Output 'RESULT: FAIL'
+    }
 }

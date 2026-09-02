@@ -605,7 +605,26 @@ class MemoryStore:
                             ),
                             None,
                         )
-                        if predecessor is None or predecessor.status != EventState.DELIVERED:
+                        launch = self.launches.get(event.launch_reference)
+                        launch_revoked = (
+                            launch is not None
+                            and launch.lease_id == event.lease_id
+                            and launch.state == LaunchState.REVOKED
+                        )
+                        ticket_revoked = self._has_revoked_ticket_for_event(event)
+                        if (
+                            predecessor is None
+                            and event.event_type == "disconnect"
+                            and (launch_revoked or ticket_revoked)
+                        ):
+                            # The close was durably accepted before the
+                            # lifecycle fence, but its asynchronous connect
+                            # can no longer be accepted.  The previously
+                            # validated terminal close is its own minimum
+                            # witness and must not wait for a predecessor that
+                            # cannot ever be delivered.
+                            event.predecessor_key = None
+                        elif predecessor is None or predecessor.status != EventState.DELIVERED:
                             if now - event.created_at >= timedelta(seconds=deadline_seconds):
                                 event.status = EventState.DEAD_LETTER
                                 event.last_error_class = "CONNECT_PREDECESSOR_EXPIRED"
@@ -678,3 +697,22 @@ class MemoryStore:
 
     def all_events(self) -> Iterable[OutboxEvent]:
         return tuple(self.events.values())
+
+    def _has_revoked_ticket_for_event(self, event: OutboxEvent) -> bool:
+        """Return whether a revoked ticket belongs to this launch and lease.
+
+        The event row intentionally does not retain a bearer ticket.  The
+        launch/session relationship is the durable association available to
+        the outbox, so require both references (including the session lease)
+        before a ticket can act as a lifecycle fence.  A ticket from another
+        launch or lease must never release this event.
+        """
+
+        return any(
+            ticket.state == TicketState.REVOKED
+            and ticket.launch_reference == event.launch_reference
+            and (session := self.sessions.get(ticket.session_id)) is not None
+            and session.launch_reference == event.launch_reference
+            and session.lease_id == event.lease_id
+            for ticket in self.tickets.values()
+        )

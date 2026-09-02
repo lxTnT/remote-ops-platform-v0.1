@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Generator
 from datetime import timedelta
@@ -17,6 +18,12 @@ from app.db.models import GuacamoleRevokeOutbox, utcnow
 from app.guacamole.provider import FakeGuacamoleProvider, GuacamoleFailureReason
 from app.tasks import guacamole_revoke as revoke_worker
 from app.tasks.guacamole_revoke import DEAD_LETTER, RETRYABLE, SUCCEEDED, run_revoke_once
+
+_REVOKE_REASONS = json.loads(
+    (Path(__file__).parents[2] / "gateway" / "contracts" / "revoke-reasons.json").read_text(
+        encoding="utf-8"
+    )
+)["reasons"]
 
 
 @pytest.fixture
@@ -47,7 +54,7 @@ def _enqueue(factory: sessionmaker[Session], *, reason: str, reference: str) -> 
         session.commit()
 
 
-@pytest.mark.parametrize("reason", ["LEASE_RELEASED", "LEASE_EXPIRED", "FORCE_RELEASED"])
+@pytest.mark.parametrize("reason", _REVOKE_REASONS)
 def test_worker_delivers_all_contract_revoke_reasons(revoke_db, reason: str) -> None:
     reference = f"remote-launch:{uuid4()}"
     _enqueue(revoke_db, reason=reason, reference=reference)

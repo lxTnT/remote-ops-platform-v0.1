@@ -22,6 +22,34 @@ public interface ExtensionGateway {
             String disconnectReason) throws Exception;
 
     /**
+     * Deliver one terminal disconnect attempt with a typed outcome.
+     *
+     * <p>The default keeps existing in-process implementations source
+     * compatible while ensuring that transport failures are retryable and
+     * programming/domain failures are permanent.  The production HTTP client
+     * overrides this method so HTTP status classes are mapped before the
+     * listener applies its terminal retry budget.</p>
+     */
+    default void sendTerminalDisconnect(
+            String ticket,
+            String browserSession,
+            UUID guacamoleSessionId,
+            String disconnectReason) throws TerminalEventDeliveryException {
+        try {
+            sendEvent(ticket, browserSession, "disconnect", guacamoleSessionId, disconnectReason);
+        }
+        catch (TerminalEventDeliveryException exception) {
+            throw exception;
+        }
+        catch (java.io.IOException exception) {
+            throw TerminalEventDeliveryException.retryable(exception);
+        }
+        catch (Exception exception) {
+            throw TerminalEventDeliveryException.permanent(exception);
+        }
+    }
+
+    /**
      * Send one protocol-observed transfer transition.  Implementations must
      * treat the filename value as an irreversible digest, never as a display
      * name or a filesystem path.
@@ -38,5 +66,31 @@ public interface ExtensionGateway {
             String reasonCode,
             String fileNameDigest) throws Exception {
         throw new UnsupportedOperationException("transfer event sink is unavailable");
+    }
+
+    /** Typed terminal delivery classification consumed by the listener. */
+    final class TerminalEventDeliveryException extends Exception {
+
+        private final boolean retryable;
+
+        private TerminalEventDeliveryException(
+                String message, boolean retryable, Throwable cause) {
+            super(message, cause);
+            this.retryable = retryable;
+        }
+
+        public static TerminalEventDeliveryException retryable(Throwable cause) {
+            return new TerminalEventDeliveryException(
+                    "Terminal event delivery is temporarily unavailable", true, cause);
+        }
+
+        public static TerminalEventDeliveryException permanent(Throwable cause) {
+            return new TerminalEventDeliveryException(
+                    "Terminal event delivery was rejected", false, cause);
+        }
+
+        public boolean isRetryable() {
+            return retryable;
+        }
     }
 }

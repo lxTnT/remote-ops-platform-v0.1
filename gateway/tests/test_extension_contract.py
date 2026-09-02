@@ -15,7 +15,7 @@ from app.adapters import FakeGuacamoleAdapter
 from app.client import EventSendResult
 from app.config import Settings
 from app.errors import GatewayError
-from app.models import BrowserSessionRow, EventRow
+from app.models import BrowserSessionRow, BrowserTicketRow, EventRow
 from app.schemas import (
     AuthorizeResponse,
     CommitResponse,
@@ -24,9 +24,16 @@ from app.schemas import (
     TransferStatusResponse,
 )
 from app.security import digest
-from app.service import GatewayService, GatewayStore
+from app.service import EventWorker, GatewayService, GatewayStore
 from app.sql_store import SqlAlchemyStore
-from app.store import BrowserSession, BrowserTicket, EventState, MemoryStore, OutboxEvent
+from app.store import (
+    BrowserSession,
+    BrowserTicket,
+    EventState,
+    LaunchState,
+    MemoryStore,
+    OutboxEvent,
+)
 
 # ``app.main`` exposes the production ASGI application and therefore reads its
 # runtime settings at import time.  Keep this seam test self-contained with
@@ -136,6 +143,9 @@ class _RevokingStore(MemoryStore):
 class _MysqlLockConflictSession:
     """Small SQL seam double for the deterministic lock classification test."""
 
+    def __init__(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        del args, kwargs
+
     def __enter__(self):  # type: ignore[no-untyped-def]
         return self
 
@@ -145,9 +155,34 @@ class _MysqlLockConflictSession:
     def get_bind(self):  # type: ignore[no-untyped-def]
         return SimpleNamespace(dialect=SimpleNamespace(name="mysql"))
 
+    def close(self) -> None:
+        return None
+
     def scalar(self, *args, **kwargs):  # type: ignore[no-untyped-def]
         del args, kwargs
         return 0
+
+
+class _MysqlLockConflictConnection:
+    dialect = SimpleNamespace(name="mysql")
+
+    def scalar(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        del args, kwargs
+        return 0
+
+    def rollback(self) -> None:
+        return None
+
+    def commit(self) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+
+class _MysqlLockConflictEngine:
+    def connect(self):  # type: ignore[no-untyped-def]
+        return _MysqlLockConflictConnection()
 
 
 def test_extension_redeem_returns_only_the_server_side_connection_mapping() -> None:
@@ -237,6 +272,7 @@ def test_transfer_status_http_adapter_normalizes_service_base_model() -> None:
 
 def test_mysql_event_lock_conflict_is_retryable_and_redacted() -> None:
     store = SqlAlchemyStore("sqlite+pysqlite:///:memory:")
+    store.engine = _MysqlLockConflictEngine()  # type: ignore[assignment]
     store.sessions = _MysqlLockConflictSession  # type: ignore[method-assign,assignment]
     event = OutboxEvent(
         event_id=uuid4(),
@@ -1038,21 +1074,37 @@ def test_mysql_store_lock_conflict_is_retryable_then_exactly_once() -> None:
                 text("SELECT RELEASE_LOCK(:lock_name)"), {"lock_name": lock_name}
             ) == 1
 
-        accepted = service.extension_event(
-            raw_ticket=redirect.ticket,
-            browser_session=redirect.browser_session,
-            event_type="disconnect",
-            guacamole_session_id=tunnel_id,
-            disconnect_reason="server",
-        )
-        replay = service.extension_event(
-            raw_ticket=redirect.ticket,
-            browser_session=redirect.browser_session,
-            event_type="disconnect",
-            guacamole_session_id=tunnel_id,
-            disconnect_reason="server",
-        )
-        assert accepted.event_id == replay.event_id
+        # Keep a second physical connection checked out while the successful
+        # persistence call runs.  The advisory lock must be released on the
+        # connection that acquired it, not on a connection returned to the
+        # pool after the ORM transaction commits.
+        with store.engine.connect() as second_connection:
+            accepted = service.extension_event(
+                raw_ticket=redirect.ticket,
+                browser_session=redirect.browser_session,
+                event_type="disconnect",
+                guacamole_session_id=tunnel_id,
+                disconnect_reason="server",
+            )
+            assert second_connection.scalar(
+                text("SELECT GET_LOCK(:lock_name, 0)"), {"lock_name": lock_name}
+            ) == 1
+            assert second_connection.scalar(
+                text("SELECT RELEASE_LOCK(:lock_name)"), {"lock_name": lock_name}
+            ) == 1
+            with store.sessions() as inspection:
+                rows_before_replay = inspection.scalars(
+                    select(EventRow).where(EventRow.event_key == accepted.event_key)
+                ).all()
+            assert len(rows_before_replay) == 1
+            replay = service.extension_event(
+                raw_ticket=redirect.ticket,
+                browser_session=redirect.browser_session,
+                event_type="disconnect",
+                guacamole_session_id=tunnel_id,
+                disconnect_reason="server",
+            )
+            assert accepted.event_id == replay.event_id
         with store.sessions() as session:
             rows = session.scalars(
                 select(EventRow).where(EventRow.event_key == accepted.event_key)
@@ -1231,6 +1283,182 @@ def test_sql_store_revoked_terminal_disconnect_without_predecessor_is_durable(tm
             row = session.scalar(select(EventRow).where(EventRow.event_key == disconnect.event_key))
         assert row is not None
         assert row.predecessor_key is None
+    finally:
+        store.engine.dispose()
+
+
+def test_sql_disconnect_queued_before_revoke_reaches_worker_without_connect(tmp_path) -> None:
+    """SQL workers must release a validated close after its launch is revoked."""
+
+    database_url = f"sqlite+pysqlite:///{(tmp_path / 'gateway-queued-revoke.db').as_posix()}"
+    store = SqlAlchemyStore(database_url)
+    store.initialize_schema()
+    service, _store = make_extension_service(store, database_url=database_url)
+    lease_id = uuid4()
+    launch_reference = f"remote-launch:{uuid4()}"
+    service.issue_launch(
+        connection_id="workspace-connection-sql-queued-revoke",
+        lease_id=lease_id,
+        launch_reference=launch_reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        catalog_digest=CATALOG_DIGEST,
+    )
+    redirect = service.redeem(
+        launch_reference=launch_reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+    disconnect = service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="disconnect",
+        guacamole_session_id="sql-queued-before-revoke",
+        disconnect_reason="server",
+    )
+    assert disconnect.predecessor_key == (
+        f"connect-pending|{lease_id}|sql-queued-before-revoke"
+    )
+
+    service.revoke_launch(
+        launch_reference=launch_reference,
+        lease_id=lease_id,
+        reason="FORCE_RELEASED",
+    )
+
+    try:
+        worker = EventWorker(service.settings, store, service.control)
+        delivered = worker.run_once()
+
+        assert delivered is not None
+        assert delivered.event_type == "disconnect"
+        persisted = store.find_event(disconnect.event_key)
+        assert persisted is not None
+        assert persisted.status == EventState.DELIVERED
+        assert persisted.predecessor_key is None
+    finally:
+        store.engine.dispose()
+
+
+def test_sql_disconnect_queued_before_ticket_revoke_reaches_worker_without_connect(
+    tmp_path,
+) -> None:
+    """A ticket-only revoke is scoped to the matching launch and lease."""
+
+    database_url = f"sqlite+pysqlite:///{(tmp_path / 'gateway-ticket-revoke.db').as_posix()}"
+    store = SqlAlchemyStore(database_url)
+    store.initialize_schema()
+    service, _store = make_extension_service(store, database_url=database_url)
+    lease_id = uuid4()
+    launch_reference = f"remote-launch:{uuid4()}"
+    service.issue_launch(
+        connection_id="workspace-connection-sql-ticket-revoke",
+        lease_id=lease_id,
+        launch_reference=launch_reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        catalog_digest=CATALOG_DIGEST,
+    )
+    redirect = service.redeem(
+        launch_reference=launch_reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+    disconnect = service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="disconnect",
+        guacamole_session_id="sql-queued-before-ticket-revoke",
+        disconnect_reason="server",
+    )
+    assert disconnect.predecessor_key == (
+        f"connect-pending|{lease_id}|sql-queued-before-ticket-revoke"
+    )
+
+    store.revoke_ticket(digest(redirect.ticket))
+    launch = store.get_launch(launch_reference)
+    assert launch is not None and launch.state == LaunchState.ISSUED
+
+    try:
+        worker = EventWorker(service.settings, store, service.control)
+        delivered = worker.run_once()
+
+        assert delivered is not None
+        assert delivered.event_type == "disconnect"
+        persisted = store.find_event(disconnect.event_key)
+        assert persisted is not None
+        assert persisted.status == EventState.DELIVERED
+        assert persisted.predecessor_key is None
+    finally:
+        store.engine.dispose()
+
+
+def test_sql_ticket_revoke_does_not_cross_lease_for_predecessor_bypass(tmp_path) -> None:
+    """A revoked ticket on the same launch but another lease cannot fence an event."""
+
+    database_url = f"sqlite+pysqlite:///{(tmp_path / 'gateway-cross-lease-ticket.db').as_posix()}"
+    store = SqlAlchemyStore(database_url)
+    store.initialize_schema()
+    service, _store = make_extension_service(store, database_url=database_url)
+    lease_id = uuid4()
+    launch_reference = f"remote-launch:{uuid4()}"
+    service.issue_launch(
+        connection_id="workspace-connection-sql-cross-lease-ticket",
+        lease_id=lease_id,
+        launch_reference=launch_reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        catalog_digest=CATALOG_DIGEST,
+    )
+    redirect = service.redeem(
+        launch_reference=launch_reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+    disconnect = service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="disconnect",
+        guacamole_session_id="sql-cross-lease-ticket",
+        disconnect_reason="server",
+    )
+
+    unrelated_session_id = uuid4()
+    with store.sessions() as session:
+        session.add(
+            BrowserSessionRow(
+                id=unrelated_session_id,
+                lease_id=uuid4(),
+                launch_reference=launch_reference,
+                session_digest="d" * 64,
+                expires_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                active=0,
+                created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            )
+        )
+        session.add(
+            BrowserTicketRow(
+                ticket_digest="c" * 64,
+                id=uuid4(),
+                session_id=unrelated_session_id,
+                launch_reference=launch_reference,
+                attempt_id=uuid4(),
+                operation=Operation.INITIAL_REDEEM.value,
+                authorization_id=None,
+                expires_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                state="REVOKED",
+            )
+        )
+        session.commit()
+
+    try:
+        worker = EventWorker(service.settings, store, service.control)
+        assert worker.run_once() is None
+        persisted = store.find_event(disconnect.event_key)
+        assert persisted is not None
+        assert persisted.predecessor_key == (
+            f"connect-pending|{lease_id}|sql-cross-lease-ticket"
+        )
     finally:
         store.engine.dispose()
 

@@ -1,10 +1,19 @@
 package org.apache.guacamole.remoteops;
 
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsParameters;
+import com.sun.net.httpserver.HttpsServer;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Proxy;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.KeyStore;
+import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -12,6 +21,10 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
 import org.apache.guacamole.GuacamoleException;
 import org.apache.guacamole.io.GuacamoleReader;
 import org.apache.guacamole.io.GuacamoleWriter;
@@ -24,6 +37,15 @@ import org.apache.guacamole.net.event.TunnelCloseEvent;
 import org.apache.guacamole.net.event.TunnelConnectEvent;
 import org.junit.Assert;
 import org.junit.Test;
+import sun.security.x509.AlgorithmId;
+import sun.security.x509.CertificateAlgorithmId;
+import sun.security.x509.CertificateSerialNumber;
+import sun.security.x509.CertificateValidity;
+import sun.security.x509.CertificateVersion;
+import sun.security.x509.CertificateX509Key;
+import sun.security.x509.X500Name;
+import sun.security.x509.X509CertImpl;
+import sun.security.x509.X509CertInfo;
 
 /** Exercises the production listener boundary, including its real scheduler. */
 public final class ProductionTunnelEventListenerTest {
@@ -168,6 +190,115 @@ public final class ProductionTunnelEventListenerTest {
     }
 
     @Test
+    public void connectUsesBoundedHttpRetryAfterTemporaryFailure() throws Exception {
+        final java.util.concurrent.atomic.AtomicInteger attempts =
+                new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger terminalStatus =
+                new java.util.concurrent.atomic.AtomicInteger(-1);
+        KeyPairGenerator keyPairGenerator = KeyPairGenerator.getInstance("RSA");
+        keyPairGenerator.initialize(2048, new SecureRandom());
+        KeyPair keyPair = keyPairGenerator.generateKeyPair();
+        X509Certificate certificate = selfSigned(keyPair);
+        KeyStore keyStore = KeyStore.getInstance("JKS");
+        keyStore.load(null, null);
+        keyStore.setKeyEntry(
+                "test",
+                keyPair.getPrivate(),
+                "changeit".toCharArray(),
+                new java.security.cert.Certificate[] {certificate});
+        KeyManagerFactory keyManagers = KeyManagerFactory.getInstance(
+                KeyManagerFactory.getDefaultAlgorithm());
+        keyManagers.init(keyStore, "changeit".toCharArray());
+        SSLContext serverContext = SSLContext.getInstance("TLS");
+        serverContext.init(keyManagers.getKeyManagers(), null, new SecureRandom());
+
+        TrustManager[] trustAll = new TrustManager[] {new X509TrustManager() {
+            @Override
+            public X509Certificate[] getAcceptedIssuers() {
+                return new X509Certificate[0];
+            }
+
+            @Override
+            public void checkClientTrusted(X509Certificate[] chain, String authType) {
+                // Test-only loopback server.
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String authType) {
+                // Test-only loopback server.
+            }
+        }};
+        SSLContext clientContext = SSLContext.getInstance("TLS");
+        clientContext.init(null, trustAll, new SecureRandom());
+        HttpsServer server = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setHttpsConfigurator(new HttpsConfigurator(serverContext) {
+            @Override
+            public void configure(HttpsParameters parameters) {
+                parameters.setSSLParameters(getSSLContext().getDefaultSSLParameters());
+            }
+        });
+        server.createContext("/v1/extension/events", exchange -> {
+            int attempt = attempts.incrementAndGet();
+            int forcedStatus = terminalStatus.get();
+            int status = forcedStatus >= 0 ? forcedStatus : (attempt < 3 ? 503 : 200);
+            byte[] response = (status >= 300
+                    ? "{}"
+                    : "{\"event_id\":\"00000000-0000-0000-0000-000000000001\","
+                            + "\"status\":\"ACCEPTED\"}")
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(status, response.length);
+            exchange.getResponseBody().write(response);
+            exchange.close();
+        });
+        server.start();
+        try {
+            HttpGatewayClient client = new HttpGatewayClient(
+                    "https://localhost:" + server.getAddress().getPort(),
+                    "extension-key",
+                    clientContext,
+                    1000);
+            client.sendEvent(
+                    "ticket",
+                    "session",
+                    "connect",
+                    UUID.fromString("00000000-0000-0000-0000-000000000002"),
+                    null);
+            Assert.assertEquals(
+                    "connect must retain the HTTP client's bounded retry", 3, attempts.get());
+            terminalStatus.set(503);
+            try {
+                client.sendTerminalDisconnect(
+                        "ticket",
+                        "session",
+                        UUID.fromString("00000000-0000-0000-0000-000000000002"),
+                        "unknown");
+                Assert.fail("retryable terminal failure must be typed");
+            }
+            catch (ExtensionGateway.TerminalEventDeliveryException expected) {
+                Assert.assertTrue(expected.isRetryable());
+            }
+            Assert.assertEquals("terminal disconnect must be one HTTP attempt", 4, attempts.get());
+
+            terminalStatus.set(409);
+            try {
+                client.sendTerminalDisconnect(
+                        "ticket",
+                        "session",
+                        UUID.fromString("00000000-0000-0000-0000-000000000002"),
+                        "unknown");
+                Assert.fail("permanent terminal failure must be typed");
+            }
+            catch (ExtensionGateway.TerminalEventDeliveryException expected) {
+                Assert.assertFalse(expected.isRetryable());
+            }
+            Assert.assertEquals("permanent terminal failure must not retry", 5, attempts.get());
+        }
+        finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     public void connectUsesAuthenticatedUserCredentialsWhenTunnelEventCredentialsAreEmpty()
             throws Exception {
         ScheduledExecutorService executor = Executors.newScheduledThreadPool(1);
@@ -284,6 +415,27 @@ public final class ProductionTunnelEventListenerTest {
                 });
     }
 
+    private static X509Certificate selfSigned(KeyPair keyPair) throws Exception {
+        long now = System.currentTimeMillis();
+        X500Name owner = new X500Name("CN=localhost");
+        X509CertInfo info = new X509CertInfo();
+        info.set(X509CertInfo.VERSION, new CertificateVersion(CertificateVersion.V3));
+        info.set(X509CertInfo.SERIAL_NUMBER,
+                new CertificateSerialNumber(new SecureRandom().nextInt() & 0x7fffffff));
+        info.set(X509CertInfo.SUBJECT, owner);
+        info.set(X509CertInfo.ISSUER, owner);
+        info.set(X509CertInfo.VALIDITY,
+                new CertificateValidity(
+                        new java.util.Date(now - 60000L),
+                        new java.util.Date(now + 300000L)));
+        info.set(X509CertInfo.KEY, new CertificateX509Key(keyPair.getPublic()));
+        info.set(X509CertInfo.ALGORITHM_ID,
+                new CertificateAlgorithmId(AlgorithmId.get("SHA256withRSA")));
+        X509CertImpl certificate = new X509CertImpl(info);
+        certificate.sign(keyPair.getPrivate(), "SHA256withRSA");
+        return certificate;
+    }
+
     private static class RecordingGateway implements ExtensionGateway {
         protected final List<String> events = new ArrayList<String>();
         private final String status;
@@ -354,14 +506,15 @@ public final class ProductionTunnelEventListenerTest {
         }
 
         @Override
-        public synchronized void sendEvent(
+        public synchronized void sendTerminalDisconnect(
                 String ticket,
                 String browserSession,
-                String eventType,
                 UUID guacamoleSessionId,
-                String disconnectReason) throws Exception {
+                String disconnectReason)
+                throws ExtensionGateway.TerminalEventDeliveryException {
             sendEventAttempts++;
-            throw new HttpGatewayClient.HttpStatusException(409);
+            throw ExtensionGateway.TerminalEventDeliveryException.permanent(
+                    new IOException("synthetic permanent rejection"));
         }
     }
 

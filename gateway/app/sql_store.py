@@ -810,11 +810,13 @@ class SqlAlchemyStore:
         lease before any new row is inserted.
         """
 
-        with self.sessions() as session:
+        connection = self.engine.connect()
+        session = self.sessions(bind=connection)
+        try:
             lock_name = self._event_lock_name(item.guacamole_session_id)
-            mysql_lock = session.get_bind().dialect.name == "mysql"
+            mysql_lock = connection.dialect.name == "mysql"
             acquired = (
-                session.scalar(
+                connection.scalar(
                     text("SELECT GET_LOCK(:lock_name, :lock_timeout)"),
                     {
                         "lock_name": lock_name,
@@ -825,6 +827,8 @@ class SqlAlchemyStore:
                 else 1
             )
             if acquired != 1:
+                if mysql_lock:
+                    connection.rollback()
                 raise GatewayError(
                     "EVENT_LOCK_CONFLICT",
                     "Gateway event persistence is temporarily unavailable",
@@ -832,6 +836,12 @@ class SqlAlchemyStore:
                     diagnostic_reason="EVENT_LOCK_CONFLICT",
                     diagnostic_tunnel_hash=lock_name.rsplit(":", 1)[-1][:12],
                 )
+            if mysql_lock:
+                # End the transaction opened by the scalar GET_LOCK call
+                # before binding the ORM Session.  The named lock survives a
+                # commit, while the Session must own a fresh transaction for
+                # its insert/commit to be durable.
+                connection.commit()
             try:
                 launch = session.scalar(
                     select(LaunchRow)
@@ -992,10 +1002,18 @@ class SqlAlchemyStore:
                     return self._event(row)
                 return item
             finally:
-                if mysql_lock:
-                    session.execute(
+                if mysql_lock and acquired == 1:
+                    # Discard any uncommitted ORM work before releasing the
+                    # session-scoped advisory lock.  The release itself is
+                    # executed and committed on this same physical handle.
+                    session.rollback()
+                    connection.execute(
                         text("SELECT RELEASE_LOCK(:lock_name)"), {"lock_name": lock_name}
                     )
+                    connection.commit()
+        finally:
+            session.close()
+            connection.close()
 
     @staticmethod
     def _event(row: EventRow) -> OutboxEvent:
@@ -1070,7 +1088,46 @@ class SqlAlchemyStore:
                         predecessor = session.scalar(
                             select(EventRow.status).where(EventRow.event_key == row.predecessor_key)
                         )
-                    if predecessor != EventState.DELIVERED.value:
+                    launch_revoked = (
+                        session.scalar(
+                            select(LaunchRow.state).where(
+                                LaunchRow.launch_reference == row.launch_reference,
+                                LaunchRow.lease_id == row.lease_id,
+                            )
+                        )
+                        == LaunchState.REVOKED.value
+                    )
+                    ticket_revoked = (
+                        session.scalar(
+                            select(BrowserTicketRow.ticket_digest)
+                            .join(
+                                BrowserSessionRow,
+                                BrowserSessionRow.id == BrowserTicketRow.session_id,
+                            )
+                            .where(
+                                BrowserTicketRow.launch_reference == row.launch_reference,
+                                BrowserTicketRow.state == TicketState.REVOKED.value,
+                                BrowserSessionRow.launch_reference == row.launch_reference,
+                                BrowserSessionRow.lease_id == row.lease_id,
+                            )
+                            .limit(1)
+                        )
+                        is not None
+                    )
+                    if (
+                        predecessor is None
+                        and row.event_type == "disconnect"
+                        and row.predecessor_key.startswith("connect-pending|")
+                        and (launch_revoked or ticket_revoked)
+                    ):
+                        # The close was durably accepted before the lifecycle
+                        # fence, and its asynchronous connect can no longer
+                        # be accepted.
+                        # Treat this already-authenticated terminal close as
+                        # the minimum witness instead of waiting for a
+                        # predecessor that cannot ever be delivered.
+                        row.predecessor_key = None
+                    elif predecessor != EventState.DELIVERED.value:
                         if row.predecessor_key.startswith("connect-pending|") and now - _aware(
                             row.created_at
                         ) >= timedelta(seconds=deadline_seconds):

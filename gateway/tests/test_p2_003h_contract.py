@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 import os
 from copy import copy
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
@@ -29,6 +31,11 @@ from app.service import GatewayService  # noqa: E402
 from app.store import MemoryStore, utcnow  # noqa: E402
 
 CATALOG_DIGEST = "a" * 64
+_REVOKE_REASONS = json.loads(
+    (Path(__file__).parents[2] / "gateway" / "contracts" / "revoke-reasons.json").read_text(
+        encoding="utf-8"
+    )
+)["reasons"]
 
 
 class _Control:
@@ -164,7 +171,7 @@ def _issue(service: GatewayService, *, minutes: int = 5) -> tuple[UUID, str]:
 
 @pytest.mark.parametrize(
     "reason",
-    ["LEASE_RELEASED", "LEASE_EXPIRED", "FORCE_RELEASED", "NEW_SESSION_AFTER_DISCONNECT"],
+    _REVOKE_REASONS,
 )
 def test_revoke_reason_reaches_gateway_service_and_http_store(reason: str) -> None:
     store = _ReasonStore()
