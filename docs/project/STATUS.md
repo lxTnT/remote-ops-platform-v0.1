@@ -1,9 +1,9 @@
 # 项目状态
 
 更新时间：2026-09-02
-总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04H_POC_COMPANY_PASS / FE012-05_LOCAL_IMPLEMENTED_REVIEW_PASS / FE012-07_PACKAGE_READY / FE012-08_LOCAL_IMPLEMENTED_REVIEW_PASS / PACKAGE_SUPERSEDED / COMPANY_PENDING
-当前阶段：FE-012 试用包缺陷收口（申请前刷新前端可达性）；仅处理 FE-012-08，其他修复暂不安排；FE-010 继续 deferred / POC_BLOCKED
-健康度：黄色（FE012-08 单一 P1 前端门禁修复已完成本机实现与双轴审查；v0.9.0-r1 仍为 superseded，等待重新冻结和公司补验；公司累计验收暂不继续）
+总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-08_LOCAL_IMPLEMENTED_REVIEW_PASS / FE012-09_SCOPE_FROZEN / v0.9.0-r1_COMPANY_FAIL / PACKAGE_SUPERSEDED
+当前阶段：FE-012 正式包公司阻断收口；FE-012-09 任务书已冻结、实现未开始；FE-010 继续 deferred / POC_BLOCKED
+健康度：红色（v0.9.0-r1 公司干净基线确认文件传输整体不可用和 terminal disconnect 丢失导致释放死锁；修复、双轴审查、重新冻结和公司补验前禁止试用发布）
 
 FE-012 已按 D-089/ADR-0066 冻结为下一个累计试用包：管理员资源配置闭环、页面状态新鲜度、
 DISCONNECTED 重连前按需 Proxmox 刷新、活动 RDP 到期自动受控撤销、安全完成后自动复用，以及
@@ -145,6 +145,20 @@ rollback/redeploy 仍为后续硬门禁。
   4 个既有未触碰文件的基线问题。
 - `FE-012-remote-ops-v0.9.0-r1.zip` 在重新冻结前仍为 `PACKAGE_SUPERSEDED`；本轮不生成 ZIP/JAR/镜像，
   不安排其他修复，公司补验保持 `PENDING`。
+
+## FE-012-09 v0.9.0-r1 公司阻断修复（2026-09-02）
+
+- 公司 `v0.9.0-r1` 干净基线累计验证判定为 `COMPANY_FAIL`：部署/浏览器/资源/到期/复用矩阵通过，
+  但 transfer-status HTTP 模型错配使文件传输整体 BLOCKED；terminal disconnect 在 revoked predecessor
+  缺失或 MySQL event lock 冲突时被永久拒绝，造成 `RELEASING`/`IN_USE`/`CLEANUP_REQUIRED` 残留。
+- 本机已最小复现 Pydantic 基类→子类 ValidationError、revoked terminal disconnect 的
+  `409 REVOKED_EVENT_ORDER`，并确认 `NEW_SESSION_AFTER_DISCONNECT` 被 Gateway schema 拒绝。现有 service
+  层测试仍通过，说明缺少 HTTP/SQL/Java 真实 seam 回归。
+- `docs/tasks/FE-012-09-v0.9.0-r1公司阻断修复与终态事件可靠性收口.md` 已冻结：统一修复 transfer-status
+  route、terminal event durable intake/lock retry 和 revoke reason；FE-012-08 只作携带回归。不得宽泛放开
+  revoked/cross-lease 门禁，不得伪造 disconnect witness。
+- 当前只生成任务书和台账，未安排实现、未生成 `v0.9.0-r2`。公司回传 `CURRENT-VALIDATION.md` 仍需把正式
+  包当前状态置顶，并将有两个 P1 的发布结论从泛化 `PENDING` 校准为 `COMPANY_FAIL/PACKAGE_SUPERSEDED`。
 
 ## 已完成
 
