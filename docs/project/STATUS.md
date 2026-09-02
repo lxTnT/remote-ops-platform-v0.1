@@ -1,9 +1,9 @@
 # 项目状态
 
 更新时间：2026-09-02
-总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04H_POC_COMPANY_PASS / FE012-05_LOCAL_IMPLEMENTED_REVIEW_PASS / FE012-07_INPUTS_FROZEN / PACKAGE_PENDING / COMPANY_PENDING
-当前阶段：FE-012 累计试用发布收口（生产文件传输、发布链、冻结与唯一交付包）；输入已冻结，后续只按冻结 SHA 构建制品；FE-010 继续 deferred / POC_BLOCKED
-健康度：黄色（FE012-05B/FIX-01～04 已实现、主线整合并完成双轴复审；旧 FE-009 validator 误报已修复；生产 JAR/离线镜像/最终 ZIP 正在按冻结 SHA 重建，真实公司累计验收和回滚仍待完成）
+总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-01-03_LOCAL_PASS / FE012-04H_POC_COMPANY_PASS / FE012-05_LOCAL_IMPLEMENTED_REVIEW_PASS / FE012-07_PACKAGE_READY / FE012-08_IMPLEMENTATION_PENDING / PACKAGE_SUPERSEDED / COMPANY_PENDING
+当前阶段：FE-012 试用包缺陷收口（申请前刷新前端可达性）；仅处理 FE-012-08，其他修复暂不安排；FE-010 继续 deferred / POC_BLOCKED
+健康度：黄色（FE012-08 已确认 P1 前端门禁缺陷；v0.9.0-r1 暂视为 superseded，等待单一修复任务完成、双轴审查和重新冻结；公司累计验收暂不继续）
 
 FE-012 已按 D-089/ADR-0066 冻结为下一个累计试用包：管理员资源配置闭环、页面状态新鲜度、
 DISCONNECTED 重连前按需 Proxmox 刷新、活动 RDP 到期自动受控撤销、安全完成后自动复用，以及
@@ -131,6 +131,16 @@ rollback/redeploy 仍为后续硬门禁。
   builder/validator/合同测试已通过；生产 JAR、离线镜像、唯一 ZIP 与外层 SHA 将在本次冻结 SHA 上重建，
   交付状态在制品生成前保持 `PACKAGE_PENDING`，公司浏览器、真实 RDP 文件选择器、审计/清理和
   rollback/redeploy 保持 `COMPANY_PENDING`。
+
+## FE-012-08 申请前刷新前端门禁缺陷（2026-09-02）
+
+- 公司/本机复盘确认：过期 Proxmox 快照返回 `requestable=false + VM_EXTERNAL_STATUS_UNSAFE` 时，
+  `HospitalDetail.vue` 将其统一映射为“暂不可用”并禁用申请按钮，后端按需刷新因此无法触发。
+- 修复范围已冻结为单一前端门禁任务 `docs/tasks/FE-012-08-申请前刷新前端门禁修复.md`：仅允许该
+  可重试外部状态打开现有申请弹窗，其他配置错误、离线、占用和未知状态继续 fail-closed；不修改后端
+  刷新语义，不安排其他优化。
+- `FE-012-remote-ops-v0.9.0-r1.zip` 在该 P1 缺陷修复完成并重新冻结前标记为 `PACKAGE_SUPERSEDED`；
+  修复交接、双轴审查、重新组包和公司补验均待后续单独完成。
 
 ## 已完成
 
