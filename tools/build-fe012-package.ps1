@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+$')]
-    [string]$Version = '0.9.0-r1',
+    [string]$Version = '0.9.0-r2',
     [Parameter(Mandatory = $true)]
     [string]$ImageDirectory,
     [Parameter(Mandatory = $true)]
@@ -14,7 +14,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if ($Version -ne '0.9.0-r1') { throw 'FE-012 package version must be 0.9.0-r1' }
+if ($Version -ne '0.9.0-r2') { throw 'FE-012 package version must be 0.9.0-r2' }
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $outputRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot $OutputDirectory))
 $imageRoot = (Resolve-Path (Join-Path $repoRoot $ImageDirectory)).Path
@@ -248,10 +248,10 @@ try {
     $companyGuideRelative = $companyGuides[0].FullName.Substring($stageRoot.Length + 1).Replace('\', '/')
 
     $readme = @(
-        '# FE-012 Remote Ops cumulative internal pilot delivery v0.9.0-r1',
+        '# FE-012 Remote Ops cumulative internal pilot delivery v0.9.0-r2',
         '',
         'ReleaseFamily: FE-012',
-        'Package-Version: 0.9.0-r1',
+        'Package-Version: 0.9.0-r2',
         "Source Git commit: $sourceCommit",
         'Images are linux/amd64 offline TARs; the company Ubuntu host must not pull or build images.',
         'This package contains the cumulative FE-009C, FE-011 and FE-012 internal trial runtime and release evidence.',
@@ -276,7 +276,7 @@ try {
     $validator = Join-Path $repoRoot 'tools/validate-delivery-package.ps1'
     if (-not (Test-Path -LiteralPath $validator -PathType Leaf)) { throw 'Delivery package validator is unavailable' }
     $published = Publish-P2ValidatedPackage -ContentRoot $stageRoot -OutputRoot $outputRoot `
-        -BundleName 'FE-012-remote-ops-v0.9.0-r1.zip' -ValidatorPath $validator
+        -BundleName 'FE-012-remote-ops-v0.9.0-r2.zip' -ValidatorPath $validator
     Write-Output 'RESULT: PASS'
     Write-Output "BUNDLE=$($published.BundlePath)"
     Write-Output "SHA256=$($published.BundleSha)"

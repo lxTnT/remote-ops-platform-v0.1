@@ -117,7 +117,7 @@ function New-TestPackage {
         [string]$Directory,
         [string]$ZipPath,
         [string]$SourceCommit,
-        [string]$Version = '0.9.0-r1',
+        [string]$Version = '0.9.0-r2',
         [bool]$DuplicateCompanyGuide = $false,
         [bool]$IncludePoc = $false
     )
@@ -218,13 +218,13 @@ function Assert-ValidatorFail {
 }
 
 Require-Text $builder 'FE-012' 'FE-012 builder family marker'
-Require-Text $builder 'FE-012-remote-ops-v0\.9\.0-r1\.zip' 'fixed FE-012 bundle name'
+Require-Text $builder 'FE-012-remote-ops-v0\.9\.0-r2\.zip' 'fixed FE-012 bundle name'
 Require-Text $builder 'deploy/p2-003/fe012-04-poc' 'POC exclusion in builder'
 Require-Text $builder 'deploy/p2-003/offline-images(?:/|\$)' 'historical offline image exclusion in builder'
 Require-Text $builder "Copy-TrackedFilesByPattern 'docs/reports'" 'FE-012 report selection in builder'
 Require-Text $builder 'Publish-P2ValidatedPackage' 'atomic validated publish'
 Require-Text $validator 'isFe012Package' 'FE-012 validator branch'
-Require-Text $validator 'FE-012 package version must be 0\.9\.0-r1' 'FE-012 fixed version'
+Require-Text $validator 'FE-012 package version must be 0\.9\.0-r2' 'FE-012 fixed version'
 Require-Text $validator 'FE-012 company entry' 'FE-012 company entry gate'
 Require-Text $validator 'fe012-04-poc' 'FE-012 POC exclusion gate'
 Require-Text $validator 'docs/reports/FE-012-\*\.md' 'FE-012 report presence gate'
@@ -235,11 +235,11 @@ $previousPreference = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
 try {
     $builderWrongVersion = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder `
-        -Version '0.9.0-r2' -ImageDirectory missing -ExtensionJar missing -ImageTag fe012-test 2>&1 | Out-String)
+        -Version '0.9.0-r1' -ImageDirectory missing -ExtensionJar missing -ImageTag fe012-test 2>&1 | Out-String)
     $builderWrongExitCode = $LASTEXITCODE
 }
 finally { $ErrorActionPreference = $previousPreference }
-if ($builderWrongExitCode -eq 0 -or $builderWrongVersion -notmatch 'FE-012 package version must be 0\.9\.0-r1') {
+if ($builderWrongExitCode -eq 0 -or $builderWrongVersion -notmatch 'FE-012 package version must be 0\.9\.0-r2') {
     throw "FE-012 builder wrong-version negative gate was not enforced`n$builderWrongVersion"
 }
 
@@ -247,7 +247,7 @@ New-Item -ItemType Directory -Force -Path $root | Out-Null
 try {
     $sourceCommit = 'a' * 40
     $positiveDirectory = Join-Path $root 'positive'
-    $positiveZip = Join-Path $root 'FE-012-remote-ops-v0.9.0-r1.zip'
+    $positiveZip = Join-Path $root 'FE-012-remote-ops-v0.9.0-r2.zip'
     New-TestPackage -Directory $positiveDirectory -ZipPath $positiveZip -SourceCommit $sourceCommit
     $positive = Invoke-Validator -ZipPath $positiveZip
     if ($positive.ExitCode -ne 0 -or $positive.Output -notmatch 'RESULT: PASS') {
@@ -256,8 +256,8 @@ try {
 
     $wrongVersionDirectory = Join-Path $root 'wrong-version'
     $wrongVersionZip = Join-Path $root 'FE-012-wrong-version.zip'
-    New-TestPackage -Directory $wrongVersionDirectory -ZipPath $wrongVersionZip -SourceCommit $sourceCommit -Version '0.9.0-r2'
-    Assert-ValidatorFail (Invoke-Validator $wrongVersionZip) 'FE-012 package version must be 0\.9\.0-r1' 'wrong version'
+    New-TestPackage -Directory $wrongVersionDirectory -ZipPath $wrongVersionZip -SourceCommit $sourceCommit -Version '0.9.0-r1'
+    Assert-ValidatorFail (Invoke-Validator $wrongVersionZip) 'FE-012 package version must be 0\.9\.0-r2' 'wrong version'
 
     $duplicateDirectory = Join-Path $root 'duplicate-entry'
     $duplicateZip = Join-Path $root 'FE-012-duplicate-entry.zip'

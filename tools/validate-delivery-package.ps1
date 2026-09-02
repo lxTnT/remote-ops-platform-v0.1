@@ -217,8 +217,8 @@ try {
     }
     if ($fe012PathSignal -and -not $fe012Marker) { throw 'FE-012 package metadata is missing' }
     $isFe012Package = $fe012Marker
-    if ($isFe012Package -and $readmeText -notmatch '(?im)^Package-Version:\s*0\.9\.0-r1\s*$') {
-        throw 'FE-012 package version must be 0.9.0-r1'
+    if ($isFe012Package -and $readmeText -notmatch '(?im)^Package-Version:\s*0\.9\.0-r2\s*$') {
+        throw 'FE-012 package version must be 0.9.0-r2'
     }
 
     $forbiddenProjectDocs = @(Get-ChildItem -LiteralPath $tmp -Recurse -File | Where-Object {
