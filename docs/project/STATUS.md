@@ -601,3 +601,16 @@ format:check/build、33 个部署 Shell 的 `bash -n`、PowerShell 5.1/validator
 全量 format 仅报告既有无关迁移 `0014/0015` 漂移，未重排无关文件。公司 Java/Compose、真实
 MySQL/PVE、浏览器/Guacamole/RDP、公司 rollback、包级 smoke 和 3–5 人受控试用保持
 `PENDING`。
+
+## FE-012 v0.9.0-r3 公司回传与 FE-012-13 范围冻结（2026-09-04）
+
+r3 包身份、331/331 Manifest 和生产 JAR 一致；FE-012-10 的全局唯一业务传输 ID、审计配对及
+FE-012-11 的 `RemoteOps-Files`、Windows open/list/read 已取得公司 PASS。正式文件传输仍因两个 P1
+阻断：UPLOAD_ONLY 在特定 disconnect/短窗口多 connect 后持续把合法上传判为
+`FOREIGN_OR_LATE_STREAM_DROPPED`，BOTH 的 Shared Drive 菜单双击和特殊 `Download` 目录两条下载入口均
+不可用。因此 r3 当前为 `COMPANY_FAIL / PACKAGE_SUPERSEDED`，不能以其他未执行字段的 PENDING 覆盖已知 FAIL。
+
+`FE-012-13` 已冻结为独立修复任务：每个缺陷必须先取得捕获原始症状的确定性 RED，再按单变量证据最小修复；
+禁止猜改 terminal TTL、全局清表、吞异常或以协议级 POC 代签正式 UI/RDPDR。任务只产出实现与复审记录，
+不组 JAR/镜像/ZIP、不 merge/push。公司现场使用的 Docker 29 手工 tag 和 Frontend 网络受控重建另列发布链
+阻断，必须在未来 r4 发布冻结前单独关闭。

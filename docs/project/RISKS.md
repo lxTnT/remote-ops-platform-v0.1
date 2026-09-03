@@ -342,3 +342,21 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
   任意输出目录。FE012-12 已固定 r3 版本和独立 `artifacts/fe012-r3/`，对八个累计字段执行逐行模板校验，
   并固定 `ROLLBACK_TARGET=BLOCKED`；正负包和旧 FE-009 兼容门禁通过后才允许冻结。制品状态仅由
   ZIP/sidecar/SOURCE/Manifest/SHA 判定；公司真实执行未关闭，故风险不关闭。
+
+## 2026-09-04：FE-012 v0.9.0-r3 公司文件传输阻断
+
+- **R-113 / OPEN / P1 / RECONNECT_UPLOAD_FALSE_REJECTION**：r3 已关闭业务 `transfer_id` 冲突，但公司在
+  UPLOAD_ONLY 租约经历 disconnect 与短窗口多次 connect 后，稳定观察到合法新上传持续被
+  `FOREIGN_OR_LATE_STREAM_DROPPED`，且原生进度无法结束。`recent_terminal=true` 已限定解释器拦截点，
+  但 socket identity + 5 秒 TTL 与跨重连长时间现象矛盾，禁止直接改 TTL 或全局清表。FE012-13 必须先用
+  socket/decorator generation、terminal 创建/清除原因和现场协议向量形成确定性 RED，再最小修复并保持
+  late fragment、身份、方向、审计和 tunnel 安全合同。
+- **R-114 / OPEN / P1 / NATIVE_DOWNLOAD_ENTRY_WIRING**：r3 BOTH 可浏览 Shared Drive 文件，但单击/双击均未
+  产生下载链路；Windows 写特殊 `Download` 目录同时由 guacd 以 `File open refused (-2)` 拒绝。协议级
+  POC 下载 PASS 只证明底层能力，不能代签正式菜单和 RDPDR 两入口。FE012-13 必须分别建立浏览器动作、
+  WebSocket、production decorator、guacd file-open 边界 RED，两个入口、production 审计和 UPLOAD_ONLY
+  负向全部通过后才能关闭。
+- **R-115 / OPEN / P1 / R3_NATIVE_DEPLOYMENT_WORKAROUND**：公司 r3 通过手工 `docker tag` 三个业务镜像和
+  受控重建 Frontend 挂接 `frontend-ingress` 后才继续验证；这些操作违反原样执行和零手工 tag/网络接线合同，
+  不能计作 native LOAD_IMAGES/VALIDATE PASS。该风险不进入 FE012-13 文件传输修复，必须在 r4 发布冻结前
+  另建发布链任务并用洁净部署证明消除。
