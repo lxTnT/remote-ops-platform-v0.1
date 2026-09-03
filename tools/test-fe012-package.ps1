@@ -117,9 +117,10 @@ function New-TestPackage {
         [string]$Directory,
         [string]$ZipPath,
         [string]$SourceCommit,
-        [string]$Version = '0.9.0-r2',
+        [string]$Version = '0.9.0-r3',
         [bool]$DuplicateCompanyGuide = $false,
-        [bool]$IncludePoc = $false
+        [bool]$IncludePoc = $false,
+        [bool]$OmitTransferIdentityMarker = $false
     )
     New-Item -ItemType Directory -Force -Path $Directory | Out-Null
     $imageDirectory = Join-Path $Directory 'deploy/p2-003/offline-images'
@@ -172,6 +173,9 @@ function New-TestPackage {
         'docs/tasks/FE-012-main.md',
         'docs/tasks/FE-012-05-task.md',
         'docs/tasks/FE-012-07-task.md',
+        'docs/tasks/FE-012-10-v0.9.0-r2-task.md',
+        'docs/tasks/FE-012-11-v0.9.0-r3-task.md',
+        'docs/tasks/FE-012-12-v0.9.0-r3-task.md',
         'docs/adr/ADR-0066-fe012.md',
         'docs/reports/FE-012-matrix.md'
     )) {
@@ -181,7 +185,22 @@ function New-TestPackage {
     }
     $companyGuide = Join-Path $Directory 'docs/development/FE-012-company-guide.md'
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $companyGuide) | Out-Null
-    [IO.File]::WriteAllText($companyGuide, "FE012_COMPANY_ENTRY=YES`nPackage-Version: $Version`n", $utf8)
+    $companyGuideLines = @(
+        'FE012_COMPANY_ENTRY=YES',
+        "Package-Version: $Version",
+        'TRANSFER_ID_UNIQUE=PASS|FAIL|PENDING',
+        'TRANSFER_AUDIT_PAIRING=PASS|FAIL|PENDING',
+        'TSCLIENT_DRIVE_NAME=PASS|FAIL|PENDING',
+        'RDPDR_FILESYSTEM_OPEN=PASS|FAIL|PENDING',
+        'UPLOAD_ONLY_RDPDR=PASS|FAIL|PENDING',
+        'BOTH_RDPDR=PASS|FAIL|PENDING',
+        'ROLLBACK_TARGET=<approved-package|BLOCKED>'
+    )
+    if ($OmitTransferIdentityMarker) {
+        $companyGuideLines = @($companyGuideLines | Where-Object { $_ -notmatch '^TRANSFER_ID_UNIQUE=' })
+    }
+    $companyGuideText = $companyGuideLines -join "`n"
+    [IO.File]::WriteAllText($companyGuide, "$companyGuideText`n", $utf8)
     if ($DuplicateCompanyGuide) {
         [IO.File]::WriteAllText((Join-Path $Directory 'docs/development/FE-012-company-guide-duplicate.md'), "FE012_COMPANY_ENTRY=YES`n", $utf8)
     }
@@ -218,46 +237,50 @@ function Assert-ValidatorFail {
 }
 
 Require-Text $builder 'FE-012' 'FE-012 builder family marker'
-Require-Text $builder 'FE-012-remote-ops-v0\.9\.0-r2\.zip' 'fixed FE-012 bundle name'
+Require-Text $builder 'FE-012-remote-ops-v0\.9\.0-r3\.zip' 'fixed FE-012 bundle name'
 Require-Text $builder 'deploy/p2-003/fe012-04-poc' 'POC exclusion in builder'
 Require-Text $builder 'deploy/p2-003/offline-images(?:/|\$)' 'historical offline image exclusion in builder'
 Require-Text $builder "Copy-TrackedFilesByPattern 'docs/reports'" 'FE-012 report selection in builder'
 Require-Text $builder 'Publish-P2ValidatedPackage' 'atomic validated publish'
 Require-Text $validator 'isFe012Package' 'FE-012 validator branch'
-Require-Text $validator 'FE-012 package version must be 0\.9\.0-r2' 'FE-012 fixed version'
+Require-Text $validator 'FE-012 package version must be 0\.9\.0-r3' 'FE-012 fixed version'
 Require-Text $validator 'FE-012 company entry' 'FE-012 company entry gate'
 Require-Text $validator 'fe012-04-poc' 'FE-012 POC exclusion gate'
 Require-Text $validator 'docs/reports/FE-012-\*\.md' 'FE-012 report presence gate'
 
 $ps51 = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
 if (-not (Test-Path -LiteralPath $ps51 -PathType Leaf)) { $ps51 = (Get-Command pwsh.exe).Source }
-$previousPreference = $ErrorActionPreference
-$ErrorActionPreference = 'Continue'
-try {
-    $builderWrongVersion = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder `
-        -Version '0.9.0-r1' -ImageDirectory missing -ExtensionJar missing -ImageTag fe012-test 2>&1 | Out-String)
-    $builderWrongExitCode = $LASTEXITCODE
-}
-finally { $ErrorActionPreference = $previousPreference }
-if ($builderWrongExitCode -eq 0 -or $builderWrongVersion -notmatch 'FE-012 package version must be 0\.9\.0-r2') {
-    throw "FE-012 builder wrong-version negative gate was not enforced`n$builderWrongVersion"
+foreach ($wrongBuilderVersion in @('0.9.0-r1', '0.9.0-r2')) {
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $builderWrongVersion = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder `
+            -Version $wrongBuilderVersion -ImageDirectory missing -ExtensionJar missing -ImageTag fe012-test 2>&1 | Out-String)
+        $builderWrongExitCode = $LASTEXITCODE
+    }
+    finally { $ErrorActionPreference = $previousPreference }
+    if ($builderWrongExitCode -eq 0 -or $builderWrongVersion -notmatch 'FE-012 package version must be 0\.9\.0-r3') {
+        throw "FE-012 builder wrong-version negative gate was not enforced for $wrongBuilderVersion`n$builderWrongVersion"
+    }
 }
 
 New-Item -ItemType Directory -Force -Path $root | Out-Null
 try {
     $sourceCommit = 'a' * 40
     $positiveDirectory = Join-Path $root 'positive'
-    $positiveZip = Join-Path $root 'FE-012-remote-ops-v0.9.0-r2.zip'
+    $positiveZip = Join-Path $root 'FE-012-remote-ops-v0.9.0-r3.zip'
     New-TestPackage -Directory $positiveDirectory -ZipPath $positiveZip -SourceCommit $sourceCommit
     $positive = Invoke-Validator -ZipPath $positiveZip
     if ($positive.ExitCode -ne 0 -or $positive.Output -notmatch 'RESULT: PASS') {
         throw "FE-012 positive fixture did not pass`n$($positive.Output)"
     }
 
-    $wrongVersionDirectory = Join-Path $root 'wrong-version'
-    $wrongVersionZip = Join-Path $root 'FE-012-wrong-version.zip'
-    New-TestPackage -Directory $wrongVersionDirectory -ZipPath $wrongVersionZip -SourceCommit $sourceCommit -Version '0.9.0-r1'
-    Assert-ValidatorFail (Invoke-Validator $wrongVersionZip) 'FE-012 package version must be 0\.9\.0-r2' 'wrong version'
+    foreach ($wrongPackageVersion in @('0.9.0-r1', '0.9.0-r2')) {
+        $wrongVersionDirectory = Join-Path $root ("wrong-version-" + $wrongPackageVersion)
+        $wrongVersionZip = Join-Path $root ("FE-012-wrong-version-" + $wrongPackageVersion + '.zip')
+        New-TestPackage -Directory $wrongVersionDirectory -ZipPath $wrongVersionZip -SourceCommit $sourceCommit -Version $wrongPackageVersion
+        Assert-ValidatorFail (Invoke-Validator $wrongVersionZip) 'FE-012 package version must be 0\.9\.0-r3' "wrong version $wrongPackageVersion"
+    }
 
     $duplicateDirectory = Join-Path $root 'duplicate-entry'
     $duplicateZip = Join-Path $root 'FE-012-duplicate-entry.zip'
@@ -269,8 +292,13 @@ try {
     New-TestPackage -Directory $pocDirectory -ZipPath $pocZip -SourceCommit $sourceCommit -IncludePoc:$true
     Assert-ValidatorFail (Invoke-Validator $pocZip) 'FE-012 package contains excluded POC' 'POC runtime directory'
 
+    $missingMarkerDirectory = Join-Path $root 'missing-transfer-identity-marker'
+    $missingMarkerZip = Join-Path $root 'FE-012-missing-transfer-identity-marker.zip'
+    New-TestPackage -Directory $missingMarkerDirectory -ZipPath $missingMarkerZip -SourceCommit $sourceCommit -OmitTransferIdentityMarker:$true
+    Assert-ValidatorFail (Invoke-Validator $missingMarkerZip) 'FE-012 cumulative company guide is missing TRANSFER_ID_UNIQUE' 'missing cumulative transfer identity marker'
+
     Write-Output 'RESULT: PASS'
-    Write-Output 'CHECK: FE-012 release builder static contracts, positive validator, fixed-version/duplicate-entry/POC negative gates'
+    Write-Output 'CHECK: FE-012 release builder static contracts, positive validator, fixed-version/company-entry/POC/cumulative-marker negative gates'
 }
 finally {
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }

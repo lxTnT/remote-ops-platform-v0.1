@@ -217,8 +217,8 @@ try {
     }
     if ($fe012PathSignal -and -not $fe012Marker) { throw 'FE-012 package metadata is missing' }
     $isFe012Package = $fe012Marker
-    if ($isFe012Package -and $readmeText -notmatch '(?im)^Package-Version:\s*0\.9\.0-r2\s*$') {
-        throw 'FE-012 package version must be 0.9.0-r2'
+    if ($isFe012Package -and $readmeText -notmatch '(?im)^Package-Version:\s*0\.9\.0-r3\s*$') {
+        throw 'FE-012 package version must be 0.9.0-r3'
     }
 
     $forbiddenProjectDocs = @(Get-ChildItem -LiteralPath $tmp -Recurse -File | Where-Object {
@@ -345,6 +345,9 @@ try {
         if ($fe012TaskFiles.Count -lt 1) { throw 'FE-012 package must contain at least one FE-012 task document' }
         foreach ($required in @(
             'docs/tasks/FE-012-05-*.md',
+            'docs/tasks/FE-012-10-v0.9.0-r2*.md',
+            'docs/tasks/FE-012-11-v0.9.0-r3*.md',
+            'docs/tasks/FE-012-12-v0.9.0-r3*.md',
             'docs/adr/ADR-0066-*.md',
             'docs/reports/FE-012-*.md'
         )) {
@@ -357,6 +360,20 @@ try {
         })
         if ($fe012Guides.Count -ne 1) {
             throw 'FE-012 package must contain exactly one FE-012 company entry'
+        }
+        $fe012GuideText = Get-Content -Raw -LiteralPath $fe012Guides[0].File.FullName
+        foreach ($marker in @(
+            'TRANSFER_ID_UNIQUE',
+            'TRANSFER_AUDIT_PAIRING',
+            'TSCLIENT_DRIVE_NAME',
+            'RDPDR_FILESYSTEM_OPEN',
+            'UPLOAD_ONLY_RDPDR',
+            'BOTH_RDPDR',
+            'ROLLBACK_TARGET'
+        )) {
+            if ($fe012GuideText -notmatch [regex]::Escape($marker)) {
+                throw "FE-012 cumulative company guide is missing $marker"
+            }
         }
         if ($readmeText -notmatch 'FE-012-.*\.md first; it is the only FE-012 company entry' -or
             $readmeText -notmatch 'FE-012-04 POC is not included') {
