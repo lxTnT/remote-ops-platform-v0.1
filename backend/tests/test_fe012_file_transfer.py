@@ -15,6 +15,7 @@ from app.db.models import (
     AuditLog,
     EnvironmentType,
     FileTransferOutbox,
+    FileTransferRecord,
     FileTransferSetting,
     Hospital,
     RemoteEnvironment,
@@ -208,8 +209,8 @@ def test_transfer_id_replay_requires_same_payload_and_distinct_ids_can_reuse_str
             extension="txt",
         )
 
-    service.terminal(
-        transfer_id=first.id,
+    first_completed = service.terminal_by_transfer_id(
+        transfer_id=first_id,
         status=TransferStatus.COMPLETED,
         byte_count=1,
         reason_code="TRANSFER_COMPLETED",
@@ -225,14 +226,8 @@ def test_transfer_id_replay_requires_same_payload_and_distinct_ids_can_reuse_str
     assert second.id != first.id
     assert second.transfer_id != first.transfer_id
 
-    first_completed = service.terminal(
-        transfer_id=first.id,
-        status=TransferStatus.COMPLETED,
-        byte_count=1,
-        reason_code="TRANSFER_COMPLETED",
-    )
-    second_completed = service.terminal(
-        transfer_id=second.id,
+    second_completed = service.terminal_by_transfer_id(
+        transfer_id=second_id,
         status=TransferStatus.COMPLETED,
         byte_count=2,
         reason_code="TRANSFER_COMPLETED",
@@ -258,6 +253,15 @@ def test_transfer_id_replay_requires_same_payload_and_distinct_ids_can_reuse_str
         for item in outbox
     } == {first_id, second_id}
 
+    records_by_business_id = {
+        item.transfer_id: item
+        for item in session.scalars(
+            select(FileTransferRecord)
+            .where(FileTransferRecord.transfer_id.in_((first_id, second_id)))
+        ).all()
+    }
+    assert set(records_by_business_id) == {first_id, second_id}
+
     audit_rows = list(
         session.scalars(
             select(AuditLog)
@@ -279,6 +283,25 @@ def test_transfer_id_replay_requires_same_payload_and_distinct_ids_can_reuse_str
         for item in audit_rows
         if item.change_summary is not None
     } == {first_id, second_id}
+    for business_id in (first_id, second_id):
+        record = records_by_business_id[business_id]
+        assert record.status == TransferStatus.COMPLETED
+        assert record.transfer_id == business_id
+        record_outbox = {item.event_kind: item for item in record.outbox_events}
+        assert set(record_outbox) == {"START", "COMPLETED"}
+        assert {
+            item.payload["transfer_id"] for item in record_outbox.values()
+        } == {business_id}
+        record_audit = [item for item in audit_rows if item.object_id == record.id]
+        assert {item.action for item in record_audit} == {
+            "FILE_TRANSFER_START",
+            "FILE_TRANSFER_COMPLETED",
+        }
+        assert {
+            item.change_summary["transfer_id"]
+            for item in record_audit
+            if item.change_summary is not None
+        } == {business_id}
 
 
 def test_direction_and_kill_switch_are_fail_closed_without_touching_rdp(

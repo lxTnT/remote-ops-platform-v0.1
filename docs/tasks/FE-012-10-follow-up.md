@@ -5,13 +5,43 @@
 - **状态**：`IMPLEMENTED / PARENT_REVIEW_PENDING`
 - **任务基线**：`59bbfbf5d3cabfbe6ec5077f56eecd9e5dab6648`
 - **适用分支**：`codex/fe012-10-transfer-identity`
-- **目的**：补齐 F10-08 的第二条 terminal 配对证据，并把 FE-012-10 的身份冲突
-  RED→GREEN 过程版本化。
+- **目的**：补齐 F10-08 的第二条 terminal 配对证据、逐条核对各层身份链，并把
+  FE-012-10 的身份冲突 RED→GREEN 过程版本化。
 - **边界**：本 follow-up 只增加 Java/Gateway/backend 回归断言和本记录；不修改数据库
   schema、租约/方向/kill-switch 门禁、POC、Compose、Windows/RDPDR、前端或公司证据。
 
 固定测试 ID `11111111-1111-4111-8111-111111111111`、
 `22222222-2222-4222-8222-222222222222` 仅为脱敏测试向量，用于在三层核对同一身份链条。
+
+## 1.1 范围决策与 backend 实现记录
+
+原任务书 §5 写明 backend 生产代码原则上不改；但对照 §4.3/§6.3 的既有合同复核时，
+发现旧 `FileTransferService.start` 在相同 lease/operator/direction 且状态为 `STARTED`
+时无条件 `return existing`，没有比较 extension 与 file-name digest。因此同一业务
+`transfer_id` 改 payload 会被错误当作 exact replay，不能 fail-closed。
+
+这是恢复既有合同的必要范围修正，不是扩大产品范围：只增加 payload identity 判断，
+保留 `file_transfer_records.transfer_id` 唯一约束、租约方向并发门禁、状态机和数据库
+schema；没有 migration，也没有放宽 409/`TRANSFER_ID_REUSED`。
+
+旧代码的可重复 RED（生产修复前）为：
+
+```text
+$env:PYTHONPATH = (Resolve-Path backend).Path
+python -m pytest -q backend/tests/test_fe012_file_transfer.py -k transfer_id_replay_requires_same_payload_and_distinct_ids_can_reuse_stream
+1 failed, 14 deselected
+E   Failed: DID NOT RAISE <class 'ValueError'>
+```
+
+触发断言是同一业务 ID、同一方向但不同 digest 必须拒绝：
+
+```text
+with pytest.raises(ValueError, match="TRANSFER_ID_REUSED"):
+    service.start(... transfer_id=first_id, file_name_digest="b" * 64)
+```
+
+生产修复仅将该分支改为“extension 与 digest 完全相同才 exact replay，否则
+`ValueError("TRANSFER_ID_REUSED")`”；修复后的同一命令为 `1 passed, 14 deselected`。
 
 ## 2. F10-08 三层配对证据
 
@@ -51,6 +81,10 @@ docker run --rm --pull=never --platform linux/amd64 \
   语义均为 `0`。
 - 每条 ID 均写入 `STARTED` 与 `COMPLETED` 两个 Gateway outbox/event，四条记录中
   `body.transfer_id` 只出现各自对应的 ID；同一 payload replay 仍复用原事件。
+- 逐条断言 `STARTED` 与对应 `COMPLETED` 的 `transfer_id`、
+  `guacamole_session_id` 和 `file_name_digest` 完全一致：
+  `1111…` 配对 `tunnel-stream-zero-a`/`a*64`，`2222…` 配对
+  `tunnel-stream-zero-b`/`b*64`。
 - 同业务 ID 改变 payload 仍抛出 `GatewayError.code == EVENT_PAYLOAD_CONFLICT`，
   HTTP 语义保持 409，未删除唯一键或吞掉冲突。
 
@@ -70,9 +104,11 @@ python -m pytest -q gateway/tests/test_extension_contract.py -k extension_transf
 - 通过真实 `FileTransferService` + SQLite 测试数据库建立同一 lease 的两个顺序传输，
   使用与 Java/Gateway 相同的两个脱敏业务 ID；第一条完成后第二条才开始，保持既有
   同方向并发门禁不变。
-- 两条 `FileTransferRecord` 均从 `STARTED` 到 `COMPLETED`；每条均有对应 `START`/
-  `COMPLETED` `FileTransferOutbox`，且对应 `AuditLog` action 为
-  `FILE_TRANSFER_START`/`FILE_TRANSFER_COMPLETED`，payload/audit 的 transfer_id 精确配对。
+- 两条 `FileTransferRecord` 均从 `STARTED` 到 `COMPLETED`，终态通过业务
+  `service.terminal_by_transfer_id` 写入，而不是用内部 record ID 作为主要证明。
+- 对每个业务 ID 逐条断言 `business transfer_id -> record.id -> START/COMPLETED
+  FileTransferOutbox -> FILE_TRANSFER_START/FILE_TRANSFER_COMPLETED AuditLog` 的链路，
+  且每个 outbox/audit payload 的 transfer_id 与该业务 ID 完全一致。
 - 同 ID 同 payload exact replay 幂等；同 ID 改变 digest 仍抛出
   `ValueError("TRANSFER_ID_REUSED")`。
 
@@ -113,6 +149,18 @@ java.lang.AssertionError: protocol stream numbers must not be business IDs. Actu
 assert conflict.value.code == "EVENT_PAYLOAD_CONFLICT"
 assert conflict.value.status_code == 409
 ```
+
+Gateway 负向保护命令（当前实现仍需保持该旧行为）为：
+
+```text
+$env:PYTHONPATH = (Resolve-Path gateway).Path
+python -m pytest -q gateway/tests/test_extension_contract.py -k extension_transfer_ids_are_distinct_and_exact_replay_is_fail_closed
+1 passed, 49 deselected
+```
+
+该测试同时证明新 UUID 的两条 START/COMPLETED 配对；其冲突断言是
+`EVENT_PAYLOAD_CONFLICT`/409 的保护性 GREEN，不把 Gateway 已正确的拒绝行为
+伪称为需要放宽的修复。
 
 旧 backend 对相同业务 ID 的不同文件摘要也拒绝复用：
 

@@ -515,6 +515,20 @@ def test_extension_transfer_ids_are_distinct_and_exact_replay_is_fail_closed() -
     assert second_terminal.body["transfer_id"] == second_id
     assert first_terminal.body["status"] == "COMPLETED"
     assert second_terminal.body["status"] == "COMPLETED"
+    assert first.body["transfer_id"] == first_terminal.body["transfer_id"] == first_id
+    assert second.body["transfer_id"] == second_terminal.body["transfer_id"] == second_id
+    assert (
+        first.body["guacamole_session_id"]
+        == first_terminal.body["guacamole_session_id"]
+        == "tunnel-stream-zero-a"
+    )
+    assert (
+        second.body["guacamole_session_id"]
+        == second_terminal.body["guacamole_session_id"]
+        == "tunnel-stream-zero-b"
+    )
+    assert first.body["file_name_digest"] == first_terminal.body["file_name_digest"] == "a" * 64
+    assert second.body["file_name_digest"] == second_terminal.body["file_name_digest"] == "b" * 64
     assert len(store.events) == 4
     assert {
         event.body["transfer_id"] for event in store.events.values()
