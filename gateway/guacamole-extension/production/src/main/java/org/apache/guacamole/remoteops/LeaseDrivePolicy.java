@@ -18,7 +18,7 @@ public final class LeaseDrivePolicy {
     private static final Pattern LEASE_DIRECTORY =
             Pattern.compile("[A-Za-z0-9_-]{24,64}");
     private static final String TRANSFER_ROOT = "/transfer/";
-    private static final String DRIVE_NAME = "RemoteOps 文件中转";
+    static final String DEFAULT_DRIVE_NAME = "RemoteOps-Files";
 
     private final boolean uploadEnabled;
     private final boolean downloadEnabled;
@@ -81,10 +81,19 @@ public final class LeaseDrivePolicy {
     }
 
     private static String requiredDriveName(String value) {
-        if (value == null || value.trim().isEmpty() || value.indexOf('\0') >= 0
-                || value.length() > 128 || !DRIVE_NAME.equals(value.trim()))
+        if (value == null || value.length() > 128
+                || !isPrintableAscii(value) || !DEFAULT_DRIVE_NAME.equals(value))
             throw new IllegalArgumentException("drive name is invalid");
-        return value.trim();
+        return value;
+    }
+
+    private static boolean isPrintableAscii(String value) {
+        for (int index = 0; index < value.length(); index++) {
+            char character = value.charAt(index);
+            if (character < 0x20 || character > 0x7e)
+                return false;
+        }
+        return true;
     }
 
     private static String requiredDrivePath(String value) {

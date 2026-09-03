@@ -162,7 +162,14 @@ class ControlClient:
                 "Control API transfer contract is unavailable",
                 503,
             )
-        return AuthorizeResponse.model_validate(body)
+        try:
+            return AuthorizeResponse.model_validate(body)
+        except ValidationError as exc:
+            raise GatewayError(
+                "CONTROL_API_VERSION_MISMATCH",
+                "Control API transfer contract is invalid",
+                503,
+            ) from exc
 
     def transfer_policy(
         self, *, lease_id: UUID, launch_reference: str
@@ -187,7 +194,14 @@ class ControlClient:
                 "Control API transfer contract is unavailable",
                 503,
             )
-        return TransferPolicyResponse.model_validate(body)
+        try:
+            return TransferPolicyResponse.model_validate(body)
+        except ValidationError as exc:
+            raise GatewayError(
+                "CONTROL_API_VERSION_MISMATCH",
+                "Control API transfer contract is invalid",
+                503,
+            ) from exc
 
     def transfer_status(
         self, *, lease_id: UUID, launch_reference: str

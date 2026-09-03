@@ -21,7 +21,8 @@ public final class RedeemResult {
             String operation,
             Instant expiresAt) {
         this(connectionId, leaseId, launchReference, operation, expiresAt,
-                new LeaseDrivePolicy(false, false, "RemoteOps 文件中转", null, true), true);
+                new LeaseDrivePolicy(false, false,
+                        LeaseDrivePolicy.DEFAULT_DRIVE_NAME, null, true), true);
     }
 
     public RedeemResult(

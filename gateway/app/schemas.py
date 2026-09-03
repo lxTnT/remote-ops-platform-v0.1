@@ -9,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.store import EventState
 
+FILE_TRANSFER_DRIVE_NAME = "RemoteOps-Files"
+
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -84,10 +86,19 @@ class AuthorizeResponse(StrictModel):
     file_upload_enabled: bool = False
     file_download_enabled: bool = False
     file_transfer_label: str = "NO_FILE"
-    file_transfer_drive_name: str = "RemoteOps 文件中转"
+    file_transfer_drive_name: str = Field(
+        default=FILE_TRANSFER_DRIVE_NAME, validate_default=True
+    )
     file_transfer_drive_path: str | None = None
     file_transfer_create_drive_path: bool = True
     file_transfer_kill_switch_enabled: bool = True
+
+    @field_validator("file_transfer_drive_name")
+    @classmethod
+    def require_approved_drive_name(cls, value: str) -> str:
+        if value != FILE_TRANSFER_DRIVE_NAME:
+            raise ValueError("file_transfer_drive_name is invalid")
+        return value
 
 
 class CommitResponse(StrictModel):
@@ -137,10 +148,19 @@ class ExtensionRedeemResponse(StrictModel):
     file_upload_enabled: bool = False
     file_download_enabled: bool = False
     file_transfer_label: str = "NO_FILE"
-    file_transfer_drive_name: str = "RemoteOps 文件中转"
+    file_transfer_drive_name: str = Field(
+        default=FILE_TRANSFER_DRIVE_NAME, validate_default=True
+    )
     file_transfer_drive_path: str | None = None
     file_transfer_create_drive_path: bool = True
     file_transfer_kill_switch_enabled: bool = True
+
+    @field_validator("file_transfer_drive_name")
+    @classmethod
+    def require_approved_drive_name(cls, value: str) -> str:
+        if value != FILE_TRANSFER_DRIVE_NAME:
+            raise ValueError("file_transfer_drive_name is invalid")
+        return value
 
 
 class TransferPolicyResponse(StrictModel):
@@ -151,6 +171,13 @@ class TransferPolicyResponse(StrictModel):
     file_transfer_drive_path: str | None
     file_transfer_create_drive_path: bool
     file_transfer_kill_switch_enabled: bool
+
+    @field_validator("file_transfer_drive_name")
+    @classmethod
+    def require_approved_drive_name(cls, value: str) -> str:
+        if value != FILE_TRANSFER_DRIVE_NAME:
+            raise ValueError("file_transfer_drive_name is invalid")
+        return value
 
 
 class TransferStatusResponse(StrictModel):

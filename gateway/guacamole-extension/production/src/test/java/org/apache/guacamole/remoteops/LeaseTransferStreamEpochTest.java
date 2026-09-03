@@ -43,7 +43,7 @@ public final class LeaseTransferStreamEpochTest {
                         cancelledTransfers.add(context.getTransferId());
                 });
         LeaseTransferProtocol protocol = new LeaseTransferProtocol(
-                new LeaseDrivePolicy(true, true, "RemoteOps 文件中转", DRIVE_PATH, true),
+                new LeaseDrivePolicy(true, true, "RemoteOps-Files", DRIVE_PATH, true),
                 bridge, leaseId, "operator-redacted");
         MemorySocket raw = new MemorySocket();
         LeaseTransferSocket socket = null;
@@ -128,7 +128,7 @@ public final class LeaseTransferStreamEpochTest {
                         cancelledTransfers.add(context.getTransferId());
                 });
         LeaseTransferProtocol protocol = new LeaseTransferProtocol(
-                new LeaseDrivePolicy(true, true, "RemoteOps 文件中转", DRIVE_PATH, true),
+                new LeaseDrivePolicy(true, true, "RemoteOps-Files", DRIVE_PATH, true),
                 bridge, leaseId, "operator-redacted");
         MemorySocket raw = new MemorySocket();
         LeaseTransferSocket socket = null;
@@ -199,7 +199,7 @@ public final class LeaseTransferStreamEpochTest {
                     secondEventKinds.add(kind);
                 });
         LeaseDrivePolicy policy = new LeaseDrivePolicy(
-                true, true, "RemoteOps 文件中转", DRIVE_PATH, true);
+                true, true, "RemoteOps-Files", DRIVE_PATH, true);
         LeaseTransferProtocol firstProtocol = new LeaseTransferProtocol(
                 policy, firstBridge, leaseId, "operator-redacted", System::nanoTime,
                 LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
@@ -267,7 +267,7 @@ public final class LeaseTransferStreamEpochTest {
                     eventKinds.add(kind);
                 });
         LeaseTransferProtocol protocol = new LeaseTransferProtocol(
-                new LeaseDrivePolicy(true, true, "RemoteOps 文件中转", DRIVE_PATH, true),
+                new LeaseDrivePolicy(true, true, "RemoteOps-Files", DRIVE_PATH, true),
                 bridge, leaseId, "operator-redacted", System::nanoTime,
                 LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
                 LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
@@ -313,7 +313,7 @@ public final class LeaseTransferStreamEpochTest {
                     eventKinds.add(kind);
                 });
         LeaseTransferProtocol protocol = new LeaseTransferProtocol(
-                new LeaseDrivePolicy(true, true, "RemoteOps 文件中转", DRIVE_PATH, true),
+                new LeaseDrivePolicy(true, true, "RemoteOps-Files", DRIVE_PATH, true),
                 bridge, leaseId, "operator-redacted", System::nanoTime,
                 LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
                 LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
@@ -359,7 +359,7 @@ public final class LeaseTransferStreamEpochTest {
             throws Exception {
         String leaseId = UUID.randomUUID().toString();
         LeaseTransferProtocol protocol = new LeaseTransferProtocol(
-                new LeaseDrivePolicy(true, true, "RemoteOps 文件中转", DRIVE_PATH, true),
+                new LeaseDrivePolicy(true, true, "RemoteOps-Files", DRIVE_PATH, true),
                 new LeaseTransferEventBridge((context, kind, byteCount, reasonCode) -> {
                     Assert.fail("an unavailable business ID must not emit an audit event");
                 }), leaseId, "operator-redacted", System::nanoTime,
@@ -407,7 +407,7 @@ public final class LeaseTransferStreamEpochTest {
                     eventKinds.add(kind);
                 });
         LeaseTransferProtocol protocol = new LeaseTransferProtocol(
-                new LeaseDrivePolicy(true, true, "RemoteOps 文件中转", DRIVE_PATH, true),
+                new LeaseDrivePolicy(true, true, "RemoteOps-Files", DRIVE_PATH, true),
                 bridge, leaseId, "operator-redacted", System::nanoTime,
                 LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
                 LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,

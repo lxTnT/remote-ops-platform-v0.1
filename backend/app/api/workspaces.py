@@ -483,6 +483,13 @@ class GuacamoleAuthorizeResponse(ApiModel):
     file_transfer_create_drive_path: bool
     file_transfer_kill_switch_enabled: bool
 
+    @field_validator("file_transfer_drive_name")
+    @classmethod
+    def require_approved_drive_name(cls, value: str) -> str:
+        if value != DRIVE_NAME:
+            raise ValueError("file_transfer_drive_name is invalid")
+        return value
+
 
 class GuacamoleTransferPolicyRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
@@ -501,6 +508,13 @@ class GuacamoleTransferPolicyResponse(ApiModel):
     file_transfer_drive_path: str | None
     file_transfer_create_drive_path: bool
     file_transfer_kill_switch_enabled: bool
+
+    @field_validator("file_transfer_drive_name")
+    @classmethod
+    def require_approved_drive_name(cls, value: str) -> str:
+        if value != DRIVE_NAME:
+            raise ValueError("file_transfer_drive_name is invalid")
+        return value
 
 
 class GuacamoleTransferStatusResponse(ApiModel):

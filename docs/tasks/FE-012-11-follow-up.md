@@ -1,0 +1,73 @@
+# FE-012-11 follow-up：RDPDR 共享名 ASCII 合同实现记录
+
+## 1. 状态与边界
+
+- **状态**：`LOCAL_IMPLEMENTED / REVIEW_PENDING / COMPANY_PENDING`
+- **任务书**：`FE-012-11-v0.9.0-r3-RDPDR共享名兼容性修复.md`
+- **执行基线**：`25418b843e06350f1c8d5132ecb8cae3e5fd0623`
+- **适用分支**：`codex/fe012-11-rdpdr-drive-name`
+- **实现提交**：代码、测试和本 follow-up 同一原子提交；最终 SHA 由交接记录引用
+- **目标**：生产路径统一使用精确 ASCII `RemoteOps-Files`，旧中文、空值、控制字符、空白伪装和任意漂移值 fail-closed
+- **未执行**：未组 ZIP/JAR/镜像，未修改 `evidence/`，未合并 `main`，未 push，未连接公司 Windows/RDPDR 环境
+
+本次只触及 FE-012-11 允许的 backend/Gateway/生产 Java 合同及直接回归测试，并携带
+FE-012-10 的 stream=0 与业务 `transfer_id`、外来流存活/审计回归；POC-only companion、
+历史 POC 测试、Compose、挂载、权限、方向、租约/审计状态机、前端和发布脚本未修改。
+
+## 2. 实现内容
+
+1. backend `DRIVE_NAME` 改为 `RemoteOps-Files`，两个 Guacamole 生产响应模型精确校验该值。
+2. Gateway 增加跨响应模型的批准值合同；HTTP ControlClient 对缺失或非法 transfer 合同统一
+   返回 `CONTROL_API_VERSION_MISMATCH`（503），不以本地默认掩盖实际 HTTP 缺失/错误字段。
+   In-process legacy test double 仍使用安全的 `NO_FILE` 方向默认，不启用传输能力。
+3. Gateway service 与 Java `LeaseDrivePolicy`/`RedeemResult` 使用同一精确 ASCII 值；Java
+   不再 trim 输入，非打印 ASCII 或非批准值直接抛 `IllegalArgumentException`。
+4. 新增 backend/Gateway/Java 跨层合同测试，覆盖四种方向、opaque drive-path、disabled policy、
+   旧中文/空值/控制字符/前后空白/任意盘名边界；生产 stream epoch 回归中的盘名同步为新合同。
+
+## 3. TDD 与验证记录
+
+### 3.1 RED
+
+在生产修复前执行新增定向合同测试：
+
+```text
+backend: 5 failed (旧中文输出与非法值未被拒绝)
+gateway: 5 failed (旧中文默认与非法值未被拒绝)
+Java: 主机无 mvn，先记录为未执行；随后用 Maven 容器复跑
+```
+
+失败均来自当前基线的非 ASCII/宽松值，未通过修改断言或吞异常绕过。
+
+### 3.2 GREEN 与全量门禁
+
+```text
+backend FE-012-11: 9 passed, 1 warning
+gateway FE-012-11: 5 passed
+Java Maven container (maven:3.9-eclipse-temurin-8): 145 passed, 0 failed, 0 skipped
+gateway full pytest: 150 passed, 5 skipped, 1 warning
+backend full pytest: 379 passed, 14 skipped, 5 warnings
+gateway affected ruff: PASS
+backend affected ruff: PASS
+FE-009 contract script: PASS
+git diff --check: PASS
+```
+
+Java 测试使用 Docker Maven 容器执行了 `mvn test`，没有执行 `package`，因此不产生正式
+交付 JAR。Gateway mypy 保留既有基线错误 5 个，均在 `app/poc/companion.py`；backend
+mypy 保留既有基线错误 8 个，均在 `app/workspaces/reuse.py`、`app/workspaces/service.py`
+和 `app/api/workspaces.py`。本次新增的生产合同变更未引入新的 mypy 错误。
+
+## 4. 公司验证待办
+
+本机结果仅为 `LOCAL_PASS`，不能证明 Windows RDPDR。主代理完成双轴审查、主线整合和
+重新冻结后，公司侧须使用新候选包执行任务书 §6.2：确认 `\\tsclient` 共享名精确为
+`RemoteOps-Files`，再在 BOTH/UPLOAD_ONLY 下验证 open/read/write、方向拒绝、隧道存活、
+transfer audit 配对、清理和复用。ASCII 名完整但 open/read/write 仍失败时，H1 即被证伪，
+不得在本任务内继续修改 Compose、权限、Windows 策略或 FreeRDP 参数。
+
+## 5. 交接
+
+- 实现与 follow-up 提交 SHA：见主代理交接消息；该提交只包含上述 11 个实现/测试文件及本记录。
+- 工作树在每次提交后应保持 clean；PACKAGE 与 COMPANY 均为 `PENDING`，
+  `ROLLBACK_TARGET=BLOCKED` 不因本任务自动解除。

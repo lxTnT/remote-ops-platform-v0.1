@@ -15,6 +15,7 @@ from app.client import ControlClient, EventSendResult
 from app.config import Settings
 from app.errors import GatewayError
 from app.schemas import (
+    FILE_TRANSFER_DRIVE_NAME,
     AuthorizeResponse,
     CommitResponse,
     ConnectEvent,
@@ -201,7 +202,7 @@ class ExtensionRedeem:
     file_upload_enabled: bool = False
     file_download_enabled: bool = False
     file_transfer_label: str = "NO_FILE"
-    file_transfer_drive_name: str = "RemoteOps 文件中转"
+    file_transfer_drive_name: str = FILE_TRANSFER_DRIVE_NAME
     file_transfer_drive_path: str | None = None
     file_transfer_create_drive_path: bool = True
     file_transfer_kill_switch_enabled: bool = True
@@ -284,6 +285,12 @@ def _validate_authorize_response(
         else "NO_FILE"
     )
     if response.file_transfer_label != expected_label:
+        raise GatewayError(
+            "CONTROL_API_VERSION_MISMATCH",
+            "Control API transfer policy is inconsistent",
+            503,
+        )
+    if response.file_transfer_drive_name != FILE_TRANSFER_DRIVE_NAME:
         raise GatewayError(
             "CONTROL_API_VERSION_MISMATCH",
             "Control API transfer policy is inconsistent",
@@ -923,6 +930,12 @@ class GatewayService:
                 launch_reference=launch.launch_reference,
             )
             self._transfer_policies[launch.launch_reference] = policy
+        if policy.file_transfer_drive_name != FILE_TRANSFER_DRIVE_NAME:
+            raise GatewayError(
+                "CONTROL_API_VERSION_MISMATCH",
+                "Control API transfer policy is inconsistent",
+                503,
+            )
         return ExtensionRedeem(
             connection_id=launch.connection_id,
             lease_id=launch.lease_id,
