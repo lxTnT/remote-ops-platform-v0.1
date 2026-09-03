@@ -24,16 +24,13 @@
 保留 `file_transfer_records.transfer_id` 唯一约束、租约方向并发门禁、状态机和数据库
 schema；没有 migration，也没有放宽 409/`TRANSFER_ID_REUSED`。
 
-旧代码的可重复 RED（生产修复前）为：
+目标分支生产修复前曾记录过该旧行为，但这只是当前分支的历史 RED 记录，不能在
+`b7d1c0f` 直接复跑：对应 pytest 测试及其测试选择器是在目标分支后续提交中新增的，
+旧基线不存在该测试入口。为避免把不存在的 pytest 或其结果误写成旧基线证据，本节不
+提供旧基线 pytest 命令；`b7d1c0f` 唯一可独立复核的 RED 入口，是第 3 节中的
+`docs/tasks/FE-012-10-red-fixture/` 临时复制流程。
 
-```text
-$env:PYTHONPATH = (Resolve-Path backend).Path
-python -m pytest -q backend/tests/test_fe012_file_transfer.py -k transfer_id_replay_requires_same_payload_and_distinct_ids_can_reuse_stream
-1 failed, 14 deselected
-E   Failed: DID NOT RAISE <class 'ValueError'>
-```
-
-触发断言是同一业务 ID、同一方向但不同 digest 必须拒绝：
+历史记录中的触发断言是同一业务 ID、同一方向但不同 digest 必须拒绝：
 
 ```text
 with pytest.raises(ValueError, match="TRANSFER_ID_REUSED"):
@@ -41,7 +38,8 @@ with pytest.raises(ValueError, match="TRANSFER_ID_REUSED"):
 ```
 
 生产修复仅将该分支改为“extension 与 digest 完全相同才 exact replay，否则
-`ValueError("TRANSFER_ID_REUSED")`”；修复后的同一命令为 `1 passed, 14 deselected`。
+`ValueError("TRANSFER_ID_REUSED")`”。修复后结果和当前分支可执行的测试命令，见第 2 节
+Backend transfer/outbox/audit 层；本段不把目标分支测试冒充为旧基线入口。
 
 ## 2. F10-08 三层配对证据
 
