@@ -58,6 +58,21 @@ Java 测试使用 Docker Maven 容器执行了 `mvn test`，没有执行 `packag
 mypy 保留既有基线错误 8 个，均在 `app/workspaces/reuse.py`、`app/workspaces/service.py`
 和 `app/api/workspaces.py`。本次新增的生产合同变更未引入新的 mypy 错误。
 
+### 3.3 Standards 复审修正
+
+复审发现生产 `LeaseTransferStreamEpochTest` 中有 7 处散落的批准值字面量，违反任务书
+§8 的唯一常量约束。已将这 7 处改为复用生产 seam `LeaseDrivePolicy.DEFAULT_DRIVE_NAME`；
+`LeaseDrivePolicyContractTest` 仍保留独立的 `RemoteOps-Files` 期望值，避免合同测试与实现
+自比。该修正不改变生产行为，仅收敛测试的常量来源。
+
+复审后的回归结果：
+
+```text
+LeaseTransferStreamEpochTest: 7 passed, 0 failed
+Java full Maven test: 145 passed, 0 failed, 0 skipped
+git diff --check: PASS
+```
+
 ## 4. 公司验证待办
 
 本机结果仅为 `LOCAL_PASS`，不能证明 Windows RDPDR。主代理完成双轴审查、主线整合和
