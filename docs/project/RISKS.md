@@ -322,11 +322,12 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
 
 ## 2026-09-03：FE-012 v0.9.0-r2 公司文件传输阻断
 
-- **R-109 / CONFIRMED / P1 / TRANSFER_IDENTITY_COLLISION / RELEASE_BLOCKING**：production Java 扩展把 Guacamole
+- **R-109 / MITIGATED_LOCAL / P1 / TRANSFER_IDENTITY_COLLISION / COMPANY_PENDING**：production Java 扩展把 Guacamole
   可复用 stream number 作为跨连接业务 `transfer_id`；同租约第二次 `stream=0 STARTED` 先与 Gateway
   `lease+transfer+status` outbox key 冲突，后端全局 transfer ID 唯一约束也会拒绝。不得删约束、吞 409 或把
-  event key 随机化绕过；FE012-10 必须生成每传输唯一业务 ID 并贯穿全生命周期，同时保留 stream 的
-  socket-local 路由语义和 exact replay/fail-closed 门禁。
+  event key 随机化绕过；FE012-10 已生成每传输唯一业务 ID 并贯穿全生命周期，本机复审与门禁通过；公司
+  仍需在新候选包中验证同租约跨连接、真实审计和重试行为。stream 继续只作 socket-local 路由，
+  exact replay/fail-closed 门禁保持。
 - **R-110 / OPEN / P1 / WINDOWS_RDPDR_DRIVE_UNUSABLE / COMPANY_DIFFERENTIAL_REQUIRED**：r2 真实 Windows 中
   重定向盘入口可见但无法浏览读写。菜单上传可落盘，现有证据不足以把根因归到中文盘名、guacd 权限、
   FreeRDP 初始化或 WMI 盘符。公司只需补 `\\tsclient` 实际读写、guacd UID/mount/目录权限、RDPDR

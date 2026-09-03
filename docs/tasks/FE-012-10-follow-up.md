@@ -2,7 +2,7 @@
 
 ## 1. 状态与边界
 
-- **状态**：`IMPLEMENTED / PARENT_REVIEW_PENDING`
+- **状态**：`IMPLEMENTED / REVIEW_PASS / MAIN_INTEGRATED / COMPANY_PENDING`
 - **任务基线**：`59bbfbf5d3cabfbe6ec5077f56eecd9e5dab6648`
 - **适用分支**：`codex/fe012-10-transfer-identity`
 - **目的**：补齐 F10-08 的第二条 terminal 配对证据、逐条核对各层身份链，并把

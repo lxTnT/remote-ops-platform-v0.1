@@ -1,8 +1,8 @@
 # 项目状态
 
 更新时间：2026-09-03
-总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 v0.9.0-r2 COMPANY_PENDING / FILE_TRANSFER_BLOCKED / FE012-10_READY_FOR_IMPLEMENTATION
-当前阶段：r2 已完成公司累计验证并确认前四项修复，但文件传输业务身份冲突阻断批准；先执行 DEF-07 最小差异补证，并按 FE012-10 修复已确认的 transfer ID 根因
+总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 v0.9.0-r2 COMPANY_BLOCKED / FILE_TRANSFER_BLOCKED / FE012-10_LOCAL_IMPLEMENTED_REVIEW_PASS / MAIN_INTEGRATED / PACKAGE_SUPERSEDED_BY_SOURCE_CHANGE / COMPANY_PENDING
+当前阶段：FE012-10 已完成实现、双轴复审和主线集成；现有 r2 ZIP 不再用于后续验证，先执行 DEF-07 最小差异补证，再从新冻结 SHA 生成下一候选包
 健康度：黄色（资源、刷新和释放主链已现场通过；文件传输尚有一个已确认 P1 和一个待定位的 Windows RDPDR P1，r2 不得扩围）
 
 FE-012 已按 D-089/ADR-0066 冻结为下一个累计试用包：管理员资源配置闭环、页面状态新鲜度、
@@ -180,9 +180,12 @@ rollback/redeploy 仍为后续硬门禁。
   `TRANSFER_ID_REUSED`。`FOREIGN_OR_LATE_STREAM_DROPPED` 暂作为 audit start 失败的下游症状，不立第二根因。
 - `docs/tasks/FE-012-10-v0.9.0-r2文件传输身份冲突与协议回归收口.md` 已冻结为单一开发任务：每个新传输
   生成全局唯一业务 ID 并贯穿生命周期，Guacamole stream 只作 socket-local 路由；保留所有唯一约束和
-  fail-closed 门禁。当前不修改 r2 包、不组新包、不把本机诊断写成公司 PASS。
+  fail-closed 门禁。FE012-10 已在 `c18ea99c…` 完成主线集成；现有 r2 包不修改、不再用于后续验证，
+  下一包必须重新冻结并且不把本机诊断写成公司 PASS。
 - r1 未曾获得公司批准，不能作为“上一批准包”；当前 `ROLLBACK_TARGET=BLOCKED`，除非公司提供另一精确
   已批准且数据库兼容的目标包。
+- FE012-10 的旧基线 RED fixture、F10-08 三层 terminal/audit 配对和 F10-03 HTTP retry 证据已版本化；
+  主线实现仍等待公司真实运行栈验证，DEF-FE012-07 的 RDPDR 行为仍独立待定位。
 
 ## 已完成
 
