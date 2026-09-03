@@ -1,0 +1,150 @@
+# FE-012-10 follow-up：F10-08 跨层身份配对与 TDD 记录
+
+## 1. 状态与边界
+
+- **状态**：`IMPLEMENTED / PARENT_REVIEW_PENDING`
+- **任务基线**：`59bbfbf5d3cabfbe6ec5077f56eecd9e5dab6648`
+- **适用分支**：`codex/fe012-10-transfer-identity`
+- **目的**：补齐 F10-08 的第二条 terminal 配对证据，并把 FE-012-10 的身份冲突
+  RED→GREEN 过程版本化。
+- **边界**：本 follow-up 只增加 Java/Gateway/backend 回归断言和本记录；不修改数据库
+  schema、租约/方向/kill-switch 门禁、POC、Compose、Windows/RDPDR、前端或公司证据。
+
+固定测试 ID `11111111-1111-4111-8111-111111111111`、
+`22222222-2222-4222-8222-222222222222` 仅为脱敏测试向量，用于在三层核对同一身份链条。
+
+## 2. F10-08 三层配对证据
+
+### Java bridge 层
+
+测试：
+`LeaseTransferStreamEpochTest#sameLeaseDifferentTunnelsMayReuseStreamZeroWithDistinctBusinessIds`
+
+- 创建同一 lease 的两个独立 `LeaseTransferProtocol`/`MemorySocket`，分别代表两个
+  tunnel/session；两次协议开始均使用 `stream=0`。
+- 注入上面的两个脱敏 UUID，分别执行真实解释器路径
+  `file(stream=0) -> blob -> end -> ack`。
+- 两个 bridge 事件序列均为 `[START, COMPLETE]`；第一条序列 ID 始终为
+  `11111111-1111-4111-8111-111111111111`，第二条始终为
+  `22222222-2222-4222-8222-222222222222`；每条 terminal 与本条 START 精确配对，活动数归零。
+
+执行命令（固定 Maven 镜像，`linux/amd64`、`--pull=never`）：
+
+```text
+docker run --rm --pull=never --platform linux/amd64 \
+  --mount type=bind,source=F:\\codex_worktree\\fe012-10-transfer-identity,target=/workspace \
+  --mount type=volume,source=remoteops-m2,target=/root/.m2 \
+  -w /workspace/gateway/guacamole-extension/production \
+  maven:3.9-eclipse-temurin-8@sha256:b595d84453cef0567168b65c0566743114a6a47d2ad7e7a712a20cf4f4555fd4 \
+  mvn -B -q '-Dtest=org.apache.guacamole.remoteops.LeaseTransferStreamEpochTest#sameLeaseDifferentTunnelsMayReuseStreamZeroWithDistinctBusinessIds' test
+```
+
+结果：`1 passed`（Surefire：`Tests run: 1, Failures: 0, Errors: 0, Skipped: 0`）。
+
+### Gateway service/outbox 层
+
+测试：`gateway/tests/test_extension_contract.py` 中
+`test_extension_transfer_ids_are_distinct_and_exact_replay_is_fail_closed`。
+
+- 通过真实 `GatewayService` + `MemoryStore` 的 extension transfer seam 写入同一 lease
+  的两个脱敏 ID，session 语义分别为 `tunnel-stream-zero-a/b`；两个 ID 的协议 stream
+  语义均为 `0`。
+- 每条 ID 均写入 `STARTED` 与 `COMPLETED` 两个 Gateway outbox/event，四条记录中
+  `body.transfer_id` 只出现各自对应的 ID；同一 payload replay 仍复用原事件。
+- 同业务 ID 改变 payload 仍抛出 `GatewayError.code == EVENT_PAYLOAD_CONFLICT`，
+  HTTP 语义保持 409，未删除唯一键或吞掉冲突。
+
+执行命令与结果：
+
+```text
+$env:PYTHONPATH = (Resolve-Path gateway).Path
+python -m pytest -q gateway/tests/test_extension_contract.py -k extension_transfer_ids_are_distinct_and_exact_replay_is_fail_closed
+1 passed, 49 deselected
+```
+
+### Backend transfer/outbox/audit 层
+
+测试：`backend/tests/test_fe012_file_transfer.py` 中
+`test_transfer_id_replay_requires_same_payload_and_distinct_ids_can_reuse_stream`。
+
+- 通过真实 `FileTransferService` + SQLite 测试数据库建立同一 lease 的两个顺序传输，
+  使用与 Java/Gateway 相同的两个脱敏业务 ID；第一条完成后第二条才开始，保持既有
+  同方向并发门禁不变。
+- 两条 `FileTransferRecord` 均从 `STARTED` 到 `COMPLETED`；每条均有对应 `START`/
+  `COMPLETED` `FileTransferOutbox`，且对应 `AuditLog` action 为
+  `FILE_TRANSFER_START`/`FILE_TRANSFER_COMPLETED`，payload/audit 的 transfer_id 精确配对。
+- 同 ID 同 payload exact replay 幂等；同 ID 改变 digest 仍抛出
+  `ValueError("TRANSFER_ID_REUSED")`。
+
+执行命令与结果：
+
+```text
+$env:PYTHONPATH = (Resolve-Path backend).Path
+python -m pytest -q backend/tests/test_fe012_file_transfer.py -k transfer_id_replay_requires_same_payload_and_distinct_ids_can_reuse_stream
+1 passed, 14 deselected
+```
+
+上述三层使用同一脱敏 ID 向量做可核验配对，但本机没有把 Java bridge、Gateway HTTP
+和 backend MySQL 连接成公司运行时端到端链路；因此不把本地结果表述为公司环境端到端
+验收 PASS。
+
+## 3. 可重复 TDD RED→GREEN 记录
+
+### RED：旧 Java 把 stream 当业务 ID
+
+在业务 ID seam 实现前，以旧实现运行同一 Java 断言：两个独立 tunnel 都以
+`stream=0` 开始，断言两个业务 ID 不相等。旧实现将 `EventContext.transferId` 直接
+设为 stream，断言失败：
+
+```text
+docker run --rm --pull=never --platform linux/amd64 --mount type=bind,source=F:\\codex_worktree\\fe012-10-transfer-identity,target=/workspace --mount type=volume,source=remoteops-m2,target=/root/.m2 -w /workspace/gateway/guacamole-extension/production maven:3.9-eclipse-temurin-8@sha256:b595d84453cef0567168b65c0566743114a6a47d2ad7e7a712a20cf4f4555fd4 mvn -B '-Dtest=org.apache.guacamole.remoteops.LeaseTransferStreamEpochTest#sameLeaseDifferentTunnelsMayReuseStreamZeroWithDistinctBusinessIds' test
+Tests run: 1, Failures: 1, Errors: 0, Skipped: 0
+java.lang.AssertionError: protocol stream numbers must not be business IDs. Actual: 0
+```
+
+这是本任务的身份 RED；不是 metadata 协议向量 RED。
+
+### RED：旧 Gateway/backend 冲突事实
+
+旧 Java 输出两个相同的业务值 `transfer_id="0"` 时，Gateway 的同一
+`transfer|lease|transfer_id|status` key 在第二条不同 payload 上保持安全拒绝：
+
+```text
+assert conflict.value.code == "EVENT_PAYLOAD_CONFLICT"
+assert conflict.value.status_code == 409
+```
+
+旧 backend 对相同业务 ID 的不同文件摘要也拒绝复用：
+
+```text
+with pytest.raises(ValueError, match="TRANSFER_ID_REUSED"):
+    service.start(... transfer_id="0", file_name_digest="b" * 64)
+```
+
+在旧 backend 测试中该断言曾失败为 `Failed: DID NOT RAISE`；补齐 payload identity
+判断后变为 GREEN。Gateway 的现有 store/sql store 唯一键和 409 contract 保持不变，
+本 follow-up 记录的是旧身份造成的冲突事实，不把安全负向断言伪称为“修复后成功”。
+
+### GREEN：新业务 ID与第二条 terminal
+
+- Java 注入 generator 后，两个 stream=0 传输分别得到上述两个 UUID，且各自
+  `[START, COMPLETE]` 使用同一 ID。
+- Gateway 两个 UUID 各自落 `STARTED`/`COMPLETED` event/outbox；exact replay 幂等，
+  payload conflict 仍为 `EVENT_PAYLOAD_CONFLICT`/409。
+- backend 两个 UUID 各自形成 transfer record、`START`/`COMPLETED` outbox 和两条
+  对应 audit；exact replay 与 `TRANSFER_ID_REUSED` 负向断言均 GREEN。
+- metadata `body/blob/end/late ack -> put(stream=0)` 向量在原测试中本已 GREEN，
+  本记录仅将其作为保护性回归，不伪称为本 follow-up 的 RED。
+
+## 4. 最终门禁与发布边界
+
+- Java 全量：`140/140 PASS`。
+- Gateway 全量：`145 passed, 5 skipped`。
+- Backend 全量：`370 passed, 14 skipped`。
+- 受影响 Python ruff：`PASS`；FE009 合同脚本：`PASS`；`git diff --check`：`PASS`。
+- Mypy 仍有未触碰的既有基线错误：Gateway `app/poc/companion.py` 5 项；Backend
+  `app/workspaces/reuse.py`、`app/workspaces/service.py`、`app/api/workspaces.py` 8 项。
+- 公司 Linux/amd64 Docker Compose、真实 Windows RDP、Guacamole/guacd、5 分钟会话、
+  真实上传下载和现场审计：`COMPANY_PENDING`。
+- 本 follow-up 未组 ZIP/JAR/镜像，未修改 evidence/company-returned，未 merge main，
+  未 push GitHub；Maven 容器使用 `--rm` 自动清理，缓存卷 `remoteops-m2` 保留。

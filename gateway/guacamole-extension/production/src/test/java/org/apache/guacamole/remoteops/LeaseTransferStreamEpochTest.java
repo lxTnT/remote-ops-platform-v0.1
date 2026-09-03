@@ -174,26 +174,44 @@ public final class LeaseTransferStreamEpochTest {
     public void sameLeaseDifferentTunnelsMayReuseStreamZeroWithDistinctBusinessIds()
             throws Exception {
         String leaseId = UUID.randomUUID().toString();
-        List<String> firstStartIds =
+        UUID firstBusinessId = UUID.fromString(
+                "11111111-1111-4111-8111-111111111111");
+        UUID secondBusinessId = UUID.fromString(
+                "22222222-2222-4222-8222-222222222222");
+        List<String> firstEventIds =
                 Collections.synchronizedList(new ArrayList<String>());
-        List<String> secondStartIds =
+        List<LeaseTransferEventBridge.EventKind> firstEventKinds =
+                Collections.synchronizedList(
+                        new ArrayList<LeaseTransferEventBridge.EventKind>());
+        List<String> secondEventIds =
                 Collections.synchronizedList(new ArrayList<String>());
+        List<LeaseTransferEventBridge.EventKind> secondEventKinds =
+                Collections.synchronizedList(
+                        new ArrayList<LeaseTransferEventBridge.EventKind>());
         LeaseTransferEventBridge firstBridge = new LeaseTransferEventBridge(
                 (context, kind, byteCount, reasonCode) -> {
-                    if (kind == LeaseTransferEventBridge.EventKind.START)
-                        firstStartIds.add(context.getTransferId());
+                    firstEventIds.add(context.getTransferId());
+                    firstEventKinds.add(kind);
                 });
         LeaseTransferEventBridge secondBridge = new LeaseTransferEventBridge(
                 (context, kind, byteCount, reasonCode) -> {
-                    if (kind == LeaseTransferEventBridge.EventKind.START)
-                        secondStartIds.add(context.getTransferId());
+                    secondEventIds.add(context.getTransferId());
+                    secondEventKinds.add(kind);
                 });
         LeaseDrivePolicy policy = new LeaseDrivePolicy(
                 true, true, "RemoteOps 文件中转", DRIVE_PATH, true);
         LeaseTransferProtocol firstProtocol = new LeaseTransferProtocol(
-                policy, firstBridge, leaseId, "operator-redacted");
+                policy, firstBridge, leaseId, "operator-redacted", System::nanoTime,
+                LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
+                LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
+                LeaseTransferDiagnostics.loggingSink(), null, null,
+                () -> firstBusinessId);
         LeaseTransferProtocol secondProtocol = new LeaseTransferProtocol(
-                policy, secondBridge, leaseId, "operator-redacted");
+                policy, secondBridge, leaseId, "operator-redacted", System::nanoTime,
+                LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
+                LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
+                LeaseTransferDiagnostics.loggingSink(), null, null,
+                () -> secondBusinessId);
         LeaseTransferSocket firstSocket = null;
         LeaseTransferSocket secondSocket = null;
         LeaseTransferRegistry.setTransfersEnabled(true);
@@ -201,19 +219,27 @@ public final class LeaseTransferStreamEpochTest {
         try {
             firstSocket = (LeaseTransferSocket) firstProtocol.decorate(new MemorySocket());
             secondSocket = (LeaseTransferSocket) secondProtocol.decorate(new MemorySocket());
-            Assert.assertTrue(firstProtocol.observeClient(firstSocket,
-                    new GuacamoleInstruction("file", "0", "text/plain", "first.txt")));
-            Assert.assertTrue(secondProtocol.observeClient(secondSocket,
-                    new GuacamoleInstruction("file", "0", "text/plain", "second.txt")));
+            completeUpload(firstProtocol, firstSocket, "0", "first.txt");
+            completeUpload(secondProtocol, secondSocket, "0", "second.txt");
 
-            Assert.assertEquals(1, firstStartIds.size());
-            Assert.assertEquals(1, secondStartIds.size());
+            Assert.assertEquals(2, firstEventIds.size());
+            Assert.assertEquals(2, secondEventIds.size());
             Assert.assertNotEquals("protocol stream numbers must not be business IDs",
-                    firstStartIds.get(0), secondStartIds.get(0));
-            UUID.fromString(firstStartIds.get(0));
-            UUID.fromString(secondStartIds.get(0));
-            Assert.assertEquals(1, firstProtocol.activeTransferCount());
-            Assert.assertEquals(1, secondProtocol.activeTransferCount());
+                    firstEventIds.get(0), secondEventIds.get(0));
+            Assert.assertEquals(firstBusinessId.toString(), firstEventIds.get(0));
+            Assert.assertEquals(secondBusinessId.toString(), secondEventIds.get(0));
+            Assert.assertEquals(Arrays.asList(firstEventIds.get(0), firstEventIds.get(0)),
+                    firstEventIds);
+            Assert.assertEquals(Arrays.asList(secondEventIds.get(0), secondEventIds.get(0)),
+                    secondEventIds);
+            Assert.assertEquals(Arrays.asList(
+                    LeaseTransferEventBridge.EventKind.START,
+                    LeaseTransferEventBridge.EventKind.COMPLETE), firstEventKinds);
+            Assert.assertEquals(Arrays.asList(
+                    LeaseTransferEventBridge.EventKind.START,
+                    LeaseTransferEventBridge.EventKind.COMPLETE), secondEventKinds);
+            Assert.assertEquals(0, firstProtocol.activeTransferCount());
+            Assert.assertEquals(0, secondProtocol.activeTransferCount());
         }
         finally {
             if (firstSocket != null && firstSocket.isOpen())

@@ -453,22 +453,30 @@ def test_extension_transfer_ids_are_distinct_and_exact_replay_is_fail_closed() -
     )
     service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
 
-    def payload(transfer_id: str, session_id: str, file_digest: str):
+    def payload(
+        transfer_id: str,
+        session_id: str,
+        file_digest: str,
+        *,
+        status: str = "STARTED",
+        byte_count: int = 0,
+        reason_code: str = "TRANSFER_STARTED",
+    ):
         return ExtensionTransferEventRequest(
             browser_ticket=redirect.ticket,
             browser_session=redirect.browser_session,
             guacamole_session_id=session_id,
             transfer_id=transfer_id,
             direction="UPLOAD",
-            status="STARTED",
-            byte_count=0,
+            status=status,
+            byte_count=byte_count,
             extension="txt",
-            reason_code="TRANSFER_STARTED",
+            reason_code=reason_code,
             file_name_digest=file_digest,
         )
 
-    first_id = str(uuid4())
-    second_id = str(uuid4())
+    first_id = "11111111-1111-4111-8111-111111111111"
+    second_id = "22222222-2222-4222-8222-222222222222"
     first_payload = payload(first_id, "tunnel-stream-zero-a", "a" * 64)
     second_payload = payload(second_id, "tunnel-stream-zero-b", "b" * 64)
     first = service.extension_transfer_event(first_payload)
@@ -479,13 +487,47 @@ def test_extension_transfer_ids_are_distinct_and_exact_replay_is_fail_closed() -
     assert store.find_event(first.event_key) is first
     assert store.find_event(second.event_key) is second
 
+    first_terminal = service.extension_transfer_event(
+        payload(
+            first_id,
+            "tunnel-stream-zero-a",
+            "a" * 64,
+            status="COMPLETED",
+            byte_count=2,
+            reason_code="TRANSFER_COMPLETED",
+        )
+    )
+    second_terminal = service.extension_transfer_event(
+        payload(
+            second_id,
+            "tunnel-stream-zero-b",
+            "b" * 64,
+            status="COMPLETED",
+            byte_count=3,
+            reason_code="TRANSFER_COMPLETED",
+        )
+    )
+    assert first_terminal.event_id != second_terminal.event_id
+    assert first_terminal.event_key != second_terminal.event_key
+    assert store.find_event(first_terminal.event_key) is first_terminal
+    assert store.find_event(second_terminal.event_key) is second_terminal
+    assert first_terminal.body["transfer_id"] == first_id
+    assert second_terminal.body["transfer_id"] == second_id
+    assert first_terminal.body["status"] == "COMPLETED"
+    assert second_terminal.body["status"] == "COMPLETED"
+    assert len(store.events) == 4
+    assert {
+        event.body["transfer_id"] for event in store.events.values()
+    } == {first_id, second_id}
+
     replay = service.extension_transfer_event(payload(first_id, "tunnel-stream-zero-a", "a" * 64))
     assert replay.event_id == first.event_id
-    assert len(store.events) == 2
+    assert len(store.events) == 4
 
     with pytest.raises(GatewayError) as conflict:
         service.extension_transfer_event(payload(first_id, "tunnel-stream-zero-b", "c" * 64))
     assert conflict.value.code == "EVENT_PAYLOAD_CONFLICT"
+    assert conflict.value.status_code == 409
     assert store.events[first.event_key].last_error_class == "EVENT_PAYLOAD_CONFLICT"
 
 

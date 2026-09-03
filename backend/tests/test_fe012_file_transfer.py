@@ -6,12 +6,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, update
+from sqlalchemy import create_engine, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.db.base import Base
 from app.db.models import (
+    AuditLog,
     EnvironmentType,
     FileTransferOutbox,
     FileTransferSetting,
@@ -176,8 +177,8 @@ def test_transfer_id_replay_requires_same_payload_and_distinct_ids_can_reuse_str
     session.add(FileTransferSetting(id="global", kill_switch_enabled=False))
     session.commit()
     service = FileTransferService(session, transfer_root=tmp_path, host_free_bytes=30 * 1024**3)
-    first_id = str(uuid.uuid4())
-    second_id = str(uuid.uuid4())
+    first_id = "11111111-1111-4111-8111-111111111111"
+    second_id = "22222222-2222-4222-8222-222222222222"
 
     first = service.start(
         lease=lease,
@@ -223,6 +224,61 @@ def test_transfer_id_replay_requires_same_payload_and_distinct_ids_can_reuse_str
     )
     assert second.id != first.id
     assert second.transfer_id != first.transfer_id
+
+    first_completed = service.terminal(
+        transfer_id=first.id,
+        status=TransferStatus.COMPLETED,
+        byte_count=1,
+        reason_code="TRANSFER_COMPLETED",
+    )
+    second_completed = service.terminal(
+        transfer_id=second.id,
+        status=TransferStatus.COMPLETED,
+        byte_count=2,
+        reason_code="TRANSFER_COMPLETED",
+    )
+    assert first_completed.status == TransferStatus.COMPLETED
+    assert second_completed.status == TransferStatus.COMPLETED
+
+    outbox = list(
+        session.scalars(
+            select(FileTransferOutbox)
+            .where(FileTransferOutbox.transfer_id.in_((first.id, second.id)))
+            .order_by(FileTransferOutbox.transfer_id, FileTransferOutbox.event_kind)
+        ).all()
+    )
+    assert {(item.transfer_id, item.event_kind) for item in outbox} == {
+        (first.id, "START"),
+        (first.id, "COMPLETED"),
+        (second.id, "START"),
+        (second.id, "COMPLETED"),
+    }
+    assert {
+        item.payload["transfer_id"]
+        for item in outbox
+    } == {first_id, second_id}
+
+    audit_rows = list(
+        session.scalars(
+            select(AuditLog)
+            .where(
+                AuditLog.object_type == "FILE_TRANSFER",
+                AuditLog.object_id.in_((first.id, second.id)),
+            )
+            .order_by(AuditLog.object_id, AuditLog.action)
+        ).all()
+    )
+    assert {(item.object_id, item.action) for item in audit_rows} == {
+        (first.id, "FILE_TRANSFER_START"),
+        (first.id, "FILE_TRANSFER_COMPLETED"),
+        (second.id, "FILE_TRANSFER_START"),
+        (second.id, "FILE_TRANSFER_COMPLETED"),
+    }
+    assert {
+        item.change_summary["transfer_id"]
+        for item in audit_rows
+        if item.change_summary is not None
+    } == {first_id, second_id}
 
 
 def test_direction_and_kill_switch_are_fail_closed_without_touching_rdp(
