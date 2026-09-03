@@ -614,3 +614,10 @@ FE-012-11 的 `RemoteOps-Files`、Windows open/list/read 已取得公司 PASS。
 禁止猜改 terminal TTL、全局清表、吞异常或以协议级 POC 代签正式 UI/RDPDR。任务只产出实现与复审记录，
 不组 JAR/镜像/ZIP、不 merge/push。公司现场使用的 Docker 29 手工 tag 和 Frontend 网络受控重建另列发布链
 阻断，必须在未来 r4 发布冻结前单独关闭。
+
+本轮 FE-012-13 切片验证在生产 `LeaseTransferConnection.connect()` 生命周期下无法稳定重放公司报告的
+`FOREIGN_OR_LATE_STREAM_DROPPED`：每次连接都会由 `ProtocolFactory` 创建新的 `LeaseTransferProtocol`，
+而现有回传没有提供可复核的 session/decorator generation、关闭来源及后续 `file/blob/end/ack` 序列。
+执行器已停止猜测性修改，工作树保持 clean；任务状态为 `IMPLEMENTATION_BLOCKED_COMPANY_FIXTURE`。
+下载缺陷仍可独立修复，但在取得公司最小脱敏协议/生命周期 fixture 前，DEF-FE012-09 不得关闭或进入 r4
+发布冻结。

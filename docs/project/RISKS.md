@@ -345,12 +345,15 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
 
 ## 2026-09-04：FE-012 v0.9.0-r3 公司文件传输阻断
 
-- **R-113 / OPEN / P1 / RECONNECT_UPLOAD_FALSE_REJECTION**：r3 已关闭业务 `transfer_id` 冲突，但公司在
-  UPLOAD_ONLY 租约经历 disconnect 与短窗口多次 connect 后，稳定观察到合法新上传持续被
+- **R-113 / BLOCKED_COMPANY_FIXTURE / P1 / RECONNECT_UPLOAD_FALSE_REJECTION**：r3 已关闭业务 `transfer_id`
+  冲突，但公司在 UPLOAD_ONLY 租约经历 disconnect 与短窗口多次 connect 后，稳定观察到合法新上传持续被
   `FOREIGN_OR_LATE_STREAM_DROPPED`，且原生进度无法结束。`recent_terminal=true` 已限定解释器拦截点，
-  但 socket identity + 5 秒 TTL 与跨重连长时间现象矛盾，禁止直接改 TTL 或全局清表。FE012-13 必须先用
-  socket/decorator generation、terminal 创建/清除原因和现场协议向量形成确定性 RED，再最小修复并保持
-  late fragment、身份、方向、审计和 tunnel 安全合同。
+  但 socket identity + 5 秒 TTL 与跨重连长时间现象矛盾。FE012-13 已按生产
+  `LeaseTransferConnection.connect()`、decorated Reader/Writer 和 `tunnel.close()` 生命周期尝试复现，
+  发现每次连接都会创建新的 `LeaseTransferProtocol`，现有回传没有 session/decorator generation、正式
+  关闭来源及后续 `file/blob/end/ack` 序列，无法形成可信本机 RED。禁止直接改 TTL、全局清表或放行未知流；
+  待公司提供最小脱敏生命周期/协议 fixture 后再最小修复，并保持 late fragment、身份、方向、审计和
+  tunnel 安全合同。
 - **R-114 / OPEN / P1 / NATIVE_DOWNLOAD_ENTRY_WIRING**：r3 BOTH 可浏览 Shared Drive 文件，但单击/双击均未
   产生下载链路；Windows 写特殊 `Download` 目录同时由 guacd 以 `File open refused (-2)` 拒绝。协议级
   POC 下载 PASS 只证明底层能力，不能代签正式菜单和 RDPDR 两入口。FE012-13 必须分别建立浏览器动作、
