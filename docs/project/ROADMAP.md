@@ -1,7 +1,7 @@
 # 项目路线图
 
 更新时间：2026-09-03
-项目阶段：Phase 3 FE-012 r2 公司阻断收口 — FE012-10 已实现/复审/主线集成，Windows RDPDR 入口执行最小差异补证，FE-010 延期
+项目阶段：Phase 3 FE-012 r2 公司阻断收口 — FE012-10 已实现/复审/主线集成，FE012-11 ASCII RDPDR 盘名单变量修复待执行，FE-010 延期
 
 ## 总体目标
 
@@ -150,9 +150,12 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
 - FE012-10 已在 `c18ea99c…` 完成 stream/business transfer ID 解耦、跨 session terminal 配对、retry
   稳定性回归和旧基线 RED fixture；Spec/Standards 双轴均 PASS。现有 r2 ZIP 因源码前进而失效，不能继续
   作为公司验证输入。
-- 下一顺序固定为：公司按最小补验说明定位 Windows RDPDR 盘不可用差异；再从新的 clean `main` SHA
-  重新冻结并生成唯一候选包，执行真实上传/下载、审计、释放和 rollback/redeploy。没有 DEF-07 根因和
-  新候选包现场证据前不关闭 FE012 或 Phase 3。
+- 公司最小补验已达到 `EVIDENCE_SUFFICIENT_FOR_DEVELOPMENT`：RDPDR 协商、路径、挂载和权限通过，
+  硬编码中文共享名在 Windows 侧损坏/截断且无法打开。FE012-11 已冻结为 ASCII 协议盘名单变量修复，
+  不改 Compose、权限、路径和传输安全合同。
+- 下一顺序固定为：实现/双轴复审 FE012-11 → 从新的 clean `main` SHA 重新冻结并生成唯一候选包 →
+  公司先判定 `\\tsclient` open/read/write，再执行真实上传/下载、审计、释放和 rollback/redeploy。ASCII
+  名完整但仍不可读写时，首要假设视为被证伪并转设备级诊断；无现场证据前不关闭 FE012 或 Phase 3。
 
 ## 阶段控制原则
 

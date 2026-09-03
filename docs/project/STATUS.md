@@ -1,9 +1,9 @@
 # 项目状态
 
 更新时间：2026-09-03
-总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 v0.9.0-r2 COMPANY_BLOCKED / FILE_TRANSFER_BLOCKED / FE012-10_LOCAL_IMPLEMENTED_REVIEW_PASS / MAIN_INTEGRATED / PACKAGE_SUPERSEDED_BY_SOURCE_CHANGE / COMPANY_PENDING
-当前阶段：FE012-10 已完成实现、双轴复审和主线集成；现有 r2 ZIP 不再用于后续验证，先执行 DEF-07 最小差异补证，再从新冻结 SHA 生成下一候选包
-健康度：黄色（资源、刷新和释放主链已现场通过；文件传输尚有一个已确认 P1 和一个待定位的 Windows RDPDR P1，r2 不得扩围）
+总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 v0.9.0-r2 COMPANY_BLOCKED / FILE_TRANSFER_BLOCKED / FE012-10_LOCAL_IMPLEMENTED_REVIEW_PASS / MAIN_INTEGRATED / FE012-11_SCOPE_FROZEN / COMPANY_PENDING
+当前阶段：DEF-07 最小差异补证已达到 EVIDENCE_SUFFICIENT_FOR_DEVELOPMENT；FE012-11 以 ASCII 协议盘名单变量修复进入待执行，现有 r2 ZIP 不再用于后续验证
+健康度：黄色（资源、刷新和释放主链已现场通过；文件传输仍有 FE012-10 待公司复验和 Windows RDPDR 盘不可用 P1，r2 不得扩围）
 
 FE-012 已按 D-089/ADR-0066 冻结为下一个累计试用包：管理员资源配置闭环、页面状态新鲜度、
 DISCONNECTED 重连前按需 Proxmox 刷新、活动 RDP 到期自动受控撤销、安全完成后自动复用，以及
@@ -172,9 +172,9 @@ rollback/redeploy 仍为后续硬门禁。
   preflight/load/deploy/status/validate 和 11 容器健康通过。
 - 公司已现场确认 FE012-09 的 transfer-status、terminal disconnect/release、revoke reason，以及 FE012-08
   申请时自动刷新修复成立；租约释放后测试实例均回到 `AVAILABLE/READY`。
-- 文件传输继续 `BLOCKED`：Windows 重定向盘可见但无法打开的行为缺陷成立，具体 RDPDR 根因仍需
-  `docs/development/FE-012-r2-公司文件传输差异补验说明.md` 的最小差异证据；不得凭 WMI 盘符或中文盘名
-  猜测修改。
+- 文件传输继续 `BLOCKED`：公司最小差异补验已证明 RDPDR 1.13 协商、`\\tsclient` 根、drive-path、
+  guacd 挂载和目录权限正常，并观察到硬编码中文共享名损坏/截断及 filesystem open 失败；结论为
+  `EVIDENCE_SUFFICIENT_FOR_DEVELOPMENT`。中文盘名兼容性是首要、可证伪假设，尚未写成已确认根因。
 - 已在源码与真实 Gateway service seam 确认扩展把可复用 Guacamole `stream=0` 当作业务 `transfer_id`，
   同租约第二次传输先在 Gateway 触发 `EVENT_PAYLOAD_CONFLICT`，后端还会触发全局
   `TRANSFER_ID_REUSED`。`FOREIGN_OR_LATE_STREAM_DROPPED` 暂作为 audit start 失败的下游症状，不立第二根因。
@@ -185,7 +185,11 @@ rollback/redeploy 仍为后续硬门禁。
 - r1 未曾获得公司批准，不能作为“上一批准包”；当前 `ROLLBACK_TARGET=BLOCKED`，除非公司提供另一精确
   已批准且数据库兼容的目标包。
 - FE012-10 的旧基线 RED fixture、F10-08 三层 terminal/audit 配对和 F10-03 HTTP retry 证据已版本化；
-  主线实现仍等待公司真实运行栈验证，DEF-FE012-07 的 RDPDR 行为仍独立待定位。
+  主线实现仍等待公司真实运行栈验证。
+- `docs/tasks/FE-012-11-v0.9.0-r3-RDPDR共享名兼容性修复.md` 已冻结：仅把生产协议盘名跨后端、Gateway、
+  Java 统一为 `RemoteOps-Files`，保持路径、权限、方向、审计和拓扑不变；本地只证明合同，最终根因由
+  公司 `\\tsclient` open/read/write 单变量对照判定。若 ASCII 名完整但仍不可读写，立即停止并转 RDPDR
+  设备级诊断，不继续猜改。
 
 ## 已完成
 

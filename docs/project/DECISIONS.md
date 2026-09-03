@@ -1,6 +1,6 @@
 # 项目决策记录
 
-更新时间：2026-09-02
+更新时间：2026-09-03
 
 状态：`ACCEPTED` / `PROVISIONAL` / `SUPERSEDED`
 
@@ -101,7 +101,8 @@
 | D-092 | ACCEPTED / RC3_COMPANY_PASS / POC_COMPLETE / NON-DELIVERY / FE012-05_UNBLOCKED | FE-012-04H 以真实上传路径、逐流拒绝、显式紧急开关和可注入审计收口 rc3 POC | rc3 接受受控根路径/嵌套上传名并拒绝越界；STREAM/DIRECTION BUSY、方向拒绝、kill switch 和审计开始失败只终止当前文件流，不杀 tunnel；普通方向策略按租约冻结，全局开关即时生效；POC-only generation 注入不进入默认生产 JAR。精确包 `v0.5.5-rc3` 绑定 SOURCE `4af238c1…`、SHA-256 `ef2238ff…`，公司真实 Guacamole/guacd/Windows RDP/RDPDR/Compose 取得 11/11 与 `POC_RESULT=PASS`。fresh UPLOAD_ONLY 策略快照和 25 字节协议上传证明映射正确，初版 DEF-POC-16 撤销为自动化注入测试伪影；无 rc4。FE012-05 可进入正式实现，但原生 Guacamole 文件选择器人工 UX、生产接线、累计公司验收及 rollback/redeploy 不由 POC 代签。详见 FE-012-04H 与 FE-012-05。 |
 | D-093 | ACCEPTED / FE012-05_LOCAL_IMPLEMENTED_REVIEW_PASS / RELEASE_PREP | FE-012 累计试用包必须以单一冻结 SHA 绑定发布链和公司入口 | FE012-05B/FIX-01～04 已完成正式实现并通过第七轮 Spec/Standards 双轴复审；旧 FE-009 validator 的真实源码树误报已修复，敏感扫描仅放行非引号 `setting(*_PROPERTY|*_ENV)` 解析器标识符并保留硬编码负向。FE012-07 使用专用 builder/validator 生成 `FE-012-remote-ops-v0.9.0-r1.zip`，包内排除 POC/evidence/docs/project，绑定当前生产 JAR、linux/amd64 镜像 Manifest、SOURCE-COMMIT、根 Manifest 和外层 SHA。发布冻结后任何包内代码、脚本、合同或文档变化都使包失效并必须重新冻结；公司浏览器、真实文件选择器、RDP、审计、清理和 rollback/redeploy 证据仍保持 `COMPANY_PENDING`。详见 FE-012 主任务与 RELEASE-CHECKLIST。 |
 | D-094 | ACCEPTED / FE012-09_LOCAL_IMPLEMENTED_REVIEW_PASS / MAIN_INTEGRATED / v0.9.0-r1_COMPANY_FAIL | FE-012 公司阻断以一个原子任务修复 HTTP 状态适配、terminal event durability 和 revoke reason | `v0.9.0-r1` 继续 `COMPANY_FAIL/PACKAGE_SUPERSEDED`。FE-012-09 已在 Gateway HTTP adapter seam 规范化 transfer status，并在事件存储 seam 以精确 ticket/launch/lease/tunnel 身份、固定长度内部 marker 和 terminal fence 闭环 missing-predecessor；MySQL lock conflict 与 Java close 使用类型化有界重试。旧票新 connect、跨租约、payload conflict 与 backend witness 继续 fail-closed；`NEW_SESSION_AFTER_DISCONNECT` 仅为 housekeeping。最终 Spec/Standards 无 P0/P1/P2并已合入 main；重新冻结前不得生成 `v0.9.0-r2`。 |
-| D-095 | ACCEPTED / FE012-10_SCOPE_FROZEN / r2_FILE_TRANSFER_BLOCKED | Guacamole 协议流身份与平台业务传输身份必须分离 | Guacamole stream number 只在当前 socket/tunnel、方向和代际内路由，允许跨连接复用；每个被接受的文件传输由 production 扩展生成不可预测、全局唯一的业务 ID，并在 START/COMPLETE/FAILED/CANCEL 及有界重试中保持稳定。Gateway/backend 既有 exact replay、payload conflict、全局唯一和 fail-closed 合同保留，不以删唯一约束或吞 409 绕过。r2 的 `FOREIGN_OR_LATE_STREAM_DROPPED` 先按业务 ID 冲突的下游症状处理，只有修复后独立 RED 才另立根因；Windows RDPDR 盘不可用另走公司差异补证。详见 FE-012-10。 |
+| D-095 | ACCEPTED / FE012-10_LOCAL_IMPLEMENTED_REVIEW_PASS / MAIN_INTEGRATED / COMPANY_PENDING | Guacamole 协议流身份与平台业务传输身份必须分离 | Guacamole stream number 只在当前 socket/tunnel、方向和代际内路由，允许跨连接复用；每个被接受的文件传输由 production 扩展生成不可预测、全局唯一的业务 ID，并在 START/COMPLETE/FAILED/CANCEL 及有界重试中保持稳定。Gateway/backend 既有 exact replay、payload conflict、全局唯一和 fail-closed 合同保留，不以删唯一约束或吞 409 绕过。r2 的 `FOREIGN_OR_LATE_STREAM_DROPPED` 先按业务 ID 冲突的下游症状处理，只有修复后独立 RED 才另立根因；本地实现和双轴复审已完成，仍等待下一候选包公司验证。详见 FE-012-10。 |
+| D-096 | ACCEPTED / FE012-11_SCOPE_FROZEN / COMPANY_HYPOTHESIS_TEST_REQUIRED | RDPDR 协议盘名使用固定 ASCII 值，中文只作产品显示 | 公司 r2 补验已排除 RDPDR 协商、drive-path、guacd 挂载和目录权限，观察到硬编码中文共享名损坏/截断并导致 Windows 入口无法打开。后端、Gateway 与生产 Java 扩展统一使用精确 `RemoteOps-Files`，不拼接医院、用户、租约或目录信息；旧值和任意漂移继续 fail-closed。该修改是可证伪的兼容性假设，本地合同测试不代替公司 `\\tsclient` open/read/write；若 ASCII 名完整但仍失败，停止并另立设备级诊断任务。详见 FE-012-11。 |
 
 ## 待决策事项
 

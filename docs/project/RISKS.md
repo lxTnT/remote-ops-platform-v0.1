@@ -1,6 +1,6 @@
 # 项目风险登记册
 
-更新时间：2026-08-31
+更新时间：2026-09-03
 
 概率/影响：高、中、低
 
@@ -328,10 +328,11 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
   event key 随机化绕过；FE012-10 已生成每传输唯一业务 ID 并贯穿全生命周期，本机复审与门禁通过；公司
   仍需在新候选包中验证同租约跨连接、真实审计和重试行为。stream 继续只作 socket-local 路由，
   exact replay/fail-closed 门禁保持。
-- **R-110 / OPEN / P1 / WINDOWS_RDPDR_DRIVE_UNUSABLE / COMPANY_DIFFERENTIAL_REQUIRED**：r2 真实 Windows 中
-  重定向盘入口可见但无法浏览读写。菜单上传可落盘，现有证据不足以把根因归到中文盘名、guacd 权限、
-  FreeRDP 初始化或 WMI 盘符。公司只需补 `\\tsclient` 实际读写、guacd UID/mount/目录权限、RDPDR
-  device announce/open 日志及可得时的 rc3 对照；补证前不得猜测修改 Compose/JAR/Windows 策略。
+- **R-110 / READY_FOR_BOUNDED_FIX / P1 / WINDOWS_RDPDR_DRIVE_UNUSABLE / COMPANY_HYPOTHESIS_TEST_REQUIRED**：
+  r2 真实 Windows 中 `\\tsclient` 根可列出，但硬编码中文共享名损坏/截断且无法进入。公司补验已证明
+  RDPDR 1.13 协商、drive-path、guacd 挂载及目录读写权限正常，足以执行 FE012-11 的 ASCII 盘名单变量
+  修复；名称兼容性仍是待现场证伪的首要假设，不是已确认根因。新包中若 `RemoteOps-Files` 完整显示且
+  open/read/write 全 PASS 才可缓解风险；若名称完整但仍失败，立即停止并转 RDPDR 设备级 debug 诊断。
 - **R-111 / OPEN / P1 / ROLLBACK_TARGET_MISSING**：r1 未获得公司批准且存在 P1，不能作为 r2 的批准回滚目标。
   在找到精确已批准、数据库兼容且有现场证据的包前，`ROLLBACK_TARGET=BLOCKED`；保留旧容器/卷或未执行
   rollback 不得写成 PASS。
