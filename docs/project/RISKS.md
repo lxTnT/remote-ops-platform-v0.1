@@ -340,5 +340,5 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
 - **R-112 / MITIGATED_LOCAL / P1 / FE012_R3_RELEASE_CONTRACT / COMPANY_PENDING**：r3 发布前发现 builder、
   validator 和累计手册仍锁定 r2，且初版升级遗漏 `TSCLIENT_READ/WRITE` 精确门禁、允许回滚目标占位及
   任意输出目录。FE012-12 已固定 r3 版本和独立 `artifacts/fe012-r3/`，对八个累计字段执行逐行模板校验，
-  并固定 `ROLLBACK_TARGET=BLOCKED`；正负包和旧 FE-009 兼容门禁通过后才允许冻结。JAR、镜像、最终 ZIP
-  与公司真实执行尚未完成，故风险不关闭。
+  并固定 `ROLLBACK_TARGET=BLOCKED`；正负包和旧 FE-009 兼容门禁通过后才允许冻结。制品状态仅由
+  ZIP/sidecar/SOURCE/Manifest/SHA 判定；公司真实执行未关闭，故风险不关闭。

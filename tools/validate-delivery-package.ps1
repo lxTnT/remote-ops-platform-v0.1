@@ -377,7 +377,7 @@ try {
                 throw "FE-012 cumulative company guide has missing or invalid $marker field"
             }
         }
-        if ($fe012GuideText -notmatch '(?m)^ROLLBACK_TARGET=BLOCKED$') {
+        if ($fe012GuideText -notmatch '(?m)^ROLLBACK_TARGET=BLOCKED\r?$') {
             throw 'FE-012 cumulative company guide must freeze ROLLBACK_TARGET=BLOCKED'
         }
         if ($readmeText -notmatch 'FE-012-.*\.md first; it is the only FE-012 company entry' -or

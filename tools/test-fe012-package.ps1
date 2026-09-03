@@ -121,7 +121,8 @@ function New-TestPackage {
         [bool]$DuplicateCompanyGuide = $false,
         [bool]$IncludePoc = $false,
         [string]$OmitCompanyMarker = '',
-        [string]$MalformedCompanyMarker = ''
+        [string]$MalformedCompanyMarker = '',
+        [bool]$CompanyGuideCrlf = $false
     )
     New-Item -ItemType Directory -Force -Path $Directory | Out-Null
     $imageDirectory = Join-Path $Directory 'deploy/p2-003/offline-images'
@@ -211,7 +212,12 @@ function New-TestPackage {
         })
     }
     $companyGuideText = $companyGuideLines -join "`n"
-    [IO.File]::WriteAllText($companyGuide, "$companyGuideText`n", $utf8)
+    $companyGuideTerminator = "`n"
+    if ($CompanyGuideCrlf) {
+        $companyGuideText = $companyGuideText.Replace("`n", "`r`n")
+        $companyGuideTerminator = "`r`n"
+    }
+    [IO.File]::WriteAllText($companyGuide, "$companyGuideText$companyGuideTerminator", $utf8)
     if ($DuplicateCompanyGuide) {
         [IO.File]::WriteAllText((Join-Path $Directory 'docs/development/FE-012-company-guide-duplicate.md'), "FE012_COMPANY_ENTRY=YES`n", $utf8)
     }
@@ -297,6 +303,14 @@ try {
     $positive = Invoke-Validator -ZipPath $positiveZip
     if ($positive.ExitCode -ne 0 -or $positive.Output -notmatch 'RESULT: PASS') {
         throw "FE-012 positive fixture did not pass`n$($positive.Output)"
+    }
+
+    $crlfDirectory = Join-Path $root 'positive-company-guide-crlf'
+    $crlfZip = Join-Path $root 'FE-012-positive-company-guide-crlf.zip'
+    New-TestPackage -Directory $crlfDirectory -ZipPath $crlfZip -SourceCommit $sourceCommit -CompanyGuideCrlf:$true
+    $crlfPositive = Invoke-Validator -ZipPath $crlfZip
+    if ($crlfPositive.ExitCode -ne 0 -or $crlfPositive.Output -notmatch 'RESULT: PASS') {
+        throw "FE-012 CRLF company-guide fixture did not pass`n$($crlfPositive.Output)"
     }
 
     foreach ($wrongPackageVersion in @('0.9.0-r1', '0.9.0-r2')) {

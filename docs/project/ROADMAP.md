@@ -1,7 +1,7 @@
 # 项目路线图
 
 更新时间：2026-09-03
-项目阶段：Phase 3 FE-012 r3 发布冻结 — FE012-10/11 已主线集成，FE012-12 发布链复审与候选包生成进行中，FE-010 延期
+项目阶段：Phase 3 FE-012 r3 发布合同 — FE012-10/11 已主线集成，FE012-12 固定发布与公司验收门禁，FE-010 延期
 
 ## 总体目标
 
@@ -157,8 +157,8 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
   魔法字符串 finding 和 Spec 跨层 HTTP/单入口合同 P2 均已关闭；已整合本地 `main`，真实 Windows
   RDPDR 读写仍待新候选包验证。
 - FE012-12 已把 builder、validator、唯一公司手册和累计矩阵升级到固定 `v0.9.0-r3`，并增加八个
-  FE012-10/11 字段的逐行合同、r1/r2 错误版本、受保护输出目录和回滚 `BLOCKED` 负向门禁；当前等待
-  最终双轴复审、主线冻结与全量 JAR/镜像/ZIP 构建。
+  FE012-10/11 字段的逐行合同、r1/r2 错误版本、受保护输出目录和回滚 `BLOCKED` 负向门禁；制品状态
+  只按同目录 ZIP、sidecar、SOURCE、Manifest 与 SHA 判定。
 - 下一顺序固定为：从包含 FE012-10/11/12 的 clean `main` SHA 重新冻结并生成唯一候选包 → 公司先判定
   `\\tsclient` open/read/write 与 UPLOAD_ONLY 方向拒绝，再执行真实上传/下载、审计、释放和
   rollback/redeploy。ASCII 名完整但 BOTH 下仍不可读写时，首要假设视为被证伪并转设备级诊断；无
