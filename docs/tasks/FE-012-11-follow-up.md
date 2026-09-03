@@ -73,6 +73,27 @@ Java full Maven test: 145 passed, 0 failed, 0 skipped
 git diff --check: PASS
 ```
 
+### 3.4 Spec 复审 P2 覆盖补强
+
+复审指出原合同测试没有直接走 Gateway `ControlClient` 的公共 HTTP seam，也没有一个单一
+入口同时核对 backend、Gateway 和生产 Java 的批准常量。未改变生产逻辑，补充测试现在用
+受控 JSON response opener 逐项覆盖 `authorize` 与 `transfer_policy`：缺失、旧中文、任意
+漂移和控制字符值均必须转换为 `CONTROL_API_VERSION_MISMATCH`/503；另增加 AST/源码合同
+检查，独立核对三层常量均为 `RemoteOps-Files` 且批准值为可打印 ASCII。
+
+这是对已在 `eba1b752` 修复的 fail-closed 行为补齐公共 seam 证据，属于 test-only 的覆盖
+修正；当前生产实现已正确时该补测基线直接 GREEN，不虚构额外生产 RED。
+
+复审后的实际结果：
+
+```text
+FE-012-11 Gateway contract tests: 14 passed, 0 failed
+Gateway full pytest: 159 passed, 5 skipped, 1 warning
+Java full Maven test: 145 passed, 0 failed, 0 skipped
+Gateway affected ruff + format: PASS
+git diff --check: PASS
+```
+
 ## 4. 公司验证待办
 
 本机结果仅为 `LOCAL_PASS`，不能证明 Windows RDPDR。主代理完成双轴审查、主线整合和
