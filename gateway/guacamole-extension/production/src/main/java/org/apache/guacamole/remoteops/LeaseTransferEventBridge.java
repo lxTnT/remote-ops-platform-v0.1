@@ -109,7 +109,10 @@ public final class LeaseTransferEventBridge {
         }
     }
 
-    /** Immutable context; no raw file name is accepted. */
+    /**
+     * Immutable business-transfer context; no raw file name or protocol
+     * stream number is accepted.
+     */
     public static final class EventContext {
 
         private final String leaseId;

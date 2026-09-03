@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
@@ -50,6 +51,7 @@ final class LeaseTransferInterpreter {
     private final String leaseId;
     private final String operatorId;
     private final LeaseTransferPathResolver pathResolver;
+    private final TransferIdGenerator transferIdGenerator;
     private final ConcurrentMap<TransferKey, TransferState> transfers =
             new ConcurrentHashMap<TransferKey, TransferState>();
     /**
@@ -105,12 +107,24 @@ final class LeaseTransferInterpreter {
             LongSupplier clockNanos, int metadataTerminalCapacity,
             long metadataTerminalTtlNanos, LeaseTransferDiagnostics.Sink diagnostics,
             LeaseTransferPathResolver pathResolver) {
+        this(policy, eventBridge, leaseId, operatorId, clockNanos, metadataTerminalCapacity,
+                metadataTerminalTtlNanos, diagnostics, pathResolver,
+                TransferIdGenerator.randomUuid());
+    }
+
+    LeaseTransferInterpreter(LeaseDrivePolicy policy,
+            LeaseTransferEventBridge eventBridge, String leaseId, String operatorId,
+            LongSupplier clockNanos, int metadataTerminalCapacity,
+            long metadataTerminalTtlNanos, LeaseTransferDiagnostics.Sink diagnostics,
+            LeaseTransferPathResolver pathResolver, TransferIdGenerator transferIdGenerator) {
         if (policy == null || eventBridge == null || leaseId == null || operatorId == null)
             throw new IllegalArgumentException("formal lease transfer protocol arguments are required");
         if (clockNanos == null || diagnostics == null
                 || metadataTerminalCapacity < 1
                 || metadataTerminalTtlNanos < 1L)
             throw new IllegalArgumentException("formal metadata terminal bounds are required");
+        if (transferIdGenerator == null)
+            throw new IllegalArgumentException("transfer ID generator is required");
         this.policy = policy;
         this.eventBridge = eventBridge;
         this.leaseId = leaseId;
@@ -120,6 +134,7 @@ final class LeaseTransferInterpreter {
         this.metadataTerminalTtlNanos = metadataTerminalTtlNanos;
         this.diagnostics = diagnostics;
         this.pathResolver = pathResolver;
+        this.transferIdGenerator = transferIdGenerator;
     }
 
     boolean observeClient(LeaseTransferSocket socket, GuacamoleInstruction instruction)
@@ -541,7 +556,6 @@ final class LeaseTransferInterpreter {
                 return false;
             }
         }
-        LeaseTransferEventBridge.EventContext context = context(direction, stream, safeFilename);
         synchronized (gate) {
             synchronized (LeaseTransferRegistry.admissionLock()) {
                 // Global cancellation and transfer admission share the registry's
@@ -565,6 +579,14 @@ final class LeaseTransferInterpreter {
                 }
                 if (hasDirection(direction)) {
                     rejectTransfer(socket, direction, stream, "FILE_TRANSFER_DIRECTION_BUSY");
+                    return false;
+                }
+                LeaseTransferEventBridge.EventContext context;
+                try {
+                    context = context(direction, nextTransferId(), safeFilename);
+                }
+                catch (GuacamoleException failure) {
+                    rejectTransfer(socket, direction, stream, "FILE_TRANSFER_ID_UNAVAILABLE");
                     return false;
                 }
                 try {
@@ -1192,7 +1214,7 @@ final class LeaseTransferInterpreter {
     }
 
     private LeaseTransferEventBridge.EventContext context(
-            LeaseTransferEventBridge.Direction direction, String stream, String filename)
+            LeaseTransferEventBridge.Direction direction, String transferId, String filename)
             throws GuacamoleException {
         String extension = "unknown";
         int dot = filename.lastIndexOf('.');
@@ -1202,7 +1224,20 @@ final class LeaseTransferInterpreter {
                 extension = candidate.toLowerCase(Locale.ROOT);
         }
         return new LeaseTransferEventBridge.EventContext(
-                leaseId, operatorId, stream, direction, extension, sha256(filename));
+                leaseId, operatorId, transferId, direction, extension, sha256(filename));
+    }
+
+    private String nextTransferId() throws GuacamoleException {
+        final UUID generated;
+        try {
+            generated = transferIdGenerator.next();
+        }
+        catch (RuntimeException failure) {
+            throw new GuacamoleException("FILE_TRANSFER_ID_UNAVAILABLE", failure);
+        }
+        if (generated == null)
+            throw new GuacamoleException("FILE_TRANSFER_ID_UNAVAILABLE");
+        return generated.toString();
     }
 
     /**

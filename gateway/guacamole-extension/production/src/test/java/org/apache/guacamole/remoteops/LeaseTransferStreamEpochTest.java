@@ -1,7 +1,9 @@
 package org.apache.guacamole.remoteops;
 
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Queue;
@@ -22,16 +24,22 @@ public final class LeaseTransferStreamEpochTest {
 
     private static final String DRIVE_PATH =
             "/transfer/0123456789abcdef0123456789abcdef";
+    private static final String FILESYSTEM_INDEX_MIME =
+            "application/vnd.glyptodon.guacamole.stream-index+json";
 
     @Test
     public void olderGlobalCancellationCannotCancelNewTransferOnSameSocket()
             throws Exception {
         String leaseId = UUID.randomUUID().toString();
+        List<String> startedTransfers =
+                Collections.synchronizedList(new ArrayList<String>());
         List<String> cancelledTransfers =
                 Collections.synchronizedList(new ArrayList<String>());
         LeaseTransferEventBridge bridge = new LeaseTransferEventBridge(
                 (context, kind, byteCount, reasonCode) -> {
-                    if (kind == LeaseTransferEventBridge.EventKind.CANCEL)
+                    if (kind == LeaseTransferEventBridge.EventKind.START)
+                        startedTransfers.add(context.getTransferId());
+                    else if (kind == LeaseTransferEventBridge.EventKind.CANCEL)
                         cancelledTransfers.add(context.getTransferId());
                 });
         LeaseTransferProtocol protocol = new LeaseTransferProtocol(
@@ -85,7 +93,9 @@ public final class LeaseTransferStreamEpochTest {
             releaseCancellation.countDown();
             globalCancellation.join(2000L);
             Assert.assertFalse(globalCancellation.isAlive());
-            Assert.assertEquals(Collections.singletonList("1"), cancelledTransfers);
+            Assert.assertEquals(2, startedTransfers.size());
+            Assert.assertEquals(Collections.singletonList(startedTransfers.get(0)),
+                    cancelledTransfers);
             Assert.assertEquals(1, protocol.activeTransferCount());
             Assert.assertTrue(raw.containsInstruction("ack", "1"));
             Assert.assertFalse(raw.containsInstruction("end", "2"));
@@ -106,11 +116,15 @@ public final class LeaseTransferStreamEpochTest {
     public void laterGlobalDisableCancelsNewEpochTransferWithoutClosingRdp()
             throws Exception {
         String leaseId = UUID.randomUUID().toString();
+        List<String> startedTransfers =
+                Collections.synchronizedList(new ArrayList<String>());
         List<String> cancelledTransfers =
                 Collections.synchronizedList(new ArrayList<String>());
         LeaseTransferEventBridge bridge = new LeaseTransferEventBridge(
                 (context, kind, byteCount, reasonCode) -> {
-                    if (kind == LeaseTransferEventBridge.EventKind.CANCEL)
+                    if (kind == LeaseTransferEventBridge.EventKind.START)
+                        startedTransfers.add(context.getTransferId());
+                    else if (kind == LeaseTransferEventBridge.EventKind.CANCEL)
                         cancelledTransfers.add(context.getTransferId());
                 });
         LeaseTransferProtocol protocol = new LeaseTransferProtocol(
@@ -141,7 +155,9 @@ public final class LeaseTransferStreamEpochTest {
                             "KILL_SWITCH", Instant.now(), "GLOBAL"));
 
             Assert.assertFalse(LeaseTransferRegistry.isTransferAllowed(leaseId));
-            Assert.assertEquals(Collections.singletonList("7"), cancelledTransfers);
+            Assert.assertEquals(1, startedTransfers.size());
+            Assert.assertEquals(Collections.singletonList(startedTransfers.get(0)),
+                    cancelledTransfers);
             Assert.assertEquals(0, protocol.activeTransferCount());
             Assert.assertTrue(raw.containsInstruction("end", "7"));
             Assert.assertTrue(raw.isOpen());
@@ -152,6 +168,292 @@ public final class LeaseTransferStreamEpochTest {
                 socket.close();
             LeaseTransferRegistry.setTransfersEnabled(true);
         }
+    }
+
+    @Test
+    public void sameLeaseDifferentTunnelsMayReuseStreamZeroWithDistinctBusinessIds()
+            throws Exception {
+        String leaseId = UUID.randomUUID().toString();
+        List<String> firstStartIds =
+                Collections.synchronizedList(new ArrayList<String>());
+        List<String> secondStartIds =
+                Collections.synchronizedList(new ArrayList<String>());
+        LeaseTransferEventBridge firstBridge = new LeaseTransferEventBridge(
+                (context, kind, byteCount, reasonCode) -> {
+                    if (kind == LeaseTransferEventBridge.EventKind.START)
+                        firstStartIds.add(context.getTransferId());
+                });
+        LeaseTransferEventBridge secondBridge = new LeaseTransferEventBridge(
+                (context, kind, byteCount, reasonCode) -> {
+                    if (kind == LeaseTransferEventBridge.EventKind.START)
+                        secondStartIds.add(context.getTransferId());
+                });
+        LeaseDrivePolicy policy = new LeaseDrivePolicy(
+                true, true, "RemoteOps 文件中转", DRIVE_PATH, true);
+        LeaseTransferProtocol firstProtocol = new LeaseTransferProtocol(
+                policy, firstBridge, leaseId, "operator-redacted");
+        LeaseTransferProtocol secondProtocol = new LeaseTransferProtocol(
+                policy, secondBridge, leaseId, "operator-redacted");
+        LeaseTransferSocket firstSocket = null;
+        LeaseTransferSocket secondSocket = null;
+        LeaseTransferRegistry.setTransfersEnabled(true);
+        LeaseTransferRegistry.initializeLease(leaseId, true);
+        try {
+            firstSocket = (LeaseTransferSocket) firstProtocol.decorate(new MemorySocket());
+            secondSocket = (LeaseTransferSocket) secondProtocol.decorate(new MemorySocket());
+            Assert.assertTrue(firstProtocol.observeClient(firstSocket,
+                    new GuacamoleInstruction("file", "0", "text/plain", "first.txt")));
+            Assert.assertTrue(secondProtocol.observeClient(secondSocket,
+                    new GuacamoleInstruction("file", "0", "text/plain", "second.txt")));
+
+            Assert.assertEquals(1, firstStartIds.size());
+            Assert.assertEquals(1, secondStartIds.size());
+            Assert.assertNotEquals("protocol stream numbers must not be business IDs",
+                    firstStartIds.get(0), secondStartIds.get(0));
+            UUID.fromString(firstStartIds.get(0));
+            UUID.fromString(secondStartIds.get(0));
+            Assert.assertEquals(1, firstProtocol.activeTransferCount());
+            Assert.assertEquals(1, secondProtocol.activeTransferCount());
+        }
+        finally {
+            if (firstSocket != null && firstSocket.isOpen())
+                firstSocket.close();
+            if (secondSocket != null && secondSocket.isOpen())
+                secondSocket.close();
+            LeaseTransferRegistry.setTransfersEnabled(true);
+        }
+    }
+
+    @Test
+    public void generatedBusinessIdIsStableAcrossTransferLifecycleAndChangesOnReuse()
+            throws Exception {
+        String leaseId = UUID.randomUUID().toString();
+        UUID firstId = UUID.fromString("11111111-1111-4111-8111-111111111111");
+        UUID secondId = UUID.fromString("22222222-2222-4222-8222-222222222222");
+        Queue<UUID> generated = new ArrayDeque<UUID>(Arrays.asList(firstId, secondId));
+        List<String> eventIds = Collections.synchronizedList(new ArrayList<String>());
+        List<LeaseTransferEventBridge.EventKind> eventKinds =
+                Collections.synchronizedList(
+                        new ArrayList<LeaseTransferEventBridge.EventKind>());
+        LeaseTransferEventBridge bridge = new LeaseTransferEventBridge(
+                (context, kind, byteCount, reasonCode) -> {
+                    eventIds.add(context.getTransferId());
+                    eventKinds.add(kind);
+                });
+        LeaseTransferProtocol protocol = new LeaseTransferProtocol(
+                new LeaseDrivePolicy(true, true, "RemoteOps 文件中转", DRIVE_PATH, true),
+                bridge, leaseId, "operator-redacted", System::nanoTime,
+                LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
+                LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
+                LeaseTransferDiagnostics.loggingSink(), null, null, generated::remove);
+        LeaseTransferSocket socket = null;
+        LeaseTransferRegistry.setTransfersEnabled(true);
+        LeaseTransferRegistry.initializeLease(leaseId, true);
+        try {
+            socket = (LeaseTransferSocket) protocol.decorate(new MemorySocket());
+            completeUpload(protocol, socket, "0", "first.txt");
+            completeUpload(protocol, socket, "0", "second.txt");
+
+            Assert.assertEquals(Arrays.asList(firstId.toString(), firstId.toString(),
+                    secondId.toString(), secondId.toString()), eventIds);
+            Assert.assertEquals(Arrays.asList(
+                    LeaseTransferEventBridge.EventKind.START,
+                    LeaseTransferEventBridge.EventKind.COMPLETE,
+                    LeaseTransferEventBridge.EventKind.START,
+                    LeaseTransferEventBridge.EventKind.COMPLETE), eventKinds);
+            Assert.assertEquals(0, protocol.activeTransferCount());
+        }
+        finally {
+            if (socket != null && socket.isOpen())
+                socket.close();
+            LeaseTransferRegistry.setTransfersEnabled(true);
+        }
+    }
+
+    @Test
+    public void generatedBusinessIdIsStableForFailureAndCancellation()
+            throws Exception {
+        String leaseId = UUID.randomUUID().toString();
+        UUID failedId = UUID.fromString("44444444-4444-4444-8444-444444444444");
+        UUID cancelledId = UUID.fromString("55555555-5555-4555-8555-555555555555");
+        Queue<UUID> generated = new ArrayDeque<UUID>(Arrays.asList(failedId, cancelledId));
+        List<String> eventIds = Collections.synchronizedList(new ArrayList<String>());
+        List<LeaseTransferEventBridge.EventKind> eventKinds =
+                Collections.synchronizedList(
+                        new ArrayList<LeaseTransferEventBridge.EventKind>());
+        LeaseTransferEventBridge bridge = new LeaseTransferEventBridge(
+                (context, kind, byteCount, reasonCode) -> {
+                    eventIds.add(context.getTransferId());
+                    eventKinds.add(kind);
+                });
+        LeaseTransferProtocol protocol = new LeaseTransferProtocol(
+                new LeaseDrivePolicy(true, true, "RemoteOps 文件中转", DRIVE_PATH, true),
+                bridge, leaseId, "operator-redacted", System::nanoTime,
+                LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
+                LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
+                LeaseTransferDiagnostics.loggingSink(), null, null, generated::remove);
+        LeaseTransferSocket socket = null;
+        LeaseTransferRegistry.setTransfersEnabled(true);
+        LeaseTransferRegistry.initializeLease(leaseId, true);
+        try {
+            socket = (LeaseTransferSocket) protocol.decorate(new MemorySocket());
+            Assert.assertTrue(protocol.observeClient(socket,
+                    new GuacamoleInstruction("file", "1", "text/plain", "failed.txt")));
+            try {
+                protocol.observeClient(socket,
+                        new GuacamoleInstruction("blob", "1", "not-base64"));
+                Assert.fail("invalid upload data must fail the current transfer");
+            }
+            catch (GuacamoleException expected) {
+                Assert.assertEquals("INVALID_BLOB_BASE64", expected.getMessage());
+            }
+
+            Assert.assertTrue(protocol.observeClient(socket,
+                    new GuacamoleInstruction("file", "2", "text/plain", "cancelled.txt")));
+            protocol.cancelSocket(socket, "TEST_CANCEL");
+
+            Assert.assertEquals(Arrays.asList(failedId.toString(), failedId.toString(),
+                    cancelledId.toString(), cancelledId.toString()), eventIds);
+            Assert.assertEquals(Arrays.asList(
+                    LeaseTransferEventBridge.EventKind.START,
+                    LeaseTransferEventBridge.EventKind.FAIL,
+                    LeaseTransferEventBridge.EventKind.START,
+                    LeaseTransferEventBridge.EventKind.CANCEL), eventKinds);
+            Assert.assertEquals(0, protocol.activeTransferCount());
+        }
+        finally {
+            if (socket != null && socket.isOpen())
+                socket.close();
+            LeaseTransferRegistry.setTransfersEnabled(true);
+        }
+    }
+
+    @Test
+    public void unavailableBusinessIdAbortsOnlyTheCurrentStream()
+            throws Exception {
+        String leaseId = UUID.randomUUID().toString();
+        LeaseTransferProtocol protocol = new LeaseTransferProtocol(
+                new LeaseDrivePolicy(true, true, "RemoteOps 文件中转", DRIVE_PATH, true),
+                new LeaseTransferEventBridge((context, kind, byteCount, reasonCode) -> {
+                    Assert.fail("an unavailable business ID must not emit an audit event");
+                }), leaseId, "operator-redacted", System::nanoTime,
+                LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
+                LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
+                LeaseTransferDiagnostics.loggingSink(), null, null, () -> {
+                    throw new IllegalStateException("generator unavailable");
+                });
+        MemorySocket raw = new MemorySocket();
+        LeaseTransferSocket socket = null;
+        LeaseTransferRegistry.setTransfersEnabled(true);
+        LeaseTransferRegistry.initializeLease(leaseId, true);
+        try {
+            socket = (LeaseTransferSocket) protocol.decorate(raw);
+            Assert.assertFalse(protocol.observeClient(socket,
+                    new GuacamoleInstruction("file", "0", "text/plain", "blocked.txt")));
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertTrue(raw.containsInstruction("end", "0"));
+            GuacamoleInstruction browserAbort = socket.pollQueuedAbort();
+            Assert.assertNotNull(browserAbort);
+            Assert.assertEquals("ack", browserAbort.getOpcode());
+            Assert.assertTrue(browserAbort.getArgs().contains("0"));
+            Assert.assertTrue(raw.isOpen());
+            Assert.assertTrue(socket.isOpen());
+        }
+        finally {
+            if (socket != null && socket.isOpen())
+                socket.close();
+            LeaseTransferRegistry.setTransfersEnabled(true);
+        }
+    }
+
+    @Test
+    public void metadataStreamZeroCanBeImmediatelyReusedByAFileTransfer()
+            throws Exception {
+        String leaseId = UUID.randomUUID().toString();
+        UUID transferId = UUID.fromString("33333333-3333-4333-8333-333333333333");
+        List<String> eventIds = Collections.synchronizedList(new ArrayList<String>());
+        List<LeaseTransferEventBridge.EventKind> eventKinds =
+                Collections.synchronizedList(
+                        new ArrayList<LeaseTransferEventBridge.EventKind>());
+        LeaseTransferEventBridge bridge = new LeaseTransferEventBridge(
+                (context, kind, byteCount, reasonCode) -> {
+                    eventIds.add(context.getTransferId());
+                    eventKinds.add(kind);
+                });
+        LeaseTransferProtocol protocol = new LeaseTransferProtocol(
+                new LeaseDrivePolicy(true, true, "RemoteOps 文件中转", DRIVE_PATH, true),
+                bridge, leaseId, "operator-redacted", System::nanoTime,
+                LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
+                LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
+                LeaseTransferDiagnostics.loggingSink(), null, null, () -> transferId);
+        LeaseTransferSocket socket = null;
+        LeaseTransferRegistry.setTransfersEnabled(true);
+        LeaseTransferRegistry.initializeLease(leaseId, true);
+        try {
+            socket = (LeaseTransferSocket) protocol.decorate(new MemorySocket());
+
+            // This is the production filesystem index sequence observed on
+            // the server side. The root name is protocol metadata, not a file.
+            Assert.assertTrue(protocol.observeServer(socket,
+                    new GuacamoleInstruction("body", "object-0", "0",
+                            FILESYSTEM_INDEX_MIME, "/")));
+            Assert.assertTrue(protocol.observeServer(socket,
+                    new GuacamoleInstruction("blob", "0", "e30=")));
+            Assert.assertTrue(protocol.observeServer(socket,
+                    new GuacamoleInstruction("end", "0")));
+            Assert.assertEquals(0, protocol.metadataStreamCount());
+            Assert.assertEquals(1, protocol.metadataTerminalCount());
+
+            // Browsers may send one or more late ACKs after the server closed
+            // the metadata stream. They are protocol duplicates, not upload
+            // acknowledgements and must not poison the tunnel.
+            Assert.assertTrue(protocol.observeClient(socket,
+                    new GuacamoleInstruction("ack", "0", "index", "0")));
+            Assert.assertTrue(protocol.observeClient(socket,
+                    new GuacamoleInstruction("ack", "0", "index", "0")));
+
+            // Guacamole immediately reuses stream zero for a real upload.
+            completePutUpload(protocol, socket, "0", "after-index.txt");
+            Assert.assertEquals(Arrays.asList(
+                    transferId.toString(), transferId.toString()), eventIds);
+            Assert.assertEquals(Arrays.asList(
+                    LeaseTransferEventBridge.EventKind.START,
+                    LeaseTransferEventBridge.EventKind.COMPLETE), eventKinds);
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertTrue(socket.isOpen());
+        }
+        finally {
+            if (socket != null && socket.isOpen())
+                socket.close();
+            LeaseTransferRegistry.setTransfersEnabled(true);
+        }
+    }
+
+    private static void completeUpload(LeaseTransferProtocol protocol,
+            LeaseTransferSocket socket, String stream, String filename)
+            throws Exception {
+        Assert.assertTrue(protocol.observeClient(socket,
+                new GuacamoleInstruction("file", stream, "text/plain", filename)));
+        Assert.assertTrue(protocol.observeClient(socket,
+                new GuacamoleInstruction("blob", stream, "aGk=")));
+        Assert.assertTrue(protocol.observeClient(socket,
+                new GuacamoleInstruction("end", stream)));
+        Assert.assertTrue(protocol.observeServer(socket,
+                new GuacamoleInstruction("ack", stream, "ok", "0")));
+    }
+
+    private static void completePutUpload(LeaseTransferProtocol protocol,
+            LeaseTransferSocket socket, String stream, String filename)
+            throws Exception {
+        Assert.assertTrue(protocol.observeClient(socket,
+                new GuacamoleInstruction("put", "object-0", stream,
+                        "text/plain", filename)));
+        Assert.assertTrue(protocol.observeClient(socket,
+                new GuacamoleInstruction("blob", stream, "aGk=")));
+        Assert.assertTrue(protocol.observeClient(socket,
+                new GuacamoleInstruction("end", stream)));
+        Assert.assertTrue(protocol.observeServer(socket,
+                new GuacamoleInstruction("ack", stream, "ok", "0")));
     }
 
     private static final class MemorySocket implements GuacamoleSocket {

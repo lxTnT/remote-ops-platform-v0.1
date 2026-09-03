@@ -169,6 +169,62 @@ def test_start_accepts_opaque_filename_digest_from_gateway(
     assert record.file_name_digest == "a" * 64
 
 
+def test_transfer_id_replay_requires_same_payload_and_distinct_ids_can_reuse_stream(
+    session: Session, tmp_path: Path
+) -> None:
+    lease = _lease(session, upload=True)
+    session.add(FileTransferSetting(id="global", kill_switch_enabled=False))
+    session.commit()
+    service = FileTransferService(session, transfer_root=tmp_path, host_free_bytes=30 * 1024**3)
+    first_id = str(uuid.uuid4())
+    second_id = str(uuid.uuid4())
+
+    first = service.start(
+        lease=lease,
+        operator_id=lease.user_id,
+        transfer_id=first_id,
+        direction=TransferDirection.UPLOAD,
+        file_name_digest="a" * 64,
+        extension="txt",
+    )
+    replay = service.start(
+        lease=lease,
+        operator_id=lease.user_id,
+        transfer_id=first_id,
+        direction=TransferDirection.UPLOAD,
+        file_name_digest="a" * 64,
+        extension="txt",
+    )
+    assert replay.id == first.id
+
+    with pytest.raises(ValueError, match="TRANSFER_ID_REUSED"):
+        service.start(
+            lease=lease,
+            operator_id=lease.user_id,
+            transfer_id=first_id,
+            direction=TransferDirection.UPLOAD,
+            file_name_digest="b" * 64,
+            extension="txt",
+        )
+
+    service.terminal(
+        transfer_id=first.id,
+        status=TransferStatus.COMPLETED,
+        byte_count=1,
+        reason_code="TRANSFER_COMPLETED",
+    )
+    second = service.start(
+        lease=lease,
+        operator_id=lease.user_id,
+        transfer_id=second_id,
+        direction=TransferDirection.UPLOAD,
+        file_name_digest="b" * 64,
+        extension="txt",
+    )
+    assert second.id != first.id
+    assert second.transfer_id != first.transfer_id
+
+
 def test_direction_and_kill_switch_are_fail_closed_without_touching_rdp(
     session: Session, tmp_path: Path
 ) -> None:

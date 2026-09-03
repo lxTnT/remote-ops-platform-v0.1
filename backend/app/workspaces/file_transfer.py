@@ -441,7 +441,17 @@ class FileTransferService:
                 and existing.direction == direction
                 and existing.status == TransferStatus.STARTED
             ):
-                return existing
+                # A business transfer ID is an exact-replay key, not a
+                # substitute for payload identity.  A retry may replay the
+                # same authenticated transfer, while a reused ID with a
+                # different extension or filename digest is a conflict and
+                # must remain fail-closed.
+                if (
+                    existing.extension == extension.lower()
+                    and existing.file_name_digest == file_name_digest
+                ):
+                    return existing
+                raise ValueError("TRANSFER_ID_REUSED")
             raise ValueError("TRANSFER_ID_REUSED")
         active = self.session.scalar(
             select(FileTransferRecord.id)

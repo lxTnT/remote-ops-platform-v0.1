@@ -195,6 +195,9 @@ public final class ProductionTunnelEventListenerTest {
                 new java.util.concurrent.atomic.AtomicInteger();
         final java.util.concurrent.atomic.AtomicInteger terminalStatus =
                 new java.util.concurrent.atomic.AtomicInteger(-1);
+        final java.util.concurrent.atomic.AtomicInteger transferAttempts =
+                new java.util.concurrent.atomic.AtomicInteger();
+        final List<String> transferBodies = new ArrayList<String>();
         KeyPairGenerator keyPairGenerator = KeyPairGenerator.getInstance("RSA");
         keyPairGenerator.initialize(2048, new SecureRandom());
         KeyPair keyPair = keyPairGenerator.generateKeyPair();
@@ -250,6 +253,24 @@ public final class ProductionTunnelEventListenerTest {
             exchange.getResponseBody().write(response);
             exchange.close();
         });
+        server.createContext("/v1/extension/transfer-events", exchange -> {
+            int attempt = transferAttempts.incrementAndGet();
+            ByteArrayOutputStream requestBody = new ByteArrayOutputStream();
+            byte[] buffer = new byte[1024];
+            int read;
+            while ((read = exchange.getRequestBody().read(buffer)) != -1)
+                requestBody.write(buffer, 0, read);
+            transferBodies.add(new String(requestBody.toByteArray(), StandardCharsets.UTF_8));
+            int status = attempt < 3 ? 503 : 200;
+            byte[] response = (status >= 300
+                    ? "{}"
+                    : "{\"event_id\":\"00000000-0000-0000-0000-000000000003\","
+                            + "\"status\":\"ACCEPTED\"}")
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(status, response.length);
+            exchange.getResponseBody().write(response);
+            exchange.close();
+        });
         server.start();
         try {
             HttpGatewayClient client = new HttpGatewayClient(
@@ -265,6 +286,24 @@ public final class ProductionTunnelEventListenerTest {
                     null);
             Assert.assertEquals(
                     "connect must retain the HTTP client's bounded retry", 3, attempts.get());
+            String transferId = "00000000-0000-4000-8000-000000000004";
+            client.sendTransferEvent(
+                    "ticket",
+                    "session",
+                    "guacamole-session",
+                    transferId,
+                    "UPLOAD",
+                    "STARTED",
+                    0L,
+                    "txt",
+                    "TRANSFER_STARTED",
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+            Assert.assertEquals("transfer events must retain one business ID across retries",
+                    3, transferAttempts.get());
+            Assert.assertEquals(3, transferBodies.size());
+            Assert.assertEquals(transferBodies.get(0), transferBodies.get(1));
+            Assert.assertEquals(transferBodies.get(1), transferBodies.get(2));
+            Assert.assertTrue(transferBodies.get(0).contains(transferId));
             terminalStatus.set(503);
             try {
                 client.sendTerminalDisconnect(

@@ -78,9 +78,20 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
             LongSupplier clockNanos, int metadataTerminalCapacity,
             long metadataTerminalTtlNanos, LeaseTransferDiagnostics.Sink diagnostics,
             LeaseTransferPathResolver pathResolver, LeaseTransferStatusMonitor statusMonitor) {
+        this(policy, eventBridge, leaseId, operatorId, clockNanos, metadataTerminalCapacity,
+                metadataTerminalTtlNanos, diagnostics, pathResolver, statusMonitor,
+                TransferIdGenerator.randomUuid());
+    }
+
+    LeaseTransferProtocol(LeaseDrivePolicy policy,
+            LeaseTransferEventBridge eventBridge, String leaseId, String operatorId,
+            LongSupplier clockNanos, int metadataTerminalCapacity,
+            long metadataTerminalTtlNanos, LeaseTransferDiagnostics.Sink diagnostics,
+            LeaseTransferPathResolver pathResolver, LeaseTransferStatusMonitor statusMonitor,
+            TransferIdGenerator transferIdGenerator) {
         interpreter = new LeaseTransferInterpreter(policy, eventBridge, leaseId, operatorId,
                 clockNanos, metadataTerminalCapacity, metadataTerminalTtlNanos, diagnostics,
-                pathResolver);
+                pathResolver, transferIdGenerator);
         this.leaseId = leaseId;
         this.statusMonitor = statusMonitor;
     }

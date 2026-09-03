@@ -444,6 +444,51 @@ def test_extension_transfer_event_persists_only_filename_digest() -> None:
     assert str(UUID(lease_id)) == persisted.body["lease_id"]
 
 
+def test_extension_transfer_ids_are_distinct_and_exact_replay_is_fail_closed() -> None:
+    service, store, _control, _lease_id, launch_reference = _issued_service()
+    redirect = service.redeem(
+        launch_reference=launch_reference,
+        attempt_id=uuid4(),
+        origin="https://ops.test",
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+
+    def payload(transfer_id: str, session_id: str, file_digest: str):
+        return ExtensionTransferEventRequest(
+            browser_ticket=redirect.ticket,
+            browser_session=redirect.browser_session,
+            guacamole_session_id=session_id,
+            transfer_id=transfer_id,
+            direction="UPLOAD",
+            status="STARTED",
+            byte_count=0,
+            extension="txt",
+            reason_code="TRANSFER_STARTED",
+            file_name_digest=file_digest,
+        )
+
+    first_id = str(uuid4())
+    second_id = str(uuid4())
+    first_payload = payload(first_id, "tunnel-stream-zero-a", "a" * 64)
+    second_payload = payload(second_id, "tunnel-stream-zero-b", "b" * 64)
+    first = service.extension_transfer_event(first_payload)
+    second = service.extension_transfer_event(second_payload)
+
+    assert first.event_id != second.event_id
+    assert first.event_key != second.event_key
+    assert store.find_event(first.event_key) is first
+    assert store.find_event(second.event_key) is second
+
+    replay = service.extension_transfer_event(payload(first_id, "tunnel-stream-zero-a", "a" * 64))
+    assert replay.event_id == first.event_id
+    assert len(store.events) == 2
+
+    with pytest.raises(GatewayError) as conflict:
+        service.extension_transfer_event(payload(first_id, "tunnel-stream-zero-b", "c" * 64))
+    assert conflict.value.code == "EVENT_PAYLOAD_CONFLICT"
+    assert store.events[first.event_key].last_error_class == "EVENT_PAYLOAD_CONFLICT"
+
+
 def test_extension_event_rejection_logs_a_fixed_diagnostic_reason(caplog) -> None:
     """The public 409 remains stable while operators get a safe reason class."""
 
