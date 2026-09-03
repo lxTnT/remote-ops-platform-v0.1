@@ -61,12 +61,7 @@ with pytest.raises(ValueError, match="TRANSFER_ID_REUSED"):
 执行命令（固定 Maven 镜像，`linux/amd64`、`--pull=never`）：
 
 ```text
-docker run --rm --pull=never --platform linux/amd64 \
-  --mount type=bind,source=F:\\codex_worktree\\fe012-10-transfer-identity,target=/workspace \
-  --mount type=volume,source=remoteops-m2,target=/root/.m2 \
-  -w /workspace/gateway/guacamole-extension/production \
-  maven:3.9-eclipse-temurin-8@sha256:b595d84453cef0567168b65c0566743114a6a47d2ad7e7a712a20cf4f4555fd4 \
-  mvn -B -q '-Dtest=org.apache.guacamole.remoteops.LeaseTransferStreamEpochTest#sameLeaseDifferentTunnelsMayReuseStreamZeroWithDistinctBusinessIds' test
+docker run --rm --pull=never --platform linux/amd64 --mount type=bind,source=F:\codex_worktree\fe012-10-transfer-identity,target=/workspace --mount type=volume,source=remoteops-m2,target=/root/.m2 -w /workspace/gateway/guacamole-extension/production maven:3.9-eclipse-temurin-8@sha256:b595d84453cef0567168b65c0566743114a6a47d2ad7e7a712a20cf4f4555fd4 mvn -B -q '-Dtest=org.apache.guacamole.remoteops.LeaseTransferStreamEpochTest#sameLeaseDifferentTunnelsMayReuseStreamZeroWithDistinctBusinessIds' test
 ```
 
 结果：`1 passed`（Surefire：`Tests run: 1, Failures: 0, Errors: 0, Skipped: 0`）。
@@ -136,18 +131,18 @@ python -m pytest -q backend/tests/test_fe012_file_transfer.py -k transfer_id_rep
 从仓库根目录执行以下固定步骤（使用脱敏测试 ID/内存 SQLite，不接触公司环境）：
 
 ```powershell
-$old = 'F:\\codex_worktree\\fe012-10-red-b7d1c0f'
+$old = 'F:\codex_worktree\fe012-10-red-b7d1c0f'
 git worktree add --detach $old b7d1c0f
-Copy-Item -LiteralPath 'docs/tasks/FE-012-10-red-fixture/src/test/java/org/apache/guacamole/remoteops/Fe012010LegacyStreamZeroIdentityRedTest.java' -Destination "$old\\gateway\\guacamole-extension\\production\\src\\test\\java\\org\\apache\\guacamole\\remoteops\\Fe012010LegacyStreamZeroIdentityRedTest.java"
-New-Item -ItemType Directory -Force -Path "$old\\docs\\tasks\\FE-012-10-red-fixture" | Out-Null
-Copy-Item -LiteralPath 'docs/tasks/FE-012-10-red-fixture/legacy_gateway_transfer_id_red.py' -Destination "$old\\docs\\tasks\\FE-012-10-red-fixture\\legacy_gateway_transfer_id_red.py"
-Copy-Item -LiteralPath 'docs/tasks/FE-012-10-red-fixture/legacy_backend_transfer_id_red.py' -Destination "$old\\docs\\tasks\\FE-012-10-red-fixture\\legacy_backend_transfer_id_red.py"
+Copy-Item -LiteralPath 'docs/tasks/FE-012-10-red-fixture/src/test/java/org/apache/guacamole/remoteops/Fe012010LegacyStreamZeroIdentityRedTest.java' -Destination "$old\gateway\guacamole-extension\production\src\test\java\org\apache\guacamole\remoteops\Fe012010LegacyStreamZeroIdentityRedTest.java"
+New-Item -ItemType Directory -Force -Path "$old\docs\tasks\FE-012-10-red-fixture" | Out-Null
+Copy-Item -LiteralPath 'docs/tasks/FE-012-10-red-fixture/legacy_gateway_transfer_id_red.py' -Destination "$old\docs\tasks\FE-012-10-red-fixture\legacy_gateway_transfer_id_red.py"
+Copy-Item -LiteralPath 'docs/tasks/FE-012-10-red-fixture/legacy_backend_transfer_id_red.py' -Destination "$old\docs\tasks\FE-012-10-red-fixture\legacy_backend_transfer_id_red.py"
 ```
 
 固定 Java RED 命令（`b7d1c0f` 的旧构造器/API）：
 
 ```text
-docker run --rm --pull=never --platform linux/amd64 --mount type=bind,source=F:\\codex_worktree\\fe012-10-red-b7d1c0f,target=/workspace --mount type=volume,source=remoteops-m2,target=/root/.m2 -w /workspace/gateway/guacamole-extension/production maven:3.9-eclipse-temurin-8@sha256:b595d84453cef0567168b65c0566743114a6a47d2ad7e7a712a20cf4f4555fd4 mvn -B -q '-Dtest=org.apache.guacamole.remoteops.Fe012010LegacyStreamZeroIdentityRedTest' test
+docker run --rm --pull=never --platform linux/amd64 --mount type=bind,source=F:\codex_worktree\fe012-10-red-b7d1c0f,target=/workspace --mount type=volume,source=remoteops-m2,target=/root/.m2 -w /workspace/gateway/guacamole-extension/production maven:3.9-eclipse-temurin-8@sha256:b595d84453cef0567168b65c0566743114a6a47d2ad7e7a712a20cf4f4555fd4 mvn -B -q '-Dtest=org.apache.guacamole.remoteops.Fe012010LegacyStreamZeroIdentityRedTest' test
 ```
 
 旧 checkout 的编译成功，随后断言真实失败（这是预期 RED，不是“假定结果”）：
@@ -161,14 +156,23 @@ java.lang.AssertionError: stream=0 must produce a fresh business transfer ID. Ac
 
 同一旧 checkout 中执行 Gateway 与 backend 的版本化身份 fixture：
 
+```powershell
+Push-Location -LiteralPath $old
+try {
+  $env:PYTHONPATH = (Resolve-Path .\gateway).Path
+  python .\docs\tasks\FE-012-10-red-fixture\legacy_gateway_transfer_id_red.py
+  $env:PYTHONPATH = (Resolve-Path .\backend).Path
+  python .\docs\tasks\FE-012-10-red-fixture\legacy_backend_transfer_id_red.py
+} finally {
+  Pop-Location
+}
+```
+
+实际输出：
+
 ```text
-$env:PYTHONPATH = (Resolve-Path gateway).Path
-python docs/tasks/FE-012-10-red-fixture/legacy_gateway_transfer_id_red.py
 HTTP_STATUS=409
 ERROR_CODE=EVENT_PAYLOAD_CONFLICT
-
-$env:PYTHONPATH = (Resolve-Path backend).Path
-python docs/tasks/FE-012-10-red-fixture/legacy_backend_transfer_id_red.py
 OLD_BEHAVIOR=RETURNED_EXISTING
 EXPECTED_ERROR=TRANSFER_ID_REUSED
 ```
@@ -181,10 +185,10 @@ Java 的旧实现把两个独立 tunnel 的 `stream=0` 都写成业务 ID `0`；
 fixture 清理同样固定且已实际执行：
 
 ```powershell
-Remove-Item -LiteralPath "$old\\gateway\\guacamole-extension\\production\\src\\test\\java\\org\\apache\\guacamole\\remoteops\\Fe012010LegacyStreamZeroIdentityRedTest.java"
-Remove-Item -LiteralPath "$old\\docs\\tasks\\FE-012-10-red-fixture\\legacy_gateway_transfer_id_red.py"
-Remove-Item -LiteralPath "$old\\docs\\tasks\\FE-012-10-red-fixture\\legacy_backend_transfer_id_red.py"
-Remove-Item -LiteralPath "$old\\docs\\tasks\\FE-012-10-red-fixture"
+Remove-Item -LiteralPath "$old\gateway\guacamole-extension\production\src\test\java\org\apache\guacamole\remoteops\Fe012010LegacyStreamZeroIdentityRedTest.java"
+Remove-Item -LiteralPath "$old\docs\tasks\FE-012-10-red-fixture\legacy_gateway_transfer_id_red.py"
+Remove-Item -LiteralPath "$old\docs\tasks\FE-012-10-red-fixture\legacy_backend_transfer_id_red.py"
+Remove-Item -LiteralPath "$old\docs\tasks\FE-012-10-red-fixture"
 git -C $old status --short
 git worktree remove $old
 ```
