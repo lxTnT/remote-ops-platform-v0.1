@@ -134,7 +134,12 @@ final class Fe01204TransferInterpreter {
         requireInstruction(instruction);
         String opcode = instruction.getOpcode();
         List<String> args = instruction.getArgs();
-        if ("put".equals(opcode)) {
+        if ("disconnect".equals(opcode)) {
+            requireArgumentsExact(args, 0, "disconnect");
+            disconnectSocket(socket);
+            return true;
+        }
+        else if ("put".equals(opcode)) {
             requireArgumentsExact(args, 4, "put");
             // Guacamole's put object is args[0]; the stream key is args[1].
             // Keep both values so an object identifier can never be confused
@@ -229,7 +234,12 @@ final class Fe01204TransferInterpreter {
         requireInstruction(instruction);
         String opcode = instruction.getOpcode();
         List<String> args = instruction.getArgs();
-        if ("body".equals(opcode)) {
+        if ("disconnect".equals(opcode)) {
+            requireArgumentsExact(args, 0, "disconnect");
+            disconnectSocket(socket);
+            return true;
+        }
+        else if ("body".equals(opcode)) {
             requireArgumentsExact(args, 4, "body");
             // Guacamole body is object, stream, mimetype, name.  The object
             // token is retained on state; stream is the second argument.
@@ -368,6 +378,18 @@ final class Fe01204TransferInterpreter {
 
     void closeSocket(Fe01204TransferSocket socket) {
         cancelSocket(socket, "TUNNEL_CLOSED");
+        clearMetadata(socket);
+    }
+
+    /**
+     * A protocol disconnect can arrive before the Guacamole socket wrapper's
+     * close callback. End this decorator generation at that boundary so a
+     * later reconnect cannot inherit an in-flight transfer or its terminal
+     * marker. The disconnect instruction itself remains transparent to the
+     * underlying tunnel.
+     */
+    private void disconnectSocket(Fe01204TransferSocket socket) {
+        cancelSocket(socket, "TUNNEL_DISCONNECTED");
         clearMetadata(socket);
     }
 
@@ -1028,12 +1050,9 @@ final class Fe01204TransferInterpreter {
     }
 
     private static String safeDownloadFilename(String objectPath) throws GuacamoleException {
-        if (objectPath == null || objectPath.length() == 0 || objectPath.length() > 4096)
-            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
-        if (objectPath.indexOf('\\') >= 0 || objectPath.indexOf('\0') >= 0)
-            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
-        String[] segments = objectPath.split("/", -1);
-        int first = objectPath.charAt(0) == '/' ? 1 : 0;
+        String normalizedPath = normalizeDownloadPath(objectPath);
+        String[] segments = normalizedPath.split("/", -1);
+        int first = normalizedPath.charAt(0) == '/' ? 1 : 0;
         if (first == segments.length)
             throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
         String leaf = null;
@@ -1048,6 +1067,28 @@ final class Fe01204TransferInterpreter {
         // object path is never passed to a filesystem writer.
         validateFilename(leaf);
         return leaf;
+    }
+
+    /**
+     * Normalize the path spelling emitted by the RDP file browser. RDP uses
+     * backslashes for virtual-drive paths while Guacamole's transfer path
+     * contract uses POSIX separators. Normalize only this download input and
+     * retain the existing segment/device/traversal checks.
+     */
+    private static String normalizeDownloadPath(String objectPath)
+            throws GuacamoleException {
+        if (objectPath == null || objectPath.length() == 0 || objectPath.length() > 4096)
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        if (objectPath.indexOf('\0') >= 0)
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        String normalized = objectPath.replace('\\', '/');
+        String[] segments = normalized.split("/", -1);
+        int first = normalized.charAt(0) == '/' ? 1 : 0;
+        if (first == segments.length)
+            throw new GuacamoleException("FILE_TRANSFER_FILENAME_INVALID");
+        for (int index = first; index < segments.length; index++)
+            validatePathSegment(segments[index], "FILE_TRANSFER_FILENAME_INVALID");
+        return normalized;
     }
 
     /**

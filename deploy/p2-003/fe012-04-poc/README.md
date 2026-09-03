@@ -24,9 +24,10 @@
   `false` 只恢复新流准入。`/v1/status` 同时返回互为反值的 `killSwitchEnabled` 与 `transferEnabled`，
   旧 `enabled` 字段不会被兼容。`runtime/audit-fault` 是只读窄挂载，只有包内
   `scripts/arm-audit-fault.sh` 可原子写入受限 ASCII generation，用于下一次 START 的一次性 POC 注入。
-- transfer root 由 `prepare.sh` 建立为 root-owned 0555；opaque lease 子目录预建为配置的
-  guacd UID/GID、0750。Guacamole 仅以 supplemental guacd group 做路径实在性校验，不能写入；
-  companion 拒绝 symlink/root escape。
+- transfer root 由 `prepare.sh` 建立为 root-owned 0555；opaque lease 子目录及其固定 `Download`
+  子目录预建为配置的 guacd UID/GID、0750。Guacamole 仅以 supplemental guacd group 做路径实在性校验，
+  不能写入；companion 拒绝 symlink/root escape。`Download` 子目录是 RDPDR 特殊下载入口的物理目标，
+  缺失或权限不符时 `preflight.sh` fail-closed。
 
 本机门禁只证明代码、JAR、Compose、路径和包格式合同；不能证明公司 Windows RDP、真实 guacd
 文件事件、虚拟盘行为或现场回滚。公司 12 个字段和 `POC_RESULT` 缺少脱敏现场证据时必须保持

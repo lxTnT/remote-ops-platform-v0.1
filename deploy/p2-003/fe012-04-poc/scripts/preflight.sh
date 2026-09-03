@@ -97,6 +97,15 @@ while IFS= read -r -d '' lease; do
   [[ "$(stat -c '%a' "${lease}")" == 750 ]] || fail 'lease directory must be mode 0750'
   [[ "$(stat -c '%u' "${lease}")" == "${guacd_uid}" ]] || fail 'lease owner does not match guacd UID'
   [[ "$(stat -c '%g' "${lease}")" == "${guacd_gid}" ]] || fail 'lease group does not match guacd GID'
+  download_directory="${lease}/Download"
+  [[ ! -L "${download_directory}" && -d "${download_directory}" ]] \
+    || fail 'lease Download directory is missing or not a real directory'
+  [[ "$(stat -c '%a' "${download_directory}")" == 750 ]] \
+    || fail 'lease Download directory must be mode 0750'
+  [[ "$(stat -c '%u' "${download_directory}")" == "${guacd_uid}" ]] \
+    || fail 'lease Download owner does not match guacd UID'
+  [[ "$(stat -c '%g' "${download_directory}")" == "${guacd_gid}" ]] \
+    || fail 'lease Download group does not match guacd GID'
   lease_count=$((lease_count + 1))
 done < <(find "${transfer_root}" -mindepth 1 -maxdepth 1 -type d -print0)
 [[ "${lease_count}" -ge 1 ]] || fail 'no pre-created opaque lease directory exists'

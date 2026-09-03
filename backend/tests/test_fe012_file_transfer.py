@@ -331,6 +331,12 @@ def test_prepare_lease_directory_is_private_and_group_writable(tmp_path: Path) -
     assert mode & 0o700 == 0o700
     if os.name != "nt":
         assert mode == 0o770
+    download = directory / "Download"
+    assert download.is_dir()
+    assert not download.is_symlink()
+    if os.name != "nt":
+        assert download.stat().st_mode & 0o777 == 0o770
+    download.rmdir()
     directory.rmdir()
 
 

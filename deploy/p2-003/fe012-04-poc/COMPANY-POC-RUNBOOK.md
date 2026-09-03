@@ -44,7 +44,7 @@ portable config digest 逐一复核实际本地镜像及 `linux/amd64` 平台；
 仍记录在 Manifest 中用于构建来源绑定。随后 `prepare.sh` 只写包内 `runtime/`：从 IT 批准的临时 Windows RDP
 测试输入读取 host/username/password，生成 catalog、随机 MySQL/redeem/activity secret、临时 companion
 CA/key（SAN 必须同时包含 `DNS:companion` 和 `IP:127.0.0.1`）、结构化 audit 文件，并预建 opaque lease 目录。transfer root 为 root-owned 0555；lease
-目录为配置的 guacd UID/GID、0750；Guacamole 仅通过 supplemental guacd group 遍历/读取，不能写入
+目录及其固定 `Download` 子目录为配置的 guacd UID/GID、0750；Guacamole 仅通过 supplemental guacd group 遍历/读取，不能写入
 租约目录。MySQL root secret 保持 root-owned 0600；mysql/redeem/activity 三个需要由非 root 容器读取的
 file secret 固定为 root-owned、guacd-group 0440，Guacamole 只通过 supplemental guacd group 读取。
 guacd、companion 和 Guacamole 的配置 UID/GID 必须是 1 到 2147483647 的非 root 数值；
@@ -74,6 +74,11 @@ realpath 做受限跨平台规范化后比较（Windows drive/slash/VM 前缀之
 缺失/额外或错误网络以及其他宿主目录均 fail-closed。公司 12 字段（包括 `POC_RESULT`）
 默认并且在没有现场脱敏证据时全部为 `PENDING`。本机 Maven/Python/fixture PASS 不能替代
 Windows/Guacamole 现场结果。
+
+每个 opaque lease 目录必须同时包含由 `prepare.sh` 建立的 `Download` 子目录，且与 lease
+保持相同的 guacd UID/GID、0750 权限和 realpath 边界。Windows/RDPDR 的特殊下载入口先把
+文件写入该目录，再由 guacd 发出 `file` 指令；`preflight.sh` 会检查该目录缺失、symlink、
+类型或权限不符并 fail-closed。不得手工在 transfer root 下创建目录或把文件放到其他 lease。
 
 ## 2. 启动和 companion handoff
 

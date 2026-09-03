@@ -258,6 +258,15 @@ class AssemblyContractTest(unittest.TestCase):
         self.assertIn("target: /transfer", guacd)
         self.assertNotRegex(guacd, r"(?m)^\s*(?:source:|target:)\s*/home/?\s*$")
 
+    def test_rdpdr_download_directory_is_provisioned_and_preflighted(self) -> None:
+        self.assertIn('ensure_download_directory()', PREPARE)
+        self.assertIn('install -d -m 0750 "${download}"', PREPARE)
+        self.assertIn('ensure_download_directory "${lease}"', PREPARE)
+        self.assertIn('ensure_download_directory "${lease_path}"', PREPARE)
+        self.assertIn('lease Download directory is a symlink', PREPARE)
+        self.assertIn('lease Download directory is missing or not a real directory', PREFLIGHT)
+        self.assertIn('"${download_directory}"', PREFLIGHT)
+
     def test_guacd_home_and_hardening_mutations_fail_closed(self) -> None:
         schema = ROOT / "schema/guacamole-auth-jdbc-mysql-1.6.0.sql"
         entrypoint = ROOT / "scripts/guacamole-entrypoint.sh"

@@ -197,6 +197,106 @@ public final class Fe01204TransferProtocolRegressionTest {
     }
 
     @Test
+    public void disconnectCancelsUploadBeforeShortWindowReconnectCanReuseStream()
+            throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = new Fe01204TransferProtocol(
+                new Fe01204DrivePolicy(true, false, "RemoteOps", DRIVE_PATH, true),
+                new Fe01204TransferEventBridge(audit), "lease-reconnect", "operator-redacted");
+        MemorySocket firstRaw = raw(
+                new GuacamoleInstruction("ack", "0", "upload-complete", "0"),
+                new GuacamoleInstruction("disconnect"));
+        MemorySocket repeatedRaw = raw();
+        MemorySocket reconnectRaw = raw(
+                new GuacamoleInstruction("ack", "0", "upload-complete", "0"));
+        GuacamoleTunnel firstTunnel = connect(protocol, firstRaw);
+        GuacamoleTunnel repeatedTunnel = null;
+        GuacamoleTunnel reconnectTunnel = null;
+        try {
+            GuacamoleWriter firstWriter = firstTunnel.getSocket().getWriter();
+            firstWriter.writeInstruction(new GuacamoleInstruction(
+                    "file", "0", "text/plain", "initial.txt"));
+            firstWriter.writeInstruction(new GuacamoleInstruction("blob", "0", "aGk="));
+            firstWriter.writeInstruction(new GuacamoleInstruction("end", "0"));
+            Assert.assertEquals("ack", firstTunnel.getSocket().getReader()
+                    .readInstruction().getOpcode());
+
+            // Leave a second upload in-flight. The real field sequence can
+            // deliver disconnect before the wrapper close callback.
+            firstWriter.writeInstruction(new GuacamoleInstruction(
+                    "file", "1", "text/plain", "interrupted.txt"));
+            Assert.assertTrue(firstRaw.containsInstruction("file", "1"));
+            Assert.assertEquals("disconnect", firstTunnel.getSocket().getReader()
+                    .readInstruction().getOpcode());
+
+            // Two short-window reconnect attempts must not be blocked by the
+            // abandoned stream's direction reservation.
+            repeatedTunnel = connect(protocol, repeatedRaw);
+            repeatedTunnel.close();
+            reconnectTunnel = connect(protocol, reconnectRaw);
+            GuacamoleWriter reconnectWriter = reconnectTunnel.getSocket().getWriter();
+            reconnectWriter.writeInstruction(new GuacamoleInstruction(
+                    "file", "0", "text/plain", "after-reconnect.txt"));
+            reconnectWriter.writeInstruction(new GuacamoleInstruction("blob", "0", "aGk="));
+            reconnectWriter.writeInstruction(new GuacamoleInstruction("end", "0"));
+            GuacamoleInstruction reconnectAck = reconnectTunnel.getSocket().getReader()
+                    .readInstruction();
+
+            Assert.assertTrue("new upload must be forwarded after disconnect",
+                    reconnectRaw.containsInstruction("file", "0"));
+            Assert.assertEquals("ack", reconnectAck.getOpcode());
+            Assert.assertEquals(Arrays.asList("0", "upload-complete", "0"),
+                    reconnectAck.getArgs());
+            Assert.assertEquals(Fe01204TransferEventBridge.EventKind.CANCEL,
+                    audit.events.get(3).getKind());
+            Assert.assertEquals(6, audit.events.size());
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertTrue(firstRaw.isOpen());
+            Assert.assertTrue(reconnectRaw.isOpen());
+        }
+        finally {
+            if (reconnectTunnel != null)
+                reconnectTunnel.close();
+            if (repeatedTunnel != null)
+                repeatedTunnel.close();
+            firstTunnel.close();
+        }
+    }
+
+    @Test
+    public void sharedDriveMenuDownloadNormalizesRdpBackslashPath() throws Exception {
+        RecordingAuditStore audit = new RecordingAuditStore();
+        Fe01204TransferProtocol protocol = protocol(audit);
+        MemorySocket raw = raw(
+                new GuacamoleInstruction("body", "object-menu", "0",
+                        "application/octet-stream", "\\menu.txt"),
+                new GuacamoleInstruction("blob", "0", "bWVudS1kb3dubG9hZA=="),
+                new GuacamoleInstruction("end", "0"));
+        GuacamoleTunnel tunnel = connect(protocol, raw);
+        try {
+            GuacamoleWriter writer = tunnel.getSocket().getWriter();
+            writer.writeInstruction(new GuacamoleInstruction("get", "drive", "\\menu.txt"));
+            GuacamoleReader reader = tunnel.getSocket().getReader();
+            Assert.assertEquals("body", reader.readInstruction().getOpcode());
+            writer.writeInstruction(new GuacamoleInstruction("ack", "0", "ok", "0"));
+            Assert.assertEquals("blob", reader.readInstruction().getOpcode());
+            Assert.assertEquals("end", reader.readInstruction().getOpcode());
+            Assert.assertEquals(2, audit.events.size());
+            Assert.assertEquals(Fe01204TransferEventBridge.EventKind.START,
+                    audit.events.get(0).getKind());
+            Assert.assertEquals(Fe01204TransferEventBridge.EventKind.COMPLETE,
+                    audit.events.get(1).getKind());
+            Assert.assertTrue(raw.containsInstruction("get", "\\menu.txt"));
+            Assert.assertTrue(raw.containsInstruction("ack", "0"));
+            Assert.assertTrue(raw.isOpen());
+            Assert.assertTrue(tunnel.isOpen());
+        }
+        finally {
+            tunnel.close();
+        }
+    }
+
+    @Test
     public void companyForeignClientStreamsRemainTransparent() throws Exception {
         RecordingAuditStore audit = new RecordingAuditStore();
         Fe01204TransferProtocol protocol = protocol(audit);
@@ -1379,7 +1479,8 @@ public final class Fe01204TransferProtocolRegressionTest {
             throws Exception {
         for (String objectPath : new String[] {
                 "/", "folder/", "folder//report.txt", "folder/./report.txt",
-                "folder/../report.txt", "folder\\report.txt", "folder/\0report.txt",
+                "folder/../report.txt", "folder\\..\\report.txt",
+                "folder/\0report.txt",
                 "folder/.", "folder/.."
         }) {
             RecordingAuditStore audit = new RecordingAuditStore();

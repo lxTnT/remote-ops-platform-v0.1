@@ -228,7 +228,23 @@ fi
 
 # The transfer parent is immutable to guacd. A small pool of opaque lease
 # directories is created once by this controlled init step; companion and
-# guacd can only write their contents, never replace a child directory.
+# guacd can only write their contents, never replace a child directory. The
+# fixed Download child is part of the RDPDR contract and must exist before a
+# Windows client can write a file into that virtual directory.
+ensure_download_directory() {
+  local lease="$1"
+  local download="${lease}/Download"
+  [[ ! -L "${download}" ]] || fail 'lease Download directory is a symlink'
+  if [[ -e "${download}" ]]; then
+    [[ -d "${download}" ]] || fail 'lease Download entry is not a directory'
+  else
+    install -d -m 0750 "${download}"
+  fi
+  chmod 0750 "${download}"
+  if [[ "$(id -u)" -eq 0 ]]; then
+    chown "${guacd_uid}:${guacd_gid}" "${download}"
+  fi
+}
 while IFS= read -r -d '' entry; do
   name="$(basename "${entry}")"
   [[ ! -L "${entry}" ]] || fail 'transfer root contains a symlink'
@@ -249,6 +265,7 @@ while IFS= read -r -d '' lease; do
   if [[ "$(id -u)" -eq 0 ]]; then
     chown "${guacd_uid}:${guacd_gid}" "${lease}"
   fi
+  ensure_download_directory "${lease}"
   lease_count=$((lease_count + 1))
 done < <(find "${transfer_root}" -mindepth 1 -maxdepth 1 -type d -print0)
 while [[ "${lease_count}" -lt 8 ]]; do
@@ -261,6 +278,7 @@ while [[ "${lease_count}" -lt 8 ]]; do
   if [[ "$(id -u)" -eq 0 ]]; then
     chown "${guacd_uid}:${guacd_gid}" "${lease_path}"
   fi
+  ensure_download_directory "${lease_path}"
   lease_count=$((lease_count + 1))
 done
 chmod 0555 "${transfer_root}"

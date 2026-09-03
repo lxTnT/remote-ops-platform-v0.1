@@ -99,8 +99,9 @@ def prepare_lease_directory(
     The root is provisioned by deployment and is never created or repaired by
     an API request.  Refusing a missing/symlink root makes a bad volume a
     visible acquisition failure instead of silently writing to the container
-    filesystem.  The directory is created with the guacd group so both API
-    lifecycle cleanup and guacd's drive implementation can access it.
+    filesystem.  The directory and its fixed ``Download`` child are created
+    with the guacd group so both API lifecycle cleanup and guacd's drive
+    implementation can access them.
     """
 
     if transfer_root is None:
@@ -114,13 +115,24 @@ def prepare_lease_directory(
         # A random collision or a pre-existing entry is never reused for a new
         # lease.  Reuse would cross lease boundaries and expose old files.
         raise ValueError("TRANSFER_DIRECTORY_COLLISION")
+    download_directory = candidate / "Download"
     try:
         candidate.mkdir(mode=mode)
         os.chmod(candidate, mode)
         if group_id is not None and hasattr(os, "chown"):
             os.chown(candidate, -1, int(group_id))
+        # guacd's RDPDR implementation writes special downloads into this
+        # fixed child before it emits the protocol-level ``file`` instruction.
+        # Provision it atomically with the lease so the first Windows write
+        # cannot fail with a missing-directory error.
+        download_directory.mkdir(mode=mode)
+        os.chmod(download_directory, mode)
+        if group_id is not None and hasattr(os, "chown"):
+            os.chown(download_directory, -1, int(group_id))
     except (OSError, ValueError) as exc:
         try:
+            if download_directory.exists() and not download_directory.is_symlink():
+                download_directory.rmdir()
             if candidate.exists() and not candidate.is_symlink():
                 candidate.rmdir()
         except OSError:
