@@ -1,7 +1,7 @@
 # 项目路线图
 
 更新时间：2026-09-03
-项目阶段：Phase 3 FE-012 发布再冻结准备 — FE012-09 本机实现/双轴审查/主线集成完成，v0.9.0-r2 PACKAGE_PENDING，FE-010 延期
+项目阶段：Phase 3 FE-012 r2 公司阻断收口 — 前四项修复现场通过，文件传输身份冲突进入 FE012-10，Windows RDPDR 入口执行最小差异补证，FE-010 延期
 
 ## 总体目标
 
@@ -145,8 +145,11 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
   因此校准为 `COMPANY_FAIL / PACKAGE_SUPERSEDED`。
 - FE012-09 已完成单一原子修复、HTTP/MySQL/Java 真实 seam 与全量门禁、五轮 Spec/Standards 收敛复审及
   主线集成；最终双轴为 `P0=0 / P1=0 / P2=0`。
-- 下一顺序固定为：更新冻结输入 → 从新的 clean `main` SHA 生成唯一 `v0.9.0-r2` → 公司受影响矩阵与
-  rollback/redeploy 补验。r2 生成前不关闭 FE012 风险或标记 Phase 3 完成。
+- 唯一 `v0.9.0-r2` 已绑定 SOURCE `543232f…` 和外层 SHA `fa71942d…` 生成并完成公司累计验证；基础门禁、
+  资源/刷新/释放和 FE012-09 四项修复现场通过，但正式文件传输仍 BLOCKED，r2 不得批准或扩围。
+- 下一顺序固定为：公司按最小补验说明定位 Windows RDPDR 盘不可用差异；开发按 FE012-10 先修复已确认的
+  Guacamole stream/business transfer ID 混用，并把 metadata stream 重用固化为协议回归；双轴审查与主线
+  集成后再决定下一冻结包。没有 DEF-07 根因和下一包真实上传/下载证据前不关闭 FE012 或 Phase 3。
 
 ## 阶段控制原则
 

@@ -1,9 +1,9 @@
 # 项目状态
 
 更新时间：2026-09-03
-总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 FE012-09_LOCAL_IMPLEMENTED_REVIEW_PASS / MAIN_INTEGRATED / PACKAGE_PENDING / COMPANY_PENDING
-当前阶段：FE-012 正式包公司阻断已完成本机修复与主线集成，下一步重新冻结并生成唯一 v0.9.0-r2；FE-010 继续 deferred / POC_BLOCKED
-健康度：黄色（v0.9.0-r1 仍为 COMPANY_FAIL/PACKAGE_SUPERSEDED；本机阻断修复和双轴审查已完成，但新包及公司真实矩阵尚未验证）
+总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 v0.9.0-r2 COMPANY_PENDING / FILE_TRANSFER_BLOCKED / FE012-10_READY_FOR_IMPLEMENTATION
+当前阶段：r2 已完成公司累计验证并确认前四项修复，但文件传输业务身份冲突阻断批准；先执行 DEF-07 最小差异补证，并按 FE012-10 修复已确认的 transfer ID 根因
+健康度：黄色（资源、刷新和释放主链已现场通过；文件传输尚有一个已确认 P1 和一个待定位的 Windows RDPDR P1，r2 不得扩围）
 
 FE-012 已按 D-089/ADR-0066 冻结为下一个累计试用包：管理员资源配置闭环、页面状态新鲜度、
 DISCONNECTED 重连前按需 Proxmox 刷新、活动 RDP 到期自动受控撤销、安全完成后自动复用，以及
@@ -162,8 +162,27 @@ rollback/redeploy 仍为后续硬门禁。
   Spec/Standards 为 `P0=0 / P1=0 / P2=0`。
 - 本机 Gateway `144 passed, 5 skipped`、backend `369 passed, 14 skipped`、前端 `155 passed`，Java 两个
   profile 与 MySQL 8.4 真实门禁 PASS。全仓静态检查仅保留固定点已有历史债，受影响文件无新增问题。
-- 尚未生成 `v0.9.0-r2`；r1 继续 `COMPANY_FAIL/PACKAGE_SUPERSEDED`，新实现保持 `PACKAGE_PENDING /
-  COMPANY_PENDING`，不得把本机结果写成公司通过。
+- 截至 FE012-09 本机关闭时尚未生成 `v0.9.0-r2`；r1 继续 `COMPANY_FAIL/PACKAGE_SUPERSEDED`，当时新实现为
+  `PACKAGE_PENDING / COMPANY_PENDING`。后续 r2 实际状态以下一节为准。
+
+## FE-012 v0.9.0-r2 公司验证与 FE012-10（2026-09-03）
+
+- 唯一 r2 已从冻结提交 `543232f6502fe15d15a639b05a90378e654c3d04` 生成，外层 SHA-256 为
+  `fa71942daa73e6465cd52f98c305c2aabe61810425ace14574bf8dff0f394462`，Manifest 321/321；公司
+  preflight/load/deploy/status/validate 和 11 容器健康通过。
+- 公司已现场确认 FE012-09 的 transfer-status、terminal disconnect/release、revoke reason，以及 FE012-08
+  申请时自动刷新修复成立；租约释放后测试实例均回到 `AVAILABLE/READY`。
+- 文件传输继续 `BLOCKED`：Windows 重定向盘可见但无法打开的行为缺陷成立，具体 RDPDR 根因仍需
+  `docs/development/FE-012-r2-公司文件传输差异补验说明.md` 的最小差异证据；不得凭 WMI 盘符或中文盘名
+  猜测修改。
+- 已在源码与真实 Gateway service seam 确认扩展把可复用 Guacamole `stream=0` 当作业务 `transfer_id`，
+  同租约第二次传输先在 Gateway 触发 `EVENT_PAYLOAD_CONFLICT`，后端还会触发全局
+  `TRANSFER_ID_REUSED`。`FOREIGN_OR_LATE_STREAM_DROPPED` 暂作为 audit start 失败的下游症状，不立第二根因。
+- `docs/tasks/FE-012-10-v0.9.0-r2文件传输身份冲突与协议回归收口.md` 已冻结为单一开发任务：每个新传输
+  生成全局唯一业务 ID 并贯穿生命周期，Guacamole stream 只作 socket-local 路由；保留所有唯一约束和
+  fail-closed 门禁。当前不修改 r2 包、不组新包、不把本机诊断写成公司 PASS。
+- r1 未曾获得公司批准，不能作为“上一批准包”；当前 `ROLLBACK_TARGET=BLOCKED`，除非公司提供另一精确
+  已批准且数据库兼容的目标包。
 
 ## 已完成
 

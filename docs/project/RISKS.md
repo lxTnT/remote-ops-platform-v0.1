@@ -319,3 +319,18 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
 - **R-108 / MITIGATED_LOCAL / P3 / REVOKE_REASON_DRIFT / COMPANY_PENDING**：backend 产生 `NEW_SESSION_AFTER_DISCONNECT` housekeeping
   revoke，Gateway reason 枚举拒绝并形成永久死信。它不属于 current release generation，不阻断已验证的当前
   释放，但会积累陈旧 launch 和运维噪声；FE-012-09 已对齐版本化有限枚举并保留 wrong lease/reference 负向门禁，公司 r2 待验证。
+
+## 2026-09-03：FE-012 v0.9.0-r2 公司文件传输阻断
+
+- **R-109 / CONFIRMED / P1 / TRANSFER_IDENTITY_COLLISION / RELEASE_BLOCKING**：production Java 扩展把 Guacamole
+  可复用 stream number 作为跨连接业务 `transfer_id`；同租约第二次 `stream=0 STARTED` 先与 Gateway
+  `lease+transfer+status` outbox key 冲突，后端全局 transfer ID 唯一约束也会拒绝。不得删约束、吞 409 或把
+  event key 随机化绕过；FE012-10 必须生成每传输唯一业务 ID 并贯穿全生命周期，同时保留 stream 的
+  socket-local 路由语义和 exact replay/fail-closed 门禁。
+- **R-110 / OPEN / P1 / WINDOWS_RDPDR_DRIVE_UNUSABLE / COMPANY_DIFFERENTIAL_REQUIRED**：r2 真实 Windows 中
+  重定向盘入口可见但无法浏览读写。菜单上传可落盘，现有证据不足以把根因归到中文盘名、guacd 权限、
+  FreeRDP 初始化或 WMI 盘符。公司只需补 `\\tsclient` 实际读写、guacd UID/mount/目录权限、RDPDR
+  device announce/open 日志及可得时的 rc3 对照；补证前不得猜测修改 Compose/JAR/Windows 策略。
+- **R-111 / OPEN / P1 / ROLLBACK_TARGET_MISSING**：r1 未获得公司批准且存在 P1，不能作为 r2 的批准回滚目标。
+  在找到精确已批准、数据库兼容且有现场证据的包前，`ROLLBACK_TARGET=BLOCKED`；保留旧容器/卷或未执行
+  rollback 不得写成 PASS。
