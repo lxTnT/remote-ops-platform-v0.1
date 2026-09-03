@@ -1,7 +1,7 @@
 # 项目路线图
 
 更新时间：2026-09-03
-项目阶段：Phase 3 FE-012 r2 公司阻断收口 — FE012-10 已实现/复审/主线集成，FE012-11 ASCII RDPDR 盘名单变量修复待执行，FE-010 延期
+项目阶段：Phase 3 FE-012 r2 公司阻断收口 — FE012-10、FE012-11 已实现/复审/主线集成，待新候选包公司验证，FE-010 延期
 
 ## 总体目标
 
@@ -153,9 +153,13 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
 - 公司最小补验已达到 `EVIDENCE_SUFFICIENT_FOR_DEVELOPMENT`：RDPDR 协商、路径、挂载和权限通过，
   硬编码中文共享名在 Windows 侧损坏/截断且无法打开。FE012-11 已冻结为 ASCII 协议盘名单变量修复，
   不改 Compose、权限、路径和传输安全合同。
-- 下一顺序固定为：实现/双轴复审 FE012-11 → 从新的 clean `main` SHA 重新冻结并生成唯一候选包 →
-  公司先判定 `\\tsclient` open/read/write，再执行真实上传/下载、审计、释放和 rollback/redeploy。ASCII
-  名完整但仍不可读写时，首要假设视为被证伪并转设备级诊断；无现场证据前不关闭 FE012 或 Phase 3。
+- FE012-11 已在 `6d2902ff…` 完成生产 RDPDR 协议盘名 ASCII 化及跨层 fail-closed 合同测试，Standards
+  魔法字符串 finding 和 Spec 跨层 HTTP/单入口合同 P2 均已关闭；已整合本地 `main`，真实 Windows
+  RDPDR 读写仍待新候选包验证。
+- 下一顺序固定为：从包含 FE012-10/11 的 clean `main` SHA 重新冻结并生成唯一候选包 → 公司先判定
+  `\\tsclient` open/read/write 与 UPLOAD_ONLY 方向拒绝，再执行真实上传/下载、审计、释放和
+  rollback/redeploy。ASCII 名完整但 BOTH 下仍不可读写时，首要假设视为被证伪并转设备级诊断；无
+  现场证据前不关闭 FE012 或 Phase 3。
 
 ## 阶段控制原则
 

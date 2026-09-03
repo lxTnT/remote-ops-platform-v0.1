@@ -2,13 +2,14 @@
 
 ## 1. 状态与边界
 
-- **状态**：`LOCAL_IMPLEMENTED / REVIEW_PENDING / COMPANY_PENDING`
+- **状态**：`LOCAL_IMPLEMENTED / REVIEW_PASS / MAIN_INTEGRATED / COMPANY_PENDING`
 - **任务书**：`FE-012-11-v0.9.0-r3-RDPDR共享名兼容性修复.md`
 - **执行基线**：`25418b843e06350f1c8d5132ecb8cae3e5fd0623`
 - **适用分支**：`codex/fe012-11-rdpdr-drive-name`
-- **实现提交**：代码、测试和本 follow-up 同一原子提交；最终 SHA 由交接记录引用
+- **实现提交**：`eba1b75` → `358bd5c` → `6d2902f`；已快进合并本地 `main`，集成 SHA 为
+  `6d2902ff9fb84bd6560ac45eec15a8848ee300ea`
 - **目标**：生产路径统一使用精确 ASCII `RemoteOps-Files`，旧中文、空值、控制字符、空白伪装和任意漂移值 fail-closed
-- **未执行**：未组 ZIP/JAR/镜像，未修改 `evidence/`，未合并 `main`，未 push，未连接公司 Windows/RDPDR 环境
+- **未执行**：未组 ZIP/JAR/镜像，未修改 `evidence/`，未 push，未连接公司 Windows/RDPDR 环境
 
 本次只触及 FE-012-11 允许的 backend/Gateway/生产 Java 合同及直接回归测试，并携带
 FE-012-10 的 stream=0 与业务 `transfer_id`、外来流存活/审计回归；POC-only companion、
@@ -96,14 +97,15 @@ git diff --check: PASS
 
 ## 4. 公司验证待办
 
-本机结果仅为 `LOCAL_PASS`，不能证明 Windows RDPDR。主代理完成双轴审查、主线整合和
-重新冻结后，公司侧须使用新候选包执行任务书 §6.2：确认 `\\tsclient` 共享名精确为
-`RemoteOps-Files`，再在 BOTH/UPLOAD_ONLY 下验证 open/read/write、方向拒绝、隧道存活、
-transfer audit 配对、清理和复用。ASCII 名完整但 open/read/write 仍失败时，H1 即被证伪，
-不得在本任务内继续修改 Compose、权限、Windows 策略或 FreeRDP 参数。
+本机结果仅为 `LOCAL_PASS`，不能证明 Windows RDPDR。主线整合后仍须从新的冻结 SHA 生成候选包，
+公司侧执行任务书 §6.2：BOTH 下确认 `\\tsclient` 共享名精确为 `RemoteOps-Files` 并完成
+open/read/write；UPLOAD_ONLY 下完成 open/read，向共享写回文件按下载方向安全拒绝且隧道存活；
+随后复验 transfer audit 配对、清理和复用。ASCII 名完整但 BOTH 下 open/read/write 仍失败时，H1
+即被证伪，不得在本任务内继续修改 Compose、权限、Windows 策略或 FreeRDP 参数。
 
 ## 5. 交接
 
-- 实现与 follow-up 提交 SHA：见主代理交接消息；该提交只包含上述 11 个实现/测试文件及本记录。
+- 实现与 follow-up 提交 SHA：代码提交链为 `eba1b75`、`358bd5c`、`6d2902f`；主线集成 SHA
+  为 `6d2902ff9fb84bd6560ac45eec15a8848ee300ea`。提交只包含上述 11 个实现/测试文件及本记录。
 - 工作树在每次提交后应保持 clean；PACKAGE 与 COMPANY 均为 `PENDING`，
   `ROLLBACK_TARGET=BLOCKED` 不因本任务自动解除。
