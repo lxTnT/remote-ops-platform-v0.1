@@ -190,13 +190,15 @@ public final class ProductionTunnelEventListenerTest {
     }
 
     @Test
-    public void connectUsesBoundedHttpRetryAfterTemporaryFailure() throws Exception {
+    public void sendTransferEventUsesBoundedRetryAndStableBusinessId() throws Exception {
         final java.util.concurrent.atomic.AtomicInteger attempts =
                 new java.util.concurrent.atomic.AtomicInteger();
         final java.util.concurrent.atomic.AtomicInteger terminalStatus =
                 new java.util.concurrent.atomic.AtomicInteger(-1);
         final java.util.concurrent.atomic.AtomicInteger transferAttempts =
                 new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicBoolean transferAlwaysFail =
+                new java.util.concurrent.atomic.AtomicBoolean();
         final List<String> transferBodies = new ArrayList<String>();
         KeyPairGenerator keyPairGenerator = KeyPairGenerator.getInstance("RSA");
         keyPairGenerator.initialize(2048, new SecureRandom());
@@ -261,7 +263,7 @@ public final class ProductionTunnelEventListenerTest {
             while ((read = exchange.getRequestBody().read(buffer)) != -1)
                 requestBody.write(buffer, 0, read);
             transferBodies.add(new String(requestBody.toByteArray(), StandardCharsets.UTF_8));
-            int status = attempt < 3 ? 503 : 200;
+            int status = transferAlwaysFail.get() || attempt < 3 ? 503 : 200;
             byte[] response = (status >= 300
                     ? "{}"
                     : "{\"event_id\":\"00000000-0000-0000-0000-000000000003\","
@@ -304,6 +306,32 @@ public final class ProductionTunnelEventListenerTest {
             Assert.assertEquals(transferBodies.get(0), transferBodies.get(1));
             Assert.assertEquals(transferBodies.get(1), transferBodies.get(2));
             Assert.assertTrue(transferBodies.get(0).contains(transferId));
+            transferAlwaysFail.set(true);
+            String exhaustedTransferId = "00000000-0000-4000-8000-000000000005";
+            try {
+                client.sendTransferEvent(
+                        "ticket",
+                        "session",
+                        "guacamole-session",
+                        exhaustedTransferId,
+                        "UPLOAD",
+                        "COMPLETED",
+                        2L,
+                        "txt",
+                        "TRANSFER_COMPLETED",
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+                Assert.fail("retryable transfer failure must remain fail-closed");
+            }
+            catch (HttpGatewayClient.HttpStatusException expected) {
+                // The bounded retry is exhausted for this transfer only.
+            }
+            Assert.assertEquals("transfer retry must stop at the fixed budget", 6,
+                    transferAttempts.get());
+            Assert.assertEquals(6, transferBodies.size());
+            Assert.assertEquals(transferBodies.get(3), transferBodies.get(4));
+            Assert.assertEquals(transferBodies.get(4), transferBodies.get(5));
+            Assert.assertTrue(transferBodies.get(3).contains(exhaustedTransferId));
+            Assert.assertFalse(transferBodies.get(3).contains(transferId));
             terminalStatus.set(503);
             try {
                 client.sendTerminalDisconnect(

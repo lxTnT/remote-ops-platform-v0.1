@@ -126,31 +126,86 @@ python -m pytest -q backend/tests/test_fe012_file_transfer.py -k transfer_id_rep
 
 ## 3. 可重复 TDD RED→GREEN 记录
 
-### RED：旧 Java 把 stream 当业务 ID
+### RED：可独立复核的旧基线 fixture（b7d1c0f）
 
-在业务 ID seam 实现前，以旧实现运行同一 Java 断言：两个独立 tunnel 都以
-`stream=0` 开始，断言两个业务 ID 不相等。旧实现将 `EventContext.transferId` 直接
-设为 stream，断言失败：
+原目标 Java 测试方法是在本任务提交中新增的，不能在旧基线 checkout 后直接运行。
+因此将旧 API 兼容的 RED fixture 版本化在
+`docs/tasks/FE-012-10-red-fixture/`：它不在生产源码树中，不会进入 JAR 或交付包；
+运行时只临时复制到旧 checkout，结束后删除。
 
-```text
-docker run --rm --pull=never --platform linux/amd64 --mount type=bind,source=F:\\codex_worktree\\fe012-10-transfer-identity,target=/workspace --mount type=volume,source=remoteops-m2,target=/root/.m2 -w /workspace/gateway/guacamole-extension/production maven:3.9-eclipse-temurin-8@sha256:b595d84453cef0567168b65c0566743114a6a47d2ad7e7a712a20cf4f4555fd4 mvn -B '-Dtest=org.apache.guacamole.remoteops.LeaseTransferStreamEpochTest#sameLeaseDifferentTunnelsMayReuseStreamZeroWithDistinctBusinessIds' test
-Tests run: 1, Failures: 1, Errors: 0, Skipped: 0
-java.lang.AssertionError: protocol stream numbers must not be business IDs. Actual: 0
+从仓库根目录执行以下固定步骤（使用脱敏测试 ID/内存 SQLite，不接触公司环境）：
+
+```powershell
+$old = 'F:\\codex_worktree\\fe012-10-red-b7d1c0f'
+git worktree add --detach $old b7d1c0f
+Copy-Item -LiteralPath 'docs/tasks/FE-012-10-red-fixture/src/test/java/org/apache/guacamole/remoteops/Fe012010LegacyStreamZeroIdentityRedTest.java' -Destination "$old\\gateway\\guacamole-extension\\production\\src\\test\\java\\org\\apache\\guacamole\\remoteops\\Fe012010LegacyStreamZeroIdentityRedTest.java"
+New-Item -ItemType Directory -Force -Path "$old\\docs\\tasks\\FE-012-10-red-fixture" | Out-Null
+Copy-Item -LiteralPath 'docs/tasks/FE-012-10-red-fixture/legacy_gateway_transfer_id_red.py' -Destination "$old\\docs\\tasks\\FE-012-10-red-fixture\\legacy_gateway_transfer_id_red.py"
+Copy-Item -LiteralPath 'docs/tasks/FE-012-10-red-fixture/legacy_backend_transfer_id_red.py' -Destination "$old\\docs\\tasks\\FE-012-10-red-fixture\\legacy_backend_transfer_id_red.py"
 ```
 
-这是本任务的身份 RED；不是 metadata 协议向量 RED。
+固定 Java RED 命令（`b7d1c0f` 的旧构造器/API）：
 
-### RED：旧 Gateway/backend 冲突事实
+```text
+docker run --rm --pull=never --platform linux/amd64 --mount type=bind,source=F:\\codex_worktree\\fe012-10-red-b7d1c0f,target=/workspace --mount type=volume,source=remoteops-m2,target=/root/.m2 -w /workspace/gateway/guacamole-extension/production maven:3.9-eclipse-temurin-8@sha256:b595d84453cef0567168b65c0566743114a6a47d2ad7e7a712a20cf4f4555fd4 mvn -B -q '-Dtest=org.apache.guacamole.remoteops.Fe012010LegacyStreamZeroIdentityRedTest' test
+```
 
-旧 Java 输出两个相同的业务值 `transfer_id="0"` 时，Gateway 的同一
-`transfer|lease|transfer_id|status` key 在第二条不同 payload 上保持安全拒绝：
+旧 checkout 的编译成功，随后断言真实失败（这是预期 RED，不是“假定结果”）：
+
+```text
+HEAD=b7d1c0f6f5ae62e989ee022a0b41910286077ec6
+Tests run: 1, Failures: 1, Errors: 0, Skipped: 0
+java.lang.AssertionError: stream=0 must produce a fresh business transfer ID. Actual: 0
+    at org.apache.guacamole.remoteops.Fe012010LegacyStreamZeroIdentityRedTest.streamZeroMustNotBeBusinessIdentity(Fe012010LegacyStreamZeroIdentityRedTest.java:66)
+```
+
+同一旧 checkout 中执行 Gateway 与 backend 的版本化身份 fixture：
+
+```text
+$env:PYTHONPATH = (Resolve-Path gateway).Path
+python docs/tasks/FE-012-10-red-fixture/legacy_gateway_transfer_id_red.py
+HTTP_STATUS=409
+ERROR_CODE=EVENT_PAYLOAD_CONFLICT
+
+$env:PYTHONPATH = (Resolve-Path backend).Path
+python docs/tasks/FE-012-10-red-fixture/legacy_backend_transfer_id_red.py
+OLD_BEHAVIOR=RETURNED_EXISTING
+EXPECTED_ERROR=TRANSFER_ID_REUSED
+```
+
+Java 的旧实现把两个独立 tunnel 的 `stream=0` 都写成业务 ID `0`；Gateway 因此对
+不同 payload 保持 409 冲突拒绝，而旧 backend 错误地把不同 digest 当作 exact replay
+返回已有记录。后者是 F10-04 的真实 RED，12 行 payload identity 修复用于恢复
+`TRANSFER_ID_REUSED` fail-closed 合同；没有删除唯一约束或放宽 409。
+
+fixture 清理同样固定且已实际执行：
+
+```powershell
+Remove-Item -LiteralPath "$old\\gateway\\guacamole-extension\\production\\src\\test\\java\\org\\apache\\guacamole\\remoteops\\Fe012010LegacyStreamZeroIdentityRedTest.java"
+Remove-Item -LiteralPath "$old\\docs\\tasks\\FE-012-10-red-fixture\\legacy_gateway_transfer_id_red.py"
+Remove-Item -LiteralPath "$old\\docs\\tasks\\FE-012-10-red-fixture\\legacy_backend_transfer_id_red.py"
+Remove-Item -LiteralPath "$old\\docs\\tasks\\FE-012-10-red-fixture"
+git -C $old status --short
+git worktree remove $old
+```
+
+清理后旧临时 worktree 不再出现在 `git worktree list`，版本化 fixture 仍只保留在
+当前任务分支的 `docs/tasks/` 下。
+
+上述 Java 断言是身份 RED；不是 metadata 协议向量 RED。Gateway 的 409 是安全负向
+保护事实，不能伪称为需要放宽的修复；backend 的 `RETURNED_EXISTING` 才是需要由
+F10-04 生产修复纠正的旧行为。
+
+### GREEN 前的保护性 Gateway/backend 断言
+
+修复后 Gateway 仍需保持同一业务 ID 改 payload 的安全拒绝：
 
 ```text
 assert conflict.value.code == "EVENT_PAYLOAD_CONFLICT"
 assert conflict.value.status_code == 409
 ```
 
-Gateway 负向保护命令（当前实现仍需保持该旧行为）为：
+当前保护性回归命令与结果：
 
 ```text
 $env:PYTHONPATH = (Resolve-Path gateway).Path
@@ -158,20 +213,28 @@ python -m pytest -q gateway/tests/test_extension_contract.py -k extension_transf
 1 passed, 49 deselected
 ```
 
-该测试同时证明新 UUID 的两条 START/COMPLETED 配对；其冲突断言是
-`EVENT_PAYLOAD_CONFLICT`/409 的保护性 GREEN，不把 Gateway 已正确的拒绝行为
-伪称为需要放宽的修复。
+该测试同时证明新 UUID 的两条 START/COMPLETED 配对；冲突断言是保护性 GREEN，不
+把 Gateway 已正确的拒绝行为伪称为业务修复。
 
-旧 backend 对相同业务 ID 的不同文件摘要也拒绝复用：
+### F10-03：HTTP transfer retry 的业务 ID 稳定性
+
+新增回归：`ProductionTunnelEventListenerTest#sendTransferEventUsesBoundedRetryAndStableBusinessId`。
+测试通过本地可控 HTTP endpoint 让 `sendTransferEvent` 的第一次传输前两次返回
+retryable `503`，第三次返回 `200`；三次请求 body 逐字节相同，均保留同一个业务
+`transfer_id`。随后对第二个业务 ID 开启持续 `503`，重试预算耗尽后抛出
+`HttpGatewayClient.HttpStatusException`；耗尽传输的四至六次请求 body 仍完全相同，
+只包含第二个 ID，不生成新 ID，也不影响第一条已成功传输。
+
+固定命令与结果：
 
 ```text
-with pytest.raises(ValueError, match="TRANSFER_ID_REUSED"):
-    service.start(... transfer_id="0", file_name_digest="b" * 64)
+docker run --rm --pull=never --platform linux/amd64 --mount type=bind,source=F:\codex_worktree\fe012-10-transfer-identity,target=/workspace --mount type=volume,source=remoteops-m2,target=/root/.m2 -w /workspace/gateway/guacamole-extension/production maven:3.9-eclipse-temurin-8@sha256:b595d84453cef0567168b65c0566743114a6a47d2ad7e7a712a20cf4f4555fd4 mvn -B '-Dtest=org.apache.guacamole.remoteops.ProductionTunnelEventListenerTest#sendTransferEventUsesBoundedRetryAndStableBusinessId' test
+Tests run: 1, Failures: 0, Errors: 0, Skipped: 0
+BUILD SUCCESS
 ```
 
-在旧 backend 测试中该断言曾失败为 `Failed: DID NOT RAISE`；补齐 payload identity
-判断后变为 GREEN。Gateway 的现有 store/sql store 唯一键和 409 contract 保持不变，
-本 follow-up 记录的是旧身份造成的冲突事实，不把安全负向断言伪称为“修复后成功”。
+该回归覆盖 F10-03 的 retryable 5xx 与重试耗尽路径；生产 retry 实现仍复用同一
+序列化 body，不把协议 stream 或 retry 次数重新解释成业务身份。
 
 ### GREEN：新业务 ID与第二条 terminal
 
