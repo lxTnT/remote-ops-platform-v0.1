@@ -337,3 +337,8 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
 - **R-111 / OPEN / P1 / ROLLBACK_TARGET_MISSING**：r1 未获得公司批准且存在 P1，不能作为 r2 的批准回滚目标。
   在找到精确已批准、数据库兼容且有现场证据的包前，`ROLLBACK_TARGET=BLOCKED`；保留旧容器/卷或未执行
   rollback 不得写成 PASS。
+- **R-112 / MITIGATED_LOCAL / P1 / FE012_R3_RELEASE_CONTRACT / COMPANY_PENDING**：r3 发布前发现 builder、
+  validator 和累计手册仍锁定 r2，且初版升级遗漏 `TSCLIENT_READ/WRITE` 精确门禁、允许回滚目标占位及
+  任意输出目录。FE012-12 已固定 r3 版本和独立 `artifacts/fe012-r3/`，对八个累计字段执行逐行模板校验，
+  并固定 `ROLLBACK_TARGET=BLOCKED`；正负包和旧 FE-009 兼容门禁通过后才允许冻结。JAR、镜像、最终 ZIP
+  与公司真实执行尚未完成，故风险不关闭。

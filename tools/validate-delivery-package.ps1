@@ -367,13 +367,18 @@ try {
             'TRANSFER_AUDIT_PAIRING',
             'TSCLIENT_DRIVE_NAME',
             'RDPDR_FILESYSTEM_OPEN',
+            'TSCLIENT_READ',
+            'TSCLIENT_WRITE',
             'UPLOAD_ONLY_RDPDR',
-            'BOTH_RDPDR',
-            'ROLLBACK_TARGET'
+            'BOTH_RDPDR'
         )) {
-            if ($fe012GuideText -notmatch [regex]::Escape($marker)) {
-                throw "FE-012 cumulative company guide is missing $marker"
+            $fieldPattern = '(?m)^' + [regex]::Escape($marker) + '=PASS\|FAIL\|PENDING\r?$'
+            if ($fe012GuideText -notmatch $fieldPattern) {
+                throw "FE-012 cumulative company guide has missing or invalid $marker field"
             }
+        }
+        if ($fe012GuideText -notmatch '(?m)^ROLLBACK_TARGET=BLOCKED$') {
+            throw 'FE-012 cumulative company guide must freeze ROLLBACK_TARGET=BLOCKED'
         }
         if ($readmeText -notmatch 'FE-012-.*\.md first; it is the only FE-012 company entry' -or
             $readmeText -notmatch 'FE-012-04 POC is not included') {

@@ -120,7 +120,8 @@ function New-TestPackage {
         [string]$Version = '0.9.0-r3',
         [bool]$DuplicateCompanyGuide = $false,
         [bool]$IncludePoc = $false,
-        [bool]$OmitTransferIdentityMarker = $false
+        [string]$OmitCompanyMarker = '',
+        [string]$MalformedCompanyMarker = ''
     )
     New-Item -ItemType Directory -Force -Path $Directory | Out-Null
     $imageDirectory = Join-Path $Directory 'deploy/p2-003/offline-images'
@@ -192,12 +193,22 @@ function New-TestPackage {
         'TRANSFER_AUDIT_PAIRING=PASS|FAIL|PENDING',
         'TSCLIENT_DRIVE_NAME=PASS|FAIL|PENDING',
         'RDPDR_FILESYSTEM_OPEN=PASS|FAIL|PENDING',
+        'TSCLIENT_READ=PASS|FAIL|PENDING',
+        'TSCLIENT_WRITE=PASS|FAIL|PENDING',
         'UPLOAD_ONLY_RDPDR=PASS|FAIL|PENDING',
         'BOTH_RDPDR=PASS|FAIL|PENDING',
-        'ROLLBACK_TARGET=<approved-package|BLOCKED>'
+        'ROLLBACK_TARGET=BLOCKED'
     )
-    if ($OmitTransferIdentityMarker) {
-        $companyGuideLines = @($companyGuideLines | Where-Object { $_ -notmatch '^TRANSFER_ID_UNIQUE=' })
+    if (-not [string]::IsNullOrWhiteSpace($OmitCompanyMarker)) {
+        $companyGuideLines = @($companyGuideLines | Where-Object { $_ -notmatch ('^' + [regex]::Escape($OmitCompanyMarker) + '=') })
+    }
+    if (-not [string]::IsNullOrWhiteSpace($MalformedCompanyMarker)) {
+        $companyGuideLines = @($companyGuideLines | ForEach-Object {
+            if ($_ -match ('^' + [regex]::Escape($MalformedCompanyMarker) + '=')) {
+                "$MalformedCompanyMarker=UNKNOWN"
+            }
+            else { $_ }
+        })
     }
     $companyGuideText = $companyGuideLines -join "`n"
     [IO.File]::WriteAllText($companyGuide, "$companyGuideText`n", $utf8)
@@ -264,6 +275,19 @@ foreach ($wrongBuilderVersion in @('0.9.0-r1', '0.9.0-r2')) {
     }
 }
 
+$previousPreference = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+try {
+    $protectedOutputResult = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder `
+        -Version '0.9.0-r3' -ImageDirectory missing -ExtensionJar missing -ImageTag fe012-test `
+        -OutputDirectory '.\artifacts\fe012-r2' 2>&1 | Out-String)
+    $protectedOutputExitCode = $LASTEXITCODE
+}
+finally { $ErrorActionPreference = $previousPreference }
+if ($protectedOutputExitCode -eq 0 -or $protectedOutputResult -notmatch 'output directory must be artifacts/fe012-r3') {
+    throw "FE-012 protected output-directory negative gate was not enforced`n$protectedOutputResult"
+}
+
 New-Item -ItemType Directory -Force -Path $root | Out-Null
 try {
     $sourceCommit = 'a' * 40
@@ -292,13 +316,35 @@ try {
     New-TestPackage -Directory $pocDirectory -ZipPath $pocZip -SourceCommit $sourceCommit -IncludePoc:$true
     Assert-ValidatorFail (Invoke-Validator $pocZip) 'FE-012 package contains excluded POC' 'POC runtime directory'
 
-    $missingMarkerDirectory = Join-Path $root 'missing-transfer-identity-marker'
-    $missingMarkerZip = Join-Path $root 'FE-012-missing-transfer-identity-marker.zip'
-    New-TestPackage -Directory $missingMarkerDirectory -ZipPath $missingMarkerZip -SourceCommit $sourceCommit -OmitTransferIdentityMarker:$true
-    Assert-ValidatorFail (Invoke-Validator $missingMarkerZip) 'FE-012 cumulative company guide is missing TRANSFER_ID_UNIQUE' 'missing cumulative transfer identity marker'
+    $companyStatusMarkers = @(
+        'TRANSFER_ID_UNIQUE',
+        'TRANSFER_AUDIT_PAIRING',
+        'TSCLIENT_DRIVE_NAME',
+        'RDPDR_FILESYSTEM_OPEN',
+        'TSCLIENT_READ',
+        'TSCLIENT_WRITE',
+        'UPLOAD_ONLY_RDPDR',
+        'BOTH_RDPDR'
+    )
+    foreach ($companyMarker in $companyStatusMarkers) {
+        $missingMarkerDirectory = Join-Path $root ("missing-" + $companyMarker.ToLowerInvariant())
+        $missingMarkerZip = Join-Path $root ("FE-012-missing-" + $companyMarker.ToLowerInvariant() + '.zip')
+        New-TestPackage -Directory $missingMarkerDirectory -ZipPath $missingMarkerZip -SourceCommit $sourceCommit -OmitCompanyMarker $companyMarker
+        Assert-ValidatorFail (Invoke-Validator $missingMarkerZip) ("missing or invalid " + $companyMarker) "missing $companyMarker"
+
+        $malformedMarkerDirectory = Join-Path $root ("malformed-" + $companyMarker.ToLowerInvariant())
+        $malformedMarkerZip = Join-Path $root ("FE-012-malformed-" + $companyMarker.ToLowerInvariant() + '.zip')
+        New-TestPackage -Directory $malformedMarkerDirectory -ZipPath $malformedMarkerZip -SourceCommit $sourceCommit -MalformedCompanyMarker $companyMarker
+        Assert-ValidatorFail (Invoke-Validator $malformedMarkerZip) ("missing or invalid " + $companyMarker) "malformed $companyMarker"
+    }
+
+    $rollbackDirectory = Join-Path $root 'rollback-not-blocked'
+    $rollbackZip = Join-Path $root 'FE-012-rollback-not-blocked.zip'
+    New-TestPackage -Directory $rollbackDirectory -ZipPath $rollbackZip -SourceCommit $sourceCommit -MalformedCompanyMarker 'ROLLBACK_TARGET'
+    Assert-ValidatorFail (Invoke-Validator $rollbackZip) 'must freeze ROLLBACK_TARGET=BLOCKED' 'rollback target is not frozen as BLOCKED'
 
     Write-Output 'RESULT: PASS'
-    Write-Output 'CHECK: FE-012 release builder static contracts, positive validator, fixed-version/company-entry/POC/cumulative-marker negative gates'
+    Write-Output 'CHECK: FE-012 release builder static contracts, positive validator, fixed-version/output/company-entry/POC/cumulative-field negative gates'
 }
 finally {
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }

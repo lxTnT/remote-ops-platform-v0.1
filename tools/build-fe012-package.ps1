@@ -10,13 +10,17 @@ param(
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')]
     [string]$ImageTag,
     [string]$FrontendImage,
-    [string]$OutputDirectory = '.\artifacts'
+    [string]$OutputDirectory = '.\artifacts\fe012-r3'
 )
 
 $ErrorActionPreference = 'Stop'
 if ($Version -ne '0.9.0-r3') { throw 'FE-012 package version must be 0.9.0-r3' }
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $outputRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot $OutputDirectory))
+$expectedOutputRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot 'artifacts/fe012-r3'))
+if (-not $outputRoot.Equals($expectedOutputRoot, [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'FE-012 v0.9.0-r3 output directory must be artifacts/fe012-r3'
+}
 $imageRoot = (Resolve-Path (Join-Path $repoRoot $ImageDirectory)).Path
 $jarPath = (Resolve-Path (Join-Path $repoRoot $ExtensionJar)).Path
 $stageRoot = Join-Path ([IO.Path]::GetTempPath()) ('fe012-package-' + [guid]::NewGuid().ToString('N'))

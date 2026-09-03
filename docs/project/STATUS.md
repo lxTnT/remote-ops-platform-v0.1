@@ -1,9 +1,9 @@
 # 项目状态
 
 更新时间：2026-09-03
-总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 v0.9.0-r2 COMPANY_BLOCKED / FILE_TRANSFER_BLOCKED / FE012-10_LOCAL_IMPLEMENTED_REVIEW_PASS / MAIN_INTEGRATED / FE012-11_LOCAL_IMPLEMENTED_REVIEW_PASS / MAIN_INTEGRATED / COMPANY_PENDING
-当前阶段：DEF-07 最小差异补证已达到 EVIDENCE_SUFFICIENT_FOR_DEVELOPMENT；FE012-11 ASCII 协议盘名单变量修复已完成本机实现、双轴复审并整合 main，现有 r2 ZIP 不再用于后续验证
-健康度：黄色（资源、刷新和释放主链已现场通过；文件传输仍有 FE012-10 待公司复验和 Windows RDPDR 盘不可用 P1，r2 不得扩围）
+总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 r1/r2 PACKAGE_SUPERSEDED / FE012-10/11 MAIN_INTEGRATED / FE012-12_R3_RELEASE_CHAIN_REVIEW / PACKAGE_PENDING / COMPANY_PENDING
+当前阶段：FE012-12 正在将发布链、唯一公司入口和累计验收矩阵冻结到 `v0.9.0-r3`；完成复审和 clean main 冻结后才构建 JAR、八镜像与唯一候选 ZIP
+健康度：黄色（资源、刷新和释放主链已现场通过；文件传输身份和 ASCII 盘名仅本机通过，真实 Windows RDPDR 与回滚目标仍阻断正式试用 PASS）
 
 FE-012 已按 D-089/ADR-0066 冻结为下一个累计试用包：管理员资源配置闭环、页面状态新鲜度、
 DISCONNECTED 重连前按需 Proxmox 刷新、活动 RDP 到期自动受控撤销、安全完成后自动复用，以及
@@ -193,6 +193,9 @@ rollback/redeploy 仍为后续硬门禁。
 - FE012-11 已在 `eba1b75`、`358bd5c`、`6d2902f` 完成生产协议盘名 ASCII 化、跨层 HTTP fail-closed
   合同和回归测试，Spec/Standards 均 PASS，已快进合并本地 `main`（集成 SHA `6d2902ff…`）。真实
   Windows `\\tsclient` open/read/write、方向拒绝、审计、清理和 rollback 仍待新候选包公司验证。
+- FE012-12 已冻结 r3 发布合同：builder/validator 仅接受 `0.9.0-r3`，只能写入独立
+  `artifacts/fe012-r3/`；唯一公司手册逐行强制八个 FE012-10/11 现场字段并固定
+  `ROLLBACK_TARGET=BLOCKED`。当前为发布链复审/冻结准备，JAR、镜像、ZIP 和公司结果仍为 PENDING。
 
 ## 已完成
 
