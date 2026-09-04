@@ -96,6 +96,22 @@
   现场必须完成人工累计浏览器、真实 Windows RDP/RDPDR、原生 Guacamole 文件选择器上传/下载、四策略、
   并发/磁盘/kill switch、审计/清理和 rollback/redeploy。未取得脱敏证据的字段保持 `COMPANY_PENDING`。
 
+### FE-012 v0.9.0-r4 累计候选发布补充（2026-09-05）
+
+- r1/r2/r3 均为历史 `COMPANY_FAIL / PACKAGE_SUPERSEDED` 制品；当前唯一候选版本为
+  `FE-012-remote-ops-v0.9.0-r4.zip`，只能写入独立 `artifacts/fe012-r4/`，不得覆盖旧目录。
+- FE012-14 已通过本机 transfer-status 失败恢复、旧 monitor 代次/取消隔离、decorated socket 恢复和
+  固定拒绝归因门禁；FE012-15 已通过到期 revoke-worker 真实入口、只读 Provider/TLS stub、刷新预算/新鲜度
+  及 DEDICATED/POOL 负向门禁。ADR-0067 将只读 Proxmox 出口边界扩展到 API 与 revoke-worker，两者必须在
+  公司按包内手册核对 `proxmox-egress` 成员、CA/Token 存在性和真实 PVE 可达性。
+- r4 构建前必须在冻结 SHA 上重建生产 JAR 和八项 `linux/amd64` 镜像，根 `SOURCE-COMMIT.txt`、镜像
+  `SOURCE-COMMIT.txt`/`MANIFEST.json`、JAR Manifest、根 `MANIFEST-SHA256.txt` 与外层 `.zip.sha256`
+  四联一致；`ADR-0066` 与 `ADR-0067` 均必须入包，FE-012-04 POC runtime/manifest/JAR/镜像必须排除。
+- 公司入口新增 FE012-14/15 字段：状态失败恢复和拒绝原因、旧 monitor 隔离、worker PVE 出口、刷新预算、
+  DEDICATED/POOL 到期复用与 PVE 异常 fail-closed。公司真实 Windows/RDPDR、审计、目录清理、到期复用和
+  rollback/redeploy 未取得脱敏证据前，r4 仍为 `COMPANY_PENDING / ROLLBACK_TARGET_BLOCKED`，不得标记
+  正式试用 PASS。
+
 ## 五、公司环境验收
 
 - 公司 Ubuntu、预生产、医院网络和生产环境必须分别记录证据。

@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+$')]
-    [string]$Version = '0.9.0-r3',
+    [string]$Version = '0.9.0-r4',
     [Parameter(Mandatory = $true)]
     [string]$ImageDirectory,
     [Parameter(Mandatory = $true)]
@@ -10,16 +10,16 @@ param(
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')]
     [string]$ImageTag,
     [string]$FrontendImage,
-    [string]$OutputDirectory = '.\artifacts\fe012-r3'
+    [string]$OutputDirectory = '.\artifacts\fe012-r4'
 )
 
 $ErrorActionPreference = 'Stop'
-if ($Version -ne '0.9.0-r3') { throw 'FE-012 package version must be 0.9.0-r3' }
+if ($Version -ne '0.9.0-r4') { throw 'FE-012 package version must be 0.9.0-r4' }
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $outputRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot $OutputDirectory))
-$expectedOutputRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot 'artifacts/fe012-r3'))
+$expectedOutputRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot 'artifacts/fe012-r4'))
 if (-not $outputRoot.Equals($expectedOutputRoot, [StringComparison]::OrdinalIgnoreCase)) {
-    throw 'FE-012 v0.9.0-r3 output directory must be artifacts/fe012-r3'
+    throw 'FE-012 v0.9.0-r4 output directory must be artifacts/fe012-r4'
 }
 $imageRoot = (Resolve-Path (Join-Path $repoRoot $ImageDirectory)).Path
 $jarPath = (Resolve-Path (Join-Path $repoRoot $ExtensionJar)).Path
@@ -116,6 +116,7 @@ function Copy-Fe012Docs {
 
     Copy-TrackedFilesByPattern 'docs/tasks' 'FE-012-*.md'
     Copy-TrackedFilesByPattern 'docs/adr' 'ADR-0066-*.md'
+    Copy-TrackedFilesByPattern 'docs/adr' 'ADR-0067-*.md'
     Copy-TrackedFilesByPattern 'docs/development' 'FE-012-*.md'
     Copy-TrackedFilesByPattern 'docs/reports' 'FE-012-*.md'
 }
@@ -252,10 +253,10 @@ try {
     $companyGuideRelative = $companyGuides[0].FullName.Substring($stageRoot.Length + 1).Replace('\', '/')
 
     $readme = @(
-        '# FE-012 Remote Ops cumulative internal pilot delivery v0.9.0-r3',
+        '# FE-012 Remote Ops cumulative internal pilot delivery v0.9.0-r4',
         '',
         'ReleaseFamily: FE-012',
-        'Package-Version: 0.9.0-r3',
+        'Package-Version: 0.9.0-r4',
         "Source Git commit: $sourceCommit",
         'Images are linux/amd64 offline TARs; the company Ubuntu host must not pull or build images.',
         'This package contains the cumulative FE-009C, FE-011 and FE-012 internal trial runtime and release evidence.',
@@ -280,7 +281,7 @@ try {
     $validator = Join-Path $repoRoot 'tools/validate-delivery-package.ps1'
     if (-not (Test-Path -LiteralPath $validator -PathType Leaf)) { throw 'Delivery package validator is unavailable' }
     $published = Publish-P2ValidatedPackage -ContentRoot $stageRoot -OutputRoot $outputRoot `
-        -BundleName 'FE-012-remote-ops-v0.9.0-r3.zip' -ValidatorPath $validator
+        -BundleName 'FE-012-remote-ops-v0.9.0-r4.zip' -ValidatorPath $validator
     Write-Output 'RESULT: PASS'
     Write-Output "BUNDLE=$($published.BundlePath)"
     Write-Output "SHA256=$($published.BundleSha)"

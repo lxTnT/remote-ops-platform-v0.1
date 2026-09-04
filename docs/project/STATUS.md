@@ -9,13 +9,13 @@
 跨方向 `end,0` 拦截成立，尚未证明是本次上传失败原因；租约允许上传不等于全局门禁安全。
 FE012-14 已通过本机状态轮询失败恢复、旧 monitor 代次/取消竞态、decorated socket 纵向链和 HTTP route 合同门禁；公司 UPLOAD_ONLY/BOTH 与审计仍待验证。FE012-15 已通过 worker 真实入口/Settings/Provider、TLS stub、expiry refresh budget/freshness 和专属/共享池负向门禁；公司 PVE/VM 到期复用仍待验证。以下历次“等待诊断回传”记录为历史状态，不要求公司重复采集 stream=0。
 
-FE-012 已按 D-089/ADR-0066 冻结为下一个累计试用包：管理员资源配置闭环、页面状态新鲜度、
+FE-012 已按 D-089/ADR-0066 冻结为累计试用包：管理员资源配置闭环、页面状态新鲜度、
 DISCONNECTED 重连前按需 Proxmox 刷新、活动 RDP 到期自动受控撤销、安全完成后自动复用，以及
 租约级 Guacamole 文件传输。文件传输接受内部长期“不扫描/不限扩展名/无单文件与租约额度”策略，
-  但必须保留身份、路径、隔离、磁盘、并发、审计、kill switch 和清理门禁。真实 Windows RDP POC
-  已由 rc3 公司 11/11 PASS 关闭前置阻断。FE012-05B/FIX-01～04 已合入本地 `main`，并完成同 socket
-  代际取消、全局/租约作用域和 JAR 元数据的双轴复审；当前正在完成 FE012-07 发布链、最终冻结和唯一
-  `v0.9.0-r1`。到期弹窗和飞书提醒不进入本包。
+但必须保留身份、路径、隔离、磁盘、并发、审计、kill switch 和清理门禁。真实 Windows RDP POC
+已由 rc3 公司 11/11 PASS 关闭前置阻断。FE012-14/15 已在当前分支完成实现、测试和 Spec/Standards
+双轴复审；ADR-0067 将只读 Proxmox 出口扩展到 API 与 revoke-worker。当前正在把累计发布链提升为唯一
+`v0.9.0-r4` 候选，等待主线冻结、JAR/镜像重建和公司真实栈复验。到期弹窗和飞书提醒不进入本包。
 
 FE012-01 已于 2026-08-26 合入本地 `main`：环境启用与申请共用批量资源评估器，POOL 异常成员
 隔离、活动事实重绑定保护、管理员检查清单和普通用户脱敏状态码已完成。本机后端全量
@@ -640,9 +640,22 @@ FE-012-13C 已在分支 `codex/fe012-13` 原子提交 `a496eda` 完成：生产
 复核均为 `PASS`，固定 Maven `clean test` 与 Gateway `159 passed / 5 skipped` 通过，`git diff --check`
 通过；Backend 未改动，其既有 C: 盘本地阈值失败保持环境基线。
 
-当前只允许生成 `DIAGNOSTIC_ONLY / NOT_RELEASE` 候选物料，供公司在隔离栈用同一测试租约执行 13C 手册
+当时只允许生成 `DIAGNOSTIC_ONLY / NOT_RELEASE` 候选物料，供公司在隔离栈用同一测试租约执行 13C 手册
 一次并回传脱敏事件关联。候选物料已生成于 `evidence/local-only/diagnostic-candidates/fe012-13c/`，绑定
 `SOURCE-COMMIT=10f8dc804cecd58e3cd4622e9598f3bfe4ba3334`、JAR SHA-256
 `53dcde855bfe9b3b82717aceea6c18f71862fbde9b93b9168b612b2f60cf02b0`，JAR validator 为 `PASS`（165/0）。
-未取得公司回传前，不安排 DEF09 行为修复；DEF12 继续单独处理真实 Web/RDPDR 链路；不生成
-`v0.9.0-r4` 正式交付包、不 merge/push。
+这段记录保留为历史切片，不再代表当前阻塞条件。随后 FE012-14/15 已完成本机实现和双轴审查，转入
+累计 r4 发布准备。
+
+## FE-012 v0.9.0-r4 累计候选发布准备（2026-09-05）
+
+FE012-14 与 FE012-15 已在当前发布分支 `codex/fe012-13` 合入并完成本机测试、Spec/Standards 双轴复审。
+FE012-14 覆盖 transfer-status 暂时失败恢复、旧 monitor 代次/取消隔离、decorated socket 恢复和固定
+拒绝归因；FE012-15 覆盖到期 revoke-worker 的真实入口、Settings/只读 Provider/TLS stub、刷新预算/新鲜度
+和 DEDICATED/POOL 负向门禁，ADR-0067 记录 API 与 worker 的只读 Proxmox 出口。
+
+发布链已提升为唯一 `v0.9.0-r4`：builder、validator、契约 fixture 和公司手册均使用 `artifacts/fe012-r4/`、
+`ADR-0066 + ADR-0067` 和新增 FE012-14/15 现场字段；r1/r2/r3 制品继续标记 `PACKAGE_SUPERSEDED`，不得
+覆盖或复用。下一步须先把本分支快进合入本地 `main`，在冻结 SHA 上重建生产 JAR 与八项 linux/amd64 镜像，
+再生成并验证唯一 r4 ZIP。公司真实 PVE/Windows/RDPDR、文件传输、审计、清理、到期复用和 rollback/redeploy
+仍为 `COMPANY_PENDING / ROLLBACK_TARGET_BLOCKED`，未取得脱敏现场证据前不得标记正式试用 PASS。

@@ -197,7 +197,7 @@ try {
     $fe009Marker = $readmeText -match '(?im)^ReleaseFamily:\s*FE-009\s*$'
     $fe012PathSignal = @($packageFiles | Where-Object {
         $_.Relative -match '^docs/(tasks|development|reports)/FE-012-' -or
-        $_.Relative -match '^docs/adr/ADR-0066-'
+        $_.Relative -match '^docs/adr/ADR-00(66|67)-'
     }).Count -gt 0
     $fe012Marker = $readmeText -match '(?im)^ReleaseFamily:\s*FE-012\s*$'
     if ($fe009PathSignal -and -not $fe009Marker -and -not $fe012Marker) { throw 'FE-009 package metadata is missing' }
@@ -217,8 +217,8 @@ try {
     }
     if ($fe012PathSignal -and -not $fe012Marker) { throw 'FE-012 package metadata is missing' }
     $isFe012Package = $fe012Marker
-    if ($isFe012Package -and $readmeText -notmatch '(?im)^Package-Version:\s*0\.9\.0-r3\s*$') {
-        throw 'FE-012 package version must be 0.9.0-r3'
+    if ($isFe012Package -and $readmeText -notmatch '(?im)^Package-Version:\s*0\.9\.0-r4\s*$') {
+        throw 'FE-012 package version must be 0.9.0-r4'
     }
 
     $forbiddenProjectDocs = @(Get-ChildItem -LiteralPath $tmp -Recurse -File | Where-Object {
@@ -349,6 +349,7 @@ try {
             'docs/tasks/FE-012-11-v0.9.0-r3*.md',
             'docs/tasks/FE-012-12-v0.9.0-r3*.md',
             'docs/adr/ADR-0066-*.md',
+            'docs/adr/ADR-0067-*.md',
             'docs/reports/FE-012-*.md'
         )) {
             $matches = @($packageFiles | Where-Object { $_.Relative -like $required })
@@ -365,6 +366,14 @@ try {
         foreach ($marker in @(
             'TRANSFER_ID_UNIQUE',
             'TRANSFER_AUDIT_PAIRING',
+            'TRANSFER_STATUS_RECOVERY',
+            'TRANSFER_DENIAL_ATTRIBUTION',
+            'OLD_MONITOR_ISOLATION',
+            'EXPIRY_WORKER_PVE_EGRESS',
+            'EXPIRY_REFRESH_BUDGET',
+            'EXPIRY_DEDICATED_REUSE',
+            'EXPIRY_POOL_REUSE',
+            'PVE_ERROR_FAIL_CLOSED',
             'TSCLIENT_DRIVE_NAME',
             'RDPDR_FILESYSTEM_OPEN',
             'TSCLIENT_READ',

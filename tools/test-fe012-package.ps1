@@ -117,7 +117,7 @@ function New-TestPackage {
         [string]$Directory,
         [string]$ZipPath,
         [string]$SourceCommit,
-        [string]$Version = '0.9.0-r3',
+        [string]$Version = '0.9.0-r4',
         [bool]$DuplicateCompanyGuide = $false,
         [bool]$IncludePoc = $false,
         [string]$OmitCompanyMarker = '',
@@ -179,6 +179,7 @@ function New-TestPackage {
         'docs/tasks/FE-012-11-v0.9.0-r3-task.md',
         'docs/tasks/FE-012-12-v0.9.0-r3-task.md',
         'docs/adr/ADR-0066-fe012.md',
+        'docs/adr/ADR-0067-fe012.md',
         'docs/reports/FE-012-matrix.md'
     )) {
         $path = Join-Path $Directory $relative
@@ -192,6 +193,14 @@ function New-TestPackage {
         "Package-Version: $Version",
         'TRANSFER_ID_UNIQUE=PASS|FAIL|PENDING',
         'TRANSFER_AUDIT_PAIRING=PASS|FAIL|PENDING',
+        'TRANSFER_STATUS_RECOVERY=PASS|FAIL|PENDING',
+        'TRANSFER_DENIAL_ATTRIBUTION=PASS|FAIL|PENDING',
+        'OLD_MONITOR_ISOLATION=PASS|FAIL|PENDING',
+        'EXPIRY_WORKER_PVE_EGRESS=PASS|FAIL|PENDING',
+        'EXPIRY_REFRESH_BUDGET=PASS|FAIL|PENDING',
+        'EXPIRY_DEDICATED_REUSE=PASS|FAIL|PENDING',
+        'EXPIRY_POOL_REUSE=PASS|FAIL|PENDING',
+        'PVE_ERROR_FAIL_CLOSED=PASS|FAIL|PENDING',
         'TSCLIENT_DRIVE_NAME=PASS|FAIL|PENDING',
         'RDPDR_FILESYSTEM_OPEN=PASS|FAIL|PENDING',
         'TSCLIENT_READ=PASS|FAIL|PENDING',
@@ -254,20 +263,22 @@ function Assert-ValidatorFail {
 }
 
 Require-Text $builder 'FE-012' 'FE-012 builder family marker'
-Require-Text $builder 'FE-012-remote-ops-v0\.9\.0-r3\.zip' 'fixed FE-012 bundle name'
+Require-Text $builder 'FE-012-remote-ops-v0\.9\.0-r4\.zip' 'fixed FE-012 bundle name'
 Require-Text $builder 'deploy/p2-003/fe012-04-poc' 'POC exclusion in builder'
 Require-Text $builder 'deploy/p2-003/offline-images(?:/|\$)' 'historical offline image exclusion in builder'
+Require-Text $builder 'ADR-0067' 'FE-012 worker PVE ADR inclusion in builder'
 Require-Text $builder "Copy-TrackedFilesByPattern 'docs/reports'" 'FE-012 report selection in builder'
 Require-Text $builder 'Publish-P2ValidatedPackage' 'atomic validated publish'
 Require-Text $validator 'isFe012Package' 'FE-012 validator branch'
-Require-Text $validator 'FE-012 package version must be 0\.9\.0-r3' 'FE-012 fixed version'
+Require-Text $validator 'FE-012 package version must be 0\.9\.0-r4' 'FE-012 fixed version'
 Require-Text $validator 'FE-012 company entry' 'FE-012 company entry gate'
 Require-Text $validator 'fe012-04-poc' 'FE-012 POC exclusion gate'
+Require-Text $validator 'ADR-0067' 'FE-012 worker PVE ADR inclusion gate'
 Require-Text $validator 'docs/reports/FE-012-\*\.md' 'FE-012 report presence gate'
 
 $ps51 = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
 if (-not (Test-Path -LiteralPath $ps51 -PathType Leaf)) { $ps51 = (Get-Command pwsh.exe).Source }
-foreach ($wrongBuilderVersion in @('0.9.0-r1', '0.9.0-r2')) {
+foreach ($wrongBuilderVersion in @('0.9.0-r1', '0.9.0-r2', '0.9.0-r3')) {
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
@@ -276,7 +287,7 @@ foreach ($wrongBuilderVersion in @('0.9.0-r1', '0.9.0-r2')) {
         $builderWrongExitCode = $LASTEXITCODE
     }
     finally { $ErrorActionPreference = $previousPreference }
-    if ($builderWrongExitCode -eq 0 -or $builderWrongVersion -notmatch 'FE-012 package version must be 0\.9\.0-r3') {
+    if ($builderWrongExitCode -eq 0 -or $builderWrongVersion -notmatch 'FE-012 package version must be 0\.9\.0-r4') {
         throw "FE-012 builder wrong-version negative gate was not enforced for $wrongBuilderVersion`n$builderWrongVersion"
     }
 }
@@ -285,12 +296,12 @@ $previousPreference = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
 try {
     $protectedOutputResult = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder `
-        -Version '0.9.0-r3' -ImageDirectory missing -ExtensionJar missing -ImageTag fe012-test `
-        -OutputDirectory '.\artifacts\fe012-r2' 2>&1 | Out-String)
+        -Version '0.9.0-r4' -ImageDirectory missing -ExtensionJar missing -ImageTag fe012-test `
+        -OutputDirectory '.\artifacts\fe012-r3' 2>&1 | Out-String)
     $protectedOutputExitCode = $LASTEXITCODE
 }
 finally { $ErrorActionPreference = $previousPreference }
-if ($protectedOutputExitCode -eq 0 -or $protectedOutputResult -notmatch 'output directory must be artifacts/fe012-r3') {
+if ($protectedOutputExitCode -eq 0 -or $protectedOutputResult -notmatch 'output directory must be artifacts/fe012-r4') {
     throw "FE-012 protected output-directory negative gate was not enforced`n$protectedOutputResult"
 }
 
@@ -298,7 +309,7 @@ New-Item -ItemType Directory -Force -Path $root | Out-Null
 try {
     $sourceCommit = 'a' * 40
     $positiveDirectory = Join-Path $root 'positive'
-    $positiveZip = Join-Path $root 'FE-012-remote-ops-v0.9.0-r3.zip'
+    $positiveZip = Join-Path $root 'FE-012-remote-ops-v0.9.0-r4.zip'
     New-TestPackage -Directory $positiveDirectory -ZipPath $positiveZip -SourceCommit $sourceCommit
     $positive = Invoke-Validator -ZipPath $positiveZip
     if ($positive.ExitCode -ne 0 -or $positive.Output -notmatch 'RESULT: PASS') {
@@ -313,11 +324,11 @@ try {
         throw "FE-012 CRLF company-guide fixture did not pass`n$($crlfPositive.Output)"
     }
 
-    foreach ($wrongPackageVersion in @('0.9.0-r1', '0.9.0-r2')) {
+    foreach ($wrongPackageVersion in @('0.9.0-r1', '0.9.0-r2', '0.9.0-r3')) {
         $wrongVersionDirectory = Join-Path $root ("wrong-version-" + $wrongPackageVersion)
         $wrongVersionZip = Join-Path $root ("FE-012-wrong-version-" + $wrongPackageVersion + '.zip')
         New-TestPackage -Directory $wrongVersionDirectory -ZipPath $wrongVersionZip -SourceCommit $sourceCommit -Version $wrongPackageVersion
-        Assert-ValidatorFail (Invoke-Validator $wrongVersionZip) 'FE-012 package version must be 0\.9\.0-r3' "wrong version $wrongPackageVersion"
+        Assert-ValidatorFail (Invoke-Validator $wrongVersionZip) 'FE-012 package version must be 0\.9\.0-r4' "wrong version $wrongPackageVersion"
     }
 
     $duplicateDirectory = Join-Path $root 'duplicate-entry'
@@ -333,6 +344,14 @@ try {
     $companyStatusMarkers = @(
         'TRANSFER_ID_UNIQUE',
         'TRANSFER_AUDIT_PAIRING',
+        'TRANSFER_STATUS_RECOVERY',
+        'TRANSFER_DENIAL_ATTRIBUTION',
+        'OLD_MONITOR_ISOLATION',
+        'EXPIRY_WORKER_PVE_EGRESS',
+        'EXPIRY_REFRESH_BUDGET',
+        'EXPIRY_DEDICATED_REUSE',
+        'EXPIRY_POOL_REUSE',
+        'PVE_ERROR_FAIL_CLOSED',
         'TSCLIENT_DRIVE_NAME',
         'RDPDR_FILESYSTEM_OPEN',
         'TSCLIENT_READ',
