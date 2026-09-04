@@ -138,6 +138,8 @@ public final class LeaseTransferRegistry {
     private static long nextStatusMonitorGeneration;
     /** Package-private deterministic seam for the monitor-generation race test. */
     private static volatile Runnable statusApplicationHookForTesting;
+    /** Package-private seam for the post-commit lease-cancellation race test. */
+    private static volatile Runnable leaseCancellationBeforeDispatchHookForTesting;
     /** Package-private deterministic seam for the global-cancellation race test. */
     private static volatile Runnable globalCancellationSnapshotHookForTesting;
     private static final Map<String, LeaseFence> LEASE_FENCES =
@@ -301,14 +303,22 @@ public final class LeaseTransferRegistry {
                     && !isCurrentStatusMonitorLocked(leaseId, monitorGeneration))
                 return;
             if ("LEASE".equals(status.getScope())) {
+                boolean cancelLease = applyLeaseScopedStatusLocked(leaseId, status);
                 application = new StatusApplication(leaseId,
-                        applyLeaseScopedStatusLocked(leaseId, status), null,
-                        monitorGeneration);
+                        cancelLease, null, monitorGeneration,
+                        cancelLease && monitorGeneration > 0L
+                                ? captureLeaseCancellationLocked(leaseId, monitorGeneration)
+                                : null);
             }
             else {
                 application = applyGlobalScopedStatusLocked(
                         leaseId, status, monitorGeneration);
             }
+        }
+        if ("LEASE".equals(status.getScope()) && application.cancelLease) {
+            Runnable hook = leaseCancellationBeforeDispatchHookForTesting;
+            if (hook != null)
+                hook.run();
         }
         application.cancel();
     }
@@ -436,7 +446,7 @@ public final class LeaseTransferRegistry {
             }
         }
         return new StatusApplication(leaseId, cancelLease, cancelGlobal,
-                monitorGeneration);
+                monitorGeneration, null);
     }
 
     /**
@@ -539,6 +549,10 @@ public final class LeaseTransferRegistry {
 
     static void setStatusApplicationHookForTesting(Runnable hook) {
         statusApplicationHookForTesting = hook;
+    }
+
+    static void setLeaseCancellationBeforeDispatchHookForTesting(Runnable hook) {
+        leaseCancellationBeforeDispatchHookForTesting = hook;
     }
 
     /** Externally callable transfer kill switch. */
@@ -652,32 +666,21 @@ public final class LeaseTransferRegistry {
         }
     }
 
-    /**
-     * Cancel targets admitted no later than the monitor generation which
-     * produced the lease refusal. Older participants for the same lease still
-     * need to be revoked, while a newer connection's target cannot be reached
-     * if the older cancellation callback is delayed after the state lock.
-     */
-    private static void cancelLeaseTargets(String leaseId, String reason,
-            long monitorGeneration) {
-        for (Target target : LIVE_SOCKETS.toArray(new Target[LIVE_SOCKETS.size()])) {
-            boolean currentTarget;
-            synchronized (ADMISSION_LOCK) {
-                Long targetGeneration = TARGET_MONITOR_GENERATIONS.get(target);
-                currentTarget = isCurrentStatusMonitorLocked(leaseId, monitorGeneration)
-                        && targetGeneration != null
-                        && targetGeneration.longValue() <= monitorGeneration
-                        && leaseId.equals(target.transferLeaseId());
-            }
-            if (!currentTarget)
-                continue;
-            try {
-                target.cancelActive(reason);
-            }
-            catch (RuntimeException ignored) {
-                // One broken tunnel must not prevent sibling cancellation.
-            }
+    /** Capture lease targets at the exact state-commit point. */
+    private static LeaseCancellationRequest captureLeaseCancellationLocked(
+            String leaseId, long monitorGeneration) {
+        Map<Target, TargetRegistration> targets =
+                new IdentityHashMap<Target, TargetRegistration>();
+        for (Target target : LIVE_SOCKETS) {
+            Long targetEpoch = TARGET_EPOCHS.get(target);
+            Long targetGeneration = TARGET_MONITOR_GENERATIONS.get(target);
+            if (targetEpoch != null && targetGeneration != null
+                    && targetGeneration.longValue() <= monitorGeneration
+                    && leaseId.equals(target.transferLeaseId()))
+                targets.put(target, new TargetRegistration(
+                        targetEpoch.longValue()));
         }
+        return new LeaseCancellationRequest(leaseId, monitorGeneration, targets);
     }
 
     private static long advanceGlobalStateEpochLocked() {
@@ -752,24 +755,75 @@ public final class LeaseTransferRegistry {
         private final boolean cancelLease;
         private final CancellationRequest cancelGlobal;
         private final long monitorGeneration;
+        private final LeaseCancellationRequest leaseCancellation;
 
         private StatusApplication(String leaseId, boolean cancelLease,
-                CancellationRequest cancelGlobal, long monitorGeneration) {
+                CancellationRequest cancelGlobal, long monitorGeneration,
+                LeaseCancellationRequest leaseCancellation) {
             this.leaseId = leaseId;
             this.cancelLease = cancelLease;
             this.cancelGlobal = cancelGlobal;
             this.monitorGeneration = monitorGeneration;
+            this.leaseCancellation = leaseCancellation;
         }
 
         private void cancel() {
             if (cancelGlobal != null)
                 cancelGlobalTargets(cancelGlobal, "TRANSFER_STATUS_DISABLED");
+            else if (leaseCancellation != null)
+                leaseCancellation.cancel("TRANSFER_STATUS_DISABLED");
             else if (cancelLease)
                 if (monitorGeneration > 0L)
-                    cancelLeaseTargets(leaseId, "TRANSFER_STATUS_DISABLED",
-                            monitorGeneration);
+                    throw new IllegalStateException(
+                            "lease cancellation targets were not captured");
                 else
                     cancelLeaseTargets(leaseId, "TRANSFER_STATUS_DISABLED");
+        }
+    }
+
+    private static final class LeaseCancellationRequest {
+        private final String leaseId;
+        private final long monitorGeneration;
+        private final Map<Target, TargetRegistration> targets;
+
+        private LeaseCancellationRequest(String leaseId, long monitorGeneration,
+                Map<Target, TargetRegistration> targets) {
+            this.leaseId = leaseId;
+            this.monitorGeneration = monitorGeneration;
+            this.targets = targets;
+        }
+
+        private void cancel(String reason) {
+            for (Map.Entry<Target, TargetRegistration> entry : targets.entrySet()) {
+                Target target = entry.getKey();
+                TargetRegistration registration = entry.getValue();
+                boolean currentRegistration;
+                synchronized (ADMISSION_LOCK) {
+                    Long currentEpoch = TARGET_EPOCHS.get(target);
+                    Long currentGeneration = TARGET_MONITOR_GENERATIONS.get(target);
+                    currentRegistration = currentEpoch != null
+                            && currentEpoch.longValue() == registration.epoch
+                            && currentGeneration != null
+                            && currentGeneration.longValue() <= monitorGeneration
+                            && leaseId.equals(target.transferLeaseId());
+                }
+                if (!currentRegistration)
+                    continue;
+                try {
+                    target.cancelActive(reason);
+                }
+                catch (RuntimeException ignored) {
+                    // One broken tunnel must not prevent sibling cancellation.
+                }
+            }
+        }
+    }
+
+    private static final class TargetRegistration {
+        private final long epoch;
+
+        private TargetRegistration(long epoch) {
+            this.epoch = epoch;
         }
     }
 

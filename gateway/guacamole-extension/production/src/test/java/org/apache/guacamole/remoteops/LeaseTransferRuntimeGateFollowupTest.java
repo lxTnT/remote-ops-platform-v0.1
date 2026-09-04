@@ -196,6 +196,93 @@ public final class LeaseTransferRuntimeGateFollowupTest {
         }
     }
 
+    @Test
+    public void acceptedLeaseRejectionDispatchCancelsOldStreamNotNewStream()
+            throws Exception {
+        String leaseId = UUID.randomUUID().toString();
+        ManualScheduler oldScheduler = new ManualScheduler();
+        ManualScheduler newScheduler = new ManualScheduler();
+        java.util.concurrent.CountDownLatch cancellationEntered =
+                new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch releaseCancellation =
+                new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean blockFirstCancellation =
+                new java.util.concurrent.atomic.AtomicBoolean(true);
+        AtomicInteger oldCancelled = new AtomicInteger();
+        AtomicInteger newCancelled = new AtomicInteger();
+        AtomicReferenceFailure failure = new AtomicReferenceFailure();
+        LeaseTransferRegistry.setTransfersEnabled(true);
+        LeaseTransferRegistry.initializeLease(leaseId, true);
+        long version = Math.max(100L,
+                LeaseTransferRegistry.globalStateVersion() + 1L);
+        LeaseTransferRegistry.Target oldTarget = target(leaseId, oldCancelled);
+        LeaseTransferRegistry.register(oldTarget);
+        LeaseTransferStatusMonitor oldMonitor = new LeaseTransferStatusMonitor(
+                leaseId,
+                () -> status(false, version, false, START.plusSeconds(1L), "LEASE"),
+                oldScheduler, 1000L,
+                Clock.fixed(START.plusSeconds(1L), ZoneOffset.UTC));
+        LeaseTransferStatusMonitor newMonitor = new LeaseTransferStatusMonitor(
+                leaseId,
+                () -> status(false, version, true, START.plusSeconds(2L), "GLOBAL"),
+                newScheduler, 1000L,
+                Clock.fixed(START.plusSeconds(2L), ZoneOffset.UTC));
+        LeaseTransferRegistry.setLeaseCancellationBeforeDispatchHookForTesting(() -> {
+            if (blockFirstCancellation.compareAndSet(true, false)) {
+                cancellationEntered.countDown();
+                try {
+                    if (!releaseCancellation.await(2L, TimeUnit.SECONDS))
+                        throw new AssertionError("lease cancellation was not released");
+                }
+                catch (InterruptedException exception) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError("lease cancellation was interrupted", exception);
+                }
+            }
+        });
+        Thread oldPoll = new Thread(() -> {
+            try {
+                oldMonitor.start();
+            }
+            catch (Throwable exception) {
+                failure.value = exception;
+            }
+        });
+        LeaseTransferRegistry.Target newTarget = target(leaseId, newCancelled);
+        try {
+            oldPoll.start();
+            Assert.assertTrue("old refusal must reach post-commit window",
+                    cancellationEntered.await(2L, TimeUnit.SECONDS));
+
+            // The old refusal is already committed. A replacement monitor and
+            // socket may therefore arrive before its cancellation callback is
+            // dispatched; only the pre-existing target is eligible.
+            newMonitor.start();
+            LeaseTransferRegistry.register(newTarget);
+            releaseCancellation.countDown();
+            oldPoll.join(2000L);
+            Assert.assertFalse(oldPoll.isAlive());
+            Assert.assertNull(failure.value);
+            Assert.assertEquals("accepted old refusal must cancel old stream",
+                    1, oldCancelled.get());
+            Assert.assertEquals("old refusal must not cancel new stream",
+                    0, newCancelled.get());
+        }
+        finally {
+            releaseCancellation.countDown();
+            if (oldPoll.isAlive())
+                oldPoll.interrupt();
+            LeaseTransferRegistry.setLeaseCancellationBeforeDispatchHookForTesting(null);
+            oldMonitor.close();
+            newMonitor.close();
+            LeaseTransferRegistry.unregister(oldTarget);
+            LeaseTransferRegistry.unregister(newTarget);
+            LeaseTransferRegistry.setTransfersEnabled(true);
+            oldScheduler.shutdownNow();
+            newScheduler.shutdownNow();
+        }
+    }
+
     private static TransferStatus status(boolean kill, long version, boolean allowed,
             Instant observedAt, String scope) {
         return new TransferStatus(kill, version, allowed, "IN_USE", "OK", observedAt, scope);
