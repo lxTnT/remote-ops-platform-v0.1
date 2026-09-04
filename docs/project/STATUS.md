@@ -1,13 +1,13 @@
 # 项目状态
 
-更新时间：2026-09-04
-总体状态：Phase 3；FE-012 r1/r2/r3 COMPANY_FAIL / PACKAGE_SUPERSEDED；FE012-10/11 COMPANY_PASS；13C EVIDENCE_RECEIVED；FE012-14/15 SPEC_READY / IMPLEMENTATION_NOT_STARTED；RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
-当前阶段：13C UPLOAD_ONLY DevTools 终版已接收；先按 FE012-14 定位传输门禁恢复，再按 FE012-15 修复到期 worker PVE 接线；DEF09 历史失败关联、DEF12 下载入口继续开放，本轮只准备文档
+更新时间：2026-09-05
+总体状态：Phase 3；FE-012 r1/r2/r3 COMPANY_FAIL / PACKAGE_SUPERSEDED；FE012-10/11 COMPANY_PASS；13C EVIDENCE_RECEIVED；FE012-14 LOCAL_IMPLEMENTATION_COMPLETE / SPEC_REVIEW_PASS / COMPANY_PENDING；FE012-15 SPEC_READY / IMPLEMENTATION_NOT_STARTED；RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
+当前阶段：FE012-14 已完成本机实现及双轴审查；下一步执行 FE012-15 到期 worker PVE 接线，再复核 DEF09、单独处理 DEF12；两项公司真实栈验证通过前不得生成正式交付包
 健康度：黄色（文件传输门禁、下载入口、到期复用接线及发布链/回滚目标仍阻断正式试用 PASS）
 
 最新证据：浏览器没有 `file,0`，实际 `file,1` 被 `FILE_TRANSFER_GLOBAL_DISABLED` 拒绝。
 跨方向 `end,0` 拦截成立，尚未证明是本次上传失败原因；租约允许上传不等于全局门禁安全。
-FE012-14 先验证状态轮询失败后的恢复路径；FE012-15 对应缺陷 DEF-FE012-13，处理 worker 缺 PVE
+FE012-14 已通过本机状态轮询失败恢复、旧 monitor 代次/取消竞态、decorated socket 纵向链和 HTTP route 合同门禁；公司 UPLOAD_ONLY/BOTH 与审计仍待验证。FE012-15 对应缺陷 DEF-FE012-13，处理 worker 缺 PVE
 URL/Secret/CA/网络。以下历次“等待诊断回传”记录为历史状态，不要求公司重复采集 stream=0。
 
 FE-012 已按 D-089/ADR-0066 冻结为下一个累计试用包：管理员资源配置闭环、页面状态新鲜度、

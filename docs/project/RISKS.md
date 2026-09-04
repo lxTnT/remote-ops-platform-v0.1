@@ -370,9 +370,10 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
   不能计作 native LOAD_IMAGES/VALIDATE PASS。该风险不进入 FE012-13 文件传输修复，必须在 r4 发布冻结前
   另建发布链任务并用洁净部署证明消除。
 
-- **R-116 / OPEN / P1 / TRANSFER_GATE_RECOVERY**：公司已证实 file 创建被 GLOBAL_DISABLED 拒绝；
-  租约允许上传不足以证明误拒。源码存在轮询失败关闭进程门禁、健康 LEASE 响应不能恢复的候选路径。
-  FE012-14 先建立生产 monitor/registry RED；修复须保留真禁用、版本、跨租约和旧回调门禁，公司复验前不关闭。
+- **R-116 / LOCAL_MITIGATED / P1 / TRANSFER_GATE_RECOVERY**：公司已证实 file 创建被 GLOBAL_DISABLED 拒绝；
+  租约允许上传不足以证明误拒。FE012-14 已完成本机 monitor/registry/连接代次恢复、已接受拒绝的旧目标取消、
+  decorated socket 纵向回归及 Backend/Gateway route 合同双轴审查；权威 kill switch、版本、跨租约和旧回调仍
+  fail-closed。公司 UPLOAD_ONLY/BOTH、恢复和审计证据尚待验证，未关闭风险。
 - **R-117 / OPEN / P1 / EXPIRY_WORKER_PVE_WIRING**：公司到期收口出现 `not_configured`；Compose
   revoke-worker 缺 PVE URL、Token/CA 和出口网络，与其实际 provider 使用不匹配。FE012-15 补最小接线及
   实际入口/错误 CA/超时负测；专属与池公司到期复用通过前不关闭，不手工改库自动清除历史复核状态。
