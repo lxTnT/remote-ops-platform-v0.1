@@ -116,6 +116,8 @@ public final class LeaseTransferConnection extends AbstractConnection {
         LeaseTransferProtocol transferProtocol = protocolFactory.create(guacamoleSessionId);
         if (transferProtocol == null)
             throw new GuacamoleException("lease transfer protocol is unavailable");
+        transferProtocol.setDiagnosticConnectionGeneration(
+                LeaseTransferDiagnostics.generationDigest(guacamoleSessionId.toString()));
         GuacamoleSocket decoratedSocket = transferProtocol.decorate(configuredSocket);
         activeConnections.incrementAndGet();
         lastActive = new Date();

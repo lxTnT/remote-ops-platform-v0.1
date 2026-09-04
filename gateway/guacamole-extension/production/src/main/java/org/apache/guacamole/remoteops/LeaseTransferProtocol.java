@@ -17,6 +17,10 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
     private final LeaseTransferInterpreter interpreter;
     private final String leaseId;
     private final LeaseTransferStatusMonitor statusMonitor;
+    private final LeaseTransferDiagnostics.Sink diagnostics;
+    private volatile String connectionGeneration = "UNKNOWN";
+    private final String protocolGeneration;
+    private final String interpreterGeneration;
     private final Set<LeaseTransferSocket> sockets =
             java.util.Collections.newSetFromMap(
                     new ConcurrentHashMap<LeaseTransferSocket, Boolean>());
@@ -26,7 +30,7 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
         this(policy, eventBridge, leaseId, operatorId, System::nanoTime,
                 LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
                 LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
-                LeaseTransferDiagnostics.loggingSink(), null, null);
+                LeaseTransferDiagnostics.defaultSink(leaseId), null, null);
     }
 
     public LeaseTransferProtocol(LeaseDrivePolicy policy,
@@ -35,7 +39,7 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
         this(policy, eventBridge, leaseId, operatorId, System::nanoTime,
                 LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
                 LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
-                LeaseTransferDiagnostics.loggingSink(), pathResolver, null);
+                LeaseTransferDiagnostics.defaultSink(leaseId), pathResolver, null);
     }
 
     LeaseTransferProtocol(LeaseDrivePolicy policy,
@@ -45,7 +49,7 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
         this(policy, eventBridge, leaseId, operatorId, System::nanoTime,
                 LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
                 LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
-                LeaseTransferDiagnostics.loggingSink(), pathResolver, statusMonitor);
+                LeaseTransferDiagnostics.defaultSink(leaseId), pathResolver, statusMonitor);
     }
 
     LeaseTransferProtocol(LeaseDrivePolicy policy,
@@ -53,7 +57,7 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
             LongSupplier clockNanos, int metadataTerminalCapacity,
             long metadataTerminalTtlNanos) {
         this(policy, eventBridge, leaseId, operatorId, clockNanos, metadataTerminalCapacity,
-                metadataTerminalTtlNanos, LeaseTransferDiagnostics.loggingSink(), null, null);
+                metadataTerminalTtlNanos, LeaseTransferDiagnostics.defaultSink(leaseId), null, null);
     }
 
     LeaseTransferProtocol(LeaseDrivePolicy policy,
@@ -94,6 +98,17 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
                 pathResolver, transferIdGenerator);
         this.leaseId = leaseId;
         this.statusMonitor = statusMonitor;
+        this.diagnostics = diagnostics;
+        this.protocolGeneration = LeaseTransferDiagnostics.generationDigest(this);
+        this.interpreterGeneration = LeaseTransferDiagnostics.generationDigest(interpreter);
+        interpreter.setDiagnosticGenerations(connectionGeneration, protocolGeneration,
+                interpreterGeneration);
+    }
+
+    void setDiagnosticConnectionGeneration(String connectionGeneration) {
+        this.connectionGeneration = connectionGeneration == null ? "UNKNOWN" : connectionGeneration;
+        interpreter.setDiagnosticGenerations(this.connectionGeneration, protocolGeneration,
+                interpreterGeneration);
     }
 
     GuacamoleSocket decorate(GuacamoleSocket configuredSocket) {
@@ -105,17 +120,25 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
         LeaseTransferSocket decorated = new LeaseTransferSocket(configuredSocket, this);
         sockets.add(decorated);
         LeaseTransferRegistry.register(decorated);
+        LeaseTransferDiagnostics.connected(diagnostics, decorated,
+                connectionGeneration, protocolGeneration, interpreterGeneration);
         return decorated;
     }
 
     boolean observeClient(LeaseTransferSocket socket, GuacamoleInstruction instruction)
             throws GuacamoleException {
-        return interpreter.observeClient(socket, instruction);
+        boolean forwarded = interpreter.observeClient(socket, instruction);
+        if (isOpcode(instruction, "disconnect"))
+            recordDisconnect(socket, "CLIENT_DISCONNECT");
+        return forwarded;
     }
 
     boolean observeServer(LeaseTransferSocket socket, GuacamoleInstruction instruction)
             throws GuacamoleException {
-        return interpreter.observeServer(socket, instruction);
+        boolean forwarded = interpreter.observeServer(socket, instruction);
+        if (isOpcode(instruction, "disconnect"))
+            recordDisconnect(socket, "SERVER_DISCONNECT");
+        return forwarded;
     }
 
     void cancelSocket(LeaseTransferSocket socket, String reason) {
@@ -128,14 +151,42 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
     }
 
     void closeSocket(LeaseTransferSocket socket) {
-        interpreter.closeSocket(socket);
-        sockets.remove(socket);
-        LeaseTransferRegistry.unregister(socket);
-        if (sockets.isEmpty()) {
-            if (statusMonitor != null)
-                statusMonitor.close();
-            LeaseTransferRegistry.retireActivitySource(this);
+        closeSocket(socket, "TUNNEL_CLOSE");
+    }
+
+    synchronized void closeSocket(LeaseTransferSocket socket, String source) {
+        if (socket == null || !sockets.contains(socket))
+            return;
+        try {
+            // Keep the existing business cleanup order: interpreter state is
+            // retired before the live-socket registration is removed.
+            interpreter.closeSocket(socket);
         }
+        finally {
+            if (sockets.remove(socket)) {
+                recordDisconnect(socket, source);
+                LeaseTransferRegistry.unregister(socket);
+                if (sockets.isEmpty()) {
+                    if (statusMonitor != null)
+                        statusMonitor.close();
+                    LeaseTransferRegistry.retireActivitySource(this);
+                }
+            }
+        }
+    }
+
+    /** Record a bounded close-source marker without changing socket state. */
+    void recordDisconnect(LeaseTransferSocket socket, String source) {
+        if (socket != null && socket.markDisconnectRecorded())
+            LeaseTransferDiagnostics.disconnected(diagnostics, socket, source,
+                    connectionGeneration, protocolGeneration, interpreterGeneration);
+    }
+
+    void diagnosticBrowserAbort(LeaseTransferSocket socket,
+            LeaseTransferEventBridge.Direction direction, String stream, String reason) {
+        LeaseTransferDiagnostics.browserAbort(diagnostics, socket,
+                direction == null ? "UNKNOWN" : direction.name(), stream, reason,
+                connectionGeneration, protocolGeneration, interpreterGeneration);
     }
 
     /** Cancel all transfers on this connection without closing any RDP socket. */
@@ -185,6 +236,10 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
 
     int transferTerminalCount() {
         return interpreter.transferTerminalCount();
+    }
+
+    private static boolean isOpcode(GuacamoleInstruction instruction, String opcode) {
+        return instruction != null && opcode.equals(instruction.getOpcode());
     }
 
     @Override

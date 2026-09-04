@@ -23,9 +23,10 @@ final class LeaseTransferSocket extends DelegatingGuacamoleSocket
     static final int MAX_INSTRUCTION_BUFFER_CHARS = 4 * 1024 * 1024;
 
     private final LeaseTransferProtocol owner;
-    private final Queue<GuacamoleInstruction> queuedServerAborts =
-            new ConcurrentLinkedQueue<GuacamoleInstruction>();
+    private final Queue<QueuedAbort> queuedServerAborts =
+            new ConcurrentLinkedQueue<QueuedAbort>();
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final AtomicBoolean disconnectRecorded = new AtomicBoolean(false);
     private volatile GuacamoleReader reader;
     private volatile GuacamoleWriter writer;
 
@@ -96,15 +97,31 @@ final class LeaseTransferSocket extends DelegatingGuacamoleSocket
             // The audit cancellation remains authoritative even if guacd has
             // already gone away; never close or poison the RDP socket here.
         }
-        queuedServerAborts.offer(browserAbort);
+        queuedServerAborts.offer(new QueuedAbort(direction, streamId, browserAbort));
+        owner.diagnosticBrowserAbort(this, direction, streamId, safeReason);
     }
 
     GuacamoleInstruction pollQueuedAbort() {
-        return queuedServerAborts.poll();
+        QueuedAbort abort = queuedServerAborts.poll();
+        return abort == null ? null : abort.instruction;
     }
 
     boolean hasQueuedAbort() {
         return !queuedServerAborts.isEmpty();
+    }
+
+    boolean hasQueuedAbort(LeaseTransferEventBridge.Direction direction, String streamId) {
+        if (direction == null || streamId == null)
+            return false;
+        for (QueuedAbort abort : queuedServerAborts) {
+            if (abort.direction == direction && streamId.equals(abort.streamId))
+                return true;
+        }
+        return false;
+    }
+
+    boolean markDisconnectRecorded() {
+        return disconnectRecorded.compareAndSet(false, true);
     }
 
     @Override
@@ -139,20 +156,38 @@ final class LeaseTransferSocket extends DelegatingGuacamoleSocket
             GuacamoleInstruction abort = socket.pollQueuedAbort();
             if (abort != null)
                 return abort.toString().toCharArray();
-            char[] chars = delegate.read();
+            char[] chars;
+            try {
+                chars = delegate.read();
+            }
+            catch (GuacamoleException failure) {
+                // Diagnostics must not turn a parser/decorator exception into
+                // a new tunnel lifecycle transition.  Preserve the existing
+                // close path and only record the observed source here.
+                socket.owner.recordDisconnect(socket, "READER_ERROR");
+                throw failure;
+            }
+            if (chars == null)
+                socket.owner.recordDisconnect(socket, "READER_EOF");
             if (chars == null)
                 return null;
-            StringBuilder forwarded = new StringBuilder(chars.length);
-            frames.append(chars, 0, chars.length, (encoded, instruction) -> {
-                if (socket.owner.observeServer(socket, instruction))
-                    forwarded.append(encoded);
-                else {
-                    GuacamoleInstruction replacement = socket.pollQueuedAbort();
-                    if (replacement != null)
-                        forwarded.append(replacement.toString());
-                }
-            });
-            return forwarded.toString().toCharArray();
+            try {
+                StringBuilder forwarded = new StringBuilder(chars.length);
+                frames.append(chars, 0, chars.length, (encoded, instruction) -> {
+                    if (socket.owner.observeServer(socket, instruction))
+                        forwarded.append(encoded);
+                    else {
+                        GuacamoleInstruction replacement = socket.pollQueuedAbort();
+                        if (replacement != null)
+                            forwarded.append(replacement.toString());
+                    }
+                });
+                return forwarded.toString().toCharArray();
+            }
+            catch (GuacamoleException failure) {
+                socket.owner.recordDisconnect(socket, "READER_ERROR");
+                throw failure;
+            }
         }
 
         @Override
@@ -161,16 +196,31 @@ final class LeaseTransferSocket extends DelegatingGuacamoleSocket
                 GuacamoleInstruction abort = socket.pollQueuedAbort();
                 if (abort != null)
                     return abort;
-                GuacamoleInstruction instruction = delegate.readInstruction();
+                GuacamoleInstruction instruction;
+                try {
+                    instruction = delegate.readInstruction();
+                }
+                catch (GuacamoleException failure) {
+                    socket.owner.recordDisconnect(socket, "READER_ERROR");
+                    throw failure;
+                }
+                if (instruction == null)
+                    socket.owner.recordDisconnect(socket, "READER_EOF");
                 if (instruction == null)
                     return null;
-                if (socket.owner.observeServer(socket, instruction))
-                    return instruction;
-                GuacamoleInstruction replacement = socket.pollQueuedAbort();
-                if (replacement != null)
-                    return replacement;
-                // A terminal late frame is deliberately dropped without a
-                // synthetic abort. Continue to the next protocol frame.
+                try {
+                    if (socket.owner.observeServer(socket, instruction))
+                        return instruction;
+                    GuacamoleInstruction replacement = socket.pollQueuedAbort();
+                    if (replacement != null)
+                        return replacement;
+                    // A terminal late frame is deliberately dropped without a
+                    // synthetic abort. Continue to the next protocol frame.
+                }
+                catch (GuacamoleException failure) {
+                    socket.owner.recordDisconnect(socket, "READER_ERROR");
+                    throw failure;
+                }
             }
         }
     }
@@ -187,10 +237,16 @@ final class LeaseTransferSocket extends DelegatingGuacamoleSocket
 
         @Override
         public void write(char[] chars, int offset, int length) throws GuacamoleException {
-            frames.append(chars, offset, length, (encoded, instruction) -> {
-                if (socket.owner.observeClient(socket, instruction))
-                    delegate.write(encoded.toCharArray(), 0, encoded.length());
-            });
+            try {
+                frames.append(chars, offset, length, (encoded, instruction) -> {
+                    if (socket.owner.observeClient(socket, instruction))
+                        delegate.write(encoded.toCharArray(), 0, encoded.length());
+                });
+            }
+            catch (GuacamoleException failure) {
+                socket.owner.recordDisconnect(socket, "WRITER_ERROR");
+                throw failure;
+            }
         }
 
         @Override
@@ -201,8 +257,27 @@ final class LeaseTransferSocket extends DelegatingGuacamoleSocket
         @Override
         public void writeInstruction(GuacamoleInstruction instruction)
                 throws GuacamoleException {
-            if (socket.owner.observeClient(socket, instruction))
-                delegate.writeInstruction(instruction);
+            try {
+                if (socket.owner.observeClient(socket, instruction))
+                    delegate.writeInstruction(instruction);
+            }
+            catch (GuacamoleException failure) {
+                socket.owner.recordDisconnect(socket, "WRITER_ERROR");
+                throw failure;
+            }
+        }
+    }
+
+    private static final class QueuedAbort {
+        private final LeaseTransferEventBridge.Direction direction;
+        private final String streamId;
+        private final GuacamoleInstruction instruction;
+
+        private QueuedAbort(LeaseTransferEventBridge.Direction direction, String streamId,
+                GuacamoleInstruction instruction) {
+            this.direction = direction;
+            this.streamId = streamId;
+            this.instruction = instruction;
         }
     }
 
