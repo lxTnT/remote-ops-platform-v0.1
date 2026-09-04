@@ -1,9 +1,9 @@
 # 项目状态
 
-更新时间：2026-09-03
-总体状态：Phase 3 FE-011 PACKAGE_READY / COMPANY_PENDING；FE-012 r1/r2 PACKAGE_SUPERSEDED / FE012-10/11 MAIN_INTEGRATED / FE012-12_R3_RELEASE_CONTRACT / COMPANY_PENDING / ROLLBACK_TARGET_BLOCKED
-当前阶段：FE012-12 固定 `v0.9.0-r3` 发布链、唯一公司入口和累计验收矩阵；制品存在性与有效性仅以同目录 ZIP、sidecar、SOURCE、Manifest 和 SHA 复核
-健康度：黄色（资源、刷新和释放主链已现场通过；文件传输身份和 ASCII 盘名仅本机通过，真实 Windows RDPDR 与回滚目标仍阻断正式试用 PASS）
+更新时间：2026-09-04
+总体状态：Phase 3；FE-012 r1/r2/r3 PACKAGE_SUPERSEDED / FE012-10/11 COMPANY_PASS / FE012-13 COMPANY_SUPPLEMENT_RECEIVED / LOCAL_REPRO_PENDING / COMPANY_FAIL / RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
+当前阶段：FE012-13 文件传输修复准备；r3 补证已收到，待本机正确复现及修复；本轮仅修订文档，未安排新实现或组包
+健康度：黄色（资源、刷新和释放主链已现场通过；文件传输重连/初始化与原生下载两个 P1、发布链和回滚目标仍阻断正式试用 PASS）
 
 FE-012 已按 D-089/ADR-0066 冻结为下一个累计试用包：管理员资源配置闭环、页面状态新鲜度、
 DISCONNECTED 重连前按需 Proxmox 刷新、活动 RDP 到期自动受控撤销、安全完成后自动复用，以及
@@ -615,9 +615,14 @@ FE-012-11 的 `RemoteOps-Files`、Windows open/list/read 已取得公司 PASS。
 不组 JAR/镜像/ZIP、不 merge/push。公司现场使用的 Docker 29 手工 tag 和 Frontend 网络受控重建另列发布链
 阻断，必须在未来 r4 发布冻结前单独关闭。
 
-本轮 FE-012-13 切片验证在生产 `LeaseTransferConnection.connect()` 生命周期下无法稳定重放公司报告的
+补证前的 FE-012-13 切片验证在生产 `LeaseTransferConnection.connect()` 生命周期下无法稳定重放公司报告的
 `FOREIGN_OR_LATE_STREAM_DROPPED`：每次连接都会由 `ProtocolFactory` 创建新的 `LeaseTransferProtocol`，
 而现有回传没有提供可复核的 session/decorator generation、关闭来源及后续 `file/blob/end/ack` 序列。
-执行器已停止猜测性修改，工作树保持 clean；任务状态为 `IMPLEMENTATION_BLOCKED_COMPANY_FIXTURE`。
-下载缺陷仍可独立修复，但在取得公司最小脱敏协议/生命周期 fixture 前，DEF-FE012-09 不得关闭或进入 r4
-发布冻结。
+当时执行器停止猜测性修改，历史状态为 `IMPLEMENTATION_BLOCKED_COMPANY_FIXTURE`。
+
+现已收到 DEF09 重连误杀补证：新 socket 初始化阶段出现拒绝、稍后重试成功、共享盘入口消失，以及
+BOTH 下载推送但浏览器无文件/零审计。FE012-13 已修订为 `COMPANY_SUPPLEMENT_RECEIVED / LOCAL_REPRO_PENDING`；
+以 r3 SOURCE `72b60b4` 建立 RED，不以未获审查通过的 `dc72dbb` 尝试作为原始症状基线。
+优先验证双向同编号流、元数据与文件流分类及初始化时序；禁止整体豁免 stream=0。补证假说不等于根因，
+短时恢复不代签历史持久失败已解决。本轮仅文档修订，不再要求公司重复全量补验；生产修复、双轴审查及
+公司复验仍待完成，r4 须另行发布冻结。知识库本地镜像已更新，飞书待同步。
