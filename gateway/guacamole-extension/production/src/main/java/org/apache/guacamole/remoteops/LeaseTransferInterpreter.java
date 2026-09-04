@@ -805,9 +805,11 @@ final class LeaseTransferInterpreter {
                 // process-wide lock below. The registry flips the switch before
                 // asking each live socket to cancel; holding it through admission
                 // prevents a racing caller from inserting after cancellation.
-                if (!LeaseTransferRegistry.isTransferAllowed(leaseId)) {
+                String rejectionReason = LeaseTransferRegistry
+                        .transferRejectionReason(leaseId);
+                if (rejectionReason != null) {
                     rejectTransfer(socket, protocolDirection, direction, stream, opcode,
-                            "FILE_TRANSFER_GLOBAL_DISABLED");
+                            rejectionReason);
                     return false;
                 }
                 if ((direction == LeaseTransferEventBridge.Direction.UPLOAD

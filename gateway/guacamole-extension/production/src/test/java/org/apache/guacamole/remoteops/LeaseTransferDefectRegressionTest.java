@@ -3,6 +3,7 @@ package org.apache.guacamole.remoteops;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -22,6 +23,48 @@ public final class LeaseTransferDefectRegressionTest {
 
     private static final String DRIVE_PATH =
             "/transfer/0123456789abcdef0123456789abcdef";
+
+    @Test
+    public void transientGlobalStatusFenceRejectsUploadWithoutClosingTunnel()
+            throws Exception {
+        String leaseId = UUID.randomUUID().toString();
+        RecordingAudit audit = new RecordingAudit();
+        RecordingDiagnostics diagnostics = new RecordingDiagnostics();
+        LeaseTransferProtocol protocol = protocol(
+                new LeaseDrivePolicy(true, false,
+                        LeaseDrivePolicy.DEFAULT_DRIVE_NAME, DRIVE_PATH, true),
+                leaseId, audit, diagnostics);
+        LeaseTransferSocket socket = null;
+        LeaseTransferRegistry.setTransfersEnabled(true);
+        LeaseTransferRegistry.initializeLease(leaseId, true);
+        try {
+            long version = Math.max(100L,
+                    LeaseTransferRegistry.globalStateVersion() + 1L);
+            LeaseTransferRegistry.applyTransferStatus(leaseId,
+                    new TransferStatus(false, version, true, "IN_USE", "OK",
+                            Instant.now(), "GLOBAL"));
+            LeaseTransferRegistry.markStatusUnavailable("TRANSFER_STATUS_UNAVAILABLE");
+
+            MemorySocket raw = new MemorySocket();
+            socket = decorate(protocol, raw);
+            Assert.assertFalse(protocol.observeClient(socket,
+                    new GuacamoleInstruction("file", "0", "text/plain", "blocked.txt")));
+            GuacamoleInstruction browserAbort = socket.pollQueuedAbort();
+            Assert.assertNotNull(browserAbort);
+            Assert.assertEquals("ack", browserAbort.getOpcode());
+            Assert.assertEquals("FILE_TRANSFER_STATUS_UNAVAILABLE",
+                    browserAbort.getArgs().get(1));
+            Assert.assertEquals("1", browserAbort.getArgs().get(2));
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertTrue(raw.isOpen());
+            Assert.assertTrue(socket.isOpen());
+        }
+        finally {
+            if (socket != null && socket.isOpen())
+                socket.close();
+            LeaseTransferRegistry.setTransfersEnabled(true);
+        }
+    }
 
     @Test
     public void reconnectAfterDisconnectMustNotInheritStaleUploadState()

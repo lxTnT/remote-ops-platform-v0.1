@@ -1,5 +1,6 @@
 package org.apache.guacamole.remoteops;
 
+import java.time.Instant;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Map;
@@ -16,6 +17,23 @@ import java.util.concurrent.ConcurrentHashMap;
  * not remove the other tunnel.</p>
  */
 public final class LeaseTransferRegistry {
+
+    /** Why the process-wide transfer fence currently refuses new streams. */
+    private enum GlobalFenceReason {
+        NONE,
+        OPERATOR_DISABLED,
+        STATUS_UNAVAILABLE,
+        STATUS_STALE,
+        VERSION_FENCE,
+        CONTRADICTORY
+    }
+
+    /** Why an individual lease fence currently refuses new streams. */
+    private enum LeaseFenceReason {
+        ALLOWED,
+        LEASE_DISABLED,
+        VERSION_FENCE
+    }
 
     /** Maximum number of live or awaiting-final-report lease sources. */
     static final int MAX_ACTIVITY_SOURCES = 256;
@@ -98,6 +116,9 @@ public final class LeaseTransferRegistry {
      */
     private static volatile boolean transfersEnabled = true;
     private static long globalStateVersion = -1L;
+    private static GlobalFenceReason globalFenceReason = GlobalFenceReason.NONE;
+    /** Local time at which a transient status fence was entered. */
+    private static Instant globalStatusUnavailableAt;
     /** Monotonic process-local generation for global cancellation proofs. */
     private static long globalStateEpoch;
     /** Registration generation for each live target, guarded by ADMISSION_LOCK. */
@@ -180,8 +201,15 @@ public final class LeaseTransferRegistry {
             if (transfersEnabled != enabled)
                 advanceGlobalStateEpochLocked();
             transfersEnabled = enabled;
-            if (enabled)
+            if (enabled) {
                 globalStateVersion = Math.max(globalStateVersion, 0L);
+                globalFenceReason = GlobalFenceReason.NONE;
+                globalStatusUnavailableAt = null;
+            }
+            else {
+                globalFenceReason = GlobalFenceReason.OPERATOR_DISABLED;
+                globalStatusUnavailableAt = null;
+            }
         }
     }
 
@@ -221,18 +249,21 @@ public final class LeaseTransferRegistry {
              * newer lease snapshot or a global kill switch. */
             if (current != null && version < current.version) {
                 if (!allowed) {
-                    setLeaseFenceLocked(leaseId, false, current.version);
+                    setLeaseFenceLocked(leaseId, false, current.version,
+                            LeaseFenceReason.VERSION_FENCE);
                     cancelLease = true;
                 }
             }
             else if (current != null && version == current.version
                     && !current.allowed && allowed) {
                 // Same-version contradictory lease snapshots fail closed.
-                setLeaseFenceLocked(leaseId, false, current.version);
+                setLeaseFenceLocked(leaseId, false, current.version,
+                        LeaseFenceReason.VERSION_FENCE);
                 cancelLease = true;
             }
             else {
-                setLeaseFenceLocked(leaseId, allowed, version);
+                setLeaseFenceLocked(leaseId, allowed, version,
+                        allowed ? LeaseFenceReason.ALLOWED : LeaseFenceReason.LEASE_DISABLED);
                 cancelLease = !allowed;
             }
         }
@@ -253,17 +284,50 @@ public final class LeaseTransferRegistry {
             if (status.isKillSwitchEnabled()) {
                 globalStateVersion = Math.max(globalStateVersion, version);
                 transfersEnabled = false;
+                globalFenceReason = GlobalFenceReason.OPERATOR_DISABLED;
+                globalStatusUnavailableAt = null;
                 cancelGlobal = advanceAndCaptureGlobalCancellationLocked();
-                setLeaseFenceLocked(leaseId, false, globalStateVersion);
+                setLeaseFenceLocked(leaseId, false, globalStateVersion,
+                        LeaseFenceReason.LEASE_DISABLED);
             }
             else if (globalStateVersion > version) {
                 /* A rollback of the process-wide snapshot is itself unsafe;
                  * do not downgrade it to a fence for only the observer's
                  * lease.  The RDP sockets remain registered, while every
-                * active transfer is cancelled and new admission stays off. */
+                 * active transfer is cancelled and new admission stays off. */
                 transfersEnabled = false;
+                globalFenceReason = GlobalFenceReason.VERSION_FENCE;
+                globalStatusUnavailableAt = null;
                 cancelGlobal = advanceAndCaptureGlobalCancellationLocked();
-                setLeaseFenceLocked(leaseId, false, globalStateVersion);
+                setLeaseFenceLocked(leaseId, false, globalStateVersion,
+                        LeaseFenceReason.VERSION_FENCE);
+            }
+            else if (globalStateVersion == version && !transfersEnabled
+                    && isFreshRecovery(status)) {
+                // A same-version healthy response can reopen only a fence
+                // entered by a transient status outage. The response must be
+                // an explicit GLOBAL snapshot and must have been observed
+                // after the outage; a normal LEASE snapshot is not global
+                // recovery authority.
+                transfersEnabled = true;
+                globalFenceReason = GlobalFenceReason.NONE;
+                globalStatusUnavailableAt = null;
+                advanceGlobalStateEpochLocked();
+                boolean allowed = status.isLeaseTransferAllowed()
+                        && isActiveLeaseStatus(status.getLeaseStatus());
+                setLeaseFenceLocked(leaseId, allowed, version,
+                        allowed ? LeaseFenceReason.ALLOWED : LeaseFenceReason.LEASE_DISABLED);
+                cancelLease = !allowed;
+            }
+            else if (globalStateVersion == version && !transfersEnabled) {
+                // A same-version healthy or lease-scoped response cannot
+                // reverse an authoritative, stale, or contradictory global
+                // fence. Keep the process disabled and retain the reason for
+                // rejection attribution.
+                if (globalFenceReason == GlobalFenceReason.NONE)
+                    globalFenceReason = GlobalFenceReason.CONTRADICTORY;
+                setLeaseFenceLocked(leaseId, false, version,
+                        LeaseFenceReason.VERSION_FENCE);
             }
             else {
                 if (globalStateVersion == version
@@ -273,19 +337,26 @@ public final class LeaseTransferRegistry {
                     // observed rather than letting an old enabled response
                     // reopen a disabled process.
                     transfersEnabled = false;
+                    globalFenceReason = GlobalFenceReason.CONTRADICTORY;
+                    globalStatusUnavailableAt = null;
                     cancelGlobal = advanceAndCaptureGlobalCancellationLocked();
-                    setLeaseFenceLocked(leaseId, false, version);
+                    setLeaseFenceLocked(leaseId, false, version,
+                            LeaseFenceReason.VERSION_FENCE);
                 }
                 else {
                     if (version >= globalStateVersion) {
                         globalStateVersion = version;
                         transfersEnabled = !status.isKillSwitchEnabled();
+                        globalFenceReason = transfersEnabled
+                                ? GlobalFenceReason.NONE : GlobalFenceReason.OPERATOR_DISABLED;
+                        globalStatusUnavailableAt = null;
                         advanceGlobalStateEpochLocked();
                     }
                     boolean allowed = transfersEnabled
                             && status.isLeaseTransferAllowed()
                             && isActiveLeaseStatus(status.getLeaseStatus());
-                    setLeaseFenceLocked(leaseId, allowed, version);
+                    setLeaseFenceLocked(leaseId, allowed, version,
+                            allowed ? LeaseFenceReason.ALLOWED : LeaseFenceReason.LEASE_DISABLED);
                     cancelLease = !allowed;
                 }
             }
@@ -294,6 +365,38 @@ public final class LeaseTransferRegistry {
             cancelGlobalTargets(cancelGlobal, "TRANSFER_STATUS_DISABLED");
         else if (cancelLease)
             cancelLeaseTargets(leaseId, "TRANSFER_STATUS_DISABLED");
+    }
+
+    /**
+     * Enter a process-wide transfer-only fence after a status source failure.
+     * The failure is not an authoritative kill switch and therefore carries
+     * a separate recovery reason. A later explicit GLOBAL snapshot can reopen
+     * the gate only when it is newer than this local outage boundary.
+     */
+    static void markStatusUnavailable(String reason) {
+        GlobalFenceReason failureReason = "TRANSFER_STATUS_STALE".equals(reason)
+                ? GlobalFenceReason.STATUS_STALE : GlobalFenceReason.STATUS_UNAVAILABLE;
+        String safeReason = failureReason == GlobalFenceReason.STATUS_STALE
+                ? "TRANSFER_STATUS_STALE" : "TRANSFER_STATUS_UNAVAILABLE";
+        CancellationRequest cancelGlobal = null;
+        synchronized (ADMISSION_LOCK) {
+            boolean alreadyTransient = globalFenceReason == GlobalFenceReason.STATUS_UNAVAILABLE
+                    || globalFenceReason == GlobalFenceReason.STATUS_STALE;
+            if (transfersEnabled || alreadyTransient) {
+                boolean wasEnabled = transfersEnabled;
+                transfersEnabled = false;
+                globalStateVersion = Math.max(globalStateVersion, 0L);
+                globalFenceReason = failureReason;
+                globalStatusUnavailableAt = Instant.now();
+                if (wasEnabled)
+                    cancelGlobal = advanceAndCaptureGlobalCancellationLocked();
+            }
+            // An authoritative disabled/version fence must not be weakened by
+            // a later transport error. It remains fail-closed until its own
+            // valid versioned recovery arrives.
+        }
+        if (cancelGlobal != null)
+            cancelGlobalTargets(cancelGlobal, safeReason);
     }
 
     static void disableLease(String leaseId, String reason) {
@@ -363,6 +466,8 @@ public final class LeaseTransferRegistry {
         synchronized (ADMISSION_LOCK) {
             transfersEnabled = false;
             globalStateVersion = Math.max(globalStateVersion, 0L);
+            globalFenceReason = GlobalFenceReason.OPERATOR_DISABLED;
+            globalStatusUnavailableAt = null;
             request = advanceAndCaptureGlobalCancellationLocked();
         }
         cancelGlobalTargets(request, value);
@@ -373,11 +478,63 @@ public final class LeaseTransferRegistry {
     }
 
     private static void setLeaseFenceLocked(String leaseId, boolean allowed, long version) {
+        setLeaseFenceLocked(leaseId, allowed, version,
+                allowed ? LeaseFenceReason.ALLOWED : LeaseFenceReason.LEASE_DISABLED);
+    }
+
+    private static void setLeaseFenceLocked(String leaseId, boolean allowed, long version,
+            LeaseFenceReason reason) {
         if (LEASE_FENCES.size() >= MAX_ACTIVITY_SOURCES && !LEASE_FENCES.containsKey(leaseId)) {
             String first = LEASE_FENCES.keySet().iterator().next();
             LEASE_FENCES.remove(first);
         }
-        LEASE_FENCES.put(leaseId, new LeaseFence(allowed, version));
+        LEASE_FENCES.put(leaseId, new LeaseFence(allowed, version, reason));
+    }
+
+    /**
+     * Return the bounded protocol reason for a transfer admission refusal.
+     * Global fences take precedence because they apply to every lease in this
+     * JVM; a lease fence is inspected only after the process-wide gate is open.
+     */
+    static String transferRejectionReason(String leaseId) {
+        synchronized (ADMISSION_LOCK) {
+            if (!transfersEnabled)
+                return globalRejectionReason();
+            LeaseFence fence = LEASE_FENCES.get(leaseId);
+            if (fence != null && !fence.allowed) {
+                return fence.reason == LeaseFenceReason.VERSION_FENCE
+                        ? "FILE_TRANSFER_VERSION_FENCE"
+                        : "FILE_TRANSFER_LEASE_DISABLED";
+            }
+            return null;
+        }
+    }
+
+    private static String globalRejectionReason() {
+        switch (globalFenceReason) {
+        case STATUS_UNAVAILABLE:
+            return "FILE_TRANSFER_STATUS_UNAVAILABLE";
+        case STATUS_STALE:
+            return "FILE_TRANSFER_STATUS_STALE";
+        case VERSION_FENCE:
+        case CONTRADICTORY:
+            return "FILE_TRANSFER_VERSION_FENCE";
+        case OPERATOR_DISABLED:
+        case NONE:
+        default:
+            return "FILE_TRANSFER_GLOBAL_DISABLED";
+        }
+    }
+
+    private static boolean isFreshRecovery(TransferStatus status) {
+        return (globalFenceReason == GlobalFenceReason.STATUS_UNAVAILABLE
+                || globalFenceReason == GlobalFenceReason.STATUS_STALE)
+                && globalStatusUnavailableAt != null
+                && "GLOBAL".equals(status.getScope())
+                && !status.isKillSwitchEnabled()
+                && status.isLeaseTransferAllowed()
+                && isActiveLeaseStatus(status.getLeaseStatus())
+                && status.getObservedAt().isAfter(globalStatusUnavailableAt);
     }
 
     private static boolean isActiveLeaseStatus(String status) {
@@ -468,10 +625,12 @@ public final class LeaseTransferRegistry {
     private static final class LeaseFence {
         private final boolean allowed;
         private final long version;
+        private final LeaseFenceReason reason;
 
-        private LeaseFence(boolean allowed, long version) {
+        private LeaseFence(boolean allowed, long version, LeaseFenceReason reason) {
             this.allowed = allowed;
             this.version = version;
+            this.reason = reason;
         }
     }
 

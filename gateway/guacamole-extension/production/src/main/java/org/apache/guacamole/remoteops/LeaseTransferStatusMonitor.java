@@ -11,9 +11,10 @@ import org.slf4j.LoggerFactory;
 /**
  * Bounded live transfer-status poller for one authenticated lease tunnel.
  *
- * <p>The poller owns no RDP lifecycle.  A failed/expired status only fences
- * the corresponding transfer registry entry and asks its active file streams
- * to abort.  The tunnel remains available for a status or reconnect action.</p>
+ * <p>The poller owns no RDP lifecycle.  A failed/expired status enters a
+ * process-wide transfer-only fence and asks active file streams to abort.  A
+ * subsequent explicit global snapshot may prove recovery; the tunnel remains
+ * available for a status or reconnect action throughout.</p>
  */
 final class LeaseTransferStatusMonitor implements AutoCloseable {
 
@@ -77,12 +78,14 @@ final class LeaseTransferStatusMonitor implements AutoCloseable {
             }
             catch (RuntimeException failure) {
                 // A rejected scheduler is equivalent to an unavailable
-                // control status source.  A scheduler failure makes the
-                // process-wide status untrustworthy: cancel active transfer
-                // streams for every lease while leaving all RDP tunnels alive.
-                LeaseTransferRegistry.cancelAllActive("TRANSFER_STATUS_UNAVAILABLE");
+                // control status source.  Keep the process-wide transfer
+                // fence fail-closed, but preserve a separately recoverable
+                // status-outage reason and leave all RDP tunnels alive.
+                future = null;
             }
         }
+        if (future == null)
+            markUnavailable("TRANSFER_STATUS_UNAVAILABLE");
     }
 
     private void checkOnce() {
@@ -91,16 +94,26 @@ final class LeaseTransferStatusMonitor implements AutoCloseable {
         try {
             TransferStatus status = source.fetch();
             if (!fresh(status)) {
-                throw new IllegalStateException("transfer status is stale");
+                markUnavailable("TRANSFER_STATUS_STALE");
+                return;
             }
-            LeaseTransferRegistry.applyTransferStatus(leaseId, status);
+            synchronized (lifecycleLock) {
+                if (closed.get())
+                    return;
+                LeaseTransferRegistry.applyTransferStatus(leaseId, status);
+            }
         }
         catch (Exception failure) {
-            // Status failure is a process-wide transfer-only fail-closed
-            // condition.  The registry cancels active streams for every lease
-            // and never closes any RDP socket.
-            LOGGER.warn("REMOTE_OPS_TRANSFER_STATUS_FAILED reason=STATUS_UNAVAILABLE");
-            LeaseTransferRegistry.cancelAllActive("TRANSFER_STATUS_UNAVAILABLE");
+            markUnavailable("TRANSFER_STATUS_UNAVAILABLE");
+        }
+    }
+
+    private void markUnavailable(String reason) {
+        synchronized (lifecycleLock) {
+            if (closed.get())
+                return;
+            LeaseTransferRegistry.markStatusUnavailable(reason);
+            LOGGER.warn("REMOTE_OPS_TRANSFER_STATUS_FAILED reason={}", reason);
         }
     }
 

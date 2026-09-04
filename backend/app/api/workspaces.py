@@ -1482,7 +1482,12 @@ def guacamole_transfer_status(
             else:
                 allowed = True
                 reason_code = "OK"
-                scope = "LEASE"
+                # A healthy response includes the current global setting and
+                # therefore is the explicit process-wide recovery proof used
+                # by the extension after a transient status outage.  Keep
+                # lease-only denials above scoped to the affected lease; do
+                # not turn every response into a global assertion.
+                scope = "GLOBAL"
     result = GuacamoleTransferStatusResponse(
         contract_version="v1",
         scope=scope,

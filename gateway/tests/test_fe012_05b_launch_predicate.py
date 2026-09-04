@@ -49,7 +49,7 @@ class _StatusControl:
         del lease_id, launch_reference
         return TransferStatusResponse(
             contract_version="v1",
-            scope="LEASE",
+            scope="GLOBAL",
             kill_switch_enabled=False,
             state_version=3,
             lease_transfer_allowed=True,
@@ -108,6 +108,7 @@ def test_transfer_status_accepts_consumed_ticket_and_does_not_use_launch_ttl() -
     )
 
     assert status.lease_transfer_allowed is True
+    assert status.scope == "GLOBAL"
     assert lease_id == launch.lease_id
 
 
