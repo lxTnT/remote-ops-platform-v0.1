@@ -1,8 +1,8 @@
 # 项目状态
 
 更新时间：2026-09-04
-总体状态：Phase 3；FE-012 r1/r2/r3 PACKAGE_SUPERSEDED / FE012-10/11 COMPANY_PASS / FE012-13 COMPANY_SUPPLEMENT_RECEIVED / LOCAL_REPRO_BLOCKED_PRODUCTION_SEAM / COMPANY_FAIL / RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
-当前阶段：FE012-13 文件传输修复准备；补证已收到但个人机生产 seam 仍无法重放 DEF09，DEF12 缺真实 Web/RDPDR seam；本轮未接受代码提交或组包
+总体状态：Phase 3；FE-012 r1/r2/r3 PACKAGE_SUPERSEDED / FE012-10/11 COMPANY_PASS / FE012-13 COMPANY_SUPPLEMENT_RECEIVED / DIAGNOSTIC_SLICE_READY / COMPANY_FAIL / RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
+当前阶段：FE012-13 受控诊断切片准备；13B 补证已收到，DEF09 需先记录生产 terminal/准入边界，DEF12 缺真实 Web/RDPDR seam；尚未接受修复提交或组包
 健康度：黄色（资源、刷新和释放主链已现场通过；文件传输重连/初始化与原生下载两个 P1、发布链和回滚目标仍阻断正式试用 PASS）
 
 FE-012 已按 D-089/ADR-0066 冻结为下一个累计试用包：管理员资源配置闭环、页面状态新鲜度、
@@ -625,5 +625,5 @@ BOTH 下载推送但浏览器无文件/零审计。FE012-13 已修订为 `COMPAN
 以 r3 SOURCE `72b60b4` 建立 RED，不以未获审查通过的 `dc72dbb` 尝试作为原始症状基线。
 优先验证双向同编号流、元数据与文件流分类及初始化时序；禁止整体豁免 stream=0。补证假说不等于根因，
 短时恢复不代签历史持久失败已解决。第二轮按 r3 SOURCE 的正确生产 seam 仍未复现，570b6b1 双轴审查拒绝；
-本轮仅更新阻断记录，不要求公司重复全量补验；生产修复、双轴审查及
+13B 已确认现有日志缺少 terminal 生命周期字段，FE012-13C 先实现默认关闭的受控诊断切片；本轮不要求公司重复全量补验；生产修复、双轴审查及
 公司复验仍待完成，r4 须另行发布冻结。知识库本地镜像已更新，飞书待同步。
