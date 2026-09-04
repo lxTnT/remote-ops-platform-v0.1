@@ -2,10 +2,10 @@
 
 ## 1. 元数据
 
-- 状态：`LOCAL_IMPLEMENTATION_COMPLETE / SPEC_REVIEW_PENDING / STANDARDS_REVIEW_PENDING / COMPANY_PENDING / RELEASE_BLOCKING`
+- 状态：`LOCAL_IMPLEMENTATION_COMPLETE / SPEC_REVIEW_PASS / STANDARDS_REVIEW_PASS / COMPANY_PENDING / RELEASE_BLOCKING`
 - 对应缺陷：`DEF-FE012-13`；任务编号 FE-012-15 与缺陷编号不同，不得混用。
 - 优先级：P1；分类：`RC-CRITICAL`（Secret、网络、释放与复用判定）。
-- 执行顺序：FE-012-14 本机收口后启动；本次已按任务书完成实现，待主代理双轴复审。
+- 执行顺序：FE-012-14 本机收口后启动；本次已完成实现及双轴复审。
 - 基线：`995ce84132d24a848885a0623085004d4de617e6`，独立 worktree，记录完整 HEAD 和相对 r3 `72b60b4` 的差异。
 
 ```text
@@ -65,7 +65,7 @@ Spec/Standards 分别审查，特别核对 Secret 最小权限、出口范围和
 
 ## 6. FE-012-15 本机实现记录（2026-09-05）
 
-- 状态：`LOCAL_IMPLEMENTATION_COMPLETE / SPEC_REVIEW_PENDING / STANDARDS_REVIEW_PENDING / COMPANY_PENDING / RELEASE_BLOCKING`。
+- 状态：`LOCAL_IMPLEMENTATION_COMPLETE / SPEC_REVIEW_PASS / STANDARDS_REVIEW_PASS / COMPANY_PENDING / RELEASE_BLOCKING`。
 - 分支：`codex/fe012-15-worker-pve-wiring`；worktree：`F:\codex_worktree\fe012-15-worker-pve-wiring`；基线：`995ce84132d24a848885a0623085004d4de617e6`。
 - RED：在旧 Compose 上运行 `PYTHONPATH=backend python -m pytest -q backend/tests/test_guacamole_revoke.py -k pve_runtime_to_revoke_worker`，worker PVE URL 接线断言失败（`APP_PROXMOX_API_BASE_URL` 缺失）。
 - 实现：revoke-worker 复用 API 的 PVE URL、CA、timeout、refresh budget、snapshot freshness；挂载只读 PVE token/CA Secret；仅加入 `proxmox-egress` 并将其设为唯一最高 `gw_priority`；app-entrypoint 的 Secret→`APP_PROXMOX_API_TOKEN` 运行时契约、Compose/preflight/validate 及负向门禁同步覆盖。API 与 worker 的 PVE 绑定值由回归测试逐项比较。
@@ -80,3 +80,8 @@ Spec/Standards 分别审查，特别核对 Secret 最小权限、出口范围和
 - expiry 收口：worker iteration/scheduled worker 将同一 `Settings` 与 monotonic PVE refresh deadline 传入 expiry scan、revoke finalization 和 `complete_release`；reuse freshness、PVE timeout 和 refresh budget 使用 worker 配置，预算耗尽继续 `CLEANUP_REQUIRED/MAINTENANCE`，不自动洗历史状态。
 - 本机验证：受影响 Backend `104 passed / 7 skipped / 1 warning`；全量 Backend `389 passed / 18 skipped / 6 failed / 6 warnings`，6 项均为既有 C: 盘 `TRANSFER_VOLUME_THRESHOLD`；目标源码 `mypy` 保留既有 8 项错误。Compose config、Git Bash `bash -n`、PowerShell 5.1 AST、Ruff check/format 和 `git diff --check` 均通过。
 - 边界：未连接公司 PVE、Docker 真实栈、VM 或凭据；未生成 JAR/镜像/ZIP，未 merge/rebase/push，未修改 evidence 或凭据。公司 F15-06 与现场脱敏证据仍为 `COMPANY_PENDING`。
+
+## 8. 父代理双轴复审结论（2026-09-05）
+
+- Spec：PASS；presence marker、真实 entrypoint→Settings→HttpProxmoxProvider/TLS stub、expiry budget/freshness、专属/共享池负向边界均与本任务书一致。
+- Standards：PASS；此前 `docker exec` 动态环境探针和 API-only PVE 出口决策已分别由 follow-up 与 ADR-0067 修订；无新增硬性问题。公司真实 PVE/VM 和回滚仍为 `COMPANY_PENDING`。

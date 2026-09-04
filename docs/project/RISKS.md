@@ -376,5 +376,5 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
   fail-closed。公司 UPLOAD_ONLY/BOTH、恢复和审计证据尚待验证，未关闭风险。
 - **R-117 / LOCAL_MITIGATED / P1 / EXPIRY_WORKER_PVE_WIRING**：公司到期收口出现 `not_configured`；Compose
   revoke-worker 缺 PVE URL、Token/CA 和出口网络，与其实际 provider 使用不匹配。FE012-15 已补最小接线、
-  真实入口/HTTPS Provider stub、预算贯穿和错误 CA/超时负测；公司专属与池到期复用及真实 PVE 证据仍待，
-  不手工改库自动清除历史复核状态。
+  真实入口/HTTPS Provider stub、预算贯穿和错误 CA/超时负测，并完成双轴审查；公司专属与池到期复用及真实
+  PVE 证据仍待，不手工改库自动清除历史复核状态。
