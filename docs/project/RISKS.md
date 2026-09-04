@@ -345,14 +345,15 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
 
 ## 2026-09-04：FE-012 v0.9.0-r3 公司文件传输阻断
 
-- **R-113 / LOCAL_REPRO_PENDING / P1 / RECONNECT_UPLOAD_FALSE_REJECTION**：r3 已关闭业务 `transfer_id`
+- **R-113 / LOCAL_REPRO_BLOCKED_PRODUCTION_SEAM / P1 / RECONNECT_UPLOAD_FALSE_REJECTION**：r3 已关闭业务 `transfer_id`
   冲突，但公司在 UPLOAD_ONLY 租约经历 disconnect 与短窗口多次 connect 后，稳定观察到合法新上传持续被
   `FOREIGN_OR_LATE_STREAM_DROPPED`，且原生进度无法结束。`recent_terminal=true` 已限定解释器拦截点，
   但 socket identity + 5 秒 TTL 与跨重连长时间现象矛盾。FE012-13 已按生产
   `LeaseTransferConnection.connect()`、decorated Reader/Writer 和 `tunnel.close()` 生命周期尝试复现，
-  发现每次连接都会创建新的 `LeaseTransferProtocol`，补证前无法形成可信本机 RED。现已收到不同 socket、
-  关闭标签、新连接早期拒绝及重试成功等补证；转入本机复现，不再等待首次补证。优先验证初始化、双向
-  同编号流及元数据/文件流分类，但尚未确认根因。禁止直接改 TTL、全局清表或整体豁免 stream=0；
+  发现每次连接都会创建新的 `LeaseTransferProtocol`，补证前无法形成可信本机 RED。补证后按 r3 SOURCE
+  对 A/B/C 新 socket、UPLOAD_ONLY 早期 file/blob/end、stream 0/非0 复现仍正常，未形成可信本机 RED；
+  570b6b1 已因测试不是原始症状而被双轴审查拒绝。需要 production factory/registry/interpreter
+  作用域的最小脱敏边界证据，再安排实现。禁止直接改 TTL、全局清表或整体豁免 stream=0；
   历史持久失败不得被短时自愈样本覆盖，late fragment、身份、方向、审计和 tunnel 安全合同保持。
 - **R-114 / OPEN / P1 / NATIVE_DOWNLOAD_ENTRY_WIRING**：r3 BOTH 可浏览 Shared Drive 文件，但单击/双击均未
   产生下载链路；Windows 写特殊 `Download` 目录同时由 guacd 以 `File open refused (-2)` 拒绝。协议级
