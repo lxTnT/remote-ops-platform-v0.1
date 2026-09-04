@@ -1,8 +1,8 @@
 # 项目状态
 
 更新时间：2026-09-04
-总体状态：Phase 3；FE-012 r1/r2/r3 PACKAGE_SUPERSEDED / FE012-10/11 COMPANY_PASS / FE012-13 COMPANY_SUPPLEMENT_RECEIVED / DIAGNOSTIC_SLICE_READY / COMPANY_FAIL / RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
-当前阶段：FE012-13 受控诊断切片准备；13B 补证已收到，DEF09 需先记录生产 terminal/准入边界，DEF12 缺真实 Web/RDPDR seam；尚未接受修复提交或组包
+总体状态：Phase 3；FE-012 r1/r2/r3 PACKAGE_SUPERSEDED / FE012-10/11 COMPANY_PASS / FE012-13 COMPANY_SUPPLEMENT_RECEIVED / DIAGNOSTIC_SLICE_LOCAL_IMPLEMENTED / COMPANY_REPLAY_PENDING / RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
+当前阶段：FE012-13C 诊断候选物料准备；13B 补证已收到，诊断 seam 已本机实现并双轴通过，下一步由公司按同一租约复现；DEF09 行为修复、DEF12 真实 Web/RDPDR seam 和正式组包仍阻断
 健康度：黄色（资源、刷新和释放主链已现场通过；文件传输重连/初始化与原生下载两个 P1、发布链和回滚目标仍阻断正式试用 PASS）
 
 FE-012 已按 D-089/ADR-0066 冻结为下一个累计试用包：管理员资源配置闭环、页面状态新鲜度、
@@ -627,3 +627,15 @@ BOTH 下载推送但浏览器无文件/零审计。FE012-13 已修订为 `COMPAN
 短时恢复不代签历史持久失败已解决。第二轮按 r3 SOURCE 的正确生产 seam 仍未复现，570b6b1 双轴审查拒绝；
 13B 已确认现有日志缺少 terminal 生命周期字段，FE012-13C 先实现默认关闭的受控诊断切片；本轮不要求公司重复全量补验；生产修复、双轴审查及
 公司复验仍待完成，r4 须另行发布冻结。知识库本地镜像已更新，飞书待同步。
+
+## FE-012-13C 诊断切片完成与候选物料准备（2026-09-04）
+
+FE-012-13C 已在分支 `codex/fe012-13` 原子提交 `a496eda` 完成：生产
+`LeaseTransferConnection.connect()`、`LeaseTransferProtocol`、decorated Reader/Writer seam 增加默认关闭、
+异步有界、脱敏诊断和回归测试；不改变传输策略、TTL、terminal、审计或浏览器终态。Spec/Standards 双轴
+复核均为 `PASS`，固定 Maven `clean test` 与 Gateway `159 passed / 5 skipped` 通过，`git diff --check`
+通过；Backend 未改动，其既有 C: 盘本地阈值失败保持环境基线。
+
+当前只允许生成 `DIAGNOSTIC_ONLY / NOT_RELEASE` 候选物料，供公司在隔离栈用同一测试租约执行 13C 手册
+一次并回传脱敏事件关联。未取得公司回传前，不安排 DEF09 行为修复；DEF12 继续单独处理真实 Web/RDPDR
+链路；不生成 `v0.9.0-r4` 正式交付包、不 merge/push。
