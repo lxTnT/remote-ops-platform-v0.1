@@ -2,11 +2,11 @@
 
 ## 1. 元数据
 
-- 状态：`SPEC_READY / IMPLEMENTATION_NOT_STARTED / COMPANY_PENDING / RELEASE_BLOCKING`
+- 状态：`LOCAL_IMPLEMENTATION_COMPLETE / SPEC_REVIEW_PENDING / STANDARDS_REVIEW_PENDING / COMPANY_PENDING / RELEASE_BLOCKING`
 - 对应缺陷：`DEF-FE012-13`；任务编号 FE-012-15 与缺陷编号不同，不得混用。
 - 优先级：P1；分类：`RC-CRITICAL`（Secret、网络、释放与复用判定）。
-- 执行顺序：FE-012-14 本机收口后启动；本次仅准备任务书。
-- 基线：包含本任务书的已审查分支，独立 worktree，记录完整 HEAD 和相对 r3 `72b60b4` 的差异。
+- 执行顺序：FE-012-14 本机收口后启动；本次已按任务书完成实现，待主代理双轴复审。
+- 基线：`995ce84132d24a848885a0623085004d4de617e6`，独立 worktree，记录完整 HEAD 和相对 r3 `72b60b4` 的差异。
 
 ```text
 CHANGED_MODULES=revoke-worker Compose/env/entrypoint wiring, deployment gates, bounded worker tests
@@ -62,3 +62,12 @@ Spec/Standards 分别审查，特别核对 Secret 最小权限、出口范围和
 若只改部署文本，不额外构建 Java JAR；最终发布仍遵守仓库源码绑定合同。
 回滚撤销本任务配置/入口修改，保留租约、卷、审计和 outbox；公司只能使用批准兼容目标，当前
 `ROLLBACK_TARGET=BLOCKED`。DEF09/DEF12、发布链和 UI 暂不可用独立问题不由本任务自动关闭。
+
+## 6. FE-012-15 本机实现记录（2026-09-05）
+
+- 状态：`LOCAL_IMPLEMENTATION_COMPLETE / SPEC_REVIEW_PENDING / STANDARDS_REVIEW_PENDING / COMPANY_PENDING / RELEASE_BLOCKING`。
+- 分支：`codex/fe012-15-worker-pve-wiring`；worktree：`F:\codex_worktree\fe012-15-worker-pve-wiring`；基线：`995ce84132d24a848885a0623085004d4de617e6`。
+- RED：在旧 Compose 上运行 `PYTHONPATH=backend python -m pytest -q backend/tests/test_guacamole_revoke.py -k pve_runtime_to_revoke_worker`，worker PVE URL 接线断言失败（`APP_PROXMOX_API_BASE_URL` 缺失）。
+- 实现：revoke-worker 复用 API 的 PVE URL、CA、timeout、refresh budget、snapshot freshness；挂载只读 PVE token/CA Secret；仅加入 `proxmox-egress` 并将其设为唯一最高 `gw_priority`；app-entrypoint 的 Secret→`APP_PROXMOX_API_TOKEN` 运行时契约、Compose/preflight/validate 及负向门禁同步覆盖。API 与 worker 的 PVE 绑定值由回归测试逐项比较。
+- 本机 GREEN：受影响 Backend `100 passed / 7 skipped / 1 warning`；包含专属与共享池 worker 到期→撤销→见证→PVE 刷新→READY 回归；Ruff check 与涉及测试 `ruff format --check` 通过；Compose config、部署 Shell `bash -n`、PowerShell 5.1 静态/AST 合同、运行时/网络优先级/同步 helper/负向测试及 `git diff --check` 通过。全量 Backend 为 `385 passed / 18 skipped / 6 failed / 5 warnings`，6 个失败均为未触碰的文件传输测试触发本机 C: 盘卷阈值 `TRANSFER_VOLUME_THRESHOLD`；未通过改阈值或跳过测试绕行。`mypy backend/app` 仍有主线既有错误，未修改生产 Python 源码；详细输出在执行器交接中记录。
+- 现场边界：个人电脑未连接公司 PVE、Docker 真实栈、VM 或凭据；公司 F15-06 的专属/共享池到期、释放、复用及失败分支仍为 `COMPANY_PENDING`。未生成 JAR/镜像/ZIP，未 merge/push，未修改 evidence 或凭据。

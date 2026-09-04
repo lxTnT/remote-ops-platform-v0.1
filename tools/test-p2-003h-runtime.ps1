@@ -25,8 +25,9 @@ function Service-Block([string]$Name) {
 }
 
 $api = Service-Block 'api'
+$revokeWorker = Service-Block 'revoke-worker'
 $guacamole = Service-Block 'guacamole'
-if ([string]::IsNullOrWhiteSpace($api) -or [string]::IsNullOrWhiteSpace($guacamole)) {
+if ([string]::IsNullOrWhiteSpace($api) -or [string]::IsNullOrWhiteSpace($revokeWorker) -or [string]::IsNullOrWhiteSpace($guacamole)) {
     throw 'required Compose service block is missing'
 }
 
@@ -37,11 +38,25 @@ Require-Regex $api '(?m)^      app-db:\r?\n        gw_priority: 0\s*$' 'API app-
 Require-Regex $api '(?m)^      remote-ops-control:\r?\n        gw_priority: 0\s*$' 'API control gateway priority is not explicit'
 Require-Regex $api '(?m)^      api-ingress:\r?\n        gw_priority: 0\s*$' 'API ingress gateway priority is not explicit'
 Require-Regex $api '(?m)^      proxmox-egress:\r?\n        gw_priority: 100\s*$' 'API Proxmox gateway priority is not deterministic'
+foreach ($contract in @(
+    '(?m)^      app-db:\r?\n        gw_priority: 0\s*$',
+    '(?m)^      remote-ops-control:\r?\n        gw_priority: 0\s*$',
+    '(?m)^      proxmox-egress:\r?\n        gw_priority: 100\s*$'
+)) {
+    Require-Regex $revokeWorker $contract "revoke-worker gateway priority is missing: $contract"
+}
+Require-Text $revokeWorker 'APP_PROXMOX_API_BASE_URL:' 'revoke-worker PVE URL is not declared'
+Require-Text $revokeWorker 'APP_PROXMOX_CA_CERT_FILE: /run/secrets/proxmox_ca_bundle.crt' 'revoke-worker PVE CA path is not declared'
+foreach ($secret in @('proxmox_api_token', 'proxmox_ca_bundle.crt')) {
+    Require-Text $revokeWorker $secret "revoke-worker PVE Secret is missing: $secret"
+}
 Require-Text $preflight '__DEFAULT_ZERO__' 'preflight does not accept Compose-rendered empty network options for zero priority'
 Require-Text $preflight '$0 ~ "^      " target ":[[:space:]]*([{][}]|null)' 'preflight does not recognize Compose-rendered empty network options'
 Require-Text $preflight 'null|\{\}' 'preflight service-network parser does not accept Compose-rendered empty network mappings'
 Require-Text $validate 'assert_proxmox_default_route' 'runtime default-route gate is missing'
 Require-Text $validate 'assert_proxmox_container_readonly_get' 'runtime Proxmox HTTPS GET gate is missing'
+Require-Text $validate 'assert_proxmox_container_readonly_get revoke-worker' 'runtime revoke-worker Proxmox HTTPS GET gate is missing'
+Require-Text $validate 'assert_controlled_egress_network proxmox-egress "api and revoke-worker"' 'runtime revoke-worker egress membership gate is missing'
 Require-Text $validate 'assert_runtime_image_provenance' 'runtime image provenance gate is missing'
 
 # The official Guacamole image supports MYSQL_PASSWORD_FILE, but a local

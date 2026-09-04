@@ -13,6 +13,9 @@ the runtime reference included in that package.
 - `guac-db` is a separate MySQL 8.0 compatibility database for Guacamole 1.6.0;
   it is not the V1 business database.
 - API, sync-worker and revoke-worker use only their explicitly declared secrets.
+  The revoke-worker receives the read-only Proxmox API token and CA bundle needed
+  by its expiry/release finalization path; it does not receive API/control/event
+  secrets or any write-capable Proxmox credential.
 - `frontend` is a static-only Vue image. It has no Secret and joins only the
   single-member `frontend-ingress` network; the host Nginx `/` location is its
   only supported browser entry. `FRONTEND_IMAGE` is built and pinned together
@@ -24,7 +27,8 @@ the runtime reference included in that package.
   `gateway-db` data plane and its dedicated `gateway-ingress` host-entry network;
   it never joins `operator-ingress`, `guac-backend`, `rdp-egress`, or any
   Guacamole backend network. API similarly uses a dedicated `api-ingress` network and
-  the separate single-member `proxmox-egress` network; only API may join the latter.
+  the separate controlled `proxmox-egress` network; only API and revoke-worker may
+  join the latter.
   These ingress networks (API, Gateway and Guacamole operator) are single-service,
   non-internal Docker bridges solely
   to make loopback-only host publishing observable. Their bridge options disable
@@ -32,8 +36,9 @@ the runtime reference included in that package.
   no-egress boundaries; company host firewall/DOCKER-USER evidence is still required.
   The design is proposed in ADR-0038 and remains subject to company runtime verification.
 - `feishu-egress`, `rdp-egress` and `proxmox-egress` are separate non-internal bridge
-  networks with masquerading enabled and ICC disabled; each has exactly one functional
-  member (`sync-worker`, `guacd`, and `api` respectively). Docker membership is not the
+  networks with masquerading enabled and ICC disabled; `feishu-egress` and `rdp-egress`
+  have exactly one functional member (`sync-worker` and `guacd`), while
+  `proxmox-egress` has exactly two (`api` and `revoke-worker`). Docker membership is not the
   Proxmox/Feishu/RDP target allowlist, so company IT/host firewall evidence is mandatory.
 - Guacamole and guacd have no published host ports except the loopback-only
   operator port for the web application; database and guacd ports are internal.
@@ -66,6 +71,10 @@ the runtime reference included in that package.
 
 The default runtime uses internal HTTPS between API and Gateway. The API and
 Gateway certificates must be signed by the CA mounted through read-only files.
+The API and revoke-worker use the canonical `APP_PROXMOX_API_BASE_URL`,
+`/run/secrets/proxmox_api_token`, `/run/secrets/proxmox_ca_bundle.crt`, and
+bounded timeout/budget/freshness settings from `.env`; the provider only issues
+authenticated HTTPS GET requests and fails closed for missing or invalid inputs.
 
 ## Ubuntu commands
 

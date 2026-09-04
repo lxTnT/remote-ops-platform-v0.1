@@ -39,9 +39,28 @@ function Test-ApiTopology([string]$Text) {
         $block -match '(?ms)^      proxmox-egress:\s*\r?\n\s+gw_priority:\s*100\s*$')
 }
 
+function Test-RevokeWorkerTopology([string]$Text) {
+    $block = [regex]::Match($Text, '(?ms)^  revoke-worker:\r?\n.*?(?=^  [A-Za-z0-9_-]+:\r?$|^volumes:|^networks:|^secrets:)').Value
+    if ([string]::IsNullOrWhiteSpace($block)) { return $false }
+    $exactList = $block -match 'networks:\s*\[app-db, remote-ops-control, proxmox-egress\]'
+    $exactMap = $block -match '(?ms)^    networks:\r?\n      app-db:\r?\n        gw_priority:\s*0\s*\r?\n      remote-ops-control:\r?\n        gw_priority:\s*0\s*\r?\n      proxmox-egress:\r?\n        gw_priority:\s*100\s*$'
+    if (-not ($exactList -or $exactMap)) { return $false }
+    foreach ($forbidden in @('api-ingress', 'gateway-ingress', 'operator-ingress', 'guac-backend', 'rdp-egress', 'feishu-egress')) {
+        if ($block -match [regex]::Escape($forbidden)) { return $false }
+    }
+    foreach ($variable in @('APP_PROXMOX_API_BASE_URL', 'APP_PROXMOX_CA_CERT_FILE', 'APP_PROXMOX_TIMEOUT_SECONDS', 'APP_PROXMOX_REFRESH_BUDGET_SECONDS', 'APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS')) {
+        if ($block -notmatch [regex]::Escape($variable)) { return $false }
+    }
+    foreach ($secret in @('proxmox_api_token', 'proxmox_ca_bundle.crt')) {
+        if ($block -notmatch [regex]::Escape($secret)) { return $false }
+    }
+    return $true
+}
+
 function Test-ProxmoxTopology([string]$Text) {
     if (-not (Test-ApiTopology $Text)) { return $false }
-    foreach ($service in @('sync-worker','revoke-worker','gateway-migrate','gateway','gateway-worker','guacamole','guac-db','guac-db-init','guacd')) {
+    if (-not (Test-RevokeWorkerTopology $Text)) { return $false }
+    foreach ($service in @('sync-worker','gateway-migrate','gateway','gateway-worker','guacamole','guac-db','guac-db-init','guacd')) {
         $block = [regex]::Match($Text, '(?ms)^  ' + [regex]::Escape($service) + ':\r?\n.*?(?=^  [A-Za-z0-9_-]+:\r?$|^volumes:|^networks:|^secrets:)').Value
         if ($block -match 'proxmox-egress') { return $false }
     }
@@ -166,7 +185,7 @@ foreach ($serviceNetworkAssertion in @(
     'assert_network_set app-migrate app-db',
     'assert_network_set api app-db api-ingress proxmox-egress remote-ops-control',
     'assert_network_set sync-worker app-db feishu-egress',
-    'assert_network_set revoke-worker app-db remote-ops-control',
+    'assert_network_set revoke-worker app-db proxmox-egress remote-ops-control',
     'assert_network_set gateway-db gateway-db',
     'assert_network_set gateway-migrate gateway-db',
     'assert_network_set gateway gateway-db gateway-ingress guac-extension-control remote-ops-control',
@@ -210,7 +229,7 @@ foreach ($needle in @('--filter "label=com.docker.compose.project=${project_name
 }
 if ($runtimeValidateText -notmatch 'extension_network="\$\(network_name_for guac-extension-control\)"') { Fail 'extension network must use project-scoped network_name_for' }
 if ($runtimeValidateText -notmatch 'assert_ingress_network\(\)') { Fail 'ingress network assertion helper is missing' }
-if ($runtimeValidateText -notmatch 'assert_controlled_egress_network\(\)' -or $runtimeValidateText -notmatch 'assert_controlled_egress_network feishu-egress sync-worker' -or $runtimeValidateText -notmatch 'assert_controlled_egress_network rdp-egress guacd' -or $runtimeValidateText -notmatch 'assert_controlled_egress_network proxmox-egress api') { Fail 'controlled egress runtime network gate is missing' }
+if ($runtimeValidateText -notmatch 'assert_controlled_egress_network\(\)' -or $runtimeValidateText -notmatch 'assert_controlled_egress_network feishu-egress sync-worker' -or $runtimeValidateText -notmatch 'assert_controlled_egress_network rdp-egress guacd' -or $runtimeValidateText -notmatch 'assert_controlled_egress_network proxmox-egress "api and revoke-worker"') { Fail 'controlled egress runtime network gate is missing' }
 foreach ($evidenceVariable in @('P2_003_FEISHU_EGRESS_EVIDENCE_FILE', 'P2_003_RDP_EGRESS_EVIDENCE_FILE', 'P2_003_PROXMOX_EGRESS_EVIDENCE_FILE')) {
     if ($runtimeValidateText -notmatch [regex]::Escape($evidenceVariable)) { Fail "runtime egress evidence contract is missing: $evidenceVariable" }
 }
@@ -247,6 +266,25 @@ foreach ($priorityContract in @(
 }
 foreach ($proxmoxRuntimeVariable in @('APP_PROXMOX_TIMEOUT_SECONDS', 'APP_PROXMOX_REFRESH_BUDGET_SECONDS', 'APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS')) {
     if ($apiBlock -notmatch [regex]::Escape($proxmoxRuntimeVariable)) { Fail "api does not forward $proxmoxRuntimeVariable" }
+}
+$revokeWorkerBlock = [regex]::Match($composeText, '(?ms)^  revoke-worker:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
+if ([string]::IsNullOrWhiteSpace($revokeWorkerBlock)) { Fail 'revoke-worker service block is missing' }
+if (-not (Test-RevokeWorkerTopology $composeText)) { Fail 'revoke-worker PVE topology is not exact' }
+foreach ($proxmoxRuntimeVariable in @('APP_PROXMOX_API_BASE_URL', 'APP_PROXMOX_CA_CERT_FILE', 'APP_PROXMOX_TIMEOUT_SECONDS', 'APP_PROXMOX_REFRESH_BUDGET_SECONDS', 'APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS')) {
+    if ($revokeWorkerBlock -notmatch [regex]::Escape($proxmoxRuntimeVariable)) { Fail "revoke-worker does not forward $proxmoxRuntimeVariable" }
+}
+foreach ($requiredWorkerSecret in @('app_db_password', 'app_gateway_key', 'gateway_tls_ca', 'proxmox_api_token', 'proxmox_ca_bundle.crt')) {
+    if ($revokeWorkerBlock -notmatch [regex]::Escape($requiredWorkerSecret)) { Fail "revoke-worker is missing required Secret: $requiredWorkerSecret" }
+}
+foreach ($forbiddenWorkerSecret in @('app_control_key', 'app_event_key', 'extension_key', 'api_tls_ca', 'api_tls_cert', 'api_tls_key', 'guac_db_password', 'guac_db_root_password', 'feishu_app_secret', 'feishu_base_app_token')) {
+    if ($revokeWorkerBlock -match [regex]::Escape($forbiddenWorkerSecret)) { Fail "revoke-worker receives forbidden Secret: $forbiddenWorkerSecret" }
+}
+foreach ($workerPriorityContract in @(
+    '(?ms)^      app-db:\r?\n\s+gw_priority:\s*0\s*$',
+    '(?ms)^      remote-ops-control:\r?\n\s+gw_priority:\s*0\s*$',
+    '(?ms)^      proxmox-egress:\r?\n\s+gw_priority:\s*100\s*$'
+)) {
+    if ($revokeWorkerBlock -notmatch $workerPriorityContract) { Fail "revoke-worker default gateway priority contract is missing: $workerPriorityContract" }
 }
 $syncWorkerBlock = [regex]::Match($composeText, '(?ms)^  sync-worker:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
 if ([string]::IsNullOrWhiteSpace($syncWorkerBlock)) { Fail 'sync-worker service block is missing' }
@@ -388,6 +426,10 @@ foreach ($runtimeContract in @('load_database_and_feishu_runtime_env', 'APP_DATA
 }
 if ($runtimeEnvText -match '(?i)(echo|printf).*APP_DATABASE_URL|APP_FEISHU_APP_SECRET.*echo|APP_FEISHU_BASE_APP_TOKEN.*echo') { Fail 'runtime environment helper may print a secret' }
 if ($appEntrypointText -notmatch '\. /usr/local/bin/remote-ops-runtime-env' -or $appEntrypointText -notmatch 'load_database_and_feishu_runtime_env') { Fail 'API entrypoint must reuse the shared runtime environment helper' }
+foreach ($pveEntrypointContract in @('/run/secrets/proxmox_api_token', 'read_secret', 'APP_PROXMOX_API_TOKEN=')) {
+    if ($appEntrypointText -notmatch [regex]::Escape($pveEntrypointContract)) { Fail "app entrypoint PVE Secret contract is missing: $pveEntrypointContract" }
+}
+if ($appEntrypointText -match '(?i)(echo|printf).*APP_PROXMOX_API_TOKEN|APP_PROXMOX_API_TOKEN.*echo') { Fail 'app entrypoint may print the PVE token' }
 if ($runtimeEnvText -match 'ssl-certfile|ssl-keyfile') { Fail 'runtime environment helper must not inject API TLS arguments' }
 foreach ($dockerContract in @('COPY deploy/p2-003/scripts/runtime-env.sh /usr/local/bin/remote-ops-runtime-env', 'chmod 0555 /usr/local/bin/remote-ops-app-entrypoint /usr/local/bin/remote-ops-runtime-env')) {
     if ($appDockerfileText -notmatch [regex]::Escape($dockerContract)) { Fail "API image runtime helper contract is missing: $dockerContract" }

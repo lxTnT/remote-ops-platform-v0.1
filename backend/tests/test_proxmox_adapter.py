@@ -6,6 +6,7 @@ import uuid
 from collections.abc import Generator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 
 import pytest
 from fastapi.testclient import TestClient
@@ -460,6 +461,54 @@ def test_http_provider_fails_closed_when_ca_file_is_invalid(tmp_path) -> None:
             node="node", vm_id=1
         )
     assert error.value.reason == ProxmoxFailureReason.TLS_ERROR
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (
+            HTTPError("https://pve.invalid", 401, "unauthorized", {}, None),
+            ProxmoxFailureReason.UNAUTHORIZED,
+        ),
+        (TimeoutError("synthetic timeout"), ProxmoxFailureReason.TIMEOUT),
+        (URLError(OSError("synthetic offline")), ProxmoxFailureReason.PROVIDER_UNAVAILABLE),
+    ],
+    ids=["401", "timeout", "offline"],
+)
+def test_http_provider_maps_pve_runtime_failures(tmp_path, failure, expected) -> None:
+    settings = Settings(
+        database_url=SecretStr("sqlite:///ignored"),
+        proxmox_api_base_url="https://pve.invalid/api2/json",
+        proxmox_api_token=SecretStr("synthetic-secret"),
+        proxmox_ca_cert_file=str(_system_ca_bundle(tmp_path)),
+    )
+
+    def opener(*_args, **_kwargs):
+        raise failure
+
+    with pytest.raises(ProxmoxProviderError) as error:
+        HttpProxmoxProvider(settings, opener=opener).get_vm_status(node="node", vm_id=1)
+    assert error.value.reason == expected
+
+
+def test_http_provider_requires_token_when_pve_url_is_configured(tmp_path) -> None:
+    settings = Settings(
+        database_url=SecretStr("sqlite:///ignored"),
+        proxmox_api_base_url="https://pve.invalid/api2/json",
+        proxmox_api_token=None,
+        proxmox_ca_cert_file=str(_system_ca_bundle(tmp_path)),
+    )
+    opener_called = False
+
+    def opener(*_args, **_kwargs):
+        nonlocal opener_called
+        opener_called = True
+        raise AssertionError("the provider must fail before opening without a token")
+
+    with pytest.raises(ProxmoxProviderError) as error:
+        HttpProxmoxProvider(settings, opener=opener).get_vm_status(node="node", vm_id=1)
+    assert error.value.reason == ProxmoxFailureReason.NOT_CONFIGURED
+    assert opener_called is False
 
 
 def test_fake_provider_covers_unknown_and_stable_failure_categories() -> None:

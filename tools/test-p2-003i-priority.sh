@@ -39,6 +39,24 @@ if api_networks="$proxmox_without_explicit_priority" api_gateway_priority proxmo
   exit 1
 fi
 
+worker_function_body="$(awk '
+  /^worker_gateway_priority\(\) \{/ { capture=1 }
+  capture && /^worker_gateway_priority app-db 0/ { exit }
+  capture { print }
+' "$preflight")"
+[[ -n "$worker_function_body" ]] || { echo 'RESULT: FAIL'; echo 'REASON: worker priority parser body is missing'; exit 1; }
+eval "$worker_function_body"
+revoke_worker_networks=$'      app-db:\n        gw_priority: 0\n      remote-ops-control:\n        gw_priority: 0\n      proxmox-egress:\n        gw_priority: 100\n'
+worker_gateway_priority app-db 0
+worker_gateway_priority remote-ops-control 0
+worker_gateway_priority proxmox-egress 100
+worker_without_explicit_priority=$'      app-db:\n        gw_priority: 0\n      proxmox-egress: {}\n'
+if revoke_worker_networks="$worker_without_explicit_priority" worker_gateway_priority proxmox-egress 100 2>/dev/null; then
+  echo 'RESULT: FAIL'
+  echo 'REASON: worker Proxmox egress empty options were incorrectly accepted'
+  exit 1
+fi
+
 rendered_networks=$'      app-db: {}\n      remote-ops-control: null\n      api-ingress:\n      proxmox-egress:\n        gw_priority: 100\n'
 has_service_network app-db "$rendered_networks" || fail 'Compose-rendered {} network was rejected'
 has_service_network remote-ops-control "$rendered_networks" || fail 'Compose-rendered null network was rejected'

@@ -14,6 +14,8 @@ if grep -Eq 'exec[[:space:]]+-T[[:space:]]+sync-worker[[:space:]]+python[[:space
   exit 1
 fi
 grep -Fq '. /usr/local/bin/remote-ops-runtime-env' "$ENTRYPOINT" || { echo 'RESULT: FAIL'; echo 'REASON: API entrypoint does not reuse runtime helper'; exit 1; }
+grep -Fq '/run/secrets/proxmox_api_token' "$ENTRYPOINT" || { echo 'RESULT: FAIL'; echo 'REASON: app entrypoint does not read the PVE token Secret'; exit 1; }
+grep -Fq 'APP_PROXMOX_API_TOKEN=' "$ENTRYPOINT" || { echo 'RESULT: FAIL'; echo 'REASON: app entrypoint does not export the PVE token for Settings'; exit 1; }
 if grep -Eq 'ssl-certfile|ssl-keyfile' "$HELPER"; then
   echo 'RESULT: FAIL'
   echo 'REASON: runtime helper contains API TLS arguments'

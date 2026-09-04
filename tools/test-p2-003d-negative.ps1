@@ -76,6 +76,18 @@ try {
     Assert-StaticValidatorFails 'API missing proxmox-egress' $apiWithoutProxmox
     Assert-StaticValidatorFails 'wrong proxmox-egress member' (
         $composeText.Replace('networks: [app-db, feishu-egress]', 'networks: [app-db, feishu-egress, proxmox-egress]'))
+    $revokeWorkerPattern = '(?ms)(^  revoke-worker:\r?\n.*?)(?=^  gateway-db:)'
+    $revokeWorkerBlock = [regex]::Match($composeText, $revokeWorkerPattern).Value
+    if ([string]::IsNullOrWhiteSpace($revokeWorkerBlock)) { throw 'revoke-worker block is missing from negative test fixture' }
+    function Replace-RevokeWorkerBlock([string]$Text, [string]$Replacement) {
+        return [regex]::Replace($Text, $revokeWorkerPattern, [System.Text.RegularExpressions.MatchEvaluator]{ param($match) $Replacement })
+    }
+    Assert-StaticValidatorFails 'revoke-worker missing PVE URL' (
+        Replace-RevokeWorkerBlock $composeText ($revokeWorkerBlock -replace '(?m)^\s+APP_PROXMOX_API_BASE_URL:.*\r?\n', ''))
+    Assert-StaticValidatorFails 'revoke-worker missing PVE token' (
+        Replace-RevokeWorkerBlock $composeText ($revokeWorkerBlock.Replace(', proxmox_api_token', '')))
+    Assert-StaticValidatorFails 'revoke-worker missing PVE network' (
+        Replace-RevokeWorkerBlock $composeText ($revokeWorkerBlock -replace '(?ms)^    networks:\r?\n.*?^      proxmox-egress:\r?\n        gw_priority: 100\r?\n', '    networks:`n      app-db:`n        gw_priority: 0`n      remote-ops-control:`n        gw_priority: 0`n'))
     $proxmoxBlockPattern = '(?ms)(^  proxmox-egress:\r?\n.*?)(?=^  [A-Za-z0-9_-]+:\r?$|^volumes:|^secrets:)'
     $proxmoxBlock = [regex]::Match($composeText, $proxmoxBlockPattern).Value
     if ([string]::IsNullOrWhiteSpace($proxmoxBlock)) { throw 'Proxmox egress network block is missing from negative test fixture' }

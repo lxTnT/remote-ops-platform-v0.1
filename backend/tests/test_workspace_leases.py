@@ -2028,6 +2028,96 @@ def test_expiry_closes_consumed_handoff_without_connect_after_revoke(workspace_d
         assert member is not None and member.status == WorkspaceInstanceStatus.AVAILABLE
 
 
+@pytest.mark.parametrize("pooled", [False, True], ids=["dedicated", "pool"])
+def test_worker_iteration_expires_and_reuses_after_pve_check(workspace_db, pooled: bool) -> None:
+    """The scheduled worker closes both resource modes only after a fresh PVE read."""
+
+    from app.guacamole import FakeGuacamoleProvider
+    from app.tasks.guacamole_revoke import run_worker_iteration
+
+    operator, _admin, environment, instance, _ = _seed(workspace_db, pooled=pooled)
+    now = utcnow() + timedelta(seconds=5)
+    with workspace_db() as session:
+        stored = session.get(WorkspaceInstance, instance.id)
+        assert stored is not None
+        stored.proxmox_last_synced_at = now - timedelta(hours=1)
+        lease = WorkspaceLease(
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.LEASED,
+            started_at=now - timedelta(hours=2),
+            expected_end_at=now - timedelta(minutes=1),
+            last_activity_at=now - timedelta(minutes=5),
+        )
+        session.add(lease)
+        session.flush()
+        session.add(WorkspaceLeaseSlot(workspace_instance_id=instance.id, lease_id=lease.id))
+        intent = GuacamoleLaunchIntent(
+            lease_id=lease.id,
+            idempotency_key_hash=f"worker-expiry-key-{pooled}",
+            request_fingerprint=f"worker-expiry-fingerprint-{pooled}",
+            connection_id=stored.guacamole_connection_id,
+            launch_reference=f"remote-launch:worker-expiry-{pooled}",
+            status=GuacamoleLaunchIntentStatus.CONNECTED,
+            expires_at=now + timedelta(minutes=5),
+        )
+        session.add(intent)
+        disconnected_at = now - timedelta(minutes=1)
+        session.add(
+            RemoteSession(
+                lease_id=lease.id,
+                guacamole_session_id=f"worker-expiry-session-{pooled}",
+                connected_at=now - timedelta(minutes=2),
+                disconnected_at=disconnected_at,
+            )
+        )
+        session.flush()
+        # This is a witnessed, historical connection.  The timestamp must be
+        # before the witness; otherwise the normal external-fact guard treats
+        # the freshly inserted CONNECTED intent as a possible in-flight
+        # handoff and correctly blocks completion before the PVE gate.
+        intent.created_at = disconnected_at - timedelta(seconds=1)
+        intent.updated_at = disconnected_at - timedelta(seconds=1)
+        stored.status = WorkspaceInstanceStatus.LEASED
+        session.commit()
+        lease_id = lease.id
+
+    snapshot = ProxmoxVmSnapshot(
+        node=instance.proxmox_node,
+        vm_id=instance.proxmox_vm_id,
+        name="redacted-worker-expiry",
+        status=ProxmoxStatus.RUNNING,
+        uptime_seconds=120,
+        cpu_usage=0.1,
+        memory_used_bytes=1024,
+        memory_max_bytes=2048,
+        collected_at=now,
+    )
+    provider = FakeProxmoxProvider({(instance.proxmox_node, instance.proxmox_vm_id): snapshot})
+    with workspace_db() as session:
+        result = run_worker_iteration(
+            session,
+            FakeGuacamoleProvider(),
+            settings=Settings(
+                database_url="sqlite:///ignored",
+                guacamole_disconnect_alert_seconds=30,
+            ),
+            now=now,
+            proxmox_provider=provider,
+        )
+        assert result is not None
+
+    assert provider.calls == [(instance.proxmox_node, instance.proxmox_vm_id)]
+    with workspace_db() as session:
+        completed = session.get(WorkspaceLease, lease_id)
+        member = session.get(WorkspaceInstance, instance.id)
+        assert completed is not None and completed.status == WorkspaceLeaseStatus.EXPIRED
+        assert member is not None
+        assert member.reuse_status.value == "READY"
+        assert member.status == WorkspaceInstanceStatus.AVAILABLE
+
+
 def test_expired_lease_rejects_new_launch_before_worker_runs(workspace_db) -> None:
     """The expected-end fence is enforced synchronously at the launch seam."""
 

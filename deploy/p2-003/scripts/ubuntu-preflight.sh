@@ -271,6 +271,39 @@ sync_worker_networks="$(service_block sync-worker)"
 has_service_network app-db "$sync_worker_networks" || fail "sync-worker must join app-db"
 has_service_network feishu-egress "$sync_worker_networks" || fail "sync-worker must join feishu-egress"
 if has_service_network remote-ops-control "$sync_worker_networks" || has_service_network rdp-egress "$sync_worker_networks" || has_service_network guac-backend "$sync_worker_networks"; then fail "sync-worker has an out-of-scope network"; fi
+revoke_worker_networks="$(service_block revoke-worker)"
+has_service_network app-db "$revoke_worker_networks" || fail "revoke-worker must join app-db"
+has_service_network remote-ops-control "$revoke_worker_networks" || fail "revoke-worker must join remote-ops-control"
+has_service_network proxmox-egress "$revoke_worker_networks" || fail "revoke-worker must join proxmox-egress"
+if has_service_network api-ingress "$revoke_worker_networks" || has_service_network gateway-ingress "$revoke_worker_networks" || has_service_network operator-ingress "$revoke_worker_networks" || has_service_network guac-backend "$revoke_worker_networks" || has_service_network rdp-egress "$revoke_worker_networks" || has_service_network feishu-egress "$revoke_worker_networks"; then fail "revoke-worker has an out-of-scope network"; fi
+for required_secret in app_db_password app_gateway_key gateway_tls_ca proxmox_api_token proxmox_ca_bundle.crt; do
+  grep -Eq "^[[:space:]]*(-[[:space:]]*)?${required_secret}([[:space:]]*:|[[:space:]]*$)|^[[:space:]]*-[[:space:]]*source:[[:space:]]*${required_secret}[[:space:]]*$" <<<"$revoke_worker_networks" \
+    || fail "revoke-worker is missing required Secret: $required_secret"
+done
+for forbidden_secret in app_control_key app_event_key extension_key api_tls_ca api_tls_cert api_tls_key guac_db_password guac_db_root_password feishu_app_secret feishu_base_app_token; do
+  if grep -Eq "^[[:space:]]*(-[[:space:]]*)?${forbidden_secret}([[:space:]]*:|[[:space:]]*$)|^[[:space:]]*-[[:space:]]*source:[[:space:]]*${forbidden_secret}[[:space:]]*$" <<<"$revoke_worker_networks"; then
+    fail "revoke-worker receives forbidden Secret: $forbidden_secret"
+  fi
+done
+worker_gateway_priority() {
+  local network="$1" expected="$2" actual
+  actual="$(awk -v target="$network" '
+    $0 ~ "^      " target ":[[:space:]]*$" {inside=1; next}
+    $0 ~ "^      " target ":[[:space:]]*([{][}]|null)[[:space:]]*$" {
+      print "__DEFAULT_ZERO__"
+      exit
+    }
+    inside && $0 ~ /^      [A-Za-z0-9_.-]+:/ {exit}
+    inside && $0 ~ /^        gw_priority:/ {sub(/^        gw_priority:[[:space:]]*/, ""); print; exit}
+  ' <<<"$revoke_worker_networks" | tr -d '\r')"
+  if [[ "$actual" == "__DEFAULT_ZERO__" && "$expected" == "0" ]]; then
+    return
+  fi
+  [[ "$actual" == "$expected" ]] || fail "revoke-worker $network gw_priority must be $expected, got ${actual:-unset}"
+}
+worker_gateway_priority app-db 0
+worker_gateway_priority remote-ops-control 0
+worker_gateway_priority proxmox-egress 100
 guacamole_networks="$(service_block guacamole)"
 has_service_network guac-backend "$guacamole_networks" || fail "Guacamole must join guac-backend"
 has_service_network operator-ingress "$guacamole_networks" || fail "Guacamole must join operator-ingress"

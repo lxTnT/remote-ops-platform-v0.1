@@ -199,7 +199,7 @@ if (( frontend_enabled )); then
   assert_network_set frontend frontend-ingress
 fi
 assert_network_set sync-worker app-db feishu-egress
-assert_network_set revoke-worker app-db remote-ops-control
+assert_network_set revoke-worker app-db proxmox-egress remote-ops-control
 assert_network_set gateway-db gateway-db
 assert_network_set gateway-migrate gateway-db
 assert_network_set gateway gateway-db gateway-ingress guac-extension-control remote-ops-control
@@ -268,11 +268,14 @@ if (( frontend_enabled )); then
   assert_ingress_network frontend-ingress frontend "$frontend_id"
 fi
 
-# Functional outbound paths use dedicated, single-member networks.  Docker
+# Functional outbound paths use dedicated networks.  Docker
 # does not provide destination policy here: company firewall/DOCKER-USER or an
 # approved proxy remains a separate, mandatory evidence gate below.
 assert_controlled_egress_network() {
-  local network_key="$1" service="$2" expected_id="$3" network_name option_value members internal driver
+  local network_key="$1" service="$2" network_name option_value members internal driver
+  shift 2
+  local expected_id
+  expected_id="$(printf '%s\n' "$@" | sed '/^[[:space:]]*$/d' | sort -u)"
   network_name="$(network_name_for "$network_key")"
   internal="$(docker network inspect -f '{{.Internal}}' "$network_name" | tr -d '\r')"
   driver="$(docker network inspect -f '{{.Driver}}' "$network_name" | tr -d '\r')"
@@ -289,9 +292,10 @@ assert_controlled_egress_network() {
 sync_worker_id="$(container_id sync-worker)"
 guacd_id="$(container_id guacd)"
 api_id="$(container_id api)"
+revoke_worker_id="$(container_id revoke-worker)"
 assert_controlled_egress_network feishu-egress sync-worker "$sync_worker_id"
 assert_controlled_egress_network rdp-egress guacd "$guacd_id"
-assert_controlled_egress_network proxmox-egress api "$api_id"
+assert_controlled_egress_network proxmox-egress "api and revoke-worker" "$api_id" "$revoke_worker_id"
 
 manifest_image_id() {
   local image_ref="$1"
@@ -333,30 +337,33 @@ fi
 # Compose 2.40.3 supports gw_priority on service network attachments.  The
 # static contract gives proxmox-egress the sole highest priority; this runtime
 # gate proves Docker actually installed the corresponding network gateway as
-# the API container's IPv4 default route.  Host curl success is not enough:
-# the request must leave from the API container itself.
+# the API and revoke-worker containers' IPv4 default route.  Host curl success
+# is not enough: the request must leave from each container itself.
 assert_proxmox_default_route() {
-  local network_name="$1" api_container_id="$2" endpoint_gateway route_hex route_gateway
-  endpoint_gateway="$(docker inspect -f "{{range \$name, \$network := .NetworkSettings.Networks}}{{if eq \$name \"${network_name}\"}}{{\$network.Gateway}}{{end}}{{end}}" "$api_container_id" | tr -d '\r')"
+  local network_name="$1" service="$2" container_id="$3" endpoint_gateway route_hex route_gateway
+  endpoint_gateway="$(docker inspect -f "{{range \$name, \$network := .NetworkSettings.Networks}}{{if eq \$name \"${network_name}\"}}{{\$network.Gateway}}{{end}}{{end}}" "$container_id" | tr -d '\r')"
   [[ "$endpoint_gateway" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-    || fail "proxmox-egress API endpoint gateway is missing"
-  route_hex="$(docker exec "$api_container_id" sh -ec 'awk '\''$2 == "00000000" && $3 != "00000000" {print $3; exit}'\'' /proc/net/route' | tr -d '\r')"
+    || fail "proxmox-egress $service endpoint gateway is missing"
+  route_hex="$(docker exec "$container_id" sh -ec 'awk '\''$2 == "00000000" && $3 != "00000000" {print $3; exit}'\'' /proc/net/route' | tr -d '\r')"
   [[ "$route_hex" =~ ^[0-9A-Fa-f]{8}$ ]] \
-    || fail "API container has no IPv4 default route"
-  route_gateway="$(docker exec "$api_container_id" python -c 'import ipaddress,sys; raw=sys.argv[1]; print(ipaddress.IPv4Address(int.from_bytes(bytes.fromhex(raw), "little")))' "$route_hex" | tr -d '\r')"
+    || fail "$service container has no IPv4 default route"
+  route_gateway="$(docker exec "$container_id" python -c 'import ipaddress,sys; raw=sys.argv[1]; print(ipaddress.IPv4Address(int.from_bytes(bytes.fromhex(raw), "little")))' "$route_hex" | tr -d '\r')"
   [[ "$route_gateway" == "$endpoint_gateway" ]] \
-    || fail "API default route does not use proxmox-egress gateway"
+    || fail "$service default route does not use proxmox-egress gateway"
 }
 
 proxmox_network_name="$(network_name_for proxmox-egress)"
-assert_proxmox_default_route "$proxmox_network_name" "$api_id"
+assert_proxmox_default_route "$proxmox_network_name" api "$api_id"
+assert_proxmox_default_route "$proxmox_network_name" revoke-worker "$revoke_worker_id"
 
-# Prove the complete in-container path: the running API process must use its
-# mounted PVE CA and token to perform an authenticated read-only HTTPS GET.
+# Prove the complete in-container path: the running API and revoke-worker
+# processes must use their mounted PVE CA and token to perform authenticated
+# read-only HTTPS GETs.  The token equality check also proves the app image
+# entrypoint exported the mounted Secret without printing its value.
 # No URL, token, response body, or certificate material is printed.
 assert_proxmox_container_readonly_get() {
-  local api_container_id="$1"
-  if ! docker exec -i "$api_container_id" python - >/dev/null 2>&1 <<'PY'
+  local service="$1" container_id="$2"
+  if ! docker exec -i "$container_id" python - >/dev/null 2>&1 <<'PY'
 import os
 import ssl
 import urllib.request
@@ -366,7 +373,10 @@ base = os.environ.get("APP_PROXMOX_API_BASE_URL", "").rstrip("/")
 parsed = urlsplit(base)
 if parsed.scheme != "https" or parsed.path.rstrip("/") != "/api2/json":
     raise SystemExit(1)
-token = open("/run/secrets/proxmox_api_token", encoding="utf-8").read().strip()
+token = os.environ.get("APP_PROXMOX_API_TOKEN", "")
+secret_token = open("/run/secrets/proxmox_api_token", encoding="utf-8").read().strip()
+if not token or token != secret_token:
+    raise SystemExit(1)
 ca_file = os.environ.get("APP_PROXMOX_CA_CERT_FILE", "/run/secrets/proxmox_ca_bundle.crt")
 endpoint = urlunsplit((parsed.scheme, parsed.netloc, parsed.path.rstrip("/") + "/version", "", ""))
 context = ssl.create_default_context(cafile=ca_file)
@@ -380,12 +390,13 @@ with urllib.request.urlopen(request, context=context, timeout=10) as response:
         raise SystemExit(1)
 PY
   then
-    fail "API container Proxmox read-only HTTPS GET failed"
+    fail "$service container Proxmox read-only HTTPS GET failed"
   fi
-echo "CHECK: proxmox-container-readonly-get=PASS"
+echo "CHECK: proxmox-$service-readonly-get=PASS"
 }
 
-assert_proxmox_container_readonly_get "$api_id"
+assert_proxmox_container_readonly_get api "$api_id"
+assert_proxmox_container_readonly_get revoke-worker "$revoke_worker_id"
 
 assert_guacamole_secret_runtime() {
   local guacamole_container_id="$1" secret_dir_count secret_dir expected_names actual_names

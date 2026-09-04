@@ -291,6 +291,11 @@ services:
       APP_CORS_ORIGINS: ${APP_CORS_ORIGINS:?set APP_CORS_ORIGINS}
       APP_GUACAMOLE_GATEWAY_URL: https://gateway:8443/v1/launches
       APP_GUACAMOLE_GATEWAY_CA_CERT_FILE: /run/secrets/gateway_tls_ca
+      APP_PROXMOX_API_BASE_URL: ${APP_PROXMOX_API_BASE_URL:-}
+      APP_PROXMOX_CA_CERT_FILE: /run/secrets/proxmox_ca_bundle.crt
+      APP_PROXMOX_TIMEOUT_SECONDS: ${APP_PROXMOX_TIMEOUT_SECONDS:-10}
+      APP_PROXMOX_REFRESH_BUDGET_SECONDS: ${APP_PROXMOX_REFRESH_BUDGET_SECONDS:-20}
+      APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS: ${APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS:-900}
       APP_GUACAMOLE_REVOKE_MAX_ATTEMPTS: ${APP_GUACAMOLE_REVOKE_MAX_ATTEMPTS:-10}
       APP_GUACAMOLE_REVOKE_RETRY_SECONDS: ${APP_GUACAMOLE_REVOKE_RETRY_SECONDS:-15}
       APP_GUACAMOLE_REVOKE_LEASE_SECONDS: ${APP_GUACAMOLE_REVOKE_LEASE_SECONDS:-30}
@@ -308,13 +313,19 @@ services:
       APP_FILE_TRANSFER_OUTBOX_LEASE_SECONDS: ${APP_FILE_TRANSFER_OUTBOX_LEASE_SECONDS:-30}
       APP_FILE_TRANSFER_OUTBOX_MAX_ATTEMPTS: ${APP_FILE_TRANSFER_OUTBOX_MAX_ATTEMPTS:-10}
       APP_FILE_TRANSFER_RELEASE_WAIT_SECONDS: ${APP_FILE_TRANSFER_RELEASE_WAIT_SECONDS:-30}
-    secrets: [app_db_password, app_gateway_key, gateway_tls_ca]
+    secrets: [app_db_password, app_gateway_key, gateway_tls_ca, proxmox_api_token, proxmox_ca_bundle.crt]
     volumes:
       - guac-transfer:/transfer:rw
     depends_on:
       app-migrate: {condition: service_completed_successfully}
       gateway: {condition: service_healthy}
-    networks: [app-db, remote-ops-control]
+    networks:
+      app-db:
+        gw_priority: 0
+      remote-ops-control:
+        gw_priority: 0
+      proxmox-egress:
+        gw_priority: 100
     command: ["remote-ops-guacamole-revoke-worker"]
 
   gateway-db:
@@ -571,9 +582,10 @@ networks:
     driver_opts:
       com.docker.network.bridge.enable_ip_masquerade: "true"
       com.docker.network.bridge.enable_icc: "false"
-  # Only the API may reach the Proxmox HTTPS endpoint.  This is a distinct
-  # egress boundary from Feishu and RDP; Docker membership is not the company
-  # target allowlist, so IT/host firewall evidence remains mandatory.
+  # Only the API and revoke-worker may reach the Proxmox HTTPS endpoint.  This
+  # is a distinct egress boundary from Feishu and RDP; Docker membership is
+  # not the company target allowlist, so IT/host firewall evidence remains
+  # mandatory.
   proxmox-egress:
     driver: bridge
     internal: false

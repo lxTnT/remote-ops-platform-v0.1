@@ -239,6 +239,57 @@ def test_scheduled_worker_survives_iteration_failures(monkeypatch, caplog) -> No
     assert "RuntimeError" in caplog.text
 
 
+def test_scheduled_worker_passes_pve_provider_to_expiry_and_revoke(monkeypatch) -> None:
+    settings = Settings(
+        database_url=SecretStr("sqlite:///ignored"),
+        proxmox_api_base_url="https://pve.invalid/api2/json",
+        proxmox_api_token=SecretStr("synthetic-secret"),
+        proxmox_ca_cert_file="/run/secrets/proxmox_ca_bundle.crt",
+    )
+    pve_instances: list[object] = []
+    seen: list[tuple[str, object]] = []
+
+    class PveProvider:
+        def __init__(self, received: Settings) -> None:
+            pve_instances.append(received)
+
+    class SessionContext:
+        def __enter__(self) -> object:
+            return object()
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    monkeypatch.setattr(revoke_worker, "get_settings", lambda: settings)
+    monkeypatch.setattr(revoke_worker, "configure_logging", lambda _level: None)
+    monkeypatch.setattr(revoke_worker, "HttpGuacamoleGatewayProvider", lambda _settings: object())
+    monkeypatch.setattr(revoke_worker, "HttpProxmoxProvider", PveProvider)
+    monkeypatch.setattr(revoke_worker, "SessionLocal", lambda: SessionContext())
+    monkeypatch.setattr(
+        revoke_worker,
+        "expire_due_leases",
+        lambda _session, *, now, proxmox_provider: seen.append(("expire", proxmox_provider)),
+    )
+    monkeypatch.setattr(
+        revoke_worker,
+        "run_revoke_once",
+        lambda _session, _provider, *, settings, now, proxmox_provider: seen.append(
+            ("revoke", proxmox_provider)
+        ),
+    )
+
+    def stop_after_iteration(_seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(revoke_worker.time, "sleep", stop_after_iteration)
+    with pytest.raises(KeyboardInterrupt):
+        revoke_worker.run_scheduled_revoke_worker()
+
+    assert pve_instances == [settings]
+    assert [kind for kind, _provider in seen] == ["expire", "revoke"]
+    assert seen[0][1] is seen[1][1]
+
+
 def test_worker_iteration_expires_due_leases_before_delivery(revoke_db, monkeypatch) -> None:
     calls: list[str] = []
 
@@ -274,3 +325,52 @@ def test_compose_passes_expiry_safety_settings_to_revoke_worker() -> None:
     assert "APP_WORKSPACE_EXPIRY_SCAN_BATCH_SIZE:" in worker_block
     assert "APP_WORKSPACE_RELEASE_FINALIZE_BATCH_SIZE:" in worker_block
     assert "APP_FILE_TRANSFER_ENABLED:" in worker_block
+
+
+def test_compose_passes_pve_runtime_to_revoke_worker() -> None:
+    compose = (Path(__file__).resolve().parents[2] / "deploy/p2-003/docker-compose.yml").read_text(
+        encoding="utf-8"
+    )
+    api_block = compose.split("  api:", 1)[1].split("  frontend:", 1)[0]
+    worker_block = compose.split("  revoke-worker:", 1)[1].split("  gateway-db:", 1)[0]
+
+    for variable in (
+        "APP_PROXMOX_API_BASE_URL:",
+        "APP_PROXMOX_CA_CERT_FILE: /run/secrets/proxmox_ca_bundle.crt",
+        "APP_PROXMOX_TIMEOUT_SECONDS:",
+        "APP_PROXMOX_REFRESH_BUDGET_SECONDS:",
+        "APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS:",
+    ):
+        assert variable in worker_block
+        api_binding = next(
+            line.strip() for line in api_block.splitlines() if line.strip().startswith(variable)
+        )
+        worker_binding = next(
+            line.strip() for line in worker_block.splitlines() if line.strip().startswith(variable)
+        )
+        assert worker_binding == api_binding
+    assert (
+        "secrets: [app_db_password, app_gateway_key, gateway_tls_ca, proxmox_api_token, "
+        "proxmox_ca_bundle.crt]"
+    ) in worker_block
+    assert (
+        "    networks:\n"
+        "      app-db:\n"
+        "        gw_priority: 0\n"
+        "      remote-ops-control:\n"
+        "        gw_priority: 0\n"
+        "      proxmox-egress:\n"
+        "        gw_priority: 100"
+    ) in worker_block
+
+
+def test_app_entrypoint_exports_pve_token_without_printing_it() -> None:
+    entrypoint = (
+        Path(__file__).resolve().parents[2] / "deploy/p2-003/scripts/app-entrypoint.sh"
+    ).read_text(encoding="utf-8")
+    assert "if [[ -r /run/secrets/proxmox_api_token ]]; then" in entrypoint
+    assert (
+        'export APP_PROXMOX_API_TOKEN="$(read_secret /run/secrets/proxmox_api_token)"' in entrypoint
+    )
+    assert 'echo "$APP_PROXMOX_API_TOKEN"' not in entrypoint
+    assert 'printf "$APP_PROXMOX_API_TOKEN"' not in entrypoint
