@@ -229,7 +229,7 @@ else:
 
 
 def test_actual_entrypoint_settings_provider_tls_stub_fail_closed(tmp_path: Path) -> None:
-    certificate, private_key = _generate_certificate(tmp_path, "server", "127.0.0.1")
+    certificate, tls_key_path = _generate_certificate(tmp_path, "server", "127.0.0.1")
     wrong_ca, _wrong_key = _generate_certificate(tmp_path, "wrong-ca", "wrong-ca")
     secrets = tmp_path / "secrets"
     secrets.mkdir()
@@ -247,7 +247,7 @@ load_database_and_feishu_runtime_env() { :; }
     runtime_loader.chmod(0o700)
     entrypoint = Path(__file__).resolve().parents[2] / "deploy/p2-003/scripts/app-entrypoint.sh"
 
-    with _PveTlsStub(certificate, private_key) as stub:
+    with _PveTlsStub(certificate, tls_key_path) as stub:
         cases = (
             ("success", stub.endpoint, certificate, "0.2", "success=RUNNING"),
             ("wrong-ca", stub.endpoint, wrong_ca, "0.2", "failure=tls_error"),
