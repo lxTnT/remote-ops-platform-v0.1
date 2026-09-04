@@ -247,7 +247,7 @@ def test_scheduled_worker_passes_pve_provider_to_expiry_and_revoke(monkeypatch) 
         proxmox_ca_cert_file="/run/secrets/proxmox_ca_bundle.crt",
     )
     pve_instances: list[object] = []
-    seen: list[tuple[str, object]] = []
+    seen: list[tuple[str, object, Settings, float | None]] = []
 
     class PveProvider:
         def __init__(self, received: Settings) -> None:
@@ -268,14 +268,27 @@ def test_scheduled_worker_passes_pve_provider_to_expiry_and_revoke(monkeypatch) 
     monkeypatch.setattr(
         revoke_worker,
         "expire_due_leases",
-        lambda _session, *, now, proxmox_provider: seen.append(("expire", proxmox_provider)),
+        lambda _session, *, now, proxmox_provider, settings, proxmox_refresh_deadline: seen.append(
+            ("expire", proxmox_provider, settings, proxmox_refresh_deadline)
+        ),
     )
+
+    def record_revoke(
+        _session,
+        _provider,
+        *,
+        settings,
+        now,
+        proxmox_provider,
+        directory_cleaner=None,
+        proxmox_refresh_deadline,
+    ):
+        seen.append(("revoke", proxmox_provider, settings, proxmox_refresh_deadline))
+
     monkeypatch.setattr(
         revoke_worker,
         "run_revoke_once",
-        lambda _session, _provider, *, settings, now, proxmox_provider: seen.append(
-            ("revoke", proxmox_provider)
-        ),
+        record_revoke,
     )
 
     def stop_after_iteration(_seconds: float) -> None:
@@ -286,18 +299,20 @@ def test_scheduled_worker_passes_pve_provider_to_expiry_and_revoke(monkeypatch) 
         revoke_worker.run_scheduled_revoke_worker()
 
     assert pve_instances == [settings]
-    assert [kind for kind, _provider in seen] == ["expire", "revoke"]
+    assert [kind for kind, _provider, _settings, _deadline in seen] == ["expire", "revoke"]
     assert seen[0][1] is seen[1][1]
+    assert seen[0][2] is settings and seen[1][2] is settings
+    assert seen[0][3] is not None and seen[0][3] == seen[1][3]
 
 
 def test_worker_iteration_expires_due_leases_before_delivery(revoke_db, monkeypatch) -> None:
     calls: list[str] = []
 
-    def fake_expire(session: Session, *, now=None) -> int:
+    def fake_expire(session: Session, *, now=None, **_kwargs) -> int:
         calls.append("expire")
         return 1
 
-    def fake_revoke(session: Session, provider, *, settings, now=None, owner=None):
+    def fake_revoke(session: Session, provider, *, settings, now=None, owner=None, **_kwargs):
         calls.append("revoke")
         return None
 
@@ -374,3 +389,15 @@ def test_app_entrypoint_exports_pve_token_without_printing_it() -> None:
     )
     assert 'echo "$APP_PROXMOX_API_TOKEN"' not in entrypoint
     assert 'printf "$APP_PROXMOX_API_TOKEN"' not in entrypoint
+    assert "/run/remote-ops/proxmox-runtime.present" in entrypoint
+    assert "REMOTE_OPS_PVE_RUNTIME_READY_V1" in entrypoint
+
+
+def test_ubuntu_validate_uses_runtime_presence_marker_not_exec_environment_token() -> None:
+    validate = (
+        Path(__file__).resolve().parents[2] / "deploy/p2-003/scripts/ubuntu-validate.sh"
+    ).read_text(encoding="utf-8")
+    assert "/run/remote-ops/proxmox-runtime.present" in validate
+    assert "REMOTE_OPS_PVE_RUNTIME_READY_V1" in validate
+    assert "secret_token =" not in validate
+    assert 'os.environ.get("APP_PROXMOX_API_TOKEN"' not in validate

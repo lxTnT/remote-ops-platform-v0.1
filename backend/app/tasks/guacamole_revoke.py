@@ -46,6 +46,7 @@ def _finalize_releasing_leases(
     settings: Settings | None = None,
     proxmox_provider: ProxmoxProvider | None = None,
     directory_cleaner: LeaseDirectoryCleaner | None = None,
+    proxmox_refresh_deadline: float | None = None,
 ) -> int:
     """Run a bounded release completion batch.
 
@@ -61,6 +62,9 @@ def _finalize_releasing_leases(
     finalized = 0
     try:
         effective_settings = settings or get_settings()
+        refresh_deadline = proxmox_refresh_deadline
+        if proxmox_provider is not None and refresh_deadline is None:
+            refresh_deadline = time.monotonic() + effective_settings.proxmox_refresh_budget_seconds
         leases = session.scalars(
             select(WorkspaceLease)
             .where(WorkspaceLease.status == WorkspaceLeaseStatus.RELEASING)
@@ -98,6 +102,8 @@ def _finalize_releasing_leases(
                     allow_expiry_no_session=expiry_no_session_timeout,
                     proxmox_provider=proxmox_provider,
                     directory_cleaner=directory_cleaner,
+                    settings=effective_settings,
+                    proxmox_refresh_deadline=refresh_deadline,
                 )
             except AppError:
                 # A pending revoke, delayed witness, PVE failure, binding drift,
@@ -128,6 +134,7 @@ def run_revoke_once(
     owner: str | None = None,
     proxmox_provider: ProxmoxProvider | None = None,
     directory_cleaner: LeaseDirectoryCleaner | None = None,
+    proxmox_refresh_deadline: float | None = None,
 ) -> GuacamoleRevokeOutbox | None:
     """Claim, deliver and persist one revoke command.
 
@@ -137,6 +144,9 @@ def run_revoke_once(
     """
 
     current = now or utcnow()
+    refresh_deadline = proxmox_refresh_deadline
+    if proxmox_provider is not None and refresh_deadline is None:
+        refresh_deadline = time.monotonic() + settings.proxmox_refresh_budget_seconds
     worker_owner = owner or str(uuid4())
     with session.begin():
         session.execute(
@@ -180,6 +190,7 @@ def run_revoke_once(
             settings=settings,
             proxmox_provider=proxmox_provider,
             directory_cleaner=directory_cleaner,
+            proxmox_refresh_deadline=refresh_deadline,
         )
         return None
 
@@ -245,6 +256,7 @@ def run_revoke_once(
             settings=settings,
             proxmox_provider=proxmox_provider,
             directory_cleaner=directory_cleaner,
+            proxmox_refresh_deadline=refresh_deadline,
         )
         return row
 
@@ -281,6 +293,7 @@ def run_revoke_once(
             settings=settings,
             proxmox_provider=proxmox_provider,
             directory_cleaner=directory_cleaner,
+            proxmox_refresh_deadline=refresh_deadline,
         )
         return row
     else:
@@ -309,6 +322,7 @@ def run_revoke_once(
             settings=settings,
             proxmox_provider=proxmox_provider,
             directory_cleaner=directory_cleaner,
+            proxmox_refresh_deadline=refresh_deadline,
         )
         return row
 
@@ -330,24 +344,28 @@ def run_worker_iteration(
     transactional and idempotent.
     """
 
-    if proxmox_provider is None and directory_cleaner is None:
-        expire_due_leases(session, now=now)
-        result = run_revoke_once(session, provider, settings=settings, now=now)
-    else:
-        expire_due_leases(
-            session,
-            now=now,
-            proxmox_provider=proxmox_provider,
-            directory_cleaner=directory_cleaner,
-        )
-        result = run_revoke_once(
-            session,
-            provider,
-            settings=settings,
-            now=now,
-            proxmox_provider=proxmox_provider,
-            directory_cleaner=directory_cleaner,
-        )
+    refresh_deadline = (
+        time.monotonic() + settings.proxmox_refresh_budget_seconds
+        if proxmox_provider is not None
+        else None
+    )
+    expire_due_leases(
+        session,
+        now=now,
+        proxmox_provider=proxmox_provider,
+        directory_cleaner=directory_cleaner,
+        settings=settings,
+        proxmox_refresh_deadline=refresh_deadline,
+    )
+    result = run_revoke_once(
+        session,
+        provider,
+        settings=settings,
+        now=now,
+        proxmox_provider=proxmox_provider,
+        directory_cleaner=directory_cleaner,
+        proxmox_refresh_deadline=refresh_deadline,
+    )
     if settings.file_transfer_enabled:
         # Transfer terminal events are already durable before protocol bytes
         # are forwarded.  This bounded pass advances their retryable outbox
@@ -384,6 +402,7 @@ def run_scheduled_revoke_worker() -> None:
             provider = HttpGuacamoleGatewayProvider(settings)
             proxmox_provider = HttpProxmoxProvider(settings)
             current = utcnow()
+            refresh_deadline = time.monotonic() + settings.proxmox_refresh_budget_seconds
             with SessionLocal() as session:
                 should_scan = (
                     last_expiry_scan is None
@@ -391,7 +410,13 @@ def run_scheduled_revoke_worker() -> None:
                     >= settings.workspace_expiry_scan_interval_seconds
                 )
                 if should_scan:
-                    expire_due_leases(session, now=current, proxmox_provider=proxmox_provider)
+                    expire_due_leases(
+                        session,
+                        now=current,
+                        proxmox_provider=proxmox_provider,
+                        settings=settings,
+                        proxmox_refresh_deadline=refresh_deadline,
+                    )
                     last_expiry_scan = current
                 run_revoke_once(
                     session,
@@ -399,6 +424,7 @@ def run_scheduled_revoke_worker() -> None:
                     settings=settings,
                     now=current,
                     proxmox_provider=proxmox_provider,
+                    proxmox_refresh_deadline=refresh_deadline,
                 )
                 if settings.file_transfer_enabled:
                     from app.tasks.file_transfer import drain_file_transfer_outbox

@@ -299,6 +299,29 @@ class _BudgetBoundaryProxmoxProvider:
         )
 
 
+class _ExpiryBudgetRecordingProxmoxProvider:
+    """Record the bounded timeout used by the expiry completion path."""
+
+    def __init__(self) -> None:
+        self.timeout_seconds: list[float | None] = []
+
+    def get_vm_status(
+        self, node: str, vm_id: int, *, timeout_seconds: float | None = None
+    ) -> ProxmoxVmSnapshot:
+        self.timeout_seconds.append(timeout_seconds)
+        return ProxmoxVmSnapshot(
+            node=node,
+            vm_id=vm_id,
+            name="redacted-expiry-budget-workspace",
+            status=ProxmoxStatus.RUNNING,
+            uptime_seconds=600,
+            cpu_usage=0.1,
+            memory_used_bytes=1024,
+            memory_max_bytes=2048,
+            collected_at=utcnow(),
+        )
+
+
 def test_failed_acquisition_retries_same_payload_after_provider_recovers(workspace_db) -> None:
     operator, admin, environment, instance, _ = _seed(workspace_db)
     with workspace_db() as session:
@@ -2116,6 +2139,56 @@ def test_worker_iteration_expires_and_reuses_after_pve_check(workspace_db, poole
         assert member is not None
         assert member.reuse_status.value == "READY"
         assert member.status == WorkspaceInstanceStatus.AVAILABLE
+
+
+@pytest.mark.parametrize("pooled", [False, True], ids=["dedicated", "pool"])
+def test_worker_expiry_uses_settings_refresh_budget(workspace_db, pooled: bool) -> None:
+    """Expiry completion must use worker freshness and the shared PVE budget."""
+
+    from app.guacamole import FakeGuacamoleProvider
+    from app.tasks.guacamole_revoke import run_worker_iteration
+
+    operator, _admin, environment, instance, _ = _seed(workspace_db, pooled=pooled)
+    now = utcnow() + timedelta(seconds=5)
+    with workspace_db() as session:
+        stored = session.get(WorkspaceInstance, instance.id)
+        assert stored is not None
+        stored.proxmox_last_synced_at = now - timedelta(seconds=120)
+        lease = WorkspaceLease(
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.LEASED,
+            started_at=now - timedelta(hours=2),
+            expected_end_at=now - timedelta(minutes=1),
+            last_activity_at=now - timedelta(minutes=5),
+        )
+        session.add(lease)
+        session.flush()
+        session.add(WorkspaceLeaseSlot(workspace_instance_id=instance.id, lease_id=lease.id))
+        session.commit()
+
+    provider = _ExpiryBudgetRecordingProxmoxProvider()
+    settings = Settings(
+        database_url="sqlite:///ignored",
+        guacamole_disconnect_alert_seconds=30,
+        proxmox_timeout_seconds=10,
+        proxmox_refresh_budget_seconds=2.0,
+        proxmox_snapshot_max_age_seconds=60,
+    )
+    with workspace_db() as session:
+        result = run_worker_iteration(
+            session,
+            FakeGuacamoleProvider(),
+            settings=settings,
+            now=now,
+            proxmox_provider=provider,
+        )
+        assert result is None
+
+    assert provider.timeout_seconds
+    assert provider.timeout_seconds[0] is not None
+    assert provider.timeout_seconds[0] <= settings.proxmox_refresh_budget_seconds
 
 
 def test_expired_lease_rejects_new_launch_before_worker_runs(workspace_db) -> None:

@@ -23,7 +23,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.errors import AppError
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.db.models import (
     AuditLog,
     GuacamoleLaunchClaim,
@@ -842,6 +842,7 @@ def acquire_lease(
             pass
         finally:
             prepared_transfer_directory = None
+
     pending_inconsistency_audits: list[tuple[UUID, dict[str, Any]]] = []
     try:
         reason = (reason or "").strip()
@@ -1706,9 +1707,12 @@ def _release_reuse_decision(
     source_ip: str | None,
     proxmox_provider: ProxmoxProvider | None,
     directory_cleaner: LeaseDirectoryCleaner | None,
+    settings: Settings | None = None,
+    proxmox_refresh_deadline: float | None = None,
 ) -> tuple[WorkspaceLease, WorkspaceInstance, ReuseDecision]:
     """Evaluate reuse and refresh PVE only outside the transaction lock."""
 
+    effective_settings = settings or get_settings()
     instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
     environment = session.get(RemoteEnvironment, lease.remote_environment_id)
     if instance is None or environment is None:
@@ -1729,6 +1733,7 @@ def _release_reuse_decision(
         environment,
         pool,
         directory_cleaner=directory_cleaner,
+        proxmox_snapshot_max_age_seconds=effective_settings.proxmox_snapshot_max_age_seconds,
     )
     if (
         proxmox_provider is None
@@ -1741,7 +1746,7 @@ def _release_reuse_decision(
     pve_reasons = proxmox_snapshot_reason_codes(
         instance,
         now=_now(),
-        max_age_seconds=get_settings().proxmox_snapshot_max_age_seconds,
+        max_age_seconds=effective_settings.proxmox_snapshot_max_age_seconds,
     )
     if not any(
         reason in pve_reasons for reason in {"INSTANCE_PROXMOX_STALE", "INSTANCE_PROXMOX_ERROR"}
@@ -1759,16 +1764,22 @@ def _release_reuse_decision(
     release_generation = lease.release_generation
     release_binding = lease.release_binding_fingerprint
     refresh_actor = actor_user_id or lease.user_id
+    refresh_deadline = proxmox_refresh_deadline
+    if refresh_deadline is None:
+        refresh_deadline = time.monotonic() + effective_settings.proxmox_refresh_budget_seconds
+    remaining_seconds = refresh_deadline - time.monotonic()
+    if remaining_seconds <= 0:
+        return lease, instance, decision
     session.rollback()
     try:
-        settings = get_settings()
         refresh_workspace_instance(
             session,
             instance_id=instance_id,
             actor_user_id=refresh_actor,
             provider=proxmox_provider,
             timeout_seconds=min(
-                settings.proxmox_timeout_seconds,
+                remaining_seconds,
+                effective_settings.proxmox_timeout_seconds,
                 PROXMOX_CALL_TIMEOUT_MAX_SECONDS,
             ),
             source_ip=source_ip,
@@ -1809,6 +1820,7 @@ def _release_reuse_decision(
             environment,
             pool,
             directory_cleaner=directory_cleaner,
+            proxmox_snapshot_max_age_seconds=effective_settings.proxmox_snapshot_max_age_seconds,
         ),
     )
 
@@ -1825,6 +1837,8 @@ def complete_release(
     allow_expiry_no_session: bool = False,
     proxmox_provider: ProxmoxProvider | None = None,
     directory_cleaner: LeaseDirectoryCleaner | None = None,
+    settings: Settings | None = None,
+    proxmox_refresh_deadline: float | None = None,
 ) -> WorkspaceLease:
     """Finish a RELEASING lease after the external session is gone.
 
@@ -1957,6 +1971,10 @@ def complete_release(
             status_code=409,
         )
 
+    effective_settings = settings or get_settings()
+    refresh_deadline = proxmox_refresh_deadline
+    if proxmox_provider is not None and refresh_deadline is None:
+        refresh_deadline = time.monotonic() + effective_settings.proxmox_refresh_budget_seconds
     lease, instance, decision = _release_reuse_decision(
         session,
         lease=lease,
@@ -1964,6 +1982,8 @@ def complete_release(
         source_ip=source_ip,
         proxmox_provider=proxmox_provider,
         directory_cleaner=directory_cleaner,
+        settings=effective_settings,
+        proxmox_refresh_deadline=refresh_deadline,
     )
     previous_status = lease.status
     release_origin_status = _release_origin_status(
@@ -2283,6 +2303,8 @@ def expire_due_leases(
     now: datetime | None = None,
     proxmox_provider: ProxmoxProvider | None = None,
     directory_cleaner: LeaseDirectoryCleaner | None = None,
+    settings: Settings | None = None,
+    proxmox_refresh_deadline: float | None = None,
 ) -> int:
     """Fence every due active lease through the normal release generation.
 
@@ -2293,7 +2315,10 @@ def expire_due_leases(
     """
 
     current = _normalize_end(now or _now())
-    settings = get_settings()
+    effective_settings = settings or get_settings()
+    refresh_deadline = proxmox_refresh_deadline
+    if proxmox_provider is not None and refresh_deadline is None:
+        refresh_deadline = time.monotonic() + effective_settings.proxmox_refresh_budget_seconds
     lease_ids = list(
         session.scalars(
             select(WorkspaceLease.id)
@@ -2309,7 +2334,7 @@ def expire_due_leases(
                 WorkspaceLease.expected_end_at <= current,
             )
             .order_by(WorkspaceLease.expected_end_at, WorkspaceLease.id)
-            .limit(settings.workspace_expiry_scan_batch_size)
+            .limit(effective_settings.workspace_expiry_scan_batch_size)
         ).all()
     )
     transitioned = 0
@@ -2423,6 +2448,8 @@ def expire_due_leases(
                     no_session_started_at=current,
                     proxmox_provider=proxmox_provider,
                     directory_cleaner=directory_cleaner,
+                    settings=effective_settings,
+                    proxmox_refresh_deadline=refresh_deadline,
                 )
                 finalized += 1
                 if was_releasing:

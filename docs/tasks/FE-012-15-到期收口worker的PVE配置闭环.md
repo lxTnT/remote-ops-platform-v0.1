@@ -71,3 +71,12 @@ Spec/Standards 分别审查，特别核对 Secret 最小权限、出口范围和
 - 实现：revoke-worker 复用 API 的 PVE URL、CA、timeout、refresh budget、snapshot freshness；挂载只读 PVE token/CA Secret；仅加入 `proxmox-egress` 并将其设为唯一最高 `gw_priority`；app-entrypoint 的 Secret→`APP_PROXMOX_API_TOKEN` 运行时契约、Compose/preflight/validate 及负向门禁同步覆盖。API 与 worker 的 PVE 绑定值由回归测试逐项比较。
 - 本机 GREEN：受影响 Backend `100 passed / 7 skipped / 1 warning`；包含专属与共享池 worker 到期→撤销→见证→PVE 刷新→READY 回归；Ruff check 与涉及测试 `ruff format --check` 通过；Compose config、部署 Shell `bash -n`、PowerShell 5.1 静态/AST 合同、运行时/网络优先级/同步 helper/负向测试及 `git diff --check` 通过。全量 Backend 为 `385 passed / 18 skipped / 6 failed / 5 warnings`，6 个失败均为未触碰的文件传输测试触发本机 C: 盘卷阈值 `TRANSFER_VOLUME_THRESHOLD`；未通过改阈值或跳过测试绕行。`mypy backend/app` 仍有主线既有错误，未修改生产 Python 源码；详细输出在执行器交接中记录。
 - 现场边界：个人电脑未连接公司 PVE、Docker 真实栈、VM 或凭据；公司 F15-06 的专属/共享池到期、释放、复用及失败分支仍为 `COMPANY_PENDING`。未生成 JAR/镜像/ZIP，未 merge/push，未修改 evidence 或凭据。
+
+## 7. FE-012-15 follow-up：运行时探针与 expiry budget/freshness（2026-09-05）
+
+- 状态保持：`LOCAL_IMPLEMENTATION_COMPLETE / SPEC_REVIEW_PENDING / STANDARDS_REVIEW_PENDING / COMPANY_PENDING / RELEASE_BLOCKING`。本次从 `35b377e4c63e3bf8a1afd22cb7be0985a3c4d1fd` 在独立 worktree `codex/fe012-15-worker-pve-wiring-retry` 执行。
+- 运行时探针：`app-entrypoint.sh` 在 PID1 成功读取非空 PVE Token 后写入仅含固定码的 root-only presence marker；`ubuntu-validate.sh` 不再依赖 `docker exec` 继承 PID1 动态环境，也不比较/打印 Token，仍从挂载 Secret 发起脱敏的只读 HTTPS `/version` 检查。
+- 实际受控路径：新增 TLS stub 子进程测试穿过真实 entrypoint、`Settings` 与 `HttpProxmoxProvider`，覆盖成功、错误 CA、401、timeout 和 provider-unavailable/offline；请求只允许 PVE 状态 GET，输出只含固定成功/失败码。
+- expiry 收口：worker iteration/scheduled worker 将同一 `Settings` 与 monotonic PVE refresh deadline 传入 expiry scan、revoke finalization 和 `complete_release`；reuse freshness、PVE timeout 和 refresh budget 使用 worker 配置，预算耗尽继续 `CLEANUP_REQUIRED/MAINTENANCE`，不自动洗历史状态。
+- 本机验证：受影响 Backend `104 passed / 7 skipped / 1 warning`；全量 Backend `389 passed / 18 skipped / 6 failed / 6 warnings`，6 项均为既有 C: 盘 `TRANSFER_VOLUME_THRESHOLD`；目标源码 `mypy` 保留既有 8 项错误。Compose config、Git Bash `bash -n`、PowerShell 5.1 AST、Ruff check/format 和 `git diff --check` 均通过。
+- 边界：未连接公司 PVE、Docker 真实栈、VM 或凭据；未生成 JAR/镜像/ZIP，未 merge/rebase/push，未修改 evidence 或凭据。公司 F15-06 与现场脱敏证据仍为 `COMPANY_PENDING`。

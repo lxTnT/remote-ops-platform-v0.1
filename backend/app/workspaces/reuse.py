@@ -365,6 +365,7 @@ def evaluate_reuse(
     *,
     now: datetime | None = None,
     directory_cleaner: LeaseDirectoryCleaner | None = None,
+    proxmox_snapshot_max_age_seconds: int | None = None,
 ) -> ReuseDecision:
     """Evaluate every automatic reuse gate using stable reason codes."""
 
@@ -421,10 +422,15 @@ def evaluate_reuse(
     ):
         _append_reason(reasons, CONFIGURATION_INVALID)
 
+    snapshot_max_age_seconds = (
+        get_settings().proxmox_snapshot_max_age_seconds
+        if proxmox_snapshot_max_age_seconds is None
+        else proxmox_snapshot_max_age_seconds
+    )
     pve_reasons = proxmox_snapshot_reason_codes(
         instance,
         now=current,
-        max_age_seconds=get_settings().proxmox_snapshot_max_age_seconds,
+        max_age_seconds=snapshot_max_age_seconds,
     )
     if pve_reasons:
         _append_reason(reasons, PROXMOX_UNSAFE)

@@ -358,24 +358,29 @@ assert_proxmox_default_route "$proxmox_network_name" revoke-worker "$revoke_work
 
 # Prove the complete in-container path: the running API and revoke-worker
 # processes must use their mounted PVE CA and token to perform authenticated
-# read-only HTTPS GETs.  The token equality check also proves the app image
-# entrypoint exported the mounted Secret without printing its value.
+# read-only HTTPS GETs.  The app entrypoint leaves only a fixed presence marker
+# because a Docker exec process does not inherit environment exports made by
+# PID 1.  The marker proves that PID 1 loaded a non-empty mounted Secret while
+# keeping the Secret value out of the probe output and process arguments.
 # No URL, token, response body, or certificate material is printed.
 assert_proxmox_container_readonly_get() {
   local service="$1" container_id="$2"
-  if ! docker exec -i "$container_id" python - >/dev/null 2>&1 <<'PY'
+  if ! docker exec --user 0 -i "$container_id" python - >/dev/null 2>&1 <<'PY'
+from pathlib import Path
 import os
 import ssl
 import urllib.request
 from urllib.parse import urlsplit, urlunsplit
 
+marker = Path("/run/remote-ops/proxmox-runtime.present")
+if marker.read_text(encoding="utf-8").strip() != "REMOTE_OPS_PVE_RUNTIME_READY_V1":
+    raise SystemExit(1)
 base = os.environ.get("APP_PROXMOX_API_BASE_URL", "").rstrip("/")
 parsed = urlsplit(base)
 if parsed.scheme != "https" or parsed.path.rstrip("/") != "/api2/json":
     raise SystemExit(1)
-token = os.environ.get("APP_PROXMOX_API_TOKEN", "")
-secret_token = open("/run/secrets/proxmox_api_token", encoding="utf-8").read().strip()
-if not token or token != secret_token:
+token = Path("/run/secrets/proxmox_api_token").read_text(encoding="utf-8").strip()
+if not token:
     raise SystemExit(1)
 ca_file = os.environ.get("APP_PROXMOX_CA_CERT_FILE", "/run/secrets/proxmox_ca_bundle.crt")
 endpoint = urlunsplit((parsed.scheme, parsed.netloc, parsed.path.rstrip("/") + "/version", "", ""))
