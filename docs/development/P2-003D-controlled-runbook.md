@@ -14,14 +14,17 @@
 
 | 服务 | 允许网络 | 禁止项 |
 |---|---|---|
-| API | `app-db`、`remote-ops-control` + 仅连接 API 的 `api-ingress` + 仅 API 的 `proxmox-egress` | Guacamole DB、guacd、公开控制端口、Feishu/RDP egress、其他服务加入 `api-ingress` 或 `proxmox-egress` |
+| API | `app-db`、`remote-ops-control` + 仅连接 API 的 `api-ingress` + P2-003F 基线的 `proxmox-egress` | Guacamole DB、guacd、公开控制端口、Feishu/RDP egress、其他服务加入 `api-ingress` 或 `proxmox-egress` |
 | Gateway | `remote-ops-control` + private `gateway-db` + `guac-extension-control` + 仅连接 Gateway 的 `gateway-ingress` | `guac-backend`、`rdp-egress`、`operator-ingress`、Guacamole DB、guacd |
 | sync-worker | `app-db`、仅 sync-worker 的 `feishu-egress` | Gateway、Guacamole、PVE/RDP egress |
-| revoke-worker | `app-db`、`remote-ops-control` | Guacamole DB、guacd |
+| revoke-worker | `app-db`、`remote-ops-control`（FE-012 扩展的 PVE 出口见 ADR-0067） | Guacamole DB、guacd；未经 ADR-0067 不得加入 `proxmox-egress` |
 | Guacamole | `guac-backend`、`operator-ingress`、`guac-extension-control` | Gateway 数据库网、`rdp-egress` |
 | guacd | `guac-backend`、`rdp-egress` | 主机端口 |
 
 所有密钥通过 Compose secret 文件只读注入；不得使用 `env_file` 传递密钥。
+
+本表是 P2-003D 基线。FE-012-15 仅在其批准的运行栈中把 `revoke-worker` 扩展到
+`proxmox-egress`，并不放宽其他服务的网络边界；以 ADR-0067 为准。
 
 网络实现说明：API/Gateway/Guacamole 的专用 ingress 网络必须是非 internal，但只允许对应服务
 加入；宿主机端口仍仅绑定 `127.0.0.1`。这是为了让 Docker 引擎实际创建端口发布，

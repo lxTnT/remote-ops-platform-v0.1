@@ -43,7 +43,7 @@
 | R-035 | Docker Hub不可达导致冻结后的P2-003业务镜像无法从正式Python基础镜像重建 | 高 | 高 | `python:3.12-slim`元数据/层获取失败，而旧业务镜像仍在本机 | D-043/ADR-0042的显式断网继承重建已完成真实实构；拒绝retag和不可追溯基线，验证当前依赖、源码覆盖、import、架构及双重provenance。默认在线路径仍保留，正式ZIP仍须按最终冻结提交重建 | MITIGATED |
 | R-036 | P2-003候选ZIP与最新项目台账提交不同SHA | 高 | 高 | 台账/知识库更新或缺陷修复后仍传输旧候选ZIP，其`SOURCE-COMMIT.txt`、镜像labels和仓库HEAD不一致；r7/r8 已因 P2-003I 新提交失效 | 待 P2-003I 完成、最新提交冻结后重新构建并复核唯一 r9 的外层SHA、Manifest、`SOURCE-COMMIT.txt` 和镜像 labels；公司接收时仍必须复核绑定关系 | OPEN |
 | R-037 | P2-003旧 `.env` 的浏览器 origin 为空或三项漂移，导致 Cookie 写操作 403 或 browser handoff 被拒绝 | 高 | 高 | 旧模板允许 `APP_CORS_ORIGINS=[]`、`GATEWAY_BROWSER_ALLOWED_ORIGINS=[]` 或空 `GATEWAY_GUACAMOLE_BROWSER_ORIGIN`；应用路径虽可能拒绝请求，但启动前没有统一发现配置漂移 | D-045/ADR-0041补齐单一、无路径 HTTPS origin 契约；Compose 必填插值、preflight 和 Backend/Gateway controlled config 均 fail closed，模板只含保留占位符；本机测试 PASS，真实批准 origin、证书 SAN、Nginx 和 handoff 证据仍由 P2-003E 待验证 | OPEN |
-| R-038 | API 容器没有 Proxmox 出口网络，主机可达性不能传递到容器 | 高 | 高 | 公司脱敏证据显示主机到 Proxmox TCP 可达，但 API refresh 超时并返回 `PROXMOX_UNAVAILABLE` | P2-003F 缺陷 #4 增加仅 API 成员的独立 `proxmox-egress`，并由静态/preflight/runtime 门禁检查；公司 Ubuntu 需重新部署并取得 IT/主机防火墙 Proxmox egress 脱敏证据，证据前保持 OPEN | OPEN |
+| R-038 | API/到期 worker 容器没有完整 Proxmox 出口网络 | 高 | 高 | 公司脱敏证据显示主机到 Proxmox TCP 可达，但 API refresh 曾超时；后续到期 worker 又出现 `not_configured` | ADR-0067/D-098 将批准出口扩展为 API + revoke-worker，并由静态/preflight/runtime 门禁检查；两容器均需 IT/主机防火墙 Proxmox egress 脱敏证据，证据前保持 OPEN | OPEN |
 | R-039 | 五项缺陷的本机统一集成尚未取得公司现场证据 | 高 | 中 | 独立 worktree 的静态、脚本和应用测试不能证明公司 Docker runtime、IT egress、批准 Origin、真实 Base 同步或 Guacamole 闭环 | 保留本机 PASS 与公司 PENDING 的边界；后续仅按统一集成提交后的最新 SHA 重建包，在公司 Ubuntu 重新执行 preflight/deploy/status/validate，并收集脱敏 IT、Origin、Base、浏览器和 Proxmox 证据；未取得证据前保持 PENDING | OPEN |
 | R-040 | Windows PowerShell 多行 Docker 命令的 CRLF 破坏离线镜像重建 | 中 | 高 | 个人电脑工作树中的 `.ps1` 使用 CRLF，容器脚本首行被解析为 `cd /\r`，离线重建失败 | 打包器在 Docker 执行前统一将受控容器脚本归一化为 LF，并增加回归门禁；修复后的提交必须重新冻结、重建镜像和唯一 ZIP | MITIGATED |
 | R-041 | 受控公司回传 evidence 被误判为工作树变更 | 中 | 中 | 本机保留的脱敏 `evidence/` 未跟踪材料阻断正式包生成 | 将 evidence 明确列为不进入 ZIP 的本地材料并加入打包器白名单；包内继续执行敏感扫描和文件边界校验 | MITIGATED |
@@ -374,6 +374,7 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
   租约允许上传不足以证明误拒。FE012-14 已完成本机 monitor/registry/连接代次恢复、已接受拒绝的旧目标取消、
   decorated socket 纵向回归及 Backend/Gateway route 合同双轴审查；权威 kill switch、版本、跨租约和旧回调仍
   fail-closed。公司 UPLOAD_ONLY/BOTH、恢复和审计证据尚待验证，未关闭风险。
-- **R-117 / OPEN / P1 / EXPIRY_WORKER_PVE_WIRING**：公司到期收口出现 `not_configured`；Compose
-  revoke-worker 缺 PVE URL、Token/CA 和出口网络，与其实际 provider 使用不匹配。FE012-15 补最小接线及
-  实际入口/错误 CA/超时负测；专属与池公司到期复用通过前不关闭，不手工改库自动清除历史复核状态。
+- **R-117 / LOCAL_MITIGATED / P1 / EXPIRY_WORKER_PVE_WIRING**：公司到期收口出现 `not_configured`；Compose
+  revoke-worker 缺 PVE URL、Token/CA 和出口网络，与其实际 provider 使用不匹配。FE012-15 已补最小接线、
+  真实入口/HTTPS Provider stub、预算贯穿和错误 CA/超时负测；公司专属与池到期复用及真实 PVE 证据仍待，
+  不手工改库自动清除历史复核状态。

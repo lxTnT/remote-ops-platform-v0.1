@@ -106,9 +106,10 @@ install -m 600 deploy/p2-003/runtime-results/proxmox-egress-gate.txt.example \
 `STATUS` 或其他额外状态行都会使 `validate` 失败；验证器只返回安全错误，不回显文件值。
 
 `feishu-egress` 只允许 `sync-worker` 作为成员，`rdp-egress` 只允许 `guacd` 作为成员，
-`proxmox-egress` 只允许 `api` 作为成员。API 必须同时保留 `app-db`、
+P2-003F 基线的 `proxmox-egress` 只允许 `api` 作为成员；FE-012 运行栈的 `revoke-worker`
+扩展见 ADR-0067。API 必须同时保留 `app-db`、
 `remote-ops-control` 和 `api-ingress`；不得用 `feishu-egress` 或 `rdp-egress` 替代
-`proxmox-egress`。
+`proxmox-egress`；除 ADR-0067 明确的 FE-012 worker 外，其他服务仍不得加入该网络。
 Docker 只限制成员，并**不**构成目标 allowlist；公司侧必须以批准的主机防火墙、
 `DOCKER-USER` 或等效批准代理控制目标。禁止让 API、Gateway、Guacamole 或数据库
 加入 Feishu/RDP egress 网络，也禁止把 Feishu Secret 注入 API。`proxmox-egress` 同样

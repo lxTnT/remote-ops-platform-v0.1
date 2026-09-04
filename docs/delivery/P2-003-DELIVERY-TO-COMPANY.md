@@ -65,7 +65,8 @@ Compose 的三个 ingress bridge 固定 `com.docker.network.bridge.enable_ip_mas
 功能 egress bridge（Feishu、RDP、Proxmox）固定 `com.docker.network.bridge.enable_ip_masquerade=true`，
 并统一固定 `com.docker.network.bridge.enable_icc=false`，但非 internal bridge 默认语义不能被
 解释为“无外联”；现场必须检查三个入口网络和三个功能 egress 的实际 options、单服务成员，并取得
-IT 批准的无外联探针或 DOCKER-USER/主机防火墙证据。`proxmox-egress` 仅允许 API，且
+IT 批准的无外联探针或 DOCKER-USER/主机防火墙证据。P2-003F 基线的 `proxmox-egress` 仅允许 API；
+FE-012 当前运行栈按 ADR-0067 允许 `revoke-worker` 作为第二个只读成员，且
 Docker 成员不等于 Proxmox HTTPS 目标 allowlist。
 
 最终 `validate` 前，在 `.env` 的 `P2_003_INGRESS_EGRESS_EVIDENCE_FILE`、
