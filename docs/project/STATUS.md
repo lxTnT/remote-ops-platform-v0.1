@@ -1,9 +1,14 @@
 # 项目状态
 
 更新时间：2026-09-04
-总体状态：Phase 3；FE-012 r1/r2/r3 PACKAGE_SUPERSEDED / FE012-10/11 COMPANY_PASS / FE012-13 COMPANY_SUPPLEMENT_RECEIVED / DIAGNOSTIC_SLICE_LOCAL_IMPLEMENTED / COMPANY_REPLAY_PENDING / RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
-当前阶段：FE012-13C 诊断候选物料准备；13B 补证已收到，诊断 seam 已本机实现并双轴通过，下一步由公司按同一租约复现；DEF09 行为修复、DEF12 真实 Web/RDPDR seam 和正式组包仍阻断
-健康度：黄色（资源、刷新和释放主链已现场通过；文件传输重连/初始化与原生下载两个 P1、发布链和回滚目标仍阻断正式试用 PASS）
+总体状态：Phase 3；FE-012 r1/r2/r3 COMPANY_FAIL / PACKAGE_SUPERSEDED；FE012-10/11 COMPANY_PASS；13C EVIDENCE_RECEIVED；FE012-14/15 SPEC_READY / IMPLEMENTATION_NOT_STARTED；RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
+当前阶段：13C UPLOAD_ONLY DevTools 终版已接收；先按 FE012-14 定位传输门禁恢复，再按 FE012-15 修复到期 worker PVE 接线；DEF09 历史失败关联、DEF12 下载入口继续开放，本轮只准备文档
+健康度：黄色（文件传输门禁、下载入口、到期复用接线及发布链/回滚目标仍阻断正式试用 PASS）
+
+最新证据：浏览器没有 `file,0`，实际 `file,1` 被 `FILE_TRANSFER_GLOBAL_DISABLED` 拒绝。
+跨方向 `end,0` 拦截成立，尚未证明是本次上传失败原因；租约允许上传不等于全局门禁安全。
+FE012-14 先验证状态轮询失败后的恢复路径；FE012-15 对应缺陷 DEF-FE012-13，处理 worker 缺 PVE
+URL/Secret/CA/网络。以下历次“等待诊断回传”记录为历史状态，不要求公司重复采集 stream=0。
 
 FE-012 已按 D-089/ADR-0066 冻结为下一个累计试用包：管理员资源配置闭环、页面状态新鲜度、
 DISCONNECTED 重连前按需 Proxmox 刷新、活动 RDP 到期自动受控撤销、安全完成后自动复用，以及

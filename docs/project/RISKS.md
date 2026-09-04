@@ -345,7 +345,9 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
 
 ## 2026-09-04：FE-012 v0.9.0-r3 公司文件传输阻断
 
-- **R-113 / DIAGNOSTIC_LOCAL_IMPLEMENTED / COMPANY_REPLAY_PENDING / P1 / RECONNECT_UPLOAD_FALSE_REJECTION**：r3 已关闭业务 `transfer_id`
+- **R-113 / EVIDENCE_RECEIVED / CAUSAL_LINKAGE_OPEN / P1 / RECONNECT_UPLOAD_FALSE_REJECTION**：最新 13C 终版
+  否定本次 `file,0`；`file,1` 因运行时门禁拒绝，转 FE012-14。跨方向 end 拦截成立，但历史失败关联仍 OPEN。
+  以下为历史诊断记录。r3 已关闭业务 `transfer_id`
   冲突，但公司在 UPLOAD_ONLY 租约经历 disconnect 与短窗口多次 connect 后，稳定观察到合法新上传持续被
   `FOREIGN_OR_LATE_STREAM_DROPPED`，且原生进度无法结束。`recent_terminal=true` 已限定解释器拦截点，
   但 socket identity + 5 秒 TTL 与跨重连长时间现象矛盾。FE012-13 已按生产
@@ -367,3 +369,10 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
   受控重建 Frontend 挂接 `frontend-ingress` 后才继续验证；这些操作违反原样执行和零手工 tag/网络接线合同，
   不能计作 native LOAD_IMAGES/VALIDATE PASS。该风险不进入 FE012-13 文件传输修复，必须在 r4 发布冻结前
   另建发布链任务并用洁净部署证明消除。
+
+- **R-116 / OPEN / P1 / TRANSFER_GATE_RECOVERY**：公司已证实 file 创建被 GLOBAL_DISABLED 拒绝；
+  租约允许上传不足以证明误拒。源码存在轮询失败关闭进程门禁、健康 LEASE 响应不能恢复的候选路径。
+  FE012-14 先建立生产 monitor/registry RED；修复须保留真禁用、版本、跨租约和旧回调门禁，公司复验前不关闭。
+- **R-117 / OPEN / P1 / EXPIRY_WORKER_PVE_WIRING**：公司到期收口出现 `not_configured`；Compose
+  revoke-worker 缺 PVE URL、Token/CA 和出口网络，与其实际 provider 使用不匹配。FE012-15 补最小接线及
+  实际入口/错误 CA/超时负测；专属与池公司到期复用通过前不关闭，不手工改库自动清除历史复核状态。
