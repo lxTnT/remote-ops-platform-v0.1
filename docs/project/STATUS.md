@@ -637,5 +637,8 @@ FE-012-13C 已在分支 `codex/fe012-13` 原子提交 `a496eda` 完成：生产
 通过；Backend 未改动，其既有 C: 盘本地阈值失败保持环境基线。
 
 当前只允许生成 `DIAGNOSTIC_ONLY / NOT_RELEASE` 候选物料，供公司在隔离栈用同一测试租约执行 13C 手册
-一次并回传脱敏事件关联。未取得公司回传前，不安排 DEF09 行为修复；DEF12 继续单独处理真实 Web/RDPDR
-链路；不生成 `v0.9.0-r4` 正式交付包、不 merge/push。
+一次并回传脱敏事件关联。候选物料已生成于 `evidence/local-only/diagnostic-candidates/fe012-13c/`，绑定
+`SOURCE-COMMIT=10f8dc804cecd58e3cd4622e9598f3bfe4ba3334`、JAR SHA-256
+`53dcde855bfe9b3b82717aceea6c18f71862fbde9b93b9168b612b2f60cf02b0`，JAR validator 为 `PASS`（165/0）。
+未取得公司回传前，不安排 DEF09 行为修复；DEF12 继续单独处理真实 Web/RDPDR 链路；不生成
+`v0.9.0-r4` 正式交付包、不 merge/push。

@@ -354,7 +354,7 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
   对 A/B/C 新 socket、UPLOAD_ONLY 早期 file/blob/end、stream 0/非0 复现仍正常，未形成可信本机 RED；
   570b6b1 已因测试不是原始症状而被双轴审查拒绝。13B 已提供 factory/registry 结构证据，但 production
   terminal create/clear、首个 file/put admission 和关闭内部顺序没有日志；FE012-13C 已在 `a496eda` 完成默认关闭、
-  限量脱敏诊断切片并通过双轴复核，待诊断候选物料交公司按同一租约复现一次后再安排单变量实现。
+  限量脱敏诊断切片并通过双轴复核；候选物料已生成并绑定源码/JAR SHA，待公司按同一租约复现一次后再安排单变量实现。
   禁止直接改 TTL、全局清表或整体豁免 stream=0；
   历史持久失败不得被短时自愈样本覆盖，late fragment、身份、方向、审计和 tunnel 安全合同保持。
 - **R-114 / OPEN / P1 / NATIVE_DOWNLOAD_ENTRY_WIRING**：r3 BOTH 可浏览 Shared Drive 文件，但单击/双击均未
