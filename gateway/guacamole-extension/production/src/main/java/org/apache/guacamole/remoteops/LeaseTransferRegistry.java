@@ -2,6 +2,7 @@ package org.apache.guacamole.remoteops;
 
 import java.time.Instant;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Set;
@@ -124,6 +125,19 @@ public final class LeaseTransferRegistry {
     /** Registration generation for each live target, guarded by ADMISSION_LOCK. */
     private static final Map<Target, Long> TARGET_EPOCHS =
             new IdentityHashMap<Target, Long>();
+    /** Connection-monitor generation which admitted each live target. */
+    private static final Map<Target, Long> TARGET_MONITOR_GENERATIONS =
+            new IdentityHashMap<Target, Long>();
+    /**
+     * Active status-monitor generation for each lease. A new authenticated
+     * connection replaces the previous monitor; late responses from the old
+     * monitor are ignored before they can touch the shared lease fence.
+     */
+    private static final Map<String, Long> STATUS_MONITOR_GENERATIONS =
+            new HashMap<String, Long>();
+    private static long nextStatusMonitorGeneration;
+    /** Package-private deterministic seam for the monitor-generation race test. */
+    private static volatile Runnable statusApplicationHookForTesting;
     /** Package-private deterministic seam for the global-cancellation race test. */
     private static volatile Runnable globalCancellationSnapshotHookForTesting;
     private static final Map<String, LeaseFence> LEASE_FENCES =
@@ -137,6 +151,10 @@ public final class LeaseTransferRegistry {
             synchronized (ADMISSION_LOCK) {
                 LIVE_SOCKETS.add(target);
                 TARGET_EPOCHS.put(target, globalStateEpoch);
+                Long monitorGeneration = STATUS_MONITOR_GENERATIONS.get(
+                        target.transferLeaseId());
+                TARGET_MONITOR_GENERATIONS.put(target,
+                        monitorGeneration == null ? 0L : monitorGeneration);
             }
         }
     }
@@ -146,6 +164,7 @@ public final class LeaseTransferRegistry {
             synchronized (ADMISSION_LOCK) {
                 LIVE_SOCKETS.remove(target);
                 TARGET_EPOCHS.remove(target);
+                TARGET_MONITOR_GENERATIONS.remove(target);
             }
         }
     }
@@ -225,146 +244,199 @@ public final class LeaseTransferRegistry {
         }
     }
 
+    /** Claim the status-monitor slot for a newly opened lease connection. */
+    static long activateStatusMonitor(String leaseId) {
+        if (leaseId == null || leaseId.trim().isEmpty())
+            return 0L;
+        synchronized (ADMISSION_LOCK) {
+            if (nextStatusMonitorGeneration < Long.MAX_VALUE)
+                nextStatusMonitorGeneration++;
+            else
+                nextStatusMonitorGeneration = 1L;
+            long generation = nextStatusMonitorGeneration;
+            STATUS_MONITOR_GENERATIONS.put(leaseId, generation);
+            return generation;
+        }
+    }
+
+    /** Retire only the monitor generation which still owns the lease slot. */
+    static void deactivateStatusMonitor(String leaseId, long generation) {
+        if (leaseId == null || leaseId.trim().isEmpty() || generation <= 0L)
+            return;
+        synchronized (ADMISSION_LOCK) {
+            Long active = STATUS_MONITOR_GENERATIONS.get(leaseId);
+            if (active != null && active.longValue() == generation)
+                STATUS_MONITOR_GENERATIONS.remove(leaseId);
+        }
+    }
+
     /** Apply one validated status snapshot with a monotonic global fence. */
     static void applyTransferStatus(String leaseId, TransferStatus status) {
+        applyTransferStatus(leaseId, status, 0L, false);
+    }
+
+    /**
+     * Apply a status only if it came from the currently active connection
+     * monitor for this lease. The generation check and state transition are
+     * one admission-lock operation, so a closed old monitor cannot race a new
+     * connection into the shared lease fence.
+     */
+    static void applyTransferStatus(String leaseId, TransferStatus status,
+            long monitorGeneration) {
+        applyTransferStatus(leaseId, status, monitorGeneration, true);
+    }
+
+    private static void applyTransferStatus(String leaseId, TransferStatus status,
+            long monitorGeneration, boolean requireCurrentMonitor) {
         if (leaseId == null || leaseId.trim().isEmpty() || status == null)
             return;
-        if ("LEASE".equals(status.getScope())) {
-            applyLeaseScopedStatus(leaseId, status);
-            return;
+        if (requireCurrentMonitor && monitorGeneration > 0L) {
+            Runnable hook = statusApplicationHookForTesting;
+            if (hook != null)
+                hook.run();
         }
-        applyGlobalScopedStatus(leaseId, status);
+        StatusApplication application;
+        synchronized (ADMISSION_LOCK) {
+            if (requireCurrentMonitor
+                    && !isCurrentStatusMonitorLocked(leaseId, monitorGeneration))
+                return;
+            if ("LEASE".equals(status.getScope())) {
+                application = new StatusApplication(leaseId,
+                        applyLeaseScopedStatusLocked(leaseId, status), null,
+                        monitorGeneration);
+            }
+            else {
+                application = applyGlobalScopedStatusLocked(
+                        leaseId, status, monitorGeneration);
+            }
+        }
+        application.cancel();
     }
 
     /** Apply a status whose unsafe result is limited to one authenticated lease. */
-    private static void applyLeaseScopedStatus(String leaseId, TransferStatus status) {
+    private static boolean applyLeaseScopedStatusLocked(
+            String leaseId, TransferStatus status) {
         boolean cancelLease = false;
-        synchronized (ADMISSION_LOCK) {
-            LeaseFence current = LEASE_FENCES.get(leaseId);
-            long version = status.getStateVersion();
-            boolean allowed = transfersEnabled && status.isLeaseTransferAllowed()
-                    && isActiveLeaseStatus(status.getLeaseStatus());
-            /* Lease snapshots cannot move the process-wide fence.  A stale
-             * allowed snapshot must not reopen a lease already tightened by a
-             * newer lease snapshot or a global kill switch. */
-            if (current != null && version < current.version) {
-                if (!allowed) {
-                    setLeaseFenceLocked(leaseId, false, current.version,
-                            LeaseFenceReason.VERSION_FENCE);
-                    cancelLease = true;
-                }
-            }
-            else if (current != null && version == current.version
-                    && !current.allowed && allowed) {
-                // Same-version contradictory lease snapshots fail closed.
+        LeaseFence current = LEASE_FENCES.get(leaseId);
+        long version = status.getStateVersion();
+        boolean allowed = transfersEnabled && status.isLeaseTransferAllowed()
+                && isActiveLeaseStatus(status.getLeaseStatus());
+        /* Lease snapshots cannot move the process-wide fence.  A stale
+         * allowed snapshot must not reopen a lease already tightened by a
+         * newer lease snapshot or a global kill switch. */
+        if (current != null && version < current.version) {
+            if (!allowed) {
                 setLeaseFenceLocked(leaseId, false, current.version,
                         LeaseFenceReason.VERSION_FENCE);
                 cancelLease = true;
             }
-            else {
-                setLeaseFenceLocked(leaseId, allowed, version,
-                        allowed ? LeaseFenceReason.ALLOWED : LeaseFenceReason.LEASE_DISABLED);
-                cancelLease = !allowed;
-            }
         }
-        if (cancelLease)
-            cancelLeaseTargets(leaseId, "TRANSFER_STATUS_DISABLED");
+        else if (current != null && version == current.version
+                && !current.allowed && allowed) {
+            // Same-version contradictory lease snapshots fail closed.
+            setLeaseFenceLocked(leaseId, false, current.version,
+                    LeaseFenceReason.VERSION_FENCE);
+            cancelLease = true;
+        }
+        else {
+            setLeaseFenceLocked(leaseId, allowed, version,
+                    allowed ? LeaseFenceReason.ALLOWED : LeaseFenceReason.LEASE_DISABLED);
+            cancelLease = !allowed;
+        }
+        return cancelLease;
     }
 
     /** Apply a process-wide status/fence while retaining RDP sockets. */
-    private static void applyGlobalScopedStatus(String leaseId, TransferStatus status) {
+    private static StatusApplication applyGlobalScopedStatusLocked(
+            String leaseId, TransferStatus status, long monitorGeneration) {
         CancellationRequest cancelGlobal = null;
         boolean cancelLease = false;
-        synchronized (ADMISSION_LOCK) {
-            long version = status.getStateVersion();
-            /* A kill switch assertion is process-wide, regardless of which
-             * lease carried the observation or whether its snapshot is older
-             * than the current fence.  One tunnel must not remain an escape
-             * hatch for a global unsafe state. */
-            if (status.isKillSwitchEnabled()) {
-                globalStateVersion = Math.max(globalStateVersion, version);
+        long version = status.getStateVersion();
+        /* A kill switch assertion is process-wide, regardless of which
+         * lease carried the observation or whether its snapshot is older
+         * than the current fence.  One tunnel must not remain an escape
+         * hatch for a global unsafe state. */
+        if (status.isKillSwitchEnabled()) {
+            globalStateVersion = Math.max(globalStateVersion, version);
+            transfersEnabled = false;
+            globalFenceReason = GlobalFenceReason.OPERATOR_DISABLED;
+            globalStatusUnavailableAt = null;
+            cancelGlobal = advanceAndCaptureGlobalCancellationLocked();
+            setLeaseFenceLocked(leaseId, false, globalStateVersion,
+                    LeaseFenceReason.LEASE_DISABLED);
+        }
+        else if (globalStateVersion > version) {
+            /* A rollback of the process-wide snapshot is itself unsafe;
+             * do not downgrade it to a fence for only the observer's
+             * lease.  The RDP sockets remain registered, while every
+             * active transfer is cancelled and new admission stays off. */
+            transfersEnabled = false;
+            globalFenceReason = GlobalFenceReason.VERSION_FENCE;
+            globalStatusUnavailableAt = null;
+            cancelGlobal = advanceAndCaptureGlobalCancellationLocked();
+            setLeaseFenceLocked(leaseId, false, globalStateVersion,
+                    LeaseFenceReason.VERSION_FENCE);
+        }
+        else if (globalStateVersion == version && !transfersEnabled
+                && isFreshRecovery(status)) {
+            // A same-version healthy response can reopen only a fence
+            // entered by a transient status outage. The response must be
+            // an explicit GLOBAL snapshot and must have been observed
+            // after the outage; a normal LEASE snapshot is not global
+            // recovery authority.
+            transfersEnabled = true;
+            globalFenceReason = GlobalFenceReason.NONE;
+            globalStatusUnavailableAt = null;
+            advanceGlobalStateEpochLocked();
+            boolean allowed = status.isLeaseTransferAllowed()
+                    && isActiveLeaseStatus(status.getLeaseStatus());
+            setLeaseFenceLocked(leaseId, allowed, version,
+                    allowed ? LeaseFenceReason.ALLOWED : LeaseFenceReason.LEASE_DISABLED);
+            cancelLease = !allowed;
+        }
+        else if (globalStateVersion == version && !transfersEnabled) {
+            // A same-version healthy or lease-scoped response cannot
+            // reverse an authoritative, stale, or contradictory global
+            // fence. Keep the process disabled and retain the reason for
+            // rejection attribution.
+            if (globalFenceReason == GlobalFenceReason.NONE)
+                globalFenceReason = GlobalFenceReason.CONTRADICTORY;
+            setLeaseFenceLocked(leaseId, false, version,
+                    LeaseFenceReason.VERSION_FENCE);
+        }
+        else {
+            if (globalStateVersion == version
+                    && transfersEnabled != !status.isKillSwitchEnabled()) {
+                // Same-version contradictory snapshots are not safe to
+                // merge.  Disable the process until a newer version is
+                // observed rather than letting an old enabled response
+                // reopen a disabled process.
                 transfersEnabled = false;
-                globalFenceReason = GlobalFenceReason.OPERATOR_DISABLED;
+                globalFenceReason = GlobalFenceReason.CONTRADICTORY;
                 globalStatusUnavailableAt = null;
                 cancelGlobal = advanceAndCaptureGlobalCancellationLocked();
-                setLeaseFenceLocked(leaseId, false, globalStateVersion,
-                        LeaseFenceReason.LEASE_DISABLED);
-            }
-            else if (globalStateVersion > version) {
-                /* A rollback of the process-wide snapshot is itself unsafe;
-                 * do not downgrade it to a fence for only the observer's
-                 * lease.  The RDP sockets remain registered, while every
-                 * active transfer is cancelled and new admission stays off. */
-                transfersEnabled = false;
-                globalFenceReason = GlobalFenceReason.VERSION_FENCE;
-                globalStatusUnavailableAt = null;
-                cancelGlobal = advanceAndCaptureGlobalCancellationLocked();
-                setLeaseFenceLocked(leaseId, false, globalStateVersion,
+                setLeaseFenceLocked(leaseId, false, version,
                         LeaseFenceReason.VERSION_FENCE);
             }
-            else if (globalStateVersion == version && !transfersEnabled
-                    && isFreshRecovery(status)) {
-                // A same-version healthy response can reopen only a fence
-                // entered by a transient status outage. The response must be
-                // an explicit GLOBAL snapshot and must have been observed
-                // after the outage; a normal LEASE snapshot is not global
-                // recovery authority.
-                transfersEnabled = true;
-                globalFenceReason = GlobalFenceReason.NONE;
-                globalStatusUnavailableAt = null;
-                advanceGlobalStateEpochLocked();
-                boolean allowed = status.isLeaseTransferAllowed()
+            else {
+                if (version >= globalStateVersion) {
+                    globalStateVersion = version;
+                    transfersEnabled = !status.isKillSwitchEnabled();
+                    globalFenceReason = transfersEnabled
+                            ? GlobalFenceReason.NONE : GlobalFenceReason.OPERATOR_DISABLED;
+                    globalStatusUnavailableAt = null;
+                    advanceGlobalStateEpochLocked();
+                }
+                boolean allowed = transfersEnabled
+                        && status.isLeaseTransferAllowed()
                         && isActiveLeaseStatus(status.getLeaseStatus());
                 setLeaseFenceLocked(leaseId, allowed, version,
                         allowed ? LeaseFenceReason.ALLOWED : LeaseFenceReason.LEASE_DISABLED);
                 cancelLease = !allowed;
             }
-            else if (globalStateVersion == version && !transfersEnabled) {
-                // A same-version healthy or lease-scoped response cannot
-                // reverse an authoritative, stale, or contradictory global
-                // fence. Keep the process disabled and retain the reason for
-                // rejection attribution.
-                if (globalFenceReason == GlobalFenceReason.NONE)
-                    globalFenceReason = GlobalFenceReason.CONTRADICTORY;
-                setLeaseFenceLocked(leaseId, false, version,
-                        LeaseFenceReason.VERSION_FENCE);
-            }
-            else {
-                if (globalStateVersion == version
-                        && transfersEnabled != !status.isKillSwitchEnabled()) {
-                    // Same-version contradictory snapshots are not safe to
-                    // merge.  Disable the process until a newer version is
-                    // observed rather than letting an old enabled response
-                    // reopen a disabled process.
-                    transfersEnabled = false;
-                    globalFenceReason = GlobalFenceReason.CONTRADICTORY;
-                    globalStatusUnavailableAt = null;
-                    cancelGlobal = advanceAndCaptureGlobalCancellationLocked();
-                    setLeaseFenceLocked(leaseId, false, version,
-                            LeaseFenceReason.VERSION_FENCE);
-                }
-                else {
-                    if (version >= globalStateVersion) {
-                        globalStateVersion = version;
-                        transfersEnabled = !status.isKillSwitchEnabled();
-                        globalFenceReason = transfersEnabled
-                                ? GlobalFenceReason.NONE : GlobalFenceReason.OPERATOR_DISABLED;
-                        globalStatusUnavailableAt = null;
-                        advanceGlobalStateEpochLocked();
-                    }
-                    boolean allowed = transfersEnabled
-                            && status.isLeaseTransferAllowed()
-                            && isActiveLeaseStatus(status.getLeaseStatus());
-                    setLeaseFenceLocked(leaseId, allowed, version,
-                            allowed ? LeaseFenceReason.ALLOWED : LeaseFenceReason.LEASE_DISABLED);
-                    cancelLease = !allowed;
-                }
-            }
         }
-        if (cancelGlobal != null)
-            cancelGlobalTargets(cancelGlobal, "TRANSFER_STATUS_DISABLED");
-        else if (cancelLease)
-            cancelLeaseTargets(leaseId, "TRANSFER_STATUS_DISABLED");
+        return new StatusApplication(leaseId, cancelLease, cancelGlobal,
+                monitorGeneration);
     }
 
     /**
@@ -374,12 +446,25 @@ public final class LeaseTransferRegistry {
      * the gate only when it is newer than this local outage boundary.
      */
     static void markStatusUnavailable(String reason) {
+        markStatusUnavailable(null, 0L, reason, Instant.now());
+    }
+
+    /**
+     * Enter the same fence only for the monitor generation which owns this
+     * lease. A response from a retired monitor must not turn a new connection
+     * into a process-wide outage.
+     */
+    static void markStatusUnavailable(String leaseId, long monitorGeneration,
+            String reason, Instant unavailableAt) {
         GlobalFenceReason failureReason = "TRANSFER_STATUS_STALE".equals(reason)
                 ? GlobalFenceReason.STATUS_STALE : GlobalFenceReason.STATUS_UNAVAILABLE;
         String safeReason = failureReason == GlobalFenceReason.STATUS_STALE
                 ? "TRANSFER_STATUS_STALE" : "TRANSFER_STATUS_UNAVAILABLE";
         CancellationRequest cancelGlobal = null;
         synchronized (ADMISSION_LOCK) {
+            if (leaseId != null
+                    && !isCurrentStatusMonitorLocked(leaseId, monitorGeneration))
+                return;
             boolean alreadyTransient = globalFenceReason == GlobalFenceReason.STATUS_UNAVAILABLE
                     || globalFenceReason == GlobalFenceReason.STATUS_STALE;
             if (transfersEnabled || alreadyTransient) {
@@ -387,7 +472,8 @@ public final class LeaseTransferRegistry {
                 transfersEnabled = false;
                 globalStateVersion = Math.max(globalStateVersion, 0L);
                 globalFenceReason = failureReason;
-                globalStatusUnavailableAt = Instant.now();
+                globalStatusUnavailableAt = unavailableAt == null
+                        ? Instant.now() : unavailableAt;
                 if (wasEnabled)
                     cancelGlobal = advanceAndCaptureGlobalCancellationLocked();
             }
@@ -451,6 +537,10 @@ public final class LeaseTransferRegistry {
         globalCancellationSnapshotHookForTesting = hook;
     }
 
+    static void setStatusApplicationHookForTesting(Runnable hook) {
+        statusApplicationHookForTesting = hook;
+    }
+
     /** Externally callable transfer kill switch. */
     public static void cancelAllActive(String reason) {
         String value = reason == null ? "TRANSFER_CANCELLED" : reason;
@@ -489,6 +579,13 @@ public final class LeaseTransferRegistry {
             LEASE_FENCES.remove(first);
         }
         LEASE_FENCES.put(leaseId, new LeaseFence(allowed, version, reason));
+    }
+
+    private static boolean isCurrentStatusMonitorLocked(
+            String leaseId, long monitorGeneration) {
+        Long active = STATUS_MONITOR_GENERATIONS.get(leaseId);
+        return monitorGeneration > 0L && active != null
+                && active.longValue() == monitorGeneration;
     }
 
     /**
@@ -551,6 +648,34 @@ public final class LeaseTransferRegistry {
                 catch (RuntimeException ignored) {
                     // One broken tunnel must not prevent sibling cancellation.
                 }
+            }
+        }
+    }
+
+    /**
+     * Cancel targets admitted no later than the monitor generation which
+     * produced the lease refusal. Older participants for the same lease still
+     * need to be revoked, while a newer connection's target cannot be reached
+     * if the older cancellation callback is delayed after the state lock.
+     */
+    private static void cancelLeaseTargets(String leaseId, String reason,
+            long monitorGeneration) {
+        for (Target target : LIVE_SOCKETS.toArray(new Target[LIVE_SOCKETS.size()])) {
+            boolean currentTarget;
+            synchronized (ADMISSION_LOCK) {
+                Long targetGeneration = TARGET_MONITOR_GENERATIONS.get(target);
+                currentTarget = isCurrentStatusMonitorLocked(leaseId, monitorGeneration)
+                        && targetGeneration != null
+                        && targetGeneration.longValue() <= monitorGeneration
+                        && leaseId.equals(target.transferLeaseId());
+            }
+            if (!currentTarget)
+                continue;
+            try {
+                target.cancelActive(reason);
+            }
+            catch (RuntimeException ignored) {
+                // One broken tunnel must not prevent sibling cancellation.
             }
         }
     }
@@ -619,6 +744,32 @@ public final class LeaseTransferRegistry {
             this.epoch = epoch;
             this.maxTransferEpoch = maxTransferEpoch;
             this.targets = targets;
+        }
+    }
+
+    private static final class StatusApplication {
+        private final String leaseId;
+        private final boolean cancelLease;
+        private final CancellationRequest cancelGlobal;
+        private final long monitorGeneration;
+
+        private StatusApplication(String leaseId, boolean cancelLease,
+                CancellationRequest cancelGlobal, long monitorGeneration) {
+            this.leaseId = leaseId;
+            this.cancelLease = cancelLease;
+            this.cancelGlobal = cancelGlobal;
+            this.monitorGeneration = monitorGeneration;
+        }
+
+        private void cancel() {
+            if (cancelGlobal != null)
+                cancelGlobalTargets(cancelGlobal, "TRANSFER_STATUS_DISABLED");
+            else if (cancelLease)
+                if (monitorGeneration > 0L)
+                    cancelLeaseTargets(leaseId, "TRANSFER_STATUS_DISABLED",
+                            monitorGeneration);
+                else
+                    cancelLeaseTargets(leaseId, "TRANSFER_STATUS_DISABLED");
         }
     }
 

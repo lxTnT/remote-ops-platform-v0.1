@@ -1,6 +1,6 @@
 package org.apache.guacamole.remoteops;
 
-import java.time.Instant;
+import java.time.Clock;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -30,9 +30,11 @@ final class LeaseTransferStatusMonitor implements AutoCloseable {
     private final StatusSource source;
     private final ScheduledExecutorService executor;
     private final long intervalMillis;
+    private final Clock clock;
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final Object lifecycleLock = new Object();
     private boolean started;
+    private long monitorGeneration;
     private volatile ScheduledFuture<?> future;
 
     LeaseTransferStatusMonitor(String leaseId, ExtensionGateway gateway,
@@ -44,13 +46,19 @@ final class LeaseTransferStatusMonitor implements AutoCloseable {
 
     LeaseTransferStatusMonitor(String leaseId, StatusSource source,
             ScheduledExecutorService executor, long intervalMillis) {
+        this(leaseId, source, executor, intervalMillis, Clock.systemUTC());
+    }
+
+    LeaseTransferStatusMonitor(String leaseId, StatusSource source,
+            ScheduledExecutorService executor, long intervalMillis, Clock clock) {
         if (leaseId == null || leaseId.trim().isEmpty() || source == null || executor == null
-                || intervalMillis <= 0)
+                || intervalMillis <= 0 || clock == null)
             throw new IllegalArgumentException("transfer status monitor configuration is invalid");
         this.leaseId = leaseId;
         this.source = source;
         this.executor = executor;
         this.intervalMillis = intervalMillis;
+        this.clock = clock;
     }
 
     void start() {
@@ -61,6 +69,7 @@ final class LeaseTransferStatusMonitor implements AutoCloseable {
             if (closed.get() || started)
                 return;
             started = true;
+            monitorGeneration = LeaseTransferRegistry.activateStatusMonitor(leaseId);
         }
         // The first check is synchronous: a stream must not be admitted while
         // the initial redeem snapshot is already stale or revoked.
@@ -93,14 +102,15 @@ final class LeaseTransferStatusMonitor implements AutoCloseable {
             return;
         try {
             TransferStatus status = source.fetch();
-            if (!fresh(status)) {
+            if (!fresh(status, clock)) {
                 markUnavailable("TRANSFER_STATUS_STALE");
                 return;
             }
             synchronized (lifecycleLock) {
                 if (closed.get())
                     return;
-                LeaseTransferRegistry.applyTransferStatus(leaseId, status);
+                LeaseTransferRegistry.applyTransferStatus(
+                        leaseId, status, monitorGeneration);
             }
         }
         catch (Exception failure) {
@@ -112,29 +122,34 @@ final class LeaseTransferStatusMonitor implements AutoCloseable {
         synchronized (lifecycleLock) {
             if (closed.get())
                 return;
-            LeaseTransferRegistry.markStatusUnavailable(reason);
+            LeaseTransferRegistry.markStatusUnavailable(
+                    leaseId, monitorGeneration, reason, clock.instant());
             LOGGER.warn("REMOTE_OPS_TRANSFER_STATUS_FAILED reason={}", reason);
         }
     }
 
-    private static boolean fresh(TransferStatus status) {
+    private static boolean fresh(TransferStatus status, Clock clock) {
         if (status == null || status.getObservedAt() == null)
             return false;
-        long age = java.time.Duration.between(status.getObservedAt(), Instant.now()).toMillis();
+        long age = java.time.Duration.between(status.getObservedAt(), clock.instant()).toMillis();
         return age >= 0L && age <= MIN_FRESHNESS_MILLIS;
     }
 
     @Override
     public void close() {
         ScheduledFuture<?> current;
+        long generation;
         synchronized (lifecycleLock) {
             if (!closed.compareAndSet(false, true))
                 return;
             current = future;
             future = null;
+            generation = monitorGeneration;
+            monitorGeneration = 0L;
         }
         if (current != null)
             current.cancel(false);
+        LeaseTransferRegistry.deactivateStatusMonitor(leaseId, generation);
     }
 
     private static final class GatewayStatusSource implements StatusSource {

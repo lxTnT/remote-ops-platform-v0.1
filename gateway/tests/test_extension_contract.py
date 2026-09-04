@@ -4,6 +4,7 @@ import hashlib
 import os
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -229,7 +230,7 @@ def test_transfer_status_http_adapter_normalizes_service_base_model() -> None:
     service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
     service.extension_transfer_status = lambda **_: TransferStatusResponse(  # type: ignore[method-assign]
         contract_version="v1",
-        scope="LEASE",
+        scope="GLOBAL",
         kill_switch_enabled=False,
         state_version=7,
         lease_transfer_allowed=True,
@@ -264,13 +265,70 @@ def test_transfer_status_http_adapter_normalizes_service_base_model() -> None:
         "observed_at",
     }
     assert body["contract_version"] == "v1"
-    assert body["scope"] == "LEASE"
+    assert body["scope"] == "GLOBAL"
     assert body["kill_switch_enabled"] is False
     assert body["state_version"] == 7
     assert body["lease_transfer_allowed"] is True
     assert body["lease_status"] == "IN_USE"
     assert body["reason_code"] == "OK"
     datetime.fromisoformat(body["observed_at"].replace("Z", "+00:00"))
+
+
+def test_transfer_status_http_adapter_preserves_lease_scoped_denial() -> None:
+    service, _store, _control, _lease_id, _launch_reference = _issued_service()
+    service.extension_transfer_status = lambda **_: TransferStatusResponse(  # type: ignore[method-assign]
+        contract_version="v1",
+        scope="LEASE",
+        kill_switch_enabled=False,
+        state_version=7,
+        lease_transfer_allowed=False,
+        lease_status="UNKNOWN",
+        reason_code="GUACAMOLE_BROWSER_SESSION_REVOKED",
+        observed_at=datetime.now(timezone.utc),
+    )
+    client = TestClient(create_app(service.settings, configured_service=service))
+
+    response = client.post(
+        "/v1/extension/transfer-status",
+        json={"browser_ticket": "ticket-redacted", "browser_session": "session-redacted"},
+        headers={
+            "X-Guacamole-Extension-Key": service.settings.extension_key.get_secret_value()
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["scope"] == "LEASE"
+    assert body["lease_transfer_allowed"] is False
+    assert body["reason_code"] == "GUACAMOLE_BROWSER_SESSION_REVOKED"
+
+
+def test_transfer_status_http_adapter_rejects_missing_backend_contract_fields() -> None:
+    service, _store, _control, _lease_id, _launch_reference = _issued_service()
+    service.extension_transfer_status = lambda **_: cast(  # type: ignore[method-assign]
+        TransferStatusResponse,
+        {
+            "contract_version": "v1",
+            "scope": "GLOBAL",
+            "kill_switch_enabled": False,
+            "state_version": 7,
+            "lease_transfer_allowed": True,
+            "lease_status": "IN_USE",
+            "reason_code": "OK",
+        },
+    )
+    client = TestClient(create_app(service.settings, configured_service=service))
+
+    response = client.post(
+        "/v1/extension/transfer-status",
+        json={"browser_ticket": "ticket-redacted", "browser_session": "session-redacted"},
+        headers={
+            "X-Guacamole-Extension-Key": service.settings.extension_key.get_secret_value()
+        },
+    )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "CONTROL_API_VERSION_MISMATCH"
 
 
 def test_mysql_event_lock_conflict_is_retryable_and_redacted() -> None:
