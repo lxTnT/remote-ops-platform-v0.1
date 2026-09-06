@@ -211,14 +211,23 @@ try {
             Write-Output 'NATIVE_LOAD_STATUS=FAIL'
             Write-Output 'NATIVE_LOAD_CODE=DOCKER_LOAD_FAILED'
         }
-        if ((Get-DockerImageId $targetTag) -eq $sourceId) { $targetTagOwned = $true }
+        $loadedTargetId = Get-DockerImageId $targetTag
+        $targetTagOwned = $null -ne $loadedTargetId
+        if ($targetTagOwned -and $loadedTargetId -ne $sourceId) {
+            Write-Output 'BLOCKED_CODE=ARCHIVE_TARGET_IMAGE_ID_MISMATCH'
+            throw "BLOCKED archive load produced wrong target image ID: $targetTag (expected $sourceId actual $loadedTargetId)"
+        }
         if ($null -ne $code) { throw 'native docker load blocked by a Docker resource failure' }
         throw 'native docker load failed'
     }
     Write-Output 'NATIVE_LOAD_STATUS=PASS'
     Write-Output 'NATIVE_LOAD_CODE=DOCKER_LOAD_OK'
-    if ((Get-DockerImageId $targetTag) -ne $sourceId) { throw 'native docker load did not create the expected final tag' }
-    $targetTagOwned = $true
+    $loadedTargetId = Get-DockerImageId $targetTag
+    $targetTagOwned = $null -ne $loadedTargetId
+    if (-not $targetTagOwned -or $loadedTargetId -ne $sourceId) {
+        Write-Output 'BLOCKED_CODE=ARCHIVE_TARGET_IMAGE_ID_MISMATCH'
+        throw "BLOCKED archive load produced wrong target image ID: $targetTag (expected $sourceId actual $loadedTargetId)"
+    }
     $loaded = Read-DockerInspect $targetTag
     Assert-Equal ([string]$loaded.Id).ToLowerInvariant() $sourceId 'loaded final tag has the wrong image ID'
     Assert-Equal ([string]$loaded.Architecture) 'amd64' 'loaded final tag has the wrong architecture'

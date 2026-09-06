@@ -27,6 +27,8 @@ Require-Text $builderText 'Docker CLI has no cross-command compare-and-swap (CAS
 Require-Text $builderText 'function Get-OutputDirectoryLockPath' 'builder lock is not derived from the output directory'
 Require-Text $builderText 'GetFullPath($Directory)' 'output-directory lock path is not normalized'
 Require-Text $builderText 'output-directory lock' 'output-directory lock ownership is not documented in code'
+Require-Text $builderText 'function Assert-OfflinePathHasNoReparse' 'output-directory lock does not reject reparse aliases'
+Require-Text $builderText 'Assert-OfflinePathHasNoReparse $Directory' 'output-directory lock does not guard the requested path before hashing'
 if ($builderText.Contains('remote-ops-p2-003-offline-image-builder-$ImageTag.lock')) {
     throw 'builder lock is still scoped only by ImageTag'
 }
@@ -69,6 +71,19 @@ Require-Text $builderText '$ownershipTransferred = $false' 'offline rebase conte
 Require-Text $builderText 'if ($contextCreated -and -not $ownershipTransferred)' 'offline rebase cleanup is not limited to failed owned contexts'
 Require-Text $builderText 'refusing to remove unowned temporary context root' 'offline rebase context path guard is missing'
 Require-Text $builderText 'temporary context cleanup verification failed' 'offline rebase context cleanup is not verified'
+Require-Text $builderText 'function Assert-OfflineTransactionDirectorySafe' 'output transaction directory ownership guard is missing'
+Require-Text $builderText 'function Remove-OwnedOfflineTransactionDirectory' 'output transaction directory cleanup helper is missing'
+Require-Text $builderText '$stagingOutOwned = $false' 'staging output ownership flag is missing'
+Require-Text $builderText '$backupOutOwned = $false' 'backup output ownership flag is missing'
+Require-Text $builderText 'staging output owner marker' 'staging output ownership marker is missing'
+Require-Text $builderText 'backup output owner marker' 'backup output ownership marker is missing'
+Require-Text $builderText 'Assert-OfflineOutputTreeSafe' 'output transaction cleanup lacks a recursive reparse guard'
+Require-Text $builderText 'expected staging image ID' 'staging image cleanup does not bind to its immutable image ID'
+Require-Text $builderText 'refusing to remove externally changed staging image tag' 'external staging image replacement is not fail-closed'
+Require-Text $builderText 'function Remove-OwnedStageImage' 'staging image ownership cleanup helper is missing'
+Require-Text $builderText 'Assert-TargetTagAbsent $apiStageTarget' 'API staging tag collision preflight is missing'
+Require-Text $builderText 'Assert-TargetTagAbsent $gatewayStageTarget' 'Gateway staging tag collision preflight is missing'
+Require-Text $builderText 'Assert-TargetTagAbsent $frontendStageTarget' 'Frontend staging tag collision preflight is missing'
 if ($builderText.Contains('Write-Warning "published output is valid but old output backup cleanup failed')) {
     throw 'old output backup cleanup failure is still warning-only'
 }
@@ -85,6 +100,12 @@ Require-Text $negativeTest 'function Remove-OwnedTemporaryPath' 'negative test c
 Require-Text $negativeTest 'BLOCKED_CODE=P2_003D_NEGATIVE_CLEANUP_FAILED' 'negative test cleanup failure has no fixed blocked code'
 Require-Text $negativeTest 'refusing to remove unowned temporary path' 'negative test cleanup path guard is missing'
 Require-Text $negativeTest 'temporary path cleanup verification failed' 'negative test cleanup is not verified after removal'
+
+$archiveTest = (Get-Content -Raw -LiteralPath (Join-Path $repo 'tools/test-p2-003-offline-archive.ps1')).Replace("`r`n", "`n").Replace("`r", "`n")
+Require-Text $archiveTest '$loadedTargetId = Get-DockerImageId $targetTag' 'archive test does not capture the loaded target image ID before validation'
+Require-Text $archiveTest '$targetTagOwned = $null -ne $loadedTargetId' 'archive test does not own an unexpected loaded target tag for cleanup'
+Require-Text $archiveTest 'BLOCKED_CODE=ARCHIVE_TARGET_IMAGE_ID_MISMATCH' 'archive test wrong target image ID is not a blocked failure'
+Require-Text $archiveTest 'BLOCKED_CODE=DOCKER_IMAGE_RM_FAILED' 'archive test target cleanup failure is not blocked'
 
 $lockTag = 'fe012-lock-contract-' + [guid]::NewGuid().ToString('N')
 $lockOutput = Join-Path ([IO.Path]::GetTempPath()) ('remote-ops-output-lock-' + [guid]::NewGuid().ToString('N'))

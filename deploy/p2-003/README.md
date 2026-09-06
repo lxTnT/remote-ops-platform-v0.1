@@ -90,6 +90,13 @@ builders only; Docker CLI has no cross-command CAS, so direct external tag/rm
 races are detected by those checks where observable, but no stronger atomic
 no-clobber guarantee is claimed. Failure cleanup removes only tags and
 directories owned by the current transaction and never re-tags an older image.
+The requested output path and every existing ancestor must be free of junctions,
+symlinks, and other reparse points; the builder fails closed instead of resolving
+an alias to a different lock key. Staging and backup directories are created
+under the output parent with an exact transaction owner marker and recursive
+reparse guard. Staging image tags are removed only when their current immutable
+Image ID still equals the ID captured after this transaction's build; an external
+replacement, disappearance, or removal failure is `BLOCKED`.
 Offline rebase `docker create` output is recorded as an immutable full
 container ID; start, exec, cp, commit and rm use that ID, while the generated
 name is only a create-time collision guard. If the ID cannot be recorded or rm

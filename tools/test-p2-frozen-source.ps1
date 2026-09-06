@@ -19,6 +19,9 @@ foreach ($contract in @(
         '$ownershipTransferred = $false',
         'p2-frozen-source-context-v1',
         'ReparsePoint',
+        '[IO.FileMode]::CreateNew',
+        '[IO.FileShare]::None',
+        'Assert-P2FrozenSourceDirectorySafe',
         'Expand-Archive -LiteralPath $archive -DestinationPath $context -ErrorAction Stop',
         'if ($rootCreated -and -not $ownershipTransferred)',
         'BLOCKED_CODE=FROZEN_SOURCE_CONTEXT_CLEANUP_FAILED'

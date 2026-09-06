@@ -64,6 +64,11 @@ powershell -ExecutionPolicy Bypass -File .\tools\build-p2-003-offline-images.ps1
 CLI 不提供跨命令 CAS，发布前的目标不存在/未改变重检只能缩小外部 `docker tag/rm` 竞争窗口，
 不能伪造原子 no-clobber。当前实现拒绝预先存在的正式目标标签；失败回滚只清理本事务发布且
 仍指向预期新Image ID的标签，发现外部改写或清理失败即固定 `BLOCKED`，不恢复或覆盖旧标签。
+锁键生成前会检查 OutputDirectory 及其所有已存在祖先；只要发现 junction、symlink 或其他
+reparse point 就拒绝该别名路径，不把别名解析成另一个锁键。staging/backup 输出目录只能在
+精确输出父目录下创建，并以本事务唯一 owner marker、递归 reparse guard 和路径 leaf/parent
+校验作为清理前提；staging 镜像 tag 只有在当前 immutable Image ID 仍等于本事务构建后捕获的
+ID 时才可删除，外部替换、tag 消失或 rm/目录清理失败均固定 `BLOCKED`。
 组包、包验证、Ubuntu预检、加载和运行时验证都会再次校验这些来源字段以及现场实际加载的
 Image ID，任何字段缺失或在线/离线语义冲突均停止。
 

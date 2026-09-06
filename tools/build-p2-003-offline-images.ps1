@@ -182,8 +182,195 @@ function Enter-OfflineImageBuilderLock([string]$Path) {
 # The output-directory lock key is derived from a normalized absolute path so
 # distinct ImageTag values targeting the same output directory serialize while
 # unrelated output directories can proceed in parallel.
+function Assert-OfflinePathHasNoReparse([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { throw 'offline output path is empty' }
+    $full = [IO.Path]::GetFullPath($Path)
+    $probe = $full
+    while ($true) {
+        if (Test-Path -LiteralPath $probe) {
+            $item = Get-Item -LiteralPath $probe -Force -ErrorAction Stop
+            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "refusing output path containing a reparse point: $probe"
+            }
+        }
+        $parent = Split-Path -Parent $probe
+        if ([string]::IsNullOrWhiteSpace($parent) -or
+            $parent.Equals($probe, [StringComparison]::OrdinalIgnoreCase)) {
+            break
+        }
+        $probe = $parent
+    }
+}
+
+function Assert-OfflineOutputTreeSafe([IO.DirectoryInfo]$Directory) {
+    foreach ($entry in $Directory.EnumerateFileSystemInfos()) {
+        if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "refusing to remove reparse point inside output transaction directory: $($entry.FullName)"
+        }
+        if ($entry -is [IO.DirectoryInfo]) {
+            Assert-OfflineOutputTreeSafe $entry
+        }
+    }
+}
+
+function Assert-OfflineTransactionPathAvailable([string]$Path, [string]$ExpectedParent, [string]$ExpectedLeaf) {
+    $full = [IO.Path]::GetFullPath($Path)
+    $parent = [IO.Path]::GetFullPath($ExpectedParent)
+    if ($full.Length -gt 3) { $full = $full.TrimEnd([char[]]@('\', '/')) }
+    if ($parent.Length -gt 3) { $parent = $parent.TrimEnd([char[]]@('\', '/')) }
+    if (-not (Split-Path -Leaf $full).Equals($ExpectedLeaf, [StringComparison]::Ordinal)) {
+        throw "offline output transaction path leaf does not match: $Path"
+    }
+    if (-not (Split-Path -Parent $full).Equals($parent, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "offline output transaction path parent does not match: $Path"
+    }
+    Assert-OfflinePathHasNoReparse $full
+    if (Test-Path -LiteralPath $full) {
+        throw "offline output transaction path collision: $full"
+    }
+}
+
+function Get-OfflineTransactionOwnerMarker([string]$Directory, [string]$TransactionId, [string]$Kind) {
+    $full = [IO.Path]::GetFullPath($Directory)
+    if ($full.Length -gt 3) { $full = $full.TrimEnd([char[]]@('\', '/')) }
+    return "remote-ops-p2-003-output-v1`n$($full.ToLowerInvariant())`n$TransactionId`n$Kind`n"
+}
+
+function New-OfflineTransactionOwnerMarker([string]$Directory, [string]$MarkerName, [string]$TransactionId, [string]$Kind) {
+    Assert-OfflinePathHasNoReparse $Directory
+    $marker = Join-Path $Directory $MarkerName
+    if (Test-Path -LiteralPath $marker) {
+        throw "offline output transaction owner marker collision: $marker"
+    }
+    $encoding = New-Object Text.UTF8Encoding($false)
+    $bytes = $encoding.GetBytes((Get-OfflineTransactionOwnerMarker $Directory $TransactionId $Kind))
+    $handle = $null
+    try {
+        $handle = [IO.File]::Open(
+            $marker,
+            [IO.FileMode]::CreateNew,
+            [IO.FileAccess]::Write,
+            [IO.FileShare]::None)
+        $handle.Write($bytes, 0, $bytes.Length)
+        $handle.Flush()
+    }
+    finally {
+        if ($null -ne $handle) { $handle.Dispose() }
+    }
+}
+
+function Assert-OfflineTransactionDirectorySafe(
+    [string]$Path,
+    [string]$ExpectedParent,
+    [string]$ExpectedLeaf,
+    [string]$MarkerName,
+    [string]$TransactionId,
+    [string]$Kind,
+    [bool]$RequireMarker = $true
+) {
+    $full = [IO.Path]::GetFullPath($Path)
+    $parent = [IO.Path]::GetFullPath($ExpectedParent)
+    if ($full.Length -gt 3) { $full = $full.TrimEnd([char[]]@('\', '/')) }
+    if ($parent.Length -gt 3) { $parent = $parent.TrimEnd([char[]]@('\', '/')) }
+    if (-not (Split-Path -Leaf $full).Equals($ExpectedLeaf, [StringComparison]::Ordinal)) {
+        throw "offline output transaction directory leaf does not match: $Path"
+    }
+    if (-not (Split-Path -Parent $full).Equals($parent, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "offline output transaction directory parent does not match: $Path"
+    }
+    Assert-OfflinePathHasNoReparse $full
+    if (-not (Test-Path -LiteralPath $full)) {
+        throw "offline output transaction directory disappeared: $Path"
+    }
+    $item = Get-Item -LiteralPath $full -Force -ErrorAction Stop
+    if (-not $item.PSIsContainer -or
+        (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        throw "offline output transaction path is not a safe directory: $Path"
+    }
+    if ($RequireMarker) {
+        $marker = Join-Path $full $MarkerName
+        $markerItem = Get-Item -LiteralPath $marker -Force -ErrorAction Stop
+        if ($markerItem.PSIsContainer -or
+            (($markerItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw "offline output transaction owner marker is not a safe file: $marker"
+        }
+        if ([IO.File]::ReadAllText($marker) -ne (Get-OfflineTransactionOwnerMarker $full $TransactionId $Kind)) {
+            throw "offline output transaction owner marker does not match: $Path"
+        }
+    }
+    Assert-OfflineOutputTreeSafe $item
+}
+
+function Remove-OwnedOfflineTransactionDirectory(
+    [string]$Path,
+    [string]$ExpectedParent,
+    [string]$ExpectedLeaf,
+    [string]$MarkerName,
+    [string]$TransactionId,
+    [string]$Kind,
+    [bool]$Owned,
+    [bool]$MarkerCreated = $true
+) {
+    if (-not $Owned) { return }
+    Assert-OfflineTransactionDirectorySafe $Path $ExpectedParent $ExpectedLeaf $MarkerName $TransactionId $Kind -RequireMarker:$MarkerCreated
+    $full = [IO.Path]::GetFullPath($Path)
+    if ($full.Length -gt 3) { $full = $full.TrimEnd([char[]]@('\', '/')) }
+    Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction Stop
+    if (Test-Path -LiteralPath $full) {
+        throw "offline output transaction directory cleanup verification failed: $Path"
+    }
+}
+
+function Remove-TransferredOfflineTransactionMarker(
+    [string]$Directory,
+    [string]$MarkerName,
+    [string]$OwnedDirectory,
+    [string]$TransactionId,
+    [string]$Kind
+) {
+    Assert-OfflinePathHasNoReparse $Directory
+    $marker = Join-Path $Directory $MarkerName
+    $markerItem = Get-Item -LiteralPath $marker -Force -ErrorAction Stop
+    if ($markerItem.PSIsContainer -or
+        (($markerItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        throw "offline output transaction owner marker is not a safe file: $marker"
+    }
+    if ([IO.File]::ReadAllText($marker) -ne (Get-OfflineTransactionOwnerMarker $OwnedDirectory $TransactionId $Kind)) {
+        throw "offline output transaction owner marker changed during transfer: $marker"
+    }
+    Remove-Item -LiteralPath $marker -Force -ErrorAction Stop
+    if (Test-Path -LiteralPath $marker) {
+        throw "offline output transaction owner marker cleanup verification failed: $marker"
+    }
+}
+
+function Restore-OwnedOfflineTransactionDirectory(
+    [string]$Source,
+    [string]$SourceExpectedParent,
+    [string]$SourceExpectedLeaf,
+    [string]$MarkerName,
+    [string]$TransactionId,
+    [string]$Kind,
+    [bool]$MarkerCreated,
+    [string]$Destination
+) {
+    if (Test-Path -LiteralPath $Destination) {
+        throw "refusing to restore transaction directory over an existing path: $Destination"
+    }
+    Assert-OfflineTransactionDirectorySafe $Source $SourceExpectedParent $SourceExpectedLeaf $MarkerName $TransactionId $Kind -RequireMarker:$MarkerCreated
+    Assert-OfflinePathHasNoReparse $Destination
+    Move-Item -LiteralPath $Source -Destination $Destination -ErrorAction Stop
+    if ($MarkerCreated) {
+        Remove-TransferredOfflineTransactionMarker $Destination $MarkerName $Source $TransactionId $Kind
+    }
+    if (Test-Path -LiteralPath $Source) {
+        throw "transaction directory restore source still exists: $Source"
+    }
+}
+
 function Get-OutputDirectoryLockPath([string]$Directory) {
     if ([string]::IsNullOrWhiteSpace($Directory)) { throw 'output directory is empty' }
+    Assert-OfflinePathHasNoReparse $Directory
     $full = [IO.Path]::GetFullPath($Directory)
     $root = [IO.Path]::GetPathRoot($full)
     if ($full.Length -gt $root.Length) { $full = $full.TrimEnd([char[]]@('\', '/')) }
@@ -205,6 +392,34 @@ function Get-ImageInspect([string]$Image) {
     $value = docker image inspect $Image | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or @($value).Count -ne 1) { throw "unable to inspect image: $Image" }
     return @($value)[0]
+}
+
+function Capture-StagingImageId([string]$StageTarget) {
+    $id = [string](Get-ImageInspect $StageTarget).Id
+    if ($id -notmatch '^sha256:[0-9a-fA-F]{64}$') {
+        throw "staging image did not expose a full immutable image ID: $StageTarget"
+    }
+    return $id.ToLowerInvariant()
+}
+
+function Remove-OwnedStageImage([string]$StageTarget, [string]$ExpectedId) {
+    $currentId = Get-OptionalImageId $StageTarget
+    if ($null -eq $currentId) {
+        if (-not [string]::IsNullOrWhiteSpace($ExpectedId)) {
+            throw "staging image tag disappeared before cleanup: $StageTarget (expected staging image ID $ExpectedId)"
+        }
+        return
+    }
+    if ([string]::IsNullOrWhiteSpace($ExpectedId)) {
+        throw "refusing to remove staging image tag without an expected staging image ID: $StageTarget"
+    }
+    if ($currentId -ne $ExpectedId) {
+        throw "refusing to remove externally changed staging image tag: $StageTarget (expected $ExpectedId, actual $currentId)"
+    }
+    Run 'docker' @('image', 'rm', $StageTarget) | Out-Null
+    if ($null -ne (Get-OptionalImageId $StageTarget)) {
+        throw "staging image tag cleanup verification failed: $StageTarget"
+    }
 }
 
 function Resolve-Baseline([string]$Image, [string]$TargetImage) {
@@ -525,6 +740,14 @@ $outParent = Split-Path -Parent $out
 $outLeaf = Split-Path -Leaf $out
 $stagingOut = Join-Path $outParent (".$outLeaf.stage-$transactionId")
 $backupOut = Join-Path $outParent (".$outLeaf.backup-$transactionId")
+# The staging output owner marker is removed only after a successful transfer
+# into the requested output directory.
+$stagingOutMarkerName = ".remote-ops-p2-003-owner-$transactionId"
+# The backup output owner marker protects the moved pre-existing output until
+# it is restored or safely discarded after publication.
+$backupOutMarkerName = ".remote-ops-p2-003-owner-$transactionId"
+$stagingOutLeaf = Split-Path -Leaf $stagingOut
+$backupOutLeaf = Split-Path -Leaf $backupOut
 $buildMode = 'online'
 $apiBaseline = $null
 $gatewayBaseline = $null
@@ -546,6 +769,10 @@ $outputPublished = $false
 $success = $false
 $primaryError = $null
 $cleanupFailures = New-Object System.Collections.ArrayList
+$stagingOutOwned = $false
+$stagingOutMarkerCreated = $false
+$backupOutOwned = $false
+$backupOutMarkerCreated = $false
 try {
     $builderLock = Enter-OfflineImageBuilderLock $builderLockPath
     $builderLockOwned = $true
@@ -553,8 +780,19 @@ try {
     foreach ($target in $finalTargets) {
         Assert-TargetTagAbsent $target
     }
+    Assert-TargetTagAbsent $apiStageTarget
+    Assert-TargetTagAbsent $gatewayStageTarget
+    if ($IncludeFrontend) { Assert-TargetTagAbsent $frontendStageTarget }
     New-Item -ItemType Directory -Force -Path $outParent | Out-Null
-    New-Item -ItemType Directory -Path $stagingOut | Out-Null
+    Assert-OfflinePathHasNoReparse $outParent
+    Assert-OfflineTransactionPathAvailable $stagingOut $outParent $stagingOutLeaf
+    Assert-OfflineTransactionPathAvailable $backupOut $outParent $backupOutLeaf
+    New-Item -ItemType Directory -Path $stagingOut -ErrorAction Stop | Out-Null
+    $stagingOutOwned = $true
+    Assert-OfflineTransactionDirectorySafe $stagingOut $outParent $stagingOutLeaf $stagingOutMarkerName $transactionId 'staging' -RequireMarker:$false
+    New-OfflineTransactionOwnerMarker $stagingOut $stagingOutMarkerName $transactionId 'staging'
+    $stagingOutMarkerCreated = $true
+    Assert-OfflineTransactionDirectorySafe $stagingOut $outParent $stagingOutLeaf $stagingOutMarkerName $transactionId 'staging'
     if ($IncludeFrontend) { Ensure-FrontendBaseImage }
     if ($OfflineRebase) {
         $buildMode = 'offline-rebase'
@@ -566,11 +804,13 @@ try {
             '/usr/local/bin/remote-ops-app-entrypoint' 'remote-ops-platform-backend' `
             'backend-source-manifest.json' $transactionId `
             'deploy/p2-003/scripts/runtime-env.sh' '/usr/local/bin/remote-ops-runtime-env'
+        $apiNewId = Capture-StagingImageId $apiStageTarget
         Invoke-TestFailure 'before-gateway-build'
         New-RebasedImageFromContainer $gatewayStageTarget $gatewayBaseline $temporary.context 'gateway' `
             'remote_ops_guacamole_gateway-*.whl' 'deploy/p2-003/scripts/gateway-entrypoint.sh' `
             '/usr/local/bin/remote-ops-gateway-entrypoint' 'remote-ops-guacamole-gateway' `
             'gateway-source-manifest.json' $transactionId
+        $gatewayNewId = Capture-StagingImageId $gatewayStageTarget
         Invoke-TestFailure 'during-validation'
         Assert-RebasedImage $apiStageTarget $apiBaseline '/workspace/backend' '/usr/local/share/remote-ops/backend-source-manifest.json' '/usr/local/bin/remote-ops-app-entrypoint' 'remote-ops-platform-backend' '/usr/local/bin/remote-ops-runtime-env'
         Assert-RebasedImage $gatewayStageTarget $gatewayBaseline '/workspace/gateway' '/usr/local/share/remote-ops/gateway-source-manifest.json' '/usr/local/bin/remote-ops-gateway-entrypoint' 'remote-ops-guacamole-gateway'
@@ -580,8 +820,10 @@ try {
         $temporary = New-P2FrozenSourceContext -Repository $repo -SourceCommit $SourceCommit
         $contextRoot = $temporary.context
         Run 'docker' @('buildx','build','--platform','linux/amd64','--file',(Join-Path $contextRoot 'deploy/p2-003/Dockerfile.app'),'--build-arg',"SOURCE_COMMIT=$SourceCommit",'--tag',$apiStageTarget,'--load',$contextRoot)
+        $apiNewId = Capture-StagingImageId $apiStageTarget
         Invoke-TestFailure 'before-gateway-build'
         Run 'docker' @('buildx','build','--platform','linux/amd64','--file',(Join-Path $contextRoot 'deploy/p2-003/Dockerfile.gateway'),'--build-arg',"SOURCE_COMMIT=$SourceCommit",'--tag',$gatewayStageTarget,'--load',$contextRoot)
+        $gatewayNewId = Capture-StagingImageId $gatewayStageTarget
         Invoke-TestFailure 'during-validation'
         if ($IncludeFrontend) { Build-FrontendAssets $contextRoot }
     }
@@ -589,12 +831,10 @@ try {
     if ($IncludeFrontend) {
         $frontendContext = Join-Path $temporary.context 'frontend'
         Run 'docker' @('buildx','build','--platform','linux/amd64','--file',(Join-Path $frontendContext 'Dockerfile'),'--build-arg',"SOURCE_COMMIT=$SourceCommit",'--build-arg','BUILD_MODE=online','--tag',$frontendStageTarget,'--load',$frontendContext)
+        $frontendNewId = Capture-StagingImageId $frontendStageTarget
         Invoke-TestFailure 'after-frontend-build'
     }
 
-    $apiNewId = [string](Get-ImageInspect $apiStageTarget).Id
-    $gatewayNewId = [string](Get-ImageInspect $gatewayStageTarget).Id
-    if ($IncludeFrontend) { $frontendNewId = [string](Get-ImageInspect $frontendStageTarget).Id }
     $stageImages = @($apiStageTarget, $gatewayStageTarget)
     if ($IncludeFrontend) { $stageImages += $frontendStageTarget }
     foreach ($stageImage in $stageImages) {
@@ -744,20 +984,47 @@ try {
     }
 
     try {
-        if (Test-Path -LiteralPath $out) { Move-Item -LiteralPath $out -Destination $backupOut }
-        Move-Item -LiteralPath $stagingOut -Destination $out
+        if (Test-Path -LiteralPath $out) {
+            Assert-OfflinePathHasNoReparse $out
+            $existingOutput = Get-Item -LiteralPath $out -Force -ErrorAction Stop
+            if (-not $existingOutput.PSIsContainer -or
+                (($existingOutput.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                throw "existing output directory is not safe to move: $out"
+            }
+            Assert-OfflineOutputTreeSafe $existingOutput
+            Assert-OfflineTransactionPathAvailable $backupOut $outParent $backupOutLeaf
+            Move-Item -LiteralPath $out -Destination $backupOut -ErrorAction Stop
+            $backupOutOwned = $true
+            try {
+                New-OfflineTransactionOwnerMarker $backupOut $backupOutMarkerName $transactionId 'backup'
+                $backupOutMarkerCreated = $true
+            }
+            catch {
+                throw "backup output owner marker creation failed: $($_.Exception.Message)"
+            }
+        }
+        Assert-OfflineTransactionDirectorySafe $stagingOut $outParent $stagingOutLeaf $stagingOutMarkerName $transactionId 'staging'
+        Move-Item -LiteralPath $stagingOut -Destination $out -ErrorAction Stop
+        $stagingOutOwned = $false
         $outputPublished = $true
+        Remove-TransferredOfflineTransactionMarker $out $stagingOutMarkerName $stagingOut $transactionId 'staging'
     }
     catch {
         $publishError = $_
         try {
-            if (Test-Path -LiteralPath $backupOut -and -not (Test-Path -LiteralPath $out)) {
-                Move-Item -LiteralPath $backupOut -Destination $out
+            if (-not $outputPublished -and $backupOutOwned) {
+                Restore-OwnedOfflineTransactionDirectory $backupOut $outParent $backupOutLeaf `
+                    $backupOutMarkerName $transactionId 'backup' $backupOutMarkerCreated $out
+                $backupOutOwned = $false
             }
         }
         catch {
             Write-Output 'BLOCKED_CODE=OUTPUT_BACKUP_RESTORE_FAILED'
             [void]$cleanupFailures.Add("OUTPUT_BACKUP_RESTORE_FAILED: ${backupOut}: $($_.Exception.Message)")
+        }
+        if ($outputPublished) {
+            Write-Output 'BLOCKED_CODE=OUTPUT_PUBLISHED_MARKER_CLEANUP_FAILED'
+            [void]$cleanupFailures.Add("OUTPUT_PUBLISHED_MARKER_CLEANUP_FAILED: ${out}: $($publishError.Exception.Message)")
         }
         throw $publishError
     }
@@ -766,8 +1033,10 @@ try {
     # a controlled rollback instead of being removed by the failure path.
     $success = $true
     try {
-        if (Test-Path -LiteralPath $backupOut) {
-            Remove-Item -LiteralPath $backupOut -Recurse -Force
+        if ($backupOutOwned) {
+            Remove-OwnedOfflineTransactionDirectory $backupOut $outParent $backupOutLeaf `
+                $backupOutMarkerName $transactionId 'backup' $true $backupOutMarkerCreated
+            $backupOutOwned = $false
         }
     }
     catch {
@@ -801,20 +1070,25 @@ finally {
             [void]$cleanupFailures.Add("FRONTEND_TARGET_ROLLBACK_FAILED: $($_.Exception.Message)")
         }
     }
-    $stageImages = @($apiStageTarget, $gatewayStageTarget)
-    if ($IncludeFrontend) { $stageImages += $frontendStageTarget }
+    $stageImages = @(
+        [pscustomobject]@{ target = $apiStageTarget; expectedId = $apiNewId },
+        [pscustomobject]@{ target = $gatewayStageTarget; expectedId = $gatewayNewId }
+    )
+    if ($IncludeFrontend) { $stageImages += [pscustomobject]@{ target = $frontendStageTarget; expectedId = $frontendNewId } }
     foreach ($stageImage in $stageImages) {
         try {
-            if (Test-ImagePresent $stageImage) { Run 'docker' @('image', 'rm', $stageImage) | Out-Null }
+            Remove-OwnedStageImage $stageImage.target $stageImage.expectedId
         }
         catch {
             Write-Output 'BLOCKED_CODE=STAGING_IMAGE_CLEANUP_FAILED'
-            [void]$cleanupFailures.Add("STAGING_IMAGE_CLEANUP_FAILED: ${stageImage}: $($_.Exception.Message)")
+            [void]$cleanupFailures.Add("STAGING_IMAGE_CLEANUP_FAILED: $($stageImage.target): $($_.Exception.Message)")
         }
     }
     try {
-        if (-not $outputPublished -and (Test-Path -LiteralPath $stagingOut)) {
-            Remove-Item -LiteralPath $stagingOut -Recurse -Force
+        if ($stagingOutOwned) {
+            Remove-OwnedOfflineTransactionDirectory $stagingOut $outParent $stagingOutLeaf `
+                $stagingOutMarkerName $transactionId 'staging' $true $stagingOutMarkerCreated
+            $stagingOutOwned = $false
         }
     }
     catch {
@@ -822,8 +1096,10 @@ finally {
         [void]$cleanupFailures.Add("STAGING_OUTPUT_CLEANUP_FAILED: ${stagingOut}: $($_.Exception.Message)")
     }
     try {
-        if (-not $outputPublished -and (Test-Path -LiteralPath $backupOut) -and -not (Test-Path -LiteralPath $out)) {
-            Move-Item -LiteralPath $backupOut -Destination $out
+        if (-not $outputPublished -and $backupOutOwned) {
+            Restore-OwnedOfflineTransactionDirectory $backupOut $outParent $backupOutLeaf `
+                $backupOutMarkerName $transactionId 'backup' $backupOutMarkerCreated $out
+            $backupOutOwned = $false
         }
     }
     catch {

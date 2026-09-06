@@ -45,6 +45,32 @@ function Get-P2FrozenSourceOwnerMarker([string]$Root) {
     return "p2-frozen-source-context-v1`n$($fullRoot.ToLowerInvariant())`n"
 }
 
+function Assert-P2FrozenSourceDirectorySafe([string]$Path, [string]$Description) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if (-not $item.PSIsContainer -or
+        (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        throw "frozen source $Description is not a safe directory: $Path"
+    }
+}
+
+function Write-P2FrozenSourceOwnerMarker([string]$Path, [string]$Root) {
+    $encoding = New-Object Text.UTF8Encoding($false)
+    $bytes = $encoding.GetBytes((Get-P2FrozenSourceOwnerMarker $Root))
+    $handle = $null
+    try {
+        $handle = [IO.File]::Open(
+            $Path,
+            [IO.FileMode]::CreateNew,
+            [IO.FileAccess]::Write,
+            [IO.FileShare]::None)
+        $handle.Write($bytes, 0, $bytes.Length)
+        $handle.Flush()
+    }
+    finally {
+        if ($null -ne $handle) { $handle.Dispose() }
+    }
+}
+
 function Assert-P2FrozenSourceTreeSafe([IO.DirectoryInfo]$Directory) {
     foreach ($entry in $Directory.EnumerateFileSystemInfos()) {
         if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
@@ -125,27 +151,24 @@ function New-P2FrozenSourceContext {
         }
         New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
         $rootCreated = $true
-        $rootItem = Get-Item -LiteralPath $root -Force -ErrorAction Stop
-        if (-not $rootItem.PSIsContainer -or
-            (($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
-            throw "frozen source context root is not a safe directory: $root"
-        }
-        New-Item -ItemType File -Path $marker -ErrorAction Stop | Out-Null
-        [IO.File]::WriteAllText($marker, (Get-P2FrozenSourceOwnerMarker $root), (New-Object Text.UTF8Encoding($false)))
+        Assert-P2FrozenSourceDirectorySafe $root 'context root'
+        Write-P2FrozenSourceOwnerMarker $marker $root
         $markerCreated = $true
+        Assert-P2FrozenSourceDirectorySafe $root 'context root after owner marker creation'
         New-Item -ItemType Directory -Path $context -ErrorAction Stop | Out-Null
         $contextCreated = $true
-        $contextItem = Get-Item -LiteralPath $context -Force -ErrorAction Stop
-        if (-not $contextItem.PSIsContainer -or
-            (($contextItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
-            throw "frozen source context directory is not safe: $context"
-        }
+        Assert-P2FrozenSourceDirectorySafe $root 'context root after context creation'
+        Assert-P2FrozenSourceDirectorySafe $context 'context directory'
         git -C $Repository archive --format=zip "--output=$archive" $SourceCommit
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $archive -PathType Leaf)) {
             throw 'unable to create frozen source archive'
         }
         $archiveCreated = $true
+        Assert-P2FrozenSourceDirectorySafe $root 'context root before expansion'
+        Assert-P2FrozenSourceDirectorySafe $context 'context directory before expansion'
         Expand-Archive -LiteralPath $archive -DestinationPath $context -ErrorAction Stop
+        Assert-P2FrozenSourceDirectorySafe $root 'context root after expansion'
+        Assert-P2FrozenSourceDirectorySafe $context 'context directory after expansion'
         $result = [pscustomobject]@{ root = $root; context = $context }
         $ownershipTransferred = $true
     }

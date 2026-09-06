@@ -26,6 +26,9 @@ Require-Text $builderText "'start', `$containerId" 'offline rebase start is not 
 Require-Text $builderText "'exec', `$containerId" 'offline rebase exec is not bound to the created container ID'
 Require-Text $builderText "'container', 'rm', '-f', `$containerId" 'offline rebase cleanup is not bound to the created container ID'
 if ($builderText.Contains('docker container rm -f $container')) { throw 'offline rebase cleanup can target a replacement container with the same name' }
+Require-Text $builderText 'function Remove-OwnedStageImage' 'offline rebase staging image cleanup helper is missing'
+Require-Text $builderText 'expected staging image ID' 'offline rebase staging image cleanup is not bound to an immutable image ID'
+Require-Text $builderText 'refusing to remove externally changed staging image tag' 'offline rebase staging image replacement is not fail-closed'
 Require-Text $builderText "'commit', '--pause=true'" 'offline rebase does not commit the controlled container filesystem'
 Require-Text $builderText 'Assert-CommittedConfig' 'container commit runtime configuration equivalence is not checked'
 Require-Text $builderText 'ConvertTo-P2CanonicalJson $expectedEntrypoint' 'entrypoint comparison does not preserve JSON array structure'
