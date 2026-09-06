@@ -95,6 +95,11 @@ $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('remote-ops-provenance-' + [gu
 New-Item -ItemType Directory -Path $tempRoot | Out-Null
 try {
     $shellValidator = (Join-Path $repo 'deploy/p2-003/scripts/validate-image-provenance.sh').Replace('\', '/')
+    $shellValidatorText = Get-Content -Raw -LiteralPath (Join-Path $repo 'deploy/p2-003/scripts/validate-image-provenance.sh')
+    if (-not $shellValidatorText.Contains('actual_archive_sha') -or
+        -not $shellValidatorText.Contains('loaded image archive SHA-256 differs from Manifest')) {
+        throw 'loaded image provenance gate does not bind the archive SHA to its Manifest entry'
+    }
     $manifest = Join-Path $tempRoot 'MANIFEST.json'
     [IO.File]::WriteAllText($manifest, (($offline | ConvertTo-Json -Depth 5).Replace("`r`n", "`n") + "`n"), (New-Object Text.UTF8Encoding($false)))
     $gitBash = 'C:\Program Files\Git\bin\bash.exe'

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Set the single RepoTag in a Docker archive without loading/publishing it."""
+"""Set a Docker archive's legacy and OCI references without loading it."""
 
 from __future__ import annotations
 
@@ -22,10 +22,12 @@ TAG = re.compile(r"^remote-ops/(?:api|gateway|frontend):[A-Za-z0-9._-]+$")
 def rewrite(archive: Path, tag: str) -> None:
     if not TAG.fullmatch(tag):
         raise RuntimeError("target image tag is outside the controlled business images")
+    repository, image_tag = tag.rsplit(":", 1)
     fd, temporary_name = tempfile.mkstemp(prefix=f".{archive.name}.", dir=archive.parent)
     os.close(fd)
     temporary = Path(temporary_name)
     manifest_count = 0
+    index_count = 0
     try:
         with tarfile.open(archive, "r:") as source, tarfile.open(temporary, "w:") as target:
             for member in source:
@@ -47,9 +49,45 @@ def rewrite(archive: Path, tag: str) -> None:
                     data = json.dumps(document, separators=(",", ":")).encode("utf-8")
                     member.size = len(data)
                     payload = io.BytesIO(data)
+                elif member.name == "index.json":
+                    index_count += 1
+                    if payload is None:
+                        raise RuntimeError("Docker archive index is not a regular file")
+                    document = json.loads(payload.read().decode("utf-8"))
+                    if (
+                        not isinstance(document, dict)
+                        or document.get("schemaVersion") != 2
+                        or document.get("mediaType")
+                        != "application/vnd.oci.image.index.v1+json"
+                    ):
+                        raise RuntimeError("Docker archive OCI index is invalid")
+                    descriptors = document.get("manifests")
+                    if not isinstance(descriptors, list) or len(descriptors) != 1:
+                        raise RuntimeError("Docker archive OCI index must contain exactly one image")
+                    descriptor = descriptors[0]
+                    if not isinstance(descriptor, dict):
+                        raise RuntimeError("Docker archive OCI image descriptor is invalid")
+                    annotations = descriptor.get("annotations")
+                    if annotations is not None and not isinstance(annotations, dict):
+                        raise RuntimeError("Docker archive OCI image annotations are invalid")
+                    annotations = dict(annotations or {})
+                    if "io.containerd.image.name" in annotations or "org.opencontainers.image.ref.name" in annotations:
+                        raise RuntimeError("Docker archive unexpectedly already contains a tag")
+                    annotations.update(
+                        {
+                            "io.containerd.image.name": f"docker.io/{repository}:{image_tag}",
+                            "org.opencontainers.image.ref.name": image_tag,
+                        }
+                    )
+                    descriptor["annotations"] = annotations
+                    data = json.dumps(document, separators=(",", ":")).encode("utf-8")
+                    member.size = len(data)
+                    payload = io.BytesIO(data)
                 target.addfile(member, payload)
         if manifest_count != 1:
             raise RuntimeError("Docker archive manifest count is not exactly one")
+        if index_count != 1:
+            raise RuntimeError("Docker archive OCI index count is not exactly one")
         os.replace(temporary, archive)
     finally:
         temporary.unlink(missing_ok=True)

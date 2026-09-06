@@ -23,7 +23,13 @@ empty_baseline() {
 }
 
 validate_loaded_image() {
-  local image="$1" actual_id actual_arch actual_os actual_revision actual_mode actual_baseline_id actual_baseline_revision actual_baseline_reference
+  local image="$1" archive_path actual_archive_sha actual_id actual_arch actual_os actual_revision actual_mode actual_baseline_id actual_baseline_revision actual_baseline_reference
+  archive_path="$(dirname "$manifest")/${entry[archive]}"
+  [[ -r "$archive_path" ]] || fail "loaded image archive is missing: $image"
+  if ! actual_archive_sha="$(sha256sum "$archive_path" | awk '{print $1}')"; then
+    fail "loaded image archive hash is unavailable: $image"
+  fi
+  [[ "$actual_archive_sha" == "${entry[sha256]}" ]] || fail "loaded image archive SHA-256 differs from Manifest: $image"
   actual_id="$(docker image inspect -f '{{.Id}}' "$image")" || fail "loaded image is missing: $image"
   actual_arch="$(docker image inspect -f '{{.Architecture}}' "$image")" || fail "loaded image architecture unavailable: $image"
   actual_os="$(docker image inspect -f '{{.Os}}' "$image")" || fail "loaded image OS unavailable: $image"

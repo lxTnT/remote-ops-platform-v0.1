@@ -9,13 +9,17 @@ $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $builder = Join-Path $PSScriptRoot 'build-p2-003-offline-images.ps1'
 $builderText = Get-Content -Raw -LiteralPath $builder
+$rewriterText = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'rewrite-docker-archive-tag.py')
 $manifestFailureIndex = $builderText.IndexOf("Invoke-TestFailure 'during-manifest'")
 $apiPublishIndex = $builderText.IndexOf("Run 'docker' @('image', 'tag', `$apiStageTarget, `$apiTarget)")
 if ($manifestFailureIndex -lt 0 -or $apiPublishIndex -lt 0 -or $apiPublishIndex -lt $manifestFailureIndex) {
     throw 'stable target tags are published before save/Manifest completion'
 }
 if (-not $builderText.Contains("[pscustomobject]@{ source = `$apiNewId; image = `$apiTarget; untagged = `$true }") -or
-    -not $builderText.Contains('rewrite-docker-archive-tag.py')) {
+    -not $builderText.Contains('rewrite-docker-archive-tag.py') -or
+    -not $rewriterText.Contains('io.containerd.image.name') -or
+    -not $rewriterText.Contains('org.opencontainers.image.ref.name') -or
+    -not $rewriterText.Contains('index_count')) {
     throw 'custom TARs are not saved from immutable untagged stage image IDs'
 }
 foreach ($point in @('image save', 'Manifest generation')) {

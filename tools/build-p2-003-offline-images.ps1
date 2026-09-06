@@ -495,6 +495,10 @@ try {
         $archivePath = Join-Path $stagingOut "$safe-linux-amd64.tar"
         Run 'docker' @('save','--output',$archivePath,$plan.source)
         if ($plan.untagged) {
+            # Image-ID saves intentionally avoid inheriting any developer tag.
+            # Docker 29 emits an OCI index as well as manifest.json; the
+            # rewriter binds the final RepoTag into both references before the
+            # archive is recorded in the Manifest.
             Run 'python' @((Join-Path $repo 'tools/rewrite-docker-archive-tag.py'), '--archive', $archivePath, '--tag', $plan.image) | Out-Null
         }
         $saveIndex += 1
