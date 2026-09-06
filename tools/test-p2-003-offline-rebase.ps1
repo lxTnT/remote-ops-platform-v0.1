@@ -5,6 +5,7 @@ $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $builder = Join-Path $repo 'tools/build-p2-003-offline-images.ps1'
 $builderText = Get-Content -Raw -LiteralPath $builder
+$transactionText = Get-Content -Raw -LiteralPath (Join-Path $repo 'tools/test-p2-003-offline-transaction.ps1')
 $rewriterText = Get-Content -Raw -LiteralPath (Join-Path $repo 'tools/rewrite-docker-archive-tag.py')
 $verifierText = Get-Content -Raw -LiteralPath (Join-Path $repo 'deploy/p2-003/scripts/verify-offline-rebase.py')
 
@@ -24,6 +25,16 @@ Require-Text $builderText 'Assert-CommittedConfig' 'container commit runtime con
 Require-Text $builderText 'ConvertTo-P2CanonicalJson $expectedEntrypoint' 'entrypoint comparison does not preserve JSON array structure'
 Require-Text $builderText 'revision is not a commit in this repository' 'baseline revision Git membership is not checked'
 Require-Text $builderText 'Restore-TargetTag' 'target tag rollback contract is missing'
+Require-Text $builderText 'Assert-TargetTagAbsent' 'final target tag absence preflight is missing'
+Require-Text $builderText 'stable target tag already exists' 'existing stable target tag is not rejected'
+Require-Text $builderText 'if ($IncludeFrontend) { $finalTargets += $frontendTarget }' 'Frontend final tag is not covered by the absence preflight'
+Require-Text $builderText 'Assert-TargetTagAbsent $apiTarget' 'API final tag is not checked before publication'
+Require-Text $builderText 'Assert-TargetTagAbsent $gatewayTarget' 'Gateway final tag is not checked before publication'
+if ($builderText.IndexOf('foreach ($target in $finalTargets)') -gt $builderText.IndexOf('New-Item -ItemType Directory -Path $stagingOut')) {
+    throw 'final target absence preflight occurs after staging creation'
+}
+Require-Text $transactionText 'Remove-OwnedDockerTag' 'transaction cleanup does not track owned tag removal'
+Require-Text $transactionText 'BLOCKED_CODE=DOCKER_IMAGE_RM_FAILED' 'transaction tag cleanup failure is not a blocking result'
 Require-Text $builderText '.stage-' 'transaction-exclusive output staging is missing'
 Require-Text $builderText "'offline-rebase'" 'offline build mode is not recorded'
 Require-Text $builderText "revision -notmatch '^[0-9a-fA-F]{40}$'" 'baseline revision is not fail-closed'
@@ -83,6 +94,34 @@ $fakeJson = '[{"Id":"sha256:' + $fakeId + '","Architecture":"amd64","Os":"linux"
 $oldPath = $env:PATH
 try {
     $env:PATH = "$tempRoot;$oldPath"
+    $collisionOutput = Join-Path $tempRoot 'collision-output'
+    $collisionArgs = @(
+        '-ImageTag', 'p2-003-negative-test',
+        '-OutputDirectory', $collisionOutput
+    )
+    $collisionBefore = ((& docker image inspect 'remote-ops/api:p2-003-negative-test' | ConvertFrom-Json).Id).ToLowerInvariant()
+    $collisionPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $collisionResult = (& powershell -NoProfile -ExecutionPolicy Bypass -File $builder @collisionArgs 2>&1 | Out-String)
+        $collisionExitCode = $LASTEXITCODE
+    }
+    finally { $ErrorActionPreference = $collisionPreference }
+    if ($collisionExitCode -eq 0 -or -not $collisionResult.Contains('stable target tag already exists')) {
+        throw 'existing stable target tag was not rejected before build/staging'
+    }
+    if (Test-Path -LiteralPath $collisionOutput) {
+        throw 'existing stable target collision created an output directory'
+    }
+    $collisionAfter = ((& docker image inspect 'remote-ops/api:p2-003-negative-test' | ConvertFrom-Json).Id).ToLowerInvariant()
+    if ($collisionAfter -ne $collisionBefore) { throw 'existing stable target tag changed after collision rejection' }
+    Write-Output 'NEGATIVE_EXISTING_STABLE_TAG=PASS'
+
+    function Write-FakeDocker([string]$Json) {
+        $script = "@echo off`r`nif /I `"%~1`"==`"image`" if /I `"%~2`"==`"inspect`" (`r`n  if /I `"%~3`"==`"fake-api:baseline`" goto success`r`n  if /I `"%~3`"==`"fake-gateway:baseline`" goto success`r`n  echo Error response from daemon: No such image: %~3 1>&2`r`n  exit /b 1`r`n)`r`n:success`r`necho $Json`r`nexit /b 0`r`n"
+        [IO.File]::WriteAllText($fakeDocker, $script, [Text.Encoding]::ASCII)
+    }
+    Write-FakeDocker $fakeJson
     Expect-Failure @(
         '-ImageTag', 'p2-003-negative-test', '-OfflineRebase', '-NoPull',
         '-ApiBaselineImage', 'fake-api:baseline',
@@ -92,7 +131,7 @@ try {
 
     $forgedRevision = 'f' * 40
     $fakeJson = '[{"Id":"sha256:' + $fakeId + '","Architecture":"amd64","Os":"linux","RepoDigests":["fake-api@sha256:' + $fakeId + '"],"Config":{"Labels":{"org.opencontainers.image.revision":"' + $forgedRevision + '"}}}]'
-    [IO.File]::WriteAllText($fakeDocker, "@echo off`r`necho $fakeJson`r`nexit /b 0`r`n", [Text.Encoding]::ASCII)
+    Write-FakeDocker $fakeJson
     Expect-Failure @(
         '-ImageTag', 'p2-003-negative-test', '-OfflineRebase', '-NoPull',
         '-ApiBaselineImage', 'fake-api:baseline',

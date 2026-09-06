@@ -81,6 +81,10 @@ ID; the config descriptor digest is a separate blob identity and must match
 `manifest.json` `Config`, not be substituted for the root image ID. `load-images` loads these archives
 directly and validates the final tag, Image ID, `linux/amd64`, revision,
 build mode and archive SHA. No manual `docker tag`, pull or build is allowed.
+Before staging or building, the Windows builder rejects an existing final API,
+Gateway, or optional Frontend tag; it repeats absent/unchanged checks directly
+before publication. Failure cleanup removes only tags and directories owned by
+the current transaction and never re-tags an older image.
 In loaded mode, a custom image must expose the final RepoTag; a developer
 daemon may retain only its revision-suffixed source alias, while any other
 alias (including an old release tag) is rejected. A clean company daemon has

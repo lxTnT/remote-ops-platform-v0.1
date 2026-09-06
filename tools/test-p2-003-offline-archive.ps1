@@ -19,9 +19,25 @@ function Invoke-Native([string]$File, [string[]]$Arguments) {
     return [pscustomobject]@{ Output = $output; ExitCode = $exitCode }
 }
 
+function Get-DockerResourceCode([string]$Output) {
+    if ($Output -match '(?i)out of memory|pagealloc|cannot allocate memory|paging file is too small|resource temporarily unavailable|no space left on device') {
+        return 'DOCKER_RESOURCE_FAILURE'
+    }
+    return $null
+}
+
+function Throw-NativeFailure([string]$Operation, [object]$Result) {
+    $code = Get-DockerResourceCode $Result.Output
+    if ($null -ne $code) {
+        Write-Output "BLOCKED_CODE=$code"
+        throw "$Operation blocked by a Docker resource failure"
+    }
+    throw "$Operation failed"
+}
+
 function Read-DockerInspect([string]$Image) {
     $result = Invoke-Native 'docker' @('image', 'inspect', '-f', '{{json .}}', $Image)
-    if ($result.ExitCode -ne 0) { throw "Docker image inspect failed: $Image`n$($result.Output)" }
+    if ($result.ExitCode -ne 0) { Throw-NativeFailure 'Docker image inspect' $result }
     try { return ($result.Output | ConvertFrom-Json) }
     catch { throw "Docker image inspect returned invalid JSON: $Image" }
 }
@@ -39,6 +55,11 @@ function Get-DockerImageId([string]$Image) {
 function Assert-TagAbsent([string]$Image) {
     $result = Invoke-Native 'docker' @('image', 'inspect', $Image)
     if ($result.ExitCode -eq 0) { throw "isolated target tag already exists: $Image" }
+    $code = Get-DockerResourceCode $result.Output
+    if ($null -ne $code) {
+        Write-Output "BLOCKED_CODE=$code"
+        throw 'isolated target tag preflight blocked by a Docker resource failure'
+    }
     if ($result.Output -notmatch '(?i)no such image|no such object') {
         throw "isolated target tag preflight failed: $Image"
     }
@@ -73,7 +94,7 @@ function Assert-Descriptor([object]$Descriptor, [string]$ExtractRoot, [string]$F
 
 if ($SourceImageId -notmatch '^sha256:[0-9a-fA-F]{64}$') { throw 'SourceImageId must be a full sha256 image ID' }
 $version = Invoke-Native 'docker' @('version', '--format', 'client={{.Client.Version}} server={{.Server.Version}}')
-if ($version.ExitCode -ne 0) { throw "Docker version unavailable`n$($version.Output)" }
+if ($version.ExitCode -ne 0) { Throw-NativeFailure 'Docker version query' $version }
 Write-Output "DOCKER_VERSION=$($version.Output)"
 
 $source = Read-DockerInspect $SourceImageId
@@ -107,20 +128,20 @@ try {
     Assert-TagAbsent $targetTag
 
     $save = Invoke-Native 'docker' @('save', '--output', $archivePath, $SourceImageId)
-    if ($save.ExitCode -ne 0) { throw "docker save by image ID failed`n$($save.Output)" }
+    if ($save.ExitCode -ne 0) { Throw-NativeFailure 'docker save by image ID' $save }
     if (-not (Test-Path -LiteralPath $archivePath -PathType Leaf)) { throw 'docker save did not create an archive' }
 
     $rewrite = Invoke-Native 'python' @($rewriter, '--archive', $archivePath, '--tag', $targetTag)
-    if ($rewrite.ExitCode -ne 0) { throw "archive tag rewrite failed`n$($rewrite.Output)" }
+    if ($rewrite.ExitCode -ne 0) { Throw-NativeFailure 'archive tag rewrite' $rewrite }
 
     $tarList = Invoke-Native 'tar.exe' @('-tf', $archivePath)
-    if ($tarList.ExitCode -ne 0) { throw "archive listing failed`n$($tarList.Output)" }
+    if ($tarList.ExitCode -ne 0) { Throw-NativeFailure 'archive listing' $tarList }
     $members = @($tarList.Output -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim() })
     foreach ($member in $members) {
         if ($member -match '(^/|(^|/)\.\.(?:/|$))') { throw "archive contains an unsafe member path: $member" }
     }
     $extract = Invoke-Native 'tar.exe' @('-xf', $archivePath, '-C', $extractRoot)
-    if ($extract.ExitCode -ne 0) { throw "archive extraction failed`n$($extract.Output)" }
+    if ($extract.ExitCode -ne 0) { Throw-NativeFailure 'archive extraction' $extract }
 
     $legacyPath = Join-Path $extractRoot 'manifest.json'
     $indexPath = Join-Path $extractRoot 'index.json'
@@ -181,9 +202,17 @@ try {
     $load = Invoke-Native 'docker' @('load', '--input', $archivePath)
     Write-Output "NATIVE_LOAD_EXIT=$($load.ExitCode)"
     if ($load.ExitCode -ne 0) {
-        Write-Output 'NATIVE_LOAD_STATUS=FAIL'
-        Write-Output 'NATIVE_LOAD_CODE=DOCKER_LOAD_FAILED'
+        $code = Get-DockerResourceCode $load.Output
+        if ($null -ne $code) {
+            Write-Output 'NATIVE_LOAD_STATUS=BLOCKED'
+            Write-Output "NATIVE_LOAD_CODE=$code"
+        }
+        else {
+            Write-Output 'NATIVE_LOAD_STATUS=FAIL'
+            Write-Output 'NATIVE_LOAD_CODE=DOCKER_LOAD_FAILED'
+        }
         if ((Get-DockerImageId $targetTag) -eq $sourceId) { $targetTagOwned = $true }
+        if ($null -ne $code) { throw 'native docker load blocked by a Docker resource failure' }
         throw 'native docker load failed'
     }
     Write-Output 'NATIVE_LOAD_STATUS=PASS'
@@ -199,13 +228,26 @@ try {
     Write-Output 'CHECK: native-load-final-tag-id-arch-os-revision-mode=PASS'
 }
 finally {
+    $cleanupFailed = $false
     if ($targetTagOwned) {
         $remove = Invoke-Native 'docker' @('image', 'rm', $targetTag)
-        if ($remove.ExitCode -ne 0) { Write-Warning "temporary target tag cleanup failed: $targetTag`n$($remove.Output)" }
+        if ($remove.ExitCode -ne 0) {
+            $code = Get-DockerResourceCode $remove.Output
+            if ($null -ne $code) { Write-Output "BLOCKED_CODE=$code" }
+            else { Write-Output 'BLOCKED_CODE=DOCKER_IMAGE_RM_FAILED' }
+            $cleanupFailed = $true
+        }
         else { Write-Output 'NATIVE_LOAD_TEMP_TAG_CLEANUP=PASS' }
     }
     if ($tempRootCreated -and (Test-Path -LiteralPath $tempRoot)) {
-        Remove-Item -LiteralPath $tempRoot -Recurse -Force
+        try { Remove-Item -LiteralPath $tempRoot -Recurse -Force }
+        catch {
+            Write-Output 'BLOCKED_CODE=TEMP_ROOT_CLEANUP_FAILED'
+            $cleanupFailed = $true
+        }
+    }
+    if ($cleanupFailed) {
+        throw 'BLOCKED archive test cleanup failed'
     }
 }
 

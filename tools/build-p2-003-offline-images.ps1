@@ -96,11 +96,28 @@ function Test-ImagePresent([string]$Image) {
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        & docker image inspect $Image *> $null
+        $output = (& docker image inspect $Image 2>&1 | Out-String).Trim()
         $inspectExitCode = $LASTEXITCODE
     }
     finally { $ErrorActionPreference = $previousPreference }
+    if ($inspectExitCode -ne 0 -and $output -notmatch '(?i)no such image|no such object') {
+        throw "Docker image presence check unavailable: $Image"
+    }
     return ($inspectExitCode -eq 0)
+}
+
+function Assert-TargetTagAbsent([string]$Target) {
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = (& docker image inspect $Target 2>&1 | Out-String).Trim()
+        $inspectExitCode = $LASTEXITCODE
+    }
+    finally { $ErrorActionPreference = $previousPreference }
+    if ($inspectExitCode -eq 0) { throw "stable target tag already exists: $Target" }
+    if ($output -notmatch '(?i)no such image|no such object') {
+        throw 'unable to verify stable target tag is absent'
+    }
 }
 
 function Get-ImageInspect([string]$Image) {
@@ -378,6 +395,11 @@ function Assert-TargetUnchanged([string]$Target, [string]$PreviousId, [string]$P
 $apiTarget = "remote-ops/api:$ImageTag"
 $gatewayTarget = "remote-ops/gateway:$ImageTag"
 $frontendTarget = "remote-ops/frontend:$ImageTag"
+$finalTargets = @($apiTarget, $gatewayTarget)
+if ($IncludeFrontend) { $finalTargets += $frontendTarget }
+foreach ($target in $finalTargets) {
+    Assert-TargetTagAbsent $target
+}
 $transactionId = [guid]::NewGuid().ToString('N')
 $apiStageTarget = "remote-ops/api:p2-003-stage-$transactionId"
 $gatewayStageTarget = "remote-ops/gateway:p2-003-stage-$transactionId"
@@ -392,9 +414,13 @@ $buildMode = 'online'
 $apiBaseline = $null
 $gatewayBaseline = $null
 $temporary = $null
-$apiPreviousId = Get-OptionalImageId $apiTarget
-$gatewayPreviousId = Get-OptionalImageId $gatewayTarget
-$frontendPreviousId = if ($IncludeFrontend) { Get-OptionalImageId $frontendTarget } else { $null }
+# Final tags are an explicit no-clobber boundary.  Keep null previous IDs so
+# any tag that appears after the initial preflight fails the unchanged checks;
+# rollback therefore removes only a tag published by this transaction and
+# never re-tags an older image.
+$apiPreviousId = $null
+$gatewayPreviousId = $null
+$frontendPreviousId = $null
 $apiNewId = $null
 $gatewayNewId = $null
 $frontendNewId = $null
@@ -571,14 +597,25 @@ try {
 
     # Publish stable business tags only after all image saves and provenance
     # artifacts are complete.  Each publication is tracked independently so a
-    # failure between the two tag operations restores only what changed.
+    # failure between the two tag operations restores only what changed.  The
+    # absent/unchanged checks are repeated immediately before each publication
+    # to narrow the daemon race window.
+    Assert-TargetTagAbsent $apiTarget
+    Assert-TargetUnchanged $apiTarget $apiPreviousId 'stable tag publish'
     Run 'docker' @('image', 'tag', $apiStageTarget, $apiTarget) | Out-Null
     $apiTargetPublished = $true
+    if ((Get-OptionalImageId $apiTarget) -ne $apiNewId) { throw "stable API target publish verification failed: $apiTarget" }
+    Assert-TargetTagAbsent $gatewayTarget
+    Assert-TargetUnchanged $gatewayTarget $gatewayPreviousId 'stable tag publish'
     Run 'docker' @('image', 'tag', $gatewayStageTarget, $gatewayTarget) | Out-Null
     $gatewayTargetPublished = $true
+    if ((Get-OptionalImageId $gatewayTarget) -ne $gatewayNewId) { throw "stable Gateway target publish verification failed: $gatewayTarget" }
     if ($IncludeFrontend) {
+        Assert-TargetTagAbsent $frontendTarget
+        Assert-TargetUnchanged $frontendTarget $frontendPreviousId 'stable tag publish'
         Run 'docker' @('image', 'tag', $frontendStageTarget, $frontendTarget) | Out-Null
         $frontendTargetPublished = $true
+        if ((Get-OptionalImageId $frontendTarget) -ne $frontendNewId) { throw "stable Frontend target publish verification failed: $frontendTarget" }
     }
 
     if (Test-Path -LiteralPath $out) { Move-Item -LiteralPath $out -Destination $backupOut }
