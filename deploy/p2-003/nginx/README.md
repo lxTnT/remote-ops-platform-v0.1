@@ -64,9 +64,21 @@ this template or an evidence file.
 - `/api/` — API operations used by the test aid; no bearer token is accepted
   from a URL.
 - `/v1/browser/` — fixed Gateway redeem and cookie-only handoff routes.
-- `/guacamole/` — Guacamole including WebSocket tunnel upgrade.
+- `/guacamole/` — Guacamole including WebSocket tunnel upgrade. This
+  location explicitly sets `client_max_body_size 0` because ADR-0066 accepts
+  no platform single-file or lease quota. The server-level `client_max_body_size 1m`
+  remains the bounded default for `/api/`, `/p2-003e/`, `/v1/browser/` and
+  frontend requests; do not move the zero limit to `server` scope.
 - `/` and SPA deep links — formal Vue frontend; fallback is handled only by
   the frontend container.
 
 No other path is a supported browser entry. Do not browse directly to a ticket
 or create arbitrary Gateway proxy URLs.
+
+The `client_max_body_size 0` setting only removes the RemoteOps Nginx
+single-file limit for the controlled Guacamole proxy location. An outer enterprise proxy
+may still impose its own request-size limit and return 413
+before this Nginx is reached; that response is outside this template and has
+no Guacamole application audit. Do not attribute an outer-proxy 413 to the
+RemoteOps Nginx configuration or promise a change to the upstream Guacamole
+UI message.

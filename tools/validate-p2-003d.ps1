@@ -467,11 +467,23 @@ $nginxTemplate = Join-Path $deployDir 'nginx\remote-ops-p2-003.conf.template'
 $nginxReadme = Join-Path $deployDir 'nginx\README.md'
 if (-not (Test-Path -LiteralPath $nginxTemplate) -or -not (Test-Path -LiteralPath $nginxReadme)) { Fail 'P2-003F Nginx template or instructions are missing' }
 $nginxText = Get-Content -Raw -LiteralPath $nginxTemplate
+$nginxReadmeText = Get-Content -Raw -LiteralPath $nginxReadme
 foreach ($location in @('/api/', '/v1/browser/', '/guacamole/', '/p2-003e/')) {
     if ($nginxText -notmatch [regex]::Escape($location)) { Fail "Nginx template is missing controlled location: $location" }
 }
 foreach ($contract in @('proxy_ssl_verify on', 'proxy_set_header Upgrade', 'proxy_set_header Connection', '__REMOTE_OPS_BROWSER_TLS_CERT_FILE__', '__REMOTE_OPS_BROWSER_TLS_KEY_FILE__', '__REMOTE_OPS_INTERNAL_CA_FILE__')) {
     if ($nginxText -notmatch [regex]::Escape($contract)) { Fail "Nginx template is missing required TLS or WebSocket contract: $contract" }
+}
+$nginxServerPrefix = [regex]::Match($nginxText, '(?ms)^server \{.*?(?=^\s*location = /api/health)').Value
+$nginxGuacamoleLocation = [regex]::Match($nginxText, '(?ms)^\s*location \^~ /guacamole/ \{.*?(?=^\s*# Formal Vue frontend)').Value
+if ($nginxServerPrefix -notmatch '(?m)^\s+client_max_body_size 1m;\s*$') { Fail 'Nginx server must retain the bounded 1m default' }
+if ($nginxServerPrefix -match '(?m)^\s+client_max_body_size 0;\s*$') { Fail 'Nginx unlimited body size must not be configured at server scope' }
+if ([string]::IsNullOrWhiteSpace($nginxGuacamoleLocation) -or
+    [regex]::Matches($nginxGuacamoleLocation, '(?m)^\s+client_max_body_size 0;\s*$').Count -ne 1) {
+    Fail 'Guacamole proxy location must explicitly disable only its product single-file body limit'
+}
+foreach ($nginxReadmeContract in @('client_max_body_size 0', 'client_max_body_size 1m', 'no platform single-file or lease quota', 'outer enterprise proxy')) {
+    if ($nginxReadmeText -notmatch [regex]::Escape($nginxReadmeContract)) { Fail "Nginx instructions are missing body-size boundary: $nginxReadmeContract" }
 }
 
 $gatewayMain = Get-Content -Raw -LiteralPath (Join-Path $scriptRoot '..\gateway\app\main.py')

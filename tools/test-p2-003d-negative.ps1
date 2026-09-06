@@ -67,6 +67,20 @@ try {
         }
     }
 
+    $nginxCase = Join-Path $composeRoot 'nginx\remote-ops-p2-003.conf.template'
+    $nginxText = [IO.File]::ReadAllText($nginxCase)
+    function Assert-NginxValidatorFails([string]$Name, [string]$NginxText) {
+        [IO.File]::WriteAllText($nginxCase, $NginxText, (New-Object Text.UTF8Encoding($false)))
+        & $validator -ComposeFile $composeCase -EnvFile $envCase -RuntimeResultsDirectory $runtimeCase *> $null
+        if ($LASTEXITCODE -eq 0) {
+            throw "negative Nginx body-size topology unexpectedly passed: $Name"
+        }
+    }
+    Assert-NginxValidatorFails 'Guacamole location missing unlimited override' (
+        $nginxText -replace '(?m)^\s+client_max_body_size 0;\s*\r?\n', '')
+    Assert-NginxValidatorFails 'unlimited body size moved to server scope' (
+        $nginxText.Replace('client_max_body_size 1m;', 'client_max_body_size 0;'))
+
     $composeText = [IO.File]::ReadAllText($composeCase)
     $apiProxmoxPriorityPattern = '(?ms)(^  api:\r?\n.*?^      api-ingress:\r?\n        gw_priority: 0\r?\n)(^      proxmox-egress:\r?\n        gw_priority: 100\r?\n)'
     $apiWithoutProxmox = [regex]::Replace(
@@ -101,7 +115,7 @@ try {
     Assert-StaticValidatorFails 'proxmox-egress ICC enabled' (
         Replace-ProxmoxBlock $composeText ($proxmoxBlock.Replace('enable_icc: "false"', 'enable_icc: "true"')))
     Write-Output 'RESULT: PASS'
-    Write-Output 'CHECK: P2-003 runtime evidence and Proxmox-egress negative cases are rejected'
+    Write-Output 'CHECK: P2-003 runtime evidence, Nginx body-size, and Proxmox-egress negative cases are rejected'
     exit 0
 } finally {
     Remove-Item -LiteralPath $temporary -Recurse -Force -ErrorAction SilentlyContinue

@@ -98,8 +98,11 @@ server {
         return 302 /guacamole/;
     }
 
-    # Guacamole uses a WebSocket tunnel after the fixed cookie handoff.
+    # ADR-0066 accepts no platform single-file or lease quota.  Scope the
+    # unlimited body policy to Guacamole only; the server-level 1m bound
+    # remains in force for /api/ and the other control-plane locations.
     location ^~ /guacamole/ {
+        client_max_body_size 0;
         proxy_pass http://127.0.0.1:__GUACAMOLE_BIND_PORT__/guacamole/;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
