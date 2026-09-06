@@ -83,11 +83,112 @@ function Invoke-Upload {
     }
 }
 
+function Stop-Nginx {
+    if (-not (Get-Command docker.exe -ErrorAction SilentlyContinue)) { return }
+    $cleanupPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & $docker rm -f $nginxContainer 2>$null | Out-Null }
+    finally { $ErrorActionPreference = $cleanupPreference }
+}
+
+function Start-Nginx {
+    param([string]$Name, [string]$ConfigPath, [int]$HostPort)
+
+    Stop-Nginx
+    $nginxMount = 'type=bind,source=' + $root + ',destination=/test,readonly'
+    $configMount = 'type=bind,source=' + $ConfigPath + ',destination=/etc/nginx/conf.d/default.conf,readonly'
+    $publish = '127.0.0.1:{0}:443' -f $HostPort
+    $nginxResult = Invoke-Docker @('run', '--pull', 'never', '-d', '--name', $nginxContainer, '--network', $network,
+        '--publish', $publish, '--mount', $nginxMount, '--mount', $configMount,
+        'nginx:1.27-alpine', 'nginx', '-g', 'daemon off;')
+    if ($nginxResult.ExitCode -ne 0) { throw "$Name Nginx start failed: $($nginxResult.Output)" }
+
+    $nginxTest = Invoke-Docker @('exec', $nginxContainer, 'nginx', '-t')
+    if ($nginxTest.ExitCode -ne 0) { throw "$Name Nginx config test failed: $($nginxTest.Output)" }
+    Write-Output ($Name + '_NGINX_CONFIG_TEST=PASS')
+}
+
+function Invoke-NginxCase {
+    param(
+        [string]$Name,
+        [string]$ConfigPath,
+        [int]$HostPort,
+        [string]$ExpectedGuacamoleStatus,
+        [string]$ExpectedApiStatus,
+        [int]$ExpectedGuacamoleDelta,
+        [int]$ExpectedApiDelta,
+        [int]$ExpectedExitCode,
+        [bool]$ValidateBody,
+        [bool]$ExpectFailure
+    )
+
+    Start-Nginx -Name $Name -ConfigPath $ConfigPath -HostPort $HostPort
+    try {
+        $beforeRecords = @(Get-StubRecords)
+        $guacamoleUrl = 'https://127.0.0.1:{0}/guacamole/api/session/tunnels/test/zip' -f $HostPort
+        $apiUrl = 'https://127.0.0.1:{0}/api/transfer-status' -f $HostPort
+        $guacamoleStatus = Invoke-Upload -Url $guacamoleUrl -PayloadPath $payloadPath
+        if ($ExpectedGuacamoleStatus -eq '200') {
+            $recordsAfterGuacamole = @(Wait-StubRecords -Count ($beforeRecords.Count + 1))
+        }
+        else {
+            Start-Sleep -Milliseconds 200
+            $recordsAfterGuacamole = @(Get-StubRecords)
+        }
+        $apiStatus = Invoke-Upload -Url $apiUrl -PayloadPath $payloadPath
+        $recordsAfterApi = @(Get-StubRecords)
+        $guacamoleDelta = $recordsAfterGuacamole.Count - $beforeRecords.Count
+        $apiDelta = $recordsAfterApi.Count - $recordsAfterGuacamole.Count
+        $recordParts = if ($guacamoleDelta -gt 0) {
+            $recordsAfterGuacamole[$beforeRecords.Count] -split ' '
+        }
+        else { @() }
+
+        Write-Output ($Name + '_GUACAMOLE_LARGE_STATUS=' + $guacamoleStatus)
+        Write-Output ($Name + '_UPSTREAM_REQUESTS_BEFORE=' + $beforeRecords.Count)
+        Write-Output ($Name + '_UPSTREAM_REQUESTS_AFTER_GUACAMOLE=' + $recordsAfterGuacamole.Count)
+        Write-Output ($Name + '_UPSTREAM_REQUEST_DELTA_GUACAMOLE=' + $guacamoleDelta)
+        if ($recordParts.Count -eq 4) {
+            Write-Output ($Name + '_UPSTREAM_PATH=' + $recordParts[1])
+            Write-Output ($Name + '_UPSTREAM_CONTENT_LENGTH=' + $recordParts[2])
+            Write-Output ($Name + '_UPSTREAM_BYTES_READ=' + $recordParts[3])
+        }
+        Write-Output ($Name + '_API_LARGE_STATUS=' + $apiStatus)
+        Write-Output ($Name + '_UPSTREAM_REQUESTS_AFTER_API=' + $recordsAfterApi.Count)
+        Write-Output ($Name + '_UPSTREAM_REQUEST_DELTA_API=' + $apiDelta)
+
+        $passed = $guacamoleStatus -eq $ExpectedGuacamoleStatus -and
+            $apiStatus -eq $ExpectedApiStatus -and
+            $guacamoleDelta -eq $ExpectedGuacamoleDelta -and
+            $apiDelta -eq $ExpectedApiDelta
+        if ($ValidateBody) {
+            $passed = $passed -and $recordParts.Count -eq 4 -and
+                $recordParts[0] -eq 'POST' -and
+                $recordParts[1] -eq '/guacamole/api/session/tunnels/test/zip' -and
+                $recordParts[2] -eq '1048577' -and
+                $recordParts[3] -eq '1048577'
+        }
+        if (-not $passed) {
+            throw "$Name assertion failed: expected Guacamole=$ExpectedGuacamoleStatus/API=$ExpectedApiStatus/GuacamoleDelta=$ExpectedGuacamoleDelta/ApiDelta=$ExpectedApiDelta"
+        }
+        if ($ExpectFailure) {
+            Write-Output ($Name + '_OBSERVATION=PASS')
+            throw 'FE012_EXPECTED_RED_FAILURE: old template reproduced the pre-fix 413 boundary'
+        }
+        Write-Output ($Name + '_EXIT_CODE=' + $ExpectedExitCode)
+        Write-Output ($Name + '_ASSERTION=PASS')
+    }
+    finally {
+        Stop-Nginx
+    }
+}
+
 try {
     New-Item -ItemType Directory -Force -Path $root | Out-Null
     $tlsDirectory = Join-Path $root 'tls'
     New-Item -ItemType Directory -Force -Path $tlsDirectory | Out-Null
-    $configPath = Join-Path $root 'nginx.conf'
+    $fixedConfigPath = Join-Path $root 'nginx-fixed.conf'
+    $legacyConfigPath = Join-Path $root 'nginx-legacy.conf'
     $stubScriptPath = Join-Path $root 'stub.py'
     $stubLogPath = Join-Path $root 'stub.log'
     $payloadPath = Join-Path $root 'payload.bin'
@@ -155,15 +256,23 @@ http.server.ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
 
     $template = [IO.File]::ReadAllText($templatePath)
     $stubAddress = $stubContainer + ':8080'
-    $config = $template.Replace('__REMOTE_OPS_BROWSER_SERVER_NAME__', 'localhost')
-    $config = $config.Replace('__REMOTE_OPS_BROWSER_TLS_CERT_FILE__', '/test/tls/server.crt')
-    $config = $config.Replace('__REMOTE_OPS_BROWSER_TLS_KEY_FILE__', '/test/tls/server.key')
-    $config = $config.Replace('__REMOTE_OPS_INTERNAL_CA_FILE__', '/test/tls/server.crt')
-    $config = $config.Replace('__API_BIND_PORT__', '19991')
-    $config = $config.Replace('__GATEWAY_BIND_PORT__', '19992')
-    $config = $config.Replace('__FRONTEND_BIND_PORT__', '19993')
-    $config = $config.Replace('127.0.0.1:__GUACAMOLE_BIND_PORT__', $stubAddress)
-    [IO.File]::WriteAllText($configPath, $config, $utf8NoBom)
+    $fixedConfig = $template.Replace('__REMOTE_OPS_BROWSER_SERVER_NAME__', 'localhost')
+    $fixedConfig = $fixedConfig.Replace('__REMOTE_OPS_BROWSER_TLS_CERT_FILE__', '/test/tls/server.crt')
+    $fixedConfig = $fixedConfig.Replace('__REMOTE_OPS_BROWSER_TLS_KEY_FILE__', '/test/tls/server.key')
+    $fixedConfig = $fixedConfig.Replace('__REMOTE_OPS_INTERNAL_CA_FILE__', '/test/tls/server.crt')
+    $fixedConfig = $fixedConfig.Replace('__API_BIND_PORT__', '19991')
+    $fixedConfig = $fixedConfig.Replace('__GATEWAY_BIND_PORT__', '19992')
+    $fixedConfig = $fixedConfig.Replace('__FRONTEND_BIND_PORT__', '19993')
+    $fixedConfig = $fixedConfig.Replace('127.0.0.1:__GUACAMOLE_BIND_PORT__', $stubAddress)
+    if ([regex]::Matches($fixedConfig, '(?m)^\s+client_max_body_size 0;\s*$').Count -ne 1) {
+        throw 'fixed template must contain exactly one Guacamole route body-size override'
+    }
+    $legacyConfig = $fixedConfig -replace '(?m)^\s+client_max_body_size 0;\s*\r?\n', ''
+    if ($legacyConfig -eq $fixedConfig -or $legacyConfig -match '(?m)^\s+client_max_body_size 0;\s*$') {
+        throw 'legacy template fixture did not remove the Guacamole route body-size override'
+    }
+    [IO.File]::WriteAllText($fixedConfigPath, $fixedConfig, $utf8NoBom)
+    [IO.File]::WriteAllText($legacyConfigPath, $legacyConfig, $utf8NoBom)
 
     $networkResult = Invoke-Docker @('network', 'create', '--driver', 'bridge', $network)
     if ($networkResult.ExitCode -ne 0) { throw "docker network create failed: $($networkResult.Output)" }
@@ -173,70 +282,36 @@ http.server.ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
         '--mount', $mount, 'python:3.12-alpine', 'python', '/test/stub.py', '/test/stub.log')
     if ($stubResult.ExitCode -ne 0) { throw "upstream stub start failed: $($stubResult.Output)" }
 
-    $nginxMount = $mount + ',readonly'
-    $configMount = 'type=bind,source=' + $configPath + ',destination=/etc/nginx/conf.d/default.conf,readonly'
-    $hostPort = Get-FreeTcpPort
-    $publish = '127.0.0.1:{0}:443' -f $hostPort
-    $nginxResult = Invoke-Docker @('run', '--pull', 'never', '-d', '--name', $nginxContainer, '--network', $network,
-        '--publish', $publish, '--mount', $nginxMount, '--mount', $configMount,
-        'nginx:1.27-alpine', 'nginx', '-g', 'daemon off;')
-    if ($nginxResult.ExitCode -ne 0) { throw "Nginx start failed: $($nginxResult.Output)" }
-
-    $nginxTest = Invoke-Docker @('exec', $nginxContainer, 'nginx', '-t')
-    if ($nginxTest.ExitCode -ne 0) { throw "Nginx config test failed: $($nginxTest.Output)" }
-    Write-Output 'OBSERVED_NGINX_CONFIG_TEST=PASS'
-
-    $guacamoleUrl = 'https://127.0.0.1:{0}/guacamole/api/session/tunnels/test/zip' -f $hostPort
-    $apiUrl = 'https://127.0.0.1:{0}/api/transfer-status' -f $hostPort
-    $guacamoleStatus = Invoke-Upload -Url $guacamoleUrl -PayloadPath $payloadPath
-    $recordsAfterGuacamole = @(Wait-StubRecords -Count 1)
-    $apiStatus = Invoke-Upload -Url $apiUrl -PayloadPath $payloadPath
-    $recordsAfterApi = @(Get-StubRecords)
-    $recordParts = if ($recordsAfterGuacamole.Count -gt 0) { $recordsAfterGuacamole[0] -split ' ' } else { @() }
-    $apiUpstreamDelta = $recordsAfterApi.Count - $recordsAfterGuacamole.Count
-
-    Write-Output ('OBSERVED_GUACAMOLE_LARGE_STATUS=' + $guacamoleStatus)
-    Write-Output ('OBSERVED_UPSTREAM_REQUESTS_AFTER_GUACAMOLE=' + $recordsAfterGuacamole.Count)
-    if ($recordParts.Count -eq 4) {
-        Write-Output ('OBSERVED_UPSTREAM_PATH=' + $recordParts[1])
-        Write-Output ('OBSERVED_UPSTREAM_CONTENT_LENGTH=' + $recordParts[2])
-        Write-Output ('OBSERVED_UPSTREAM_BYTES_READ=' + $recordParts[3])
+    $legacyRedExitCode = 0
+    try {
+        Invoke-NginxCase -Name 'LEGACY_RED' -ConfigPath $legacyConfigPath -HostPort (Get-FreeTcpPort) `
+            -ExpectedGuacamoleStatus '413' -ExpectedApiStatus '413' -ExpectedGuacamoleDelta 0 -ExpectedApiDelta 0 `
+            -ExpectedExitCode 1 -ValidateBody:$false -ExpectFailure:$true
     }
-    Write-Output ('OBSERVED_API_LARGE_STATUS=' + $apiStatus)
-    Write-Output ('OBSERVED_UPSTREAM_REQUESTS_AFTER_API=' + $recordsAfterApi.Count)
-    Write-Output ('OBSERVED_API_UPSTREAM_REQUEST_DELTA=' + $apiUpstreamDelta)
-
-    if ($guacamoleStatus -ne '200') {
-        throw "large Guacamole upload did not reach upstream: expected HTTP 200 from stub, got HTTP $guacamoleStatus"
+    catch {
+        if ($_.Exception.Message -notlike 'FE012_EXPECTED_RED_FAILURE:*') { throw }
+        $legacyRedExitCode = 1
+        Write-Output ('LEGACY_RED_EXIT_CODE=' + $legacyRedExitCode)
+        Write-Output 'LEGACY_RED_ASSERTION=EXPECTED_FAIL'
     }
-    if ($recordsAfterGuacamole.Count -ne 1) {
-        throw "large Guacamole upload upstream request count was $($recordsAfterGuacamole.Count), expected 1"
-    }
-    if ($recordParts.Count -ne 4 -or $recordParts[0] -ne 'POST' -or $recordParts[1] -ne '/guacamole/api/session/tunnels/test/zip' `
-        -or $recordParts[2] -ne '1048577' -or $recordParts[3] -ne '1048577') {
-        throw "upstream did not receive the expected Guacamole request/body: $($recordsAfterGuacamole[0])"
-    }
-    if ($apiStatus -ne '413') {
-        throw "large ordinary API request was not rejected by the bounded server policy: expected HTTP 413, got HTTP $apiStatus"
-    }
-    if ($apiUpstreamDelta -ne 0) {
-        throw "ordinary API rejection reached the Guacamole upstream: request delta is $apiUpstreamDelta, expected 0"
-    }
+    if ($legacyRedExitCode -ne 1) { throw 'legacy RED assertion unexpectedly returned success' }
+    Invoke-NginxCase -Name 'FIXED_GREEN' -ConfigPath $fixedConfigPath -HostPort (Get-FreeTcpPort) `
+        -ExpectedGuacamoleStatus '200' -ExpectedApiStatus '413' -ExpectedGuacamoleDelta 1 -ExpectedApiDelta 0 `
+        -ExpectedExitCode 0 -ValidateBody:$true -ExpectFailure:$false
 
     Write-Output 'RESULT: PASS'
-    Write-Output 'CHECK: FE-012-16B Nginx HTTPS stub route-scoped body-size and ordinary API bound'
+    Write-Output 'CHECK: FE-012-16B Nginx old-template RED to fixed-template GREEN with ordinary API bound'
 }
 finally {
     if (Get-Command docker.exe -ErrorAction SilentlyContinue) {
+        Stop-Nginx
         $cleanupPreference = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            & $docker rm -f $nginxContainer $stubContainer 2>$null | Out-Null
+            & $docker rm -f $stubContainer 2>$null | Out-Null
             & $docker network rm $network 2>$null | Out-Null
         }
-        finally {
-            $ErrorActionPreference = $cleanupPreference
-        }
+        finally { $ErrorActionPreference = $cleanupPreference }
     }
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
 }
