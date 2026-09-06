@@ -30,13 +30,16 @@ FE-012 当前默认路径包含上述八项镜像；历史 P2-003 六镜像路�
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\tools\build-p2-003-offline-images.ps1 `
-  -OfflineRebase -NoPull `
+  -OfflineRebase -NoPull -IncludeFrontend `
   -SourceCommit <当前冻结完整40位SHA> `
   -ImageTag <本次候选标签> `
   -ApiBaselineImage remote-ops/api:<历史可追溯标签> `
   -GatewayBaselineImage remote-ops/gateway:<历史可追溯标签> `
   -OutputDirectory <临时镜像输出目录>
 ```
+
+FE-012/FE-004 的默认构建是八镜像路径，示例必须显式传入 `-IncludeFrontend`；未传入时仅保留
+历史 P2-003 六镜像兼容路径，不能当作 FE-012 正式输入。
 
 执行前用`docker image inspect`确认两个基线均为`linux/amd64`，且
 `org.opencontainers.image.revision`为完整40位、确实存在于当前仓库的Git commit。不得使用带`unknown`、
@@ -81,6 +84,13 @@ wheel/复制/校验失败会在函数内部按路径 ownership guard 清理并�
 `remote-ops/<component>:source-<full-lowercase-40-character-source-commit>`；跨组件、同后缀
 错误前缀或旧发布 alias 均拒绝。官方镜像 native load 未执行时只记为
 `PACKAGE_PENDING/COMPANY_PENDING`，不输出完整 GREEN。
+
+正式 FE-012 组包入口还要求一个不入 Git、由公司官方原样加载产生的 native-load evidence sidecar：
+schema 为 `fe012-official-native-load-v1`，必须 `result=PASS`、`evidence_origin=COMPANY_OFFICIAL_NATIVE_LOAD`、
+`load_method=docker-load`、`daemon_version=29.1.3`，并绑定当前 source commit、当前八镜像
+`MANIFEST.json` 的 SHA-256、ImageTag 以及八个完整 image ID。个人 Docker 的业务加载、测试输出或
+手工 `docker tag` 均不构成该证据；sidecar 缺失、来自本地业务加载或与 Manifest 不匹配时，builder
+固定输出 `PACKAGE_PENDING`/`BLOCKED`，不得发布正式 ZIP。
 
 任一项失败即停止，不得把输出TAR送往公司。该动作只产生临时镜像物料，不生成ZIP；
 最终ZIP仍须等最新提交重新冻结并通过全部发布门禁后唯一生成。

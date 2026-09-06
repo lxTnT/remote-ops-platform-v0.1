@@ -269,6 +269,18 @@ Require-Text $builder 'deploy/p2-003/offline-images(?:/|\$)' 'historical offline
 Require-Text $builder 'ADR-0067' 'FE-012 worker PVE ADR inclusion in builder'
 Require-Text $builder "Copy-TrackedFilesByPattern 'docs/reports'" 'FE-012 report selection in builder'
 Require-Text $builder 'Publish-P2ValidatedPackage' 'atomic validated publish'
+Require-Text $builder 'OfficialNativeLoadEvidence' 'FE-012 package builder does not accept the official native-load sidecar'
+Require-Text $builder 'function Assert-OfficialNativeLoadEvidence' 'official native-load evidence validator is missing'
+Require-Text $builder 'COMPANY_OFFICIAL_NATIVE_LOAD' 'native-load evidence does not identify the company official scope'
+Require-Text $builder 'OFFICIAL_NATIVE_LOAD_EVIDENCE_MISSING' 'missing native-load evidence is not a fixed blocked result'
+Require-Text $builder 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' 'invalid native-load evidence is not a fixed blocked result'
+Require-Text $builder 'manifest_sha256' 'native-load evidence is not bound to the image Manifest SHA'
+Require-Text $builder 'daemon_version' 'native-load evidence does not record the Docker daemon version'
+Require-Text $builder "daemonVersion -ne '29.1.3'" 'native-load evidence does not require the company Docker 29.1.3 daemon'
+Require-Text $builder 'images.Count -ne 8' 'native-load evidence does not require the complete eight-image set'
+Require-Text $builder "loadMethod -ne 'docker-load'" 'native-load evidence does not reject non-native load methods'
+Require-Text $builder 'Assert-OfficialNativeLoadEvidenceBinding -Evidence' 'native-load evidence is not checked against the exact image Manifest'
+Require-Text $builder 'PACKAGE_PENDING' 'missing official native-load evidence does not remain PACKAGE_PENDING'
 Require-Text $validator 'isFe012Package' 'FE-012 validator branch'
 Require-Text $validator 'FE-012 package version must be 0\.9\.0-r4' 'FE-012 fixed version'
 Require-Text $validator 'FE-012 company entry' 'FE-012 company entry gate'
@@ -307,6 +319,89 @@ if ($protectedOutputExitCode -eq 0 -or $protectedOutputResult -notmatch 'output 
 
 New-Item -ItemType Directory -Force -Path $root | Out-Null
 try {
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $missingEvidenceResult = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder `
+            -Version '0.9.0-r4' -ImageDirectory missing -ExtensionJar missing -ImageTag fe012-test 2>&1 | Out-String)
+        $missingEvidenceExitCode = $LASTEXITCODE
+    }
+    finally { $ErrorActionPreference = $previousPreference }
+    if ($missingEvidenceExitCode -eq 0 -or
+        $missingEvidenceResult -notmatch 'PACKAGE_PENDING' -or
+        $missingEvidenceResult -notmatch 'BLOCKED_CODE=OFFICIAL_NATIVE_LOAD_EVIDENCE_MISSING') {
+        throw "FE-012 builder accepted missing official native-load evidence`n$missingEvidenceResult"
+    }
+
+    $localEvidencePath = Join-Path $root 'local-business-load.json'
+    $localEvidence = [ordered]@{
+        schema = 'fe012-official-native-load-v1'
+        result = 'PASS'
+        evidence_origin = 'LOCAL_BUSINESS_LOAD'
+        load_method = 'docker-load'
+        source_commit = ('a' * 40)
+        image_tag = 'fe012-test'
+        manifest_sha256 = ('b' * 64)
+        daemon_version = '29.1.3'
+        images = @()
+    }
+    [IO.File]::WriteAllText($localEvidencePath, ($localEvidence | ConvertTo-Json -Depth 8), $utf8)
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $localEvidenceResult = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder `
+            -Version '0.9.0-r4' -ImageDirectory missing -ExtensionJar missing -ImageTag fe012-test `
+            -OfficialNativeLoadEvidence $localEvidencePath 2>&1 | Out-String)
+        $localEvidenceExitCode = $LASTEXITCODE
+    }
+    finally { $ErrorActionPreference = $previousPreference }
+    if ($localEvidenceExitCode -eq 0 -or
+        $localEvidenceResult -notmatch 'PACKAGE_PENDING' -or
+        $localEvidenceResult -notmatch 'BLOCKED_CODE=OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID') {
+        throw "FE-012 builder accepted local business load as official native-load evidence`n$localEvidenceResult"
+    }
+
+    $wrongDaemonEvidencePath = Join-Path $root 'wrong-daemon-native-load.json'
+    $wrongDaemonImages = @(
+        'remote-ops/api:fe012-test',
+        'remote-ops/gateway:fe012-test',
+        'mysql:8.4',
+        'mysql:8.0',
+        'guacamole/guacamole:1.6.0',
+        'guacamole/guacd:1.6.0',
+        'remote-ops/frontend:fe012-test',
+        'nginx:1.27-alpine'
+    ) | ForEach-Object {
+        [ordered]@{ image = $_; image_id = ('sha256:' + ('c' * 64)); native_load = 'PASS' }
+    }
+    $wrongDaemonEvidence = [ordered]@{
+        schema = 'fe012-official-native-load-v1'
+        result = 'PASS'
+        evidence_origin = 'COMPANY_OFFICIAL_NATIVE_LOAD'
+        load_method = 'docker-load'
+        source_commit = ('a' * 40)
+        image_tag = 'fe012-test'
+        manifest_sha256 = ('b' * 64)
+        daemon_version = '29.7.2'
+        images = @($wrongDaemonImages)
+    }
+    [IO.File]::WriteAllText($wrongDaemonEvidencePath, ($wrongDaemonEvidence | ConvertTo-Json -Depth 8), $utf8)
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $wrongDaemonResult = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder `
+            -Version '0.9.0-r4' -ImageDirectory missing -ExtensionJar missing -ImageTag fe012-test `
+            -OfficialNativeLoadEvidence $wrongDaemonEvidencePath 2>&1 | Out-String)
+        $wrongDaemonExitCode = $LASTEXITCODE
+    }
+    finally { $ErrorActionPreference = $previousPreference }
+    if ($wrongDaemonExitCode -eq 0 -or
+        $wrongDaemonResult -notmatch 'PACKAGE_PENDING' -or
+        $wrongDaemonResult -notmatch 'BLOCKED_CODE=OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID') {
+        throw "FE-012 builder accepted non-29.1.3 native-load evidence`n$wrongDaemonResult"
+    }
+    Write-Output 'CHECK: FE-012 official native-load evidence missing/local negatives'
+
     $sourceCommit = 'a' * 40
     $positiveDirectory = Join-Path $root 'positive'
     $positiveZip = Join-Path $root 'FE-012-remote-ops-v0.9.0-r4.zip'

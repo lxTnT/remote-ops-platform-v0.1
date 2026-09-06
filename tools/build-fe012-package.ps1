@@ -10,7 +10,9 @@ param(
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')]
     [string]$ImageTag,
     [string]$FrontendImage,
-    [string]$OutputDirectory = '.\artifacts\fe012-r4'
+    [string]$OutputDirectory = '.\artifacts\fe012-r4',
+    [Alias('NativeLoadEvidence', 'NativeLoadEvidencePath')]
+    [string]$OfficialNativeLoadEvidence
 )
 
 $ErrorActionPreference = 'Stop'
@@ -21,6 +23,133 @@ $expectedOutputRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot 'artifacts/fe0
 if (-not $outputRoot.Equals($expectedOutputRoot, [StringComparison]::OrdinalIgnoreCase)) {
     throw 'FE-012 v0.9.0-r4 output directory must be artifacts/fe012-r4'
 }
+
+function Get-OfficialNativeLoadProperty {
+    param([object]$Evidence, [string]$Name)
+    if ($null -eq $Evidence) { return $null }
+    $property = @($Evidence.PSObject.Properties | Where-Object { $_.Name -ceq $Name })
+    if ($property.Count -ne 1) { return $null }
+    return $property[0].Value
+}
+
+function Throw-OfficialNativeLoadEvidenceBlocked {
+    param([string]$Code, [string]$Message)
+    [Console]::WriteLine('PACKAGE_PENDING')
+    [Console]::WriteLine("BLOCKED_CODE=$Code")
+    throw "BLOCKED: $Message"
+}
+
+function Get-OfficialNativeLoadImageSet {
+    param([string]$ImageTag)
+    return @(
+        "remote-ops/api:$ImageTag",
+        "remote-ops/gateway:$ImageTag",
+        'mysql:8.4',
+        'mysql:8.0',
+        'guacamole/guacamole:1.6.0',
+        'guacamole/guacd:1.6.0',
+        "remote-ops/frontend:$ImageTag",
+        'nginx:1.27-alpine'
+    )
+}
+
+function Assert-OfficialNativeLoadEvidence {
+    param([string]$Path, [string]$ImageTag)
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_MISSING' `
+            'a company-official native-load evidence sidecar is required before FE-012 packaging'
+    }
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
+        Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_MISSING' `
+            "official native-load evidence sidecar is missing: $Path"
+    }
+    try {
+        $item = Get-Item -LiteralPath $fullPath -Force -ErrorAction Stop
+        if ($item.PSIsContainer -or (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' `
+                "official native-load evidence sidecar is not a regular file: $Path"
+        }
+        $evidence = [IO.File]::ReadAllText($fullPath) | ConvertFrom-Json
+    }
+    catch {
+        if ($_.Exception.Message -like 'BLOCKED:*') { throw }
+        Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' `
+            "official native-load evidence sidecar is not valid JSON: $Path"
+    }
+
+    $schema = [string](Get-OfficialNativeLoadProperty $evidence 'schema')
+    $result = [string](Get-OfficialNativeLoadProperty $evidence 'result')
+    $origin = [string](Get-OfficialNativeLoadProperty $evidence 'evidence_origin')
+    $loadMethod = [string](Get-OfficialNativeLoadProperty $evidence 'load_method')
+    $sourceCommit = [string](Get-OfficialNativeLoadProperty $evidence 'source_commit')
+    $evidenceImageTag = [string](Get-OfficialNativeLoadProperty $evidence 'image_tag')
+    $manifestSha = [string](Get-OfficialNativeLoadProperty $evidence 'manifest_sha256')
+    $daemonVersion = [string](Get-OfficialNativeLoadProperty $evidence 'daemon_version')
+    $expectedImages = @(Get-OfficialNativeLoadImageSet $ImageTag)
+    $images = @((Get-OfficialNativeLoadProperty $evidence 'images'))
+    $invalid = $schema -ne 'fe012-official-native-load-v1' -or
+        $result -ne 'PASS' -or
+        $origin -ne 'COMPANY_OFFICIAL_NATIVE_LOAD' -or
+        $loadMethod -ne 'docker-load' -or
+        $sourceCommit -notmatch '^[0-9a-fA-F]{40}$' -or
+        $evidenceImageTag -ne $ImageTag -or
+        $manifestSha -notmatch '^[0-9a-fA-F]{64}$' -or
+        $daemonVersion -ne '29.1.3'
+    if ($invalid -or $images.Count -ne 8) {
+        Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' `
+            'official native-load evidence must be a company-scoped PASS for the complete eight-image set'
+    }
+    $actualImages = @($images | ForEach-Object { [string](Get-OfficialNativeLoadProperty $_ 'image') })
+    if (@(Compare-Object $expectedImages $actualImages).Count -ne 0) {
+        Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' `
+            'official native-load evidence image tags do not match the FE-012 eight-image set'
+    }
+    foreach ($image in $images) {
+        $imageId = [string](Get-OfficialNativeLoadProperty $image 'image_id')
+        $nativeLoad = [string](Get-OfficialNativeLoadProperty $image 'native_load')
+        if ($imageId -notmatch '^(?i:sha256:[0-9a-f]{64})$' -or $nativeLoad -ne 'PASS') {
+            Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' `
+                'every evidence image must contain a full image ID and native_load=PASS'
+        }
+    }
+    return $evidence
+}
+
+function Assert-OfficialNativeLoadEvidenceBinding {
+    param(
+        [object]$Evidence,
+        [object[]]$ManifestEntries,
+        [string]$ManifestPath,
+        [string]$SourceCommit,
+        [string]$ImageTag
+    )
+    $evidenceSourceCommit = [string](Get-OfficialNativeLoadProperty $Evidence 'source_commit')
+    $manifestSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $ManifestPath).Hash.ToLowerInvariant()
+    $evidenceManifestSha = [string](Get-OfficialNativeLoadProperty $Evidence 'manifest_sha256')
+    $evidenceImageTag = [string](Get-OfficialNativeLoadProperty $Evidence 'image_tag')
+    if ($evidenceSourceCommit.ToLowerInvariant() -ne $SourceCommit.ToLowerInvariant() -or
+        $evidenceManifestSha.ToLowerInvariant() -ne $manifestSha -or
+        $evidenceImageTag -ne $ImageTag) {
+        Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_MISMATCH' `
+            'official native-load evidence is not bound to this source commit, image tag, or image Manifest'
+    }
+    $manifestByImage = @{}
+    foreach ($entry in @($ManifestEntries)) {
+        $manifestByImage[[string]$entry.image] = $entry
+    }
+    foreach ($load in @((Get-OfficialNativeLoadProperty $Evidence 'images'))) {
+        $image = [string](Get-OfficialNativeLoadProperty $load 'image')
+        $entry = $manifestByImage[$image]
+        $loadId = ([string](Get-OfficialNativeLoadProperty $load 'image_id')).ToLowerInvariant()
+        if ($null -eq $entry -or $loadId -ne ([string]$entry.image_id).ToLowerInvariant()) {
+            Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_MISMATCH' `
+                "official native-load evidence Image ID does not match MANIFEST.json: $image"
+        }
+    }
+}
+
+$officialNativeLoadEvidence = Assert-OfficialNativeLoadEvidence -Path $OfficialNativeLoadEvidence -ImageTag $ImageTag
 $imageRoot = (Resolve-Path (Join-Path $repoRoot $ImageDirectory)).Path
 $jarPath = (Resolve-Path (Join-Path $repoRoot $ExtensionJar)).Path
 $stageRoot = Join-Path ([IO.Path]::GetTempPath()) ('fe012-package-' + [guid]::NewGuid().ToString('N'))
@@ -220,6 +349,9 @@ try {
     Assert-P2ImageManifest -Entries @($imageManifest) -SourceCommit $sourceCommit `
         -ApiImage "remote-ops/api:$ImageTag" -GatewayImage "remote-ops/gateway:$ImageTag" `
         -FrontendImage $FrontendImage -ArchiveRoot $imageRoot -GitRepository $repoRoot
+    Assert-OfficialNativeLoadEvidenceBinding -Evidence $officialNativeLoadEvidence `
+        -ManifestEntries @($imageManifest) -ManifestPath $imageManifestFile `
+        -SourceCommit $sourceCommit -ImageTag $ImageTag
 
     Copy-TrackedTree 'backend'
     Copy-TrackedTree 'gateway'

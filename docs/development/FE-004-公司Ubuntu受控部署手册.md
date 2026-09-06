@@ -24,7 +24,7 @@ $env:VITE_API_BASE_URL = ''
 
 执行前个人 Docker 必须已有 `nginx:1.27-alpine` 的 `linux/amd64` 官方镜像；缺失时先在可联网的个人电脑执行一次受控拉取，再重新运行构建。`-NoPull` 会在缺少该基础镜像时立即失败，不会把下载动作隐藏在构建中。前端依赖由冻结源码的 `package-lock.json` 通过 `npm ci` 生成，`dist/` 只存在于临时构建上下文，不进入源码或公司执行端。即使传入 `-OfflineRebase`，该开关只表示 API/Gateway 使用离线基线重构；前端仍需个人电脑本地 npm 依赖获取和本地 nginx 基础镜像，不能宣称整个 FE-004 构建完全断网。
 
-构建保存 TAR 时，归档标签重写器只允许三个受控业务镜像：`remote-ops/api:<tag>`、`remote-ops/gateway:<tag>` 和 `remote-ops/frontend:<tag>`；MySQL、Guacamole、guacd 与 Nginx 基础镜像保留官方标签。该重写只修改 TAR 内的单镜像 `manifest.json`，不会通过 `docker tag` 改写稳定目标标签。历史 P2-003 六镜像路径不包含前端，FE-004 必须使用 `-IncludeFrontend` 生成八镜像 Manifest。
+构建保存 TAR 时，归档标签重写器只允许三个受控业务镜像：`remote-ops/api:<tag>`、`remote-ops/gateway:<tag>` 和 `remote-ops/frontend:<tag>`；MySQL、Guacamole、guacd 与 Nginx 基础镜像保留官方标签。重写器会一致更新 TAR 内的 `manifest.json` RepoTags，以及 OCI `index.json` annotations（`io.containerd.image.name`、`org.opencontainers.image.ref.name`）；不会通过 `docker tag` 改写稳定目标标签。历史 P2-003 六镜像路径不包含前端，FE-004 必须使用 `-IncludeFrontend` 生成八镜像 Manifest。
 
 只有镜像 TAR、Manifest、`SOURCE-COMMIT.txt`、JAR、唯一 ZIP 均绑定同一冻结提交并完成发布门禁后，才将 ZIP 传给公司工作机。
 
