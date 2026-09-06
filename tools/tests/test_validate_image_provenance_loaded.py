@@ -470,15 +470,34 @@ class LoadedImageProvenanceTests(unittest.TestCase):
             if not cls._remove_owned_tag(image, expected_id, f"business:{image}"):
                 cleanup_failures.append(f"{image}:owned-tag")
         for image_id in getattr(cls, "owned_image_ids", []):
-            inspect = run_command("docker", "image", "inspect", image_id, check=False)
+            inspect = run_command(
+                "docker", "image", "inspect", "-f", "{{json .}}", image_id, check=False
+            )
+            inspect_output = (inspect.stdout + inspect.stderr).lower()
             if inspect.returncode == 0:
+                try:
+                    inspect_document = json.loads(inspect.stdout)
+                except json.JSONDecodeError:
+                    cleanup_failures.append(f"{image_id}:inspect-json")
+                    continue
+                remaining_tags = list(inspect_document.get("RepoTags") or [])
+                if remaining_tags:
+                    # Removing by image ID can untag every reference to that
+                    # ID, so never do it while any tag remains observable.
+                    cleanup_failures.append(f"{image_id}:unexpected-repotags")
+                    continue
                 result = run_command("docker", "image", "rm", image_id, check=False)
                 if result.returncode != 0:
-                    cleanup_failures.append(image_id)
-            elif "no such image" not in (inspect.stdout + inspect.stderr).lower() and "no such object" not in (
-                inspect.stdout + inspect.stderr
-            ).lower():
-                cleanup_failures.append(image_id)
+                    cleanup_failures.append(f"{image_id}:rm")
+                    continue
+                after = run_command("docker", "image", "inspect", image_id, check=False)
+                after_output = (after.stdout + after.stderr).lower()
+                if after.returncode == 0:
+                    cleanup_failures.append(f"{image_id}:not-removed")
+                elif "no such image" not in after_output and "no such object" not in after_output:
+                    cleanup_failures.append(f"{image_id}:verify-absent")
+            elif "no such image" not in inspect_output and "no such object" not in inspect_output:
+                cleanup_failures.append(f"{image_id}:inspect")
         if hasattr(cls, "temp"):
             cls.temp.cleanup()
         if cleanup_failures:

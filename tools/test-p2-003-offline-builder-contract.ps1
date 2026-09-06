@@ -130,6 +130,8 @@ Require-Text $provenanceTest 'verify-absent' 'business owned tag cleanup is not 
 Require-Text $provenanceTest 're.fullmatch(r"[0-9a-f]{64}", container_id)' 'disposable source container does not validate an immutable container ID'
 Require-Text $provenanceTest '                container_id,' 'disposable source container commit is not bound to the immutable ID'
 Require-Text $provenanceTest '"container", "rm", container_id' 'disposable source container cleanup is not bound to the immutable ID'
+Require-Text $provenanceTest 'unexpected-repotags' 'owned image ID cleanup does not refuse remaining RepoTags'
+Require-Text $provenanceTest 'image_id}:not-removed' 'owned image ID cleanup is not verified after removal'
 if ($provenanceTest.Contains('for image in getattr(cls, "owned_tags", [])')) {
     throw 'business owned tag cleanup still removes a tag without its expected image ID'
 }
