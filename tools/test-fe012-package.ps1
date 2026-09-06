@@ -17,6 +17,29 @@ function Require-Text {
     if ($text -notmatch $Pattern) { throw "FE-012 release-chain contract missing: $Reason" }
 }
 
+function Get-OfficialNativeLoadFunctionsForTest {
+    $tokens = $null
+    $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($builder, [ref]$tokens, [ref]$errors)
+    if ($errors.Count -ne 0) { throw 'FE-012 builder cannot be parsed for native-load binding fixture' }
+    $functionNames = @(
+        'Get-OfficialNativeLoadProperty',
+        'Throw-OfficialNativeLoadEvidenceBlocked',
+        'Get-OfficialNativeLoadImageSet',
+        'Assert-OfficialNativeLoadEvidence',
+        'Assert-OfficialNativeLoadEvidenceBinding'
+    )
+    $functions = @($ast.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+            $functionNames -contains $node.Name
+    }, $true) | Sort-Object { $_.Extent.StartOffset })
+    if ($functions.Count -ne $functionNames.Count) {
+        throw 'FE-012 builder native-load binding functions are incomplete'
+    }
+    return (($functions | ForEach-Object { $_.Extent.Text }) -join "`n`n")
+}
+
 function New-TestJar {
     param([string]$Path, [string]$SourceCommit)
     $stream = [IO.File]::Open($Path, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
@@ -288,6 +311,9 @@ Require-Text $validator 'fe012-04-poc' 'FE-012 POC exclusion gate'
 Require-Text $validator 'ADR-0067' 'FE-012 worker PVE ADR inclusion gate'
 Require-Text $validator 'docs/reports/FE-012-\*\.md' 'FE-012 report presence gate'
 
+$nativeLoadFunctionText = Get-OfficialNativeLoadFunctionsForTest
+. ([scriptblock]::Create($nativeLoadFunctionText))
+
 $ps51 = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
 if (-not (Test-Path -LiteralPath $ps51 -PathType Leaf)) { $ps51 = (Get-Command pwsh.exe).Source }
 foreach ($wrongBuilderVersion in @('0.9.0-r1', '0.9.0-r2', '0.9.0-r3')) {
@@ -400,6 +426,36 @@ try {
         $wrongDaemonResult -notmatch 'BLOCKED_CODE=OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID') {
         throw "FE-012 builder accepted non-29.1.3 native-load evidence`n$wrongDaemonResult"
     }
+
+    $bindingDirectory = Join-Path $root 'native-load-binding-positive'
+    $bindingImageDirectory = Join-Path $bindingDirectory 'images'
+    New-Item -ItemType Directory -Force -Path $bindingImageDirectory | Out-Null
+    $bindingSourceCommit = 'a' * 40
+    New-TestImageManifest -ImageDirectory $bindingImageDirectory -SourceCommit $bindingSourceCommit
+    $bindingManifestPath = Join-Path $bindingImageDirectory 'MANIFEST.json'
+    $bindingManifestDocument = ('{"entries":' + [IO.File]::ReadAllText($bindingManifestPath) + '}') | ConvertFrom-Json
+    $bindingManifestEntries = @($bindingManifestDocument.entries)
+    $bindingImageRows = @($bindingManifestEntries | ForEach-Object {
+        [ordered]@{ image = $_.image; image_id = $_.image_id; native_load = 'PASS' }
+    })
+    $bindingEvidencePath = Join-Path $bindingDirectory 'official-native-load.json'
+    $bindingEvidence = [ordered]@{
+        schema = 'fe012-official-native-load-v1'
+        result = 'PASS'
+        evidence_origin = 'COMPANY_OFFICIAL_NATIVE_LOAD'
+        load_method = 'docker-load'
+        source_commit = $bindingSourceCommit
+        image_tag = 'fe012-test'
+        manifest_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $bindingManifestPath).Hash.ToLowerInvariant()
+        daemon_version = '29.1.3'
+        images = $bindingImageRows
+    }
+    [IO.File]::WriteAllText($bindingEvidencePath, ($bindingEvidence | ConvertTo-Json -Depth 8), $utf8)
+    $validatedBindingEvidence = Assert-OfficialNativeLoadEvidence -Path $bindingEvidencePath -ImageTag 'fe012-test'
+    Assert-OfficialNativeLoadEvidenceBinding -Evidence $validatedBindingEvidence `
+        -ManifestEntries $bindingManifestEntries -ManifestPath $bindingManifestPath `
+        -SourceCommit $bindingSourceCommit -ImageTag 'fe012-test'
+    Write-Output 'CHECK: FE-012 official native-load evidence binding positive fixture'
     Write-Output 'CHECK: FE-012 official native-load evidence missing/local negatives'
 
     $sourceCommit = 'a' * 40

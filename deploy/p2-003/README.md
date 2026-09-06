@@ -124,7 +124,14 @@ loaded one at a time. Official-image native reload is an explicit opt-in
 (`REMOTE_OPS_TEST_NATIVE_LOAD_OFFICIAL=1`); when it is skipped the test emits
 only `PACKAGE_PENDING`/`COMPANY_PENDING`, never `GREEN_COMPLETE`. A local Docker
 resource failure is a BLOCKED result, not evidence of a successful company load.
-The company Docker 29.1.3 load-only check remains pending.
+The formal FE-012 package builder requires a validated, external official native-load
+sidecar before it can publish a package; without a compliant sidecar the package
+remains `PACKAGE_PENDING` and the builder stops `BLOCKED`. The sidecar must bind the
+eight-image set, source commit, image tag, Manifest SHA-256, image IDs, native
+`docker-load` method and exact Docker `29.1.3` daemon version. After transfer, the
+company execution state is determined by that sidecar together with the redacted
+company report; this README does not predeclare a field-site PASS, and absent
+company reporting remains `COMPANY_PENDING`.
 
 The default runtime uses internal HTTPS between API and Gateway. The API and
 Gateway certificates must be signed by the CA mounted through read-only files.
