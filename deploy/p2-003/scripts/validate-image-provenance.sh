@@ -46,14 +46,23 @@ def reject(reason):
     raise SystemExit(1)
 
 
+def handle_unexpected_error(exception_type, exception, traceback):
+    # Do not expose the caller's local archive path or a Python traceback for
+    # malformed TAR/JSON input.  The shell gate still receives a non-zero exit.
+    print("archive metadata: archive is corrupt or metadata is invalid", file=sys.stderr)
+
+
+sys.excepthook = handle_unexpected_error
+
+
 def json_member(tar, name):
     matches = [member for member in tar.getmembers() if member.name == name]
     if len(matches) != 1 or not matches[0].isfile():
         reject(f"{name} is not a unique regular file")
     try:
         return json.loads(tar.extractfile(matches[0]).read().decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, OSError) as exc:
-        reject(f"{name} is invalid JSON: {exc}")
+    except (UnicodeDecodeError, json.JSONDecodeError, OSError):
+        reject(f"{name} is invalid JSON")
 
 
 def blob_path(value, field):
@@ -83,9 +92,12 @@ def descriptor_bytes(tar, descriptor, field, media_type=None):
     if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         reject(f"{field} descriptor digest is invalid")
     size = descriptor.get("size")
-    if not isinstance(size, int) or size < 1:
+    if not isinstance(size, int) or isinstance(size, bool) or size < 1:
         reject(f"{field} descriptor size is invalid")
-    if media_type is not None and descriptor.get("mediaType") != media_type:
+    descriptor_media_type = descriptor.get("mediaType")
+    if not isinstance(descriptor_media_type, str) or not descriptor_media_type:
+        reject(f"{field} descriptor media type is invalid")
+    if media_type is not None and descriptor_media_type != media_type:
         reject(f"{field} descriptor media type is invalid")
     path = f"blobs/sha256/{digest[7:]}"
     payload = blob_bytes(tar, path, field)
@@ -124,8 +136,8 @@ with tarfile.open(archive_path, "r:") as archive:
 
     try:
         config = json.loads(config_payload.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        reject(f"config blob is invalid JSON: {exc}")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        reject("config blob is invalid JSON")
     if config.get("architecture") != "amd64" or config.get("os") != "linux":
         reject("config does not describe linux/amd64")
     if expected_image.startswith("remote-ops/"):
@@ -136,18 +148,60 @@ with tarfile.open(archive_path, "r:") as archive:
             reject("config build mode does not match Manifest")
 
     root = json_member(archive, "index.json")
-    if (
-        not isinstance(root, dict)
-        or root.get("schemaVersion") != 2
-        or root.get("mediaType") != "application/vnd.oci.image.index.v1+json"
-    ):
-        reject("index.json is not an OCI image index")
-    root_descriptors = root.get("manifests")
-    if not isinstance(root_descriptors, list) or len(root_descriptors) != 1:
-        reject("index.json must contain exactly one root image descriptor")
-    root_descriptor = root_descriptors[0]
-    if root_descriptor.get("digest") != expected_image_id:
-        reject("index.json root descriptor does not match Manifest image ID")
+    if not isinstance(root, dict):
+        reject("index.json is not a supported OCI image index or image manifest")
+    if root.get("mediaType") == "application/vnd.oci.image.index.v1+json":
+        if root.get("schemaVersion") != 2:
+            reject("index.json is not an OCI image index")
+        root_descriptors = root.get("manifests")
+        if not isinstance(root_descriptors, list) or len(root_descriptors) != 1:
+            reject("index.json must contain exactly one root image descriptor")
+        root_descriptor = root_descriptors[0]
+        if not isinstance(root_descriptor, dict) or root_descriptor.get("digest") != expected_image_id:
+            reject("index.json root descriptor does not match Manifest image ID")
+        if root_descriptor.get("mediaType") == "application/vnd.oci.image.manifest.v1+json":
+            # Some single-platform official images put the image-manifest
+            # descriptor directly under the archive's OCI index.
+            image_manifest_descriptor = root_descriptor
+        elif root_descriptor.get("mediaType") == "application/vnd.oci.image.index.v1+json":
+            nested_payload = descriptor_bytes(
+                archive,
+                root_descriptor,
+                "root OCI index",
+                "application/vnd.oci.image.index.v1+json",
+            )
+            try:
+                nested = json.loads(nested_payload.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                reject("root OCI index blob is invalid JSON")
+            if (
+                not isinstance(nested, dict)
+                or nested.get("schemaVersion") != 2
+                or nested.get("mediaType") != "application/vnd.oci.image.index.v1+json"
+            ):
+                reject("root OCI index blob is not an OCI image index")
+            platform_descriptors = [
+                descriptor
+                for descriptor in nested.get("manifests", [])
+                if isinstance(descriptor, dict)
+                and descriptor.get("platform", {}).get("architecture") == "amd64"
+                and descriptor.get("platform", {}).get("os") == "linux"
+            ]
+            if len(platform_descriptors) != 1:
+                reject("OCI index does not contain exactly one linux/amd64 image manifest")
+            image_manifest_descriptor = platform_descriptors[0]
+        else:
+            reject("root OCI descriptor media type is invalid")
+    elif root.get("mediaType") == "application/vnd.oci.image.manifest.v1+json":
+        # Docker 29 also emits a direct OCI image manifest for some official
+        # single-platform images (for example nginx). It is a complete graph,
+        # but has no nested image-index layer, so validate it directly.
+        root_descriptor = root
+        if root_descriptor.get("digest") != expected_image_id:
+            reject("index.json root descriptor does not match Manifest image ID")
+        image_manifest_descriptor = root_descriptor
+    else:
+        reject("index.json is not a supported OCI image index or image manifest")
     expected_canonical, expected_tag = canonical_name(expected_image)
     annotations = root_descriptor.get("annotations")
     if not isinstance(annotations, dict):
@@ -161,43 +215,31 @@ with tarfile.open(archive_path, "r:") as archive:
             if key not in {"io.containerd.image.name", "org.opencontainers.image.ref.name"}:
                 reject("index.json contains an extra OCI image reference")
 
-    nested_payload = descriptor_bytes(
-        archive,
-        root_descriptor,
-        "root OCI index",
-        "application/vnd.oci.image.index.v1+json",
-    )
-    try:
-        nested = json.loads(nested_payload.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        reject(f"root OCI index blob is invalid JSON: {exc}")
-    if (
-        not isinstance(nested, dict)
-        or nested.get("schemaVersion") != 2
-        or nested.get("mediaType") != "application/vnd.oci.image.index.v1+json"
-    ):
-        reject("root OCI index blob is not an OCI image index")
-    platform_descriptors = [
-        descriptor
-        for descriptor in nested.get("manifests", [])
-        if isinstance(descriptor, dict)
-        and descriptor.get("platform", {}).get("architecture") == "amd64"
-        and descriptor.get("platform", {}).get("os") == "linux"
-    ]
-    if len(platform_descriptors) != 1:
-        reject("OCI index does not contain exactly one linux/amd64 image manifest")
     image_manifest_payload = descriptor_bytes(
         archive,
-        platform_descriptors[0],
+        image_manifest_descriptor,
         "linux/amd64 image manifest",
         "application/vnd.oci.image.manifest.v1+json",
     )
     try:
         image_manifest = json.loads(image_manifest_payload.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        reject(f"image manifest blob is invalid JSON: {exc}")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        reject("image manifest blob is invalid JSON")
+    if (
+        not isinstance(image_manifest, dict)
+        or image_manifest.get("schemaVersion") != 2
+        or image_manifest.get("mediaType") != "application/vnd.oci.image.manifest.v1+json"
+    ):
+        reject("image manifest blob is not an OCI image manifest")
+    oci_config_descriptor = image_manifest.get("config")
+    if not isinstance(oci_config_descriptor, dict) or oci_config_descriptor.get("mediaType") not in {
+        "application/vnd.oci.image.config.v1+json",
+        "application/vnd.docker.container.image.v1+json",
+    }:
+        reject("OCI config descriptor media type is invalid")
+    descriptor_bytes(archive, oci_config_descriptor, "OCI config")
     manifest_config_path, _ = blob_path(
-        f"blobs/sha256/{image_manifest.get('config', {}).get('digest', '').split(':', 1)[-1]}",
+        f"blobs/sha256/{oci_config_descriptor.get('digest', '').split(':', 1)[-1]}",
         "OCI config",
     )
     if manifest_config_path != config_path:
@@ -205,7 +247,20 @@ with tarfile.open(archive_path, "r:") as archive:
     manifest_layers = image_manifest.get("layers")
     if not isinstance(manifest_layers, list) or len(manifest_layers) != len(layer_paths):
         reject("OCI layers do not match manifest.json Layers")
+    allowed_layer_media_types = {
+        "application/vnd.oci.image.layer.v1.tar",
+        "application/vnd.oci.image.layer.v1.tar+gzip",
+        "application/vnd.oci.image.layer.v1.tar+zstd",
+        "application/vnd.oci.image.layer.nondistributable.v1.tar",
+        "application/vnd.oci.image.layer.nondistributable.v1.tar+gzip",
+        "application/vnd.docker.image.rootfs.diff.tar",
+        "application/vnd.docker.image.rootfs.diff.tar.gzip",
+        "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip",
+    }
     for index, descriptor in enumerate(manifest_layers):
+        if not isinstance(descriptor, dict) or descriptor.get("mediaType") not in allowed_layer_media_types:
+            reject(f"OCI layer {index} descriptor media type is invalid")
+        descriptor_bytes(archive, descriptor, f"OCI layer {index}")
         path, _ = blob_path(
             f"blobs/sha256/{descriptor.get('digest', '').split(':', 1)[-1]}",
             f"OCI layer {index}",

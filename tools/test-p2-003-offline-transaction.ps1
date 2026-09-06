@@ -42,21 +42,30 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ('remote-ops-p2-003-transaction-' +
 New-Item -ItemType Directory -Path $root | Out-Null
 
 function Get-Id([string]$Image) {
-    $id = (docker image inspect -f '{{.Id}}' $Image 2>$null).Trim()
-    if ($LASTEXITCODE -ne 0) { return $null }
-    return $id
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = (& docker image inspect -f '{{.Id}}' $Image 2>&1 | Out-String).Trim()
+        $exitCode = $LASTEXITCODE
+    }
+    finally { $ErrorActionPreference = $previousPreference }
+    if ($exitCode -ne 0) { return $null }
+    return $output
 }
 
 try {
     $index = 0
     foreach ($point in @('before-gateway-build', 'during-validation', 'during-save', 'during-manifest')) {
         $index += 1
-        $tag = "p2-003-rollback-test-$index"
+        $tag = "p2-003-rollback-test-$index-$([guid]::NewGuid().ToString('N'))"
         $apiTarget = "remote-ops/api:$tag"
         $gatewayTarget = "remote-ops/gateway:$tag"
         $out = Join-Path $root "output-$index"
         New-Item -ItemType Directory -Path $out | Out-Null
         [IO.File]::WriteAllText((Join-Path $out 'existing-output.marker'), 'preserve', [Text.Encoding]::ASCII)
+        if ($null -ne (Get-Id $apiTarget) -or $null -ne (Get-Id $gatewayTarget)) {
+            throw "transaction test temporary tag already exists: $tag"
+        }
         docker image tag $ApiBaselineImage $apiTarget
         if ($LASTEXITCODE -ne 0) { throw 'unable to create prior API test tag' }
         docker image tag $GatewayBaselineImage $gatewayTarget

@@ -82,6 +82,19 @@ build mode and archive SHA. No manual `docker tag`, pull or build is allowed.
 The rewriter intentionally rejects a legacy `manifest.json`-only archive.
 Such an archive is not silently accepted as a successful export; rebuild it
 with the Docker 29+ OCI archive contract before transferring the package.
+Docker may emit an untouched single-platform official image with a direct OCI
+image-manifest descriptor in `index.json`; the loaded validator accepts that
+form only when its complete config/layer graph and final reference validate.
+Business-image rewrites still require the indexed Docker 29+ form above.
+
+The real archive regression covers the default six-image P2-003 set (API,
+Gateway, MySQL 8.4/8.0, Guacamole and guacd). Set
+`REMOTE_OPS_TEST_INCLUDE_FRONTEND=1` to exercise the optional eight-image set
+including Frontend and nginx. Every archive is graph-validated; business
+archives are loaded one at a time. Official-image native reload is an explicit
+opt-in (`REMOTE_OPS_TEST_NATIVE_LOAD_OFFICIAL=1`) because a local Docker
+resource failure is a BLOCKED result, not evidence of a successful company
+load. The company Docker 29.1.3 load-only check remains pending.
 
 The default runtime uses internal HTTPS between API and Gateway. The API and
 Gateway certificates must be signed by the CA mounted through read-only files.

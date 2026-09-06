@@ -4,6 +4,7 @@ import copy
 import hashlib
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -68,8 +69,114 @@ def mutate_archive(source: Path, destination: Path, member_name: str, transform)
             destination_tar.addfile(member, payload)
 
 
+def mutate_oci_graph(
+    source: Path,
+    destination: Path,
+    *,
+    nested_transform=None,
+    image_manifest_transform=None,
+) -> None:
+    """Mutate an OCI index/image manifest while rebuilding its digest links."""
+    records: list[tuple[tarfile.TarInfo, bytes | None]] = []
+    with tarfile.open(source, "r:") as source_tar:
+        for member in source_tar:
+            payload = source_tar.extractfile(member).read() if member.isfile() else None
+            records.append((member, payload))
+
+    payloads = {member.name: payload for member, payload in records}
+    root = json.loads(payloads["index.json"].decode("utf-8"))
+    root_descriptor = root["manifests"][0]
+    nested_name = f"blobs/sha256/{root_descriptor['digest'][7:]}"
+    nested = json.loads(payloads[nested_name].decode("utf-8"))
+    image_index = next(
+        index
+        for index, descriptor in enumerate(nested["manifests"])
+        if descriptor.get("platform", {}).get("architecture") == "amd64"
+        and descriptor.get("platform", {}).get("os") == "linux"
+    )
+    image_descriptor = nested["manifests"][image_index]
+    image_name = f"blobs/sha256/{image_descriptor['digest'][7:]}"
+    image_manifest = json.loads(payloads[image_name].decode("utf-8"))
+
+    if image_manifest_transform is not None:
+        image_manifest = image_manifest_transform(image_manifest)
+        image_payload = json.dumps(image_manifest, separators=(",", ":")).encode("utf-8")
+        image_digest = "sha256:" + hashlib.sha256(image_payload).hexdigest()
+        image_name_rewritten = f"blobs/sha256/{image_digest[7:]}"
+        image_member = next(member for member, _ in records if member.name == image_name)
+        records = [record for record in records if record[0].name != image_name]
+        rewritten_member = copy.copy(image_member)
+        rewritten_member.name = image_name_rewritten
+        rewritten_member.size = len(image_payload)
+        records.append((rewritten_member, image_payload))
+        payloads.pop(image_name)
+        payloads[image_name_rewritten] = image_payload
+        nested["manifests"][image_index] = {
+            **image_descriptor,
+            "digest": image_digest,
+            "size": len(image_payload),
+        }
+
+    if nested_transform is not None:
+        nested = nested_transform(nested)
+    nested_payload = json.dumps(nested, separators=(",", ":")).encode("utf-8")
+    nested_digest = "sha256:" + hashlib.sha256(nested_payload).hexdigest()
+    nested_name_rewritten = f"blobs/sha256/{nested_digest[7:]}"
+    nested_member = next(member for member, _ in records if member.name == nested_name)
+    records = [record for record in records if record[0].name != nested_name]
+    rewritten_nested_member = copy.copy(nested_member)
+    rewritten_nested_member.name = nested_name_rewritten
+    rewritten_nested_member.size = len(nested_payload)
+    records.append((rewritten_nested_member, nested_payload))
+    payloads.pop(nested_name)
+    payloads[nested_name_rewritten] = nested_payload
+    root["manifests"][0] = {
+        **root_descriptor,
+        "digest": nested_digest,
+        "size": len(nested_payload),
+    }
+    payloads["index.json"] = json.dumps(root, separators=(",", ":")).encode("utf-8")
+
+    with tarfile.open(destination, "w:") as destination_tar:
+        for member, original_payload in records:
+            payload = payloads[member.name]
+            destination_tar.addfile(member, io.BytesIO(payload) if payload is not None else None)
+
+
+def replace_archive_member(source: Path, destination: Path, member_name: str, payload: bytes) -> None:
+    with tarfile.open(source, "r:") as source_tar, tarfile.open(destination, "w:") as destination_tar:
+        for member in source_tar:
+            member_payload = source_tar.extractfile(member) if member.isfile() else None
+            if member.name == member_name:
+                member.size = len(payload)
+                member_payload = io.BytesIO(payload)
+            destination_tar.addfile(member, member_payload)
+
+
+def archive_root_digest(archive: Path) -> str:
+    with tarfile.open(archive, "r:") as source_tar:
+        index = json.loads(source_tar.extractfile("index.json").read().decode("utf-8"))
+    return str(index["manifests"][0]["digest"])
+
+
+def docker_oom_detail(result: subprocess.CompletedProcess[str]) -> str:
+    output = result.stdout + result.stderr
+    for line in output.replace("\r", "").splitlines():
+        lowered = line.lower()
+        if "out of memory" in lowered or "pagealloc" in lowered or "cannot allocate memory" in lowered:
+            return line.strip()[:240]
+    return ""
+
+
 class LoadedImageProvenanceTests(unittest.TestCase):
-    """Exercise loaded-mode against real Docker 29 archives and native loads."""
+    """Exercise loaded-mode against real Docker 29 archives and native loads.
+
+    F16-07 covers the default six-image contract. Set
+    ``REMOTE_OPS_TEST_INCLUDE_FRONTEND=1`` to cover the optional eight-image
+    contract, and set ``REMOTE_OPS_TEST_NATIVE_LOAD_OFFICIAL=1`` to attempt an
+    isolated native load for every official archive. A Docker OOM in that
+    opt-in path is reported as BLOCKED, never as a passing regression.
+    """
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -169,7 +276,9 @@ class LoadedImageProvenanceTests(unittest.TestCase):
         write_json(manifest, entries)
         result = self._run_validator(manifest, source_commit)
         self.assertNotEqual(result.returncode, 0, name)
-        self.assertIn(expected, result.stdout + result.stderr, name)
+        output = result.stdout + result.stderr
+        self.assertIn(expected, output, name)
+        self.assertNotIn(str(self.root), output, name)
         print(f"LOADED_NEGATIVE_{name}=PASS")
 
     def test_real_docker_archive_and_loaded_mode_negative_matrix(self) -> None:
@@ -191,15 +300,54 @@ class LoadedImageProvenanceTests(unittest.TestCase):
         gateway_tag = f"remote-ops/gateway:{api_tag_suffix}"
         api_archive = self._save(api_id, "api-linux-amd64.tar")
         gateway_archive = self._save(gateway_id, "gateway-linux-amd64.tar")
+
+        # Docker 29 loads a legacy manifest-only tag declaration but does not
+        # create that tag because the OCI index still points at the source ref.
+        # This is the RED regression that motivated the complete graph rewrite.
+        legacy_tag = f"remote-ops/api:fe012-16c-legacy-red-{uuid.uuid4().hex}"
+        legacy_archive = self.root / "api-legacy-manifest-only.tar"
+        mutate_archive(
+            api_archive,
+            legacy_archive,
+            "manifest.json",
+            lambda document: [{**document[0], "RepoTags": [legacy_tag]}],
+        )
+        self.loaded_tags.append(legacy_tag)
+        legacy_loaded = run_command("docker", "load", "--input", str(legacy_archive))
+        self.assertEqual(legacy_loaded.returncode, 0, legacy_loaded.stdout + legacy_loaded.stderr)
+        legacy_inspect = run_command("docker", "image", "inspect", legacy_tag, check=False)
+        self.assertNotEqual(legacy_inspect.returncode, 0)
+        print("RED_OLD_MANIFEST_ONLY_LOAD=PASS image-id-loaded-target-tag-missing")
+
         self._rewrite(api_archive, api_tag)
         self._rewrite(gateway_archive, gateway_tag)
 
-        official_specs = (
+        include_frontend = os.environ.get("REMOTE_OPS_TEST_INCLUDE_FRONTEND") == "1"
+        frontend_id = frontend_inspect = frontend_tag = frontend_archive = None
+        if include_frontend:
+            frontend_id, frontend_inspect = self._business_image("remote-ops/frontend")
+            frontend_revision = str(
+                (frontend_inspect.get("Config") or {}).get("Labels", {}).get(
+                    "org.opencontainers.image.revision"
+                )
+            )
+            self.assertEqual(frontend_revision, source_commit)
+            frontend_mode = str(
+                (frontend_inspect.get("Config") or {}).get("Labels", {}).get("com.remoteops.build.mode")
+            )
+            self.assertIn(frontend_mode, {"online", "offline-rebase"})
+            frontend_tag = f"remote-ops/frontend:{api_tag_suffix}"
+            frontend_archive = self._save(frontend_id, "frontend-linux-amd64.tar")
+            self._rewrite(frontend_archive, frontend_tag)
+
+        official_specs = [
             ("mysql:8.4", "mysql-8.4-linux-amd64.tar"),
             ("mysql:8.0", "mysql-8.0-linux-amd64.tar"),
             ("guacamole/guacamole:1.6.0", "guacamole-linux-amd64.tar"),
             ("guacamole/guacd:1.6.0", "guacd-linux-amd64.tar"),
-        )
+        ]
+        if include_frontend:
+            official_specs.append(("nginx:1.27-alpine", "nginx-linux-amd64.tar"))
         official: list[tuple[str, dict[str, object], Path]] = []
         for image, archive_name in official_specs:
             inspect = docker_inspect(image)
@@ -210,23 +358,56 @@ class LoadedImageProvenanceTests(unittest.TestCase):
             archive = self._save(image, archive_name)
             official.append((image, inspect, archive))
 
-        # The official images are already present under their frozen tags; only
-        # the newly rewritten business archives need a native load in this
-        # regression.  The real archive structure for every six entry is still
-        # checked by the loaded-mode validator below.
-        for image in (api_tag, gateway_tag):
-            loaded = run_command("docker", "load", "--input", str(self.root / {
-                api_tag: api_archive,
-                gateway_tag: gateway_archive,
-                **{item[0]: item[2] for item in official},
-            }[image]))
-            self.assertEqual(loaded.returncode, 0)
-            self.loaded_tags.append(image)
-
-        entries = [
+        business_archives = {api_tag: api_archive, gateway_tag: gateway_archive}
+        native_load_blocked_reason = ""
+        business_entries = [
             self._manifest_entry(api_tag, api_inspect, api_archive, source_commit, "online"),
             self._manifest_entry(gateway_tag, gateway_inspect, gateway_archive, source_commit, "online"),
         ]
+        if include_frontend:
+            assert frontend_tag is not None and frontend_archive is not None and frontend_inspect is not None
+            business_archives[frontend_tag] = frontend_archive
+            business_entries.append(
+                self._manifest_entry(
+                    frontend_tag,
+                    frontend_inspect,
+                    frontend_archive,
+                    source_commit,
+                    str((frontend_inspect.get("Config") or {}).get("Labels", {}).get("com.remoteops.build.mode")),
+                )
+            )
+
+        # Each newly rewritten business archive is loaded in its own Docker
+        # invocation. Official archives are always graph-validated below; the
+        # expensive native official-image reload is opt-in so an OOM is a
+        # visible BLOCKED result instead of a false all-green claim.
+        for image, archive in business_archives.items():
+            self.loaded_tags.append(image)
+            loaded = run_command("docker", "load", "--input", str(archive), check=False)
+            if loaded.returncode != 0:
+                detail = docker_oom_detail(loaded)
+                if detail:
+                    native_load_blocked_reason = f"image={image} reason={detail}"
+                    print(f"NATIVE_LOAD_BLOCKED {native_load_blocked_reason}")
+                    break
+                self.fail(f"native Docker load failed for {image}: {loaded.stdout}{loaded.stderr}")
+            print(f"NATIVE_LOAD_BUSINESS_{image}=PASS")
+
+        if os.environ.get("REMOTE_OPS_TEST_NATIVE_LOAD_OFFICIAL") == "1":
+            for image, _inspect, archive in official:
+                loaded = run_command("docker", "load", "--input", str(archive), check=False)
+                if loaded.returncode != 0:
+                    detail = (loaded.stdout + loaded.stderr).replace("\r", " ").replace("\n", " ").strip()
+                    detail = detail[:240]
+                    oom_detail = docker_oom_detail(loaded)
+                    native_load_blocked_reason = f"image={image} reason={oom_detail or detail}"
+                    print(f"NATIVE_LOAD_BLOCKED {native_load_blocked_reason}")
+                    break
+                print(f"NATIVE_LOAD_OFFICIAL_{image}=PASS")
+        else:
+            print("NATIVE_LOAD_OFFICIAL=SKIPPED_EXISTING_DAEMON_TAGS")
+
+        entries = list(business_entries)
         for image, inspect, archive in official:
             entries.append(
                 self._manifest_entry(
@@ -239,12 +420,26 @@ class LoadedImageProvenanceTests(unittest.TestCase):
                 )
             )
 
+        print(f"F16_07_INCLUDE_FRONTEND={'1' if include_frontend else '0'}")
+        print(f"F16_07_IMAGE_COUNT={len(entries)}")
+        print(f"F16_07_ARCHIVE_GRAPH_COUNT={len(entries)}")
+
         positive_manifest = self.root / "positive.json"
         write_json(positive_manifest, entries)
         positive = self._run_validator(positive_manifest, source_commit)
-        self.assertEqual(positive.returncode, 0, positive.stdout + positive.stderr)
-        self.assertIn("archive metadata: PASS", positive.stdout)
-        self.assertIn("CHECK: image-provenance-loaded", positive.stdout)
+        if positive.returncode != 0:
+            detail = docker_oom_detail(positive)
+            if detail:
+                native_load_blocked_reason = native_load_blocked_reason or detail
+                print(f"NATIVE_LOAD_BLOCKED validator={detail}")
+            elif native_load_blocked_reason:
+                print(f"NATIVE_LOAD_BLOCKED validator={native_load_blocked_reason}")
+            else:
+                self.fail(positive.stdout + positive.stderr)
+        else:
+            self.assertIn("archive metadata: PASS", positive.stdout)
+            self.assertIn("CHECK: image-provenance-loaded", positive.stdout)
+            print("GREEN_COMPLETE_GRAPH_REWRITER_LOAD=PASS final-tag-id-arch-os-revision-mode")
 
         wrong_id = copy.deepcopy(entries)
         wrong_id[0]["image_id"] = "sha256:" + "0" * 64
@@ -288,6 +483,239 @@ class LoadedImageProvenanceTests(unittest.TestCase):
             "wrong-architecture",
         )
 
+        def set_arm64(document: dict[str, object]) -> dict[str, object]:
+            manifests = []
+            for descriptor in document["manifests"]:
+                if (
+                    descriptor.get("platform", {}).get("architecture") == "amd64"
+                    and descriptor.get("platform", {}).get("os") == "linux"
+                ):
+                    descriptor = {
+                        **descriptor,
+                        "platform": {**descriptor["platform"], "architecture": "arm64"},
+                    }
+                manifests.append(descriptor)
+            return {**document, "manifests": manifests}
+
+        wrong_archive_architecture_archive = self.root / "api-wrong-archive-architecture.tar"
+        mutate_oci_graph(
+            api_archive,
+            wrong_archive_architecture_archive,
+            nested_transform=set_arm64,
+        )
+        wrong_archive_architecture = copy.deepcopy(entries)
+        wrong_archive_architecture[0]["archive"] = wrong_archive_architecture_archive.name
+        wrong_archive_architecture[0]["sha256"] = sha256_file(wrong_archive_architecture_archive)
+        wrong_archive_architecture[0]["image_id"] = archive_root_digest(wrong_archive_architecture_archive)
+        self._assert_loaded_failure(
+            wrong_archive_architecture,
+            source_commit,
+            "OCI index does not contain exactly one linux/amd64 image manifest",
+            "wrong-archive-architecture",
+        )
+
+        def image_descriptor_media(document: dict[str, object]) -> dict[str, object]:
+            descriptors = []
+            for descriptor in document["manifests"]:
+                if (
+                    descriptor.get("platform", {}).get("architecture") == "amd64"
+                    and descriptor.get("platform", {}).get("os") == "linux"
+                ):
+                    descriptor = {**descriptor, "mediaType": "application/octet-stream"}
+                descriptors.append(descriptor)
+            return {**document, "manifests": descriptors}
+
+        wrong_image_descriptor_media_archive = self.root / "api-wrong-image-descriptor-media.tar"
+        mutate_oci_graph(
+            api_archive,
+            wrong_image_descriptor_media_archive,
+            nested_transform=image_descriptor_media,
+        )
+        wrong_image_descriptor_media = copy.deepcopy(entries)
+        wrong_image_descriptor_media[0]["archive"] = wrong_image_descriptor_media_archive.name
+        wrong_image_descriptor_media[0]["sha256"] = sha256_file(wrong_image_descriptor_media_archive)
+        wrong_image_descriptor_media[0]["image_id"] = archive_root_digest(wrong_image_descriptor_media_archive)
+        self._assert_loaded_failure(
+            wrong_image_descriptor_media,
+            source_commit,
+            "linux/amd64 image manifest descriptor media type is invalid",
+            "wrong-image-descriptor-media",
+        )
+
+        def image_descriptor_size(document: dict[str, object]) -> dict[str, object]:
+            descriptors = []
+            for descriptor in document["manifests"]:
+                if (
+                    descriptor.get("platform", {}).get("architecture") == "amd64"
+                    and descriptor.get("platform", {}).get("os") == "linux"
+                ):
+                    descriptor = {**descriptor, "size": descriptor["size"] + 1}
+                descriptors.append(descriptor)
+            return {**document, "manifests": descriptors}
+
+        wrong_image_descriptor_size_archive = self.root / "api-wrong-image-descriptor-size.tar"
+        mutate_oci_graph(
+            api_archive,
+            wrong_image_descriptor_size_archive,
+            nested_transform=image_descriptor_size,
+        )
+        wrong_image_descriptor_size = copy.deepcopy(entries)
+        wrong_image_descriptor_size[0]["archive"] = wrong_image_descriptor_size_archive.name
+        wrong_image_descriptor_size[0]["sha256"] = sha256_file(wrong_image_descriptor_size_archive)
+        wrong_image_descriptor_size[0]["image_id"] = archive_root_digest(wrong_image_descriptor_size_archive)
+        self._assert_loaded_failure(
+            wrong_image_descriptor_size,
+            source_commit,
+            "linux/amd64 image manifest descriptor size does not match its blob",
+            "wrong-image-descriptor-size",
+        )
+
+        wrong_image_schema_archive = self.root / "api-wrong-image-schema.tar"
+        mutate_oci_graph(
+            api_archive,
+            wrong_image_schema_archive,
+            image_manifest_transform=lambda document: {**document, "schemaVersion": 1},
+        )
+        wrong_image_schema = copy.deepcopy(entries)
+        wrong_image_schema[0]["archive"] = wrong_image_schema_archive.name
+        wrong_image_schema[0]["sha256"] = sha256_file(wrong_image_schema_archive)
+        wrong_image_schema[0]["image_id"] = archive_root_digest(wrong_image_schema_archive)
+        self._assert_loaded_failure(
+            wrong_image_schema,
+            source_commit,
+            "image manifest blob is not an OCI image manifest",
+            "wrong-image-schema",
+        )
+
+        wrong_image_media_archive = self.root / "api-wrong-image-media.tar"
+        mutate_oci_graph(
+            api_archive,
+            wrong_image_media_archive,
+            image_manifest_transform=lambda document: {
+                **document,
+                "mediaType": "application/octet-stream",
+            },
+        )
+        wrong_image_media = copy.deepcopy(entries)
+        wrong_image_media[0]["archive"] = wrong_image_media_archive.name
+        wrong_image_media[0]["sha256"] = sha256_file(wrong_image_media_archive)
+        wrong_image_media[0]["image_id"] = archive_root_digest(wrong_image_media_archive)
+        self._assert_loaded_failure(
+            wrong_image_media,
+            source_commit,
+            "image manifest blob is not an OCI image manifest",
+            "wrong-image-media",
+        )
+
+        wrong_config_media_archive = self.root / "api-wrong-config-media.tar"
+        mutate_oci_graph(
+            api_archive,
+            wrong_config_media_archive,
+            image_manifest_transform=lambda document: {
+                **document,
+                "config": {**document["config"], "mediaType": "application/octet-stream"},
+            },
+        )
+        wrong_config_media = copy.deepcopy(entries)
+        wrong_config_media[0]["archive"] = wrong_config_media_archive.name
+        wrong_config_media[0]["sha256"] = sha256_file(wrong_config_media_archive)
+        wrong_config_media[0]["image_id"] = archive_root_digest(wrong_config_media_archive)
+        self._assert_loaded_failure(
+            wrong_config_media,
+            source_commit,
+            "OCI config descriptor media type is invalid",
+            "wrong-config-media",
+        )
+
+        wrong_config_size_archive = self.root / "api-wrong-config-size.tar"
+        mutate_oci_graph(
+            api_archive,
+            wrong_config_size_archive,
+            image_manifest_transform=lambda document: {
+                **document,
+                "config": {**document["config"], "size": document["config"]["size"] + 1},
+            },
+        )
+        wrong_config_size = copy.deepcopy(entries)
+        wrong_config_size[0]["archive"] = wrong_config_size_archive.name
+        wrong_config_size[0]["sha256"] = sha256_file(wrong_config_size_archive)
+        wrong_config_size[0]["image_id"] = archive_root_digest(wrong_config_size_archive)
+        self._assert_loaded_failure(
+            wrong_config_size,
+            source_commit,
+            "OCI config descriptor size does not match its blob",
+            "wrong-config-size",
+        )
+
+        def wrong_layer_media(document: dict[str, object]) -> dict[str, object]:
+            layers = list(document["layers"])
+            layers[0] = {**layers[0], "mediaType": "application/octet-stream"}
+            return {**document, "layers": layers}
+
+        wrong_layer_media_archive = self.root / "api-wrong-layer-media.tar"
+        mutate_oci_graph(
+            api_archive,
+            wrong_layer_media_archive,
+            image_manifest_transform=wrong_layer_media,
+        )
+        wrong_layer_media = copy.deepcopy(entries)
+        wrong_layer_media[0]["archive"] = wrong_layer_media_archive.name
+        wrong_layer_media[0]["sha256"] = sha256_file(wrong_layer_media_archive)
+        wrong_layer_media[0]["image_id"] = archive_root_digest(wrong_layer_media_archive)
+        self._assert_loaded_failure(
+            wrong_layer_media,
+            source_commit,
+            "OCI layer 0 descriptor media type is invalid",
+            "wrong-layer-media",
+        )
+
+        wrong_layer_size_archive = self.root / "api-wrong-layer-size.tar"
+        mutate_oci_graph(
+            api_archive,
+            wrong_layer_size_archive,
+            image_manifest_transform=lambda document: {
+                **document,
+                "layers": [
+                    {**document["layers"][0], "size": document["layers"][0]["size"] + 1},
+                    *document["layers"][1:],
+                ],
+            },
+        )
+        wrong_layer_size = copy.deepcopy(entries)
+        wrong_layer_size[0]["archive"] = wrong_layer_size_archive.name
+        wrong_layer_size[0]["sha256"] = sha256_file(wrong_layer_size_archive)
+        wrong_layer_size[0]["image_id"] = archive_root_digest(wrong_layer_size_archive)
+        self._assert_loaded_failure(
+            wrong_layer_size,
+            source_commit,
+            "OCI layer 0 descriptor size does not match its blob",
+            "wrong-layer-size",
+        )
+
+        corrupt_json_archive = self.root / "api-corrupt-json.tar"
+        replace_archive_member(api_archive, corrupt_json_archive, "manifest.json", b"{not-json")
+        corrupt_json = copy.deepcopy(entries)
+        corrupt_json[0]["archive"] = corrupt_json_archive.name
+        corrupt_json[0]["sha256"] = sha256_file(corrupt_json_archive)
+        self._assert_loaded_failure(
+            corrupt_json,
+            source_commit,
+            "manifest.json is invalid JSON",
+            "corrupt-json",
+        )
+
+        corrupt_tar_archive = self.root / "api-corrupt-tar.tar"
+        corrupt_tar_archive.write_bytes(b"not a Docker archive")
+        corrupt_tar = copy.deepcopy(entries)
+        corrupt_tar[0]["archive"] = corrupt_tar_archive.name
+        corrupt_tar[0]["sha256"] = sha256_file(corrupt_tar_archive)
+        self._assert_loaded_failure(
+            corrupt_tar,
+            source_commit,
+            "archive is corrupt or metadata is invalid",
+            "corrupt-tar",
+        )
+
         old_tag_archive = self.root / "api-old-tag.tar"
         mutate_archive(
             api_archive,
@@ -324,6 +752,9 @@ class LoadedImageProvenanceTests(unittest.TestCase):
             "extra OCI image reference",
             "old-oci-ref",
         )
+
+        if native_load_blocked_reason:
+            self.skipTest(f"NATIVE_LOAD_BLOCKED {native_load_blocked_reason}")
 
 
 if __name__ == "__main__":

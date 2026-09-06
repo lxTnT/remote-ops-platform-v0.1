@@ -84,7 +84,6 @@ $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('remote-ops-p2-003-archive-' +
 $archivePath = Join-Path $tempRoot 'remote-ops_api-fe012-16c-linux-amd64.tar'
 $extractRoot = Join-Path $tempRoot 'extract'
 New-Item -ItemType Directory -Force -Path $extractRoot | Out-Null
-$targetLoaded = $false
 try {
     $existingTarget = Invoke-Native 'docker' @('image', 'inspect', $targetTag)
     if ($existingTarget.ExitCode -eq 0) { throw "isolated target tag already exists: $targetTag" }
@@ -162,9 +161,13 @@ try {
     Write-Output 'CHECK: manifest-config-layer-relation=PASS'
 
     $load = Invoke-Native 'docker' @('load', '--input', $archivePath)
-    if ($load.ExitCode -ne 0) { throw "native docker load failed`n$($load.Output)" }
-    $targetLoaded = $true
+    Write-Output "NATIVE_LOAD_EXIT=$($load.ExitCode)"
     Write-Output "NATIVE_LOAD_OUTPUT=$($load.Output)"
+    if ($load.ExitCode -ne 0) {
+        Write-Output 'NATIVE_LOAD_STATUS=FAIL'
+        throw "native docker load failed`n$($load.Output)"
+    }
+    Write-Output 'NATIVE_LOAD_STATUS=PASS'
     $loaded = Read-DockerInspect $targetTag
     Assert-Equal ([string]$loaded.Id).ToLowerInvariant() $sourceId 'loaded final tag has the wrong image ID'
     Assert-Equal ([string]$loaded.Architecture) 'amd64' 'loaded final tag has the wrong architecture'
@@ -174,9 +177,11 @@ try {
     Write-Output 'CHECK: native-load-final-tag-id-arch-os-revision-mode=PASS'
 }
 finally {
-    if ($targetLoaded) {
+    $targetPresent = Invoke-Native 'docker' @('image', 'inspect', $targetTag)
+    if ($targetPresent.ExitCode -eq 0) {
         $remove = Invoke-Native 'docker' @('image', 'rm', $targetTag)
         if ($remove.ExitCode -ne 0) { Write-Warning "temporary target tag cleanup failed: $targetTag`n$($remove.Output)" }
+        else { Write-Output 'NATIVE_LOAD_TEMP_TAG_CLEANUP=PASS' }
     }
     if (Test-Path -LiteralPath $tempRoot) { Remove-Item -LiteralPath $tempRoot -Recurse -Force }
 }
