@@ -29,6 +29,11 @@ Require-Text $builderText 'GetFullPath($Directory)' 'output-directory lock path 
 Require-Text $builderText 'output-directory lock' 'output-directory lock ownership is not documented in code'
 Require-Text $builderText 'function Assert-OfflinePathHasNoReparse' 'output-directory lock does not reject reparse aliases'
 Require-Text $builderText 'Assert-OfflinePathHasNoReparse $Directory' 'output-directory lock does not guard the requested path before hashing'
+Require-Text $builderText 'function Inspect-TargetTag' 'target tag inspection does not distinguish absent from Docker errors'
+Require-Text $builderText 'function Throw-TargetTagBlocked' 'target tag races have no fixed blocked-code helper'
+Require-Text $builderText 'BLOCKED_CODE=DOCKER_TAG_EXTERNAL_REPLACEMENT' 'target tag races do not use the fixed external-replacement blocked code'
+Require-Text $builderText 'BLOCKED_CODE=DOCKER_TAG_RECHECK_FAILED' 'target tag inspect errors do not fail closed with a fixed blocked code'
+Require-Text $builderText 'function Publish-TargetTag' 'stable tag publication is not centralized behind the race guard'
 if ($builderText.Contains('remote-ops-p2-003-offline-image-builder-$ImageTag.lock')) {
     throw 'builder lock is still scoped only by ImageTag'
 }
@@ -36,15 +41,9 @@ Require-Text $builderText '$builderLock.Dispose()' 'builder lock is not released
 Require-Before $builderText '$builderLock = Enter-OfflineImageBuilderLock' 'foreach ($target in $finalTargets)' 'builder lock must cover final-tag preflight'
 Require-Before $builderText 'foreach ($target in $finalTargets)' 'New-Item -ItemType Directory -Path $stagingOut' 'final-tag preflight must remain before staging creation'
 
-Require-Text $builderText 'Assert-TargetTagAbsent $apiTarget' 'API final-tag absent recheck is missing'
-Require-Text $builderText 'Assert-TargetTagAbsent $gatewayTarget' 'Gateway final-tag absent recheck is missing'
-Require-Text $builderText 'Assert-TargetTagAbsent $frontendTarget' 'Frontend final-tag absent recheck is missing'
-Require-Text $builderText "Assert-TargetUnchanged `$apiTarget `$apiPreviousId 'stable tag publish'" 'API final-tag ownership recheck is missing'
-Require-Text $builderText "Assert-TargetUnchanged `$gatewayTarget `$gatewayPreviousId 'stable tag publish'" 'Gateway final-tag ownership recheck is missing'
-Require-Text $builderText "Assert-TargetUnchanged `$frontendTarget `$frontendPreviousId 'stable tag publish'" 'Frontend final-tag ownership recheck is missing'
-Require-Before $builderText "Assert-TargetTagAbsent `$apiTarget`n    Assert-TargetUnchanged `$apiTarget" "Run 'docker' @('image', 'tag', `$apiStageTarget, `$apiTarget)" 'API final-tag recheck must be immediately before publication'
-Require-Before $builderText "Assert-TargetTagAbsent `$gatewayTarget`n    Assert-TargetUnchanged `$gatewayTarget" "Run 'docker' @('image', 'tag', `$gatewayStageTarget, `$gatewayTarget)" 'Gateway final-tag recheck must be immediately before publication'
-Require-Before $builderText "Assert-TargetTagAbsent `$frontendTarget`n        Assert-TargetUnchanged `$frontendTarget" "Run 'docker' @('image', 'tag', `$frontendStageTarget, `$frontendTarget)" 'Frontend final-tag recheck must be immediately before publication'
+Require-Text $builderText 'Publish-TargetTag $apiStageTarget $apiTarget $apiNewId $apiPreviousId ([ref]$apiTargetPublished)' 'API final-tag absent recheck/publication is missing'
+Require-Text $builderText 'Publish-TargetTag $gatewayStageTarget $gatewayTarget $gatewayNewId $gatewayPreviousId ([ref]$gatewayTargetPublished)' 'Gateway final-tag absent recheck/publication is missing'
+Require-Text $builderText 'Publish-TargetTag $frontendStageTarget $frontendTarget $frontendNewId $frontendPreviousId ([ref]$frontendTargetPublished)' 'Frontend final-tag absent recheck/publication is missing'
 
 Require-Text $builderText 'BLOCKED_CODE=OUTPUT_BACKUP_CLEANUP_FAILED' 'old output backup cleanup failure is not blocking'
 Require-Text $builderText 'BLOCKED_CODE=STAGING_IMAGE_CLEANUP_FAILED' 'staging image cleanup failure is not blocking'
@@ -105,11 +104,19 @@ Require-Text $negativeTest 'temporary tree containing a reparse point' 'negative
 $archiveTest = (Get-Content -Raw -LiteralPath (Join-Path $repo 'tools/test-p2-003-offline-archive.ps1')).Replace("`r`n", "`n").Replace("`r", "`n")
 Require-Text $archiveTest 'function Test-ArchiveTempRootSafe' 'archive test temporary-root cleanup lacks ownership and reparse guards'
 Require-Text $archiveTest 'archive temporary root remains after cleanup' 'archive test temporary-root cleanup is not verified'
-Require-Text $archiveTest '$loadedTargetId = Get-DockerImageId $targetTag' 'archive test does not capture the loaded target image ID before validation'
+Require-Text $archiveTest 'function Inspect-DockerImageId' 'archive test does not classify Docker image inspect outcomes'
+Require-Text $archiveTest "State = 'ERROR'" 'archive test folds unexpected Docker inspect errors into tag absence'
+Require-Text $archiveTest 'BLOCKED_CODE=ARCHIVE_TARGET_IMAGE_INSPECT_FAILED' 'archive test has no fixed blocked code for unexpected target inspect errors'
+Require-Text $archiveTest '$loadedTarget = Get-DockerImageId $targetTag' 'archive test does not classify the loaded target image before validation'
 Require-Text $archiveTest '$targetTagExpectedId = $sourceId' 'archive test target ownership is not bound to the expected immutable source ID'
-Require-Text $archiveTest 'if ($null -ne $loadedTargetId -and $loadedTargetId -eq $targetTagExpectedId)' 'archive test marks a target tag owned without an exact immutable ID match'
+Require-Text $archiveTest "if (`$loadedTarget.State -eq 'PRESENT' -and `$loadedTarget.Id -eq `$targetTagExpectedId)" 'archive test marks a target tag without an exact immutable ID match'
+Require-Text $archiveTest "if (`$loadedTarget.State -eq 'ERROR' -or `$loadedTarget.State -eq 'INVALID')" 'archive test does not fail closed on target inspect errors'
+Require-Text $archiveTest "if (`$loadedTarget.State -eq 'ABSENT')" 'archive test does not reject a missing loaded target tag explicitly'
 if ($archiveTest.Contains('$targetTagOwned = $null -ne $loadedTargetId')) {
     throw 'archive test still owns a target tag merely because an image ID was observed'
+}
+if ($archiveTest.Contains('$loadedTargetId -eq $targetTagExpectedId')) {
+    throw 'archive test still compares a collapsed image-inspect result'
 }
 Require-Text $archiveTest 'BLOCKED_CODE=ARCHIVE_TARGET_IMAGE_ID_MISMATCH' 'archive test wrong target image ID is not a blocked failure'
 Require-Text $archiveTest 'Inspect-DockerImageId $targetTag' 'archive test target cleanup has no immutable ID recheck'
@@ -117,6 +124,26 @@ Require-Text $archiveTest 'BLOCKED_CODE=ARCHIVE_TARGET_TAG_MISSING' 'archive tes
 Require-Text $archiveTest 'BLOCKED_CODE=ARCHIVE_TARGET_TAG_RECHECK_FAILED' 'archive test target recheck failure is not blocked'
 Require-Text $archiveTest 'BLOCKED_CODE=ARCHIVE_TARGET_TAG_CLEANUP_VERIFY_FAILED' 'archive test target cleanup is not verified'
 Require-Text $archiveTest 'BLOCKED_CODE=DOCKER_IMAGE_RM_FAILED' 'archive test target cleanup failure is not blocked'
+
+$packageBuilder = (Get-Content -Raw -LiteralPath (Join-Path $repo 'tools/build-fe012-package.ps1')).Replace("`r`n", "`n").Replace("`r", "`n")
+Require-Text $packageBuilder '$stageRootOwnerMarker' 'FE-012 package stage root has no owner marker path'
+Require-Text $packageBuilder 'function New-StageRootWithOwnerMarker' 'FE-012 package stage root ownership is not established explicitly'
+Require-Text $packageBuilder 'function Assert-StageRootOwned' 'FE-012 package stage root ownership is not revalidated before cleanup'
+Require-Text $packageBuilder 'function Assert-StageRootTreeSafe' 'FE-012 package stage root cleanup lacks a recursive reparse guard'
+Require-Text $packageBuilder 'BLOCKED_CODE=STAGE_ROOT_CLEANUP_FAILED' 'FE-012 package stage root cleanup failure is not fixed-code blocked'
+Require-Text $packageBuilder 'function Remove-OwnedStageRoot' 'FE-012 package stage root cleanup is not ownership guarded'
+Require-Text $packageBuilder 'Remove-OwnedStageRoot' 'FE-012 package builder does not invoke owned stage root cleanup'
+if ($packageBuilder.Contains('Remove-Item -LiteralPath $stageRoot -Recurse -Force')) {
+    throw 'FE-012 package builder still recursively removes stageRoot without the ownership guard'
+}
+
+$p2dValidator = (Get-Content -Raw -LiteralPath (Join-Path $repo 'tools/validate-p2-003d.ps1')).Replace("`r`n", "`n").Replace("`r", "`n")
+Require-Text $p2dValidator 'function Remove-OwnedCustomEnv' 'P2-003D custom env cleanup helper is missing'
+Require-Text $p2dValidator 'BLOCKED_CODE=CUSTOM_ENV_CLEANUP_FAILED' 'P2-003D custom env cleanup failure is not fixed-code blocked'
+Require-Text $p2dValidator 'Remove-Item -LiteralPath $Path -Force -ErrorAction Stop' 'P2-003D custom env deletion still suppresses errors'
+if ($p2dValidator.Contains('Remove-Item -LiteralPath $customEnv -Force -ErrorAction SilentlyContinue')) {
+    throw 'P2-003D custom env cleanup still suppresses deletion failures'
+}
 
 $provenanceTest = (Get-Content -Raw -LiteralPath (Join-Path $repo 'tools/tests/test_validate_image_provenance_loaded.py')).Replace("`r`n", "`n").Replace("`r", "`n")
 Require-Text $provenanceTest 'cls.owned_tags: list[tuple[str, str]]' 'business owned tag cleanup is not bound to an immutable image ID'
@@ -132,6 +159,8 @@ Require-Text $provenanceTest '                container_id,' 'disposable source 
 Require-Text $provenanceTest '"container", "rm", container_id' 'disposable source container cleanup is not bound to the immutable ID'
 Require-Text $provenanceTest 'unexpected-repotags' 'owned image ID cleanup does not refuse remaining RepoTags'
 Require-Text $provenanceTest 'image_id}:not-removed' 'owned image ID cleanup is not verified after removal'
+Require-Text $provenanceTest 'legacy_inspect_output' 'legacy negative does not classify Docker inspect outcomes'
+Require-Text $provenanceTest 'legacy tag absence check' 'legacy negative can pass without an explicit absent tag result'
 if ($provenanceTest.Contains('for image in getattr(cls, "owned_tags", [])')) {
     throw 'business owned tag cleanup still removes a tag without its expected image ID'
 }

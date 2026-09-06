@@ -525,6 +525,14 @@ class LoadedImageProvenanceTests(unittest.TestCase):
             image,
             check=False,
         )
+        inspect_output = (result.stdout + result.stderr).lower()
+        if result.returncode != 0:
+            if "no such image" in inspect_output or "no such object" in inspect_output:
+                return False
+            detail = docker_oom_detail(result)
+            if detail:
+                self.fail(f"BLOCKED Docker image ownership inspect: {detail}")
+            self.fail(f"BLOCKED Docker image ownership inspect unavailable: {image}")
         observed_id = result.stdout.strip().lower()
         if result.returncode == 0 and observed_id == expected_id.lower():
             record = (image, expected_id.lower())
@@ -844,7 +852,17 @@ class LoadedImageProvenanceTests(unittest.TestCase):
             self.fail(f"BLOCKED old-flow Docker load failed for {legacy_tag}")
         self._mark_owned_if_expected(legacy_tag, api_id)
         legacy_inspect = run_command("docker", "image", "inspect", legacy_tag, check=False)
-        self.assertNotEqual(legacy_inspect.returncode, 0)
+        legacy_inspect_output = (legacy_inspect.stdout + legacy_inspect.stderr).lower()
+        if legacy_inspect.returncode == 0:
+            self.fail(f"legacy manifest-only load unexpectedly created target tag: {legacy_tag}")
+        # The legacy tag absence check is PASS only for Docker's explicit
+        # absent-tag response. Any other inspect/CLI failure is BLOCKED and
+        # must not be mistaken for the historical missing-tag regression.
+        if "no such image" not in legacy_inspect_output and "no such object" not in legacy_inspect_output:
+            detail = docker_oom_detail(legacy_inspect)
+            if detail:
+                self.fail(f"BLOCKED legacy tag absence check: {detail}")
+            self.fail(f"BLOCKED legacy tag absence check unavailable: {legacy_tag}")
         print("RED_OLD_MANIFEST_ONLY_LOAD=PASS image-id-loaded-target-tag-missing")
 
         self._assert_tag_absent(api_tag)

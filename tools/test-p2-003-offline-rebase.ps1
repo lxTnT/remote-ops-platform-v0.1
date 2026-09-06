@@ -37,8 +37,8 @@ Require-Text $builderText 'Restore-TargetTag' 'target tag rollback contract is m
 Require-Text $builderText 'Assert-TargetTagAbsent' 'final target tag absence preflight is missing'
 Require-Text $builderText 'stable target tag already exists' 'existing stable target tag is not rejected'
 Require-Text $builderText 'if ($IncludeFrontend) { $finalTargets += $frontendTarget }' 'Frontend final tag is not covered by the absence preflight'
-Require-Text $builderText 'Assert-TargetTagAbsent $apiTarget' 'API final tag is not checked before publication'
-Require-Text $builderText 'Assert-TargetTagAbsent $gatewayTarget' 'Gateway final tag is not checked before publication'
+Require-Text $builderText 'Publish-TargetTag $apiStageTarget $apiTarget $apiNewId $apiPreviousId ([ref]$apiTargetPublished)' 'API final tag is not checked before publication'
+Require-Text $builderText 'Publish-TargetTag $gatewayStageTarget $gatewayTarget $gatewayNewId $gatewayPreviousId ([ref]$gatewayTargetPublished)' 'Gateway final tag is not checked before publication'
 if ($builderText.IndexOf('foreach ($target in $finalTargets)') -gt $builderText.IndexOf('New-Item -ItemType Directory -Path $stagingOut')) {
     throw 'final target absence preflight occurs after staging creation'
 }
@@ -121,7 +121,7 @@ try {
         $collisionExitCode = $LASTEXITCODE
     }
     finally { $ErrorActionPreference = $collisionPreference }
-    if ($collisionExitCode -eq 0 -or -not $collisionResult.Contains('stable target tag already exists')) {
+    if ($collisionExitCode -eq 0 -or -not $collisionResult.Contains('BLOCKED_CODE=DOCKER_TAG_EXTERNAL_REPLACEMENT')) {
         throw 'existing stable target tag was not rejected before build/staging'
     }
     if (Test-Path -LiteralPath $collisionOutput) {

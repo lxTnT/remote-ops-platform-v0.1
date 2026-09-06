@@ -23,6 +23,21 @@ function Fail([string]$Reason) {
     exit 1
 }
 
+function Remove-OwnedCustomEnv([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return }
+    try {
+        if (-not (Test-Path -LiteralPath $Path)) { return }
+        Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if (Test-Path -LiteralPath $Path) {
+            throw "custom env file remains after cleanup: $Path"
+        }
+    }
+    catch {
+        Write-Output 'BLOCKED_CODE=CUSTOM_ENV_CLEANUP_FAILED'
+        throw "BLOCKED: custom env cleanup failed: $($_.Exception.Message)"
+    }
+}
+
 function Test-SyncWorkerTopology([string]$Text) {
     $block = [regex]::Match($Text, '(?ms)^  sync-worker:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
     if ([string]::IsNullOrWhiteSpace($block)) { return $false }
@@ -621,7 +636,7 @@ if (Get-Command docker -ErrorAction SilentlyContinue) {
             if ($customRenderedComposeText -notmatch [regex]::Escape($fieldName)) { Fail "rendered Compose lost custom Feishu field mapping value: $fieldName" }
         }
     } finally {
-        Remove-Item -LiteralPath $customEnv -Force -ErrorAction SilentlyContinue
+        Remove-OwnedCustomEnv $customEnv
     }
     $renderedSchemaBlock = [regex]::Match($renderedComposeText, '(?ms)^  guac-schema:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
     if ([string]::IsNullOrWhiteSpace($renderedSchemaBlock)) { Fail 'rendered guac-schema service block is missing' }

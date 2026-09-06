@@ -11,7 +11,7 @@ $builder = Join-Path $PSScriptRoot 'build-p2-003-offline-images.ps1'
 $builderText = Get-Content -Raw -LiteralPath $builder
 $rewriterText = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'rewrite-docker-archive-tag.py')
 $manifestFailureIndex = $builderText.IndexOf("Invoke-TestFailure 'during-manifest'")
-$apiPublishIndex = $builderText.IndexOf("Run 'docker' @('image', 'tag', `$apiStageTarget, `$apiTarget)")
+$apiPublishIndex = $builderText.IndexOf('Publish-TargetTag $apiStageTarget $apiTarget $apiNewId $apiPreviousId')
 if ($manifestFailureIndex -lt 0 -or $apiPublishIndex -lt 0 -or $apiPublishIndex -lt $manifestFailureIndex) {
     throw 'stable target tags are published before save/Manifest completion'
 }

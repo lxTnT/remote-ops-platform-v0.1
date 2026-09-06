@@ -152,16 +152,14 @@ function Test-ImagePresent([string]$Image) {
 }
 
 function Assert-TargetTagAbsent([string]$Target) {
-    $previousPreference = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        $output = (& docker image inspect $Target 2>&1 | Out-String).Trim()
-        $inspectExitCode = $LASTEXITCODE
+    $inspection = Inspect-TargetTag $Target
+    if ($inspection.State -eq 'PRESENT') {
+        Throw-TargetTagBlocked 'DOCKER_TAG_EXTERNAL_REPLACEMENT' `
+            "stable target tag already exists: $Target"
     }
-    finally { $ErrorActionPreference = $previousPreference }
-    if ($inspectExitCode -eq 0) { throw "stable target tag already exists: $Target" }
-    if ($output -notmatch '(?i)no such image|no such object') {
-        throw 'unable to verify stable target tag is absent'
+    if ($inspection.State -eq 'ERROR' -or $inspection.State -eq 'INVALID') {
+        Throw-TargetTagBlocked 'DOCKER_TAG_RECHECK_FAILED' `
+            "unable to verify stable target tag is absent: $Target"
     }
 }
 
@@ -392,6 +390,45 @@ function Get-ImageInspect([string]$Image) {
     $value = docker image inspect $Image | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or @($value).Count -ne 1) { throw "unable to inspect image: $Image" }
     return @($value)[0]
+}
+
+function Inspect-TargetTag([string]$Target) {
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = (& docker image inspect $Target 2>&1 | Out-String).Trim()
+        $exitCode = $LASTEXITCODE
+    }
+    finally { $ErrorActionPreference = $previousPreference }
+    if ($exitCode -eq 0) {
+        try {
+            $document = @($output | ConvertFrom-Json)
+        }
+        catch {
+            return [pscustomobject]@{ State = 'INVALID'; Id = $null; Output = $output }
+        }
+        if ($document.Count -ne 1) {
+            return [pscustomobject]@{ State = 'INVALID'; Id = $null; Output = $output }
+        }
+        $id = ([string]$document[0].Id).ToLowerInvariant()
+        if ($id -notmatch '^sha256:[0-9a-f]{64}$') {
+            return [pscustomobject]@{ State = 'INVALID'; Id = $null; Output = $output }
+        }
+        return [pscustomobject]@{ State = 'PRESENT'; Id = $id; Output = $output }
+    }
+    if ($output -match '(?i)no such image|no such object') {
+        return [pscustomobject]@{ State = 'ABSENT'; Id = $null; Output = $output }
+    }
+    return [pscustomobject]@{ State = 'ERROR'; Id = $null; Output = $output }
+}
+
+function Throw-TargetTagBlocked([string]$Code, [string]$Message) {
+    switch ($Code) {
+        'DOCKER_TAG_EXTERNAL_REPLACEMENT' { [Console]::WriteLine('BLOCKED_CODE=DOCKER_TAG_EXTERNAL_REPLACEMENT'); break }
+        'DOCKER_TAG_RECHECK_FAILED' { [Console]::WriteLine('BLOCKED_CODE=DOCKER_TAG_RECHECK_FAILED'); break }
+        default { [Console]::WriteLine("BLOCKED_CODE=$Code") }
+    }
+    throw "BLOCKED: $Message"
 }
 
 function Capture-StagingImageId([string]$StageTarget) {
@@ -703,24 +740,83 @@ function Get-OptionalImageId([string]$Image) {
 }
 
 function Restore-TargetTag([string]$Target, [string]$PreviousId, [string]$NewId) {
-    $currentId = Get-OptionalImageId $Target
-    if ($null -ne $currentId -and $currentId -ne $NewId) {
-        throw "refusing to overwrite externally changed target tag during rollback: $Target"
+    $current = Inspect-TargetTag $Target
+    if ($current.State -eq 'ERROR' -or $current.State -eq 'INVALID') {
+        Throw-TargetTagBlocked 'DOCKER_TAG_RECHECK_FAILED' `
+            "unable to inspect target tag during rollback: $Target"
     }
-    if ($null -ne $currentId) { Run 'docker' @('image', 'rm', $Target) | Out-Null }
+    if ($current.State -eq 'PRESENT' -and $current.Id -ne $NewId) {
+        Throw-TargetTagBlocked 'DOCKER_TAG_EXTERNAL_REPLACEMENT' `
+            "refusing to overwrite externally changed target tag during rollback: $Target"
+    }
+    if ($current.State -eq 'PRESENT') {
+        try { Run 'docker' @('image', 'rm', $Target) | Out-Null }
+        catch {
+            Throw-TargetTagBlocked 'DOCKER_TAG_EXTERNAL_REPLACEMENT' `
+                "target tag removal during rollback failed: $Target"
+        }
+        $afterRemove = Inspect-TargetTag $Target
+        if ($afterRemove.State -ne 'ABSENT') {
+            $code = if ($afterRemove.State -eq 'ERROR' -or $afterRemove.State -eq 'INVALID') {
+                'DOCKER_TAG_RECHECK_FAILED'
+            }
+            else { 'DOCKER_TAG_EXTERNAL_REPLACEMENT' }
+            Throw-TargetTagBlocked $code "target tag was not removed during rollback: $Target"
+        }
+    }
     if (-not [string]::IsNullOrWhiteSpace($PreviousId)) {
         Run 'docker' @('image', 'tag', $PreviousId, $Target) | Out-Null
     }
 }
 
 function Assert-TargetUnchanged([string]$Target, [string]$PreviousId, [string]$Point) {
-    $currentId = Get-OptionalImageId $Target
+    $current = Inspect-TargetTag $Target
+    if ($current.State -eq 'ERROR' -or $current.State -eq 'INVALID') {
+        Throw-TargetTagBlocked 'DOCKER_TAG_RECHECK_FAILED' `
+            "unable to inspect stable target tag at ${Point}: $Target"
+    }
     if ([string]::IsNullOrWhiteSpace($PreviousId)) {
-        if ($null -ne $currentId) { throw "stable target was published before $Point completed: $Target" }
+        if ($current.State -eq 'PRESENT') {
+            Throw-TargetTagBlocked 'DOCKER_TAG_EXTERNAL_REPLACEMENT' `
+                "stable target was published before $Point completed: $Target"
+        }
     }
-    elseif ($currentId -ne $PreviousId) {
-        throw "stable target changed before $Point completed: $Target"
+    elseif ($current.State -eq 'ABSENT' -or $current.Id -ne $PreviousId) {
+        Throw-TargetTagBlocked 'DOCKER_TAG_EXTERNAL_REPLACEMENT' `
+            "stable target changed before $Point completed: $Target"
     }
+}
+
+function Publish-TargetTag(
+    [string]$StageTarget,
+    [string]$Target,
+    [string]$ExpectedId,
+    [string]$PreviousId,
+    [ref]$Published
+) {
+    $Published.Value = $false
+    Assert-TargetTagAbsent $Target
+    Assert-TargetUnchanged $Target $PreviousId 'stable tag publish'
+    try {
+        Run 'docker' @('image', 'tag', $StageTarget, $Target) | Out-Null
+        # Record publication before the post-tag inspect so a later recheck
+        # failure still enters the transaction's controlled rollback path.
+        $Published.Value = $true
+    }
+    catch {
+        Throw-TargetTagBlocked 'DOCKER_TAG_EXTERNAL_REPLACEMENT' `
+            "stable target publication failed or raced with an external tag operation: $Target"
+    }
+    $published = Inspect-TargetTag $Target
+    if ($published.State -eq 'ERROR' -or $published.State -eq 'INVALID') {
+        Throw-TargetTagBlocked 'DOCKER_TAG_RECHECK_FAILED' `
+            "stable target publication could not be rechecked: $Target"
+    }
+    if ($published.State -ne 'PRESENT' -or $published.Id -ne $ExpectedId) {
+        Throw-TargetTagBlocked 'DOCKER_TAG_EXTERNAL_REPLACEMENT' `
+            "stable target publication was externally changed: $Target"
+    }
+    return $true
 }
 
 $apiTarget = "remote-ops/api:$ImageTag"
@@ -965,22 +1061,11 @@ try {
     # failure between the two tag operations restores only what changed.  The
     # absent/unchanged checks are repeated immediately before each publication
     # to narrow the daemon race window.
-    Assert-TargetTagAbsent $apiTarget
-    Assert-TargetUnchanged $apiTarget $apiPreviousId 'stable tag publish'
-    Run 'docker' @('image', 'tag', $apiStageTarget, $apiTarget) | Out-Null
-    $apiTargetPublished = $true
-    if ((Get-OptionalImageId $apiTarget) -ne $apiNewId) { throw "stable API target publish verification failed: $apiTarget" }
-    Assert-TargetTagAbsent $gatewayTarget
-    Assert-TargetUnchanged $gatewayTarget $gatewayPreviousId 'stable tag publish'
-    Run 'docker' @('image', 'tag', $gatewayStageTarget, $gatewayTarget) | Out-Null
-    $gatewayTargetPublished = $true
-    if ((Get-OptionalImageId $gatewayTarget) -ne $gatewayNewId) { throw "stable Gateway target publish verification failed: $gatewayTarget" }
+    Publish-TargetTag $apiStageTarget $apiTarget $apiNewId $apiPreviousId ([ref]$apiTargetPublished)
+    Publish-TargetTag $gatewayStageTarget $gatewayTarget $gatewayNewId $gatewayPreviousId ([ref]$gatewayTargetPublished)
+
     if ($IncludeFrontend) {
-        Assert-TargetTagAbsent $frontendTarget
-        Assert-TargetUnchanged $frontendTarget $frontendPreviousId 'stable tag publish'
-        Run 'docker' @('image', 'tag', $frontendStageTarget, $frontendTarget) | Out-Null
-        $frontendTargetPublished = $true
-        if ((Get-OptionalImageId $frontendTarget) -ne $frontendNewId) { throw "stable Frontend target publish verification failed: $frontendTarget" }
+        Publish-TargetTag $frontendStageTarget $frontendTarget $frontendNewId $frontendPreviousId ([ref]$frontendTargetPublished)
     }
 
     try {

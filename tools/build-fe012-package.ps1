@@ -374,11 +374,124 @@ $imageRoot = (Resolve-Path (Join-Path $repoRoot $ImageDirectory)).Path
 $jarPath = (Resolve-Path (Join-Path $repoRoot $ExtensionJar)).Path
 $stageRoot = Join-Path ([IO.Path]::GetTempPath()) ('fe012-package-' + [guid]::NewGuid().ToString('N'))
 $manifestPath = Join-Path $stageRoot 'MANIFEST-SHA256.txt'
+$stageRootOwnerMarker = "$stageRoot.owner"
+$stageRootTransactionId = [guid]::NewGuid().ToString('N')
+$stageRootCreated = $false
+$stageRootMarkerCreated = $false
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 Import-Module (Join-Path $PSScriptRoot 'P2ImageProvenance.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'P2PackageEnv.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'P2PackagePublish.psm1') -Force
+
+function Assert-StageRootPath {
+    $fullRoot = [IO.Path]::GetFullPath($script:stageRoot).TrimEnd([char[]]@('\', '/'))
+    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([char[]]@('\', '/'))
+    $prefix = $tempRoot + [IO.Path]::DirectorySeparatorChar
+    $leaf = Split-Path -Leaf $fullRoot
+    if (-not $fullRoot.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or
+        $leaf -notmatch '^fe012-package-[0-9a-f]{32}$') {
+        throw "stage root path is outside the owned FE-012 temporary namespace: $($script:stageRoot)"
+    }
+    return $fullRoot
+}
+
+function Get-StageRootOwnerMarkerContent {
+    $fullRoot = Assert-StageRootPath
+    return "fe012-package-stage-v1`n$($fullRoot.ToLowerInvariant())`n$($script:stageRootTransactionId)`n"
+}
+
+function New-StageRootWithOwnerMarker {
+    $fullRoot = Assert-StageRootPath
+    $marker = [IO.Path]::GetFullPath($script:stageRootOwnerMarker)
+    if (Test-Path -LiteralPath $fullRoot) {
+        throw "stage root already exists: $fullRoot"
+    }
+    if (Test-Path -LiteralPath $marker) {
+        throw "stage root owner marker already exists: $marker"
+    }
+    New-Item -ItemType Directory -Path $fullRoot -ErrorAction Stop | Out-Null
+    $script:stageRootCreated = $true
+    $markerStream = $null
+    try {
+        $markerStream = [IO.File]::Open(
+            $marker,
+            [IO.FileMode]::CreateNew,
+            [IO.FileAccess]::Write,
+            [IO.FileShare]::None)
+        $markerBytes = $utf8NoBom.GetBytes((Get-StageRootOwnerMarkerContent))
+        $markerStream.Write($markerBytes, 0, $markerBytes.Length)
+        $markerStream.Flush($true)
+        $script:stageRootMarkerCreated = $true
+    }
+    finally {
+        if ($null -ne $markerStream) { $markerStream.Dispose() }
+    }
+}
+
+function Assert-StageRootTreeSafe([IO.DirectoryInfo]$Directory) {
+    foreach ($entry in $Directory.EnumerateFileSystemInfos()) {
+        if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "refusing to remove a reparse point inside stage root: $($entry.FullName)"
+        }
+        if ($entry -is [IO.DirectoryInfo]) {
+            Assert-StageRootTreeSafe $entry
+        }
+    }
+}
+
+function Assert-StageRootOwned {
+    if (-not $script:stageRootCreated -or -not $script:stageRootMarkerCreated) {
+        throw 'stage root ownership was not established by this transaction'
+    }
+    $fullRoot = Assert-StageRootPath
+    $rootInfo = Get-Item -LiteralPath $fullRoot -Force -ErrorAction Stop
+    if (-not $rootInfo.PSIsContainer -or
+        (($rootInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        throw "stage root is not a regular non-reparse directory: $fullRoot"
+    }
+    $parent = $rootInfo.Parent
+    while ($null -ne $parent) {
+        if (($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "stage root parent is a reparse point: $($parent.FullName)"
+        }
+        $parent = $parent.Parent
+    }
+    $marker = [IO.Path]::GetFullPath($script:stageRootOwnerMarker)
+    $markerInfo = Get-Item -LiteralPath $marker -Force -ErrorAction Stop
+    if ($markerInfo.PSIsContainer -or
+        (($markerInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        throw "stage root owner marker is not a regular non-reparse file: $marker"
+    }
+    $actualMarker = [IO.File]::ReadAllText($marker)
+    if (-not [String]::Equals($actualMarker, (Get-StageRootOwnerMarkerContent), [StringComparison]::Ordinal)) {
+        throw "stage root owner marker does not match the transaction: $marker"
+    }
+    Assert-StageRootTreeSafe $rootInfo
+}
+
+function Remove-OwnedStageRoot {
+    if (-not $script:stageRootCreated) { return }
+    try {
+        Assert-StageRootOwned
+        $fullRoot = Assert-StageRootPath
+        Remove-Item -LiteralPath $fullRoot -Recurse -Force -ErrorAction Stop
+        if (Test-Path -LiteralPath $fullRoot) {
+            throw "stage root remains after cleanup: $fullRoot"
+        }
+        $marker = [IO.Path]::GetFullPath($script:stageRootOwnerMarker)
+        Remove-Item -LiteralPath $marker -Force -ErrorAction Stop
+        if (Test-Path -LiteralPath $marker) {
+            throw "stage root owner marker remains after cleanup: $marker"
+        }
+        $script:stageRootCreated = $false
+        $script:stageRootMarkerCreated = $false
+    }
+    catch {
+        Write-Output 'BLOCKED_CODE=STAGE_ROOT_CLEANUP_FAILED'
+        throw "BLOCKED: FE-012 stage root cleanup failed: $($_.Exception.Message)"
+    }
+}
 
 function Test-Fe012ExcludedPath {
     param([string]$RelativePath)
@@ -550,8 +663,9 @@ function Assert-FrozenWorktree {
     }
 }
 
-New-Item -ItemType Directory -Force -Path $outputRoot, $stageRoot | Out-Null
+New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
 try {
+    New-StageRootWithOwnerMarker
     $sourceCommit = (git -C $repoRoot rev-parse HEAD).Trim()
     if ($LASTEXITCODE -ne 0 -or $sourceCommit -notmatch '^[0-9a-f]{40}$') { throw 'Unable to resolve full source commit' }
     Assert-FrozenWorktree
@@ -641,5 +755,5 @@ try {
     Write-Output "MANIFEST_ENTRIES=$($rows.Count)"
 }
 finally {
-    if (Test-Path -LiteralPath $stageRoot) { Remove-Item -LiteralPath $stageRoot -Recurse -Force }
+    Remove-OwnedStageRoot
 }

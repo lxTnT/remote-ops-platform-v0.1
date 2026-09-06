@@ -47,9 +47,10 @@ function Assert-Equal([string]$Actual, [string]$Expected, [string]$Message) {
 }
 
 function Get-DockerImageId([string]$Image) {
-    $result = Invoke-Native 'docker' @('image', 'inspect', '-f', '{{.Id}}', $Image)
-    if ($result.ExitCode -ne 0) { return $null }
-    return $result.Output.Trim().ToLowerInvariant()
+    # Keep the historical function name for callers, but return the complete
+    # inspect classification.  A Docker CLI failure is not the same thing as
+    # an absent tag and must never become an ownership decision.
+    return Inspect-DockerImageId $Image
 }
 
 function Inspect-DockerImageId([string]$Image) {
@@ -250,26 +251,38 @@ try {
             Write-Output 'NATIVE_LOAD_STATUS=FAIL'
             Write-Output 'NATIVE_LOAD_CODE=DOCKER_LOAD_FAILED'
         }
-        $loadedTargetId = Get-DockerImageId $targetTag
-        if ($null -ne $loadedTargetId -and $loadedTargetId -eq $targetTagExpectedId) {
+        $loadedTarget = Get-DockerImageId $targetTag
+        if ($loadedTarget.State -eq 'ERROR' -or $loadedTarget.State -eq 'INVALID') {
+            Write-Output 'BLOCKED_CODE=ARCHIVE_TARGET_IMAGE_INSPECT_FAILED'
+            throw "BLOCKED archive load target inspection failed: $targetTag"
+        }
+        if ($loadedTarget.State -eq 'PRESENT' -and $loadedTarget.Id -eq $targetTagExpectedId) {
             $targetTagOwned = $true
         }
-        if ($null -ne $loadedTargetId -and $loadedTargetId -ne $targetTagExpectedId) {
+        if ($loadedTarget.State -eq 'PRESENT' -and $loadedTarget.Id -ne $targetTagExpectedId) {
             Write-Output 'BLOCKED_CODE=ARCHIVE_TARGET_IMAGE_ID_MISMATCH'
-            throw "BLOCKED archive load produced wrong target image ID: $targetTag (expected $sourceId actual $loadedTargetId)"
+            throw "BLOCKED archive load produced wrong target image ID: $targetTag (expected $sourceId actual $($loadedTarget.Id))"
         }
         if ($null -ne $code) { throw 'native docker load blocked by a Docker resource failure' }
         throw 'native docker load failed'
     }
     Write-Output 'NATIVE_LOAD_STATUS=PASS'
     Write-Output 'NATIVE_LOAD_CODE=DOCKER_LOAD_OK'
-    $loadedTargetId = Get-DockerImageId $targetTag
-    if ($null -ne $loadedTargetId -and $loadedTargetId -eq $targetTagExpectedId) {
+    $loadedTarget = Get-DockerImageId $targetTag
+    if ($loadedTarget.State -eq 'ERROR' -or $loadedTarget.State -eq 'INVALID') {
+        Write-Output 'BLOCKED_CODE=ARCHIVE_TARGET_IMAGE_INSPECT_FAILED'
+        throw "BLOCKED archive load target inspection failed: $targetTag"
+    }
+    if ($loadedTarget.State -eq 'PRESENT' -and $loadedTarget.Id -eq $targetTagExpectedId) {
         $targetTagOwned = $true
     }
-    if (-not $targetTagOwned -or $loadedTargetId -ne $targetTagExpectedId) {
+    if ($loadedTarget.State -eq 'ABSENT') {
+        Write-Output 'BLOCKED_CODE=ARCHIVE_TARGET_TAG_MISSING'
+        throw "BLOCKED archive load did not create target tag: $targetTag"
+    }
+    if (-not $targetTagOwned -or $loadedTarget.Id -ne $targetTagExpectedId) {
         Write-Output 'BLOCKED_CODE=ARCHIVE_TARGET_IMAGE_ID_MISMATCH'
-        throw "BLOCKED archive load produced wrong target image ID: $targetTag (expected $sourceId actual $loadedTargetId)"
+        throw "BLOCKED archive load produced wrong target image ID: $targetTag (expected $sourceId actual $($loadedTarget.Id))"
     }
     $loaded = Read-DockerInspect $targetTag
     Assert-Equal ([string]$loaded.Id).ToLowerInvariant() $sourceId 'loaded final tag has the wrong image ID'
@@ -305,7 +318,11 @@ finally {
             }
             else {
                 $targetAfterRemove = Inspect-DockerImageId $targetTag
-                if ($targetAfterRemove.State -ne 'ABSENT') {
+                if ($targetAfterRemove.State -eq 'ERROR' -or $targetAfterRemove.State -eq 'INVALID') {
+                    Write-Output 'BLOCKED_CODE=ARCHIVE_TARGET_TAG_RECHECK_FAILED'
+                    $cleanupFailed = $true
+                }
+                elseif ($targetAfterRemove.State -ne 'ABSENT') {
                     Write-Output 'BLOCKED_CODE=ARCHIVE_TARGET_TAG_CLEANUP_VERIFY_FAILED'
                     $cleanupFailed = $true
                 }
