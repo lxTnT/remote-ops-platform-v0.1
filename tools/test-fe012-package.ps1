@@ -28,6 +28,9 @@ function Get-OfficialNativeLoadFunctionsForTest {
         'Throw-OfficialNativeLoadEvidenceBlocked',
         'Get-NormalizedOfficialNativeLoadPath',
         'Get-OfficialNativeLoadImageSet',
+        'Initialize-OfficialNativeLoadNativeMethods',
+        'Open-OfficialNativeLoadStream',
+        'Assert-OfficialNativeLoadHandle',
         'Assert-OfficialNativeLoadEvidence',
         'Assert-OfficialNativeLoadEvidenceBinding'
     )
@@ -301,9 +304,12 @@ Require-Text $builder 'OFFICIAL_NATIVE_LOAD_EVIDENCE_MISSING' 'missing native-lo
 Require-Text $builder 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' 'invalid native-load evidence is not a fixed blocked result'
 Require-Text $builder 'manifest_sha256' 'native-load evidence is not bound to the image Manifest SHA'
 Require-Text $builder 'daemon_version' 'native-load evidence does not record the Docker daemon version'
-Require-Text $builder "daemonVersion -ne '29.1.3'" 'native-load evidence does not require the company Docker 29.1.3 daemon'
+Require-Text $builder 'String\]::Equals\(\$daemonVersion, ''29\.1\.3''' 'native-load evidence does not compare the company Docker 29.1.3 daemon case-sensitively'
 Require-Text $builder 'images.Count -ne 8' 'native-load evidence does not require the complete eight-image set'
-Require-Text $builder "loadMethod -ne 'docker-load'" 'native-load evidence does not reject non-native load methods'
+Require-Text $builder 'String\]::Equals\(\$loadMethod, ''docker-load''' 'native-load evidence does not compare the native load method case-sensitively'
+Require-Text $builder 'String\]::Equals\(\$schema, ''fe012-official-native-load-v1''' 'native-load evidence schema comparison is not case-sensitive'
+Require-Text $builder 'String\]::Equals\(\$result, ''PASS''' 'native-load evidence result comparison is not case-sensitive'
+Require-Text $builder 'String\]::Equals\(\$origin, ''COMPANY_OFFICIAL_NATIVE_LOAD''' 'native-load evidence origin comparison is not case-sensitive'
 Require-Text $builder 'Compare-Object \$expectedImages \$actualImages -CaseSensitive' 'native-load evidence image tags are not compared case-sensitively'
 Require-Text $builder '\[StringComparison\]::Ordinal' 'native-load evidence exact tag binding is missing ordinal comparison'
 Require-Text $builder 'Assert-OfficialNativeLoadEvidenceBinding -Evidence' 'native-load evidence is not checked against the exact image Manifest'
@@ -313,7 +319,17 @@ Require-Text $builder 'external sidecar' 'native-load evidence path guard does n
 Require-Text $builder 'parent is a reparse point' 'native-load evidence parent reparse guard is missing'
 Require-Text $builder 'Get-NormalizedOfficialNativeLoadPath' 'extended-length native-load evidence paths are not normalized before the repository-boundary check'
 Require-Text $builder 'device paths are not allowed' 'device-path native-load evidence is not rejected'
-Require-Text $builder '\[IO\.FileShare\]::Read' 'native-load evidence is not held open during parsing'
+Require-Text $builder 'extended paths must be drive or UNC paths' 'unsupported extended native-load evidence paths are not rejected'
+Require-Text $builder 'FILE_FLAG_OPEN_REPARSE_POINT' 'native-load evidence open does not request the reparse-safe native flag'
+Require-Text $builder 'dwShareMode' 'native-load evidence does not specify a read-sharing handle'
+Require-Text $builder '0x00000001' 'native-load evidence does not hold a read-sharing handle during parsing'
+Require-Text $builder 'FileOptions\.OpenReparsePoint' 'native-load evidence is not opened with a reparse-point-safe option'
+Require-Text $builder 'GetFileInformationByHandleEx' 'native-load evidence handle attributes are not revalidated'
+Require-Text $builder 'GetFinalPathNameByHandle' 'native-load evidence handle identity is not revalidated'
+Require-Text $builder 'CreateFile' 'native-load evidence is not opened through a reparse-safe native handle'
+Require-Text $builder 'Open-OfficialNativeLoadStream' 'native-load evidence does not hold a native reparse-safe handle'
+Require-Text $builder 'Assert-OfficialNativeLoadHandle -Stream' 'native-load evidence is parsed without handle-held revalidation'
+Require-Text $builder 'FileStream\]::new\(\$handle, \[IO\.FileAccess\]::Read, 4096, \$false\)' 'native-load evidence stream does not wrap the synchronous native handle safely'
 Require-Text $validator 'isFe012Package' 'FE-012 validator branch'
 Require-Text $validator 'FE-012 package version must be 0\.9\.0-r4' 'FE-012 fixed version'
 Require-Text $validator 'FE-012 company entry' 'FE-012 company entry gate'
@@ -321,7 +337,15 @@ Require-Text $validator 'fe012-04-poc' 'FE-012 POC exclusion gate'
 Require-Text $validator 'ADR-0067' 'FE-012 worker PVE ADR inclusion gate'
 Require-Text $validator 'docs/reports/FE-012-\*\.md' 'FE-012 report presence gate'
 $provenanceTest = Join-Path $repo 'tools/tests/test_validate_image_provenance_loaded.py'
+$provenanceText = (Get-Content -Raw -LiteralPath $provenanceTest).Replace("`r`n", "`n").Replace("`r", "`n")
 Require-Text $provenanceTest 'official_owned_tags' 'official native-load cleanup is not bound to expected image IDs'
+Require-Text $provenanceTest 'cls\.owned_tags: list\[tuple\[str, str\]\]' 'business owned tag cleanup is not bound to expected image IDs'
+Require-Text $provenanceTest 'for image, expected_id in getattr\(cls, "owned_tags", \[\]\)' 'business owned tag cleanup does not carry expected image IDs'
+Require-Text $provenanceTest 'confirm = run_command' 'business owned tag cleanup has no second immutable ID inspect'
+Require-Text $provenanceTest 'verify-absent' 'business owned tag cleanup is not verified after removal'
+if ($provenanceText.Contains('for image in getattr(cls, "owned_tags", [])')) {
+    throw 'business owned tag cleanup still removes a tag without an expected immutable ID'
+}
 Require-Text $provenanceTest 'official_restore_tags' 'official native-load test does not restore original target tags'
 Require-Text $provenanceTest 'restore-source-missing' 'official native-load restore path does not fail closed when the source alias is missing'
 Require-Text $provenanceTest 'BLOCKED official native Docker load failed' 'official native-load failures are not classified as BLOCKED'
@@ -537,6 +561,60 @@ try {
     }
     if (-not $caseRejected) {
         throw 'FE-012 builder accepted case-variant official native-load image tag'
+    }
+    $caseFieldVariants = @(
+        @{ Name = 'schema'; Value = 'FE012-OFFICIAL-NATIVE-LOAD-V1' },
+        @{ Name = 'result'; Value = 'pass' },
+        @{ Name = 'evidence_origin'; Value = 'company_official_native_load' },
+        @{ Name = 'load_method'; Value = 'DOCKER-LOAD' }
+    )
+    foreach ($variant in $caseFieldVariants) {
+        $fieldCaseEvidencePath = Join-Path $bindingDirectory ("official-native-load-$($variant.Name)-case-negative.json")
+        $fieldCaseEvidence = ($bindingEvidence | ConvertTo-Json -Depth 8 | ConvertFrom-Json)
+        $fieldCaseEvidence.($variant.Name) = $variant.Value
+        [IO.File]::WriteAllText($fieldCaseEvidencePath, ($fieldCaseEvidence | ConvertTo-Json -Depth 8), $utf8)
+        $fieldRejected = $false
+        try {
+            Assert-OfficialNativeLoadEvidence -Path $fieldCaseEvidencePath -ImageTag 'fe012-test' | Out-Null
+        }
+        catch {
+            if ($_.Exception.Message -like 'BLOCKED:*') { $fieldRejected = $true }
+            else { throw }
+        }
+        if (-not $fieldRejected) {
+            throw "FE-012 builder accepted case-variant official native-load $($variant.Name)"
+        }
+    }
+    $nativeCaseEvidencePath = Join-Path $bindingDirectory 'official-native-load-native-load-case-negative.json'
+    $nativeCaseEvidence = ($bindingEvidence | ConvertTo-Json -Depth 8 | ConvertFrom-Json)
+    $nativeCaseEvidence.images[0].native_load = 'pass'
+    [IO.File]::WriteAllText($nativeCaseEvidencePath, ($nativeCaseEvidence | ConvertTo-Json -Depth 8), $utf8)
+    $nativeCaseRejected = $false
+    try {
+        Assert-OfficialNativeLoadEvidence -Path $nativeCaseEvidencePath -ImageTag 'fe012-test' | Out-Null
+    }
+    catch {
+        if ($_.Exception.Message -like 'BLOCKED:*') { $nativeCaseRejected = $true }
+        else { throw }
+    }
+    if (-not $nativeCaseRejected) {
+        throw 'FE-012 builder accepted case-variant native_load status'
+    }
+    foreach ($invalidExtendedPath in @(
+        '\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1\evidence.json',
+        '\\?\Volume{00000000-0000-0000-0000-000000000000}\evidence.json'
+    )) {
+        $pathRejected = $false
+        try {
+            Get-NormalizedOfficialNativeLoadPath $invalidExtendedPath | Out-Null
+        }
+        catch {
+            if ($_.Exception.Message -like 'BLOCKED:*') { $pathRejected = $true }
+            else { throw }
+        }
+        if (-not $pathRejected) {
+            throw "FE-012 builder accepted unsupported extended sidecar path: $invalidExtendedPath"
+        }
     }
     Write-Output 'CHECK: FE-012 official native-load evidence binding positive fixture'
     Write-Output 'CHECK: FE-012 official native-load evidence missing/local negatives'

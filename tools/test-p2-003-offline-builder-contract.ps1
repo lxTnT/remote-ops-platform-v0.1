@@ -103,9 +103,27 @@ Require-Text $negativeTest 'temporary path cleanup verification failed' 'negativ
 
 $archiveTest = (Get-Content -Raw -LiteralPath (Join-Path $repo 'tools/test-p2-003-offline-archive.ps1')).Replace("`r`n", "`n").Replace("`r", "`n")
 Require-Text $archiveTest '$loadedTargetId = Get-DockerImageId $targetTag' 'archive test does not capture the loaded target image ID before validation'
-Require-Text $archiveTest '$targetTagOwned = $null -ne $loadedTargetId' 'archive test does not own an unexpected loaded target tag for cleanup'
+Require-Text $archiveTest '$targetTagExpectedId = $sourceId' 'archive test target ownership is not bound to the expected immutable source ID'
+Require-Text $archiveTest 'if ($null -ne $loadedTargetId -and $loadedTargetId -eq $targetTagExpectedId)' 'archive test marks a target tag owned without an exact immutable ID match'
+if ($archiveTest.Contains('$targetTagOwned = $null -ne $loadedTargetId')) {
+    throw 'archive test still owns a target tag merely because an image ID was observed'
+}
 Require-Text $archiveTest 'BLOCKED_CODE=ARCHIVE_TARGET_IMAGE_ID_MISMATCH' 'archive test wrong target image ID is not a blocked failure'
+Require-Text $archiveTest 'Inspect-DockerImageId $targetTag' 'archive test target cleanup has no immutable ID recheck'
+Require-Text $archiveTest 'BLOCKED_CODE=ARCHIVE_TARGET_TAG_MISSING' 'archive test missing owned target tag is not blocked'
+Require-Text $archiveTest 'BLOCKED_CODE=ARCHIVE_TARGET_TAG_RECHECK_FAILED' 'archive test target recheck failure is not blocked'
+Require-Text $archiveTest 'BLOCKED_CODE=ARCHIVE_TARGET_TAG_CLEANUP_VERIFY_FAILED' 'archive test target cleanup is not verified'
 Require-Text $archiveTest 'BLOCKED_CODE=DOCKER_IMAGE_RM_FAILED' 'archive test target cleanup failure is not blocked'
+
+$provenanceTest = (Get-Content -Raw -LiteralPath (Join-Path $repo 'tools/tests/test_validate_image_provenance_loaded.py')).Replace("`r`n", "`n").Replace("`r", "`n")
+Require-Text $provenanceTest 'cls.owned_tags: list[tuple[str, str]]' 'business owned tag cleanup is not bound to an immutable image ID'
+Require-Text $provenanceTest 'for image, expected_id in getattr(cls, "owned_tags", [])' 'business owned tag cleanup does not carry its expected image ID'
+Require-Text $provenanceTest 'confirm = run_command' 'business owned tag cleanup has no second inspect before removal'
+Require-Text $provenanceTest 'external-replacement' 'business owned tag replacement is not fail-closed'
+Require-Text $provenanceTest 'verify-absent' 'business owned tag cleanup is not verified after removal'
+if ($provenanceTest.Contains('for image in getattr(cls, "owned_tags", [])')) {
+    throw 'business owned tag cleanup still removes a tag without its expected image ID'
+}
 
 $lockTag = 'fe012-lock-contract-' + [guid]::NewGuid().ToString('N')
 $lockOutput = Join-Path ([IO.Path]::GetTempPath()) ('remote-ops-output-lock-' + [guid]::NewGuid().ToString('N'))

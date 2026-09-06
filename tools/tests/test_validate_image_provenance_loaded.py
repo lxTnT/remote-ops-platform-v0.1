@@ -253,7 +253,7 @@ class LoadedImageProvenanceTests(unittest.TestCase):
             raise RuntimeError("BLOCKED Git Bash is required for the Ubuntu validator")
         cls.temp = tempfile.TemporaryDirectory(prefix="remote-ops-loaded-provenance-")
         cls.root = Path(cls.temp.name)
-        cls.owned_tags: list[str] = []
+        cls.owned_tags: list[tuple[str, str]] = []
         cls.official_owned_tags: list[tuple[str, str]] = []
         cls.official_restore_tags: list[tuple[str, str, str]] = []
         cls.owned_image_ids: list[str] = []
@@ -380,7 +380,9 @@ class LoadedImageProvenanceTests(unittest.TestCase):
             )
             output = (inspect.stdout + inspect.stderr).lower()
             if inspect.returncode != 0:
-                if "no such image" not in output and "no such object" not in output:
+                if "no such image" in output or "no such object" in output:
+                    cleanup_failures.append(f"{image}:missing")
+                else:
                     cleanup_failures.append(f"{image}:inspect")
                 continue
             observed_id = inspect.stdout.strip().lower()
@@ -390,10 +392,74 @@ class LoadedImageProvenanceTests(unittest.TestCase):
             result = run_command("docker", "image", "rm", image, check=False)
             if result.returncode != 0:
                 cleanup_failures.append(f"{image}:rm")
-        for image in getattr(cls, "owned_tags", []):
+            else:
+                removed_inspect = run_command(
+                    "docker", "image", "inspect", image, check=False
+                )
+                removed_output = (
+                    removed_inspect.stdout + removed_inspect.stderr
+                ).lower()
+                if removed_inspect.returncode == 0:
+                    cleanup_failures.append(f"{image}:not-removed")
+                elif "no such image" not in removed_output and "no such object" not in removed_output:
+                    cleanup_failures.append(f"{image}:verify-absent")
+        for image, expected_id in getattr(cls, "owned_tags", []):
+            inspect = run_command(
+                "docker",
+                "image",
+                "inspect",
+                "-f",
+                "{{.Id}}",
+                image,
+                check=False,
+            )
+            inspect_output = (inspect.stdout + inspect.stderr).lower()
+            if inspect.returncode != 0:
+                if "no such image" in inspect_output or "no such object" in inspect_output:
+                    cleanup_failures.append(f"{image}:missing")
+                else:
+                    cleanup_failures.append(f"{image}:inspect")
+                continue
+            observed_id = inspect.stdout.strip().lower()
+            if observed_id != expected_id.lower():
+                cleanup_failures.append(f"{image}:external-replacement")
+                continue
+
+            # Re-inspect immediately before removal. Docker has no compare-and-swap
+            # for tags, so a tag replaced after the first inspect must never be
+            # removed by this test transaction.
+            confirm = run_command(
+                "docker",
+                "image",
+                "inspect",
+                "-f",
+                "{{.Id}}",
+                image,
+                check=False,
+            )
+            confirm_output = (confirm.stdout + confirm.stderr).lower()
+            if confirm.returncode != 0:
+                if "no such image" in confirm_output or "no such object" in confirm_output:
+                    cleanup_failures.append(f"{image}:missing")
+                else:
+                    cleanup_failures.append(f"{image}:confirm-inspect")
+                continue
+            if confirm.stdout.strip().lower() != expected_id.lower():
+                cleanup_failures.append(f"{image}:external-replacement")
+                continue
+
             result = run_command("docker", "image", "rm", image, check=False)
             if result.returncode != 0:
-                cleanup_failures.append(image)
+                cleanup_failures.append(f"{image}:rm")
+                continue
+            removed_inspect = run_command(
+                "docker", "image", "inspect", image, check=False
+            )
+            removed_output = (removed_inspect.stdout + removed_inspect.stderr).lower()
+            if removed_inspect.returncode == 0:
+                cleanup_failures.append(f"{image}:not-removed")
+            elif "no such image" not in removed_output and "no such object" not in removed_output:
+                cleanup_failures.append(f"{image}:verify-absent")
         for image_id in getattr(cls, "owned_image_ids", []):
             inspect = run_command("docker", "image", "inspect", image_id, check=False)
             if inspect.returncode == 0:
@@ -433,8 +499,9 @@ class LoadedImageProvenanceTests(unittest.TestCase):
         )
         observed_id = result.stdout.strip().lower()
         if result.returncode == 0 and observed_id == expected_id.lower():
-            if image not in self.owned_tags:
-                self.owned_tags.append(image)
+            record = (image, expected_id.lower())
+            if record not in self.owned_tags:
+                self.owned_tags.append(record)
             return True
         return False
 
@@ -628,17 +695,21 @@ class LoadedImageProvenanceTests(unittest.TestCase):
             )
             if committed.returncode != 0:
                 self.fail(f"unable to create disposable source image for {component}")
-            self.owned_tags.append(source_alias)
         finally:
             removed = run_command("docker", "container", "rm", container, check=False)
             if removed.returncode != 0:
                 print(f"BLOCKED disposable source-container cleanup failed: {container}")
                 self.fail("BLOCKED disposable source-container cleanup failed")
         inspect = docker_inspect(source_alias)
-        image_id = str(inspect["Id"])
+        image_id = str(inspect["Id"]).lower()
+        if not image_id.startswith("sha256:") or len(image_id) != len("sha256:") + 64:
+            self.fail(f"disposable source image has no full immutable ID: {component}")
+        # Record the alias only after Docker has returned its immutable ID. Any
+        # later validation failure can then clean only this exact image tag.
+        self.owned_tags.append((source_alias, image_id))
         if len(list(inspect.get("RepoTags") or [])) != 1:
             self.fail(f"disposable source image retained an unexpected tag: {source_alias}")
-        if str(inspect.get("Id", "")).lower() == source_id.lower():
+        if image_id == source_id.lower():
             self.fail(f"disposable source image reused the source image ID: {component}")
         self.owned_image_ids.append(image_id)
         return image_id, inspect
@@ -828,7 +899,7 @@ class LoadedImageProvenanceTests(unittest.TestCase):
                     print(f"NATIVE_LOAD_BLOCKED {native_load_blocked_reason}")
                     break
                 self.fail(f"BLOCKED native Docker load failed for {image}")
-            if image not in self.owned_tags:
+            if not any(owned_tag == image for owned_tag, _expected_id in self.owned_tags):
                 self.fail(f"BLOCKED native Docker load did not create expected owned tag: {image}")
             print(f"NATIVE_LOAD_BUSINESS_{image}=PASS")
 

@@ -52,6 +52,21 @@ function Get-DockerImageId([string]$Image) {
     return $result.Output.Trim().ToLowerInvariant()
 }
 
+function Inspect-DockerImageId([string]$Image) {
+    $result = Invoke-Native 'docker' @('image', 'inspect', '-f', '{{.Id}}', $Image)
+    if ($result.ExitCode -eq 0) {
+        $id = $result.Output.Trim().ToLowerInvariant()
+        if ($id -notmatch '^sha256:[0-9a-f]{64}$') {
+            return [pscustomobject]@{ State = 'INVALID'; Id = $id; Output = $result.Output }
+        }
+        return [pscustomobject]@{ State = 'PRESENT'; Id = $id; Output = $result.Output }
+    }
+    if ($result.Output -match '(?i)no such image|no such object') {
+        return [pscustomobject]@{ State = 'ABSENT'; Id = $null; Output = $result.Output }
+    }
+    return [pscustomobject]@{ State = 'ERROR'; Id = $null; Output = $result.Output }
+}
+
 function Assert-TagAbsent([string]$Image) {
     $result = Invoke-Native 'docker' @('image', 'inspect', $Image)
     if ($result.ExitCode -eq 0) { throw "isolated target tag already exists: $Image" }
@@ -118,6 +133,7 @@ $targetTag = "remote-ops/api:fe012-16c-real-$targetGuid".ToLowerInvariant()
 $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('remote-ops-p2-003-archive-' + [guid]::NewGuid().ToString('N'))
 $archivePath = Join-Path $tempRoot 'remote-ops_api-fe012-16c-linux-amd64.tar'
 $extractRoot = Join-Path $tempRoot 'extract'
+$targetTagExpectedId = $sourceId
 $targetTagOwned = $false
 $tempRootCreated = $false
 try {
@@ -212,8 +228,10 @@ try {
             Write-Output 'NATIVE_LOAD_CODE=DOCKER_LOAD_FAILED'
         }
         $loadedTargetId = Get-DockerImageId $targetTag
-        $targetTagOwned = $null -ne $loadedTargetId
-        if ($targetTagOwned -and $loadedTargetId -ne $sourceId) {
+        if ($null -ne $loadedTargetId -and $loadedTargetId -eq $targetTagExpectedId) {
+            $targetTagOwned = $true
+        }
+        if ($null -ne $loadedTargetId -and $loadedTargetId -ne $targetTagExpectedId) {
             Write-Output 'BLOCKED_CODE=ARCHIVE_TARGET_IMAGE_ID_MISMATCH'
             throw "BLOCKED archive load produced wrong target image ID: $targetTag (expected $sourceId actual $loadedTargetId)"
         }
@@ -223,8 +241,10 @@ try {
     Write-Output 'NATIVE_LOAD_STATUS=PASS'
     Write-Output 'NATIVE_LOAD_CODE=DOCKER_LOAD_OK'
     $loadedTargetId = Get-DockerImageId $targetTag
-    $targetTagOwned = $null -ne $loadedTargetId
-    if (-not $targetTagOwned -or $loadedTargetId -ne $sourceId) {
+    if ($null -ne $loadedTargetId -and $loadedTargetId -eq $targetTagExpectedId) {
+        $targetTagOwned = $true
+    }
+    if (-not $targetTagOwned -or $loadedTargetId -ne $targetTagExpectedId) {
         Write-Output 'BLOCKED_CODE=ARCHIVE_TARGET_IMAGE_ID_MISMATCH'
         throw "BLOCKED archive load produced wrong target image ID: $targetTag (expected $sourceId actual $loadedTargetId)"
     }
@@ -239,14 +259,38 @@ try {
 finally {
     $cleanupFailed = $false
     if ($targetTagOwned) {
-        $remove = Invoke-Native 'docker' @('image', 'rm', $targetTag)
-        if ($remove.ExitCode -ne 0) {
-            $code = Get-DockerResourceCode $remove.Output
-            if ($null -ne $code) { Write-Output "BLOCKED_CODE=$code" }
-            else { Write-Output 'BLOCKED_CODE=DOCKER_IMAGE_RM_FAILED' }
+        $targetRecheck = Inspect-DockerImageId $targetTag
+        if ($targetRecheck.State -eq 'ABSENT') {
+            Write-Output 'BLOCKED_CODE=ARCHIVE_TARGET_TAG_MISSING'
             $cleanupFailed = $true
         }
-        else { Write-Output 'NATIVE_LOAD_TEMP_TAG_CLEANUP=PASS' }
+        elseif ($targetRecheck.State -ne 'PRESENT') {
+            Write-Output 'BLOCKED_CODE=ARCHIVE_TARGET_TAG_RECHECK_FAILED'
+            $cleanupFailed = $true
+        }
+        elseif ($targetRecheck.Id -ne $targetTagExpectedId) {
+            Write-Output 'BLOCKED_CODE=ARCHIVE_TARGET_IMAGE_ID_MISMATCH'
+            $cleanupFailed = $true
+        }
+        else {
+            $remove = Invoke-Native 'docker' @('image', 'rm', $targetTag)
+            if ($remove.ExitCode -ne 0) {
+                $code = Get-DockerResourceCode $remove.Output
+                if ($null -ne $code) { Write-Output "BLOCKED_CODE=$code" }
+                else { Write-Output 'BLOCKED_CODE=DOCKER_IMAGE_RM_FAILED' }
+                $cleanupFailed = $true
+            }
+            else {
+                $targetAfterRemove = Inspect-DockerImageId $targetTag
+                if ($targetAfterRemove.State -ne 'ABSENT') {
+                    Write-Output 'BLOCKED_CODE=ARCHIVE_TARGET_TAG_CLEANUP_VERIFY_FAILED'
+                    $cleanupFailed = $true
+                }
+                else {
+                    Write-Output 'NATIVE_LOAD_TEMP_TAG_CLEANUP=PASS'
+                }
+            }
+        }
     }
     if ($tempRootCreated -and (Test-Path -LiteralPath $tempRoot)) {
         try { Remove-Item -LiteralPath $tempRoot -Recurse -Force }

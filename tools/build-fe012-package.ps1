@@ -50,11 +50,17 @@ function Get-NormalizedOfficialNativeLoadPath {
         Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' `
             'official native-load evidence device paths are not allowed'
     }
-    if ($candidate.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
-        $candidate = '\\' + $candidate.Substring(8)
-    }
     elseif ($candidate.StartsWith('\\?\', [StringComparison]::OrdinalIgnoreCase)) {
-        $candidate = $candidate.Substring(4)
+        if ($candidate.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
+            $candidate = '\\' + $candidate.Substring(8)
+        }
+        elseif ($candidate -match '^\\\\\?\\[A-Za-z]:[\\/]') {
+            $candidate = $candidate.Substring(4)
+        }
+        else {
+            Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' `
+                'official native-load evidence extended paths must be drive or UNC paths'
+        }
     }
     try { return [IO.Path]::GetFullPath($candidate) }
     catch {
@@ -75,6 +81,146 @@ function Get-OfficialNativeLoadImageSet {
         "remote-ops/frontend:$ImageTag",
         'nginx:1.27-alpine'
     )
+}
+
+function Initialize-OfficialNativeLoadNativeMethods {
+    # FileOptions.OpenReparsePoint is not named by every .NET runtime used by
+    # the PowerShell 5.1 release host. Its Windows value is stable, so use the
+    # numeric value while retaining the semantic guard in the source contract.
+    if ($null -eq ('RemoteOps.NativeMethods' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+namespace RemoteOps {
+    public enum FILE_INFO_BY_HANDLE_CLASS {
+        FileAttributeTagInfo = 9
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct FILE_ATTRIBUTE_TAG_INFO {
+        public UInt32 FileAttributes;
+        public UInt32 ReparseTag;
+    }
+
+    public static class NativeMethods {
+        [DllImport("kernel32.dll", EntryPoint = "CreateFileW", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern SafeFileHandle CreateFile(
+            string lpFileName,
+            UInt32 dwDesiredAccess,
+            UInt32 dwShareMode,
+            IntPtr lpSecurityAttributes,
+            UInt32 dwCreationDisposition,
+            UInt32 dwFlagsAndAttributes,
+            IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool GetFileInformationByHandleEx(
+            SafeFileHandle hFile,
+            FILE_INFO_BY_HANDLE_CLASS fileInformationClass,
+            out FILE_ATTRIBUTE_TAG_INFO fileInformation,
+            UInt32 dwBufferSize);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        public static extern UInt32 GetFinalPathNameByHandle(
+            SafeFileHandle hFile,
+            StringBuilder lpszFilePath,
+            UInt32 cchFilePath,
+            UInt32 dwFlags);
+    }
+}
+'@
+    }
+}
+
+function Assert-OfficialNativeLoadHandle {
+    param(
+        [IO.FileStream]$Stream,
+        [string]$ExpectedPath
+    )
+    Initialize-OfficialNativeLoadNativeMethods
+    if ($null -eq $Stream -or $Stream.SafeFileHandle.IsInvalid) {
+        Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' `
+            'official native-load evidence sidecar handle is invalid'
+    }
+    $tagInfo = New-Object RemoteOps.FILE_ATTRIBUTE_TAG_INFO
+    $tagSize = [Runtime.InteropServices.Marshal]::SizeOf($tagInfo)
+    $tagRead = [RemoteOps.NativeMethods]::GetFileInformationByHandleEx(
+        $Stream.SafeFileHandle,
+        [RemoteOps.FILE_INFO_BY_HANDLE_CLASS]::FileAttributeTagInfo,
+        [ref]$tagInfo,
+        [uint32]$tagSize
+    )
+    if (-not $tagRead) {
+        Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' `
+            'official native-load evidence sidecar handle attributes could not be read'
+    }
+    if (($tagInfo.FileAttributes -band 0x400) -ne 0) {
+        Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' `
+            'official native-load evidence sidecar handle is a reparse point'
+    }
+
+    $capacity = 32768
+    while ($true) {
+        $buffer = New-Object Text.StringBuilder($capacity)
+        $length = [RemoteOps.NativeMethods]::GetFinalPathNameByHandle(
+            $Stream.SafeFileHandle,
+            $buffer,
+            [uint32]$capacity,
+            0
+        )
+        if ($length -eq 0) {
+            Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' `
+                'official native-load evidence sidecar handle path could not be read'
+        }
+        if ($length -lt ($capacity - 1)) { break }
+        if ($capacity -ge 1048576) {
+            Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' `
+                'official native-load evidence sidecar handle path is too long'
+        }
+        $capacity *= 2
+    }
+    try { $handlePath = Get-NormalizedOfficialNativeLoadPath $buffer.ToString() }
+    catch { throw }
+    $expectedComparable = $ExpectedPath.TrimEnd([char[]]@('\', '/'))
+    $handleComparable = $handlePath.TrimEnd([char[]]@('\', '/'))
+    if (-not [String]::Equals($handleComparable, $expectedComparable, [StringComparison]::OrdinalIgnoreCase)) {
+        Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' `
+            'official native-load evidence sidecar handle path changed during validation'
+    }
+}
+
+function Open-OfficialNativeLoadStream {
+    param([string]$Path)
+    # .NET Framework used by PowerShell 5.1 rejects the numeric
+    # FileOptions.OpenReparsePoint flag in FileStream, so use the equivalent
+    # Win32 FILE_FLAG_OPEN_REPARSE_POINT at handle creation and wrap that
+    # already-open handle in a read-only FileStream.
+    Initialize-OfficialNativeLoadNativeMethods
+    $handle = [RemoteOps.NativeMethods]::CreateFile(
+        $Path,
+        [uint32]2147483648,
+        [uint32]0x00000001,
+        [IntPtr]::Zero,
+        [uint32]3,
+        [uint32](0x00000080 -bor 0x00200000),
+        [IntPtr]::Zero
+    )
+    if ($null -eq $handle -or $handle.IsInvalid) {
+        $lastError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' `
+            "official native-load evidence sidecar could not be opened with OpenReparsePoint (win32=$lastError)"
+    }
+    # FileStream takes ownership of the SafeFileHandle; the final argument is
+    # isAsync and must remain false because CreateFileW opened a synchronous handle.
+    try { return [IO.FileStream]::new($handle, [IO.FileAccess]::Read, 4096, $false) }
+    catch {
+        $handle.Dispose()
+        Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' `
+            'official native-load evidence sidecar handle could not be wrapped'
+    }
 }
 
 function Assert-OfficialNativeLoadEvidence {
@@ -128,15 +274,13 @@ function Assert-OfficialNativeLoadEvidence {
             $parent = $parentItem.Parent
         }
         # Hold a read-only handle while parsing so a validated sidecar cannot
-        # be replaced or deleted during the read. The parent reparse checks
-        # above still reject junction/symlink aliases before this handle opens.
-        $stream = [IO.File]::Open(
-            $fullPath,
-            [IO.FileMode]::Open,
-            [IO.FileAccess]::Read,
-            [IO.FileShare]::Read
-        )
+        # be replaced or deleted during the read. OpenReparsePoint plus the
+        # handle-held identity/attribute recheck closes the pre-open path
+        # validation TOCTOU; parent checks above still reject aliases before
+        # this handle opens.
+        $stream = Open-OfficialNativeLoadStream -Path $fullPath
         try {
+            Assert-OfficialNativeLoadHandle -Stream $stream -ExpectedPath $fullPath
             $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8, $true)
             try { $evidence = $reader.ReadToEnd() | ConvertFrom-Json }
             finally { $reader.Dispose() }
@@ -159,14 +303,15 @@ function Assert-OfficialNativeLoadEvidence {
     $daemonVersion = [string](Get-OfficialNativeLoadProperty $evidence 'daemon_version')
     $expectedImages = @(Get-OfficialNativeLoadImageSet $ImageTag)
     $images = @((Get-OfficialNativeLoadProperty $evidence 'images'))
-    $invalid = $schema -ne 'fe012-official-native-load-v1' -or
-        $result -ne 'PASS' -or
-        $origin -ne 'COMPANY_OFFICIAL_NATIVE_LOAD' -or
-        $loadMethod -ne 'docker-load' -or
+    $invalid =
+        -not [String]::Equals($schema, 'fe012-official-native-load-v1', [StringComparison]::Ordinal) -or
+        -not [String]::Equals($result, 'PASS', [StringComparison]::Ordinal) -or
+        -not [String]::Equals($origin, 'COMPANY_OFFICIAL_NATIVE_LOAD', [StringComparison]::Ordinal) -or
+        -not [String]::Equals($loadMethod, 'docker-load', [StringComparison]::Ordinal) -or
         $sourceCommit -notmatch '^[0-9a-fA-F]{40}$' -or
         -not [String]::Equals($evidenceImageTag, $ImageTag, [StringComparison]::Ordinal) -or
         $manifestSha -notmatch '^[0-9a-fA-F]{64}$' -or
-        $daemonVersion -ne '29.1.3'
+        -not [String]::Equals($daemonVersion, '29.1.3', [StringComparison]::Ordinal)
     if ($invalid -or $images.Count -ne 8) {
         Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' `
             'official native-load evidence must be a company-scoped PASS for the complete eight-image set'
@@ -179,7 +324,8 @@ function Assert-OfficialNativeLoadEvidence {
     foreach ($image in $images) {
         $imageId = [string](Get-OfficialNativeLoadProperty $image 'image_id')
         $nativeLoad = [string](Get-OfficialNativeLoadProperty $image 'native_load')
-        if ($imageId -notmatch '^(?i:sha256:[0-9a-f]{64})$' -or $nativeLoad -ne 'PASS') {
+        if ($imageId -notmatch '^(?i:sha256:[0-9a-f]{64})$' -or
+            -not [String]::Equals($nativeLoad, 'PASS', [StringComparison]::Ordinal)) {
             Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' `
                 'every evidence image must contain a full image ID and native_load=PASS'
         }
