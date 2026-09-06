@@ -38,6 +38,17 @@ function Remove-OwnedTemporaryPath([string]$Path, [string]$LeafPattern, [switch]
         throw "refusing to remove unexpected temporary path type: $Path"
     }
     if ($Directory) {
+        $pending = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
+        $pending.Push($item)
+        while ($pending.Count -gt 0) {
+            $currentDirectory = $pending.Pop()
+            foreach ($child in @(Get-ChildItem -LiteralPath $currentDirectory.FullName -Force -ErrorAction Stop)) {
+                if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    throw "refusing to remove temporary tree containing a reparse point: $Path"
+                }
+                if ($child -is [IO.DirectoryInfo]) { $pending.Push($child) }
+            }
+        }
         Remove-Item -LiteralPath $fullPath -Recurse -Force -ErrorAction Stop
     }
     else {
@@ -164,7 +175,7 @@ try {
             Remove-OwnedTemporaryPath $temporary '^remote-ops-p2-003-evidence-[0-9a-f]{32}$' -Directory
         }
         catch {
-            Add-CleanupFailure 'temporary-directory' 'artifact removal failed'
+            Add-CleanupFailure 'temporary-directory' ('artifact removal failed: ' + $_.Exception.Message)
         }
     }
     if ($evidenceCaseFileOwned) {

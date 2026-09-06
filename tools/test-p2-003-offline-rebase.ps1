@@ -44,6 +44,11 @@ if ($builderText.IndexOf('foreach ($target in $finalTargets)') -gt $builderText.
 }
 Require-Text $transactionText 'Remove-OwnedDockerTag' 'transaction cleanup does not track owned tag removal'
 Require-Text $transactionText 'BLOCKED_CODE=DOCKER_IMAGE_RM_FAILED' 'transaction tag cleanup failure is not a blocking result'
+Require-Text $transactionText 'function Test-TransactionTempRootSafe' 'transaction temporary-root cleanup lacks ownership and reparse guards'
+Require-Text $transactionText 'Remove-OwnedDockerTag $gatewayBaselineAlias $gatewayBaselineId' 'transaction tag cleanup is not bound to the gateway immutable ID'
+Require-Text $transactionText 'Remove-OwnedDockerTag $apiBaselineAlias $apiBaselineId' 'transaction tag cleanup is not bound to the API immutable ID'
+Require-Text $transactionText 'BLOCKED_CODE=DOCKER_TAG_EXTERNAL_REPLACEMENT' 'transaction tag replacement is not fail-closed'
+Require-Text $transactionText 'BLOCKED_CODE=DOCKER_TAG_CLEANUP_VERIFY_FAILED' 'transaction tag cleanup is not verified after removal'
 Require-Text $builderText '.stage-' 'transaction-exclusive output staging is missing'
 Require-Text $builderText "'offline-rebase'" 'offline build mode is not recorded'
 Require-Text $builderText "revision -notmatch '^[0-9a-fA-F]{40}$'" 'baseline revision is not fail-closed'

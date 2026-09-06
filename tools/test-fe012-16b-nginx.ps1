@@ -252,6 +252,9 @@ function New-OwnedTempRoot {
     if ($null -ne $markerError) {
         if (Test-TempRootOwnership) {
             try {
+                if (Test-TempRootHasReparsePoint) {
+                    throw 'temporary directory contains a reparse point'
+                }
                 Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Stop
                 if (Test-Path -LiteralPath $root) {
                     throw 'temporary directory remains after owner-marker failure cleanup'

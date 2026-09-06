@@ -339,12 +339,23 @@ Require-Text $validator 'docs/reports/FE-012-\*\.md' 'FE-012 report presence gat
 $provenanceTest = Join-Path $repo 'tools/tests/test_validate_image_provenance_loaded.py'
 $provenanceText = (Get-Content -Raw -LiteralPath $provenanceTest).Replace("`r`n", "`n").Replace("`r", "`n")
 Require-Text $provenanceTest 'official_owned_tags' 'official native-load cleanup is not bound to expected image IDs'
+Require-Text $provenanceTest 'def _remove_owned_tag' 'all disposable tag cleanup does not use a single ownership helper'
+Require-Text $provenanceTest 'second = inspect\(\)' 'owned tag cleanup has no immediate second immutable ID inspect'
+Require-Text $provenanceTest 'after = inspect\(\)' 'owned tag cleanup is not verified after removal'
 Require-Text $provenanceTest 'cls\.owned_tags: list\[tuple\[str, str\]\]' 'business owned tag cleanup is not bound to expected image IDs'
 Require-Text $provenanceTest 'for image, expected_id in getattr\(cls, "owned_tags", \[\]\)' 'business owned tag cleanup does not carry expected image IDs'
 Require-Text $provenanceTest 'confirm = run_command' 'business owned tag cleanup has no second immutable ID inspect'
 Require-Text $provenanceTest 'verify-absent' 'business owned tag cleanup is not verified after removal'
 if ($provenanceText.Contains('for image in getattr(cls, "owned_tags", [])')) {
     throw 'business owned tag cleanup still removes a tag without an expected immutable ID'
+}
+foreach ($unsafeNegativeCleanup in @(
+        'run_command("docker", "image", "rm", cross_component_tag',
+        'run_command("docker", "image", "rm", wrong_prefix_tag',
+        'run_command("docker", "image", "rm", daemon_old_tag')) {
+    if ($provenanceText.Contains($unsafeNegativeCleanup)) {
+        throw "negative tag cleanup still removes a mutable tag directly: $unsafeNegativeCleanup"
+    }
 }
 Require-Text $provenanceTest 'official_restore_tags' 'official native-load test does not restore original target tags'
 Require-Text $provenanceTest 'restore-source-missing' 'official native-load restore path does not fail closed when the source alias is missing'

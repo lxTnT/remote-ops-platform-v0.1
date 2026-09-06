@@ -136,6 +136,29 @@ $extractRoot = Join-Path $tempRoot 'extract'
 $targetTagExpectedId = $sourceId
 $targetTagOwned = $false
 $tempRootCreated = $false
+
+function Test-ArchiveTempRootSafe {
+    if (-not (Test-Path -LiteralPath $tempRoot -PathType Container)) { return $false }
+    $tempBase = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([char[]]@('\', '/'))
+    $rootFull = [IO.Path]::GetFullPath($tempRoot).TrimEnd([char[]]@('\', '/'))
+    $prefix = $tempBase + [IO.Path]::DirectorySeparatorChar
+    $leaf = Split-Path -Leaf $rootFull
+    if (-not $rootFull.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or
+        $leaf -notmatch '^remote-ops-p2-003-archive-[0-9a-f]{32}$') { return $false }
+    $rootInfo = Get-Item -LiteralPath $rootFull -Force -ErrorAction Stop
+    if (($rootInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+    $pending = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
+    $pending.Push($rootInfo)
+    while ($pending.Count -gt 0) {
+        $directory = $pending.Pop()
+        foreach ($entry in @(Get-ChildItem -LiteralPath $directory.FullName -Force -ErrorAction Stop)) {
+            if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+            if ($entry -is [IO.DirectoryInfo]) { $pending.Push($entry) }
+        }
+    }
+    return $true
+}
+
 try {
     if (Test-Path -LiteralPath $tempRoot) { throw 'archive test temporary root collision' }
     New-Item -ItemType Directory -Path $tempRoot | Out-Null
@@ -293,7 +316,11 @@ finally {
         }
     }
     if ($tempRootCreated -and (Test-Path -LiteralPath $tempRoot)) {
-        try { Remove-Item -LiteralPath $tempRoot -Recurse -Force }
+        try {
+            if (-not (Test-ArchiveTempRootSafe)) { throw 'archive temporary root ownership or reparse guard failed' }
+            Remove-Item -LiteralPath $tempRoot -Recurse -Force
+            if (Test-Path -LiteralPath $tempRoot) { throw 'archive temporary root remains after cleanup' }
+        }
         catch {
             Write-Output 'BLOCKED_CODE=TEMP_ROOT_CLEANUP_FAILED'
             $cleanupFailed = $true

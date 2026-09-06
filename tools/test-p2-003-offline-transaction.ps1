@@ -60,7 +60,37 @@ function Get-Id([string]$Image) {
     return $output
 }
 
-function Remove-OwnedDockerTag([string]$Image) {
+function Remove-OwnedDockerTag([string]$Image, [string]$ExpectedId) {
+    if ([string]::IsNullOrWhiteSpace($ExpectedId)) {
+        [Console]::WriteLine('BLOCKED_CODE=DOCKER_TAG_EXPECTED_ID_MISSING')
+        return $false
+    }
+    try { $firstId = Get-Id $Image }
+    catch {
+        [Console]::WriteLine('BLOCKED_CODE=DOCKER_TAG_RECHECK_FAILED')
+        return $false
+    }
+    if ($null -eq $firstId) {
+        [Console]::WriteLine('BLOCKED_CODE=DOCKER_TAG_MISSING')
+        return $false
+    }
+    if ($firstId.ToLowerInvariant() -cne $ExpectedId.ToLowerInvariant()) {
+        [Console]::WriteLine('BLOCKED_CODE=DOCKER_TAG_EXTERNAL_REPLACEMENT')
+        return $false
+    }
+    try { $secondId = Get-Id $Image }
+    catch {
+        [Console]::WriteLine('BLOCKED_CODE=DOCKER_TAG_RECHECK_FAILED')
+        return $false
+    }
+    if ($null -eq $secondId) {
+        [Console]::WriteLine('BLOCKED_CODE=DOCKER_TAG_MISSING')
+        return $false
+    }
+    if ($secondId.ToLowerInvariant() -cne $ExpectedId.ToLowerInvariant()) {
+        [Console]::WriteLine('BLOCKED_CODE=DOCKER_TAG_EXTERNAL_REPLACEMENT')
+        return $false
+    }
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
@@ -68,14 +98,47 @@ function Remove-OwnedDockerTag([string]$Image) {
         $exitCode = $LASTEXITCODE
     }
     finally { $ErrorActionPreference = $previousPreference }
-    if ($exitCode -eq 0) { return $true }
-    if ($output -match '(?i)out of memory|pagealloc|cannot allocate memory|paging file is too small|resource temporarily unavailable|no space left on device') {
-        [Console]::WriteLine('BLOCKED_CODE=DOCKER_RESOURCE_FAILURE')
+    if ($exitCode -ne 0) {
+        if ($output -match '(?i)out of memory|pagealloc|cannot allocate memory|paging file is too small|resource temporarily unavailable|no space left on device') {
+            [Console]::WriteLine('BLOCKED_CODE=DOCKER_RESOURCE_FAILURE')
+        }
+        else {
+            [Console]::WriteLine('BLOCKED_CODE=DOCKER_IMAGE_RM_FAILED')
+        }
+        return $false
     }
-    else {
-        [Console]::WriteLine('BLOCKED_CODE=DOCKER_IMAGE_RM_FAILED')
+    try { $afterId = Get-Id $Image }
+    catch {
+        [Console]::WriteLine('BLOCKED_CODE=DOCKER_TAG_POST_REMOVE_RECHECK_FAILED')
+        return $false
     }
-    return $false
+    if ($null -ne $afterId) {
+        [Console]::WriteLine('BLOCKED_CODE=DOCKER_TAG_CLEANUP_VERIFY_FAILED')
+        return $false
+    }
+    return $true
+}
+
+function Test-TransactionTempRootSafe {
+    if (-not (Test-Path -LiteralPath $root -PathType Container)) { return $false }
+    $tempBase = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([char[]]@('\', '/'))
+    $rootFull = [IO.Path]::GetFullPath($root).TrimEnd([char[]]@('\', '/'))
+    $prefix = $tempBase + [IO.Path]::DirectorySeparatorChar
+    $leaf = Split-Path -Leaf $rootFull
+    if (-not $rootFull.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or
+        $leaf -notmatch '^remote-ops-p2-003-transaction-[0-9a-f]{32}$') { return $false }
+    $rootInfo = Get-Item -LiteralPath $rootFull -Force -ErrorAction Stop
+    if (($rootInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+    $pending = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
+    $pending.Push($rootInfo)
+    while ($pending.Count -gt 0) {
+        $directory = $pending.Pop()
+        foreach ($entry in @(Get-ChildItem -LiteralPath $directory.FullName -Force -ErrorAction Stop)) {
+            if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+            if ($entry -is [IO.DirectoryInfo]) { $pending.Push($entry) }
+        }
+    }
+    return $true
 }
 
 try {
@@ -141,8 +204,8 @@ try {
         finally {
             Remove-Item Env:REMOTE_OPS_OFFLINE_REBASE_TEST_HOOKS -ErrorAction SilentlyContinue
             Remove-Item Env:REMOTE_OPS_OFFLINE_REBASE_FAIL_AT -ErrorAction SilentlyContinue
-            if ($gatewayBaselineAliasOwned -and -not (Remove-OwnedDockerTag $gatewayBaselineAlias)) { $cleanupFailed = $true }
-            if ($apiBaselineAliasOwned -and -not (Remove-OwnedDockerTag $apiBaselineAlias)) { $cleanupFailed = $true }
+            if ($gatewayBaselineAliasOwned -and -not (Remove-OwnedDockerTag $gatewayBaselineAlias $gatewayBaselineId)) { $cleanupFailed = $true }
+            if ($apiBaselineAliasOwned -and -not (Remove-OwnedDockerTag $apiBaselineAlias $apiBaselineId)) { $cleanupFailed = $true }
             if ($cleanupFailed) { throw 'BLOCKED transaction owned-tag cleanup failed' }
         }
     }
@@ -156,7 +219,11 @@ finally {
     Remove-Item Env:REMOTE_OPS_OFFLINE_REBASE_TEST_HOOKS -ErrorAction SilentlyContinue
     Remove-Item Env:REMOTE_OPS_OFFLINE_REBASE_FAIL_AT -ErrorAction SilentlyContinue
     if ($rootCreated -and (Test-Path -LiteralPath $root)) {
-        try { Remove-Item -LiteralPath $root -Recurse -Force }
+        try {
+            if (-not (Test-TransactionTempRootSafe)) { throw 'transaction temporary root ownership or reparse guard failed' }
+            Remove-Item -LiteralPath $root -Recurse -Force
+            if (Test-Path -LiteralPath $root) { throw 'transaction temporary root remains after cleanup' }
+        }
         catch {
             Write-Output 'BLOCKED_CODE=TEMP_ROOT_CLEANUP_FAILED'
             throw 'BLOCKED transaction temporary-root cleanup failed'

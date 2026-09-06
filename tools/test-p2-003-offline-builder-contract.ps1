@@ -100,8 +100,11 @@ Require-Text $negativeTest 'function Remove-OwnedTemporaryPath' 'negative test c
 Require-Text $negativeTest 'BLOCKED_CODE=P2_003D_NEGATIVE_CLEANUP_FAILED' 'negative test cleanup failure has no fixed blocked code'
 Require-Text $negativeTest 'refusing to remove unowned temporary path' 'negative test cleanup path guard is missing'
 Require-Text $negativeTest 'temporary path cleanup verification failed' 'negative test cleanup is not verified after removal'
+Require-Text $negativeTest 'temporary tree containing a reparse point' 'negative test recursive cleanup does not scan descendants for reparse points'
 
 $archiveTest = (Get-Content -Raw -LiteralPath (Join-Path $repo 'tools/test-p2-003-offline-archive.ps1')).Replace("`r`n", "`n").Replace("`r", "`n")
+Require-Text $archiveTest 'function Test-ArchiveTempRootSafe' 'archive test temporary-root cleanup lacks ownership and reparse guards'
+Require-Text $archiveTest 'archive temporary root remains after cleanup' 'archive test temporary-root cleanup is not verified'
 Require-Text $archiveTest '$loadedTargetId = Get-DockerImageId $targetTag' 'archive test does not capture the loaded target image ID before validation'
 Require-Text $archiveTest '$targetTagExpectedId = $sourceId' 'archive test target ownership is not bound to the expected immutable source ID'
 Require-Text $archiveTest 'if ($null -ne $loadedTargetId -and $loadedTargetId -eq $targetTagExpectedId)' 'archive test marks a target tag owned without an exact immutable ID match'
@@ -117,12 +120,31 @@ Require-Text $archiveTest 'BLOCKED_CODE=DOCKER_IMAGE_RM_FAILED' 'archive test ta
 
 $provenanceTest = (Get-Content -Raw -LiteralPath (Join-Path $repo 'tools/tests/test_validate_image_provenance_loaded.py')).Replace("`r`n", "`n").Replace("`r", "`n")
 Require-Text $provenanceTest 'cls.owned_tags: list[tuple[str, str]]' 'business owned tag cleanup is not bound to an immutable image ID'
+Require-Text $provenanceTest 'def _remove_owned_tag' 'disposable tag cleanup does not use a common ownership helper'
+Require-Text $provenanceTest 'second = inspect()' 'disposable tag cleanup has no second immutable ID inspect'
+Require-Text $provenanceTest 'after = inspect()' 'disposable tag cleanup is not verified after removal'
 Require-Text $provenanceTest 'for image, expected_id in getattr(cls, "owned_tags", [])' 'business owned tag cleanup does not carry its expected image ID'
 Require-Text $provenanceTest 'confirm = run_command' 'business owned tag cleanup has no second inspect before removal'
 Require-Text $provenanceTest 'external-replacement' 'business owned tag replacement is not fail-closed'
 Require-Text $provenanceTest 'verify-absent' 'business owned tag cleanup is not verified after removal'
+Require-Text $provenanceTest 're.fullmatch(r"[0-9a-f]{64}", container_id)' 'disposable source container does not validate an immutable container ID'
+Require-Text $provenanceTest '                container_id,' 'disposable source container commit is not bound to the immutable ID'
+Require-Text $provenanceTest '"container", "rm", container_id' 'disposable source container cleanup is not bound to the immutable ID'
 if ($provenanceTest.Contains('for image in getattr(cls, "owned_tags", [])')) {
     throw 'business owned tag cleanup still removes a tag without its expected image ID'
+}
+
+$transactionTest = (Get-Content -Raw -LiteralPath (Join-Path $repo 'tools/test-p2-003-offline-transaction.ps1')).Replace("`r`n", "`n").Replace("`r", "`n")
+Require-Text $transactionTest 'function Test-TransactionTempRootSafe' 'transaction test temporary-root cleanup lacks ownership and reparse guards'
+Require-Text $transactionTest 'Remove-OwnedDockerTag $gatewayBaselineAlias $gatewayBaselineId' 'transaction tag cleanup is not bound to the gateway immutable ID'
+Require-Text $transactionTest 'Remove-OwnedDockerTag $apiBaselineAlias $apiBaselineId' 'transaction tag cleanup is not bound to the API immutable ID'
+foreach ($unsafeNegativeCleanup in @(
+        'run_command("docker", "image", "rm", cross_component_tag',
+        'run_command("docker", "image", "rm", wrong_prefix_tag',
+        'run_command("docker", "image", "rm", daemon_old_tag')) {
+    if ($provenanceTest.Contains($unsafeNegativeCleanup)) {
+        throw "negative tag cleanup still removes a mutable tag directly: $unsafeNegativeCleanup"
+    }
 }
 
 $lockTag = 'fe012-lock-contract-' + [guid]::NewGuid().ToString('N')
