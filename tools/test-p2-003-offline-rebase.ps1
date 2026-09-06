@@ -20,6 +20,12 @@ Require-Text $builderText 'baseline_original_revision' 'Manifest does not record
 Require-Text $builderText 'baseline_image_id' 'Manifest does not record the baseline image ID'
 Require-Text $builderText "'create', '--network', 'none'" 'offline rebase container is not network-isolated'
 Require-Text $builderText '$Baseline.id' 'offline rebase does not consume the immutable Image ID directly'
+Require-Text $builderText '$containerId = $null' 'offline rebase does not retain the immutable container ID'
+Require-Text $builderText '$containerId = $createOutput.Trim()' 'offline rebase does not bind the create result to the container ID'
+Require-Text $builderText "'start', `$containerId" 'offline rebase start is not bound to the created container ID'
+Require-Text $builderText "'exec', `$containerId" 'offline rebase exec is not bound to the created container ID'
+Require-Text $builderText "'container', 'rm', '-f', `$containerId" 'offline rebase cleanup is not bound to the created container ID'
+if ($builderText.Contains('docker container rm -f $container')) { throw 'offline rebase cleanup can target a replacement container with the same name' }
 Require-Text $builderText "'commit', '--pause=true'" 'offline rebase does not commit the controlled container filesystem'
 Require-Text $builderText 'Assert-CommittedConfig' 'container commit runtime configuration equivalence is not checked'
 Require-Text $builderText 'ConvertTo-P2CanonicalJson $expectedEntrypoint' 'entrypoint comparison does not preserve JSON array structure'

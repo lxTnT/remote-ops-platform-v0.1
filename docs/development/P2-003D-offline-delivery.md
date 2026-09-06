@@ -59,17 +59,20 @@ powershell -ExecutionPolicy Bypass -File .\tools\build-p2-003-offline-images.ps1
 在同一受控流程中增加 Frontend，形成八镜像路径。归档标签重写器只允许
 `remote-ops/api`、`remote-ops/gateway` 和 `remote-ops/frontend` 三个业务仓库，官方运行时
 镜像保留其上游标签。各路径的镜像内校验、Manifest和SHA
-全部成功后才发布本机正式目标标签。构建器锁只约束使用相同锁约定的受控构建器；由于 Docker
+全部成功后才发布本机正式目标标签。构建器锁按规范化绝对 OutputDirectory 维度互斥，
+相同目录的不同 ImageTag 串行、不同目录可并行；它只约束使用相同锁约定的受控构建器。由于 Docker
 CLI 不提供跨命令 CAS，发布前的目标不存在/未改变重检只能缩小外部 `docker tag/rm` 竞争窗口，
 不能伪造原子 no-clobber。当前实现拒绝预先存在的正式目标标签；失败回滚只清理本事务发布且
 仍指向预期新Image ID的标签，发现外部改写或清理失败即固定 `BLOCKED`，不恢复或覆盖旧标签。
 组包、包验证、Ubuntu预检、加载和运行时验证都会再次校验这些来源字段以及现场实际加载的
 Image ID，任何字段缺失或在线/离线语义冲突均停止。
 
-临时 rebase 容器只有 `docker create` 成功后才归本事务所有；名称冲突不会触碰已有容器，容器
-删除失败固定为 `BLOCKED`。冻结上下文在创建成功后由当前事务持有，wheel/复制/校验失败会在
-函数内部按路径 ownership guard 清理并确认根目录消失；清理失败同样固定为 `BLOCKED`，不会
-删除事务之外的临时路径。加载后的自有镜像最多保留一个精确 source alias：
+临时 rebase 容器只有 `docker create` 成功后才归本事务所有；其完整不可变 container ID 随即
+记录，后续 start/exec/cp/commit/rm 均按 ID 执行，名称只作创建时冲突保护，名称替换不会触碰
+已有容器；ID 缺失或容器删除失败固定为 `BLOCKED`。冻结上下文在创建成功后由当前事务持有，
+唯一 owner marker、精确临时根路径和 reparse guard 覆盖 root/context/archive/expand 早期失败；
+wheel/复制/校验失败会在函数内部按路径 ownership guard 清理并确认根目录消失，清理失败同样
+固定为 `BLOCKED`，不会删除事务之外的临时路径。加载后的自有镜像最多保留一个精确 source alias：
 `remote-ops/<component>:source-<full-lowercase-40-character-source-commit>`；跨组件、同后缀
 错误前缀或旧发布 alias 均拒绝。官方镜像 native load 未执行时只记为
 `PACKAGE_PENDING/COMPANY_PENDING`，不输出完整 GREEN。

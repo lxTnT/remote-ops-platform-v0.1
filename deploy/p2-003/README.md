@@ -83,11 +83,17 @@ directly and validates the final tag, Image ID, `linux/amd64`, revision,
 build mode and archive SHA. No manual `docker tag`, pull or build is allowed.
 Before staging or building, the Windows builder rejects an existing final API,
 Gateway, or optional Frontend tag; it repeats absent/unchanged checks directly
-before publication. The per-tag builder lock covers cooperating builders only;
-Docker CLI has no cross-command CAS, so direct external tag/rm races are detected
-by those checks where observable, but no stronger atomic no-clobber guarantee is
-claimed. Failure cleanup removes only tags and directories owned by the current
-transaction and never re-tags an older image.
+before publication. The builder lock is keyed by the normalized absolute output
+directory, so different ImageTag values targeting one directory serialize while
+unrelated output directories can proceed in parallel. It covers cooperating
+builders only; Docker CLI has no cross-command CAS, so direct external tag/rm
+races are detected by those checks where observable, but no stronger atomic
+no-clobber guarantee is claimed. Failure cleanup removes only tags and
+directories owned by the current transaction and never re-tags an older image.
+Offline rebase `docker create` output is recorded as an immutable full
+container ID; start, exec, cp, commit and rm use that ID, while the generated
+name is only a create-time collision guard. If the ID cannot be recorded or rm
+fails, the transaction is `BLOCKED` and no same-name replacement is touched.
 In loaded mode, a custom image must expose the final RepoTag; a developer
 daemon may retain at most one exact source alias in the form
 `remote-ops/<component>:source-<full-lowercase-40-character-source-commit>`.

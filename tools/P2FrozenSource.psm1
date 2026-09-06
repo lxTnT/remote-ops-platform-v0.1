@@ -40,6 +40,65 @@ function Assert-P2FrozenSource {
     }
 }
 
+function Get-P2FrozenSourceOwnerMarker([string]$Root) {
+    $fullRoot = [IO.Path]::GetFullPath($Root)
+    return "p2-frozen-source-context-v1`n$($fullRoot.ToLowerInvariant())`n"
+}
+
+function Assert-P2FrozenSourceTreeSafe([IO.DirectoryInfo]$Directory) {
+    foreach ($entry in $Directory.EnumerateFileSystemInfos()) {
+        if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "refusing to remove reparse point inside frozen source context: $($entry.FullName)"
+        }
+        if ($entry -is [IO.DirectoryInfo]) {
+            Assert-P2FrozenSourceTreeSafe $entry
+        }
+    }
+}
+
+function Remove-OwnedP2FrozenSourceContext {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [string]$Root,
+        [bool]$MarkerCreated = $true
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Root)) { throw 'frozen source context root is empty' }
+    $fullRoot = [IO.Path]::GetFullPath($Root)
+    if ($fullRoot.Length -gt 3) { $fullRoot = $fullRoot.TrimEnd([char[]]@('\', '/')) }
+    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+    if ($tempRoot.Length -gt 3) { $tempRoot = $tempRoot.TrimEnd([char[]]@('\', '/')) }
+    $prefix = [IO.Path]::Combine($tempRoot, 'p2-frozen-source-context-')
+    $leaf = Split-Path -Leaf $fullRoot
+    if (-not $fullRoot.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or
+        $leaf -notmatch '^p2-frozen-source-context-[0-9a-f]{32}$') {
+        throw "refusing to remove unowned frozen source context root: $Root"
+    }
+    if (-not (Test-Path -LiteralPath $fullRoot)) { return }
+
+    $rootItem = Get-Item -LiteralPath $fullRoot -Force -ErrorAction Stop
+    if (-not $rootItem.PSIsContainer -or
+        (($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        throw "refusing to remove non-directory or reparse frozen source context root: $Root"
+    }
+    if ($MarkerCreated) {
+        $marker = Join-Path $fullRoot '.p2-frozen-source-owner'
+        $markerItem = Get-Item -LiteralPath $marker -Force -ErrorAction Stop
+        if ($markerItem.PSIsContainer -or
+            (($markerItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw "refusing to remove invalid frozen source ownership marker: $marker"
+        }
+        if ([IO.File]::ReadAllText($marker) -ne (Get-P2FrozenSourceOwnerMarker $fullRoot)) {
+            throw "frozen source ownership marker does not match context root: $Root"
+        }
+    }
+    Assert-P2FrozenSourceTreeSafe $rootItem
+    Remove-Item -LiteralPath $fullRoot -Recurse -Force -ErrorAction Stop
+    if (Test-Path -LiteralPath $fullRoot) {
+        throw "frozen source context cleanup verification failed: $Root"
+    }
+}
+
 function New-P2FrozenSourceContext {
     [CmdletBinding()]
     param(
@@ -51,19 +110,68 @@ function New-P2FrozenSourceContext {
     $root = Join-Path ([IO.Path]::GetTempPath()) ('p2-frozen-source-context-' + [guid]::NewGuid().ToString('N'))
     $context = Join-Path $root 'context'
     $archive = Join-Path $root 'source.zip'
-    New-Item -ItemType Directory -Path $root, $context | Out-Null
+    $marker = Join-Path $root '.p2-frozen-source-owner'
+    $rootCreated = $false
+    $contextCreated = $false
+    $archiveCreated = $false
+    $markerCreated = $false
+    $ownershipTransferred = $false
+    $result = $null
+    $primaryError = $null
+    $cleanupError = $null
     try {
+        if (Test-Path -LiteralPath $root) {
+            throw "frozen source context root collision: $root"
+        }
+        New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+        $rootCreated = $true
+        $rootItem = Get-Item -LiteralPath $root -Force -ErrorAction Stop
+        if (-not $rootItem.PSIsContainer -or
+            (($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw "frozen source context root is not a safe directory: $root"
+        }
+        New-Item -ItemType File -Path $marker -ErrorAction Stop | Out-Null
+        [IO.File]::WriteAllText($marker, (Get-P2FrozenSourceOwnerMarker $root), (New-Object Text.UTF8Encoding($false)))
+        $markerCreated = $true
+        New-Item -ItemType Directory -Path $context -ErrorAction Stop | Out-Null
+        $contextCreated = $true
+        $contextItem = Get-Item -LiteralPath $context -Force -ErrorAction Stop
+        if (-not $contextItem.PSIsContainer -or
+            (($contextItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw "frozen source context directory is not safe: $context"
+        }
         git -C $Repository archive --format=zip "--output=$archive" $SourceCommit
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $archive -PathType Leaf)) {
             throw 'unable to create frozen source archive'
         }
-        Expand-Archive -LiteralPath $archive -DestinationPath $context
-        return [pscustomobject]@{ root = $root; context = $context }
+        $archiveCreated = $true
+        Expand-Archive -LiteralPath $archive -DestinationPath $context -ErrorAction Stop
+        $result = [pscustomobject]@{ root = $root; context = $context }
+        $ownershipTransferred = $true
     }
     catch {
-        if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
-        throw
+        $primaryError = $_
     }
+    finally {
+        if ($rootCreated -and -not $ownershipTransferred) {
+            try {
+                Remove-OwnedP2FrozenSourceContext -Root $root -MarkerCreated:$markerCreated
+            }
+            catch {
+                $cleanupError = $_
+                [Console]::WriteLine('BLOCKED_CODE=FROZEN_SOURCE_CONTEXT_CLEANUP_FAILED')
+            }
+        }
+    }
+    if ($null -ne $cleanupError) {
+        $primaryMessage = ''
+        if ($null -ne $primaryError) { $primaryMessage = "; original failure: $($primaryError.Exception.Message)" }
+        throw "BLOCKED: frozen source context cleanup failed${primaryMessage}: $($cleanupError.Exception.Message)"
+    }
+    if ($null -ne $primaryError) {
+        throw $primaryError
+    }
+    return $result
 }
 
 Export-ModuleMember -Function Assert-P2FrozenSource, New-P2FrozenSourceContext

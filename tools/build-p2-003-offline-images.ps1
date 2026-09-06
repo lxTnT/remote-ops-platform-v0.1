@@ -57,9 +57,11 @@ function Normalize-ContainerScript([string]$Text) {
 
 function Remove-OwnedOfflineRebaseContext([string]$Root) {
     if ([string]::IsNullOrWhiteSpace($Root)) { return }
-    $fullRoot = [IO.Path]::GetFullPath($Root).TrimEnd([char[]]@('\', '/'))
-    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([char[]]@('\', '/'))
-    $prefix = Join-Path $tempRoot 'p2-frozen-source-context-'
+    $fullRoot = [IO.Path]::GetFullPath($Root)
+    if ($fullRoot.Length -gt 3) { $fullRoot = $fullRoot.TrimEnd([char[]]@('\', '/')) }
+    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+    if ($tempRoot.Length -gt 3) { $tempRoot = $tempRoot.TrimEnd([char[]]@('\', '/')) }
+    $prefix = [IO.Path]::Combine($tempRoot, 'p2-frozen-source-context-')
     $leaf = Split-Path -Leaf $fullRoot
     if (-not $fullRoot.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or
         $leaf -notmatch '^p2-frozen-source-context-[0-9a-f]{32}$') {
@@ -71,6 +73,27 @@ function Remove-OwnedOfflineRebaseContext([string]$Root) {
         (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
         throw "refusing to remove non-directory or reparse temporary context root: $Root"
     }
+    $marker = Join-Path $fullRoot '.p2-frozen-source-owner'
+    $markerItem = Get-Item -LiteralPath $marker -Force -ErrorAction Stop
+    if ($markerItem.PSIsContainer -or
+        (($markerItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        throw "refusing to remove invalid temporary context ownership marker: $marker"
+    }
+    $expectedMarker = "p2-frozen-source-context-v1`n$($fullRoot.ToLowerInvariant())`n"
+    if ([IO.File]::ReadAllText($marker) -ne $expectedMarker) {
+        throw "temporary context ownership marker does not match root: $Root"
+    }
+    function Assert-OfflineRebaseContextTreeSafe([IO.DirectoryInfo]$Directory) {
+        foreach ($entry in $Directory.EnumerateFileSystemInfos()) {
+            if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "refusing to remove reparse point inside temporary context: $($entry.FullName)"
+            }
+            if ($entry -is [IO.DirectoryInfo]) {
+                Assert-OfflineRebaseContextTreeSafe $entry
+            }
+        }
+    }
+    Assert-OfflineRebaseContextTreeSafe $item
     Remove-Item -LiteralPath $fullRoot -Recurse -Force -ErrorAction Stop
     if (Test-Path -LiteralPath $fullRoot) {
         throw "temporary context cleanup verification failed: $Root"
@@ -154,6 +177,24 @@ function Enter-OfflineImageBuilderLock([string]$Path) {
         [Console]::WriteLine('BLOCKED_CODE=OFFLINE_IMAGE_BUILDER_LOCKED')
         throw "BLOCKED: another offline image builder transaction is active: $Path"
     }
+}
+
+# The output-directory lock key is derived from a normalized absolute path so
+# distinct ImageTag values targeting the same output directory serialize while
+# unrelated output directories can proceed in parallel.
+function Get-OutputDirectoryLockPath([string]$Directory) {
+    if ([string]::IsNullOrWhiteSpace($Directory)) { throw 'output directory is empty' }
+    $full = [IO.Path]::GetFullPath($Directory)
+    $root = [IO.Path]::GetPathRoot($full)
+    if ($full.Length -gt $root.Length) { $full = $full.TrimEnd([char[]]@('\', '/')) }
+    $normalized = $full.ToLowerInvariant()
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    try {
+        $hashBytes = $algorithm.ComputeHash([Text.Encoding]::UTF8.GetBytes($normalized))
+    }
+    finally { $algorithm.Dispose() }
+    $hash = -join ($hashBytes | ForEach-Object { $_.ToString('x2') })
+    return Join-Path ([IO.Path]::GetTempPath()) "remote-ops-p2-003-offline-image-builder-output-$hash.lock"
 }
 
 # Docker CLI has no cross-command compare-and-swap (CAS). The lock and the
@@ -341,6 +382,7 @@ function New-RebasedImageFromContainer(
 ) {
     $container = "remote-ops-p2-003-rebase-$Component-$TransactionId"
     $containerCreated = $false
+    $containerId = $null
     $workspace = "/workspace/$Component"
     $componentRoot = Join-Path $ContextRoot $Component
     $wheel = @(Get-ChildItem -LiteralPath (Join-Path $ContextRoot '.offline-rebase') -Filter $WheelPattern)
@@ -355,17 +397,21 @@ function New-RebasedImageFromContainer(
         if (-not (Test-Path -LiteralPath $runtimeEnv -PathType Leaf)) { throw "runtime environment helper is missing: $RuntimeEnvSource" }
     }
     try {
-        Run 'docker' @('create', '--network', 'none', '--name', $container, '--entrypoint', '/bin/sh', $Baseline.id, '-c', 'while :; do sleep 3600; done') | Out-Null
+        $createOutput = (Run 'docker' @('create', '--network', 'none', '--name', $container, '--entrypoint', '/bin/sh', $Baseline.id, '-c', 'while :; do sleep 3600; done') | Out-String).Trim()
         $containerCreated = $true
-        Run 'docker' @('start', $container) | Out-Null
-        Run 'docker' @('exec', $container, '/bin/sh', '-ceu', 'rm -rf /tmp/remote-ops-rebase && mkdir -p /tmp/remote-ops-rebase/component')
-        Run 'docker' @('cp', "$componentRoot/.", "${container}:/tmp/remote-ops-rebase/component")
-        Run 'docker' @('cp', $wheel[0].FullName, "${container}:$containerWheel")
-        Run 'docker' @('cp', $manifestPath, "${container}:/tmp/remote-ops-rebase/source-manifest.json")
-        Run 'docker' @('cp', $verifier, "${container}:/tmp/remote-ops-rebase/verify-offline-rebase.py")
-        Run 'docker' @('cp', $entrypoint, "${container}:/tmp/remote-ops-rebase/entrypoint")
+        $containerId = $createOutput.Trim()
+        if ($containerId -notmatch '^[0-9a-fA-F]{64}$') {
+            throw 'docker create did not return a full immutable container ID'
+        }
+        Run 'docker' @('start', $containerId) | Out-Null
+        Run 'docker' @('exec', $containerId, '/bin/sh', '-ceu', 'rm -rf /tmp/remote-ops-rebase && mkdir -p /tmp/remote-ops-rebase/component')
+        Run 'docker' @('cp', "$componentRoot/.", ($containerId + ':/tmp/remote-ops-rebase/component'))
+        Run 'docker' @('cp', $wheel[0].FullName, ($containerId + ":$containerWheel"))
+        Run 'docker' @('cp', $manifestPath, ($containerId + ':/tmp/remote-ops-rebase/source-manifest.json'))
+        Run 'docker' @('cp', $verifier, ($containerId + ':/tmp/remote-ops-rebase/verify-offline-rebase.py'))
+        Run 'docker' @('cp', $entrypoint, ($containerId + ':/tmp/remote-ops-rebase/entrypoint'))
         if ($null -ne $runtimeEnv) {
-            Run 'docker' @('cp', $runtimeEnv, "${container}:/tmp/remote-ops-rebase/runtime-env")
+            Run 'docker' @('cp', $runtimeEnv, ($containerId + ':/tmp/remote-ops-rebase/runtime-env'))
         }
         $runtimeEnvInstall = ''
         if (-not [string]::IsNullOrWhiteSpace($RuntimeEnvTarget)) {
@@ -396,7 +442,7 @@ python /usr/local/lib/remote-ops/verify-offline-rebase.py --project-root '$works
 rm -rf /tmp/remote-ops-rebase
 "@
         $install = Normalize-ContainerScript $install
-        Run 'docker' @('exec', $container, '/bin/sh', '-ceu', $install)
+        Run 'docker' @('exec', $containerId, '/bin/sh', '-ceu', $install)
         Run 'docker' @(
             'commit', '--pause=true',
             '--change', "WORKDIR $workspace",
@@ -407,7 +453,7 @@ rm -rf /tmp/remote-ops-rebase
             '--change', "LABEL com.remoteops.build.baseline.image-id=$($Baseline.id)",
             '--change', "LABEL com.remoteops.build.baseline.revision=$($Baseline.original_revision)",
             '--change', "LABEL com.remoteops.build.baseline.reference=$($Baseline.reference)",
-            $container, $StageTarget
+            $containerId, $StageTarget
         ) | Out-Null
         Assert-CommittedConfig $StageTarget $Baseline $workspace $EntrypointTarget
     }
@@ -417,13 +463,13 @@ rm -rf /tmp/remote-ops-rebase
             $ErrorActionPreference = 'Continue'
             $cleanupExitCode = 1
             try {
-                $cleanupOutput = (& docker container rm -f $container 2>&1 | Out-String).Trim()
+                $cleanupOutput = (& docker @('container', 'rm', '-f', $containerId) 2>&1 | Out-String).Trim()
                 $cleanupExitCode = $LASTEXITCODE
             }
             finally { $ErrorActionPreference = $previousPreference }
             if ($cleanupExitCode -ne 0) {
                 [Console]::WriteLine('BLOCKED_CODE=REBASE_CONTAINER_CLEANUP_FAILED')
-                throw "BLOCKED: offline rebase container cleanup failed: $container"
+                throw "BLOCKED: offline rebase container cleanup failed: $containerId"
             }
         }
     }
@@ -467,7 +513,8 @@ $gatewayTarget = "remote-ops/gateway:$ImageTag"
 $frontendTarget = "remote-ops/frontend:$ImageTag"
 $finalTargets = @($apiTarget, $gatewayTarget)
 if ($IncludeFrontend) { $finalTargets += $frontendTarget }
-$builderLockPath = Join-Path ([IO.Path]::GetTempPath()) "remote-ops-p2-003-offline-image-builder-$ImageTag.lock"
+$outputDirectoryLockPath = Get-OutputDirectoryLockPath $out
+$builderLockPath = $outputDirectoryLockPath
 $builderLock = $null
 $builderLockOwned = $false
 $transactionId = [guid]::NewGuid().ToString('N')

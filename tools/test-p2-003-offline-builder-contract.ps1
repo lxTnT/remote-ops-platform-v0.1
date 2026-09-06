@@ -24,6 +24,12 @@ Require-Text $builderText '[IO.FileShare]::None' 'builder lock is not exclusive 
 Require-Text $builderText 'BLOCKED_CODE=OFFLINE_IMAGE_BUILDER_LOCKED' 'active builder lock does not fail closed with a stable code'
 Require-Text $builderText 'another offline image builder transaction is active' 'active builder lock has no blocking error'
 Require-Text $builderText 'Docker CLI has no cross-command compare-and-swap (CAS)' 'builder overclaims atomic Docker no-clobber'
+Require-Text $builderText 'function Get-OutputDirectoryLockPath' 'builder lock is not derived from the output directory'
+Require-Text $builderText 'GetFullPath($Directory)' 'output-directory lock path is not normalized'
+Require-Text $builderText 'output-directory lock' 'output-directory lock ownership is not documented in code'
+if ($builderText.Contains('remote-ops-p2-003-offline-image-builder-$ImageTag.lock')) {
+    throw 'builder lock is still scoped only by ImageTag'
+}
 Require-Text $builderText '$builderLock.Dispose()' 'builder lock is not released after the transaction'
 Require-Before $builderText '$builderLock = Enter-OfflineImageBuilderLock' 'foreach ($target in $finalTargets)' 'builder lock must cover final-tag preflight'
 Require-Before $builderText 'foreach ($target in $finalTargets)' 'New-Item -ItemType Directory -Path $stagingOut' 'final-tag preflight must remain before staging creation'
@@ -46,6 +52,15 @@ Require-Text $builderText 'BLOCKED offline image transaction cleanup failed' 'cl
 Require-Text $builderText 'published output is retained for rollback' 'published output rollback state is not documented in the failure'
 Require-Text $builderText '$containerCreated = $false' 'rebase container ownership flag is missing'
 Require-Text $builderText '$containerCreated = $true' 'rebase container ownership is not established after create'
+Require-Text $builderText '$containerId = $null' 'rebase container immutable ID variable is missing'
+Require-Text $builderText '$containerId = $createOutput.Trim()' 'rebase container create output is not captured as an immutable ID'
+Require-Text $builderText "'start', `$containerId" 'rebase container start does not use the immutable ID'
+Require-Text $builderText "'exec', `$containerId" 'rebase container exec does not use the immutable ID'
+Require-Text $builderText "'commit', '--pause=true'" 'rebase container commit contract is missing'
+Require-Text $builderText "'container', 'rm', '-f', `$containerId" 'rebase container cleanup does not use the immutable ID'
+if ($builderText.Contains("'container', 'rm', '-f', `$container,") -or $builderText.Contains('docker container rm -f $container 2>&1')) {
+    throw 'rebase container cleanup still uses the mutable container name'
+}
 Require-Text $builderText 'if ($containerCreated)' 'rebase cleanup is not guarded by successful create ownership'
 Require-Text $builderText 'BLOCKED_CODE=REBASE_CONTAINER_CLEANUP_FAILED' 'rebase container cleanup failure is not blocking'
 Require-Text $builderText 'function Remove-OwnedOfflineRebaseContext' 'offline rebase context cleanup helper is missing'
@@ -72,14 +87,29 @@ Require-Text $negativeTest 'refusing to remove unowned temporary path' 'negative
 Require-Text $negativeTest 'temporary path cleanup verification failed' 'negative test cleanup is not verified after removal'
 
 $lockTag = 'fe012-lock-contract-' + [guid]::NewGuid().ToString('N')
-$lockPath = Join-Path ([IO.Path]::GetTempPath()) "remote-ops-p2-003-offline-image-builder-$lockTag.lock"
+$lockOutput = Join-Path ([IO.Path]::GetTempPath()) ('remote-ops-output-lock-' + [guid]::NewGuid().ToString('N'))
+$normalizedOutput = [IO.Path]::GetFullPath($lockOutput)
+$outputRoot = [IO.Path]::GetPathRoot($normalizedOutput)
+if ($normalizedOutput.Length -gt $outputRoot.Length) {
+    $normalizedOutput = $normalizedOutput.TrimEnd([char[]]@('\', '/'))
+}
+$lockHashBytes = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($normalizedOutput.ToLowerInvariant()))
+$lockHash = -join ($lockHashBytes | ForEach-Object { $_.ToString('x2') })
+$lockPath = Join-Path ([IO.Path]::GetTempPath()) "remote-ops-p2-003-offline-image-builder-output-$lockHash.lock"
+$otherOutput = Join-Path ([IO.Path]::GetTempPath()) ('remote-ops-output-lock-other-' + [guid]::NewGuid().ToString('N'))
+$otherNormalized = [IO.Path]::GetFullPath($otherOutput)
+$otherHashBytes = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($otherNormalized.ToLowerInvariant()))
+$otherHash = -join ($otherHashBytes | ForEach-Object { $_.ToString('x2') })
+$otherLockPath = Join-Path ([IO.Path]::GetTempPath()) "remote-ops-p2-003-offline-image-builder-output-$otherHash.lock"
 $heldLock = $null
+$heldOtherLock = $null
 try {
     $heldLock = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    $heldOtherLock = [IO.File]::Open($otherLockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::Write, [IO.FileShare]::None)
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $output = (& powershell -NoProfile -ExecutionPolicy Bypass -File $builder -ImageTag $lockTag -NoPull 2>&1 | Out-String)
+        $output = (& powershell -NoProfile -ExecutionPolicy Bypass -File $builder -ImageTag $lockTag -OutputDirectory $lockOutput -NoPull 2>&1 | Out-String)
         $exitCode = $LASTEXITCODE
     }
     finally { $ErrorActionPreference = $previousPreference }
@@ -89,9 +119,11 @@ try {
 }
 finally {
     if ($null -ne $heldLock) { $heldLock.Dispose() }
+    if ($null -ne $heldOtherLock) { $heldOtherLock.Dispose() }
     if (Test-Path -LiteralPath $lockPath) { Remove-Item -LiteralPath $lockPath -Force }
+    if (Test-Path -LiteralPath $otherLockPath) { Remove-Item -LiteralPath $otherLockPath -Force }
 }
-Write-Output 'CHECK: offline-image-builder-lock-contention=PASS'
+Write-Output 'CHECK: offline-image-builder-output-directory-lock-contention=PASS'
 
 Write-Output 'CHECK: offline-image-builder-lock-and-cleanup-contract=PASS'
 Write-Output 'RESULT: PASS'
