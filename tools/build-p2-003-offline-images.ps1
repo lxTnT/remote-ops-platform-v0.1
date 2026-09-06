@@ -120,6 +120,20 @@ function Assert-TargetTagAbsent([string]$Target) {
     }
 }
 
+function Enter-OfflineImageBuilderLock([string]$Path) {
+    try {
+        return [IO.File]::Open(
+            $Path,
+            [IO.FileMode]::OpenOrCreate,
+            [IO.FileAccess]::Write,
+            [IO.FileShare]::None)
+    }
+    catch [IO.IOException] {
+        [Console]::WriteLine('BLOCKED_CODE=OFFLINE_IMAGE_BUILDER_LOCKED')
+        throw "BLOCKED: another offline image builder transaction is active: $Path"
+    }
+}
+
 function Get-ImageInspect([string]$Image) {
     $value = docker image inspect $Image | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or @($value).Count -ne 1) { throw "unable to inspect image: $Image" }
@@ -397,19 +411,17 @@ $gatewayTarget = "remote-ops/gateway:$ImageTag"
 $frontendTarget = "remote-ops/frontend:$ImageTag"
 $finalTargets = @($apiTarget, $gatewayTarget)
 if ($IncludeFrontend) { $finalTargets += $frontendTarget }
-foreach ($target in $finalTargets) {
-    Assert-TargetTagAbsent $target
-}
+$builderLockPath = Join-Path ([IO.Path]::GetTempPath()) "remote-ops-p2-003-offline-image-builder-$ImageTag.lock"
+$builderLock = $null
+$builderLockOwned = $false
 $transactionId = [guid]::NewGuid().ToString('N')
 $apiStageTarget = "remote-ops/api:p2-003-stage-$transactionId"
 $gatewayStageTarget = "remote-ops/gateway:p2-003-stage-$transactionId"
 $frontendStageTarget = "remote-ops/frontend:p2-003-stage-$transactionId"
 $outParent = Split-Path -Parent $out
 $outLeaf = Split-Path -Leaf $out
-New-Item -ItemType Directory -Force -Path $outParent | Out-Null
 $stagingOut = Join-Path $outParent (".$outLeaf.stage-$transactionId")
 $backupOut = Join-Path $outParent (".$outLeaf.backup-$transactionId")
-New-Item -ItemType Directory -Path $stagingOut | Out-Null
 $buildMode = 'online'
 $apiBaseline = $null
 $gatewayBaseline = $null
@@ -429,7 +441,17 @@ $gatewayTargetPublished = $false
 $frontendTargetPublished = $false
 $outputPublished = $false
 $success = $false
+$primaryError = $null
+$cleanupFailures = New-Object System.Collections.ArrayList
 try {
+    $builderLock = Enter-OfflineImageBuilderLock $builderLockPath
+    $builderLockOwned = $true
+    Write-Output 'CHECK: offline-image-builder-lock=PASS'
+    foreach ($target in $finalTargets) {
+        Assert-TargetTagAbsent $target
+    }
+    New-Item -ItemType Directory -Force -Path $outParent | Out-Null
+    New-Item -ItemType Directory -Path $stagingOut | Out-Null
     if ($IncludeFrontend) { Ensure-FrontendBaseImage }
     if ($OfflineRebase) {
         $buildMode = 'offline-rebase'
@@ -618,43 +640,123 @@ try {
         if ((Get-OptionalImageId $frontendTarget) -ne $frontendNewId) { throw "stable Frontend target publish verification failed: $frontendTarget" }
     }
 
-    if (Test-Path -LiteralPath $out) { Move-Item -LiteralPath $out -Destination $backupOut }
     try {
+        if (Test-Path -LiteralPath $out) { Move-Item -LiteralPath $out -Destination $backupOut }
         Move-Item -LiteralPath $stagingOut -Destination $out
         $outputPublished = $true
     }
     catch {
-        if (Test-Path -LiteralPath $backupOut -and -not (Test-Path -LiteralPath $out)) {
-            Move-Item -LiteralPath $backupOut -Destination $out
+        $publishError = $_
+        try {
+            if (Test-Path -LiteralPath $backupOut -and -not (Test-Path -LiteralPath $out)) {
+                Move-Item -LiteralPath $backupOut -Destination $out
+            }
         }
-        throw
+        catch {
+            Write-Output 'BLOCKED_CODE=OUTPUT_BACKUP_RESTORE_FAILED'
+            [void]$cleanupFailures.Add("OUTPUT_BACKUP_RESTORE_FAILED: ${backupOut}: $($_.Exception.Message)")
+        }
+        throw $publishError
     }
+    # The stable tags and published output are now committed.  Keep them in
+    # place if post-publish cleanup fails so the output remains available for
+    # a controlled rollback instead of being removed by the failure path.
     $success = $true
-    if (Test-Path -LiteralPath $backupOut) {
-        try { Remove-Item -LiteralPath $backupOut -Recurse -Force }
-        catch { Write-Warning "published output is valid but old output backup cleanup failed: $backupOut" }
+    try {
+        if (Test-Path -LiteralPath $backupOut) {
+            Remove-Item -LiteralPath $backupOut -Recurse -Force
+        }
+    }
+    catch {
+        Write-Output 'BLOCKED_CODE=OUTPUT_BACKUP_CLEANUP_FAILED'
+        throw "BLOCKED: published output is retained for rollback; old output backup cleanup failed: $backupOut"
     }
     Write-Output 'RESULT: PASS'
     Write-Output "OUTPUT: $out"
     Write-Output "SOURCE-COMMIT: $SourceCommit"
     Write-Output "BUILD-MODE: $buildMode"
 }
+catch {
+    $primaryError = $_
+    throw
+}
 finally {
-    if (-not $success -and $apiTargetPublished) { Restore-TargetTag $apiTarget $apiPreviousId $apiNewId }
-    if (-not $success -and $gatewayTargetPublished) { Restore-TargetTag $gatewayTarget $gatewayPreviousId $gatewayNewId }
-    if (-not $success -and $frontendTargetPublished) { Restore-TargetTag $frontendTarget $frontendPreviousId $frontendNewId }
+    if (-not $success -and $apiTargetPublished) {
+        try { Restore-TargetTag $apiTarget $apiPreviousId $apiNewId }
+        catch {
+            Write-Output 'BLOCKED_CODE=API_TARGET_ROLLBACK_FAILED'
+            [void]$cleanupFailures.Add("API_TARGET_ROLLBACK_FAILED: $($_.Exception.Message)")
+        }
+    }
+    if (-not $success -and $gatewayTargetPublished) {
+        try { Restore-TargetTag $gatewayTarget $gatewayPreviousId $gatewayNewId }
+        catch {
+            Write-Output 'BLOCKED_CODE=GATEWAY_TARGET_ROLLBACK_FAILED'
+            [void]$cleanupFailures.Add("GATEWAY_TARGET_ROLLBACK_FAILED: $($_.Exception.Message)")
+        }
+    }
+    if (-not $success -and $frontendTargetPublished) {
+        try { Restore-TargetTag $frontendTarget $frontendPreviousId $frontendNewId }
+        catch {
+            Write-Output 'BLOCKED_CODE=FRONTEND_TARGET_ROLLBACK_FAILED'
+            [void]$cleanupFailures.Add("FRONTEND_TARGET_ROLLBACK_FAILED: $($_.Exception.Message)")
+        }
+    }
     $stageImages = @($apiStageTarget, $gatewayStageTarget)
     if ($IncludeFrontend) { $stageImages += $frontendStageTarget }
     foreach ($stageImage in $stageImages) {
-        if (Test-ImagePresent $stageImage) { Run 'docker' @('image', 'rm', $stageImage) | Out-Null }
+        try {
+            if (Test-ImagePresent $stageImage) { Run 'docker' @('image', 'rm', $stageImage) | Out-Null }
+        }
+        catch {
+            Write-Output 'BLOCKED_CODE=STAGING_IMAGE_CLEANUP_FAILED'
+            [void]$cleanupFailures.Add("STAGING_IMAGE_CLEANUP_FAILED: ${stageImage}: $($_.Exception.Message)")
+        }
     }
-    if (-not $outputPublished -and (Test-Path -LiteralPath $stagingOut)) {
-        Remove-Item -LiteralPath $stagingOut -Recurse -Force
+    try {
+        if (-not $outputPublished -and (Test-Path -LiteralPath $stagingOut)) {
+            Remove-Item -LiteralPath $stagingOut -Recurse -Force
+        }
     }
-    if (-not $outputPublished -and (Test-Path -LiteralPath $backupOut) -and -not (Test-Path -LiteralPath $out)) {
-        Move-Item -LiteralPath $backupOut -Destination $out
+    catch {
+        Write-Output 'BLOCKED_CODE=STAGING_OUTPUT_CLEANUP_FAILED'
+        [void]$cleanupFailures.Add("STAGING_OUTPUT_CLEANUP_FAILED: ${stagingOut}: $($_.Exception.Message)")
     }
-    if ($null -ne $temporary -and (Test-Path -LiteralPath $temporary.root)) {
-        Remove-Item -LiteralPath $temporary.root -Recurse -Force
+    try {
+        if (-not $outputPublished -and (Test-Path -LiteralPath $backupOut) -and -not (Test-Path -LiteralPath $out)) {
+            Move-Item -LiteralPath $backupOut -Destination $out
+        }
+    }
+    catch {
+        Write-Output 'BLOCKED_CODE=OUTPUT_BACKUP_RESTORE_FAILED'
+        [void]$cleanupFailures.Add("OUTPUT_BACKUP_RESTORE_FAILED: ${backupOut}: $($_.Exception.Message)")
+    }
+    try {
+        if ($null -ne $temporary -and (Test-Path -LiteralPath $temporary.root)) {
+            Remove-Item -LiteralPath $temporary.root -Recurse -Force
+        }
+    }
+    catch {
+        Write-Output 'BLOCKED_CODE=TEMPORARY_CONTEXT_CLEANUP_FAILED'
+        [void]$cleanupFailures.Add("TEMPORARY_CONTEXT_CLEANUP_FAILED: $($temporary.root): $($_.Exception.Message)")
+    }
+    if ($builderLockOwned -and $null -ne $builderLock) {
+        try {
+            $builderLock.Dispose()
+            $builderLock = $null
+            $builderLockOwned = $false
+        }
+        catch {
+            Write-Output 'BLOCKED_CODE=OFFLINE_IMAGE_BUILDER_LOCK_RELEASE_FAILED'
+            [void]$cleanupFailures.Add("OFFLINE_IMAGE_BUILDER_LOCK_RELEASE_FAILED: $($_.Exception.Message)")
+        }
+    }
+    if ($cleanupFailures.Count -gt 0) {
+        $primaryMessage = ''
+        if ($null -ne $primaryError) { $primaryMessage = "; primary failure: $($primaryError.Exception.Message)" }
+        if ($outputPublished) {
+            throw "BLOCKED offline image transaction cleanup failed; published output is retained for rollback${primaryMessage}: $($cleanupFailures -join '; ')"
+        }
+        throw "BLOCKED offline image transaction cleanup failed${primaryMessage}: $($cleanupFailures -join '; ')"
     }
 }
