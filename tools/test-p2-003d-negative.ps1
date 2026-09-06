@@ -176,6 +176,7 @@ try {
         }
     }
     if ($cleanupFailures.Count -gt 0) {
+        [Console]::WriteLine('BLOCKED_CODE=P2_003D_NEGATIVE_CLEANUP_FAILED')
         Write-Output ('CLEANUP_FAILURES=' + ($cleanupFailures -join '; '))
         Write-Output 'RESULT: BLOCKED'
         throw ('FE012_BLOCKED_CLEANUP: ' + ($cleanupFailures -join '; '))
