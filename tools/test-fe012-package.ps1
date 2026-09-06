@@ -26,6 +26,7 @@ function Get-OfficialNativeLoadFunctionsForTest {
     $functionNames = @(
         'Get-OfficialNativeLoadProperty',
         'Throw-OfficialNativeLoadEvidenceBlocked',
+        'Get-NormalizedOfficialNativeLoadPath',
         'Get-OfficialNativeLoadImageSet',
         'Assert-OfficialNativeLoadEvidence',
         'Assert-OfficialNativeLoadEvidenceBinding'
@@ -303,11 +304,16 @@ Require-Text $builder 'daemon_version' 'native-load evidence does not record the
 Require-Text $builder "daemonVersion -ne '29.1.3'" 'native-load evidence does not require the company Docker 29.1.3 daemon'
 Require-Text $builder 'images.Count -ne 8' 'native-load evidence does not require the complete eight-image set'
 Require-Text $builder "loadMethod -ne 'docker-load'" 'native-load evidence does not reject non-native load methods'
+Require-Text $builder 'Compare-Object \$expectedImages \$actualImages -CaseSensitive' 'native-load evidence image tags are not compared case-sensitively'
+Require-Text $builder '\[StringComparison\]::Ordinal' 'native-load evidence exact tag binding is missing ordinal comparison'
 Require-Text $builder 'Assert-OfficialNativeLoadEvidenceBinding -Evidence' 'native-load evidence is not checked against the exact image Manifest'
 Require-Text $builder 'PACKAGE_PENDING' 'missing official native-load evidence does not remain PACKAGE_PENDING'
 Require-Text $builder 'ls-files --error-unmatch' 'repository-resident native-load evidence is not rejected as an external-sidecar violation'
 Require-Text $builder 'external sidecar' 'native-load evidence path guard does not require an external sidecar'
 Require-Text $builder 'parent is a reparse point' 'native-load evidence parent reparse guard is missing'
+Require-Text $builder 'Get-NormalizedOfficialNativeLoadPath' 'extended-length native-load evidence paths are not normalized before the repository-boundary check'
+Require-Text $builder 'device paths are not allowed' 'device-path native-load evidence is not rejected'
+Require-Text $builder '\[IO\.FileShare\]::Read' 'native-load evidence is not held open during parsing'
 Require-Text $validator 'isFe012Package' 'FE-012 validator branch'
 Require-Text $validator 'FE-012 package version must be 0\.9\.0-r4' 'FE-012 fixed version'
 Require-Text $validator 'FE-012 company entry' 'FE-012 company entry gate'
@@ -318,6 +324,8 @@ $provenanceTest = Join-Path $repo 'tools/tests/test_validate_image_provenance_lo
 Require-Text $provenanceTest 'official_owned_tags' 'official native-load cleanup is not bound to expected image IDs'
 Require-Text $provenanceTest 'official_restore_tags' 'official native-load test does not restore original target tags'
 Require-Text $provenanceTest 'restore-source-missing' 'official native-load restore path does not fail closed when the source alias is missing'
+Require-Text $provenanceTest 'BLOCKED official native Docker load failed' 'official native-load failures are not classified as BLOCKED'
+Require-Text $provenanceTest 'BLOCKED native Docker load failed' 'business native-load failures are not classified as BLOCKED'
 Require-Text $provenanceTest '_assert_tag_absent' 'official native-load test does not preflight target tags'
 Require-Text $provenanceTest 'target_absent=1' 'official native-load test does not record a clean target-tag precondition'
 Require-Text $provenanceTest 'source_id_captured=1' 'official native-load test does not capture an immutable source ID'
@@ -418,6 +426,23 @@ try {
             $repoEvidenceResult -notmatch 'external sidecar') {
             throw "FE-012 builder accepted repository-resident official native-load evidence`n$repoEvidenceResult"
         }
+
+        $extendedRepoEvidencePath = '\\?\' + $repoEvidencePath
+        $previousPreference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $extendedRepoEvidenceResult = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder `
+                -Version '0.9.0-r4' -ImageDirectory missing -ExtensionJar missing -ImageTag fe012-test `
+                -OfficialNativeLoadEvidence $extendedRepoEvidencePath 2>&1 | Out-String)
+            $extendedRepoEvidenceExitCode = $LASTEXITCODE
+        }
+        finally { $ErrorActionPreference = $previousPreference }
+        if ($extendedRepoEvidenceExitCode -eq 0 -or
+            $extendedRepoEvidenceResult -notmatch 'PACKAGE_PENDING' -or
+            $extendedRepoEvidenceResult -notmatch 'BLOCKED_CODE=OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' -or
+            $extendedRepoEvidenceResult -notmatch 'external sidecar') {
+            throw "FE-012 builder accepted extended-length repository-resident official native-load evidence`n$extendedRepoEvidenceResult"
+        }
     }
     finally {
         if (Test-Path -LiteralPath $repoEvidencePath -PathType Leaf) {
@@ -496,6 +521,23 @@ try {
     Assert-OfficialNativeLoadEvidenceBinding -Evidence $validatedBindingEvidence `
         -ManifestEntries $bindingManifestEntries -ManifestPath $bindingManifestPath `
         -SourceCommit $bindingSourceCommit -ImageTag 'fe012-test'
+    $caseEvidencePath = Join-Path $bindingDirectory 'official-native-load-case-negative.json'
+    $caseEvidence = ($bindingEvidence | ConvertTo-Json -Depth 8 | ConvertFrom-Json)
+    $caseEvidence.image_tag = 'FE012-test'
+    [IO.File]::WriteAllText($caseEvidencePath, ($caseEvidence | ConvertTo-Json -Depth 8), $utf8)
+    $caseRejected = $false
+    try {
+        Assert-OfficialNativeLoadEvidence -Path $caseEvidencePath -ImageTag 'fe012-test' | Out-Null
+    }
+    catch {
+        if ($_.Exception.Message -like 'BLOCKED:*') {
+            $caseRejected = $true
+        }
+        else { throw }
+    }
+    if (-not $caseRejected) {
+        throw 'FE-012 builder accepted case-variant official native-load image tag'
+    }
     Write-Output 'CHECK: FE-012 official native-load evidence binding positive fixture'
     Write-Output 'CHECK: FE-012 official native-load evidence missing/local negatives'
 

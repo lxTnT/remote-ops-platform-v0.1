@@ -39,6 +39,30 @@ function Throw-OfficialNativeLoadEvidenceBlocked {
     throw "BLOCKED: $Message"
 }
 
+function Get-NormalizedOfficialNativeLoadPath {
+    param([string]$Path)
+    # Windows extended-length paths otherwise retain a \\?\ prefix through
+    # GetFullPath and can evade the repository-boundary prefix check. Normalize
+    # drive and UNC forms before comparing against the frozen repository root;
+    # device paths have no trustworthy repository relation and are rejected.
+    $candidate = $Path
+    if ($candidate.StartsWith('\\.\', [StringComparison]::OrdinalIgnoreCase)) {
+        Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' `
+            'official native-load evidence device paths are not allowed'
+    }
+    if ($candidate.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
+        $candidate = '\\' + $candidate.Substring(8)
+    }
+    elseif ($candidate.StartsWith('\\?\', [StringComparison]::OrdinalIgnoreCase)) {
+        $candidate = $candidate.Substring(4)
+    }
+    try { return [IO.Path]::GetFullPath($candidate) }
+    catch {
+        Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' `
+            'official native-load evidence path is not valid'
+    }
+}
+
 function Get-OfficialNativeLoadImageSet {
     param([string]$ImageTag)
     return @(
@@ -59,7 +83,7 @@ function Assert-OfficialNativeLoadEvidence {
         Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_MISSING' `
             'a company-official native-load evidence sidecar is required before FE-012 packaging'
     }
-    $fullPath = [IO.Path]::GetFullPath($Path)
+    $fullPath = Get-NormalizedOfficialNativeLoadPath $Path
     $repoRootFullPath = [IO.Path]::GetFullPath($repoRoot).TrimEnd('\')
     $repoPathPrefix = $repoRootFullPath + '\'
     $isRepoPath = [String]::Equals($fullPath, $repoRootFullPath, [StringComparison]::OrdinalIgnoreCase) -or
@@ -103,7 +127,21 @@ function Assert-OfficialNativeLoadEvidence {
             if ($null -eq $parentItem.Parent) { break }
             $parent = $parentItem.Parent
         }
-        $evidence = [IO.File]::ReadAllText($fullPath) | ConvertFrom-Json
+        # Hold a read-only handle while parsing so a validated sidecar cannot
+        # be replaced or deleted during the read. The parent reparse checks
+        # above still reject junction/symlink aliases before this handle opens.
+        $stream = [IO.File]::Open(
+            $fullPath,
+            [IO.FileMode]::Open,
+            [IO.FileAccess]::Read,
+            [IO.FileShare]::Read
+        )
+        try {
+            $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8, $true)
+            try { $evidence = $reader.ReadToEnd() | ConvertFrom-Json }
+            finally { $reader.Dispose() }
+        }
+        finally { $stream.Dispose() }
     }
     catch {
         if ($_.Exception.Message -like 'BLOCKED:*') { throw }
@@ -126,7 +164,7 @@ function Assert-OfficialNativeLoadEvidence {
         $origin -ne 'COMPANY_OFFICIAL_NATIVE_LOAD' -or
         $loadMethod -ne 'docker-load' -or
         $sourceCommit -notmatch '^[0-9a-fA-F]{40}$' -or
-        $evidenceImageTag -ne $ImageTag -or
+        -not [String]::Equals($evidenceImageTag, $ImageTag, [StringComparison]::Ordinal) -or
         $manifestSha -notmatch '^[0-9a-fA-F]{64}$' -or
         $daemonVersion -ne '29.1.3'
     if ($invalid -or $images.Count -ne 8) {
@@ -134,7 +172,7 @@ function Assert-OfficialNativeLoadEvidence {
             'official native-load evidence must be a company-scoped PASS for the complete eight-image set'
     }
     $actualImages = @($images | ForEach-Object { [string](Get-OfficialNativeLoadProperty $_ 'image') })
-    if (@(Compare-Object $expectedImages $actualImages).Count -ne 0) {
+    if (@(Compare-Object $expectedImages $actualImages -CaseSensitive).Count -ne 0) {
         Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' `
             'official native-load evidence image tags do not match the FE-012 eight-image set'
     }
@@ -163,19 +201,22 @@ function Assert-OfficialNativeLoadEvidenceBinding {
     $evidenceImageTag = [string](Get-OfficialNativeLoadProperty $Evidence 'image_tag')
     if ($evidenceSourceCommit.ToLowerInvariant() -ne $SourceCommit.ToLowerInvariant() -or
         $evidenceManifestSha.ToLowerInvariant() -ne $manifestSha -or
-        $evidenceImageTag -ne $ImageTag) {
+        -not [String]::Equals($evidenceImageTag, $ImageTag, [StringComparison]::Ordinal)) {
         Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_MISMATCH' `
             'official native-load evidence is not bound to this source commit, image tag, or image Manifest'
     }
-    $manifestByImage = @{}
-    foreach ($entry in @($ManifestEntries)) {
-        $manifestByImage[[string]$entry.image] = $entry
-    }
     foreach ($load in @((Get-OfficialNativeLoadProperty $Evidence 'images'))) {
         $image = [string](Get-OfficialNativeLoadProperty $load 'image')
-        $entry = $manifestByImage[$image]
+        $matchingEntries = @($ManifestEntries | Where-Object {
+                [String]::Equals([string]$_.image, $image, [StringComparison]::Ordinal)
+            })
+        if ($matchingEntries.Count -ne 1) {
+            Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_MISMATCH' `
+                "official native-load evidence image does not match exactly one MANIFEST entry: $image"
+        }
+        $entry = $matchingEntries[0]
         $loadId = ([string](Get-OfficialNativeLoadProperty $load 'image_id')).ToLowerInvariant()
-        if ($null -eq $entry -or $loadId -ne ([string]$entry.image_id).ToLowerInvariant()) {
+        if ($loadId -ne ([string]$entry.image_id).ToLowerInvariant()) {
             Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_MISMATCH' `
                 "official native-load evidence Image ID does not match MANIFEST.json: $image"
         }
