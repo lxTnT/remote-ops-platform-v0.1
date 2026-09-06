@@ -7,11 +7,20 @@ $templatePath = Join-Path $repo 'deploy/p2-003/nginx/remote-ops-p2-003.conf.temp
 $curl = (Get-Command curl.exe -ErrorAction Stop).Source
 $docker = (Get-Command docker.exe -ErrorAction Stop).Source
 $openssl = (Get-Command openssl.exe -ErrorAction Stop).Source
-$root = Join-Path ([IO.Path]::GetTempPath()) ('fe012-16b-nginx-' + [guid]::NewGuid().ToString('N'))
+$tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+$root = Join-Path $tempRoot ('fe012-16b-nginx-' + [guid]::NewGuid().ToString('N'))
+$ownershipMarker = Join-Path $root '.fe012-16b-owner'
+$ownershipToken = [guid]::NewGuid().ToString('N')
 $network = 'fe012-16b-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
 $stubContainer = 'fe012-16b-stub-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
 $nginxContainer = 'fe012-16b-nginx-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
 $utf8NoBom = New-Object Text.UTF8Encoding($false)
+$rootCreated = $false
+$networkCreated = $false
+$stubCreated = $false
+$nginxCreated = $false
+$mainPassed = $false
+$cleanupFailures = New-Object 'System.Collections.Generic.List[string]'
 
 function Invoke-Docker {
     param([string[]]$Arguments)
@@ -83,18 +92,245 @@ function Invoke-Upload {
     }
 }
 
+function Add-CleanupFailure {
+    param([string]$Resource, [string]$Detail)
+
+    $message = if ([string]::IsNullOrWhiteSpace($Detail)) { $Resource } else { $Resource + ': ' + $Detail }
+    [void]$script:cleanupFailures.Add($message)
+    Write-Output ('CLEANUP ' + $Resource + '=BLOCKED')
+}
+
+function Assert-DockerNameAvailable {
+    param(
+        [ValidateSet('container', 'network')]
+        [string]$ResourceType,
+        [string]$Name
+    )
+
+    $inspectArguments = @($ResourceType, 'inspect', $Name)
+    $inspection = Invoke-Docker -Arguments $inspectArguments
+    if ($inspection.ExitCode -eq 0) {
+        throw ('FE012_BLOCKED_COLLISION: Docker ' + $ResourceType + ' name already exists')
+    }
+    if ($inspection.ExitCode -ne 1 -or $inspection.Output -notmatch '(?i)(no such|not found|does not exist)') {
+        throw ('FE012_BLOCKED_DOCKER_PROBE: cannot prove Docker ' + $ResourceType + ' name is available')
+    }
+}
+
+function Test-TempRootOwnership {
+    param([switch]$RequireMarker)
+
+    try {
+        if (-not (Test-Path -LiteralPath $root -PathType Container -ErrorAction Stop)) { return $false }
+
+        $tempBase = [IO.Path]::GetFullPath($tempRoot).TrimEnd([char[]]'\/')
+        $rootFull = [IO.Path]::GetFullPath($root).TrimEnd([char[]]'\/')
+        $tempPrefix = $tempBase + [IO.Path]::DirectorySeparatorChar
+        if (-not $rootFull.StartsWith($tempPrefix, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+        $relativeName = $rootFull.Substring($tempPrefix.Length)
+        if ([string]::IsNullOrWhiteSpace($relativeName) -or $relativeName.IndexOfAny([char[]]'\/') -ge 0) { return $false }
+
+        if ($RequireMarker) {
+            if (-not (Test-Path -LiteralPath $ownershipMarker -PathType Leaf -ErrorAction Stop)) { return $false }
+            if ([IO.File]::ReadAllText($ownershipMarker, [Text.Encoding]::ASCII) -cne $ownershipToken) {
+                return $false
+            }
+        }
+        $owner = (Get-Acl -LiteralPath $root -ErrorAction Stop).Owner
+        $currentOwner = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        return -not [string]::IsNullOrWhiteSpace($owner) -and
+            $owner.Equals($currentOwner, [StringComparison]::OrdinalIgnoreCase)
+    }
+    catch {
+        return $false
+    }
+}
+
+function New-OwnedTempRoot {
+    if (Test-Path -LiteralPath $root) {
+        throw 'FE012_BLOCKED_TEMP_COLLISION: generated temporary directory already exists'
+    }
+    try {
+        New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+    }
+    catch {
+        throw 'FE012_BLOCKED_TEMP_CREATE: could not create an unused temporary directory'
+    }
+    if (-not (Test-Path -LiteralPath $root -PathType Container)) {
+        throw 'FE012_BLOCKED_TEMP_CREATE: created temporary path is not a directory'
+    }
+    $script:rootCreated = $true
+    if (-not (Test-TempRootOwnership)) {
+        throw 'FE012_BLOCKED_TEMP_OWNERSHIP: created temporary directory is not owned by this invocation'
+    }
+
+    $markerStream = $null
+    $markerError = $null
+    try {
+        $markerStream = [IO.File]::Open(
+            $ownershipMarker,
+            [IO.FileMode]::CreateNew,
+            [IO.FileAccess]::Write,
+            [IO.FileShare]::None
+        )
+        $markerBytes = [Text.Encoding]::ASCII.GetBytes($ownershipToken)
+        $markerStream.Write($markerBytes, 0, $markerBytes.Length)
+        $markerStream.Flush()
+    }
+    catch {
+        $markerError = $_.Exception
+    }
+    finally {
+        if ($null -ne $markerStream) { $markerStream.Dispose() }
+    }
+    if ($null -ne $markerError) {
+        if (Test-TempRootOwnership) {
+            try {
+                Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Stop
+                if (Test-Path -LiteralPath $root) {
+                    throw 'temporary directory remains after owner-marker failure cleanup'
+                }
+                $script:rootCreated = $false
+                Write-Output 'CLEANUP temporary-directory=PASS'
+            }
+            catch {
+                Add-CleanupFailure 'temporary-directory' 'owner-marker failure cleanup failed'
+            }
+        }
+        throw 'FE012_BLOCKED_TEMP_OWNERSHIP: could not establish the temporary directory owner marker'
+    }
+}
+
+function Test-OwnedTempRoot {
+    return $script:rootCreated -and (Test-TempRootOwnership -RequireMarker)
+}
+
 function Stop-Nginx {
-    if (-not (Get-Command docker.exe -ErrorAction SilentlyContinue)) { return }
-    $cleanupPreference = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try { & $docker rm -f $nginxContainer 2>$null | Out-Null }
-    finally { $ErrorActionPreference = $cleanupPreference }
+    if (-not $script:nginxCreated) { return }
+    try {
+        $dockerAvailable = Test-Path -LiteralPath $docker -PathType Leaf -ErrorAction Stop
+    }
+    catch {
+        Add-CleanupFailure 'nginx-container' 'docker executable probe failed'
+        return
+    }
+    if (-not $dockerAvailable) {
+        Add-CleanupFailure 'nginx-container' 'docker executable unavailable'
+        return
+    }
+    try { $result = Invoke-Docker -Arguments @('rm', '-f', $nginxContainer) }
+    catch {
+        Add-CleanupFailure 'nginx-container' 'docker rm invocation failed'
+        return
+    }
+    if ($result.ExitCode -ne 0) {
+        Add-CleanupFailure 'nginx-container' 'docker rm failed'
+        return
+    }
+    $script:nginxCreated = $false
+    Write-Output 'CLEANUP nginx-container=PASS'
+}
+
+function Stop-Stub {
+    if (-not $script:stubCreated) { return }
+    try {
+        $dockerAvailable = Test-Path -LiteralPath $docker -PathType Leaf -ErrorAction Stop
+    }
+    catch {
+        Add-CleanupFailure 'upstream-stub' 'docker executable probe failed'
+        return
+    }
+    if (-not $dockerAvailable) {
+        Add-CleanupFailure 'upstream-stub' 'docker executable unavailable'
+        return
+    }
+    try { $result = Invoke-Docker -Arguments @('rm', '-f', $stubContainer) }
+    catch {
+        Add-CleanupFailure 'upstream-stub' 'docker rm invocation failed'
+        return
+    }
+    if ($result.ExitCode -ne 0) {
+        Add-CleanupFailure 'upstream-stub' 'docker rm failed'
+        return
+    }
+    $script:stubCreated = $false
+    Write-Output 'CLEANUP upstream-stub=PASS'
+}
+
+function Remove-TestNetwork {
+    if (-not $script:networkCreated) { return }
+    try {
+        $dockerAvailable = Test-Path -LiteralPath $docker -PathType Leaf -ErrorAction Stop
+    }
+    catch {
+        Add-CleanupFailure 'docker-network' 'docker executable probe failed'
+        return
+    }
+    if (-not $dockerAvailable) {
+        Add-CleanupFailure 'docker-network' 'docker executable unavailable'
+        return
+    }
+    try { $result = Invoke-Docker -Arguments @('network', 'rm', $network) }
+    catch {
+        Add-CleanupFailure 'docker-network' 'docker network rm invocation failed'
+        return
+    }
+    if ($result.ExitCode -ne 0) {
+        Add-CleanupFailure 'docker-network' 'docker network rm failed'
+        return
+    }
+    $script:networkCreated = $false
+    Write-Output 'CLEANUP docker-network=PASS'
+}
+
+function Remove-OwnedTempRoot {
+    if (-not $script:rootCreated) { return }
+    try {
+        $rootExists = Test-Path -LiteralPath $root -ErrorAction Stop
+    }
+    catch {
+        Add-CleanupFailure 'temporary-directory' 'temporary directory probe failed; refusing recursive cleanup'
+        return
+    }
+    if (-not $rootExists) {
+        $script:rootCreated = $false
+        Write-Output 'CLEANUP temporary-directory=PASS'
+        return
+    }
+    if (-not (Test-OwnedTempRoot)) {
+        Add-CleanupFailure 'temporary-directory' 'ownership guard failed; refusing recursive cleanup'
+        return
+    }
+    try {
+        Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Stop
+    }
+    catch {
+        Add-CleanupFailure 'temporary-directory' 'owned directory removal failed'
+        return
+    }
+    try {
+        $rootRemains = Test-Path -LiteralPath $root -ErrorAction Stop
+    }
+    catch {
+        Add-CleanupFailure 'temporary-directory' 'temporary directory post-removal probe failed'
+        return
+    }
+    if ($rootRemains) {
+        Add-CleanupFailure 'temporary-directory' 'owned directory remains after removal'
+        return
+    }
+    $script:rootCreated = $false
+    Write-Output 'CLEANUP temporary-directory=PASS'
 }
 
 function Start-Nginx {
     param([string]$Name, [string]$ConfigPath, [int]$HostPort)
 
+    $cleanupCount = $script:cleanupFailures.Count
     Stop-Nginx
+    if ($script:cleanupFailures.Count -ne $cleanupCount) {
+        throw 'FE012_BLOCKED_CLEANUP: previous Nginx container cleanup failed'
+    }
     $nginxMount = 'type=bind,source=' + $root + ',destination=/test,readonly'
     $configMount = 'type=bind,source=' + $ConfigPath + ',destination=/etc/nginx/conf.d/default.conf,readonly'
     $publish = '127.0.0.1:{0}:443' -f $HostPort
@@ -102,6 +338,7 @@ function Start-Nginx {
         '--publish', $publish, '--mount', $nginxMount, '--mount', $configMount,
         'nginx:1.27-alpine', 'nginx', '-g', 'daemon off;')
     if ($nginxResult.ExitCode -ne 0) { throw "$Name Nginx start failed: $($nginxResult.Output)" }
+    $script:nginxCreated = $true
 
     $nginxTest = Invoke-Docker @('exec', $nginxContainer, 'nginx', '-t')
     if ($nginxTest.ExitCode -ne 0) { throw "$Name Nginx config test failed: $($nginxTest.Output)" }
@@ -184,9 +421,9 @@ function Invoke-NginxCase {
 }
 
 try {
-    New-Item -ItemType Directory -Force -Path $root | Out-Null
+    New-OwnedTempRoot
     $tlsDirectory = Join-Path $root 'tls'
-    New-Item -ItemType Directory -Force -Path $tlsDirectory | Out-Null
+    New-Item -ItemType Directory -Path $tlsDirectory -ErrorAction Stop | Out-Null
     $fixedConfigPath = Join-Path $root 'nginx-fixed.conf'
     $legacyConfigPath = Join-Path $root 'nginx-legacy.conf'
     $stubScriptPath = Join-Path $root 'stub.py'
@@ -274,13 +511,18 @@ http.server.ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
     [IO.File]::WriteAllText($fixedConfigPath, $fixedConfig, $utf8NoBom)
     [IO.File]::WriteAllText($legacyConfigPath, $legacyConfig, $utf8NoBom)
 
+    Assert-DockerNameAvailable -ResourceType 'network' -Name $network
+    Assert-DockerNameAvailable -ResourceType 'container' -Name $stubContainer
+    Assert-DockerNameAvailable -ResourceType 'container' -Name $nginxContainer
     $networkResult = Invoke-Docker @('network', 'create', '--driver', 'bridge', $network)
     if ($networkResult.ExitCode -ne 0) { throw "docker network create failed: $($networkResult.Output)" }
+    $script:networkCreated = $true
 
     $mount = 'type=bind,source=' + $root + ',destination=/test'
     $stubResult = Invoke-Docker @('run', '--pull', 'never', '-d', '--name', $stubContainer, '--network', $network,
         '--mount', $mount, 'python:3.12-alpine', 'python', '/test/stub.py', '/test/stub.log')
     if ($stubResult.ExitCode -ne 0) { throw "upstream stub start failed: $($stubResult.Output)" }
+    $script:stubCreated = $true
 
     $legacyRedExitCode = 0
     try {
@@ -299,19 +541,20 @@ http.server.ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
         -ExpectedGuacamoleStatus '200' -ExpectedApiStatus '413' -ExpectedGuacamoleDelta 1 -ExpectedApiDelta 0 `
         -ExpectedExitCode 0 -ValidateBody:$true -ExpectFailure:$false
 
-    Write-Output 'RESULT: PASS'
-    Write-Output 'CHECK: FE-012-16B Nginx old-template RED to fixed-template GREEN with ordinary API bound'
+    $script:mainPassed = $true
 }
 finally {
-    if (Get-Command docker.exe -ErrorAction SilentlyContinue) {
-        Stop-Nginx
-        $cleanupPreference = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try {
-            & $docker rm -f $stubContainer 2>$null | Out-Null
-            & $docker network rm $network 2>$null | Out-Null
-        }
-        finally { $ErrorActionPreference = $cleanupPreference }
+    Stop-Nginx
+    Stop-Stub
+    Remove-TestNetwork
+    Remove-OwnedTempRoot
+    if ($script:cleanupFailures.Count -gt 0) {
+        Write-Output ('CLEANUP_FAILURES=' + ($script:cleanupFailures -join '; '))
+        Write-Output 'RESULT: BLOCKED'
+        throw ('FE012_BLOCKED_CLEANUP: ' + ($script:cleanupFailures -join '; '))
     }
-    if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+    if ($script:mainPassed) {
+        Write-Output 'RESULT: PASS'
+        Write-Output 'CHECK: FE-012-16B Nginx old-template RED to fixed-template GREEN with ordinary API bound'
+    }
 }
