@@ -15,6 +15,9 @@ $network = 'fe012-16b-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
 $stubContainer = 'fe012-16b-stub-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
 $nginxContainer = 'fe012-16b-nginx-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
 $utf8NoBom = New-Object Text.UTF8Encoding($false)
+$networkId = $null
+$stubContainerId = $null
+$nginxContainerId = $null
 $rootCreated = $false
 $networkCreated = $false
 $stubCreated = $false
@@ -37,6 +40,22 @@ function Invoke-Docker {
     finally {
         $ErrorActionPreference = $previousPreference
     }
+}
+
+function Get-DockerId {
+    param(
+        [string]$Resource,
+        [pscustomobject]$Result
+    )
+
+    if ($Result.ExitCode -ne 0) {
+        throw ('FE012_BLOCKED_DOCKER_ID: ' + $Resource + ' did not complete successfully')
+    }
+    $id = ([string]$Result.Output).Trim()
+    if ($id -notmatch '^[0-9a-fA-F]{64}$') {
+        throw ('FE012_BLOCKED_DOCKER_ID: ' + $Resource + ' did not return one full immutable ID')
+    }
+    return $id.ToLowerInvariant()
 }
 
 function Get-FreeTcpPort {
@@ -207,6 +226,10 @@ function Test-OwnedTempRoot {
 
 function Stop-Nginx {
     if (-not $script:nginxCreated) { return }
+    if ([string]::IsNullOrWhiteSpace($script:nginxContainerId)) {
+        Add-CleanupFailure 'nginx-container' 'immutable container ID was not captured'
+        return
+    }
     try {
         $dockerAvailable = Test-Path -LiteralPath $docker -PathType Leaf -ErrorAction Stop
     }
@@ -218,7 +241,7 @@ function Stop-Nginx {
         Add-CleanupFailure 'nginx-container' 'docker executable unavailable'
         return
     }
-    try { $result = Invoke-Docker -Arguments @('rm', '-f', $nginxContainer) }
+    try { $result = Invoke-Docker -Arguments @('rm', '-f', $script:nginxContainerId) }
     catch {
         Add-CleanupFailure 'nginx-container' 'docker rm invocation failed'
         return
@@ -228,11 +251,16 @@ function Stop-Nginx {
         return
     }
     $script:nginxCreated = $false
+    $script:nginxContainerId = $null
     Write-Output 'CLEANUP nginx-container=PASS'
 }
 
 function Stop-Stub {
     if (-not $script:stubCreated) { return }
+    if ([string]::IsNullOrWhiteSpace($script:stubContainerId)) {
+        Add-CleanupFailure 'upstream-stub' 'immutable container ID was not captured'
+        return
+    }
     try {
         $dockerAvailable = Test-Path -LiteralPath $docker -PathType Leaf -ErrorAction Stop
     }
@@ -244,7 +272,7 @@ function Stop-Stub {
         Add-CleanupFailure 'upstream-stub' 'docker executable unavailable'
         return
     }
-    try { $result = Invoke-Docker -Arguments @('rm', '-f', $stubContainer) }
+    try { $result = Invoke-Docker -Arguments @('rm', '-f', $script:stubContainerId) }
     catch {
         Add-CleanupFailure 'upstream-stub' 'docker rm invocation failed'
         return
@@ -254,11 +282,16 @@ function Stop-Stub {
         return
     }
     $script:stubCreated = $false
+    $script:stubContainerId = $null
     Write-Output 'CLEANUP upstream-stub=PASS'
 }
 
 function Remove-TestNetwork {
     if (-not $script:networkCreated) { return }
+    if ([string]::IsNullOrWhiteSpace($script:networkId)) {
+        Add-CleanupFailure 'docker-network' 'immutable network ID was not captured'
+        return
+    }
     try {
         $dockerAvailable = Test-Path -LiteralPath $docker -PathType Leaf -ErrorAction Stop
     }
@@ -270,7 +303,7 @@ function Remove-TestNetwork {
         Add-CleanupFailure 'docker-network' 'docker executable unavailable'
         return
     }
-    try { $result = Invoke-Docker -Arguments @('network', 'rm', $network) }
+    try { $result = Invoke-Docker -Arguments @('network', 'rm', $script:networkId) }
     catch {
         Add-CleanupFailure 'docker-network' 'docker network rm invocation failed'
         return
@@ -280,6 +313,7 @@ function Remove-TestNetwork {
         return
     }
     $script:networkCreated = $false
+    $script:networkId = $null
     Write-Output 'CLEANUP docker-network=PASS'
 }
 
@@ -334,13 +368,15 @@ function Start-Nginx {
     $nginxMount = 'type=bind,source=' + $root + ',destination=/test,readonly'
     $configMount = 'type=bind,source=' + $ConfigPath + ',destination=/etc/nginx/conf.d/default.conf,readonly'
     $publish = '127.0.0.1:{0}:443' -f $HostPort
-    $nginxResult = Invoke-Docker @('run', '--pull', 'never', '-d', '--name', $nginxContainer, '--network', $network,
+    $nginxResult = Invoke-Docker @('run', '--pull', 'never', '-d', '--name', $nginxContainer, '--network', $script:networkId,
         '--publish', $publish, '--mount', $nginxMount, '--mount', $configMount,
         'nginx:1.27-alpine', 'nginx', '-g', 'daemon off;')
     if ($nginxResult.ExitCode -ne 0) { throw "$Name Nginx start failed: $($nginxResult.Output)" }
     $script:nginxCreated = $true
+    $script:nginxContainerId = Get-DockerId -Resource ($Name + ' Nginx container') -Result $nginxResult
+    Write-Output ($Name + '_NGINX_CONTAINER_ID=' + $script:nginxContainerId)
 
-    $nginxTest = Invoke-Docker @('exec', $nginxContainer, 'nginx', '-t')
+    $nginxTest = Invoke-Docker @('exec', $script:nginxContainerId, 'nginx', '-t')
     if ($nginxTest.ExitCode -ne 0) { throw "$Name Nginx config test failed: $($nginxTest.Output)" }
     Write-Output ($Name + '_NGINX_CONFIG_TEST=PASS')
 }
@@ -517,12 +553,16 @@ http.server.ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
     $networkResult = Invoke-Docker @('network', 'create', '--driver', 'bridge', $network)
     if ($networkResult.ExitCode -ne 0) { throw "docker network create failed: $($networkResult.Output)" }
     $script:networkCreated = $true
+    $script:networkId = Get-DockerId -Resource 'network create' -Result $networkResult
+    Write-Output ('NETWORK_ID=' + $script:networkId)
 
     $mount = 'type=bind,source=' + $root + ',destination=/test'
-    $stubResult = Invoke-Docker @('run', '--pull', 'never', '-d', '--name', $stubContainer, '--network', $network,
+    $stubResult = Invoke-Docker @('run', '--pull', 'never', '-d', '--name', $stubContainer, '--network', $script:networkId,
         '--mount', $mount, 'python:3.12-alpine', 'python', '/test/stub.py', '/test/stub.log')
     if ($stubResult.ExitCode -ne 0) { throw "upstream stub start failed: $($stubResult.Output)" }
     $script:stubCreated = $true
+    $script:stubContainerId = Get-DockerId -Resource 'upstream stub container' -Result $stubResult
+    Write-Output ('UPSTREAM_STUB_CONTAINER_ID=' + $script:stubContainerId)
 
     $legacyRedExitCode = 0
     try {
