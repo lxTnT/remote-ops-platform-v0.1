@@ -15,6 +15,9 @@ $network = 'fe012-16b-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
 $stubContainer = 'fe012-16b-stub-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
 $nginxContainer = 'fe012-16b-nginx-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
 $utf8NoBom = New-Object Text.UTF8Encoding($false)
+$portAllocationMutexName = 'Local\RemoteOps-FE012-16B-NginxPort'
+$portAllocationMutex = $null
+$portAllocationMutexHeld = $false
 $networkId = $null
 $stubContainerId = $null
 $nginxContainerId = $null
@@ -58,14 +61,58 @@ function Get-DockerId {
     return $id.ToLowerInvariant()
 }
 
-function Get-FreeTcpPort {
-    $listener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
+function Release-PortAllocationMutex {
+    if ($null -eq $script:portAllocationMutex) { return }
+
+    $mutex = $script:portAllocationMutex
+    $releaseError = $null
     try {
+        if ($script:portAllocationMutexHeld) { $mutex.ReleaseMutex() }
+    }
+    catch {
+        $releaseError = $_.Exception
+    }
+    finally {
+        $script:portAllocationMutexHeld = $false
+        $script:portAllocationMutex = $null
+        try { $mutex.Dispose() }
+        catch {
+            if ($null -eq $releaseError) { $releaseError = $_.Exception }
+        }
+    }
+    if ($null -ne $releaseError) {
+        Add-CleanupFailure 'port-allocation' 'mutex release failed'
+    }
+}
+
+function Get-FreeTcpPort {
+    if ($null -ne $script:portAllocationMutex) {
+        throw 'FE012_BLOCKED_PORT_ALLOCATION: port mutex is already held'
+    }
+
+    $mutex = $null
+    $listener = $null
+    try {
+        $mutex = New-Object Threading.Mutex($false, $portAllocationMutexName)
+        $script:portAllocationMutex = $mutex
+        $acquired = $false
+        try { $acquired = $mutex.WaitOne([TimeSpan]::FromSeconds(30)) }
+        catch [Threading.AbandonedMutexException] { $acquired = $true }
+        if (-not $acquired) {
+            throw 'FE012_BLOCKED_PORT_ALLOCATION: timed out waiting for port mutex'
+        }
+        $script:portAllocationMutexHeld = $true
+
+        $listener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
         $listener.Start()
         return $listener.LocalEndpoint.Port
     }
+    catch {
+        Release-PortAllocationMutex
+        throw
+    }
     finally {
-        $listener.Stop()
+        if ($null -ne $listener) { $listener.Stop() }
     }
 }
 
@@ -224,6 +271,28 @@ function Test-OwnedTempRoot {
     return $script:rootCreated -and (Test-TempRootOwnership -RequireMarker)
 }
 
+function Test-TempRootHasReparsePoint {
+    try {
+        $pending = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
+        $rootInfo = Get-Item -LiteralPath $root -Force -ErrorAction Stop
+        if (($rootInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $true }
+        $pending.Push($rootInfo)
+
+        while ($pending.Count -gt 0) {
+            $directory = $pending.Pop()
+            $children = @(Get-ChildItem -LiteralPath $directory.FullName -Force -ErrorAction Stop)
+            foreach ($child in $children) {
+                if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $true }
+                if ($child -is [IO.DirectoryInfo]) { $pending.Push($child) }
+            }
+        }
+        return $false
+    }
+    catch {
+        throw 'FE012_BLOCKED_REPARSE_SCAN: could not inspect every temporary-directory child'
+    }
+}
+
 function Stop-Nginx {
     if (-not $script:nginxCreated) { return }
     if ([string]::IsNullOrWhiteSpace($script:nginxContainerId)) {
@@ -336,6 +405,17 @@ function Remove-OwnedTempRoot {
         return
     }
     try {
+        $hasReparsePoint = Test-TempRootHasReparsePoint
+    }
+    catch {
+        Add-CleanupFailure 'temporary-directory' 'reparse-point scan failed; refusing recursive cleanup'
+        return
+    }
+    if ($hasReparsePoint) {
+        Add-CleanupFailure 'temporary-directory' 'reparse point found; refusing recursive cleanup'
+        return
+    }
+    try {
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Stop
     }
     catch {
@@ -357,7 +437,7 @@ function Remove-OwnedTempRoot {
     Write-Output 'CLEANUP temporary-directory=PASS'
 }
 
-function Start-Nginx {
+function Start-NginxInner {
     param([string]$Name, [string]$ConfigPath, [int]$HostPort)
 
     $cleanupCount = $script:cleanupFailures.Count
@@ -379,6 +459,20 @@ function Start-Nginx {
     $nginxTest = Invoke-Docker @('exec', $script:nginxContainerId, 'nginx', '-t')
     if ($nginxTest.ExitCode -ne 0) { throw "$Name Nginx config test failed: $($nginxTest.Output)" }
     Write-Output ($Name + '_NGINX_CONFIG_TEST=PASS')
+}
+
+function Start-Nginx {
+    param([string]$Name, [string]$ConfigPath, [int]$HostPort)
+
+    if (-not $script:portAllocationMutexHeld) {
+        throw 'FE012_BLOCKED_PORT_ALLOCATION: Nginx start requires the port mutex'
+    }
+    try {
+        Start-NginxInner -Name $Name -ConfigPath $ConfigPath -HostPort $HostPort
+    }
+    finally {
+        Release-PortAllocationMutex
+    }
 }
 
 function Invoke-NginxCase {
@@ -588,6 +682,7 @@ finally {
     Stop-Stub
     Remove-TestNetwork
     Remove-OwnedTempRoot
+    Release-PortAllocationMutex
     if ($script:cleanupFailures.Count -gt 0) {
         Write-Output ('CLEANUP_FAILURES=' + ($script:cleanupFailures -join '; '))
         Write-Output 'RESULT: BLOCKED'

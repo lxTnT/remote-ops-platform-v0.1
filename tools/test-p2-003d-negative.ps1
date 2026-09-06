@@ -8,6 +8,39 @@ $validator = Join-Path $PSScriptRoot 'validate-p2-003d.ps1'
 $evidenceValidator = Join-Path $root 'deploy\p2-003\scripts\validate-egress-evidence.sh'
 $temporary = Join-Path ([System.IO.Path]::GetTempPath()) ("remote-ops-p2-003-evidence-" + [guid]::NewGuid().ToString('N'))
 $evidenceCaseFile = Join-Path ([System.IO.Path]::GetTempPath()) ("remote-ops-p2-003-evidence-case-" + [guid]::NewGuid().ToString('N') + '.txt')
+$cleanupFailures = New-Object 'System.Collections.Generic.List[string]'
+
+function Add-CleanupFailure {
+    param([string]$Resource, [string]$Detail)
+
+    $message = if ([string]::IsNullOrWhiteSpace($Detail)) { $Resource } else { $Resource + ': ' + $Detail }
+    [void]$script:cleanupFailures.Add($message)
+    Write-Output ('CLEANUP ' + $Resource + '=BLOCKED')
+}
+
+function Remove-TestPath {
+    param(
+        [string]$Path,
+        [string]$Resource,
+        [switch]$Recurse
+    )
+
+    try {
+        if (-not (Test-Path -LiteralPath $Path -ErrorAction Stop)) { return }
+        if ($Recurse) {
+            Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+        }
+        else {
+            Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+        }
+        if (Test-Path -LiteralPath $Path -ErrorAction Stop) {
+            throw 'path remains after removal'
+        }
+    }
+    catch {
+        Add-CleanupFailure $Resource 'artifact removal failed'
+    }
+}
 
 try {
     $gitCommand = (Get-Command git.exe -ErrorAction Stop).Source
@@ -118,6 +151,11 @@ try {
     Write-Output 'CHECK: P2-003 runtime evidence, Nginx body-size, and Proxmox-egress negative cases are rejected'
     exit 0
 } finally {
-    Remove-Item -LiteralPath $temporary -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $evidenceCaseFile -Force -ErrorAction SilentlyContinue
+    Remove-TestPath -Path $temporary -Resource 'temporary-directory' -Recurse
+    Remove-TestPath -Path $evidenceCaseFile -Resource 'evidence-case-file'
+    if ($script:cleanupFailures.Count -gt 0) {
+        Write-Output ('CLEANUP_FAILURES=' + ($script:cleanupFailures -join '; '))
+        Write-Output 'RESULT: BLOCKED'
+        throw ('FE012_BLOCKED_CLEANUP: ' + ($script:cleanupFailures -join '; '))
+    }
 }
