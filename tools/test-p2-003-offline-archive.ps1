@@ -30,6 +30,20 @@ function Assert-Equal([string]$Actual, [string]$Expected, [string]$Message) {
     if ($Actual -ne $Expected) { throw "$Message (actual=$Actual expected=$Expected)" }
 }
 
+function Get-DockerImageId([string]$Image) {
+    $result = Invoke-Native 'docker' @('image', 'inspect', '-f', '{{.Id}}', $Image)
+    if ($result.ExitCode -ne 0) { return $null }
+    return $result.Output.Trim().ToLowerInvariant()
+}
+
+function Assert-TagAbsent([string]$Image) {
+    $result = Invoke-Native 'docker' @('image', 'inspect', $Image)
+    if ($result.ExitCode -eq 0) { throw "isolated target tag already exists: $Image" }
+    if ($result.Output -notmatch '(?i)no such image|no such object') {
+        throw "isolated target tag preflight failed: $Image"
+    }
+}
+
 function Assert-ArchiveBlob([string]$ExtractRoot, [string]$RelativePath, [string]$Field) {
     if ($RelativePath -notmatch '^blobs/sha256/[0-9a-f]{64}$') {
         throw "$Field is not a content-addressed blob path"
@@ -83,10 +97,14 @@ $targetTag = "remote-ops/api:fe012-16c-real-$targetGuid".ToLowerInvariant()
 $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('remote-ops-p2-003-archive-' + [guid]::NewGuid().ToString('N'))
 $archivePath = Join-Path $tempRoot 'remote-ops_api-fe012-16c-linux-amd64.tar'
 $extractRoot = Join-Path $tempRoot 'extract'
-New-Item -ItemType Directory -Force -Path $extractRoot | Out-Null
+$targetTagOwned = $false
+$tempRootCreated = $false
 try {
-    $existingTarget = Invoke-Native 'docker' @('image', 'inspect', $targetTag)
-    if ($existingTarget.ExitCode -eq 0) { throw "isolated target tag already exists: $targetTag" }
+    if (Test-Path -LiteralPath $tempRoot) { throw 'archive test temporary root collision' }
+    New-Item -ItemType Directory -Path $tempRoot | Out-Null
+    $tempRootCreated = $true
+    New-Item -ItemType Directory -Path $extractRoot | Out-Null
+    Assert-TagAbsent $targetTag
 
     $save = Invoke-Native 'docker' @('save', '--output', $archivePath, $SourceImageId)
     if ($save.ExitCode -ne 0) { throw "docker save by image ID failed`n$($save.Output)" }
@@ -162,12 +180,16 @@ try {
 
     $load = Invoke-Native 'docker' @('load', '--input', $archivePath)
     Write-Output "NATIVE_LOAD_EXIT=$($load.ExitCode)"
-    Write-Output "NATIVE_LOAD_OUTPUT=$($load.Output)"
     if ($load.ExitCode -ne 0) {
         Write-Output 'NATIVE_LOAD_STATUS=FAIL'
-        throw "native docker load failed`n$($load.Output)"
+        Write-Output 'NATIVE_LOAD_CODE=DOCKER_LOAD_FAILED'
+        if ((Get-DockerImageId $targetTag) -eq $sourceId) { $targetTagOwned = $true }
+        throw 'native docker load failed'
     }
     Write-Output 'NATIVE_LOAD_STATUS=PASS'
+    Write-Output 'NATIVE_LOAD_CODE=DOCKER_LOAD_OK'
+    if ((Get-DockerImageId $targetTag) -ne $sourceId) { throw 'native docker load did not create the expected final tag' }
+    $targetTagOwned = $true
     $loaded = Read-DockerInspect $targetTag
     Assert-Equal ([string]$loaded.Id).ToLowerInvariant() $sourceId 'loaded final tag has the wrong image ID'
     Assert-Equal ([string]$loaded.Architecture) 'amd64' 'loaded final tag has the wrong architecture'
@@ -177,13 +199,14 @@ try {
     Write-Output 'CHECK: native-load-final-tag-id-arch-os-revision-mode=PASS'
 }
 finally {
-    $targetPresent = Invoke-Native 'docker' @('image', 'inspect', $targetTag)
-    if ($targetPresent.ExitCode -eq 0) {
+    if ($targetTagOwned) {
         $remove = Invoke-Native 'docker' @('image', 'rm', $targetTag)
         if ($remove.ExitCode -ne 0) { Write-Warning "temporary target tag cleanup failed: $targetTag`n$($remove.Output)" }
         else { Write-Output 'NATIVE_LOAD_TEMP_TAG_CLEANUP=PASS' }
     }
-    if (Test-Path -LiteralPath $tempRoot) { Remove-Item -LiteralPath $tempRoot -Recurse -Force }
+    if ($tempRootCreated -and (Test-Path -LiteralPath $tempRoot)) {
+        Remove-Item -LiteralPath $tempRoot -Recurse -Force
+    }
 }
 
 $sourceAfter = Read-DockerInspect $SourceImageId

@@ -75,9 +75,16 @@ The builder saves each business image by immutable Image ID and records the
 final RepoTag in the archive before writing `MANIFEST.json`. A supported Docker
 29+ archive contains both a single-image `manifest.json` and an OCI
 `index.json`; the root OCI descriptor, config blob, layer blobs and their
-digests must remain one complete graph. `load-images` loads these archives
+digests must remain one complete graph. For the Docker 29.7.2 archive shape
+used by the local regression, the root descriptor digest is the Manifest image
+ID; the config descriptor digest is a separate blob identity and must match
+`manifest.json` `Config`, not be substituted for the root image ID. `load-images` loads these archives
 directly and validates the final tag, Image ID, `linux/amd64`, revision,
 build mode and archive SHA. No manual `docker tag`, pull or build is allowed.
+In loaded mode, a custom image must expose the final RepoTag; a developer
+daemon may retain only its revision-suffixed source alias, while any other
+alias (including an old release tag) is rejected. A clean company daemon has
+only the final package tag after load.
 
 The rewriter intentionally rejects a legacy `manifest.json`-only archive.
 Such an archive is not silently accepted as a successful export; rebuild it

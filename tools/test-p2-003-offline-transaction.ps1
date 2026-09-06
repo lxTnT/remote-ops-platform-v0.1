@@ -39,7 +39,7 @@ if ($initialStageTags.Count -ne 0 -or $initialRebaseContainers.Count -ne 0) {
     throw 'transaction test requires a clean staging image/container precondition'
 }
 $root = Join-Path ([IO.Path]::GetTempPath()) ('remote-ops-p2-003-transaction-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $root | Out-Null
+$rootCreated = $false
 
 function Get-Id([string]$Image) {
     $previousPreference = $ErrorActionPreference
@@ -49,28 +49,38 @@ function Get-Id([string]$Image) {
         $exitCode = $LASTEXITCODE
     }
     finally { $ErrorActionPreference = $previousPreference }
-    if ($exitCode -ne 0) { return $null }
+    if ($exitCode -ne 0) {
+        if ($output -match '(?i)no such image|no such object') { return $null }
+        throw 'transaction temporary tag preflight unavailable'
+    }
     return $output
 }
 
 try {
+    if (Test-Path -LiteralPath $root) { throw 'transaction test temporary root collision' }
+    New-Item -ItemType Directory -Path $root | Out-Null
+    $rootCreated = $true
     $index = 0
     foreach ($point in @('before-gateway-build', 'during-validation', 'during-save', 'during-manifest')) {
         $index += 1
         $tag = "p2-003-rollback-test-$index-$([guid]::NewGuid().ToString('N'))"
         $apiTarget = "remote-ops/api:$tag"
         $gatewayTarget = "remote-ops/gateway:$tag"
+        $apiTagOwned = $false
+        $gatewayTagOwned = $false
         $out = Join-Path $root "output-$index"
         New-Item -ItemType Directory -Path $out | Out-Null
         [IO.File]::WriteAllText((Join-Path $out 'existing-output.marker'), 'preserve', [Text.Encoding]::ASCII)
         if ($null -ne (Get-Id $apiTarget) -or $null -ne (Get-Id $gatewayTarget)) {
             throw "transaction test temporary tag already exists: $tag"
         }
-        docker image tag $ApiBaselineImage $apiTarget
-        if ($LASTEXITCODE -ne 0) { throw 'unable to create prior API test tag' }
-        docker image tag $GatewayBaselineImage $gatewayTarget
-        if ($LASTEXITCODE -ne 0) { throw 'unable to create prior Gateway test tag' }
         try {
+            docker image tag $ApiBaselineImage $apiTarget
+            if ($LASTEXITCODE -ne 0) { throw 'unable to create prior API test tag' }
+            $apiTagOwned = $true
+            docker image tag $GatewayBaselineImage $gatewayTarget
+            if ($LASTEXITCODE -ne 0) { throw 'unable to create prior Gateway test tag' }
+            $gatewayTagOwned = $true
             $env:REMOTE_OPS_OFFLINE_REBASE_TEST_HOOKS = 'enabled'
             $env:REMOTE_OPS_OFFLINE_REBASE_FAIL_AT = $point
             $previousPreference = $ErrorActionPreference
@@ -99,7 +109,8 @@ try {
         finally {
             Remove-Item Env:REMOTE_OPS_OFFLINE_REBASE_TEST_HOOKS -ErrorAction SilentlyContinue
             Remove-Item Env:REMOTE_OPS_OFFLINE_REBASE_FAIL_AT -ErrorAction SilentlyContinue
-            docker image rm $apiTarget $gatewayTarget *> $null
+            if ($gatewayTagOwned) { docker image rm $gatewayTarget *> $null }
+            if ($apiTagOwned) { docker image rm $apiTarget *> $null }
         }
     }
     $finalStageTags = @(docker image ls --format '{{.Repository}}:{{.Tag}}' | Where-Object { $_ -like '*:p2-003-stage-*' } | Sort-Object)
@@ -111,5 +122,7 @@ try {
 finally {
     Remove-Item Env:REMOTE_OPS_OFFLINE_REBASE_TEST_HOOKS -ErrorAction SilentlyContinue
     Remove-Item Env:REMOTE_OPS_OFFLINE_REBASE_FAIL_AT -ErrorAction SilentlyContinue
-    if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+    if ($rootCreated -and (Test-Path -LiteralPath $root)) {
+        Remove-Item -LiteralPath $root -Recurse -Force
+    }
 }

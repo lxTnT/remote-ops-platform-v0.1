@@ -30,9 +30,12 @@ def run_command(*arguments: str, check: bool = True) -> subprocess.CompletedProc
         text=True,
     )
     if check and result.returncode != 0:
+        detail = docker_oom_detail(result)
+        if detail:
+            print(f"BLOCKED Docker command resource failure: {detail}")
+            raise AssertionError(f"BLOCKED Docker command resource failure: {detail}")
         raise AssertionError(
-            f"command failed ({result.returncode}): {' '.join(arguments)}\n"
-            f"stdout={result.stdout}\nstderr={result.stderr}"
+            f"command failed ({result.returncode}): {' '.join(arguments)}"
         )
     return result
 
@@ -163,7 +166,17 @@ def docker_oom_detail(result: subprocess.CompletedProcess[str]) -> str:
     output = result.stdout + result.stderr
     for line in output.replace("\r", "").splitlines():
         lowered = line.lower()
-        if "out of memory" in lowered or "pagealloc" in lowered or "cannot allocate memory" in lowered:
+        if any(
+            marker in lowered
+            for marker in (
+                "out of memory",
+                "pagealloc",
+                "cannot allocate memory",
+                "paging file is too small",
+                "resource temporarily unavailable",
+                "no space left on device",
+            )
+        ):
             return line.strip()[:240]
     return ""
 
@@ -181,19 +194,55 @@ class LoadedImageProvenanceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         if shutil.which("docker") is None:
-            raise unittest.SkipTest("Docker CLI is unavailable")
+            print("BLOCKED Docker CLI is unavailable")
+            raise RuntimeError("BLOCKED Docker CLI is unavailable")
         if not GIT_BASH.is_file():
-            raise unittest.SkipTest("Git Bash is required for the Ubuntu validator")
+            print("BLOCKED Git Bash is required for the Ubuntu validator")
+            raise RuntimeError("BLOCKED Git Bash is required for the Ubuntu validator")
         cls.temp = tempfile.TemporaryDirectory(prefix="remote-ops-loaded-provenance-")
         cls.root = Path(cls.temp.name)
-        cls.loaded_tags: list[str] = []
+        cls.owned_tags: list[str] = []
 
     @classmethod
     def tearDownClass(cls) -> None:
-        for image in getattr(cls, "loaded_tags", []):
-            run_command("docker", "image", "rm", image, check=False)
+        cleanup_failures = []
+        for image in getattr(cls, "owned_tags", []):
+            result = run_command("docker", "image", "rm", image, check=False)
+            if result.returncode != 0:
+                cleanup_failures.append(image)
         if hasattr(cls, "temp"):
             cls.temp.cleanup()
+        if cleanup_failures:
+            print(f"BLOCKED owned Docker tag cleanup failed: {','.join(cleanup_failures)}")
+            raise AssertionError("BLOCKED owned Docker tag cleanup failed")
+
+    def _assert_tag_absent(self, image: str) -> None:
+        result = run_command("docker", "image", "inspect", image, check=False)
+        if result.returncode == 0:
+            self.fail(f"temporary business tag already exists: {image}")
+        output = (result.stdout + result.stderr).lower()
+        if "no such image" not in output and "no such object" not in output:
+            detail = docker_oom_detail(result)
+            if detail:
+                self.fail(f"BLOCKED Docker tag preflight: {detail}")
+            self.fail(f"Docker tag preflight unavailable: {image}")
+
+    def _mark_owned_if_expected(self, image: str, expected_id: str) -> bool:
+        result = run_command(
+            "docker",
+            "image",
+            "inspect",
+            "-f",
+            "{{.Id}}",
+            image,
+            check=False,
+        )
+        observed_id = result.stdout.strip().lower()
+        if result.returncode == 0 and observed_id == expected_id.lower():
+            if image not in self.owned_tags:
+                self.owned_tags.append(image)
+            return True
+        return False
 
     def _business_image(self, repository: str) -> tuple[str, dict[str, object]]:
         listing = run_command(
@@ -221,7 +270,8 @@ class LoadedImageProvenanceTests(unittest.TestCase):
                 and mode in {"online", "offline-rebase"}
             ):
                 return image_id, inspect
-        raise unittest.SkipTest(f"no local linux/amd64 business image found for {repository}")
+        print(f"BLOCKED no local linux/amd64 business image found for {repository}")
+        raise RuntimeError(f"BLOCKED no local linux/amd64 business image found for {repository}")
 
     def _save(self, source: str, name: str) -> Path:
         archive = self.root / name
@@ -312,13 +362,21 @@ class LoadedImageProvenanceTests(unittest.TestCase):
             "manifest.json",
             lambda document: [{**document[0], "RepoTags": [legacy_tag]}],
         )
-        self.loaded_tags.append(legacy_tag)
-        legacy_loaded = run_command("docker", "load", "--input", str(legacy_archive))
-        self.assertEqual(legacy_loaded.returncode, 0, legacy_loaded.stdout + legacy_loaded.stderr)
+        self._assert_tag_absent(legacy_tag)
+        legacy_loaded = run_command("docker", "load", "--input", str(legacy_archive), check=False)
+        if legacy_loaded.returncode != 0:
+            detail = docker_oom_detail(legacy_loaded)
+            if detail:
+                print(f"BLOCKED old-flow Docker load: {detail}")
+                self.fail(f"BLOCKED old-flow Docker load: {detail}")
+            self.fail(f"old-flow Docker load failed for {legacy_tag}")
+        self._mark_owned_if_expected(legacy_tag, api_id)
         legacy_inspect = run_command("docker", "image", "inspect", legacy_tag, check=False)
         self.assertNotEqual(legacy_inspect.returncode, 0)
         print("RED_OLD_MANIFEST_ONLY_LOAD=PASS image-id-loaded-target-tag-missing")
 
+        self._assert_tag_absent(api_tag)
+        self._assert_tag_absent(gateway_tag)
         self._rewrite(api_archive, api_tag)
         self._rewrite(gateway_archive, gateway_tag)
 
@@ -337,6 +395,7 @@ class LoadedImageProvenanceTests(unittest.TestCase):
             )
             self.assertIn(frontend_mode, {"online", "offline-rebase"})
             frontend_tag = f"remote-ops/frontend:{api_tag_suffix}"
+            self._assert_tag_absent(frontend_tag)
             frontend_archive = self._save(frontend_id, "frontend-linux-amd64.tar")
             self._rewrite(frontend_archive, frontend_tag)
 
@@ -359,6 +418,7 @@ class LoadedImageProvenanceTests(unittest.TestCase):
             official.append((image, inspect, archive))
 
         business_archives = {api_tag: api_archive, gateway_tag: gateway_archive}
+        business_ids = {api_tag: api_id, gateway_tag: gateway_id}
         native_load_blocked_reason = ""
         business_entries = [
             self._manifest_entry(api_tag, api_inspect, api_archive, source_commit, "online"),
@@ -367,6 +427,7 @@ class LoadedImageProvenanceTests(unittest.TestCase):
         if include_frontend:
             assert frontend_tag is not None and frontend_archive is not None and frontend_inspect is not None
             business_archives[frontend_tag] = frontend_archive
+            business_ids[frontend_tag] = frontend_id
             business_entries.append(
                 self._manifest_entry(
                     frontend_tag,
@@ -382,27 +443,30 @@ class LoadedImageProvenanceTests(unittest.TestCase):
         # expensive native official-image reload is opt-in so an OOM is a
         # visible BLOCKED result instead of a false all-green claim.
         for image, archive in business_archives.items():
-            self.loaded_tags.append(image)
+            self._assert_tag_absent(image)
             loaded = run_command("docker", "load", "--input", str(archive), check=False)
+            self._mark_owned_if_expected(image, business_ids[image])
             if loaded.returncode != 0:
                 detail = docker_oom_detail(loaded)
                 if detail:
                     native_load_blocked_reason = f"image={image} reason={detail}"
                     print(f"NATIVE_LOAD_BLOCKED {native_load_blocked_reason}")
                     break
-                self.fail(f"native Docker load failed for {image}: {loaded.stdout}{loaded.stderr}")
+                self.fail(f"native Docker load failed for {image}")
+            if image not in self.owned_tags:
+                self.fail(f"native Docker load did not create expected owned tag: {image}")
             print(f"NATIVE_LOAD_BUSINESS_{image}=PASS")
 
         if os.environ.get("REMOTE_OPS_TEST_NATIVE_LOAD_OFFICIAL") == "1":
             for image, _inspect, archive in official:
                 loaded = run_command("docker", "load", "--input", str(archive), check=False)
                 if loaded.returncode != 0:
-                    detail = (loaded.stdout + loaded.stderr).replace("\r", " ").replace("\n", " ").strip()
-                    detail = detail[:240]
                     oom_detail = docker_oom_detail(loaded)
-                    native_load_blocked_reason = f"image={image} reason={oom_detail or detail}"
-                    print(f"NATIVE_LOAD_BLOCKED {native_load_blocked_reason}")
-                    break
+                    if oom_detail:
+                        native_load_blocked_reason = f"image={image} reason={oom_detail}"
+                        print(f"NATIVE_LOAD_BLOCKED {native_load_blocked_reason}")
+                        break
+                    self.fail(f"native Docker load failed for official image: {image}")
                 print(f"NATIVE_LOAD_OFFICIAL_{image}=PASS")
         else:
             print("NATIVE_LOAD_OFFICIAL=SKIPPED_EXISTING_DAEMON_TAGS")
@@ -733,6 +797,58 @@ class LoadedImageProvenanceTests(unittest.TestCase):
             "old-repotag",
         )
 
+        missing_tag_archive = self.root / "api-missing-tag.tar"
+        mutate_archive(
+            api_archive,
+            missing_tag_archive,
+            "manifest.json",
+            lambda document: [{**document[0], "RepoTags": []}],
+        )
+        missing_tag = copy.deepcopy(entries)
+        missing_tag[0]["archive"] = missing_tag_archive.name
+        missing_tag[0]["sha256"] = sha256_file(missing_tag_archive)
+        self._assert_loaded_failure(
+            missing_tag,
+            source_commit,
+            "RepoTags do not contain exactly the final image tag",
+            "missing-repotag",
+        )
+
+        empty_tag_archive = self.root / "api-empty-tag.tar"
+        mutate_archive(
+            api_archive,
+            empty_tag_archive,
+            "manifest.json",
+            lambda document: [{**document[0], "RepoTags": [""]}],
+        )
+        empty_tag = copy.deepcopy(entries)
+        empty_tag[0]["archive"] = empty_tag_archive.name
+        empty_tag[0]["sha256"] = sha256_file(empty_tag_archive)
+        self._assert_loaded_failure(
+            empty_tag,
+            source_commit,
+            "RepoTags do not contain exactly the final image tag",
+            "empty-repotag",
+        )
+
+        daemon_old_tag = f"remote-ops/api:fe012-16c-daemon-old-{uuid.uuid4().hex}"
+        self._assert_tag_absent(daemon_old_tag)
+        daemon_tagged = run_command("docker", "image", "tag", api_tag, daemon_old_tag, check=False)
+        if daemon_tagged.returncode != 0:
+            self.fail("unable to create daemon residual-tag negative case")
+        try:
+            self._assert_loaded_failure(
+                entries,
+                source_commit,
+                "loaded image has a residual RepoTag",
+                "daemon-old-repotag",
+            )
+        finally:
+            removed = run_command("docker", "image", "rm", daemon_old_tag, check=False)
+            if removed.returncode != 0:
+                print(f"BLOCKED daemon residual tag cleanup failed: {daemon_old_tag}")
+                self.fail("BLOCKED daemon residual tag cleanup failed")
+
         old_ref_archive = self.root / "api-old-ref.tar"
 
         def add_old_ref(document: dict[str, object]) -> dict[str, object]:
@@ -754,7 +870,8 @@ class LoadedImageProvenanceTests(unittest.TestCase):
         )
 
         if native_load_blocked_reason:
-            self.skipTest(f"NATIVE_LOAD_BLOCKED {native_load_blocked_reason}")
+            print(f"BLOCKED {native_load_blocked_reason}")
+            self.fail(f"BLOCKED {native_load_blocked_reason}")
 
 
 if __name__ == "__main__":
