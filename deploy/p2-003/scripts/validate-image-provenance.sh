@@ -22,6 +22,201 @@ empty_baseline() {
   [[ -z "${entry[baseline_image_id]}" && -z "${entry[baseline_original_revision]}" && -z "${entry[baseline_reference]}" ]]
 }
 
+validate_loaded_archive() {
+  local archive_path="$1" image="$2" image_id="$3" build_mode="$4" python_bin
+  python_bin=python3
+  if [[ "$(python3 -c 'import sys; print(sys.version_info[0])' 2>/dev/null)" != 3 ]]; then
+    command -v python >/dev/null 2>&1 || fail "loaded image archive metadata validator requires Python 3"
+    python_bin=python
+  fi
+  "$python_bin" - "$archive_path" "$image" "$image_id" "$build_mode" "$source_commit" <<'PY'
+import hashlib
+import json
+import re
+import sys
+import tarfile
+
+
+archive_path, expected_image, expected_image_id, expected_build_mode, expected_commit = sys.argv[1:]
+blob_pattern = re.compile(r"^blobs/sha256/([0-9a-f]{64})$")
+
+
+def reject(reason):
+    print(f"archive metadata: {reason}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def json_member(tar, name):
+    matches = [member for member in tar.getmembers() if member.name == name]
+    if len(matches) != 1 or not matches[0].isfile():
+        reject(f"{name} is not a unique regular file")
+    try:
+        return json.loads(tar.extractfile(matches[0]).read().decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, OSError) as exc:
+        reject(f"{name} is invalid JSON: {exc}")
+
+
+def blob_path(value, field):
+    if not isinstance(value, str):
+        reject(f"{field} is not a blob path")
+    match = blob_pattern.fullmatch(value)
+    if match is None:
+        reject(f"{field} is not a content-addressed blob path")
+    return value, match.group(1)
+
+
+def blob_bytes(tar, path, field):
+    matches = [member for member in tar.getmembers() if member.name == path]
+    if len(matches) != 1 or not matches[0].isfile():
+        reject(f"{field} blob is missing")
+    payload = tar.extractfile(matches[0]).read()
+    digest = path.rsplit("/", 1)[1]
+    if not payload or hashlib.sha256(payload).hexdigest() != digest:
+        reject(f"{field} blob digest is invalid")
+    return payload
+
+
+def descriptor_bytes(tar, descriptor, field, media_type=None):
+    if not isinstance(descriptor, dict):
+        reject(f"{field} descriptor is invalid")
+    digest = descriptor.get("digest")
+    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        reject(f"{field} descriptor digest is invalid")
+    size = descriptor.get("size")
+    if not isinstance(size, int) or size < 1:
+        reject(f"{field} descriptor size is invalid")
+    if media_type is not None and descriptor.get("mediaType") != media_type:
+        reject(f"{field} descriptor media type is invalid")
+    path = f"blobs/sha256/{digest[7:]}"
+    payload = blob_bytes(tar, path, field)
+    if len(payload) != size:
+        reject(f"{field} descriptor size does not match its blob")
+    return payload
+
+
+def canonical_name(image):
+    repository, tag = image.rsplit(":", 1)
+    if "/" not in repository:
+        repository = f"library/{repository}"
+    return f"docker.io/{repository}:{tag}", tag
+
+
+with tarfile.open(archive_path, "r:") as archive:
+    members = archive.getmembers()
+    names = [member.name for member in members]
+    if len(names) != len(set(names)):
+        reject("archive contains duplicate members")
+
+    legacy = json_member(archive, "manifest.json")
+    if not isinstance(legacy, list) or len(legacy) != 1 or not isinstance(legacy[0], dict):
+        reject("manifest.json must contain exactly one image")
+    legacy_image = legacy[0]
+    if legacy_image.get("RepoTags") != [expected_image]:
+        reject("manifest.json RepoTags do not contain exactly the final image tag")
+    config_path, _ = blob_path(legacy_image.get("Config"), "config")
+    layer_paths = legacy_image.get("Layers")
+    if not isinstance(layer_paths, list) or not layer_paths:
+        reject("manifest.json layers are missing")
+    layer_paths = [blob_path(path, "layer")[0] for path in layer_paths]
+    config_payload = blob_bytes(archive, config_path, "config")
+    for layer_path in layer_paths:
+        blob_bytes(archive, layer_path, "layer")
+
+    try:
+        config = json.loads(config_payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        reject(f"config blob is invalid JSON: {exc}")
+    if config.get("architecture") != "amd64" or config.get("os") != "linux":
+        reject("config does not describe linux/amd64")
+    if expected_image.startswith("remote-ops/"):
+        labels = ((config.get("config") or {}).get("Labels") or {})
+        if labels.get("org.opencontainers.image.revision") != expected_commit:
+            reject("config revision does not match Manifest source commit")
+        if labels.get("com.remoteops.build.mode") != expected_build_mode:
+            reject("config build mode does not match Manifest")
+
+    root = json_member(archive, "index.json")
+    if (
+        not isinstance(root, dict)
+        or root.get("schemaVersion") != 2
+        or root.get("mediaType") != "application/vnd.oci.image.index.v1+json"
+    ):
+        reject("index.json is not an OCI image index")
+    root_descriptors = root.get("manifests")
+    if not isinstance(root_descriptors, list) or len(root_descriptors) != 1:
+        reject("index.json must contain exactly one root image descriptor")
+    root_descriptor = root_descriptors[0]
+    if root_descriptor.get("digest") != expected_image_id:
+        reject("index.json root descriptor does not match Manifest image ID")
+    expected_canonical, expected_tag = canonical_name(expected_image)
+    annotations = root_descriptor.get("annotations")
+    if not isinstance(annotations, dict):
+        reject("index.json root descriptor annotations are missing")
+    if annotations.get("io.containerd.image.name") != expected_canonical:
+        reject("index.json containerd image reference does not match final tag")
+    if annotations.get("org.opencontainers.image.ref.name") != expected_tag:
+        reject("index.json OCI ref name does not match final tag")
+    for key in annotations:
+        if key.endswith(".image.name") or key.endswith(".ref.name"):
+            if key not in {"io.containerd.image.name", "org.opencontainers.image.ref.name"}:
+                reject("index.json contains an extra OCI image reference")
+
+    nested_payload = descriptor_bytes(
+        archive,
+        root_descriptor,
+        "root OCI index",
+        "application/vnd.oci.image.index.v1+json",
+    )
+    try:
+        nested = json.loads(nested_payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        reject(f"root OCI index blob is invalid JSON: {exc}")
+    if (
+        not isinstance(nested, dict)
+        or nested.get("schemaVersion") != 2
+        or nested.get("mediaType") != "application/vnd.oci.image.index.v1+json"
+    ):
+        reject("root OCI index blob is not an OCI image index")
+    platform_descriptors = [
+        descriptor
+        for descriptor in nested.get("manifests", [])
+        if isinstance(descriptor, dict)
+        and descriptor.get("platform", {}).get("architecture") == "amd64"
+        and descriptor.get("platform", {}).get("os") == "linux"
+    ]
+    if len(platform_descriptors) != 1:
+        reject("OCI index does not contain exactly one linux/amd64 image manifest")
+    image_manifest_payload = descriptor_bytes(
+        archive,
+        platform_descriptors[0],
+        "linux/amd64 image manifest",
+        "application/vnd.oci.image.manifest.v1+json",
+    )
+    try:
+        image_manifest = json.loads(image_manifest_payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        reject(f"image manifest blob is invalid JSON: {exc}")
+    manifest_config_path, _ = blob_path(
+        f"blobs/sha256/{image_manifest.get('config', {}).get('digest', '').split(':', 1)[-1]}",
+        "OCI config",
+    )
+    if manifest_config_path != config_path:
+        reject("OCI config does not match manifest.json Config")
+    manifest_layers = image_manifest.get("layers")
+    if not isinstance(manifest_layers, list) or len(manifest_layers) != len(layer_paths):
+        reject("OCI layers do not match manifest.json Layers")
+    for index, descriptor in enumerate(manifest_layers):
+        path, _ = blob_path(
+            f"blobs/sha256/{descriptor.get('digest', '').split(':', 1)[-1]}",
+            f"OCI layer {index}",
+        )
+        if path != layer_paths[index]:
+            reject("OCI layer does not match manifest.json Layers")
+
+print("archive metadata: PASS")
+PY
+}
+
 validate_loaded_image() {
   local image="$1" archive_path actual_archive_sha actual_id actual_arch actual_os actual_revision actual_mode actual_baseline_id actual_baseline_revision actual_baseline_reference
   archive_path="$(dirname "$manifest")/${entry[archive]}"
@@ -30,6 +225,8 @@ validate_loaded_image() {
     fail "loaded image archive hash is unavailable: $image"
   fi
   [[ "$actual_archive_sha" == "${entry[sha256]}" ]] || fail "loaded image archive SHA-256 differs from Manifest: $image"
+  validate_loaded_archive "$archive_path" "$image" "${entry[image_id]}" "${entry[build_mode]}" \
+    || fail "loaded image archive metadata does not match Manifest: $image"
   actual_id="$(docker image inspect -f '{{.Id}}' "$image")" || fail "loaded image is missing: $image"
   actual_arch="$(docker image inspect -f '{{.Architecture}}' "$image")" || fail "loaded image architecture unavailable: $image"
   actual_os="$(docker image inspect -f '{{.Os}}' "$image")" || fail "loaded image OS unavailable: $image"

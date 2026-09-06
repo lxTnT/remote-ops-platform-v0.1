@@ -69,6 +69,20 @@ the runtime reference included in that package.
    path and set its SHA-256 in `.env`.
 4. Import the offline image TARs produced on the independent Docker build host.
 
+### Docker 29+ offline archive contract
+
+The builder saves each business image by immutable Image ID and records the
+final RepoTag in the archive before writing `MANIFEST.json`. A supported Docker
+29+ archive contains both a single-image `manifest.json` and an OCI
+`index.json`; the root OCI descriptor, config blob, layer blobs and their
+digests must remain one complete graph. `load-images` loads these archives
+directly and validates the final tag, Image ID, `linux/amd64`, revision,
+build mode and archive SHA. No manual `docker tag`, pull or build is allowed.
+
+The rewriter intentionally rejects a legacy `manifest.json`-only archive.
+Such an archive is not silently accepted as a successful export; rebuild it
+with the Docker 29+ OCI archive contract before transferring the package.
+
 The default runtime uses internal HTTPS between API and Gateway. The API and
 Gateway certificates must be signed by the CA mounted through read-only files.
 The API and revoke-worker use the canonical `APP_PROXMOX_API_BASE_URL`,

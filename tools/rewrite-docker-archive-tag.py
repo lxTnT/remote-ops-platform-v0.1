@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Set a Docker archive's legacy and OCI references without loading it."""
+"""Set a Docker 29+ archive's legacy and OCI references without loading it.
+
+The input contract is the OCI archive emitted by Docker 29+ ``docker save``:
+it contains both a single-image ``manifest.json`` and an OCI ``index.json``
+whose descriptor points at the complete config/layer graph.  The rewriter
+adds the final business reference to both archive entry points.  A legacy
+manifest-only archive is intentionally rejected instead of being treated as a
+successful offline image export.
+"""
 
 from __future__ import annotations
 
