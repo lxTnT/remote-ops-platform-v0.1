@@ -122,8 +122,13 @@ Gateway, Frontend, MySQL 8.4/8.0, Guacamole, guacd and nginx). Set
 compatibility path. Every archive is graph-validated; business archives are
 loaded one at a time. Official-image native reload is an explicit opt-in
 (`REMOTE_OPS_TEST_NATIVE_LOAD_OFFICIAL=1`); when it is skipped the test emits
-only `PACKAGE_PENDING`/`COMPANY_PENDING`, never `GREEN_COMPLETE`. A local Docker
-resource failure is a BLOCKED result, not evidence of a successful company load.
+only `PACKAGE_PENDING`/`COMPANY_PENDING`, never `GREEN_COMPLETE`. The opt-in
+official path saves each target image first, creates a disposable source alias,
+removes and verifies absence of the target tag, then requires the native load to
+recreate the exact target RepoTag with the captured immutable image ID. Any
+replacement, load, or cleanup anomaly is `BLOCKED`; teardown restores each
+original target tag from its ID-checked alias before removing test-owned tags.
+A local Docker resource failure is not evidence of a successful company load.
 The formal FE-012 package builder requires a validated, external official native-load
 sidecar before it can publish a package; without a compliant sidecar the package
 remains `PACKAGE_PENDING` and the builder stops `BLOCKED`. The sidecar must bind the

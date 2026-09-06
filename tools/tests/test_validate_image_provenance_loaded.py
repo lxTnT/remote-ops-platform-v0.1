@@ -236,8 +236,11 @@ class LoadedImageProvenanceTests(unittest.TestCase):
     F16-07 covers the default eight-image FE-012 packaging contract. Set
     ``REMOTE_OPS_TEST_INCLUDE_FRONTEND=0`` only when exercising the historical
     six-image compatibility path, and set ``REMOTE_OPS_TEST_NATIVE_LOAD_OFFICIAL=1``
-    to attempt an isolated native load for every official archive. A Docker OOM
-    in that opt-in path is reported as BLOCKED, never as a passing regression.
+    to attempt a clean native load for every official archive. That opt-in path
+    removes each target tag only after preserving its source under a disposable
+    alias, then requires the loaded target tag and immutable ID to match. A
+    Docker OOM or cleanup/replacement anomaly is reported as BLOCKED, never as
+    a passing regression.
     """
 
     @classmethod
@@ -251,11 +254,105 @@ class LoadedImageProvenanceTests(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory(prefix="remote-ops-loaded-provenance-")
         cls.root = Path(cls.temp.name)
         cls.owned_tags: list[str] = []
+        cls.official_owned_tags: list[tuple[str, str]] = []
+        cls.official_restore_tags: list[tuple[str, str, str]] = []
         cls.owned_image_ids: list[str] = []
 
     @classmethod
     def tearDownClass(cls) -> None:
         cleanup_failures = []
+        # Restore every official target tag from its disposable alias before
+        # removing the alias. The test may fail after removing the target tag
+        # but before docker load completes, so restoration is attempted for
+        # every registered target, not only for completed loads.
+        for target, source_alias, expected_id in reversed(
+            getattr(cls, "official_restore_tags", [])
+        ):
+            alias_inspect = run_command(
+                "docker",
+                "image",
+                "inspect",
+                "-f",
+                "{{.Id}}",
+                source_alias,
+                check=False,
+            )
+            alias_output = (alias_inspect.stdout + alias_inspect.stderr).lower()
+            if alias_inspect.returncode != 0:
+                if "no such image" not in alias_output and "no such object" not in alias_output:
+                    cleanup_failures.append(f"{source_alias}:inspect")
+                else:
+                    cleanup_failures.append(f"{target}:restore-source-missing")
+                continue
+            if alias_inspect.stdout.strip().lower() != expected_id.lower():
+                cleanup_failures.append(f"{source_alias}:external-replacement")
+                continue
+
+            target_inspect = run_command(
+                "docker",
+                "image",
+                "inspect",
+                "-f",
+                "{{.Id}}",
+                target,
+                check=False,
+            )
+            target_output = (target_inspect.stdout + target_inspect.stderr).lower()
+            target_present = target_inspect.returncode == 0
+            if not target_present and "no such image" not in target_output and "no such object" not in target_output:
+                cleanup_failures.append(f"{target}:inspect")
+                continue
+            if target_present:
+                target_id = target_inspect.stdout.strip().lower()
+                if target_id != expected_id.lower():
+                    # Never remove or overwrite a tag that another process has
+                    # replaced while the test was running.
+                    cleanup_failures.append(f"{target}:external-replacement")
+                    continue
+                removed = run_command("docker", "image", "rm", target, check=False)
+                if removed.returncode != 0:
+                    cleanup_failures.append(f"{target}:rm")
+                    continue
+            restored = run_command(
+                "docker", "image", "tag", source_alias, target, check=False
+            )
+            if restored.returncode != 0:
+                cleanup_failures.append(f"{target}:restore")
+                continue
+            restored_inspect = run_command(
+                "docker",
+                "image",
+                "inspect",
+                "-f",
+                "{{.Id}}",
+                target,
+                check=False,
+            )
+            if restored_inspect.returncode != 0 or restored_inspect.stdout.strip().lower() != expected_id.lower():
+                cleanup_failures.append(f"{target}:restore-id")
+
+        for image, expected_id in getattr(cls, "official_owned_tags", []):
+            inspect = run_command(
+                "docker",
+                "image",
+                "inspect",
+                "-f",
+                "{{.Id}}",
+                image,
+                check=False,
+            )
+            output = (inspect.stdout + inspect.stderr).lower()
+            if inspect.returncode != 0:
+                if "no such image" not in output and "no such object" not in output:
+                    cleanup_failures.append(f"{image}:inspect")
+                continue
+            observed_id = inspect.stdout.strip().lower()
+            if observed_id != expected_id.lower():
+                cleanup_failures.append(f"{image}:external-replacement")
+                continue
+            result = run_command("docker", "image", "rm", image, check=False)
+            if result.returncode != 0:
+                cleanup_failures.append(f"{image}:rm")
         for image in getattr(cls, "owned_tags", []):
             result = run_command("docker", "image", "rm", image, check=False)
             if result.returncode != 0:
@@ -303,6 +400,97 @@ class LoadedImageProvenanceTests(unittest.TestCase):
                 self.owned_tags.append(image)
             return True
         return False
+
+    def _record_official_owned_tag(self, image: str, expected_id: str) -> None:
+        record = (image, expected_id.lower())
+        if record not in self.official_owned_tags:
+            self.official_owned_tags.append(record)
+
+    def _load_official_archive_clean(
+        self, image: str, source_inspect: dict[str, object], archive: Path
+    ) -> None:
+        """Reload one official archive only after proving its target tag is absent."""
+        source_id = str(source_inspect.get("Id", "")).lower()
+        if not source_id.startswith("sha256:") or len(source_id) != len("sha256:") + 64:
+            self.fail(f"BLOCKED official source image has no full immutable ID: {image}")
+
+        source_alias = f"remote-ops/official-native-source-{uuid.uuid4().hex}"
+        self._assert_tag_absent(source_alias)
+        tagged = run_command("docker", "image", "tag", image, source_alias, check=False)
+        if tagged.returncode != 0:
+            detail = docker_oom_detail(tagged)
+            if detail:
+                self.fail(f"BLOCKED official source alias creation: {detail}")
+            self.fail(f"BLOCKED unable to create official source alias: {source_alias}")
+        self._record_official_owned_tag(source_alias, source_id)
+
+        alias_inspect = run_command(
+            "docker",
+            "image",
+            "inspect",
+            "-f",
+            "{{.Id}}",
+            source_alias,
+            check=False,
+        )
+        if alias_inspect.returncode != 0:
+            detail = docker_oom_detail(alias_inspect)
+            if detail:
+                self.fail(f"BLOCKED official source alias inspect: {detail}")
+            self.fail(f"BLOCKED official source alias cannot be inspected: {source_alias}")
+        if alias_inspect.stdout.strip().lower() != source_id:
+            self.fail(f"BLOCKED official source alias ID changed: {source_alias}")
+        self.official_restore_tags.append((image, source_alias, source_id))
+
+        removed = run_command("docker", "image", "rm", image, check=False)
+        if removed.returncode != 0:
+            detail = docker_oom_detail(removed)
+            if detail:
+                self.fail(f"BLOCKED official target-tag removal: {detail}")
+            self.fail(f"BLOCKED unable to remove official target tag: {image}")
+        try:
+            self._assert_tag_absent(image)
+        except AssertionError as error:
+            self.fail(f"BLOCKED official target tag was not absent before load: {error}")
+        print(f"NATIVE_LOAD_OFFICIAL_PRELOAD_{image}=PASS target_absent=1 source_id_captured=1")
+
+        loaded = run_command("docker", "load", "--input", str(archive), check=False)
+        if loaded.returncode != 0:
+            detail = docker_oom_detail(loaded)
+            if detail:
+                self.fail(f"BLOCKED official native Docker load: {detail}")
+            self.fail(f"native Docker load failed for official image: {image}")
+
+        loaded_result = run_command(
+            "docker",
+            "image",
+            "inspect",
+            "-f",
+            "{{json .}}",
+            image,
+            check=False,
+        )
+        if loaded_result.returncode != 0:
+            detail = docker_oom_detail(loaded_result)
+            if detail:
+                self.fail(f"BLOCKED official loaded target inspect: {detail}")
+            self.fail(f"BLOCKED official native Docker load did not recreate target tag: {image}")
+        try:
+            loaded_inspect = json.loads(loaded_result.stdout)
+        except json.JSONDecodeError as error:
+            self.fail(f"BLOCKED official loaded target inspect was not JSON: {error}")
+        loaded_id = str(loaded_inspect.get("Id", "")).lower()
+        if loaded_id != source_id:
+            self.fail(
+                f"BLOCKED official native Docker load produced wrong image ID for {image}: "
+                f"expected {source_id}, got {loaded_id}"
+            )
+        repo_tags = {
+            str(tag).lower() for tag in list(loaded_inspect.get("RepoTags") or [])
+        }
+        if image.lower() not in repo_tags:
+            self.fail(f"BLOCKED official native Docker load did not retain target RepoTag: {image}")
+        print(f"NATIVE_LOAD_OFFICIAL_{image}=PASS target_id={source_id} repo_tag=1")
 
     def _business_image(
         self, repository: str, required_revision: str | None = None
@@ -583,16 +771,8 @@ class LoadedImageProvenanceTests(unittest.TestCase):
 
         official_native_load_completed = False
         if os.environ.get("REMOTE_OPS_TEST_NATIVE_LOAD_OFFICIAL") == "1":
-            for image, _inspect, archive in official:
-                loaded = run_command("docker", "load", "--input", str(archive), check=False)
-                if loaded.returncode != 0:
-                    oom_detail = docker_oom_detail(loaded)
-                    if oom_detail:
-                        native_load_blocked_reason = f"image={image} reason={oom_detail}"
-                        print(f"NATIVE_LOAD_BLOCKED {native_load_blocked_reason}")
-                        break
-                    self.fail(f"native Docker load failed for official image: {image}")
-                print(f"NATIVE_LOAD_OFFICIAL_{image}=PASS")
+            for image, inspect, archive in official:
+                self._load_official_archive_clean(image, inspect, archive)
             else:
                 official_native_load_completed = True
         else:

@@ -60,6 +60,29 @@ function Assert-OfficialNativeLoadEvidence {
             'a company-official native-load evidence sidecar is required before FE-012 packaging'
     }
     $fullPath = [IO.Path]::GetFullPath($Path)
+    $repoRootFullPath = [IO.Path]::GetFullPath($repoRoot).TrimEnd('\')
+    $repoPathPrefix = $repoRootFullPath + '\'
+    $isRepoPath = [String]::Equals($fullPath, $repoRootFullPath, [StringComparison]::OrdinalIgnoreCase) -or
+        $fullPath.StartsWith($repoPathPrefix, [StringComparison]::OrdinalIgnoreCase)
+    if ($isRepoPath) {
+        $relativePath = if ([String]::Equals($fullPath, $repoRootFullPath, [StringComparison]::OrdinalIgnoreCase)) {
+            '.'
+        }
+        else {
+            $fullPath.Substring($repoPathPrefix.Length).Replace('\', '/')
+        }
+        # Keep the tracked-path check explicit: ignored repository paths are
+        # rejected by the lexical guard above as well, and must not become a
+        # trusted evidence channel merely because they are not tracked.
+        $gitErrorPreference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & git -C $repoRoot ls-files --error-unmatch -- $relativePath 2>$null | Out-Null
+        }
+        finally { $ErrorActionPreference = $gitErrorPreference }
+        Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' `
+            'official native-load evidence must be an external sidecar; repo paths are not allowed'
+    }
     if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
         Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_MISSING' `
             "official native-load evidence sidecar is missing: $Path"
@@ -69,6 +92,16 @@ function Assert-OfficialNativeLoadEvidence {
         if ($item.PSIsContainer -or (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
             Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' `
                 "official native-load evidence sidecar is not a regular file: $Path"
+        }
+        $parent = $item.Directory
+        while ($null -ne $parent) {
+            $parentItem = Get-Item -LiteralPath $parent.FullName -Force -ErrorAction Stop
+            if (($parentItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' `
+                    "official native-load evidence sidecar parent is a reparse point: $($parent.FullName)"
+            }
+            if ($null -eq $parentItem.Parent) { break }
+            $parent = $parentItem.Parent
         }
         $evidence = [IO.File]::ReadAllText($fullPath) | ConvertFrom-Json
     }

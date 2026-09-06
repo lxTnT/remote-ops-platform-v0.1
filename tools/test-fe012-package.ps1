@@ -3,6 +3,7 @@ param()
 
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$repoRoot = $repo
 $validator = Join-Path $repo 'tools/validate-delivery-package.ps1'
 $builder = Join-Path $repo 'tools/build-fe012-package.ps1'
 $root = Join-Path ([IO.Path]::GetTempPath()) ('fe012-package-contract-' + [guid]::NewGuid().ToString('N'))
@@ -304,12 +305,22 @@ Require-Text $builder 'images.Count -ne 8' 'native-load evidence does not requir
 Require-Text $builder "loadMethod -ne 'docker-load'" 'native-load evidence does not reject non-native load methods'
 Require-Text $builder 'Assert-OfficialNativeLoadEvidenceBinding -Evidence' 'native-load evidence is not checked against the exact image Manifest'
 Require-Text $builder 'PACKAGE_PENDING' 'missing official native-load evidence does not remain PACKAGE_PENDING'
+Require-Text $builder 'ls-files --error-unmatch' 'repository-resident native-load evidence is not rejected as an external-sidecar violation'
+Require-Text $builder 'external sidecar' 'native-load evidence path guard does not require an external sidecar'
+Require-Text $builder 'parent is a reparse point' 'native-load evidence parent reparse guard is missing'
 Require-Text $validator 'isFe012Package' 'FE-012 validator branch'
 Require-Text $validator 'FE-012 package version must be 0\.9\.0-r4' 'FE-012 fixed version'
 Require-Text $validator 'FE-012 company entry' 'FE-012 company entry gate'
 Require-Text $validator 'fe012-04-poc' 'FE-012 POC exclusion gate'
 Require-Text $validator 'ADR-0067' 'FE-012 worker PVE ADR inclusion gate'
 Require-Text $validator 'docs/reports/FE-012-\*\.md' 'FE-012 report presence gate'
+$provenanceTest = Join-Path $repo 'tools/tests/test_validate_image_provenance_loaded.py'
+Require-Text $provenanceTest 'official_owned_tags' 'official native-load cleanup is not bound to expected image IDs'
+Require-Text $provenanceTest 'official_restore_tags' 'official native-load test does not restore original target tags'
+Require-Text $provenanceTest 'restore-source-missing' 'official native-load restore path does not fail closed when the source alias is missing'
+Require-Text $provenanceTest '_assert_tag_absent' 'official native-load test does not preflight target tags'
+Require-Text $provenanceTest 'target_absent=1' 'official native-load test does not record a clean target-tag precondition'
+Require-Text $provenanceTest 'source_id_captured=1' 'official native-load test does not capture an immutable source ID'
 
 $nativeLoadFunctionText = Get-OfficialNativeLoadFunctionsForTest
 . ([scriptblock]::Create($nativeLoadFunctionText))
@@ -385,6 +396,36 @@ try {
         $localEvidenceResult -notmatch 'PACKAGE_PENDING' -or
         $localEvidenceResult -notmatch 'BLOCKED_CODE=OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID') {
         throw "FE-012 builder accepted local business load as official native-load evidence`n$localEvidenceResult"
+    }
+
+    $repoEvidenceDirectory = Join-Path $repo ('artifacts/fe012-r4/native-load-path-negative-' + [guid]::NewGuid().ToString('N'))
+    $repoEvidencePath = Join-Path $repoEvidenceDirectory 'official-native-load.json'
+    New-Item -ItemType Directory -Force -Path $repoEvidenceDirectory | Out-Null
+    [IO.File]::WriteAllText($repoEvidencePath, '{}', $utf8)
+    try {
+        $previousPreference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $repoEvidenceResult = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder `
+                -Version '0.9.0-r4' -ImageDirectory missing -ExtensionJar missing -ImageTag fe012-test `
+                -OfficialNativeLoadEvidence $repoEvidencePath 2>&1 | Out-String)
+            $repoEvidenceExitCode = $LASTEXITCODE
+        }
+        finally { $ErrorActionPreference = $previousPreference }
+        if ($repoEvidenceExitCode -eq 0 -or
+            $repoEvidenceResult -notmatch 'PACKAGE_PENDING' -or
+            $repoEvidenceResult -notmatch 'BLOCKED_CODE=OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' -or
+            $repoEvidenceResult -notmatch 'external sidecar') {
+            throw "FE-012 builder accepted repository-resident official native-load evidence`n$repoEvidenceResult"
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $repoEvidencePath -PathType Leaf) {
+            Remove-Item -LiteralPath $repoEvidencePath -Force
+        }
+        if (Test-Path -LiteralPath $repoEvidenceDirectory -PathType Container) {
+            Remove-Item -LiteralPath $repoEvidenceDirectory -Force
+        }
     }
 
     $wrongDaemonEvidencePath = Join-Path $root 'wrong-daemon-native-load.json'
