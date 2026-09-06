@@ -9,11 +9,14 @@
 
 - `remote-ops/api:<冻结ImageTag>`（本地构建）
 - `remote-ops/gateway:<同一冻结ImageTag>`（本地构建）
+- `remote-ops/frontend:<同一冻结ImageTag>`（FE-012 本地构建）
 - `mysql:8.4`（业务与Gateway独立数据库）
 - `mysql:8.0`（Guacamole 1.6.0兼容数据库）
 - `guacamole/guacamole:1.6.0`
 - `guacamole/guacd:1.6.0`
+- `nginx:1.27-alpine`（FE-012 前端入口）
 
+FE-012 当前默认路径包含上述八项镜像；历史 P2-003 六镜像路径仅作为兼容性回归。
 全部镜像必须以 `linux/amd64` 构建/拉取，记录镜像 RepoDigest、镜像 TAR SHA-256，
 并绑定同一个冻结源码提交。
 `ImageTag`是构建脚本和组包脚本的必填参数，不再使用固定`p2-003d`默认值；组包器会把同一
@@ -56,9 +59,20 @@ powershell -ExecutionPolicy Bypass -File .\tools\build-p2-003-offline-images.ps1
 在同一受控流程中增加 Frontend，形成八镜像路径。归档标签重写器只允许
 `remote-ops/api`、`remote-ops/gateway` 和 `remote-ops/frontend` 三个业务仓库，官方运行时
 镜像保留其上游标签。各路径的镜像内校验、Manifest和SHA
-全部成功后才发布本机正式目标标签。失败时脚本清除本次临时物料；若正式目标标签原先存在，
-恢复其原Image ID而不是删除或覆盖。组包、包验证、Ubuntu预检、加载和运行时验证都会再次
-校验这些来源字段以及现场实际加载的Image ID，任何字段缺失或在线/离线语义冲突均停止。
+全部成功后才发布本机正式目标标签。构建器锁只约束使用相同锁约定的受控构建器；由于 Docker
+CLI 不提供跨命令 CAS，发布前的目标不存在/未改变重检只能缩小外部 `docker tag/rm` 竞争窗口，
+不能伪造原子 no-clobber。当前实现拒绝预先存在的正式目标标签；失败回滚只清理本事务发布且
+仍指向预期新Image ID的标签，发现外部改写或清理失败即固定 `BLOCKED`，不恢复或覆盖旧标签。
+组包、包验证、Ubuntu预检、加载和运行时验证都会再次校验这些来源字段以及现场实际加载的
+Image ID，任何字段缺失或在线/离线语义冲突均停止。
+
+临时 rebase 容器只有 `docker create` 成功后才归本事务所有；名称冲突不会触碰已有容器，容器
+删除失败固定为 `BLOCKED`。冻结上下文在创建成功后由当前事务持有，wheel/复制/校验失败会在
+函数内部按路径 ownership guard 清理并确认根目录消失；清理失败同样固定为 `BLOCKED`，不会
+删除事务之外的临时路径。加载后的自有镜像最多保留一个精确 source alias：
+`remote-ops/<component>:source-<full-lowercase-40-character-source-commit>`；跨组件、同后缀
+错误前缀或旧发布 alias 均拒绝。官方镜像 native load 未执行时只记为
+`PACKAGE_PENDING/COMPANY_PENDING`，不输出完整 GREEN。
 
 任一项失败即停止，不得把输出TAR送往公司。该动作只产生临时镜像物料，不生成ZIP；
 最终ZIP仍须等最新提交重新冻结并通过全部发布门禁后唯一生成。

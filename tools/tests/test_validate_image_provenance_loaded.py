@@ -90,7 +90,53 @@ def mutate_oci_graph(
     root = json.loads(payloads["index.json"].decode("utf-8"))
     root_descriptor = root["manifests"][0]
     nested_name = f"blobs/sha256/{root_descriptor['digest'][7:]}"
-    nested = json.loads(payloads[nested_name].decode("utf-8"))
+    nested_or_manifest = json.loads(payloads[nested_name].decode("utf-8"))
+    if "manifests" not in nested_or_manifest:
+        # Docker commit commonly saves a direct image manifest under the root
+        # descriptor instead of the nested OCI index emitted by the offline
+        # builder. Normalize that disposable fixture into the same graph shape
+        # before applying the negative mutations below.
+        image_name = nested_name
+        image_manifest = nested_or_manifest
+        image_descriptor = {
+            **root_descriptor,
+            "platform": {"architecture": "amd64", "os": "linux"},
+        }
+        nested = {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [image_descriptor],
+        }
+        initial_nested_payload = json.dumps(nested, separators=(",", ":")).encode("utf-8")
+        initial_nested_digest = "sha256:" + hashlib.sha256(initial_nested_payload).hexdigest()
+        nested_name = f"blobs/sha256/{initial_nested_digest[7:]}"
+        if nested_name in payloads:
+            raise AssertionError(f"synthetic OCI index collides with archive member: {nested_name}")
+        image_member = next(member for member, _ in records if member.name == image_name)
+        synthetic_nested_member = copy.copy(image_member)
+        synthetic_nested_member.name = nested_name
+        synthetic_nested_member.size = len(initial_nested_payload)
+        records.append((synthetic_nested_member, initial_nested_payload))
+        payloads[nested_name] = initial_nested_payload
+        root_descriptor = {
+            **root_descriptor,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "digest": initial_nested_digest,
+            "size": len(initial_nested_payload),
+        }
+        root["manifests"][0] = root_descriptor
+    else:
+        nested = nested_or_manifest
+        image_index = next(
+            index
+            for index, descriptor in enumerate(nested["manifests"])
+            if descriptor.get("platform", {}).get("architecture") == "amd64"
+            and descriptor.get("platform", {}).get("os") == "linux"
+        )
+        image_descriptor = nested["manifests"][image_index]
+        image_name = f"blobs/sha256/{image_descriptor['digest'][7:]}"
+        image_manifest = json.loads(payloads[image_name].decode("utf-8"))
+
     image_index = next(
         index
         for index, descriptor in enumerate(nested["manifests"])
@@ -98,8 +144,6 @@ def mutate_oci_graph(
         and descriptor.get("platform", {}).get("os") == "linux"
     )
     image_descriptor = nested["manifests"][image_index]
-    image_name = f"blobs/sha256/{image_descriptor['digest'][7:]}"
-    image_manifest = json.loads(payloads[image_name].decode("utf-8"))
 
     if image_manifest_transform is not None:
         image_manifest = image_manifest_transform(image_manifest)
@@ -143,7 +187,12 @@ def mutate_oci_graph(
     with tarfile.open(destination, "w:") as destination_tar:
         for member, original_payload in records:
             payload = payloads[member.name]
-            destination_tar.addfile(member, io.BytesIO(payload) if payload is not None else None)
+            member_to_write = copy.copy(member)
+            if payload is not None:
+                member_to_write.size = len(payload)
+            destination_tar.addfile(
+                member_to_write, io.BytesIO(payload) if payload is not None else None
+            )
 
 
 def replace_archive_member(source: Path, destination: Path, member_name: str, payload: bytes) -> None:
@@ -184,11 +233,11 @@ def docker_oom_detail(result: subprocess.CompletedProcess[str]) -> str:
 class LoadedImageProvenanceTests(unittest.TestCase):
     """Exercise loaded-mode against real Docker 29 archives and native loads.
 
-    F16-07 covers the default six-image contract. Set
-    ``REMOTE_OPS_TEST_INCLUDE_FRONTEND=1`` to cover the optional eight-image
-    contract, and set ``REMOTE_OPS_TEST_NATIVE_LOAD_OFFICIAL=1`` to attempt an
-    isolated native load for every official archive. A Docker OOM in that
-    opt-in path is reported as BLOCKED, never as a passing regression.
+    F16-07 covers the default eight-image FE-012 packaging contract. Set
+    ``REMOTE_OPS_TEST_INCLUDE_FRONTEND=0`` only when exercising the historical
+    six-image compatibility path, and set ``REMOTE_OPS_TEST_NATIVE_LOAD_OFFICIAL=1``
+    to attempt an isolated native load for every official archive. A Docker OOM
+    in that opt-in path is reported as BLOCKED, never as a passing regression.
     """
 
     @classmethod
@@ -202,6 +251,7 @@ class LoadedImageProvenanceTests(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory(prefix="remote-ops-loaded-provenance-")
         cls.root = Path(cls.temp.name)
         cls.owned_tags: list[str] = []
+        cls.owned_image_ids: list[str] = []
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -210,6 +260,16 @@ class LoadedImageProvenanceTests(unittest.TestCase):
             result = run_command("docker", "image", "rm", image, check=False)
             if result.returncode != 0:
                 cleanup_failures.append(image)
+        for image_id in getattr(cls, "owned_image_ids", []):
+            inspect = run_command("docker", "image", "inspect", image_id, check=False)
+            if inspect.returncode == 0:
+                result = run_command("docker", "image", "rm", image_id, check=False)
+                if result.returncode != 0:
+                    cleanup_failures.append(image_id)
+            elif "no such image" not in (inspect.stdout + inspect.stderr).lower() and "no such object" not in (
+                inspect.stdout + inspect.stderr
+            ).lower():
+                cleanup_failures.append(image_id)
         if hasattr(cls, "temp"):
             cls.temp.cleanup()
         if cleanup_failures:
@@ -244,7 +304,9 @@ class LoadedImageProvenanceTests(unittest.TestCase):
             return True
         return False
 
-    def _business_image(self, repository: str) -> tuple[str, dict[str, object]]:
+    def _business_image(
+        self, repository: str, required_revision: str | None = None
+    ) -> tuple[str, dict[str, object]]:
         listing = run_command(
             "docker",
             "image",
@@ -268,10 +330,67 @@ class LoadedImageProvenanceTests(unittest.TestCase):
                 and inspect.get("Os") == "linux"
                 and len(revision) == 40
                 and mode in {"online", "offline-rebase"}
+                and (required_revision is None or revision == required_revision)
             ):
                 return image_id, inspect
-        print(f"BLOCKED no local linux/amd64 business image found for {repository}")
-        raise RuntimeError(f"BLOCKED no local linux/amd64 business image found for {repository}")
+        revision_detail = (
+            f" for revision {required_revision}" if required_revision is not None else ""
+        )
+        print(f"BLOCKED no local linux/amd64 business image found for {repository}{revision_detail}")
+        raise RuntimeError(
+            f"BLOCKED no local linux/amd64 business image found for {repository}{revision_detail}"
+        )
+
+    def _clone_business_image(
+        self, component: str, source_id: str, source_commit: str
+    ) -> tuple[str, dict[str, object]]:
+        """Create a disposable image with only the contract source alias.
+
+        Existing developer release tags are intentionally not removed from the
+        source image. A Docker load preserves tags for an existing image ID, so
+        using the source ID directly would make the positive case fail closed
+        for the same residual tags that the validator must reject. A paused
+        container commit gives the test a new image ID and an auditable,
+        component-scoped source alias without mutating the source image.
+        """
+        source_alias = f"remote-ops/{component}:source-{source_commit}"
+        self._assert_tag_absent(source_alias)
+        container = f"remote-ops-loaded-source-{component}-{uuid.uuid4().hex}"
+        created = run_command(
+            "docker", "container", "create", "--name", container, source_id, check=False
+        )
+        if created.returncode != 0:
+            self.fail(f"unable to create disposable source container for {component}")
+        try:
+            committed = run_command(
+                "docker",
+                "container",
+                "commit",
+                "--pause=true",
+                "--change",
+                f"LABEL org.opencontainers.image.revision={source_commit}",
+                "--change",
+                "LABEL com.remoteops.build.mode=online",
+                container,
+                source_alias,
+                check=False,
+            )
+            if committed.returncode != 0:
+                self.fail(f"unable to create disposable source image for {component}")
+            self.owned_tags.append(source_alias)
+        finally:
+            removed = run_command("docker", "container", "rm", container, check=False)
+            if removed.returncode != 0:
+                print(f"BLOCKED disposable source-container cleanup failed: {container}")
+                self.fail("BLOCKED disposable source-container cleanup failed")
+        inspect = docker_inspect(source_alias)
+        image_id = str(inspect["Id"])
+        if len(list(inspect.get("RepoTags") or [])) != 1:
+            self.fail(f"disposable source image retained an unexpected tag: {source_alias}")
+        if str(inspect.get("Id", "")).lower() == source_id.lower():
+            self.fail(f"disposable source image reused the source image ID: {component}")
+        self.owned_image_ids.append(image_id)
+        return image_id, inspect
 
     def _save(self, source: str, name: str) -> Path:
         archive = self.root / name
@@ -332,18 +451,18 @@ class LoadedImageProvenanceTests(unittest.TestCase):
         print(f"LOADED_NEGATIVE_{name}=PASS")
 
     def test_real_docker_archive_and_loaded_mode_negative_matrix(self) -> None:
-        api_id, api_inspect = self._business_image("remote-ops/api")
-        gateway_id, gateway_inspect = self._business_image("remote-ops/gateway")
+        gateway_source_id, gateway_source_inspect = self._business_image("remote-ops/gateway")
         source_commit = str(
-            (api_inspect.get("Config") or {})
+            (gateway_source_inspect.get("Config") or {})
             .get("Labels", {})
             .get("org.opencontainers.image.revision")
         )
         self.assertRegex(source_commit, r"^[0-9a-f]{40}$")
-        self.assertEqual(
-            source_commit,
-            str((gateway_inspect.get("Config") or {}).get("Labels", {}).get("org.opencontainers.image.revision")),
+        api_source_id, _api_source_inspect = self._business_image("remote-ops/api", source_commit)
+        gateway_id, gateway_inspect = self._clone_business_image(
+            "gateway", gateway_source_id, source_commit
         )
+        api_id, api_inspect = self._clone_business_image("api", api_source_id, source_commit)
 
         api_tag_suffix = "fe012-16c-loaded-" + uuid.uuid4().hex
         api_tag = f"remote-ops/api:{api_tag_suffix}"
@@ -380,10 +499,15 @@ class LoadedImageProvenanceTests(unittest.TestCase):
         self._rewrite(api_archive, api_tag)
         self._rewrite(gateway_archive, gateway_tag)
 
-        include_frontend = os.environ.get("REMOTE_OPS_TEST_INCLUDE_FRONTEND") == "1"
+        include_frontend = os.environ.get("REMOTE_OPS_TEST_INCLUDE_FRONTEND", "1") != "0"
         frontend_id = frontend_inspect = frontend_tag = frontend_archive = None
         if include_frontend:
-            frontend_id, frontend_inspect = self._business_image("remote-ops/frontend")
+            frontend_source_id, _frontend_source_inspect = self._business_image(
+                "remote-ops/frontend", source_commit
+            )
+            frontend_id, frontend_inspect = self._clone_business_image(
+                "frontend", frontend_source_id, source_commit
+            )
             frontend_revision = str(
                 (frontend_inspect.get("Config") or {}).get("Labels", {}).get(
                     "org.opencontainers.image.revision"
@@ -457,6 +581,7 @@ class LoadedImageProvenanceTests(unittest.TestCase):
                 self.fail(f"native Docker load did not create expected owned tag: {image}")
             print(f"NATIVE_LOAD_BUSINESS_{image}=PASS")
 
+        official_native_load_completed = False
         if os.environ.get("REMOTE_OPS_TEST_NATIVE_LOAD_OFFICIAL") == "1":
             for image, _inspect, archive in official:
                 loaded = run_command("docker", "load", "--input", str(archive), check=False)
@@ -468,8 +593,12 @@ class LoadedImageProvenanceTests(unittest.TestCase):
                         break
                     self.fail(f"native Docker load failed for official image: {image}")
                 print(f"NATIVE_LOAD_OFFICIAL_{image}=PASS")
+            else:
+                official_native_load_completed = True
         else:
             print("NATIVE_LOAD_OFFICIAL=SKIPPED_EXISTING_DAEMON_TAGS")
+            print("PACKAGE_PENDING=NATIVE_LOAD_OFFICIAL_NOT_EXECUTED")
+            print("COMPANY_PENDING=DOCKER_29_NATIVE_OFFICIAL_LOAD_NOT_EXECUTED")
 
         entries = list(business_entries)
         for image, inspect, archive in official:
@@ -503,7 +632,52 @@ class LoadedImageProvenanceTests(unittest.TestCase):
         else:
             self.assertIn("archive metadata: PASS", positive.stdout)
             self.assertIn("CHECK: image-provenance-loaded", positive.stdout)
-            print("GREEN_COMPLETE_GRAPH_REWRITER_LOAD=PASS final-tag-id-arch-os-revision-mode")
+            if official_native_load_completed:
+                print("GREEN_COMPLETE_GRAPH_REWRITER_LOAD=PASS final-tag-id-arch-os-revision-mode")
+
+        cross_component_tag = (
+            f"remote-ops/gateway:fe012-16c-cross-{uuid.uuid4().hex}-{source_commit[:7]}"
+        )
+        self._assert_tag_absent(cross_component_tag)
+        cross_tagged = run_command(
+            "docker", "image", "tag", api_tag, cross_component_tag, check=False
+        )
+        if cross_tagged.returncode != 0:
+            self.fail("unable to create cross-component source-alias negative case")
+        try:
+            self._assert_loaded_failure(
+                entries,
+                source_commit,
+                "loaded image has a residual RepoTag",
+                "cross-component-source-alias",
+            )
+        finally:
+            removed = run_command(
+                "docker", "image", "rm", cross_component_tag, check=False
+            )
+            if removed.returncode != 0:
+                print(f"BLOCKED cross-component source-alias cleanup failed: {cross_component_tag}")
+                self.fail("BLOCKED cross-component source-alias cleanup failed")
+
+        wrong_prefix_tag = f"remote-ops/api:wrong-prefix-{source_commit}"
+        self._assert_tag_absent(wrong_prefix_tag)
+        wrong_prefix_tagged = run_command(
+            "docker", "image", "tag", api_tag, wrong_prefix_tag, check=False
+        )
+        if wrong_prefix_tagged.returncode != 0:
+            self.fail("unable to create same-component wrong-prefix source-alias negative case")
+        try:
+            self._assert_loaded_failure(
+                entries,
+                source_commit,
+                "loaded image has a residual RepoTag",
+                "same-component-wrong-prefix-source-alias",
+            )
+        finally:
+            removed = run_command("docker", "image", "rm", wrong_prefix_tag, check=False)
+            if removed.returncode != 0:
+                print(f"BLOCKED same-component wrong-prefix source-alias cleanup failed: {wrong_prefix_tag}")
+                self.fail("BLOCKED same-component wrong-prefix source-alias cleanup failed")
 
         wrong_id = copy.deepcopy(entries)
         wrong_id[0]["image_id"] = "sha256:" + "0" * 64

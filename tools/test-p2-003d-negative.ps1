@@ -9,6 +9,9 @@ $evidenceValidator = Join-Path $root 'deploy\p2-003\scripts\validate-egress-evid
 $temporary = Join-Path ([System.IO.Path]::GetTempPath()) ("remote-ops-p2-003-evidence-" + [guid]::NewGuid().ToString('N'))
 $evidenceCaseFile = Join-Path ([System.IO.Path]::GetTempPath()) ("remote-ops-p2-003-evidence-case-" + [guid]::NewGuid().ToString('N') + '.txt')
 $cleanupFailures = New-Object 'System.Collections.Generic.List[string]'
+$temporaryOwned = $false
+$evidenceCaseFileOwned = $false
+$mainPassed = $false
 
 function Add-CleanupFailure {
     param([string]$Resource, [string]$Detail)
@@ -18,27 +21,30 @@ function Add-CleanupFailure {
     Write-Output ('CLEANUP ' + $Resource + '=BLOCKED')
 }
 
-function Remove-TestPath {
-    param(
-        [string]$Path,
-        [string]$Resource,
-        [switch]$Recurse
-    )
-
-    try {
-        if (-not (Test-Path -LiteralPath $Path -ErrorAction Stop)) { return }
-        if ($Recurse) {
-            Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
-        }
-        else {
-            Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
-        }
-        if (Test-Path -LiteralPath $Path -ErrorAction Stop) {
-            throw 'path remains after removal'
-        }
+function Remove-OwnedTemporaryPath([string]$Path, [string]$LeafPattern, [switch]$Directory) {
+    $fullPath = [IO.Path]::GetFullPath($Path).TrimEnd([char[]]@('\', '/'))
+    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([char[]]@('\', '/'))
+    $prefix = Join-Path $tempRoot 'remote-ops-p2-003-'
+    $leaf = Split-Path -Leaf $fullPath
+    if (-not $fullPath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or
+        $leaf -notmatch $LeafPattern) {
+        throw "refusing to remove unowned temporary path: $Path"
     }
-    catch {
-        Add-CleanupFailure $Resource 'artifact removal failed'
+    if (-not (Test-Path -LiteralPath $fullPath)) { return }
+    $item = Get-Item -LiteralPath $fullPath -Force -ErrorAction Stop
+    $isReparsePoint = (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
+    if ($isReparsePoint -or ($Directory -and -not $item.PSIsContainer) -or
+        (-not $Directory -and $item.PSIsContainer)) {
+        throw "refusing to remove unexpected temporary path type: $Path"
+    }
+    if ($Directory) {
+        Remove-Item -LiteralPath $fullPath -Recurse -Force -ErrorAction Stop
+    }
+    else {
+        Remove-Item -LiteralPath $fullPath -Force -ErrorAction Stop
+    }
+    if (Test-Path -LiteralPath $fullPath) {
+        throw "temporary path cleanup verification failed: $Path"
     }
 }
 
@@ -55,6 +61,8 @@ try {
         throw 'sync-now runtime helper regression failed'
     }
     $validEvidence = "RESULT: PASS`nMETHOD: IT_APPROVED_FIREWALL`nAPPROVAL_REF: CHANGE-123`n"
+    if (Test-Path -LiteralPath $evidenceCaseFile) { throw 'negative test evidence file collision' }
+    $evidenceCaseFileOwned = $true
     [IO.File]::WriteAllText($evidenceCaseFile, $validEvidence, (New-Object Text.ASCIIEncoding))
     & $bash $evidenceValidator $evidenceCaseFile 'test-evidence' *> $null
     if ($LASTEXITCODE -ne 0) {
@@ -77,6 +85,8 @@ try {
         }
     }
 
+    if (Test-Path -LiteralPath $temporary) { throw 'negative test temporary root collision' }
+    $temporaryOwned = $true
     Copy-Item -LiteralPath $source -Destination $temporary -Recurse
     $candidate = Join-Path $temporary 'ingress-egress-gate.txt.example'
     (Get-Content -Raw -LiteralPath $candidate).Replace('RESULT: PENDING', 'RESULT: PASS') |
@@ -147,15 +157,32 @@ try {
         Replace-ProxmoxBlock $composeText ($proxmoxBlock.Replace('enable_ip_masquerade: "true"', 'enable_ip_masquerade: "false"')))
     Assert-StaticValidatorFails 'proxmox-egress ICC enabled' (
         Replace-ProxmoxBlock $composeText ($proxmoxBlock.Replace('enable_icc: "false"', 'enable_icc: "true"')))
+    $script:mainPassed = $true
+} finally {
+    if ($temporaryOwned) {
+        try {
+            Remove-OwnedTemporaryPath $temporary '^remote-ops-p2-003-evidence-[0-9a-f]{32}$' -Directory
+        }
+        catch {
+            Add-CleanupFailure 'temporary-directory' 'artifact removal failed'
+        }
+    }
+    if ($evidenceCaseFileOwned) {
+        try {
+            Remove-OwnedTemporaryPath $evidenceCaseFile '^remote-ops-p2-003-evidence-case-[0-9a-f]{32}\.txt$'
+        }
+        catch {
+            Add-CleanupFailure 'evidence-case-file' 'artifact removal failed'
+        }
+    }
+    if ($cleanupFailures.Count -gt 0) {
+        Write-Output ('CLEANUP_FAILURES=' + ($cleanupFailures -join '; '))
+        Write-Output 'RESULT: BLOCKED'
+        throw ('FE012_BLOCKED_CLEANUP: ' + ($cleanupFailures -join '; '))
+    }
+}
+
+if ($script:mainPassed) {
     Write-Output 'RESULT: PASS'
     Write-Output 'CHECK: P2-003 runtime evidence, Nginx body-size, and Proxmox-egress negative cases are rejected'
-    exit 0
-} finally {
-    Remove-TestPath -Path $temporary -Resource 'temporary-directory' -Recurse
-    Remove-TestPath -Path $evidenceCaseFile -Resource 'evidence-case-file'
-    if ($script:cleanupFailures.Count -gt 0) {
-        Write-Output ('CLEANUP_FAILURES=' + ($script:cleanupFailures -join '; '))
-        Write-Output 'RESULT: BLOCKED'
-        throw ('FE012_BLOCKED_CLEANUP: ' + ($script:cleanupFailures -join '; '))
-    }
 }

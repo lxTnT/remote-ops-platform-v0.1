@@ -23,6 +23,7 @@ Require-Text $builderText '[IO.FileMode]::OpenOrCreate' 'builder lock does not t
 Require-Text $builderText '[IO.FileShare]::None' 'builder lock is not exclusive across processes'
 Require-Text $builderText 'BLOCKED_CODE=OFFLINE_IMAGE_BUILDER_LOCKED' 'active builder lock does not fail closed with a stable code'
 Require-Text $builderText 'another offline image builder transaction is active' 'active builder lock has no blocking error'
+Require-Text $builderText 'Docker CLI has no cross-command compare-and-swap (CAS)' 'builder overclaims atomic Docker no-clobber'
 Require-Text $builderText '$builderLock.Dispose()' 'builder lock is not released after the transaction'
 Require-Before $builderText '$builderLock = Enter-OfflineImageBuilderLock' 'foreach ($target in $finalTargets)' 'builder lock must cover final-tag preflight'
 Require-Before $builderText 'foreach ($target in $finalTargets)' 'New-Item -ItemType Directory -Path $stagingOut' 'final-tag preflight must remain before staging creation'
@@ -43,10 +44,32 @@ Require-Text $builderText 'BLOCKED_CODE=STAGING_OUTPUT_CLEANUP_FAILED' 'staging 
 Require-Text $builderText 'BLOCKED_CODE=TEMPORARY_CONTEXT_CLEANUP_FAILED' 'temporary context cleanup failure is not blocking'
 Require-Text $builderText 'BLOCKED offline image transaction cleanup failed' 'cleanup failure has no explicit blocked result'
 Require-Text $builderText 'published output is retained for rollback' 'published output rollback state is not documented in the failure'
+Require-Text $builderText '$containerCreated = $false' 'rebase container ownership flag is missing'
+Require-Text $builderText '$containerCreated = $true' 'rebase container ownership is not established after create'
+Require-Text $builderText 'if ($containerCreated)' 'rebase cleanup is not guarded by successful create ownership'
+Require-Text $builderText 'BLOCKED_CODE=REBASE_CONTAINER_CLEANUP_FAILED' 'rebase container cleanup failure is not blocking'
+Require-Text $builderText 'function Remove-OwnedOfflineRebaseContext' 'offline rebase context cleanup helper is missing'
+Require-Text $builderText '$contextCreated = $false' 'offline rebase context creation ownership flag is missing'
+Require-Text $builderText '$ownershipTransferred = $false' 'offline rebase context transfer flag is missing'
+Require-Text $builderText 'if ($contextCreated -and -not $ownershipTransferred)' 'offline rebase cleanup is not limited to failed owned contexts'
+Require-Text $builderText 'refusing to remove unowned temporary context root' 'offline rebase context path guard is missing'
+Require-Text $builderText 'temporary context cleanup verification failed' 'offline rebase context cleanup is not verified'
 if ($builderText.Contains('Write-Warning "published output is valid but old output backup cleanup failed')) {
     throw 'old output backup cleanup failure is still warning-only'
 }
 Require-Before $builderText '$success = $true' 'OUTPUT_BACKUP_CLEANUP_FAILED' 'publish must be committed before post-publish cleanup so rollback remains available'
+$resultIndex = $builderText.LastIndexOf("Write-Output 'RESULT: PASS'")
+$outerFinallyIndex = $builderText.LastIndexOf('finally {')
+if ($resultIndex -lt 0 -or $outerFinallyIndex -lt 0 -or $resultIndex -lt $outerFinallyIndex) {
+    throw 'final PASS result is emitted before all transaction cleanup has succeeded'
+}
+
+$negativeTest = (Get-Content -Raw -LiteralPath (Join-Path $repo 'tools/test-p2-003d-negative.ps1')).Replace("`r`n", "`n").Replace("`r", "`n")
+if ($negativeTest.Contains('SilentlyContinue')) { throw 'negative test cleanup still suppresses failures' }
+Require-Text $negativeTest 'function Remove-OwnedTemporaryPath' 'negative test cleanup ownership helper is missing'
+Require-Text $negativeTest 'BLOCKED_CODE=P2_003D_NEGATIVE_CLEANUP_FAILED' 'negative test cleanup failure has no fixed blocked code'
+Require-Text $negativeTest 'refusing to remove unowned temporary path' 'negative test cleanup path guard is missing'
+Require-Text $negativeTest 'temporary path cleanup verification failed' 'negative test cleanup is not verified after removal'
 
 $lockTag = 'fe012-lock-contract-' + [guid]::NewGuid().ToString('N')
 $lockPath = Join-Path ([IO.Path]::GetTempPath()) "remote-ops-p2-003-offline-image-builder-$lockTag.lock"

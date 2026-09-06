@@ -55,6 +55,28 @@ function Normalize-ContainerScript([string]$Text) {
     return $Text.Replace("`r`n", "`n").Replace("`r", "`n")
 }
 
+function Remove-OwnedOfflineRebaseContext([string]$Root) {
+    if ([string]::IsNullOrWhiteSpace($Root)) { return }
+    $fullRoot = [IO.Path]::GetFullPath($Root).TrimEnd([char[]]@('\', '/'))
+    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([char[]]@('\', '/'))
+    $prefix = Join-Path $tempRoot 'p2-frozen-source-context-'
+    $leaf = Split-Path -Leaf $fullRoot
+    if (-not $fullRoot.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or
+        $leaf -notmatch '^p2-frozen-source-context-[0-9a-f]{32}$') {
+        throw "refusing to remove unowned temporary context root: $Root"
+    }
+    if (-not (Test-Path -LiteralPath $fullRoot)) { return }
+    $item = Get-Item -LiteralPath $fullRoot -Force -ErrorAction Stop
+    if (-not $item.PSIsContainer -or
+        (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        throw "refusing to remove non-directory or reparse temporary context root: $Root"
+    }
+    Remove-Item -LiteralPath $fullRoot -Recurse -Force -ErrorAction Stop
+    if (Test-Path -LiteralPath $fullRoot) {
+        throw "temporary context cleanup verification failed: $Root"
+    }
+}
+
 function Build-FrontendAssets([string]$ContextRoot) {
     $frontendRoot = Join-Path $ContextRoot 'frontend'
     if (-not (Test-Path -LiteralPath (Join-Path $frontendRoot 'package.json') -PathType Leaf)) {
@@ -134,6 +156,10 @@ function Enter-OfflineImageBuilderLock([string]$Path) {
     }
 }
 
+# Docker CLI has no cross-command compare-and-swap (CAS). The lock and the
+# repeated absent/unchanged checks therefore constrain cooperating builders and
+# detect observable external tag/rm races, but cannot claim atomic no-clobber.
+
 function Get-ImageInspect([string]$Image) {
     $value = docker image inspect $Image | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or @($value).Count -ne 1) { throw "unable to inspect image: $Image" }
@@ -205,26 +231,44 @@ function Write-SourceManifest([string]$ContextRoot, [string]$Component, [string]
 }
 
 function New-OfflineRebaseContext([System.Collections.IDictionary]$ApiBaseline, [System.Collections.IDictionary]$GatewayBaseline) {
-    $frozen = New-P2FrozenSourceContext -Repository $repo -SourceCommit $SourceCommit
-    $tempRoot = $frozen.root
-    $contextRoot = $frozen.context
-    $wheelRoot = Join-Path $tempRoot 'wheels'
-    New-Item -ItemType Directory -Force -Path $wheelRoot | Out-Null
-    $generated = Join-Path $contextRoot '.offline-rebase'
-    New-Item -ItemType Directory -Force -Path $generated | Out-Null
-    Write-SourceManifest $contextRoot 'backend' 'deploy/p2-003/scripts/app-entrypoint.sh' (Join-Path $generated 'backend-source-manifest.json') 'deploy/p2-003/scripts/runtime-env.sh'
-    Write-SourceManifest $contextRoot 'gateway' 'deploy/p2-003/scripts/gateway-entrypoint.sh' (Join-Path $generated 'gateway-source-manifest.json')
+    $frozen = $null
+    $contextCreated = $false
+    $ownershipTransferred = $false
+    try {
+        $frozen = New-P2FrozenSourceContext -Repository $repo -SourceCommit $SourceCommit
+        $contextCreated = $true
+        $tempRoot = [string]$frozen.root
+        $contextRoot = [string]$frozen.context
+        $wheelRoot = Join-Path $tempRoot 'wheels'
+        New-Item -ItemType Directory -Force -Path $wheelRoot | Out-Null
+        $generated = Join-Path $contextRoot '.offline-rebase'
+        New-Item -ItemType Directory -Force -Path $generated | Out-Null
+        Write-SourceManifest $contextRoot 'backend' 'deploy/p2-003/scripts/app-entrypoint.sh' (Join-Path $generated 'backend-source-manifest.json') 'deploy/p2-003/scripts/runtime-env.sh'
+        Write-SourceManifest $contextRoot 'gateway' 'deploy/p2-003/scripts/gateway-entrypoint.sh' (Join-Path $generated 'gateway-source-manifest.json')
 
-    $sourceMount = "type=bind,source=$contextRoot,target=/src,readonly"
-    $wheelMount = "type=bind,source=$wheelRoot,target=/out"
-    Run 'docker' @('run', '--rm', '--network', 'none', '--entrypoint', 'python', '--mount', $sourceMount, '--mount', $wheelMount, $ApiBaseline.id, '/src/tools/build-pure-python-wheel.py', '--project-root', '/src/backend', '--output-directory', '/out') | Out-Null
-    Run 'docker' @('run', '--rm', '--network', 'none', '--entrypoint', 'python', '--mount', $sourceMount, '--mount', $wheelMount, $GatewayBaseline.id, '/src/tools/build-pure-python-wheel.py', '--project-root', '/src/gateway', '--output-directory', '/out') | Out-Null
-    $backendWheel = @(Get-ChildItem -LiteralPath $wheelRoot -Filter 'remote_ops_platform_backend-*.whl')
-    $gatewayWheel = @(Get-ChildItem -LiteralPath $wheelRoot -Filter 'remote_ops_guacamole_gateway-*.whl')
-    if ($backendWheel.Count -ne 1 -or $gatewayWheel.Count -ne 1) { throw 'offline wheel generation did not produce exactly one wheel per component' }
-    Copy-Item -LiteralPath $backendWheel[0].FullName -Destination (Join-Path $generated $backendWheel[0].Name)
-    Copy-Item -LiteralPath $gatewayWheel[0].FullName -Destination (Join-Path $generated $gatewayWheel[0].Name)
-    return [ordered]@{ root = $tempRoot; context = $contextRoot }
+        $sourceMount = "type=bind,source=$contextRoot,target=/src,readonly"
+        $wheelMount = "type=bind,source=$wheelRoot,target=/out"
+        Run 'docker' @('run', '--rm', '--network', 'none', '--entrypoint', 'python', '--mount', $sourceMount, '--mount', $wheelMount, $ApiBaseline.id, '/src/tools/build-pure-python-wheel.py', '--project-root', '/src/backend', '--output-directory', '/out') | Out-Null
+        Run 'docker' @('run', '--rm', '--network', 'none', '--entrypoint', 'python', '--mount', $sourceMount, '--mount', $wheelMount, $GatewayBaseline.id, '/src/tools/build-pure-python-wheel.py', '--project-root', '/src/gateway', '--output-directory', '/out') | Out-Null
+        $backendWheel = @(Get-ChildItem -LiteralPath $wheelRoot -Filter 'remote_ops_platform_backend-*.whl')
+        $gatewayWheel = @(Get-ChildItem -LiteralPath $wheelRoot -Filter 'remote_ops_guacamole_gateway-*.whl')
+        if ($backendWheel.Count -ne 1 -or $gatewayWheel.Count -ne 1) { throw 'offline wheel generation did not produce exactly one wheel per component' }
+        Copy-Item -LiteralPath $backendWheel[0].FullName -Destination (Join-Path $generated $backendWheel[0].Name)
+        Copy-Item -LiteralPath $gatewayWheel[0].FullName -Destination (Join-Path $generated $gatewayWheel[0].Name)
+        $ownershipTransferred = $true
+        return [ordered]@{ root = $tempRoot; context = $contextRoot }
+    }
+    finally {
+        if ($contextCreated -and -not $ownershipTransferred) {
+            try {
+                Remove-OwnedOfflineRebaseContext ([string]$frozen.root)
+            }
+            catch {
+                [Console]::WriteLine('BLOCKED_CODE=TEMPORARY_CONTEXT_CLEANUP_FAILED')
+                throw "BLOCKED: offline rebase context cleanup failed: $($_.Exception.Message)"
+            }
+        }
+    }
 }
 
 function Assert-RebasedImage([string]$Image, [System.Collections.IDictionary]$Baseline, [string]$ProjectRoot, [string]$Manifest, [string]$Entrypoint, [string]$Distribution, [string]$RuntimeEnv = '') {
@@ -296,6 +340,7 @@ function New-RebasedImageFromContainer(
     [string]$RuntimeEnvTarget = ''
 ) {
     $container = "remote-ops-p2-003-rebase-$Component-$TransactionId"
+    $containerCreated = $false
     $workspace = "/workspace/$Component"
     $componentRoot = Join-Path $ContextRoot $Component
     $wheel = @(Get-ChildItem -LiteralPath (Join-Path $ContextRoot '.offline-rebase') -Filter $WheelPattern)
@@ -311,6 +356,7 @@ function New-RebasedImageFromContainer(
     }
     try {
         Run 'docker' @('create', '--network', 'none', '--name', $container, '--entrypoint', '/bin/sh', $Baseline.id, '-c', 'while :; do sleep 3600; done') | Out-Null
+        $containerCreated = $true
         Run 'docker' @('start', $container) | Out-Null
         Run 'docker' @('exec', $container, '/bin/sh', '-ceu', 'rm -rf /tmp/remote-ops-rebase && mkdir -p /tmp/remote-ops-rebase/component')
         Run 'docker' @('cp', "$componentRoot/.", "${container}:/tmp/remote-ops-rebase/component")
@@ -366,10 +412,20 @@ rm -rf /tmp/remote-ops-rebase
         Assert-CommittedConfig $StageTarget $Baseline $workspace $EntrypointTarget
     }
     finally {
-        $previousPreference = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try { & docker container rm -f $container *> $null }
-        finally { $ErrorActionPreference = $previousPreference }
+        if ($containerCreated) {
+            $previousPreference = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            $cleanupExitCode = 1
+            try {
+                $cleanupOutput = (& docker container rm -f $container 2>&1 | Out-String).Trim()
+                $cleanupExitCode = $LASTEXITCODE
+            }
+            finally { $ErrorActionPreference = $previousPreference }
+            if ($cleanupExitCode -ne 0) {
+                [Console]::WriteLine('BLOCKED_CODE=REBASE_CONTAINER_CLEANUP_FAILED')
+                throw "BLOCKED: offline rebase container cleanup failed: $container"
+            }
+        }
     }
 }
 
@@ -671,10 +727,6 @@ try {
         Write-Output 'BLOCKED_CODE=OUTPUT_BACKUP_CLEANUP_FAILED'
         throw "BLOCKED: published output is retained for rollback; old output backup cleanup failed: $backupOut"
     }
-    Write-Output 'RESULT: PASS'
-    Write-Output "OUTPUT: $out"
-    Write-Output "SOURCE-COMMIT: $SourceCommit"
-    Write-Output "BUILD-MODE: $buildMode"
 }
 catch {
     $primaryError = $_
@@ -732,8 +784,8 @@ finally {
         [void]$cleanupFailures.Add("OUTPUT_BACKUP_RESTORE_FAILED: ${backupOut}: $($_.Exception.Message)")
     }
     try {
-        if ($null -ne $temporary -and (Test-Path -LiteralPath $temporary.root)) {
-            Remove-Item -LiteralPath $temporary.root -Recurse -Force
+        if ($null -ne $temporary) {
+            Remove-OwnedOfflineRebaseContext ([string]$temporary.root)
         }
     }
     catch {
@@ -759,4 +811,11 @@ finally {
         }
         throw "BLOCKED offline image transaction cleanup failed${primaryMessage}: $($cleanupFailures -join '; ')"
     }
+}
+
+if ($success) {
+    Write-Output 'RESULT: PASS'
+    Write-Output "OUTPUT: $out"
+    Write-Output "SOURCE-COMMIT: $SourceCommit"
+    Write-Output "BUILD-MODE: $buildMode"
 }

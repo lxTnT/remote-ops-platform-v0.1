@@ -83,12 +83,17 @@ directly and validates the final tag, Image ID, `linux/amd64`, revision,
 build mode and archive SHA. No manual `docker tag`, pull or build is allowed.
 Before staging or building, the Windows builder rejects an existing final API,
 Gateway, or optional Frontend tag; it repeats absent/unchanged checks directly
-before publication. Failure cleanup removes only tags and directories owned by
-the current transaction and never re-tags an older image.
+before publication. The per-tag builder lock covers cooperating builders only;
+Docker CLI has no cross-command CAS, so direct external tag/rm races are detected
+by those checks where observable, but no stronger atomic no-clobber guarantee is
+claimed. Failure cleanup removes only tags and directories owned by the current
+transaction and never re-tags an older image.
 In loaded mode, a custom image must expose the final RepoTag; a developer
-daemon may retain only its revision-suffixed source alias, while any other
-alias (including an old release tag) is rejected. A clean company daemon has
-only the final package tag after load.
+daemon may retain at most one exact source alias in the form
+`remote-ops/<component>:source-<full-lowercase-40-character-source-commit>`.
+Any cross-component, same-suffix wrong-prefix, or other alias (including an old
+release tag) is rejected. A clean company daemon has only the final package tag
+after load.
 
 The rewriter intentionally rejects a legacy `manifest.json`-only archive.
 Such an archive is not silently accepted as a successful export; rebuild it
@@ -98,14 +103,15 @@ image-manifest descriptor in `index.json`; the loaded validator accepts that
 form only when its complete config/layer graph and final reference validate.
 Business-image rewrites still require the indexed Docker 29+ form above.
 
-The real archive regression covers the default six-image P2-003 set (API,
-Gateway, MySQL 8.4/8.0, Guacamole and guacd). Set
-`REMOTE_OPS_TEST_INCLUDE_FRONTEND=1` to exercise the optional eight-image set
-including Frontend and nginx. Every archive is graph-validated; business
-archives are loaded one at a time. Official-image native reload is an explicit
-opt-in (`REMOTE_OPS_TEST_NATIVE_LOAD_OFFICIAL=1`) because a local Docker
-resource failure is a BLOCKED result, not evidence of a successful company
-load. The company Docker 29.1.3 load-only check remains pending.
+The real archive regression covers the default eight-image FE-012 set (API,
+Gateway, Frontend, MySQL 8.4/8.0, Guacamole, guacd and nginx). Set
+`REMOTE_OPS_TEST_INCLUDE_FRONTEND=0` only for the historical six-image P2-003
+compatibility path. Every archive is graph-validated; business archives are
+loaded one at a time. Official-image native reload is an explicit opt-in
+(`REMOTE_OPS_TEST_NATIVE_LOAD_OFFICIAL=1`); when it is skipped the test emits
+only `PACKAGE_PENDING`/`COMPANY_PENDING`, never `GREEN_COMPLETE`. A local Docker
+resource failure is a BLOCKED result, not evidence of a successful company load.
+The company Docker 29.1.3 load-only check remains pending.
 
 The default runtime uses internal HTTPS between API and Gateway. The API and
 Gateway certificates must be signed by the CA mounted through read-only files.

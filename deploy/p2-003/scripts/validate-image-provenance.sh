@@ -273,7 +273,7 @@ PY
 }
 
 validate_loaded_image() {
-  local image="$1" archive_path actual_archive_sha actual_id actual_arch actual_os actual_tags actual_tag actual_revision actual_mode actual_baseline_id actual_baseline_revision actual_baseline_reference source_revision_short source_alias_count
+  local image="$1" archive_path actual_archive_sha actual_id actual_arch actual_os actual_tags actual_tag actual_revision actual_mode actual_baseline_id actual_baseline_revision actual_baseline_reference source_alias source_alias_count image_repository
   archive_path="$(dirname "$manifest")/${entry[archive]}"
   [[ -r "$archive_path" ]] || fail "loaded image archive is missing: $image"
   if ! actual_archive_sha="$(sha256sum "$archive_path" | awk '{print $1}')"; then
@@ -288,24 +288,23 @@ validate_loaded_image() {
   [[ "$actual_id" == "${entry[image_id]}" ]] || fail "loaded image ID differs from Manifest: $image"
   [[ "$actual_arch" == amd64 && "$actual_os" == linux ]] || fail "loaded image is not linux/amd64: $image"
   if [[ "$image" == remote-ops/api:* || "$image" == remote-ops/gateway:* || "$image" == remote-ops/frontend:* ]]; then
+    image_repository="${image%%:*}"
     actual_revision="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")"
     actual_mode="$(docker image inspect -f '{{index .Config.Labels "com.remoteops.build.mode"}}' "$image")"
     [[ "$actual_revision" == "$source_commit" ]] || fail "loaded custom image revision differs: $image"
     [[ "$actual_mode" == "${entry[build_mode]}" ]] || fail "loaded custom image build mode differs: $image"
     actual_tags="$(docker image inspect -f '{{range .RepoTags}}{{println .}}{{end}}' "$image")" || fail "loaded image tags unavailable: $image"
     grep -Fqx -- "$image" <<< "$actual_tags" || fail "loaded image final RepoTag is missing: $image"
-    source_revision_short="${actual_revision:0:7}"
+    source_alias="${image_repository}:source-${actual_revision}"
     source_alias_count=0
     while IFS= read -r actual_tag; do
       [[ -n "$actual_tag" ]] || continue
       [[ "$actual_tag" == "$image" ]] && continue
-      # A developer daemon can retain the immutable source tag for this image
-      # while a test loads a distinct target tag. Any other alias, including a
-      # previous/old release tag, is a residual tag and fails closed.
-      if [[ "$actual_tag" != remote-ops/api:* && "$actual_tag" != remote-ops/gateway:* && "$actual_tag" != remote-ops/frontend:* ]]; then
-        fail "loaded image has a residual RepoTag: $image"
-      fi
-      [[ "$actual_tag" == *-"$source_revision_short" ]] || fail "loaded image has a residual RepoTag: $image"
+      # A developer daemon can retain exactly one immutable source alias for
+      # this image while a test loads a distinct target tag. Any other alias,
+      # including a previous/old release tag or a same-suffix wrong-prefix
+      # alias, is a residual tag and fails closed.
+      [[ "$actual_tag" == "$source_alias" ]] || fail "loaded image has a residual RepoTag: $image"
       source_alias_count=$((source_alias_count + 1))
       [[ "$source_alias_count" -le 1 ]] || fail "loaded image has a residual RepoTag: $image"
     done <<< "$actual_tags"
