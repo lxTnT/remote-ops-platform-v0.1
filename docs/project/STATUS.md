@@ -1,9 +1,22 @@
 # 项目状态
 
-更新时间：2026-09-05
-总体状态：Phase 3；FE-012 r1/r2/r3 COMPANY_FAIL / PACKAGE_SUPERSEDED；FE012-10/11 COMPANY_PASS；13C EVIDENCE_RECEIVED；FE012-14 LOCAL_IMPLEMENTATION_COMPLETE / SPEC_REVIEW_PASS / COMPANY_PENDING；FE012-15 LOCAL_IMPLEMENTATION_COMPLETE / SPEC_REVIEW_PASS / COMPANY_PENDING；RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
-当前阶段：FE012-14 与 FE012-15 已完成本机实现及双轴审查；下一步冻结累计候选并准备公司真实栈验证，DEF09 历史失败关联、DEF12 下载入口仍开放；公司验证通过前不得标记正式试用 PASS
+更新时间：2026-09-07
+总体状态：Phase 3；FE-012 r1/r2/r3 COMPANY_FAIL / PACKAGE_SUPERSEDED；FE012-10/11 COMPANY_PASS；13C EVIDENCE_RECEIVED；FE012-14/15 本机实现完成、公司待验证；FE012-16 16B/16C 本机门禁与 Spec/Standards 双轴通过、16A/16D BLOCKED/PENDING；NO_PACKAGE / PACKAGE_PENDING / COMPANY_PENDING / RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
+当前阶段：FE012-16 的 16B Nginx 大请求边界与 16C Docker 29 离线加载/发布链已在主线完成并通过本机回归；16A 真实下载入口与 16D transfer-status 503 仍缺公司真实栈命中证据，不做猜测性生产修复；公司验证通过前不得标记正式试用 PASS
 健康度：黄色（文件传输门禁、下载入口、到期复用接线及发布链/回滚目标仍阻断正式试用 PASS）
+
+## FE-012 v0.9.0-r4：16B/16C 发布链闭环（2026-09-07）
+
+主线冻结候选的最新收口提交为 `fd27a65`（包含 `918335c`、`173a1d9`、`90ea2ab`、
+`fd27a65` 的 16C 所有权/清理/竞争防护）。16B 的 Guacamole 上传请求体边界已通过旧模板
+RED→固定模板 GREEN；16C 的业务 3 镜像与官方 5 镜像在 Docker 29.7.2 上原样 load、归档
+图、immutable ID/RepoTag 绑定和负向矩阵均通过。临时 Docker tag/container 已清零，未生成
+JAR、镜像或 ZIP。
+
+本轮本机门禁（package/static、P2-003D negative、offline rebase/transaction/archive、
+P2 frozen-source、16B Nginx、Python provenance default/official）均 PASS；Spec/Standards
+双轴复审均为 P0/P1/P2=0，可将 16B/16C 标为本机可签。官方 Docker 29.1.3 sidecar 与公司真实栈证据仍为
+`PACKAGE_PENDING / COMPANY_PENDING`，16A/16D 继续 `BLOCKED/PENDING`。
 
 最新证据：浏览器没有 `file,0`，实际 `file,1` 被 `FILE_TRANSFER_GLOBAL_DISABLED` 拒绝。
 跨方向 `end,0` 拦截成立，尚未证明是本次上传失败原因；租约允许上传不等于全局门禁安全。
