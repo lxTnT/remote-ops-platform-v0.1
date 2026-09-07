@@ -24,6 +24,7 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
     private final Set<LeaseTransferSocket> sockets =
             java.util.Collections.newSetFromMap(
                     new ConcurrentHashMap<LeaseTransferSocket, Boolean>());
+    private static volatile Runnable ownershipCheckHookForTesting;
 
     public LeaseTransferProtocol(LeaseDrivePolicy policy,
             LeaseTransferEventBridge eventBridge, String leaseId, String operatorId) {
@@ -125,18 +126,18 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
         return decorated;
     }
 
-    boolean observeClient(LeaseTransferSocket socket, GuacamoleInstruction instruction)
+    synchronized boolean observeClient(LeaseTransferSocket socket, GuacamoleInstruction instruction)
             throws GuacamoleException {
-        requireOwnedSocket(socket);
+        requireOwnedSocket(socket, "CLIENT", instruction);
         boolean forwarded = interpreter.observeClient(socket, instruction);
         if (isOpcode(instruction, "disconnect"))
             recordDisconnect(socket, "CLIENT_DISCONNECT");
         return forwarded;
     }
 
-    boolean observeServer(LeaseTransferSocket socket, GuacamoleInstruction instruction)
+    synchronized boolean observeServer(LeaseTransferSocket socket, GuacamoleInstruction instruction)
             throws GuacamoleException {
-        requireOwnedSocket(socket);
+        requireOwnedSocket(socket, "SERVER", instruction);
         boolean forwarded = interpreter.observeServer(socket, instruction);
         if (isOpcode(instruction, "disconnect"))
             recordDisconnect(socket, "SERVER_DISCONNECT");
@@ -149,10 +150,23 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
      * this ownership check; otherwise an internal cross-lease/cross-generation
      * caller could make this interpreter emit audit state for a foreign socket.
      */
-    private void requireOwnedSocket(LeaseTransferSocket socket)
+    private void requireOwnedSocket(LeaseTransferSocket socket, String direction,
+            GuacamoleInstruction instruction)
             throws GuacamoleException {
-        if (socket == null || !sockets.contains(socket))
+        if (socket == null || !sockets.contains(socket)) {
+            LeaseTransferDiagnostics.emit(diagnostics, direction, instruction, socket,
+                    new GuacamoleException("FILE_TRANSFER_SOCKET_NOT_REGISTERED"), false, false,
+                    connectionGeneration, protocolGeneration, interpreterGeneration,
+                    "REJECTED", "NOT_ATTEMPTED", false);
             throw new GuacamoleException("FILE_TRANSFER_SOCKET_NOT_REGISTERED");
+        }
+        Runnable hook = ownershipCheckHookForTesting;
+        if (hook != null)
+            hook.run();
+    }
+
+    static void setOwnershipCheckHookForTesting(Runnable hook) {
+        ownershipCheckHookForTesting = hook;
     }
 
     void cancelSocket(LeaseTransferSocket socket, String reason) {

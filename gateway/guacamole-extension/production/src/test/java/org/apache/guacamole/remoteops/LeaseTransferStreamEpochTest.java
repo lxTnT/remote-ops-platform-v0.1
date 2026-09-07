@@ -11,6 +11,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.guacamole.GuacamoleException;
 import org.apache.guacamole.io.GuacamoleReader;
 import org.apache.guacamole.io.GuacamoleWriter;
@@ -521,12 +522,23 @@ public final class LeaseTransferStreamEpochTest {
             throws Exception {
         String ownerLeaseId = UUID.randomUUID().toString();
         String foreignLeaseId = UUID.randomUUID().toString();
+        List<LeaseTransferDiagnostics.Event> ownerRejections =
+                Collections.synchronizedList(new ArrayList<LeaseTransferDiagnostics.Event>());
+        LeaseTransferDiagnostics.Sink ownerDiagnostics = new LeaseTransferDiagnostics.Sink() {
+            @Override
+            public void rejected(LeaseTransferDiagnostics.Event event) {
+                ownerRejections.add(event);
+            }
+        };
         LeaseTransferProtocol owner = new LeaseTransferProtocol(
                 new LeaseDrivePolicy(true, true,
                         LeaseDrivePolicy.DEFAULT_DRIVE_NAME, DRIVE_PATH, true),
                 new LeaseTransferEventBridge((context, kind, byteCount, reasonCode) -> {
                     Assert.fail("foreign protocol socket must not emit audit events");
-                }), ownerLeaseId, "operator-redacted");
+                }), ownerLeaseId, "operator-redacted", System::nanoTime,
+                LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
+                LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
+                ownerDiagnostics, null, null);
         LeaseTransferProtocol foreign = new LeaseTransferProtocol(
                 new LeaseDrivePolicy(true, true,
                         LeaseDrivePolicy.DEFAULT_DRIVE_NAME, DRIVE_PATH, true),
@@ -549,11 +561,91 @@ public final class LeaseTransferStreamEpochTest {
                 Assert.assertEquals("FILE_TRANSFER_SOCKET_NOT_REGISTERED",
                         expected.getMessage());
             }
+            Assert.assertEquals(1, ownerRejections.size());
+            LeaseTransferDiagnostics.Event rejection = ownerRejections.get(0);
+            Assert.assertEquals("REJECTION", rejection.getEventType());
+            Assert.assertEquals("FILE_TRANSFER_SOCKET_NOT_REGISTERED",
+                    rejection.getErrorCode());
+            Assert.assertEquals("FILE_TRANSFER_SOCKET_NOT_REGISTERED", rejection.getReason());
+            Assert.assertEquals("REJECTED", rejection.getAdmissionResult());
+            Assert.assertEquals("NOT_ATTEMPTED", rejection.getBridgeResult());
             Assert.assertEquals(0, owner.activeTransferCount());
             Assert.assertEquals(0, foreign.activeTransferCount());
             Assert.assertTrue(socket.isOpen());
         }
         finally {
+            if (socket != null && socket.isOpen())
+                socket.close();
+            LeaseTransferRegistry.setTransfersEnabled(true);
+        }
+    }
+
+    @Test
+    public void closeCannotRaceOwnedSocketCheck() throws Exception {
+        String leaseId = UUID.randomUUID().toString();
+        LeaseTransferProtocol protocol = new LeaseTransferProtocol(
+                new LeaseDrivePolicy(true, true,
+                        LeaseDrivePolicy.DEFAULT_DRIVE_NAME, DRIVE_PATH, true),
+                new LeaseTransferEventBridge((context, kind, byteCount, reasonCode) -> {
+                }), leaseId, "operator-redacted");
+        LeaseTransferSocket socket = null;
+        CountDownLatch ownershipChecked = new CountDownLatch(1);
+        CountDownLatch releaseOwnership = new CountDownLatch(1);
+        CountDownLatch closeFinished = new CountDownLatch(1);
+        AtomicReference<Throwable> failure = new AtomicReference<Throwable>();
+        LeaseTransferRegistry.setTransfersEnabled(true);
+        LeaseTransferRegistry.initializeLease(leaseId, true);
+        LeaseTransferProtocol.setOwnershipCheckHookForTesting(() -> {
+            ownershipChecked.countDown();
+            try {
+                if (!releaseOwnership.await(2L, TimeUnit.SECONDS))
+                    throw new AssertionError("ownership hook was not released");
+            }
+            catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError("ownership hook was interrupted", exception);
+            }
+        });
+        try {
+            socket = (LeaseTransferSocket) protocol.decorate(new MemorySocket());
+            LeaseTransferSocket ownedSocket = socket;
+            Thread observer = new Thread(() -> {
+                try {
+                    protocol.observeServer(ownedSocket,
+                            new GuacamoleInstruction("file", "0", "text/plain",
+                                    "race.txt"));
+                }
+                catch (Throwable exception) {
+                    failure.set(exception);
+                }
+            });
+            Thread closer = new Thread(() -> {
+                try {
+                    ownedSocket.close();
+                }
+                catch (Throwable exception) {
+                    failure.set(exception);
+                }
+                finally {
+                    closeFinished.countDown();
+                }
+            });
+            observer.start();
+            Assert.assertTrue(ownershipChecked.await(2L, TimeUnit.SECONDS));
+            closer.start();
+            Assert.assertFalse("close must wait for the owned observation",
+                    closeFinished.await(200L, TimeUnit.MILLISECONDS));
+            releaseOwnership.countDown();
+            observer.join(2000L);
+            closer.join(2000L);
+            Assert.assertFalse(observer.isAlive());
+            Assert.assertFalse(closer.isAlive());
+            Assert.assertNull(failure.get());
+            Assert.assertEquals(0, protocol.activeTransferCount());
+        }
+        finally {
+            releaseOwnership.countDown();
+            LeaseTransferProtocol.setOwnershipCheckHookForTesting(null);
             if (socket != null && socket.isOpen())
                 socket.close();
             LeaseTransferRegistry.setTransfersEnabled(true);
