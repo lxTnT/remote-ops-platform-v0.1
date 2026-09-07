@@ -1,6 +1,11 @@
 package org.apache.guacamole.remoteops;
 
 import java.time.Instant;
+import java.time.Clock;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.UUID;
 import java.util.concurrent.Executors;
@@ -13,6 +18,58 @@ import org.junit.Test;
 
 /** Monotonic and lease-scoped status-fence regression tests. */
 public final class LeaseTransferStatusMonitorTest {
+
+    @Test
+    public void controlledDiagnosticsCorrelateFailureAndRecoveryWithoutRawLease() throws Exception {
+        String lease = "00000000-0000-0000-0000-000000000123";
+        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
+        AtomicInteger polls = new AtomicInteger();
+        CountDownLatch recovered = new CountDownLatch(1);
+        RecordingDiagnosticSink recorded = new RecordingDiagnosticSink();
+        LeaseTransferDiagnostics.Sink diagnostics = LeaseTransferDiagnostics.controlled(
+                recorded, 16, () -> 1000L, lease);
+        Instant now = Instant.parse("2026-09-07T00:00:00Z");
+        LeaseTransferRegistry.setTransfersEnabled(true);
+        LeaseTransferRegistry.initializeLease(lease, true);
+        LeaseTransferStatusMonitor monitor = new LeaseTransferStatusMonitor(
+                lease,
+                () -> {
+                    if (polls.incrementAndGet() == 1)
+                        throw new IllegalStateException("fictional-secret-host.example");
+                    recovered.countDown();
+                    return status(false, nextGlobalVersion(), true, now, "GLOBAL");
+                },
+                executor,
+                1L,
+                Clock.fixed(now, ZoneOffset.UTC),
+                diagnostics);
+        try {
+            monitor.start();
+            Assert.assertTrue(recovered.await(5L, TimeUnit.SECONDS));
+            Assert.assertTrue(recorded.awaitStatus("SUCCESS", "TRANSFER_STATUS_HEALTHY", 5L));
+            LeaseTransferDiagnostics.awaitIdle(diagnostics);
+            List<LeaseTransferDiagnostics.Event> events = recorded.snapshot();
+            Assert.assertTrue(hasStatusEvent(events, "FAILED", "TRANSFER_STATUS_UNAVAILABLE"));
+            Assert.assertTrue(hasStatusEvent(events, "SUCCESS", "TRANSFER_STATUS_HEALTHY"));
+            Assert.assertEquals(1, countStatusEvents(events, "FAILED",
+                    "TRANSFER_STATUS_UNAVAILABLE"));
+            Assert.assertEquals(1, countStatusEvents(events, "SUCCESS",
+                    "TRANSFER_STATUS_HEALTHY"));
+            for (LeaseTransferDiagnostics.Event event : events) {
+                Assert.assertFalse(event.toString().contains(lease));
+                Assert.assertFalse(event.toString().contains("fictional-secret-host.example"));
+                Assert.assertTrue(event.getConnectionGeneration().matches("[0-9a-f]{16}"));
+                Assert.assertEquals(LeaseTransferDiagnostics.generationDigest(lease),
+                        event.getProtocolGeneration());
+            }
+        }
+        finally {
+            monitor.close();
+            LeaseTransferDiagnostics.close(diagnostics);
+            LeaseTransferRegistry.setTransfersEnabled(true);
+            executor.shutdownNow();
+        }
+    }
 
     @Test
     public void olderEnabledSnapshotCannotReopenAfterNewerDisabledSnapshot() {
@@ -572,5 +629,54 @@ public final class LeaseTransferStatusMonitorTest {
                 return lease;
             }
         };
+    }
+
+    private static boolean hasStatusEvent(List<LeaseTransferDiagnostics.Event> events,
+            String result, String reason) {
+        return countStatusEvents(events, result, reason) > 0;
+    }
+
+    private static int countStatusEvents(List<LeaseTransferDiagnostics.Event> events,
+            String result, String reason) {
+        int count = 0;
+        for (LeaseTransferDiagnostics.Event event : events) {
+            if ("STATUS_POLL".equals(event.getEventType())
+                    && result.equals(event.getResult())
+                    && reason.equals(event.getReason()))
+                count++;
+        }
+        return count;
+    }
+
+    private static final class RecordingDiagnosticSink implements LeaseTransferDiagnostics.Sink {
+        private final List<LeaseTransferDiagnostics.Event> events =
+                Collections.synchronizedList(new ArrayList<LeaseTransferDiagnostics.Event>());
+
+        @Override
+        public void rejected(LeaseTransferDiagnostics.Event event) {
+            events.add(event);
+        }
+
+        @Override
+        public void event(LeaseTransferDiagnostics.Event event) {
+            events.add(event);
+        }
+
+        private List<LeaseTransferDiagnostics.Event> snapshot() {
+            synchronized (events) {
+                return new ArrayList<LeaseTransferDiagnostics.Event>(events);
+            }
+        }
+
+        private boolean awaitStatus(String result, String reason, long timeoutSeconds) {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds);
+            do {
+                if (hasStatusEvent(snapshot(), result, reason))
+                    return true;
+                Thread.yield();
+            }
+            while (System.nanoTime() < deadline);
+            return false;
+        }
     }
 }

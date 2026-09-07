@@ -1,8 +1,8 @@
 # 项目状态
 
 更新时间：2026-09-07
-总体状态：Phase 3；FE-012 r1/r2/r3 COMPANY_FAIL / PACKAGE_SUPERSEDED；FE012-10/11 COMPANY_PASS；13C EVIDENCE_RECEIVED；FE012-14/15 本机实现完成、公司待验证；FE012-16 16B/16C 本机门禁与 Spec/Standards 双轴通过、16A/16D BLOCKED/PENDING；NO_PACKAGE / PACKAGE_PENDING / COMPANY_PENDING / RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
-当前阶段：FE012-16 的 16B Nginx 大请求边界与 16C Docker 29 离线加载/发布链已在主线完成并通过本机回归；16A 真实下载入口与 16D transfer-status 503 仍缺公司真实栈命中证据，不做猜测性生产修复；公司验证通过前不得标记正式试用 PASS
+总体状态：Phase 3；FE-012 r1/r2/r3 COMPANY_FAIL / PACKAGE_SUPERSEDED；FE012-10/11 COMPANY_PASS；13C EVIDENCE_RECEIVED；FE012-14/15 本机实现完成、公司待验证；FE012-16 16B/16C 本机门禁与 Spec/Standards 双轴通过、16A/16D BLOCKED/PENDING；FE012-17 诊断候选本机门禁与双轴复审通过、公司待执行；NO_PACKAGE / PACKAGE_PENDING / COMPANY_PENDING / RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
+当前阶段：FE012-17 已完成 16A/16D 定向诊断候选的本机实现、脱敏合同、隔离运行时负向矩阵和双轴复审；仅允许生成 `DIAGNOSTIC_ONLY / NOT_RELEASE` 候选，等待公司按同一租约采集真实证据。不得在公司证据前猜测性修复，也不得提前生成 16C Docker 29.1.3 native-load sidecar 或正式交付包
 健康度：黄色（文件传输门禁、下载入口、到期复用接线及发布链/回滚目标仍阻断正式试用 PASS）
 
 ## FE-012 v0.9.0-r4：16B/16C 发布链闭环（2026-09-07）
@@ -672,3 +672,17 @@ FE012-14 覆盖 transfer-status 暂时失败恢复、旧 monitor 代次/取消�
 覆盖或复用。下一步须先把本分支快进合入本地 `main`，在冻结 SHA 上重建生产 JAR 与八项 linux/amd64 镜像，
 再生成并验证唯一 r4 ZIP。公司真实 PVE/Windows/RDPDR、文件传输、审计、清理、到期复用和 rollback/redeploy
 仍为 `COMPANY_PENDING / ROLLBACK_TARGET_BLOCKED`，未取得脱敏现场证据前不得标记正式试用 PASS。
+
+## FE-012-17 16A/16D 公司定向诊断候选（2026-09-07）
+
+FE-012-17 已完成定向诊断候选实现：16A 绑定 guacd 实际 UID/GID、唯一可写 transfer volume、租约与
+`Download` realpath/数值权限和精确清理探针；16D 增加默认关闭、状态转换有界、脱敏的 Java
+`STATUS_POLL` 事件，并提供 2 秒、60～600 秒、同租约、Gateway→API/Java/Guacamole 分层时间线观察器。
+候选构建器固定 clean HEAD、JAR Manifest source commit、LF/BOM、Manifest/SHA 和 ZIP 解包回读校验，
+输出仅放在 ignored `evidence/local-only/diagnostic-candidates/fe012-16ad/`。
+
+本机 Java `175/0/0/0`、PowerShell 合同与 AST、Git Bash 语法、Docker `bash:5.2` 负向运行矩阵和
+`git diff --check` 均 PASS；Spec/Standards 双轴复审均为 P0/P1/P2/P3=0。此状态只表示诊断物料可交给
+公司执行，不代表 16A/16D 缺陷已修复或公司 PASS。下一步按 FE-012-17 手册先取得同一租约的 16A/16D
+最小脱敏证据，再分别建立 RED 和单变量修复；最终源码冻结后才获取 16C Docker 29.1.3 native-load
+sidecar，随后另建正式发布冻结任务。

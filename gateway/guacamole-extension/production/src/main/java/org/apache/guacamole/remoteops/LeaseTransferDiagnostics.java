@@ -60,7 +60,9 @@ final class LeaseTransferDiagnostics {
             "STREAM_REUSED", "TERMINAL_CAPACITY", "TERMINAL_REPLACED", "TRANSFER_BLOCKED",
             "TRANSFER_CANCELLED", "TRANSFER_COMPLETE_AUDIT_FAILED", "TRANSFER_COMPLETED",
             "TRANSFER_FAIL_AUDIT_FAILED", "TRANSFER_START_AUDIT_FAILED", "TRANSFER_STARTED",
-            "TUNNEL_CLOSED", "TUNNEL_DISCONNECTED", "TTL", "UNKNOWN");
+            "TRANSFER_STATUS_HEALTHY", "TRANSFER_STATUS_STALE",
+            "TRANSFER_STATUS_UNAVAILABLE", "TUNNEL_CLOSED", "TUNNEL_DISCONNECTED", "TTL",
+            "UNKNOWN");
     private static volatile BoundedSink DEFAULT_ENABLED;
     private static final Sink DISABLED = new Sink() {
         @Override
@@ -252,6 +254,16 @@ final class LeaseTransferDiagnostics {
                 "NONE", safeReason(reason),
                 "FILE", relativeMillis(sink), false, false, "UNKNOWN", "NOT_ATTEMPTED",
                 false, true));
+    }
+
+    /** Record one bounded status-poll outcome without request or endpoint data. */
+    static void statusPoll(Sink sink, String monitorGeneration, String leaseDigest,
+            String result, String reason) {
+        emitEvent(sink, new Event("STATUS_POLL", safeResult(result), "CONNECTION", "NONE",
+                "UNKNOWN", "diagnostic", "UNKNOWN", "UNKNOWN",
+                safeGeneration(monitorGeneration), safeGeneration(leaseDigest), "UNKNOWN",
+                safeReason(reason), safeReason(reason), "UNKNOWN", relativeMillis(sink),
+                false, false, "UNKNOWN", "NOT_ATTEMPTED", false, false));
     }
 
     static void emit(Sink sink, String direction, GuacamoleInstruction instruction,

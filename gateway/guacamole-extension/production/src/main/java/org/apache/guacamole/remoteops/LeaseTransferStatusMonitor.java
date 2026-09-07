@@ -31,17 +31,20 @@ final class LeaseTransferStatusMonitor implements AutoCloseable {
     private final ScheduledExecutorService executor;
     private final long intervalMillis;
     private final Clock clock;
+    private final LeaseTransferDiagnostics.Sink diagnostics;
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final Object lifecycleLock = new Object();
     private boolean started;
     private long monitorGeneration;
+    private String lastDiagnosticResult;
+    private String lastDiagnosticReason;
     private volatile ScheduledFuture<?> future;
 
     LeaseTransferStatusMonitor(String leaseId, ExtensionGateway gateway,
             String ticket, String browserSession, ScheduledExecutorService executor,
             long intervalMillis) {
         this(leaseId, new GatewayStatusSource(gateway, ticket, browserSession), executor,
-                intervalMillis);
+                intervalMillis, Clock.systemUTC(), LeaseTransferDiagnostics.defaultSink(leaseId));
     }
 
     LeaseTransferStatusMonitor(String leaseId, StatusSource source,
@@ -51,14 +54,22 @@ final class LeaseTransferStatusMonitor implements AutoCloseable {
 
     LeaseTransferStatusMonitor(String leaseId, StatusSource source,
             ScheduledExecutorService executor, long intervalMillis, Clock clock) {
+        this(leaseId, source, executor, intervalMillis, clock,
+                LeaseTransferDiagnostics.defaultSink(leaseId));
+    }
+
+    LeaseTransferStatusMonitor(String leaseId, StatusSource source,
+            ScheduledExecutorService executor, long intervalMillis, Clock clock,
+            LeaseTransferDiagnostics.Sink diagnostics) {
         if (leaseId == null || leaseId.trim().isEmpty() || source == null || executor == null
-                || intervalMillis <= 0 || clock == null)
+                || intervalMillis <= 0 || clock == null || diagnostics == null)
             throw new IllegalArgumentException("transfer status monitor configuration is invalid");
         this.leaseId = leaseId;
         this.source = source;
         this.executor = executor;
         this.intervalMillis = intervalMillis;
         this.clock = clock;
+        this.diagnostics = diagnostics;
     }
 
     void start() {
@@ -111,6 +122,7 @@ final class LeaseTransferStatusMonitor implements AutoCloseable {
                     return;
                 LeaseTransferRegistry.applyTransferStatus(
                         leaseId, status, monitorGeneration);
+                emitStatusTransition("SUCCESS", "TRANSFER_STATUS_HEALTHY");
             }
         }
         catch (Exception failure) {
@@ -124,8 +136,24 @@ final class LeaseTransferStatusMonitor implements AutoCloseable {
                 return;
             LeaseTransferRegistry.markStatusUnavailable(
                     leaseId, monitorGeneration, reason, clock.instant());
+            emitStatusTransition("FAILED", reason);
             LOGGER.warn("REMOTE_OPS_TRANSFER_STATUS_FAILED reason={}", reason);
         }
+    }
+
+    /** Emit only state transitions so a long outage cannot exhaust diagnostics capacity. */
+    private void emitStatusTransition(String result, String reason) {
+        if (result.equals(lastDiagnosticResult) && reason.equals(lastDiagnosticReason))
+            return;
+        lastDiagnosticResult = result;
+        lastDiagnosticReason = reason;
+        LeaseTransferDiagnostics.statusPoll(diagnostics, generationDigest(),
+                LeaseTransferDiagnostics.generationDigest(leaseId), result, reason);
+    }
+
+    private String generationDigest() {
+        return LeaseTransferDiagnostics.generationDigest(
+                leaseId + ":" + Long.toString(monitorGeneration));
     }
 
     private static boolean fresh(TransferStatus status, Clock clock) {
