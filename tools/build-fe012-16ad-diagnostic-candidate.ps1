@@ -24,7 +24,7 @@ if ($LASTEXITCODE -ne 0) { throw 'pinned Maven image is not available locally; p
     --mount "type=bind,source=$repoRoot,target=/workspace" `
     --mount "type=volume,source=$mavenCacheVolume,target=/root/.m2" `
     -w /workspace/gateway/guacamole-extension/production $mavenImage `
-    mvn -B -q "-Dremoteops.sourceCommit=$sourceCommit" -Djar.forceCreation=true clean test package
+    mvn -B -q "-Dremoteops.sourceCommit=$sourceCommit" "-Djar.forceCreation=true" clean test package
 if ($LASTEXITCODE -ne 0) { throw 'diagnostic extension build failed' }
 
 $jar = Join-Path $repoRoot 'gateway\guacamole-extension\production\target\remote-ops-guacamole-extension-0.1.0.jar'
