@@ -497,6 +497,16 @@ public final class LeaseTransferStreamEpochTest {
                     new GuacamoleInstruction("file", "0", "text/plain",
                             "menu-download.txt")));
             Assert.assertEquals(1, protocol.activeTransferCount());
+            Assert.assertFalse("the same stream cannot reverse direction while active",
+                    protocol.observeClient(socket,
+                            new GuacamoleInstruction("file", "0", "text/plain",
+                                    "menu-upload.txt")));
+            GuacamoleInstruction reverseAbort = socket.pollQueuedAbort();
+            Assert.assertNotNull(reverseAbort);
+            Assert.assertEquals("ack", reverseAbort.getOpcode());
+            Assert.assertEquals("FILE_TRANSFER_STREAM_BUSY", reverseAbort.getArgs().get(1));
+            Assert.assertEquals("1", reverseAbort.getArgs().get(2));
+            Assert.assertEquals(1, protocol.activeTransferCount());
             Assert.assertTrue(protocol.observeClient(socket,
                     new GuacamoleInstruction("ack", "0", "ready", "0")));
             Assert.assertTrue(protocol.observeServer(socket,
@@ -508,6 +518,65 @@ public final class LeaseTransferStreamEpochTest {
                     LeaseTransferEventBridge.EventKind.START,
                     LeaseTransferEventBridge.EventKind.COMPLETE), eventKinds);
             Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertTrue(socket.isOpen());
+        }
+        finally {
+            if (socket != null && socket.isOpen())
+                socket.close();
+            LeaseTransferRegistry.setTransfersEnabled(true);
+        }
+    }
+
+    @Test
+    public void companySharedDriveClientFileSequenceUsesDecoratedReaderAndWriter()
+            throws Exception {
+        String leaseId = UUID.randomUUID().toString();
+        List<LeaseTransferEventBridge.EventKind> eventKinds =
+                Collections.synchronizedList(
+                        new ArrayList<LeaseTransferEventBridge.EventKind>());
+        LeaseTransferProtocol protocol = new LeaseTransferProtocol(
+                new LeaseDrivePolicy(true, true,
+                        LeaseDrivePolicy.DEFAULT_DRIVE_NAME, DRIVE_PATH, true),
+                new LeaseTransferEventBridge((context, kind, byteCount, reasonCode) ->
+                        eventKinds.add(kind)), leaseId, "operator-redacted");
+        MemorySocket raw = new MemorySocket(
+                new GuacamoleInstruction("body", "index-object", "0",
+                        FILESYSTEM_INDEX_MIME, "/"),
+                new GuacamoleInstruction("blob", "0", "e30="),
+                new GuacamoleInstruction("end", "0"),
+                new GuacamoleInstruction("ack", "0", "upload-ready", "0"));
+        LeaseTransferSocket socket = null;
+        LeaseTransferRegistry.setTransfersEnabled(true);
+        LeaseTransferRegistry.initializeLease(leaseId, true);
+        try {
+            socket = (LeaseTransferSocket) protocol.decorate(raw);
+            GuacamoleReader reader = socket.getReader();
+            GuacamoleWriter writer = socket.getWriter();
+
+            // Reproduce the captured company order through the production
+            // decorator seams: server metadata, client ACK, server metadata
+            // payload/end, then client file/blob/end on stream zero and the
+            // server completion ACK.
+            Assert.assertEquals("body", reader.readInstruction().getOpcode());
+            writer.writeInstruction(new GuacamoleInstruction(
+                    "ack", "0", "index-ready", "0"));
+            Assert.assertEquals("blob", reader.readInstruction().getOpcode());
+            Assert.assertEquals("end", reader.readInstruction().getOpcode());
+            writer.writeInstruction(new GuacamoleInstruction(
+                    "file", "0", "text/plain", "menu-upload.txt"));
+            writer.writeInstruction(new GuacamoleInstruction(
+                    "blob", "0", "aGk="));
+            writer.writeInstruction(new GuacamoleInstruction(
+                    "end", "0"));
+            Assert.assertEquals(1, protocol.activeTransferCount());
+            Assert.assertEquals("ack", reader.readInstruction().getOpcode());
+
+            Assert.assertEquals(Arrays.asList(
+                    LeaseTransferEventBridge.EventKind.START,
+                    LeaseTransferEventBridge.EventKind.COMPLETE), eventKinds);
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertTrue(raw.containsInstruction("file", "0"));
+            Assert.assertTrue(raw.containsInstruction("end", "0"));
             Assert.assertTrue(socket.isOpen());
         }
         finally {

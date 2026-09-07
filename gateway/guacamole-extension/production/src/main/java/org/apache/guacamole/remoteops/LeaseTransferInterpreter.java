@@ -233,7 +233,8 @@ final class LeaseTransferInterpreter {
             requireArgumentsExact(args, 3, "ack");
             String stream = streamId(args.get(0));
             int status = parseStatus(args.get(2), "ack code");
-            if (hasBlockingTransferTerminal(socket, stream)
+            if (hasBlockingTransferTerminal(socket, stream,
+                    LeaseTransferEventBridge.Direction.DOWNLOAD)
                     && !hasMetadata(socket, stream)) {
                 emitLateStreamDiagnostic("CLIENT", socket, instruction);
                 return false;
@@ -347,7 +348,8 @@ final class LeaseTransferInterpreter {
             requireArgumentsExact(args, 3, "ack");
             String stream = streamId(args.get(0));
             int status = parseStatus(args.get(2), "ack code");
-            if (hasBlockingTransferTerminal(socket, stream)
+            if (hasBlockingTransferTerminal(socket, stream,
+                    LeaseTransferEventBridge.Direction.UPLOAD)
                     && !hasMetadata(socket, stream)) {
                 emitLateStreamDiagnostic("SERVER", socket, instruction);
                 return false;
@@ -394,7 +396,7 @@ final class LeaseTransferInterpreter {
             int status = parseStatus(args.get(2), "error code");
             LeaseTransferEventBridge.Direction transferDirection =
                     transferDirection(protocolDirection);
-            if (hasBlockingTransferTerminal(socket, stream)
+            if (hasBlockingTransferTerminal(socket, stream, transferDirection)
                     && !hasMetadata(socket, stream)) {
                 emitLateStreamDiagnostic(protocolDirection, socket,
                         new GuacamoleInstruction("error", args.get(0), args.get(1), args.get(2)));
@@ -825,6 +827,15 @@ final class LeaseTransferInterpreter {
                             "FILE_TRANSFER_STREAM_BUSY");
                     return false;
                 }
+                LeaseTransferEventBridge.Direction opposite =
+                        direction == LeaseTransferEventBridge.Direction.UPLOAD
+                        ? LeaseTransferEventBridge.Direction.DOWNLOAD
+                        : LeaseTransferEventBridge.Direction.UPLOAD;
+                if (hasTransfer(socket, opposite, stream)) {
+                    rejectTransfer(socket, protocolDirection, direction, stream, opcode,
+                            "FILE_TRANSFER_STREAM_BUSY");
+                    return false;
+                }
                 if (hasDirection(direction)) {
                     rejectTransfer(socket, protocolDirection, direction, stream, opcode,
                             "FILE_TRANSFER_DIRECTION_BUSY");
@@ -1224,19 +1235,6 @@ final class LeaseTransferInterpreter {
         TransferTerminal terminal = transferTerminals.get(
                 new TransferTerminalKey(socket, direction, stream));
         return terminal != null && terminal.outcome == TransferTerminalOutcome.BLOCKED;
-    }
-
-    /** Preserve the pre-diagnostic any-direction blocking-terminal rule. */
-    private boolean hasBlockingTransferTerminal(LeaseTransferSocket socket, String stream) {
-        purgeExpiredTransferTerminals();
-        for (Map.Entry<TransferTerminalKey, TransferTerminal> entry
-                : transferTerminals.entrySet()) {
-            TransferTerminalKey key = entry.getKey();
-            if (key.socket == socket && key.stream.equals(stream)
-                    && entry.getValue().outcome == TransferTerminalOutcome.BLOCKED)
-                return true;
-        }
-        return false;
     }
 
     private void rememberTransferTerminal(TransferState state) {

@@ -131,7 +131,7 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
         requireOwnedSocket(socket, "CLIENT", instruction);
         boolean forwarded = interpreter.observeClient(socket, instruction);
         if (isOpcode(instruction, "disconnect"))
-            recordDisconnect(socket, "CLIENT_DISCONNECT");
+            retireSocket(socket, "CLIENT_DISCONNECT");
         return forwarded;
     }
 
@@ -140,7 +140,7 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
         requireOwnedSocket(socket, "SERVER", instruction);
         boolean forwarded = interpreter.observeServer(socket, instruction);
         if (isOpcode(instruction, "disconnect"))
-            recordDisconnect(socket, "SERVER_DISCONNECT");
+            retireSocket(socket, "SERVER_DISCONNECT");
         return forwarded;
     }
 
@@ -191,15 +191,25 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
             interpreter.closeSocket(socket);
         }
         finally {
-            if (sockets.remove(socket)) {
-                recordDisconnect(socket, source);
-                LeaseTransferRegistry.unregister(socket);
-                if (sockets.isEmpty()) {
-                    if (statusMonitor != null)
-                        statusMonitor.close();
-                    LeaseTransferRegistry.retireActivitySource(this);
-                }
-            }
+            retireSocket(socket, source);
+        }
+    }
+
+    /**
+     * Retire this decorator generation without closing its underlying RDP
+     * socket. A protocol-level disconnect may arrive before the wrapper's
+     * close callback, so subsequent frames must fail the ownership check
+     * instead of entering a freshly-cleared interpreter state.
+     */
+    private void retireSocket(LeaseTransferSocket socket, String source) {
+        if (socket == null || !sockets.remove(socket))
+            return;
+        recordDisconnect(socket, source);
+        LeaseTransferRegistry.unregister(socket);
+        if (sockets.isEmpty()) {
+            if (statusMonitor != null)
+                statusMonitor.close();
+            LeaseTransferRegistry.retireActivitySource(this);
         }
     }
 

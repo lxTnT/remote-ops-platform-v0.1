@@ -98,6 +98,21 @@ public final class LeaseTransferDefectRegressionTest {
             Assert.assertEquals(1, protocol.activeTransferCount());
             Assert.assertTrue(protocol.observeServer(first,
                     new GuacamoleInstruction("disconnect")));
+            try {
+                protocol.observeClient(first,
+                        new GuacamoleInstruction("file", "9", "text/plain",
+                                "late.txt"));
+                Assert.fail("frames after protocol disconnect must be rejected");
+            }
+            catch (GuacamoleException expected) {
+                Assert.assertEquals("FILE_TRANSFER_SOCKET_NOT_REGISTERED",
+                        expected.getMessage());
+            }
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertTrue("disconnect retirement must not close RDP",
+                    firstRaw.isOpen());
+            Assert.assertTrue("late frame rejection must be audited",
+                    diagnostics.hasError("FILE_TRANSFER_SOCKET_NOT_REGISTERED"));
 
             // Two short-window reconnect attempts witness that the stale
             // generation cannot reserve the UPLOAD direction forever.
