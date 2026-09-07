@@ -766,6 +766,12 @@ public final class LeaseTransferStreamEpochTest {
         private final GuacamoleWriter writer = new MemoryWriter(writes);
         private volatile boolean open = true;
 
+        private MemorySocket(GuacamoleInstruction... initialReads) {
+            if (initialReads != null)
+                for (GuacamoleInstruction instruction : initialReads)
+                    reads.add(instruction);
+        }
+
         @Override
         public String getProtocol() {
             return "rdp";
