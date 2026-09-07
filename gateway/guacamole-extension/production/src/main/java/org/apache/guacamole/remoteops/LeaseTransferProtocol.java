@@ -127,6 +127,7 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
 
     boolean observeClient(LeaseTransferSocket socket, GuacamoleInstruction instruction)
             throws GuacamoleException {
+        requireOwnedSocket(socket);
         boolean forwarded = interpreter.observeClient(socket, instruction);
         if (isOpcode(instruction, "disconnect"))
             recordDisconnect(socket, "CLIENT_DISCONNECT");
@@ -135,10 +136,23 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
 
     boolean observeServer(LeaseTransferSocket socket, GuacamoleInstruction instruction)
             throws GuacamoleException {
+        requireOwnedSocket(socket);
         boolean forwarded = interpreter.observeServer(socket, instruction);
         if (isOpcode(instruction, "disconnect"))
             recordDisconnect(socket, "SERVER_DISCONNECT");
         return forwarded;
+    }
+
+    /**
+     * Keep the protocol interpreter bound to the socket generation that this
+     * protocol instance decorated.  A stream number is meaningful only after
+     * this ownership check; otherwise an internal cross-lease/cross-generation
+     * caller could make this interpreter emit audit state for a foreign socket.
+     */
+    private void requireOwnedSocket(LeaseTransferSocket socket)
+            throws GuacamoleException {
+        if (socket == null || !sockets.contains(socket))
+            throw new GuacamoleException("FILE_TRANSFER_SOCKET_NOT_REGISTERED");
     }
 
     void cancelSocket(LeaseTransferSocket socket, String reason) {

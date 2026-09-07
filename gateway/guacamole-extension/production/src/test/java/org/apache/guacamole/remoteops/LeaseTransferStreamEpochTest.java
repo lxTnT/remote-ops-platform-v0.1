@@ -461,6 +461,105 @@ public final class LeaseTransferStreamEpochTest {
         }
     }
 
+    @Test
+    public void companySharedDriveSequenceKeepsSameStreamDownloadAlive()
+            throws Exception {
+        String leaseId = UUID.randomUUID().toString();
+        List<LeaseTransferEventBridge.EventKind> eventKinds =
+                Collections.synchronizedList(
+                        new ArrayList<LeaseTransferEventBridge.EventKind>());
+        LeaseTransferProtocol protocol = new LeaseTransferProtocol(
+                new LeaseDrivePolicy(true, true,
+                        LeaseDrivePolicy.DEFAULT_DRIVE_NAME, DRIVE_PATH, true),
+                new LeaseTransferEventBridge((context, kind, byteCount, reasonCode) ->
+                        eventKinds.add(kind)), leaseId, "operator-redacted");
+        LeaseTransferSocket socket = null;
+        LeaseTransferRegistry.setTransfersEnabled(true);
+        LeaseTransferRegistry.initializeLease(leaseId, true);
+        try {
+            socket = (LeaseTransferSocket) protocol.decorate(new MemorySocket());
+
+            // Company capture order: server filesystem metadata, browser ACK,
+            // metadata bytes/end, then a real file on the same stream number.
+            Assert.assertTrue(protocol.observeServer(socket,
+                    new GuacamoleInstruction("body", "index-object", "0",
+                            FILESYSTEM_INDEX_MIME, "/")));
+            Assert.assertTrue(protocol.observeClient(socket,
+                    new GuacamoleInstruction("ack", "0", "index-ready", "0")));
+            Assert.assertTrue(protocol.observeServer(socket,
+                    new GuacamoleInstruction("blob", "0", "e30=")));
+            Assert.assertTrue(protocol.observeServer(socket,
+                    new GuacamoleInstruction("end", "0")));
+            Assert.assertEquals(0, protocol.activeTransferCount());
+
+            Assert.assertTrue(protocol.observeServer(socket,
+                    new GuacamoleInstruction("file", "0", "text/plain",
+                            "menu-download.txt")));
+            Assert.assertEquals(1, protocol.activeTransferCount());
+            Assert.assertTrue(protocol.observeClient(socket,
+                    new GuacamoleInstruction("ack", "0", "ready", "0")));
+            Assert.assertTrue(protocol.observeServer(socket,
+                    new GuacamoleInstruction("blob", "0", "aGk=")));
+            Assert.assertTrue(protocol.observeServer(socket,
+                    new GuacamoleInstruction("end", "0")));
+
+            Assert.assertEquals(Arrays.asList(
+                    LeaseTransferEventBridge.EventKind.START,
+                    LeaseTransferEventBridge.EventKind.COMPLETE), eventKinds);
+            Assert.assertEquals(0, protocol.activeTransferCount());
+            Assert.assertTrue(socket.isOpen());
+        }
+        finally {
+            if (socket != null && socket.isOpen())
+                socket.close();
+            LeaseTransferRegistry.setTransfersEnabled(true);
+        }
+    }
+
+    @Test
+    public void foreignProtocolSocketCannotReserveTransferState()
+            throws Exception {
+        String ownerLeaseId = UUID.randomUUID().toString();
+        String foreignLeaseId = UUID.randomUUID().toString();
+        LeaseTransferProtocol owner = new LeaseTransferProtocol(
+                new LeaseDrivePolicy(true, true,
+                        LeaseDrivePolicy.DEFAULT_DRIVE_NAME, DRIVE_PATH, true),
+                new LeaseTransferEventBridge((context, kind, byteCount, reasonCode) -> {
+                    Assert.fail("foreign protocol socket must not emit audit events");
+                }), ownerLeaseId, "operator-redacted");
+        LeaseTransferProtocol foreign = new LeaseTransferProtocol(
+                new LeaseDrivePolicy(true, true,
+                        LeaseDrivePolicy.DEFAULT_DRIVE_NAME, DRIVE_PATH, true),
+                new LeaseTransferEventBridge((context, kind, byteCount, reasonCode) -> {
+                    Assert.fail("foreign protocol socket must not emit audit events");
+                }), foreignLeaseId, "operator-redacted");
+        LeaseTransferSocket socket = null;
+        LeaseTransferRegistry.setTransfersEnabled(true);
+        LeaseTransferRegistry.initializeLease(ownerLeaseId, true);
+        LeaseTransferRegistry.initializeLease(foreignLeaseId, true);
+        try {
+            socket = (LeaseTransferSocket) foreign.decorate(new MemorySocket());
+            try {
+                owner.observeClient(socket,
+                        new GuacamoleInstruction("file", "0", "text/plain",
+                                "foreign.txt"));
+                Assert.fail("a socket from another protocol generation must be rejected");
+            }
+            catch (GuacamoleException expected) {
+                Assert.assertEquals("FILE_TRANSFER_SOCKET_NOT_REGISTERED",
+                        expected.getMessage());
+            }
+            Assert.assertEquals(0, owner.activeTransferCount());
+            Assert.assertEquals(0, foreign.activeTransferCount());
+            Assert.assertTrue(socket.isOpen());
+        }
+        finally {
+            if (socket != null && socket.isOpen())
+                socket.close();
+            LeaseTransferRegistry.setTransfersEnabled(true);
+        }
+    }
+
     private static void completeUpload(LeaseTransferProtocol protocol,
             LeaseTransferSocket socket, String stream, String filename)
             throws Exception {
