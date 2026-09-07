@@ -593,6 +593,8 @@ public final class LeaseTransferStreamEpochTest {
         CountDownLatch releaseOwnership = new CountDownLatch(1);
         CountDownLatch closeFinished = new CountDownLatch(1);
         AtomicReference<Throwable> failure = new AtomicReference<Throwable>();
+        Thread observer = null;
+        Thread closer = null;
         LeaseTransferRegistry.setTransfersEnabled(true);
         LeaseTransferRegistry.initializeLease(leaseId, true);
         LeaseTransferProtocol.setOwnershipCheckHookForTesting(() -> {
@@ -609,7 +611,7 @@ public final class LeaseTransferStreamEpochTest {
         try {
             socket = (LeaseTransferSocket) protocol.decorate(new MemorySocket());
             LeaseTransferSocket ownedSocket = socket;
-            Thread observer = new Thread(() -> {
+            observer = new Thread(() -> {
                 try {
                     protocol.observeServer(ownedSocket,
                             new GuacamoleInstruction("file", "0", "text/plain",
@@ -619,7 +621,7 @@ public final class LeaseTransferStreamEpochTest {
                     failure.set(exception);
                 }
             });
-            Thread closer = new Thread(() -> {
+            closer = new Thread(() -> {
                 try {
                     ownedSocket.close();
                 }
@@ -645,6 +647,14 @@ public final class LeaseTransferStreamEpochTest {
         }
         finally {
             releaseOwnership.countDown();
+            if (observer != null && observer.isAlive())
+                observer.interrupt();
+            if (closer != null && closer.isAlive())
+                closer.interrupt();
+            if (observer != null)
+                observer.join(2000L);
+            if (closer != null)
+                closer.join(2000L);
             LeaseTransferProtocol.setOwnershipCheckHookForTesting(null);
             if (socket != null && socket.isOpen())
                 socket.close();
