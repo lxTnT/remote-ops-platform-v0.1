@@ -696,6 +696,7 @@ sidecar，随后另建正式发布冻结任务。
 2. 18B：Windows `Download` 子目录 RDPDR 路径失败，必须在根目录成功/子目录失败的 RED 上定位并保持 realpath、租约和清理门禁；
 3. 18D：API 容器替换后的 Gateway/DNS/health 收敛，必须有界恢复并保留 fail-closed；旧 6.5 分钟长尾仍为 PENDING。
 
-任务书状态为 `COMPANY_EVIDENCE_SUFFICIENT / IMPLEMENTATION_PENDING / NO_PACKAGE / RELEASE_BLOCKING`。代码与任务书将推送
+任务书状态为 `COMPANY_EVIDENCE_SUFFICIENT / IMPLEMENTATION_PENDING / NO_PACKAGE / RELEASE_BLOCKING`。正式公司工作机 Codex
+交接说明已写入 `docs/development/FE-012-18-公司工作机Codex开发交接说明.md`；代码、任务书与交接说明将推送
 `codex/fe012-17-diagnostic` 功能分支供公司工作机 Codex 精确检出；本轮不合入 `main`、不组正式 ZIP。公司需按分片回传
 commit SHA、RED/GREEN、真实 Docker/RDP 证据、审计/清理和回滚结果；三片本机双轴与公司证据均通过后，另建发布冻结任务。
