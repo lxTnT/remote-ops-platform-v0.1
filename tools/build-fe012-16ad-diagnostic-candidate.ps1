@@ -53,6 +53,17 @@ function Assert-Utf8Lf([string]$Path) {
     if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { throw "text file has UTF-8 BOM: $Path" }
     if ($bytes -contains 0x0D) { throw "text file contains CR: $Path" }
 }
+function New-PortableZip([string]$SourceRoot, [string]$ZipPath) {
+    $archive = [IO.Compression.ZipFile]::Open($ZipPath, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        Get-ChildItem -LiteralPath $SourceRoot -Recurse -File | Sort-Object FullName | ForEach-Object {
+            $relative = $_.FullName.Substring($SourceRoot.Length + 1).Replace('\', '/')
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $archive, $_.FullName, $relative, [IO.Compression.CompressionLevel]::Optimal) | Out-Null
+        }
+    }
+    finally { $archive.Dispose() }
+}
 Assert-JarSourceCommit $jar $sourceCommit
 [IO.Directory]::CreateDirectory($outputRoot) | Out-Null
 $stage = Join-Path $outputRoot ('.stage-' + [Guid]::NewGuid().ToString('N'))
@@ -95,7 +106,7 @@ services:
     $short = $sourceCommit.Substring(0, 12)
     $zip = Join-Path $outputRoot "FE-012-16AD-DIAGNOSTIC-ONLY-$short.zip"
     if (Test-Path -LiteralPath $zip) { throw 'bound diagnostic candidate already exists' }
-    Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal
+    New-PortableZip $stage $zip
     Expand-Archive -LiteralPath $zip -DestinationPath $verify
     $verifiedManifest = Join-Path $verify 'MANIFEST-SHA256.txt'
     Assert-Utf8Lf $verifiedManifest

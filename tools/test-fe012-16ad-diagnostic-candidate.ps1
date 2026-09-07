@@ -46,6 +46,7 @@ Require-Text $builder '--pull=never' 'candidate build must not pull dependencies
 Require-Text $builder 'status --porcelain --untracked-files=all' 'candidate must reject untracked source inputs'
 Require-Text $builder 'FE012_DIAGNOSTIC_JAR_PATH' 'override must bind the candidate JAR read-only'
 Require-Text $builder 'Expand-Archive' 'candidate must be extracted and read back'
+Require-Text $builder 'CreateEntryFromFile' 'candidate ZIP entries must use portable forward-slash names'
 Require-Text $builder 'Assert-JarSourceCommit' 'candidate must verify JAR source binding'
 Require-Text $builder 'Assert-Utf8Lf' 'candidate text contracts must be LF-only without BOM'
 Require-Text $manual 'deploy/validate/rollback' 'manual must forbid broad release operations'
