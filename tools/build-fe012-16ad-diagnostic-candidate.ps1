@@ -17,13 +17,14 @@ $sourceCommit = (& git -C $repoRoot rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0 -or $sourceCommit -notmatch '^[0-9a-f]{40}$') { throw 'source commit is unavailable' }
 
 $mavenImage = 'maven@sha256:b595d84453cef0567168b65c0566743114a6a47d2ad7e7a712a20cf4f4555fd4'
+$mavenCacheVolume = 'remoteops-fe009-production-maven-cache'
 & docker image inspect $mavenImage *> $null
 if ($LASTEXITCODE -ne 0) { throw 'pinned Maven image is not available locally; pulling is forbidden' }
 & docker run --rm --pull=never --platform linux/amd64 `
     --mount "type=bind,source=$repoRoot,target=/workspace" `
-    --mount 'type=volume,source=remoteops-m2,target=/root/.m2' `
+    --mount "type=volume,source=$mavenCacheVolume,target=/root/.m2" `
     -w /workspace/gateway/guacamole-extension/production $mavenImage `
-    mvn -B -q "-Dremoteops.sourceCommit=$sourceCommit" clean package
+    mvn -B -q "-Dremoteops.sourceCommit=$sourceCommit" -Djar.forceCreation=true clean test package
 if ($LASTEXITCODE -ne 0) { throw 'diagnostic extension build failed' }
 
 $jar = Join-Path $repoRoot 'gateway\guacamole-extension\production\target\remote-ops-guacamole-extension-0.1.0.jar'
