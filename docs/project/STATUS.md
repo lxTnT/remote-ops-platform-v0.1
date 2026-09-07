@@ -1,8 +1,8 @@
 # 项目状态
 
 更新时间：2026-09-07
-总体状态：Phase 3；FE-012 r1/r2/r3 COMPANY_FAIL / PACKAGE_SUPERSEDED；FE012-10/11 COMPANY_PASS；13C EVIDENCE_RECEIVED；FE012-14/15 本机实现完成、公司待验证；FE012-16 16B/16C 本机门禁与 Spec/Standards 双轴通过、16A/16D BLOCKED/PENDING；FE012-17 诊断候选本机门禁与双轴复审通过、公司待执行；NO_PACKAGE / PACKAGE_PENDING / COMPANY_PENDING / RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
-当前阶段：FE012-17 已完成 16A/16D 定向诊断候选的本机实现、脱敏合同、隔离运行时负向矩阵和双轴复审；仅允许生成 `DIAGNOSTIC_ONLY / NOT_RELEASE` 候选，等待公司按同一租约采集真实证据。不得在公司证据前猜测性修复，也不得提前生成 16C Docker 29.1.3 native-load sidecar 或正式交付包
+总体状态：Phase 3；FE-012 r1/r2/r3 COMPANY_FAIL / PACKAGE_SUPERSEDED；FE012-10/11 COMPANY_PASS；13C EVIDENCE_RECEIVED；FE012-14/15 本机实现完成、公司待验证；FE012-16 16B/16C 本机门禁与 Spec/Standards 双轴通过、16A/16D BLOCKED/PENDING；FE012-17 诊断候选本机门禁与双轴复审通过、公司证据已足以进入修复；FE012-18 三分片修复待公司 Codex 执行；NO_PACKAGE / PACKAGE_PENDING / COMPANY_PENDING / RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
+当前阶段：FE012-17 已完成 16A/16D 定向诊断候选与公司同租约证据回传；FE012-18 已冻结 18A/18B/18D 三条修复线，交由公司工作机 Codex 按 RED→GREEN 执行。仍不得提前生成 16C Docker 29.1.3 native-load sidecar 或正式交付包
 健康度：黄色（文件传输门禁、下载入口、到期复用接线及发布链/回滚目标仍阻断正式试用 PASS）
 
 ## FE-012 v0.9.0-r4：16B/16C 发布链闭环（2026-09-07）
@@ -686,3 +686,16 @@ FE-012-17 已完成定向诊断候选实现：16A 绑定 guacd 实际 UID/GID、
 公司执行，不代表 16A/16D 缺陷已修复或公司 PASS。下一步按 FE-012-17 手册先取得同一租约的 16A/16D
 最小脱敏证据，再分别建立 RED 和单变量修复；最终源码冻结后才获取 16C Docker 29.1.3 native-load
 sidecar，随后另建正式发布冻结任务。
+
+## FE-012-18 16A/16D 公司证据修复闭环（2026-09-07）
+
+公司回传已证明 FE012-17 的诊断入口、同租约关联和运行时权限证据足以进入有界修复，但没有证明缺陷已关闭。
+因此已新增任务书 [FE-012-18](../tasks/FE-012-18-16A-16D公司证据修复闭环.md)，固定三条互不混淆的修复线：
+
+1. 18A：Shared Drive 元数据流/文件流身份冲突，必须重放真实 `body→ack→blob/end→file` stream 0 序列，禁止全局放开 stream 0；
+2. 18B：Windows `Download` 子目录 RDPDR 路径失败，必须在根目录成功/子目录失败的 RED 上定位并保持 realpath、租约和清理门禁；
+3. 18D：API 容器替换后的 Gateway/DNS/health 收敛，必须有界恢复并保留 fail-closed；旧 6.5 分钟长尾仍为 PENDING。
+
+任务书状态为 `COMPANY_EVIDENCE_SUFFICIENT / IMPLEMENTATION_PENDING / NO_PACKAGE / RELEASE_BLOCKING`。代码与任务书将推送
+`codex/fe012-17-diagnostic` 功能分支供公司工作机 Codex 精确检出；本轮不合入 `main`、不组正式 ZIP。公司需按分片回传
+commit SHA、RED/GREEN、真实 Docker/RDP 证据、审计/清理和回滚结果；三片本机双轴与公司证据均通过后，另建发布冻结任务。
