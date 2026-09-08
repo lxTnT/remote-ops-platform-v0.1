@@ -1,9 +1,19 @@
 # 项目状态
 
 更新时间：2026-09-09
-总体状态：Phase 3；FE-012 r1/r2/r3 COMPANY_FAIL / PACKAGE_SUPERSEDED；FE012-10/11 COMPANY_PASS；13C EVIDENCE_RECEIVED；FE012-14/15 本机实现完成、公司待验证；FE012-16 16B/16C 本机门禁与 Spec/Standards 双轴通过；FE012-18A 定向公司链通过且源码已整理，18B 正向公司证据已观察、剩余门禁待收口，18D 尚未开始；NO_PACKAGE / PACKAGE_PENDING / COMPANY_PENDING / RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
-当前阶段：在独立 `codex/fe012-18-ordered-company` 分支按 18A→18B→18D 执行。18A 已完成源码整理、定向公司验证和双轴审查；18B 先收敛同一提交候选，再复验正向并关闭负向、清理、回滚/重部署；完成前不启动 18D。仍不得提前生成 16C Docker 29.1.3 native-load sidecar 或正式交付包
-健康度：黄色（文件传输门禁、下载入口、到期复用接线及发布链/回滚目标仍阻断正式试用 PASS）
+总体状态：Phase 3；P2-003L 公司 HTTP 运行基线已验证、HTTPS 后续升级；FE-012 r1/r2/r3 COMPANY_FAIL / PACKAGE_SUPERSEDED；FE012-10/11 COMPANY_PASS；13C EVIDENCE_RECEIVED；FE012-14/15 本机实现完成、公司待验证；FE012-16 16B/16C 本机门禁与 Spec/Standards 双轴通过；FE012-18A 定向公司链通过且源码已整理，18B 正向公司证据已观察、剩余门禁待收口，18D 尚未开始；NO_PACKAGE / PACKAGE_PENDING / COMPANY_PENDING / RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
+当前阶段：将已批准的 P2-003L HTTP 基线整理进独立 `codex/fe012-18-ordered-company` 分支后，继续按 18A→18B→18D 执行。18A 已完成；18B 先收敛同一提交候选，再复验正向并关闭负向、清理、回滚/重部署；完成前不启动 18D。仍不得生成正式交付包、合并或推送 `main`
+健康度：黄色（HTTP 明文风险、文件传输剩余门禁、到期复用接线及发布链/回滚目标仍阻断正式试用 PASS）
+
+## P2-003L 公司内网阶段性 HTTP 浏览器入口（2026-09-08）
+
+D-099/ADR-0068 已接受：在内部 DNS、匹配证书 SAN 和可信 CA 具备前，浏览器外层入口采用显式 HTTP
+模式；HTTPS 保留为后续升级能力。该决策只取代 D-041/D-045/D-057 及 ADR-0041/ADR-0047 中当前浏览器
+入口必须 HTTPS 的子结论，精确单一 Origin、Cookie-only handoff、HttpOnly/SameSite、CSRF、内部
+API/Gateway HTTPS+CA、WebSocket、loopback HostPort 和网络隔离继续有效。
+
+P2-003L 原在独立分支 `codex/p2-003l-http-baseline` 完成实现与公司临时运行验证；2026-09-09 为避免 FE-012
+候选退回 HTTPS-only，按独立提交重放到有序分支。该整理不改变 HTTP 风险接受边界，也不授权正式组包。
 
 ## FE-012 v0.9.0-r4：16B/16C 发布链闭环（2026-09-07）
 

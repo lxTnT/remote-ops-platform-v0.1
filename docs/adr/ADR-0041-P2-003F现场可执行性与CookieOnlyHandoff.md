@@ -1,6 +1,6 @@
 # ADR-0041：P2-003F现场可执行性、受控 egress 与 Cookie-only handoff
 
-状态：`ACCEPTED`
+状态：`PARTIALLY_SUPERSEDED_BY_ADR-0068`
 日期：2026-08-10
 
 ## 背景
@@ -85,3 +85,9 @@ P2-003E 现场准备证明“Compose 可启动”和“宿主机可访问”不�
 本机已实现并测试上述 origin 初始化契约；该结果只证明个人开发机上的静态、负向和
 配置模型校验。公司批准 origin、证书 SAN、Nginx 和真实 browser handoff 仍由 P2-003E
 在公司环境待验证，不能据此关闭现场风险。
+
+## 2026-09-08 补充
+
+ADR-0068 仅取代本 ADR 中“当前浏览器外层入口必须 HTTPS”的子结论：在内部 DNS、匹配证书 SAN
+和可信 CA 具备前，公司内网浏览器入口可采用显式 HTTP 模式。Cookie-only handoff、Origin/Referer
+CSRF、同源路由、内部上游 TLS、网络与 Secret 边界继续有效；HTTPS 模式保留为后续升级能力。

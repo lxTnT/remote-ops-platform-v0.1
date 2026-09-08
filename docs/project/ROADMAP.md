@@ -51,7 +51,7 @@ D-024已批准Phase 0以`PASS WITH FOLLOW-UP`退出。热点医院、正式上�
 - P2-001 本地工作空间调度与租约闭环已实现并合入主线 `c76b985`，覆盖事务、状态机、并发保护、持久化幂等、孤立会话保护和审计。
 - P2-001 的公司 Ubuntu MySQL 8.4 双连接竞争、迁移回归和状态检查已通过，任务关闭；P2-002 Proxmox 状态适配器和 P2-003 Guacamole 会话适配器按独立任务推进，不在 P2-001 中静默混入。
 - P2-002 Proxmox 只读状态适配器已合入主线 `6efb353`，覆盖外部快照、管理员刷新、失败保留和新租约 fail-closed 门禁；公司 Proxmox 只读 Token、网络/证书和 MySQL 8.4 现场验证仍为 FOLLOW_UP。
-- P2-003 已按D-034拆分为P2-003A～F：应用侧窄协议 provider、Gateway票据/事件服务、Guacamole 1.6.0生产扩展和Compose/离线交付门禁已形成。公司 Ubuntu 执行旧候选时暴露的入口、迁移、Schema和验证器问题已纳入ADR-0038/D-038，真实飞书/RDP最小egress、Nginx HTTPS、空库Fixture、短时效服务端readiness gate和cookie-only handoff由P2-003F补齐。2026-08-08 P2-003F累计规格/规范复审及Java、后端、Gateway、MySQL 8.4冻结前门禁通过，D-041/D-042与ADR-0041已接受，P2-003E前置阻塞解除。旧候选及现场临时修改全部作废；当前仅允许绑定最新冻结提交生成一个最终ZIP。本机结果不替代公司Ubuntu `validate`、IT证据或P2-003E真实闭环。
+- P2-003 已按D-034拆分为P2-003A～F：应用侧窄协议 provider、Gateway票据/事件服务、Guacamole 1.6.0生产扩展和Compose/离线交付门禁已形成。公司 Ubuntu 执行旧候选时暴露的入口、迁移、Schema和验证器问题已纳入ADR-0038/D-038，真实飞书/RDP最小egress、浏览器边缘入口、空库Fixture、短时效服务端readiness gate和cookie-only handoff由P2-003F补齐。D-099/ADR-0068 进一步把内部 DNS、匹配证书 SAN 和可信 CA 具备前的浏览器外层基线固定为 HTTP，但 API/Gateway 内部 HTTPS、同源、CSRF、Cookie-only 和网络隔离继续有效。旧候选及现场临时修改全部作废；当前仅允许绑定最新冻结提交生成一个最终ZIP。本机结果不替代公司Ubuntu `validate`、IT证据或真实浏览器闭环。
 - P2-003已以r10在公司Ubuntu完成无包外修改的洁净验收及补验；API、Gateway、Guacamole SSO、RDP、事件、释放、错误请求、超时/TLS/重启、rollback/redeploy全部通过。RDP测试证书例外由R-045/R-048单独跟踪。
 - 项目复盘确认P2-003E使用的受控验收页不是正式Vue产品前端；FE-001仅完成登录、医院目录/详情、远程环境配置和同步状态。
 - Phase 2前端工作已完成 FE-004A/B 本机修复；r3补验发现 DEF-2/3/4/5/6 和 UX-12，FE-004D 曾处理 Gateway session 失效、真实 tunnel 轮询、释放后新 lease 重连、Lookup 显示文本和成功申请弹窗关闭。FE-005 现将区域从同步、API和前端产品边界移除；r4 仅保留历史证据并因新源码作废。

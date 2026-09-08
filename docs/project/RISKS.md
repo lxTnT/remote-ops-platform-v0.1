@@ -379,9 +379,18 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
   真实入口/HTTPS Provider stub、预算贯穿和错误 CA/超时负测，并完成双轴审查；公司专属与池到期复用及真实
   PVE 证据仍待，不手工改库自动清除历史复核状态。
 
+## 2026-09-08：P2-003L 公司内网 HTTP 基线
+
+- **R-118 / OPEN / P1 / INTRANET_HTTP_PLAINTEXT**：在内部 DNS、匹配证书 SAN 和可信 CA 具备前，浏览器到
+  公司主机 Nginx 的外层链路使用 HTTP；同网段有能力攻击者可能窃听或篡改登录、桌面画面、键鼠输入和文件
+  内容。风险接受仅限批准的公司内网，不得暴露到公网、访客网络或医院网络。P2-003L 保留 API/Gateway
+  上游 HTTPS+CA 校验、精确 Origin/CSRF、Cookie-only、HttpOnly/SameSite、loopback HostPort、最小网络
+  和认证边界；入口范围、HTTP 代理改写、Cookie 泄露、会话劫持迹象或安全要求变化即停止 HTTP。内部 DNS、
+  匹配 SAN 和可信 CA 同时具备后必须另建 HTTPS 升级任务并复验；在此之前风险保持 OPEN，不能由本机测试代签。
+
 ## 2026-09-09：FE-012-18 有序公司执行
 
-- **R-118 / SCOPE_CALIBRATED / COMPANY_POSITIVE_OBSERVED / SOURCE_IDENTITY_AND_NEGATIVE_GATES_PENDING / P1 / DOWNLOAD_DROP_ZONE**：
+- **R-119 / SCOPE_CALIBRATED / COMPANY_POSITIVE_OBSERVED / SOURCE_IDENTITY_AND_NEGATIVE_GATES_PENDING / P1 / DOWNLOAD_DROP_ZONE**：
   公司现场已经证明租约共享区 CRUD 和 `Download` 一次性投递可用，浏览器字节、decorator、outbox、审计、
   投递清理与 RDP 存活均有直接证据；Shared Drive 菜单原阻断由 Java 缺少 transfer 受控补充组修复，Guacamole
   `/transfer` 仍只读。现有运行态混用了不同源码提交的 API、JAR 和入口脚本，不能据此关闭 18B；必须用同一整理
