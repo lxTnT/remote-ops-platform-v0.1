@@ -82,6 +82,56 @@ def test_preflight_rejects_surrounding_whitespace_in_an_origin_value(tmp_path: P
         MODULE.validate(env_path)
 
 
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "https://ops.test",
+        "http://user:pass@ops.test",
+        "http://ops.test/path",
+        "http://ops.test?query=1",
+        "http://ops.test#fragment",
+        "ftp://ops.test",
+        "http://<approved-browser-origin>",
+    ],
+)
+def test_preflight_rejects_origin_values_outside_the_selected_exact_origin(
+    tmp_path: Path, origin: str
+) -> None:
+    with pytest.raises(ValueError):
+        MODULE.validate(_write_env(tmp_path, origin=origin))
+
+
+def test_preflight_rejects_unknown_transport_mode(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="http or https"):
+        MODULE.validate(_write_env(tmp_path, mode="ftp"))
+
+
+def test_preflight_rejects_origin_drift_and_multiple_origins(tmp_path: Path) -> None:
+    env_path = _write_env(tmp_path)
+    content = env_path.read_text(encoding="utf-8")
+    env_path.write_text(
+        content.replace(
+            'APP_CORS_ORIGINS=["http://ops.test"]',
+            'APP_CORS_ORIGINS=["http://ops.test", "http://other.test"]',
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="exactly one origin"):
+        MODULE.validate(env_path)
+
+    env_path.write_text(
+        content.replace(
+            "GATEWAY_GUACAMOLE_BROWSER_ORIGIN=http://ops.test",
+            "GATEWAY_GUACAMOLE_BROWSER_ORIGIN=http://other.test",
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="match exactly"):
+        MODULE.validate(env_path)
+
+
 def test_compose_propagates_one_browser_transport_mode_without_forcing_secure_cookies() -> None:
     compose = COMPOSE_PATH.read_text(encoding="utf-8")
     env_example = ENV_EXAMPLE_PATH.read_text(encoding="utf-8")
