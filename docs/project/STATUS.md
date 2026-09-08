@@ -13,7 +13,11 @@ D-099/ADR-0068 已接受：在内部 DNS、匹配证书 SAN 和可信 CA 具备�
 API/Gateway HTTPS+CA、WebSocket、loopback HostPort 和网络隔离继续有效。
 
 P2-003L 原在独立分支 `codex/p2-003l-http-baseline` 完成实现与公司临时运行验证；2026-09-09 为避免 FE-012
-候选退回 HTTPS-only，按独立提交重放到有序分支。该整理不改变 HTTP 风险接受边界，也不授权正式组包。
+候选退回 HTTPS-only，按独立提交重放到有序分支。A→B→C→D 的实现和本机回归已完成；
+Backend `401 passed / 19 skipped`、Gateway `167 passed / 5 skipped`、浏览器/部署负向矩阵 `21 passed`，
+Ruff、Git Bash 35 个 Shell、PowerShell AST 4 个脚本和 `git diff --check` 通过。全仓 mypy 仍有既有基线错误；
+公司临时 Docker/Nginx、普通浏览器和 Codex 内置浏览器运行证据已取得。该整理不改变 HTTP 风险接受边界，
+也不授权正式组包、合并或推送 `main`。
 
 ## FE-012 v0.9.0-r4：16B/16C 发布链闭环（2026-09-07）
 

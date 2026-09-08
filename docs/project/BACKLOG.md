@@ -18,7 +18,7 @@
 
 ## P2-003L：公司内网阶段性 HTTP 浏览器入口
 
-- 当前状态：`SCOPE_FROZEN / IMPLEMENTATION_PENDING / NO_PACKAGE / COMPANY_PENDING`
+- 当前状态：`SCOPE_FROZEN / LOCAL_IMPLEMENTATION_COMPLETE / REVIEW_PASS / LOCAL_RUNTIME_PENDING / NO_PACKAGE / COMPANY_PENDING`
 - 任务书：[P2-003L](../tasks/P2-003L-公司内网阶段性HTTP浏览器入口.md)
 - D-099/ADR-0068 已登记；按 A→B→C→D 执行统一模式、Origin/Cookie、Nginx/Compose/preflight 和公司浏览器验收。
 - HTTP 明文风险由 R-118 限定接受；不得公网暴露，不关闭内部上游 TLS、CSRF、Cookie-only、认证或端口隔离。
@@ -87,7 +87,7 @@ Phase 0已按D-024退出：
 | P2-003I | P1 | r7/r8现场缺陷补丁与Guacamole事件幂等回放 | P2-003I实现 / 项目经理复审 | DONE | 本机红绿回归和审查已完成：Compose `{}`/`null`/空值归一化、Guacamole密码子进程边界、事件幂等与冲突门禁均保留；r9公司功能证据已取得，洁净交付转P2-003K/r10 |
 | P2-003J | P1 | r8 catalog 绑定409诊断与运行态门禁 | P2-003J实现 / 项目经理复审 | DONE | r8为PARTIAL PASS；本机公开HTTP门禁证明一致摘要200、变化摘要409。主机/运行Guacamole catalog一致性检查已通过正负回归，任何变化强制reload、fresh gate和新ticket；D-054只改变受控allowlist，不改变绑定顺序 |
 | P2-003K | P1 | r9证书例外固化、镜像标签修复与r10洁净交付 | P2-003K实现 / 项目经理复审 | DONE | 本机实现/审查/发布门禁及公司 r10 无包外修改洁净复验完成；ImageTag、Manifest、SOURCE-COMMIT、JAR、ZIP/SHA一致，证书例外仅限受控 TEST/DEDICATED/NLA |
-| P2-003L | P1 | 公司内网阶段性 HTTP 浏览器入口 | P2-003L实现 / 项目经理复审 / 公司浏览器验收 | SCOPE_FROZEN / IMPLEMENTATION_PENDING / NO_PACKAGE / COMPANY_PENDING | D-099/ADR-0068：当前入口采用显式 HTTP 模式，HTTPS 保留为后续升级；精确单一 Origin、Cookie-only、CSRF、内部上游 TLS、WebSocket、loopback HostPort 和网络范围门禁继续有效 |
+| P2-003L | P1 | 公司内网阶段性 HTTP 浏览器入口 | P2-003L实现 / 项目经理复审 / 公司浏览器验收 | SCOPE_FROZEN / LOCAL_IMPLEMENTATION_COMPLETE / REVIEW_PASS / LOCAL_RUNTIME_PENDING / NO_PACKAGE / COMPANY_PENDING | D-099/ADR-0068：当前入口采用显式 HTTP 模式，HTTPS 保留为后续升级；精确单一 Origin、Cookie-only、CSRF、内部上游 TLS、WebSocket、loopback HostPort 和网络范围门禁继续有效 |
 | FE-002 | P0 | 普通用户工作空间前端闭环 | Phase 2前端/后端集成任务 | LOCAL_DONE / COMPANY_PENDING | 本机功能、分页、稳定幂等和错误脱敏已通过；公司浏览器矩阵统一使用最新 FE-005/FE-007 增量包复验 |
 | P2-004 | P1 | 管理员工作空间看板与审计查询 | Phase 2前端/后端任务 | LOCAL_DONE / COMPANY_PENDING | 本机看板、审计、分页、权限、强制释放和 EXPLAIN 相关契约已通过；公司复验统一使用最新 FE-005/FE-007 增量包 |
 | FE-003 | P1 | 管理员本地用户管理页面 | Phase 2前端任务 | LOCAL_DONE / COMPANY_PENDING | 本机用户创建、停用、解锁、重置和密码边界已通过；公司复验统一使用最新 FE-005/FE-007 增量包 |

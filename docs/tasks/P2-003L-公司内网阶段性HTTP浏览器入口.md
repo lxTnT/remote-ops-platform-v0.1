@@ -3,7 +3,7 @@
 ## 1. 任务状态与基线
 
 - **任务类型**：浏览器入口架构与部署合同变更；不是临时诊断补丁，也不是交付包任务。
-- **状态**：`SCOPE_FROZEN / IMPLEMENTATION_PENDING / NO_PACKAGE / COMPANY_PENDING`。
+- **状态**：`SCOPE_FROZEN / LOCAL_IMPLEMENTATION_COMPLETE / REVIEW_PASS / LOCAL_RUNTIME_PENDING / NO_PACKAGE / COMPANY_PENDING`。
 - **决策来源**：项目负责人确认在内部 DNS、证书 SAN 和可信 CA 具备前，以公司内网 HTTP 作为当前阶段正式浏览器入口；HTTPS 降为后续升级能力。
 - **开发分支**：`codex/p2-003l-http-baseline`。
 - **开发基线**：`30dad8139630dc0ce60855e6d2ee9efafc17c483`。
@@ -172,6 +172,24 @@ Spec 审查与 Standards 审查
 
 无本机 Docker/Nginx 时，对应运行时项必须标为 `LOCAL_RUNTIME_PENDING`，不得由静态检查代签。公司真实
 浏览器证据完成前任务保持 `COMPANY_PENDING`。
+
+### 5.1 本轮本机执行记录（2026-09-08）
+
+- Backend 全量：`401 passed / 19 skipped`；Gateway 全量：`167 passed / 5 skipped`。
+- 浏览器 Origin、Nginx 合同与负向矩阵：`21 passed`；Ruff check 和 `git diff --check` 通过。
+- Git Bash 对 P2-003 目录 35 个 Shell 文件语法通过；PowerShell AST 对 4 个脚本通过。
+- 本机没有 Docker daemon/CLI 或 Nginx，Compose 渲染、`nginx -t` 和容器运行时标记为
+  `LOCAL_RUNTIME_PENDING`；公司普通浏览器/Codex 内置浏览器和网络范围证据保持 `COMPANY_PENDING`。
+- 全仓 mypy 仍有既有 `companion.py`、租约复用/服务等基线错误；本轮未把它们写成新回归或用局部检查代签。
+
+### 5.2 本轮 Spec/Standards 审查记录（2026-09-08）
+
+- Standards 审查发现的唯一 P1 是手册残留 HTTPS 登录示例，已由 `0ea543a` 改为当前 HTTP，并补充
+  未来 HTTPS 迁移条件；未发现其他硬性规范违反。重复的模式安全校验和跨层参数属于当前双服务
+  边界下的可接受审查建议。
+- Spec 逐项核对任务书后确认：当前 HTTP、后续 HTTPS、Origin/Cookie/CSRF、Cookie-only、Nginx
+  内部 TLS、loopback、运行时待验证边界和 FE-012-18 范围均一致；未发现缺项、越界或错误实现。
+- 双轴结论仅覆盖本机代码/文档审查；Docker/Nginx、公司网络范围和普通/Codex 浏览器证据不由本记录代签。
 
 ## 6. 不在本任务范围
 
