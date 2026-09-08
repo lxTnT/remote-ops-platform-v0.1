@@ -45,6 +45,19 @@ def test_internal_tls_verification_cannot_be_disabled(tmp_path: Path) -> None:
         MODULE.validate(config_path, mode="http")
 
 
+def test_internal_tls_upstreams_must_name_the_internal_ca_bundle(tmp_path: Path) -> None:
+    config_path = tmp_path / "nginx.conf"
+    config_path.write_text(
+        HTTP_TEMPLATE_PATH.read_text(encoding="utf-8").replace(
+            "proxy_ssl_trusted_certificate __REMOTE_OPS_INTERNAL_CA_FILE__;\n", "", 1
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="internal CA bundle"):
+        MODULE.validate(config_path, mode="http")
+
+
 def test_host_gates_call_the_selected_browser_contract() -> None:
     for script_path in (PREFLIGHT_SCRIPT_PATH, RUNTIME_VALIDATE_SCRIPT_PATH):
         script = script_path.read_text(encoding="utf-8")

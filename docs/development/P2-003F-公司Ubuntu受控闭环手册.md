@@ -472,8 +472,9 @@ printf '%s' "$OPERATOR_ID" > deploy/p2-003/runtime/acceptance/operator-id
 
 请求中的显示名字段是 API 要求的 `name`；请求模型禁止未声明的额外字段。文件需要
 `username`、`name`、一次性密码和 `role:"OPERATOR"`，密码必须满足 12 字符、大小写、
-数字和特殊符号策略。其首次改密不能由管理员绕过：在工作机浏览器访问
-`https://<批准入口>/p2-003e/acceptance`，以该 OPERATOR 登录，完成页面强制的首次改密。
+数字和特殊符号策略。其首次改密不能由管理员绕过：当前 HTTP 阶段在工作机浏览器访问
+`http://<批准入口>/p2-003e/acceptance`；只有完成内部 DNS、匹配证书 SAN 和可信 CA 的
+HTTPS 迁移后才使用对应的 `https://` Origin。以该 OPERATOR 登录，完成页面强制的首次改密。
 页面显示已启用环境后先**不要点击**“创建受控会话并进入 Guacamole”。
 
 ## 6. catalog、Fixture 与应用只读预检

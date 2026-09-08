@@ -63,6 +63,8 @@ def validate(path: Path, *, mode: str) -> None:
         _fail("proxy_ssl_verify off is forbidden")
     if text.count("proxy_ssl_verify on;") != 4:
         _fail("API/Gateway browser upstreams must keep four internal TLS verification directives")
+    if text.count("proxy_ssl_trusted_certificate ") != 4:
+        _fail("API/Gateway browser upstreams must name the internal CA bundle")
     if text.count("proxy_pass https://127.0.0.1:") != 4:
         _fail("API/Gateway browser upstreams must remain loopback HTTPS")
 
