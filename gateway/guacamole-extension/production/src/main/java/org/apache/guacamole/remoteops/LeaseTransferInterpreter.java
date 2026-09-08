@@ -156,11 +156,18 @@ final class LeaseTransferInterpreter {
     boolean observeClient(LeaseTransferSocket socket, GuacamoleInstruction instruction)
             throws GuacamoleException {
         try {
-            // Route and mutate one instruction under the same gate used by
-            // cancellation/terminal transitions. This makes the ownership
-            // decision atomic: a close cannot remove a state after the
-            // route check but before its blob/end/ack transition runs.
+            // Keep the ownership decision atomic with the socket lifecycle.
+            // Transfer starts are dispatched after releasing the gate because
+            // the synchronous audit callback is an external control-plane
+            // operation and must not stall ordinary RDP instructions.
+            if (startsExternalTransfer(instruction)) {
+                synchronized (gate) {
+                    requireActiveSocket(socket);
+                }
+                return observeClientInstruction(socket, instruction);
+            }
             synchronized (gate) {
+                requireActiveSocket(socket);
                 return observeClientInstruction(socket, instruction);
             }
         }
@@ -233,9 +240,10 @@ final class LeaseTransferInterpreter {
             requireArgumentsExact(args, 3, "ack");
             String stream = streamId(args.get(0));
             int status = parseStatus(args.get(2), "ack code");
-            if (hasBlockingTransferTerminal(socket, stream,
-                    LeaseTransferEventBridge.Direction.DOWNLOAD)
-                    && !hasMetadata(socket, stream)) {
+            if (!hasMetadata(socket, stream)
+                    && !hasTransfer(socket,
+                    LeaseTransferEventBridge.Direction.DOWNLOAD, stream)
+                    && hasBlockingTransferTerminal(socket, stream)) {
                 emitLateStreamDiagnostic("CLIENT", socket, instruction);
                 return false;
             }
@@ -261,9 +269,19 @@ final class LeaseTransferInterpreter {
     boolean observeServer(LeaseTransferSocket socket, GuacamoleInstruction instruction)
             throws GuacamoleException {
         try {
-            // Keep server-side routing atomic with cancellation and terminal
-            // tombstone updates for the same socket/stream identity.
+            // The ordinary server route remains atomic with cancellation and
+            // terminal tombstone updates. A real file start is dispatched
+            // after releasing the gate for the same audit isolation rule as
+            // the client route. Filesystem metadata bodies do not call the
+            // external start bridge and remain on the ordinary path.
+            if (startsExternalTransfer(instruction)) {
+                synchronized (gate) {
+                    requireActiveSocket(socket);
+                }
+                return observeServerInstruction(socket, instruction);
+            }
             synchronized (gate) {
+                requireActiveSocket(socket);
                 return observeServerInstruction(socket, instruction);
             }
         }
@@ -271,6 +289,19 @@ final class LeaseTransferInterpreter {
             emitDiagnostic("SERVER", socket, instruction, failure);
             throw failure;
         }
+    }
+
+    private boolean startsExternalTransfer(GuacamoleInstruction instruction) {
+        if (instruction == null)
+            return false;
+        String opcode = instruction.getOpcode();
+        if ("put".equals(opcode) || "file".equals(opcode))
+            return true;
+        if (!"body".equals(opcode))
+            return false;
+        List<String> args = instruction.getArgs();
+        return args != null && args.size() == 4
+                && !FILESYSTEM_INDEX_MIME.equals(args.get(2));
     }
 
     private boolean observeServerInstruction(LeaseTransferSocket socket,
@@ -348,9 +379,10 @@ final class LeaseTransferInterpreter {
             requireArgumentsExact(args, 3, "ack");
             String stream = streamId(args.get(0));
             int status = parseStatus(args.get(2), "ack code");
-            if (hasBlockingTransferTerminal(socket, stream,
-                    LeaseTransferEventBridge.Direction.UPLOAD)
-                    && !hasMetadata(socket, stream)) {
+            if (!hasMetadata(socket, stream)
+                    && !hasTransfer(socket,
+                    LeaseTransferEventBridge.Direction.UPLOAD, stream)
+                    && hasBlockingTransferTerminal(socket, stream)) {
                 emitLateStreamDiagnostic("SERVER", socket, instruction);
                 return false;
             }
@@ -396,7 +428,7 @@ final class LeaseTransferInterpreter {
             int status = parseStatus(args.get(2), "error code");
             LeaseTransferEventBridge.Direction transferDirection =
                     transferDirection(protocolDirection);
-            if (hasBlockingTransferTerminal(socket, stream, transferDirection)
+            if (hasBlockingTransferTerminal(socket, stream)
                     && !hasMetadata(socket, stream)) {
                 emitLateStreamDiagnostic(protocolDirection, socket,
                         new GuacamoleInstruction("error", args.get(0), args.get(1), args.get(2)));
@@ -801,6 +833,7 @@ final class LeaseTransferInterpreter {
                 return false;
             }
         }
+        TransferState state;
         synchronized (gate) {
             synchronized (LeaseTransferRegistry.admissionLock()) {
                 // Global cancellation and transfer admission share the registry's
@@ -841,6 +874,8 @@ final class LeaseTransferInterpreter {
                             "FILE_TRANSFER_DIRECTION_BUSY");
                     return false;
                 }
+                if (!socket.isActive())
+                    throw new GuacamoleException("FILE_TRANSFER_SOCKET_NOT_REGISTERED");
                 LeaseTransferEventBridge.EventContext context;
                 try {
                     context = context(direction, nextTransferId(), safeFilename);
@@ -848,27 +883,6 @@ final class LeaseTransferInterpreter {
                 catch (GuacamoleException failure) {
                     rejectTransfer(socket, protocolDirection, direction, stream, opcode,
                             "FILE_TRANSFER_ID_UNAVAILABLE");
-                    return false;
-                }
-                try {
-                    // Audit start is fail-closed and happens before the decorator
-                    // forwards the first file instruction to guacd.
-                    eventBridge.start(context);
-                }
-                catch (Exception exception) {
-                    // An audit outage is a per-transfer policy refusal. Do not let
-                    // the socket decorator turn it into a tunnel failure.
-                    rememberAdmission(socket, protocolDirection, stream, "REJECTED", "FAILED");
-                    emitAdmission(socket, protocolDirection, opcode, stream, "FILE",
-                            "REJECTED", "TRANSFER_START_AUDIT_FAILED", "FAILED");
-                    rememberTransferTerminal(socket, direction, stream);
-                    socket.sendAbort(direction, stream, "TRANSFER_START_AUDIT_FAILED");
-                    LeaseTransferDiagnostics.emitRejection(diagnostics,
-                            diagnosticDirection(protocolDirection), opcode, stream, socket,
-                            "TRANSFER_START_AUDIT_FAILED", "TRANSFER_START_AUDIT_FAILED",
-                            "FILE", false, false, false,
-                            socket.hasQueuedAbort(direction, stream), connectionGeneration,
-                            protocolGeneration, interpreterGeneration, "REJECTED", "FAILED");
                     return false;
                 }
                 // A valid new transfer supersedes a prior terminal record with the
@@ -880,17 +894,68 @@ final class LeaseTransferInterpreter {
                         LeaseTransferEventBridge.Direction.UPLOAD, stream);
                 forgetTransferTerminal(socket,
                         LeaseTransferEventBridge.Direction.DOWNLOAD, stream);
-                TransferState state = new TransferState(
+                state = new TransferState(
                         key(socket, direction, stream), socket, direction,
                         stream, object, context,
                         LeaseTransferRegistry.globalTransferEpoch());
+                state.startPending = true;
                 transfers.put(state.key, state);
-                rememberAdmission(socket, protocolDirection, stream, "STARTED", "SUCCESS");
-                emitAdmission(socket, protocolDirection, opcode, stream, "FILE",
-                        "STARTED", "TRANSFER_STARTED", "SUCCESS");
             }
         }
+        try {
+            // The audit bridge is synchronous by contract, but it is an
+            // external control-plane callback. Keep it outside both the
+            // interpreter gate and the process-wide admission lock so a slow
+            // control request cannot stall ordinary RDP instructions.
+            eventBridge.start(state.context);
+        }
+        catch (Exception exception) {
+            return failPendingStart(state, protocolDirection, opcode);
+        }
+        synchronized (gate) {
+            if (!state.startPending || state.terminal
+                    || transfers.get(state.key) != state || !socket.isActive()) {
+                if (state.startPending && transfers.remove(state.key, state)) {
+                    state.startPending = false;
+                    state.terminal = true;
+                    rememberTransferTerminal(state);
+                }
+                return false;
+            }
+            state.startPending = false;
+            rememberAdmission(socket, protocolDirection, stream, "STARTED", "SUCCESS");
+            emitAdmission(socket, protocolDirection, opcode, stream, "FILE",
+                    "STARTED", "TRANSFER_STARTED", "SUCCESS");
+        }
         return true;
+    }
+
+    private boolean failPendingStart(TransferState state, String protocolDirection,
+            String opcode) {
+        boolean ownsState = false;
+        synchronized (gate) {
+            if (state.startPending && transfers.remove(state.key, state)) {
+                state.startPending = false;
+                state.terminal = true;
+                rememberAdmission(state.socket, protocolDirection, state.streamId,
+                        "REJECTED", "FAILED");
+                rememberTransferTerminal(state);
+                ownsState = true;
+            }
+        }
+        if (!ownsState)
+            return false;
+        emitAdmission(state.socket, protocolDirection, opcode, state.streamId, "FILE",
+                "REJECTED", "TRANSFER_START_AUDIT_FAILED", "FAILED");
+        state.socket.sendAbort(state.direction, state.streamId,
+                "TRANSFER_START_AUDIT_FAILED");
+        LeaseTransferDiagnostics.emitRejection(diagnostics,
+                diagnosticDirection(protocolDirection), opcode, state.streamId, state.socket,
+                "TRANSFER_START_AUDIT_FAILED", "TRANSFER_START_AUDIT_FAILED", "FILE",
+                false, false, false, state.socket.hasQueuedAbort(state.direction, state.streamId),
+                connectionGeneration, protocolGeneration, interpreterGeneration,
+                "REJECTED", "FAILED");
+        return false;
     }
 
     private void rejectTransfer(LeaseTransferSocket socket, String protocolDirection,
@@ -1227,14 +1292,17 @@ final class LeaseTransferInterpreter {
     }
 
     /** Must be called while holding {@link #gate}. */
-    private boolean hasBlockingTransferTerminal(LeaseTransferSocket socket, String stream,
-            LeaseTransferEventBridge.Direction direction) {
-        if (direction == null)
-            return false;
+    /** Must be called while holding {@link #gate}. */
+    private boolean hasBlockingTransferTerminal(LeaseTransferSocket socket, String stream) {
         purgeExpiredTransferTerminals();
-        TransferTerminal terminal = transferTerminals.get(
-                new TransferTerminalKey(socket, direction, stream));
-        return terminal != null && terminal.outcome == TransferTerminalOutcome.BLOCKED;
+        for (Map.Entry<TransferTerminalKey, TransferTerminal> entry
+                : transferTerminals.entrySet()) {
+            TransferTerminalKey key = entry.getKey();
+            if (key.socket == socket && key.stream.equals(stream)
+                    && entry.getValue().outcome == TransferTerminalOutcome.BLOCKED)
+                return true;
+        }
+        return false;
     }
 
     private void rememberTransferTerminal(TransferState state) {
@@ -1736,6 +1804,12 @@ final class LeaseTransferInterpreter {
             throw new GuacamoleException("formal protocol instruction is null");
     }
 
+    private static void requireActiveSocket(LeaseTransferSocket socket)
+            throws GuacamoleException {
+        if (socket == null || !socket.isActive())
+            throw new GuacamoleException("FILE_TRANSFER_SOCKET_NOT_REGISTERED");
+    }
+
     private static void requireArgumentsExact(List<String> args, int count, String opcode)
             throws GuacamoleException {
         if (args == null || args.size() != count)
@@ -1769,6 +1843,7 @@ final class LeaseTransferInterpreter {
         private boolean clientEnded;
         private boolean serverSuccessAck;
         private boolean terminal;
+        private boolean startPending;
 
         private TransferState(TransferKey key, LeaseTransferSocket socket,
                 LeaseTransferEventBridge.Direction direction, String streamId,

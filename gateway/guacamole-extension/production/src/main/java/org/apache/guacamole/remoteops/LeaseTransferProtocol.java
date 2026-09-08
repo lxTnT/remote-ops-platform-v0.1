@@ -126,7 +126,7 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
         return decorated;
     }
 
-    synchronized boolean observeClient(LeaseTransferSocket socket, GuacamoleInstruction instruction)
+    boolean observeClient(LeaseTransferSocket socket, GuacamoleInstruction instruction)
             throws GuacamoleException {
         requireOwnedSocket(socket, "CLIENT", instruction);
         boolean forwarded = interpreter.observeClient(socket, instruction);
@@ -135,7 +135,7 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
         return forwarded;
     }
 
-    synchronized boolean observeServer(LeaseTransferSocket socket, GuacamoleInstruction instruction)
+    boolean observeServer(LeaseTransferSocket socket, GuacamoleInstruction instruction)
             throws GuacamoleException {
         requireOwnedSocket(socket, "SERVER", instruction);
         boolean forwarded = interpreter.observeServer(socket, instruction);
@@ -153,7 +153,7 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
     private void requireOwnedSocket(LeaseTransferSocket socket, String direction,
             GuacamoleInstruction instruction)
             throws GuacamoleException {
-        if (socket == null || !sockets.contains(socket)) {
+        if (socket == null || !socket.isActive() || !sockets.contains(socket)) {
             LeaseTransferDiagnostics.emit(diagnostics, direction, instruction, socket,
                     new GuacamoleException("FILE_TRANSFER_SOCKET_NOT_REGISTERED"), false, false,
                     connectionGeneration, protocolGeneration, interpreterGeneration,
@@ -182,9 +182,13 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
         closeSocket(socket, "TUNNEL_CLOSE");
     }
 
-    synchronized void closeSocket(LeaseTransferSocket socket, String source) {
+    void closeSocket(LeaseTransferSocket socket, String source) {
         if (socket == null || !sockets.contains(socket))
             return;
+        // Invalidate first. An observer which passed the concurrent-set check
+        // but has not entered the interpreter must fail closed rather than
+        // creating state after this decorator generation was closed.
+        socket.retire();
         try {
             // Keep the existing business cleanup order: interpreter state is
             // retired before the live-socket registration is removed.
@@ -202,7 +206,10 @@ public final class LeaseTransferProtocol implements LeaseTransferRegistry.Activi
      * instead of entering a freshly-cleared interpreter state.
      */
     private void retireSocket(LeaseTransferSocket socket, String source) {
-        if (socket == null || !sockets.remove(socket))
+        if (socket == null)
+            return;
+        socket.retire();
+        if (!sockets.remove(socket))
             return;
         recordDisconnect(socket, source);
         LeaseTransferRegistry.unregister(socket);

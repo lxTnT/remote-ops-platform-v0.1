@@ -26,6 +26,7 @@ final class LeaseTransferSocket extends DelegatingGuacamoleSocket
     private final Queue<QueuedAbort> queuedServerAborts =
             new ConcurrentLinkedQueue<QueuedAbort>();
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final AtomicBoolean active = new AtomicBoolean(true);
     private final AtomicBoolean disconnectRecorded = new AtomicBoolean(false);
     private volatile GuacamoleReader reader;
     private volatile GuacamoleWriter writer;
@@ -122,6 +123,16 @@ final class LeaseTransferSocket extends DelegatingGuacamoleSocket
 
     boolean markDisconnectRecorded() {
         return disconnectRecorded.compareAndSet(false, true);
+    }
+
+    /** Return whether this decorator generation can still admit instructions. */
+    boolean isActive() {
+        return active.get();
+    }
+
+    /** Invalidate this decorator generation before interpreter cleanup begins. */
+    boolean retire() {
+        return active.compareAndSet(true, false);
     }
 
     @Override

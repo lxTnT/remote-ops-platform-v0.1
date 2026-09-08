@@ -587,6 +587,51 @@ public final class LeaseTransferStreamEpochTest {
     }
 
     @Test
+    public void blockedTransferTerminalRejectsOppositeDirectionControl()
+            throws Exception {
+        String leaseId = UUID.randomUUID().toString();
+        List<LeaseTransferDiagnostics.Event> rejections =
+                Collections.synchronizedList(new ArrayList<LeaseTransferDiagnostics.Event>());
+        LeaseTransferDiagnostics.Sink diagnostics = new LeaseTransferDiagnostics.Sink() {
+            @Override
+            public void rejected(LeaseTransferDiagnostics.Event event) {
+                rejections.add(event);
+            }
+        };
+        LeaseTransferProtocol protocol = new LeaseTransferProtocol(
+                new LeaseDrivePolicy(false, true,
+                        LeaseDrivePolicy.DEFAULT_DRIVE_NAME, DRIVE_PATH, true),
+                new LeaseTransferEventBridge((context, kind, byteCount, reasonCode) -> {
+                }), leaseId, "operator-redacted", System::nanoTime,
+                LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_CAPACITY,
+                LeaseTransferInterpreter.DEFAULT_METADATA_TERMINAL_TTL_NANOS,
+                diagnostics);
+        LeaseTransferSocket socket = null;
+        LeaseTransferRegistry.setTransfersEnabled(true);
+        LeaseTransferRegistry.initializeLease(leaseId, true);
+        try {
+            socket = (LeaseTransferSocket) protocol.decorate(new MemorySocket());
+            Assert.assertFalse(protocol.observeClient(socket,
+                    new GuacamoleInstruction("file", "0", "text/plain", "blocked.txt")));
+
+            // A blocked upload reserves the socket/stream identity until an
+            // explicit new transfer reuses it. An opposite-direction ACK in
+            // that interval is not an unrelated RDP control instruction.
+            Assert.assertFalse(protocol.observeClient(socket,
+                    new GuacamoleInstruction("ack", "0", "foreign", "0")));
+            Assert.assertTrue(rejections.size() >= 2);
+            LeaseTransferDiagnostics.Event late = rejections.get(rejections.size() - 1);
+            Assert.assertEquals("FOREIGN_OR_LATE_STREAM_DROPPED", late.getErrorCode());
+            Assert.assertEquals("REJECTED", late.getAdmissionResult());
+        }
+        finally {
+            if (socket != null && socket.isOpen())
+                socket.close();
+            LeaseTransferRegistry.setTransfersEnabled(true);
+        }
+    }
+
+    @Test
     public void foreignProtocolSocketCannotReserveTransferState()
             throws Exception {
         String ownerLeaseId = UUID.randomUUID().toString();
@@ -661,7 +706,8 @@ public final class LeaseTransferStreamEpochTest {
         CountDownLatch ownershipChecked = new CountDownLatch(1);
         CountDownLatch releaseOwnership = new CountDownLatch(1);
         CountDownLatch closeFinished = new CountDownLatch(1);
-        AtomicReference<Throwable> failure = new AtomicReference<Throwable>();
+        AtomicReference<Throwable> observerFailure = new AtomicReference<Throwable>();
+        AtomicReference<Throwable> closeFailure = new AtomicReference<Throwable>();
         Thread observer = null;
         Thread closer = null;
         LeaseTransferRegistry.setTransfersEnabled(true);
@@ -687,7 +733,7 @@ public final class LeaseTransferStreamEpochTest {
                                     "race.txt"));
                 }
                 catch (Throwable exception) {
-                    failure.set(exception);
+                    observerFailure.set(exception);
                 }
             });
             closer = new Thread(() -> {
@@ -695,7 +741,7 @@ public final class LeaseTransferStreamEpochTest {
                     ownedSocket.close();
                 }
                 catch (Throwable exception) {
-                    failure.set(exception);
+                    closeFailure.set(exception);
                 }
                 finally {
                     closeFinished.countDown();
@@ -704,14 +750,18 @@ public final class LeaseTransferStreamEpochTest {
             observer.start();
             Assert.assertTrue(ownershipChecked.await(2L, TimeUnit.SECONDS));
             closer.start();
-            Assert.assertFalse("close must wait for the owned observation",
-                    closeFinished.await(200L, TimeUnit.MILLISECONDS));
+            Assert.assertTrue("close must not wait for an ownership hook",
+                    closeFinished.await(300L, TimeUnit.MILLISECONDS));
             releaseOwnership.countDown();
             observer.join(2000L);
             closer.join(2000L);
             Assert.assertFalse(observer.isAlive());
             Assert.assertFalse(closer.isAlive());
-            Assert.assertNull(failure.get());
+            Assert.assertNull(closeFailure.get());
+            Throwable observedFailure = observerFailure.get();
+            if (observedFailure != null)
+                Assert.assertEquals("FILE_TRANSFER_SOCKET_NOT_REGISTERED",
+                        observedFailure.getMessage());
             Assert.assertEquals(0, protocol.activeTransferCount());
         }
         finally {
@@ -725,6 +775,93 @@ public final class LeaseTransferStreamEpochTest {
             if (closer != null)
                 closer.join(2000L);
             LeaseTransferProtocol.setOwnershipCheckHookForTesting(null);
+            if (socket != null && socket.isOpen())
+                socket.close();
+            LeaseTransferRegistry.setTransfersEnabled(true);
+        }
+    }
+
+    @Test
+    public void slowTransferAuditDoesNotBlockOppositeDirectionControl()
+            throws Exception {
+        String leaseId = UUID.randomUUID().toString();
+        CountDownLatch auditEntered = new CountDownLatch(1);
+        CountDownLatch releaseAudit = new CountDownLatch(1);
+        CountDownLatch controlFinished = new CountDownLatch(1);
+        AtomicReference<Throwable> observerFailure = new AtomicReference<Throwable>();
+        AtomicReference<Throwable> closeFailure = new AtomicReference<Throwable>();
+        LeaseTransferEventBridge bridge = new LeaseTransferEventBridge(
+                (context, kind, byteCount, reasonCode) -> {
+                    if (kind != LeaseTransferEventBridge.EventKind.START)
+                        return;
+                    auditEntered.countDown();
+                    try {
+                        if (!releaseAudit.await(2L, TimeUnit.SECONDS))
+                            throw new AssertionError("audit callback was not released");
+                    }
+                    catch (InterruptedException exception) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError("audit callback was interrupted", exception);
+                    }
+                });
+        LeaseTransferProtocol protocol = new LeaseTransferProtocol(
+                new LeaseDrivePolicy(true, true,
+                        LeaseDrivePolicy.DEFAULT_DRIVE_NAME, DRIVE_PATH, true),
+                bridge, leaseId, "operator-redacted");
+        LeaseTransferSocket socket = null;
+        Thread transfer = null;
+        Thread control = null;
+        LeaseTransferRegistry.setTransfersEnabled(true);
+        LeaseTransferRegistry.initializeLease(leaseId, true);
+        try {
+            socket = (LeaseTransferSocket) protocol.decorate(new MemorySocket());
+            LeaseTransferSocket observedSocket = socket;
+            transfer = new Thread(() -> {
+                try {
+                    Assert.assertTrue(protocol.observeClient(observedSocket,
+                            new GuacamoleInstruction("file", "0", "text/plain",
+                                    "slow-audit.txt")));
+                }
+                catch (Throwable exception) {
+                    observerFailure.set(exception);
+                }
+            });
+            control = new Thread(() -> {
+                try {
+                    Assert.assertTrue(protocol.observeServer(observedSocket,
+                            new GuacamoleInstruction("sync", "keepalive")));
+                }
+                catch (Throwable exception) {
+                    closeFailure.set(exception);
+                }
+                finally {
+                    controlFinished.countDown();
+                }
+            });
+            transfer.start();
+            Assert.assertTrue(auditEntered.await(2L, TimeUnit.SECONDS));
+            control.start();
+            Assert.assertTrue("ordinary control must not wait for transfer audit",
+                    controlFinished.await(300L, TimeUnit.MILLISECONDS));
+            releaseAudit.countDown();
+            transfer.join(2000L);
+            control.join(2000L);
+            Assert.assertFalse(transfer.isAlive());
+            Assert.assertFalse(control.isAlive());
+            Assert.assertNull(observerFailure.get());
+            Assert.assertNull(closeFailure.get());
+            Assert.assertEquals(1, protocol.activeTransferCount());
+        }
+        finally {
+            releaseAudit.countDown();
+            if (transfer != null && transfer.isAlive())
+                transfer.interrupt();
+            if (control != null && control.isAlive())
+                control.interrupt();
+            if (transfer != null)
+                transfer.join(2000L);
+            if (control != null)
+                control.join(2000L);
             if (socket != null && socket.isOpen())
                 socket.close();
             LeaseTransferRegistry.setTransfersEnabled(true);
