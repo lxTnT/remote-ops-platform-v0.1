@@ -3,7 +3,7 @@
 ## 1. 任务状态与基线
 
 - **任务类型**：浏览器入口架构与部署合同变更；不是临时诊断补丁，也不是交付包任务。
-- **状态**：`SCOPE_FROZEN / LOCAL_IMPLEMENTATION_COMPLETE / REVIEW_PASS / LOCAL_RUNTIME_PENDING / NO_PACKAGE / COMPANY_PENDING`。
+- **状态**：`SCOPE_FROZEN / LOCAL_IMPLEMENTATION_COMPLETE / REVIEW_PASS / LOCAL_RUNTIME_PENDING / COMPANY_RUNTIME_PARTIAL / NO_PACKAGE / COMPANY_PENDING`。
 - **决策来源**：项目负责人确认在内部 DNS、证书 SAN 和可信 CA 具备前，以公司内网 HTTP 作为当前阶段正式浏览器入口；HTTPS 降为后续升级能力。
 - **开发分支**：`codex/p2-003l-http-baseline`。
 - **开发基线**：`30dad8139630dc0ce60855e6d2ee9efafc17c483`。
@@ -190,6 +190,21 @@ Spec 审查与 Standards 审查
 - Spec 逐项核对任务书后确认：当前 HTTP、后续 HTTPS、Origin/Cookie/CSRF、Cookie-only、Nginx
   内部 TLS、loopback、运行时待验证边界和 FE-012-18 范围均一致；未发现缺项、越界或错误实现。
 - 双轴结论仅覆盖本机代码/文档审查；Docker/Nginx、公司网络范围和普通/Codex 浏览器证据不由本记录代签。
+
+### 5.3 公司 Ubuntu VM 临时运行核验（2026-09-08）
+
+- 在公司受控 Ubuntu VM 使用本分支提交 `5a992103008233ac878f62bc16326807f3bbe790`
+  的临时源码叠加镜像执行验证；该输入不是正式 ZIP、JAR 或正式镜像交付包。
+- Compose 配置渲染、HTTP Nginx 配置校验、`nginx -t` 和 reload 均通过；API、Gateway 及三个
+  相关 worker 容器均已运行，Guacamole、guacd、Frontend 和数据库容器未重建。
+- API/Gateway 临时镜像的源码 revision label 与该提交一致，应用和 Gateway 浏览器模式均为 `http`；
+  API/Gateway 内部 HTTPS+CA 健康检查通过。
+- 通过外层 HTTP 访问首页和 `/api/health` 均返回 `200`。刷新后，Codex 内置浏览器实际显示
+  平台登录页，未输入账号密码，也未执行登录、handoff 或 RDP 操作。
+- 按本轮负责人指示，未追加 host-bound listener 或主机防火墙限制；现场仍看到 HTTP wildcard
+  listener，且未取得网络范围隔离证据。因此网络范围门禁、普通公司浏览器、登录/handoff、
+  Guacamole RDP/WebSocket 和 FE-012-18 后续验证仍为 `PENDING`，本任务保持 `COMPANY_PENDING`，
+  不得标记 `COMPANY_PASS`。
 
 ## 6. 不在本任务范围
 
