@@ -1,0 +1,126 @@
+# P2-003L current company-intranet browser edge.  Use this template until
+# internal DNS and a browser-trusted certificate are approved.  The browser
+# connection is HTTP; API and Gateway upstreams remain verified internal TLS.
+# Keep all container ports loopback-only.  This Nginx process is the only
+# browser-facing boundary.
+
+map $http_upgrade $remote_ops_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 80;
+    server_name __REMOTE_OPS_BROWSER_SERVER_NAME__;
+
+    server_tokens off;
+    client_max_body_size 1m;
+
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy no-referrer always;
+    add_header X-Frame-Options DENY always;
+
+    # The API keeps /health for container probes.  Expose it under the same
+    # /api/ namespace used by the frontend without changing the upstream URI.
+    location = /api/health {
+        proxy_pass https://127.0.0.1:__API_BIND_PORT__/health;
+        proxy_http_version 1.1;
+        proxy_ssl_server_name on;
+        proxy_ssl_name api;
+        proxy_ssl_verify on;
+        proxy_ssl_trusted_certificate __REMOTE_OPS_INTERNAL_CA_FILE__;
+        proxy_set_header Host api;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto http;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_read_timeout 60s;
+    }
+
+    # API server certificate is signed by the controlled internal CA and has
+    # SAN DNS:api.  Keep that name while the upstream remains loopback-only.
+    location ^~ /api/ {
+        proxy_pass https://127.0.0.1:__API_BIND_PORT__;
+        proxy_http_version 1.1;
+        proxy_ssl_server_name on;
+        proxy_ssl_name api;
+        proxy_ssl_verify on;
+        proxy_ssl_trusted_certificate __REMOTE_OPS_INTERNAL_CA_FILE__;
+        proxy_set_header Host api;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto http;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_read_timeout 60s;
+    }
+
+    # The acceptance aid is proxied to the same API origin as the local-account
+    # session.  It is 404 unless explicitly enabled in .env.
+    location ^~ /p2-003e/ {
+        proxy_pass https://127.0.0.1:__API_BIND_PORT__;
+        proxy_http_version 1.1;
+        proxy_ssl_server_name on;
+        proxy_ssl_name api;
+        proxy_ssl_verify on;
+        proxy_ssl_trusted_certificate __REMOTE_OPS_INTERNAL_CA_FILE__;
+        proxy_set_header Host api;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto http;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_read_timeout 60s;
+    }
+
+    # Gateway accepts only the fixed browser protocol.  It converts the
+    # launch reference into HttpOnly cookies, then redirects to the fixed
+    # handoff route; neither a ticket nor a target URL is carried in a URL.
+    location ^~ /v1/browser/ {
+        proxy_pass https://127.0.0.1:__GATEWAY_BIND_PORT__;
+        proxy_http_version 1.1;
+        proxy_ssl_server_name on;
+        proxy_ssl_name gateway;
+        proxy_ssl_verify on;
+        proxy_ssl_trusted_certificate __REMOTE_OPS_INTERNAL_CA_FILE__;
+        proxy_set_header Host gateway;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto http;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_read_timeout 60s;
+    }
+
+    location = /guacamole {
+        return 302 /guacamole/;
+    }
+
+    # Keep the unlimited body policy scoped to Guacamole only; the server-level
+    # 1m bound remains in force for the control-plane locations.
+    location ^~ /guacamole/ {
+        client_max_body_size 0;
+        proxy_pass http://127.0.0.1:__GUACAMOLE_BIND_PORT__/guacamole/;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto http;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $remote_ops_connection_upgrade;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    # Formal Vue frontend.  SPA history fallback is handled inside the
+    # frontend container; the locations above remain more specific.
+    location / {
+        proxy_pass http://127.0.0.1:__FRONTEND_BIND_PORT__;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto http;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_read_timeout 60s;
+    }
+}

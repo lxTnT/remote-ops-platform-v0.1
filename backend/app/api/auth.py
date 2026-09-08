@@ -152,8 +152,18 @@ def _set_session_cookie(response: Response, token: str, settings: Settings) -> N
         max_age=settings.auth_session_ttl_seconds,
         httponly=True,
         secure=settings.auth_cookie_secure,
-        samesite="lax",
+        samesite="strict",
         path="/",
+    )
+
+
+def _delete_auth_cookie(response: Response, name: str, settings: Settings) -> None:
+    response.delete_cookie(
+        name,
+        path="/",
+        secure=settings.auth_cookie_secure,
+        httponly=True,
+        samesite="strict",
     )
 
 
@@ -213,7 +223,7 @@ def feishu_login(
         max_age=settings.auth_state_ttl_seconds,
         httponly=True,
         secure=settings.auth_cookie_secure,
-        samesite="lax",
+        samesite="strict",
         path="/",
     )
     return response
@@ -399,7 +409,7 @@ def feishu_callback(
         headers={"Cache-Control": "no-store"},
     )
     _set_session_cookie(json_response, raw_session_token, settings)
-    json_response.delete_cookie(OAUTH_STATE_COOKIE, path="/")
+    _delete_auth_cookie(json_response, OAUTH_STATE_COOKIE, settings)
     return json_response
 
 
@@ -462,7 +472,12 @@ def current_user(request: Request, session: DBSession) -> CurrentUserResponse:
 
 
 @router.post("/logout", response_model=LogoutResponse, summary="End current platform session")
-def logout(request: Request, response: Response, session: DBSession) -> LogoutResponse:
+def logout(
+    request: Request,
+    response: Response,
+    session: DBSession,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> LogoutResponse:
     raw_token = request.cookies.get(SESSION_COOKIE)
     if raw_token:
         auth_session = session.scalar(
@@ -481,6 +496,6 @@ def logout(request: Request, response: Response, session: DBSession) -> LogoutRe
                 object_id=auth_session.user_id,
             )
             session.commit()
-    response.delete_cookie(SESSION_COOKIE, path="/")
-    response.delete_cookie(OAUTH_STATE_COOKIE, path="/")
+    _delete_auth_cookie(response, SESSION_COOKIE, settings)
+    _delete_auth_cookie(response, OAUTH_STATE_COOKIE, settings)
     return LogoutResponse(logged_out=True)

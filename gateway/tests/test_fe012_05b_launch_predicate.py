@@ -67,9 +67,9 @@ def _connected_context():
         control_key=SecretStr("control-secret-test-02"),
         event_key=SecretStr("event-secret-test-03"),
         extension_key=SecretStr("extension-secret-test-04"),
+        browser_transport_mode="https",
         browser_allowed_origins=[AnyHttpUrl("https://ops.test")],
         handoff_allowed_paths=["/guacamole/"],
-        browser_cookie_secure=False,
     )
     from app.store import MemoryStore
 

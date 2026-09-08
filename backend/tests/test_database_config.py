@@ -25,14 +25,84 @@ def test_database_url_is_required(monkeypatch: pytest.MonkeyPatch) -> None:
         Settings(_env_file=None)
 
 
-def test_controlled_browser_origin_requires_one_https_origin() -> None:
+def test_controlled_browser_origin_accepts_one_selected_transport_origin() -> None:
     settings = Settings(
         _env_file=None,
         database_url="sqlite://",
         environment="controlled",
+        browser_transport_mode="https",
+        auth_cookie_secure=True,
         cors_origins=["https://ops.test"],
     )
     assert str(settings.cors_origins[0]).rstrip("/") == "https://ops.test"
+
+
+def test_controlled_browser_origin_accepts_explicit_http_transport_mode() -> None:
+    settings = Settings(
+        _env_file=None,
+        database_url="sqlite://",
+        environment="controlled",
+        browser_transport_mode="http",
+        cors_origins=["http://ops.test"],
+    )
+
+    assert settings.browser_transport_mode == "http"
+    assert str(settings.cors_origins[0]).rstrip("/") == "http://ops.test"
+
+
+def test_browser_transport_mode_derives_auth_cookie_security(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("APP_AUTH_COOKIE_SECURE", raising=False)
+
+    http_settings = Settings(
+        _env_file=None,
+        database_url="sqlite://",
+        browser_transport_mode="http",
+    )
+    https_settings = Settings(
+        _env_file=None,
+        database_url="sqlite://",
+        browser_transport_mode="https",
+    )
+
+    assert http_settings.auth_cookie_secure is False
+    assert https_settings.auth_cookie_secure is True
+
+
+@pytest.mark.parametrize(
+    ("browser_transport_mode", "auth_cookie_secure"),
+    [("http", True), ("https", False)],
+)
+def test_browser_transport_mode_rejects_conflicting_auth_cookie_security(
+    browser_transport_mode: str,
+    auth_cookie_secure: bool,
+) -> None:
+    with pytest.raises(ValidationError, match="APP_AUTH_COOKIE_SECURE"):
+        Settings(
+            _env_file=None,
+            database_url="sqlite://",
+            browser_transport_mode=browser_transport_mode,
+            auth_cookie_secure=auth_cookie_secure,
+        )
+
+
+@pytest.mark.parametrize(
+    ("browser_transport_mode", "origin"),
+    [("http", "https://ops.test"), ("https", "http://ops.test")],
+)
+def test_controlled_browser_origin_must_match_selected_transport(
+    browser_transport_mode: str,
+    origin: str,
+) -> None:
+    with pytest.raises(ValidationError, match="APP_CORS_ORIGINS"):
+        Settings(
+            _env_file=None,
+            database_url="sqlite://",
+            environment="controlled",
+            browser_transport_mode=browser_transport_mode,
+            cors_origins=[origin],
+        )
 
 
 def test_proxmox_api_base_url_requires_api2_json_prefix() -> None:
@@ -92,7 +162,7 @@ def test_legacy_region_mapping_is_accepted_but_ignored() -> None:
 
 @pytest.mark.parametrize(
     "origins",
-    [[], ["http://ops.test"], ["https://ops.test/path"], ["https://ops.test?a=1"]],
+    [[], ["https://ops.test/path"], ["https://ops.test?a=1"]],
 )
 def test_controlled_browser_origin_rejects_empty_or_non_origin_values(origins: list[str]) -> None:
     with pytest.raises(ValidationError, match="APP_CORS_ORIGINS"):
@@ -100,6 +170,7 @@ def test_controlled_browser_origin_rejects_empty_or_non_origin_values(origins: l
             _env_file=None,
             database_url="sqlite://",
             environment="controlled",
+            browser_transport_mode="https",
             cors_origins=origins,
         )
 

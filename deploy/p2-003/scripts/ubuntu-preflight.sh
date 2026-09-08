@@ -15,6 +15,7 @@ command -v curl >/dev/null 2>&1 || fail "curl is not installed"
 command -v ss >/dev/null 2>&1 || fail "ss is not installed"
 command -v python3 >/dev/null 2>&1 || fail "python3 is not installed"
 command -v realpath >/dev/null 2>&1 || fail "realpath is not installed"
+command -v nginx >/dev/null 2>&1 || fail "nginx is not installed"
 [[ -f .env ]] || fail ".env is missing; copy .env.example and fill controlled paths"
 [[ -f docker-compose.yml ]] || fail "docker-compose.yml is missing"
 
@@ -74,6 +75,18 @@ resolve_path() {
   local value="$1"
   if [[ "$value" = /* ]]; then printf '%s' "$value"; else printf '%s/%s' "$ROOT_DIR" "$value"; fi
 }
+
+browser_transport_mode="$(env_value BROWSER_TRANSPORT_MODE)"
+browser_nginx_template="$(env_value BROWSER_NGINX_TEMPLATE)"
+browser_nginx_config_file="$(env_value BROWSER_NGINX_CONFIG_FILE)"
+browser_nginx_template_path="$ROOT_DIR/nginx/$browser_nginx_template"
+[[ -r "$browser_nginx_template_path" ]] || fail "selected browser Nginx template is not readable"
+if [[ "$browser_nginx_config_file" != /* ]]; then
+  browser_nginx_config_file="$ROOT_DIR/$browser_nginx_config_file"
+fi
+[[ -r "$browser_nginx_config_file" ]] || fail "active browser Nginx configuration is not readable"
+python3 "$ROOT_DIR/scripts/validate-nginx-browser.py" "$browser_transport_mode" "$browser_nginx_config_file" || fail "active browser Nginx configuration does not match selected transport mode"
+nginx -t >/dev/null 2>&1 || fail "Nginx configuration test failed"
 
 for key in "${secret_paths[@]}" "${cert_paths[@]}" GUACAMOLE_ENTRYPOINT_HOST_PATH GUACAMOLE_EXTENSION_JAR_HOST_PATH GUACAMOLE_CONNECTION_CATALOG_HOST_PATH; do
   value="$(env_value "$key")"

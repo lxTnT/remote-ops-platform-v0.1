@@ -110,7 +110,8 @@ DEV-002 或 P2-002 的数据卷。
 
 最终包应同时包含
 `docs/development/P2-003F-公司Ubuntu受控闭环手册.md`。该手册是从空库执行的唯一
-权威顺序，覆盖受控 Feishu/RDP/Proxmox egress 证据、Nginx HTTPS、管理员本地安全登录、真实
+权威顺序，覆盖受控 Feishu/RDP/Proxmox egress 证据、当前 Nginx HTTP 浏览器入口（保留 HTTPS
+迁移模板）、管理员本地安全登录、真实
 Base 同步、API 创建 `TEST`/`DEDICATED`/`ENABLED` 环境与 `AVAILABLE` 实例、只读 PVE
 refresh、OPERATOR 首次改密、catalog（含受控 NLA 最小测试账号）、Fixture、应用内
 只读预检、短时效服务端 readiness gate、浏览器 cookie-only handoff 和清理回滚。

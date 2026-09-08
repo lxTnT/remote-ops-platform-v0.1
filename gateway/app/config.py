@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import ipaddress
 from functools import lru_cache
+from typing import Literal
 from urllib.parse import urlsplit
 
 from pydantic import AnyHttpUrl, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+BrowserTransportMode = Literal["http", "https"]
 
 
 class Settings(BaseSettings):
@@ -28,7 +31,8 @@ class Settings(BaseSettings):
     # ``None`` is intentionally fail-closed for the pre-production scaffold.
     extension_key: SecretStr | None = None
     browser_allowed_origins: list[AnyHttpUrl] = Field(default_factory=list)
-    browser_cookie_secure: bool = True
+    browser_transport_mode: BrowserTransportMode = "http"
+    browser_cookie_secure: bool = False
     browser_cookie_name: str = "remote_ops_browser_session"
     guacamole_ticket_cookie_name: str = "remote_ops_guacamole_ticket"
     # P2-003B must set the concrete Guacamole browser path after its 1.6.0
@@ -119,7 +123,7 @@ class Settings(BaseSettings):
         for origin in (self.browser_allowed_origins[0], self.guacamole_browser_origin):
             parsed = urlsplit(str(origin))
             if (
-                parsed.scheme != "https"
+                parsed.scheme != self.browser_transport_mode
                 or not parsed.hostname
                 or parsed.username
                 or parsed.password
@@ -127,7 +131,10 @@ class Settings(BaseSettings):
                 or parsed.query
                 or parsed.fragment
             ):
-                raise ValueError("controlled browser origins must be pathless HTTPS origins")
+                raise ValueError(
+                    "controlled browser origins must be pathless "
+                    f"{self.browser_transport_mode} origins"
+                )
             try:
                 port = parsed.port
                 if port is not None and not 1 <= port <= 65_535:
@@ -138,6 +145,15 @@ class Settings(BaseSettings):
             self.guacamole_browser_origin
         ).rstrip("/"):
             raise ValueError("controlled browser origin settings must match exactly")
+        return self
+
+    @model_validator(mode="after")
+    def validate_browser_transport_security(self) -> Settings:
+        expected_secure = self.browser_transport_mode == "https"
+        if "browser_cookie_secure" not in self.model_fields_set:
+            self.browser_cookie_secure = expected_secure
+        elif self.browser_cookie_secure != expected_secure:
+            raise ValueError("GATEWAY_BROWSER_COOKIE_SECURE must match browser transport mode")
         return self
 
     @model_validator(mode="after")

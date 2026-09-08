@@ -200,9 +200,9 @@ def make_service(
         gateway_key=SecretStr("gateway-secret-test-01"),
         control_key=SecretStr("control-secret-test-02"),
         event_key=SecretStr("event-secret-test-03"),
+        browser_transport_mode="https",
         browser_allowed_origins=[AnyHttpUrl("https://ops.test")],
         handoff_allowed_paths=["/guacamole/"],
-        browser_cookie_secure=False,
     )
     store = MemoryStore()
     control = FakeControl()
@@ -221,9 +221,9 @@ def make_custom_service(
         gateway_key=SecretStr("gateway-secret-test-01"),
         control_key=SecretStr("control-secret-test-02"),
         event_key=SecretStr("event-secret-test-03"),
+        browser_transport_mode="https",
         browser_allowed_origins=[AnyHttpUrl("https://ops.test")],
         handoff_allowed_paths=["/guacamole/"],
-        browser_cookie_secure=False,
     )
     configured_control = control or FakeControl()
     return (

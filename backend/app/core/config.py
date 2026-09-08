@@ -1,8 +1,11 @@
 from functools import lru_cache
+from typing import Literal
 from urllib.parse import urlsplit
 
 from pydantic import AnyHttpUrl, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+BrowserTransportMode = Literal["http", "https"]
 
 
 class Settings(BaseSettings):
@@ -40,7 +43,8 @@ class Settings(BaseSettings):
     feishu_allowed_tenant_keys: list[str] = []
     auth_state_ttl_seconds: int = 600
     auth_session_ttl_seconds: int = 86_400
-    auth_cookie_secure: bool = True
+    auth_cookie_secure: bool = False
+    browser_transport_mode: BrowserTransportMode = "http"
     local_password_enabled: bool = True
     # Kept enabled for the existing Fake provider tests; controlled/company
     # deployments set APP_FEISHU_OAUTH_ENABLED=false until real OAuth is ready.
@@ -127,7 +131,7 @@ class Settings(BaseSettings):
             raise ValueError("controlled APP_CORS_ORIGINS must contain exactly one origin")
         origin = urlsplit(str(self.cors_origins[0]))
         if (
-            origin.scheme != "https"
+            origin.scheme != self.browser_transport_mode
             or not origin.hostname
             or origin.username
             or origin.password
@@ -135,13 +139,25 @@ class Settings(BaseSettings):
             or origin.query
             or origin.fragment
         ):
-            raise ValueError("controlled APP_CORS_ORIGINS must be a pathless HTTPS origin")
+            raise ValueError(
+                "controlled APP_CORS_ORIGINS must be a pathless "
+                f"{self.browser_transport_mode} origin"
+            )
         try:
             port = origin.port
             if port is not None and not 1 <= port <= 65_535:
                 raise ValueError("port is out of range")
         except ValueError as error:
             raise ValueError("controlled APP_CORS_ORIGINS has an invalid port") from error
+        return self
+
+    @model_validator(mode="after")
+    def validate_browser_transport_security(self) -> "Settings":
+        expected_secure = self.browser_transport_mode == "https"
+        if "auth_cookie_secure" not in self.model_fields_set:
+            self.auth_cookie_secure = expected_secure
+        elif self.auth_cookie_secure != expected_secure:
+            raise ValueError("APP_AUTH_COOKIE_SECURE must match browser transport mode")
         return self
 
     @model_validator(mode="after")

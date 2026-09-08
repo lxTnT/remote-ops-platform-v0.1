@@ -119,9 +119,9 @@ def _settings(**overrides: object) -> Settings:
         "control_key": SecretStr("control-secret-test-02"),
         "event_key": SecretStr("event-secret-test-03"),
         "extension_key": SecretStr("extension-secret-test-04"),
+        "browser_transport_mode": "https",
         "browser_allowed_origins": [AnyHttpUrl("https://ops.test")],
         "handoff_allowed_paths": ["/guacamole/"],
-        "browser_cookie_secure": False,
     }
     values.update(overrides)
     return Settings(**values)
@@ -177,7 +177,7 @@ def test_revoke_reason_reaches_gateway_service_and_http_store(reason: str) -> No
     store = _ReasonStore()
     service, _ = _service(store=store)
     application = create_app(service.settings, configured_service=service)
-    client = TestClient(application)
+    client = TestClient(application, base_url="https://testserver")
     lease_id = uuid4()
     launch_reference = f"remote-launch:{uuid4()}"
 
@@ -218,7 +218,7 @@ def test_ticket_cookie_response_header_uses_configured_ttl_and_reconnect_reissue
     service, _store = _service(browser_ticket_ttl_seconds=120)
     _lease_id, launch_reference = _issue(service)
     application = create_app(service.settings, configured_service=service)
-    client = TestClient(application)
+    client = TestClient(application, base_url="https://testserver")
 
     redeemed = client.post(
         "/v1/browser/redeem",
@@ -229,6 +229,10 @@ def test_ticket_cookie_response_header_uses_configured_ttl_and_reconnect_reissue
     assert redeemed.status_code == 303
     assert any(
         "remote_ops_guacamole_ticket=" in value and "Max-Age=120" in value
+        for value in redeemed.headers.get_list("set-cookie")
+    )
+    assert any(
+        "remote_ops_guacamole_ticket=" in value and "Secure" in value
         for value in redeemed.headers.get_list("set-cookie")
     )
 
@@ -247,6 +251,30 @@ def test_ticket_cookie_response_header_uses_configured_ttl_and_reconnect_reissue
     )
 
 
+def test_http_ticket_cookie_response_omits_secure_but_keeps_cookie_contract() -> None:
+    service, _store = _service(
+        browser_transport_mode="http",
+        browser_allowed_origins=[AnyHttpUrl("http://ops.test")],
+    )
+    _lease_id, launch_reference = _issue(service)
+    application = create_app(service.settings, configured_service=service)
+    client = TestClient(application, base_url="http://testserver")
+
+    redeemed = client.post(
+        "/v1/browser/redeem",
+        json={"launch_reference": launch_reference, "redeem_attempt_id": str(uuid4())},
+        headers={"Origin": "http://ops.test"},
+        follow_redirects=False,
+    )
+
+    assert redeemed.status_code == 303
+    set_cookie = "\n".join(redeemed.headers.get_list("set-cookie"))
+    assert "HttpOnly" in set_cookie
+    assert "SameSite=strict" in set_cookie
+    assert "Path=/" in set_cookie
+    assert "Secure" not in set_cookie
+
+
 def test_new_redeem_rotates_legacy_guacamole_cookie_paths_before_extension_connect() -> None:
     """A same-browser Lease-B handoff must not submit a legacy path cookie first."""
 
@@ -258,7 +286,7 @@ def test_new_redeem_rotates_legacy_guacamole_cookie_paths_before_extension_conne
     def guacamole_cookie_probe(request: Request) -> dict[str, str]:
         return {"cookie": request.headers.get("cookie", "")}
 
-    client = TestClient(application)
+    client = TestClient(application, base_url="https://testserver")
 
     first = client.post(
         "/v1/browser/redeem",
@@ -337,7 +365,7 @@ def test_revoke_request_accepts_user_disconnect_without_widening_other_reasons()
     service, _store = _service()
     lease_id, launch_reference = _issue(service)
     application = create_app(service.settings, configured_service=service)
-    client = TestClient(application)
+    client = TestClient(application, base_url="https://testserver")
     response = client.post(
         "/v1/launches/revoke",
         json={
@@ -355,7 +383,7 @@ def test_revoke_http_is_idempotent_only_for_same_lease_and_reference() -> None:
     service, _store = _service()
     lease_id, launch_reference = _issue(service)
     application = create_app(service.settings, configured_service=service)
-    client = TestClient(application)
+    client = TestClient(application, base_url="https://testserver")
     headers = {"X-Remote-Ops-Gateway-Key": service.settings.gateway_key.get_secret_value()}
     payload = {
         "lease_id": str(lease_id),
@@ -394,7 +422,7 @@ def test_revoke_http_rejects_empty_or_whitespace_launch_reference(
 ) -> None:
     service, _store = _service()
     application = create_app(service.settings, configured_service=service)
-    client = TestClient(application)
+    client = TestClient(application, base_url="https://testserver")
     response = client.post(
         "/v1/launches/revoke",
         json={

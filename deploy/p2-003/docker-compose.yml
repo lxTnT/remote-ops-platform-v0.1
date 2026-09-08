@@ -29,6 +29,7 @@ services:
     restart: "no"
     environment:
       APP_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
+      APP_BROWSER_TRANSPORT_MODE: ${BROWSER_TRANSPORT_MODE:?set BROWSER_TRANSPORT_MODE}
       APP_DATABASE_HOST: app-mysql
       APP_DATABASE_PORT: "3306"
       APP_DATABASE_NAME: ${APP_MYSQL_DATABASE:?set APP_MYSQL_DATABASE}
@@ -45,6 +46,7 @@ services:
     restart: unless-stopped
     environment:
       APP_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
+      APP_BROWSER_TRANSPORT_MODE: ${BROWSER_TRANSPORT_MODE:?set BROWSER_TRANSPORT_MODE}
       APP_LOG_LEVEL: ${APP_LOG_LEVEL:-INFO}
       APP_DATABASE_HOST: app-mysql
       APP_DATABASE_PORT: "3306"
@@ -136,6 +138,7 @@ services:
     restart: unless-stopped
     environment:
       APP_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
+      APP_BROWSER_TRANSPORT_MODE: ${BROWSER_TRANSPORT_MODE:?set BROWSER_TRANSPORT_MODE}
       APP_DATABASE_HOST: app-mysql
       APP_DATABASE_PORT: "3306"
       APP_DATABASE_NAME: ${APP_MYSQL_DATABASE:?set APP_MYSQL_DATABASE}
@@ -172,6 +175,7 @@ services:
     tty: true
     environment:
       APP_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
+      APP_BROWSER_TRANSPORT_MODE: ${BROWSER_TRANSPORT_MODE:?set BROWSER_TRANSPORT_MODE}
       APP_DATABASE_HOST: app-mysql
       APP_DATABASE_PORT: "3306"
       APP_DATABASE_NAME: ${APP_MYSQL_DATABASE:?set APP_MYSQL_DATABASE}
@@ -200,6 +204,7 @@ services:
     restart: "no"
     environment:
       APP_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
+      APP_BROWSER_TRANSPORT_MODE: ${BROWSER_TRANSPORT_MODE:?set BROWSER_TRANSPORT_MODE}
       APP_DATABASE_HOST: app-mysql
       APP_DATABASE_PORT: "3306"
       APP_DATABASE_NAME: ${APP_MYSQL_DATABASE:?set APP_MYSQL_DATABASE}
@@ -224,6 +229,7 @@ services:
     restart: "no"
     environment:
       APP_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
+      APP_BROWSER_TRANSPORT_MODE: ${BROWSER_TRANSPORT_MODE:?set BROWSER_TRANSPORT_MODE}
       APP_DATABASE_HOST: app-mysql
       APP_DATABASE_PORT: "3306"
       APP_DATABASE_NAME: ${APP_MYSQL_DATABASE:?set APP_MYSQL_DATABASE}
@@ -269,6 +275,7 @@ services:
     restart: "no"
     environment:
       APP_ENVIRONMENT: controlled-validation
+      APP_BROWSER_TRANSPORT_MODE: ${BROWSER_TRANSPORT_MODE:?set BROWSER_TRANSPORT_MODE}
       APP_DATABASE_HOST: p2-003e-empty-mysql
       APP_DATABASE_PORT: "3306"
       APP_DATABASE_NAME: remote_ops_p2_003e_empty_validation
@@ -284,6 +291,7 @@ services:
     restart: unless-stopped
     environment:
       APP_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
+      APP_BROWSER_TRANSPORT_MODE: ${BROWSER_TRANSPORT_MODE:?set BROWSER_TRANSPORT_MODE}
       APP_DATABASE_HOST: app-mysql
       APP_DATABASE_PORT: "3306"
       APP_DATABASE_NAME: ${APP_MYSQL_DATABASE:?set APP_MYSQL_DATABASE}
@@ -352,6 +360,7 @@ services:
     restart: "no"
     environment:
       GATEWAY_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
+      GATEWAY_BROWSER_TRANSPORT_MODE: ${BROWSER_TRANSPORT_MODE:?set BROWSER_TRANSPORT_MODE}
       GATEWAY_DATABASE_HOST: gateway-db
       GATEWAY_DATABASE_PORT: "3306"
       GATEWAY_DATABASE_NAME: ${GATEWAY_MYSQL_DATABASE:?set GATEWAY_MYSQL_DATABASE}
@@ -375,6 +384,7 @@ services:
     restart: unless-stopped
     environment:
       GATEWAY_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
+      GATEWAY_BROWSER_TRANSPORT_MODE: ${BROWSER_TRANSPORT_MODE:?set BROWSER_TRANSPORT_MODE}
       GATEWAY_LOG_LEVEL: ${GATEWAY_LOG_LEVEL:-INFO}
       GATEWAY_DATABASE_HOST: gateway-db
       GATEWAY_DATABASE_PORT: "3306"
@@ -388,7 +398,6 @@ services:
       GATEWAY_BROWSER_ALLOWED_ORIGINS: ${GATEWAY_BROWSER_ALLOWED_ORIGINS:?set GATEWAY_BROWSER_ALLOWED_ORIGINS}
       GATEWAY_GUACAMOLE_BROWSER_ORIGIN: ${GATEWAY_GUACAMOLE_BROWSER_ORIGIN:?set GATEWAY_GUACAMOLE_BROWSER_ORIGIN}
       GATEWAY_HANDOFF_ALLOWED_PATHS: ${GATEWAY_HANDOFF_ALLOWED_PATHS:-[]}
-      GATEWAY_BROWSER_COOKIE_SECURE: "true"
       GATEWAY_TLS_CERT_FILE: /run/secrets/gateway_tls_cert
       GATEWAY_TLS_KEY_FILE: /run/secrets/gateway_tls_key
     secrets: [gateway_db_password, gateway_key, control_key, event_key, extension_key, api_tls_ca, gateway_tls_cert, gateway_tls_key]
@@ -409,6 +418,7 @@ services:
     restart: unless-stopped
     environment:
       GATEWAY_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
+      GATEWAY_BROWSER_TRANSPORT_MODE: ${BROWSER_TRANSPORT_MODE:?set BROWSER_TRANSPORT_MODE}
       GATEWAY_DATABASE_HOST: gateway-db
       GATEWAY_DATABASE_PORT: "3306"
       GATEWAY_DATABASE_NAME: ${GATEWAY_MYSQL_DATABASE:?set GATEWAY_MYSQL_DATABASE}

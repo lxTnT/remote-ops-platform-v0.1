@@ -10,6 +10,11 @@ sync-now runtime-env、bootstrap-admin TTY、OPERATOR 字段、Proxmox egress、
 洁净复验。公司批准origin、Nginx、Proxmox egress和真实Guacamole闭环仍须保留现场证据。本手册任何本机PASS均不得
 写成公司现场通过。
 
+2026-09-08 追加 P2-003L：在公司内部 DNS、匹配证书 SAN 和浏览器可信 CA
+具备之前，当前浏览器外层入口采用 HTTP。`BROWSER_TRANSPORT_MODE`、三项
+browser origin、Cookie 属性和 Nginx 模板必须保持同一模式；API/Gateway
+之间的内部 HTTPS、CSRF、Cookie-only handoff、RDP 和网络边界合同不变。
+
 本手册定义从**空的 P2-003 `app-mysql`**到一次真实、可审计的 Guacamole
 浏览器闭环的唯一操作路径。它不允许复制其他 Compose 项目的数据卷，也不允许
 直接写 `hospitals` 或其他业务表。真实医院、地址、证书、账号、密码、Token、目录
@@ -50,7 +55,7 @@ Windows测试VM的自签名RDP证书暂按D-054/ADR-0046处理：仅公司内网
 Feishu Base → sync-worker → P2-003 app-mysql
 管理员本地安全登录 → API → TEST/DEDICATED/ENABLED 环境和 AVAILABLE 实例
 API → 只读 Proxmox refresh → 当前 RUNNING 快照
-工作机浏览器 HTTPS → Nginx → API / Gateway / Guacamole → guacd → 已批准 Windows RDP
+工作机浏览器 HTTP（当前阶段） → Nginx → API / Gateway / Guacamole → guacd → 已批准 Windows RDP
 ```
 
 ## 1. 首次部署与受控网络输入
@@ -75,7 +80,9 @@ install -d -m 700 deploy/p2-003/runtime/acceptance deploy/p2-003/runtime/results
 | `P2_003_RDP_EGRESS_EVIDENCE_FILE` | 公司 IT/安全 | 证明仅 guacd 可到获批 Windows RDP 目标 | 文件缺失或非 PASS，`validate` 必须失败。 |
 | `P2_003_PROXMOX_EGRESS_EVIDENCE_FILE` | 公司 IT/安全 | 证明仅 API 可到获批 Proxmox HTTPS 出口 | 文件缺失或非 PASS，`validate` 必须失败。 |
 | `P2_003_INGRESS_EGRESS_EVIDENCE_FILE` | 公司 IT/安全 | 证明三个 loopback ingress bridge 未被扩大为任意外联 | 文件缺失或非 PASS，`validate` 必须失败。 |
-| `APP_CORS_ORIGINS`、`GATEWAY_BROWSER_ALLOWED_ORIGINS`、`GATEWAY_GUACAMOLE_BROWSER_ORIGIN` | 平台管理员，取自本手册第 2 节 Nginx HTTPS origin | Cookie 写操作 CSRF、Gateway browser redeem 和 Guacamole redirect 的同源边界 | 三者必须为同一个原始值、单一且无路径的 canonical `https://` origin；前两项必须是单元素 JSON 数组。空值、HTTP、路径、占位符或任意不一致都会使 preflight/config fail closed；不得关闭 CSRF 或 Secure Cookie。 |
+| `BROWSER_TRANSPORT_MODE` | 项目经理/平台管理员，当前为 `http`；HTTPS 迁移另行批准 | 统一驱动 Backend/Gateway Cookie、三项 browser origin 和 Nginx 模板 | 只允许 `http` 或 `https`；必须与三项 origin 的 scheme、Cookie `Secure` 属性和选定模板一致，缺失或冲突时 preflight/config fail closed。 |
+| `BROWSER_NGINX_TEMPLATE` / `BROWSER_NGINX_CONFIG_FILE` | 平台管理员，当前分别为 HTTP 模板文件名和主机 Nginx 配置路径 | 选择并检查当前激活的浏览器边缘配置 | 当前模板必须为 `remote-ops-p2-003-http.conf.template`，激活配置必须通过监听端口、路由、WebSocket、`X-Forwarded-Proto` 和内部 TLS 校验门禁；HTTPS 迁移时两者必须整体切换。 |
+| `APP_CORS_ORIGINS`、`GATEWAY_BROWSER_ALLOWED_ORIGINS`、`GATEWAY_GUACAMOLE_BROWSER_ORIGIN` | 平台管理员，取自本手册第 2 节当前 Nginx browser origin | Cookie 写操作 CSRF、Gateway browser redeem 和 Guacamole redirect 的同源边界 | 三者必须为同一个原始值、单一且无路径的 canonical origin；当前阶段为 `http://`，HTTPS 迁移时整体切换为匹配可信证书的 `https://`。前两项必须是单元素 JSON 数组；空值、混用 scheme、路径、占位符或任意不一致都会使 preflight/config fail closed。 |
 | `APP_PROXMOX_API_BASE_URL` | 平台管理员，填写受控 PVE 地址 | API 容器只读刷新入口 | 必须是 `https://<受控主机>:8006/api2/json`（可带尾斜杠），不得省略 `/api2/json`，不得含 userinfo、query 或 fragment；宿主机可达不等于 API 容器可达。 |
 | `GUACAMOLE_ENTRYPOINT_HOST_PATH` | 平台管理员，指向包内 `deploy/p2-003/scripts/guacamole-entrypoint.sh` | Guacamole Secret 权限兼容包装器 | 必须是包内受控 Bash 文件；wrapper 以 root 读取 root-only Secret，复制到容器临时目录为 `guacamole` 用户 0400 后降权执行官方 entrypoint，不打印或持久化 Secret。 |
 | `GATEWAY_LAUNCH_TTL_SECONDS` / `GATEWAY_BROWSER_TICKET_TTL_SECONDS` | 平台管理员，按受控测试设置 | Gateway launch 与浏览器 ticket 的绝对有效期 | 默认均为 300 秒；ticket 不得超过 launch TTL。redeem/reconnect 的 Cookie `Max-Age` 由实际剩余 TTL 计算；不得用旧的 60 秒固定值覆盖。 |
@@ -145,15 +152,17 @@ EMPTY_FIXTURE_FAIL_CLOSED: PASS
 
 该门禁不读取或修改持久的 `app-mysql` 卷，也不使用飞书、PVE、Gateway 或 catalog Secret。
 
-## 2. 公司工作机浏览器 HTTPS 入口
+## 2. 公司工作机浏览器入口（当前 HTTP）
 
-将 `deploy/p2-003/nginx/remote-ops-p2-003.conf.template` 复制到公司 Ubuntu 的
+当前阶段将 `deploy/p2-003/nginx/remote-ops-p2-003-http.conf.template` 复制到公司 Ubuntu 的
 `/etc/nginx/conf.d/remote-ops-p2-003.conf`，仅在公司环境替换所有
-`__UPPERCASE_PLACEHOLDER__`。详见同目录 `README.md` 的证书来源、路径、Nginx
-WebSocket 和失败分支。
+`__UPPERCASE_PLACEHOLDER__`。详见同目录 `README.md` 的内部 CA 来源、路径、Nginx
+WebSocket 和失败分支。现有 `remote-ops-p2-003.conf.template` 是后续 HTTPS
+迁移输入，不是当前模板。
 
 Nginx 通过本机回环访问：API `8010`、Gateway `8090`、Guacamole `8180`（端口以
-`.env` 为准）。它必须验证 API/Gateway 的内部 CA，浏览器必须信任浏览器证书的 CA。
+`.env` 为准）。它必须验证 API/Gateway 的内部 CA；当前 HTTP 浏览器边缘不需要浏览器证书。
+当前 HTTP 阶段不需要浏览器证书，但入口必须受公司内网防火墙或等效访问控制限制。
 容器端口仍只能为 `127.0.0.1`，禁止把 API/Gateway/Guacamole 直接暴露给工作机。
 
 配置完成后：
@@ -161,15 +170,16 @@ Nginx 通过本机回环访问：API `8010`、Gateway `8090`、Guacamole `8180`�
 ```bash
 sudo nginx -t
 sudo systemctl reload nginx
-sudo ss -lntp | grep ':443'
+sudo ss -lntp | grep ':80'
 ```
 
-`.env.example` 中的 `https://<approved-browser-origin>` 是保留占位符，不是可运行配置；复制
-后必须在公司受控 `.env` 中把三项替换为同一个批准 origin。不要把该值写回 Git 或脱敏证据。
-`ubuntu-preflight.sh` 会在 Compose 之前拒绝占位符、空数组、非 HTTPS、带路径或三项不一致，
-因此复制模板后直接执行 preflight 失败是预期的安全结果。
+`.env.example` 中的 `http://<approved-browser-origin>` 是保留占位符，不是可运行配置；复制
+后必须在公司受控 `.env` 中设置 `BROWSER_TRANSPORT_MODE=http`，并把三项替换为同一个
+批准的 HTTP origin。不要把该值写回 Git 或脱敏证据。
+`ubuntu-preflight.sh` 会在 Compose 之前拒绝占位符、空数组、未选中的 scheme、带路径或三项
+不一致，因此复制模板后直接执行 preflight 失败是预期的安全结果。
 
-在工作机浏览器中访问批准的 HTTPS origin 加 `/p2-003e/acceptance`。未显式设置
+在工作机浏览器中访问批准的 HTTP origin 加 `/p2-003e/acceptance`。未显式设置
 `APP_P2_003E_ACCEPTANCE_UI_ENABLED=true` 时必须返回 404；这证明测试辅助页不会在
 常态下暴露。
 
@@ -223,7 +233,7 @@ export API_PORT="$(awk -F= '$1=="API_BIND_PORT"{print $2;exit}' deploy/p2-003/.e
 export API_PORT="${API_PORT:-8010}"
 export API_CA="$(awk -F= '$1=="API_TLS_CA_FILE"{print $2;exit}' deploy/p2-003/.env)"
 case "$API_CA" in /*) ;; *) API_CA="$P2_ROOT/deploy/p2-003/${API_CA#./}";; esac
-export BROWSER_ORIGIN='https://<已批准浏览器入口>'
+export BROWSER_ORIGIN='http://<已批准浏览器入口>'
 export ADMIN_COOKIE="$P2_ROOT/deploy/p2-003/runtime/acceptance/admin.cookies"
 
 api_post() {
@@ -275,8 +285,8 @@ PY
 ```
 
 401 表示密码/账号不正确；403 `CSRF_ORIGIN_*` 表示 `BROWSER_ORIGIN` 与
-`APP_CORS_ORIGINS` 不一致；TLS 错误表示 CA/SAN/loopback proxy 不正确。三者都不得
-通过关闭 Secure Cookie、关闭 CSRF 或改用 HTTP 规避。
+`APP_CORS_ORIGINS` 不一致；内部 TLS 错误表示 API CA/SAN/loopback proxy 不正确。
+不得通过关闭 Secure Cookie、关闭 CSRF、混用 HTTP/HTTPS 或绕过内部 TLS 检查规避。
 
 ## 4. 同步医院主数据到当前 P2-003 库
 
@@ -578,16 +588,16 @@ catalog 必须只包含当前 fixture 指定的一个 connection，且只能出�
 
 ## 7. 真实浏览器 handoff 与验收矩阵
 
-预检 PASS 后，在公司工作机的同一 HTTPS origin 打开：
+预检 PASS 后，在公司工作机的同一 HTTP origin 打开：
 
 ```text
-https://<批准入口>/p2-003e/acceptance
+http://<批准入口>/p2-003e/acceptance
 ```
 
-受控页面的唯一允许链路是：通过 gate 绑定的 exact OPERATOR 本地登录（Secure HttpOnly
-session cookie）→ 平台服务端确认未过期 gate 且 fixture/OPERATOR/PVE 快照仍有效 →
+受控页面的唯一允许链路是：通过 gate 绑定的 exact OPERATOR 本地登录（当前 HTTP 模式下为不带
+Secure 的 HttpOnly session cookie）→ 平台服务端确认未过期 gate 且 fixture/OPERATOR/PVE 快照仍有效 →
 平台 API 创建 lease/launch → 同源 `POST /v1/browser/redeem` → Gateway 将 ticket 写入
-Secure HttpOnly cookie → 固定 `303 /v1/browser/handoff` → 固定 `/guacamole/`。页面不
+HttpOnly cookie → 固定 `303 /v1/browser/handoff` → 固定 `/guacamole/`。页面不
 列出环境，也不接受环境/用户参数；任何生产、非 TEST、非 DEDICATED、非 gate 绑定的环境
 均不得显示或 launch。ticket、密码、bearer 和 RDP 目标都不应出现在地址栏、页面、日志
 或回传材料中。
@@ -714,7 +724,7 @@ PY
 ```
 
 任一 PATCH 返回 409 时，先确认 lease/slot 已进入终态；不得直接写数据库。401/403 时
-重新建立管理员会话并保持相同 HTTPS Origin；404 时从公司侧响应文件重新提取对应 UUID，
+重新建立管理员会话并保持相同的当前 HTTP Origin；404 时从公司侧响应文件重新提取对应 UUID，
 不得猜测 ID。
 
 随后停用/旋转 catalog 使用的最小测试账号，删除受控 catalog 中本次认证参数，并删除

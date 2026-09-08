@@ -104,6 +104,38 @@ def test_local_login_me_and_password_change(local_context) -> None:
     assert session.get(User, admin.id).last_login_at is not None
 
 
+def test_local_session_cookie_uses_browser_transport_security_contract(local_context) -> None:
+    client, _session, _admin = local_context
+    response = client.post(
+        "/api/v1/auth/local/login",
+        json={"username": "admin", "password": "Admin-Password-123!"},
+    )
+
+    assert response.status_code == 200
+    set_cookie = response.headers["set-cookie"]
+    assert "HttpOnly" in set_cookie
+    assert "SameSite=strict" in set_cookie
+    assert "Secure" not in set_cookie
+
+
+def test_logout_cookie_uses_browser_transport_security_contract(local_context) -> None:
+    client, _session, _admin = local_context
+    login = client.post(
+        "/api/v1/auth/local/login",
+        json={"username": "admin", "password": "Admin-Password-123!"},
+    )
+    assert login.status_code == 200
+
+    logout = client.post("/api/v1/auth/logout")
+
+    assert logout.status_code == 200
+    set_cookie = "\n".join(logout.headers.get_list("set-cookie"))
+    assert 'platform_session=""' in set_cookie
+    assert "HttpOnly" in set_cookie
+    assert "SameSite=strict" in set_cookie
+    assert "Secure" not in set_cookie
+
+
 def test_failed_local_login_locks_user(local_context) -> None:
     client, session, admin = local_context
     for _ in range(5):

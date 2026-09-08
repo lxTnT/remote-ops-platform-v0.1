@@ -109,9 +109,9 @@ def make_extension_service(
         control_key=SecretStr("control-secret-test-02"),
         event_key=SecretStr("event-secret-test-03"),
         extension_key=SecretStr("extension-secret-test-04"),
+        browser_transport_mode="https",
         browser_allowed_origins=[AnyHttpUrl("https://ops.test")],
         handoff_allowed_paths=["/guacamole/"],
-        browser_cookie_secure=False,
     )
     store = store or MemoryStore()
     return GatewayService(
@@ -238,7 +238,9 @@ def test_transfer_status_http_adapter_normalizes_service_base_model() -> None:
         reason_code="OK",
         observed_at=datetime.now(timezone.utc),
     )
-    client = TestClient(create_app(service.settings, configured_service=service))
+    client = TestClient(
+        create_app(service.settings, configured_service=service), base_url="https://testserver"
+    )
 
     response = client.post(
         "/v1/extension/transfer-status",
@@ -286,7 +288,9 @@ def test_transfer_status_http_adapter_preserves_lease_scoped_denial() -> None:
         reason_code="GUACAMOLE_BROWSER_SESSION_REVOKED",
         observed_at=datetime.now(timezone.utc),
     )
-    client = TestClient(create_app(service.settings, configured_service=service))
+    client = TestClient(
+        create_app(service.settings, configured_service=service), base_url="https://testserver"
+    )
 
     response = client.post(
         "/v1/extension/transfer-status",
@@ -317,7 +321,9 @@ def test_transfer_status_http_adapter_rejects_missing_backend_contract_fields() 
             "reason_code": "OK",
         },
     )
-    client = TestClient(create_app(service.settings, configured_service=service))
+    client = TestClient(
+        create_app(service.settings, configured_service=service), base_url="https://testserver"
+    )
 
     response = client.post(
         "/v1/extension/transfer-status",
@@ -396,7 +402,7 @@ def test_extension_redeem_rejects_catalog_changed_after_launch() -> None:
 def test_extension_event_is_authenticated_and_idempotent_at_http_seam() -> None:
     service, _store, _control, _lease_id, launch_reference = _issued_service()
     application = create_app(service.settings, configured_service=service)
-    client = TestClient(application)
+    client = TestClient(application, base_url="https://testserver")
     redirect = service.redeem(
         launch_reference=launch_reference,
         attempt_id=uuid4(),
@@ -434,7 +440,7 @@ def test_extension_event_is_authenticated_and_idempotent_at_http_seam() -> None:
 def test_extension_redeem_http_response_is_authenticated_and_narrow() -> None:
     service, _store, _control, _lease_id, launch_reference = _issued_service()
     application = create_app(service.settings, configured_service=service)
-    client = TestClient(application)
+    client = TestClient(application, base_url="https://testserver")
     redirect = service.redeem(
         launch_reference=launch_reference,
         attempt_id=uuid4(),
@@ -613,7 +619,9 @@ def test_extension_event_rejection_logs_a_fixed_diagnostic_reason(caplog) -> Non
         origin="https://ops.test",
     )
     service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
-    client = TestClient(create_app(service.settings, configured_service=service))
+    client = TestClient(
+        create_app(service.settings, configured_service=service), base_url="https://testserver"
+    )
 
     caplog.set_level("WARNING", logger="app.errors")
     response = client.post(
@@ -641,7 +649,9 @@ def test_extension_event_rejection_logs_a_fixed_diagnostic_reason(caplog) -> Non
 
 def test_extension_event_lock_conflict_logs_retryable_without_identifiers(caplog) -> None:
     service, _store, _control, _lease_id, _launch_reference = _issued_service()
-    client = TestClient(create_app(service.settings, configured_service=service))
+    client = TestClient(
+        create_app(service.settings, configured_service=service), base_url="https://testserver"
+    )
     tunnel_id = "lock-conflict-tunnel-redacted"
 
     def raise_lock_conflict(**_kwargs):
@@ -699,7 +709,9 @@ def test_extension_event_cross_lease_rejection_logs_tunnel_hash(caplog) -> None:
     service.consume_ticket(
         raw_ticket=second_redirect.ticket, browser_cookie=second_redirect.browser_session
     )
-    client = TestClient(create_app(service.settings, configured_service=service))
+    client = TestClient(
+        create_app(service.settings, configured_service=service), base_url="https://testserver"
+    )
     headers = {"X-Guacamole-Extension-Key": service.settings.extension_key.get_secret_value()}
     tunnel_id = "cross-lease-tunnel-redacted"
     first = client.post(
@@ -746,7 +758,9 @@ def test_extension_event_before_handoff_logs_ticket_not_consumed(caplog) -> None
         attempt_id=uuid4(),
         origin="https://ops.test",
     )
-    client = TestClient(create_app(service.settings, configured_service=service))
+    client = TestClient(
+        create_app(service.settings, configured_service=service), base_url="https://testserver"
+    )
     caplog.set_level("WARNING", logger="app.errors")
     response = client.post(
         "/v1/extension/events",
@@ -772,7 +786,9 @@ def test_extension_event_with_missing_ticket_logs_ticket_not_found(caplog) -> No
     """An unknown opaque ticket is classified without exposing its value."""
 
     service, _store, _control, _lease_id, _launch_reference = _issued_service()
-    client = TestClient(create_app(service.settings, configured_service=service))
+    client = TestClient(
+        create_app(service.settings, configured_service=service), base_url="https://testserver"
+    )
     caplog.set_level("WARNING", logger="app.errors")
     missing_ticket = "missing-ticket-redacted"
     response = client.post(
@@ -798,7 +814,9 @@ def test_extension_event_with_missing_ticket_logs_ticket_not_found(caplog) -> No
 
 def test_extension_session_status_is_authenticated_narrow_and_tracks_revocation() -> None:
     service, _store, _control, lease_id, launch_reference = _issued_service()
-    client = TestClient(create_app(service.settings, configured_service=service))
+    client = TestClient(
+        create_app(service.settings, configured_service=service), base_url="https://testserver"
+    )
     redirect = service.redeem(
         launch_reference=launch_reference,
         attempt_id=uuid4(),
@@ -1299,7 +1317,9 @@ def test_extension_session_status_remains_active_after_launch_authorization_ttl(
 
 def test_extension_session_status_treats_unknown_mapping_as_expired() -> None:
     service, _store, _control, _lease_id, _launch_reference = _issued_service()
-    client = TestClient(create_app(service.settings, configured_service=service))
+    client = TestClient(
+        create_app(service.settings, configured_service=service), base_url="https://testserver"
+    )
     response = client.post(
         "/v1/extension/session-status",
         json={
@@ -1326,7 +1346,9 @@ def test_sql_store_browser_handoff_allows_extension_ticket_redeem(tmp_path) -> N
         expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
         catalog_digest=CATALOG_DIGEST,
     )
-    client = TestClient(create_app(service.settings, configured_service=service))
+    client = TestClient(
+        create_app(service.settings, configured_service=service), base_url="https://testserver"
+    )
 
     try:
         browser_redeem = client.post(
@@ -1370,7 +1392,9 @@ def test_sql_store_extension_redeem_rejects_catalog_changed_after_handoff(tmp_pa
         expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
         catalog_digest=CATALOG_DIGEST,
     )
-    client = TestClient(create_app(service.settings, configured_service=service))
+    client = TestClient(
+        create_app(service.settings, configured_service=service), base_url="https://testserver"
+    )
 
     try:
         browser_redeem = client.post(
@@ -2455,7 +2479,7 @@ def test_sql_store_accepts_second_lease_after_reconnect_and_release(tmp_path) ->
 def test_browser_ticket_uses_cookie_only_fixed_handoff_for_the_extension() -> None:
     service, _store, _control, _lease_id, launch_reference = _issued_service()
     application = create_app(service.settings, configured_service=service)
-    client = TestClient(application)
+    client = TestClient(application, base_url="https://testserver")
     redeem = client.post(
         "/v1/browser/redeem",
         json={"launch_reference": launch_reference, "redeem_attempt_id": str(uuid4())},

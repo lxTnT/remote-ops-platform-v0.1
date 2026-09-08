@@ -43,8 +43,10 @@ the runtime reference included in that package.
 - Guacamole and guacd have no published host ports except the loopback-only
   operator port for the web application; database and guacd ports are internal.
 - The frontend host port is loopback-only (`FRONTEND_BIND_PORT`, default 8088).
-  It is not a browser-facing port; browser access must use the approved HTTPS
-  Nginx origin.
+  It is not a browser-facing port; browser access must use the selected Nginx
+  origin.  The current company baseline is HTTP until internal DNS and a
+  browser-trusted certificate are approved; the HTTPS template remains
+  available for the later migration.
 - `GATEWAY_HANDOFF_ALLOWED_PATHS=[]` is the default fail-closed value. The company
   `.env` may set only the approved `/guacamole/` path after the extension JAR,
   reverse-proxy route and browser evidence are reviewed.
@@ -138,8 +140,12 @@ company execution state is determined by that sidecar together with the redacted
 company report; this README does not predeclare a field-site PASS, and absent
 company reporting remains `COMPANY_PENDING`.
 
-The default runtime uses internal HTTPS between API and Gateway. The API and
-Gateway certificates must be signed by the CA mounted through read-only files.
+The current browser edge uses HTTP only between the company work-machine
+browser and host Nginx.  The default runtime still uses internal HTTPS between
+API and Gateway. The API and Gateway certificates must be signed by the CA
+mounted through read-only files.  `BROWSER_TRANSPORT_MODE`, the three browser
+origins, Cookie security attributes and the selected Nginx template must agree;
+the current `.env.example` uses `http` and the HTTP template.
 The API and revoke-worker use the canonical `APP_PROXMOX_API_BASE_URL`,
 `/run/secrets/proxmox_api_token`, `/run/secrets/proxmox_ca_bundle.crt`, and
 bounded timeout/budget/freshness settings from `.env`; the provider only issues
@@ -229,7 +235,8 @@ has passed.
 
 P2-003F is the authoritative company-side sequence for this setup:
 `docs/development/P2-003F-公司Ubuntu受控闭环手册.md`. It adds the required
-single-member Feishu/RDP/Proxmox egress evidence, Nginx HTTPS browser template,
+single-member Feishu/RDP/Proxmox egress evidence, the current Nginx HTTP browser
+template (with the HTTPS template retained for migration),
 local-account acceptance flow, API/CLI fixture creation, cookie-only handoff
 and cleanup process. Do not substitute direct database queries or an old
 Compose data volume for that sequence.

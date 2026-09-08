@@ -28,6 +28,9 @@ fi
 
 [[ -r "$ROOT_DIR/.env" ]] || fail ".env is missing or unreadable"
 command -v realpath >/dev/null 2>&1 || fail "realpath is not installed"
+command -v python3 >/dev/null 2>&1 || fail "python3 is not installed"
+command -v nginx >/dev/null 2>&1 || fail "nginx is not installed"
+python3 "$ROOT_DIR/scripts/validate-browser-origin.py" "$ROOT_DIR/.env" || fail "browser-origin configuration contract is invalid"
 bash "$ROOT_DIR/scripts/validate-extension-jar.sh" \
   || fail "current package Guacamole extension JAR validation failed"
 
@@ -46,6 +49,18 @@ resolve_path() {
     printf '%s/%s' "$ROOT_DIR" "$value"
   fi
 }
+
+browser_transport_mode="$(env_value BROWSER_TRANSPORT_MODE)"
+browser_nginx_template="$(env_value BROWSER_NGINX_TEMPLATE)"
+browser_nginx_config_file="$(env_value BROWSER_NGINX_CONFIG_FILE)"
+browser_nginx_template_path="$ROOT_DIR/nginx/$browser_nginx_template"
+[[ -r "$browser_nginx_template_path" ]] || fail "selected browser Nginx template is not readable"
+if [[ "$browser_nginx_config_file" != /* ]]; then
+  browser_nginx_config_file="$ROOT_DIR/$browser_nginx_config_file"
+fi
+[[ -r "$browser_nginx_config_file" ]] || fail "active browser Nginx configuration is not readable"
+python3 "$ROOT_DIR/scripts/validate-nginx-browser.py" "$browser_transport_mode" "$browser_nginx_config_file" || fail "active browser Nginx configuration does not match selected transport mode"
+nginx -t >/dev/null 2>&1 || fail "Nginx configuration test failed"
 
 # Compose itself gives COMPOSE_PROJECT_NAME from the shell higher precedence
 # than .env.  Pin the project name explicitly so Compose and all runtime
