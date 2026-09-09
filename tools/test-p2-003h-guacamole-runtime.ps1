@@ -42,6 +42,8 @@ if [ -n "$MYSQL_PASSWORD" ]; then password_present=true; else password_present=f
 if [ -r "$MYSQL_PASSWORD_FILE" ]; then file_readable=true; else file_readable=false; fi
 printf 'MYSQL_PASSWORD_PRESENT=%s\n' "$password_present"
 printf 'MYSQL_PASSWORD_FILE_READABLE=%s\n' "$file_readable"
+printf 'CHILD_UID=%s\n' "$(id -u)"
+printf 'CHILD_GROUPS=%s\n' "$(id -G)"
 exit 0
 '@
 [IO.File]::WriteAllText(
@@ -52,7 +54,7 @@ exit 0
 foreach ($secretName in $secretNames) {
     [IO.File]::WriteAllText((Join-Path $positiveRoot $secretName), "probe-$secretName`n", $utf8NoBom)
 }
-$positiveArguments = @('run', '--rm', '--user', '0:0')
+$positiveArguments = @('run', '--rm', '--user', '0:0', '--group-add', '1000', '--env', 'REMOTE_OPS_TRANSFER_GID=1000')
 $positiveArguments += @('--mount', $mount)
 $positiveArguments += @('--mount', "type=bind,source=$fakeEntrypoint,target=/opt/guacamole/bin/entrypoint.sh,readonly")
 foreach ($secretName in $secretNames) {
@@ -68,6 +70,9 @@ if ($positive.ExitCode -ne 0) {
 $positiveText = Get-Content -Raw -LiteralPath $probeOutput
 if ($positiveText -notmatch 'MYSQL_PASSWORD_PRESENT=true' -or $positiveText -notmatch 'MYSQL_PASSWORD_FILE_READABLE=true') {
     throw 'Guacamole wrapper did not pass readable password environment/file markers to the child process'
+}
+if ($positiveText -notmatch 'CHILD_UID=1001' -or $positiveText -notmatch 'CHILD_GROUPS=.*\b1000\b') {
+    throw 'Guacamole wrapper did not preserve the controlled transfer supplementary group'
 }
 } finally {
     Remove-Item -LiteralPath $probeOutput -Force -ErrorAction SilentlyContinue

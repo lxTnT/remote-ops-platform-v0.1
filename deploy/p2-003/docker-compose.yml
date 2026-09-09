@@ -490,7 +490,7 @@ services:
     # The entrypoint drops to the unprivileged guacamole user.  Keep the
     # shared transfer volume read-only here while granting only the group
     # needed to stat/read the opaque lease directory.
-    group_add: ["1000"]
+    group_add: ["${APP_FILE_TRANSFER_DIRECTORY_GID:-1000}"]
     entrypoint: ["/bin/bash", "/run/remote-ops/guacamole-entrypoint.sh"]
     environment:
       GUACD_HOSTNAME: guacd
@@ -503,6 +503,7 @@ services:
       REMOTE_OPS_EXTENSION_KEY_FILE: /run/secrets/extension_key
       REMOTE_OPS_GATEWAY_CA_FILE: /run/secrets/gateway_tls_ca
       REMOTE_OPS_CONNECTION_CATALOG_FILE: /run/secrets/guac_connection_catalog
+      REMOTE_OPS_TRANSFER_GID: "${APP_FILE_TRANSFER_DIRECTORY_GID:-1000}"
       REMOTE_OPS_TICKET_COOKIE_NAME: remote_ops_guacamole_ticket
       REMOTE_OPS_SESSION_COOKIE_NAME: remote_ops_browser_session
       REMOTE_OPS_SESSION_STATUS_POLL_MILLIS: ${GUACAMOLE_SESSION_STATUS_POLL_MILLIS:-2000}

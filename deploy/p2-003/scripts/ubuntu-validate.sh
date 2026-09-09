@@ -437,6 +437,100 @@ assert_guacamole_secret_runtime() {
 guacamole_id="$(container_id guacamole)"
 assert_guacamole_secret_runtime "$guacamole_id"
 
+transfer_gid="$(env_value APP_FILE_TRANSFER_DIRECTORY_GID)"
+transfer_gid="${transfer_gid:-1000}"
+[[ "$transfer_gid" == 1000 ]] || fail "APP_FILE_TRANSFER_DIRECTORY_GID must be the approved 1000 contract"
+
+assert_guacamole_process_identity() {
+  local guacamole_container_id="$1" expected_transfer_gid="$2"
+  local configured_transfer_gid java_status java_pid java_uid java_gid java_groups
+  local transfer_group_record transfer_group transfer_group_gid guacamole_user group_add
+  local -a group_tokens
+  local expected_groups actual_groups
+
+  configured_transfer_gid="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$guacamole_container_id" \
+    | sed -n 's/^REMOTE_OPS_TRANSFER_GID=//p' | tr -d '\r')"
+  [[ "$configured_transfer_gid" == "$expected_transfer_gid" ]] \
+    || fail "Guacamole runtime transfer GID environment mismatch"
+
+  transfer_group_record="$(docker exec --user 0 "$guacamole_container_id" getent group "$expected_transfer_gid" \
+    | tr -d '\r')"
+  [[ "$transfer_group_record" != *$'\n'* && -n "$transfer_group_record" ]] \
+    || fail "Guacamole transfer GID does not resolve to one in-container group"
+  IFS=: read -r transfer_group _ transfer_group_gid _ <<< "$transfer_group_record"
+  [[ "$transfer_group" =~ ^[A-Za-z_][A-Za-z0-9_.-]*$ && "$transfer_group_gid" == "$expected_transfer_gid" ]] \
+    || fail "Guacamole transfer group mapping is invalid"
+
+  if ! java_status="$(docker exec --user 0 "$guacamole_container_id" sh -ec '
+    set -eu
+    java_pid=""
+    for cmdline_path in /proc/[0-9]*/cmdline; do
+      pid="${cmdline_path#/proc/}"
+      pid="${pid%/cmdline}"
+      [ "$pid" != "$$" ] || continue
+      cmdline="$(tr "\\000" " " < "$cmdline_path" 2>/dev/null || true)"
+      case "$cmdline" in
+        *org.apache.catalina.startup.Bootstrap*) java_pid="$pid"; break ;;
+      esac
+    done
+    [ -n "$java_pid" ]
+    uid="$(grep "^Uid:" "/proc/$java_pid/status" | cut -f2)"
+    gid="$(grep "^Gid:" "/proc/$java_pid/status" | cut -f2)"
+    groups="$(grep "^Groups:" "/proc/$java_pid/status" | cut -f2-)"
+    printf "%s|%s|%s|%s\\n" "$java_pid" "$uid" "$gid" "$groups"
+  ')"; then
+    fail "Guacamole Java/Tomcat process could not be located or inspected"
+  fi
+  IFS='|' read -r java_pid java_uid java_gid java_groups <<< "$java_status"
+  [[ "$java_pid" =~ ^[0-9]+$ && "$java_uid" == 1001 && "$java_gid" == 1001 ]] \
+    || fail "Guacamole Java/Tomcat process must run as 1001:1001, got $java_uid:$java_gid"
+  read -r -a group_tokens <<< "$java_groups"
+  [[ " ${group_tokens[*]} " == *" $expected_transfer_gid "* ]] \
+    || fail "Guacamole Java/Tomcat process Groups does not contain transfer GID $expected_transfer_gid"
+  expected_groups="$(printf '%s\n' 1001 "$expected_transfer_gid" | sort -n | uniq | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+  actual_groups="$(printf '%s\n' "${group_tokens[@]}" | sort -n | uniq | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+  [[ "$actual_groups" == "$expected_groups" ]] \
+    || fail "Guacamole Java/Tomcat process has an unexpected supplementary group set: $java_groups"
+
+  guacamole_user="$(docker inspect -f '{{.Config.User}}' "$guacamole_container_id" | tr -d '\r')"
+  [[ "$guacamole_user" == 0:0 ]] || fail "Guacamole wrapper container must start as root, got $guacamole_user"
+  group_add="$(docker inspect -f '{{json .HostConfig.GroupAdd}}' "$guacamole_container_id" | tr -d '\r')"
+  [[ "$group_add" == *"\"$expected_transfer_gid\""* ]] \
+    || fail "Guacamole Docker supplementary transfer group is missing"
+  echo "CHECK: guacamole-process-identity=PASS uid=$java_uid gid=$java_gid groups=$java_groups"
+}
+
+assert_guacamole_transfer_access() {
+  local guacamole_container_id="$1" expected_transfer_gid="$2" transfer_group
+  transfer_group="$(docker exec --user 0 "$guacamole_container_id" getent group "$expected_transfer_gid" \
+    | awk -F: 'NR == 1 {print $1}')"
+  [[ "$transfer_group" =~ ^[A-Za-z_][A-Za-z0-9_.-]*$ ]] \
+    || fail "Guacamole transfer group cannot be resolved for permission probe"
+  docker exec --user 0 "$guacamole_container_id" sh -ec '
+    set -eu
+    gid="$1"
+    group="$2"
+    dir="$(mktemp -d /tmp/remote-ops-transfer-permission.XXXXXXXX)"
+    cleanup() { rm -rf -- "$dir"; }
+    trap cleanup EXIT
+    chown "0:$gid" "$dir"
+    chmod 0770 "$dir"
+    printf "fe012-18a-probe\\n" > "$dir/source"
+    chown "0:$gid" "$dir/source"
+    chmod 0660 "$dir/source"
+    if runuser --user guacamole -- sh -ec "test -x \"$dir\" && test -r \"$dir/source\""; then
+      echo "plain runuser unexpectedly accessed the 0770 probe" >&2
+      exit 1
+    fi
+    runuser --user guacamole --group guacamole --supp-group "$group" -- sh -ec \
+      "test -x \"$dir\" && test -r \"$dir/source\""
+  ' sh "$expected_transfer_gid" "$transfer_group" \
+    || fail "Guacamole controlled supplementary-group directory access failed"
+  echo "CHECK: guacamole-transfer-permission-probe=PASS gid=$expected_transfer_gid"
+}
+
+assert_guacamole_process_identity "$guacamole_id" "$transfer_gid"
+
 # The API and revoke worker own the writable lifecycle side of the shared
 # volume; guacd is the only protocol writer. Guacamole receives the identical
 # named volume read-only for runtime realpath proofs. Validate Docker's
@@ -455,8 +549,7 @@ assert_transfer_volume_contract api true
 assert_transfer_volume_contract revoke-worker true
 assert_transfer_volume_contract guacd true
 assert_transfer_volume_contract guacamole false
-group_add="$(docker inspect -f '{{json .HostConfig.GroupAdd}}' "$guacamole_id" | tr -d '\r')"
-[[ "$group_add" == *'"1000"'* ]] || fail "guacamole supplementary transfer group is missing"
+assert_guacamole_transfer_access "$guacamole_id" "$transfer_gid"
 echo "CHECK: transfer-volume-contract=PASS"
 
 # The one-shot sync command must use the image-delivered helper, not rely on a

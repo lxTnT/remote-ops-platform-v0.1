@@ -55,6 +55,36 @@ export REMOTE_OPS_GATEWAY_CA_FILE="$(copy_runtime_file /run/secrets/gateway_tls_
 export REMOTE_OPS_CONNECTION_CATALOG_FILE="$(copy_runtime_file /run/secrets/guac_connection_catalog connection_catalog)"
 export MYSQL_PASSWORD_FILE="$(copy_runtime_file "$secret_file" guac_db_password)"
 
+# Docker's group_add is applied before this wrapper starts, but runuser resets
+# supplementary groups unless they are passed explicitly.  Resolve the one
+# approved transfer group before exporting the database password so all
+# identity checks remain outside the Secret-bearing child process.
+transfer_gid="${REMOTE_OPS_TRANSFER_GID:-}"
+if [[ "$transfer_gid" != 1000 ]]; then
+  echo 'remote-ops-guacamole-entrypoint: transfer GID must be the approved 1000 contract' >&2
+  exit 78
+fi
+
+transfer_group_record="$(getent group "$transfer_gid" 2>/dev/null || true)"
+if [[ -z "$transfer_group_record" || "$transfer_group_record" == *$'\n'* ]]; then
+  echo 'remote-ops-guacamole-entrypoint: transfer GID does not resolve to one group' >&2
+  exit 78
+fi
+IFS=: read -r transfer_group _ transfer_group_gid _ <<< "$transfer_group_record"
+if [[ ! "$transfer_group" =~ ^[A-Za-z_][A-Za-z0-9_.-]*$ || "$transfer_group_gid" != "$transfer_gid" ]]; then
+  echo 'remote-ops-guacamole-entrypoint: transfer group mapping is invalid' >&2
+  exit 78
+fi
+
+if ! guacamole_uid="$(id -u guacamole 2>/dev/null)" || \
+   ! guacamole_gid="$(id -g guacamole 2>/dev/null)" || \
+   ! guacamole_group="$(id -gn guacamole 2>/dev/null)" || \
+   [[ "$guacamole_uid" != 1001 || "$guacamole_gid" != 1001 || \
+      ! "$guacamole_group" =~ ^[A-Za-z_][A-Za-z0-9_.-]*$ ]]; then
+  echo 'remote-ops-guacamole-entrypoint: guacamole user must resolve to 1001:1001' >&2
+  exit 78
+fi
+
 # Compose retains the official image Cmd when an entrypoint is overridden, so
 # remove that duplicate command if it is supplied.  No caller-controlled shell
 # string is evaluated.
@@ -74,7 +104,7 @@ trap forward_signal INT TERM
 # entrypoint it launches.  Keeping the value unexported during all setup work
 # prevents `tr`, `install`, and cleanup helpers from inheriting the password.
 export MYSQL_PASSWORD="$mysql_password"
-runuser --preserve-environment --user guacamole -- \
+runuser --preserve-environment --group "$guacamole_group" --supp-group "$transfer_group" --user guacamole -- \
   /opt/guacamole/bin/entrypoint.sh "$@" &
 child_pid=$!
 set +e
