@@ -1098,7 +1098,7 @@ try {
         if ($image -like 'remote-ops/*') {
             $imageSource = [string]$inspect.Config.Labels.'org.opencontainers.image.revision'
             if ($imageSource -ne $SourceCommit) { throw "custom image source label mismatch: $image ($imageSource)" }
-            $entryBuildMode = if ($image -eq $frontendTarget) { 'online' } else { $buildMode }
+            $entryBuildMode = if ($image -eq $frontendTarget) { $frontendBuildMode } else { $buildMode }
             if ($image -eq $apiTarget -and $null -ne $apiBaseline) {
                 $baselineId = $apiBaseline.id
                 $baselineRevision = $apiBaseline.original_revision

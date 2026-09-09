@@ -170,6 +170,7 @@ Require-Text $builderText 'refusing to remove unowned temporary context root' 'o
 Require-Text $builderText 'temporary context cleanup verification failed' 'offline rebase context cleanup is not verified'
 Require-Text $builderText "Join-Path `$fullRoot 'context/frontend/node_modules/.bin'" 'npm executable links are not scoped for leaf-only cleanup'
 Require-Text $builderText 'each link as a leaf' 'npm executable cleanup does not document its no-follow boundary'
+Require-Text $builderText "`$entryBuildMode = if (`$image -eq `$frontendTarget) { `$frontendBuildMode } else { `$buildMode }" 'frontend Manifest build mode is not bound to the built image label'
 Require-Text $builderText 'function Assert-OfflineTransactionDirectorySafe' 'output transaction directory ownership guard is missing'
 Require-Text $builderText 'function Remove-OwnedOfflineTransactionDirectory' 'output transaction directory cleanup helper is missing'
 Require-Text $builderText '$stagingOutOwned = $false' 'staging output ownership flag is missing'
