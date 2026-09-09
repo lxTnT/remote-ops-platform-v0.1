@@ -383,6 +383,8 @@ Require-Text $extractor 'entry path is absolute or contains traversal' 'delivery
 Require-Text $extractor 'entry is not a regular file or directory' 'delivery extractor does not reject symlinks and special files'
 Require-Text $r5Guide 'unzip -p .*extract-delivery-package.py' 'r5 guide does not bootstrap the UTF-8-safe extractor'
 Require-Text $r6Guide 'unzip -p .*extract-delivery-package.py' 'r6 guide does not bootstrap the UTF-8-safe extractor'
+Require-Text $r6Guide '--iptables=false --bridge=none --ip-forward=false --ip-masq=false --userland-proxy=false' 'r6 guide does not require isolated native-load daemon flags'
+Require-Text $r6Guide 'NATIVE_LOAD_DAEMON_STOPPED_BEFORE_COMPOSE=YES\|NO\|BLOCKED' 'r6 guide does not require native-load daemon teardown before Compose'
 if ([IO.File]::ReadAllText($r5Guide) -match 'unzip -q' -or
     [IO.File]::ReadAllText($r6Guide) -match 'unzip -q') {
     throw 'FE-012 release guides still use Info-ZIP extraction for Unicode package paths'
