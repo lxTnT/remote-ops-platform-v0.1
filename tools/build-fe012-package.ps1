@@ -502,7 +502,7 @@ function Assert-ApprovedRollbackEvidence {
     }
 }
 
-$officialNativeLoadEvidence = Assert-OfficialNativeLoadEvidence -Path $OfficialNativeLoadEvidence -ImageTag $ImageTag
+$validatedOfficialNativeLoadEvidence = Assert-OfficialNativeLoadEvidence -Path $OfficialNativeLoadEvidence -ImageTag $ImageTag
 $approvedRollbackSnapshot = $null
 if ($ReleaseRole -ceq 'CONTROLLED_RELEASE') {
     $approvedRollbackSnapshot = Assert-ApprovedRollbackEvidence -Path $ApprovedRollbackEvidence
@@ -838,7 +838,7 @@ try {
     Assert-P2ImageManifest -Entries @($imageManifest) -SourceCommit $sourceCommit `
         -ApiImage "remote-ops/api:$ImageTag" -GatewayImage "remote-ops/gateway:$ImageTag" `
         -FrontendImage $FrontendImage -ArchiveRoot $imageRoot -GitRepository $repoRoot
-    Assert-OfficialNativeLoadEvidenceBinding -Evidence $officialNativeLoadEvidence `
+    Assert-OfficialNativeLoadEvidenceBinding -Evidence $validatedOfficialNativeLoadEvidence `
         -ManifestEntries @($imageManifest) -ManifestPath $imageManifestFile `
         -SourceCommit $sourceCommit -ImageTag $ImageTag
 

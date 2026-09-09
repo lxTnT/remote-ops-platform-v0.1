@@ -401,6 +401,10 @@ Require-Text $builder 'String\]::Equals\(\$origin, ''COMPANY_OFFICIAL_NATIVE_LOA
 Require-Text $builder 'Compare-Object \$expectedImages \$actualImages -CaseSensitive' 'native-load evidence image tags are not compared case-sensitively'
 Require-Text $builder '\[StringComparison\]::Ordinal' 'native-load evidence exact tag binding is missing ordinal comparison'
 Require-Text $builder 'Assert-OfficialNativeLoadEvidenceBinding -Evidence' 'native-load evidence is not checked against the exact image Manifest'
+Require-Text $builder '\$validatedOfficialNativeLoadEvidence = Assert-OfficialNativeLoadEvidence' 'validated native-load evidence is stored without reusing the typed path parameter'
+if ([IO.File]::ReadAllText($builder) -match '(?im)^\$officialNativeLoadEvidence\s*=\s*Assert-OfficialNativeLoadEvidence') {
+    throw 'FE-012 builder reuses the case-insensitive typed native-load path parameter for the validated evidence object'
+}
 Require-Text $builder 'PACKAGE_PENDING' 'missing official native-load evidence does not remain PACKAGE_PENDING'
 Require-Text $builder 'ls-files --error-unmatch' 'repository-resident native-load evidence is not rejected as an external-sidecar violation'
 Require-Text $builder 'external sidecar' 'native-load evidence path guard does not require an external sidecar'
