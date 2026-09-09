@@ -15,6 +15,7 @@ $r6Guides = @($fe012Guides | Where-Object { [IO.File]::ReadAllText($_.FullName) 
 if ($r5Guides.Count -ne 1 -or $r6Guides.Count -ne 1) { throw 'FE-012 r5/r6 release guides are not unique' }
 $r5Guide = $r5Guides[0].FullName
 $r6Guide = $r6Guides[0].FullName
+$nativeLoadIsolation = Join-Path $repo 'tools/test-native-load-daemon-isolation.sh'
 $root = Join-Path ([IO.Path]::GetTempPath()) ('fe012-package-contract-' + [guid]::NewGuid().ToString('N'))
 $utf8 = New-Object Text.UTF8Encoding($false)
 Add-Type -AssemblyName System.IO.Compression
@@ -384,7 +385,23 @@ Require-Text $extractor 'entry is not a regular file or directory' 'delivery ext
 Require-Text $r5Guide 'unzip -p .*extract-delivery-package.py' 'r5 guide does not bootstrap the UTF-8-safe extractor'
 Require-Text $r6Guide 'unzip -p .*extract-delivery-package.py' 'r6 guide does not bootstrap the UTF-8-safe extractor'
 Require-Text $r6Guide '--iptables=false --bridge=none --ip-forward=false --ip-masq=false --userland-proxy=false' 'r6 guide does not require isolated native-load daemon flags'
+Require-Text $r6Guide 'tools/test-native-load-daemon-isolation\.sh' 'r6 guide does not require the runtime native-load isolation gate'
 Require-Text $r6Guide 'NATIVE_LOAD_DAEMON_STOPPED_BEFORE_COMPOSE=YES\|NO\|BLOCKED' 'r6 guide does not require native-load daemon teardown before Compose'
+Require-Text $r6Guide 'NATIVE_LOAD_PRIMARY_DOCKER_NETWORK_RULES=PASS\|FAIL\|BLOCKED' 'r6 guide does not record primary Docker network-rule verification'
+Require-Text $r6Guide 'NATIVE_LOAD_RUNTIME_GATE=PASS\|FAIL\|BLOCKED' 'r6 guide does not record the runtime native-load isolation gate'
+Require-Text $nativeLoadIsolation '--iptables=false' 'native-load isolation gate does not start dockerd with iptables disabled'
+Require-Text $nativeLoadIsolation '--bridge=none' 'native-load isolation gate does not disable the default bridge'
+Require-Text $nativeLoadIsolation '--ip-forward=false' 'native-load isolation gate does not disable forwarding'
+Require-Text $nativeLoadIsolation '--ip-masq=false' 'native-load isolation gate does not disable masquerading'
+Require-Text $nativeLoadIsolation '--userland-proxy=false' 'native-load isolation gate does not disable the userland proxy'
+Require-Text $nativeLoadIsolation '--data-root=' 'native-load isolation gate does not isolate the data root'
+Require-Text $nativeLoadIsolation '--exec-root=' 'native-load isolation gate does not isolate the exec root'
+Require-Text $nativeLoadIsolation '--pidfile=' 'native-load isolation gate does not isolate the pidfile'
+Require-Text $nativeLoadIsolation '--containerd-namespace=' 'native-load isolation gate does not isolate the containerd namespace'
+Require-Text $nativeLoadIsolation 'iptables-save' 'native-load isolation gate does not snapshot host firewall rules'
+Require-Text $nativeLoadIsolation 'cmp -s' 'native-load isolation gate does not compare host firewall rules'
+Require-Text $nativeLoadIsolation '/proc/.*daemon_pid.*cmdline' 'native-load isolation gate does not verify actual daemon arguments'
+Require-Text $nativeLoadIsolation 'NATIVE_LOAD_DAEMON_STOPPED_BEFORE_COMPOSE=YES' 'native-load isolation gate does not verify daemon teardown'
 if ([IO.File]::ReadAllText($r5Guide) -match 'unzip -q' -or
     [IO.File]::ReadAllText($r6Guide) -match 'unzip -q') {
     throw 'FE-012 release guides still use Info-ZIP extraction for Unicode package paths'
