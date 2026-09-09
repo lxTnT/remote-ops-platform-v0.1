@@ -4,7 +4,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$mavenImage = 'maven@sha256:b595d84453cef0567168b65c0566743114a6a47d2ad7e7a712a20cf4f4555fd4'
+$mavenDigestReference = 'maven@sha256:b595d84453cef0567168b65c0566743114a6a47d2ad7e7a712a20cf4f4555fd4'
+$mavenOfflineReference = 'maven:remote-ops-offline-b595d844'
+$mavenOfflineImageId = 'sha256:9f6afe3614000e4d676585f3e64d26235788709a34d1189e086a5c5abcf8da09'
+$mavenImage = $mavenDigestReference
 $mavenCacheVolume = 'remoteops-fe009-production-maven-cache'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $productionRoot = (Resolve-Path (Join-Path $repoRoot 'gateway/guacamole-extension/production')).Path
@@ -18,11 +21,23 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw 'Docker is 
 
 $imageInspect = @(& docker image inspect $mavenImage 2>&1)
 if ($LASTEXITCODE -ne 0 -or $imageInspect.Count -eq 0) {
-    throw 'Fixed Docker Maven image is unavailable; refusing implicit pull'
+    $mavenImage = $mavenOfflineReference
+    $imageInspect = @(& docker image inspect $mavenImage 2>&1)
+    if ($LASTEXITCODE -ne 0 -or $imageInspect.Count -eq 0) {
+        throw 'Fixed Docker Maven image is unavailable; refusing implicit pull'
+    }
 }
-$repoDigests = (& docker image inspect $mavenImage --format '{{json .RepoDigests}}' 2>&1 | Out-String).Trim()
-if ($LASTEXITCODE -ne 0 -or $repoDigests -notmatch [regex]::Escape($mavenImage)) {
-    throw 'Fixed Docker Maven digest could not be verified'
+if ($mavenImage -eq $mavenDigestReference) {
+    $repoDigests = (& docker image inspect $mavenImage --format '{{json .RepoDigests}}' 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $repoDigests -notmatch [regex]::Escape($mavenDigestReference)) {
+        throw 'Fixed Docker Maven digest could not be verified'
+    }
+}
+else {
+    $loadedImageId = (& docker image inspect $mavenImage --format '{{.Id}}' 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not [String]::Equals($loadedImageId, $mavenOfflineImageId, [StringComparison]::Ordinal)) {
+        throw 'Offline-imported Docker Maven image ID could not be verified'
+    }
 }
 $previousPreference = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'

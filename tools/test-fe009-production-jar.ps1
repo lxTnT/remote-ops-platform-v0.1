@@ -10,6 +10,11 @@ $builderText = [IO.File]::ReadAllText($builder)
 if ($builderText -notmatch '--network none' -or $builderText -notmatch 'mvn -o -B') {
     throw 'production JAR builder must disable container networking and force Maven offline mode'
 }
+if ($builderText -notmatch [regex]::Escape('maven:remote-ops-offline-b595d844') -or
+    $builderText -notmatch [regex]::Escape('sha256:9f6afe3614000e4d676585f3e64d26235788709a34d1189e086a5c5abcf8da09') -or
+    $builderText -notmatch 'Offline-imported Docker Maven image ID could not be verified') {
+    throw 'production JAR builder lacks the fixed offline-imported Maven image identity contract'
+}
 $ps51 = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
 $trackedPath = Join-Path $production 'pom.xml'
 $untrackedPath = Join-Path $production '.fe009-build-contract-test.java'
