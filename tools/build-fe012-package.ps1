@@ -745,7 +745,9 @@ function Copy-Fe012Docs {
         'FE012_ROLLBACK_ENTRY=YES'
     }
     Copy-TrackedFilesByPattern 'docs/development' 'FE-012-*.md' '' $oppositeEntryMarker
-    Copy-TrackedFilesByPattern 'docs/development' '公司日常迭代规则.md'
+    # Keep source ASCII for Windows PowerShell 5.1 UTF-8-without-BOM parsing.
+    $companyIterationGuide = ([char[]]@(0x516c,0x53f8,0x65e5,0x5e38,0x8fed,0x4ee3,0x89c4,0x5219) -join '') + '.md'
+    Copy-TrackedFilesByPattern 'docs/development' $companyIterationGuide
     Copy-TrackedFilesByPattern 'docs/reports' 'FE-012-*.md'
 }
 

@@ -16,6 +16,9 @@ if ($r5Guides.Count -ne 1 -or $r6Guides.Count -ne 1) { throw 'FE-012 r5/r6 relea
 $r5Guide = $r5Guides[0].FullName
 $r6Guide = $r6Guides[0].FullName
 $nativeLoadIsolation = Join-Path $repo 'tools/test-native-load-daemon-isolation.sh'
+if ([IO.File]::ReadAllText($builder) -match '[^\x00-\x7F]') {
+    throw 'BOM-less builder must remain ASCII for Windows PowerShell 5.1 source decoding'
+}
 $root = Join-Path ([IO.Path]::GetTempPath()) ('fe012-package-contract-' + [guid]::NewGuid().ToString('N'))
 $utf8 = New-Object Text.UTF8Encoding($false)
 Add-Type -AssemblyName System.IO.Compression
