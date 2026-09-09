@@ -208,6 +208,7 @@ else:
         {
             "APP_ENVIRONMENT": "controlled",
             "APP_BROWSER_TRANSPORT_MODE": "https",
+            "APP_AUTH_COOKIE_SECURE": "true",
             "APP_DATABASE_URL": "sqlite:///entrypoint-probe",
             "APP_CORS_ORIGINS": '["https://example.invalid"]',
             "APP_PROXMOX_API_BASE_URL": endpoint,

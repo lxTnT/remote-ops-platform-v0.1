@@ -16,7 +16,7 @@ P2-003L 原在独立分支 `codex/p2-003l-http-baseline` 完成实现与公司�
 候选退回 HTTPS-only，按独立提交重放到有序分支。A→B→C→D 的实现和本机回归已完成；
 Backend `401 passed / 19 skipped`、Gateway `167 passed / 5 skipped`、浏览器/部署负向矩阵 `21 passed`，
 Ruff、Git Bash 35 个 Shell、PowerShell AST 4 个脚本和 `git diff --check` 通过。全仓 mypy 仍有既有基线错误；
-公司临时 Docker/Nginx、普通浏览器和 Codex 内置浏览器运行证据已取得。该整理不改变 HTTP 风险接受边界，
+公司临时 Docker/Nginx 和登录页已有部分运行证据；普通浏览器完整流程、网络边界及 HTTP/HTTPS 回滚仍待验证，不据此宣称公司全量通过。该整理不改变 HTTP 风险接受边界，
 也不授权正式组包、合并或推送 `main`。
 
 ## FE-012 v0.9.0-r4：16B/16C 发布链闭环（2026-09-07）

@@ -31,6 +31,7 @@
 
 1. 从本任务基点工作，不合并 `codex/fe012-18-final-order-2`；逐项审查后只重放仍有证据支持的最小差异。
 2. 构建临时 JAR 和 API 候选，二者绑定同一整理提交；Compose、入口脚本和运行文件哈希必须可回滚。
+   已批准的 P2-003L HTTP 实现作为运行依赖整理进本分支；任务基点不是最终构建提交。必须在测试修正提交后从干净源码重新构建，不得使用被测试运行修改过的临时源码目录冒充精确提交产物。
 3. 当前 VM 无活动测试租约后，才允许替换候选服务；记录重启服务集合，禁止顺带启动 18D force-recreate 试验。
 
 **完成标准**：源码提交、JAR、API 镜像、Compose 和实际容器身份一一对应；混合候选不进入 GREEN 判定。
@@ -78,6 +79,14 @@
 本机没有 Docker/Java 的项目 Windows 工作机可使用公司 VM 临时源码目录运行测试，但不得覆盖部署目录或把 VM 临时输出提交 Git。
 
 ## 6. 停止条件
+
+### 2026-09-09 候选回归记录
+
+- 输入：`4c342d41f4c6dc1c82ea57fe1b29d7186666a88e` 加本次 worker 测试环境隔离修正。该测试显式使用 HTTPS 时同时设置 Secure Cookie，避免继承 HTTP 容器的 `false` 值；不修改生产逻辑。
+- 公司 VM 隔离测试容器、禁用网络、仅挂载临时源码，未挂载部署凭据：Backend 全量 `409 passed / 11 skipped`；Gateway 全量 `166 passed / 4 skipped / 1 failed`。
+- Gateway 唯一失败为 `test_lease_pool_rejects_a_symlink_placeholder`：父目录权限检查先拒绝，未达到测试预期的 symlink 检查。基点 `5e4c901` 在同一验证镜像中复现相同失败，相关生产文件和测试文件无差异。记录为既有失败，不宣称全量 PASS，不在本任务顺带修改 POC。
+- Windows 实际执行 pytest：浏览器 Origin/Nginx 校验 `21 passed`；`git diff --check` 通过。
+- 以上是源码回归，不是公司浏览器验收。运行服务未替换；`SOURCE_IDENTITY_PENDING / NEGATIVE_GATES_PENDING / ROLLBACK_PENDING / 18D_NOT_STARTED` 保持不变。正式候选须从包含测试修正的干净提交重新归档构建。
 
 - 运行候选无法绑定同一整理提交；
 - RED 与公司错误层级或固定原因不一致；
