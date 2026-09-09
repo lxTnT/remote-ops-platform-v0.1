@@ -6,6 +6,10 @@ $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $builder = Join-Path $repo 'tools/build-fe009-production-jar.ps1'
 $validator = Join-Path $repo 'tools/validate-fe009-production-jar.ps1'
 $production = Join-Path $repo 'gateway/guacamole-extension/production'
+$builderText = [IO.File]::ReadAllText($builder)
+if ($builderText -notmatch '--network none' -or $builderText -notmatch 'mvn -o -B') {
+    throw 'production JAR builder must disable container networking and force Maven offline mode'
+}
 $ps51 = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
 $trackedPath = Join-Path $production 'pom.xml'
 $untrackedPath = Join-Path $production '.fe009-build-contract-test.java'

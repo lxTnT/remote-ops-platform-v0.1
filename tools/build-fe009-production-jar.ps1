@@ -36,10 +36,10 @@ if ($volumeInspectExitCode -ne 0) {
     if ($LASTEXITCODE -ne 0) { throw 'Unable to create isolated Maven cache volume' }
 }
 $mountSource = $productionRoot.Replace('\', '/')
-& docker run --rm --platform linux/amd64 `
+& docker run --rm --platform linux/amd64 --network none `
     --mount "type=bind,source=$mountSource,target=/workspace" `
     --mount "type=volume,source=$mavenCacheVolume,target=/root/.m2" `
-    -w /workspace $mavenImage mvn -B -q "-Dremoteops.sourceCommit=$head" "-Djar.forceCreation=true" clean test package
+    -w /workspace $mavenImage mvn -o -B -q "-Dremoteops.sourceCommit=$head" "-Djar.forceCreation=true" clean test package
 if ($LASTEXITCODE -ne 0) { throw 'Docker Maven production JAR build failed' }
 
 $jarPath = Join-Path $productionRoot 'target/remote-ops-guacamole-extension-0.1.0.jar'
