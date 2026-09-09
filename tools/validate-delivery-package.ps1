@@ -407,6 +407,12 @@ try {
 
         $fe012TaskFiles = @($packageFiles | Where-Object { $_.Relative -like 'docs/tasks/FE-012-*.md' })
         if ($fe012TaskFiles.Count -lt 1) { throw 'FE-012 package must contain at least one FE-012 task document' }
+        $deliveryExtractors = @($packageFiles | Where-Object {
+            $_.Relative -ceq 'deploy/p2-003/scripts/extract-delivery-package.py'
+        })
+        if ($deliveryExtractors.Count -ne 1) {
+            throw 'FE-012 package must contain exactly one safe UTF-8 delivery extractor'
+        }
         foreach ($required in @(
             'docs/tasks/FE-012-05-*.md',
             'docs/tasks/FE-012-10-v0.9.0-r2*.md',

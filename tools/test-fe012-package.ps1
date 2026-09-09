@@ -8,6 +8,13 @@ $validator = Join-Path $repo 'tools/validate-delivery-package.ps1'
 $builder = Join-Path $repo 'tools/build-fe012-package.ps1'
 $rollback = Join-Path $repo 'deploy/p2-003/scripts/rollback.sh'
 $binder = Join-Path $repo 'deploy/p2-003/scripts/bind-extension-jar.sh'
+$extractor = Join-Path $repo 'deploy/p2-003/scripts/extract-delivery-package.py'
+$fe012Guides = @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/development') -Filter 'FE-012-*.md' -File)
+$r5Guides = @($fe012Guides | Where-Object { [IO.File]::ReadAllText($_.FullName) -match '(?m)^FE012_ROLLBACK_ENTRY=YES\r?$' })
+$r6Guides = @($fe012Guides | Where-Object { [IO.File]::ReadAllText($_.FullName) -match '(?m)^FE012_COMPANY_ENTRY=YES\r?$' })
+if ($r5Guides.Count -ne 1 -or $r6Guides.Count -ne 1) { throw 'FE-012 r5/r6 release guides are not unique' }
+$r5Guide = $r5Guides[0].FullName
+$r6Guide = $r6Guides[0].FullName
 $root = Join-Path ([IO.Path]::GetTempPath()) ('fe012-package-contract-' + [guid]::NewGuid().ToString('N'))
 $utf8 = New-Object Text.UTF8Encoding($false)
 Add-Type -AssemblyName System.IO.Compression
@@ -171,7 +178,8 @@ function New-TestPackage {
         [hashtable]$ApprovedRollbackOverrides = @{},
         [bool]$OmitApprovedRollback = $false,
         [bool]$IncludeUnexpectedApprovalProperty = $false,
-        [bool]$IncludeOppositeEntry = $false
+        [bool]$IncludeOppositeEntry = $false,
+        [bool]$OmitExtractor = $false
     )
     New-Item -ItemType Directory -Force -Path $Directory | Out-Null
     $imageDirectory = Join-Path $Directory 'deploy/p2-003/offline-images'
@@ -180,6 +188,11 @@ function New-TestPackage {
     New-TestImageManifest -ImageDirectory $imageDirectory -SourceCommit $SourceCommit -ImageTag $imageTag
     $envDirectory = Join-Path $Directory 'deploy/p2-003'
     [IO.File]::WriteAllText((Join-Path $envDirectory '.env.example'), "API_IMAGE=remote-ops/api:$imageTag`nGATEWAY_IMAGE=remote-ops/gateway:$imageTag`nFRONTEND_IMAGE=remote-ops/frontend:$imageTag`n", $utf8)
+    if (-not $OmitExtractor) {
+        $fixtureExtractor = Join-Path $envDirectory 'scripts/extract-delivery-package.py'
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $fixtureExtractor) | Out-Null
+        [IO.File]::WriteAllText($fixtureExtractor, "print('fixture')`n", $utf8)
+    }
 
     New-Item -ItemType Directory -Force -Path (Join-Path $Directory 'extensions') | Out-Null
     $jarPath = Join-Path $Directory 'extensions/remote-ops-guacamole.jar'
@@ -365,6 +378,15 @@ Require-Text $rollback 'actual_manifest_sha.*approved_manifest_sha' 'rollback do
 Require-Text $rollback 'previous_source_commit.*approved_source_commit' 'rollback does not verify the approved r5 source before stop'
 Require-Text $rollback '--approved-fe012-r5' 'rollback does not use the approved r5 binder mode'
 Require-Text $binder '--approved-fe012-r5' 'binder does not support the approved r5 source identity'
+Require-Text $extractor 'info.flag_bits & 0x800' 'delivery extractor does not require UTF-8 metadata for non-ASCII paths'
+Require-Text $extractor 'entry path is absolute or contains traversal' 'delivery extractor lacks a path-traversal guard'
+Require-Text $extractor 'entry is not a regular file or directory' 'delivery extractor does not reject symlinks and special files'
+Require-Text $r5Guide 'unzip -p .*extract-delivery-package.py' 'r5 guide does not bootstrap the UTF-8-safe extractor'
+Require-Text $r6Guide 'unzip -p .*extract-delivery-package.py' 'r6 guide does not bootstrap the UTF-8-safe extractor'
+if ([IO.File]::ReadAllText($r5Guide) -match 'unzip -q' -or
+    [IO.File]::ReadAllText($r6Guide) -match 'unzip -q') {
+    throw 'FE-012 release guides still use Info-ZIP extraction for Unicode package paths'
+}
 $rollbackText = [IO.File]::ReadAllText($rollback)
 if ($rollbackText.IndexOf('actual_package_sha') -lt 0 -or
     $rollbackText.IndexOf('enable_file_transfer_kill_switch') -lt 0 -or
@@ -739,6 +761,13 @@ try {
     if ($positive.ExitCode -ne 0 -or $positive.Output -notmatch 'RESULT: PASS') {
         throw "FE-012 positive fixture did not pass`n$($positive.Output)"
     }
+
+    $missingExtractorDirectory = Join-Path $root 'missing-delivery-extractor'
+    $missingExtractorZip = Get-FixtureZipPath -Root $root -Name 'missing-delivery-extractor'
+    New-TestPackage -Directory $missingExtractorDirectory -ZipPath $missingExtractorZip `
+        -SourceCommit $sourceCommit -OmitExtractor:$true
+    Assert-ValidatorFail (Invoke-Validator $missingExtractorZip) `
+        'must contain exactly one safe UTF-8 delivery extractor' 'delivery extractor is missing'
 
     $crlfDirectory = Join-Path $root 'positive-company-guide-crlf'
     $crlfZip = Get-FixtureZipPath -Root $root -Name 'r5-crlf'
