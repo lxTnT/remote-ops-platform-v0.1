@@ -423,6 +423,10 @@ try {
             'docs/reports/FE-012-*.md'
         )) {
             $matches = @($packageFiles | Where-Object { $_.Relative -like $required })
+            if ($required -eq 'docs/reports/FE-012-*.md') {
+                if ($matches.Count -lt 1) { throw "FE-012 package must contain at least one $required" }
+                continue
+            }
             if ($matches.Count -ne 1) { throw "FE-012 package must contain exactly one $required (found $($matches.Count))" }
         }
         $entryMarker = if ($fe012ReleaseRole -ceq 'ROLLBACK_BASELINE') {

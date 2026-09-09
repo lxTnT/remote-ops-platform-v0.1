@@ -15,6 +15,16 @@ $r6Guides = @($fe012Guides | Where-Object { [IO.File]::ReadAllText($_.FullName) 
 if ($r5Guides.Count -ne 1 -or $r6Guides.Count -ne 1) { throw 'FE-012 r5/r6 release guides are not unique' }
 $r5Guide = $r5Guides[0].FullName
 $r6Guide = $r6Guides[0].FullName
+$approvalReceipts = @(Get-ChildItem (Join-Path $repo 'docs/reports') -Filter 'FE-012-19B-*.md' -File)
+if ($approvalReceipts.Count -ne 1) { throw 'Approved r5 receipt must be unique' }
+$approvalText = [IO.File]::ReadAllText($approvalReceipts[0].FullName)
+$actualR6Guide = [IO.File]::ReadAllText($r6Guide)
+foreach ($mapping in @(@('R5_PACKAGE','ROLLBACK_TARGET_PACKAGE'), @('R5_FREEZE_SHA','ROLLBACK_TARGET_SOURCE_COMMIT'), @('R5_PACKAGE_SHA256','ROLLBACK_TARGET_PACKAGE_SHA256'), @('R5_MANIFEST_SHA256','ROLLBACK_TARGET_MANIFEST_SHA256'))) {
+    $identity = [regex]::Match($approvalText, '(?m)^' + $mapping[0] + '=([^\r\n]+)\r?$')
+    if (-not $identity.Success -or $actualR6Guide -notmatch ('(?m)^' + $mapping[1] + '=' + [regex]::Escape($identity.Groups[1].Value) + '\r?$')) {
+        throw ('Actual r6 guide is not bound to approved r5: ' + $mapping[1])
+    }
+}
 $nativeLoadIsolation = Join-Path $repo 'tools/test-native-load-daemon-isolation.sh'
 if ([IO.File]::ReadAllText($builder) -match '[^\x00-\x7F]') {
     throw 'BOM-less builder must remain ASCII for Windows PowerShell 5.1 source decoding'
@@ -250,7 +260,8 @@ function New-TestPackage {
         'docs/tasks/FE-012-12-v0.9.0-r3-task.md',
         'docs/adr/ADR-0066-fe012.md',
         'docs/adr/ADR-0067-fe012.md',
-        'docs/reports/FE-012-matrix.md'
+        'docs/reports/FE-012-matrix.md',
+        'docs/reports/FE-012-review.md'
     )) {
         $path = Join-Path $Directory $relative
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
@@ -782,6 +793,14 @@ try {
     if ($positive.ExitCode -ne 0 -or $positive.Output -notmatch 'RESULT: PASS') {
         throw "FE-012 positive fixture did not pass`n$($positive.Output)"
     }
+
+    $missingReportsDirectory = Join-Path $root 'missing-fe012-reports'
+    $missingReportsZip = Get-FixtureZipPath -Root $root -Name 'missing-fe012-reports'
+    New-TestPackage -Directory $missingReportsDirectory -ZipPath $missingReportsZip -SourceCommit $sourceCommit
+    Remove-Item -LiteralPath (Join-Path $missingReportsDirectory 'docs/reports/FE-012-matrix.md'), (Join-Path $missingReportsDirectory 'docs/reports/FE-012-review.md')
+    Write-TestManifestSha -Directory $missingReportsDirectory
+    New-TestZip -Directory $missingReportsDirectory -ZipPath $missingReportsZip
+    Assert-ValidatorFail (Invoke-Validator $missingReportsZip) 'must contain at least one docs/reports/FE-012-' 'missing all FE-012 reports'
 
     $missingExtractorDirectory = Join-Path $root 'missing-delivery-extractor'
     $missingExtractorZip = Get-FixtureZipPath -Root $root -Name 'missing-delivery-extractor'
