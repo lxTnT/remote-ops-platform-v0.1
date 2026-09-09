@@ -1,8 +1,8 @@
 # 项目状态
 
 更新时间：2026-09-09
-总体状态：Phase 3；P2-003L 公司 HTTP 运行基线已验证、HTTPS 后续升级；FE-012 r1/r2/r3 COMPANY_FAIL / PACKAGE_SUPERSEDED；FE012-10/11 COMPANY_PASS；13C EVIDENCE_RECEIVED；FE012-14/15 本机实现完成、公司待验证；FE012-16 16B/16C 本机门禁与 Spec/Standards 双轴通过；FE012-18A、18B 已完成且双轴复审通过，18D 准备启动；NO_PACKAGE / PACKAGE_PENDING / COMPANY_PENDING / RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
-当前阶段：独立 `codex/fe012-18-ordered-company` 分支继续严格执行 18A→18B→18D。18A、18B 已关闭；下一步冻结并执行 18D 的容器替换收敛任务。仍不得生成正式交付包、合并或推送 `main`
+总体状态：Phase 3；P2-003L 公司 HTTP 运行基线已验证、HTTPS 后续升级；FE-012 r1/r2/r3 COMPANY_FAIL / PACKAGE_SUPERSEDED；FE012-10/11 COMPANY_PASS；13C EVIDENCE_RECEIVED；FE012-14/15 本机实现完成、公司待验证；FE012-16 16B/16C 本机门禁与 Spec/Standards 双轴通过；FE012-18A、18B 已完成且双轴复审通过，18D 范围已冻结并准备建立 RED；NO_PACKAGE / PACKAGE_PENDING / COMPANY_PENDING / RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
+当前阶段：独立 `codex/fe012-18-ordered-company` 分支继续严格执行 18A→18B→18D。18A、18B 已关闭；18D 按独立任务书进入真实 Compose API force-recreate RED。仍不得生成正式交付包、合并或推送 `main`
 健康度：黄色（HTTP 明文风险、18D 到期复用长尾、发布链及回滚目标仍阻断正式试用 PASS）
 
 ## P2-003L 公司内网阶段性 HTTP 浏览器入口（2026-09-08）

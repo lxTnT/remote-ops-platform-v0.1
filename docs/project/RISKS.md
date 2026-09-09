@@ -395,3 +395,8 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
   decorator/outbox/审计、RDP 存活、释放清理及精确回滚/同候选重部署已通过。补充现场已完成根目录显式删除、
   `UPLOAD_ONLY` 的真实浏览器/RDPDR 下载拒绝和同窗 guacd/Gateway/decorator/outbox/审计时间线；两条租约均释放并清理。
   双轴复审无未关闭 finding；18B 风险收口，后续 18D 不得反向改变该文件传输边界。
+
+- **R-120 / OPEN / P1 / API_REPLACEMENT_CONVERGENCE**：
+  历史公司回传存在 API 恢复后约 6.5 分钟的 transfer-status 503 长尾，近期只观察到约 27 秒的 force-recreate
+  窗口且未复现长尾。18D 通过真实活动 RDP、2 秒分层时间线、post-health 连续失败门槛和 60 秒端到端预算区分
+  API 未就绪与 Gateway 旧目标滞留；命中 RED 前不修改生产客户端。旧 6.5 分钟状态继续单独标记 PENDING。
