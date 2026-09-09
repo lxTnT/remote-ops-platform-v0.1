@@ -3,7 +3,7 @@
 ## 1. 任务状态与目标
 
 - **任务类型**：FE-012-18A 公司运行时根因修复；不是发布或正式交付包任务。
-- **状态**：`SCOPE_FROZEN / ROOT_CAUSE_RUNTIME_CONFIRMED / IMPLEMENTATION_PENDING / COMPANY_REVALIDATION_PENDING / NO_PACKAGE / RELEASE_BLOCKING`。
+- **状态**：`SCOPE_FROZEN / ROOT_CAUSE_RUNTIME_CONFIRMED / IMPLEMENTED / COMPANY_VALIDATED / NO_PACKAGE / RELEASE_BLOCKING`。
 - **上游任务**：[FE-012-18](FE-012-18-16A-16D公司证据修复闭环.md)。本任务只修复 Shared Drive 菜单下载命中的 Guacamole Java 文件系统读取权限。
 - **执行顺序**：本任务属于 18A，必须先完成 RED→GREEN、双轴审查、公司验证和回滚；完成前不得启动新的 18B/18D 工作。
 - **目标**：Guacamole Java/Tomcat 进程在保持非 root、`/transfer` 只读和租约目录 `root:<受控GID>/0770` 的条件下，保留受控补充组并能对租约内现有下载源执行 `stat/realpath/read` 证明；Shared Drive 菜单下载随后取得浏览器字节、审计和 RDP 存活证据。
@@ -145,22 +145,32 @@ RED 使用临时目录或专用测试容器，不写生产 transfer 卷，不依
 
 **完成标准**：公司真实栈的权限身份、浏览器字节、事件/审计、负向门禁、清理和 RDP 存活全部有直接证据。
 
+本轮执行结果（2026-09-09，脱敏）：
+
+- RED 已在基线入口和一次性容器权限探针中复现：Java 实际组缺少受控 transfer GID，`root:<GID>/0770` 目录的当前身份访问失败，显式补充组访问成功；校验器旧合同的假绿也已由本机 RED 固化。
+- 候选只重启 Guacamole；API、Gateway、guacd 和数据库未重启。候选实际 Java/Tomcat 身份为 `1001:1001`，实际组集合为 `1000 1001`；Guacamole `/transfer` 为只读、guacd 为读写且使用同一卷；候选权限探针通过。
+- Shared Drive 菜单下载已捕获浏览器下载事件，下载字节数与合成源文件 SHA-256 一致；服务端核对到 `DOWNLOAD/COMPLETED`、字节数、decorator 两阶段 `DELIVERED`、审计两阶段 `SUCCESS`，下载期间 RDP 保持在线。
+- 负向门禁通过：无效 transfer GID 和缺失 `guacamole` 用户的临时容器均 fail-closed；Guacamole 身份对只读 `/transfer` 的写入失败；既有跨租约、symlink/realpath、关闭和路径遍历回归覆盖未改动的 Java 协议/JAR。
+- 回滚门禁通过：恢复基线入口后 Java 组回到 `1001`，当前身份目录访问按预期失败，显式补充组访问成功；随后已重新安装候选并再次通过候选探针。回滚验证临时目录和测试脚本已删除。
+- 测试租约、RDP 会话、合成文件和本机下载副本均已清理；服务端对应租约状态为 `RELEASED`，租约目录和合成文件不存在。
+- `ubuntu-validate.sh` 全量执行在既有的“API runtime image revision differs from Manifest source commit”镜像来源门禁处停止；该栈的既有混合镜像来源未由本任务修改，故记录为 `BASELINE_FAILURES_ONLY`，不覆盖本任务的直接候选证据。
+
 ## 5. 验收矩阵
 
 | ID | 验收项 | 自动化/静态 | 公司真实栈 |
 | --- | --- | --- | --- |
 | PERM-R01 | 现有降权后 Java Groups 缺少 transfer GID，目录访问 RED | REQUIRED | CONFIRMED |
 | PERM-R02 | 配置 GroupAdd 正确但实际进程缺组时 validator RED | REQUIRED | CONFIRMED（现有 validator 缺口） |
-| PERM-G01 | Java/Tomcat 保持非 root 且实际 Groups 仅增加批准 transfer GID | REQUIRED | PENDING |
-| PERM-G02 | Java 身份可遍历/读取 `root:<GID>/0770` 租约现有文件 | REQUIRED | PENDING |
-| PERM-G03 | Guacamole `/transfer` 只读、guacd `/transfer` 读写且卷来源一致 | REQUIRED | PENDING |
-| PERM-G04 | Shared Drive 菜单下载产生浏览器文件且 SHA-256 一致 | fixture/contract | PENDING |
-| PERM-G05 | decorator、outbox、审计完整，RDP 会话保持在线 | regression | PENDING |
-| PERM-N01 | 错误/缺失 GID、补充组丢失、用户缺失均 fail-closed | REQUIRED | PENDING |
-| PERM-N02 | Guacamole 无 transfer 写权限，不扩大到 `0777` 或 root 运行 | REQUIRED | PENDING |
-| PERM-N03 | 跨租约、symlink/realpath、下载关闭和路径遍历继续拒绝 | regression | PENDING |
-| PERM-B01 | 候选/基线脚本 SHA、运行身份和回滚对象一致 | REQUIRED | PENDING |
-| PERM-C01 | 测试租约释放、合成文件清理、用户文件未改变 | N/A | PENDING |
+| PERM-G01 | Java/Tomcat 保持非 root 且实际 Groups 仅增加批准 transfer GID | REQUIRED | PASS |
+| PERM-G02 | Java 身份可遍历/读取 `root:<GID>/0770` 租约现有文件 | REQUIRED | PASS |
+| PERM-G03 | Guacamole `/transfer` 只读、guacd `/transfer` 读写且卷来源一致 | REQUIRED | PASS |
+| PERM-G04 | Shared Drive 菜单下载产生浏览器文件且 SHA-256 一致 | fixture/contract | PASS |
+| PERM-G05 | decorator、outbox、审计完整，RDP 会话保持在线 | regression | PASS |
+| PERM-N01 | 错误/缺失 GID、补充组丢失、用户缺失均 fail-closed | REQUIRED | PASS |
+| PERM-N02 | Guacamole 无 transfer 写权限，不扩大到 `0777` 或 root 运行 | REQUIRED | PASS |
+| PERM-N03 | 跨租约、symlink/realpath、下载关闭和路径遍历继续拒绝 | regression | PASS |
+| PERM-B01 | 候选/基线脚本 SHA、运行身份和回滚对象一致 | REQUIRED | PASS |
+| PERM-C01 | 测试租约释放、合成文件清理、用户文件未改变 | N/A | PASS |
 
 所有 `PERM-G*`、`PERM-N*`、`PERM-B01` 和 `PERM-C01` 均通过后，才能把本任务标记为 `COMPANY_PASS`；仅看到 Java Groups 含 `1000` 不能代替浏览器下载闭环。
 
@@ -215,6 +225,32 @@ SPEC_REVIEW=P0:<n>/P1:<n>/P2:<n>/P3:<n>
 STANDARDS_REVIEW=P0:<n>/P1:<n>/P2:<n>/P3:<n>
 UNRESOLVED=<NONE或脱敏问题>
 SLICE_RESULT=LOCAL_PASS|COMPANY_PASS|COMPANY_FAIL|BLOCKED
+```
+
+本轮回传记录（2026-09-09）：
+
+```text
+TASK_SLICE=FE-012-18A-FIX-01
+BRANCH=codex/fe012-18-repair
+TASK_BASE=33da2ba0f9aa70910fae8a22ad39cd8969c339e2
+IMPLEMENTATION_COMMIT=9442ef5c399ae3f91c4b078ecc01b38808a2b167
+CHANGED_FILES=deploy/p2-003/docker-compose.yml; deploy/p2-003/scripts/guacamole-entrypoint.sh; deploy/p2-003/scripts/ubuntu-validate.sh; tools/test-fe012-18a-supplemental-group.sh; tools/test-p2-003h-guacamole-runtime.ps1; tools/test-p2-003h-runtime.ps1
+PROCESS_IDENTITY_RED=PASS
+DIRECTORY_ACCESS_RED=PASS
+VALIDATOR_RED=PASS
+TARGETED_GREEN=PASS
+FULL_REGRESSION=BASELINE_FAILURES_ONLY
+JAVA_UID_GID_GROUPS=PASS
+TRANSFER_MOUNT_CONTRACT=PASS
+SHARED_DRIVE_MENU_DOWNLOAD=PASS
+DECORATOR_AUDIT=PASS
+NEGATIVE_GATES=PASS
+CLEANUP=PASS
+ROLLBACK=PASS
+SPEC_REVIEW=P0:0/P1:0/P2:0/P3:0
+STANDARDS_REVIEW=P0:0/P1:0/P2:0/P3:0
+UNRESOLVED=ubuntu-validate 全量执行被既有混合镜像来源门禁阻断；本任务未修改 API、Gateway、guacd、数据库或镜像来源。
+SLICE_RESULT=COMPANY_PASS
 ```
 
 ## 8. 完成定义与后续顺序
