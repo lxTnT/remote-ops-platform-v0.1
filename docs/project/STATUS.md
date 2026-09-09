@@ -2,7 +2,7 @@
 
 更新时间：2026-09-09
 总体状态：Phase 3；P2-003L 公司 HTTP 运行基线已验证、HTTPS 后续升级；FE-012 r1/r2/r3 COMPANY_FAIL / PACKAGE_SUPERSEDED；FE012-10/11 COMPANY_PASS；13C EVIDENCE_RECEIVED；FE012-14/15 本机实现完成、公司待验证；FE012-16 16B/16C 本机门禁与 Spec/Standards 双轴通过；FE012-18A、18B、18D 公司门禁与双轴复审通过，18D RED 被证伪；NO_PACKAGE / PACKAGE_PENDING / COMPANY_PENDING / RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
-当前阶段：独立 `codex/fe012-18-ordered-company` 分支已按 18A→18B→18D 完成公司运行顺序。18D 未修改生产代码，Spec/Standards 双轴复审均无 finding；仍不得生成正式交付包、合并或推送 `main`
+当前阶段：FE-012-18 已按 18A→18B→18D 完成；FE-012-19 已冻结 r5 bootstrap rollback baseline→r6 正式发布顺序。先升级发布合同并通过审查，再集成主线和冻结；冻结前不得生成包
 健康度：黄色（HTTP 明文风险、18D 到期复用长尾、发布链及回滚目标仍阻断正式试用 PASS）
 
 ## P2-003L 公司内网阶段性 HTTP 浏览器入口（2026-09-08）
@@ -41,8 +41,8 @@ DISCONNECTED 重连前按需 Proxmox 刷新、活动 RDP 到期自动受控撤�
 租约级 Guacamole 文件传输。文件传输接受内部长期“不扫描/不限扩展名/无单文件与租约额度”策略，
 但必须保留身份、路径、隔离、磁盘、并发、审计、kill switch 和清理门禁。真实 Windows RDP POC
 已由 rc3 公司 11/11 PASS 关闭前置阻断。FE012-14/15 已在当前分支完成实现、测试和 Spec/Standards
-双轴复审；ADR-0067 将只读 Proxmox 出口扩展到 API 与 revoke-worker。当前正在把累计发布链提升为唯一
-`v0.9.0-r4` 候选，等待主线冻结、JAR/镜像重建和公司真实栈复验。到期弹窗和飞书提醒不进入本包。
+双轴复审；ADR-0067 将只读 Proxmox 出口扩展到 API 与 revoke-worker。历史 r4 已失败并失效；当前按
+FE-012-19 先建立 r5 rollback baseline，再从新冻结 SHA 生成唯一 r6 正式候选。到期弹窗和飞书提醒不进入本包。
 
 FE012-01 已于 2026-08-26 合入本地 `main`：环境启用与申请共用批量资源评估器，POOL 异常成员
 隔离、活动事实重绑定保护、管理员检查清单和普通用户脱敏状态码已完成。本机后端全量

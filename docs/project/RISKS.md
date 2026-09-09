@@ -402,3 +402,8 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
   API 未就绪与 Gateway 旧目标滞留。公司重放中 force-recreate、8 秒和 51 秒场景均在 API healthy 后约 7.3 秒稳定，
   Java/Gateway 保持 fail-closed，RDP 存活，未见旧目标滞留，因此当前场景 RED 被证伪且不修改生产客户端。
   旧 6.5 分钟状态继续单独标记 PENDING，仍阻断将本风险完全关闭。
+
+- **R-121 / OPEN / P0 / RELEASE_BOOTSTRAP_ROLLBACK**：历史 r4 已失败且失效，现有 FE-012 合同又固定
+  `ROLLBACK_TARGET=BLOCKED`，直接组一个新正式包无法达到可回滚的试用 PASS。FE-012-19 采用两阶段引导：
+  r5 只经完整包、数据库兼容、原生加载和同包 redeploy 后批准为回滚基线；r6 必须从新冻结 SHA 全量重建，
+  并实际完成 r6→r5→r6。r5 未批准、两包身份混用或任一回滚门禁失败时，r6 不得发布。
