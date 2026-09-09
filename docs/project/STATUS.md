@@ -1,8 +1,8 @@
 # 项目状态
 
-更新时间：2026-09-07
-总体状态：Phase 3；FE-012 r1/r2/r3 COMPANY_FAIL / PACKAGE_SUPERSEDED；FE012-10/11 COMPANY_PASS；13C EVIDENCE_RECEIVED；FE012-14/15 本机实现完成、公司待验证；FE012-16 16B/16C 本机门禁与 Spec/Standards 双轴通过、16A/16D BLOCKED/PENDING；FE012-17 诊断候选本机门禁与双轴复审通过、公司证据已足以进入修复；FE012-18 三分片修复待公司 Codex 执行；NO_PACKAGE / PACKAGE_PENDING / COMPANY_PENDING / RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
-当前阶段：FE012-17 已完成 16A/16D 定向诊断候选与公司同租约证据回传；FE012-18 已冻结 18A/18B/18D 三条修复线，交由公司工作机 Codex 按 RED→GREEN 执行。仍不得提前生成 16C Docker 29.1.3 native-load sidecar 或正式交付包
+更新时间：2026-09-09
+总体状态：Phase 3；FE-012 r1/r2/r3 COMPANY_FAIL / PACKAGE_SUPERSEDED；FE012-10/11 COMPANY_PASS；13C EVIDENCE_RECEIVED；FE012-14/15 本机实现完成、公司待验证；FE012-16 16B/16C 本机门禁与 Spec/Standards 双轴通过；FE012-18A 定向公司链通过且源码已整理，18B 正向公司证据已观察、剩余门禁待收口，18D 尚未开始；NO_PACKAGE / PACKAGE_PENDING / COMPANY_PENDING / RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
+当前阶段：在独立 `codex/fe012-18-ordered-company` 分支按 18A→18B→18D 执行。18A 已完成源码整理、定向公司验证和双轴审查；18B 先收敛同一提交候选，再复验正向并关闭负向、清理、回滚/重部署；完成前不启动 18D。仍不得提前生成 16C Docker 29.1.3 native-load sidecar 或正式交付包
 健康度：黄色（文件传输门禁、下载入口、到期复用接线及发布链/回滚目标仍阻断正式试用 PASS）
 
 ## FE-012 v0.9.0-r4：16B/16C 发布链闭环（2026-09-07）
@@ -696,7 +696,13 @@ sidecar，随后另建正式发布冻结任务。
 2. 18B：Windows `Download` 子目录 RDPDR 路径失败，必须在根目录成功/子目录失败的 RED 上定位并保持 realpath、租约和清理门禁；
 3. 18D：API 容器替换后的 Gateway/DNS/health 收敛，必须有界恢复并保留 fail-closed；旧 6.5 分钟长尾仍为 PENDING。
 
-任务书状态为 `COMPANY_EVIDENCE_SUFFICIENT / IMPLEMENTATION_PENDING / NO_PACKAGE / RELEASE_BLOCKING`。正式公司工作机 Codex
-交接说明已写入 `docs/development/FE-012-18-公司工作机Codex开发交接说明.md`；代码、任务书与交接说明将推送
-`codex/fe012-17-diagnostic` 功能分支供公司工作机 Codex 精确检出；本轮不合入 `main`、不组正式 ZIP。公司需按分片回传
+该段记录 2026-09-07 当时状态 `COMPANY_EVIDENCE_SUFFICIENT / IMPLEMENTATION_PENDING / NO_PACKAGE / RELEASE_BLOCKING`；当前状态以本文顶部和 2026-09-09 更新为准。正式公司工作机 Codex
+交接说明已写入 `docs/development/FE-012-18-公司工作机Codex开发交接说明.md`；诊断输入来自
+`codex/fe012-17-diagnostic`，后续整理执行改用独立 `codex/fe012-18-ordered-company` 分支；本轮不合入 `main`、不组正式 ZIP。公司需按分片回传
 commit SHA、RED/GREEN、真实 Docker/RDP 证据、审计/清理和回滚结果；三片本机双轴与公司证据均通过后，另建发布冻结任务。
+
+## FE-012-18A 收口并转入 18B 剩余门禁（2026-09-09）
+
+公司执行确认 Shared Drive 菜单下载的最终阻断不是原先假设的 stream 0 身份冲突，而是 Guacamole Java 进程经 `runuser` 启动后丢失 transfer 受控补充组。入口脚本修复后，Java 保持非 root 的 `1001:1001`，仅增加补充组 `1000`；Guacamole `/transfer` 继续只读。真实浏览器下载 42 字节与源文件 SHA 一致，decorator `DOWNLOAD/COMPLETED/42`、outbox、审计、源项清理和 RDP 存活均通过；测试租约及合成文件已清理，候选回滚与重新应用已验证。
+
+历史 18A socket/租约/连接代次提交已按原顺序整理到独立分支。Java 定向测试通过；默认全量相对基线仅新增 6 项通过测试，既有 `11 failures / 2 errors` 集合不变，记为 `BASELINE_FAILURES_ONLY`；Spec/Standards 均为 `P0/P1/P2/P3=0`。当前运行组合仍混有不同源码身份，不能作为 18B 最终 GREEN；下一步执行 [FE-012-18B 剩余门禁任务书](../tasks/FE-012-18B-Download投递口剩余门禁收口.md)，先构建同一提交临时候选，再关闭负向、清理、回滚和重部署。18D 保持未开始，未生成正式包；知识库本地镜像已更新，飞书待同步。

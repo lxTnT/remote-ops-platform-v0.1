@@ -1,6 +1,6 @@
 # 项目风险登记册
 
-更新时间：2026-09-05
+更新时间：2026-09-09
 
 概率/影响：高、中、低
 
@@ -378,3 +378,12 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
   revoke-worker 缺 PVE URL、Token/CA 和出口网络，与其实际 provider 使用不匹配。FE012-15 已补最小接线、
   真实入口/HTTPS Provider stub、预算贯穿和错误 CA/超时负测，并完成双轴审查；公司专属与池到期复用及真实
   PVE 证据仍待，不手工改库自动清除历史复核状态。
+
+## 2026-09-09：FE-012-18 有序公司执行
+
+- **R-118 / SCOPE_CALIBRATED / COMPANY_POSITIVE_OBSERVED / SOURCE_IDENTITY_AND_NEGATIVE_GATES_PENDING / P1 / DOWNLOAD_DROP_ZONE**：
+  公司现场已经证明租约共享区 CRUD 和 `Download` 一次性投递可用，浏览器字节、decorator、outbox、审计、
+  投递清理与 RDP 存活均有直接证据；Shared Drive 菜单原阻断由 Java 缺少 transfer 受控补充组修复，Guacamole
+  `/transfer` 仍只读。现有运行态混用了不同源码提交的 API、JAR 和入口脚本，不能据此关闭 18B；必须用同一整理
+  提交重建临时候选并通过路径型名称、symlink/realpath、跨租约/代次、方向、kill switch、并发、清理及回滚/重部署。
+  没有匹配 RED 时禁止采用历史延迟创建 `Download` 或 basename 特殊准入。

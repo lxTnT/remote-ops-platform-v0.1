@@ -1,6 +1,6 @@
 # 项目决策记录
 
-更新时间：2026-09-03
+更新时间：2026-09-09
 
 状态：`ACCEPTED` / `PROVISIONAL` / `SUPERSEDED`
 
@@ -105,6 +105,7 @@
 | D-096 | ACCEPTED / FE012-11_LOCAL_IMPLEMENTED_REVIEW_PASS / MAIN_INTEGRATED / COMPANY_HYPOTHESIS_TEST_REQUIRED | RDPDR 协议盘名使用固定 ASCII 值，中文只作产品显示 | 公司 r2 补验已排除 RDPDR 协商、drive-path、guacd 挂载和目录权限，观察到硬编码中文共享名损坏/截断并导致 Windows 入口无法打开。后端、Gateway 与生产 Java 扩展已统一使用精确 `RemoteOps-Files`，不拼接医院、用户、租约或目录信息；旧值和任意漂移继续 fail-closed。FE012-11 本机合同/HTTP seam/双轴复审已通过，但该修改仍是待公司 `\\tsclient` open/read/write 证伪的兼容性假设；若 ASCII 名完整但 BOTH 仍失败，停止并另立设备级诊断任务。详见 FE-012-11。 |
 | D-097 | ACCEPTED / FE012-12_RELEASE_FREEZE_PREP / COMPANY_PENDING | FE-012 下一候选包固定为 v0.9.0-r3 且回滚状态不得在现场漂移 | r1/r2 保留为 superseded 审计证据；r3 builder/validator 只接受固定版本并只能写入独立 `artifacts/fe012-r3/`。唯一公司入口累计 FE012-10 的业务传输身份与 FE012-11 的 `RemoteOps-Files` Windows 合同，八个新增字段必须逐行存在；当前没有批准兼容回滚包，故包内固定 `ROLLBACK_TARGET=BLOCKED`。冻结后任何包内变更使候选失效；公司真实 RDPDR、传输、审计、清理和 rollback 未通过前不得标记正式试用 PASS。详见 FE-012-12。 |
 | D-098 | ACCEPTED / FE012-15_LOCAL_IMPLEMENTED_REVIEW_PASS / COMPANY_PENDING | FE-012 到期 worker 扩展只读 Proxmox 出口并贯穿收口预算 | 在保留 ADR-0043/D-046 的网络属性、最小权限和 IT/主机防火墙证据前提下，FE-012 的 `revoke-worker` 与 API 共同加入独立 `proxmox-egress`；worker 从 root-only Secret/CA 受控入口读取 HTTPS PVE 配置，refresh deadline 贯穿到期收口。缺配置、TLS/认证/超时/离线、活动 tunnel、缺 witness 或清理失败继续阻断 READY；本机门禁和双轴复审通过，真实专属/共享池及 rollback 仍待公司验证。详见 ADR-0067、FE-012-15。 |
+| D-100 | ACCEPTED / FE012-18B_SCOPE_REBASELINED / COMPANY_POSITIVE_OBSERVED / REMAINING_GATES_PENDING | `Download` 固定目录是一次性投递口，不能按普通共享目录验收 | 租约根目录承担普通 CRUD；固定 `Download` 只承担 Windows→浏览器的一次性投递，投递项不承诺持久化或可回读。backend 继续以租约受控组和 `0770` 预创建投递口；公司成功运行 JAR 未包含历史 basename 放宽，因此没有匹配 RED 时不采用延迟创建或特殊准入。18B 必须先用同一整理提交构建临时候选，再以浏览器字节、decorator/outbox/审计、负向、清理及回滚/重部署收口。详见 ADR-0069 与 FE-012-18B。 |
 
 ## 待决策事项
 
