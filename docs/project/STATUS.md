@@ -1,5 +1,11 @@
 # 项目状态
 
+当前执行（2026-09-10）：用户授权持续推进至 r6 成功部署。D-104 现有主机升级证据工具已实现归档实际标签/OCI 身份预检、受保护快照和行为测试；PowerShell 5.1/7 回归、14 项行为测试通过，真实 r5 八归档升级加载通过。r6 按冻结身份重建和验收；累计业务验收、回滚再部署及飞书同步仍待执行。以下早期隔离启动阻断与工具待适配描述仅为历史记录。
+
+最新流程决策 D-104（2026-09-09）：默认现有 Docker daemon 完成公司迭代及升级验证；已取消同机二次 daemon 启动门禁，其失败不再是当前发布目标的问题。19C 下一项为现有主机升级 sidecar、打包校验器和测试合同适配；r6 仍 PACKAGE_PENDING。干净安装 DEFERRED，19D/19E/19F 待执行。本段取代下方关于二次 daemon 阻断的历史状态。
+
+最新进展（2026-09-09）：19B 的 r5 回滚基线已获批准，凭证见 `docs/reports/FE-012-19B-r5回滚基线验收凭证.md`。19C 进行中，Docker 29.1.3 isolated daemon 启动失败，正式 native-load 尚未通过；r6 未冻结、未组包，19D/19E/19F 待执行。D-103 已确认日常源码归档迭代、冻结后组包；新流程文档已登记，现场完整验证和飞书同步待完成。下方旧的 19B_PENDING、尚未生成 r5 和 ROLLBACK_TARGET_BLOCKED 属历史快照，以本段为准。
+
 更新时间：2026-09-09
 总体状态：Phase 3；P2-003L 公司 HTTP 运行基线已验证、HTTPS 后续升级；FE-012 r1/r2/r3 COMPANY_FAIL / PACKAGE_SUPERSEDED；FE012-10/11 COMPANY_PASS；13C EVIDENCE_RECEIVED；FE012-14/15 本机实现完成、公司待验证；FE012-16 16B/16C 本机门禁与 Spec/Standards 双轴通过；FE012-18A、18B、18D 公司门禁与双轴复审通过，18D RED 被证伪；NO_PACKAGE / PACKAGE_PENDING / COMPANY_PENDING / RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
 当前阶段：FE-012-18 已按 18A→18B→18D 完成；FE-012-19 的 19A 发布合同升级及三轴审查已通过，下一步按 19B 集成本地主线、冻结并资格化唯一 r5 rollback baseline；尚未生成 r5/r6 包

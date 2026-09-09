@@ -110,7 +110,14 @@
 | D-101 | ACCEPTED / FE012-18D_COMPANY_PASS / RED_DISPROVED / REVIEW_PASS | API 容器替换以 post-health 和端到端双预算判定 Gateway 收敛 | 真实 force-recreate、8 秒和 51 秒停机对照使用同一活动 RDP 与 2 秒分层观察。三轮均在 API healthy 后约 7.3 秒形成连续 3 次端到端健康；期间 Java/Gateway fail-closed，恢复后 Java/Gateway/API 回到成功，RDP 存活且无需重启 Gateway。既定 RED 被证伪，因此不修改 Gateway 单次请求连接/DNS seam；双轴复审无 finding。旧 6.5 分钟长尾继续 PENDING。详见 FE-012-18D。 |
 | D-102 | ACCEPTED / FE012-19_SCOPE_FROZEN / RELEASE_BLOCKING / PARTIALLY_SUPERSEDES_D-017_D-018_D-026 | 历史 r4 保持不可变，先批准 r5 回滚基线，再以 r5 为精确回滚目标发布 r6 | r4 已是公司失败且修复后失效的历史制品，不复用名称或目录。RB-BASELINE 与 CONTROLLED-RELEASE 是两个独立阶段，每个冻结只保留一个最终 ZIP；r5 只用于完整包、数据库兼容、原生加载和同包重部署验证，批准后成为 bootstrap rollback baseline，r6 必须实测 r6→r5→r6。因当前 Codex 已在公司 Windows 工作机且本机无 Docker，本决策只在 FE-012-19 范围内替代 D-017/D-018/D-026 的“个人机构建”位置：允许公司 Ubuntu 的隔离 builder 工作区离线构建，但验收目录仍只允许校验、load 和运行，禁止 pull/现场补依赖；两者不得共享源码可写目录或 Compose project。详见 FE-012-19。 |
 
+| D-103 | ACCEPTED / WORKFLOW_ACTIVE / RELEASE_VALIDATION_PENDING | 公司开发采用源码归档迭代，正式冻结后组包 | 用户于 2026-09-09 确认：Windows Codex 管理提交，SSH 传入 commit 绑定源码，Ubuntu 隔离 builder 构建并部署候选；zcode 可按任务书在独立开发目录修改，回本机审核后集成。日常不生成正式 ZIP，Windows 无需 Docker；正式发布沿用 D-102 的 r5 回滚身份和 r6 冻结、八镜像、native-load、唯一 ZIP、同包验收及回滚门禁。执行细则见公司手册第 0 节。 |
+
 ## 待决策事项
+
+### D-104：现有主机升级优先（ACCEPTED，2026-09-09）
+
+用户批准取消同机第二个 Docker daemon 强制要求。D-103 日常源码迭代保留；替代 D-102/19C 中 clean daemon 作为当前发布前置的子要求，正式验证范围为现有主机升级，仍须实际 load、八镜像身份、同包验收和回滚。换服务器或对外分发时另立干净安装任务。权威步骤见 `docs/development/公司日常迭代规则.md`；旧打包器/sidecar 合同适配待完成，当前不宣称发布 PASS。
+
 
 - Windows 工作空间的具体版本和授权方式。
 - 物理机最终配置、存储冗余和备份方式。

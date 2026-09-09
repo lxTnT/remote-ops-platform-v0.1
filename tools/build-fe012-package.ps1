@@ -329,6 +329,11 @@ function Assert-OfficialNativeLoadEvidence {
     $evidenceImageTag = [string](Get-OfficialNativeLoadProperty $evidence 'image_tag')
     $manifestSha = [string](Get-OfficialNativeLoadProperty $evidence 'manifest_sha256')
     $daemonVersion = [string](Get-OfficialNativeLoadProperty $evidence 'daemon_version')
+    $runtimeGate = [string](Get-OfficialNativeLoadProperty $evidence 'native_load_runtime_gate')
+    $archiveCount = [int](Get-OfficialNativeLoadProperty $evidence 'native_load_archive_count')
+    $scope = [string](Get-OfficialNativeLoadProperty $evidence 'validation_scope')
+    $cleanInstall = [string](Get-OfficialNativeLoadProperty $evidence 'clean_install')
+    $primaryHealth = [string](Get-OfficialNativeLoadProperty $evidence 'primary_docker_health')
     $expectedImages = @(Get-OfficialNativeLoadImageSet $ImageTag)
     $images = @((Get-OfficialNativeLoadProperty $evidence 'images'))
     $invalid =
@@ -339,7 +344,12 @@ function Assert-OfficialNativeLoadEvidence {
         $sourceCommit -notmatch '^[0-9a-fA-F]{40}$' -or
         -not [String]::Equals($evidenceImageTag, $ImageTag, [StringComparison]::Ordinal) -or
         $manifestSha -notmatch '^[0-9a-fA-F]{64}$' -or
-        -not [String]::Equals($daemonVersion, '29.1.3', [StringComparison]::Ordinal)
+        -not [String]::Equals($daemonVersion, '29.1.3', [StringComparison]::Ordinal) -or
+        -not [String]::Equals($runtimeGate, 'PASS', [StringComparison]::Ordinal) -or
+        $archiveCount -ne 8 -or
+        -not [String]::Equals($scope, 'EXISTING_HOST_UPGRADE', [StringComparison]::Ordinal) -or
+        -not [String]::Equals($cleanInstall, 'DEFERRED_NOT_REQUIRED_FOR_CURRENT_UPGRADE', [StringComparison]::Ordinal) -or
+        -not [String]::Equals($primaryHealth, 'PASS', [StringComparison]::Ordinal)
     if ($invalid -or $images.Count -ne 8) {
         Throw-OfficialNativeLoadEvidenceBlocked 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' `
             'official native-load evidence must be a company-scoped PASS for the complete eight-image set'
@@ -735,6 +745,7 @@ function Copy-Fe012Docs {
         'FE012_ROLLBACK_ENTRY=YES'
     }
     Copy-TrackedFilesByPattern 'docs/development' 'FE-012-*.md' '' $oppositeEntryMarker
+    Copy-TrackedFilesByPattern 'docs/development' '公司日常迭代规则.md'
     Copy-TrackedFilesByPattern 'docs/reports' 'FE-012-*.md'
 }
 

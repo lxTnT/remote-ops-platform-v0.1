@@ -384,24 +384,6 @@ Require-Text $extractor 'entry path is absolute or contains traversal' 'delivery
 Require-Text $extractor 'entry is not a regular file or directory' 'delivery extractor does not reject symlinks and special files'
 Require-Text $r5Guide 'unzip -p .*extract-delivery-package.py' 'r5 guide does not bootstrap the UTF-8-safe extractor'
 Require-Text $r6Guide 'unzip -p .*extract-delivery-package.py' 'r6 guide does not bootstrap the UTF-8-safe extractor'
-Require-Text $r6Guide '--iptables=false --bridge=none --ip-forward=false --ip-masq=false --userland-proxy=false' 'r6 guide does not require isolated native-load daemon flags'
-Require-Text $r6Guide 'tools/test-native-load-daemon-isolation\.sh' 'r6 guide does not require the runtime native-load isolation gate'
-Require-Text $r6Guide 'NATIVE_LOAD_DAEMON_STOPPED_BEFORE_COMPOSE=YES\|NO\|BLOCKED' 'r6 guide does not require native-load daemon teardown before Compose'
-Require-Text $r6Guide 'NATIVE_LOAD_PRIMARY_DOCKER_NETWORK_RULES=PASS\|FAIL\|BLOCKED' 'r6 guide does not record primary Docker network-rule verification'
-Require-Text $r6Guide 'NATIVE_LOAD_RUNTIME_GATE=PASS\|FAIL\|BLOCKED' 'r6 guide does not record the runtime native-load isolation gate'
-Require-Text $nativeLoadIsolation '--iptables=false' 'native-load isolation gate does not start dockerd with iptables disabled'
-Require-Text $nativeLoadIsolation '--bridge=none' 'native-load isolation gate does not disable the default bridge'
-Require-Text $nativeLoadIsolation '--ip-forward=false' 'native-load isolation gate does not disable forwarding'
-Require-Text $nativeLoadIsolation '--ip-masq=false' 'native-load isolation gate does not disable masquerading'
-Require-Text $nativeLoadIsolation '--userland-proxy=false' 'native-load isolation gate does not disable the userland proxy'
-Require-Text $nativeLoadIsolation '--data-root=' 'native-load isolation gate does not isolate the data root'
-Require-Text $nativeLoadIsolation '--exec-root=' 'native-load isolation gate does not isolate the exec root'
-Require-Text $nativeLoadIsolation '--pidfile=' 'native-load isolation gate does not isolate the pidfile'
-Require-Text $nativeLoadIsolation '--containerd-namespace=' 'native-load isolation gate does not isolate the containerd namespace'
-Require-Text $nativeLoadIsolation 'iptables-save' 'native-load isolation gate does not snapshot host firewall rules'
-Require-Text $nativeLoadIsolation 'cmp -s' 'native-load isolation gate does not compare host firewall rules'
-Require-Text $nativeLoadIsolation '/proc/.*daemon_pid.*cmdline' 'native-load isolation gate does not verify actual daemon arguments'
-Require-Text $nativeLoadIsolation 'NATIVE_LOAD_DAEMON_STOPPED_BEFORE_COMPOSE=YES' 'native-load isolation gate does not verify daemon teardown'
 if ([IO.File]::ReadAllText($r5Guide) -match 'unzip -q' -or
     [IO.File]::ReadAllText($r6Guide) -match 'unzip -q') {
     throw 'FE-012 release guides still use Info-ZIP extraction for Unicode package paths'
@@ -433,6 +415,8 @@ Require-Text $builder 'OFFICIAL_NATIVE_LOAD_EVIDENCE_MISSING' 'missing native-lo
 Require-Text $builder 'OFFICIAL_NATIVE_LOAD_EVIDENCE_INVALID' 'invalid native-load evidence is not a fixed blocked result'
 Require-Text $builder 'manifest_sha256' 'native-load evidence is not bound to the image Manifest SHA'
 Require-Text $builder 'daemon_version' 'native-load evidence does not record the Docker daemon version'
+Require-Text $builder 'native_load_archive_count' 'native-load evidence is not bound to the loaded archive set'
+Require-Text $builder 'NATIVE_LOAD_RUNTIME_GATE' 'native-load runtime gate is not represented in package contract output'
 Require-Text $builder 'String\]::Equals\(\$daemonVersion, ''29\.1\.3''' 'native-load evidence does not compare the company Docker 29.1.3 daemon case-sensitively'
 Require-Text $builder 'images.Count -ne 8' 'native-load evidence does not require the complete eight-image set'
 Require-Text $builder 'String\]::Equals\(\$loadMethod, ''docker-load''' 'native-load evidence does not compare the native load method case-sensitively'
@@ -691,6 +675,11 @@ try {
         image_tag = 'fe012-test'
         manifest_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $bindingManifestPath).Hash.ToLowerInvariant()
         daemon_version = '29.1.3'
+        native_load_runtime_gate = 'PASS'
+        native_load_archive_count = 8
+        validation_scope = 'EXISTING_HOST_UPGRADE'
+        clean_install = 'DEFERRED_NOT_REQUIRED_FOR_CURRENT_UPGRADE'
+        primary_docker_health = 'PASS'
         images = $bindingImageRows
     }
     [IO.File]::WriteAllText($bindingEvidencePath, ($bindingEvidence | ConvertTo-Json -Depth 8), $utf8)
@@ -698,6 +687,16 @@ try {
     Assert-OfficialNativeLoadEvidenceBinding -Evidence $validatedBindingEvidence `
         -ManifestEntries $bindingManifestEntries -ManifestPath $bindingManifestPath `
         -SourceCommit $bindingSourceCommit -ImageTag 'fe012-test'
+    foreach ($field in @('validation_scope', 'clean_install', 'primary_docker_health', 'native_load_runtime_gate', 'native_load_archive_count')) {
+        $invalidEvidence = ($bindingEvidence | ConvertTo-Json -Depth 8 | ConvertFrom-Json)
+        $invalidEvidence.$field = if ($field -eq 'native_load_archive_count') { 7 } else { 'INVALID' }
+        $invalidPath = Join-Path $bindingDirectory 'upgrade-negative.json'
+        [IO.File]::WriteAllText($invalidPath, ($invalidEvidence | ConvertTo-Json -Depth 8), $utf8)
+        $rejected = $false
+        try { Assert-OfficialNativeLoadEvidence -Path $invalidPath -ImageTag 'fe012-test' | Out-Null }
+        catch { $rejected = $true }
+        if (-not $rejected) { throw "Upgrade evidence accepted invalid $field" }
+    }
     $caseEvidencePath = Join-Path $bindingDirectory 'official-native-load-case-negative.json'
     $caseEvidence = ($bindingEvidence | ConvertTo-Json -Depth 8 | ConvertFrom-Json)
     $caseEvidence.image_tag = 'FE012-test'
