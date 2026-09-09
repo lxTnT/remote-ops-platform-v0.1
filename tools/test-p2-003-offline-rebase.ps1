@@ -68,8 +68,16 @@ if ((ConvertTo-P2CanonicalJson $entrypointArray) -eq (ConvertTo-P2CanonicalJson 
     throw 'Entrypoint array normalization was weakened to scalar string comparison'
 }
 $dockerEntrypointChange = New-P2DockerJsonArrayChange -Instruction ENTRYPOINT -Values @('/usr/local/bin/remote-ops-entrypoint')
-if ($dockerEntrypointChange -ne 'ENTRYPOINT [\"/usr/local/bin/remote-ops-entrypoint\"]') {
-    throw 'Windows PowerShell Docker --change JSON quoting regressed'
+$isWindowsHost = $PSVersionTable.PSEdition -eq 'Desktop' -or
+    ($null -ne (Get-Variable IsWindows -ErrorAction SilentlyContinue) -and $IsWindows)
+$expectedDockerEntrypointChange = if ($isWindowsHost) {
+    'ENTRYPOINT [\"/usr/local/bin/remote-ops-entrypoint\"]'
+}
+else {
+    'ENTRYPOINT ["/usr/local/bin/remote-ops-entrypoint"]'
+}
+if ($dockerEntrypointChange -ne $expectedDockerEntrypointChange) {
+    throw 'platform-specific Docker --change JSON quoting regressed'
 }
 
 foreach ($dockerfileName in @('Dockerfile.app.offline-rebase', 'Dockerfile.gateway.offline-rebase')) {
