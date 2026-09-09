@@ -168,6 +168,8 @@ Require-Text $builderText '$ownershipTransferred = $false' 'offline rebase conte
 Require-Text $builderText 'if ($contextCreated -and -not $ownershipTransferred)' 'offline rebase cleanup is not limited to failed owned contexts'
 Require-Text $builderText 'refusing to remove unowned temporary context root' 'offline rebase context path guard is missing'
 Require-Text $builderText 'temporary context cleanup verification failed' 'offline rebase context cleanup is not verified'
+Require-Text $builderText "Join-Path `$fullRoot 'context/frontend/node_modules/.bin'" 'npm executable links are not scoped for leaf-only cleanup'
+Require-Text $builderText 'each link as a leaf' 'npm executable cleanup does not document its no-follow boundary'
 Require-Text $builderText 'function Assert-OfflineTransactionDirectorySafe' 'output transaction directory ownership guard is missing'
 Require-Text $builderText 'function Remove-OwnedOfflineTransactionDirectory' 'output transaction directory cleanup helper is missing'
 Require-Text $builderText '$stagingOutOwned = $false' 'staging output ownership flag is missing'

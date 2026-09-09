@@ -141,6 +141,22 @@ function Remove-OwnedOfflineRebaseContext([string]$Root) {
     if ([IO.File]::ReadAllText($marker) -ne $expectedMarker) {
         throw "temporary context ownership marker does not match root: $Root"
     }
+    # npm creates executable links only in this owned .bin directory. Remove
+    # each link as a leaf before the recursive reparse-point guard; never
+    # follow a link target and continue rejecting links everywhere else.
+    $npmBin = Join-Path $fullRoot 'context/frontend/node_modules/.bin'
+    if (Test-Path -LiteralPath $npmBin) {
+        $npmBinItem = Get-Item -LiteralPath $npmBin -Force -ErrorAction Stop
+        if (-not $npmBinItem.PSIsContainer -or
+            (($npmBinItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw "refusing invalid npm executable directory: $npmBin"
+        }
+        foreach ($entry in @($npmBinItem.EnumerateFileSystemInfos())) {
+            if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                Remove-Item -LiteralPath $entry.FullName -Force -ErrorAction Stop
+            }
+        }
+    }
     function Assert-OfflineRebaseContextTreeSafe([IO.DirectoryInfo]$Directory) {
         foreach ($entry in $Directory.EnumerateFileSystemInfos()) {
             if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
