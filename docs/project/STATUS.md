@@ -1,8 +1,8 @@
 # 项目状态
 
 更新时间：2026-09-09
-总体状态：Phase 3；P2-003L 公司 HTTP 运行基线已验证、HTTPS 后续升级；FE-012 r1/r2/r3 COMPANY_FAIL / PACKAGE_SUPERSEDED；FE012-10/11 COMPANY_PASS；13C EVIDENCE_RECEIVED；FE012-14/15 本机实现完成、公司待验证；FE012-16 16B/16C 本机门禁与 Spec/Standards 双轴通过；FE012-18A、18B 已完成且双轴复审通过，18D 范围已冻结并准备建立 RED；NO_PACKAGE / PACKAGE_PENDING / COMPANY_PENDING / RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
-当前阶段：独立 `codex/fe012-18-ordered-company` 分支继续严格执行 18A→18B→18D。18A、18B 已关闭；18D 按独立任务书进入真实 Compose API force-recreate RED。仍不得生成正式交付包、合并或推送 `main`
+总体状态：Phase 3；P2-003L 公司 HTTP 运行基线已验证、HTTPS 后续升级；FE-012 r1/r2/r3 COMPANY_FAIL / PACKAGE_SUPERSEDED；FE012-10/11 COMPANY_PASS；13C EVIDENCE_RECEIVED；FE012-14/15 本机实现完成、公司待验证；FE012-16 16B/16C 本机门禁与 Spec/Standards 双轴通过；FE012-18A、18B、18D 公司门禁与双轴复审通过，18D RED 被证伪；NO_PACKAGE / PACKAGE_PENDING / COMPANY_PENDING / RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
+当前阶段：独立 `codex/fe012-18-ordered-company` 分支已按 18A→18B→18D 完成公司运行顺序。18D 未修改生产代码，Spec/Standards 双轴复审均无 finding；仍不得生成正式交付包、合并或推送 `main`
 健康度：黄色（HTTP 明文风险、18D 到期复用长尾、发布链及回滚目标仍阻断正式试用 PASS）
 
 ## P2-003L 公司内网阶段性 HTTP 浏览器入口（2026-09-08）
@@ -726,3 +726,9 @@ commit SHA、RED/GREEN、真实 Docker/RDP 证据、审计/清理和回滚结果
 同一源码提交 `e1d8761b44d015d511543c9eb5665e9fdcdb6e30` 的临时 API/Gateway 镜像、Guacamole JAR、Compose 和入口脚本已在公司 VM 对齐。fresh BOTH 租约中的 Windows 共享区 CRUD、`Download` 浏览器事件、32 字节/SHA 一致、decorator/outbox/审计和 RDP 存活全部通过，原 18B 业务 RED 被证伪，未放宽 basename、realpath、租约或 socket 门禁。
 
 backend 定向 `22 passed`，Java transfer 六组 `53 tests / 0 failures / 0 errors`，Guacamole `/transfer` 运行态只读。补充现场完成根目录显式永久删除；fresh `UPLOAD_ONLY` 租约的真实 RDPDR 下载拒绝没有浏览器事件、服务端源项保留且 RDP 在线。重部署后 fresh `BOTH` 同窗复验的 27 字节文件两端 SHA 一致，decorator、outbox、审计、Gateway 和 guacd 时间线闭合。两条租约按“断开→释放”进入 `RELEASED`，审计均记录 `DIRECTORY_CLEANED`，受控目录和合成副本无残留。候选前组件精确回滚健康后，同一候选重部署成功；API/Gateway/JAR 身份一致，相关容器 restart count 为 0。全量回归为 `BASELINE_FAILURES_ONLY`。详见 [18B 任务书](../tasks/FE-012-18B-Download投递口剩余门禁收口.md)。双轴审查登记前不启动 18D；本轮仍为非交付候选，未组包、未合并或推送 `main`。
+
+## FE-012-18D API 容器替换收敛公司门禁（2026-09-09）
+
+在 fresh BOTH 活动 RDP 下，真实 API force-recreate、8 秒停止和 51 秒停止均取得 API 容器/health、Gateway 内 DNS 摘要、Gateway/API route 及 Java `STATUS_POLL` 的 2 秒分层时间线。force-recreate 的 API healthy 后连续 3 次稳定约 7.27 秒，首次故障到稳定约 14.64 秒；8 秒与 51 秒对照的 post-health 稳定时间约 7.40 秒和 7.30 秒。三轮故障期间均 fail-closed 为 503，恢复后回到 200；Gateway 未重启，RDP 和租约存活，没有旧目标滞留。
+
+任务书 RED 被证伪，未修改生产代码、未构建修复镜像。临时 JVM 诊断开关已在无活动租约时启用并在重放后撤销，Guacamole 已恢复基础 Compose。测试租约均 `RELEASED`、受控目录不存在、复用状态 `READY`；临时脚本和合成内容已清理。Gateway 全量回归在一次性 Python 3.12 环境中为 `166 passed / 5 skipped`，本轮 compileall、shell 语法、Compose config 和 diff check 通过。Spec/Standards 双轴复审均为 `P0:0/P1:0/P2:0/P3:0`；旧 6.5 分钟长尾继续 `PENDING`。
