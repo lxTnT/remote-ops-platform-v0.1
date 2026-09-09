@@ -27,7 +27,7 @@ Require-Text $builderText "'node'" 'Ubuntu frontend build does not select node'
 Require-Text $builderText "'npm'" 'Ubuntu frontend build does not select npm'
 Require-Text $builderText "'--offline'" 'frontend npm install is not forced offline'
 Require-Text $builderText "if (`$OfflineRebase) { `$frontendBuildArguments += @('--network','none') }" 'offline frontend image build is not network-isolated'
-Require-Text $builderText "if (`$OfflineRebase) { 'offline-rebase' } else { 'online' }" 'frontend build mode is not bound to OfflineRebase'
+Require-Text $builderText "`$frontendBuildMode = 'online'" 'frontend direct-build provenance mode is missing'
 if ($builderText.Contains("Run 'npm.cmd'")) {
     throw 'frontend build still bypasses the controlled cross-platform npm resolver'
 }

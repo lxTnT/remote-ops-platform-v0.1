@@ -1006,7 +1006,10 @@ try {
 
     if ($IncludeFrontend) {
         $frontendContext = Join-Path $temporary.context 'frontend'
-        $frontendBuildMode = if ($OfflineRebase) { 'offline-rebase' } else { 'online' }
+        # build_mode records construction strategy, not network access. The
+        # frontend is always a direct frozen-source build (never an image
+        # rebase); --network none below independently enforces offline Docker.
+        $frontendBuildMode = 'online'
         $frontendBuildArguments = @('buildx','build','--platform','linux/amd64')
         if ($OfflineRebase) { $frontendBuildArguments += @('--network','none') }
         $frontendBuildArguments += @(
