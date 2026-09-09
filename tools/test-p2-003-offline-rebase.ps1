@@ -86,7 +86,8 @@ foreach ($dockerfileName in @('Dockerfile.app.offline-rebase', 'Dockerfile.gatew
     }
 }
 Require-Text $builderText 'pip uninstall --yes' 'container rebase does not uninstall the old project distribution'
-Require-Text $builderText 'pip install --no-deps --no-index' 'container rebase may resolve dependencies online'
+Require-Text $builderText 'pip install --force-reinstall --no-deps --no-index' 'container rebase does not force an offline wheel reinstall'
+Require-Text $verifierText 'console script executable is missing from PATH' 'console script executables are not verified'
 Require-Text $builderText 'verify-offline-rebase.py' 'container rebase does not execute the offline verifier'
 
 function Expect-Failure([string[]]$Arguments, [string]$Expected) {

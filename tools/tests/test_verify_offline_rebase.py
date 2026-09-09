@@ -26,9 +26,11 @@ class FakeDistribution:
         *,
         extras: tuple[str, ...] = (),
         requires: tuple[str, ...] = (),
+        entry_points: tuple[importlib.metadata.EntryPoint, ...] = (),
     ) -> None:
         self.version = version
         self.requires = list(requires)
+        self.entry_points = list(entry_points)
         self.metadata = Message()
         self.metadata["Name"] = name
         for extra in extras:
@@ -105,6 +107,49 @@ dependencies = ["demo[standard]==1.0"]
                     "demo": FakeDistribution("demo", "1.0"),
                 }
             )
+
+
+class ConsoleScriptTests(unittest.TestCase):
+    def _pyproject(self) -> Path:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "pyproject.toml"
+        path.write_text(
+            '[project]\nname = "current-project"\nversion = "1.0"\n'
+            '[project.scripts]\ncurrent-worker = "app.worker:main"\n',
+            encoding="utf-8",
+        )
+        return path
+
+    def _distribution(self, target: str = "app.worker:main") -> FakeDistribution:
+        return FakeDistribution(
+            "current-project",
+            "1.0",
+            entry_points=(
+                importlib.metadata.EntryPoint(
+                    name="current-worker", value=target, group="console_scripts"
+                ),
+            ),
+        )
+
+    def test_declared_console_script_requires_executable_file(self) -> None:
+        with (
+            patch.object(
+                MODULE.importlib.metadata, "distribution", return_value=self._distribution()
+            ),
+            patch.object(MODULE.shutil, "which", return_value=None),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "missing from PATH"):
+                MODULE._verify_console_scripts(self._pyproject(), "current-project")
+
+    def test_console_script_metadata_must_match_pyproject(self) -> None:
+        with patch.object(
+            MODULE.importlib.metadata,
+            "distribution",
+            return_value=self._distribution("app.other:main"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "metadata differs"):
+                MODULE._verify_console_scripts(self._pyproject(), "current-project")
 
 
 if __name__ == "__main__":

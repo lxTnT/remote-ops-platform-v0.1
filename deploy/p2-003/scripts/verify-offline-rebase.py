@@ -7,6 +7,8 @@ import argparse
 import hashlib
 import importlib.metadata
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -116,6 +118,30 @@ def _verify_dependencies(pyproject_path: Path, distribution_name: str) -> None:
         raise RuntimeError("current project distribution count is not exactly one")
 
 
+def _verify_console_scripts(pyproject_path: Path, distribution_name: str) -> None:
+    config = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    scripts = config["project"].get("scripts", {})
+    if not isinstance(scripts, dict):
+        raise RuntimeError("project.scripts is not a mapping")
+    distribution = importlib.metadata.distribution(distribution_name)
+    installed = {
+        entry.name: entry.value
+        for entry in distribution.entry_points
+        if entry.group == "console_scripts"
+    }
+    for name, target in scripts.items():
+        if not isinstance(name, str) or not isinstance(target, str):
+            raise RuntimeError("project.scripts is not a string mapping")
+        if installed.get(name) != target:
+            raise RuntimeError(f"console script metadata differs from pyproject: {name}")
+        executable = shutil.which(name)
+        if executable is None:
+            raise RuntimeError(f"console script executable is missing from PATH: {name}")
+        executable_path = Path(executable)
+        if not executable_path.is_file() or not os.access(executable_path, os.X_OK):
+            raise RuntimeError(f"console script is not an executable file: {name}")
+
+
 def verify(
     project_root: Path,
     manifest_path: Path,
@@ -141,7 +167,9 @@ def verify(
         if _hash(runtime_env_path) != expected_runtime_env:
             raise RuntimeError("runtime environment helper differs from the current Git archive")
 
-    _verify_dependencies(project_root / "pyproject.toml", distribution_name)
+    pyproject_path = project_root / "pyproject.toml"
+    _verify_dependencies(pyproject_path, distribution_name)
+    _verify_console_scripts(pyproject_path, distribution_name)
     imported = subprocess.run(
         [sys.executable, "-c", "import app; print(app.__file__)"],
         cwd=project_root,

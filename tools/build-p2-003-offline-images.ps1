@@ -689,7 +689,7 @@ chmod 0555 '$EntrypointTarget'
 $runtimeEnvInstall
 cp /tmp/remote-ops-rebase/verify-offline-rebase.py /usr/local/lib/remote-ops/verify-offline-rebase.py
 cp /tmp/remote-ops-rebase/source-manifest.json /usr/local/share/remote-ops/$SourceManifest
-python -m pip install --no-deps --no-index '$containerWheel'
+python -m pip install --force-reinstall --no-deps --no-index '$containerWheel'
 python /usr/local/lib/remote-ops/verify-offline-rebase.py --project-root '$workspace' --manifest '/usr/local/share/remote-ops/$SourceManifest' --entrypoint '$EntrypointTarget' --distribution '$Distribution'$runtimeEnvVerify
 rm -rf /tmp/remote-ops-rebase
 "@
