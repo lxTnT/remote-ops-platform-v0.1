@@ -390,9 +390,8 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
 
 ## 2026-09-09：FE-012-18 有序公司执行
 
-- **R-119 / SCOPE_CALIBRATED / COMPANY_POSITIVE_OBSERVED / SOURCE_IDENTITY_AND_NEGATIVE_GATES_PENDING / P1 / DOWNLOAD_DROP_ZONE**：
-  公司现场已经证明租约共享区 CRUD 和 `Download` 一次性投递可用，浏览器字节、decorator、outbox、审计、
-  投递清理与 RDP 存活均有直接证据；Shared Drive 菜单原阻断由 Java 缺少 transfer 受控补充组修复，Guacamole
-  `/transfer` 仍只读。现有运行态混用了不同源码提交的 API、JAR 和入口脚本，不能据此关闭 18B；必须用同一整理
-  提交重建临时候选并通过路径型名称、symlink/realpath、跨租约/代次、方向、kill switch、并发、清理及回滚/重部署。
-  没有匹配 RED 时禁止采用历史延迟创建 `Download` 或 basename 特殊准入。
+- **R-119 / MITIGATED / REVIEW_PASS / P1 / DOWNLOAD_DROP_ZONE**：
+  同一整理提交的临时 API/Gateway/JAR/Compose/入口脚本已完成身份对齐；正向 `Download` 浏览器字节、
+  decorator/outbox/审计、RDP 存活、释放清理及精确回滚/同候选重部署已通过。补充现场已完成根目录显式删除、
+  `UPLOAD_ONLY` 的真实浏览器/RDPDR 下载拒绝和同窗 guacd/Gateway/decorator/outbox/审计时间线；两条租约均释放并清理。
+  双轴复审无未关闭 finding；18B 风险收口，后续 18D 不得反向改变该文件传输边界。

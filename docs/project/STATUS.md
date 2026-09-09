@@ -1,9 +1,9 @@
 # 项目状态
 
 更新时间：2026-09-09
-总体状态：Phase 3；P2-003L 公司 HTTP 运行基线已验证、HTTPS 后续升级；FE-012 r1/r2/r3 COMPANY_FAIL / PACKAGE_SUPERSEDED；FE012-10/11 COMPANY_PASS；13C EVIDENCE_RECEIVED；FE012-14/15 本机实现完成、公司待验证；FE012-16 16B/16C 本机门禁与 Spec/Standards 双轴通过；FE012-18A 定向公司链通过且源码已整理，18B 正向公司证据已观察、剩余门禁待收口，18D 尚未开始；NO_PACKAGE / PACKAGE_PENDING / COMPANY_PENDING / RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
-当前阶段：将已批准的 P2-003L HTTP 基线整理进独立 `codex/fe012-18-ordered-company` 分支后，继续按 18A→18B→18D 执行。18A 已完成；18B 先收敛同一提交候选，再复验正向并关闭负向、清理、回滚/重部署；完成前不启动 18D。仍不得生成正式交付包、合并或推送 `main`
-健康度：黄色（HTTP 明文风险、文件传输剩余门禁、到期复用接线及发布链/回滚目标仍阻断正式试用 PASS）
+总体状态：Phase 3；P2-003L 公司 HTTP 运行基线已验证、HTTPS 后续升级；FE-012 r1/r2/r3 COMPANY_FAIL / PACKAGE_SUPERSEDED；FE012-10/11 COMPANY_PASS；13C EVIDENCE_RECEIVED；FE012-14/15 本机实现完成、公司待验证；FE012-16 16B/16C 本机门禁与 Spec/Standards 双轴通过；FE012-18A、18B 已完成且双轴复审通过，18D 准备启动；NO_PACKAGE / PACKAGE_PENDING / COMPANY_PENDING / RELEASE_BLOCKING / ROLLBACK_TARGET_BLOCKED
+当前阶段：独立 `codex/fe012-18-ordered-company` 分支继续严格执行 18A→18B→18D。18A、18B 已关闭；下一步冻结并执行 18D 的容器替换收敛任务。仍不得生成正式交付包、合并或推送 `main`
+健康度：黄色（HTTP 明文风险、18D 到期复用长尾、发布链及回滚目标仍阻断正式试用 PASS）
 
 ## P2-003L 公司内网阶段性 HTTP 浏览器入口（2026-09-08）
 
@@ -720,3 +720,9 @@ commit SHA、RED/GREEN、真实 Docker/RDP 证据、审计/清理和回滚结果
 公司执行确认 Shared Drive 菜单下载的最终阻断不是原先假设的 stream 0 身份冲突，而是 Guacamole Java 进程经 `runuser` 启动后丢失 transfer 受控补充组。入口脚本修复后，Java 保持非 root 的 `1001:1001`，仅增加补充组 `1000`；Guacamole `/transfer` 继续只读。真实浏览器下载 42 字节与源文件 SHA 一致，decorator `DOWNLOAD/COMPLETED/42`、outbox、审计、源项清理和 RDP 存活均通过；测试租约及合成文件已清理，候选回滚与重新应用已验证。
 
 历史 18A socket/租约/连接代次提交已按原顺序整理到独立分支。Java 定向测试通过；默认全量相对基线仅新增 6 项通过测试，既有 `11 failures / 2 errors` 集合不变，记为 `BASELINE_FAILURES_ONLY`；Spec/Standards 均为 `P0/P1/P2/P3=0`。当前运行组合仍混有不同源码身份，不能作为 18B 最终 GREEN；下一步执行 [FE-012-18B 剩余门禁任务书](../tasks/FE-012-18B-Download投递口剩余门禁收口.md)，先构建同一提交临时候选，再关闭负向、清理、回滚和重部署。18D 保持未开始，未生成正式包；知识库本地镜像已更新，飞书待同步。
+
+## FE-012-18B 同源候选公司门禁收口（2026-09-09）
+
+同一源码提交 `e1d8761b44d015d511543c9eb5665e9fdcdb6e30` 的临时 API/Gateway 镜像、Guacamole JAR、Compose 和入口脚本已在公司 VM 对齐。fresh BOTH 租约中的 Windows 共享区 CRUD、`Download` 浏览器事件、32 字节/SHA 一致、decorator/outbox/审计和 RDP 存活全部通过，原 18B 业务 RED 被证伪，未放宽 basename、realpath、租约或 socket 门禁。
+
+backend 定向 `22 passed`，Java transfer 六组 `53 tests / 0 failures / 0 errors`，Guacamole `/transfer` 运行态只读。补充现场完成根目录显式永久删除；fresh `UPLOAD_ONLY` 租约的真实 RDPDR 下载拒绝没有浏览器事件、服务端源项保留且 RDP 在线。重部署后 fresh `BOTH` 同窗复验的 27 字节文件两端 SHA 一致，decorator、outbox、审计、Gateway 和 guacd 时间线闭合。两条租约按“断开→释放”进入 `RELEASED`，审计均记录 `DIRECTORY_CLEANED`，受控目录和合成副本无残留。候选前组件精确回滚健康后，同一候选重部署成功；API/Gateway/JAR 身份一致，相关容器 restart count 为 0。全量回归为 `BASELINE_FAILURES_ONLY`。详见 [18B 任务书](../tasks/FE-012-18B-Download投递口剩余门禁收口.md)。双轴审查登记前不启动 18D；本轮仍为非交付候选，未组包、未合并或推送 `main`。

@@ -2,11 +2,20 @@
 
 ## 1. 状态与目标
 
-- **状态**：`SCOPE_FROZEN / 18A_SOURCE_CONSOLIDATED / 18B_COMPANY_POSITIVE_OBSERVED / SOURCE_IDENTITY_PENDING / NEGATIVE_GATES_PENDING / ROLLBACK_PENDING / 18D_NOT_STARTED / NO_PACKAGE / RELEASE_BLOCKING`。
+- **状态**：`SCOPE_FROZEN / 18A_SOURCE_CONSOLIDATED / 18B_COMPANY_PASS / REVIEW_PASS / 18D_NOT_STARTED / NO_PACKAGE / RELEASE_BLOCKING`。
 - **任务基点**：`6def9218848cab7cf5c0272560c7e9b59bb73099`。
 - **决策**：[ADR-0069](../adr/ADR-0069-FE-012-Download投递口与租约下载准入.md)。
 - **目标**：在一个由本整理分支构建的临时组合中，关闭租约共享区、`Download` 投递、负向安全、清理和回滚门禁；先证明是否仍存在 18B 生产缺陷，没有匹配 RED 时以证据收口，不引入猜测性代码。
 - **边界**：本任务不启动 18D，不合入或推送 `main`，不生成正式 JAR/镜像集合、ZIP、Manifest 或交付包。
+
+```text
+CHANGE_CLASS=RC-CRITICAL
+CHANGED_MODULES=Backend文件传输、Gateway/Guacamole Java扩展、离线镜像构建与部署验证、任务与项目台账
+CHANGED_INTERFACES=租约共享区与Download投递合同、逐流准入/审计/清理、候选源码与运行制品身份及回滚合同
+RUNTIME_ARTIFACTS=临时API镜像、临时Gateway镜像、临时Guacamole扩展JAR与Compose组合；不生成正式制品
+COMPANY_REVALIDATION=FULL
+ESCALATION_REASON=涉及租约、Guacamole tunnel、生产扩展、安全拒绝语义、清理及回滚恢复
+```
 
 ## 2. 已锁定事实
 
@@ -87,6 +96,52 @@
 - Gateway 唯一失败为 `test_lease_pool_rejects_a_symlink_placeholder`：父目录权限检查先拒绝，未达到测试预期的 symlink 检查。基点 `5e4c901` 在同一验证镜像中复现相同失败，相关生产文件和测试文件无差异。记录为既有失败，不宣称全量 PASS，不在本任务顺带修改 POC。
 - Windows 实际执行 pytest：浏览器 Origin/Nginx 校验 `21 passed`；`git diff --check` 通过。
 - 以上是源码回归，不是公司浏览器验收。运行服务未替换；`SOURCE_IDENTITY_PENDING / NEGATIVE_GATES_PENDING / ROLLBACK_PENDING / 18D_NOT_STARTED` 保持不变。正式候选须从包含测试修正的干净提交重新归档构建。
+
+### 2026-09-09 同源候选公司收口记录
+
+- 候选源码为 `e1d8761b44d015d511543c9eb5665e9fdcdb6e30`。临时 API/Gateway 镜像、Guacamole 扩展 JAR、Compose 和入口脚本均由该提交的干净归档构建或直接取得；JAR Manifest 的 `RemoteOps-Source-Commit` 与源码一致。运行副本 SHA-256 为：Compose `dc09d3b750720c2de3637339a692e8915e3fca8e881b5a1d9b8dbd8dc1a8e685`、Guacamole 入口 `e36f4bc7f9a08bebe8956a15825117ca5279dce629045d10276ae3f158c57158`、Gateway 入口 `4882c9d78e3b87c741b98d7045a72869bfc3bce36b82bf9db12ebfc96082d767`、API 入口 `e6756a87223d27cd8d4bdd96bc61641e5637cbfa7a7d905e21fb828dfcdcabab`。该输出位于 VM 临时目录，只是非交付候选，未生成 ZIP、正式 Manifest 或交付包。
+- 离线构建过程先命中 console script 未安装的确定性构建 RED；`e1d8761` 将当前项目改为强制重装并校验 pyproject console script 元数据、PATH 和可执行位。单元测试 `5 passed`，PowerShell 离线重放门禁通过；候选内 `pip check` 和 `remote-ops-guacamole-revoke-worker` 可执行文件复验通过。
+- 在 fresh BOTH 租约中，Windows 共享区完成合成文件创建、写入、读取和重命名；将重命名文件投递到 `Download` 后捕获浏览器下载事件。源与浏览器副本均为 32 字节，SHA-256 均为 `528b12096377bfee18ab81be62ac657b8b3a785413c7c6615b9961fc3bee1436`。RDP 保持在线；decorator `DOWNLOAD/COMPLETED/32`、outbox `START/COMPLETED DELIVERED` 和审计 `SUCCESS` 同窗可见。因此 18B 原业务故障在同源候选上被证伪，不引入 basename 或路径放宽。
+- 自动化负向由同提交源码复跑：backend 文件传输/状态作用域 `22 passed`；Java transfer 六组定向测试共 `53 tests / 0 failures / 0 errors`，覆盖路径/逃逸、方向、kill switch、socket/租约/代次、同方向并发、异常关闭和逐流拒绝；运行容器 `/transfer` 对 Guacamole 用户保持只读，写探针被拒绝且未残留。全量回归沿用上节同环境基线对照，结论为 `BASELINE_FAILURES_ONLY`。
+- 补充真实 RDPDR 负向使用 fresh `UPLOAD_ONLY` 租约：Windows Explorer 将服务端 28 字节合成文件拖入 `Download` 后未产生浏览器下载事件，服务端源项仍保留，RDP 会话保持在线；这证明下载禁用在真实协议链上逐流拒绝且没有越权字节。随后显式创建并用 Explorer 永久删除根目录合成文件，证明根目录删除合同；本机负向合成文件也已精确删除。该租约按“断开→释放”进入 `RELEASED`，审计记录 `directory_cleanup=DIRECTORY_CLEANED`，受控租约目录不存在。
+- 重部署后的 fresh `BOTH` 同窗正向复验使用 27 字节合成文件，服务端与浏览器副本 SHA-256 均为 `e40568e0beaa92961628ed422b5fa441e4607871e68bb9052746c9c68b48163e`。浏览器动作窗口为 `07:08:42Z` 至 `07:09:30Z`；decorator 在 `07:09:05.745924Z` 建立 DOWNLOAD transfer，并于 `07:09:06.793968Z` 完成 27 字节，审计 START/COMPLETED 分别为 `07:09:05.747737Z`、`07:09:06.797655Z`，outbox START/COMPLETED 均一次投递并分别于 `07:09:06.480539Z`、`07:09:07.508796Z` 进入 `DELIVERED`。同窗 guacd 仅记录对投递口目录、文件和 `desktop.ini` 的正常 open-refused 探测；Java monitor 持续按 2 秒周期读取当前租约状态且没有 admission reject；Gateway 的 transfer/session 状态与两次 transfer-event 请求均返回 200，RDP 全程在线。
+- 正向租约随后断开并由与页面相同的 `release_lease` 业务服务执行普通用户释放，不直接改写数据库；租约于 `07:15:35.911479Z` 进入 `RELEASED`，审计记录 `directory_cleanup=DIRECTORY_CLEANED`、`reuse_status=READY`，受控租约目录不存在。浏览器下载副本在长度和 SHA 复核后精确删除；未触碰用户文件。
+- 在无活动测试租约条件下执行正式回滚/重部署演练。回滚恢复候选前登记的 API/worker/Gateway 镜像身份及 r4 JAR `7b0bbbbbf24a347987d140b0ad531427c3d9f24f2854887b52d09fb340fb12a4`，HTTP 健康为 200；随后重新部署同一 `e1d8761` 候选，API image ID `0989e0936b3e0e0fa548d04bd2b61718dea425bbb20bb3d8c59775cfc73b39ee`、Gateway image ID `2ed3f64e66210ae29c7d6fa0ffe5c1a2065147bd740cb8e80ad74cf8cbcd0e01`、JAR SHA-256 `5f5c271fd5bdde39996c9c411e2051305c1633018b94dfaf5fb9eb6887fd4cf0`；相关容器健康、restart count 为 0、HTTP 为 200，重部署后定向门禁再次通过。
+
+```text
+TASK_SLICE=FE-012-18B
+BRANCH=codex/fe012-18-ordered-company
+TASK_BASE=6def9218848cab7cf5c0272560c7e9b59bb73099
+IMPLEMENTATION_COMMIT=NONE
+CANDIDATE_SOURCE_COMMIT=e1d8761b44d015d511543c9eb5665e9fdcdb6e30
+SOURCE_IDENTITY=PASS
+RED_RESULT=DISPROVED
+TARGETED_GREEN=NOT_REQUIRED
+FULL_REGRESSION=BASELINE_FAILURES_ONLY
+ROOT_CRUD=PASS
+DOWNLOAD_DROP_ZONE=PASS
+DECORATOR_AUDIT=PASS
+NEGATIVE_GATES=PASS
+CLEANUP=PASS
+ROLLBACK_REDEPLOY=PASS
+SPEC_REVIEW=P0:0/P1:0/P2:0/P3:0
+STANDARDS_REVIEW=P0:0/P1:0/P2:0/P3:0
+UNRESOLVED=NONE
+SLICE_RESULT=COMPANY_PASS
+```
+
+`IMPLEMENTATION_COMMIT=NONE` 表示未发现需要修改 18B 生产准入逻辑的 RED；构建工具修正仍保留为独立可审查提交。`ROOT_CRUD=PASS` 由同一公司环境中的创建、写入、读取、重命名和显式永久删除组成。双轴审查关闭前，上述 `COMPANY_PASS` 不进入项目总状态；18D 继续保持未开始。
+
+### 2026-09-09 历史提交追溯例外
+
+以下四个提交均归属 `FE-012-18B` 的同源候选构建与验证链，但原提交标题未显式引用任务号：
+
+- `94a293e73d80d71c7e60636b80af6e370511fa5b`（`fix(build): support Docker JSON changes on Linux PowerShell`）：兼容公司 Linux PowerShell 的 Docker JSON 形态；
+- `ba41ec20571d4fc050654dc326d4d065c41534a8`（`chore(build): expose image identities on publication race`）：在镜像发布竞争中保留可审计 image identity；
+- `2a70e0698810b9e760333678687a31e0df83ac33`（`fix(build): avoid ref collision during stable tag publication`）：避免稳定 tag 发布时 ref 冲突；
+- `e1d8761b44d015d511543c9eb5665e9fdcdb6e30`（`fix(build): require offline console script installation`）：强制安装并验证离线 console script，也是本轮已部署和验证的候选源码提交。
+
+为保留已验证候选身份，不改写这些历史提交；改写会改变候选 SHA 并使已登记镜像、JAR、Compose 和回滚证据失效。本次最终证据提交只记录公司门禁和例外，不是新的候选源码提交，`CANDIDATE_SOURCE_COMMIT` 仍为 `e1d8761b44d015d511543c9eb5665e9fdcdb6e30`。最终证据提交标题必须引用 `FE-012-18B`；该例外只关闭历史追溯，不降低后续原子提交规范。
 
 - 运行候选无法绑定同一整理提交；
 - RED 与公司错误层级或固定原因不一致；

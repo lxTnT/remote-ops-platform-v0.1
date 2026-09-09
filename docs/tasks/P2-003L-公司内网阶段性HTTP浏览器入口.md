@@ -10,6 +10,15 @@
 - **发布边界**：本任务不合并或推送 `main`，不生成正式 ZIP、镜像、JAR、Manifest 或正式交付包。
 - **现场边界**：Git 不记录真实 IP、网段、主机名、账号、Cookie、Token、证书或公司网络规则；公司值只进入受控运行配置。
 
+```text
+CHANGE_CLASS=RC-CRITICAL
+CHANGED_MODULES=Backend认证与配置、Gateway配置、Nginx/Compose/验证脚本、部署文档
+CHANGED_INTERFACES=浏览器外层Origin与Cookie Secure派生、Nginx外层监听协议、HTTP/HTTPS现场验证合同
+RUNTIME_ARTIFACTS=API镜像、Gateway镜像、Nginx配置与Compose运行配置；本任务不生成正式制品
+COMPANY_REVALIDATION=FULL
+ESCALATION_REASON=涉及浏览器入口、TLS/Cookie安全边界、网络拓扑和回滚恢复语义
+```
+
 本任务必须先追加项目决策和风险记录，再开始实现。新决策只取代 D-045/ADR-0041、D-057/ADR-0047
 中“当前浏览器入口必须 HTTPS”的子结论；Cookie-only handoff、单一同源、CSRF、最小网络、内部
 API/Gateway TLS、Secret、票据、租约、审计和文件传输门禁继续有效。

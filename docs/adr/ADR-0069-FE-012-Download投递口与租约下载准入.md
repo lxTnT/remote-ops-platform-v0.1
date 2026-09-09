@@ -1,6 +1,6 @@
 # ADR-0069：FE-012 `Download` 投递口与租约下载准入
 
-状态：`ACCEPTED / FE012-18B_SCOPE_REBASELINED / COMPANY_POSITIVE_OBSERVED / SOURCE_IDENTITY_AND_NEGATIVE_GATES_PENDING / NO_PACKAGE`
+状态：`ACCEPTED / FE012-18B_COMPANY_PASS / REVIEW_PASS / NO_PACKAGE`
 
 日期：2026-09-09
 
@@ -24,3 +24,7 @@
 - 18B 可以在“无新增生产代码”的情况下以证据收口；没有 RED 时不得为了匹配历史分支而制造修复。
 - 当前 VM 的混合临时候选只作为证据输入。进入 18B 验收前必须用同一整理分支构建临时候选并记录源码、JAR、镜像和 Compose 身份。
 - 回滚按组件恢复上一脚本/JAR/API 镜像，只重启实际变更的服务；租约、数据库和用户文件不作为回滚对象。
+
+## 公司验证结论
+
+2026-09-09，同一整理提交 `e1d8761b44d015d511543c9eb5665e9fdcdb6e30` 的临时 API/Gateway 镜像、Guacamole JAR、Compose 和入口脚本完成身份对齐。fresh BOTH 租约的正向 `Download`、字节/SHA、decorator/outbox/审计、清理及候选回滚/重部署已通过，18B 生产 RED 被证伪，没有引入历史延迟创建或 basename 特殊准入。补充现场又以 fresh `UPLOAD_ONLY` 租约证明真实浏览器/RDPDR 下载拒绝不产生越权字节且 RDP 存活，并完成根目录显式删除、同窗分层时间线及两条租约释放清理；双轴复审无未关闭 finding，18D 可以按独立任务书启动。
