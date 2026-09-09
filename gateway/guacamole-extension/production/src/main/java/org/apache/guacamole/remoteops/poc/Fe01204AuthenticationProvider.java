@@ -28,7 +28,8 @@ import org.apache.guacamole.remoteops.CookieClaims;
  * Resolves an opaque browser handoff through a server-side lease redeemer,
  * then overlays the lease's drive policy onto a catalog configuration.
  */
-public final class Fe01204AuthenticationProvider extends AbstractAuthenticationProvider {
+public final class Fe01204AuthenticationProvider extends AbstractAuthenticationProvider
+        implements AutoCloseable {
 
     private final Fe01204LeaseRedeemer redeemer;
     private final ConnectionCatalog catalog;
@@ -181,6 +182,14 @@ public final class Fe01204AuthenticationProvider extends AbstractAuthenticationP
         if (auditStore.isConfigured())
             auditStore.persistPolicySnapshot(result, configuration);
         return new ResolvedConnection(result, configuration);
+    }
+
+    /** Release the runtime monitor and audit store owned by this provider. */
+    @Override
+    public void close() throws java.io.IOException {
+        if (companionMonitor != null)
+            companionMonitor.close();
+        auditStore.close();
     }
 
     private static RuntimeDependencies loadRuntimeDependencies() {

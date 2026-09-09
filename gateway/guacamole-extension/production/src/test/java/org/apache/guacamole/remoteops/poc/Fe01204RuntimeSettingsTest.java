@@ -38,6 +38,7 @@ import org.apache.guacamole.net.auth.Credentials;
 import org.apache.guacamole.net.auth.UserContext;
 import org.apache.guacamole.protocol.GuacamoleConfiguration;
 import org.junit.Assert;
+import org.junit.After;
 import org.junit.Test;
 
 /** Tests the explicit no-argument provider runtime path and fail-closed setup. */
@@ -55,6 +56,17 @@ public final class Fe01204RuntimeSettingsTest {
     private static final String CA_PROPERTY = "remoteops.fe01204.poc.redeem.ca";
     private static final String AUDIT_FAULT_GENERATION_PROPERTY =
             "remoteops.fe01204.poc.audit.fault.generation";
+
+    @After
+    public void resetGlobalAdmissionGate() {
+        Fe01204TransferProtocol.setGlobalTransfersEnabled(true);
+    }
+
+    @Test
+    public void providerExposesLifecycleForOwnedRuntimeResources() {
+        Assert.assertTrue(AutoCloseable.class.isAssignableFrom(
+                Fe01204AuthenticationProvider.class));
+    }
 
     @Test
     public void noArgumentProviderLoadsCatalogAndResolvesThroughCompanionEndpoint()
@@ -108,6 +120,7 @@ public final class Fe01204RuntimeSettingsTest {
             exchange.close();
         });
         server.start();
+        Fe01204AuthenticationProvider provider = null;
         try {
             set(ROOT_PROPERTY, root.toString());
             set(CATALOG_PROPERTY, catalog.toString());
@@ -119,7 +132,7 @@ public final class Fe01204RuntimeSettingsTest {
             set(ACTIVITY_SECRET_PROPERTY, "poc-activity-secret");
             set(CA_PROPERTY, ca.toString());
 
-            Fe01204AuthenticationProvider provider = new Fe01204AuthenticationProvider();
+            provider = new Fe01204AuthenticationProvider();
             Map<String, GuacamoleConfiguration> configurations =
                     provider.getAuthorizedConfigurations(credentials());
             Assert.assertNotNull(configurations);
@@ -146,6 +159,8 @@ public final class Fe01204RuntimeSettingsTest {
             Assert.assertTrue(request.get().contains("session-redacted"));
         }
         finally {
+            if (provider != null)
+                provider.close();
             server.stop(0);
             clearAll();
             deleteTree(root);
