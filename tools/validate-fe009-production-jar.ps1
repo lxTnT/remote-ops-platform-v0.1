@@ -23,8 +23,18 @@ if (-not (Test-Path -LiteralPath $JarPath -PathType Leaf)) {
 }
 $resolvedProductionRoot = (Resolve-Path -LiteralPath $ProductionRoot).Path
 $resolvedJarPath = (Resolve-Path -LiteralPath $JarPath).Path
-$targetRoot = Join-Path $resolvedProductionRoot 'target'
-if ($resolvedJarPath -notlike ($targetRoot + '\*')) {
+$targetRoot = (Resolve-Path -LiteralPath (Join-Path $resolvedProductionRoot 'target')).Path
+$targetPrefix = $targetRoot.TrimEnd(
+    [IO.Path]::DirectorySeparatorChar,
+    [IO.Path]::AltDirectorySeparatorChar
+) + [IO.Path]::DirectorySeparatorChar
+$pathComparison = if ($env:OS -eq 'Windows_NT') {
+    [StringComparison]::OrdinalIgnoreCase
+}
+else {
+    [StringComparison]::Ordinal
+}
+if (-not $resolvedJarPath.StartsWith($targetPrefix, $pathComparison)) {
     Fail 'JAR must be produced below the current production target directory'
 }
 
