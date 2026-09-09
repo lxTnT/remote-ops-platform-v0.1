@@ -807,15 +807,15 @@ function Publish-TargetTag(
         Throw-TargetTagBlocked 'DOCKER_TAG_EXTERNAL_REPLACEMENT' `
             "stable target publication failed or raced with an external tag operation: $Target"
     }
-    $published = Inspect-TargetTag $Target
-    [Console]::WriteLine("DIAGNOSTIC_TARGET_TAG target=$Target state=$($published.State) expected=$ExpectedId actual=$($published.Id)")
-    if ($published.State -eq 'ERROR' -or $published.State -eq 'INVALID') {
+    $observedTarget = Inspect-TargetTag $Target
+    [Console]::WriteLine("DIAGNOSTIC_TARGET_TAG target=$Target state=$($observedTarget.State) expected=$ExpectedId actual=$($observedTarget.Id)")
+    if ($observedTarget.State -eq 'ERROR' -or $observedTarget.State -eq 'INVALID') {
         Throw-TargetTagBlocked 'DOCKER_TAG_RECHECK_FAILED' `
             "stable target publication could not be rechecked: $Target"
     }
-    if ($published.State -ne 'PRESENT' -or $published.Id -ne $ExpectedId) {
+    if ($observedTarget.State -ne 'PRESENT' -or $observedTarget.Id -ne $ExpectedId) {
         Throw-TargetTagBlocked 'DOCKER_TAG_EXTERNAL_REPLACEMENT' `
-            "stable target publication was externally changed: $Target (expected $ExpectedId, actual $($published.Id))"
+            "stable target publication was externally changed: $Target (expected $ExpectedId, actual $($observedTarget.Id))"
     }
     return $true
 }
