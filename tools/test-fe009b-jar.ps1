@@ -303,6 +303,57 @@ printf '%s\n' "$*" >> "$FE009B_ROLLBACK_TEST_LOG"
         if (Test-Path -LiteralPath $rollbackLog) {
             throw 'FE-009B JAR behavior failed: escaped rollback reached docker'
         }
+
+        $fe012SourceCommit = 'e' * 40
+        $fe012R5 = New-TestPackage $tempRoot 'fe012-r5' 'FE012 approved r5 rollback fixture' $false $fe012SourceCommit
+        $fe012ManifestLf = (([IO.File]::ReadAllLines($fe012R5.ManifestPath) | Sort-Object) -join "`n") + "`n"
+        [IO.File]::WriteAllText($fe012R5.ManifestPath, $fe012ManifestLf, [Text.Encoding]::ASCII)
+        $fe012R5ManifestSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $fe012R5.ManifestPath).Hash.ToLowerInvariant()
+        $fe012R5Zip = Join-Path $tempRoot 'FE-012-remote-ops-v0.9.0-r5.zip'
+        [IO.File]::WriteAllBytes($fe012R5Zip, [Text.Encoding]::ASCII.GetBytes('approved-r5-zip-fixture'))
+        $fe012R5ZipSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $fe012R5Zip).Hash.ToLowerInvariant()
+        $approvalDirectory = Join-Path $current.PackageRoot 'release'
+        New-Item -ItemType Directory -Force -Path $approvalDirectory | Out-Null
+        $approvalPath = Join-Path $approvalDirectory 'APPROVED-ROLLBACK.json'
+        $approval = [ordered]@{
+            schema = 'fe012-approved-rollback-v1'
+            result = 'PASS'
+            approved_by = 'PROJECT_MANAGER'
+            approved_at_utc = '2026-09-09T12:34:56Z'
+            file_name = 'FE-012-remote-ops-v0.9.0-r5.zip'
+            source_commit = $fe012SourceCommit
+            package_sha256 = $fe012R5ZipSha
+            manifest_sha256 = $fe012R5ManifestSha
+        }
+        [IO.File]::WriteAllText($approvalPath, (($approval | ConvertTo-Json -Depth 4) + "`n"), (New-Object Text.UTF8Encoding($false)))
+        $approvalSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $approvalPath).Hash.ToLowerInvariant()
+        $currentManifestRows = @([IO.File]::ReadAllLines($current.ManifestPath)) + "$approvalSha  release/APPROVED-ROLLBACK.json"
+        [IO.File]::WriteAllLines($current.ManifestPath, ($currentManifestRows | Sort-Object), [Text.Encoding]::ASCII)
+
+        Remove-Item -LiteralPath $rollbackLog -Force -ErrorAction SilentlyContinue
+        $fe012RollbackCommand = "$pathPrefix PREVIOUS_PACKAGE_ZIP=$(Quote-BashPath $fe012R5Zip) bash $currentRollback $(Quote-BashPath $fe012R5.PackageRoot)"
+        Assert-BashPass $fe012RollbackCommand 'approved FE-012 r6 to r5 rollback orchestration'
+        $fe012RollbackOrder = [IO.File]::ReadAllLines($rollbackLog)
+        if (($fe012RollbackOrder -join '|') -notmatch 'down.*\|bind-verified\|deploy\|status\|validate') {
+            throw "FE-009B JAR behavior failed: FE-012 rollback order was $($fe012RollbackOrder -join '|')"
+        }
+
+        $fe012DeployScript = Join-Path $fe012R5.DeployRoot 'scripts/ubuntu-deploy.sh'
+        $fe012DeployScriptOriginal = [IO.File]::ReadAllBytes($fe012DeployScript)
+        [IO.File]::AppendAllText($fe012DeployScript, "# tampered`n", [Text.Encoding]::ASCII)
+        Remove-Item -LiteralPath $rollbackLog -Force
+        Assert-BashFail $fe012RollbackCommand 'tampered FE-012 r5 extracted package rejected before stop'
+        if (Test-Path -LiteralPath $rollbackLog) {
+            throw 'FE-009B JAR behavior failed: tampered FE-012 r5 extracted package reached docker'
+        }
+        [IO.File]::WriteAllBytes($fe012DeployScript, $fe012DeployScriptOriginal)
+
+        [IO.File]::WriteAllBytes($fe012R5Zip, [Text.Encoding]::ASCII.GetBytes('tampered-r5-zip-fixture'))
+        Remove-Item -LiteralPath $rollbackLog -Force -ErrorAction SilentlyContinue
+        Assert-BashFail $fe012RollbackCommand 'tampered FE-012 r5 ZIP rejected before stop'
+        if (Test-Path -LiteralPath $rollbackLog) {
+            throw 'FE-009B JAR behavior failed: tampered FE-012 r5 ZIP reached docker'
+        }
     }
     finally {
         if ($null -eq $previousRollbackLog) { Remove-Item Env:FE009B_ROLLBACK_TEST_LOG -ErrorAction SilentlyContinue } else { $env:FE009B_ROLLBACK_TEST_LOG = $previousRollbackLog }
@@ -311,7 +362,7 @@ printf '%s\n' "$*" >> "$FE009B_ROLLBACK_TEST_LOG"
     }
 
     Write-Output 'RESULT: PASS'
-    Write-Output 'CHECK: FE-009B temporary r3->r2->r3 JAR binding plus legacy-r2 rollback order, approval, completeness and path negatives'
+    Write-Output 'CHECK: FE-009B temporary r3->r2->r3 legacy flow plus FE-012 approved r5 rollback identity, order and fail-before-stop negatives'
 }
 finally {
     if (Test-Path -LiteralPath $tempRoot) {

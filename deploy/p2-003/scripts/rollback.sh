@@ -17,9 +17,6 @@ command -v sha256sum >/dev/null 2>&1 || fail
 
 previous_package_input="${1:-${PREVIOUS_PACKAGE_DIR:-}}"
 [[ -n "$previous_package_input" ]] || fail
-[[ "${PREVIOUS_PACKAGE_APPROVED:-}" == "YES" ]] || fail
-approved_manifest_sha="${PREVIOUS_PACKAGE_MANIFEST_SHA256:-}"
-[[ "$approved_manifest_sha" =~ ^[0-9a-fA-F]{64}$ ]] || fail
 [[ "$#" -le 1 ]] || fail
 
 previous_package_dir="$(cd "$previous_package_input" 2>/dev/null && pwd -P)" || fail
@@ -44,6 +41,77 @@ manifest_binder_sha="$(awk '
 [[ "$current_binder_sha" =~ ^[0-9a-fA-F]{64}$ ]] || fail
 [[ "$current_binder_sha" == "$manifest_binder_sha" ]] || fail
 
+rollback_mode='legacy-r2'
+approved_source_commit="$LEGACY_R2_SOURCE_COMMIT"
+approved_manifest_sha="${PREVIOUS_PACKAGE_MANIFEST_SHA256:-}"
+approval_json="$current_package_dir/release/APPROVED-ROLLBACK.json"
+if [[ -f "$approval_json" ]]; then
+  rollback_mode='approved-fe012-r5'
+  json_python="$(command -v python3 || command -v python || true)"
+  [[ -n "$json_python" ]] || fail
+  [[ -r "$approval_json" ]] || fail
+  [[ "$(realpath -e "$approval_json")" == "$approval_json" ]] || fail
+  approval_sha="$(sha256sum "$approval_json" | awk '{print $1}')" || fail
+  manifest_approval_sha="$(awk '
+    $2 == "release/APPROVED-ROLLBACK.json" {
+      count++
+      print $1
+    }
+    END { if (count != 1) exit 2 }
+  ' "$current_manifest")" || fail
+  [[ "$approval_sha" == "$manifest_approval_sha" ]] || fail
+  mapfile -t approval_fields < <("$json_python" - "$approval_json" <<'PY'
+import datetime
+import json
+import re
+import sys
+
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as stream:
+    document = json.load(stream)
+required = {
+    "schema", "result", "approved_by", "approved_at_utc", "file_name",
+    "source_commit", "package_sha256", "manifest_sha256",
+}
+if not isinstance(document, dict) or set(document) != required:
+    raise SystemExit(2)
+if document["schema"] != "fe012-approved-rollback-v1":
+    raise SystemExit(2)
+if document["result"] != "PASS" or document["approved_by"] != "PROJECT_MANAGER":
+    raise SystemExit(2)
+if document["file_name"] != "FE-012-remote-ops-v0.9.0-r5.zip":
+    raise SystemExit(2)
+if not re.fullmatch(r"[0-9a-f]{40}", document["source_commit"]):
+    raise SystemExit(2)
+if not re.fullmatch(r"[0-9a-f]{64}", document["package_sha256"]):
+    raise SystemExit(2)
+if not re.fullmatch(r"[0-9a-f]{64}", document["manifest_sha256"]):
+    raise SystemExit(2)
+if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z", document["approved_at_utc"]):
+    raise SystemExit(2)
+datetime.datetime.fromisoformat(document["approved_at_utc"].replace("Z", "+00:00"))
+print(document["file_name"])
+print(document["source_commit"])
+print(document["package_sha256"])
+print(document["manifest_sha256"])
+PY
+  )
+  [[ "${#approval_fields[@]}" -eq 4 ]] || fail
+  approved_file_name="${approval_fields[0]%$'\r'}"
+  approved_source_commit="${approval_fields[1]%$'\r'}"
+  approved_package_sha="${approval_fields[2]%$'\r'}"
+  approved_manifest_sha="${approval_fields[3]%$'\r'}"
+  previous_package_zip_input="${PREVIOUS_PACKAGE_ZIP:-}"
+  [[ -n "$previous_package_zip_input" && -f "$previous_package_zip_input" ]] || fail
+  previous_package_zip="$(realpath -e "$previous_package_zip_input")" || fail
+  [[ "$(basename "$previous_package_zip")" == "$approved_file_name" ]] || fail
+  actual_package_sha="$(sha256sum "$previous_package_zip" | awk '{print $1}')" || fail
+  [[ "$actual_package_sha" == "$approved_package_sha" ]] || fail
+else
+  [[ "${PREVIOUS_PACKAGE_APPROVED:-}" == "YES" ]] || fail
+  [[ "$approved_manifest_sha" =~ ^[0-9a-fA-F]{64}$ ]] || fail
+fi
+
 previous_root="$previous_package_dir/deploy/p2-003"
 [[ -d "$previous_root" ]] || fail
 [[ -f "$previous_root/scripts/ubuntu-deploy.sh" ]] || fail
@@ -54,7 +122,7 @@ previous_source="$previous_package_dir/SOURCE-COMMIT.txt"
 [[ -f "$previous_source" && -r "$previous_source" ]] || fail
 [[ "$(realpath -e "$previous_source")" == "$previous_source" ]] || fail
 previous_source_commit="$(tr -d '[:space:]' < "$previous_source")" || fail
-[[ "$previous_source_commit" == "$LEGACY_R2_SOURCE_COMMIT" ]] || fail
+[[ "$previous_source_commit" == "$approved_source_commit" ]] || fail
 previous_jar="$previous_package_dir/extensions/remote-ops-guacamole.jar"
 previous_sidecar="$previous_package_dir/extensions/remote-ops-guacamole.jar.sha256"
 previous_manifest="$previous_package_dir/MANIFEST-SHA256.txt"
@@ -66,6 +134,9 @@ previous_manifest="$previous_package_dir/MANIFEST-SHA256.txt"
 [[ "$(realpath -e "$previous_manifest")" == "$previous_manifest" ]] || fail
 actual_manifest_sha="$(sha256sum "$previous_manifest" | awk '{print $1}')" || fail
 [[ "$actual_manifest_sha" == "$approved_manifest_sha" ]] || fail
+if [[ "$rollback_mode" == 'approved-fe012-r5' ]]; then
+  (cd "$previous_package_dir" && sha256sum --strict --quiet -c MANIFEST-SHA256.txt) || fail
+fi
 sidecar_sha="$(awk '
   NF {
     count++
@@ -129,7 +200,11 @@ enable_file_transfer_kill_switch
 
 (
   cd "$previous_root"
-  bash "$current_binder" --legacy-r2 "$previous_package_dir"
+  if [[ "$rollback_mode" == 'approved-fe012-r5' ]]; then
+    bash "$current_binder" --approved-fe012-r5 "$previous_package_dir" "$approved_source_commit"
+  else
+    bash "$current_binder" --legacy-r2 "$previous_package_dir"
+  fi
   bash ./scripts/ubuntu-deploy.sh deploy
   bash ./scripts/ubuntu-deploy.sh status
   bash ./scripts/ubuntu-deploy.sh validate

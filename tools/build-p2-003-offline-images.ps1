@@ -51,6 +51,64 @@ function Run([string]$File, [string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "command failed: $File $($Arguments -join ' ')" }
 }
 
+function Throw-FrontendToolchainBlocked([string]$Code, [string]$Message) {
+    [Console]::WriteLine("BLOCKED_CODE=$Code")
+    throw "BLOCKED_CODE=$Code; BLOCKED: $Message"
+}
+
+function Resolve-FrontendApplication(
+    [string]$Name,
+    [string]$MissingCode,
+    [scriptblock]$CommandResolver
+) {
+    try {
+        $commands = @(& $CommandResolver $Name)
+    }
+    catch {
+        Throw-FrontendToolchainBlocked $MissingCode "required frontend command is unavailable: $Name"
+    }
+    if ($commands.Count -ne 1) {
+        Throw-FrontendToolchainBlocked $MissingCode "required frontend command is unavailable or ambiguous: $Name"
+    }
+    $command = $commands[0]
+    $source = [string]$command.Source
+    if (-not [String]::Equals([string]$command.CommandType, 'Application', [StringComparison]::Ordinal) -or
+        [string]::IsNullOrWhiteSpace($source) -or
+        -not [IO.Path]::IsPathRooted($source)) {
+        Throw-FrontendToolchainBlocked $MissingCode "required frontend command is not a controlled application path: $Name"
+    }
+    try { $fullSource = [IO.Path]::GetFullPath($source) }
+    catch {
+        Throw-FrontendToolchainBlocked $MissingCode "required frontend command path is invalid: $Name"
+    }
+    if (-not (Test-Path -LiteralPath $fullSource -PathType Leaf)) {
+        Throw-FrontendToolchainBlocked $MissingCode "required frontend command path is missing: $Name"
+    }
+    return $fullSource
+}
+
+function Resolve-FrontendToolchain(
+    [bool]$WindowsHost,
+    [scriptblock]$CommandResolver = {
+        param([string]$Name)
+        Get-Command -Name $Name -CommandType Application -ErrorAction SilentlyContinue
+    }
+) {
+    $nodeName = if ($WindowsHost) { 'node.exe' } else { 'node' }
+    $npmName = if ($WindowsHost) { 'npm.cmd' } else { 'npm' }
+    $node = Resolve-FrontendApplication $nodeName 'FRONTEND_NODE_MISSING' $CommandResolver
+    $npm = Resolve-FrontendApplication $npmName 'FRONTEND_NPM_MISSING' $CommandResolver
+    return [pscustomobject]@{ Node = $node; Npm = $npm }
+}
+
+function Test-FrontendWindowsHost {
+    if ([String]::Equals([string]$PSVersionTable.PSEdition, 'Desktop', [StringComparison]::Ordinal)) {
+        return $true
+    }
+    $isWindowsVariable = Get-Variable -Name IsWindows -ErrorAction SilentlyContinue
+    return ($null -ne $isWindowsVariable -and [bool]$isWindowsVariable.Value)
+}
+
 function Normalize-ContainerScript([string]$Text) {
     return $Text.Replace("`r`n", "`n").Replace("`r", "`n")
 }
@@ -100,7 +158,7 @@ function Remove-OwnedOfflineRebaseContext([string]$Root) {
     }
 }
 
-function Build-FrontendAssets([string]$ContextRoot) {
+function Build-FrontendAssets([string]$ContextRoot, [object]$Toolchain) {
     $frontendRoot = Join-Path $ContextRoot 'frontend'
     if (-not (Test-Path -LiteralPath (Join-Path $frontendRoot 'package.json') -PathType Leaf)) {
         throw 'frozen frontend package.json is missing'
@@ -108,10 +166,11 @@ function Build-FrontendAssets([string]$ContextRoot) {
     if (-not [string]::IsNullOrWhiteSpace($env:VITE_API_BASE_URL)) {
         throw 'VITE_API_BASE_URL must be empty for the FE-004 same-origin production build'
     }
-    # npm runs only on the personal build host. The generated dist tree is
-    # temporary build input and is never committed or sent as a source ZIP.
-    Run 'npm.cmd' @('--prefix', $frontendRoot, 'ci', '--ignore-scripts', '--audit=false', '--fund=false')
-    Run 'npm.cmd' @('--prefix', $frontendRoot, 'run', 'build')
+    # npm is resolved to an exact platform application before any Docker or
+    # output transaction starts. The cache-only install cannot contact a
+    # registry; a missing cached package fails the build.
+    Run $Toolchain.Npm @('--prefix', $frontendRoot, 'ci', '--offline', '--ignore-scripts', '--audit=false', '--fund=false')
+    Run $Toolchain.Npm @('--prefix', $frontendRoot, 'run', 'build')
     $dist = Join-Path $frontendRoot 'dist'
     if (-not (Test-Path -LiteralPath (Join-Path $dist 'index.html') -PathType Leaf)) {
         throw 'frontend production build did not produce dist/index.html'
@@ -820,6 +879,10 @@ function Publish-TargetTag(
     return $true
 }
 
+$frontendToolchain = $null
+if ($IncludeFrontend) {
+    $frontendToolchain = Resolve-FrontendToolchain -WindowsHost (Test-FrontendWindowsHost)
+}
 $apiTarget = "remote-ops/api:$ImageTag"
 $gatewayTarget = "remote-ops/gateway:$ImageTag"
 $frontendTarget = "remote-ops/frontend:$ImageTag"
@@ -911,7 +974,7 @@ try {
         Invoke-TestFailure 'during-validation'
         Assert-RebasedImage $apiStageTarget $apiBaseline '/workspace/backend' '/usr/local/share/remote-ops/backend-source-manifest.json' '/usr/local/bin/remote-ops-app-entrypoint' 'remote-ops-platform-backend' '/usr/local/bin/remote-ops-runtime-env'
         Assert-RebasedImage $gatewayStageTarget $gatewayBaseline '/workspace/gateway' '/usr/local/share/remote-ops/gateway-source-manifest.json' '/usr/local/bin/remote-ops-gateway-entrypoint' 'remote-ops-guacamole-gateway'
-        if ($IncludeFrontend) { Build-FrontendAssets $temporary.context }
+        if ($IncludeFrontend) { Build-FrontendAssets $temporary.context $frontendToolchain }
     }
     else {
         $temporary = New-P2FrozenSourceContext -Repository $repo -SourceCommit $SourceCommit
@@ -922,12 +985,21 @@ try {
         Run 'docker' @('buildx','build','--platform','linux/amd64','--file',(Join-Path $contextRoot 'deploy/p2-003/Dockerfile.gateway'),'--build-arg',"SOURCE_COMMIT=$SourceCommit",'--tag',$gatewayStageTarget,'--load',$contextRoot)
         $gatewayNewId = Capture-StagingImageId $gatewayStageTarget
         Invoke-TestFailure 'during-validation'
-        if ($IncludeFrontend) { Build-FrontendAssets $contextRoot }
+        if ($IncludeFrontend) { Build-FrontendAssets $contextRoot $frontendToolchain }
     }
 
     if ($IncludeFrontend) {
         $frontendContext = Join-Path $temporary.context 'frontend'
-        Run 'docker' @('buildx','build','--platform','linux/amd64','--file',(Join-Path $frontendContext 'Dockerfile'),'--build-arg',"SOURCE_COMMIT=$SourceCommit",'--build-arg','BUILD_MODE=online','--tag',$frontendStageTarget,'--load',$frontendContext)
+        $frontendBuildMode = if ($OfflineRebase) { 'offline-rebase' } else { 'online' }
+        $frontendBuildArguments = @('buildx','build','--platform','linux/amd64')
+        if ($OfflineRebase) { $frontendBuildArguments += @('--network','none') }
+        $frontendBuildArguments += @(
+            '--file',(Join-Path $frontendContext 'Dockerfile'),
+            '--build-arg',"SOURCE_COMMIT=$SourceCommit",
+            '--build-arg',"BUILD_MODE=$frontendBuildMode",
+            '--tag',$frontendStageTarget,'--load',$frontendContext
+        )
+        Run 'docker' $frontendBuildArguments
         $frontendNewId = Capture-StagingImageId $frontendStageTarget
         Invoke-TestFailure 'after-frontend-build'
     }
@@ -942,7 +1014,7 @@ try {
         if ([string]$stageInspect.Config.Labels.'org.opencontainers.image.revision' -ne $SourceCommit) {
             throw "custom image source label mismatch: $stageImage"
         }
-        $expectedMode = if ($IncludeFrontend -and $stageImage -eq $frontendStageTarget) { 'online' } else { $buildMode }
+        $expectedMode = if ($IncludeFrontend -and $stageImage -eq $frontendStageTarget) { $frontendBuildMode } else { $buildMode }
         if ([string]$stageInspect.Config.Labels.'com.remoteops.build.mode' -ne $expectedMode) {
             throw "custom image build mode label mismatch: $stageImage"
         }

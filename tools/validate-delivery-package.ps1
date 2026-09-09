@@ -152,6 +152,47 @@ function Assert-ExtensionJarSourceCommit {
     }
 }
 
+function Get-ExactJsonProperty {
+    param([object]$Document, [string]$Name)
+    $properties = @($Document.PSObject.Properties | Where-Object { $_.Name -ceq $Name })
+    if ($properties.Count -ne 1) { return $null }
+    return $properties[0].Value
+}
+
+function Assert-ApprovedRollbackSnapshot {
+    param([string]$Path)
+    try { $document = Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json }
+    catch { throw 'FE-012 approved rollback snapshot must be valid JSON' }
+    $requiredProperties = @(
+        'schema', 'result', 'approved_by', 'approved_at_utc',
+        'file_name', 'source_commit', 'package_sha256', 'manifest_sha256'
+    )
+    $actualProperties = @($document.PSObject.Properties | ForEach-Object { $_.Name })
+    if (@(Compare-Object $requiredProperties $actualProperties -CaseSensitive).Count -ne 0) {
+        throw 'FE-012 approved rollback snapshot properties are invalid'
+    }
+    $approvedAtUtc = [string](Get-ExactJsonProperty $document 'approved_at_utc')
+    $parsedApprovalTime = [DateTimeOffset]::MinValue
+    $validApprovalTime = $approvedAtUtc -match '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?Z$' -and
+        [DateTimeOffset]::TryParse(
+            $approvedAtUtc,
+            [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal,
+            [ref]$parsedApprovalTime
+        )
+    $valid =
+        [String]::Equals([string](Get-ExactJsonProperty $document 'schema'), 'fe012-approved-rollback-v1', [StringComparison]::Ordinal) -and
+        [String]::Equals([string](Get-ExactJsonProperty $document 'result'), 'PASS', [StringComparison]::Ordinal) -and
+        [String]::Equals([string](Get-ExactJsonProperty $document 'approved_by'), 'PROJECT_MANAGER', [StringComparison]::Ordinal) -and
+        $validApprovalTime -and
+        [String]::Equals([string](Get-ExactJsonProperty $document 'file_name'), 'FE-012-remote-ops-v0.9.0-r5.zip', [StringComparison]::Ordinal) -and
+        [string](Get-ExactJsonProperty $document 'source_commit') -cmatch '^[0-9a-f]{40}$' -and
+        [string](Get-ExactJsonProperty $document 'package_sha256') -cmatch '^[0-9a-f]{64}$' -and
+        [string](Get-ExactJsonProperty $document 'manifest_sha256') -cmatch '^[0-9a-f]{64}$'
+    if (-not $valid) { throw 'FE-012 approved rollback snapshot identity or approval fields are invalid' }
+    return $document
+}
+
 try {
     Expand-Archive -LiteralPath $zip -DestinationPath $tmp
     $textFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File | Where-Object {
@@ -217,8 +258,31 @@ try {
     }
     if ($fe012PathSignal -and -not $fe012Marker) { throw 'FE-012 package metadata is missing' }
     $isFe012Package = $fe012Marker
-    if ($isFe012Package -and $readmeText -notmatch '(?im)^Package-Version:\s*0\.9\.0-r4\s*$') {
-        throw 'FE-012 package version must be 0.9.0-r4'
+    $fe012ReleaseRole = ''
+    $fe012Version = ''
+    if ($isFe012Package) {
+        $versionMatches = [regex]::Matches($readmeText, '(?im)^Package-Version:\s*([^\s]+)\s*$')
+        $roleMatches = [regex]::Matches($readmeText, '(?im)^Release-Role:\s*([^\s]+)\s*$')
+        if ($versionMatches.Count -ne 1 -or $roleMatches.Count -ne 1) {
+            throw 'FE-012 package must contain exactly one Package-Version and Release-Role'
+        }
+        $fe012Version = $versionMatches[0].Groups[1].Value
+        $fe012ReleaseRole = $roleMatches[0].Groups[1].Value
+        $validFe012Contract =
+            ($fe012ReleaseRole -ceq 'ROLLBACK_BASELINE' -and $fe012Version -ceq '0.9.0-r5') -or
+            ($fe012ReleaseRole -ceq 'CONTROLLED_RELEASE' -and $fe012Version -ceq '0.9.0-r6')
+        if (-not $validFe012Contract) {
+            throw 'FE-012 package Release-Role and Package-Version are invalid or mismatched'
+        }
+        $expectedFe012FileName = if ($fe012ReleaseRole -ceq 'ROLLBACK_BASELINE') {
+            'FE-012-remote-ops-v0.9.0-r5.zip'
+        }
+        else {
+            'FE-012-remote-ops-v0.9.0-r6.zip'
+        }
+        if (-not [String]::Equals([IO.Path]::GetFileName($zip), $expectedFe012FileName, [StringComparison]::Ordinal)) {
+            throw "FE-012 package file name must be $expectedFe012FileName"
+        }
     }
 
     $forbiddenProjectDocs = @(Get-ChildItem -LiteralPath $tmp -Recurse -File | Where-Object {
@@ -355,43 +419,94 @@ try {
             $matches = @($packageFiles | Where-Object { $_.Relative -like $required })
             if ($matches.Count -ne 1) { throw "FE-012 package must contain exactly one $required (found $($matches.Count))" }
         }
+        $entryMarker = if ($fe012ReleaseRole -ceq 'ROLLBACK_BASELINE') {
+            'FE012_ROLLBACK_ENTRY=YES'
+        }
+        else {
+            'FE012_COMPANY_ENTRY=YES'
+        }
         $fe012Guides = @($packageFiles | Where-Object {
             $_.Relative -like 'docs/development/FE-012-*.md' -and
-            (Get-Content -Raw -LiteralPath $_.File.FullName) -match 'FE012_COMPANY_ENTRY=YES'
+            (Get-Content -Raw -LiteralPath $_.File.FullName) -match ('(?m)^' + [regex]::Escape($entryMarker) + '\r?$')
         })
         if ($fe012Guides.Count -ne 1) {
-            throw 'FE-012 package must contain exactly one FE-012 company entry'
+            throw "FE-012 package must contain exactly one $entryMarker entry"
+        }
+        $oppositeEntryMarker = if ($fe012ReleaseRole -ceq 'ROLLBACK_BASELINE') {
+            'FE012_COMPANY_ENTRY=YES'
+        }
+        else {
+            'FE012_ROLLBACK_ENTRY=YES'
+        }
+        $oppositeGuides = @($packageFiles | Where-Object {
+            $_.Relative -like 'docs/development/FE-012-*.md' -and
+            (Get-Content -Raw -LiteralPath $_.File.FullName) -match ('(?m)^' + [regex]::Escape($oppositeEntryMarker) + '\r?$')
+        })
+        if ($oppositeGuides.Count -ne 0) {
+            throw "FE-012 package must not contain the opposite $oppositeEntryMarker entry"
         }
         $fe012GuideText = Get-Content -Raw -LiteralPath $fe012Guides[0].File.FullName
-        foreach ($marker in @(
-            'TRANSFER_ID_UNIQUE',
-            'TRANSFER_AUDIT_PAIRING',
-            'TRANSFER_STATUS_RECOVERY',
-            'TRANSFER_DENIAL_ATTRIBUTION',
-            'OLD_MONITOR_ISOLATION',
-            'EXPIRY_WORKER_PVE_EGRESS',
-            'EXPIRY_REFRESH_BUDGET',
-            'EXPIRY_DEDICATED_REUSE',
-            'EXPIRY_POOL_REUSE',
-            'PVE_ERROR_FAIL_CLOSED',
-            'TSCLIENT_DRIVE_NAME',
-            'RDPDR_FILESYSTEM_OPEN',
-            'TSCLIENT_READ',
-            'TSCLIENT_WRITE',
-            'UPLOAD_ONLY_RDPDR',
-            'BOTH_RDPDR'
-        )) {
-            $fieldPattern = '(?m)^' + [regex]::Escape($marker) + '=PASS\|FAIL\|PENDING\r?$'
-            if ($fe012GuideText -notmatch $fieldPattern) {
-                throw "FE-012 cumulative company guide has missing or invalid $marker field"
+        if ($fe012GuideText -notmatch ('(?m)^RELEASE_ROLE=' + [regex]::Escape($fe012ReleaseRole) + '\r?$')) {
+            throw 'FE-012 entry manual RELEASE_ROLE does not match the package'
+        }
+        if ($fe012ReleaseRole -ceq 'ROLLBACK_BASELINE') {
+            if ($fe012GuideText -notmatch '(?m)^ROLLBACK_TARGET=BLOCKED\r?$') {
+                throw 'FE-012 rollback-baseline manual must freeze ROLLBACK_TARGET=BLOCKED'
+            }
+            if ($readmeText -notmatch '(?im)^Formal-Trial-Candidate:\s*NO\s*$' -or
+                $readmeText -notmatch 'only an approved rollback-baseline candidate' -or
+                @($packageFiles | Where-Object { $_.Relative -eq 'release/APPROVED-ROLLBACK.json' }).Count -ne 0) {
+                throw 'FE-012 rollback-baseline package must not claim formal trial status or contain approval evidence'
             }
         }
-        if ($fe012GuideText -notmatch '(?m)^ROLLBACK_TARGET=BLOCKED\r?$') {
-            throw 'FE-012 cumulative company guide must freeze ROLLBACK_TARGET=BLOCKED'
+        else {
+            foreach ($marker in @(
+                'TRANSFER_ID_UNIQUE',
+                'TRANSFER_AUDIT_PAIRING',
+                'TRANSFER_STATUS_RECOVERY',
+                'TRANSFER_DENIAL_ATTRIBUTION',
+                'OLD_MONITOR_ISOLATION',
+                'EXPIRY_WORKER_PVE_EGRESS',
+                'EXPIRY_REFRESH_BUDGET',
+                'EXPIRY_DEDICATED_REUSE',
+                'EXPIRY_POOL_REUSE',
+                'PVE_ERROR_FAIL_CLOSED',
+                'TSCLIENT_DRIVE_NAME',
+                'RDPDR_FILESYSTEM_OPEN',
+                'TSCLIENT_READ',
+                'TSCLIENT_WRITE',
+                'UPLOAD_ONLY_RDPDR',
+                'BOTH_RDPDR'
+            )) {
+                $fieldPattern = '(?m)^' + [regex]::Escape($marker) + '=PASS\|FAIL\|PENDING\r?$'
+                if ($fe012GuideText -notmatch $fieldPattern) {
+                    throw "FE-012 cumulative company guide has missing or invalid $marker field"
+                }
+            }
+            $rollbackSnapshots = @($packageFiles | Where-Object { $_.Relative -eq 'release/APPROVED-ROLLBACK.json' })
+            if ($rollbackSnapshots.Count -ne 1) {
+                throw 'FE-012 controlled release must contain exactly one approved rollback snapshot'
+            }
+            $rollbackSnapshot = Assert-ApprovedRollbackSnapshot -Path $rollbackSnapshots[0].File.FullName
+            $rollbackGuideFields = [ordered]@{
+                ROLLBACK_TARGET_PACKAGE = [string](Get-ExactJsonProperty $rollbackSnapshot 'file_name')
+                ROLLBACK_TARGET_SOURCE_COMMIT = [string](Get-ExactJsonProperty $rollbackSnapshot 'source_commit')
+                ROLLBACK_TARGET_PACKAGE_SHA256 = [string](Get-ExactJsonProperty $rollbackSnapshot 'package_sha256')
+                ROLLBACK_TARGET_MANIFEST_SHA256 = [string](Get-ExactJsonProperty $rollbackSnapshot 'manifest_sha256')
+            }
+            foreach ($field in $rollbackGuideFields.GetEnumerator()) {
+                $pattern = '(?m)^' + [regex]::Escape([string]$field.Key) + '=' + [regex]::Escape([string]$field.Value) + '\r?$'
+                if ($fe012GuideText -notmatch $pattern) {
+                    throw "FE-012 controlled-release manual does not match approved rollback $($field.Key)"
+                }
+            }
+            if ($readmeText -notmatch '(?im)^Formal-Trial-Candidate:\s*YES\s*$') {
+                throw 'FE-012 controlled release README must identify formal trial status'
+            }
         }
-        if ($readmeText -notmatch 'FE-012-.*\.md first; it is the only FE-012 company entry' -or
+        if ($readmeText -notmatch ('Execution entry: read (?:docs/development/)?FE-012-.*\.md first; it is the only FE-012 ' + [regex]::Escape($fe012ReleaseRole) + ' entry') -or
             $readmeText -notmatch 'FE-012-04 POC is not included') {
-            throw 'FE-012 package README must identify the only company entry and exclude FE-012-04 POC'
+            throw 'FE-012 package README must identify its role entry and exclude FE-012-04 POC'
         }
 
         # FE-012 is the cumulative trial release.  Keep the earlier validated

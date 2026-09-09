@@ -18,6 +18,104 @@ function Require-Before([string]$Text, [string]$Earlier, [string]$Later, [string
     }
 }
 
+Require-Text $builderText 'function Resolve-FrontendToolchain' 'cross-platform frontend toolchain resolver is missing'
+Require-Text $builderText "'FRONTEND_NODE_MISSING'" 'missing Node has no fixed blocked code'
+Require-Text $builderText "'FRONTEND_NPM_MISSING'" 'missing npm has no fixed blocked code'
+Require-Text $builderText "'node.exe'" 'Windows frontend build does not select node.exe'
+Require-Text $builderText "'npm.cmd'" 'Windows frontend build does not select npm.cmd'
+Require-Text $builderText "'node'" 'Ubuntu frontend build does not select node'
+Require-Text $builderText "'npm'" 'Ubuntu frontend build does not select npm'
+Require-Text $builderText "'--offline'" 'frontend npm install is not forced offline'
+Require-Text $builderText "if (`$OfflineRebase) { `$frontendBuildArguments += @('--network','none') }" 'offline frontend image build is not network-isolated'
+Require-Text $builderText "if (`$OfflineRebase) { 'offline-rebase' } else { 'online' }" 'frontend build mode is not bound to OfflineRebase'
+if ($builderText.Contains("Run 'npm.cmd'")) {
+    throw 'frontend build still bypasses the controlled cross-platform npm resolver'
+}
+
+$tokens = $null
+$parseErrors = $null
+$builderAst = [Management.Automation.Language.Parser]::ParseFile($builder, [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors.Count -ne 0) { throw 'offline image builder does not parse before toolchain simulation' }
+foreach ($functionName in @('Throw-FrontendToolchainBlocked', 'Resolve-FrontendApplication', 'Resolve-FrontendToolchain')) {
+    $matches = @($builderAst.FindAll({
+                param($node)
+                $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                $node.Name -eq $functionName
+            }, $true))
+    if ($matches.Count -ne 1) { throw "expected exactly one simulated function seam: $functionName" }
+    . ([scriptblock]::Create($matches[0].Extent.Text))
+}
+
+$toolchainRoot = Join-Path ([IO.Path]::GetTempPath()) ('remote-ops-frontend-toolchain-' + [guid]::NewGuid().ToString('N'))
+try {
+    New-Item -ItemType Directory -Path $toolchainRoot -ErrorAction Stop | Out-Null
+    $windowsNode = Join-Path $toolchainRoot 'node.exe'
+    $windowsNpm = Join-Path $toolchainRoot 'npm.cmd'
+    $ubuntuNode = Join-Path $toolchainRoot 'node'
+    $ubuntuNpm = Join-Path $toolchainRoot 'npm'
+    foreach ($path in @($windowsNode, $windowsNpm, $ubuntuNode, $ubuntuNpm)) {
+        New-Item -ItemType File -Path $path -ErrorAction Stop | Out-Null
+    }
+
+    $windowsCommands = @{ 'node.exe' = $windowsNode; 'npm.cmd' = $windowsNpm }
+    $windowsRequests = [Collections.Generic.List[string]]::new()
+    $windowsResolver = {
+        param([string]$Name)
+        [void]$windowsRequests.Add($Name)
+        if (-not $windowsCommands.ContainsKey($Name)) { return $null }
+        return [pscustomobject]@{ CommandType = 'Application'; Source = $windowsCommands[$Name] }
+    }.GetNewClosure()
+    $windowsToolchain = Resolve-FrontendToolchain -WindowsHost $true -CommandResolver $windowsResolver
+    if ($windowsToolchain.Node -ne [IO.Path]::GetFullPath($windowsNode) -or
+        $windowsToolchain.Npm -ne [IO.Path]::GetFullPath($windowsNpm) -or
+        ($windowsRequests -join ',') -ne 'node.exe,npm.cmd') {
+        throw 'Windows frontend toolchain selection did not resolve exact node.exe/npm.cmd applications'
+    }
+
+    $ubuntuCommands = @{ 'node' = $ubuntuNode; 'npm' = $ubuntuNpm }
+    $ubuntuRequests = [Collections.Generic.List[string]]::new()
+    $ubuntuResolver = {
+        param([string]$Name)
+        [void]$ubuntuRequests.Add($Name)
+        if (-not $ubuntuCommands.ContainsKey($Name)) { return $null }
+        return [pscustomobject]@{ CommandType = 'Application'; Source = $ubuntuCommands[$Name] }
+    }.GetNewClosure()
+    $ubuntuToolchain = Resolve-FrontendToolchain -WindowsHost $false -CommandResolver $ubuntuResolver
+    if ($ubuntuToolchain.Node -ne [IO.Path]::GetFullPath($ubuntuNode) -or
+        $ubuntuToolchain.Npm -ne [IO.Path]::GetFullPath($ubuntuNpm) -or
+        ($ubuntuRequests -join ',') -ne 'node,npm') {
+        throw 'Ubuntu frontend toolchain selection did not resolve exact node/npm applications'
+    }
+
+    $missingNodeResolver = { param([string]$Name) return $null }
+    $missingNodeMessage = $null
+    try { Resolve-FrontendToolchain -WindowsHost $true -CommandResolver $missingNodeResolver | Out-Null }
+    catch { $missingNodeMessage = $_.Exception.Message }
+    if ($missingNodeMessage -notlike '*BLOCKED_CODE=FRONTEND_NODE_MISSING*') {
+        throw 'missing Windows Node did not fail with the fixed blocked code'
+    }
+
+    $missingNpmResolver = {
+        param([string]$Name)
+        if ($Name -eq 'node') {
+            return [pscustomobject]@{ CommandType = 'Application'; Source = $ubuntuNode }
+        }
+        return $null
+    }.GetNewClosure()
+    $missingNpmMessage = $null
+    try { Resolve-FrontendToolchain -WindowsHost $false -CommandResolver $missingNpmResolver | Out-Null }
+    catch { $missingNpmMessage = $_.Exception.Message }
+    if ($missingNpmMessage -notlike '*BLOCKED_CODE=FRONTEND_NPM_MISSING*') {
+        throw 'missing Ubuntu npm did not fail with the fixed blocked code'
+    }
+}
+finally {
+    if (Test-Path -LiteralPath $toolchainRoot) {
+        Remove-Item -LiteralPath $toolchainRoot -Recurse -Force -ErrorAction Stop
+    }
+}
+Write-Output 'CHECK: cross-platform-frontend-toolchain-selection=PASS'
+
 Require-Text $builderText 'function Enter-OfflineImageBuilderLock' 'builder-level offline image lock is missing'
 Require-Text $builderText '[IO.FileMode]::OpenOrCreate' 'builder lock does not tolerate a released stale lock file'
 Require-Text $builderText '[IO.FileShare]::None' 'builder lock is not exclusive across processes'

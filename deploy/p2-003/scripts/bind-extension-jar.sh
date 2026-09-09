@@ -15,9 +15,18 @@ fail() {
 
 CURRENT_PACKAGE_ROOT="$(realpath -e "$ROOT_DIR/../..")" || fail
 PACKAGE_ROOT="$CURRENT_PACKAGE_ROOT"
+EXPECTED_SOURCE_COMMIT=''
 if [[ "$#" -ne 0 ]]; then
-  [[ "$#" -eq 2 && "$1" == '--legacy-r2' ]] || fail
-  PACKAGE_ROOT="$(cd "$2" 2>/dev/null && pwd -P)" || fail
+  if [[ "$#" -eq 2 && "$1" == '--legacy-r2' ]]; then
+    EXPECTED_SOURCE_COMMIT="$LEGACY_R2_SOURCE_COMMIT"
+    package_input="$2"
+  elif [[ "$#" -eq 3 && "$1" == '--approved-fe012-r5' && "$3" =~ ^[0-9a-f]{40}$ ]]; then
+    EXPECTED_SOURCE_COMMIT="$3"
+    package_input="$2"
+  else
+    fail
+  fi
+  PACKAGE_ROOT="$(cd "$package_input" 2>/dev/null && pwd -P)" || fail
   [[ "$PACKAGE_ROOT" != "$CURRENT_PACKAGE_ROOT" ]] || fail
   current_parent_dir="$(realpath -e "$CURRENT_PACKAGE_ROOT/..")" || fail
   previous_parent_dir="$(realpath -e "$PACKAGE_ROOT/..")" || fail
@@ -38,12 +47,12 @@ jar_realpath="$(realpath -e "$EXPECTED_JAR")" || fail
 [[ "$(realpath -e "$EXPECTED_SIDECAR")" == "$EXPECTED_SIDECAR" ]] || fail
 [[ "$(realpath -e "$EXPECTED_MANIFEST")" == "$EXPECTED_MANIFEST" ]] || fail
 
-if [[ "$#" -eq 2 ]]; then
+if [[ -n "$EXPECTED_SOURCE_COMMIT" ]]; then
   SOURCE_COMMIT_FILE="$PACKAGE_ROOT/SOURCE-COMMIT.txt"
   [[ -f "$SOURCE_COMMIT_FILE" && -r "$SOURCE_COMMIT_FILE" ]] || fail
   [[ "$(realpath -e "$SOURCE_COMMIT_FILE")" == "$SOURCE_COMMIT_FILE" ]] || fail
   source_commit="$(tr -d '[:space:]' < "$SOURCE_COMMIT_FILE")" || fail
-  [[ "$source_commit" == "$LEGACY_R2_SOURCE_COMMIT" ]] || fail
+  [[ "$source_commit" == "$EXPECTED_SOURCE_COMMIT" ]] || fail
 fi
 
 sidecar_sha="$(awk '
@@ -67,7 +76,7 @@ actual_sha="$(sha256sum "$EXPECTED_JAR" | awk '{print $1}')" || fail
 [[ "${actual_sha,,}" == "${sidecar_sha,,}" ]] || fail
 [[ "${actual_sha,,}" == "${manifest_sha,,}" ]] || fail
 
-if [[ "$#" -eq 2 ]]; then
+if [[ -n "$EXPECTED_SOURCE_COMMIT" ]]; then
   source_sha="$(sha256sum "$PACKAGE_ROOT/SOURCE-COMMIT.txt" | awk '{print $1}')" || fail
   manifest_source_sha="$(awk '
     $2 == "SOURCE-COMMIT.txt" {

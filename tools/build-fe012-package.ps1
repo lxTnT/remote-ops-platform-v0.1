@@ -1,7 +1,10 @@
 [CmdletBinding()]
 param(
+    [Parameter(Mandatory = $true)]
+    [ValidateSet('ROLLBACK_BASELINE', 'CONTROLLED_RELEASE')]
+    [string]$ReleaseRole,
     [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+$')]
-    [string]$Version = '0.9.0-r4',
+    [string]$Version,
     [Parameter(Mandatory = $true)]
     [string]$ImageDirectory,
     [Parameter(Mandatory = $true)]
@@ -10,18 +13,43 @@ param(
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')]
     [string]$ImageTag,
     [string]$FrontendImage,
-    [string]$OutputDirectory = '.\artifacts\fe012-r4',
+    [string]$OutputDirectory,
     [Alias('NativeLoadEvidence', 'NativeLoadEvidencePath')]
-    [string]$OfficialNativeLoadEvidence
+    [string]$OfficialNativeLoadEvidence,
+    [string]$ApprovedRollbackEvidence
 )
 
 $ErrorActionPreference = 'Stop'
-if ($Version -ne '0.9.0-r4') { throw 'FE-012 package version must be 0.9.0-r4' }
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$releaseContract = if ($ReleaseRole -ceq 'ROLLBACK_BASELINE') {
+    [pscustomobject]@{
+        Version = '0.9.0-r5'
+        ImageTag = 'fe012-v0.9.0-r5'
+        OutputDirectory = 'artifacts/fe012-r5'
+        BundleName = 'FE-012-remote-ops-v0.9.0-r5.zip'
+        EntryMarker = 'FE012_ROLLBACK_ENTRY=YES'
+    }
+}
+else {
+    [pscustomobject]@{
+        Version = '0.9.0-r6'
+        ImageTag = 'fe012-v0.9.0-r6'
+        OutputDirectory = 'artifacts/fe012-r6'
+        BundleName = 'FE-012-remote-ops-v0.9.0-r6.zip'
+        EntryMarker = 'FE012_COMPANY_ENTRY=YES'
+    }
+}
+if (-not [String]::Equals($Version, $releaseContract.Version, [StringComparison]::Ordinal)) {
+    throw "FE-012 release role/version mismatch: $ReleaseRole requires $($releaseContract.Version)"
+}
+if (-not [String]::Equals($ImageTag, $releaseContract.ImageTag, [StringComparison]::Ordinal)) {
+    throw "FE-012 release role/image tag mismatch: $ReleaseRole requires $($releaseContract.ImageTag)"
+}
+if ([string]::IsNullOrWhiteSpace($OutputDirectory)) { $OutputDirectory = $releaseContract.OutputDirectory }
 $outputRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot $OutputDirectory))
-$expectedOutputRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot 'artifacts/fe012-r4'))
+$expectedOutputRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot $releaseContract.OutputDirectory))
 if (-not $outputRoot.Equals($expectedOutputRoot, [StringComparison]::OrdinalIgnoreCase)) {
-    throw 'FE-012 v0.9.0-r4 output directory must be artifacts/fe012-r4'
+    throw "FE-012 $ReleaseRole output directory must be $($releaseContract.OutputDirectory)"
 }
 
 function Get-OfficialNativeLoadProperty {
@@ -369,7 +397,119 @@ function Assert-OfficialNativeLoadEvidenceBinding {
     }
 }
 
+function Throw-ApprovedRollbackEvidenceBlocked {
+    param([string]$Code, [string]$Message)
+    [Console]::WriteLine('PACKAGE_PENDING')
+    [Console]::WriteLine("BLOCKED_CODE=$Code")
+    throw "BLOCKED: $Message"
+}
+
+function Assert-ApprovedRollbackEvidence {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        Throw-ApprovedRollbackEvidenceBlocked 'APPROVED_ROLLBACK_EVIDENCE_MISSING' `
+            'CONTROLLED_RELEASE requires external approved rollback evidence'
+    }
+    $fullPath = Get-NormalizedOfficialNativeLoadPath $Path
+    $repoRootFullPath = [IO.Path]::GetFullPath($repoRoot).TrimEnd([char[]]@('\', '/'))
+    $repoPathPrefix = $repoRootFullPath + [IO.Path]::DirectorySeparatorChar
+    if ([String]::Equals($fullPath, $repoRootFullPath, [StringComparison]::OrdinalIgnoreCase) -or
+        $fullPath.StartsWith($repoPathPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        Throw-ApprovedRollbackEvidenceBlocked 'APPROVED_ROLLBACK_EVIDENCE_INVALID' `
+            'approved rollback evidence must be external to the repository'
+    }
+    if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
+        Throw-ApprovedRollbackEvidenceBlocked 'APPROVED_ROLLBACK_EVIDENCE_MISSING' `
+            'approved rollback evidence file is missing'
+    }
+    try {
+        $item = Get-Item -LiteralPath $fullPath -Force -ErrorAction Stop
+        if ($item.PSIsContainer -or (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            Throw-ApprovedRollbackEvidenceBlocked 'APPROVED_ROLLBACK_EVIDENCE_INVALID' `
+                'approved rollback evidence must be a regular file'
+        }
+        $parent = $item.Directory
+        while ($null -ne $parent) {
+            $parentItem = Get-Item -LiteralPath $parent.FullName -Force -ErrorAction Stop
+            if (($parentItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                Throw-ApprovedRollbackEvidenceBlocked 'APPROVED_ROLLBACK_EVIDENCE_INVALID' `
+                    'approved rollback evidence parent must not be a reparse point'
+            }
+            if ($null -eq $parentItem.Parent) { break }
+            $parent = $parentItem.Parent
+        }
+        $stream = Open-OfficialNativeLoadStream -Path $fullPath
+        try {
+            Assert-OfficialNativeLoadHandle -Stream $stream -ExpectedPath $fullPath
+            $strictUtf8 = New-Object Text.UTF8Encoding($false, $true)
+            $reader = [IO.StreamReader]::new($stream, $strictUtf8, $true)
+            try { $evidence = $reader.ReadToEnd() | ConvertFrom-Json }
+            finally { $reader.Dispose() }
+        }
+        finally { $stream.Dispose() }
+    }
+    catch {
+        if ($_.Exception.Message -like 'BLOCKED:*approved rollback*') { throw }
+        Throw-ApprovedRollbackEvidenceBlocked 'APPROVED_ROLLBACK_EVIDENCE_INVALID' `
+            'approved rollback evidence must be valid UTF-8 JSON'
+    }
+
+    $requiredProperties = @(
+        'schema', 'result', 'approved_by', 'approved_at_utc',
+        'file_name', 'source_commit', 'package_sha256', 'manifest_sha256'
+    )
+    $actualProperties = @($evidence.PSObject.Properties | ForEach-Object { $_.Name })
+    if (@(Compare-Object $requiredProperties $actualProperties -CaseSensitive).Count -ne 0) {
+        Throw-ApprovedRollbackEvidenceBlocked 'APPROVED_ROLLBACK_EVIDENCE_INVALID' `
+            'approved rollback evidence properties do not match fe012-approved-rollback-v1'
+    }
+    $schema = [string](Get-OfficialNativeLoadProperty $evidence 'schema')
+    $result = [string](Get-OfficialNativeLoadProperty $evidence 'result')
+    $approvedBy = [string](Get-OfficialNativeLoadProperty $evidence 'approved_by')
+    $approvedAtUtc = [string](Get-OfficialNativeLoadProperty $evidence 'approved_at_utc')
+    $fileName = [string](Get-OfficialNativeLoadProperty $evidence 'file_name')
+    $sourceCommit = [string](Get-OfficialNativeLoadProperty $evidence 'source_commit')
+    $packageSha = [string](Get-OfficialNativeLoadProperty $evidence 'package_sha256')
+    $manifestSha = [string](Get-OfficialNativeLoadProperty $evidence 'manifest_sha256')
+    $parsedApprovalTime = [DateTimeOffset]::MinValue
+    $validApprovalTime = $approvedAtUtc -match '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?Z$' -and
+        [DateTimeOffset]::TryParse(
+            $approvedAtUtc,
+            [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal,
+            [ref]$parsedApprovalTime
+        )
+    if (-not [String]::Equals($schema, 'fe012-approved-rollback-v1', [StringComparison]::Ordinal) -or
+        -not [String]::Equals($result, 'PASS', [StringComparison]::Ordinal) -or
+        -not [String]::Equals($approvedBy, 'PROJECT_MANAGER', [StringComparison]::Ordinal) -or
+        -not $validApprovalTime -or
+        -not [String]::Equals($fileName, 'FE-012-remote-ops-v0.9.0-r5.zip', [StringComparison]::Ordinal) -or
+        $sourceCommit -notmatch '^[0-9a-f]{40}$' -or
+        $packageSha -notmatch '^[0-9a-f]{64}$' -or
+        $manifestSha -notmatch '^[0-9a-f]{64}$') {
+        Throw-ApprovedRollbackEvidenceBlocked 'APPROVED_ROLLBACK_EVIDENCE_INVALID' `
+            'approved rollback evidence identity or approval fields are invalid'
+    }
+    return [ordered]@{
+        schema = $schema
+        result = $result
+        approved_by = $approvedBy
+        approved_at_utc = $approvedAtUtc
+        file_name = $fileName
+        source_commit = $sourceCommit
+        package_sha256 = $packageSha
+        manifest_sha256 = $manifestSha
+    }
+}
+
 $officialNativeLoadEvidence = Assert-OfficialNativeLoadEvidence -Path $OfficialNativeLoadEvidence -ImageTag $ImageTag
+$approvedRollbackSnapshot = $null
+if ($ReleaseRole -ceq 'CONTROLLED_RELEASE') {
+    $approvedRollbackSnapshot = Assert-ApprovedRollbackEvidence -Path $ApprovedRollbackEvidence
+}
+elseif (-not [string]::IsNullOrWhiteSpace($ApprovedRollbackEvidence)) {
+    throw 'ROLLBACK_BASELINE must not accept ApprovedRollbackEvidence'
+}
 $imageRoot = (Resolve-Path (Join-Path $repoRoot $ImageDirectory)).Path
 $jarPath = (Resolve-Path (Join-Path $repoRoot $ExtensionJar)).Path
 $stageRoot = Join-Path ([IO.Path]::GetTempPath()) ('fe012-package-' + [guid]::NewGuid().ToString('N'))
@@ -536,7 +676,12 @@ function Copy-TrackedTree {
 }
 
 function Copy-TrackedFilesByPattern {
-    param([string]$RelativeRoot, [string]$Pattern, [string]$ExcludePattern = '')
+    param(
+        [string]$RelativeRoot,
+        [string]$Pattern,
+        [string]$ExcludePattern = '',
+        [string]$ExcludeContentMarker = ''
+    )
     $root = Join-Path $repoRoot $RelativeRoot
     $matches = @(Get-ChildItem -LiteralPath $root -Recurse -File | Where-Object {
         $_.Name -like $Pattern -and
@@ -544,6 +689,10 @@ function Copy-TrackedFilesByPattern {
     })
     if ($matches.Count -eq 0) { throw "Expected at least one tracked file matching $RelativeRoot/$Pattern" }
     foreach ($match in $matches) {
+        if (-not [string]::IsNullOrWhiteSpace($ExcludeContentMarker) -and
+            [IO.File]::ReadAllText($match.FullName) -match ('(?m)^' + [regex]::Escape($ExcludeContentMarker) + '\r?$')) {
+            continue
+        }
         $relative = $match.FullName.Substring($repoRoot.Length + 1).Replace('\', '/')
         if (Test-Fe012ExcludedPath $relative) { continue }
         Copy-TrackedFile $relative
@@ -579,7 +728,13 @@ function Copy-Fe012Docs {
     Copy-TrackedFilesByPattern 'docs/tasks' 'FE-012-*.md'
     Copy-TrackedFilesByPattern 'docs/adr' 'ADR-0066-*.md'
     Copy-TrackedFilesByPattern 'docs/adr' 'ADR-0067-*.md'
-    Copy-TrackedFilesByPattern 'docs/development' 'FE-012-*.md'
+    $oppositeEntryMarker = if ($ReleaseRole -ceq 'ROLLBACK_BASELINE') {
+        'FE012_COMPANY_ENTRY=YES'
+    }
+    else {
+        'FE012_ROLLBACK_ENTRY=YES'
+    }
+    Copy-TrackedFilesByPattern 'docs/development' 'FE-012-*.md' '' $oppositeEntryMarker
     Copy-TrackedFilesByPattern 'docs/reports' 'FE-012-*.md'
 }
 
@@ -710,26 +865,70 @@ try {
     [IO.File]::WriteAllText((Join-Path $stageRoot 'extensions/remote-ops-guacamole.jar.sha256'), "$jarSha  remote-ops-guacamole.jar`n", [Text.Encoding]::ASCII)
     [IO.File]::WriteAllText((Join-Path $stageRoot 'SOURCE-COMMIT.txt'), "$sourceCommit`n", [Text.Encoding]::ASCII)
 
-    $companyGuides = @(Get-ChildItem -LiteralPath (Join-Path $stageRoot 'docs/development') -File |
+    $entryGuides = @(Get-ChildItem -LiteralPath (Join-Path $stageRoot 'docs/development') -File |
         Where-Object {
             $_.Name -like 'FE-012-*.md' -and
-            [IO.File]::ReadAllText($_.FullName) -match 'FE012_COMPANY_ENTRY=YES'
+            [IO.File]::ReadAllText($_.FullName) -match ('(?m)^' + [regex]::Escape($releaseContract.EntryMarker) + '\r?$')
         })
-    if ($companyGuides.Count -ne 1) { throw 'FE-012 company entry manual must be unique' }
-    $companyGuideRelative = $companyGuides[0].FullName.Substring($stageRoot.Length + 1).Replace('\', '/')
+    if ($entryGuides.Count -ne 1) { throw "FE-012 $ReleaseRole entry manual must be unique" }
+    $entryGuideText = [IO.File]::ReadAllText($entryGuides[0].FullName)
+    $entryGuideRelative = $entryGuides[0].FullName.Substring($stageRoot.Length + 1).Replace('\', '/')
+    if ($entryGuideText -notmatch ('(?m)^RELEASE_ROLE=' + [regex]::Escape($ReleaseRole) + '\r?$')) {
+        throw "FE-012 $ReleaseRole entry manual has the wrong RELEASE_ROLE"
+    }
+
+    if ($ReleaseRole -ceq 'ROLLBACK_BASELINE') {
+        if ($entryGuideText -notmatch '(?m)^ROLLBACK_TARGET=BLOCKED\r?$') {
+            throw 'FE-012 rollback-baseline manual must freeze ROLLBACK_TARGET=BLOCKED'
+        }
+    }
+    else {
+        $snapshotRelative = 'release/APPROVED-ROLLBACK.json'
+        $snapshotPath = Join-Path $stageRoot $snapshotRelative
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $snapshotPath) | Out-Null
+        [IO.File]::WriteAllText(
+            $snapshotPath,
+            (($approvedRollbackSnapshot | ConvertTo-Json -Depth 4) + "`n"),
+            $utf8NoBom
+        )
+        $rollbackGuideFields = [ordered]@{
+            ROLLBACK_TARGET_PACKAGE = $approvedRollbackSnapshot.file_name
+            ROLLBACK_TARGET_SOURCE_COMMIT = $approvedRollbackSnapshot.source_commit
+            ROLLBACK_TARGET_PACKAGE_SHA256 = $approvedRollbackSnapshot.package_sha256
+            ROLLBACK_TARGET_MANIFEST_SHA256 = $approvedRollbackSnapshot.manifest_sha256
+        }
+        foreach ($field in $rollbackGuideFields.GetEnumerator()) {
+            $pattern = '(?m)^' + [regex]::Escape([string]$field.Key) + '=' + [regex]::Escape([string]$field.Value) + '\r?$'
+            if ($entryGuideText -notmatch $pattern) {
+                throw "FE-012 controlled-release manual does not bind approved r5 $($field.Key)"
+            }
+        }
+    }
 
     $readme = @(
-        '# FE-012 Remote Ops cumulative internal pilot delivery v0.9.0-r4',
+        "# FE-012 Remote Ops delivery v$Version",
         '',
         'ReleaseFamily: FE-012',
-        'Package-Version: 0.9.0-r4',
+        "Package-Version: $Version",
+        "Release-Role: $ReleaseRole",
         "Source Git commit: $sourceCommit",
         'Images are linux/amd64 offline TARs; the company Ubuntu host must not pull or build images.',
         'This package contains the cumulative FE-009C, FE-011 and FE-012 internal trial runtime and release evidence.',
         'The formal production extension JAR is bound to the same frozen source commit; FE-012-04 POC is not included.',
-        "Company execution entry: read $companyGuideRelative first; it is the only FE-012 company entry.",
+        "Execution entry: read $entryGuideRelative first; it is the only FE-012 $ReleaseRole entry.",
         'Do not add real credentials, hospital data, IPs, tokens, certificates or runtime logs to this package.',
-        'Company browser, Windows RDP, file transfer, audit, cleanup and rollback evidence remain COMPANY_PENDING until the entry manual is executed.'
+        $(if ($ReleaseRole -ceq 'ROLLBACK_BASELINE') {
+            'Formal-Trial-Candidate: NO'
+        }
+        else {
+            'Formal-Trial-Candidate: YES'
+        }),
+        $(if ($ReleaseRole -ceq 'ROLLBACK_BASELINE') {
+            'This package is only an approved rollback-baseline candidate and must not be reported as a formal trial release.'
+        }
+        else {
+            'Company browser, Windows RDP, file transfer, audit, cleanup and rollback evidence remain COMPANY_PENDING until the entry manual is executed.'
+        })
     ) -join "`n"
     [IO.File]::WriteAllText((Join-Path $stageRoot 'P2-003-DELIVERY-README.md'), "$readme`n", $utf8NoBom)
 
@@ -747,7 +946,7 @@ try {
     $validator = Join-Path $repoRoot 'tools/validate-delivery-package.ps1'
     if (-not (Test-Path -LiteralPath $validator -PathType Leaf)) { throw 'Delivery package validator is unavailable' }
     $published = Publish-P2ValidatedPackage -ContentRoot $stageRoot -OutputRoot $outputRoot `
-        -BundleName 'FE-012-remote-ops-v0.9.0-r4.zip' -ValidatorPath $validator
+        -BundleName $releaseContract.BundleName -ValidatorPath $validator
     Write-Output 'RESULT: PASS'
     Write-Output "BUNDLE=$($published.BundlePath)"
     Write-Output "SHA256=$($published.BundleSha)"

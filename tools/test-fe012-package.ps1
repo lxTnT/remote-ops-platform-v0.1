@@ -6,6 +6,8 @@ $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $repoRoot = $repo
 $validator = Join-Path $repo 'tools/validate-delivery-package.ps1'
 $builder = Join-Path $repo 'tools/build-fe012-package.ps1'
+$rollback = Join-Path $repo 'deploy/p2-003/scripts/rollback.sh'
+$binder = Join-Path $repo 'deploy/p2-003/scripts/bind-extension-jar.sh'
 $root = Join-Path ([IO.Path]::GetTempPath()) ('fe012-package-contract-' + [guid]::NewGuid().ToString('N'))
 $utf8 = New-Object Text.UTF8Encoding($false)
 Add-Type -AssemblyName System.IO.Compression
@@ -95,26 +97,40 @@ function Rebuild-TestZip {
     New-TestZip -Directory $Directory -ZipPath $ZipPath
 }
 
+function Get-FixtureZipPath {
+    param([string]$Root, [string]$Name, [string]$ReleaseRole = 'ROLLBACK_BASELINE')
+    $directory = Join-Path $Root ("zip-" + $Name)
+    New-Item -ItemType Directory -Force -Path $directory | Out-Null
+    $leaf = if ($ReleaseRole -ceq 'CONTROLLED_RELEASE') {
+        'FE-012-remote-ops-v0.9.0-r6.zip'
+    }
+    else {
+        'FE-012-remote-ops-v0.9.0-r5.zip'
+    }
+    return (Join-Path $directory $leaf)
+}
+
 function New-TestImageManifest {
-    param([string]$ImageDirectory, [string]$SourceCommit)
+    param([string]$ImageDirectory, [string]$SourceCommit, [string]$ImageTag = 'fe012-v0.9.0-r5')
+    $archiveTag = $ImageTag.Replace('.', '_')
     $archives = @(
-        'remote-ops_api_fe012-test-linux-amd64.tar',
-        'remote-ops_gateway_fe012-test-linux-amd64.tar',
+        "remote-ops_api_$archiveTag-linux-amd64.tar",
+        "remote-ops_gateway_$archiveTag-linux-amd64.tar",
         'mysql_8.4-linux-amd64.tar',
         'mysql_8.0-linux-amd64.tar',
         'guacamole_guacamole_1.6.0-linux-amd64.tar',
         'guacamole_guacd_1.6.0-linux-amd64.tar',
-        'remote-ops_frontend_fe012-test-linux-amd64.tar',
+        "remote-ops_frontend_$archiveTag-linux-amd64.tar",
         'nginx_1.27-alpine-linux-amd64.tar'
     )
     $images = @(
-        'remote-ops/api:fe012-test',
-        'remote-ops/gateway:fe012-test',
+        "remote-ops/api:$ImageTag",
+        "remote-ops/gateway:$ImageTag",
         'mysql:8.4',
         'mysql:8.0',
         'guacamole/guacamole:1.6.0',
         'guacamole/guacd:1.6.0',
-        'remote-ops/frontend:fe012-test',
+        "remote-ops/frontend:$ImageTag",
         'nginx:1.27-alpine'
     )
     $entries = @()
@@ -145,19 +161,25 @@ function New-TestPackage {
         [string]$Directory,
         [string]$ZipPath,
         [string]$SourceCommit,
-        [string]$Version = '0.9.0-r4',
+        [string]$ReleaseRole = 'ROLLBACK_BASELINE',
+        [string]$Version = '0.9.0-r5',
         [bool]$DuplicateCompanyGuide = $false,
         [bool]$IncludePoc = $false,
         [string]$OmitCompanyMarker = '',
         [string]$MalformedCompanyMarker = '',
-        [bool]$CompanyGuideCrlf = $false
+        [bool]$CompanyGuideCrlf = $false,
+        [hashtable]$ApprovedRollbackOverrides = @{},
+        [bool]$OmitApprovedRollback = $false,
+        [bool]$IncludeUnexpectedApprovalProperty = $false,
+        [bool]$IncludeOppositeEntry = $false
     )
     New-Item -ItemType Directory -Force -Path $Directory | Out-Null
     $imageDirectory = Join-Path $Directory 'deploy/p2-003/offline-images'
     New-Item -ItemType Directory -Force -Path $imageDirectory | Out-Null
-    New-TestImageManifest -ImageDirectory $imageDirectory -SourceCommit $SourceCommit
+    $imageTag = if ($ReleaseRole -ceq 'CONTROLLED_RELEASE') { 'fe012-v0.9.0-r6' } else { 'fe012-v0.9.0-r5' }
+    New-TestImageManifest -ImageDirectory $imageDirectory -SourceCommit $SourceCommit -ImageTag $imageTag
     $envDirectory = Join-Path $Directory 'deploy/p2-003'
-    [IO.File]::WriteAllText((Join-Path $envDirectory '.env.example'), "API_IMAGE=remote-ops/api:fe012-test`nGATEWAY_IMAGE=remote-ops/gateway:fe012-test`nFRONTEND_IMAGE=remote-ops/frontend:fe012-test`n", $utf8)
+    [IO.File]::WriteAllText((Join-Path $envDirectory '.env.example'), "API_IMAGE=remote-ops/api:$imageTag`nGATEWAY_IMAGE=remote-ops/gateway:$imageTag`nFRONTEND_IMAGE=remote-ops/frontend:$imageTag`n", $utf8)
 
     New-Item -ItemType Directory -Force -Path (Join-Path $Directory 'extensions') | Out-Null
     $jarPath = Join-Path $Directory 'extensions/remote-ops-guacamole.jar'
@@ -171,8 +193,11 @@ function New-TestPackage {
         '',
         'ReleaseFamily: FE-012',
         "Package-Version: $Version",
+        "Release-Role: $ReleaseRole",
         "Source Git commit: $SourceCommit",
-        'Company execution entry: read docs/development/FE-012-company-guide.md first; it is the only FE-012 company entry.',
+        "Execution entry: read docs/development/FE-012-company-guide.md first; it is the only FE-012 $ReleaseRole entry.",
+        $(if ($ReleaseRole -ceq 'ROLLBACK_BASELINE') { 'Formal-Trial-Candidate: NO' } else { 'Formal-Trial-Candidate: YES' }),
+        $(if ($ReleaseRole -ceq 'ROLLBACK_BASELINE') { 'This package is only an approved rollback-baseline candidate and must not be reported as a formal trial release.' } else { 'Company validation is required.' }),
         'FE-012-04 POC is not included.',
         'Do not add real credentials, hospital data, IPs, tokens, certificates or runtime logs to this package.'
     ) -join "`n"
@@ -216,8 +241,10 @@ function New-TestPackage {
     }
     $companyGuide = Join-Path $Directory 'docs/development/FE-012-company-guide.md'
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $companyGuide) | Out-Null
+    $entryMarker = if ($ReleaseRole -ceq 'CONTROLLED_RELEASE') { 'FE012_COMPANY_ENTRY=YES' } else { 'FE012_ROLLBACK_ENTRY=YES' }
     $companyGuideLines = @(
-        'FE012_COMPANY_ENTRY=YES',
+        $entryMarker,
+        "RELEASE_ROLE=$ReleaseRole",
         "Package-Version: $Version",
         'TRANSFER_ID_UNIQUE=PASS|FAIL|PENDING',
         'TRANSFER_AUDIT_PAIRING=PASS|FAIL|PENDING',
@@ -234,9 +261,36 @@ function New-TestPackage {
         'TSCLIENT_READ=PASS|FAIL|PENDING',
         'TSCLIENT_WRITE=PASS|FAIL|PENDING',
         'UPLOAD_ONLY_RDPDR=PASS|FAIL|PENDING',
-        'BOTH_RDPDR=PASS|FAIL|PENDING',
-        'ROLLBACK_TARGET=BLOCKED'
+        'BOTH_RDPDR=PASS|FAIL|PENDING'
     )
+    if ($ReleaseRole -ceq 'ROLLBACK_BASELINE') {
+        $companyGuideLines += 'ROLLBACK_TARGET=BLOCKED'
+    }
+    else {
+        $approvedRollback = [ordered]@{
+            schema = 'fe012-approved-rollback-v1'
+            result = 'PASS'
+            approved_by = 'PROJECT_MANAGER'
+            approved_at_utc = '2026-09-09T12:34:56Z'
+            file_name = 'FE-012-remote-ops-v0.9.0-r5.zip'
+            source_commit = ('b' * 40)
+            package_sha256 = ('c' * 64)
+            manifest_sha256 = ('d' * 64)
+        }
+        foreach ($key in $ApprovedRollbackOverrides.Keys) { $approvedRollback[$key] = $ApprovedRollbackOverrides[$key] }
+        if ($IncludeUnexpectedApprovalProperty) { $approvedRollback['unexpected'] = 'rejected' }
+        $companyGuideLines += @(
+            "ROLLBACK_TARGET_PACKAGE=$($approvedRollback.file_name)",
+            "ROLLBACK_TARGET_SOURCE_COMMIT=$($approvedRollback.source_commit)",
+            "ROLLBACK_TARGET_PACKAGE_SHA256=$($approvedRollback.package_sha256)",
+            "ROLLBACK_TARGET_MANIFEST_SHA256=$($approvedRollback.manifest_sha256)"
+        )
+        if (-not $OmitApprovedRollback) {
+            $snapshotPath = Join-Path $Directory 'release/APPROVED-ROLLBACK.json'
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $snapshotPath) | Out-Null
+            [IO.File]::WriteAllText($snapshotPath, (($approvedRollback | ConvertTo-Json -Depth 4) + "`n"), $utf8)
+        }
+    }
     if (-not [string]::IsNullOrWhiteSpace($OmitCompanyMarker)) {
         $companyGuideLines = @($companyGuideLines | Where-Object { $_ -notmatch ('^' + [regex]::Escape($OmitCompanyMarker) + '=') })
     }
@@ -256,7 +310,11 @@ function New-TestPackage {
     }
     [IO.File]::WriteAllText($companyGuide, "$companyGuideText$companyGuideTerminator", $utf8)
     if ($DuplicateCompanyGuide) {
-        [IO.File]::WriteAllText((Join-Path $Directory 'docs/development/FE-012-company-guide-duplicate.md'), "FE012_COMPANY_ENTRY=YES`n", $utf8)
+        [IO.File]::WriteAllText((Join-Path $Directory 'docs/development/FE-012-company-guide-duplicate.md'), "$entryMarker`n", $utf8)
+    }
+    if ($IncludeOppositeEntry) {
+        $oppositeEntryMarker = if ($ReleaseRole -ceq 'ROLLBACK_BASELINE') { 'FE012_COMPANY_ENTRY=YES' } else { 'FE012_ROLLBACK_ENTRY=YES' }
+        [IO.File]::WriteAllText((Join-Path $Directory 'docs/development/FE-012-opposite-role-guide.md'), "$oppositeEntryMarker`n", $utf8)
     }
     if ($IncludePoc) {
         $poc = Join-Path $Directory 'deploy/p2-003/fe012-04-poc/README.md'
@@ -291,7 +349,28 @@ function Assert-ValidatorFail {
 }
 
 Require-Text $builder 'FE-012' 'FE-012 builder family marker'
-Require-Text $builder 'FE-012-remote-ops-v0\.9\.0-r4\.zip' 'fixed FE-012 bundle name'
+Require-Text $builder 'ValidateSet.*ROLLBACK_BASELINE.*CONTROLLED_RELEASE' 'exact FE-012 release roles'
+Require-Text $builder 'FE-012-remote-ops-v0\.9\.0-r5\.zip' 'fixed r5 FE-012 bundle name'
+Require-Text $builder 'FE-012-remote-ops-v0\.9\.0-r6\.zip' 'fixed r6 FE-012 bundle name'
+Require-Text $builder 'ApprovedRollbackEvidence' 'controlled release approval evidence parameter'
+Require-Text $builder 'fe012-approved-rollback-v1' 'approved rollback evidence schema'
+Require-Text $validator 'FE012_ROLLBACK_ENTRY=YES' 'rollback baseline manual marker'
+Require-Text $validator 'release/APPROVED-ROLLBACK\.json' 'packaged approved rollback snapshot'
+Require-Text $rollback 'release/APPROVED-ROLLBACK\.json' 'rollback does not consume the packaged approved r5 identity'
+Require-Text $rollback 'PREVIOUS_PACKAGE_ZIP' 'rollback does not verify the approved r5 outer ZIP'
+Require-Text $rollback 'approved_by.*PROJECT_MANAGER' 'rollback does not verify the project-manager approval role'
+Require-Text $rollback 'approved_at_utc' 'rollback does not verify the approval time'
+Require-Text $rollback 'actual_package_sha.*approved_package_sha' 'rollback does not verify the r5 outer SHA before stop'
+Require-Text $rollback 'actual_manifest_sha.*approved_manifest_sha' 'rollback does not verify the r5 root Manifest SHA before stop'
+Require-Text $rollback 'previous_source_commit.*approved_source_commit' 'rollback does not verify the approved r5 source before stop'
+Require-Text $rollback '--approved-fe012-r5' 'rollback does not use the approved r5 binder mode'
+Require-Text $binder '--approved-fe012-r5' 'binder does not support the approved r5 source identity'
+$rollbackText = [IO.File]::ReadAllText($rollback)
+if ($rollbackText.IndexOf('actual_package_sha') -lt 0 -or
+    $rollbackText.IndexOf('enable_file_transfer_kill_switch') -lt 0 -or
+    $rollbackText.IndexOf('actual_package_sha') -gt $rollbackText.IndexOf('enable_file_transfer_kill_switch')) {
+    throw 'FE-012 approved rollback identity is not verified before the stop boundary'
+}
 Require-Text $builder 'deploy/p2-003/fe012-04-poc' 'POC exclusion in builder'
 Require-Text $builder 'deploy/p2-003/offline-images(?:/|\$)' 'historical offline image exclusion in builder'
 Require-Text $builder 'ADR-0067' 'FE-012 worker PVE ADR inclusion in builder'
@@ -340,8 +419,8 @@ Require-Text $builder 'Open-OfficialNativeLoadStream' 'native-load evidence does
 Require-Text $builder 'Assert-OfficialNativeLoadHandle -Stream' 'native-load evidence is parsed without handle-held revalidation'
 Require-Text $builder 'FileStream\]::new\(\$handle, \[IO\.FileAccess\]::Read, 4096, \$false\)' 'native-load evidence stream does not wrap the synchronous native handle safely'
 Require-Text $validator 'isFe012Package' 'FE-012 validator branch'
-Require-Text $validator 'FE-012 package version must be 0\.9\.0-r4' 'FE-012 fixed version'
-Require-Text $validator 'FE-012 company entry' 'FE-012 company entry gate'
+Require-Text $validator 'Release-Role and Package-Version are invalid or mismatched' 'FE-012 role/version matrix'
+Require-Text $validator 'FE012_COMPANY_ENTRY=YES' 'FE-012 controlled release entry gate'
 Require-Text $validator 'fe012-04-poc' 'FE-012 POC exclusion gate'
 Require-Text $validator 'ADR-0067' 'FE-012 worker PVE ADR inclusion gate'
 Require-Text $validator 'docs/reports/FE-012-\*\.md' 'FE-012 report presence gate'
@@ -381,16 +460,17 @@ $nativeLoadFunctionText = Get-OfficialNativeLoadFunctionsForTest
 
 $ps51 = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
 if (-not (Test-Path -LiteralPath $ps51 -PathType Leaf)) { $ps51 = (Get-Command pwsh.exe).Source }
-foreach ($wrongBuilderVersion in @('0.9.0-r1', '0.9.0-r2', '0.9.0-r3')) {
+foreach ($wrongBuilderVersion in @('0.9.0-r4', '0.9.0-r6')) {
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
         $builderWrongVersion = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder `
-            -Version $wrongBuilderVersion -ImageDirectory missing -ExtensionJar missing -ImageTag fe012-test 2>&1 | Out-String)
+            -ReleaseRole ROLLBACK_BASELINE -Version $wrongBuilderVersion -ImageDirectory missing `
+            -ExtensionJar missing -ImageTag fe012-v0.9.0-r5 2>&1 | Out-String)
         $builderWrongExitCode = $LASTEXITCODE
     }
     finally { $ErrorActionPreference = $previousPreference }
-    if ($builderWrongExitCode -eq 0 -or $builderWrongVersion -notmatch 'FE-012 package version must be 0\.9\.0-r4') {
+    if ($builderWrongExitCode -eq 0 -or $builderWrongVersion -notmatch 'requires 0\.9\.0-r5') {
         throw "FE-012 builder wrong-version negative gate was not enforced for $wrongBuilderVersion`n$builderWrongVersion"
     }
 }
@@ -399,12 +479,13 @@ $previousPreference = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
 try {
     $protectedOutputResult = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder `
-        -Version '0.9.0-r4' -ImageDirectory missing -ExtensionJar missing -ImageTag fe012-test `
+        -ReleaseRole ROLLBACK_BASELINE -Version '0.9.0-r5' -ImageDirectory missing -ExtensionJar missing `
+        -ImageTag fe012-v0.9.0-r5 `
         -OutputDirectory '.\artifacts\fe012-r3' 2>&1 | Out-String)
     $protectedOutputExitCode = $LASTEXITCODE
 }
 finally { $ErrorActionPreference = $previousPreference }
-if ($protectedOutputExitCode -eq 0 -or $protectedOutputResult -notmatch 'output directory must be artifacts/fe012-r4') {
+if ($protectedOutputExitCode -eq 0 -or $protectedOutputResult -notmatch 'output directory must be artifacts/fe012-r5') {
     throw "FE-012 protected output-directory negative gate was not enforced`n$protectedOutputResult"
 }
 
@@ -414,7 +495,8 @@ try {
     $ErrorActionPreference = 'Continue'
     try {
         $missingEvidenceResult = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder `
-            -Version '0.9.0-r4' -ImageDirectory missing -ExtensionJar missing -ImageTag fe012-test 2>&1 | Out-String)
+            -ReleaseRole ROLLBACK_BASELINE -Version '0.9.0-r5' -ImageDirectory missing `
+            -ExtensionJar missing -ImageTag fe012-v0.9.0-r5 2>&1 | Out-String)
         $missingEvidenceExitCode = $LASTEXITCODE
     }
     finally { $ErrorActionPreference = $previousPreference }
@@ -431,7 +513,7 @@ try {
         evidence_origin = 'LOCAL_BUSINESS_LOAD'
         load_method = 'docker-load'
         source_commit = ('a' * 40)
-        image_tag = 'fe012-test'
+        image_tag = 'fe012-v0.9.0-r5'
         manifest_sha256 = ('b' * 64)
         daemon_version = '29.1.3'
         images = @()
@@ -441,7 +523,8 @@ try {
     $ErrorActionPreference = 'Continue'
     try {
         $localEvidenceResult = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder `
-            -Version '0.9.0-r4' -ImageDirectory missing -ExtensionJar missing -ImageTag fe012-test `
+            -ReleaseRole ROLLBACK_BASELINE -Version '0.9.0-r5' -ImageDirectory missing `
+            -ExtensionJar missing -ImageTag fe012-v0.9.0-r5 `
             -OfficialNativeLoadEvidence $localEvidencePath 2>&1 | Out-String)
         $localEvidenceExitCode = $LASTEXITCODE
     }
@@ -452,7 +535,7 @@ try {
         throw "FE-012 builder accepted local business load as official native-load evidence`n$localEvidenceResult"
     }
 
-    $repoEvidenceDirectory = Join-Path $repo ('artifacts/fe012-r4/native-load-path-negative-' + [guid]::NewGuid().ToString('N'))
+    $repoEvidenceDirectory = Join-Path $repo ('artifacts/fe012-r5/native-load-path-negative-' + [guid]::NewGuid().ToString('N'))
     $repoEvidencePath = Join-Path $repoEvidenceDirectory 'official-native-load.json'
     New-Item -ItemType Directory -Force -Path $repoEvidenceDirectory | Out-Null
     [IO.File]::WriteAllText($repoEvidencePath, '{}', $utf8)
@@ -461,7 +544,8 @@ try {
         $ErrorActionPreference = 'Continue'
         try {
             $repoEvidenceResult = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder `
-                -Version '0.9.0-r4' -ImageDirectory missing -ExtensionJar missing -ImageTag fe012-test `
+                -ReleaseRole ROLLBACK_BASELINE -Version '0.9.0-r5' -ImageDirectory missing `
+                -ExtensionJar missing -ImageTag fe012-v0.9.0-r5 `
                 -OfficialNativeLoadEvidence $repoEvidencePath 2>&1 | Out-String)
             $repoEvidenceExitCode = $LASTEXITCODE
         }
@@ -478,7 +562,8 @@ try {
         $ErrorActionPreference = 'Continue'
         try {
             $extendedRepoEvidenceResult = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder `
-                -Version '0.9.0-r4' -ImageDirectory missing -ExtensionJar missing -ImageTag fe012-test `
+                -ReleaseRole ROLLBACK_BASELINE -Version '0.9.0-r5' -ImageDirectory missing `
+                -ExtensionJar missing -ImageTag fe012-v0.9.0-r5 `
                 -OfficialNativeLoadEvidence $extendedRepoEvidencePath 2>&1 | Out-String)
             $extendedRepoEvidenceExitCode = $LASTEXITCODE
         }
@@ -501,13 +586,13 @@ try {
 
     $wrongDaemonEvidencePath = Join-Path $root 'wrong-daemon-native-load.json'
     $wrongDaemonImages = @(
-        'remote-ops/api:fe012-test',
-        'remote-ops/gateway:fe012-test',
+        'remote-ops/api:fe012-v0.9.0-r5',
+        'remote-ops/gateway:fe012-v0.9.0-r5',
         'mysql:8.4',
         'mysql:8.0',
         'guacamole/guacamole:1.6.0',
         'guacamole/guacd:1.6.0',
-        'remote-ops/frontend:fe012-test',
+        'remote-ops/frontend:fe012-v0.9.0-r5',
         'nginx:1.27-alpine'
     ) | ForEach-Object {
         [ordered]@{ image = $_; image_id = ('sha256:' + ('c' * 64)); native_load = 'PASS' }
@@ -518,7 +603,7 @@ try {
         evidence_origin = 'COMPANY_OFFICIAL_NATIVE_LOAD'
         load_method = 'docker-load'
         source_commit = ('a' * 40)
-        image_tag = 'fe012-test'
+        image_tag = 'fe012-v0.9.0-r5'
         manifest_sha256 = ('b' * 64)
         daemon_version = '29.7.2'
         images = @($wrongDaemonImages)
@@ -528,7 +613,8 @@ try {
     $ErrorActionPreference = 'Continue'
     try {
         $wrongDaemonResult = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder `
-            -Version '0.9.0-r4' -ImageDirectory missing -ExtensionJar missing -ImageTag fe012-test `
+            -ReleaseRole ROLLBACK_BASELINE -Version '0.9.0-r5' -ImageDirectory missing `
+            -ExtensionJar missing -ImageTag fe012-v0.9.0-r5 `
             -OfficialNativeLoadEvidence $wrongDaemonEvidencePath 2>&1 | Out-String)
         $wrongDaemonExitCode = $LASTEXITCODE
     }
@@ -543,7 +629,7 @@ try {
     $bindingImageDirectory = Join-Path $bindingDirectory 'images'
     New-Item -ItemType Directory -Force -Path $bindingImageDirectory | Out-Null
     $bindingSourceCommit = 'a' * 40
-    New-TestImageManifest -ImageDirectory $bindingImageDirectory -SourceCommit $bindingSourceCommit
+    New-TestImageManifest -ImageDirectory $bindingImageDirectory -SourceCommit $bindingSourceCommit -ImageTag 'fe012-test'
     $bindingManifestPath = Join-Path $bindingImageDirectory 'MANIFEST.json'
     $bindingManifestDocument = ('{"entries":' + [IO.File]::ReadAllText($bindingManifestPath) + '}') | ConvertFrom-Json
     $bindingManifestEntries = @($bindingManifestDocument.entries)
@@ -643,7 +729,7 @@ try {
 
     $sourceCommit = 'a' * 40
     $positiveDirectory = Join-Path $root 'positive'
-    $positiveZip = Join-Path $root 'FE-012-remote-ops-v0.9.0-r4.zip'
+    $positiveZip = Get-FixtureZipPath -Root $root -Name 'r5-positive'
     New-TestPackage -Directory $positiveDirectory -ZipPath $positiveZip -SourceCommit $sourceCommit
     $positive = Invoke-Validator -ZipPath $positiveZip
     if ($positive.ExitCode -ne 0 -or $positive.Output -notmatch 'RESULT: PASS') {
@@ -651,27 +737,65 @@ try {
     }
 
     $crlfDirectory = Join-Path $root 'positive-company-guide-crlf'
-    $crlfZip = Join-Path $root 'FE-012-positive-company-guide-crlf.zip'
+    $crlfZip = Get-FixtureZipPath -Root $root -Name 'r5-crlf'
     New-TestPackage -Directory $crlfDirectory -ZipPath $crlfZip -SourceCommit $sourceCommit -CompanyGuideCrlf:$true
     $crlfPositive = Invoke-Validator -ZipPath $crlfZip
     if ($crlfPositive.ExitCode -ne 0 -or $crlfPositive.Output -notmatch 'RESULT: PASS') {
         throw "FE-012 CRLF company-guide fixture did not pass`n$($crlfPositive.Output)"
     }
 
-    foreach ($wrongPackageVersion in @('0.9.0-r1', '0.9.0-r2', '0.9.0-r3')) {
-        $wrongVersionDirectory = Join-Path $root ("wrong-version-" + $wrongPackageVersion)
-        $wrongVersionZip = Join-Path $root ("FE-012-wrong-version-" + $wrongPackageVersion + '.zip')
-        New-TestPackage -Directory $wrongVersionDirectory -ZipPath $wrongVersionZip -SourceCommit $sourceCommit -Version $wrongPackageVersion
-        Assert-ValidatorFail (Invoke-Validator $wrongVersionZip) 'FE-012 package version must be 0\.9\.0-r4' "wrong version $wrongPackageVersion"
+    $r6PositiveDirectory = Join-Path $root 'r6-positive'
+    $r6PositiveZip = Get-FixtureZipPath -Root $root -Name 'r6-positive' -ReleaseRole CONTROLLED_RELEASE
+    New-TestPackage -Directory $r6PositiveDirectory -ZipPath $r6PositiveZip -SourceCommit $sourceCommit `
+        -ReleaseRole CONTROLLED_RELEASE -Version '0.9.0-r6'
+    $r6Positive = Invoke-Validator -ZipPath $r6PositiveZip
+    if ($r6Positive.ExitCode -ne 0 -or $r6Positive.Output -notmatch 'RESULT: PASS') {
+        throw "FE-012 r6 controlled-release fixture did not pass`n$($r6Positive.Output)"
     }
 
+    $missingApprovalDirectory = Join-Path $root 'r6-missing-approved-rollback'
+    $missingApprovalZip = Get-FixtureZipPath -Root $root -Name 'r6-missing-approved-rollback' -ReleaseRole CONTROLLED_RELEASE
+    New-TestPackage -Directory $missingApprovalDirectory -ZipPath $missingApprovalZip -SourceCommit $sourceCommit `
+        -ReleaseRole CONTROLLED_RELEASE -Version '0.9.0-r6' -OmitApprovedRollback:$true
+    Assert-ValidatorFail (Invoke-Validator $missingApprovalZip) 'exactly one approved rollback snapshot' 'r6 missing approved rollback snapshot'
+
+    $invalidApprovalDirectory = Join-Path $root 'r6-invalid-approved-rollback'
+    $invalidApprovalZip = Get-FixtureZipPath -Root $root -Name 'r6-invalid-approved-rollback' -ReleaseRole CONTROLLED_RELEASE
+    New-TestPackage -Directory $invalidApprovalDirectory -ZipPath $invalidApprovalZip -SourceCommit $sourceCommit `
+        -ReleaseRole CONTROLLED_RELEASE -Version '0.9.0-r6' `
+        -ApprovedRollbackOverrides @{ result = 'FAIL' }
+    Assert-ValidatorFail (Invoke-Validator $invalidApprovalZip) 'approval fields are invalid' 'r6 invalid approved rollback result'
+
+    $extraApprovalDirectory = Join-Path $root 'r6-extra-approved-rollback-property'
+    $extraApprovalZip = Get-FixtureZipPath -Root $root -Name 'r6-extra-approved-rollback-property' -ReleaseRole CONTROLLED_RELEASE
+    New-TestPackage -Directory $extraApprovalDirectory -ZipPath $extraApprovalZip -SourceCommit $sourceCommit `
+        -ReleaseRole CONTROLLED_RELEASE -Version '0.9.0-r6' -IncludeUnexpectedApprovalProperty:$true
+    Assert-ValidatorFail (Invoke-Validator $extraApprovalZip) 'snapshot properties are invalid' 'r6 approved rollback has an extra property'
+
+    $oppositeEntryDirectory = Join-Path $root 'r5-opposite-entry'
+    $oppositeEntryZip = Get-FixtureZipPath -Root $root -Name 'r5-opposite-entry'
+    New-TestPackage -Directory $oppositeEntryDirectory -ZipPath $oppositeEntryZip -SourceCommit $sourceCommit -IncludeOppositeEntry:$true
+    Assert-ValidatorFail (Invoke-Validator $oppositeEntryZip) 'must not contain the opposite FE012_COMPANY_ENTRY=YES entry' 'r5 contains r6 entry marker'
+
+    foreach ($wrongPackageVersion in @('0.9.0-r4', '0.9.0-r6')) {
+        $wrongVersionDirectory = Join-Path $root ("wrong-version-" + $wrongPackageVersion)
+        $wrongVersionZip = Get-FixtureZipPath -Root $root -Name ("wrong-version-" + $wrongPackageVersion)
+        New-TestPackage -Directory $wrongVersionDirectory -ZipPath $wrongVersionZip -SourceCommit $sourceCommit -Version $wrongPackageVersion
+        Assert-ValidatorFail (Invoke-Validator $wrongVersionZip) 'Release-Role and Package-Version are invalid or mismatched' "wrong version $wrongPackageVersion"
+    }
+
+    $wrongNameDirectory = Join-Path $root 'wrong-r5-file-name'
+    $wrongNameZip = Join-Path $root 'FE-012-wrong-name.zip'
+    New-TestPackage -Directory $wrongNameDirectory -ZipPath $wrongNameZip -SourceCommit $sourceCommit
+    Assert-ValidatorFail (Invoke-Validator $wrongNameZip) 'package file name must be FE-012-remote-ops-v0\.9\.0-r5\.zip' 'wrong r5 file name'
+
     $duplicateDirectory = Join-Path $root 'duplicate-entry'
-    $duplicateZip = Join-Path $root 'FE-012-duplicate-entry.zip'
+    $duplicateZip = Get-FixtureZipPath -Root $root -Name 'r5-duplicate-entry'
     New-TestPackage -Directory $duplicateDirectory -ZipPath $duplicateZip -SourceCommit $sourceCommit -DuplicateCompanyGuide:$true
-    Assert-ValidatorFail (Invoke-Validator $duplicateZip) 'exactly one FE-012 company entry' 'duplicate company guide'
+    Assert-ValidatorFail (Invoke-Validator $duplicateZip) 'exactly one FE012_ROLLBACK_ENTRY=YES entry' 'duplicate rollback guide'
 
     $pocDirectory = Join-Path $root 'poc-entry'
-    $pocZip = Join-Path $root 'FE-012-poc-entry.zip'
+    $pocZip = Get-FixtureZipPath -Root $root -Name 'r5-poc-entry'
     New-TestPackage -Directory $pocDirectory -ZipPath $pocZip -SourceCommit $sourceCommit -IncludePoc:$true
     Assert-ValidatorFail (Invoke-Validator $pocZip) 'FE-012 package contains excluded POC' 'POC runtime directory'
 
@@ -695,18 +819,20 @@ try {
     )
     foreach ($companyMarker in $companyStatusMarkers) {
         $missingMarkerDirectory = Join-Path $root ("missing-" + $companyMarker.ToLowerInvariant())
-        $missingMarkerZip = Join-Path $root ("FE-012-missing-" + $companyMarker.ToLowerInvariant() + '.zip')
-        New-TestPackage -Directory $missingMarkerDirectory -ZipPath $missingMarkerZip -SourceCommit $sourceCommit -OmitCompanyMarker $companyMarker
+        $missingMarkerZip = Get-FixtureZipPath -Root $root -Name ("r6-missing-" + $companyMarker.ToLowerInvariant()) -ReleaseRole CONTROLLED_RELEASE
+        New-TestPackage -Directory $missingMarkerDirectory -ZipPath $missingMarkerZip -SourceCommit $sourceCommit `
+            -ReleaseRole CONTROLLED_RELEASE -Version '0.9.0-r6' -OmitCompanyMarker $companyMarker
         Assert-ValidatorFail (Invoke-Validator $missingMarkerZip) ("missing or invalid " + $companyMarker) "missing $companyMarker"
 
         $malformedMarkerDirectory = Join-Path $root ("malformed-" + $companyMarker.ToLowerInvariant())
-        $malformedMarkerZip = Join-Path $root ("FE-012-malformed-" + $companyMarker.ToLowerInvariant() + '.zip')
-        New-TestPackage -Directory $malformedMarkerDirectory -ZipPath $malformedMarkerZip -SourceCommit $sourceCommit -MalformedCompanyMarker $companyMarker
+        $malformedMarkerZip = Get-FixtureZipPath -Root $root -Name ("r6-malformed-" + $companyMarker.ToLowerInvariant()) -ReleaseRole CONTROLLED_RELEASE
+        New-TestPackage -Directory $malformedMarkerDirectory -ZipPath $malformedMarkerZip -SourceCommit $sourceCommit `
+            -ReleaseRole CONTROLLED_RELEASE -Version '0.9.0-r6' -MalformedCompanyMarker $companyMarker
         Assert-ValidatorFail (Invoke-Validator $malformedMarkerZip) ("missing or invalid " + $companyMarker) "malformed $companyMarker"
     }
 
     $rollbackDirectory = Join-Path $root 'rollback-not-blocked'
-    $rollbackZip = Join-Path $root 'FE-012-rollback-not-blocked.zip'
+    $rollbackZip = Get-FixtureZipPath -Root $root -Name 'r5-rollback-not-blocked'
     New-TestPackage -Directory $rollbackDirectory -ZipPath $rollbackZip -SourceCommit $sourceCommit -MalformedCompanyMarker 'ROLLBACK_TARGET'
     Assert-ValidatorFail (Invoke-Validator $rollbackZip) 'must freeze ROLLBACK_TARGET=BLOCKED' 'rollback target is not frozen as BLOCKED'
 
