@@ -611,6 +611,11 @@ h3 {
   color: #496b72;
   font-size: 0.78rem;
 }
+.occupancy-self-link {
+  margin-left: 8px;
+  color: var(--fe-brand-strong);
+  font-weight: 700;
+}
 .session-history-filters {
   display: flex;
   flex-wrap: wrap;

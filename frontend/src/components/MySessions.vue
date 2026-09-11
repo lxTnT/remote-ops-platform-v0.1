@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/* eslint-disable vue/html-indent, vue/html-closing-bracket-newline, vue/html-self-closing */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import type {
@@ -63,8 +64,8 @@ let mutationRevision = 0
 let activeLoadCount = 0
 let latestLoadSequence = 0
 
-const historyHasFilters = computed(
-  () => Boolean(historyStatus.value || historyFrom.value || historyTo.value),
+const historyHasFilters = computed(() =>
+  Boolean(historyStatus.value || historyFrom.value || historyTo.value),
 )
 const historyDateRangeInvalid = computed(
   () =>
@@ -142,6 +143,7 @@ function statusLabel(lease: WorkspaceLease): string {
       RELEASED: '已释放',
       EXPIRED: '已过期',
       FORCE_RELEASED: '已被管理员释放',
+      UNKNOWN: '状态待确认',
     }[lease.status] ?? '状态待确认'
   )
 }
@@ -233,8 +235,10 @@ async function load(
   source: 'manual' | 'auto' = 'manual',
   allowConcurrent = false,
   requestedScope: LeaseScope = scope.value,
-  requestedFilters: LeaseListFilters | undefined =
-    requestedScope === scope.value ? historyFiltersSnapshot() : undefined,
+  requestedFilters: LeaseListFilters | undefined = requestedScope ===
+  scope.value
+    ? historyFiltersSnapshot()
+    : undefined,
 ): Promise<boolean> {
   if (requestInFlight.value && !allowConcurrent) return false
   void source
@@ -692,7 +696,7 @@ onBeforeUnmount(() => {
           v-model="historyFrom"
           type="date"
           data-testid="history-from-filter"
-        >
+        />
       </label>
       <label>
         <span>实际结束时间至</span>
@@ -700,7 +704,7 @@ onBeforeUnmount(() => {
           v-model="historyTo"
           type="date"
           data-testid="history-to-filter"
-        >
+        />
       </label>
       <div class="session-history-filter-actions">
         <button
@@ -721,7 +725,8 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <p class="source-state session-history-filter-help">
-        日期按 UTC 日历日筛选实际结束时间；缺少实际结束时间的记录仅在未设置日期时显示。
+        日期按 UTC
+        日历日筛选实际结束时间；缺少实际结束时间的记录仅在未设置日期时显示。
       </p>
       <p
         v-if="historyFilterError"
@@ -854,9 +859,13 @@ onBeforeUnmount(() => {
             <dd>
               {{ transferPolicyLabel(lease) }}
               <span
-                v-if="lease.file_transfer_available === false && lease.file_transfer_reason_code"
+                v-if="
+                  lease.file_transfer_available === false &&
+                  lease.file_transfer_reason_code
+                "
                 class="muted"
-              >（{{ lease.file_transfer_reason_code }}）</span>
+                >（{{ lease.file_transfer_reason_code }}）</span
+              >
             </dd>
           </div>
         </dl>

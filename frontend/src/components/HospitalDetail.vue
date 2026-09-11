@@ -638,6 +638,14 @@ onBeforeUnmount(() => {
                       formatDate(environment.occupancy.expected_end_at)
                     }}
                   </span>
+                  <a
+                    class="occupancy-self-link"
+                    href="/sessions"
+                    data-testid="self-occupancy-sessions-link"
+                    @click.prevent="navigate({ name: 'sessions' })"
+                  >
+                    查看我的会话
+                  </a>
                 </template>
                 <template
                   v-else-if="environment.occupancy.state === 'OCCUPIED'"

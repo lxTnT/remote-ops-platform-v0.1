@@ -132,6 +132,32 @@ describe('MySessions', () => {
     expect(wrapper.text()).toContain('时间格式异常')
   })
 
+  it('keeps an unknown status visible without exposing lifecycle actions', async () => {
+    const unknownLease = {
+      ...activeLease,
+      status: 'UNKNOWN' as const,
+      released_at: '2026-08-11T05:00:00Z',
+    }
+    const wrapper = mount(MySessions, {
+      props: {
+        api: apiWith({
+          listMyLeases: vi.fn().mockResolvedValue({
+            items: [unknownLease],
+            offset: 0,
+            limit: 20,
+            total: 1,
+          }),
+        }),
+        user: operator,
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('状态待确认')
+    expect(wrapper.text()).toContain('UNKNOWN')
+    expect(wrapper.find('.session-actions').findAll('button')).toHaveLength(0)
+  })
+
   it('reconnects a disconnected lease through the fixed Gateway endpoint', async () => {
     const handoff = { closed: false, close: vi.fn() } as unknown as Window
     const api = apiWith({
@@ -576,36 +602,37 @@ describe('MySessions', () => {
 
     await wrapper.get('[data-testid="scope-history"]').trigger('click')
     await flushPromises()
-    await wrapper.get('[data-testid="history-status-filter"]').setValue('RELEASED')
-    await wrapper.get('[data-testid="history-from-filter"]').setValue('2026-08-01')
-    await wrapper.get('[data-testid="history-to-filter"]').setValue('2026-08-31')
+    await wrapper
+      .get('[data-testid="history-status-filter"]')
+      .setValue('RELEASED')
+    await wrapper
+      .get('[data-testid="history-from-filter"]')
+      .setValue('2026-08-01')
+    await wrapper
+      .get('[data-testid="history-to-filter"]')
+      .setValue('2026-08-31')
     await wrapper.get('[data-testid="history-filters"]').trigger('submit')
     await flushPromises()
 
-    expect(listMyLeases).toHaveBeenNthCalledWith(
-      3,
-      0,
-      20,
-      'history',
-      { status: 'RELEASED', ended_from: '2026-08-01', ended_to: '2026-08-31' },
-    )
+    expect(listMyLeases).toHaveBeenNthCalledWith(3, 0, 20, 'history', {
+      status: 'RELEASED',
+      ended_from: '2026-08-01',
+      ended_to: '2026-08-31',
+    })
     expect(wrapper.text()).toContain('共 1 条')
 
     await wrapper.get('[data-testid="history-clear-filters"]').trigger('click')
     await flushPromises()
     expect(listMyLeases).toHaveBeenNthCalledWith(4, 0, 20, 'history')
-    expect(wrapper.get('[data-testid="history-status-filter"]').element).toHaveProperty(
-      'value',
-      '',
-    )
-    expect(wrapper.get('[data-testid="history-from-filter"]').element).toHaveProperty(
-      'value',
-      '',
-    )
-    expect(wrapper.get('[data-testid="history-to-filter"]').element).toHaveProperty(
-      'value',
-      '',
-    )
+    expect(
+      wrapper.get('[data-testid="history-status-filter"]').element,
+    ).toHaveProperty('value', '')
+    expect(
+      wrapper.get('[data-testid="history-from-filter"]').element,
+    ).toHaveProperty('value', '')
+    expect(
+      wrapper.get('[data-testid="history-to-filter"]').element,
+    ).toHaveProperty('value', '')
   })
 
   it('rejects an inverted history date range before requesting and shows empty results', async () => {
@@ -627,15 +654,19 @@ describe('MySessions', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('暂无历史记录')
 
-    await wrapper.get('[data-testid="history-from-filter"]').setValue('2026-08-31')
-    await wrapper.get('[data-testid="history-to-filter"]').setValue('2026-08-01')
+    await wrapper
+      .get('[data-testid="history-from-filter"]')
+      .setValue('2026-08-31')
+    await wrapper
+      .get('[data-testid="history-to-filter"]')
+      .setValue('2026-08-01')
     await wrapper.get('[data-testid="history-filters"]').trigger('submit')
     await flushPromises()
 
     expect(listMyLeases).toHaveBeenCalledTimes(2)
-    expect(wrapper.get('[data-testid="history-filter-error"]').text()).toContain(
-      '起始日期不能晚于结束日期',
-    )
+    expect(
+      wrapper.get('[data-testid="history-filter-error"]').text(),
+    ).toContain('起始日期不能晚于结束日期')
     expect(
       wrapper
         .get('[data-testid="history-clear-filters"]')
@@ -682,7 +713,9 @@ describe('MySessions', () => {
     await flushPromises()
     await wrapper.get('[data-testid="scope-history"]').trigger('click')
     await flushPromises()
-    await wrapper.get('[data-testid="history-status-filter"]').setValue('RELEASED')
+    await wrapper
+      .get('[data-testid="history-status-filter"]')
+      .setValue('RELEASED')
     await wrapper.get('[data-testid="history-filters"]').trigger('submit')
     await wrapper.get('[data-testid="history-clear-filters"]').trigger('click')
     await flushPromises()

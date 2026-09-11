@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -18,7 +18,7 @@ import app.workspaces.service as workspace_service
 from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
-from app.api.workspaces import get_proxmox_provider
+from app.api.workspaces import _lease_response, get_proxmox_provider
 from app.core.config import Settings
 from app.db.base import Base
 from app.db.models import (
@@ -778,6 +778,131 @@ def test_my_leases_history_status_and_utc_end_date_filters(workspace_db) -> None
     assert reversed_dates.json()["error"]["code"] == "INVALID_LEASE_FILTER"
     assert current_terminal.status_code == 422
     assert history_current.status_code == 422
+
+
+def test_my_leases_supports_all_scope_date_max_and_missing_end_date(workspace_db) -> None:
+    operator, admin, environment, instance, _ = _seed(workspace_db)
+    now = utcnow()
+    with workspace_db() as session:
+        session.add_all(
+            [
+                WorkspaceLease(
+                    workspace_instance_id=instance.id,
+                    remote_environment_id=environment.id,
+                    user_id=operator.id,
+                    status=WorkspaceLeaseStatus.RELEASED,
+                    reason="全量筛选",
+                    started_at=now - timedelta(hours=3),
+                    expected_end_at=now - timedelta(hours=2),
+                    released_at=now - timedelta(hours=2),
+                    release_reason="completed",
+                ),
+                WorkspaceLease(
+                    workspace_instance_id=instance.id,
+                    remote_environment_id=environment.id,
+                    user_id=operator.id,
+                    status=WorkspaceLeaseStatus.FORCE_RELEASED,
+                    reason="无实际结束时间",
+                    started_at=now - timedelta(hours=1),
+                    expected_end_at=now,
+                    released_at=None,
+                    release_reason="operator_recovery",
+                ),
+            ]
+        )
+        session.commit()
+
+    with _client(workspace_db, user=operator, admin=admin) as client:
+        all_filtered = client.get(
+            "/api/v1/leases/mine",
+            params={
+                "scope": "all",
+                "status": "RELEASED",
+                "ended_from": (now - timedelta(days=1)).date().isoformat(),
+                "ended_to": "9999-12-31",
+                "limit": 20,
+            },
+        )
+        history_to_max = client.get(
+            "/api/v1/leases/mine",
+            params={"scope": "history", "ended_to": "9999-12-31", "limit": 20},
+        )
+
+    assert all_filtered.status_code == 200
+    assert all_filtered.json()["total"] == 1
+    assert all_filtered.json()["items"][0]["reason"] == "全量筛选"
+    assert history_to_max.status_code == 200
+    assert history_to_max.json()["total"] == 1
+    assert history_to_max.json()["items"][0]["reason"] == "全量筛选"
+
+
+def test_unknown_persisted_lease_status_is_visible_and_read_only(workspace_db) -> None:
+    operator, admin, environment, instance, _ = _seed(workspace_db)
+    now = utcnow()
+    with workspace_db() as session:
+        lease = WorkspaceLease(
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.RELEASED,
+            reason="兼容诊断",
+            started_at=now - timedelta(hours=2),
+            expected_end_at=now - timedelta(hours=1),
+            released_at=now - timedelta(hours=1),
+            release_reason="legacy",
+        )
+        session.add(lease)
+        session.flush()
+        session.execute(text("PRAGMA ignore_check_constraints = ON"))
+        session.execute(
+            text("UPDATE workspace_leases SET status = :status WHERE id = :id"),
+            {"status": "FUTURE_STATE", "id": lease.id.bytes},
+        )
+        session.commit()
+
+    with _client(workspace_db, user=operator, admin=admin) as client:
+        current = client.get("/api/v1/leases/mine", params={"scope": "current"})
+        history = client.get("/api/v1/leases/mine", params={"scope": "history"})
+        all_leases = client.get("/api/v1/leases/mine", params={"scope": "all"})
+
+    assert current.status_code == 200
+    assert current.json()["total"] == 0
+    assert history.status_code == 200
+    assert history.json()["total"] == 1
+    assert history.json()["items"][0]["status"] == "UNKNOWN"
+    assert all_leases.status_code == 200
+    assert all_leases.json()["total"] == 1
+    assert all_leases.json()["items"][0]["status"] == "UNKNOWN"
+
+
+def test_unknown_lease_status_response_maps_to_conservative_diagnostic() -> None:
+    from types import SimpleNamespace
+
+    now = utcnow()
+    response = _lease_response(
+        SimpleNamespace(
+            id=uuid.uuid4(),
+            workspace_instance_id=uuid.uuid4(),
+            remote_environment_id=uuid.uuid4(),
+            user_id=uuid.uuid4(),
+            status="FUTURE_STATE",
+            reason=None,
+            ticket_no=None,
+            started_at=now,
+            expected_end_at=now + timedelta(hours=1),
+            last_activity_at=None,
+            released_at=None,
+            release_reason=None,
+            disconnect_requested_at=None,
+            version=1,
+            file_upload_enabled=False,
+            file_download_enabled=False,
+            remote_environment=None,
+            workspace_instance=None,
+        )
+    )
+
+    assert response.status == "UNKNOWN"
 
 
 def test_dedicated_expired_snapshot_is_refreshed_before_acquisition(workspace_db) -> None:

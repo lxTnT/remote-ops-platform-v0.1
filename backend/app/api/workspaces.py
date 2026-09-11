@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import secrets
 from datetime import date, datetime, time, timedelta, timezone
+from types import SimpleNamespace
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Query, Request, Response
 from pydantic import ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import func, select
+from sqlalchemy import String, cast, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -121,6 +122,19 @@ CURRENT_LEASE_STATUSES = (
 HISTORY_LEASE_STATUSES = tuple(
     status for status in WorkspaceLeaseStatus if status not in CURRENT_LEASE_STATUSES
 )
+KNOWN_LEASE_STATUS_VALUES = frozenset(status.value for status in WorkspaceLeaseStatus)
+
+
+def _utc_day_start(day: date) -> datetime:
+    """Return a naive UTC boundary for the MySQL DATETIME lease columns."""
+
+    return datetime.combine(day, time.min)
+
+
+def _utc_day_end(day: date) -> datetime:
+    """Return the inclusive naive UTC end for a date filter."""
+
+    return datetime.combine(day, time.max)
 
 
 def _normalize_optional_config(value: Any) -> Any:
@@ -376,7 +390,10 @@ class WorkspaceLeaseResponse(ApiModel):
     workspace_instance_id: UUID
     remote_environment_id: UUID
     user_id: UUID
-    status: WorkspaceLeaseStatus
+    # Read-only status projection. Persistence remains constrained to the
+    # WorkspaceLeaseStatus enum, but a legacy/imported value must still be
+    # visible as a diagnostic instead of taking down the whole list endpoint.
+    status: str
     reason: str | None
     ticket_no: str | None
     started_at: datetime
@@ -615,25 +632,34 @@ def _pool_response(session: Session, pool: WorkspacePool) -> WorkspacePoolRespon
     )
 
 
+def _safe_lease_status(value: object) -> str:
+    normalized = value.value if isinstance(value, WorkspaceLeaseStatus) else value
+    if isinstance(normalized, str) and normalized in KNOWN_LEASE_STATUS_VALUES:
+        return normalized
+    return "UNKNOWN"
+
+
 def _lease_response(lease: WorkspaceLease) -> WorkspaceLeaseResponse:
     upload = bool(lease.file_upload_enabled)
     download = bool(lease.file_download_enabled)
     label = derive_policy_label(upload, download)
+    values = WorkspaceLeaseResponse.model_validate(lease).model_dump(
+        exclude={
+            "hospital_name",
+            "environment_name",
+            "workspace_name",
+            "workspace_policy",
+            "file_upload_enabled",
+            "file_download_enabled",
+            "file_transfer_label",
+            "file_transfer_available",
+            "file_transfer_reason_code",
+            "file_transfer_drive_path",
+        }
+    )
+    values["status"] = _safe_lease_status(getattr(lease, "status", None))
     return WorkspaceLeaseResponse(
-        **WorkspaceLeaseResponse.model_validate(lease).model_dump(
-            exclude={
-                "hospital_name",
-                "environment_name",
-                "workspace_name",
-                "workspace_policy",
-                "file_upload_enabled",
-                "file_download_enabled",
-                "file_transfer_label",
-                "file_transfer_available",
-                "file_transfer_reason_code",
-                "file_transfer_drive_path",
-            }
-        ),
+        **values,
         hospital_name=(
             lease.remote_environment.hospital.name
             if lease.remote_environment is not None
@@ -660,6 +686,99 @@ def _lease_response(lease: WorkspaceLease) -> WorkspaceLeaseResponse:
             str(policy_path_for_lease(lease)) if label != "NO_FILE" else None
         ),
     )
+
+
+def _lease_read_projections(
+    session: Session,
+    *,
+    filters: list[Any],
+    order_by: tuple[Any, ...],
+    offset: int,
+    limit: int,
+) -> list[SimpleNamespace]:
+    """Read leases without invoking SQLAlchemy's strict enum result parser.
+
+    This is a read-only compatibility path for legacy/imported rows whose
+    status is outside the current state-machine enum. It keeps the normal
+    predicates and pagination, and maps the status to ``UNKNOWN`` later. It
+    does not make unknown values writable or alter the lease state machine.
+    """
+
+    table = WorkspaceLease.__table__
+    rows = (
+        session.execute(
+            select(
+                table.c.id,
+                table.c.workspace_instance_id,
+                table.c.remote_environment_id,
+                table.c.user_id,
+                cast(table.c.status, String).label("status"),
+                table.c.reason,
+                table.c.ticket_no,
+                table.c.started_at,
+                table.c.expected_end_at,
+                table.c.last_activity_at,
+                table.c.released_at,
+                table.c.release_reason,
+                table.c.disconnect_requested_at,
+                table.c.version,
+                table.c.file_upload_enabled,
+                table.c.file_download_enabled,
+                table.c.transfer_directory_name,
+                table.c.updated_at,
+            )
+            .where(*filters)
+            .order_by(*order_by)
+            .offset(offset)
+            .limit(limit)
+        )
+        .mappings()
+        .all()
+    )
+    if not rows:
+        return []
+
+    environment_ids = {row["remote_environment_id"] for row in rows}
+    instance_ids = {row["workspace_instance_id"] for row in rows}
+    environments = {
+        environment.id: environment
+        for environment in session.scalars(
+            select(RemoteEnvironment)
+            .options(selectinload(RemoteEnvironment.hospital))
+            .where(RemoteEnvironment.id.in_(environment_ids))
+        ).all()
+    }
+    instances = {
+        instance.id: instance
+        for instance in session.scalars(
+            select(WorkspaceInstance).where(WorkspaceInstance.id.in_(instance_ids))
+        ).all()
+    }
+    return [
+        SimpleNamespace(
+            id=row["id"],
+            workspace_instance_id=row["workspace_instance_id"],
+            remote_environment_id=row["remote_environment_id"],
+            user_id=row["user_id"],
+            status=row["status"],
+            reason=row["reason"],
+            ticket_no=row["ticket_no"],
+            started_at=row["started_at"],
+            expected_end_at=row["expected_end_at"],
+            last_activity_at=row["last_activity_at"],
+            released_at=row["released_at"],
+            release_reason=row["release_reason"],
+            disconnect_requested_at=row["disconnect_requested_at"],
+            version=row["version"],
+            file_upload_enabled=bool(row["file_upload_enabled"]),
+            file_download_enabled=bool(row["file_download_enabled"]),
+            transfer_directory_name=row["transfer_directory_name"],
+            updated_at=row["updated_at"],
+            remote_environment=environments.get(row["remote_environment_id"]),
+            workspace_instance=instances.get(row["workspace_instance_id"]),
+        )
+        for row in rows
+    ]
 
 
 def _launch_response(result: GuacamoleLaunchResult) -> GuacamoleLaunchResponse:
@@ -1252,18 +1371,17 @@ def list_my_leases(
     if status is not None:
         filters.append(WorkspaceLease.status == status)
     if ended_from is not None:
-        filters.append(
-            WorkspaceLease.released_at
-            >= datetime.combine(ended_from, time.min, tzinfo=timezone.utc)
-        )
+        filters.append(WorkspaceLease.released_at >= _utc_day_start(ended_from))
     if ended_to is not None:
-        ended_to_exclusive = datetime.combine(
-            ended_to + timedelta(days=1), time.min, tzinfo=timezone.utc
-        )
-        filters.append(WorkspaceLease.released_at < ended_to_exclusive)
-    total = session.scalar(
-        select(func.count(WorkspaceLease.id)).where(*filters)
-    )
+        if ended_to == date.max:
+            # date.max has no representable following day; use its inclusive
+            # end instead of overflowing while preserving the full-day range.
+            filters.append(WorkspaceLease.released_at <= _utc_day_end(ended_to))
+        else:
+            filters.append(
+                WorkspaceLease.released_at < _utc_day_start(ended_to + timedelta(days=1))
+            )
+    total = session.scalar(select(func.count(WorkspaceLease.id)).where(*filters))
     if scope == "history":
         order_by = (
             func.coalesce(WorkspaceLease.released_at, WorkspaceLease.started_at).desc(),
@@ -1271,7 +1389,7 @@ def list_my_leases(
         )
     else:
         order_by = (WorkspaceLease.started_at.desc(), WorkspaceLease.id.desc())
-    leases = session.scalars(
+    lease_query = (
         select(WorkspaceLease)
         .options(
             selectinload(WorkspaceLease.remote_environment).selectinload(
@@ -1283,7 +1401,21 @@ def list_my_leases(
         .order_by(*order_by)
         .offset(offset)
         .limit(limit)
-    ).all()
+    )
+    try:
+        leases: list[Any] = list(session.scalars(lease_query).all())
+    except LookupError:
+        # SQLAlchemy's SAEnum raises while materializing an unknown persisted
+        # value. Retry through the casted read-only projection so current /
+        # history / all retain the same count and pagination contract.
+        session.rollback()
+        leases = _lease_read_projections(
+            session,
+            filters=filters,
+            order_by=order_by,
+            offset=offset,
+            limit=limit,
+        )
     return WorkspaceLeaseListResponse(
         items=[_lease_response(lease) for lease in leases],
         offset=offset,

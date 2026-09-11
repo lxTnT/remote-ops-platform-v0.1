@@ -43,6 +43,7 @@ export type WorkspaceLeaseStatus =
   | 'RELEASED'
   | 'EXPIRED'
   | 'FORCE_RELEASED'
+export type WorkspaceLeaseDisplayStatus = WorkspaceLeaseStatus | 'UNKNOWN'
 export type LeaseScope = 'current' | 'history' | 'all'
 export interface LeaseListFilters {
   status?: WorkspaceLeaseStatus
@@ -257,7 +258,7 @@ export interface WorkspaceLease {
   workspace_instance_id: string
   remote_environment_id: string
   user_id: string
-  status: WorkspaceLeaseStatus
+  status: WorkspaceLeaseDisplayStatus
   reason: string | null
   ticket_no: string | null
   started_at: string

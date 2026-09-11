@@ -397,6 +397,14 @@ describe('HospitalDetail', () => {
     expect(summary.text()).toContain('你正在使用')
     expect(summary.text()).toContain('预计结束（仅供参考）')
     expect(summary.text()).toContain('RDP 已连接')
+    expect(
+      summary
+        .get('[data-testid="self-occupancy-sessions-link"]')
+        .attributes('href'),
+    ).toBe('/sessions')
+    expect(
+      summary.get('[data-testid="self-occupancy-sessions-link"]').text(),
+    ).toBe('查看我的会话')
     expect(summary.text()).not.toContain('lease-redacted')
     expect(summary.text()).not.toContain('user-redacted')
     expect(summary.text()).not.toContain('opaque-connection-detail')
