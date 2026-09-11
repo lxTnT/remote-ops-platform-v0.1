@@ -4,6 +4,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import type {
   ApiFreshness,
   CurrentUser,
+  LeaseListFilters,
   LeaseScope,
   PlatformApi,
   WorkspaceLease,
@@ -32,6 +33,11 @@ const props = defineProps<{
 
 const leases = ref<WorkspaceLease[]>([])
 const scope = ref<LeaseScope>('current')
+type HistoryLeaseStatus = 'RELEASED' | 'EXPIRED' | 'FORCE_RELEASED'
+const historyStatus = ref<HistoryLeaseStatus | ''>('')
+const historyFrom = ref('')
+const historyTo = ref('')
+const historyFilterError = ref('')
 const pageSize = 20
 const offset = ref(0)
 const total = ref(0)
@@ -56,6 +62,24 @@ const freshnessReceivedAt = ref<number | null>(null)
 let mutationRevision = 0
 let activeLoadCount = 0
 let latestLoadSequence = 0
+
+const historyHasFilters = computed(
+  () => Boolean(historyStatus.value || historyFrom.value || historyTo.value),
+)
+const historyDateRangeInvalid = computed(
+  () =>
+    Boolean(historyFrom.value && historyTo.value) &&
+    historyFrom.value > historyTo.value,
+)
+
+function historyFiltersSnapshot(): LeaseListFilters | undefined {
+  if (scope.value !== 'history') return undefined
+  const filters: LeaseListFilters = {}
+  if (historyStatus.value) filters.status = historyStatus.value
+  if (historyFrom.value) filters.ended_from = historyFrom.value
+  if (historyTo.value) filters.ended_to = historyTo.value
+  return Object.keys(filters).length > 0 ? filters : undefined
+}
 
 const hasActiveLeases = computed(() =>
   leases.value.some((lease) =>
@@ -209,6 +233,8 @@ async function load(
   source: 'manual' | 'auto' = 'manual',
   allowConcurrent = false,
   requestedScope: LeaseScope = scope.value,
+  requestedFilters: LeaseListFilters | undefined =
+    requestedScope === scope.value ? historyFiltersSnapshot() : undefined,
 ): Promise<boolean> {
   if (requestInFlight.value && !allowConcurrent) return false
   void source
@@ -221,11 +247,14 @@ async function load(
   else refreshing.value = true
   errorMessage.value = ''
   try {
-    const page = await props.api.listMyLeases(
-      requestedOffset,
-      pageSize,
-      requestedScope,
-    )
+    const page = requestedFilters
+      ? await props.api.listMyLeases(
+          requestedOffset,
+          pageSize,
+          requestedScope,
+          requestedFilters,
+        )
+      : await props.api.listMyLeases(requestedOffset, pageSize, requestedScope)
     if (
       requestId !== latestLoadSequence ||
       requestRevision !== mutationRevision
@@ -239,7 +268,7 @@ async function load(
     ) {
       const lastOffset = Math.floor((page.total - 1) / pageSize) * pageSize
       if (lastOffset !== requestedOffset) {
-        return load(lastOffset, source, true, requestedScope)
+        return load(lastOffset, source, true, requestedScope, requestedFilters)
       }
     }
     updateLifecycleNotice(leases.value, page.items)
@@ -296,7 +325,35 @@ function changeScope(nextScope: LeaseScope): void {
   offset.value = 0
   actionError.value = ''
   actionNotice.value = ''
-  void load(0, 'manual', true, nextScope)
+  historyFilterError.value = ''
+  void load(
+    0,
+    'manual',
+    true,
+    nextScope,
+    nextScope === 'history' ? historyFiltersSnapshot() : undefined,
+  )
+}
+
+function applyHistoryFilters(): void {
+  if (scope.value !== 'history') return
+  latestLoadSequence += 1
+  offset.value = 0
+  actionError.value = ''
+  actionNotice.value = ''
+  if (historyDateRangeInvalid.value) {
+    historyFilterError.value = '结束日期范围无效：起始日期不能晚于结束日期。'
+    return
+  }
+  historyFilterError.value = ''
+  void load(0, 'manual', true, 'history', historyFiltersSnapshot())
+}
+
+function clearHistoryFilters(): void {
+  historyStatus.value = ''
+  historyFrom.value = ''
+  historyTo.value = ''
+  applyHistoryFilters()
 }
 
 function setWorking(leaseId: string, value: boolean) {
@@ -614,6 +671,68 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
+    <form
+      v-if="scope === 'history'"
+      class="session-history-filters"
+      data-testid="history-filters"
+      @submit.prevent="applyHistoryFilters"
+    >
+      <label>
+        <span>终态</span>
+        <select v-model="historyStatus" data-testid="history-status-filter">
+          <option value="">全部终态</option>
+          <option value="RELEASED">已释放</option>
+          <option value="EXPIRED">已过期</option>
+          <option value="FORCE_RELEASED">已被管理员释放</option>
+        </select>
+      </label>
+      <label>
+        <span>实际结束时间从</span>
+        <input
+          v-model="historyFrom"
+          type="date"
+          data-testid="history-from-filter"
+        >
+      </label>
+      <label>
+        <span>实际结束时间至</span>
+        <input
+          v-model="historyTo"
+          type="date"
+          data-testid="history-to-filter"
+        >
+      </label>
+      <div class="session-history-filter-actions">
+        <button
+          class="primary-button compact-button"
+          type="submit"
+          data-testid="history-apply-filters"
+        >
+          筛选
+        </button>
+        <button
+          class="secondary-button compact-button"
+          type="button"
+          :disabled="!historyHasFilters && !historyFilterError"
+          data-testid="history-clear-filters"
+          @click="clearHistoryFilters"
+        >
+          清空
+        </button>
+      </div>
+      <p class="source-state session-history-filter-help">
+        日期按 UTC 日历日筛选实际结束时间；缺少实际结束时间的记录仅在未设置日期时显示。
+      </p>
+      <p
+        v-if="historyFilterError"
+        class="form-error"
+        role="alert"
+        data-testid="history-filter-error"
+      >
+        {{ historyFilterError }}
+      </p>
+    </form>
+
     <StatePanel
       v-if="state === 'loading'"
       :title="scope === 'current' ? '正在读取当前会话' : '正在读取历史记录'"
@@ -632,11 +751,19 @@ onBeforeUnmount(() => {
     />
     <StatePanel
       v-else-if="leases.length === 0"
-      :title="scope === 'current' ? '暂无当前会话' : '暂无历史记录'"
+      :title="
+        scope === 'current'
+          ? '暂无当前会话'
+          : historyHasFilters
+            ? '没有符合条件的历史记录'
+            : '暂无历史记录'
+      "
       :message="
         scope === 'current'
           ? '从医院详情选择一个已启用的远程环境，即可申请工作空间。'
-          : '完成一次工作空间使用后，终态记录会显示在这里。'
+          : historyHasFilters
+            ? '请调整终态或实际结束日期后重试。'
+            : '完成一次工作空间使用后，终态记录会显示在这里。'
       "
     />
     <div

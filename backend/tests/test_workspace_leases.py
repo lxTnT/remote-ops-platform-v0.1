@@ -687,6 +687,99 @@ def test_my_leases_scope_filters_before_count_and_pagination(workspace_db) -> No
     assert invalid.status_code == 422
 
 
+def test_my_leases_history_status_and_utc_end_date_filters(workspace_db) -> None:
+    operator, admin, environment, instance, _ = _seed(workspace_db)
+    now = utcnow()
+    with workspace_db() as session:
+        session.add_all(
+            [
+                WorkspaceLease(
+                    workspace_instance_id=instance.id,
+                    remote_environment_id=environment.id,
+                    user_id=operator.id,
+                    status=WorkspaceLeaseStatus.RELEASED,
+                    reason="近期释放",
+                    started_at=now - timedelta(hours=3),
+                    expected_end_at=now - timedelta(hours=2),
+                    released_at=now - timedelta(hours=2),
+                    release_reason="completed",
+                ),
+                WorkspaceLease(
+                    workspace_instance_id=instance.id,
+                    remote_environment_id=environment.id,
+                    user_id=operator.id,
+                    status=WorkspaceLeaseStatus.RELEASED,
+                    reason="较早释放",
+                    started_at=now - timedelta(days=5, hours=3),
+                    expected_end_at=now - timedelta(days=5, hours=2),
+                    released_at=now - timedelta(days=5, hours=2),
+                    release_reason="completed",
+                ),
+                WorkspaceLease(
+                    workspace_instance_id=instance.id,
+                    remote_environment_id=environment.id,
+                    user_id=operator.id,
+                    status=WorkspaceLeaseStatus.FORCE_RELEASED,
+                    reason="缺少实际结束时间",
+                    started_at=now - timedelta(days=1),
+                    expected_end_at=now - timedelta(hours=20),
+                    released_at=None,
+                    release_reason="operator_recovery",
+                ),
+            ]
+        )
+        session.commit()
+
+    recent_from = (now - timedelta(days=1)).date().isoformat()
+    recent_to = now.date().isoformat()
+    with _client(workspace_db, user=operator, admin=admin) as client:
+        history = client.get(
+            "/api/v1/leases/mine", params={"scope": "history", "limit": 20}
+        )
+        released = client.get(
+            "/api/v1/leases/mine",
+            params={"scope": "history", "status": "RELEASED", "limit": 20},
+        )
+        recent = client.get(
+            "/api/v1/leases/mine",
+            params={
+                "scope": "history",
+                "status": "RELEASED",
+                "ended_from": recent_from,
+                "ended_to": recent_to,
+                "limit": 20,
+            },
+        )
+        reversed_dates = client.get(
+            "/api/v1/leases/mine",
+            params={
+                "scope": "history",
+                "ended_from": recent_to,
+                "ended_to": recent_from,
+            },
+        )
+        current_terminal = client.get(
+            "/api/v1/leases/mine",
+            params={"scope": "current", "status": "RELEASED"},
+        )
+        history_current = client.get(
+            "/api/v1/leases/mine",
+            params={"scope": "history", "status": "IN_USE"},
+        )
+
+    assert history.status_code == 200
+    assert history.json()["total"] == 3
+    assert released.status_code == 200
+    assert released.json()["total"] == 2
+    assert recent.status_code == 200
+    assert recent.json()["total"] == 1
+    assert recent.json()["items"][0]["reason"] == "近期释放"
+    assert reversed_dates.status_code == 422
+    assert reversed_dates.json()["error"]["code"] == "INVALID_LEASE_FILTER"
+    assert current_terminal.status_code == 422
+    assert history_current.status_code == 422
+
+
 def test_dedicated_expired_snapshot_is_refreshed_before_acquisition(workspace_db) -> None:
     operator, admin, environment, instance, _ = _seed(workspace_db)
     with workspace_db() as session:

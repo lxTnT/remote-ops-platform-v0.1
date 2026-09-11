@@ -536,6 +536,179 @@ describe('MySessions', () => {
     expect(wrapper.text()).not.toContain('到期自动断开')
   })
 
+  it('sends history status and UTC end-date filters, then clears them from page one', async () => {
+    const historicalLease = {
+      ...activeLease,
+      id: 'lease-redacted-filtered-history',
+      status: 'RELEASED' as const,
+      released_at: '2026-08-11T06:00:00Z',
+    }
+    const listMyLeases = vi
+      .fn()
+      .mockResolvedValueOnce({
+        items: [activeLease],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      })
+      .mockResolvedValueOnce({
+        items: [historicalLease],
+        offset: 20,
+        limit: 20,
+        total: 21,
+      })
+      .mockResolvedValueOnce({
+        items: [historicalLease],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      })
+      .mockResolvedValueOnce({
+        items: [historicalLease],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      })
+    const wrapper = mount(MySessions, {
+      props: { api: apiWith({ listMyLeases }), user: operator },
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="scope-history"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="history-status-filter"]').setValue('RELEASED')
+    await wrapper.get('[data-testid="history-from-filter"]').setValue('2026-08-01')
+    await wrapper.get('[data-testid="history-to-filter"]').setValue('2026-08-31')
+    await wrapper.get('[data-testid="history-filters"]').trigger('submit')
+    await flushPromises()
+
+    expect(listMyLeases).toHaveBeenNthCalledWith(
+      3,
+      0,
+      20,
+      'history',
+      { status: 'RELEASED', ended_from: '2026-08-01', ended_to: '2026-08-31' },
+    )
+    expect(wrapper.text()).toContain('共 1 条')
+
+    await wrapper.get('[data-testid="history-clear-filters"]').trigger('click')
+    await flushPromises()
+    expect(listMyLeases).toHaveBeenNthCalledWith(4, 0, 20, 'history')
+    expect(wrapper.get('[data-testid="history-status-filter"]').element).toHaveProperty(
+      'value',
+      '',
+    )
+    expect(wrapper.get('[data-testid="history-from-filter"]').element).toHaveProperty(
+      'value',
+      '',
+    )
+    expect(wrapper.get('[data-testid="history-to-filter"]').element).toHaveProperty(
+      'value',
+      '',
+    )
+  })
+
+  it('rejects an inverted history date range before requesting and shows empty results', async () => {
+    const listMyLeases = vi
+      .fn()
+      .mockResolvedValueOnce({
+        items: [activeLease],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      })
+      .mockResolvedValueOnce({ items: [], offset: 0, limit: 20, total: 0 })
+    const wrapper = mount(MySessions, {
+      props: { api: apiWith({ listMyLeases }), user: operator },
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="scope-history"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('暂无历史记录')
+
+    await wrapper.get('[data-testid="history-from-filter"]').setValue('2026-08-31')
+    await wrapper.get('[data-testid="history-to-filter"]').setValue('2026-08-01')
+    await wrapper.get('[data-testid="history-filters"]').trigger('submit')
+    await flushPromises()
+
+    expect(listMyLeases).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[data-testid="history-filter-error"]').text()).toContain(
+      '起始日期不能晚于结束日期',
+    )
+    expect(
+      wrapper
+        .get('[data-testid="history-clear-filters"]')
+        .attributes('disabled'),
+    ).toBeUndefined()
+  })
+
+  it('keeps a cleared history filter from being overwritten by an older response', async () => {
+    let resolveFiltered: ((value: WorkspaceLeasePage) => void) | undefined
+    const filteredPage = new Promise<WorkspaceLeasePage>((resolve) => {
+      resolveFiltered = resolve
+    })
+    const clearedLease = {
+      ...activeLease,
+      id: 'lease-redacted-cleared-filter',
+      hospital_name: '清空筛选后的医院',
+      status: 'RELEASED' as const,
+      released_at: '2026-08-11T06:00:00Z',
+    }
+    const listMyLeases = vi
+      .fn()
+      .mockResolvedValueOnce({
+        items: [activeLease],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      })
+      .mockResolvedValueOnce({
+        items: [clearedLease],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      })
+      .mockReturnValueOnce(filteredPage)
+      .mockResolvedValueOnce({
+        items: [clearedLease],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      })
+    const wrapper = mount(MySessions, {
+      props: { api: apiWith({ listMyLeases }), user: operator },
+    })
+    await flushPromises()
+    await wrapper.get('[data-testid="scope-history"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="history-status-filter"]').setValue('RELEASED')
+    await wrapper.get('[data-testid="history-filters"]').trigger('submit')
+    await wrapper.get('[data-testid="history-clear-filters"]').trigger('click')
+    await flushPromises()
+
+    resolveFiltered?.({
+      items: [
+        {
+          ...clearedLease,
+          id: 'lease-redacted-stale-filter',
+          hospital_name: '过期筛选医院',
+        },
+      ],
+      offset: 0,
+      limit: 20,
+      total: 1,
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('清空筛选后的医院')
+    expect(wrapper.text()).not.toContain('过期筛选医院')
+    expect(listMyLeases).toHaveBeenNthCalledWith(3, 0, 20, 'history', {
+      status: 'RELEASED',
+    })
+    expect(listMyLeases).toHaveBeenNthCalledWith(4, 0, 20, 'history')
+  })
+
   it('lets the newest scope request win when tabs are switched quickly', async () => {
     let resolveHistory: ((value: WorkspaceLeasePage) => void) | undefined
     let resolveCurrent: ((value: WorkspaceLeasePage) => void) | undefined

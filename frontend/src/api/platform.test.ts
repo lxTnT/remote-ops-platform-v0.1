@@ -175,10 +175,14 @@ describe('platform API session handling', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
 
-    await platformApi.listMyLeases(20, 20, 'history')
+    await platformApi.listMyLeases(20, 20, 'history', {
+      status: 'RELEASED',
+      ended_from: '2026-08-01',
+      ended_to: '2026-08-31',
+    })
 
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
-      '/api/v1/leases/mine?offset=20&limit=20&scope=history',
+      '/api/v1/leases/mine?offset=20&limit=20&scope=history&status=RELEASED&ended_from=2026-08-01&ended_to=2026-08-31',
     )
   })
 

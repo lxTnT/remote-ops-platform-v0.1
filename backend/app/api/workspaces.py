@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import secrets
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
@@ -117,6 +117,9 @@ CURRENT_LEASE_STATUSES = (
     WorkspaceLeaseStatus.IN_USE,
     WorkspaceLeaseStatus.DISCONNECTED,
     WorkspaceLeaseStatus.RELEASING,
+)
+HISTORY_LEASE_STATUSES = tuple(
+    status for status in WorkspaceLeaseStatus if status not in CURRENT_LEASE_STATUSES
 )
 
 
@@ -1205,19 +1208,59 @@ def list_my_leases(
     offset: int = Query(default=0, ge=0, le=100_000),
     limit: int = Query(default=50, ge=1, le=100),
     scope: Literal["current", "history", "all"] | None = Query(default=None),
+    status: Annotated[WorkspaceLeaseStatus | None, Query()] = None,
+    ended_from: Annotated[date | None, Query()] = None,
+    ended_to: Annotated[date | None, Query()] = None,
 ) -> WorkspaceLeaseListResponse:
     """List the caller's leases with an optional server-side lifecycle scope.
 
     ``scope`` is optional so older clients retain the historical all-leases
     response.  New clients must request ``current`` or ``history`` explicitly;
-    the count is calculated from the scoped query before pagination.
+    the count is calculated from the scoped query before pagination.  History
+    date filters use ``released_at`` in UTC: the lower date is inclusive and
+    the upper date includes the full UTC calendar day.  A terminal record with
+    no actual end time remains visible without a date filter but cannot match
+    a date range.
     """
+
+    if ended_from is not None and ended_to is not None and ended_from > ended_to:
+        raise AppError(
+            "INVALID_LEASE_FILTER",
+            "ended_from must not be later than ended_to",
+            status_code=422,
+        )
+    if scope == "current" and (
+        status in HISTORY_LEASE_STATUSES or ended_from is not None or ended_to is not None
+    ):
+        raise AppError(
+            "INVALID_LEASE_FILTER",
+            "current scope only accepts current lease statuses and no ended date range",
+            status_code=422,
+        )
+    if scope == "history" and status in CURRENT_LEASE_STATUSES:
+        raise AppError(
+            "INVALID_LEASE_FILTER",
+            "history scope only accepts terminal lease statuses",
+            status_code=422,
+        )
 
     filters = [WorkspaceLease.user_id == user.id]
     if scope == "current":
         filters.append(WorkspaceLease.status.in_(CURRENT_LEASE_STATUSES))
     elif scope == "history":
         filters.append(WorkspaceLease.status.not_in(CURRENT_LEASE_STATUSES))
+    if status is not None:
+        filters.append(WorkspaceLease.status == status)
+    if ended_from is not None:
+        filters.append(
+            WorkspaceLease.released_at
+            >= datetime.combine(ended_from, time.min, tzinfo=timezone.utc)
+        )
+    if ended_to is not None:
+        ended_to_exclusive = datetime.combine(
+            ended_to + timedelta(days=1), time.min, tzinfo=timezone.utc
+        )
+        filters.append(WorkspaceLease.released_at < ended_to_exclusive)
     total = session.scalar(
         select(func.count(WorkspaceLease.id)).where(*filters)
     )
