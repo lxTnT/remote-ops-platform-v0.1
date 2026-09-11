@@ -595,6 +595,41 @@ h3 {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
 }
+.session-scope-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.session-scope-tabs .active-tab {
+  border-color: var(--fe-brand);
+  color: var(--fe-brand-strong);
+  background: var(--fe-surface-soft);
+}
+.occupancy-summary {
+  margin: 8px 0 0;
+  color: #496b72;
+  font-size: 0.78rem;
+}
+.session-history-table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--fe-border);
+  border-radius: 10px;
+  background: var(--fe-surface);
+}
+.session-history-table {
+  min-width: 640px;
+  font-size: 0.76rem;
+}
+.session-history-table th,
+.session-history-table td {
+  padding: 10px 9px;
+  vertical-align: top;
+}
+.session-history-table td {
+  white-space: normal;
+}
 .session-card {
   padding: 17px;
 }

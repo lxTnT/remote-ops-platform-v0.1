@@ -8,12 +8,14 @@ the Feishu sync module.
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+from collections.abc import Sequence
+from datetime import datetime, timezone
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import select
+from sqlalchemy import exists, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -27,7 +29,11 @@ from app.db.models import (
     Hospital,
     RemoteEnvironment,
     RemoteEnvironmentStatus,
+    RemoteSession,
     User,
+    WorkspaceLease,
+    WorkspaceLeaseSlot,
+    WorkspaceLeaseStatus,
     WorkspacePolicy,
     WorkspacePool,
 )
@@ -72,6 +78,22 @@ class RemoteEnvironmentEvaluationResponse(BaseModel):
     safe_member_count: int
 
 
+class WorkspaceOccupancyResponse(ApiModel):
+    """Minimal, visibility-scoped occupancy facts for a remote environment."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    state: Literal["AVAILABLE", "SELF", "OCCUPIED", "RELEASING", "CAPACITY", "UNKNOWN"]
+    display_name: str | None = None
+    is_self: bool = False
+    phase: str | None = None
+    started_at: datetime | None = None
+    expected_end_at: datetime | None = None
+    observed_at: datetime
+    capacity_total: int | None = None
+    capacity_available: int | None = None
+
+
 class RemoteEnvironmentResponse(BaseModel):
     """Safe response shape with no VPN, bastion, or credential value."""
 
@@ -97,6 +119,7 @@ class RemoteEnvironmentResponse(BaseModel):
     availability_message: str | None
     freshness: ApiFreshness
     evaluation: RemoteEnvironmentEvaluationResponse | None = None
+    occupancy: WorkspaceOccupancyResponse | None = None
 
 
 class RemoteEnvironmentListResponse(ApiModel):
@@ -229,12 +252,133 @@ def _availability_message(error_code: str | None) -> str | None:
     )
 
 
+CURRENT_OCCUPANCY_STATUSES = (
+    WorkspaceLeaseStatus.LEASED,
+    WorkspaceLeaseStatus.IN_USE,
+    WorkspaceLeaseStatus.DISCONNECTED,
+    WorkspaceLeaseStatus.RELEASING,
+)
+OCCUPANCY_PHASES = {
+    WorkspaceLeaseStatus.LEASED: "已分配",
+    WorkspaceLeaseStatus.IN_USE: "连接中",
+    WorkspaceLeaseStatus.DISCONNECTED: "已断开",
+    WorkspaceLeaseStatus.RELEASING: "释放处理中",
+}
+
+
+def build_occupancy_summaries(
+    session: Session,
+    environments: Sequence[RemoteEnvironment],
+    evaluations: dict[UUID, RemoteEnvironmentEvaluation],
+    *,
+    viewer_user_id: UUID,
+    observed_at: datetime | None = None,
+) -> dict[UUID, WorkspaceOccupancyResponse]:
+    """Build one bounded occupancy read for all visible environments.
+
+    Dedicated environments expose at most one redacted owner summary. Shared
+    pools expose capacity only. Lease/slot/active-session facts are queried as
+    a set; a conflicting dedicated result fails closed to ``UNKNOWN``.
+    """
+
+    if not environments:
+        return {}
+    environment_ids = tuple(environment.id for environment in environments)
+    active_session = exists(
+        select(RemoteSession.id).where(
+            RemoteSession.lease_id == WorkspaceLease.id,
+            RemoteSession.disconnected_at.is_(None),
+        )
+    )
+    active_slot = exists(
+        select(WorkspaceLeaseSlot.lease_id).where(
+            WorkspaceLeaseSlot.lease_id == WorkspaceLease.id,
+        )
+    )
+    rows = session.execute(
+        select(WorkspaceLease, User.name)
+        .join(User, User.id == WorkspaceLease.user_id)
+        .where(
+            WorkspaceLease.remote_environment_id.in_(environment_ids),
+            or_(
+                WorkspaceLease.status.in_(CURRENT_OCCUPANCY_STATUSES),
+                active_session,
+                active_slot,
+            ),
+        )
+        .order_by(
+            WorkspaceLease.remote_environment_id,
+            WorkspaceLease.started_at.desc(),
+            WorkspaceLease.id.desc(),
+        )
+    ).all()
+    by_environment: dict[UUID, list[tuple[WorkspaceLease, str | None]]] = {}
+    for lease, user_name in rows:
+        by_environment.setdefault(lease.remote_environment_id, []).append((lease, user_name))
+
+    observed = observed_at or datetime.now(timezone.utc)
+    result: dict[UUID, WorkspaceOccupancyResponse] = {}
+    for environment in environments:
+        evaluation = evaluations.get(environment.id)
+        environment_rows = by_environment.get(environment.id, [])
+        if environment.workspace_policy == WorkspacePolicy.POOL:
+            if evaluation is None:
+                result[environment.id] = WorkspaceOccupancyResponse(
+                    state="UNKNOWN", observed_at=observed
+                )
+            else:
+                result[environment.id] = WorkspaceOccupancyResponse(
+                    state="CAPACITY",
+                    phase="共享池容量摘要",
+                    observed_at=observed,
+                    capacity_total=len(evaluation.members),
+                    capacity_available=len(evaluation.safe_instance_ids),
+                )
+            continue
+
+        if len(environment_rows) != 1:
+            if not environment_rows and evaluation is not None and evaluation.requestable:
+                result[environment.id] = WorkspaceOccupancyResponse(
+                    state="AVAILABLE",
+                    phase="当前无人占用",
+                    observed_at=observed,
+                )
+            else:
+                result[environment.id] = WorkspaceOccupancyResponse(
+                    state="UNKNOWN", observed_at=observed
+                )
+            continue
+
+        lease, user_name = environment_rows[0]
+        if lease.status not in CURRENT_OCCUPANCY_STATUSES:
+            result[environment.id] = WorkspaceOccupancyResponse(
+                state="UNKNOWN", observed_at=observed
+            )
+            continue
+        is_self = lease.user_id == viewer_user_id
+        result[environment.id] = WorkspaceOccupancyResponse(
+            state=(
+                "RELEASING"
+                if lease.status == WorkspaceLeaseStatus.RELEASING
+                else ("SELF" if is_self else "OCCUPIED")
+            ),
+            display_name="你" if is_self else user_name,
+            is_self=is_self,
+            phase=OCCUPANCY_PHASES.get(lease.status, "状态待确认"),
+            started_at=lease.started_at,
+            expected_end_at=lease.expected_end_at,
+            observed_at=observed,
+        )
+    return result
+
+
 def remote_environment_response(
     environment: RemoteEnvironment,
     session: Session | None = None,
     *,
     include_evaluation: bool = False,
     evaluation: RemoteEnvironmentEvaluation | None = None,
+    occupancy: WorkspaceOccupancyResponse | None = None,
 ) -> RemoteEnvironmentResponse:
     if evaluation is None and session is not None:
         evaluation = evaluate_remote_environment(session, environment.id)
@@ -274,6 +418,7 @@ def remote_environment_response(
         availability_message=_availability_message(availability_error_code),
         freshness=api_freshness(environment.updated_at),
         evaluation=_evaluation_response(evaluation) if include_evaluation and evaluation else None,
+        occupancy=occupancy,
     )
 
 
@@ -424,12 +569,19 @@ def list_remote_environments(
     evaluations = evaluate_remote_environments(
         session, [environment.id for environment in environments]
     )
+    occupancies = build_occupancy_summaries(
+        session,
+        environments,
+        evaluations,
+        viewer_user_id=user.id,
+    )
     items = [
         remote_environment_response(
             environment,
             session,
             include_evaluation=user.role.value == "ADMIN",
             evaluation=evaluations[environment.id],
+            occupancy=occupancies.get(environment.id),
         )
         for environment in environments
     ]

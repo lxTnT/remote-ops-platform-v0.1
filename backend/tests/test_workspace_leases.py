@@ -614,8 +614,77 @@ def test_fixed_acquire_and_safe_instance_response(workspace_db) -> None:
 
     with workspace_db() as session:
         loaded = session.get(WorkspaceInstance, instance.id)
-        assert loaded is not None
-        assert loaded.status == WorkspaceInstanceStatus.LEASED
+    assert loaded is not None
+    assert loaded.status == WorkspaceInstanceStatus.LEASED
+
+
+def test_my_leases_scope_filters_before_count_and_pagination(workspace_db) -> None:
+    operator, admin, environment, instance, _ = _seed(workspace_db)
+    now = utcnow()
+    with workspace_db() as session:
+        session.add_all(
+            [
+                WorkspaceLease(
+                    workspace_instance_id=instance.id,
+                    remote_environment_id=environment.id,
+                    user_id=operator.id,
+                    status=WorkspaceLeaseStatus.IN_USE,
+                    reason="当前记录",
+                    started_at=now - timedelta(minutes=10),
+                    expected_end_at=now + timedelta(hours=1),
+                ),
+                WorkspaceLease(
+                    workspace_instance_id=instance.id,
+                    remote_environment_id=environment.id,
+                    user_id=operator.id,
+                    status=WorkspaceLeaseStatus.RELEASED,
+                    reason="历史记录一",
+                    started_at=now - timedelta(hours=3),
+                    expected_end_at=now - timedelta(hours=2),
+                    released_at=now - timedelta(hours=2),
+                    release_reason="completed",
+                ),
+                WorkspaceLease(
+                    workspace_instance_id=instance.id,
+                    remote_environment_id=environment.id,
+                    user_id=operator.id,
+                    status=WorkspaceLeaseStatus.EXPIRED,
+                    reason="历史记录二",
+                    started_at=now - timedelta(hours=5),
+                    expected_end_at=now - timedelta(hours=4),
+                    released_at=now - timedelta(hours=4),
+                    release_reason="expired",
+                ),
+            ]
+        )
+        session.commit()
+
+    with _client(workspace_db, user=operator, admin=admin) as client:
+        current = client.get(
+            "/api/v1/leases/mine", params={"scope": "current", "offset": 0, "limit": 1}
+        )
+        history = client.get(
+            "/api/v1/leases/mine", params={"scope": "history", "offset": 0, "limit": 1}
+        )
+        history_page = client.get(
+            "/api/v1/leases/mine", params={"scope": "history", "offset": 1, "limit": 1}
+        )
+        legacy = client.get("/api/v1/leases/mine", params={"offset": 0, "limit": 10})
+        invalid = client.get("/api/v1/leases/mine", params={"scope": "unexpected"})
+
+    assert current.status_code == 200
+    assert current.json()["total"] == 1
+    assert [item["status"] for item in current.json()["items"]] == ["IN_USE"]
+    assert history.status_code == 200
+    assert history.json()["total"] == 2
+    assert len(history.json()["items"]) == 1
+    assert history_page.status_code == 200
+    assert history_page.json()["total"] == 2
+    assert len(history_page.json()["items"]) == 1
+    assert history_page.json()["items"][0]["status"] == "EXPIRED"
+    assert legacy.status_code == 200
+    assert legacy.json()["total"] == 3
+    assert invalid.status_code == 422
 
 
 def test_dedicated_expired_snapshot_is_refreshed_before_acquisition(workspace_db) -> None:

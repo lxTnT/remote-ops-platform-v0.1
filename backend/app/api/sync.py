@@ -18,6 +18,7 @@ from app.api.dependencies import get_db
 from app.api.errors import AppError
 from app.api.remote_environments import (
     RemoteEnvironmentResponse,
+    build_occupancy_summaries,
     remote_environment_response,
     visible_environments,
 )
@@ -222,6 +223,12 @@ def get_hospital(
     evaluations = evaluate_remote_environments(
         session, [environment.id for environment in environments]
     )
+    occupancies = build_occupancy_summaries(
+        session,
+        environments,
+        evaluations,
+        viewer_user_id=user.id,
+    )
     base = _hospital_response(hospital, remote_status)
     return HospitalDetailResponse(
         **base.model_dump(),
@@ -231,6 +238,7 @@ def get_hospital(
                 session,
                 include_evaluation=user.role == UserRole.ADMIN,
                 evaluation=evaluations[environment.id],
+                occupancy=occupancies.get(environment.id),
             )
             for environment in environments
         ],

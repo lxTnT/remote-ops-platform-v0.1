@@ -43,13 +43,11 @@ export type WorkspaceLeaseStatus =
   | 'RELEASED'
   | 'EXPIRED'
   | 'FORCE_RELEASED'
+export type LeaseScope = 'current' | 'history' | 'all'
 export type GuacamoleLaunchStatus =
   'PENDING' | 'CONNECTED' | 'FAILED' | 'EXPIRED'
 export type FileTransferPolicyLabel =
-  | 'NO_FILE'
-  | 'UPLOAD_ONLY'
-  | 'DOWNLOAD_ONLY'
-  | 'BOTH'
+  'NO_FILE' | 'UPLOAD_ONLY' | 'DOWNLOAD_ONLY' | 'BOTH'
 
 export interface ApiFreshness {
   server_time: string
@@ -142,6 +140,20 @@ export interface RemoteEnvironment {
   availability_message?: string | null
   freshness?: ApiFreshness
   evaluation?: RemoteEnvironmentEvaluation | null
+  occupancy?: WorkspaceOccupancy | null
+}
+
+export interface WorkspaceOccupancy {
+  state:
+    'AVAILABLE' | 'SELF' | 'OCCUPIED' | 'RELEASING' | 'CAPACITY' | 'UNKNOWN'
+  display_name: string | null
+  is_self: boolean
+  phase: string | null
+  started_at: string | null
+  expected_end_at: string | null
+  observed_at: string
+  capacity_total: number | null
+  capacity_available: number | null
 }
 
 export interface WorkspaceResourceCheck {
@@ -545,7 +557,11 @@ export interface PlatformApi {
     environmentId: string,
     input: LeaseAcquireInput,
   ): Promise<WorkspaceLease>
-  listMyLeases(offset?: number, limit?: number): Promise<WorkspaceLeasePage>
+  listMyLeases(
+    offset?: number,
+    limit?: number,
+    scope?: LeaseScope,
+  ): Promise<WorkspaceLeasePage>
   renewLease(leaseId: string, input: LeaseRenewInput): Promise<WorkspaceLease>
   disconnectLease(
     leaseId: string,
@@ -755,9 +771,9 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
       { method: 'POST', body: JSON.stringify(input) },
     ),
 
-  listMyLeases: (offset = 0, limit = 50) =>
+  listMyLeases: (offset = 0, limit = 50, scope?: LeaseScope) =>
     request<WorkspaceLeasePage>(
-      pathWithQuery('/api/v1/leases/mine', { offset, limit }),
+      pathWithQuery('/api/v1/leases/mine', { offset, limit, scope }),
     ),
 
   renewLease: (leaseId, input) =>

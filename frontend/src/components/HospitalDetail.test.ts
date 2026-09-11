@@ -364,6 +364,44 @@ describe('HospitalDetail', () => {
     ).toBe('状态码：VM_EXTERNAL_STATUS_UNSAFE')
   })
 
+  it('renders a redacted occupancy summary for operators', async () => {
+    const getHospital = vi.fn().mockResolvedValue({
+      ...operatorHospital,
+      remote_environments: [
+        {
+          ...operatorHospital.remote_environments[0],
+          occupancy: {
+            state: 'SELF',
+            display_name: null,
+            is_self: true,
+            phase: 'RDP 已连接',
+            started_at: '2026-08-11T01:00:00Z',
+            expected_end_at: '2026-08-11T05:00:00Z',
+            observed_at: '2026-08-11T01:01:00Z',
+            capacity_total: null,
+            capacity_available: null,
+          },
+        },
+      ],
+    })
+    const wrapper = mount(HospitalDetail, {
+      props: {
+        api: apiWith(getHospital),
+        user: operator,
+        id: operatorHospital.id,
+      },
+    })
+    await flushPromises()
+
+    const summary = wrapper.get('[data-testid="environment-occupancy-summary"]')
+    expect(summary.text()).toContain('你正在使用')
+    expect(summary.text()).toContain('预计结束（仅供参考）')
+    expect(summary.text()).toContain('RDP 已连接')
+    expect(summary.text()).not.toContain('lease-redacted')
+    expect(summary.text()).not.toContain('user-redacted')
+    expect(summary.text()).not.toContain('opaque-connection-detail')
+  })
+
   it('opens the request modal when application-time refresh is required', async () => {
     const getHospital = vi.fn().mockResolvedValue({
       ...operatorHospital,

@@ -109,6 +109,16 @@ ADMIN_MANAGEABLE_INSTANCE_STATUSES = {
     WorkspaceInstanceStatus.ERROR,
 }
 
+# These are the lifecycle states that still represent a user-visible current
+# session.  Keep the filter in the API layer so totals and pages are computed
+# from the same predicate instead of filtering a fetched page in the browser.
+CURRENT_LEASE_STATUSES = (
+    WorkspaceLeaseStatus.LEASED,
+    WorkspaceLeaseStatus.IN_USE,
+    WorkspaceLeaseStatus.DISCONNECTED,
+    WorkspaceLeaseStatus.RELEASING,
+)
+
 
 def _normalize_optional_config(value: Any) -> Any:
     if not isinstance(value, str):
@@ -1194,10 +1204,30 @@ def list_my_leases(
     user: CurrentUser,
     offset: int = Query(default=0, ge=0, le=100_000),
     limit: int = Query(default=50, ge=1, le=100),
+    scope: Literal["current", "history", "all"] | None = Query(default=None),
 ) -> WorkspaceLeaseListResponse:
+    """List the caller's leases with an optional server-side lifecycle scope.
+
+    ``scope`` is optional so older clients retain the historical all-leases
+    response.  New clients must request ``current`` or ``history`` explicitly;
+    the count is calculated from the scoped query before pagination.
+    """
+
+    filters = [WorkspaceLease.user_id == user.id]
+    if scope == "current":
+        filters.append(WorkspaceLease.status.in_(CURRENT_LEASE_STATUSES))
+    elif scope == "history":
+        filters.append(WorkspaceLease.status.not_in(CURRENT_LEASE_STATUSES))
     total = session.scalar(
-        select(func.count(WorkspaceLease.id)).where(WorkspaceLease.user_id == user.id)
+        select(func.count(WorkspaceLease.id)).where(*filters)
     )
+    if scope == "history":
+        order_by = (
+            func.coalesce(WorkspaceLease.released_at, WorkspaceLease.started_at).desc(),
+            WorkspaceLease.id.desc(),
+        )
+    else:
+        order_by = (WorkspaceLease.started_at.desc(), WorkspaceLease.id.desc())
     leases = session.scalars(
         select(WorkspaceLease)
         .options(
@@ -1206,8 +1236,8 @@ def list_my_leases(
             ),
             selectinload(WorkspaceLease.workspace_instance),
         )
-        .where(WorkspaceLease.user_id == user.id)
-        .order_by(WorkspaceLease.started_at.desc(), WorkspaceLease.id)
+        .where(*filters)
+        .order_by(*order_by)
         .offset(offset)
         .limit(limit)
     ).all()

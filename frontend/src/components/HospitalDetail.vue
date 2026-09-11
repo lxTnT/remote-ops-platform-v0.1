@@ -622,6 +622,59 @@ onBeforeUnmount(() => {
                   状态码：{{ environment.availability_error_code }}
                 </span>
               </p>
+              <p
+                v-if="user.role !== 'ADMIN' && environment.occupancy"
+                class="muted occupancy-summary"
+                data-testid="environment-occupancy-summary"
+              >
+                <template v-if="environment.occupancy.state === 'SELF'">
+                  你正在使用{{
+                    environment.occupancy.phase
+                      ? ` · ${environment.occupancy.phase}`
+                      : ''
+                  }}
+                  <span v-if="environment.occupancy.expected_end_at">
+                    · 预计结束（仅供参考）：{{
+                      formatDate(environment.occupancy.expected_end_at)
+                    }}
+                  </span>
+                </template>
+                <template
+                  v-else-if="environment.occupancy.state === 'OCCUPIED'"
+                >
+                  {{ environment.occupancy.display_name || '其他用户' }}正在使用
+                  <span v-if="environment.occupancy.phase">
+                    · {{ environment.occupancy.phase }}</span
+                  >
+                  <span v-if="environment.occupancy.expected_end_at">
+                    · 预计结束（仅供参考）：{{
+                      formatDate(environment.occupancy.expected_end_at)
+                    }}
+                  </span>
+                </template>
+                <template
+                  v-else-if="environment.occupancy.state === 'RELEASING'"
+                >
+                  释放处理中
+                </template>
+                <template
+                  v-else-if="environment.occupancy.state === 'CAPACITY'"
+                >
+                  共享池可用成员：{{
+                    environment.occupancy.capacity_available ?? '未知'
+                  }}
+                  /
+                  {{
+                    environment.occupancy.capacity_total ?? '未知'
+                  }}（仅显示容量摘要）
+                </template>
+                <template
+                  v-else-if="environment.occupancy.state === 'AVAILABLE'"
+                >
+                  当前无人占用
+                </template>
+                <template v-else>占用状态待确认，请稍后刷新。</template>
+              </p>
               <dl class="compact-details">
                 <div>
                   <dt>VPN 厂商</dt>

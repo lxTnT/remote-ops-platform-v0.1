@@ -454,7 +454,7 @@ describe('MySessions', () => {
     await wrapper.get('button[aria-label="下一页"]').trigger('click')
     await flushPromises()
 
-    expect(listMyLeases).toHaveBeenNthCalledWith(2, 20, 20)
+    expect(listMyLeases).toHaveBeenNthCalledWith(2, 20, 20, 'current')
     expect(wrapper.text()).toContain('第二页医院')
   })
 
@@ -497,6 +497,98 @@ describe('MySessions', () => {
     })
     await flushPromises()
     expect(wrapper.text()).toContain('刷新状态')
+  })
+
+  it('requests current and history scopes from the server and labels actual end time', async () => {
+    const historicalLease = {
+      ...activeLease,
+      id: 'lease-redacted-history',
+      status: 'RELEASED' as const,
+      released_at: '2026-08-11T06:00:00Z',
+    }
+    const listMyLeases = vi
+      .fn()
+      .mockResolvedValueOnce({
+        items: [activeLease],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      })
+      .mockResolvedValueOnce({
+        items: [historicalLease],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      })
+    const wrapper = mount(MySessions, {
+      props: { api: apiWith({ listMyLeases }), user: operator },
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="scope-history"]').trigger('click')
+    await flushPromises()
+
+    expect(listMyLeases).toHaveBeenNthCalledWith(1, 0, 20, 'current')
+    expect(listMyLeases).toHaveBeenNthCalledWith(2, 0, 20, 'history')
+    expect(wrapper.find('[data-testid="history-table"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('实际结束')
+    expect(wrapper.text()).toContain('2026年8月11日')
+    expect(wrapper.text()).not.toContain('到期自动断开')
+  })
+
+  it('lets the newest scope request win when tabs are switched quickly', async () => {
+    let resolveHistory: ((value: WorkspaceLeasePage) => void) | undefined
+    let resolveCurrent: ((value: WorkspaceLeasePage) => void) | undefined
+    const historyPage = new Promise<WorkspaceLeasePage>((resolve) => {
+      resolveHistory = resolve
+    })
+    const currentPage = new Promise<WorkspaceLeasePage>((resolve) => {
+      resolveCurrent = resolve
+    })
+    const listMyLeases = vi
+      .fn()
+      .mockResolvedValueOnce({
+        items: [activeLease],
+        offset: 0,
+        limit: 20,
+        total: 1,
+      })
+      .mockReturnValueOnce(historyPage)
+      .mockReturnValueOnce(currentPage)
+    const wrapper = mount(MySessions, {
+      props: { api: apiWith({ listMyLeases }), user: operator },
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="scope-history"]').trigger('click')
+    await wrapper.get('[data-testid="scope-current"]').trigger('click')
+    resolveHistory?.({
+      items: [
+        {
+          ...activeLease,
+          id: 'lease-redacted-stale-history',
+          hospital_name: '历史医院',
+          status: 'RELEASED',
+          released_at: '2026-08-11T06:00:00Z',
+        },
+      ],
+      offset: 0,
+      limit: 20,
+      total: 1,
+    })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('历史医院')
+
+    resolveCurrent?.({
+      items: [activeLease],
+      offset: 0,
+      limit: 20,
+      total: 1,
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('脱敏医院')
+    expect(listMyLeases).toHaveBeenNthCalledWith(2, 0, 20, 'history')
+    expect(listMyLeases).toHaveBeenNthCalledWith(3, 0, 20, 'current')
   })
 
   it('automatically refreshes lifecycle state and updates stale disconnect notice', async () => {

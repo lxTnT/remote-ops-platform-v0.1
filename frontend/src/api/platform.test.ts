@@ -167,6 +167,21 @@ describe('platform API session handling', () => {
     )
   })
 
+  it('sends an explicit lease scope while preserving the legacy call shape', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ items: [], offset: 20, limit: 20, total: 0 }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await platformApi.listMyLeases(20, 20, 'history')
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      '/api/v1/leases/mine?offset=20&limit=20&scope=history',
+    )
+  })
+
   it('notifies the app when any child request receives an expired session', async () => {
     const sessionExpired = vi.fn()
     setSessionExpiredHandler(sessionExpired)

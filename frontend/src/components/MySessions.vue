@@ -4,6 +4,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import type {
   ApiFreshness,
   CurrentUser,
+  LeaseScope,
   PlatformApi,
   WorkspaceLease,
 } from '@/api/platform'
@@ -30,6 +31,7 @@ const props = defineProps<{
 }>()
 
 const leases = ref<WorkspaceLease[]>([])
+const scope = ref<LeaseScope>('current')
 const pageSize = 20
 const offset = ref(0)
 const total = ref(0)
@@ -86,6 +88,7 @@ function formatDate(value: string | null): string {
 }
 
 function duration(lease: WorkspaceLease): string {
+  if (scope.value === 'history' && !lease.released_at) return '暂无记录'
   const end = lease.released_at
     ? parseApiDateTime(lease.released_at)
     : new Date()
@@ -106,15 +109,17 @@ function statusLabel(lease: WorkspaceLease): string {
   if (lease.status === 'RELEASING' && lease.disconnect_requested_at) {
     return '释放中（等待断开）'
   }
-  return {
-    LEASED: '已占用',
-    IN_USE: '连接中',
-    DISCONNECTED: '已断开（可重连）',
-    RELEASING: '释放中',
-    RELEASED: '已释放',
-    EXPIRED: '已过期',
-    FORCE_RELEASED: '已被管理员释放',
-  }[lease.status]
+  return (
+    {
+      LEASED: '已占用',
+      IN_USE: '连接中',
+      DISCONNECTED: '已断开（可重连）',
+      RELEASING: '释放中',
+      RELEASED: '已释放',
+      EXPIRED: '已过期',
+      FORCE_RELEASED: '已被管理员释放',
+    }[lease.status] ?? '状态待确认'
+  )
 }
 
 function transferPolicyLabel(lease: WorkspaceLease): string {
@@ -126,7 +131,10 @@ function transferPolicyLabel(lease: WorkspaceLease): string {
       BOTH: '双向',
     }[lease.file_transfer_label]
   }
-  if (lease.file_upload_enabled === undefined || lease.file_download_enabled === undefined) {
+  if (
+    lease.file_upload_enabled === undefined ||
+    lease.file_download_enabled === undefined
+  ) {
     return '状态待确认'
   }
   if (lease.file_upload_enabled && lease.file_download_enabled) return '双向'
@@ -200,6 +208,7 @@ async function load(
   requestedOffset = offset.value,
   source: 'manual' | 'auto' = 'manual',
   allowConcurrent = false,
+  requestedScope: LeaseScope = scope.value,
 ): Promise<boolean> {
   if (requestInFlight.value && !allowConcurrent) return false
   void source
@@ -212,16 +221,30 @@ async function load(
   else refreshing.value = true
   errorMessage.value = ''
   try {
-    const page = await props.api.listMyLeases(requestedOffset, pageSize)
+    const page = await props.api.listMyLeases(
+      requestedOffset,
+      pageSize,
+      requestedScope,
+    )
     if (
       requestId !== latestLoadSequence ||
       requestRevision !== mutationRevision
     ) {
       return false
     }
+    if (
+      page.items.length === 0 &&
+      page.total > 0 &&
+      requestedOffset >= page.total
+    ) {
+      const lastOffset = Math.floor((page.total - 1) / pageSize) * pageSize
+      if (lastOffset !== requestedOffset) {
+        return load(lastOffset, source, true, requestedScope)
+      }
+    }
     updateLifecycleNotice(leases.value, page.items)
     leases.value = page.items
-    offset.value = page.offset
+    offset.value = page.total === 0 ? 0 : page.offset
     total.value = page.total
     freshness.value = page.freshness ?? null
     freshnessReceivedAt.value = freshness.value ? Date.now() : null
@@ -265,6 +288,15 @@ function changePage(nextOffset: number) {
   )
     return
   void load(nextOffset)
+}
+
+function changeScope(nextScope: LeaseScope): void {
+  if (scope.value === nextScope) return
+  scope.value = nextScope
+  offset.value = 0
+  actionError.value = ''
+  actionNotice.value = ''
+  void load(0, 'manual', true, nextScope)
 }
 
 function setWorking(leaseId: string, value: boolean) {
@@ -515,6 +547,30 @@ onBeforeUnmount(() => {
           管理，不会显示在页面或地址栏。
         </p>
       </div>
+      <div class="session-scope-tabs" role="tablist" aria-label="会话范围">
+        <button
+          class="secondary-button"
+          :class="{ 'active-tab': scope === 'current' }"
+          type="button"
+          role="tab"
+          data-testid="scope-current"
+          :aria-selected="scope === 'current'"
+          @click="changeScope('current')"
+        >
+          当前会话
+        </button>
+        <button
+          class="secondary-button"
+          :class="{ 'active-tab': scope === 'history' }"
+          type="button"
+          role="tab"
+          data-testid="scope-history"
+          :aria-selected="scope === 'history'"
+          @click="changeScope('history')"
+        >
+          历史记录
+        </button>
+      </div>
       <span v-if="hasActiveLeases" class="status-pill">存在活动会话</span>
       <button
         class="secondary-button"
@@ -560,8 +616,12 @@ onBeforeUnmount(() => {
 
     <StatePanel
       v-if="state === 'loading'"
-      title="正在读取我的会话"
-      message="正在读取当前账号的租约记录。"
+      :title="scope === 'current' ? '正在读取当前会话' : '正在读取历史记录'"
+      :message="
+        scope === 'current'
+          ? '正在读取当前账号的活动租约。'
+          : '正在读取当前账号的历史租约。'
+      "
     />
     <StatePanel
       v-else-if="state === 'error'"
@@ -572,9 +632,49 @@ onBeforeUnmount(() => {
     />
     <StatePanel
       v-else-if="leases.length === 0"
-      title="暂无会话"
-      message="从医院详情选择一个已启用的远程环境，即可申请工作空间。"
+      :title="scope === 'current' ? '暂无当前会话' : '暂无历史记录'"
+      :message="
+        scope === 'current'
+          ? '从医院详情选择一个已启用的远程环境，即可申请工作空间。'
+          : '完成一次工作空间使用后，终态记录会显示在这里。'
+      "
     />
+    <div
+      v-else-if="scope === 'history'"
+      class="session-history-table-wrap"
+      data-testid="history-table-wrap"
+    >
+      <table class="session-history-table" data-testid="history-table">
+        <thead>
+          <tr>
+            <th scope="col">状态</th>
+            <th scope="col">环境</th>
+            <th scope="col">工作空间</th>
+            <th scope="col">开始时间</th>
+            <th scope="col">实际结束</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="lease in leases" :key="lease.id">
+            <td>
+              <span
+                :class="['status-pill', `status-${lease.status.toLowerCase()}`]"
+              >
+                {{ statusLabel(lease) }}
+              </span>
+              <span class="status-code">{{ lease.status }}</span>
+            </td>
+            <td>
+              {{ lease.hospital_name || '医院信息待同步' }} ·
+              {{ lease.environment_name || '远程环境' }}
+            </td>
+            <td>{{ lease.workspace_name || '工作空间' }}</td>
+            <td>{{ formatDate(lease.started_at) }}</td>
+            <td>{{ formatDate(lease.released_at) }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
     <div v-else class="session-list">
       <article
         v-for="lease in leases"
@@ -603,12 +703,16 @@ onBeforeUnmount(() => {
             <dt>开始时间</dt>
             <dd>{{ formatDate(lease.started_at) }}</dd>
           </div>
-          <div>
+          <div v-if="scope === 'current'">
             <dt>预计结束</dt>
             <dd>
               {{ formatDate(lease.expected_end_at) }}
               <span class="muted">（到期自动断开）</span>
             </dd>
+          </div>
+          <div v-else>
+            <dt>实际结束</dt>
+            <dd>{{ formatDate(lease.released_at) }}</dd>
           </div>
           <div v-if="lease.ticket_no">
             <dt>工单号</dt>
@@ -629,7 +733,7 @@ onBeforeUnmount(() => {
             </dd>
           </div>
         </dl>
-        <div class="session-actions">
+        <div v-if="scope === 'current'" class="session-actions">
           <button
             v-if="canEnter(lease)"
             class="primary-button"
@@ -684,13 +788,16 @@ onBeforeUnmount(() => {
           </button>
         </div>
         <p
-          v-if="lease.status === 'RELEASING'"
+          v-if="scope === 'current' && lease.status === 'RELEASING'"
           class="muted"
           data-testid="release-recovery-hint"
         >
           系统正在完成受控释放；如长时间未完成，请联系管理员处理。请勿重复申请同一工作空间。
         </p>
-        <div v-if="handoffLeaseIds.has(lease.id)" class="handoff-actions">
+        <div
+          v-if="scope === 'current' && handoffLeaseIds.has(lease.id)"
+          class="handoff-actions"
+        >
           <p class="muted" role="status">
             远程桌面已在新标签页打开；请切换到该标签页使用
             RDP，断开和释放仍在当前页面管理。

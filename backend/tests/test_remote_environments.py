@@ -115,6 +115,106 @@ def _payload(hospital_id: uuid.UUID, **overrides: object) -> dict[str, object]:
     return result
 
 
+def test_operator_occupancy_summary_is_redacted_and_pool_is_capacity_only(remote_context) -> None:
+    factory, hospital, operator, admin = remote_context
+    other = User(
+        id=uuid.uuid4(),
+        feishu_user_id="ou-redacted-other",
+        name="另一位运维",
+        role=UserRole.OPERATOR,
+    )
+    now = utcnow()
+    with factory() as session:
+        session.add(other)
+        dedicated = RemoteEnvironment(
+            hospital_id=hospital.id,
+            name="专属占用环境",
+            environment_type=EnvironmentType.PRODUCTION,
+            workspace_policy=WorkspacePolicy.DEDICATED,
+            status=RemoteEnvironmentStatus.ENABLED,
+        )
+        pool = WorkspacePool(
+            name="脱敏共享池",
+            compatibility_key="shared-compatibility",
+            enabled=True,
+        )
+        pooled = RemoteEnvironment(
+            hospital_id=hospital.id,
+            name="共享容量环境",
+            environment_type=EnvironmentType.TEST,
+            workspace_policy=WorkspacePolicy.POOL,
+            workspace_pool=pool,
+            status=RemoteEnvironmentStatus.ENABLED,
+        )
+        session.add_all([dedicated, pooled])
+        session.flush()
+        dedicated_instance = WorkspaceInstance(
+            dedicated_environment_id=dedicated.id,
+            proxmox_node="redacted-node",
+            proxmox_vm_id=3101,
+            vm_name="redacted-dedicated",
+            guacamole_connection_id="redacted-dedicated-connection",
+            status=WorkspaceInstanceStatus.LEASED,
+            proxmox_status=ProxmoxStatus.RUNNING,
+            proxmox_last_synced_at=now,
+        )
+        pooled_instance = WorkspaceInstance(
+            pool_id=pool.id,
+            proxmox_node="redacted-node",
+            proxmox_vm_id=3102,
+            vm_name="redacted-pooled",
+            compatibility_key="shared-compatibility",
+            guacamole_connection_id="redacted-pooled-connection",
+            status=WorkspaceInstanceStatus.AVAILABLE,
+            proxmox_status=ProxmoxStatus.RUNNING,
+            proxmox_last_synced_at=now,
+        )
+        session.add_all([dedicated_instance, pooled_instance])
+        session.flush()
+        session.add(
+            WorkspaceLease(
+                workspace_instance_id=dedicated_instance.id,
+                remote_environment_id=dedicated.id,
+                user_id=operator.id,
+                status=WorkspaceLeaseStatus.IN_USE,
+                reason="脱敏占用摘要测试",
+                started_at=now - timedelta(minutes=20),
+                expected_end_at=now + timedelta(hours=2),
+            )
+        )
+        session.commit()
+
+    with _client(factory, user=operator, admin=admin) as own_client:
+        own = own_client.get(f"/api/v1/hospitals/{hospital.id}")
+    with _client(factory, user=other, admin=admin) as other_client:
+        other_view = other_client.get(f"/api/v1/hospitals/{hospital.id}")
+
+    assert own.status_code == 200
+    own_items = {item["name"]: item for item in own.json()["remote_environments"]}
+    own_occupancy = own_items["专属占用环境"]["occupancy"]
+    assert own_occupancy["state"] == "SELF"
+    assert own_occupancy["is_self"] is True
+    assert own_occupancy["display_name"] == "你"
+    assert own_occupancy["phase"] == "连接中"
+    assert own_occupancy["expected_end_at"].endswith("Z")
+    pool_occupancy = own_items["共享容量环境"]["occupancy"]
+    assert pool_occupancy["state"] == "CAPACITY"
+    assert pool_occupancy["capacity_total"] == 1
+    assert pool_occupancy["capacity_available"] == 1
+    assert "lease_id" not in own_occupancy
+    assert "user_id" not in own_occupancy
+    assert "connection_id" not in own_occupancy
+
+    assert other_view.status_code == 200
+    other_items = {item["name"]: item for item in other_view.json()["remote_environments"]}
+    other_occupancy = other_items["专属占用环境"]["occupancy"]
+    assert other_occupancy["state"] == "OCCUPIED"
+    assert other_occupancy["is_self"] is False
+    assert other_occupancy["display_name"] == "脱敏运维"
+    assert "lease_id" not in other_occupancy
+    assert "user_id" not in other_occupancy
+
+
 def test_admin_detail_and_list_are_safe_and_filterable(remote_context) -> None:
     factory, hospital, operator, admin = remote_context
     disabled_hospital = Hospital(
