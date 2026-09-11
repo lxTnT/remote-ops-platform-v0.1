@@ -445,7 +445,8 @@ def remote_environment_response(
     elif environment.status == RemoteEnvironmentStatus.MAINTENANCE:
         status_category = "MAINTENANCE"
     elif any(
-        reason in {
+        reason
+        in {
             "HOSPITAL_NOT_AVAILABLE",
             "ENVIRONMENT_NOT_ENABLED",
             "WORKSPACE_ASSIGNMENT_INVALID",
