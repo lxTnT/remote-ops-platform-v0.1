@@ -23,6 +23,7 @@ export type RemoteEnvironmentComputedState =
 export type RemoteEnvironmentStatusCategory =
   | 'AVAILABLE'
   | 'CONFIGURATION_ERROR'
+  | 'REUSE_PENDING'
   | 'STALE_STATUS'
   | 'OCCUPIED'
   | 'MAINTENANCE'
@@ -423,12 +424,19 @@ export type RemoteEnvironmentPatchInput = Omit<
 export class ApiError extends Error {
   readonly status: number
   readonly code: string
+  readonly details: unknown
 
-  constructor(status: number, code: string, message: string) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    details?: unknown,
+  ) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.code = code
+    this.details = details ?? null
   }
 }
 
@@ -475,12 +483,13 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (!response.ok) {
     if (response.status === 401) sessionExpiredHandler?.()
     const error = payload as {
-      error?: { code?: string; message?: string }
+      error?: { code?: string; message?: string; details?: unknown }
     } | null
     throw new ApiError(
       response.status,
       error?.error?.code ?? 'HTTP_ERROR',
       error?.error?.message ?? `请求失败（${response.status}）`,
+      error?.error?.details,
     )
   }
   return payload as T

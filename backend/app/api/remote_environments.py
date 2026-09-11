@@ -445,8 +445,7 @@ def remote_environment_response(
     elif environment.status == RemoteEnvironmentStatus.MAINTENANCE:
         status_category = "MAINTENANCE"
     elif any(
-        reason
-        in {
+        reason in {
             "HOSPITAL_NOT_AVAILABLE",
             "ENVIRONMENT_NOT_ENABLED",
             "WORKSPACE_ASSIGNMENT_INVALID",
@@ -458,11 +457,15 @@ def remote_environment_response(
             "INSTANCE_PROXMOX_CONFIGURATION_INCOMPLETE",
             "INSTANCE_GUACAMOLE_MAPPING_INCOMPLETE",
             "INSTANCE_COMPATIBILITY_MISMATCH",
-            "INSTANCE_REUSE_NOT_READY",
         }
         for reason in all_reason_codes
     ):
         status_category = "CONFIGURATION_ERROR"
+    elif "INSTANCE_REUSE_NOT_READY" in all_reason_codes:
+        # Reuse review is a separate operational state. The evaluator still
+        # owns readiness/computed_state and remains fail-closed, but the
+        # resource list distinguishes cleanup/reuse work from bad config.
+        status_category = "REUSE_PENDING"
     elif any(
         reason in {
             "INSTANCE_PROXMOX_STALE",

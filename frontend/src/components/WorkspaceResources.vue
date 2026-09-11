@@ -47,6 +47,7 @@ const requestInFlight = ref(false)
 const poolSubmitting = ref(false)
 const instanceSubmitting = ref(false)
 const modalError = ref('')
+const fieldErrors = reactive<Record<string, string>>({})
 const poolDialog = ref(false)
 const instanceMode = ref<InstanceMode>(null)
 const selectedInstance = ref<WorkspaceInstance | null>(null)
@@ -65,6 +66,7 @@ const environmentFetchedAt = ref<number | null>(null)
 const refreshingInstanceId = ref<string | null>(null)
 const environmentPageSize = 10
 let mutationRevision = 0
+let loadRevision = 0
 let activeLoadCount = 0
 
 const environmentPageCount = computed(() =>
@@ -157,6 +159,7 @@ const environmentStatusLabels: Record<string, string> = {
 const resourceStatusCategoryLabels: Record<string, string> = {
   AVAILABLE: '可申请',
   CONFIGURATION_ERROR: '配置异常',
+  REUSE_PENDING: '待复用检查',
   STALE_STATUS: '运行状态过期',
   OCCUPIED: '已占用',
   MAINTENANCE: '维护中',
@@ -174,7 +177,7 @@ const resourceReasonLabels: Record<string, string> = {
   INSTANCE_PROXMOX_CONFIGURATION_INCOMPLETE: '运行资源配置不完整',
   INSTANCE_GUACAMOLE_MAPPING_INCOMPLETE: '连接映射不完整',
   INSTANCE_COMPATIBILITY_MISMATCH: '共享池兼容性不匹配',
-  INSTANCE_REUSE_NOT_READY: '工作空间尚未完成复用复核',
+  INSTANCE_REUSE_NOT_READY: '工作空间清理未完成，待复用检查',
   INSTANCE_NOT_AVAILABLE: '工作空间当前不可分配',
   INSTANCE_OFFLINE: '工作空间处于离线状态',
   INSTANCE_ACTIVE_FACTS: '工作空间仍有活动事实',
@@ -225,12 +228,12 @@ function environmentStatusCategory(
         'INSTANCE_PROXMOX_CONFIGURATION_INCOMPLETE',
         'INSTANCE_GUACAMOLE_MAPPING_INCOMPLETE',
         'INSTANCE_COMPATIBILITY_MISMATCH',
-        'INSTANCE_REUSE_NOT_READY',
       ].includes(reason),
     )
   ) {
     return 'CONFIGURATION_ERROR'
   }
+  if (reasons.includes('INSTANCE_REUSE_NOT_READY')) return 'REUSE_PENDING'
   if (
     reasons.some((reason) =>
       [
@@ -267,8 +270,31 @@ function environmentStatusCategoryLabel(
 }
 
 function environmentPrimaryReason(environment: RemoteEnvironment): string {
+  const reasons = [
+    ...(environment.evaluation?.reason_codes ?? []),
+    ...(environment.evaluation?.members.flatMap(
+      (member) => member.reason_codes,
+    ) ?? []),
+  ]
   const code =
-    environment.evaluation?.reason_codes[0] ??
+    [
+      'HOSPITAL_NOT_AVAILABLE',
+      'ENVIRONMENT_NOT_ENABLED',
+      'WORKSPACE_ASSIGNMENT_INVALID',
+      'WORKSPACE_POOL_INVALID',
+      'WORKSPACE_POOL_DISABLED',
+      'WORKSPACE_POOL_COMPATIBILITY_UNAVAILABLE',
+      'WORKSPACE_INCOMPATIBLE',
+      'INSTANCE_ASSIGNMENT_INVALID',
+      'INSTANCE_PROXMOX_CONFIGURATION_INCOMPLETE',
+      'INSTANCE_GUACAMOLE_MAPPING_INCOMPLETE',
+      'INSTANCE_COMPATIBILITY_MISMATCH',
+      'INSTANCE_REUSE_NOT_READY',
+      'INSTANCE_PROXMOX_STALE',
+      'INSTANCE_PROXMOX_ERROR',
+      'INSTANCE_PROXMOX_NOT_RUNNING',
+      'ENVIRONMENT_NO_SAFE_MEMBER',
+    ].find((candidate) => reasons.includes(candidate)) ??
     environment.availability_error_code ??
     null
   if (code) return resourceReasonLabel(code)
@@ -313,6 +339,170 @@ const instanceStatusesForForm = computed<WorkspaceInstanceStatus[]>(() => {
 function resetPoolForm(): void {
   poolForm.name = ''
   poolForm.compatibility_key = ''
+}
+
+const resourceFieldLabels: Record<string, string> = {
+  'pool.name': '共享池名称',
+  'pool.compatibility_key': '兼容性配置',
+  'instance.vm_name': '工作空间名称',
+  'instance.status': '状态',
+  'instance.assignment_type': '归属类型',
+  'instance.pool_id': '共享池',
+  'instance.dedicated_environment_id': '专属环境',
+  'instance.compatibility_key': '兼容性配置',
+  'instance.proxmox_node': 'Proxmox 节点',
+  'instance.proxmox_vm_id': 'VM ID',
+  'instance.vm_ip': 'VM 地址',
+  'instance.guacamole_connection_id': 'Guacamole 连接标识',
+}
+
+const resourceFieldControlIds: Record<string, string> = {
+  'pool.name': 'pool-name',
+  'pool.compatibility_key': 'pool-compatibility',
+  'instance.vm_name': 'instance-vm-name',
+  'instance.status': 'instance-status',
+  'instance.assignment_type': 'instance-assignment-type',
+  'instance.pool_id': 'instance-pool',
+  'instance.dedicated_environment_id': 'instance-environment',
+  'instance.compatibility_key': 'instance-compatibility',
+  'instance.proxmox_node': 'instance-proxmox-node',
+  'instance.proxmox_vm_id': 'instance-proxmox-vm-id',
+  'instance.vm_ip': 'instance-vm-ip',
+  'instance.guacamole_connection_id': 'instance-guacamole-id',
+}
+
+function clearFieldErrors(): void {
+  Object.keys(fieldErrors).forEach((field) => delete fieldErrors[field])
+}
+
+function clearModalErrors(): void {
+  modalError.value = ''
+  clearFieldErrors()
+}
+
+function fieldErrorId(field: string): string {
+  return `resource-field-error-${field.replace(/[^a-z0-9]+/gi, '-')}`
+}
+
+function fieldHasError(field: string): boolean {
+  return Boolean(fieldErrors[field])
+}
+
+function fieldDescribedBy(field: string): string | undefined {
+  return fieldHasError(field) ? fieldErrorId(field) : undefined
+}
+
+function focusField(field: string): void {
+  const controlId = resourceFieldControlIds[field]
+  if (!controlId) return
+  void nextTick(() => document.getElementById(controlId)?.focus())
+}
+
+function setFieldError(field: string, message: string): void {
+  clearFieldErrors()
+  modalError.value = ''
+  fieldErrors[field] = message
+  focusField(field)
+}
+
+function setFieldErrors(errors: Record<string, string>): void {
+  clearFieldErrors()
+  modalError.value = ''
+  Object.assign(fieldErrors, errors)
+  const firstField = Object.keys(errors)[0]
+  if (firstField) focusField(firstField)
+}
+
+function serverFieldKey(name: string): string | null {
+  const exact = Object.prototype.hasOwnProperty.call(
+    resourceFieldControlIds,
+    name,
+  )
+    ? name
+    : null
+  if (exact) return exact
+  if (name === 'name') return poolDialog.value ? 'pool.name' : null
+  if (name === 'compatibility_key') {
+    return poolDialog.value
+      ? 'pool.compatibility_key'
+      : instanceMode.value
+        ? 'instance.compatibility_key'
+        : null
+  }
+  const instanceField = `instance.${name}`
+  if (
+    instanceMode.value &&
+    Object.prototype.hasOwnProperty.call(resourceFieldControlIds, instanceField)
+  ) {
+    return instanceField
+  }
+  return null
+}
+
+function validationMessage(field: string, rawMessage: string | null): string {
+  const label = resourceFieldLabels[field] ?? '此字段'
+  if (!rawMessage || /required|missing/i.test(rawMessage)) {
+    return `请填写${label}。`
+  }
+  if (/at least|blank|empty/i.test(rawMessage)) {
+    return `请填写有效的${label}。`
+  }
+  return rawMessage
+}
+
+function applyServerFieldErrors(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false
+  const details = error.details
+  const detailItems: unknown[] = Array.isArray(details)
+    ? details
+    : details && typeof details === 'object'
+      ? (() => {
+          const record = details as Record<string, unknown>
+          const fieldErrors = record.field_errors
+          if (Array.isArray(fieldErrors)) return fieldErrors
+          if (fieldErrors && typeof fieldErrors === 'object') {
+            return Object.entries(fieldErrors).map(([field, message]) => ({
+              field,
+              message,
+            }))
+          }
+          return []
+        })()
+      : []
+  const mapped: Record<string, string> = {}
+  for (const detail of detailItems) {
+    if (!detail || typeof detail !== 'object') continue
+    const item = detail as {
+      field?: unknown
+      loc?: unknown
+      msg?: unknown
+      message?: unknown
+    }
+    const location = Array.isArray(item.loc)
+      ? item.loc.filter((part): part is string => typeof part === 'string')
+      : []
+    const candidate =
+      (typeof item.field === 'string' && item.field) || location.at(-1) || null
+    if (!candidate) continue
+    const field = serverFieldKey(candidate)
+    if (!field) continue
+    const rawMessage =
+      typeof item.message === 'string'
+        ? item.message
+        : typeof item.msg === 'string'
+          ? item.msg
+          : null
+    mapped[field] = validationMessage(field, rawMessage)
+  }
+  if (!Object.keys(mapped).length) return false
+  setFieldErrors(mapped)
+  return true
+}
+
+function applyModalError(error: unknown, fallback: string): void {
+  if (applyServerFieldErrors(error)) return
+  clearFieldErrors()
+  modalError.value = errorText(error, fallback)
 }
 
 function resetInstanceForm(): void {
@@ -363,6 +553,7 @@ async function load(
   }
   if (requestInFlight.value && !force) return false
   const requestRevision = mutationRevision
+  const requestId = ++loadRevision
   activeLoadCount += 1
   requestInFlight.value = true
   state.value = state.value === 'ready' ? state.value : 'loading'
@@ -385,11 +576,23 @@ async function load(
         limit: environmentPageSize,
       }),
     ])
-    if (requestRevision !== mutationRevision) return false
+    if (requestId !== loadRevision || requestRevision !== mutationRevision) {
+      return false
+    }
+    const nextTotal = environmentItems.total ?? environmentItems.length
+    const nextPageCount = Math.max(
+      1,
+      Math.ceil(nextTotal / environmentPageSize),
+    )
+    const nextLastOffset = Math.max(0, nextPageCount - 1) * environmentPageSize
+    if (environmentOffset.value > nextLastOffset) {
+      environmentOffset.value = nextLastOffset
+      return load(true, source)
+    }
     pools.value = poolItems
     instances.value = instanceItems
     environments.value = environmentItems
-    environmentTotal.value = environmentItems.total ?? environmentItems.length
+    environmentTotal.value = nextTotal
     environmentFetchedAt.value = Date.now()
     const nextFreshness =
       poolItems.freshness ??
@@ -479,7 +682,7 @@ const freshnessIsStale = computed(() => {
 })
 
 function openPoolDialog(): void {
-  modalError.value = ''
+  clearModalErrors()
   resetPoolForm()
   returnFocus = document.activeElement as HTMLElement | null
   poolDialog.value = true
@@ -492,7 +695,7 @@ function closeModal(force = false): void {
   instanceMode.value = null
   selectedInstance.value = null
   reuseCandidate.value = null
-  modalError.value = ''
+  clearModalErrors()
   const target = returnFocus
   returnFocus = null
   void nextTick(() => target?.focus())
@@ -503,7 +706,7 @@ function handleCloseModal(): void {
 }
 
 function openInstanceDialog(instance?: WorkspaceInstance): void {
-  modalError.value = ''
+  clearModalErrors()
   resetInstanceForm()
   selectedInstance.value = instance ?? null
   instanceMode.value = instance ? 'edit' : 'create'
@@ -519,6 +722,7 @@ function openInstanceDialog(instance?: WorkspaceInstance): void {
 }
 
 function requestReuse(instance: WorkspaceInstance): void {
+  clearModalErrors()
   reuseCandidate.value = instance
   returnFocus = document.activeElement as HTMLElement | null
   void nextTick(() =>
@@ -534,7 +738,7 @@ async function submitPool(): Promise<void> {
   }
   poolSubmitting.value = true
   markMutationStarted()
-  modalError.value = ''
+  clearModalErrors()
   try {
     await props.api.createWorkspacePool({
       name: poolForm.name.trim(),
@@ -544,7 +748,7 @@ async function submitPool(): Promise<void> {
     closeModal(true)
     if (await load(true)) polling.markFresh()
   } catch (error) {
-    modalError.value = errorText(error, '共享池创建失败')
+    applyModalError(error, '共享池创建失败')
   } finally {
     poolSubmitting.value = false
     polling.reschedule()
@@ -653,9 +857,10 @@ function changeAssignment(event: Event): void {
 
 async function submitInstance(): Promise<void> {
   if (instanceSubmitting.value) return
+  clearModalErrors()
   const payload = instancePayload()
   if (!String(payload.vm_name).trim()) {
-    modalError.value = '请填写工作空间名称。'
+    setFieldError('instance.vm_name', '请填写工作空间名称。')
     return
   }
   if (
@@ -663,11 +868,14 @@ async function submitInstance(): Promise<void> {
     (!Number.isInteger(payload.proxmox_vm_id) ||
       !String(payload.proxmox_node).trim())
   ) {
-    modalError.value = '请填写有效的 Proxmox VM 配置。'
+    setFieldErrors({
+      'instance.proxmox_node': '请填写 Proxmox 节点。',
+      'instance.proxmox_vm_id': '请填写有效的 VM ID。',
+    })
     return
   }
   if (!instanceForm.pool_id && !instanceForm.dedicated_environment_id) {
-    modalError.value = '请选择共享池或专属环境。'
+    setFieldError('instance.assignment_type', '请选择共享池或专属环境。')
     return
   }
   if (
@@ -680,7 +888,7 @@ async function submitInstance(): Promise<void> {
   }
   instanceSubmitting.value = true
   markMutationStarted()
-  modalError.value = ''
+  clearModalErrors()
   try {
     if (
       instanceMode.value === 'edit' &&
@@ -701,7 +909,7 @@ async function submitInstance(): Promise<void> {
     closeModal(true)
     if (await load(true)) polling.markFresh()
   } catch (error) {
-    modalError.value = errorText(error, '工作空间资源保存失败')
+    applyModalError(error, '工作空间资源保存失败')
   } finally {
     instanceSubmitting.value = false
     polling.reschedule()
@@ -713,7 +921,7 @@ async function confirmReuse(): Promise<void> {
   if (!instance || !props.api.verifyWorkspaceReuse) return
   instanceSubmitting.value = true
   markMutationStarted()
-  modalError.value = ''
+  clearModalErrors()
   try {
     await props.api.verifyWorkspaceReuse(instance.id, {
       idempotency_key: `workspace-reuse-${instance.id}-${Date.now()}`,
@@ -723,7 +931,7 @@ async function confirmReuse(): Promise<void> {
     closeModal(true)
     if (await load(true)) polling.markFresh()
   } catch (error) {
-    modalError.value = errorText(error, '复用复核失败')
+    applyModalError(error, '复用复核失败')
   } finally {
     instanceSubmitting.value = false
     polling.reschedule()
@@ -1397,18 +1605,47 @@ onBeforeUnmount(() => {
               v-model="poolForm.name"
               required
               maxlength="255"
-          /></label>
+              :aria-describedby="fieldDescribedBy('pool.name')"
+              :aria-invalid="fieldHasError('pool.name') ? 'true' : undefined"
+            />
+            <p
+              v-if="fieldErrors['pool.name']"
+              :id="fieldErrorId('pool.name')"
+              class="field-error"
+              role="alert"
+            >
+              {{ fieldErrors['pool.name'] }}
+            </p></label
+          >
           <label for="pool-compatibility"
             >兼容性配置（写入后不回显）<input
               id="pool-compatibility"
               v-model="poolForm.compatibility_key"
               type="password"
               autocomplete="off"
-          /></label>
+              :aria-describedby="fieldDescribedBy('pool.compatibility_key')"
+              :aria-invalid="
+                fieldHasError('pool.compatibility_key') ? 'true' : undefined
+              "
+            />
+            <p
+              v-if="fieldErrors['pool.compatibility_key']"
+              :id="fieldErrorId('pool.compatibility_key')"
+              class="field-error"
+              role="alert"
+            >
+              {{ fieldErrors['pool.compatibility_key'] }}
+            </p></label
+          >
           <p class="muted">
             创建后默认停用，池内实例绑定后兼容性配置不可修改。
           </p>
-          <p v-if="modalError" class="form-error" role="alert">
+          <p
+            v-if="modalError"
+            id="resource-modal-error"
+            class="form-error"
+            role="alert"
+          >
             {{ modalError }}
           </p>
           <div class="form-actions">
@@ -1435,13 +1672,30 @@ onBeforeUnmount(() => {
               v-model="instanceForm.vm_name"
               required
               maxlength="255"
-          /></label>
+              :aria-describedby="fieldDescribedBy('instance.vm_name')"
+              :aria-invalid="
+                fieldHasError('instance.vm_name') ? 'true' : undefined
+              "
+            />
+            <p
+              v-if="fieldErrors['instance.vm_name']"
+              :id="fieldErrorId('instance.vm_name')"
+              class="field-error"
+              role="alert"
+            >
+              {{ fieldErrors['instance.vm_name'] }}
+            </p></label
+          >
           <label for="instance-status"
             >状态<select
               id="instance-status"
               v-model="instanceForm.status"
               data-testid="instance-status"
               :disabled="instanceMode === 'edit' && !statusCanBeEdited()"
+              :aria-describedby="fieldDescribedBy('instance.status')"
+              :aria-invalid="
+                fieldHasError('instance.status') ? 'true' : undefined
+              "
             >
               <option
                 v-for="status in instanceStatusesForForm"
@@ -1455,35 +1709,77 @@ onBeforeUnmount(() => {
               v-if="instanceMode === 'edit' && !statusCanBeEdited()"
               class="muted"
               >当前仍有活动租约或会话，只能由生命周期流程修改状态。</span
-            ></label
+            >
+            <p
+              v-if="fieldErrors['instance.status']"
+              :id="fieldErrorId('instance.status')"
+              class="field-error"
+              role="alert"
+            >
+              {{ fieldErrors['instance.status'] }}
+            </p></label
           >
           <label for="instance-assignment-type"
             >归属类型<select
               id="instance-assignment-type"
               :value="instanceForm.pool_id ? 'POOL' : 'DEDICATED'"
+              :aria-describedby="fieldDescribedBy('instance.assignment_type')"
+              :aria-invalid="
+                fieldHasError('instance.assignment_type') ? 'true' : undefined
+              "
               @change="changeAssignment"
             >
               <option value="POOL">共享池</option>
               <option value="DEDICATED">专属环境</option>
-            </select></label
+              >
+            </select>
+            <p
+              v-if="fieldErrors['instance.assignment_type']"
+              :id="fieldErrorId('instance.assignment_type')"
+              class="field-error"
+              role="alert"
+            >
+              {{ fieldErrors['instance.assignment_type'] }}
+            </p></label
           >
           <label v-if="instanceForm.pool_id" for="instance-pool"
             >共享池<select
               id="instance-pool"
               v-model="instanceForm.pool_id"
               required
+              :aria-describedby="fieldDescribedBy('instance.pool_id')"
+              :aria-invalid="
+                fieldHasError('instance.pool_id') ? 'true' : undefined
+              "
             >
               <option value="" disabled>请选择共享池</option>
               <option v-for="pool in pools" :key="pool.id" :value="pool.id">
                 {{ pool.name }}
               </option>
-            </select></label
+              >
+            </select>
+            <p
+              v-if="fieldErrors['instance.pool_id']"
+              :id="fieldErrorId('instance.pool_id')"
+              class="field-error"
+              role="alert"
+            >
+              {{ fieldErrors['instance.pool_id'] }}
+            </p></label
           >
           <label v-else for="instance-environment"
             >专属环境<select
               id="instance-environment"
               v-model="instanceForm.dedicated_environment_id"
               required
+              :aria-describedby="
+                fieldDescribedBy('instance.dedicated_environment_id')
+              "
+              :aria-invalid="
+                fieldHasError('instance.dedicated_environment_id')
+                  ? 'true'
+                  : undefined
+              "
             >
               <option value="" disabled>请选择环境</option>
               <option
@@ -1493,7 +1789,16 @@ onBeforeUnmount(() => {
               >
                 {{ environment.name }}
               </option>
-            </select></label
+              >
+            </select>
+            <p
+              v-if="fieldErrors['instance.dedicated_environment_id']"
+              :id="fieldErrorId('instance.dedicated_environment_id')"
+              class="field-error"
+              role="alert"
+            >
+              {{ fieldErrors['instance.dedicated_environment_id'] }}
+            </p></label
           >
           <label v-if="instanceForm.pool_id" for="instance-compatibility"
             >兼容性配置（写入后不回显）<input
@@ -1501,12 +1806,24 @@ onBeforeUnmount(() => {
               v-model="instanceForm.compatibility_key"
               type="password"
               autocomplete="off"
+              :aria-describedby="fieldDescribedBy('instance.compatibility_key')"
+              :aria-invalid="
+                fieldHasError('instance.compatibility_key') ? 'true' : undefined
+              "
             /><span v-if="instanceMode === 'edit'" class="muted">{{
               configuredHint(
                 selectedInstance?.compatibility_configured,
                 '兼容性配置',
               )
-            }}</span></label
+            }}</span>
+            <p
+              v-if="fieldErrors['instance.compatibility_key']"
+              :id="fieldErrorId('instance.compatibility_key')"
+              class="field-error"
+              role="alert"
+            >
+              {{ fieldErrors['instance.compatibility_key'] }}
+            </p></label
           >
           <div class="resource-form-grid">
             <label for="instance-proxmox-node"
@@ -1521,12 +1838,24 @@ onBeforeUnmount(() => {
                     ? '已配置（脱敏），留空保持不变'
                     : ''
                 "
+                :aria-describedby="fieldDescribedBy('instance.proxmox_node')"
+                :aria-invalid="
+                  fieldHasError('instance.proxmox_node') ? 'true' : undefined
+                "
               /><span v-if="instanceMode === 'edit'" class="muted">{{
                 configuredHint(
                   selectedInstance?.proxmox_configured,
                   'Proxmox 节点',
                 )
-              }}</span></label
+              }}</span>
+              <p
+                v-if="fieldErrors['instance.proxmox_node']"
+                :id="fieldErrorId('instance.proxmox_node')"
+                class="field-error"
+                role="alert"
+              >
+                {{ fieldErrors['instance.proxmox_node'] }}
+              </p></label
             ><label for="instance-proxmox-vm-id"
               >VM ID<input
                 id="instance-proxmox-vm-id"
@@ -1540,9 +1869,21 @@ onBeforeUnmount(() => {
                     : ''
                 "
                 inputmode="numeric"
+                :aria-describedby="fieldDescribedBy('instance.proxmox_vm_id')"
+                :aria-invalid="
+                  fieldHasError('instance.proxmox_vm_id') ? 'true' : undefined
+                "
               /><span v-if="instanceMode === 'edit'" class="muted">{{
                 configuredHint(selectedInstance?.proxmox_configured, 'VM ID')
-              }}</span></label
+              }}</span>
+              <p
+                v-if="fieldErrors['instance.proxmox_vm_id']"
+                :id="fieldErrorId('instance.proxmox_vm_id')"
+                class="field-error"
+                role="alert"
+              >
+                {{ fieldErrors['instance.proxmox_vm_id'] }}
+              </p></label
             >
           </div>
           <div class="resource-form-grid">
@@ -1555,9 +1896,21 @@ onBeforeUnmount(() => {
                     ? '已配置（脱敏），留空保持不变'
                     : ''
                 "
+                :aria-describedby="fieldDescribedBy('instance.vm_ip')"
+                :aria-invalid="
+                  fieldHasError('instance.vm_ip') ? 'true' : undefined
+                "
               /><span v-if="instanceMode === 'edit'" class="muted">{{
                 configuredHint(selectedInstance?.vm_ip_configured, 'VM 地址')
-              }}</span></label
+              }}</span>
+              <p
+                v-if="fieldErrors['instance.vm_ip']"
+                :id="fieldErrorId('instance.vm_ip')"
+                class="field-error"
+                role="alert"
+              >
+                {{ fieldErrors['instance.vm_ip'] }}
+              </p></label
             ><label for="instance-guacamole-id"
               >Guacamole 连接标识（可选）<input
                 id="instance-guacamole-id"
@@ -1568,16 +1921,37 @@ onBeforeUnmount(() => {
                     ? '已配置（脱敏），留空保持不变'
                     : ''
                 "
+                :aria-describedby="
+                  fieldDescribedBy('instance.guacamole_connection_id')
+                "
+                :aria-invalid="
+                  fieldHasError('instance.guacamole_connection_id')
+                    ? 'true'
+                    : undefined
+                "
               /><span v-if="instanceMode === 'edit'" class="muted">{{
                 configuredHint(
                   selectedInstance?.guacamole_configured,
                   'Guacamole 连接标识',
                 )
-              }}</span></label
+              }}</span>
+              <p
+                v-if="fieldErrors['instance.guacamole_connection_id']"
+                :id="fieldErrorId('instance.guacamole_connection_id')"
+                class="field-error"
+                role="alert"
+              >
+                {{ fieldErrors['instance.guacamole_connection_id'] }}
+              </p></label
             >
           </div>
           <p class="muted">池内实例保存后会进入“待复核”，不会立即参与分配。</p>
-          <p v-if="modalError" class="form-error" role="alert">
+          <p
+            v-if="modalError"
+            id="resource-modal-error"
+            class="form-error"
+            role="alert"
+          >
             {{ modalError }}
           </p>
           <div class="form-actions">
@@ -1598,7 +1972,12 @@ onBeforeUnmount(() => {
           </div>
         </form>
         <div v-else>
-          <p v-if="modalError" class="form-error" role="alert">
+          <p
+            v-if="modalError"
+            id="resource-modal-error"
+            class="form-error"
+            role="alert"
+          >
             {{ modalError }}
           </p>
           <div class="form-actions">

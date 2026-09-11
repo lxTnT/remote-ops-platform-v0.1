@@ -943,6 +943,16 @@ h3 {
   color: #a23b32;
   font-size: 0.84rem;
 }
+.field-error {
+  margin: 6px 0 0;
+  color: #a23b32;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+.modal-card input[aria-invalid='true'],
+.modal-card select[aria-invalid='true'] {
+  border-color: #b94a43;
+}
 .form-actions {
   grid-column: 1 / -1;
   justify-content: flex-end;
@@ -1396,6 +1406,10 @@ tbody tr:hover {
 }
 
 @media (max-width: 760px) {
+  .modal-card {
+    max-height: calc(100vh - 180px);
+  }
+
   .app-header {
     position: static;
     flex-wrap: wrap;

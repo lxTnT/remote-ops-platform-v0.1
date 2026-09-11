@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { nextTick } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type {
@@ -9,6 +10,7 @@ import type {
   WorkspaceInstance,
   WorkspacePool,
 } from '@/api/platform'
+import { ApiError } from '@/api/platform'
 
 import WorkspaceResources from './WorkspaceResources.vue'
 
@@ -74,6 +76,15 @@ function environmentFixture(
   overrides: Partial<RemoteEnvironment> = {},
 ): RemoteEnvironment {
   const available = index % 2 === 0
+  const maintenance = !available && index % 4 === 1
+  const reusePending = available && index % 10 === 0
+  const configurationError = !available && !maintenance
+  const requestable = available && !reusePending
+  const status = available
+    ? 'ENABLED'
+    : maintenance
+      ? 'MAINTENANCE'
+      : 'CONFIGURING'
   return {
     id: 'environment-redacted-' + index,
     hospital_id: 'hospital-redacted-' + (index % 3),
@@ -83,33 +94,56 @@ function environmentFixture(
     vpn_auth_type: null,
     workspace_policy: 'DEDICATED',
     workspace_pool_id: null,
-    status: available ? 'ENABLED' : 'MAINTENANCE',
+    status,
     instructions: null,
-    computed_state: available ? 'READY' : 'CONFIGURATION_ERROR',
-    status_category: available ? 'AVAILABLE' : 'CONFIGURATION_ERROR',
-    requestable: available,
-    availability_error_code: available ? null : 'WORKSPACE_POOL_INVALID',
+    computed_state: requestable
+      ? 'READY'
+      : maintenance
+        ? 'DISABLED'
+        : 'CONFIGURATION_ERROR',
+    status_category: reusePending
+      ? 'REUSE_PENDING'
+      : available
+        ? 'AVAILABLE'
+        : maintenance
+          ? 'MAINTENANCE'
+          : 'CONFIGURATION_ERROR',
+    requestable,
+    availability_error_code: configurationError
+      ? 'WORKSPACE_POOL_INVALID'
+      : null,
     evaluation: {
-      computed_state: available ? 'READY' : 'CONFIGURATION_ERROR',
-      requestable: available,
-      reason_codes: available ? [] : ['WORKSPACE_POOL_INVALID'],
+      computed_state: requestable
+        ? 'READY'
+        : maintenance
+          ? 'DISABLED'
+          : 'CONFIGURATION_ERROR',
+      requestable,
+      reason_codes: configurationError ? ['WORKSPACE_POOL_INVALID'] : [],
       checks: [
         {
           key: 'ENVIRONMENT_ENABLED',
           passed: available,
-          reason_code: available ? null : 'ENVIRONMENT_NOT_ENABLED',
+          reason_code:
+            available || maintenance ? null : 'ENVIRONMENT_NOT_ENABLED',
         },
       ],
       members: [
         {
           instance_id: 'member-redacted-' + index,
           workspace_name: '工作空间-' + index,
-          safe: available,
-          reason_codes: available ? [] : ['INSTANCE_REUSE_NOT_READY'],
+          safe: requestable,
+          reason_codes: reusePending
+            ? ['INSTANCE_REUSE_NOT_READY']
+            : available
+              ? []
+              : maintenance
+                ? ['INSTANCE_NOT_AVAILABLE']
+                : ['INSTANCE_REUSE_NOT_READY'],
         },
       ],
       member_count: 1,
-      safe_member_count: available ? 1 : 0,
+      safe_member_count: requestable ? 1 : 0,
     },
     ...overrides,
   }
@@ -125,6 +159,20 @@ function environmentPage(
   page.offset = offset
   page.limit = 10
   return page
+}
+
+function deferred<T>(): {
+  promise: Promise<T>
+  resolve: (value: T) => void
+  reject: (reason?: unknown) => void
+} {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise
+    reject = rejectPromise
+  })
+  return { promise, resolve, reject }
 }
 
 describe('WorkspaceResources', () => {
@@ -285,6 +333,8 @@ describe('WorkspaceResources', () => {
     expect(checklist.text()).toContain('环境配置检查')
     expect(checklist.text()).toContain('暂不可申请')
     expect(checklist.text()).toContain('INSTANCE_PROXMOX_STALE')
+    expect(checklist.text()).toContain('待复用检查')
+    expect(checklist.text()).toContain('工作空间清理未完成')
     expect(checklist.text()).toContain('已排除成员')
     expect(checklist.text()).toMatch(/安全成员\s*0\/\s*2/)
   })
@@ -476,6 +526,8 @@ describe('WorkspaceResources', () => {
     ).toBe(true)
     expect(wrapper.text()).toContain('可申请')
     expect(wrapper.text()).toContain('配置异常')
+    expect(wrapper.text()).toContain('待复用检查')
+    expect(wrapper.text()).toContain('工作空间清理未完成')
 
     await wrapper
       .get('[data-testid="resource-pagination"] button:last-child')
@@ -500,6 +552,87 @@ describe('WorkspaceResources', () => {
     expect(
       wrapper.get('[data-testid="resource-page-summary"]').text(),
     ).toContain('共 5 个结果')
+    wrapper.unmount()
+  })
+
+  it('drops stale filter responses when filters change quickly', async () => {
+    const oldResponse = deferred<ApiCollection<RemoteEnvironment>>()
+    const newResponse = deferred<ApiCollection<RemoteEnvironment>>()
+    const listRemoteEnvironments = vi
+      .fn()
+      .mockResolvedValueOnce(environmentPage([environmentFixture(0)], 1, 0))
+      .mockImplementationOnce(() => oldResponse.promise)
+      .mockImplementationOnce(() => newResponse.promise)
+    const api = apiWith({ listRemoteEnvironments })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    await wrapper.get('#resource-name-filter').setValue('旧筛选')
+    void wrapper.get('[data-testid="resource-filters"] button').trigger('click')
+    await flushPromises()
+    await wrapper.get('#resource-name-filter').setValue('新筛选')
+    void wrapper.get('[data-testid="resource-filters"] button').trigger('click')
+    await flushPromises()
+
+    newResponse.resolve(
+      environmentPage([environmentFixture(2, { name: '新筛选结果' })], 1, 0),
+    )
+    await flushPromises()
+    oldResponse.resolve(
+      environmentPage([environmentFixture(0, { name: '旧筛选结果' })], 1, 0),
+    )
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('新筛选结果')
+    expect(wrapper.text()).not.toContain('旧筛选结果')
+    wrapper.unmount()
+  })
+
+  it('backs up to the last valid page when the filtered total shrinks', async () => {
+    const allEnvironments = Array.from({ length: 25 }, (_, index) =>
+      environmentFixture(index),
+    )
+    let shrink = false
+    const listRemoteEnvironments = vi.fn().mockImplementation(async (query) => {
+      const offset = query?.offset ?? 0
+      if (shrink && offset === 20) return environmentPage([], 15, 20)
+      const total = shrink ? 15 : 25
+      return environmentPage(
+        allEnvironments.slice(offset, Math.min(offset + 10, total)),
+        total,
+        offset,
+      )
+    })
+    const api = apiWith({ listRemoteEnvironments })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    await wrapper
+      .get('[data-testid="resource-pagination"] button:last-child')
+      .trigger('click')
+    await flushPromises()
+    await wrapper
+      .get('[data-testid="resource-pagination"] button:last-child')
+      .trigger('click')
+    await flushPromises()
+    expect(
+      wrapper.get('[data-testid="resource-page-summary"]').text(),
+    ).toContain('21–25')
+
+    shrink = true
+    await wrapper.get('[data-testid="refresh-resources"]').trigger('click')
+    await flushPromises()
+
+    expect(
+      wrapper.get('[data-testid="resource-page-summary"]').text(),
+    ).toContain('11–15')
+    expect(
+      wrapper.get('[data-testid="resource-page-summary"]').text(),
+    ).toContain('共 15 个结果')
+    expect(wrapper.findAll('[data-testid="resource-card"]')).toHaveLength(5)
+    expect(listRemoteEnvironments).toHaveBeenLastCalledWith(
+      expect.objectContaining({ offset: 10, limit: 10 }),
+    )
     wrapper.unmount()
   })
 
@@ -602,6 +735,67 @@ describe('WorkspaceResources', () => {
     ).toBe('instance-status')
     expect(wrapper.findAll('.resource-form-grid')).toHaveLength(2)
     expect(wrapper.text()).toContain('池内实例保存后会进入“待复核”')
+    wrapper.unmount()
+  })
+
+  it('maps server validation details to stable field errors and focuses the field', async () => {
+    const updateWorkspaceInstance = vi
+      .fn()
+      .mockRejectedValue(
+        new ApiError(422, 'VALIDATION_ERROR', 'Request validation failed', [
+          { loc: ['body', 'vm_name'], msg: 'Field required' },
+        ]),
+      )
+    const api = apiWith({ updateWorkspaceInstance })
+    const wrapper = mount(WorkspaceResources, {
+      attachTo: document.body,
+      props: { api, user: admin },
+    })
+    await flushPromises()
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '编辑')
+      ?.trigger('click')
+    await wrapper.get('#instance-vm-name').setValue('仍然有效的名称')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+
+    const field = wrapper.get('#instance-vm-name')
+    expect(field.attributes('aria-invalid')).toBe('true')
+    const describedBy = field.attributes('aria-describedby')
+    expect(describedBy).toBe('resource-field-error-instance-vm-name')
+    expect(wrapper.get('#' + describedBy).text()).toContain(
+      '请填写工作空间名称',
+    )
+    expect(wrapper.find('#resource-modal-error').exists()).toBe(false)
+    await nextTick()
+    expect(document.activeElement).toBe(field.element)
+    wrapper.unmount()
+  })
+
+  it('keeps unknown save failures in the global modal alert', async () => {
+    const updateWorkspaceInstance = vi
+      .fn()
+      .mockRejectedValue(
+        new ApiError(500, 'INTERNAL_ERROR', '资源保存暂不可用'),
+      )
+    const api = apiWith({ updateWorkspaceInstance })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '编辑')
+      ?.trigger('click')
+    await wrapper.get('#instance-vm-name').setValue('仍然有效的名称')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+
+    expect(wrapper.get('#resource-modal-error').text()).toContain(
+      '远程运维服务暂时不可用',
+    )
+    expect(
+      wrapper.get('#instance-vm-name').attributes('aria-invalid'),
+    ).toBeUndefined()
     wrapper.unmount()
   })
 })

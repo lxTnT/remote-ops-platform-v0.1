@@ -636,6 +636,100 @@ def test_enabled_external_fault_is_visible_to_admin_but_redacted_for_operator(
         assert str(instance.id) not in response.text
 
 
+def test_reuse_pending_status_category_is_separate_from_configuration_and_filters(
+    remote_context,
+) -> None:
+    factory, hospital, _operator, admin = remote_context
+    now = utcnow()
+    with factory() as session:
+        reuse_only = RemoteEnvironment(
+            hospital_id=hospital.id,
+            name="复用待检查环境",
+            environment_type=EnvironmentType.TEST,
+            workspace_policy=WorkspacePolicy.DEDICATED,
+            status=RemoteEnvironmentStatus.ENABLED,
+        )
+        reuse_and_stale = RemoteEnvironment(
+            hospital_id=hospital.id,
+            name="复用状态过期环境",
+            environment_type=EnvironmentType.TEST,
+            workspace_policy=WorkspacePolicy.DEDICATED,
+            status=RemoteEnvironmentStatus.ENABLED,
+        )
+        reuse_and_config = RemoteEnvironment(
+            hospital_id=hospital.id,
+            name="复用配置异常环境",
+            environment_type=EnvironmentType.TEST,
+            workspace_policy=WorkspacePolicy.DEDICATED,
+            status=RemoteEnvironmentStatus.ENABLED,
+        )
+        session.add_all([reuse_only, reuse_and_stale, reuse_and_config])
+        session.flush()
+        session.add_all(
+            [
+                WorkspaceInstance(
+                    dedicated_environment_id=reuse_only.id,
+                    proxmox_node="redacted-node",
+                    proxmox_vm_id=4901,
+                    vm_name="复用待检查工作空间",
+                    guacamole_connection_id="connection-redacted-4901",
+                    status=WorkspaceInstanceStatus.AVAILABLE,
+                    reuse_status=WorkspaceReuseStatus.CLEANUP_REQUIRED,
+                    proxmox_status=ProxmoxStatus.RUNNING,
+                    proxmox_last_synced_at=now,
+                ),
+                WorkspaceInstance(
+                    dedicated_environment_id=reuse_and_stale.id,
+                    proxmox_node="redacted-node",
+                    proxmox_vm_id=4902,
+                    vm_name="复用过期工作空间",
+                    guacamole_connection_id="connection-redacted-4902",
+                    status=WorkspaceInstanceStatus.AVAILABLE,
+                    reuse_status=WorkspaceReuseStatus.CLEANUP_REQUIRED,
+                    proxmox_status=ProxmoxStatus.STOPPED,
+                    proxmox_last_synced_at=now,
+                ),
+                WorkspaceInstance(
+                    dedicated_environment_id=reuse_and_config.id,
+                    proxmox_node="",
+                    proxmox_vm_id=4903,
+                    vm_name="复用配置工作空间",
+                    guacamole_connection_id="",
+                    status=WorkspaceInstanceStatus.AVAILABLE,
+                    reuse_status=WorkspaceReuseStatus.CLEANUP_REQUIRED,
+                    proxmox_status=ProxmoxStatus.RUNNING,
+                    proxmox_last_synced_at=now,
+                ),
+            ]
+        )
+        session.commit()
+
+    with _client(factory, user=admin, admin=admin) as client:
+        response = client.get(
+            "/api/v1/remote-environments",
+            params={"status": "ENABLED", "include_freshness": "true"},
+        )
+        assert response.status_code == 200
+        items = {item["name"]: item for item in response.json()["items"]}
+        assert response.json()["total"] == 3
+        assert items["复用待检查环境"]["status_category"] == "REUSE_PENDING"
+        assert items["复用状态过期环境"]["status_category"] == "REUSE_PENDING"
+        assert items["复用配置异常环境"]["status_category"] == "CONFIGURATION_ERROR"
+        assert items["复用待检查环境"]["computed_state"] == "CONFIGURATION_ERROR"
+        assert "INSTANCE_REUSE_NOT_READY" in items["复用待检查环境"]["evaluation"]["reason_codes"]
+
+        lifecycle_filter = client.get(
+            "/api/v1/remote-environments",
+            params={
+                "name": "复用待检查",
+                "status": "MAINTENANCE",
+                "include_freshness": "true",
+            },
+        )
+        assert lifecycle_filter.status_code == 200
+        assert lifecycle_filter.json()["total"] == 0
+
+
 def test_validation_conflict_pool_and_operator_permissions(remote_context) -> None:
     factory, hospital, operator, admin = remote_context
     with _client(factory, user=admin, admin=admin) as client:

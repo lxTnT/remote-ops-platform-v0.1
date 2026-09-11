@@ -134,6 +134,30 @@ describe('platform API session handling', () => {
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain('limit=10')
   })
 
+  it('preserves safe server validation details for field-level form mapping', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 422,
+      json: async () => ({
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'Request validation failed',
+          details: [{ loc: ['body', 'vm_name'], msg: 'Field required' }],
+        },
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(
+      platformApi.updateWorkspaceInstance?.('instance-redacted', {
+        vm_name: '脱敏工作空间',
+      }),
+    ).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+      details: [{ loc: ['body', 'vm_name'], msg: 'Field required' }],
+    })
+  })
+
   it('normalizes an empty refresh-aware sync run envelope', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
