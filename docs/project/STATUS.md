@@ -1,5 +1,13 @@
 # 项目状态
 
+## 2026-09-11：FE-013文档集成与A切片授权（D-106）
+
+FE-013固定设计已集成到独立开发worktree：固定设计提交`602e35d217f3192117ce4567fafc4e722df298e9`，源码基线`028678c0bbc3cb488d682b7b4c27a19820e7632f`，开发分支为`codex/fe013-dev-20260911`。PM任务书采用最新未提交版本（含§5.1），本地文档集成提交和任务书SHA在提交后回传并作为本段的精确交接依据。
+
+当前路线为`FE013=DESIGN_INTEGRATED / FE013A_IMPLEMENTATION_AUTHORIZED / FE013B_PENDING_A_REVIEW / FE013C_DESIGN_PASS_WITH_ACTIVATION_PREREQUISITES / COMPANY_PENDING`。本地仅实现FE-013A：当前/历史会话服务端筛选分页和普通用户最小占用摘要；A完成后须由项目经理复核实现SHA、测试、Spec/Standards和权限矩阵，才可进入B。C的activation capability发行/验证/撤销、专用canary、全局排空窗口、UNBOUND运行profile和`vm_name`语义仍是启用前置条件，未获C实现或现场启用授权。
+
+本轮不改main、不推GitHub、不做VM/浏览器/数据库现场操作、不部署、不组正式包、不开放试用权限。FE-012-19D继续`PAUSED_NOT_WAIVED`，19E/19F未执行；本地结果不能代签公司证据。详见[FE-013任务书](../tasks/FE-013-日常运维可用性与资源目录.md)、[FE-013C设计复核](../reports/FE-013C-设计复核-20260911.md)和[ADR-0070](../adr/ADR-0070-FE-013C版本化脱敏资源目录与绑定.md)。
+
 ## 2026-09-11 当前路线（D-105，优先于下方历史状态）
 
 当前证据来自验证提交`0c642a7fc2361196b112930a7b07654dc6c600d4`：[19D唯一当前矩阵](../reports/FE-012-19D-r6剩余验证与只读状态核对.md)。BOTH正向/双入口下载/RDPDR读写、UPLOAD_ONLY单连接上传、DOWNLOAD_ONLY单连接下载及正式策略恢复、正常重连、专属/池正向到期复用和三轮长尾恢复PASS保留。无下载观察不代签逐流审计；NO_FILE、跨连接传输配对、FE012-14/PVE负向及暂停问题仍未闭合。下方按日期的现场段落仅作历史快照，其中“当前/下一步”按本段D-105覆盖。

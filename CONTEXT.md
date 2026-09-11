@@ -59,3 +59,42 @@ _Avoid_: 抢占请求、租约申请
 **协作授权**：
 主使用人批准协作请求后产生的短时、可撤销、绑定具体参与者和活动会话的许可。
 _Avoid_: 公开分享链接、长期访问权限
+
+**预配置目标**：
+由受控发布流程登记、可供管理员选择的非秘密资源目录条目；它引用一个目录连接标识和一个规范化的虚拟机身份，
+本身不是虚拟机、工作空间实例或工作空间租约。预配置目标只有在完成数据库绑定并通过现有 readiness 门禁后才可使用。
+_Avoid_: 自动发现的虚拟机、RDP 账号、租约目标
+
+**资源目录映射**：
+受控发布的版本化关系，连接不透明的选择键、运行时 catalog connection ID 和规范化 Proxmox 虚拟机身份；
+它是 FE-013C 选择与绑定时的权威映射，不能由浏览器提交的名称、地址或别名推断。
+_Avoid_: 浏览器端资源猜测、catalog 内容回传、医院主数据
+
+**资源目录修订**：
+资源目录映射规范化字节的 SHA-256 内容修订标识；它只用于并发、TOCTOU 和运行版本确认，不能替代 catalog
+绑定摘要或向浏览器暴露 catalog 内容。
+_Avoid_: 密码版本、Guacamole 会话票据、可读 catalog 摘要
+
+**资源绑定**：
+把工作空间实例关联到一个预配置目标及其目录修订的受控数据库操作；绑定不等于 READY、可申请或已取得租约，
+也不能在存在活动租约、会话或 launch fact 时重定向实例。
+_Avoid_: 自动分配、租约创建、运行时重载
+
+**目录运行代次**：
+由数据库控制行单调递增、同时被目录发布和资源绑定锁定的 fencing 版本；它把文件 revision、catalog digest、运行状态和绑定事务关联起来，
+不能由浏览器请求或单独的文件改名推进。
+_Avoid_: 前端版本号、文件修改时间、可回退复用的随机标签
+
+**目录激活见证**：
+由受控专用目标走真实 lease、launch、Guacamole extension redeem、connect 和正常 release 后产生的不透明运行证据；
+它证明运行中的 Java extension 已读取并提交当前 catalog digest，不能用宿主机文件 hash 或 publisher 自报替代。
+_Avoid_: 模拟租约、伪造票据、HTTP health 单独证明
+
+**全局目录排空**：
+在 Guacamole 全局 reload 前阻止新的申请、launch 和相关 admission，等待所有环境的 lease、session、slot、claim、launch 与传输事实正常归零的受控窗口。
+排空不能通过 force-release、改库终态或热切换完成。
+_Avoid_: 只排目标 VM、强制释放、局部重载假设
+
+**目录激活 canary 窗口**：
+全局排空后由受控 publisher/verifier 以一次性、带 TTL 的 nonce 和预登记专用目标调用现有正常租约链路的唯一内部例外；它仍创建普通 lease/launch/connect/release 事实，只有完整 witness 成功后才能打开目录运行代次。
+_Avoid_: 普通管理员绕过、模拟租约、digest 失败当成功

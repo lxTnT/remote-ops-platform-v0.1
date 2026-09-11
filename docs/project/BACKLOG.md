@@ -1,5 +1,12 @@
 # 项目待办
 
+## 2026-09-11：FE-013已授权开发顺序（D-106）
+
+- `FE-013A`：当前/历史会话的服务端筛选、稳定分页和普通用户最小占用摘要；状态为`IMPLEMENTATION_AUTHORIZED`，只在独立开发worktree实现并完成自动化、Spec/Standards及权限矩阵复核。
+- `FE-013B`：资源页与状态解释；保持`PENDING_A_REVIEW`，A的实现SHA和审查未回传前不启动。
+- `FE-013C`：预配置目标目录与绑定；固定设计提交`602e35d217f3192117ce4567fafc4e722df298e9`已集成，仍为`DESIGN_PASS_WITH_ACTIVATION_PREREQUISITES`，activation capability、专用canary、全局排空和运行profile等前置条件未落定，不进入实现/现场。
+- 三片均不恢复19D、不开始19E/19F、不改main、不部署、不生成正式ZIP；现场试用权限仍未开放。任务书：[FE-013](../tasks/FE-013-日常运维可用性与资源目录.md)。
+
 ## 2026-09-11 路线更新（D-105）
 
 下方较早“当前优先项”和顺序为历史计划；后续任务须从本次获批的独立任务书及源码SHA开始，不自动恢复现场验收。
