@@ -14,6 +14,8 @@ import {
   type CurrentUser,
   type PlatformApi,
   type RemoteEnvironment,
+  type RemoteEnvironmentStatus,
+  type RemoteEnvironmentStatusCategory,
   type WorkspaceInstance,
   type WorkspaceInstanceCreateInput,
   type WorkspaceInstanceStatus,
@@ -53,8 +55,43 @@ const modal = ref<HTMLElement | null>(null)
 let returnFocus: HTMLElement | null = null
 const freshness = ref<ApiFreshness | null>(null)
 const freshnessReceivedAt = ref<number | null>(null)
+const environmentNameFilter = ref('')
+const environmentStatusFilter = ref<RemoteEnvironmentStatus | ''>('')
+const appliedEnvironmentName = ref('')
+const appliedEnvironmentStatus = ref<RemoteEnvironmentStatus | ''>('')
+const environmentOffset = ref(0)
+const environmentTotal = ref(0)
+const environmentFetchedAt = ref<number | null>(null)
+const refreshingInstanceId = ref<string | null>(null)
+const environmentPageSize = 10
 let mutationRevision = 0
 let activeLoadCount = 0
+
+const environmentPageCount = computed(() =>
+  Math.max(1, Math.ceil(environmentTotal.value / environmentPageSize)),
+)
+const environmentPageNumber = computed(
+  () => Math.floor(environmentOffset.value / environmentPageSize) + 1,
+)
+const environmentLastOffset = computed(
+  () => Math.max(0, environmentPageCount.value - 1) * environmentPageSize,
+)
+const environmentPageStart = computed(() =>
+  environmentTotal.value === 0 ? 0 : environmentOffset.value + 1,
+)
+const environmentPageEnd = computed(() =>
+  Math.min(
+    environmentOffset.value + environments.value.length,
+    environmentTotal.value,
+  ),
+)
+const listRefreshLabel = computed(() =>
+  refreshingInstanceId.value
+    ? '运行状态更新中…'
+    : requestInFlight.value
+      ? '刷新列表中…'
+      : '刷新列表',
+)
 
 const poolForm = reactive({ name: '', compatibility_key: '' })
 const instanceForm = reactive({
@@ -98,13 +135,6 @@ const proxmoxStatusLabels: Record<string, string> = {
   UNKNOWN: '状态待确认',
   ERROR: '读取失败',
 }
-const resourceStateLabels: Record<string, string> = {
-  READY: '可申请',
-  AVAILABLE: '可申请',
-  UNAVAILABLE: '暂不可申请',
-  CONFIGURATION_ERROR: '配置异常',
-  DISABLED: '未启用',
-}
 const resourceCheckLabels: Record<string, string> = {
   HOSPITAL_SOURCE: '医院主数据已同步且启用',
   ENVIRONMENT_ENABLED: '环境已启用',
@@ -112,13 +142,153 @@ const resourceCheckLabels: Record<string, string> = {
   POOL_ENABLED: '共享池已启用',
   POOL_COMPATIBILITY: '共享池兼容性已配置',
 }
-
-function resourceStateLabel(state: string | undefined): string {
-  return resourceStateLabels[state ?? 'UNAVAILABLE'] ?? '状态待确认'
+const environmentTypeLabels: Record<string, string> = {
+  PRODUCTION: '生产',
+  TEST: '测试',
+  DISASTER_RECOVERY: '灾备',
+  OTHER: '其他',
+}
+const environmentStatusLabels: Record<string, string> = {
+  CONFIGURING: '配置中',
+  ENABLED: '已启用',
+  MAINTENANCE: '维护中',
+  DISABLED: '已停用',
+}
+const resourceStatusCategoryLabels: Record<string, string> = {
+  AVAILABLE: '可申请',
+  CONFIGURATION_ERROR: '配置异常',
+  STALE_STATUS: '运行状态过期',
+  OCCUPIED: '已占用',
+  MAINTENANCE: '维护中',
+  DISABLED: '已停用',
+  UNKNOWN: '状态待确认',
+}
+const resourceReasonLabels: Record<string, string> = {
+  HOSPITAL_NOT_AVAILABLE: '医院主数据不可用',
+  ENVIRONMENT_NOT_ENABLED: '环境尚未启用',
+  WORKSPACE_ASSIGNMENT_INVALID: '工作空间归属配置异常',
+  WORKSPACE_POOL_INVALID: '共享池配置不可用',
+  WORKSPACE_POOL_DISABLED: '共享池已停用',
+  WORKSPACE_POOL_COMPATIBILITY_UNAVAILABLE: '共享池兼容性未配置',
+  INSTANCE_ASSIGNMENT_INVALID: '工作空间归属不匹配',
+  INSTANCE_PROXMOX_CONFIGURATION_INCOMPLETE: '运行资源配置不完整',
+  INSTANCE_GUACAMOLE_MAPPING_INCOMPLETE: '连接映射不完整',
+  INSTANCE_COMPATIBILITY_MISMATCH: '共享池兼容性不匹配',
+  INSTANCE_REUSE_NOT_READY: '工作空间尚未完成复用复核',
+  INSTANCE_NOT_AVAILABLE: '工作空间当前不可分配',
+  INSTANCE_OFFLINE: '工作空间处于离线状态',
+  INSTANCE_ACTIVE_FACTS: '工作空间仍有活动事实',
+  INSTANCE_PROXMOX_NOT_RUNNING: 'VM 当前未处于运行状态',
+  INSTANCE_PROXMOX_STALE: 'VM 运行状态已过期',
+  INSTANCE_PROXMOX_ERROR: 'VM 运行状态读取失败',
+  VM_EXTERNAL_STATUS_UNSAFE: 'VM 运行状态不安全',
+  WORKSPACE_BUSY: '当前没有可用工作空间',
+  ENVIRONMENT_NO_SAFE_MEMBER: '没有满足安全门禁的工作空间成员',
+  RESOURCE_STATUS_UNAVAILABLE: '资源状态暂不可用',
+  WORKSPACE_INCOMPATIBLE: '工作空间配置不兼容',
+  VM_OFFLINE: '工作空间处于离线状态',
 }
 
 function resourceCheckLabel(key: string): string {
   return resourceCheckLabels[key] ?? key
+}
+
+function resourceReasonLabel(code: string | null | undefined): string {
+  return code
+    ? (resourceReasonLabels[code] ?? '状态待确认，请查看管理员诊断')
+    : '检查通过'
+}
+
+function environmentStatusCategory(
+  environment: RemoteEnvironment,
+): RemoteEnvironmentStatusCategory {
+  if (environment.status_category) return environment.status_category
+  if (environment.status === 'DISABLED') return 'DISABLED'
+  if (environment.status === 'MAINTENANCE') return 'MAINTENANCE'
+  const reasons = [
+    ...(environment.evaluation?.reason_codes ?? []),
+    ...(environment.evaluation?.members.flatMap(
+      (member) => member.reason_codes,
+    ) ?? []),
+  ]
+  if (
+    reasons.some((reason) =>
+      [
+        'HOSPITAL_NOT_AVAILABLE',
+        'ENVIRONMENT_NOT_ENABLED',
+        'WORKSPACE_ASSIGNMENT_INVALID',
+        'WORKSPACE_POOL_INVALID',
+        'WORKSPACE_POOL_DISABLED',
+        'WORKSPACE_POOL_COMPATIBILITY_UNAVAILABLE',
+        'WORKSPACE_INCOMPATIBLE',
+        'INSTANCE_ASSIGNMENT_INVALID',
+        'INSTANCE_PROXMOX_CONFIGURATION_INCOMPLETE',
+        'INSTANCE_GUACAMOLE_MAPPING_INCOMPLETE',
+        'INSTANCE_COMPATIBILITY_MISMATCH',
+        'INSTANCE_REUSE_NOT_READY',
+      ].includes(reason),
+    )
+  ) {
+    return 'CONFIGURATION_ERROR'
+  }
+  if (
+    reasons.some((reason) =>
+      [
+        'INSTANCE_PROXMOX_STALE',
+        'INSTANCE_PROXMOX_ERROR',
+        'INSTANCE_PROXMOX_NOT_RUNNING',
+      ].includes(reason),
+    )
+  ) {
+    return 'STALE_STATUS'
+  }
+  if (
+    environment.occupancy?.state === 'OCCUPIED' ||
+    environment.occupancy?.state === 'RELEASING'
+  ) {
+    return 'OCCUPIED'
+  }
+  if (
+    environment.occupancy?.state === 'CAPACITY' &&
+    environment.occupancy.capacity_available === 0
+  ) {
+    return 'OCCUPIED'
+  }
+  return environment.requestable ? 'AVAILABLE' : 'UNKNOWN'
+}
+
+function environmentStatusCategoryLabel(
+  environment: RemoteEnvironment,
+): string {
+  return (
+    resourceStatusCategoryLabels[environmentStatusCategory(environment)] ??
+    '状态待确认'
+  )
+}
+
+function environmentPrimaryReason(environment: RemoteEnvironment): string {
+  const code =
+    environment.evaluation?.reason_codes[0] ??
+    environment.availability_error_code ??
+    null
+  if (code) return resourceReasonLabel(code)
+  return environmentStatusCategory(environment) === 'AVAILABLE'
+    ? '配置检查通过，可申请'
+    : environmentStatusCategoryLabel(environment)
+}
+
+function failedChecks(environment: RemoteEnvironment) {
+  return environment.evaluation?.checks.filter((check) => !check.passed) ?? []
+}
+
+function passedChecks(environment: RemoteEnvironment) {
+  return environment.evaluation?.checks.filter((check) => check.passed) ?? []
+}
+
+function formatLocalTime(value: number | null): string {
+  return value === null
+    ? '暂无记录'
+    : formatApiDateTime(new Date(value).toISOString())
 }
 
 function proxmoxStatusLabel(status: string | null): string {
@@ -208,12 +378,19 @@ async function load(
     const [poolItems, instanceItems, environmentItems] = await Promise.all([
       props.api.listWorkspacePools(),
       props.api.listWorkspaceInstances({ limit: 100 }),
-      props.api.listRemoteEnvironments({ limit: 100 }),
+      props.api.listRemoteEnvironments({
+        name: appliedEnvironmentName.value || undefined,
+        status: appliedEnvironmentStatus.value || undefined,
+        offset: environmentOffset.value,
+        limit: environmentPageSize,
+      }),
     ])
     if (requestRevision !== mutationRevision) return false
     pools.value = poolItems
     instances.value = instanceItems
     environments.value = environmentItems
+    environmentTotal.value = environmentItems.total ?? environmentItems.length
+    environmentFetchedAt.value = Date.now()
     const nextFreshness =
       poolItems.freshness ??
       instanceItems.freshness ??
@@ -247,6 +424,26 @@ async function load(
       polling.reschedule()
     }
   }
+}
+
+async function applyEnvironmentFilters(): Promise<void> {
+  appliedEnvironmentName.value = environmentNameFilter.value.trim()
+  appliedEnvironmentStatus.value = environmentStatusFilter.value
+  environmentOffset.value = 0
+  if (await load(true)) polling.markFresh()
+}
+
+async function clearEnvironmentFilters(): Promise<void> {
+  environmentNameFilter.value = ''
+  environmentStatusFilter.value = ''
+  await applyEnvironmentFilters()
+}
+
+async function goEnvironmentPage(offset: number): Promise<void> {
+  const nextOffset = Math.max(0, Math.min(offset, environmentLastOffset.value))
+  if (nextOffset === environmentOffset.value) return
+  environmentOffset.value = nextOffset
+  if (await load(true)) polling.markFresh()
 }
 
 function markMutationStarted(): void {
@@ -537,17 +734,27 @@ async function refreshInstance(instance: WorkspaceInstance): Promise<void> {
   if (requestInFlight.value || !props.api.refreshWorkspaceInstance) return
   activeLoadCount += 1
   requestInFlight.value = true
+  refreshingInstanceId.value = instance.id
   markMutationStarted()
   errorMessage.value = ''
   try {
-    await props.api.refreshWorkspaceInstance(instance.id)
-    noticeMessage.value = 'Proxmox 状态已刷新。'
+    const refreshed = await props.api.refreshWorkspaceInstance(instance.id)
+    noticeMessage.value =
+      '已更新“' +
+      instance.vm_name +
+      '”运行状态；观测时间：' +
+      formatDate(refreshed.proxmox_last_synced_at) +
+      '。'
     if (await load(true)) polling.markFresh()
   } catch (error) {
-    errorMessage.value = errorText(error, 'Proxmox 状态刷新失败')
+    errorMessage.value =
+      errorText(error, '运行状态更新失败') + ' 可稍后重试；原有观测结果已保留。'
   } finally {
     activeLoadCount -= 1
-    if (activeLoadCount === 0) requestInFlight.value = false
+    if (activeLoadCount === 0) {
+      requestInFlight.value = false
+      refreshingInstanceId.value = null
+    }
     polling.reschedule()
   }
 }
@@ -610,7 +817,7 @@ onBeforeUnmount(() => {
           data-testid="refresh-resources"
           @click="polling.refreshManually"
         >
-          {{ requestInFlight ? '刷新中…' : '刷新状态' }}
+          {{ listRefreshLabel }}
         </button>
         <button
           v-if="isAdmin"
@@ -652,7 +859,7 @@ onBeforeUnmount(() => {
       最近成功刷新：{{ formatDate(freshness?.last_successful_refresh_at) }}；
       服务端数据时间：{{ formatDate(freshness?.data_updated_at) }}
       <span v-if="freshnessIsStale" class="form-error">
-        状态可能陈旧，请点击“刷新状态”重试。
+        列表可能陈旧，状态可能陈旧，请点击“刷新列表”重读平台数据。
       </span>
     </p>
     <StatePanel
@@ -682,85 +889,286 @@ onBeforeUnmount(() => {
           <div>
             <h2 id="resource-checklist-title">环境配置检查</h2>
             <p class="muted">
-              检查清单由服务端统一评估；启用环境出现动态故障时不会自动停用，申请仍会安全阻断。
+              检查清单由服务端统一评估；列表刷新只重读平台数据，运行状态须对精确实例执行更新。
             </p>
           </div>
-          <span class="source-state">{{ environments.length }} 个</span>
+          <span class="source-state">共 {{ environmentTotal }} 个环境</span>
         </div>
+        <div
+          class="resource-filters"
+          role="search"
+          aria-label="环境筛选"
+          data-testid="resource-filters"
+        >
+          <label class="search-field" for="resource-name-filter">
+            <span>环境名称</span>
+            <input
+              id="resource-name-filter"
+              v-model="environmentNameFilter"
+              type="search"
+              autocomplete="off"
+              placeholder="搜索环境名称"
+              @keyup.enter="applyEnvironmentFilters"
+            />
+          </label>
+          <label class="filter-field" for="resource-status-filter">
+            <span>环境状态</span>
+            <select
+              id="resource-status-filter"
+              v-model="environmentStatusFilter"
+            >
+              <option value="">全部状态</option>
+              <option value="CONFIGURING">配置中</option>
+              <option value="ENABLED">已启用</option>
+              <option value="MAINTENANCE">维护中</option>
+              <option value="DISABLED">已停用</option>
+            </select>
+          </label>
+          <div class="filter-actions">
+            <button
+              class="primary-button compact-button"
+              type="button"
+              @click="applyEnvironmentFilters"
+            >
+              应用筛选
+            </button>
+            <button
+              class="secondary-button compact-button"
+              type="button"
+              :disabled="!environmentNameFilter && !environmentStatusFilter"
+              @click="clearEnvironmentFilters"
+            >
+              清除
+            </button>
+          </div>
+        </div>
+        <p
+          class="source-state resource-page-summary"
+          data-testid="resource-page-summary"
+        >
+          当前页显示 {{ environmentPageStart }}–{{ environmentPageEnd }}，共
+          {{ environmentTotal }} 个结果；第 {{ environmentPageNumber }} /
+          {{ environmentPageCount }} 页。页面获取时间：{{
+            formatLocalTime(environmentFetchedAt)
+          }}
+        </p>
         <StatePanel
           v-if="!environments.length"
           title="暂无远程环境"
-          message="请先在医院详情中创建远程环境。"
+          :message="
+            appliedEnvironmentName || appliedEnvironmentStatus
+              ? '没有符合筛选条件的环境，请调整筛选后重试。'
+              : '请先在医院详情中创建远程环境。'
+          "
         />
         <div v-else class="resource-checklist-list">
           <article
             v-for="environment in environments"
             :key="environment.id"
             class="resource-checklist-card"
+            data-testid="resource-card"
           >
             <div class="card-topline">
-              <strong>{{ environment.name }}</strong>
+              <div>
+                <strong>{{ environment.name }}</strong>
+                <small class="muted resource-meta">
+                  {{
+                    environmentTypeLabels[environment.environment_type] ??
+                    '其他'
+                  }}
+                  ·
+                  {{
+                    environment.workspace_policy === 'POOL'
+                      ? '共享池'
+                      : '专属环境'
+                  }}
+                  ·
+                  {{
+                    environmentStatusLabels[environment.status] ?? '状态待确认'
+                  }}
+                </small>
+              </div>
               <span
                 :class="[
                   'status-pill',
-                  environment.requestable ? '' : 'status-configuring',
+                  environmentStatusCategory(environment) === 'AVAILABLE'
+                    ? ''
+                    : environmentStatusCategory(environment) ===
+                        'CONFIGURATION_ERROR'
+                      ? 'audit-failure'
+                      : 'status-configuring',
                 ]"
               >
-                {{ resourceStateLabel(environment.computed_state) }}
+                {{ environmentStatusCategoryLabel(environment) }}
               </span>
             </div>
             <p
-              v-if="environment.evaluation"
-              class="muted"
-              data-testid="resource-checklist-summary"
+              v-if="environment.requestable === false"
+              class="muted resource-availability-hint"
             >
-              安全成员 {{ environment.evaluation.safe_member_count }}/
-              {{ environment.evaluation.member_count }}
-              <span v-if="environment.evaluation.reason_codes.length">
-                · {{ environment.evaluation.reason_codes[0] }}
-              </span>
+              暂不可申请；{{ environmentPrimaryReason(environment) }}
             </p>
-            <ul v-if="environment.evaluation" class="resource-checklist">
-              <li
-                v-for="check in environment.evaluation.checks"
-                :key="check.key"
-                :class="check.passed ? 'check-pass' : 'check-fail'"
-              >
-                <span>{{ check.passed ? '✓' : '!' }}</span>
-                <span>{{ resourceCheckLabel(check.key) }}</span>
-                <small v-if="check.reason_code" class="status-code">
-                  {{ check.reason_code }}
-                </small>
-              </li>
-            </ul>
-            <ul
-              v-if="environment.evaluation?.members.length"
-              class="resource-checklist-members"
-            >
-              <li
-                v-for="member in environment.evaluation.members"
-                :key="member.instance_id"
-                :class="member.safe ? 'check-pass' : 'check-fail'"
-              >
-                <span>{{ member.safe ? '✓' : '!' }}</span>
-                <span>
-                  {{ member.safe ? '安全成员' : '已排除成员' }}
-                  <small class="status-code">{{ member.instance_id }}</small>
-                </span>
-                <small class="status-code">
+            <dl class="resource-summary-grid">
+              <div>
+                <dt>可用成员</dt>
+                <dd>
+                  <span v-if="environment.evaluation">安全成员 </span>
                   {{
-                    member.reason_codes.length
-                      ? member.reason_codes.join('、')
-                      : 'READY'
+                    environment.evaluation
+                      ? environment.evaluation.safe_member_count +
+                        '/' +
+                        environment.evaluation.member_count
+                      : '暂无检查数据'
                   }}
-                </small>
-              </li>
-            </ul>
-            <p v-else-if="!environment.evaluation" class="muted">
+                </dd>
+              </div>
+              <div>
+                <dt>主要原因</dt>
+                <dd>{{ environmentPrimaryReason(environment) }}</dd>
+              </div>
+            </dl>
+            <details
+              v-if="failedChecks(environment).length"
+              class="resource-details"
+            >
+              <summary>
+                失败检查（{{ failedChecks(environment).length }}）
+              </summary>
+              <ul class="resource-checklist">
+                <li
+                  v-for="check in failedChecks(environment)"
+                  :key="check.key"
+                  class="check-fail"
+                >
+                  <span>!</span>
+                  <span>{{ resourceCheckLabel(check.key) }}</span>
+                  <small>{{ resourceReasonLabel(check.reason_code) }}</small>
+                </li>
+              </ul>
+            </details>
+            <details
+              v-if="passedChecks(environment).length"
+              class="resource-details"
+            >
+              <summary>
+                已通过检查（{{ passedChecks(environment).length }}）
+              </summary>
+              <ul class="resource-checklist">
+                <li
+                  v-for="check in passedChecks(environment)"
+                  :key="check.key"
+                  class="check-pass"
+                >
+                  <span>✓</span>
+                  <span>{{ resourceCheckLabel(check.key) }}</span>
+                  <small>{{ resourceReasonLabel(check.reason_code) }}</small>
+                </li>
+              </ul>
+            </details>
+            <details
+              v-if="environment.evaluation?.members.length"
+              class="resource-details"
+            >
+              <summary>
+                工作空间成员（{{ environment.evaluation.member_count }}）
+              </summary>
+              <ul class="resource-checklist-members">
+                <li
+                  v-for="member in environment.evaluation.members"
+                  :key="member.instance_id"
+                  :class="member.safe ? 'check-pass' : 'check-fail'"
+                >
+                  <span>{{ member.safe ? '✓' : '!' }}</span>
+                  <span>
+                    {{ member.workspace_name || '工作空间名称未设置' }}
+                    <small class="muted">{{
+                      member.safe ? '可用成员' : '已排除成员'
+                    }}</small>
+                  </span>
+                  <small>{{ member.safe ? '可用' : '暂不可用' }}</small>
+                </li>
+              </ul>
+            </details>
+            <details class="resource-details resource-diagnostics">
+              <summary>管理员诊断详情</summary>
+              <p class="muted">诊断码仅供管理员排查，不能替代安全处理入口。</p>
+              <ul class="resource-checklist">
+                <li
+                  v-for="code in environment.evaluation?.reason_codes ?? []"
+                  :key="code"
+                >
+                  <span class="status-code">{{ code }}</span>
+                  <span>{{ resourceReasonLabel(code) }}</span>
+                </li>
+              </ul>
+              <ul
+                v-if="environment.evaluation?.members.length"
+                class="resource-checklist-members"
+              >
+                <li
+                  v-for="member in environment.evaluation.members"
+                  :key="'diagnostic-' + member.instance_id"
+                >
+                  <span class="status-code">{{ member.instance_id }}</span>
+                  <span>
+                    {{ member.reason_codes.join('、') || 'READY' }} ·
+                    {{
+                      member.reason_codes.map(resourceReasonLabel).join('、') ||
+                      '检查通过'
+                    }}
+                  </span>
+                </li>
+              </ul>
+            </details>
+            <p v-if="!environment.evaluation" class="muted">
               服务端尚未返回配置检查清单。
             </p>
+            <div class="resource-card-actions">
+              <button
+                class="secondary-button compact-button"
+                type="button"
+                @click="
+                  environment.hospital_id &&
+                  navigate({ name: 'hospital', id: environment.hospital_id })
+                "
+              >
+                查看医院
+              </button>
+            </div>
           </article>
         </div>
+        <nav
+          v-if="environmentPageCount > 1"
+          class="pagination"
+          aria-label="环境列表分页"
+          data-testid="resource-pagination"
+        >
+          <span>服务端分页，每页 {{ environmentPageSize }} 个</span>
+          <div>
+            <button
+              class="secondary-button compact-button"
+              type="button"
+              :disabled="environmentOffset === 0 || requestInFlight"
+              @click="
+                goEnvironmentPage(environmentOffset - environmentPageSize)
+              "
+            >
+              上一页
+            </button>
+            <button
+              class="secondary-button compact-button"
+              type="button"
+              :disabled="
+                environmentOffset >= environmentLastOffset || requestInFlight
+              "
+              @click="
+                goEnvironmentPage(environmentOffset + environmentPageSize)
+              "
+            >
+              下一页
+            </button>
+          </div>
+        </nav>
       </section>
 
       <section class="panel" aria-labelledby="pool-list-title">
@@ -895,6 +1303,9 @@ onBeforeUnmount(() => {
                   <small v-if="instance.proxmox_status" class="status-code">{{
                     instance.proxmox_status
                   }}</small>
+                  <small class="muted resource-observed-at">
+                    PVE观测：{{ formatDate(instance.proxmox_last_synced_at) }}
+                  </small>
                 </td>
                 <td class="actions-cell">
                   <button
@@ -908,10 +1319,16 @@ onBeforeUnmount(() => {
                   <button
                     class="secondary-button compact-button"
                     type="button"
-                    :disabled="requestInFlight"
+                    :disabled="
+                      requestInFlight || refreshingInstanceId === instance.id
+                    "
                     @click="refreshInstance(instance)"
                   >
-                    刷新
+                    {{
+                      refreshingInstanceId === instance.id
+                        ? '更新中…'
+                        : '更新运行状态'
+                    }}
                   </button>
                   <button
                     v-if="
@@ -974,11 +1391,16 @@ onBeforeUnmount(() => {
           }}”标记为可复用。
         </p>
         <form v-if="poolDialog" @submit.prevent="submitPool">
-          <label
-            >共享池名称<input v-model="poolForm.name" required maxlength="255"
+          <label for="pool-name"
+            >共享池名称<input
+              id="pool-name"
+              v-model="poolForm.name"
+              required
+              maxlength="255"
           /></label>
-          <label
+          <label for="pool-compatibility"
             >兼容性配置（写入后不回显）<input
+              id="pool-compatibility"
               v-model="poolForm.compatibility_key"
               type="password"
               autocomplete="off"
@@ -1007,14 +1429,16 @@ onBeforeUnmount(() => {
           </div>
         </form>
         <form v-else-if="instanceMode" @submit.prevent="submitInstance">
-          <label
+          <label for="instance-vm-name"
             >工作空间名称<input
+              id="instance-vm-name"
               v-model="instanceForm.vm_name"
               required
               maxlength="255"
           /></label>
-          <label
+          <label for="instance-status"
             >状态<select
+              id="instance-status"
               v-model="instanceForm.status"
               data-testid="instance-status"
               :disabled="instanceMode === 'edit' && !statusCanBeEdited()"
@@ -1033,8 +1457,9 @@ onBeforeUnmount(() => {
               >当前仍有活动租约或会话，只能由生命周期流程修改状态。</span
             ></label
           >
-          <label
+          <label for="instance-assignment-type"
             >归属类型<select
+              id="instance-assignment-type"
               :value="instanceForm.pool_id ? 'POOL' : 'DEDICATED'"
               @change="changeAssignment"
             >
@@ -1042,16 +1467,21 @@ onBeforeUnmount(() => {
               <option value="DEDICATED">专属环境</option>
             </select></label
           >
-          <label v-if="instanceForm.pool_id"
-            >共享池<select v-model="instanceForm.pool_id" required>
+          <label v-if="instanceForm.pool_id" for="instance-pool"
+            >共享池<select
+              id="instance-pool"
+              v-model="instanceForm.pool_id"
+              required
+            >
               <option value="" disabled>请选择共享池</option>
               <option v-for="pool in pools" :key="pool.id" :value="pool.id">
                 {{ pool.name }}
               </option>
             </select></label
           >
-          <label v-else
+          <label v-else for="instance-environment"
             >专属环境<select
+              id="instance-environment"
               v-model="instanceForm.dedicated_environment_id"
               required
             >
@@ -1065,8 +1495,9 @@ onBeforeUnmount(() => {
               </option>
             </select></label
           >
-          <label v-if="instanceForm.pool_id"
+          <label v-if="instanceForm.pool_id" for="instance-compatibility"
             >兼容性配置（写入后不回显）<input
+              id="instance-compatibility"
               v-model="instanceForm.compatibility_key"
               type="password"
               autocomplete="off"
@@ -1077,9 +1508,10 @@ onBeforeUnmount(() => {
               )
             }}</span></label
           >
-          <div class="form-grid">
-            <label
+          <div class="resource-form-grid">
+            <label for="instance-proxmox-node"
               >Proxmox 节点<input
+                id="instance-proxmox-node"
                 v-model="instanceForm.proxmox_node"
                 data-testid="instance-proxmox-node"
                 :required="instanceMode === 'create'"
@@ -1095,8 +1527,9 @@ onBeforeUnmount(() => {
                   'Proxmox 节点',
                 )
               }}</span></label
-            ><label
+            ><label for="instance-proxmox-vm-id"
               >VM ID<input
+                id="instance-proxmox-vm-id"
                 v-model="instanceForm.proxmox_vm_id"
                 data-testid="instance-proxmox-vm-id"
                 :required="instanceMode === 'create'"
@@ -1112,9 +1545,10 @@ onBeforeUnmount(() => {
               }}</span></label
             >
           </div>
-          <div class="form-grid">
-            <label
+          <div class="resource-form-grid">
+            <label for="instance-vm-ip"
               >VM 地址（可选）<input
+                id="instance-vm-ip"
                 v-model="instanceForm.vm_ip"
                 :placeholder="
                   instanceMode === 'edit' && selectedInstance?.vm_ip_configured
@@ -1124,8 +1558,9 @@ onBeforeUnmount(() => {
               /><span v-if="instanceMode === 'edit'" class="muted">{{
                 configuredHint(selectedInstance?.vm_ip_configured, 'VM 地址')
               }}</span></label
-            ><label
+            ><label for="instance-guacamole-id"
               >Guacamole 连接标识（可选）<input
+                id="instance-guacamole-id"
                 v-model="instanceForm.guacamole_connection_id"
                 :placeholder="
                   instanceMode === 'edit' &&

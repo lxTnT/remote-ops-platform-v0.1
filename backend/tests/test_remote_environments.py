@@ -345,6 +345,83 @@ def test_remote_environment_list_uses_bounded_batch_evaluation(remote_context) -
     assert len(select_statements) <= 10
 
 
+def test_admin_environment_list_has_server_filters_counts_and_member_names(remote_context) -> None:
+    factory, hospital, _operator, admin = remote_context
+    with factory() as session:
+        for index in range(12):
+            environment = RemoteEnvironment(
+                id=uuid.uuid4(),
+                hospital_id=hospital.id,
+                name=f"B资源环境-{index:02d}",
+                environment_type=EnvironmentType.TEST,
+                workspace_policy=WorkspacePolicy.DEDICATED,
+                status=(
+                    RemoteEnvironmentStatus.ENABLED
+                    if index % 2 == 0
+                    else RemoteEnvironmentStatus.MAINTENANCE
+                ),
+            )
+            session.add(environment)
+            if index == 0:
+                session.flush()
+                session.add(
+                    WorkspaceInstance(
+                        dedicated_environment_id=environment.id,
+                        proxmox_node="redacted-node",
+                        proxmox_vm_id=4100,
+                        vm_name="B工作空间-00",
+                        guacamole_connection_id="connection-redacted-b-00",
+                        status=WorkspaceInstanceStatus.AVAILABLE,
+                        reuse_status=WorkspaceReuseStatus.READY,
+                        proxmox_status=ProxmoxStatus.RUNNING,
+                        proxmox_last_synced_at=utcnow(),
+                    )
+                )
+        session.commit()
+
+    with _client(factory, user=admin, admin=admin) as client:
+        page = client.get(
+            "/api/v1/remote-environments",
+            params={"offset": 2, "limit": 3, "include_freshness": "true"},
+        )
+        assert page.status_code == 200
+        body = page.json()
+        assert body["total"] == 12
+        assert body["offset"] == 2
+        assert body["limit"] == 3
+        assert len(body["items"]) == 3
+        assert body["items"][0]["name"] == "B资源环境-02"
+
+        filtered = client.get(
+            "/api/v1/remote-environments",
+            params={
+                "name": "B资源环境",
+                "status": "MAINTENANCE",
+                "include_freshness": "true",
+            },
+        )
+        assert filtered.status_code == 200
+        filtered_body = filtered.json()
+        assert filtered_body["total"] == 6
+        assert [item["name"] for item in filtered_body["items"]] == [
+            "B资源环境-01",
+            "B资源环境-03",
+            "B资源环境-05",
+            "B资源环境-07",
+            "B资源环境-09",
+            "B资源环境-11",
+        ]
+
+        member = client.get(
+            "/api/v1/remote-environments",
+            params={"name": "B资源环境-00", "include_freshness": "true"},
+        )
+        assert member.status_code == 200
+        member_item = member.json()["items"][0]
+        assert member_item["status_category"] == "AVAILABLE"
+        assert member_item["evaluation"]["members"][0]["workspace_name"] == "B工作空间-00"
+
+
 def test_admin_create_patch_audit_and_write_only_fields(remote_context) -> None:
     factory, hospital, operator, admin = remote_context
     with _client(factory, user=admin, admin=admin) as client:
@@ -531,11 +608,16 @@ def test_enabled_external_fault_is_visible_to_admin_but_redacted_for_operator(
         body = response.json()[0]
         assert body["status"] == "ENABLED"
         assert body["computed_state"] == "UNAVAILABLE"
+        assert body["status_category"] == "STALE_STATUS"
         assert body["requestable"] is False
         assert body["availability_error_code"] == "VM_EXTERNAL_STATUS_UNSAFE"
         assert body["availability_message"] == "工作空间状态待确认，请稍后重试。"
         assert body["evaluation"]["reason_codes"]
         assert "INSTANCE_PROXMOX_NOT_RUNNING" in body["evaluation"]["reason_codes"]
+        assert (
+            body["evaluation"]["members"][0]["workspace_name"]
+            == "脱敏状态异常工作空间"
+        )
 
     with _client(factory, user=operator, admin=admin) as client:
         response = client.get(
@@ -546,6 +628,7 @@ def test_enabled_external_fault_is_visible_to_admin_but_redacted_for_operator(
         body = response.json()[0]
         assert body["status"] == "ENABLED"
         assert body["computed_state"] == "UNAVAILABLE"
+        assert body["status_category"] == "STALE_STATUS"
         assert body["requestable"] is False
         assert body["availability_error_code"] == "VM_EXTERNAL_STATUS_UNSAFE"
         assert body["availability_message"] == "工作空间状态待确认，请稍后重试。"

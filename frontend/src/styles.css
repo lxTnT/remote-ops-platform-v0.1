@@ -434,6 +434,76 @@ h3 {
 .resource-checklist-card .card-topline {
   margin-bottom: 6px;
 }
+.resource-meta,
+.resource-observed-at {
+  display: block;
+  margin-top: 4px;
+}
+.resource-filters {
+  display: grid;
+  grid-template-columns: minmax(220px, 1fr) 220px auto;
+  align-items: end;
+  gap: 12px;
+  margin: 14px 0 8px;
+}
+.resource-filters .search-field,
+.resource-filters .filter-field {
+  width: auto;
+}
+.filter-actions {
+  display: flex;
+  gap: 8px;
+}
+.resource-page-summary {
+  margin: 0 0 12px;
+}
+.resource-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin: 12px 0 0;
+}
+.resource-summary-grid > div {
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: #f4f8f7;
+}
+.resource-summary-grid dt {
+  color: var(--fe-subtle);
+  font-size: 0.74rem;
+}
+.resource-summary-grid dd {
+  margin: 4px 0 0;
+  color: #314b5b;
+  font-size: 0.82rem;
+  font-weight: 700;
+}
+.resource-details {
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid #edf2f0;
+}
+.resource-details summary {
+  cursor: pointer;
+  color: #345666;
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+.resource-details[open] summary {
+  margin-bottom: 8px;
+}
+.resource-details .resource-checklist,
+.resource-details .resource-checklist-members {
+  margin-top: 0;
+}
+.resource-diagnostics {
+  color: var(--fe-muted);
+}
+.resource-card-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 12px;
+}
 .resource-checklist {
   display: grid;
   gap: 6px;
@@ -812,6 +882,41 @@ h3 {
 }
 .environment-form textarea {
   resize: vertical;
+}
+.resource-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  margin-top: 14px;
+}
+.resource-form-grid label,
+.modal-card form > label {
+  display: block;
+  color: #49606d;
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+.resource-form-grid input,
+.resource-form-grid select,
+.modal-card form > label input,
+.modal-card form > label select {
+  display: block;
+  width: 100%;
+  margin-top: 7px;
+  padding: 10px 11px;
+  border: 1px solid var(--fe-border-strong);
+  border-radius: 8px;
+  color: var(--fe-ink);
+  background: var(--fe-surface);
+  font: inherit;
+  font-weight: 400;
+}
+.resource-form-grid input:focus,
+.resource-form-grid select:focus,
+.modal-card form > label input:focus,
+.modal-card form > label select:focus {
+  outline: 3px solid rgb(20 115 107 / 16%);
+  border-color: var(--fe-brand);
 }
 .transfer-policy-fieldset {
   border: 1px solid var(--fe-border);
@@ -1362,6 +1467,15 @@ tbody tr:hover {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
+  .resource-filters {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .resource-filters .filter-actions {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+  }
+
   .filter-field {
     width: auto;
   }
@@ -1438,8 +1552,18 @@ tbody tr:hover {
     grid-template-columns: 1fr;
   }
 
+  .resource-filters,
+  .resource-summary-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .resource-filters .filter-actions {
+    grid-column: auto;
+  }
+
   .environment-card .compact-details,
-  .environment-form {
+  .environment-form,
+  .resource-form-grid {
     grid-template-columns: 1fr;
   }
 

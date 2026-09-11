@@ -98,6 +98,42 @@ describe('platform API session handling', () => {
     )
   })
 
+  it('sends server-side resource filters and preserves page counts', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        items: [],
+        freshness: {
+          server_time: '2026-08-27T00:00:00Z',
+          data_updated_at: null,
+          last_successful_refresh_at: '2026-08-27T00:00:00Z',
+        },
+        total: 50,
+        offset: 10,
+        limit: 10,
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const environments = await platformApi.listRemoteEnvironments!({
+      name: '脱敏环境',
+      status: 'ENABLED',
+      offset: 10,
+      limit: 10,
+    })
+
+    expect(environments.total).toBe(50)
+    expect(environments.offset).toBe(10)
+    expect(environments.limit).toBe(10)
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
+      'name=%E8%84%B1%E6%95%8F%E7%8E%AF%E5%A2%83',
+    )
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('status=ENABLED')
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('offset=10')
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('limit=10')
+  })
+
   it('normalizes an empty refresh-aware sync run envelope', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,

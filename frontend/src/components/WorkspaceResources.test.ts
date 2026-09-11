@@ -2,6 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type {
+  ApiCollection,
   CurrentUser,
   PlatformApi,
   RemoteEnvironment,
@@ -68,6 +69,64 @@ function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
   } as unknown as PlatformApi
 }
 
+function environmentFixture(
+  index: number,
+  overrides: Partial<RemoteEnvironment> = {},
+): RemoteEnvironment {
+  const available = index % 2 === 0
+  return {
+    id: 'environment-redacted-' + index,
+    hospital_id: 'hospital-redacted-' + (index % 3),
+    name: 'B合成环境-' + String(index).padStart(2, '0'),
+    environment_type: available ? 'TEST' : 'PRODUCTION',
+    vpn_vendor: null,
+    vpn_auth_type: null,
+    workspace_policy: 'DEDICATED',
+    workspace_pool_id: null,
+    status: available ? 'ENABLED' : 'MAINTENANCE',
+    instructions: null,
+    computed_state: available ? 'READY' : 'CONFIGURATION_ERROR',
+    status_category: available ? 'AVAILABLE' : 'CONFIGURATION_ERROR',
+    requestable: available,
+    availability_error_code: available ? null : 'WORKSPACE_POOL_INVALID',
+    evaluation: {
+      computed_state: available ? 'READY' : 'CONFIGURATION_ERROR',
+      requestable: available,
+      reason_codes: available ? [] : ['WORKSPACE_POOL_INVALID'],
+      checks: [
+        {
+          key: 'ENVIRONMENT_ENABLED',
+          passed: available,
+          reason_code: available ? null : 'ENVIRONMENT_NOT_ENABLED',
+        },
+      ],
+      members: [
+        {
+          instance_id: 'member-redacted-' + index,
+          workspace_name: '工作空间-' + index,
+          safe: available,
+          reason_codes: available ? [] : ['INSTANCE_REUSE_NOT_READY'],
+        },
+      ],
+      member_count: 1,
+      safe_member_count: available ? 1 : 0,
+    },
+    ...overrides,
+  }
+}
+
+function environmentPage(
+  items: RemoteEnvironment[],
+  total: number,
+  offset: number,
+): ApiCollection<RemoteEnvironment> {
+  const page = items as ApiCollection<RemoteEnvironment>
+  page.total = total
+  page.offset = offset
+  page.limit = 10
+  return page
+}
+
 describe('WorkspaceResources', () => {
   afterEach(() => {
     vi.useRealTimers()
@@ -127,7 +186,7 @@ describe('WorkspaceResources', () => {
 
     const refresh = wrapper
       .findAll('button')
-      .find((button) => button.text() === '刷新')
+      .find((button) => button.text() === '更新运行状态')
     expect(refresh).toBeDefined()
     await refresh!.trigger('click')
     await flushPromises()
@@ -371,5 +430,178 @@ describe('WorkspaceResources', () => {
     const call = vi.mocked(updateInstance!).mock.calls[0]
     expect(call?.[0]).toBe(runtimeInstance.id)
     expect(call?.[1]).not.toHaveProperty('status')
+  })
+
+  it('renders 50 mixed environments through server pagination and scoped counts', async () => {
+    const allEnvironments = Array.from({ length: 50 }, (_, index) =>
+      environmentFixture(index),
+    )
+    const listRemoteEnvironments = vi
+      .fn()
+      .mockImplementation(
+        async (query?: {
+          name?: string
+          status?: 'CONFIGURING' | 'ENABLED' | 'MAINTENANCE' | 'DISABLED'
+          offset?: number
+          limit?: number
+        }) => {
+          const name = query?.name ?? ''
+          const status = query?.status
+          const filtered = allEnvironments.filter(
+            (environment) =>
+              environment.name.includes(name) &&
+              (!status || environment.status === status),
+          )
+          const offset = query?.offset ?? 0
+          const limit = query?.limit ?? 10
+          return environmentPage(
+            filtered.slice(offset, offset + limit),
+            filtered.length,
+            offset,
+          )
+        },
+      )
+    const api = apiWith({ listRemoteEnvironments })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    expect(wrapper.findAll('[data-testid="resource-card"]')).toHaveLength(10)
+    expect(
+      wrapper.get('[data-testid="resource-page-summary"]').text(),
+    ).toContain('共 50 个结果')
+    expect(
+      wrapper
+        .findAll('[data-testid="resource-checklist-panel"] details')
+        .every((details) => details.attributes('open') === undefined),
+    ).toBe(true)
+    expect(wrapper.text()).toContain('可申请')
+    expect(wrapper.text()).toContain('配置异常')
+
+    await wrapper
+      .get('[data-testid="resource-pagination"] button:last-child')
+      .trigger('click')
+    await flushPromises()
+    expect(listRemoteEnvironments).toHaveBeenLastCalledWith(
+      expect.objectContaining({ offset: 10, limit: 10 }),
+    )
+
+    await wrapper.get('#resource-name-filter').setValue('B合成环境-4')
+    await wrapper.get('#resource-status-filter').setValue('ENABLED')
+    await wrapper
+      .get('[data-testid="resource-filters"] button')
+      .trigger('click')
+    await flushPromises()
+    expect(listRemoteEnvironments).toHaveBeenLastCalledWith({
+      name: 'B合成环境-4',
+      status: 'ENABLED',
+      offset: 0,
+      limit: 10,
+    })
+    expect(
+      wrapper.get('[data-testid="resource-page-summary"]').text(),
+    ).toContain('共 5 个结果')
+    wrapper.unmount()
+  })
+
+  it('keeps list refresh GET-only and runtime refresh exact with read-back', async () => {
+    const listWorkspaceInstances = vi
+      .fn()
+      .mockResolvedValueOnce([instance])
+      .mockResolvedValueOnce([instance])
+      .mockResolvedValueOnce([instance])
+    const refreshWorkspaceInstance = vi.fn().mockResolvedValue({
+      ...instance,
+      proxmox_status: 'STOPPED',
+      proxmox_last_synced_at: '2026-08-16T00:00:00Z',
+    })
+    const api = apiWith({ listWorkspaceInstances, refreshWorkspaceInstance })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="refresh-resources"]').trigger('click')
+    await flushPromises()
+    expect(refreshWorkspaceInstance).not.toHaveBeenCalled()
+    expect(listWorkspaceInstances).toHaveBeenCalledTimes(2)
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '更新运行状态')
+      ?.trigger('click')
+    await flushPromises()
+    expect(refreshWorkspaceInstance).toHaveBeenCalledWith(instance.id)
+    expect(listWorkspaceInstances).toHaveBeenCalledTimes(3)
+    expect(wrapper.text()).toContain('PVE观测')
+    wrapper.unmount()
+  })
+
+  it('keeps the previous observation when an exact runtime refresh fails', async () => {
+    const refreshWorkspaceInstance = vi
+      .fn()
+      .mockRejectedValue(new Error('synthetic status failure'))
+    const api = apiWith({ refreshWorkspaceInstance })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '更新运行状态')
+      ?.trigger('click')
+    await flushPromises()
+    expect(refreshWorkspaceInstance).toHaveBeenCalledWith(instance.id)
+    expect(wrapper.text()).toContain('原有观测结果已保留')
+    expect(wrapper.text()).toContain('运行中')
+    wrapper.unmount()
+  })
+
+  it('shows the read-back observation time when the exact refresh is stale', async () => {
+    const staleInstance = {
+      ...instance,
+      proxmox_status: 'UNKNOWN',
+      proxmox_last_synced_at: '2026-08-14T00:00:00Z',
+    }
+    const listWorkspaceInstances = vi
+      .fn()
+      .mockResolvedValueOnce([instance])
+      .mockResolvedValueOnce([staleInstance])
+    const refreshWorkspaceInstance = vi.fn().mockResolvedValue(staleInstance)
+    const api = apiWith({ listWorkspaceInstances, refreshWorkspaceInstance })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '更新运行状态')
+      ?.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('状态待确认')
+    expect(wrapper.text()).toContain('2026年8月14日')
+    wrapper.unmount()
+  })
+
+  it('keeps form labels associated and groups infrastructure fields responsively', async () => {
+    const api = apiWith()
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '新建工作空间')
+      ?.trigger('click')
+    expect(
+      wrapper
+        .get('label[for="instance-vm-name"]')
+        .get('input')
+        .attributes('id'),
+    ).toBe('instance-vm-name')
+    expect(
+      wrapper
+        .get('label[for="instance-status"]')
+        .get('select')
+        .attributes('id'),
+    ).toBe('instance-status')
+    expect(wrapper.findAll('.resource-form-grid')).toHaveLength(2)
+    expect(wrapper.text()).toContain('池内实例保存后会进入“待复核”')
+    wrapper.unmount()
   })
 })

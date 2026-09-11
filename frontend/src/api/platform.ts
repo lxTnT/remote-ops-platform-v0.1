@@ -20,6 +20,14 @@ export type RemoteEnvironmentStatus =
   'CONFIGURING' | 'ENABLED' | 'MAINTENANCE' | 'DISABLED'
 export type RemoteEnvironmentComputedState =
   'READY' | 'UNAVAILABLE' | 'CONFIGURATION_ERROR' | 'DISABLED' | 'AVAILABLE'
+export type RemoteEnvironmentStatusCategory =
+  | 'AVAILABLE'
+  | 'CONFIGURATION_ERROR'
+  | 'STALE_STATUS'
+  | 'OCCUPIED'
+  | 'MAINTENANCE'
+  | 'DISABLED'
+  | 'UNKNOWN'
 
 export type EnvironmentType =
   'PRODUCTION' | 'TEST' | 'DISASTER_RECOVERY' | 'OTHER'
@@ -61,11 +69,19 @@ export interface ApiFreshness {
   last_successful_refresh_at: string
 }
 
-export type ApiCollection<T> = T[] & { freshness?: ApiFreshness }
+export type ApiCollection<T> = T[] & {
+  freshness?: ApiFreshness
+  total?: number
+  offset?: number
+  limit?: number
+}
 
 interface ApiCollectionEnvelope<T> {
   items: T[]
   freshness: ApiFreshness
+  total?: number
+  offset?: number
+  limit?: number
 }
 
 function normalizeApiCollection<T>(
@@ -74,6 +90,9 @@ function normalizeApiCollection<T>(
   if (Array.isArray(payload)) return payload as ApiCollection<T>
   const items = payload.items as ApiCollection<T>
   items.freshness = payload.freshness
+  items.total = payload.total
+  items.offset = payload.offset
+  items.limit = payload.limit
   return items
 }
 
@@ -124,6 +143,7 @@ export interface Hospital {
 
 export interface RemoteEnvironment {
   id: string
+  hospital_id?: string
   name: string
   environment_type: EnvironmentType
   vpn_vendor: string | null
@@ -141,6 +161,7 @@ export interface RemoteEnvironment {
   bastion_configured?: boolean | null
   credential_configured?: boolean | null
   computed_state?: RemoteEnvironmentComputedState
+  status_category?: RemoteEnvironmentStatusCategory
   requestable?: boolean
   availability_error_code?: string | null
   availability_message?: string | null
@@ -170,6 +191,7 @@ export interface WorkspaceResourceCheck {
 
 export interface WorkspaceResourceMemberEvaluation {
   instance_id: string
+  workspace_name?: string | null
   safe: boolean
   reason_codes: string[]
 }
@@ -526,6 +548,7 @@ export interface PlatformApi {
   ): Promise<RemoteEnvironment>
   listRemoteEnvironments?(query?: {
     hospitalId?: string
+    name?: string
     status?: RemoteEnvironmentStatus
     offset?: number
     limit?: number
@@ -701,6 +724,7 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
     request<RemoteEnvironment[] | ApiCollectionEnvelope<RemoteEnvironment>>(
       pathWithQuery('/api/v1/remote-environments', {
         hospital_id: query.hospitalId,
+        name: query.name,
         status: query.status,
         offset: query.offset ?? 0,
         limit: query.limit ?? 100,

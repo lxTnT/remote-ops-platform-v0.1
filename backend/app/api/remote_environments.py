@@ -15,7 +15,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import exists, or_, select
+from sqlalchemy import exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -31,6 +31,7 @@ from app.db.models import (
     RemoteEnvironmentStatus,
     RemoteSession,
     User,
+    WorkspaceInstance,
     WorkspaceLease,
     WorkspaceLeaseSlot,
     WorkspaceLeaseStatus,
@@ -62,6 +63,7 @@ class ResourceMemberEvaluationResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     instance_id: UUID
+    workspace_name: str | None = None
     safe: bool
     reason_codes: list[str]
 
@@ -114,6 +116,7 @@ class RemoteEnvironmentResponse(BaseModel):
     vpn_entry_configured: bool
     bastion_configured: bool
     computed_state: str
+    status_category: str
     requestable: bool
     availability_error_code: str | None
     availability_message: str | None
@@ -132,6 +135,9 @@ class RemoteEnvironmentListResponse(ApiModel):
 
     items: list[RemoteEnvironmentResponse]
     freshness: ApiFreshness
+    total: int
+    offset: int
+    limit: int
 
 
 class RemoteEnvironmentCreate(BaseModel):
@@ -205,6 +211,8 @@ def _source_ip(request: Request) -> str | None:
 
 def _evaluation_response(
     evaluation: RemoteEnvironmentEvaluation,
+    *,
+    workspace_names: dict[UUID, str | None] | None = None,
 ) -> RemoteEnvironmentEvaluationResponse:
     return RemoteEnvironmentEvaluationResponse(
         computed_state=evaluation.computed_state,
@@ -221,6 +229,11 @@ def _evaluation_response(
         members=[
             ResourceMemberEvaluationResponse(
                 instance_id=member.instance_id,
+                workspace_name=(
+                    workspace_names.get(member.instance_id)
+                    if workspace_names is not None
+                    else None
+                ),
                 safe=member.safe,
                 reason_codes=list(member.reason_codes),
             )
@@ -372,6 +385,28 @@ def build_occupancy_summaries(
     return result
 
 
+def _workspace_names_for_evaluations(
+    session: Session,
+    evaluations: dict[UUID, RemoteEnvironmentEvaluation],
+) -> dict[UUID, str | None]:
+    instance_ids = {
+        member.instance_id
+        for evaluation in evaluations.values()
+        for member in evaluation.members
+    }
+    if not instance_ids:
+        return {}
+    rows = session.execute(
+        select(WorkspaceInstance.id, WorkspaceInstance.vm_name).where(
+            WorkspaceInstance.id.in_(instance_ids)
+        )
+    ).all()
+    return {
+        instance_id: (name.strip() if name and name.strip() else None)
+        for instance_id, name in rows
+    }
+
+
 def remote_environment_response(
     environment: RemoteEnvironment,
     session: Session | None = None,
@@ -379,6 +414,7 @@ def remote_environment_response(
     include_evaluation: bool = False,
     evaluation: RemoteEnvironmentEvaluation | None = None,
     occupancy: WorkspaceOccupancyResponse | None = None,
+    workspace_names: dict[UUID, str | None] | None = None,
 ) -> RemoteEnvironmentResponse:
     if evaluation is None and session is not None:
         evaluation = evaluate_remote_environment(session, environment.id)
@@ -397,6 +433,57 @@ def remote_environment_response(
             else "RESOURCE_STATUS_UNAVAILABLE"
         )
     )
+    reason_codes = list(evaluation.reason_codes) if evaluation is not None else []
+    member_reason_codes = (
+        [reason for member in evaluation.members for reason in member.reason_codes]
+        if evaluation is not None
+        else []
+    )
+    all_reason_codes = [*reason_codes, *member_reason_codes]
+    if environment.status == RemoteEnvironmentStatus.DISABLED:
+        status_category = "DISABLED"
+    elif environment.status == RemoteEnvironmentStatus.MAINTENANCE:
+        status_category = "MAINTENANCE"
+    elif any(
+        reason
+        in {
+            "HOSPITAL_NOT_AVAILABLE",
+            "ENVIRONMENT_NOT_ENABLED",
+            "WORKSPACE_ASSIGNMENT_INVALID",
+            "WORKSPACE_POOL_INVALID",
+            "WORKSPACE_POOL_DISABLED",
+            "WORKSPACE_POOL_COMPATIBILITY_UNAVAILABLE",
+            "WORKSPACE_INCOMPATIBLE",
+            "INSTANCE_ASSIGNMENT_INVALID",
+            "INSTANCE_PROXMOX_CONFIGURATION_INCOMPLETE",
+            "INSTANCE_GUACAMOLE_MAPPING_INCOMPLETE",
+            "INSTANCE_COMPATIBILITY_MISMATCH",
+            "INSTANCE_REUSE_NOT_READY",
+        }
+        for reason in all_reason_codes
+    ):
+        status_category = "CONFIGURATION_ERROR"
+    elif any(
+        reason in {
+            "INSTANCE_PROXMOX_STALE",
+            "INSTANCE_PROXMOX_ERROR",
+            "INSTANCE_PROXMOX_NOT_RUNNING",
+        }
+        for reason in all_reason_codes
+    ):
+        status_category = "STALE_STATUS"
+    elif occupancy is not None and (
+        occupancy.state in {"OCCUPIED", "RELEASING"}
+        or (
+            occupancy.state == "CAPACITY"
+            and occupancy.capacity_available == 0
+        )
+    ):
+        status_category = "OCCUPIED"
+    elif requestable:
+        status_category = "AVAILABLE"
+    else:
+        status_category = "UNKNOWN"
     return RemoteEnvironmentResponse(
         id=environment.id,
         hospital_id=environment.hospital_id,
@@ -413,11 +500,16 @@ def remote_environment_response(
         vpn_entry_configured=bool(environment.vpn_entry),
         bastion_configured=bool(environment.bastion_url),
         computed_state=computed_state,
+        status_category=status_category,
         requestable=requestable,
         availability_error_code=availability_error_code,
         availability_message=_availability_message(availability_error_code),
         freshness=api_freshness(environment.updated_at),
-        evaluation=_evaluation_response(evaluation) if include_evaluation and evaluation else None,
+        evaluation=(
+            _evaluation_response(evaluation, workspace_names=workspace_names)
+            if include_evaluation and evaluation
+            else None
+        ),
         occupancy=occupancy,
     )
 
@@ -525,6 +617,7 @@ def list_remote_environments(
     user: CurrentUser,
     hospital_id: UUID | None = None,
     status: RemoteEnvironmentStatus | None = None,
+    name: str | None = Query(default=None, max_length=255),
     offset: int = Query(default=0, ge=0, le=100_000),
     limit: int = Query(default=50, ge=1, le=100),
     include_freshness: bool = Query(default=False, include_in_schema=False),
@@ -563,6 +656,14 @@ def list_remote_environments(
         query = query.where(RemoteEnvironment.hospital_id == hospital_id)
     if status is not None:
         query = query.where(RemoteEnvironment.status == status)
+    normalized_name = name.strip() if name else ""
+    if normalized_name:
+        query = query.where(RemoteEnvironment.name.ilike(f"%{normalized_name}%"))
+    total = (
+        int(session.scalar(select(func.count()).select_from(query.subquery())) or 0)
+        if include_freshness
+        else None
+    )
     environments = session.scalars(
         query.order_by(RemoteEnvironment.name, RemoteEnvironment.id).offset(offset).limit(limit)
     ).all()
@@ -575,6 +676,7 @@ def list_remote_environments(
         evaluations,
         viewer_user_id=user.id,
     )
+    workspace_names = _workspace_names_for_evaluations(session, evaluations)
     items = [
         remote_environment_response(
             environment,
@@ -582,6 +684,7 @@ def list_remote_environments(
             include_evaluation=user.role.value == "ADMIN",
             evaluation=evaluations[environment.id],
             occupancy=occupancies.get(environment.id),
+            workspace_names=workspace_names,
         )
         for environment in environments
     ]
@@ -589,6 +692,9 @@ def list_remote_environments(
         return RemoteEnvironmentListResponse(
             items=items,
             freshness=api_freshness(*(environment.updated_at for environment in environments)),
+            total=total if total is not None else len(environments),
+            offset=offset,
+            limit=limit,
         )
     return items
 
