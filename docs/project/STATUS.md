@@ -1,8 +1,16 @@
 # 项目状态
 
-当前执行（2026-09-10）：用户授权持续推进至 r6 成功部署。D-104 现有主机升级证据工具已实现归档实际标签/OCI 身份预检、受保护快照和行为测试；PowerShell 5.1/7 回归、14 项行为测试通过，真实 r5 八归档升级加载通过。r6 按冻结身份重建和验收；累计业务验收、回滚再部署及飞书同步仍待执行。以下早期隔离启动阻断与工具待适配描述仅为历史记录。
+## 2026-09-11 当前路线（D-105，优先于下方历史状态）
 
-最新流程决策 D-104（2026-09-09）：默认现有 Docker daemon 完成公司迭代及升级验证；已取消同机二次 daemon 启动门禁，其失败不再是当前发布目标的问题。19C 下一项为现有主机升级 sidecar、打包校验器和测试合同适配；r6 仍 PACKAGE_PENDING。干净安装 DEFERRED，19D/19E/19F 待执行。本段取代下方关于二次 daemon 阻断的历史状态。
+当前证据来自验证提交`0c642a7fc2361196b112930a7b07654dc6c600d4`：[19D唯一当前矩阵](../reports/FE-012-19D-r6剩余验证与只读状态核对.md)。BOTH正向/双入口下载/RDPDR读写、UPLOAD_ONLY单连接上传、DOWNLOAD_ONLY单连接下载及正式策略恢复、正常重连、专属/池正向到期复用和三轮长尾恢复PASS保留。无下载观察不代签逐流审计；NO_FILE、跨连接传输配对、FE012-14/PVE负向及暂停问题仍未闭合。下方按日期的现场段落仅作历史快照，其中“当前/下一步”按本段D-105覆盖。
+
+用户批准暂停19D剩余现场验收，转为受限试用准备与独立开发并行。`TRIAL=PREPARING / ACCESS_SCOPE_PENDING`：人员、专用资源、负责人和时间窗待确认，尚未开放权限。已有正向PASS保留，剩余负向/证据缺口与暂停问题不豁免；19D未完成，19E/19F未执行，正式发布仍阻断。详见[受限试用与并行开发](../tasks/FE-012-受限试用与并行开发.md)。试用r6固定，开发候选独立且部署另排窗口；不推main、不组正式ZIP。最新现场证据以验证任务2026-09-11追加报告为准，下方早期整体RED不是最新逐项结论。
+
+最新公司状态（2026-09-11）：冻结 `967f9074ae251ae2ad81a2b8329cd84425efb13d` 的 r6 已成功部署，现有 daemon 八镜像实际加载、包校验、11 服务实际镜像身份及登录页检查通过；两次 fresh rdp-01 启动中的 `FILE_TRANSFER_STREAM_NOT_STARTED` 作为历史 RED 保留。正常重连生命周期已再次复测通过：同一租约完成连接→断开→重连→再次断开→释放，两条会话均已关闭且没有传输记录。当前分项已有 BOTH 浏览器落地、RDPDR 非零写读、正常重连、FE-012-15 DEDICATED/POOL 正向到期复用以及历史长尾三轮 600 秒未重现证据，但 UPLOAD_ONLY 逐流拒绝/审计、FE012-14 按租约故障、旧 monitor 交错、PVE 负向门禁及累计矩阵仍未闭合。详见 [r6 部署凭证](../reports/FE-012-19C-r6部署验收凭证.md)、[19D RED 记录](../reports/FE-012-19D-r6业务验收RED.md) 和 [19D 剩余验证核对](../reports/FE-012-19D-r6剩余验证与只读状态核对.md)。r6 当前为 `DEPLOYMENT_PASS / BUSINESS_ACCEPTANCE_PENDING / HISTORICAL_RED_RETAINED / POSITIVE_LIFECYCLE_PASS / RELEASE_BLOCKING`，19D 累计仍 `BLOCKED`，19E/19F 不得开始；未推送 GitHub main。磁盘精确清理后系统盘约 18 GiB 可用（91% 已用）。下方“构建部署进行中”均为执行前快照。
+
+历史执行（2026-09-10，已由D-105暂停覆盖）：用户授权持续推进至 r6 业务验收。D-104 现有主机升级证据工具已实现归档实际标签/OCI 身份预检、受保护快照和行为测试；PowerShell 5.1/7 回归、14 项行为测试通过，真实 r5 八归档升级加载通过。r6 部署门禁通过；历史 fresh 启动的 Guacamole 文件流方向/ACK 解释器 RED 已保留，当前有效分项证据已分别登记，19D 累计仍按门禁阻断。临时诊断已撤销、测试租约已正常释放，下一步仅处理剩余受控负向门禁。以下早期隔离启动阻断与工具待适配描述仅为历史记录。
+
+最新流程决策 D-104（2026-09-09）：默认现有 Docker daemon 完成公司迭代及升级验证；已取消同机二次 daemon 启动门禁，其失败不再是当前发布目标的问题。现有主机升级、r6 native-load、部署和基础运行态已通过；19D 已命中业务 RED，任何修复变更必须重新走审查/冻结/制品链。干净安装 DEFERRED，19E/19F 保持阻断。本段取代下方关于二次 daemon 阻断的历史状态。
 
 最新进展（2026-09-09）：19B 的 r5 回滚基线已获批准，凭证见 `docs/reports/FE-012-19B-r5回滚基线验收凭证.md`。19C 进行中，Docker 29.1.3 isolated daemon 启动失败，正式 native-load 尚未通过；r6 未冻结、未组包，19D/19E/19F 待执行。D-103 已确认日常源码归档迭代、冻结后组包；新流程文档已登记，现场完整验证和飞书同步待完成。下方旧的 19B_PENDING、尚未生成 r5 和 ROLLBACK_TARGET_BLOCKED 属历史快照，以本段为准。
 
@@ -738,3 +746,113 @@ backend 定向 `22 passed`，Java transfer 六组 `53 tests / 0 failures / 0 err
 在 fresh BOTH 活动 RDP 下，真实 API force-recreate、8 秒停止和 51 秒停止均取得 API 容器/health、Gateway 内 DNS 摘要、Gateway/API route 及 Java `STATUS_POLL` 的 2 秒分层时间线。force-recreate 的 API healthy 后连续 3 次稳定约 7.27 秒，首次故障到稳定约 14.64 秒；8 秒与 51 秒对照的 post-health 稳定时间约 7.40 秒和 7.30 秒。三轮故障期间均 fail-closed 为 503，恢复后回到 200；Gateway 未重启，RDP 和租约存活，没有旧目标滞留。
 
 任务书 RED 被证伪，未修改生产代码、未构建修复镜像。临时 JVM 诊断开关已在无活动租约时启用并在重放后撤销，Guacamole 已恢复基础 Compose。测试租约均 `RELEASED`、受控目录不存在、复用状态 `READY`；临时脚本和合成内容已清理。Gateway 全量回归在一次性 Python 3.12 环境中为 `166 passed / 5 skipped`，本轮 compileall、shell 语法、Compose config 和 diff check 通过。Spec/Standards 双轴复审均为 `P0:0/P1:0/P2:0/P3:0`；旧 6.5 分钟长尾继续 `PENDING`。
+
+## FE-012-19D r6 手动 RDP 补证（2026-09-10）
+
+r6 的两次 fresh 启动 RED 仍保留：Guacamole 诊断记录了 `DOWNLOAD/body/stream=0/METADATA/STARTED` 后同流
+`ack` 被拒绝为 `FILE_TRANSFER_STREAM_NOT_STARTED`。随后用户在同一 Codex 内置浏览器入口手动进入新的
+`rdp-01` 工作空间并看到 Windows 桌面，RDPDR 1.13 和用户登录均有现场日志；该租约第一次连接约 58 秒后
+出现 `FILE_TRANSFER_SOCKET_NOT_REGISTERED`，重连后保持在线。
+
+当前结论收窄为“基础 RDP 可用，但文件流/连接生命周期存在路径或时序差异”；原始根因标记为
+`UNCONFIRMED`，不是普遍 RDP 不可达。文件传输、审计和累计矩阵尚未补验，19D 继续
+`BLOCKED_PENDING_CONTROLLED_DIFFERENTIAL`；不修改生产代码、不重建制品、不生成新包。补证见
+`docs/reports/FE-012-19D-r6业务验收手动补证与差异诊断.md`。
+
+随后在该活动租约的同一内置浏览器中完成一次正向上传：页面显示 `5.9 KB`，数据库记录为
+`UPLOAD / COMPLETED / 5917 bytes`，START/COMPLETED outbox 均为 `DELIVERED`，审计中有对应成功记录，
+上传后 RDP 仍在线。当前文件传输结论更新为 `UPLOAD_ONLY_RETESTED`；下载、清理、负向和累计矩阵仍未完成，
+19D 仍保持阻塞。
+
+## FE-012-19D r6 RDPDR 读写补证（2026-09-10）
+
+在同一 `BOTH` 活动租约中，Guacamole Shared Drive 下载 5917 字节合成文件并形成
+`DOWNLOAD / COMPLETED / TRANSFER_COMPLETED` 记录；Windows 资源管理器显示并打开精确盘名
+`Guacamole RDP 上的 RemoteOps-Files`，可进入 `Download`。但从 Windows 通过 `\\tsclient\\RemoteOps-Files\\Download`
+写入非零合成内容时，现场返回 `UnauthorizedAccessException`，服务端 `/transfer` 未生成该文件；零字节占位文件可删除。
+
+因此当前现场字段为 `TSCLIENT_DRIVE_NAME=PASS`、`RDPDR_FILESYSTEM_OPEN=PASS`、`TSCLIENT_WRITE=FAIL`、
+`BOTH_RDPDR=FAIL`，`TSCLIENT_READ=PENDING`。按累计手册“盘名完整但受支持入口失败仍判定文件传输 FAIL”，
+`CUMULATIVE_MATRIX=FAIL`、`OVERALL_RESULT=BLOCKED`；19D 后续四策略、到期复用、历史长尾、19E 和 19F 停止。
+本轮未修改生产代码、未重建 r6、未生成新包；租约随后按“断开→释放”流程进入 `RELEASED`，本租约受控传输目录已清理。
+补证详见 [FE-012-19D r6 手动 RDP 补证与差异诊断](../reports/FE-012-19D-r6业务验收手动补证与差异诊断.md)。
+
+## 2026-09-10 项目经理证据更正（优先于上述写入失败结论）
+
+复核本会话原始截图发现，PowerShell 拒绝访问的目标显示为 `C:\`，且远程自动输入存在缺字、错序；未证明命令准确作用于预期共享盘文件。因此撤销以该命令为依据的 `TSCLIENT_WRITE=FAIL`、`BOTH_RDPDR=FAIL` 和 `BLOCKED_BY_TSCLIENT_WRITE` 判断，改为 `TSCLIENT_WRITE=PENDING`、`BOTH_RDPDR=PENDING`、`19D_STATUS=BLOCKED_PENDING_VALID_RETEST`。历史首次连接 RED 独立保留，19D 整体仍未通过。下载业务终态不能替代浏览器落地文件的字节数及 SHA-256 核对。下一步由独立验证会话使用已核对的输入和合成文件补验；开发会话先只读复核，不依据无效命令扩大权限或修改生产代码。本更正仅修订证据结论，不更改验收标准或 r6 制品。
+
+## FE-012-19D r6 剩余验证只读核对（2026-09-10）
+
+有效输入独立补验的非零 `TSCLIENT` 写入/读回、RDPDR 盘名/打开和服务端 SHA-256 一致证据保留；浏览器落地补验的
+Shared Drive 与 Windows `Download` 两种入口字节/SHA-256、transfer outbox 和 START/COMPLETED 审计配对也保留。
+这两组正向证据不重复执行。历史 fresh 启动 RED 独立保留，不能据此直接归因 Java 逐流实现。
+
+本轮只读核对显示 r6 业务容器 revision 与 freeze 一致，运行服务健康，当前无活动租约或活动 RDP；受控传输根目录
+文件数为 0。`UPLOAD_ONLY` 逐流拒绝/拒绝审计、FE012-14 状态故障恢复与旧 monitor 隔离、FE012-15 DEDICATED/POOL
+到期正向门禁已通过；PVE 错误门禁、UPLOAD_ONLY 逐流拒绝/审计、FE012-14 和旧 monitor 隔离仍为 `PENDING`，分别需要项目经理安排新租约或受控故障窗口。历史长尾 3×600 秒已由归档 observer 回放登记为 `NOT_REPRODUCED_ON_R6_3X600S`，不再重复安排服务停止/重建窗口。
+19D 累计继续 `BLOCKED`，19E/19F 不进入。无会话普通释放的长等待现象按最新决定暂缓，先确认是否违反批准的安全合同；人工数据库干预后的终态不算自然释放通过。
+详见 [FE-012-19D r6 剩余验证与只读状态核对](../reports/FE-012-19D-r6剩余验证与只读状态核对.md)。
+
+## FE-012-14 受控故障恢复方案（2026-09-10）
+
+已完成 [FE-012-14 r6 受控故障恢复验证方案](../reports/FE-012-14-r6受控故障恢复验证方案.md)，当前为 PLAN_ONLY / NOT_EXECUTED。只读源码核对确认生产 Guacamole monitor 经共享 Gateway/API transfer-status 路径运行，RuntimeSettings、Compose 没有按 lease 的故障注入开关；现有 StatusSource/Clock/scheduler 只属于本机测试 seam，16D observer 只读。
+
+因此 FE012-14 的公司状态继续 PENDING，不能用共享 API/Gateway 故障、全局 kill switch、服务停止或 JVM/容器重启替代隔离注入。待项目经理批准只命中专用租约的隔离代理或同版本 disposable 栈，并明确租约 TTL、窗口、30 秒故障上限、60 秒恢复观察上限和停止/恢复责任人后，才执行“故障中上传拒绝且 RDP 存活→同版本新鲜 GLOBAL 恢复→新上传成功→正常 UI 释放”。UPLOAD_ONLY 原生下载拒绝/拒绝审计及旧 monitor 迟到回调保持原有 PENDING；19D 累计仍 BLOCKED。
+
+## FE-012-19D r6 正常重连受控复验（2026-09-10）
+
+用户在已登录的 Codex 内置浏览器中，用唯一合成原因申请最短 TTL `BOTH` 工作空间，完成了页面实际连接、正常断开、同一租约重连、再次断开和正常释放。重连打开了替代 RDP 标签页并重新回到活动状态；只读数据库证据显示同一租约有两条顺序 `remote_sessions`，第一条在断开后关闭，第二条由重连创建并在最终断开后关闭，连接前后各有一轮 launch/claim/intent 关联。
+
+本次窗口没有自然产生可用于判定旧 monitor 迟到隔离的回调，未注入伪造事件，因此 `OLD_MONITOR_ISOLATION=PENDING`。最终页面显示 `RELEASED`，只读复核确认两条会话均已断开、活动/释放中租约为 0、受控传输根目录文件数为 0。该复验不覆盖无会话普通释放未关闭问题；19D 累计、19E 和 19F 继续阻断。
+
+## FE-012-15/19D 到期复用与 PVE 只读验收方案（2026-09-10）
+
+已完成 [FE-012-15/19D r6 到期复用与 PVE 只读验收方案](../reports/FE-012-15-r6到期复用与PVE只读验收方案.md)。下一现场窗口限定为同一 r6 制品下一个 DEDICATED 和一个 POOL 的串行正向场景：正常 UI 使用 30 分钟最短选项，进入 RDP 后正常断开留下 witness，等待自然到期，核对 worker、revoke outbox、目录清理、只读 PVE refresh、READY/AVAILABLE，再各复用一次。接口 1 分钟最小值只有在项目经理单独批准后使用。
+
+本机只读预检仍仅说明本地项目视图；`.env`、PVE Secret、runtime marker 和 Docker CLI 在本机缺失。随后同轮通过现有受控 SSH 别名完成真实公司 VM 的 BatchMode、短连接超时和远程只读预检，得到 `FE012-15_PREFLIGHT=PASS`：r6 源码绑定、11 个容器运行状态、业务镜像身份、revoke-worker、PVE Secret/CA 存在性、固定 runtime marker、API 与 worker 专用出口、默认路由及容器内只读 PVE GET 均通过；数据库只读快照为活动/释放中租约 0、活动远程会话 0、非终态/死信 revoke outbox 0，8 个实例为 `AVAILABLE/READY/RUNNING`，启用 POOL 有 3 个可用成员。未打印地址、账号、密钥、URL、Token、CA、VM、租约或实例标识。
+该结果只关闭 FE-012-15/19D 的运行时接线和预检证据，没有执行租约、RDP、自然到期、撤销、目录清理、再次申请或 PVE 错误场景；错误 CA/401/timeout/不可达/非 RUNNING/malformed、池坏成员隔离需另立受控负向窗口，生命周期仍为 `COMPANY_PENDING / RELEASE_BLOCKING`。无会话普通释放长等待按 `UNRESOLVED_PENDING_CONTRACT_CONFIRMATION` 处理；用户/项目经理确认的人工数据库恢复仍不计自然释放证据。
+开发诊断提交 `100fcce` 将有限时长收口断言标为未批准的 liveness 预期；等待现象可能符合 ADR 安全合同，当前不作产品缺陷或修复可行性结论，也不重启调查/修复。
+
+## FE-012-15 正向到期复用窗口完成（2026-09-10）
+
+同一 r6 运行组合下，已按 DEDICATED→POOL 串行完成真实 UI 30 分钟 TTL 正向窗口：两种策略均实际进入 Windows RDP、正常断开留下 `DISCONNECTED` witness、自然到期由 worker 记录 `candidates=1 transitioned=1 finalized=1 blocked=0 expired=1`，随后回读 `EXPIRED`、`AVAILABLE / RUNNING / READY`、revoke `SUCCEEDED`、transfer 目录不存在，并各自再次申请、连接、正常断开和正常释放。窗口起始阶段同一合成测试账号另有一条较早 DEDICATED 租约短暂并行，已在自然样本进入到期等待前通过正常“断开连接→释放”收口；自然到期及复用观察在单租约下完成。最终只读核对为活动租约 0、活动 RDP 0；POOL 的可用/READY/RUNNING 成员数为 3。
+
+本窗口没有数据库写入、force-release、重启、故障注入、配置切换或手工删除。共享池首次读取时按 `VM_EXTERNAL_STATUS_UNSAFE` fail-closed，正常申请入口触发服务端刷新后恢复可申请；没有绕过该门禁。FE-012-15 正向生命周期字段更新为 `PASS`，但 PVE 错误 fail-closed、池坏成员隔离、FE012-14、UPLOAD_ONLY 逐流拒绝/审计、旧 monitor 隔离和无会话普通释放仍为 `PENDING/DEFERRED_BLOCKED`；历史长尾随后已由归档回放校正为 `NOT_REPRODUCED_ON_R6_3X600S`。19D 累计保持 `BLOCKED`，19E/19F 不进入。
+
+FE012-14 readiness 只读核对同日完成：既有 Gateway CA secret 映射和 PEM bundle 可读，Gateway 镜像 RepoDigest 与 Python 3.12 运行时均通过；但没有 facility proxy、没有 HTTPS 发布入口、没有匹配 `f14-status-proxy` SAN 的证书，诊断开关未确认启用，STATUS_POLL generation 关联为 0/未观察，唯一当前 monitor ownership 不可证明，整体 `NOT_READY`。工具提交 `888ff9a` 未部署；在 PKI owner attestation、generation/fence 证据和独立维护窗口获得前，不创建租约、不启动注入、不重建 Guacamole。
+
+## FE-012-19D r6 历史长尾 3×600 窗口完成（2026-09-10）
+
+项目经理批准的 r6 控制路径窗口已完成。通过正常 UI 使用一条 `BOTH` 工作空间和同一 RDP 连接，依次执行 API force-recreate、API 停止 8 秒、API 停止 51 秒；每轮均由重叠 observer 覆盖首次恢复后的至少 600 秒。本窗口未执行 FE012-14 专用代理注入，执行的是经批准的 API 中断/重建及临时 Guacamole 诊断 override。三轮均观察到预期的 API/DNS 暂时不可用与 fail-closed，随后恢复 healthy；两段 observer 均返回 `RESULT: PASS`，Gateway、Guacamole、guacd、数据库和 RDP 未被误重启，RDP 全程保持在线。
+
+观察层证据：`HISTORICAL_TAIL_OBSERVATION=NOT_REPRODUCED_ON_R6_3X600S`、`API_GATEWAY_RECOVERY=PASS`、`RDP_SURVIVED=PASS`、`OLD_TARGET_REUSED=NO`。复核发现六次 observer 的归档 `CommandExecution.stdout` 完整保留，终端展示层截断不影响字段；三轮 A 段均有 Java `STATUS_POLL` 失败→成功恢复，故合同层校正为 `HISTORICAL_TAIL=NOT_REPRODUCED_ON_R6_3X600S`、`FORCE_RECREATE_600S=PASS`、`STOP_8S_600S=PASS`、`STOP_51S_600S=PASS`、`RECOVERY_PATH=PASS`。Round 1 的 Gateway/API 为 301（295×200、6×503）/294×200，第二段各 298×200；Round 2 为 306（291×200、15×503）/290×200，第二段各 297×200；Round 3 为 345（272×200、73×503）/272×200，第二段各 297×200。三轮首次 healthy 后保守覆盖约 631.56 秒、618.76 秒、649.22 秒；六次均无 `CAP_REACHED`。详细逐项表见 [r6 剩余验证与状态核对](../reports/FE-012-19D-r6剩余验证与只读状态核对.md)。
+
+无会话普通释放的长 `RELEASING` 症状已复现；公司 AI 通过数据库干预恢复，用户决定暂缓。现有证据不足以确认产品缺陷归因或修复可行性，未解决、未豁免。19D 累计仍为 `BLOCKED`，19E/19F 不进入；UPLOAD_ONLY 逐流拒绝/审计、FE012-14、旧 monitor 隔离和 PVE 错误负向门禁保持 `PENDING`。RDP 本地合成文件只记录为受控本地证据：`C:\Users\<受控测试用户>\Downloads\fe012-19d-r6-tail-local-0910.txt`，所有权为同一受控测试用户；本轮不读内容、不删除，不把它当作服务端清理失败。
+
+## 2026-09-10：FE-012-19D 证据级最终复核与剩余条目
+
+本轮只读复核没有新租约、重复窗口、配置变更或重启。可用已有证据闭合的子项为：r6 运行身份/健康与 Guacamole 配置恢复、正常 connect/disconnect/reconnect/release、API 中断期间 RDP 存活、Gateway route/API health 尾部观测、三轮历史长尾的 Java 失败→成功与 600 秒以上覆盖、FE-012-15 DEDICATED/POOL 正向到期复用、VM 本地合成文件读回和服务端 transfer root/outbox 清理。仍需现场能力或安全证据的子项为：FE012-14 专用 status-only HTTPS facility（单租约 timeout/503、CA/SAN、认证、generation/fence、上传拒绝与恢复上传审计）、旧 monitor 延迟/取消回调及 generation fence、UPLOAD_ONLY 真实文件流逐流拒绝与审计、PVE 坏 CA/401/timeout/不可达/非 `RUNNING`/malformed 及池坏成员隔离。无会话普通释放症状列为用户搁置项；不再创建计划循环。完整证据、重叠时间、代次关联和窗口交还记录见上述报告。
+
+## 2026-09-10：19D 证据回放校正（优先于本页此前长尾缺失描述）
+
+六次 observer 原始输出均可在 Codex 会话归档中回放，三轮历史长尾字段已按同一 r6 窗口校正为 `NOT_REPRODUCED_ON_R6_3X600S` 与三项 `PASS`；这只关闭历史长尾观察字段，不关闭 FE012-14 按租约故障、UPLOAD_ONLY 逐流拒绝/审计、PVE 负向或旧 monitor 交错。独立 Guacamole 原始 stdout/stderr 未在三轮时间窗作为单独流保留，旧容器已重建，未命中过滤器的原始堆栈不可恢复；observer 所需状态事件可回放，不再重复搜索。唯一 19D 缺口矩阵和责任/停止/恢复边界以 [FE-012-19D r6 剩余验证与只读状态核对](../reports/FE-012-19D-r6剩余验证与只读状态核对.md) 为准；`CUMULATIVE_MATRIX=BLOCKED`、19E/19F 不进入。
+
+## 2026-09-10：低风险只读补证
+
+本轮仅回读现有 r6 revoke-worker 的有效配置和已登录内置浏览器页面，未创建或结束租约、未点击进入工作空间、未刷新服务状态、未改配置、未重启、未注入故障或改库。worker 只读值为 `APP_PROXMOX_TIMEOUT_SECONDS=10`、`APP_PROXMOX_REFRESH_BUDGET_SECONDS=20`、`APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS=900`、重试 15 秒、最多 10 次；运行态为 r6 业务镜像且 `running`。配置字段已恢复，但没有独立 PVE 调用耗时或预算耗尽边界证据，`EXPIRY_REFRESH_BUDGET` 仍为 `PENDING`。
+
+内置浏览器保持登录并停留在“我的会话”页：CSS 视口 `769×920`、DPR 1，第 1/2 页可见 20/36 条记录，其中 18 条 `RELEASED`、2 条 `EXPIRED`，未见 `ACTIVE`、`RUNNING`、`连接中` 或 `RELEASING` 标记；目录页只读显示 1 个 `ENABLED / 已接入` 项且不展示占用人。既有 r6 归档中，UPLOAD_ONLY 同租约策略为 upload=true/download=false，但没有同租约真实上传 `START→terminal`、transfer、outbox 或审计配对，故不从 BOTH 继承，相关字段继续 `PENDING`。详细脱敏字段见 19D 报告；`CUMULATIVE_MATRIX=BLOCKED` 保持不变。
+
+## 2026-09-10：FE-012-19D 四策略最小窗口按停止条件收口
+
+在已登录 Codex 内置浏览器和 r6 `fe012-v0.9.0-r6` 运行态下，窗口前只读预检确认活动/`RELEASING` 租约、活动 RDP 会话和未完成 revoke outbox 均为 0。冻结目录实际只有 1 条 `BOTH` 与 9 条 `UPLOAD_ONLY`，没有 `NO_FILE` 或 `DOWNLOAD_ONLY` 卡片；DOWNLOAD_ONLY 合成源无法从当前冻结 UI 通过受控正常文件操作准备，因此两项保留 `PENDING`，没有创建替代策略。
+
+本窗口以 30 分钟 TTL 正常申请一条 `BOTH` 租约。第一条 RDP 连接的 Shared Drive 正常上传 21 字节文件，数据库回读为 `UPLOAD / COMPLETED / TRANSFER_COMPLETED`，START/COMPLETED outbox 均 `DELIVERED`，两条审计均成功。正常断开后同一租约重连为第二条 RDP 会话；第二条桌面与 RDPDR 可见，但 Guacamole 菜单在重复正常打开后仍无 `Shared Drive` 设备，未形成第二次上传。该租约随后按页面正常断开并释放为 `RELEASED`，两条会话均已断开，活动/释放中租约、活动会话和未完成传输 outbox 均为 0，受控 transfer 根目录文件数为 0。
+
+第二条 BOTH 连接未满足“各一次真实传输”，按停止条件未启动 UPLOAD_ONLY。`BOTH_SECOND_CONNECTION_UPLOAD`、跨连接 `transfer_id` 唯一性和四策略全量配对继续 `PENDING`；已有 UPLOAD_ONLY 无下载观察不从本窗口继承。全程无数据库写入、force-release、配置变更、重启、故障注入、部署或组包，19D `CUMULATIVE_MATRIX=BLOCKED`，19E/19F 不进入。详细脱敏字段见 [FE-012-19D r6 剩余验证与只读状态核对](../reports/FE-012-19D-r6剩余验证与只读状态核对.md)。
+
+## 2026-09-11：FE-012-19D 正常重连复测
+
+在已登录的 Codex 内置浏览器中，以唯一合成原因申请最短 TTL `BOTH` 工作空间，按页面完成首次连接→正常断开→同租约重连→再次断开→释放。重连打开第二个 RDP 标签页并恢复 `IN_USE`；本次不执行文件菜单或传输动作。只读数据库回读确认租约为 `RELEASED`，包含两条顺序 `remote_sessions`，两条均已断开，`TRANSFER_RECORDS=0`、活动/释放中租约 0、活动远程会话 0、未完成 outbox 0。浏览器最后保持登录在“我的会话”页且无活动 RDP 标签页。
+
+本复测再次确认正向生命周期，不改变四策略 `PARTIAL`、第二条 BOTH 连接 Shared Drive 缺失、无会话普通释放长 `RELEASING`、`OLD_MONITOR_ISOLATION=PENDING` 或其他未执行门禁。19D 累计仍为 `BLOCKED`，19E/19F 不进入；本窗口没有数据库写入、配置变更、重启、故障注入、部署或组包。详细脱敏字段见 [FE-012-19D r6 剩余验证与只读状态核对](../reports/FE-012-19D-r6剩余验证与只读状态核对.md)。

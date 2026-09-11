@@ -1,8 +1,10 @@
 # FE-012-15：到期收口 worker 的 PVE 配置闭环
 
+2026-09-11状态覆盖：同r6正向到期复用及PVE出口PASS保留，错误分支/刷新边界未闭合；剩余现场验收按D-105暂停且不豁免。以下历史顺序不再派工，当前状态见[19D当前矩阵](../reports/FE-012-19D-r6剩余验证与只读状态核对.md)。
+
 ## 1. 元数据
 
-- 状态：`LOCAL_IMPLEMENTATION_COMPLETE / SPEC_REVIEW_PASS / STANDARDS_REVIEW_PASS / COMPANY_PENDING / RELEASE_BLOCKING`
+- 状态：`LOCAL_IMPLEMENTATION_COMPLETE / SPEC_REVIEW_PASS / STANDARDS_REVIEW_PASS / COMPANY_PREFLIGHT_PASS / POSITIVE_LIFECYCLE_PASS / COMPANY_PENDING / RELEASE_BLOCKING`
 - 对应缺陷：`DEF-FE012-13`；任务编号 FE-012-15 与缺陷编号不同，不得混用。
 - 优先级：P1；分类：`RC-CRITICAL`（Secret、网络、释放与复用判定）。
 - 执行顺序：FE-012-14 本机收口后启动；本次已完成实现及双轴复审。
@@ -50,7 +52,7 @@ preflight/validate 和相应 tools/Backend worker 测试及本任务记录；共
 | F15-03 | 专属/共享池正常到期→撤销→见证→清理→PVE→READY | worker 生命周期集成测试，两资源模式 |
 | F15-04 | CA 错误/401/超时/离线/挂载缺失不返回 READY | TLS stub 和 provider 负测，准确固定原因 |
 | F15-05 | 活动 tunnel/缺 witness/清理失败保持阻断；手动释放无回归 | 现有释放/复用测试 |
-| F15-06 | 专属+池真实到期自动可再次申请，错误配置仍阻断 | 后续统一候选公司复验，当前 PENDING |
+| F15-06 | 专属+池真实到期自动可再次申请，错误配置仍阻断 | 2026-09-10 已完成 DEDICATED/POOL 安全成员正向窗口并通过再次申请；错误配置和池坏成员隔离仍需负向公司复验，当前部分 PENDING |
 
 门禁按变化运行 Backend worker/释放回归与全量测试、受影响静态检查、Compose config、部署 Shell
 `bash -n`、PowerShell AST/受影响部署合同；`git diff --check`。不以静态字段存在代替运行时接线证明。
@@ -85,3 +87,9 @@ Spec/Standards 分别审查，特别核对 Secret 最小权限、出口范围和
 
 - Spec：PASS；presence marker、真实 entrypoint→Settings→HttpProxmoxProvider/TLS stub、expiry budget/freshness、专属/共享池负向边界均与本任务书一致。
 - Standards：PASS；此前 `docker exec` 动态环境探针和 API-only PVE 出口决策已分别由 follow-up 与 ADR-0067 修订；无新增硬性问题。公司真实 PVE/VM 和回滚仍为 `COMPANY_PENDING`。
+
+## 9. FE-012-15/19D 运行时验收方案（2026-09-10，正向窗口已执行）
+
+公司窗口已按 [FE-012-15/19D r6 到期复用与 PVE 只读验收方案](../reports/FE-012-15-r6到期复用与PVE只读验收方案.md) 执行：一个 DEDICATED 和一个 POOL 串行使用正常 UI 的 30 分钟最短选项（未使用接口 1 分钟值），进入 RDP 后先正常断开留下 witness，再自然到期，观察 expiry scan→revoke→目录/outbox→只读 PVE refresh→READY/AVAILABLE，并各复用一次。
+
+本机只读预检确认源码、Compose、entrypoint、validator 和 worker 测试能力；本机 `.env`、PVE Secret、runtime marker 与 Docker CLI 仍不存在。随后同轮通过现有受控 SSH 别名完成真实公司 VM 的远程只读预检：r6 源码绑定、11 个容器、revoke-worker、PVE Secret/CA、固定 runtime marker、API 与 worker 专用出口、默认路由、容器内只读 PVE GET 及当前 DEDICATED/POOL 候选均通过。正向窗口随后完成：两种策略均实际进入 Windows RDP，正常断开后自然到期，worker 记录 `candidates=1 transitioned=1 finalized=1 blocked=0 expired=1`，终态回读为 `EXPIRED`，实例为 `AVAILABLE / RUNNING / READY`，revoke 为 `SUCCEEDED`，transfer 目录不存在，再次申请、连接、断开和释放均成功。最终活动租约和活动 RDP 为 0，POOL 可用/READY/RUNNING 成员数为 3。F15-03/F15-06 的正向安全成员字段更新为 `PASS`；错误 CA/401/timeout/不可达/非 RUNNING/malformed、池坏成员隔离另需受控负向窗口，整体继续 `COMPANY_PENDING / RELEASE_BLOCKING`。无会话普通释放长等待按 `UNRESOLVED_PENDING_CONTRACT_CONFIRMATION` 记录，不在本任务重启调查或修复。

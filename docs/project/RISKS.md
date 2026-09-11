@@ -1,5 +1,7 @@
 # 项目风险登记册
 
+2026-09-11 D-105：用户批准受限试用路线，不等于安全验收通过。HTTP明文、尚未验证的隔离/审计/故障负向、第二连接Shared Drive缺失与释放异常风险继续开放；r6回滚再部署未演练。试用限少量指定人员、专用资源、低风险非敏感任务、现场负责人值守；名单/资源未确认前不开权限。异常停止规则见[试用任务](../tasks/FE-012-受限试用与并行开发.md)。
+
 2026-09-10 D-104 发布边界：本轮只证明现有主机升级，不证明无缓存新机安装；用户已接受将新机验证延期到实际迁移或对外分发任务。主 Docker 导入风险通过归档标签/ID 预检、受保护快照、已有标签冲突拒绝和固定版本回滚控制。r6 完整公司验收及回滚再部署仍待执行。
 
 更新时间：2026-09-09
@@ -375,11 +377,20 @@ FE-009 的资源/API、catalog、POOL、管理员资源页、到期收口和当�
 - **R-116 / LOCAL_MITIGATED / P1 / TRANSFER_GATE_RECOVERY**：公司已证实 file 创建被 GLOBAL_DISABLED 拒绝；
   租约允许上传不足以证明误拒。FE012-14 已完成本机 monitor/registry/连接代次恢复、已接受拒绝的旧目标取消、
   decorated socket 纵向回归及 Backend/Gateway route 合同双轴审查；权威 kill switch、版本、跨租约和旧回调仍
-  fail-closed。公司 UPLOAD_ONLY/BOTH、恢复和审计证据尚待验证，未关闭风险。
-- **R-117 / LOCAL_MITIGATED / P1 / EXPIRY_WORKER_PVE_WIRING**：公司到期收口出现 `not_configured`；Compose
+  fail-closed。公司 UPLOAD_ONLY/BOTH、恢复和审计证据尚待验证，未关闭风险。2026-09-10 方案核对确认生产栈
+  没有按租约 status 故障注入机制；公司复验需先批准隔离代理或同版本 disposable 栈、最大故障/恢复窗口和
+  停止责任人，不能用共享 API/Gateway 故障、全局开关或服务重启代替。随后对工具 `888ff9a` 的
+  现场 readiness 做只读核对：既有 Gateway CA 映射/PEM bundle 和不可变镜像身份可见，但没有
+  `f14-status-proxy` SAN 证书、facility harness、generation 关联或唯一 monitor ownership 证据，
+  故当前 readiness 为 `NOT_READY`，不得创建租约或进入注入窗口。
+- **R-117 / LOCAL_MITIGATED / P1 / EXPIRY_WORKER_PVE_WIRING**：公司到期收口曾出现 `not_configured`；Compose
   revoke-worker 缺 PVE URL、Token/CA 和出口网络，与其实际 provider 使用不匹配。FE012-15 已补最小接线、
-  真实入口/HTTPS Provider stub、预算贯穿和错误 CA/超时负测，并完成双轴审查；公司专属与池到期复用及真实
-  PVE 证据仍待，不手工改库自动清除历史复核状态。
+  真实入口/HTTPS Provider stub、预算贯穿和错误 CA/超时负测，并完成双轴审查；2026-09-10 真实公司 VM
+  只读预检确认 r6 绑定、revoke-worker、PVE Secret/CA、专用出口、默认路由和容器内只读 PVE GET 均通过。
+  随后 DEDICATED/POOL 安全成员正向窗口完成自然到期、worker 收口、revoke、目录清理、只读 PVE 刷新、
+  再次申请和正常释放，均保持 `AVAILABLE / RUNNING / READY`。PVE 错误 fail-closed、池坏成员隔离、
+  历史长尾仍需 [r6 到期复用与 PVE 只读验收方案](../reports/FE-012-15-r6到期复用与PVE只读验收方案.md)
+  的受控负向窗口；不手工改库自动清除历史复核状态，风险保持 `COMPANY_PENDING / RELEASE_BLOCKING`。
 
 ## 2026-09-08：P2-003L 公司内网 HTTP 基线
 
