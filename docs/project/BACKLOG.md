@@ -1,9 +1,11 @@
 # 项目待办
 
-## 2026-09-11：FE-013已授权开发顺序（D-106）
+## 2026-09-11：FE-013A最终复核完成并授权B（D-107）
 
-- `FE-013A`：当前/历史会话的服务端筛选、稳定分页和普通用户最小占用摘要；状态为`IMPLEMENTATION_AUTHORIZED`，只在独立开发worktree实现并完成自动化、Spec/Standards及权限矩阵复核。
-- `FE-013B`：资源页与状态解释；保持`PENDING_A_REVIEW`，A的实现SHA和审查未回传前不启动。
+A固定实现`7a3e24fbd34002ffe50864c260da2118c1318ed2`已由独立复核报告确认：受影响范围`LOCAL_ACCEPTANCE=PASS_WITH_BASELINE_WARNINGS`，Spec/Standards无新增finding；既有mypy和全仓`TRANSFER_VOLUME_THRESHOLD`基线警告继续保留。B已获本地实现授权，不能据此宣称公司验收、改变现场路线或启动C。
+
+- `FE-013A`：当前/历史会话的服务端筛选、稳定分页和普通用户最小占用摘要；固定SHA为`7a3e24fbd34002ffe50864c260da2118c1318ed2`，状态为`LOCAL_ACCEPTANCE_PASS_WITH_BASELINE_WARNINGS`，公司/真实MySQL仍为`PENDING`。
+- `FE-013B`：资源页与状态解释；状态为`IMPLEMENTATION_AUTHORIZED`，以A固定SHA为基线仅做本地实现、自动化、Spec/Standards及权限矩阵复核。
 - `FE-013C`：预配置目标目录与绑定；固定设计提交`602e35d217f3192117ce4567fafc4e722df298e9`已集成，仍为`DESIGN_PASS_WITH_ACTIVATION_PREREQUISITES`，activation capability、专用canary、全局排空和运行profile等前置条件未落定，不进入实现/现场。
 - 三片均不恢复19D、不开始19E/19F、不改main、不部署、不生成正式ZIP；现场试用权限仍未开放。任务书：[FE-013](../tasks/FE-013-日常运维可用性与资源目录.md)。
 

@@ -1,5 +1,11 @@
 # 项目状态
 
+## 2026-09-11：FE-013A复核收口并授权B本地开发（D-107）
+
+固定A实现SHA为`7a3e24fbd34002ffe50864c260da2118c1318ed2`；独立最终复核报告已归档为[FE-013A最终复核](../reports/FE-013A-最终复核-7a3e24f.md)，报告确认该SHA的受影响范围`LOCAL_ACCEPTANCE=PASS_WITH_BASELINE_WARNINGS`，无新增Spec/Standards finding。后端定向85项、前端定向3个文件59项、Ruff、类型检查、Lint、构建和格式检查均通过；mypy既有8项baseline错误及全仓`TRANSFER_VOLUME_THRESHOLD`失败集合保留，未改写为PASS。
+
+当前路线为`FE013=DESIGN_INTEGRATED / FE013A_LOCAL_ACCEPTANCE_PASS_WITH_BASELINE_WARNINGS / FE013B_IMPLEMENTATION_AUTHORIZED / FE013C_DESIGN_PASS_WITH_ACTIVATION_PREREQUISITES / COMPANY_PENDING`。FE-013B仅限以A固定SHA为基线在本地实现资源页与状态解释，完成后仍须独立Spec/Standards复核和验收矩阵；不触发公司MySQL、VM、浏览器、部署、试用权限或19D/19E/19F。C的activation capability发行/验证/撤销、专用canary、全局排空窗口、UNBOUND运行profile和`vm_name`语义仍未获实现或现场启用授权。
+
 ## 2026-09-11：FE-013文档集成与A切片授权（D-106）
 
 FE-013固定设计已集成到独立开发worktree：固定设计提交`602e35d217f3192117ce4567fafc4e722df298e9`，源码基线`028678c0bbc3cb488d682b7b4c27a19820e7632f`，开发分支为`codex/fe013-dev-20260911`。PM任务书采用最新未提交版本（含§5.1），本地文档集成提交和任务书SHA在提交后回传并作为本段的精确交接依据。

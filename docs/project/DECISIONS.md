@@ -114,6 +114,10 @@
 
 ## 待决策事项
 
+### D-107：FE-013A本地复核收口并授权B本地开发（ACCEPTED，2026-09-11）
+
+固定A实现`7a3e24fbd34002ffe50864c260da2118c1318ed2`已由独立报告完成增量复核，结论为`LOCAL_ACCEPTANCE=PASS_WITH_BASELINE_WARNINGS`，Spec/Standards无新增finding；既有mypy错误和全仓`TRANSFER_VOLUME_THRESHOLD`失败保留为基线，不改写为PASS。用户/项目经理批准FE-013B仅在独立worktree以该SHA为基线本地实现资源页与状态解释，并要求完成独立自动化、Spec/Standards及权限矩阵复核。该授权不包括公司MySQL、VM、浏览器、部署、现场验收、受限试用、19D/19E/19F、main、推送或正式ZIP；FE-013C继续受D-106及其启用前置条件约束。详见[FE-013A最终复核](../reports/FE-013A-最终复核-7a3e24f.md)和[FE-013任务书](../tasks/FE-013-日常运维可用性与资源目录.md)。
+
 ### D-106：FE-013文档集成并授权A切片本地开发（ACCEPTED，2026-09-11）
 
 用户明确批准先整合固定设计与PM任务书，再在独立worktree按`A→B→C`开发。固定设计`602e35d217f3192117ce4567fafc4e722df298e9`必须与PM最新未提交任务书（含§5.1）原样纳入纯设计提交；FE-013A获本地实现授权，FE-013B待A提交和项目经理复核，FE-013C仍受`DESIGN_PASS_WITH_ACTIVATION_PREREQUISITES`约束。activation capability发行/验证/撤销、专用canary、全局排空窗口/超时、UNBOUND运行profile和`vm_name`语义落定前不授权C实现或启用。19D继续`PAUSED_NOT_WAIVED`，19E/19F未执行；本轮不改main、不推送、不做现场/VM/浏览器/数据库操作、不部署或组包。技术基线为`028678c0bbc3cb488d682b7b4c27a19820e7632f`，执行分支为`codex/fe013-dev-20260911`。

@@ -2,7 +2,9 @@
 
 ## 2026-09-11：FE-013独立开发路线（D-106）
 
-FE-013固定设计已集成，按`A→B→C`推进：A（当前/历史会话服务端筛选分页、普通用户最小占用摘要）已获独立worktree本地实现授权；B须待A完成并经项目经理复核后启动；C仅保留`DESIGN_PASS_WITH_ACTIVATION_PREREQUISITES`，待activation capability、专用canary、全局排空窗口及运行profile等前置条件落定后另行授权。每片保持独立提交、测试和双轴审查，后一片以获批集成SHA为基线。
+FE-013固定设计已集成，按`A→B→C`推进：A已在固定SHA`7a3e24fbd34002ffe50864c260da2118c1318ed2`完成本地复核，结论为`LOCAL_ACCEPTANCE=PASS_WITH_BASELINE_WARNINGS`；B已获独立worktree本地实现授权，以该A固定SHA为基线；C仅保留`DESIGN_PASS_WITH_ACTIVATION_PREREQUISITES`，待activation capability、专用canary、全局排空窗口及运行profile等前置条件落定后另行授权。每片保持独立提交、测试和双轴审查，后一片以获批集成SHA为基线。
+
+A复核报告已归档为[FE-013A最终复核](../reports/FE-013A-最终复核-7a3e24f.md)。该报告只覆盖本机增量门禁；公司/真实MySQL、浏览器/RDP、部署和现场验收仍为`PENDING`。
 
 本路线只在`codex/fe013-dev-20260911`独立worktree运行，基线为`028678c0bbc3cb488d682b7b4c27a19820e7632f`；不修改main、不推送、不部署、不组正式包。19D按D-105暂停但不豁免，19E/19F不进入，现场权限仍未开放。权威任务书见[FE-013](../tasks/FE-013-日常运维可用性与资源目录.md)。
 
