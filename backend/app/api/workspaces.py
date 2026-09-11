@@ -10,7 +10,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Query, Request, Response
 from pydantic import ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import String, cast, func, select
+from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -122,7 +122,9 @@ CURRENT_LEASE_STATUSES = (
 HISTORY_LEASE_STATUSES = tuple(
     status for status in WorkspaceLeaseStatus if status not in CURRENT_LEASE_STATUSES
 )
+KNOWN_LEASE_STATUSES = tuple(WorkspaceLeaseStatus)
 KNOWN_LEASE_STATUS_VALUES = frozenset(status.value for status in WorkspaceLeaseStatus)
+MYSQL_DATETIME_MIN_DATE = date(1000, 1, 1)
 
 
 def _utc_day_start(day: date) -> datetime:
@@ -1339,13 +1341,24 @@ def list_my_leases(
     date filters use ``released_at`` in UTC: the lower date is inclusive and
     the upper date includes the full UTC calendar day.  A terminal record with
     no actual end time remains visible without a date filter but cannot match
-    a date range.
+    a date range. Date filters accept the MySQL DATETIME calendar range
+    1000-01-01 through 9999-12-31. Current includes unknown persisted states
+    as diagnostic rows; history contains only known terminal states.
     """
 
     if ended_from is not None and ended_to is not None and ended_from > ended_to:
         raise AppError(
             "INVALID_LEASE_FILTER",
             "ended_from must not be later than ended_to",
+            status_code=422,
+        )
+    if (
+        (ended_from is not None and ended_from < MYSQL_DATETIME_MIN_DATE)
+        or (ended_to is not None and ended_to < MYSQL_DATETIME_MIN_DATE)
+    ):
+        raise AppError(
+            "INVALID_LEASE_FILTER",
+            "ended date filters must be between 1000-01-01 and 9999-12-31",
             status_code=422,
         )
     if scope == "current" and (
@@ -1365,9 +1378,17 @@ def list_my_leases(
 
     filters = [WorkspaceLease.user_id == user.id]
     if scope == "current":
-        filters.append(WorkspaceLease.status.in_(CURRENT_LEASE_STATUSES))
+        # status is nullable=False, so NOT IN has no NULL fall-through here;
+        # it deliberately includes only persisted values outside the known
+        # enum as diagnostic UNKNOWN rows.
+        filters.append(
+            or_(
+                WorkspaceLease.status.in_(CURRENT_LEASE_STATUSES),
+                WorkspaceLease.status.not_in(KNOWN_LEASE_STATUSES),
+            )
+        )
     elif scope == "history":
-        filters.append(WorkspaceLease.status.not_in(CURRENT_LEASE_STATUSES))
+        filters.append(WorkspaceLease.status.in_(HISTORY_LEASE_STATUSES))
     if status is not None:
         filters.append(WorkspaceLease.status == status)
     if ended_from is not None:

@@ -766,6 +766,10 @@ def test_my_leases_history_status_and_utc_end_date_filters(workspace_db) -> None
             "/api/v1/leases/mine",
             params={"scope": "history", "status": "IN_USE"},
         )
+        mysql_date_min = client.get(
+            "/api/v1/leases/mine",
+            params={"scope": "history", "ended_to": "0001-01-01"},
+        )
 
     assert history.status_code == 200
     assert history.json()["total"] == 3
@@ -778,6 +782,8 @@ def test_my_leases_history_status_and_utc_end_date_filters(workspace_db) -> None
     assert reversed_dates.json()["error"]["code"] == "INVALID_LEASE_FILTER"
     assert current_terminal.status_code == 422
     assert history_current.status_code == 422
+    assert mysql_date_min.status_code == 422
+    assert mysql_date_min.json()["error"]["code"] == "INVALID_LEASE_FILTER"
 
 
 def test_my_leases_supports_all_scope_date_max_and_missing_end_date(workspace_db) -> None:
@@ -840,39 +846,82 @@ def test_unknown_persisted_lease_status_is_visible_and_read_only(workspace_db) -
     operator, admin, environment, instance, _ = _seed(workspace_db)
     now = utcnow()
     with workspace_db() as session:
-        lease = WorkspaceLease(
+        other_operator = User(
+            feishu_user_id=f"other-operator-{uuid.uuid4().hex}", name="另一位操作员"
+        )
+        session.add(other_operator)
+        session.flush()
+        known_current = WorkspaceLease(
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.IN_USE,
+            reason="当前已知状态",
+            started_at=now - timedelta(hours=2),
+            expected_end_at=now + timedelta(hours=1),
+        )
+        unknown = WorkspaceLease(
             workspace_instance_id=instance.id,
             remote_environment_id=environment.id,
             user_id=operator.id,
             status=WorkspaceLeaseStatus.RELEASED,
             reason="兼容诊断",
-            started_at=now - timedelta(hours=2),
-            expected_end_at=now - timedelta(hours=1),
-            released_at=now - timedelta(hours=1),
+            started_at=now - timedelta(hours=1),
+            expected_end_at=now,
+            released_at=None,
             release_reason="legacy",
         )
-        session.add(lease)
+        other_unknown = WorkspaceLease(
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=other_operator.id,
+            status=WorkspaceLeaseStatus.RELEASED,
+            reason="其他用户未知状态",
+            started_at=now,
+            expected_end_at=now + timedelta(hours=1),
+            released_at=None,
+            release_reason="legacy",
+        )
+        session.add_all([known_current, unknown, other_unknown])
         session.flush()
         session.execute(text("PRAGMA ignore_check_constraints = ON"))
         session.execute(
-            text("UPDATE workspace_leases SET status = :status WHERE id = :id"),
-            {"status": "FUTURE_STATE", "id": lease.id.bytes},
+            text("UPDATE workspace_leases SET status = :status WHERE id IN (:id, :other_id)"),
+            {
+                "status": "FUTURE_STATE",
+                "id": unknown.id.bytes,
+                "other_id": other_unknown.id.bytes,
+            },
         )
         session.commit()
 
     with _client(workspace_db, user=operator, admin=admin) as client:
-        current = client.get("/api/v1/leases/mine", params={"scope": "current"})
+        current_page = client.get(
+            "/api/v1/leases/mine", params={"scope": "current", "limit": 1}
+        )
+        current_next_page = client.get(
+            "/api/v1/leases/mine",
+            params={"scope": "current", "offset": 1, "limit": 1},
+        )
         history = client.get("/api/v1/leases/mine", params={"scope": "history"})
         all_leases = client.get("/api/v1/leases/mine", params={"scope": "all"})
 
-    assert current.status_code == 200
-    assert current.json()["total"] == 0
+    assert current_page.status_code == 200
+    assert current_page.json()["total"] == 2
+    assert len(current_page.json()["items"]) == 1
+    assert current_next_page.status_code == 200
+    assert current_next_page.json()["total"] == 2
+    assert len(current_next_page.json()["items"]) == 1
+    assert {
+        current_page.json()["items"][0]["status"],
+        current_next_page.json()["items"][0]["status"],
+    } == {"IN_USE", "UNKNOWN"}
     assert history.status_code == 200
-    assert history.json()["total"] == 1
-    assert history.json()["items"][0]["status"] == "UNKNOWN"
+    assert history.json()["total"] == 0
+    assert history.json()["items"] == []
     assert all_leases.status_code == 200
-    assert all_leases.json()["total"] == 1
-    assert all_leases.json()["items"][0]["status"] == "UNKNOWN"
+    assert all_leases.json()["total"] == 2
+    assert {item["status"] for item in all_leases.json()["items"]} == {"IN_USE", "UNKNOWN"}
 
 
 def test_unknown_lease_status_response_maps_to_conservative_diagnostic() -> None:

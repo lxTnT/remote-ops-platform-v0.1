@@ -156,6 +156,10 @@ describe('MySessions', () => {
     expect(wrapper.text()).toContain('状态待确认')
     expect(wrapper.text()).toContain('UNKNOWN')
     expect(wrapper.find('.session-actions').findAll('button')).toHaveLength(0)
+    expect(wrapper.get('[data-testid="unknown-lease-hint"]').text()).toContain(
+      '请联系管理员',
+    )
+    expect(wrapper.text()).not.toContain('到期自动断开')
   })
 
   it('reconnects a disconnected lease through the fixed Gateway endpoint', async () => {
@@ -602,6 +606,13 @@ describe('MySessions', () => {
 
     await wrapper.get('[data-testid="scope-history"]').trigger('click')
     await flushPromises()
+    expect(
+      wrapper.get('[data-testid="history-from-filter"]').attributes(),
+    ).toMatchObject({ min: '1000-01-01', max: '9999-12-31' })
+    expect(
+      wrapper.get('[data-testid="history-to-filter"]').attributes(),
+    ).toMatchObject({ min: '1000-01-01', max: '9999-12-31' })
+    expect(wrapper.text()).toContain('1000-01-01')
     await wrapper
       .get('[data-testid="history-status-filter"]')
       .setValue('RELEASED')

@@ -695,6 +695,8 @@ onBeforeUnmount(() => {
         <input
           v-model="historyFrom"
           type="date"
+          min="1000-01-01"
+          max="9999-12-31"
           data-testid="history-from-filter"
         />
       </label>
@@ -703,6 +705,8 @@ onBeforeUnmount(() => {
         <input
           v-model="historyTo"
           type="date"
+          min="1000-01-01"
+          max="9999-12-31"
           data-testid="history-to-filter"
         />
       </label>
@@ -725,8 +729,8 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <p class="source-state session-history-filter-help">
-        日期按 UTC
-        日历日筛选实际结束时间；缺少实际结束时间的记录仅在未设置日期时显示。
+        日期按 UTC 日历日筛选实际结束时间（范围 1000-01-01 至
+        9999-12-31）；缺少实际结束时间的记录仅在未设置日期时显示。
       </p>
       <p
         v-if="historyFilterError"
@@ -838,8 +842,13 @@ onBeforeUnmount(() => {
           <div v-if="scope === 'current'">
             <dt>预计结束</dt>
             <dd>
-              {{ formatDate(lease.expected_end_at) }}
-              <span class="muted">（到期自动断开）</span>
+              <template v-if="lease.status === 'UNKNOWN'">
+                状态待确认
+              </template>
+              <template v-else>
+                {{ formatDate(lease.expected_end_at) }}
+                <span class="muted">（到期自动断开）</span>
+              </template>
             </dd>
           </div>
           <div v-else>
@@ -923,6 +932,13 @@ onBeforeUnmount(() => {
             {{ working.has(lease.id) ? '释放中…' : '释放' }}
           </button>
         </div>
+        <p
+          v-if="scope === 'current' && lease.status === 'UNKNOWN'"
+          class="muted"
+          data-testid="unknown-lease-hint"
+        >
+          状态待确认，请联系管理员。
+        </p>
         <p
           v-if="scope === 'current' && lease.status === 'RELEASING'"
           class="muted"
