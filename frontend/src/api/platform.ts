@@ -229,6 +229,21 @@ export interface WorkspaceInstance {
   freshness?: ApiFreshness
 }
 
+export interface RemoteEnvironmentOption {
+  id: string
+  name: string
+  hospital_id: string
+  status: RemoteEnvironmentStatus
+  workspace_policy: WorkspacePolicy
+}
+
+export interface RemoteEnvironmentOptionPage {
+  items: RemoteEnvironmentOption[]
+  total: number
+  offset: number
+  limit: number
+}
+
 export interface WorkspacePool {
   id: string
   name: string
@@ -452,11 +467,17 @@ export function setSessionExpiredHandler(handler: (() => void) | null): void {
 
 function pathWithQuery(
   path: string,
-  query: Record<string, string | number | boolean | undefined>,
+  query: Record<string, string | number | boolean | string[] | undefined>,
 ) {
   const params = new URLSearchParams()
   Object.entries(query).forEach(([key, value]) => {
-    if (value !== undefined && value !== '') params.set(key, String(value))
+    if (Array.isArray(value)) {
+      value.forEach((item) => {
+        if (item !== '') params.append(key, item)
+      })
+    } else if (value !== undefined && value !== '') {
+      params.set(key, String(value))
+    }
   })
   const suffix = params.toString()
   return `${apiBaseUrl}${path}${suffix ? `?${suffix}` : ''}`
@@ -562,6 +583,12 @@ export interface PlatformApi {
     offset?: number
     limit?: number
   }): Promise<ApiCollection<RemoteEnvironment>>
+  listRemoteEnvironmentOptions?(query?: {
+    name?: string
+    ids?: string[]
+    offset?: number
+    limit?: number
+  }): Promise<RemoteEnvironmentOptionPage>
   listWorkspacePools?(query?: {
     enabled?: boolean
     offset?: number
@@ -740,6 +767,16 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
         include_freshness: true,
       }),
     ).then(normalizeApiCollection),
+
+  listRemoteEnvironmentOptions: (query = {}) =>
+    request<RemoteEnvironmentOptionPage>(
+      pathWithQuery('/api/v1/admin/remote-environment-options', {
+        name: query.name,
+        ids: query.ids,
+        offset: query.offset ?? 0,
+        limit: query.limit ?? 20,
+      }),
+    ),
 
   listWorkspacePools: (query = {}) =>
     request<WorkspacePool[] | ApiCollectionEnvelope<WorkspacePool>>(

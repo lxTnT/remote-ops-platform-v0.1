@@ -8,6 +8,26 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+describe('administrator environment options API', () => {
+  it('serializes repeated option ids without collapsing them', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ items: [], total: 0, offset: 0, limit: 50 }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await platformApi.listRemoteEnvironmentOptions?.({
+      ids: ['environment-a', 'environment-a', 'environment-b'],
+      limit: 50,
+    })
+
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
+      '/api/v1/admin/remote-environment-options?ids=environment-a&ids=environment-a&ids=environment-b&offset=0&limit=50',
+    )
+  })
+})
+
 describe('browser handoff', () => {
   it('clears the Guacamole SPA auth token before opening a fresh handoff', () => {
     window.localStorage.setItem('GUAC_AUTH_TOKEN', 'revoked-token-redacted')

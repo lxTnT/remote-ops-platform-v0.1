@@ -4,16 +4,18 @@ import uuid
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event, select
+from sqlalchemy import create_engine, event, select, text
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.api.auth import get_current_user, require_admin
 from app.api.dependencies import get_db
 from app.api.errors import AppError
+from app.api.remote_environments import build_occupancy_summaries
 from app.db.base import Base
 from app.db.models import (
     AuditLog,
@@ -22,6 +24,7 @@ from app.db.models import (
     ProxmoxStatus,
     RemoteEnvironment,
     RemoteEnvironmentStatus,
+    RemoteSession,
     User,
     UserRole,
     WorkspaceInstance,
@@ -78,6 +81,299 @@ def remote_context() -> Generator[tuple[sessionmaker[Session], Hospital, User, U
         engine.dispose()
 
 
+@pytest.mark.parametrize("fact", ["slot", "session", "none"])
+def test_unknown_lease_status_is_fail_closed_in_environment_and_hospital(
+    remote_context, fact: str
+) -> None:
+    factory, hospital, operator, admin = remote_context
+    environment = _seed_unknown_occupancy(factory, hospital, operator, fact=fact)
+
+    with _client(factory, user=admin, admin=admin) as client:
+        response = client.get(
+            "/api/v1/remote-environments",
+            params={"hospital_id": str(hospital.id)},
+        )
+        detail = client.get(f"/api/v1/hospitals/{hospital.id}")
+
+    assert response.status_code == 200
+    assert detail.status_code == 200
+    item = next(item for item in response.json() if item["id"] == str(environment.id))
+    detail_item = next(
+        item for item in detail.json()["remote_environments"] if item["id"] == str(environment.id)
+    )
+    for body in (item, detail_item):
+        assert body["occupancy"]["state"] == "UNKNOWN"
+        assert body["status_category"] == "UNKNOWN"
+        assert "FUTURE_STATE" not in str(body)
+        assert "未知状态占用合成夹具" not in str(body)
+        assert body["occupancy"].get("display_name") is None
+
+
+@pytest.mark.parametrize("policy", [WorkspacePolicy.DEDICATED, WorkspacePolicy.POOL])
+def test_terminal_lease_with_activity_fact_is_fail_closed(remote_context, policy) -> None:
+    factory, hospital, operator, admin = remote_context
+    environment = _seed_unknown_occupancy(
+        factory,
+        hospital,
+        operator,
+        fact="slot",
+        policy=policy,
+        raw_status=WorkspaceLeaseStatus.RELEASED.value,
+    )
+    with _client(factory, user=admin, admin=admin) as client:
+        response = client.get(
+            "/api/v1/remote-environments",
+            params={"hospital_id": str(hospital.id)},
+        )
+    assert response.status_code == 200
+    item = next(item for item in response.json() if item["id"] == str(environment.id))
+    assert item["occupancy"]["state"] == "UNKNOWN"
+    assert item["status_category"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize("policy", [WorkspacePolicy.DEDICATED, WorkspacePolicy.POOL])
+def test_terminal_lease_without_activity_is_excluded_from_occupancy(remote_context, policy) -> None:
+    factory, hospital, operator, admin = remote_context
+    environment = _seed_unknown_occupancy(
+        factory,
+        hospital,
+        operator,
+        fact="none",
+        policy=policy,
+        raw_status=WorkspaceLeaseStatus.RELEASED.value,
+    )
+    with _client(factory, user=admin, admin=admin) as client:
+        response = client.get(
+            "/api/v1/remote-environments",
+            params={"hospital_id": str(hospital.id)},
+        )
+    assert response.status_code == 200
+    item = next(item for item in response.json() if item["id"] == str(environment.id))
+    assert item["occupancy"]["state"] == (
+        "CAPACITY" if policy == WorkspacePolicy.POOL else "AVAILABLE"
+    )
+
+
+def test_unknown_pool_and_conflicting_facts_remain_fail_closed(remote_context) -> None:
+    factory, hospital, operator, admin = remote_context
+    unknown_pool = _seed_unknown_occupancy(
+        factory, hospital, operator, fact="none", policy=WorkspacePolicy.POOL
+    )
+    conflicting = _seed_unknown_occupancy(
+        factory, hospital, operator, fact="none", conflict=True
+    )
+    with _client(factory, user=admin, admin=admin) as client:
+        response = client.get(
+            "/api/v1/remote-environments",
+            params={"hospital_id": str(hospital.id)},
+        )
+    assert response.status_code == 200
+    items = {item["id"]: item for item in response.json()}
+    assert items[str(unknown_pool.id)]["occupancy"]["state"] == "UNKNOWN"
+    assert items[str(unknown_pool.id)]["status_category"] == "UNKNOWN"
+    assert items[str(conflicting.id)]["occupancy"]["state"] == "UNKNOWN"
+    assert items[str(conflicting.id)]["status_category"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize("raw_status", [None, "FUTURE_STATE"])
+def test_occupancy_scalar_boundary_treats_null_and_unknown_as_unknown(
+    raw_status: str | None,
+) -> None:
+    environment = RemoteEnvironment(id=uuid.uuid4(), workspace_policy=WorkspacePolicy.DEDICATED)
+    lease_id = uuid.uuid4()
+    viewer_id = uuid.uuid4()
+
+    class _Result:
+        def all(self) -> list[tuple[object, ...]]:
+            now = utcnow()
+            return [(lease_id, environment.id, viewer_id, raw_status, now, now, None)]
+
+    class _Session:
+        query: object | None = None
+
+        def execute(self, query: object) -> _Result:
+            self.query = query
+            return _Result()
+
+    result = build_occupancy_summaries(
+        _Session(),  # type: ignore[arg-type]
+        [environment],
+        {environment.id: None},  # type: ignore[dict-item]
+        viewer_user_id=viewer_id,
+    )
+    assert result[environment.id].state == "UNKNOWN"
+
+
+def test_occupancy_outer_join_keeps_missing_user_fact() -> None:
+    environment = RemoteEnvironment(id=uuid.uuid4(), workspace_policy=WorkspacePolicy.DEDICATED)
+    viewer_id = uuid.uuid4()
+
+    class _Result:
+        def all(self) -> list[tuple[object, ...]]:
+            now = utcnow()
+            return [(uuid.uuid4(), environment.id, uuid.uuid4(), "LEASED", now, now, None)]
+
+    class _Session:
+        query: object | None = None
+
+        def execute(self, query: object) -> _Result:
+            self.query = query
+            return _Result()
+
+    fake_session = _Session()
+    result = build_occupancy_summaries(
+        fake_session,  # type: ignore[arg-type]
+        [environment],
+        {environment.id: None},  # type: ignore[dict-item]
+        viewer_user_id=viewer_id,
+    )
+    assert result[environment.id].state == "OCCUPIED"
+    assert result[environment.id].display_name is None
+    assert fake_session.query is not None
+    assert "LEFT OUTER JOIN USERS" in str(fake_session.query).upper()
+
+
+def test_lease_schema_requires_status_and_user_foreign_key() -> None:
+    lease_table = WorkspaceLease.__table__
+    assert lease_table.c.status.nullable is False
+    assert lease_table.c.user_id.nullable is False
+    user_foreign_keys = [
+        foreign_key
+        for foreign_key in lease_table.c.user_id.foreign_keys
+        if foreign_key.target_fullname.endswith("users.id")
+    ]
+    assert len(user_foreign_keys) == 1
+    assert user_foreign_keys[0].ondelete == "RESTRICT"
+
+
+def test_admin_environment_options_are_bounded_literal_and_no_store(remote_context) -> None:
+    factory, hospital, _operator, admin = remote_context
+    with factory() as session:
+        environments = [
+            RemoteEnvironment(
+                id=uuid.uuid4(),
+                hospital_id=hospital.id,
+                name="字面百分号%环境",
+                environment_type=EnvironmentType.TEST,
+                workspace_policy=WorkspacePolicy.DEDICATED,
+                status=RemoteEnvironmentStatus.MAINTENANCE,
+            ),
+            RemoteEnvironment(
+                id=uuid.uuid4(),
+                hospital_id=hospital.id,
+                name="禁用维护环境",
+                environment_type=EnvironmentType.PRODUCTION,
+                workspace_policy=WorkspacePolicy.DEDICATED,
+                status=RemoteEnvironmentStatus.DISABLED,
+            ),
+            RemoteEnvironment(
+                id=uuid.uuid4(),
+                hospital_id=hospital.id,
+                name="字面下划线_环境",
+                environment_type=EnvironmentType.TEST,
+                workspace_policy=WorkspacePolicy.DEDICATED,
+                status=RemoteEnvironmentStatus.ENABLED,
+            ),
+            RemoteEnvironment(
+                id=uuid.uuid4(),
+                hospital_id=hospital.id,
+                name="字面反斜线\\环境",
+                environment_type=EnvironmentType.TEST,
+                workspace_policy=WorkspacePolicy.DEDICATED,
+                status=RemoteEnvironmentStatus.ENABLED,
+            ),
+        ]
+        session.add_all(environments)
+        session.commit()
+        first_id, second_id = environments[0].id, environments[1].id
+
+    with _client(factory, user=admin, admin=admin) as client:
+        literal = client.get("/api/v1/admin/remote-environment-options", params={"name": "%"})
+        literal_underscore = client.get(
+            "/api/v1/admin/remote-environment-options", params={"name": "_"}
+        )
+        literal_backslash = client.get(
+            "/api/v1/admin/remote-environment-options", params={"name": "\\"}
+        )
+        by_id = client.get(
+            "/api/v1/admin/remote-environment-options",
+            params=[
+                ("ids", str(first_id)),
+                ("ids", str(first_id)),
+                ("ids", str(second_id)),
+                ("ids", str(uuid.uuid4())),
+                ("limit", "1"),
+            ],
+        )
+        invalid = client.get(
+            "/api/v1/admin/remote-environment-options",
+            params={"ids": str(first_id), "name": "环境"},
+        )
+        named = client.get(
+            "/api/v1/admin/remote-environment-options", params={"name": "环境", "limit": "1"}
+        )
+
+    assert literal.status_code == 200
+    assert literal.headers["cache-control"] == "no-store"
+    assert [item["id"] for item in literal.json()["items"]] == [str(first_id)]
+    assert [item["name"] for item in literal_underscore.json()["items"]] == ["字面下划线_环境"]
+    assert [item["name"] for item in literal_backslash.json()["items"]] == ["字面反斜线\\环境"]
+    assert by_id.status_code == 200
+    assert {item["id"] for item in by_id.json()["items"]} == {str(first_id), str(second_id)}
+    assert by_id.json()["total"] == 2
+    assert by_id.json()["limit"] == 50
+    assert set(by_id.json()["items"][0]) == {
+        "id", "name", "hospital_id", "status", "workspace_policy"
+    }
+    assert invalid.status_code == 422
+    assert named.status_code == 200
+    assert named.json()["total"] >= len(named.json()["items"])
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        {"limit": "0"},
+        {"limit": "51"},
+        {"offset": "-1"},
+        {"offset": "100001"},
+        {"ids": "not-a-uuid"},
+    ],
+)
+def test_admin_environment_options_rejects_bounds_and_invalid_ids(remote_context, query) -> None:
+    factory, _hospital, _operator, admin = remote_context
+    with _client(factory, user=admin, admin=admin) as client:
+        response = client.get("/api/v1/admin/remote-environment-options", params=query)
+    assert response.status_code == 422
+
+
+def test_admin_environment_options_enforces_auth_and_does_not_evaluate(
+    remote_context, monkeypatch
+) -> None:
+    factory, hospital, operator, admin = remote_context
+    evaluate = Mock(side_effect=AssertionError("options endpoint called evaluator"))
+    monkeypatch.setattr("app.api.remote_environments.evaluate_remote_environments", evaluate)
+    with _client(factory, user=operator) as client:
+        forbidden = client.get("/api/v1/admin/remote-environment-options")
+    anonymous_app = create_app()
+
+    def override_db() -> Generator[Session, None, None]:
+        with factory() as session:
+            yield session
+
+    anonymous_app.dependency_overrides[get_db] = override_db
+    with TestClient(anonymous_app) as client:
+        anonymous = client.get("/api/v1/admin/remote-environment-options")
+    with _client(factory, user=admin, admin=admin) as client:
+        allowed = client.get(
+            "/api/v1/admin/remote-environment-options", params={"name": hospital.name}
+        )
+    assert forbidden.status_code == 403
+    assert anonymous.status_code == 401
+    assert allowed.status_code == 200
+    assert evaluate.call_count == 0
+
+
 def _client(factory: sessionmaker[Session], *, user: User, admin: User | None = None) -> TestClient:
     application = create_app()
 
@@ -113,6 +409,99 @@ def _payload(hospital_id: uuid.UUID, **overrides: object) -> dict[str, object]:
     }
     result.update(overrides)
     return result
+
+
+def _seed_unknown_occupancy(
+    factory: sessionmaker[Session],
+    hospital: Hospital,
+    operator: User,
+    *,
+    fact: str,
+    policy: WorkspacePolicy = WorkspacePolicy.DEDICATED,
+    raw_status: str = "FUTURE_STATE",
+    conflict: bool = False,
+) -> RemoteEnvironment:
+    with factory() as session:
+        environment = RemoteEnvironment(
+            id=uuid.uuid4(),
+            hospital_id=hospital.id,
+            name=f"未知状态环境-{fact}-{policy.value}",
+            environment_type=EnvironmentType.TEST,
+            workspace_policy=policy,
+            status=RemoteEnvironmentStatus.ENABLED,
+        )
+        pool = None
+        if policy == WorkspacePolicy.POOL:
+            pool = WorkspacePool(
+                id=uuid.uuid4(),
+                name=f"未知状态共享池-{fact}",
+                pool_type="SHARED",
+                enabled=True,
+                compatibility_key=f"unknown-status-{fact}",
+            )
+            environment.workspace_pool = pool
+        instance = WorkspaceInstance(
+            id=uuid.uuid4(),
+            pool=pool,
+            dedicated_environment=environment if policy == WorkspacePolicy.DEDICATED else None,
+            proxmox_node="redacted-node",
+            proxmox_vm_id=uuid.uuid4().int % 10000,
+            vm_name=f"未知状态工作空间-{fact}",
+            compatibility_key=pool.compatibility_key if pool is not None else None,
+            guacamole_connection_id=f"connection-{fact}-{uuid.uuid4()}",
+            status=WorkspaceInstanceStatus.AVAILABLE,
+            reuse_status=WorkspaceReuseStatus.READY,
+            proxmox_status=ProxmoxStatus.RUNNING,
+            proxmox_last_synced_at=utcnow(),
+        )
+        lease = WorkspaceLease(
+            id=uuid.uuid4(),
+            workspace_instance=instance,
+            remote_environment=environment,
+            user=operator,
+            status=WorkspaceLeaseStatus.RELEASED,
+            reason="未知状态占用合成夹具",
+            started_at=utcnow() - timedelta(minutes=5),
+            expected_end_at=utcnow() + timedelta(hours=1),
+        )
+        session.add_all([environment, instance, lease])
+        session.flush()
+        if fact == "slot":
+            session.add(WorkspaceLeaseSlot(workspace_instance_id=instance.id, lease_id=lease.id))
+        elif fact == "session":
+            session.add(RemoteSession(lease_id=lease.id, guacamole_session_id=f"session-{fact}"))
+        if conflict:
+            second_instance = WorkspaceInstance(
+                id=uuid.uuid4(),
+                dedicated_environment=environment,
+                proxmox_node="redacted-node-2",
+                proxmox_vm_id=uuid.uuid4().int % 10000,
+                vm_name=f"未知状态冲突工作空间-{fact}",
+                guacamole_connection_id=f"connection-{fact}-{uuid.uuid4()}",
+                status=WorkspaceInstanceStatus.AVAILABLE,
+                reuse_status=WorkspaceReuseStatus.READY,
+                proxmox_status=ProxmoxStatus.RUNNING,
+                proxmox_last_synced_at=utcnow(),
+            )
+            session.add(
+                WorkspaceLease(
+                    id=uuid.uuid4(),
+                    workspace_instance=second_instance,
+                    remote_environment=environment,
+                    user=operator,
+                    status=WorkspaceLeaseStatus.LEASED,
+                    reason="未知状态冲突合成夹具",
+                    started_at=utcnow() - timedelta(minutes=4),
+                    expected_end_at=utcnow() + timedelta(hours=1),
+                )
+            )
+        session.execute(text("PRAGMA ignore_check_constraints = ON"))
+        session.execute(
+            text("UPDATE workspace_leases SET status = :status WHERE id = :id"),
+            {"id": lease.id.bytes, "status": raw_status},
+        )
+        session.commit()
+        return environment
 
 
 def test_operator_occupancy_summary_is_redacted_and_pool_is_capacity_only(remote_context) -> None:

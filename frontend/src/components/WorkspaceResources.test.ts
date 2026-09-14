@@ -7,6 +7,7 @@ import type {
   CurrentUser,
   PlatformApi,
   RemoteEnvironment,
+  RemoteEnvironmentOption,
   WorkspaceInstance,
   WorkspacePool,
 } from '@/api/platform'
@@ -173,6 +174,24 @@ function deferred<T>(): {
     reject = rejectPromise
   })
   return { promise, resolve, reject }
+}
+
+function environmentOption(id: string, name: string): RemoteEnvironmentOption {
+  return {
+    id,
+    name,
+    hospital_id: 'hospital-redacted-options',
+    status: 'ENABLED',
+    workspace_policy: 'DEDICATED',
+  }
+}
+
+function optionPage(
+  items: RemoteEnvironmentOption[],
+  total: number,
+  offset: number,
+) {
+  return { items, total, offset, limit: 20 }
 }
 
 describe('WorkspaceResources', () => {
@@ -796,6 +815,291 @@ describe('WorkspaceResources', () => {
     expect(
       wrapper.get('#instance-vm-name').attributes('aria-invalid'),
     ).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('does not let an older rejected filter load overwrite a newer empty result', async () => {
+    const oldResponse = deferred<ApiCollection<RemoteEnvironment>>()
+    const newResponse = deferred<ApiCollection<RemoteEnvironment>>()
+    const listRemoteEnvironments = vi
+      .fn()
+      .mockResolvedValueOnce(environmentPage([environmentFixture(0)], 1, 0))
+      .mockImplementationOnce(() => oldResponse.promise)
+      .mockImplementationOnce(() => newResponse.promise)
+    const api = apiWith({ listRemoteEnvironments })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    await wrapper.get('#resource-name-filter').setValue('旧筛选')
+    void wrapper.get('[data-testid="resource-filters"] button').trigger('click')
+    await flushPromises()
+    await wrapper.get('#resource-name-filter').setValue('新筛选')
+    void wrapper.get('[data-testid="resource-filters"] button').trigger('click')
+    await flushPromises()
+
+    newResponse.resolve(environmentPage([], 0, 0))
+    await flushPromises()
+    oldResponse.reject(new Error('旧筛选失败'))
+    await flushPromises()
+
+    expect(
+      wrapper.get('[data-testid="resource-page-summary"]').text(),
+    ).toContain('共 0 个结果')
+    expect(wrapper.text()).not.toContain('工作空间资源刷新失败')
+    wrapper.unmount()
+  })
+
+  it('preserves an existing dedicated binding through option lookup and PATCH', async () => {
+    const bound = {
+      ...instance,
+      pool_id: null,
+      dedicated_environment_id: 'environment-bound',
+      assignment_type: 'DEDICATED' as const,
+    }
+    const listWorkspaceInstances = vi.fn().mockResolvedValue([bound])
+    const listRemoteEnvironmentOptions = vi
+      .fn()
+      .mockImplementation(async (query?: { ids?: string[] }) =>
+        optionPage(
+          query?.ids?.length
+            ? [environmentOption('environment-bound', '原绑定环境')]
+            : [environmentOption('environment-page-1', '第一页环境')],
+          query?.ids?.length ? 1 : 1,
+          0,
+        ),
+      )
+    const updateWorkspaceInstance = vi.fn().mockResolvedValue(bound)
+    const api = apiWith({
+      listWorkspaceInstances,
+      listRemoteEnvironments: vi.fn().mockResolvedValue([]),
+      listRemoteEnvironmentOptions,
+      updateWorkspaceInstance,
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '编辑')
+      ?.trigger('click')
+    await flushPromises()
+
+    const select = wrapper.get('[data-testid="instance-environment"]')
+    expect((select.element as HTMLSelectElement).value).toBe(
+      'environment-bound',
+    )
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(updateWorkspaceInstance).toHaveBeenCalledWith(
+      bound.id,
+      expect.objectContaining({
+        pool_id: null,
+        dedicated_environment_id: 'environment-bound',
+      }),
+    )
+    wrapper.unmount()
+  })
+
+  it('selects a different second-page option and keeps it after returning to page one', async () => {
+    const pageOne = Array.from({ length: 20 }, (_, index) =>
+      environmentOption(`environment-page-${index}`, `第一页环境-${index}`),
+    )
+    const pageTwo = [environmentOption('environment-page-20', '第二页目标环境')]
+    const listRemoteEnvironmentOptions = vi
+      .fn()
+      .mockImplementation(async (query?: { offset?: number }) =>
+        optionPage(
+          query?.offset === 20 ? pageTwo : pageOne,
+          21,
+          query?.offset ?? 0,
+        ),
+      )
+    const createWorkspaceInstance = vi.fn().mockResolvedValue(instance)
+    const api = apiWith({
+      listRemoteEnvironments: vi.fn().mockResolvedValue([]),
+      listRemoteEnvironmentOptions,
+      createWorkspaceInstance,
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '新建工作空间')
+      ?.trigger('click')
+    await flushPromises()
+    await wrapper.get('#instance-assignment-type').setValue('DEDICATED')
+    await wrapper
+      .get('[data-testid="environment-option-pagination"] button:last-child')
+      .trigger('click')
+    await flushPromises()
+    await wrapper
+      .get('[data-testid="instance-environment"]')
+      .setValue('environment-page-20')
+    await wrapper
+      .get('[data-testid="environment-option-pagination"] button:first-of-type')
+      .trigger('click')
+    await flushPromises()
+
+    const select = wrapper.get('[data-testid="instance-environment"]')
+    expect((select.element as HTMLSelectElement).value).toBe(
+      'environment-page-20',
+    )
+    expect(wrapper.text()).toContain('第二页目标环境')
+    await wrapper.get('#instance-vm-name').setValue('新建目标工作空间')
+    await wrapper.get('#instance-proxmox-node').setValue('node-redacted')
+    await wrapper.get('#instance-proxmox-vm-id').setValue('3201')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(createWorkspaceInstance).toHaveBeenCalledWith(
+      expect.objectContaining({
+        pool_id: null,
+        dedicated_environment_id: 'environment-page-20',
+      }),
+    )
+    wrapper.unmount()
+  })
+
+  it.each([401, 403])(
+    'clears a cached option after %s and only re-enables on an explicit retry',
+    async (status) => {
+      const bound = {
+        ...instance,
+        pool_id: null,
+        dedicated_environment_id: 'environment-auth-bound',
+        assignment_type: 'DEDICATED' as const,
+      }
+      const failed = new ApiError(status, 'AUTH_EXPIRED', '环境选项读取失败')
+      let authFailed = false
+      const listRemoteEnvironmentOptions = vi
+        .fn()
+        .mockImplementation(
+          async (query?: { ids?: string[]; name?: string }) => {
+            if (query?.name === '新搜索' && !authFailed) {
+              authFailed = true
+              throw failed
+            }
+            return optionPage(
+              [
+                environmentOption(
+                  'environment-auth-bound',
+                  authFailed ? '重试新环境' : '旧缓存环境',
+                ),
+              ],
+              1,
+              0,
+            )
+          },
+        )
+      const api = apiWith({
+        listWorkspaceInstances: vi.fn().mockResolvedValue([bound]),
+        listRemoteEnvironments: vi.fn().mockResolvedValue([]),
+        listRemoteEnvironmentOptions,
+        updateWorkspaceInstance: vi.fn().mockResolvedValue(bound),
+      })
+      const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+      await flushPromises()
+      await wrapper
+        .findAll('button')
+        .find((button) => button.text() === '编辑')
+        ?.trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('旧缓存环境')
+
+      await wrapper
+        .get('[data-testid="environment-option-search"]')
+        .setValue('新搜索')
+      await wrapper
+        .get('[data-testid="environment-option-search-submit"]')
+        .trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('旧缓存环境')
+      expect(
+        wrapper.get('form button[type="submit"]').attributes('disabled'),
+      ).toBeDefined()
+
+      await wrapper
+        .get('[data-testid="retry-environment-options"]')
+        .trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('重试新环境')
+      expect(wrapper.text()).not.toContain('旧缓存环境')
+      expect(
+        wrapper.get('form button[type="submit"]').attributes('disabled'),
+      ).toBeUndefined()
+      wrapper.unmount()
+    },
+  )
+
+  it('ignores an option response from a closed dialog after reopening it', async () => {
+    const firstResponse = deferred<ReturnType<typeof optionPage>>()
+    const secondResponse = deferred<ReturnType<typeof optionPage>>()
+    const listRemoteEnvironmentOptions = vi
+      .fn()
+      .mockImplementationOnce(() => firstResponse.promise)
+      .mockImplementationOnce(() => secondResponse.promise)
+    const api = apiWith({
+      listRemoteEnvironments: vi.fn().mockResolvedValue([]),
+      listRemoteEnvironmentOptions,
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '新建工作空间')
+      ?.trigger('click')
+    await flushPromises()
+    await wrapper.get('button[aria-label="关闭"]').trigger('click')
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '新建工作空间')
+      ?.trigger('click')
+    await flushPromises()
+
+    secondResponse.resolve(
+      optionPage(
+        [environmentOption('environment-new-dialog', '新对话环境')],
+        1,
+        0,
+      ),
+    )
+    await flushPromises()
+    firstResponse.resolve(
+      optionPage(
+        [environmentOption('environment-old-dialog', '旧对话环境')],
+        1,
+        0,
+      ),
+    )
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('新对话环境')
+    expect(wrapper.text()).not.toContain('旧对话环境')
+    wrapper.unmount()
+  })
+
+  it('batches visible dedicated bindings into bounded option-id lookups', async () => {
+    const dedicatedInstances = Array.from({ length: 51 }, (_, index) => ({
+      ...instance,
+      id: `instance-dedicated-${index}`,
+      pool_id: null,
+      dedicated_environment_id: `environment-dedicated-${index}`,
+      assignment_type: 'DEDICATED' as const,
+    }))
+    const listRemoteEnvironmentOptions = vi
+      .fn()
+      .mockResolvedValue(optionPage([], 0, 0))
+    const api = apiWith({
+      listWorkspaceInstances: vi.fn().mockResolvedValue(dedicatedInstances),
+      listRemoteEnvironments: vi.fn().mockResolvedValue([]),
+      listRemoteEnvironmentOptions,
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+    const calls = listRemoteEnvironmentOptions.mock.calls.map(
+      ([query]) => query,
+    )
+    expect(calls).toHaveLength(2)
+    expect(calls.every((query) => query.limit === 50)).toBe(true)
+    expect(calls.map((query) => query.ids?.length)).toEqual([50, 1])
     wrapper.unmount()
   })
 })

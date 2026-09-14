@@ -14,6 +14,7 @@ import {
   type CurrentUser,
   type PlatformApi,
   type RemoteEnvironment,
+  type RemoteEnvironmentOption,
   type RemoteEnvironmentStatus,
   type RemoteEnvironmentStatusCategory,
   type WorkspaceInstance,
@@ -41,6 +42,17 @@ const state = ref<ViewState>('loading')
 const pools = ref<WorkspacePool[]>([])
 const instances = ref<WorkspaceInstance[]>([])
 const environments = ref<RemoteEnvironment[]>([])
+const environmentOptions = ref<RemoteEnvironmentOption[]>([])
+const environmentOptionCache = ref<Record<string, RemoteEnvironmentOption>>({})
+const unavailableEnvironmentOptionIds = new Set<string>()
+const pendingEnvironmentOptionRequests = reactive(new Map<string, number>())
+const environmentOptionName = ref('')
+const environmentOptionOffset = ref(0)
+const environmentOptionTotal = ref(0)
+const environmentOptionLoading = ref(false)
+const environmentOptionLookupLoading = ref(false)
+const environmentOptionError = ref('')
+const optionAccessBlocked = ref(false)
 const errorMessage = ref('')
 const noticeMessage = ref('')
 const requestInFlight = ref(false)
@@ -68,6 +80,10 @@ const environmentPageSize = 10
 let mutationRevision = 0
 let loadRevision = 0
 let activeLoadCount = 0
+let environmentOptionDialogGeneration = 0
+let activeEnvironmentOptionDialogGeneration = 0
+let environmentOptionListRevision = 0
+let environmentOptionLookupRevision = 0
 
 const environmentPageCount = computed(() =>
   Math.max(1, Math.ceil(environmentTotal.value / environmentPageSize)),
@@ -86,6 +102,22 @@ const environmentPageEnd = computed(() =>
     environmentOffset.value + environments.value.length,
     environmentTotal.value,
   ),
+)
+const environmentOptionPageSize = 20
+const environmentOptionPageCount = computed(() =>
+  Math.max(
+    1,
+    Math.ceil(environmentOptionTotal.value / environmentOptionPageSize),
+  ),
+)
+const environmentOptionPageNumber = computed(
+  () =>
+    Math.floor(environmentOptionOffset.value / environmentOptionPageSize) + 1,
+)
+const environmentOptionLastOffset = computed(
+  () =>
+    Math.max(0, environmentOptionPageCount.value - 1) *
+    environmentOptionPageSize,
 )
 const listRefreshLabel = computed(() =>
   refreshingInstanceId.value
@@ -109,10 +141,27 @@ const instanceForm = reactive({
 })
 
 const isAdmin = computed(() => props.user.role === 'ADMIN')
+const instanceFormLocked = computed(
+  () => instanceSubmitting.value || optionAccessBlocked.value,
+)
+const instanceEnvironmentResolved = computed(() => {
+  if (instanceForm.pool_id) return true
+  const id = instanceForm.dedicated_environment_id
+  return Boolean(id && environmentOptionCache.value[id])
+})
+const instanceSubmitLocked = computed(
+  () => instanceFormLocked.value || !instanceEnvironmentResolved.value,
+)
 const poolLabel = (id: string | null): string =>
   pools.value.find((item) => item.id === id)?.name ?? '未命名共享池'
-const environmentLabel = (id: string | null): string =>
-  environments.value.find((item) => item.id === id)?.name ?? '专属环境'
+const environmentLabel = (id: string | null): string => {
+  if (!id) return '专属环境'
+  return environmentOptionCache.value[id]?.name ?? '环境名称无法读取'
+}
+const selectedEnvironmentOptionIsMissing = (): boolean => {
+  const id = instanceForm.dedicated_environment_id
+  return Boolean(id && !environmentOptions.value.some((item) => item.id === id))
+}
 
 const reuseLabels: Record<WorkspaceReuseStatus, string> = {
   READY: '可复用',
@@ -251,6 +300,7 @@ function environmentStatusCategory(
   ) {
     return 'OCCUPIED'
   }
+  if (environment.occupancy?.state === 'UNKNOWN') return 'UNKNOWN'
   if (
     environment.occupancy?.state === 'CAPACITY' &&
     environment.occupancy.capacity_available === 0
@@ -538,6 +588,216 @@ function errorText(error: unknown, fallback: string): string {
   return safeErrorMessage(error, fallback)
 }
 
+function cacheEnvironmentOptions(items: RemoteEnvironmentOption[]): void {
+  if (optionAccessBlocked.value || !items.length) return
+  const next = { ...environmentOptionCache.value }
+  items.forEach((item) => {
+    if (!unavailableEnvironmentOptionIds.has(item.id)) next[item.id] = item
+  })
+  environmentOptionCache.value = next
+}
+
+function cacheVisibleEnvironmentOptions(items: RemoteEnvironment[]): void {
+  cacheEnvironmentOptions(
+    items.map((environment) => ({
+      id: environment.id,
+      name: environment.name,
+      hospital_id: environment.hospital_id ?? '',
+      status: environment.status,
+      workspace_policy: environment.workspace_policy,
+    })),
+  )
+}
+
+function optionRequestIsCurrent(
+  generation: number,
+  requestId: number,
+): boolean {
+  return (
+    mounted &&
+    isAdmin.value &&
+    instanceMode.value !== null &&
+    generation === activeEnvironmentOptionDialogGeneration &&
+    requestId === environmentOptionListRevision
+  )
+}
+
+function optionLookupIsCurrent(
+  requestId: number,
+  generation?: number,
+): boolean {
+  if (
+    !mounted ||
+    !isAdmin.value ||
+    requestId !== environmentOptionLookupRevision
+  ) {
+    return false
+  }
+  return (
+    generation === undefined ||
+    (instanceMode.value !== null &&
+      generation === activeEnvironmentOptionDialogGeneration)
+  )
+}
+
+function clearEnvironmentOptionAccess(): void {
+  optionAccessBlocked.value = true
+  environmentOptionListRevision += 1
+  environmentOptionLookupRevision += 1
+  environmentOptionCache.value = {}
+  environmentOptions.value = []
+  environmentOptionLoading.value = false
+  environmentOptionLookupLoading.value = false
+  unavailableEnvironmentOptionIds.clear()
+  pendingEnvironmentOptionRequests.clear()
+}
+
+function recordEnvironmentOptionError(error: unknown): void {
+  if (error instanceof ApiError && [401, 403].includes(error.status)) {
+    clearEnvironmentOptionAccess()
+  }
+  environmentOptionError.value = errorText(error, '环境选项读取失败')
+}
+
+async function loadEnvironmentOptions(
+  offset = environmentOptionOffset.value,
+  generation = activeEnvironmentOptionDialogGeneration,
+): Promise<void> {
+  if (!isAdmin.value || instanceMode.value === null || generation === 0) return
+  const requestId = ++environmentOptionListRevision
+  environmentOptionLoading.value = true
+  environmentOptionError.value = ''
+  const listOptions = props.api.listRemoteEnvironmentOptions
+  if (!listOptions) {
+    const needle = environmentOptionName.value.trim().toLocaleLowerCase()
+    const all = Object.values(environmentOptionCache.value)
+      .filter((item) => item.name.toLocaleLowerCase().includes(needle))
+      .sort(
+        (left, right) =>
+          left.name.localeCompare(right.name) ||
+          left.id.localeCompare(right.id),
+      )
+    if (!optionRequestIsCurrent(generation, requestId)) return
+    environmentOptionTotal.value = all.length
+    environmentOptionOffset.value = Math.min(
+      offset,
+      Math.max(0, Math.ceil(all.length / environmentOptionPageSize) - 1) *
+        environmentOptionPageSize,
+    )
+    environmentOptions.value = all.slice(
+      environmentOptionOffset.value,
+      environmentOptionOffset.value + environmentOptionPageSize,
+    )
+    environmentOptionLoading.value = false
+    return
+  }
+  try {
+    const page = await listOptions({
+      name: environmentOptionName.value.trim() || undefined,
+      offset,
+      limit: environmentOptionPageSize,
+    })
+    if (!optionRequestIsCurrent(generation, requestId)) return
+    cacheEnvironmentOptions(page.items)
+    environmentOptions.value = page.items
+    environmentOptionTotal.value = page.total
+    environmentOptionOffset.value = page.offset
+    optionAccessBlocked.value = false
+  } catch (error) {
+    if (!optionRequestIsCurrent(generation, requestId)) return
+    recordEnvironmentOptionError(error)
+  } finally {
+    if (optionRequestIsCurrent(generation, requestId)) {
+      environmentOptionLoading.value = false
+    }
+  }
+}
+
+async function loadEnvironmentOptionIds(
+  ids: string[],
+  generation?: number,
+): Promise<void> {
+  const uniqueIds = [...new Set(ids.filter(Boolean))]
+  if (!uniqueIds.length || !props.api.listRemoteEnvironmentOptions) return
+  const requestId = ++environmentOptionLookupRevision
+  uniqueIds.forEach((id) => pendingEnvironmentOptionRequests.set(id, requestId))
+  environmentOptionLookupLoading.value = true
+  environmentOptionError.value = ''
+  const chunks: string[][] = []
+  for (let index = 0; index < uniqueIds.length; index += 50) {
+    chunks.push(uniqueIds.slice(index, index + 50))
+  }
+  try {
+    const pages = await Promise.all(
+      chunks.map((chunk) =>
+        props.api.listRemoteEnvironmentOptions!({ ids: chunk, limit: 50 }),
+      ),
+    )
+    if (!optionLookupIsCurrent(requestId, generation)) return
+    const foundIds = new Set(
+      pages.flatMap((page) => page.items.map((item) => item.id)),
+    )
+    const nextCache = { ...environmentOptionCache.value }
+    uniqueIds.forEach((id) => {
+      if (!foundIds.has(id)) {
+        unavailableEnvironmentOptionIds.add(id)
+        delete nextCache[id]
+      } else {
+        unavailableEnvironmentOptionIds.delete(id)
+      }
+    })
+    environmentOptionCache.value = nextCache
+    environmentOptions.value = environmentOptions.value.filter(
+      (item) => !uniqueIds.includes(item.id) || foundIds.has(item.id),
+    )
+    pages.forEach((page) => cacheEnvironmentOptions(page.items))
+    optionAccessBlocked.value = false
+  } catch (error) {
+    if (!optionLookupIsCurrent(requestId, generation)) return
+    recordEnvironmentOptionError(error)
+  } finally {
+    if (optionLookupIsCurrent(requestId, generation)) {
+      environmentOptionLookupLoading.value = false
+    }
+    uniqueIds.forEach((id) => {
+      if (pendingEnvironmentOptionRequests.get(id) === requestId) {
+        pendingEnvironmentOptionRequests.delete(id)
+      }
+    })
+  }
+}
+
+function applyEnvironmentOptionSearch(): void {
+  environmentOptionOffset.value = 0
+  void loadEnvironmentOptions(0)
+}
+
+function retryEnvironmentOptions(): void {
+  optionAccessBlocked.value = false
+  environmentOptionOffset.value = Math.min(
+    environmentOptionOffset.value,
+    environmentOptionLastOffset.value,
+  )
+  void loadEnvironmentOptions(environmentOptionOffset.value)
+  const currentId = instanceForm.dedicated_environment_id
+  if (currentId) {
+    void loadEnvironmentOptionIds(
+      [currentId],
+      activeEnvironmentOptionDialogGeneration,
+    )
+  }
+}
+
+function goEnvironmentOptionPage(offset: number): void {
+  const nextOffset = Math.max(
+    0,
+    Math.min(offset, environmentOptionLastOffset.value),
+  )
+  if (nextOffset === environmentOptionOffset.value) return
+  environmentOptionOffset.value = nextOffset
+  void loadEnvironmentOptions(nextOffset)
+}
+
 function formatDate(value: string | null | undefined): string {
   return value ? formatApiDateTime(value) : '暂无记录'
 }
@@ -592,6 +852,12 @@ async function load(
     pools.value = poolItems
     instances.value = instanceItems
     environments.value = environmentItems
+    cacheVisibleEnvironmentOptions(environmentItems)
+    void loadEnvironmentOptionIds(
+      instanceItems
+        .map((instance) => instance.dedicated_environment_id ?? '')
+        .filter(Boolean),
+    )
     environmentTotal.value = nextTotal
     environmentFetchedAt.value = Date.now()
     const nextFreshness =
@@ -606,6 +872,9 @@ async function load(
     state.value = 'ready'
     return true
   } catch (error) {
+    if (requestId !== loadRevision || requestRevision !== mutationRevision) {
+      return false
+    }
     const hasVisibleData =
       pools.value.length > 0 ||
       instances.value.length > 0 ||
@@ -691,6 +960,10 @@ function openPoolDialog(): void {
 
 function closeModal(force = false): void {
   if (!force && (poolSubmitting.value || instanceSubmitting.value)) return
+  activeEnvironmentOptionDialogGeneration = 0
+  environmentOptionDialogGeneration += 1
+  environmentOptionListRevision += 1
+  environmentOptionLookupRevision += 1
   poolDialog.value = false
   instanceMode.value = null
   selectedInstance.value = null
@@ -706,16 +979,34 @@ function handleCloseModal(): void {
 }
 
 function openInstanceDialog(instance?: WorkspaceInstance): void {
+  const generation = ++environmentOptionDialogGeneration
+  activeEnvironmentOptionDialogGeneration = generation
   clearModalErrors()
   resetInstanceForm()
+  environmentOptionName.value = ''
+  environmentOptionOffset.value = 0
+  environmentOptionTotal.value = 0
+  environmentOptions.value = []
+  environmentOptionLoading.value = false
+  environmentOptionLookupLoading.value = false
+  pendingEnvironmentOptionRequests.clear()
+  environmentOptionError.value = ''
+  optionAccessBlocked.value = false
   selectedInstance.value = instance ?? null
   instanceMode.value = instance ? 'edit' : 'create'
+  void loadEnvironmentOptions(0, generation)
   if (instance) {
     instanceForm.pool_id = instance.pool_id ?? ''
     instanceForm.dedicated_environment_id =
       instance.dedicated_environment_id ?? ''
     instanceForm.vm_name = instance.vm_name
     instanceForm.status = instance.status
+    if (instanceForm.dedicated_environment_id) {
+      void loadEnvironmentOptionIds(
+        [instanceForm.dedicated_environment_id],
+        generation,
+      )
+    }
   }
   returnFocus = document.activeElement as HTMLElement | null
   void nextTick(() => modal.value?.querySelector<HTMLElement>('input')?.focus())
@@ -849,15 +1140,26 @@ function changeAssignment(event: Event): void {
   if (value === 'POOL') {
     instanceForm.pool_id = pools.value[0]?.id ?? ''
     instanceForm.dedicated_environment_id = ''
+    modalError.value = ''
   } else {
     instanceForm.pool_id = ''
-    instanceForm.dedicated_environment_id = environments.value[0]?.id ?? ''
+    instanceForm.dedicated_environment_id = ''
+    modalError.value = '请从环境选项中选择专属环境。'
   }
 }
 
 async function submitInstance(): Promise<void> {
   if (instanceSubmitting.value) return
   clearModalErrors()
+  if (instanceSubmitLocked.value) {
+    if (!instanceForm.pool_id && instanceForm.dedicated_environment_id) {
+      setFieldError(
+        'instance.dedicated_environment_id',
+        '原绑定环境尚未确认，请重试读取环境选项。',
+      )
+    }
+    return
+  }
   const payload = instancePayload()
   if (!String(payload.vm_name).trim()) {
     setFieldError('instance.vm_name', '请填写工作空间名称。')
@@ -1772,6 +2074,12 @@ onBeforeUnmount(() => {
               id="instance-environment"
               v-model="instanceForm.dedicated_environment_id"
               required
+              data-testid="instance-environment"
+              :disabled="
+                instanceFormLocked ||
+                environmentOptionLoading ||
+                environmentOptionLookupLoading
+              "
               :aria-describedby="
                 fieldDescribedBy('instance.dedicated_environment_id')
               "
@@ -1783,14 +2091,124 @@ onBeforeUnmount(() => {
             >
               <option value="" disabled>请选择环境</option>
               <option
-                v-for="environment in environments"
+                v-if="selectedEnvironmentOptionIsMissing()"
+                :value="instanceForm.dedicated_environment_id"
+              >
+                {{ environmentLabel(instanceForm.dedicated_environment_id) }}
+              </option>
+              <option
+                v-for="environment in environmentOptions"
                 :key="environment.id"
                 :value="environment.id"
               >
                 {{ environment.name }}
               </option>
-              >
             </select>
+            <div
+              class="resource-option-toolbar"
+              data-testid="environment-option-controls"
+            >
+              <input
+                v-model="environmentOptionName"
+                type="search"
+                autocomplete="off"
+                placeholder="搜索环境选项"
+                :disabled="instanceFormLocked"
+                data-testid="environment-option-search"
+                @keyup.enter="applyEnvironmentOptionSearch"
+              />
+              <button
+                class="secondary-button compact-button"
+                type="button"
+                :disabled="instanceFormLocked || environmentOptionLoading"
+                data-testid="environment-option-search-submit"
+                @click="applyEnvironmentOptionSearch"
+              >
+                搜索
+              </button>
+            </div>
+            <p v-if="environmentOptionLoading" class="muted" role="status">
+              正在读取环境选项…
+            </p>
+            <p
+              v-else-if="environmentOptionLookupLoading"
+              class="muted"
+              role="status"
+            >
+              正在读取原绑定环境…
+            </p>
+            <p
+              v-if="environmentOptionError"
+              class="form-error"
+              role="alert"
+              data-testid="environment-option-error"
+            >
+              {{ environmentOptionError }}
+              <button
+                class="secondary-button compact-button"
+                type="button"
+                :disabled="instanceFormLocked && !optionAccessBlocked"
+                data-testid="retry-environment-options"
+                @click="retryEnvironmentOptions"
+              >
+                重试
+              </button>
+            </p>
+            <button
+              v-else-if="
+                selectedEnvironmentOptionIsMissing() &&
+                instanceForm.dedicated_environment_id
+              "
+              class="secondary-button compact-button"
+              type="button"
+              :disabled="instanceFormLocked && !optionAccessBlocked"
+              data-testid="retry-environment-options"
+              @click="retryEnvironmentOptions"
+            >
+              重试读取原绑定环境
+            </button>
+            <nav
+              v-if="environmentOptionPageCount > 1"
+              class="pagination"
+              aria-label="环境选项分页"
+              data-testid="environment-option-pagination"
+            >
+              <span
+                >第 {{ environmentOptionPageNumber }} /
+                {{ environmentOptionPageCount }} 页</span
+              >
+              <div>
+                <button
+                  class="secondary-button compact-button"
+                  type="button"
+                  :disabled="
+                    environmentOptionOffset === 0 || environmentOptionLoading
+                  "
+                  @click="
+                    goEnvironmentOptionPage(
+                      environmentOptionOffset - environmentOptionPageSize,
+                    )
+                  "
+                >
+                  上一页
+                </button>
+                <button
+                  class="secondary-button compact-button"
+                  type="button"
+                  :disabled="
+                    environmentOptionOffset >= environmentOptionLastOffset ||
+                    environmentOptionLoading
+                  "
+                  @click="
+                    goEnvironmentOptionPage(
+                      environmentOptionOffset + environmentOptionPageSize,
+                    )
+                  "
+                >
+                  下一页
+                </button>
+              </div>
+            </nav>
             <p
               v-if="fieldErrors['instance.dedicated_environment_id']"
               :id="fieldErrorId('instance.dedicated_environment_id')"
@@ -1965,7 +2383,7 @@ onBeforeUnmount(() => {
             ><button
               class="primary-button"
               type="submit"
-              :disabled="instanceSubmitting"
+              :disabled="instanceSubmitLocked"
             >
               {{ instanceSubmitting ? '保存中…' : '保存' }}
             </button>

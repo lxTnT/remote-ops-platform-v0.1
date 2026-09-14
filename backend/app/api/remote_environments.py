@@ -13,9 +13,9 @@ from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Path, Query, Request
+from fastapi import APIRouter, Depends, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import exists, func, or_, select
+from sqlalchemy import String, cast, exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -135,6 +135,27 @@ class RemoteEnvironmentListResponse(ApiModel):
 
     items: list[RemoteEnvironmentResponse]
     freshness: ApiFreshness
+    total: int
+    offset: int
+    limit: int
+
+
+class RemoteEnvironmentOptionResponse(ApiModel):
+    """Bounded environment identity used by administrator selectors."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: UUID
+    name: str
+    hospital_id: UUID
+    status: RemoteEnvironmentStatus
+    workspace_policy: WorkspacePolicy
+
+
+class RemoteEnvironmentOptionListResponse(ApiModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[RemoteEnvironmentOptionResponse]
     total: int
     offset: int
     limit: int
@@ -271,6 +292,10 @@ CURRENT_OCCUPANCY_STATUSES = (
     WorkspaceLeaseStatus.DISCONNECTED,
     WorkspaceLeaseStatus.RELEASING,
 )
+KNOWN_LEASE_STATUS_VALUES = frozenset(status.value for status in WorkspaceLeaseStatus)
+CURRENT_OCCUPANCY_STATUS_VALUES = frozenset(
+    status.value for status in CURRENT_OCCUPANCY_STATUSES
+)
 OCCUPANCY_PHASES = {
     WorkspaceLeaseStatus.LEASED: "已分配",
     WorkspaceLeaseStatus.IN_USE: "连接中",
@@ -308,15 +333,26 @@ def build_occupancy_summaries(
             WorkspaceLeaseSlot.lease_id == WorkspaceLease.id,
         )
     )
+    raw_status = cast(WorkspaceLease.status, String).label("raw_status")
     rows = session.execute(
-        select(WorkspaceLease, User.name)
-        .join(User, User.id == WorkspaceLease.user_id)
+        select(
+            WorkspaceLease.id,
+            WorkspaceLease.remote_environment_id,
+            WorkspaceLease.user_id,
+            raw_status,
+            WorkspaceLease.started_at,
+            WorkspaceLease.expected_end_at,
+            User.name,
+        )
+        .outerjoin(User, User.id == WorkspaceLease.user_id)
         .where(
             WorkspaceLease.remote_environment_id.in_(environment_ids),
             or_(
-                WorkspaceLease.status.in_(CURRENT_OCCUPANCY_STATUSES),
+                raw_status.in_(CURRENT_OCCUPANCY_STATUS_VALUES),
                 active_session,
                 active_slot,
+                raw_status.is_(None),
+                ~raw_status.in_(KNOWN_LEASE_STATUS_VALUES),
             ),
         )
         .order_by(
@@ -325,15 +361,35 @@ def build_occupancy_summaries(
             WorkspaceLease.id.desc(),
         )
     ).all()
-    by_environment: dict[UUID, list[tuple[WorkspaceLease, str | None]]] = {}
-    for lease, user_name in rows:
-        by_environment.setdefault(lease.remote_environment_id, []).append((lease, user_name))
+    by_environment: dict[UUID, list[dict[str, Any]]] = {}
+    for lease_id, environment_id, user_id, status, started_at, expected_end_at, user_name in rows:
+        by_environment.setdefault(environment_id, []).append(
+            {
+                "id": lease_id,
+                "remote_environment_id": environment_id,
+                "user_id": user_id,
+                "status": status,
+                "started_at": started_at,
+                "expected_end_at": expected_end_at,
+                "user_name": user_name,
+            }
+        )
 
     observed = observed_at or datetime.now(timezone.utc)
     result: dict[UUID, WorkspaceOccupancyResponse] = {}
     for environment in environments:
         evaluation = evaluations.get(environment.id)
         environment_rows = by_environment.get(environment.id, [])
+        non_current_rows = [
+            row
+            for row in environment_rows
+            if row["status"] not in CURRENT_OCCUPANCY_STATUS_VALUES
+        ]
+        if non_current_rows:
+            result[environment.id] = WorkspaceOccupancyResponse(
+                state="UNKNOWN", observed_at=observed
+            )
+            continue
         if environment.workspace_policy == WorkspacePolicy.POOL:
             if evaluation is None:
                 result[environment.id] = WorkspaceOccupancyResponse(
@@ -362,24 +418,25 @@ def build_occupancy_summaries(
                 )
             continue
 
-        lease, user_name = environment_rows[0]
-        if lease.status not in CURRENT_OCCUPANCY_STATUSES:
+        lease = environment_rows[0]
+        if lease["status"] not in CURRENT_OCCUPANCY_STATUS_VALUES:
             result[environment.id] = WorkspaceOccupancyResponse(
                 state="UNKNOWN", observed_at=observed
             )
             continue
-        is_self = lease.user_id == viewer_user_id
+        is_self = lease["user_id"] == viewer_user_id
+        status = WorkspaceLeaseStatus(lease["status"])
         result[environment.id] = WorkspaceOccupancyResponse(
             state=(
                 "RELEASING"
-                if lease.status == WorkspaceLeaseStatus.RELEASING
+                if status == WorkspaceLeaseStatus.RELEASING
                 else ("SELF" if is_self else "OCCUPIED")
             ),
-            display_name="你" if is_self else user_name,
+            display_name="你" if is_self else lease["user_name"],
             is_self=is_self,
-            phase=OCCUPANCY_PHASES.get(lease.status, "状态待确认"),
-            started_at=lease.started_at,
-            expected_end_at=lease.expected_end_at,
+            phase=OCCUPANCY_PHASES.get(status, "状态待确认"),
+            started_at=lease["started_at"],
+            expected_end_at=lease["expected_end_at"],
             observed_at=observed,
         )
     return result
@@ -476,6 +533,8 @@ def remote_environment_response(
         for reason in all_reason_codes
     ):
         status_category = "STALE_STATUS"
+    elif occupancy is not None and occupancy.state == "UNKNOWN":
+        status_category = "UNKNOWN"
     elif occupancy is not None and (
         occupancy.state in {"OCCUPIED", "RELEASING"}
         or (
@@ -703,6 +762,83 @@ def list_remote_environments(
     return items
 
 
+def _escape_like_contains(value: str) -> str:
+    """Escape SQL LIKE metacharacters while retaining literal contains search."""
+
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+@router.get(
+    "/admin/remote-environment-options",
+    response_model=RemoteEnvironmentOptionListResponse,
+    summary="List bounded administrator remote-environment options",
+)
+def list_admin_remote_environment_options(
+    response: Response,
+    session: DBSession,
+    _admin: AdminUser,
+    name: str | None = Query(default=None, max_length=255),
+    ids: Annotated[list[UUID] | None, Query()] = None,
+    offset: int = Query(default=0, ge=0, le=100_000),
+    limit: int = Query(default=20, ge=1, le=50),
+) -> RemoteEnvironmentOptionListResponse:
+    """Return only the identity fields needed by admin environment selectors."""
+
+    if ids is not None:
+        if len(ids) > 50 or not ids:
+            raise AppError(
+                "REMOTE_ENVIRONMENT_OPTIONS_INVALID",
+                "ids must contain between 1 and 50 values",
+                status_code=422,
+            )
+        if name is not None or offset != 0:
+            raise AppError(
+                "REMOTE_ENVIRONMENT_OPTIONS_INVALID",
+                "ids cannot be combined with name or offset",
+                status_code=422,
+            )
+
+    query = (
+        select(RemoteEnvironment)
+        .join(Hospital, Hospital.id == RemoteEnvironment.hospital_id)
+        .where(Hospital.feishu_record_id.is_not(None))
+    )
+    if ids is not None:
+        unique_ids = list(dict.fromkeys(ids))
+        query = query.where(RemoteEnvironment.id.in_(unique_ids))
+    elif name is not None and name.strip():
+        escaped_name = _escape_like_contains(name.strip())
+        query = query.where(
+            RemoteEnvironment.name.ilike(f"%{escaped_name}%", escape="\\")
+        )
+
+    total = int(session.scalar(select(func.count()).select_from(query.subquery())) or 0)
+    effective_limit = 50 if ids is not None else limit
+    environments = list(
+        session.scalars(
+            query.order_by(RemoteEnvironment.name, RemoteEnvironment.id)
+            .offset(offset)
+            .limit(effective_limit)
+        ).all()
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return RemoteEnvironmentOptionListResponse(
+        items=[
+            RemoteEnvironmentOptionResponse(
+                id=environment.id,
+                name=environment.name,
+                hospital_id=environment.hospital_id,
+                status=environment.status,
+                workspace_policy=environment.workspace_policy,
+            )
+            for environment in environments
+        ],
+        total=total,
+        offset=offset,
+        limit=effective_limit,
+    )
+
+
 @router.post(
     "/remote-environments",
     response_model=RemoteEnvironmentResponse,
@@ -837,6 +973,8 @@ __all__ = [
     "RemoteEnvironmentCreate",
     "RemoteEnvironmentPatch",
     "RemoteEnvironmentResponse",
+    "RemoteEnvironmentOptionResponse",
+    "RemoteEnvironmentOptionListResponse",
     "ResourceCheckResponse",
     "ResourceMemberEvaluationResponse",
     "remote_environment_response",
