@@ -229,6 +229,19 @@ export interface WorkspaceInstance {
   freshness?: ApiFreshness
 }
 
+export type WorkspaceInstanceCompatibilityMarker =
+  'MATCHED' | 'MISMATCHED' | 'UNCONFIGURED'
+
+export interface WorkspaceInstanceAdmin extends WorkspaceInstance {
+  workspace_instance_id: string
+  proxmox_node: string
+  proxmox_vm_id: number
+  vm_ip: string | null
+  guacamole_connection_id: string | null
+  compatibility_key: string | null
+  compatibility_marker: WorkspaceInstanceCompatibilityMarker
+}
+
 export interface RemoteEnvironmentOption {
   id: string
   name: string
@@ -606,18 +619,26 @@ export interface PlatformApi {
     offset?: number
     limit?: number
   }): Promise<ApiCollection<WorkspaceInstance>>
+  listAdminWorkspaceInstances?(query?: {
+    status?: WorkspaceInstanceStatus
+    poolId?: string
+    dedicatedEnvironmentId?: string
+    offset?: number
+    limit?: number
+  }): Promise<ApiCollection<WorkspaceInstanceAdmin>>
+  getAdminWorkspaceInstance?(id: string): Promise<WorkspaceInstanceAdmin>
   createWorkspaceInstance?(
     input: WorkspaceInstanceCreateInput,
-  ): Promise<WorkspaceInstance>
+  ): Promise<WorkspaceInstanceAdmin>
   updateWorkspaceInstance?(
     id: string,
     input: WorkspaceInstancePatchInput,
-  ): Promise<WorkspaceInstance>
-  refreshWorkspaceInstance?(id: string): Promise<WorkspaceInstance>
+  ): Promise<WorkspaceInstanceAdmin>
+  refreshWorkspaceInstance?(id: string): Promise<WorkspaceInstanceAdmin>
   verifyWorkspaceReuse?(
     id: string,
     input: WorkspaceReuseVerificationInput,
-  ): Promise<WorkspaceInstance>
+  ): Promise<WorkspaceInstanceAdmin>
   acquireLease(
     environmentId: string,
     input: LeaseAcquireInput,
@@ -818,26 +839,45 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
       }),
     ).then(normalizeApiCollection),
 
+  listAdminWorkspaceInstances: (query = {}) =>
+    request<
+      WorkspaceInstanceAdmin[] | ApiCollectionEnvelope<WorkspaceInstanceAdmin>
+    >(
+      pathWithQuery('/api/v1/admin/workspace-instances', {
+        status: query.status,
+        pool_id: query.poolId,
+        dedicated_environment_id: query.dedicatedEnvironmentId,
+        offset: query.offset ?? 0,
+        limit: query.limit ?? 100,
+        include_freshness: true,
+      }),
+    ).then(normalizeApiCollection),
+
+  getAdminWorkspaceInstance: (id) =>
+    request<WorkspaceInstanceAdmin>(
+      `/api/v1/admin/workspace-instances/${encodeURIComponent(id)}`,
+    ),
+
   createWorkspaceInstance: (input) =>
-    request<WorkspaceInstance>('/api/v1/workspace-instances', {
+    request<WorkspaceInstanceAdmin>('/api/v1/workspace-instances', {
       method: 'POST',
       body: JSON.stringify(input),
     }),
 
   updateWorkspaceInstance: (id, input) =>
-    request<WorkspaceInstance>(
+    request<WorkspaceInstanceAdmin>(
       `/api/v1/workspace-instances/${encodeURIComponent(id)}`,
       { method: 'PATCH', body: JSON.stringify(input) },
     ),
 
   refreshWorkspaceInstance: (id) =>
-    request<WorkspaceInstance>(
+    request<WorkspaceInstanceAdmin>(
       `/api/v1/workspace-instances/${encodeURIComponent(id)}/proxmox-refresh`,
       { method: 'POST' },
     ),
 
   verifyWorkspaceReuse: (id, input) =>
-    request<WorkspaceInstance>(
+    request<WorkspaceInstanceAdmin>(
       `/api/v1/workspace-instances/${encodeURIComponent(id)}/reuse-verifications`,
       { method: 'POST', body: JSON.stringify(input) },
     ),

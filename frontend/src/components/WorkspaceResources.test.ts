@@ -8,7 +8,7 @@ import type {
   PlatformApi,
   RemoteEnvironment,
   RemoteEnvironmentOption,
-  WorkspaceInstance,
+  WorkspaceInstanceAdmin,
   WorkspacePool,
 } from '@/api/platform'
 import { ApiError } from '@/api/platform'
@@ -32,8 +32,9 @@ const pool: WorkspacePool = {
   ready_member_count: 0,
 }
 
-const instance: WorkspaceInstance = {
+const instance: WorkspaceInstanceAdmin = {
   id: 'instance-redacted',
+  workspace_instance_id: 'instance-redacted',
   pool_id: pool.id,
   dedicated_environment_id: null,
   assignment_type: 'POOL',
@@ -51,12 +52,25 @@ const instance: WorkspaceInstance = {
   proxmox_last_synced_at: '2026-08-15T00:00:00Z',
   proxmox_last_error_at: null,
   proxmox_last_error_code: null,
+  proxmox_node: 'redacted-node',
+  proxmox_vm_id: 1001,
+  vm_ip: '192.0.2.10',
+  guacamole_connection_id: 'redacted-guacamole-id',
+  compatibility_key: 'synthetic-compatible',
+  compatibility_marker: 'MATCHED',
+}
+
+const secondInstance: WorkspaceInstanceAdmin = {
+  ...instance,
+  id: 'instance-redacted-2',
+  workspace_instance_id: 'instance-redacted-2',
+  vm_name: '第二个脱敏工作空间',
 }
 
 function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
   return {
     listWorkspacePools: vi.fn().mockResolvedValue([pool]),
-    listWorkspaceInstances: vi.fn().mockResolvedValue([instance]),
+    listAdminWorkspaceInstances: vi.fn().mockResolvedValue([instance]),
     listRemoteEnvironments: vi.fn().mockResolvedValue([]),
     createWorkspacePool: vi.fn().mockResolvedValue(pool),
     updateWorkspacePool: vi.fn().mockResolvedValue({ ...pool, enabled: true }),
@@ -212,7 +226,7 @@ describe('WorkspaceResources', () => {
     })
     const activeInstance = { ...instance, status: 'IN_USE' as const }
     const listWorkspacePools = vi.fn().mockResolvedValue([pool])
-    const listWorkspaceInstances = vi
+    const listAdminWorkspaceInstances = vi
       .fn()
       .mockResolvedValueOnce([activeInstance])
       .mockRejectedValue(new Error('resource poll failed'))
@@ -222,14 +236,14 @@ describe('WorkspaceResources', () => {
       .mockRejectedValue(new Error('resource poll failed'))
     const api = apiWith({
       listWorkspacePools,
-      listWorkspaceInstances,
+      listAdminWorkspaceInstances,
       listRemoteEnvironments,
     })
     const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
     await flushPromises()
 
     await vi.advanceTimersByTimeAsync(15_000)
-    expect(listWorkspaceInstances).toHaveBeenCalledTimes(2)
+    expect(listAdminWorkspaceInstances).toHaveBeenCalledTimes(2)
     expect(wrapper.text()).toContain('脱敏工作空间')
     expect(
       wrapper.find('[data-testid="resource-checklist-panel"]').exists(),
@@ -239,7 +253,7 @@ describe('WorkspaceResources', () => {
   })
 
   it('forces an immediate list read-back after an instance Proxmox refresh', async () => {
-    const listWorkspaceInstances = vi
+    const listAdminWorkspaceInstances = vi
       .fn()
       .mockResolvedValueOnce([instance])
       .mockResolvedValueOnce([{ ...instance, proxmox_status: 'STOPPED' }])
@@ -247,7 +261,10 @@ describe('WorkspaceResources', () => {
       ...instance,
       proxmox_status: 'STOPPED',
     })
-    const api = apiWith({ listWorkspaceInstances, refreshWorkspaceInstance })
+    const api = apiWith({
+      listAdminWorkspaceInstances,
+      refreshWorkspaceInstance,
+    })
     const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
     await flushPromises()
 
@@ -259,7 +276,7 @@ describe('WorkspaceResources', () => {
     await flushPromises()
 
     expect(refreshWorkspaceInstance).toHaveBeenCalledWith(instance.id)
-    expect(listWorkspaceInstances).toHaveBeenCalledTimes(2)
+    expect(listAdminWorkspaceInstances).toHaveBeenCalledTimes(2)
     expect(wrapper.text()).toContain('已停止')
     wrapper.unmount()
   })
@@ -411,7 +428,9 @@ describe('WorkspaceResources', () => {
       reuse_status: 'READY' as const,
     }
     const api = apiWith({
-      listWorkspaceInstances: vi.fn().mockResolvedValue([configuredInstance]),
+      listAdminWorkspaceInstances: vi
+        .fn()
+        .mockResolvedValue([configuredInstance]),
       listRemoteEnvironments: vi.fn().mockResolvedValue([
         {
           id: 'environment-redacted',
@@ -451,10 +470,365 @@ describe('WorkspaceResources', () => {
     )
   })
 
+  it('shows actual administrator registration values and preserves blank edits', async () => {
+    const updateWorkspaceInstance = vi.fn().mockResolvedValue(instance)
+    const api = apiWith({
+      getAdminWorkspaceInstance: vi.fn().mockResolvedValue(instance),
+      updateWorkspaceInstance,
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '编辑')
+      ?.trigger('click')
+    await flushPromises()
+
+    const readback = wrapper.get('[data-testid="instance-readback"]')
+    expect(readback.text()).toContain('redacted-node')
+    expect(readback.text()).toContain('1001')
+    expect(readback.text()).toContain('192.0.2.10')
+    expect(readback.text()).toContain('redacted-guacamole-id')
+    expect(readback.text()).toContain('synthetic-compatible')
+    expect(readback.text()).toContain('MATCHED')
+    expect(readback.text()).toContain('不作为 RDP 目标')
+
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(updateWorkspaceInstance).toHaveBeenCalledWith(
+      instance.id,
+      expect.not.objectContaining({
+        proxmox_node: expect.anything(),
+        proxmox_vm_id: expect.anything(),
+        vm_ip: expect.anything(),
+        guacamole_connection_id: expect.anything(),
+        compatibility_key: expect.anything(),
+      }),
+    )
+    wrapper.unmount()
+  })
+
+  it('locks instance edits until the administrator detail read-back completes', async () => {
+    const detail = deferred<WorkspaceInstanceAdmin>()
+    const getAdminWorkspaceInstance = vi.fn().mockReturnValue(detail.promise)
+    const api = apiWith({ getAdminWorkspaceInstance })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '编辑')
+      ?.trigger('click')
+    await nextTick()
+
+    expect(
+      wrapper.get('#instance-vm-name').attributes('disabled'),
+    ).toBeDefined()
+    expect(
+      wrapper.get('form button[type="submit"]').attributes('disabled'),
+    ).toBeDefined()
+
+    detail.resolve({ ...instance, vm_name: '详情回读名称' })
+    await flushPromises()
+    expect(wrapper.get('#instance-vm-name').element).toHaveProperty(
+      'value',
+      '详情回读名称',
+    )
+    expect(
+      wrapper.get('#instance-vm-name').attributes('disabled'),
+    ).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('ignores stale detail success after switching to another instance', async () => {
+    const firstDetail = deferred<WorkspaceInstanceAdmin>()
+    const secondDetail = deferred<WorkspaceInstanceAdmin>()
+    const getAdminWorkspaceInstance = vi
+      .fn()
+      .mockReturnValueOnce(firstDetail.promise)
+      .mockReturnValueOnce(secondDetail.promise)
+    const api = apiWith({
+      listAdminWorkspaceInstances: vi
+        .fn()
+        .mockResolvedValue([instance, secondInstance]),
+      getAdminWorkspaceInstance,
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+    const editButtons = () =>
+      wrapper.findAll('button').filter((button) => button.text() === '编辑')
+
+    await editButtons()[0]?.trigger('click')
+    await wrapper
+      .get('[role="dialog"] button[aria-label="关闭"]')
+      .trigger('click')
+    await editButtons()[1]?.trigger('click')
+
+    firstDetail.resolve({ ...instance, vm_name: '过期详情名称' })
+    await flushPromises()
+    expect(wrapper.get('#instance-vm-name').element).toHaveProperty(
+      'value',
+      secondInstance.vm_name,
+    )
+
+    secondDetail.resolve({ ...secondInstance, vm_name: '当前详情名称' })
+    await flushPromises()
+    expect(wrapper.get('#instance-vm-name').element).toHaveProperty(
+      'value',
+      '当前详情名称',
+    )
+    expect(wrapper.text()).not.toContain('过期详情名称')
+    wrapper.unmount()
+  })
+
+  it('ignores stale detail errors after switching to another instance', async () => {
+    const firstDetail = deferred<WorkspaceInstanceAdmin>()
+    const secondDetail = deferred<WorkspaceInstanceAdmin>()
+    const getAdminWorkspaceInstance = vi
+      .fn()
+      .mockReturnValueOnce(firstDetail.promise)
+      .mockReturnValueOnce(secondDetail.promise)
+    const api = apiWith({
+      listAdminWorkspaceInstances: vi
+        .fn()
+        .mockResolvedValue([instance, secondInstance]),
+      getAdminWorkspaceInstance,
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+    const editButtons = () =>
+      wrapper.findAll('button').filter((button) => button.text() === '编辑')
+
+    await editButtons()[0]?.trigger('click')
+    await wrapper
+      .get('[role="dialog"] button[aria-label="关闭"]')
+      .trigger('click')
+    await editButtons()[1]?.trigger('click')
+
+    firstDetail.reject(new Error('过期详情失败'))
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('工作空间资源详情读取失败')
+    expect(wrapper.get('#instance-vm-name').element).toHaveProperty(
+      'value',
+      secondInstance.vm_name,
+    )
+
+    secondDetail.resolve({ ...secondInstance, vm_name: '当前详情名称' })
+    await flushPromises()
+    expect(wrapper.get('#instance-vm-name').element).toHaveProperty(
+      'value',
+      '当前详情名称',
+    )
+    wrapper.unmount()
+  })
+
+  it('restores focus and ignores stale detail errors after closing and reopening the same instance', async () => {
+    const firstDetail = deferred<WorkspaceInstanceAdmin>()
+    const secondDetail = deferred<WorkspaceInstanceAdmin>()
+    const getAdminWorkspaceInstance = vi
+      .fn()
+      .mockReturnValueOnce(firstDetail.promise)
+      .mockReturnValueOnce(secondDetail.promise)
+    const api = apiWith({ getAdminWorkspaceInstance })
+    const wrapper = mount(WorkspaceResources, {
+      attachTo: document.body,
+      props: { api, user: admin },
+    })
+    await flushPromises()
+
+    const editButton = wrapper
+      .findAll('button')
+      .find((button) => button.text() === '编辑')
+    expect(editButton).toBeDefined()
+    await editButton?.trigger('click')
+    await wrapper
+      .get('[role="dialog"] button[aria-label="关闭"]')
+      .trigger('click')
+    await nextTick()
+    expect(document.activeElement).toBe(editButton?.element)
+
+    await editButton?.trigger('click')
+    firstDetail.reject(new Error('过期详情失败'))
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('工作空间资源详情读取失败')
+
+    secondDetail.resolve({ ...instance, vm_name: '重新打开详情名称' })
+    await flushPromises()
+    expect(wrapper.get('#instance-vm-name').element).toHaveProperty(
+      'value',
+      '重新打开详情名称',
+    )
+    wrapper.unmount()
+  })
+
+  it('exposes a retry when the current detail read-back fails', async () => {
+    const failedDetail = deferred<WorkspaceInstanceAdmin>()
+    const recoveredDetail = deferred<WorkspaceInstanceAdmin>()
+    const getAdminWorkspaceInstance = vi
+      .fn()
+      .mockReturnValueOnce(failedDetail.promise)
+      .mockReturnValueOnce(recoveredDetail.promise)
+    const api = apiWith({ getAdminWorkspaceInstance })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '编辑')
+      ?.trigger('click')
+    failedDetail.reject(new Error('当前详情失败'))
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('工作空间资源详情读取失败')
+    expect(
+      wrapper.get('form button[type="submit"]').attributes('disabled'),
+    ).toBeDefined()
+    const retry = wrapper.get('[data-testid="retry-instance-detail"]')
+    await retry.trigger('click')
+    recoveredDetail.resolve({ ...instance, vm_name: '重试详情名称' })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('工作空间资源详情读取失败')
+    expect(wrapper.get('#instance-vm-name').element).toHaveProperty(
+      'value',
+      '重试详情名称',
+    )
+    expect(
+      wrapper.get('form button[type="submit"]').attributes('disabled'),
+    ).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('keeps save locked when detail finishes before environment resolution', async () => {
+    const bound = {
+      ...instance,
+      pool_id: null,
+      dedicated_environment_id: 'environment-bound',
+      assignment_type: 'DEDICATED' as const,
+    }
+    const detail = deferred<WorkspaceInstanceAdmin>()
+    const optionList = deferred<ReturnType<typeof optionPage>>()
+    const optionIds = deferred<ReturnType<typeof optionPage>>()
+    const listRemoteEnvironmentOptions = vi
+      .fn()
+      .mockImplementation((query?: { ids?: string[] }) =>
+        query?.ids ? optionIds.promise : optionList.promise,
+      )
+    const api = apiWith({
+      listAdminWorkspaceInstances: vi.fn().mockResolvedValue([bound]),
+      listRemoteEnvironments: vi.fn().mockResolvedValue([]),
+      listRemoteEnvironmentOptions,
+      getAdminWorkspaceInstance: vi.fn().mockReturnValue(detail.promise),
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '编辑')
+      ?.trigger('click')
+    await flushPromises()
+
+    detail.resolve({ ...bound, vm_name: '详情先到' })
+    await flushPromises()
+    expect(wrapper.get('#instance-vm-name').element).toHaveProperty(
+      'value',
+      '详情先到',
+    )
+    expect(
+      wrapper.get('form button[type="submit"]').attributes('disabled'),
+    ).toBeDefined()
+
+    const page = optionPage(
+      [environmentOption('environment-bound', '绑定环境')],
+      1,
+      0,
+    )
+    optionList.resolve(page)
+    optionIds.resolve(page)
+    await flushPromises()
+    expect(
+      wrapper.get('form button[type="submit"]').attributes('disabled'),
+    ).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('keeps save locked when environment resolves before detail failure and retry', async () => {
+    const bound = {
+      ...instance,
+      pool_id: null,
+      dedicated_environment_id: 'environment-bound',
+      assignment_type: 'DEDICATED' as const,
+    }
+    const firstDetail = deferred<WorkspaceInstanceAdmin>()
+    const retryDetail = deferred<WorkspaceInstanceAdmin>()
+    const optionList = deferred<ReturnType<typeof optionPage>>()
+    const optionIds = deferred<ReturnType<typeof optionPage>>()
+    const listRemoteEnvironmentOptions = vi
+      .fn()
+      .mockImplementation((query?: { ids?: string[] }) =>
+        query?.ids ? optionIds.promise : optionList.promise,
+      )
+    const getAdminWorkspaceInstance = vi
+      .fn()
+      .mockReturnValueOnce(firstDetail.promise)
+      .mockReturnValueOnce(retryDetail.promise)
+    const updateWorkspaceInstance = vi.fn().mockResolvedValue(bound)
+    const api = apiWith({
+      listAdminWorkspaceInstances: vi.fn().mockResolvedValue([bound]),
+      listRemoteEnvironments: vi.fn().mockResolvedValue([]),
+      listRemoteEnvironmentOptions,
+      getAdminWorkspaceInstance,
+      updateWorkspaceInstance,
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '编辑')
+      ?.trigger('click')
+    await flushPromises()
+
+    const page = optionPage(
+      [environmentOption('environment-bound', '绑定环境')],
+      1,
+      0,
+    )
+    optionList.resolve(page)
+    optionIds.resolve(page)
+    await flushPromises()
+    expect(
+      wrapper.get('form button[type="submit"]').attributes('disabled'),
+    ).toBeDefined()
+
+    firstDetail.reject(new Error('当前详情失败'))
+    await flushPromises()
+    expect(wrapper.get('[data-testid="retry-instance-detail"]')).toBeDefined()
+    expect(
+      wrapper.get('form button[type="submit"]').attributes('disabled'),
+    ).toBeDefined()
+
+    await wrapper.get('[data-testid="retry-instance-detail"]').trigger('click')
+    retryDetail.resolve({ ...bound, vm_name: '重试后详情' })
+    await flushPromises()
+    expect(
+      wrapper.get('form button[type="submit"]').attributes('disabled'),
+    ).toBeUndefined()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(updateWorkspaceInstance).toHaveBeenCalledWith(
+      bound.id,
+      expect.objectContaining({
+        pool_id: null,
+        dedicated_environment_id: bound.dedicated_environment_id,
+      }),
+    )
+    wrapper.unmount()
+  })
+
   it('disables runtime status editing instead of presenting a 422-producing choice', async () => {
     const runtimeInstance = { ...instance, status: 'LEASED' as const }
     const api = apiWith({
-      listWorkspaceInstances: vi.fn().mockResolvedValue([runtimeInstance]),
+      listAdminWorkspaceInstances: vi.fn().mockResolvedValue([runtimeInstance]),
     })
     const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
     await flushPromises()
@@ -482,7 +856,7 @@ describe('WorkspaceResources', () => {
   it('omits an unchanged runtime status from the instance PATCH body', async () => {
     const runtimeInstance = { ...instance, status: 'LEASED' as const }
     const api = apiWith({
-      listWorkspaceInstances: vi.fn().mockResolvedValue([runtimeInstance]),
+      listAdminWorkspaceInstances: vi.fn().mockResolvedValue([runtimeInstance]),
     })
     const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
     await flushPromises()
@@ -656,7 +1030,7 @@ describe('WorkspaceResources', () => {
   })
 
   it('keeps list refresh GET-only and runtime refresh exact with read-back', async () => {
-    const listWorkspaceInstances = vi
+    const listAdminWorkspaceInstances = vi
       .fn()
       .mockResolvedValueOnce([instance])
       .mockResolvedValueOnce([instance])
@@ -666,14 +1040,17 @@ describe('WorkspaceResources', () => {
       proxmox_status: 'STOPPED',
       proxmox_last_synced_at: '2026-08-16T00:00:00Z',
     })
-    const api = apiWith({ listWorkspaceInstances, refreshWorkspaceInstance })
+    const api = apiWith({
+      listAdminWorkspaceInstances,
+      refreshWorkspaceInstance,
+    })
     const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
     await flushPromises()
 
     await wrapper.get('[data-testid="refresh-resources"]').trigger('click')
     await flushPromises()
     expect(refreshWorkspaceInstance).not.toHaveBeenCalled()
-    expect(listWorkspaceInstances).toHaveBeenCalledTimes(2)
+    expect(listAdminWorkspaceInstances).toHaveBeenCalledTimes(2)
 
     await wrapper
       .findAll('button')
@@ -681,7 +1058,7 @@ describe('WorkspaceResources', () => {
       ?.trigger('click')
     await flushPromises()
     expect(refreshWorkspaceInstance).toHaveBeenCalledWith(instance.id)
-    expect(listWorkspaceInstances).toHaveBeenCalledTimes(3)
+    expect(listAdminWorkspaceInstances).toHaveBeenCalledTimes(3)
     expect(wrapper.text()).toContain('PVE观测')
     wrapper.unmount()
   })
@@ -711,12 +1088,15 @@ describe('WorkspaceResources', () => {
       proxmox_status: 'UNKNOWN',
       proxmox_last_synced_at: '2026-08-14T00:00:00Z',
     }
-    const listWorkspaceInstances = vi
+    const listAdminWorkspaceInstances = vi
       .fn()
       .mockResolvedValueOnce([instance])
       .mockResolvedValueOnce([staleInstance])
     const refreshWorkspaceInstance = vi.fn().mockResolvedValue(staleInstance)
-    const api = apiWith({ listWorkspaceInstances, refreshWorkspaceInstance })
+    const api = apiWith({
+      listAdminWorkspaceInstances,
+      refreshWorkspaceInstance,
+    })
     const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
     await flushPromises()
 
@@ -856,7 +1236,7 @@ describe('WorkspaceResources', () => {
       dedicated_environment_id: 'environment-bound',
       assignment_type: 'DEDICATED' as const,
     }
-    const listWorkspaceInstances = vi.fn().mockResolvedValue([bound])
+    const listAdminWorkspaceInstances = vi.fn().mockResolvedValue([bound])
     const listRemoteEnvironmentOptions = vi
       .fn()
       .mockImplementation(async (query?: { ids?: string[] }) =>
@@ -870,7 +1250,7 @@ describe('WorkspaceResources', () => {
       )
     const updateWorkspaceInstance = vi.fn().mockResolvedValue(bound)
     const api = apiWith({
-      listWorkspaceInstances,
+      listAdminWorkspaceInstances,
       listRemoteEnvironments: vi.fn().mockResolvedValue([]),
       listRemoteEnvironmentOptions,
       updateWorkspaceInstance,
@@ -990,7 +1370,7 @@ describe('WorkspaceResources', () => {
           },
         )
       const api = apiWith({
-        listWorkspaceInstances: vi.fn().mockResolvedValue([bound]),
+        listAdminWorkspaceInstances: vi.fn().mockResolvedValue([bound]),
         listRemoteEnvironments: vi.fn().mockResolvedValue([]),
         listRemoteEnvironmentOptions,
         updateWorkspaceInstance: vi.fn().mockResolvedValue(bound),
@@ -1088,7 +1468,9 @@ describe('WorkspaceResources', () => {
       .fn()
       .mockResolvedValue(optionPage([], 0, 0))
     const api = apiWith({
-      listWorkspaceInstances: vi.fn().mockResolvedValue(dedicatedInstances),
+      listAdminWorkspaceInstances: vi
+        .fn()
+        .mockResolvedValue(dedicatedInstances),
       listRemoteEnvironments: vi.fn().mockResolvedValue([]),
       listRemoteEnvironmentOptions,
     })

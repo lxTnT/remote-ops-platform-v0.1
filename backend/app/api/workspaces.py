@@ -170,6 +170,20 @@ class WorkspaceInstanceResponse(ApiModel):
     freshness: ApiFreshness
 
 
+class WorkspaceInstanceAdminResponse(WorkspaceInstanceResponse):
+    """Administrator-only instance details with the existing stored values."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    workspace_instance_id: UUID
+    proxmox_node: str
+    proxmox_vm_id: int
+    vm_ip: str | None
+    guacamole_connection_id: str | None
+    compatibility_key: str | None
+    compatibility_marker: Literal["MATCHED", "MISMATCHED", "UNCONFIGURED"]
+
+
 class WorkspacePoolResponse(ApiModel):
     id: UUID
     name: str
@@ -187,6 +201,11 @@ class WorkspacePoolListResponse(ApiModel):
 
 class WorkspaceInstanceListResponse(ApiModel):
     items: list[WorkspaceInstanceResponse]
+    freshness: ApiFreshness
+
+
+class WorkspaceInstanceAdminListResponse(ApiModel):
+    items: list[WorkspaceInstanceAdminResponse]
     freshness: ApiFreshness
 
 
@@ -609,6 +628,32 @@ def _instance_response(instance: WorkspaceInstance) -> WorkspaceInstanceResponse
         proxmox_last_error_at=instance.proxmox_last_error_at,
         proxmox_last_error_code=instance.proxmox_last_error_code,
         freshness=api_freshness(instance.updated_at),
+    )
+
+
+def _compatibility_marker(
+    session: Session, instance: WorkspaceInstance
+) -> Literal["MATCHED", "MISMATCHED", "UNCONFIGURED"]:
+    if instance.pool_id is None or not instance.compatibility_key:
+        return "UNCONFIGURED"
+    pool = session.get(WorkspacePool, instance.pool_id)
+    if pool is None or not pool.compatibility_key:
+        return "UNCONFIGURED"
+    return "MATCHED" if instance.compatibility_key == pool.compatibility_key else "MISMATCHED"
+
+
+def serialize_workspace_instance_admin(
+    session: Session, instance: WorkspaceInstance
+) -> WorkspaceInstanceAdminResponse:
+    return WorkspaceInstanceAdminResponse(
+        **_instance_response(instance).model_dump(),
+        workspace_instance_id=instance.id,
+        proxmox_node=instance.proxmox_node,
+        proxmox_vm_id=instance.proxmox_vm_id,
+        vm_ip=instance.vm_ip,
+        guacamole_connection_id=instance.guacamole_connection_id,
+        compatibility_key=instance.compatibility_key,
+        compatibility_marker=_compatibility_marker(session, instance),
     )
 
 
@@ -1127,6 +1172,51 @@ def list_workspace_instances(
     return items
 
 
+@router.get(
+    "/admin/workspace-instances",
+    response_model=list[WorkspaceInstanceAdminResponse] | WorkspaceInstanceAdminListResponse,
+)
+def list_admin_workspace_instances(
+    session: DBSession,
+    _admin: AdminUser,
+    status: WorkspaceInstanceStatus | None = None,
+    pool_id: UUID | None = None,
+    dedicated_environment_id: UUID | None = None,
+    offset: int = Query(default=0, ge=0, le=100_000),
+    limit: int = Query(default=50, ge=1, le=100),
+    include_freshness: bool = Query(default=False, include_in_schema=False),
+) -> list[WorkspaceInstanceAdminResponse] | WorkspaceInstanceAdminListResponse:
+    query = select(WorkspaceInstance).options(selectinload(WorkspaceInstance.pool))
+    if status is not None:
+        query = query.where(WorkspaceInstance.status == status)
+    if pool_id is not None:
+        query = query.where(WorkspaceInstance.pool_id == pool_id)
+    if dedicated_environment_id is not None:
+        query = query.where(WorkspaceInstance.dedicated_environment_id == dedicated_environment_id)
+    instances = session.scalars(
+        query.order_by(WorkspaceInstance.id).offset(offset).limit(limit)
+    ).all()
+    items = [serialize_workspace_instance_admin(session, item) for item in instances]
+    if include_freshness:
+        return WorkspaceInstanceAdminListResponse(
+            items=items,
+            freshness=api_freshness(*(instance.updated_at for instance in instances)),
+        )
+    return items
+
+
+@router.get(
+    "/admin/workspace-instances/{instance_id}", response_model=WorkspaceInstanceAdminResponse
+)
+def get_admin_workspace_instance(
+    instance_id: Annotated[UUID, Path()], session: DBSession, _admin: AdminUser
+) -> WorkspaceInstanceAdminResponse:
+    instance = session.get(WorkspaceInstance, instance_id)
+    if instance is None:
+        raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
+    return serialize_workspace_instance_admin(session, instance)
+
+
 @router.get("/workspace-instances/{instance_id}", response_model=WorkspaceInstanceResponse)
 def get_workspace_instance(
     instance_id: Annotated[UUID, Path()], session: DBSession, _user: CurrentUser
@@ -1137,10 +1227,12 @@ def get_workspace_instance(
     return _instance_response(instance)
 
 
-@router.post("/workspace-instances", response_model=WorkspaceInstanceResponse, status_code=201)
+@router.post(
+    "/workspace-instances", response_model=WorkspaceInstanceAdminResponse, status_code=201
+)
 def create_workspace_instance(
     payload: WorkspaceInstanceCreate, request: Request, session: DBSession, admin: AdminUser
-) -> WorkspaceInstanceResponse:
+) -> WorkspaceInstanceAdminResponse:
     _validate_assignment(
         session,
         pool_id=payload.pool_id,
@@ -1172,17 +1264,19 @@ def create_workspace_instance(
             "Workspace instance conflicts with an existing instance",
             409,
         ) from exc
-    return _instance_response(instance)
+    return serialize_workspace_instance_admin(session, instance)
 
 
-@router.patch("/workspace-instances/{instance_id}", response_model=WorkspaceInstanceResponse)
+@router.patch(
+    "/workspace-instances/{instance_id}", response_model=WorkspaceInstanceAdminResponse
+)
 def update_workspace_instance(
     payload: WorkspaceInstancePatch,
     instance_id: Annotated[UUID, Path()],
     request: Request,
     session: DBSession,
     admin: AdminUser,
-) -> WorkspaceInstanceResponse:
+) -> WorkspaceInstanceAdminResponse:
     # Serialize maintenance with acquisition/release before checking the slot.
     instance = session.scalar(
         select(WorkspaceInstance).where(WorkspaceInstance.id == instance_id).with_for_update()
@@ -1249,12 +1343,12 @@ def update_workspace_instance(
         raise AppError(
             "WORKSPACE_INSTANCE_CONFLICT", "Workspace instance could not be updated", 409
         ) from exc
-    return _instance_response(instance)
+    return serialize_workspace_instance_admin(session, instance)
 
 
 @router.post(
     "/workspace-instances/{instance_id}/reuse-verifications",
-    response_model=WorkspaceInstanceResponse,
+    response_model=WorkspaceInstanceAdminResponse,
 )
 def verify_reuse(
     payload: WorkspaceReuseVerificationRequest,
@@ -1262,7 +1356,7 @@ def verify_reuse(
     request: Request,
     session: DBSession,
     admin: AdminUser,
-) -> WorkspaceInstanceResponse:
+) -> WorkspaceInstanceAdminResponse:
     instance = verify_workspace_reuse(
         session,
         instance_id=instance_id,
@@ -1270,12 +1364,12 @@ def verify_reuse(
         idempotency_key=payload.idempotency_key,
         source_ip=_source_ip(request),
     )
-    return _instance_response(instance)
+    return serialize_workspace_instance_admin(session, instance)
 
 
 @router.post(
     "/workspace-instances/{instance_id}/proxmox-refresh",
-    response_model=WorkspaceInstanceResponse,
+    response_model=WorkspaceInstanceAdminResponse,
     summary="Refresh a workspace instance's Proxmox status",
 )
 def refresh_proxmox_status(
@@ -1284,7 +1378,7 @@ def refresh_proxmox_status(
     session: DBSession,
     admin: AdminUser,
     provider: ProxmoxProviderDependency,
-) -> WorkspaceInstanceResponse:
+) -> WorkspaceInstanceAdminResponse:
     instance = refresh_workspace_instance(
         session,
         instance_id=instance_id,
@@ -1292,7 +1386,7 @@ def refresh_proxmox_status(
         provider=provider,
         source_ip=_source_ip(request),
     )
-    return _instance_response(instance)
+    return serialize_workspace_instance_admin(session, instance)
 
 
 @router.post(

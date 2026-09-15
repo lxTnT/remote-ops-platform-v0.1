@@ -28,6 +28,57 @@ describe('administrator environment options API', () => {
   })
 })
 
+describe('administrator workspace instance API', () => {
+  it('uses dedicated admin paths for actual-value read-back', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          items: [],
+          freshness: {
+            server_time: '2026-08-27T00:00:00Z',
+            data_updated_at: null,
+            last_successful_refresh_at: '2026-08-27T00:00:00Z',
+          },
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ id: 'instance-redacted-1' }),
+      })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const listed = await platformApi.listAdminWorkspaceInstances!({
+      status: 'AVAILABLE',
+      poolId: 'pool-redacted',
+      dedicatedEnvironmentId: 'environment-redacted',
+      offset: 10,
+      limit: 1,
+    })
+    await platformApi.getAdminWorkspaceInstance!('instance-redacted-1')
+
+    expect(listed).toHaveLength(0)
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
+      '/api/v1/admin/workspace-instances?',
+    )
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('status=AVAILABLE')
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
+      'pool_id=pool-redacted',
+    )
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
+      'dedicated_environment_id=environment-redacted',
+    )
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('offset=10')
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('limit=1')
+    expect(String(fetchMock.mock.calls[1]?.[0])).toBe(
+      '/api/v1/admin/workspace-instances/instance-redacted-1',
+    )
+  })
+})
+
 describe('browser handoff', () => {
   it('clears the Guacamole SPA auth token before opening a fresh handoff', () => {
     window.localStorage.setItem('GUAC_AUTH_TOKEN', 'revoked-token-redacted')

@@ -1269,7 +1269,7 @@ def test_acquire_is_idempotent_and_replays_first_lease(workspace_db) -> None:
         assert len(leases) == 1
 
 
-def test_instance_maintenance_is_admin_only_and_write_only(workspace_db) -> None:
+def test_instance_maintenance_is_admin_only_and_returns_admin_readback(workspace_db) -> None:
     operator, admin, environment, instance, _ = _seed(workspace_db)
     payload = {
         "status": "OFFLINE",
@@ -1284,8 +1284,11 @@ def test_instance_maintenance_is_admin_only_and_write_only(workspace_db) -> None
         assert response.status_code == 200
         body = response.json()
         assert body["status"] == "OFFLINE"
-        assert "198.51.100.23" not in response.text
-        assert "synthetic-secret-mapping" not in response.text
+        assert body["vm_ip"] == "198.51.100.23"
+        assert body["guacamole_connection_id"] == "synthetic-secret-mapping"
+        assert body["compatibility_marker"] == "UNCONFIGURED"
+        assert body["proxmox_node"] == "redacted-node"
+        assert body["proxmox_vm_id"] == instance.proxmox_vm_id
     with workspace_db() as session:
         audit = session.scalar(
             select(AuditLog).where(
@@ -1295,6 +1298,122 @@ def test_instance_maintenance_is_admin_only_and_write_only(workspace_db) -> None
         )
         assert audit is not None
         assert audit.change_summary == {"fields": ["guacamole_connection_id", "status", "vm_ip"]}
+
+
+def test_admin_workspace_instance_routes_return_actual_values_and_preserve_shared_no_leak(
+    workspace_db,
+) -> None:
+    operator, admin, _environment, first, second = _seed(workspace_db, pooled=True)
+    assert second is not None
+
+    with _client(workspace_db, user=operator, admin=admin) as client:
+        listed = client.get(
+            "/api/v1/admin/workspace-instances",
+            params={"pool_id": str(first.pool_id), "offset": 0, "limit": 100},
+        )
+        paged = client.get(
+            "/api/v1/admin/workspace-instances",
+            params={"offset": 1, "limit": 1, "include_freshness": "true"},
+        )
+        detail = client.get(f"/api/v1/admin/workspace-instances/{first.id}")
+        shared = client.get(
+            f"/api/v1/workspace-instances/{first.id}",
+            params={"include_freshness": "true"},
+        )
+
+    assert listed.status_code == 200
+    assert len(listed.json()) == 2
+    body = next(item for item in listed.json() if item["id"] == str(first.id))
+    assert body["id"] == str(first.id)
+    assert body["workspace_instance_id"] == str(first.id)
+    assert body["proxmox_node"] == "redacted-node"
+    assert body["proxmox_vm_id"] == first.proxmox_vm_id
+    assert body["vm_ip"] == "192.0.2.10"
+    assert body["guacamole_connection_id"] == "redacted-guacamole-id"
+    assert body["compatibility_key"] == "synthetic-compatible"
+    assert body["compatibility_marker"] == "MATCHED"
+    assert paged.status_code == 200
+    assert len(paged.json()["items"]) == 1
+    assert paged.json()["freshness"]["server_time"]
+    assert detail.status_code == 200
+    assert detail.json()["workspace_instance_id"] == str(first.id)
+    assert shared.status_code == 200
+    shared_body = shared.json()
+    for field in (
+        "workspace_instance_id",
+        "proxmox_node",
+        "proxmox_vm_id",
+        "vm_ip",
+        "guacamole_connection_id",
+        "compatibility_key",
+        "compatibility_marker",
+    ):
+        assert field not in shared_body
+
+    with _client(workspace_db, user=operator) as client:
+        forbidden = client.get("/api/v1/admin/workspace-instances")
+    assert forbidden.status_code == 403
+
+    application = create_app()
+
+    def override_db() -> Generator[Session, None, None]:
+        with workspace_db() as session:
+            yield session
+
+    application.dependency_overrides[get_db] = override_db
+    with TestClient(application) as client:
+        anonymous = client.get("/api/v1/admin/workspace-instances")
+    assert anonymous.status_code == 401
+
+
+def test_admin_workspace_instance_compatibility_marker_is_derived_from_current_values(
+    workspace_db,
+) -> None:
+    operator, admin, _environment, first, second = _seed(workspace_db, pooled=True)
+    assert second is not None
+    with workspace_db() as session:
+        loaded = session.get(WorkspaceInstance, second.id)
+        assert loaded is not None
+        loaded.compatibility_key = "different-compatible"
+        session.commit()
+
+    with _client(workspace_db, user=operator, admin=admin) as client:
+        mismatched = client.get(f"/api/v1/admin/workspace-instances/{second.id}")
+        with workspace_db() as session:
+            loaded = session.get(WorkspaceInstance, first.id)
+            assert loaded is not None
+            loaded.compatibility_key = None
+            session.commit()
+        unconfigured = client.get(f"/api/v1/admin/workspace-instances/{first.id}")
+
+    assert mismatched.status_code == 200
+    assert mismatched.json()["compatibility_marker"] == "MISMATCHED"
+    assert unconfigured.status_code == 200
+    assert unconfigured.json()["compatibility_marker"] == "UNCONFIGURED"
+
+
+def test_admin_workspace_instance_create_returns_admin_readback(workspace_db) -> None:
+    operator, admin, environment, _instance, _ = _seed(workspace_db)
+    payload = {
+        "dedicated_environment_id": str(environment.id),
+        "proxmox_node": "redacted-node-created",
+        "proxmox_vm_id": 424242,
+        "vm_name": "redacted-created-workspace",
+        "vm_ip": "192.0.2.44",
+        "guacamole_connection_id": "redacted-created-guacamole-id",
+        "status": "OFFLINE",
+    }
+    with _client(workspace_db, user=operator, admin=admin) as client:
+        response = client.post("/api/v1/workspace-instances", json=payload)
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["proxmox_node"] == payload["proxmox_node"]
+    assert body["proxmox_vm_id"] == payload["proxmox_vm_id"]
+    assert body["vm_ip"] == payload["vm_ip"]
+    assert body["guacamole_connection_id"] == payload["guacamole_connection_id"]
+    assert body["compatibility_key"] is None
+    assert body["compatibility_marker"] == "UNCONFIGURED"
 
 
 def test_admin_cannot_create_or_update_runtime_lease_states(workspace_db) -> None:

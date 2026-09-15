@@ -17,7 +17,7 @@ import {
   type RemoteEnvironmentOption,
   type RemoteEnvironmentStatus,
   type RemoteEnvironmentStatusCategory,
-  type WorkspaceInstance,
+  type WorkspaceInstanceAdmin,
   type WorkspaceInstanceCreateInput,
   type WorkspaceInstanceStatus,
   type WorkspacePool,
@@ -40,7 +40,7 @@ type InstanceMode = 'create' | 'edit' | null
 
 const state = ref<ViewState>('loading')
 const pools = ref<WorkspacePool[]>([])
-const instances = ref<WorkspaceInstance[]>([])
+const instances = ref<WorkspaceInstanceAdmin[]>([])
 const environments = ref<RemoteEnvironment[]>([])
 const environmentOptions = ref<RemoteEnvironmentOption[]>([])
 const environmentOptionCache = ref<Record<string, RemoteEnvironmentOption>>({})
@@ -58,12 +58,14 @@ const noticeMessage = ref('')
 const requestInFlight = ref(false)
 const poolSubmitting = ref(false)
 const instanceSubmitting = ref(false)
+const instanceDetailLoading = ref(false)
+const instanceDetailError = ref(false)
 const modalError = ref('')
 const fieldErrors = reactive<Record<string, string>>({})
 const poolDialog = ref(false)
 const instanceMode = ref<InstanceMode>(null)
-const selectedInstance = ref<WorkspaceInstance | null>(null)
-const reuseCandidate = ref<WorkspaceInstance | null>(null)
+const selectedInstance = ref<WorkspaceInstanceAdmin | null>(null)
+const reuseCandidate = ref<WorkspaceInstanceAdmin | null>(null)
 const modal = ref<HTMLElement | null>(null)
 let returnFocus: HTMLElement | null = null
 const freshness = ref<ApiFreshness | null>(null)
@@ -84,6 +86,8 @@ let environmentOptionDialogGeneration = 0
 let activeEnvironmentOptionDialogGeneration = 0
 let environmentOptionListRevision = 0
 let environmentOptionLookupRevision = 0
+let instanceDialogGeneration = 0
+let activeInstanceDialogGeneration = 0
 
 const environmentPageCount = computed(() =>
   Math.max(1, Math.ceil(environmentTotal.value / environmentPageSize)),
@@ -142,7 +146,11 @@ const instanceForm = reactive({
 
 const isAdmin = computed(() => props.user.role === 'ADMIN')
 const instanceFormLocked = computed(
-  () => instanceSubmitting.value || optionAccessBlocked.value,
+  () =>
+    instanceSubmitting.value ||
+    optionAccessBlocked.value ||
+    instanceDetailLoading.value ||
+    instanceDetailError.value,
 )
 const instanceEnvironmentResolved = computed(() => {
   if (instanceForm.pool_id) return true
@@ -821,14 +829,14 @@ async function load(
   try {
     if (
       !props.api.listWorkspacePools ||
-      !props.api.listWorkspaceInstances ||
+      !props.api.listAdminWorkspaceInstances ||
       !props.api.listRemoteEnvironments
     ) {
       throw new Error('资源管理接口尚未加载')
     }
     const [poolItems, instanceItems, environmentItems] = await Promise.all([
       props.api.listWorkspacePools(),
-      props.api.listWorkspaceInstances({ limit: 100 }),
+      props.api.listAdminWorkspaceInstances({ limit: 100 }),
       props.api.listRemoteEnvironments({
         name: appliedEnvironmentName.value || undefined,
         status: appliedEnvironmentStatus.value || undefined,
@@ -958,12 +966,89 @@ function openPoolDialog(): void {
   void nextTick(() => modal.value?.querySelector<HTMLElement>('input')?.focus())
 }
 
+function isActiveInstanceDialog(
+  generation: number,
+  instanceId: string,
+): boolean {
+  return (
+    mounted &&
+    generation === activeInstanceDialogGeneration &&
+    instanceMode.value === 'edit' &&
+    selectedInstance.value?.id === instanceId
+  )
+}
+
+function focusInstanceDialog(generation: number): void {
+  void nextTick(() => {
+    if (
+      !mounted ||
+      generation !== activeInstanceDialogGeneration ||
+      !instanceMode.value
+    ) {
+      return
+    }
+    const firstEditable = modal.value?.querySelector<HTMLElement>(
+      'input:not([disabled]), select:not([disabled])',
+    )
+    const target =
+      firstEditable ??
+      modal.value?.querySelector<HTMLElement>('button:not([disabled])')
+    target?.focus()
+  })
+}
+
+function applySelectedInstance(instance: WorkspaceInstanceAdmin): void {
+  instanceForm.pool_id = instance.pool_id ?? ''
+  instanceForm.dedicated_environment_id =
+    instance.dedicated_environment_id ?? ''
+  instanceForm.vm_name = instance.vm_name
+  instanceForm.status = instance.status
+}
+
+async function loadInstanceDetail(
+  instance: WorkspaceInstanceAdmin,
+  generation: number,
+): Promise<void> {
+  if (!props.api.getAdminWorkspaceInstance) return
+  instanceDetailLoading.value = true
+  instanceDetailError.value = false
+  try {
+    const detailed = await props.api.getAdminWorkspaceInstance(instance.id)
+    if (!isActiveInstanceDialog(generation, instance.id)) return
+    selectedInstance.value = detailed
+    applySelectedInstance(detailed)
+  } catch (error) {
+    if (!isActiveInstanceDialog(generation, instance.id)) return
+    clearFieldErrors()
+    instanceDetailError.value = true
+    modalError.value = errorText(error, '工作空间资源详情读取失败')
+  } finally {
+    if (isActiveInstanceDialog(generation, instance.id)) {
+      instanceDetailLoading.value = false
+      focusInstanceDialog(generation)
+    }
+  }
+}
+
+function retryInstanceDetail(): void {
+  const instance = selectedInstance.value
+  const generation = activeInstanceDialogGeneration
+  if (!instance || !isActiveInstanceDialog(generation, instance.id)) return
+  clearModalErrors()
+  instanceDetailError.value = false
+  void loadInstanceDetail(instance, generation)
+}
+
 function closeModal(force = false): void {
   if (!force && (poolSubmitting.value || instanceSubmitting.value)) return
   activeEnvironmentOptionDialogGeneration = 0
   environmentOptionDialogGeneration += 1
   environmentOptionListRevision += 1
   environmentOptionLookupRevision += 1
+  activeInstanceDialogGeneration = 0
+  instanceDialogGeneration += 1
+  instanceDetailLoading.value = false
+  instanceDetailError.value = false
   poolDialog.value = false
   instanceMode.value = null
   selectedInstance.value = null
@@ -978,9 +1063,18 @@ function handleCloseModal(): void {
   closeModal()
 }
 
-function openInstanceDialog(instance?: WorkspaceInstance): void {
-  const generation = ++environmentOptionDialogGeneration
-  activeEnvironmentOptionDialogGeneration = generation
+function openInstanceDialog(
+  instance?: WorkspaceInstanceAdmin,
+  event?: MouseEvent,
+): void {
+  const optionGeneration = ++environmentOptionDialogGeneration
+  activeEnvironmentOptionDialogGeneration = optionGeneration
+  const detailGeneration = ++instanceDialogGeneration
+  activeInstanceDialogGeneration = detailGeneration
+  returnFocus =
+    event?.currentTarget instanceof HTMLElement
+      ? event.currentTarget
+      : (document.activeElement as HTMLElement | null)
   clearModalErrors()
   resetInstanceForm()
   environmentOptionName.value = ''
@@ -992,27 +1086,26 @@ function openInstanceDialog(instance?: WorkspaceInstance): void {
   pendingEnvironmentOptionRequests.clear()
   environmentOptionError.value = ''
   optionAccessBlocked.value = false
+  instanceDetailLoading.value = false
   selectedInstance.value = instance ?? null
   instanceMode.value = instance ? 'edit' : 'create'
-  void loadEnvironmentOptions(0, generation)
+  void loadEnvironmentOptions(0, optionGeneration)
   if (instance) {
-    instanceForm.pool_id = instance.pool_id ?? ''
-    instanceForm.dedicated_environment_id =
-      instance.dedicated_environment_id ?? ''
-    instanceForm.vm_name = instance.vm_name
-    instanceForm.status = instance.status
+    applySelectedInstance(instance)
     if (instanceForm.dedicated_environment_id) {
       void loadEnvironmentOptionIds(
         [instanceForm.dedicated_environment_id],
-        generation,
+        optionGeneration,
       )
     }
+    if (props.api.getAdminWorkspaceInstance) {
+      void loadInstanceDetail(instance, detailGeneration)
+    }
   }
-  returnFocus = document.activeElement as HTMLElement | null
-  void nextTick(() => modal.value?.querySelector<HTMLElement>('input')?.focus())
+  focusInstanceDialog(detailGeneration)
 }
 
-function requestReuse(instance: WorkspaceInstance): void {
+function requestReuse(instance: WorkspaceInstanceAdmin): void {
   clearModalErrors()
   reuseCandidate.value = instance
   returnFocus = document.activeElement as HTMLElement | null
@@ -1240,7 +1333,9 @@ async function confirmReuse(): Promise<void> {
   }
 }
 
-async function refreshInstance(instance: WorkspaceInstance): Promise<void> {
+async function refreshInstance(
+  instance: WorkspaceInstanceAdmin,
+): Promise<void> {
   if (requestInFlight.value || !props.api.refreshWorkspaceInstance) return
   activeLoadCount += 1
   requestInFlight.value = true
@@ -1304,6 +1399,12 @@ onMounted(() => {
 onBeforeUnmount(() => {
   returnFocus = null
   mounted = false
+  activeEnvironmentOptionDialogGeneration = 0
+  environmentOptionDialogGeneration += 1
+  environmentOptionListRevision += 1
+  environmentOptionLookupRevision += 1
+  activeInstanceDialogGeneration = 0
+  instanceDialogGeneration += 1
   polling.stop()
 })
 </script>
@@ -1822,7 +1923,7 @@ onBeforeUnmount(() => {
                     class="secondary-button compact-button"
                     type="button"
                     :disabled="requestInFlight"
-                    @click="openInstanceDialog(instance)"
+                    @click="openInstanceDialog(instance, $event)"
                   >
                     编辑
                   </button>
@@ -1968,12 +2069,21 @@ onBeforeUnmount(() => {
           </div>
         </form>
         <form v-else-if="instanceMode" @submit.prevent="submitInstance">
+          <p
+            v-if="instanceDetailLoading"
+            class="muted"
+            data-testid="instance-detail-loading"
+            role="status"
+          >
+            正在读取工作空间实际登记值，表单暂不可编辑。
+          </p>
           <label for="instance-vm-name"
             >工作空间名称<input
               id="instance-vm-name"
               v-model="instanceForm.vm_name"
               required
               maxlength="255"
+              :disabled="instanceFormLocked"
               :aria-describedby="fieldDescribedBy('instance.vm_name')"
               :aria-invalid="
                 fieldHasError('instance.vm_name') ? 'true' : undefined
@@ -1993,7 +2103,10 @@ onBeforeUnmount(() => {
               id="instance-status"
               v-model="instanceForm.status"
               data-testid="instance-status"
-              :disabled="instanceMode === 'edit' && !statusCanBeEdited()"
+              :disabled="
+                instanceFormLocked ||
+                (instanceMode === 'edit' && !statusCanBeEdited())
+              "
               :aria-describedby="fieldDescribedBy('instance.status')"
               :aria-invalid="
                 fieldHasError('instance.status') ? 'true' : undefined
@@ -2025,6 +2138,7 @@ onBeforeUnmount(() => {
             >归属类型<select
               id="instance-assignment-type"
               :value="instanceForm.pool_id ? 'POOL' : 'DEDICATED'"
+              :disabled="instanceFormLocked"
               :aria-describedby="fieldDescribedBy('instance.assignment_type')"
               :aria-invalid="
                 fieldHasError('instance.assignment_type') ? 'true' : undefined
@@ -2049,6 +2163,7 @@ onBeforeUnmount(() => {
               id="instance-pool"
               v-model="instanceForm.pool_id"
               required
+              :disabled="instanceFormLocked"
               :aria-describedby="fieldDescribedBy('instance.pool_id')"
               :aria-invalid="
                 fieldHasError('instance.pool_id') ? 'true' : undefined
@@ -2218,12 +2333,52 @@ onBeforeUnmount(() => {
               {{ fieldErrors['instance.dedicated_environment_id'] }}
             </p></label
           >
+          <section
+            v-if="instanceMode === 'edit' && selectedInstance"
+            class="panel instance-readback"
+            data-testid="instance-readback"
+            aria-labelledby="instance-readback-title"
+          >
+            <h3 id="instance-readback-title">当前登记值</h3>
+            <dl class="instance-readback-grid">
+              <div>
+                <dt>Proxmox 节点</dt>
+                <dd>{{ selectedInstance.proxmox_node }}</dd>
+              </div>
+              <div>
+                <dt>VM ID</dt>
+                <dd>{{ selectedInstance.proxmox_vm_id }}</dd>
+              </div>
+              <div>
+                <dt>VM 地址（辅助字段）</dt>
+                <dd>{{ selectedInstance.vm_ip || '未登记' }}</dd>
+              </div>
+              <div>
+                <dt>Guacamole 连接标识</dt>
+                <dd>
+                  {{ selectedInstance.guacamole_connection_id || '未登记' }}
+                </dd>
+              </div>
+              <div v-if="selectedInstance.assignment_type === 'POOL'">
+                <dt>兼容性标识</dt>
+                <dd>
+                  {{ selectedInstance.compatibility_key || '未配置' }} ·
+                  {{ selectedInstance.compatibility_marker }}
+                </dd>
+              </div>
+            </dl>
+            <p class="muted">
+              留空保持当前值；VM 地址仅作辅助登记，不作为 RDP 目标。Guacamole
+              连接标识只指向受控映射。
+            </p>
+          </section>
           <label v-if="instanceForm.pool_id" for="instance-compatibility"
-            >兼容性配置（写入后不回显）<input
+            >兼容性标识（可选，留空保持不变）<input
               id="instance-compatibility"
               v-model="instanceForm.compatibility_key"
               type="password"
               autocomplete="off"
+              :disabled="instanceFormLocked"
               :aria-describedby="fieldDescribedBy('instance.compatibility_key')"
               :aria-invalid="
                 fieldHasError('instance.compatibility_key') ? 'true' : undefined
@@ -2231,7 +2386,7 @@ onBeforeUnmount(() => {
             /><span v-if="instanceMode === 'edit'" class="muted">{{
               configuredHint(
                 selectedInstance?.compatibility_configured,
-                '兼容性配置',
+                '兼容性标识',
               )
             }}</span>
             <p
@@ -2250,6 +2405,7 @@ onBeforeUnmount(() => {
                 v-model="instanceForm.proxmox_node"
                 data-testid="instance-proxmox-node"
                 :required="instanceMode === 'create'"
+                :disabled="instanceFormLocked"
                 :placeholder="
                   instanceMode === 'edit' &&
                   selectedInstance?.proxmox_configured
@@ -2280,6 +2436,7 @@ onBeforeUnmount(() => {
                 v-model="instanceForm.proxmox_vm_id"
                 data-testid="instance-proxmox-vm-id"
                 :required="instanceMode === 'create'"
+                :disabled="instanceFormLocked"
                 :placeholder="
                   instanceMode === 'edit' &&
                   selectedInstance?.proxmox_configured
@@ -2309,6 +2466,7 @@ onBeforeUnmount(() => {
               >VM 地址（可选）<input
                 id="instance-vm-ip"
                 v-model="instanceForm.vm_ip"
+                :disabled="instanceFormLocked"
                 :placeholder="
                   instanceMode === 'edit' && selectedInstance?.vm_ip_configured
                     ? '已配置（脱敏），留空保持不变'
@@ -2333,6 +2491,7 @@ onBeforeUnmount(() => {
               >Guacamole 连接标识（可选）<input
                 id="instance-guacamole-id"
                 v-model="instanceForm.guacamole_connection_id"
+                :disabled="instanceFormLocked"
                 :placeholder="
                   instanceMode === 'edit' &&
                   selectedInstance?.guacamole_configured
@@ -2373,6 +2532,16 @@ onBeforeUnmount(() => {
             {{ modalError }}
           </p>
           <div class="form-actions">
+            <button
+              v-if="instanceDetailError && !instanceDetailLoading"
+              class="secondary-button"
+              data-testid="retry-instance-detail"
+              type="button"
+              :disabled="instanceFormLocked && !instanceDetailError"
+              @click="retryInstanceDetail"
+            >
+              重试读取登记值
+            </button>
             <button
               class="secondary-button"
               type="button"
