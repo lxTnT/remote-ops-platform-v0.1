@@ -1352,7 +1352,14 @@ def test_admin_workspace_instance_routes_return_actual_values_and_preserve_share
 
     with _client(workspace_db, user=operator) as client:
         forbidden = client.get("/api/v1/admin/workspace-instances")
+        forbidden_detail = client.get(f"/api/v1/admin/workspace-instances/{first.id}")
     assert forbidden.status_code == 403
+    assert forbidden_detail.status_code == 403
+
+    with _client(workspace_db, user=operator, admin=admin) as client:
+        missing = client.get(f"/api/v1/admin/workspace-instances/{uuid.uuid4()}")
+    assert missing.status_code == 404
+    assert missing.json()["error"]["code"] == "WORKSPACE_NOT_FOUND"
 
     application = create_app()
 
@@ -1363,7 +1370,102 @@ def test_admin_workspace_instance_routes_return_actual_values_and_preserve_share
     application.dependency_overrides[get_db] = override_db
     with TestClient(application) as client:
         anonymous = client.get("/api/v1/admin/workspace-instances")
+        anonymous_detail = client.get(f"/api/v1/admin/workspace-instances/{first.id}")
     assert anonymous.status_code == 401
+    assert anonymous_detail.status_code == 401
+
+
+def test_admin_workspace_instance_list_has_stable_pages_and_filters(workspace_db) -> None:
+    operator, admin, _pool_environment, first, second = _seed(workspace_db, pooled=True)
+    assert second is not None
+
+    with workspace_db() as session:
+        dedicated_environment = RemoteEnvironment(
+            hospital_id=_pool_environment.hospital_id,
+            name=f"dedicated-filter-{uuid.uuid4().hex}",
+            environment_type=EnvironmentType.PRODUCTION,
+            workspace_policy=WorkspacePolicy.DEDICATED,
+            status=RemoteEnvironmentStatus.ENABLED,
+        )
+        session.add(dedicated_environment)
+        session.flush()
+        dedicated = WorkspaceInstance(
+            dedicated_environment_id=dedicated_environment.id,
+            proxmox_node="redacted-dedicated-node",
+            proxmox_vm_id=3000,
+            vm_name="redacted-dedicated-workspace",
+            vm_ip="192.0.2.44",
+            guacamole_connection_id=f"dedicated-guac-{uuid.uuid4().hex}",
+            status=WorkspaceInstanceStatus.AVAILABLE,
+            proxmox_status=ProxmoxStatus.RUNNING,
+            proxmox_last_synced_at=utcnow(),
+        )
+        session.add(dedicated)
+        session.flush()
+        first_row = session.get(WorkspaceInstance, first.id)
+        second_row = session.get(WorkspaceInstance, second.id)
+        dedicated_row = session.get(WorkspaceInstance, dedicated.id)
+        assert first_row is not None
+        assert second_row is not None
+        assert dedicated_row is not None
+        first_row.status = WorkspaceInstanceStatus.MAINTENANCE
+        second_row.status = WorkspaceInstanceStatus.OFFLINE
+        dedicated_row.status = WorkspaceInstanceStatus.AVAILABLE
+        session.commit()
+
+    with _client(workspace_db, user=operator, admin=admin) as client:
+        full = client.get("/api/v1/admin/workspace-instances", params={"limit": 100})
+        first_page = client.get(
+            "/api/v1/admin/workspace-instances", params={"offset": 0, "limit": 2}
+        )
+        second_page = client.get(
+            "/api/v1/admin/workspace-instances", params={"offset": 2, "limit": 2}
+        )
+        offline = client.get("/api/v1/admin/workspace-instances", params={"status": "OFFLINE"})
+        dedicated_filter = client.get(
+            "/api/v1/admin/workspace-instances",
+            params={"dedicated_environment_id": str(dedicated_environment.id)},
+        )
+
+    assert full.status_code == 200
+    all_ids = [item["id"] for item in full.json()]
+    assert all_ids == sorted(all_ids)
+    assert first_page.status_code == second_page.status_code == 200
+    first_page_ids = [item["id"] for item in first_page.json()]
+    second_page_ids = [item["id"] for item in second_page.json()]
+    assert set(first_page_ids).isdisjoint(second_page_ids)
+    assert first_page_ids + second_page_ids == all_ids
+    assert offline.status_code == 200
+    assert [item["id"] for item in offline.json()] == [str(second.id)]
+    assert all(item["status"] == "OFFLINE" for item in offline.json())
+    assert dedicated_filter.status_code == 200
+    assert [item["id"] for item in dedicated_filter.json()] == [str(dedicated.id)]
+
+
+def test_admin_instance_patch_null_and_blank_optional_fields_preserve_values(workspace_db) -> None:
+    operator, admin, _environment, instance, _ = _seed(workspace_db, pooled=True)
+    assert instance.compatibility_key == "synthetic-compatible"
+    with _client(workspace_db, user=operator, admin=admin) as client:
+        patched = client.patch(
+            f"/api/v1/workspace-instances/{instance.id}",
+            json={
+                "status": "OFFLINE",
+                "vm_ip": None,
+                "guacamole_connection_id": "",
+                "compatibility_key": None,
+            },
+        )
+        readback = client.get(f"/api/v1/admin/workspace-instances/{instance.id}")
+
+    assert patched.status_code == 200
+    assert readback.status_code == 200
+    body = readback.json()
+    assert body["status"] == "OFFLINE"
+    assert body["proxmox_node"] == instance.proxmox_node
+    assert body["proxmox_vm_id"] == instance.proxmox_vm_id
+    assert body["vm_ip"] == instance.vm_ip
+    assert body["guacamole_connection_id"] == instance.guacamole_connection_id
+    assert body["compatibility_key"] == instance.compatibility_key
 
 
 def test_admin_workspace_instance_compatibility_marker_is_derived_from_current_values(

@@ -68,7 +68,7 @@ const secondInstance: WorkspaceInstanceAdmin = {
 }
 
 function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
-  return {
+  const api = {
     listWorkspacePools: vi.fn().mockResolvedValue([pool]),
     listAdminWorkspaceInstances: vi.fn().mockResolvedValue([instance]),
     listRemoteEnvironments: vi.fn().mockResolvedValue([]),
@@ -84,6 +84,28 @@ function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
     }),
     ...overrides,
   } as unknown as PlatformApi
+  const listAdminWorkspaceInstances = api.listAdminWorkspaceInstances
+  let listedInstances: WorkspaceInstanceAdmin[] = [instance]
+  if (listAdminWorkspaceInstances) {
+    api.listAdminWorkspaceInstances = vi.fn(async (query) => {
+      const result = await listAdminWorkspaceInstances(query)
+      listedInstances = [...result]
+      return result
+    })
+  }
+  if (
+    !Object.prototype.hasOwnProperty.call(
+      overrides,
+      'getAdminWorkspaceInstance',
+    )
+  ) {
+    api.getAdminWorkspaceInstance = vi.fn(async (id) => {
+      const listedInstance = listedInstances.find((item) => item.id === id)
+      if (!listedInstance) throw new Error('Admin instance detail not found')
+      return listedInstance
+    })
+  }
+  return api
 }
 
 function environmentFixture(
@@ -567,6 +589,9 @@ describe('WorkspaceResources', () => {
 
     firstDetail.resolve({ ...instance, vm_name: '过期详情名称' })
     await flushPromises()
+    expect(
+      wrapper.find('[data-testid="instance-detail-loading"]').exists(),
+    ).toBe(true)
     expect(wrapper.get('#instance-vm-name').element).toHaveProperty(
       'value',
       secondInstance.vm_name,
@@ -608,6 +633,9 @@ describe('WorkspaceResources', () => {
 
     firstDetail.reject(new Error('过期详情失败'))
     await flushPromises()
+    expect(
+      wrapper.find('[data-testid="instance-detail-loading"]').exists(),
+    ).toBe(true)
     expect(wrapper.text()).not.toContain('工作空间资源详情读取失败')
     expect(wrapper.get('#instance-vm-name').element).toHaveProperty(
       'value',
@@ -652,6 +680,12 @@ describe('WorkspaceResources', () => {
     firstDetail.reject(new Error('过期详情失败'))
     await flushPromises()
     expect(wrapper.text()).not.toContain('工作空间资源详情读取失败')
+    expect(
+      wrapper.find('[data-testid="instance-detail-loading"]').exists(),
+    ).toBe(true)
+    expect(
+      wrapper.get('form button[type="submit"]').attributes('disabled'),
+    ).toBeDefined()
 
     secondDetail.resolve({ ...instance, vm_name: '重新打开详情名称' })
     await flushPromises()
@@ -669,7 +703,8 @@ describe('WorkspaceResources', () => {
       .fn()
       .mockReturnValueOnce(failedDetail.promise)
       .mockReturnValueOnce(recoveredDetail.promise)
-    const api = apiWith({ getAdminWorkspaceInstance })
+    const updateWorkspaceInstance = vi.fn().mockResolvedValue(instance)
+    const api = apiWith({ getAdminWorkspaceInstance, updateWorkspaceInstance })
     const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
     await flushPromises()
 
@@ -684,6 +719,9 @@ describe('WorkspaceResources', () => {
     expect(
       wrapper.get('form button[type="submit"]').attributes('disabled'),
     ).toBeDefined()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(updateWorkspaceInstance).not.toHaveBeenCalled()
     const retry = wrapper.get('[data-testid="retry-instance-detail"]')
     await retry.trigger('click')
     recoveredDetail.resolve({ ...instance, vm_name: '重试详情名称' })
@@ -697,6 +735,152 @@ describe('WorkspaceResources', () => {
       wrapper.get('form button[type="submit"]').attributes('disabled'),
     ).toBeUndefined()
     wrapper.unmount()
+  })
+
+  it('fails closed when an optional admin detail method is missing', async () => {
+    const updateWorkspaceInstance = vi.fn().mockResolvedValue(instance)
+    const api = apiWith({
+      getAdminWorkspaceInstance: undefined,
+      updateWorkspaceInstance,
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '编辑')
+      ?.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('管理员详情读取能力尚未加载')
+    expect(
+      wrapper.get('form button[type="submit"]').attributes('disabled'),
+    ).toBeDefined()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(updateWorkspaceInstance).not.toHaveBeenCalled()
+
+    await wrapper.get('[data-testid="retry-instance-detail"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('管理员详情读取能力尚未加载')
+    expect(
+      wrapper.get('form button[type="submit"]').attributes('disabled'),
+    ).toBeDefined()
+    expect(updateWorkspaceInstance).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('fails closed when admin detail returns a different instance id', async () => {
+    const updateWorkspaceInstance = vi.fn().mockResolvedValue(instance)
+    const mismatched = {
+      ...instance,
+      id: 'instance-not-the-requested-one',
+      workspace_instance_id: 'instance-not-the-requested-one',
+    }
+    const api = apiWith({
+      getAdminWorkspaceInstance: vi.fn().mockResolvedValue(mismatched),
+      updateWorkspaceInstance,
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '编辑')
+      ?.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('详情返回的实例标识不匹配')
+    expect(
+      wrapper.get('form button[type="submit"]').attributes('disabled'),
+    ).toBeDefined()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(updateWorkspaceInstance).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('keeps create available when admin detail capability is absent', async () => {
+    const createWorkspaceInstance = vi.fn().mockResolvedValue(instance)
+    const api = apiWith({
+      getAdminWorkspaceInstance: undefined,
+      createWorkspaceInstance,
+    })
+    const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
+    await flushPromises()
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '新建工作空间')
+      ?.trigger('click')
+
+    expect(wrapper.text()).not.toContain('管理员详情读取能力尚未加载')
+    await wrapper.get('#instance-assignment-type').setValue('POOL')
+    await wrapper.get('#instance-vm-name').setValue('新建工作空间')
+    await wrapper.get('#instance-proxmox-node').setValue('redacted-node-new')
+    await wrapper.get('#instance-proxmox-vm-id').setValue('4242')
+    expect(
+      wrapper.get('form button[type="submit"]').attributes('disabled'),
+    ).toBeUndefined()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(createWorkspaceInstance).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('does not restore old trigger focus when another modal opens immediately', async () => {
+    const wrapper = mount(WorkspaceResources, {
+      attachTo: document.body,
+      props: { api: apiWith(), user: admin },
+    })
+    await flushPromises()
+    const editButton = wrapper
+      .findAll('button')
+      .find((button) => button.text() === '编辑')
+    expect(editButton).toBeDefined()
+    await editButton?.trigger('click')
+    await flushPromises()
+    const oldTriggerFocus = vi.spyOn(
+      editButton!.element as HTMLElement,
+      'focus',
+    )
+    const closeButton = wrapper.get('[role="dialog"] button[aria-label="关闭"]')
+    const newPoolDialogButton = wrapper
+      .findAll('button')
+      .find((button) => button.text() === '新建共享池')
+    expect(newPoolDialogButton).toBeDefined()
+
+    void closeButton.trigger('click')
+    void newPoolDialogButton!.trigger('click')
+    await nextTick()
+
+    expect(wrapper.get('[role="dialog"] h2').text()).toBe('新建共享池')
+    expect(oldTriggerFocus).not.toHaveBeenCalled()
+    expect(document.activeElement).toBe(wrapper.get('#pool-name').element)
+    wrapper.unmount()
+  })
+
+  it('does not restore trigger focus after the component unmounts', async () => {
+    const wrapper = mount(WorkspaceResources, {
+      attachTo: document.body,
+      props: { api: apiWith(), user: admin },
+    })
+    await flushPromises()
+    const editButton = wrapper
+      .findAll('button')
+      .find((button) => button.text() === '编辑')
+    expect(editButton).toBeDefined()
+    await editButton?.trigger('click')
+    await flushPromises()
+    const oldTriggerFocus = vi.spyOn(
+      editButton!.element as HTMLElement,
+      'focus',
+    )
+
+    void wrapper
+      .get('[role="dialog"] button[aria-label="关闭"]')
+      .trigger('click')
+    wrapper.unmount()
+    await nextTick()
+
+    expect(oldTriggerFocus).not.toHaveBeenCalled()
   })
 
   it('keeps save locked when detail finishes before environment resolution', async () => {

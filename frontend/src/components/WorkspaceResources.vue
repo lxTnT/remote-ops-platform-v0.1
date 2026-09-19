@@ -60,6 +60,10 @@ const poolSubmitting = ref(false)
 const instanceSubmitting = ref(false)
 const instanceDetailLoading = ref(false)
 const instanceDetailError = ref(false)
+const instanceDetailReadyFor = ref<{
+  instanceId: string
+  generation: number
+} | null>(null)
 const modalError = ref('')
 const fieldErrors = reactive<Record<string, string>>({})
 const poolDialog = ref(false)
@@ -88,6 +92,7 @@ let environmentOptionListRevision = 0
 let environmentOptionLookupRevision = 0
 let instanceDialogGeneration = 0
 let activeInstanceDialogGeneration = 0
+let modalLifecycleGeneration = 0
 
 const environmentPageCount = computed(() =>
   Math.max(1, Math.ceil(environmentTotal.value / environmentPageSize)),
@@ -152,13 +157,26 @@ const instanceFormLocked = computed(
     instanceDetailLoading.value ||
     instanceDetailError.value,
 )
+const instanceDetailReady = computed(() => {
+  if (instanceMode.value === 'create') return true
+  const ready = instanceDetailReadyFor.value
+  return Boolean(
+    instanceMode.value === 'edit' &&
+    selectedInstance.value &&
+    ready?.instanceId === selectedInstance.value.id &&
+    ready.generation === activeInstanceDialogGeneration,
+  )
+})
 const instanceEnvironmentResolved = computed(() => {
   if (instanceForm.pool_id) return true
   const id = instanceForm.dedicated_environment_id
   return Boolean(id && environmentOptionCache.value[id])
 })
 const instanceSubmitLocked = computed(
-  () => instanceFormLocked.value || !instanceEnvironmentResolved.value,
+  () =>
+    instanceFormLocked.value ||
+    !instanceEnvironmentResolved.value ||
+    !instanceDetailReady.value,
 )
 const poolLabel = (id: string | null): string =>
   pools.value.find((item) => item.id === id)?.name ?? '未命名共享池'
@@ -959,11 +977,23 @@ const freshnessIsStale = computed(() => {
 })
 
 function openPoolDialog(): void {
+  const generation = ++modalLifecycleGeneration
   clearModalErrors()
   resetPoolForm()
   returnFocus = document.activeElement as HTMLElement | null
   poolDialog.value = true
-  void nextTick(() => modal.value?.querySelector<HTMLElement>('input')?.focus())
+  void nextTick(() => {
+    if (
+      !mounted ||
+      generation !== modalLifecycleGeneration ||
+      !poolDialog.value ||
+      instanceMode.value ||
+      reuseCandidate.value
+    ) {
+      return
+    }
+    modal.value?.querySelector<HTMLElement>('input')?.focus()
+  })
 }
 
 function isActiveInstanceDialog(
@@ -983,7 +1013,9 @@ function focusInstanceDialog(generation: number): void {
     if (
       !mounted ||
       generation !== activeInstanceDialogGeneration ||
-      !instanceMode.value
+      !instanceMode.value ||
+      poolDialog.value ||
+      reuseCandidate.value
     ) {
       return
     }
@@ -1009,17 +1041,43 @@ async function loadInstanceDetail(
   instance: WorkspaceInstanceAdmin,
   generation: number,
 ): Promise<void> {
-  if (!props.api.getAdminWorkspaceInstance) return
+  if (!isActiveInstanceDialog(generation, instance.id)) return
+  instanceDetailReadyFor.value = null
   instanceDetailLoading.value = true
   instanceDetailError.value = false
+  modalError.value = ''
+  const getAdminWorkspaceInstance = props.api.getAdminWorkspaceInstance
+  if (!getAdminWorkspaceInstance) {
+    if (isActiveInstanceDialog(generation, instance.id)) {
+      instanceDetailLoading.value = false
+      instanceDetailError.value = true
+      modalError.value = '管理员详情读取能力尚未加载，当前编辑已锁定。'
+      focusInstanceDialog(generation)
+    }
+    return
+  }
   try {
-    const detailed = await props.api.getAdminWorkspaceInstance(instance.id)
+    const detailed = await getAdminWorkspaceInstance(instance.id)
     if (!isActiveInstanceDialog(generation, instance.id)) return
+    if (
+      detailed.id !== instance.id ||
+      detailed.workspace_instance_id !== instance.id
+    ) {
+      clearFieldErrors()
+      instanceDetailError.value = true
+      modalError.value = '详情返回的实例标识不匹配，当前编辑已锁定。'
+      return
+    }
     selectedInstance.value = detailed
     applySelectedInstance(detailed)
+    instanceDetailReadyFor.value = {
+      instanceId: instance.id,
+      generation,
+    }
   } catch (error) {
     if (!isActiveInstanceDialog(generation, instance.id)) return
     clearFieldErrors()
+    instanceDetailReadyFor.value = null
     instanceDetailError.value = true
     modalError.value = errorText(error, '工作空间资源详情读取失败')
   } finally {
@@ -1032,15 +1090,19 @@ async function loadInstanceDetail(
 
 function retryInstanceDetail(): void {
   const instance = selectedInstance.value
-  const generation = activeInstanceDialogGeneration
-  if (!instance || !isActiveInstanceDialog(generation, instance.id)) return
+  const currentGeneration = activeInstanceDialogGeneration
+  if (!instance || !isActiveInstanceDialog(currentGeneration, instance.id)) {
+    return
+  }
+  const generation = ++instanceDialogGeneration
+  activeInstanceDialogGeneration = generation
   clearModalErrors()
-  instanceDetailError.value = false
   void loadInstanceDetail(instance, generation)
 }
 
 function closeModal(force = false): void {
   if (!force && (poolSubmitting.value || instanceSubmitting.value)) return
+  const restoreGeneration = ++modalLifecycleGeneration
   activeEnvironmentOptionDialogGeneration = 0
   environmentOptionDialogGeneration += 1
   environmentOptionListRevision += 1
@@ -1049,6 +1111,7 @@ function closeModal(force = false): void {
   instanceDialogGeneration += 1
   instanceDetailLoading.value = false
   instanceDetailError.value = false
+  instanceDetailReadyFor.value = null
   poolDialog.value = false
   instanceMode.value = null
   selectedInstance.value = null
@@ -1056,7 +1119,18 @@ function closeModal(force = false): void {
   clearModalErrors()
   const target = returnFocus
   returnFocus = null
-  void nextTick(() => target?.focus())
+  void nextTick(() => {
+    if (
+      !mounted ||
+      restoreGeneration !== modalLifecycleGeneration ||
+      poolDialog.value ||
+      instanceMode.value ||
+      reuseCandidate.value
+    ) {
+      return
+    }
+    target?.focus()
+  })
 }
 
 function handleCloseModal(): void {
@@ -1067,6 +1141,7 @@ function openInstanceDialog(
   instance?: WorkspaceInstanceAdmin,
   event?: MouseEvent,
 ): void {
+  modalLifecycleGeneration += 1
   const optionGeneration = ++environmentOptionDialogGeneration
   activeEnvironmentOptionDialogGeneration = optionGeneration
   const detailGeneration = ++instanceDialogGeneration
@@ -1087,6 +1162,8 @@ function openInstanceDialog(
   environmentOptionError.value = ''
   optionAccessBlocked.value = false
   instanceDetailLoading.value = false
+  instanceDetailError.value = false
+  instanceDetailReadyFor.value = null
   selectedInstance.value = instance ?? null
   instanceMode.value = instance ? 'edit' : 'create'
   void loadEnvironmentOptions(0, optionGeneration)
@@ -1098,20 +1175,28 @@ function openInstanceDialog(
         optionGeneration,
       )
     }
-    if (props.api.getAdminWorkspaceInstance) {
-      void loadInstanceDetail(instance, detailGeneration)
-    }
+    void loadInstanceDetail(instance, detailGeneration)
   }
   focusInstanceDialog(detailGeneration)
 }
 
 function requestReuse(instance: WorkspaceInstanceAdmin): void {
+  const generation = ++modalLifecycleGeneration
   clearModalErrors()
   reuseCandidate.value = instance
   returnFocus = document.activeElement as HTMLElement | null
-  void nextTick(() =>
-    modal.value?.querySelector<HTMLElement>('button')?.focus(),
-  )
+  void nextTick(() => {
+    if (
+      !mounted ||
+      generation !== modalLifecycleGeneration ||
+      !reuseCandidate.value ||
+      poolDialog.value ||
+      instanceMode.value
+    ) {
+      return
+    }
+    modal.value?.querySelector<HTMLElement>('button')?.focus()
+  })
 }
 
 async function submitPool(): Promise<void> {
@@ -1405,6 +1490,8 @@ onBeforeUnmount(() => {
   environmentOptionLookupRevision += 1
   activeInstanceDialogGeneration = 0
   instanceDialogGeneration += 1
+  instanceDetailReadyFor.value = null
+  modalLifecycleGeneration += 1
   polling.stop()
 })
 </script>
@@ -2334,7 +2421,9 @@ onBeforeUnmount(() => {
             </p></label
           >
           <section
-            v-if="instanceMode === 'edit' && selectedInstance"
+            v-if="
+              instanceMode === 'edit' && selectedInstance && instanceDetailReady
+            "
             class="panel instance-readback"
             data-testid="instance-readback"
             aria-labelledby="instance-readback-title"
