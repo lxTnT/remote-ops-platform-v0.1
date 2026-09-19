@@ -1,5 +1,11 @@
 # 项目状态
 
+## 2026-09-20：C1主线集成（优先于下方历史快照）
+
+本源码树包含已独立复核的C1实现及R1修复5d51a39，三个本机finding关闭；变更说明见[CHANGELOG](../../CHANGELOG.md)，证据及同步边界见[C1收口记录](../reports/FE-013-C1-主线收口-20260920.md)。公司专项验收、候选部署仍待完成，不能把源码集成当现场通过；GitHub及VM同步以PM执行回执为准。
+
+后续为PVE/Gateway依赖集成及FE-014设计校准。19D剩余验收和C2/C3保持暂停；下面旧“当前/下一步”文字均为历史状态，不自动恢复旧任务。完整管理台账改版尚在PM工作区，本轮不混入其他阶段文档。
+
 ## 2026-09-11：FE-013A复核收口并授权B本地开发（D-107）
 
 固定A实现SHA为`7a3e24fbd34002ffe50864c260da2118c1318ed2`；独立最终复核报告已归档为[FE-013A最终复核](../reports/FE-013A-最终复核-7a3e24f.md)，报告确认该SHA的受影响范围`LOCAL_ACCEPTANCE=PASS_WITH_BASELINE_WARNINGS`，无新增Spec/Standards finding。后端定向85项、前端定向3个文件59项、Ruff、类型检查、Lint、构建和格式检查均通过；mypy既有8项baseline错误及全仓`TRANSFER_VOLUME_THRESHOLD`失败集合保留，未改写为PASS。

@@ -1,5 +1,9 @@
 # 项目待办
 
+## 2026-09-20：C1技术收口
+
+C1实现2c84ee6与R1修复5d51a39已独立复核通过并纳入本源码树；见[主线收口记录](../reports/FE-013-C1-主线收口-20260920.md)。待后续公司专项验收与候选部署；本轮不扩到C2/C3或19D。以下条目保留历史，未在本轮重新裁决。
+
 ## 2026-09-11：FE-013A最终复核完成并授权B（D-107）
 
 A固定实现`7a3e24fbd34002ffe50864c260da2118c1318ed2`已由独立复核报告确认：受影响范围`LOCAL_ACCEPTANCE=PASS_WITH_BASELINE_WARNINGS`，Spec/Standards无新增finding；既有mypy和全仓`TRANSFER_VOLUME_THRESHOLD`基线警告继续保留。B已获本地实现授权，不能据此宣称公司验收、改变现场路线或启动C。
