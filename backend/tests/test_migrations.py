@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import json
 import os
 import uuid
+from contextlib import ExitStack, contextmanager
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import sqlalchemy
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import MetaData, Table, create_engine, event, inspect, select, text
@@ -16,6 +20,271 @@ from alembic import command
 from app.core.config import get_settings
 from app.db import models
 from app.db.models import WorkspaceLeaseReleaseRetry
+
+
+class _MigrationFKWitness:
+    """Observe Alembic's own sessions without executing through SQLAlchemy again."""
+
+    def __init__(self):
+        self.engine_count = 0
+        self.connection_ids = set()
+        self.probes = {"before": 0, "after": 0}
+        self.ddl = {"before": 0, "after": 0}
+
+    def _probe(self, connection, statement, phase):
+        cursor = None
+        failure = None
+        try:
+            cursor = connection.connection.dbapi_connection.cursor()
+            cursor.execute("SELECT CONNECTION_ID(), @@FOREIGN_KEY_CHECKS")
+            row = cursor.fetchone()
+        except Exception:
+            # Do not propagate driver messages containing connection/configuration data.
+            failure = RuntimeError("migration FK probe query failed")
+        finally:
+            if cursor is not None:
+                try:
+                    cursor.close()
+                except Exception:
+                    if failure is None:
+                        failure = RuntimeError("migration FK probe cursor close failed")
+        if failure is not None:
+            raise failure from None
+        if (
+            not isinstance(row, (tuple, list))
+            or len(row) != 2
+            or type(row[0]) is not int
+            or row[0] <= 0
+            or type(row[1]) is not int
+            or row[1] not in (0, 1)
+        ):
+            raise RuntimeError("migration FK probe malformed result")
+        if row[1] != 1:
+            raise RuntimeError("migration connection foreign keys disabled")
+        self.connection_ids.add(row[0])
+        self.probes[phase] += 1
+        tokens = statement.lstrip().split(None, 1)
+        if tokens and tokens[0].upper() in {"CREATE", "ALTER", "DROP", "RENAME", "TRUNCATE"}:
+            self.ddl[phase] += 1
+
+    def before(self, connection, cursor, statement, parameters, context, executemany):
+        self._probe(connection, statement, "before")
+
+    def after(self, connection, cursor, statement, parameters, context, executemany):
+        self._probe(connection, statement, "after")
+
+    def summary(self):
+        assert self.engine_count > 0 and self.connection_ids, "no actual migration connection"
+        assert self.ddl["before"] > 0 and self.ddl["after"] > 0, "no actual migration DDL"
+        return {
+            "engine_count": self.engine_count,
+            "connection_ids": sorted(self.connection_ids),
+            "before": self.probes["before"],
+            "after": self.probes["after"],
+            "ddl_before": self.ddl["before"],
+            "ddl_after": self.ddl["after"],
+        }
+
+
+@contextmanager
+def _migration_fk_witness(monkeypatch):
+    """env.py imports this factory afresh; preserve the actual NullPool engine."""
+    original_factory = sqlalchemy.engine_from_config
+    witness = _MigrationFKWitness()
+
+    def remove_owned_listener(engine, name, callback):
+        if event.contains(engine, name, callback):
+            event.remove(engine, name, callback)
+
+    with monkeypatch.context() as patch, ExitStack() as listeners:
+
+        def factory(*args, **kwargs):
+            engine = original_factory(*args, **kwargs)
+            witness.engine_count += 1
+            for name, callback in (
+                ("before_cursor_execute", witness.before),
+                ("after_cursor_execute", witness.after),
+            ):
+                # Register cleanup first: even a listen() failure after registration
+                # must not leak the partially installed instance listener.
+                listeners.callback(remove_owned_listener, engine, name, callback)
+                event.listen(engine, name, callback)
+            return engine
+
+        patch.setattr(sqlalchemy, "engine_from_config", factory)
+        yield witness
+
+
+class _FakeFKCursor:
+    def __init__(self, row):
+        self.row = row
+        self.closed = False
+        self.statements = []
+
+    def execute(self, statement):
+        self.statements.append(statement)
+        if isinstance(self.row, Exception):
+            raise self.row
+
+    def fetchone(self):
+        return self.row
+
+    def close(self):
+        self.closed = True
+
+
+class _FakeFKConnection:
+    def __init__(self, rows):
+        self.rows = iter(rows)
+        self.cursors = []
+        self.connection = SimpleNamespace(dbapi_connection=self)
+
+    def cursor(self):
+        cursor = _FakeFKCursor(next(self.rows))
+        self.cursors.append(cursor)
+        return cursor
+
+    def connect(self):
+        pytest.fail("probe must not open a new connection")
+
+    def execute(self, *args, **kwargs):
+        pytest.fail("probe must not recurse through SQLAlchemy execute")
+
+
+def test_migration_fk_probe_rejects_actual_connection_despite_test_connection_fk1():
+    test_connection = _FakeFKConnection([(11, 1)])
+    migration_connection = _FakeFKConnection([(22, 0)])
+    witness = _MigrationFKWitness()
+    with pytest.raises(RuntimeError, match="foreign keys disabled"):
+        witness.before(migration_connection, object(), "CREATE TABLE synthetic", (), None, False)
+    assert test_connection.cursors == []
+    assert migration_connection.cursors[0].closed
+
+
+def test_migration_fk_probe_preserves_original_cursor_and_attributes_actual_connection():
+    connection = _FakeFKConnection([(22, 1), (22, 1)])
+    original_cursor = SimpleNamespace(result=object())
+    original_result = original_cursor.result
+    witness = _MigrationFKWitness()
+    for callback in (witness.before, witness.after):
+        callback(connection, original_cursor, "\n CREATE TABLE synthetic", (), None, False)
+    assert witness.connection_ids == {22}
+    assert witness.probes == {"before": 1, "after": 1}
+    assert witness.ddl == {"before": 1, "after": 1}
+    assert original_cursor.result is original_result
+    assert len(connection.cursors) == 2
+    assert all(cursor.closed for cursor in connection.cursors)
+    assert all(
+        cursor.statements == ["SELECT CONNECTION_ID(), @@FOREIGN_KEY_CHECKS"]
+        for cursor in connection.cursors
+    )
+
+
+@pytest.mark.parametrize(
+    ("row", "reason"),
+    [
+        ((22, 0), "foreign keys disabled"),
+        (RuntimeError("synthetic query error"), "query failed"),
+        (None, "malformed"),
+        ((22,), "malformed"),
+        ((22, 1, 1), "malformed"),
+        (("22", 1), "malformed"),
+        ((0, 1), "malformed"),
+        ((22, "1"), "malformed"),
+        ((22, True), "malformed"),
+    ],
+)
+def test_migration_fk_probe_after_failure_closes_probe_cursor(row, reason):
+    connection = _FakeFKConnection([(22, 1), row])
+    witness = _MigrationFKWitness()
+    witness.before(connection, object(), "ALTER TABLE synthetic", (), None, False)
+    with pytest.raises(RuntimeError, match=reason):
+        witness.after(connection, object(), "ALTER TABLE synthetic", (), None, False)
+    assert all(cursor.closed for cursor in connection.cursors)
+    assert witness.probes == {"before": 1, "after": 0}
+    assert witness.ddl == {"before": 1, "after": 0}
+
+
+@pytest.mark.parametrize("failure", [None, "body", "factory", "before_register", "after_register"])
+def test_migration_fk_factory_scopes_listeners_and_restores_on_failure(monkeypatch, failure):
+    engines = [object(), object()]
+    calls = []
+    listeners = {}
+    removed = []
+    registration_count = 0
+    fault = RuntimeError("synthetic factory/listener/body failure")
+
+    def factory(*args, **kwargs):
+        calls.append((args, kwargs))
+        if failure == "factory":
+            raise fault
+        return engines[len(calls) - 1]
+
+    def listen(engine, name, callback):
+        nonlocal registration_count
+        registration_count += 1
+        # Fail during the second engine, including after partial registration.
+        if registration_count == 4 and failure == "before_register":
+            raise fault
+        listeners[engine, name] = callback
+        if registration_count == 4 and failure == "after_register":
+            raise fault
+
+    def remove(engine, name, callback):
+        assert listeners.pop((engine, name)) == callback
+        removed.append((engine, name))
+
+    monkeypatch.setattr(sqlalchemy, "engine_from_config", factory)
+    monkeypatch.setattr(event, "listen", listen)
+    monkeypatch.setattr(event, "remove", remove)
+    monkeypatch.setattr(event, "contains", lambda e, n, c: listeners.get((e, n)) == c)
+    options = {"synthetic": object()}
+
+    def exercise():
+        with _migration_fk_witness(monkeypatch) as witness:
+            for engine in engines:
+                assert sqlalchemy.engine_from_config(options, prefix="sqlalchemy.") is engine
+                connection = _FakeFKConnection([(22, 1), (22, 1)])
+                for name in ("before_cursor_execute", "after_cursor_execute"):
+                    listeners[engine, name](
+                        connection, object(), "DROP TABLE synthetic", (), None, False
+                    )
+            assert witness.summary() == {
+                "engine_count": 2,
+                "connection_ids": [22],
+                "before": 2,
+                "after": 2,
+                "ddl_before": 2,
+                "ddl_after": 2,
+            }
+            if failure == "body":
+                raise fault
+
+    if failure:
+        with pytest.raises(RuntimeError) as caught:
+            exercise()
+        assert caught.value is fault
+    else:
+        exercise()
+    assert sqlalchemy.engine_from_config is factory
+    assert not listeners
+    assert (
+        len(removed)
+        == {None: 4, "body": 4, "factory": 0, "before_register": 3, "after_register": 4}[failure]
+    )
+    assert all(args[0] is options and kwargs == {"prefix": "sqlalchemy."} for args, kwargs in calls)
+
+
+def test_migration_fk_witness_rejects_empty_or_no_ddl_success():
+    witness = _MigrationFKWitness()
+    with pytest.raises(AssertionError, match="migration"):
+        witness.summary()
+    witness.engine_count = 1
+    connection = _FakeFKConnection([(22, 1), (22, 1)])
+    for callback in (witness.before, witness.after):
+        callback(connection, object(), "SELECT 1", (), None, False)
+    with pytest.raises(AssertionError, match="DDL"):
+        witness.summary()
 
 
 def _alembic_config(database_url: str) -> Config:
@@ -706,7 +975,7 @@ def test_fe009a_migration_only_fences_provable_current_release_rows(tmp_path, mo
     os.getenv("RUN_MYSQL_RUNTIME_TESTS") != "1",
     reason="live MySQL migration probes are enabled only by ubuntu-validate.sh",
 )
-def test_upgrade_downgrade_and_reupgrade_on_live_mysql(monkeypatch) -> None:
+def test_upgrade_downgrade_and_reupgrade_on_live_mysql(monkeypatch, record_property) -> None:
     """M1 MySQL FK/index rollback; M2 protection; M3 audit-preserving rollback.
 
     Only a PM-authorized empty disposable schema may enter this opt-in test.
@@ -721,9 +990,12 @@ def test_upgrade_downgrade_and_reupgrade_on_live_mysql(monkeypatch) -> None:
         with engine.connect() as connection:
             assert str(connection.scalar(text("SELECT VERSION()"))).startswith("8.4.")
         config = _alembic_config(database_url)
-        _exercise_legacy_interval(engine, config)
-        command.upgrade(config, "head")
-        _exercise_modern_interval(engine, config, monkeypatch)
+        with _migration_fk_witness(monkeypatch) as witness:
+            _exercise_legacy_interval(engine, config)
+            command.upgrade(config, "head")
+            _exercise_modern_interval(engine, config, monkeypatch)
+            summary = witness.summary()
+        record_property("alembic_fk_witness", json.dumps(summary, sort_keys=True))
     finally:
         engine.dispose()
         get_settings.cache_clear()
