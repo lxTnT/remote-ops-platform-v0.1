@@ -30,6 +30,66 @@ export type RemoteEnvironmentStatusCategory =
   | 'DISABLED'
   | 'UNKNOWN'
 
+export type AvailabilitySummaryState =
+  | 'DISABLED'
+  | 'CONFIGURATION_ERROR'
+  | 'BUSY_OR_BLOCKED'
+  | 'AVAILABLE'
+  | 'CHECK_FAILED'
+  | 'PENDING_UPDATE'
+  | 'NOT_RUNNING'
+
+export interface AppliedSummaryQuery {
+  summary_state: AvailabilitySummaryState | null
+  summary_sort: 'CAPACITY' | null
+}
+
+const APPLIED_SUMMARY_STATES: readonly AvailabilitySummaryState[] = [
+  'DISABLED',
+  'CONFIGURATION_ERROR',
+  'BUSY_OR_BLOCKED',
+  'AVAILABLE',
+  'CHECK_FAILED',
+  'PENDING_UPDATE',
+  'NOT_RUNNING',
+]
+
+export function isAppliedSummaryQuery(
+  value: unknown,
+): value is AppliedSummaryQuery {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return false
+  }
+
+  const prototype = Object.getPrototypeOf(value)
+  if (prototype !== Object.prototype && prototype !== null) return false
+
+  const record = value as Record<string, unknown>
+  const keys = Object.keys(record)
+  if (
+    keys.length !== 2 ||
+    !keys.includes('summary_state') ||
+    !keys.includes('summary_sort')
+  ) {
+    return false
+  }
+
+  const summaryState = record.summary_state
+  const summarySort = record.summary_sort
+  const validSummaryState =
+    summaryState === null ||
+    (typeof summaryState === 'string' &&
+      APPLIED_SUMMARY_STATES.includes(summaryState as AvailabilitySummaryState))
+  const validSummarySort = summarySort === null || summarySort === 'CAPACITY'
+
+  return validSummaryState && validSummarySort
+}
+
+export type AvailabilityObservationState =
+  'CHECK_FAILED' | 'PENDING_UPDATE' | 'FRESH_RUNNING' | 'NOT_RUNNING' | 'MIXED'
+
+export type AvailabilityCapacityState = 'EXACT' | 'UNKNOWN' | 'PARTIAL'
+
 export type EnvironmentType =
   'PRODUCTION' | 'TEST' | 'DISASTER_RECOVERY' | 'OTHER'
 export type WorkspacePolicy = 'DEDICATED' | 'POOL'
@@ -169,6 +229,46 @@ export interface RemoteEnvironment {
   freshness?: ApiFreshness
   evaluation?: RemoteEnvironmentEvaluation | null
   occupancy?: WorkspaceOccupancy | null
+  availability_summary?: AvailabilitySummary | null
+}
+
+export type RemoteEnvironmentCollection = ApiCollection<RemoteEnvironment> & {
+  applied_summary_query?: AppliedSummaryQuery | null
+}
+
+interface RemoteEnvironmentCollectionEnvelope extends ApiCollectionEnvelope<RemoteEnvironment> {
+  applied_summary_query?: unknown
+}
+
+function normalizeRemoteEnvironmentCollection(
+  payload: RemoteEnvironment[] | RemoteEnvironmentCollectionEnvelope,
+): RemoteEnvironmentCollection {
+  const environments = normalizeApiCollection(
+    payload,
+  ) as RemoteEnvironmentCollection
+  const appliedSummaryQuery = Array.isArray(payload)
+    ? null
+    : payload.applied_summary_query
+  environments.applied_summary_query = isAppliedSummaryQuery(
+    appliedSummaryQuery,
+  )
+    ? appliedSummaryQuery
+    : null
+  return environments
+}
+
+export interface AvailabilitySummary {
+  schema_version: 1
+  state: AvailabilitySummaryState
+  observation_state: AvailabilityObservationState
+  reason_codes: string[]
+  capacity_confirmed_available: number
+  capacity_unknown: number
+  capacity_unavailable: number
+  capacity_total: number
+  capacity_state: AvailabilityCapacityState
+  last_success_at: string | null
+  last_attempt_at: string | null
 }
 
 export interface WorkspaceOccupancy {
@@ -593,9 +693,11 @@ export interface PlatformApi {
     hospitalId?: string
     name?: string
     status?: RemoteEnvironmentStatus
+    summary_state?: AvailabilitySummaryState
+    summary_sort?: 'CAPACITY'
     offset?: number
     limit?: number
-  }): Promise<ApiCollection<RemoteEnvironment>>
+  }): Promise<RemoteEnvironmentCollection>
   listRemoteEnvironmentOptions?(query?: {
     name?: string
     ids?: string[]
@@ -778,16 +880,18 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
     ),
 
   listRemoteEnvironments: (query = {}) =>
-    request<RemoteEnvironment[] | ApiCollectionEnvelope<RemoteEnvironment>>(
+    request<RemoteEnvironment[] | RemoteEnvironmentCollectionEnvelope>(
       pathWithQuery('/api/v1/remote-environments', {
         hospital_id: query.hospitalId,
         name: query.name,
         status: query.status,
+        summary_state: query.summary_state,
+        summary_sort: query.summary_sort,
         offset: query.offset ?? 0,
         limit: query.limit ?? 100,
         include_freshness: true,
       }),
-    ).then(normalizeApiCollection),
+    ).then(normalizeRemoteEnvironmentCollection),
 
   listRemoteEnvironmentOptions: (query = {}) =>
     request<RemoteEnvironmentOptionPage>(

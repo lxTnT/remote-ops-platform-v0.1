@@ -58,6 +58,26 @@ class ResourceMemberEvaluation:
     instance_id: UUID
     safe: bool
     reason_codes: tuple[str, ...]
+    observation_state: str = "PENDING_UPDATE"
+    last_success_at: datetime | None = None
+    last_attempt_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class AvailabilitySummary:
+    """Additive, observation-aware capacity summary for UI consumers."""
+
+    schema_version: int
+    state: str
+    observation_state: str
+    reason_codes: tuple[str, ...]
+    capacity_confirmed_available: int
+    capacity_unknown: int
+    capacity_unavailable: int
+    capacity_total: int
+    capacity_state: str
+    last_success_at: datetime | None
+    last_attempt_at: datetime | None
 
 
 @dataclass(frozen=True)
@@ -69,6 +89,7 @@ class RemoteEnvironmentEvaluation:
     checks: tuple[ResourceCheck, ...]
     members: tuple[ResourceMemberEvaluation, ...]
     safe_instance_ids: tuple[UUID, ...]
+    availability_summary: AvailabilitySummary | None = None
 
     @property
     def primary_reason_code(self) -> str | None:
@@ -168,6 +189,40 @@ PROXMOX_EXTERNAL_REASONS: Final[frozenset[str]] = frozenset(
     }
 )
 
+SUMMARY_CONFIGURATION_REASONS: Final[frozenset[str]] = frozenset(
+    {
+        "HOSPITAL_NOT_AVAILABLE",
+        "ENVIRONMENT_NOT_ENABLED",
+        "WORKSPACE_ASSIGNMENT_INVALID",
+        "WORKSPACE_POOL_INVALID",
+        "WORKSPACE_POOL_DISABLED",
+        "WORKSPACE_POOL_COMPATIBILITY_UNAVAILABLE",
+        "WORKSPACE_INCOMPATIBLE",
+        *(CONFIGURATION_MEMBER_REASONS - {"INSTANCE_REUSE_NOT_READY"}),
+    }
+)
+
+SUMMARY_ENVIRONMENT_GATE_REASONS: Final[frozenset[str]] = frozenset(
+    {
+        "HOSPITAL_NOT_AVAILABLE",
+        "ENVIRONMENT_NOT_ENABLED",
+        "WORKSPACE_ASSIGNMENT_INVALID",
+        "WORKSPACE_POOL_INVALID",
+        "WORKSPACE_POOL_DISABLED",
+        "WORKSPACE_POOL_COMPATIBILITY_UNAVAILABLE",
+        "WORKSPACE_INCOMPATIBLE",
+    }
+)
+
+SUMMARY_BUSY_REASONS: Final[frozenset[str]] = frozenset(
+    {
+        "INSTANCE_NOT_AVAILABLE",
+        "INSTANCE_OFFLINE",
+        "INSTANCE_ACTIVE_FACTS",
+        "INSTANCE_REUSE_NOT_READY",
+    }
+)
+
 
 def _now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
@@ -190,12 +245,14 @@ def proxmox_snapshot_reason_codes(
     if instance.proxmox_status != ProxmoxStatus.RUNNING:
         _append_reason(reasons, "INSTANCE_PROXMOX_NOT_RUNNING")
     synced_at = instance.proxmox_last_synced_at
-    if synced_at is None or synced_at < now - timedelta(seconds=max_age_seconds):
+    if synced_at is None or synced_at > now or synced_at < now - timedelta(seconds=max_age_seconds):
         _append_reason(reasons, "INSTANCE_PROXMOX_STALE")
     if instance.proxmox_last_error_at is not None and (
         synced_at is None or instance.proxmox_last_error_at > synced_at
     ):
         _append_reason(reasons, "INSTANCE_PROXMOX_ERROR")
+    if instance.proxmox_status_reason == "binding_changed":
+        _append_reason(reasons, "INSTANCE_PROXMOX_STALE")
     return tuple(reasons)
 
 
@@ -211,6 +268,156 @@ def proxmox_snapshot_is_safe(
         instance,
         now=now,
         max_age_seconds=max_age_seconds,
+    )
+
+
+def _model_has_observation_contract(instance: WorkspaceInstance) -> bool:
+    return any(
+        hasattr(type(instance), field_name)
+        for field_name in (
+            "observation_started_at",
+            "observation_received_at",
+            "observation_result",
+        )
+    )
+
+
+def _timestamp_max(*values: datetime | None) -> datetime | None:
+    present = [value for value in values if value is not None]
+    return max(present) if present else None
+
+
+def _member_observation_times(
+    instance: WorkspaceInstance,
+) -> tuple[datetime | None, datetime | None]:
+    has_contract = _model_has_observation_contract(instance)
+    synced_at = instance.proxmox_last_synced_at
+    error_at = instance.proxmox_last_error_at
+    last_success_at = synced_at
+    last_attempt_at = _timestamp_max(synced_at, error_at)
+    if has_contract:
+        result = getattr(instance, "observation_result", None)
+        received_at = getattr(instance, "observation_received_at", None)
+        started_at = getattr(instance, "observation_started_at", None)
+        if str(getattr(result, "value", result) or "").upper() == "SUCCESS":
+            last_success_at = _timestamp_max(synced_at, received_at)
+        else:
+            last_success_at = synced_at
+        last_attempt_at = _timestamp_max(started_at, received_at, synced_at, error_at)
+    return last_success_at, last_attempt_at
+
+
+def _member_observation_state(
+    instance: WorkspaceInstance,
+    reasons: Collection[str],
+) -> str:
+    result = getattr(instance, "observation_result", None)
+    result_value = str(getattr(result, "value", result) or "").upper()
+    if result_value == "FAILURE":
+        return "CHECK_FAILED"
+    if instance.proxmox_status_reason == "binding_changed":
+        return "PENDING_UPDATE"
+    error_at = instance.proxmox_last_error_at
+    synced_at = instance.proxmox_last_synced_at
+    # A provider/transport failure leaves the previous status in place; an
+    # effective PVE ERROR status is a valid observation and belongs in
+    # NOT_RUNNING instead.
+    if (
+        error_at is not None
+        and (synced_at is None or error_at > synced_at)
+        and instance.proxmox_status != ProxmoxStatus.ERROR
+    ):
+        return "CHECK_FAILED"
+    if instance.proxmox_last_synced_at is None or "INSTANCE_PROXMOX_STALE" in reasons:
+        return "PENDING_UPDATE"
+    if instance.proxmox_status == ProxmoxStatus.RUNNING:
+        return "FRESH_RUNNING"
+    return "NOT_RUNNING"
+
+
+def _summary_member_box(member: ResourceMemberEvaluation) -> str:
+    if set(member.reason_codes).intersection(SUMMARY_CONFIGURATION_REASONS | SUMMARY_BUSY_REASONS):
+        return "unavailable"
+    if member.observation_state in {"CHECK_FAILED", "PENDING_UPDATE"}:
+        return "unknown"
+    if member.observation_state == "FRESH_RUNNING":
+        return "confirmed"
+    return "unavailable"
+
+
+def _capacity_state(*, total: int, unknown: int) -> str:
+    if unknown == 0 or total == 0:
+        return "EXACT"
+    if unknown == total:
+        return "UNKNOWN"
+    return "PARTIAL"
+
+
+def _availability_summary(
+    *,
+    environment: RemoteEnvironment,
+    reasons: Collection[str],
+    members: tuple[ResourceMemberEvaluation, ...],
+) -> AvailabilitySummary:
+    reason_tuple = tuple(reasons)
+    environment_gate_failed = environment.status in {
+        RemoteEnvironmentStatus.DISABLED,
+        RemoteEnvironmentStatus.MAINTENANCE,
+    } or bool(set(reason_tuple).intersection(SUMMARY_ENVIRONMENT_GATE_REASONS))
+    boxes = (
+        ["unavailable"] * len(members)
+        if environment_gate_failed
+        else [_summary_member_box(member) for member in members]
+    )
+    confirmed = boxes.count("confirmed")
+    unknown = boxes.count("unknown")
+    unavailable = boxes.count("unavailable")
+    total = len(boxes)
+    observation_states = {member.observation_state for member in members}
+    observation_state = (
+        "PENDING_UPDATE"
+        if not observation_states
+        else (next(iter(observation_states)) if len(observation_states) == 1 else "MIXED")
+    )
+    if environment.status == RemoteEnvironmentStatus.DISABLED or (
+        "HOSPITAL_NOT_AVAILABLE" in reason_tuple
+    ):
+        state = "DISABLED"
+    elif environment.status == RemoteEnvironmentStatus.MAINTENANCE:
+        state = "BUSY_OR_BLOCKED"
+    elif not members or environment_gate_failed:
+        state = "CONFIGURATION_ERROR"
+    elif confirmed:
+        state = "AVAILABLE"
+    elif unknown:
+        state = (
+            "CHECK_FAILED"
+            if any(
+                box == "unknown" and member.observation_state == "CHECK_FAILED"
+                for member, box in zip(members, boxes, strict=True)
+            )
+            else "PENDING_UPDATE"
+        )
+    # Only when no confirmed or unknown member remains may a member-level
+    # blocker determine the pool's state. Reasons remain available separately.
+    elif set(reason_tuple).intersection(SUMMARY_CONFIGURATION_REASONS):
+        state = "CONFIGURATION_ERROR"
+    elif set(reason_tuple).intersection(SUMMARY_BUSY_REASONS):
+        state = "BUSY_OR_BLOCKED"
+    else:
+        state = "NOT_RUNNING"
+    return AvailabilitySummary(
+        schema_version=1,
+        state=state,
+        observation_state=observation_state,
+        reason_codes=reason_tuple,
+        capacity_confirmed_available=confirmed,
+        capacity_unknown=unknown,
+        capacity_unavailable=unavailable,
+        capacity_total=total,
+        capacity_state=_capacity_state(total=total, unknown=unknown),
+        last_success_at=_timestamp_max(*(member.last_success_at for member in members)),
+        last_attempt_at=_timestamp_max(*(member.last_attempt_at for member in members)),
     )
 
 
@@ -320,10 +527,15 @@ def _member_evaluation(
     if instance.id in active_instance_ids:
         _append_reason(reasons, "INSTANCE_ACTIVE_FACTS")
 
+    observation_state = _member_observation_state(instance, reasons)
+    last_success_at, last_attempt_at = _member_observation_times(instance)
     return ResourceMemberEvaluation(
         instance_id=instance.id,
         safe=not reasons,
         reason_codes=tuple(reasons),
+        observation_state=observation_state,
+        last_success_at=last_success_at,
+        last_attempt_at=last_attempt_at,
     )
 
 
@@ -439,14 +651,20 @@ def _evaluate_environment(
     else:
         computed_state = ResourceComputedState.UNAVAILABLE
 
+    member_tuple = tuple(members)
     return RemoteEnvironmentEvaluation(
         environment_id=environment.id,
         computed_state=computed_state,
         requestable=computed_state == ResourceComputedState.READY,
         reason_codes=tuple(reasons),
         checks=tuple(checks),
-        members=members,
+        members=member_tuple,
         safe_instance_ids=safe_instance_ids,
+        availability_summary=_availability_summary(
+            environment=environment,
+            reasons=reasons,
+            members=member_tuple,
+        ),
     )
 
 
@@ -566,6 +784,7 @@ def evaluate_remote_environment(
 
 __all__ = [
     "RemoteEnvironmentEvaluation",
+    "AvailabilitySummary",
     "ResourceCheck",
     "ResourceComputedState",
     "ResourceMemberEvaluation",

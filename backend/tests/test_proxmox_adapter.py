@@ -121,7 +121,7 @@ def test_fake_refresh_keeps_business_status_and_records_snapshot(proxmox_db) -> 
             provider=provider,
         )
         assert refreshed.proxmox_status == ProxmoxStatus.RUNNING
-        assert refreshed.proxmox_last_synced_at == _snapshot().collected_at
+        assert refreshed.proxmox_last_synced_at == refreshed.observation_started_at
         assert refreshed.status == WorkspaceInstanceStatus.AVAILABLE
         audit = session.scalar(
             select(AuditLog).where(
@@ -139,12 +139,13 @@ def test_failure_keeps_last_successful_snapshot_and_audits_reason(proxmox_db) ->
     _operator, admin, instance = _seed(proxmox_db)
     successful = FakeProxmoxProvider({("redacted-node", 100): _snapshot()})
     with proxmox_db() as session:
-        refresh_workspace_instance(
+        refreshed = refresh_workspace_instance(
             session,
             instance_id=instance.id,
             actor_user_id=admin.id,
             provider=successful,
         )
+        expected_synced_at = refreshed.proxmox_last_synced_at
     failed = FakeProxmoxProvider(failures={("redacted-node", 100): ProxmoxFailureReason.TIMEOUT})
     with proxmox_db() as session:
         with pytest.raises(AppError) as error:
@@ -158,7 +159,7 @@ def test_failure_keeps_last_successful_snapshot_and_audits_reason(proxmox_db) ->
         loaded = session.get(WorkspaceInstance, instance.id)
         assert loaded is not None
         assert loaded.proxmox_status == ProxmoxStatus.RUNNING
-        assert loaded.proxmox_last_synced_at == _snapshot().collected_at
+        assert loaded.proxmox_last_synced_at == expected_synced_at
         assert loaded.proxmox_last_error_code == "timeout"
         assert loaded.proxmox_last_error_at is not None
         assert loaded.status == WorkspaceInstanceStatus.AVAILABLE
@@ -169,7 +170,10 @@ def test_failure_keeps_last_successful_snapshot_and_audits_reason(proxmox_db) ->
             )
         )
         assert audit is not None
-        assert audit.change_summary == {"reason": "timeout"}
+        assert audit.change_summary is not None
+        assert audit.change_summary["trigger"] == "ADMIN"
+        assert audit.change_summary["result"] == "FAILURE"
+        assert audit.change_summary["reason"] == "timeout"
 
 
 def test_refresh_never_releases_an_active_lease(proxmox_db) -> None:

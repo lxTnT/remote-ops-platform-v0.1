@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy import create_engine, select, update
 from sqlalchemy.orm import Session
 
+import app.workspaces.file_transfer as file_transfer_module
 from app.core.config import Settings
 from app.db.base import Base
 from app.db.models import (
@@ -25,6 +26,8 @@ from app.db.models import (
     User,
     UserRole,
     UserStatus,
+    WorkspaceInstance,
+    WorkspaceInstanceStatus,
     WorkspaceLease,
     WorkspaceLeaseStatus,
     WorkspacePolicy,
@@ -74,9 +77,17 @@ def _lease(session: Session, *, upload: bool = True, download: bool = False) -> 
         file_upload_enabled=upload,
         file_download_enabled=download,
     )
+    instance = WorkspaceInstance(
+        id=uuid.uuid4(),
+        dedicated_environment_id=environment.id,
+        proxmox_node="test-node",
+        proxmox_vm_id=uuid.uuid4().int % 2_000_000_000,
+        vm_name="test-vm",
+        status=WorkspaceInstanceStatus.AVAILABLE,
+    )
     lease = WorkspaceLease(
         id=uuid.uuid4(),
-        workspace_instance_id=uuid.uuid4(),
+        workspace_instance_id=instance.id,
         remote_environment_id=environment.id,
         user_id=user.id,
         status=WorkspaceLeaseStatus.LEASED,
@@ -87,7 +98,7 @@ def _lease(session: Session, *, upload: bool = True, download: bool = False) -> 
     )
     # The model helper is intentionally only a test convenience; the service
     # path supplies a real future expiry when acquiring a lease.
-    session.add_all([user, hospital, environment, lease])
+    session.add_all([user, hospital, environment, instance, lease])
     session.commit()
     return lease
 
@@ -123,7 +134,12 @@ def test_start_and_terminal_events_are_persisted_idempotently(
     setting = FileTransferSetting(id="global", kill_switch_enabled=False)
     session.add(setting)
     session.commit()
-    service = FileTransferService(session, transfer_root=tmp_path, host_free_bytes=30 * 1024**3)
+    service = FileTransferService(
+        session,
+        transfer_root=tmp_path,
+        volume_usage_ratio=0.10,
+        host_free_bytes=30 * 1024**3,
+    )
     record = service.start(
         lease=lease,
         operator_id=lease.user_id,
@@ -151,13 +167,65 @@ def test_start_and_terminal_events_are_persisted_idempotently(
     assert len(record.outbox_events) == 2
 
 
+def test_terminal_retains_caller_owned_lease_setting_lock_prefix(
+    session: Session, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lease = _lease(session, upload=True)
+    session.add(FileTransferSetting(id="global", kill_switch_enabled=False))
+    session.commit()
+    service = FileTransferService(
+        session,
+        transfer_root=tmp_path,
+        volume_usage_ratio=0.10,
+        host_free_bytes=30 * 1024**3,
+    )
+    record = service.start(
+        lease=lease,
+        operator_id=lease.user_id,
+        transfer_id="lock-plan-1",
+        direction=TransferDirection.UPLOAD,
+        extension="txt",
+        file_name_digest="a" * 64,
+    )
+    session.commit()
+
+    events: list[str] = []
+    original_lock = file_transfer_module.lock_transfer_start_resources
+    original_setting = FileTransferService._locked_setting
+
+    def lock_resources(*args: object, **kwargs: object):
+        events.append("lease")
+        return original_lock(*args, **kwargs)
+
+    def lock_setting(self: FileTransferService):
+        events.append("setting")
+        return original_setting(self)
+
+    monkeypatch.setattr(file_transfer_module, "lock_transfer_start_resources", lock_resources)
+    monkeypatch.setattr(FileTransferService, "_locked_setting", lock_setting)
+
+    service.terminal(
+        transfer_id=record.id,
+        status=TransferStatus.CANCELLED,
+        byte_count=0,
+        reason_code="TEST_CANCELLED",
+    )
+    assert events == ["lease", "setting"]
+    assert session.in_transaction()
+
+
 def test_start_accepts_opaque_filename_digest_from_gateway(
     session: Session, tmp_path: Path
 ) -> None:
     lease = _lease(session, upload=True)
     session.add(FileTransferSetting(id="global", kill_switch_enabled=False))
     session.commit()
-    service = FileTransferService(session, transfer_root=tmp_path, host_free_bytes=30 * 1024**3)
+    service = FileTransferService(
+        session,
+        transfer_root=tmp_path,
+        volume_usage_ratio=0.10,
+        host_free_bytes=30 * 1024**3,
+    )
 
     record = service.start(
         lease=lease,
@@ -177,7 +245,12 @@ def test_transfer_id_replay_requires_same_payload_and_distinct_ids_can_reuse_str
     lease = _lease(session, upload=True)
     session.add(FileTransferSetting(id="global", kill_switch_enabled=False))
     session.commit()
-    service = FileTransferService(session, transfer_root=tmp_path, host_free_bytes=30 * 1024**3)
+    service = FileTransferService(
+        session,
+        transfer_root=tmp_path,
+        volume_usage_ratio=0.10,
+        host_free_bytes=30 * 1024**3,
+    )
     first_id = "11111111-1111-4111-8111-111111111111"
     second_id = "22222222-2222-4222-8222-222222222222"
 
@@ -248,16 +321,14 @@ def test_transfer_id_replay_requires_same_payload_and_distinct_ids_can_reuse_str
         (second.id, "START"),
         (second.id, "COMPLETED"),
     }
-    assert {
-        item.payload["transfer_id"]
-        for item in outbox
-    } == {first_id, second_id}
+    assert {item.payload["transfer_id"] for item in outbox} == {first_id, second_id}
 
     records_by_business_id = {
         item.transfer_id: item
         for item in session.scalars(
-            select(FileTransferRecord)
-            .where(FileTransferRecord.transfer_id.in_((first_id, second_id)))
+            select(FileTransferRecord).where(
+                FileTransferRecord.transfer_id.in_((first_id, second_id))
+            )
         ).all()
     }
     assert set(records_by_business_id) == {first_id, second_id}
@@ -279,9 +350,7 @@ def test_transfer_id_replay_requires_same_payload_and_distinct_ids_can_reuse_str
         (second.id, "FILE_TRANSFER_COMPLETED"),
     }
     assert {
-        item.change_summary["transfer_id"]
-        for item in audit_rows
-        if item.change_summary is not None
+        item.change_summary["transfer_id"] for item in audit_rows if item.change_summary is not None
     } == {first_id, second_id}
     for business_id in (first_id, second_id):
         record = records_by_business_id[business_id]
@@ -289,9 +358,7 @@ def test_transfer_id_replay_requires_same_payload_and_distinct_ids_can_reuse_str
         assert record.transfer_id == business_id
         record_outbox = {item.event_kind: item for item in record.outbox_events}
         assert set(record_outbox) == {"START", "COMPLETED"}
-        assert {
-            item.payload["transfer_id"] for item in record_outbox.values()
-        } == {business_id}
+        assert {item.payload["transfer_id"] for item in record_outbox.values()} == {business_id}
         record_audit = [item for item in audit_rows if item.object_id == record.id]
         assert {item.action for item in record_audit} == {
             "FILE_TRANSFER_START",
@@ -310,7 +377,12 @@ def test_direction_and_kill_switch_are_fail_closed_without_touching_rdp(
     lease = _lease(session, upload=False, download=False)
     session.add(FileTransferSetting(id="global", kill_switch_enabled=True))
     session.commit()
-    service = FileTransferService(session, transfer_root=tmp_path, host_free_bytes=30 * 1024**3)
+    service = FileTransferService(
+        session,
+        transfer_root=tmp_path,
+        volume_usage_ratio=0.10,
+        host_free_bytes=30 * 1024**3,
+    )
     with pytest.raises(ValueError, match="GLOBAL_TRANSFER_DISABLED"):
         service.start(
             lease=lease,
@@ -344,7 +416,12 @@ def _started_transfer(session: Session, tmp_path: Path):
     lease = _lease(session, upload=True)
     session.add(FileTransferSetting(id="global", kill_switch_enabled=False))
     session.commit()
-    service = FileTransferService(session, transfer_root=tmp_path, host_free_bytes=30 * 1024**3)
+    service = FileTransferService(
+        session,
+        transfer_root=tmp_path,
+        volume_usage_ratio=0.10,
+        host_free_bytes=30 * 1024**3,
+    )
     record = service.start(
         lease=lease,
         operator_id=lease.user_id,
@@ -415,8 +492,7 @@ def test_outbox_expired_claim_is_recovered(session: Session, tmp_path: Path) -> 
         .values(
             status="IN_FLIGHT",
             lease_owner="crashed-worker",
-            lease_expires_at=datetime.now(timezone.utc).replace(tzinfo=None)
-            - timedelta(seconds=1),
+            lease_expires_at=datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=1),
         )
     )
     session.commit()

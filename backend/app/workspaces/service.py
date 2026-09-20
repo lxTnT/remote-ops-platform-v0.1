@@ -589,6 +589,8 @@ def acquire_lease_with_on_demand_refresh(
                     instance_id=instance_id,
                     actor_user_id=user_id,
                     provider=provider,
+                    trigger="ACQUIRE",
+                    service_actor="ACQUIRE",
                     timeout_seconds=min(
                         remaining_seconds,
                         settings.proxmox_timeout_seconds,
@@ -1777,6 +1779,8 @@ def _release_reuse_decision(
             instance_id=instance_id,
             actor_user_id=refresh_actor,
             provider=proxmox_provider,
+            trigger="RELEASE",
+            service_actor="RELEASE",
             timeout_seconds=min(
                 remaining_seconds,
                 effective_settings.proxmox_timeout_seconds,

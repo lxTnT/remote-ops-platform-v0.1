@@ -12,7 +12,6 @@ from sqlalchemy import func, select
 from app.auth.local import hash_password, normalize_username, validate_password
 from app.core.config import get_settings
 from app.db.models import (
-    FileTransferSetting,
     LocalCredential,
     User,
     UserIdentity,
@@ -22,10 +21,7 @@ from app.db.models import (
 )
 from app.db.session import SessionLocal
 from app.p2_003e_readiness import run_empty_mysql84_probe, run_readiness, run_readiness_gate
-from app.workspaces.file_transfer import (
-    GLOBAL_SETTING_ID,
-    FileTransferService,
-)
+from app.workspaces.file_transfer_admin import update_transfer_kill_switch
 
 
 def bootstrap_admin(username: str) -> int:
@@ -88,28 +84,14 @@ def set_file_transfer_kill_switch(enabled: bool) -> int:
     """
 
     try:
-        settings = get_settings()
-        with SessionLocal() as session:
-            setting = session.get(FileTransferSetting, GLOBAL_SETTING_ID)
-            if setting is None:
-                print("RESULT: FAIL")
-                print("REASON: file-transfer kill-switch state is unavailable")
-                return 1
-            service = FileTransferService(
-                session,
-                transfer_root=settings.file_transfer_directory_root,
-                volume_limit_ratio=settings.file_transfer_volume_limit_ratio,
-                host_min_free_bytes=settings.file_transfer_host_min_free_bytes,
-            )
-            cancelled = service.set_kill_switch(enabled=enabled)
-            session.commit()
+        result = update_transfer_kill_switch(enabled=enabled, actor_user_id=None, source_ip=None)
     except Exception:
         print("RESULT: FAIL")
         print("REASON: file-transfer kill-switch operation failed")
         return 1
     print("RESULT: PASS")
     print(f"KILL_SWITCH_ENABLED: {str(bool(enabled)).lower()}")
-    print(f"CANCELLED_COUNT: {cancelled}")
+    print(f"CANCELLED_COUNT: {result.cancelled_count}")
     return 0
 
 

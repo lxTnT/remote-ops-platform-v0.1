@@ -11,6 +11,9 @@ import {
 
 import {
   ApiError,
+  type AppliedSummaryQuery,
+  type AvailabilitySummary,
+  type AvailabilitySummaryState,
   type CurrentUser,
   type PlatformApi,
   type RemoteEnvironment,
@@ -23,6 +26,7 @@ import {
   type WorkspacePool,
   type WorkspaceReuseStatus,
   safeErrorMessage,
+  isAppliedSummaryQuery,
 } from '@/api/platform'
 import type { ApiFreshness } from '@/api/platform'
 import { formatApiDateTime, freshnessAgeMs } from '@/dateTime'
@@ -76,8 +80,15 @@ const freshness = ref<ApiFreshness | null>(null)
 const freshnessReceivedAt = ref<number | null>(null)
 const environmentNameFilter = ref('')
 const environmentStatusFilter = ref<RemoteEnvironmentStatus | ''>('')
+const environmentSummaryFilter = ref<AvailabilitySummaryState | ''>('')
 const appliedEnvironmentName = ref('')
 const appliedEnvironmentStatus = ref<RemoteEnvironmentStatus | ''>('')
+const appliedEnvironmentSummary = ref<AvailabilitySummaryState | ''>('')
+const summaryQuerySupport = ref<'unknown' | 'supported' | 'unsupported'>(
+  'unknown',
+)
+const confirmedSummaryQuery = ref<AppliedSummaryQuery | null>(null)
+const showingLegacyEnvironmentPage = ref(false)
 const environmentOffset = ref(0)
 const environmentTotal = ref(0)
 const environmentFetchedAt = ref<number | null>(null)
@@ -93,6 +104,11 @@ let environmentOptionLookupRevision = 0
 let instanceDialogGeneration = 0
 let activeInstanceDialogGeneration = 0
 let modalLifecycleGeneration = 0
+const AVAILABILITY_POLL_INTERVAL_MS = 15_000
+const AVAILABILITY_POLL_WINDOW_MS = 5 * 60_000
+const AVAILABILITY_POLL_MAX_ATTEMPTS = 20
+let availabilityPollStartedAt: number | null = null
+let availabilityPollAttempts = 0
 
 const environmentPageCount = computed(() =>
   Math.max(1, Math.ceil(environmentTotal.value / environmentPageSize)),
@@ -128,6 +144,8 @@ const environmentOptionLastOffset = computed(
     Math.max(0, environmentOptionPageCount.value - 1) *
     environmentOptionPageSize,
 )
+const displayedEnvironments = computed(() => environments.value)
+const displayedEnvironmentTotal = computed(() => environmentTotal.value)
 const listRefreshLabel = computed(() =>
   refreshingInstanceId.value
     ? '运行状态更新中…'
@@ -241,6 +259,20 @@ const resourceStatusCategoryLabels: Record<string, string> = {
   DISABLED: '已停用',
   UNKNOWN: '状态待确认',
 }
+const availabilitySummaryStateLabels: Record<AvailabilitySummaryState, string> =
+  {
+    DISABLED: '已停用',
+    CONFIGURATION_ERROR: '配置异常',
+    BUSY_OR_BLOCKED: '忙碌或受阻',
+    AVAILABLE: '已确认可用',
+    CHECK_FAILED: '检查失败',
+    PENDING_UPDATE: '待更新',
+    NOT_RUNNING: '确定不可用',
+  }
+const availabilitySummaryPollStates = new Set([
+  'PENDING_UPDATE',
+  'CHECK_FAILED',
+])
 const resourceReasonLabels: Record<string, string> = {
   HOSPITAL_NOT_AVAILABLE: '医院主数据不可用',
   ENVIRONMENT_NOT_ENABLED: '环境尚未启用',
@@ -275,6 +307,58 @@ function resourceReasonLabel(code: string | null | undefined): string {
   return code
     ? (resourceReasonLabels[code] ?? '状态待确认，请查看管理员诊断')
     : '检查通过'
+}
+
+function availabilitySummaryLabel(
+  summary: AvailabilitySummary | null | undefined,
+): string {
+  return summary
+    ? (availabilitySummaryStateLabels[summary.state] ?? '状态待确认')
+    : '状态待确认'
+}
+
+function availabilitySummaryDetail(
+  summary: AvailabilitySummary | null | undefined,
+): string {
+  if (!summary) return '状态待确认'
+  return `已确认 ${summary.capacity_confirmed_available}、待确认 ${summary.capacity_unknown}、不可用 ${summary.capacity_unavailable}`
+}
+
+const availabilitySummaryNeedsPolling = computed(
+  () =>
+    summaryQuerySupport.value !== 'unsupported' &&
+    environments.value.some((environment) =>
+      availabilitySummaryPollStates.has(
+        environment.availability_summary?.state ?? '',
+      ),
+    ),
+)
+
+function resetAvailabilityPollBudget(): void {
+  availabilityPollStartedAt = null
+  availabilityPollAttempts = 0
+}
+
+function availabilityPollBudgetAvailable(): boolean {
+  if (!availabilitySummaryNeedsPolling.value) {
+    resetAvailabilityPollBudget()
+    return false
+  }
+  if (availabilityPollStartedAt === null) {
+    availabilityPollStartedAt = Date.now()
+    availabilityPollAttempts = 0
+  }
+  return (
+    availabilityPollAttempts < AVAILABILITY_POLL_MAX_ATTEMPTS &&
+    Date.now() - availabilityPollStartedAt <= AVAILABILITY_POLL_WINDOW_MS
+  )
+}
+
+function beginAvailabilityPollAttempt(): boolean {
+  if (!availabilitySummaryNeedsPolling.value) return true
+  if (!availabilityPollBudgetAvailable()) return false
+  availabilityPollAttempts += 1
+  return true
 }
 
 function environmentStatusCategory(
@@ -830,9 +914,10 @@ function formatDate(value: string | null | undefined): string {
 
 async function load(
   force = false,
-  source: 'manual' | 'auto' = 'manual',
+  source: 'manual' | 'auto' | 'visible' = 'manual',
+  probeSummary = false,
+  correctPage = true,
 ): Promise<boolean> {
-  void source
   if (!isAdmin.value) {
     state.value = 'forbidden'
     return false
@@ -840,6 +925,22 @@ async function load(
   if (requestInFlight.value && !force) return false
   const requestRevision = mutationRevision
   const requestId = ++loadRevision
+  const isCurrentRequest = () =>
+    mounted &&
+    requestId === loadRevision &&
+    requestRevision === mutationRevision
+  const baseEnvironmentQuery = {
+    name: appliedEnvironmentName.value || undefined,
+    status: appliedEnvironmentStatus.value || undefined,
+    offset: environmentOffset.value,
+    limit: environmentPageSize,
+  }
+  const requestsSummary =
+    summaryQuerySupport.value !== 'unsupported' || probeSummary
+  const expectedSummaryQuery: AppliedSummaryQuery = {
+    summary_state: appliedEnvironmentSummary.value || null,
+    summary_sort: 'CAPACITY',
+  }
   activeLoadCount += 1
   requestInFlight.value = true
   state.value = state.value === 'ready' ? state.value : 'loading'
@@ -852,18 +953,45 @@ async function load(
     ) {
       throw new Error('资源管理接口尚未加载')
     }
-    const [poolItems, instanceItems, environmentItems] = await Promise.all([
+    const [poolItems, instanceItems, requestedItems] = await Promise.all([
       props.api.listWorkspacePools(),
       props.api.listAdminWorkspaceInstances({ limit: 100 }),
       props.api.listRemoteEnvironments({
-        name: appliedEnvironmentName.value || undefined,
-        status: appliedEnvironmentStatus.value || undefined,
-        offset: environmentOffset.value,
-        limit: environmentPageSize,
+        ...baseEnvironmentQuery,
+        ...(requestsSummary
+          ? {
+              summary_state: expectedSummaryQuery.summary_state || undefined,
+              summary_sort: 'CAPACITY' as const,
+            }
+          : {}),
       }),
     ])
-    if (requestId !== loadRevision || requestRevision !== mutationRevision) {
-      return false
+    if (!isCurrentRequest()) return false
+    let environmentItems = requestedItems
+    let nextOffset = baseEnvironmentQuery.offset
+    let nextSummaryQuery: AppliedSummaryQuery | null = null
+    if (requestsSummary) {
+      const applied = environmentItems.applied_summary_query
+      if (
+        isAppliedSummaryQuery(applied) &&
+        applied.summary_state === expectedSummaryQuery.summary_state &&
+        applied.summary_sort === expectedSummaryQuery.summary_sort
+      ) {
+        nextSummaryQuery = applied
+        summaryQuerySupport.value = 'supported'
+      } else {
+        summaryQuerySupport.value = 'unsupported'
+        confirmedSummaryQuery.value = null
+        showingLegacyEnvironmentPage.value = false
+        // One fallback, retaining every original filter. Start at page one so
+        // losing the advanced query cannot trigger another pagination retry.
+        nextOffset = 0
+        environmentItems = await props.api.listRemoteEnvironments({
+          ...baseEnvironmentQuery,
+          offset: nextOffset,
+        })
+        if (!isCurrentRequest()) return false
+      }
     }
     const nextTotal = environmentItems.total ?? environmentItems.length
     const nextPageCount = Math.max(
@@ -871,9 +999,10 @@ async function load(
       Math.ceil(nextTotal / environmentPageSize),
     )
     const nextLastOffset = Math.max(0, nextPageCount - 1) * environmentPageSize
-    if (environmentOffset.value > nextLastOffset) {
+    if (nextOffset > nextLastOffset) {
+      if (!correctPage) throw new Error('资源列表页码已变化，请重新刷新')
       environmentOffset.value = nextLastOffset
-      return load(true, source)
+      return load(true, source, false, false)
     }
     pools.value = poolItems
     instances.value = instanceItems
@@ -884,6 +1013,10 @@ async function load(
         .map((instance) => instance.dedicated_environment_id ?? '')
         .filter(Boolean),
     )
+    environmentOffset.value = nextOffset
+    confirmedSummaryQuery.value = nextSummaryQuery
+    showingLegacyEnvironmentPage.value = nextSummaryQuery === null
+    availabilityPollBudgetAvailable()
     environmentTotal.value = nextTotal
     environmentFetchedAt.value = Date.now()
     const nextFreshness =
@@ -898,9 +1031,7 @@ async function load(
     state.value = 'ready'
     return true
   } catch (error) {
-    if (requestId !== loadRevision || requestRevision !== mutationRevision) {
-      return false
-    }
+    if (!isCurrentRequest()) return false
     const hasVisibleData =
       pools.value.length > 0 ||
       instances.value.length > 0 ||
@@ -927,6 +1058,7 @@ async function load(
 async function applyEnvironmentFilters(): Promise<void> {
   appliedEnvironmentName.value = environmentNameFilter.value.trim()
   appliedEnvironmentStatus.value = environmentStatusFilter.value
+  appliedEnvironmentSummary.value = environmentSummaryFilter.value
   environmentOffset.value = 0
   if (await load(true)) polling.markFresh()
 }
@@ -934,6 +1066,7 @@ async function applyEnvironmentFilters(): Promise<void> {
 async function clearEnvironmentFilters(): Promise<void> {
   environmentNameFilter.value = ''
   environmentStatusFilter.value = ''
+  environmentSummaryFilter.value = ''
   await applyEnvironmentFilters()
 }
 
@@ -955,19 +1088,25 @@ const hasActiveResourceState = computed(() =>
 )
 
 const resourceIntervalMs = computed(() =>
-  instances.value.some((instance) => instance.status === 'IN_USE')
-    ? 15_000
-    : 5_000,
+  availabilitySummaryNeedsPolling.value
+    ? AVAILABILITY_POLL_INTERVAL_MS
+    : instances.value.some((instance) => instance.status === 'IN_USE')
+      ? 15_000
+      : 5_000,
 )
 
 const polling = createBoundedPolling({
   isActive: () =>
-    hasActiveResourceState.value &&
+    (hasActiveResourceState.value || availabilityPollBudgetAvailable()) &&
     !requestInFlight.value &&
     !poolSubmitting.value &&
     !instanceSubmitting.value,
   intervalMs: () => resourceIntervalMs.value,
-  refresh: async () => load(false, 'auto'),
+  refresh: async (source) => {
+    if (source === 'manual') resetAvailabilityPollBudget()
+    else if (!beginAvailabilityPollAttempt()) return false
+    return load(false, source, source === 'manual')
+  },
 })
 
 const freshnessIsStale = computed(() => {
@@ -1550,6 +1689,22 @@ onBeforeUnmount(() => {
       {{ errorMessage }}
     </p>
     <p
+      v-if="summaryQuerySupport === 'unsupported'"
+      class="notice"
+      role="status"
+      data-testid="resource-summary-query-unsupported"
+    >
+      当前后端不支持此筛选/排序，尚未应用。可用性摘要筛选和容量排序已停用；
+      <template v-if="showingLegacyEnvironmentPage"
+        >当前展示原有条件下的列表计数和顺序。</template
+      >
+      <template v-else-if="environmentFetchedAt !== null"
+        >保留上次成功列表，当前条件尚未应用。</template
+      >
+      <template v-else>当前条件下的列表尚未获取。</template>
+      可点击“刷新列表”重新检查支持情况。
+    </p>
+    <p
       v-if="freshness || freshnessIsStale"
       class="source-state freshness-status"
       data-testid="resource-freshness"
@@ -1590,7 +1745,9 @@ onBeforeUnmount(() => {
               检查清单由服务端统一评估；列表刷新只重读平台数据，运行状态须对精确实例执行更新。
             </p>
           </div>
-          <span class="source-state">共 {{ environmentTotal }} 个环境</span>
+          <span class="source-state"
+            >共 {{ displayedEnvironmentTotal }} 个环境</span
+          >
         </div>
         <div
           class="resource-filters"
@@ -1622,6 +1779,23 @@ onBeforeUnmount(() => {
               <option value="DISABLED">已停用</option>
             </select>
           </label>
+          <label class="filter-field" for="resource-summary-filter">
+            <span>可用性摘要</span>
+            <select
+              id="resource-summary-filter"
+              v-model="environmentSummaryFilter"
+              :disabled="summaryQuerySupport === 'unsupported'"
+            >
+              <option value="">全部摘要</option>
+              <option value="AVAILABLE">已确认可用</option>
+              <option value="PENDING_UPDATE">待更新</option>
+              <option value="CHECK_FAILED">检查失败</option>
+              <option value="NOT_RUNNING">确定不可用</option>
+              <option value="BUSY_OR_BLOCKED">忙碌或受阻</option>
+              <option value="CONFIGURATION_ERROR">配置异常</option>
+              <option value="DISABLED">已停用</option>
+            </select>
+          </label>
           <div class="filter-actions">
             <button
               class="primary-button compact-button"
@@ -1633,7 +1807,11 @@ onBeforeUnmount(() => {
             <button
               class="secondary-button compact-button"
               type="button"
-              :disabled="!environmentNameFilter && !environmentStatusFilter"
+              :disabled="
+                !environmentNameFilter &&
+                !environmentStatusFilter &&
+                !environmentSummaryFilter
+              "
               @click="clearEnvironmentFilters"
             >
               清除
@@ -1641,27 +1819,44 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <p
+          v-if="confirmedSummaryQuery"
+          class="source-state"
+          data-testid="resource-summary-query-applied"
+        >
+          容量排序已应用。
+          <template v-if="confirmedSummaryQuery.summary_state">
+            摘要筛选已应用：{{
+              availabilitySummaryStateLabels[
+                confirmedSummaryQuery.summary_state
+              ]
+            }}。
+          </template>
+        </p>
+        <p
           class="source-state resource-page-summary"
           data-testid="resource-page-summary"
         >
           当前页显示 {{ environmentPageStart }}–{{ environmentPageEnd }}，共
-          {{ environmentTotal }} 个结果；第 {{ environmentPageNumber }} /
+          {{ displayedEnvironmentTotal }} 个结果；第
+          {{ environmentPageNumber }} /
           {{ environmentPageCount }} 页。页面获取时间：{{
             formatLocalTime(environmentFetchedAt)
           }}
         </p>
         <StatePanel
-          v-if="!environments.length"
+          v-if="!displayedEnvironments.length"
           title="暂无远程环境"
           :message="
-            appliedEnvironmentName || appliedEnvironmentStatus
+            appliedEnvironmentName ||
+            appliedEnvironmentStatus ||
+            confirmedSummaryQuery?.summary_state
               ? '没有符合筛选条件的环境，请调整筛选后重试。'
               : '请先在医院详情中创建远程环境。'
           "
         />
         <div v-else class="resource-checklist-list">
           <article
-            v-for="environment in environments"
+            v-for="environment in displayedEnvironments"
             :key="environment.id"
             class="resource-checklist-card"
             data-testid="resource-card"
@@ -1697,26 +1892,33 @@ onBeforeUnmount(() => {
                       : 'status-configuring',
                 ]"
               >
-                {{ environmentStatusCategoryLabel(environment) }}
+                {{
+                  environment.availability_summary
+                    ? availabilitySummaryLabel(environment.availability_summary)
+                    : environmentStatusCategoryLabel(environment)
+                }}
               </span>
             </div>
             <p
               v-if="environment.requestable === false"
               class="muted resource-availability-hint"
             >
-              暂不可申请；{{ environmentPrimaryReason(environment) }}
+              暂不可申请；
+              {{ availabilitySummaryLabel(environment.availability_summary) }}；
+              {{ environmentPrimaryReason(environment) }}
             </p>
             <dl class="resource-summary-grid">
               <div>
-                <dt>可用成员</dt>
-                <dd>
-                  <span v-if="environment.evaluation">安全成员 </span>
+                <dt>可用性摘要</dt>
+                <dd
+                  :data-testid="
+                    environment.availability_summary
+                      ? 'availability-summary'
+                      : 'availability-summary-missing'
+                  "
+                >
                   {{
-                    environment.evaluation
-                      ? environment.evaluation.safe_member_count +
-                        '/' +
-                        environment.evaluation.member_count
-                      : '暂无检查数据'
+                    availabilitySummaryDetail(environment.availability_summary)
                   }}
                 </dd>
               </div>

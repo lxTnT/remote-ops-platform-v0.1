@@ -817,7 +817,9 @@ def test_disconnected_stale_snapshot_is_refreshed_before_new_launch(guacamole_db
     with guacamole_db() as session:
         refreshed = session.get(WorkspaceInstance, instance.id)
         assert refreshed is not None
-        assert refreshed.proxmox_last_synced_at == snapshot.collected_at
+        # Freshness is anchored to the DB reservation sample, not the
+        # provider's independent clock.
+        assert refreshed.proxmox_last_synced_at == refreshed.observation_started_at
         loaded_lease = session.get(WorkspaceLease, uuid.UUID(str(lease["id"])))
         assert loaded_lease is not None and loaded_lease.status == WorkspaceLeaseStatus.DISCONNECTED
 

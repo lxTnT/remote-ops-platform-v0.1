@@ -18,6 +18,7 @@ import re
 import secrets
 import shutil
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 from uuid import UUID, uuid4
@@ -32,6 +33,7 @@ from app.db.models import (
     FileTransferSetting,
     TransferDirection,
     TransferStatus,
+    WorkspaceInstance,
     WorkspaceLease,
     WorkspaceLeaseStatus,
 )
@@ -57,6 +59,41 @@ _WINDOWS_RESERVED_NAMES = {
     *(f"LPT{index}" for index in range(1, 10)),
 }
 _CONTROL_CHARS = frozenset(chr(index) for index in range(32)) | {chr(127)}
+
+
+def _utcnow_naive() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def lock_transfer_start_resources(
+    session: Session, lease_id: UUID
+) -> tuple[WorkspaceLease, WorkspaceInstance]:
+    """Lock and refresh the lease→instance admission boundary.
+
+    Transfer START is an activity fact, so it must serialize with release,
+    disconnect, expiry, and instance lifecycle writers before checking the
+    current state.  The caller may have an ORM object from an earlier
+    authorization read; ``populate_existing`` deliberately replaces that
+    snapshot while the rows are locked.
+    """
+
+    lease = session.scalar(
+        select(WorkspaceLease)
+        .where(WorkspaceLease.id == lease_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if lease is None:
+        raise ValueError("LEASE_TRANSFER_NOT_ACTIVE")
+    instance = session.scalar(
+        select(WorkspaceInstance)
+        .where(WorkspaceInstance.id == lease.workspace_instance_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if instance is None:
+        raise ValueError("WORKSPACE_INSTANCE_NOT_FOUND")
+    return lease, instance
 
 
 def new_lease_directory_name() -> str:
@@ -258,6 +295,7 @@ class FileTransferService:
             select(FileTransferSetting)
             .where(FileTransferSetting.id == GLOBAL_SETTING_ID)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if setting is None:
             raise ValueError("GLOBAL_TRANSFER_STATE_UNAVAILABLE")
@@ -269,6 +307,52 @@ class FileTransferService:
             raise ValueError("GLOBAL_TRANSFER_STATE_UNAVAILABLE")
         return setting
 
+    def _lock_active_transfer_resources(self) -> None:
+        """Lock every active transfer lease before taking the global setting.
+
+        A global cancellation must share START's lease→instance→setting
+        prefix.  Lease ids are sorted before locking so two global
+        cancellations cannot wait on the same set of leases in opposite
+        orders.  The active rows are re-read by ``cancel_active`` after the
+        setting fence is held; a START that races this initial read cannot
+        commit a new row while waiting on that fence.
+        """
+
+        lease_ids = self.session.scalars(
+            select(FileTransferRecord.lease_id)
+            .where(FileTransferRecord.status == TransferStatus.STARTED)
+            .order_by(FileTransferRecord.lease_id)
+        ).all()
+        for lease_id in sorted(set(lease_ids), key=lambda value: value.bytes):
+            lock_transfer_start_resources(self.session, lease_id)
+
+    def _lock_terminal_record(self, transfer_id: UUID) -> FileTransferRecord:
+        """Lock terminal facts in the lease→instance→setting→transfer order.
+
+        InnoDB checks the ``file_transfer_records.lease_id`` foreign key while
+        a terminal row is updated.  Discovering the parent lease first and
+        taking the same lease/instance/setting fence as START prevents a
+        terminal transaction from holding the child transfer row while START
+        holds the parent lease row.
+        """
+
+        lease_id = self.session.scalar(
+            select(FileTransferRecord.lease_id).where(FileTransferRecord.id == transfer_id)
+        )
+        if lease_id is None:
+            raise ValueError("TRANSFER_NOT_FOUND")
+        lock_transfer_start_resources(self.session, lease_id)
+        self._locked_setting()
+        record = self.session.scalar(
+            select(FileTransferRecord)
+            .where(FileTransferRecord.id == transfer_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if record is None:
+            raise ValueError("TRANSFER_NOT_FOUND")
+        return record
+
     def kill_switch_enabled(self) -> bool:
         return bool(self._setting().kill_switch_enabled)
 
@@ -279,8 +363,12 @@ class FileTransferService:
         actor_user_id: UUID | None = None,
         source_ip: str | None = None,
     ) -> int:
-        # The global setting row is always the first lock in this service.
-        # ``cancel_active`` then locks transfer records, matching ``start``.
+        # Global cancellation follows the same lease→instance→setting
+        # prefix as START.  Pre-locking every currently active lease before
+        # the global row prevents setting→lease waits while preserving the
+        # committed setting fence for a racing START.
+        if enabled:
+            self._lock_active_transfer_resources()
         setting = self._locked_setting()
         current_version = int(setting.state_version)
         setting.kill_switch_enabled = bool(enabled)
@@ -414,10 +502,15 @@ class FileTransferService:
     ) -> FileTransferRecord:
         """Persist START before the caller forwards any file bytes."""
 
-        # Hold the global row lock for the whole admission transaction.  The
-        # administrator kill switch takes this same lock before it locks
-        # transfer records, so either ordering is safe and no START can
-        # escape after a committed global disable.
+        # A protocol START is serialized with lease release, disconnect, and
+        # instance lifecycle writers before any admission predicate is read.
+        # The API performs the same fence after its initial launch lookup;
+        # keeping it here protects direct service callers as well.
+        lease, _instance = lock_transfer_start_resources(self.session, lease.id)
+        # Hold the global row lock for the whole admission transaction after
+        # the lease→instance fence.  The administrator kill switch takes the
+        # same global→transfer suffix, so no START can escape after a
+        # committed global disable.
         setting = self._locked_setting()
         try:
             direction = TransferDirection(direction)
@@ -430,6 +523,8 @@ class FileTransferService:
             WorkspaceLeaseStatus.IN_USE,
             WorkspaceLeaseStatus.DISCONNECTED,
         }:
+            raise ValueError("LEASE_TRANSFER_NOT_ACTIVE")
+        if lease.expected_end_at <= _utcnow_naive():
             raise ValueError("LEASE_TRANSFER_NOT_ACTIVE")
         file_name_digest = self._validate_start_inputs(
             lease=lease,
@@ -445,6 +540,7 @@ class FileTransferService:
             select(FileTransferRecord)
             .where(FileTransferRecord.transfer_id == transfer_id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if existing is not None:
             if (
@@ -511,11 +607,7 @@ class FileTransferService:
             raise ValueError("TRANSFER_TERMINAL_STATUS_INVALID")
         if byte_count < 0 or len(reason_code) > 64 or not reason_code:
             raise ValueError("TRANSFER_TERMINAL_INPUT_INVALID")
-        record = self.session.scalar(
-            select(FileTransferRecord).where(FileTransferRecord.id == transfer_id).with_for_update()
-        )
-        if record is None:
-            raise ValueError("TRANSFER_NOT_FOUND")
+        record = self._lock_terminal_record(transfer_id)
         if record.status != TransferStatus.STARTED:
             return record
         record.status = status
@@ -537,26 +629,37 @@ class FileTransferService:
         byte_count: int,
         reason_code: str,
     ) -> FileTransferRecord:
-        record = self.session.scalar(
-            select(FileTransferRecord)
-            .where(FileTransferRecord.transfer_id == transfer_id)
-            .with_for_update()
+        record_id = self.session.scalar(
+            select(FileTransferRecord.id).where(FileTransferRecord.transfer_id == transfer_id)
         )
-        if record is None:
+        if record_id is None:
             raise ValueError("TRANSFER_NOT_FOUND")
         return self.terminal(
-            transfer_id=record.id,
+            transfer_id=record_id,
             status=status,
             byte_count=byte_count,
             reason_code=reason_code,
         )
+
+    def _cancel_already_locked(self, records: list[FileTransferRecord]) -> int:
+        """Controller-only mutation of its fully validated L/I/S/T locked set.
+
+        No SELECT, lock acquisition, flush or transaction ownership here.
+        The controller validates the entire set before invoking this method.
+        """
+        for record in records:
+            record.status = TransferStatus.CANCELLED
+            record.reason_code = "GLOBAL_TRANSFER_DISABLED"
+            record.finished_at = _utcnow_naive()
+            self._append_event(record, "CANCELLED", "GLOBAL_TRANSFER_DISABLED")
+        return len(records)
 
     def cancel_active(self, *, reason_code: str = "TRANSFER_CANCELLED") -> int:
         records = list(
             self.session.scalars(
                 select(FileTransferRecord)
                 .where(FileTransferRecord.status == TransferStatus.STARTED)
-                .with_for_update()
+                .order_by(FileTransferRecord.id)
             ).all()
         )
         for record in records:
@@ -578,7 +681,7 @@ class FileTransferService:
                     FileTransferRecord.lease_id == lease_id,
                     FileTransferRecord.status == TransferStatus.STARTED,
                 )
-                .with_for_update()
+                .order_by(FileTransferRecord.id)
             ).all()
         )
         for record in records:
@@ -696,6 +799,16 @@ def cancel_lease_transfers(
     ).cancel_lease_active(lease_id, reason_code=reason_code)
 
 
+def is_mysql_deadlock(error: BaseException) -> bool:
+    """Return true only for MySQL's deadlock victim error (1213)."""
+
+    original = getattr(error, "orig", None)
+    args = getattr(original, "args", None)
+    if not args:
+        return False
+    return str(args[0]) == "1213"
+
+
 __all__ = [
     "DRIVE_NAME",
     "GLOBAL_SETTING_ID",
@@ -709,9 +822,11 @@ __all__ = [
     "cancel_lease_transfers",
     "derive_policy_label",
     "lease_directory_path",
+    "lock_transfer_start_resources",
     "new_lease_directory_name",
     "opaque_file_name_digest",
     "prepare_lease_directory",
     "policy_path_for_lease",
     "validate_transfer_path",
+    "is_mysql_deadlock",
 ]

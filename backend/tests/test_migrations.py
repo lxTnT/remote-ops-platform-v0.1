@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, inspect, text
 
 from alembic import command
@@ -24,6 +25,8 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
     monkeypatch.setenv("APP_DATABASE_URL", database_url)
     get_settings.cache_clear()
     config = _alembic_config(database_url)
+
+    assert ScriptDirectory.from_config(config).get_heads() == ["20260912_0022"]
 
     command.upgrade(config, "head")
     engine = create_engine(database_url)
@@ -53,6 +56,7 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
             "file_transfer_settings",
             "file_transfer_records",
             "file_transfer_outbox",
+            "proxmox_refresh_control",
         } <= tables
         assert inspect(engine).get_foreign_keys("workspace_lease_release_retries") == []
         assert not WorkspaceLeaseReleaseRetry.__table__.foreign_keys
@@ -65,6 +69,11 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
             "proxmox_last_synced_at",
             "proxmox_last_error_at",
             "proxmox_last_error_code",
+            "observation_generation",
+            "observation_applied_generation",
+            "observation_settled_generation",
+            "observation_binding_revision",
+            "proxmox_refresh_next_attempt_at",
         } <= workspace_columns
         lease_columns = {
             column["name"] for column in inspect(engine).get_columns("workspace_leases")
@@ -104,12 +113,16 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "20260901_0021"
+                == "20260912_0022"
             )
     finally:
         engine.dispose()
 
-    command.downgrade(config, "base")
+    # This empty disposable database intentionally exercises destructive DDL;
+    # the normal application rollback keeps additive FE-012-20 columns.
+    with monkeypatch.context() as ddl_window:
+        ddl_window.setenv("FE012_20_ALLOW_DESTRUCTIVE_DOWNGRADE", "1")
+        command.downgrade(config, "base")
     engine = create_engine(database_url)
     try:
         assert set(inspect(engine).get_table_names()) == {
@@ -131,6 +144,52 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
             "guacamole_revoke_outbox",
             "p2_003e_readiness_gates",
         } <= set(inspect(engine).get_table_names())
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("in_flight", [False, True, "partial_pending"])
+def test_fe01220_rejected_downgrade_keeps_schema_and_revision(
+    tmp_path, monkeypatch, in_flight
+) -> None:
+    database_url = f"sqlite:///{(tmp_path / 'fe01220-retention.db').as_posix()}"
+    monkeypatch.setenv("APP_DATABASE_URL", database_url)
+    monkeypatch.delenv("FE012_20_ALLOW_DESTRUCTIVE_DOWNGRADE", raising=False)
+    get_settings.cache_clear()
+    config = _alembic_config(database_url)
+    engine = create_engine(database_url)
+    try:
+        command.upgrade(config, "head")
+        if in_flight:
+            monkeypatch.setenv("FE012_20_ALLOW_DESTRUCTIVE_DOWNGRADE", "1")
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        "UPDATE proxmox_refresh_control SET pending_generation=1 WHERE id=1"
+                        if in_flight is True
+                        else "UPDATE proxmox_refresh_control "
+                        "SET pending_owner_hash='incomplete' WHERE id=1"
+                    )
+                )
+        with pytest.raises(RuntimeError, match="downgrade"):
+            command.downgrade(config, "20260901_0021")
+        with engine.connect() as connection:
+            assert (
+                connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "20260912_0022"
+            )
+            if in_flight is True:
+                assert (
+                    connection.execute(
+                        text("SELECT pending_generation FROM proxmox_refresh_control WHERE id=1")
+                    ).scalar_one()
+                    == 1
+                )
+        assert "observation_settled_generation" in {
+            column["name"] for column in inspect(engine).get_columns("workspace_instances")
+        }
+        assert "proxmox_refresh_control" in inspect(engine).get_table_names()
     finally:
         engine.dispose()
         get_settings.cache_clear()
@@ -189,7 +248,9 @@ def test_fe009a_downgrade_and_reupgrade_retains_release_fence_data(tmp_path, mon
             {"id": outbox_id, "lease_id": lease_id},
         )
 
-    command.downgrade(config, "20260814_0016")
+    with monkeypatch.context() as destructive_window:
+        destructive_window.setenv("FE012_20_ALLOW_DESTRUCTIVE_DOWNGRADE", "1")
+        command.downgrade(config, "20260814_0016")
     engine = create_engine(database_url)
     try:
         lease_columns = {
@@ -244,7 +305,7 @@ def test_fe009a_downgrade_and_reupgrade_retains_release_fence_data(tmp_path, mon
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "20260901_0021"
+                == "20260912_0022"
             )
             assert connection.execute(
                 text(
@@ -354,7 +415,7 @@ def test_fe009a_migration_only_fences_provable_current_release_rows(tmp_path, mo
     os.getenv("RUN_MYSQL_RUNTIME_TESTS") != "1",
     reason="live MySQL migration probes are enabled only by ubuntu-validate.sh",
 )
-def test_upgrade_downgrade_and_reupgrade_on_live_mysql() -> None:
+def test_upgrade_downgrade_and_reupgrade_on_live_mysql(monkeypatch) -> None:
     """Keep the MySQL 8.4 FK/index downgrade path covered.
 
     SQLite allows an index that backs a foreign key to be dropped directly;
@@ -377,7 +438,9 @@ def test_upgrade_downgrade_and_reupgrade_on_live_mysql() -> None:
 
     config = _alembic_config(database_url)
     command.upgrade(config, "head")
-    command.downgrade(config, "base")
+    with monkeypatch.context() as ddl_window:
+        ddl_window.setenv("FE012_20_ALLOW_DESTRUCTIVE_DOWNGRADE", "1")
+        command.downgrade(config, "base")
     command.upgrade(config, "head")
 
     engine = create_engine(database_url)
@@ -385,7 +448,7 @@ def test_upgrade_downgrade_and_reupgrade_on_live_mysql() -> None:
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "20260901_0021"
+                == "20260912_0022"
             )
     finally:
         engine.dispose()

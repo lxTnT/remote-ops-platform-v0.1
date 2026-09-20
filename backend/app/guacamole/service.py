@@ -364,6 +364,8 @@ def _refresh_disconnected_instance_if_needed(
             instance_id=instance.id,
             actor_user_id=user_id,
             provider=provider,
+            trigger="GUACAMOLE",
+            service_actor="GUACAMOLE",
             timeout_seconds=settings.proxmox_timeout_seconds,
             source_ip=source_ip,
         )
@@ -740,6 +742,26 @@ def _execute_provider_launch(
         or (persisted is not None and persisted.expires_at <= _now())
         or (lease_state is not None and lease_state.expected_end_at <= _now())
     )
+    if should_revoke:
+        # Provider I/O ran outside all database locks.  Reacquire the common
+        # lease -> instance order before writing the compensating revoke so a
+        # release/slot transition cannot race this post-launch cleanup.
+        lease_state = _locked_lease(session, lease.id)
+        lease = lease_state
+        persisted = session.get(GuacamoleLaunchIntent, intent.id)
+        should_revoke = (
+            persisted is None
+            or lease_state.status
+            in {
+                WorkspaceLeaseStatus.RELEASING,
+                WorkspaceLeaseStatus.RELEASED,
+                WorkspaceLeaseStatus.FORCE_RELEASED,
+                WorkspaceLeaseStatus.EXPIRED,
+            }
+            or persisted.status == GuacamoleLaunchIntentStatus.EXPIRED
+            or persisted.expires_at <= _now()
+            or lease_state.expected_end_at <= _now()
+        )
     if should_revoke:
         expired_by_lease = lease_state is not None and lease_state.expected_end_at <= _now()
         if persisted is not None:
@@ -1441,12 +1463,12 @@ def record_disconnect_event(
 
     actor_user_id: UUID | None = None
     try:
+        lease = _locked_lease(session, lease_id)
         remote_session = session.scalar(
             select(RemoteSession)
             .where(RemoteSession.guacamole_session_id == guacamole_session_id)
             .with_for_update()
         )
-        lease = _locked_lease(session, lease_id)
         if remote_session is None:
             revoke_queued = session.scalar(
                 select(GuacamoleRevokeOutbox.id)

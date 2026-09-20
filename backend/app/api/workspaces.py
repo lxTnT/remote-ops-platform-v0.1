@@ -50,7 +50,7 @@ from app.guacamole.service import (
     resolve_transfer_launch_context,
 )
 from app.proxmox.provider import ProxmoxProvider
-from app.proxmox.service import refresh_workspace_instance
+from app.proxmox.service import invalidate_observation_binding, refresh_workspace_instance
 from app.workspaces.file_transfer import (
     DRIVE_NAME,
     GLOBAL_SETTING_ID,
@@ -1227,9 +1227,7 @@ def get_workspace_instance(
     return _instance_response(instance)
 
 
-@router.post(
-    "/workspace-instances", response_model=WorkspaceInstanceAdminResponse, status_code=201
-)
+@router.post("/workspace-instances", response_model=WorkspaceInstanceAdminResponse, status_code=201)
 def create_workspace_instance(
     payload: WorkspaceInstanceCreate, request: Request, session: DBSession, admin: AdminUser
 ) -> WorkspaceInstanceAdminResponse:
@@ -1267,9 +1265,7 @@ def create_workspace_instance(
     return serialize_workspace_instance_admin(session, instance)
 
 
-@router.patch(
-    "/workspace-instances/{instance_id}", response_model=WorkspaceInstanceAdminResponse
-)
+@router.patch("/workspace-instances/{instance_id}", response_model=WorkspaceInstanceAdminResponse)
 def update_workspace_instance(
     payload: WorkspaceInstancePatch,
     instance_id: Annotated[UUID, Path()],
@@ -1313,8 +1309,24 @@ def update_workspace_instance(
     assignment_changed = (
         pool_id != instance.pool_id or environment_id != instance.dedicated_environment_id
     )
+    observation_binding_fields = {
+        "pool_id",
+        "dedicated_environment_id",
+        "proxmox_node",
+        "proxmox_vm_id",
+        "vm_name",
+        "vm_ip",
+        "guacamole_connection_id",
+        "compatibility_key",
+    }
+    binding_changed = any(
+        key in observation_binding_fields and getattr(instance, key) != value
+        for key, value in updates.items()
+    )
     for key, value in updates.items():
         setattr(instance, key, value)
+    if binding_changed:
+        invalidate_observation_binding(instance)
     if assignment_changed or "compatibility_key" in updates:
         instance.reuse_status = (
             WorkspaceReuseStatus.CLEANUP_REQUIRED
@@ -1446,9 +1458,8 @@ def list_my_leases(
             "ended_from must not be later than ended_to",
             status_code=422,
         )
-    if (
-        (ended_from is not None and ended_from < MYSQL_DATETIME_MIN_DATE)
-        or (ended_to is not None and ended_to < MYSQL_DATETIME_MIN_DATE)
+    if (ended_from is not None and ended_from < MYSQL_DATETIME_MIN_DATE) or (
+        ended_to is not None and ended_to < MYSQL_DATETIME_MIN_DATE
     ):
         raise AppError(
             "INVALID_LEASE_FILTER",
@@ -1694,9 +1705,7 @@ def guacamole_authorize(
         # A missing singleton is a fail-closed response for the extension.  A
         # fully migrated database always has the explicit global row.
         file_transfer_kill_switch_enabled=(
-            bool(
-                (session.get(FileTransferSetting, GLOBAL_SETTING_ID)).kill_switch_enabled
-            )
+            bool((session.get(FileTransferSetting, GLOBAL_SETTING_ID)).kill_switch_enabled)
             if session.get(FileTransferSetting, GLOBAL_SETTING_ID) is not None
             else True
         ),

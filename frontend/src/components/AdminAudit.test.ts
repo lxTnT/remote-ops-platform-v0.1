@@ -115,6 +115,62 @@ describe('AdminAudit', () => {
     expect(wrapper.text()).toContain('UNLISTED_OBJECT')
   })
 
+  it('shows discarded observations as neutral and keeps the fixed raw result', async () => {
+    const listAdminAuditLogs = vi.fn().mockResolvedValue({
+      items: [
+        {
+          id: 'audit-redacted-success',
+          actor_user_id: null,
+          actor_name: null,
+          action: 'PROXMOX_STATUS_REFRESHED',
+          object_type: 'REMOTE_ENVIRONMENT',
+          object_id: 'environment-redacted-success',
+          result: 'SUCCESS',
+          occurred_at: '2026-08-11T00:00:00Z',
+        },
+        {
+          id: 'audit-redacted-failure',
+          actor_user_id: null,
+          actor_name: null,
+          action: 'PROXMOX_STATUS_REFRESH_FAILED',
+          object_type: 'REMOTE_ENVIRONMENT',
+          object_id: 'environment-redacted-failure',
+          result: 'FAILURE',
+          occurred_at: '2026-08-11T00:00:01Z',
+        },
+        {
+          id: 'audit-redacted-discarded',
+          actor_user_id: null,
+          actor_name: null,
+          action: 'PROXMOX_STATUS_REFRESHED',
+          object_type: 'REMOTE_ENVIRONMENT',
+          object_id: 'environment-redacted-discarded',
+          result: 'DISCARDED',
+          occurred_at: '2026-08-11T00:00:02Z',
+        },
+      ],
+      offset: 0,
+      limit: 20,
+      total: 3,
+    })
+    const wrapper = mount(AdminAudit, {
+      props: { api: apiWith(listAdminAuditLogs), user: admin },
+    })
+    await flushPromises()
+
+    const rows = wrapper.findAll('tbody tr')
+    expect(rows).toHaveLength(3)
+    expect(rows[0].find('.audit-success').text()).toBe('成功')
+    expect(rows[1].find('.audit-failure').text()).toBe('失败')
+    const discardedCell = rows[2].find('td:last-child')
+    expect(discardedCell.text()).toContain('未采用')
+    expect(discardedCell.text()).toContain('DISCARDED')
+    expect(discardedCell.find('.audit-discarded').exists()).toBe(true)
+    expect(discardedCell.find('.audit-success, .audit-failure').exists()).toBe(
+      false,
+    )
+  })
+
   it('submits actor and object id filters without displaying raw request data', async () => {
     const listAdminAuditLogs = vi.fn().mockResolvedValue({
       items: [],

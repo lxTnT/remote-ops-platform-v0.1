@@ -38,7 +38,9 @@ from app.db.models import (
     WorkspacePolicy,
     WorkspacePool,
 )
+from app.proxmox.service import invalidate_observation_binding
 from app.workspaces.resource_evaluator import (
+    AvailabilitySummary,
     RemoteEnvironmentEvaluation,
     ResourceComputedState,
     evaluate_remote_environment,
@@ -49,6 +51,16 @@ router = APIRouter(prefix="/api/v1", tags=["remote-environments"])
 DBSession = Annotated[Session, Depends(get_db)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
 AdminUser = Annotated[User, Depends(require_admin)]
+AvailabilitySummaryState = Literal[
+    "DISABLED",
+    "CONFIGURATION_ERROR",
+    "BUSY_OR_BLOCKED",
+    "AVAILABLE",
+    "CHECK_FAILED",
+    "PENDING_UPDATE",
+    "NOT_RUNNING",
+]
+AvailabilitySummarySort = Literal["CAPACITY"]
 
 
 class ResourceCheckResponse(BaseModel):
@@ -78,6 +90,24 @@ class RemoteEnvironmentEvaluationResponse(BaseModel):
     members: list[ResourceMemberEvaluationResponse]
     member_count: int
     safe_member_count: int
+
+
+class AvailabilitySummaryResponse(BaseModel):
+    """Additive, observation-aware summary; legacy evaluation fields stay intact."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal[1] = 1
+    state: str
+    observation_state: str
+    reason_codes: list[str]
+    capacity_confirmed_available: int
+    capacity_unknown: int
+    capacity_unavailable: int
+    capacity_total: int
+    capacity_state: str
+    last_success_at: datetime | None
+    last_attempt_at: datetime | None
 
 
 class WorkspaceOccupancyResponse(ApiModel):
@@ -123,6 +153,16 @@ class RemoteEnvironmentResponse(BaseModel):
     freshness: ApiFreshness
     evaluation: RemoteEnvironmentEvaluationResponse | None = None
     occupancy: WorkspaceOccupancyResponse | None = None
+    availability_summary: AvailabilitySummaryResponse | None = None
+
+
+class AppliedSummaryQueryResponse(BaseModel):
+    """Echo the validated server-side summary query applied to this page."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    summary_state: AvailabilitySummaryState | None
+    summary_sort: AvailabilitySummarySort | None
 
 
 class RemoteEnvironmentListResponse(ApiModel):
@@ -138,6 +178,7 @@ class RemoteEnvironmentListResponse(ApiModel):
     total: int
     offset: int
     limit: int
+    applied_summary_query: AppliedSummaryQueryResponse | None = None
 
 
 class RemoteEnvironmentOptionResponse(ApiModel):
@@ -251,9 +292,7 @@ def _evaluation_response(
             ResourceMemberEvaluationResponse(
                 instance_id=member.instance_id,
                 workspace_name=(
-                    workspace_names.get(member.instance_id)
-                    if workspace_names is not None
-                    else None
+                    workspace_names.get(member.instance_id) if workspace_names is not None else None
                 ),
                 safe=member.safe,
                 reason_codes=list(member.reason_codes),
@@ -286,6 +325,37 @@ def _availability_message(error_code: str | None) -> str | None:
     )
 
 
+def _availability_summary_response(
+    summary: AvailabilitySummary | None,
+) -> AvailabilitySummaryResponse:
+    if summary is None:
+        return AvailabilitySummaryResponse(
+            state="PENDING_UPDATE",
+            observation_state="PENDING_UPDATE",
+            reason_codes=[],
+            capacity_confirmed_available=0,
+            capacity_unknown=0,
+            capacity_unavailable=0,
+            capacity_total=0,
+            capacity_state="UNKNOWN",
+            last_success_at=None,
+            last_attempt_at=None,
+        )
+    return AvailabilitySummaryResponse(
+        schema_version=summary.schema_version,
+        state=summary.state,
+        observation_state=summary.observation_state,
+        reason_codes=list(summary.reason_codes),
+        capacity_confirmed_available=summary.capacity_confirmed_available,
+        capacity_unknown=summary.capacity_unknown,
+        capacity_unavailable=summary.capacity_unavailable,
+        capacity_total=summary.capacity_total,
+        capacity_state=summary.capacity_state,
+        last_success_at=summary.last_success_at,
+        last_attempt_at=summary.last_attempt_at,
+    )
+
+
 CURRENT_OCCUPANCY_STATUSES = (
     WorkspaceLeaseStatus.LEASED,
     WorkspaceLeaseStatus.IN_USE,
@@ -293,9 +363,7 @@ CURRENT_OCCUPANCY_STATUSES = (
     WorkspaceLeaseStatus.RELEASING,
 )
 KNOWN_LEASE_STATUS_VALUES = frozenset(status.value for status in WorkspaceLeaseStatus)
-CURRENT_OCCUPANCY_STATUS_VALUES = frozenset(
-    status.value for status in CURRENT_OCCUPANCY_STATUSES
-)
+CURRENT_OCCUPANCY_STATUS_VALUES = frozenset(status.value for status in CURRENT_OCCUPANCY_STATUSES)
 OCCUPANCY_PHASES = {
     WorkspaceLeaseStatus.LEASED: "已分配",
     WorkspaceLeaseStatus.IN_USE: "连接中",
@@ -381,9 +449,7 @@ def build_occupancy_summaries(
         evaluation = evaluations.get(environment.id)
         environment_rows = by_environment.get(environment.id, [])
         non_current_rows = [
-            row
-            for row in environment_rows
-            if row["status"] not in CURRENT_OCCUPANCY_STATUS_VALUES
+            row for row in environment_rows if row["status"] not in CURRENT_OCCUPANCY_STATUS_VALUES
         ]
         if non_current_rows:
             result[environment.id] = WorkspaceOccupancyResponse(
@@ -447,9 +513,7 @@ def _workspace_names_for_evaluations(
     evaluations: dict[UUID, RemoteEnvironmentEvaluation],
 ) -> dict[UUID, str | None]:
     instance_ids = {
-        member.instance_id
-        for evaluation in evaluations.values()
-        for member in evaluation.members
+        member.instance_id for evaluation in evaluations.values() for member in evaluation.members
     }
     if not instance_ids:
         return {}
@@ -459,8 +523,7 @@ def _workspace_names_for_evaluations(
         )
     ).all()
     return {
-        instance_id: (name.strip() if name and name.strip() else None)
-        for instance_id, name in rows
+        instance_id: (name.strip() if name and name.strip() else None) for instance_id, name in rows
     }
 
 
@@ -525,7 +588,8 @@ def remote_environment_response(
         # resource list distinguishes cleanup/reuse work from bad config.
         status_category = "REUSE_PENDING"
     elif any(
-        reason in {
+        reason
+        in {
             "INSTANCE_PROXMOX_STALE",
             "INSTANCE_PROXMOX_ERROR",
             "INSTANCE_PROXMOX_NOT_RUNNING",
@@ -537,10 +601,7 @@ def remote_environment_response(
         status_category = "UNKNOWN"
     elif occupancy is not None and (
         occupancy.state in {"OCCUPIED", "RELEASING"}
-        or (
-            occupancy.state == "CAPACITY"
-            and occupancy.capacity_available == 0
-        )
+        or (occupancy.state == "CAPACITY" and occupancy.capacity_available == 0)
     ):
         status_category = "OCCUPIED"
     elif requestable:
@@ -574,6 +635,9 @@ def remote_environment_response(
             else None
         ),
         occupancy=occupancy,
+        availability_summary=_availability_summary_response(
+            evaluation.availability_summary if evaluation is not None else None
+        ),
     )
 
 
@@ -625,6 +689,52 @@ def _validate_workspace_assignment(
     if pool is None or not pool.enabled:
         raise AppError("WORKSPACE_POOL_INVALID", "Workspace pool is unavailable", status_code=422)
     return pool
+
+
+def _lock_assignment_instances(
+    session: Session,
+    *,
+    environment_id: UUID,
+    old_policy: WorkspacePolicy,
+    old_pool_id: UUID | None,
+    new_policy: WorkspacePolicy,
+    new_pool_id: UUID | None,
+) -> list[WorkspaceInstance]:
+    """Lock old/new assignment rows in the environment→pool→instance order."""
+
+    pool_ids = tuple(
+        sorted(
+            {pool_id for pool_id in (old_pool_id, new_pool_id) if pool_id is not None},
+            key=str,
+        )
+    )
+    if pool_ids:
+        session.scalars(
+            select(WorkspacePool)
+            .where(WorkspacePool.id.in_(pool_ids))
+            .order_by(WorkspacePool.id)
+            .with_for_update()
+        ).all()
+
+    member_filters = []
+    if old_policy == WorkspacePolicy.DEDICATED:
+        member_filters.append(WorkspaceInstance.dedicated_environment_id == environment_id)
+    elif old_pool_id is not None:
+        member_filters.append(WorkspaceInstance.pool_id == old_pool_id)
+    if new_policy == WorkspacePolicy.DEDICATED:
+        member_filters.append(WorkspaceInstance.dedicated_environment_id == environment_id)
+    elif new_pool_id is not None:
+        member_filters.append(WorkspaceInstance.pool_id == new_pool_id)
+    if not member_filters:
+        return []
+    return list(
+        session.scalars(
+            select(WorkspaceInstance)
+            .where(or_(*member_filters))
+            .order_by(WorkspaceInstance.id)
+            .with_for_update()
+        ).all()
+    )
 
 
 def _check_name_conflict(
@@ -681,6 +791,8 @@ def list_remote_environments(
     hospital_id: UUID | None = None,
     status: RemoteEnvironmentStatus | None = None,
     name: str | None = Query(default=None, max_length=255),
+    summary_state: AvailabilitySummaryState | None = None,
+    summary_sort: AvailabilitySummarySort | None = None,
     offset: int = Query(default=0, ge=0, le=100_000),
     limit: int = Query(default=50, ge=1, le=100),
     include_freshness: bool = Query(default=False, include_in_schema=False),
@@ -722,17 +834,45 @@ def list_remote_environments(
     normalized_name = name.strip() if name else ""
     if normalized_name:
         query = query.where(RemoteEnvironment.name.ilike(f"%{normalized_name}%"))
+    summary_query = summary_state is not None or summary_sort is not None
     total = (
         int(session.scalar(select(func.count()).select_from(query.subquery())) or 0)
-        if include_freshness
+        if include_freshness and not summary_query
         else None
     )
-    environments = session.scalars(
-        query.order_by(RemoteEnvironment.name, RemoteEnvironment.id).offset(offset).limit(limit)
-    ).all()
+    query = query.order_by(RemoteEnvironment.name, RemoteEnvironment.id)
+    if not summary_query:
+        query = query.offset(offset).limit(limit)
+    environments = list(session.scalars(query).all())
     evaluations = evaluate_remote_environments(
         session, [environment.id for environment in environments]
     )
+    if summary_query:
+        # Evaluate the complete visible candidate set in batched DB reads.
+        # Filtering, ordering, total and pagination must share this same set;
+        # neither this path nor the legacy page-only path invokes a provider.
+        summaries = {
+            environment_id: _availability_summary_response(evaluation.availability_summary)
+            for environment_id, evaluation in evaluations.items()
+        }
+        if summary_state is not None:
+            environments = [
+                environment
+                for environment in environments
+                if summaries[environment.id].state == summary_state
+            ]
+        if summary_sort == "CAPACITY":
+            environments.sort(
+                key=lambda environment: (
+                    -summaries[environment.id].capacity_confirmed_available,
+                    summaries[environment.id].capacity_unknown,
+                    environment.id.int,
+                )
+            )
+        total = len(environments)
+        environments = environments[offset : offset + limit]
+        # Occupancy and member-name response work stays bounded to the page.
+        evaluations = {environment.id: evaluations[environment.id] for environment in environments}
     occupancies = build_occupancy_summaries(
         session,
         environments,
@@ -758,6 +898,14 @@ def list_remote_environments(
             total=total if total is not None else len(environments),
             offset=offset,
             limit=limit,
+            applied_summary_query=(
+                AppliedSummaryQueryResponse(
+                    summary_state=summary_state,
+                    summary_sort=summary_sort,
+                )
+                if summary_query
+                else None
+            ),
         )
     return items
 
@@ -808,9 +956,7 @@ def list_admin_remote_environment_options(
         query = query.where(RemoteEnvironment.id.in_(unique_ids))
     elif name is not None and name.strip():
         escaped_name = _escape_like_contains(name.strip())
-        query = query.where(
-            RemoteEnvironment.name.ilike(f"%{escaped_name}%", escape="\\")
-        )
+        query = query.where(RemoteEnvironment.name.ilike(f"%{escaped_name}%", escape="\\"))
 
     total = int(session.scalar(select(func.count()).select_from(query.subquery())) or 0)
     effective_limit = 50 if ids is not None else limit
@@ -902,7 +1048,9 @@ def update_remote_environment(
     session: DBSession,
     admin: AdminUser,
 ) -> RemoteEnvironmentResponse:
-    environment = session.get(RemoteEnvironment, environment_id)
+    environment = session.scalar(
+        select(RemoteEnvironment).where(RemoteEnvironment.id == environment_id).with_for_update()
+    )
     if environment is None:
         raise AppError(
             "REMOTE_ENVIRONMENT_NOT_FOUND", "Remote environment not found", status_code=404
@@ -914,17 +1062,29 @@ def update_remote_environment(
 
     previous_status = environment.status
     updates: dict[str, Any] = payload.model_dump(exclude_unset=True)
-    if {"workspace_policy", "workspace_pool_id"}.intersection(updates):
-        old_evaluation = evaluate_remote_environment(session, environment.id, for_update=True)
+    policy = updates.get("workspace_policy", environment.workspace_policy)
+    pool_id = updates.get("workspace_pool_id", environment.workspace_pool_id)
+    _validate_workspace_assignment(session, policy=policy, pool_id=pool_id)
+    assignment_changed = (
+        policy != environment.workspace_policy or pool_id != environment.workspace_pool_id
+    )
+    assignment_instances: list[WorkspaceInstance] = []
+    if assignment_changed:
+        assignment_instances = _lock_assignment_instances(
+            session,
+            environment_id=environment.id,
+            old_policy=environment.workspace_policy,
+            old_pool_id=environment.workspace_pool_id,
+            new_policy=policy,
+            new_pool_id=pool_id,
+        )
+        old_evaluation = evaluate_remote_environment(session, environment.id)
         if any("INSTANCE_ACTIVE_FACTS" in member.reason_codes for member in old_evaluation.members):
             raise AppError(
                 "WORKSPACE_IN_USE",
                 "Remote environment has active workspace facts and cannot change assignment",
                 status_code=409,
             )
-    policy = updates.get("workspace_policy", environment.workspace_policy)
-    pool_id = updates.get("workspace_pool_id", environment.workspace_pool_id)
-    _validate_workspace_assignment(session, policy=policy, pool_id=pool_id)
     if "name" in updates:
         _check_name_conflict(
             session,
@@ -949,6 +1109,8 @@ def update_remote_environment(
                     "Remote environment configuration is not ready to enable",
                     status_code=409,
                 )
+        for instance in assignment_instances:
+            invalidate_observation_binding(instance)
         _audit(
             session,
             request,
@@ -977,6 +1139,8 @@ __all__ = [
     "RemoteEnvironmentOptionListResponse",
     "ResourceCheckResponse",
     "ResourceMemberEvaluationResponse",
+    "AvailabilitySummaryResponse",
+    "AppliedSummaryQueryResponse",
     "remote_environment_response",
     "router",
     "visible_environments",

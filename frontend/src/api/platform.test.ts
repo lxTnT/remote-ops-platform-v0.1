@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { platformApi, setSessionExpiredHandler } from './platform'
+import {
+  isAppliedSummaryQuery,
+  platformApi,
+  setSessionExpiredHandler,
+} from './platform'
 
 afterEach(() => {
   setSessionExpiredHandler(null)
@@ -190,6 +194,8 @@ describe('platform API session handling', () => {
     const environments = await platformApi.listRemoteEnvironments!({
       name: '脱敏环境',
       status: 'ENABLED',
+      summary_state: 'AVAILABLE',
+      summary_sort: 'CAPACITY',
       offset: 10,
       limit: 10,
     })
@@ -201,8 +207,152 @@ describe('platform API session handling', () => {
       'name=%E8%84%B1%E6%95%8F%E7%8E%AF%E5%A2%83',
     )
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain('status=ENABLED')
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
+      'summary_state=AVAILABLE',
+    )
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
+      'summary_sort=CAPACITY',
+    )
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain('offset=10')
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain('limit=10')
+    await platformApi.listRemoteEnvironments!({ limit: 1 })
+    expect(String(fetchMock.mock.calls[1]?.[0])).not.toContain('summary_state')
+    expect(String(fetchMock.mock.calls[1]?.[0])).not.toContain('summary_sort')
+  })
+
+  it('keeps a valid applied summary query receipt on an empty envelope page', async () => {
+    const receipt = {
+      summary_state: 'AVAILABLE',
+      summary_sort: 'CAPACITY',
+    }
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        items: [],
+        freshness: {
+          server_time: '2026-09-12T00:00:00Z',
+          data_updated_at: null,
+          last_successful_refresh_at: '2026-09-12T00:00:00Z',
+        },
+        applied_summary_query: receipt,
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const environments = await platformApi.listRemoteEnvironments!()
+
+    expect(environments).toHaveLength(0)
+    expect(environments.applied_summary_query).toEqual(receipt)
+  })
+
+  it('preserves a legal null-valued applied summary query receipt', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        items: [],
+        freshness: {
+          server_time: '2026-09-12T00:00:00Z',
+          data_updated_at: null,
+          last_successful_refresh_at: '2026-09-12T00:00:00Z',
+        },
+        applied_summary_query: {
+          summary_state: null,
+          summary_sort: null,
+        },
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const environments = await platformApi.listRemoteEnvironments!()
+
+    expect(environments.applied_summary_query).toEqual({
+      summary_state: null,
+      summary_sort: null,
+    })
+  })
+
+  it.each([
+    ['missing key', undefined, true],
+    [
+      'undefined value',
+      { summary_state: undefined, summary_sort: 'CAPACITY' },
+      false,
+    ],
+    ['missing required field', { summary_state: 'AVAILABLE' }, false],
+    [
+      'wrong summary state',
+      { summary_state: 'WRONG', summary_sort: null },
+      false,
+    ],
+    [
+      'wrong summary sort',
+      { summary_state: null, summary_sort: 'WRONG' },
+      false,
+    ],
+    ['array', [], false],
+    [
+      'extra key',
+      { summary_state: null, summary_sort: null, extra: false },
+      false,
+    ],
+  ])(
+    'normalizes an invalid applied summary query receipt (%s) to null',
+    async (_label, value, missing) => {
+      const fetchMock = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          items: [],
+          freshness: {
+            server_time: '2026-09-12T00:00:00Z',
+            data_updated_at: null,
+            last_successful_refresh_at: '2026-09-12T00:00:00Z',
+          },
+          ...(missing ? {} : { applied_summary_query: value }),
+        }),
+      })
+      vi.stubGlobal('fetch', fetchMock)
+
+      const environments = await platformApi.listRemoteEnvironments!()
+
+      expect(environments.applied_summary_query).toBeNull()
+    },
+  )
+
+  it('normalizes a plain list response with an explicit null receipt', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => [{ id: 'environment-redacted-1' }],
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const environments = await platformApi.listRemoteEnvironments!()
+
+    expect(environments).toHaveLength(1)
+    expect(environments.applied_summary_query).toBeNull()
+  })
+
+  it('exports a strict applied summary query shape guard', () => {
+    expect(
+      isAppliedSummaryQuery({
+        summary_state: 'PENDING_UPDATE',
+        summary_sort: null,
+      }),
+    ).toBe(true)
+    expect(
+      isAppliedSummaryQuery({ summary_state: null, summary_sort: null }),
+    ).toBe(true)
+    expect(isAppliedSummaryQuery([])).toBe(false)
+    expect(
+      isAppliedSummaryQuery({
+        summary_state: null,
+        summary_sort: null,
+        extra: true,
+      }),
+    ).toBe(false)
   })
 
   it('preserves safe server validation details for field-level form mapping', async () => {

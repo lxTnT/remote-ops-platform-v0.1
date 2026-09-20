@@ -2,7 +2,7 @@ from functools import lru_cache
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import AnyHttpUrl, Field, SecretStr, model_validator
+from pydantic import AnyHttpUrl, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BrowserTransportMode = Literal["http", "https"]
@@ -75,9 +75,7 @@ class Settings(BaseSettings):
     # may be made stricter for a deployment, but never weaker than the formal
     # 80%/20 GiB safety contract.
     file_transfer_volume_limit_ratio: float = Field(default=0.80, gt=0, le=0.80)
-    file_transfer_host_min_free_bytes: int = Field(
-        default=20 * 1024**3, ge=20 * 1024**3
-    )
+    file_transfer_host_min_free_bytes: int = Field(default=20 * 1024**3, ge=20 * 1024**3)
     # The official guacd image runs with uid/gid 1000.  The API creates the
     # opaque lease directory as root-owned and grants only this group access.
     file_transfer_directory_gid: int = Field(default=1000, ge=0, le=2**31 - 1)
@@ -188,7 +186,105 @@ class Settings(BaseSettings):
         return self
 
 
+class ProxmoxRefreshSettings(BaseSettings):
+    """Minimal configuration surface for the disabled-by-default PVE worker.
+
+    This class intentionally does not inherit ``Settings``.  The worker only
+    needs the business DB and read-only PVE inputs; loading Feishu, Gateway,
+    Guacamole, or file-transfer settings would widen its secret surface.
+    """
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_prefix="APP_",
+        extra="ignore",
+    )
+
+    database_url: SecretStr
+    proxmox_api_base_url: AnyHttpUrl | None = None
+    proxmox_api_token: SecretStr | None = None
+    proxmox_ca_cert_file: str | None = None
+    # The provider keeps its own hard upper bound at ten seconds.  The
+    # background worker supplies the smaller per-attempt value below.
+    proxmox_timeout_seconds: float = Field(default=8.0, gt=0, le=10)
+    proxmox_snapshot_max_age_seconds: int = Field(default=900, ge=900, le=900)
+    proxmox_background_refresh_enabled: bool = False
+    proxmox_background_refresh_target_seconds: int = Field(default=300, ge=60, le=600)
+    proxmox_background_refresh_lead_seconds: int = Field(default=120, ge=30, le=600)
+    proxmox_background_refresh_interval_seconds: int = Field(default=15, ge=5, le=60)
+    proxmox_background_refresh_batch_size: int = Field(default=10, ge=1, le=10)
+    proxmox_background_refresh_round_budget_seconds: int = Field(default=12, ge=4, le=30)
+    proxmox_background_refresh_request_timeout_seconds: int = Field(default=8, ge=1, le=10)
+    proxmox_background_refresh_concurrency: int = Field(default=1, ge=1, le=1)
+    proxmox_background_refresh_min_start_gap_seconds: int = Field(default=1, ge=1, le=5)
+    proxmox_background_refresh_claim_lease_seconds: int = Field(default=30, ge=30, le=120)
+    proxmox_background_refresh_backoff_base_seconds: int = Field(default=30, ge=5, le=60)
+    proxmox_background_refresh_backoff_max_seconds: int = Field(default=300, ge=60, le=300)
+    proxmox_background_refresh_success_jitter_seconds: int = Field(default=30, ge=0, le=30)
+    proxmox_background_refresh_failure_jitter_ratio: float = Field(default=0.2, ge=0, le=0.2)
+
+    @field_validator("proxmox_api_base_url", mode="before")
+    @classmethod
+    def empty_provider_url_is_unconfigured(cls, value: object) -> object:
+        # Docker health exec does not inherit PID 1's exported environment;
+        # the DB-only runtime loader leaves the template's empty URL intact.
+        return None if value == "" else value
+
+    @model_validator(mode="after")
+    def validate_background_relationships(self) -> "ProxmoxRefreshSettings":
+        if self.proxmox_background_refresh_target_seconds > (
+            self.proxmox_snapshot_max_age_seconds - self.proxmox_background_refresh_lead_seconds
+        ):
+            raise ValueError("background target must satisfy target <= TTL-lead")
+        if self.proxmox_background_refresh_lead_seconds >= self.proxmox_snapshot_max_age_seconds:
+            raise ValueError("background lead must be less than TTL")
+        if self.proxmox_background_refresh_round_budget_seconds >= (
+            self.proxmox_background_refresh_interval_seconds
+        ):
+            raise ValueError("round budget must be less than interval")
+        if self.proxmox_background_refresh_request_timeout_seconds + 2 > (
+            self.proxmox_background_refresh_round_budget_seconds
+        ):
+            raise ValueError("request timeout plus two seconds must fit the round budget")
+        if self.proxmox_background_refresh_claim_lease_seconds < (
+            self.proxmox_background_refresh_round_budget_seconds + 7
+        ):
+            raise ValueError("claim lease must cover round budget plus exit and clock margin")
+        if self.proxmox_background_refresh_backoff_base_seconds > (
+            self.proxmox_background_refresh_backoff_max_seconds
+        ):
+            raise ValueError("backoff base must not exceed backoff max")
+        return self
+
+    @model_validator(mode="after")
+    def validate_proxmox_api_base_url(self) -> "ProxmoxRefreshSettings":
+        if self.proxmox_api_base_url is None:
+            return self
+        parsed = urlsplit(str(self.proxmox_api_base_url))
+        if (
+            parsed.scheme.lower() != "https"
+            or not parsed.netloc
+            or parsed.path.rstrip("/") != "/api2/json"
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+            or "?" in str(self.proxmox_api_base_url)
+            or "#" in str(self.proxmox_api_base_url)
+        ):
+            raise ValueError("APP_PROXMOX_API_BASE_URL must include the /api2/json prefix")
+        return self
+
+
 @lru_cache
 def get_settings() -> Settings:
     # Required values are supplied by pydantic-settings from the environment or .env.
     return Settings()
+
+
+@lru_cache
+def get_proxmox_refresh_settings() -> ProxmoxRefreshSettings:
+    """Return the isolated configuration used by the PVE refresh worker."""
+
+    return ProxmoxRefreshSettings()

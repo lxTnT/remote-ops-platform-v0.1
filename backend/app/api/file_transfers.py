@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -20,15 +20,23 @@ from app.core.config import get_settings
 from app.db.models import (
     FileTransferRecord,
     FileTransferSetting,
+    GuacamoleLaunchIntent,
+    GuacamoleLaunchIntentStatus,
     RemoteSession,
     TransferDirection,
     TransferStatus,
     User,
     UserRole,
     WorkspaceLease,
+    WorkspaceLeaseStatus,
 )
 from app.guacamole.service import resolve_transfer_launch_context
-from app.workspaces.file_transfer import GLOBAL_SETTING_ID, FileTransferService
+from app.workspaces.file_transfer import (
+    GLOBAL_SETTING_ID,
+    FileTransferService,
+    lock_transfer_start_resources,
+)
+from app.workspaces.file_transfer_admin import update_transfer_kill_switch
 
 router = APIRouter(prefix="/api/v1", tags=["file-transfer"])
 DBSession = Annotated[Session, Depends(get_db)]
@@ -78,9 +86,7 @@ class FileTransferEventRequest(ApiModel):
     lease_id: UUID
     launch_reference: str = Field(min_length=1, max_length=255)
     guacamole_session_id: str = Field(min_length=1, max_length=255)
-    transfer_id: str = Field(
-        min_length=1, max_length=255, pattern=r"^[A-Za-z0-9._:-]{1,255}$"
-    )
+    transfer_id: str = Field(min_length=1, max_length=255, pattern=r"^[A-Za-z0-9._:-]{1,255}$")
     direction: TransferDirection
     status: Literal["STARTED", "COMPLETED", "FAILED", "CANCELLED"]
     byte_count: int = Field(default=0, ge=0)
@@ -141,12 +147,17 @@ def _settings_response(
 
 def _translate_transfer_error(error: ValueError) -> AppError:
     code = str(error) or "TRANSFER_REJECTED"
-    status = 503 if code in {
-        "GLOBAL_TRANSFER_STATE_UNAVAILABLE",
-        "TRANSFER_DISK_STATE_UNAVAILABLE",
-        "TRANSFER_DIRECTORY_UNAVAILABLE",
-        "TRANSFER_DIRECTORY_COLLISION",
-    } else 409
+    status = (
+        503
+        if code
+        in {
+            "GLOBAL_TRANSFER_STATE_UNAVAILABLE",
+            "TRANSFER_DISK_STATE_UNAVAILABLE",
+            "TRANSFER_DIRECTORY_UNAVAILABLE",
+            "TRANSFER_DIRECTORY_COLLISION",
+        }
+        else 409
+    )
     messages = {
         "GLOBAL_TRANSFER_DISABLED": "File transfer is temporarily disabled",
         "UPLOAD_DISABLED": "Upload is not enabled for this lease",
@@ -165,6 +176,69 @@ def _translate_transfer_error(error: ValueError) -> AppError:
     return AppError(code, messages.get(code, "File transfer is not available"), status)
 
 
+def _utcnow_naive() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _unauthorized_remote_event(cause: Exception | None = None) -> AppError:
+    error = AppError("REMOTE_EVENT_UNAUTHORIZED", "Remote event is not authorized", 401)
+    if cause is not None:
+        error.__cause__ = cause
+    return error
+
+
+def _locked_start_lease(session: Session, payload: FileTransferEventRequest) -> WorkspaceLease:
+    """Re-read the START facts while holding lease→instance locks.
+
+    ``resolve_transfer_launch_context`` remains the initial protocol
+    authorization lookup.  Its ORM objects are intentionally not trusted for
+    START admission: release/disconnect workers can change the durable facts
+    after that read.  The current intent and session are then read under the
+    same lease→instance fence, with no network or filesystem work in the lock
+    window.
+    """
+
+    try:
+        lease, _instance = lock_transfer_start_resources(session, payload.lease_id)
+    except ValueError as error:
+        raise _unauthorized_remote_event(error) from error
+    if (
+        lease.status
+        not in {
+            WorkspaceLeaseStatus.LEASED,
+            WorkspaceLeaseStatus.IN_USE,
+            WorkspaceLeaseStatus.DISCONNECTED,
+        }
+        or lease.expected_end_at <= _utcnow_naive()
+    ):
+        raise _unauthorized_remote_event()
+
+    intent = session.scalar(
+        select(GuacamoleLaunchIntent)
+        .where(
+            GuacamoleLaunchIntent.lease_id == lease.id,
+            GuacamoleLaunchIntent.launch_reference == payload.launch_reference,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if intent is None or intent.status != GuacamoleLaunchIntentStatus.CONNECTED:
+        raise _unauthorized_remote_event()
+    active = session.scalar(
+        select(RemoteSession.id)
+        .where(
+            RemoteSession.lease_id == lease.id,
+            RemoteSession.guacamole_session_id == payload.guacamole_session_id,
+            RemoteSession.disconnected_at.is_(None),
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if active is None:
+        raise _unauthorized_remote_event()
+    return lease
+
+
 def _lease_for_event(session: Session, payload: FileTransferEventRequest) -> WorkspaceLease:
     try:
         context = resolve_transfer_launch_context(
@@ -181,15 +255,7 @@ def _lease_for_event(session: Session, payload: FileTransferEventRequest) -> Wor
         ) from error
     lease = context.lease
     if payload.status == "STARTED":
-        active = session.scalar(
-            select(RemoteSession.id).where(
-                RemoteSession.lease_id == lease.id,
-                RemoteSession.guacamole_session_id == payload.guacamole_session_id,
-                RemoteSession.disconnected_at.is_(None),
-            )
-        )
-        if active is None:
-            raise AppError("REMOTE_EVENT_UNAUTHORIZED", "Remote event is not authorized", 401)
+        return _locked_start_lease(session, payload)
     return lease
 
 
@@ -215,36 +281,24 @@ def update_file_transfer_settings(
     payload: FileTransferSettingPatch,
     request: Request,
     response: Response,
-    session: DBSession,
     admin: AdminUser,
 ) -> FileTransferSettingResponse:
-    setting = session.get(FileTransferSetting, GLOBAL_SETTING_ID)
-    if setting is None:
-        # A newly deployed API may be upgraded before the singleton seed is
-        # replayed.  Only an explicit administrator write may create it;
-        # transfer reads remain fail-closed while it is absent.
-        setting = FileTransferSetting(id=GLOBAL_SETTING_ID, kill_switch_enabled=True)
-        session.add(setting)
-        session.flush()
-    service = _service(session)
-    service.set_kill_switch(
+    result = update_transfer_kill_switch(
         enabled=payload.kill_switch_enabled,
         actor_user_id=admin.id,
         source_ip=request.client.host if request.client else None,
     )
-    session.commit()
-    setting = session.get(FileTransferSetting, GLOBAL_SETTING_ID)
-    assert setting is not None
     _no_store(response)
-    active_count = int(
-        session.scalar(
-            select(func.count(FileTransferRecord.id)).where(
-                FileTransferRecord.status == TransferStatus.STARTED
-            )
-        )
-        or 0
+    return FileTransferSettingResponse(
+        kill_switch_enabled=result.kill_switch_enabled,
+        state_version=result.state_version,
+        state_available=True,
+        updated_by=result.updated_by,
+        updated_by_name=result.updated_by_name,
+        updated_at=result.updated_at,
+        active_transfer_count=result.active_transfer_count,
+        freshness=api_freshness(result.updated_at),
     )
-    return _settings_response(session, setting, active_count)
 
 
 @router.get("/leases/{lease_id}/file-transfers", response_model=list[FileTransferRecordResponse])

@@ -159,9 +159,7 @@ def test_unknown_pool_and_conflicting_facts_remain_fail_closed(remote_context) -
     unknown_pool = _seed_unknown_occupancy(
         factory, hospital, operator, fact="none", policy=WorkspacePolicy.POOL
     )
-    conflicting = _seed_unknown_occupancy(
-        factory, hospital, operator, fact="none", conflict=True
-    )
+    conflicting = _seed_unknown_occupancy(factory, hospital, operator, fact="none", conflict=True)
     with _client(factory, user=admin, admin=admin) as client:
         response = client.get(
             "/api/v1/remote-environments",
@@ -323,7 +321,11 @@ def test_admin_environment_options_are_bounded_literal_and_no_store(remote_conte
     assert by_id.json()["total"] == 2
     assert by_id.json()["limit"] == 50
     assert set(by_id.json()["items"][0]) == {
-        "id", "name", "hospital_id", "status", "workspace_policy"
+        "id",
+        "name",
+        "hospital_id",
+        "status",
+        "workspace_policy",
     }
     assert invalid.status_code == 422
     assert named.status_code == 200
@@ -950,6 +952,81 @@ def test_environment_rebinding_rejects_active_facts_on_old_members(remote_contex
         assert session.get(WorkspaceLeaseSlot, instance.id) is not None
 
 
+def test_environment_rebinding_fences_old_and_new_observation_members(remote_context) -> None:
+    factory, hospital, _operator, admin = remote_context
+    with factory() as session:
+        pool = WorkspacePool(
+            id=uuid.uuid4(),
+            name="脱敏共享池-观测围栏",
+            pool_type="SHARED",
+            enabled=True,
+            compatibility_key="compat-redacted-fence",
+        )
+        environment = RemoteEnvironment(
+            id=uuid.uuid4(),
+            hospital_id=hospital.id,
+            name="脱敏观测围栏环境",
+            environment_type=EnvironmentType.PRODUCTION,
+            workspace_policy=WorkspacePolicy.DEDICATED,
+            status=RemoteEnvironmentStatus.ENABLED,
+        )
+        old_instance = WorkspaceInstance(
+            id=uuid.uuid4(),
+            dedicated_environment_id=environment.id,
+            proxmox_node="redacted-node-old",
+            proxmox_vm_id=1820,
+            vm_name="脱敏旧绑定工作空间",
+            guacamole_connection_id="connection-redacted-1820",
+            status=WorkspaceInstanceStatus.AVAILABLE,
+            reuse_status=WorkspaceReuseStatus.READY,
+            proxmox_status=ProxmoxStatus.RUNNING,
+            proxmox_last_synced_at=utcnow(),
+        )
+        new_instance = WorkspaceInstance(
+            id=uuid.uuid4(),
+            pool_id=pool.id,
+            proxmox_node="redacted-node-new",
+            proxmox_vm_id=1821,
+            vm_name="脱敏新绑定工作空间",
+            compatibility_key=pool.compatibility_key,
+            guacamole_connection_id="connection-redacted-1821",
+            status=WorkspaceInstanceStatus.AVAILABLE,
+            reuse_status=WorkspaceReuseStatus.READY,
+            proxmox_status=ProxmoxStatus.RUNNING,
+            proxmox_last_synced_at=utcnow(),
+        )
+        session.add_all([pool, environment, old_instance, new_instance])
+        session.commit()
+        old_instance_id = old_instance.id
+        new_instance_id = new_instance.id
+        environment_id = environment.id
+        pool_id = pool.id
+
+    with _client(factory, user=admin, admin=admin) as client:
+        response = client.patch(
+            f"/api/v1/remote-environments/{environment_id}",
+            json={
+                "workspace_policy": "POOL",
+                "workspace_pool_id": str(pool_id),
+            },
+        )
+        assert response.status_code == 200
+        assert response.json()["availability_summary"]["state"] == "PENDING_UPDATE"
+
+    with factory() as session:
+        old_stored = session.get(WorkspaceInstance, old_instance_id)
+        new_stored = session.get(WorkspaceInstance, new_instance_id)
+        assert old_stored is not None and new_stored is not None
+        assert old_stored.proxmox_status_reason == "binding_changed"
+        assert new_stored.proxmox_status_reason == "binding_changed"
+        assert old_stored.observation_generation == 1
+        assert new_stored.observation_generation == 1
+        assert old_stored.observation_binding_revision == 1
+        assert new_stored.observation_binding_revision == 1
+        assert old_stored.proxmox_refresh_next_attempt_at is None
+        assert new_stored.proxmox_refresh_next_attempt_at is None
+
+
 def test_enabled_external_fault_is_visible_to_admin_but_redacted_for_operator(
     remote_context,
 ) -> None:
@@ -1003,10 +1080,7 @@ def test_enabled_external_fault_is_visible_to_admin_but_redacted_for_operator(
         assert body["availability_message"] == "工作空间状态待确认，请稍后重试。"
         assert body["evaluation"]["reason_codes"]
         assert "INSTANCE_PROXMOX_NOT_RUNNING" in body["evaluation"]["reason_codes"]
-        assert (
-            body["evaluation"]["members"][0]["workspace_name"]
-            == "脱敏状态异常工作空间"
-        )
+        assert body["evaluation"]["members"][0]["workspace_name"] == "脱敏状态异常工作空间"
 
     with _client(factory, user=operator, admin=admin) as client:
         response = client.get(

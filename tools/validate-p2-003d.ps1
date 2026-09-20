@@ -72,6 +72,45 @@ function Test-RevokeWorkerTopology([string]$Text) {
     return $true
 }
 
+function Test-ProxmoxRefreshWorkerTopology([string]$Text) {
+    $block = [regex]::Match($Text, '(?ms)^  proxmox-refresh-worker:\r?\n.*?(?=^  [A-Za-z0-9_-]+:\r?$|^volumes:|^networks:|^secrets:)').Value
+    if ([string]::IsNullOrWhiteSpace($block)) { return $false }
+    if ($block -notmatch 'command:\s*\["python",\s*"-m",\s*"app\.tasks\.proxmox_refresh_scheduler"\]') { return $false }
+    if ($block -notmatch '(?m)^    stop_grace_period:\s*5s\s*$') { return $false }
+    if ($block -notmatch 'networks:\s*\r?\n\s+app-db:\r?\n\s+gw_priority:\s*0\r?\n\s+proxmox-egress:\r?\n\s+gw_priority:\s*100') { return $false }
+    if ($block -notmatch 'secrets:\s*\[app_db_password,\s*proxmox_api_token,\s*proxmox_ca_bundle\.crt\]') { return $false }
+    foreach ($variable in @(
+        'APP_PROXMOX_API_BASE_URL',
+        'APP_PROXMOX_CA_CERT_FILE',
+        'APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS',
+        'APP_PROXMOX_BACKGROUND_REFRESH_ENABLED',
+        'APP_PROXMOX_BACKGROUND_REFRESH_TARGET_SECONDS',
+        'APP_PROXMOX_BACKGROUND_REFRESH_LEAD_SECONDS',
+        'APP_PROXMOX_BACKGROUND_REFRESH_INTERVAL_SECONDS',
+        'APP_PROXMOX_BACKGROUND_REFRESH_BATCH_SIZE',
+        'APP_PROXMOX_BACKGROUND_REFRESH_ROUND_BUDGET_SECONDS',
+        'APP_PROXMOX_BACKGROUND_REFRESH_REQUEST_TIMEOUT_SECONDS',
+        'APP_PROXMOX_BACKGROUND_REFRESH_CONCURRENCY',
+        'APP_PROXMOX_BACKGROUND_REFRESH_MIN_START_GAP_SECONDS',
+        'APP_PROXMOX_BACKGROUND_REFRESH_CLAIM_LEASE_SECONDS',
+        'APP_PROXMOX_BACKGROUND_REFRESH_BACKOFF_BASE_SECONDS',
+        'APP_PROXMOX_BACKGROUND_REFRESH_BACKOFF_MAX_SECONDS',
+        'APP_PROXMOX_BACKGROUND_REFRESH_SUCCESS_JITTER_SECONDS',
+        'APP_PROXMOX_BACKGROUND_REFRESH_FAILURE_JITTER_RATIO'
+    )) {
+        if ($block -notmatch [regex]::Escape($variable)) { return $false }
+    }
+    foreach ($forbidden in @(
+        'ports:', 'volumes:', 'docker.sock', 'gateway', 'feishu', 'guacamole',
+        'guac-transfer', 'app_gateway_key', 'app_control_key', 'app_event_key',
+        'feishu_app_secret', 'feishu_base_app_token', 'gateway_tls_ca'
+    )) {
+        if ($block -match [regex]::Escape($forbidden)) { return $false }
+    }
+    if ($block -notmatch '(?ms)healthcheck:\r?\n\s+test:\s*\["CMD",\s*"/usr/local/bin/remote-ops-runtime-env",\s*"python",\s*"-m",\s*"app\.tasks\.proxmox_refresh_scheduler",\s*"--health"\]') { return $false }
+    return $true
+}
+
 function Test-ProxmoxTopology([string]$Text) {
     if (-not (Test-ApiTopology $Text)) { return $false }
     if (-not (Test-RevokeWorkerTopology $Text)) { return $false }
@@ -285,6 +324,7 @@ foreach ($proxmoxRuntimeVariable in @('APP_PROXMOX_TIMEOUT_SECONDS', 'APP_PROXMO
 $revokeWorkerBlock = [regex]::Match($composeText, '(?ms)^  revoke-worker:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
 if ([string]::IsNullOrWhiteSpace($revokeWorkerBlock)) { Fail 'revoke-worker service block is missing' }
 if (-not (Test-RevokeWorkerTopology $composeText)) { Fail 'revoke-worker PVE topology is not exact' }
+if (-not (Test-ProxmoxRefreshWorkerTopology $composeText)) { Fail 'proxmox-refresh-worker topology is not exact' }
 foreach ($proxmoxRuntimeVariable in @('APP_PROXMOX_API_BASE_URL', 'APP_PROXMOX_CA_CERT_FILE', 'APP_PROXMOX_TIMEOUT_SECONDS', 'APP_PROXMOX_REFRESH_BUDGET_SECONDS', 'APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS')) {
     if ($revokeWorkerBlock -notmatch [regex]::Escape($proxmoxRuntimeVariable)) { Fail "revoke-worker does not forward $proxmoxRuntimeVariable" }
 }
@@ -300,6 +340,31 @@ foreach ($workerPriorityContract in @(
     '(?ms)^      proxmox-egress:\r?\n\s+gw_priority:\s*100\s*$'
 )) {
     if ($revokeWorkerBlock -notmatch $workerPriorityContract) { Fail "revoke-worker default gateway priority contract is missing: $workerPriorityContract" }
+}
+$refreshWorkerBlock = [regex]::Match($composeText, '(?ms)^  proxmox-refresh-worker:\r?\n.*?(?=^  [A-Za-z0-9_-]+:\r?$|^volumes:|^networks:|^secrets:)').Value
+if ($refreshWorkerBlock -notmatch 'APP_PROXMOX_BACKGROUND_REFRESH_ENABLED:\s*\$\{APP_PROXMOX_BACKGROUND_REFRESH_ENABLED:-false\}') { Fail 'refresh worker must default to disabled' }
+$refreshSchedulerPath = Join-Path $repoRoot 'backend\app\tasks\proxmox_refresh_scheduler.py'
+if (-not (Test-Path -LiteralPath $refreshSchedulerPath -PathType Leaf)) { Fail 'refresh scheduler module is missing' }
+$refreshSchedulerText = Get-Content -Raw -LiteralPath $refreshSchedulerPath
+foreach ($refreshCliMode in @('--health', '--settle-only')) {
+    if ($refreshSchedulerText -notmatch [regex]::Escape($refreshCliMode)) { Fail "refresh scheduler mode contract is missing: $refreshCliMode" }
+}
+foreach ($refreshVariable in @(
+    'APP_PROXMOX_BACKGROUND_REFRESH_TARGET_SECONDS',
+    'APP_PROXMOX_BACKGROUND_REFRESH_LEAD_SECONDS',
+    'APP_PROXMOX_BACKGROUND_REFRESH_INTERVAL_SECONDS',
+    'APP_PROXMOX_BACKGROUND_REFRESH_BATCH_SIZE',
+    'APP_PROXMOX_BACKGROUND_REFRESH_ROUND_BUDGET_SECONDS',
+    'APP_PROXMOX_BACKGROUND_REFRESH_REQUEST_TIMEOUT_SECONDS',
+    'APP_PROXMOX_BACKGROUND_REFRESH_CONCURRENCY',
+    'APP_PROXMOX_BACKGROUND_REFRESH_MIN_START_GAP_SECONDS',
+    'APP_PROXMOX_BACKGROUND_REFRESH_CLAIM_LEASE_SECONDS',
+    'APP_PROXMOX_BACKGROUND_REFRESH_BACKOFF_BASE_SECONDS',
+    'APP_PROXMOX_BACKGROUND_REFRESH_BACKOFF_MAX_SECONDS',
+    'APP_PROXMOX_BACKGROUND_REFRESH_SUCCESS_JITTER_SECONDS',
+    'APP_PROXMOX_BACKGROUND_REFRESH_FAILURE_JITTER_RATIO'
+)) {
+    if ($envText -notmatch "(?m)^$refreshVariable=") { Fail "refresh worker variable is missing from the environment template: $refreshVariable" }
 }
 $syncWorkerBlock = [regex]::Match($composeText, '(?ms)^  sync-worker:\r?\n.*?(?=^  [A-Za-z0-9_-]+:|^volumes:)').Value
 if ([string]::IsNullOrWhiteSpace($syncWorkerBlock)) { Fail 'sync-worker service block is missing' }

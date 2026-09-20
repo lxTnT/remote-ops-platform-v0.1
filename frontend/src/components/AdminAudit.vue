@@ -345,11 +345,24 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
               <span
                 :class="[
                   'status-pill',
-                  log.result === 'SUCCESS' ? 'audit-success' : 'audit-failure',
+                  log.result === 'SUCCESS'
+                    ? 'audit-success'
+                    : log.result === 'DISCARDED'
+                      ? 'audit-discarded'
+                      : 'audit-failure',
                 ]"
               >
-                {{ log.result === 'SUCCESS' ? '成功' : '失败' }}
+                {{
+                  log.result === 'SUCCESS'
+                    ? '成功'
+                    : log.result === 'DISCARDED'
+                      ? '未采用'
+                      : '失败'
+                }}
               </span>
+              <small v-if="log.result === 'DISCARDED'" class="status-code">
+                DISCARDED
+              </small>
             </td>
           </tr>
         </tbody>
@@ -380,3 +393,11 @@ onBeforeUnmount(() => window.removeEventListener('popstate', handlePopState))
     </nav>
   </section>
 </template>
+
+<style scoped>
+.audit-discarded {
+  background-color: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  color: #475569;
+}
+</style>

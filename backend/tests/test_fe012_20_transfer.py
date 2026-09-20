@@ -1,0 +1,536 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from typing import Any
+from uuid import UUID, uuid4
+
+import pytest
+from fastapi import Response
+from sqlalchemy import create_engine, func, select, update
+from sqlalchemy.orm import Session
+from test_proxmox_adapter import _seed, _snapshot
+from test_proxmox_adapter import proxmox_db as _proxmox_db
+
+from app.api import file_transfers
+from app.api.errors import AppError
+from app.core.config import ProxmoxRefreshSettings
+from app.db.base import Base
+from app.db.models import (
+    AuditLog,
+    EnvironmentType,
+    FileTransferOutbox,
+    FileTransferRecord,
+    FileTransferSetting,
+    GuacamoleLaunchIntent,
+    GuacamoleLaunchIntentStatus,
+    Hospital,
+    ProxmoxRefreshControl,
+    RemoteEnvironment,
+    RemoteEnvironmentStatus,
+    RemoteSession,
+    TransferDirection,
+    TransferStatus,
+    User,
+    UserRole,
+    UserStatus,
+    WorkspaceInstance,
+    WorkspaceInstanceStatus,
+    WorkspaceLease,
+    WorkspaceLeaseStatus,
+    WorkspacePolicy,
+)
+from app.tasks.proxmox_refresh_scheduler import run_refresh_tick
+from app.workspaces.file_transfer import (
+    FileTransferService,
+    lock_transfer_start_resources,
+    new_lease_directory_name,
+)
+
+proxmox_db = _proxmox_db
+
+
+@dataclass(frozen=True)
+class TransferFixture:
+    lease: WorkspaceLease
+    intent: GuacamoleLaunchIntent
+    remote_session: RemoteSession
+    user: User
+
+
+@pytest.fixture
+def session() -> Session:
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    with Session(engine) as value:
+        yield value
+    Base.metadata.drop_all(engine)
+    engine.dispose()
+
+
+@pytest.fixture
+def transfer_fixture(session: Session) -> TransferFixture:
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    user = User(
+        id=uuid4(), name="transfer-operator", role=UserRole.OPERATOR, status=UserStatus.ACTIVE
+    )
+    hospital = Hospital(
+        id=uuid4(),
+        external_hospital_id=f"hospital-{uuid4()}",
+        feishu_record_id=f"record-{uuid4()}",
+        name="transfer-test-hospital",
+    )
+    environment = RemoteEnvironment(
+        id=uuid4(),
+        hospital_id=hospital.id,
+        name="transfer-test-environment",
+        environment_type=EnvironmentType.TEST,
+        workspace_policy=WorkspacePolicy.DEDICATED,
+        status=RemoteEnvironmentStatus.ENABLED,
+        file_upload_enabled=True,
+        file_download_enabled=True,
+    )
+    instance = WorkspaceInstance(
+        id=uuid4(),
+        dedicated_environment_id=environment.id,
+        proxmox_node="test-node",
+        proxmox_vm_id=uuid4().int % 2_000_000_000,
+        vm_name="transfer-test-vm",
+        status=WorkspaceInstanceStatus.AVAILABLE,
+    )
+    lease = WorkspaceLease(
+        id=uuid4(),
+        workspace_instance_id=instance.id,
+        remote_environment_id=environment.id,
+        user_id=user.id,
+        status=WorkspaceLeaseStatus.LEASED,
+        expected_end_at=now + timedelta(hours=1),
+        file_upload_enabled=True,
+        file_download_enabled=True,
+        transfer_directory_name=new_lease_directory_name(),
+    )
+    intent = GuacamoleLaunchIntent(
+        id=uuid4(),
+        lease_id=lease.id,
+        idempotency_key_hash="a" * 64,
+        request_fingerprint="b" * 64,
+        connection_id="transfer-test-connection",
+        launch_reference=f"remote-launch:{uuid4()}",
+        status=GuacamoleLaunchIntentStatus.CONNECTED,
+        expires_at=now + timedelta(hours=1),
+    )
+    remote_session = RemoteSession(
+        id=uuid4(),
+        lease_id=lease.id,
+        guacamole_session_id=f"transfer-session:{uuid4()}",
+        connected_at=now,
+    )
+    session.add_all(
+        [
+            user,
+            hospital,
+            environment,
+            instance,
+            lease,
+            intent,
+            remote_session,
+            FileTransferSetting(id="global", kill_switch_enabled=False),
+        ]
+    )
+    session.commit()
+    return TransferFixture(lease, intent, remote_session, user)
+
+
+def _service(session: Session, tmp_path: Any) -> FileTransferService:
+    # Keep tests independent from the host volume.  The production threshold
+    # remains 80%; this is a deliberately healthy synthetic probe result.
+    return FileTransferService(
+        session,
+        transfer_root=tmp_path,
+        volume_usage_ratio=0.10,
+        host_free_bytes=30 * 1024**3,
+    )
+
+
+def _payload(
+    fixture: TransferFixture,
+    *,
+    transfer_id: str = "transfer-one",
+    direction: TransferDirection = TransferDirection.UPLOAD,
+    status: str = "STARTED",
+    byte_count: int = 0,
+    reason_code: str = "TRANSFER_STARTED",
+) -> file_transfers.FileTransferEventRequest:
+    return file_transfers.FileTransferEventRequest(
+        lease_id=fixture.lease.id,
+        launch_reference=fixture.intent.launch_reference,
+        guacamole_session_id=fixture.remote_session.guacamole_session_id,
+        transfer_id=transfer_id,
+        direction=direction,
+        status=status,
+        byte_count=byte_count,
+        extension="txt",
+        reason_code=reason_code,
+        file_name_digest="a" * 64,
+    )
+
+
+def _receive(
+    session: Session,
+    payload: file_transfers.FileTransferEventRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    service: FileTransferService,
+) -> file_transfers.FileTransferRecordResponse:
+    monkeypatch.setattr(file_transfers, "_service", lambda _session: service)
+    return file_transfers.receive_transfer_event(
+        payload,
+        request=None,  # type: ignore[arg-type]
+        response=Response(),
+        session=session,
+    )
+
+
+def _counts(session: Session, lease_id: UUID) -> tuple[int, int, int]:
+    return (
+        int(
+            session.scalar(
+                select(func.count(FileTransferRecord.id)).where(
+                    FileTransferRecord.lease_id == lease_id
+                )
+            )
+            or 0
+        ),
+        int(
+            session.scalar(
+                select(func.count(FileTransferOutbox.id)).where(
+                    FileTransferOutbox.transfer_id.in_(
+                        select(FileTransferRecord.id).where(FileTransferRecord.lease_id == lease_id)
+                    )
+                )
+            )
+            or 0
+        ),
+        int(
+            session.scalar(
+                select(func.count(AuditLog.id)).where(
+                    AuditLog.object_type == "FILE_TRANSFER",
+                    AuditLog.object_id.in_(
+                        select(FileTransferRecord.id).where(FileTransferRecord.lease_id == lease_id)
+                    ),
+                )
+            )
+            or 0
+        ),
+    )
+
+
+def test_valid_start_replay_completion_and_late_terminal_are_idempotent(
+    session: Session,
+    transfer_fixture: TransferFixture,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _service(session, tmp_path)
+    payload = _payload(transfer_fixture)
+
+    started = _receive(session, payload, monkeypatch, service)
+    assert started.status == TransferStatus.STARTED
+    first_counts = _counts(session, transfer_fixture.lease.id)
+    assert first_counts == (1, 1, 1)
+
+    replay = _receive(session, payload, monkeypatch, service)
+    assert replay.id == started.id
+    assert _counts(session, transfer_fixture.lease.id) == first_counts
+
+    completed = _receive(
+        session,
+        payload.model_copy(
+            update={
+                "status": "COMPLETED",
+                "byte_count": 17,
+                "reason_code": "TRANSFER_COMPLETED",
+            }
+        ),
+        monkeypatch,
+        service,
+    )
+    assert completed.status == TransferStatus.COMPLETED
+    late = _receive(
+        session,
+        payload.model_copy(update={"status": "FAILED", "reason_code": "LATE_FRAME"}),
+        monkeypatch,
+        service,
+    )
+    assert late.id == completed.id
+    assert late.status == TransferStatus.COMPLETED
+    assert _counts(session, transfer_fixture.lease.id) == (1, 2, 2)
+
+
+def test_start_rejects_same_direction_and_transfer_id_conflicts_without_drift(
+    session: Session,
+    transfer_fixture: TransferFixture,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _service(session, tmp_path)
+    first = _payload(transfer_fixture)
+    _receive(session, first, monkeypatch, service)
+
+    with pytest.raises(AppError) as same_direction:
+        _receive(
+            session,
+            _payload(transfer_fixture, transfer_id="transfer-two"),
+            monkeypatch,
+            service,
+        )
+    assert same_direction.value.code == "DIRECTION_CONCURRENCY_LIMIT"
+    session.rollback()
+
+    with pytest.raises(AppError) as reused_id:
+        _receive(
+            session,
+            _payload(
+                transfer_fixture,
+                direction=TransferDirection.DOWNLOAD,
+            ),
+            monkeypatch,
+            service,
+        )
+    assert reused_id.value.code == "TRANSFER_ID_REUSED"
+    session.rollback()
+    assert _counts(session, transfer_fixture.lease.id) == (1, 1, 1)
+
+
+@pytest.mark.parametrize("mutation", ["release", "disconnect", "expiry", "intent"])
+def test_started_event_rechecks_current_facts_after_initial_resolution(
+    session: Session,
+    transfer_fixture: TransferFixture,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+) -> None:
+    service = _service(session, tmp_path)
+    original_resolver = file_transfers.resolve_transfer_launch_context
+
+    def resolved_then_changed(*args: Any, **kwargs: Any) -> Any:
+        context = original_resolver(*args, **kwargs)
+        if mutation == "release":
+            session.execute(
+                update(WorkspaceLease)
+                .where(WorkspaceLease.id == transfer_fixture.lease.id)
+                .values(status=WorkspaceLeaseStatus.RELEASING)
+                .execution_options(synchronize_session=False)
+            )
+        elif mutation == "disconnect":
+            session.execute(
+                update(RemoteSession)
+                .where(RemoteSession.id == transfer_fixture.remote_session.id)
+                .values(disconnected_at=datetime.now(timezone.utc).replace(tzinfo=None))
+                .execution_options(synchronize_session=False)
+            )
+        elif mutation == "expiry":
+            expired_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=1)
+            session.execute(
+                update(WorkspaceLease)
+                .where(WorkspaceLease.id == transfer_fixture.lease.id)
+                .values(
+                    started_at=expired_at - timedelta(hours=1),
+                    expected_end_at=expired_at,
+                )
+                .execution_options(synchronize_session=False)
+            )
+        else:
+            session.execute(
+                update(GuacamoleLaunchIntent)
+                .where(GuacamoleLaunchIntent.id == transfer_fixture.intent.id)
+                .values(status=GuacamoleLaunchIntentStatus.FAILED)
+                .execution_options(synchronize_session=False)
+            )
+        session.flush()
+        return context
+
+    monkeypatch.setattr(file_transfers, "resolve_transfer_launch_context", resolved_then_changed)
+    with pytest.raises(AppError) as rejected:
+        _receive(session, _payload(transfer_fixture), monkeypatch, service)
+
+    assert rejected.value.code == "REMOTE_EVENT_UNAUTHORIZED"
+    session.rollback()
+    assert _counts(session, transfer_fixture.lease.id) == (0, 0, 0)
+
+
+def test_locked_start_resources_refreshes_stale_orm_and_rejects_missing_instance(
+    session: Session,
+    transfer_fixture: TransferFixture,
+) -> None:
+    stale_lease = session.get(WorkspaceLease, transfer_fixture.lease.id)
+    assert stale_lease is not None
+    session.execute(
+        update(WorkspaceLease)
+        .where(WorkspaceLease.id == stale_lease.id)
+        .values(status=WorkspaceLeaseStatus.RELEASING)
+        .execution_options(synchronize_session=False)
+    )
+    session.flush()
+    refreshed, instance = lock_transfer_start_resources(session, stale_lease.id)
+    assert refreshed.status == WorkspaceLeaseStatus.RELEASING
+    assert instance.id == refreshed.workspace_instance_id
+
+    session.execute(
+        update(WorkspaceLease)
+        .where(WorkspaceLease.id == stale_lease.id)
+        .values(workspace_instance_id=uuid4())
+        .execution_options(synchronize_session=False)
+    )
+    session.flush()
+    with pytest.raises(ValueError, match="WORKSPACE_INSTANCE_NOT_FOUND"):
+        lock_transfer_start_resources(session, stale_lease.id)
+
+
+def test_start_refreshes_cached_kill_switch_before_admission(
+    session: Session,
+    transfer_fixture: TransferFixture,
+    tmp_path: Any,
+) -> None:
+    setting = session.get(FileTransferSetting, "global")
+    assert setting is not None and setting.kill_switch_enabled is False
+    session.execute(
+        update(FileTransferSetting)
+        .where(FileTransferSetting.id == "global")
+        .values(kill_switch_enabled=True)
+        .execution_options(synchronize_session=False)
+    )
+    session.flush()
+
+    with pytest.raises(ValueError, match="GLOBAL_TRANSFER_DISABLED"):
+        _service(session, tmp_path).start(
+            lease=transfer_fixture.lease,
+            operator_id=transfer_fixture.user.id,
+            transfer_id="kill-switch-race",
+            direction=TransferDirection.UPLOAD,
+            extension="txt",
+            file_name_digest="a" * 64,
+        )
+    assert _counts(session, transfer_fixture.lease.id) == (0, 0, 0)
+
+
+def test_background_completion_discards_activity_added_during_provider_call(proxmox_db) -> None:
+    """A lease and STARTED transfer added outside the provider call fence win."""
+
+    operator, _admin, seeded_instance = _seed(proxmox_db)
+    instance_id = seeded_instance.id
+    observation_time = datetime(2026, 9, 12)
+    with proxmox_db() as session:
+        instance = session.get(WorkspaceInstance, instance_id)
+        assert instance is not None
+        instance.guacamole_connection_id = "redacted-connection"
+        instance.proxmox_refresh_next_attempt_at = observation_time - timedelta(seconds=1)
+        session.add(ProxmoxRefreshControl(id=1, enabled=True))
+        terminal_lease = WorkspaceLease(
+            workspace_instance_id=instance.id,
+            remote_environment_id=instance.dedicated_environment_id,
+            user_id=operator.id,
+            status=WorkspaceLeaseStatus.RELEASED,
+            started_at=observation_time - timedelta(hours=2),
+            expected_end_at=observation_time - timedelta(hours=1),
+            released_at=observation_time - timedelta(hours=1),
+            release_generation=1,
+        )
+        session.add(terminal_lease)
+        session.commit()
+        terminal_lease_id = terminal_lease.id
+
+    clock = SimpleNamespace(db=observation_time, elapsed=100.0)
+    config = ProxmoxRefreshSettings(
+        database_url="sqlite://",
+        proxmox_background_refresh_enabled=True,
+    )
+
+    class Provider:
+        calls = 0
+
+        def get_vm_status(self, **kwargs: object):
+            del kwargs
+            self.calls += 1
+            # This is a separate connection, after the reservation transaction
+            # has committed and while the provider call is outside DB locks.
+            with proxmox_db() as concurrent:
+                lease = concurrent.scalar(
+                    select(WorkspaceLease)
+                    .where(WorkspaceLease.id == terminal_lease_id)
+                    .with_for_update()
+                )
+                assert lease is not None
+                instance = concurrent.scalar(
+                    select(WorkspaceInstance)
+                    .where(WorkspaceInstance.id == lease.workspace_instance_id)
+                    .with_for_update()
+                )
+                assert instance is not None
+                lease.status = WorkspaceLeaseStatus.LEASED
+                lease.started_at = observation_time
+                lease.expected_end_at = observation_time + timedelta(hours=1)
+                lease.released_at = None
+                lease.release_reason = None
+                lease.release_generation = None
+                lease.version += 1
+                concurrent.add(
+                    FileTransferRecord(
+                        lease_id=lease.id,
+                        operator_id=operator.id,
+                        transfer_id="background-interleaved-start",
+                        direction=TransferDirection.UPLOAD,
+                        status=TransferStatus.STARTED,
+                        extension="txt",
+                        file_name_digest="a" * 64,
+                        reason_code="TRANSFER_STARTED",
+                    )
+                )
+                concurrent.commit()
+            return replace(_snapshot(), collected_at=clock.db)
+
+    provider = Provider()
+    with proxmox_db() as session:
+        result = run_refresh_tick(
+            session,
+            provider,
+            settings=config,
+            clock=lambda _session: clock.db,
+            monotonic=lambda: clock.elapsed,
+            sleep=lambda _seconds: None,
+        )
+        assert result.attempted == 1
+        assert result.discarded == 1
+        assert result.succeeded == 0
+        assert result.failed == 0
+
+    with proxmox_db() as session:
+        instance = session.get(WorkspaceInstance, instance_id)
+        assert instance is not None
+        assert instance.status == WorkspaceInstanceStatus.AVAILABLE
+        assert instance.proxmox_status is None
+        assert instance.proxmox_last_synced_at is None
+        assert instance.observation_result is None
+        transfer = session.scalar(
+            select(FileTransferRecord).where(
+                FileTransferRecord.transfer_id == "background-interleaved-start"
+            )
+        )
+        assert transfer is not None and transfer.status == TransferStatus.STARTED
+        audit_rows = list(
+            session.scalars(
+                select(AuditLog)
+                .where(
+                    AuditLog.object_type == "WORKSPACE_INSTANCE",
+                    AuditLog.object_id == instance_id,
+                )
+                .order_by(AuditLog.occurred_at, AuditLog.id)
+            )
+        )
+        assert not any(row.action == "PROXMOX_STATUS_REFRESHED" for row in audit_rows)
+        assert any(
+            row.result == "DISCARDED"
+            and row.change_summary is not None
+            and row.change_summary.get("reason") == "ELIGIBILITY_CHANGED"
+            for row in audit_rows
+        )

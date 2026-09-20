@@ -221,6 +221,56 @@ describe('HospitalDetail', () => {
     wrapper.unmount()
   })
 
+  it('polls pending availability summaries every 15 seconds and caps attempts', async () => {
+    vi.useFakeTimers()
+    Object.defineProperty(document, 'hidden', {
+      configurable: true,
+      value: false,
+    })
+    const pendingSummary = {
+      schema_version: 1 as const,
+      state: 'PENDING_UPDATE' as const,
+      observation_state: 'PENDING_UPDATE' as const,
+      reason_codes: ['INSTANCE_PROXMOX_STALE'],
+      capacity_confirmed_available: 0,
+      capacity_unknown: 1,
+      capacity_unavailable: 0,
+      capacity_total: 1,
+      capacity_state: 'UNKNOWN' as const,
+      last_success_at: null,
+      last_attempt_at: null,
+    }
+    const getHospital = vi.fn().mockResolvedValue({
+      ...operatorHospital,
+      remote_environments: [
+        {
+          ...operatorHospital.remote_environments[0],
+          availability_summary: pendingSummary,
+        },
+      ],
+    })
+    const wrapper = mount(HospitalDetail, {
+      props: {
+        api: apiWith(getHospital),
+        user: operator,
+        id: operatorHospital.id,
+      },
+    })
+    await flushPromises()
+    expect(getHospital).toHaveBeenCalledTimes(1)
+
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      await vi.advanceTimersByTimeAsync(15_000)
+      await flushPromises()
+    }
+    expect(getHospital).toHaveBeenCalledTimes(21)
+
+    await vi.advanceTimersByTimeAsync(15_000)
+    await flushPromises()
+    expect(getHospital).toHaveBeenCalledTimes(21)
+    wrapper.unmount()
+  })
+
   it('does not let an older detail refresh overwrite a saved environment', async () => {
     let resolveRefresh: ((value: unknown) => void) | undefined
     const oldDetail = {
@@ -344,6 +394,19 @@ describe('HospitalDetail', () => {
           requestable: false,
           availability_error_code: 'VM_EXTERNAL_STATUS_UNSAFE',
           availability_message: '工作空间状态待确认，请稍后重试。',
+          availability_summary: {
+            schema_version: 1 as const,
+            state: 'PENDING_UPDATE' as const,
+            observation_state: 'PENDING_UPDATE' as const,
+            reason_codes: ['INSTANCE_PROXMOX_STALE'],
+            capacity_confirmed_available: 0,
+            capacity_unknown: 1,
+            capacity_unavailable: 0,
+            capacity_total: 1,
+            capacity_state: 'UNKNOWN' as const,
+            last_success_at: null,
+            last_attempt_at: null,
+          },
         },
       ],
     })
@@ -410,16 +473,55 @@ describe('HospitalDetail', () => {
     expect(summary.text()).not.toContain('opaque-connection-detail')
   })
 
-  it('opens the request modal when application-time refresh is required', async () => {
+  it('renders additive availability summaries and safely hides legacy capacity when absent', async () => {
     const getHospital = vi.fn().mockResolvedValue({
       ...operatorHospital,
       remote_environments: [
         {
           ...operatorHospital.remote_environments[0],
-          computed_state: 'UNAVAILABLE' as const,
-          requestable: false,
-          availability_error_code: 'VM_EXTERNAL_STATUS_UNSAFE',
-          availability_message: '工作空间状态待确认，请稍后重试。',
+          workspace_policy: 'POOL' as const,
+          availability_summary: {
+            schema_version: 1 as const,
+            state: 'AVAILABLE' as const,
+            observation_state: 'MIXED' as const,
+            reason_codes: ['INSTANCE_PROXMOX_STALE'],
+            capacity_confirmed_available: 1,
+            capacity_unknown: 2,
+            capacity_unavailable: 1,
+            capacity_total: 4,
+            capacity_state: 'PARTIAL' as const,
+            last_success_at: null,
+            last_attempt_at: null,
+          },
+          occupancy: {
+            state: 'CAPACITY' as const,
+            display_name: null,
+            is_self: false,
+            phase: '共享池容量摘要',
+            started_at: null,
+            expected_end_at: null,
+            observed_at: '2026-08-11T01:01:00Z',
+            capacity_total: 4,
+            capacity_available: 1,
+          },
+        },
+        {
+          ...operatorHospital.remote_environments[0],
+          id: 'environment-summary-missing',
+          name: '缺少摘要环境',
+          workspace_policy: 'POOL' as const,
+          availability_summary: null,
+          occupancy: {
+            state: 'CAPACITY' as const,
+            display_name: null,
+            is_self: false,
+            phase: '共享池容量摘要',
+            started_at: null,
+            expected_end_at: null,
+            observed_at: '2026-08-11T01:01:00Z',
+            capacity_total: 9,
+            capacity_available: 8,
+          },
         },
       ],
     })
@@ -432,12 +534,154 @@ describe('HospitalDetail', () => {
     })
     await flushPromises()
 
+    const occupancy = wrapper.findAll(
+      '[data-testid="environment-occupancy-summary"]',
+    )
+    expect(occupancy[0]?.text()).toContain('已确认 1、待确认 2、不可用 1')
+    expect(occupancy[0]?.text()).not.toContain('共享池可用成员')
+    expect(occupancy[1]?.text()).toContain('容量状态待确认')
+    expect(occupancy[1]?.text()).not.toContain('8')
+  })
+
+  it('shows CHECK_FAILED from the summary while keeping the refreshable request action', async () => {
+    const getHospital = vi.fn().mockResolvedValue({
+      ...operatorHospital,
+      remote_environments: [
+        {
+          ...operatorHospital.remote_environments[0],
+          computed_state: 'UNAVAILABLE' as const,
+          requestable: false,
+          availability_error_code: 'VM_EXTERNAL_STATUS_UNSAFE',
+          availability_message: '工作空间状态检查失败，请稍后重试。',
+          availability_summary: {
+            schema_version: 1 as const,
+            state: 'CHECK_FAILED' as const,
+            observation_state: 'CHECK_FAILED' as const,
+            reason_codes: ['INSTANCE_PROXMOX_ERROR'],
+            capacity_confirmed_available: 0,
+            capacity_unknown: 1,
+            capacity_unavailable: 0,
+            capacity_total: 1,
+            capacity_state: 'UNKNOWN' as const,
+            last_success_at: null,
+            last_attempt_at: '2026-09-12T06:00:00Z',
+          },
+        },
+      ],
+    })
+    const wrapper = mount(HospitalDetail, {
+      props: {
+        api: apiWith(getHospital),
+        user: operator,
+        id: operatorHospital.id,
+      },
+    })
+    await flushPromises()
+
+    const card = wrapper.get('.environment-card')
+    expect(card.find('.card-topline .source-state').text()).toContain(
+      '检查失败',
+    )
+    expect(card.text()).toContain('工作空间状态检查失败，请稍后重试。')
+    expect(card.text()).toContain('状态码：VM_EXTERNAL_STATUS_UNSAFE')
+    const button = card.get('button.primary-button')
+    expect(button.attributes('disabled')).toBeUndefined()
+    expect(button.text()).toContain('申请时自动刷新状态')
+
+    await button.trigger('click')
+    expect(wrapper.find('.workspace-request-modal').exists()).toBe(true)
+  })
+
+  it('opens the request modal when application-time refresh is required', async () => {
+    const getHospital = vi.fn().mockResolvedValue({
+      ...operatorHospital,
+      remote_environments: [
+        {
+          ...operatorHospital.remote_environments[0],
+          computed_state: 'UNAVAILABLE' as const,
+          requestable: false,
+          availability_error_code: 'VM_EXTERNAL_STATUS_UNSAFE',
+          availability_message: '工作空间状态待确认，请稍后重试。',
+          availability_summary: {
+            schema_version: 1 as const,
+            state: 'PENDING_UPDATE' as const,
+            observation_state: 'PENDING_UPDATE' as const,
+            reason_codes: ['INSTANCE_PROXMOX_STALE'],
+            capacity_confirmed_available: 0,
+            capacity_unknown: 1,
+            capacity_unavailable: 0,
+            capacity_total: 1,
+            capacity_state: 'UNKNOWN' as const,
+            last_success_at: null,
+            last_attempt_at: null,
+          },
+        },
+      ],
+    })
+    const wrapper = mount(HospitalDetail, {
+      props: {
+        api: apiWith(getHospital),
+        user: operator,
+        id: operatorHospital.id,
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.get('.card-topline .source-state').text()).toContain(
+      '待更新',
+    )
     const button = wrapper.get('button.primary-button')
     expect(button.attributes('disabled')).toBeUndefined()
     expect(button.text()).toContain('申请时自动刷新状态')
 
     await button.trigger('click')
     expect(wrapper.find('.workspace-request-modal').exists()).toBe(true)
+  })
+
+  it('shows fresh NOT_RUNNING from the summary and keeps its reason with refreshable action', async () => {
+    const getHospital = vi.fn().mockResolvedValue({
+      ...operatorHospital,
+      remote_environments: [
+        {
+          ...operatorHospital.remote_environments[0],
+          computed_state: 'UNAVAILABLE' as const,
+          requestable: false,
+          availability_error_code: 'VM_EXTERNAL_STATUS_UNSAFE',
+          availability_message: 'VM 当前未处于运行状态。',
+          availability_summary: {
+            schema_version: 1 as const,
+            state: 'NOT_RUNNING' as const,
+            observation_state: 'NOT_RUNNING' as const,
+            reason_codes: ['INSTANCE_PROXMOX_NOT_RUNNING'],
+            capacity_confirmed_available: 0,
+            capacity_unknown: 0,
+            capacity_unavailable: 1,
+            capacity_total: 1,
+            capacity_state: 'EXACT' as const,
+            last_success_at: '2026-09-12T06:00:00Z',
+            last_attempt_at: '2026-09-12T06:00:00Z',
+          },
+        },
+      ],
+    })
+    const wrapper = mount(HospitalDetail, {
+      props: {
+        api: apiWith(getHospital),
+        user: operator,
+        id: operatorHospital.id,
+      },
+    })
+    await flushPromises()
+
+    const card = wrapper.get('.environment-card')
+    expect(card.find('.card-topline .source-state').text()).toContain(
+      '确定不可用',
+    )
+    expect(card.text()).toContain('VM 当前未处于运行状态。')
+    expect(card.text()).toContain('状态码：VM_EXTERNAL_STATUS_UNSAFE')
+    const button = card.get('button.primary-button')
+    expect(button.attributes('disabled')).toBeUndefined()
+    expect(button.text()).toContain('申请时自动刷新状态')
   })
 
   it('keeps the request disabled when the workspace VM is offline', async () => {
@@ -671,6 +915,16 @@ describe('HospitalDetail', () => {
       props: { api, user: operator, id: operatorHospital.id },
     })
     await flushPromises()
+
+    expect(wrapper.get('.card-topline .source-state').text()).toContain(
+      '状态待确认',
+    )
+    expect(
+      wrapper.get('button.primary-button').attributes('disabled'),
+    ).toBeUndefined()
+    expect(wrapper.get('button.primary-button').text()).toContain(
+      '申请时自动刷新状态',
+    )
 
     await wrapper.get('button.primary-button').trigger('click')
     await wrapper.get('textarea').setValue('脱敏验证')

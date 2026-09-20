@@ -733,9 +733,7 @@ def test_my_leases_history_status_and_utc_end_date_filters(workspace_db) -> None
     recent_from = (now - timedelta(days=1)).date().isoformat()
     recent_to = now.date().isoformat()
     with _client(workspace_db, user=operator, admin=admin) as client:
-        history = client.get(
-            "/api/v1/leases/mine", params={"scope": "history", "limit": 20}
-        )
+        history = client.get("/api/v1/leases/mine", params={"scope": "history", "limit": 20})
         released = client.get(
             "/api/v1/leases/mine",
             params={"scope": "history", "status": "RELEASED", "limit": 20},
@@ -896,9 +894,7 @@ def test_unknown_persisted_lease_status_is_visible_and_read_only(workspace_db) -
         session.commit()
 
     with _client(workspace_db, user=operator, admin=admin) as client:
-        current_page = client.get(
-            "/api/v1/leases/mine", params={"scope": "current", "limit": 1}
-        )
+        current_page = client.get("/api/v1/leases/mine", params={"scope": "current", "limit": 1})
         current_next_page = client.get(
             "/api/v1/leases/mine",
             params={"scope": "current", "offset": 1, "limit": 1},
@@ -2672,7 +2668,10 @@ def test_worker_iteration_expires_and_reuses_after_pve_check(workspace_db, poole
         cpu_usage=0.1,
         memory_used_bytes=1024,
         memory_max_bytes=2048,
-        collected_at=now,
+        # ``now`` is deliberately advanced to exercise expiry; the provider
+        # timestamp itself must remain within the receive-time consistency
+        # window enforced by the observation completion gate.
+        collected_at=utcnow(),
     )
     provider = FakeProxmoxProvider({(instance.proxmox_node, instance.proxmox_vm_id): snapshot})
     with workspace_db() as session:

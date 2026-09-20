@@ -7,13 +7,15 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, func, select, text, update
+from sqlalchemy import create_engine, event, func, select, text, update
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
 from app.db.models import (
+    AuditLog,
     EnvironmentType,
+    FileTransferOutbox,
     FileTransferRecord,
     FileTransferSetting,
     Hospital,
@@ -107,9 +109,7 @@ def _seed_lease(session: Session) -> tuple[uuid.UUID, uuid.UUID]:
 
 def _reset_setting(session: Session, *, enabled: bool) -> None:
     setting = session.scalar(
-        select(FileTransferSetting)
-        .where(FileTransferSetting.id == "global")
-        .with_for_update()
+        select(FileTransferSetting).where(FileTransferSetting.id == "global").with_for_update()
     )
     assert setting is not None
     setting.kill_switch_enabled = enabled
@@ -127,7 +127,13 @@ def _service(session: Session, tmp_path: Path) -> FileTransferService:
     )
 
 
-def _thread_sql_marker(engine: Engine, marker: threading.Event, thread_id: int) -> None:
+def _thread_sql_marker(
+    engine: Engine,
+    marker: threading.Event,
+    thread_id: int,
+    *,
+    table_name: str = "file_transfer_settings",
+) -> None:
     """Mark the worker's actual SELECT/INSERT, not merely its intent to run."""
 
     from sqlalchemy import event
@@ -143,10 +149,55 @@ def _thread_sql_marker(engine: Engine, marker: threading.Event, thread_id: int) 
         if threading.get_ident() != thread_id:
             return
         normalized = " ".join(statement.lower().split())
-        if "file_transfer_settings" in normalized and "for update" in normalized:
+        if table_name in normalized and "for update" in normalized:
             marker.set()
 
     event.listen(engine, "before_cursor_execute", before_cursor_execute)
+
+
+def _run_admin_controller(
+    engine: Engine,
+    marker: threading.Event,
+    *,
+    table_name: str = "file_transfer_settings",
+    after_lock: bool = False,
+    hold: threading.Event | None = None,
+):
+    """Run the production admin controller through its explicit test seam."""
+
+    from app.workspaces.file_transfer_admin import _production_engine, _run_update
+
+    owner_thread_id = threading.get_ident()
+    admin_engine = _production_engine(engine.url.render_as_string(hide_password=False))
+
+    def observe(
+        _connection: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        if threading.get_ident() != owner_thread_id:
+            return
+        normalized = " ".join(statement.lower().split())
+        if table_name in normalized and "for update" in normalized:
+            marker.set()
+            if hold is not None:
+                assert hold.wait(5), "admin controller lock hold was not released"
+
+    hook = "after_cursor_execute" if after_lock else "before_cursor_execute"
+    event.listen(admin_engine, hook, observe)
+    try:
+        return _run_update(
+            enabled=True,
+            actor_user_id=None,
+            source_ip=None,
+            session_factory=sessionmaker(admin_engine, autoflush=False, expire_on_commit=False),
+        )
+    finally:
+        event.remove(admin_engine, hook, observe)
+        admin_engine.dispose()
 
 
 def test_mysql_start_and_kill_switch_commit_orders_have_no_active_escape(tmp_path: Path) -> None:
@@ -174,17 +225,30 @@ def test_mysql_start_and_kill_switch_commit_orders_have_no_active_escape(tmp_pat
             lease_id, operator_id = _seed_lease(setup)
             setup.commit()
 
-        # Administrator obtains the global row first.  START must block on
-        # that same row and, after the administrator commits, reject admission.
-        anchor = Session(engine)
-        anchor.execute(text("SET SESSION innodb_lock_wait_timeout = 15"))
-        anchor.execute(
-            select(FileTransferSetting)
-            .where(FileTransferSetting.id == "global")
-            .with_for_update()
-        )
-        admin_service = _service(anchor, tmp_path)
-        assert admin_service.set_kill_switch(enabled=True) == 0
+        # The production controller obtains the global row first.  Keep its
+        # lock held after the actual FOR UPDATE returned so START must block on
+        # that same row and, after the controller commits, reject admission.
+        admin_lock_seen = threading.Event()
+        release_admin = threading.Event()
+        admin_result: list[object] = []
+        admin_error: list[str] = []
+
+        def run_admin_first() -> None:
+            try:
+                admin_result.append(
+                    _run_admin_controller(
+                        engine,
+                        admin_lock_seen,
+                        after_lock=True,
+                        hold=release_admin,
+                    )
+                )
+            except Exception as error:  # pragma: no cover - failure is asserted below
+                admin_error.append(str(error))
+
+        admin_thread = threading.Thread(target=run_admin_first)
+        admin_thread.start()
+        assert admin_lock_seen.wait(5), "admin did not acquire the setting FOR UPDATE lock"
         worker_lock_seen = threading.Event()
         worker_ready = threading.Event()
         worker_done = threading.Event()
@@ -216,17 +280,25 @@ def test_mysql_start_and_kill_switch_commit_orders_have_no_active_escape(tmp_pat
         worker_thread.start()
         assert worker_ready.wait(5)
         assert worker_lock_seen.wait(5), "START did not attempt the global FOR UPDATE lock"
-        anchor.commit()
-        anchor.close()
+        assert not worker_done.wait(0.3)
+        release_admin.set()
+        admin_thread.join(timeout=15)
         assert worker_done.wait(15)
         worker_thread.join(timeout=1)
+        assert not admin_thread.is_alive()
+        assert admin_error == []
+        assert len(admin_result) == 1
+        assert admin_result[0].cancelled_count == 0
         assert worker_result == ["GLOBAL_TRANSFER_DISABLED"]
         with Session(engine) as verify:
-            assert verify.scalar(
-                select(func.count(FileTransferRecord.id)).where(
-                    FileTransferRecord.status == TransferStatus.STARTED
+            assert (
+                verify.scalar(
+                    select(func.count(FileTransferRecord.id)).where(
+                        FileTransferRecord.status == TransferStatus.STARTED
+                    )
                 )
-            ) == 0
+                == 0
+            )
             _reset_setting(verify, enabled=False)
             lease_id, operator_id = _seed_lease(verify)
             verify.commit()
@@ -235,6 +307,7 @@ def test_mysql_start_and_kill_switch_commit_orders_have_no_active_escape(tmp_pat
         # The administrator then waits on the same row; after START commits,
         # the administrator must observe and cancel that record in one txn.
         start_inserted = threading.Event()
+        start_setting_seen = threading.Event()
         release_start = threading.Event()
         start_error: list[str] = []
         start_thread_id: list[int] = []
@@ -242,7 +315,12 @@ def test_mysql_start_and_kill_switch_commit_orders_have_no_active_escape(tmp_pat
 
         def start_first() -> None:
             start_thread_id.append(threading.get_ident())
-            _thread_sql_marker(engine, worker_lock_seen, start_thread_id[0])
+            _thread_sql_marker(
+                engine,
+                start_setting_seen,
+                start_thread_id[0],
+                table_name="file_transfer_settings",
+            )
             with Session(engine) as worker:
                 try:
                     lease = worker.get(WorkspaceLease, lease_id)
@@ -255,6 +333,7 @@ def test_mysql_start_and_kill_switch_commit_orders_have_no_active_escape(tmp_pat
                         file_name_digest="b" * 64,
                         extension="txt",
                     )
+                    assert start_setting_seen.wait(5), "START did not reach the setting lock"
                     start_inserted.set()
                     assert release_start.wait(15)
                     worker.commit()
@@ -266,41 +345,68 @@ def test_mysql_start_and_kill_switch_commit_orders_have_no_active_escape(tmp_pat
         start_thread.start()
         assert start_inserted.wait(15)
 
-        admin_started = threading.Event()
         admin_lock_seen = threading.Event()
-        admin_result: list[int] = []
+        admin_result: list[object] = []
+        admin_error: list[str] = []
 
         def kill_after_start() -> None:
-            _thread_sql_marker(engine, admin_lock_seen, threading.get_ident())
-            admin_started.set()
-            with Session(engine) as admin:
-                try:
-                    admin_result.append(_service(admin, tmp_path).set_kill_switch(enabled=True))
-                    admin.commit()
-                except Exception as error:  # pragma: no cover - failure is asserted below
-                    admin.rollback()
-                    start_error.append(str(error))
+            try:
+                # S0 must omit the uncommitted START; the marker proves the
+                # controller then reached the real setting lock attempt.
+                admin_result.append(_run_admin_controller(engine, admin_lock_seen))
+            except Exception as error:  # pragma: no cover - failure is asserted below
+                admin_error.append(str(error))
 
         admin_thread = threading.Thread(target=kill_after_start)
         admin_thread.start()
-        assert admin_started.wait(5)
-        assert admin_lock_seen.wait(5), "kill switch did not attempt the global FOR UPDATE lock"
+        assert admin_lock_seen.wait(5), "kill switch did not attempt the setting FOR UPDATE lock"
         release_start.set()
         start_thread.join(timeout=20)
         admin_thread.join(timeout=20)
         assert not start_thread.is_alive() and not admin_thread.is_alive()
         assert start_error == []
-        assert admin_result == [1]
+        assert admin_error == []
+        assert len(admin_result) == 1
+        assert admin_result[0].cancelled_count == 1
         with Session(engine) as verify:
-            assert verify.scalar(
-                select(func.count(FileTransferRecord.id)).where(
-                    FileTransferRecord.status == TransferStatus.STARTED
+            assert (
+                verify.scalar(
+                    select(func.count(FileTransferRecord.id)).where(
+                        FileTransferRecord.status == TransferStatus.STARTED
+                    )
                 )
-            ) == 0
-            assert verify.scalar(
-                select(FileTransferRecord.status).where(
+                == 0
+            )
+            assert (
+                verify.scalar(
+                    select(FileTransferRecord.status).where(
+                        FileTransferRecord.transfer_id == start_transfer_id
+                    )
+                )
+                == TransferStatus.CANCELLED
+            )
+            record_id = verify.scalar(
+                select(FileTransferRecord.id).where(
                     FileTransferRecord.transfer_id == start_transfer_id
                 )
-            ) == TransferStatus.CANCELLED
+            )
+            assert (
+                verify.scalar(
+                    select(func.count(FileTransferOutbox.id)).where(
+                        FileTransferOutbox.transfer_id == record_id,
+                        FileTransferOutbox.event_kind == "CANCELLED",
+                    )
+                )
+                == 1
+            )
+            assert (
+                verify.scalar(
+                    select(func.count(AuditLog.id)).where(
+                        AuditLog.object_id == record_id,
+                        AuditLog.action == "FILE_TRANSFER_CANCELLED",
+                    )
+                )
+                == 1
+            )
     finally:
         engine.dispose()

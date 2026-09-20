@@ -13,6 +13,7 @@ import {
 import {
   ApiError,
   type ApiFreshness,
+  type AvailabilitySummary,
   type CurrentUser,
   type EnvironmentType,
   type HospitalDetailsResponse,
@@ -62,6 +63,11 @@ let formTrigger: HTMLElement | null = null
 let requestSequence = 0
 let detailMutationRevision = 0
 let mounted = false
+const AVAILABILITY_POLL_INTERVAL_MS = 15_000
+const AVAILABILITY_POLL_WINDOW_MS = 5 * 60_000
+const AVAILABILITY_POLL_MAX_ATTEMPTS = 20
+let availabilityPollStartedAt: number | null = null
+let availabilityPollAttempts = 0
 
 type WorkspaceAvailability =
   'loading' | 'available' | 'refreshable' | 'busy' | 'offline' | 'unknown'
@@ -105,6 +111,19 @@ const availabilityLabels: Record<WorkspaceAvailability, string> = {
   offline: '暂不可用',
   unknown: '状态待确认',
 }
+const availabilitySummaryLabels: Record<string, string> = {
+  DISABLED: '已停用',
+  CONFIGURATION_ERROR: '配置异常',
+  BUSY_OR_BLOCKED: '忙碌或受阻',
+  AVAILABLE: '已确认可用',
+  CHECK_FAILED: '检查失败',
+  PENDING_UPDATE: '待更新',
+  NOT_RUNNING: '确定不可用',
+}
+const availabilitySummaryPollStates = new Set([
+  'PENDING_UPDATE',
+  'CHECK_FAILED',
+])
 
 function formatDate(value: string | null | undefined): string {
   return value ? formatApiDateTime(value) : '暂无记录'
@@ -156,6 +175,59 @@ function loadAvailability(items: RemoteEnvironment[]) {
   )
 }
 
+function environmentAvailabilityLabel(environment: RemoteEnvironment): string {
+  const summaryState = environment.availability_summary?.state
+  if (summaryState) {
+    return availabilitySummaryLabels[summaryState] ?? availabilityLabels.unknown
+  }
+  return availabilityLabels.unknown
+}
+
+function environmentCapacityLabel(
+  summary: AvailabilitySummary | null | undefined,
+): string {
+  if (!summary) return '容量状态待确认'
+  if (summary.capacity_state === 'EXACT') {
+    return `已确认可用 ${summary.capacity_confirmed_available}/${summary.capacity_total}`
+  }
+  return `已确认 ${summary.capacity_confirmed_available}、待确认 ${summary.capacity_unknown}、不可用 ${summary.capacity_unavailable}`
+}
+
+const availabilitySummaryNeedsPolling = computed(() =>
+  environments.value.some((environment) =>
+    availabilitySummaryPollStates.has(
+      environment.availability_summary?.state ?? '',
+    ),
+  ),
+)
+
+function resetAvailabilityPollBudget(): void {
+  availabilityPollStartedAt = null
+  availabilityPollAttempts = 0
+}
+
+function availabilityPollBudgetAvailable(): boolean {
+  if (!availabilitySummaryNeedsPolling.value) {
+    resetAvailabilityPollBudget()
+    return false
+  }
+  if (availabilityPollStartedAt === null) {
+    availabilityPollStartedAt = Date.now()
+    availabilityPollAttempts = 0
+  }
+  return (
+    availabilityPollAttempts < AVAILABILITY_POLL_MAX_ATTEMPTS &&
+    Date.now() - availabilityPollStartedAt <= AVAILABILITY_POLL_WINDOW_MS
+  )
+}
+
+function beginAvailabilityPollAttempt(): boolean {
+  if (!availabilitySummaryNeedsPolling.value) return true
+  if (!availabilityPollBudgetAvailable()) return false
+  availabilityPollAttempts += 1
+  return true
+}
+
 function openRequest(environment: RemoteEnvironment, event?: MouseEvent) {
   requestNotice.value = ''
   requestTrigger = (event?.currentTarget as HTMLElement | null) ?? null
@@ -185,6 +257,7 @@ async function refreshAfterAcquired() {
     applyFreshness(result.freshness)
     environments.value = result.remote_environments ?? []
     contractAvailable.value = result.remote_environments !== undefined
+    availabilityPollBudgetAvailable()
     if (contractAvailable.value && props.user.role !== 'ADMIN') {
       await loadAvailability(environments.value)
     }
@@ -331,6 +404,7 @@ async function saveEnvironment() {
     environments.value = editing.value
       ? environments.value.map((item) => (item.id === saved.id ? saved : item))
       : [...environments.value, saved]
+    availabilityPollBudgetAvailable()
     closeForm(true)
     contractAvailable.value = true
     saveNotice.value = '远程环境扩展配置已保存。'
@@ -379,6 +453,7 @@ async function load(preserveView = false) {
     applyFreshness(result.freshness)
     environments.value = result.remote_environments ?? []
     contractAvailable.value = result.remote_environments !== undefined
+    availabilityPollBudgetAvailable()
     await loadPools()
     if (contractAvailable.value && props.user.role !== 'ADMIN') {
       await loadAvailability(environments.value)
@@ -429,17 +504,27 @@ const hasDetailTransition = computed(
     ),
 )
 
+const detailPollIntervalMs = computed(() =>
+  availabilitySummaryNeedsPolling.value ? AVAILABILITY_POLL_INTERVAL_MS : 5_000,
+)
+
 const polling = createBoundedPolling({
   isActive: () =>
-    hasDetailTransition.value && !refreshing.value && !saving.value,
-  intervalMs: () => 5_000,
-  refresh: async () => load(true),
+    (hasDetailTransition.value || availabilityPollBudgetAvailable()) &&
+    !refreshing.value &&
+    !saving.value,
+  intervalMs: () => detailPollIntervalMs.value,
+  refresh: async (source) => {
+    if (source === 'manual') resetAvailabilityPollBudget()
+    else if (!beginAvailabilityPollAttempt()) return false
+    return load(true)
+  },
 })
 
 const freshnessIsStale = computed(() => {
   if (polling.stale.value) return true
   const age = freshnessAgeMs(freshness.value, freshnessReceivedAt.value)
-  return Boolean(age !== null && age > 10_000)
+  return Boolean(age !== null && age > detailPollIntervalMs.value * 2)
 })
 
 watch(formOpen, (open) => {
@@ -599,11 +684,7 @@ onBeforeUnmount(() => {
                   {{ environmentTypeLabels[environment.environment_type] }}
                   <template v-if="user.role !== 'ADMIN'">
                     ·
-                    {{
-                      availabilityLabels[
-                        availability[environment.id] || 'unknown'
-                      ]
-                    }}
+                    {{ environmentAvailabilityLabel(environment) }}
                   </template>
                 </span>
               </div>
@@ -668,12 +749,8 @@ onBeforeUnmount(() => {
                 <template
                   v-else-if="environment.occupancy.state === 'CAPACITY'"
                 >
-                  共享池可用成员：{{
-                    environment.occupancy.capacity_available ?? '未知'
-                  }}
-                  /
                   {{
-                    environment.occupancy.capacity_total ?? '未知'
+                    environmentCapacityLabel(environment.availability_summary)
                   }}（仅显示容量摘要）
                 </template>
                 <template

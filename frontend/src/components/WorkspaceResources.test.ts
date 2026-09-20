@@ -4,9 +4,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type {
   ApiCollection,
+  AvailabilitySummaryState,
   CurrentUser,
   PlatformApi,
   RemoteEnvironment,
+  RemoteEnvironmentCollection,
   RemoteEnvironmentOption,
   WorkspaceInstanceAdmin,
   WorkspacePool,
@@ -71,7 +73,9 @@ function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
   const api = {
     listWorkspacePools: vi.fn().mockResolvedValue([pool]),
     listAdminWorkspaceInstances: vi.fn().mockResolvedValue([instance]),
-    listRemoteEnvironments: vi.fn().mockResolvedValue([]),
+    listRemoteEnvironments: vi
+      .fn()
+      .mockResolvedValue(environmentPage([], 0, 0)),
     createWorkspacePool: vi.fn().mockResolvedValue(pool),
     updateWorkspacePool: vi.fn().mockResolvedValue({ ...pool, enabled: true }),
     createWorkspaceInstance: vi.fn().mockResolvedValue(instance),
@@ -190,11 +194,16 @@ function environmentPage(
   items: RemoteEnvironment[],
   total: number,
   offset: number,
-): ApiCollection<RemoteEnvironment> {
-  const page = items as ApiCollection<RemoteEnvironment>
+  summaryState: AvailabilitySummaryState | null = null,
+): RemoteEnvironmentCollection {
+  const page = items as RemoteEnvironmentCollection
   page.total = total
   page.offset = offset
   page.limit = 10
+  page.applied_summary_query = {
+    summary_state: summaryState,
+    summary_sort: 'CAPACITY',
+  }
   return page
 }
 
@@ -254,7 +263,7 @@ describe('WorkspaceResources', () => {
       .mockRejectedValue(new Error('resource poll failed'))
     const listRemoteEnvironments = vi
       .fn()
-      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(environmentPage([], 0, 0))
       .mockRejectedValue(new Error('resource poll failed'))
     const api = apiWith({
       listWorkspacePools,
@@ -394,7 +403,8 @@ describe('WorkspaceResources', () => {
     expect(checklist.text()).toContain('待复用检查')
     expect(checklist.text()).toContain('工作空间清理未完成')
     expect(checklist.text()).toContain('已排除成员')
-    expect(checklist.text()).toMatch(/安全成员\s*0\/\s*2/)
+    expect(checklist.text()).toContain('可用性摘要')
+    expect(checklist.text()).toContain('状态待确认')
   })
 
   it('labels pool counts as instances and reusable instances', async () => {
@@ -693,6 +703,95 @@ describe('WorkspaceResources', () => {
       'value',
       '重新打开详情名称',
     )
+    wrapper.unmount()
+  })
+
+  it('keeps a reopened detail locked when a capacity refresh interleaves with a stale detail error', async () => {
+    const firstDetail = deferred<WorkspaceInstanceAdmin>()
+    const secondDetail = deferred<WorkspaceInstanceAdmin>()
+    const capacityRefresh = deferred<RemoteEnvironmentCollection>()
+    const getAdminWorkspaceInstance = vi
+      .fn()
+      .mockReturnValueOnce(firstDetail.promise)
+      .mockReturnValueOnce(secondDetail.promise)
+    const refreshedEnvironment = environmentFixture(0, {
+      id: 'environment-capacity-refresh',
+      name: '容量刷新结果',
+      availability_summary: {
+        schema_version: 1,
+        state: 'AVAILABLE',
+        observation_state: 'FRESH_RUNNING',
+        reason_codes: [],
+        capacity_confirmed_available: 2,
+        capacity_unknown: 0,
+        capacity_unavailable: 0,
+        capacity_total: 2,
+        capacity_state: 'EXACT',
+        last_success_at: null,
+        last_attempt_at: null,
+      },
+    })
+    const listRemoteEnvironments = vi
+      .fn()
+      .mockResolvedValueOnce(environmentPage([], 0, 0))
+      .mockReturnValueOnce(capacityRefresh.promise)
+    const api = apiWith({ getAdminWorkspaceInstance, listRemoteEnvironments })
+    const wrapper = mount(WorkspaceResources, {
+      attachTo: document.body,
+      props: { api, user: admin },
+    })
+    await flushPromises()
+
+    const editButton = wrapper
+      .findAll('button')
+      .find((button) => button.text() === '编辑')
+    expect(editButton).toBeDefined()
+    await editButton?.trigger('click')
+    await wrapper.get('[data-testid="refresh-resources"]').trigger('click')
+    await flushPromises()
+    expect(listRemoteEnvironments).toHaveBeenCalledTimes(2)
+
+    await wrapper
+      .get('[role="dialog"] button[aria-label="关闭"]')
+      .trigger('click')
+    await nextTick()
+
+    capacityRefresh.resolve(environmentPage([refreshedEnvironment], 1, 0))
+    await flushPromises()
+    expect(wrapper.text()).toContain('容量刷新结果')
+    expect(
+      wrapper.get('[data-testid="resource-summary-query-applied"]').text(),
+    ).toContain('容量排序已应用')
+
+    await editButton?.trigger('click')
+    await nextTick()
+    const reopenedDialog = wrapper.get('[role="dialog"]')
+    const focusAfterReopen = document.activeElement
+    expect(reopenedDialog.element.contains(focusAfterReopen)).toBe(true)
+
+    firstDetail.reject(new Error('过期详情失败'))
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('工作空间资源详情读取失败')
+    expect(
+      wrapper.find('[data-testid="instance-detail-loading"]').exists(),
+    ).toBe(true)
+    expect(
+      wrapper.get('form button[type="submit"]').attributes('disabled'),
+    ).toBeDefined()
+    expect(document.activeElement).toBe(focusAfterReopen)
+    expect(
+      wrapper.get('form button[type="submit"]').attributes('disabled'),
+    ).toBeDefined()
+
+    secondDetail.resolve({ ...instance, vm_name: '当前重开详情' })
+    await flushPromises()
+    expect(wrapper.get('#instance-vm-name').element).toHaveProperty(
+      'value',
+      '当前重开详情',
+    )
+    expect(
+      wrapper.get('form button[type="submit"]').attributes('disabled'),
+    ).toBeUndefined()
     wrapper.unmount()
   })
 
@@ -1123,12 +1222,227 @@ describe('WorkspaceResources', () => {
     expect(listRemoteEnvironments).toHaveBeenLastCalledWith({
       name: 'B合成环境-4',
       status: 'ENABLED',
+      summary_state: undefined,
+      summary_sort: 'CAPACITY',
       offset: 0,
       limit: 10,
     })
     expect(
       wrapper.get('[data-testid="resource-page-summary"]').text(),
     ).toContain('共 5 个结果')
+    wrapper.unmount()
+  })
+
+  it('finds the only AVAILABLE environment beyond page one and resets filtered pagination', async () => {
+    const all = Array.from({ length: 11 }, (_, index) =>
+      environmentFixture(index, {
+        name: `synthetic-${index}`,
+        availability_summary: {
+          schema_version: 1,
+          state: index === 10 ? 'AVAILABLE' : 'NOT_RUNNING',
+          observation_state: index === 10 ? 'FRESH_RUNNING' : 'NOT_RUNNING',
+          reason_codes: [],
+          capacity_confirmed_available: index === 10 ? 1 : 0,
+          capacity_unknown: 0,
+          capacity_unavailable: index === 10 ? 0 : 1,
+          capacity_total: 1,
+          capacity_state: 'EXACT',
+          last_success_at: null,
+          last_attempt_at: null,
+        },
+      }),
+    )
+    const listRemoteEnvironments = vi.fn(
+      async (query?: {
+        summary_state?: AvailabilitySummaryState
+        offset?: number
+        limit?: number
+      }) => {
+        const filtered = query?.summary_state
+          ? all.filter(
+              (item) =>
+                item.availability_summary?.state === query.summary_state,
+            )
+          : all
+        const offset = query?.offset ?? 0
+        return environmentPage(
+          filtered.slice(offset, offset + (query?.limit ?? 10)),
+          filtered.length,
+          offset,
+          query?.summary_state ?? null,
+        )
+      },
+    )
+    const wrapper = mount(WorkspaceResources, {
+      props: { api: apiWith({ listRemoteEnvironments }), user: admin },
+    })
+    await flushPromises()
+    await wrapper.get('#resource-summary-filter').setValue('AVAILABLE')
+    await wrapper
+      .get('[data-testid="resource-filters"] button')
+      .trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('synthetic-10')
+    expect(listRemoteEnvironments).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        summary_state: 'AVAILABLE',
+        summary_sort: 'CAPACITY',
+        offset: 0,
+        limit: 10,
+      }),
+    )
+    expect(
+      wrapper.get('[data-testid="resource-page-summary"]').text(),
+    ).toContain('共 1 个结果')
+    expect(
+      wrapper.get('[data-testid="resource-page-summary"]').text(),
+    ).toContain('第 1 / 1 页')
+    expect(wrapper.findAll('[data-testid="resource-card"]')).toHaveLength(1)
+    await wrapper
+      .get('[data-testid="resource-filters"] button:last-child')
+      .trigger('click')
+    await flushPromises()
+    await wrapper
+      .get('[data-testid="resource-pagination"] button:last-child')
+      .trigger('click')
+    await flushPromises()
+    await wrapper.get('#resource-summary-filter').setValue('AVAILABLE')
+    await wrapper
+      .get('[data-testid="resource-filters"] button')
+      .trigger('click')
+    await flushPromises()
+    expect(listRemoteEnvironments).toHaveBeenLastCalledWith(
+      expect.objectContaining({ offset: 0, limit: 10 }),
+    )
+    expect(
+      wrapper.get('[data-testid="resource-page-summary"]').text(),
+    ).toContain('第 1 / 1 页')
+    expect(listRemoteEnvironments).toHaveBeenCalledTimes(5)
+    wrapper.unmount()
+  })
+
+  it('renders server-ordered summary results with a safe missing-summary fallback', async () => {
+    const summary = (state: 'AVAILABLE' | 'PENDING_UPDATE') => ({
+      schema_version: 1 as const,
+      state,
+      observation_state:
+        state === 'AVAILABLE'
+          ? ('FRESH_RUNNING' as const)
+          : ('PENDING_UPDATE' as const),
+      reason_codes: [],
+      capacity_confirmed_available: state === 'AVAILABLE' ? 2 : 0,
+      capacity_unknown: state === 'AVAILABLE' ? 0 : 1,
+      capacity_unavailable: 0,
+      capacity_total: 2,
+      capacity_state:
+        state === 'AVAILABLE' ? ('EXACT' as const) : ('UNKNOWN' as const),
+      last_success_at: null,
+      last_attempt_at: null,
+    })
+    const environments = [
+      environmentFixture(2, {
+        id: 'environment-summary-missing',
+        name: '缺少摘要环境',
+        availability_summary: null,
+      }),
+      environmentFixture(1, {
+        id: 'environment-summary-unknown',
+        name: '待更新环境',
+        availability_summary: summary('PENDING_UPDATE'),
+      }),
+      environmentFixture(0, {
+        id: 'environment-summary-confirmed',
+        name: '已确认环境',
+        availability_summary: summary('AVAILABLE'),
+      }),
+    ]
+    const listRemoteEnvironments = vi
+      .fn()
+      .mockResolvedValueOnce(
+        environmentPage(
+          [environments[2]!, environments[0]!, environments[1]!],
+          3,
+          0,
+        ),
+      )
+      .mockResolvedValueOnce(
+        environmentPage([environments[1]!], 1, 0, 'PENDING_UPDATE'),
+      )
+    const wrapper = mount(WorkspaceResources, {
+      props: { api: apiWith({ listRemoteEnvironments }), user: admin },
+    })
+    await flushPromises()
+
+    const cards = wrapper.findAll('[data-testid="resource-card"]')
+    expect(cards[0]?.text()).toContain('已确认 2')
+    expect(wrapper.text()).toContain('缺少摘要环境')
+    expect(
+      wrapper.get('[data-testid="availability-summary-missing"]').text(),
+    ).toContain('状态待确认')
+
+    await wrapper.get('#resource-summary-filter').setValue('PENDING_UPDATE')
+    await wrapper
+      .get('[data-testid="resource-filters"] button')
+      .trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="resource-card"]')).toHaveLength(1)
+    expect(wrapper.text()).toContain('待更新环境')
+    expect(wrapper.text()).not.toContain('已确认环境')
+    expect(listRemoteEnvironments).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        summary_state: 'PENDING_UPDATE',
+        summary_sort: 'CAPACITY',
+        offset: 0,
+      }),
+    )
+    wrapper.unmount()
+  })
+
+  it('polls pending availability summaries every 15 seconds and caps attempts', async () => {
+    vi.useFakeTimers()
+    Object.defineProperty(document, 'hidden', {
+      configurable: true,
+      value: false,
+    })
+    const pendingSummary = {
+      schema_version: 1 as const,
+      state: 'PENDING_UPDATE' as const,
+      observation_state: 'PENDING_UPDATE' as const,
+      reason_codes: ['INSTANCE_PROXMOX_STALE'],
+      capacity_confirmed_available: 0,
+      capacity_unknown: 1,
+      capacity_unavailable: 0,
+      capacity_total: 1,
+      capacity_state: 'UNKNOWN' as const,
+      last_success_at: null,
+      last_attempt_at: null,
+    }
+    const listRemoteEnvironments = vi.fn().mockResolvedValue(
+      environmentPage(
+        [
+          environmentFixture(0, {
+            availability_summary: pendingSummary,
+          }),
+        ],
+        1,
+        0,
+      ),
+    )
+    const wrapper = mount(WorkspaceResources, {
+      props: { api: apiWith({ listRemoteEnvironments }), user: admin },
+    })
+    await flushPromises()
+    expect(listRemoteEnvironments).toHaveBeenCalledTimes(1)
+
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      await vi.advanceTimersByTimeAsync(15_000)
+      await flushPromises()
+    }
+    expect(listRemoteEnvironments).toHaveBeenCalledTimes(21)
+
+    await vi.advanceTimersByTimeAsync(15_000)
+    await flushPromises()
+    expect(listRemoteEnvironments).toHaveBeenCalledTimes(21)
     wrapper.unmount()
   })
 
@@ -1413,7 +1727,7 @@ describe('WorkspaceResources', () => {
     wrapper.unmount()
   })
 
-  it('preserves an existing dedicated binding through option lookup and PATCH', async () => {
+  it('keeps summary filtering separate from an existing dedicated binding option lookup and PATCH', async () => {
     const bound = {
       ...instance,
       pool_id: null,
@@ -1421,6 +1735,10 @@ describe('WorkspaceResources', () => {
       assignment_type: 'DEDICATED' as const,
     }
     const listAdminWorkspaceInstances = vi.fn().mockResolvedValue([bound])
+    const listRemoteEnvironments = vi
+      .fn()
+      .mockResolvedValueOnce(environmentPage([], 0, 0))
+      .mockResolvedValueOnce(environmentPage([], 0, 0, 'PENDING_UPDATE'))
     const listRemoteEnvironmentOptions = vi
       .fn()
       .mockImplementation(async (query?: { ids?: string[] }) =>
@@ -1435,12 +1753,24 @@ describe('WorkspaceResources', () => {
     const updateWorkspaceInstance = vi.fn().mockResolvedValue(bound)
     const api = apiWith({
       listAdminWorkspaceInstances,
-      listRemoteEnvironments: vi.fn().mockResolvedValue([]),
+      listRemoteEnvironments,
       listRemoteEnvironmentOptions,
       updateWorkspaceInstance,
     })
     const wrapper = mount(WorkspaceResources, { props: { api, user: admin } })
     await flushPromises()
+    await wrapper.get('#resource-summary-filter').setValue('PENDING_UPDATE')
+    await wrapper
+      .get('[data-testid="resource-filters"] button')
+      .trigger('click')
+    await flushPromises()
+    expect(listRemoteEnvironments).toHaveBeenLastCalledWith(
+      expect.objectContaining({ summary_state: 'PENDING_UPDATE' }),
+    )
+    expect(
+      wrapper.get('[data-testid="resource-summary-query-applied"]').text(),
+    ).toContain('摘要筛选已应用')
+
     await wrapper
       .findAll('button')
       .find((button) => button.text() === '编辑')
@@ -1451,6 +1781,17 @@ describe('WorkspaceResources', () => {
     expect((select.element as HTMLSelectElement).value).toBe(
       'environment-bound',
     )
+    expect(listRemoteEnvironmentOptions).toHaveBeenCalledWith(
+      expect.objectContaining({ ids: ['environment-bound'] }),
+    )
+    expect(
+      listRemoteEnvironmentOptions.mock.calls.every(([query]) =>
+        query
+          ? !Object.prototype.hasOwnProperty.call(query, 'summary_state') &&
+            !Object.prototype.hasOwnProperty.call(query, 'summary_sort')
+          : true,
+      ),
+    ).toBe(true)
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(updateWorkspaceInstance).toHaveBeenCalledWith(

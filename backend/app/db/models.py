@@ -13,6 +13,7 @@ from enum import Enum
 from typing import Any
 
 from sqlalchemy import (
+    CHAR,
     JSON,
     BigInteger,
     Boolean,
@@ -27,7 +28,7 @@ from sqlalchemy import (
 from sqlalchemy import (
     Enum as SAEnum,
 )
-from sqlalchemy.dialects.mysql import DATETIME
+from sqlalchemy.dialects.mysql import DATETIME, TINYINT
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql.functions import FunctionElement
@@ -484,10 +485,24 @@ class WorkspaceInstance(TimestampMixin, Base):
             "(pool_id IS NOT NULL AND dedicated_environment_id IS NULL)",
             name="ck_workspace_instances_assignment_xor",
         ),
+        CheckConstraint(
+            "proxmox_refresh_failure_count >= 0",
+            name="ck_workspace_instances_refresh_failure_count",
+        ),
+        CheckConstraint(
+            "observation_result IS NULL OR observation_result IN ('SUCCESS', 'FAILURE')",
+            name="ck_workspace_instances_observation_result",
+        ),
         Index("ix_workspace_instances_pool_id", "pool_id"),
         Index("ix_workspace_instances_dedicated_environment_id", "dedicated_environment_id"),
         Index("ix_workspace_instances_status", "status"),
         Index("ix_workspace_instances_proxmox_status", "proxmox_status"),
+        Index("ix_workspace_instances_refresh_scan", "status", "reuse_status", "id"),
+        Index(
+            "ix_workspace_instances_refresh_due",
+            "proxmox_refresh_next_attempt_at",
+            "id",
+        ),
     )
 
     id = uuid_column()
@@ -555,6 +570,29 @@ class WorkspaceInstance(TimestampMixin, Base):
     proxmox_last_synced_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
     proxmox_last_error_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
     proxmox_last_error_code: Mapped[str | None] = mapped_column(String(64))
+    observation_generation: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    observation_applied_generation: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    observation_binding_revision: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    observation_settled_generation: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    observation_started_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    observation_received_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    observation_deadline_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    observation_binding_hash: Mapped[str | None] = mapped_column(CHAR(64))
+    proxmox_refresh_claim_hash: Mapped[str | None] = mapped_column(CHAR(64))
+    proxmox_refresh_claim_until: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    proxmox_refresh_next_attempt_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    proxmox_refresh_failure_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    observation_result: Mapped[str | None] = mapped_column(String(16))
 
     pool: Mapped[WorkspacePool | None] = relationship(back_populates="instances")
     dedicated_environment: Mapped[RemoteEnvironment | None] = relationship(
@@ -564,6 +602,46 @@ class WorkspaceInstance(TimestampMixin, Base):
     lease_slot: Mapped[WorkspaceLeaseSlot | None] = relationship(
         back_populates="workspace_instance", uselist=False
     )
+
+
+class ProxmoxRefreshControl(Base):
+    """The single durable coordination row shared by refresh workers."""
+
+    __tablename__ = "proxmox_refresh_control"
+    __table_args__ = table_args(
+        CheckConstraint("id = 1", name="ck_proxmox_refresh_control_singleton"),
+        CheckConstraint(
+            "consecutive_failures >= 0",
+            name="ck_proxmox_refresh_control_consecutive_failures",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(
+        Integer().with_variant(TINYINT(), "mysql"),
+        primary_key=True,
+        default=1,
+        server_default="1",
+    )
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    owner_hash: Mapped[str | None] = mapped_column(CHAR(64))
+    claim_until: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    circuit_until: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    cursor_instance_id: Mapped[uuid.UUID | None] = mapped_column(UUIDBinary())
+    consecutive_failures: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    time_block: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    pending_instance_id: Mapped[uuid.UUID | None] = mapped_column(UUIDBinary())
+    pending_generation: Mapped[int | None] = mapped_column(BigInteger)
+    pending_owner_hash: Mapped[str | None] = mapped_column(CHAR(64))
+    pending_binding_revision: Mapped[int | None] = mapped_column(BigInteger)
+    pending_binding_hash: Mapped[str | None] = mapped_column(CHAR(64))
+    pending_deadline: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
 
 
 class WorkspaceLease(TimestampMixin, Base):
@@ -688,8 +766,11 @@ class FileTransferSetting(Base):
         UUIDBinary(), ForeignKey("users.id", name="fk_file_transfer_settings_updated_by")
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DATETIME(fsp=6), nullable=False, default=utcnow, onupdate=utcnow,
-        server_default=CurrentTimestamp6()
+        DATETIME(fsp=6),
+        nullable=False,
+        default=utcnow,
+        onupdate=utcnow,
+        server_default=CurrentTimestamp6(),
     )
 
 
