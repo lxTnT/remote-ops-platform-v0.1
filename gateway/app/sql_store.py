@@ -1314,6 +1314,10 @@ class SqlAlchemyStore:
                         row.lease_owner = None
                         row.lease_expires_at = None
                         continue
+                    if unknown_code is None:
+                        row.last_error_class = "COMMIT_RESULT_UNKNOWN"
+                        row.last_error_code = "COMMIT_RESULT_UNKNOWN"
+                        row.last_error_http_status = None
                     row.status = EventState.RETRYABLE.value
                     row.lease_owner = None
                     row.lease_expires_at = None

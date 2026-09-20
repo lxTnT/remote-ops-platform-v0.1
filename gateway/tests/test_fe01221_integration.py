@@ -73,6 +73,51 @@ class SequenceControl:
             raise outcome
 
 
+def _capture_claimed_event(monkeypatch, store, event_key):
+    snapshots = []
+    claim_event = store.claim_event
+
+    def capture(*args, **kwargs):
+        claimed = claim_event(*args, **kwargs)
+        if claimed is not None and claimed.event_key == event_key:
+            snapshots.append(
+                (
+                    claimed.last_error_class,
+                    claimed.last_error_code,
+                    claimed.last_error_http_status,
+                    claimed.attempts,
+                    claimed.event_id,
+                    dict(claimed.body),
+                    claimed.body_sha256,
+                    claimed.predecessor_key,
+                )
+            )
+        return claimed
+
+    monkeypatch.setattr(store, "claim_event", capture)
+    return snapshots
+
+
+class StoreObservingControl:
+    def __init__(self, store, event_key):
+        self.store = store
+        self.event_key = event_key
+        self.calls = []
+        self.marker_at_send = []
+
+    def send_event(self, **kwargs):
+        self.calls.append(dict(kwargs))
+        persisted = self.store.find_event(self.event_key)
+        self.marker_at_send.append(
+            (
+                persisted.last_error_class,
+                persisted.last_error_code,
+                persisted.last_error_http_status,
+                persisted.attempts,
+            )
+        )
+
+
 def test_unknown_retry_then_hold_preserves_event_identity(event_context):
     service, store, _, _, redirect = event_context
     event = service.extension_event(
@@ -345,6 +390,185 @@ def test_expired_owner_without_unknown_code_holds_without_another_send(event_con
     assert store.claim_event(
         owner="later-owner", now=now + timedelta(days=1), lease_seconds=10
     ) is None
+
+
+def test_expired_unknown_owner_recovery_rechecks_deadline_before_send(
+    event_context, monkeypatch
+):
+    service, store, _, _, redirect = event_context
+    event = service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="connect",
+        guacamole_session_id="recovered-unknown-deadline-tunnel",
+    )
+    original = (event.event_id, dict(event.body), event.body_sha256, event.predecessor_key)
+    settings = service.settings.model_copy(
+        update={
+            "event_retry_deadline_seconds": 5,
+            "max_event_attempts": 3,
+            "backoff_seconds": [1],
+        }
+    )
+    created_at = event.created_at
+    stale = store.claim_event(
+        owner="crashed-owner",
+        now=created_at,
+        lease_seconds=1,
+        deadline_seconds=settings.event_retry_deadline_seconds,
+        max_attempts=settings.max_event_attempts,
+    )
+    assert stale is not None and stale.status == EventState.IN_FLIGHT
+    assert stale.attempts == 1
+    assert stale.last_error_class is None and stale.last_error_code is None
+
+    claim_snapshot = _capture_claimed_event(monkeypatch, store, event.event_key)
+    control = SequenceControl([None])
+    worker = EventWorker(settings, store, control)
+    claim_time = created_at + timedelta(seconds=2)
+    deadline = created_at + timedelta(seconds=5)
+    clock_values = iter([claim_time, deadline])
+    monkeypatch.setattr("app.service.utcnow", lambda: next(clock_values, deadline))
+    worker.run_once()
+
+    held = store.find_event(event.event_key)
+    observed_marker = claim_snapshot[0][:3] if claim_snapshot else None
+    assert not control.calls, (
+        f"control_calls={len(control.calls)}, claimed_marker={observed_marker}, "
+        f"final_status={held.status.value}, attempts={held.attempts}"
+    )
+    assert claim_snapshot == [
+        (
+            "COMMIT_RESULT_UNKNOWN",
+            "COMMIT_RESULT_UNKNOWN",
+            None,
+            2,
+            *original,
+        )
+    ]
+    assert held.status == EventState.MANUAL_HOLD
+    assert held.last_error_class == "MANUAL_REVIEW_REQUIRED"
+    assert held.last_error_code == "COMMIT_RESULT_UNKNOWN"
+    assert held.last_error_http_status is None
+    assert held.attempts == 2
+    assert held.lease_owner is None and held.lease_expires_at is None
+    assert (held.event_id, held.body, held.body_sha256, held.predecessor_key) == original
+
+
+def test_expired_unknown_owner_recovery_allows_last_attempt_before_deadline(
+    event_context, monkeypatch
+):
+    service, store, _, _, redirect = event_context
+    event = service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="connect",
+        guacamole_session_id="recovered-unknown-last-attempt-tunnel",
+    )
+    original = (event.event_id, dict(event.body), event.body_sha256, event.predecessor_key)
+    settings = service.settings.model_copy(
+        update={
+            "event_retry_deadline_seconds": 30,
+            "max_event_attempts": 2,
+            "backoff_seconds": [1],
+        }
+    )
+    created_at = event.created_at
+    stale = store.claim_event(
+        owner="last-attempt-crashed-owner",
+        now=created_at,
+        lease_seconds=1,
+        deadline_seconds=settings.event_retry_deadline_seconds,
+        max_attempts=settings.max_event_attempts,
+    )
+    assert stale is not None and stale.status == EventState.IN_FLIGHT
+    assert stale.attempts == 1
+
+    claim_snapshot = _capture_claimed_event(monkeypatch, store, event.event_key)
+    control = StoreObservingControl(store, event.event_key)
+    worker = EventWorker(settings, store, control)
+    worker.run_once(now=created_at + timedelta(seconds=2))
+
+    delivered = store.find_event(event.event_key)
+    expected_marker = ("COMMIT_RESULT_UNKNOWN", "COMMIT_RESULT_UNKNOWN", None, 2)
+    assert claim_snapshot == [(*expected_marker, *original)]
+    assert control.marker_at_send == [expected_marker]
+    assert len(control.calls) == 1
+    assert delivered.status == EventState.DELIVERED
+    assert delivered.attempts == settings.max_event_attempts
+    assert (
+        delivered.event_id,
+        delivered.body,
+        delivered.body_sha256,
+        delivered.predecessor_key,
+    ) == original
+
+
+def test_expired_unknown_owner_marker_survives_future_backoff_until_deadline(event_context):
+    service, store, _, _, redirect = event_context
+    event = service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="connect",
+        guacamole_session_id="recovered-unknown-future-backoff-tunnel",
+    )
+    original = (event.event_id, dict(event.body), event.body_sha256, event.predecessor_key)
+    settings = service.settings.model_copy(
+        update={
+            "event_retry_deadline_seconds": 5,
+            "max_event_attempts": 3,
+            "backoff_seconds": [30],
+        }
+    )
+    created_at = event.created_at
+    stale = store.claim_event(
+        owner="future-backoff-crashed-owner",
+        now=created_at,
+        lease_seconds=1,
+        deadline_seconds=settings.event_retry_deadline_seconds,
+        max_attempts=settings.max_event_attempts,
+    )
+    assert stale is not None and stale.status == EventState.IN_FLIGHT
+    assert stale.attempts == 1
+    future_retry = created_at + timedelta(seconds=30)
+    if isinstance(store, SqlAlchemyStore):
+        with store.sessions() as session:
+            row = session.get(EventRow, event.event_id)
+            assert row is not None
+            row.next_attempt_at = future_retry
+            session.commit()
+    else:
+        store.find_event(event.event_key).next_attempt_at = future_retry
+
+    control = SequenceControl([None])
+    worker = EventWorker(settings, store, control)
+    claim_time = created_at + timedelta(seconds=2)
+    worker.run_once(now=claim_time)
+    recovered = store.find_event(event.event_key)
+    assert control.calls == []
+    assert recovered.status == EventState.RETRYABLE
+    assert recovered.attempts == 1
+    assert recovered.last_error_class == "COMMIT_RESULT_UNKNOWN"
+    assert recovered.last_error_code == "COMMIT_RESULT_UNKNOWN"
+    assert recovered.last_error_http_status is None
+    assert recovered.lease_owner is None and recovered.lease_expires_at is None
+    assert (
+        recovered.event_id,
+        recovered.body,
+        recovered.body_sha256,
+        recovered.predecessor_key,
+    ) == original
+
+    worker.run_once(now=created_at + timedelta(seconds=5))
+    held = store.find_event(event.event_key)
+    assert control.calls == []
+    assert held.status == EventState.MANUAL_HOLD
+    assert held.last_error_class == "MANUAL_REVIEW_REQUIRED"
+    assert held.last_error_code == "COMMIT_RESULT_UNKNOWN"
+    assert held.last_error_http_status is None
+    assert held.attempts == 1
+    assert held.lease_owner is None and held.lease_expires_at is None
+    assert (held.event_id, held.body, held.body_sha256, held.predecessor_key) == original
 
 
 def test_worker_holds_unknown_if_deadline_crosses_after_claim(event_context, monkeypatch):

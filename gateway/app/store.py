@@ -937,6 +937,10 @@ class MemoryStore:
                         event.lease_owner = None
                         event.lease_expires_at = None
                         continue
+                    if unknown_code is None:
+                        event.last_error_class = "COMMIT_RESULT_UNKNOWN"
+                        event.last_error_code = "COMMIT_RESULT_UNKNOWN"
+                        event.last_error_http_status = None
                     event.status = EventState.RETRYABLE
                     event.lease_owner = None
                     event.lease_expires_at = None
