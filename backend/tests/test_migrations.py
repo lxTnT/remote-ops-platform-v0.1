@@ -2,15 +2,19 @@ from __future__ import annotations
 
 import os
 import uuid
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import MetaData, Table, create_engine, event, inspect, select, text
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session
 
 from alembic import command
 from app.core.config import get_settings
+from app.db import models
 from app.db.models import WorkspaceLeaseReleaseRetry
 
 
@@ -20,7 +24,310 @@ def _alembic_config(database_url: str) -> Config:
     return config
 
 
+# DEF-008: 0017+ preserve durable evidence; only the pre-0017 interval is
+# fully reversible. Keep these expectations independent of migration internals.
+_LEGACY_REVISION = "20260814_0016"
+_TRANSFER_REVISION = "20260901_0021"
+_REFRESH_REVISION = "20260912_0022"
+_REFRESH_COLUMNS = {
+    "observation_generation",
+    "observation_applied_generation",
+    "observation_settled_generation",
+    "observation_binding_revision",
+    "observation_started_at",
+    "observation_received_at",
+    "observation_deadline_at",
+    "observation_binding_hash",
+    "observation_result",
+    "proxmox_refresh_claim_hash",
+    "proxmox_refresh_claim_until",
+    "proxmox_refresh_next_attempt_at",
+    "proxmox_refresh_failure_count",
+}
+_REFRESH_INDEXES = {
+    "ix_workspace_instances_refresh_scan",
+    "ix_workspace_instances_refresh_due",
+}
+_RETAINED_TABLES = (
+    "users",
+    "hospitals",
+    "remote_environments",
+    "workspace_instances",
+    "workspace_leases",
+    "file_transfer_records",
+    "file_transfer_outbox",
+    "audit_logs",
+    "workspace_lease_release_retries",
+)
+
+
+def _assert_migration_integrity(engine: Engine) -> None:
+    with engine.connect() as connection:
+        if engine.dialect.name == "mysql":
+            assert connection.scalar(text("SELECT @@FOREIGN_KEY_CHECKS")) == 1
+        else:
+            assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+    inspector = inspect(engine)
+    tables = set(inspector.get_table_names())
+    # PRAGMA alone cannot expose dangling FK definitions in an empty table.
+    for name in tables:
+        for foreign_key in inspector.get_foreign_keys(name):
+            assert foreign_key["referred_table"] in tables
+    if "file_transfer_records" in tables:
+        edges = {
+            (tuple(fk["constrained_columns"]), fk["referred_table"], tuple(fk["referred_columns"]))
+            for fk in inspector.get_foreign_keys("file_transfer_records")
+        }
+        assert (("lease_id",), "workspace_leases", ("id",)) in edges
+        assert (("operator_id",), "users", ("id",)) in edges
+        outbox_edges = {
+            (tuple(fk["constrained_columns"]), fk["referred_table"], tuple(fk["referred_columns"]))
+            for fk in inspector.get_foreign_keys("file_transfer_outbox")
+        }
+        assert (("transfer_id",), "file_transfer_records", ("id",)) in outbox_edges
+    if "workspace_lease_release_retries" in tables:
+        assert inspector.get_foreign_keys("workspace_lease_release_retries") == []
+
+
+def _assert_migration_revision(engine: Engine, revision: str | None) -> None:
+    with engine.connect() as connection:
+        assert connection.scalars(text("SELECT version_num FROM alembic_version")).all() == (
+            [] if revision is None else [revision]
+        )
+    _assert_migration_integrity(engine)
+
+
+def _exercise_legacy_interval(engine: Engine, config: Config) -> None:
+    """M1: preserve the historical MySQL FK/index drop-order regression."""
+    assert set(inspect(engine).get_table_names()) <= {"alembic_version"}, "empty schema required"
+    if inspect(engine).has_table("alembic_version"):
+        _assert_migration_revision(engine, None)
+    _assert_migration_integrity(engine)
+    command.upgrade(config, _LEGACY_REVISION)
+    _assert_migration_revision(engine, _LEGACY_REVISION)
+    command.downgrade(config, "base")
+    _assert_migration_revision(engine, None)
+    assert set(inspect(engine).get_table_names()) == {"alembic_version"}
+    command.upgrade(config, _LEGACY_REVISION)
+    _assert_migration_revision(engine, _LEGACY_REVISION)
+
+
+def _assert_refresh_schema(engine: Engine, *, present: bool) -> None:
+    inspector = inspect(engine)
+    columns = {item["name"] for item in inspector.get_columns("workspace_instances")}
+    indexes = {item["name"] for item in inspector.get_indexes("workspace_instances")}
+    assert inspector.has_table("proxmox_refresh_control") is present
+    if not present:
+        assert _REFRESH_COLUMNS.isdisjoint(columns)
+        assert _REFRESH_INDEXES.isdisjoint(indexes)
+        return
+    assert columns >= _REFRESH_COLUMNS
+    assert indexes >= _REFRESH_INDEXES
+    with engine.connect() as connection:
+        control = connection.execute(text("SELECT * FROM proxmox_refresh_control")).mappings().one()
+        assert control["id"] == 1 and not control["enabled"]
+        assert control["consecutive_failures"] == 0 and not control["time_block"]
+        for key in (
+            "owner_hash",
+            "claim_until",
+            "pending_instance_id",
+            "pending_generation",
+            "pending_owner_hash",
+            "pending_binding_revision",
+            "pending_binding_hash",
+            "pending_deadline",
+        ):
+            assert control[key] is None
+        assert (
+            connection.scalar(
+                text(
+                    "SELECT COUNT(*) FROM workspace_instances WHERE "
+                    "proxmox_refresh_claim_hash IS NOT NULL "
+                    "OR proxmox_refresh_claim_until IS NOT NULL "
+                    "OR observation_deadline_at IS NOT NULL"
+                )
+            )
+            == 0
+        )
+
+
+def _seed_terminal_migration_evidence(engine: Engine) -> None:
+    """Self-contained legal graph; never import an environment-gated test module."""
+    suffix = uuid.uuid4().hex
+    started = models.utcnow() - timedelta(hours=2)
+    finished = started + timedelta(minutes=1)
+    with Session(engine) as session:
+        user = models.User(
+            id=uuid.uuid4(),
+            name=f"synthetic-l03-{suffix}",
+            role=models.UserRole.OPERATOR,
+            status=models.UserStatus.ACTIVE,
+        )
+        hospital = models.Hospital(
+            id=uuid.uuid4(),
+            external_hospital_id=f"l03-hospital-{suffix}",
+            feishu_record_id=f"l03-record-{suffix}",
+            name=f"synthetic-l03-{suffix}",
+            source_status="ACTIVE",
+        )
+        environment = models.RemoteEnvironment(
+            id=uuid.uuid4(),
+            hospital_id=hospital.id,
+            name=f"synthetic-l03-{suffix}",
+            environment_type=models.EnvironmentType.TEST,
+            workspace_policy=models.WorkspacePolicy.DEDICATED,
+            status=models.RemoteEnvironmentStatus.ENABLED,
+            file_upload_enabled=True,
+            file_download_enabled=True,
+        )
+        instance = models.WorkspaceInstance(
+            id=uuid.uuid4(),
+            dedicated_environment_id=environment.id,
+            proxmox_node="synthetic-l03-node",
+            proxmox_vm_id=45001,
+            vm_name=f"synthetic-l03-{suffix}",
+            status=models.WorkspaceInstanceStatus.AVAILABLE,
+        )
+        lease = models.WorkspaceLease(
+            id=uuid.uuid4(),
+            workspace_instance_id=instance.id,
+            remote_environment_id=environment.id,
+            user_id=user.id,
+            status=models.WorkspaceLeaseStatus.RELEASED,
+            started_at=started,
+            expected_end_at=started + timedelta(hours=1),
+            released_at=finished,
+            release_reason="synthetic migration terminal evidence",
+            release_generation=9,
+            release_retry_key_hash="a" * 64,
+            release_binding_fingerprint="b" * 64,
+            file_upload_enabled=True,
+            file_download_enabled=True,
+            transfer_directory_name="syntheticl03retainedopaque00000001",
+        )
+        transfer = models.FileTransferRecord(
+            id=uuid.uuid4(),
+            transfer_id=f"synthetic-l03-{suffix}",
+            lease_id=lease.id,
+            operator_id=user.id,
+            direction=models.TransferDirection.UPLOAD,
+            status=models.TransferStatus.COMPLETED,
+            extension="txt",
+            file_name_digest="c" * 64,
+            byte_count=17,
+            reason_code="TRANSFER_COMPLETED",
+            started_at=started,
+            finished_at=finished,
+        )
+        outbox = models.FileTransferOutbox(
+            id=uuid.uuid4(),
+            transfer_id=transfer.id,
+            event_kind="COMPLETED",
+            status="DELIVERED",
+            payload={"event_kind": "COMPLETED", "transfer_id": transfer.transfer_id},
+            attempts=1,
+            next_attempt_at=finished,
+            delivered_at=finished,
+        )
+        audit = models.AuditLog(
+            id=uuid.uuid4(),
+            actor_user_id=user.id,
+            action="FILE_TRANSFER_COMPLETED",
+            object_type="FILE_TRANSFER",
+            object_id=transfer.id,
+            result="SUCCESS",
+            change_summary={"event_kind": "COMPLETED", "transfer_id": transfer.transfer_id},
+            occurred_at=finished,
+        )
+        retry = models.WorkspaceLeaseReleaseRetry(
+            id=uuid.uuid4(),
+            lease_id=lease.id,
+            idempotency_key_hash="a" * 64,
+            release_generation=9,
+            rearmed_count=0,
+        )
+        # Explicit ordering matters on MySQL, even for objects linked only by IDs.
+        for row in (user, hospital, environment, instance, lease, transfer, outbox, audit, retry):
+            session.add(row)
+            session.flush()
+        setting = session.get(models.FileTransferSetting, "global")
+        assert setting is not None
+        setting.kill_switch_enabled = False
+        setting.state_version = 17
+        session.commit()
+    _assert_migration_integrity(engine)
+
+
+def _migration_evidence_snapshot(engine: Engine) -> dict[str, list[dict]]:
+    """Reflect the actual intermediate schema; never query it with the head ORM."""
+    snapshot = {}
+    for name in _RETAINED_TABLES:
+        table = Table(name, MetaData(), autoload_with=engine)
+        excluded = {"file_upload_enabled", "file_download_enabled"}
+        if name == "workspace_instances":
+            excluded |= _REFRESH_COLUMNS
+        with engine.connect() as connection:
+            rows = connection.execute(select(*(c for c in table.c if c.name not in excluded)))
+            snapshot[name] = [dict(row) for row in rows.mappings()]
+        # These tests require an empty schema and insert exactly one complete graph.
+        assert len(snapshot[name]) == 1, name
+    return snapshot
+
+
+def _assert_transfer_admission(engine: Engine, *, enabled: bool) -> None:
+    with engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT kill_switch_enabled, state_version FROM file_transfer_settings")
+        ).all() == [(not enabled, 17)]
+        for table in ("remote_environments", "workspace_leases"):
+            assert connection.execute(
+                text(f"SELECT file_upload_enabled, file_download_enabled FROM {table}")
+            ).all() == [(enabled, enabled)]
+
+
+def _exercise_modern_interval(engine: Engine, config: Config, monkeypatch) -> None:
+    """M2 protection; M3 terminal evidence retention over two compatibility cycles."""
+    assert ScriptDirectory.from_config(config).get_heads() == [_REFRESH_REVISION]
+    _assert_migration_revision(engine, _REFRESH_REVISION)
+    _assert_refresh_schema(engine, present=True)
+    with engine.connect() as connection:
+        before = connection.execute(text("SELECT * FROM proxmox_refresh_control")).one()
+    with monkeypatch.context() as protected_window:
+        protected_window.delenv("FE012_20_ALLOW_DESTRUCTIVE_DOWNGRADE", raising=False)
+        with pytest.raises(RuntimeError, match="Alembic downgrade is blocked"):
+            command.downgrade(config, _TRANSFER_REVISION)
+    _assert_migration_revision(engine, _REFRESH_REVISION)
+    _assert_refresh_schema(engine, present=True)
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT * FROM proxmox_refresh_control")).one() == before
+
+    _seed_terminal_migration_evidence(engine)
+    snapshot = _migration_evidence_snapshot(engine)
+    _assert_transfer_admission(engine, enabled=True)
+    for cycle in range(2):
+        _assert_refresh_schema(engine, present=True)
+        with monkeypatch.context() as disposable_window:
+            disposable_window.setenv("FE012_20_ALLOW_DESTRUCTIVE_DOWNGRADE", "1")
+            command.downgrade(config, _TRANSFER_REVISION)
+            _assert_migration_revision(engine, _TRANSFER_REVISION)
+            _assert_refresh_schema(engine, present=False)
+            assert _migration_evidence_snapshot(engine) == snapshot
+            _assert_transfer_admission(engine, enabled=cycle == 0)
+            command.downgrade(config, _LEGACY_REVISION)
+            _assert_migration_revision(engine, _LEGACY_REVISION)
+            _assert_refresh_schema(engine, present=False)
+            assert _migration_evidence_snapshot(engine) == snapshot
+            _assert_transfer_admission(engine, enabled=False)
+        command.upgrade(config, "head")
+        _assert_migration_revision(engine, _REFRESH_REVISION)
+        _assert_refresh_schema(engine, present=True)
+        assert _migration_evidence_snapshot(engine) == snapshot
+        _assert_transfer_admission(engine, enabled=False)
+        assert ScriptDirectory.from_config(config).get_heads() == [_REFRESH_REVISION]
+
+
 def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monkeypatch) -> None:
+    """M1 legacy reversibility, M2 protected head, M3 retained terminal evidence."""
     database_url = f"sqlite:///{(tmp_path / 'domain.db').as_posix()}"
     monkeypatch.setenv("APP_DATABASE_URL", database_url)
     get_settings.cache_clear()
@@ -28,9 +335,15 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
 
     assert ScriptDirectory.from_config(config).get_heads() == ["20260912_0022"]
 
-    command.upgrade(config, "head")
     engine = create_engine(database_url)
+
+    @event.listens_for(engine, "connect")
+    def enable_fixture_foreign_keys(dbapi_connection, _record):
+        dbapi_connection.execute("PRAGMA foreign_keys=ON")
+
     try:
+        _exercise_legacy_interval(engine, config)
+        command.upgrade(config, "head")
         tables = set(inspect(engine).get_table_names())
         assert {
             "users",
@@ -115,29 +428,7 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
                 == "20260912_0022"
             )
-    finally:
-        engine.dispose()
-
-    # This empty disposable database intentionally exercises destructive DDL;
-    # the normal application rollback keeps additive FE-012-20 columns.
-    with monkeypatch.context() as ddl_window:
-        ddl_window.setenv("FE012_20_ALLOW_DESTRUCTIVE_DOWNGRADE", "1")
-        command.downgrade(config, "base")
-    engine = create_engine(database_url)
-    try:
-        assert set(inspect(engine).get_table_names()) == {
-            "alembic_version",
-            "workspace_lease_release_retries",
-            "file_transfer_settings",
-            "file_transfer_records",
-            "file_transfer_outbox",
-        }
-    finally:
-        engine.dispose()
-
-    command.upgrade(config, "head")
-    engine = create_engine(database_url)
-    try:
+        _exercise_modern_interval(engine, config, monkeypatch)
         assert {
             "workspace_lease_slots",
             "guacamole_launch_intents",
@@ -416,40 +707,23 @@ def test_fe009a_migration_only_fences_provable_current_release_rows(tmp_path, mo
     reason="live MySQL migration probes are enabled only by ubuntu-validate.sh",
 )
 def test_upgrade_downgrade_and_reupgrade_on_live_mysql(monkeypatch) -> None:
-    """Keep the MySQL 8.4 FK/index downgrade path covered.
+    """M1 MySQL FK/index rollback; M2 protection; M3 audit-preserving rollback.
 
-    SQLite allows an index that backs a foreign key to be dropped directly;
-    MySQL rejects that operation with errno 1553.  The controlled validation
-    database is disposable, so exercise the exact head -> base -> head cycle
-    against the configured live MySQL instance and leave it at head for the
-    following runtime probes.
+    Only a PM-authorized empty disposable schema may enter this opt-in test.
+    The retained 0017+ audit boundary must never be crossed down to base.
     """
-
+    get_settings.cache_clear()
     database_url = get_settings().database_url.get_secret_value()
     engine = create_engine(database_url)
     try:
-        if engine.dialect.name != "mysql":
-            pytest.skip("live migration regression requires a MySQL database URL")
+        assert engine.dialect.name == "mysql", "isolated MySQL schema required"
+        assert engine.url.username and engine.url.username.lower() != "root", "non-root required"
         with engine.connect() as connection:
-            version = str(connection.execute(text("SELECT VERSION()")).scalar_one())
-        assert version.startswith("8.4"), version
-    finally:
-        engine.dispose()
-
-    config = _alembic_config(database_url)
-    command.upgrade(config, "head")
-    with monkeypatch.context() as ddl_window:
-        ddl_window.setenv("FE012_20_ALLOW_DESTRUCTIVE_DOWNGRADE", "1")
-        command.downgrade(config, "base")
-    command.upgrade(config, "head")
-
-    engine = create_engine(database_url)
-    try:
-        with engine.connect() as connection:
-            assert (
-                connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "20260912_0022"
-            )
+            assert str(connection.scalar(text("SELECT VERSION()"))).startswith("8.4.")
+        config = _alembic_config(database_url)
+        _exercise_legacy_interval(engine, config)
+        command.upgrade(config, "head")
+        _exercise_modern_interval(engine, config, monkeypatch)
     finally:
         engine.dispose()
         get_settings.cache_clear()
