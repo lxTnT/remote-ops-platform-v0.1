@@ -416,9 +416,49 @@ def test_crash_pending_is_settled_before_another_call(proxmox_db):
 def test_shared_completion_rejects_clock_anomaly(proxmox_db, wall_delta, mono_delta):
     instance_id = _scheduler_seed(proxmox_db)
     clock = FakeClock()
+
+    with proxmox_db() as session:
+        instance = session.get(WorkspaceInstance, instance_id)
+        seed_started_at = clock.db - timedelta(seconds=10)
+        seed_ticket = reserve_locked_observation(
+            instance,
+            now=seed_started_at,
+            timeout_seconds=8,
+            trigger="ADMIN",
+            monotonic_start=clock.elapsed - 10,
+            provider_identity="unit-provider",
+        )
+        seeded = complete_locked_observation(
+            session,
+            instance,
+            seed_ticket,
+            snapshot=replace(_snapshot(), collected_at=seed_started_at),
+            received_at=seed_started_at + timedelta(seconds=1),
+            monotonic_now=clock.elapsed - 9,
+            current_provider_identity="unit-provider",
+        )
+        assert seeded.accepted
+        instance.proxmox_refresh_next_attempt_at = clock.db
+        sample_facts = (
+            instance.proxmox_status,
+            instance.proxmox_status_reason,
+            instance.proxmox_observed_name,
+            instance.proxmox_last_synced_at,
+            instance.observation_received_at,
+            instance.observation_result,
+            instance.observation_settled_generation,
+            instance.proxmox_refresh_failure_count,
+            instance.proxmox_last_error_at,
+            instance.proxmox_refresh_next_attempt_at,
+        )
+        session.commit()
+
     ticket = _pending(proxmox_db, instance_id, clock)
     with proxmox_db() as session:
         instance = session.get(WorkspaceInstance, instance_id)
+        assert instance.observation_generation == ticket.generation
+        assert instance.proxmox_refresh_claim_hash == ticket.claim_hash
+        assert instance.observation_deadline_at == ticket.deadline_at
         result = complete_locked_observation(
             session,
             instance,
@@ -430,8 +470,47 @@ def test_shared_completion_rejects_clock_anomaly(proxmox_db, wall_delta, mono_de
         )
         assert not result.accepted
         assert result.reason == "TIME_ANOMALY"
-        assert instance.proxmox_last_synced_at is None
+        assert (
+            instance.proxmox_status,
+            instance.proxmox_status_reason,
+            instance.proxmox_observed_name,
+            instance.proxmox_last_synced_at,
+            instance.observation_received_at,
+            instance.observation_result,
+            instance.observation_settled_generation,
+            instance.proxmox_refresh_failure_count,
+            instance.proxmox_last_error_at,
+            instance.proxmox_refresh_next_attempt_at,
+        ) == sample_facts
+        assert instance.observation_generation == ticket.generation
+        assert instance.proxmox_refresh_claim_hash == ticket.claim_hash
+        assert instance.observation_deadline_at == ticket.deadline_at
         assert instance.proxmox_refresh_failure_count == 0
+
+        discarded = list(
+            session.scalars(
+                select(AuditLog).where(
+                    AuditLog.object_type == "WORKSPACE_INSTANCE",
+                    AuditLog.object_id == instance_id,
+                    AuditLog.result == "DISCARDED",
+                )
+            ).all()
+        )
+        assert len(discarded) == 1
+        assert discarded[0].change_summary is not None
+        assert discarded[0].change_summary["reason"] == "TIME_ANOMALY"
+        assert discarded[0].change_summary["result"] == "DISCARDED"
+
+        successful = list(
+            session.scalars(
+                select(AuditLog).where(
+                    AuditLog.object_type == "WORKSPACE_INSTANCE",
+                    AuditLog.object_id == instance_id,
+                    AuditLog.result == "SUCCESS",
+                )
+            ).all()
+        )
+        assert len(successful) == 1
 
 
 def test_binding_change_invalidates_old_failure_but_keeps_history(proxmox_db):

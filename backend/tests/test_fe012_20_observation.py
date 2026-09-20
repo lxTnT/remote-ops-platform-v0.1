@@ -5,10 +5,12 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from app.api.errors import AppError
-from app.db.models import ProxmoxStatus, WorkspaceInstance
+from app.db.base import Base
+from app.db.models import AuditLog, ProxmoxStatus, WorkspaceInstance
 from app.proxmox.provider import ProxmoxVmSnapshot
 from app.proxmox.service import (
     ObservationTicket,
@@ -29,6 +31,43 @@ def _instance() -> WorkspaceInstance:
         vm_name="redacted-vm",
         guacamole_connection_id="redacted-connection",
     )
+
+
+@pytest.fixture
+def audit_session(tmp_path):
+    engine = create_engine(f"sqlite:///{(tmp_path / 'observation-audit.db').as_posix()}")
+    Base.metadata.create_all(engine)
+    try:
+        with Session(bind=engine, expire_on_commit=False) as session:
+            yield session
+    finally:
+        engine.dispose()
+
+
+def _assert_discarded_audit(
+    session: Session,
+    instance_id: UUID,
+    *,
+    generation: int,
+    reason: str,
+) -> None:
+    rows = list(
+        session.scalars(
+            select(AuditLog).where(
+                AuditLog.object_type == "WORKSPACE_INSTANCE",
+                AuditLog.object_id == instance_id,
+                AuditLog.result == "DISCARDED",
+            )
+        ).all()
+    )
+    assert len(rows) == 1
+    audit = rows[0]
+    assert audit.action == "PROXMOX_STATUS_REFRESH_FAILED"
+    assert audit.result == "DISCARDED"
+    assert audit.change_summary is not None
+    assert audit.change_summary["generation"] == generation
+    assert audit.change_summary["reason"] == reason
+    assert audit.change_summary["result"] == "DISCARDED"
 
 
 def test_binding_hash_changes_when_pve_identity_changes() -> None:
@@ -139,7 +178,9 @@ def test_binding_invalidation_fences_generation_and_clears_due_state() -> None:
     assert instance.proxmox_status_reason == "binding_changed"
 
 
-def test_completion_uses_ticket_time_and_keeps_late_background_claim() -> None:
+def test_completion_uses_ticket_time_and_keeps_late_background_claim(
+    audit_session: Session,
+) -> None:
     instance = _instance()
     now = datetime(2026, 9, 12, 12, 0, 0)
     ticket = reserve_locked_observation(
@@ -161,9 +202,8 @@ def test_completion_uses_ticket_time_and_keeps_late_background_claim() -> None:
         memory_max_bytes=2,
         collected_at=now - timedelta(seconds=1),
     )
-    session = Session()
     result = complete_locked_observation(
-        session,
+        audit_session,
         instance,
         ticket,
         snapshot=snapshot,
@@ -174,65 +214,65 @@ def test_completion_uses_ticket_time_and_keeps_late_background_claim() -> None:
     assert result.accepted is True
     assert instance.proxmox_last_synced_at == ticket.started_at
     assert instance.proxmox_refresh_claim_hash is None
-    session.close()
+    assert instance.observation_result == "SUCCESS"
+    assert instance.observation_settled_generation == ticket.generation
+    success_facts = (
+        instance.proxmox_status,
+        instance.proxmox_status_reason,
+        instance.proxmox_observed_name,
+        instance.proxmox_last_synced_at,
+        instance.observation_received_at,
+        instance.observation_result,
+        instance.observation_settled_generation,
+        instance.proxmox_refresh_failure_count,
+        instance.proxmox_last_error_at,
+        instance.proxmox_refresh_next_attempt_at,
+    )
 
-    instance = _instance()
-    ticket = reserve_locked_observation(
+    late_ticket = reserve_locked_observation(
         instance,
-        now=now,
+        now=now + timedelta(seconds=2),
         timeout_seconds=8.0,
         trigger="BACKGROUND",
-        monotonic_start=100.0,
+        monotonic_start=102.0,
         provider_identity="provider-one",
     )
-    session = Session()
     late = complete_locked_observation(
-        session,
+        audit_session,
         instance,
-        ticket,
+        late_ticket,
         failure_reason="timeout",
-        received_at=now + timedelta(seconds=9),
-        monotonic_now=109.0,
+        received_at=now + timedelta(seconds=11),
+        monotonic_now=111.0,
         current_provider_identity="provider-one",
     )
     assert late.accepted is False
     assert late.reason == "DEADLINE_EXCEEDED"
-    assert instance.proxmox_refresh_claim_hash == ticket.claim_hash
-    session.close()
-
-
-def test_completion_rejects_direct_binding_change_and_keeps_claim() -> None:
-    instance = _instance()
-    now = datetime(2026, 9, 12, 12, 0, 0)
-    ticket = reserve_locked_observation(
-        instance,
-        now=now,
-        timeout_seconds=8.0,
-        trigger="BACKGROUND",
-        monotonic_start=100.0,
-        provider_identity="provider-one",
-    )
-    instance.proxmox_vm_id = 22
-    session = Session()
-    result = complete_locked_observation(
-        session,
-        instance,
-        ticket,
-        failure_reason="timeout",
-        received_at=now + timedelta(seconds=1),
-        monotonic_now=101.0,
-        current_provider_identity="provider-one",
+    assert instance.proxmox_refresh_claim_hash == late_ticket.claim_hash
+    assert instance.observation_generation == late_ticket.generation
+    assert instance.observation_deadline_at == late_ticket.deadline_at
+    assert (
+        instance.proxmox_status,
+        instance.proxmox_status_reason,
+        instance.proxmox_observed_name,
+        instance.proxmox_last_synced_at,
+        instance.observation_received_at,
+        instance.observation_result,
+        instance.observation_settled_generation,
+        instance.proxmox_refresh_failure_count,
+        instance.proxmox_last_error_at,
+        instance.proxmox_refresh_next_attempt_at,
+    ) == success_facts
+    _assert_discarded_audit(
+        audit_session,
+        instance.id,
+        generation=late_ticket.generation,
+        reason="DEADLINE_EXCEEDED",
     )
 
-    assert result.accepted is False
-    assert result.reason == "SUPERSEDED"
-    assert instance.proxmox_refresh_claim_hash == ticket.claim_hash
-    session.close()
 
-
-@pytest.mark.parametrize("current_identity", [None, "provider-two"])
-def test_completion_rejects_missing_or_changed_provider_identity(
-    current_identity: str | None,
+def test_old_binding_completion_preserves_newer_successful_sample(
+    audit_session: Session,
 ) -> None:
     instance = _instance()
     now = datetime(2026, 9, 12, 12, 0, 0)
@@ -244,9 +284,101 @@ def test_completion_rejects_missing_or_changed_provider_identity(
         monotonic_start=100.0,
         provider_identity="provider-one",
     )
-    session = Session()
+    instance.proxmox_vm_id = 22
+    invalidate_observation_binding(instance)
+    current_ticket = reserve_locked_observation(
+        instance,
+        now=now + timedelta(seconds=1),
+        timeout_seconds=8.0,
+        trigger="ADMIN",
+        monotonic_start=101.0,
+        provider_identity="provider-one",
+    )
+    current = complete_locked_observation(
+        audit_session,
+        instance,
+        current_ticket,
+        snapshot=ProxmoxVmSnapshot(
+            node="redacted-node",
+            vm_id=22,
+            name="newer-redacted-vm",
+            status=ProxmoxStatus.RUNNING,
+            uptime_seconds=10,
+            cpu_usage=0.25,
+            memory_used_bytes=1,
+            memory_max_bytes=2,
+            collected_at=now + timedelta(seconds=1),
+        ),
+        received_at=now + timedelta(seconds=2),
+        monotonic_now=102.0,
+        current_provider_identity="provider-one",
+    )
+    assert current.accepted is True
+    current_facts = (
+        instance.proxmox_status,
+        instance.proxmox_status_reason,
+        instance.proxmox_observed_name,
+        instance.proxmox_last_synced_at,
+        instance.observation_received_at,
+        instance.observation_result,
+        instance.observation_generation,
+        instance.observation_binding_revision,
+        instance.observation_settled_generation,
+        instance.proxmox_refresh_failure_count,
+        instance.proxmox_last_error_at,
+        instance.proxmox_refresh_next_attempt_at,
+    )
     result = complete_locked_observation(
-        session,
+        audit_session,
+        instance,
+        ticket,
+        failure_reason="timeout",
+        received_at=now + timedelta(seconds=3),
+        monotonic_now=103.0,
+        current_provider_identity="provider-one",
+    )
+    assert result.accepted is False
+    assert result.reason == "SUPERSEDED"
+    assert instance.proxmox_refresh_claim_hash is None
+    assert (
+        instance.proxmox_status,
+        instance.proxmox_status_reason,
+        instance.proxmox_observed_name,
+        instance.proxmox_last_synced_at,
+        instance.observation_received_at,
+        instance.observation_result,
+        instance.observation_generation,
+        instance.observation_binding_revision,
+        instance.observation_settled_generation,
+        instance.proxmox_refresh_failure_count,
+        instance.proxmox_last_error_at,
+        instance.proxmox_refresh_next_attempt_at,
+    ) == current_facts
+    _assert_discarded_audit(
+        audit_session,
+        instance.id,
+        generation=ticket.generation,
+        reason="SUPERSEDED",
+    )
+
+
+@pytest.mark.parametrize("current_identity", [None, "provider-two"])
+def test_completion_rejects_missing_or_changed_provider_identity(
+    current_identity: str | None,
+    audit_session: Session,
+) -> None:
+    instance = _instance()
+    now = datetime(2026, 9, 12, 12, 0, 0)
+    ticket = reserve_locked_observation(
+        instance,
+        now=now,
+        timeout_seconds=8.0,
+        trigger="BACKGROUND",
+        monotonic_start=100.0,
+        provider_identity="provider-one",
+    )
+    result = complete_locked_observation(
+        audit_session,
         instance,
         ticket,
         failure_reason="timeout",
@@ -258,7 +390,15 @@ def test_completion_rejects_missing_or_changed_provider_identity(
     assert result.accepted is False
     assert result.reason == "SUPERSEDED"
     assert instance.proxmox_refresh_claim_hash == ticket.claim_hash
-    session.close()
+    assert instance.observation_generation == ticket.generation
+    assert instance.proxmox_last_synced_at is None
+    assert instance.observation_result is None
+    _assert_discarded_audit(
+        audit_session,
+        instance.id,
+        generation=ticket.generation,
+        reason="SUPERSEDED",
+    )
 
 
 def test_modern_reservation_requires_provider_identity() -> None:
