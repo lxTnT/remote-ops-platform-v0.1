@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import and_, create_engine, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -29,6 +29,8 @@ from app.store import (
     LaunchState,
     OutboxEvent,
     TicketState,
+    _event_retry_budget_exhausted,
+    _unknown_event_result_code,
     explicit_dead_letter_predecessor_compatible,
     is_pending_connect_key,
     parse_pending_connect_key,
@@ -1248,33 +1250,97 @@ class SqlAlchemyStore:
         now: datetime,
         lease_seconds: int,
         deadline_seconds: int = 86400,
+        max_attempts: int = 10,
     ) -> OutboxEvent | None:
         with self.sessions() as session:
-            expired = (
-                session.query(EventRow)
-                .filter(
-                    EventRow.status == EventState.IN_FLIGHT.value,
-                    EventRow.lease_expires_at <= _naive(now),
-                )
-                .update(
-                    {
-                        "status": EventState.RETRYABLE.value,
-                        "lease_owner": None,
-                        "lease_expires_at": None,
-                    }
-                )
+            now_naive = _naive(now)
+            deadline_at = now_naive - timedelta(seconds=deadline_seconds)
+            unknown_result = or_(
+                EventRow.last_error_class.in_(
+                    ("EVENT_STATE_UNKNOWN", "COMMIT_RESULT_UNKNOWN")
+                ),
+                EventRow.last_error_code.in_(
+                    ("EVENT_STATE_UNKNOWN", "COMMIT_RESULT_UNKNOWN")
+                ),
             )
-            del expired
+            unknown_budget_exhausted = and_(
+                unknown_result,
+                or_(
+                    EventRow.attempts >= max_attempts,
+                    EventRow.created_at <= deadline_at,
+                ),
+            )
+            expired_owner = and_(
+                EventRow.status == EventState.IN_FLIGHT.value,
+                EventRow.lease_expires_at.is_not(None),
+                EventRow.lease_expires_at <= now_naive,
+            )
+            ready_or_retryable = and_(
+                EventRow.status.in_((EventState.READY.value, EventState.RETRYABLE.value)),
+                or_(
+                    EventRow.next_attempt_at <= now_naive,
+                    unknown_budget_exhausted,
+                ),
+            )
             candidates = session.scalars(
                 select(EventRow)
-                .where(
-                    EventRow.status.in_((EventState.READY.value, EventState.RETRYABLE.value)),
-                    EventRow.next_attempt_at <= _naive(now),
-                )
-                .order_by(EventRow.created_at)
+                .where(or_(expired_owner, ready_or_retryable))
+                .order_by(EventRow.created_at, EventRow.event_id)
                 .with_for_update(skip_locked=True)
             ).all()
             for row in candidates:
+                if row.status == EventState.IN_FLIGHT.value:
+                    expired_at = row.lease_expires_at
+                    if expired_at is None or expired_at > now_naive:
+                        continue
+                    unknown_code = _unknown_event_result_code(
+                        row.last_error_class, row.last_error_code
+                    )
+                    if _event_retry_budget_exhausted(
+                        created_at=row.created_at,
+                        attempts=row.attempts,
+                        now=now,
+                        deadline_seconds=deadline_seconds,
+                        max_attempts=max_attempts,
+                    ):
+                        row.status = EventState.MANUAL_HOLD.value
+                        row.last_error_class = "MANUAL_REVIEW_REQUIRED"
+                        if unknown_code is None:
+                            row.last_error_code = "COMMIT_RESULT_UNKNOWN"
+                            row.last_error_http_status = None
+                        else:
+                            row.last_error_code = unknown_code
+                        row.next_attempt_at = now_naive
+                        row.lease_owner = None
+                        row.lease_expires_at = None
+                        continue
+                    row.status = EventState.RETRYABLE.value
+                    row.lease_owner = None
+                    row.lease_expires_at = None
+                elif row.status not in {
+                    EventState.READY.value,
+                    EventState.RETRYABLE.value,
+                }:
+                    continue
+                unknown_code = _unknown_event_result_code(
+                    row.last_error_class, row.last_error_code
+                )
+                if unknown_code is not None and _event_retry_budget_exhausted(
+                    created_at=row.created_at,
+                    attempts=row.attempts,
+                    now=now,
+                    deadline_seconds=deadline_seconds,
+                    max_attempts=max_attempts,
+                ):
+                    row.status = EventState.MANUAL_HOLD.value
+                    row.last_error_class = "MANUAL_REVIEW_REQUIRED"
+                    row.last_error_code = unknown_code
+                    row.next_attempt_at = now_naive
+                    row.lease_owner = None
+                    row.lease_expires_at = None
+                    continue
+                if row.next_attempt_at > now_naive:
+                    continue
                 if row.predecessor_key:
                     ticket_digest: str | None = None
                     pending_identity: tuple[UUID, str, str | None] | None = None

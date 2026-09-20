@@ -42,6 +42,41 @@ class EventState(str, Enum):
     MANUAL_HOLD = "MANUAL_HOLD"
 
 
+_UNKNOWN_EVENT_RESULT_CODES = frozenset(
+    {"EVENT_STATE_UNKNOWN", "COMMIT_RESULT_UNKNOWN"}
+)
+
+
+def _unknown_event_result_code(
+    last_error_class: str | None, last_error_code: str | None
+) -> str | None:
+    for code in (last_error_code, last_error_class):
+        if code in _UNKNOWN_EVENT_RESULT_CODES:
+            return code
+    return None
+
+
+def _event_retry_budget_exhausted(
+    *,
+    created_at: datetime,
+    attempts: int,
+    now: datetime,
+    deadline_seconds: int,
+    max_attempts: int,
+) -> bool:
+    created = (
+        created_at.replace(tzinfo=timezone.utc)
+        if created_at.tzinfo is None
+        else created_at.astimezone(timezone.utc)
+    )
+    current = (
+        now.replace(tzinfo=timezone.utc)
+        if now.tzinfo is None
+        else now.astimezone(timezone.utc)
+    )
+    return attempts >= max_attempts or current - created >= timedelta(seconds=deadline_seconds)
+
+
 def pending_connect_key(
     lease_id: UUID,
     guacamole_session_id: str,
@@ -867,21 +902,64 @@ class MemoryStore:
         now: datetime,
         lease_seconds: int,
         deadline_seconds: int = 86400,
+        max_attempts: int = 10,
     ) -> OutboxEvent | None:
         with self.lock:
-            for event in sorted(self.events.values(), key=lambda value: value.created_at):
-                if (
+            for event in sorted(
+                self.events.values(), key=lambda value: (value.created_at, value.event_id)
+            ):
+                expired_owner = (
                     event.status == EventState.IN_FLIGHT
-                    and event.lease_expires_at
+                    and event.lease_expires_at is not None
                     and event.lease_expires_at <= now
-                ):
+                )
+                if event.status == EventState.IN_FLIGHT:
+                    if not expired_owner:
+                        continue
+                    unknown_code = _unknown_event_result_code(
+                        event.last_error_class, event.last_error_code
+                    )
+                    if _event_retry_budget_exhausted(
+                        created_at=event.created_at,
+                        attempts=event.attempts,
+                        now=now,
+                        deadline_seconds=deadline_seconds,
+                        max_attempts=max_attempts,
+                    ):
+                        event.status = EventState.MANUAL_HOLD
+                        event.last_error_class = "MANUAL_REVIEW_REQUIRED"
+                        if unknown_code is None:
+                            event.last_error_code = "COMMIT_RESULT_UNKNOWN"
+                            event.last_error_http_status = None
+                        else:
+                            event.last_error_code = unknown_code
+                        event.next_attempt_at = now
+                        event.lease_owner = None
+                        event.lease_expires_at = None
+                        continue
                     event.status = EventState.RETRYABLE
                     event.lease_owner = None
                     event.lease_expires_at = None
-                if (
-                    event.status not in {EventState.READY, EventState.RETRYABLE}
-                    or event.next_attempt_at > now
+                elif event.status not in {EventState.READY, EventState.RETRYABLE}:
+                    continue
+                unknown_code = _unknown_event_result_code(
+                    event.last_error_class, event.last_error_code
+                )
+                if unknown_code is not None and _event_retry_budget_exhausted(
+                    created_at=event.created_at,
+                    attempts=event.attempts,
+                    now=now,
+                    deadline_seconds=deadline_seconds,
+                    max_attempts=max_attempts,
                 ):
+                    event.status = EventState.MANUAL_HOLD
+                    event.last_error_class = "MANUAL_REVIEW_REQUIRED"
+                    event.last_error_code = unknown_code
+                    event.next_attempt_at = now
+                    event.lease_owner = None
+                    event.lease_expires_at = None
+                    continue
+                if event.next_attempt_at > now:
                     continue
                 if event.predecessor_key:
                     if is_pending_connect_key(event.predecessor_key):

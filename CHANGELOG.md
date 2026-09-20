@@ -7,6 +7,7 @@
 - 连接与断开事件增加身份校验和持久收据；重复投递沿用原结果，未知提交结果有限重试后保留人工处理状态，避免误判连接已安全释放。
 - API 与 Gateway 的启动预检共同检查数据库结构、事件能力及镜像来源；离线构建纳入预检脚本的内容和执行权限校验。
 - Backend 迁移推进至 `20260913_0023`，Gateway 推进至 `0003_fe01221_event_contract`；数据库回退受备份证明与空身份数据门禁约束。PVE worker 仍默认关闭。
+- 三项定向缺口已按冻结补充修复：Gateway 在领取前与发送前限制 UNKNOWN deadline/attempt 预算；Backend 新事件按 binding→receipt→sessions 获取锁并保留已提交 CONNECT replay 优先级；v1 session identity 原样写入，legacy 继续 strip。
 - 本项为本机源码集成，尚未部署、启用或完成新组合版本的 Linux/MySQL 和公司验收；不代表可直接回滚运行环境。
 
 ### Proxmox 快照新鲜度与容量展示（FE-012-20）

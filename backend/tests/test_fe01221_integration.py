@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import importlib.util
+from contextlib import contextmanager
 from pathlib import Path
 from uuid import UUID
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
+from sqlalchemy.orm import Session
 from test_guacamole_adapter import (
     _acquire,
     _app,
+    _connect,
     _launch,
     _seed,
     _v1_event_payload,
@@ -20,9 +23,53 @@ from test_guacamole_adapter import (
 from app.api import auth
 from app.api.auth import require_admin
 from app.core import config
-from app.db.models import GuacamoleEventReceipt, ProxmoxRefreshControl, WorkspaceInstance
+from app.db.models import (
+    GuacamoleEventReceipt,
+    ProxmoxRefreshControl,
+    RemoteSession,
+    WorkspaceInstance,
+)
 from app.guacamole import FakeGuacamoleProvider
 from app.guacamole.service import _canonical_event_payload
+
+
+@contextmanager
+def _capture_orm_selects(factory):
+    engine = factory.kw["bind"]
+    records = []
+
+    def capture(execute_state):
+        statement = execute_state.statement
+        if execute_state.session.get_bind() is not engine or not getattr(
+            statement, "is_select", False
+        ):
+            return
+        tables = [getattr(source, "name", str(source)) for source in statement.get_final_froms()]
+        sql = str(statement.compile(dialect=engine.dialect))
+        receipt_kind = None
+        if "guacamole_event_receipts" in tables:
+            lowered = sql.lower()
+            columns = statement.column_descriptions
+            if columns and columns[0].get("expr") is GuacamoleEventReceipt.event_id:
+                receipt_kind = "terminal"
+            elif "event_type =" in lowered:
+                receipt_kind = "semantic"
+            else:
+                receipt_kind = "event_id"
+        records.append(
+            {
+                "tables": tables,
+                "for_update": getattr(statement, "_for_update_arg", None) is not None,
+                "receipt_kind": receipt_kind,
+                "sql": sql,
+            }
+        )
+
+    event.listen(Session, "do_orm_execute", capture)
+    try:
+        yield records
+    finally:
+        event.remove(Session, "do_orm_execute", capture)
 
 
 def test_v1_rejected_hash_preserves_pve_generation_and_control(guacamole_db):
@@ -152,6 +199,470 @@ def test_canonical_hash_matches_frozen_contract_fixture(event_type, event_id, ex
         disconnect_reason=None,
     )
     assert digest == expected
+
+
+def test_v1_connect_preserves_nbsp_session_identity_through_api_and_receipt(guacamole_db):
+    operator, _, _, environment, instance = _seed(guacamole_db)
+    expected = "\u00a0synthetic-nbsp-tunnel\u00a0"
+    with _app(
+        guacamole_db, user=operator, provider=FakeGuacamoleProvider(), event_authorized=True
+    ) as client:
+        lease = _acquire(client, environment.id)
+        launch = _launch(client, str(lease["id"])).json()
+        payload = _v1_event_payload(
+            launch=launch,
+            connection_id=instance.guacamole_connection_id,
+            session_id=expected,
+            event_type="CONNECT",
+        )
+        response = client.post("/api/v1/guacamole/events/connect", json=payload)
+        assert response.status_code == 200, response.text
+        assert response.json()["replayed"] is False
+
+        with guacamole_db() as session:
+            remote = session.scalar(select(RemoteSession))
+            receipt = session.scalar(
+                select(GuacamoleEventReceipt).where(
+                    GuacamoleEventReceipt.event_id == UUID(payload["event_id"])
+                )
+            )
+            assert remote is not None
+            assert receipt is not None
+            assert (
+                remote.guacamole_session_id,
+                receipt.guacamole_session_id,
+            ) == (expected, expected)
+
+        replay = client.post("/api/v1/guacamole/events/connect", json=payload)
+        assert replay.status_code == 200, replay.text
+        assert replay.json()["replayed"] is True
+        with guacamole_db() as session:
+            remote = session.scalar(select(RemoteSession))
+            receipt = session.scalar(select(GuacamoleEventReceipt))
+            assert remote is not None and remote.guacamole_session_id == expected
+            assert receipt is not None and receipt.guacamole_session_id == expected
+
+
+def test_v1_connect_rejects_ascii_edge_space_identity_without_side_effects(guacamole_db):
+    operator, _, _, environment, instance = _seed(guacamole_db)
+    with _app(
+        guacamole_db, user=operator, provider=FakeGuacamoleProvider(), event_authorized=True
+    ) as client:
+        lease = _acquire(client, environment.id)
+        launch = _launch(client, str(lease["id"])).json()
+        payload = _v1_event_payload(
+            launch=launch,
+            connection_id=instance.guacamole_connection_id,
+            session_id=" synthetic-ascii-space ",
+            event_type="CONNECT",
+        )
+        response = client.post("/api/v1/guacamole/events/connect", json=payload)
+        assert response.status_code == 422
+        with guacamole_db() as session:
+            assert session.scalar(select(RemoteSession)) is None
+            assert session.scalar(select(GuacamoleEventReceipt)) is None
+
+
+def test_v1_delayed_disconnect_preserves_nbsp_identity_and_replay(guacamole_db):
+    from app.core.config import Settings
+    from app.tasks.guacamole_revoke import run_revoke_once
+
+    operator, _, admin, environment, instance = _seed(guacamole_db)
+    provider = FakeGuacamoleProvider()
+    expected = "\u00a0synthetic-delayed-nbsp\u00a0"
+    with _app(
+        guacamole_db, user=operator, provider=provider, event_authorized=True
+    ) as operator_client:
+        lease = _acquire(operator_client, environment.id)
+        launch = _launch(operator_client, str(lease["id"])).json()
+        with _app(
+            guacamole_db, user=admin, provider=provider, event_authorized=True
+        ) as admin_client:
+            releasing = admin_client.post(
+                f"/api/v1/leases/{lease['id']}/force-release",
+                json={"reason": "synthetic delayed disconnect identity", "confirmed": True},
+            )
+            assert releasing.status_code == 200, releasing.text
+            with guacamole_db() as session:
+                delivered = run_revoke_once(
+                    session,
+                    FakeGuacamoleProvider(),
+                    settings=Settings(database_url="sqlite:///ignored"),
+                )
+                assert delivered is not None
+
+        payload = _v1_event_payload(
+            launch=launch,
+            connection_id=instance.guacamole_connection_id,
+            session_id=expected,
+            event_type="DISCONNECT",
+            disconnect_reason="network",
+        )
+        response = operator_client.post(
+            "/api/v1/guacamole/events/disconnect", json=payload
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "FORCE_RELEASED"
+        with guacamole_db() as session:
+            remote = session.scalar(select(RemoteSession))
+            receipt = session.scalar(
+                select(GuacamoleEventReceipt).where(
+                    GuacamoleEventReceipt.event_id == UUID(payload["event_id"])
+                )
+            )
+            assert remote is not None and remote.disconnected_at is not None
+            assert receipt is not None
+            assert (
+                remote.guacamole_session_id,
+                receipt.guacamole_session_id,
+            ) == (expected, expected)
+            accepted_generation = receipt.accepted_release_generation
+            response_counts = (
+                len(session.scalars(select(RemoteSession)).all()),
+                len(session.scalars(select(GuacamoleEventReceipt)).all()),
+            )
+            assert response.json()["accepted_release_generation"] == accepted_generation
+
+        replay = operator_client.post(
+            "/api/v1/guacamole/events/disconnect", json=payload
+        )
+        assert replay.status_code == 200, replay.text
+        assert replay.json()["replayed"] is True
+        assert replay.json()["accepted_release_generation"] == accepted_generation
+        with guacamole_db() as session:
+            remote = session.scalar(select(RemoteSession))
+            receipt = session.scalar(select(GuacamoleEventReceipt))
+            assert remote is not None and remote.guacamole_session_id == expected
+            assert receipt is not None and receipt.guacamole_session_id == expected
+            assert receipt.accepted_release_generation == accepted_generation
+            assert (
+                len(session.scalars(select(RemoteSession)).all()),
+                len(session.scalars(select(GuacamoleEventReceipt)).all()),
+            ) == response_counts
+
+
+def test_v1_nbsp_connect_then_disconnect_reuses_one_session(guacamole_db):
+    operator, _, _, environment, instance = _seed(guacamole_db)
+    expected = "\u00a0synthetic-normal-nbsp-session\u00a0"
+    with _app(
+        guacamole_db, user=operator, provider=FakeGuacamoleProvider(), event_authorized=True
+    ) as client:
+        lease = _acquire(client, environment.id)
+        launch = _launch(client, str(lease["id"])).json()
+        connected = client.post(
+            "/api/v1/guacamole/events/connect",
+            json=_v1_event_payload(
+                launch=launch,
+                connection_id=instance.guacamole_connection_id,
+                session_id=expected,
+                event_type="CONNECT",
+            ),
+        )
+        assert connected.status_code == 200, connected.text
+        disconnected = client.post(
+            "/api/v1/guacamole/events/disconnect",
+            json=_v1_event_payload(
+                launch=launch,
+                connection_id=instance.guacamole_connection_id,
+                session_id=expected,
+                event_type="DISCONNECT",
+                disconnect_reason="network",
+            ),
+        )
+        assert disconnected.status_code == 200, disconnected.text
+
+    with guacamole_db() as session:
+        remotes = session.scalars(select(RemoteSession)).all()
+        receipts = session.scalars(select(GuacamoleEventReceipt)).all()
+        assert len(remotes) == 1
+        assert remotes[0].guacamole_session_id == expected
+        assert remotes[0].disconnected_at is not None
+        assert len(receipts) == 2
+        assert {receipt.guacamole_session_id for receipt in receipts} == {expected}
+
+
+def test_legacy_connect_keeps_stripped_session_identity(guacamole_db):
+    operator, _, _, environment, instance = _seed(guacamole_db)
+    raw_identity = "\u00a0synthetic-legacy-connect\u00a0"
+    with _app(
+        guacamole_db, user=operator, provider=FakeGuacamoleProvider(), event_authorized=True
+    ) as client:
+        lease = _acquire(client, environment.id)
+        launch = _launch(client, str(lease["id"])).json()
+        response = _connect(
+            client, launch, instance.guacamole_connection_id, raw_identity
+        )
+        assert response.status_code == 200, response.text
+
+    with guacamole_db() as session:
+        remote = session.scalar(select(RemoteSession))
+        assert remote is not None
+        assert remote.guacamole_session_id == raw_identity.strip()
+        assert session.scalar(select(GuacamoleEventReceipt)) is None
+
+
+def test_legacy_delayed_disconnect_keeps_stripped_session_identity(guacamole_db):
+    from app.core.config import Settings
+    from app.tasks.guacamole_revoke import run_revoke_once
+
+    operator, _, admin, environment, instance = _seed(guacamole_db)
+    provider = FakeGuacamoleProvider()
+    raw_identity = "\u00a0synthetic-legacy-delayed-disconnect\u00a0"
+    with _app(
+        guacamole_db, user=operator, provider=provider, event_authorized=True
+    ) as operator_client:
+        lease = _acquire(operator_client, environment.id)
+        launch = _launch(operator_client, str(lease["id"])).json()
+        with _app(
+            guacamole_db, user=admin, provider=provider, event_authorized=True
+        ) as admin_client:
+            releasing = admin_client.post(
+                f"/api/v1/leases/{lease['id']}/force-release",
+                json={"reason": "synthetic legacy delayed disconnect", "confirmed": True},
+            )
+            assert releasing.status_code == 200, releasing.text
+            with guacamole_db() as session:
+                delivered = run_revoke_once(
+                    session,
+                    FakeGuacamoleProvider(),
+                    settings=Settings(database_url="sqlite:///ignored"),
+                )
+                assert delivered is not None
+
+        response = operator_client.post(
+            "/api/v1/guacamole/events/disconnect",
+            json={
+                "lease_id": launch["lease_id"],
+                "connection_id": instance.guacamole_connection_id,
+                "launch_reference": launch["launch_reference"],
+                "guacamole_session_id": raw_identity,
+                "disconnect_reason": "network",
+            },
+        )
+        assert response.status_code == 200, response.text
+
+    with guacamole_db() as session:
+        remote = session.scalar(select(RemoteSession))
+        assert remote is not None
+        assert remote.guacamole_session_id == raw_identity.strip()
+        assert session.scalar(select(GuacamoleEventReceipt)) is None
+
+
+@pytest.mark.parametrize("event_type", ["CONNECT", "DISCONNECT"])
+def test_v1_receipt_row_locks_follow_binding_and_precede_session_locks(
+    guacamole_db, event_type
+):
+    operator, _, _, environment, instance = _seed(guacamole_db)
+    with _app(
+        guacamole_db, user=operator, provider=FakeGuacamoleProvider(), event_authorized=True
+    ) as client:
+        lease = _acquire(client, environment.id)
+        launch = _launch(client, str(lease["id"])).json()
+        if event_type == "DISCONNECT":
+            connected = client.post(
+                "/api/v1/guacamole/events/connect",
+                json=_v1_event_payload(
+                    launch=launch,
+                    connection_id=instance.guacamole_connection_id,
+                    session_id="lock-order-session",
+                    event_type="CONNECT",
+                ),
+            )
+            assert connected.status_code == 200, connected.text
+
+        payload = _v1_event_payload(
+            launch=launch,
+            connection_id=instance.guacamole_connection_id,
+            session_id="lock-order-session",
+            event_type=event_type,
+            disconnect_reason="network" if event_type == "DISCONNECT" else None,
+        )
+        path = f"/api/v1/guacamole/events/{event_type.lower()}"
+        with _capture_orm_selects(guacamole_db) as statements:
+            response = client.post(path, json=payload)
+        assert response.status_code == 200, response.text
+
+    locks = [item for item in statements if item["for_update"]]
+    trace = "\n".join(
+        f"{index}: {','.join(item['tables'])} "
+        f"{'FOR UPDATE' if item['for_update'] else 'plain SELECT'} "
+        f"receipt={item['receipt_kind'] or '-'}"
+        for index, item in enumerate(statements)
+    )
+    lease_index = next(
+        index
+        for index, item in enumerate(locks)
+        if "workspace_leases" in item["tables"]
+    )
+    binding_index = next(
+        index
+        for index, item in enumerate(locks)
+        if "remote_environments" in item["tables"]
+    )
+    binding_indexes = [
+        index
+        for index, item in enumerate(locks)
+        if "remote_environments" in item["tables"]
+    ]
+    session_index = next(
+        index
+        for index, item in enumerate(locks)
+        if "remote_sessions" in item["tables"]
+    )
+    receipt_locks = [
+        (index, item)
+        for index, item in enumerate(locks)
+        if "guacamole_event_receipts" in item["tables"]
+    ]
+    kinds = {item["receipt_kind"] for _, item in receipt_locks}
+    assert "semantic" in kinds, f"actual ORM SELECT sequence:\n{trace}"
+    if event_type == "CONNECT":
+        assert "terminal" in kinds, f"actual ORM SELECT sequence:\n{trace}"
+    assert lease_index < binding_index, f"actual ORM SELECT sequence:\n{trace}"
+    assert all(
+        index < session_index for index in binding_indexes
+    ), f"actual ORM SELECT sequence:\n{trace}"
+    assert all(
+        binding_index < index < session_index for index, _ in receipt_locks
+    ), f"actual ORM SELECT sequence:\n{trace}"
+
+
+def test_v1_committed_connect_replay_precedes_later_terminal_receipt(guacamole_db):
+    operator, _, _, environment, instance = _seed(guacamole_db)
+    with _app(
+        guacamole_db, user=operator, provider=FakeGuacamoleProvider(), event_authorized=True
+    ) as client:
+        lease = _acquire(client, environment.id)
+        launch = _launch(client, str(lease["id"])).json()
+        connect_payload = _v1_event_payload(
+            launch=launch,
+            connection_id=instance.guacamole_connection_id,
+            session_id="connect-replay-after-terminal",
+            event_type="CONNECT",
+        )
+        first_connect = client.post(
+            "/api/v1/guacamole/events/connect", json=connect_payload
+        )
+        assert first_connect.status_code == 200, first_connect.text
+        disconnect = client.post(
+            "/api/v1/guacamole/events/disconnect",
+            json=_v1_event_payload(
+                launch=launch,
+                connection_id=instance.guacamole_connection_id,
+                session_id="connect-replay-after-terminal",
+                event_type="DISCONNECT",
+                disconnect_reason="network",
+            ),
+        )
+        assert disconnect.status_code == 200, disconnect.text
+        with guacamole_db() as session:
+            counts_before = (
+                len(session.scalars(select(RemoteSession)).all()),
+                len(session.scalars(select(GuacamoleEventReceipt)).all()),
+            )
+
+        with _capture_orm_selects(guacamole_db) as statements:
+            replay = client.post(
+                "/api/v1/guacamole/events/connect", json=connect_payload
+            )
+        assert replay.status_code == 200, replay.text
+        assert replay.json()["replayed"] is True
+        assert replay.json()["remote_session_id"] == first_connect.json()["remote_session_id"]
+        assert replay.json()["accepted_release_generation"] == first_connect.json()[
+            "accepted_release_generation"
+        ]
+
+    locks = [item for item in statements if item["for_update"]]
+    binding_index = next(
+        index
+        for index, item in enumerate(locks)
+        if "remote_environments" in item["tables"]
+    )
+    session_index = next(
+        index for index, item in enumerate(locks) if "remote_sessions" in item["tables"]
+    )
+    receipt_locks = [
+        (index, item)
+        for index, item in enumerate(locks)
+        if "guacamole_event_receipts" in item["tables"]
+    ]
+    assert "terminal" not in {item["receipt_kind"] for _, item in receipt_locks}
+    assert all(binding_index < index < session_index for index, _ in receipt_locks)
+    with guacamole_db() as session:
+        assert (
+            len(session.scalars(select(RemoteSession)).all()),
+            len(session.scalars(select(GuacamoleEventReceipt)).all()),
+        ) == counts_before
+
+
+def test_v1_late_connect_is_rejected_before_session_lock_by_terminal_receipt(
+    guacamole_db,
+):
+    from app.core.config import Settings
+    from app.tasks.guacamole_revoke import run_revoke_once
+
+    operator, _, admin, environment, instance = _seed(guacamole_db)
+    provider = FakeGuacamoleProvider()
+    session_id = "late-connect-terminal-lock"
+    with _app(
+        guacamole_db, user=operator, provider=provider, event_authorized=True
+    ) as operator_client:
+        lease = _acquire(operator_client, environment.id)
+        launch = _launch(operator_client, str(lease["id"])).json()
+        with _app(
+            guacamole_db, user=admin, provider=provider, event_authorized=True
+        ) as admin_client:
+            releasing = admin_client.post(
+                f"/api/v1/leases/{lease['id']}/force-release",
+                json={"reason": "synthetic terminal receipt fixture", "confirmed": True},
+            )
+            assert releasing.status_code == 200, releasing.text
+            with guacamole_db() as session:
+                delivered = run_revoke_once(
+                    session,
+                    FakeGuacamoleProvider(),
+                    settings=Settings(database_url="sqlite:///ignored"),
+                )
+                assert delivered is not None
+
+        disconnect = operator_client.post(
+            "/api/v1/guacamole/events/disconnect",
+            json=_v1_event_payload(
+                launch=launch,
+                connection_id=instance.guacamole_connection_id,
+                session_id=session_id,
+                event_type="DISCONNECT",
+                disconnect_reason="network",
+            ),
+        )
+        assert disconnect.status_code == 200, disconnect.text
+        connect_payload = _v1_event_payload(
+            launch=launch,
+            connection_id=instance.guacamole_connection_id,
+            session_id=session_id,
+            event_type="CONNECT",
+        )
+        with _capture_orm_selects(guacamole_db) as statements:
+            late_connect = operator_client.post(
+                "/api/v1/guacamole/events/connect", json=connect_payload
+            )
+        assert late_connect.status_code == 409, late_connect.text
+        assert late_connect.json()["error"]["code"] == "REMOTE_EVENT_AFTER_TERMINAL_DISCONNECT"
+
+    locks = [item for item in statements if item["for_update"]]
+    binding_index = next(
+        index
+        for index, item in enumerate(locks)
+        if "remote_environments" in item["tables"]
+    )
+    receipt_locks = [
+        (index, item)
+        for index, item in enumerate(locks)
+        if "guacamole_event_receipts" in item["tables"]
+    ]
+    assert "terminal" in {item["receipt_kind"] for _, item in receipt_locks}
+    assert all(binding_index < index for index, _ in receipt_locks)
+    assert not any("remote_sessions" in item["tables"] for item in locks)
 
 
 @pytest.mark.parametrize(

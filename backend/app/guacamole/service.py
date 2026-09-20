@@ -1295,6 +1295,7 @@ def record_connect_event(
             raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
         _validate_lease_mapping(session, lease=lease, instance=instance)
         v1 = event_id is not None
+        locked_sessions: list[RemoteSession] = []
         if (
             v1
             and lease.status == WorkspaceLeaseStatus.RELEASING
@@ -1345,8 +1346,8 @@ def record_connect_event(
                 browser_session_digest=browser_session_digest,
                 payload_sha256=payload_sha256,
             )
-            locked_sessions = _locked_remote_sessions(session, lease.id)
             if receipt is not None:
+                locked_sessions = _locked_remote_sessions(session, lease.id)
                 replay = next(
                     (item for item in locked_sessions if item.id == receipt.remote_session_id),
                     None,
@@ -1564,7 +1565,9 @@ def record_connect_event(
             raise AppError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
         remote_session = RemoteSession(
             lease_id=lease.id,
-            guacamole_session_id=guacamole_session_id.strip(),
+            guacamole_session_id=(
+                guacamole_session_id if v1 else guacamole_session_id.strip()
+            ),
             connected_at=_now(),
             connect_event_id=event_id if v1 else None,
             connection_id=connection_id if v1 else None,
@@ -1886,14 +1889,6 @@ def record_disconnect_event(
             )
             if payload_sha256 != expected_hash:
                 raise AppError("EVENT_PAYLOAD_CONFLICT", "Event payload conflicts", 409)
-            _assert_event_semantic_identity(
-                session,
-                event_id=event_id,
-                event_type="DISCONNECT",
-                lease_id=lease.id,
-                launch_reference=launch_reference,
-                guacamole_session_id=guacamole_session_id,
-            )
         instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
         if instance is None:
             raise AppError("WORKSPACE_NOT_FOUND", "Workspace not found", 404)
@@ -1905,6 +1900,14 @@ def record_disconnect_event(
             assert ticket_digest is not None
             assert browser_session_digest is not None
             assert payload_sha256 is not None
+            _assert_event_semantic_identity(
+                session,
+                event_id=event_id,
+                event_type="DISCONNECT",
+                lease_id=lease.id,
+                launch_reference=launch_reference,
+                guacamole_session_id=guacamole_session_id,
+            )
             receipt = _load_event_receipt(
                 session,
                 event_id=event_id,
@@ -2010,7 +2013,9 @@ def record_disconnect_event(
             now = _now()
             remote_session = RemoteSession(
                 lease_id=lease.id,
-                guacamole_session_id=guacamole_session_id.strip(),
+                guacamole_session_id=(
+                    guacamole_session_id if v1 else guacamole_session_id.strip()
+                ),
                 connected_at=now,
                 disconnected_at=now,
                 disconnect_reason=(
@@ -2085,15 +2090,6 @@ def record_disconnect_event(
         if remote_session.lease_id != lease_id:
             raise AppError("REMOTE_SESSION_NOT_FOUND", "Remote session not found", 404)
         actor_user_id = lease.user_id
-        instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
-        if instance is None:
-            raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
-        _validate_lease_mapping(
-            session,
-            lease=lease,
-            instance=instance,
-            require_enabled=False,
-        )
         if v1 and (
             remote_session.connection_id != connection_id
             or remote_session.launch_reference != launch_reference

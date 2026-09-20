@@ -35,6 +35,7 @@ from app.store import (
     MemoryStore,
     OutboxEvent,
     TicketState,
+    _unknown_event_result_code,
     pending_connect_key,
     utcnow,
 )
@@ -126,6 +127,7 @@ class GatewayStore(Protocol):
         now: datetime,
         lease_seconds: int,
         deadline_seconds: int = 86400,
+        max_attempts: int = 10,
     ) -> OutboxEvent | None: ...
 
     def mark_delivered(self, event_id: UUID, *, now: datetime, owner: str) -> None: ...
@@ -1184,13 +1186,14 @@ class EventWorker:
         self.owner = str(uuid4())
 
     def run_once(self, *, now: datetime | None = None) -> OutboxEvent | None:
-        current = now or utcnow()
+        current = now if now is not None else utcnow()
         try:
             event = self.store.claim_event(
                 owner=self.owner,
                 now=current,
                 lease_seconds=self.settings.event_worker_lease_seconds,
                 deadline_seconds=self.settings.event_retry_deadline_seconds,
+                max_attempts=self.settings.max_event_attempts,
             )
         except Exception:
             # A transient database failure must not terminate the long-running
@@ -1200,6 +1203,27 @@ class EventWorker:
             return None
         if event is None:
             return None
+        unknown_code = _unknown_event_result_code(
+            event.last_error_class, event.last_error_code
+        )
+        if unknown_code is not None:
+            send_time = current if now is not None else utcnow()
+            if (
+                send_time - event.created_at
+                >= timedelta(seconds=self.settings.event_retry_deadline_seconds)
+                or event.attempts > self.settings.max_event_attempts
+            ):
+                try:
+                    self.store.mark_manual_hold(
+                        event.event_id,
+                        error_code=unknown_code,
+                        error_http_status=event.last_error_http_status,
+                        owner=self.owner,
+                        now=send_time,
+                    )
+                except Exception:
+                    logger.exception("gateway event pre-send hold failed")
+                return event
         try:
             transport_payload = dict(event.body)
             if event.body.get("canonicalization_version") == "v1":
@@ -1207,9 +1231,10 @@ class EventWorker:
             self.control.send_event(event_type=event.event_type, payload=transport_payload)
         except GatewayError as exc:
             if exc.code in {"EVENT_STATE_UNKNOWN", "COMMIT_RESULT_UNKNOWN"}:
+                failure_time = current if now is not None else utcnow()
                 try:
                     if (
-                        current - event.created_at
+                        failure_time - event.created_at
                         >= timedelta(seconds=self.settings.event_retry_deadline_seconds)
                         or event.attempts >= self.settings.max_event_attempts
                     ):
@@ -1218,14 +1243,14 @@ class EventWorker:
                             error_code=exc.code,
                             error_http_status=exc.status_code,
                             owner=self.owner,
-                            now=current,
+                            now=failure_time,
                         )
                     else:
                         index = min(event.attempts - 1, len(self.settings.backoff_seconds) - 1)
                         self.store.mark_retryable(
                             event.event_id,
-                            now=current,
-                            next_attempt=current
+                            now=failure_time,
+                            next_attempt=failure_time
                             + timedelta(seconds=self.settings.backoff_seconds[index]),
                             error_class=exc.code,
                             owner=self.owner,

@@ -2,6 +2,8 @@ from datetime import timedelta
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import event
+from sqlalchemy.orm import Session
 
 from app.errors import GatewayError
 from app.models import EventRow
@@ -59,6 +61,18 @@ class UnknownControl:
         raise GatewayError("EVENT_STATE_UNKNOWN", "synthetic unknown", 503)
 
 
+class SequenceControl:
+    def __init__(self, outcomes):
+        self.outcomes = list(outcomes)
+        self.calls = []
+
+    def send_event(self, **kwargs):
+        self.calls.append(dict(kwargs))
+        outcome = self.outcomes.pop(0) if self.outcomes else None
+        if isinstance(outcome, Exception):
+            raise outcome
+
+
 def test_unknown_retry_then_hold_preserves_event_identity(event_context):
     service, store, _, _, redirect = event_context
     event = service.extension_event(
@@ -78,6 +92,8 @@ def test_unknown_retry_then_hold_preserves_event_identity(event_context):
     held = store.find_event(event.event_key)
     assert held.status == EventState.MANUAL_HOLD
     assert held.last_error_class == "MANUAL_REVIEW_REQUIRED"
+    assert held.last_error_code == "EVENT_STATE_UNKNOWN"
+    assert held.last_error_http_status == 503
     assert held.lease_owner is None and held.lease_expires_at is None
     assert held.attempts == 2
     assert (held.event_id, held.body, held.body_sha256, held.predecessor_key) == original
@@ -107,3 +123,389 @@ def test_stale_owner_cannot_hold_new_owner_delivery(event_context):
         now=now,
     )
     assert store.find_event(event.event_key).status == EventState.DELIVERED
+
+
+def test_worker_does_not_send_unknown_retry_after_deadline(event_context):
+    service, store, _, _, redirect = event_context
+    event = service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="connect",
+        guacamole_session_id="deadline-tunnel",
+    )
+    original = (event.event_id, dict(event.body), event.body_sha256, event.predecessor_key)
+    settings = service.settings.model_copy(
+        update={
+            "event_retry_deadline_seconds": 5,
+            "max_event_attempts": 3,
+            "backoff_seconds": [8],
+        }
+    )
+    control = SequenceControl(
+        [
+            GatewayError("EVENT_STATE_UNKNOWN", "synthetic unknown", 503),
+            GatewayError("EVENT_STATE_UNKNOWN", "synthetic unknown", 503),
+        ]
+    )
+    worker = EventWorker(settings, store, control)
+    started = utcnow()
+    worker.run_once(now=started)
+    first = store.find_event(event.event_key)
+    assert first.status == EventState.RETRYABLE
+    assert first.last_error_class == "EVENT_STATE_UNKNOWN"
+    assert first.next_attempt_at > started + timedelta(seconds=5)
+
+    retry_time_after_deadline = started + timedelta(seconds=6)
+    assert retry_time_after_deadline < first.next_attempt_at
+    worker.run_once(now=retry_time_after_deadline)
+    observed = store.find_event(event.event_key)
+    observed_contract = (
+        len(control.calls),
+        observed.status,
+        observed.attempts,
+        observed.lease_owner,
+        observed.lease_expires_at,
+        observed.event_id,
+        observed.body,
+        observed.body_sha256,
+        observed.predecessor_key,
+    )
+    assert observed_contract == (
+        1,
+        EventState.MANUAL_HOLD,
+        1,
+        None,
+        None,
+        *original,
+    ), f"observed={observed_contract!r}"
+
+
+def test_expired_owner_recovery_does_not_exceed_persisted_unknown_budget(event_context):
+    service, store, _, _, redirect = event_context
+    event = service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="connect",
+        guacamole_session_id="expired-owner-budget-tunnel",
+    )
+    original = (event.event_id, dict(event.body), event.body_sha256, event.predecessor_key)
+    settings = service.settings.model_copy(
+        update={
+            "event_retry_deadline_seconds": 3600,
+            "max_event_attempts": 2,
+            "backoff_seconds": [1],
+        }
+    )
+    control = SequenceControl(
+        [GatewayError("EVENT_STATE_UNKNOWN", "synthetic unknown", 503), None]
+    )
+    now = utcnow()
+    first_worker = EventWorker(settings, store, control)
+    first_worker.run_once(now=now)
+    retry = store.find_event(event.event_key)
+    assert retry.status == EventState.RETRYABLE
+    assert retry.last_error_class == "EVENT_STATE_UNKNOWN"
+    assert retry.attempts == 1
+
+    # Persist the second, budget-exhausting claim as IN_FLIGHT to model a worker
+    # that exited before storing its delivery outcome. The prior UNKNOWN remains
+    # durable and explicit; this is not a synthetic ordinary transport error.
+    claim_time = now + timedelta(seconds=3)
+    stale = store.claim_event(
+        owner="expired-owner-fixture",
+        now=claim_time,
+        lease_seconds=1,
+        deadline_seconds=3600,
+        max_attempts=settings.max_event_attempts,
+    )
+    assert stale is not None and stale.status == EventState.IN_FLIGHT
+    assert stale.attempts == settings.max_event_attempts
+    persisted = store.find_event(event.event_key)
+    assert persisted.last_error_class == "EVENT_STATE_UNKNOWN"
+    assert persisted.lease_owner == "expired-owner-fixture"
+
+    recovery_worker = EventWorker(settings, store, control)
+    recovery_worker.run_once(now=claim_time + timedelta(seconds=2))
+    recovered = store.find_event(event.event_key)
+    recovered_contract = (
+        len(control.calls),
+        recovered.status,
+        recovered.attempts,
+        recovered.lease_owner,
+        recovered.lease_expires_at,
+        recovered.event_id,
+        recovered.body,
+        recovered.body_sha256,
+        recovered.predecessor_key,
+    )
+    assert recovered_contract == (
+        1,
+        EventState.MANUAL_HOLD,
+        settings.max_event_attempts,
+        None,
+        None,
+        *original,
+    ), f"recovered={recovered_contract!r}"
+
+
+def test_normal_unknown_retry_reuses_same_event_within_budget(event_context):
+    service, store, _, _, redirect = event_context
+    event = service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="connect",
+        guacamole_session_id="within-budget-tunnel",
+    )
+    original = (event.event_id, dict(event.body), event.body_sha256, event.predecessor_key)
+    settings = service.settings.model_copy(
+        update={
+            "event_retry_deadline_seconds": 3600,
+            "max_event_attempts": 2,
+            "backoff_seconds": [1],
+        }
+    )
+    control = SequenceControl(
+        [GatewayError("EVENT_STATE_UNKNOWN", "synthetic unknown", 503), None]
+    )
+    worker = EventWorker(settings, store, control)
+    now = utcnow()
+    worker.run_once(now=now)
+    worker.run_once(now=now + timedelta(seconds=2))
+    delivered = store.find_event(event.event_key)
+    assert len(control.calls) == 2
+    assert all(call["payload"]["event_id"] == str(original[0]) for call in control.calls)
+    assert delivered.status == EventState.DELIVERED
+    assert delivered.attempts == 2
+    assert (
+        delivered.event_id,
+        delivered.body,
+        delivered.body_sha256,
+        delivered.predecessor_key,
+    ) == (
+        *original,
+    )
+
+
+def test_unexpired_event_owner_cannot_be_stolen(event_context):
+    service, store, _, _, redirect = event_context
+    event = service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="connect",
+        guacamole_session_id="active-owner-tunnel",
+    )
+    now = utcnow()
+    first = store.claim_event(owner="active-owner", now=now, lease_seconds=10)
+    assert first is not None and first.event_id == event.event_id
+    competing = store.claim_event(
+        owner="competing-owner", now=now + timedelta(seconds=9), lease_seconds=10
+    )
+    assert competing is None
+    held = store.find_event(event.event_key)
+    assert held.status == EventState.IN_FLIGHT
+    assert held.lease_owner == "active-owner"
+    assert held.attempts == 1
+
+
+def test_expired_owner_without_unknown_code_holds_without_another_send(event_context):
+    service, store, _, _, redirect = event_context
+    event = service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="connect",
+        guacamole_session_id="expired-owner-no-code-tunnel",
+    )
+    original = (event.event_id, dict(event.body), event.body_sha256, event.predecessor_key)
+    settings = service.settings.model_copy(
+        update={"event_retry_deadline_seconds": 3600, "max_event_attempts": 1}
+    )
+    now = utcnow()
+    stale = store.claim_event(
+        owner="crashed-owner",
+        now=now,
+        lease_seconds=1,
+        deadline_seconds=settings.event_retry_deadline_seconds,
+        max_attempts=settings.max_event_attempts,
+    )
+    assert stale is not None and stale.status == EventState.IN_FLIGHT
+    assert stale.attempts == settings.max_event_attempts
+
+    control = SequenceControl([])
+    worker = EventWorker(settings, store, control)
+    worker.run_once(now=now + timedelta(seconds=2))
+    held = store.find_event(event.event_key)
+    assert held.status == EventState.MANUAL_HOLD
+    assert held.last_error_class == "MANUAL_REVIEW_REQUIRED"
+    assert held.last_error_code == "COMMIT_RESULT_UNKNOWN"
+    assert held.last_error_http_status is None
+    assert held.attempts == settings.max_event_attempts
+    assert held.lease_owner is None and held.lease_expires_at is None
+    assert (held.event_id, held.body, held.body_sha256, held.predecessor_key) == original
+    assert control.calls == []
+    assert store.claim_event(
+        owner="later-owner", now=now + timedelta(days=1), lease_seconds=10
+    ) is None
+
+
+def test_worker_holds_unknown_if_deadline_crosses_after_claim(event_context, monkeypatch):
+    service, store, _, _, redirect = event_context
+    event = service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="connect",
+        guacamole_session_id="deadline-crossed-in-flight-tunnel",
+    )
+    settings = service.settings.model_copy(
+        update={
+            "event_retry_deadline_seconds": 5,
+            "max_event_attempts": 3,
+            "backoff_seconds": [1],
+        }
+    )
+    control = SequenceControl(
+        [GatewayError("EVENT_STATE_UNKNOWN", "synthetic unknown", 503), None]
+    )
+    worker = EventWorker(settings, store, control)
+    created_at = event.created_at
+    worker.run_once(now=created_at)
+    retry = store.find_event(event.event_key)
+    assert retry.status == EventState.RETRYABLE
+    assert retry.next_attempt_at < created_at + timedelta(seconds=4)
+
+    clock_values = iter(
+        [created_at + timedelta(seconds=4), created_at + timedelta(seconds=5)]
+    )
+    monkeypatch.setattr("app.service.utcnow", lambda: next(clock_values))
+    worker.run_once()
+
+    held = store.find_event(event.event_key)
+    assert held.status == EventState.MANUAL_HOLD
+    assert held.attempts == 2
+    assert held.lease_owner is None and held.lease_expires_at is None
+    assert len(control.calls) == 1
+
+
+def test_control_api_unavailable_is_not_unknown_budget_evidence(event_context):
+    service, store, _, _, redirect = event_context
+    event = service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="connect",
+        guacamole_session_id="ordinary-control-error-tunnel",
+    )
+    settings = service.settings.model_copy(
+        update={
+            "event_retry_deadline_seconds": 3600,
+            "max_event_attempts": 2,
+            "backoff_seconds": [30],
+        }
+    )
+    control = SequenceControl(
+        [GatewayError("CONTROL_API_UNAVAILABLE", "ordinary failure", 503)]
+    )
+    now = utcnow()
+    EventWorker(settings, store, control).run_once(now=now)
+    retry = store.find_event(event.event_key)
+    assert retry.status == EventState.RETRYABLE
+    assert retry.last_error_code == "CONTROL_API_UNAVAILABLE"
+
+    if isinstance(store, SqlAlchemyStore):
+        with store.sessions() as session:
+            row = session.get(EventRow, event.event_id)
+            assert row is not None
+            row.attempts = settings.max_event_attempts
+            session.commit()
+    else:
+        retry.attempts = settings.max_event_attempts
+
+    claimed = store.claim_event(
+        owner="ordinary-error-owner",
+        now=now + timedelta(seconds=5),
+        lease_seconds=10,
+        deadline_seconds=settings.event_retry_deadline_seconds,
+        max_attempts=settings.max_event_attempts,
+    )
+    assert claimed is None
+    unchanged = store.find_event(event.event_key)
+    assert unchanged.status == EventState.RETRYABLE
+    assert unchanged.last_error_code == "CONTROL_API_UNAVAILABLE"
+
+
+def test_stale_owner_cannot_overwrite_new_owner_or_manual_hold(event_context):
+    service, store, _, _, redirect = event_context
+    event = service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="connect",
+        guacamole_session_id="owner-hold-tunnel",
+    )
+    now = utcnow()
+    old = store.claim_event(owner="stale-owner", now=now, lease_seconds=1)
+    assert old is not None
+    fresh = store.claim_event(
+        owner="fresh-owner", now=now + timedelta(seconds=2), lease_seconds=10
+    )
+    assert fresh is not None and fresh.event_id == event.event_id
+
+    store.mark_delivered(event.event_id, now=now + timedelta(seconds=3), owner="stale-owner")
+    store.mark_retryable(
+        event.event_id,
+        now=now + timedelta(seconds=3),
+        next_attempt=now + timedelta(seconds=4),
+        error_class="EVENT_STATE_UNKNOWN",
+        owner="stale-owner",
+    )
+    assert not store.mark_manual_hold(
+        event.event_id,
+        error_code="COMMIT_RESULT_UNKNOWN",
+        error_http_status=503,
+        owner="stale-owner",
+        now=now + timedelta(seconds=3),
+    )
+    active = store.find_event(event.event_key)
+    assert active.status == EventState.IN_FLIGHT
+    assert active.lease_owner == "fresh-owner"
+    assert active.attempts == 2
+
+    assert store.mark_manual_hold(
+        event.event_id,
+        error_code="EVENT_STATE_UNKNOWN",
+        error_http_status=503,
+        owner="fresh-owner",
+        now=now + timedelta(seconds=4),
+    )
+    store.mark_delivered(event.event_id, now=now + timedelta(seconds=5), owner="stale-owner")
+    store.mark_retryable(
+        event.event_id,
+        now=now + timedelta(seconds=5),
+        next_attempt=now + timedelta(seconds=6),
+        error_class="EVENT_STATE_UNKNOWN",
+        owner="stale-owner",
+    )
+    held = store.find_event(event.event_key)
+    assert held.status == EventState.MANUAL_HOLD
+    assert held.lease_owner is None and held.lease_expires_at is None
+
+
+def test_worker_does_not_send_when_sql_claim_commit_fails(event_context):
+    service, store, _, _, redirect = event_context
+    if not isinstance(store, SqlAlchemyStore):
+        pytest.skip("claim commit failure requires the SQL-backed store")
+    service.extension_event(
+        raw_ticket=redirect.ticket,
+        browser_session=redirect.browser_session,
+        event_type="connect",
+        guacamole_session_id="claim-commit-failure-tunnel",
+    )
+    def fail_commit(session: Session) -> None:
+        if session.get_bind() is store.engine:
+            raise RuntimeError("synthetic claim commit failure")
+
+    control = SequenceControl([None])
+    worker = EventWorker(service.settings, store, control)
+    event.listen(Session, "before_commit", fail_commit)
+    try:
+        assert worker.run_once(now=utcnow()) is None
+    finally:
+        event.remove(Session, "before_commit", fail_commit)
+    assert control.calls == []
