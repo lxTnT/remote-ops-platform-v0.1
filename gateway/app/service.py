@@ -10,7 +10,7 @@ from typing import Literal, Protocol
 from uuid import UUID, uuid4
 
 from app.adapters import GuacamoleAdapter, GuacamoleAdapterError, HandoffRequest
-from app.canonical import canonical_json_bytes
+from app.canonical import canonical_event_body, canonical_event_hash, canonical_json_bytes
 from app.client import ControlClient, EventSendResult
 from app.config import Settings
 from app.errors import GatewayError
@@ -141,6 +141,16 @@ class GatewayStore(Protocol):
     ) -> None: ...
 
     def mark_dead_letter(self, event_id: UUID, *, error_class: str, owner: str) -> bool: ...
+
+    def mark_manual_hold(
+        self,
+        event_id: UUID,
+        *,
+        error_code: str,
+        error_http_status: int | None,
+        owner: str,
+        now: datetime | None = None,
+    ) -> bool: ...
 
     def invalidate_connect_context(self, event: OutboxEvent) -> None: ...
 
@@ -976,7 +986,9 @@ class GatewayService:
                     connection_id=launch.connection_id,
                     launch_reference=launch.launch_reference,
                     guacamole_session_id=guacamole_session_id,
-                )
+                ),
+                ticket_digest=ticket.ticket_digest,
+                browser_session_digest=_session.session_digest,
             )
         else:
             event = self._disconnect_event_row(
@@ -986,13 +998,13 @@ class GatewayService:
                     disconnect_reason=disconnect_reason,
                 ),
                 launch_reference=launch.launch_reference,
+                connection_id=launch.connection_id,
                 ticket_digest=ticket.ticket_digest,
+                browser_session_digest=_session.session_digest,
             )
         return self.store.enqueue_extension_event(event, ticket_digest=digest(raw_ticket))
 
-    def extension_transfer_event(
-        self, payload: ExtensionTransferEventRequest
-    ) -> OutboxEvent:
+    def extension_transfer_event(self, payload: ExtensionTransferEventRequest) -> OutboxEvent:
         """Persist an authenticated protocol transfer event for API delivery."""
 
         ticket, session, launch = self._extension_context(
@@ -1004,9 +1016,7 @@ class GatewayService:
         # The extension has already reduced the display name to a stable
         # digest. Keep the raw filename outside Gateway and every retryable
         # outbox body.
-        body = payload.model_dump(
-            mode="json", exclude={"browser_ticket", "browser_session"}
-        )
+        body = payload.model_dump(mode="json", exclude={"browser_ticket", "browser_session"})
         body.update(
             {
                 "lease_id": str(launch.lease_id),
@@ -1015,22 +1025,54 @@ class GatewayService:
         )
         event = OutboxEvent(
             event_id=uuid4(),
-            event_key=(
-                f"transfer|{launch.lease_id}|{payload.transfer_id}|{payload.status}"
-            ),
+            event_key=(f"transfer|{launch.lease_id}|{payload.transfer_id}|{payload.status}"),
             event_type="transfer",
             lease_id=launch.lease_id,
             launch_reference=launch.launch_reference,
             guacamole_session_id=payload.guacamole_session_id,
             body=body,
             body_sha256=_canonical_hash(body),
+            ticket_digest=ticket.ticket_digest,
+            browser_session_digest=session.session_digest,
         )
         return self.store.enqueue_extension_event(
             event, ticket_digest=digest(payload.browser_ticket)
         )
 
     @staticmethod
-    def _connect_event_row(event: ConnectEvent) -> OutboxEvent:
+    def _connect_event_row(
+        event: ConnectEvent,
+        *,
+        ticket_digest: str | None = None,
+        browser_session_digest: str | None = None,
+    ) -> OutboxEvent:
+        if ticket_digest is not None and browser_session_digest is not None:
+            event_id = uuid4()
+            try:
+                payload = canonical_event_body(
+                    event_id=event_id,
+                    event_type="CONNECT",
+                    lease_id=event.lease_id,
+                    connection_id=event.connection_id,
+                    launch_reference=event.launch_reference,
+                    guacamole_session_id=event.guacamole_session_id,
+                    ticket_digest=ticket_digest,
+                    browser_session_digest=browser_session_digest,
+                )
+            except ValueError as exc:
+                raise GatewayError("VALIDATION_ERROR", "Request validation failed", 422) from exc
+            return OutboxEvent(
+                event_id=event_id,
+                event_key=f"connect|{event.lease_id}|{event.launch_reference}|{event.guacamole_session_id}",
+                event_type="connect",
+                lease_id=event.lease_id,
+                launch_reference=event.launch_reference,
+                guacamole_session_id=event.guacamole_session_id,
+                body=payload,
+                body_sha256=canonical_event_hash(payload),
+                ticket_digest=ticket_digest,
+                browser_session_digest=browser_session_digest,
+            )
         payload = event.model_dump(mode="json")
         return OutboxEvent(
             event_id=uuid4(),
@@ -1048,8 +1090,53 @@ class GatewayService:
         event: DisconnectEvent,
         *,
         launch_reference: str = "",
+        connection_id: str | None = None,
         ticket_digest: str | None = None,
+        browser_session_digest: str | None = None,
     ) -> OutboxEvent:
+        if (
+            launch_reference
+            and connection_id is not None
+            and ticket_digest is not None
+            and browser_session_digest is not None
+        ):
+            event_id = uuid4()
+            try:
+                payload = canonical_event_body(
+                    event_id=event_id,
+                    event_type="DISCONNECT",
+                    lease_id=event.lease_id,
+                    connection_id=connection_id,
+                    launch_reference=launch_reference,
+                    guacamole_session_id=event.guacamole_session_id,
+                    ticket_digest=ticket_digest,
+                    browser_session_digest=browser_session_digest,
+                    disconnect_reason=event.disconnect_reason,
+                )
+            except ValueError as exc:
+                raise GatewayError("VALIDATION_ERROR", "Request validation failed", 422) from exc
+            predecessor: str | None = self.store.find_connect_event_key(
+                lease_id=event.lease_id,
+                guacamole_session_id=event.guacamole_session_id,
+                launch_reference=launch_reference,
+            ) or pending_connect_key(
+                event.lease_id,
+                event.guacamole_session_id,
+                ticket_digest=ticket_digest,
+            )
+            return OutboxEvent(
+                event_id=event_id,
+                event_key=f"disconnect|{event.lease_id}|{launch_reference}|{event.guacamole_session_id}",
+                event_type="disconnect",
+                lease_id=event.lease_id,
+                launch_reference=launch_reference,
+                guacamole_session_id=event.guacamole_session_id,
+                body=payload,
+                body_sha256=canonical_event_hash(payload),
+                predecessor_key=predecessor,
+                ticket_digest=ticket_digest,
+                browser_session_digest=browser_session_digest,
+            )
         reason = (event.disconnect_reason or "unknown").strip().lower()
         if reason not in {"client", "server", "timeout", "network", "unknown"}:
             reason = "unknown"
@@ -1114,8 +1201,38 @@ class EventWorker:
         if event is None:
             return None
         try:
-            self.control.send_event(event_type=event.event_type, payload=event.body)
+            transport_payload = dict(event.body)
+            if event.body.get("canonicalization_version") == "v1":
+                transport_payload["payload_sha256"] = event.body_sha256
+            self.control.send_event(event_type=event.event_type, payload=transport_payload)
         except GatewayError as exc:
+            if exc.code in {"EVENT_STATE_UNKNOWN", "COMMIT_RESULT_UNKNOWN"}:
+                try:
+                    if (
+                        current - event.created_at
+                        >= timedelta(seconds=self.settings.event_retry_deadline_seconds)
+                        or event.attempts >= self.settings.max_event_attempts
+                    ):
+                        self.store.mark_manual_hold(
+                            event.event_id,
+                            error_code=exc.code,
+                            error_http_status=exc.status_code,
+                            owner=self.owner,
+                            now=current,
+                        )
+                    else:
+                        index = min(event.attempts - 1, len(self.settings.backoff_seconds) - 1)
+                        self.store.mark_retryable(
+                            event.event_id,
+                            now=current,
+                            next_attempt=current
+                            + timedelta(seconds=self.settings.backoff_seconds[index]),
+                            error_class=exc.code,
+                            owner=self.owner,
+                        )
+                except Exception:
+                    logger.exception("gateway event unknown-state update failed")
+                return event
             retryable = exc.status_code in {408, 429} or exc.status_code >= 500
             if (
                 retryable

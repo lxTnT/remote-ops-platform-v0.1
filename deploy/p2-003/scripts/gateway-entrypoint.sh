@@ -7,6 +7,10 @@ read_secret() {
   tr -d '\r\n' < "$path"
 }
 
+preflight_bin=/usr/local/bin/fe012-21-contract-preflight
+[[ -x "$preflight_bin" ]] \
+  || { echo "FE012_21_PREFLIGHT=FAIL REASON=PREFLIGHT_EXECUTABLE_MISSING" >&2; exit 1; }
+
 url_encode() {
   SECRET_VALUE="$1" python -c 'import os; from urllib.parse import quote; print(quote(os.environ["SECRET_VALUE"], safe=""))'
 }
@@ -25,14 +29,25 @@ if [[ "${1:-}" == "alembic" ]]; then
   export GATEWAY_GATEWAY_KEY="$(read_secret /run/secrets/gateway_key)"
   export GATEWAY_CONTROL_KEY="$(read_secret /run/secrets/control_key)"
   export GATEWAY_EVENT_KEY="$(read_secret /run/secrets/event_key)"
-  exec "$@"
+else
+  export GATEWAY_GATEWAY_KEY="$(read_secret /run/secrets/gateway_key)"
+  export GATEWAY_CONTROL_KEY="$(read_secret /run/secrets/control_key)"
+  export GATEWAY_EVENT_KEY="$(read_secret /run/secrets/event_key)"
 fi
-
-export GATEWAY_GATEWAY_KEY="$(read_secret /run/secrets/gateway_key)"
-export GATEWAY_CONTROL_KEY="$(read_secret /run/secrets/control_key)"
-export GATEWAY_EVENT_KEY="$(read_secret /run/secrets/event_key)"
 if [[ "${1:-}" == "uvicorn" ]]; then
   export GATEWAY_EXTENSION_KEY="$(read_secret /run/secrets/extension_key)"
+fi
+
+preflight_mode="${FE012_21_PREFLIGHT_MODE:-SERVICE}"
+if [[ "${1:-}" == "alembic" ]]; then
+  preflight_mode="FORWARD_MIGRATION"
+fi
+EVENT_CONTRACT_VERSION="${EVENT_CONTRACT_VERSION:-${FE012_21_EVENT_CONTRACT_VERSION:-v1}}" \
+  FE012_21_EVENT_CONTRACT_VERSION="${FE012_21_EVENT_CONTRACT_VERSION:-${EVENT_CONTRACT_VERSION:-v1}}" \
+  "$preflight_bin" \
+  "$preflight_mode"
+if [[ "${1:-}" == "alembic" ]]; then
+  exit 0
 fi
 
 # urllib/Python uses this bundle for the internal API HTTPS connection.

@@ -21,6 +21,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
@@ -1187,12 +1188,15 @@ class RemoteSession(Base):
     __tablename__ = "remote_sessions"
     __table_args__ = table_args(
         UniqueConstraint("guacamole_session_id", name="uq_remote_sessions_guacamole_session_id"),
+        Index("uq_remote_sessions_connect_event_id", "connect_event_id", unique=True),
+        Index("uq_remote_sessions_disconnect_event_id", "disconnect_event_id", unique=True),
         CheckConstraint(
             "disconnected_at IS NULL OR disconnected_at >= connected_at",
             name="ck_remote_sessions_disconnected_at",
         ),
         Index("ix_remote_sessions_lease_id", "lease_id"),
         Index("ix_remote_sessions_connected_at", "connected_at"),
+        Index("ix_remote_sessions_remote_event_identity", "lease_id", "launch_reference"),
     )
 
     id = uuid_column()
@@ -1202,6 +1206,14 @@ class RemoteSession(Base):
         nullable=False,
     )
     guacamole_session_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    connect_event_id: Mapped[uuid.UUID | None] = mapped_column(UUIDBinary())
+    disconnect_event_id: Mapped[uuid.UUID | None] = mapped_column(UUIDBinary())
+    connection_id: Mapped[str | None] = mapped_column(String(255))
+    launch_reference: Mapped[str | None] = mapped_column(String(255))
+    ticket_digest: Mapped[str | None] = mapped_column(CHAR(64))
+    browser_session_digest: Mapped[str | None] = mapped_column(CHAR(64))
+    release_generation: Mapped[int | None] = mapped_column(Integer)
+    release_binding_fingerprint: Mapped[str | None] = mapped_column(CHAR(64))
     connected_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False, default=utcnow)
     disconnected_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
     disconnect_reason: Mapped[str | None] = mapped_column(String(500))
@@ -1210,6 +1222,65 @@ class RemoteSession(Base):
     )
 
     lease: Mapped[WorkspaceLease] = relationship(back_populates="remote_sessions")
+
+
+class GuacamoleEventReceipt(Base):
+    """Immutable backend receipt for one v1 connect/disconnect event."""
+
+    __tablename__ = "guacamole_event_receipts"
+    __table_args__ = table_args(
+        UniqueConstraint(
+            "event_type",
+            "lease_id",
+            "launch_reference",
+            "guacamole_session_id",
+            name="uq_guacamole_event_receipts_semantic",
+        ),
+        CheckConstraint(
+            "event_type IN ('CONNECT', 'DISCONNECT')",
+            name="ck_guacamole_event_receipts_type",
+        ),
+        CheckConstraint(
+            "status IN ('COMMITTED', 'REJECTED_FINAL')",
+            name="ck_guacamole_event_receipts_status",
+        ),
+        Index("ix_guacamole_event_receipts_remote_session", "remote_session_id"),
+        Index("ix_guacamole_event_receipts_terminal", "event_type", "status", "committed_at"),
+    )
+
+    event_id = uuid_column()
+    event_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    lease_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDBinary(),
+        ForeignKey(
+            "workspace_leases.id",
+            name="fk_guacamole_event_receipts_lease",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    connection_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    launch_reference: Mapped[str] = mapped_column(String(255), nullable=False)
+    guacamole_session_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    ticket_digest: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    browser_session_digest: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    canonicalization_version: Mapped[str] = mapped_column(
+        String(8), nullable=False, server_default="v1"
+    )
+    payload_sha256: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    result_http_status: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    result_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    remote_session_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDBinary(),
+        ForeignKey("remote_sessions.id", name="fk_guacamole_event_receipts_remote_session"),
+    )
+    accepted_release_generation: Mapped[int | None] = mapped_column(Integer)
+    witness_recorded_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    created_at: Mapped[datetime] = mapped_column(
+        DATETIME(fsp=6), nullable=False, default=utcnow, server_default=CurrentTimestamp6()
+    )
+    committed_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
 
 
 class AuditLog(Base):

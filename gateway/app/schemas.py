@@ -5,11 +5,19 @@ from enum import Enum
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 from app.store import EventState
 
 FILE_TRANSFER_DRIVE_NAME = "RemoteOps-Files"
+
+
+def _validate_event_text(value: str, *, field: str) -> str:
+    if not value or any(ord(character) < 0x20 for character in value):
+        raise ValueError(f"{field} must be a non-empty printable string")
+    if value[0] in " \t" or value[-1] in " \t":
+        raise ValueError(f"{field} must not have surrounding whitespace")
+    return value
 
 
 class StrictModel(BaseModel):
@@ -124,11 +132,28 @@ class ConnectEvent(StrictModel):
     launch_reference: str = Field(min_length=1, max_length=255)
     guacamole_session_id: str = Field(min_length=1, max_length=255)
 
+    @field_validator("connection_id", "launch_reference", "guacamole_session_id")
+    @classmethod
+    def validate_identity_text(cls, value: str, info: ValidationInfo) -> str:
+        return _validate_event_text(value, field=info.field_name or "identity")
+
 
 class DisconnectEvent(StrictModel):
     lease_id: UUID
     guacamole_session_id: str = Field(min_length=1, max_length=255)
     disconnect_reason: str | None = Field(default=None, max_length=64)
+
+    @field_validator("guacamole_session_id")
+    @classmethod
+    def validate_identity_text(cls, value: str) -> str:
+        return _validate_event_text(value, field="guacamole_session_id")
+
+    @field_validator("disconnect_reason")
+    @classmethod
+    def validate_reason(cls, value: str | None) -> str | None:
+        if value is not None:
+            _validate_event_text(value, field="disconnect_reason")
+        return value
 
 
 class ExtensionRedeemRequest(StrictModel):
@@ -207,6 +232,17 @@ class ExtensionEventRequest(StrictModel):
     event_type: Literal["connect", "disconnect"]
     guacamole_session_id: str = Field(min_length=1, max_length=255)
     disconnect_reason: str | None = Field(default=None, max_length=64)
+
+    @field_validator("guacamole_session_id")
+    @classmethod
+    def validate_identity_text(cls, value: str) -> str:
+        return _validate_event_text(value, field="guacamole_session_id")
+
+    @model_validator(mode="after")
+    def validate_reason_for_disconnect(self) -> ExtensionEventRequest:
+        if self.event_type == "disconnect" and self.disconnect_reason is not None:
+            _validate_event_text(self.disconnect_reason, field="disconnect_reason")
+        return self
 
 
 class ExtensionEventResponse(StrictModel):

@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Index, Integer, SmallInteger, String, Text, UniqueConstraint
 from sqlalchemy.dialects.mysql import BINARY, DATETIME
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.types import TypeDecorator
@@ -107,6 +107,10 @@ class EventRow(Base):
     created_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
     delivered_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
     predecessor_key: Mapped[str | None] = mapped_column(String(768))
+    ticket_digest: Mapped[str | None] = mapped_column(String(64))
+    browser_session_digest: Mapped[str | None] = mapped_column(String(64))
+    last_error_code: Mapped[str | None] = mapped_column(String(64))
+    last_error_http_status: Mapped[int | None] = mapped_column(SmallInteger)
     __table_args__ = (
         Index("ix_gateway_event_outbox_ready", "status", "next_attempt_at"),
         Index("ix_gateway_event_outbox_predecessor", "predecessor_key"),

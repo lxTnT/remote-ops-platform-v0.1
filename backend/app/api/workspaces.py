@@ -464,6 +464,9 @@ class GuacamoleEventResponse(ApiModel):
     launch_reference: str
     status: WorkspaceLeaseStatus
     expires_at: datetime
+    replayed: bool = False
+    accepted_release_generation: int | None = None
+    current_release_generation: int | None = None
 
 
 class GuacamoleDisconnectResponse(ApiModel):
@@ -473,6 +476,9 @@ class GuacamoleDisconnectResponse(ApiModel):
     status: WorkspaceLeaseStatus
     disconnect_requested_at: datetime | None
     expires_at: datetime
+    replayed: bool = False
+    accepted_release_generation: int | None = None
+    current_release_generation: int | None = None
 
 
 class GuacamoleLaunchRequest(ApiModel):
@@ -496,6 +502,33 @@ class GuacamoleConnectEvent(ApiModel):
     connection_id: str = Field(min_length=1, max_length=255)
     launch_reference: str = Field(min_length=1, max_length=255)
     guacamole_session_id: str = Field(min_length=1, max_length=255)
+    event_id: UUID | None = None
+    event_type: Literal["CONNECT"] | None = None
+    ticket_digest: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+    browser_session_digest: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+    canonicalization_version: str | None = None
+    payload_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+
+    @field_validator("lease_id", "event_id", mode="before")
+    @classmethod
+    def require_lower_uuid(cls, value: object) -> object:
+        if value is None or isinstance(value, UUID):
+            return value
+        if not isinstance(value, str) or value != value.strip() or value != value.lower():
+            raise ValueError("UUID must use canonical lowercase text")
+        parsed = UUID(value)
+        if str(parsed) != value:
+            raise ValueError("UUID must use canonical lowercase text")
+        return parsed
+
+    @field_validator("connection_id", "launch_reference", "guacamole_session_id")
+    @classmethod
+    def require_identity_text(cls, value: str) -> str:
+        if not value or any(ord(character) < 0x20 for character in value):
+            raise ValueError("identity must be a non-empty printable string")
+        if value[0] in " \t" or value[-1] in " \t":
+            raise ValueError("identity must not have surrounding whitespace")
+        return value
 
 
 class GuacamoleDisconnectEvent(ApiModel):
@@ -504,6 +537,58 @@ class GuacamoleDisconnectEvent(ApiModel):
     lease_id: UUID
     guacamole_session_id: str = Field(min_length=1, max_length=255)
     disconnect_reason: str | None = Field(default=None, max_length=64)
+    event_id: UUID | None = None
+    event_type: Literal["DISCONNECT"] | None = None
+    connection_id: str | None = Field(default=None, min_length=1, max_length=255)
+    launch_reference: str | None = Field(default=None, min_length=1, max_length=255)
+    ticket_digest: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+    browser_session_digest: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+    canonicalization_version: str | None = None
+    payload_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+
+    @field_validator("lease_id", "event_id", mode="before")
+    @classmethod
+    def require_lower_uuid(cls, value: object) -> object:
+        if value is None or isinstance(value, UUID):
+            return value
+        if not isinstance(value, str) or value != value.strip() or value != value.lower():
+            raise ValueError("UUID must use canonical lowercase text")
+        parsed = UUID(value)
+        if str(parsed) != value:
+            raise ValueError("UUID must use canonical lowercase text")
+        return parsed
+
+    @field_validator("connection_id", "launch_reference", "guacamole_session_id")
+    @classmethod
+    def require_identity_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        if not value or any(ord(character) < 0x20 for character in value):
+            raise ValueError("identity must be a non-empty printable string")
+        if value[0] in " \t" or value[-1] in " \t":
+            raise ValueError("identity must not have surrounding whitespace")
+        return value
+
+    @field_validator("disconnect_reason")
+    @classmethod
+    def validate_disconnect_reason(cls, value: str | None) -> str | None:
+        if value is not None:
+            if not value or any(ord(character) < 0x20 for character in value):
+                raise ValueError("disconnect_reason must be null or a printable string")
+            if value[0] in " \t" or value[-1] in " \t":
+                raise ValueError("disconnect_reason must not have surrounding whitespace")
+        return value
+
+    @model_validator(mode="before")
+    @classmethod
+    def require_explicit_reason_for_v1(cls, value: object) -> object:
+        if (
+            isinstance(value, dict)
+            and value.get("event_id") is not None
+            and "disconnect_reason" not in value
+        ):
+            raise ValueError("disconnect_reason must be explicitly null or a string")
+        return value
 
 
 class GuacamoleAuthorizeRequest(ApiModel):
@@ -846,6 +931,9 @@ def _event_response(result: Any) -> GuacamoleEventResponse:
         launch_reference=result.intent.launch_reference,
         status=result.lease.status,
         expires_at=result.intent.expires_at,
+        replayed=result.replayed,
+        accepted_release_generation=result.accepted_release_generation,
+        current_release_generation=result.current_release_generation,
     )
 
 
@@ -1648,6 +1736,12 @@ def guacamole_connect_event(
     response: Response,
     session: DBSession,
 ) -> GuacamoleEventResponse:
+    from app.core.config import get_settings
+
+    if get_settings().environment.lower() in {"controlled", "production"} and (
+        payload.event_id is None or payload.event_type != "CONNECT"
+    ):
+        raise AppError("EVENT_SCHEMA_VERSION_REQUIRED", "v1 event schema is required", 422)
     result = _event_response(
         record_connect_event(
             session,
@@ -1656,6 +1750,11 @@ def guacamole_connect_event(
             launch_reference=payload.launch_reference,
             guacamole_session_id=payload.guacamole_session_id,
             source_ip=_source_ip(request),
+            event_id=payload.event_id,
+            ticket_digest=payload.ticket_digest,
+            browser_session_digest=payload.browser_session_digest,
+            canonicalization_version=payload.canonicalization_version,
+            payload_sha256=payload.payload_sha256,
         )
     )
     _no_store(response)
@@ -1872,6 +1971,12 @@ def guacamole_disconnect_event(
     session: DBSession,
     provider: ProxmoxProviderDependency,
 ) -> GuacamoleDisconnectResponse:
+    from app.core.config import get_settings
+
+    if get_settings().environment.lower() in {"controlled", "production"} and (
+        payload.event_id is None or payload.event_type != "DISCONNECT"
+    ):
+        raise AppError("EVENT_SCHEMA_VERSION_REQUIRED", "v1 event schema is required", 422)
     result: GuacamoleDisconnectResult = record_disconnect_event(
         session,
         lease_id=payload.lease_id,
@@ -1879,6 +1984,13 @@ def guacamole_disconnect_event(
         disconnect_reason=payload.disconnect_reason,
         source_ip=_source_ip(request),
         proxmox_provider=provider,
+        event_id=payload.event_id,
+        connection_id=payload.connection_id,
+        launch_reference=payload.launch_reference,
+        ticket_digest=payload.ticket_digest,
+        browser_session_digest=payload.browser_session_digest,
+        canonicalization_version=payload.canonicalization_version,
+        payload_sha256=payload.payload_sha256,
     )
     response_model = GuacamoleDisconnectResponse(
         lease_id=result.lease.id,
@@ -1887,6 +1999,9 @@ def guacamole_disconnect_event(
         status=result.lease.status,
         disconnect_requested_at=result.lease.disconnect_requested_at,
         expires_at=result.lease.expected_end_at,
+        replayed=result.replayed,
+        accepted_release_generation=result.accepted_release_generation,
+        current_release_generation=result.current_release_generation,
     )
     _no_store(response)
     return response_model

@@ -676,13 +676,89 @@ def _begin_release_fence(
     but generation and binding capture cannot drift between those paths.
     """
 
+    environment = session.scalar(
+        select(RemoteEnvironment)
+        .where(RemoteEnvironment.id == lease.remote_environment_id)
+        .with_for_update()
+    )
+    if environment is None:
+        raise AppError(
+            "WORKSPACE_CONFIGURATION_INCOMPLETE",
+            "Workspace binding is incomplete",
+            status_code=422,
+        )
+    current_binding = _current_binding_fingerprint(
+        session,
+        lease=lease,
+        instance=instance,
+        environment=environment,
+    )
+    if (
+        lease.release_binding_fingerprint is not None
+        and lease.release_binding_fingerprint != current_binding
+    ):
+        raise AppError(
+            "RELEASE_BINDING_CHANGED",
+            "Workspace binding changed during release",
+            status_code=409,
+        )
+    next_generation = lease.version + 1
+    active_sessions = list(
+        session.scalars(
+            select(RemoteSession)
+            .where(
+                RemoteSession.lease_id == lease.id,
+                RemoteSession.disconnected_at.is_(None),
+            )
+            .order_by(RemoteSession.connected_at, RemoteSession.id)
+            .with_for_update()
+        ).all()
+    )
+    for remote_session in active_sessions:
+        if not all(
+            (
+                remote_session.connect_event_id,
+                remote_session.connection_id,
+                remote_session.launch_reference,
+                remote_session.guacamole_session_id,
+                remote_session.ticket_digest,
+                remote_session.browser_session_digest,
+            )
+        ):
+            raise AppError(
+                "LEGACY_ACTIVE_IDENTITY_BLOCKER",
+                "Active remote session lacks the v1 identity chain",
+                status_code=409,
+            )
+        if (remote_session.release_generation is None) != (
+            remote_session.release_binding_fingerprint is None
+        ):
+            raise AppError(
+                "PARTIAL_RELEASE_FENCE_BLOCKER",
+                "Remote session release fence is incomplete",
+                status_code=409,
+            )
+        if remote_session.release_generation is not None:
+            if (
+                remote_session.release_generation != next_generation
+                or remote_session.release_binding_fingerprint != current_binding
+            ):
+                raise AppError(
+                    "RELEASE_BINDING_CHANGED",
+                    "Remote session release fence changed",
+                    status_code=409,
+                )
+        else:
+            remote_session.release_generation = next_generation
+            remote_session.release_binding_fingerprint = current_binding
+
     previous_status = lease.status
     lease.release_reason = release_reason
     lease.force_release_requested = force_release_requested
     lease.last_activity_at = now
-    lease.version += 1
-    lease.release_generation = lease.version
-    _ensure_release_binding_fingerprint(session, lease=lease, instance=instance)
+    lease.version = next_generation
+    lease.release_generation = next_generation
+    lease.release_binding_fingerprint = current_binding
     lease.status = WorkspaceLeaseStatus.RELEASING
     instance.status = WorkspaceInstanceStatus.RELEASING
     return previous_status
@@ -1900,15 +1976,14 @@ def complete_release(
 
     active_session = _active_session_exists(session, lease.id)
     external_session = _external_session_may_exist(session, lease.id)
-    revoke_query = select(GuacamoleRevokeOutbox.status).where(
-        GuacamoleRevokeOutbox.lease_id == lease.id
-    )
+    revoke_query = select(GuacamoleRevokeOutbox).where(GuacamoleRevokeOutbox.lease_id == lease.id)
     if lease.release_generation is not None:
         revoke_query = revoke_query.where(
             GuacamoleRevokeOutbox.required_for_release.is_(True),
             GuacamoleRevokeOutbox.release_generation == lease.release_generation,
         )
-    revoke_statuses = list(session.scalars(revoke_query).all())
+    revoke_rows = list(session.scalars(revoke_query.with_for_update()).all())
+    revoke_statuses = [row.status for row in revoke_rows]
     if revoke_statuses and not all(status == "SUCCEEDED" for status in revoke_statuses):
         raise AppError(
             "GUACAMOLE_REVOKE_PENDING",
@@ -2048,18 +2123,18 @@ def complete_release(
 def force_release_revoke_delivered(session: Session, lease_id: UUID) -> bool:
     """Require durable Gateway acknowledgement before freeing a force-released slot."""
 
-    lease = session.get(WorkspaceLease, lease_id)
+    lease = session.scalar(
+        select(WorkspaceLease).where(WorkspaceLease.id == lease_id).with_for_update()
+    )
     if lease is None:
         return False
-    revoke_query = select(GuacamoleRevokeOutbox.status).where(
-        GuacamoleRevokeOutbox.lease_id == lease_id
-    )
+    revoke_query = select(GuacamoleRevokeOutbox).where(GuacamoleRevokeOutbox.lease_id == lease_id)
     if lease.release_generation is not None:
         revoke_query = revoke_query.where(
             GuacamoleRevokeOutbox.required_for_release.is_(True),
             GuacamoleRevokeOutbox.release_generation == lease.release_generation,
         )
-    statuses = list(session.scalars(revoke_query).all())
+    statuses = [row.status for row in session.scalars(revoke_query.with_for_update()).all()]
     return bool(statuses) and all(status == "SUCCEEDED" for status in statuses)
 
 
@@ -2368,23 +2443,32 @@ def expire_due_leases(
         previous_status = lease.status
         was_releasing = lease.status == WorkspaceLeaseStatus.RELEASING
         if not was_releasing:
-            _begin_release_fence(
-                session,
-                lease=lease,
-                instance=instance,
-                release_reason="lease_expired",
-                force_release_requested=False,
-                now=current,
-            )
+            try:
+                _begin_release_fence(
+                    session,
+                    lease=lease,
+                    instance=instance,
+                    release_reason="lease_expired",
+                    force_release_requested=False,
+                    now=current,
+                )
+            except AppError:
+                session.rollback()
+                blocked += 1
+                continue
             transitioned += 1
             expired += 1
         else:
             if lease.release_reason is None:
                 lease.release_reason = "lease_expired"
-            if lease.release_generation is None:
-                lease.release_generation = lease.version
-                transitioned += 1
-            _ensure_release_binding_fingerprint(session, lease=lease, instance=instance)
+            if lease.release_generation is None or lease.release_binding_fingerprint is None:
+                # An older RELEASING row without a complete pair is a
+                # legacy fence blocker.  Do not invent a generation or
+                # promote a historical revoke row on its behalf.
+                session.rollback()
+                blocked += 1
+                blocked_releasing += 1
+                continue
             # An older release may have created its revoke row before the
             # generation fence was introduced.  Promote only rows belonging
             # to this release reason; reconnect housekeeping must stay outside

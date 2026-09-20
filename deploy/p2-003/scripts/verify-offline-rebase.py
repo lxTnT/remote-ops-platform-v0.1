@@ -8,6 +8,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -44,6 +45,30 @@ def _controlled_files(project_root: Path) -> dict[str, str]:
                 continue
             result[path.relative_to(project_root).as_posix()] = _hash(path)
     return result
+
+
+def _verify_fe01221_preflight(
+    manifest: dict[str, object], preflight_path: Path | None
+) -> None:
+    if preflight_path is None:
+        raise RuntimeError("FE-012-21 preflight path is required")
+    expected = manifest.get("fe01221_preflight_sha256")
+    if not isinstance(expected, str) or re.fullmatch(r"[0-9a-f]{64}", expected) is None:
+        raise RuntimeError(
+            "source manifest FE-012-21 preflight SHA-256 is missing or malformed"
+        )
+    try:
+        if preflight_path.is_symlink() or not preflight_path.is_file():
+            raise RuntimeError(
+                "FE-012-21 preflight is missing or not a regular non-symlink file"
+            )
+        if not os.access(preflight_path, os.X_OK):
+            raise RuntimeError("FE-012-21 preflight is not executable")
+        actual = _hash(preflight_path)
+    except OSError:
+        raise RuntimeError("FE-012-21 preflight file is unavailable") from None
+    if actual != expected:
+        raise RuntimeError("FE-012-21 preflight hash differs from source manifest")
 
 
 def _verify_requirement_closure(
@@ -148,8 +173,10 @@ def verify(
     entrypoint_path: Path,
     distribution_name: str,
     runtime_env_path: Path | None = None,
+    fe01221_preflight_path: Path | None = None,
 ) -> None:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    _verify_fe01221_preflight(manifest, fe01221_preflight_path)
     expected_files = manifest.get("files")
     if not isinstance(expected_files, dict) or not expected_files:
         raise RuntimeError("source manifest files mapping is missing")
@@ -193,6 +220,7 @@ def main() -> None:
     parser.add_argument("--entrypoint", type=Path, required=True)
     parser.add_argument("--distribution", required=True)
     parser.add_argument("--runtime-env", type=Path)
+    parser.add_argument("--fe01221-preflight", type=Path, required=True)
     args = parser.parse_args()
     verify(
         args.project_root.resolve(),
@@ -200,6 +228,7 @@ def main() -> None:
         args.entrypoint.resolve(),
         args.distribution,
         args.runtime_env.resolve() if args.runtime_env else None,
+        args.fe01221_preflight,
     )
     print("RESULT: PASS")
 

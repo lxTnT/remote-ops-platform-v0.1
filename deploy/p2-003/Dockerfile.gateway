@@ -11,12 +11,13 @@ COPY gateway/app ./app
 COPY gateway/alembic.ini ./alembic.ini
 COPY gateway/alembic ./alembic
 COPY deploy/p2-003/scripts/gateway-entrypoint.sh /usr/local/bin/remote-ops-gateway-entrypoint
+COPY deploy/p2-003/scripts/fe012-21-contract-preflight.sh /usr/local/bin/fe012-21-contract-preflight
 
 RUN apt-get update \
     && apt-get install --no-install-recommends -y ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && python -m pip install --no-cache-dir --upgrade pip \
     && python -m pip install --no-cache-dir . \
-    && chmod 0555 /usr/local/bin/remote-ops-gateway-entrypoint
+    && chmod 0555 /usr/local/bin/remote-ops-gateway-entrypoint /usr/local/bin/fe012-21-contract-preflight
 
 ENTRYPOINT ["/usr/local/bin/remote-ops-gateway-entrypoint"]

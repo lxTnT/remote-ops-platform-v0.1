@@ -144,6 +144,25 @@ class _RevokingStore(MemoryStore):
         return super().enqueue_extension_event(event, ticket_digest=ticket_digest)
 
 
+class _DeactivatingStore(MemoryStore):
+    """Deactivate the browser session between service preflight and insert."""
+
+    def enqueue_extension_event(self, event, *, ticket_digest):  # type: ignore[no-untyped-def]
+        ticket = self.tickets[ticket_digest]
+        self.deactivate_session(ticket.session_id)
+        return super().enqueue_extension_event(event, ticket_digest=ticket_digest)
+
+
+class _DeactivatingSqlStore(SqlAlchemyStore):
+    """Same race seam for the production SQL persistence path."""
+
+    def enqueue_extension_event(self, event, *, ticket_digest):  # type: ignore[no-untyped-def]
+        ticket = self.find_ticket(ticket_digest)
+        assert ticket is not None
+        self.deactivate_session(ticket.session_id)
+        return super().enqueue_extension_event(event, ticket_digest=ticket_digest)
+
+
 class _MysqlLockConflictSession:
     """Small SQL seam double for the deterministic lock classification test."""
 
@@ -1809,8 +1828,19 @@ def test_sql_ticket_revoked_terminal_disconnect_fences_later_connect(tmp_path) -
         worker = EventWorker(service.settings, store, service.control)
         delivered = worker.run_once()
         assert delivered is not None and delivered.event_id == disconnect.event_id
+        # Keep a non-null historical predecessor on the terminal row.  A
+        # delivered disconnect is still terminal even when its predecessor
+        # was retained for audit/debugging; the connect fence must not depend
+        # on the predecessor being cleared.
+        with store.sessions() as session:
+            row = session.scalar(select(EventRow).where(EventRow.event_key == disconnect.event_key))
+            assert row is not None
+            row.predecessor_key = "historical-connect-predecessor"
+            session.commit()
         persisted = store.find_event(disconnect.event_key)
-        assert persisted is not None and persisted.predecessor_key is None
+        assert (
+            persisted is not None and persisted.predecessor_key == "historical-connect-predecessor"
+        )
 
         with pytest.raises(GatewayError) as error:
             service.extension_event(
@@ -2231,6 +2261,50 @@ def test_revoked_tunnel_accepts_terminal_disconnect_without_connect_predecessor(
     assert store.events[disconnect.event_key].status == EventState.READY
 
 
+def test_memory_terminal_disconnect_with_predecessor_fences_later_connect() -> None:
+    """Memory must retain the same terminal fence as the SQL store."""
+
+    service, store, _control, lease_id, launch_reference = _issued_service()
+    first_redirect = service.redeem(
+        launch_reference=launch_reference, attempt_id=uuid4(), origin="https://ops.test"
+    )
+    service.consume_ticket(
+        raw_ticket=first_redirect.ticket, browser_cookie=first_redirect.browser_session
+    )
+    second_redirect = service.redeem(
+        launch_reference=launch_reference, attempt_id=uuid4(), origin="https://ops.test"
+    )
+    service.consume_ticket(
+        raw_ticket=second_redirect.ticket, browser_cookie=second_redirect.browser_session
+    )
+
+    tunnel = "memory-terminal-fence-tunnel"
+    disconnect = service.extension_event(
+        raw_ticket=second_redirect.ticket,
+        browser_session=second_redirect.browser_session,
+        event_type="disconnect",
+        guacamole_session_id=tunnel,
+        disconnect_reason="server",
+    )
+    store.revoke_ticket(digest(second_redirect.ticket))
+    worker = EventWorker(service.settings, store, _Control())
+    delivered = worker.run_once()
+    assert delivered is not None and delivered.event_id == disconnect.event_id
+    persisted = store.find_event(disconnect.event_key)
+    assert persisted is not None
+    persisted.predecessor_key = "historical-connect-predecessor"
+
+    with pytest.raises(GatewayError) as error:
+        service.extension_event(
+            raw_ticket=first_redirect.ticket,
+            browser_session=first_redirect.browser_session,
+            event_type="connect",
+            guacamole_session_id=tunnel,
+        )
+    assert error.value.code == "GUACAMOLE_SESSION_CONFLICT"
+    assert error.value.diagnostic_reason == "TERMINAL_DISCONNECT_ORDER"
+
+
 def test_revoked_ticket_cannot_create_a_new_extension_event() -> None:
     service, _store, _control, lease_id, launch_reference = _issued_service()
     redirect = service.redeem(
@@ -2281,6 +2355,70 @@ def test_extension_event_rechecks_revocation_atomically_before_insert() -> None:
         )
     assert getattr(caught.value, "code", None) == "GUACAMOLE_SESSION_CONFLICT"
     assert not store.events
+
+
+def test_extension_event_rechecks_browser_session_active_before_insert() -> None:
+    store = _DeactivatingStore()
+    service, _store = make_extension_service(store)
+    lease_id = uuid4()
+    launch_reference = f"remote-launch:{uuid4()}"
+    service.issue_launch(
+        connection_id="workspace-connection-session-race",
+        lease_id=lease_id,
+        launch_reference=launch_reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        catalog_digest=CATALOG_DIGEST,
+    )
+    redirect = service.redeem(
+        launch_reference=launch_reference, attempt_id=uuid4(), origin="https://ops.test"
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+
+    with pytest.raises(GatewayError) as caught:
+        service.extension_event(
+            raw_ticket=redirect.ticket,
+            browser_session=redirect.browser_session,
+            event_type="connect",
+            guacamole_session_id="race-after-session-deactivation",
+        )
+    assert caught.value.code == "GUACAMOLE_SESSION_CONFLICT"
+    assert caught.value.diagnostic_reason == "BROWSER_SESSION_CONTEXT_MISMATCH"
+    assert not store.events
+
+
+def test_sql_extension_event_rechecks_browser_session_active_before_insert(tmp_path) -> None:
+    database_url = f"sqlite+pysqlite:///{(tmp_path / 'gateway-session-race.db').as_posix()}"
+    store = _DeactivatingSqlStore(database_url)
+    store.initialize_schema()
+    service, _store = make_extension_service(store, database_url=database_url)
+    lease_id = uuid4()
+    launch_reference = f"remote-launch:{uuid4()}"
+    service.issue_launch(
+        connection_id="workspace-connection-sql-session-race",
+        lease_id=lease_id,
+        launch_reference=launch_reference,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        catalog_digest=CATALOG_DIGEST,
+    )
+    redirect = service.redeem(
+        launch_reference=launch_reference, attempt_id=uuid4(), origin="https://ops.test"
+    )
+    service.consume_ticket(raw_ticket=redirect.ticket, browser_cookie=redirect.browser_session)
+
+    try:
+        with pytest.raises(GatewayError) as caught:
+            service.extension_event(
+                raw_ticket=redirect.ticket,
+                browser_session=redirect.browser_session,
+                event_type="connect",
+                guacamole_session_id="sql-race-after-session-deactivation",
+            )
+        assert caught.value.code == "GUACAMOLE_SESSION_CONFLICT"
+        assert caught.value.diagnostic_reason == "BROWSER_SESSION_CONTEXT_MISMATCH"
+        with store.sessions() as session:
+            assert session.scalar(select(EventRow)) is None
+    finally:
+        store.engine.dispose()
 
 
 def test_same_guacamole_session_cannot_cross_leases() -> None:

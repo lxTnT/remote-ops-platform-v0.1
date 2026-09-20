@@ -71,7 +71,7 @@ def mysql_factory(monkeypatch):
     root = Path(__file__).resolve().parents[1]
     config = Config(str(root / "alembic.ini"))
     config.set_main_option("script_location", str(root / "alembic"))
-    assert ScriptDirectory.from_config(config).get_heads() == ["20260912_0022"]
+    assert ScriptDirectory.from_config(config).get_heads() == ["20260913_0023"]
     command.upgrade(config, "20260901_0021")
     assert "observation_generation" not in {
         item["name"] for item in inspect(engine).get_columns("workspace_instances")

@@ -10,13 +10,14 @@ from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.api.errors import AppError
 from app.core.config import get_settings
 from app.db.models import (
     AuditLog,
+    GuacamoleEventReceipt,
     GuacamoleLaunchClaim,
     GuacamoleLaunchIntent,
     GuacamoleLaunchIntentStatus,
@@ -65,12 +66,18 @@ class GuacamoleEventResult:
     lease: WorkspaceLease
     intent: GuacamoleLaunchIntent
     remote_session: RemoteSession
+    replayed: bool = False
+    accepted_release_generation: int | None = None
+    current_release_generation: int | None = None
 
 
 @dataclass(frozen=True)
 class GuacamoleDisconnectResult:
     lease: WorkspaceLease
     remote_session: RemoteSession
+    replayed: bool = False
+    accepted_release_generation: int | None = None
+    current_release_generation: int | None = None
 
 
 @dataclass(frozen=True)
@@ -263,7 +270,11 @@ def _validate_lease_mapping(
     instance: WorkspaceInstance,
     require_enabled: bool = True,
 ) -> RemoteEnvironment:
-    environment = session.get(RemoteEnvironment, lease.remote_environment_id)
+    environment = session.scalar(
+        select(RemoteEnvironment)
+        .where(RemoteEnvironment.id == lease.remote_environment_id)
+        .with_for_update()
+    )
     if environment is None:
         raise AppError("REMOTE_ENVIRONMENT_NOT_FOUND", "Remote environment is not available", 404)
     if require_enabled and environment.status != RemoteEnvironmentStatus.ENABLED:
@@ -283,6 +294,19 @@ def _validate_lease_mapping(
             409,
         )
     return environment
+
+
+def _locked_remote_sessions(session: Session, lease_id: UUID) -> list[RemoteSession]:
+    """Lock a lease's sessions in the shared release ordering."""
+
+    return list(
+        session.scalars(
+            select(RemoteSession)
+            .where(RemoteSession.lease_id == lease_id)
+            .order_by(RemoteSession.connected_at, RemoteSession.id)
+            .with_for_update()
+        ).all()
+    )
 
 
 def _validate_external_status(instance: WorkspaceInstance) -> None:
@@ -1248,6 +1272,11 @@ def record_connect_event(
     launch_reference: str,
     guacamole_session_id: str,
     source_ip: str | None = None,
+    event_id: UUID | None = None,
+    ticket_digest: str | None = None,
+    browser_session_digest: str | None = None,
+    canonicalization_version: str | None = None,
+    payload_sha256: str | None = None,
 ) -> GuacamoleEventResult:
     """Create RemoteSession only after an authenticated real connect event."""
 
@@ -1265,6 +1294,100 @@ def record_connect_event(
         if instance is None:
             raise AppError("WORKSPACE_NOT_FOUND", "Workspace instance not found", 404)
         _validate_lease_mapping(session, lease=lease, instance=instance)
+        v1 = event_id is not None
+        if (
+            v1
+            and lease.status == WorkspaceLeaseStatus.RELEASING
+            and (lease.release_generation is None or lease.release_binding_fingerprint is None)
+        ):
+            raise AppError("EVENT_STATE_UNKNOWN", "Release fence state is unknown", 503)
+        if v1:
+            assert event_id is not None
+            if (
+                ticket_digest is None
+                or browser_session_digest is None
+                or canonicalization_version != "v1"
+                or payload_sha256 is None
+            ):
+                raise AppError("EVENT_SCHEMA_VERSION_REQUIRED", "v1 event schema is required", 422)
+            assert ticket_digest is not None
+            assert browser_session_digest is not None
+            assert payload_sha256 is not None
+            _body, expected_hash = _canonical_event_payload(
+                event_id=event_id,
+                event_type="CONNECT",
+                lease_id=lease.id,
+                connection_id=connection_id,
+                launch_reference=launch_reference,
+                guacamole_session_id=guacamole_session_id,
+                ticket_digest=ticket_digest,
+                browser_session_digest=browser_session_digest,
+            )
+            if payload_sha256 != expected_hash:
+                raise AppError("EVENT_PAYLOAD_CONFLICT", "Event payload conflicts", 409)
+            _assert_event_semantic_identity(
+                session,
+                event_id=event_id,
+                event_type="CONNECT",
+                lease_id=lease.id,
+                launch_reference=launch_reference,
+                guacamole_session_id=guacamole_session_id,
+            )
+            receipt = _load_event_receipt(
+                session,
+                event_id=event_id,
+                event_type="CONNECT",
+                lease_id=lease.id,
+                connection_id=connection_id,
+                launch_reference=launch_reference,
+                guacamole_session_id=guacamole_session_id,
+                ticket_digest=ticket_digest,
+                browser_session_digest=browser_session_digest,
+                payload_sha256=payload_sha256,
+            )
+            locked_sessions = _locked_remote_sessions(session, lease.id)
+            if receipt is not None:
+                replay = next(
+                    (item for item in locked_sessions if item.id == receipt.remote_session_id),
+                    None,
+                )
+                intent_replay = session.scalar(
+                    select(GuacamoleLaunchIntent).where(
+                        GuacamoleLaunchIntent.lease_id == lease.id,
+                        GuacamoleLaunchIntent.launch_reference == launch_reference,
+                    )
+                )
+                if replay is None or intent_replay is None:
+                    raise AppError("EVENT_STATE_UNKNOWN", "Remote event state is unknown", 503)
+                return GuacamoleEventResult(
+                    lease=lease,
+                    intent=intent_replay,
+                    remote_session=replay,
+                    replayed=True,
+                    accepted_release_generation=receipt.accepted_release_generation,
+                    current_release_generation=lease.release_generation,
+                )
+        if (
+            v1
+            and session.scalar(
+                select(GuacamoleEventReceipt.event_id)
+                .where(
+                    GuacamoleEventReceipt.event_type == "DISCONNECT",
+                    GuacamoleEventReceipt.lease_id == lease.id,
+                    GuacamoleEventReceipt.launch_reference == launch_reference,
+                    GuacamoleEventReceipt.guacamole_session_id == guacamole_session_id,
+                    GuacamoleEventReceipt.status == "COMMITTED",
+                )
+                .with_for_update()
+            )
+            is not None
+        ):
+            raise AppError(
+                "REMOTE_EVENT_AFTER_TERMINAL_DISCONNECT",
+                "Connect arrived after terminal disconnect",
+                409,
+            )
+        locked_sessions = _locked_remote_sessions(session, lease.id)
         if (
             not instance.guacamole_connection_id
             or connection_id != instance.guacamole_connection_id
@@ -1283,24 +1406,42 @@ def record_connect_event(
         )
         if intent is None or intent.connection_id != connection_id:
             raise AppError("REMOTE_EVENT_UNAUTHORIZED", "Remote event is not authorized", 401)
-        authorized_claim = session.scalar(
-            select(GuacamoleLaunchClaim)
-            .where(
-                GuacamoleLaunchClaim.lease_id == lease.id,
-                GuacamoleLaunchClaim.launch_reference == launch_reference,
-                GuacamoleLaunchClaim.state == "COMMITTED",
-            )
-            .order_by(GuacamoleLaunchClaim.created_at.desc())
-            .with_for_update()
-        )
-        if authorized_claim is None and intent.status == GuacamoleLaunchIntentStatus.CONNECTED:
-            replay = session.scalar(
-                select(RemoteSession).where(
-                    RemoteSession.lease_id == lease.id,
-                    RemoteSession.guacamole_session_id == guacamole_session_id,
+        authorized_claims = list(
+            session.scalars(
+                select(GuacamoleLaunchClaim)
+                .where(
+                    GuacamoleLaunchClaim.lease_id == lease.id,
+                    GuacamoleLaunchClaim.launch_reference == launch_reference,
+                    GuacamoleLaunchClaim.state == "COMMITTED",
                 )
+                .order_by(GuacamoleLaunchClaim.created_at, GuacamoleLaunchClaim.id)
+                .with_for_update()
+            ).all()
+        )
+        authorized_claim = authorized_claims[-1] if authorized_claims else None
+        if authorized_claim is None and intent.status == GuacamoleLaunchIntentStatus.CONNECTED:
+            replay = next(
+                (
+                    item
+                    for item in locked_sessions
+                    if item.guacamole_session_id == guacamole_session_id
+                ),
+                None,
             )
             if replay is not None:
+                if v1 and (
+                    replay.connection_id != connection_id
+                    or replay.launch_reference != launch_reference
+                    or replay.ticket_digest != ticket_digest
+                    or replay.browser_session_digest != browser_session_digest
+                ):
+                    # A fresh v1 event may only replay a session whose
+                    # immutable Gateway identity matches every authenticated
+                    # witness field.  Legacy/v0 rows intentionally have NULL
+                    # identity fields and must fail closed here.
+                    raise AppError(
+                        "REMOTE_EVENT_UNAUTHORIZED", "Remote event is not authorized", 401
+                    )
                 _audit(
                     session,
                     actor_user_id=actor_user_id,
@@ -1314,6 +1455,16 @@ def record_connect_event(
                 return GuacamoleEventResult(lease=lease, intent=intent, remote_session=replay)
         if authorized_claim is None:
             raise AppError("REMOTE_EVENT_UNAUTHORIZED", "Remote event is not authorized", 401)
+        if v1 and (
+            browser_session_digest is None
+            or authorized_claim.browser_session_digest is None
+            or authorized_claim.browser_session_digest != browser_session_digest
+        ):
+            # The Gateway session digest is an authenticated claim fact, not
+            # a self-asserted event field.  A missing historical digest is
+            # deliberately unusable for a v1 connect, including the delayed
+            # connect/reconnect path.
+            raise AppError("REMOTE_EVENT_UNAUTHORIZED", "Remote event is not authorized", 401)
         if (
             authorized_claim.claim_expires_at <= _now()
             and lease.status != WorkspaceLeaseStatus.RELEASING
@@ -1321,11 +1472,13 @@ def record_connect_event(
             raise AppError("GUACAMOLE_LAUNCH_EXPIRED", "Guacamole launch has expired", 409)
         reconnecting = False
         if intent.status == GuacamoleLaunchIntentStatus.CONNECTED:
-            existing = session.scalar(
-                select(RemoteSession).where(
-                    RemoteSession.lease_id == lease.id,
-                    RemoteSession.guacamole_session_id == guacamole_session_id,
-                )
+            existing = next(
+                (
+                    item
+                    for item in locked_sessions
+                    if item.guacamole_session_id == guacamole_session_id
+                ),
+                None,
             )
             if existing is not None:
                 if authorized_claim.operation == "RECONNECT":
@@ -1350,6 +1503,15 @@ def record_connect_event(
                         "Guacamole session conflicts",
                         409,
                     )
+                if v1 and (
+                    existing.connection_id != connection_id
+                    or existing.launch_reference != launch_reference
+                    or existing.ticket_digest != ticket_digest
+                    or existing.browser_session_digest != browser_session_digest
+                ):
+                    raise AppError(
+                        "REMOTE_EVENT_UNAUTHORIZED", "Remote event is not authorized", 401
+                    )
                 _audit(
                     session,
                     actor_user_id=actor_user_id,
@@ -1361,11 +1523,9 @@ def record_connect_event(
                 )
                 session.commit()
                 return GuacamoleEventResult(lease=lease, intent=intent, remote_session=existing)
-            active_after_disconnect = session.scalar(
-                select(RemoteSession).where(
-                    RemoteSession.lease_id == lease.id,
-                    RemoteSession.disconnected_at.is_(None),
-                )
+            active_after_disconnect = next(
+                (item for item in locked_sessions if item.disconnected_at is None),
+                None,
             )
             if active_after_disconnect is not None:
                 raise AppError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
@@ -1391,11 +1551,9 @@ def record_connect_event(
             WorkspaceLeaseStatus.RELEASING,
         }:
             raise AppError("LEASE_NOT_ACTIVE", "Lease is no longer active", 409)
-        other_active = session.scalar(
-            select(RemoteSession).where(
-                RemoteSession.lease_id == lease.id,
-                RemoteSession.disconnected_at.is_(None),
-            )
+        other_active = next(
+            (item for item in locked_sessions if item.disconnected_at is None),
+            None,
         )
         if other_active is not None:
             raise AppError("GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409)
@@ -1408,6 +1566,29 @@ def record_connect_event(
             lease_id=lease.id,
             guacamole_session_id=guacamole_session_id.strip(),
             connected_at=_now(),
+            connect_event_id=event_id if v1 else None,
+            connection_id=connection_id if v1 else None,
+            launch_reference=launch_reference,
+            ticket_digest=ticket_digest if v1 else None,
+            browser_session_digest=browser_session_digest if v1 else None,
+            # A lease carries its binding snapshot from acquisition, but the
+            # per-session release fence is created only when release starts.
+            # Copy the pair for a connect that arrives during an already
+            # fenced release; leave both NULL for an ordinary active lease.
+            release_generation=(
+                lease.release_generation
+                if v1
+                and lease.release_generation is not None
+                and lease.release_binding_fingerprint is not None
+                else None
+            ),
+            release_binding_fingerprint=(
+                lease.release_binding_fingerprint
+                if v1
+                and lease.release_generation is not None
+                and lease.release_binding_fingerprint is not None
+                else None
+            ),
         )
         intent.status = GuacamoleLaunchIntentStatus.CONNECTED
         authorized_claim.state = "CONSUMED"
@@ -1418,6 +1599,26 @@ def record_connect_event(
             raise AppError(
                 "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
             ) from exc
+        if v1:
+            assert event_id is not None
+            assert ticket_digest is not None
+            assert browser_session_digest is not None
+            assert payload_sha256 is not None
+            _record_event_receipt(
+                session,
+                event_id=event_id,
+                event_type="CONNECT",
+                lease_id=lease.id,
+                connection_id=connection_id,
+                launch_reference=launch_reference,
+                guacamole_session_id=guacamole_session_id,
+                ticket_digest=ticket_digest,
+                browser_session_digest=browser_session_digest,
+                payload_sha256=payload_sha256,
+                result_code="GUACAMOLE_CONNECT_RECORDED",
+                remote_session_id=remote_session.id,
+                accepted_release_generation=lease.release_generation,
+            )
         _audit(
             session,
             actor_user_id=actor_user_id,
@@ -1443,11 +1644,180 @@ def record_connect_event(
             error=error,
         )
         raise
+    except OperationalError as exc:
+        session.rollback()
+        raise AppError("EVENT_STATE_UNKNOWN", "Remote event state is unknown", 503) from exc
+    except IntegrityError as exc:
+        session.rollback()
+        raise AppError("EVENT_ID_CONFLICT", "Event identity conflicts", 409) from exc
 
 
 def _normalize_disconnect_reason(value: str | None) -> str:
     normalized = (value or "unknown").strip().lower()
     return normalized if normalized in EVENT_DISCONNECT_REASONS else "unknown"
+
+
+def _canonical_event_payload(
+    *,
+    event_id: UUID,
+    event_type: str,
+    lease_id: UUID,
+    connection_id: str,
+    launch_reference: str,
+    guacamole_session_id: str,
+    ticket_digest: str,
+    browser_session_digest: str,
+    disconnect_reason: str | None = None,
+) -> tuple[dict[str, object], str]:
+    """Recreate the Gateway v1 body and verify its transport hash."""
+
+    values: dict[str, object] = {
+        "event_id": str(event_id).lower(),
+        "event_type": event_type.upper(),
+        "lease_id": str(lease_id).lower(),
+        "connection_id": connection_id,
+        "launch_reference": launch_reference,
+        "guacamole_session_id": guacamole_session_id,
+        "ticket_digest": ticket_digest,
+        "browser_session_digest": browser_session_digest,
+        "canonicalization_version": "v1",
+    }
+    if values["event_type"] == "DISCONNECT":
+        values["disconnect_reason"] = disconnect_reason
+    if values["event_type"] not in {"CONNECT", "DISCONNECT"}:
+        raise AppError("EVENT_SCHEMA_VERSION_REQUIRED", "v1 event schema is required", 422)
+    for field in ("connection_id", "launch_reference", "guacamole_session_id"):
+        value = values[field]
+        if (
+            not isinstance(value, str)
+            or not value
+            or len(value) > 255
+            or any(ord(char) < 0x20 for char in value)
+        ):
+            raise AppError("EVENT_SCHEMA_VERSION_REQUIRED", "v1 event schema is required", 422)
+        if value[0] in " \t" or value[-1] in " \t":
+            raise AppError("EVENT_SCHEMA_VERSION_REQUIRED", "v1 event schema is required", 422)
+    if disconnect_reason is not None and (
+        not disconnect_reason
+        or len(disconnect_reason) > 64
+        or any(ord(char) < 0x20 for char in disconnect_reason)
+        or disconnect_reason[0] in " \t"
+        or disconnect_reason[-1] in " \t"
+    ):
+        raise AppError("EVENT_SCHEMA_VERSION_REQUIRED", "v1 event schema is required", 422)
+    if not re.fullmatch(r"[0-9a-f]{64}", ticket_digest) or not re.fullmatch(
+        r"[0-9a-f]{64}", browser_session_digest
+    ):
+        raise AppError("EVENT_SCHEMA_VERSION_REQUIRED", "v1 event schema is required", 422)
+    payload = json.dumps(values, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return values, _hash(payload)
+
+
+def _load_event_receipt(
+    session: Session,
+    *,
+    event_id: UUID,
+    event_type: str,
+    lease_id: UUID,
+    connection_id: str,
+    launch_reference: str,
+    guacamole_session_id: str,
+    ticket_digest: str,
+    browser_session_digest: str,
+    payload_sha256: str,
+) -> GuacamoleEventReceipt | None:
+    receipt = session.scalar(
+        select(GuacamoleEventReceipt)
+        .where(GuacamoleEventReceipt.event_id == event_id)
+        .with_for_update()
+    )
+    if receipt is None:
+        return None
+    expected = (
+        receipt.event_type == event_type
+        and receipt.lease_id == lease_id
+        and receipt.connection_id == connection_id
+        and receipt.launch_reference == launch_reference
+        and receipt.guacamole_session_id == guacamole_session_id
+        and receipt.ticket_digest == ticket_digest
+        and receipt.browser_session_digest == browser_session_digest
+        and receipt.canonicalization_version == "v1"
+        and receipt.payload_sha256 == payload_sha256
+    )
+    if not expected:
+        raise AppError("EVENT_PAYLOAD_CONFLICT", "Event payload conflicts", 409)
+    if receipt.status == "REJECTED_FINAL":
+        raise AppError(
+            receipt.result_code or "REMOTE_EVENT_REJECTED",
+            "Remote event was rejected",
+            409,
+        )
+    return receipt
+
+
+def _assert_event_semantic_identity(
+    session: Session,
+    *,
+    event_id: UUID,
+    event_type: str,
+    lease_id: UUID,
+    launch_reference: str,
+    guacamole_session_id: str,
+) -> None:
+    existing = session.scalar(
+        select(GuacamoleEventReceipt)
+        .where(
+            GuacamoleEventReceipt.event_type == event_type,
+            GuacamoleEventReceipt.lease_id == lease_id,
+            GuacamoleEventReceipt.launch_reference == launch_reference,
+            GuacamoleEventReceipt.guacamole_session_id == guacamole_session_id,
+        )
+        .with_for_update()
+    )
+    if existing is not None and existing.event_id != event_id:
+        raise AppError("EVENT_ID_CONFLICT", "Event identity conflicts", 409)
+
+
+def _record_event_receipt(
+    session: Session,
+    *,
+    event_id: UUID,
+    event_type: str,
+    lease_id: UUID,
+    connection_id: str,
+    launch_reference: str,
+    guacamole_session_id: str,
+    ticket_digest: str,
+    browser_session_digest: str,
+    payload_sha256: str,
+    status: str = "COMMITTED",
+    result_http_status: int = 200,
+    result_code: str,
+    remote_session_id: UUID | None = None,
+    accepted_release_generation: int | None = None,
+    witness_recorded_at: datetime | None = None,
+) -> GuacamoleEventReceipt:
+    receipt = GuacamoleEventReceipt(
+        event_id=event_id,
+        event_type=event_type,
+        lease_id=lease_id,
+        connection_id=connection_id,
+        launch_reference=launch_reference,
+        guacamole_session_id=guacamole_session_id,
+        ticket_digest=ticket_digest,
+        browser_session_digest=browser_session_digest,
+        canonicalization_version="v1",
+        payload_sha256=payload_sha256,
+        status=status,
+        result_http_status=result_http_status,
+        result_code=result_code,
+        remote_session_id=remote_session_id,
+        accepted_release_generation=accepted_release_generation,
+        witness_recorded_at=witness_recorded_at,
+        committed_at=_now() if status == "COMMITTED" else None,
+    )
+    session.add(receipt)
+    return receipt
 
 
 def record_disconnect_event(
@@ -1458,24 +1828,168 @@ def record_disconnect_event(
     disconnect_reason: str | None = None,
     source_ip: str | None = None,
     proxmox_provider: ProxmoxProvider | None = None,
+    event_id: UUID | None = None,
+    connection_id: str | None = None,
+    launch_reference: str | None = None,
+    ticket_digest: str | None = None,
+    browser_session_digest: str | None = None,
+    canonicalization_version: str | None = None,
+    payload_sha256: str | None = None,
 ) -> GuacamoleDisconnectResult:
     """Close an authenticated Guacamole session and enter lease grace state."""
 
     actor_user_id: UUID | None = None
     try:
         lease = _locked_lease(session, lease_id)
-        remote_session = session.scalar(
-            select(RemoteSession)
-            .where(RemoteSession.guacamole_session_id == guacamole_session_id)
-            .with_for_update()
+        actor_user_id = lease.user_id
+        v1 = event_id is not None
+        locked_sessions: list[RemoteSession] = []
+        if v1:
+            assert event_id is not None
+            if (
+                connection_id is None
+                or launch_reference is None
+                or ticket_digest is None
+                or browser_session_digest is None
+                or canonicalization_version != "v1"
+                or payload_sha256 is None
+            ):
+                raise AppError("EVENT_SCHEMA_VERSION_REQUIRED", "v1 event schema is required", 422)
+            assert connection_id is not None
+            assert launch_reference is not None
+            assert ticket_digest is not None
+            assert browser_session_digest is not None
+            assert payload_sha256 is not None
+            _body, expected_hash = _canonical_event_payload(
+                event_id=event_id,
+                event_type="DISCONNECT",
+                lease_id=lease.id,
+                connection_id=connection_id,
+                launch_reference=launch_reference,
+                guacamole_session_id=guacamole_session_id,
+                ticket_digest=ticket_digest,
+                browser_session_digest=browser_session_digest,
+                disconnect_reason=disconnect_reason,
+            )
+            if payload_sha256 != expected_hash:
+                raise AppError("EVENT_PAYLOAD_CONFLICT", "Event payload conflicts", 409)
+            _assert_event_semantic_identity(
+                session,
+                event_id=event_id,
+                event_type="DISCONNECT",
+                lease_id=lease.id,
+                launch_reference=launch_reference,
+                guacamole_session_id=guacamole_session_id,
+            )
+        instance = session.get(WorkspaceInstance, lease.workspace_instance_id)
+        if instance is None:
+            raise AppError("WORKSPACE_NOT_FOUND", "Workspace not found", 404)
+        _validate_lease_mapping(session, lease=lease, instance=instance, require_enabled=False)
+        if v1:
+            assert event_id is not None
+            assert connection_id is not None
+            assert launch_reference is not None
+            assert ticket_digest is not None
+            assert browser_session_digest is not None
+            assert payload_sha256 is not None
+            receipt = _load_event_receipt(
+                session,
+                event_id=event_id,
+                event_type="DISCONNECT",
+                lease_id=lease.id,
+                connection_id=connection_id,
+                launch_reference=launch_reference,
+                guacamole_session_id=guacamole_session_id,
+                ticket_digest=ticket_digest,
+                browser_session_digest=browser_session_digest,
+                payload_sha256=payload_sha256,
+            )
+            locked_sessions = _locked_remote_sessions(session, lease.id)
+            if receipt is not None:
+                replay = next(
+                    (item for item in locked_sessions if item.id == receipt.remote_session_id),
+                    None,
+                )
+                if replay is None:
+                    raise AppError("EVENT_STATE_UNKNOWN", "Remote event state is unknown", 503)
+                return GuacamoleDisconnectResult(
+                    lease=lease,
+                    remote_session=replay,
+                    replayed=True,
+                    accepted_release_generation=receipt.accepted_release_generation,
+                    current_release_generation=lease.release_generation,
+                )
+            intent = session.scalar(
+                select(GuacamoleLaunchIntent)
+                .where(
+                    GuacamoleLaunchIntent.lease_id == lease.id,
+                    GuacamoleLaunchIntent.launch_reference == launch_reference,
+                )
+                .with_for_update()
+            )
+            if intent is None or intent.connection_id != connection_id:
+                raise AppError("REMOTE_EVENT_UNAUTHORIZED", "Remote event is not authorized", 401)
+            claims = list(
+                session.scalars(
+                    select(GuacamoleLaunchClaim)
+                    .where(
+                        GuacamoleLaunchClaim.lease_id == lease.id,
+                        GuacamoleLaunchClaim.launch_reference == launch_reference,
+                    )
+                    .order_by(GuacamoleLaunchClaim.created_at, GuacamoleLaunchClaim.id)
+                    .with_for_update()
+                ).all()
+            )
+            if not any(
+                claim.state in {"COMMITTED", "CONSUMED"}
+                and claim.browser_session_digest is not None
+                and claim.browser_session_digest == browser_session_digest
+                for claim in claims
+            ):
+                raise AppError("REMOTE_EVENT_UNAUTHORIZED", "Remote event is not authorized", 401)
+        if not locked_sessions:
+            locked_sessions = _locked_remote_sessions(session, lease.id)
+        remote_session = next(
+            (item for item in locked_sessions if item.guacamole_session_id == guacamole_session_id),
+            None,
         )
         if remote_session is None:
-            revoke_queued = session.scalar(
-                select(GuacamoleRevokeOutbox.id)
-                .where(GuacamoleRevokeOutbox.lease_id == lease_id)
-                .limit(1)
+            remote_session = session.scalar(
+                select(RemoteSession)
+                .where(RemoteSession.guacamole_session_id == guacamole_session_id)
+                .order_by(RemoteSession.connected_at, RemoteSession.id)
+                .with_for_update()
             )
-            if not (lease.status == WorkspaceLeaseStatus.RELEASING and revoke_queued is not None):
+        if remote_session is None:
+            if v1:
+                assert launch_reference is not None
+                revoke_queued = session.scalar(
+                    select(GuacamoleRevokeOutbox)
+                    .where(
+                        GuacamoleRevokeOutbox.lease_id == lease.id,
+                        GuacamoleRevokeOutbox.launch_reference == launch_reference,
+                        GuacamoleRevokeOutbox.required_for_release.is_(True),
+                        GuacamoleRevokeOutbox.release_generation == lease.release_generation,
+                    )
+                    .with_for_update()
+                )
+                fence_ok = (
+                    lease.status == WorkspaceLeaseStatus.RELEASING
+                    and lease.release_generation is not None
+                    and lease.release_binding_fingerprint is not None
+                    and revoke_queued is not None
+                    and revoke_queued.status == "SUCCEEDED"
+                )
+            else:
+                legacy_revoke_id = session.scalar(
+                    select(GuacamoleRevokeOutbox.id)
+                    .where(GuacamoleRevokeOutbox.lease_id == lease_id)
+                    .limit(1)
+                )
+                fence_ok = (
+                    lease.status == WorkspaceLeaseStatus.RELEASING and legacy_revoke_id is not None
+                )
+            if not fence_ok:
                 raise AppError("REMOTE_SESSION_NOT_FOUND", "Remote session not found", 404)
             # The authenticated disconnect may overtake the asynchronously
             # delivered connect event.  Persist this positive closure witness
@@ -1486,10 +2000,42 @@ def record_disconnect_event(
                 guacamole_session_id=guacamole_session_id.strip(),
                 connected_at=now,
                 disconnected_at=now,
-                disconnect_reason=_normalize_disconnect_reason(disconnect_reason),
+                disconnect_reason=(
+                    disconnect_reason if v1 else _normalize_disconnect_reason(disconnect_reason)
+                ),
+                disconnect_event_id=event_id if v1 else None,
+                connection_id=connection_id if v1 else None,
+                launch_reference=launch_reference if v1 else None,
+                ticket_digest=ticket_digest if v1 else None,
+                browser_session_digest=browser_session_digest if v1 else None,
+                release_generation=lease.release_generation if v1 else None,
+                release_binding_fingerprint=lease.release_binding_fingerprint if v1 else None,
             )
             session.add(remote_session)
             session.flush()
+            if v1:
+                assert event_id is not None
+                assert connection_id is not None
+                assert launch_reference is not None
+                assert ticket_digest is not None
+                assert browser_session_digest is not None
+                assert payload_sha256 is not None
+                _record_event_receipt(
+                    session,
+                    event_id=event_id,
+                    event_type="DISCONNECT",
+                    lease_id=lease.id,
+                    connection_id=connection_id,
+                    launch_reference=launch_reference,
+                    guacamole_session_id=guacamole_session_id,
+                    ticket_digest=ticket_digest,
+                    browser_session_digest=browser_session_digest,
+                    payload_sha256=payload_sha256,
+                    result_code="GUACAMOLE_DISCONNECT_RECORDED",
+                    remote_session_id=remote_session.id,
+                    accepted_release_generation=lease.release_generation,
+                    witness_recorded_at=now,
+                )
             _audit(
                 session,
                 actor_user_id=lease.user_id,
@@ -1529,6 +2075,40 @@ def record_disconnect_event(
             instance=instance,
             require_enabled=False,
         )
+        if v1 and (
+            remote_session.connection_id != connection_id
+            or remote_session.launch_reference != launch_reference
+            or remote_session.ticket_digest != ticket_digest
+            or remote_session.browser_session_digest != browser_session_digest
+        ):
+            raise AppError("REMOTE_EVENT_UNAUTHORIZED", "Remote event is not authorized", 401)
+        current_release_revoke: GuacamoleRevokeOutbox | None = None
+        if v1 and lease.status == WorkspaceLeaseStatus.RELEASING:
+            assert launch_reference is not None
+            current_release_revoke = session.scalar(
+                select(GuacamoleRevokeOutbox)
+                .where(
+                    GuacamoleRevokeOutbox.lease_id == lease.id,
+                    GuacamoleRevokeOutbox.launch_reference == launch_reference,
+                    GuacamoleRevokeOutbox.required_for_release.is_(True),
+                    GuacamoleRevokeOutbox.release_generation == lease.release_generation,
+                )
+                .with_for_update()
+            )
+            if (
+                lease.release_generation is None
+                or lease.release_binding_fingerprint is None
+                or current_release_revoke is None
+                or current_release_revoke.status != "SUCCEEDED"
+            ):
+                # Lock and validate the current release-generation revoke even
+                # for a replay.  A prior disconnect witness cannot be replayed
+                # as proof after its current revoke row disappears.
+                raise AppError(
+                    "GUACAMOLE_REVOKE_PENDING",
+                    "Remote session revocation is still pending",
+                    409,
+                )
         if remote_session.disconnected_at is not None:
             _audit(
                 session,
@@ -1548,7 +2128,42 @@ def record_disconnect_event(
         }:
             raise AppError("LEASE_NOT_ACTIVE", "Lease is no longer active", 409)
         remote_session.disconnected_at = _now()
-        remote_session.disconnect_reason = _normalize_disconnect_reason(disconnect_reason)
+        remote_session.disconnect_reason = (
+            disconnect_reason if v1 else _normalize_disconnect_reason(disconnect_reason)
+        )
+        if v1:
+            assert event_id is not None
+            assert connection_id is not None
+            assert launch_reference is not None
+            assert ticket_digest is not None
+            assert browser_session_digest is not None
+            assert payload_sha256 is not None
+            remote_session.disconnect_event_id = event_id
+            if lease.status == WorkspaceLeaseStatus.RELEASING and (
+                remote_session.release_generation != lease.release_generation
+                or remote_session.release_binding_fingerprint != lease.release_binding_fingerprint
+            ):
+                raise AppError(
+                    "PARTIAL_RELEASE_FENCE_BLOCKER",
+                    "Remote session release fence is incomplete",
+                    409,
+                )
+            _record_event_receipt(
+                session,
+                event_id=event_id,
+                event_type="DISCONNECT",
+                lease_id=lease.id,
+                connection_id=connection_id,
+                launch_reference=launch_reference,
+                guacamole_session_id=guacamole_session_id,
+                ticket_digest=ticket_digest,
+                browser_session_digest=browser_session_digest,
+                payload_sha256=payload_sha256,
+                result_code="GUACAMOLE_DISCONNECT_RECORDED",
+                remote_session_id=remote_session.id,
+                accepted_release_generation=lease.release_generation,
+                witness_recorded_at=remote_session.disconnected_at,
+            )
         _audit(
             session,
             actor_user_id=actor_user_id,
@@ -1564,16 +2179,26 @@ def record_disconnect_event(
         if lease.status == WorkspaceLeaseStatus.RELEASING:
             from app.workspaces.service import force_release_revoke_delivered
 
-            revoke_required = session.scalar(
-                select(GuacamoleRevokeOutbox.id)
-                .where(GuacamoleRevokeOutbox.lease_id == lease.id)
-                .limit(1)
-            )
+            revoke_required = current_release_revoke
+            if not v1:
+                revoke_required = session.scalar(
+                    select(GuacamoleRevokeOutbox)
+                    .where(GuacamoleRevokeOutbox.lease_id == lease.id)
+                    .with_for_update()
+                )
             if revoke_required is not None and not force_release_revoke_delivered(
                 session, lease.id
             ):
                 session.commit()
                 completed = lease
+            elif v1 and (revoke_required is None or revoke_required.status != "SUCCEEDED"):
+                # The pre-mutation gate above normally catches this. Keep the
+                # completion branch fail-closed if the ordering changes.
+                raise AppError(
+                    "GUACAMOLE_REVOKE_PENDING",
+                    "Remote session revocation is still pending",
+                    409,
+                )
             else:
                 # See the delayed-connect branch above: completion may need
                 # to release this transaction before external status I/O.
@@ -1602,6 +2227,12 @@ def record_disconnect_event(
             error=error,
         )
         raise
+    except OperationalError as exc:
+        session.rollback()
+        raise AppError("EVENT_STATE_UNKNOWN", "Remote event state is unknown", 503) from exc
+    except IntegrityError as exc:
+        session.rollback()
+        raise AppError("EVENT_ID_CONFLICT", "Event identity conflicts", 409) from exc
 
 
 __all__ = [

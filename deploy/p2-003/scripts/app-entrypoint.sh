@@ -4,6 +4,10 @@ set -euo pipefail
 . /usr/local/bin/remote-ops-runtime-env
 load_database_and_feishu_runtime_env
 
+preflight_bin=/usr/local/bin/fe012-21-contract-preflight
+[[ -x "$preflight_bin" ]] \
+  || { echo "FE012_21_PREFLIGHT=FAIL REASON=PREFLIGHT_EXECUTABLE_MISSING" >&2; exit 1; }
+
 if [[ -r /run/secrets/app_gateway_key ]]; then
   export APP_GUACAMOLE_GATEWAY_KEY="$(read_secret /run/secrets/app_gateway_key)"
 fi
@@ -33,6 +37,18 @@ else
 fi
 if [[ -z "${APP_PROXMOX_API_BASE_URL:-}" ]]; then
   unset APP_PROXMOX_API_BASE_URL
+fi
+
+preflight_mode="${FE012_21_PREFLIGHT_MODE:-SERVICE}"
+if [[ "${1:-}" == "alembic" ]]; then
+  preflight_mode="FORWARD_MIGRATION"
+fi
+EVENT_CONTRACT_VERSION="${EVENT_CONTRACT_VERSION:-${FE012_21_EVENT_CONTRACT_VERSION:-v1}}" \
+  FE012_21_EVENT_CONTRACT_VERSION="${FE012_21_EVENT_CONTRACT_VERSION:-${EVENT_CONTRACT_VERSION:-v1}}" \
+  "$preflight_bin" \
+  "$preflight_mode"
+if [[ "${1:-}" == "alembic" ]]; then
+  exit 0
 fi
 
 if [[ -r /run/secrets/api_tls_cert && -r /run/secrets/api_tls_key ]]; then

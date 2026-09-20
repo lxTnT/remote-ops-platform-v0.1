@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import threading
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -8,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from uuid import UUID
 
+from app.canonical import canonical_event_hash
 from app.errors import GatewayError
 
 
@@ -37,6 +39,7 @@ class EventState(str, Enum):
     DELIVERED = "DELIVERED"
     DEAD_LETTER = "DEAD_LETTER"
     CANCELLED = "CANCELLED"
+    MANUAL_HOLD = "MANUAL_HOLD"
 
 
 def pending_connect_key(
@@ -217,6 +220,116 @@ class OutboxEvent:
     created_at: datetime = field(default_factory=utcnow)
     delivered_at: datetime | None = None
     predecessor_key: str | None = None
+    ticket_digest: str | None = None
+    browser_session_digest: str | None = None
+    last_error_code: str | None = None
+    last_error_http_status: int | None = None
+
+
+def v1_event_replay_compatible(existing: OutboxEvent, candidate: OutboxEvent) -> bool:
+    """Return whether a repeated extension delivery is the same v1 fact.
+
+    Gateway creates a fresh event UUID for each ingress request, then uses the
+    semantic event key to make the durable outbox idempotent.  The backend
+    still fences genuinely different event IDs once a row is delivered.
+    """
+
+    if existing.body.get("canonicalization_version") != "v1":
+        return False
+    if candidate.body.get("canonicalization_version") != "v1":
+        return False
+    left = {key: value for key, value in existing.body.items() if key != "event_id"}
+    right = {key: value for key, value in candidate.body.items() if key != "event_id"}
+    return existing.event_type == candidate.event_type and left == right
+
+
+def explicit_dead_letter_predecessor_compatible(
+    predecessor: OutboxEvent, disconnect: OutboxEvent
+) -> bool:
+    """Require the complete v1 identity chain before bypassing a dead-letter connect."""
+
+    if (
+        predecessor.event_type != "connect"
+        or predecessor.status != EventState.DEAD_LETTER
+        or predecessor.last_error_class != "GUACAMOLE_LAUNCH_EXPIRED"
+        or predecessor.last_error_code != "GUACAMOLE_LAUNCH_EXPIRED"
+        or disconnect.event_type != "disconnect"
+        or predecessor.lease_id != disconnect.lease_id
+        or predecessor.launch_reference != disconnect.launch_reference
+        or predecessor.guacamole_session_id != disconnect.guacamole_session_id
+        or predecessor.body.get("connection_id") != disconnect.body.get("connection_id")
+        or disconnect.predecessor_key != predecessor.event_key
+        or predecessor.event_key
+        != (
+            f"connect|{predecessor.lease_id}|{predecessor.launch_reference}|"
+            f"{predecessor.guacamole_session_id}"
+        )
+    ):
+        return False
+    predecessor_body = predecessor.body
+    disconnect_body = disconnect.body
+    if not isinstance(predecessor_body, dict) or not isinstance(disconnect_body, dict):
+        return False
+    if not _complete_v1_event_identity(predecessor, predecessor_body, expected_type="CONNECT"):
+        return False
+    if not _complete_v1_event_identity(disconnect, disconnect_body, expected_type="DISCONNECT"):
+        return False
+    if (
+        predecessor.ticket_digest is None
+        or predecessor.browser_session_digest is None
+        or disconnect.ticket_digest != predecessor.ticket_digest
+        or disconnect.browser_session_digest != predecessor.browser_session_digest
+        or disconnect_body.get("connection_id") != predecessor_body.get("connection_id")
+    ):
+        return False
+    try:
+        if canonical_event_hash(predecessor_body) != predecessor.body_sha256:
+            return False
+        if canonical_event_hash(disconnect_body) != disconnect.body_sha256:
+            return False
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _complete_v1_event_identity(
+    event: OutboxEvent, body: dict[str, object], *, expected_type: str
+) -> bool:
+    """Validate persisted v1 identity fields before a dead-letter bypass."""
+
+    ticket_digest = event.ticket_digest
+    browser_digest = event.browser_session_digest
+    if (
+        event.event_type != expected_type.lower()
+        or body.get("event_id") != str(event.event_id).lower()
+        or body.get("event_type") != expected_type
+        or body.get("lease_id") != str(event.lease_id).lower()
+        or body.get("launch_reference") != event.launch_reference
+        or body.get("guacamole_session_id") != event.guacamole_session_id
+        or body.get("connection_id") is None
+        or body.get("ticket_digest") != ticket_digest
+        or body.get("browser_session_digest") != browser_digest
+        or body.get("canonicalization_version") != "v1"
+        or not isinstance(ticket_digest, str)
+        or not isinstance(browser_digest, str)
+        or re.fullmatch(r"[0-9a-f]{64}", ticket_digest) is None
+        or re.fullmatch(r"[0-9a-f]{64}", browser_digest) is None
+    ):
+        return False
+    expected_keys = {
+        "event_id",
+        "event_type",
+        "lease_id",
+        "connection_id",
+        "launch_reference",
+        "guacamole_session_id",
+        "ticket_digest",
+        "browser_session_digest",
+        "canonicalization_version",
+    }
+    if expected_type == "DISCONNECT":
+        expected_keys.add("disconnect_reason")
+    return set(body) == expected_keys
 
 
 class MemoryStore:
@@ -559,9 +672,18 @@ class MemoryStore:
 
     def enqueue_event(self, event: OutboxEvent) -> OutboxEvent:
         with self.lock:
+            same_id = next(
+                (item for item in self.events.values() if item.event_id == event.event_id), None
+            )
+            if same_id is not None and (
+                same_id.event_key != event.event_key or same_id.body_sha256 != event.body_sha256
+            ):
+                raise GatewayError("EVENT_PAYLOAD_CONFLICT", "Event payload conflicts", 409)
             existing = self.events.get(event.event_key)
             if existing:
-                if existing.body_sha256 != event.body_sha256:
+                if existing.body_sha256 != event.body_sha256 and not v1_event_replay_compatible(
+                    existing, event
+                ):
                     existing.status = EventState.DEAD_LETTER
                     existing.last_error_class = "EVENT_PAYLOAD_CONFLICT"
                     existing.lease_owner = None
@@ -599,20 +721,51 @@ class MemoryStore:
         """
 
         with self.lock:
+            same_id = next(
+                (item for item in self.events.values() if item.event_id == event.event_id), None
+            )
+            if same_id is not None and (
+                same_id.event_key != event.event_key or same_id.body_sha256 != event.body_sha256
+            ):
+                raise GatewayError("EVENT_PAYLOAD_CONFLICT", "Event payload conflicts", 409)
             ticket = self.tickets.get(ticket_digest)
             launch = self.launches.get(event.launch_reference)
+            browser = self.sessions.get(ticket.session_id) if ticket is not None else None
+            existing = self.events.get(event.event_key)
+            durable_replay = existing is not None and (
+                existing.body_sha256 == event.body_sha256
+                or v1_event_replay_compatible(existing, event)
+            )
             if (
                 ticket is None
                 or launch is None
+                or browser is None
                 or ticket.launch_reference != event.launch_reference
                 or ticket.state not in {TicketState.CONSUMED, TicketState.REVOKED}
                 or launch.lease_id != event.lease_id
+                or browser.lease_id != event.lease_id
+                or browser.launch_reference != event.launch_reference
+                or event.browser_session_digest is None
+                or browser.session_digest != event.browser_session_digest
+                or (
+                    not browser.active
+                    and not (
+                        (
+                            event.event_type in {"connect", "disconnect"}
+                            and (
+                                ticket.state == TicketState.REVOKED
+                                or launch.state == LaunchState.REVOKED
+                            )
+                        )
+                        or durable_replay
+                    )
+                )
             ):
                 raise GatewayError(
                     "GUACAMOLE_SESSION_CONFLICT",
                     "Guacamole session conflicts",
                     409,
-                    diagnostic_reason="TICKET_CONTEXT_MISMATCH",
+                    diagnostic_reason="BROWSER_SESSION_CONTEXT_MISMATCH",
                     diagnostic_tunnel_hash=hashlib.sha256(
                         event.guacamole_session_id.encode("utf-8")
                     ).hexdigest()[:12],
@@ -631,7 +784,6 @@ class MemoryStore:
                         event.guacamole_session_id.encode("utf-8")
                     ).hexdigest()[:12],
                 )
-            existing = self.events.get(event.event_key)
             if existing is None and event.event_type == "disconnect" and event.launch_reference:
                 # Rows written by the pre-launch-scoped key remain replayable
                 # after upgrade, but only when their persisted launch identity
@@ -641,7 +793,9 @@ class MemoryStore:
                 if legacy is not None and legacy.launch_reference == event.launch_reference:
                     existing = legacy
             if existing is not None:
-                if existing.body_sha256 != event.body_sha256:
+                if existing.body_sha256 != event.body_sha256 and not v1_event_replay_compatible(
+                    existing, event
+                ):
                     existing.status = EventState.DEAD_LETTER
                     existing.last_error_class = "EVENT_PAYLOAD_CONFLICT"
                     existing.lease_owner = None
@@ -780,11 +934,21 @@ class MemoryStore:
                             if now - event.created_at >= timedelta(seconds=deadline_seconds):
                                 event.status = EventState.DEAD_LETTER
                                 event.last_error_class = "CONNECT_PREDECESSOR_EXPIRED"
+                                event.last_error_code = "CONNECT_PREDECESSOR_EXPIRED"
                             continue
                     else:
                         predecessor = self.events.get(event.predecessor_key)
                         if predecessor is None or predecessor.status != EventState.DELIVERED:
-                            continue
+                            if predecessor is not None and (
+                                explicit_dead_letter_predecessor_compatible(predecessor, event)
+                                and self._explicit_dead_letter_context_safe(event, predecessor)
+                            ):
+                                # Preserve the explicit DEAD_LETTER
+                                # predecessor; only the authenticated
+                                # disconnect is claimable.
+                                pass
+                            else:
+                                continue
                 event.status = EventState.IN_FLIGHT
                 event.lease_owner = owner
                 event.lease_expires_at = now + timedelta(seconds=lease_seconds)
@@ -816,6 +980,7 @@ class MemoryStore:
                 event.status = EventState.RETRYABLE
                 event.next_attempt_at = next_attempt
                 event.last_error_class = error_class
+                event.last_error_code = error_class
                 event.lease_owner = None
                 event.lease_expires_at = None
 
@@ -825,6 +990,29 @@ class MemoryStore:
             if event and event.status == EventState.IN_FLIGHT and event.lease_owner == owner:
                 event.status = EventState.DEAD_LETTER
                 event.last_error_class = error_class
+                event.last_error_code = error_class
+                event.lease_owner = None
+                event.lease_expires_at = None
+                return True
+            return False
+
+    def mark_manual_hold(
+        self,
+        event_id: UUID,
+        *,
+        error_code: str,
+        error_http_status: int | None,
+        owner: str,
+        now: datetime | None = None,
+    ) -> bool:
+        with self.lock:
+            event = next((item for item in self.events.values() if item.event_id == event_id), None)
+            if event and event.status == EventState.IN_FLIGHT and event.lease_owner == owner:
+                event.status = EventState.MANUAL_HOLD
+                event.last_error_class = "MANUAL_REVIEW_REQUIRED"
+                event.last_error_code = error_code
+                event.last_error_http_status = error_http_status
+                event.next_attempt_at = now or utcnow()
                 event.lease_owner = None
                 event.lease_expires_at = None
                 return True
@@ -868,6 +1056,52 @@ class MemoryStore:
             and session.lease_id == event.lease_id
         )
 
+    def _explicit_dead_letter_context_safe(
+        self, event: OutboxEvent, predecessor: OutboxEvent
+    ) -> bool:
+        """Recheck the revoked launch/ticket/session fence at claim time."""
+
+        launch = self.launches.get(event.launch_reference)
+        if (
+            launch is None
+            or launch.lease_id != event.lease_id
+            or launch.state != LaunchState.REVOKED
+        ):
+            return False
+        if any(
+            item.guacamole_session_id == event.guacamole_session_id
+            and item.lease_id != event.lease_id
+            for item in self.events.values()
+        ):
+            return False
+        if event.ticket_digest is None or event.browser_session_digest is None:
+            return False
+        ticket = self.tickets.get(event.ticket_digest)
+        if ticket is None or ticket.launch_reference != event.launch_reference:
+            return False
+        if ticket.state not in {TicketState.REVOKED, TicketState.EXPIRED}:
+            return False
+        session = self.sessions.get(ticket.session_id)
+        if (
+            session is None
+            or session.lease_id != event.lease_id
+            or session.launch_reference != event.launch_reference
+            or session.session_digest != event.browser_session_digest
+            or (session.active and session.expires_at > utcnow())
+        ):
+            return False
+        for candidate in self.tickets.values():
+            if candidate.launch_reference != event.launch_reference:
+                continue
+            if candidate.state not in {TicketState.REVOKED, TicketState.EXPIRED}:
+                return False
+            candidate_session = self.sessions.get(candidate.session_id)
+            if candidate_session is None or (
+                candidate_session.active and candidate_session.expires_at > utcnow()
+            ):
+                return False
+        return True
+
     def _has_terminal_disconnect(self, event: OutboxEvent) -> bool:
         """Return whether this exact launch already closed this tunnel."""
 
@@ -876,7 +1110,6 @@ class MemoryStore:
             and item.lease_id == event.lease_id
             and item.launch_reference == event.launch_reference
             and item.guacamole_session_id == event.guacamole_session_id
-            and item.predecessor_key is None
             and item.status == EventState.DELIVERED
             for item in self.events.values()
         )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import ssl
 from collections.abc import Callable, Mapping
@@ -99,11 +100,27 @@ class ControlClient:
                     "CONTROL_API_REDIRECT", "Control API redirect was rejected", 503
                 ) from exc
             status = 409 if exc.code == 409 else 503 if exc.code >= 500 else exc.code
+            try:
+                error_body = json.loads(exc.read(64 * 1024).decode("utf-8"))
+            except (OSError, ValueError, UnicodeError):
+                error_body = None
+            error = error_body.get("error") if isinstance(error_body, dict) else None
+            error_code = error.get("code") if isinstance(error, dict) else None
+            if error_code in {"EVENT_STATE_UNKNOWN", "COMMIT_RESULT_UNKNOWN"}:
+                raise GatewayError(
+                    str(error_code), "Control API event state is unknown", 503
+                ) from exc
+            if error_code in {
+                "EVENT_PAYLOAD_CONFLICT",
+                "EVENT_ID_CONFLICT",
+                "REMOTE_EVENT_AFTER_TERMINAL_DISCONNECT",
+                "EVENT_SCHEMA_VERSION_REQUIRED",
+                "REMOTE_EVENT_UNAUTHORIZED",
+            }:
+                raise GatewayError(
+                    str(error_code), "Control API rejected the remote event", status
+                ) from exc
             if path == "/api/v1/guacamole/transfer-status" and exc.code == 409:
-                try:
-                    error_body = json.loads(exc.read(64 * 1024).decode("utf-8"))
-                except (OSError, ValueError, UnicodeError):
-                    error_body = None
                 error = error_body.get("error") if isinstance(error_body, dict) else None
                 error_code = error.get("code") if isinstance(error, dict) else None
                 if error_code in LEASE_SCOPED_CONTROL_ERRORS:
@@ -171,9 +188,7 @@ class ControlClient:
                 503,
             ) from exc
 
-    def transfer_policy(
-        self, *, lease_id: UUID, launch_reference: str
-    ) -> TransferPolicyResponse:
+    def transfer_policy(self, *, lease_id: UUID, launch_reference: str) -> TransferPolicyResponse:
         body = self._json(
             "/api/v1/guacamole/transfer-policy",
             {"lease_id": str(lease_id), "launch_reference": launch_reference},
@@ -203,9 +218,7 @@ class ControlClient:
                 503,
             ) from exc
 
-    def transfer_status(
-        self, *, lease_id: UUID, launch_reference: str
-    ) -> TransferStatusResponse:
+    def transfer_status(self, *, lease_id: UUID, launch_reference: str) -> TransferStatusResponse:
         body = self._json(
             "/api/v1/guacamole/transfer-status",
             {"lease_id": str(lease_id), "launch_reference": launch_reference},
@@ -271,6 +284,11 @@ class ControlClient:
         )
 
     def send_event(self, *, event_type: str, payload: dict[str, object]) -> EventSendResult:
+        if payload.get("canonicalization_version") == "v1" and "payload_sha256" not in payload:
+            payload = {
+                **payload,
+                "payload_sha256": hashlib.sha256(canonical_json_bytes(payload)).hexdigest(),
+            }
         path = f"/api/v1/guacamole/events/{event_type}"
         body = self._json(path, payload, key="X-Guacamole-Event-Key", canonical=True)
         if not isinstance(body, dict):

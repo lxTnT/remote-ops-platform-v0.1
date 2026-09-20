@@ -583,11 +583,24 @@ function Write-SourceManifest([string]$ContextRoot, [string]$Component, [string]
     }
     $entrypointPath = Join-Path $ContextRoot $Entrypoint
     if (-not (Test-Path -LiteralPath $entrypointPath -PathType Leaf)) { throw "entrypoint is missing: $Entrypoint" }
+    $fe01221PreflightPath = Join-Path $ContextRoot 'deploy/p2-003/scripts/fe012-21-contract-preflight.sh'
+    if (-not (Test-Path -LiteralPath $fe01221PreflightPath -PathType Leaf)) {
+        throw 'FE-012-21 contract preflight is missing from the frozen source context'
+    }
+    $fe01221PreflightHash = [string](Get-FileHash -Algorithm SHA256 -LiteralPath $fe01221PreflightPath).Hash
+    if ($fe01221PreflightHash -notmatch '^[0-9A-Fa-f]{64}$') {
+        throw 'FE-012-21 contract preflight has a malformed SHA-256 digest'
+    }
+    $fe01221PreflightHash = $fe01221PreflightHash.ToLowerInvariant()
+    if ($fe01221PreflightHash -notmatch '^[0-9a-f]{64}$') {
+        throw 'FE-012-21 contract preflight has a malformed SHA-256 digest'
+    }
     $payload = [ordered]@{
         source_commit = $SourceCommit
         component = $Component
         files = $files
         entrypoint_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $entrypointPath).Hash.ToLowerInvariant()
+        fe01221_preflight_sha256 = $fe01221PreflightHash
     }
     if (-not [string]::IsNullOrWhiteSpace($RuntimeEnv)) {
         $runtimeEnvPath = Join-Path $ContextRoot $RuntimeEnv
@@ -657,7 +670,8 @@ function Assert-RebasedImage([string]$Image, [System.Collections.IDictionary]$Ba
         '--project-root', $ProjectRoot,
         '--manifest', $Manifest,
         '--entrypoint', $Entrypoint,
-        '--distribution', $Distribution
+        '--distribution', $Distribution,
+        '--fe01221-preflight', '/usr/local/bin/fe012-21-contract-preflight'
     )
     if (-not [string]::IsNullOrWhiteSpace($RuntimeEnv)) {
         $verifyArguments += @('--runtime-env', $RuntimeEnv)
@@ -717,6 +731,12 @@ function New-RebasedImageFromContainer(
     $containerWheel = "/tmp/remote-ops-rebase/$($wheel[0].Name)"
     $manifestPath = Join-Path (Join-Path $ContextRoot '.offline-rebase') $SourceManifest
     $verifier = Join-Path $ContextRoot 'deploy/p2-003/scripts/verify-offline-rebase.py'
+    $fe01221PreflightPath = Join-Path $ContextRoot 'deploy/p2-003/scripts/fe012-21-contract-preflight.sh'
+    $containerPreflight = '/tmp/remote-ops-rebase/fe012-21-contract-preflight.sh'
+    $installedPreflight = '/usr/local/bin/fe012-21-contract-preflight'
+    if (-not (Test-Path -LiteralPath $fe01221PreflightPath -PathType Leaf)) {
+        throw 'FE-012-21 contract preflight is missing from the frozen source context'
+    }
     $entrypoint = Join-Path $ContextRoot $EntrypointSource
     $runtimeEnv = $null
     if (-not [string]::IsNullOrWhiteSpace($RuntimeEnvSource)) {
@@ -736,6 +756,7 @@ function New-RebasedImageFromContainer(
         Run 'docker' @('cp', $wheel[0].FullName, ($containerId + ":$containerWheel"))
         Run 'docker' @('cp', $manifestPath, ($containerId + ':/tmp/remote-ops-rebase/source-manifest.json'))
         Run 'docker' @('cp', $verifier, ($containerId + ':/tmp/remote-ops-rebase/verify-offline-rebase.py'))
+        Run 'docker' @('cp', $fe01221PreflightPath, ($containerId + ':' + $containerPreflight))
         Run 'docker' @('cp', $entrypoint, ($containerId + ':/tmp/remote-ops-rebase/entrypoint'))
         if ($null -ne $runtimeEnv) {
             Run 'docker' @('cp', $runtimeEnv, ($containerId + ':/tmp/remote-ops-rebase/runtime-env'))
@@ -749,6 +770,7 @@ function New-RebasedImageFromContainer(
         if (-not [string]::IsNullOrWhiteSpace($RuntimeEnvTarget)) {
             $runtimeEnvVerify = " --runtime-env '$RuntimeEnvTarget'"
         }
+        $preflightInstall = "rm -f '$installedPreflight'`ncp '$containerPreflight' '$installedPreflight'`nchmod 0555 '$installedPreflight'"
         $install = @"
 cd /
 python -m pip uninstall --yes '$Distribution'
@@ -758,6 +780,7 @@ cp -a /tmp/remote-ops-rebase/component/. '$workspace/'
 rm -rf '$workspace'/app/__pycache__ '$workspace'/alembic/__pycache__
 find '$workspace' -type d -name __pycache__ -prune -exec rm -rf '{}' +
 find '$workspace' -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
+$preflightInstall
 rm -f '$EntrypointTarget'
 cp /tmp/remote-ops-rebase/entrypoint '$EntrypointTarget'
 chmod 0555 '$EntrypointTarget'
@@ -765,7 +788,7 @@ $runtimeEnvInstall
 cp /tmp/remote-ops-rebase/verify-offline-rebase.py /usr/local/lib/remote-ops/verify-offline-rebase.py
 cp /tmp/remote-ops-rebase/source-manifest.json /usr/local/share/remote-ops/$SourceManifest
 python -m pip install --force-reinstall --no-deps --no-index '$containerWheel'
-python /usr/local/lib/remote-ops/verify-offline-rebase.py --project-root '$workspace' --manifest '/usr/local/share/remote-ops/$SourceManifest' --entrypoint '$EntrypointTarget' --distribution '$Distribution'$runtimeEnvVerify
+python /usr/local/lib/remote-ops/verify-offline-rebase.py --project-root '$workspace' --manifest '/usr/local/share/remote-ops/$SourceManifest' --entrypoint '$EntrypointTarget' --distribution '$Distribution' --fe01221-preflight '$installedPreflight'$runtimeEnvVerify
 rm -rf /tmp/remote-ops-rebase
 "@
         $install = Normalize-ContainerScript $install

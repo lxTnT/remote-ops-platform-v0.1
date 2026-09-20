@@ -29,9 +29,11 @@ from app.store import (
     LaunchState,
     OutboxEvent,
     TicketState,
+    explicit_dead_letter_predecessor_compatible,
     is_pending_connect_key,
     parse_pending_connect_key,
     utcnow,
+    v1_event_replay_compatible,
 )
 
 
@@ -758,11 +760,21 @@ class SqlAlchemyStore:
 
     def enqueue_event(self, item: OutboxEvent) -> OutboxEvent:
         with self.sessions() as session:
+            same_id = session.scalar(
+                select(EventRow).where(EventRow.event_id == item.event_id).with_for_update()
+            )
+            if same_id is not None:
+                if same_id.event_key != item.event_key or same_id.body_sha256 != item.body_sha256:
+                    raise GatewayError("EVENT_PAYLOAD_CONFLICT", "Event payload conflicts", 409)
+                return self._event(same_id)
             row = session.scalar(
                 select(EventRow).where(EventRow.event_key == item.event_key).with_for_update()
             )
             if row:
                 if row.body_sha256 != item.body_sha256:
+                    if v1_event_replay_compatible(row_item := self._event(row), item):
+                        session.commit()
+                        return row_item
                     row.status = EventState.DEAD_LETTER.value
                     row.last_error_class = "EVENT_PAYLOAD_CONFLICT"
                     row.lease_owner = None
@@ -778,7 +790,6 @@ class SqlAlchemyStore:
                         EventRow.lease_id == item.lease_id,
                         EventRow.launch_reference == item.launch_reference,
                         EventRow.guacamole_session_id == item.guacamole_session_id,
-                        EventRow.predecessor_key.is_(None),
                         EventRow.status == EventState.DELIVERED.value,
                     )
                     .with_for_update()
@@ -808,6 +819,10 @@ class SqlAlchemyStore:
                     next_attempt_at=_naive(item.next_attempt_at),
                     created_at=_naive(item.created_at),
                     predecessor_key=item.predecessor_key,
+                    ticket_digest=item.ticket_digest,
+                    browser_session_digest=item.browser_session_digest,
+                    last_error_code=item.last_error_code,
+                    last_error_http_status=item.last_error_http_status,
                 )
             )
             try:
@@ -874,6 +889,13 @@ class SqlAlchemyStore:
                 # commit, while the Session must own a fresh transaction for
                 # its insert/commit to be durable.
                 connection.commit()
+            same_id = session.scalar(
+                select(EventRow).where(EventRow.event_id == item.event_id).with_for_update()
+            )
+            if same_id is not None:
+                if same_id.event_key != item.event_key or same_id.body_sha256 != item.body_sha256:
+                    raise GatewayError("EVENT_PAYLOAD_CONFLICT", "Event payload conflicts", 409)
+                return self._event(same_id)
             try:
                 launch = session.scalar(
                     select(LaunchRow)
@@ -885,18 +907,52 @@ class SqlAlchemyStore:
                     .where(BrowserTicketRow.ticket_digest == ticket_digest)
                     .with_for_update()
                 )
+                browser = (
+                    session.scalar(
+                        select(BrowserSessionRow)
+                        .where(BrowserSessionRow.id == ticket.session_id)
+                        .with_for_update()
+                    )
+                    if ticket is not None
+                    else None
+                )
+                row = session.scalar(
+                    select(EventRow).where(EventRow.event_key == item.event_key).with_for_update()
+                )
+                durable_replay = row is not None and (
+                    row.body_sha256 == item.body_sha256
+                    or v1_event_replay_compatible(self._event(row), item)
+                )
                 if (
                     ticket is None
                     or launch is None
+                    or browser is None
                     or ticket.launch_reference != item.launch_reference
                     or ticket.state not in {TicketState.CONSUMED.value, TicketState.REVOKED.value}
                     or launch.lease_id != item.lease_id
+                    or browser.lease_id != item.lease_id
+                    or browser.launch_reference != item.launch_reference
+                    or item.browser_session_digest is None
+                    or browser.session_digest != item.browser_session_digest
+                    or (
+                        not browser.active
+                        and not (
+                            (
+                                item.event_type in {"connect", "disconnect"}
+                                and (
+                                    ticket.state == TicketState.REVOKED.value
+                                    or launch.state == LaunchState.REVOKED.value
+                                )
+                            )
+                            or durable_replay
+                        )
+                    )
                 ):
                     raise GatewayError(
                         "GUACAMOLE_SESSION_CONFLICT",
                         "Guacamole session conflicts",
                         409,
-                        diagnostic_reason="TICKET_CONTEXT_MISMATCH",
+                        diagnostic_reason="BROWSER_SESSION_CONTEXT_MISMATCH",
                         diagnostic_tunnel_hash=hashlib.sha256(
                             item.guacamole_session_id.encode("utf-8")
                         ).hexdigest()[:12],
@@ -919,9 +975,6 @@ class SqlAlchemyStore:
                             item.guacamole_session_id.encode("utf-8")
                         ).hexdigest()[:12],
                     )
-                row = session.scalar(
-                    select(EventRow).where(EventRow.event_key == item.event_key).with_for_update()
-                )
                 if row is None and item.event_type == "disconnect" and item.launch_reference:
                     # Preserve exact replay for rows written before the
                     # launch-scoped key was introduced.  The row's persisted
@@ -929,14 +982,14 @@ class SqlAlchemyStore:
                     # lease/tunnel pair alone.
                     legacy_key = f"disconnect|{item.lease_id}|{item.guacamole_session_id}"
                     legacy = session.scalar(
-                        select(EventRow)
-                        .where(EventRow.event_key == legacy_key)
-                        .with_for_update()
+                        select(EventRow).where(EventRow.event_key == legacy_key).with_for_update()
                     )
                     if legacy is not None and legacy.launch_reference == item.launch_reference:
                         row = legacy
                 if row is not None:
-                    if row.body_sha256 != item.body_sha256:
+                    if row.body_sha256 != item.body_sha256 and not v1_event_replay_compatible(
+                        self._event(row), item
+                    ):
                         row.status = EventState.DEAD_LETTER.value
                         row.last_error_class = "EVENT_PAYLOAD_CONFLICT"
                         row.lease_owner = None
@@ -960,7 +1013,6 @@ class SqlAlchemyStore:
                             EventRow.lease_id == item.lease_id,
                             EventRow.launch_reference == item.launch_reference,
                             EventRow.guacamole_session_id == item.guacamole_session_id,
-                            EventRow.predecessor_key.is_(None),
                             EventRow.status == EventState.DELIVERED.value,
                         )
                         .limit(1)
@@ -1038,6 +1090,10 @@ class SqlAlchemyStore:
                         next_attempt_at=_naive(item.next_attempt_at),
                         created_at=_naive(item.created_at),
                         predecessor_key=item.predecessor_key,
+                        ticket_digest=item.ticket_digest,
+                        browser_session_digest=item.browser_session_digest,
+                        last_error_code=item.last_error_code,
+                        last_error_http_status=item.last_error_http_status,
                     )
                 )
                 try:
@@ -1103,7 +1159,87 @@ class SqlAlchemyStore:
             created_at=_aware(row.created_at),
             delivered_at=_aware(row.delivered_at) if row.delivered_at else None,
             predecessor_key=row.predecessor_key,
+            ticket_digest=row.ticket_digest,
+            browser_session_digest=row.browser_session_digest,
+            last_error_code=row.last_error_code,
+            last_error_http_status=row.last_error_http_status,
         )
+
+    def _explicit_dead_letter_context_safe(
+        self,
+        session: Session,
+        event: OutboxEvent,
+        predecessor: OutboxEvent,
+        *,
+        now: datetime,
+    ) -> bool:
+        """Lock and recheck the revoked launch/ticket/session fence."""
+
+        del predecessor
+        launch = session.scalar(
+            select(LaunchRow)
+            .where(
+                LaunchRow.launch_reference == event.launch_reference,
+                LaunchRow.lease_id == event.lease_id,
+            )
+            .with_for_update()
+        )
+        if launch is None or launch.state != LaunchState.REVOKED.value:
+            return False
+        cross_lease = session.scalar(
+            select(EventRow.event_id)
+            .where(
+                EventRow.guacamole_session_id == event.guacamole_session_id,
+                EventRow.lease_id != event.lease_id,
+            )
+            .with_for_update()
+        )
+        if cross_lease is not None:
+            return False
+        if event.ticket_digest is None or event.browser_session_digest is None:
+            return False
+        sessions = session.scalars(
+            select(BrowserSessionRow)
+            .where(
+                BrowserSessionRow.lease_id == event.lease_id,
+                BrowserSessionRow.launch_reference == event.launch_reference,
+            )
+            .order_by(BrowserSessionRow.created_at, BrowserSessionRow.id)
+            .with_for_update()
+        ).all()
+        tickets = session.scalars(
+            select(BrowserTicketRow)
+            .where(BrowserTicketRow.launch_reference == event.launch_reference)
+            .order_by(BrowserTicketRow.expires_at, BrowserTicketRow.ticket_digest)
+            .with_for_update()
+        ).all()
+        if not sessions or not tickets:
+            return False
+        session_by_id = {item.id: item for item in sessions}
+        exact_ticket = next(
+            (item for item in tickets if item.ticket_digest == event.ticket_digest), None
+        )
+        if exact_ticket is None or exact_ticket.state not in {
+            TicketState.REVOKED.value,
+            TicketState.EXPIRED.value,
+        }:
+            return False
+        exact_session = session_by_id.get(exact_ticket.session_id)
+        if (
+            exact_session is None
+            or exact_session.session_digest != event.browser_session_digest
+            or (exact_session.active and _aware(exact_session.expires_at) > now)
+        ):
+            return False
+        for ticket in tickets:
+            if ticket.state not in {TicketState.REVOKED.value, TicketState.EXPIRED.value}:
+                return False
+            ticket_session = session_by_id.get(ticket.session_id)
+            if ticket_session is None or (
+                ticket_session.active and _aware(ticket_session.expires_at) > now
+            ):
+                return False
+        return True
 
     def claim_event(
         self,
@@ -1142,6 +1278,7 @@ class SqlAlchemyStore:
                 if row.predecessor_key:
                     ticket_digest: str | None = None
                     pending_identity: tuple[UUID, str, str | None] | None = None
+                    predecessor_row: EventRow | None = None
                     if is_pending_connect_key(row.predecessor_key):
                         pending_identity = parse_pending_connect_key(
                             row.predecessor_key,
@@ -1152,7 +1289,8 @@ class SqlAlchemyStore:
                         else:
                             pending_lease_id, session_id, ticket_digest = pending_identity
                             predecessor = session.scalar(
-                                select(EventRow.status).where(
+                                select(EventRow.status)
+                                .where(
                                     EventRow.event_type == "connect",
                                     EventRow.lease_id == pending_lease_id,
                                     EventRow.guacamole_session_id == session_id,
@@ -1162,17 +1300,25 @@ class SqlAlchemyStore:
                                         else []
                                     ),
                                 )
+                                .with_for_update()
                             )
                     else:
-                        predecessor = session.scalar(
-                            select(EventRow.status).where(EventRow.event_key == row.predecessor_key)
+                        predecessor_row = session.scalar(
+                            select(EventRow)
+                            .where(EventRow.event_key == row.predecessor_key)
+                            .with_for_update()
+                        )
+                        predecessor = (
+                            predecessor_row.status if predecessor_row is not None else None
                         )
                     launch_revoked = (
                         session.scalar(
-                            select(LaunchRow.state).where(
+                            select(LaunchRow.state)
+                            .where(
                                 LaunchRow.launch_reference == row.launch_reference,
                                 LaunchRow.lease_id == row.lease_id,
                             )
+                            .with_for_update()
                         )
                         == LaunchState.REVOKED.value
                     )
@@ -1193,6 +1339,7 @@ class SqlAlchemyStore:
                                     BrowserSessionRow.lease_id == row.lease_id,
                                 )
                                 .limit(1)
+                                .with_for_update()
                             )
                             is not None
                         )
@@ -1211,12 +1358,29 @@ class SqlAlchemyStore:
                         # predecessor that cannot ever be delivered.
                         row.predecessor_key = None
                     elif predecessor != EventState.DELIVERED.value:
-                        if is_pending_connect_key(row.predecessor_key) and now - _aware(
-                            row.created_at
-                        ) >= timedelta(seconds=deadline_seconds):
-                            row.status = EventState.DEAD_LETTER.value
-                            row.last_error_class = "CONNECT_PREDECESSOR_EXPIRED"
-                        continue
+                        if predecessor_row is not None and (
+                            explicit_dead_letter_predecessor_compatible(
+                                self._event(predecessor_row), self._event(row)
+                            )
+                            and self._explicit_dead_letter_context_safe(
+                                session,
+                                self._event(row),
+                                self._event(predecessor_row),
+                                now=now,
+                            )
+                        ):
+                            # Preserve the explicit DEAD_LETTER
+                            # predecessor; only the authenticated
+                            # disconnect is claimable.
+                            pass
+                        else:
+                            if is_pending_connect_key(row.predecessor_key) and now - _aware(
+                                row.created_at
+                            ) >= timedelta(seconds=deadline_seconds):
+                                row.status = EventState.DEAD_LETTER.value
+                                row.last_error_class = "CONNECT_PREDECESSOR_EXPIRED"
+                                row.last_error_code = "CONNECT_PREDECESSOR_EXPIRED"
+                            continue
                 row.status = EventState.IN_FLIGHT.value
                 row.lease_owner = owner
                 row.lease_expires_at = _naive(now + timedelta(seconds=lease_seconds))
@@ -1270,6 +1434,7 @@ class SqlAlchemyStore:
                 "status": EventState.RETRYABLE.value,
                 "next_attempt_at": _naive(next_attempt),
                 "last_error_class": error_class,
+                "last_error_code": error_class,
                 "lease_owner": None,
                 "lease_expires_at": None,
             },
@@ -1282,6 +1447,30 @@ class SqlAlchemyStore:
             values={
                 "status": EventState.DEAD_LETTER.value,
                 "last_error_class": error_class,
+                "last_error_code": error_class,
+                "lease_owner": None,
+                "lease_expires_at": None,
+            },
+        )
+
+    def mark_manual_hold(
+        self,
+        event_id: UUID,
+        *,
+        error_code: str,
+        error_http_status: int | None,
+        owner: str,
+        now: datetime | None = None,
+    ) -> bool:
+        return self._update_event(
+            event_id,
+            owner=owner,
+            values={
+                "status": EventState.MANUAL_HOLD.value,
+                "last_error_class": "MANUAL_REVIEW_REQUIRED",
+                "last_error_code": error_code,
+                "last_error_http_status": error_http_status,
+                "next_attempt_at": _naive(now or utcnow()),
                 "lease_owner": None,
                 "lease_expires_at": None,
             },

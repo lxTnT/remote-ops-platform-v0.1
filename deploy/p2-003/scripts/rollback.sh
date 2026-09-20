@@ -7,13 +7,52 @@ LEGACY_R2_SOURCE_COMMIT='1c7833258a9f8a0c96380de3b0ccf28e18a87c6e'
 
 fail() {
   echo "RESULT: FAIL"
-  echo "REASON: explicit approved previous package with complete JAR evidence is required"
+  if [[ "$#" -gt 0 ]]; then
+    echo "REASON: $*"
+  else
+    echo "REASON: explicit approved previous package with complete JAR evidence is required"
+  fi
   exit 1
 }
 
 [[ -f .env ]] || fail
+[[ -f docker-compose.yml ]] || fail
 command -v realpath >/dev/null 2>&1 || fail
 command -v sha256sum >/dev/null 2>&1 || fail
+
+env_value() {
+  local key="$1" value
+  value="$(awk -F= -v key="$key" '$1 == key {sub(/^[^=]*=/, ""); print; exit}' .env)"
+  value="${value%$'\r'}"
+  printf '%s' "$value"
+}
+
+# Rollback uses the same current-package host validator before it can stop or
+# replace services.  It must prove both primary schemas and the package/image
+# provenance; an old image cannot self-identify a new DB contract safely.
+image_revision="$(env_value FE012_21_IMAGE_REVISION)"
+provenance="$(env_value FE012_21_PACKAGE_PROVENANCE_FILE)"
+capabilities="$(env_value FE012_21_EVENT_CAPABILITIES)"
+capabilities="${capabilities:-v1,receipt,manual_hold}"
+for role in backend gateway; do
+  if [[ "$role" == backend ]]; then
+    rollback_database_url="$(env_value FE012_21_HOST_BACKEND_DATABASE_URL)"
+  else
+    rollback_database_url="$(env_value FE012_21_HOST_GATEWAY_DATABASE_URL)"
+  fi
+  [[ -n "$rollback_database_url" ]] || fail "FE012_21_HOST_${role^^}_DATABASE_URL is missing"
+  [[ -n "$image_revision" ]] || fail "FE012_21_IMAGE_REVISION is missing"
+  [[ -r "$provenance" ]] || fail "FE012_21_PACKAGE_PROVENANCE_FILE is missing"
+  EVENT_CONTRACT_VERSION=v1 \
+    FE012_21_EVENT_CONTRACT_VERSION=v1 \
+    FE012_21_EVENT_CAPABILITIES="$capabilities" \
+    FE012_21_IMAGE_REVISION="$image_revision" \
+    FE012_21_PACKAGE_PROVENANCE_FILE="$provenance" \
+    FE012_21_HOST_ROLE="$role" \
+    FE012_21_HOST_DATABASE_URL="$rollback_database_url" \
+    bash "$ROOT_DIR/scripts/fe012-21-contract-preflight.sh" SERVICE --host-preflight >/dev/null \
+    || fail "FE012-21 host schema preflight failed for $role"
+done
 
 previous_package_input="${1:-${PREVIOUS_PACKAGE_DIR:-}}"
 [[ -n "$previous_package_input" ]] || fail

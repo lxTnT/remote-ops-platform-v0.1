@@ -28,6 +28,9 @@ services:
     image: ${API_IMAGE:?set API_IMAGE}
     restart: "no"
     environment:
+      EVENT_CONTRACT_VERSION: v1
+      FE012_21_EVENT_CONTRACT_VERSION: v1
+      FE012_21_EVENT_CAPABILITIES: v1,receipt,manual_hold
       APP_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
       APP_BROWSER_TRANSPORT_MODE: ${BROWSER_TRANSPORT_MODE:?set BROWSER_TRANSPORT_MODE}
       APP_DATABASE_HOST: app-mysql
@@ -45,6 +48,9 @@ services:
     image: ${API_IMAGE:?set API_IMAGE}
     restart: unless-stopped
     environment:
+      EVENT_CONTRACT_VERSION: v1
+      FE012_21_EVENT_CONTRACT_VERSION: v1
+      FE012_21_EVENT_CAPABILITIES: v1,receipt,manual_hold
       APP_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
       APP_BROWSER_TRANSPORT_MODE: ${BROWSER_TRANSPORT_MODE:?set BROWSER_TRANSPORT_MODE}
       APP_LOG_LEVEL: ${APP_LOG_LEVEL:-INFO}
@@ -137,6 +143,9 @@ services:
     image: ${API_IMAGE:?set API_IMAGE}
     restart: unless-stopped
     environment:
+      EVENT_CONTRACT_VERSION: v1
+      FE012_21_EVENT_CONTRACT_VERSION: v1
+      FE012_21_EVENT_CAPABILITIES: v1,receipt,manual_hold
       APP_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
       APP_BROWSER_TRANSPORT_MODE: ${BROWSER_TRANSPORT_MODE:?set BROWSER_TRANSPORT_MODE}
       APP_DATABASE_HOST: app-mysql
@@ -290,6 +299,9 @@ services:
     image: ${API_IMAGE:?set API_IMAGE}
     restart: unless-stopped
     environment:
+      EVENT_CONTRACT_VERSION: v1
+      FE012_21_EVENT_CONTRACT_VERSION: v1
+      FE012_21_EVENT_CAPABILITIES: v1,receipt,manual_hold
       APP_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
       APP_BROWSER_TRANSPORT_MODE: ${BROWSER_TRANSPORT_MODE:?set BROWSER_TRANSPORT_MODE}
       APP_DATABASE_HOST: app-mysql
@@ -344,6 +356,9 @@ services:
     restart: unless-stopped
     stop_grace_period: 5s
     environment:
+      EVENT_CONTRACT_VERSION: v1
+      FE012_21_EVENT_CONTRACT_VERSION: v1
+      FE012_21_EVENT_CAPABILITIES: v1,receipt,manual_hold
       APP_DATABASE_HOST: app-mysql
       APP_DATABASE_PORT: "3306"
       APP_DATABASE_NAME: ${APP_MYSQL_DATABASE:?set APP_MYSQL_DATABASE}
@@ -404,6 +419,9 @@ services:
     image: ${GATEWAY_IMAGE:?set GATEWAY_IMAGE}
     restart: "no"
     environment:
+      EVENT_CONTRACT_VERSION: v1
+      FE012_21_EVENT_CONTRACT_VERSION: v1
+      FE012_21_EVENT_CAPABILITIES: v1,receipt,manual_hold
       GATEWAY_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
       GATEWAY_BROWSER_TRANSPORT_MODE: ${BROWSER_TRANSPORT_MODE:?set BROWSER_TRANSPORT_MODE}
       GATEWAY_DATABASE_HOST: gateway-db
@@ -428,6 +446,9 @@ services:
     image: ${GATEWAY_IMAGE:?set GATEWAY_IMAGE}
     restart: unless-stopped
     environment:
+      EVENT_CONTRACT_VERSION: v1
+      FE012_21_EVENT_CONTRACT_VERSION: v1
+      FE012_21_EVENT_CAPABILITIES: v1,receipt,manual_hold
       GATEWAY_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
       GATEWAY_BROWSER_TRANSPORT_MODE: ${BROWSER_TRANSPORT_MODE:?set BROWSER_TRANSPORT_MODE}
       GATEWAY_LOG_LEVEL: ${GATEWAY_LOG_LEVEL:-INFO}
@@ -462,6 +483,9 @@ services:
     image: ${GATEWAY_IMAGE:?set GATEWAY_IMAGE}
     restart: unless-stopped
     environment:
+      EVENT_CONTRACT_VERSION: v1
+      FE012_21_EVENT_CONTRACT_VERSION: v1
+      FE012_21_EVENT_CAPABILITIES: v1,receipt,manual_hold
       GATEWAY_ENVIRONMENT: ${APP_ENVIRONMENT:-controlled}
       GATEWAY_BROWSER_TRANSPORT_MODE: ${BROWSER_TRANSPORT_MODE:?set BROWSER_TRANSPORT_MODE}
       GATEWAY_DATABASE_HOST: gateway-db

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import hashlib
+import importlib.util
 import json
 import os
 import uuid
 from contextlib import ExitStack, contextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,9 +14,11 @@ import pytest
 import sqlalchemy
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import MetaData, Table, create_engine, event, inspect, select, text
+from sqlalchemy import Column, MetaData, Table, create_engine, event, inspect, select, text
+from sqlalchemy.dialects import mysql, sqlite
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
+from sqlalchemy.schema import CreateColumn
 
 from alembic import command
 from app.core.config import get_settings
@@ -293,11 +297,37 @@ def _alembic_config(database_url: str) -> Config:
     return config
 
 
+def _rollback_proof(tmp_path: Path, revision: str) -> Path:
+    proof = tmp_path / f"fe01221-backup-{revision}.proof"
+    proof.write_text(
+        f"FE012_21_BACKUP_PROOF_V1\nhead={revision}\nbackup_id=local-synthetic\n",
+        encoding="utf-8",
+    )
+    return proof
+
+
+def _load_fe01221_event_contract_migration():
+    migration_path = (
+        Path(__file__).resolve().parents[1]
+        / "alembic"
+        / "versions"
+        / "20260913_0023_fe01221_event_contract.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "fe01221_event_contract_migration", migration_path
+    )
+    assert spec is not None and spec.loader is not None
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    return migration
+
+
 # DEF-008: 0017+ preserve durable evidence; only the pre-0017 interval is
 # fully reversible. Keep these expectations independent of migration internals.
 _LEGACY_REVISION = "20260814_0016"
 _TRANSFER_REVISION = "20260901_0021"
 _REFRESH_REVISION = "20260912_0022"
+_EVENT_CONTRACT_REVISION = "20260913_0023"
 _REFRESH_COLUMNS = {
     "observation_generation",
     "observation_applied_generation",
@@ -327,6 +357,43 @@ _RETAINED_TABLES = (
     "file_transfer_outbox",
     "audit_logs",
     "workspace_lease_release_retries",
+)
+
+_EVENT_SESSION_COLUMNS = {
+    "connect_event_id",
+    "disconnect_event_id",
+    "connection_id",
+    "launch_reference",
+    "ticket_digest",
+    "browser_session_digest",
+    "release_generation",
+    "release_binding_fingerprint",
+}
+_EVENT_RECEIPT_COLUMNS = {
+    "event_id",
+    "event_type",
+    "lease_id",
+    "connection_id",
+    "launch_reference",
+    "guacamole_session_id",
+    "ticket_digest",
+    "browser_session_digest",
+    "canonicalization_version",
+    "payload_sha256",
+    "status",
+    "result_http_status",
+    "result_code",
+    "remote_session_id",
+    "accepted_release_generation",
+    "witness_recorded_at",
+    "created_at",
+    "committed_at",
+}
+_EVENT_RECEIPT_SEMANTIC_COLUMNS = (
+    "event_type",
+    "lease_id",
+    "launch_reference",
+    "guacamole_session_id",
 )
 
 
@@ -554,9 +621,239 @@ def _assert_transfer_admission(engine: Engine, *, enabled: bool) -> None:
             ).all() == [(enabled, enabled)]
 
 
+def _assert_fe01221_schema(engine: Engine, *, present: bool) -> None:
+    inspector = inspect(engine)
+    session_columns = {item["name"] for item in inspector.get_columns("remote_sessions")}
+    if not present:
+        assert _EVENT_SESSION_COLUMNS.isdisjoint(session_columns)
+        assert not inspector.has_table("guacamole_event_receipts")
+        return
+
+    assert session_columns >= _EVENT_SESSION_COLUMNS
+    assert inspector.has_table("guacamole_event_receipts")
+    receipt_columns = {item["name"] for item in inspector.get_columns("guacamole_event_receipts")}
+    assert receipt_columns >= _EVENT_RECEIPT_COLUMNS
+
+    session_indexes = {item["name"]: item for item in inspector.get_indexes("remote_sessions")}
+    for name, columns, unique in (
+        ("uq_remote_sessions_connect_event_id", ["connect_event_id"], True),
+        ("uq_remote_sessions_disconnect_event_id", ["disconnect_event_id"], True),
+        (
+            "ix_remote_sessions_remote_event_identity",
+            ["lease_id", "launch_reference"],
+            False,
+        ),
+    ):
+        index = session_indexes[name]
+        assert list(index["column_names"]) == columns
+        assert bool(index["unique"]) is unique
+
+    receipt_indexes = {
+        item["name"]: item for item in inspector.get_indexes("guacamole_event_receipts")
+    }
+    for name, columns in (
+        ("ix_guacamole_event_receipts_remote_session", ["remote_session_id"]),
+        (
+            "ix_guacamole_event_receipts_terminal",
+            ["event_type", "status", "committed_at"],
+        ),
+    ):
+        index = receipt_indexes[name]
+        assert list(index["column_names"]) == columns
+        assert not index["unique"]
+
+    unique_keys = {
+        tuple(item["column_names"])
+        for item in inspector.get_unique_constraints("guacamole_event_receipts")
+    }
+    unique_keys.update(
+        tuple(item["column_names"]) for item in receipt_indexes.values() if item["unique"]
+    )
+    assert _EVENT_RECEIPT_SEMANTIC_COLUMNS in unique_keys
+
+    created_at = next(
+        item
+        for item in inspector.get_columns("guacamole_event_receipts")
+        if item["name"] == "created_at"
+    )
+    if engine.dialect.name == "mysql":
+        assert getattr(created_at["type"], "fsp", None) == 6
+        assert "CURRENT_TIMESTAMP(6)" in str(created_at["default"]).upper().replace(" ", "")
+    else:
+        assert "CURRENT_TIMESTAMP" in str(created_at["default"]).upper()
+
+
+def _insert_fe01221_downgrade_blocker(engine: Engine, lease_id: bytes, kind: str) -> bytes:
+    if kind == "receipt":
+        receipt_id = uuid.uuid4().bytes
+        receipts = Table("guacamole_event_receipts", MetaData(), autoload_with=engine)
+        with engine.begin() as connection:
+            connection.execute(
+                receipts.insert().values(
+                    event_id=receipt_id,
+                    event_type="CONNECT",
+                    lease_id=lease_id,
+                    connection_id="synthetic-connection",
+                    launch_reference="remote-launch:synthetic-migration",
+                    guacamole_session_id="synthetic-migration-session",
+                    ticket_digest="a" * 64,
+                    browser_session_digest="b" * 64,
+                    canonicalization_version="v1",
+                    payload_sha256="c" * 64,
+                    status="COMMITTED",
+                    result_http_status=204,
+                    result_code="ACCEPTED",
+                )
+            )
+        return receipt_id
+
+    if kind not in {"identity", "partial_fence"}:
+        raise AssertionError(f"unknown synthetic downgrade blocker: {kind}")
+    session_id = uuid.uuid4().bytes
+    sessions = Table("remote_sessions", MetaData(), autoload_with=engine)
+    values = {
+        "id": session_id,
+        "lease_id": lease_id,
+        "guacamole_session_id": f"synthetic-migration-{uuid.uuid4().hex}",
+        "connected_at": datetime(2026, 9, 20),
+    }
+    if kind == "identity":
+        values.update(
+            connect_event_id=uuid.uuid4().bytes,
+            connection_id="synthetic-connection",
+            launch_reference="remote-launch:synthetic-migration",
+            ticket_digest="d" * 64,
+            browser_session_digest="e" * 64,
+        )
+    else:
+        # A generation without its binding fingerprint is deliberately partial.
+        values["release_generation"] = 7
+    with engine.begin() as connection:
+        connection.execute(sessions.insert().values(**values))
+    return session_id
+
+
+def _exercise_fe01221_interval(
+    engine: Engine,
+    config: Config,
+    monkeypatch,
+    tmp_path: Path,
+    *,
+    rollback_empty_identity: bool,
+) -> None:
+    """M4: verify 0022→0023 evidence and only the separately bounded empty-identity rollback."""
+    assert ScriptDirectory.from_config(config).get_heads() == [_EVENT_CONTRACT_REVISION]
+    _assert_migration_revision(engine, _REFRESH_REVISION)
+    snapshot = _migration_evidence_snapshot(engine)
+    _assert_transfer_admission(engine, enabled=False)
+
+    command.upgrade(config, _EVENT_CONTRACT_REVISION)
+    _assert_migration_revision(engine, _EVENT_CONTRACT_REVISION)
+    _assert_fe01221_schema(engine, present=True)
+    assert _migration_evidence_snapshot(engine) == snapshot
+    _assert_transfer_admission(engine, enabled=False)
+
+    with monkeypatch.context() as blocked_window:
+        blocked_window.delenv("REMOTE_OPS_ALLOW_DESTRUCTIVE_DOWNGRADE", raising=False)
+        blocked_window.delenv("FE012_21_ROLLBACK_MODE", raising=False)
+        blocked_window.delenv("FE012_21_BACKUP_PROOF_FILE", raising=False)
+        blocked_window.delenv("FE012_21_BACKUP_PROOF_SHA256", raising=False)
+        with pytest.raises(RuntimeError, match="FE-012-21 destructive downgrade is blocked"):
+            command.downgrade(config, _REFRESH_REVISION)
+    _assert_migration_revision(engine, _EVENT_CONTRACT_REVISION)
+    _assert_fe01221_schema(engine, present=True)
+    assert _migration_evidence_snapshot(engine) == snapshot
+    _assert_transfer_admission(engine, enabled=False)
+
+    if not rollback_empty_identity:
+        return
+
+    proof = _rollback_proof(tmp_path, _EVENT_CONTRACT_REVISION)
+    with monkeypatch.context() as rollback_window:
+        rollback_window.setenv("REMOTE_OPS_ALLOW_DESTRUCTIVE_DOWNGRADE", "FE012_21")
+        rollback_window.setenv("FE012_21_ROLLBACK_MODE", "HOST_ROLLBACK")
+        rollback_window.setenv("FE012_21_BACKUP_PROOF_FILE", str(proof))
+        rollback_window.setenv(
+            "FE012_21_BACKUP_PROOF_SHA256", hashlib.sha256(proof.read_bytes()).hexdigest()
+        )
+        command.downgrade(config, _REFRESH_REVISION)
+    _assert_migration_revision(engine, _REFRESH_REVISION)
+    _assert_fe01221_schema(engine, present=False)
+    assert _migration_evidence_snapshot(engine) == snapshot
+    _assert_transfer_admission(engine, enabled=False)
+
+    command.upgrade(config, _EVENT_CONTRACT_REVISION)
+    _assert_migration_revision(engine, _EVENT_CONTRACT_REVISION)
+    _assert_fe01221_schema(engine, present=True)
+    assert _migration_evidence_snapshot(engine) == snapshot
+    _assert_transfer_admission(engine, enabled=False)
+
+
+@pytest.mark.parametrize("proof_state", ["missing", "sha-mismatch"])
+def test_fe01221_backend_authorized_rollback_rejects_missing_or_mismatched_proof(
+    tmp_path, monkeypatch, proof_state
+) -> None:
+    database_url = f"sqlite:///{(tmp_path / f'fe01221-proof-{proof_state}.db').as_posix()}"
+    monkeypatch.setenv("APP_DATABASE_URL", database_url)
+    get_settings.cache_clear()
+    config = _alembic_config(database_url)
+    engine = create_engine(database_url)
+    try:
+        command.upgrade(config, _REFRESH_REVISION)
+        _seed_terminal_migration_evidence(engine)
+        command.upgrade(config, _EVENT_CONTRACT_REVISION)
+        snapshot = _migration_evidence_snapshot(engine)
+
+        monkeypatch.setenv("REMOTE_OPS_ALLOW_DESTRUCTIVE_DOWNGRADE", "FE012_21")
+        monkeypatch.setenv("FE012_21_ROLLBACK_MODE", "HOST_ROLLBACK")
+        if proof_state == "missing":
+            monkeypatch.delenv("FE012_21_BACKUP_PROOF_FILE", raising=False)
+            monkeypatch.delenv("FE012_21_BACKUP_PROOF_SHA256", raising=False)
+            expected_error = "FE-012-21 downgrade requires backup provenance"
+        else:
+            proof = _rollback_proof(tmp_path, _EVENT_CONTRACT_REVISION)
+            monkeypatch.setenv("FE012_21_BACKUP_PROOF_FILE", str(proof))
+            monkeypatch.setenv("FE012_21_BACKUP_PROOF_SHA256", "0" * 64)
+            expected_error = "FE-012-21 downgrade backup provenance does not match"
+
+        with pytest.raises(RuntimeError, match=expected_error):
+            command.downgrade(config, _REFRESH_REVISION)
+
+        _assert_migration_revision(engine, _EVENT_CONTRACT_REVISION)
+        _assert_fe01221_schema(engine, present=True)
+        assert _migration_evidence_snapshot(engine) == snapshot
+        _assert_transfer_admission(engine, enabled=True)
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_fe01221_created_at_default_compiles_with_mysql_datetime_precision() -> None:
+    migration = _load_fe01221_event_contract_migration()
+    created_at = Column(
+        "created_at",
+        migration._dt(),
+        nullable=False,
+        server_default=migration._current_timestamp_default("mysql"),
+    )
+    mysql_ddl = str(CreateColumn(created_at).compile(dialect=mysql.dialect()))
+    assert "DATETIME(6)" in mysql_ddl
+    assert "DEFAULT CURRENT_TIMESTAMP(6)" in mysql_ddl
+
+    sqlite_created_at = Column(
+        "created_at",
+        migration._dt(),
+        nullable=False,
+        server_default=migration._current_timestamp_default("sqlite"),
+    )
+    sqlite_ddl = str(CreateColumn(sqlite_created_at).compile(dialect=sqlite.dialect()))
+    assert "DEFAULT CURRENT_TIMESTAMP" in sqlite_ddl
+    assert "CURRENT_TIMESTAMP(6)" not in sqlite_ddl
+
+
 def _exercise_modern_interval(engine: Engine, config: Config, monkeypatch) -> None:
-    """M2 protection; M3 terminal evidence retention over two compatibility cycles."""
-    assert ScriptDirectory.from_config(config).get_heads() == [_REFRESH_REVISION]
+    """M2 protected 0022; M3 terminal evidence retention over two compatibility cycles."""
+    assert ScriptDirectory.from_config(config).get_heads() == [_EVENT_CONTRACT_REVISION]
     _assert_migration_revision(engine, _REFRESH_REVISION)
     _assert_refresh_schema(engine, present=True)
     with engine.connect() as connection:
@@ -587,22 +884,22 @@ def _exercise_modern_interval(engine: Engine, config: Config, monkeypatch) -> No
             _assert_refresh_schema(engine, present=False)
             assert _migration_evidence_snapshot(engine) == snapshot
             _assert_transfer_admission(engine, enabled=False)
-        command.upgrade(config, "head")
+        command.upgrade(config, _REFRESH_REVISION)
         _assert_migration_revision(engine, _REFRESH_REVISION)
         _assert_refresh_schema(engine, present=True)
         assert _migration_evidence_snapshot(engine) == snapshot
         _assert_transfer_admission(engine, enabled=False)
-        assert ScriptDirectory.from_config(config).get_heads() == [_REFRESH_REVISION]
+        assert ScriptDirectory.from_config(config).get_heads() == [_EVENT_CONTRACT_REVISION]
 
 
 def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monkeypatch) -> None:
-    """M1 legacy reversibility, M2 protected head, M3 retained terminal evidence."""
+    """M1 reversibility, M2 protected 0022, M3 evidence cycles, and M4 event contract."""
     database_url = f"sqlite:///{(tmp_path / 'domain.db').as_posix()}"
     monkeypatch.setenv("APP_DATABASE_URL", database_url)
     get_settings.cache_clear()
     config = _alembic_config(database_url)
 
-    assert ScriptDirectory.from_config(config).get_heads() == ["20260912_0022"]
+    assert ScriptDirectory.from_config(config).get_heads() == [_EVENT_CONTRACT_REVISION]
 
     engine = create_engine(database_url)
 
@@ -612,7 +909,7 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
 
     try:
         _exercise_legacy_interval(engine, config)
-        command.upgrade(config, "head")
+        command.upgrade(config, _REFRESH_REVISION)
         tables = set(inspect(engine).get_table_names())
         assert {
             "users",
@@ -704,6 +1001,13 @@ def test_upgrade_downgrade_and_reupgrade_on_empty_sqlite_database(tmp_path, monk
             "guacamole_revoke_outbox",
             "p2_003e_readiness_gates",
         } <= set(inspect(engine).get_table_names())
+        _exercise_fe01221_interval(
+            engine,
+            config,
+            monkeypatch,
+            tmp_path,
+            rollback_empty_identity=True,
+        )
     finally:
         engine.dispose()
         get_settings.cache_clear()
@@ -720,7 +1024,7 @@ def test_fe01220_rejected_downgrade_keeps_schema_and_revision(
     config = _alembic_config(database_url)
     engine = create_engine(database_url)
     try:
-        command.upgrade(config, "head")
+        command.upgrade(config, _REFRESH_REVISION)
         if in_flight:
             monkeypatch.setenv("FE012_20_ALLOW_DESTRUCTIVE_DOWNGRADE", "1")
             with engine.begin() as connection:
@@ -732,8 +1036,10 @@ def test_fe01220_rejected_downgrade_keeps_schema_and_revision(
                         "SET pending_owner_hash='incomplete' WHERE id=1"
                     )
                 )
+        with engine.connect() as connection:
+            control_before = connection.execute(text("SELECT * FROM proxmox_refresh_control")).one()
         with pytest.raises(RuntimeError, match="downgrade"):
-            command.downgrade(config, "20260901_0021")
+            command.downgrade(config, _TRANSFER_REVISION)
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
@@ -746,10 +1052,146 @@ def test_fe01220_rejected_downgrade_keeps_schema_and_revision(
                     ).scalar_one()
                     == 1
                 )
+            assert (
+                connection.execute(text("SELECT * FROM proxmox_refresh_control")).one()
+                == control_before
+            )
         assert "observation_settled_generation" in {
             column["name"] for column in inspect(engine).get_columns("workspace_instances")
         }
         assert "proxmox_refresh_control" in inspect(engine).get_table_names()
+        assert not inspect(engine).has_table("guacamole_event_receipts")
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("blocker", ["receipt", "identity", "partial_fence"])
+def test_fe01221_downgrade_with_event_data_keeps_schema_and_rows(
+    tmp_path, monkeypatch, blocker
+) -> None:
+    database_url = f"sqlite:///{(tmp_path / f'fe01221-{blocker}.db').as_posix()}"
+    monkeypatch.setenv("APP_DATABASE_URL", database_url)
+    get_settings.cache_clear()
+    config = _alembic_config(database_url)
+    engine = create_engine(database_url)
+
+    @event.listens_for(engine, "connect")
+    def enable_fixture_foreign_keys(dbapi_connection, _record):
+        dbapi_connection.execute("PRAGMA foreign_keys=ON")
+
+    try:
+        command.upgrade(config, _REFRESH_REVISION)
+        _seed_terminal_migration_evidence(engine)
+        command.upgrade(config, _EVENT_CONTRACT_REVISION)
+        with engine.connect() as connection:
+            lease_id = connection.execute(text("SELECT id FROM workspace_leases")).scalar_one()
+        snapshot = _migration_evidence_snapshot(engine)
+        blocker_id = _insert_fe01221_downgrade_blocker(engine, lease_id, blocker)
+        proof = _rollback_proof(tmp_path, _EVENT_CONTRACT_REVISION)
+        monkeypatch.setenv("REMOTE_OPS_ALLOW_DESTRUCTIVE_DOWNGRADE", "FE012_21")
+        monkeypatch.setenv("FE012_21_ROLLBACK_MODE", "HOST_ROLLBACK")
+        monkeypatch.setenv("FE012_21_BACKUP_PROOF_FILE", str(proof))
+        monkeypatch.setenv(
+            "FE012_21_BACKUP_PROOF_SHA256", hashlib.sha256(proof.read_bytes()).hexdigest()
+        )
+
+        with pytest.raises(
+            RuntimeError,
+            match="FE-012-21 downgrade is blocked while event identity data exists",
+        ):
+            command.downgrade(config, _REFRESH_REVISION)
+
+        _assert_migration_revision(engine, _EVENT_CONTRACT_REVISION)
+        _assert_fe01221_schema(engine, present=True)
+        assert _migration_evidence_snapshot(engine) == snapshot
+        _assert_transfer_admission(engine, enabled=True)
+        with engine.connect() as connection:
+            if blocker == "receipt":
+                assert (
+                    connection.execute(
+                        text("SELECT COUNT(*) FROM guacamole_event_receipts WHERE event_id=:id"),
+                        {"id": blocker_id},
+                    ).scalar_one()
+                    == 1
+                )
+            elif blocker == "identity":
+                retained = connection.execute(
+                    text(
+                        "SELECT connect_event_id, connection_id, ticket_digest "
+                        "FROM remote_sessions WHERE id=:id"
+                    ),
+                    {"id": blocker_id},
+                ).one()
+                assert retained[0] is not None
+                assert retained[1:] == ("synthetic-connection", "d" * 64)
+            else:
+                assert connection.execute(
+                    text(
+                        "SELECT release_generation, release_binding_fingerprint "
+                        "FROM remote_sessions WHERE id=:id"
+                    ),
+                    {"id": blocker_id},
+                ).one() == (7, None)
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_fe01221_backend_head_preserves_fe01220_downgrade_guard(tmp_path, monkeypatch) -> None:
+    """0023 can return to 0022, whose own in-flight guard still protects 0021."""
+    database_url = f"sqlite:///{(tmp_path / 'fe01221-f20-guard.db').as_posix()}"
+    monkeypatch.setenv("APP_DATABASE_URL", database_url)
+    get_settings.cache_clear()
+    config = _alembic_config(database_url)
+    engine = create_engine(database_url)
+    try:
+        command.upgrade(config, _EVENT_CONTRACT_REVISION)
+        _assert_migration_revision(engine, _EVENT_CONTRACT_REVISION)
+        proof = _rollback_proof(tmp_path, _EVENT_CONTRACT_REVISION)
+        with monkeypatch.context() as f21_window:
+            f21_window.setenv("REMOTE_OPS_ALLOW_DESTRUCTIVE_DOWNGRADE", "FE012_21")
+            f21_window.setenv("FE012_21_ROLLBACK_MODE", "HOST_ROLLBACK")
+            f21_window.setenv("FE012_21_BACKUP_PROOF_FILE", str(proof))
+            f21_window.setenv(
+                "FE012_21_BACKUP_PROOF_SHA256", hashlib.sha256(proof.read_bytes()).hexdigest()
+            )
+            command.downgrade(config, _REFRESH_REVISION)
+
+        _assert_migration_revision(engine, _REFRESH_REVISION)
+        _assert_fe01221_schema(engine, present=False)
+        with engine.begin() as connection:
+            connection.execute(
+                text("UPDATE proxmox_refresh_control SET pending_generation=1 WHERE id=1")
+            )
+        monkeypatch.setenv("FE012_20_ALLOW_DESTRUCTIVE_DOWNGRADE", "1")
+        with engine.connect() as connection:
+            control_before = connection.execute(text("SELECT * FROM proxmox_refresh_control")).one()
+        tables_before = set(inspect(engine).get_table_names())
+        workspace_columns_before = {
+            item["name"] for item in inspect(engine).get_columns("workspace_instances")
+        }
+
+        with pytest.raises(
+            RuntimeError,
+            match=(
+                "FE-012-20 destructive downgrade requires no refresh owner, "
+                "claim, or pending settlement"
+            ),
+        ):
+            command.downgrade(config, _TRANSFER_REVISION)
+
+        _assert_migration_revision(engine, _REFRESH_REVISION)
+        _assert_fe01221_schema(engine, present=False)
+        assert set(inspect(engine).get_table_names()) == tables_before
+        assert {
+            item["name"] for item in inspect(engine).get_columns("workspace_instances")
+        } == workspace_columns_before
+        with engine.connect() as connection:
+            assert (
+                connection.execute(text("SELECT * FROM proxmox_refresh_control")).one()
+                == control_before
+            )
     finally:
         engine.dispose()
         get_settings.cache_clear()
@@ -762,7 +1204,7 @@ def test_fe009a_downgrade_and_reupgrade_retains_release_fence_data(tmp_path, mon
     monkeypatch.setenv("APP_DATABASE_URL", database_url)
     get_settings.cache_clear()
     config = _alembic_config(database_url)
-    command.upgrade(config, "head")
+    command.upgrade(config, _REFRESH_REVISION)
     lease_id = uuid.uuid4().bytes
     outbox_id = uuid.uuid4().bytes
     with create_engine(database_url).begin() as connection:
@@ -810,7 +1252,7 @@ def test_fe009a_downgrade_and_reupgrade_retains_release_fence_data(tmp_path, mon
 
     with monkeypatch.context() as destructive_window:
         destructive_window.setenv("FE012_20_ALLOW_DESTRUCTIVE_DOWNGRADE", "1")
-        command.downgrade(config, "20260814_0016")
+        command.downgrade(config, _LEGACY_REVISION)
     engine = create_engine(database_url)
     try:
         lease_columns = {
@@ -859,14 +1301,15 @@ def test_fe009a_downgrade_and_reupgrade_retains_release_fence_data(tmp_path, mon
     finally:
         engine.dispose()
 
-    command.upgrade(config, "head")
+    command.upgrade(config, _REFRESH_REVISION)
     engine = create_engine(database_url)
     try:
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "20260912_0022"
+                == _REFRESH_REVISION
             )
+            assert not inspect(engine).has_table("guacamole_event_receipts")
             assert connection.execute(
                 text(
                     "SELECT release_generation, release_retry_key_hash, "
@@ -975,11 +1418,13 @@ def test_fe009a_migration_only_fences_provable_current_release_rows(tmp_path, mo
     os.getenv("RUN_MYSQL_RUNTIME_TESTS") != "1",
     reason="live MySQL migration probes are enabled only by ubuntu-validate.sh",
 )
-def test_upgrade_downgrade_and_reupgrade_on_live_mysql(monkeypatch, record_property) -> None:
-    """M1 MySQL FK/index rollback; M2 protection; M3 audit-preserving rollback.
+def test_upgrade_downgrade_and_reupgrade_on_live_mysql(
+    monkeypatch, record_property, tmp_path
+) -> None:
+    """Witness actual Alembic connections through M1–M4; finish at 0023.
 
     Only a PM-authorized empty disposable schema may enter this opt-in test.
-    The retained 0017+ audit boundary must never be crossed down to base.
+    M4 checks a blocked rollback and never performs a valid MySQL downgrade.
     """
     get_settings.cache_clear()
     database_url = get_settings().database_url.get_secret_value()
@@ -992,8 +1437,15 @@ def test_upgrade_downgrade_and_reupgrade_on_live_mysql(monkeypatch, record_prope
         config = _alembic_config(database_url)
         with _migration_fk_witness(monkeypatch) as witness:
             _exercise_legacy_interval(engine, config)
-            command.upgrade(config, "head")
+            command.upgrade(config, _REFRESH_REVISION)
             _exercise_modern_interval(engine, config, monkeypatch)
+            _exercise_fe01221_interval(
+                engine,
+                config,
+                monkeypatch,
+                tmp_path,
+                rollback_empty_identity=False,
+            )
             summary = witness.summary()
         record_property("alembic_fk_witness", json.dumps(summary, sort_keys=True))
     finally:

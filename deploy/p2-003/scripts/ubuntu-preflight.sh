@@ -7,6 +7,51 @@ cd "$ROOT_DIR"
 fail() { echo "RESULT: FAIL"; echo "REASON: $*"; exit 1; }
 pass() { echo "RESULT: PASS"; echo "ACTION: preflight"; }
 
+[[ -f .env ]] || fail ".env is missing; copy .env.example and fill controlled paths"
+[[ -f docker-compose.yml ]] || fail "docker-compose.yml is missing"
+
+env_value() {
+  local key="$1" value
+  value="$(awk -F= -v key="$key" '$1 == key {sub(/^[^=]*=/, ""); print; exit}' .env)"
+  value="${value%$'\r'}"
+  printf '%s' "$value"
+}
+
+# The host check is deliberately supplied with both primary DB URLs and the
+# immutable package provenance.  It performs the live Alembic/schema/blocker
+# reads before any Compose action; a missing controlled input fails closed.
+run_fe012_21_host_preflight() {
+  local role database_url image_revision provenance capabilities backend_url gateway_url
+  image_revision="$(env_value FE012_21_IMAGE_REVISION)"
+  provenance="$(env_value FE012_21_PACKAGE_PROVENANCE_FILE)"
+  backend_url="$(env_value FE012_21_HOST_BACKEND_DATABASE_URL)"
+  gateway_url="$(env_value FE012_21_HOST_GATEWAY_DATABASE_URL)"
+  capabilities="$(env_value FE012_21_EVENT_CAPABILITIES)"
+  capabilities="${capabilities:-v1,receipt,manual_hold}"
+  [[ -n "$image_revision" ]] || fail "FE012_21_IMAGE_REVISION is missing"
+  [[ -r "$provenance" ]] || fail "FE012_21_PACKAGE_PROVENANCE_FILE is missing"
+  [[ -n "$backend_url" ]] || fail "FE012_21_HOST_BACKEND_DATABASE_URL is missing"
+  [[ -n "$gateway_url" ]] || fail "FE012_21_HOST_GATEWAY_DATABASE_URL is missing"
+  for role in backend gateway; do
+    if [[ "$role" == backend ]]; then
+      database_url="$backend_url"
+    else
+      database_url="$gateway_url"
+    fi
+    EVENT_CONTRACT_VERSION=v1 \
+      FE012_21_EVENT_CONTRACT_VERSION=v1 \
+      FE012_21_EVENT_CAPABILITIES="$capabilities" \
+      FE012_21_IMAGE_REVISION="$image_revision" \
+      FE012_21_PACKAGE_PROVENANCE_FILE="$provenance" \
+      FE012_21_HOST_ROLE="$role" \
+      FE012_21_HOST_DATABASE_URL="$database_url" \
+      bash "$ROOT_DIR/scripts/fe012-21-contract-preflight.sh" SERVICE --host-preflight \
+      || fail "FE012-21 host schema preflight failed for $role"
+  done
+}
+
+run_fe012_21_host_preflight
+
 command -v docker >/dev/null 2>&1 || fail "docker is not installed"
 docker compose version >/dev/null 2>&1 || fail "docker compose plugin is not installed"
 command -v openssl >/dev/null 2>&1 || fail "openssl is not installed"
@@ -16,9 +61,6 @@ command -v ss >/dev/null 2>&1 || fail "ss is not installed"
 command -v python3 >/dev/null 2>&1 || fail "python3 is not installed"
 command -v realpath >/dev/null 2>&1 || fail "realpath is not installed"
 command -v nginx >/dev/null 2>&1 || fail "nginx is not installed"
-[[ -f .env ]] || fail ".env is missing; copy .env.example and fill controlled paths"
-[[ -f docker-compose.yml ]] || fail "docker-compose.yml is missing"
-
 python3 "$ROOT_DIR/scripts/validate-browser-origin.py" "$ROOT_DIR/.env" \
   || fail "browser-origin configuration contract is invalid"
 
@@ -31,13 +73,6 @@ secret_paths=(
   APP_FEISHU_APP_SECRET_FILE APP_FEISHU_BASE_APP_TOKEN_FILE
 )
 cert_paths=(API_TLS_CERT_FILE API_TLS_CA_FILE GATEWAY_TLS_CERT_FILE GATEWAY_TLS_CA_FILE PROXMOX_CA_CERT_HOST_PATH)
-
-env_value() {
-  local key="$1" value
-  value="$(awk -F= -v key="$key" '$1 == key {sub(/^[^=]*=/, ""); print; exit}' .env)"
-  value="${value%$'\r'}"
-  printf '%s' "$value"
-}
 
 # The API provider builds read-only status paths beneath this canonical JSON
 # root.  Reject a host-only URL before Compose starts so a typo cannot silently

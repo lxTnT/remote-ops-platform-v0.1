@@ -1,0 +1,536 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# FE-012-21 is a forward-only schema contract. SERVICE and
+# FORWARD_MIGRATION run in the image; --host-preflight is an independent,
+# read-only validator and must prove the primary schema before Compose acts.
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+package_root="$(cd "$script_dir/.." && pwd)"
+mode="${1:-SERVICE}"
+host_only=0
+[[ "${2:-}" == "--host-preflight" ]] && host_only=1
+case "$mode" in
+  FORWARD_MIGRATION|SERVICE) ;;
+  *) echo "FE012_21_PREFLIGHT=FAIL REASON=INVALID_MODE" >&2; exit 64 ;;
+esac
+
+contract_version="${EVENT_CONTRACT_VERSION:-${FE012_21_EVENT_CONTRACT_VERSION:-}}"
+[[ "$contract_version" == "v1" ]] \
+  || { echo "FE012_21_PREFLIGHT=FAIL REASON=CAPABILITY_VERSION" >&2; exit 1; }
+
+if (( host_only )); then
+  [[ -r "$script_dir/fe012-21-contract-preflight.sh" ]] \
+    || { echo "FE012_21_PREFLIGHT=FAIL REASON=SCRIPT_UNREADABLE" >&2; exit 1; }
+  role="${FE012_21_HOST_ROLE:-}"
+  [[ "$role" == "backend" || "$role" == "gateway" ]] \
+    || { echo "FE012_21_PREFLIGHT=FAIL REASON=HOST_ROLE_REQUIRED" >&2; exit 1; }
+  compose_file="$package_root/docker-compose.yml"
+  compose_env="$package_root/.env"
+  [[ -r "$compose_file" && -r "$compose_env" ]] \
+    || { echo "FE012_21_PREFLIGHT=FAIL REASON=COMPOSE_PACKAGE_INPUT_MISSING" >&2; exit 1; }
+  env_value() {
+    local key="$1" value
+    value="$(awk -F= -v key="$key" '$1 == key {sub(/^[^=]*=/, ""); print; exit}' "$compose_env")"
+    value="${value%$'\r'}"
+    printf '%s' "$value"
+  }
+  package_capabilities="$(env_value FE012_21_EVENT_CAPABILITIES)"
+  package_capabilities="${package_capabilities:-v1,receipt,manual_hold}"
+  [[ "$package_capabilities" == "v1,receipt,manual_hold" ]] \
+    || { echo "FE012_21_PREFLIGHT=FAIL REASON=CONTRACT_CAPABILITY_MISMATCH" >&2; exit 1; }
+  [[ -z "${FE012_21_EVENT_CAPABILITIES:-}" || "${FE012_21_EVENT_CAPABILITIES}" == "$package_capabilities" ]] \
+    || { echo "FE012_21_PREFLIGHT=FAIL REASON=CALLER_CAPABILITY_OVERRIDE" >&2; exit 1; }
+  revision="$(env_value FE012_21_IMAGE_REVISION)"
+  [[ "$revision" =~ ^[0-9a-fA-F]{40}$ ]] \
+    || { echo "FE012_21_PREFLIGHT=FAIL REASON=IMAGE_REVISION_MISSING" >&2; exit 1; }
+  [[ -z "${FE012_21_IMAGE_REVISION:-}" || "${FE012_21_IMAGE_REVISION}" == "$revision" ]] \
+    || { echo "FE012_21_PREFLIGHT=FAIL REASON=CALLER_IMAGE_REVISION_OVERRIDE" >&2; exit 1; }
+  provenance="$(env_value FE012_21_PACKAGE_PROVENANCE_FILE)"
+  if [[ "$provenance" != /* ]]; then
+    provenance="$package_root/$provenance"
+  fi
+  [[ -r "$provenance" ]] \
+    || { echo "FE012_21_PREFLIGHT=FAIL REASON=PACKAGE_PROVENANCE_MISSING" >&2; exit 1; }
+  grep -q "^source_commit=$revision$" "$provenance" \
+    || { echo "FE012_21_PREFLIGHT=FAIL REASON=PACKAGE_PROVENANCE_MISMATCH" >&2; exit 1; }
+  for required_file in \
+    "$package_root/Dockerfile.app" "$package_root/Dockerfile.gateway" \
+    "$script_dir/app-entrypoint.sh" "$script_dir/gateway-entrypoint.sh"; do
+    [[ -r "$required_file" ]] \
+      || { echo "FE012_21_PREFLIGHT=FAIL REASON=ENTRYPOINT_CONTRACT_MISSING" >&2; exit 1; }
+  done
+  grep -q 'ENTRYPOINT \["/usr/local/bin/remote-ops-app-entrypoint"\]' "$package_root/Dockerfile.app" \
+    || { echo "FE012_21_PREFLIGHT=FAIL REASON=APP_ENTRYPOINT_MISMATCH" >&2; exit 1; }
+  grep -q 'ENTRYPOINT \["/usr/local/bin/remote-ops-gateway-entrypoint"\]' "$package_root/Dockerfile.gateway" \
+    || { echo "FE012_21_PREFLIGHT=FAIL REASON=GATEWAY_ENTRYPOINT_MISMATCH" >&2; exit 1; }
+  grep -q 'fe012-21-contract-preflight' "$script_dir/app-entrypoint.sh" \
+    || { echo "FE012_21_PREFLIGHT=FAIL REASON=APP_PREFLIGHT_NOT_WIRED" >&2; exit 1; }
+  grep -q 'fe012-21-contract-preflight' "$script_dir/gateway-entrypoint.sh" \
+    || { echo "FE012_21_PREFLIGHT=FAIL REASON=GATEWAY_PREFLIGHT_NOT_WIRED" >&2; exit 1; }
+
+  command -v docker >/dev/null 2>&1 \
+    || { echo "FE012_21_PREFLIGHT=FAIL REASON=COMPOSE_RENDER_UNAVAILABLE" >&2; exit 1; }
+  command -v python3 >/dev/null 2>&1 \
+    || { echo "FE012_21_PREFLIGHT=FAIL REASON=SCHEMA_VALIDATOR_UNAVAILABLE" >&2; exit 1; }
+  docker compose version >/dev/null 2>&1 \
+    || { echo "FE012_21_PREFLIGHT=FAIL REASON=COMPOSE_RENDER_UNAVAILABLE" >&2; exit 1; }
+
+  image_dir="$(env_value OFFLINE_IMAGE_DIR)"
+  if [[ -z "$image_dir" ]]; then
+    image_dir="$package_root/offline-images"
+  elif [[ "$image_dir" != /* ]]; then
+    image_dir="$package_root/$image_dir"
+  fi
+  manifest="$image_dir/MANIFEST.json"
+  source_commit_file="$image_dir/SOURCE-COMMIT.txt"
+  [[ -r "$manifest" && -r "$source_commit_file" ]] \
+    || { echo "FE012_21_PREFLIGHT=FAIL REASON=IMAGE_MANIFEST_MISSING" >&2; exit 1; }
+  [[ "$(tr -d '[:space:]' < "$source_commit_file")" == "$revision" ]] \
+    || { echo "FE012_21_PREFLIGHT=FAIL REASON=IMAGE_SOURCE_COMMIT_MISMATCH" >&2; exit 1; }
+  bash "$script_dir/validate-image-provenance.sh" manifest "$manifest" "$revision" >/dev/null \
+    || { echo "FE012_21_PREFLIGHT=FAIL REASON=IMAGE_MANIFEST_INVALID" >&2; exit 1; }
+
+  rendered_config="$(mktemp)"
+  trap 'rm -f "$rendered_config"' EXIT
+  docker compose \
+    --project-directory "$package_root" \
+    --env-file "$compose_env" \
+    --file "$compose_file" \
+    config --format json >"$rendered_config" \
+    || { echo "FE012_21_PREFLIGHT=FAIL REASON=COMPOSE_RENDER_UNAVAILABLE" >&2; exit 1; }
+  FE012_21_RENDERED_COMPOSE_CONFIG="$rendered_config" \
+    FE012_21_MANIFEST_FILE="$manifest" \
+    FE012_21_IMAGE_REVISION="$revision" \
+    python3 - <<'PY'
+import json
+import os
+import re
+import sys
+
+
+def reject(reason: str) -> None:
+    print(f"FE012_21_PREFLIGHT=FAIL REASON={reason}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+try:
+    with open(os.environ["FE012_21_RENDERED_COMPOSE_CONFIG"], encoding="utf-8") as stream:
+        compose = json.load(stream)
+    with open(os.environ["FE012_21_MANIFEST_FILE"], encoding="utf-8") as stream:
+        manifest = json.load(stream)
+except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    reject("COMPOSE_CONTRACT_INVALID")
+
+services = compose.get("services")
+if not isinstance(services, dict):
+    reject("COMPOSE_CONTRACT_INVALID")
+
+contracts = {
+    "app-migrate": ("api", ["alembic", "upgrade", "head"]),
+    "api": ("api", ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8443"]),
+    "revoke-worker": ("api", ["remote-ops-guacamole-revoke-worker"]),
+    "sync-worker": ("api", ["python", "-m", "app.tasks.feishu_sync_scheduler"]),
+    "proxmox-refresh-worker": (
+        "api",
+        ["python", "-m", "app.tasks.proxmox_refresh_scheduler"],
+    ),
+    "gateway-migrate": ("gateway", ["alembic", "upgrade", "head"]),
+    "gateway": ("gateway", ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8443"]),
+    "gateway-worker": ("gateway", ["python", "-m", "app.worker"]),
+}
+
+for name, (family, command) in contracts.items():
+    service = services.get(name)
+    if not isinstance(service, dict):
+        reject("COMPOSE_SERVICE_MISSING")
+    # Compose 2.40.3 renders an omitted entrypoint as the explicit JSON
+    # member null.  That means "no override"; any non-null value, including
+    # an empty string/list that clears the image entrypoint, remains forbidden.
+    if service.get("entrypoint") is not None:
+        reject("COMPOSE_ENTRYPOINT_OVERRIDE")
+    if service.get("command") != command:
+        reject("COMPOSE_COMMAND_OVERRIDE")
+    environment = service.get("environment")
+    if not isinstance(environment, dict):
+        reject("COMPOSE_CAPABILITY_MISSING")
+    if environment.get("EVENT_CONTRACT_VERSION") != "v1":
+        reject("COMPOSE_CAPABILITY_MISSING")
+    if environment.get("FE012_21_EVENT_CONTRACT_VERSION") != "v1":
+        reject("COMPOSE_CAPABILITY_MISSING")
+    if environment.get("FE012_21_EVENT_CAPABILITIES") != "v1,receipt,manual_hold":
+        reject("COMPOSE_CAPABILITIES_MISSING")
+
+api_image = services["api"].get("image")
+gateway_image = services["gateway"].get("image")
+if not isinstance(api_image, str) or not isinstance(gateway_image, str):
+    reject("COMPOSE_IMAGE_REFERENCE_MISSING")
+for name, (family, _command) in contracts.items():
+    expected_image = api_image if family == "api" else gateway_image
+    if services[name].get("image") != expected_image:
+        reject("COMPOSE_IMAGE_REFERENCE_MISMATCH")
+
+if not isinstance(manifest, list):
+    reject("IMAGE_MANIFEST_BINDING_INVALID")
+manifest_by_image = {
+    item.get("image"): item for item in manifest if isinstance(item, dict) and isinstance(item.get("image"), str)
+}
+for image in (api_image, gateway_image):
+    entry = manifest_by_image.get(image)
+    if not isinstance(entry, dict):
+        reject("IMAGE_MANIFEST_BINDING_INVALID")
+    if entry.get("source_commit") != os.environ["FE012_21_IMAGE_REVISION"]:
+        reject("IMAGE_MANIFEST_BINDING_INVALID")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", str(entry.get("image_id", ""))):
+        reject("IMAGE_MANIFEST_BINDING_INVALID")
+PY
+
+  host_url="$(env_value "FE012_21_HOST_${role^^}_DATABASE_URL")"
+  [[ -n "$host_url" ]] \
+    || { echo "FE012_21_PREFLIGHT=FAIL REASON=SCHEMA_PREFLIGHT_UNAVAILABLE" >&2; exit 1; }
+  [[ -z "${FE012_21_HOST_DATABASE_URL:-}" || "${FE012_21_HOST_DATABASE_URL}" == "$host_url" ]] \
+    || { echo "FE012_21_PREFLIGHT=FAIL REASON=CALLER_DATABASE_OVERRIDE" >&2; exit 1; }
+
+FE012_21_HOST_ROLE="$role" FE012_21_HOST_DATABASE_URL="$host_url" python3 - <<'PY'
+import os
+import sys
+
+try:
+    from sqlalchemy import create_engine, inspect, text
+except Exception:
+    print("FE012_21_PREFLIGHT=FAIL REASON=SCHEMA_VALIDATOR_UNAVAILABLE", file=sys.stderr)
+    raise SystemExit(1)
+
+role = os.environ["FE012_21_HOST_ROLE"]
+if role not in {"backend", "gateway"}:
+    print("FE012_21_PREFLIGHT=FAIL REASON=HOST_ROLE_REQUIRED", file=sys.stderr)
+    raise SystemExit(1)
+expected_revision = "20260913_0023" if role == "backend" else "0003_fe01221_event_contract"
+known_reasons = {
+    "TABLE_MISSING",
+    "SCHEMA_COLUMNS_MISSING",
+    "SCHEMA_INDEX_INVALID",
+    "SCHEMA_COLUMN_WIDTH_INVALID",
+    "ALEMBIC_HEAD_MISMATCH",
+    "REVOKE_STATE_UNKNOWN",
+    "LEGACY_IDENTITY_BLOCKER",
+    "LEGACY_RELEASING_FENCE_BLOCKER",
+    "LEGACY_EVENT_IDENTITY_BLOCKER",
+}
+
+
+def _schema_indexes(inspector, table):
+    definitions = {}
+    for item in inspector.get_indexes(table):
+        name = item.get("name")
+        if name:
+            definitions.setdefault(name, []).append(
+                (item.get("unique"), list(item.get("column_names") or []))
+            )
+    try:
+        constraints = inspector.get_unique_constraints(table)
+    except (AttributeError, NotImplementedError):
+        constraints = []
+    for item in constraints:
+        name = item.get("name")
+        if name:
+            columns = item.get("column_names", item.get("constrained_columns"))
+            definitions.setdefault(name, []).append((True, list(columns or [])))
+    return definitions
+
+
+def _matches_unique(value, expected):
+    return value is expected or (type(value) is int and value == int(expected))
+
+
+def _require_index(inspector, table, name, columns, unique):
+    definitions = _schema_indexes(inspector, table).get(name, [])
+    if not definitions or any(
+        list(actual_columns) != columns or not _matches_unique(actual_unique, unique)
+        for actual_unique, actual_columns in definitions
+    ):
+        raise RuntimeError("SCHEMA_INDEX_INVALID")
+
+
+try:
+    engine = create_engine(os.environ["FE012_21_HOST_DATABASE_URL"], pool_pre_ping=True)
+    with engine.begin() as connection:
+        inspector = inspect(connection)
+        required = (
+            {
+                "remote_sessions": {
+                    "connect_event_id", "disconnect_event_id", "connection_id", "launch_reference",
+                    "ticket_digest", "browser_session_digest", "release_generation", "release_binding_fingerprint",
+                },
+                "guacamole_event_receipts": {
+                    "event_id", "event_type", "lease_id", "launch_reference", "connection_id",
+                    "guacamole_session_id",
+                    "ticket_digest", "browser_session_digest", "canonicalization_version", "payload_sha256",
+                    "status", "result_http_status", "result_code", "remote_session_id", "accepted_release_generation",
+                    "witness_recorded_at", "created_at", "committed_at",
+                },
+            }
+            if role == "backend"
+            else {"gateway_event_outbox": {"ticket_digest", "browser_session_digest", "last_error_code", "last_error_http_status"}}
+        )
+        for table, columns in required.items():
+            if not inspector.has_table(table):
+                raise RuntimeError("TABLE_MISSING")
+            if not columns <= {item["name"] for item in inspector.get_columns(table)}:
+                raise RuntimeError("SCHEMA_COLUMNS_MISSING")
+        if connection.execute(text("SELECT version_num FROM alembic_version")).scalar() != expected_revision:
+            raise RuntimeError("ALEMBIC_HEAD_MISMATCH")
+        if role == "backend":
+            _require_index(
+                inspector,
+                "remote_sessions",
+                "uq_remote_sessions_connect_event_id",
+                ["connect_event_id"],
+                True,
+            )
+            _require_index(
+                inspector,
+                "remote_sessions",
+                "uq_remote_sessions_disconnect_event_id",
+                ["disconnect_event_id"],
+                True,
+            )
+            _require_index(
+                inspector,
+                "remote_sessions",
+                "ix_remote_sessions_remote_event_identity",
+                ["lease_id", "launch_reference"],
+                False,
+            )
+            _require_index(
+                inspector,
+                "guacamole_event_receipts",
+                "uq_guacamole_event_receipts_semantic",
+                ["event_type", "lease_id", "launch_reference", "guacamole_session_id"],
+                True,
+            )
+            _require_index(
+                inspector,
+                "guacamole_event_receipts",
+                "ix_guacamole_event_receipts_terminal",
+                ["event_type", "status", "committed_at"],
+                False,
+            )
+            if connection.execute(text("SELECT COUNT(*) FROM guacamole_revoke_outbox WHERE status IN ('UNKNOWN','MANUAL_HOLD')")).scalar_one():
+                raise RuntimeError("REVOKE_STATE_UNKNOWN")
+            if connection.execute(text("SELECT COUNT(*) FROM remote_sessions WHERE disconnected_at IS NULL AND (connect_event_id IS NULL OR connection_id IS NULL OR launch_reference IS NULL OR ticket_digest IS NULL OR browser_session_digest IS NULL)")).scalar_one():
+                raise RuntimeError("LEGACY_IDENTITY_BLOCKER")
+            if connection.execute(text("SELECT COUNT(*) FROM workspace_leases WHERE status = 'RELEASING' AND (release_generation IS NULL OR release_binding_fingerprint IS NULL)")).scalar_one():
+                raise RuntimeError("LEGACY_RELEASING_FENCE_BLOCKER")
+        else:
+            columns = {
+                item["name"]: item for item in inspector.get_columns("gateway_event_outbox")
+            }
+            for name, minimum in (("status", 16), ("last_error_class", 64)):
+                length = getattr(columns.get(name, {}).get("type"), "length", None)
+                if type(length) is not int or length < minimum:
+                    raise RuntimeError("SCHEMA_COLUMN_WIDTH_INVALID")
+            if connection.execute(text("SELECT COUNT(*) FROM gateway_event_outbox WHERE event_type IN ('connect','disconnect') AND (ticket_digest IS NULL OR browser_session_digest IS NULL)")).scalar_one():
+                raise RuntimeError("LEGACY_EVENT_IDENTITY_BLOCKER")
+except Exception as exc:
+    reason = str(exc)
+    if reason not in known_reasons:
+        reason = "SCHEMA_PREFLIGHT_UNAVAILABLE"
+    print(f"FE012_21_PREFLIGHT=FAIL REASON={reason}", file=sys.stderr)
+    raise SystemExit(1)
+PY
+  echo "FE012_21_PREFLIGHT=PASS MODE=$mode SCOPE=HOST_SCHEMA ROLE=$role"
+  exit 0
+fi
+
+[[ "${FE012_21_EVENT_CAPABILITIES:-}" == "v1,receipt,manual_hold" ]] \
+  || { echo "FE012_21_PREFLIGHT=FAIL REASON=CONTRACT_CAPABILITY_MISMATCH" >&2; exit 1; }
+if [[ "$mode" == "FORWARD_MIGRATION" ]]; then
+  alembic upgrade head
+fi
+
+python - <<'PY'
+import os
+import sys
+
+try:
+    from pathlib import Path
+    from sqlalchemy import create_engine, inspect, text
+except Exception:
+    print("FE012_21_PREFLIGHT=FAIL REASON=SCHEMA_VALIDATOR_UNAVAILABLE", file=sys.stderr)
+    raise SystemExit(1)
+
+known_reasons = {
+    "DATABASE_URL_MISSING",
+    "TABLE_REMOTE_SESSIONS_MISSING",
+    "TABLE_GUACAMOLE_EVENT_RECEIPTS_MISSING",
+    "TABLE_GATEWAY_EVENT_OUTBOX_MISSING",
+    "COLUMNS_REMOTE_SESSIONS_MISSING",
+    "COLUMNS_GUACAMOLE_EVENT_RECEIPTS_MISSING",
+    "COLUMNS_GATEWAY_EVENT_OUTBOX_MISSING",
+    "SCHEMA_INDEX_INVALID",
+    "SCHEMA_COLUMN_WIDTH_INVALID",
+    "ALEMBIC_HEAD_MISMATCH",
+    "REVOKE_STATE_UNKNOWN",
+    "LEGACY_IDENTITY_BLOCKER",
+    "LEGACY_RELEASING_FENCE_BLOCKER",
+    "LEGACY_EVENT_IDENTITY_BLOCKER",
+}
+
+
+def _schema_indexes(inspector, table):
+    definitions = {}
+    for item in inspector.get_indexes(table):
+        name = item.get("name")
+        if name:
+            definitions.setdefault(name, []).append(
+                (item.get("unique"), list(item.get("column_names") or []))
+            )
+    try:
+        constraints = inspector.get_unique_constraints(table)
+    except (AttributeError, NotImplementedError):
+        constraints = []
+    for item in constraints:
+        name = item.get("name")
+        if name:
+            columns = item.get("column_names", item.get("constrained_columns"))
+            definitions.setdefault(name, []).append((True, list(columns or [])))
+    return definitions
+
+
+def _matches_unique(value, expected):
+    return value is expected or (type(value) is int and value == int(expected))
+
+
+def _require_index(inspector, table, name, columns, unique):
+    definitions = _schema_indexes(inspector, table).get(name, [])
+    if not definitions or any(
+        list(actual_columns) != columns or not _matches_unique(actual_unique, unique)
+        for actual_unique, actual_columns in definitions
+    ):
+        raise RuntimeError("SCHEMA_INDEX_INVALID")
+
+
+try:
+    url = os.environ.get("APP_DATABASE_URL") or os.environ.get("GATEWAY_DATABASE_URL")
+    if not url:
+        raise RuntimeError("DATABASE_URL_MISSING")
+    engine = create_engine(url, pool_pre_ping=True)
+    is_gateway = "GATEWAY_DATABASE_URL" in os.environ and "APP_DATABASE_URL" not in os.environ
+    expected_revision = "0003_fe01221_event_contract" if is_gateway else "20260913_0023"
+    required = (
+        {
+            "gateway_event_outbox": {
+                "ticket_digest",
+                "browser_session_digest",
+                "last_error_code",
+                "last_error_http_status",
+            }
+        }
+        if is_gateway
+        else {
+            "remote_sessions": {
+                "connect_event_id",
+                "disconnect_event_id",
+                "connection_id",
+                "launch_reference",
+                "ticket_digest",
+                "browser_session_digest",
+                "release_generation",
+                "release_binding_fingerprint",
+            },
+            "guacamole_event_receipts": {
+                "event_id",
+                "event_type",
+                "lease_id",
+                "launch_reference",
+                "connection_id",
+                "guacamole_session_id",
+                "ticket_digest",
+                "browser_session_digest",
+                "canonicalization_version",
+                "payload_sha256",
+                "status",
+                "result_http_status",
+                "result_code",
+                "remote_session_id",
+                "accepted_release_generation",
+                "witness_recorded_at",
+                "created_at",
+                "committed_at",
+            },
+        }
+    )
+    with engine.begin() as conn:
+        inspector = inspect(conn)
+        for table, columns in required.items():
+            if not inspector.has_table(table):
+                raise RuntimeError(f"TABLE_{table.upper()}_MISSING")
+            if not columns <= {item["name"] for item in inspector.get_columns(table)}:
+                raise RuntimeError(f"COLUMNS_{table.upper()}_MISSING")
+        if conn.execute(text("SELECT version_num FROM alembic_version")).scalar() != expected_revision:
+            raise RuntimeError("ALEMBIC_HEAD_MISMATCH")
+        if not is_gateway:
+            _require_index(
+                inspector,
+                "remote_sessions",
+                "uq_remote_sessions_connect_event_id",
+                ["connect_event_id"],
+                True,
+            )
+            _require_index(
+                inspector,
+                "remote_sessions",
+                "uq_remote_sessions_disconnect_event_id",
+                ["disconnect_event_id"],
+                True,
+            )
+            _require_index(
+                inspector,
+                "remote_sessions",
+                "ix_remote_sessions_remote_event_identity",
+                ["lease_id", "launch_reference"],
+                False,
+            )
+            _require_index(
+                inspector,
+                "guacamole_event_receipts",
+                "uq_guacamole_event_receipts_semantic",
+                ["event_type", "lease_id", "launch_reference", "guacamole_session_id"],
+                True,
+            )
+            _require_index(
+                inspector,
+                "guacamole_event_receipts",
+                "ix_guacamole_event_receipts_terminal",
+                ["event_type", "status", "committed_at"],
+                False,
+            )
+            if conn.execute(text("SELECT COUNT(*) FROM guacamole_revoke_outbox WHERE status IN ('UNKNOWN','MANUAL_HOLD')")).scalar_one():
+                raise RuntimeError("REVOKE_STATE_UNKNOWN")
+            if conn.execute(text("SELECT COUNT(*) FROM remote_sessions WHERE disconnected_at IS NULL AND (connect_event_id IS NULL OR connection_id IS NULL OR launch_reference IS NULL OR ticket_digest IS NULL OR browser_session_digest IS NULL)")).scalar_one():
+                raise RuntimeError("LEGACY_IDENTITY_BLOCKER")
+            if conn.execute(text("SELECT COUNT(*) FROM workspace_leases WHERE status = 'RELEASING' AND (release_generation IS NULL OR release_binding_fingerprint IS NULL)")).scalar_one():
+                raise RuntimeError("LEGACY_RELEASING_FENCE_BLOCKER")
+        else:
+            gateway_columns = {
+                item["name"]: item
+                for item in inspector.get_columns("gateway_event_outbox")
+            }
+            for name, minimum in (("status", 16), ("last_error_class", 64)):
+                length = getattr(gateway_columns.get(name, {}).get("type"), "length", None)
+                if type(length) is not int or length < minimum:
+                    raise RuntimeError("SCHEMA_COLUMN_WIDTH_INVALID")
+            if conn.execute(text("SELECT COUNT(*) FROM gateway_event_outbox WHERE event_type IN ('connect','disconnect') AND (ticket_digest IS NULL OR browser_session_digest IS NULL)")).scalar_one():
+                raise RuntimeError("LEGACY_EVENT_IDENTITY_BLOCKER")
+except Exception as exc:
+    reason = str(exc)
+    if reason not in known_reasons:
+        reason = "SCHEMA_PREFLIGHT_UNAVAILABLE"
+    print(f"FE012_21_PREFLIGHT=FAIL REASON={reason}", file=sys.stderr)
+    raise SystemExit(1)
+
+marker = Path(os.environ.get("FE012_21_PREFLIGHT_MARKER", "/run/remote-ops/fe012-21-schema.ready"))
+marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+marker.write_text("FE012_21_SCHEMA_READY_V1\n", encoding="ascii")
+print(f"FE012_21_PREFLIGHT=PASS MODE={os.environ.get('FE012_21_PREFLIGHT_MODE', 'SERVICE')}")
+PY
