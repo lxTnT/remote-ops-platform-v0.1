@@ -152,3 +152,82 @@ def test_canonical_hash_matches_frozen_contract_fixture(event_type, event_id, ex
         disconnect_reason=None,
     )
     assert digest == expected
+
+
+@pytest.mark.parametrize(
+    "branch", ["connect_normal", "connect_releasing", "disconnect_normal", "disconnect_delayed"]
+)
+@pytest.mark.parametrize("advance_current", [False, True])
+def test_first_event_response_preserves_accepted_generation(
+    guacamole_db, monkeypatch, branch, advance_current
+):
+    from app.core.config import Settings
+    from app.db.models import WorkspaceLease
+    from app.guacamole import service
+    from app.tasks.guacamole_revoke import run_revoke_once
+
+    _, _, admin, environment, instance = _seed(guacamole_db)
+    with _app(
+        guacamole_db, user=admin, provider=FakeGuacamoleProvider(), event_authorized=True
+    ) as client:
+        lease = _acquire(client, environment.id)
+        lease_id = UUID(lease["id"])
+        launch = _launch(client, str(lease_id)).json()
+
+        def payload(kind):
+            return _v1_event_payload(
+                launch=launch,
+                connection_id=instance.guacamole_connection_id,
+                session_id="generation-witness",
+                event_type=kind,
+            )
+
+        if branch == "disconnect_normal":
+            result = client.post("/api/v1/guacamole/events/connect", json=payload("CONNECT"))
+            assert result.status_code == 200, result.text
+        if branch != "connect_normal":
+            result = client.post(
+                f"/api/v1/leases/{lease_id}/force-release",
+                json={"reason": "synthetic generation regression", "confirmed": True},
+            )
+            assert result.status_code == 200, result.text
+            with guacamole_db() as session:
+                run_revoke_once(
+                    session,
+                    FakeGuacamoleProvider(),
+                    settings=Settings(database_url="sqlite:///ignored"),
+                )
+        with guacamole_db() as session:
+            accepted = session.get(WorkspaceLease, lease_id).release_generation
+        # Completion seams keep the real event path and receipt writes, but model
+        # a later generation without adding a production state-machine transition.
+        if advance_current and branch != "connect_releasing":
+            name = "mark_in_use" if branch == "connect_normal" else "complete_release"
+            original = getattr(service, name)
+
+            def advance(session, *args, **kwargs):
+                result = original(session, *args, **kwargs)
+                result.release_generation = (accepted or 0) + 7
+                session.commit()
+                return result
+
+            monkeypatch.setattr(service, name, advance)
+        event_type = "CONNECT" if branch.startswith("connect") else "DISCONNECT"
+        body = payload(event_type)
+        response = client.post(f"/api/v1/guacamole/events/{event_type.lower()}", json=body)
+        assert response.status_code == 200, response.text
+        with guacamole_db() as session:
+            receipt = session.scalar(
+                select(GuacamoleEventReceipt).where(
+                    GuacamoleEventReceipt.event_id == UUID(body["event_id"])
+                )
+            )
+            current = session.get(WorkspaceLease, lease_id).release_generation
+            assert receipt.accepted_release_generation == accepted
+        assert response.json()["accepted_release_generation"] == accepted
+        assert response.json()["current_release_generation"] == current
+        replay = client.post(f"/api/v1/guacamole/events/{event_type.lower()}", json=body)
+        assert replay.status_code == 200, replay.text
+        assert replay.json()["replayed"] is True
+        assert replay.json()["accepted_release_generation"] == accepted
+        assert replay.json()["current_release_generation"] == current

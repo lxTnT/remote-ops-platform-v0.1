@@ -1599,6 +1599,7 @@ def record_connect_event(
             raise AppError(
                 "GUACAMOLE_SESSION_CONFLICT", "Guacamole session conflicts", 409
             ) from exc
+        accepted_release_generation = lease.release_generation if v1 else None
         if v1:
             assert event_id is not None
             assert ticket_digest is not None
@@ -1617,7 +1618,7 @@ def record_connect_event(
                 payload_sha256=payload_sha256,
                 result_code="GUACAMOLE_CONNECT_RECORDED",
                 remote_session_id=remote_session.id,
-                accepted_release_generation=lease.release_generation,
+                accepted_release_generation=accepted_release_generation,
             )
         _audit(
             session,
@@ -1630,9 +1631,21 @@ def record_connect_event(
         )
         if lease.status == WorkspaceLeaseStatus.RELEASING:
             session.commit()
-            return GuacamoleEventResult(lease=lease, intent=intent, remote_session=remote_session)
+            return GuacamoleEventResult(
+                lease=lease,
+                intent=intent,
+                remote_session=remote_session,
+                accepted_release_generation=accepted_release_generation,
+                current_release_generation=lease.release_generation if v1 else None,
+            )
         marked = mark_in_use(session, lease.id, actor_user_id=actor_user_id)
-        return GuacamoleEventResult(lease=marked, intent=intent, remote_session=remote_session)
+        return GuacamoleEventResult(
+            lease=marked,
+            intent=intent,
+            remote_session=remote_session,
+            accepted_release_generation=accepted_release_generation,
+            current_release_generation=marked.release_generation if v1 else None,
+        )
     except AppError as error:
         _record_failure(
             session,
@@ -2013,6 +2026,7 @@ def record_disconnect_event(
             )
             session.add(remote_session)
             session.flush()
+            accepted_release_generation = lease.release_generation if v1 else None
             if v1:
                 assert event_id is not None
                 assert connection_id is not None
@@ -2033,7 +2047,7 @@ def record_disconnect_event(
                     payload_sha256=payload_sha256,
                     result_code="GUACAMOLE_DISCONNECT_RECORDED",
                     remote_session_id=remote_session.id,
-                    accepted_release_generation=lease.release_generation,
+                    accepted_release_generation=accepted_release_generation,
                     witness_recorded_at=now,
                 )
             _audit(
@@ -2062,7 +2076,12 @@ def record_disconnect_event(
             else:
                 session.commit()
                 completed = lease
-            return GuacamoleDisconnectResult(lease=completed, remote_session=remote_session)
+            return GuacamoleDisconnectResult(
+                lease=completed,
+                remote_session=remote_session,
+                accepted_release_generation=accepted_release_generation,
+                current_release_generation=completed.release_generation if v1 else None,
+            )
         if remote_session.lease_id != lease_id:
             raise AppError("REMOTE_SESSION_NOT_FOUND", "Remote session not found", 404)
         actor_user_id = lease.user_id
@@ -2127,6 +2146,7 @@ def record_disconnect_event(
             WorkspaceLeaseStatus.RELEASING,
         }:
             raise AppError("LEASE_NOT_ACTIVE", "Lease is no longer active", 409)
+        accepted_release_generation = lease.release_generation if v1 else None
         remote_session.disconnected_at = _now()
         remote_session.disconnect_reason = (
             disconnect_reason if v1 else _normalize_disconnect_reason(disconnect_reason)
@@ -2161,7 +2181,7 @@ def record_disconnect_event(
                 payload_sha256=payload_sha256,
                 result_code="GUACAMOLE_DISCONNECT_RECORDED",
                 remote_session_id=remote_session.id,
-                accepted_release_generation=lease.release_generation,
+                accepted_release_generation=accepted_release_generation,
                 witness_recorded_at=remote_session.disconnected_at,
             )
         _audit(
@@ -2215,7 +2235,12 @@ def record_disconnect_event(
         else:
             session.commit()
             completed = lease
-        return GuacamoleDisconnectResult(lease=completed, remote_session=remote_session)
+        return GuacamoleDisconnectResult(
+            lease=completed,
+            remote_session=remote_session,
+            accepted_release_generation=accepted_release_generation,
+            current_release_generation=completed.release_generation if v1 else None,
+        )
     except AppError as error:
         _record_failure(
             session,
