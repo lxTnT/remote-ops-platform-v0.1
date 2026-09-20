@@ -362,6 +362,41 @@ def test_old_binding_completion_preserves_newer_successful_sample(
     )
 
 
+def test_completion_rejects_direct_binding_change_and_keeps_claim(
+    audit_session: Session,
+) -> None:
+    instance = _instance()
+    now = datetime(2026, 9, 12, 12, 0, 0)
+    ticket = reserve_locked_observation(
+        instance,
+        now=now,
+        timeout_seconds=8.0,
+        trigger="BACKGROUND",
+        monotonic_start=100.0,
+        provider_identity="provider-one",
+    )
+    instance.proxmox_vm_id = 22
+    result = complete_locked_observation(
+        audit_session,
+        instance,
+        ticket,
+        failure_reason="timeout",
+        received_at=now + timedelta(seconds=1),
+        monotonic_now=101.0,
+        current_provider_identity="provider-one",
+    )
+
+    assert result.accepted is False
+    assert result.reason == "SUPERSEDED"
+    assert instance.proxmox_refresh_claim_hash == ticket.claim_hash
+    _assert_discarded_audit(
+        audit_session,
+        instance.id,
+        generation=ticket.generation,
+        reason="SUPERSEDED",
+    )
+
+
 @pytest.mark.parametrize("current_identity", [None, "provider-two"])
 def test_completion_rejects_missing_or_changed_provider_identity(
     current_identity: str | None,
