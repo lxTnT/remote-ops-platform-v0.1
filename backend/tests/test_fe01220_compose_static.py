@@ -202,3 +202,38 @@ def test_refresh_worker_template_and_validator_static_seam() -> None:
         "--health",
     ):
         assert contract in seam
+
+
+def _service_block(text: str, name: str) -> str:
+    match = re.search(
+        rf"(?ms)^  {re.escape(name)}:\s*$\n(.*?)(?=^  [A-Za-z0-9_-]+:\s*$|\Z)",
+        text,
+    )
+    assert match is not None, f"missing Compose service {name}"
+    return match.group(1)
+
+
+def test_admin_cli_uses_api_image_and_only_backend_database() -> None:
+    compose = COMPOSE.read_text(encoding="utf-8")
+    api = _service_block(compose, "api")
+    admin = _service_block(compose, "admin-cli")
+    image_setting = "image: " + "$" + "{API_IMAGE:?set API_IMAGE}"
+
+    assert re.search(rf"(?m)^    {re.escape(image_setting)}\s*$", api)
+    assert re.search(rf"(?m)^    {re.escape(image_setting)}\s*$", admin)
+    assert 'profiles: ["admin"]' in admin
+    assert "secrets: [app_db_password]" in admin
+    assert "networks: [app-db]" in admin
+    assert "depends_on:" in admin and "app-mysql: {condition: service_healthy}" in admin
+    assert "proxmox_api_token" not in admin
+    assert "proxmox_ca_bundle.crt" not in admin
+    assert "gateway-db" not in admin
+    assert "gateway-migrate" not in admin
+    assert "/var/run/docker.sock" not in admin
+
+
+def test_admin_cli_does_not_depend_on_gateway_startup() -> None:
+    admin = _service_block(COMPOSE.read_text(encoding="utf-8"), "admin-cli")
+    assert "gateway-db" not in admin
+    assert "gateway-migrate" not in admin
+    assert "gateway:" not in admin

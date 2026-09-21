@@ -476,6 +476,41 @@ foreach ($secretName in @('gateway_key','control_key','event_key')) {
 $ubuntuDeployScript = Get-Content -Raw -LiteralPath (Join-Path $deployDir 'scripts\ubuntu-deploy.sh')
 if ($ubuntuDeployScript -notmatch '--project-name "\$project_name"') { Fail 'ubuntu deploy script must pin the Compose project name' }
 if ($ubuntuDeployScript -notmatch 'p2-003e-precheck') { Fail 'ubuntu deploy script must expose the P2-003E precheck action' }
+$refreshControlWrapperPath = Join-Path $deployDir 'scripts\proxmox-refresh-control.sh'
+if (-not (Test-Path -LiteralPath $refreshControlWrapperPath -PathType Leaf)) { Fail 'root-only Proxmox refresh control wrapper is missing' }
+$refreshControlWrapper = Get-Content -Raw -LiteralPath $refreshControlWrapperPath
+foreach ($controlContract in @(
+    'proxmox-refresh-control-attestation-v2',
+    'REMOTE_OPS_CONTROL_INPUT_FINGERPRINT',
+    'REMOTE_OPS_CONTROL_PREFLIGHT_WORKER_ID',
+    'FLOCK ADVISORY WRITE',
+    'stat.S_ISVTX',
+    '/run/lock/remote-ops-p2-003-proxmox-refresh-control.lock',
+    '/var/lib/remote-ops',
+    'residual_present = marker in {"PRESENT", "MALFORMED"}',
+    'if residual_present and action != "status":',
+    'os.replace(temporary, gate_file)',
+    'CONTROL_COMMIT_UNKNOWN',
+    'DRAIN_OWNER_ATTESTATION',
+    'DISABLE_DRAIN_CONFIRMED'
+)) {
+    if ($refreshControlWrapper -notmatch [regex]::Escape($controlContract)) { Fail "Proxmox refresh control contract is missing: $controlContract" }
+}
+if ($refreshControlWrapper -match 'chmod 700 /run/lock|chown root:root /run/lock') { Fail 'Proxmox refresh control must not rewrite lock-parent permissions' }
+foreach ($deployGuardContract in @(
+    'REMOTE_OPS_DEPLOY_INVOCATION_ID',
+    'REMOTE_OPS_DEPLOY_DEADLINE_NS',
+    'FLOCK ADVISORY WRITE',
+    'stat.S_ISVTX',
+    '[[ -f "$DEPLOY_LOCK_PATH" && ! -L "$DEPLOY_LOCK_PATH" ]]',
+    'run_bounded 300 docker load',
+    'run_bounded 180 docker compose',
+    'run_bounded 1800 bash',
+    'deploy_guard_update "ROLLBACK_STARTED"',
+    'pass_fds'
+)) {
+    if ($ubuntuDeployScript -notmatch [regex]::Escape($deployGuardContract)) { Fail "Ubuntu deployment guard contract is missing: $deployGuardContract" }
+}
 if ($ubuntuDeployScript -notmatch '\[\[ ! -t 0 \|\| ! -t 1 \]\]') { Fail 'bootstrap-admin must fail closed without real stdin/stdout TTYs' }
 if ($ubuntuDeployScript -notmatch '--profile admin run --rm --interactive --tty admin-cli') { Fail 'bootstrap-admin must explicitly allocate interactive Compose TTY' }
 if ($ubuntuDeployScript -match '(?im)(--password|\bPASSWORD\s*=)') { Fail 'bootstrap host script must not accept a password through CLI or environment' }

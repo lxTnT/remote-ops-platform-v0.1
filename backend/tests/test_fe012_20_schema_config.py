@@ -6,6 +6,7 @@ import pytest
 from alembic.config import Config
 from pydantic import ValidationError
 from sqlalchemy import create_engine, inspect
+from sqlalchemy.orm import Session
 
 from alembic import command
 from app.core.config import (
@@ -14,6 +15,7 @@ from app.core.config import (
     get_settings,
 )
 from app.db.models import ProxmoxRefreshControl, WorkspaceInstance
+from app.proxmox.control import require_schema_0023
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -97,6 +99,10 @@ def test_fe012_20_migration_creates_control_and_observation_columns(tmp_path, mo
     engine = create_engine(database_url)
     try:
         inspector = inspect(engine)
+        with engine.connect() as connection:
+            assert connection.exec_driver_sql(
+                "SELECT version_num FROM alembic_version"
+            ).scalar_one() == "20260913_0023"
         assert "proxmox_refresh_control" in inspector.get_table_names()
         instance_columns = {
             column["name"] for column in inspector.get_columns("workspace_instances")
@@ -117,6 +123,8 @@ def test_fe012_20_migration_creates_control_and_observation_columns(tmp_path, mo
             "pending_binding_hash",
             "pending_deadline",
         } <= control_columns
+        with Session(engine) as session:
+            require_schema_0023(session)
     finally:
         engine.dispose()
 

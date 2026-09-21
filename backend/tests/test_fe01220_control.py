@@ -1,0 +1,657 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import threading
+import uuid
+from datetime import timedelta
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from sqlalchemy import create_engine, inspect, select, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session, sessionmaker
+
+from alembic import command
+from app.db.base import Base
+from app.db.models import (
+    AuditLog,
+    GuacamoleLaunchIntent,
+    GuacamoleLaunchIntentStatus,
+    GuacamoleRevokeOutbox,
+    ProxmoxRefreshControl,
+    WorkspaceLease,
+    WorkspaceLeaseStatus,
+    utcnow,
+)
+from app.proxmox import control as control_module
+from app.proxmox.control import (
+    CONTROL_AUDIT_ACTION,
+    CONTROL_OBJECT_TYPE,
+    ControlError,
+    ControlRequest,
+    canonical_request_hash,
+    execute,
+    request_from_environment,
+    status,
+)
+from app.tasks.proxmox_refresh_scheduler import _settle_only_settings, run_refresh_tick
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _request(
+    action: str,
+    *,
+    operation_id: str | None = None,
+    worker: str = "a" * 64,
+    worker_state: str = "ENABLED",
+) -> ControlRequest:
+    reason = "ACTIVATION_BEGIN" if action == "enable" else "WINDOW_END"
+    request = ControlRequest(
+        action=action,
+        reason=reason,
+        operation_id=operation_id or str(uuid.uuid4()),
+        request_hash="",
+        source_commit="b" * 40,
+        api_image_digest="sha256:" + "c" * 64,
+        worker_container_id=worker,
+        worker_env_state=worker_state,
+        requested_enabled=action == "enable",
+    )
+    return ControlRequest(
+        **{
+            **request.__dict__,
+            "request_hash": canonical_request_hash(request.canonical_fields()),
+        }
+    )
+
+
+def _proof_request(
+    request: ControlRequest,
+    *,
+    phase: str = "APPLY",
+    preflight_ok: bool | None = None,
+    preflight_worker_id: str = "NONE",
+) -> ControlRequest:
+    return ControlRequest(
+        **{
+            **request.__dict__,
+            "phase": phase,
+            "invocation_id": request.operation_id,
+            "input_fingerprint": "d" * 64,
+            "preflight_ok": (
+                request.action == "enable" and phase == "APPLY"
+                if preflight_ok is None
+                else preflight_ok
+            ),
+            "preflight_worker_id": preflight_worker_id,
+        }
+    )
+
+
+def _session() -> tuple[Session, object]:
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    session = Session(engine, expire_on_commit=False)
+    session.add(ProxmoxRefreshControl(id=1, enabled=False))
+    session.commit()
+    return session, engine
+
+
+def _alembic_config(database_url: str) -> Config:
+    config = Config(str(ROOT / "backend" / "alembic.ini"))
+    config.set_main_option("sqlalchemy.url", database_url)
+    return config
+
+
+def test_request_hash_is_exact_sorted_utf8_json() -> None:
+    fields = {
+        "action": "enable",
+        "api_image_digest": "sha256:" + "c" * 64,
+        "hash_version": "proxmox-refresh-control-request-v1",
+        "reason": "ACTIVATION_BEGIN",
+        "requested_enabled": True,
+        "source_commit": "b" * 40,
+        "worker_container_id": "a" * 64,
+        "worker_env_state": "ENABLED",
+    }
+    canonical = json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    assert canonical_request_hash(fields) == hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def test_enable_disable_replay_and_conflict_are_audited() -> None:
+    session, engine = _session()
+    try:
+        enable = _request("enable")
+        assert execute(session, enable).code == "CONTROL_CHANGED"
+        assert execute(session, enable).code == "CONTROL_NOOP"
+        conflict = _request("enable", operation_id=enable.operation_id, worker="f" * 64)
+        assert execute(session, conflict).code == "CONTROL_REQUEST_CONFLICT"
+        disable = _request("disable")
+        assert execute(session, disable).code == "CONTROL_CHANGED"
+        current = session.scalar(select(ProxmoxRefreshControl).where(ProxmoxRefreshControl.id == 1))
+        assert current is not None and current.enabled is False
+        audits = list(
+            session.scalars(
+                select(AuditLog).where(
+                    AuditLog.action == CONTROL_AUDIT_ACTION,
+                    AuditLog.object_type == CONTROL_OBJECT_TYPE,
+                )
+            )
+        )
+        assert len(audits) == 4
+        assert all(a.actor_user_id is None and a.source_ip is None for a in audits)
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_enable_fails_closed_on_activity_but_disable_preserves_pending_tuple() -> None:
+    session, engine = _session()
+    try:
+        control = session.get(ProxmoxRefreshControl, 1)
+        assert control is not None
+        control.pending_generation = 4
+        control.pending_instance_id = uuid.uuid4()
+        control.pending_owner_hash = "d" * 64
+        control.pending_binding_revision = 7
+        control.pending_binding_hash = "e" * 64
+        control.pending_deadline = utcnow() + timedelta(seconds=30)
+        session.commit()
+        assert execute(session, _request("enable")).code == "CONTROL_REJECTED"
+        assert execute(session, _request("disable")).code == "CONTROL_NOOP"
+        preserved = session.get(ProxmoxRefreshControl, 1)
+        assert preserved is not None
+        assert preserved.pending_generation == 4
+        assert preserved.pending_owner_hash == "d" * 64
+        assert preserved.enabled is False
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_enable_rejects_connected_launch_intent() -> None:
+    session, engine = _session()
+    try:
+        session.add(
+            GuacamoleLaunchIntent(
+                lease_id=uuid.uuid4(),
+                idempotency_key_hash="a" * 64,
+                request_fingerprint="b" * 64,
+                connection_id="synthetic-connection",
+                launch_reference="synthetic-connected-launch",
+                status=GuacamoleLaunchIntentStatus.CONNECTED,
+                expires_at=utcnow() + timedelta(minutes=5),
+            )
+        )
+        session.commit()
+        result = execute(session, _request("enable"))
+        assert result.code == "CONTROL_REJECTED"
+        control = session.get(ProxmoxRefreshControl, 1)
+        assert control is not None and control.enabled is False
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_historical_non_required_revoke_does_not_block_enable() -> None:
+    session, engine = _session()
+    try:
+        session.add(
+            GuacamoleRevokeOutbox(
+                lease_id=uuid.uuid4(),
+                launch_reference="synthetic-historical-revoke",
+                reason="HISTORICAL",
+                status="DEAD_LETTER",
+                required_for_release=False,
+                release_generation=None,
+            )
+        )
+        session.commit()
+        assert execute(session, _request("enable")).code == "CONTROL_CHANGED"
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_current_required_dead_letter_revoke_blocks_enable() -> None:
+    session, engine = _session()
+    try:
+        lease_id = uuid.uuid4()
+        started_at = utcnow()
+        session.add(
+            WorkspaceLease(
+                id=lease_id,
+                workspace_instance_id=uuid.uuid4(),
+                remote_environment_id=uuid.uuid4(),
+                user_id=uuid.uuid4(),
+                status=WorkspaceLeaseStatus.RELEASED,
+                started_at=started_at,
+                expected_end_at=started_at + timedelta(minutes=5),
+                release_generation=7,
+            )
+        )
+        session.add(
+            GuacamoleRevokeOutbox(
+                lease_id=lease_id,
+                launch_reference="synthetic-current-revoke",
+                reason="CURRENT",
+                status="DEAD_LETTER",
+                required_for_release=True,
+                release_generation=7,
+            )
+        )
+        session.commit()
+        assert execute(session, _request("enable")).code == "CONTROL_REJECTED"
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_environment_request_requires_wrapper_attestation(monkeypatch) -> None:
+    request = _proof_request(_request("enable"))
+    fields = {
+        "REMOTE_OPS_CONTROL_OPERATION_ID": request.operation_id,
+        "REMOTE_OPS_CONTROL_REQUEST_HASH": request.request_hash,
+        "REMOTE_OPS_CONTROL_SOURCE_COMMIT": request.source_commit,
+        "REMOTE_OPS_CONTROL_API_IMAGE_DIGEST": request.api_image_digest,
+        "REMOTE_OPS_CONTROL_WORKER_CONTAINER_ID": request.worker_container_id,
+        "REMOTE_OPS_CONTROL_WORKER_ENV_STATE": request.worker_env_state,
+        "REMOTE_OPS_CONTROL_PHASE": request.phase,
+        "REMOTE_OPS_CONTROL_INVOCATION_ID": request.invocation_id,
+        "REMOTE_OPS_CONTROL_INPUT_FINGERPRINT": request.input_fingerprint,
+        "REMOTE_OPS_CONTROL_PREFLIGHT_OK": str(request.preflight_ok).lower(),
+        "REMOTE_OPS_CONTROL_PREFLIGHT_WORKER_ID": request.preflight_worker_id,
+    }
+    for key, value in fields.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("REMOTE_OPS_CONTROL_ATTESTATION_PATH", raising=False)
+    with pytest.raises(ControlError, match="CONTROL_ATTESTATION") as error:
+            request_from_environment("enable", "ACTIVATION_BEGIN", expected_phase="APPLY")
+    assert error.value.code == "CONTROL_ATTESTATION_REQUIRED"
+
+
+def test_environment_request_accepts_matching_wrapper_attestation(tmp_path, monkeypatch) -> None:
+    request = _proof_request(_request("enable"))
+    fields = {
+        "REMOTE_OPS_CONTROL_OPERATION_ID": request.operation_id,
+        "REMOTE_OPS_CONTROL_REQUEST_HASH": request.request_hash,
+        "REMOTE_OPS_CONTROL_SOURCE_COMMIT": request.source_commit,
+        "REMOTE_OPS_CONTROL_API_IMAGE_DIGEST": request.api_image_digest,
+        "REMOTE_OPS_CONTROL_WORKER_CONTAINER_ID": request.worker_container_id,
+        "REMOTE_OPS_CONTROL_WORKER_ENV_STATE": request.worker_env_state,
+        "REMOTE_OPS_CONTROL_PHASE": request.phase,
+        "REMOTE_OPS_CONTROL_INVOCATION_ID": request.invocation_id,
+        "REMOTE_OPS_CONTROL_INPUT_FINGERPRINT": request.input_fingerprint,
+        "REMOTE_OPS_CONTROL_PREFLIGHT_OK": str(request.preflight_ok).lower(),
+        "REMOTE_OPS_CONTROL_PREFLIGHT_WORKER_ID": request.preflight_worker_id,
+    }
+    for key, value in fields.items():
+        monkeypatch.setenv(key, value)
+    attestation_path = tmp_path / "attestation"
+    lock_path = tmp_path / "control.lock"
+    lock_path.write_text("", encoding="utf-8")
+    lock_path.chmod(0o600)
+    monkeypatch.setattr(control_module, "CONTROL_ATTESTATION_PATH", str(attestation_path))
+    monkeypatch.setattr(control_module, "CONTROL_LOCK_PATH", str(lock_path))
+    lock_metadata = lock_path.stat()
+    payload = control_module._attestation_payload(
+        request, lock_inode=f"{lock_metadata.st_dev}:{lock_metadata.st_ino}"
+    )
+    payload["attestation_hash"] = control_module._attestation_hash(payload)
+    attestation_path.write_text(json.dumps(payload), encoding="utf-8")
+    attestation_path.chmod(0o600)
+    monkeypatch.setenv("REMOTE_OPS_CONTROL_ATTESTATION_PATH", str(attestation_path))
+    restored = request_from_environment(
+        "enable", "ACTIVATION_BEGIN", expected_phase="APPLY"
+    )
+    assert restored == request
+
+
+def test_v2_phase_binding_and_unknown_disable_identity_are_strict() -> None:
+    old_worker = "f" * 64
+    preflight = _proof_request(
+        _request("enable", worker=old_worker, worker_state="DISABLED"),
+        phase="PREFLIGHT",
+        preflight_ok=False,
+        preflight_worker_id=old_worker,
+    )
+    control_module.validate_request(preflight)
+    with pytest.raises(ControlError, match="CONTROL_ATTESTATION_INVALID"):
+        control_module.validate_request(
+            ControlRequest(
+                **{**preflight.__dict__, "invocation_id": str(uuid.uuid4())}
+            )
+        )
+    with pytest.raises(ControlError, match="CONTROL_ATTESTATION_INVALID"):
+        control_module.validate_request(
+            ControlRequest(
+                **{**preflight.__dict__, "input_fingerprint": "not-a-hash"}
+            )
+        )
+
+    unknown_disable = _proof_request(
+        _request("disable", worker="UNKNOWN", worker_state="UNKNOWN"),
+        preflight_ok=False,
+    )
+    control_module.validate_request(unknown_disable)
+    with pytest.raises(ControlError, match="CONTROL_PRECONDITION_CHANGED"):
+        control_module.validate_request(
+            _proof_request(
+                _request("enable", worker="UNKNOWN", worker_state="UNKNOWN")
+            )
+        )
+
+
+def test_disable_readback_ignores_malformed_tuple_and_drain_fails_closed() -> None:
+    session, engine = _session()
+    try:
+        control = session.get(ProxmoxRefreshControl, 1)
+        assert control is not None
+        control.owner_hash = "malformed"
+        control.pending_instance_id = uuid.uuid4()
+        control.pending_generation = 2
+        session.commit()
+
+        assert control_module.read_fence(session) is False
+        with pytest.raises(ControlError, match="CONTROL_STATE_UNAVAILABLE"):
+            status(session)
+        fence_state, drain_state = control_module.drain_snapshot(
+            session,
+            worker_container_id="NONE",
+            worker_env_state="STOPPED",
+        )
+        assert (fence_state, drain_state) == ("CONFIRMED_FALSE", "BLOCKED")
+
+        control = session.get(ProxmoxRefreshControl, 1)
+        assert control is not None
+        control.owner_hash = None
+        control.pending_instance_id = None
+        control.pending_generation = None
+        control.time_block = True
+        session.commit()
+        assert control_module.drain_snapshot(
+            session,
+            worker_container_id="UNKNOWN",
+            worker_env_state="UNKNOWN",
+        ) == ("CONFIRMED_FALSE", "BLOCKED")
+        assert control_module.drain_snapshot(
+            session,
+            worker_container_id="a" * 64,
+            worker_env_state="ENABLED",
+        ) == ("CONFIRMED_FALSE", "BLOCKED")
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_drain_fails_closed_on_non_boolean_control_bits(monkeypatch) -> None:
+    session, engine = _session()
+    try:
+        monkeypatch.setattr(
+            control_module,
+            "locked_control",
+            lambda _session: SimpleNamespace(enabled=None, time_block=False),
+        )
+        with pytest.raises(ControlError, match="CONTROL_STATE_UNAVAILABLE"):
+            control_module.drain_snapshot(
+                session,
+                worker_container_id="NONE",
+                worker_env_state="STOPPED",
+            )
+        assert execute(session, _request("disable")).code == "CONTROL_STATE_UNAVAILABLE"
+        with pytest.raises(ControlError, match="CONTROL_STATE_UNAVAILABLE"):
+            status(session, activation_preflight=True)
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_schema_check_requires_exact_backend_head_and_columns() -> None:
+    session, engine = _session()
+    try:
+        session.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"))
+        session.execute(
+            text("INSERT INTO alembic_version (version_num) VALUES ('20260913_0023')")
+        )
+        session.commit()
+        control_module.require_schema_0023(session)
+
+        session.execute(text("DELETE FROM alembic_version"))
+        session.execute(text("INSERT INTO alembic_version (version_num) VALUES ('later_head')"))
+        session.commit()
+        with pytest.raises(ControlError, match="CONTROL_SCHEMA_UNAVAILABLE"):
+            control_module.require_schema_0023(session)
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_drain_phase_cannot_write_control_or_audit() -> None:
+    session, engine = _session()
+    try:
+        before = list(session.scalars(select(AuditLog)))
+        result = execute(
+            session,
+            _proof_request(
+                _request("disable"),
+                phase="DRAIN",
+                preflight_ok=False,
+            ),
+        )
+        assert result.code == "CONTROL_ATTESTATION_INVALID"
+        control = session.get(ProxmoxRefreshControl, 1)
+        assert control is not None and control.enabled is False
+        assert list(session.scalars(select(AuditLog))) == before
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_status_is_redacted_and_control_module_has_no_pve_provider_path() -> None:
+    session, engine = _session()
+    try:
+        values = status(session).values
+        assert set(values) == {
+            "schema_ok",
+            "db_time_ok",
+            "enabled",
+            "time_block",
+            "owner_present",
+            "claim_active",
+            "pending_present",
+            "circuit_active",
+            "consecutive_failures",
+            "heartbeat_age_seconds",
+            "pending_deadline_age_seconds",
+            "last_control_result",
+            "last_control_reason",
+        }
+        assert all("hash" not in key and "uuid" not in key for key in values)
+    finally:
+        session.close()
+        engine.dispose()
+    control_text = (ROOT / "backend" / "app" / "proxmox" / "control.py").read_text(encoding="utf-8")
+    assert "HttpProxmoxProvider" not in control_text
+    assert "proxmox_api_token" not in control_text
+
+
+def test_settle_only_settings_and_tick_are_database_only(monkeypatch) -> None:
+    monkeypatch.setenv("APP_DATABASE_URL", "sqlite://")
+    monkeypatch.delenv("APP_PROXMOX_API_TOKEN", raising=False)
+    monkeypatch.delenv("APP_PROXMOX_CA_CERT_FILE", raising=False)
+    settings = _settle_only_settings()
+    assert not hasattr(settings, "proxmox_api_token")
+    assert not hasattr(settings, "proxmox_ca_cert_file")
+
+    session, engine = _session()
+    try:
+
+        class ExplodingProvider:
+            _settings = settings
+
+            def get_vm_status(self, *args, **kwargs):  # pragma: no cover - must never run
+                raise AssertionError("settle-only must not call PVE")
+
+        result = run_refresh_tick(
+            session,
+            ExplodingProvider(),
+            settings=settings,
+            owner="f" * 64,
+            settle_only=True,
+        )
+        assert result.mode == "SETTLED_ONLY"
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_commit_unknown_is_not_retried(monkeypatch) -> None:
+    session, engine = _session()
+    try:
+
+        def unknown_commit() -> None:
+            raise OperationalError("COMMIT_UNKNOWN", {}, RuntimeError("connection lost"))
+
+        monkeypatch.setattr(session, "commit", unknown_commit)
+        result = execute(session, _request("enable"))
+        assert result.code == "CONTROL_COMMIT_UNKNOWN"
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_non_sql_exception_after_commit_start_remains_unknown(monkeypatch) -> None:
+    session, engine = _session()
+    try:
+        def unknown_commit() -> None:
+            raise RuntimeError("commit transport failed")
+
+        original_rollback = session.rollback
+        rollback_calls = 0
+
+        def rollback_then_fail() -> None:
+            nonlocal rollback_calls
+            rollback_calls += 1
+            if rollback_calls == 1:
+                original_rollback()
+            else:
+                raise RuntimeError("rollback failed")
+
+        monkeypatch.setattr(session, "commit", unknown_commit)
+        monkeypatch.setattr(session, "rollback", rollback_then_fail)
+        result = execute(session, _request("enable"))
+        assert result.code == "CONTROL_COMMIT_UNKNOWN"
+    finally:
+        if "original_rollback" in locals():
+            monkeypatch.setattr(session, "rollback", original_rollback)
+        session.close()
+        engine.dispose()
+
+
+def test_precommit_database_error_is_state_unavailable(monkeypatch) -> None:
+    session, engine = _session()
+    try:
+
+        def failed_flush() -> None:
+            raise OperationalError("PRECOMMIT", {}, RuntimeError("query failed"))
+
+        monkeypatch.setattr(session, "flush", failed_flush)
+        result = execute(session, _request("enable"))
+        assert result.code == "CONTROL_STATE_UNAVAILABLE"
+    finally:
+        session.close()
+        engine.dispose()
+
+
+@pytest.fixture
+def mysql_control_factory(monkeypatch):
+    """Own and clean up one explicitly disposable, initially empty MySQL schema."""
+
+    if os.name == "nt":
+        pytest.skip("MySQL 8.4 asset is a controlled Linux-only window")
+    if os.getenv("RUN_FE01220_MYSQL") != "1":
+        pytest.skip("RUN_FE01220_MYSQL=1 is required for the controlled window")
+    if os.getenv("FE01220_MYSQL_DISPOSABLE") != "1":
+        pytest.skip("FE01220_MYSQL_DISPOSABLE=1 is required for schema ownership")
+    raw = os.getenv("FE01220_MYSQL_URL")
+    if not raw:
+        pytest.skip("FE01220_MYSQL_URL is required for the controlled window")
+    url = make_url(raw)
+    assert url.get_backend_name() == "mysql"
+    assert re.fullmatch(r"fe01220_test_[a-z0-9_]+", url.database or "")
+    engine = create_engine(raw, isolation_level="READ COMMITTED", pool_pre_ping=True)
+    owned = False
+    try:
+        with engine.connect() as connection:
+            version = str(connection.exec_driver_sql("SELECT VERSION()").scalar_one())
+            assert version.startswith("8.4.")
+            assert not inspect(connection).get_table_names()
+        config = _alembic_config(raw)
+        config.set_main_option("script_location", str(ROOT / "backend" / "alembic"))
+        assert ScriptDirectory.from_config(config).get_heads() == ["20260913_0023"]
+        owned = True
+        command.upgrade(config, "20260913_0023")
+        monkeypatch.setenv("APP_DATABASE_URL", raw)
+        yield sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
+    finally:
+        if owned:
+            Base.metadata.drop_all(engine)
+            with engine.begin() as connection:
+                connection.execute(text("DROP TABLE IF EXISTS alembic_version"))
+        engine.dispose()
+
+
+def test_mysql84_versioned_control_concurrency_asset(mysql_control_factory) -> None:
+    factory = mysql_control_factory
+    with factory() as setup:
+        setup.add(ProxmoxRefreshControl(id=1, enabled=False))
+        setup.commit()
+    barrier = threading.Barrier(2)
+    outcomes: list[str] = []
+    errors: list[str] = []
+
+    def worker() -> None:
+        try:
+            with factory() as session:
+                barrier.wait(timeout=20)
+                outcomes.append(execute(session, _request("enable")).code)
+        except BaseException as error:  # pragma: no cover - assertion below reports it
+            errors.append(repr(error))
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=20)
+    assert not any(thread.is_alive() for thread in threads)
+    assert not errors
+    assert sorted(outcomes) == ["CONTROL_ALREADY_ENABLED", "CONTROL_CHANGED"]
+
+    barrier = threading.Barrier(2)
+    outcomes = []
+    errors = []
+
+    def disable_worker() -> None:
+        try:
+            with factory() as session:
+                barrier.wait(timeout=20)
+                outcomes.append(execute(session, _request("disable")).code)
+        except BaseException as error:  # pragma: no cover - assertion below reports it
+            errors.append(repr(error))
+
+    threads = [threading.Thread(target=disable_worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=20)
+    assert not any(thread.is_alive() for thread in threads)
+    assert not errors
+    assert sorted(outcomes) == ["CONTROL_CHANGED", "CONTROL_NOOP"]

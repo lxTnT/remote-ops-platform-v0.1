@@ -20,6 +20,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
@@ -1354,6 +1355,28 @@ def health_status(
         return False
 
 
+def _settle_only_settings() -> Any:
+    """Load only DB and non-secret provider identity for controlled settlement."""
+
+    from pydantic import SecretStr
+
+    database_url = os.environ.get("APP_DATABASE_URL", "")
+    if not database_url:
+        raise ValueError("DATABASE_URL_REQUIRED")
+    return SimpleNamespace(
+        database_url=SecretStr(database_url),
+        proxmox_api_base_url=os.environ.get("APP_PROXMOX_API_BASE_URL") or None,
+        proxmox_background_refresh_enabled=False,
+        proxmox_background_refresh_concurrency=1,
+        proxmox_background_refresh_round_budget_seconds=12,
+        proxmox_background_refresh_interval_seconds=15,
+        proxmox_background_refresh_claim_lease_seconds=30,
+        proxmox_background_refresh_backoff_base_seconds=30,
+        proxmox_background_refresh_backoff_max_seconds=300,
+        proxmox_background_refresh_failure_jitter_ratio=0.2,
+    )
+
+
 def main() -> int:
     from sqlalchemy import create_engine, event
     from sqlalchemy.orm import sessionmaker
@@ -1377,7 +1400,11 @@ def main() -> int:
     if not args.health and not args.settle_only and stopping.wait(30):
         return 0
     try:
-        settings = get_proxmox_refresh_settings()
+        settings = (
+            _settle_only_settings()
+            if args.settle_only
+            else get_proxmox_refresh_settings()
+        )
         if _setting(settings, "concurrency") != 1:
             raise ValueError("BACKGROUND_CONCURRENCY_MUST_BE_ONE")
         if _setting(settings, "enabled") and sys.platform != "linux" and not args.settle_only:
