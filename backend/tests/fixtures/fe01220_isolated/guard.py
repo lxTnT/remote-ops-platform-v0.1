@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from sqlalchemy.engine import make_url
+
 FROZEN_SOURCE_SHA = "6c8b93742ebac97f3dd01ed4f1fea7b5cac965f4"
 PROOF_SCHEMA = "fe01220-r1-isolation-proof-v1"
 PROOF_PATH = "/proof/inspect.json"
@@ -29,6 +31,7 @@ FIXTURE_HASH_PATHS = frozenset(
         "backend/tests/fixtures/fe01220_isolated/__init__.py",
         "backend/tests/fixtures/fe01220_isolated/guard.py",
         "backend/tests/fixtures/fe01220_isolated/docker_adapter.py",
+        "backend/tests/fixtures/fe01220_isolated/profile_b_gate.py",
         "backend/tests/fixtures/fe01220_isolated/README.md",
         "backend/tests/test_fe01220_linux_entrypoints.py",
         "backend/tests/test_fe01220_mysql_recovery.py",
@@ -38,10 +41,49 @@ _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _NETWORK_ID = re.compile(r"^[0-9a-f]{12,64}$")
+_MYSQL_SCHEMA_PATTERNS = (
+    re.compile(r"^fe01220_test_r1_m1_[a-z0-9_]+$"),
+    re.compile(r"^fe01220_test_r1_m2_[a-z0-9_]+$"),
+    re.compile(r"^fe01220_test_r1_m3a_[a-z0-9_]+$"),
+    re.compile(r"^fe01220_test_r1_m3b_[a-z0-9_]+$"),
+    re.compile(r"^fe01220_test_r1_m3c_[a-z0-9_]+$"),
+    re.compile(r"^fe01220_test_r1_m3d_[a-z0-9_]+$"),
+    re.compile(r"^fe01220_test_r1_m3e_[a-z0-9_]+$"),
+    re.compile(r"^fe01220_test_r1_backend_preflight_[a-z0-9_]+$"),
+    re.compile(r"^fe01220_test_r1_gateway_preflight_[a-z0-9_]+$"),
+)
 _MOUNT_TARGETS = {
     SOURCE_PATH: True,
     PROOF_PATH.rsplit("/", 1)[0]: True,
     EVIDENCE_PATH: False,
+}
+PROFILE_B_MYSQL_ALIAS = "fe01220-mysql"
+PROFILE_B_MYSQL_PORT = 3306
+PROFILE_B_PEER_URLS = (
+    "FE01220_MYSQL_URL",
+    "FE01220_R1_MYSQL_URL_M2",
+    "FE01220_R1_MYSQL_URL_M3A",
+    "FE01220_R1_MYSQL_URL_M3B",
+    "FE01220_R1_MYSQL_URL_M3C",
+    "FE01220_R1_MYSQL_URL_M3D",
+    "FE01220_R1_MYSQL_URL_M3E",
+    "FE01220_R1_BACKEND_PREFLIGHT_URL",
+    "FE01220_R1_GATEWAY_PREFLIGHT_URL",
+)
+_PROFILE_B_SCHEMA_PATTERNS = {
+    "FE01220_MYSQL_URL": re.compile(r"^fe01220_test_r1_m1_[a-z0-9_]+$"),
+    "FE01220_R1_MYSQL_URL_M2": re.compile(r"^fe01220_test_r1_m2_[a-z0-9_]+$"),
+    "FE01220_R1_MYSQL_URL_M3A": re.compile(r"^fe01220_test_r1_m3a_[a-z0-9_]+$"),
+    "FE01220_R1_MYSQL_URL_M3B": re.compile(r"^fe01220_test_r1_m3b_[a-z0-9_]+$"),
+    "FE01220_R1_MYSQL_URL_M3C": re.compile(r"^fe01220_test_r1_m3c_[a-z0-9_]+$"),
+    "FE01220_R1_MYSQL_URL_M3D": re.compile(r"^fe01220_test_r1_m3d_[a-z0-9_]+$"),
+    "FE01220_R1_MYSQL_URL_M3E": re.compile(r"^fe01220_test_r1_m3e_[a-z0-9_]+$"),
+    "FE01220_R1_BACKEND_PREFLIGHT_URL": re.compile(
+        r"^fe01220_test_r1_backend_preflight_[a-z0-9_]+$"
+    ),
+    "FE01220_R1_GATEWAY_PREFLIGHT_URL": re.compile(
+        r"^fe01220_test_r1_gateway_preflight_[a-z0-9_]+$"
+    ),
 }
 
 
@@ -51,6 +93,63 @@ class IsolationGuardError(RuntimeError):
     def __init__(self, code: str):
         super().__init__(code)
         self.code = code
+
+
+def validate_profile_b_database_url(
+    environ: Mapping[str, str],
+    variable: str,
+    target: Mapping[str, object],
+) -> tuple[str, str]:
+    """Return only schema/user after exact Profile B target checks."""
+    pattern = _PROFILE_B_SCHEMA_PATTERNS.get(variable)
+    raw_url = environ.get(variable)
+    schemas = target.get("schemas")
+    if pattern is None:
+        raise IsolationGuardError("PROFILE_B_DATABASE_ROLE_UNKNOWN")
+    if not isinstance(raw_url, str) or not raw_url:
+        raise IsolationGuardError("PROFILE_B_DATABASE_URL_MISSING")
+    if not isinstance(schemas, list) or any(not isinstance(value, str) for value in schemas):
+        raise IsolationGuardError("PROFILE_B_MYSQL_SCHEMAS_INVALID")
+    try:
+        url = make_url(raw_url)
+    except Exception:
+        raise IsolationGuardError("PROFILE_B_DATABASE_URL_INVALID") from None
+    schema = url.database
+    if (
+        url.drivername != "mysql+pymysql"
+        or url.host != PROFILE_B_MYSQL_ALIAS
+        or url.host != target.get("alias")
+        or url.port != PROFILE_B_MYSQL_PORT
+        or url.port != target.get("port")
+        or not isinstance(schema, str)
+        or not pattern.fullmatch(schema)
+        or schema not in schemas
+        or not url.username
+        or not url.password
+        or dict(url.query) not in ({}, {"charset": "utf8mb4"})
+    ):
+        raise IsolationGuardError("PROFILE_B_DATABASE_URL_TARGET_MISMATCH")
+    return schema, url.username
+
+
+def validate_profile_b_database_urls(
+    environ: Mapping[str, str],
+    target: Mapping[str, object],
+) -> dict[str, tuple[str, str]]:
+    """Validate every Profile B peer URL before a caller opens any connection."""
+    results: dict[str, tuple[str, str]] = {}
+    schemas: set[str] = set()
+    usernames: set[str] = set()
+    for variable in PROFILE_B_PEER_URLS:
+        schema, username = validate_profile_b_database_url(environ, variable, target)
+        if schema in schemas or username in usernames:
+            raise IsolationGuardError("PROFILE_B_DATABASE_PEER_REUSED")
+        schemas.add(schema)
+        usernames.add(username)
+        results[variable] = (schema, username)
+    if schemas != set(target.get("schemas", [])):
+        raise IsolationGuardError("PROFILE_B_DATABASE_SCHEMA_ALLOWLIST_MISMATCH")
+    return results
 
 
 @dataclass(frozen=True)
@@ -89,6 +188,7 @@ def validate_proof_document(
         "networks",
         "published_ports",
         "mysql_refused_endpoint",
+        "mysql_target",
         "pid_mode",
         "init_enabled",
         "privileged",
@@ -165,6 +265,7 @@ def validate_proof_document(
             document.get("network_mode") != "none"
             or networks
             or document.get("mysql_refused_endpoint") is not None
+            or document.get("mysql_target") is not None
         ):
             raise IsolationGuardError("PROFILE_A_NETWORK_INVALID")
     else:
@@ -185,9 +286,51 @@ def validate_proof_document(
             or set(endpoint) != {"host", "port"}
             or endpoint.get("host") != "fe01220-refused"
             or type(endpoint.get("port")) is not int
-            or not 1 <= endpoint["port"] <= 65535
+            or endpoint.get("port") != 3306
         ):
             raise IsolationGuardError("PROFILE_B_ENDPOINT_INVALID")
+        target = document.get("mysql_target")
+        if (
+            not isinstance(target, dict)
+            or set(target)
+            != {
+                "container_id",
+                "image_id",
+                "image_digest",
+                "server_uuid",
+                "network_id",
+                "alias",
+                "port",
+                "run_id",
+                "schemas",
+            }
+            or not isinstance(target.get("container_id"), str)
+            or not _HEX64.fullmatch(target["container_id"])
+            or not isinstance(target.get("image_id"), str)
+            or not _SHA256.fullmatch(target["image_id"])
+            or not isinstance(target.get("image_digest"), str)
+            or not _SHA256.fullmatch(target["image_digest"])
+            or not isinstance(target.get("server_uuid"), str)
+            or not _UUID.fullmatch(target["server_uuid"])
+            or target.get("network_id") != network.get("id")
+            or target.get("alias") != "fe01220-mysql"
+            or type(target.get("port")) is not int
+            or target.get("port") != 3306
+            or target.get("run_id") != document.get("run_id")
+        ):
+            raise IsolationGuardError("PROFILE_B_MYSQL_TARGET_INVALID")
+        schemas = target.get("schemas")
+        if (
+            not isinstance(schemas, list)
+            or len(schemas) != len(_MYSQL_SCHEMA_PATTERNS)
+            or any(not isinstance(schema, str) for schema in schemas)
+            or schemas != sorted(set(schemas))
+            or any(
+                not any(pattern.fullmatch(schema) for pattern in _MYSQL_SCHEMA_PATTERNS)
+                for schema in schemas
+            )
+        ):
+            raise IsolationGuardError("PROFILE_B_MYSQL_SCHEMAS_INVALID")
 
     mounts = document.get("mounts")
     if not isinstance(mounts, list) or len(mounts) != len(_MOUNT_TARGETS):

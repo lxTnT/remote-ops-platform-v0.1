@@ -1,16 +1,18 @@
 """FE-012-20 R1 isolated Linux entrypoint assets.
 
-L1-L3 and one L4 fail-first node use unchanged production Bash/Python
+L1-L3 and the covered L4/L5 nodes use unchanged production Bash/Python
 entrypoints and a strict Docker command adapter. L2 executes the actual
 trusted-reader helper extracted from the frozen control wrapper. L3 is run in
 its own disposable Profile A container because the deliberately retained
-marker must survive until that container is destroyed. The broader L4 matrix
-and full L5 remain HARNESS_BLOCKED; L5 needs a complete stateful response
-matrix for ubuntu-validate and nested rollback.
+marker must survive until that container is destroyed. Profile B successful
+enable and the full L5 load/deploy/validate/nested-rollback matrix remain
+coverage gaps; this module does not present those omissions as environmental
+blockers or acceptance evidence.
 """
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import json
@@ -24,6 +26,8 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -48,12 +52,25 @@ ROOT = Path(__file__).resolve().parents[2]
 FIXTURE_ROOT = ROOT / "backend" / "tests" / "fixtures" / "fe01220_isolated"
 SOURCE_MANIFEST = FIXTURE_ROOT / "source_sha256.json"
 CONTROL_SOURCE_PATHS = (
+    "deploy/p2-003/Dockerfile.app",
+    "deploy/p2-003/Dockerfile.gateway",
     "deploy/p2-003/docker-compose.yml",
+    "deploy/p2-003/nginx/remote-ops-p2-003-http.conf.template",
+    "deploy/p2-003/scripts/app-entrypoint.sh",
+    "deploy/p2-003/scripts/bind-extension-jar.sh",
+    "deploy/p2-003/scripts/fe012-21-contract-preflight.sh",
+    "deploy/p2-003/scripts/gateway-entrypoint.sh",
+    "deploy/p2-003/scripts/guacamole-entrypoint.sh",
     "deploy/p2-003/scripts/proxmox-refresh-control.sh",
+    "deploy/p2-003/scripts/rollback.sh",
+    "deploy/p2-003/scripts/runtime-env.sh",
     "deploy/p2-003/scripts/ubuntu-deploy.sh",
     "deploy/p2-003/scripts/ubuntu-preflight.sh",
-    "deploy/p2-003/scripts/fe012-21-contract-preflight.sh",
-    "deploy/p2-003/scripts/runtime-env.sh",
+    "deploy/p2-003/scripts/ubuntu-validate.sh",
+    "deploy/p2-003/scripts/validate-browser-origin.py",
+    "deploy/p2-003/scripts/validate-extension-jar.sh",
+    "deploy/p2-003/scripts/validate-image-provenance.sh",
+    "deploy/p2-003/scripts/validate-nginx-browser.py",
 )
 CONTROL_IMAGE = "remote-ops/api:r1-isolated-test"
 CONTROL_IMAGE_ID = "sha256:" + "a" * 64
@@ -67,10 +84,24 @@ HEX64_PATTERN = r"[0-9a-f]{64}"
 
 def _example_proof(profile: str) -> dict[str, object]:
     container_id = "abcdef012345" + "0" * 52
+    run_id = "11111111-2222-4333-8444-555555555555"
+    schemas = sorted(
+        (
+            "fe01220_test_r1_m1_case",
+            "fe01220_test_r1_m2_case",
+            "fe01220_test_r1_m3a_case",
+            "fe01220_test_r1_m3b_case",
+            "fe01220_test_r1_m3c_case",
+            "fe01220_test_r1_m3d_case",
+            "fe01220_test_r1_m3e_case",
+            "fe01220_test_r1_backend_preflight_case",
+            "fe01220_test_r1_gateway_preflight_case",
+        )
+    )
     return {
         "schema": "fe01220-r1-isolation-proof-v1",
         "profile": profile,
-        "run_id": "11111111-2222-4333-8444-555555555555",
+        "run_id": run_id,
         "container_id": container_id,
         "hostname": container_id[:12],
         "image_id": "sha256:" + "a" * 64,
@@ -85,6 +116,21 @@ def _example_proof(profile: str) -> dict[str, object]:
         "published_ports": [],
         "mysql_refused_endpoint": (
             None if profile == "A" else {"host": "fe01220-refused", "port": 3306}
+        ),
+        "mysql_target": (
+            None
+            if profile == "A"
+            else {
+                "container_id": "1" * 64,
+                "image_id": "sha256:" + "2" * 64,
+                "image_digest": "sha256:" + "3" * 64,
+                "server_uuid": "11111111-2222-4333-8444-555555555556",
+                "network_id": "f" * 64,
+                "alias": "fe01220-mysql",
+                "port": 3306,
+                "run_id": run_id,
+                "schemas": schemas,
+            }
         ),
         "pid_mode": "private",
         "init_enabled": True,
@@ -294,7 +340,12 @@ def _admin_step(
     package_root: Path,
     kind: str,
     *,
+    action: str = "disable",
     mode: str = "",
+    phase: str | None = None,
+    previous: str = "NONE",
+    preflight_ok: bool = False,
+    reason: str = "WINDOW_END",
     barrier: dict[str, str] | None = None,
     stdout: str = "",
 ) -> dict[str, object]:
@@ -315,12 +366,11 @@ def _admin_step(
         _regex(r"org.opencontainers.image.invocation=" + UUID_PATTERN),
     ]
     if kind != "status":
-        phase = "DRAIN" if kind == "inspect" else "APPLY"
-        previous = "NONE"
-        preflight = "false"
+        phase = phase or ("DRAIN" if kind == "inspect" else "APPLY")
+        preflight = str(preflight_ok).lower()
         values = [
-            ("REMOTE_OPS_CONTROL_ACTION", "disable"),
-            ("REMOTE_OPS_CONTROL_REASON", "WINDOW_END"),
+            ("REMOTE_OPS_CONTROL_ACTION", action),
+            ("REMOTE_OPS_CONTROL_REASON", reason),
             ("REMOTE_OPS_CONTROL_OPERATION_ID", _regex(UUID_PATTERN)),
             ("REMOTE_OPS_CONTROL_REQUEST_HASH", _regex(HEX64_PATTERN)),
             ("REMOTE_OPS_CONTROL_SOURCE_COMMIT", FROZEN_SOURCE_SHA),
@@ -372,9 +422,9 @@ def _admin_step(
                 "-m",
                 "app.cli",
                 "proxmox-refresh-control",
-                "disable",
+                action,
                 "--reason",
-                "WINDOW_END",
+                reason,
             ]
         )
     step: dict[str, object] = {"argv": argv, "exit_code": 0, "stdout": stdout}
@@ -672,6 +722,7 @@ def _signal_exact_process(
     *,
     owned_process: subprocess.Popen[str] | None = None,
     timeout: float = 5,
+    after_signal: Callable[[int], None] | None = None,
 ) -> dict[str, object]:
     """Signal one recorded PID only after its start time still matches."""
     if signum not in {signal.SIGTERM, signal.SIGKILL}:
@@ -684,6 +735,11 @@ def _signal_exact_process(
         os.kill(pid, signum)
     except ProcessLookupError:
         return {"signal": signal.Signals(signum).name, "already_gone": True, "escalated": False}
+    if after_signal is not None:
+        try:
+            after_signal(signum)
+        except Exception:
+            pytest.fail("HARNESS_FAILURE: immediate post-signal evidence could not be written")
     outcome = _wait_process_quiescence(
         record,
         timeout=timeout,
@@ -704,6 +760,11 @@ def _signal_exact_process(
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
             return {"signal": "SIGTERM", "already_gone": False, "escalated": True}
+        if after_signal is not None:
+            try:
+                after_signal(signal.SIGKILL)
+            except Exception:
+                pytest.fail("HARNESS_FAILURE: immediate post-signal evidence could not be written")
         outcome = _wait_process_quiescence(
             record,
             timeout=timeout,
@@ -719,62 +780,339 @@ def _signal_exact_process(
     pytest.fail("HARNESS_FAILURE: exact registered process survived bounded cleanup")
 
 
+def _process_cleanup_plan(
+    registered: list[dict[str, object]],
+    current: list[dict[str, object]],
+    *,
+    root_pid: int,
+) -> tuple[
+    list[dict[str, object]],
+    list[dict[str, object]],
+    list[dict[str, object]],
+]:
+    """Keep all exact PID generations, and separate unknown/reused identities."""
+    registered_by_identity: dict[tuple[int, int], dict[str, object]] = {}
+    registered_starttimes: dict[int, set[int]] = {}
+    for row in registered:
+        pid, starttime = int(row["pid"]), int(row["starttime"])
+        registered_by_identity.setdefault((pid, starttime), row)
+        registered_starttimes.setdefault(pid, set()).add(starttime)
+    current_by_pid = {int(row["pid"]): row for row in current}
+    registered_identities = set(registered_by_identity)
+    unknown = [
+        row
+        for row in current
+        if (int(row["pid"]), int(row["starttime"])) not in registered_identities
+    ]
+    reused = [
+        row
+        for row in current
+        if int(row["pid"]) in registered_starttimes
+        and int(row["starttime"]) not in registered_starttimes[int(row["pid"])]
+    ]
+    ambiguous_pids = {
+        pid for pid, starttimes in registered_starttimes.items() if len(starttimes) > 1
+    }
+    reused.extend(row for row in current if int(row["pid"]) in ambiguous_pids)
+
+    signalable: list[dict[str, object]] = []
+    for (pid, starttime), row in registered_by_identity.items():
+        live = current_by_pid.get(pid)
+        if pid in ambiguous_pids or (live is not None and int(live["starttime"]) != starttime):
+            continue
+        signalable.append(row)
+
+    def depth(row: dict[str, object]) -> int:
+        current_row = current_by_pid.get(int(row["pid"]), row)
+        parent = int(current_row.get("ppid", -1))
+        seen = {int(row["pid"])}
+        result = 0
+        while parent in current_by_pid and parent not in seen:
+            seen.add(parent)
+            result += 1
+            parent = int(current_by_pid[parent].get("ppid", -1))
+        return result
+
+    signalable.sort(
+        key=lambda row: (
+            int(row["pid"]) == root_pid,
+            -depth(row),
+            int(row["pid"]),
+            int(row["starttime"]),
+        )
+    )
+    return signalable, unknown, reused
+
+
+def _process_snapshot(record: dict[str, object]) -> dict[str, object]:
+    pid = int(record["pid"])
+    expected_starttime = int(record["starttime"])
+    current = _read_proc_stat(pid)
+    snapshot: dict[str, object] = {
+        "pid": pid,
+        "expected_starttime": expected_starttime,
+    }
+    if current is None:
+        snapshot["state"] = "GONE"
+    elif int(current["starttime"]) != expected_starttime:
+        snapshot["state"] = "PID_REUSED"
+        snapshot["observed_starttime"] = int(current["starttime"])
+        snapshot["observed_state"] = current["state"]
+    else:
+        snapshot["state"] = "PRESENT"
+        snapshot["identity"] = {
+            key: current[key] for key in ("state", "ppid", "pgid", "sid", "starttime")
+        }
+    return snapshot
+
+
+def _process_generation_residuals(
+    registered: list[dict[str, object]],
+    observed_by_pid: dict[int, dict[str, int | str]],
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    remaining: list[dict[str, object]] = []
+    reused: list[dict[str, object]] = []
+    for row in registered:
+        pid = int(row["pid"])
+        observed = observed_by_pid.get(pid)
+        if observed is None:
+            continue
+        snapshot = {"pid": pid, **observed, "role": row.get("role")}
+        if int(observed["starttime"]) != int(row["starttime"]):
+            reused.append(snapshot)
+        else:
+            remaining.append(snapshot)
+    return remaining, reused
+
+
+def _has_process_cleanup_blockers(
+    *,
+    unknown: list[dict[str, object]],
+    reused: list[dict[str, object]],
+    remaining: list[dict[str, object]],
+    cleanup_errors: list[str],
+    scan_errors: list[str],
+) -> bool:
+    return bool(unknown or reused or remaining or cleanup_errors or scan_errors)
+
+
+def _collect_l3_observation(
+    registered: list[dict[str, object]],
+) -> dict[str, object]:
+    captured_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    try:
+        marker_bytes = GATE_PATH.read_bytes()
+    except FileNotFoundError:
+        marker = {"status": "MISSING", "raw_base64": None, "parsed": None}
+    except OSError as error:
+        marker = {
+            "status": "UNREADABLE",
+            "error_type": type(error).__name__,
+            "raw_base64": None,
+            "parsed": None,
+        }
+    else:
+        try:
+            parsed: object = json.loads(marker_bytes.decode("utf-8"))
+            marker = {
+                "status": "PRESENT",
+                "raw_base64": base64.b64encode(marker_bytes).decode("ascii"),
+                "parsed": parsed,
+            }
+        except (UnicodeError, json.JSONDecodeError) as error:
+            marker = {
+                "status": "MALFORMED",
+                "error_type": type(error).__name__,
+                "raw_base64": base64.b64encode(marker_bytes).decode("ascii"),
+                "parsed": None,
+            }
+    try:
+        locks: dict[str, object] = {"status": "READ", "holders": _lock_holders(LOCK_PATH)}
+    except OSError as error:
+        locks = {"status": "UNAVAILABLE", "error_type": type(error).__name__}
+    return {
+        "captured_at_utc": captured_at.replace("+00:00", "Z"),
+        "marker": marker,
+        "processes": [_process_snapshot(row) for row in registered],
+        "locks": locks,
+    }
+
+
+def _write_l3_immediate_observation(
+    context: IsolationContext,
+    target: str,
+    signum: int,
+    registered: list[dict[str, object]],
+) -> dict[str, object]:
+    document = _collect_l3_observation(registered)
+    name = f"fe01220-r1-l3-immediate-{target}-{signal.Signals(signum).name}-{context.run_id}.json"
+    path = context.evidence_dir / name
+    try:
+        with path.open("x", encoding="utf-8") as stream:
+            json.dump(document, stream, ensure_ascii=False, sort_keys=True, indent=2)
+            stream.write("\n")
+        path.chmod(0o600)
+    except OSError:
+        pytest.fail("HARNESS_FAILURE: immediate post-signal evidence could not be written")
+    document["evidence_path"] = str(path)
+    return document
+
+
+def _write_process_cleanup_blocker(
+    evidence_dir: Path,
+    *,
+    run_id: str,
+    case: str,
+    registered: list[dict[str, object]],
+    unknown: list[dict[str, object]],
+    reused: list[dict[str, object]],
+    remaining: list[dict[str, object]],
+    cleanup_errors: list[str],
+    scan_errors: list[str],
+) -> None:
+    path = evidence_dir / f"fe01220-r1-{case.lower()}-process-cleanup-blocker.json"
+
+    def identity_rows(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+        return [
+            {
+                key: row[key]
+                for key in ("role", "pid", "ppid", "pgid", "sid", "starttime", "state")
+                if key in row
+            }
+            for row in rows
+        ]
+
+    document = {
+        "schema": "fe01220-r1-process-cleanup-blocker-v1",
+        "run_id": run_id,
+        "case": case,
+        "registered_identities": identity_rows(registered),
+        "unknown_descendants": identity_rows(unknown),
+        "pid_reuse": identity_rows(reused),
+        "remaining_registered": identity_rows(remaining),
+        "cleanup_errors": cleanup_errors,
+        "scan_errors": scan_errors,
+        "unknown_processes_signaled": False,
+        "outer_exact_container_cleanup_required": True,
+    }
+    try:
+        with path.open("x", encoding="utf-8") as stream:
+            json.dump(document, stream, ensure_ascii=False, sort_keys=True, indent=2)
+            stream.write("\n")
+        path.chmod(0o600)
+    except OSError:
+        pytest.fail("HARNESS_FAILURE: process cleanup blocker evidence could not be written")
+
+
 def _cleanup_registered_processes(
     owner: subprocess.Popen[str],
     barrier: _SocketBarrier,
     registered: list[dict[str, object]],
+    *,
+    evidence_dir: Path,
+    run_id: str,
+    case: str,
 ) -> None:
-    """Release the test barrier, then clean only exact recorded descendants."""
+    """Release the barrier and clean every exact registered process generation."""
     barrier.release()
-    cleanup_failed = False
+    cleanup_errors: list[str] = []
+    scan_errors: list[str] = []
     try:
         current = _descendant_records(owner.pid)
     except OSError:
         current = []
-    by_role = {str(row["role"]): row for row in current}
-    for role in ("docker-adapter", "control-python", "bash"):
-        candidates = [row for row in registered if row.get("role") == role]
-        if role in by_role:
-            candidates.append(by_role[role])
-        seen: set[tuple[int, int]] = set()
-        for row in candidates:
-            key = (int(row["pid"]), int(row["starttime"]))
-            if key in seen:
-                continue
-            seen.add(key)
-            if _assert_registered_process_identity(row) is None:
-                continue
-            try:
-                _signal_exact_process(
-                    row,
-                    signal.SIGTERM,
-                    owned_process=owner if key[0] == owner.pid else None,
-                )
-            except pytest.fail.Exception:
-                cleanup_failed = True
+        scan_errors.append("INITIAL_DESCENDANT_SCAN_FAILED")
+    ordered, unknown, reused = _process_cleanup_plan(registered, current, root_pid=owner.pid)
+    for row in ordered:
+        identity = (int(row["pid"]), int(row["starttime"]))
+        try:
+            current_identity = _assert_registered_process_identity(row)
+        except pytest.fail.Exception:
+            cleanup_errors.append("PID_REUSED_OR_IDENTITY_CHANGED")
+            continue
+        if current_identity is None:
+            continue
+        try:
+            _signal_exact_process(
+                row,
+                signal.SIGTERM,
+                owned_process=owner if identity[0] == owner.pid else None,
+            )
+        except pytest.fail.Exception:
+            cleanup_errors.append("REGISTERED_PROCESS_DID_NOT_QUIESCE")
     if owner.poll() is None:
-        root = next((row for row in registered if row.get("role") == "bash"), None)
-        if root is not None:
+        root_matches = [row for row in registered if int(row["pid"]) == owner.pid]
+        if len(root_matches) == 1:
             try:
-                _signal_exact_process(root, signal.SIGTERM, owned_process=owner)
+                _signal_exact_process(root_matches[0], signal.SIGTERM, owned_process=owner)
             except pytest.fail.Exception:
-                cleanup_failed = True
+                cleanup_errors.append("ROOT_PROCESS_DID_NOT_QUIESCE")
     try:
         owner.communicate(timeout=1)
     except subprocess.TimeoutExpired:
-        root = next((row for row in registered if row.get("role") == "bash"), None)
-        if root is not None:
+        root_matches = [row for row in registered if int(row["pid"]) == owner.pid]
+        if len(root_matches) == 1:
             try:
-                _signal_exact_process(root, signal.SIGTERM, owned_process=owner)
+                _signal_exact_process(root_matches[0], signal.SIGTERM, owned_process=owner)
             except pytest.fail.Exception:
-                cleanup_failed = True
+                cleanup_errors.append("ROOT_PROCESS_DID_NOT_QUIESCE")
         try:
             owner.communicate(timeout=5)
         except subprocess.TimeoutExpired:
-            cleanup_failed = True
-    barrier.close()
-    if cleanup_failed:
-        pytest.fail("HARNESS_FAILURE: an exact registered process needed additional cleanup")
+            cleanup_errors.append("ROOT_COMMUNICATE_TIMEOUT")
+    try:
+        barrier.close()
+    except pytest.fail.Exception:
+        cleanup_errors.append("BARRIER_THREAD_DID_NOT_QUIESCE")
+
+    observed_by_pid: dict[int, dict[str, int | str]] = {}
+    for row in registered:
+        current_identity = _read_proc_stat(int(row["pid"]))
+        if current_identity is not None:
+            observed_by_pid[int(row["pid"])] = current_identity
+    remaining, residual_reused = _process_generation_residuals(registered, observed_by_pid)
+    reused.extend(residual_reused)
+    try:
+        final_current = _descendant_records(owner.pid)
+    except OSError:
+        final_current = []
+        scan_errors.append("FINAL_DESCENDANT_SCAN_FAILED")
+    _, final_unknown, final_reused = _process_cleanup_plan(
+        registered, final_current, root_pid=owner.pid
+    )
+    unknown.extend(final_unknown)
+    reused.extend(final_reused)
+
+    def dedupe(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+        result: dict[tuple[int, int], dict[str, object]] = {}
+        for row in rows:
+            result.setdefault((int(row["pid"]), int(row["starttime"])), row)
+        return list(result.values())
+
+    unknown = dedupe(unknown)
+    reused = dedupe(reused)
+    if _has_process_cleanup_blockers(
+        unknown=unknown,
+        reused=reused,
+        remaining=remaining,
+        cleanup_errors=cleanup_errors,
+        scan_errors=scan_errors,
+    ):
+        _write_process_cleanup_blocker(
+            evidence_dir,
+            run_id=run_id,
+            case=case,
+            registered=registered,
+            unknown=unknown,
+            reused=reused,
+            remaining=remaining,
+            cleanup_errors=cleanup_errors,
+            scan_errors=scan_errors,
+        )
+        pytest.fail(
+            "HARNESS_FAILURE: unregistered, reused, or live process identities remain; "
+            "outer exact-container cleanup is required"
+        )
 
 
 def _control_python_record(records: list[dict[str, object]]) -> dict[str, object]:
@@ -872,6 +1210,21 @@ def test_guard_requires_explicit_opt_in_even_for_container_root() -> None:
         ),
         (
             "B",
+            lambda proof: proof["mysql_target"].update(alias="localhost"),
+            "PROFILE_B_MYSQL_TARGET_INVALID",
+        ),
+        (
+            "B",
+            lambda proof: proof["mysql_target"].update(network_id="e" * 64),
+            "PROFILE_B_MYSQL_TARGET_INVALID",
+        ),
+        (
+            "B",
+            lambda proof: proof["mysql_target"]["schemas"].__setitem__(0, "shared"),
+            "PROFILE_B_MYSQL_SCHEMAS_INVALID",
+        ),
+        (
+            "B",
             lambda proof: proof["mounts"].append(
                 {
                     "source": "/var/run/docker.sock",
@@ -929,14 +1282,105 @@ def test_guard_docker_adapter_redacts_credentials_but_keeps_command_shape() -> N
     ]
 
 
-def test_guard_source_hash_manifest_matches_the_frozen_worktree() -> None:
+def test_guard_source_hash_manifest_matches_the_explicit_git_export() -> None:
     files = _manifest_files()
     assert files
+    source_root_value = os.getenv("FE01220_R1_SOURCE_ROOT")
+    if not source_root_value:
+        pytest.fail("FE01220_R1_SOURCE_ROOT must point to the byte-exact frozen Git export")
+    source_root = Path(source_root_value)
+    assert source_root.is_dir()
     for relative, expected in files.items():
         assert isinstance(relative, str) and not relative.startswith("/")
         assert isinstance(expected, str) and re.fullmatch(HEX64_PATTERN, expected)
-        path = ROOT / relative
+        path = source_root / relative
+        info = path.lstat()
+        assert stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode)
         assert hashlib.sha256(path.read_bytes()).hexdigest() == expected
+
+
+def test_process_cleanup_plan_keeps_duplicate_roles_and_blocks_unknown_or_reused_pids() -> None:
+    registered = [
+        {
+            "role": "child",
+            "pid": 10,
+            "ppid": 99,
+            "pgid": 99,
+            "sid": 99,
+            "starttime": 100,
+        },
+        {
+            "role": "child",
+            "pid": 11,
+            "ppid": 10,
+            "pgid": 99,
+            "sid": 99,
+            "starttime": 200,
+        },
+        {
+            "role": "child",
+            "pid": 10,
+            "ppid": 99,
+            "pgid": 99,
+            "sid": 99,
+            "starttime": 100,
+        },
+    ]
+    current = [
+        {**registered[0], "state": "S"},
+        {**registered[1], "state": "S"},
+        {
+            "role": "child",
+            "pid": 12,
+            "ppid": 10,
+            "pgid": 99,
+            "sid": 99,
+            "starttime": 300,
+            "state": "S",
+        },
+    ]
+    ordered, unknown, reused = _process_cleanup_plan(registered, current, root_pid=99)
+    assert {(int(row["pid"]), int(row["starttime"])) for row in ordered} == {
+        (10, 100),
+        (11, 200),
+    }
+    assert [int(row["pid"]) for row in unknown] == [12]
+    assert reused == []
+    assert 12 not in {int(row["pid"]) for row in ordered}
+
+    stale = [{"role": "child", "pid": 20, "ppid": 99, "pgid": 99, "sid": 99, "starttime": 400}]
+    reused_current = [
+        {
+            "role": "child",
+            "pid": 20,
+            "ppid": 99,
+            "pgid": 99,
+            "sid": 99,
+            "starttime": 401,
+            "state": "S",
+        }
+    ]
+    ordered, unknown, reused = _process_cleanup_plan(stale, reused_current, root_pid=99)
+    assert ordered == []
+    assert unknown == reused_current
+    assert reused == reused_current
+
+    remaining, residual_reused = _process_generation_residuals(
+        registered[:2],
+        {
+            10: {"state": "S", "ppid": 99, "pgid": 99, "sid": 99, "starttime": 100},
+            11: {"state": "Z", "ppid": 10, "pgid": 99, "sid": 99, "starttime": 200},
+        },
+    )
+    assert [int(row["pid"]) for row in remaining] == [10, 11]
+    assert residual_reused == []
+    assert _has_process_cleanup_blockers(
+        unknown=[],
+        reused=[],
+        remaining=remaining,
+        cleanup_errors=[],
+        scan_errors=[],
+    )
 
 
 def test_l1_real_control_lock_contention_fd9_and_release(tmp_path: Path) -> None:
@@ -1034,7 +1478,14 @@ def test_l1_real_control_lock_contention_fd9_and_release(tmp_path: Path) -> None
         )
     finally:
         if owner is not None:
-            _cleanup_registered_processes(owner, barrier, registered)
+            _cleanup_registered_processes(
+                owner,
+                barrier,
+                registered,
+                evidence_dir=context.evidence_dir,
+                run_id=context.run_id,
+                case="L1",
+            )
         else:
             barrier.release()
             barrier.close()
@@ -1049,7 +1500,7 @@ class _SocketBarrier:
         self.payload: dict[str, object] | None = None
         self.listener: socket.socket | None = None
         self.error: str | None = None
-        self.thread = threading.Thread(target=self._serve, name="fe01220-r1-barrier", daemon=True)
+        self.thread = threading.Thread(target=self._serve, name="fe01220-r1-barrier")
 
     def start(self) -> None:
         with contextlib.suppress(FileNotFoundError):
@@ -1101,8 +1552,17 @@ class _SocketBarrier:
 
     def close(self) -> None:
         self.release()
+        if self.thread.is_alive() and not self.arrived.is_set():
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as wake:
+                    wake.connect(str(self.path))
+                    wake.sendall(b"{}\n")
+            except OSError:
+                pass
         if self.thread.is_alive():
             self.thread.join(timeout=5)
+        if self.thread.is_alive():
+            pytest.fail("HARNESS_FAILURE: synchronization barrier thread did not stop")
         with contextlib.suppress(FileNotFoundError):
             self.path.unlink()
 
@@ -1443,6 +1903,297 @@ def test_l4_real_enable_stops_on_real_fail_first_preflight(
     )
 
 
+def test_l4_enable_worker_identity_unknown_stops_before_preflight(
+    tmp_path: Path,
+) -> None:
+    context = _integration_context("A")
+    started = time.monotonic()
+    _, package_root = _prepare_control_package(context, "l4-enable-worker-unknown")
+    wrapper = package_root / "scripts" / "proxmox-refresh-control.sh"
+    steps = _control_steps(package_root, "enable")
+    steps[-1]["exit_code"] = 1
+    _install_docker_plan(context, steps)
+
+    process_started = time.monotonic()
+    process = _start_script(
+        wrapper,
+        ["enable", "--reason", "ACTIVATION_BEGIN"],
+        package_root,
+    )
+    exit_code, output = _finish_process(
+        process,
+        timeout=_remaining_deadline(process_started, 20),
+    )
+    calls = _read_trace()
+    assert exit_code == 1
+    assert "CODE: CONTROL_WORKER_IDENTITY_UNKNOWN" in output
+    assert len(calls) == 4
+    assert calls[-1]["argv"] == _compose_prefix(package_root) + [
+        "ps",
+        "-aq",
+        "proxmox-refresh-worker",
+    ]
+    assert all(row.get("decision") == "STUB" for row in calls)
+    assert not GATE_PATH.exists()
+    assert _lock_holders(LOCK_PATH) == []
+
+    _write_case_evidence(
+        tmp_path / "fe01220-r1-l4-enable-worker-unknown.json",
+        {
+            "schema": "fe01220-r1-linux-case-evidence-v1",
+            "run_id": context.run_id,
+            "profile": "A",
+            "source_commit": FROZEN_SOURCE_SHA,
+            "case": "L4-enable-worker-identity-unknown",
+            "entrypoint": "proxmox-refresh-control.sh enable",
+            "external_commands": "EXTERNAL_COMMANDS_STUBBED",
+            "docker_trace": calls,
+            "exit_code": exit_code,
+            "reason": "CONTROL_WORKER_IDENTITY_UNKNOWN",
+            "preflight_called": False,
+            "worker_recreate_called": False,
+            "apply_called": False,
+            "marker_present": False,
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "harness_result": "PASS",
+        },
+    )
+
+
+def test_l4_disable_applies_fence_without_platform_health_or_worker_identity(
+    tmp_path: Path,
+) -> None:
+    context = _integration_context("A")
+    started = time.monotonic()
+    _, package_root = _prepare_control_package(context, "l4-disable-worker-unknown")
+    wrapper = package_root / "scripts" / "proxmox-refresh-control.sh"
+    steps = _control_steps(package_root, "disable")
+    steps[3]["exit_code"] = 1
+    steps[-1]["stdout"] = (
+        "RESULT: PASS\n"
+        "CODE: CONTROL_CHANGED\n"
+        "FENCE_STATE: CONFIRMED_FALSE\n"
+        "DRAIN_STATE: NOT_ATTEMPTED\n"
+    )
+    _install_docker_plan(context, steps)
+
+    process_started = time.monotonic()
+    process = _start_script(
+        wrapper,
+        ["disable", "--reason", "WINDOW_END"],
+        package_root,
+    )
+    exit_code, output = _finish_process(
+        process,
+        timeout=_remaining_deadline(process_started, 20),
+    )
+    calls = _read_trace()
+    assert exit_code == 1
+    assert "CODE: DISABLE_DRAIN_UNKNOWN" in output
+    assert len(calls) == 6
+    assert calls[3]["argv"] == _compose_prefix(package_root) + [
+        "ps",
+        "-aq",
+        "proxmox-refresh-worker",
+    ]
+    assert calls[4]["argv"][-3:] == ["inspect", "--mode", "schema"]
+    assert calls[5]["argv"][-4:] == [
+        "proxmox-refresh-control",
+        "disable",
+        "--reason",
+        "WINDOW_END",
+    ]
+    assert all(row.get("decision") == "STUB" for row in calls)
+    assert not any("ubuntu-preflight.sh" in str(row.get("argv", [])) for row in calls)
+    assert not any("compose up" in " ".join(map(str, row.get("argv", []))) for row in calls)
+    marker = json.loads(GATE_PATH.read_text(encoding="utf-8"))
+    assert marker.get("phase") == "CONTROL_APPLY_STARTED"
+    assert marker.get("result_code") == "DISABLE_DRAIN_UNKNOWN"
+    assert _lock_holders(LOCK_PATH) == []
+
+    _write_case_evidence(
+        tmp_path / "fe01220-r1-l4-disable-health-independence.json",
+        {
+            "schema": "fe01220-r1-linux-case-evidence-v1",
+            "run_id": context.run_id,
+            "profile": "A",
+            "source_commit": FROZEN_SOURCE_SHA,
+            "case": "L4-disable-independent-of-platform-health",
+            "entrypoint": "proxmox-refresh-control.sh disable",
+            "external_commands": "EXTERNAL_COMMANDS_STUBBED",
+            "docker_trace": calls,
+            "exit_code": exit_code,
+            "reason": "DISABLE_DRAIN_UNKNOWN",
+            "worker_identity_known": False,
+            "schema_inspect_called": True,
+            "fence_apply_called": True,
+            "platform_preflight_called": False,
+            "marker_after_failure": marker,
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "harness_result": "PASS",
+        },
+    )
+
+
+def test_l4_status_timeout_is_bounded_and_does_not_write_state(
+    tmp_path: Path,
+) -> None:
+    if os.getenv("FE01220_R1_L4_TIMEOUT") != "1":
+        pytest.skip("isolated 15-second status timeout is an explicit one-case opt-in")
+    context = _integration_context("A")
+    run_dir, package_root = _prepare_control_package(context, "l4-status-timeout")
+    wrapper = package_root / "scripts" / "proxmox-refresh-control.sh"
+    barrier_path = run_dir / "admin-status-timeout.sock"
+    barrier = _SocketBarrier(barrier_path)
+    registered: list[dict[str, object]] = []
+    owner: subprocess.Popen[str] | None = None
+    try:
+        barrier.start()
+        _install_docker_plan(
+            context,
+            _control_steps(
+                package_root,
+                "status",
+                barrier={"socket": str(barrier_path), "event": "L4_STATUS_TIMEOUT"},
+            ),
+        )
+        process_started = time.monotonic()
+        owner = _start_script(wrapper, ["status"], package_root)
+        root_record = _current_process_record(owner.pid)
+        if root_record is None:
+            pytest.fail(
+                "HARNESS_FAILURE: status wrapper exited before reaching its adapter barrier"
+            )
+        root_record["role"] = "bash"
+        registered.append(root_record)
+
+        event = barrier.wait(timeout=_remaining_deadline(process_started, 12))
+        assert event.get("event") == "L4_STATUS_TIMEOUT"
+        records = _descendant_records(owner.pid)
+        control_python = _control_python_record(records)
+        adapters = [row for row in records if row["role"] == "docker-adapter"]
+        assert len(adapters) == 1
+        adapter = adapters[0]
+        assert int(event["pid"]) == int(adapter["pid"])
+        registered.extend((control_python, adapter))
+        assert context.proof.get("init_enabled") is True
+
+        exit_code, output = _finish_process(
+            owner,
+            timeout=_remaining_deadline(process_started, 20),
+        )
+        calls = _read_trace()
+        elapsed = time.monotonic() - process_started
+        assert exit_code == 1
+        assert "CODE: CONTROL_TIMEOUT" in output
+        assert 14 <= elapsed <= 20
+        assert len(calls) == 4
+        assert all(row.get("decision") == "STUB" for row in calls)
+        assert not GATE_PATH.exists()
+        assert _lock_holders(LOCK_PATH) == []
+        for record in (root_record, control_python, adapter):
+            assert (
+                _current_process_record(
+                    int(record["pid"]),
+                    expected_starttime=int(record["starttime"]),
+                )
+                is None
+            )
+
+        _write_case_evidence(
+            tmp_path / "fe01220-r1-l4-status-timeout.json",
+            {
+                "schema": "fe01220-r1-linux-case-evidence-v1",
+                "run_id": context.run_id,
+                "profile": "A",
+                "source_commit": FROZEN_SOURCE_SHA,
+                "case": "L4-status-timeout",
+                "entrypoint": "proxmox-refresh-control.sh status",
+                "external_commands": "EXTERNAL_COMMANDS_STUBBED",
+                "processes": [
+                    {key: row[key] for key in ("role", "pid", "ppid", "pgid", "sid", "starttime")}
+                    for row in (root_record, control_python, adapter)
+                ],
+                "docker_trace": calls,
+                "exit_code": exit_code,
+                "reason": "CONTROL_TIMEOUT",
+                "marker_present": False,
+                "lock_holders_after_timeout": [],
+                "elapsed_seconds": round(elapsed, 3),
+                "production_deadline_seconds": 15,
+                "harness_result": "PASS",
+            },
+        )
+    finally:
+        if owner is not None:
+            _cleanup_registered_processes(
+                owner,
+                barrier,
+                registered,
+                evidence_dir=context.evidence_dir,
+                run_id=context.run_id,
+                case="L4-status-timeout",
+            )
+        else:
+            barrier.release()
+            barrier.close()
+
+
+def test_l5_real_rollback_entrypoint_retains_failure_marker_after_preflight_rejection(
+    tmp_path: Path,
+) -> None:
+    context = _integration_context("A")
+    started = time.monotonic()
+    _, package_root = _prepare_control_package(context, "l5-rollback-preflight-failure")
+    deploy = package_root / "scripts" / "ubuntu-deploy.sh"
+    assert (package_root / "scripts" / "rollback.sh").is_file()
+    _install_docker_plan(context, [])
+
+    process_started = time.monotonic()
+    process = _start_script(deploy, ["rollback"], package_root)
+    exit_code, output = _finish_process(
+        process,
+        timeout=_remaining_deadline(process_started, 20),
+    )
+    calls = _read_trace()
+    assert exit_code == 1
+    assert "REASON: rollback operation failed" in output
+    assert calls == []
+    marker = json.loads(GATE_PATH.read_text(encoding="utf-8"))
+    assert marker.get("version") == 2
+    assert re.fullmatch(UUID_PATTERN, str(marker.get("invocation_id", "")))
+    assert marker.get("action") == "rollback"
+    assert marker.get("phase") == "ROLLBACK_STARTED"
+    assert marker.get("result_code") == "DEPLOY_OPERATION_UNKNOWN"
+    assert marker.get("service") == "rollback"
+    assert marker.get("container_id") == "UNKNOWN"
+    assert marker.get("source_commit") == "UNKNOWN"
+    assert marker.get("image") == "UNKNOWN"
+    assert marker.get("image_id") == "UNKNOWN"
+    assert marker.get("compose_project") == "remote-ops-p2-003"
+    assert _lock_holders(LOCK_PATH) == []
+
+    _write_case_evidence(
+        tmp_path / "fe01220-r1-l5-rollback-preflight-failure.json",
+        {
+            "schema": "fe01220-r1-linux-case-evidence-v1",
+            "run_id": context.run_id,
+            "profile": "A",
+            "source_commit": FROZEN_SOURCE_SHA,
+            "case": "L5-real-rollback-fail-first-host-preflight",
+            "entrypoint": "ubuntu-deploy.sh rollback -> rollback.sh",
+            "external_commands": "EXTERNAL_COMMANDS_STUBBED",
+            "docker_trace": calls,
+            "exit_code": exit_code,
+            "marker_after_failure": marker,
+            "preflight_database_input": "intentionally absent synthetic URL",
+            "rollback_nested_deploy_reached": False,
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "harness_result": "PASS",
+        },
+    )
+
+
 def test_guard_l5_docker_adapter_source_has_no_real_command_fallback() -> None:
     source = (FIXTURE_ROOT / "docker_adapter.py").read_text(encoding="utf-8")
     assert "os.exec" not in source
@@ -1554,7 +2305,14 @@ def test_l3_disable_failure_updates_persistent_marker_and_blocks_retry(
         )
     finally:
         if owner is not None:
-            _cleanup_registered_processes(owner, barrier, registered)
+            _cleanup_registered_processes(
+                owner,
+                barrier,
+                registered,
+                evidence_dir=context.evidence_dir,
+                run_id=context.run_id,
+                case="L3-marker-update",
+            )
         else:
             barrier.release()
             barrier.close()
@@ -1643,6 +2401,7 @@ def test_l3_exact_process_interruption_leaves_retry_blocking_marker(
     barrier_path = run_dir / "admin-apply.sock"
     barrier = _SocketBarrier(barrier_path)
     registered: list[dict[str, object]] = []
+    immediate_snapshots: list[dict[str, object]] = []
     owner: subprocess.Popen[str] | None = None
     try:
         barrier.start()
@@ -1692,12 +2451,25 @@ def test_l3_exact_process_interruption_leaves_retry_blocking_marker(
         assert initial_holder_pids == {int(root_record["pid"]), int(control_python["pid"])}
         first_trace = _read_trace()
         first_trace_count = len(first_trace)
+
+        def capture_immediately_after_signal(signum: int) -> None:
+            immediate_snapshots.append(
+                _write_l3_immediate_observation(
+                    context,
+                    target,
+                    signum,
+                    registered,
+                )
+            )
+
         if target == "bash-term":
             bash_signal = _signal_exact_process(
                 root_record,
                 signal.SIGTERM,
                 owned_process=owner,
+                after_signal=capture_immediately_after_signal,
             )
+            assert immediate_snapshots
             assert (
                 _current_process_record(
                     int(root_record["pid"]),
@@ -1731,7 +2503,12 @@ def test_l3_exact_process_interruption_leaves_retry_blocking_marker(
                 "contender_reason": "CONTROL_LOCK_BUSY",
             }
         else:
-            python_signal = _signal_exact_process(control_python, signal.SIGKILL)
+            python_signal = _signal_exact_process(
+                control_python,
+                signal.SIGKILL,
+                after_signal=capture_immediately_after_signal,
+            )
+            assert immediate_snapshots
             shell_outcome = _wait_process_quiescence(
                 root_record,
                 timeout=5,
@@ -1749,6 +2526,14 @@ def test_l3_exact_process_interruption_leaves_retry_blocking_marker(
                 "surviving_processes": ["docker-adapter"],
                 "trace_count_at_interruption": first_trace_count,
             }
+
+        immediate_after_signal = immediate_snapshots[0]
+        immediate_marker = immediate_after_signal.get("marker")
+        assert isinstance(immediate_marker, dict)
+        assert immediate_marker.get("status") == "PRESENT"
+        immediate_parsed = immediate_marker.get("parsed")
+        assert isinstance(immediate_parsed, dict)
+        assert immediate_parsed.get("phase") == "CONTROL_APPLY_STARTED"
 
         adapter_orphan = _assert_registered_process_identity(adapter)
         assert adapter_orphan is not None and adapter_orphan["ppid"] == 1
@@ -1781,9 +2566,16 @@ def test_l3_exact_process_interruption_leaves_retry_blocking_marker(
         )
         assert _lock_holders(LOCK_PATH) == []
 
-        marker_after_interruption = json.loads(GATE_PATH.read_text(encoding="utf-8"))
-        assert marker_after_interruption.get("phase") == "CONTROL_APPLY_STARTED"
-        marker_bytes_after_interruption = GATE_PATH.read_bytes()
+        post_cleanup_observation = _collect_l3_observation(registered)
+        post_cleanup_marker = post_cleanup_observation.get("marker")
+        assert isinstance(post_cleanup_marker, dict)
+        assert post_cleanup_marker.get("status") == "PRESENT"
+        post_cleanup_parsed = post_cleanup_marker.get("parsed")
+        assert isinstance(post_cleanup_parsed, dict)
+        assert post_cleanup_parsed.get("phase") == "CONTROL_APPLY_STARTED"
+        marker_bytes_after_cleanup = base64.b64decode(
+            str(post_cleanup_marker["raw_base64"]), validate=True
+        )
 
         _install_docker_plan(context, _control_steps(package_root, "status"))
         status_started = time.monotonic()
@@ -1796,7 +2588,7 @@ def test_l3_exact_process_interruption_leaves_retry_blocking_marker(
         assert status_code == 0
         assert "CODE: STATUS_OK" in status_output
         assert len(status_trace) == 4
-        assert GATE_PATH.read_bytes() == marker_bytes_after_interruption
+        assert GATE_PATH.read_bytes() == marker_bytes_after_cleanup
 
         _install_docker_plan(context, _control_steps(package_root, "disable"))
         retry_started = time.monotonic()
@@ -1815,7 +2607,7 @@ def test_l3_exact_process_interruption_leaves_retry_blocking_marker(
         assert retry_trace == []
         marker_after_retry = json.loads(GATE_PATH.read_text(encoding="utf-8"))
         assert marker_after_retry.get("phase") == "CONTROL_APPLY_STARTED"
-        assert GATE_PATH.read_bytes() == marker_bytes_after_interruption
+        assert GATE_PATH.read_bytes() == marker_bytes_after_cleanup
 
         _write_case_evidence(
             tmp_path / ("fe01220-r1-l3-" + target + ".json"),
@@ -1834,6 +2626,8 @@ def test_l3_exact_process_interruption_leaves_retry_blocking_marker(
                     for row in (root_record, control_python, adapter)
                 ],
                 "marker_before_interruption": marker_before,
+                "immediate_after_signal": immediate_after_signal,
+                "post_cleanup_observation": post_cleanup_observation,
                 "initial_lock_holders": initial_lock_holders,
                 "lock_holders_after_interruption": holders_after_interruption,
                 "initial_docker_trace": first_trace,
@@ -1841,7 +2635,7 @@ def test_l3_exact_process_interruption_leaves_retry_blocking_marker(
                 "python_interruption": python_signal,
                 "docker_adapter_ppid_after_control_python_exit": adapter_orphan["ppid"],
                 "docker_adapter_cleanup": adapter_cleanup,
-                "marker_after_interruption": "CONTROL_APPLY_STARTED",
+                "marker_after_cleanup": "CONTROL_APPLY_STARTED",
                 "residual_status_exit_code": status_code,
                 "residual_status_docker_calls": len(status_trace),
                 "status_preserved_marker": True,
@@ -1857,7 +2651,14 @@ def test_l3_exact_process_interruption_leaves_retry_blocking_marker(
         )
     finally:
         if owner is not None:
-            _cleanup_registered_processes(owner, barrier, registered)
+            _cleanup_registered_processes(
+                owner,
+                barrier,
+                registered,
+                evidence_dir=context.evidence_dir,
+                run_id=context.run_id,
+                case="L3-process-interruption",
+            )
         else:
             barrier.release()
             barrier.close()
