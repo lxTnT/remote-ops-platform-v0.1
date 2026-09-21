@@ -743,6 +743,37 @@ def _prepare_profile_b_package(
     return evidence_dir, package_root, image_ids
 
 
+def _prepare_profile_b_package_pair(
+    context: IsolationContext,
+    label: str,
+) -> tuple[Path, Path, Path, Path, Path]:
+    evidence_dir = context.evidence_dir / "fe01220-r1" / f"{label}-{uuid.uuid4()}"
+    _secure_mkdir(evidence_dir)
+    private_parent = Path("/run/fe01220-r1-packages")
+    private_run_root = private_parent / context.run_id
+    _secure_mkdir(private_parent)
+    _secure_mkdir(private_run_root)
+    pair_root = private_run_root / f"{label}-{uuid.uuid4()}"
+    _secure_mkdir(pair_root)
+    current_dir = pair_root / "current"
+    previous_dir = pair_root / "previous"
+    _evidence, current_root, _current_ids = _prepare_profile_b_package(
+        context,
+        f"{label}-current",
+        package_dir=current_dir,
+        evidence_dir=evidence_dir,
+    )
+    _evidence, previous_root, _previous_ids = _prepare_profile_b_package(
+        context,
+        f"{label}-previous",
+        source_commit=LEGACY_R2_SOURCE_SHA,
+        previous=True,
+        package_dir=previous_dir,
+        evidence_dir=evidence_dir,
+    )
+    return evidence_dir, current_dir, current_root, previous_dir, previous_root
+
+
 def _regex(pattern: str) -> dict[str, str]:
     return {"regex": pattern}
 
@@ -1276,6 +1307,493 @@ def _l5_entrypoint_plan(package_root: Path, action: str) -> list[dict[str, objec
     pytest.fail("HARNESS_FAILURE: unknown L5 entrypoint matrix action")
 
 
+def _ubuntu_validate_docker_steps(
+    package_root: Path,
+    *,
+    loaded_image_barrier: dict[str, str] | None = None,
+) -> list[dict[str, object]]:
+    """Static responses for every Docker call in the unchanged runtime validator."""
+    steps = _loaded_image_inspection_steps(package_root)
+    if loaded_image_barrier is not None:
+        steps[0]["barrier"] = loaded_image_barrier
+    compose = _validate_compose_prefix(package_root)
+
+    def add(argv: list[object], *, stdout: str = "", **extra: object) -> None:
+        step: dict[str, object] = {"argv": argv}
+        if stdout:
+            step["stdout"] = stdout
+        step.update(extra)
+        steps.append(step)
+
+    services = (
+        "app-mysql",
+        "app-migrate",
+        "api",
+        "sync-worker",
+        "revoke-worker",
+        "gateway-db",
+        "gateway-migrate",
+        "gateway",
+        "gateway-worker",
+        "guac-db",
+        "guac-schema",
+        "guac-db-init",
+        "guacd",
+        "guacamole",
+    )
+    service_ids = {service: f"{index:064x}" for index, service in enumerate(services, start=1)}
+    service_networks = {
+        "app-mysql": ("app-db",),
+        "app-migrate": ("app-db",),
+        "api": ("app-db", "api-ingress", "proxmox-egress", "remote-ops-control"),
+        "sync-worker": ("app-db", "feishu-egress"),
+        "revoke-worker": ("app-db", "proxmox-egress", "remote-ops-control"),
+        "gateway-db": ("gateway-db",),
+        "gateway-migrate": ("gateway-db",),
+        "gateway": (
+            "gateway-db",
+            "gateway-ingress",
+            "guac-extension-control",
+            "remote-ops-control",
+        ),
+        "gateway-worker": ("gateway-db", "remote-ops-control"),
+        "guac-db": ("guac-backend",),
+        "guac-schema": (),
+        "guac-db-init": ("guac-backend",),
+        "guacd": ("guac-backend", "rdp-egress"),
+        "guacamole": ("guac-backend", "guac-extension-control", "operator-ingress"),
+    }
+    project_name = "remote-ops-p2-003"
+
+    def container_id(service: str) -> str:
+        container = service_ids[service]
+        add(compose + ["ps", "-aq", service], stdout=f"{container}\n")
+        return container
+
+    def inspect(template: str, container: str, output: str = "") -> None:
+        add(["inspect", "-f", template, container], stdout=output)
+
+    add(compose + ["config", "--quiet"])
+    add(compose + ["ps", "-a"])
+
+    all_services = list(services)
+    running_services = (
+        "app-mysql",
+        "api",
+        "sync-worker",
+        "revoke-worker",
+        "gateway-db",
+        "gateway",
+        "gateway-worker",
+        "guac-db",
+        "guacd",
+        "guacamole",
+    )
+    one_shot_services = ("app-migrate", "gateway-migrate", "guac-schema", "guac-db-init")
+    for service in all_services:
+        container_id(service)
+    for service in running_services:
+        container = container_id(service)
+        inspect("{{.State.Running}}", container, "true\n")
+    for service in one_shot_services:
+        container = container_id(service)
+        inspect("{{.State.Running}}", container, "false\n")
+        inspect("{{.State.Status}}", container, "exited\n")
+        inspect("{{.State.ExitCode}}", container, "0\n")
+    for service in running_services:
+        container = container_id(service)
+        inspect(
+            "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}",
+            container,
+            "healthy\n",
+        )
+    for service in ("app-mysql", "api", "gateway-db", "gateway", "guac-db"):
+        container = container_id(service)
+        inspect(
+            "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}",
+            container,
+            "healthy\n",
+        )
+
+    schema_id = container_id("guac-schema")
+    inspect("{{.HostConfig.NetworkMode}}", schema_id, "none\n")
+    inspect(
+        '{{range $name, $value := .NetworkSettings.Networks}}{{printf "%s\\n" $name}}{{end}}',
+        schema_id,
+    )
+    schema_volume = f"{project_name}_guac-schema"
+    inspect(
+        '{{range .Mounts}}{{if eq .Destination "/schema"}}{{.Name}}{{end}}{{end}}',
+        schema_id,
+        schema_volume + "\n",
+    )
+    schema_mount = schema_volume + ":/schema:ro"
+    schema_check = [
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "-v",
+        schema_mount,
+        "--entrypoint",
+        "sh",
+        "guacamole/guacamole:1.6.0",
+        "-ec",
+        "test -s /schema/initdb.sql",
+    ]
+    add(schema_check)
+    add(["start", "-a", schema_id])
+    restarted_schema_id = container_id("guac-schema")
+    inspect("{{.State.Running}}", restarted_schema_id, "false\n")
+    inspect("{{.State.Status}}", restarted_schema_id, "exited\n")
+    inspect("{{.State.ExitCode}}", restarted_schema_id, "0\n")
+    add(schema_check)
+
+    network_names_template = (
+        '{{range $name, $value := .NetworkSettings.Networks}}{{printf "%s\\n" $name}}{{end}}'
+    )
+    network_label_template = '{{index .Labels "com.docker.compose.project"}}'
+
+    def network_suffixes(service: str) -> None:
+        container = container_id(service)
+        names = sorted(f"{project_name}_{key}" for key in service_networks[service])
+        add(
+            ["inspect", "-f", network_names_template, container],
+            stdout="".join(f"{name}\n" for name in names),
+        )
+        for name in names:
+            add(
+                ["network", "inspect", "-f", network_label_template, name],
+                stdout=project_name + "\n",
+            )
+
+    for service in (
+        "app-mysql",
+        "app-migrate",
+        "api",
+        "sync-worker",
+        "revoke-worker",
+        "gateway-db",
+        "gateway-migrate",
+        "gateway",
+        "gateway-worker",
+        "guac-db",
+        "guac-db-init",
+        "guacd",
+        "guacamole",
+    ):
+        network_suffixes(service)
+
+    def network_name(key: str) -> str:
+        name = f"{project_name}_{key}"
+        add(
+            [
+                "network",
+                "ls",
+                "--filter",
+                f"label=com.docker.compose.project={project_name}",
+                "--filter",
+                f"label=com.docker.compose.network={key}",
+                "--format",
+                "{{.Name}}",
+            ],
+            stdout=name + "\n",
+        )
+        return name
+
+    def network_inspect(template: str, name: str, output: str) -> None:
+        add(["network", "inspect", "-f", template, name], stdout=output + "\n")
+
+    for key in (
+        "app-db",
+        "gateway-db",
+        "remote-ops-control",
+        "guac-extension-control",
+        "guac-backend",
+    ):
+        name = network_name(key)
+        network_inspect("{{.Internal}}", name, "true")
+        network_inspect("{{.Driver}}", name, "bridge")
+
+    extension_network = network_name("guac-extension-control")
+    extension_members = sorted((service_ids["gateway"], service_ids["guacamole"]))
+    add(
+        [
+            "network",
+            "inspect",
+            "-f",
+            '{{range $id, $container := .Containers}}{{printf "%s\\n" $id}}{{end}}',
+            extension_network,
+        ],
+        stdout="".join(f"{container}\n" for container in extension_members),
+    )
+    gateway_id = container_id("gateway")
+    guacamole_id = container_id("guacamole")
+    api_id = container_id("api")
+
+    def ingress_network(key: str, container: str) -> None:
+        name = network_name(key)
+        network_inspect("{{.Internal}}", name, "false")
+        network_inspect("{{.Driver}}", name, "bridge")
+        for option in (
+            "com.docker.network.bridge.enable_ip_masquerade",
+            "com.docker.network.bridge.enable_icc",
+        ):
+            network_inspect(f'{{{{index .Options "{option}"}}}}', name, "false")
+        add(
+            [
+                "network",
+                "inspect",
+                "-f",
+                '{{range $id, $container := .Containers}}{{printf "%s\\n" $id}}{{end}}',
+                name,
+            ],
+            stdout=container + "\n",
+        )
+
+    ingress_network("api-ingress", api_id)
+    ingress_network("gateway-ingress", gateway_id)
+    ingress_network("operator-ingress", guacamole_id)
+
+    def controlled_egress_network(
+        key: str,
+        members: tuple[str, ...],
+    ) -> None:
+        name = network_name(key)
+        network_inspect("{{.Internal}}", name, "false")
+        network_inspect("{{.Driver}}", name, "bridge")
+        network_inspect(
+            '{{index .Options "com.docker.network.bridge.enable_ip_masquerade"}}',
+            name,
+            "true",
+        )
+        network_inspect(
+            '{{index .Options "com.docker.network.bridge.enable_icc"}}',
+            name,
+            "false",
+        )
+        add(
+            [
+                "network",
+                "inspect",
+                "-f",
+                '{{range $id, $container := .Containers}}{{printf "%s\\n" $id}}{{end}}',
+                name,
+            ],
+            stdout="".join(f"{container}\n" for container in sorted(members)),
+        )
+
+    sync_worker_id = container_id("sync-worker")
+    guacd_id = container_id("guacd")
+    api_id = container_id("api")
+    revoke_worker_id = container_id("revoke-worker")
+    controlled_egress_network("feishu-egress", (sync_worker_id,))
+    controlled_egress_network("rdp-egress", (guacd_id,))
+    controlled_egress_network("proxmox-egress", (api_id, revoke_worker_id))
+
+    manifest_ids = {
+        entry["image"]: entry["image_id"] for entry in _manifest_image_entries(package_root)
+    }
+    source_commit = (
+        package_root.joinpath("offline-images", "SOURCE-COMMIT.txt")
+        .read_text(encoding="ascii")
+        .strip()
+    )
+    runtime_container_ids = {"api": api_id, "gateway": gateway_id}
+    for service, image_key in (("api", "API_IMAGE"), ("gateway", "GATEWAY_IMAGE")):
+        container = runtime_container_ids[service]
+        image_ref = next(
+            line.partition("=")[2]
+            for line in package_root.joinpath(".env").read_text(encoding="utf-8").splitlines()
+            if line.partition("=")[0] == image_key
+        )
+        inspect("{{.Image}}", container, manifest_ids[image_ref] + "\n")
+        inspect(
+            '{{index .Config.Labels "org.opencontainers.image.revision"}}',
+            container,
+            source_commit + "\n",
+        )
+
+    proxmox_network = network_name("proxmox-egress")
+    gateway_ip = "10.30.0.1"
+    route_hex = "01001e0a"
+    route_python = (
+        "import ipaddress,sys; raw=sys.argv[1]; "
+        'print(ipaddress.IPv4Address(int.from_bytes(bytes.fromhex(raw), "little")))'
+    )
+    route_awk = 'awk \'$2 == "00000000" && $3 != "00000000" {print $3; exit}\' /proc/net/route'
+    for container in (api_id, revoke_worker_id):
+        gateway_template = (
+            "{{range $name, $network := .NetworkSettings.Networks}}"
+            + '{{if eq $name "'
+            + proxmox_network
+            + '"}}'
+            + "{{$network.Gateway}}{{end}}{{end}}"
+        )
+        inspect(gateway_template, container, gateway_ip + "\n")
+        add(["exec", container, "sh", "-ec", route_awk], stdout=route_hex + "\n")
+        add(
+            ["exec", container, "python", "-c", route_python, route_hex],
+            stdout=gateway_ip + "\n",
+        )
+    for service in ("api", "revoke-worker"):
+        container = api_id if service == "api" else revoke_worker_id
+        add(["exec", "--user", "0", "-i", container, "python", "-"])
+
+    guacamole_id = container_id("guacamole")
+    secret_dir = "/tmp/remote-ops-guacamole-secrets.synthetic"
+    add(
+        [
+            "exec",
+            "--user",
+            "0",
+            guacamole_id,
+            "sh",
+            "-ec",
+            _regex(r"(?s)(?=.*find /tmp)(?=.*remote-ops-guacamole-secrets).*"),
+        ],
+        stdout="1\n",
+    )
+    add(
+        [
+            "exec",
+            "--user",
+            "0",
+            guacamole_id,
+            "sh",
+            "-ec",
+            _regex(r"(?s)(?=.*find /tmp)(?=.*remote-ops-guacamole-secrets).*"),
+        ],
+        stdout=secret_dir + "\n",
+    )
+    add(
+        [
+            "exec",
+            "--user",
+            "0",
+            guacamole_id,
+            "sh",
+            "-ec",
+            _regex(r"(?s)(?=.*set -eu)(?=.*stat -c)(?=.*connection_catalog).*"),
+            "sh",
+            secret_dir,
+        ]
+    )
+    add(
+        [
+            "exec",
+            "--user",
+            "guacamole",
+            guacamole_id,
+            "sh",
+            "-ec",
+            _regex(r"(?s)(?=.*find /tmp)(?=.*test -r).*"),
+        ]
+    )
+
+    inspect(
+        "{{range .Config.Env}}{{println .}}{{end}}",
+        guacamole_id,
+        "REMOTE_OPS_TRANSFER_GID=1000\n",
+    )
+    transfer_group = "transfer:x:1000:\n"
+    add(
+        ["exec", "--user", "0", guacamole_id, "getent", "group", "1000"],
+        stdout=transfer_group,
+    )
+    java_probe = _regex(
+        r"(?s)(?=.*java_pid=)(?=.*org\.apache\.catalina\.startup\.Bootstrap)"
+        r"(?=.*Uid:)(?=.*Gid:)(?=.*Groups:).*"
+    )
+    add(
+        ["exec", "--user", "0", guacamole_id, "sh", "-ec", java_probe],
+        stdout="123|1001|1001|1001 1000\n",
+    )
+    inspect("{{.Config.User}}", guacamole_id, "0:0\n")
+    inspect("{{json .HostConfig.GroupAdd}}", guacamole_id, '["1000"]\n')
+    add(
+        ["exec", "--user", "0", guacamole_id, "getent", "group", "1000"],
+        stdout=transfer_group,
+    )
+    transfer_probe = _regex(
+        r"(?s)(?=.*mktemp -d)(?=.*runuser --user guacamole)"
+        r"(?=.*--supp-group).*"
+    )
+    add(
+        [
+            "exec",
+            "--user",
+            "0",
+            guacamole_id,
+            "sh",
+            "-ec",
+            transfer_probe,
+            "sh",
+            "1000",
+            "transfer",
+        ]
+    )
+
+    transfer_volume = f"{project_name}_p2-003-transfer"
+    transfer_mount_template = (
+        '{{range .Mounts}}{{if eq .Destination "/transfer"}}'
+        "{{.Name}}|{{.Type}}|{{.RW}}{{end}}{{end}}"
+    )
+    inspect(
+        '{{range .Mounts}}{{if eq .Destination "/transfer"}}{{.Name}}{{end}}{{end}}',
+        guacd_id,
+        transfer_volume + "\n",
+    )
+    for service, writable in (
+        ("api", "true"),
+        ("revoke-worker", "true"),
+        ("guacd", "true"),
+        ("guacamole", "false"),
+    ):
+        container = container_id(service)
+        inspect(
+            transfer_mount_template,
+            container,
+            f"{transfer_volume}|volume|{writable}\n",
+        )
+    add(["exec", sync_worker_id, "test", "-x", "/usr/local/bin/remote-ops-runtime-env"])
+    add(
+        [
+            "exec",
+            sync_worker_id,
+            "/usr/local/bin/remote-ops-runtime-env",
+            "python",
+            "-c",
+            'import os,sys; value=os.environ.get("APP_DATABASE_URL", ""); '
+            'sys.exit(0 if value.startswith("mysql+pymysql://") else 1)',
+        ]
+    )
+
+    port_bindings_template = (
+        "{{range $port, $bindings := .HostConfig.PortBindings}}"
+        "{{range $binding := $bindings}}{{if $binding.HostPort}}"
+        '{{printf "%s|%s|%s\\n" $port $binding.HostIp $binding.HostPort}}'
+        "{{end}}{{end}}{{end}}"
+    )
+    for service in ("app-mysql", "gateway-db", "guac-db", "guacd"):
+        inspect(port_bindings_template, container_id(service))
+    for service, container_port, host_port in (
+        ("api", "8443", "8010"),
+        ("gateway", "8443", "8090"),
+        ("guacamole", "8080", "8180"),
+    ):
+        inspect(
+            port_bindings_template,
+            container_id(service),
+            f"{container_port}/tcp|127.0.0.1|{host_port}\n",
+        )
+        add(
+            compose + ["port", service, container_port],
+            stdout=f"127.0.0.1:{host_port}\n",
+        )
+    return steps
+
+
 def _rollback_compose_prefix(package_root: Path) -> list[object]:
     return [
         "compose",
@@ -1369,6 +1887,111 @@ def _l5_rollback_plan(
                 "argv": validate_compose + ["ps", "-a"],
                 "exit_code": 1,
                 "stderr": "R1 synthetic nested validation failure\n",
+            },
+        ]
+    )
+    return steps
+
+
+def _l5_rollback_success_plan(
+    current_root: Path,
+    previous_root: Path,
+    *,
+    barriers: dict[str, dict[str, str]],
+) -> list[dict[str, object]]:
+    """Drive rollback through previous-package deploy, status, and full validation."""
+    steps = _profile_b_preflight_steps(current_root)
+    current_compose = _rollback_compose_prefix(current_root)
+    steps.append(
+        {
+            "argv": current_compose
+            + [
+                "--profile",
+                "admin",
+                "run",
+                "--rm",
+                "--no-deps",
+                "--pull",
+                "never",
+                "-T",
+                "admin-cli",
+                "python",
+                "-m",
+                "app.cli",
+                "file-transfer-kill-switch",
+                "--enabled",
+            ]
+        }
+    )
+    steps.append({"argv": current_compose + ["down", "--remove-orphans"]})
+
+    steps.extend(_profile_b_preflight_steps(previous_root))
+    nested_loads = _docker_load_steps(previous_root)
+    nested_loads[0]["barrier"] = barriers["deploy"]
+    steps.extend(nested_loads)
+    steps.extend(_loaded_image_inspection_steps(previous_root))
+    steps.append(_compose_up_step(previous_root, guarded=True))
+
+    steps.extend(_profile_b_preflight_steps(previous_root))
+    status_step: dict[str, object] = {
+        "argv": _compose_prefix(previous_root) + ["ps", "-a"],
+        "barrier": barriers["status"],
+    }
+    steps.append(status_step)
+
+    steps.extend(_profile_b_preflight_steps(previous_root))
+    steps.extend(
+        _ubuntu_validate_docker_steps(
+            previous_root,
+            loaded_image_barrier=barriers["validate"],
+        )
+    )
+    compose = _compose_prefix(previous_root)
+    cleanup = compose + [
+        "--profile",
+        "validation",
+        "rm",
+        "-sf",
+        "p2-003e-empty-validator",
+        "p2-003e-empty-mysql",
+    ]
+    steps.extend(
+        [
+            {
+                "argv": cleanup,
+            },
+            {
+                "argv": compose
+                + [
+                    "--profile",
+                    "validation",
+                    "up",
+                    "-d",
+                    "--pull",
+                    "never",
+                    "--no-build",
+                    "--no-deps",
+                    "--wait",
+                    "--wait-timeout",
+                    "120",
+                    "p2-003e-empty-mysql",
+                ]
+            },
+            {
+                "argv": compose
+                + [
+                    "--profile",
+                    "validation",
+                    "run",
+                    "--rm",
+                    "--no-deps",
+                    "--pull",
+                    "never",
+                    "p2-003e-empty-validator",
+                ]
+            },
+            {
+                "argv": cleanup,
             },
         ]
     )
@@ -2084,6 +2707,42 @@ def _lock_holders(path: Path) -> list[dict[str, int]]:
     return sorted(holders, key=lambda row: row["pid"])
 
 
+def _assert_deploy_lock_reacquirable() -> None:
+    import fcntl
+
+    try:
+        descriptor = os.open(LOCK_PATH, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        pytest.fail("HARNESS_FAILURE: deploy lock cannot be opened after entrypoint completion")
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pytest.fail("HARNESS_FAILURE: deploy lock remains held after entrypoint completion")
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
+
+
+def _assert_l5_failure_state(
+    expected_action: str,
+    expected_phase: str,
+    expected_service: str,
+) -> dict[str, object]:
+    marker = json.loads(GATE_PATH.read_text(encoding="utf-8"))
+    assert marker.get("version") == 2
+    assert re.fullmatch(UUID_PATTERN, str(marker.get("invocation_id", "")))
+    assert marker.get("action") == expected_action
+    assert marker.get("phase") == expected_phase
+    assert marker.get("result_code") == "DEPLOY_OPERATION_UNKNOWN"
+    assert marker.get("service") == expected_service
+    assert marker.get("container_id") == "UNKNOWN"
+    assert marker.get("compose_project") == "remote-ops-p2-003"
+    assert _lock_holders(LOCK_PATH) == []
+    _assert_deploy_lock_reacquirable()
+    return marker
+
+
 def _write_case_evidence(path: Path, document: dict[str, object]) -> None:
     path.write_text(json.dumps(document, sort_keys=True, indent=2), encoding="utf-8")
     path.chmod(0o600)
@@ -2677,6 +3336,93 @@ class _SocketBarrier:
             pytest.fail("HARNESS_FAILURE: synchronization barrier thread did not stop")
         with contextlib.suppress(FileNotFoundError):
             self.path.unlink()
+
+
+class _SyntheticValidationListeners:
+    """Loopback-only HTTP/TLS listeners for the real host health-check commands."""
+
+    def __init__(self, package_root: Path) -> None:
+        self.package_root = package_root
+        self.servers: list[Any] = []
+        self.threads: list[threading.Thread] = []
+        self.guac_listener: socket.socket | None = None
+
+    def __enter__(self) -> _SyntheticValidationListeners:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class HealthHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path != "/health":
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"OK")
+
+            def log_message(self, _format: str, *_args: object) -> None:
+                return
+
+        try:
+            import ssl
+
+            for service, port in (("api", 8010), ("gateway", 8090)):
+                server = ThreadingHTTPServer(
+                    ("127.0.0.1", port),
+                    HealthHandler,
+                    bind_and_activate=False,
+                )
+                server.allow_reuse_address = False
+                server.daemon_threads = True
+                server.block_on_close = False
+                server.server_bind()
+                server.server_activate()
+                self.servers.append(server)
+                tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                tls.load_cert_chain(
+                    self.package_root / "secrets" / f"{service}-tls.crt",
+                    self.package_root / "secrets" / f"{service}-tls.key",
+                )
+                server.socket = tls.wrap_socket(server.socket, server_side=True)
+                thread = threading.Thread(
+                    target=server.serve_forever,
+                    kwargs={"poll_interval": 0.05},
+                    name=f"fe01220-{service}-health",
+                    daemon=True,
+                )
+                self.threads.append(thread)
+                thread.start()
+
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listener.bind(("127.0.0.1", 8180))
+            listener.listen(4)
+            self.guac_listener = listener
+        except Exception:
+            self.close()
+            pytest.fail(
+                "HARNESS_BLOCKED: synthetic loopback health listeners could not bind "
+                "or load their package certificates"
+            )
+        return self
+
+    def close(self) -> None:
+        for server in reversed(self.servers):
+            with contextlib.suppress(Exception):
+                server.shutdown()
+            with contextlib.suppress(Exception):
+                server.server_close()
+        for thread in self.threads:
+            if thread.is_alive():
+                thread.join(timeout=5)
+        if self.guac_listener is not None:
+            with contextlib.suppress(OSError):
+                self.guac_listener.close()
+            self.guac_listener = None
+        self.servers.clear()
+        self.threads.clear()
+
+    def __exit__(self, _exc_type: object, _exc: object, _traceback: object) -> None:
+        self.close()
 
 
 def _extract_production_reader(wrapper: Path, root: Path) -> dict[str, object]:
@@ -3614,6 +4360,523 @@ def test_guard_l5_docker_adapter_source_has_no_real_command_fallback() -> None:
     assert "subprocess" not in source
     assert "FE01220_DOCKER_STUB_DENIED" in source
     assert "resolve_response(plan, command, index)" in source
+
+
+def test_l5_standalone_ubuntu_validate_passes_every_runtime_check(tmp_path: Path) -> None:
+    context = _integration_context("B")
+    started = time.monotonic()
+    _assert_private_runtime_paths()
+    _evidence_dir, package_root, _image_ids = _prepare_profile_b_package(
+        context,
+        "l5-ubuntu-validate-success",
+    )
+    validator = package_root / "scripts" / "ubuntu-validate.sh"
+    steps = _ubuntu_validate_docker_steps(package_root)
+    _install_docker_plan(context, steps)
+
+    process_started = time.monotonic()
+    with _SyntheticValidationListeners(package_root):
+        process = _start_script(validator, [], package_root)
+        exit_code, output = _finish_process(
+            process,
+            timeout=_remaining_deadline(process_started, 1200),
+        )
+    calls = _read_trace()
+    assert exit_code == 0, output
+    assert "RESULT: PASS" in output
+    assert "ACTION: validate" in output
+    assert len(calls) == len(steps)
+    assert all(row.get("decision") == "STUB" for row in calls)
+    assert not GATE_PATH.exists()
+
+    _write_case_evidence(
+        tmp_path / "fe01220-r1-l5-ubuntu-validate-success.json",
+        {
+            "schema": "fe01220-r1-linux-case-evidence-v1",
+            "run_id": context.run_id,
+            "profile": "B",
+            "source_commit": FROZEN_SOURCE_SHA,
+            "case": "L5-standalone-ubuntu-validate-success",
+            "node_id": "test_l5_standalone_ubuntu_validate_passes_every_runtime_check",
+            "entrypoint": "scripts/ubuntu-validate.sh",
+            "sequence": [
+                "loaded-image-provenance",
+                "compose-and-container-state",
+                "schema-isolation-and-network-matrix",
+                "runtime-image-and-Proxmox-route-provenance",
+                "Guacamole-secret-identity-and-transfer-volume",
+                "loopback-port-and-TLS-health",
+                "four-synthetic-egress-evidence-checks",
+            ],
+            "docker_responses": "STRICT_STATIC_TEST_ADAPTER",
+            "host_health_responses": "SYNTHETIC_LOOPBACK_TLS_AND_LISTENERS",
+            "docker_trace": calls,
+            "exit_code": exit_code,
+            "marker_present_after_case": GATE_PATH.exists(),
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "harness_result": "PASS",
+            "acceptance": "LOCAL_DISPOSABLE_TEST_ONLY",
+        },
+    )
+
+
+def test_l5_full_rollback_success_preserves_parent_guard_until_completion(
+    tmp_path: Path,
+) -> None:
+    context = _integration_context("B")
+    started = time.monotonic()
+    _assert_private_runtime_paths()
+    _prepare_private_gate_directory()
+    evidence_dir, _current_dir, current_root, previous_dir, previous_root = (
+        _prepare_profile_b_package_pair(context, "l5-rollback-success")
+    )
+
+    barrier_objects: dict[str, _SocketBarrier] = {}
+    barrier_specs: dict[str, dict[str, str]] = {}
+    for key in ("deploy", "status", "validate"):
+        barrier_path = context.evidence_dir / f"r1rb-{context.run_id[:8]}-{key}.sock"
+        barrier = _SocketBarrier(barrier_path)
+        barrier.start()
+        barrier_objects[key] = barrier
+        barrier_specs[key] = {
+            "socket": str(barrier_path),
+            "event": f"L5_ROLLBACK_{key.upper()}",
+        }
+
+    steps = _l5_rollback_success_plan(
+        current_root,
+        previous_root,
+        barriers=barrier_specs,
+    )
+    _install_docker_plan(context, steps)
+    previous_manifest_sha = _sha256((previous_dir / "MANIFEST-SHA256.txt").read_bytes())
+
+    process: subprocess.Popen[str] | None = None
+    registered: list[dict[str, object]] = []
+    barrier_states: dict[str, dict[str, object]] = {}
+    barrier_positions: dict[str, int] = {}
+    try:
+        with _SyntheticValidationListeners(previous_root):
+            process_started = time.monotonic()
+            process = _start_script(
+                current_root / "scripts" / "ubuntu-deploy.sh",
+                ["rollback"],
+                current_root,
+                extra_env={
+                    "PREVIOUS_PACKAGE_DIR": str(previous_dir),
+                    "PREVIOUS_PACKAGE_APPROVED": "YES",
+                    "PREVIOUS_PACKAGE_MANIFEST_SHA256": previous_manifest_sha,
+                },
+            )
+            root_record = _current_process_record(process.pid)
+            if root_record is None:
+                pytest.fail("HARNESS_FAILURE: rollback owner exited before nested validation")
+            root_record["role"] = "bash"
+            registered.append(root_record)
+
+            for key in ("deploy", "status", "validate"):
+                barrier = barrier_objects[key]
+                event = barrier.wait(timeout=min(600.0, _remaining_deadline(process_started, 1810)))
+                assert event.get("event") == barrier_specs[key]["event"]
+                known = {(int(row["pid"]), int(row["starttime"])) for row in registered}
+                for row in _descendant_records(process.pid):
+                    identity = (int(row["pid"]), int(row["starttime"]))
+                    if identity not in known:
+                        registered.append(row)
+                        known.add(identity)
+
+                marker = json.loads(GATE_PATH.read_text(encoding="utf-8"))
+                assert marker.get("action") == "rollback"
+                assert marker.get("phase") == "ROLLBACK_STARTED"
+                assert marker.get("result_code") == "DEPLOY_OPERATION_IN_PROGRESS"
+                assert _fd9_holds_lock(process.pid)
+                holders = _lock_holders(LOCK_PATH)
+                assert holders
+                trace_at_barrier = _read_trace()
+                assert trace_at_barrier
+                barrier_positions[key] = int(trace_at_barrier[-1]["index"])
+                barrier_states[key] = {
+                    "event": event.get("event"),
+                    "marker_action": marker.get("action"),
+                    "marker_phase": marker.get("phase"),
+                    "root_fd9_holds_lock": True,
+                    "lock_holder_count": len(holders),
+                    "trace_index": barrier_positions[key],
+                }
+                if key == "deploy":
+                    assert trace_at_barrier[-1]["argv"][0] == "load"
+                elif key == "status":
+                    assert trace_at_barrier[-1]["argv"][-2:] == ["ps", "-a"]
+                else:
+                    assert trace_at_barrier[-1]["argv"][:3] == ["image", "inspect", "-f"]
+                barrier.release()
+                barrier.close()
+
+            exit_code, output = _finish_process(
+                process,
+                timeout=_remaining_deadline(process_started, 1810),
+            )
+            calls = _read_trace()
+            assert exit_code == 0, output
+            assert "RESULT: PASS" in output
+            assert "ACTION: rollback" in output
+            assert len(calls) == len(steps)
+            assert all(row.get("decision") == "STUB" for row in calls)
+            assert barrier_positions["deploy"] < barrier_positions["status"]
+            assert barrier_positions["status"] < barrier_positions["validate"]
+
+            def trace_position(predicate: Callable[[dict[str, object]], bool]) -> int:
+                for index, row in enumerate(calls):
+                    if predicate(row):
+                        return index
+                pytest.fail("HARNESS_FAILURE: expected rollback sequence command is absent")
+
+            kill_switch_index = trace_position(
+                lambda row: "file-transfer-kill-switch" in row.get("argv", [])
+            )
+            down_index = trace_position(
+                lambda row: row.get("argv", [])[-2:] == ["down", "--remove-orphans"]
+            )
+            deploy_up_index = trace_position(
+                lambda row: (
+                    row.get("argv", [])[-4:] == ["up", "-d", "--no-build", "--remove-orphans"]
+                )
+            )
+            empty_probe_index = trace_position(
+                lambda row: (
+                    "p2-003e-empty-validator" in row.get("argv", [])
+                    and "run" in row.get("argv", [])
+                )
+            )
+            assert kill_switch_index < down_index
+            assert down_index < barrier_positions["deploy"] < deploy_up_index
+            assert deploy_up_index < barrier_positions["status"]
+            assert barrier_positions["status"] < barrier_positions["validate"]
+            assert barrier_positions["validate"] < empty_probe_index
+            assert not GATE_PATH.exists()
+            assert _lock_holders(LOCK_PATH) == []
+            _assert_deploy_lock_reacquirable()
+
+            _write_case_evidence(
+                tmp_path / "fe01220-r1-l5-rollback-success.json",
+                {
+                    "schema": "fe01220-r1-linux-case-evidence-v1",
+                    "run_id": context.run_id,
+                    "profile": "B",
+                    "source_commit": FROZEN_SOURCE_SHA,
+                    "previous_source_commit": LEGACY_R2_SOURCE_SHA,
+                    "case": "L5-full-rollback-success",
+                    "node_id": (
+                        "test_l5_full_rollback_success_preserves_parent_guard_until_completion"
+                    ),
+                    "entrypoint": (
+                        "ubuntu-deploy.sh rollback -> rollback.sh -> previous "
+                        "ubuntu-deploy.sh deploy/status/validate"
+                    ),
+                    "sequence": [
+                        "current-package-host-schema-preflight",
+                        "previous-package-Manifest-and-JAR-validation",
+                        "file-transfer-kill-switch",
+                        "current-compose-down",
+                        "previous-package-host-schema-preflight",
+                        "nested-deploy-six-loads-provenance-and-compose-up",
+                        "nested-status",
+                        "nested-runtime-validation-and-empty-database-probe",
+                        "outer-marker-clear-and-lock-release",
+                    ],
+                    "docker_responses": "STRICT_STATIC_TEST_ADAPTER",
+                    "host_health_responses": "SYNTHETIC_LOOPBACK_TLS_AND_LISTENERS",
+                    "barrier_states": barrier_states,
+                    "barrier_trace_positions": barrier_positions,
+                    "docker_trace": calls,
+                    "exit_code": exit_code,
+                    "marker_present_after_success": GATE_PATH.exists(),
+                    "lock_holders_after_success": _lock_holders(LOCK_PATH),
+                    "lock_reacquirable_after_success": True,
+                    "package_credentials_path": "PRIVATE_RUN_TMPFS_NOT_RECORDED",
+                    "synthetic_egress_evidence": ("R1_SYNTHETIC_TEST_ONLY_NO_COMPANY_APPROVAL"),
+                    "elapsed_seconds": round(time.monotonic() - started, 3),
+                    "harness_result": "PASS",
+                    "acceptance": "LOCAL_DISPOSABLE_TEST_ONLY",
+                },
+            )
+    finally:
+        for barrier in barrier_objects.values():
+            barrier.release()
+            barrier.close()
+        if process is not None and process.poll() is None:
+            known = {(int(row["pid"]), int(row["starttime"])) for row in registered}
+            for row in _descendant_records(process.pid):
+                identity = (int(row["pid"]), int(row["starttime"]))
+                if identity not in known:
+                    registered.append(row)
+                    known.add(identity)
+            _cleanup_registered_processes(
+                process,
+                barrier_objects["deploy"],
+                registered,
+                evidence_dir=evidence_dir,
+                run_id=context.run_id,
+                case="L5-rollback-success",
+            )
+
+
+def test_l5_rollback_rejects_previous_manifest_jar_digest_before_down(
+    tmp_path: Path,
+) -> None:
+    import shutil
+
+    context = _integration_context("B")
+    started = time.monotonic()
+    _assert_private_runtime_paths()
+    _prepare_private_gate_directory()
+    _evidence_dir, _current_dir, current_root, previous_dir, _previous_root = (
+        _prepare_profile_b_package_pair(context, "l5-rollback-bad-previous-digest")
+    )
+
+    manifest_path = previous_dir / "MANIFEST-SHA256.txt"
+    original_lines = manifest_path.read_text(encoding="ascii").splitlines()
+    jar_entry = "extensions/remote-ops-guacamole.jar"
+    rejected_digest = "0" * 64
+    updated_lines: list[str] = []
+    replaced = False
+    for line in original_lines:
+        _old_digest, separator, relative_path = line.partition("  ")
+        if separator and relative_path == jar_entry:
+            updated_lines.append(f"{rejected_digest}  {jar_entry}")
+            replaced = True
+        else:
+            updated_lines.append(line)
+    assert replaced
+    manifest_payload = ("\n".join(updated_lines) + "\n").encode("ascii")
+    manifest_path.chmod(0o600)
+    manifest_path.write_bytes(manifest_payload)
+    manifest_path.chmod(0o444)
+    approved_manifest_sha = _sha256(manifest_payload)
+    actual_jar_sha = _sha256(
+        (previous_dir / "extensions" / "remote-ops-guacamole.jar").read_bytes()
+    )
+    assert rejected_digest != actual_jar_sha
+    assert (previous_dir / "extensions" / "remote-ops-guacamole.jar.sha256").read_text(
+        encoding="ascii"
+    ).split()[0] == actual_jar_sha
+
+    steps = _profile_b_preflight_steps(current_root)
+    _install_docker_plan(context, steps)
+    sha256sum = shutil.which("sha256sum")
+    if not sha256sum:
+        pytest.fail("HARNESS_BLOCKED: sha256sum is unavailable for the digest-gate observer")
+    shim_dir = tmp_path / "rollback-digest-shim"
+    _secure_mkdir(shim_dir)
+    event_path = tmp_path / "rollback-digest-gate-events.txt"
+    _write_file(event_path, b"", 0o600)
+    manifest_absolute = (previous_dir / "MANIFEST-SHA256.txt").as_posix()
+    jar_absolute = (previous_dir / "extensions" / "remote-ops-guacamole.jar").as_posix()
+    shim_path = shim_dir / "sha256sum"
+    shim_path.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'case "${1:-}" in\n'
+        f'  "{manifest_absolute}") printf "%s\\n" "PREVIOUS_MANIFEST_SHA256" '
+        f'>> "{event_path.as_posix()}" ;;\n'
+        f'  "{jar_absolute}") printf "%s\\n" "PREVIOUS_JAR_SHA256" '
+        f'>> "{event_path.as_posix()}" ;;\n'
+        "esac\n"
+        f'exec "{sha256sum}" "$@"\n',
+        encoding="utf-8",
+    )
+    shim_path.chmod(0o700)
+    process_path = f"{shim_dir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    process_started = time.monotonic()
+    process = _start_script(
+        current_root / "scripts" / "ubuntu-deploy.sh",
+        ["rollback"],
+        current_root,
+        extra_env={
+            "PREVIOUS_PACKAGE_DIR": str(previous_dir),
+            "PREVIOUS_PACKAGE_APPROVED": "YES",
+            "PREVIOUS_PACKAGE_MANIFEST_SHA256": approved_manifest_sha,
+            "PATH": process_path,
+        },
+    )
+    exit_code, output = _finish_process(
+        process,
+        timeout=_remaining_deadline(process_started, 1810),
+    )
+    calls = _read_trace()
+    assert exit_code != 0
+    assert "REASON: rollback operation failed" in output
+    assert len(calls) == len(steps)
+    assert all(row.get("decision") == "STUB" for row in calls)
+    assert calls[-1]["argv"] == steps[-1]["argv"]
+    assert not any("file-transfer-kill-switch" in row.get("argv", []) for row in calls)
+    assert not any(row.get("argv", [])[-2:] == ["down", "--remove-orphans"] for row in calls)
+    assert not any(row.get("argv", [])[0:1] == ["load"] for row in calls)
+    digest_events = event_path.read_text(encoding="ascii").splitlines()
+    assert digest_events == ["PREVIOUS_MANIFEST_SHA256", "PREVIOUS_JAR_SHA256"]
+    marker = _assert_l5_failure_state("rollback", "ROLLBACK_STARTED", "rollback")
+
+    _write_case_evidence(
+        tmp_path / "fe01220-r1-l5-rollback-previous-digest-rejected.json",
+        {
+            "schema": "fe01220-r1-linux-case-evidence-v1",
+            "run_id": context.run_id,
+            "profile": "B",
+            "source_commit": FROZEN_SOURCE_SHA,
+            "previous_source_commit": LEGACY_R2_SOURCE_SHA,
+            "case": "L5-rollback-previous-manifest-jar-digest-rejection",
+            "node_id": "test_l5_rollback_rejects_previous_manifest_jar_digest_before_down",
+            "entrypoint": "ubuntu-deploy.sh rollback -> rollback.sh previous-package validation",
+            "sequence": [
+                "current-package-host-schema-preflight",
+                "rollback-host-schema-preflight",
+                "previous-package-Manifest-SHA256-approval",
+                "previous-JAR-sidecar-match",
+                "previous-Manifest-JAR-digest-mismatch",
+                "stop-before-kill-switch-down-or-nested-entrypoint",
+            ],
+            "docker_responses": "STRICT_STATIC_TEST_ADAPTER",
+            "docker_trace": calls,
+            "previous_manifest_digest_matches_explicit_approval": True,
+            "previous_manifest_jar_digest_matches_actual_jar": False,
+            "previous_manifest_digest_gate_events": digest_events,
+            "exit_code": exit_code,
+            "marker_after_failure": marker,
+            "lock_holders_after_failure": _lock_holders(LOCK_PATH),
+            "lock_reacquirable_after_failure": True,
+            "package_credentials_path": "PRIVATE_RUN_TMPFS_NOT_RECORDED",
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "harness_result": "PASS",
+            "acceptance": "LOCAL_DISPOSABLE_TEST_ONLY",
+        },
+    )
+
+
+def test_l5_standalone_load_images_failure_retains_marker_and_releases_lock(
+    tmp_path: Path,
+) -> None:
+    context = _integration_context("B")
+    started = time.monotonic()
+    _assert_private_runtime_paths()
+    _prepare_private_gate_directory()
+    _evidence_dir, package_root, _image_ids = _prepare_profile_b_package(
+        context,
+        "l5-load-images-fail-first-load",
+    )
+    deploy = package_root / "scripts" / "ubuntu-deploy.sh"
+    steps = _profile_b_preflight_steps(package_root)
+    steps.extend(_docker_load_steps(package_root, fail_at_first=True))
+    _install_docker_plan(context, steps)
+
+    process_started = time.monotonic()
+    process = _start_script(deploy, ["load-images"], package_root)
+    exit_code, output = _finish_process(
+        process,
+        timeout=_remaining_deadline(process_started, 1810),
+    )
+    calls = _read_trace()
+    assert exit_code != 0
+    assert "docker load failed" in output
+    assert len(calls) == len(steps)
+    assert all(row.get("decision") == "STUB" for row in calls)
+    assert calls[-1]["exit_code"] == 1
+    assert all(row.get("argv", [])[0:1] != ["load"] for row in calls[:-1])
+    assert not any("up" in row.get("argv", []) for row in calls)
+    marker = _assert_l5_failure_state(
+        "load-images",
+        "LOAD_IMAGE_STARTED",
+        "docker-load",
+    )
+
+    _write_case_evidence(
+        tmp_path / "fe01220-r1-l5-standalone-load-images-failure.json",
+        {
+            "schema": "fe01220-r1-linux-case-evidence-v1",
+            "run_id": context.run_id,
+            "profile": "B",
+            "source_commit": FROZEN_SOURCE_SHA,
+            "case": "L5-standalone-load-images-first-load-failure",
+            "node_id": ("test_l5_standalone_load_images_failure_retains_marker_and_releases_lock"),
+            "entrypoint": "ubuntu-deploy.sh load-images",
+            "sequence": [
+                "Profile-B-host-schema-preflight",
+                "first-sorted-offline-archive-load-fails",
+                "stop-before-later-load-provenance-or-compose-up",
+            ],
+            "docker_responses": "STRICT_STATIC_TEST_ADAPTER",
+            "docker_trace": calls,
+            "exit_code": exit_code,
+            "marker_after_failure": marker,
+            "lock_holders_after_failure": _lock_holders(LOCK_PATH),
+            "lock_reacquirable_after_failure": True,
+            "package_credentials_path": "PRIVATE_RUN_TMPFS_NOT_RECORDED",
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "harness_result": "PASS",
+            "acceptance": "LOCAL_DISPOSABLE_TEST_ONLY",
+        },
+    )
+
+
+def test_l5_standalone_deploy_up_failure_retains_marker_and_releases_lock(
+    tmp_path: Path,
+) -> None:
+    context = _integration_context("B")
+    started = time.monotonic()
+    _assert_private_runtime_paths()
+    _prepare_private_gate_directory()
+    _evidence_dir, package_root, _image_ids = _prepare_profile_b_package(
+        context,
+        "l5-deploy-up-failure",
+    )
+    deploy = package_root / "scripts" / "ubuntu-deploy.sh"
+    steps = _l5_entrypoint_plan(package_root, "deploy")
+    steps[-1] = _compose_up_step(package_root, guarded=True, exit_code=1)
+    _install_docker_plan(context, steps)
+
+    process_started = time.monotonic()
+    process = _start_script(deploy, ["deploy"], package_root)
+    exit_code, output = _finish_process(
+        process,
+        timeout=_remaining_deadline(process_started, 1810),
+    )
+    calls = _read_trace()
+    assert exit_code != 0
+    assert len(calls) == len(steps)
+    assert all(row.get("decision") == "STUB" for row in calls)
+    assert calls[-1]["exit_code"] == 1
+    assert calls[-1]["argv"] == steps[-1]["argv"]
+    assert calls[-1]["argv"][-4:] == ["up", "-d", "--no-build", "--remove-orphans"]
+    assert sum(row.get("argv", [])[0:1] == ["load"] for row in calls) == 6
+    marker = _assert_l5_failure_state("deploy", "DEPLOY_UP_STARTED", "compose-up")
+
+    _write_case_evidence(
+        tmp_path / "fe01220-r1-l5-standalone-deploy-up-failure.json",
+        {
+            "schema": "fe01220-r1-linux-case-evidence-v1",
+            "run_id": context.run_id,
+            "profile": "B",
+            "source_commit": FROZEN_SOURCE_SHA,
+            "case": "L5-standalone-deploy-compose-up-failure",
+            "node_id": ("test_l5_standalone_deploy_up_failure_retains_marker_and_releases_lock"),
+            "entrypoint": "ubuntu-deploy.sh deploy",
+            "sequence": [
+                "Profile-B-host-schema-preflight",
+                "six-offline-archive-loads",
+                "loaded-image-provenance",
+                "top-level-Compose-up-fails",
+            ],
+            "docker_responses": "STRICT_STATIC_TEST_ADAPTER",
+            "docker_trace": calls,
+            "exit_code": exit_code,
+            "marker_after_failure": marker,
+            "lock_holders_after_failure": _lock_holders(LOCK_PATH),
+            "lock_reacquirable_after_failure": True,
+            "package_credentials_path": "PRIVATE_RUN_TMPFS_NOT_RECORDED",
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "harness_result": "PASS",
+            "acceptance": "LOCAL_DISPOSABLE_TEST_ONLY",
+        },
+    )
 
 
 def test_l3_disable_failure_updates_persistent_marker_and_blocks_retry(
