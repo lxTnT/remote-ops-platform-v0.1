@@ -1,13 +1,11 @@
 """FE-012-20 R1 isolated Linux entrypoint assets.
 
-L1-L3 and the covered L4/L5 nodes use unchanged production Bash/Python
-entrypoints and a strict Docker command adapter. L2 executes the actual
-trusted-reader helper extracted from the frozen control wrapper. L3 is run in
-its own disposable Profile A container because the deliberately retained
-marker must survive until that container is destroyed. Profile B successful
-enable and the full L5 load/deploy/validate/nested-rollback matrix remain
-coverage gaps; this module does not present those omissions as environmental
-blockers or acceptance evidence.
+L1-L5 nodes use unchanged production Bash/Python entrypoints and a strict
+Docker command adapter. L2 executes the actual trusted-reader helper extracted
+from the frozen control wrapper. Marker-retaining L3/L5 cases require their
+own disposable container. Profile B cases use the real read-only SQLAlchemy
+host-schema preflight; only Docker responses are synthetic. Synthetic egress
+evidence is test-only and is never company approval.
 """
 
 from __future__ import annotations
@@ -15,6 +13,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -23,9 +22,11 @@ import socket
 import stat
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import uuid
+import zipfile
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,6 +45,7 @@ from fixtures.fe01220_isolated.guard import (
     IsolationContext,
     IsolationGuardError,
     load_authorized_profile,
+    validate_profile_b_database_urls,
     validate_proof_document,
     verify_proof_hashes,
 )
@@ -67,6 +69,7 @@ CONTROL_SOURCE_PATHS = (
     "deploy/p2-003/scripts/ubuntu-deploy.sh",
     "deploy/p2-003/scripts/ubuntu-preflight.sh",
     "deploy/p2-003/scripts/ubuntu-validate.sh",
+    "deploy/p2-003/scripts/validate-egress-evidence.sh",
     "deploy/p2-003/scripts/validate-browser-origin.py",
     "deploy/p2-003/scripts/validate-extension-jar.sh",
     "deploy/p2-003/scripts/validate-image-provenance.sh",
@@ -74,6 +77,8 @@ CONTROL_SOURCE_PATHS = (
 )
 CONTROL_IMAGE = "remote-ops/api:r1-isolated-test"
 CONTROL_IMAGE_ID = "sha256:" + "a" * 64
+GATEWAY_IMAGE = "remote-ops/gateway:r1-isolated-test"
+LEGACY_R2_SOURCE_SHA = "1c7833258a9f8a0c96380de3b0ccf28e18a87c6e"
 DOCKER_PLAN_PATH = Path("/evidence/fe01220-r1-docker-plan.json")
 DOCKER_TRACE_PATH = Path("/evidence/fe01220-r1-docker-trace.jsonl")
 LOCK_PATH = Path("/run/lock/remote-ops-p2-003-proxmox-refresh-control.lock")
@@ -246,9 +251,16 @@ def _secure_mkdir(path: Path, mode: int = 0o700) -> None:
 
 def _write_file(path: Path, content: bytes, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     descriptor = os.open(
         path,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        flags,
         mode,
     )
     try:
@@ -264,16 +276,8 @@ def _write_file(path: Path, content: bytes, mode: int = 0o600) -> None:
     os.chmod(path, mode)
 
 
-def _prepare_control_package(context: IsolationContext, label: str) -> tuple[Path, Path]:
-    _assert_private_runtime_paths()
-    _require_docker_adapter(context)
+def _copy_control_sources(context: IsolationContext, package_root: Path) -> None:
     files = _manifest_files()
-    run_dir = context.evidence_dir / "fe01220-r1" / f"{label}-{uuid.uuid4()}"
-    package_root = run_dir / "current" / "deploy" / "p2-003"
-    _secure_mkdir(package_root)
-    _secure_mkdir(package_root / "scripts")
-    _secure_mkdir(package_root / "offline-images")
-
     for relative in CONTROL_SOURCE_PATHS:
         expected = files.get(relative)
         if not isinstance(expected, str) or not re.fullmatch(HEX64_PATTERN, expected):
@@ -289,6 +293,18 @@ def _prepare_control_package(context: IsolationContext, label: str) -> tuple[Pat
         target = package_root / local_relative
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         _write_file(target, payload, 0o555 if relative.endswith(".sh") else 0o444)
+
+
+def _prepare_control_package(context: IsolationContext, label: str) -> tuple[Path, Path]:
+    _assert_private_runtime_paths()
+    _require_docker_adapter(context)
+    run_dir = context.evidence_dir / "fe01220-r1" / f"{label}-{uuid.uuid4()}"
+    package_root = run_dir / "current" / "deploy" / "p2-003"
+    _secure_mkdir(package_root)
+    _secure_mkdir(package_root / "scripts")
+    _secure_mkdir(package_root / "offline-images")
+
+    _copy_control_sources(context, package_root)
 
     env_file = (
         f"COMPOSE_PROJECT_NAME=remote-ops-p2-003\n"
@@ -318,6 +334,415 @@ def _prepare_control_package(context: IsolationContext, label: str) -> tuple[Pat
     return run_dir, package_root
 
 
+def _sha256(payload: bytes) -> str:
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _tar_member(archive: tarfile.TarFile, name: str, payload: bytes) -> None:
+    item = tarfile.TarInfo(name)
+    item.size = len(payload)
+    item.mode = 0o444
+    item.uid = item.gid = 0
+    item.uname = item.gname = "root"
+    item.mtime = 0
+    archive.addfile(item, io.BytesIO(payload))
+
+
+def _synthetic_image_archive(image: str, source_commit: str) -> tuple[bytes, str]:
+    layer_buffer = io.BytesIO()
+    with tarfile.open(fileobj=layer_buffer, mode="w", format=tarfile.USTAR_FORMAT) as layer:
+        _tar_member(layer, "r1-synthetic-layer.txt", b"FE-012-20 R1 synthetic image layer\n")
+    layer_payload = layer_buffer.getvalue()
+    layer_sha = _sha256(layer_payload)
+    custom = image.startswith("remote-ops/")
+    labels = (
+        {
+            "org.opencontainers.image.revision": source_commit,
+            "com.remoteops.build.mode": "online",
+        }
+        if custom
+        else {}
+    )
+    config_payload = json.dumps(
+        {
+            "architecture": "amd64",
+            "os": "linux",
+            "config": {"Labels": labels},
+            "rootfs": {"type": "layers", "diff_ids": [f"sha256:{layer_sha}"]},
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    config_sha = _sha256(config_payload)
+    config_path = f"blobs/sha256/{config_sha}"
+    layer_path = f"blobs/sha256/{layer_sha}"
+    image_manifest = {
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "digest": f"sha256:{config_sha}",
+            "size": len(config_payload),
+        },
+        "layers": [
+            {
+                "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                "digest": f"sha256:{layer_sha}",
+                "size": len(layer_payload),
+            }
+        ],
+    }
+    image_manifest_payload = json.dumps(
+        image_manifest, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    image_id = _sha256(image_manifest_payload)
+    repository, tag = image.rsplit(":", 1)
+    if "/" not in repository:
+        repository = f"library/{repository}"
+    index = {
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [
+            {
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": f"sha256:{image_id}",
+                "size": len(image_manifest_payload),
+                "annotations": {
+                    "io.containerd.image.name": f"docker.io/{repository}:{tag}",
+                    "org.opencontainers.image.ref.name": tag,
+                },
+            }
+        ],
+    }
+    legacy_manifest = [
+        {
+            "Config": config_path,
+            "RepoTags": [image],
+            "Layers": [layer_path],
+        }
+    ]
+    archive_buffer = io.BytesIO()
+    with tarfile.open(fileobj=archive_buffer, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+        _tar_member(archive, "manifest.json", json.dumps(legacy_manifest).encode("utf-8"))
+        _tar_member(archive, "index.json", json.dumps(index).encode("utf-8"))
+        _tar_member(archive, config_path, config_payload)
+        _tar_member(archive, layer_path, layer_payload)
+        _tar_member(archive, f"blobs/sha256/{image_id}", image_manifest_payload)
+    return archive_buffer.getvalue(), f"sha256:{image_id}"
+
+
+def _write_synthetic_image_bundle(package_root: Path, source_commit: str) -> dict[str, str]:
+    image_rows = (
+        ("00-api.tar", CONTROL_IMAGE),
+        ("01-gateway.tar", GATEWAY_IMAGE),
+        ("02-guacamole.tar", "guacamole/guacamole:1.6.0"),
+        ("03-guacd.tar", "guacamole/guacd:1.6.0"),
+        ("04-mysql-80.tar", "mysql:8.0"),
+        ("05-mysql-84.tar", "mysql:8.4"),
+    )
+    entries: list[dict[str, str]] = []
+    image_ids: dict[str, str] = {}
+    archive_hashes: list[str] = []
+    for archive_name, image in image_rows:
+        archive_payload, image_id = _synthetic_image_archive(image, source_commit)
+        image_ids[image] = image_id
+        _write_file(package_root / "offline-images" / archive_name, archive_payload, 0o444)
+        entries.append(
+            {
+                "image": image,
+                "image_id": image_id,
+                "platform": "linux/amd64",
+                "source_commit": source_commit,
+                "repo_digest": (
+                    "docker.io/" + image + "@sha256:" + "d" * 64
+                    if not image.startswith("remote-ops/")
+                    else ""
+                ),
+                "build_mode": "online" if image.startswith("remote-ops/") else "official",
+                "baseline_image_id": "",
+                "baseline_original_revision": "",
+                "baseline_reference": "",
+                "archive": archive_name,
+                "sha256": _sha256(archive_payload),
+            }
+        )
+        archive_hashes.append(f"{_sha256(archive_payload)}  {archive_name}\n")
+    manifest_payload = (json.dumps(entries, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    _write_file(package_root / "offline-images" / "MANIFEST.json", manifest_payload, 0o444)
+    _write_file(
+        package_root / "offline-images" / "MANIFEST.sha256",
+        f"{_sha256(manifest_payload)}  MANIFEST.json\n".encode("ascii"),
+        0o444,
+    )
+    _write_file(
+        package_root / "offline-images" / "ARCHIVES.sha256",
+        "".join(archive_hashes).encode("ascii"),
+        0o444,
+    )
+    _write_file(
+        package_root / "offline-images" / "SOURCE-COMMIT.txt",
+        f"{source_commit}\n".encode("ascii"),
+        0o444,
+    )
+    _write_file(
+        package_root / "offline-images" / "PACKAGE-PROVENANCE.txt",
+        f"source_commit={source_commit}\n".encode("ascii"),
+        0o444,
+    )
+    return image_ids
+
+
+def _profile_b_database_urls(context: IsolationContext) -> tuple[str, str]:
+    target = context.proof.get("mysql_target")
+    if not isinstance(target, dict):
+        pytest.fail("HARNESS_BLOCKED: Profile B MySQL target is absent")
+    try:
+        # Validate all nine isolated peers before copying the two host URLs into
+        # the private synthetic package; this function never returns secrets.
+        validate_profile_b_database_urls(os.environ, target)
+    except IsolationGuardError as error:
+        pytest.fail(f"HARNESS_BLOCKED: Profile B URL contract {error.code}")
+    backend = os.getenv("FE01220_R1_BACKEND_PREFLIGHT_URL", "")
+    gateway = os.getenv("FE01220_R1_GATEWAY_PREFLIGHT_URL", "")
+    if not backend or not gateway:
+        pytest.fail("HARNESS_BLOCKED: Profile B host-schema inputs are absent")
+    return backend, gateway
+
+
+def _write_synthetic_tls_pair(package_root: Path, service: str) -> None:
+    secret_dir = package_root / "secrets"
+    cert = secret_dir / f"{service}-tls.crt"
+    key = secret_dir / f"{service}-tls.key"
+    try:
+        result = subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-sha256",
+                "-days",
+                "365",
+                "-subj",
+                f"/CN={service}",
+                "-addext",
+                f"subjectAltName=DNS:{service}",
+                "-keyout",
+                str(key),
+                "-out",
+                str(cert),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        pytest.fail("HARNESS_BLOCKED: openssl cannot create synthetic package certificates")
+    if result.returncode != 0:
+        pytest.fail("HARNESS_BLOCKED: openssl rejected synthetic package certificate inputs")
+    cert_payload = cert.read_bytes()
+    _write_file(secret_dir / f"{service}-tls-ca.crt", cert_payload, 0o444)
+    if service == "api":
+        _write_file(secret_dir / "proxmox-ca.crt", cert_payload, 0o444)
+
+
+def _write_package_manifest(package_dir: Path, package_root: Path, *, previous: bool) -> str:
+    files = [
+        (
+            package_dir / "extensions/remote-ops-guacamole.jar",
+            "extensions/remote-ops-guacamole.jar",
+        ),
+        (
+            package_dir / "extensions/remote-ops-guacamole.jar.sha256",
+            "extensions/remote-ops-guacamole.jar.sha256",
+        ),
+        (
+            package_root / "scripts/bind-extension-jar.sh",
+            "deploy/p2-003/scripts/bind-extension-jar.sh",
+        ),
+    ]
+    if previous:
+        files.append((package_dir / "SOURCE-COMMIT.txt", "SOURCE-COMMIT.txt"))
+    entries = [f"{_sha256(path.read_bytes())}  {relative}\n" for path, relative in files]
+    payload = "".join(entries).encode("ascii")
+    _write_file(package_dir / "MANIFEST-SHA256.txt", payload, 0o444)
+    return _sha256(payload)
+
+
+def _prepare_profile_b_package(
+    context: IsolationContext,
+    label: str,
+    *,
+    source_commit: str = FROZEN_SOURCE_SHA,
+    previous: bool = False,
+    package_dir: Path | None = None,
+    evidence_dir: Path | None = None,
+) -> tuple[Path, Path, dict[str, str]]:
+    """Build a full synthetic package under private /run, never /evidence."""
+    if context.profile != "B":
+        pytest.fail("HARNESS_BLOCKED: full deployment packages require Profile B")
+    backend_url, gateway_url = _profile_b_database_urls(context)
+    if evidence_dir is None:
+        evidence_dir = context.evidence_dir / "fe01220-r1" / f"{label}-{uuid.uuid4()}"
+        _secure_mkdir(evidence_dir)
+    private_parent = Path("/run/fe01220-r1-packages")
+    for path in (private_parent, private_parent / context.run_id):
+        _secure_mkdir(path)
+    if package_dir is None:
+        package_dir = private_parent / context.run_id / f"{label}-{uuid.uuid4()}"
+    _secure_mkdir(package_dir)
+    _secure_mkdir(package_dir)
+    package_root = package_dir / "deploy" / "p2-003"
+    for path in (
+        package_root,
+        package_root / "scripts",
+        package_root / "offline-images",
+        package_root / "nginx",
+        package_root / "secrets",
+        package_dir / "extensions",
+    ):
+        _secure_mkdir(path)
+    _copy_control_sources(context, package_root)
+    image_ids = _write_synthetic_image_bundle(package_root, source_commit)
+
+    jar_bytes_io = io.BytesIO()
+    with zipfile.ZipFile(jar_bytes_io, mode="w", compression=zipfile.ZIP_DEFLATED) as jar:
+        jar.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\n\n")
+        jar.writestr("extension.properties", "guac-manifest-version: 1\n")
+    jar_payload = jar_bytes_io.getvalue()
+    _write_file(package_dir / "extensions" / "remote-ops-guacamole.jar", jar_payload, 0o444)
+    jar_sha = _sha256(jar_payload)
+    _write_file(
+        package_dir / "extensions" / "remote-ops-guacamole.jar.sha256",
+        f"{jar_sha}  remote-ops-guacamole.jar\n".encode("ascii"),
+        0o444,
+    )
+
+    secret_names = (
+        "app-db-password",
+        "app-db-root-password",
+        "app-gateway-key",
+        "app-control-key",
+        "app-event-key",
+        "proxmox-api-token",
+        "gateway-extension-key",
+        "gateway-db-password",
+        "gateway-db-root-password",
+        "guac-db-password",
+        "guac-db-root-password",
+        "feishu-app-secret",
+        "feishu-base-app-token",
+    )
+    secret_paths: dict[str, str] = {}
+    for index, name in enumerate(secret_names, start=1):
+        relative = f"secrets/{name}.txt"
+        value = f"r1-synthetic-secret-{index:02d}-not-a-credential\n".encode("ascii")
+        _write_file(package_root / relative, value, 0o600)
+        secret_paths[name] = relative
+    _write_file(package_root / "secrets" / "guac-connection-catalog.json", b"[]\n", 0o600)
+    _write_synthetic_tls_pair(package_root, "api")
+    _write_synthetic_tls_pair(package_root, "gateway")
+
+    nginx_template = (package_root / "nginx" / "remote-ops-p2-003-http.conf.template").read_text(
+        encoding="utf-8"
+    )
+    nginx_active = nginx_template
+    for marker, replacement in (
+        ("__REMOTE_OPS_BROWSER_SERVER_NAME__", "localhost"),
+        ("__API_BIND_PORT__", "8010"),
+        ("__GATEWAY_BIND_PORT__", "8090"),
+        ("__GUACAMOLE_BIND_PORT__", "8180"),
+        ("__FRONTEND_BIND_PORT__", "8088"),
+        ("__REMOTE_OPS_INTERNAL_CA_FILE__", "/etc/ssl/certs/ca-certificates.crt"),
+    ):
+        nginx_active = nginx_active.replace(marker, replacement)
+    _write_file(
+        package_root / "nginx" / "active-http.conf",
+        nginx_active.encode("utf-8"),
+        0o444,
+    )
+    egress = (
+        "RESULT: PASS\nMETHOD: IT_APPROVED_PROBE\nAPPROVAL_REF: R1-SYNTHETIC-TEST-ONLY\n"
+    ).encode("ascii")
+    egress_paths: dict[str, str] = {}
+    for name in ("ingress", "feishu", "rdp", "proxmox"):
+        relative = f"test-evidence/{name}-egress.txt"
+        _write_file(package_root / relative, egress, 0o600)
+        egress_paths[name] = relative
+
+    previous_source = LEGACY_R2_SOURCE_SHA if previous else source_commit
+    if previous:
+        _write_file(
+            package_dir / "SOURCE-COMMIT.txt",
+            f"{previous_source}\n".encode("ascii"),
+            0o444,
+        )
+    _write_package_manifest(package_dir, package_root, previous=previous)
+    env_rows = {
+        "COMPOSE_PROJECT_NAME": "remote-ops-p2-003",
+        "API_IMAGE": CONTROL_IMAGE,
+        "GATEWAY_IMAGE": GATEWAY_IMAGE,
+        "APP_PROXMOX_API_BASE_URL": "https://proxmox.invalid:8006/api2/json",
+        "FE012_21_IMAGE_REVISION": source_commit,
+        "FE012_21_PACKAGE_PROVENANCE_FILE": "offline-images/PACKAGE-PROVENANCE.txt",
+        "FE012_21_HOST_BACKEND_DATABASE_URL": backend_url,
+        "FE012_21_HOST_GATEWAY_DATABASE_URL": gateway_url,
+        "FE012_21_EVENT_CAPABILITIES": "v1,receipt,manual_hold",
+        "OFFLINE_IMAGE_DIR": "offline-images",
+        "APP_DATABASE_URL": "mysql+pymysql://r1_synthetic:never-used@fe01220-mysql:3306/fe01220_test_r1_m1_synthetic",
+        "APP_FILE_TRANSFER_DIRECTORY_GID": "1000",
+        "APP_CORS_ORIGINS": '["http://localhost"]',
+        "GATEWAY_BROWSER_ALLOWED_ORIGINS": '["http://localhost"]',
+        "GATEWAY_GUACAMOLE_BROWSER_ORIGIN": "http://localhost",
+        "BROWSER_TRANSPORT_MODE": "http",
+        "BROWSER_NGINX_TEMPLATE": "remote-ops-p2-003-http.conf.template",
+        "BROWSER_NGINX_CONFIG_FILE": "nginx/active-http.conf",
+        "API_BIND_PORT": "8010",
+        "GATEWAY_BIND_PORT": "8090",
+        "GUACAMOLE_BIND_PORT": "8180",
+        "FRONTEND_BIND_PORT": "8088",
+        "GUACAMOLE_ENTRYPOINT_HOST_PATH": "scripts/guacamole-entrypoint.sh",
+        "GUACAMOLE_EXTENSION_JAR_HOST_PATH": "extensions/remote-ops-guacamole.jar",
+        "GUACAMOLE_EXTENSION_JAR_SHA256": jar_sha,
+        "GUACAMOLE_CONNECTION_CATALOG_HOST_PATH": "secrets/guac-connection-catalog.json",
+        "APP_DB_PASSWORD_FILE": secret_paths["app-db-password"],
+        "APP_DB_ROOT_PASSWORD_FILE": secret_paths["app-db-root-password"],
+        "APP_GATEWAY_KEY_FILE": secret_paths["app-gateway-key"],
+        "APP_CONTROL_KEY_FILE": secret_paths["app-control-key"],
+        "APP_EVENT_KEY_FILE": secret_paths["app-event-key"],
+        "PROXMOX_API_TOKEN_FILE": secret_paths["proxmox-api-token"],
+        "GATEWAY_EXTENSION_KEY_FILE": secret_paths["gateway-extension-key"],
+        "GATEWAY_DB_PASSWORD_FILE": secret_paths["gateway-db-password"],
+        "GATEWAY_DB_ROOT_PASSWORD_FILE": secret_paths["gateway-db-root-password"],
+        "GUAC_DB_PASSWORD_FILE": secret_paths["guac-db-password"],
+        "GUAC_DB_ROOT_PASSWORD_FILE": secret_paths["guac-db-root-password"],
+        "APP_FEISHU_APP_SECRET_FILE": secret_paths["feishu-app-secret"],
+        "APP_FEISHU_BASE_APP_TOKEN_FILE": secret_paths["feishu-base-app-token"],
+        "API_TLS_KEY_FILE": "secrets/api-tls.key",
+        "API_TLS_CERT_FILE": "secrets/api-tls.crt",
+        "API_TLS_CA_FILE": "secrets/api-tls-ca.crt",
+        "GATEWAY_TLS_KEY_FILE": "secrets/gateway-tls.key",
+        "GATEWAY_TLS_CERT_FILE": "secrets/gateway-tls.crt",
+        "GATEWAY_TLS_CA_FILE": "secrets/gateway-tls-ca.crt",
+        "PROXMOX_CA_CERT_HOST_PATH": "secrets/proxmox-ca.crt",
+        "P2_003_INGRESS_EGRESS_EVIDENCE_FILE": egress_paths["ingress"],
+        "P2_003_FEISHU_EGRESS_EVIDENCE_FILE": egress_paths["feishu"],
+        "P2_003_RDP_EGRESS_EVIDENCE_FILE": egress_paths["rdp"],
+        "P2_003_PROXMOX_EGRESS_EVIDENCE_FILE": egress_paths["proxmox"],
+    }
+    _write_file(
+        package_root / ".env",
+        "".join(f"{key}={value}\n" for key, value in env_rows.items()).encode("utf-8"),
+        0o600,
+    )
+    if previous:
+        return evidence_dir, package_root, image_ids
+    return evidence_dir, package_root, image_ids
+
+
 def _regex(pattern: str) -> dict[str, str]:
     return {"regex": pattern}
 
@@ -345,6 +770,9 @@ def _admin_step(
     phase: str | None = None,
     previous: str = "NONE",
     preflight_ok: bool = False,
+    api_image_id: str = CONTROL_IMAGE_ID,
+    worker_id: str = "NONE",
+    worker_env_state: str = "STOPPED",
     reason: str = "WINDOW_END",
     barrier: dict[str, str] | None = None,
     stdout: str = "",
@@ -374,9 +802,9 @@ def _admin_step(
             ("REMOTE_OPS_CONTROL_OPERATION_ID", _regex(UUID_PATTERN)),
             ("REMOTE_OPS_CONTROL_REQUEST_HASH", _regex(HEX64_PATTERN)),
             ("REMOTE_OPS_CONTROL_SOURCE_COMMIT", FROZEN_SOURCE_SHA),
-            ("REMOTE_OPS_CONTROL_API_IMAGE_DIGEST", CONTROL_IMAGE_ID),
-            ("REMOTE_OPS_CONTROL_WORKER_CONTAINER_ID", "NONE"),
-            ("REMOTE_OPS_CONTROL_WORKER_ENV_STATE", "STOPPED"),
+            ("REMOTE_OPS_CONTROL_API_IMAGE_DIGEST", api_image_id),
+            ("REMOTE_OPS_CONTROL_WORKER_CONTAINER_ID", worker_id),
+            ("REMOTE_OPS_CONTROL_WORKER_ENV_STATE", worker_env_state),
             ("REMOTE_OPS_CONTROL_PHASE", phase),
             ("REMOTE_OPS_CONTROL_INVOCATION_ID", _regex(UUID_PATTERN)),
             ("REMOTE_OPS_CONTROL_INPUT_FINGERPRINT", _regex(HEX64_PATTERN)),
@@ -438,6 +866,7 @@ def _control_steps(
     action: str,
     *,
     barrier: dict[str, str] | None = None,
+    api_image_id: str = CONTROL_IMAGE_ID,
 ) -> list[dict[str, object]]:
     compose = _compose_prefix(package_root)
     config = {
@@ -459,7 +888,7 @@ def _control_steps(
                 "{{.Id}}",
                 CONTROL_IMAGE,
             ],
-            "stdout": CONTROL_IMAGE_ID + "\n",
+            "stdout": api_image_id + "\n",
         },
         {
             "argv": [
@@ -477,6 +906,7 @@ def _control_steps(
             _admin_step(
                 package_root,
                 "status",
+                api_image_id=api_image_id,
                 barrier=barrier,
                 stdout=(
                     "RESULT: PASS\n"
@@ -513,6 +943,7 @@ def _control_steps(
                 package_root,
                 "inspect",
                 mode="schema",
+                api_image_id=api_image_id,
                 stdout=(
                     "RESULT: PASS\n"
                     "CODE: SCHEMA_0023_OK\n"
@@ -525,6 +956,7 @@ def _control_steps(
             _admin_step(
                 package_root,
                 "apply",
+                api_image_id=api_image_id,
                 barrier=barrier,
                 stdout=(
                     "RESULT: FAIL\n"
@@ -534,6 +966,412 @@ def _control_steps(
                 ),
             )
         )
+    return steps
+
+
+def _contract_compose_json() -> str:
+    contracts = {
+        "app-migrate": ("api", ["alembic", "upgrade", "head"]),
+        "api": ("api", ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8443"]),
+        "revoke-worker": ("api", ["remote-ops-guacamole-revoke-worker"]),
+        "sync-worker": ("api", ["python", "-m", "app.tasks.feishu_sync_scheduler"]),
+        "proxmox-refresh-worker": (
+            "api",
+            ["python", "-m", "app.tasks.proxmox_refresh_scheduler"],
+        ),
+        "gateway-migrate": ("gateway", ["alembic", "upgrade", "head"]),
+        "gateway": ("gateway", ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8443"]),
+        "gateway-worker": ("gateway", ["python", "-m", "app.worker"]),
+    }
+    services: dict[str, object] = {}
+    for name, (family, command) in contracts.items():
+        services[name] = {
+            "image": CONTROL_IMAGE if family == "api" else GATEWAY_IMAGE,
+            "entrypoint": None,
+            "command": command,
+            "environment": {
+                "EVENT_CONTRACT_VERSION": "v1",
+                "FE012_21_EVENT_CONTRACT_VERSION": "v1",
+                "FE012_21_EVENT_CAPABILITIES": "v1,receipt,manual_hold",
+            },
+        }
+    return json.dumps({"services": services}, sort_keys=True) + "\n"
+
+
+def _compose_config_text() -> str:
+    """Minimal resolved Compose text covering every frozen preflight assertion."""
+    return """name: remote-ops-p2-003
+services:
+  api:
+    networks:
+      app-db:
+        gw_priority: 0
+      remote-ops-control:
+        gw_priority: 0
+      api-ingress:
+        gw_priority: 0
+      proxmox-egress:
+        gw_priority: 100
+  gateway:
+    networks:
+      gateway-db: {}
+      remote-ops-control: {}
+      guac-extension-control: {}
+      gateway-ingress: {}
+  sync-worker:
+    networks:
+      app-db: {}
+      feishu-egress: {}
+  revoke-worker:
+    networks:
+      app-db:
+        gw_priority: 0
+      remote-ops-control:
+        gw_priority: 0
+      proxmox-egress:
+        gw_priority: 100
+    secrets:
+      - app_db_password
+      - app_gateway_key
+      - gateway_tls_ca
+      - proxmox_api_token
+      - proxmox_ca_bundle.crt
+  guacamole:
+    networks:
+      guac-backend: {}
+      operator-ingress: {}
+      guac-extension-control: {}
+  gateway-migrate:
+    networks:
+      gateway-db: {}
+    depends_on:
+      gateway-db:
+        condition: service_healthy
+    secrets:
+      - gateway_db_password
+      - gateway_key
+      - control_key
+      - event_key
+  guac-schema:
+    user: "0:0"
+    network_mode: none
+networks:
+  app-db:
+    driver: bridge
+    internal: true
+  gateway-db:
+    driver: bridge
+    internal: true
+  remote-ops-control:
+    driver: bridge
+    internal: true
+  guac-extension-control:
+    driver: bridge
+    internal: true
+  guac-backend:
+    driver: bridge
+    internal: true
+  api-ingress:
+    driver: bridge
+    internal: false
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+      com.docker.network.bridge.enable_icc: "false"
+  gateway-ingress:
+    driver: bridge
+    internal: false
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+      com.docker.network.bridge.enable_icc: "false"
+  operator-ingress:
+    driver: bridge
+    internal: false
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+      com.docker.network.bridge.enable_icc: "false"
+  feishu-egress:
+    driver: bridge
+    internal: false
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "true"
+      com.docker.network.bridge.enable_icc: "false"
+  rdp-egress:
+    driver: bridge
+    internal: false
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "true"
+      com.docker.network.bridge.enable_icc: "false"
+  proxmox-egress:
+    driver: bridge
+    internal: false
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "true"
+      com.docker.network.bridge.enable_icc: "false"
+"""
+
+
+def _preflight_compose_prefix(package_root: Path) -> list[object]:
+    return [
+        "compose",
+        "--project-directory",
+        str(package_root),
+        "--env-file",
+        str(package_root / ".env"),
+        "--file",
+        str(package_root / "docker-compose.yml"),
+    ]
+
+
+def _validate_compose_prefix(package_root: Path) -> list[object]:
+    return [
+        "compose",
+        "--project-directory",
+        str(package_root),
+        "--project-name",
+        "remote-ops-p2-003",
+        "--env-file",
+        str(package_root / ".env"),
+        "-f",
+        str(package_root / "docker-compose.yml"),
+    ]
+
+
+def _profile_b_preflight_steps(package_root: Path) -> list[dict[str, object]]:
+    """Strict static Docker replies for real host-only SQLAlchemy checks."""
+    host_compose = _preflight_compose_prefix(package_root)
+    steps: list[dict[str, object]] = []
+    for _role in ("backend", "gateway"):
+        steps.extend(
+            [
+                {"argv": ["compose", "version"], "stdout": "Docker Compose version v2.40.3\n"},
+                {
+                    "argv": host_compose + ["config", "--format", "json"],
+                    "stdout": _contract_compose_json(),
+                },
+            ]
+        )
+    preflight_compose = _preflight_compose_prefix(package_root)
+    steps.extend(
+        [
+            {"argv": ["compose", "version"], "stdout": "Docker Compose version v2.40.3\n"},
+            {"argv": preflight_compose + ["config", "--quiet"]},
+            {"argv": preflight_compose + ["config"], "stdout": _compose_config_text()},
+        ]
+    )
+    return steps
+
+
+def _manifest_image_entries(package_root: Path) -> list[dict[str, str]]:
+    try:
+        entries = json.loads(
+            (package_root / "offline-images" / "MANIFEST.json").read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        pytest.fail("HARNESS_BLOCKED: synthetic image manifest is unreadable")
+    if not isinstance(entries, list) or len(entries) != 6:
+        pytest.fail("HARNESS_BLOCKED: synthetic image manifest must contain six entries")
+    return entries
+
+
+def _loaded_image_inspection_steps(package_root: Path) -> list[dict[str, object]]:
+    source_commit = (
+        (package_root / "offline-images" / "SOURCE-COMMIT.txt").read_text(encoding="ascii").strip()
+    )
+    steps: list[dict[str, object]] = []
+    for entry in _manifest_image_entries(package_root):
+        image = entry["image"]
+        image_id = entry["image_id"]
+        for format_string, output in (
+            ("{{.Id}}", image_id),
+            ("{{.Architecture}}", "amd64"),
+            ("{{.Os}}", "linux"),
+        ):
+            steps.append(
+                {
+                    "argv": ["image", "inspect", "-f", format_string, image],
+                    "stdout": output + "\n",
+                }
+            )
+        if image.startswith("remote-ops/"):
+            for format_string, output in (
+                ('{{index .Config.Labels "org.opencontainers.image.revision"}}', source_commit),
+                ('{{index .Config.Labels "com.remoteops.build.mode"}}', "online"),
+                ("{{range .RepoTags}}{{println .}}{{end}}", image + "\n"),
+            ):
+                steps.append(
+                    {
+                        "argv": ["image", "inspect", "-f", format_string, image],
+                        "stdout": output if output.endswith("\n") else output + "\n",
+                    }
+                )
+    return steps
+
+
+def _docker_load_steps(
+    package_root: Path,
+    *,
+    fail_at_first: bool = False,
+) -> list[dict[str, object]]:
+    steps: list[dict[str, object]] = []
+    archives = sorted((package_root / "offline-images").glob("*.tar"))
+    if len(archives) != 6:
+        pytest.fail("HARNESS_BLOCKED: synthetic package archive set is incomplete")
+    for index, archive in enumerate(archives):
+        step: dict[str, object] = {"argv": ["load", "--input", str(archive)]}
+        if fail_at_first and index == 0:
+            step["exit_code"] = 1
+            step["stderr"] = "R1 synthetic Docker load failure\n"
+            steps.append(step)
+            break
+        steps.append(step)
+    return steps
+
+
+def _compose_up_step(package_root: Path, *, guarded: bool, exit_code: int = 0) -> dict[str, object]:
+    argv = _compose_prefix(package_root) + ["up", "-d", "--no-build", "--remove-orphans"]
+    if guarded:
+        argv = [
+            "compose",
+            "--project-name",
+            "remote-ops-p2-003",
+            "--project-directory",
+            str(package_root),
+            "--env-file",
+            str(package_root / ".env"),
+            "-f",
+            str(package_root / "docker-compose.yml"),
+            "up",
+            "-d",
+            "--no-build",
+            "--remove-orphans",
+        ]
+    step: dict[str, object] = {"argv": argv, "exit_code": exit_code}
+    if exit_code:
+        step["stderr"] = "R1 synthetic Compose up failure\n"
+    return step
+
+
+def _l5_entrypoint_plan(package_root: Path, action: str) -> list[dict[str, object]]:
+    steps = _profile_b_preflight_steps(package_root)
+    if action in {"load-images", "deploy"}:
+        steps.extend(_docker_load_steps(package_root))
+        steps.extend(_loaded_image_inspection_steps(package_root))
+        if action == "deploy":
+            steps.append(_compose_up_step(package_root, guarded=True))
+        return steps
+    if action == "validate":
+        steps.extend(_loaded_image_inspection_steps(package_root))
+        compose = _validate_compose_prefix(package_root)
+        steps.extend(
+            [
+                {"argv": compose + ["config", "--quiet"]},
+                {
+                    "argv": compose + ["ps", "-a"],
+                    "exit_code": 1,
+                    "stderr": "R1 synthetic validation runtime listing failure\n",
+                },
+            ]
+        )
+        return steps
+    pytest.fail("HARNESS_FAILURE: unknown L5 entrypoint matrix action")
+
+
+def _rollback_compose_prefix(package_root: Path) -> list[object]:
+    return [
+        "compose",
+        "--project-directory",
+        str(package_root),
+        "--env-file",
+        str(package_root / ".env"),
+        "-f",
+        str(package_root / "docker-compose.yml"),
+    ]
+
+
+def _l5_rollback_plan(
+    current_root: Path,
+    previous_root: Path,
+    *,
+    failure_case: str,
+) -> list[dict[str, object]]:
+    steps = _profile_b_preflight_steps(current_root)
+    current_compose = _rollback_compose_prefix(current_root)
+    kill_switch: dict[str, object] = {
+        "argv": current_compose
+        + [
+            "--profile",
+            "admin",
+            "run",
+            "--rm",
+            "--no-deps",
+            "--pull",
+            "never",
+            "-T",
+            "admin-cli",
+            "python",
+            "-m",
+            "app.cli",
+            "file-transfer-kill-switch",
+            "--enabled",
+        ]
+    }
+    if failure_case == "rollback-kill-switch":
+        kill_switch.update(exit_code=1, stderr="R1 synthetic kill-switch failure\n")
+        steps.append(kill_switch)
+        return steps
+    steps.append(kill_switch)
+    down: dict[str, object] = {"argv": current_compose + ["down", "--remove-orphans"]}
+    if failure_case == "rollback-down":
+        down.update(exit_code=1, stderr="R1 synthetic Compose down failure\n")
+        steps.append(down)
+        return steps
+    steps.append(down)
+
+    steps.extend(_profile_b_preflight_steps(previous_root))
+    if failure_case == "rollback-nested-deploy-load":
+        steps.extend(_docker_load_steps(previous_root, fail_at_first=True))
+        return steps
+    steps.extend(_docker_load_steps(previous_root))
+    steps.extend(_loaded_image_inspection_steps(previous_root))
+    steps.append(
+        _compose_up_step(
+            previous_root,
+            guarded=True,
+            exit_code=1 if failure_case == "rollback-nested-deploy-up" else 0,
+        )
+    )
+    if failure_case == "rollback-nested-deploy-up":
+        return steps
+
+    steps.extend(_profile_b_preflight_steps(previous_root))
+    status_compose = _compose_prefix(previous_root)
+    steps.append(
+        {
+            "argv": status_compose + ["ps", "-a"],
+            "exit_code": 1 if failure_case == "rollback-nested-status" else 0,
+            "stderr": (
+                "R1 synthetic nested status failure\n"
+                if failure_case == "rollback-nested-status"
+                else ""
+            ),
+        }
+    )
+    if failure_case == "rollback-nested-status":
+        return steps
+
+    steps.extend(_profile_b_preflight_steps(previous_root))
+    steps.extend(_loaded_image_inspection_steps(previous_root))
+    validate_compose = _validate_compose_prefix(previous_root)
+    steps.extend(
+        [
+            {"argv": validate_compose + ["config", "--quiet"]},
+            {
+                "argv": validate_compose + ["ps", "-a"],
+                "exit_code": 1,
+                "stderr": "R1 synthetic nested validation failure\n",
+            },
+        ]
+    )
     return steps
 
 
@@ -552,8 +1390,8 @@ def _install_docker_plan(context: IsolationContext, steps: list[dict[str, object
             os.unlink(path)
 
 
-def _process_environment() -> dict[str, str]:
-    return {
+def _process_environment(extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    environment = {
         "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "HOME": "/root",
         "LANG": "C.UTF-8",
@@ -561,6 +1399,9 @@ def _process_environment() -> dict[str, str]:
         "FE01220_R1_DOCKER_PLAN": str(DOCKER_PLAN_PATH),
         "FE01220_R1_DOCKER_TRACE": str(DOCKER_TRACE_PATH),
     }
+    if extra_env:
+        environment.update(extra_env)
+    return environment
 
 
 def _read_trace() -> list[dict[str, object]]:
@@ -573,11 +1414,17 @@ def _read_trace() -> list[dict[str, object]]:
     return rows
 
 
-def _start_script(script: Path, args: list[str], package_root: Path) -> subprocess.Popen[str]:
+def _start_script(
+    script: Path,
+    args: list[str],
+    package_root: Path,
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.Popen[str]:
     return subprocess.Popen(
         ["bash", str(script), *args],
         cwd=package_root,
-        env=_process_environment(),
+        env=_process_environment(extra_env),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -844,6 +1691,49 @@ def _process_cleanup_plan(
     return signalable, unknown, reused
 
 
+def _l3_process_ledgers(
+    observed_records: list[dict[str, object]],
+    owned_records: list[dict[str, object]],
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    """Retain the complete pre-signal tree separately from exact owned PIDs."""
+    observed = [dict(row) for row in observed_records]
+    observed_identities = {(int(row["pid"]), int(row["starttime"])) for row in observed}
+    for row in owned_records:
+        identity = (int(row["pid"]), int(row["starttime"]))
+        if identity not in observed_identities:
+            observed.append(dict(row))
+            observed_identities.add(identity)
+    return [dict(row) for row in owned_records], observed
+
+
+def _unowned_observed_processes(
+    observed: list[dict[str, object]],
+    owned: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    owned_identities = {(int(row["pid"]), int(row["starttime"])) for row in owned}
+    return [
+        dict(row)
+        for row in observed
+        if (int(row["pid"]), int(row["starttime"])) not in owned_identities
+    ]
+
+
+def _merge_observed_unknown_processes(
+    current_unknown: list[dict[str, object]],
+    observed: list[dict[str, object]],
+    owned: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    """Keep pre-signal unknowns visible even after their parent tree vanishes."""
+    result = [dict(row) for row in current_unknown]
+    seen = {(int(row["pid"]), int(row["starttime"])) for row in result}
+    for row in _unowned_observed_processes(observed, owned):
+        identity = (int(row["pid"]), int(row["starttime"]))
+        if identity not in seen:
+            result.append({**row, "observed_before_signal": True})
+            seen.add(identity)
+    return result
+
+
 def _process_snapshot(record: dict[str, object]) -> dict[str, object]:
     pid = int(record["pid"])
     expected_starttime = int(record["starttime"])
@@ -898,7 +1788,9 @@ def _has_process_cleanup_blockers(
 
 def _collect_l3_observation(
     registered: list[dict[str, object]],
+    observed: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
+    observed = observed if observed is not None else registered
     captured_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
     try:
         marker_bytes = GATE_PATH.read_bytes()
@@ -934,6 +1826,11 @@ def _collect_l3_observation(
         "captured_at_utc": captured_at.replace("+00:00", "Z"),
         "marker": marker,
         "processes": [_process_snapshot(row) for row in registered],
+        "observed_processes": [_process_snapshot(row) for row in observed],
+        "unowned_observed_processes": [
+            _process_snapshot(row) for row in _unowned_observed_processes(observed, registered)
+        ],
+        "pre_signal_descendant_identities": observed,
         "locks": locks,
     }
 
@@ -943,8 +1840,9 @@ def _write_l3_immediate_observation(
     target: str,
     signum: int,
     registered: list[dict[str, object]],
+    observed: list[dict[str, object]],
 ) -> dict[str, object]:
-    document = _collect_l3_observation(registered)
+    document = _collect_l3_observation(registered, observed)
     name = f"fe01220-r1-l3-immediate-{target}-{signal.Signals(signum).name}-{context.run_id}.json"
     path = context.evidence_dir / name
     try:
@@ -964,7 +1862,9 @@ def _write_process_cleanup_blocker(
     run_id: str,
     case: str,
     registered: list[dict[str, object]],
+    observed: list[dict[str, object]],
     unknown: list[dict[str, object]],
+    unknown_observed: list[dict[str, object]],
     reused: list[dict[str, object]],
     remaining: list[dict[str, object]],
     cleanup_errors: list[str],
@@ -976,7 +1876,16 @@ def _write_process_cleanup_blocker(
         return [
             {
                 key: row[key]
-                for key in ("role", "pid", "ppid", "pgid", "sid", "starttime", "state")
+                for key in (
+                    "role",
+                    "pid",
+                    "ppid",
+                    "pgid",
+                    "sid",
+                    "starttime",
+                    "state",
+                    "observed_before_signal",
+                )
                 if key in row
             }
             for row in rows
@@ -987,7 +1896,9 @@ def _write_process_cleanup_blocker(
         "run_id": run_id,
         "case": case,
         "registered_identities": identity_rows(registered),
+        "observed_identities": identity_rows(observed),
         "unknown_descendants": identity_rows(unknown),
+        "unknown_observed_descendants": identity_rows(unknown_observed),
         "pid_reuse": identity_rows(reused),
         "remaining_registered": identity_rows(remaining),
         "cleanup_errors": cleanup_errors,
@@ -1009,11 +1920,13 @@ def _cleanup_registered_processes(
     barrier: _SocketBarrier,
     registered: list[dict[str, object]],
     *,
+    observed: list[dict[str, object]] | None = None,
     evidence_dir: Path,
     run_id: str,
     case: str,
 ) -> None:
     """Release the barrier and clean every exact registered process generation."""
+    observed = observed if observed is not None else list(registered)
     barrier.release()
     cleanup_errors: list[str] = []
     scan_errors: list[str] = []
@@ -1023,6 +1936,7 @@ def _cleanup_registered_processes(
         current = []
         scan_errors.append("INITIAL_DESCENDANT_SCAN_FAILED")
     ordered, unknown, reused = _process_cleanup_plan(registered, current, root_pid=owner.pid)
+    unknown = _merge_observed_unknown_processes(unknown, observed, registered)
     for row in ordered:
         identity = (int(row["pid"]), int(row["starttime"]))
         try:
@@ -1080,7 +1994,11 @@ def _cleanup_registered_processes(
     _, final_unknown, final_reused = _process_cleanup_plan(
         registered, final_current, root_pid=owner.pid
     )
-    unknown.extend(final_unknown)
+    unknown = _merge_observed_unknown_processes(
+        unknown + final_unknown,
+        observed,
+        registered,
+    )
     reused.extend(final_reused)
 
     def dedupe(rows: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -1103,7 +2021,9 @@ def _cleanup_registered_processes(
             run_id=run_id,
             case=case,
             registered=registered,
+            observed=observed,
             unknown=unknown,
+            unknown_observed=_unowned_observed_processes(observed, registered),
             reused=reused,
             remaining=remaining,
             cleanup_errors=cleanup_errors,
@@ -1299,6 +2219,131 @@ def test_guard_source_hash_manifest_matches_the_explicit_git_export() -> None:
         assert hashlib.sha256(path.read_bytes()).hexdigest() == expected
 
 
+def test_r1_synthetic_oci_archive_binds_index_manifest_config_and_layer() -> None:
+    for image, expect_custom in (
+        ("remote-ops/api:r1-isolated-test", True),
+        ("mysql:8.4", False),
+    ):
+        payload, image_id = _synthetic_image_archive(image, FROZEN_SOURCE_SHA)
+        with tarfile.open(fileobj=io.BytesIO(payload), mode="r:") as archive:
+            members = archive.getmembers()
+            names = [member.name for member in members]
+            assert len(names) == len(set(names))
+            legacy = json.load(archive.extractfile("manifest.json"))
+            index = json.load(archive.extractfile("index.json"))
+            assert legacy[0]["RepoTags"] == [image]
+            root = index["manifests"][0]
+            assert root["mediaType"] == "application/vnd.oci.image.manifest.v1+json"
+            assert root["digest"] == image_id
+            repository, tag = image.rsplit(":", 1)
+            if "/" not in repository:
+                repository = f"library/{repository}"
+            assert root["annotations"] == {
+                "io.containerd.image.name": f"docker.io/{repository}:{tag}",
+                "org.opencontainers.image.ref.name": tag,
+            }
+            image_manifest_payload = archive.extractfile(f"blobs/sha256/{image_id[7:]}").read()
+            assert _sha256(image_manifest_payload) == image_id[7:]
+            assert root["size"] == len(image_manifest_payload)
+            image_manifest = json.loads(image_manifest_payload.decode("utf-8"))
+            config_descriptor = image_manifest["config"]
+            config_payload = archive.extractfile(
+                f"blobs/sha256/{config_descriptor['digest'][7:]}"
+            ).read()
+            assert _sha256(config_payload) == config_descriptor["digest"][7:]
+            assert len(config_payload) == config_descriptor["size"]
+            config = json.loads(config_payload.decode("utf-8"))
+            assert config["architecture"] == "amd64"
+            assert config["os"] == "linux"
+            if expect_custom:
+                assert config["config"]["Labels"]["org.opencontainers.image.revision"] == (
+                    FROZEN_SOURCE_SHA
+                )
+            else:
+                assert config["config"]["Labels"] == {}
+            assert legacy[0]["Config"] == f"blobs/sha256/{config_descriptor['digest'][7:]}"
+            assert len(legacy[0]["Layers"]) == len(image_manifest["layers"]) == 1
+            layer_descriptor = image_manifest["layers"][0]
+            layer_payload = archive.extractfile(
+                f"blobs/sha256/{layer_descriptor['digest'][7:]}"
+            ).read()
+            assert _sha256(layer_payload) == layer_descriptor["digest"][7:]
+            assert len(layer_payload) == layer_descriptor["size"]
+            assert legacy[0]["Layers"] == [f"blobs/sha256/{layer_descriptor['digest'][7:]}"]
+
+
+def test_r1_synthetic_image_bundle_and_docker_plan_have_frozen_shape(
+    tmp_path: Path,
+) -> None:
+    package_root = tmp_path / "current" / "deploy" / "p2-003"
+    (package_root / "offline-images").mkdir(parents=True)
+    image_ids = _write_synthetic_image_bundle(package_root, FROZEN_SOURCE_SHA)
+    entries = _manifest_image_entries(package_root)
+    assert len(entries) == len(image_ids) == 6
+    assert {row["image"] for row in entries} == set(image_ids)
+    for row in entries:
+        archive_path = package_root / "offline-images" / row["archive"]
+        archive_bytes = archive_path.read_bytes()
+        assert row["image_id"] == image_ids[row["image"]]
+        assert row["sha256"] == _sha256(archive_bytes)
+    manifest_payload = (package_root / "offline-images" / "MANIFEST.json").read_bytes()
+    manifest_hash = (package_root / "offline-images" / "MANIFEST.sha256").read_text(
+        encoding="ascii"
+    )
+    assert manifest_hash.startswith(_sha256(manifest_payload) + "  ")
+    load_plan = _l5_entrypoint_plan(package_root, "load-images")
+    deploy_plan = _l5_entrypoint_plan(package_root, "deploy")
+    validate_plan = _l5_entrypoint_plan(package_root, "validate")
+    assert len(load_plan) == 37
+    assert len(deploy_plan) == 38
+    assert len(validate_plan) == 33
+    assert load_plan[7]["argv"] == [
+        "load",
+        "--input",
+        str(package_root / "offline-images" / "00-api.tar"),
+    ]
+    assert deploy_plan[-1]["argv"][-4:] == [
+        "up",
+        "-d",
+        "--no-build",
+        "--remove-orphans",
+    ]
+    assert validate_plan[-1]["argv"][-2:] == ["ps", "-a"]
+    assert validate_plan[-1]["exit_code"] == 1
+    assert all(
+        isinstance(step.get("argv"), list)
+        and all(isinstance(argument, str) for argument in step["argv"])
+        for plan in (load_plan, deploy_plan, validate_plan)
+        for step in plan
+    )
+    previous_root = tmp_path / "previous" / "deploy" / "p2-003"
+    (previous_root / "offline-images").mkdir(parents=True)
+    _write_synthetic_image_bundle(previous_root, LEGACY_R2_SOURCE_SHA)
+    rollback_cases = (
+        "rollback-kill-switch",
+        "rollback-down",
+        "rollback-nested-deploy-load",
+        "rollback-nested-deploy-up",
+        "rollback-nested-status",
+        "rollback-nested-validate",
+    )
+    rollback_plans = [
+        _l5_rollback_plan(current_root=package_root, previous_root=previous_root, failure_case=case)
+        for case in rollback_cases
+    ]
+    assert all(plan[-1]["exit_code"] == 1 for plan in rollback_plans)
+    assert all(
+        isinstance(step.get("argv"), list)
+        and all(isinstance(argument, str) for argument in step["argv"])
+        for plan in rollback_plans
+        for step in plan
+    )
+    assert rollback_plans[0][-1]["argv"][-2:] == [
+        "file-transfer-kill-switch",
+        "--enabled",
+    ]
+
+
 def test_process_cleanup_plan_keeps_duplicate_roles_and_blocks_unknown_or_reused_pids() -> None:
     registered = [
         {
@@ -1378,6 +2423,73 @@ def test_process_cleanup_plan_keeps_duplicate_roles_and_blocks_unknown_or_reused
         unknown=[],
         reused=[],
         remaining=remaining,
+        cleanup_errors=[],
+        scan_errors=[],
+    )
+
+
+def test_l3_unowned_pre_signal_child_survives_parent_tree_regression_as_blocker() -> None:
+    owned_candidates = [
+        {"role": "bash", "pid": 99, "ppid": 1, "pgid": 99, "sid": 99, "starttime": 10},
+        {
+            "role": "control-python",
+            "pid": 100,
+            "ppid": 99,
+            "pgid": 99,
+            "sid": 99,
+            "starttime": 20,
+        },
+        {
+            "role": "docker-adapter",
+            "pid": 101,
+            "ppid": 100,
+            "pgid": 101,
+            "sid": 101,
+            "starttime": 30,
+        },
+    ]
+    unknown_child = {
+        "role": "child",
+        "pid": 102,
+        "ppid": 101,
+        "pgid": 101,
+        "sid": 101,
+        "starttime": 40,
+    }
+    registered, observed = _l3_process_ledgers(
+        [*owned_candidates, unknown_child],
+        owned_candidates,
+    )
+
+    # Once the interrupted parent exits, rescanning only its tree can miss an
+    # orphan. The pre-signal inventory must still force a cleanup blocker.
+    signalable, current_unknown, reused = _process_cleanup_plan(
+        registered,
+        [],
+        root_pid=99,
+    )
+    unknown = _merge_observed_unknown_processes(current_unknown, observed, registered)
+
+    assert {
+        (int(row["pid"]), int(row["starttime"])) for row in signalable
+    } == {
+        (int(row["pid"]), int(row["starttime"])) for row in registered
+    }
+    assert current_unknown == []
+    assert reused == []
+    assert [(int(row["pid"]), int(row["starttime"])) for row in observed] == [
+        (99, 10),
+        (100, 20),
+        (101, 30),
+        (102, 40),
+    ]
+    assert len(unknown) == 1
+    assert unknown[0]["pid"] == 102
+    assert unknown[0]["observed_before_signal"] is True
+    assert _has_process_cleanup_blockers(
+        unknown=unknown,
+        reused=[],
+        remaining=[],
         cleanup_errors=[],
         scan_errors=[],
     )
@@ -1903,6 +3015,150 @@ def test_l4_real_enable_stops_on_real_fail_first_preflight(
     )
 
 
+def test_l4_profile_b_enable_success_uses_real_host_schema_preflight(
+    tmp_path: Path,
+) -> None:
+    context = _integration_context("B")
+    started = time.monotonic()
+    _assert_private_runtime_paths()
+    _prepare_private_gate_directory()
+    run_dir, package_root, image_ids = _prepare_profile_b_package(
+        context, "l4-profile-b-enable-success"
+    )
+    api_image_id = image_ids[CONTROL_IMAGE]
+    wrapper = package_root / "scripts" / "proxmox-refresh-control.sh"
+    steps = _control_steps(package_root, "enable", api_image_id=api_image_id)
+    steps.extend(_profile_b_preflight_steps(package_root))
+    steps.extend(
+        [
+            _admin_step(
+                package_root,
+                "inspect",
+                action="enable",
+                mode="preflight",
+                phase="PREFLIGHT",
+                previous="NONE",
+                preflight_ok=False,
+                api_image_id=api_image_id,
+                reason="ACTIVATION_BEGIN",
+                stdout=(
+                    "RESULT: PASS\n"
+                    "CODE: ACTIVATION_PREFLIGHT_OK\n"
+                    "FENCE_STATE: CONFIRMED_FALSE\n"
+                    "DRAIN_STATE: NOT_ATTEMPTED\n"
+                ),
+            ),
+            {
+                "argv": _compose_prefix(package_root) + ["ps", "-aq", "proxmox-refresh-worker"],
+                "stdout": "",
+            },
+            {
+                "argv": _compose_prefix(package_root)
+                + [
+                    "up",
+                    "-d",
+                    "--pull",
+                    "never",
+                    "--no-build",
+                    "--no-deps",
+                    "--force-recreate",
+                    "--wait",
+                    "--wait-timeout",
+                    "95",
+                    "proxmox-refresh-worker",
+                ]
+            },
+            {
+                "argv": _compose_prefix(package_root) + ["ps", "-aq", "proxmox-refresh-worker"],
+                "stdout": "b" * 64 + "\n",
+            },
+            {
+                "argv": ["inspect", "b" * 64],
+                "stdout": json.dumps(
+                    [
+                        {
+                            "Id": "b" * 64,
+                            "Image": api_image_id,
+                            "Config": {
+                                "Labels": {"org.opencontainers.image.revision": FROZEN_SOURCE_SHA},
+                                "Cmd": ["python", "-m", "app.tasks.proxmox_refresh_scheduler"],
+                                "Env": ["APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=true"],
+                            },
+                            "State": {"Status": "running"},
+                        }
+                    ]
+                )
+                + "\n",
+            },
+            {"argv": ["exec", "b" * 64, "id", "-u"], "stdout": "0\n"},
+            _admin_step(
+                package_root,
+                "apply",
+                action="enable",
+                phase="APPLY",
+                previous="NONE",
+                preflight_ok=True,
+                api_image_id=api_image_id,
+                worker_id="b" * 64,
+                worker_env_state="ENABLED",
+                reason="ACTIVATION_BEGIN",
+                stdout=(
+                    "RESULT: PASS\n"
+                    "CODE: CONTROL_CHANGED\n"
+                    "FENCE_STATE: CONFIRMED_TRUE\n"
+                    "DRAIN_STATE: NOT_ATTEMPTED\n"
+                ),
+            ),
+        ]
+    )
+    _install_docker_plan(context, steps)
+
+    process_started = time.monotonic()
+    process = _start_script(
+        wrapper,
+        ["enable", "--reason", "ACTIVATION_BEGIN"],
+        package_root,
+    )
+    exit_code, output = _finish_process(
+        process,
+        timeout=_remaining_deadline(process_started, 320),
+    )
+    calls = _read_trace()
+    assert exit_code == 0, output
+    assert "CODE: ENABLE_CONFIRMED" in output
+    assert "CONTROL_CODE: CONTROL_CHANGED" in output
+    assert "FENCE_STATE: CONFIRMED_TRUE" in output
+    assert not GATE_PATH.exists()
+    assert _lock_holders(LOCK_PATH) == []
+    assert len(calls) == len(steps)
+    assert all(row.get("decision") == "STUB" for row in calls)
+    assert [row["argv"] for row in calls[4:11]] == [step["argv"] for step in steps[4:11]]
+
+    _write_case_evidence(
+        tmp_path / "fe01220-r1-l4-profile-b-enable-success.json",
+        {
+            "schema": "fe01220-r1-linux-case-evidence-v1",
+            "run_id": context.run_id,
+            "profile": "B",
+            "source_commit": FROZEN_SOURCE_SHA,
+            "case": "L4-profile-b-enable-success",
+            "entrypoint": "proxmox-refresh-control.sh enable",
+            "host_schema_preflight": "real-read-only-sqlalchemy-backend-and-gateway",
+            "docker_responses": "STRICT_STATIC_TEST_ADAPTER",
+            "docker_trace": calls,
+            "synthetic_egress_evidence": "R1_SYNTHETIC_TEST_ONLY_NO_COMPANY_APPROVAL",
+            "worker_container_identity": "b" * 64,
+            "exit_code": exit_code,
+            "marker_present_after_success": False,
+            "lock_holders_after_success": [],
+            "package_credentials_path": "PRIVATE_RUN_TMPFS_NOT_RECORDED",
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "harness_result": "PASS",
+            "acceptance": "LOCAL_DISPOSABLE_TEST_ONLY",
+        },
+    )
+
+
 def test_l4_enable_worker_identity_unknown_stops_before_preflight(
     tmp_path: Path,
 ) -> None:
@@ -2194,6 +3450,164 @@ def test_l5_real_rollback_entrypoint_retains_failure_marker_after_preflight_reje
     )
 
 
+@pytest.mark.parametrize("action", ("load-images", "deploy", "validate"))
+def test_l5_deploy_entrypoint_response_matrix(action: str, tmp_path: Path) -> None:
+    context = _integration_context("B")
+    started = time.monotonic()
+    _assert_private_runtime_paths()
+    _prepare_private_gate_directory()
+    _evidence_dir, package_root, _image_ids = _prepare_profile_b_package(context, f"l5-{action}")
+    deploy = package_root / "scripts" / "ubuntu-deploy.sh"
+    steps = _l5_entrypoint_plan(package_root, action)
+    _install_docker_plan(context, steps)
+
+    process_started = time.monotonic()
+    process = _start_script(deploy, [action], package_root)
+    exit_code, output = _finish_process(
+        process,
+        timeout=_remaining_deadline(process_started, 360),
+    )
+    calls = _read_trace()
+    assert len(calls) == len(steps)
+    assert all(row.get("decision") == "STUB" for row in calls)
+    if action == "validate":
+        assert exit_code != 0
+        assert calls[-1]["argv"] == _validate_compose_prefix(package_root) + ["ps", "-a"]
+        assert not GATE_PATH.exists()
+    else:
+        assert exit_code == 0, output
+        assert f"ACTION: {action}" in output
+        assert not GATE_PATH.exists()
+        assert _lock_holders(LOCK_PATH) == []
+
+    _write_case_evidence(
+        tmp_path / f"fe01220-r1-l5-{action}.json",
+        {
+            "schema": "fe01220-r1-linux-case-evidence-v1",
+            "run_id": context.run_id,
+            "profile": "B",
+            "source_commit": FROZEN_SOURCE_SHA,
+            "case": f"L5-{action}-response-matrix",
+            "entrypoint": f"ubuntu-deploy.sh {action}",
+            "host_schema_preflight": "real-read-only-sqlalchemy-backend-and-gateway",
+            "docker_responses": "STRICT_STATIC_TEST_ADAPTER",
+            "docker_trace": calls,
+            "synthetic_egress_evidence": "R1_SYNTHETIC_TEST_ONLY_NO_COMPANY_APPROVAL",
+            "synthetic_oci_archives": "VALIDATED_BY_UNCHANGED_IMAGE_PROVENANCE_SCRIPT",
+            "exit_code": exit_code,
+            "marker_present_after_case": GATE_PATH.exists(),
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "harness_result": "PASS",
+            "acceptance": "LOCAL_DISPOSABLE_TEST_ONLY",
+            "note": (
+                "validate reaches the unchanged runtime validator and stops at its injected "
+                "strict-adapter ps response"
+                if action == "validate"
+                else "all package credentials remained in private /run tmpfs"
+            ),
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "failure_case",
+    (
+        "rollback-kill-switch",
+        "rollback-down",
+        "rollback-nested-deploy-load",
+        "rollback-nested-deploy-up",
+        "rollback-nested-status",
+        "rollback-nested-validate",
+    ),
+)
+def test_l5_nested_rollback_failure_response_matrix(
+    failure_case: str,
+    tmp_path: Path,
+) -> None:
+    context = _integration_context("B")
+    started = time.monotonic()
+    _assert_private_runtime_paths()
+    _prepare_private_gate_directory()
+    evidence_dir = context.evidence_dir / "fe01220-r1" / f"{failure_case}-{uuid.uuid4()}"
+    _secure_mkdir(evidence_dir)
+    private_run_root = Path("/run/fe01220-r1-packages") / context.run_id
+    _secure_mkdir(private_run_root)
+    pair_root = private_run_root / f"{failure_case}-{uuid.uuid4()}"
+    _secure_mkdir(pair_root)
+    current_dir = pair_root / "current"
+    previous_dir = pair_root / "previous"
+    _evidence, current_root, _current_ids = _prepare_profile_b_package(
+        context,
+        f"{failure_case}-current",
+        package_dir=current_dir,
+        evidence_dir=evidence_dir,
+    )
+    _evidence, previous_root, _previous_ids = _prepare_profile_b_package(
+        context,
+        f"{failure_case}-previous",
+        source_commit=LEGACY_R2_SOURCE_SHA,
+        previous=True,
+        package_dir=previous_dir,
+        evidence_dir=evidence_dir,
+    )
+    previous_manifest_sha = _sha256((previous_dir / "MANIFEST-SHA256.txt").read_bytes())
+    plan = _l5_rollback_plan(current_root, previous_root, failure_case=failure_case)
+    _install_docker_plan(context, plan)
+
+    process_started = time.monotonic()
+    process = _start_script(
+        current_root / "scripts" / "ubuntu-deploy.sh",
+        ["rollback"],
+        current_root,
+        extra_env={
+            "PREVIOUS_PACKAGE_DIR": str(previous_dir),
+            "PREVIOUS_PACKAGE_APPROVED": "YES",
+            "PREVIOUS_PACKAGE_MANIFEST_SHA256": previous_manifest_sha,
+        },
+    )
+    exit_code, _output = _finish_process(
+        process,
+        timeout=_remaining_deadline(process_started, 1810),
+    )
+    calls = _read_trace()
+    assert exit_code != 0
+    assert len(calls) == len(plan)
+    assert all(row.get("decision") == "STUB" for row in calls)
+    assert calls[-1]["argv"] == plan[-1]["argv"]
+    marker = json.loads(GATE_PATH.read_text(encoding="utf-8"))
+    assert marker.get("version") == 2
+    assert marker.get("action") == "rollback"
+    assert marker.get("phase") == "ROLLBACK_STARTED"
+    assert marker.get("result_code") == "DEPLOY_OPERATION_UNKNOWN"
+    assert marker.get("service") == "rollback"
+    assert re.fullmatch(UUID_PATTERN, str(marker.get("invocation_id", "")))
+    assert _lock_holders(LOCK_PATH) == []
+
+    _write_case_evidence(
+        tmp_path / f"fe01220-r1-l5-{failure_case}.json",
+        {
+            "schema": "fe01220-r1-linux-case-evidence-v1",
+            "run_id": context.run_id,
+            "profile": "B",
+            "source_commit": FROZEN_SOURCE_SHA,
+            "case": failure_case,
+            "entrypoint": "ubuntu-deploy.sh rollback -> rollback.sh -> previous package scripts",
+            "host_schema_preflight": "real-read-only-sqlalchemy-backend-and-gateway",
+            "docker_responses": "STRICT_STATIC_TEST_ADAPTER",
+            "docker_trace": calls,
+            "synthetic_egress_evidence": "R1_SYNTHETIC_TEST_ONLY_NO_COMPANY_APPROVAL",
+            "exit_code": exit_code,
+            "marker_after_failure": marker,
+            "lock_holders_after_failure": [],
+            "package_credentials_path": "PRIVATE_RUN_TMPFS_NOT_RECORDED",
+            "previous_source_commit": LEGACY_R2_SOURCE_SHA,
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "harness_result": "PASS",
+            "acceptance": "LOCAL_DISPOSABLE_TEST_ONLY",
+        },
+    )
+
+
 def test_guard_l5_docker_adapter_source_has_no_real_command_fallback() -> None:
     source = (FIXTURE_ROOT / "docker_adapter.py").read_text(encoding="utf-8")
     assert "os.exec" not in source
@@ -2401,6 +3815,7 @@ def test_l3_exact_process_interruption_leaves_retry_blocking_marker(
     barrier_path = run_dir / "admin-apply.sock"
     barrier = _SocketBarrier(barrier_path)
     registered: list[dict[str, object]] = []
+    observed: list[dict[str, object]] = []
     immediate_snapshots: list[dict[str, object]] = []
     owner: subprocess.Popen[str] | None = None
     try:
@@ -2437,7 +3852,10 @@ def test_l3_exact_process_interruption_leaves_retry_blocking_marker(
         assert control_python["sid"] == root_record["sid"]
         assert adapter["pgid"] == adapter["pid"]
         assert adapter["sid"] == adapter["pid"]
-        registered.extend((control_python, adapter))
+        registered, observed = _l3_process_ledgers(
+            records,
+            [root_record, control_python, adapter],
+        )
         assert context.proof.get("init_enabled") is True
         assert context.proof.get("pid_mode") == "private"
         assert _fd9_holds_lock(int(root_record["pid"]))
@@ -2459,6 +3877,7 @@ def test_l3_exact_process_interruption_leaves_retry_blocking_marker(
                     target,
                     signum,
                     registered,
+                    observed,
                 )
             )
 
@@ -2534,6 +3953,13 @@ def test_l3_exact_process_interruption_leaves_retry_blocking_marker(
         immediate_parsed = immediate_marker.get("parsed")
         assert isinstance(immediate_parsed, dict)
         assert immediate_parsed.get("phase") == "CONTROL_APPLY_STARTED"
+        assert immediate_after_signal.get("pre_signal_descendant_identities") == observed
+        assert len(immediate_after_signal.get("observed_processes", [])) == len(observed)
+        if _unowned_observed_processes(observed, registered):
+            pytest.fail(
+                "HARNESS_BLOCKED: an unowned pre-signal child requires outer "
+                "exact-container cleanup"
+            )
 
         adapter_orphan = _assert_registered_process_identity(adapter)
         assert adapter_orphan is not None and adapter_orphan["ppid"] == 1
@@ -2566,7 +3992,7 @@ def test_l3_exact_process_interruption_leaves_retry_blocking_marker(
         )
         assert _lock_holders(LOCK_PATH) == []
 
-        post_cleanup_observation = _collect_l3_observation(registered)
+        post_cleanup_observation = _collect_l3_observation(registered, observed)
         post_cleanup_marker = post_cleanup_observation.get("marker")
         assert isinstance(post_cleanup_marker, dict)
         assert post_cleanup_marker.get("status") == "PRESENT"
@@ -2625,6 +4051,7 @@ def test_l3_exact_process_interruption_leaves_retry_blocking_marker(
                     {key: row[key] for key in ("role", "pid", "ppid", "pgid", "sid", "starttime")}
                     for row in (root_record, control_python, adapter)
                 ],
+                "pre_signal_descendants": observed,
                 "marker_before_interruption": marker_before,
                 "immediate_after_signal": immediate_after_signal,
                 "post_cleanup_observation": post_cleanup_observation,
@@ -2655,6 +4082,7 @@ def test_l3_exact_process_interruption_leaves_retry_blocking_marker(
                 owner,
                 barrier,
                 registered,
+                observed=observed,
                 evidence_dir=context.evidence_dir,
                 run_id=context.run_id,
                 case="L3-process-interruption",

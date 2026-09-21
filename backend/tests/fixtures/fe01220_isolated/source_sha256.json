@@ -96,6 +96,7 @@
     "deploy/p2-003/scripts/ubuntu-preflight.sh": "94e3f18f03deb3a5b4322944b4f740fbf929d07ba4df39786e584492e57434c9",
     "deploy/p2-003/scripts/ubuntu-validate.sh": "752d862097dd68e7e12802b846981c729fa26847b31b9a23f02fb600bc3b2d29",
     "deploy/p2-003/scripts/validate-browser-origin.py": "2af47b8be3eb2eed45a01801e10967ae58986bcdba250be09cc71fbef4fcd8ec",
+    "deploy/p2-003/scripts/validate-egress-evidence.sh": "27134c45208a63064b62f330acf917711b863d40e4bcdb113c53864244a37381",
     "deploy/p2-003/scripts/validate-extension-jar.sh": "cdc9229ee6f7a1b24c775e05f1030d9035f67493844bb20083cbc6c1901bc747",
     "deploy/p2-003/scripts/validate-image-provenance.sh": "116f85c3d6815788470035b2461c857c6e06f59daa95f3f0203ce5dc994435cd",
     "deploy/p2-003/scripts/validate-nginx-browser.py": "3ba5f119ff08adb8cc380be291303b9fdbb1a1e439d91ca4b6bb21f5ec4aada1"
