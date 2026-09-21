@@ -548,21 +548,49 @@ def _summary(audit: AuditLog) -> dict[str, object]:
 def _same_request_audit(audit: AuditLog, request: ControlRequest) -> bool:
     summary = _summary(audit)
     return (
-        summary.get("service_actor") == CONTROL_SERVICE_ACTOR
+        audit.action == CONTROL_AUDIT_ACTION
+        and audit.object_type == CONTROL_OBJECT_TYPE
+        and audit.actor_user_id is None
+        and audit.source_ip is None
+        and summary.get("trigger") == CONTROL_TRIGGER
+        and summary.get("service_actor") == CONTROL_SERVICE_ACTOR
+        and summary.get("operation_id") == request.operation_id
         and summary.get("action") == request.action
-        and summary.get("requested_enabled") == request.requested_enabled
+        and summary.get("requested_enabled") is request.requested_enabled
         and summary.get("reason") == request.reason
         and summary.get("request_hash") == request.request_hash
         and summary.get("hash_version") == REQUEST_HASH_VERSION
+        and summary.get("source_commit") == request.source_commit
+        and summary.get("api_image_digest") == request.api_image_digest
+        and summary.get("worker_container_id") == request.worker_container_id
+        and summary.get("worker_env_state") == request.worker_env_state
+        and summary.get("result") == audit.result
+        and summary.get("effective_enabled") is request.requested_enabled
         and audit.result in {"SUCCESS", "NOOP"}
+    )
+
+
+def _same_rejected_request_audit(audit: AuditLog, request: ControlRequest) -> bool:
+    summary = _summary(audit)
+    return (
+        summary.get("operation_id") == request.operation_id
+        and summary.get("request_hash") == request.request_hash
+        and summary.get("action") == request.action
+        and summary.get("requested_enabled") is request.requested_enabled
+        and audit.result == "REJECTED"
+        and summary.get("result") == "REJECTED"
     )
 
 
 def _operation_conflict(audits: list[AuditLog], request: ControlRequest) -> bool:
     for audit in audits:
         summary = _summary(audit)
-        if summary.get("operation_id") == request.operation_id and not _same_request_audit(
-            audit, request
+        if summary.get("operation_id") != request.operation_id:
+            continue
+        if (
+            summary.get("request_hash") != request.request_hash
+            or summary.get("action") != request.action
+            or summary.get("requested_enabled") is not request.requested_enabled
         ):
             return True
     return False
@@ -841,6 +869,7 @@ def execute(session: Session, request: ControlRequest) -> ControlResult:
         )
     session.rollback()
     commit_started = False
+    owner_hash: str | None = None
 
     def commit_once() -> None:
         nonlocal commit_started
@@ -868,6 +897,15 @@ def execute(session: Session, request: ControlRequest) -> ControlResult:
             commit_once()
             return ControlResult(
                 code,
+                request.action,
+                request.reason,
+                request.requested_enabled,
+                bool(control.enabled),
+                "REJECTED",
+            )
+        if any(_same_rejected_request_audit(audit, request) for audit in audits):
+            return ControlResult(
+                "CONTROL_REJECTED",
                 request.action,
                 request.reason,
                 request.requested_enabled,
@@ -927,7 +965,13 @@ def execute(session: Session, request: ControlRequest) -> ControlResult:
             else error.code if error.code in _RESULT_CODES else "CONTROL_STATE_UNAVAILABLE"
         )
         return ControlResult(
-            code, request.action, request.reason, request.requested_enabled, None, "FAILURE"
+            code,
+            request.action,
+            request.reason,
+            request.requested_enabled,
+            None,
+            "FAILURE",
+            owner_hash if request.action == "disable" and commit_started else None,
         )
     except SQLAlchemyError:
         # A commit may have reached MySQL before the connection failed.  Never
@@ -941,6 +985,7 @@ def execute(session: Session, request: ControlRequest) -> ControlResult:
             request.requested_enabled,
             None,
             "FAILURE",
+            owner_hash if request.action == "disable" and commit_started else None,
         )
     except Exception:
         rollback_failed = False
@@ -955,6 +1000,7 @@ def execute(session: Session, request: ControlRequest) -> ControlResult:
             request.requested_enabled,
             None,
             "FAILURE",
+            owner_hash if request.action == "disable" and commit_started else None,
         )
 
 

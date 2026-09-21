@@ -55,6 +55,9 @@ if TYPE_CHECKING:
     from app.db.models import ProxmoxRefreshControl
 
 
+SETTLE_ONLY_CLAIM_LEASE_SECONDS = 30
+
+
 def _fraction(instance_id: UUID, salt: str) -> float:
     digest = hashlib.sha256(f"{instance_id}:{salt}".encode()).digest()
     return int.from_bytes(digest[:8], "big") / (2**64 - 1)
@@ -1370,7 +1373,7 @@ def _settle_only_settings() -> Any:
         proxmox_background_refresh_concurrency=1,
         proxmox_background_refresh_round_budget_seconds=12,
         proxmox_background_refresh_interval_seconds=15,
-        proxmox_background_refresh_claim_lease_seconds=30,
+        proxmox_background_refresh_claim_lease_seconds=SETTLE_ONLY_CLAIM_LEASE_SECONDS,
         proxmox_background_refresh_backoff_base_seconds=30,
         proxmox_background_refresh_backoff_max_seconds=300,
         proxmox_background_refresh_failure_jitter_ratio=0.2,
@@ -1461,7 +1464,15 @@ def main() -> int:
                         has_pending = control.pending_instance_id is not None
                         session.rollback()
                         if has_pending and args.confirm_stopped_owner != actual_owner:
-                            print(json.dumps({"mode": "EXIT_CONFIRMATION_REQUIRED"}), flush=True)
+                            print(
+                                json.dumps(
+                                    {
+                                        "mode": "EXIT_CONFIRMATION_REQUIRED",
+                                        "claim_lease_seconds": SETTLE_ONLY_CLAIM_LEASE_SECONDS,
+                                    }
+                                ),
+                                flush=True,
+                            )
                             return 3
                     result = run_refresh_tick(
                         session,
@@ -1483,6 +1494,8 @@ def main() -> int:
                     "coverage": metrics,
                     "alerts": coverage_alarm.update(metrics),
                 }
+                if args.settle_only:
+                    payload["claim_lease_seconds"] = SETTLE_ONLY_CLAIM_LEASE_SECONDS
                 HEALTH_PATH.parent.mkdir(parents=True, exist_ok=True)
                 HEALTH_PATH.write_text(json.dumps(payload), encoding="utf-8")
                 print(json.dumps(payload), flush=True)
@@ -1492,6 +1505,8 @@ def main() -> int:
                 # Preserve the pending tuple: the next tick retries durable
                 # settlement, never an immediate second provider call.
                 failure_payload = {"mode": "DATABASE_OR_WORKER_FAILURE", "heartbeat": time.time()}
+                if args.settle_only:
+                    failure_payload["claim_lease_seconds"] = SETTLE_ONLY_CLAIM_LEASE_SECONDS
                 try:
                     HEALTH_PATH.parent.mkdir(parents=True, exist_ok=True)
                     HEALTH_PATH.write_text(json.dumps(failure_payload), encoding="utf-8")

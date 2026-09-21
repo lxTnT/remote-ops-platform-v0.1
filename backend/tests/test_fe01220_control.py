@@ -392,6 +392,73 @@ def test_disable_readback_ignores_malformed_tuple_and_drain_fails_closed() -> No
         engine.dispose()
 
 
+def test_rejected_request_replay_stays_rejected_after_the_blocker_clears() -> None:
+    session, engine = _session()
+    try:
+        control = session.get(ProxmoxRefreshControl, 1)
+        assert control is not None
+        control.owner_hash = "e" * 64
+        control.claim_until = utcnow() + timedelta(minutes=1)
+        session.commit()
+
+        request = _request("enable")
+        first = execute(session, request)
+        assert first.code == "CONTROL_REJECTED"
+
+        control = session.get(ProxmoxRefreshControl, 1)
+        assert control is not None
+        control.owner_hash = None
+        control.claim_until = None
+        session.commit()
+
+        replay = execute(session, request)
+        assert replay.code == "CONTROL_REJECTED"
+        assert replay.result == "REJECTED"
+        current = session.get(ProxmoxRefreshControl, 1)
+        assert current is not None and current.enabled is False
+    finally:
+        session.close()
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("summary_key", "changed_value"),
+    [
+        ("source_commit", "f" * 40),
+        ("api_image_digest", "sha256:" + "f" * 64),
+        ("worker_container_id", "f" * 64),
+        ("worker_env_state", "STOPPED"),
+        ("service_actor", "OTHER_ACTOR"),
+        ("hash_version", "proxmox-refresh-control-request-v0"),
+    ],
+)
+def test_success_replay_checks_each_bound_audit_field(
+    summary_key: str, changed_value: str
+) -> None:
+    session, engine = _session()
+    try:
+        request = _request("enable")
+        assert execute(session, request).code == "CONTROL_CHANGED"
+        audit = session.scalar(
+            select(AuditLog).where(
+                AuditLog.action == CONTROL_AUDIT_ACTION,
+                AuditLog.object_type == CONTROL_OBJECT_TYPE,
+            )
+        )
+        assert audit is not None
+        changed = dict(audit.change_summary)
+        changed[summary_key] = changed_value
+        audit.change_summary = changed
+        session.commit()
+
+        assert control_module._same_request_audit(audit, request) is False
+        replay = execute(session, request)
+        assert replay.code != "CONTROL_NOOP"
+    finally:
+        session.close()
+        engine.dispose()
+
+
 def test_drain_fails_closed_on_non_boolean_control_bits(monkeypatch) -> None:
     session, engine = _session()
     try:
@@ -523,6 +590,70 @@ def test_commit_unknown_is_not_retried(monkeypatch) -> None:
         monkeypatch.setattr(session, "commit", unknown_commit)
         result = execute(session, _request("enable"))
         assert result.code == "CONTROL_COMMIT_UNKNOWN"
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_disable_commit_success_then_raise_preserves_owner_without_retry(monkeypatch) -> None:
+    session, engine = _session()
+    try:
+        owner_hash = "f" * 64
+        control = session.get(ProxmoxRefreshControl, 1)
+        assert control is not None
+        control.enabled = True
+        control.owner_hash = owner_hash
+        control.claim_until = utcnow() + timedelta(minutes=1)
+        session.commit()
+
+        original_commit = session.commit
+        commit_calls = 0
+
+        def commit_then_lose_ack() -> None:
+            nonlocal commit_calls
+            commit_calls += 1
+            original_commit()
+            raise RuntimeError("commit acknowledgement lost")
+
+        monkeypatch.setattr(session, "commit", commit_then_lose_ack)
+        result = execute(session, _request("disable"))
+
+        assert result.code == "CONTROL_COMMIT_UNKNOWN"
+        assert result.drain_owner_hash == owner_hash
+        assert commit_calls == 1
+        current = session.get(ProxmoxRefreshControl, 1)
+        assert current is not None and current.enabled is False
+        assert session.scalar(
+            select(AuditLog).where(
+                AuditLog.action == CONTROL_AUDIT_ACTION,
+                AuditLog.object_type == CONTROL_OBJECT_TYPE,
+            )
+        ) is not None
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_disable_precommit_failure_does_not_export_owner_attestation(monkeypatch) -> None:
+    session, engine = _session()
+    try:
+        control = session.get(ProxmoxRefreshControl, 1)
+        assert control is not None
+        control.enabled = True
+        control.owner_hash = "a" * 64
+        control.claim_until = utcnow() + timedelta(minutes=1)
+        session.commit()
+
+        def failed_flush() -> None:
+            raise OperationalError("PRECOMMIT", {}, RuntimeError("flush failed"))
+
+        monkeypatch.setattr(session, "flush", failed_flush)
+        result = execute(session, _request("disable"))
+
+        assert result.code == "CONTROL_STATE_UNAVAILABLE"
+        assert result.drain_owner_hash is None
+        current = session.get(ProxmoxRefreshControl, 1)
+        assert current is not None and current.enabled is True
     finally:
         session.close()
         engine.dispose()

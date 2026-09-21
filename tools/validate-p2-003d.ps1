@@ -483,13 +483,20 @@ foreach ($controlContract in @(
     'proxmox-refresh-control-attestation-v2',
     'REMOTE_OPS_CONTROL_INPUT_FINGERPRINT',
     'REMOTE_OPS_CONTROL_PREFLIGHT_WORKER_ID',
+    'def read_trusted_input(',
+    'def inflight_record(',
+    '"version": 2',
+    'src_dir_fd=directory_fd',
+    'def compute_drain_deadline(',
+    'config", "--format", "json',
+    'scripts/ubuntu-preflight.sh',
     'FLOCK ADVISORY WRITE',
     'stat.S_ISVTX',
     '/run/lock/remote-ops-p2-003-proxmox-refresh-control.lock',
     '/var/lib/remote-ops',
     'residual_present = marker in {"PRESENT", "MALFORMED"}',
     'if residual_present and action != "status":',
-    'os.replace(temporary, gate_file)',
+    'CONTROL_OPERATION_IN_PROGRESS',
     'CONTROL_COMMIT_UNKNOWN',
     'DRAIN_OWNER_ATTESTATION',
     'DISABLE_DRAIN_CONFIRMED'
@@ -507,6 +514,9 @@ foreach ($deployGuardContract in @(
     'run_bounded 180 docker compose',
     'run_bounded 1800 bash',
     'deploy_guard_update "ROLLBACK_STARTED"',
+    'def make_inflight_payload(',
+    'DEPLOY_OPERATION_UNKNOWN',
+    'src_dir_fd=directory_fd',
     'pass_fds'
 )) {
     if ($ubuntuDeployScript -notmatch [regex]::Escape($deployGuardContract)) { Fail "Ubuntu deployment guard contract is missing: $deployGuardContract" }

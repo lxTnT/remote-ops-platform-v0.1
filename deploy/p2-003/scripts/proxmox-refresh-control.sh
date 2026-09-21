@@ -17,36 +17,58 @@ python3 - "$LOCK_PATH" <<'PY'
 import os, stat, sys
 path = sys.argv[1]
 parent = os.path.dirname(path)
+directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+parent_fd = -1
+lock_fd = -1
 try:
-    parent_info = os.lstat(parent)
-    if not stat.S_ISDIR(parent_info.st_mode) or stat.S_ISLNK(parent_info.st_mode):
+    parent_fd = os.open("/", directory_flags)
+    root_info = os.fstat(parent_fd)
+    if not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != 0:
         raise SystemExit(2)
-    if parent_info.st_uid != 0 or (
-        parent_info.st_mode & 0o022 and not parent_info.st_mode & stat.S_ISVTX
+    for part in parent.split("/"):
+        if not part:
+            continue
+        child_fd = os.open(part, directory_flags, dir_fd=parent_fd)
+        item = os.fstat(child_fd)
+        if not stat.S_ISDIR(item.st_mode) or item.st_uid != 0:
+            os.close(child_fd)
+            raise SystemExit(2)
+        if item.st_mode & 0o022 and not item.st_mode & stat.S_ISVTX:
+            os.close(child_fd)
+            raise SystemExit(2)
+        os.close(parent_fd)
+        parent_fd = child_fd
+    name = os.path.basename(path)
+    created = False
+    try:
+        lock_fd = os.open(
+            name,
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+            dir_fd=parent_fd,
+        )
+        created = True
+    except FileExistsError:
+        lock_fd = os.open(name, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+    item = os.fstat(lock_fd)
+    if (
+        not stat.S_ISREG(item.st_mode)
+        or item.st_uid != 0
+        or stat.S_IMODE(item.st_mode) != 0o600
+        or item.st_nlink != 1
     ):
         raise SystemExit(2)
-    try:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    except FileExistsError:
-        item = os.lstat(path)
-        if not stat.S_ISREG(item.st_mode) or stat.S_ISLNK(item.st_mode):
-            raise SystemExit(2)
-        if item.st_uid != 0 or stat.S_IMODE(item.st_mode) != 0o600 or item.st_nlink != 1:
-            raise SystemExit(2)
-        raise SystemExit(0)
-    try:
-        os.fchmod(fd, 0o600)
-        os.fchown(fd, 0, 0)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
+    if created:
+        os.fchown(lock_fd, 0, 0)
+        os.fsync(lock_fd)
+    os.fsync(parent_fd)
 except OSError:
     raise SystemExit(2)
+finally:
+    if lock_fd >= 0:
+        os.close(lock_fd)
+    if parent_fd >= 0:
+        os.close(parent_fd)
 PY
 create_rc=$?
 (( create_rc == 0 )) || fixed_failure CONTROL_LOCK_LOST
@@ -110,6 +132,7 @@ code_rank = 0
 operation_id = str(uuid.uuid4())
 run_dir = Path("/run") / ("remote-ops-p2-003-control." + operation_id)
 deadline = 0.0
+drain_deadline: float | None = None
 input_fingerprint = ""
 input_metadata = ""
 source_commit = ""
@@ -183,7 +206,10 @@ def new_capture() -> Path:
 def run_external(cap_seconds: float, argv: list[str], *, env: dict[str, str] | None = None) -> tuple[int, Path]:
     assert_lock()
     output = new_capture()
-    remaining = deadline - time.monotonic()
+    now = time.monotonic()
+    remaining = deadline - now
+    if drain_deadline is not None:
+        remaining = min(remaining, drain_deadline - now)
     timeout = min(cap_seconds, remaining)
     if timeout <= 0:
         return 124, output
@@ -225,24 +251,119 @@ def run_external(cap_seconds: float, argv: list[str], *, env: dict[str, str] | N
     return rc, output
 
 
+def _check_trusted_directory(info: os.stat_result) -> None:
+    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_uid != 0:
+        raise RuntimeError("CONTROL_INPUT_CHANGED")
+    if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+        raise RuntimeError("CONTROL_INPUT_CHANGED")
+
+
+def open_trusted_directory(path: Path) -> int:
+    if os.name == "nt":
+        info = os.stat(path)
+        if not stat.S_ISDIR(info.st_mode):
+            raise RuntimeError("CONTROL_INPUT_CHANGED")
+        return os.open(path, os.O_RDONLY)
+    if not path.is_absolute():
+        raise RuntimeError("CONTROL_INPUT_CHANGED")
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open("/", flags)
+    try:
+        _check_trusted_directory(os.fstat(fd))
+        for part in path.parts[1:]:
+            if part in {"", ".", ".."}:
+                raise RuntimeError("CONTROL_INPUT_CHANGED")
+            next_fd = os.open(part, flags, dir_fd=fd)
+            try:
+                _check_trusted_directory(os.fstat(next_fd))
+            except BaseException:
+                os.close(next_fd)
+                raise
+            os.close(fd)
+            fd = next_fd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_trusted_path(
+    path: Path, *, exact_mode: int | None = None, exact_parent_mode: int | None = None
+) -> tuple[bytes, os.stat_result]:
+    if os.name == "nt":
+        item = os.lstat(path)
+        if not stat.S_ISREG(item.st_mode) or stat.S_ISLNK(item.st_mode):
+            raise RuntimeError("CONTROL_INPUT_CHANGED")
+        if exact_mode is not None and stat.S_IMODE(item.st_mode) != exact_mode:
+            raise RuntimeError("CONTROL_INPUT_CHANGED")
+        return path.read_bytes(), item
+    parent_fd = open_trusted_directory(path.parent)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        parent_info = os.fstat(parent_fd)
+        if exact_parent_mode is not None and stat.S_IMODE(parent_info.st_mode) != exact_parent_mode:
+            raise RuntimeError("CONTROL_INPUT_CHANGED")
+        fd = os.open(path.name, flags, dir_fd=parent_fd)
+    finally:
+        os.close(parent_fd)
+    try:
+        before = os.fstat(fd)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_uid != 0
+            or before.st_nlink != 1
+            or before.st_mode & 0o022
+        ):
+            raise RuntimeError("CONTROL_INPUT_CHANGED")
+        if exact_mode is not None and stat.S_IMODE(before.st_mode) != exact_mode:
+            raise RuntimeError("CONTROL_INPUT_CHANGED")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        after = os.fstat(fd)
+        before_signature = (
+            before.st_dev, before.st_ino, before.st_uid, before.st_gid, before.st_mode,
+            before.st_nlink, before.st_size, before.st_mtime_ns,
+        )
+        after_signature = (
+            after.st_dev, after.st_ino, after.st_uid, after.st_gid, after.st_mode,
+            after.st_nlink, after.st_size, after.st_mtime_ns,
+        )
+        if before_signature != after_signature:
+            raise RuntimeError("CONTROL_INPUT_CHANGED")
+        return b"".join(chunks), after
+    finally:
+        os.close(fd)
+
+
+def read_trusted_input(relative: str) -> tuple[bytes, os.stat_result]:
+    candidate = Path(relative)
+    if candidate.is_absolute() or ".." in candidate.parts or relative not in input_paths:
+        raise RuntimeError("CONTROL_INPUT_CHANGED")
+    return read_trusted_path(root / candidate)
+
+
 def env_value(key: str) -> str:
-    for line in (root / ".env").read_text(encoding="utf-8").splitlines():
-        if line and not line.lstrip().startswith("#") and line.partition("=")[0] == key:
-            return line.partition("=")[2]
-    return ""
+    contents, _metadata = read_trusted_input(".env")
+    matches = [
+        line.partition("=")[2]
+        for line in contents.decode("utf-8").splitlines()
+        if line and not line.lstrip().startswith("#") and line.partition("=")[0] == key
+    ]
+    if len(matches) > 1:
+        raise RuntimeError("CONTROL_IMAGE_IDENTITY_INVALID")
+    return matches[0] if matches else ""
 
 
 def compute_inputs() -> tuple[str, str]:
     contents: list[list[str]] = []
     metadata: list[list[object]] = []
     for relative in sorted(input_paths):
-        path = root / relative
-        item = os.lstat(path)
-        if not stat.S_ISREG(item.st_mode) or stat.S_ISLNK(item.st_mode):
-            raise RuntimeError("CONTROL_INPUT_CHANGED")
-        if item.st_uid != 0 or item.st_nlink != 1 or item.st_mode & 0o022:
-            raise RuntimeError("CONTROL_INPUT_CHANGED")
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        raw, item = read_trusted_input(relative)
+        digest = hashlib.sha256(raw).hexdigest()
         contents.append([relative, digest])
         metadata.append([
             relative, item.st_dev, item.st_ino, item.st_uid, item.st_gid,
@@ -260,99 +381,234 @@ def assert_inputs() -> None:
         raise RuntimeError("CONTROL_INPUT_CHANGED")
 
 
+def inflight_record(
+    phase: str,
+    *,
+    service: str = "proxmox-refresh-worker",
+    container_id: str = "UNKNOWN",
+    result_code: str = "CONTROL_OPERATION_IN_PROGRESS",
+) -> dict[str, object]:
+    return {
+        "version": 2,
+        "invocation_id": operation_id,
+        "action": action,
+        "source_commit": source_commit or "UNKNOWN",
+        "image": api_image or "UNKNOWN",
+        "image_id": api_image_digest or "UNKNOWN",
+        "compose_project": compose_project or "UNKNOWN",
+        "service": service,
+        "container_id": container_id,
+        "phase": phase,
+        "result_code": result_code,
+    }
+
+
+def _valid_inflight_record(payload: object) -> bool:
+    expected = {
+        "version", "invocation_id", "action", "source_commit", "image",
+        "image_id", "compose_project", "service", "container_id", "phase",
+        "result_code",
+    }
+    if not isinstance(payload, dict) or set(payload) != expected:
+        return False
+    source = payload.get("source_commit")
+    image = payload.get("image")
+    image_id = payload.get("image_id")
+    project = payload.get("compose_project")
+    container = payload.get("container_id")
+    phases = {
+        "WORKER_RECREATE_STARTED", "CONTROL_APPLY_STARTED", "WORKER_STOP_STARTED",
+        "SETTLE_STARTED", "DRAIN_INSPECT_STARTED",
+    }
+    valid_results = codes | {"CONTROL_OPERATION_IN_PROGRESS", "CONTROL_OPERATION_UNKNOWN"}
+    return (
+        type(payload.get("version")) is int
+        and payload["version"] == 2
+        and isinstance(payload.get("invocation_id"), str)
+        and bool(re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", payload["invocation_id"]))
+        and payload.get("action") in {"enable", "disable"}
+        and isinstance(source, str)
+        and (source == "UNKNOWN" or bool(re.fullmatch(r"[0-9a-f]{40}", source)))
+        and isinstance(image, str)
+        and (image == "UNKNOWN" or bool(re.fullmatch(r"remote-ops/api:[A-Za-z0-9][A-Za-z0-9._-]{0,127}", image)))
+        and isinstance(image_id, str)
+        and (image_id == "UNKNOWN" or bool(re.fullmatch(r"sha256:[0-9a-f]{64}", image_id)))
+        and isinstance(project, str)
+        and (project == "UNKNOWN" or bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", project)))
+        and payload.get("service") in {"proxmox-refresh-worker", "admin-cli"}
+        and isinstance(container, str)
+        and (container in {"UNKNOWN", "NONE"} or bool(re.fullmatch(r"[0-9a-f]{12,64}", container)))
+        and payload.get("phase") in phases
+        and payload.get("result_code") in valid_results
+    )
+
+
+def _read_gate_payload() -> dict[str, object]:
+    raw, _metadata = read_trusted_path(
+        gate_file, exact_mode=0o600, exact_parent_mode=0o700
+    )
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, ValueError):
+        raise RuntimeError("CONTROL_PRECONDITION_CHANGED") from None
+    if not _valid_inflight_record(payload):
+        raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+    return payload
+
+
 def gate_state() -> str:
     try:
-        parent = os.lstat(gate_parent)
+        _read_gate_payload()
+        return "PRESENT"
     except FileNotFoundError:
         return "ABSENT"
-    if not stat.S_ISDIR(parent.st_mode) or stat.S_ISLNK(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o022:
+    except (OSError, RuntimeError, ValueError, TypeError):
         return "MALFORMED"
-    try:
-        directory = os.lstat(gate_dir)
-    except FileNotFoundError:
-        return "ABSENT"
-    if not stat.S_ISDIR(directory.st_mode) or stat.S_ISLNK(directory.st_mode) or directory.st_uid != 0 or stat.S_IMODE(directory.st_mode) != 0o700:
-        return "MALFORMED"
-    try:
-        item = os.lstat(gate_file)
-    except FileNotFoundError:
-        return "ABSENT"
-    if not stat.S_ISREG(item.st_mode) or stat.S_ISLNK(item.st_mode) or item.st_uid != 0 or stat.S_IMODE(item.st_mode) != 0o600 or item.st_nlink != 1:
-        return "MALFORMED"
-    try:
-        payload = json.loads(gate_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return "MALFORMED"
-    expected = {"version", "invocation_id", "action", "state"}
-    return "PRESENT" if isinstance(payload, dict) and set(payload) == expected and payload["version"] == 1 else "MALFORMED"
 
 
 def ensure_gate_directory() -> None:
     assert_lock()
-    if not gate_parent.exists():
-        parent_fd = os.open("/var/lib", os.O_RDONLY | os.O_DIRECTORY)
-        os.mkdir(gate_parent, 0o755)
-        os.fsync(parent_fd)
+    if os.name == "nt":
+        gate_parent.mkdir(parents=True, exist_ok=True)
+        gate_dir.mkdir(mode=0o700, exist_ok=True)
+        if gate_parent.is_symlink() or gate_dir.is_symlink():
+            raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+        return
+    parent_fd = open_trusted_directory(Path("/var/lib"))
+    directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        for name, mode, exact_mode in (
+            ("remote-ops", 0o755, None),
+            ("proxmox-refresh-control", 0o700, 0o700),
+        ):
+            try:
+                child_fd = os.open(name, directory_flags, dir_fd=parent_fd)
+            except FileNotFoundError:
+                os.mkdir(name, mode, dir_fd=parent_fd)
+                os.fsync(parent_fd)
+                child_fd = os.open(name, directory_flags, dir_fd=parent_fd)
+            try:
+                child_info = os.fstat(child_fd)
+                _check_trusted_directory(child_info)
+                if exact_mode is not None and stat.S_IMODE(child_info.st_mode) != exact_mode:
+                    raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+            except BaseException:
+                os.close(child_fd)
+                raise
+            os.close(parent_fd)
+            parent_fd = child_fd
+    finally:
         os.close(parent_fd)
-    parent = os.lstat(gate_parent)
-    if not stat.S_ISDIR(parent.st_mode) or stat.S_ISLNK(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o022:
-        raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
-    if not gate_dir.exists():
-        parent_fd = os.open(gate_parent, os.O_RDONLY | os.O_DIRECTORY)
-        os.mkdir(gate_dir, 0o700)
-        os.fsync(parent_fd)
-        os.close(parent_fd)
-    directory = os.lstat(gate_dir)
-    if not stat.S_ISDIR(directory.st_mode) or stat.S_ISLNK(directory.st_mode) or directory.st_uid != 0 or stat.S_IMODE(directory.st_mode) != 0o700:
-        raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
     assert_lock()
 
 
-def write_gate(state: str) -> None:
+def write_gate(
+    phase: str,
+    *,
+    service: str | None = None,
+    container_id: str | None = None,
+    result_code: str = "CONTROL_OPERATION_IN_PROGRESS",
+    verify_inputs: bool = True,
+) -> None:
+    global residual_present
     assert_lock()
+    if verify_inputs and input_fingerprint:
+        assert_inputs()
     ensure_gate_directory()
     current = gate_state()
     if current not in {"ABSENT", "PRESENT"}:
         raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
     if current == "PRESENT":
-        previous = json.loads(gate_file.read_text(encoding="utf-8"))
+        previous = _read_gate_payload()
         if previous.get("invocation_id") != operation_id or previous.get("action") != action:
             raise RuntimeError("RESIDUAL_GATE_BLOCKED")
-    payload = {"version": 1, "invocation_id": operation_id, "action": action, "state": state}
-    temporary = gate_dir / (".inflight." + uuid.uuid4().hex)
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    if service is None:
+        service = "proxmox-refresh-worker" if phase != "DRAIN_INSPECT_STARTED" else "admin-cli"
+    if container_id is None:
+        container_id = worker_id if service == "proxmox-refresh-worker" and worker_valid else "UNKNOWN"
+    payload = inflight_record(
+        phase,
+        service=service,
+        container_id=container_id,
+        result_code=result_code,
+    )
+    if not _valid_inflight_record(payload):
+        raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+    directory_fd = open_trusted_directory(gate_dir)
+    temporary_name = ".inflight." + uuid.uuid4().hex
+    fd = -1
     try:
+        directory_info = os.fstat(directory_fd)
+        if stat.S_IMODE(directory_info.st_mode) != 0o700:
+            raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+        fd = os.open(
+            temporary_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+            dir_fd=directory_fd,
+        )
         os.fchown(fd, 0, 0)
         with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as stream:
             stream.write(json.dumps(payload, sort_keys=True, separators=(",", ":")))
             stream.flush()
             os.fsync(stream.fileno())
-    finally:
         os.close(fd)
-    os.replace(temporary, gate_file)
-    directory_fd = os.open(gate_dir, os.O_RDONLY | os.O_DIRECTORY)
-    try:
+        fd = -1
+        os.replace(
+            temporary_name,
+            gate_file.name,
+            src_dir_fd=directory_fd,
+            dst_dir_fd=directory_fd,
+        )
         os.fsync(directory_fd)
     finally:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(temporary_name, dir_fd=directory_fd)
+        except FileNotFoundError:
+            pass
         os.close(directory_fd)
     assert_lock()
+    residual_present = True
+
+
+def update_gate_result(result_code: str) -> None:
+    payload = _read_gate_payload()
+    write_gate(
+        str(payload["phase"]),
+        service=str(payload["service"]),
+        container_id=str(payload["container_id"]),
+        result_code=result_code,
+        verify_inputs=False,
+    )
 
 
 def clear_gate() -> None:
+    global residual_present
     assert_lock()
-    item = os.lstat(gate_file)
-    if not stat.S_ISREG(item.st_mode) or stat.S_ISLNK(item.st_mode) or item.st_uid != 0 or stat.S_IMODE(item.st_mode) != 0o600 or item.st_nlink != 1:
-        raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
-    payload = json.loads(gate_file.read_text(encoding="utf-8"))
+    payload = _read_gate_payload()
     if payload.get("invocation_id") != operation_id or payload.get("action") != action:
         raise RuntimeError("RESIDUAL_GATE_BLOCKED")
-    gate_file.unlink()
-    directory_fd = os.open(gate_dir, os.O_RDONLY | os.O_DIRECTORY)
+    directory_fd = open_trusted_directory(gate_dir)
     try:
+        directory_info = os.fstat(directory_fd)
+        if stat.S_IMODE(directory_info.st_mode) != 0o700:
+            raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+        item = os.stat(gate_file.name, dir_fd=directory_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(item.st_mode)
+            or item.st_uid != 0
+            or stat.S_IMODE(item.st_mode) != 0o600
+            or item.st_nlink != 1
+        ):
+            raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+        os.unlink(gate_file.name, dir_fd=directory_fd)
         os.fsync(directory_fd)
     finally:
         os.close(directory_fd)
     assert_lock()
+    residual_present = False
 
 
 def compose_prefix() -> list[str]:
@@ -366,17 +622,18 @@ def compose_prefix() -> list[str]:
 def validate_admin_mapping() -> None:
     services: dict[str, str] = {}
     current = ""
-    for line in (root / "docker-compose.yml").read_text(encoding="utf-8").splitlines():
+    compose_text, _metadata = read_trusted_input("docker-compose.yml")
+    for line in compose_text.decode("utf-8").splitlines():
         match = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
         if match:
             current = match.group(1)
             continue
         if current in {"api", "admin-cli"}:
-            image_match = re.match(r"^    image:\s*(\S+)\s*$", line)
+            image_match = re.match(r"^    image:\s*(.*?)\s*$", line)
             if image_match:
                 if current in services:
                     raise RuntimeError("CONTROL_IMAGE_IDENTITY_INVALID")
-                services[current] = image_match.group(1)
+                services[current] = image_match.group(1).strip("\"'")
     expected_image = "${API_IMAGE:?set API_IMAGE}"
     if (
         set(services) != {"api", "admin-cli"}
@@ -391,31 +648,79 @@ def validate_admin_mapping() -> None:
 def load_identity() -> None:
     global source_commit, api_image, api_image_digest, prox_base_url
     global compose_project
+
+    def assert_bound_inputs() -> None:
+        if input_fingerprint:
+            assert_inputs()
+
     compose_project = env_value("COMPOSE_PROJECT_NAME") or "remote-ops-p2-003"
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", compose_project):
         raise RuntimeError("CONTROL_IMAGE_IDENTITY_INVALID")
-    source_commit = (root / "offline-images/SOURCE-COMMIT.txt").read_text(encoding="ascii").strip()
+    source_bytes, _metadata = read_trusted_input("offline-images/SOURCE-COMMIT.txt")
+    source_commit = source_bytes.decode("ascii").strip()
     if not re.fullmatch(r"[0-9a-f]{40}", source_commit):
         raise RuntimeError("CONTROL_IMAGE_IDENTITY_INVALID")
     configured_commit = env_value("FE012_21_IMAGE_REVISION")
-    if configured_commit and configured_commit != source_commit:
+    if not re.fullmatch(r"[0-9a-f]{40}", configured_commit) or configured_commit != source_commit:
         raise RuntimeError("CONTROL_IMAGE_IDENTITY_INVALID")
     api_image = env_value("API_IMAGE")
     validate_admin_mapping()
+    manifest_bytes, _metadata = read_trusted_input("offline-images/MANIFEST.json")
+    try:
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+    except (UnicodeError, ValueError):
+        raise RuntimeError("CONTROL_IMAGE_IDENTITY_INVALID") from None
+    if not isinstance(manifest, list):
+        raise RuntimeError("CONTROL_IMAGE_IDENTITY_INVALID")
+    manifest_entries = [
+        entry for entry in manifest
+        if isinstance(entry, dict) and entry.get("image") == api_image
+    ]
+    if len(manifest_entries) != 1:
+        raise RuntimeError("CONTROL_IMAGE_IDENTITY_INVALID")
+    manifest_entry = manifest_entries[0]
+    manifest_image_id = manifest_entry.get("image_id")
+    if (
+        manifest_entry.get("source_commit") != source_commit
+        or not isinstance(manifest_image_id, str)
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", manifest_image_id)
+    ):
+        raise RuntimeError("CONTROL_IMAGE_IDENTITY_INVALID")
     prox_base_url = env_value("APP_PROXMOX_API_BASE_URL")
     offline_dir = env_value("OFFLINE_IMAGE_DIR") or "offline-images"
-    offline_path = root / offline_dir
-    if Path(offline_dir).is_absolute() or offline_path.is_symlink() or offline_path.resolve(strict=True) != (root / "offline-images").resolve(strict=True):
+    if Path(offline_dir).is_absolute() or Path(offline_dir).parts != ("offline-images",):
         raise RuntimeError("CONTROL_IMAGE_IDENTITY_INVALID")
+    assert_bound_inputs()
+    rc, output = run_external(
+        5, compose_prefix() + ["config", "--format", "json"]
+    )
+    if rc != 0:
+        raise RuntimeError("CONTROL_IMAGE_IDENTITY_INVALID")
+    try:
+        resolved_compose = json.loads(output.read_text(encoding="utf-8"))
+        services = resolved_compose["services"]
+        resolved_images = {
+            name: services[name]["image"] for name in ("api", "admin-cli")
+        }
+    except (OSError, ValueError, KeyError, TypeError):
+        raise RuntimeError("CONTROL_IMAGE_IDENTITY_INVALID") from None
+    if resolved_images != {"api": api_image, "admin-cli": api_image}:
+        raise RuntimeError("CONTROL_IMAGE_IDENTITY_INVALID")
+    assert_bound_inputs()
     rc, output = run_external(5, ["docker", "image", "inspect", "--format", "{{.Id}}", api_image])
     if rc != 0:
         raise RuntimeError("CONTROL_IMAGE_IDENTITY_INVALID")
     api_image_digest = output.read_text(encoding="ascii").strip()
-    if not re.fullmatch(r"sha256:[0-9a-f]{64}", api_image_digest):
+    if (
+        not re.fullmatch(r"sha256:[0-9a-f]{64}", api_image_digest)
+        or api_image_digest != manifest_image_id
+    ):
         raise RuntimeError("CONTROL_IMAGE_IDENTITY_INVALID")
+    assert_bound_inputs()
     rc, output = run_external(5, ["docker", "image", "inspect", "--format", '{{index .Config.Labels "org.opencontainers.image.revision"}}', api_image])
     if rc != 0 or output.read_text(encoding="ascii").strip() != source_commit:
         raise RuntimeError("CONTROL_IMAGE_IDENTITY_INVALID")
+    assert_bound_inputs()
 
 
 def enumerate_worker() -> bool:
@@ -473,6 +778,14 @@ def enumerate_worker() -> bool:
         return False
 
 
+def exact_worker_stopped(expected_worker: str) -> bool:
+    return (
+        enumerate_worker()
+        and worker_id == expected_worker
+        and worker_env_state == "STOPPED"
+    )
+
+
 def request_hash(requested: bool) -> str:
     payload = {
         "action": action,
@@ -526,8 +839,10 @@ def create_proof(phase: str, preflight_ok: bool, previous_worker: str, requested
     return path
 
 
-def parse_cli(path: Path) -> dict[str, str]:
-    allowed = {
+def parse_cli(
+    path: Path, *, kind: str, mode: str = "", action: str = ""
+) -> dict[str, str]:
+    allowed_codes = {
         "STATUS_OK", "CONTROL_CHANGED", "CONTROL_NOOP", "CONTROL_REJECTED",
         "CONTROL_ALREADY_ENABLED", "CONTROL_REQUEST_CONFLICT", "CONTROL_STATE_UNAVAILABLE",
         "CONTROL_PRECONDITION_CHANGED", "CONTROL_COMMIT_UNKNOWN", "CONTROL_ATTESTATION_REQUIRED",
@@ -535,25 +850,135 @@ def parse_cli(path: Path) -> dict[str, str]:
         "CONTROL_NOT_ROOT", "CONTROL_REQUEST_INVALID", "SCHEMA_0023_OK",
         "ACTIVATION_PREFLIGHT_OK", "FENCE_READ_OK", "DRAIN_SNAPSHOT_OK",
     }
+    common = {"RESULT", "CODE", "FENCE_STATE", "DRAIN_STATE"}
+    status_fields = {
+        "SCHEMA_OK", "DB_TIME_OK", "ENABLED", "TIME_BLOCK", "OWNER_PRESENT",
+        "CLAIM_ACTIVE", "PENDING_PRESENT", "CIRCUIT_ACTIVE", "CONSECUTIVE_FAILURES",
+        "HEARTBEAT_AGE_SECONDS", "PENDING_DEADLINE_AGE_SECONDS", "LAST_CONTROL_RESULT",
+        "LAST_CONTROL_REASON",
+    }
+    owner_key = "DRAIN_OWNER_ATTESTATION"
     values: dict[str, str] = {}
+    allowed_keys = common | (status_fields if kind == "status" else set()) | {owner_key}
+    if kind not in {"status", "inspect", "apply"}:
+        raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
     for line in path.read_text(encoding="utf-8").splitlines():
-        if ":" not in line:
+        if not line.strip():
             continue
+        if ":" not in line:
+            raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
         key, value = line.split(":", 1)
         key, value = key.strip(), value.strip()
-        if key in {"RESULT", "CODE", "FENCE_STATE", "DRAIN_STATE", "DRAIN_OWNER_ATTESTATION"}:
-            if key in values:
+        if key not in allowed_keys or key in values or not value:
+            raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+        values[key] = value
+    if not common <= values.keys():
+        raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+    if values["RESULT"] not in {"PASS", "FAIL"} or values["CODE"] not in allowed_codes:
+        raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+    if values["FENCE_STATE"] not in {"UNKNOWN", "CONFIRMED_TRUE", "CONFIRMED_FALSE"}:
+        raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+    if values["DRAIN_STATE"] not in {"NOT_ATTEMPTED", "CONFIRMED", "PENDING", "BLOCKED", "UNKNOWN"}:
+        raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+
+    passed = values["RESULT"] == "PASS"
+    success_codes = {
+        "STATUS_OK", "CONTROL_CHANGED", "CONTROL_NOOP", "SCHEMA_0023_OK",
+        "ACTIVATION_PREFLIGHT_OK", "FENCE_READ_OK", "DRAIN_SNAPSHOT_OK",
+    }
+    if not passed and (
+        values["CODE"] in success_codes or values["DRAIN_STATE"] != "NOT_ATTEMPTED"
+    ):
+        raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+    if not passed and set(values) - common not in (set(), {owner_key}):
+        raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+    if kind == "status":
+        if passed:
+            if values["CODE"] != "STATUS_OK" or values["DRAIN_STATE"] != "NOT_ATTEMPTED":
                 raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
-            values[key] = value
-    if values.get("RESULT") not in {"PASS", "FAIL"} or values.get("CODE") not in allowed:
-        raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
-    if values.get("FENCE_STATE", "UNKNOWN") not in {"UNKNOWN", "CONFIRMED_TRUE", "CONFIRMED_FALSE"}:
-        raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
-    if values.get("DRAIN_STATE", "NOT_ATTEMPTED") not in {"NOT_ATTEMPTED", "CONFIRMED", "PENDING", "BLOCKED", "UNKNOWN"}:
-        raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
-    owner = values.get("DRAIN_OWNER_ATTESTATION", "")
-    if owner and not re.fullmatch(r"[0-9a-f]{64}", owner):
-        raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+            if set(values) != common | status_fields:
+                raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+            bool_fields = {
+                "SCHEMA_OK", "DB_TIME_OK", "ENABLED", "TIME_BLOCK", "OWNER_PRESENT",
+                "CLAIM_ACTIVE", "PENDING_PRESENT", "CIRCUIT_ACTIVE",
+            }
+            if any(values[field] not in {"true", "false"} for field in bool_fields):
+                raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+            if not re.fullmatch(r"0|[1-9][0-9]*", values["CONSECUTIVE_FAILURES"]):
+                raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+            age_pattern = r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?|NONE"
+            if any(
+                not re.fullmatch(age_pattern, values[field])
+                for field in ("HEARTBEAT_AGE_SECONDS", "PENDING_DEADLINE_AGE_SECONDS")
+            ):
+                raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+            if values["LAST_CONTROL_RESULT"] not in {"NONE", "SUCCESS", "NOOP", "REJECTED"}:
+                raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+            if values["LAST_CONTROL_REASON"] not in {
+                "NONE", "ACTIVATION_BEGIN", "ACTIVATION_STOP", "WINDOW_END",
+                "MAINTENANCE_DISABLE", "EMERGENCY_DISABLE",
+            }:
+                raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+            expected_fence = "CONFIRMED_TRUE" if values["ENABLED"] == "true" else "CONFIRMED_FALSE"
+            if values["FENCE_STATE"] != expected_fence:
+                raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+        elif set(values) != common:
+            raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+    elif kind == "inspect":
+        if mode not in {"schema", "preflight", "fence", "drain"}:
+            raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+        if passed:
+            expected_code = {
+                "schema": "SCHEMA_0023_OK",
+                "preflight": "ACTIVATION_PREFLIGHT_OK",
+                "fence": "FENCE_READ_OK",
+                "drain": "DRAIN_SNAPSHOT_OK",
+            }[mode]
+            if values["CODE"] != expected_code:
+                raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+            if set(values) != common:
+                raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+            if mode == "schema" and values["FENCE_STATE"] != "UNKNOWN":
+                raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+            if mode == "preflight" and values["FENCE_STATE"] != "CONFIRMED_FALSE":
+                raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+            if mode == "fence" and values["FENCE_STATE"] not in {"CONFIRMED_TRUE", "CONFIRMED_FALSE"}:
+                raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+            if mode == "drain" and values["DRAIN_STATE"] == "NOT_ATTEMPTED":
+                raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+            if mode != "drain" and values["DRAIN_STATE"] != "NOT_ATTEMPTED":
+                raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+        elif set(values) != common:
+            raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+    else:
+        if action not in {"enable", "disable"}:
+            raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+        owner = values.get(owner_key)
+        if passed:
+            expected_fence = "CONFIRMED_TRUE" if action == "enable" else "CONFIRMED_FALSE"
+            if (
+                values["CODE"] not in {"CONTROL_CHANGED", "CONTROL_NOOP"}
+                or values["FENCE_STATE"] != expected_fence
+                or values["DRAIN_STATE"] != "NOT_ATTEMPTED"
+                or set(values) != (common | ({owner_key} if owner is not None else set()))
+                or owner is not None
+                and (
+                    action != "disable"
+                    or not re.fullmatch(r"[0-9a-f]{64}", owner)
+                )
+            ):
+                raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+        elif owner is None:
+            if set(values) != common:
+                raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
+        elif (
+            action != "disable"
+            or values["CODE"] != "CONTROL_COMMIT_UNKNOWN"
+            or values["FENCE_STATE"] != "CONFIRMED_FALSE"
+            or values["DRAIN_STATE"] != "NOT_ATTEMPTED"
+            or not re.fullmatch(r"[0-9a-f]{64}", owner)
+        ):
+            raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
     return values
 
 
@@ -622,18 +1047,48 @@ def admin_command(kind: str, *, phase: str = "", previous: str = "NONE",
             control_code = "CONTROL_COMMIT_UNKNOWN"
             raise RuntimeError("CONTROL_COMMIT_UNKNOWN")
         if kind == "scheduler":
+            if drain_deadline is not None and time.monotonic() >= drain_deadline:
+                drain_state = "TIMEOUT"
+                raise RuntimeError("DISABLE_DRAIN_TIMEOUT")
             drain_state = "UNKNOWN"
             raise RuntimeError("DISABLE_DRAIN_UNKNOWN")
         if kind == "inspect" and mode == "drain":
+            if drain_deadline is not None and time.monotonic() >= drain_deadline:
+                drain_state = "TIMEOUT"
+                raise RuntimeError("DISABLE_DRAIN_TIMEOUT")
             drain_state = "UNKNOWN"
             raise RuntimeError("DISABLE_DRAIN_UNKNOWN")
         raise RuntimeError("CONTROL_TIMEOUT")
     if kind != "scheduler":
-        parsed = parse_cli(output)
+        parsed = parse_cli(output, kind=kind, mode=mode, action=action if kind == "apply" else "")
     return rc, output, parsed
 
 
-def parse_settle(path: Path) -> str:
+def compute_drain_deadline(start: float, lease_seconds: int, overall_deadline: float) -> float:
+    if type(lease_seconds) is not int or lease_seconds != 30:
+        raise RuntimeError("DISABLE_DRAIN_UNKNOWN")
+    if not all(map(lambda value: isinstance(value, (int, float)), (start, overall_deadline))):
+        raise RuntimeError("DISABLE_DRAIN_UNKNOWN")
+    if start < 0 or overall_deadline <= start:
+        raise RuntimeError("DISABLE_DRAIN_UNKNOWN")
+    return min(start + lease_seconds + 2, overall_deadline)
+
+
+def require_drain_budget() -> None:
+    global drain_state
+    if drain_deadline is None or time.monotonic() >= drain_deadline:
+        drain_state = "TIMEOUT"
+        raise RuntimeError("DISABLE_DRAIN_TIMEOUT")
+
+
+def bounded_drain_sleep(seconds: float) -> None:
+    require_drain_budget()
+    remaining = min(deadline, drain_deadline) - time.monotonic()
+    time.sleep(min(max(0.0, seconds), max(0.0, remaining)))
+    require_drain_budget()
+
+
+def parse_settle(path: Path) -> tuple[str, int | None]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
         mode = payload.get("mode") if isinstance(payload, dict) else None
@@ -642,7 +1097,12 @@ def parse_settle(path: Path) -> str:
     allowed = {"SETTLED_ONLY", "EXIT_CONFIRMATION_REQUIRED", "DATABASE_OR_WORKER_FAILURE", "CONFIGURATION_INVALID"}
     if mode not in allowed:
         raise RuntimeError("DISABLE_DRAIN_UNKNOWN")
-    return mode
+    lease = payload.get("claim_lease_seconds") if isinstance(payload, dict) else None
+    if mode == "CONFIGURATION_INVALID":
+        return mode, None
+    if type(lease) is not int or lease != 30:
+        raise RuntimeError("DISABLE_DRAIN_UNKNOWN")
+    return mode, lease
 
 
 def run_status() -> None:
@@ -671,6 +1131,10 @@ def run_enable() -> None:
     if old_state not in {"DISABLED", "STOPPED"}:
         raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
     assert_inputs()
+    rc, _ = run_external(300, ["bash", str(root / "scripts/ubuntu-preflight.sh")])
+    assert_inputs()
+    if rc != 0:
+        raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
     rc, _, values = admin_command("inspect", phase="PREFLIGHT", previous=old_worker,
                                   preflight_ok=False, mode="preflight")
     if (
@@ -722,7 +1186,7 @@ def run_enable() -> None:
 
 def run_disable() -> None:
     global worker_id, worker_env_state, worker_valid, control_code, fence_state
-    global drain_state, residual_present, result
+    global drain_state, residual_present, result, drain_deadline
     load_identity()
     known_worker = enumerate_worker()
     if not known_worker:
@@ -761,33 +1225,58 @@ def run_disable() -> None:
             drain_state = "UNKNOWN"
             raise RuntimeError("DISABLE_DRAIN_UNKNOWN")
         assert_inputs()
-        write_gate("WORKER_STOP_STARTED")
+        write_gate(
+            "WORKER_STOP_STARTED",
+            service="proxmox-refresh-worker",
+            container_id=worker_before,
+        )
         rc, _ = run_external(10, ["docker", "stop", "--time", "5", worker_before])
         if rc != 0:
             drain_state = "UNKNOWN"
             raise RuntimeError("DISABLE_DRAIN_UNKNOWN")
-        if not enumerate_worker() or (worker_id != "NONE" and worker_env_state != "STOPPED"):
+        if not exact_worker_stopped(worker_before):
             drain_state = "UNKNOWN"
             raise RuntimeError("DISABLE_DRAIN_UNKNOWN")
         assert_inputs()
         if owner and not re.fullmatch(r"[0-9a-f]{64}", owner):
             drain_state = "UNKNOWN"
             raise RuntimeError("DISABLE_DRAIN_UNKNOWN")
-    for attempt in range(20):
+    drain_started = time.monotonic()
+    drain_deadline = compute_drain_deadline(drain_started, 30, deadline)
+    while True:
+        require_drain_budget()
         assert_inputs()
-        write_gate("SETTLE_STARTED")
+        require_drain_budget()
+        if not exact_worker_stopped(worker_before):
+            drain_state = "UNKNOWN"
+            raise RuntimeError("DISABLE_DRAIN_UNKNOWN")
+        write_gate(
+            "SETTLE_STARTED",
+            service="proxmox-refresh-worker",
+            container_id=worker_before,
+        )
         rc, output, _ = admin_command("scheduler", owner=owner)
-        settle_mode = parse_settle(output)
+        settle_mode, lease_seconds = parse_settle(output)
+        if lease_seconds is not None:
+            drain_deadline = compute_drain_deadline(drain_started, lease_seconds, deadline)
+        require_drain_budget()
         if rc != 0 and settle_mode != "EXIT_CONFIRMATION_REQUIRED":
             drain_state = "UNKNOWN"
             raise RuntimeError("DISABLE_DRAIN_UNKNOWN")
-        if not enumerate_worker() or (worker_id != "NONE" and worker_env_state != "STOPPED"):
+        if not exact_worker_stopped(worker_before):
             drain_state = "UNKNOWN"
             raise RuntimeError("DISABLE_DRAIN_UNKNOWN")
+        require_drain_budget()
         assert_inputs()
-        write_gate("DRAIN_INSPECT_STARTED")
+        require_drain_budget()
+        write_gate(
+            "DRAIN_INSPECT_STARTED",
+            service="admin-cli",
+            container_id="UNKNOWN",
+        )
         rc, _, drained = admin_command("inspect", phase="DRAIN", previous="NONE",
                                        preflight_ok=False, mode="drain")
+        require_drain_budget()
         if (
             rc != 0
             or drained.get("RESULT") != "PASS"
@@ -803,8 +1292,7 @@ def run_disable() -> None:
             break
         if drain_state in {"BLOCKED", "UNKNOWN"}:
             break
-        if attempt < 19:
-            time.sleep(3)
+        bounded_drain_sleep(3)
     if drain_state != "CONFIRMED":
         raise RuntimeError({
             "BLOCKED": "DISABLE_DRAIN_BLOCKED",
@@ -840,11 +1328,8 @@ try:
         raise RuntimeError("CONTROL_NOT_ROOT")
     if script_path.is_symlink() or script_path.resolve(strict=True) != root / "scripts/proxmox-refresh-control.sh":
         raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
-    if not (root / ".env").is_file() or (root / ".env").is_symlink():
-        raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
-    compose_path = root / "docker-compose.yml"
-    if not compose_path.is_file() or compose_path.is_symlink():
-        raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+    read_trusted_input(".env")
+    read_trusted_input("docker-compose.yml")
     inherited = {
         "COMPOSE_FILE", "COMPOSE_PROJECT_NAME", "COMPOSE_PROFILES", "COMPOSE_PATH_SEPARATOR",
         "DOCKER_HOST", "DOCKER_CONTEXT", "API_IMAGE", "OFFLINE_IMAGE_DIR", "APP_DATABASE_URL",
@@ -878,13 +1363,23 @@ try:
     if (fds[0].st_dev, fds[0].st_ino) != (fds[1].st_dev, fds[1].st_ino):
         raise RuntimeError("CONTROL_LOCK_LOST")
     try:
-        parent = os.lstat(run_dir.parent)
-        if not stat.S_ISDIR(parent.st_mode) or stat.S_ISLNK(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o022:
-            raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
-        os.mkdir(run_dir, 0o700)
-        info = os.lstat(run_dir)
-        if info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o700 or info.st_nlink != 1:
-            raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+        run_parent_fd = open_trusted_directory(run_dir.parent)
+        try:
+            os.mkdir(run_dir.name, 0o700, dir_fd=run_parent_fd)
+            os.fsync(run_parent_fd)
+            run_fd = os.open(
+                run_dir.name,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=run_parent_fd,
+            )
+            try:
+                info = os.fstat(run_fd)
+                if info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o700 or info.st_nlink != 1:
+                    raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+            finally:
+                os.close(run_fd)
+        finally:
+            os.close(run_parent_fd)
     except OSError:
         raise RuntimeError("CONTROL_PRECONDITION_CHANGED") from None
     marker = gate_state()
@@ -913,6 +1408,11 @@ finally:
     except Exception:
         set_code("CONTROL_LOCK_LOST")
         result = "FAIL"
+    if result != "PASS" and residual_present and action in {"enable", "disable"}:
+        try:
+            update_gate_result(code if code in codes else "CONTROL_OPERATION_UNKNOWN")
+        except Exception:
+            pass
     try:
         cleanup()
     except Exception:

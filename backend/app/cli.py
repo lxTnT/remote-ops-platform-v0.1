@@ -300,6 +300,7 @@ def proxmox_refresh_control_command(
             if result.effective_enabled is False
             else "UNKNOWN"
         )
+        uncertain_commit_readback_confirmed = False
         if proof_action == "disable" and result.code == "CONTROL_COMMIT_UNKNOWN":
             # The one allowed readback uses a new pool and therefore a new
             # database connection, never the uncertain commit's transaction.
@@ -309,6 +310,7 @@ def proxmox_refresh_control_command(
                     with verify_sessions() as verify_session:
                         enabled = read_fence(verify_session)
                     fence_state = "CONFIRMED_TRUE" if enabled else "CONFIRMED_FALSE"
+                    uncertain_commit_readback_confirmed = enabled is False
                 finally:
                     verify_engine.dispose()
             except Exception:
@@ -321,6 +323,11 @@ def proxmox_refresh_control_command(
         if (
             proof_action == "disable"
             and result.drain_owner_hash is not None
+            and fence_state == "CONFIRMED_FALSE"
+            and (
+                result.code != "CONTROL_COMMIT_UNKNOWN"
+                or uncertain_commit_readback_confirmed
+            )
             and len(result.drain_owner_hash) == 64
             and all(char in "0123456789abcdef" for char in result.drain_owner_hash)
         ):
