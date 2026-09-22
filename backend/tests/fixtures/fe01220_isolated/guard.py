@@ -21,7 +21,7 @@ from pathlib import Path
 
 from sqlalchemy.engine import make_url
 
-FROZEN_SOURCE_SHA = "ea06d62b45cc1c6e7292e768a648ea3e126a1c85"
+FROZEN_SOURCE_SHA = "8a599c5cbc4f0a88004064ad33e243eb5efdc011"
 PROOF_SCHEMA = "fe01220-r1-isolation-proof-v1"
 PROOF_PATH = "/proof/inspect.json"
 SOURCE_PATH = "/source"
