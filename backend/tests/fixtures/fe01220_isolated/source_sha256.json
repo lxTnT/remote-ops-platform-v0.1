@@ -92,7 +92,7 @@
     "deploy/p2-003/scripts/proxmox-refresh-control.sh": "91d472419d6d5fabfc0d97516307fa810fa94b1299a4d83248534f44aba049df",
     "deploy/p2-003/scripts/rollback.sh": "15a8e538a6230d8aee2264ce1ae8d1094c936ed4b2575d2c58b106eba8c408fa",
     "deploy/p2-003/scripts/runtime-env.sh": "60a4586a8aad9e8a428c9781a34723032d925f824127abe136d0e879104c9b3f",
-    "deploy/p2-003/scripts/ubuntu-deploy.sh": "b58f4754d45b9846ccde683e121a096c3838b54dcf06ef564ae04baccf80246a",
+    "deploy/p2-003/scripts/ubuntu-deploy.sh": "15ad6584f32803b2d74af092fc7a5974771e7f1681be8dafa20086dda9744343",
     "deploy/p2-003/scripts/ubuntu-preflight.sh": "94e3f18f03deb3a5b4322944b4f740fbf929d07ba4df39786e584492e57434c9",
     "deploy/p2-003/scripts/ubuntu-validate.sh": "752d862097dd68e7e12802b846981c729fa26847b31b9a23f02fb600bc3b2d29",
     "deploy/p2-003/scripts/validate-browser-origin.py": "2af47b8be3eb2eed45a01801e10967ae58986bcdba250be09cc71fbef4fcd8ec",
@@ -102,5 +102,5 @@
     "deploy/p2-003/scripts/validate-nginx-browser.py": "3ba5f119ff08adb8cc380be291303b9fdbb1a1e439d91ca4b6bb21f5ec4aada1"
   },
   "schema": "fe01220-r1-source-hashes-v1",
-  "source_commit": "8a599c5cbc4f0a88004064ad33e243eb5efdc011"
+  "source_commit": "7263ab32b2875415fcbd53b3f635941f3577707a"
 }
