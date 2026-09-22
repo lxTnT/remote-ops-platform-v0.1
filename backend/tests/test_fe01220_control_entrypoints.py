@@ -76,7 +76,7 @@ def test_control_wrapper_uses_v2_phases_fingerprints_and_a_persistent_gate() -> 
         "REMOTE_OPS_CONTROL_PHASE",
         "REMOTE_OPS_CONTROL_INPUT_FINGERPRINT",
         "REMOTE_OPS_CONTROL_PREFLIGHT_WORKER_ID",
-        "FLOCK ADVISORY WRITE",
+        r"FLOCK\s+ADVISORY\s+WRITE",
         "stat.S_ISVTX",
         'Path("/var/lib/remote-ops")',
         '"proxmox-refresh-control"',
@@ -114,7 +114,7 @@ def test_deploy_and_rollback_share_the_lock_and_inherited_marker() -> None:
     ).read_text(encoding="utf-8")
     for contract in (
         "/run/lock/remote-ops-p2-003-proxmox-refresh-control.lock",
-        "FLOCK ADVISORY WRITE",
+        "FLOCK[[:space:]]+ADVISORY[[:space:]]+WRITE",
         "stat.S_ISVTX",
         "REMOTE_OPS_DEPLOY_INVOCATION_ID",
         "REMOTE_OPS_DEPLOY_DEADLINE_NS",

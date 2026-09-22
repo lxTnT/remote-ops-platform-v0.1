@@ -151,12 +151,12 @@ deploy_guard_assert_lock() {
   fd_inode="$(stat -Lc '%d:%i:%u:%a:%h' -- "/proc/$BASHPID/fd/9" 2>/dev/null)" || return 1
   [[ "$path_inode" == "$fd_inode" && "$path_inode" == "$DEPLOY_LOCK_INODE:0:600:1" ]] || return 1
   info="$(cat "/proc/$BASHPID/fdinfo/9" 2>/dev/null)" || return 1
-  printf '%s\n' "$info" | grep -Eq '^[[:space:]]*lock:[[:space:]]+[0-9]+:[[:space:]]+FLOCK ADVISORY WRITE([[:space:]]|$)' || return 1
+  printf '%s\n' "$info" | grep -Eq '^[[:space:]]*lock:[[:space:]]+[0-9]+:[[:space:]]+FLOCK[[:space:]]+ADVISORY[[:space:]]+WRITE([[:space:]]|$)' || return 1
   if (( DEPLOY_GUARD_NESTED == 1 )); then
     parent_inode="$(stat -Lc '%d:%i:%u:%a:%h' -- "/proc/$PPID/fd/9" 2>/dev/null)" || return 1
     [[ "$parent_inode" == "$DEPLOY_LOCK_INODE:0:600:1" ]] || return 1
     info="$(cat "/proc/$PPID/fdinfo/9" 2>/dev/null)" || return 1
-    printf '%s\n' "$info" | grep -Eq '^[[:space:]]*lock:[[:space:]]+[0-9]+:[[:space:]]+FLOCK ADVISORY WRITE([[:space:]]|$)' || return 1
+    printf '%s\n' "$info" | grep -Eq '^[[:space:]]*lock:[[:space:]]+[0-9]+:[[:space:]]+FLOCK[[:space:]]+ADVISORY[[:space:]]+WRITE([[:space:]]|$)' || return 1
   fi
 }
 
