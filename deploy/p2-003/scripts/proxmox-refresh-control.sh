@@ -179,7 +179,7 @@ def assert_lock() -> None:
         held = os.stat(f"/proc/{bash_pid}/fd/9")
         fields = open(f"/proc/{bash_pid}/fdinfo/9", encoding="ascii").read().splitlines()
         match = [line for line in fields if re.match(
-            r"^\s*lock:\s+[0-9]+:\s+FLOCK ADVISORY WRITE(?:\s|$)", line
+            r"^\s*lock:\s+[0-9]+:\s+FLOCK\s+ADVISORY\s+WRITE(?:\s|$)", line
         )]
         if (item.st_dev, item.st_ino) != (held.st_dev, held.st_ino):
             raise OSError
