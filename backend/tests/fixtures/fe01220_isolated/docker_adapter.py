@@ -121,6 +121,8 @@ def _append_trace(path: Path, record: dict[str, object]) -> None:
 
 
 def _wait_barrier(barrier: object) -> tuple[bool, str]:
+    if barrier is None:
+        return False, ""
     if (
         not isinstance(barrier, dict)
         or set(barrier) != {"socket", "event"}
