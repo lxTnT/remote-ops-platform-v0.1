@@ -1,6 +1,6 @@
 # FE-012-20 R1 isolated validation assets
 
-These assets belong to the PM-authorized, local-only R1 implementation for frozen source `6c8b93742ebac97f3dd01ed4f1fea7b5cac965f4`. The approved task book is v1.2 (SHA-256 `D89B875DD20F6A0CEDE317A92662F9DAB944C2D0A3286AD206C8E340F3F5BF5E`); its design review passed. This README describes the eventual isolated Linux/MySQL run contract. It does not authorize a run, Docker launch, database connection, company-host action, deployment, or acceptance.
+These assets belong to the PM-authorized, local-only R1 implementation for frozen source `ea06d62b45cc1c6e7292e768a648ea3e126a1c85`. The approved task book is v1.2 (SHA-256 `D89B875DD20F6A0CEDE317A92662F9DAB944C2D0A3286AD206C8E340F3F5BF5E`); its design review passed. This README describes the eventual isolated Linux/MySQL run contract. It does not authorize a run, Docker launch, database connection, company-host action, deployment, or acceptance.
 
 ## Assets and coverage
 

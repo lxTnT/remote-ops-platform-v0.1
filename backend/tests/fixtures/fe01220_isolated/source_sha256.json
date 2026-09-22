@@ -89,7 +89,7 @@
     "deploy/p2-003/scripts/fe012-21-contract-preflight.sh": "5cb1bb25682a89084e606990df3fe4e0230dad3cab8de586d5dd3fad8741ff3e",
     "deploy/p2-003/scripts/gateway-entrypoint.sh": "b1e404f2710cf4494508db5f5a4a375b8d533f223522e348b5b650da0e4ba20e",
     "deploy/p2-003/scripts/guacamole-entrypoint.sh": "e36f4bc7f9a08bebe8956a15825117ca5279dce629045d10276ae3f158c57158",
-    "deploy/p2-003/scripts/proxmox-refresh-control.sh": "561d7d8bfb92a2ace66d2a7cfe20751a14296be58eee7c3da9a55a4a37c3f7f5",
+    "deploy/p2-003/scripts/proxmox-refresh-control.sh": "7a53b937887c55bd9e477265924d3796b809062e75f155e0f5245be9d388ada6",
     "deploy/p2-003/scripts/rollback.sh": "15a8e538a6230d8aee2264ce1ae8d1094c936ed4b2575d2c58b106eba8c408fa",
     "deploy/p2-003/scripts/runtime-env.sh": "60a4586a8aad9e8a428c9781a34723032d925f824127abe136d0e879104c9b3f",
     "deploy/p2-003/scripts/ubuntu-deploy.sh": "b58f4754d45b9846ccde683e121a096c3838b54dcf06ef564ae04baccf80246a",
@@ -102,5 +102,5 @@
     "deploy/p2-003/scripts/validate-nginx-browser.py": "3ba5f119ff08adb8cc380be291303b9fdbb1a1e439d91ca4b6bb21f5ec4aada1"
   },
   "schema": "fe01220-r1-source-hashes-v1",
-  "source_commit": "6c8b93742ebac97f3dd01ed4f1fea7b5cac965f4"
+  "source_commit": "ea06d62b45cc1c6e7292e768a648ea3e126a1c85"
 }
