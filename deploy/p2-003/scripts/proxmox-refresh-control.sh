@@ -251,6 +251,11 @@ def run_external(cap_seconds: float, argv: list[str], *, env: dict[str, str] | N
     return rc, output
 
 
+def _check_private_runtime_directory(info: os.stat_result) -> None:
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o700:
+        raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+
+
 def _check_trusted_directory(info: os.stat_result) -> None:
     if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_uid != 0:
         raise RuntimeError("CONTROL_INPUT_CHANGED")
@@ -1374,8 +1379,7 @@ try:
             )
             try:
                 info = os.fstat(run_fd)
-                if info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o700 or info.st_nlink != 1:
-                    raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+                _check_private_runtime_directory(info)
             finally:
                 os.close(run_fd)
         finally:
