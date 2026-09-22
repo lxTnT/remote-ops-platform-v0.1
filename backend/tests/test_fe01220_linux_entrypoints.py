@@ -2673,7 +2673,7 @@ def _fd9_holds_lock(pid: int) -> bool:
     except OSError:
         return False
     return (held.st_dev, held.st_ino) == (lock.st_dev, lock.st_ino) and re.search(
-        r"(?m)^\s*lock:\s+[0-9]+:\s+FLOCK ADVISORY WRITE(?:\s|$)", info
+        r"(?m)^\s*lock:\s+[0-9]+:\s+FLOCK\s+ADVISORY\s+WRITE(?:\s|$)", info
     ) is not None
 
 
@@ -2691,7 +2691,10 @@ def _lock_holders(path: Path) -> list[dict[str, int]]:
             continue
         if (held.st_dev, held.st_ino) != (lock.st_dev, lock.st_ino):
             continue
-        if re.search(r"(?m)^\s*lock:\s+[0-9]+:\s+FLOCK ADVISORY WRITE(?:\s|$)", fd_info) is None:
+        if (
+            re.search(r"(?m)^\s*lock:\s+[0-9]+:\s+FLOCK\s+ADVISORY\s+WRITE(?:\s|$)", fd_info)
+            is None
+        ):
             continue
         info = _read_proc_stat(pid)
         if info is not None:
