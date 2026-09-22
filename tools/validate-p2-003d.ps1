@@ -490,7 +490,7 @@ foreach ($controlContract in @(
     'def compute_drain_deadline(',
     'config", "--format", "json',
     'scripts/ubuntu-preflight.sh',
-    'FLOCK ADVISORY WRITE',
+    'FLOCK\s+ADVISORY\s+WRITE',
     'stat.S_ISVTX',
     '/run/lock/remote-ops-p2-003-proxmox-refresh-control.lock',
     '/var/lib/remote-ops',
@@ -507,7 +507,7 @@ if ($refreshControlWrapper -match 'chmod 700 /run/lock|chown root:root /run/lock
 foreach ($deployGuardContract in @(
     'REMOTE_OPS_DEPLOY_INVOCATION_ID',
     'REMOTE_OPS_DEPLOY_DEADLINE_NS',
-    'FLOCK ADVISORY WRITE',
+    'FLOCK[[:space:]]+ADVISORY[[:space:]]+WRITE',
     'stat.S_ISVTX',
     '[[ -f "$DEPLOY_LOCK_PATH" && ! -L "$DEPLOY_LOCK_PATH" ]]',
     'run_bounded 300 docker load',
