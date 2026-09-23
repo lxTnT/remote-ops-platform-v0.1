@@ -3531,6 +3531,7 @@ def test_l2_real_trusted_reader_keeps_open_inode_after_path_replacement(
     _write_file(env_path, original_bytes, 0o600)
     before_parent = os.stat(root)
     expected_inode = env_path.stat().st_ino
+    saved_original = root / ".env.original"
     source_wrapper = context.source_root / "deploy/p2-003/scripts/proxmox-refresh-control.sh"
     namespace = _extract_production_reader(source_wrapper, root)
     reader_path = namespace["read_trusted_path"]
@@ -3544,7 +3545,7 @@ def test_l2_real_trusted_reader_keeps_open_inode_after_path_replacement(
         payload = original_read(descriptor, size)
         if not replaced:
             replaced = True
-            env_path.unlink()
+            env_path.rename(saved_original)
             env_path.symlink_to(replacement)
         return payload
 
@@ -3553,6 +3554,9 @@ def test_l2_real_trusted_reader_keeps_open_inode_after_path_replacement(
     assert replaced
     assert payload == original_bytes
     assert metadata.st_ino == expected_inode
+    assert metadata.st_nlink == 1
+    assert saved_original.stat().st_ino == expected_inode
+    assert saved_original.stat().st_nlink == 1
     assert env_path.is_symlink()
     after_parent = os.stat(root)
     assert (
@@ -3579,7 +3583,79 @@ def test_l2_real_trusted_reader_keeps_open_inode_after_path_replacement(
             "opened_inode": metadata.st_ino,
             "expected_inode": expected_inode,
             "returned_original_bytes": payload == original_bytes,
+            "opened_inode_link_count": metadata.st_nlink,
+            "saved_original_inode": saved_original.stat().st_ino,
             "replacement_path_is_symlink": env_path.is_symlink(),
+            "parent_inode_unchanged": before_parent.st_ino == after_parent.st_ino,
+            "parent_uid_unchanged": before_parent.st_uid == after_parent.st_uid,
+            "parent_mode_unchanged": before_parent.st_mode == after_parent.st_mode,
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "harness_result": "PASS",
+        },
+    )
+
+
+def test_l2_real_trusted_reader_rejects_unlinked_open_inode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _integration_context("A")
+    started = time.monotonic()
+    root = tmp_path / "l2-unlink-root"
+    _secure_mkdir(root)
+    env_path = root / ".env"
+    _write_file(env_path, b"input=original-before-unlink\n", 0o600)
+    before_parent = os.stat(root)
+    expected_inode = env_path.stat().st_ino
+    replacement = root / ".replacement"
+    _write_file(replacement, b"input=replacement\n", 0o600)
+    source_wrapper = context.source_root / "deploy/p2-003/scripts/proxmox-refresh-control.sh"
+    namespace = _extract_production_reader(source_wrapper, root)
+    reader_path = namespace["read_trusted_path"]
+    original_read = os.read
+    unlinked = False
+
+    def unlink_after_open(descriptor: int, size: int) -> bytes:
+        nonlocal unlinked
+        payload = original_read(descriptor, size)
+        if not unlinked:
+            unlinked = True
+            assert os.fstat(descriptor).st_ino == expected_inode
+            env_path.unlink()
+            assert os.fstat(descriptor).st_nlink == 0
+            env_path.symlink_to(replacement)
+        return payload
+
+    monkeypatch.setattr(os, "read", unlink_after_open)
+    with pytest.raises(RuntimeError, match="^CONTROL_INPUT_CHANGED$") as error:
+        reader_path(env_path)
+    assert unlinked
+    assert env_path.is_symlink()
+    after_parent = os.stat(root)
+    assert (
+        after_parent.st_dev,
+        after_parent.st_ino,
+        after_parent.st_uid,
+        after_parent.st_mode,
+    ) == (
+        before_parent.st_dev,
+        before_parent.st_ino,
+        before_parent.st_uid,
+        before_parent.st_mode,
+    )
+    _write_case_evidence(
+        tmp_path / "fe01220-r1-l2-unlinked-open-inode.json",
+        {
+            "schema": "fe01220-r1-linux-case-evidence-v1",
+            "run_id": context.run_id,
+            "profile": "A",
+            "source_commit": FROZEN_SOURCE_SHA,
+            "case": "L2-unlinked-open-inode-rejection",
+            "entrypoint": "trusted reader extracted from proxmox-refresh-control.sh",
+            "external_commands": "NONE",
+            "opened_inode": expected_inode,
+            "opened_inode_unlinked_during_read": unlinked,
+            "replacement_path_is_symlink": env_path.is_symlink(),
+            "rejection": str(error.value),
             "parent_inode_unchanged": before_parent.st_ino == after_parent.st_ino,
             "parent_uid_unchanged": before_parent.st_uid == after_parent.st_uid,
             "parent_mode_unchanged": before_parent.st_mode == after_parent.st_mode,
@@ -3974,11 +4050,25 @@ def test_l4_disable_applies_fence_without_platform_health_or_worker_identity(
     wrapper = package_root / "scripts" / "proxmox-refresh-control.sh"
     steps = _control_steps(package_root, "disable")
     steps[3]["exit_code"] = 1
-    steps[-1]["stdout"] = (
-        "RESULT: PASS\n"
-        "CODE: CONTROL_CHANGED\n"
-        "FENCE_STATE: CONFIRMED_FALSE\n"
-        "DRAIN_STATE: NOT_ATTEMPTED\n"
+    steps[4] = _admin_step(
+        package_root,
+        "inspect",
+        mode="schema",
+        worker_id="UNKNOWN",
+        worker_env_state="UNKNOWN",
+        stdout=steps[4]["stdout"],
+    )
+    steps[5] = _admin_step(
+        package_root,
+        "apply",
+        worker_id="UNKNOWN",
+        worker_env_state="UNKNOWN",
+        stdout=(
+            "RESULT: PASS\n"
+            "CODE: CONTROL_CHANGED\n"
+            "FENCE_STATE: CONFIRMED_FALSE\n"
+            "DRAIN_STATE: NOT_ATTEMPTED\n"
+        ),
     )
     _install_docker_plan(context, steps)
 
@@ -3995,6 +4085,7 @@ def test_l4_disable_applies_fence_without_platform_health_or_worker_identity(
     calls = _read_trace()
     assert exit_code == 1
     assert "CODE: DISABLE_DRAIN_UNKNOWN" in output
+    assert "FENCE_STATE: CONFIRMED_FALSE" in output
     assert len(calls) == 6
     assert calls[3]["argv"] == _compose_prefix(package_root) + [
         "ps",
@@ -4011,6 +4102,7 @@ def test_l4_disable_applies_fence_without_platform_health_or_worker_identity(
     assert all(row.get("decision") == "STUB" for row in calls)
     assert not any("ubuntu-preflight.sh" in str(row.get("argv", [])) for row in calls)
     assert not any("compose up" in " ".join(map(str, row.get("argv", []))) for row in calls)
+    assert not any("compose stop" in " ".join(map(str, row.get("argv", []))) for row in calls)
     marker = json.loads(GATE_PATH.read_text(encoding="utf-8"))
     assert marker.get("phase") == "CONTROL_APPLY_STARTED"
     assert marker.get("result_code") == "DISABLE_DRAIN_UNKNOWN"
