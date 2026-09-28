@@ -1408,6 +1408,203 @@ def test_m3a_writer_connection_refused_before_commit(
         )
 
 
+def _wait_m3b_worker_while_locked(
+    *,
+    runner: threading.Thread,
+    writer_select_started: threading.Event,
+    rollback: Callable[[], None],
+    close: Callable[[], None],
+    lifecycle: CaseLifecycle,
+    started: float,
+) -> None:
+    work_deadline = started + 5.0
+    case_deadline = started + 7.0
+    failure: BaseException | None = None
+    try:
+        try:
+            reached = writer_select_started.wait(
+                timeout=max(0.0, min(started + 2.0, case_deadline) - time.monotonic())
+            )
+            if not reached:
+                pytest.fail("HARNESS_FAILURE: M3b writer SELECT barrier was not reached")
+            runner.join(timeout=max(0.0, work_deadline - time.monotonic()))
+            completed_while_locked = not runner.is_alive()
+            if not completed_while_locked or time.monotonic() > work_deadline:
+                pytest.fail(
+                    "HARNESS_FAILURE: M3b worker did not finish while locked by work deadline"
+                )
+        except BaseException as error:
+            # Preserve the first failure before release, even if the worker later succeeds.
+            failure = error
+    finally:
+        try:
+            try:
+                rollback()
+            finally:
+                try:
+                    close()
+                finally:
+                    try:
+                        runner.join(timeout=max(0.0, case_deadline - time.monotonic()))
+                    finally:
+                        if runner.is_alive():
+                            lifecycle.cleanup_allowed = False
+                            lifecycle.pending_reason = "M3B_WORKER_ALIVE_AFTER_BOUNDED_JOIN"
+        except BaseException as error:
+            if failure is None:
+                failure = error
+    if failure is not None:
+        raise failure
+    if runner.is_alive():
+        pytest.fail("HARNESS_FAILURE: M3b worker remains active; schema teardown is prohibited")
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "locked_completion",
+        "work_timeout",
+        "select_missing",
+        "still_active",
+        "rollback_error",
+        "timeout_rollback_error",
+    ],
+)
+def test_m3b_lock_sync_order_and_bounded_failure(
+    scenario: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Real thread/event ordering with controlled time; this is not MySQL acceptance.
+    clock = [100.0]
+    events: list[str] = []
+    select_requested = threading.Event()
+    selected = threading.Event()
+    may_finish = threading.Event()
+    finished = threading.Event()
+    released = threading.Event()
+    result: dict[str, object] = {}
+    normal = scenario in {"locked_completion", "rollback_error"}
+    real_fail = pytest.fail
+
+    def record_failure(reason: str) -> None:
+        events.append("harness_failure")
+        real_fail(reason)
+
+    def worker() -> None:
+        if select_requested.wait(timeout=1.0):
+            selected.set()
+        if may_finish.wait(timeout=1.0):
+            result.update(exit_code=0 if released.is_set() else 1)
+            if not released.is_set():
+                result["mysql_error_codes"] = [1205]
+            events.append("worker_finished")
+        finished.set()
+
+    thread = threading.Thread(target=worker, name="m3b-local-order-check")
+
+    class SelectBarrier:
+        def wait(self, timeout: float) -> bool:
+            assert timeout == 2.0
+            assert not released.is_set()
+            if scenario == "select_missing":
+                clock[0] += timeout
+                return False
+            clock[0] += 1.5
+            select_requested.set()
+            assert selected.wait(timeout=1.0)
+            events.append("delayed_select")
+            return True
+
+    class WorkerHandle:
+        name = thread.name
+
+        def is_alive(self) -> bool:
+            return thread.is_alive()
+
+        def join(self, timeout: float) -> None:
+            assert 0.0 <= timeout <= 7.0
+            if not released.is_set():
+                assert timeout == 3.5
+                if normal:
+                    may_finish.set()
+                    assert finished.wait(timeout=1.0)
+                    thread.join(timeout=1.0)
+                    clock[0] = 103.6
+                else:
+                    clock[0] = 105.0
+                events.append("work_join")
+            else:
+                assert timeout == pytest.approx(107.0 - clock[0])
+                events.append("cleanup_join")
+                if scenario == "still_active":
+                    clock[0] += timeout
+                else:
+                    assert finished.wait(timeout=1.0)
+                    thread.join(timeout=1.0)
+                    clock[0] += 0.1
+
+    handle = WorkerHandle()
+    lifecycle = CaseLifecycle(worker_threads=[handle])  # type: ignore[list-item]
+
+    def rollback() -> None:
+        events.append("release")
+        released.set()
+        if not normal:
+            assert events.index("harness_failure") < events.index("release")
+        if scenario != "still_active":
+            select_requested.set()
+            may_finish.set()
+        if scenario in {"rollback_error", "timeout_rollback_error"}:
+            raise RuntimeError("synthetic rollback failure")
+
+    def close() -> None:
+        events.append("close")
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(pytest, "fail", record_failure)
+    thread.start()
+    try:
+        arguments = dict(
+            runner=handle,
+            writer_select_started=SelectBarrier(),
+            rollback=rollback,
+            close=close,
+            lifecycle=lifecycle,
+            started=100.0,
+        )
+        if scenario == "locked_completion":
+            _wait_m3b_worker_while_locked(**arguments)  # type: ignore[arg-type]
+        elif scenario == "rollback_error":
+            with pytest.raises(RuntimeError, match="synthetic rollback failure"):
+                _wait_m3b_worker_while_locked(**arguments)  # type: ignore[arg-type]
+        else:
+            reason = "SELECT barrier" if scenario == "select_missing" else "work deadline"
+            with pytest.raises(real_fail.Exception, match=reason):
+                _wait_m3b_worker_while_locked(**arguments)  # type: ignore[arg-type]
+        assert events.index("release") < events.index("close") < events.index("cleanup_join")
+        if normal:
+            assert events.index("delayed_select") < events.index("worker_finished")
+            assert events.index("worker_finished") < events.index("release")
+            assert result == {"exit_code": 1, "mysql_error_codes": [1205]}
+        elif scenario != "still_active":
+            assert events.index("release") < events.index("worker_finished")
+            assert result == {"exit_code": 0}
+        drop_schema = Mock()
+        blockers = _run_if_case_quiescent(lifecycle, drop_schema)
+        if scenario == "still_active":
+            assert lifecycle.pending_reason == "M3B_WORKER_ALIVE_AFTER_BOUNDED_JOIN"
+            assert "BACKGROUND_THREAD_ACTIVE" in blockers
+            drop_schema.assert_not_called()
+        else:
+            assert blockers == []
+            drop_schema.assert_called_once_with()
+        assert clock[0] <= 107.0
+    finally:
+        select_requested.set()
+        may_finish.set()
+        thread.join(timeout=1.0)
+        assert not thread.is_alive()
+
+
 def test_m3b_writer_row_lock_timeout_uses_database_barrier_and_1205(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1423,8 +1620,6 @@ def test_m3b_writer_row_lock_timeout_uses_database_barrier_and_1205(
         observation = _observe_factory(monkeypatch, case=case)
         result_box: dict[str, int] = {}
         started = time.monotonic()
-        lock_deadline = started + 2.0
-        case_deadline = started + 7.0
 
         def invoke_cli() -> None:
             result_box["exit_code"] = _run_cli(monkeypatch, request)
@@ -1432,24 +1627,14 @@ def test_m3b_writer_row_lock_timeout_uses_database_barrier_and_1205(
         runner = threading.Thread(target=invoke_cli, name="fe01220-r1-m3b-cli")
         case.lifecycle.worker_threads.append(runner)
         runner.start()
-        try:
-            reached = observation.writer_select_started.wait(
-                timeout=max(0.0, lock_deadline - time.monotonic())
-            )
-            if reached:
-                runner.join(timeout=max(0.0, lock_deadline - time.monotonic()))
-        finally:
-            try:
-                blocker_tx.rollback()
-            finally:
-                try:
-                    blocker.close()
-                finally:
-                    runner.join(timeout=max(0.0, case_deadline - time.monotonic()))
-        if runner.is_alive():
-            case.lifecycle.cleanup_allowed = False
-            case.lifecycle.pending_reason = "M3B_WORKER_ALIVE_AFTER_BOUNDED_JOIN"
-            pytest.fail("HARNESS_FAILURE: M3b worker remains active; schema teardown is prohibited")
+        _wait_m3b_worker_while_locked(
+            runner=runner,
+            writer_select_started=observation.writer_select_started,
+            rollback=blocker_tx.rollback,
+            close=blocker.close,
+            lifecycle=case.lifecycle,
+            started=started,
+        )
         assert observation.writer_select_started.is_set(), "writer SELECT barrier was not reached"
         elapsed = time.monotonic() - started
         assert elapsed <= 7.0, "M3b exceeded the lock wait plus cleanup bound"
