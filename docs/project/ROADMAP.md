@@ -1,5 +1,16 @@
 # 项目路线图
 
+## 当前顺序：2026-09-28
+
+1. FE-012-20/21组合源码映射已完成：S13含main后30提交，117变化路径，已接受证据按原SHA/run继承。
+2. 仅集成冻结的最小文档差异，再做一次独立候选核查；保持产品/测试树，不重跑原七节点或十六节点。
+3. PM冻结真实组合候选的H、双MySQL SERVICE、镜像/OfflineRebase、合法回退与升级回滚门禁；L4B/L5十五项保持 `PENDING_MAPPING`，逐保证对应已有证据或确需补项。
+4. main/GitHub、VM源码、运行部署、正式发布与飞书回读分别按授权推进。当前无新rc、构建或现场动作。
+
+[组合候选映射](../reports/FE-012-20-21-组合候选源码与证据映射-20260928.md)为本批入口。FE-014仍设计准备；19D暂停不豁免，19E/19F未关闭，TOOL-BUILD-001不作当前前置。以下为原日期历史路线，不覆盖本段。
+
+## 历史记录（保留原日期）
+
 ## 2026-09-11：FE-013独立开发路线（D-106）
 
 FE-013固定设计已集成，按`A→B→C`推进：A已在固定SHA`7a3e24fbd34002ffe50864c260da2118c1318ed2`完成本地复核，结论为`LOCAL_ACCEPTANCE=PASS_WITH_BASELINE_WARNINGS`；B已获独立worktree本地实现授权，以该A固定SHA为基线；C仅保留`DESIGN_PASS_WITH_ACTIVATION_PREREQUISITES`，待activation capability、专用canary、全局排空窗口及运行profile等前置条件落定后另行授权。每片保持独立提交、测试和双轴审查，后一片以获批集成SHA为基线。
