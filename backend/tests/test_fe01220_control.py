@@ -12,10 +12,12 @@ from types import SimpleNamespace
 
 import pytest
 from alembic.config import Config
+from alembic.operations import Operations
+from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, inspect, select, text
+from sqlalchemy import Engine, create_engine, event, inspect, select, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from alembic import command
@@ -740,11 +742,80 @@ def mysql_control_factory(monkeypatch):
         engine.dispose()
 
 
+def _assert_m1_migration_seed(session: Session) -> None:
+    controls = list(session.scalars(select(ProxmoxRefreshControl)))
+    assert len(controls) == 1
+    assert controls[0].id == 1
+    assert controls[0].enabled is False
+
+
+def _m1_migration_seed_engine() -> Engine:
+    engine = create_engine("sqlite://")
+    revision = ScriptDirectory.from_config(_alembic_config("sqlite://")).get_revision(
+        "20260912_0022"
+    )
+    assert revision is not None
+    migration = revision.module
+    with engine.begin() as connection, Operations.context(MigrationContext.configure(connection)):
+        migration._create_control_table(guard=migration._DDLGuard(connection))
+    return engine
+
+
+def test_m1_migration_seed_is_read_only_and_old_insert_conflicts() -> None:
+    engine = _m1_migration_seed_engine()
+    statements: list[str] = []
+
+    def record_statement(_connection, _cursor, statement, _parameters, _context, _many):
+        statements.append(statement)
+
+    try:
+        with Session(engine) as session:
+            event.listen(engine, "before_cursor_execute", record_statement)
+            try:
+                _assert_m1_migration_seed(session)
+            finally:
+                event.remove(engine, "before_cursor_execute", record_statement)
+            assert statements and all(
+                sql.lstrip().upper().startswith("SELECT") for sql in statements
+            )
+            assert not session.new and not session.dirty and not session.deleted
+        with Session(engine) as old_setup:
+            old_setup.add(ProxmoxRefreshControl(id=1, enabled=False))
+            with pytest.raises(IntegrityError):
+                old_setup.commit()
+            old_setup.rollback()
+            _assert_m1_migration_seed(old_setup)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("invalid_state", ["missing", "enabled"])
+def test_m1_migration_seed_rejects_invalid_initial_state(invalid_state: str) -> None:
+    engine = _m1_migration_seed_engine()
+    try:
+        # Local SQLite fault setup only; the M1 assertion must never repair either state.
+        with engine.begin() as connection:
+            if invalid_state == "missing":
+                connection.execute(text("DELETE FROM proxmox_refresh_control"))
+            else:
+                connection.execute(
+                    text("UPDATE proxmox_refresh_control SET enabled = 1 WHERE id = 1")
+                )
+        with Session(engine) as session, pytest.raises(AssertionError):
+            _assert_m1_migration_seed(session)
+        with engine.connect() as connection:
+            observed = connection.execute(
+                text("SELECT id,enabled FROM proxmox_refresh_control")
+            ).all()
+            assert observed == ([] if invalid_state == "missing" else [(1, 1)])
+    finally:
+        engine.dispose()
+
+
 def test_mysql84_versioned_control_concurrency_asset(mysql_control_factory) -> None:
     factory = mysql_control_factory
     with factory() as setup:
-        setup.add(ProxmoxRefreshControl(id=1, enabled=False))
-        setup.commit()
+        _assert_m1_migration_seed(setup)
     barrier = threading.Barrier(2)
     outcomes: list[str] = []
     errors: list[str] = []

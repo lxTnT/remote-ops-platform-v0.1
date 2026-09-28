@@ -35,6 +35,7 @@ FIXTURE_HASH_PATHS = frozenset(
         "backend/tests/fixtures/fe01220_isolated/README.md",
         "backend/tests/test_fe01220_linux_entrypoints.py",
         "backend/tests/test_fe01220_mysql_recovery.py",
+        "backend/tests/test_fe01220_control.py",
     }
 )
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")

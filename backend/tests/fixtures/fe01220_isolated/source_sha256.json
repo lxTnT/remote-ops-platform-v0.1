@@ -79,7 +79,6 @@
     "backend/app/workspaces/service.py": "678db092eccd23009475e31de72ccbeb1b2070ed30b7a67be272300a17156b87",
     "backend/pyproject.toml": "0c3ee7073648f60e66247f4e5754f674e147411f628bc681fd3d6890ee304c9a",
     "backend/tests/conftest.py": "9e419ed77e4faf4d5a90836f8de96edcad419806203f04af5af941c142d7f8c1",
-    "backend/tests/test_fe01220_control.py": "33ab92f7bff95251417d7895cc14915f2b2dfd8b7739bbf46fd5a7a55065d441",
     "deploy/p2-003/Dockerfile.app": "832075a3e9b24a03bc5aa64b0600638bece15635f21285400ebb517a32a29112",
     "deploy/p2-003/Dockerfile.gateway": "38f480d11967a56955c3f6a4475bf003ac2971f7e36fd5efd4da1ab67de3a34f",
     "deploy/p2-003/docker-compose.yml": "b1329830195bf38abe7006aa7a040d780f4b191ec426b8aa0a8544fd845d33b4",
