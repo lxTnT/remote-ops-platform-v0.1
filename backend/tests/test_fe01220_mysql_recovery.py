@@ -27,6 +27,8 @@ from unittest.mock import Mock
 
 import pytest
 from alembic.config import Config
+from alembic.operations import Operations
+from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from fixtures.fe01220_isolated.guard import (
     FROZEN_SOURCE_SHA,
@@ -43,6 +45,7 @@ from fixtures.fe01220_isolated.guard import (
 from fixtures.fe01220_isolated.profile_b_gate import _run_profile_b_target_gate
 from sqlalchemy import create_engine, event, func, inspect, select, text
 from sqlalchemy.engine import URL, Engine, make_url
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from alembic import command
@@ -482,6 +485,31 @@ def _teardown_case_schema(
         )
 
 
+def _initialize_case_seed(sessions: sessionmaker[Session], owner_hash: str) -> None:
+    audit_count = (
+        select(func.count())
+        .select_from(AuditLog)
+        .where(
+            AuditLog.action == control_module.CONTROL_AUDIT_ACTION,
+            AuditLog.object_type == control_module.CONTROL_OBJECT_TYPE,
+        )
+    )
+    with sessions() as setup:
+        controls = list(setup.scalars(select(ProxmoxRefreshControl)))
+        assert len(controls) == 1 and controls[0].id == 1
+        control = controls[0]
+        assert control.enabled is False and control.owner_hash is None
+        assert setup.scalar(audit_count) == 0
+        control.enabled = True
+        control.owner_hash = owner_hash
+        setup.commit()
+    with sessions() as readback:
+        controls = list(readback.scalars(select(ProxmoxRefreshControl)))
+        assert len(controls) == 1 and controls[0].id == 1
+        assert controls[0].enabled is True and controls[0].owner_hash == owner_hash
+        assert readback.scalar(audit_count) == 0
+
+
 @contextlib.contextmanager
 def _disposable_case(case: str) -> Iterator[MysqlCase]:
     context = _profile_b_context()
@@ -535,9 +563,7 @@ def _disposable_case(case: str) -> Iterator[MysqlCase]:
         except CaseDatabaseTargetError as error:
             pytest.fail(f"isolated migration target guard: {error.code}")
         sessions = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
-        with sessions() as setup:
-            setup.add(ProxmoxRefreshControl(id=1, enabled=True, owner_hash=owner_hash))
-            setup.commit()
+        _initialize_case_seed(sessions, owner_hash)
         case_context = MysqlCase(case, raw_url, engine, sessions, owner_hash, target, lifecycle)
         yield case_context
     finally:
@@ -890,6 +916,133 @@ def _synthetic_peer_urls() -> dict[str, str]:
         )
         for index, variable in enumerate(PEER_URL_VARS)
     }
+
+
+def _case_migration_seed_engine() -> Engine:
+    engine = create_engine("sqlite://")
+    config = Config(str(ROOT / "backend" / "alembic.ini"))
+    revision = ScriptDirectory.from_config(config).get_revision("20260912_0022")
+    assert revision is not None
+    migration = revision.module
+    with engine.begin() as connection, Operations.context(MigrationContext.configure(connection)):
+        migration._create_control_table(guard=migration._DDLGuard(connection))
+        AuditLog.__table__.create(connection)
+    return engine
+
+
+@pytest.mark.parametrize("owner_label", ["case-a", "case-b"])
+def test_case_migration_seed_updates_once_and_reads_fresh(owner_label: str) -> None:
+    engine = _case_migration_seed_engine()
+    owner = hashlib.sha256(owner_label.encode()).hexdigest()
+    statements: list[str] = []
+    created: list[Session] = []
+    committed: list[Session] = []
+
+    class TrackedSession(Session):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+    def record_statement(_connection, _cursor, statement, _parameters, _context, _many):
+        statements.append(statement)
+
+    def record_commit(session):
+        committed.append(session)
+
+    try:
+        with engine.connect() as connection:
+            before = dict(
+                connection.execute(text("SELECT * FROM proxmox_refresh_control")).mappings().one()
+            )
+        factory = sessionmaker(bind=engine, class_=TrackedSession, expire_on_commit=False)
+        event.listen(engine, "before_cursor_execute", record_statement)
+        event.listen(TrackedSession, "after_commit", record_commit)
+        try:
+            _initialize_case_seed(factory, owner)
+        finally:
+            event.remove(engine, "before_cursor_execute", record_statement)
+            event.remove(TrackedSession, "after_commit", record_commit)
+        assert len(created) == 2 and created[0] is not created[1]
+        assert committed == [created[0]]
+        writes = [
+            sql
+            for sql in statements
+            if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+        ]
+        assert len(writes) == 1
+        update = re.sub(r"\s+", " ", writes[0]).lower()
+        assert update.startswith("update proxmox_refresh_control set ")
+        assigned = update.split(" set ", 1)[1].split(" where ", 1)[0]
+        assert {item.split("=", 1)[0].strip() for item in assigned.split(",")} == {
+            "enabled",
+            "owner_hash",
+        }
+        with engine.connect() as connection:
+            after = dict(
+                connection.execute(text("SELECT * FROM proxmox_refresh_control")).mappings().one()
+            )
+            assert {key for key in before if before[key] != after[key]} == {"enabled", "owner_hash"}
+            assert after["id"] == 1 and after["enabled"] == 1 and after["owner_hash"] == owner
+            assert connection.execute(text("SELECT COUNT(*) FROM audit_logs")).scalar_one() == 0
+        with Session(engine) as old_setup:
+            old_setup.add(ProxmoxRefreshControl(id=1, enabled=True, owner_hash=owner))
+            with pytest.raises(
+                IntegrityError, match="UNIQUE constraint failed: proxmox_refresh_control.id"
+            ):
+                old_setup.commit()
+            old_setup.rollback()
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("invalid_state", ["missing", "enabled", "owner", "audit"])
+def test_case_migration_seed_rejects_invalid_state_without_repair(invalid_state: str) -> None:
+    engine = _case_migration_seed_engine()
+    statements: list[str] = []
+
+    def record_statement(_connection, _cursor, statement, _parameters, _context, _many):
+        statements.append(statement)
+
+    try:
+        # These mutations create local SQLite negative fixtures, never repair a live case.
+        with engine.begin() as connection:
+            if invalid_state == "missing":
+                connection.execute(text("DELETE FROM proxmox_refresh_control"))
+            elif invalid_state == "enabled":
+                connection.execute(text("UPDATE proxmox_refresh_control SET enabled = 1"))
+            elif invalid_state == "owner":
+                connection.execute(
+                    text("UPDATE proxmox_refresh_control SET owner_hash = :owner"),
+                    {"owner": "a" * 64},
+                )
+        if invalid_state == "audit":
+            with Session(engine) as setup:
+                setup.add(
+                    AuditLog(
+                        action=control_module.CONTROL_AUDIT_ACTION,
+                        object_type=control_module.CONTROL_OBJECT_TYPE,
+                        result="SUCCESS",
+                    )
+                )
+                setup.commit()
+        with engine.connect() as connection:
+            before = connection.execute(text("SELECT * FROM proxmox_refresh_control")).all()
+            audits = connection.execute(text("SELECT COUNT(*) FROM audit_logs")).scalar_one()
+        factory = sessionmaker(bind=engine, expire_on_commit=False)
+        event.listen(engine, "before_cursor_execute", record_statement)
+        try:
+            with pytest.raises(AssertionError):
+                _initialize_case_seed(factory, "b" * 64)
+        finally:
+            event.remove(engine, "before_cursor_execute", record_statement)
+        assert statements and all(sql.lstrip().upper().startswith("SELECT") for sql in statements)
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT * FROM proxmox_refresh_control")).all() == before
+            assert (
+                connection.execute(text("SELECT COUNT(*) FROM audit_logs")).scalar_one() == audits
+            )
+    finally:
+        engine.dispose()
 
 
 def test_r1_peer_url_guard_binds_every_database_role_before_connect() -> None:
