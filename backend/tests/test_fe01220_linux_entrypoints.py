@@ -1205,6 +1205,23 @@ def _profile_b_preflight_steps(package_root: Path) -> list[dict[str, object]]:
     return steps
 
 
+def _profile_b_host_preflight_steps(package_root: Path) -> list[dict[str, object]]:
+    """Rollback current-package entry invokes only the two host schema checks."""
+    host_compose = _preflight_compose_prefix(package_root)
+    steps: list[dict[str, object]] = []
+    for _role in ("backend", "gateway"):
+        steps.extend(
+            [
+                {"argv": ["compose", "version"], "stdout": "Docker Compose version v2.40.3\n"},
+                {
+                    "argv": host_compose + ["config", "--format", "json"],
+                    "stdout": _contract_compose_json(),
+                },
+            ]
+        )
+    return steps
+
+
 def _manifest_image_entries(package_root: Path) -> list[dict[str, str]]:
     try:
         entries = json.loads(
@@ -1825,7 +1842,7 @@ def _l5_rollback_plan(
     *,
     failure_case: str,
 ) -> list[dict[str, object]]:
-    steps = _profile_b_preflight_steps(current_root)
+    steps = _profile_b_host_preflight_steps(current_root)
     current_compose = _rollback_compose_prefix(current_root)
     kill_switch: dict[str, object] = {
         "argv": current_compose
@@ -1913,7 +1930,7 @@ def _l5_rollback_success_plan(
     barriers: dict[str, dict[str, str]],
 ) -> list[dict[str, object]]:
     """Drive rollback through previous-package deploy, status, and full validation."""
-    steps = _profile_b_preflight_steps(current_root)
+    steps = _profile_b_host_preflight_steps(current_root)
     current_compose = _rollback_compose_prefix(current_root)
     steps.append(
         {
@@ -4855,7 +4872,7 @@ def test_l5_rollback_rejects_previous_manifest_jar_digest_before_down(
         encoding="ascii"
     ).split()[0] == actual_jar_sha
 
-    steps = _profile_b_preflight_steps(current_root)
+    steps = _profile_b_host_preflight_steps(current_root)
     _install_docker_plan(context, steps)
     sha256sum = shutil.which("sha256sum")
     if not sha256sum:
