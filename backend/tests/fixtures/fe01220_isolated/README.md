@@ -2,6 +2,33 @@
 
 These assets belong to the PM-authorized, local-only R1 implementation for frozen source `7263ab32b2875415fcbd53b3f635941f3577707a`. The approved task book is v1.2 (SHA-256 `D89B875DD20F6A0CEDE317A92662F9DAB944C2D0A3286AD206C8E340F3F5BF5E`); its design review passed. This README describes the eventual isolated Linux/MySQL run contract. It does not authorize a run, Docker launch, database connection, company-host action, deployment, or acceptance.
 
+## Explicit entrypoint filesystem capability policy (2026-09-30)
+
+The default remains the original no-added-capability policy. Profile A and existing
+MySQL-only runs do not inherit the entrypoint policy. A separate frozen Profile B
+entrypoint run may explicitly set
+`FE01220_R1_CAPABILITY_PROFILE=entrypoint-filesystem-v1`. Its fixed input,
+read-only proof and actual launcher inspection must agree; the environment
+variable alone does not authorize a launch.
+
+This policy requires `cap_drop=["ALL"]` and exactly `CHOWN` and `DAC_OVERRIDE`,
+without duplicates or additional capabilities. UID 0, non-privileged execution,
+no-new-privileges, private PID/init, limits and the original three mount boundaries
+still apply. The proof additionally declares `capability_profile` and
+`process_capabilities`: PID 1 and the launcher's in-container probe must each
+actually report `CapEff=0000000000000003`, `CapBnd=0000000000000003` and
+`NoNewPrivs=1`. Missing, unknown or inconsistent observations fail closed.
+The preparation/Nginx inheritance path is separately sampled and retained by the
+fixed canary materials; Docker configuration intent is not that observation.
+
+The two capabilities allow file ownership changes and DAC access inside the
+container, including its writable evidence bind. They are not a guarantee that
+the container cannot affect host files. Source/proof stay read-only; no socket,
+device, business directory or host PID/network is permitted. Original Nginx
+configuration and real `nginx -t` are retained. A fixed 600-second preparation
+canary must precede any resumption of the fifteen entrypoint cases. No service
+startup, deployment or run authorization is granted by this README.
+
 ## Assets and coverage
 
 - `test_fe01220_linux_entrypoints.py` contains pure guard and archive checks; Profile A L1-L3 and covered L4 nodes; a Profile B enable-success node; and the L5 deploy/rollback response matrix. Profile B nodes execute the real read-only SQLAlchemy backend/gateway schema preflight where the selected entrypoint includes it. Every Docker call is answered only by the strict static adapter. Synthetic OCI/Docker-save archives pass through the unchanged image-provenance validator. The synthetic egress evidence is explicitly `R1-SYNTHETIC-TEST-ONLY`; it is not company approval or egress acceptance.
@@ -16,7 +43,7 @@ These assets belong to the PM-authorized, local-only R1 implementation for froze
 
 The launcher supplies a root-owned, read-only regular JSON file at `/proof/inspect.json`. It must be generated from verified host-side Docker inspect results and include exactly the fields validated by `validate_proof_document`: schema `fe01220-r1-isolation-proof-v1`, profile, run and container identity, hostname, immutable image ID and digest, frozen source commit, both hash maps, source-manifest SHA-256, UTC observation time, network and mount evidence, the host-inspect verification flag, and `mysql_target`. Profile A requires `mysql_target=null`. Profile B requires a structured target containing the MySQL container ID, immutable image ID and digest, `@@server_uuid`, internal network ID, run ID, alias `fe01220-mysql`, port `3306`, and the sorted nine-schema allowlist.
 
-Both profiles require a private PID namespace, Docker `HostConfig.Init=true`, no published ports, `Privileged=false`, no added capabilities, and exactly three unique mounts: `/source` and `/proof` read-only, `/evidence` writable. The source, proof, and evidence host paths must be distinct absolute paths. Never mount the Docker socket, `/`, `/run`, or `/var/lib`. The container ID must match its runtime hostname prefix. The init requirement is the orphan-reaper policy: after a controlled child is terminated, PID 1 must reap it within the five-second bounded cleanup window; an unreaped zombie blocks the case.
+Both profiles require a private PID namespace, Docker `HostConfig.Init=true`, no published ports, `Privileged=false`, no added capabilities by default (except the explicit Profile B policy above), and exactly three unique mounts: `/source` and `/proof` read-only, `/evidence` writable. The source, proof, and evidence host paths must be distinct absolute paths. Never mount the Docker socket, `/`, `/run`, or `/var/lib`. The container ID must match its runtime hostname prefix. The init requirement is the orphan-reaper policy: after a controlled child is terminated, PID 1 must reap it within the five-second bounded cleanup window; an unreaped zombie blocks the case.
 
 Profile A has `network_mode=none`, no networks, and no MySQL target or refused endpoint. It is for Linux entrypoint tests that do not need a database. Profile B has exactly one verified internal network, the proof-bound MySQL target at `fe01220-mysql:3306`, and the fixed refused endpoint `fe01220-refused:3306`. It is for disposable MySQL cases; it has no published ports or external network route. The refused endpoint is used only for injected connection-failure cases.
 

@@ -60,6 +60,9 @@ _MOUNT_TARGETS = {
 }
 PROFILE_B_MYSQL_ALIAS = "fe01220-mysql"
 PROFILE_B_MYSQL_PORT = 3306
+ENTRYPOINT_FILESYSTEM_PROFILE = "entrypoint-filesystem-v1"
+ENTRYPOINT_FILESYSTEM_CAPS = frozenset({"CHOWN", "DAC_OVERRIDE"})
+ENTRYPOINT_FILESYSTEM_MASK = 3  # CAP_CHOWN bit 0 and CAP_DAC_OVERRIDE bit 1.
 PROFILE_B_PEER_URLS = (
     "FE01220_MYSQL_URL",
     "FE01220_R1_MYSQL_URL_M2",
@@ -163,15 +166,63 @@ class IsolationContext:
     proof: Mapping[str, object]
 
 
+def capability_profile_from_environment(
+    environ: Mapping[str, str], expected_profile: str
+) -> str | None:
+    """Select the one explicit Profile B policy; an absent variable stays legacy."""
+    key = "FE01220_R1_CAPABILITY_PROFILE"
+    if key not in environ:
+        return None
+    value = environ[key]
+    if value != ENTRYPOINT_FILESYSTEM_PROFILE or expected_profile != "B":
+        raise IsolationGuardError("CAPABILITY_PROFILE_INVALID")
+    return value
+
+
+def validate_entrypoint_capabilities(document: Mapping[str, object]) -> None:
+    """Bind inspect capability lists to the two actual process masks in the proof."""
+    added = document.get("cap_add")
+    if (
+        document.get("capability_profile") != ENTRYPOINT_FILESYSTEM_PROFILE
+        or not isinstance(added, list)
+        or len(added) != 2
+        or any(not isinstance(value, str) for value in added)
+        or set(added) != ENTRYPOINT_FILESYSTEM_CAPS
+        or document.get("cap_drop") != ["ALL"]
+    ):
+        raise IsolationGuardError("CAPABILITY_PROOF_INVALID")
+    observed = document.get("process_capabilities")
+    if not isinstance(observed, dict) or set(observed) != {"pid1", "probe"}:
+        raise IsolationGuardError("CAPABILITY_PROCESS_INVALID")
+    for row in observed.values():
+        if not isinstance(row, dict) or set(row) != {"CapEff", "CapBnd", "NoNewPrivs"}:
+            raise IsolationGuardError("CAPABILITY_PROCESS_INVALID")
+        for key in ("CapEff", "CapBnd"):
+            value = row[key]
+            if (
+                not isinstance(value, str)
+                or re.fullmatch(r"[0-9a-f]{16}", value) is None
+                or int(value, 16) != ENTRYPOINT_FILESYSTEM_MASK
+            ):
+                raise IsolationGuardError("CAPABILITY_PROCESS_INVALID")
+        if type(row["NoNewPrivs"]) is not int or row["NoNewPrivs"] != 1:
+            raise IsolationGuardError("CAPABILITY_PROCESS_INVALID")
+
+
 def validate_proof_document(
     document: object,
     expected_profile: str,
     *,
     runtime_hostname: str | None = None,
+    capability_profile: str | None = None,
 ) -> None:
     """Validate the launcher's normalized, redacted Docker inspect evidence."""
     if expected_profile not in {"A", "B"} or not isinstance(document, dict):
         raise IsolationGuardError("PROOF_INVALID")
+    if capability_profile is not None and (
+        capability_profile != ENTRYPOINT_FILESYSTEM_PROFILE or expected_profile != "B"
+    ):
+        raise IsolationGuardError("CAPABILITY_PROFILE_INVALID")
     required = {
         "schema",
         "profile",
@@ -198,8 +249,12 @@ def validate_proof_document(
         "mounts",
         "host_inspect_verified",
     }
+    if capability_profile == ENTRYPOINT_FILESYSTEM_PROFILE:
+        required |= {"capability_profile", "process_capabilities"}
     if set(document) != required:
         raise IsolationGuardError("PROOF_INVALID")
+    if capability_profile == ENTRYPOINT_FILESYSTEM_PROFILE:
+        validate_entrypoint_capabilities(document)
     if (
         document.get("schema") != PROOF_SCHEMA
         or document.get("profile") != expected_profile
@@ -216,7 +271,7 @@ def validate_proof_document(
         or document.get("pid_mode") != "private"
         or document.get("init_enabled") is not True
         or document.get("privileged") is not False
-        or document.get("cap_add") != []
+        or capability_profile is None and document.get("cap_add") != []
         or not isinstance(document.get("cap_drop"), list)
         or any(not isinstance(value, str) for value in document["cap_drop"])
         or document.get("host_inspect_verified") is not True
@@ -379,6 +434,7 @@ def load_authorized_profile(
         raise IsolationGuardError("NO_OPT_IN")
     if environment.get("FE01220_R1_PROFILE") != expected_profile:
         raise IsolationGuardError("PROFILE_MISMATCH")
+    capability_profile = capability_profile_from_environment(environment, expected_profile)
     current_platform = sys.platform if platform is None else platform
     current_uid = getattr(os, "geteuid", lambda: -1)() if effective_uid is None else effective_uid
     current_hostname = socket.gethostname() if hostname is None else hostname
@@ -410,7 +466,12 @@ def load_authorized_profile(
         raise
     except (OSError, UnicodeError, json.JSONDecodeError):
         raise IsolationGuardError("PROOF_UNREADABLE") from None
-    validate_proof_document(proof, expected_profile, runtime_hostname=current_hostname)
+    validate_proof_document(
+        proof,
+        expected_profile,
+        runtime_hostname=current_hostname,
+        capability_profile=capability_profile,
+    )
 
     source_root = Path(SOURCE_PATH)
     evidence_dir = Path(EVIDENCE_PATH)
