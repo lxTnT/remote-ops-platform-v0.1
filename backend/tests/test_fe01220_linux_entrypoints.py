@@ -1741,29 +1741,6 @@ def _ubuntu_validate_docker_steps(
     )
     inspect("{{.Config.User}}", guacamole_id, "0:0\n")
     inspect("{{json .HostConfig.GroupAdd}}", guacamole_id, '["1000"]\n')
-    add(
-        ["exec", "--user", "0", guacamole_id, "getent", "group", "1000"],
-        stdout=transfer_group,
-    )
-    transfer_probe = _regex(
-        r"(?s)(?=.*mktemp -d)(?=.*runuser --user guacamole)"
-        r"(?=.*--supp-group).*"
-    )
-    add(
-        [
-            "exec",
-            "--user",
-            "0",
-            guacamole_id,
-            "sh",
-            "-ec",
-            transfer_probe,
-            "sh",
-            "1000",
-            "transfer",
-        ]
-    )
-
     transfer_volume = f"{project_name}_p2-003-transfer"
     transfer_mount_template = (
         '{{range .Mounts}}{{if eq .Destination "/transfer"}}'
@@ -1786,6 +1763,28 @@ def _ubuntu_validate_docker_steps(
             container,
             f"{transfer_volume}|volume|{writable}\n",
         )
+    add(
+        ["exec", "--user", "0", guacamole_id, "getent", "group", "1000"],
+        stdout=transfer_group,
+    )
+    transfer_probe = _regex(
+        r"(?s)(?=.*mktemp -d)(?=.*runuser --user guacamole)"
+        r"(?=.*--supp-group).*"
+    )
+    add(
+        [
+            "exec",
+            "--user",
+            "0",
+            guacamole_id,
+            "sh",
+            "-ec",
+            transfer_probe,
+            "sh",
+            "1000",
+            "transfer",
+        ]
+    )
     add(["exec", sync_worker_id, "test", "-x", "/usr/local/bin/remote-ops-runtime-env"])
     add(
         [
