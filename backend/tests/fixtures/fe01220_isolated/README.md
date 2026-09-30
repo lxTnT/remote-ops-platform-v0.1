@@ -18,15 +18,23 @@ still apply. The proof additionally declares `capability_profile` and
 `process_capabilities`: PID 1 and the launcher's in-container probe must each
 actually report `CapEff=0000000000000003`, `CapBnd=0000000000000003` and
 `NoNewPrivs=1`. Missing, unknown or inconsistent observations fail closed.
-The preparation/Nginx inheritance path is separately sampled and retained by the
-fixed canary materials; Docker configuration intent is not that observation.
+PID 1, the probe and the preparation process have actual observations retained
+by the fixed canary/run materials. Nginx inherits their capability bounding-set
+and no-new-privileges limits; no instantaneous capability sample is claimed for
+the short-lived Nginx process. Its real `nginx -t` exit/stdout/stderr and unchanged
+original configuration hashes are retained separately. Docker configuration
+intent is not an actual process observation.
 
 The two capabilities allow file ownership changes and DAC access inside the
 container, including its writable evidence bind. They are not a guarantee that
 the container cannot affect host files. Source/proof stay read-only; no socket,
 device, business directory or host PID/network is permitted. Original Nginx
-configuration and real `nginx -t` are retained. A fixed 600-second preparation
-canary must precede any resumption of the fifteen entrypoint cases. No service
+configuration and real `nginx -t` are retained. The fixed 600-second preparation
+canary and the fifteen entrypoint cases are governed by their separate PM tasks
+and accepted run identities; completed guarantees are not reopened by this
+README. Any future run follows its explicit frozen task and preparation gates.
+Default zero-added-capability results, Profile A results and the explicit
+Profile B entrypoint results cannot substitute for one another. No service
 startup, deployment or run authorization is granted by this README.
 
 ## Assets and coverage
