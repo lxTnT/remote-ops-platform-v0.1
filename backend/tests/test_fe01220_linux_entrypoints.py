@@ -10,6 +10,7 @@ evidence is test-only and is never company approval.
 
 from __future__ import annotations
 
+import ast
 import base64
 import contextlib
 import hashlib
@@ -29,7 +30,7 @@ import uuid
 import zipfile
 from collections.abc import Callable
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
@@ -1153,6 +1154,18 @@ def _preflight_compose_prefix(package_root: Path) -> list[object]:
     ]
 
 
+def _ubuntu_preflight_compose_prefix(package_root: Path) -> list[object]:
+    return [
+        "compose",
+        "--project-directory",
+        str(package_root),
+        "--env-file",
+        str(package_root / ".env"),
+        "-f",
+        str(package_root / "docker-compose.yml"),
+    ]
+
+
 def _validate_compose_prefix(package_root: Path) -> list[object]:
     return [
         "compose",
@@ -1181,7 +1194,7 @@ def _profile_b_preflight_steps(package_root: Path) -> list[dict[str, object]]:
                 },
             ]
         )
-    preflight_compose = _preflight_compose_prefix(package_root)
+    preflight_compose = _ubuntu_preflight_compose_prefix(package_root)
     steps.extend(
         [
             {"argv": ["compose", "version"], "stdout": "Docker Compose version v2.40.3\n"},
@@ -2841,6 +2854,92 @@ def test_guard_docker_adapter_denies_unlisted_commands_without_fallback() -> Non
     allowed = resolve_response(plan, ["compose", "version"], 0)
     assert allowed["denied"] is False
     assert allowed["stdout"] == "Docker Compose fixture\n"
+
+
+def test_profile_b_compose_fixture_uses_source_prefixes_and_strict_resolver() -> None:
+    """Keep host schema and ubuntu-preflight Compose argv contracts distinct."""
+
+    package_root = PurePosixPath("/fixture/package with spaces/deploy/p2-003")
+    steps = _profile_b_preflight_steps(package_root)
+    scripts = ROOT / "deploy/p2-003/scripts"
+    bash = "bash" if os.name != "nt" else "C:/Program Files/Git/bin/bash.exe"
+
+    def shell_argv(construction: str) -> list[str]:
+        # Evaluate only the original array construction. No product script,
+        # Docker command, SQL connection or resource operation is executed.
+        result = subprocess.run(
+            [
+                bash,
+                "-c",
+                'ROOT_DIR="$1"; package_root="$1"; compose_env="$1/.env"; '
+                'compose_file="$1/docker-compose.yml"; project_name=remote-ops-p2-003; '
+                + construction
+                + '; printf "%s\\0" "${COMPOSE[@]}"',
+                "compose-source-check",
+                str(package_root),
+            ],
+            capture_output=True,
+            timeout=10,
+        )
+        assert result.returncode == 0, result.stderr
+        argv = result.stdout.decode().rstrip("\0").split("\0")
+        assert argv[0] == "docker"
+        return argv[1:]
+
+    def array_prefix(name: str) -> list[str]:
+        source = (scripts / name).read_text(encoding="utf-8")
+        match = re.search(r"(?m)^COMPOSE=\(docker compose[^)]*\)", source)
+        assert match is not None
+        return shell_argv(match.group())
+
+    host_source = (scripts / "fe012-21-contract-preflight.sh").read_text(encoding="utf-8")
+    host_command = re.search(r"docker compose \\\n.*?config --format json", host_source, re.S)
+    assert host_command is not None
+    host_argv = shell_argv("COMPOSE=(" + host_command.group() + ")")
+    host_prefix = host_argv[:-3]
+    ubuntu_preflight_prefix = array_prefix("ubuntu-preflight.sh")
+
+    control_source = (scripts / "proxmox-refresh-control.sh").read_text(encoding="utf-8")
+    control_function = re.search(
+        r"(?m)^def compose_prefix\(\).*?\n(?=\n\ndef )", control_source, re.S
+    )
+    assert control_function is not None
+    namespace = {"root": package_root, "compose_project": "remote-ops-p2-003"}
+    exec(compile(ast.parse(control_function.group()), "control-compose-prefix", "exec"), namespace)
+    control_prefix = namespace["compose_prefix"]()[1:]
+    assert control_prefix == _compose_prefix(package_root)
+    assert array_prefix("ubuntu-deploy.sh") == _compose_prefix(package_root)
+    deploy_source = (scripts / "ubuntu-deploy.sh").read_text(encoding="utf-8")
+    deploy_command = re.search(r"run_bounded 180 (docker compose[^\n]*)", deploy_source)
+    assert deploy_command is not None
+    deploy_argv = shell_argv("COMPOSE=(" + deploy_command.group(1) + ")")
+    assert deploy_argv == _compose_up_step(package_root, guarded=True)["argv"]
+    assert array_prefix("rollback.sh") == _rollback_compose_prefix(package_root)
+    assert array_prefix("ubuntu-validate.sh") == _validate_compose_prefix(package_root)
+
+    assert steps[1]["argv"] == host_argv
+    assert steps[3]["argv"] == host_argv
+    assert steps[5]["argv"] == ubuntu_preflight_prefix + ["config", "--quiet"]
+    assert steps[6]["argv"] == ubuntu_preflight_prefix + ["config"]
+
+    for prefix in (
+        host_prefix,
+        ubuntu_preflight_prefix,
+        control_prefix,
+        array_prefix("ubuntu-deploy.sh"),
+        array_prefix("rollback.sh"),
+        array_prefix("ubuntu-validate.sh"),
+    ):
+        argv = prefix + ["config"]
+        plan = {"schema": PLAN_SCHEMA, "steps": [{"argv": argv}]}
+        assert resolve_response(plan, argv, 0)["denied"] is False
+        for wrong in ([*argv, "--illegal"], [argv[0], *reversed(argv[1:])]):
+            rejected = resolve_response(plan, wrong, 0)
+            assert rejected["denied"] is True and rejected["exit_code"] == DENIED_EXIT
+    plan = {"schema": PLAN_SCHEMA, "steps": [steps[5]]}
+    wrong_source = resolve_response(plan, host_prefix + ["config", "--quiet"], 0)
+    assert wrong_source["denied"] is True
+    assert wrong_source["exit_code"] == DENIED_EXIT
 
 
 def test_guard_docker_adapter_redacts_credentials_but_keeps_command_shape() -> None:
