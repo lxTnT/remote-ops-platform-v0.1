@@ -705,7 +705,7 @@ def _prepare_profile_b_package(
         "GUACAMOLE_BIND_PORT": "8180",
         "FRONTEND_BIND_PORT": "8088",
         "GUACAMOLE_ENTRYPOINT_HOST_PATH": "scripts/guacamole-entrypoint.sh",
-        "GUACAMOLE_EXTENSION_JAR_HOST_PATH": "extensions/remote-ops-guacamole.jar",
+        "GUACAMOLE_EXTENSION_JAR_HOST_PATH": "../../extensions/remote-ops-guacamole.jar",
         "GUACAMOLE_EXTENSION_JAR_SHA256": jar_sha,
         "GUACAMOLE_CONNECTION_CATALOG_HOST_PATH": "secrets/guac-connection-catalog.json",
         "APP_DB_PASSWORD_FILE": secret_paths["app-db-password"],
