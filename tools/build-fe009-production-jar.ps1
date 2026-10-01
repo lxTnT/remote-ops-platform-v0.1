@@ -7,7 +7,72 @@ $ErrorActionPreference = 'Stop'
 $mavenDigestReference = 'maven@sha256:b595d84453cef0567168b65c0566743114a6a47d2ad7e7a712a20cf4f4555fd4'
 $mavenOfflineReference = 'maven:remote-ops-offline-b595d844'
 $mavenOfflineImageId = 'sha256:9f6afe3614000e4d676585f3e64d26235788709a34d1189e086a5c5abcf8da09'
-$mavenImage = $mavenDigestReference
+$mavenAmd64OfflineReference = 'maven:remote-ops-offline-b595d844-amd64-eafcdbd2'
+$mavenAmd64OfflineImageId = 'sha256:eafcdbd2dc380e5f960eeea462612a735f70509c64ddabc8afc0a778f136722d'
+
+function Get-FixedMavenImageInspect([string]$Reference) {
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $fields = '{{json .Id}}|{{json .Os}}|{{json .Architecture}}|{{json .RepoDigests}}'
+        $output = @(& docker image inspect $Reference --format $fields 2>&1)
+        $inspectExitCode = $LASTEXITCODE
+    }
+    finally { $ErrorActionPreference = $previousPreference }
+    if ($inspectExitCode -ne 0) {
+        $missing = '^(?:Error response from daemon:\s*)?No such image:\s*' + [regex]::Escape($Reference) + '$'
+        if ($output.Count -eq 1 -and ([string]$output[0]).Trim() -match $missing) { return $null }
+        throw 'Fixed Docker Maven image inspect failed'
+    }
+    try {
+        if ($output.Count -ne 1) { throw 'field count' }
+        $parts = ([string]$output[0]).Split('|')
+        if ($parts.Count -ne 4) { throw 'field count' }
+        foreach ($part in $parts[0..2]) {
+            if (-not $part.Trim().StartsWith('"') -or -not $part.Trim().EndsWith('"')) { throw 'field type' }
+        }
+        $digestField = $parts[3].Trim()
+        if ($digestField -cne 'null' -and (-not $digestField.StartsWith('[') -or -not $digestField.EndsWith(']'))) { throw 'field type' }
+        $id = ConvertFrom-Json -InputObject $parts[0] -ErrorAction Stop
+        $os = ConvertFrom-Json -InputObject $parts[1] -ErrorAction Stop
+        $architecture = ConvertFrom-Json -InputObject $parts[2] -ErrorAction Stop
+        $repoDigests = ConvertFrom-Json -InputObject $parts[3] -ErrorAction Stop
+        if ($id -isnot [string] -or $id -cnotmatch '^sha256:[0-9a-f]{64}$' -or
+            $os -isnot [string] -or [string]::IsNullOrWhiteSpace($os) -or
+            $architecture -isnot [string] -or [string]::IsNullOrWhiteSpace($architecture) -or
+            ($null -ne $repoDigests -and @($repoDigests | Where-Object { $_ -isnot [string] }).Count -gt 0)) { throw 'field type' }
+    }
+    catch { throw 'Fixed Docker Maven image inspect response is malformed' }
+    return [pscustomobject]@{ Id = $id; Os = $os; Architecture = $architecture; RepoDigests = @($repoDigests) }
+}
+
+function Resolve-FixedMavenImage {
+    $inspect = Get-FixedMavenImageInspect $mavenDigestReference
+    if ($null -ne $inspect) {
+        $repoDigests = ConvertTo-Json -InputObject $inspect.RepoDigests -Compress
+        if ($repoDigests -notmatch [regex]::Escape($mavenDigestReference)) {
+            throw 'Fixed Docker Maven digest could not be verified'
+        }
+        return [pscustomobject]@{ Reference = $mavenDigestReference; Id = $inspect.Id; Branch = 'DIGEST' }
+    }
+    $inspect = Get-FixedMavenImageInspect $mavenOfflineReference
+    if ($null -ne $inspect) {
+        if (-not [String]::Equals($inspect.Id, $mavenOfflineImageId, [StringComparison]::Ordinal)) {
+            throw 'Offline-imported Docker Maven image ID could not be verified'
+        }
+        return [pscustomobject]@{ Reference = $mavenOfflineReference; Id = $inspect.Id; Branch = 'LEGACY_OFFLINE' }
+    }
+    $inspect = Get-FixedMavenImageInspect $mavenAmd64OfflineReference
+    if ($null -ne $inspect) {
+        if (-not [String]::Equals($inspect.Id, $mavenAmd64OfflineImageId, [StringComparison]::Ordinal) -or
+            -not [String]::Equals($inspect.Os, 'linux', [StringComparison]::Ordinal) -or
+            -not [String]::Equals($inspect.Architecture, 'amd64', [StringComparison]::Ordinal)) {
+            throw 'Fixed linux/amd64 offline Maven image identity could not be verified'
+        }
+        return [pscustomobject]@{ Reference = $mavenAmd64OfflineReference; Id = $inspect.Id; Branch = 'FIXED_AMD64_OFFLINE' }
+    }
+    throw 'Fixed Docker Maven image is unavailable; refusing implicit pull'
+}
 $mavenCacheVolume = 'remoteops-fe009-production-maven-cache'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $productionRoot = (Resolve-Path (Join-Path $repoRoot 'gateway/guacamole-extension/production')).Path
@@ -19,26 +84,11 @@ $worktreeStatus = @(git -C $repoRoot status --porcelain --untracked-files=all)
 if ($worktreeStatus.Count -gt 0) { throw 'Frozen worktree must be clean before production JAR build' }
 if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw 'Docker is required for the production JAR build' }
 
-$imageInspect = @(& docker image inspect $mavenImage 2>&1)
-if ($LASTEXITCODE -ne 0 -or $imageInspect.Count -eq 0) {
-    $mavenImage = $mavenOfflineReference
-    $imageInspect = @(& docker image inspect $mavenImage 2>&1)
-    if ($LASTEXITCODE -ne 0 -or $imageInspect.Count -eq 0) {
-        throw 'Fixed Docker Maven image is unavailable; refusing implicit pull'
-    }
-}
-if ($mavenImage -eq $mavenDigestReference) {
-    $repoDigests = (& docker image inspect $mavenImage --format '{{json .RepoDigests}}' 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0 -or $repoDigests -notmatch [regex]::Escape($mavenDigestReference)) {
-        throw 'Fixed Docker Maven digest could not be verified'
-    }
-}
-else {
-    $loadedImageId = (& docker image inspect $mavenImage --format '{{.Id}}' 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0 -or -not [String]::Equals($loadedImageId, $mavenOfflineImageId, [StringComparison]::Ordinal)) {
-        throw 'Offline-imported Docker Maven image ID could not be verified'
-    }
-}
+$selectedMavenImage = Resolve-FixedMavenImage
+$mavenImage = $selectedMavenImage.Reference
+Write-Output "MAVEN_IMAGE_REFERENCE=$mavenImage"
+Write-Output "MAVEN_IMAGE_ID=$($selectedMavenImage.Id)"
+Write-Output "MAVEN_IMAGE_SELECTION=$($selectedMavenImage.Branch)"
 $previousPreference = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
 try {
