@@ -32,6 +32,59 @@ describe('administrator environment options API', () => {
   })
 })
 
+describe('administrator PVE refresh status API', () => {
+  const response = {
+    schema_version: 1,
+    server_time: '2026-10-04T02:00:00Z',
+    state: 'RUNNING',
+    reason_code: 'NONE',
+    admission_enabled: true,
+    capability_reported: true,
+    report_at: '2026-10-04T01:59:30Z',
+    report_fresh: true,
+    last_success_at: null,
+    eligible_count: 0,
+    stale_count: null,
+    pending_present: false,
+    claim_active: false,
+    target_seconds: 300,
+    snapshot_ttl_seconds: 900,
+  }
+
+  it('uses the exact read-only GET endpoint and preserves nullable fields', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => response,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const result = await platformApi.getProxmoxRefreshStatus()
+
+    expect(result.state).toBe('RUNNING')
+    expect(result.eligible_count).toBe(0)
+    expect(result.stale_count).toBeNull()
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      '/api/v1/admin/proxmox-refresh/status',
+    )
+    expect((fetchMock.mock.calls[0]?.[1] as RequestInit).method).toBe('GET')
+  })
+
+  it('rejects an unknown or malformed DTO without guessing its state', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ ...response, state: 'UNKNOWN' }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(platformApi.getProxmoxRefreshStatus()).rejects.toMatchObject({
+      code: 'INVALID_PVE_REFRESH_STATUS',
+      status: 502,
+    })
+  })
+})
+
 describe('administrator workspace instance API', () => {
   it('uses dedicated admin paths for actual-value read-back', async () => {
     const fetchMock = vi

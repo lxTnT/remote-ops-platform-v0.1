@@ -5,6 +5,7 @@ import {
   ApiError,
   type ApiCollection,
   type PlatformApi,
+  type ProxmoxRefreshStatus,
   type SyncRun,
 } from '@/api/platform'
 
@@ -24,6 +25,24 @@ const operator = {
   status: 'ACTIVE' as const,
 }
 
+const pveStatus: ProxmoxRefreshStatus = {
+  schema_version: 1,
+  server_time: '2026-10-04T02:00:00Z',
+  state: 'RUNNING',
+  reason_code: 'NONE',
+  admission_enabled: true,
+  capability_reported: true,
+  report_at: '2026-10-04T01:59:30Z',
+  report_fresh: true,
+  last_success_at: '2026-10-04T01:58:00Z',
+  eligible_count: 1,
+  stale_count: 0,
+  pending_present: false,
+  claim_active: false,
+  target_seconds: 300,
+  snapshot_ttl_seconds: 900,
+}
+
 function baseApi(overrides: Partial<PlatformApi> = {}): PlatformApi {
   return {
     getCurrentUser: vi.fn(),
@@ -40,6 +59,7 @@ function baseApi(overrides: Partial<PlatformApi> = {}): PlatformApi {
     listSyncRuns: vi.fn().mockResolvedValue([]),
     listSyncErrors: vi.fn().mockResolvedValue([]),
     triggerSync: vi.fn().mockResolvedValue({ run: { status: 'RUNNING' } }),
+    getProxmoxRefreshStatus: vi.fn(),
     createRemoteEnvironment: vi.fn(),
     updateRemoteEnvironment: vi.fn(),
     listWorkspaceInstances: vi.fn().mockResolvedValue([]),
@@ -57,6 +77,42 @@ function baseApi(overrides: Partial<PlatformApi> = {}): PlatformApi {
 }
 
 describe('SyncAdmin', () => {
+  it('keeps the PVE card independent from the Feishu list request', async () => {
+    const getProxmoxRefreshStatus = vi.fn().mockResolvedValue(pveStatus)
+    const wrapper = mount(SyncAdmin, {
+      props: {
+        api: baseApi({ getProxmoxRefreshStatus }),
+        user: admin,
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('PVE 自动刷新')
+    expect(wrapper.get('[data-testid="pve-state"]').text()).toBe('运行中')
+    expect(getProxmoxRefreshStatus).toHaveBeenCalledOnce()
+    wrapper.unmount()
+  })
+
+  it('keeps Feishu state visible when the PVE status request fails', async () => {
+    const wrapper = mount(SyncAdmin, {
+      props: {
+        api: baseApi({
+          getProxmoxRefreshStatus: vi
+            .fn()
+            .mockRejectedValue(new ApiError(503, 'UNAVAILABLE', '不可用')),
+          listSyncRuns: vi.fn().mockResolvedValue([]),
+          listSyncErrors: vi.fn().mockResolvedValue([]),
+        }),
+        user: admin,
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('暂无同步记录')
+    expect(wrapper.text()).toContain('PVE 自动刷新状态加载失败')
+    wrapper.unmount()
+  })
+
   it('renders empty sync and error states', async () => {
     const wrapper = mount(SyncAdmin, { props: { api: baseApi(), user: admin } })
     await flushPromises()

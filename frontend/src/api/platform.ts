@@ -508,6 +508,164 @@ export interface SyncError {
   created_at: string
 }
 
+export type ProxmoxRefreshState =
+  | 'RUNNING'
+  | 'WAITING'
+  | 'DEGRADED'
+  | 'PROTECTED'
+  | 'STOPPED'
+  | 'DRAINING'
+  | 'DRAIN_BLOCKED'
+  | 'UNAVAILABLE'
+
+export type ProxmoxRefreshReason =
+  | 'STATE_INCONSISTENT'
+  | 'TIME_INVALID'
+  | 'DRAIN_IN_PROGRESS'
+  | 'DRAIN_TIMEOUT'
+  | 'OPERATIONS_OR_PROTECTION_STOPPED'
+  | 'TIME_BLOCK'
+  | 'CIRCUIT_OPEN'
+  | 'NO_RUNTIME_REPORT'
+  | 'HEARTBEAT_STALE'
+  | 'REPORT_VERSION_UNSUPPORTED'
+  | 'CAPABILITY_DISABLED'
+  | 'REFRESH_FAILED'
+  | 'METRICS_UNAVAILABLE'
+  | 'SNAPSHOT_STALE'
+  | 'NO_ELIGIBLE_TARGET'
+  | 'WAITING_SCHEDULE'
+  | 'NONE'
+
+export interface ProxmoxRefreshStatus {
+  schema_version: 1
+  server_time: string
+  state: ProxmoxRefreshState
+  reason_code: ProxmoxRefreshReason
+  admission_enabled: boolean
+  capability_reported: boolean | null
+  report_at: string | null
+  report_fresh: boolean
+  last_success_at: string | null
+  eligible_count: number | null
+  stale_count: number | null
+  pending_present: boolean
+  claim_active: boolean
+  target_seconds: 300
+  snapshot_ttl_seconds: 900
+}
+
+const PROXMOX_REFRESH_STATUS_KEYS = [
+  'schema_version',
+  'server_time',
+  'state',
+  'reason_code',
+  'admission_enabled',
+  'capability_reported',
+  'report_at',
+  'report_fresh',
+  'last_success_at',
+  'eligible_count',
+  'stale_count',
+  'pending_present',
+  'claim_active',
+  'target_seconds',
+  'snapshot_ttl_seconds',
+] as const
+
+const PROXMOX_REFRESH_STATES: readonly ProxmoxRefreshState[] = [
+  'RUNNING',
+  'WAITING',
+  'DEGRADED',
+  'PROTECTED',
+  'STOPPED',
+  'DRAINING',
+  'DRAIN_BLOCKED',
+  'UNAVAILABLE',
+]
+
+const PROXMOX_REFRESH_REASONS: readonly ProxmoxRefreshReason[] = [
+  'STATE_INCONSISTENT',
+  'TIME_INVALID',
+  'DRAIN_IN_PROGRESS',
+  'DRAIN_TIMEOUT',
+  'OPERATIONS_OR_PROTECTION_STOPPED',
+  'TIME_BLOCK',
+  'CIRCUIT_OPEN',
+  'NO_RUNTIME_REPORT',
+  'HEARTBEAT_STALE',
+  'REPORT_VERSION_UNSUPPORTED',
+  'CAPABILITY_DISABLED',
+  'REFRESH_FAILED',
+  'METRICS_UNAVAILABLE',
+  'SNAPSHOT_STALE',
+  'NO_ELIGIBLE_TARGET',
+  'WAITING_SCHEDULE',
+  'NONE',
+]
+
+const UTC_TIMESTAMP_PATTERN =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)$/
+
+function isUtcTimestamp(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    UTC_TIMESTAMP_PATTERN.test(value) &&
+    !Number.isNaN(Date.parse(value))
+  )
+}
+
+function isNullableUtcTimestamp(value: unknown): value is string | null {
+  return value === null || isUtcTimestamp(value)
+}
+
+function isNullableNonNegativeInteger(value: unknown): value is number | null {
+  return (
+    value === null ||
+    (typeof value === 'number' && Number.isInteger(value) && value >= 0)
+  )
+}
+
+export function isProxmoxRefreshStatus(
+  value: unknown,
+): value is ProxmoxRefreshStatus {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return false
+  }
+  const record = value as Record<string, unknown>
+  if (
+    Object.keys(record).length !== PROXMOX_REFRESH_STATUS_KEYS.length ||
+    PROXMOX_REFRESH_STATUS_KEYS.some((key) => !Object.hasOwn(record, key))
+  ) {
+    return false
+  }
+  return (
+    record.schema_version === 1 &&
+    isUtcTimestamp(record.server_time) &&
+    typeof record.state === 'string' &&
+    PROXMOX_REFRESH_STATES.includes(record.state as ProxmoxRefreshState) &&
+    typeof record.reason_code === 'string' &&
+    PROXMOX_REFRESH_REASONS.includes(
+      record.reason_code as ProxmoxRefreshReason,
+    ) &&
+    typeof record.admission_enabled === 'boolean' &&
+    (record.capability_reported === null ||
+      typeof record.capability_reported === 'boolean') &&
+    isNullableUtcTimestamp(record.report_at) &&
+    typeof record.report_fresh === 'boolean' &&
+    isNullableUtcTimestamp(record.last_success_at) &&
+    isNullableNonNegativeInteger(record.eligible_count) &&
+    isNullableNonNegativeInteger(record.stale_count) &&
+    (record.eligible_count === null ||
+      record.stale_count === null ||
+      record.stale_count <= record.eligible_count) &&
+    typeof record.pending_present === 'boolean' &&
+    typeof record.claim_active === 'boolean' &&
+    record.target_seconds === 300 &&
+    record.snapshot_ttl_seconds === 900
+  )
+}
+
 export interface HospitalQuery {
   q?: string
   remoteStatus?: DirectoryRemoteStatus
@@ -682,6 +840,7 @@ export interface PlatformApi {
     limit?: number,
   ): Promise<SyncError[]>
   triggerSync(): Promise<{ run: SyncRun }>
+  getProxmoxRefreshStatus(): Promise<ProxmoxRefreshStatus>
   createRemoteEnvironment(
     input: RemoteEnvironmentInput,
   ): Promise<RemoteEnvironment>
@@ -863,6 +1022,21 @@ export const platformApi: PlatformApi & AdminPlatformApi = {
 
   triggerSync: () =>
     request<{ run: SyncRun }>('/api/v1/sync/feishu', { method: 'POST' }),
+
+  getProxmoxRefreshStatus: async () => {
+    const payload = await request<unknown>(
+      '/api/v1/admin/proxmox-refresh/status',
+      { method: 'GET' },
+    )
+    if (!isProxmoxRefreshStatus(payload)) {
+      throw new ApiError(
+        502,
+        'INVALID_PVE_REFRESH_STATUS',
+        '无法确认 PVE 自动刷新状态',
+      )
+    }
+    return payload
+  },
 
   createRemoteEnvironment: (input) =>
     request<RemoteEnvironment>('/api/v1/remote-environments', {

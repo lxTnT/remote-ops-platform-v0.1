@@ -15,6 +15,7 @@ import {
 import { formatApiDateTime, freshnessAgeMs } from '@/dateTime'
 import { createBoundedPolling } from '@/freshnessPolling'
 
+import PveRefreshStatus from './PveRefreshStatus.vue'
 import StatePanel from './StatePanel.vue'
 
 const props = defineProps<{
@@ -274,6 +275,8 @@ onBeforeUnmount(() => {
           状态可能陈旧，请点击“刷新状态”重试。
         </span>
       </p>
+
+      <PveRefreshStatus :api="api" :user="user" />
 
       <StatePanel v-if="state === 'loading'" title="正在加载同步状态" />
       <StatePanel

@@ -28,6 +28,7 @@ function apiWith(listHospitals: PlatformApi['listHospitals']): PlatformApi {
     listSyncRuns: vi.fn(),
     listSyncErrors: vi.fn(),
     triggerSync: vi.fn(),
+    getProxmoxRefreshStatus: vi.fn(),
     createRemoteEnvironment: vi.fn(),
     updateRemoteEnvironment: vi.fn(),
     listWorkspaceInstances: vi.fn().mockResolvedValue([]),
