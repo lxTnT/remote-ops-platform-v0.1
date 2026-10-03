@@ -71,7 +71,19 @@ function setDocumentHidden(hidden: boolean): void {
   })
 }
 
+const boundaryWrappers: ReturnType<typeof mount>[] = []
+
+function mountBoundary(get: ReturnType<typeof vi.fn>) {
+  const wrapper = mount(PveRefreshStatus, {
+    props: { api: apiWith(get), user: admin },
+  })
+  boundaryWrappers.push(wrapper)
+  return wrapper
+}
+
 afterEach(() => {
+  boundaryWrappers.splice(0).forEach((wrapper) => wrapper.unmount())
+  vi.clearAllTimers()
   vi.useRealTimers()
   setDocumentHidden(false)
 })
@@ -369,5 +381,151 @@ describe('PveRefreshStatus', () => {
     expect(wrapper.get('[data-testid="pve-state"]').text()).toBe('等待下一轮')
     expect(wrapper.text()).not.toContain('旧账号请求失败')
     wrapper.unmount()
+  })
+
+  it('expires the server age while a request is pending without comparing absolute client time', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2046-01-01T00:00:00Z'))
+    const get = vi
+      .fn()
+      .mockResolvedValueOnce(status())
+      .mockReturnValue(new Promise(() => {}))
+    const wrapper = mountBoundary(get)
+    await flushPromises()
+    expect(
+      wrapper.get('[data-testid="pve-refresh-card"]').classes(),
+    ).not.toContain('pve-refresh-card--stale')
+    await vi.advanceTimersByTimeAsync(16_000)
+    expect(get).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[data-testid="pve-refresh-card"]').classes()).toContain(
+      'pve-refresh-card--stale',
+    )
+    expect(wrapper.text()).toContain('数据过期/无法确认')
+  })
+
+  it('replaces the single display expiry timer when a fresh response arrives', async () => {
+    vi.useFakeTimers()
+    const get = vi
+      .fn()
+      .mockResolvedValueOnce(status())
+      .mockResolvedValueOnce(status({ report_at: baseStatus.server_time }))
+      .mockReturnValue(new Promise(() => {}))
+    const wrapper = mountBoundary(get)
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(5_000)
+    await wrapper.get('[data-testid="pve-refresh-display"]').trigger('click')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(11_000)
+    expect(
+      wrapper.get('[data-testid="pve-refresh-card"]').classes(),
+    ).not.toContain('pve-refresh-card--stale')
+    await vi.advanceTimersByTimeAsync(34_001)
+    expect(get).toHaveBeenCalledTimes(3)
+    expect(wrapper.get('[data-testid="pve-refresh-card"]').classes()).toContain(
+      'pve-refresh-card--stale',
+    )
+  })
+
+  it('rechecks elapsed age on visibility recovery even when the visible GET stays pending', async () => {
+    vi.useFakeTimers()
+    const get = vi
+      .fn()
+      .mockResolvedValueOnce(status())
+      .mockReturnValue(new Promise(() => {}))
+    const wrapper = mountBoundary(get)
+    await flushPromises()
+    setDocumentHidden(true)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(16_000)
+    expect(get).toHaveBeenCalledTimes(1)
+    setDocumentHidden(false)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(get).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[data-testid="pve-refresh-card"]').classes()).toContain(
+      'pve-refresh-card--stale',
+    )
+  })
+
+  it.each(['success', 'error'])(
+    'isolates a late old automatic %s from the new identity failure circuit',
+    async (completion) => {
+      vi.useFakeTimers()
+      const pending = deferred<ProxmoxRefreshStatus>()
+      const get = vi
+        .fn()
+        .mockResolvedValueOnce(status())
+        .mockReturnValueOnce(pending.promise)
+        .mockRejectedValue(new Error('new identity failure'))
+      const wrapper = mountBoundary(get)
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(15_000)
+      await wrapper.setProps({ user: { ...admin, id: 'new-admin' } })
+      await flushPromises()
+      expect(get).toHaveBeenCalledTimes(3)
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(get).toHaveBeenCalledTimes(4)
+      if (completion === 'success') pending.resolve(status())
+      else
+        pending.reject(
+          new ApiError(403, 'OLD_PERMISSION', 'old identity denial'),
+        )
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(get).toHaveBeenCalledTimes(5)
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(get).toHaveBeenCalledTimes(5)
+      expect(
+        wrapper
+          .get('[data-testid="pve-refresh-display"]')
+          .attributes('disabled'),
+      ).toBeUndefined()
+    },
+  )
+
+  it('counts first read and StatePanel retries together and recovers manually after three failures', async () => {
+    vi.useFakeTimers()
+    const get = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('first'))
+      .mockRejectedValueOnce(new Error('retry'))
+      .mockRejectedValueOnce(new Error('third'))
+      .mockResolvedValue(status({ report_at: baseStatus.server_time }))
+    const wrapper = mountBoundary(get)
+    await flushPromises()
+    for (let retry = 0; retry < 2; retry += 1) {
+      await wrapper
+        .findAll('button')
+        .find((button) => button.text() === '重试')!
+        .trigger('click')
+      await flushPromises()
+    }
+    expect(get).toHaveBeenCalledTimes(3)
+    await vi.advanceTimersByTimeAsync(45_000)
+    expect(get).toHaveBeenCalledTimes(3)
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '重试')!
+      .trigger('click')
+    await flushPromises()
+    expect(get).toHaveBeenCalledTimes(4)
+    expect(
+      wrapper.get('[data-testid="pve-refresh-card"]').classes(),
+    ).not.toContain('pve-refresh-card--stale')
+  })
+
+  it('cleans both display and polling timers on unmount with an unresolved request', async () => {
+    vi.useFakeTimers()
+    const get = vi
+      .fn()
+      .mockResolvedValueOnce(status())
+      .mockReturnValue(new Promise(() => {}))
+    const wrapper = mountBoundary(get)
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(15_000)
+    wrapper.unmount()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(get).toHaveBeenCalledTimes(2)
+    expect(vi.getTimerCount()).toBe(0)
   })
 })

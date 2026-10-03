@@ -1,5 +1,12 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import {
+  computed,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  shallowRef,
+  watch,
+} from 'vue'
 
 import {
   ApiError,
@@ -42,6 +49,52 @@ let mounted = false
 let identityRevision = 0
 let requestSerial = 0
 let activeRequest: { serial: number; revision: number } | null = null
+const locallyExpired = ref(false)
+let reportAgeAtReceipt: number | null = null
+let receivedAt = 0
+let expiryTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearExpiryTimer(): void {
+  if (expiryTimer !== null) clearTimeout(expiryTimer)
+  expiryTimer = null
+}
+
+function clearReportClock(): void {
+  clearExpiryTimer()
+  reportAgeAtReceipt = null
+  locallyExpired.value = false
+}
+
+function scheduleExpiry(): void {
+  clearExpiryTimer()
+  if (reportAgeAtReceipt === null || status.value === null) {
+    locallyExpired.value = status.value !== null
+    return
+  }
+  const elapsed = Math.max(0, Date.now() - receivedAt)
+  const remaining = 45_000 - reportAgeAtReceipt - elapsed
+  locallyExpired.value = remaining < 0
+  if (!locallyExpired.value && !ownerDocument?.hidden) {
+    expiryTimer = setTimeout(() => {
+      expiryTimer = null
+      locallyExpired.value = true
+    }, remaining + 1)
+  }
+}
+
+function acceptReportClock(value: ProxmoxRefreshStatus): void {
+  receivedAt = Date.now()
+  reportAgeAtReceipt =
+    value.report_at === null
+      ? null
+      : Math.max(0, Date.parse(value.server_time) - Date.parse(value.report_at))
+  scheduleExpiry()
+}
+
+function handleExpiryVisibility(): void {
+  if (ownerDocument?.hidden) clearExpiryTimer()
+  else scheduleExpiry()
+}
 
 const stateLabels: Record<ProxmoxRefreshState, string> = {
   RUNNING: '运行中',
@@ -101,6 +154,7 @@ function statusErrorIsInvalid(error: unknown): boolean {
 async function load(
   _source: PollRefreshSource = 'manual',
   expectedRevision = identityRevision,
+  controller = polling.value,
 ): Promise<boolean> {
   void _source
   if (!isAdmin.value || expectedRevision !== identityRevision) return true
@@ -120,6 +174,7 @@ async function load(
     const result = await props.api.getProxmoxRefreshStatus()
     if (!isCurrentRequest(serial, expectedRevision)) return true
     if (!isProxmoxRefreshStatus(result)) {
+      clearReportClock()
       status.value = null
       unknownResponse.value = true
       state.value = 'ready'
@@ -127,6 +182,7 @@ async function load(
       return false
     }
     status.value = result
+    acceptReportClock(result)
     unknownResponse.value = false
     authStopped.value = false
     state.value = 'ready'
@@ -134,6 +190,7 @@ async function load(
   } catch (error) {
     if (!isCurrentRequest(serial, expectedRevision)) return true
     if (statusErrorIsInvalid(error)) {
+      clearReportClock()
       status.value = null
       unknownResponse.value = true
       state.value = 'ready'
@@ -146,7 +203,8 @@ async function load(
       state.value = isPermissionError(error) ? 'forbidden' : 'error'
       errorMessage.value = safeErrorMessage(error, '状态读取失败')
       authStopped.value = true
-      polling.stop()
+      clearReportClock()
+      controller.stop()
       return false
     }
     const message = safeErrorMessage(error, 'PVE 自动刷新状态加载失败')
@@ -163,29 +221,34 @@ async function load(
       activeRequest = null
       requestInFlight.value = false
       refreshing.value = false
-      polling.reschedule()
+      controller.reschedule()
     }
   }
 }
 
-const polling = createBoundedPolling({
-  isActive: () => isAdmin.value && !requestInFlight.value && !authStopped.value,
-  intervalMs: () => 15_000,
-  refresh: async (source) => {
-    const revision = identityRevision
-    const result = await load(source, revision)
-    // A response from an identity that has already been replaced is a
-    // cancellation, not a polling failure for the new identity.
-    return revision === identityRevision ? result : true
-  },
-  document: ownerDocument,
-})
+function createIdentityPolling(revision: number) {
+  const controller = createBoundedPolling({
+    isActive: () =>
+      mounted &&
+      revision === identityRevision &&
+      isAdmin.value &&
+      !requestInFlight.value &&
+      !authStopped.value,
+    intervalMs: () => 15_000,
+    refresh: (source) => load(source, revision, controller),
+    document: ownerDocument,
+  })
+  return controller
+}
+
+const polling = shallowRef(createIdentityPolling(identityRevision))
 
 const cardIsStale = computed(
   () =>
     status.value !== null &&
     (status.value.report_fresh === false ||
-      polling.stale.value ||
+      locallyExpired.value ||
+      polling.value.stale.value ||
       Boolean(errorMessage.value)),
 )
 
@@ -207,6 +270,8 @@ function navigateToResources(): void {
 }
 
 function clearForIdentityChange(): void {
+  polling.value.stop()
+  clearReportClock()
   identityRevision += 1
   activeRequest = null
   requestInFlight.value = false
@@ -216,24 +281,11 @@ function clearForIdentityChange(): void {
   errorMessage.value = ''
   authStopped.value = false
   state.value = isAdmin.value ? 'idle' : 'forbidden'
-  polling.stop()
+  polling.value = createIdentityPolling(identityRevision)
 
   if (!mounted || !isAdmin.value) return
-  const revision = identityRevision
-  if (ownerDocument?.hidden) {
-    polling.start()
-    return
-  }
-  void load('visible', revision).finally(() => {
-    if (
-      mounted &&
-      revision === identityRevision &&
-      isAdmin.value &&
-      !authStopped.value
-    ) {
-      polling.start()
-    }
-  })
+  polling.value.start()
+  if (!ownerDocument?.hidden) void polling.value.refreshManually()
 }
 
 watch(
@@ -243,17 +295,10 @@ watch(
 
 onMounted(() => {
   mounted = true
+  ownerDocument?.addEventListener('visibilitychange', handleExpiryVisibility)
   if (!isAdmin.value) return
-  const revision = identityRevision
-  if (ownerDocument?.hidden) {
-    polling.start()
-    return
-  }
-  void load('manual', revision).finally(() => {
-    if (mounted && revision === identityRevision && !authStopped.value) {
-      polling.start()
-    }
-  })
+  polling.value.start()
+  if (!ownerDocument?.hidden) void polling.value.refreshManually()
 })
 
 onBeforeUnmount(() => {
@@ -261,7 +306,9 @@ onBeforeUnmount(() => {
   identityRevision += 1
   activeRequest = null
   requestInFlight.value = false
-  polling.stop()
+  polling.value.stop()
+  clearExpiryTimer()
+  ownerDocument?.removeEventListener('visibilitychange', handleExpiryVisibility)
 })
 </script>
 
@@ -310,7 +357,7 @@ onBeforeUnmount(() => {
       title="PVE 自动刷新状态加载失败"
       :message="errorMessage"
       action-label="重试"
-      @retry="() => load()"
+      @retry="polling.refreshManually"
     />
     <template v-else>
       <p
