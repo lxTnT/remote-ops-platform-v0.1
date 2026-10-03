@@ -440,3 +440,112 @@ def test_mysql_cas_uses_binary_json_and_null_safe_comparison(db, monkeypatch):
         monkeypatch.setattr(session, "execute", observe)
         assert r.write_report(session, r.RuntimeObservation(sample_at=NOW), True, dict(FIELDS))
         assert "AS BINARY" in statements[0] and "<=>" in statements[0]
+
+
+@pytest.mark.parametrize("version", [None, 2, 0, -1, True, False, 1.0, "1", "unknown"])
+def test_old_event_source_requires_exact_nonbool_v1(db, monkeypatch, version):
+    r = runtime()
+    old = {
+        **FIELDS,
+        "last_background_success_at": r.iso(NOW - timedelta(seconds=1)),
+        "last_background_failure_at": r.iso(NOW - timedelta(seconds=1)),
+    }
+    with Session(db) as session:
+        physical_version = int(version) if isinstance(version, (bool, float)) else version
+        session.execute(
+            ProxmoxRefreshControl.__table__.update().values(
+                enabled=True,
+                runtime_reported_at=(NOW - timedelta(seconds=4)).replace(tzinfo=None),
+                runtime_report_version=physical_version,
+                runtime_capability_enabled=True,
+                runtime_report=old,
+            )
+        )
+        session.commit()
+        execute = session.execute
+
+        def old_snapshot(statement, *args, **kwargs):
+            result = execute(statement, *args, **kwargs)
+            if getattr(statement, "is_select", False):
+                snapshot = dict(result.mappings().one())
+                snapshot["runtime_report_version"] = version
+
+                class Snapshot:
+                    def mappings(self):
+                        return self
+
+                    def one_or_none(self):
+                        return snapshot
+
+                return Snapshot()
+            return result
+
+        # SQLite INTEGER affinities normalize bool/1.0/numeric text. Keep the raw
+        # reflected boundary shape for those type negatives, while executing the real CAS.
+        with monkeypatch.context() as boundary:
+            boundary.setattr(session, "execute", old_snapshot)
+            assert r.write_report(
+                session,
+                r.RuntimeObservation(
+                    sample_at=NOW - timedelta(seconds=2),
+                    committed_failure_at=NOW - timedelta(seconds=3),
+                ),
+                True,
+                dict(FIELDS),
+            )
+        snapshot = session.execute(select(ProxmoxRefreshControl.__table__)).mappings().one()
+        stored = snapshot["runtime_report"]
+        assert stored["last_background_success_at"] is None
+        assert stored["last_background_failure_at"] == r.iso(NOW - timedelta(seconds=3))
+        projected = r.project_status(snapshot, NOW)
+        assert (projected["state"], projected["reason_code"]) == ("DEGRADED", "REFRESH_FAILED")
+
+
+def test_valid_v1_stale_history_failure_idle_and_later_confirmed_success(db):
+    r = runtime()
+    previous_success = NOW - timedelta(seconds=104)
+    previous_failure = NOW - timedelta(seconds=103)
+    old = {
+        **FIELDS,
+        "last_background_success_at": r.iso(previous_success),
+        "last_background_failure_at": r.iso(previous_failure),
+    }
+    with Session(db) as session:
+        session.execute(
+            ProxmoxRefreshControl.__table__.update().values(
+                enabled=True,
+                runtime_reported_at=(NOW - timedelta(seconds=100)).replace(tzinfo=None),
+                runtime_report_version=1,
+                runtime_capability_enabled=True,
+                runtime_report=old,
+            )
+        )
+        session.commit()
+        idle = {**FIELDS, "mode": "IDLE", "attempted": 0, "succeeded": 0}
+        assert r.write_report(
+            session, r.RuntimeObservation(sample_at=NOW - timedelta(seconds=2)), True, idle
+        )
+        first = session.execute(select(ProxmoxRefreshControl.__table__)).mappings().one()
+        assert first["runtime_report"]["last_background_success_at"] == r.iso(previous_success)
+        assert first["runtime_report"]["last_background_failure_at"] == r.iso(previous_failure)
+        assert r.project_status(first, NOW)["reason_code"] == "REFRESH_FAILED"
+        confirmed = NOW - timedelta(seconds=1)
+        assert r.write_report(
+            session,
+            r.RuntimeObservation(sample_at=confirmed, committed_success_at=confirmed),
+            True,
+            idle,
+        )
+        recovered = session.execute(select(ProxmoxRefreshControl.__table__)).mappings().one()
+        assert recovered["runtime_report"]["last_background_failure_at"] == r.iso(previous_failure)
+        assert r.project_status(recovered, NOW)["reason_code"] == "WAITING_SCHEDULE"
+        assert r.write_report(
+            session,
+            r.RuntimeObservation(sample_at=NOW, committed_success_at=previous_success),
+            True,
+            dict(FIELDS),
+        )
+        final = session.execute(select(ProxmoxRefreshControl.__table__)).mappings().one()
+        assert final["runtime_report"]["last_background_success_at"] == r.iso(confirmed)
+        assert final["runtime_report"]["last_background_failure_at"] == r.iso(previous_failure)
+        assert r.project_status(final, NOW)["state"] == "RUNNING"

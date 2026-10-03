@@ -244,7 +244,11 @@ def write_report(
         )
         if old_time is not None and old_time > sample:
             return False
-        previous = valid_report(old["runtime_report"])
+        previous = (
+            valid_report(old["runtime_report"])
+            if type(old["runtime_report_version"]) is int and old["runtime_report_version"] == 1
+            else None
+        )
         if previous:
             try:
                 for key in TIMES:
