@@ -208,7 +208,7 @@ role = os.environ["FE012_21_HOST_ROLE"]
 if role not in {"backend", "gateway"}:
     print("FE012_21_PREFLIGHT=FAIL REASON=HOST_ROLE_REQUIRED", file=sys.stderr)
     raise SystemExit(1)
-expected_revisions = {"20260913_0023", "20261003_0024"} if role == "backend" else {"0003_fe01221_event_contract"}
+expected_revisions = {"20261003_0024"} if role == "backend" else {"0003_fe01221_event_contract"}
 known_reasons = {
     "TABLE_MISSING",
     "SCHEMA_COLUMNS_MISSING",
@@ -223,7 +223,7 @@ known_reasons = {
 }
 
 
-BACKEND_SCHEMA_REVISIONS = frozenset({"20260913_0023", "20261003_0024"})
+BACKEND_SCHEMA_REVISIONS = frozenset({"20261003_0024"})
 _CONTROL_COLUMNS = {
     "id", "enabled", "owner_hash", "claim_until", "heartbeat_at", "circuit_until",
     "consecutive_failures", "time_block", "pending_instance_id", "pending_generation",
@@ -469,7 +469,7 @@ known_reasons = {
 }
 
 
-BACKEND_SCHEMA_REVISIONS = frozenset({"20260913_0023", "20261003_0024"})
+BACKEND_SCHEMA_REVISIONS = frozenset({"20261003_0024"})
 _CONTROL_COLUMNS = {
     "id", "enabled", "owner_hash", "claim_until", "heartbeat_at", "circuit_until",
     "consecutive_failures", "time_block", "pending_instance_id", "pending_generation",
@@ -588,7 +588,7 @@ try:
         raise RuntimeError("DATABASE_URL_MISSING")
     engine = create_engine(url, pool_pre_ping=True)
     is_gateway = "GATEWAY_DATABASE_URL" in os.environ and "APP_DATABASE_URL" not in os.environ
-    expected_revisions = {"0003_fe01221_event_contract"} if is_gateway else {"20260913_0023", "20261003_0024"}
+    expected_revisions = {"0003_fe01221_event_contract"} if is_gateway else {"20261003_0024"}
     required = (
         {
             "gateway_event_outbox": {

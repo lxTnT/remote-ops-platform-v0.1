@@ -10,6 +10,7 @@ import argparse
 import ctypes
 import hashlib
 import json
+import logging
 import multiprocessing
 import os
 import signal
@@ -49,6 +50,12 @@ from app.db.models import (
     WorkspacePool,
     WorkspaceReuseStatus,
     utcnow,
+)
+from app.proxmox.runtime_status import (
+    RuntimeObservation,
+    build_report,
+    observe_transactions,
+    write_report,
 )
 
 if TYPE_CHECKING:
@@ -852,6 +859,21 @@ def run_refresh_tick(
     exit_confirmed: bool = False,
     settle_only: bool = False,
     stopping: Any = lambda: False,
+    observation: RuntimeObservation | None = None,
+) -> TickResult:
+    with observe_transactions(session, observation):
+        return _run_refresh_tick(
+            session, provider, settings=settings, owner=owner, guard=guard, clock=clock,
+            monotonic=monotonic, sleep=sleep, exit_confirmed=exit_confirmed,
+            settle_only=settle_only, stopping=stopping, observation=observation,
+        )
+
+
+def _run_refresh_tick(
+    session: Session, provider: Any, *, settings: Any, owner: str | None,
+    guard: ClockGuard | None, clock: Any, monotonic: Any, sleep: Any,
+    exit_confirmed: bool, settle_only: bool, stopping: Any,
+    observation: RuntimeObservation | None,
 ) -> TickResult:
     """One bounded scan; injected providers/clocks are unit-test seams only."""
     from app.proxmox.provider import ProxmoxFailureReason, ProxmoxProviderError
@@ -870,6 +892,8 @@ def run_refresh_tick(
     with session.begin():
         control = locked_control(session)
         now = clock(session)
+        if observation is not None:
+            observation.freeze(now)
         if not clock_guard.check(now, monotonic(), control):
             result.mode = "TIME_BLOCKED"
             return result
@@ -1450,6 +1474,10 @@ def main() -> int:
     try:
         while not stopping.is_set():
             tick_start = time.monotonic()
+            observation = None if args.settle_only else RuntimeObservation()
+            result = None
+            metrics = None
+            report_failed = False
             # The same immutable process lifetime fences all subsequent ticks.
             watchdog = threading.Timer(
                 _setting(settings, "round_budget_seconds") + 1, lambda: os._exit(124)
@@ -1484,6 +1512,7 @@ def main() -> int:
                         or (args.settle_only and bool(args.confirm_stopped_owner)),
                         settle_only=args.settle_only,
                         stopping=stopping.is_set,
+                        observation=observation,
                     )
                     metrics = coverage_metrics(session, database_now(session))
                     session.rollback()
@@ -1502,6 +1531,7 @@ def main() -> int:
                 if args.settle_only:
                     return 0 if result.mode == "SETTLED_ONLY" else 3
             except Exception:
+                report_failed = True
                 # Preserve the pending tuple: the next tick retries durable
                 # settlement, never an immediate second provider call.
                 failure_payload = {"mode": "DATABASE_OR_WORKER_FAILURE", "heartbeat": time.time()}
@@ -1517,6 +1547,22 @@ def main() -> int:
                     return 4
             finally:
                 watchdog.cancel()
+            if (
+                observation is not None
+                and observation.sample_at is not None
+                and observation.outcome_known
+            ):
+                try:
+                    report = build_report(
+                        None if report_failed else result, None if report_failed else metrics,
+                        max(0, int((time.monotonic() - tick_start) * 1000)),
+                    )
+                    with sessions() as report_session:
+                        write_report(
+                            report_session, observation, _setting(settings, "enabled"), report
+                        )
+                except Exception:
+                    logging.getLogger(__name__).warning("RUNTIME_REPORT_WRITE_FAILED")
             remaining = _setting(settings, "interval_seconds") - (time.monotonic() - tick_start)
             stopping.wait(max(0, remaining))
     finally:

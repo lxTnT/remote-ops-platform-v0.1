@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import create_engine, text, types
+from sqlalchemy.dialects import mysql
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
@@ -455,6 +456,14 @@ class _FakeSchemaInspector:
             )
         }
         if role == "backend":
+            self.columns["proxmox_refresh_control"].extend([
+                {"name": name, "type": type_, "nullable": True, "default": None}
+                for name, type_ in {
+                    "runtime_reported_at": mysql.DATETIME(fsp=6),
+                    "runtime_capability_enabled": mysql.TINYINT(display_width=1),
+                    "runtime_report_version": mysql.INTEGER(), "runtime_report": mysql.JSON(),
+                }.items()
+            ])
             if fault == "receipt_connection_id_missing":
                 self.columns["guacamole_event_receipts"] = [
                     item
@@ -613,7 +622,7 @@ def _execute_schema_preflight(
     heads: list[str] | None = None,
 ) -> tuple[int, str, list[str]]:
     expected_revision = (
-        "20260913_0023" if role == "backend" else "0003_fe01221_event_contract"
+        "20261003_0024" if role == "backend" else "0003_fe01221_event_contract"
     )
     connection = _FakeSchemaConnection(expected_revision if heads is None else heads)
 

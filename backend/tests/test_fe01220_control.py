@@ -491,7 +491,8 @@ def test_schema_check_requires_exact_backend_head_and_columns() -> None:
             text("INSERT INTO alembic_version (version_num) VALUES ('20260913_0023')")
         )
         session.commit()
-        control_module.require_schema_0023(session)
+        with pytest.raises(ControlError, match="CONTROL_SCHEMA_UNAVAILABLE"):
+            control_module.require_control_schema(session)
 
         session.execute(text("DELETE FROM alembic_version"))
         session.execute(text("INSERT INTO alembic_version (version_num) VALUES ('later_head')"))
@@ -729,9 +730,9 @@ def mysql_control_factory(monkeypatch):
             assert not inspect(connection).get_table_names()
         config = _alembic_config(raw)
         config.set_main_option("script_location", str(ROOT / "backend" / "alembic"))
-        assert ScriptDirectory.from_config(config).get_heads() == ["20260913_0023"]
+        assert ScriptDirectory.from_config(config).get_heads() == ["20261003_0024"]
         owned = True
-        command.upgrade(config, "20260913_0023")
+        command.upgrade(config, "20261003_0024")
         monkeypatch.setenv("APP_DATABASE_URL", raw)
         yield sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
     finally:
@@ -743,7 +744,10 @@ def mysql_control_factory(monkeypatch):
 
 
 def _assert_m1_migration_seed(session: Session) -> None:
-    controls = list(session.scalars(select(ProxmoxRefreshControl)))
+    # Intermediate 0022/0023 fixtures are deliberately not queried with the new 0024 ORM.
+    controls = list(
+        session.execute(select(ProxmoxRefreshControl.id, ProxmoxRefreshControl.enabled))
+    )
     assert len(controls) == 1
     assert controls[0].id == 1
     assert controls[0].enabled is False
@@ -780,9 +784,10 @@ def test_m1_migration_seed_is_read_only_and_old_insert_conflicts() -> None:
             )
             assert not session.new and not session.dirty and not session.deleted
         with Session(engine) as old_setup:
-            old_setup.add(ProxmoxRefreshControl(id=1, enabled=False))
             with pytest.raises(IntegrityError):
-                old_setup.commit()
+                old_setup.execute(
+                    text("INSERT INTO proxmox_refresh_control (id,enabled) VALUES (1,0)")
+                )
             old_setup.rollback()
             _assert_m1_migration_seed(old_setup)
     finally:

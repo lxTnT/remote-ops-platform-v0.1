@@ -1,4 +1,4 @@
-"""Exact read-only Backend control schema compatibility for FE-014 A0."""
+"""Exact read-only Backend control schema for the FE-014 A1 runtime."""
 
 from sqlalchemy import text, types
 from sqlalchemy.dialects import mysql
@@ -6,7 +6,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.engine.reflection import Inspector
 from sqlalchemy.orm import Session
 
-BACKEND_SCHEMA_REVISIONS = frozenset({"20260913_0023", "20261003_0024"})
+BACKEND_SCHEMA_REVISIONS = frozenset({"20261003_0024"})
 _CONTROL_COLUMNS = {
     "id", "enabled", "owner_hash", "claim_until", "heartbeat_at", "circuit_until",
     "consecutive_failures", "time_block", "pending_instance_id", "pending_generation",

@@ -1,4 +1,4 @@
-"""A0 local reflected-schema and real embedded-entry behavior; no database network."""
+"""A1 strict runtime schema; A0 evidence remains frozen in its own tree."""
 
 from __future__ import annotations
 
@@ -41,6 +41,7 @@ class Inspector(fixtures._FakeSchemaInspector):
             self.columns[model.__tablename__] = [
                 {"name": c.name, "type": c.type, "nullable": c.nullable, "default": None}
                 for c in model.__table__.columns
+                if c.name not in RUNTIME_TYPES
             ]
         if runtime:
             self.columns["proxmox_refresh_control"] += [
@@ -118,11 +119,11 @@ def check(scope, inspector, heads, monkeypatch, capsys, tmp_path, *, singleton=T
 
 @pytest.mark.parametrize("scope", ["control", "host", "service"])
 @pytest.mark.parametrize("head", [HEAD23, HEAD24])
-def test_a0_exact_heads_accept(scope, head, monkeypatch, capsys, tmp_path):
+def test_a1_new_runtime_accepts_only_24(scope, head, monkeypatch, capsys, tmp_path):
     outcome, output = check(
         scope, Inspector(runtime=head == HEAD24), [head], monkeypatch, capsys, tmp_path
     )
-    assert outcome == 0, output
+    assert (outcome == 0) is (head == HEAD24), output
 
 
 @pytest.mark.parametrize("scope", ["control", "host", "service"])
@@ -205,8 +206,8 @@ def test_a0_preserves_original_control_columns(scope, table, column, head,
     assert outcome != 0
 
 
-def test_a0_schema_module_does_not_extend_orm():
-    assert not set(RUNTIME_TYPES) & set(ProxmoxRefreshControl.__table__.columns.keys())
+def test_a1_schema_module_has_nullable_runtime_orm():
+    assert set(RUNTIME_TYPES) <= set(ProxmoxRefreshControl.__table__.columns.keys())
     assert sqlalchemy.__version__
 
 
@@ -236,7 +237,7 @@ def test_a0_canonical_boolean_integer_json_types(scope, monkeypatch, capsys, tmp
 
 
 @pytest.mark.parametrize("scope", ["host", "service"])
-def test_a0_embedded_preflight_reads_actual_local_0023_without_writes(
+def test_a1_embedded_preflight_rejects_actual_local_0023_without_writes(
     scope, monkeypatch, tmp_path,
 ):
     """Exercise embedded SELECT/reflection with SQLite; this is not MySQL evidence."""
@@ -264,11 +265,10 @@ def test_a0_embedded_preflight_reads_actual_local_0023_without_writes(
         monkeypatch.setenv("APP_DATABASE_URL", url)
         monkeypatch.delenv("GATEWAY_DATABASE_URL", raising=False)
         monkeypatch.setenv("FE012_21_PREFLIGHT_MARKER", str(tmp_path / "schema.ready"))
-        exec(compile(fixtures._schema_python_source(scope), "preflight", "exec"), {})
+        with pytest.raises(SystemExit):
+            exec(compile(fixtures._schema_python_source(scope), "preflight", "exec"), {})
         assert any("FROM alembic_version" in statement for statement in statements)
-        assert any("FROM proxmox_refresh_control WHERE id=1" in s for s in statements)
         assert all(s.lstrip().upper().startswith(("SELECT", "PRAGMA")) for s in statements)
-        if scope == "service":
-            assert (tmp_path / "schema.ready").read_text() == "FE012_21_SCHEMA_READY_V1\n"
+        assert not (tmp_path / "schema.ready").exists()
     finally:
         engine.dispose()

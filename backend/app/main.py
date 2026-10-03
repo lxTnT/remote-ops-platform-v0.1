@@ -12,6 +12,7 @@ from app.api.file_transfers import router as file_transfers_router
 from app.api.health import router as health_router
 from app.api.local_auth import router as local_auth_router
 from app.api.p2_003e_acceptance import router as p2_003e_acceptance_router
+from app.api.proxmox_refresh import router as proxmox_refresh_router
 from app.api.remote_environments import router as remote_environments_router
 from app.api.sync import router as sync_router
 from app.api.workspaces import router as workspaces_router
@@ -79,6 +80,7 @@ def create_app() -> FastAPI:
     application.include_router(workspaces_router)
     application.include_router(admin_workspaces_router)
     application.include_router(p2_003e_acceptance_router)
+    application.include_router(proxmox_refresh_router)
     return application
 
 
