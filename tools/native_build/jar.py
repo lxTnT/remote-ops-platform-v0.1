@@ -13,6 +13,7 @@ from .contracts import (
     MAVEN_OFFLINE_REFERENCE,
     NativeBuildError,
     require_full_image_id,
+    serialize_error,
     sha256_file,
 )
 from .docker import DockerAdapter, assert_linux_amd64
@@ -202,7 +203,7 @@ class MavenBuilder:
         except NativeBuildError as exc:
             unknown = exc.code in {"COMMAND_TIMEOUT", "CONTAINER_WAIT_INVALID", "DOCKER_JSON_INVALID"}
             if unknown:
-                self.journal.record_phase("JAR", "UNKNOWN", primary_failure={"code": exc.code, "message": exc.message})
+                self.journal.record_phase("JAR", "UNKNOWN", primary_failure=serialize_error(exc))
             raise
         finally:
             if not unknown:

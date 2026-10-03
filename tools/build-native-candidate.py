@@ -14,9 +14,12 @@ import json
 import sys
 from pathlib import Path
 
-from native_build.contracts import LOCK_PATH, BuildRequest, NativeBuildError, validate_request
+from native_build.contracts import LOCK_PATH, BuildRequest, NativeBuildError, public_error_message, validate_request
 from native_build.pipeline import NativeCandidateBuilder
 from native_build.transaction import NativeFileLock
+
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -38,7 +41,7 @@ def _request(args: argparse.Namespace) -> BuildRequest:
         output_directory=args.output_directory,
         api_baseline_image=args.api_baseline_image,
         gateway_baseline_image=args.gateway_baseline_image,
-        repository=Path(__file__).resolve().parents[1],
+        repository=REPOSITORY_ROOT,
         plan=args.plan,
         resume_run=args.resume_run,
     )
@@ -49,7 +52,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     request = _request(args)
     try:
-        validate_request(request, require_linux=not request.plan, check_source=not request.plan)
+        validate_request(request, require_linux=not request.plan, check_source=True)
         builder = NativeCandidateBuilder(request)
         if request.plan:
             print(json.dumps(builder.plan(), ensure_ascii=False, sort_keys=True, indent=2))
@@ -64,7 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     except NativeBuildError as exc:
         print(f"ERROR_CODE={exc.code}", file=sys.stderr)
         print(f"ERROR_STAGE={exc.phase or 'CLI'}", file=sys.stderr)
-        print(f"ERROR={exc.message}", file=sys.stderr)
+        print(f"ERROR={public_error_message(exc.code)}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
         print("ERROR_CODE=INTERRUPTED", file=sys.stderr)

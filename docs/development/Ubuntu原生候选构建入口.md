@@ -15,7 +15,7 @@ python3 tools/build-native-candidate.py \
 
 入口要求当前 Git worktree clean 且 `HEAD` 等于 `--source-commit`。所有 baseline、官方镜像、Maven 镜像和缓存必须已存在于现有 daemon；工具不会 pull、联网补依赖、选择隐式 HEAD、覆盖已有 tag 或覆盖已有输出目录。Frontend、生产 JAR、API/Gateway 离线 rebase 和五个固定官方镜像一次生成，T2 组件复用保持关闭。
 
-`--plan` 只读检查参数、Git、工具和 daemon 输入，不创建 run/output、容器或镜像；Windows 只能使用这个计划和纯逻辑测试，不能把计划结果写成 Linux 构建通过。
+`--plan` 也要求完整提交、clean worktree 和 HEAD 身份正确；源身份错误直接拒绝。通过后只读检查 Git、Docker/Maven/cache、baseline、五个官方镜像、Node/npm 和输出目录，并一次列出所有缺项；不创建 run/output、容器或镜像。Windows 只能使用这个计划和纯逻辑测试，不能把计划结果写成 Linux 构建通过。
 
 ## 运行阶段和结果
 
@@ -29,7 +29,9 @@ PLAN → SOURCE → JAR → IMAGES → EXPORT_VALIDATE → PUBLISH → COMPLETE
 
 输出目录只在八项 archive、Manifest、source commit 和 hash 校验完成后通过 Linux `renameat2(..., RENAME_NOREPLACE)` 发布。renameat2、文件系统或锁不支持时固定失败；不得退回 `os.rename`、`os.replace`、`mv` 或 copy-delete。最终有效 image 视图会单次核对 entrypoint、preflight、source manifest 和 Frontend 目录/资源的 mode 与 owner。
 
-`result.json` 至少记录 `schema_version`、`run_id`、`source_commit`、`input_digest`、各阶段状态、制品 hash、owned objects、cleanup 状态、primary failure 和 supplemental evidence 状态。`UNKNOWN` 不会被自动重试。只有输入摘要、baseline/offical ID、工具和阶段 receipt 完全一致时，`--resume-run <run-id>` 才会接续；输入变化或缺失证据固定拒绝。
+`result.json` 至少记录 `schema_version`、`run_id`、`source_commit`、`input_digest`、各阶段状态、制品 hash、owned objects、cleanup 状态、primary failure 和 supplemental evidence 状态。`UNKNOWN` 不会被自动重试。只有输入摘要、baseline/official ID、native 入口/模块字节、工具和阶段 receipt 完全一致时，`--resume-run <run-id>` 才会接续；接续会重新核对受控 Git archive、owner marker、八项 archive 和最终 tag，输入或产物变化固定拒绝。
+
+API/Gateway 还要求同提交批准的 legacy 受控源、verifier 和完整最终 metadata 清单（路径/type/mode/uid/gid/文件 hash）。当前 descriptor 明确为 `PENDING_REFERENCE`，在取得该清单前原生流程 fail-closed，不伪造等价 PASS。
 
 ## 本机和公司门禁边界
 

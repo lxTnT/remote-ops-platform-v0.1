@@ -29,6 +29,18 @@ MAVEN_DIGEST_REFERENCE = (
 MAVEN_OFFLINE_REFERENCE = "maven:remote-ops-offline-b595d844"
 MAVEN_OFFLINE_IMAGE_ID = "sha256:9f6afe3614000e4d676585f3e64d26235788709a34d1189e086a5c5abcf8da09"
 MAVEN_CACHE_VOLUME = "remoteops-fe009-production-maven-cache"
+PUBLIC_ERROR_MESSAGES = {
+    "NATIVE_LINUX_REQUIRED": "native execution requires the assigned Linux builder",
+    "SOURCE_WORKTREE_DIRTY": "frozen source worktree is not clean",
+    "SOURCE_COMMIT_NOT_HEAD": "source commit does not match the clean HEAD",
+    "SOURCE_COMMIT_UNKNOWN": "source commit is not available in the repository",
+    "OUTPUT_ALREADY_EXISTS": "candidate output already exists",
+    "DOCKER_COMMAND_FAILED": "controlled Docker command failed",
+    "COMMAND_TIMEOUT": "controlled command timed out; state requires review",
+    "OUTPUT_ATOMIC_NOREPLACE_UNAVAILABLE": "atomic no-replace publication is unavailable",
+    "RESUME_INPUT_CHANGED": "resume inputs differ from the original run",
+    "RESUME_UNKNOWN": "unknown run state cannot be retried automatically",
+}
 
 
 class NativeBuildError(RuntimeError):
@@ -222,7 +234,15 @@ def is_safe_regular(path: Path) -> bool:
         return False
 
 
+def public_error_message(code: str) -> str:
+    return PUBLIC_ERROR_MESSAGES.get(code, "native build operation rejected")
+
+
 def serialize_error(error: BaseException) -> dict[str, str]:
     if isinstance(error, NativeBuildError):
-        return {"code": error.code, "message": error.message, **({"phase": error.phase} if error.phase else {})}
-    return {"code": "UNEXPECTED_ERROR", "message": str(error)}
+        return {
+            "code": error.code,
+            "message": public_error_message(error.code),
+            **({"phase": error.phase} if error.phase else {}),
+        }
+    return {"code": "UNEXPECTED_ERROR", "message": public_error_message("UNEXPECTED_ERROR")}

@@ -23,6 +23,12 @@
     "tools/artifact-inputs/frontend-image.json",
     "tools/artifact-inputs/guacamole-extension-jar.json"
   ],
+  "legacy_reference": {
+    "status": "PENDING_REFERENCE",
+    "source_commit": null,
+    "reference_image_ids": null,
+    "components": null
+  },
   "notes": [
     "The five official image IDs and repo digests are captured by the native plan and receipt from the existing daemon.",
     "T2 component reuse remains disabled; every custom artifact is built from the frozen source commit."

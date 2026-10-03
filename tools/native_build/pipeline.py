@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import json
 import shutil
 import subprocess
 import sys
@@ -10,14 +11,22 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .contracts import (
+    MAVEN_CACHE_VOLUME,
+    MAVEN_DIGEST_REFERENCE,
+    MAVEN_OFFLINE_IMAGE_ID,
+    MAVEN_OFFLINE_REFERENCE,
     OFFICIAL_IMAGES,
     BuildRequest,
     NativeBuildError,
+    commit_exists,
     digest_json,
+    git_head,
+    git_status,
     serialize_error,
     sha256_file,
+    validate_request,
 )
-from .docker import DockerAdapter
+from .docker import DockerAdapter, assert_linux_amd64
 from .images import (
     Baseline,
     FrontendImageBuilder,
@@ -26,13 +35,16 @@ from .images import (
     cleanup_stage_tags,
     export_archives,
     inspect_official_images,
+    inspect_official_image,
+    load_legacy_reference,
     prepare_rebase_context,
     publish_tags,
     resolve_baseline,
+    resolve_frontend_toolchain,
 )
 from .jar import MavenBuilder
 from .receipt import PHASES, ReceiptJournal
-from .source import FrozenSource, freeze_source
+from .source import FrozenSource, freeze_source, verify_frozen_source
 from .transaction import ensure_no_symlink_path, rename_noreplace, verify_owner_marker, write_owner_marker
 
 
@@ -76,6 +88,21 @@ class NativeCandidateBuilder:
         return self.journal
 
     def plan(self) -> dict[str, Any]:
+        # Plan is read-only, but it has the same frozen-source identity gate as
+        # execution.  A malformed or dirty source must be rejected before any
+        # dependency inventory is presented as actionable.
+        validate_request(self.request, check_source=True)
+        missing: list[dict[str, str]] = []
+
+        def check(name: str, callback) -> Any:
+            try:
+                return callback()
+            except NativeBuildError as exc:
+                missing.append({"name": name, **serialize_error(exc)})
+            except (OSError, subprocess.SubprocessError):
+                missing.append({"name": name, "code": "PLAN_CHECK_FAILED", "message": "read-only plan check failed"})
+            return None
+
         checks: dict[str, Any] = {
             "linux_execution": os.name != "nt" and sys.platform.startswith("linux"),
             "docker_cli": shutil.which("docker") is not None,
@@ -87,24 +114,72 @@ class NativeCandidateBuilder:
             "api_target": self.request.api_target,
             "gateway_target": self.request.gateway_target,
             "frontend_target": self.request.frontend_target,
-            "official_images": list(OFFICIAL_IMAGES),
+            "official_images": {},
             "no_pull": True,
             "reuse_enabled": False,
             "output_atomic_primitive": "renameat2(RENAME_NOREPLACE)",
             "lock": "/run/lock/remote-ops-native-candidate.lock",
             "phases": list(PHASES),
         }
-        if checks["docker_cli"] and sys.platform.startswith("linux"):
-            try:
-                checks["official_images"] = inspect_official_images(self.docker)
-                checks["baselines"] = {
-                    "api": asdict(resolve_baseline(self.docker, self.request.api_baseline_image, self.request.api_target, self.request.repository)),
-                    "gateway": asdict(resolve_baseline(self.docker, self.request.gateway_baseline_image, self.request.gateway_target, self.request.repository)),
-                }
-            except NativeBuildError as exc:
-                checks["missing_or_invalid"] = serialize_error(exc)
+        checks["source"] = {
+            "head": git_head(self.request.repository),
+            "clean": not bool(git_status(self.request.repository)),
+            "commit_exists": commit_exists(self.request.repository, self.request.source_commit),
+        }
+        if not checks["source"]["commit_exists"]:
+            raise NativeBuildError("SOURCE_COMMIT_UNKNOWN", "source commit is not present in the repository")
+        checks["output"] = {
+            "parent": str(self.request.output_directory.parent),
+            "target_absent": not self.request.output_directory.exists() and not self.request.output_directory.is_symlink(),
+        }
+        if not checks["output"]["target_absent"]:
+            missing.append({"name": "output", "code": "OUTPUT_ALREADY_EXISTS", "message": "candidate output already exists"})
+        checks["dependencies"] = {
+            "docker_cli": shutil.which("docker") or "MISSING",
+            "node": shutil.which("node") or "MISSING",
+            "npm": shutil.which("npm") or "MISSING",
+            "maven_digest_reference": MAVEN_DIGEST_REFERENCE,
+            "maven_offline_reference": MAVEN_OFFLINE_REFERENCE,
+            "maven_cache_volume": MAVEN_CACHE_VOLUME,
+            "official_set": list(OFFICIAL_IMAGES),
+        }
+        if not sys.platform.startswith("linux"):
+            missing.append({"name": "linux", "code": "NATIVE_LINUX_REQUIRED", "message": "Linux daemon checks were not run"})
+        if not checks["docker_cli"]:
+            missing.append({"name": "docker_cli", "code": "DOCKER_UNAVAILABLE", "message": "Docker CLI is unavailable"})
         else:
-            checks["missing_or_invalid"] = {"code": "NATIVE_LINUX_REQUIRED", "message": "Linux daemon checks were not run"}
+            check("docker_server", lambda: self.docker.run(("version", "--format", "{{.Server.Version}}"), timeout=60))
+            for name, reference in (("api_baseline", self.request.api_baseline_image), ("gateway_baseline", self.request.gateway_baseline_image)):
+                value = check(name, lambda reference=reference: resolve_baseline(self.docker, reference, self.request.api_target if name == "api_baseline" else self.request.gateway_target, self.request.repository))
+                if value is not None:
+                    checks.setdefault("baselines", {})[name.split("_")[0]] = asdict(value)
+            for image in OFFICIAL_IMAGES:
+                value = check(f"official:{image}", lambda image=image: inspect_official_image(self.docker, image))
+                if value is not None:
+                    checks["official_images"][image] = value
+            def maven_plan():
+                if self.docker.image_present(MAVEN_DIGEST_REFERENCE):
+                    inspect = self.docker.image_inspect(MAVEN_DIGEST_REFERENCE)
+                    assert_linux_amd64(inspect)
+                    if MAVEN_DIGEST_REFERENCE not in (inspect.get("RepoDigests") or []):
+                        raise NativeBuildError("MAVEN_IMAGE_DIGEST_INVALID", "fixed Maven digest reference is not present")
+                    return {"reference": MAVEN_DIGEST_REFERENCE, "image_id": str(inspect.get("Id", ""))}
+                if not self.docker.image_present(MAVEN_OFFLINE_REFERENCE):
+                    raise NativeBuildError("MAVEN_IMAGE_UNAVAILABLE", "fixed offline Maven image is not present locally")
+                inspect = self.docker.image_inspect(MAVEN_OFFLINE_REFERENCE)
+                assert_linux_amd64(inspect)
+                if str(inspect.get("Id", "")).lower() != MAVEN_OFFLINE_IMAGE_ID:
+                    raise NativeBuildError("MAVEN_IMAGE_ID_INVALID", "offline Maven image ID differs from the approved identity")
+                return {"reference": MAVEN_OFFLINE_REFERENCE, "image_id": MAVEN_OFFLINE_IMAGE_ID}
+            checks["maven"] = check("maven", maven_plan)
+            checks["maven_cache"] = check("maven_cache", lambda: {"present": self.docker.volume_present(MAVEN_CACHE_VOLUME)})
+        for name in ("node", "npm"):
+            path = checks["dependencies"][name]
+            if path == "MISSING":
+                missing.append({"name": name, "code": f"FRONTEND_{name.upper()}_MISSING", "message": f"required {name} command is unavailable"})
+            else:
+                check(f"{name}_version", lambda path=path: subprocess.run([path, "--version"], check=True, capture_output=True, text=True, timeout=30).stdout.strip())
+        checks["missing_or_invalid"] = missing
         return {"schema_version": 1, "status": "PLAN", "checks": checks}
 
     def _prepare_journal(self, run_id: str, run_root: Path) -> ReceiptJournal:
@@ -138,6 +213,7 @@ class NativeCandidateBuilder:
             self.request.repository,
         )
         official = inspect_official_images(self.docker)
+        resolve_frontend_toolchain()
         return api, gateway, official
 
     def _input_snapshot(
@@ -147,6 +223,13 @@ class NativeCandidateBuilder:
         gateway: Baseline,
         official: Mapping[str, Mapping[str, str]],
     ) -> dict[str, Any]:
+        native_paths = [frozen.context / "tools/build-native-candidate.py"] + sorted(
+            (frozen.context / "tools/native_build").rglob("*.py")
+        )
+        native_code = {
+            path.relative_to(frozen.context).as_posix(): sha256_file(path)
+            for path in native_paths
+        }
         return {
             "source_commit": self.request.source_commit,
             "source_digest": frozen.source_digest,
@@ -168,6 +251,7 @@ class NativeCandidateBuilder:
                     "tools/artifact-inputs/native-build.json",
                 )
             },
+            "native_code": native_code,
             "toolchain": self._toolchain_snapshot(),
         }
 
@@ -209,14 +293,30 @@ class NativeCandidateBuilder:
             context = Path(str(artifact.get("context", "")))
             archive = Path(str(artifact.get("archive", "")))
             source_digest = str(artifact.get("source_digest", ""))
-            if root.is_dir() and context.is_dir() and archive.is_file() and source_digest:
-                return FrozenSource(root=root, context=context, archive=archive, source_commit=self.request.source_commit, source_digest=source_digest)
+            archive_digest = str(artifact.get("archive_digest", ""))
+            if root.is_dir() and context.is_dir() and archive.is_file() and source_digest and archive_digest:
+                return verify_frozen_source(
+                    root=root,
+                    context=context,
+                    archive=archive,
+                    run_root=self.run_root_required,
+                    run_id=self.run_id or "",
+                    source_commit=self.request.source_commit,
+                    source_digest=source_digest,
+                    archive_digest=archive_digest,
+                )
             raise NativeBuildError("RESUME_SOURCE_INVALID", "completed source phase is no longer available")
-        frozen = freeze_source(self.request.repository, self.request.source_commit, self.run_root_required)
+        frozen = freeze_source(self.request.repository, self.request.source_commit, self.run_root_required, self.run_id or "")
         journal.record_phase(
             "SOURCE",
             "COMPLETE",
-            source={"root": str(frozen.root), "context": str(frozen.context), "archive": str(frozen.archive), "source_digest": frozen.source_digest},
+            source={
+                "root": str(frozen.root),
+                "context": str(frozen.context),
+                "archive": str(frozen.archive),
+                "source_digest": frozen.source_digest,
+                "archive_digest": frozen.archive_digest,
+            },
         )
         return frozen
 
@@ -321,6 +421,34 @@ class NativeCandidateBuilder:
             failures.append(f"{getattr(exc, 'code', 'STAGING_OUTPUT_CLEANUP_FAILED')}:{self.stage_output}")
         return failures
 
+    def _verify_published_output(self) -> None:
+        output = self.request.output_directory
+        if output.is_symlink() or not output.is_dir():
+            raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed output directory is unavailable")
+        archive_rows = [item for item in self.journal_required.data.get("artifacts", []) if item.get("kind") == "image-archive"]
+        if len(archive_rows) != 8:
+            raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed output receipt is missing archive rows")
+        for row in archive_rows:
+            archive = output / str(row.get("archive", ""))
+            if not archive.is_file() or archive.is_symlink() or sha256_file(archive) != str(row.get("sha256", "")):
+                raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed output archive differs from its receipt")
+        source_commit = output / "SOURCE-COMMIT.txt"
+        if not source_commit.is_file() or source_commit.read_text(encoding="ascii").strip() != self.request.source_commit:
+            raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed output source identity differs")
+        result_path = output / "result.json"
+        if not result_path.is_file() or result_path.is_symlink():
+            raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed output result receipt is missing")
+        try:
+            document = json.loads(result_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed output result receipt is invalid") from exc
+        if not isinstance(document, dict) or document.get("run_id") != self.run_id or document.get("input_digest") != self.journal_required.data.get("input_digest"):
+            raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed output result identity differs")
+        for target in (self.request.api_target, self.request.gateway_target, self.request.frontend_target):
+            owned = self._owned_identity("final-tag", target)
+            if owned and self.docker.image_id(target) != owned:
+                raise NativeBuildError("RESUME_OUTPUT_CHANGED", f"completed final tag differs: {target}")
+
     def execute(self) -> dict[str, Any]:
         request = self.request
         self.run_id = request.resume_run or _run_id()
@@ -356,6 +484,7 @@ class NativeCandidateBuilder:
                 journal.data["input_snapshot"] = snapshot
                 journal.record_phase("PLAN", "COMPLETE", input_digest=digest, source_commit=request.source_commit)
             if request.resume_run is not None and journal.phase_complete("PUBLISH") and request.output_directory.is_dir():
+                self._verify_published_output()
                 journal.write_result(request.output_directory)
                 return dict(journal.data)
             self._check_output_and_tags(stage_tags)
@@ -386,8 +515,9 @@ class NativeCandidateBuilder:
                         raise NativeBuildError("RESUME_IMAGES_INVALID", f"completed {component} image identity changed")
             else:
                 journal.record_phase("IMAGES", "RUNNING")
+                legacy_reference = load_legacy_reference(frozen.context, request.source_commit)
                 rebase_context = prepare_rebase_context(self.docker, frozen, api_baseline, gateway_baseline, request.source_commit)
-                rebased = RebasedImageBuilder(self.docker, journal, request.source_commit, self.run_id)
+                rebased = RebasedImageBuilder(self.docker, journal, request.source_commit, self.run_id, legacy_reference)
                 pending_results = (
                     ("api", lambda: rebased.build_component("api", api_baseline, rebase_context, stage_tags["api"])),
                     ("gateway", lambda: rebased.build_component("gateway", gateway_baseline, rebase_context, stage_tags["gateway"])),

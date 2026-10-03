@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import json
 import stat
 import subprocess
 import tarfile
@@ -18,6 +20,31 @@ class FrozenSource:
     archive: Path
     source_commit: str
     source_digest: str
+    archive_digest: str
+
+
+def _owner_marker(root: Path) -> Path:
+    return root / ".native-source-owner.json"
+
+
+def _write_owner_marker(root: Path, *, run_id: str, source_commit: str, source_digest: str, archive_digest: str) -> None:
+    marker = _owner_marker(root)
+    payload = {
+        "schema_version": 1,
+        "run_id": run_id,
+        "root": str(root),
+        "source_commit": source_commit,
+        "source_digest": source_digest,
+        "archive_digest": archive_digest,
+    }
+    try:
+        with marker.open("xb") as stream:
+            stream.write(canonical_json(payload))
+            stream.flush()
+            os.fsync(stream.fileno())
+        marker.chmod(0o600)
+    except (FileExistsError, OSError) as exc:
+        raise NativeBuildError("SOURCE_OWNER_MARKER_FAILED", "unable to create the frozen source owner marker") from exc
 
 
 def _ensure_safe_parent(root: Path, relative: str) -> Path:
@@ -82,7 +109,7 @@ def _source_tree_digest(context: Path) -> str:
     return digest.hexdigest()
 
 
-def freeze_source(repository: Path, source_commit: str, run_root: Path) -> FrozenSource:
+def freeze_source(repository: Path, source_commit: str, run_root: Path, run_id: str = "unknown") -> FrozenSource:
     context_root = run_root / "source"
     context = context_root / "context"
     archive = context_root / "source.tar"
@@ -111,12 +138,71 @@ def freeze_source(repository: Path, source_commit: str, run_root: Path) -> Froze
         raise NativeBuildError("SOURCE_ARCHIVE_FAILED", "git archive did not produce a source archive")
     _extract_git_archive(archive, context)
     digest = _source_tree_digest(context)
+    archive_digest = sha256_file(archive)
+    _write_owner_marker(
+        context_root,
+        run_id=run_id,
+        source_commit=source_commit,
+        source_digest=digest,
+        archive_digest=archive_digest,
+    )
     return FrozenSource(
         root=context_root,
         context=context,
         archive=archive,
         source_commit=source_commit,
         source_digest=digest,
+        archive_digest=archive_digest,
+    )
+
+
+def verify_frozen_source(
+    *,
+    root: Path,
+    context: Path,
+    archive: Path,
+    run_root: Path,
+    run_id: str,
+    source_commit: str,
+    source_digest: str,
+    archive_digest: str,
+) -> FrozenSource:
+    expected_root = (run_root / "source").resolve()
+    try:
+        actual_root = root.resolve(strict=True)
+        actual_context = context.resolve(strict=True)
+        actual_archive = archive.resolve(strict=True)
+    except OSError as exc:
+        raise NativeBuildError("RESUME_SOURCE_INVALID", "frozen source path is unavailable") from exc
+    if actual_root != expected_root or actual_context != actual_root / "context" or actual_archive != actual_root / "source.tar":
+        raise NativeBuildError("RESUME_SOURCE_INVALID", "journal source path escaped the owned run root")
+    for path in (root, context, archive):
+        if path.is_symlink():
+            raise NativeBuildError("RESUME_SOURCE_INVALID", "frozen source path contains a symlink")
+    marker = _owner_marker(root)
+    try:
+        document = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise NativeBuildError("RESUME_SOURCE_INVALID", "frozen source owner marker is unreadable") from exc
+    expected = {
+        "schema_version": 1,
+        "run_id": run_id,
+        "root": str(root),
+        "source_commit": source_commit,
+        "source_digest": source_digest,
+        "archive_digest": archive_digest,
+    }
+    if document != expected:
+        raise NativeBuildError("RESUME_SOURCE_INVALID", "frozen source owner marker does not match the run receipt")
+    if _source_tree_digest(context) != source_digest or sha256_file(archive) != archive_digest:
+        raise NativeBuildError("RESUME_SOURCE_CHANGED", "frozen source bytes differ from the run receipt")
+    return FrozenSource(
+        root=root,
+        context=context,
+        archive=archive,
+        source_commit=source_commit,
+        source_digest=source_digest,
+        archive_digest=archive_digest,
     )
 
 
