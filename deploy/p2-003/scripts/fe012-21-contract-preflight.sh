@@ -195,7 +195,11 @@ import os
 import sys
 
 try:
-    from sqlalchemy import create_engine, inspect, text
+    from sqlalchemy import create_engine, inspect, text, types
+    from sqlalchemy.dialects import mysql
+    from sqlalchemy.engine import Connection
+    from sqlalchemy.engine.reflection import Inspector
+    from sqlalchemy.orm import Session
 except Exception:
     print("FE012_21_PREFLIGHT=FAIL REASON=SCHEMA_VALIDATOR_UNAVAILABLE", file=sys.stderr)
     raise SystemExit(1)
@@ -204,7 +208,7 @@ role = os.environ["FE012_21_HOST_ROLE"]
 if role not in {"backend", "gateway"}:
     print("FE012_21_PREFLIGHT=FAIL REASON=HOST_ROLE_REQUIRED", file=sys.stderr)
     raise SystemExit(1)
-expected_revision = "20260913_0023" if role == "backend" else "0003_fe01221_event_contract"
+expected_revisions = {"20260913_0023", "20261003_0024"} if role == "backend" else {"0003_fe01221_event_contract"}
 known_reasons = {
     "TABLE_MISSING",
     "SCHEMA_COLUMNS_MISSING",
@@ -215,7 +219,88 @@ known_reasons = {
     "LEGACY_IDENTITY_BLOCKER",
     "LEGACY_RELEASING_FENCE_BLOCKER",
     "LEGACY_EVENT_IDENTITY_BLOCKER",
+    "CONTROL_SCHEMA_UNAVAILABLE",
 }
+
+
+BACKEND_SCHEMA_REVISIONS = frozenset({"20260913_0023", "20261003_0024"})
+_CONTROL_COLUMNS = {
+    "id", "enabled", "owner_hash", "claim_until", "heartbeat_at", "circuit_until",
+    "consecutive_failures", "time_block", "pending_instance_id", "pending_generation",
+    "pending_owner_hash", "pending_binding_revision", "pending_binding_hash", "pending_deadline",
+}
+_AUDIT_COLUMNS = {
+    "actor_user_id", "action", "object_type", "result", "source_ip", "change_summary",
+    "occurred_at",
+}
+_RUNTIME_COLUMNS = {
+    "runtime_reported_at", "runtime_capability_enabled", "runtime_report_version", "runtime_report",
+}
+
+
+def _null_default(value: object) -> bool:
+    if value is None:
+        return True
+    if not isinstance(value, str) or len(value) > 64:
+        return False
+    value = value.strip()
+    while value.startswith("(") and value.endswith(")"):
+        value = value[1:-1].strip()
+    return value.upper() == "NULL"
+
+
+def _runtime_type(name: str, value: object) -> bool:
+    if name == "runtime_reported_at":
+        return type(value) is mysql.DATETIME and value.fsp == 6
+    if name == "runtime_capability_enabled":
+        return isinstance(value, types.Boolean) or (
+            type(value) is mysql.TINYINT and value.display_width == 1 and not value.unsigned
+        )
+    if name == "runtime_report_version":
+        return type(value) in (types.Integer, types.INTEGER, mysql.INTEGER) and not getattr(
+            value, "unsigned", False
+        )
+    return name == "runtime_report" and type(value) in (types.JSON, mysql.JSON)
+
+
+def require_backend_control_schema(
+    inspector: Inspector, connection: Connection | Session, revision: str
+) -> None:
+    """Keep old columns/singleton and require exact nullable extensions at 0024.
+
+    Host and SERVICE preflights carry the same small validator inline because
+    the host package does not import application code. Their original event
+    columns, indexes and legacy checks remain in their respective entrypoints.
+    """
+    if revision not in BACKEND_SCHEMA_REVISIONS:
+        raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
+    reflected = {}
+    for table, required in (
+        ("proxmox_refresh_control", _CONTROL_COLUMNS), ("audit_logs", _AUDIT_COLUMNS)
+    ):
+        if not inspector.has_table(table):
+            raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
+        reflected[table] = {c["name"]: c for c in inspector.get_columns(table)}
+        if not required <= reflected[table].keys():
+            raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
+    singleton = connection.execute(
+        text("SELECT COUNT(*) FROM proxmox_refresh_control WHERE id=1")
+    ).scalar_one()
+    if singleton != 1:
+        raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
+    if revision == "20261003_0024":
+        columns = reflected["proxmox_refresh_control"]
+        if not columns.keys() >= _RUNTIME_COLUMNS:
+            raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
+        for name in _RUNTIME_COLUMNS:
+            column = columns[name]
+            if (
+                not _runtime_type(name, column.get("type"))
+                or column.get("nullable") is not True
+                or "default" not in column
+                or not _null_default(column.get("default"))
+            ):
+                raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
 
 
 def _schema_indexes(inspector, table):
@@ -277,9 +362,11 @@ try:
                 raise RuntimeError("TABLE_MISSING")
             if not columns <= {item["name"] for item in inspector.get_columns(table)}:
                 raise RuntimeError("SCHEMA_COLUMNS_MISSING")
-        if connection.execute(text("SELECT version_num FROM alembic_version")).scalar() != expected_revision:
+        heads = list(connection.execute(text("SELECT version_num FROM alembic_version")).scalars())
+        if len(heads) != 1 or heads[0] not in expected_revisions:
             raise RuntimeError("ALEMBIC_HEAD_MISMATCH")
         if role == "backend":
+            require_backend_control_schema(inspector, connection, heads[0])
             _require_index(
                 inspector,
                 "remote_sessions",
@@ -354,7 +441,11 @@ import sys
 
 try:
     from pathlib import Path
-    from sqlalchemy import create_engine, inspect, text
+    from sqlalchemy import create_engine, inspect, text, types
+    from sqlalchemy.dialects import mysql
+    from sqlalchemy.engine import Connection
+    from sqlalchemy.engine.reflection import Inspector
+    from sqlalchemy.orm import Session
 except Exception:
     print("FE012_21_PREFLIGHT=FAIL REASON=SCHEMA_VALIDATOR_UNAVAILABLE", file=sys.stderr)
     raise SystemExit(1)
@@ -374,7 +465,88 @@ known_reasons = {
     "LEGACY_IDENTITY_BLOCKER",
     "LEGACY_RELEASING_FENCE_BLOCKER",
     "LEGACY_EVENT_IDENTITY_BLOCKER",
+    "CONTROL_SCHEMA_UNAVAILABLE",
 }
+
+
+BACKEND_SCHEMA_REVISIONS = frozenset({"20260913_0023", "20261003_0024"})
+_CONTROL_COLUMNS = {
+    "id", "enabled", "owner_hash", "claim_until", "heartbeat_at", "circuit_until",
+    "consecutive_failures", "time_block", "pending_instance_id", "pending_generation",
+    "pending_owner_hash", "pending_binding_revision", "pending_binding_hash", "pending_deadline",
+}
+_AUDIT_COLUMNS = {
+    "actor_user_id", "action", "object_type", "result", "source_ip", "change_summary",
+    "occurred_at",
+}
+_RUNTIME_COLUMNS = {
+    "runtime_reported_at", "runtime_capability_enabled", "runtime_report_version", "runtime_report",
+}
+
+
+def _null_default(value: object) -> bool:
+    if value is None:
+        return True
+    if not isinstance(value, str) or len(value) > 64:
+        return False
+    value = value.strip()
+    while value.startswith("(") and value.endswith(")"):
+        value = value[1:-1].strip()
+    return value.upper() == "NULL"
+
+
+def _runtime_type(name: str, value: object) -> bool:
+    if name == "runtime_reported_at":
+        return type(value) is mysql.DATETIME and value.fsp == 6
+    if name == "runtime_capability_enabled":
+        return isinstance(value, types.Boolean) or (
+            type(value) is mysql.TINYINT and value.display_width == 1 and not value.unsigned
+        )
+    if name == "runtime_report_version":
+        return type(value) in (types.Integer, types.INTEGER, mysql.INTEGER) and not getattr(
+            value, "unsigned", False
+        )
+    return name == "runtime_report" and type(value) in (types.JSON, mysql.JSON)
+
+
+def require_backend_control_schema(
+    inspector: Inspector, connection: Connection | Session, revision: str
+) -> None:
+    """Keep old columns/singleton and require exact nullable extensions at 0024.
+
+    Host and SERVICE preflights carry the same small validator inline because
+    the host package does not import application code. Their original event
+    columns, indexes and legacy checks remain in their respective entrypoints.
+    """
+    if revision not in BACKEND_SCHEMA_REVISIONS:
+        raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
+    reflected = {}
+    for table, required in (
+        ("proxmox_refresh_control", _CONTROL_COLUMNS), ("audit_logs", _AUDIT_COLUMNS)
+    ):
+        if not inspector.has_table(table):
+            raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
+        reflected[table] = {c["name"]: c for c in inspector.get_columns(table)}
+        if not required <= reflected[table].keys():
+            raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
+    singleton = connection.execute(
+        text("SELECT COUNT(*) FROM proxmox_refresh_control WHERE id=1")
+    ).scalar_one()
+    if singleton != 1:
+        raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
+    if revision == "20261003_0024":
+        columns = reflected["proxmox_refresh_control"]
+        if not columns.keys() >= _RUNTIME_COLUMNS:
+            raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
+        for name in _RUNTIME_COLUMNS:
+            column = columns[name]
+            if (
+                not _runtime_type(name, column.get("type"))
+                or column.get("nullable") is not True
+                or "default" not in column
+                or not _null_default(column.get("default"))
+            ):
+                raise RuntimeError("CONTROL_SCHEMA_UNAVAILABLE")
 
 
 def _schema_indexes(inspector, table):
@@ -416,7 +588,7 @@ try:
         raise RuntimeError("DATABASE_URL_MISSING")
     engine = create_engine(url, pool_pre_ping=True)
     is_gateway = "GATEWAY_DATABASE_URL" in os.environ and "APP_DATABASE_URL" not in os.environ
-    expected_revision = "0003_fe01221_event_contract" if is_gateway else "20260913_0023"
+    expected_revisions = {"0003_fe01221_event_contract"} if is_gateway else {"20260913_0023", "20261003_0024"}
     required = (
         {
             "gateway_event_outbox": {
@@ -467,9 +639,11 @@ try:
                 raise RuntimeError(f"TABLE_{table.upper()}_MISSING")
             if not columns <= {item["name"] for item in inspector.get_columns(table)}:
                 raise RuntimeError(f"COLUMNS_{table.upper()}_MISSING")
-        if conn.execute(text("SELECT version_num FROM alembic_version")).scalar() != expected_revision:
+        heads = list(conn.execute(text("SELECT version_num FROM alembic_version")).scalars())
+        if len(heads) != 1 or heads[0] not in expected_revisions:
             raise RuntimeError("ALEMBIC_HEAD_MISMATCH")
         if not is_gateway:
+            require_backend_control_schema(inspector, conn, heads[0])
             _require_index(
                 inspector,
                 "remote_sessions",

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, text, types
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
@@ -355,6 +355,15 @@ def _schema_python_source(scope: str) -> str:
 
 
 _BACKEND_COLUMNS = {
+    "proxmox_refresh_control": {
+        "id", "enabled", "owner_hash", "claim_until", "heartbeat_at", "circuit_until",
+        "consecutive_failures", "time_block", "pending_instance_id", "pending_generation",
+        "pending_owner_hash", "pending_binding_revision", "pending_binding_hash", "pending_deadline",
+    },
+    "audit_logs": {
+        "actor_user_id", "action", "object_type", "result", "source_ip", "change_summary",
+        "occurred_at",
+    },
     "remote_sessions": {
         "connect_event_id",
         "disconnect_event_id",
@@ -560,9 +569,12 @@ class _FakeSchemaResult:
     def scalar_one(self) -> Any:
         return self.value
 
+    def scalars(self) -> list[Any]:
+        return self.value if isinstance(self.value, list) else [self.value]
+
 
 class _FakeSchemaConnection:
-    def __init__(self, revision: str) -> None:
+    def __init__(self, revision: str | list[str]) -> None:
         self.revision = revision
         self.statements: list[str] = []
 
@@ -570,7 +582,10 @@ class _FakeSchemaConnection:
         sql = str(statement)
         self.statements.append(sql)
         assert sql.lstrip().upper().startswith("SELECT")
-        return _FakeSchemaResult(self.revision if "FROM alembic_version" in sql else 0)
+        value = self.revision if "FROM alembic_version" in sql else (
+            1 if "FROM proxmox_refresh_control" in sql else 0
+        )
+        return _FakeSchemaResult(value)
 
 
 class _FakeSchemaEngine:
@@ -595,11 +610,12 @@ def _execute_schema_preflight(
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
     connect_error: Exception | None = None,
+    heads: list[str] | None = None,
 ) -> tuple[int, str, list[str]]:
     expected_revision = (
         "20260913_0023" if role == "backend" else "0003_fe01221_event_contract"
     )
-    connection = _FakeSchemaConnection(expected_revision)
+    connection = _FakeSchemaConnection(expected_revision if heads is None else heads)
 
     def create_engine(*_: Any, **__: Any) -> _FakeSchemaEngine:
         if connect_error is not None:
@@ -610,6 +626,7 @@ def _execute_schema_preflight(
     sqlalchemy.create_engine = create_engine  # type: ignore[attr-defined]
     sqlalchemy.inspect = lambda _connection: inspector  # type: ignore[attr-defined]
     sqlalchemy.text = lambda sql: sql  # type: ignore[attr-defined]
+    sqlalchemy.types = types  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "sqlalchemy", sqlalchemy)
     database_url = (
         "mysql+pymysql://synthetic-user:SYNTHETIC_DATABASE_SECRET@db.invalid/schema"
@@ -668,6 +685,20 @@ def test_schema_preflight_accepts_both_roles_and_reflected_unique_contracts(
     assert statements and all(
         sql.lstrip().upper().startswith("SELECT") for sql in statements
     )
+
+
+@pytest.mark.parametrize("scope", ["host", "service"])
+@pytest.mark.parametrize("heads", [[], ["20260913_0023"], ["20261003_0024"],
+                                   ["0003_fe01221_event_contract", "0003_fe01221_event_contract"]])
+def test_a0_gateway_requires_its_single_unchanged_head(
+    scope, heads, monkeypatch, capsys, tmp_path,
+):
+    outcome, output, _ = _execute_schema_preflight(
+        scope, "gateway", _FakeSchemaInspector("gateway"), monkeypatch, capsys, tmp_path,
+        heads=heads,
+    )
+    assert outcome != 0
+    assert "ALEMBIC_HEAD_MISMATCH" in output
 
 
 @pytest.mark.parametrize(

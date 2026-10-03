@@ -978,7 +978,7 @@ def _control_steps(
                 api_image_id=api_image_id,
                 stdout=(
                     "RESULT: PASS\n"
-                    "CODE: SCHEMA_0023_OK\n"
+                    "CODE: CONTROL_SCHEMA_OK\n"
                     "FENCE_STATE: UNKNOWN\n"
                     "DRAIN_STATE: NOT_ATTEMPTED\n"
                 ),

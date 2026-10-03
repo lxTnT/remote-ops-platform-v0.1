@@ -852,7 +852,7 @@ def parse_cli(
         "CONTROL_ALREADY_ENABLED", "CONTROL_REQUEST_CONFLICT", "CONTROL_STATE_UNAVAILABLE",
         "CONTROL_PRECONDITION_CHANGED", "CONTROL_COMMIT_UNKNOWN", "CONTROL_ATTESTATION_REQUIRED",
         "CONTROL_ATTESTATION_INVALID", "CONTROL_SCHEMA_UNAVAILABLE", "MYSQL_REQUIRED",
-        "CONTROL_NOT_ROOT", "CONTROL_REQUEST_INVALID", "SCHEMA_0023_OK",
+        "CONTROL_NOT_ROOT", "CONTROL_REQUEST_INVALID", "CONTROL_SCHEMA_OK",
         "ACTIVATION_PREFLIGHT_OK", "FENCE_READ_OK", "DRAIN_SNAPSHOT_OK",
     }
     common = {"RESULT", "CODE", "FENCE_STATE", "DRAIN_STATE"}
@@ -888,7 +888,7 @@ def parse_cli(
 
     passed = values["RESULT"] == "PASS"
     success_codes = {
-        "STATUS_OK", "CONTROL_CHANGED", "CONTROL_NOOP", "SCHEMA_0023_OK",
+        "STATUS_OK", "CONTROL_CHANGED", "CONTROL_NOOP", "CONTROL_SCHEMA_OK",
         "ACTIVATION_PREFLIGHT_OK", "FENCE_READ_OK", "DRAIN_SNAPSHOT_OK",
     }
     if not passed and (
@@ -934,7 +934,7 @@ def parse_cli(
             raise RuntimeError("CONTROL_STATE_UNAVAILABLE")
         if passed:
             expected_code = {
-                "schema": "SCHEMA_0023_OK",
+                "schema": "CONTROL_SCHEMA_OK",
                 "preflight": "ACTIVATION_PREFLIGHT_OK",
                 "fence": "FENCE_READ_OK",
                 "drain": "DRAIN_SNAPSHOT_OK",
@@ -1199,7 +1199,7 @@ def run_disable() -> None:
     assert_inputs()
     rc, _, values = admin_command("inspect", phase="DRAIN", previous="NONE",
                                   preflight_ok=False, mode="schema")
-    if rc != 0 or values.get("RESULT") != "PASS" or values.get("CODE") != "SCHEMA_0023_OK":
+    if rc != 0 or values.get("RESULT") != "PASS" or values.get("CODE") != "CONTROL_SCHEMA_OK":
         control_code = (
             values.get("CODE", "CONTROL_SCHEMA_UNAVAILABLE")
             if values.get("RESULT") == "FAIL"
