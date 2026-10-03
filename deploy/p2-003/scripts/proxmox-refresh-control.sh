@@ -88,6 +88,7 @@ import stat
 import subprocess
 import sys
 import time
+import types
 import uuid
 from pathlib import Path
 
@@ -106,6 +107,7 @@ input_paths = [
     "offline-images/MANIFEST.json",
     "offline-images/SOURCE-COMMIT.txt",
     "scripts/proxmox-refresh-control.sh",
+    "scripts/proxmox-refresh-env.py",
     "scripts/runtime-env.sh",
     "scripts/ubuntu-deploy.sh",
     "scripts/ubuntu-preflight.sh",
@@ -121,6 +123,7 @@ codes = {
     "RESIDUAL_GATE_BLOCKED", "DISABLE_DRAIN_BLOCKED", "DISABLE_DRAIN_PENDING",
     "DISABLE_DRAIN_UNKNOWN", "DISABLE_DRAIN_TIMEOUT", "STATUS_OK",
     "ENABLE_CONFIRMED", "DISABLE_DRAIN_CONFIRMED",
+    "CONTROL_ENV_RESTORE_FAILED",
 }
 result = "FAIL"
 code = "CONTROL_PRECONDITION_CHANGED"
@@ -135,6 +138,10 @@ deadline = 0.0
 drain_deadline: float | None = None
 input_fingerprint = ""
 input_metadata = ""
+input_snapshot: dict[str, dict[str, object]] = {}
+env_helper = None
+env_change = None
+enable_owned_worker = "UNKNOWN"
 source_commit = ""
 api_image = ""
 api_image_digest = ""
@@ -143,6 +150,7 @@ compose_project = ""
 worker_id = "UNKNOWN"
 worker_env_state = "UNKNOWN"
 worker_valid = False
+worker_healthy = False
 action = ""
 reason = ""
 output_sequence = 0
@@ -363,20 +371,41 @@ def env_value(key: str) -> str:
     return matches[0] if matches else ""
 
 
-def compute_inputs() -> tuple[str, str]:
-    contents: list[list[str]] = []
-    metadata: list[list[object]] = []
+def collect_inputs() -> dict[str, dict[str, object]]:
+    records = {}
     for relative in sorted(input_paths):
         raw, item = read_trusted_input(relative)
-        digest = hashlib.sha256(raw).hexdigest()
-        contents.append([relative, digest])
-        metadata.append([
-            relative, item.st_dev, item.st_ino, item.st_uid, item.st_gid,
-            stat.S_IMODE(item.st_mode), item.st_nlink, item.st_size, item.st_mtime_ns,
-        ])
+        parent = os.stat((root / relative).parent, follow_symlinks=False)
+        records[relative] = {
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "identity": (item.st_dev, item.st_ino, item.st_uid, item.st_gid,
+                         stat.S_IMODE(item.st_mode), item.st_nlink, item.st_size, item.st_mtime_ns),
+            "parent": (parent.st_dev, parent.st_ino, parent.st_uid, parent.st_gid,
+                       stat.S_IMODE(parent.st_mode)),
+        }
+    return records
+
+
+def fingerprints(records) -> tuple[str, str]:
+    contents: list[list[str]] = []
+    metadata: list[list[object]] = []
+    for relative in sorted(records):
+        item = records[relative]
+        contents.append([relative, item["sha256"]])
+        metadata.append([relative, *item["identity"], *item["parent"]])
     canonical = json.dumps(contents, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     meta = json.dumps(metadata, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest(), hashlib.sha256(meta).hexdigest()
+
+
+def compute_inputs() -> tuple[str, str]:
+    return fingerprints(collect_inputs())
+
+
+def initialize_inputs() -> None:
+    global input_fingerprint, input_metadata, input_snapshot
+    input_snapshot = collect_inputs()
+    input_fingerprint, input_metadata = fingerprints(input_snapshot)
 
 
 def assert_inputs() -> None:
@@ -384,6 +413,46 @@ def assert_inputs() -> None:
     current_fp, current_meta = compute_inputs()
     if current_fp != input_fingerprint or current_meta != input_metadata:
         raise RuntimeError("CONTROL_INPUT_CHANGED")
+
+
+def load_env_helper():
+    global env_helper
+    assert_inputs()
+    raw, item = read_trusted_input("scripts/proxmox-refresh-env.py")
+    bound = input_snapshot.get("scripts/proxmox-refresh-env.py")
+    identity = (item.st_dev, item.st_ino, item.st_uid, item.st_gid,
+                stat.S_IMODE(item.st_mode), item.st_nlink, item.st_size, item.st_mtime_ns)
+    if not bound or bound["sha256"] != hashlib.sha256(raw).hexdigest() or bound["identity"] != identity:
+        raise RuntimeError("CONTROL_INPUT_CHANGED")
+    module = types.ModuleType("remote_ops_control_env")
+    exec(compile(raw, str(root / "scripts/proxmox-refresh-env.py"), "exec"), module.__dict__)
+    assert_inputs()
+    env_helper = module
+    return module
+
+
+def rebind_env(expected) -> None:
+    global input_fingerprint, input_metadata, input_snapshot
+    assert_lock()
+    if not input_snapshot or env_helper is None or env_change is None:
+        raise RuntimeError("CONTROL_INPUT_CHANGED")
+    if expected != env_change["after"] or expected["raw"] not in {
+        env_change["before"]["raw"], env_change["target"]
+    }:
+        raise RuntimeError("CONTROL_INPUT_CHANGED")
+    if env_helper.snapshot(root / ".env") != expected:
+        raise RuntimeError("CONTROL_INPUT_CHANGED")
+    records = collect_inputs()
+    for relative, original in input_snapshot.items():
+        if relative != ".env" and records.get(relative) != original:
+            raise RuntimeError("CONTROL_INPUT_CHANGED")
+    exact = {"sha256": hashlib.sha256(expected["raw"]).hexdigest(),
+             "identity": expected["identity"], "parent": expected["parents"][-1]}
+    if records.get(".env") != exact:
+        raise RuntimeError("CONTROL_INPUT_CHANGED")
+    input_snapshot = {**input_snapshot, ".env": exact}
+    input_fingerprint, input_metadata = fingerprints(input_snapshot)
+    assert_inputs()
 
 
 def inflight_record(
@@ -422,6 +491,7 @@ def _valid_inflight_record(payload: object) -> bool:
     project = payload.get("compose_project")
     container = payload.get("container_id")
     phases = {
+        "ENV_WRITE_STARTED", "ENV_RESTORE_STARTED",
         "WORKER_RECREATE_STARTED", "CONTROL_APPLY_STARTED", "WORKER_STOP_STARTED",
         "SETTLE_STARTED", "DRAIN_INSPECT_STARTED",
     }
@@ -729,8 +799,9 @@ def load_identity() -> None:
 
 
 def enumerate_worker() -> bool:
-    global worker_id, worker_env_state, worker_valid
+    global worker_id, worker_env_state, worker_valid, worker_healthy
     worker_id, worker_env_state, worker_valid = "UNKNOWN", "UNKNOWN", False
+    worker_healthy = False
     rc, output = run_external(5, compose_prefix() + ["ps", "-aq", "proxmox-refresh-worker"])
     if rc != 0:
         return False
@@ -777,6 +848,7 @@ def enumerate_worker() -> bool:
             rc, uid = run_external(5, ["docker", "exec", ident, "id", "-u"])
             if rc != 0 or uid.read_text(encoding="ascii").strip() != "0":
                 return False
+            worker_healthy = row["State"].get("Health", {}).get("Status") == "healthy"
         worker_id, worker_env_state, worker_valid = ident, env_state, True
         return True
     except (KeyError, TypeError, ValueError, OSError):
@@ -1128,13 +1200,18 @@ def run_status() -> None:
 
 def run_enable() -> None:
     global worker_id, worker_env_state, worker_valid, control_code, fence_state
-    global residual_present, drain_state, result
+    global residual_present, drain_state, result, env_change, enable_owned_worker
     load_identity()
     if not enumerate_worker():
         raise RuntimeError("CONTROL_WORKER_IDENTITY_UNKNOWN")
     old_worker, old_state = worker_id, worker_env_state
-    if old_state not in {"DISABLED", "STOPPED"}:
+    if old_state not in {"DISABLED", "STOPPED", "ENABLED"} or (
+        old_state == "ENABLED" and not worker_healthy
+    ):
         raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+    helper = load_env_helper()
+    before = helper.snapshot(root / ".env")
+    helper.enabled_value(before["raw"])
     assert_inputs()
     rc, _ = run_external(300, ["bash", str(root / "scripts/ubuntu-preflight.sh")])
     assert_inputs()
@@ -1156,37 +1233,117 @@ def run_enable() -> None:
         raise RuntimeError(failure)
     if values.get("FENCE_STATE") != "CONFIRMED_FALSE":
         raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
-    if not enumerate_worker() or worker_id != old_worker or worker_env_state != old_state:
+    if (not enumerate_worker() or worker_id != old_worker or worker_env_state != old_state
+        or old_state == "ENABLED" and not worker_healthy):
         raise RuntimeError("CONTROL_WORKER_IDENTITY_UNKNOWN")
     ensure_gate_directory()
-    write_gate("WORKER_RECREATE_STARTED")
+    write_gate("ENV_WRITE_STARTED")
     residual_present = True
-    assert_inputs()
-    rc, _ = run_external(
-        100,
-        compose_prefix() + ["up", "-d", "--pull", "never", "--no-build", "--no-deps",
-                            "--force-recreate", "--wait", "--wait-timeout", "95",
-                            "proxmox-refresh-worker"],
-        env={"APP_PROXMOX_BACKGROUND_REFRESH_ENABLED": "true"},
-    )
-    if rc != 0:
-        raise RuntimeError("CONTROL_TIMEOUT")
-    if not enumerate_worker() or worker_id in {"NONE", old_worker} or worker_env_state != "ENABLED":
-        raise RuntimeError("CONTROL_WORKER_IDENTITY_UNKNOWN")
-    assert_inputs()
-    write_gate("CONTROL_APPLY_STARTED")
-    rc, _, values = admin_command("apply", phase="APPLY", previous=old_worker, preflight_ok=True)
-    control_code = values.get("CODE", "CONTROL_STATE_UNAVAILABLE")
-    fence_state = values.get("FENCE_STATE", "UNKNOWN")
-    if rc != 0 or values.get("RESULT") != "PASS":
-        raise RuntimeError(control_code)
-    if control_code not in {"CONTROL_CHANGED", "CONTROL_NOOP"} or fence_state != "CONFIRMED_TRUE":
-        raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
-    assert_inputs()
-    clear_gate()
-    residual_present = False
-    set_code("ENABLE_CONFIRMED")
-    result = "PASS"
+    enable_owned_worker = old_worker
+    try:
+        assert_inputs()
+        env_change = helper.prepare(root / ".env", gate_dir, operation_id, before, assert_lock)
+        after = helper.persist(env_change, assert_lock)
+        rebind_env(after)
+        if old_state != "ENABLED":
+            write_gate("WORKER_RECREATE_STARTED")
+            rc, _ = run_external(
+                100,
+                compose_prefix() + ["up", "-d", "--pull", "never", "--no-build", "--no-deps",
+                                    "--force-recreate", "--wait", "--wait-timeout", "95",
+                                    "proxmox-refresh-worker"],
+            )
+            if rc != 0:
+                raise RuntimeError("CONTROL_TIMEOUT")
+        if (not enumerate_worker()
+            or worker_id == "NONE" or (old_state == "ENABLED" and worker_id != old_worker)
+            or (old_state != "ENABLED" and worker_id == old_worker)):
+            raise RuntimeError("CONTROL_WORKER_IDENTITY_UNKNOWN")
+        enable_owned_worker = worker_id
+        if worker_env_state != "ENABLED" or not worker_healthy:
+            raise RuntimeError("CONTROL_WORKER_IDENTITY_UNKNOWN")
+        if not helper.enabled_value(helper.snapshot(root / ".env")["raw"]):
+            raise RuntimeError("CONTROL_INPUT_CHANGED")
+        assert_inputs()
+        write_gate("CONTROL_APPLY_STARTED")
+        control_code = "CONTROL_COMMIT_UNKNOWN"
+        rc, _, values = admin_command("apply", phase="APPLY", previous=old_worker, preflight_ok=True)
+        control_code = values.get("CODE", "CONTROL_STATE_UNAVAILABLE")
+        fence_state = values.get("FENCE_STATE", "UNKNOWN")
+        if rc != 0 or values.get("RESULT") != "PASS":
+            raise RuntimeError(control_code)
+        if control_code not in {"CONTROL_CHANGED", "CONTROL_NOOP"} or fence_state != "CONFIRMED_TRUE":
+            raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+        if (not enumerate_worker() or worker_id != enable_owned_worker
+            or worker_env_state != "ENABLED" or not worker_healthy):
+            raise RuntimeError("CONTROL_WORKER_IDENTITY_UNKNOWN")
+        assert_inputs()
+        helper.complete(env_change, assert_lock)
+        clear_gate()
+        residual_present = False
+        set_code("ENABLE_CONFIRMED")
+        result = "PASS"
+    except Exception:
+        recover_failed_enable()
+        raise
+
+
+def recover_failed_enable() -> None:
+    """Use existing attested reads; never replay enable or write a false DB fence."""
+    global fence_state, drain_state, residual_present
+    if not residual_present or env_change is None:
+        return
+    try:
+        assert_inputs()
+        if not enumerate_worker() or worker_id != enable_owned_worker:
+            return
+        rc, _, values = admin_command("inspect", phase="DRAIN", previous="NONE",
+                                      preflight_ok=False, mode="fence")
+        fence_state = values.get("FENCE_STATE", "UNKNOWN") if rc == 0 else "UNKNOWN"
+        if worker_id != "NONE" and worker_env_state != "STOPPED":
+            write_gate("WORKER_STOP_STARTED")
+            rc, _ = run_external(10, ["docker", "stop", "--time", "5", enable_owned_worker])
+            if rc != 0 or not exact_worker_stopped(enable_owned_worker):
+                drain_state = "UNKNOWN"
+                return
+        if fence_state != "CONFIRMED_FALSE" or control_code == "CONTROL_COMMIT_UNKNOWN":
+            return
+        write_gate("DRAIN_INSPECT_STARTED", service="admin-cli", container_id="UNKNOWN")
+        rc, _, values = admin_command("inspect", phase="DRAIN", previous="NONE",
+                                      preflight_ok=False, mode="drain")
+        fence_state = values.get("FENCE_STATE", "UNKNOWN") if rc == 0 else "UNKNOWN"
+        drain_state = values.get("DRAIN_STATE", "UNKNOWN") if rc == 0 else "UNKNOWN"
+        if fence_state != "CONFIRMED_FALSE":
+            return
+        if drain_state != "CONFIRMED":
+            # No owner attestation is available on a failed enable. The existing
+            # settle-only entry will refuse unconfirmed pending ownership; preserve
+            # its result/marker rather than inventing a new owner-read protocol.
+            if drain_state == "PENDING":
+                write_gate("SETTLE_STARTED")
+                admin_command("scheduler", owner="")
+            return
+        assert_inputs()
+        write_gate("ENV_RESTORE_STARTED")
+        try:
+            restored = env_helper.restore(env_change, assert_lock)
+        except RuntimeError:
+            raise
+        except Exception:
+            raise RuntimeError("CONTROL_ENV_RESTORE_FAILED") from None
+        rebind_env(restored)
+        if not exact_worker_stopped(enable_owned_worker):
+            drain_state = "UNKNOWN"
+            return
+        env_helper.complete(env_change, assert_lock)
+        clear_gate()
+        residual_present = False
+    except RuntimeError as error:
+        if str(error) in {"CONTROL_INPUT_CHANGED", "CONTROL_LOCK_LOST", "CONTROL_ENV_RESTORE_FAILED"}:
+            raise
+    except Exception:
+        # UNKNOWN is not a recovery PASS; the gate and persistent backup remain.
+        return
 
 
 def run_disable() -> None:
@@ -1391,10 +1548,10 @@ try:
     if residual_present and action != "status":
         raise RuntimeError("RESIDUAL_GATE_BLOCKED")
     if action == "status":
-        input_fingerprint, input_metadata = compute_inputs()
+        initialize_inputs()
         run_status()
     else:
-        input_fingerprint, input_metadata = compute_inputs()
+        initialize_inputs()
         if action == "enable":
             run_enable()
         else:

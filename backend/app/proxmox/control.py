@@ -265,15 +265,13 @@ def _validate_phase_contract(request: ControlRequest) -> None:
             request.action != "enable"
             or request.preflight_ok
             or previous != request.worker_container_id
-            or request.worker_env_state not in {"DISABLED", "STOPPED"}
+            or request.worker_env_state not in {"DISABLED", "STOPPED", "ENABLED"}
         ):
             raise ControlError("CONTROL_ATTESTATION_INVALID")
     elif request.phase == "APPLY" and request.action == "enable":
         if not request.preflight_ok or request.worker_env_state != "ENABLED":
             raise ControlError("CONTROL_ATTESTATION_INVALID")
         if request.worker_container_id == "NONE" or request.worker_container_id == "UNKNOWN":
-            raise ControlError("CONTROL_ATTESTATION_INVALID")
-        if previous == request.worker_container_id:
             raise ControlError("CONTROL_ATTESTATION_INVALID")
     elif request.phase in {"APPLY", "DRAIN"} and request.action == "disable":
         if request.preflight_ok or previous != "NONE":

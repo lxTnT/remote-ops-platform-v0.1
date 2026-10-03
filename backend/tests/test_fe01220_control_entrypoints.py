@@ -268,6 +268,10 @@ def test_enable_full_preflight_failure_prevents_recreate_and_apply(
     namespace.update(
         {
             "load_identity": lambda: events.append(("identity", None)),
+            "load_env_helper": lambda: types.SimpleNamespace(
+                snapshot=lambda _path: {"raw": b"APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=false"},
+                enabled_value=lambda _raw: False,
+            ),
             "enumerate_worker": enumerate_worker,
             "assert_inputs": lambda: events.append(("assert_inputs", None)),
             "run_external": run_external,
