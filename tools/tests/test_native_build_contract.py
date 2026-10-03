@@ -91,7 +91,7 @@ class NativeBuildContractTests(unittest.TestCase):
                     info = tarfile.TarInfo(name)
                     info.size = len(payload)
                     stream.addfile(info, io.BytesIO(payload))
-            identity = _validate_archive(archive_path, image, custom=True)
+            identity = _validate_archive(archive_path, image, custom=True, planned={"Id": descriptor_digest})
             self.assertEqual(identity["oci_descriptor"], descriptor_digest)
 
     def test_request_rejects_relative_output_and_tagged_baseline(self) -> None:
@@ -267,7 +267,8 @@ class NativeBuildContractTests(unittest.TestCase):
                         self.skipTest("symlinks unavailable on this Windows host")
                 with self.assertRaises(NativeBuildError) as raised:
                     rename_noreplace(source, target)
-                self.assertEqual(raised.exception.code, "OUTPUT_ALREADY_EXISTS")
+                expected_code = "OUTPUT_ALREADY_EXISTS" if sys.platform.startswith("linux") else "OUTPUT_ATOMIC_NOREPLACE_UNAVAILABLE"
+                self.assertEqual(raised.exception.code, expected_code)
                 self.assertTrue(source.exists())
 
     def test_rename_noreplace_rejects_unsupported_and_race_without_losing_source(self) -> None:

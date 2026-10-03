@@ -29,6 +29,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-directory", required=True, type=Path, help="new absolute output directory")
     parser.add_argument("--api-baseline-image", required=True, help="fixed local API baseline image")
     parser.add_argument("--gateway-baseline-image", required=True, help="fixed local Gateway baseline image")
+    parser.add_argument(
+        "--legacy-reference",
+        type=Path,
+        help="absolute approved legacy reference JSON input outside the source tree",
+    )
+    parser.add_argument(
+        "--legacy-reference-sha256",
+        help="pre-approved lowercase SHA-256 for the external legacy reference JSON",
+    )
     parser.add_argument("--plan", action="store_true", help="read-only preflight and dependency plan")
     parser.add_argument("--resume-run", help="resume one matching incomplete run by its 32-character ID")
     return parser
@@ -44,6 +53,8 @@ def _request(args: argparse.Namespace) -> BuildRequest:
         repository=REPOSITORY_ROOT,
         plan=args.plan,
         resume_run=args.resume_run,
+        legacy_reference=args.legacy_reference,
+        legacy_reference_sha256=args.legacy_reference_sha256,
     )
 
 
@@ -71,7 +82,16 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except KeyboardInterrupt:
         print("ERROR_CODE=INTERRUPTED", file=sys.stderr)
+        print("ERROR_STAGE=CLI", file=sys.stderr)
+        print(f"ERROR={public_error_message('INTERRUPTED')}", file=sys.stderr)
         return 130
+    except Exception:
+        # Public CLI output is deliberately fixed.  The raw exception remains
+        # available only to the bounded run journal/logging layer.
+        print("ERROR_CODE=UNEXPECTED_ERROR", file=sys.stderr)
+        print("ERROR_STAGE=CLI", file=sys.stderr)
+        print(f"ERROR={public_error_message('UNEXPECTED_ERROR')}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

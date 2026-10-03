@@ -10,6 +10,7 @@ import os
 import stat
 import sys
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -17,6 +18,24 @@ from .contracts import NativeBuildError, canonical_json
 
 
 RENAME_NOREPLACE = 1
+
+
+def _effective_uid() -> int:
+    return int(getattr(os, "getuid", lambda: -1)())
+
+
+@dataclass(frozen=True)
+class PublicationResult:
+    """Result of the irreversible rename and its durability checks."""
+
+    state: str
+    source: Path
+    target: Path
+    error: NativeBuildError | None = None
+
+    @property
+    def published(self) -> bool:
+        return self.state == "published"
 
 
 def _normalized(path: Path) -> Path:
@@ -78,8 +97,13 @@ def _libc_renameat2():
     return function
 
 
-def rename_noreplace(source: Path, target: Path, *, owner_run_id: str | None = None) -> None:
-    """Atomically rename a run-owned directory without replacing target."""
+def rename_noreplace(source: Path, target: Path, *, owner_run_id: str | None = None) -> PublicationResult:
+    """Atomically rename a run-owned directory without replacing target.
+
+    Pre-rename failures still raise.  Once renameat2 returns success, failures
+    in directory durability or post-check are carried by a publication result
+    so callers cannot run the pre-publication rollback path.
+    """
 
     source = _normalized(source)
     target = _normalized(target)
@@ -90,8 +114,6 @@ def rename_noreplace(source: Path, target: Path, *, owner_run_id: str | None = N
         )
     ensure_no_symlink_path(source.parent, allow_missing_leaf=False)
     ensure_no_symlink_path(source, allow_missing_leaf=False)
-    if source.is_symlink() or not source.is_dir():
-        raise NativeBuildError("OUTPUT_STAGE_UNSAFE", "staging output is not a real directory")
     if owner_run_id is not None:
         marker = source / ".native-build-owner"
         try:
@@ -100,8 +122,6 @@ def rename_noreplace(source: Path, target: Path, *, owner_run_id: str | None = N
                 raise NativeBuildError("OUTPUT_OWNER_MARKER_INVALID", "staging output owner marker does not match")
         except OSError as exc:
             raise NativeBuildError("OUTPUT_OWNER_MARKER_INVALID", "staging output owner marker is unavailable") from exc
-    if target.exists() or target.is_symlink():
-        raise NativeBuildError("OUTPUT_ALREADY_EXISTS", "final output path already exists")
     libc_renameat2 = _libc_renameat2()
     parent_fd: int | None = None
     try:
@@ -110,7 +130,23 @@ def rename_noreplace(source: Path, target: Path, *, owner_run_id: str | None = N
             parent_fd = os.open(str(source.parent), flags)
         except OSError as exc:
             raise NativeBuildError("OUTPUT_PARENT_UNAVAILABLE", "unable to open output parent directory") from exc
-        source_info = os.lstat(source)
+        parent_info = os.fstat(parent_fd)
+        if stat.S_ISLNK(parent_info.st_mode) or not stat.S_ISDIR(parent_info.st_mode):
+            raise NativeBuildError("OUTPUT_PARENT_UNAVAILABLE", "output parent is not a real directory")
+        try:
+            source_info = os.stat(source.name, dir_fd=parent_fd, follow_symlinks=False)
+        except OSError as exc:
+            raise NativeBuildError("OUTPUT_STAGE_UNSAFE", "staging output is unavailable") from exc
+        if stat.S_ISLNK(source_info.st_mode) or not stat.S_ISDIR(source_info.st_mode):
+            raise NativeBuildError("OUTPUT_STAGE_UNSAFE", "staging output is not a real directory")
+        try:
+            target_info = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            target_info = None
+        except OSError as exc:
+            raise NativeBuildError("OUTPUT_PATH_UNSAFE", "final output path could not be inspected") from exc
+        if target_info is not None:
+            raise NativeBuildError("OUTPUT_ALREADY_EXISTS", "final output path already exists")
         result = libc_renameat2(
             parent_fd,
             source.name.encode("utf-8"),
@@ -130,21 +166,45 @@ def rename_noreplace(source: Path, target: Path, *, owner_run_id: str | None = N
             if error_number in (errno.ELOOP, errno.EPERM):
                 raise NativeBuildError("OUTPUT_PATH_UNSAFE", "output path changed to an unsafe entry")
             raise NativeBuildError("OUTPUT_ATOMIC_RENAME_FAILED", "renameat2 no-replace publication failed")
+        after_parent = os.fstat(parent_fd)
+        if (after_parent.st_dev, after_parent.st_ino) != (parent_info.st_dev, parent_info.st_ino):
+            return PublicationResult(
+                "unknown",
+                source,
+                target,
+                NativeBuildError("OUTPUT_PUBLICATION_UNKNOWN", "output parent identity changed after publication"),
+            )
         try:
             os.fsync(parent_fd)
-        except OSError as exc:
-            raise NativeBuildError("OUTPUT_PARENT_FSYNC_FAILED", "published output parent could not be fsynced") from exc
+        except OSError:
+            return PublicationResult(
+                "published",
+                source,
+                target,
+                NativeBuildError("OUTPUT_PARENT_FSYNC_FAILED", "published output parent could not be fsynced"),
+            )
         try:
-            target_info = os.lstat(target)
-        except OSError as exc:
-            raise NativeBuildError("OUTPUT_PUBLICATION_UNKNOWN", "published output could not be rechecked") from exc
+            target_info = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False)
+        except OSError:
+            return PublicationResult(
+                "unknown",
+                source,
+                target,
+                NativeBuildError("OUTPUT_PUBLICATION_UNKNOWN", "published output could not be rechecked"),
+            )
         if (
             target_info.st_dev != source_info.st_dev
             or target_info.st_ino != source_info.st_ino
             or not stat.S_ISDIR(target_info.st_mode)
             or stat.S_ISLNK(target_info.st_mode)
         ):
-            raise NativeBuildError("OUTPUT_PUBLICATION_UNKNOWN", "published output identity could not be confirmed")
+            return PublicationResult(
+                "unknown",
+                source,
+                target,
+                NativeBuildError("OUTPUT_PUBLICATION_UNKNOWN", "published output identity could not be confirmed"),
+            )
+        return PublicationResult("published", source, target)
     finally:
         if parent_fd is not None:
             os.close(parent_fd)
@@ -166,17 +226,29 @@ class NativeFileLock(AbstractContextManager["NativeFileLock"]):
         ensure_no_symlink_path(self.path.parent, allow_missing_leaf=False)
         self.path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
         try:
-            if self.path.exists() or self.path.is_symlink():
+            path_was_created = False
+            try:
+                fd = os.open(
+                    self.path,
+                    os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                path_was_created = True
+            except FileExistsError:
+                fd = os.open(self.path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+            if not path_was_created:
                 info = os.lstat(self.path)
-                if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     raise NativeBuildError("LOCK_PATH_UNSAFE", "lock path is not a regular file")
-                if stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.getuid():
+                if stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != _effective_uid():
                     raise NativeBuildError("LOCK_PATH_UNSAFE", "existing lock has incorrect owner or mode")
-            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(self.path, flags, 0o600)
-            os.fchmod(fd, 0o600)
             info = os.fstat(fd)
-            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+            if (
+                info.st_uid != _effective_uid()
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_nlink != 1
+                or (not path_was_created and os.lstat(self.path).st_ino != info.st_ino)
+            ):
                 os.close(fd)
                 raise NativeBuildError("LOCK_PATH_UNSAFE", "lock owner or mode is not exact")
             operation = fcntl.LOCK_EX
@@ -213,16 +285,36 @@ def write_owner_marker(directory: Path, run_id: str) -> Path:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
+        marker.chmod(0o600)
     except FileExistsError as exc:
         raise NativeBuildError("OUTPUT_OWNER_MARKER_COLLISION", "run owner marker already exists") from exc
     except OSError as exc:
         raise NativeBuildError("OUTPUT_OWNER_MARKER_FAILED", "unable to create run owner marker") from exc
+    if sys.platform.startswith("linux"):
+        fd: int | None = None
+        try:
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            os.fsync(fd)
+        except OSError as exc:
+            raise NativeBuildError("OUTPUT_OWNER_MARKER_FAILED", "owner marker directory could not be fsynced") from exc
+        finally:
+            if fd is not None:
+                os.close(fd)
     return marker
 
 
 def verify_owner_marker(directory: Path, run_id: str) -> Path:
     marker = directory / ".native-build-owner"
     try:
+        info = marker.lstat()
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or (sys.platform.startswith("linux") and stat.S_IMODE(info.st_mode) != 0o600)
+            or (sys.platform.startswith("linux") and info.st_uid != _effective_uid())
+        ):
+            raise NativeBuildError("OUTPUT_OWNER_MARKER_INVALID", "owner marker identity is not exact")
         payload = marker.read_bytes()
     except OSError as exc:
         raise NativeBuildError("OUTPUT_OWNER_MARKER_INVALID", "run owner marker is unavailable") from exc

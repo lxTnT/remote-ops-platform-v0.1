@@ -40,6 +40,13 @@ PUBLIC_ERROR_MESSAGES = {
     "OUTPUT_ATOMIC_NOREPLACE_UNAVAILABLE": "atomic no-replace publication is unavailable",
     "RESUME_INPUT_CHANGED": "resume inputs differ from the original run",
     "RESUME_UNKNOWN": "unknown run state cannot be retried automatically",
+    "UNEXPECTED_ERROR": "native build operation failed safely; state requires review",
+    "INTERRUPTED": "native build was interrupted; state requires review",
+    "LEGACY_REFERENCE_REQUIRED": "approved legacy reference input is required",
+    "LEGACY_REFERENCE_INVALID": "approved legacy reference input is invalid",
+    "LEGACY_REFERENCE_HASH_MISMATCH": "approved legacy reference hash differs",
+    "LEGACY_REFERENCE_CHANGED": "approved legacy reference changed while it was read",
+    "MAVEN_CACHE_MISSING": "fixed Maven cache volume is unavailable",
 }
 
 
@@ -63,6 +70,8 @@ class BuildRequest:
     repository: Path
     plan: bool = False
     resume_run: str | None = None
+    legacy_reference: Path | None = None
+    legacy_reference_sha256: str | None = None
 
     @property
     def api_target(self) -> str:
@@ -82,6 +91,8 @@ class BuildRequest:
         value["repository"] = str(self.repository)
         value.pop("plan", None)
         value.pop("resume_run", None)
+        if value.get("legacy_reference") is not None:
+            value["legacy_reference"] = str(value["legacy_reference"])
         return value
 
 
@@ -176,6 +187,29 @@ def validate_request(
             )
         if not commit_exists(request.repository, request.source_commit):
             raise NativeBuildError("SOURCE_COMMIT_UNKNOWN", "source commit is not present in the repository")
+    if request.legacy_reference is not None:
+        if not request.legacy_reference.is_absolute():
+            raise NativeBuildError(
+                "LEGACY_REFERENCE_INVALID",
+                "legacy reference path must be absolute",
+            )
+        if request.legacy_reference.is_symlink() or not request.legacy_reference.is_file():
+            raise NativeBuildError(
+                "LEGACY_REFERENCE_INVALID",
+                "legacy reference must be a regular file",
+            )
+    if request.legacy_reference_sha256 is not None and not re.fullmatch(
+        r"[0-9a-f]{64}", request.legacy_reference_sha256
+    ):
+        raise NativeBuildError(
+            "LEGACY_REFERENCE_INVALID",
+            "legacy reference SHA-256 must be lowercase hexadecimal",
+        )
+    if not request.plan and (request.legacy_reference is None or request.legacy_reference_sha256 is None):
+        raise NativeBuildError(
+            "LEGACY_REFERENCE_REQUIRED",
+            "legacy reference path and expected SHA-256 are required for execution",
+        )
     if request.resume_run is not None and not RUN_ID.fullmatch(request.resume_run):
         raise NativeBuildError("RESUME_RUN_INVALID", "resume run must be a lowercase UUID hex string")
     return request
@@ -245,4 +279,6 @@ def serialize_error(error: BaseException) -> dict[str, str]:
             "message": public_error_message(error.code),
             **({"phase": error.phase} if error.phase else {}),
         }
+    if isinstance(error, KeyboardInterrupt):
+        return {"code": "INTERRUPTED", "message": public_error_message("INTERRUPTED")}
     return {"code": "UNEXPECTED_ERROR", "message": public_error_message("UNEXPECTED_ERROR")}

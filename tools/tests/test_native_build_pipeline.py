@@ -27,7 +27,10 @@ from native_build.receipt import ReceiptJournal  # noqa: E402
 
 
 class StrictArchiveDocker:
+    _last_instance: "StrictArchiveDocker | None" = None
+
     def __init__(self, root: Path, *, tagged_custom: bool = False, drift_official: bool = False) -> None:
+        StrictArchiveDocker._last_instance = self
         self.root = root
         self.tagged_custom = tagged_custom
         self.drift_official = drift_official
@@ -38,7 +41,18 @@ class StrictArchiveDocker:
             "remote-ops/frontend": "sha256:" + "3" * 64,
             **{image: "sha256:" + format(index + 10, "x") * 64 for index, image in enumerate(OFFICIAL_IMAGES)},
         }
+        self.planned: dict[str, dict[str, object]] = {}
         self._observed: dict[str, int] = {}
+
+    def prepare_planned(self) -> None:
+        for index, image in enumerate(self.ids):
+            output = self.root / f".planned-{index}.tar"
+            archive_image = image if image in OFFICIAL_IMAGES else f"{image}:candidate-1"
+            self._write_archive(output, archive_image, custom=image.startswith("remote-ops/"))
+            planned = self.planned.pop(archive_image)
+            self.planned[image] = planned
+            self.ids[image] = str(planned["Id"])
+            output.unlink(missing_ok=True)
 
     def _key(self, reference: str) -> str:
         if reference.startswith("sha256:"):
@@ -81,6 +95,7 @@ class StrictArchiveDocker:
             separators=(",", ":"),
         ).encode()
         descriptor_digest = add_blob(image_manifest)
+        self.planned[image] = {"Id": descriptor_digest, "Architecture": "amd64", "Os": "linux"}
         repository, tag = image.rsplit(":", 1)
         annotations = (
             {}
@@ -112,23 +127,36 @@ class StrictArchiveDocker:
                 stream.addfile(info, io.BytesIO(payload))
 
 
-def stage_results() -> dict[str, dict[str, object]]:
+def stage_results(docker: StrictArchiveDocker | None = None) -> dict[str, dict[str, object]]:
+    docker = docker or StrictArchiveDocker._last_instance
+    if docker is None:
+        raise AssertionError("stage fixture requires a StrictArchiveDocker instance")
+    docker.prepare_planned()
     return {
         component: {
-            "image_id": "sha256:" + str(index) * 64,
+            "image_id": docker.ids[f"remote-ops/{component}"],
             "tag_suffix": "candidate-1",
             "build_mode": "offline-rebase" if component != "frontend" else "offline",
             "baseline_image_id": "",
             "baseline_original_revision": "",
             "baseline_reference": "",
             "stage_tag": f"remote-ops/{component}:native-stage-1",
+            "inspect": docker.planned[f"remote-ops/{component}"],
         }
         for component, index in (("api", 1), ("gateway", 2), ("frontend", 3))
     }
 
 
 def official_results(docker: StrictArchiveDocker) -> dict[str, dict[str, str]]:
-    return {image: {"image_id": docker.ids[image], "repo_digest": f"docker.io/{image}@sha256:" + "a" * 64, "platform": "linux/amd64"} for image in OFFICIAL_IMAGES}
+    return {
+        image: {
+            "image_id": docker.ids[image],
+            "repo_digest": f"docker.io/{image}@sha256:" + "a" * 64,
+            "platform": "linux/amd64",
+            "inspect": docker.planned[image],
+        }
+        for image in OFFICIAL_IMAGES
+    }
 
 
 class NativeExportPipelineTests(unittest.TestCase):
@@ -139,11 +167,11 @@ class NativeExportPipelineTests(unittest.TestCase):
             repository = Path(__file__).parents[2]
             journal = ReceiptJournal(root / "journal.json", run_id="1" * 32, source_commit="a" * 40)
             output = root / "stage"
-            rows = export_archives(docker, repository, stage_results(), official_results(docker), output, "a" * 40, journal)
+            rows = export_archives(docker, repository, stage_results(docker), official_results(docker), output, "a" * 40, journal)
             self.assertEqual(len(rows), 8)
             self.assertEqual(
                 [reference for operation, reference in docker.calls if operation == "save"][:3],
-                ["sha256:" + "1" * 64, "sha256:" + "2" * 64, "sha256:" + "3" * 64],
+                [docker.ids["remote-ops/api"], docker.ids["remote-ops/gateway"], docker.ids["remote-ops/frontend"]],
             )
             for row in rows:
                 archive = output / str(row["archive"])
@@ -157,7 +185,7 @@ class NativeExportPipelineTests(unittest.TestCase):
             docker = StrictArchiveDocker(root, tagged_custom=True)
             journal = ReceiptJournal(root / "journal.json", run_id="2" * 32, source_commit="a" * 40)
             with self.assertRaises(NativeBuildError) as raised:
-                export_archives(docker, Path(__file__).parents[2], stage_results(), official_results(docker), root / "stage", "a" * 40, journal)
+                export_archives(docker, Path(__file__).parents[2], stage_results(docker), official_results(docker), root / "stage", "a" * 40, journal)
             self.assertEqual(raised.exception.code, "ARCHIVE_REWRITE_FAILED")
 
     def test_official_identity_drift_is_rejected_after_save_preflight(self) -> None:
@@ -166,7 +194,7 @@ class NativeExportPipelineTests(unittest.TestCase):
             docker = StrictArchiveDocker(root, drift_official=True)
             journal = ReceiptJournal(root / "journal.json", run_id="3" * 32, source_commit="a" * 40)
             with self.assertRaises(NativeBuildError) as raised:
-                export_archives(docker, Path(__file__).parents[2], stage_results(), official_results(docker), root / "stage", "a" * 40, journal)
+                export_archives(docker, Path(__file__).parents[2], stage_results(docker), official_results(docker), root / "stage", "a" * 40, journal)
             self.assertEqual(raised.exception.code, "IMAGE_INPUT_DRIFT")
 
     def test_partial_tag_publication_preserves_external_object_and_cleanup_pending(self) -> None:
@@ -215,6 +243,12 @@ class NativeExportPipelineTests(unittest.TestCase):
                 )
             self.assertIn("remote-ops/api:candidate-1", docker.tags)
             docker.tags["remote-ops/api:native-stage-4"] = "foreign"
+            journal.record_owned(
+                "image",
+                "remote-ops/api:native-stage-4",
+                image_id="sha256:" + "1" * 64,
+                component="api",
+            )
             failures = cleanup_stage_tags(
                 docker,
                 {"api": {"stage_tag": "remote-ops/api:native-stage-4", "image_id": "sha256:" + "1" * 64}, "gateway": {"stage_tag": "remote-ops/gateway:native-stage-4", "image_id": "sha256:" + "2" * 64}, "frontend": {"stage_tag": "remote-ops/frontend:native-stage-4", "image_id": "sha256:" + "3" * 64}},
@@ -270,11 +304,29 @@ class NativeExportPipelineTests(unittest.TestCase):
     def test_legacy_metadata_reference_is_required_and_exact(self) -> None:
         with TemporaryDirectory() as directory:
             context = Path(directory)
-            descriptor = context / "tools/artifact-inputs/native-build.json"
-            descriptor.parent.mkdir(parents=True)
-            descriptor.write_text(json.dumps({"legacy_reference": {"status": "PENDING_REFERENCE"}}), encoding="utf-8")
+            descriptor = context / "reference.json"
+            descriptor.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "source_commit": "a" * 40,
+                        "platform": "linux/amd64",
+                        "approval_id": "fixture-approval",
+                        "status": "PENDING_REFERENCE",
+                        "baseline_image_ids": {"api": "sha256:" + "1" * 64, "gateway": "sha256:" + "2" * 64},
+                        "reference_image_ids": {
+                            "api": "sha256:" + "3" * 64,
+                            "gateway": "sha256:" + "4" * 64,
+                            "frontend": "sha256:" + "5" * 64,
+                        },
+                        "components": {"api": {"/usr/local/bin/tool": {}}, "gateway": {"/usr/local/bin/tool": {}}, "frontend": {"/usr/local/bin/tool": {}}},
+                        "source_evidence_sha256": "f" * 64,
+                    }
+                ),
+                encoding="utf-8",
+            )
             with self.assertRaises(NativeBuildError) as raised:
-                load_legacy_reference(context, "a" * 40)
+                load_legacy_reference(descriptor, hashlib.sha256(descriptor.read_bytes()).hexdigest(), "a" * 40)
             self.assertEqual(raised.exception.code, "LEGACY_REFERENCE_MISSING")
 
             reference = {
@@ -292,12 +344,19 @@ class NativeExportPipelineTests(unittest.TestCase):
                 validate_legacy_metadata([{**rows[0], "sha256": "c" * 64}], reference)
             self.assertEqual(raised.exception.code, "LEGACY_METADATA_MISMATCH")
 
-    def test_complete_pipeline_runs_through_receipt_export_publish_with_strict_adapter(self) -> None:
+    def test_orchestration_fixture_runs_receipt_export_publish_with_strict_adapter(self) -> None:
+        """Exercise pipeline orchestration with bounded stage/rename seams.
+
+        Real source freezing, receipts, export validation, publication result
+        handling and resume checks remain in the call path; Maven/image stages
+        and the Linux-only rename primitive are explicit fixture seams.
+        """
         class PipelineDocker(StrictArchiveDocker):
             def __init__(self, root: Path, source_commit: str) -> None:
                 super().__init__(root)
                 self.source_commit = source_commit
                 self.tags: dict[str, str] = {}
+                self.prepare_planned()
                 self.ids.update({
                     "remote-ops/api:baseline": "sha256:" + "4" * 64,
                     "remote-ops/gateway:baseline": "sha256:" + "5" * 64,
@@ -328,11 +387,10 @@ class NativeExportPipelineTests(unittest.TestCase):
                     }
                 if reference in OFFICIAL_IMAGES:
                     return {
-                        "Id": image_id,
+                        **self.planned[reference],
                         "Architecture": "amd64",
                         "Os": "linux",
                         "RepoDigests": [f"docker.io/{reference}@sha256:" + "a" * 64],
-                        "Config": {"Labels": {}},
                     }
                 return {"Id": image_id, "Architecture": "amd64", "Os": "linux", "Config": {"Labels": {}}}
 
@@ -351,6 +409,35 @@ class NativeExportPipelineTests(unittest.TestCase):
             root = Path(directory)
             source_commit = subprocess.run(["git", "-C", str(Path(__file__).parents[2]), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
             docker = PipelineDocker(root, source_commit)
+            reference_path = root / "approved-reference.json"
+            reference_document = {
+                "schema_version": 1,
+                "source_commit": source_commit,
+                "platform": "linux/amd64",
+                "approval_id": "fixture-approval",
+                "status": "APPROVED",
+                "baseline_image_ids": {"api": "sha256:" + "4" * 64, "gateway": "sha256:" + "5" * 64},
+                "reference_image_ids": {
+                    "api": "sha256:" + "6" * 64,
+                    "gateway": "sha256:" + "7" * 64,
+                    "frontend": "sha256:" + "8" * 64,
+                },
+                "components": {
+                    component: {
+                        "/usr/local/bin/tool": {
+                            "kind": "file",
+                            "mode": 0o555,
+                            "uid": 0,
+                            "gid": 0,
+                            "sha256": "a" * 64,
+                        }
+                    }
+                    for component in ("api", "gateway", "frontend")
+                },
+                "source_evidence_sha256": "f" * 64,
+            }
+            reference_path.write_text(json.dumps(reference_document, sort_keys=True), encoding="utf-8")
+            reference_sha256 = hashlib.sha256(reference_path.read_bytes()).hexdigest()
             request = pipeline.BuildRequest(
                 source_commit=source_commit,
                 image_tag="candidate-1",
@@ -358,19 +445,29 @@ class NativeExportPipelineTests(unittest.TestCase):
                 api_baseline_image="remote-ops/api:baseline",
                 gateway_baseline_image="remote-ops/gateway:baseline",
                 repository=Path(__file__).parents[2],
+                legacy_reference=reference_path,
+                legacy_reference_sha256=reference_sha256,
             )
             jar_file = root / "fake.jar"
             jar_file.write_bytes(b"jar")
             legacy = LegacyReference(
+                path=reference_path,
+                approval_id="fixture-approval",
+                platform="linux/amd64",
                 source_commit=source_commit,
-                reference_image_ids={"api": "sha256:" + "4" * 64, "gateway": "sha256:" + "5" * 64},
-                components={"api": {"/usr/local/bin/tool": {"kind": "file", "mode": 0o555, "uid": 0, "gid": 0, "sha256": "a" * 64}}, "gateway": {"/usr/local/bin/tool": {"kind": "file", "mode": 0o555, "uid": 0, "gid": 0, "sha256": "a" * 64}}},
+                baseline_image_ids={"api": "sha256:" + "4" * 64, "gateway": "sha256:" + "5" * 64},
+                reference_image_ids={"api": "sha256:" + "6" * 64, "gateway": "sha256:" + "7" * 64, "frontend": "sha256:" + "8" * 64},
+                components=reference_document["components"],
+                source_evidence_sha256="f" * 64,
                 descriptor_sha256="f" * 64,
             )
 
             def fake_jar(self, production_root, commit, run_id):
-                del production_root, commit, run_id
-                result = {"path": str(jar_file), "sha256": hashlib.sha256(jar_file.read_bytes()).hexdigest(), "surefire_tests": 125, "surefire_skipped": 0, "reports": 1}
+                del commit, run_id
+                output = production_root / "target" / "remote-ops-guacamole-extension-0.1.0.jar"
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.write_bytes(jar_file.read_bytes())
+                result = {"path": str(output), "sha256": hashlib.sha256(output.read_bytes()).hexdigest(), "surefire_tests": 125, "surefire_skipped": 0, "reports": 1}
                 self.journal.record_artifact(kind="jar", **result)
                 return result
 
@@ -379,21 +476,31 @@ class NativeExportPipelineTests(unittest.TestCase):
                 image_id = {"api": "sha256:" + "1" * 64, "gateway": "sha256:" + "2" * 64}[component]
                 docker.ids[f"remote-ops/{component}"] = image_id
                 docker.tags[stage_tag] = image_id
-                return {"component": component, "image": f"remote-ops/{component}", "stage_tag": stage_tag, "image_id": image_id, "platform": "linux/amd64", "source_commit": source_commit, "build_mode": "offline-rebase", "baseline_image_id": "", "baseline_original_revision": "", "baseline_reference": ""}
+                self.journal.record_owned("image", stage_tag, image_id=image_id, component=component)
+                preview = root / f"preview-{component}.tar"
+                docker._write_archive(preview, f"remote-ops/{component}:candidate-1", custom=True)
+                inspect = docker.planned[f"remote-ops/{component}:candidate-1"]
+                preview.unlink(missing_ok=True)
+                return {"component": component, "image": f"remote-ops/{component}", "stage_tag": stage_tag, "image_id": image_id, "platform": "linux/amd64", "source_commit": source_commit, "build_mode": "offline-rebase", "baseline_image_id": "", "baseline_original_revision": "", "baseline_reference": "", "inspect": inspect}
 
             def fake_frontend(self, context, stage_tag):
                 del context
                 image_id = "sha256:" + "3" * 64
                 docker.ids["remote-ops/frontend"] = image_id
                 docker.tags[stage_tag] = image_id
-                return {"component": "frontend", "image": "remote-ops/frontend", "stage_tag": stage_tag, "image_id": image_id, "platform": "linux/amd64", "source_commit": source_commit, "build_mode": "offline"}
+                self.journal.record_owned("image", stage_tag, image_id=image_id, component="frontend")
+                preview = root / "preview-frontend.tar"
+                docker._write_archive(preview, "remote-ops/frontend:candidate-1", custom=True)
+                inspect = docker.planned["remote-ops/frontend:candidate-1"]
+                preview.unlink(missing_ok=True)
+                return {"component": "frontend", "image": "remote-ops/frontend", "stage_tag": stage_tag, "image_id": image_id, "platform": "linux/amd64", "source_commit": source_commit, "build_mode": "online", "inspect": inspect}
 
             def move_noreplace(source: Path, target: Path, *, owner_run_id: str) -> None:
                 del owner_run_id
                 source.rename(target)
 
             builder = NativeCandidateBuilder(request, docker=docker)
-            with patch.object(pipeline, "prepare_rebase_context", return_value=object()), patch.object(pipeline, "load_legacy_reference", return_value=legacy), patch.object(pipeline.MavenBuilder, "build", fake_jar), patch.object(pipeline.RebasedImageBuilder, "build_component", fake_component), patch.object(pipeline.FrontendImageBuilder, "build", fake_frontend), patch.object(pipeline.NativeCandidateBuilder, "_toolchain_snapshot", return_value={"python": "3.14", "docker_server": "29.7.2", "node": "MISSING", "npm": "MISSING"}), patch.object(pipeline, "rename_noreplace", move_noreplace):
+            with patch.object(pipeline, "prepare_rebase_context", return_value=object()), patch.object(pipeline, "load_legacy_reference", return_value=legacy), patch.object(pipeline, "resolve_frontend_toolchain", return_value={"node": "fixture-node", "npm": "fixture-npm"}), patch.object(pipeline.MavenBuilder, "build", fake_jar), patch.object(pipeline.RebasedImageBuilder, "build_component", fake_component), patch.object(pipeline.FrontendImageBuilder, "build", fake_frontend), patch.object(pipeline.NativeCandidateBuilder, "_toolchain_snapshot", return_value={"python": "3.14", "docker_server": "29.7.2", "node": "MISSING", "npm": "MISSING"}), patch.object(pipeline, "rename_noreplace", move_noreplace), patch.object(pipeline, "verify_owner_marker", side_effect=lambda directory, run_id: directory / ".native-build-owner"):
                 result = builder.execute()
             self.assertEqual(result["status"], "COMPLETE")
             self.assertTrue((request.output_directory / "result.json").is_file())
@@ -407,16 +514,18 @@ class NativeExportPipelineTests(unittest.TestCase):
                 api_baseline_image="remote-ops/api:baseline",
                 gateway_baseline_image="remote-ops/gateway:baseline",
                 repository=Path(__file__).parents[2],
+                legacy_reference=reference_path,
+                legacy_reference_sha256=reference_sha256,
                 resume_run=builder.run_id,
             )
             resumed = NativeCandidateBuilder(resumed_request, docker=docker)
-            with patch.object(pipeline.NativeCandidateBuilder, "_toolchain_snapshot", return_value={"python": "3.14", "docker_server": "29.7.2", "node": "MISSING", "npm": "MISSING"}), patch.object(pipeline.MavenBuilder, "build", side_effect=AssertionError("resume rebuilt JAR")), patch.object(pipeline.RebasedImageBuilder, "build_component", side_effect=AssertionError("resume rebuilt image")), patch.object(pipeline.FrontendImageBuilder, "build", side_effect=AssertionError("resume rebuilt frontend")):
+            with patch.object(pipeline, "load_legacy_reference", return_value=legacy), patch.object(pipeline.NativeCandidateBuilder, "_toolchain_snapshot", return_value={"python": "3.14", "docker_server": "29.7.2", "node": "MISSING", "npm": "MISSING"}), patch.object(pipeline.MavenBuilder, "build", side_effect=AssertionError("resume rebuilt JAR")), patch.object(pipeline.RebasedImageBuilder, "build_component", side_effect=AssertionError("resume rebuilt image")), patch.object(pipeline.FrontendImageBuilder, "build", side_effect=AssertionError("resume rebuilt frontend")):
                 resumed_result = resumed.execute()
             self.assertEqual(resumed_result["status"], "COMPLETE")
             archive = next(request.output_directory.glob("remote-ops_api_*.tar"))
             archive.write_bytes(b"tampered")
             changed = NativeCandidateBuilder(resumed_request, docker=docker)
-            with patch.object(pipeline.NativeCandidateBuilder, "_toolchain_snapshot", return_value={"python": "3.14", "docker_server": "29.7.2", "node": "MISSING", "npm": "MISSING"}):
+            with patch.object(pipeline, "load_legacy_reference", return_value=legacy), patch.object(pipeline.NativeCandidateBuilder, "_toolchain_snapshot", return_value={"python": "3.14", "docker_server": "29.7.2", "node": "MISSING", "npm": "MISSING"}):
                 with self.assertRaises(NativeBuildError) as raised:
                     changed.execute()
             self.assertEqual(raised.exception.code, "RESUME_OUTPUT_CHANGED")

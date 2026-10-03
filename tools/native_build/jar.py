@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import json
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -180,33 +181,46 @@ class MavenBuilder:
             "test",
             "package",
         )
-        container_id = self.docker.container_create(arguments)
-        self.journal.record_owned("container", container_id, name=name, phase="JAR")
-        unknown = False
-        try:
-            self.docker.container_start(container_id)
-            exit_code = self.docker.container_wait(container_id)
-            inspect = self.docker.container_inspect(container_id)
-            self.journal.record_owned(
-                "container-result",
-                container_id,
-                exit_code=exit_code,
-                status=(inspect.get("State") or {}).get("Status") if isinstance(inspect.get("State"), dict) else None,
-            )
-            if exit_code != 0:
+        run_owned = getattr(self.docker, "run_owned", None)
+        if callable(run_owned):
+            result = run_owned(arguments, purpose="MAVEN_JAR", timeout=1800)
+            if result.returncode != 0:
                 raise NativeBuildError("JAR_BUILD_FAILED", "Maven production build failed", phase="JAR")
-            jar_path = production_root / "target" / "remote-ops-guacamole-extension-0.1.0.jar"
-            result = validate_production_jar(jar_path, source_commit, production_root)
-            result.update({"image": image, "image_id": image_id})
-            self.journal.record_artifact(kind="jar", **result)
-            return result
-        except NativeBuildError as exc:
-            unknown = exc.code in {"COMMAND_TIMEOUT", "CONTAINER_WAIT_INVALID", "DOCKER_JSON_INVALID"}
-            if unknown:
-                self.journal.record_phase("JAR", "UNKNOWN", primary_failure=serialize_error(exc))
-            raise
-        finally:
-            if not unknown:
-                cleanup = self.docker.container_remove(container_id, force=True, check=False)
-                if cleanup.returncode != 0:
-                    raise NativeBuildError("JAR_CONTAINER_CLEANUP_FAILED", "Maven container cleanup failed", phase="JAR")
+        else:
+            container_id = self.docker.container_create(arguments)
+            self.journal.record_owned("container", container_id, name=name, phase="JAR")
+            unknown = False
+            try:
+                self.docker.container_start(container_id)
+                exit_code = self.docker.container_wait(container_id)
+                inspect = self.docker.container_inspect(container_id)
+                self.journal.record_owned(
+                    "container-result",
+                    container_id,
+                    exit_code=exit_code,
+                    status=(inspect.get("State") or {}).get("Status") if isinstance(inspect.get("State"), dict) else None,
+                )
+                if exit_code != 0:
+                    raise NativeBuildError("JAR_BUILD_FAILED", "Maven production build failed", phase="JAR")
+            except NativeBuildError as exc:
+                unknown = exc.code in {"COMMAND_TIMEOUT", "CONTAINER_WAIT_INVALID", "DOCKER_JSON_INVALID"}
+                if unknown:
+                    self.journal.record_phase("JAR", "UNKNOWN", primary_failure=serialize_error(exc))
+                raise
+            finally:
+                if not unknown:
+                    cleanup = self.docker.container_remove(container_id, force=True, check=False)
+                    if cleanup.returncode != 0:
+                        raise NativeBuildError("JAR_CONTAINER_CLEANUP_FAILED", "Maven container cleanup failed", phase="JAR")
+        jar_path = production_root / "target" / "remote-ops-guacamole-extension-0.1.0.jar"
+        result = validate_production_jar(jar_path, source_commit, production_root)
+        validation_path = jar_path.parent / "validation.json"
+        validation_path.write_text(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+        validation_path.chmod(0o644)
+        sha_path = jar_path.parent / "JAR.sha256"
+        sha_path.write_text(f"{result['sha256']}  {jar_path.name}\n", encoding="ascii")
+        sha_path.chmod(0o644)
+        result.update({"validation_path": str(validation_path), "jar_sha256_path": str(sha_path)})
+        result.update({"image": image, "image_id": image_id})
+        self.journal.record_artifact(kind="jar", **result)
+        return result

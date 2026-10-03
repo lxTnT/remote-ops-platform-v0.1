@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import stat
+import sys
 import tempfile
 import time
 from collections import OrderedDict
@@ -58,8 +60,15 @@ class ReceiptJournal:
 
     @classmethod
     def load(cls, path: Path) -> "ReceiptJournal":
+        if not path.is_absolute() or path.is_symlink():
+            raise NativeBuildError("RESUME_JOURNAL_INVALID", "resume journal path is not an owned absolute file")
         try:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise NativeBuildError("RESUME_JOURNAL_INVALID", "resume journal is not a regular file")
             document = json.loads(path.read_text(encoding="utf-8"))
+        except NativeBuildError:
+            raise
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise NativeBuildError("RESUME_JOURNAL_INVALID", "resume journal is unreadable") from exc
         if not isinstance(document, dict):
@@ -81,7 +90,32 @@ class ReceiptJournal:
             raise NativeBuildError("RECEIPT_PHASE_INVALID", f"unknown phase: {phase}")
         if state not in STATES:
             raise NativeBuildError("RECEIPT_STATE_INVALID", f"unknown phase state: {state}")
-        row = {"state": state, **values, "updated_at": time.time()}
+        previous = self.data.setdefault("phase_results", {}).get(phase)
+        previous_state = str(previous.get("state")) if isinstance(previous, dict) else None
+        # UNKNOWN is an evidence state.  No outer cleanup or exception path may
+        # turn it into FAILED/COMPLETE and make an unreviewed side effect look
+        # safely retryable.
+        if previous_state == "UNKNOWN" and state != "UNKNOWN":
+            row = dict(previous)
+            row.setdefault("supplemental", []).append(dict(values))
+            row["updated_at"] = time.time()
+            self.data["phase_results"][phase] = row
+            self._recompute_status()
+            self.write()
+            return
+        now = time.time()
+        row = {"state": state, **values}
+        if state == "RUNNING":
+            row["start"] = now
+        elif previous_state == "RUNNING" and isinstance(previous, dict):
+            row.setdefault("start", previous.get("start", now))
+            row["end"] = now
+            row["elapsed"] = max(0.0, now - float(row["start"]))
+        elif state in {"COMPLETE", "FAILED", "UNKNOWN", "SKIPPED", "BUILT_WITH_CLEANUP_PENDING"}:
+            row.setdefault("start", now)
+            row["end"] = now
+            row["elapsed"] = 0.0
+        row["updated_at"] = now
         self.data.setdefault("phase_results", {})[phase] = row
         if state in {"FAILED", "UNKNOWN"} and values.get("primary_failure"):
             self.data["primary_failure"] = values["primary_failure"]
@@ -102,6 +136,9 @@ class ReceiptJournal:
         self.write()
 
     def set_cleanup(self, state: str, *, failures: list[str] | None = None) -> None:
+        previous = str(self.data.get("cleanup_state", "NOT_STARTED"))
+        if previous == "COMPLETE" and state != "COMPLETE":
+            return
         self.data["cleanup_state"] = state
         if failures:
             self.data["cleanup_failures"] = list(failures)
@@ -142,7 +179,11 @@ class ReceiptJournal:
             raise NativeBuildError("RESUME_INPUT_CHANGED", "resume inputs differ from the original run")
         if self.data.get("input_snapshot") != dict(input_snapshot):
             raise NativeBuildError("RESUME_INPUT_CHANGED", "resume input snapshot differs from the original run")
-        if self.status == "UNKNOWN":
+        if self.status == "UNKNOWN" and not (
+            self.data.get("publication_state") in {"published", "unknown"}
+            and isinstance(self.data.get("phase_results", {}).get("PUBLISH"), dict)
+            and self.data["phase_results"]["PUBLISH"].get("state") == "UNKNOWN"
+        ):
             raise NativeBuildError("RESUME_UNKNOWN", "unknown run state cannot be retried blindly")
 
     def phase_complete(self, phase: str) -> bool:
@@ -163,6 +204,7 @@ class ReceiptJournal:
                 os.fsync(stream.fileno())
             os.replace(temporary, self.path)
             temporary = None
+            _fsync_parent(self.path.parent)
         except OSError as exc:
             raise NativeBuildError("RECEIPT_WRITE_FAILED", "unable to atomically update native build journal") from exc
         finally:
@@ -182,9 +224,27 @@ class ReceiptJournal:
                 os.fsync(stream.fileno())
             os.replace(temporary, result_path)
             temporary = None
+            _fsync_parent(output_directory)
             return result_path
         except OSError as exc:
             raise NativeBuildError("RESULT_WRITE_FAILED", "unable to write final result receipt") from exc
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
+
+
+def _fsync_parent(path: Path) -> None:
+    """Persist a journal/result directory on Linux without weakening Windows tests."""
+
+    if not sys.platform.startswith("linux"):
+        return
+    flags = getattr(os, "O_RDONLY", 0) | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd: int | None = None
+    try:
+        fd = os.open(path, flags)
+        os.fsync(fd)
+    except OSError as exc:
+        raise NativeBuildError("RECEIPT_PARENT_FSYNC_FAILED", "receipt parent directory could not be fsynced") from exc
+    finally:
+        if fd is not None:
+            os.close(fd)

@@ -3,12 +3,13 @@ from __future__ import annotations
 import hashlib
 import os
 import json
+import shutil
 import stat
 import subprocess
 import tarfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from .contracts import NativeBuildError, canonical_json, safe_relative_path, sha256_file
 
@@ -21,13 +22,22 @@ class FrozenSource:
     source_commit: str
     source_digest: str
     archive_digest: str
+    tracked_files: tuple[str, ...] = ()
 
 
 def _owner_marker(root: Path) -> Path:
     return root / ".native-source-owner.json"
 
 
-def _write_owner_marker(root: Path, *, run_id: str, source_commit: str, source_digest: str, archive_digest: str) -> None:
+def _write_owner_marker(
+    root: Path,
+    *,
+    run_id: str,
+    source_commit: str,
+    source_digest: str,
+    archive_digest: str,
+    tracked_files: tuple[str, ...],
+) -> None:
     marker = _owner_marker(root)
     payload = {
         "schema_version": 1,
@@ -36,6 +46,7 @@ def _write_owner_marker(root: Path, *, run_id: str, source_commit: str, source_d
         "source_commit": source_commit,
         "source_digest": source_digest,
         "archive_digest": archive_digest,
+        "tracked_files": list(tracked_files),
     }
     try:
         with marker.open("xb") as stream:
@@ -89,17 +100,46 @@ def _extract_git_archive(archive: Path, context: Path) -> None:
         raise NativeBuildError("SOURCE_ARCHIVE_INVALID", "unable to safely expand the frozen Git archive") from exc
 
 
-def _source_tree_digest(context: Path) -> str:
-    digest = hashlib.sha256()
-    files: list[Path] = []
+_GENERATED_ROOTS = frozenset(
+    {
+        "target",
+        "node_modules",
+        "dist",
+        ".native-build",
+        "wheels",
+        "__pycache__",
+        ".pytest_cache",
+    }
+)
+
+
+def _is_generated_relative(relative: str) -> bool:
+    parts = relative.replace("\\", "/").split("/")
+    return any(part in _GENERATED_ROOTS for part in parts)
+
+
+def _tracked_file_paths(context: Path) -> tuple[str, ...]:
+    paths: list[str] = []
     for path in context.rglob("*"):
         if path.is_symlink():
             raise NativeBuildError("SOURCE_ARCHIVE_UNSAFE", "frozen source contains a symlink")
         if path.is_file():
-            files.append(path)
-    for path in sorted(files, key=lambda item: item.relative_to(context).as_posix()):
-        relative = path.relative_to(context).as_posix()
-        mode = stat.S_IMODE(path.stat().st_mode)
+            paths.append(path.relative_to(context).as_posix())
+    return tuple(sorted(paths))
+
+
+def _source_tree_digest(context: Path, tracked_files: Iterable[str] | None = None) -> str:
+    digest = hashlib.sha256()
+    paths = tuple(tracked_files) if tracked_files is not None else _tracked_file_paths(context)
+    for relative in sorted(paths):
+        try:
+            path = context.joinpath(*relative.split("/"))
+            info = path.lstat()
+        except OSError as exc:
+            raise NativeBuildError("RESUME_SOURCE_CHANGED", "frozen source file is unavailable") from exc
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise NativeBuildError("RESUME_SOURCE_CHANGED", "frozen source file changed type")
+        mode = stat.S_IMODE(info.st_mode)
         digest.update(relative.encode("utf-8"))
         digest.update(b"\0")
         digest.update(f"{mode:04o}".encode("ascii"))
@@ -137,7 +177,8 @@ def freeze_source(repository: Path, source_commit: str, run_root: Path, run_id: 
     if result.returncode != 0 or not archive.is_file():
         raise NativeBuildError("SOURCE_ARCHIVE_FAILED", "git archive did not produce a source archive")
     _extract_git_archive(archive, context)
-    digest = _source_tree_digest(context)
+    tracked_files = _tracked_file_paths(context)
+    digest = _source_tree_digest(context, tracked_files)
     archive_digest = sha256_file(archive)
     _write_owner_marker(
         context_root,
@@ -145,6 +186,7 @@ def freeze_source(repository: Path, source_commit: str, run_root: Path, run_id: 
         source_commit=source_commit,
         source_digest=digest,
         archive_digest=archive_digest,
+        tracked_files=tracked_files,
     )
     return FrozenSource(
         root=context_root,
@@ -153,6 +195,7 @@ def freeze_source(repository: Path, source_commit: str, run_root: Path, run_id: 
         source_commit=source_commit,
         source_digest=digest,
         archive_digest=archive_digest,
+        tracked_files=tracked_files,
     )
 
 
@@ -184,6 +227,9 @@ def verify_frozen_source(
         document = json.loads(marker.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise NativeBuildError("RESUME_SOURCE_INVALID", "frozen source owner marker is unreadable") from exc
+    tracked_files = tuple(document.get("tracked_files", ())) if isinstance(document, dict) else ()
+    if not tracked_files or any(not isinstance(value, str) or not value for value in tracked_files):
+        raise NativeBuildError("RESUME_SOURCE_INVALID", "frozen source owner marker lacks tracked file identity")
     expected = {
         "schema_version": 1,
         "run_id": run_id,
@@ -191,10 +237,20 @@ def verify_frozen_source(
         "source_commit": source_commit,
         "source_digest": source_digest,
         "archive_digest": archive_digest,
+        "tracked_files": list(tracked_files),
     }
     if document != expected:
         raise NativeBuildError("RESUME_SOURCE_INVALID", "frozen source owner marker does not match the run receipt")
-    if _source_tree_digest(context) != source_digest or sha256_file(archive) != archive_digest:
+    tracked_set = set(tracked_files)
+    for path in context.rglob("*"):
+        relative = path.relative_to(context).as_posix()
+        if path.is_symlink():
+            if relative in tracked_set or not _is_generated_relative(relative):
+                raise NativeBuildError("RESUME_SOURCE_CHANGED", "frozen source contains an unexpected symlink")
+            continue
+        if path.is_file() and relative not in tracked_set and not _is_generated_relative(relative):
+            raise NativeBuildError("RESUME_SOURCE_CHANGED", "frozen source contains an unexpected file")
+    if _source_tree_digest(context, tracked_files) != source_digest or sha256_file(archive) != archive_digest:
         raise NativeBuildError("RESUME_SOURCE_CHANGED", "frozen source bytes differ from the run receipt")
     return FrozenSource(
         root=root,
@@ -203,7 +259,30 @@ def verify_frozen_source(
         source_commit=source_commit,
         source_digest=source_digest,
         archive_digest=archive_digest,
+        tracked_files=tracked_files,
     )
+
+
+def create_build_attempt(frozen: FrozenSource, run_root: Path, name: str) -> Path:
+    """Copy frozen source into an owned per-stage build attempt directory.
+
+    Build tools are allowed to write their normal outputs below this copy.  The
+    frozen Git archive and its tracked digest remain untouched for resume.
+    """
+
+    if not name or any(part in {"", ".", ".."} for part in name.replace("\\", "/").split("/")):
+        raise NativeBuildError("BUILD_ATTEMPT_INVALID", "build attempt name is unsafe")
+    attempts = run_root / "attempts"
+    attempts.mkdir(mode=0o700, parents=True, exist_ok=True)
+    destination = attempts / name
+    if destination.exists() or destination.is_symlink():
+        raise NativeBuildError("BUILD_ATTEMPT_COLLISION", "build attempt directory already exists")
+    try:
+        shutil.copytree(frozen.context, destination, symlinks=False)
+    except OSError as exc:
+        raise NativeBuildError("BUILD_ATTEMPT_COPY_FAILED", "unable to create the build attempt copy") from exc
+    destination.chmod(0o700)
+    return destination
 
 
 def _controlled_files(component_root: Path) -> dict[str, str]:

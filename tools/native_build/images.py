@@ -16,7 +16,6 @@ from typing import Any, Iterable, Mapping
 from .contracts import (
     OFFICIAL_IMAGES,
     NativeBuildError,
-    canonical_json,
     require_full_image_id,
     serialize_error,
     sha256_file,
@@ -36,9 +35,14 @@ class Baseline:
 
 @dataclass(frozen=True)
 class LegacyReference:
+    path: Path
+    approval_id: str
+    platform: str
     source_commit: str
+    baseline_image_ids: Mapping[str, str]
     reference_image_ids: Mapping[str, str]
     components: Mapping[str, Mapping[str, Mapping[str, Any]]]
+    source_evidence_sha256: str
     descriptor_sha256: str
 
 
@@ -180,9 +184,8 @@ def prepare_rebase_context(
         (api_baseline, "api", "backend"),
         (gateway_baseline, "gateway", "gateway"),
     ):
-        docker.container_run(
+        wheel_result = docker.run_owned(
             (
-                "--rm",
                 "--platform",
                 "linux/amd64",
                 "--network",
@@ -199,8 +202,12 @@ def prepare_rebase_context(
                 f"/src/{project}",
                 "--output-directory",
                 "/out",
-            )
+            ),
+            purpose=f"BUILD_WHEEL_{component.upper()}",
+            timeout=1800,
         )
+        if wheel_result.returncode != 0:
+            raise NativeBuildError("WHEEL_BUILD_FAILED", f"offline wheel build failed: {component}")
     wheels = {
         "api": _wheel_for(wheel_root, COMPONENTS["api"]["wheel_pattern"]),
         "gateway": _wheel_for(wheel_root, COMPONENTS["gateway"]["wheel_pattern"]),
@@ -276,9 +283,8 @@ def _metadata_probe_script(paths: Iterable[str]) -> str:
 
 
 def _verify_metadata(docker: DockerAdapter, image: str, expected: Mapping[str, tuple[str, int, int, int]]) -> list[dict[str, Any]]:
-    result = docker.container_run(
+    result = docker.run_owned(
         (
-            "--rm",
             "--platform",
             "linux/amd64",
             "--network",
@@ -288,8 +294,12 @@ def _verify_metadata(docker: DockerAdapter, image: str, expected: Mapping[str, t
             image,
             "-c",
             _metadata_probe_script(expected),
-        )
+        ),
+        purpose="VERIFY_IMAGE_METADATA",
+        timeout=600,
     )
+    if result.returncode != 0:
+        raise NativeBuildError("FINAL_PERMISSION_MISMATCH", "final metadata probe failed")
     try:
         rows = json.loads(result.stdout)
     except json.JSONDecodeError as exc:
@@ -300,25 +310,42 @@ def _verify_metadata(docker: DockerAdapter, image: str, expected: Mapping[str, t
     return rows
 
 
-def load_legacy_reference(context: Path, source_commit: str) -> LegacyReference:
-    descriptor = context / "tools/artifact-inputs/native-build.json"
+def load_legacy_reference(path: Path, expected_sha256: str, source_commit: str) -> LegacyReference:
+    descriptor = path
+    if not descriptor.is_absolute() or descriptor.is_symlink() or not descriptor.is_file():
+        raise NativeBuildError("LEGACY_REFERENCE_INVALID", "legacy reference must be an absolute regular file")
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise NativeBuildError("LEGACY_REFERENCE_INVALID", "legacy reference expected SHA-256 is malformed")
+    actual_sha256 = sha256_file(descriptor)
+    if actual_sha256 != expected_sha256:
+        raise NativeBuildError("LEGACY_REFERENCE_HASH_MISMATCH", "legacy reference SHA-256 differs from the fixed input")
     try:
         document = json.loads(descriptor.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise NativeBuildError("LEGACY_REFERENCE_MISSING", "approved legacy metadata descriptor is unavailable") from exc
-    reference = document.get("legacy_reference") if isinstance(document, dict) else None
-    if not isinstance(reference, dict) or reference.get("status") != "APPROVED":
+    if not isinstance(document, dict):
+        raise NativeBuildError("LEGACY_REFERENCE_INVALID", "legacy reference must be a JSON object")
+    allowed = {"schema_version", "source_commit", "platform", "approval_id", "status", "baseline_image_ids", "reference_image_ids", "components", "source_evidence_sha256"}
+    if set(document) - allowed:
+        raise NativeBuildError("LEGACY_REFERENCE_INVALID", "legacy reference contains an unsupported field")
+    if document.get("schema_version") != 1 or document.get("status") != "APPROVED" or not str(document.get("approval_id", "")):
         raise NativeBuildError("LEGACY_REFERENCE_MISSING", "approved same-commit legacy metadata is not recorded")
-    if reference.get("source_commit") != source_commit:
+    if document.get("platform") != "linux/amd64" or document.get("source_commit") != source_commit:
         raise NativeBuildError("LEGACY_REFERENCE_SOURCE_MISMATCH", "legacy metadata source commit differs")
-    image_ids = reference.get("reference_image_ids")
-    components = reference.get("components")
-    if not isinstance(image_ids, dict) or not isinstance(components, dict):
+    baseline_ids = document.get("baseline_image_ids")
+    image_ids = document.get("reference_image_ids")
+    components = document.get("components")
+    evidence_sha = str(document.get("source_evidence_sha256", "")).lower()
+    if not isinstance(baseline_ids, dict) or not isinstance(image_ids, dict) or not isinstance(components, dict) or not re.fullmatch(r"[0-9a-f]{64}", evidence_sha):
         raise NativeBuildError("LEGACY_REFERENCE_INVALID", "legacy metadata descriptor is incomplete")
+    checked_baselines: dict[str, str] = {}
     checked_ids: dict[str, str] = {}
     checked_components: dict[str, Mapping[str, Mapping[str, Any]]] = {}
-    for component in ("api", "gateway"):
+    for component in ("api", "gateway", "frontend"):
+        baseline_id = str(baseline_ids.get(component, "")).lower()
         image_id = str(image_ids.get(component, "")).lower()
+        if component != "frontend" and not re.fullmatch(r"sha256:[0-9a-f]{64}", baseline_id):
+            raise NativeBuildError("LEGACY_REFERENCE_INVALID", "legacy baseline image identity is malformed")
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
             raise NativeBuildError("LEGACY_REFERENCE_INVALID", "legacy reference image identity is malformed")
         files = components.get(component)
@@ -336,16 +363,29 @@ def load_legacy_reference(context: Path, source_commit: str) -> LegacyReference:
                 gid = int(metadata["gid"])
             except (KeyError, TypeError, ValueError) as exc:
                 raise NativeBuildError("LEGACY_REFERENCE_INVALID", "legacy metadata mode/owner is incomplete") from exc
-            if metadata["kind"] == "file" and not re.fullmatch(r"[0-9a-f]{64}", str(metadata.get("sha256", ""))):
+            byte_hash = metadata.get("sha256", metadata.get("bytes_sha256"))
+            semantic_hash = metadata.get("semantic_sha256")
+            if metadata["kind"] == "file" and byte_hash is None and semantic_hash is None:
                 raise NativeBuildError("LEGACY_REFERENCE_INVALID", "legacy verifier/source file hash is missing")
-            normalized[path] = {"kind": metadata["kind"], "mode": mode, "uid": uid, "gid": gid, "sha256": metadata.get("sha256")}
+            if byte_hash is not None and not re.fullmatch(r"[0-9a-f]{64}", str(byte_hash)):
+                raise NativeBuildError("LEGACY_REFERENCE_INVALID", "legacy verifier/source file hash is malformed")
+            if semantic_hash is not None and not re.fullmatch(r"[0-9a-f]{64}", str(semantic_hash)):
+                raise NativeBuildError("LEGACY_REFERENCE_INVALID", "legacy semantic file hash is malformed")
+            normalized[path] = {"kind": metadata["kind"], "mode": mode, "uid": uid, "gid": gid, "sha256": byte_hash, "semantic_sha256": semantic_hash}
         checked_ids[component] = image_id
         checked_components[component] = normalized
+        if baseline_id:
+            checked_baselines[component] = baseline_id
     return LegacyReference(
+        path=descriptor,
+        approval_id=str(document["approval_id"]),
+        platform="linux/amd64",
         source_commit=source_commit,
+        baseline_image_ids=checked_baselines,
         reference_image_ids=checked_ids,
         components=checked_components,
-        descriptor_sha256=sha256_file(descriptor),
+        source_evidence_sha256=evidence_sha,
+        descriptor_sha256=actual_sha256,
     )
 
 
@@ -358,7 +398,7 @@ def validate_legacy_metadata(rows: Iterable[Mapping[str, Any]], reference: Mappi
     validate_final_view(rows, expected)
     actual = {str(row.get("path")): row for row in rows}
     for path, metadata in reference.items():
-        if metadata["kind"] == "file" and actual[path].get("sha256") != metadata.get("sha256"):
+        if metadata["kind"] == "file" and metadata.get("sha256") is not None and actual[path].get("sha256") != metadata.get("sha256"):
             raise NativeBuildError("LEGACY_METADATA_MISMATCH", f"legacy file bytes differ: {path}")
 
 
@@ -386,6 +426,13 @@ def _assert_config_unchanged(before: Mapping[str, Any], after: Mapping[str, Any]
     for key, value in before_labels.items():
         if key not in allowed_labels and after_labels.get(key) != value:
             raise NativeBuildError("IMAGE_CONFIG_CHANGED", f"offline commit changed inherited label: {key}")
+    before_rootfs = before.get("RootFS")
+    after_rootfs = after.get("RootFS")
+    if isinstance(before_rootfs, Mapping) and isinstance(after_rootfs, Mapping):
+        before_layers = list(before_rootfs.get("Layers") or [])
+        after_layers = list(after_rootfs.get("Layers") or [])
+        if before_rootfs.get("Type") != after_rootfs.get("Type") or after_layers[: len(before_layers)] != before_layers:
+            raise NativeBuildError("IMAGE_ROOTFS_CHANGED", "offline commit does not preserve the baseline RootFS prefix")
 
 
 class RebasedImageBuilder:
@@ -398,7 +445,7 @@ class RebasedImageBuilder:
 
     def build_component(self, component_name: str, baseline: Baseline, context: RebaseContext, stage_tag: str) -> dict[str, Any]:
         config = COMPONENTS[component_name]
-        if self.legacy_reference.reference_image_ids.get(component_name) != baseline.image_id:
+        if self.legacy_reference.baseline_image_ids.get(component_name) != baseline.image_id:
             raise NativeBuildError("LEGACY_REFERENCE_BASELINE_MISMATCH", f"legacy reference image differs for {component_name}")
         component_root = context.frozen.context / config["component"]
         wheel = context.wheels[component_name]
@@ -424,8 +471,13 @@ class RebasedImageBuilder:
             "-c",
             "while :; do sleep 3600; done",
         )
-        container_id = self.docker.container_create(create_args)
-        self.journal.record_owned("container", container_id, name=container_name, phase="IMAGES", component=component_name)
+        begin_owned = getattr(self.docker, "begin_owned", None)
+        owned_lifecycle = callable(begin_owned)
+        if owned_lifecycle:
+            container_id = begin_owned(create_args, purpose=f"REBASE_{component_name.upper()}")
+        else:
+            container_id = self.docker.container_create(create_args)
+            self.journal.record_owned("container", container_id, name=container_name, phase="IMAGES", component=component_name)
         unknown = False
         try:
             self.docker.container_start(container_id)
@@ -493,14 +545,13 @@ class RebasedImageBuilder:
                 config["entrypoint_target"],
             )
             verify_args = (
-                "--rm",
                 "--platform",
                 "linux/amd64",
                 "--network",
                 "none",
                 "--entrypoint",
                 "python",
-                stage_tag,
+                stage_id,
                 "/usr/local/lib/remote-ops/verify-offline-rebase.py",
                 "--project-root",
                 f"/workspace/{config['component']}",
@@ -515,7 +566,9 @@ class RebasedImageBuilder:
             )
             if config["runtime_env_target"]:
                 verify_args += ("--runtime-env", config["runtime_env_target"])
-            self.docker.container_run(verify_args)
+            verify_result = self.docker.run_owned(verify_args, purpose=f"VERIFY_REBASE_{component_name}", timeout=1800)
+            if verify_result.returncode != 0:
+                raise NativeBuildError("IMAGE_VERIFIER_FAILED", f"offline image verifier failed: {component_name}")
             expected_metadata: dict[str, tuple[str, int, int, int]] = {
                 "/usr/local/bin/fe012-21-contract-preflight": ("file", 0o555, 0, 0),
                 config["entrypoint_target"]: ("file", 0o555, 0, 0),
@@ -527,6 +580,16 @@ class RebasedImageBuilder:
             if not reference_files:
                 raise NativeBuildError("LEGACY_REFERENCE_INVALID", f"legacy metadata is missing for {component_name}")
             required_reference_paths = set(expected_metadata) | {"/usr/local/lib/remote-ops/verify-offline-rebase.py"}
+            try:
+                manifest_document = json.loads(manifest.read_text(encoding="utf-8"))
+                controlled_files = manifest_document.get("files", {}) if isinstance(manifest_document, dict) else {}
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise NativeBuildError("SOURCE_MANIFEST_INVALID", "source manifest cannot be read") from exc
+            if not isinstance(controlled_files, dict) or not controlled_files:
+                raise NativeBuildError("SOURCE_MANIFEST_INVALID", "source manifest controlled file set is missing")
+            required_reference_paths.update(
+                f"/workspace/{config['component']}/{relative}" for relative in controlled_files
+            )
             if not required_reference_paths.issubset(reference_files):
                 raise NativeBuildError("LEGACY_REFERENCE_INVALID", f"legacy metadata is incomplete for {component_name}")
             merged_expected = dict(expected_metadata)
@@ -535,7 +598,7 @@ class RebasedImageBuilder:
                 if path in merged_expected and merged_expected[path] != expected_value:
                     raise NativeBuildError("LEGACY_REFERENCE_INVALID", f"legacy metadata conflicts with required path: {path}")
                 merged_expected[path] = expected_value
-            metadata_rows = _verify_metadata(self.docker, stage_tag, merged_expected)
+            metadata_rows = _verify_metadata(self.docker, stage_id, merged_expected)
             validate_legacy_metadata(metadata_rows, reference_files)
             result = {
                 "component": component_name,
@@ -548,6 +611,8 @@ class RebasedImageBuilder:
                 "baseline_image_id": baseline.image_id,
                 "baseline_original_revision": baseline.original_revision,
                 "baseline_reference": baseline.reference,
+                "inspect": stage_inspect,
+                "legacy_reference_image_id": self.legacy_reference.reference_image_ids.get(component_name, ""),
             }
             return result
         except NativeBuildError as exc:
@@ -560,7 +625,14 @@ class RebasedImageBuilder:
                 )
             raise
         finally:
-            if not unknown:
+            if owned_lifecycle:
+                self.docker.finish_owned(
+                    container_id,
+                    purpose=f"REBASE_{component_name.upper()}",
+                    exit_code=None if unknown else 0,
+                    unknown=unknown,
+                )
+            elif not unknown:
                 cleanup = self.docker.container_remove(container_id, force=True, check=False)
                 if cleanup.returncode != 0:
                     raise NativeBuildError("REBASE_CONTAINER_CLEANUP_FAILED", "offline rebase container cleanup failed")
@@ -629,20 +701,63 @@ def _frontend_permissions_script() -> str:
 test -d /usr/share/nginx/html
 test ! -L /usr/share/nginx/html
 test "$(stat -c '%a:%u:%g' /usr/share/nginx/html)" = '755:0:0'
-test -z "$(find -L /usr/share/nginx/html -type l -print -quit)"
+test -z "$(find /usr/share/nginx/html -type l -print -quit)"
+test -z "$(find /usr/share/nginx/html ! -type f ! -type d -print -quit)"
 bad_dir="$(find /usr/share/nginx/html -type d ! -perm 0755 -print -quit)"
 test -z "$bad_dir"
 bad_file="$(find /usr/share/nginx/html -type f ! -perm 0644 -print -quit)"
 test -z "$bad_file"
+find /usr/share/nginx/html -type d -exec sh -ceu 'for p do test "$(stat -c "%u:%g" "$p")" = 0:0 || exit 1; done' sh {} +
 find /usr/share/nginx/html -type f -exec sh -ceu 'for p do test "$(stat -c "%u:%g" "$p")" = 0:0 || exit 1; done' sh {} +
 """
 
 
+def _frontend_metadata_probe_script() -> str:
+    return """set -eu
+find /usr/share/nginx/html -print | while IFS= read -r path; do
+  if [ -L "$path" ]; then kind=symlink
+  elif [ -d "$path" ]; then kind=directory
+  elif [ -f "$path" ]; then kind=file
+  else kind=other
+  fi
+  mode="$(stat -c '%a' "$path")"
+  owner="$(stat -c '%u:%g' "$path")"
+  digest=""
+  if [ "$kind" = file ]; then digest="$(sha256sum "$path" | awk '{print $1}')"; fi
+  printf '%s\t%s\t%s\t%s\t%s\n' "$path" "$kind" "$mode" "$owner" "$digest"
+done
+"""
+
+
+def _verify_frontend_reference(docker: DockerAdapter, image_id: str, reference: Mapping[str, Mapping[str, Any]]) -> None:
+    result = docker.run_owned(
+        ("--platform", "linux/amd64", "--network", "none", "--entrypoint", "/bin/sh", image_id, "-ceu", _frontend_metadata_probe_script()),
+        purpose="VERIFY_FRONTEND_METADATA",
+        timeout=600,
+    )
+    if result.returncode != 0:
+        raise NativeBuildError("FINAL_PERMISSION_MISMATCH", "Frontend metadata probe failed")
+    rows: list[dict[str, Any]] = []
+    for line in result.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 5:
+            raise NativeBuildError("FINAL_PERMISSION_MISMATCH", "Frontend metadata probe returned malformed rows")
+        path, kind, mode, owner, digest = parts
+        try:
+            uid, gid = (int(value) for value in owner.split(":", 1))
+            numeric_mode = int(mode, 8)
+        except (ValueError, TypeError) as exc:
+            raise NativeBuildError("FINAL_PERMISSION_MISMATCH", "Frontend metadata probe returned malformed metadata") from exc
+        rows.append({"path": path, "kind": kind, "mode": numeric_mode, "uid": uid, "gid": gid, "sha256": digest or None})
+    validate_legacy_metadata(rows, reference)
+
+
 class FrontendImageBuilder:
-    def __init__(self, docker: DockerAdapter, journal: ReceiptJournal, source_commit: str) -> None:
+    def __init__(self, docker: DockerAdapter, journal: ReceiptJournal, source_commit: str, legacy_reference: LegacyReference | None = None) -> None:
         self.docker = docker
         self.journal = journal
         self.source_commit = source_commit
+        self.legacy_reference = legacy_reference
 
     def build(self, context: Path, stage_tag: str) -> dict[str, Any]:
         assets = build_frontend_assets(context)
@@ -662,7 +777,7 @@ class FrontendImageBuilder:
                 "--build-arg",
                 f"SOURCE_COMMIT={self.source_commit}",
                 "--build-arg",
-                "BUILD_MODE=offline",
+                "BUILD_MODE=online",
                 "--tag",
                 stage_tag,
                 "--load",
@@ -674,11 +789,20 @@ class FrontendImageBuilder:
         self.journal.record_owned("image", stage_tag, image_id=image_id, component="frontend")
         assert_linux_amd64(inspect)
         labels = image_labels(inspect)
-        if labels.get("org.opencontainers.image.revision") != self.source_commit or labels.get("com.remoteops.build.mode") != "offline":
+        if labels.get("org.opencontainers.image.revision") != self.source_commit or labels.get("com.remoteops.build.mode") != "online":
             raise NativeBuildError("IMAGE_PROVENANCE_INVALID", "frontend image labels do not match frozen inputs")
-        self.docker.container_run(
-            ("--rm", "--platform", "linux/amd64", "--network", "none", "--entrypoint", "/bin/sh", stage_tag, "-ceu", _frontend_permissions_script())
+        permission_result = self.docker.run_owned(
+            ("--platform", "linux/amd64", "--network", "none", "--entrypoint", "/bin/sh", image_id, "-ceu", _frontend_permissions_script()),
+            purpose="VERIFY_FRONTEND_PERMISSIONS",
+            timeout=600,
         )
+        if permission_result.returncode != 0:
+            raise NativeBuildError("FRONTEND_PERMISSION_CHECK_FAILED", "Frontend final permission probe failed")
+        if self.legacy_reference is not None:
+            reference_files = self.legacy_reference.components.get("frontend")
+            if not reference_files:
+                raise NativeBuildError("LEGACY_REFERENCE_INVALID", "legacy metadata is missing for frontend")
+            _verify_frontend_reference(self.docker, image_id, reference_files)
         result = {
             "component": "frontend",
             "image": "remote-ops/frontend",
@@ -686,8 +810,10 @@ class FrontendImageBuilder:
             "image_id": image_id,
             "platform": "linux/amd64",
             "source_commit": self.source_commit,
-            "build_mode": "offline",
+            "build_mode": "online",
             "frontend_toolchain": assets,
+            "inspect": inspect,
+            "legacy_reference_image_id": self.legacy_reference.reference_image_ids.get("frontend", "") if self.legacy_reference else "",
         }
         return result
 
@@ -711,14 +837,23 @@ def inspect_official_image(docker: DockerAdapter, image: str) -> dict[str, str]:
     digest = next((str(value) for value in repo_digests if "@sha256:" in str(value)), "")
     if not digest:
         raise NativeBuildError("OFFICIAL_REPO_DIGEST_MISSING", f"official image has no immutable repo digest: {image}")
-    return {"image_id": image_id, "repo_digest": digest, "platform": "linux/amd64"}
+    return {"image_id": image_id, "repo_digest": digest, "platform": "linux/amd64", "inspect": inspect}
 
 
 def _safe_archive_name(image: str) -> str:
     return image.replace("/", "_").replace(":", "_") + "-linux-amd64.tar"
 
 
-def _validate_archive(archive: Path, image: str, *, custom: bool) -> dict[str, str]:
+def _validate_archive(
+    archive: Path,
+    image: str,
+    *,
+    custom: bool,
+    planned: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    config_payload: bytes | None = None
+    layer_digests: list[str] = []
+    image_manifest: Mapping[str, Any] | None = None
     try:
         with tarfile.open(archive, "r:") as stream:
             manifest_count = index_count = 0
@@ -802,11 +937,50 @@ def _validate_archive(archive: Path, image: str, *, custom: bool) -> dict[str, s
                     raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "archive layer or config blob is missing")
                 if hashlib.sha256(read_member(child_name)).hexdigest() != digest.split(":", 1)[1]:
                     raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "archive layer or config blob hash differs")
+                if child is config_descriptor:
+                    config_payload = read_member(child_name)
+                else:
+                    layer_digests.append(digest)
     except (OSError, tarfile.TarError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         if isinstance(exc, NativeBuildError):
             raise
         raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "archive image graph cannot be parsed") from exc
-    return {"config": config_name, "oci_descriptor": descriptor_digest}
+    if planned is None:
+        raise NativeBuildError("ARCHIVE_PLAN_MISSING", f"planned image inspect is missing: {image}")
+    planned_id = str(planned.get("Id", planned.get("image_id", ""))).lower()
+    if descriptor_digest != planned_id:
+        raise NativeBuildError("ARCHIVE_PLAN_MISMATCH", f"archive root identity differs from planned image: {image}")
+    if config_payload is None or not isinstance(image_manifest, Mapping):
+        raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "archive config payload is missing")
+    try:
+        config_document = json.loads(config_payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "archive config JSON is invalid") from exc
+    if not isinstance(config_document, dict) or config_document.get("architecture") != "amd64" or config_document.get("os") != "linux":
+        raise NativeBuildError("ARCHIVE_PLAN_MISMATCH", f"archive config platform differs from planned image: {image}")
+    planned_config = planned.get("Config")
+    if isinstance(planned_config, Mapping):
+        archive_config = config_document.get("config")
+        if not isinstance(archive_config, Mapping):
+            raise NativeBuildError("ARCHIVE_PLAN_MISMATCH", "archive effective config is missing")
+        for field in ("Env", "User", "ExposedPorts", "Volumes", "Healthcheck", "StopSignal", "Shell", "OnBuild", "Entrypoint", "Cmd", "WorkingDir"):
+            if planned_config.get(field) != archive_config.get(field):
+                raise NativeBuildError("ARCHIVE_PLAN_MISMATCH", f"archive effective config differs: {field}")
+        planned_labels = planned_config.get("Labels") or {}
+        archive_labels = archive_config.get("Labels") or {}
+        if planned_labels != archive_labels:
+            raise NativeBuildError("ARCHIVE_PLAN_MISMATCH", "archive labels differ from planned image")
+    planned_rootfs = planned.get("RootFS")
+    archive_rootfs = config_document.get("rootfs")
+    if isinstance(planned_rootfs, Mapping) and isinstance(archive_rootfs, Mapping):
+        if planned_rootfs.get("Type") != archive_rootfs.get("type") or list(planned_rootfs.get("Layers") or []) != list(archive_rootfs.get("diff_ids") or []):
+            raise NativeBuildError("ARCHIVE_PLAN_MISMATCH", "archive RootFS differs from planned image")
+    return {
+        "config": config_name,
+        "oci_descriptor": descriptor_digest,
+        "config_sha256": hashlib.sha256(config_payload).hexdigest(),
+        "layer_digests": layer_digests,
+    }
 
 
 def export_archives(
@@ -859,7 +1033,8 @@ def export_archives(
                 raise NativeBuildError("ARCHIVE_REWRITE_FAILED", "Docker archive tag helper could not complete") from exc
             if result.returncode != 0:
                 raise NativeBuildError("ARCHIVE_REWRITE_FAILED", "Docker archive tag helper rejected the archive")
-        archive_identity = _validate_archive(archive, image, custom=custom)
+        planned_inspect = metadata.get("inspect") if isinstance(metadata, Mapping) else None
+        archive_identity = _validate_archive(archive, image, custom=custom, planned=planned_inspect)
         digest = sha256_file(archive)
         archive.chmod(0o644)
         if custom:
@@ -869,7 +1044,7 @@ def export_archives(
                 "platform": "linux/amd64",
                 "source_commit": source_commit,
                 "repo_digest": "",
-                "build_mode": str(metadata["build_mode"]),
+                "build_mode": "online" if component == "frontend" else str(metadata["build_mode"]),
                 "baseline_image_id": str(metadata.get("baseline_image_id", "")),
                 "baseline_original_revision": str(metadata.get("baseline_original_revision", "")),
                 "baseline_reference": str(metadata.get("baseline_reference", "")),
@@ -887,12 +1062,10 @@ def export_archives(
                 "baseline_reference": "",
             }
         entry.update({"archive": archive.name, "sha256": digest})
-        entry["archive_config"] = archive_identity["config"]
-        entry["archive_oci_descriptor"] = archive_identity["oci_descriptor"]
         manifest.append(entry)
-        journal.record_artifact(kind="image-archive", **entry)
+        journal.record_artifact(kind="image-archive", **entry, archive_identity=archive_identity)
     manifest_path = output_stage / "MANIFEST.json"
-    manifest_path.write_bytes(canonical_json(manifest))
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     manifest_path.chmod(0o644)
     manifest_digest = sha256_file(manifest_path)
     (output_stage / "MANIFEST.sha256").write_text(f"{manifest_digest}  MANIFEST.json\n", encoding="ascii")
@@ -917,18 +1090,30 @@ def assert_tag_absent(docker: DockerAdapter, tag: str) -> None:
 def publish_tags(docker: DockerAdapter, tags: Mapping[str, tuple[str, str]], journal: ReceiptJournal) -> None:
     for target, (source, expected_id) in tags.items():
         assert_tag_absent(docker, target)
+        journal.record_owned("final-tag-intent", target, source=source, expected_id=expected_id, state="INTENT")
         docker.image_tag(source, target)
         observed = docker.image_id(target)
         if observed != expected_id:
             raise NativeBuildError("DOCKER_TAG_EXTERNAL_REPLACEMENT", f"candidate tag identity changed: {target}")
-        journal.record_owned("final-tag", target, image_id=expected_id)
+        journal.record_owned("final-tag", target, image_id=expected_id, state="CONFIRMED")
 
 
 def cleanup_stage_tags(docker: DockerAdapter, stage_results: Mapping[str, Mapping[str, Any]], journal: ReceiptJournal) -> list[str]:
     failures: list[str] = []
-    for component in ("api", "gateway", "frontend"):
-        tag = str(stage_results[component]["stage_tag"])
-        expected = str(stage_results[component]["image_id"])
+    owned_entries = journal.data.get("owned_objects", []) if isinstance(getattr(journal, "data", None), dict) else []
+    for component, row in stage_results.items():
+        if not isinstance(row, Mapping) or "stage_tag" not in row or "image_id" not in row:
+            continue
+        tag = str(row["stage_tag"])
+        expected = str(row["image_id"])
+        if not any(
+            isinstance(item, Mapping)
+            and item.get("kind") == "image"
+            and item.get("identity") == tag
+            and item.get("image_id") == expected
+            for item in owned_entries
+        ):
+            continue
         try:
             if not docker.image_present(tag):
                 continue
