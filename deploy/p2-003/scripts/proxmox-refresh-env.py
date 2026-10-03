@@ -174,8 +174,55 @@ def _new_file(directory, name, raw, uid=0, gid=0, mode=0o600):
         os.close(fd)
 
 
+def _verify_recovery(change, directory, chain, *, backup=True):
+    try:
+        named, current = _open_directory(change["recovery"])
+    except OSError:
+        raise RuntimeError("CONTROL_INPUT_CHANGED") from None
+    try:
+        identity = _directory_identity(os.fstat(directory))
+        if (
+            chain != change["recovery_parents"]
+            or current != change["recovery_parents"]
+            or identity != change["recovery_identity"]
+            or _directory_identity(os.fstat(named)) != change["recovery_identity"]
+        ):
+            raise RuntimeError("CONTROL_INPUT_CHANGED")
+        if backup:
+            try:
+                actual = _read_at(directory, change["backup"])
+            except OSError:
+                raise RuntimeError("CONTROL_INPUT_CHANGED") from None
+            if (
+                actual != change["backup_snapshot"]
+                or hashlib.sha256(actual["raw"]).hexdigest() != change["backup_sha256"]
+            ):
+                raise RuntimeError("CONTROL_INPUT_CHANGED")
+    finally:
+        os.close(named)
+
+
+def _bound_recovery(change):
+    try:
+        directory, chain = _open_directory(change["recovery"])
+    except OSError:
+        raise RuntimeError("CONTROL_INPUT_CHANGED") from None
+    try:
+        _verify_recovery(change, directory, chain)
+        return directory, chain
+    except BaseException:
+        os.close(directory)
+        raise
+
+
+def _recovery_check(change, check):
+    check()
+    directory, _ = _bound_recovery(change)
+    os.close(directory)
+
+
 def _record(change, phase):
-    directory, _ = _open_directory(change["recovery"])
+    directory, chain = _bound_recovery(change)
     name = change["record"]
     temporary = ".env-record." + uuid.uuid4().hex
     try:
@@ -187,6 +234,10 @@ def _record(change, phase):
             "phase": phase,
             "env_path": str(change["env"]),
             "backup": change["backup"],
+            "recovery_parents": change["recovery_parents"],
+            "recovery_identity": change["recovery_identity"],
+            "backup_identity": change["backup_snapshot"]["identity"],
+            "backup_sha256": change["backup_sha256"],
             "before": _metadata(change["before"]),
             "after": _metadata(change["after"]),
             "target_sha256": hashlib.sha256(change["target"]).hexdigest(),
@@ -201,6 +252,7 @@ def _record(change, phase):
             os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
         os.fsync(directory)
         change["record_snapshot"] = _read_at(directory, name)
+        _verify_recovery(change, directory, chain)
     finally:
         os.close(directory)
 
@@ -211,15 +263,8 @@ def prepare(path, recovery, invocation, before, check):
     check()
     if snapshot(path) != before:
         raise RuntimeError("CONTROL_INPUT_CHANGED")
-    directory, _ = _open_directory(recovery)
+    directory, chain = _open_directory(recovery)
     backup = "env." + invocation + ".before"
-    try:
-        if stat.S_IMODE(os.fstat(directory).st_mode) != 0o700:
-            raise RuntimeError("CONTROL_INPUT_CHANGED")
-        _new_file(directory, backup, before["raw"])
-        os.fsync(directory)
-    finally:
-        os.close(directory)
     change = {
         "env": Path(path),
         "recovery": Path(recovery),
@@ -230,8 +275,24 @@ def prepare(path, recovery, invocation, before, check):
         "before": before,
         "after": before,
         "target": enabled_bytes(before["raw"]),
+        "recovery_parents": chain,
+        "recovery_identity": _directory_identity(os.fstat(directory)),
     }
-    _record(change, "PREPARED")
+    try:
+        if stat.S_IMODE(os.fstat(directory).st_mode) != 0o700:
+            raise RuntimeError("CONTROL_INPUT_CHANGED")
+        _verify_recovery(change, directory, chain, backup=False)
+        _new_file(directory, backup, before["raw"])
+        os.fsync(directory)
+        saved = _read_at(directory, backup)
+        if saved["raw"] != before["raw"]:
+            raise RuntimeError("CONTROL_INPUT_CHANGED")
+        change["backup_snapshot"] = saved
+        change["backup_sha256"] = hashlib.sha256(saved["raw"]).hexdigest()
+        _verify_recovery(change, directory, chain)
+        _record(change, "PREPARED")
+    finally:
+        os.close(directory)
     return change
 
 
@@ -272,12 +333,19 @@ def _publish(path, expected, raw, check):
 
 def persist(change, check):
     _record(change, "WRITE_STARTED")
-    change["after"] = _publish(change["env"], change["before"], change["target"], check)
+    change["after"] = _publish(
+        change["env"],
+        change["before"],
+        change["target"],
+        lambda: _recovery_check(change, check),
+    )
     _record(change, "APPLIED")
     return change["after"]
 
 
 def restore(change, check):
+    directory, _ = _bound_recovery(change)
+    os.close(directory)
     current = snapshot(change["env"])
     if current != change["after"]:
         raise RuntimeError("CONTROL_INPUT_CHANGED")
@@ -285,13 +353,18 @@ def restore(change, check):
     if backup["raw"] != change["before"]["raw"]:
         raise RuntimeError("CONTROL_INPUT_CHANGED")
     _record(change, "RESTORE_STARTED")
-    change["after"] = _publish(change["env"], change["after"], backup["raw"], check)
+    change["after"] = _publish(
+        change["env"],
+        change["after"],
+        backup["raw"],
+        lambda: _recovery_check(change, check),
+    )
     _record(change, "RESTORED")
     return change["after"]
 
 
 def complete(change, check):
-    check()
+    _recovery_check(change, check)
     if snapshot(change["env"]) != change["after"]:
         raise RuntimeError("CONTROL_INPUT_CHANGED")
     _record(change, "COMPLETE")

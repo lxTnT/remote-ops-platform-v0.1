@@ -104,10 +104,11 @@ class FileAdapter:
 
     def directory(self, path):
         assert Path(path).is_relative_to(self.owned)
+        info = os.stat(path)
         fd = self.next_fd
         self.next_fd += 1
         self.directories[fd] = Path(path)
-        return fd, ((os.stat(path).st_dev, os.stat(path).st_ino, 0, 0, 0o700),)
+        return fd, ((info.st_dev, info.st_ino, 0, 0, 0o700),)
 
     def open(self, name, flags, mode=0o777, *, dir_fd):
         path = self.resolve(name, dir_fd)
@@ -691,3 +692,156 @@ def test_same_cid_does_not_bypass_live_protected_control_row():
     finally:
         session.close()
         engine.dispose()
+
+
+def move_recovery_directory(adapter, recovery):
+    moved = recovery.with_name(recovery.name + "-moved")
+    recovery.rename(moved)
+    recovery.mkdir()
+    # Model stable POSIX directory descriptors over the actual owned Windows files.
+    for fd, path in list(adapter.directories.items()):
+        if path == recovery:
+            adapter.directories[fd] = moved
+    foreign = recovery / "FOREIGN"
+    foreign.write_bytes(b"MUST_REMAIN")
+    return moved
+
+
+@pytest.mark.parametrize("stage", ["before_backup", "first_record"])
+def test_prepare_binds_initial_recovery_directory_before_any_record(
+    transaction, monkeypatch, stage
+):
+    module, adapter, path, _ = transaction
+    recovery = path.parent.parent / ("new-" + stage)
+    recovery.mkdir()
+    before = path.read_bytes()
+    if stage == "before_backup":
+        new_file = module._new_file
+
+        def replace_before_backup(directory, name, raw, *args, **kwargs):
+            if name.endswith(".before"):
+                move_recovery_directory(adapter, recovery)
+            return new_file(directory, name, raw, *args, **kwargs)
+
+        monkeypatch.setattr(module, "_new_file", replace_before_backup)
+    else:
+        record = module._record
+
+        def replace_before_record(change, phase):
+            if phase == "PREPARED":
+                move_recovery_directory(adapter, recovery)
+            return record(change, phase)
+
+        monkeypatch.setattr(module, "_record", replace_before_record)
+    with pytest.raises(RuntimeError, match="^CONTROL_INPUT_CHANGED$"):
+        module.prepare(path, recovery, str(uuid.uuid4()), module.snapshot(path), lambda: None)
+    assert path.read_bytes() == before
+    assert list(recovery.iterdir()) == [recovery / "FOREIGN"]
+    assert (recovery / "FOREIGN").read_bytes() == b"MUST_REMAIN"
+    originals = list(recovery.with_name(recovery.name + "-moved").glob("*.before"))
+    assert len(originals) == 1 and originals[0].read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "stage", ["record", "persist", "after_write_record", "restore", "complete"]
+)
+def test_later_stages_reject_same_named_recovery_directory(transaction, monkeypatch, stage):
+    module, adapter, path, change = transaction
+    if stage in {"restore", "complete"}:
+        module.persist(change, lambda: None)
+    before_env = path.read_bytes()
+    recovery = change["recovery"]
+    if stage == "after_write_record":
+        record = module._record
+
+        def replace_after_record(value, phase):
+            result = record(value, phase)
+            if phase == "WRITE_STARTED":
+                move_recovery_directory(adapter, recovery)
+            return result
+
+        monkeypatch.setattr(module, "_record", replace_after_record)
+    else:
+        move_recovery_directory(adapter, recovery)
+    with pytest.raises(RuntimeError, match="^CONTROL_INPUT_CHANGED$"):
+        if stage == "record":
+            module._record(change, "WRITE_STARTED")
+        elif stage == "restore":
+            module.restore(change, lambda: None)
+        elif stage == "complete":
+            module.complete(change, lambda: None)
+        else:
+            module.persist(change, lambda: None)
+    assert path.read_bytes() == before_env
+    assert list(recovery.iterdir()) == [recovery / "FOREIGN"]
+    moved = recovery.with_name(recovery.name + "-moved")
+    assert (moved / change["backup"]).read_bytes() == change["before"]["raw"]
+
+
+@pytest.mark.parametrize("operation", ["persist", "restore", "complete"])
+@pytest.mark.parametrize("drift", ["removed", "bytes", "same_bytes_new_inode"])
+def test_bound_backup_identity_and_hash_are_rechecked(transaction, operation, drift):
+    module, _, path, change = transaction
+    if operation != "persist":
+        module.persist(change, lambda: None)
+    before_env = path.read_bytes()
+    backup = change["recovery"] / change["backup"]
+    if drift == "removed":
+        backup.unlink()
+    elif drift == "bytes":
+        backup.write_bytes(b"EXTERNAL_BACKUP")
+    else:
+        original = backup.read_bytes()
+        backup.rename(backup.with_suffix(".saved"))
+        backup.write_bytes(original)
+    with pytest.raises(RuntimeError, match="^CONTROL_INPUT_CHANGED$"):
+        getattr(module, operation)(change, lambda: None)
+    assert path.read_bytes() == before_env
+    if drift != "removed":
+        assert backup.read_bytes() == (
+            b"EXTERNAL_BACKUP" if drift == "bytes" else change["before"]["raw"]
+        )
+
+
+def test_bound_recovery_normal_lifecycle_and_original_file_identity(transaction):
+    module, _, path, change = transaction
+    backup = module.snapshot(change["recovery"] / change["backup"])
+    assert change["backup_snapshot"]["identity"] == backup["identity"]
+    assert change["backup_sha256"] == hashlib.sha256(backup["raw"]).hexdigest()
+    module.persist(change, lambda: None)
+    module.complete(change, lambda: None)
+    module.restore(change, lambda: None)
+    module.complete(change, lambda: None)
+    assert path.read_bytes() == change["before"]["raw"]
+    record = json.loads((change["recovery"] / change["record"]).read_bytes())
+    assert record["backup_sha256"] == change["backup_sha256"]
+    assert record["backup_identity"] == list(change["backup_snapshot"]["identity"])
+    assert record["recovery_identity"] == list(change["recovery_identity"])
+
+
+@pytest.mark.parametrize("field", ["device", "inode", "owner", "group", "mode"])
+def test_full_recovery_ancestor_chain_is_bound(transaction, monkeypatch, field):
+    module, adapter, path, _ = transaction
+    recovery = path.parent.parent / ("ancestor-" + field)
+    recovery.mkdir()
+    prefix = [7, 11, 0, 0, 0o755]
+
+    def opened(directory):
+        fd, chain = adapter.directory(directory)
+        return fd, ((tuple(prefix), *chain) if Path(directory) == recovery else chain)
+
+    monkeypatch.setattr(module, "_open_directory", opened)
+    change = module.prepare(path, recovery, str(uuid.uuid4()), module.snapshot(path), lambda: None)
+    index = {"device": 0, "inode": 1, "owner": 2, "group": 3, "mode": 4}[field]
+    prefix[index] += 1
+    with pytest.raises(RuntimeError, match="^CONTROL_INPUT_CHANGED$"):
+        module.persist(change, lambda: None)
+    assert path.read_bytes() == change["before"]["raw"]
+
+
+def test_missing_recovery_directory_is_input_drift(transaction):
+    module, _, path, change = transaction
+    change["recovery"].rename(change["recovery"].with_name("removed-recovery"))
+    with pytest.raises(RuntimeError, match="^CONTROL_INPUT_CHANGED$"):
+        module.complete(change, lambda: None)
+    assert path.read_bytes() == change["before"]["raw"]
