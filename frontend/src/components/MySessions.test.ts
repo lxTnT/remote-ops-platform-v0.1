@@ -47,6 +47,7 @@ function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
     listSyncRuns: vi.fn(),
     listSyncErrors: vi.fn(),
     triggerSync: vi.fn(),
+    getProxmoxRefreshStatus: vi.fn(),
     listLocalUsers: vi.fn(),
     createLocalUser: vi.fn(),
     updateLocalUser: vi.fn(),

@@ -71,6 +71,7 @@ const secondInstance: WorkspaceInstanceAdmin = {
 
 function apiWith(overrides: Partial<PlatformApi> = {}): PlatformApi {
   const api = {
+    getProxmoxRefreshStatus: vi.fn(),
     listWorkspacePools: vi.fn().mockResolvedValue([pool]),
     listAdminWorkspaceInstances: vi.fn().mockResolvedValue([instance]),
     listRemoteEnvironments: vi
