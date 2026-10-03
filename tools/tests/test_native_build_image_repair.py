@@ -43,7 +43,7 @@ class OwnedDockerAdapterTests(unittest.TestCase):
                 if command[0] == "logs":
                     return DockerResult(stdout="container output\n")
                 if command[0] == "container" and command[1] == "inspect":
-                    return DockerResult(stdout="[{\"Id\":\"" + "1" * 64 + "\"}]\n")
+                    return DockerResult(stdout=json.dumps([{"Id": "1" * 64, "State": {"Running": False, "ExitCode": 0}}]))
                 return DockerResult(stdout="ok\n")
 
             adapter = DockerAdapter(binary="docker", runner=runner)

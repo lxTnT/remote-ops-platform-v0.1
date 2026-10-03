@@ -130,15 +130,33 @@ class ReceiptJournal:
         self.data["updated_at"] = time.time()
         self.write()
 
+    def resolve_publication(self, *, output: str, evidence: Mapping[str, Any]) -> None:
+        """Only an already-published, fully verified output can resolve UNKNOWN.
+
+        Ordinary record_phase calls deliberately cannot change UNKNOWN. The
+        caller must first bind the transferred directory and all artifacts to
+        the private pre-publication receipt, and close owned cleanup.
+        """
+        row = self.data.get("phase_results", {}).get("PUBLISH", {})
+        required = {"directory_verified", "artifacts_verified", "final_tags_verified", "owned_cleanup_complete"}
+        if (row.get("state") != "UNKNOWN" or self.data.get("publication_state") not in {"published", "unknown"}
+                or set(evidence) != required or any(value is not True for value in evidence.values())
+                or self.data.get("cleanup_state") != "COMPLETE"
+                or any(self.data.get("phase_results", {}).get(phase, {}).get("state") != "COMPLETE" for phase in PHASES if phase != "PUBLISH")):
+            raise NativeBuildError("RESUME_UNKNOWN", "publication resolution evidence is incomplete")
+        self.data.setdefault("resolutions", []).append({"phase": "PUBLISH", "previous": dict(row), "evidence": dict(evidence), "at": time.time()})
+        self.data["phase_results"]["PUBLISH"] = {**row, "state": "COMPLETE", "output": output, "resolved_at": time.time()}
+        self.data["publication_state"] = "published"
+        self.data["output_published"] = True
+        self._recompute_status()
+        self.write()
+
     def record_artifact(self, **values: Any) -> None:
         self.data.setdefault("artifacts", []).append(dict(values))
         self.data["updated_at"] = time.time()
         self.write()
 
     def set_cleanup(self, state: str, *, failures: list[str] | None = None) -> None:
-        previous = str(self.data.get("cleanup_state", "NOT_STARTED"))
-        if previous == "COMPLETE" and state != "COMPLETE":
-            return
         self.data["cleanup_state"] = state
         if failures:
             self.data["cleanup_failures"] = list(failures)

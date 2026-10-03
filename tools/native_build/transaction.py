@@ -303,8 +303,21 @@ def write_owner_marker(directory: Path, run_id: str) -> Path:
     return marker
 
 
-def verify_owner_marker(directory: Path, run_id: str) -> Path:
+def verify_owner_marker(directory: Path, run_id: str, *, transferred_from: Path | None = None, directory_identity: tuple[int, int] | None = None, marker_sha256: str | None = None, allow_removed_after_transfer: bool = False) -> Path:
+    ensure_no_symlink_path(directory, allow_missing_leaf=False)
+    current = directory.lstat()
+    if not stat.S_ISDIR(current.st_mode):
+        raise NativeBuildError("OUTPUT_OWNER_MARKER_INVALID", "owner directory is not a real directory")
+    if transferred_from is not None:
+        if directory_identity is None or (current.st_dev, current.st_ino) != directory_identity:
+            raise NativeBuildError("OUTPUT_OWNER_MARKER_INVALID", "transferred directory identity differs")
+        if transferred_from.parent != directory.parent or transferred_from.exists() or transferred_from.is_symlink():
+            raise NativeBuildError("OUTPUT_OWNER_MARKER_INVALID", "publication transfer cannot be confirmed")
     marker = directory / ".native-build-owner"
+    if allow_removed_after_transfer and transferred_from is not None and marker_sha256 and not marker.exists() and not marker.is_symlink():
+        # Identity came from the private pre-rename receipt, not a newly
+        # fabricated owner marker in whatever directory happens to be here.
+        return marker
     try:
         info = marker.lstat()
         if (
@@ -318,10 +331,23 @@ def verify_owner_marker(directory: Path, run_id: str) -> Path:
         payload = marker.read_bytes()
     except OSError as exc:
         raise NativeBuildError("OUTPUT_OWNER_MARKER_INVALID", "run owner marker is unavailable") from exc
-    expected = canonical_json({"schema_version": 1, "run_id": run_id, "directory": str(directory)})
+    expected = canonical_json({"schema_version": 1, "run_id": run_id, "directory": str(transferred_from or directory)})
     if payload != expected or marker.is_symlink():
         raise NativeBuildError("OUTPUT_OWNER_MARKER_INVALID", "run owner marker does not match this run")
+    if marker_sha256 is not None:
+        import hashlib
+        if hashlib.sha256(payload).hexdigest() != marker_sha256:
+            raise NativeBuildError("OUTPUT_OWNER_MARKER_INVALID", "transferred marker differs from private receipt")
     return marker
+
+
+def sync_directory(path: Path) -> None:
+    if sys.platform.startswith("linux"):
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def validate_final_view(entries: Iterable[Mapping[str, Any]], expected: Mapping[str, tuple[str, int, int, int]]) -> None:

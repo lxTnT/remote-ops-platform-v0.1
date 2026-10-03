@@ -267,6 +267,7 @@ class CoreRepairTests(unittest.TestCase):
             jar = source / "remote-ops-guacamole-extension-0.1.0.jar"
             jar.write_bytes(b"valid fixture jar")
             row = {"kind": "jar", "path": str(jar), "sha256": hashlib.sha256(jar.read_bytes()).hexdigest()}
+            builder.journal.record_artifact(**row)
             stage = root / (".candidate.native-stage-" + "3" * 32)
             stage.mkdir()
             result = builder._stage_jar(row, stage)

@@ -53,6 +53,7 @@ from .transaction import (
     rename_noreplace,
     verify_owner_marker,
     write_owner_marker,
+    sync_directory,
 )
 
 
@@ -551,7 +552,7 @@ class NativeCandidateBuilder:
         return self.stage_output
 
     def _owned_identity(self, kind: str, identity: str) -> str | None:
-        for entry in self.journal_required.data.get("owned_objects", []):
+        for entry in reversed(self.journal_required.data.get("owned_objects", [])):
             if isinstance(entry, dict) and entry.get("kind") == kind and entry.get("identity") == identity:
                 value = entry.get("image_id")
                 return str(value) if value else None
@@ -585,6 +586,10 @@ class NativeCandidateBuilder:
     def _record_failure(self, phase: str, error: BaseException) -> None:
         journal = self.journal_required
         serialized = serialize_error(error)
+        if self.output_published and journal.phase_complete("PUBLISH"):
+            journal.data.setdefault("supplemental_failures", []).append(serialized)
+            journal.set_cleanup("PENDING", failures=["PUBLISHED_OUTPUT_FINALIZATION_PENDING"])
+            return
         unknown = serialized["code"] in {
             "COMMAND_TIMEOUT",
             "CONTAINER_WAIT_INVALID",
@@ -594,11 +599,31 @@ class NativeCandidateBuilder:
             "OUTPUT_PARENT_FSYNC_FAILED",
             "INTERRUPTED",
         }
-        if self.publication_state == "unknown":
+        if self.publication_state in {"unknown", "published"}:
             unknown = True
         if journal.data.get("phase_results", {}).get(phase, {}).get("state") == "UNKNOWN":
             unknown = True
+        pending = self._pending_containers()
+        if any(row.get("state") != "CLEANUP_PENDING" for row in pending.values()):
+            unknown = True
+        if pending:
+            journal.set_cleanup("PENDING", failures=["OWNED_CONTAINER_UNRESOLVED"])
         journal.record_phase(phase, "UNKNOWN" if unknown else "FAILED", primary_failure=serialized)
+
+    def _pending_containers(self) -> dict[str, Mapping[str, Any]]:
+        latest: dict[str, Mapping[str, Any]] = {}
+        for row in self.journal_required.data.get("owned_objects", []):
+            if isinstance(row, dict) and row.get("kind") in {"container", "container-intent"}:
+                latest[str(row.get("identity", ""))] = row
+        return {cid: row for cid, row in latest.items() if row.get("state") not in {"CLEANED", "RESOLVED"}}
+
+    def _cleanup_owned_containers(self) -> list[str]:
+        if not self._pending_containers():
+            return []
+        cleanup = getattr(self.docker, "cleanup_confirmed_containers", None)
+        if not callable(cleanup):
+            return ["OWNED_CONTAINER_UNRESOLVED"]
+        return list(cleanup())
 
     def _rollback_published_tags(self) -> list[str]:
         failures: list[str] = []
@@ -625,13 +650,17 @@ class NativeCandidateBuilder:
                 failures.append(f"{exc.code}:{target}")
         return failures
 
-    def _cleanup_owned_stage_tags(self) -> list[str]:
+    def _cleanup_owned_stage_tags(self, *, preserve_verified_artifacts: bool = False) -> list[str]:
         failures: list[str] = []
+        verified = {(row.get("stage_tag"), row.get("image_id")) for row in self.journal_required.data.get("artifacts", [])
+                    if isinstance(row, dict) and row.get("kind") == "image"} if preserve_verified_artifacts else set()
         for entry in self.journal_required.data.get("owned_objects", []):
             if not isinstance(entry, dict) or entry.get("kind") != "image":
                 continue
             tag = str(entry.get("identity", ""))
             expected = str(entry.get("image_id", ""))
+            if (tag, expected) in verified:
+                continue
             if str(entry.get("state", "CONFIRMED")).upper() not in {"CONFIRMED", "PUBLISHED"}:
                 continue
             if not tag.startswith("remote-ops/") or "native-stage-" not in tag:
@@ -666,6 +695,12 @@ class NativeCandidateBuilder:
         output = self.request.output_directory
         if output.is_symlink() or not output.is_dir():
             raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed output directory is unavailable")
+        transfer = self.journal_required.data.get("publication_transfer", {})
+        if transfer.get("source") != str(self.stage_output) or transfer.get("target") != str(output):
+            raise NativeBuildError("RESUME_OUTPUT_CHANGED", "private directory transfer receipt is missing")
+        verify_owner_marker(output, self.run_id or "", transferred_from=self.stage_output,
+                            directory_identity=(transfer.get("device"), transfer.get("inode")),
+                            marker_sha256=transfer.get("marker_sha256"), allow_removed_after_transfer=True)
         archive_rows = [item for item in self.journal_required.data.get("artifacts", []) if item.get("kind") == "image-archive"]
         if len(archive_rows) != 8:
             raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed output receipt is missing archive rows")
@@ -678,26 +713,43 @@ class NativeCandidateBuilder:
             raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed output manifest is invalid") from exc
         if not isinstance(manifest, list) or len(manifest) != 8:
             raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed output manifest is incomplete")
-        manifest_identity = {
-            (str(row.get("image")), str(row.get("image_id")), str(row.get("archive")), str(row.get("sha256")))
-            for row in manifest
-            if isinstance(row, dict)
-        }
+        exported = self.journal_required.data.get("phase_results", {}).get("EXPORT_VALIDATE", {})
+        if manifest != exported.get("manifest"):
+            raise NativeBuildError("RESUME_OUTPUT_CHANGED", "complete manifest differs from private export receipt")
+        fields = {"image", "image_id", "platform", "source_commit", "repo_digest", "build_mode", "baseline_image_id", "baseline_original_revision", "baseline_reference", "archive", "sha256"}
+        if any(not isinstance(row, dict) or set(row) != fields for row in manifest):
+            raise NativeBuildError("RESUME_OUTPUT_CHANGED", "manifest fields differ from the legacy contract")
+        manifest_by_image = {row["image"]: row for row in manifest}
+        if len(manifest_by_image) != 8:
+            raise NativeBuildError("RESUME_OUTPUT_CHANGED", "manifest image identities are duplicated")
+        file_hashes = exported.get("public_file_hashes")
+        required_files = {"MANIFEST.json", "MANIFEST.sha256", "ARCHIVES.sha256", "SOURCE-COMMIT.txt", "jar/remote-ops-guacamole-extension-0.1.0.jar", "jar/validation.json", "jar/JAR.sha256"}
+        if not isinstance(file_hashes, dict) or set(file_hashes) != required_files:
+            raise NativeBuildError("RESUME_OUTPUT_CHANGED", "private output integrity receipt is incomplete")
+        for relative, expected in file_hashes.items():
+            artifact = output / relative
+            ensure_no_symlink_path(artifact, allow_missing_leaf=False)
+            if not artifact.is_file() or sha256_file(artifact) != expected:
+                raise NativeBuildError("RESUME_OUTPUT_CHANGED", "published file differs from private output receipt")
         manifest_digest = sha256_file(manifest_path)
         digest_path = output / "MANIFEST.sha256"
         if not digest_path.is_file() or digest_path.read_text(encoding="ascii").strip() != f"{manifest_digest}  MANIFEST.json":
             raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed output manifest hash differs")
         for row in archive_rows:
-            archive = output / str(row.get("archive", ""))
+            name = str(row.get("archive", ""))
+            if Path(name).name != name or not name or name in {".", ".."}:
+                raise NativeBuildError("RESUME_OUTPUT_CHANGED", "archive receipt path is invalid")
+            archive = output / name
             if not archive.is_file() or archive.is_symlink() or sha256_file(archive) != str(row.get("sha256", "")):
                 raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed output archive differs from its receipt")
-            key = (str(row.get("image")), str(row.get("image_id")), str(row.get("archive")), str(row.get("sha256")))
-            if key not in manifest_identity:
+            if manifest_by_image.get(row.get("image")) != {key: row.get(key) for key in fields}:
                 raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed output manifest differs from its receipt")
         source_commit = output / "SOURCE-COMMIT.txt"
         if not source_commit.is_file() or source_commit.read_text(encoding="ascii").strip() != self.request.source_commit:
             raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed output source identity differs")
         result_path = output / "result.json"
+        if result_path.is_symlink():
+            raise NativeBuildError("RESUME_OUTPUT_CHANGED", "result receipt path is unsafe")
         if require_result:
             if not result_path.is_file() or result_path.is_symlink():
                 raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed output result receipt is missing")
@@ -707,6 +759,8 @@ class NativeCandidateBuilder:
                 raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed output result receipt is invalid") from exc
             if not isinstance(document, dict) or document.get("run_id") != self.run_id or document.get("input_digest") != self.journal_required.data.get("input_digest"):
                 raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed output result identity differs")
+            if document.get("source_commit") != self.request.source_commit or document.get("artifacts") != self.journal_required.data.get("artifacts"):
+                raise NativeBuildError("RESUME_OUTPUT_CHANGED", "published result artifact binding differs")
         jar_path = output / "jar" / "remote-ops-guacamole-extension-0.1.0.jar"
         jar_digest_path = output / "jar" / "JAR.sha256"
         validation_path = output / "jar" / "validation.json"
@@ -719,6 +773,9 @@ class NativeCandidateBuilder:
         ):
             raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed production JAR output is incomplete")
         jar_digest = sha256_file(jar_path)
+        original_jar = self._jar_receipt()
+        if original_jar.get("sha256") != jar_digest or exported.get("jar", {}).get("sha256") != jar_digest:
+            raise NativeBuildError("RESUME_OUTPUT_CHANGED", "production JAR differs from private build/export receipt")
         if jar_digest_path.read_text(encoding="ascii").strip() != f"{jar_digest}  remote-ops-guacamole-extension-0.1.0.jar":
             raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed production JAR hash differs")
         try:
@@ -727,6 +784,8 @@ class NativeCandidateBuilder:
             raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed production JAR validation is invalid") from exc
         if not isinstance(validation, dict) or validation.get("source_commit") != self.request.source_commit or validation.get("sha256") != jar_digest:
             raise NativeBuildError("RESUME_OUTPUT_CHANGED", "completed production JAR validation is not bound")
+        if validation != exported.get("jar", {}).get("validation"):
+            raise NativeBuildError("RESUME_OUTPUT_CHANGED", "JAR validation differs from private export receipt")
         for target in (self.request.api_target, self.request.gateway_target, self.request.frontend_target):
             owned = self._owned_identity("final-tag", target)
             if not owned:
@@ -760,6 +819,8 @@ class NativeCandidateBuilder:
         if jar.is_symlink() or not jar.is_file() or sidecar.is_symlink() or not sidecar.is_file() or not validation.is_file():
             raise NativeBuildError("JAR_OUTPUT_INVALID", "staged production JAR output is incomplete")
         digest = sha256_file(jar)
+        if digest != self._jar_receipt().get("sha256"):
+            raise NativeBuildError("JAR_OUTPUT_INVALID", "staged JAR differs from private build receipt")
         if sidecar.read_text(encoding="ascii").strip() != f"{digest}  remote-ops-guacamole-extension-0.1.0.jar":
             raise NativeBuildError("JAR_OUTPUT_INVALID", "staged production JAR hash differs")
         try:
@@ -805,6 +866,7 @@ class NativeCandidateBuilder:
             raise NativeBuildError("JAR_OUTPUT_INVALID", "unable to publish production JAR into staging") from exc
         staged = self._verify_staged_jar(stage)
         source_row = dict(row)
+        source_row["kind"] = "jar"
         source_row["source_path"] = source.relative_to(self.run_root).as_posix() if self.run_root is not None else source.name
         source_row["path"] = staged["path"]
         source_row["validation_path"] = "jar/validation.json"
@@ -861,13 +923,28 @@ class NativeCandidateBuilder:
             ):
                 if not request.output_directory.is_dir() or request.output_directory.is_symlink():
                     raise NativeBuildError("RESUME_UNKNOWN", "unknown publication state requires output verification")
-                verify_owner_marker(request.output_directory, self.run_id)
+                transfer = journal.data.get("publication_transfer", {})
+                if transfer.get("source") != str(self.stage_output) or transfer.get("target") != str(request.output_directory):
+                    raise NativeBuildError("RESUME_UNKNOWN", "publication transfer receipt is missing")
+                verify_owner_marker(request.output_directory, self.run_id, transferred_from=self.stage_output,
+                                    directory_identity=(transfer.get("device"), transfer.get("inode")),
+                                    marker_sha256=transfer.get("marker_sha256"), allow_removed_after_transfer=True)
                 self._verify_published_output(require_result=False)
+                sync_directory(request.output_directory)
+                sync_directory(request.output_directory.parent)
                 self.output_published = True
                 self.publication_state = "published"
                 cleanup_failures.extend(self._cleanup_owned_stage_tags())
+                cleanup_failures.extend(self._cleanup_owned_containers())
                 journal.set_cleanup("PENDING" if cleanup_failures else "COMPLETE", failures=cleanup_failures or None)
-                journal.record_phase("PUBLISH", "COMPLETE", output=str(request.output_directory), resumed_cleanup=True)
+                if cleanup_failures:
+                    raise NativeBuildError("RESUME_UNKNOWN", "publication owned cleanup is not complete")
+                journal.resolve_publication(output=str(request.output_directory), evidence={
+                    "directory_verified": True, "artifacts_verified": True,
+                    "final_tags_verified": True, "owned_cleanup_complete": True,
+                })
+                (request.output_directory / ".native-build-owner").unlink(missing_ok=True)
+                sync_directory(request.output_directory)
                 journal.write_result(request.output_directory)
                 return dict(journal.data)
             else:
@@ -875,16 +952,25 @@ class NativeCandidateBuilder:
                 journal.data["input_snapshot"] = snapshot
                 journal.record_phase("PLAN", "COMPLETE", input_digest=digest, source_commit=request.source_commit)
             if request.resume_run is not None and journal.phase_complete("PUBLISH") and request.output_directory.is_dir():
-                self._verify_published_output()
+                self._verify_published_output(require_result=(request.output_directory / "result.json").exists())
                 self.output_published = True
                 self.publication_state = "published"
                 cleanup_failures.extend(
                     cleanup_stage_tags(self.docker, self.stage_results, journal) if self.stage_results else []
                 )
                 cleanup_failures.extend(self._cleanup_owned_stage_tags())
+                cleanup_failures.extend(self._cleanup_owned_containers())
                 journal.set_cleanup("PENDING" if cleanup_failures else "COMPLETE", failures=cleanup_failures or None)
                 journal.write_result(request.output_directory)
                 return dict(journal.data)
+            if request.resume_run is not None:
+                unresolved = [phase for phase, row in journal.data.get("phase_results", {}).items()
+                              if row.get("state") in {"RUNNING", "UNKNOWN"}]
+                if unresolved:
+                    raise NativeBuildError("RESUME_UNKNOWN", "interrupted phase requires explicit evidence resolution")
+                pending_failures = self._cleanup_owned_containers()
+                if pending_failures:
+                    raise NativeBuildError("RESUME_UNKNOWN", "owned containers must be settled before retry")
             self._check_output_and_tags(stage_tags)
             current_phase = "JAR"
             if journal.phase_complete("JAR"):
@@ -923,7 +1009,19 @@ class NativeCandidateBuilder:
                     ("gateway", lambda: rebased.build_component("gateway", gateway_baseline, rebase_context, stage_tags["gateway"])),
                     ("frontend", lambda: FrontendImageBuilder(self.docker, journal, request.source_commit, legacy_reference=legacy_reference).build(frontend_context, stage_tags["frontend"])),
                 )
+                if request.resume_run is not None:
+                    for old in journal.data.get("artifacts", []):
+                        if old.get("kind") != "image" or old.get("component") not in stage_tags:
+                            continue
+                        tag = stage_tags[old["component"]]
+                        if old.get("stage_tag") != tag or self._owned_identity("image", tag) != old.get("image_id"):
+                            raise NativeBuildError("RESUME_IMAGES_INVALID", "completed component ownership changed")
+                        if self.docker.image_id(tag) != old["image_id"]:
+                            raise NativeBuildError("RESUME_IMAGES_INVALID", "completed component identity changed")
+                        self.stage_results[old["component"]] = dict(old)
                 for component, build in pending_results:
+                    if component in self.stage_results:
+                        continue
                     result = build()
                     result = dict(result)
                     result["tag_suffix"] = request.image_tag
@@ -945,13 +1043,18 @@ class NativeCandidateBuilder:
                 manifest = manifest_rows
             else:
                 journal.record_phase("EXPORT_VALIDATE", "RUNNING")
+                prior = [row for row in journal.data.get("artifacts", []) if row.get("kind") in {"image-archive", "jar-export"}]
+                if prior:
+                    journal.data.setdefault("superseded_artifacts", []).extend(prior)
+                    journal.data["artifacts"] = [row for row in journal.data["artifacts"] if row.get("kind") not in {"image-archive", "jar-export"}]
+                    journal.write()
                 if self.stage_output.exists():
                     raise NativeBuildError("OUTPUT_STAGE_COLLISION", "native staging output appeared before export")
                 self.stage_output.mkdir(mode=0o755, parents=True, exist_ok=False)
                 write_owner_marker(self.stage_output, self.run_id)
                 manifest = export_archives(
                     self.docker,
-                    request.repository,
+                    frozen.context,
                     self.stage_results,
                     official,
                     self.stage_output,
@@ -965,9 +1068,22 @@ class NativeCandidateBuilder:
                     manifest=manifest,
                     jar=jar_export,
                     output_stage=str(self.stage_output),
+                    public_file_hashes={relative: sha256_file(self.stage_output / relative) for relative in (
+                        "MANIFEST.json", "MANIFEST.sha256", "ARCHIVES.sha256", "SOURCE-COMMIT.txt",
+                        "jar/remote-ops-guacamole-extension-0.1.0.jar", "jar/validation.json", "jar/JAR.sha256",
+                    )},
                 )
             if journal.phase_complete("EXPORT_VALIDATE"):
                 self._verify_staged_jar(self.stage_output_required)
+                exported = journal.data["phase_results"]["EXPORT_VALIDATE"]
+                hashes = exported.get("public_file_hashes")
+                if not isinstance(hashes, dict) or len(hashes) != 7:
+                    raise NativeBuildError("RESUME_EXPORT_INVALID", "private export integrity receipt is incomplete")
+                for relative, expected in hashes.items():
+                    path = self.stage_output_required / relative
+                    ensure_no_symlink_path(path, allow_missing_leaf=False)
+                    if not path.is_file() or sha256_file(path) != expected:
+                        raise NativeBuildError("RESUME_EXPORT_INVALID", "staged export differs from private receipt")
             current_phase = "PUBLISH"
             if journal.phase_complete("PUBLISH"):
                 if not request.output_directory.is_dir():
@@ -984,6 +1100,13 @@ class NativeCandidateBuilder:
                 if self.stage_output is None:
                     raise NativeBuildError("OUTPUT_STAGE_MISSING", "native staging output is missing")
                 verify_owner_marker(self.stage_output, self.run_id)
+                directory_info = self.stage_output.lstat()
+                journal.data["publication_transfer"] = {
+                    "source": str(self.stage_output), "target": str(request.output_directory),
+                    "device": directory_info.st_dev, "inode": directory_info.st_ino,
+                    "marker_sha256": sha256_file(self.stage_output / ".native-build-owner"),
+                }
+                journal.write()
                 publication = rename_noreplace(self.stage_output, request.output_directory, owner_run_id=self.run_id)
                 if publication is None:
                     publication = PublicationResult("published", self.stage_output, request.output_directory)
@@ -1004,6 +1127,7 @@ class NativeCandidateBuilder:
                 journal.record_phase("PUBLISH", "COMPLETE", output=str(request.output_directory))
             failures = cleanup_stage_tags(self.docker, self.stage_results, journal)
             cleanup_failures.extend(failures)
+            cleanup_failures.extend(self._cleanup_owned_containers())
             if cleanup_failures:
                 journal.set_cleanup("PENDING", failures=cleanup_failures)
             else:
@@ -1015,11 +1139,14 @@ class NativeCandidateBuilder:
                 self._record_failure(current_phase, exc)
             except BaseException:
                 pass
+            cleanup_failures.extend(self._cleanup_owned_containers())
             if self.publication_state == "not_published":
                 cleanup_failures.extend(self._rollback_published_tags())
-                cleanup_failures.extend(cleanup_stage_tags(self.docker, self.stage_results, journal) if self.stage_results else [])
-                cleanup_failures.extend(self._cleanup_owned_stage_tags())
-                cleanup_failures.extend(self._remove_owned_stage_output())
+                # Validated component artifacts are retained for a same-input
+                # retry. Only unvalidated owned staging objects are discarded.
+                cleanup_failures.extend(self._cleanup_owned_stage_tags(preserve_verified_artifacts=True))
+                if not journal.phase_complete("EXPORT_VALIDATE"):
+                    cleanup_failures.extend(self._remove_owned_stage_output())
             else:
                 cleanup_failures.extend(cleanup_stage_tags(self.docker, self.stage_results, journal) if self.stage_results else [])
                 cleanup_failures.extend(self._cleanup_owned_stage_tags())

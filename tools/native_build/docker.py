@@ -6,6 +6,9 @@ import os
 import shutil
 import subprocess
 import time
+import re
+import stat
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -76,6 +79,14 @@ class DockerAdapter:
             raise NativeBuildError("DOCKER_RUN_ALREADY_BOUND", "Docker adapter is already bound to another run")
         self._bound_journal = journal
         self._bound_run_root = run_root
+        # A resume creates a fresh adapter. Continue the private log namespace
+        # instead of overwriting (or colliding with) the first run's evidence.
+        for path in run_root.glob("docker-log-*-*.log"):
+            match = re.fullmatch(r"docker-log-(\d+)-[a-z]+\.log", path.name)
+            if match:
+                if path.is_symlink() or not path.is_file():
+                    raise NativeBuildError("DOCKER_RUN_ROOT_INVALID", "private log path is unsafe")
+                self._log_sequence = max(self._log_sequence, int(match[1]))
 
     def _receipt_path(self) -> Path:
         if self._bound_run_root is None:
@@ -85,7 +96,12 @@ class DockerAdapter:
     def _append_receipt(self, row: Mapping[str, Any]) -> None:
         path = self._receipt_path()
         payload = (json.dumps(dict(row), ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
-        with path.open("ab") as stream:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o600)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or path.is_symlink():
+            os.close(fd)
+            raise NativeBuildError("DOCKER_RUN_ROOT_INVALID", "private command receipt is unsafe")
+        with os.fdopen(fd, "ab") as stream:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
@@ -103,6 +119,57 @@ class DockerAdapter:
             os.fsync(stream.fileno())
         return hashlib.sha256(data).hexdigest()
 
+    def pending_owned_containers(self) -> dict[str, Mapping[str, Any]]:
+        latest: dict[str, Mapping[str, Any]] = {}
+        if self._bound_journal is not None:
+            for row in self._bound_journal.data.get("owned_objects", []):
+                if row.get("kind") in {"container", "container-intent"}:
+                    latest[str(row.get("identity", ""))] = row
+        return {cid: row for cid, row in latest.items() if row.get("state") not in {"CLEANED", "RESOLVED"}}
+
+    def cleanup_confirmed_containers(self) -> list[str]:
+        failures: list[str] = []
+        for identifier, row in self.pending_owned_containers().items():
+            # UNKNOWN must be independently resolved, never guessed from an
+            # image, name, or a repeated start/wait request.
+            if row.get("state") != "CLEANUP_PENDING":
+                failures.append("OWNED_CONTAINER_UNRESOLVED")
+                continue
+            try:
+                ids = self.run(("ps", "-aq", "--no-trunc")).stdout.splitlines()
+                if identifier in ids:
+                    current = self.container_inspect(identifier)
+                    if current.get("Id") != identifier or current.get("State", {}).get("Running") is not False:
+                        failures.append("OWNED_CONTAINER_UNRESOLVED")
+                        continue
+                    self.run(("container", "rm", identifier))
+                    if identifier in self.run(("ps", "-aq", "--no-trunc")).stdout.splitlines():
+                        failures.append("CONTAINER_CLEANUP_FAILED")
+                        continue
+                self._record_owned("container", identifier, purpose=row.get("purpose"), state="CLEANED", ended_at=time.time())
+            except (NativeBuildError, ValueError, TypeError):
+                failures.append("CONTAINER_CLEANUP_FAILED")
+        return failures
+
+    def run_external(self, arguments: Sequence[str], *, purpose: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        """Capture ordinary build-command streams in the same private run."""
+        started = time.time()
+        try:
+            result = subprocess.run(list(arguments), check=False, capture_output=True, text=True, encoding="utf-8", errors="replace", **kwargs)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            if self._bound_run_root is not None:
+                stdout = getattr(exc, "stdout", "") or ""
+                stderr = getattr(exc, "stderr", "") or ""
+                if isinstance(stdout, bytes):
+                    stdout = stdout.decode("utf-8", errors="replace")
+                if isinstance(stderr, bytes):
+                    stderr = stderr.decode("utf-8", errors="replace")
+                self._append_receipt({"purpose": purpose, "start": started, "end": time.time(), "exit": None, "state": "UNKNOWN", "stdout_sha256": self._write_private_log("stdout", stdout), "stderr_sha256": self._write_private_log("stderr", stderr)})
+            raise NativeBuildError("COMMAND_TIMEOUT" if isinstance(exc, subprocess.TimeoutExpired) else "COMMAND_UNAVAILABLE", "external build command did not complete") from None
+        if self._bound_run_root is not None:
+            self._append_receipt({"purpose": purpose, "start": started, "end": time.time(), "elapsed": time.time()-started, "exit": result.returncode, "stdout_sha256": self._write_private_log("stdout", result.stdout), "stderr_sha256": self._write_private_log("stderr", result.stderr)})
+        return result
+
     def _record_owned(self, kind: str, identity: str, **values: Any) -> None:
         if self._bound_journal is None:
             raise NativeBuildError("DOCKER_RUN_NOT_BOUND", "Docker execute path is not bound to a run")
@@ -117,11 +184,14 @@ class DockerAdapter:
             raise NativeBuildError("DOCKER_ARGUMENT_INVALID", "owned container arguments must omit run and --rm")
         started_at = time.time()
         self._command_sequence += 1
+        intent = uuid.uuid4().hex
+        self._record_owned("container-intent", intent, purpose=purpose, state="REQUESTED", started_at=started_at)
         created = self.run(("create", *tuple(str(value) for value in arguments)))
         identifier = created.stdout.strip().lower()
         if len(identifier) != 64 or any(char not in "0123456789abcdef" for char in identifier):
             raise NativeBuildError("CONTAINER_ID_INVALID", "docker create did not return a full container ID")
         self._record_owned("container", identifier, purpose=purpose, state="CREATED", started_at=started_at)
+        self._record_owned("container-intent", intent, purpose=purpose, state="RESOLVED", container_id=identifier)
         self._owned_starts[identifier] = started_at
         self._append_receipt({"purpose": purpose, "container_id": identifier, "state": "CREATED", "start": started_at})
         return identifier
@@ -152,15 +222,29 @@ class DockerAdapter:
         stderr_hash = self._write_private_log("stderr", logs.stderr)
         inspect_result = self.run(("container", "inspect", identifier), check=False)
         inspect_hash = self._write_private_log("inspect", inspect_result.stdout + inspect_result.stderr)
+        try:
+            documents = json.loads(inspect_result.stdout)
+            current = documents[0] if isinstance(documents, list) and len(documents) == 1 else None
+            valid_end = (inspect_result.returncode == 0 and isinstance(current, dict)
+                         and current.get("Id") == identifier
+                         and current.get("State", {}).get("Running") is False
+                         and type(exit_code) is int
+                         and current.get("State", {}).get("ExitCode") == exit_code)
+        except (ValueError, TypeError):
+            valid_end = False
+        if not valid_end:
+            self._finish_owned(identifier, purpose=purpose, exit_code=None, unknown=True)
+            raise NativeBuildError("CONTAINER_END_UNKNOWN", "owned container termination could not be confirmed")
         cleanup = self.run(("container", "rm", "-f", identifier), check=False)
-        if cleanup.returncode != 0:
+        absence = self.run(("ps", "-aq", "--no-trunc"), check=False)
+        if cleanup.returncode != 0 or absence.returncode != 0 or identifier in absence.stdout.splitlines():
             self._record_owned("container", identifier, purpose=purpose, state="CLEANUP_PENDING", ended_at=ended_at)
             self._append_receipt({"purpose": purpose, "container_id": identifier, "state": "CLEANUP_PENDING", "end": ended_at, "exit": exit_code, "stdout_sha256": stdout_hash, "stderr_sha256": stderr_hash, "inspect_sha256": inspect_hash})
             raise NativeBuildError("CONTAINER_CLEANUP_FAILED", "owned Docker container cleanup failed")
         self._record_owned("container", identifier, purpose=purpose, state="CLEANED", ended_at=ended_at, exit_code=exit_code)
         started_at = self._owned_starts.pop(identifier, ended_at)
         self._append_receipt({"purpose": purpose, "container_id": identifier, "state": "CLEANED", "end": ended_at, "elapsed": max(0.0, ended_at - started_at), "exit": exit_code, "stdout_sha256": stdout_hash, "stderr_sha256": stderr_hash, "inspect_sha256": inspect_hash})
-        return DockerResult(stdout=logs.stdout, stderr=logs.stderr, returncode=0 if exit_code is None else exit_code)
+        return DockerResult(stdout=logs.stdout, stderr=logs.stderr, returncode=exit_code)
 
     def begin_owned(self, arguments: Sequence[str], *, purpose: str) -> str:
         return self._begin_owned(arguments, purpose=purpose)

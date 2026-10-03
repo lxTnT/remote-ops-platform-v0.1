@@ -53,14 +53,18 @@ class NativeBuildContractTests(unittest.TestCase):
                 blobs[f"blobs/sha256/{digest}"] = payload
                 return f"sha256:{digest}"
 
-            config_digest = add_blob(json.dumps({"architecture": "amd64", "os": "linux"}).encode())
             layer_digest = add_blob(b"layer")
+            config = {"Labels": {"org.opencontainers.image.revision": "a" * 40}}
+            config_digest = add_blob(json.dumps({"architecture": "amd64", "os": "linux", "config": config, "rootfs": {"type": "layers", "diff_ids": [layer_digest]}}).encode())
+
+            def descriptor(digest, media_type):
+                return {"digest": digest, "mediaType": media_type, "size": len(blobs["blobs/sha256/" + digest[7:]])}
             image_manifest = json.dumps(
                 {
                     "schemaVersion": 2,
                     "mediaType": "application/vnd.oci.image.manifest.v1+json",
-                    "config": {"digest": config_digest},
-                    "layers": [{"digest": layer_digest}],
+                    "config": descriptor(config_digest, "application/vnd.oci.image.config.v1+json"),
+                    "layers": [descriptor(layer_digest, "application/vnd.oci.image.layer.v1.tar")],
                 },
                 separators=(",", ":"),
             ).encode()
@@ -72,7 +76,7 @@ class NativeBuildContractTests(unittest.TestCase):
                     "mediaType": "application/vnd.oci.image.index.v1+json",
                     "manifests": [
                         {
-                            "digest": descriptor_digest,
+                            **descriptor(descriptor_digest, "application/vnd.oci.image.manifest.v1+json"),
                             "annotations": {
                                 "io.containerd.image.name": f"docker.io/{repository}:{tag}",
                                 "org.opencontainers.image.ref.name": tag,
@@ -91,7 +95,7 @@ class NativeBuildContractTests(unittest.TestCase):
                     info = tarfile.TarInfo(name)
                     info.size = len(payload)
                     stream.addfile(info, io.BytesIO(payload))
-            identity = _validate_archive(archive_path, image, custom=True, planned={"Id": descriptor_digest})
+            identity = _validate_archive(archive_path, image, custom=True, planned={"Id": descriptor_digest, "Architecture": "amd64", "Os": "linux", "Config": config, "RootFS": {"Type": "layers", "Layers": [layer_digest]}})
             self.assertEqual(identity["oci_descriptor"], descriptor_digest)
 
     def test_request_rejects_relative_output_and_tagged_baseline(self) -> None:

@@ -83,25 +83,30 @@ class StrictArchiveDocker:
             blobs[f"blobs/sha256/{digest}"] = payload
             return f"sha256:{digest}"
 
-        config_digest = add_blob(json.dumps({"architecture": "amd64", "os": "linux"}).encode())
         layer_digest = add_blob(b"layer")
+        config = {"Labels": {"org.opencontainers.image.revision": "a" * 40} if custom else {}, "Env": ["FIXTURE=" + image]}
+        rootfs = {"type": "layers", "diff_ids": [layer_digest]}
+        config_digest = add_blob(json.dumps({"architecture": "amd64", "os": "linux", "config": config, "rootfs": rootfs}).encode())
+
+        def descriptor(digest, media_type):
+            return {"digest": digest, "mediaType": media_type, "size": len(blobs["blobs/sha256/" + digest[7:]])}
         image_manifest = json.dumps(
             {
                 "schemaVersion": 2,
                 "mediaType": "application/vnd.oci.image.manifest.v1+json",
-                "config": {"digest": config_digest},
-                "layers": [{"digest": layer_digest}],
+                "config": descriptor(config_digest, "application/vnd.oci.image.config.v1+json"),
+                "layers": [descriptor(layer_digest, "application/vnd.oci.image.layer.v1.tar")],
             },
             separators=(",", ":"),
         ).encode()
         descriptor_digest = add_blob(image_manifest)
-        self.planned[image] = {"Id": descriptor_digest, "Architecture": "amd64", "Os": "linux"}
+        self.planned[image] = {"Id": descriptor_digest, "Architecture": "amd64", "Os": "linux", "Config": config, "RootFS": {"Type": "layers", "Layers": [layer_digest]}}
         repository, tag = image.rsplit(":", 1)
         annotations = (
             {}
             if custom and self.tagged_custom
             else {
-                "io.containerd.image.name": f"docker.io/{repository}:{tag}",
+                "io.containerd.image.name": f"docker.io/{repository if '/' in repository else 'library/' + repository}:{tag}",
                 "org.opencontainers.image.ref.name": tag,
             }
             if not custom
@@ -111,7 +116,7 @@ class StrictArchiveDocker:
             {
                 "schemaVersion": 2,
                 "mediaType": "application/vnd.oci.image.index.v1+json",
-                "manifests": [{"digest": descriptor_digest, "annotations": annotations}],
+                "manifests": [{**descriptor(descriptor_digest, "application/vnd.oci.image.manifest.v1+json"), "annotations": annotations}],
             },
             separators=(",", ":"),
         ).encode()

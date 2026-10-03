@@ -1,16 +1,14 @@
 from __future__ import annotations
 
 import json
-import hashlib
 import os
 import re
 import shlex
 import shutil
 import subprocess
 import sys
-import tarfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Mapping
 
 from .contracts import (
@@ -264,11 +262,27 @@ def _shell_install_script(config: Mapping[str, str], *, wheel_name: str, manifes
     )
 
 
-def _metadata_probe_script(paths: Iterable[str]) -> str:
+GENERATED_MANIFESTS = frozenset({
+    "/usr/local/share/remote-ops/backend-source-manifest.json",
+    "/usr/local/share/remote-ops/gateway-source-manifest.json",
+})
+
+
+def _metadata_probe_script(paths: Iterable[str], verification_command: Iterable[str] = ()) -> str:
     encoded = json.dumps(list(paths), separators=(",", ":"))
+    command = list(verification_command)
+    prefix = ""
+    if command:
+        prefix = (
+            "import subprocess, sys\n"
+            f"verification = subprocess.run([sys.executable, *{command!r}], capture_output=True, text=True)\n"
+            "sys.stderr.write(verification.stdout + verification.stderr)\n"
+            "if verification.returncode: sys.exit(verification.returncode)\n"
+        )
     return (
-        "import hashlib, json, os, stat\n"
+        prefix + "import hashlib, json, os, stat\n"
         f"paths = {encoded}\n"
+        f"manifests = {sorted(GENERATED_MANIFESTS)!r}\n"
         "rows = []\n"
         "for path in paths:\n"
         " st = os.lstat(path)\n"
@@ -277,12 +291,16 @@ def _metadata_probe_script(paths: Iterable[str]) -> str:
         " elif stat.S_ISDIR(st.st_mode): kind = 'directory'\n"
         " else: kind = 'other'\n"
         " digest = hashlib.sha256(open(path, 'rb').read()).hexdigest() if kind == 'file' else None\n"
-        " rows.append({'path': path, 'kind': kind, 'mode': stat.S_IMODE(st.st_mode), 'uid': st.st_uid, 'gid': st.st_gid, 'sha256': digest})\n"
+        " semantic = None\n"
+        " if kind == 'file' and path in manifests:\n"
+        "  with open(path, encoding='utf-8') as f: document = json.load(f)\n"
+        "  semantic = hashlib.sha256((json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(',', ':')) + '\\n').encode('utf-8')).hexdigest()\n"
+        " rows.append({'path': path, 'kind': kind, 'mode': stat.S_IMODE(st.st_mode), 'uid': st.st_uid, 'gid': st.st_gid, 'sha256': digest, 'semantic_sha256': semantic})\n"
         "print(json.dumps(rows, separators=(',', ':')))\n"
     )
 
 
-def _verify_metadata(docker: DockerAdapter, image: str, expected: Mapping[str, tuple[str, int, int, int]]) -> list[dict[str, Any]]:
+def _verify_metadata(docker: DockerAdapter, image: str, expected: Mapping[str, tuple[str, int, int, int]], *, verification_command: Iterable[str] = ()) -> list[dict[str, Any]]:
     result = docker.run_owned(
         (
             "--platform",
@@ -293,7 +311,7 @@ def _verify_metadata(docker: DockerAdapter, image: str, expected: Mapping[str, t
             "python",
             image,
             "-c",
-            _metadata_probe_script(expected),
+            _metadata_probe_script(expected, verification_command),
         ),
         purpose="VERIFY_IMAGE_METADATA",
         timeout=600,
@@ -365,6 +383,8 @@ def load_legacy_reference(path: Path, expected_sha256: str, source_commit: str) 
                 raise NativeBuildError("LEGACY_REFERENCE_INVALID", "legacy metadata mode/owner is incomplete") from exc
             byte_hash = metadata.get("sha256", metadata.get("bytes_sha256"))
             semantic_hash = metadata.get("semantic_sha256")
+            if semantic_hash is not None and path not in GENERATED_MANIFESTS:
+                raise NativeBuildError("LEGACY_REFERENCE_INVALID", "semantic comparison is restricted to generated source manifests")
             if metadata["kind"] == "file" and byte_hash is None and semantic_hash is None:
                 raise NativeBuildError("LEGACY_REFERENCE_INVALID", "legacy verifier/source file hash is missing")
             if byte_hash is not None and not re.fullmatch(r"[0-9a-f]{64}", str(byte_hash)):
@@ -398,7 +418,12 @@ def validate_legacy_metadata(rows: Iterable[Mapping[str, Any]], reference: Mappi
     validate_final_view(rows, expected)
     actual = {str(row.get("path")): row for row in rows}
     for path, metadata in reference.items():
-        if metadata["kind"] == "file" and metadata.get("sha256") is not None and actual[path].get("sha256") != metadata.get("sha256"):
+        if metadata["kind"] != "file":
+            continue
+        if metadata.get("semantic_sha256") is not None:
+            if path not in GENERATED_MANIFESTS or actual[path].get("semantic_sha256") != metadata["semantic_sha256"]:
+                raise NativeBuildError("LEGACY_METADATA_MISMATCH", f"generated manifest semantics differ: {path}")
+        elif not metadata.get("sha256") or actual[path].get("sha256") != metadata["sha256"]:
             raise NativeBuildError("LEGACY_METADATA_MISMATCH", f"legacy file bytes differ: {path}")
 
 
@@ -566,9 +591,6 @@ class RebasedImageBuilder:
             )
             if config["runtime_env_target"]:
                 verify_args += ("--runtime-env", config["runtime_env_target"])
-            verify_result = self.docker.run_owned(verify_args, purpose=f"VERIFY_REBASE_{component_name}", timeout=1800)
-            if verify_result.returncode != 0:
-                raise NativeBuildError("IMAGE_VERIFIER_FAILED", f"offline image verifier failed: {component_name}")
             expected_metadata: dict[str, tuple[str, int, int, int]] = {
                 "/usr/local/bin/fe012-21-contract-preflight": ("file", 0o555, 0, 0),
                 config["entrypoint_target"]: ("file", 0o555, 0, 0),
@@ -590,15 +612,24 @@ class RebasedImageBuilder:
             required_reference_paths.update(
                 f"/workspace/{config['component']}/{relative}" for relative in controlled_files
             )
+            controlled_root = PurePosixPath(f"/workspace/{config['component']}")
+            required_directories = {str(controlled_root)}
+            for relative in controlled_files:
+                for parent in (controlled_root / relative).parents:
+                    if parent == controlled_root or controlled_root in parent.parents:
+                        required_directories.add(str(parent))
+            required_reference_paths.update(required_directories)
             if not required_reference_paths.issubset(reference_files):
                 raise NativeBuildError("LEGACY_REFERENCE_INVALID", f"legacy metadata is incomplete for {component_name}")
+            if any(reference_files[path].get("kind") != "directory" for path in required_directories):
+                raise NativeBuildError("LEGACY_REFERENCE_INVALID", "controlled source directory metadata is incomplete")
             merged_expected = dict(expected_metadata)
             for path, metadata in reference_files.items():
                 expected_value = (str(metadata["kind"]), int(metadata["mode"]), int(metadata["uid"]), int(metadata["gid"]))
                 if path in merged_expected and merged_expected[path] != expected_value:
                     raise NativeBuildError("LEGACY_REFERENCE_INVALID", f"legacy metadata conflicts with required path: {path}")
                 merged_expected[path] = expected_value
-            metadata_rows = _verify_metadata(self.docker, stage_id, merged_expected)
+            metadata_rows = _verify_metadata(self.docker, stage_id, merged_expected, verification_command=verify_args[7:])
             validate_legacy_metadata(metadata_rows, reference_files)
             result = {
                 "component": component_name,
@@ -654,7 +685,7 @@ def resolve_frontend_toolchain() -> dict[str, str]:
     }
 
 
-def build_frontend_assets(context: Path) -> dict[str, Any]:
+def build_frontend_assets(context: Path, docker: DockerAdapter | None = None) -> dict[str, Any]:
     frontend = context / "frontend"
     if not (frontend / "package.json").is_file() or (frontend / "package.json").is_symlink():
         raise NativeBuildError("FRONTEND_INPUT_MISSING", "frontend package.json is missing")
@@ -668,16 +699,10 @@ def build_frontend_assets(context: Path) -> dict[str, Any]:
         (npm, "--prefix", str(frontend), "run", "build"),
     ):
         try:
-            result = subprocess.run(
-                list(arguments),
-                check=False,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=1800,
-                env=environment,
-            )
+            if docker is not None:
+                result = docker.run_external(arguments, purpose="FRONTEND_ASSETS", timeout=1800, env=environment)
+            else:
+                result = subprocess.run(list(arguments), check=False, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800, env=environment)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise NativeBuildError("FRONTEND_BUILD_FAILED", "frontend command could not complete") from exc
         if result.returncode != 0:
@@ -731,7 +756,7 @@ done
 
 def _verify_frontend_reference(docker: DockerAdapter, image_id: str, reference: Mapping[str, Mapping[str, Any]]) -> None:
     result = docker.run_owned(
-        ("--platform", "linux/amd64", "--network", "none", "--entrypoint", "/bin/sh", image_id, "-ceu", _frontend_metadata_probe_script()),
+        ("--platform", "linux/amd64", "--network", "none", "--entrypoint", "/bin/sh", image_id, "-ceu", _frontend_permissions_script() + "\n" + _frontend_metadata_probe_script()),
         purpose="VERIFY_FRONTEND_METADATA",
         timeout=600,
     )
@@ -760,7 +785,7 @@ class FrontendImageBuilder:
         self.legacy_reference = legacy_reference
 
     def build(self, context: Path, stage_tag: str) -> dict[str, Any]:
-        assets = build_frontend_assets(context)
+        assets = build_frontend_assets(context, self.docker)
         base = "nginx:1.27-alpine"
         if not self.docker.image_present(base):
             raise NativeBuildError("OFFICIAL_IMAGE_UNAVAILABLE", "frontend base image is not present locally")
@@ -791,18 +816,9 @@ class FrontendImageBuilder:
         labels = image_labels(inspect)
         if labels.get("org.opencontainers.image.revision") != self.source_commit or labels.get("com.remoteops.build.mode") != "online":
             raise NativeBuildError("IMAGE_PROVENANCE_INVALID", "frontend image labels do not match frozen inputs")
-        permission_result = self.docker.run_owned(
-            ("--platform", "linux/amd64", "--network", "none", "--entrypoint", "/bin/sh", image_id, "-ceu", _frontend_permissions_script()),
-            purpose="VERIFY_FRONTEND_PERMISSIONS",
-            timeout=600,
-        )
-        if permission_result.returncode != 0:
-            raise NativeBuildError("FRONTEND_PERMISSION_CHECK_FAILED", "Frontend final permission probe failed")
-        if self.legacy_reference is not None:
-            reference_files = self.legacy_reference.components.get("frontend")
-            if not reference_files:
-                raise NativeBuildError("LEGACY_REFERENCE_INVALID", "legacy metadata is missing for frontend")
-            _verify_frontend_reference(self.docker, image_id, reference_files)
+        if self.legacy_reference is None or not self.legacy_reference.components.get("frontend"):
+            raise NativeBuildError("LEGACY_REFERENCE_INVALID", "legacy metadata is missing for frontend")
+        _verify_frontend_reference(self.docker, image_id, self.legacy_reference.components["frontend"])
         result = {
             "component": "frontend",
             "image": "remote-ops/frontend",
@@ -844,143 +860,9 @@ def _safe_archive_name(image: str) -> str:
     return image.replace("/", "_").replace(":", "_") + "-linux-amd64.tar"
 
 
-def _validate_archive(
-    archive: Path,
-    image: str,
-    *,
-    custom: bool,
-    planned: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    config_payload: bytes | None = None
-    layer_digests: list[str] = []
-    image_manifest: Mapping[str, Any] | None = None
-    try:
-        with tarfile.open(archive, "r:") as stream:
-            manifest_count = index_count = 0
-            manifest_document: Any = None
-            index_document: Any = None
-            member_names: set[str] = set()
-            for member in stream:
-                name = member.name.replace("\\", "/")
-                if name.startswith("/") or ".." in name.split("/"):
-                    raise NativeBuildError("ARCHIVE_UNSAFE", "Docker archive contains an unsafe member path")
-                member_names.add(name)
-                payload = stream.extractfile(member) if member.isfile() else None
-                if name == "manifest.json":
-                    manifest_count += 1
-                    if payload is None:
-                        raise NativeBuildError("ARCHIVE_INVALID", "Docker archive manifest is not a regular file")
-                    manifest_document = json.loads(payload.read().decode("utf-8"))
-                elif name == "index.json":
-                    index_count += 1
-                    if payload is None:
-                        raise NativeBuildError("ARCHIVE_INVALID", "Docker archive index is not a regular file")
-                    index_document = json.loads(payload.read().decode("utf-8"))
-            if manifest_count != 1 or index_count != 1:
-                raise NativeBuildError("ARCHIVE_INVALID", "Docker archive must contain one manifest and one OCI index")
-    except (OSError, tarfile.TarError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        if isinstance(exc, NativeBuildError):
-            raise
-        raise NativeBuildError("ARCHIVE_INVALID", "Docker archive cannot be parsed") from exc
-    if not isinstance(manifest_document, list) or len(manifest_document) != 1 or not isinstance(manifest_document[0], dict):
-        raise NativeBuildError("ARCHIVE_INVALID", "Docker archive manifest must contain exactly one image")
-    if not custom and image not in (manifest_document[0].get("RepoTags") or []):
-        raise NativeBuildError("ARCHIVE_TAG_INVALID", "official archive lost its fixed upstream tag")
-    if custom and manifest_document[0].get("RepoTags") != [image]:
-        raise NativeBuildError("ARCHIVE_TAG_INVALID", "custom archive tag is not bound to the requested final tag")
-    if not isinstance(index_document, dict) or index_document.get("schemaVersion") != 2:
-        raise NativeBuildError("ARCHIVE_INVALID", "Docker archive OCI index is invalid")
-    descriptors = index_document.get("manifests")
-    if not isinstance(descriptors, list) or len(descriptors) != 1 or not isinstance(descriptors[0], dict):
-        raise NativeBuildError("ARCHIVE_INVALID", "Docker archive OCI index must contain one image")
-    if custom:
-        annotations = descriptors[0].get("annotations") or {}
-        repository, tag = image.rsplit(":", 1)
-        if annotations.get("io.containerd.image.name") != f"docker.io/{repository}:{tag}" or annotations.get("org.opencontainers.image.ref.name") != tag:
-            raise NativeBuildError("ARCHIVE_TAG_INVALID", "custom archive OCI tag is not bound to the requested final tag")
-    config_name = manifest_document[0].get("Config")
-    if not isinstance(config_name, str) or config_name not in member_names:
-        raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "archive manifest does not reference an included config")
-    descriptor = descriptors[0]
-    descriptor_digest = descriptor.get("digest")
-    if not isinstance(descriptor_digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", descriptor_digest):
-        raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "archive OCI descriptor digest is missing or malformed")
-    blob_name = f"blobs/sha256/{descriptor_digest.split(':', 1)[1]}"
-    if blob_name not in member_names:
-        raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "archive OCI descriptor blob is missing")
-    try:
-        with tarfile.open(archive, "r:") as graph:
-            def read_member(name: str) -> bytes:
-                stream = graph.extractfile(name)
-                if stream is None:
-                    raise NativeBuildError("ARCHIVE_GRAPH_INVALID", f"archive graph member is not readable: {name}")
-                return stream.read()
-
-            descriptor_bytes = read_member(blob_name)
-            if hashlib.sha256(descriptor_bytes).hexdigest() != descriptor_digest.split(":", 1)[1]:
-                raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "archive OCI descriptor blob hash differs")
-            image_manifest = json.loads(descriptor_bytes.decode("utf-8"))
-            config_descriptor = image_manifest.get("config") if isinstance(image_manifest, dict) else None
-            layers = image_manifest.get("layers") if isinstance(image_manifest, dict) else None
-            descriptors_to_check = [config_descriptor, *(layers or [])]
-            if not isinstance(config_descriptor, dict) or not isinstance(layers, list):
-                raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "archive image manifest graph is incomplete")
-            expected_config_name = f"blobs/sha256/{str(config_descriptor.get('digest', '')).split(':', 1)[-1]}"
-            if config_name != expected_config_name:
-                raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "legacy archive config is not bound to the OCI config")
-            for child in descriptors_to_check:
-                digest = child.get("digest") if isinstance(child, dict) else None
-                if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-                    raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "archive layer or config digest is malformed")
-                child_name = f"blobs/sha256/{digest.split(':', 1)[1]}"
-                if child_name not in member_names:
-                    raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "archive layer or config blob is missing")
-                if hashlib.sha256(read_member(child_name)).hexdigest() != digest.split(":", 1)[1]:
-                    raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "archive layer or config blob hash differs")
-                if child is config_descriptor:
-                    config_payload = read_member(child_name)
-                else:
-                    layer_digests.append(digest)
-    except (OSError, tarfile.TarError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        if isinstance(exc, NativeBuildError):
-            raise
-        raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "archive image graph cannot be parsed") from exc
-    if planned is None:
-        raise NativeBuildError("ARCHIVE_PLAN_MISSING", f"planned image inspect is missing: {image}")
-    planned_id = str(planned.get("Id", planned.get("image_id", ""))).lower()
-    if descriptor_digest != planned_id:
-        raise NativeBuildError("ARCHIVE_PLAN_MISMATCH", f"archive root identity differs from planned image: {image}")
-    if config_payload is None or not isinstance(image_manifest, Mapping):
-        raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "archive config payload is missing")
-    try:
-        config_document = json.loads(config_payload.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "archive config JSON is invalid") from exc
-    if not isinstance(config_document, dict) or config_document.get("architecture") != "amd64" or config_document.get("os") != "linux":
-        raise NativeBuildError("ARCHIVE_PLAN_MISMATCH", f"archive config platform differs from planned image: {image}")
-    planned_config = planned.get("Config")
-    if isinstance(planned_config, Mapping):
-        archive_config = config_document.get("config")
-        if not isinstance(archive_config, Mapping):
-            raise NativeBuildError("ARCHIVE_PLAN_MISMATCH", "archive effective config is missing")
-        for field in ("Env", "User", "ExposedPorts", "Volumes", "Healthcheck", "StopSignal", "Shell", "OnBuild", "Entrypoint", "Cmd", "WorkingDir"):
-            if planned_config.get(field) != archive_config.get(field):
-                raise NativeBuildError("ARCHIVE_PLAN_MISMATCH", f"archive effective config differs: {field}")
-        planned_labels = planned_config.get("Labels") or {}
-        archive_labels = archive_config.get("Labels") or {}
-        if planned_labels != archive_labels:
-            raise NativeBuildError("ARCHIVE_PLAN_MISMATCH", "archive labels differ from planned image")
-    planned_rootfs = planned.get("RootFS")
-    archive_rootfs = config_document.get("rootfs")
-    if isinstance(planned_rootfs, Mapping) and isinstance(archive_rootfs, Mapping):
-        if planned_rootfs.get("Type") != archive_rootfs.get("type") or list(planned_rootfs.get("Layers") or []) != list(archive_rootfs.get("diff_ids") or []):
-            raise NativeBuildError("ARCHIVE_PLAN_MISMATCH", "archive RootFS differs from planned image")
-    return {
-        "config": config_name,
-        "oci_descriptor": descriptor_digest,
-        "config_sha256": hashlib.sha256(config_payload).hexdigest(),
-        "layer_digests": layer_digests,
-    }
+def _validate_archive(archive: Path, image: str, *, custom: bool, planned: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    from .archive import validate_archive
+    return validate_archive(archive, image, custom=custom, planned=planned)
 
 
 def export_archives(
@@ -1020,14 +902,13 @@ def export_archives(
             raise NativeBuildError("ARCHIVE_SAVE_INVALID", f"Docker save did not produce an archive: {image}")
         if custom:
             try:
-                result = subprocess.run(
+                recorder = docker
+                if not callable(getattr(recorder, "run_external", None)):
+                    recorder = DockerAdapter()
+                    recorder.bind_run(journal, journal.path.parent)
+                result = recorder.run_external(
                     [sys.executable, str(helper), "--archive", str(archive), "--tag", image],
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=600,
+                    purpose="ARCHIVE_TAG_REWRITE", timeout=600,
                 )
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise NativeBuildError("ARCHIVE_REWRITE_FAILED", "Docker archive tag helper could not complete") from exc
