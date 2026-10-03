@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "artifact_id": "native-candidate-builder",
+  "artifact_type": "offline-builder",
+  "platform": "linux/amd64",
+  "build_mode": "BUILT",
+  "reuse_enabled": false,
+  "network": "none",
+  "official_images": [
+    "mysql:8.4",
+    "mysql:8.0",
+    "guacamole/guacamole:1.6.0",
+    "guacamole/guacd:1.6.0",
+    "nginx:1.27-alpine"
+  ],
+  "required_inputs": [
+    "tools/build-native-candidate.py",
+    "tools/native_build",
+    "tools/build-pure-python-wheel.py",
+    "tools/rewrite-docker-archive-tag.py",
+    "tools/artifact-inputs/backend-image.json",
+    "tools/artifact-inputs/gateway-image.json",
+    "tools/artifact-inputs/frontend-image.json",
+    "tools/artifact-inputs/guacamole-extension-jar.json"
+  ],
+  "notes": [
+    "The five official image IDs and repo digests are captured by the native plan and receipt from the existing daemon.",
+    "T2 component reuse remains disabled; every custom artifact is built from the frozen source commit."
+  ]
+}

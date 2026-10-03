@@ -1,0 +1,840 @@
+from __future__ import annotations
+
+import json
+import hashlib
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable, Mapping
+
+from .contracts import (
+    OFFICIAL_IMAGES,
+    NativeBuildError,
+    canonical_json,
+    require_full_image_id,
+    sha256_file,
+)
+from .docker import DockerAdapter, assert_linux_amd64, image_config, image_labels
+from .receipt import ReceiptJournal
+from .source import FrozenSource, write_source_manifest
+from .transaction import validate_final_view
+
+
+@dataclass(frozen=True)
+class Baseline:
+    reference: str
+    image_id: str
+    original_revision: str
+
+
+@dataclass(frozen=True)
+class RebaseContext:
+    frozen: FrozenSource
+    generated: Path
+    wheels: Mapping[str, Path]
+    manifests: Mapping[str, Path]
+
+
+COMPONENTS: Mapping[str, Mapping[str, str]] = {
+    "api": {
+        "component": "backend",
+        "wheel_pattern": "remote_ops_platform_backend-*.whl",
+        "entrypoint_source": "deploy/p2-003/scripts/app-entrypoint.sh",
+        "entrypoint_target": "/usr/local/bin/remote-ops-app-entrypoint",
+        "runtime_env_source": "deploy/p2-003/scripts/runtime-env.sh",
+        "runtime_env_target": "/usr/local/bin/remote-ops-runtime-env",
+        "distribution": "remote-ops-platform-backend",
+        "manifest": "backend-source-manifest.json",
+    },
+    "gateway": {
+        "component": "gateway",
+        "wheel_pattern": "remote_ops_guacamole_gateway-*.whl",
+        "entrypoint_source": "deploy/p2-003/scripts/gateway-entrypoint.sh",
+        "entrypoint_target": "/usr/local/bin/remote-ops-gateway-entrypoint",
+        "runtime_env_source": "",
+        "runtime_env_target": "",
+        "distribution": "remote-ops-guacamole-gateway",
+        "manifest": "gateway-source-manifest.json",
+    },
+}
+
+
+def _run_local(arguments: Iterable[str], *, timeout: float = 1800.0) -> subprocess.CompletedProcess[str]:
+    try:
+        result = subprocess.run(
+            list(arguments),
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except FileNotFoundError as exc:
+        raise NativeBuildError("FRONTEND_TOOLCHAIN_UNAVAILABLE", "required frontend tool is unavailable") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise NativeBuildError("COMMAND_TIMEOUT", "frontend command exceeded its bounded timeout") from exc
+    if result.returncode != 0:
+        raise NativeBuildError("FRONTEND_BUILD_FAILED", "frontend command failed")
+    return result
+
+
+def _assert_no_reparse(path: Path) -> None:
+    current = path
+    while True:
+        try:
+            if current.exists() and current.is_symlink():
+                raise NativeBuildError("OUTPUT_PATH_UNSAFE", f"path contains a symlink: {current}")
+        except OSError as exc:
+            raise NativeBuildError("OUTPUT_PATH_UNSAFE", f"unable to inspect path: {current}") from exc
+        if current.parent == current:
+            return
+        current = current.parent
+
+
+def resolve_baseline(
+    docker: DockerAdapter,
+    reference: str,
+    target: str,
+    repository: Path,
+) -> Baseline:
+    if reference == target:
+        raise NativeBuildError("BASELINE_USES_OUTPUT_TAG", "baseline image may not use an output tag")
+    if not docker.image_present(reference):
+        raise NativeBuildError("BASELINE_IMAGE_UNAVAILABLE", f"offline baseline image is not present: {reference}")
+    inspect = docker.image_inspect(reference)
+    assert_linux_amd64(inspect, code="BASELINE_PLATFORM_INVALID")
+    image_id = require_full_image_id(str(inspect.get("Id", "")), code="BASELINE_IMAGE_ID_INVALID")
+    labels = image_labels(inspect)
+    revision = labels.get("org.opencontainers.image.revision", "").lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise NativeBuildError("BASELINE_REVISION_MISSING", "offline baseline has no traceable full source revision")
+    try:
+        check = subprocess.run(
+            ["git", "-C", str(repository), "cat-file", "-e", f"{revision}^{{commit}}"],
+            check=False,
+            capture_output=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise NativeBuildError("BASELINE_REVISION_INVALID", "unable to verify baseline source revision") from exc
+    if check.returncode != 0:
+        raise NativeBuildError("BASELINE_REVISION_INVALID", "baseline source revision is not in this repository")
+    return Baseline(reference=reference, image_id=image_id, original_revision=revision)
+
+
+def _wheel_for(generated: Path, pattern: str) -> Path:
+    matches = sorted(path for path in generated.glob(pattern) if path.is_file() and not path.is_symlink())
+    if len(matches) != 1:
+        raise NativeBuildError("WHEEL_OUTPUT_INVALID", f"expected exactly one wheel matching {pattern}")
+    return matches[0]
+
+
+def prepare_rebase_context(
+    docker: DockerAdapter,
+    frozen: FrozenSource,
+    api_baseline: Baseline,
+    gateway_baseline: Baseline,
+    source_commit: str,
+) -> RebaseContext:
+    generated = frozen.root / ".native-build"
+    wheel_root = frozen.root / "wheels"
+    generated.mkdir(mode=0o700, exist_ok=True)
+    wheel_root.mkdir(mode=0o700, exist_ok=True)
+    manifests: dict[str, Path] = {}
+    manifests["api"] = generated / "backend-source-manifest.json"
+    manifests["gateway"] = generated / "gateway-source-manifest.json"
+    write_source_manifest(
+        frozen.context,
+        source_commit=source_commit,
+        component="backend",
+        entrypoint=COMPONENTS["api"]["entrypoint_source"],
+        runtime_env=COMPONENTS["api"]["runtime_env_source"],
+        destination=manifests["api"],
+    )
+    write_source_manifest(
+        frozen.context,
+        source_commit=source_commit,
+        component="gateway",
+        entrypoint=COMPONENTS["gateway"]["entrypoint_source"],
+        destination=manifests["gateway"],
+    )
+    mount_source = f"type=bind,source={frozen.context.as_posix()},target=/src,readonly"
+    mount_output = f"type=bind,source={wheel_root.as_posix()},target=/out"
+    for baseline, component, project in (
+        (api_baseline, "api", "backend"),
+        (gateway_baseline, "gateway", "gateway"),
+    ):
+        docker.container_run(
+            (
+                "--rm",
+                "--platform",
+                "linux/amd64",
+                "--network",
+                "none",
+                "--entrypoint",
+                "python",
+                "--mount",
+                mount_source,
+                "--mount",
+                mount_output,
+                baseline.image_id,
+                "/src/tools/build-pure-python-wheel.py",
+                "--project-root",
+                f"/src/{project}",
+                "--output-directory",
+                "/out",
+            )
+        )
+    wheels = {
+        "api": _wheel_for(wheel_root, COMPONENTS["api"]["wheel_pattern"]),
+        "gateway": _wheel_for(wheel_root, COMPONENTS["gateway"]["wheel_pattern"]),
+    }
+    for path in wheels.values():
+        destination = generated / path.name
+        shutil.copy2(path, destination)
+    return RebaseContext(frozen=frozen, generated=generated, wheels={key: generated / path.name for key, path in wheels.items()}, manifests=manifests)
+
+
+def _shell_install_script(config: Mapping[str, str], *, wheel_name: str, manifest_name: str) -> str:
+    component = config["component"]
+    workspace = f"/workspace/{component}"
+    entrypoint_target = config["entrypoint_target"]
+    runtime_target = config["runtime_env_target"]
+    runtime_source = ""
+    if runtime_target:
+        runtime_source = (
+            "cp /tmp/remote-ops-rebase/runtime-env "
+            f"{shlex.quote(runtime_target)}\n"
+            f"chmod 0555 {shlex.quote(runtime_target)}"
+        )
+    runtime_verify = ""
+    if runtime_target:
+        runtime_verify = f" --runtime-env {shlex.quote(runtime_target)}"
+    preflight = "/usr/local/bin/fe012-21-contract-preflight"
+    return "\n".join(
+        (
+            "set -eu",
+            "cd /",
+            f"python -m pip uninstall --yes {shlex.quote(config['distribution'])} || true",
+            f"rm -rf {shlex.quote(workspace)}",
+            f"mkdir -p {shlex.quote(workspace)} /usr/local/lib/remote-ops /usr/local/share/remote-ops",
+            f"cp -a /tmp/remote-ops-rebase/component/. {shlex.quote(workspace)}/",
+            f"find {shlex.quote(workspace)} -type d -name __pycache__ -prune -exec rm -rf '{{}}' +",
+            rf"find {shlex.quote(workspace)} -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete",
+            f"rm -f {shlex.quote(preflight)}",
+            f"cp /tmp/remote-ops-rebase/fe012-21-contract-preflight.sh {shlex.quote(preflight)}",
+            f"chmod 0555 {shlex.quote(preflight)}",
+            f"rm -f {shlex.quote(entrypoint_target)}",
+            f"cp /tmp/remote-ops-rebase/entrypoint {shlex.quote(entrypoint_target)}",
+            f"chmod 0555 {shlex.quote(entrypoint_target)}",
+            runtime_source,
+            "cp /tmp/remote-ops-rebase/verify-offline-rebase.py /usr/local/lib/remote-ops/verify-offline-rebase.py",
+            f"cp /tmp/remote-ops-rebase/source-manifest.json /usr/local/share/remote-ops/{shlex.quote(manifest_name)}",
+            f"python -m pip install --force-reinstall --no-deps --no-index {shlex.quote('/tmp/remote-ops-rebase/' + wheel_name)}",
+            f"python /usr/local/lib/remote-ops/verify-offline-rebase.py --project-root {shlex.quote(workspace)} "
+            f"--manifest /usr/local/share/remote-ops/{shlex.quote(manifest_name)} "
+            f"--entrypoint {shlex.quote(entrypoint_target)} "
+            f"--distribution {shlex.quote(config['distribution'])} "
+            f"--fe01221-preflight {shlex.quote(preflight)}{runtime_verify}",
+            "rm -rf /tmp/remote-ops-rebase",
+        )
+    )
+
+
+def _metadata_probe_script(paths: Iterable[str]) -> str:
+    encoded = json.dumps(list(paths), separators=(",", ":"))
+    return (
+        "import json, os, stat\n"
+        f"paths = {encoded}\n"
+        "rows = []\n"
+        "for path in paths:\n"
+        " st = os.lstat(path)\n"
+        " if stat.S_ISLNK(st.st_mode): kind = 'symlink'\n"
+        " elif stat.S_ISREG(st.st_mode): kind = 'file'\n"
+        " elif stat.S_ISDIR(st.st_mode): kind = 'directory'\n"
+        " else: kind = 'other'\n"
+        " rows.append({'path': path, 'kind': kind, 'mode': stat.S_IMODE(st.st_mode), 'uid': st.st_uid, 'gid': st.st_gid})\n"
+        "print(json.dumps(rows, separators=(',', ':')))\n"
+    )
+
+
+def _verify_metadata(docker: DockerAdapter, image: str, expected: Mapping[str, tuple[str, int, int, int]]) -> None:
+    result = docker.container_run(
+        (
+            "--rm",
+            "--platform",
+            "linux/amd64",
+            "--network",
+            "none",
+            "--entrypoint",
+            "python",
+            image,
+            "-c",
+            _metadata_probe_script(expected),
+        )
+    )
+    try:
+        rows = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise NativeBuildError("FINAL_PERMISSION_MISMATCH", "final metadata probe returned invalid JSON") from exc
+    if not isinstance(rows, list):
+        raise NativeBuildError("FINAL_PERMISSION_MISMATCH", "final metadata probe returned an invalid view")
+    validate_final_view(rows, expected)
+
+
+def _assert_config_unchanged(before: Mapping[str, Any], after: Mapping[str, Any], working_dir: str, entrypoint: str) -> None:
+    before_config = image_config(before)
+    after_config = image_config(after)
+    for field in ("Env", "User", "ExposedPorts", "Volumes", "Healthcheck", "StopSignal", "Shell", "OnBuild"):
+        if before_config.get(field) != after_config.get(field):
+            raise NativeBuildError("IMAGE_CONFIG_CHANGED", f"offline commit changed inherited config: {field}")
+    if after_config.get("WorkingDir") != working_dir:
+        raise NativeBuildError("IMAGE_CONFIG_CHANGED", "offline commit has the wrong working directory")
+    if after_config.get("Entrypoint") != [entrypoint]:
+        raise NativeBuildError("IMAGE_CONFIG_CHANGED", "offline commit has the wrong entrypoint")
+    if after_config.get("Cmd") not in (None, []):
+        raise NativeBuildError("IMAGE_CONFIG_CHANGED", "offline commit retained a build-only command")
+    allowed_labels = {
+        "org.opencontainers.image.revision",
+        "com.remoteops.build.mode",
+        "com.remoteops.build.baseline.image-id",
+        "com.remoteops.build.baseline.revision",
+        "com.remoteops.build.baseline.reference",
+    }
+    before_labels = image_labels(before)
+    after_labels = image_labels(after)
+    for key, value in before_labels.items():
+        if key not in allowed_labels and after_labels.get(key) != value:
+            raise NativeBuildError("IMAGE_CONFIG_CHANGED", f"offline commit changed inherited label: {key}")
+
+
+class RebasedImageBuilder:
+    def __init__(self, docker: DockerAdapter, journal: ReceiptJournal, source_commit: str, run_id: str) -> None:
+        self.docker = docker
+        self.journal = journal
+        self.source_commit = source_commit
+        self.run_id = run_id
+
+    def build_component(self, component_name: str, baseline: Baseline, context: RebaseContext, stage_tag: str) -> dict[str, Any]:
+        config = COMPONENTS[component_name]
+        component_root = context.frozen.context / config["component"]
+        wheel = context.wheels[component_name]
+        manifest = context.manifests[component_name]
+        verifier = context.frozen.context / "deploy/p2-003/scripts/verify-offline-rebase.py"
+        preflight = context.frozen.context / "deploy/p2-003/scripts/fe012-21-contract-preflight.sh"
+        entrypoint = context.frozen.context / config["entrypoint_source"]
+        runtime_source = context.frozen.context / config["runtime_env_source"] if config["runtime_env_source"] else None
+        for path in (component_root, verifier, preflight, entrypoint, manifest, wheel):
+            if not path.exists() or path.is_symlink():
+                raise NativeBuildError("REBASE_INPUT_MISSING", f"offline rebase input is missing: {path}")
+        container_name = f"remote-ops-native-rebase-{component_name}-{self.run_id}"
+        create_args = (
+            "--platform",
+            "linux/amd64",
+            "--network",
+            "none",
+            "--name",
+            container_name,
+            "--entrypoint",
+            "/bin/sh",
+            baseline.image_id,
+            "-c",
+            "while :; do sleep 3600; done",
+        )
+        container_id = self.docker.container_create(create_args)
+        self.journal.record_owned("container", container_id, name=container_name, phase="IMAGES", component=component_name)
+        unknown = False
+        try:
+            self.docker.container_start(container_id)
+            self.docker.container_exec(
+                container_id,
+                ("/bin/sh", "-ceu", "rm -rf /tmp/remote-ops-rebase && mkdir -p /tmp/remote-ops-rebase/component"),
+            )
+            self.docker.container_copy(f"{component_root.as_posix()}/.", f"{container_id}:/tmp/remote-ops-rebase/component")
+            self.docker.container_copy(wheel, f"{container_id}:/tmp/remote-ops-rebase/{wheel.name}")
+            self.docker.container_copy(manifest, f"{container_id}:/tmp/remote-ops-rebase/source-manifest.json")
+            self.docker.container_copy(verifier, f"{container_id}:/tmp/remote-ops-rebase/verify-offline-rebase.py")
+            self.docker.container_copy(preflight, f"{container_id}:/tmp/remote-ops-rebase/fe012-21-contract-preflight.sh")
+            self.docker.container_copy(entrypoint, f"{container_id}:/tmp/remote-ops-rebase/entrypoint")
+            if runtime_source is not None:
+                self.docker.container_copy(runtime_source, f"{container_id}:/tmp/remote-ops-rebase/runtime-env")
+            self.docker.container_exec(
+                container_id,
+                ("/bin/sh", "-ceu", _shell_install_script(config, wheel_name=wheel.name, manifest_name=config["manifest"])),
+                timeout=1800,
+            )
+            entrypoint_change = json.dumps([config["entrypoint_target"]], separators=(",", ":"))
+            self.docker.image_commit(
+                (
+                    "--pause=true",
+                    "--change",
+                    f"WORKDIR /workspace/{config['component']}",
+                    "--change",
+                    f"ENTRYPOINT {entrypoint_change}",
+                    "--change",
+                    "CMD []",
+                    "--change",
+                    f"LABEL org.opencontainers.image.revision={self.source_commit}",
+                    "--change",
+                    "LABEL com.remoteops.build.mode=offline-rebase",
+                    "--change",
+                    f"LABEL com.remoteops.build.baseline.image-id={baseline.image_id}",
+                    "--change",
+                    f"LABEL com.remoteops.build.baseline.revision={baseline.original_revision}",
+                    "--change",
+                    f"LABEL com.remoteops.build.baseline.reference={baseline.reference}",
+                    container_id,
+                    stage_tag,
+                )
+            )
+            stage_inspect = self.docker.image_inspect(stage_tag)
+            stage_id = require_full_image_id(str(stage_inspect.get("Id", "")), code="STAGE_IMAGE_ID_INVALID")
+            if stage_id == baseline.image_id:
+                raise NativeBuildError("REBASE_DID_NOT_CHANGE_IMAGE", "offline rebase only retagged the baseline")
+            self.journal.record_owned("image", stage_tag, image_id=stage_id, component=component_name)
+            assert_linux_amd64(stage_inspect)
+            labels = image_labels(stage_inspect)
+            expected_labels = {
+                "org.opencontainers.image.revision": self.source_commit,
+                "com.remoteops.build.mode": "offline-rebase",
+                "com.remoteops.build.baseline.image-id": baseline.image_id,
+                "com.remoteops.build.baseline.revision": baseline.original_revision,
+                "com.remoteops.build.baseline.reference": baseline.reference,
+            }
+            if any(labels.get(key) != value for key, value in expected_labels.items()):
+                raise NativeBuildError("IMAGE_PROVENANCE_INVALID", f"offline rebase provenance labels differ: {component_name}")
+            _assert_config_unchanged(
+                self.docker.image_inspect(baseline.image_id),
+                stage_inspect,
+                f"/workspace/{config['component']}",
+                config["entrypoint_target"],
+            )
+            verify_args = (
+                "--rm",
+                "--platform",
+                "linux/amd64",
+                "--network",
+                "none",
+                "--entrypoint",
+                "python",
+                stage_tag,
+                "/usr/local/lib/remote-ops/verify-offline-rebase.py",
+                "--project-root",
+                f"/workspace/{config['component']}",
+                "--manifest",
+                f"/usr/local/share/remote-ops/{config['manifest']}",
+                "--entrypoint",
+                config["entrypoint_target"],
+                "--distribution",
+                config["distribution"],
+                "--fe01221-preflight",
+                "/usr/local/bin/fe012-21-contract-preflight",
+            )
+            if config["runtime_env_target"]:
+                verify_args += ("--runtime-env", config["runtime_env_target"])
+            self.docker.container_run(verify_args)
+            expected_metadata: dict[str, tuple[str, int, int, int]] = {
+                "/usr/local/bin/fe012-21-contract-preflight": ("file", 0o555, 0, 0),
+                config["entrypoint_target"]: ("file", 0o555, 0, 0),
+                f"/usr/local/share/remote-ops/{config['manifest']}": ("file", 0o644, 0, 0),
+            }
+            if config["runtime_env_target"]:
+                expected_metadata[config["runtime_env_target"]] = ("file", 0o555, 0, 0)
+            _verify_metadata(self.docker, stage_tag, expected_metadata)
+            result = {
+                "component": component_name,
+                "image": f"remote-ops/{component_name}",
+                "stage_tag": stage_tag,
+                "image_id": stage_id,
+                "platform": "linux/amd64",
+                "source_commit": self.source_commit,
+                "build_mode": "offline-rebase",
+                "baseline_image_id": baseline.image_id,
+                "baseline_original_revision": baseline.original_revision,
+                "baseline_reference": baseline.reference,
+            }
+            return result
+        except NativeBuildError as exc:
+            unknown = exc.code in {"COMMAND_TIMEOUT", "CONTAINER_WAIT_INVALID", "DOCKER_JSON_INVALID"}
+            if unknown:
+                self.journal.record_phase(
+                    "IMAGES",
+                    "UNKNOWN",
+                    primary_failure={"code": exc.code, "message": exc.message, "component": component_name},
+                )
+            raise
+        finally:
+            if not unknown:
+                cleanup = self.docker.container_remove(container_id, force=True, check=False)
+                if cleanup.returncode != 0:
+                    raise NativeBuildError("REBASE_CONTAINER_CLEANUP_FAILED", "offline rebase container cleanup failed")
+
+
+def _frontend_tool(name: str, missing_code: str) -> str:
+    path = shutil.which(name)
+    if path is None or not Path(path).is_absolute() or not Path(path).is_file():
+        raise NativeBuildError(missing_code, f"required frontend command is unavailable: {name}")
+    return str(Path(path).resolve())
+
+
+def build_frontend_assets(context: Path) -> dict[str, Any]:
+    frontend = context / "frontend"
+    if not (frontend / "package.json").is_file() or (frontend / "package.json").is_symlink():
+        raise NativeBuildError("FRONTEND_INPUT_MISSING", "frontend package.json is missing")
+    if os.environ.get("VITE_API_BASE_URL", ""):
+        raise NativeBuildError("FRONTEND_ORIGIN_OVERRIDE", "VITE_API_BASE_URL must be empty")
+    node = _frontend_tool("node", "FRONTEND_NODE_MISSING")
+    npm = _frontend_tool("npm", "FRONTEND_NPM_MISSING")
+    environment = os.environ.copy()
+    environment.pop("VITE_API_BASE_URL", None)
+    for arguments in (
+        (npm, "--prefix", str(frontend), "ci", "--offline", "--ignore-scripts", "--audit=false", "--fund=false"),
+        (npm, "--prefix", str(frontend), "run", "build"),
+    ):
+        try:
+            result = subprocess.run(
+                list(arguments),
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=1800,
+                env=environment,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise NativeBuildError("FRONTEND_BUILD_FAILED", "frontend command could not complete") from exc
+        if result.returncode != 0:
+            raise NativeBuildError("FRONTEND_BUILD_FAILED", "frontend command failed")
+    dist = frontend / "dist"
+    if not (dist / "index.html").is_file():
+        raise NativeBuildError("FRONTEND_OUTPUT_INVALID", "frontend build did not produce dist/index.html")
+    if any(path.suffix == ".map" for path in dist.rglob("*") if path.is_file()):
+        raise NativeBuildError("FRONTEND_OUTPUT_INVALID", "frontend build contains source maps")
+    patterns = re.compile(r"VITE_API_BASE_URL|127\.0\.0\.1|localhost|file:///[A-Za-z]:|[A-Za-z]:\\")
+    for path in dist.rglob("*"):
+        if path.is_symlink():
+            raise NativeBuildError("FRONTEND_OUTPUT_UNSAFE", "frontend dist contains a symlink")
+        if path.is_file() and patterns.search(path.read_text(encoding="utf-8", errors="replace")):
+            raise NativeBuildError("FRONTEND_OUTPUT_INVALID", "frontend output contains a host-specific reference")
+    return {"node": node, "npm": npm, "dist": str(dist), "asset_count": sum(1 for p in dist.rglob("*") if p.is_file())}
+
+
+def _frontend_permissions_script() -> str:
+    return """set -eu
+test -d /usr/share/nginx/html
+test ! -L /usr/share/nginx/html
+test "$(stat -c '%a:%u:%g' /usr/share/nginx/html)" = '755:0:0'
+test -z "$(find -L /usr/share/nginx/html -type l -print -quit)"
+bad_dir="$(find /usr/share/nginx/html -type d ! -perm 0755 -print -quit)"
+test -z "$bad_dir"
+bad_file="$(find /usr/share/nginx/html -type f ! -perm 0644 -print -quit)"
+test -z "$bad_file"
+find /usr/share/nginx/html -type f -exec sh -ceu 'for p do test "$(stat -c "%u:%g" "$p")" = 0:0 || exit 1; done' sh {} +
+"""
+
+
+class FrontendImageBuilder:
+    def __init__(self, docker: DockerAdapter, journal: ReceiptJournal, source_commit: str) -> None:
+        self.docker = docker
+        self.journal = journal
+        self.source_commit = source_commit
+
+    def build(self, context: Path, stage_tag: str) -> dict[str, Any]:
+        assets = build_frontend_assets(context)
+        base = "nginx:1.27-alpine"
+        if not self.docker.image_present(base):
+            raise NativeBuildError("OFFICIAL_IMAGE_UNAVAILABLE", "frontend base image is not present locally")
+        assert_linux_amd64(self.docker.image_inspect(base))
+        frontend = context / "frontend"
+        self.docker.buildx_load(
+            (
+                "--platform",
+                "linux/amd64",
+                "--network",
+                "none",
+                "--file",
+                str(frontend / "Dockerfile"),
+                "--build-arg",
+                f"SOURCE_COMMIT={self.source_commit}",
+                "--build-arg",
+                "BUILD_MODE=offline",
+                "--tag",
+                stage_tag,
+                "--load",
+                str(frontend),
+            )
+        )
+        inspect = self.docker.image_inspect(stage_tag)
+        image_id = require_full_image_id(str(inspect.get("Id", "")), code="STAGE_IMAGE_ID_INVALID")
+        self.journal.record_owned("image", stage_tag, image_id=image_id, component="frontend")
+        assert_linux_amd64(inspect)
+        labels = image_labels(inspect)
+        if labels.get("org.opencontainers.image.revision") != self.source_commit or labels.get("com.remoteops.build.mode") != "offline":
+            raise NativeBuildError("IMAGE_PROVENANCE_INVALID", "frontend image labels do not match frozen inputs")
+        self.docker.container_run(
+            ("--rm", "--platform", "linux/amd64", "--network", "none", "--entrypoint", "/bin/sh", stage_tag, "-ceu", _frontend_permissions_script())
+        )
+        result = {
+            "component": "frontend",
+            "image": "remote-ops/frontend",
+            "stage_tag": stage_tag,
+            "image_id": image_id,
+            "platform": "linux/amd64",
+            "source_commit": self.source_commit,
+            "build_mode": "offline",
+            "frontend_toolchain": assets,
+        }
+        return result
+
+
+def inspect_official_images(docker: DockerAdapter) -> dict[str, dict[str, str]]:
+    result: dict[str, dict[str, str]] = {}
+    for image in OFFICIAL_IMAGES:
+        if not docker.image_present(image):
+            raise NativeBuildError("OFFICIAL_IMAGE_UNAVAILABLE", f"fixed official image is not present: {image}")
+        inspect = docker.image_inspect(image)
+        assert_linux_amd64(inspect)
+        image_id = require_full_image_id(str(inspect.get("Id", "")), code="OFFICIAL_IMAGE_ID_INVALID")
+        repo_digests = inspect.get("RepoDigests") or []
+        digest = next((str(value) for value in repo_digests if "@sha256:" in str(value)), "")
+        if not digest:
+            raise NativeBuildError("OFFICIAL_REPO_DIGEST_MISSING", f"official image has no immutable repo digest: {image}")
+        result[image] = {"image_id": image_id, "repo_digest": digest, "platform": "linux/amd64"}
+    return result
+
+
+def _safe_archive_name(image: str) -> str:
+    return image.replace("/", "_").replace(":", "_") + "-linux-amd64.tar"
+
+
+def _validate_archive(archive: Path, image: str, *, custom: bool) -> dict[str, str]:
+    try:
+        with tarfile.open(archive, "r:") as stream:
+            manifest_count = index_count = 0
+            manifest_document: Any = None
+            index_document: Any = None
+            member_names: set[str] = set()
+            for member in stream:
+                name = member.name.replace("\\", "/")
+                if name.startswith("/") or ".." in name.split("/"):
+                    raise NativeBuildError("ARCHIVE_UNSAFE", "Docker archive contains an unsafe member path")
+                member_names.add(name)
+                payload = stream.extractfile(member) if member.isfile() else None
+                if name == "manifest.json":
+                    manifest_count += 1
+                    if payload is None:
+                        raise NativeBuildError("ARCHIVE_INVALID", "Docker archive manifest is not a regular file")
+                    manifest_document = json.loads(payload.read().decode("utf-8"))
+                elif name == "index.json":
+                    index_count += 1
+                    if payload is None:
+                        raise NativeBuildError("ARCHIVE_INVALID", "Docker archive index is not a regular file")
+                    index_document = json.loads(payload.read().decode("utf-8"))
+            if manifest_count != 1 or index_count != 1:
+                raise NativeBuildError("ARCHIVE_INVALID", "Docker archive must contain one manifest and one OCI index")
+    except (OSError, tarfile.TarError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        if isinstance(exc, NativeBuildError):
+            raise
+        raise NativeBuildError("ARCHIVE_INVALID", "Docker archive cannot be parsed") from exc
+    if not isinstance(manifest_document, list) or len(manifest_document) != 1 or not isinstance(manifest_document[0], dict):
+        raise NativeBuildError("ARCHIVE_INVALID", "Docker archive manifest must contain exactly one image")
+    if not custom and image not in (manifest_document[0].get("RepoTags") or []):
+        raise NativeBuildError("ARCHIVE_TAG_INVALID", "official archive lost its fixed upstream tag")
+    if custom and manifest_document[0].get("RepoTags") != [image]:
+        raise NativeBuildError("ARCHIVE_TAG_INVALID", "custom archive tag is not bound to the requested final tag")
+    if not isinstance(index_document, dict) or index_document.get("schemaVersion") != 2:
+        raise NativeBuildError("ARCHIVE_INVALID", "Docker archive OCI index is invalid")
+    descriptors = index_document.get("manifests")
+    if not isinstance(descriptors, list) or len(descriptors) != 1 or not isinstance(descriptors[0], dict):
+        raise NativeBuildError("ARCHIVE_INVALID", "Docker archive OCI index must contain one image")
+    if custom:
+        annotations = descriptors[0].get("annotations") or {}
+        repository, tag = image.rsplit(":", 1)
+        if annotations.get("io.containerd.image.name") != f"docker.io/{repository}:{tag}" or annotations.get("org.opencontainers.image.ref.name") != tag:
+            raise NativeBuildError("ARCHIVE_TAG_INVALID", "custom archive OCI tag is not bound to the requested final tag")
+    config_name = manifest_document[0].get("Config")
+    if not isinstance(config_name, str) or config_name not in member_names:
+        raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "archive manifest does not reference an included config")
+    descriptor = descriptors[0]
+    descriptor_digest = descriptor.get("digest")
+    if not isinstance(descriptor_digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", descriptor_digest):
+        raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "archive OCI descriptor digest is missing or malformed")
+    blob_name = f"blobs/sha256/{descriptor_digest.split(':', 1)[1]}"
+    if blob_name not in member_names:
+        raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "archive OCI descriptor blob is missing")
+    try:
+        with tarfile.open(archive, "r:") as graph:
+            def read_member(name: str) -> bytes:
+                stream = graph.extractfile(name)
+                if stream is None:
+                    raise NativeBuildError("ARCHIVE_GRAPH_INVALID", f"archive graph member is not readable: {name}")
+                return stream.read()
+
+            descriptor_bytes = read_member(blob_name)
+            if hashlib.sha256(descriptor_bytes).hexdigest() != descriptor_digest.split(":", 1)[1]:
+                raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "archive OCI descriptor blob hash differs")
+            image_manifest = json.loads(descriptor_bytes.decode("utf-8"))
+            config_descriptor = image_manifest.get("config") if isinstance(image_manifest, dict) else None
+            layers = image_manifest.get("layers") if isinstance(image_manifest, dict) else None
+            descriptors_to_check = [config_descriptor, *(layers or [])]
+            if not isinstance(config_descriptor, dict) or not isinstance(layers, list):
+                raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "archive image manifest graph is incomplete")
+            expected_config_name = f"blobs/sha256/{str(config_descriptor.get('digest', '')).split(':', 1)[-1]}"
+            if config_name != expected_config_name:
+                raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "legacy archive config is not bound to the OCI config")
+            for child in descriptors_to_check:
+                digest = child.get("digest") if isinstance(child, dict) else None
+                if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                    raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "archive layer or config digest is malformed")
+                child_name = f"blobs/sha256/{digest.split(':', 1)[1]}"
+                if child_name not in member_names:
+                    raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "archive layer or config blob is missing")
+                if hashlib.sha256(read_member(child_name)).hexdigest() != digest.split(":", 1)[1]:
+                    raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "archive layer or config blob hash differs")
+    except (OSError, tarfile.TarError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        if isinstance(exc, NativeBuildError):
+            raise
+        raise NativeBuildError("ARCHIVE_GRAPH_INVALID", "archive image graph cannot be parsed") from exc
+    return {"config": config_name, "oci_descriptor": descriptor_digest}
+
+
+def export_archives(
+    docker: DockerAdapter,
+    repository: Path,
+    stage_results: Mapping[str, Mapping[str, Any]],
+    official: Mapping[str, Mapping[str, str]],
+    output_stage: Path,
+    source_commit: str,
+    journal: ReceiptJournal,
+) -> list[dict[str, Any]]:
+    if not output_stage.exists():
+        output_stage.mkdir(mode=0o755, parents=True, exist_ok=False)
+    if output_stage.is_symlink() or not output_stage.is_dir():
+        raise NativeBuildError("OUTPUT_STAGE_UNSAFE", "archive staging path is not a real directory")
+    helper = repository / "tools" / "rewrite-docker-archive-tag.py"
+    if not helper.is_file() or helper.is_symlink():
+        raise NativeBuildError("ARCHIVE_HELPER_MISSING", "Docker archive tag helper is missing")
+    plans: list[tuple[str, str, bool, str, Mapping[str, Any] | None]] = []
+    for component in ("api", "gateway", "frontend"):
+        value = stage_results[component]
+        final = f"remote-ops/{component}:{value['tag_suffix']}"
+        plans.append((final, str(value["image_id"]), True, component, value))
+    for image in OFFICIAL_IMAGES:
+        plans.append((image, image, False, "official", official[image]))
+    manifest: list[dict[str, Any]] = []
+    for image, source, custom, component, metadata in plans:
+        planned_id = str(metadata["image_id"])
+        observed_id = docker.image_id(source)
+        if observed_id != planned_id:
+            raise NativeBuildError("IMAGE_INPUT_DRIFT", f"image identity changed before save: {image}")
+        archive = output_stage / _safe_archive_name(image)
+        docker.image_save(source, archive)
+        if docker.image_id(source) != planned_id:
+            raise NativeBuildError("IMAGE_INPUT_DRIFT", f"image identity changed after save: {image}")
+        if not archive.is_file() or archive.is_symlink() or archive.stat().st_size == 0:
+            raise NativeBuildError("ARCHIVE_SAVE_INVALID", f"Docker save did not produce an archive: {image}")
+        if custom:
+            try:
+                result = subprocess.run(
+                    [sys.executable, str(helper), "--archive", str(archive), "--tag", image],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=600,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise NativeBuildError("ARCHIVE_REWRITE_FAILED", "Docker archive tag helper could not complete") from exc
+            if result.returncode != 0:
+                raise NativeBuildError("ARCHIVE_REWRITE_FAILED", "Docker archive tag helper rejected the archive")
+        archive_identity = _validate_archive(archive, image, custom=custom)
+        digest = sha256_file(archive)
+        archive.chmod(0o644)
+        if custom:
+            entry = {
+                "image": image,
+                "image_id": str(metadata["image_id"]),
+                "platform": "linux/amd64",
+                "source_commit": source_commit,
+                "repo_digest": "",
+                "build_mode": str(metadata["build_mode"]),
+                "baseline_image_id": str(metadata.get("baseline_image_id", "")),
+                "baseline_original_revision": str(metadata.get("baseline_original_revision", "")),
+                "baseline_reference": str(metadata.get("baseline_reference", "")),
+            }
+        else:
+            entry = {
+                "image": image,
+                "image_id": str(metadata["image_id"]),
+                "platform": "linux/amd64",
+                "source_commit": source_commit,
+                "repo_digest": str(metadata["repo_digest"]),
+                "build_mode": "official",
+                "baseline_image_id": "",
+                "baseline_original_revision": "",
+                "baseline_reference": "",
+            }
+        entry.update({"archive": archive.name, "sha256": digest})
+        entry["archive_config"] = archive_identity["config"]
+        entry["archive_oci_descriptor"] = archive_identity["oci_descriptor"]
+        manifest.append(entry)
+        journal.record_artifact(kind="image-archive", **entry)
+    manifest_path = output_stage / "MANIFEST.json"
+    manifest_path.write_bytes(canonical_json(manifest))
+    manifest_path.chmod(0o644)
+    manifest_digest = sha256_file(manifest_path)
+    (output_stage / "MANIFEST.sha256").write_text(f"{manifest_digest}  MANIFEST.json\n", encoding="ascii")
+    (output_stage / "ARCHIVES.sha256").write_text(
+        "".join(f"{entry['sha256']}  {entry['archive']}\n" for entry in manifest), encoding="ascii"
+    )
+    (output_stage / "SOURCE-COMMIT.txt").write_text(f"{source_commit}\n", encoding="ascii")
+    for path in (output_stage / "MANIFEST.sha256", output_stage / "ARCHIVES.sha256", output_stage / "SOURCE-COMMIT.txt"):
+        path.chmod(0o644)
+    return manifest
+
+
+def assert_tag_absent(docker: DockerAdapter, tag: str) -> None:
+    result = docker.run(("image", "inspect", tag), check=False)
+    if result.returncode == 0:
+        raise NativeBuildError("DOCKER_TAG_ALREADY_EXISTS", f"candidate tag already exists: {tag}")
+    text = (result.stdout + "\n" + result.stderr).lower()
+    if "no such image" not in text and "no such object" not in text:
+        raise NativeBuildError("DOCKER_TAG_RECHECK_FAILED", f"unable to prove tag is absent: {tag}")
+
+
+def publish_tags(docker: DockerAdapter, tags: Mapping[str, tuple[str, str]], journal: ReceiptJournal) -> None:
+    for target, (source, expected_id) in tags.items():
+        assert_tag_absent(docker, target)
+        docker.image_tag(source, target)
+        observed = docker.image_id(target)
+        if observed != expected_id:
+            raise NativeBuildError("DOCKER_TAG_EXTERNAL_REPLACEMENT", f"candidate tag identity changed: {target}")
+        journal.record_owned("final-tag", target, image_id=expected_id)
+
+
+def cleanup_stage_tags(docker: DockerAdapter, stage_results: Mapping[str, Mapping[str, Any]], journal: ReceiptJournal) -> list[str]:
+    failures: list[str] = []
+    for component in ("api", "gateway", "frontend"):
+        tag = str(stage_results[component]["stage_tag"])
+        expected = str(stage_results[component]["image_id"])
+        try:
+            if not docker.image_present(tag):
+                continue
+            observed = docker.image_id(tag)
+            if observed != expected:
+                raise NativeBuildError("STAGING_IMAGE_EXTERNAL_CHANGE", f"staging tag changed: {tag}")
+            docker.image_remove(tag)
+        except NativeBuildError as exc:
+            failures.append(f"{exc.code}:{tag}")
+    if failures:
+        journal.set_cleanup("PENDING", failures=failures)
+    return failures
