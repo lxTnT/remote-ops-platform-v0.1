@@ -268,6 +268,10 @@ def test_enable_full_preflight_failure_prevents_recreate_and_apply(
     namespace.update(
         {
             "load_identity": lambda: events.append(("identity", None)),
+            "load_env_helper": lambda: types.SimpleNamespace(
+                snapshot=lambda _path: {"raw": b"APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=false"},
+                enabled_value=lambda _raw: False,
+            ),
             "enumerate_worker": enumerate_worker,
             "assert_inputs": lambda: events.append(("assert_inputs", None)),
             "run_external": run_external,
@@ -725,7 +729,7 @@ def test_control_cli_main_executes_each_internal_inspect_branch(
             worker_container_id="NONE", worker_env_state="STOPPED"
         ),
     )
-    monkeypatch.setattr(cli, "require_schema_0023", lambda _session: events.append("schema"))
+    monkeypatch.setattr(cli, "require_control_schema", lambda _session: events.append("schema"))
     monkeypatch.setattr(
         cli,
         "refresh_control_status",
@@ -746,8 +750,26 @@ def test_control_cli_main_executes_each_internal_inspect_branch(
 
     assert cli.main() == 0
     assert mode in events
-    assert "RESULT: PASS" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "RESULT: PASS" in output
+    if mode == "schema":
+        assert "CODE: CONTROL_SCHEMA_OK" in output
+        assert "SCHEMA_0023_OK" not in output
     assert events[-1] == "dispose"
+
+
+@pytest.mark.parametrize("code,accepted", [("CONTROL_SCHEMA_OK", True),
+                                          ("SCHEMA_0023_OK", False), ("SCHEMA_OK", False)])
+def test_a0_wrapper_schema_success_code_is_neutral(tmp_path, monkeypatch, code, accepted):
+    namespace = _wrapper_namespace(monkeypatch, arguments=("disable", "--reason", "WINDOW_END"))
+    path = tmp_path / "schema-output.txt"
+    path.write_text(f"RESULT: PASS\nCODE: {code}\nFENCE_STATE: UNKNOWN\n"
+                    "DRAIN_STATE: NOT_ATTEMPTED\n", encoding="utf-8")
+    if accepted:
+        assert _parse_wrapper_cli(namespace, path, kind="inspect", mode="schema")["CODE"] == code
+    else:
+        with pytest.raises(RuntimeError):
+            _parse_wrapper_cli(namespace, path, kind="inspect", mode="schema")
 
 
 def test_control_cli_emits_unknown_commit_owner_only_after_false_readback(

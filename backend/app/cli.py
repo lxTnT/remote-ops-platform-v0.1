@@ -29,7 +29,7 @@ from app.proxmox.control import (
     drain_snapshot,
     read_fence,
     request_from_environment,
-    require_schema_0023,
+    require_control_schema,
 )
 from app.proxmox.control import (
     execute as execute_refresh_control,
@@ -253,9 +253,9 @@ def proxmox_refresh_control_command(
         engine, sessions = _control_session_factory()
         if inspect_mode == "schema":
             with sessions() as session:
-                require_schema_0023(session)
+                require_control_schema(session)
             print("RESULT: PASS")
-            print("CODE: SCHEMA_0023_OK")
+            print("CODE: CONTROL_SCHEMA_OK")
             print("FENCE_STATE: UNKNOWN")
             print("DRAIN_STATE: NOT_ATTEMPTED")
             return 0

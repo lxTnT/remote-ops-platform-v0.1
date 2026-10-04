@@ -37,6 +37,7 @@ from app.db.models import (
     WorkspaceLeaseStatus,
     utcnow,
 )
+from app.proxmox.schema_contract import BACKEND_SCHEMA_REVISIONS, require_backend_control_schema
 
 CONTROL_AUDIT_ACTION = "PROXMOX_REFRESH_CONTROL_CHANGED"
 CONTROL_OBJECT_TYPE = "PROXMOX_REFRESH_CONTROL"
@@ -264,15 +265,13 @@ def _validate_phase_contract(request: ControlRequest) -> None:
             request.action != "enable"
             or request.preflight_ok
             or previous != request.worker_container_id
-            or request.worker_env_state not in {"DISABLED", "STOPPED"}
+            or request.worker_env_state not in {"DISABLED", "STOPPED", "ENABLED"}
         ):
             raise ControlError("CONTROL_ATTESTATION_INVALID")
     elif request.phase == "APPLY" and request.action == "enable":
         if not request.preflight_ok or request.worker_env_state != "ENABLED":
             raise ControlError("CONTROL_ATTESTATION_INVALID")
         if request.worker_container_id == "NONE" or request.worker_container_id == "UNKNOWN":
-            raise ControlError("CONTROL_ATTESTATION_INVALID")
-        if previous == request.worker_container_id:
             raise ControlError("CONTROL_ATTESTATION_INVALID")
     elif request.phase in {"APPLY", "DRAIN"} and request.action == "disable":
         if request.preflight_ok or previous != "NONE":
@@ -690,55 +689,27 @@ def status(session: Session, *, activation_preflight: bool = False) -> ControlSt
         raise ControlError("CONTROL_STATE_UNAVAILABLE") from None
 
 
-def require_schema_0023(session: Session) -> None:
-    """Prove the one supported backend schema without consulting Gateway."""
+def require_control_schema(session: Session) -> None:
+    """Prove a unique supported Backend schema without consulting Gateway."""
 
     try:
         inspector = sqlalchemy_inspect(session.get_bind())
         if not inspector.has_table("alembic_version"):
             raise ControlError("CONTROL_SCHEMA_UNAVAILABLE")
         heads = list(session.scalars(text("SELECT version_num FROM alembic_version")))
-        if heads != ["20260913_0023"]:
+        if len(heads) != 1 or heads[0] not in BACKEND_SCHEMA_REVISIONS:
             raise ControlError("CONTROL_SCHEMA_UNAVAILABLE")
-        required = {
-            "proxmox_refresh_control": {
-                "id",
-                "enabled",
-                "owner_hash",
-                "claim_until",
-                "heartbeat_at",
-                "circuit_until",
-                "consecutive_failures",
-                "time_block",
-                "pending_instance_id",
-                "pending_generation",
-                "pending_owner_hash",
-                "pending_binding_revision",
-                "pending_binding_hash",
-                "pending_deadline",
-            },
-            "audit_logs": {
-                "actor_user_id",
-                "action",
-                "object_type",
-                "result",
-                "source_ip",
-                "change_summary",
-                "occurred_at",
-            },
-        }
-        for table, expected in required.items():
-            if not inspector.has_table(table):
-                raise ControlError("CONTROL_SCHEMA_UNAVAILABLE")
-            actual = {column["name"] for column in inspector.get_columns(table)}
-            if not expected <= actual:
-                raise ControlError("CONTROL_SCHEMA_UNAVAILABLE")
+        require_backend_control_schema(inspector, session, heads[0])
     except ControlError:
         raise
     except Exception:
         raise ControlError("CONTROL_SCHEMA_UNAVAILABLE") from None
     finally:
         session.rollback()
+
+
+# Internal alias for existing callers; successful CLI output is revision-neutral.
+require_schema_0023 = require_control_schema
 
 
 def read_fence(session: Session) -> bool:
@@ -1021,6 +992,7 @@ __all__ = [
     "execute",
     "locked_control",
     "read_fence",
+    "require_control_schema",
     "require_schema_0023",
     "request_from_environment",
     "status",

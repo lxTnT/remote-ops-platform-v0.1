@@ -644,6 +644,11 @@ class ProxmoxRefreshControl(Base):
     pending_binding_hash: Mapped[str | None] = mapped_column(CHAR(64))
     pending_deadline: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
 
+    runtime_reported_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    runtime_capability_enabled: Mapped[bool | None] = mapped_column(Boolean)
+    runtime_report_version: Mapped[int | None] = mapped_column(Integer)
+    runtime_report: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
+
 
 class WorkspaceLease(TimestampMixin, Base):
     __tablename__ = "workspace_leases"
