@@ -134,14 +134,10 @@ class NativeCandidateBuilder:
             "lock": "/run/lock/remote-ops-native-candidate.lock",
             "phases": list(PHASES),
         }
-        if self.request.legacy_reference is None or self.request.legacy_reference_sha256 is None:
-            missing.append(
-                {
-                    "name": "legacy_reference",
-                    "code": "LEGACY_REFERENCE_REQUIRED",
-                    "message": "approved legacy reference path and expected SHA-256 are required",
-                }
-            )
+        checks["validation_profile"] = self.request.validation_profile
+        checks["native_validation"] = ["frozen-source-full-view", "git-executable-metadata", "effective-config-rootfs", "frontend-dist-config-full-view", "single-link-final-files"]
+        if self.request.validation_profile == "native":
+            checks["legacy_reference"] = {"status": "NOT_REQUESTED", "path": None, "record": None}
         else:
             try:
                 actual = sha256_file(self.request.legacy_reference)
@@ -272,6 +268,7 @@ class NativeCandidateBuilder:
         checks["missing_or_invalid"] = missing
         checks["input_snapshot"] = {
             "source_commit": self.request.source_commit,
+            "validation_profile": self.request.validation_profile,
             "image_tag": self.request.image_tag,
             "output_directory": str(self.request.output_directory),
             "legacy_reference": checks.get("legacy_reference"),
@@ -309,6 +306,14 @@ class NativeCandidateBuilder:
             journal = ReceiptJournal.load(journal_path)
             if journal.run_id != run_id:
                 raise NativeBuildError("RESUME_RUN_MISMATCH", "resume journal path does not match the requested run")
+            snapshot = journal.data.get("input_snapshot", {})
+            if snapshot.get("validation_profile") is not None:
+                reference = snapshot.get("legacy_reference", {})
+                requested_path = str(self.request.legacy_reference) if self.request.legacy_reference is not None else None
+                if (snapshot["validation_profile"] != self.request.validation_profile
+                    or reference.get("path") != requested_path
+                    or reference.get("expected_sha256") != self.request.legacy_reference_sha256):
+                    raise NativeBuildError("RESUME_INPUT_CHANGED", "resume profile/reference differs from the original run")
             return journal
         run_root.mkdir(mode=0o700, parents=False, exist_ok=False)
         run_root.chmod(0o700)
@@ -420,6 +425,7 @@ class NativeCandidateBuilder:
                 "path": str(self.request.legacy_reference) if self.request.legacy_reference else None,
                 "expected_sha256": self.request.legacy_reference_sha256,
                 "record": None,
+                "status": "NOT_REQUESTED",
             }
         if hasattr(self.docker, "volume_present") and self.journal is not None:
             maven = self._maven_snapshot()
@@ -431,6 +437,7 @@ class NativeCandidateBuilder:
             }
         return {
             "source_commit": self.request.source_commit,
+            "validation_profile": self.request.validation_profile,
             "source_digest": frozen.source_digest,
             "image_tag": self.request.image_tag,
             "output_directory": str(self.request.output_directory),
@@ -914,6 +921,20 @@ class NativeCandidateBuilder:
                     input_digest=digest,
                     input_snapshot=snapshot,
                 )
+            journal.data["validation_profile"] = request.validation_profile
+            journal.data["legacy_comparison"] = (
+                "NOT_REQUESTED" if request.validation_profile == "native"
+                else "PASS" if journal.phase_complete("IMAGES") else "REQUESTED"
+            )
+            if request.resume_run is not None:
+                for evidence in journal.data.get("artifacts", []):
+                    if evidence.get("kind") != "validation-view":
+                        continue
+                    path = Path(evidence.get("path", ""))
+                    expected_path = self.run_root_required / "validation" / (str(evidence.get("component")) + "-view.json")
+                    if (path != expected_path or path.is_symlink() or not path.is_file()
+                        or path.stat().st_nlink != 1 or sha256_file(path) != evidence.get("sha256")):
+                        raise NativeBuildError("RESUME_VALIDATION_CHANGED", "private validation evidence changed")
             publish_row = journal.data.get("phase_results", {}).get("PUBLISH", {})
             if (
                 request.resume_run is not None
@@ -998,8 +1019,6 @@ class NativeCandidateBuilder:
             else:
                 journal.record_phase("IMAGES", "RUNNING")
                 legacy_reference = self.legacy_reference
-                if legacy_reference is None:
-                    raise NativeBuildError("LEGACY_REFERENCE_REQUIRED", "approved legacy reference input is required")
                 rebase_context = prepare_rebase_context(self.docker, frozen, api_baseline, gateway_baseline, request.source_commit)
                 rebased = RebasedImageBuilder(self.docker, journal, request.source_commit, self.run_id, legacy_reference)
                 frontend_index = 1 + sum(1 for path in (self.run_root_required / "attempts").glob("frontend-*") if path.is_dir()) if (self.run_root_required / "attempts").exists() else 1
@@ -1030,6 +1049,7 @@ class NativeCandidateBuilder:
                     journal.record_artifact(**result)
                     self.stage_results[component] = result
                 journal.record_phase("IMAGES", "COMPLETE", components=list(self.stage_results))
+                journal.data["legacy_comparison"] = "NOT_REQUESTED" if request.validation_profile == "native" else "PASS"
             current_phase = "EXPORT_VALIDATE"
             if journal.phase_complete("EXPORT_VALIDATE"):
                 manifest_rows = [item for item in journal.data.get("artifacts", []) if item.get("kind") == "image-archive"]

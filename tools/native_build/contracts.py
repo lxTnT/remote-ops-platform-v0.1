@@ -74,6 +74,12 @@ class BuildRequest:
     legacy_reference_sha256: str | None = None
 
     @property
+    def validation_profile(self) -> str:
+        if (self.legacy_reference is None) != (self.legacy_reference_sha256 is None):
+            raise NativeBuildError("LEGACY_REFERENCE_INVALID", "reference path/hash must be supplied together")
+        return "native" if self.legacy_reference is None and self.legacy_reference_sha256 is None else "migration-compare"
+
+    @property
     def api_target(self) -> str:
         return f"remote-ops/api:{self.image_tag}"
 
@@ -91,6 +97,7 @@ class BuildRequest:
         value["repository"] = str(self.repository)
         value.pop("plan", None)
         value.pop("resume_run", None)
+        value["validation_profile"] = self.validation_profile
         if value.get("legacy_reference") is not None:
             value["legacy_reference"] = str(value["legacy_reference"])
         return value
@@ -187,7 +194,11 @@ def validate_request(
             )
         if not commit_exists(request.repository, request.source_commit):
             raise NativeBuildError("SOURCE_COMMIT_UNKNOWN", "source commit is not present in the repository")
+    if (request.legacy_reference is None) != (request.legacy_reference_sha256 is None):
+        raise NativeBuildError("LEGACY_REFERENCE_INVALID", "reference path/hash must be supplied together")
     if request.legacy_reference is not None:
+        if not isinstance(request.legacy_reference, Path):
+            raise NativeBuildError("LEGACY_REFERENCE_INVALID", "reference path must be a nonempty absolute Path")
         if not request.legacy_reference.is_absolute():
             raise NativeBuildError(
                 "LEGACY_REFERENCE_INVALID",
@@ -204,11 +215,6 @@ def validate_request(
         raise NativeBuildError(
             "LEGACY_REFERENCE_INVALID",
             "legacy reference SHA-256 must be lowercase hexadecimal",
-        )
-    if not request.plan and (request.legacy_reference is None or request.legacy_reference_sha256 is None):
-        raise NativeBuildError(
-            "LEGACY_REFERENCE_REQUIRED",
-            "legacy reference path and expected SHA-256 are required for execution",
         )
     if request.resume_run is not None and not RUN_ID.fullmatch(request.resume_run):
         raise NativeBuildError("RESUME_RUN_INVALID", "resume run must be a lowercase UUID hex string")

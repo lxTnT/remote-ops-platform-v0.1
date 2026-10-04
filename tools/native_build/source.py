@@ -66,6 +66,7 @@ def _ensure_safe_parent(root: Path, relative: str) -> Path:
         if cursor.exists() and cursor.is_symlink():
             raise NativeBuildError("SOURCE_ARCHIVE_UNSAFE", "Git archive contains a symlink parent")
         cursor.mkdir(mode=0o755, exist_ok=True)
+        cursor.chmod(0o755)
     return path
 
 
@@ -81,7 +82,8 @@ def _extract_git_archive(archive: Path, context: Path) -> None:
                     raise NativeBuildError("SOURCE_ARCHIVE_UNSAFE", "Git archive contains a link or device entry")
                 target = _ensure_safe_parent(context, relative)
                 if member.isdir():
-                    target.mkdir(mode=member.mode & 0o7777 or 0o755, exist_ok=False)
+                    target.mkdir(mode=0o755, exist_ok=False)
+                    target.chmod(0o755)
                     continue
                 if not member.isfile():
                     raise NativeBuildError("SOURCE_ARCHIVE_UNSAFE", "Git archive contains an unsupported entry")
@@ -93,7 +95,7 @@ def _extract_git_archive(archive: Path, context: Path) -> None:
                 with target.open("xb") as destination:
                     for block in iter(lambda: source.read(1024 * 1024), b""):
                         destination.write(block)
-                target.chmod(member.mode & 0o7777)
+                target.chmod(0o755 if member.mode & 0o111 else 0o644)
     except (tarfile.TarError, OSError) as exc:
         if isinstance(exc, NativeBuildError):
             raise
@@ -128,8 +130,17 @@ def _tracked_file_paths(context: Path) -> tuple[str, ...]:
     return tuple(sorted(paths))
 
 
-def _source_tree_digest(context: Path, tracked_files: Iterable[str] | None = None) -> str:
+def archive_file_modes(archive: Path) -> dict[str, int]:
+    """Executable semantics come from the protected Git archive, never host stat."""
+    with tarfile.open(archive, "r:") as stream:
+        return {safe_relative_path(m.name): 0o755 if m.mode & 0o111 else 0o644
+                for m in stream.getmembers() if m.isfile()}
+
+
+def _source_tree_digest(context: Path, tracked_files: Iterable[str] | None = None,
+                        git_modes: dict[str, int] | None = None) -> str:
     digest = hashlib.sha256()
+    digest.update(b"native-source-metadata-v1:directory=0755;owner=0:0;file=git-exec\n")
     paths = tuple(tracked_files) if tracked_files is not None else _tracked_file_paths(context)
     for relative in sorted(paths):
         try:
@@ -137,9 +148,18 @@ def _source_tree_digest(context: Path, tracked_files: Iterable[str] | None = Non
             info = path.lstat()
         except OSError as exc:
             raise NativeBuildError("RESUME_SOURCE_CHANGED", "frozen source file is unavailable") from exc
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise NativeBuildError("RESUME_SOURCE_CHANGED", "frozen source file changed type")
-        mode = stat.S_IMODE(info.st_mode)
+        mode = git_modes[relative] if git_modes is not None else stat.S_IMODE(info.st_mode)
+        if os.name == "posix" and stat.S_IMODE(info.st_mode) != mode:
+            raise NativeBuildError("RESUME_SOURCE_CHANGED", "frozen Git file mode differs")
+        for parent in path.parents:
+            if parent == context:
+                break
+            parent_info = parent.lstat()
+            if (not stat.S_ISDIR(parent_info.st_mode)
+                or (os.name == "posix" and stat.S_IMODE(parent_info.st_mode) != 0o755)):
+                raise NativeBuildError("RESUME_SOURCE_CHANGED", "frozen source directory type/mode differs")
         digest.update(relative.encode("utf-8"))
         digest.update(b"\0")
         digest.update(f"{mode:04o}".encode("ascii"))
@@ -178,7 +198,7 @@ def freeze_source(repository: Path, source_commit: str, run_root: Path, run_id: 
         raise NativeBuildError("SOURCE_ARCHIVE_FAILED", "git archive did not produce a source archive")
     _extract_git_archive(archive, context)
     tracked_files = _tracked_file_paths(context)
-    digest = _source_tree_digest(context, tracked_files)
+    digest = _source_tree_digest(context, tracked_files, archive_file_modes(archive))
     archive_digest = sha256_file(archive)
     _write_owner_marker(
         context_root,
@@ -250,7 +270,7 @@ def verify_frozen_source(
             continue
         if path.is_file() and relative not in tracked_set and not _is_generated_relative(relative):
             raise NativeBuildError("RESUME_SOURCE_CHANGED", "frozen source contains an unexpected file")
-    if _source_tree_digest(context, tracked_files) != source_digest or sha256_file(archive) != archive_digest:
+    if sha256_file(archive) != archive_digest or _source_tree_digest(context, tracked_files, archive_file_modes(archive)) != source_digest:
         raise NativeBuildError("RESUME_SOURCE_CHANGED", "frozen source bytes differ from the run receipt")
     return FrozenSource(
         root=root,

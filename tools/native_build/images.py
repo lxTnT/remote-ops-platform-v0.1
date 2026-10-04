@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 import shlex
@@ -12,6 +13,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Mapping
 
 from .contracts import (
+    canonical_json,
     OFFICIAL_IMAGES,
     NativeBuildError,
     require_full_image_id,
@@ -20,7 +22,8 @@ from .contracts import (
 )
 from .docker import DockerAdapter, assert_linux_amd64, image_config, image_labels
 from .receipt import ReceiptJournal
-from .source import FrozenSource, write_source_manifest
+from .source import FrozenSource, archive_file_modes, write_source_manifest
+from .expected import source_expected, frontend_expected, validate_view, validate_frontend_config
 from .transaction import validate_final_view
 
 
@@ -216,7 +219,8 @@ def prepare_rebase_context(
     return RebaseContext(frozen=frozen, generated=generated, wheels={key: generated / path.name for key, path in wheels.items()}, manifests=manifests)
 
 
-def _shell_install_script(config: Mapping[str, str], *, wheel_name: str, manifest_name: str) -> str:
+def _shell_install_script(config: Mapping[str, str], *, wheel_name: str, manifest_name: str,
+                          executable_files: Iterable[str] = ()) -> str:
     component = config["component"]
     workspace = f"/workspace/{component}"
     entrypoint_target = config["entrypoint_target"]
@@ -224,6 +228,7 @@ def _shell_install_script(config: Mapping[str, str], *, wheel_name: str, manifes
     runtime_source = ""
     if runtime_target:
         runtime_source = (
+            f"rm -f {shlex.quote(runtime_target)}\n"
             "cp /tmp/remote-ops-rebase/runtime-env "
             f"{shlex.quote(runtime_target)}\n"
             f"chmod 0555 {shlex.quote(runtime_target)}"
@@ -235,6 +240,7 @@ def _shell_install_script(config: Mapping[str, str], *, wheel_name: str, manifes
     return "\n".join(
         (
             "set -eu",
+            "export PYTHONDONTWRITEBYTECODE=1",
             "cd /",
             f"python -m pip uninstall --yes {shlex.quote(config['distribution'])} || true",
             f"rm -rf {shlex.quote(workspace)}",
@@ -242,6 +248,15 @@ def _shell_install_script(config: Mapping[str, str], *, wheel_name: str, manifes
             f"cp -a /tmp/remote-ops-rebase/component/. {shlex.quote(workspace)}/",
             f"find {shlex.quote(workspace)} -type d -name __pycache__ -prune -exec rm -rf '{{}}' +",
             rf"find {shlex.quote(workspace)} -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete",
+            "python -c " + shlex.quote(
+                "import os,stat\n"
+                f"root={workspace!r}; executable={list(executable_files)!r}\n"
+                "for base,dirs,files in os.walk(root,followlinks=False):\n"
+                " for p in [base]+[os.path.join(base,n) for n in files+dirs]:\n"
+                "  s=os.lstat(p)\n"
+                "  if not (stat.S_ISDIR(s.st_mode) or stat.S_ISREG(s.st_mode)) or (stat.S_ISREG(s.st_mode) and s.st_nlink!=1): raise SystemExit('SOURCE_TYPE_INVALID')\n"
+                "  os.chmod(p,0o755 if stat.S_ISDIR(s.st_mode) or os.path.relpath(p,root) in executable else 0o644); os.chown(p,0,0)\n"
+            ),
             f"rm -f {shlex.quote(preflight)}",
             f"cp /tmp/remote-ops-rebase/fe012-21-contract-preflight.sh {shlex.quote(preflight)}",
             f"chmod 0555 {shlex.quote(preflight)}",
@@ -249,8 +264,11 @@ def _shell_install_script(config: Mapping[str, str], *, wheel_name: str, manifes
             f"cp /tmp/remote-ops-rebase/entrypoint {shlex.quote(entrypoint_target)}",
             f"chmod 0555 {shlex.quote(entrypoint_target)}",
             runtime_source,
+            f"rm -f /usr/local/lib/remote-ops/verify-offline-rebase.py /usr/local/share/remote-ops/{shlex.quote(manifest_name)}",
             "cp /tmp/remote-ops-rebase/verify-offline-rebase.py /usr/local/lib/remote-ops/verify-offline-rebase.py",
             f"cp /tmp/remote-ops-rebase/source-manifest.json /usr/local/share/remote-ops/{shlex.quote(manifest_name)}",
+            f"chmod 0644 /usr/local/lib/remote-ops/verify-offline-rebase.py /usr/local/share/remote-ops/{shlex.quote(manifest_name)}",
+            f"chown 0:0 {shlex.quote(preflight)} {shlex.quote(entrypoint_target)} /usr/local/lib/remote-ops/verify-offline-rebase.py /usr/local/share/remote-ops/{shlex.quote(manifest_name)}" + (f" {shlex.quote(runtime_target)}" if runtime_target else ""),
             f"python -m pip install --force-reinstall --no-deps --no-index {shlex.quote('/tmp/remote-ops-rebase/' + wheel_name)}",
             f"python /usr/local/lib/remote-ops/verify-offline-rebase.py --project-root {shlex.quote(workspace)} "
             f"--manifest /usr/local/share/remote-ops/{shlex.quote(manifest_name)} "
@@ -268,20 +286,27 @@ GENERATED_MANIFESTS = frozenset({
 })
 
 
-def _metadata_probe_script(paths: Iterable[str], verification_command: Iterable[str] = ()) -> str:
+def _metadata_probe_script(paths: Iterable[str], verification_command: Iterable[str] = (),
+                           controlled_roots: Iterable[str] = ()) -> str:
     encoded = json.dumps(list(paths), separators=(",", ":"))
     command = list(verification_command)
     prefix = ""
     if command:
         prefix = (
-            "import subprocess, sys\n"
-            f"verification = subprocess.run([sys.executable, *{command!r}], capture_output=True, text=True)\n"
+            "import os, subprocess, sys\n"
+            f"verification = subprocess.run([sys.executable, '-B', *{command!r}], capture_output=True, text=True, env={{**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'}})\n"
             "sys.stderr.write(verification.stdout + verification.stderr)\n"
             "if verification.returncode: sys.exit(verification.returncode)\n"
         )
     return (
         prefix + "import hashlib, json, os, stat\n"
         f"paths = {encoded}\n"
+        f"roots = {list(controlled_roots)!r}\n"
+        "paths=set(paths)\n"
+        "for root in roots:\n"
+        " paths.add(root)\n"
+        " for base,dirs,files in os.walk(root,followlinks=False): paths.update(os.path.join(base,p) for p in dirs+files)\n"
+        "paths=sorted(paths)\n"
         f"manifests = {sorted(GENERATED_MANIFESTS)!r}\n"
         "rows = []\n"
         "for path in paths:\n"
@@ -295,7 +320,7 @@ def _metadata_probe_script(paths: Iterable[str], verification_command: Iterable[
         " if kind == 'file' and path in manifests:\n"
         "  with open(path, encoding='utf-8') as f: document = json.load(f)\n"
         "  semantic = hashlib.sha256((json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(',', ':')) + '\\n').encode('utf-8')).hexdigest()\n"
-        " rows.append({'path': path, 'kind': kind, 'mode': stat.S_IMODE(st.st_mode), 'uid': st.st_uid, 'gid': st.st_gid, 'sha256': digest, 'semantic_sha256': semantic})\n"
+        " rows.append({'path': path, 'kind': kind, 'mode': stat.S_IMODE(st.st_mode), 'uid': st.st_uid, 'gid': st.st_gid, 'nlink': st.st_nlink, 'sha256': digest, 'semantic_sha256': semantic})\n"
         "print(json.dumps(rows, separators=(',', ':')))\n"
     )
 
@@ -461,7 +486,7 @@ def _assert_config_unchanged(before: Mapping[str, Any], after: Mapping[str, Any]
 
 
 class RebasedImageBuilder:
-    def __init__(self, docker: DockerAdapter, journal: ReceiptJournal, source_commit: str, run_id: str, legacy_reference: LegacyReference) -> None:
+    def __init__(self, docker: DockerAdapter, journal: ReceiptJournal, source_commit: str, run_id: str, legacy_reference: LegacyReference | None = None) -> None:
         self.docker = docker
         self.journal = journal
         self.source_commit = source_commit
@@ -470,7 +495,7 @@ class RebasedImageBuilder:
 
     def build_component(self, component_name: str, baseline: Baseline, context: RebaseContext, stage_tag: str) -> dict[str, Any]:
         config = COMPONENTS[component_name]
-        if self.legacy_reference.baseline_image_ids.get(component_name) != baseline.image_id:
+        if self.legacy_reference is not None and self.legacy_reference.baseline_image_ids.get(component_name) != baseline.image_id:
             raise NativeBuildError("LEGACY_REFERENCE_BASELINE_MISMATCH", f"legacy reference image differs for {component_name}")
         component_root = context.frozen.context / config["component"]
         wheel = context.wheels[component_name]
@@ -479,6 +504,19 @@ class RebasedImageBuilder:
         preflight = context.frozen.context / "deploy/p2-003/scripts/fe012-21-contract-preflight.sh"
         entrypoint = context.frozen.context / config["entrypoint_source"]
         runtime_source = context.frozen.context / config["runtime_env_source"] if config["runtime_env_source"] else None
+        archive_modes = archive_file_modes(context.frozen.archive)
+        prefix = config["component"] + "/"
+        modes = {name[len(prefix):]: mode for name, mode in archive_modes.items() if name.startswith(prefix)}
+        special = {
+            "/usr/local/bin/fe012-21-contract-preflight": (preflight, 0o555),
+            config["entrypoint_target"]: (entrypoint, 0o555),
+            "/usr/local/lib/remote-ops/verify-offline-rebase.py": (verifier, 0o644),
+        }
+        if runtime_source is not None:
+            special[config["runtime_env_target"]] = (runtime_source, 0o555)
+        workspace = f"/workspace/{config['component']}"
+        native_expected = source_expected(component_root, modes, manifest, special, workspace,
+            f"/usr/local/share/remote-ops/{config['manifest']}")
         for path in (component_root, verifier, preflight, entrypoint, manifest, wheel):
             if not path.exists() or path.is_symlink():
                 raise NativeBuildError("REBASE_INPUT_MISSING", f"offline rebase input is missing: {path}")
@@ -520,7 +558,8 @@ class RebasedImageBuilder:
                 self.docker.container_copy(runtime_source, f"{container_id}:/tmp/remote-ops-rebase/runtime-env")
             self.docker.container_exec(
                 container_id,
-                ("/bin/sh", "-ceu", _shell_install_script(config, wheel_name=wheel.name, manifest_name=config["manifest"])),
+                ("/bin/sh", "-ceu", _shell_install_script(config, wheel_name=wheel.name,
+                    manifest_name=config["manifest"], executable_files=[p for p,m in modes.items() if m == 0o755])),
                 timeout=1800,
             )
             entrypoint_change = json.dumps([config["entrypoint_target"]], separators=(",", ":"))
@@ -598,8 +637,8 @@ class RebasedImageBuilder:
             }
             if config["runtime_env_target"]:
                 expected_metadata[config["runtime_env_target"]] = ("file", 0o555, 0, 0)
-            reference_files = self.legacy_reference.components.get(component_name)
-            if not reference_files:
+            reference_files = self.legacy_reference.components.get(component_name) if self.legacy_reference else None
+            if self.legacy_reference and not reference_files:
                 raise NativeBuildError("LEGACY_REFERENCE_INVALID", f"legacy metadata is missing for {component_name}")
             required_reference_paths = set(expected_metadata) | {"/usr/local/lib/remote-ops/verify-offline-rebase.py"}
             try:
@@ -619,18 +658,35 @@ class RebasedImageBuilder:
                     if parent == controlled_root or controlled_root in parent.parents:
                         required_directories.add(str(parent))
             required_reference_paths.update(required_directories)
-            if not required_reference_paths.issubset(reference_files):
+            if reference_files is not None and not required_reference_paths.issubset(reference_files):
                 raise NativeBuildError("LEGACY_REFERENCE_INVALID", f"legacy metadata is incomplete for {component_name}")
-            if any(reference_files[path].get("kind") != "directory" for path in required_directories):
+            if reference_files is not None and any(reference_files[path].get("kind") != "directory" for path in required_directories):
                 raise NativeBuildError("LEGACY_REFERENCE_INVALID", "controlled source directory metadata is incomplete")
             merged_expected = dict(expected_metadata)
-            for path, metadata in reference_files.items():
+            for path, metadata in (reference_files or {}).items():
                 expected_value = (str(metadata["kind"]), int(metadata["mode"]), int(metadata["uid"]), int(metadata["gid"]))
                 if path in merged_expected and merged_expected[path] != expected_value:
                     raise NativeBuildError("LEGACY_REFERENCE_INVALID", f"legacy metadata conflicts with required path: {path}")
                 merged_expected[path] = expected_value
-            metadata_rows = _verify_metadata(self.docker, stage_id, merged_expected, verification_command=verify_args[7:])
-            validate_legacy_metadata(metadata_rows, reference_files)
+            paths = set(native_expected) | set(reference_files or {})
+            view = self.docker.run_owned(
+                ("--platform", "linux/amd64", "--network", "none", "--entrypoint", "python", stage_id,
+                 "-c", _metadata_probe_script(paths, verify_args[7:], [workspace])),
+                purpose="VERIFY_IMAGE_METADATA", timeout=600)
+            if view.returncode != 0:
+                raise NativeBuildError("NATIVE_FINAL_VIEW_MISMATCH", "final image verification failed")
+            try:
+                metadata_rows = json.loads(view.stdout)
+            except json.JSONDecodeError as exc:
+                raise NativeBuildError("NATIVE_FINAL_VIEW_MISMATCH", "final view is not valid JSON") from exc
+            if not isinstance(metadata_rows, list) or any(not isinstance(row, dict) for row in metadata_rows):
+                raise NativeBuildError("NATIVE_FINAL_VIEW_MISMATCH", "final view rows are malformed")
+            core = [row for row in metadata_rows if row.get("path") in native_expected or str(row.get("path", "")).startswith(workspace + "/")]
+            validate_view(core, native_expected)
+            if reference_files is not None:
+                validate_legacy_metadata([row for row in metadata_rows if row.get("path") in reference_files], reference_files)
+            evidence = _validation_evidence(self.journal, component_name, stage_id, native_expected, metadata_rows,
+                "PASS" if reference_files is not None else "NOT_REQUESTED")
             result = {
                 "component": component_name,
                 "image": f"remote-ops/{component_name}",
@@ -643,7 +699,8 @@ class RebasedImageBuilder:
                 "baseline_original_revision": baseline.original_revision,
                 "baseline_reference": baseline.reference,
                 "inspect": stage_inspect,
-                "legacy_reference_image_id": self.legacy_reference.reference_image_ids.get(component_name, ""),
+                "legacy_reference_image_id": self.legacy_reference.reference_image_ids.get(component_name, "") if self.legacy_reference else None,
+                "validation_evidence": evidence,
             }
             return result
         except NativeBuildError as exc:
@@ -721,6 +778,24 @@ def build_frontend_assets(context: Path, docker: DockerAdapter | None = None) ->
     return {"node": node, "npm": npm, "dist": str(dist), "asset_count": sum(1 for p in dist.rglob("*") if p.is_file())}
 
 
+def _validation_evidence(journal, component, image_id, expected, actual, legacy_status):
+    root = journal.path.parent / "validation"
+    root.mkdir(mode=0o700, exist_ok=True)
+    root.chmod(0o700)
+    path = root / (component + "-view.json")
+    document = {"schema_version": 1, "component": component, "image_id": image_id,
+        "native_validation": "PASS", "legacy_comparison": legacy_status,
+        "expected": expected, "actual": actual}
+    path.write_bytes(canonical_json(document))
+    path.chmod(0o600)
+    result = {"path": str(path), "sha256": sha256_file(path),
+        "expected_sha256": hashlib.sha256(canonical_json(expected)).hexdigest(),
+        "actual_sha256": hashlib.sha256(canonical_json(actual)).hexdigest(),
+        "legacy_comparison": legacy_status}
+    journal.record_artifact(kind="validation-view", component=component, image_id=image_id, **result)
+    return result
+
+
 def _frontend_permissions_script() -> str:
     return """set -eu
 test -d /usr/share/nginx/html
@@ -739,7 +814,7 @@ find /usr/share/nginx/html -type f -exec sh -ceu 'for p do test "$(stat -c "%u:%
 
 def _frontend_metadata_probe_script() -> str:
     return """set -eu
-find /usr/share/nginx/html -print | while IFS= read -r path; do
+{ find /usr/share/nginx/html -print; printf '%s\n' /etc/nginx/nginx.conf /etc/nginx/conf.d/default.conf; } | while IFS= read -r path; do
   if [ -L "$path" ]; then kind=symlink
   elif [ -d "$path" ]; then kind=directory
   elif [ -f "$path" ]; then kind=file
@@ -747,17 +822,18 @@ find /usr/share/nginx/html -print | while IFS= read -r path; do
   fi
   mode="$(stat -c '%a' "$path")"
   owner="$(stat -c '%u:%g' "$path")"
+  nlink="$(stat -c '%h' "$path")"
   digest=""
   if [ "$kind" = file ]; then digest="$(sha256sum "$path" | awk '{print $1}')"; fi
-  printf '%s\t%s\t%s\t%s\t%s\n' "$path" "$kind" "$mode" "$owner" "$digest"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$path" "$kind" "$mode" "$owner" "$nlink" "$digest"
 done
 """
 
 
-def _verify_frontend_reference(docker: DockerAdapter, image_id: str, reference: Mapping[str, Mapping[str, Any]]) -> None:
+def _capture_frontend_view(docker: DockerAdapter, image_id: str, *, baseline: bool = False) -> list[dict[str, Any]]:
     result = docker.run_owned(
-        ("--platform", "linux/amd64", "--network", "none", "--entrypoint", "/bin/sh", image_id, "-ceu", _frontend_permissions_script() + "\n" + _frontend_metadata_probe_script()),
-        purpose="VERIFY_FRONTEND_METADATA",
+        ("--platform", "linux/amd64", "--network", "none", *(('--read-only',) if baseline else ()), "--entrypoint", "/bin/sh", image_id, "-ceu", _frontend_metadata_probe_script() if baseline else _frontend_permissions_script() + "\n" + _frontend_metadata_probe_script()),
+        purpose="FRONTEND_BASELINE_VIEW" if baseline else "VERIFY_FRONTEND_METADATA",
         timeout=600,
     )
     if result.returncode != 0:
@@ -765,15 +841,21 @@ def _verify_frontend_reference(docker: DockerAdapter, image_id: str, reference: 
     rows: list[dict[str, Any]] = []
     for line in result.stdout.splitlines():
         parts = line.split("\t")
-        if len(parts) != 5:
+        if len(parts) != 6:
             raise NativeBuildError("FINAL_PERMISSION_MISMATCH", "Frontend metadata probe returned malformed rows")
-        path, kind, mode, owner, digest = parts
+        path, kind, mode, owner, nlink, digest = parts
         try:
             uid, gid = (int(value) for value in owner.split(":", 1))
             numeric_mode = int(mode, 8)
+            numeric_nlink = int(nlink)
         except (ValueError, TypeError) as exc:
             raise NativeBuildError("FINAL_PERMISSION_MISMATCH", "Frontend metadata probe returned malformed metadata") from exc
-        rows.append({"path": path, "kind": kind, "mode": numeric_mode, "uid": uid, "gid": gid, "sha256": digest or None})
+        rows.append({"path": path, "kind": kind, "mode": numeric_mode, "uid": uid, "gid": gid, "nlink": numeric_nlink, "sha256": digest or None})
+    return rows
+
+
+def _verify_frontend_reference(docker: DockerAdapter, image_id: str, reference: Mapping[str, Mapping[str, Any]]) -> None:
+    rows = _capture_frontend_view(docker, image_id)
     validate_legacy_metadata(rows, reference)
 
 
@@ -789,8 +871,12 @@ class FrontendImageBuilder:
         base = "nginx:1.27-alpine"
         if not self.docker.image_present(base):
             raise NativeBuildError("OFFICIAL_IMAGE_UNAVAILABLE", "frontend base image is not present locally")
-        assert_linux_amd64(self.docker.image_inspect(base))
+        baseline = self.docker.image_inspect(base)
+        assert_linux_amd64(baseline)
+        baseline_id = require_full_image_id(str(baseline.get("Id", "")))
+        baseline_rows = _capture_frontend_view(self.docker, baseline_id, baseline=True)
         frontend = context / "frontend"
+        native_expected = frontend_expected(frontend / "dist", frontend / "nginx.conf", baseline_rows)
         self.docker.buildx_load(
             (
                 "--platform",
@@ -812,13 +898,22 @@ class FrontendImageBuilder:
         inspect = self.docker.image_inspect(stage_tag)
         image_id = require_full_image_id(str(inspect.get("Id", "")), code="STAGE_IMAGE_ID_INVALID")
         self.journal.record_owned("image", stage_tag, image_id=image_id, component="frontend")
+        if self.docker.image_id(base) != baseline_id:
+            raise NativeBuildError("FRONTEND_BASELINE_CHANGED", "frontend baseline tag changed during build")
         assert_linux_amd64(inspect)
         labels = image_labels(inspect)
         if labels.get("org.opencontainers.image.revision") != self.source_commit or labels.get("com.remoteops.build.mode") != "online":
             raise NativeBuildError("IMAGE_PROVENANCE_INVALID", "frontend image labels do not match frozen inputs")
-        if self.legacy_reference is None or not self.legacy_reference.components.get("frontend"):
+        validate_frontend_config(baseline, inspect, self.source_commit)
+        rows = _capture_frontend_view(self.docker, image_id)
+        validate_view(rows, native_expected)
+        if self.legacy_reference is not None and not self.legacy_reference.components.get("frontend"):
             raise NativeBuildError("LEGACY_REFERENCE_INVALID", "legacy metadata is missing for frontend")
-        _verify_frontend_reference(self.docker, image_id, self.legacy_reference.components["frontend"])
+        if self.legacy_reference is not None:
+            reference = self.legacy_reference.components["frontend"]
+            validate_legacy_metadata([row for row in rows if row.get("path") in reference], reference)
+        evidence = _validation_evidence(self.journal, "frontend", image_id, native_expected, rows,
+            "PASS" if self.legacy_reference is not None else "NOT_REQUESTED")
         result = {
             "component": "frontend",
             "image": "remote-ops/frontend",
@@ -829,6 +924,7 @@ class FrontendImageBuilder:
             "build_mode": "online",
             "frontend_toolchain": assets,
             "inspect": inspect,
+            "validation_evidence": evidence,
             "legacy_reference_image_id": self.legacy_reference.reference_image_ids.get("frontend", "") if self.legacy_reference else "",
         }
         return result

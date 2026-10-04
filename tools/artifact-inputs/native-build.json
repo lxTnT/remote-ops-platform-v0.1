@@ -26,7 +26,7 @@
   "legacy_reference_contract": {
     "schema_version": 1,
     "input": "external-approved-json",
-    "required_cli": [
+    "optional_paired_cli": [
       "--legacy-reference",
       "--legacy-reference-sha256"
     ],
@@ -40,7 +40,20 @@
       "components",
       "source_evidence_sha256"
     ],
-    "platform": "linux/amd64"
+    "platform": "linux/amd64",
+    "validation_profiles": {
+      "native": "Neither reference argument; legacy comparison NOT_REQUESTED",
+      "migration-compare": "Both nonempty arguments; native validation plus approved legacy comparison"
+    },
+    "invalid_pair_policy": "reject without fallback",
+    "resume_policy": "profile and reference bound to input snapshot and digest"
+  },
+  "native_validation_contract": {
+    "source_expected": "Frozen Git archive bytes, Git executable bit, complete copied component paths and generated manifest semantics",
+    "source_metadata": "directories 0755; files 0644/0755; specified scripts 0555; verifier/manifest 0644; root:root; ordinary files with nlink=1",
+    "frontend_expected": "Current run dist overrides known fixed-baseline public files; frozen default.conf; preserved baseline nginx.conf and effective Config/RootFS",
+    "actual_view": "One owned final view per component, reused for optional comparison",
+    "private_evidence": "Retain expected/actual views and hashes; never add fields to the exact 11-field Manifest"
   },
   "notes": [
     "The five official image IDs and repo digests are captured by the native plan and receipt from the existing daemon.",

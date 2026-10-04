@@ -153,6 +153,15 @@ def _metadata_reference(repository: Path, source_commit: str, component: str) ->
     result["/usr/local/lib/remote-ops/verify-offline-rebase.py"] = {
         "kind": "file", "mode": 0o644, "uid": 0, "gid": 0, "sha256": sha256_file(verifier)
     }
+    for file in (repository / root_name).rglob('*'):
+        if file.is_file():
+            relative = file.relative_to(repository / root_name).as_posix()
+            target = f"/workspace/{root_name}/{relative}"
+            result[target] = {"kind":"file","mode":0o755 if _git_mode(repository,source_commit,f'{root_name}/{relative}') & 0o111 else 0o644,
+                              "uid":0,"gid":0,"sha256":sha256_file(file)}
+            for parent in PurePosixPath(target).parents:
+                if str(parent).startswith(f'/workspace/{root_name}'):
+                    result[str(parent)]={"kind":"directory","mode":0o755,"uid":0,"gid":0}
     return result
 
 
@@ -211,6 +220,7 @@ class ConnectedRunner:
         self.container_outputs: dict[str, str] = {}
         self.last_output = ""
         self.next_container = 0
+        self.fault = None
         self._build_initial_images()
 
     def _config(self, labels: dict[str, str], *, working: str = "/", entrypoint: list[str] | None = None, cmd: list[str] | None = None, rootfs: list[str] | None = None) -> dict[str, object]:
@@ -220,10 +230,11 @@ class ConnectedRunner:
             "Entrypoint": entrypoint, "Cmd": cmd, "Labels": labels,
         }
 
-    def _make_inspect(self, name: str, labels: dict[str, str], *, working: str = "/", entrypoint: list[str] | None = None, cmd: list[str] | None = None, rootfs: list[str] | None = None, repo_digest: str | None = None) -> dict[str, object]:
+    def _make_inspect(self, name: str, labels: dict[str, str], *, working: str = "/", entrypoint: list[str] | None = None, cmd: list[str] | None = None, rootfs: list[str] | None = None, repo_digest: str | None = None, config_override=None) -> dict[str, object]:
         layer = "sha256:" + hashlib.sha256((name + "-layer").encode()).hexdigest()
         diff_ids = rootfs or [layer]
         config = self._config(labels, working=working, entrypoint=entrypoint, cmd=cmd)
+        config.update(config_override or {})
         config_payload = json.dumps({"architecture": "amd64", "os": "linux", "config": config, "rootfs": {"type": "layers", "diff_ids": diff_ids}}, separators=(",", ":")).encode()
         config_digest = _sha256(config_payload)
         archive_layers = ["sha256:" + _sha256((value + "-layer").encode("utf-8")) for value in diff_ids]
@@ -275,7 +286,8 @@ class ConnectedRunner:
             self.container_outputs[identifier] = self._metadata_rows(script)
             self.last_output = self.container_outputs[identifier]
         elif "find /usr/share/nginx/html" in command_text:
-            self.container_outputs[identifier] = self._frontend_rows()
+            base_id = self.inspect['nginx:1.27-alpine']['Id']
+            self.container_outputs[identifier] = self._frontend_rows(baseline=base_id in args)
             self.last_output = self.container_outputs[identifier]
         for value in args:
             if value.startswith("type=bind,source=") and ",target=/workspace" in value:
@@ -284,7 +296,11 @@ class ConnectedRunner:
                 _jar_fixture(production / "target" / "remote-ops-guacamole-extension-0.1.0.jar", source_commit)
             if value.startswith("type=bind,source=") and ",target=/out" in value:
                 output = Path(value.split("source=", 1)[1].split(",target=", 1)[0])
-                component = "api" if any("/src/backend" in str(item) for item in args) else "gateway"
+                component = (
+                    "api"
+                    if any("/src/backend" in str(item) for item in args)
+                    else "gateway"
+                )
                 self._write_wheel(output, component)
         return identifier
 
@@ -293,12 +309,123 @@ class ConnectedRunner:
         paths = ast.literal_eval(match.group(1)) if match else []
         rows = []
         for path in paths:
-            value = self.metadata.get(path, {"kind": "file", "mode": 0o644, "uid": 0, "gid": 0, "sha256": _sha256(path.encode())})
-            rows.append({"path": path, "kind": value["kind"], "mode": value["mode"], "uid": value["uid"], "gid": value["gid"], "sha256": value.get("sha256"), "semantic_sha256": value.get("semantic_sha256")})
+            value = self.metadata.get(
+                path,
+                {
+                    "kind": "file",
+                    "mode": 0o644,
+                    "uid": 0,
+                    "gid": 0,
+                    "sha256": _sha256(path.encode()),
+                },
+            )
+            semantic = value.get("semantic_sha256")
+            if path in images.GENERATED_MANIFESTS:
+                semantic = value.get("sha256")
+            rows.append(
+                {
+                    "path": path,
+                    "kind": value["kind"],
+                    "mode": value["mode"],
+                    "uid": value["uid"],
+                    "gid": value["gid"],
+                    "nlink": 2 if value["kind"] == "directory" else 1,
+                    "sha256": value.get("sha256"),
+                    "semantic_sha256": semantic,
+                }
+            )
+        if self.fault and self.fault.startswith("source-"):
+            source = next(
+                row
+                for row in rows
+                if row["kind"] == "file" and row["path"].startswith("/workspace/")
+            )
+            if self.fault == "source-bytes":
+                source["sha256"] = "f" * 64
+            elif self.fault == "source-manifest":
+                next(row for row in rows if row["path"] in images.GENERATED_MANIFESTS)[
+                    "semantic_sha256"
+                ] = "f" * 64
+            elif self.fault == "source-mode":
+                next(row for row in rows if row["kind"] == "directory")["mode"] = 0o700
+            elif self.fault == "source-owner":
+                source["uid"] = 1
+            elif self.fault == "source-link":
+                source["nlink"] = 2
+            elif self.fault == "source-type":
+                source["kind"] = "symlink"
+            elif self.fault == "source-missing":
+                rows.remove(source)
+            elif self.fault == "source-extra":
+                rows.append({**source, "path": "/workspace/backend/unknown"})
+            elif self.fault == "source-entry":
+                next(
+                    row
+                    for row in rows
+                    if row["path"] == "/usr/local/bin/remote-ops-app-entrypoint"
+                )["sha256"] = "f" * 64
+            elif self.fault == "source-preflight":
+                next(
+                    row
+                    for row in rows
+                    if row["path"] == "/usr/local/bin/fe012-21-contract-preflight"
+                )["sha256"] = "f" * 64
+            elif self.fault == "source-verifier":
+                next(
+                    row
+                    for row in rows
+                    if row["path"]
+                    == "/usr/local/lib/remote-ops/verify-offline-rebase.py"
+                )["sha256"] = "f" * 64
         return json.dumps(rows, separators=(",", ":"))
 
-    def _frontend_rows(self) -> str:
-        return "".join(f"{path}\t{value['kind']}\t{value['mode']:o}\t{value['uid']}:{value['gid']}\t{value.get('sha256', '') or ''}\n" for path, value in self.frontend_metadata.items())
+    def _frontend_rows(self, baseline=False) -> str:
+        values = dict(self.frontend_metadata)
+        if baseline:
+            values["/usr/share/nginx/html/index.html"] = {
+                "kind": "file",
+                "mode": 0o644,
+                "uid": 0,
+                "gid": 0,
+                "sha256": _sha256(b"BASELINE INDEX"),
+            }
+        values["/etc/nginx/nginx.conf"] = {
+            "kind": "file",
+            "mode": 0o644,
+            "uid": 0,
+            "gid": 0,
+            "sha256": _sha256(b"BASELINE NGINX CONFIG"),
+        }
+        values["/etc/nginx/conf.d/default.conf"] = {
+            "kind": "file",
+            "mode": 0o644,
+            "uid": 0,
+            "gid": 0,
+            "sha256": _sha256(b"BASELINE DEFAULT")
+            if baseline
+            else sha256_file(self.repository / "frontend/nginx.conf"),
+        }
+        if not baseline:
+            target = "/usr/share/nginx/html/index.html"
+            if self.fault == "frontend-missing":
+                values.pop(target)
+            elif self.fault == "frontend-bytes":
+                values[target] = {**values[target], "sha256": "f" * 64}
+            elif self.fault == "frontend-baseline-mask":
+                values[target] = {
+                    **values[target],
+                    "sha256": _sha256(b"BASELINE INDEX"),
+                }
+            elif self.fault == "frontend-extra":
+                values[target + "/unknown"] = {**values[target]}
+            elif self.fault == "frontend-config":
+                values["/etc/nginx/conf.d/default.conf"]["sha256"] = "f" * 64
+            elif self.fault == "frontend-main-config":
+                values["/etc/nginx/nginx.conf"]["sha256"] = "f" * 64
+        return "".join(
+            f"{path}\t{value['kind']}\t{value['mode']:o}\t{value['uid']}:{value['gid']}\t{2 if value['kind'] == 'directory' else 1}\t{value.get('sha256', '') or ''}\n"
+            for path, value in values.items()
+        )
 
     def __call__(self, arguments, **kwargs):
         del kwargs
@@ -350,7 +477,37 @@ class ConnectedRunner:
             return DockerResult(stdout="")
         if command and command[0] == "buildx":
             stage_tag = str(command[command.index("--tag") + 1])
-            self._make_inspect(stage_tag, {"org.opencontainers.image.revision": self.source_commit, "com.remoteops.build.mode": "online"})
+            base=self.inspect['nginx:1.27-alpine']
+            self._make_inspect(
+                stage_tag,
+                {
+                    "org.opencontainers.image.revision": self.source_commit,
+                    "com.remoteops.build.mode": "online",
+                    "org.opencontainers.image.title": "RemoteOps frontend",
+                    "org.opencontainers.image.description": "Frozen Vue production frontend",
+                },
+                rootfs=list(base["RootFS"]["Layers"]) + ["sha256:" + "f" * 64],
+                config_override={
+                    "ExposedPorts": {"8080/tcp": {}},
+                    "Healthcheck": {
+                        "Test": [
+                            "CMD-SHELL",
+                            "wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1",
+                        ],
+                        "Interval": 10000000000,
+                        "Timeout": 3000000000,
+                        "Retries": 12,
+                    },
+                },
+            )
+            if self.fault == "frontend-default-config":
+                self.inspect[stage_tag]["Config"]["User"] = "unexpected"
+            elif self.fault == "frontend-health":
+                self.inspect[stage_tag]["Config"]["Healthcheck"]["Retries"] = 1
+            elif self.fault == "frontend-rootfs":
+                self.inspect[stage_tag]["RootFS"]["Layers"][0] = "sha256:" + "e" * 64
+            elif self.fault == "frontend-base-tag":
+                self.inspect['nginx:1.27-alpine']['Id']='sha256:'+'d'*64
             return DockerResult(stdout="")
         if command[:2] == ("image", "tag"):
             source, target = str(command[-2]), str(command[-1])
@@ -420,7 +577,23 @@ class ConnectedNativeBuildTests(unittest.TestCase):
     def test_real_pipeline_resolves_published_parent_fsync_failure_without_rebuild(self) -> None:
         self._exercise_connected_pipeline(fail_publication_sync=True)
 
-    def _exercise_connected_pipeline(self, *, fail_publication_sync: bool = False) -> None:
+    def test_real_pipeline_native_without_reference_and_same_mode_resume(self) -> None:
+        self._exercise_connected_pipeline(native=True)
+
+    def test_real_native_stages_reject_independent_final_view_faults(self) -> None:
+        self._exercise_connected_pipeline(native=True, faults=(
+            'source-bytes','source-manifest','source-mode','source-owner','source-link','source-type',
+            'source-missing','source-extra','source-entry','source-preflight','source-verifier',
+            'frontend-missing','frontend-bytes','frontend-baseline-mask','frontend-extra',
+            'frontend-config','frontend-main-config','frontend-default-config','frontend-health','frontend-rootfs'))
+
+    def test_compare_uses_same_native_base_validation(self) -> None:
+        self._exercise_connected_pipeline(faults=('source-bytes','frontend-bytes'))
+
+    def test_changed_frontend_baseline_rejects_and_cleans_owned_candidate(self) -> None:
+        self._exercise_connected_pipeline(native=True,faults=('frontend-base-tag',))
+
+    def _exercise_connected_pipeline(self, *, fail_publication_sync: bool = False, native: bool = False, faults=()) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)
             repository = root / "repo"
@@ -432,9 +605,10 @@ class ConnectedNativeBuildTests(unittest.TestCase):
                 metadata.update(_metadata_reference(repository, source_commit, component))
             frontend_reference = {
                 "/usr/share/nginx/html": {"kind": "directory", "mode": 0o755, "uid": 0, "gid": 0},
-                "/usr/share/nginx/html/index.html": {"kind": "file", "mode": 0o644, "uid": 0, "gid": 0, "sha256": _sha256(b"connected frontend")},
+                "/usr/share/nginx/html/index.html": {"kind": "file", "mode": 0o644, "uid": 0, "gid": 0, "sha256": _sha256(b"<html>connected</html>\n")},
             }
             reference_document = _reference_document(repository, source_commit, baseline_ids, stage_ids)
+            reference_document['components']['frontend']=frontend_reference
             reference_path = root / "approved-reference.json"
             reference_path.write_bytes((json.dumps(reference_document, sort_keys=True, separators=(",", ":")) + "\n").encode())
             reference_sha = sha256_file(reference_path)
@@ -448,8 +622,8 @@ class ConnectedNativeBuildTests(unittest.TestCase):
                 api_baseline_image="remote-ops/api:baseline",
                 gateway_baseline_image="remote-ops/gateway:baseline",
                 repository=repository,
-                legacy_reference=reference_path,
-                legacy_reference_sha256=reference_sha,
+                legacy_reference=None if native else reference_path,
+                legacy_reference_sha256=None if native else reference_sha,
             )
             builder = NativeCandidateBuilder(request, docker=adapter)
             real_subprocess_run = images.subprocess.run
@@ -459,7 +633,7 @@ class ConnectedNativeBuildTests(unittest.TestCase):
                     if "run" in arguments and "build" in arguments:
                         dist = Path(str(arguments[arguments.index("--prefix") + 1])) / "dist"
                         dist.mkdir(parents=True, exist_ok=True)
-                        (dist / "index.html").write_text("<html>connected</html>\n", encoding="utf-8")
+                        (dist / "index.html").write_bytes(b"<html>connected</html>\n")
                     return subprocess.CompletedProcess(arguments, 0, stdout="v20.0.0\n", stderr="")
                 result = real_subprocess_run(arguments, **kwargs)
                 if any("rewrite-docker-archive-tag.py" in str(item) for item in arguments) and result.returncode:
@@ -525,7 +699,31 @@ class ConnectedNativeBuildTests(unittest.TestCase):
                     (root / name).write_text("fixture", encoding="ascii")
                 plan = builder.plan()
                 self.assertEqual(plan["status"], "PLAN")
-                self.assertEqual(plan["checks"]["legacy_reference"]["actual_sha256"], reference_sha)
+                if native:
+                    self.assertEqual(plan['checks']['legacy_reference']['status'],'NOT_REQUESTED')
+                    self.assertFalse(any(row['name']=='legacy_reference' for row in plan['checks']['missing_or_invalid']))
+                else:
+                    self.assertEqual(plan["checks"]["legacy_reference"]["actual_sha256"], reference_sha)
+                if faults:
+                    failures=[]
+                    for index, fault in enumerate(faults):
+                        runner.fault=fault
+                        candidate=NativeCandidateBuilder(replace(request,image_tag=f'fault-{index}',output_directory=root/f'fault-{index}'),
+                            docker=DockerAdapter(binary='docker',runner=runner))
+                        with self.assertRaises(NativeBuildError, msg=fault) as raised:
+                            candidate.execute()
+                        expected_code = ('FRONTEND_BASELINE_CHANGED' if fault=='frontend-base-tag' else
+                            'FRONTEND_CONFIG_MISMATCH' if fault in {'frontend-default-config','frontend-health','frontend-rootfs'} else 'NATIVE_FINAL_VIEW_MISMATCH')
+                        self.assertEqual(raised.exception.code,expected_code,fault)
+                        self.assertFalse(runner.containers,fault)
+                        if fault=='frontend-base-tag':
+                            self.assertFalse(adapter.image_present(f'remote-ops/frontend:native-stage-{candidate.run_id}'))
+                        failures.append({'fault':fault,'code':raised.exception.code,'owned_containers':0})
+                    evidence=ROOT/'evidence/tool-build-t1-r2-local'
+                    evidence.mkdir(parents=True,exist_ok=True)
+                    filename='baseline-fault.json' if faults==('frontend-base-tag',) else 'native-faults.json' if native else 'compare-faults.json'
+                    (evidence/filename).write_bytes(canonical_json(failures))
+                    return
                 try:
                     if fail_publication_sync:
                         with self.assertRaises(NativeBuildError) as raised:
@@ -543,8 +741,35 @@ class ConnectedNativeBuildTests(unittest.TestCase):
                     self.assertEqual(resumed_result["status"], "COMPLETE")
                     self.assertEqual(runner.next_container, creates_before)
                     result = resumed_result
+                    profile='native' if native else 'migration-compare'
+                    self.assertEqual(result['validation_profile'],profile)
+                    self.assertEqual(result['input_snapshot']['validation_profile'],profile)
+                    self.assertEqual(result['legacy_comparison'],'NOT_REQUESTED' if native else 'PASS')
+                    manifest_rows=json.loads((output/'MANIFEST.json').read_bytes())
+                    self.assertEqual(len(manifest_rows),8)
+                    self.assertTrue(all(len(row)==11 for row in manifest_rows))
+                    evidence_rows=[row for row in result['artifacts'] if row['kind']=='validation-view']
+                    self.assertEqual(len(evidence_rows),3)
+                    for row in evidence_rows:
+                        self.assertEqual(sha256_file(Path(row['path'])),row['sha256'])
+                    switched=replace(request,resume_run=result['run_id'],legacy_reference=reference_path if native else None,
+                                     legacy_reference_sha256=reference_sha if native else None)
+                    journal_before=builder.journal.path.read_bytes()
+                    with self.assertRaises(NativeBuildError) as cross:
+                        NativeCandidateBuilder(switched,docker=DockerAdapter(binary='docker',runner=runner)).execute()
+                    self.assertEqual(cross.exception.code,'RESUME_INPUT_CHANGED')
+                    self.assertEqual(runner.next_container,creates_before)
+                    self.assertEqual(builder.journal.path.read_bytes(),journal_before)
+                    view_path=Path(evidence_rows[0]['path'])
+                    view_before=view_path.read_bytes()
+                    view_path.write_bytes(view_before+b' ')
+                    with self.assertRaises(NativeBuildError) as tamper:
+                        NativeCandidateBuilder(replace(request,resume_run=result['run_id']),
+                            docker=DockerAdapter(binary='docker',runner=runner)).execute()
+                    self.assertEqual(tamper.exception.code,'RESUME_VALIDATION_CHANGED')
+                    view_path.write_bytes(view_before)
                 except Exception:
-                    evidence = ROOT / "evidence" / "local-only" / "TOOL-BUILD-001-T1-connected-r5"
+                    evidence = ROOT / "evidence" / "tool-build-t1-r2-local" / "connected-failures"
                     evidence.mkdir(parents=True, exist_ok=True)
                     (evidence / ("failure-" + uuid.uuid4().hex + ".txt")).write_text(
                         traceback.format_exc()

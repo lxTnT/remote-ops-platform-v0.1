@@ -32,11 +32,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--legacy-reference",
         type=Path,
-        help="absolute approved legacy reference JSON input outside the source tree",
+        help="optional approved legacy reference JSON; together with its hash selects migration-compare",
     )
     parser.add_argument(
         "--legacy-reference-sha256",
-        help="pre-approved lowercase SHA-256 for the external legacy reference JSON",
+        help="optional pre-approved SHA-256 paired with --legacy-reference; neither selects native",
     )
     parser.add_argument("--plan", action="store_true", help="read-only preflight and dependency plan")
     parser.add_argument("--resume-run", help="resume one matching incomplete run by its 32-character ID")

@@ -1,6 +1,6 @@
 # Ubuntu 原生候选构建入口（TOOL-BUILD-001 T1）
 
-状态：T1 核心修复候选待独立复审；Linux/现有 Docker daemon 等价构建仍待独立 VM 窗口验证。适用平台为 `linux/amd64`；T1 只生成完整候选输入，不发布正式 ZIP、不部署业务服务。
+状态：T1 R2 本机实现候选待独立复审；Linux/现有 Docker daemon 独立构建与一次迁移对照仍待 PM 分配窗口验证。适用平台为 `linux/amd64`；T1 只生成完整候选输入，不发布正式 ZIP、不部署业务服务。R2 合同为 2026-10-04 PM 冻结的“一次迁移对照与日常独立构建”；本机逻辑通过不代表公司通过。
 
 ## 入口和支持范围
 
@@ -10,12 +10,12 @@ python3 tools/build-native-candidate.py \
   --image-tag <新候选 tag> \
   --output-directory /var/lib/remote-ops-builder/candidates/<新目录> \
   --api-baseline-image <现有 API baseline> \
-  --gateway-baseline-image <现有 Gateway baseline> \
-  --legacy-reference /受控绝对路径/approved-reference.json \
-  --legacy-reference-sha256 <预先批准的 64 位 SHA-256>
+  --gateway-baseline-image <现有 Gateway baseline>
 ```
 
-入口要求当前 Git worktree clean 且 `HEAD` 等于 `--source-commit`。`--legacy-reference` 是源码之外的已批准 JSON 对照输入；执行时必须同时提供预先固定的 SHA-256，工具会核对绝对路径、普通文件、单链接身份、读取前后身份和 JSON schema。输入中的 `APPROVED` 只作一致性检查，不能代替外部批准凭证。tracked `native-build.json` 只记录该输入合同，不记录某次运行的动态结果。
+入口要求当前 Git worktree clean 且 `HEAD` 等于 `--source-commit`。日常不传 reference 参数，模式为 `validation_profile=native`，legacy 对照状态为 `NOT_REQUESTED`。新提交只构建 native 一次，不要求先运行旧入口。
+
+迁移对照时，在上述命令追加 `--legacy-reference /受控绝对路径/approved-reference.json` 和 `--legacy-reference-sha256 <预先批准的 64 位 SHA-256>`，模式为 `migration-compare`。工具先执行相同的 native 基础校验，再复用最终视图追加对照。两参数只能同时省略或非空成对提供；半对、空值、错误路径/hash/source/baseline/批准记录均拒绝，不退化为 native。reference 是源码之外的已批准 JSON；核对绝对路径、普通文件、单链接身份、读取前后身份和 schema。`APPROVED` 不能代替 PM 外部批准凭证。tracked `native-build.json` 只记录静态合同。
 
 所有 baseline、官方镜像、Maven 镜像和缓存必须已存在于现有 daemon；工具不会 pull、联网补依赖、选择隐式 HEAD、覆盖已有 tag 或覆盖已有输出目录。Frontend、生产 JAR、API/Gateway 离线 rebase 和五个固定官方镜像一次生成，T2 组件复用保持关闭。
 
@@ -35,7 +35,11 @@ PLAN → SOURCE → JAR → IMAGES → EXPORT_VALIDATE → PUBLISH → COMPLETE
 
 `result.json` 至少记录 `schema_version`、`run_id`、`source_commit`、`input_digest`、各阶段状态、制品 hash、owned objects、cleanup 状态、primary failure 和 supplemental evidence 状态。`UNKNOWN` 不会被自动重试。只有输入摘要、baseline/official ID、native 入口/模块字节、工具和阶段 receipt 完全一致时，`--resume-run <run-id>` 才会接续；接续会重新核对受控 Git archive、owner marker、八项 archive 和最终 tag，输入或产物变化固定拒绝。
 
-API/Gateway 还要求同提交批准的 legacy 受控源、verifier 和完整最终 metadata 清单（路径/type/mode/uid/gid/文件 hash）。reference 的 baseline ID 用于依赖/RootFS 继承，reference image ID 用于同提交最终内容对照，两者分别校验。
+API/Gateway 预期独立来自冻结 Git archive：完整复制源码文件和每层目录、Git 执行位确定的 0644/0755、目录 0755、root:root、普通文件 nlink=1；PF/entry/runtime 为 0555，verifier/source manifest 为 0644。文件 bytes 和完整 manifest JSON 语义均绑定冻结输入。原安装包 verifier、有效 Config 和 RootFS 前缀检查仍执行。
+
+Frontend 预期来自本 run 实际 dist 完整路径/bytes，优先覆盖固定 nginx baseline 的同名公开文件；只有已记录且未覆盖的 baseline 文件可保留。default.conf 绑定冻结 nginx.conf，主配置保留 baseline 原件及元数据；有效 Config、默认运行设置、端口、healthcheck、labels 和 RootFS 前缀独立校验。baseline 用固定完整 ID 的无网 owned 只读探针；最终完整公开树和两个配置只采集一次，compare 复用该视图。
+
+私有 run 的 `validation/*-view.json` 保留三个组件的 expected/actual 原件及摘要，journal/result 记录 profile 和对照状态，旧 Manifest 保持精确 11 字段。profile/ref 纳入 snapshot/digest，切模式或丢 reference 不允许 resume；证据漂移也拒绝。一次迁移窗口可用现有 native 原件做离线比较，无需重建 native；正式默认切换由 PM 接收真实结果后裁定。换服务器仍需重新确认 daemon/cache/baseline ID、Linux 锁与 no-replace 能力及清理证据。
 
 ## 本机和公司门禁边界
 
