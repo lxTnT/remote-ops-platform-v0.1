@@ -325,7 +325,7 @@ def _identity_root(
     (root / "docker-compose.yml").write_text(
         "services:\n"
         "  api:\n    image: ${API_IMAGE:?set API_IMAGE}\n"
-        "  admin-cli:\n    image: ${API_IMAGE:?set API_IMAGE}\n",
+        "  admin-cli:\n    profiles: [admin]\n    image: ${API_IMAGE:?set API_IMAGE}\n",
         encoding="utf-8",
     )
     rows = []
@@ -400,6 +400,13 @@ def test_load_identity_rejects_unbound_manifest_before_admin_cli(
     def run_external(_cap: float, argv: list[str], **_kwargs):
         commands.append(argv)
         if argv[:2] == ["docker", "compose"]:
+            profiles = [
+                argv[index + 1] for index, item in enumerate(argv[:-1]) if item == "--profile"
+            ]
+            services = {"api": {"image": api_image}}
+            if "admin" in profiles:
+                services["admin-cli"] = {"image": api_image}
+            config_output.write_text(json.dumps({"services": services}), encoding="utf-8")
             return 0, config_output
         if "image" in argv and "inspect" in argv:
             value = image_label if "revision" in " ".join(argv) else actual_id
@@ -417,6 +424,60 @@ def test_load_identity_rejects_unbound_manifest_before_admin_cli(
         assert namespace["api_image_digest"] == actual_id
 
     assert not any("admin-cli" in argv for argv in commands)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["none", "wrong-admin-image", "wrong-daemon-id", "wrong-revision-label", "missing-admin"],
+)
+def test_identity_render_explicitly_activates_admin_and_keeps_image_guards(
+    tmp_path: Path, monkeypatch, failure: str
+) -> None:
+    monkeypatch.delenv("COMPOSE_PROFILES", raising=False)
+    namespace = _wrapper_namespace(monkeypatch)
+    api_image, actual_id = _identity_root(
+        tmp_path, revision="a" * 40, api_manifest_id="sha256:" + "d" * 64
+    )
+    namespace["root"] = tmp_path
+    namespace["run_dir"] = tmp_path
+    commands: list[list[str]] = []
+    output = tmp_path / "identity-output.txt"
+
+    def run_external(_cap: float, argv: list[str], **_kwargs):
+        commands.append(argv)
+        if argv[:2] == ["docker", "compose"]:
+            profiles = [
+                argv[index + 1] for index, item in enumerate(argv[:-1]) if item == "--profile"
+            ]
+            services = {"api": {"image": api_image}}
+            if "admin" in profiles and failure != "missing-admin":
+                services["admin-cli"] = {
+                    "image": (
+                        "remote-ops/api:foreign" if failure == "wrong-admin-image" else api_image
+                    )
+                }
+            output.write_text(json.dumps({"services": services}), encoding="utf-8")
+            return 0, output
+        if argv[:3] == ["docker", "image", "inspect"]:
+            if "revision" in " ".join(argv):
+                value = "b" * 40 if failure == "wrong-revision-label" else "a" * 40
+            else:
+                value = "sha256:" + "e" * 64 if failure == "wrong-daemon-id" else actual_id
+            output.write_text(value, encoding="ascii")
+            return 0, output
+        return 1, output
+
+    namespace["run_external"] = run_external
+    if failure == "none":
+        namespace["load_identity"]()
+        assert namespace["api_image_digest"] == actual_id
+    else:
+        with pytest.raises(RuntimeError, match="CONTROL_IMAGE_IDENTITY_INVALID"):
+            namespace["load_identity"]()
+    config_calls = [argv for argv in commands if argv[:2] == ["docker", "compose"]]
+    assert len(config_calls) == 1
+    assert config_calls[0][-5:] == ["--profile", "admin", "config", "--format", "json"]
+    assert "COMPOSE_PROFILES" not in os.environ
 
 
 def test_drain_deadline_uses_claim_lease_plus_two_and_total_budget(

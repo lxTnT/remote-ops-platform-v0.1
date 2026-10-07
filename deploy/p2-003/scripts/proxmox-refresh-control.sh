@@ -767,7 +767,7 @@ def load_identity() -> None:
         raise RuntimeError("CONTROL_IMAGE_IDENTITY_INVALID")
     assert_bound_inputs()
     rc, output = run_external(
-        5, compose_prefix() + ["config", "--format", "json"]
+        5, compose_prefix() + ["--profile", "admin", "config", "--format", "json"]
     )
     if rc != 0:
         raise RuntimeError("CONTROL_IMAGE_IDENTITY_INVALID")
