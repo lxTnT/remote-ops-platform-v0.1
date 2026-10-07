@@ -274,6 +274,7 @@ def test_enable_full_preflight_failure_prevents_recreate_and_apply(
             ),
             "enumerate_worker": enumerate_worker,
             "assert_inputs": lambda: events.append(("assert_inputs", None)),
+            "host_runtime_snapshot": lambda: {"bin": "/trusted-runtime/bin"},
             "run_external": run_external,
             "admin_command": admin_command,
             "ensure_gate_directory": lambda: events.append(("gate_dir", None)),
@@ -282,7 +283,7 @@ def test_enable_full_preflight_failure_prevents_recreate_and_apply(
         }
     )
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="^CONTROL_HOST_PREFLIGHT_FAILED$"):
         namespace["run_enable"]()
 
     external_commands = [value for name, value in events if name == "external"]

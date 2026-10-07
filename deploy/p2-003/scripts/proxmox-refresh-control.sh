@@ -124,6 +124,8 @@ codes = {
     "DISABLE_DRAIN_UNKNOWN", "DISABLE_DRAIN_TIMEOUT", "STATUS_OK",
     "ENABLE_CONFIRMED", "DISABLE_DRAIN_CONFIRMED",
     "CONTROL_ENV_RESTORE_FAILED",
+    "CONTROL_HOST_RUNTIME_INVALID", "CONTROL_HOST_PREFLIGHT_FAILED",
+    "CONTROL_HOST_SCHEMA_VALIDATOR_UNAVAILABLE",
 }
 result = "FAIL"
 code = "CONTROL_PRECONDITION_CHANGED"
@@ -167,6 +169,11 @@ def set_code(candidate: str) -> None:
         rank = 100
     elif candidate == "CONTROL_COMMIT_UNKNOWN":
         rank = 90
+    elif candidate in {
+        "CONTROL_HOST_RUNTIME_INVALID", "CONTROL_HOST_PREFLIGHT_FAILED",
+        "CONTROL_HOST_SCHEMA_VALIDATOR_UNAVAILABLE",
+    }:
+        rank = 85
     elif candidate.startswith("CONTROL_") and candidate not in {
         "CONTROL_TIMEOUT", "CONTROL_IMAGE_IDENTITY_INVALID",
         "CONTROL_WORKER_IDENTITY_UNKNOWN", "CONTROL_INPUT_CHANGED",
@@ -257,6 +264,111 @@ def run_external(cap_seconds: float, argv: list[str], *, env: dict[str, str] | N
         rc = 127
     assert_lock()
     return rc, output
+
+
+def host_runtime_snapshot() -> dict[str, object]:
+    """Bind the host validator to the trusted lexical interpreter, including venv links."""
+    objects: dict[str, tuple[object, ...]] = {}
+
+    def directories(path: Path) -> None:
+        for directory in reversed([path, *path.parents]):
+            fd = open_trusted_directory(directory)
+            try:
+                info = os.fstat(fd)
+                if info.st_mode & 0o022:
+                    raise RuntimeError("CONTROL_HOST_RUNTIME_INVALID")
+                objects[str(directory)] = (
+                    info.st_dev, info.st_ino, info.st_uid, info.st_gid,
+                    stat.S_IMODE(info.st_mode),
+                )
+            finally:
+                os.close(fd)
+
+    def entry(path: Path):
+        directories(path.parent)
+        fd = open_trusted_directory(path.parent)
+        try:
+            info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+            target = os.readlink(path.name, dir_fd=fd) if stat.S_ISLNK(info.st_mode) else None
+            objects[str(path)] = (
+                info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode,
+                info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns, target,
+            )
+            return info, target
+        finally:
+            os.close(fd)
+
+    try:
+        if os.name != "posix" or os.geteuid() != 0:
+            raise RuntimeError("CONTROL_HOST_RUNTIME_INVALID")
+        executable, prefix = Path(sys.executable), Path(sys.prefix)
+        if (
+            not executable.is_absolute() or not prefix.is_absolute()
+            or ".." in executable.parts or ".." in prefix.parts
+            or executable.parent != prefix / "bin"
+        ):
+            raise RuntimeError("CONTROL_HOST_RUNTIME_INVALID")
+        directories(prefix)
+        directories(executable.parent)
+        def interpreter(path: Path) -> tuple[int, int]:
+            current = path
+            visited: set[str] = set()
+            while True:
+                if str(current) in visited:
+                    raise RuntimeError("CONTROL_HOST_RUNTIME_INVALID")
+                visited.add(str(current))
+                info, target = entry(current)
+                if info.st_uid != 0:
+                    raise RuntimeError("CONTROL_HOST_RUNTIME_INVALID")
+                if target is not None:
+                    if not target:
+                        raise RuntimeError("CONTROL_HOST_RUNTIME_INVALID")
+                    destination = Path(target)
+                    if not destination.is_absolute():
+                        destination = current.parent / destination
+                    current = Path(os.path.normpath(destination))
+                    continue
+                if (
+                    not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022
+                    or not info.st_mode & 0o111
+                ):
+                    raise RuntimeError("CONTROL_HOST_RUNTIME_INVALID")
+                return info.st_dev, info.st_ino
+
+        if interpreter(executable) != interpreter(executable.parent / "python3"):
+            raise RuntimeError("CONTROL_HOST_RUNTIME_INVALID")
+        if sys.prefix != sys.base_prefix:
+            info, target = entry(prefix / "pyvenv.cfg")
+            if (
+                target is not None or not stat.S_ISREG(info.st_mode)
+                or info.st_uid != 0 or info.st_nlink != 1 or info.st_mode & 0o022
+            ):
+                raise RuntimeError("CONTROL_HOST_RUNTIME_INVALID")
+        return {
+            "executable": str(executable), "prefix": str(prefix),
+            "base_prefix": sys.base_prefix, "bin": str(executable.parent),
+            "objects": objects,
+        }
+    except (OSError, ValueError, TypeError, RuntimeError):
+        raise RuntimeError("CONTROL_HOST_RUNTIME_INVALID") from None
+
+
+def host_runtime_environment(snapshot: dict[str, object]) -> dict[str, str]:
+    return {
+        "PATH": str(snapshot["bin"]) + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME": "/root", "LANG": "C.UTF-8",
+        "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1",
+    }
+
+
+def host_preflight_failure_code(output: Path) -> str:
+    try:
+        lines = output.read_bytes().splitlines()
+    except OSError:
+        return "CONTROL_HOST_PREFLIGHT_FAILED"
+    if b"FE012_21_PREFLIGHT=FAIL REASON=SCHEMA_VALIDATOR_UNAVAILABLE" in lines:
+        return "CONTROL_HOST_SCHEMA_VALIDATOR_UNAVAILABLE"
+    return "CONTROL_HOST_PREFLIGHT_FAILED"
 
 
 def _check_private_runtime_directory(info: os.stat_result) -> None:
@@ -1213,10 +1325,19 @@ def run_enable() -> None:
     before = helper.snapshot(root / ".env")
     helper.enabled_value(before["raw"])
     assert_inputs()
-    rc, _ = run_external(300, ["bash", str(root / "scripts/ubuntu-preflight.sh")])
+    runtime = host_runtime_snapshot()
+    rc, output = run_external(
+        300, ["bash", str(root / "scripts/ubuntu-preflight.sh")],
+        env=host_runtime_environment(runtime),
+    )
+    if host_runtime_snapshot() != runtime:
+        raise RuntimeError("CONTROL_HOST_RUNTIME_INVALID")
+    failure_code = host_preflight_failure_code(output) if rc != 0 else ""
+    if failure_code:
+        set_code(failure_code)
     assert_inputs()
     if rc != 0:
-        raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+        raise RuntimeError(failure_code)
     rc, _, values = admin_command("inspect", phase="PREFLIGHT", previous=old_worker,
                                   preflight_ok=False, mode="preflight")
     if (
