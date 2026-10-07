@@ -321,7 +321,7 @@ def host_runtime_snapshot() -> dict[str, object]:
                 if info.st_uid != 0:
                     raise RuntimeError("CONTROL_HOST_RUNTIME_INVALID")
                 if target is not None:
-                    if not target:
+                    if not target or ".." in Path(target).parts:
                         raise RuntimeError("CONTROL_HOST_RUNTIME_INVALID")
                     destination = Path(target)
                     if not destination.is_absolute():

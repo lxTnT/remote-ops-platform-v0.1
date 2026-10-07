@@ -22,8 +22,8 @@ HOST_CODES = {
 }
 
 
-def wrapper_functions():
-    source = WRAPPER.read_text(encoding="utf-8").replace("\r\n", "\n")
+def wrapper_functions(wrapper: Path = WRAPPER):
+    source = wrapper.read_text(encoding="utf-8").replace("\r\n", "\n")
     marker = 'python3 - "$ROOT_DIR" "$BASHPID" "$BASH_SOURCE" "$@" <<\'PY\'\n'
     program = source.split(marker, 1)[1].split("\nPY", 1)[0]
     tree = ast.parse(program)
@@ -40,7 +40,7 @@ def wrapper_functions():
         ):
             nodes.append(node)
     namespace = {"code": "CONTROL_PRECONDITION_CHANGED", "code_rank": 0}
-    exec(compile(ast.fix_missing_locations(ast.Module(nodes, [])), str(WRAPPER), "exec"), namespace)
+    exec(compile(ast.fix_missing_locations(ast.Module(nodes, [])), str(wrapper), "exec"), namespace)
     return namespace
 
 
@@ -354,6 +354,104 @@ print(json.dumps({'imports':out,'versions':versions,'prefix':sys.prefix,'executa
                 os.close(old_fd)
             if fd != 9:
                 os.close(fd)
+
+
+@unittest.skipUnless(
+    ROOT_LINUX and os.environ.get("REMOTE_OPS_HOST_RUNTIME_BASELINE"),
+    "requires the fixed baseline and PM-authorized boundary fixture root",
+)
+class HostRuntimeBoundary(unittest.TestCase):
+    def setUp(self):
+        HostRuntimeLinux.setUp(self)
+        self.old = wrapper_functions(Path(os.environ["REMOTE_OPS_HOST_RUNTIME_BASELINE"]))
+        self.old["sys"] = self.n["sys"]
+
+    def reject_new(self):
+        with self.assertRaisesRegex(RuntimeError, "^CONTROL_HOST_RUNTIME_INVALID$"):
+            self.n["host_runtime_snapshot"]()
+
+    def evidence(self, value):
+        (self.directory / "boundary.json").write_text(
+            json.dumps(value, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+        )
+
+    def test_relative_target_parent_component_skips_a_real_symlink_in_old_checker(self):
+        binary = Path(sys.executable).resolve()
+        executable = self.prefix / "bin/python"
+        executable.symlink_to(binary)
+        trusted_alias = self.prefix / "bin/python.real"
+        trusted_alias.symlink_to(binary)
+        untrusted = self.directory / "untrusted"
+        (untrusted / "child").mkdir(parents=True)
+        actual = untrusted / "python.real"
+        actual.write_bytes(b"fixture-not-executed")
+        actual.chmod(0o755)
+        os.chown(actual, 65534, 65534)
+        os.chown(untrusted, 65534, 65534)
+        skip = self.prefix / "bin/skip"
+        skip.symlink_to(untrusted / "child")
+        self.executable.unlink()
+        self.executable.symlink_to("skip/../python.real")
+        self.n["sys"].executable = str(executable)
+        before = self.old["host_runtime_snapshot"]()
+        resolved = self.executable.resolve(strict=True)
+        self.assertEqual(resolved, actual)
+        self.assertNotEqual(resolved.stat().st_ino, binary.stat().st_ino)
+        self.assertEqual(resolved.stat().st_uid, 65534)
+        self.assertNotIn(str(skip), before["objects"])
+        self.assertNotIn(str(untrusted), before["objects"])
+        self.reject_new()
+        self.evidence(
+            {
+                "case": "review-relative-counterexample",
+                "RED_old_checker": "ACCEPTED",
+                "RED_middle_symlink_omitted": True,
+                "POSIX_actual_target_uid": 65534,
+                "POSIX_actual_target_differs_from_trusted_binary": True,
+                "GREEN_new_checker": "CONTROL_HOST_RUNTIME_INVALID",
+                "actual_target_executed": False,
+            }
+        )
+
+    def test_absolute_target_parent_component_is_rejected_before_normalization(self):
+        (self.prefix / "bin/nested").mkdir()
+        (self.prefix / "bin/python.real").symlink_to(Path(sys.executable).resolve())
+        self.executable.unlink()
+        self.executable.symlink_to(str(self.prefix / "bin/nested/../python.real"))
+        self.old["host_runtime_snapshot"]()
+        self.reject_new()
+        self.evidence(
+            {
+                "case": "absolute-target-parent-component",
+                "RED_old_checker": "ACCEPTED",
+                "GREEN_new_checker": "CONTROL_HOST_RUNTIME_INVALID",
+            }
+        )
+
+    def test_normal_admitted_venv_and_literal_double_dot_name_remain_valid(self):
+        self.n["sys"] = sys
+        snapshot = self.n["host_runtime_snapshot"]()
+        self.assertEqual(snapshot["executable"], sys.executable)
+        self.assertEqual(snapshot["prefix"], sys.prefix)
+        self.assertEqual(snapshot["bin"], str(Path(sys.executable).parent))
+        alias = self.prefix / "bin/python..name"
+        alias.symlink_to(Path(sys.executable).resolve())
+        self.executable.unlink()
+        self.executable.symlink_to(alias.name)
+        self.n["sys"] = types.SimpleNamespace(
+            executable=str(self.executable),
+            prefix=str(self.prefix),
+            base_prefix=sys.base_prefix,
+        )
+        self.assertEqual(self.n["host_runtime_snapshot"]()["bin"], str(self.executable.parent))
+        self.evidence(
+            {
+                "case": "normal-lexical-venv-positive",
+                "admitted_80c_venv": "ACCEPTED",
+                "lexical_executable_and_prefix_preserved": True,
+                "literal_python_double_dot_name_without_parent_component": "ACCEPTED",
+            }
+        )
 
 
 if __name__ == "__main__":
