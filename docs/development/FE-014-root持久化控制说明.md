@@ -1,6 +1,6 @@
 # FE-014 root 持久化控制说明
 
-本说明适用Linux受控canonical运行目录和已审FE-014 B源码。它不授予部署或PVE启用权限；当前本机测试不代表Linux/公司运行通过。
+本说明适用Linux受控canonical运行目录和已审FE-014 B源码。它不授予部署或PVE启用权限；截至2026-10-08，固定79c已在公司受控合成环境完成限定Linux/数据库/公开入口/API页面验收，具体范围见本说明末尾。
 
 ## 生命周期及命令
 
@@ -36,4 +36,25 @@
 
 ## 验证界限
 
-本机使用真实临时字节文件和严格文件/worker命令adapter验证逻辑；Windows不能代证POSIX ownership/dirfd/root、真实Linux Bash锁和Docker停止/settle，均须后续独立运行门禁。helper生产路径没有Windows弱fallback。A0/A1隔离MySQL、PVE启用、页面C和候选部署仍按各自任务卡执行。
+本机adapter、真实Linux六POSIX、MySQL行为/迁移、c+d及D1真实控制入口、D2真实认证/API/页面按各自证据组合接受，未受影响项继承。不能互相冒充环境或单次全成功；helper无Windows弱fallback。完整范围与保留限制见[受控验收汇总](../reports/FE-014-受控开发验收汇总-20261008.md)。
+
+
+## 宿主Python运行时与固定诊断码
+
+root入口当前Python必须来自已批准的运行时。内部host preflight保留该解释器的词法venv路径，只向该子树传PATH（可信bin加固定工具路径）、HOME、LANG、PYTHONNOUSERSITE和PYTHONDONTWRITEBYTECODE；Docker/Compose其它子调用保持固定工具PATH，不能导入整份.env或任意父环境。
+
+解释器、bin/prefix及祖先须root-owned且不可group/other写，venv pyvenv.cfg须普通单链接/root/安全权限。允许可信普通symlink，但原target含独立`..`组件直接拒绝；目标链和前后身份均检查。不要把resolve后的系统python当作同一个venv：二者可指向同一binary但sys.prefix与依赖不同。运行时依赖按受控离线清单准备，不通过全局装包、关闭guard或修改制品补通过。
+
+| 固定码 | 含义与处理 |
+|---|---|
+| CONTROL_HOST_RUNTIME_INVALID | 运行时路径/信任/前后身份不成立；核准入解释器、目录与symlink，不盲重试或降权限检查 |
+| CONTROL_HOST_SCHEMA_VALIDATOR_UNAVAILABLE | 原内H明确报告schema验证依赖不可用；检查批准运行时依赖，保固定安全原因码，不公开原配置/异常 |
+| CONTROL_HOST_PREFLIGHT_FAILED | 内H其它拒绝或不能确认；按原原因及受控证据处理，不能把外层H通过代内层通过 |
+
+三新码优先级85，CONTROL_COMMIT_UNKNOWN90与CONTROL_LOCK_LOST100仍优先；正常cleanup的泛化码不能遮蔽已知H失败。输出仍六字段，不附原env、cookie、Secret或任意traceback。
+
+## 已完成事务与能力/运行开关
+
+成功后inflight应清除，但env.<invocation>.before和.json的COMPLETE记录按精确归属保留，分类为已完成事务，不是未知残余。不得为目录全空删除恢复原件。文件能力true与数据库enabled=false可以同时成立：disable先写false再排空，文件能力仍true；普通重启或升级不能替代显式enable。
+
+2026-10-08受控验收已证明同CID再次启用、DBtrue后的不同CID重建/新采样、原停用/排空及A0同0024读取和root disable。A0 enable、真实PVE目标、未知提交/全部故障组合、完整发布恢复演练不随正向通过自动接受。发生真实UNKNOWN仍按本说明保门闩/备份和原状态，不手写false或重放enable求绿。
