@@ -391,6 +391,118 @@ def wrapper_namespace(root):
     return ns
 
 
+def local_bash():
+    executable = shutil.which("bash")
+    if executable:
+        return executable
+    if sys.platform == "win32":
+        candidate = (
+            Path(os.environ.get("ProgramFiles", "C:/Program Files"))
+            / "Git/bin/bash.exe"
+        )
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+@unittest.skipUnless(local_bash(), "requires a local real Bash")
+class ShellProducerCallChain(unittest.TestCase):
+    """Run exact production H producer/projection/helper bytes in real Bash.
+
+    Only the Compose producer is a synthetic shell function. The Python JSON
+    projection and managed-network helper are real, and never access Docker.
+    """
+
+    def shell_case(
+        self, *, producer_exit=0, warning=False, valid_json=True, bad_policy=False
+    ):
+        config, _ = fixture(external=False)
+        if bad_policy:
+            config["networks"]["proxmox-egress"]["driver_opts"][M.ICC] = "true"
+        source = (HERE / "ubuntu-preflight.sh").read_text().replace("\r\n", "\n")
+        block = source.split('network_config="$(', 1)[1]
+        block = 'network_config="$(' + block.split("\nif grep -nE", 1)[0]
+        fail_definition = next(
+            line for line in source.splitlines() if line.startswith("fail() {")
+        )
+        python_executable = Path(sys.executable).as_posix()
+        if sys.platform == "win32":
+            python_executable = (
+                "/" + python_executable[0].lower() + python_executable[2:]
+            )
+        program = (
+            "set -euo pipefail\n"
+            + fail_definition
+            + "\n"
+            + """
+python3() { "$FIXTURE_PYTHON" -I -B "$@"; }
+compose_fixture() {
+  printf '%s' "$FIXTURE_COMPOSE_JSON"
+  if [[ "$FIXTURE_WARNING" == 1 ]]; then
+    printf '%s\\n' 'SYNTHETIC_PRIVATE_RENDER_CANARY' >&2
+  fi
+  return "$FIXTURE_PRODUCER_EXIT"
+}
+COMPOSE=(compose_fixture)
+ROOT_DIR="$FIXTURE_ROOT"
+frontend_enabled=1
+"""
+            + block
+            + "\nprintf '%s\\n' 'SHELL_CHAIN_COMPLETE'\n"
+        )
+        env = {
+            **os.environ,
+            "FIXTURE_PYTHON": python_executable,
+            "FIXTURE_ROOT": HERE.parent.as_posix(),
+            "FIXTURE_COMPOSE_JSON": json.dumps(config)
+            if valid_json
+            else "SYNTHETIC_INVALID_JSON",
+            "FIXTURE_WARNING": "1" if warning else "0",
+            "FIXTURE_PRODUCER_EXIT": str(producer_exit),
+        }
+        result = subprocess.run(
+            [local_bash(), "--noprofile", "--norc", "-s"],
+            input=program.encode(),
+            env=env,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertNotIn(
+            b"SYNTHETIC_PRIVATE_RENDER_CANARY", result.stdout + result.stderr
+        )
+        self.assertNotIn(b"Traceback", result.stdout + result.stderr)
+        return result
+
+    def test_producer_nonzero_with_valid_json_stays_rejected_and_private(self):
+        result = self.shell_case(producer_exit=19, warning=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"REASON: NETWORK_COMPOSE_INVALID", result.stdout)
+        self.assertNotIn(b"NETWORK_PREFLIGHT=PASS", result.stdout)
+
+    def test_producer_nonzero_bad_json_stays_rejected_and_private(self):
+        result = self.shell_case(producer_exit=19, warning=True, valid_json=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"REASON: NETWORK_COMPOSE_INVALID", result.stdout)
+
+    def test_producer_zero_warning_is_private_and_correct_render_passes(self):
+        result = self.shell_case(warning=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(b"NETWORK_PREFLIGHT=PASS", result.stdout)
+        self.assertIn(b"SHELL_CHAIN_COMPLETE", result.stdout)
+        self.assertEqual(result.stderr, b"")
+
+    def test_correct_render_remains_accepted(self):
+        result = self.shell_case()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(b"NETWORK_PREFLIGHT=PASS", result.stdout)
+
+    def test_managed_network_rejection_still_propagates(self):
+        result = self.shell_case(bad_policy=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"REASON=NETWORK_OPTION_MISMATCH", result.stdout)
+        self.assertIn(b"REASON: NETWORK_POLICY_REJECTED", result.stdout)
+
+
 @unittest.skipUnless(
     sys.platform == "linux" and os.geteuid() == 0 if hasattr(os, "geteuid") else False,
     "requires isolated Linux root fixture",

@@ -383,7 +383,7 @@ fi
 # Use the same project/env/profile argv for one JSON network rendering. Strip
 # all service environment, mounts and Secrets before passing the projection to
 # the trusted policy helper. Managed networks need not exist before installation.
-network_config="$("${COMPOSE[@]}" config --format json | python3 -c '
+network_config="$("${COMPOSE[@]}" config --format json 2>/dev/null | python3 -c '
 import json, sys
 try:
     c = json.load(sys.stdin)
