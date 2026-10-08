@@ -75,7 +75,6 @@ CONTROL_SOURCE_PATHS = (
     "deploy/p2-003/scripts/validate-extension-jar.sh",
     "deploy/p2-003/scripts/validate-image-provenance.sh",
     "deploy/p2-003/scripts/validate-nginx-browser.py",
-    "deploy/p2-003/scripts/validate-network-policy.py",
 )
 CONTROL_IMAGE = "remote-ops/api:r1-isolated-test"
 CONTROL_IMAGE_ID = "sha256:" + "a" * 64
