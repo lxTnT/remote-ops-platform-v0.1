@@ -353,7 +353,12 @@ def eligibility_reason(session: Session, instance: WorkspaceInstance, now: datet
                 WorkspaceLease.workspace_instance_id == instance.id,
                 GuacamoleRevokeOutbox.required_for_release.is_(True),
                 GuacamoleRevokeOutbox.release_generation == WorkspaceLease.release_generation,
-                GuacamoleRevokeOutbox.status != "DELIVERED",
+                or_(
+                    GuacamoleRevokeOutbox.status.is_(None),
+                    # HEX compares the writer's exact bytes under both MySQL
+                    # case-insensitive collations and local SQLite fixtures.
+                    func.hex(GuacamoleRevokeOutbox.status) != func.hex("SUCCEEDED"),
+                ),
             ),
             "REVOKE_PENDING",
         ),
@@ -491,21 +496,31 @@ def coverage_metrics(session: Session, now: datetime) -> dict[str, Any]:
                         WHERE s.workspace_instance_id=workspace_instances.id)
         AND NOT EXISTS (SELECT 1 FROM workspace_leases l
           WHERE l.workspace_instance_id=workspace_instances.id AND (
-            l.status NOT IN ('RELEASED','EXPIRED','FORCE_RELEASED')
+            l.status IS NULL OR l.status NOT IN ('RELEASED','EXPIRED','FORCE_RELEASED')
+            OR NOT EXISTS (SELECT 1 FROM users lu WHERE lu.id=l.user_id)
+            OR NOT EXISTS (SELECT 1 FROM remote_environments le
+              WHERE le.id=l.remote_environment_id AND (
+                (workspace_instances.pool_id IS NULL
+                 AND le.id=workspace_instances.dedicated_environment_id
+                 AND le.workspace_pool_id IS NULL AND le.workspace_policy='DEDICATED')
+                OR (workspace_instances.pool_id IS NOT NULL
+                    AND le.workspace_pool_id=workspace_instances.pool_id
+                    AND le.workspace_policy='POOL')))
             OR EXISTS (SELECT 1 FROM remote_sessions r
                        WHERE r.lease_id=l.id AND r.disconnected_at IS NULL)
             OR EXISTS (SELECT 1 FROM guacamole_launch_intents i WHERE i.lease_id=l.id
-                       AND i.status NOT IN ('FAILED','EXPIRED'))
+                       AND (i.status IS NULL OR i.status NOT IN ('FAILED','EXPIRED')))
             OR EXISTS (SELECT 1 FROM guacamole_launch_claims c WHERE c.lease_id=l.id
-              AND (c.state IN ('COMMITTED','CONSUMED') OR
+              AND (c.state IS NULL OR c.state IN ('COMMITTED','CONSUMED') OR
                    (c.state='AUTHORIZED' AND c.claim_expires_at>:coverage_now)
                    OR c.state NOT IN ('AUTHORIZED','COMMITTED','CONSUMED','CANCELLED',
                                       'CANCELED','EXPIRED','REVOKED','FAILED')))
             OR EXISTS (SELECT 1 FROM guacamole_revoke_outbox o WHERE o.lease_id=l.id
                        AND o.required_for_release=1 AND o.release_generation=l.release_generation
-                       AND o.status<>'DELIVERED')
+                       AND (o.status IS NULL OR HEX(o.status)<>HEX('SUCCEEDED')))
             OR EXISTS (SELECT 1 FROM file_transfer_records f
-                       WHERE f.lease_id=l.id AND f.status NOT IN ('COMPLETED','FAILED','CANCELLED'))
+                       WHERE f.lease_id=l.id AND (f.status IS NULL
+                         OR f.status NOT IN ('COMPLETED','FAILED','CANCELLED')))
           ))
     """).bindparams(bindparam("coverage_now", type_=DateTime()))
     failure = or_(
