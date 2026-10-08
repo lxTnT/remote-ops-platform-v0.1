@@ -111,6 +111,7 @@ input_paths = [
     "scripts/runtime-env.sh",
     "scripts/ubuntu-deploy.sh",
     "scripts/ubuntu-preflight.sh",
+    "scripts/validate-network-policy.py",
 ]
 codes = {
     "CONTROL_NOT_ROOT", "CONTROL_REQUEST_INVALID", "CONTROL_PRECONDITION_CHANGED",

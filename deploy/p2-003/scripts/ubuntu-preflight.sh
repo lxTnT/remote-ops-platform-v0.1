@@ -380,39 +380,22 @@ grep -Eq '^[[:space:]]+network_mode:[[:space:]]*none[[:space:]]*$' <<<"$schema_b
 if grep -Eq '^[[:space:]]+networks:' <<<"$schema_block"; then
   fail "guac-schema must not declare a Docker network"
 fi
-extension_networks="$(network_block guac-extension-control)"
-grep -Eq '^[[:space:]]*internal:[[:space:]]*true[[:space:]]*$' <<<"$extension_networks" || fail "extension control network must be internal"
-network_option() {
-  local block="$1" key="$2" value
-  value="$(sed -n "s/^[[:space:]]*${key}:[[:space:]]*//p" <<<"$block" | head -n 1)"
-  value="${value%$'\r'}"
-  value="${value//\"/}"
-  value="${value//\'/}"
-  value="${value//[[:space:]]/}"
-  printf '%s' "$value"
-}
-ingress_network_names=(api-ingress gateway-ingress operator-ingress)
-if (( frontend_enabled )); then ingress_network_names+=(frontend-ingress); fi
-for network in "${ingress_network_names[@]}"; do
-  ingress_networks="$(network_block "$network")"
-  if grep -Eq '^[[:space:]]*internal:[[:space:]]*true[[:space:]]*$' <<<"$ingress_networks"; then
-    fail "$network must be non-internal for host port publishing"
-  fi
-  [[ "$(network_option "$ingress_networks" com.docker.network.bridge.enable_ip_masquerade)" == false ]] \
-    || fail "$network must disable bridge IP masquerading"
-  [[ "$(network_option "$ingress_networks" com.docker.network.bridge.enable_icc)" == false ]] \
-    || fail "$network must disable bridge inter-container connectivity"
-done
-for network in feishu-egress rdp-egress proxmox-egress; do
-  controlled_networks="$(network_block "$network")"
-  if grep -Eq '^[[:space:]]*internal:[[:space:]]*true[[:space:]]*$' <<<"$controlled_networks"; then
-    fail "$network must be non-internal for approved egress"
-  fi
-  [[ "$(network_option "$controlled_networks" com.docker.network.bridge.enable_ip_masquerade)" == true ]] \
-    || fail "$network must explicitly enable bridge IP masquerading"
-  [[ "$(network_option "$controlled_networks" com.docker.network.bridge.enable_icc)" == false ]] \
-    || fail "$network must disable bridge inter-container connectivity"
-done
+# Use the same project/env/profile argv for one JSON network rendering. Strip
+# all service environment, mounts and Secrets before passing the projection to
+# the trusted policy helper. Managed networks need not exist before installation.
+network_config="$("${COMPOSE[@]}" config --format json | python3 -c '
+import json, sys
+try:
+    c = json.load(sys.stdin)
+    p = {"networks": c["networks"], "services": {
+        n: {"networks": s.get("networks", {})} for n, s in c["services"].items()}}
+    print(json.dumps(p, separators=(",", ":")))
+except Exception:
+    print("NETWORK_PREFLIGHT=FAIL REASON=NETWORK_COMPOSE_INVALID", file=sys.stderr)
+    sys.exit(1)
+')" || fail "NETWORK_COMPOSE_INVALID"
+printf '%s' "$network_config" | python3 "$ROOT_DIR/scripts/validate-network-policy.py" "$frontend_enabled" \
+  || fail "NETWORK_POLICY_REJECTED"
 if grep -nE '^[[:space:]]+-[[:space:]]*[^" ]*:3306:|^[[:space:]]+-[[:space:]]*[^" ]*:4822:' docker-compose.yml >/dev/null; then
   fail "database/guacd host port is forbidden"
 fi
