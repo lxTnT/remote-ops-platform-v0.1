@@ -161,6 +161,8 @@ class FirstMigrationPublicTests(unittest.TestCase):
                 fingerprint = legacy.guac_fingerprint(GuacReader(), 'f'*64,
                                                        parse_env((parent.target/'.env').read_text()))
                 gates.update(guac_auth=True,guac_schema=fingerprint == parent.sample['guac_schema_sha256'])
+                if parent.hold=='worker-running':
+                    parent.worker.rows[parent.worker.old_cid]['State'].update(Status='running',Running=True,Pid=13)
                 return gates
             def confirm_writers(self, intent):
                 return None if parent.hold == 'start-writers' else {'objects':intent}
@@ -214,6 +216,9 @@ class FirstMigrationPublicTests(unittest.TestCase):
                                          worker_state='RUNNING' if original_on else 'STOPPED')
         self.old_adapter.db_enabled = self.old_adapter.admission = original_on
         self.old_adapter.worker_state = 'RUNNING' if original_on else 'STOPPED'
+        if not original_on and not self.worker.rows:
+            self.sample['observation']['worker_state']='NONE'
+            self.old_adapter.worker_state='NONE'
         self.register()
         self.snapshot = self.root / 'snapshot.json'
         self.snapshot.write_bytes(canonical_bytes({'environment':'synthetic',
@@ -435,7 +440,7 @@ class FirstMigrationPublicTests(unittest.TestCase):
             + 'exec(compile(code,str(original),"exec"),{"__name__":"__main__"})\n')
         with HighMutex(DEFAULT_HIGH_LOCK_PATH) as high:
             shell=('umask 077; exec 9<>/run/lock/remote-ops-p2-003-proxmox-refresh-control.lock; '
-                   'flock -n 9 || exit 71; '+shlex.quote(python)+' -I -B '+shlex.quote(str(driver))+' '+str(high.fd))
+                   'flock -n 9 || exit 71; '+shlex.quote(python)+' -I -B '+shlex.quote(str(driver))+' '+str(high.fd)+'; rc=$?; exit "$rc"')
             result=subprocess.run(['/bin/bash','-c',shell],
                 pass_fds=(high.fd,),capture_output=True,timeout=30,
                 env={'PATH':'/usr/local/bin:/usr/bin','HOME':str(self.root),'LANG':'C.UTF-8'})
@@ -445,3 +450,42 @@ class FirstMigrationPublicTests(unittest.TestCase):
         self.assertTrue(any(row[:2]==['image','inspect'] for row in rows),rows)
         self.assertNotIn(b'PARENT_JOIN_UNTRUSTED',result.stdout+result.stderr)
         self.assertNotIn(b'CONTROL_PRECONDITION_CHANGED',result.stdout+result.stderr)
+
+    def test_public_none_worker_is_created_off_without_enable_or_db_write(self):
+        self.worker.rows.clear()
+        self.sample['objects']['proxmox-refresh-worker']={'id':None,'absent':True,
+            'project':self.sample['values']['COMPOSE_PROJECT_NAME'],'service':'proxmox-refresh-worker'}
+        self.prepare(original_on=False)
+        result=self.command('deploy','apply','--plan',str(self.plan_file))
+        self.assertEqual(result['status'],'COMPLETE')
+        self.assertEqual(next(iter(self.worker.rows.values()))['State']['Status'],'created')
+        self.assertNotIn('enable',self.new_adapter.calls)
+        self.assertTrue(all(not any(word in command for word in ('start','UPDATE','INSERT','DELETE')) for command in self.worker.calls))
+
+    def test_public_worker_unknown_fresh_confirmation_never_recreates_or_rolls_back_after_enable(self):
+        self.prepare()
+        self.hold='worker-unconfirmed'
+        pending=self.command('deploy','apply','--plan',str(self.plan_file))
+        self.assertEqual(pending['status'],'UNKNOWN')
+        count=sum(command[:2]==['docker','compose'] for command in self.worker.calls)
+        still=self.command('deploy','resume','--operation-id',pending['operation_id'])
+        self.assertEqual(still['status'],'UNKNOWN')
+        self.assertEqual(sum(command[:2]==['docker','compose'] for command in self.worker.calls),count)
+        self.hold=None
+        done=self.command('deploy','resume','--operation-id',pending['operation_id'])
+        self.assertEqual(done['status'],'COMPLETE')
+        self.assertEqual(sum(command[:2]==['docker','compose'] for command in self.worker.calls),count)
+        again=self.command('deploy','resume','--operation-id',pending['operation_id'])
+        self.assertEqual(again['status'],'COMPLETE')
+        self.assertEqual(sum(command[:2]==['docker','compose'] for command in self.worker.calls),count)
+        self.assertEqual(next(iter(self.worker.rows.values()))['State']['Status'],'running')
+
+    def test_public_running_worker_rejected_before_create_or_writer_start(self):
+        self.prepare(original_on=False)
+        self.hold='worker-running'
+        result=self.command('deploy','apply','--plan',str(self.plan_file))
+        self.assertEqual(result['status'],'UNKNOWN')
+        self.assertNotIn('writers-started',self.trace)
+        self.assertFalse(any(command[:2]==['docker','compose'] for command in self.worker.calls))
+        journal=json.loads((self.app.registry_root/'journal'/(result['operation_id']+'.json')).read_bytes())
+        self.assertEqual(journal['migration_effects']['stage-worker']['state'],'NOT_ISSUED')
