@@ -6,6 +6,7 @@ import os
 import sys
 import tarfile
 import unittest
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -27,6 +28,7 @@ from runtime_release.config import (  # noqa: E402
     parse_env,
     SourceIdentity,
     SubprocessComposeRenderer,
+    synthetic_role_snapshots_from_compose,
 )
 from runtime_release.layout import resolve_layout  # noqa: E402
 from runtime_release.material import prepare_release, verify_release  # noqa: E402
@@ -58,19 +60,35 @@ class FakeRenderer:
     ) -> dict[str, object]:
         del compose_text, project_directory
         services: dict[str, object] = {}
-        for role, snapshot in role_snapshots().items():
+        secrets = {}
+        for role, snapshot in _integration_roles().items():
             environment = dict(snapshot.environment)
             if role == "api":
                 environment["APP_CORS_ORIGINS"] = env.get("APP_CORS_ORIGINS", "")
-            service: dict[str, object] = {"environment": environment}
+            service: dict[str, object] = {'environment': environment, 'command': list(snapshot.command),
+                'user': snapshot.user, 'ports': [item.to_mapping() for item in snapshot.ports],
+                'networks': {item.name: {key: value for key, value in item.to_mapping().items() if key != 'name'}
+                             for item in snapshot.networks},
+                'volumes': [item.to_mapping() for item in snapshot.volumes]}
+            if snapshot.image:
+                service['image'] = snapshot.image
             if snapshot.secret_refs:
                 service["secrets"] = [
-                    item.compose_name for item in snapshot.secret_refs
+                    {'source': item.compose_name, 'target': item.target} for item in snapshot.secret_refs
                 ]
-            if snapshot.bind_refs:
+                for item in snapshot.secret_refs:
+                    secrets[item.compose_name] = {'file': env[item.source_key]}
+            if snapshot.bind_refs and not snapshot.volumes:
                 service["volumes"] = list(snapshot.bind_refs)
             services[role] = service
-        return {"services": services}
+        return {'services': services, 'secrets': secrets}
+
+
+def _integration_roles():
+    roles = role_snapshots(actual=True)
+    roles['api'] = replace(roles['api'], environment={**roles['api'].environment,
+                            'APP_CORS_ORIGINS': actual_values()['APP_CORS_ORIGINS']})
+    return roles
 
 
 class IntegrationApplication(RuntimeApplication):
@@ -203,7 +221,7 @@ class RuntimeReleaseIntegrationTests(unittest.TestCase):
         return base, version, source
 
     def _snapshot(
-        self, path: Path, source: SourceIdentity, values: dict[str, str], revision: str
+        self, path: Path, source: SourceIdentity, values: dict[str, str], revision: str, roles=None
     ) -> None:
         payload = {
             "environment": "synthetic",
@@ -211,7 +229,7 @@ class RuntimeReleaseIntegrationTests(unittest.TestCase):
             "values": values,
             "role_values": {
                 role: snapshot.to_mapping()
-                for role, snapshot in role_snapshots().items()
+                for role, snapshot in (roles or _integration_roles()).items()
             },
             "sampled_at": "synthetic",
         }
@@ -413,7 +431,10 @@ class RuntimeReleaseIntegrationTests(unittest.TestCase):
         owner.mkdir(mode=0o700)
         source = SourceIdentity(version_root=str(output), source_commit="a" * 40)
         snapshot = registry / "snapshot.json"
-        self._snapshot(snapshot, source, actual_values(), "r1")
+        actual_model = SubprocessComposeRenderer(executable=compose_executable).render_json(
+            compose_source.read_text(), actual_values(), project_directory=str(output))
+        complete_roles = synthetic_role_snapshots_from_compose(actual_model, actual_values())
+        self._snapshot(snapshot, source, actual_values(), "r1", roles=complete_roles)
 
         class RecordingComposeRenderer(SubprocessComposeRenderer):
             renders: list[dict[str, object]] = []
@@ -505,7 +526,7 @@ class RuntimeReleaseIntegrationTests(unittest.TestCase):
         values = actual_values()
         values["APP_CORS_ORIGINS"] = '["https://integration.invalid/"]'
         target_snapshot = registry / "snapshot-r2.json"
-        self._snapshot(target_snapshot, source, values, "r2")
+        self._snapshot(target_snapshot, source, values, "r2", roles=complete_roles)
         run("config", "import", "--snapshot", str(target_snapshot), "--revision", "r2")
         plan_file = registry / "journal" / "config-plan.json"
         plan_file.parent.mkdir(mode=0o700)

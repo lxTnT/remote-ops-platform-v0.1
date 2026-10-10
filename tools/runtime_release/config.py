@@ -583,6 +583,29 @@ ROLE_LOCAL_DATABASE_KEYS = frozenset(
     }
 )
 
+# Complete actual Compose snapshots include infrastructure services as well as
+# the seven application DB clients.  These services carry their own MySQL
+# bootstrap fields (and, for guacd, a bounded log-level field) but do not map
+# to a writable revision client.  Keep this allowlist role-specific below so
+# arbitrary unknown role keys still fail closed.
+DATABASE_INFRASTRUCTURE_ROLES = {
+    "app-mysql": ("APP_MYSQL_DATABASE", "APP_MYSQL_USER"),
+    "gateway-db": ("GATEWAY_MYSQL_DATABASE", "GATEWAY_MYSQL_USER"),
+    "guac-db": ("GUACAMOLE_MYSQL_DATABASE", "GUACAMOLE_MYSQL_USER"),
+}
+NON_DATABASE_RUNTIME_ROLE_KEYS = {
+    "frontend": frozenset(),
+    "guacd": frozenset({"LOG_LEVEL"}),
+}
+DATABASE_INFRASTRUCTURE_LOCAL_KEYS = frozenset(
+    {
+        "MYSQL_DATABASE",
+        "MYSQL_USER",
+        "MYSQL_PASSWORD_FILE",
+        "MYSQL_ROOT_PASSWORD_FILE",
+    }
+)
+
 
 def map_database_clients(values: Mapping[str, Any]) -> tuple[DatabaseClient, ...]:
     normalized = DEFAULT_SCHEMA.normalize(values, allow_unknown=True)
@@ -707,6 +730,23 @@ def validate_role_database_snapshot(
         raise _error("CONFIG_ROLE_SNAPSHOT_MISSING")
     for role, snapshot in role_values.items():
         raw = snapshot.environment
+        if role in DATABASE_INFRASTRUCTURE_ROLES:
+            database_key, user_key = DATABASE_INFRASTRUCTURE_ROLES[role]
+            unknown = set(raw) - DATABASE_INFRASTRUCTURE_LOCAL_KEYS - set(schema.fields)
+            if unknown:
+                raise _error("CONFIG_UNKNOWN_ROLE_KEY")
+            expected_name = normalized.get(database_key)
+            expected_user = normalized.get(user_key)
+            if raw.get("MYSQL_DATABASE") not in {None, expected_name}:
+                raise _error("CONFIG_DATABASE_MAPPING_MISMATCH")
+            if raw.get("MYSQL_USER") not in {None, expected_user}:
+                raise _error("CONFIG_DATABASE_MAPPING_MISMATCH")
+            continue
+        if role in NON_DATABASE_RUNTIME_ROLE_KEYS:
+            unknown = set(raw) - NON_DATABASE_RUNTIME_ROLE_KEYS[role] - set(schema.fields)
+            if unknown:
+                raise _error("CONFIG_UNKNOWN_ROLE_KEY")
+            continue
         if role in app_roles:
             name_key, user_key = "APP_DATABASE_NAME", "APP_DATABASE_USER"
             expected_name, expected_user = (
@@ -1377,6 +1417,7 @@ def project_generated_material_role_expectations(
         "FE012_21_PACKAGE_PROVENANCE_FILE",
         "GUACAMOLE_EXTENSION_JAR_HOST_PATH",
         "GUACAMOLE_EXTENSION_JAR_SHA256",
+        "OFFLINE_IMAGE_DIR",
     }
     if any(key in changed and key not in allowed for key in GENERATED_KEYS):
         raise _error("CONFIG_PLAN_FIELD_UNSUPPORTED")
@@ -2508,6 +2549,19 @@ class SubprocessComposeRenderer:
             return rendered
 
 
+def _require_complete_runtime_role_facts(
+    role_values: Mapping[str, RoleSnapshot] | None,
+) -> None:
+    """Require fixed runtime role coverage before a production render."""
+    declared = set(role_values or {})
+    unknown = declared - KNOWN_ROLE_NAMES
+    if unknown:
+        raise _error("CONFIG_ROLE_UNKNOWN")
+    missing = set(RUNTIME_ROLE_NAMES) - declared
+    if missing:
+        raise _error("CONFIG_ROLE_SNAPSHOT_MISSING")
+
+
 def build_compose_render(
     compose_text: str,
     values: Mapping[str, Any],
@@ -2524,6 +2578,8 @@ def build_compose_render(
     render_role_values = role_expectations or role_values
     if render_role_values is None and isinstance(values, (ConfigRevision, ConfigDraft)):
         render_role_values = values.role_values
+    if schema is not None:
+        _require_complete_runtime_role_facts(render_role_values)
     render_source = source
     if render_source is None and isinstance(values, (ConfigRevision, ConfigDraft)):
         render_source = values.source

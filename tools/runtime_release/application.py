@@ -353,8 +353,13 @@ class RuntimeApplication:
         return self.version_root / ".env"
 
     def _trusted_environment_root(self, path: Path) -> Path:
-        if not path.is_absolute() or path.is_symlink() or not path.is_dir():
+        if not path.is_absolute() or path.is_symlink():
             _fail("REGISTRY_ENVIRONMENT_INVALID")
+        if not path.exists():
+            _trusted_directory(path.parent, code='REGISTRY_ENVIRONMENT_INVALID')
+            return path
+        if not path.is_dir():
+            _fail('REGISTRY_ENVIRONMENT_INVALID')
         item = path.lstat()
         if os.name == "posix" and (
             item.st_uid != 0 or stat.S_IMODE(item.st_mode) != 0o700
@@ -776,6 +781,8 @@ class RuntimeApplication:
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", revision):
             _fail("CONFIG_REVISION_INVALID")
         snapshot = _trusted_file(snapshot, code="CONFIG_SNAPSHOT_INVALID")
+        self.registry_root.mkdir(mode=0o700, exist_ok=True)
+        self._trusted_environment_root(self.registry_root)
         payload = read_private_json(snapshot, expected_uid=0)
         if not isinstance(payload, Mapping):
             _fail("CONFIG_SNAPSHOT_INVALID")

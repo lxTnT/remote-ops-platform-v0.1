@@ -357,11 +357,15 @@ class MaterialTests(unittest.TestCase):
                 "GUACAMOLE_EXTENSION_JAR_SHA256": jar_hash,
                 "FE012_21_IMAGE_REVISION": SOURCE,
                 "FE012_21_PACKAGE_PROVENANCE_FILE": "offline-images/PACKAGE-PROVENANCE.txt",
+                "FE012_21_EVENT_CONTRACT_VERSION": "v1",
                 "FE012_21_EVENT_CAPABILITIES": "v1,receipt,manual_hold",
             },
             schema=None,
         )
         (output / ".env").write_bytes(env_text.encode("utf-8"))
+        from runtime_release.config import parse_env
+
+        generated_values = parse_env(env_text, schema=None)
         probe = subprocess.run(
             [
                 "bash",
@@ -395,6 +399,9 @@ class MaterialTests(unittest.TestCase):
         environment.update(
             {
                 "PATH": f"{fake_bin}:{environment.get('PATH', '')}",
+                "EVENT_CONTRACT_VERSION": generated_values["FE012_21_EVENT_CONTRACT_VERSION"],
+                "FE012_21_EVENT_CONTRACT_VERSION": generated_values["FE012_21_EVENT_CONTRACT_VERSION"],
+                "FE012_21_EVENT_CAPABILITIES": generated_values["FE012_21_EVENT_CAPABILITIES"],
                 "FE012_21_HOST_ROLE": "backend",
                 "FE012_21_HOST_DATABASE_URL": "mysql://synthetic",
             }

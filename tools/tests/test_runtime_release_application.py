@@ -392,7 +392,7 @@ class RuntimeApplicationTests(unittest.TestCase):
                 material_verifier=_layout_result,
             )
             source = SimpleNamespace(source_commit="a" * 40)
-            revision = SimpleNamespace(revision="r2", source=source, role_values={})
+            revision = SimpleNamespace(revision="r2", source=source, role_values={}, values={})
             app.store = SimpleNamespace(read_revision=lambda _revision: revision)
             plan = OperationPlan(
                 operation_id="11111111-1111-1111-1111-111111111111",
@@ -403,7 +403,7 @@ class RuntimeApplicationTests(unittest.TestCase):
                 version_root=str(version),
                 source_commit="a" * 40,
                 base_revision="r1",
-                metadata={"config_plan": {"target_revision": "r2"}},
+                metadata={"config_plan": {"target_revision": "r2", "allowed_fields": []}},
             )
             rendered = SimpleNamespace(
                 env_text="COMPOSE_PROJECT_NAME='synthetic'\nNEW='value'\n",
@@ -452,7 +452,7 @@ class RuntimeApplicationTests(unittest.TestCase):
                 material_verifier=_layout_result,
             )
             source = SimpleNamespace(source_commit="a" * 40)
-            revision = SimpleNamespace(revision="r2", source=source, role_values={})
+            revision = SimpleNamespace(revision="r2", source=source, role_values={}, values={})
             app.store = SimpleNamespace(read_revision=lambda _revision: revision)
             plan = OperationPlan(
                 operation_id="22222222-2222-2222-2222-222222222222",
@@ -463,7 +463,7 @@ class RuntimeApplicationTests(unittest.TestCase):
                 version_root=str(version),
                 source_commit="a" * 40,
                 base_revision="r1",
-                metadata={"config_plan": {"target_revision": "r2"}},
+                metadata={"config_plan": {"target_revision": "r2", "allowed_fields": []}},
             )
             rendered = SimpleNamespace(
                 env_text="COMPOSE_PROJECT_NAME='synthetic'\nNEW='value'\n",

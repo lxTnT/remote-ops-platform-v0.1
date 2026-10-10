@@ -135,6 +135,7 @@ def actual_env_text(control: str = "true") -> str:
 
 def role_snapshots(actual: bool = False) -> dict[str, RoleSnapshot]:
     raw = {
+        "app-mysql": {},
         "api": {
             "environment": {
                 "APP_DATABASE_HOST": "app-mysql",
@@ -148,8 +149,12 @@ def role_snapshots(actual: bool = False) -> dict[str, RoleSnapshot]:
         "sync-worker": {"APP_DATABASE_NAME": "app_actual", "APP_DATABASE_USER": "app_user"},
         "revoke-worker": {"APP_DATABASE_NAME": "app_actual", "APP_DATABASE_USER": "app_user"},
         "proxmox-refresh-worker": {"APP_DATABASE_NAME": "app_actual", "APP_DATABASE_USER": "app_user"},
+        "frontend": {},
+        "gateway-db": {},
         "gateway": {"GATEWAY_DATABASE_NAME": "gateway_actual", "GATEWAY_DATABASE_USER": "gateway_user"},
         "gateway-worker": {"GATEWAY_DATABASE_NAME": "gateway_actual", "GATEWAY_DATABASE_USER": "gateway_user"},
+        "guac-db": {},
+        "guacd": {"environment": {"LOG_LEVEL": "info"}},
         "guacamole": {"MYSQL_DATABASE": "guac_actual", "MYSQL_USERNAME": "guac_user"},
     }
     if actual:
@@ -470,20 +475,18 @@ class ConfigTests(unittest.TestCase):
         services: dict[str, dict[str, Any]] = {}
         for role, snapshot in draft.role_values.items():
             client = snapshot.database_client
-            if client is None:
-                continue
             environment = dict(snapshot.environment)
-            if client.database_role == "app":
+            if client is not None and client.database_role == "app":
                 environment.update({
                     "APP_DATABASE_NAME": client.database,
                     "APP_DATABASE_USER": client.username,
                 })
-            elif client.database_role == "gateway":
+            elif client is not None and client.database_role == "gateway":
                 environment.update({
                     "GATEWAY_DATABASE_NAME": client.database,
                     "GATEWAY_DATABASE_USER": client.username,
                 })
-            else:
+            elif client is not None:
                 environment.update({
                     "MYSQL_DATABASE": client.database,
                     "MYSQL_USERNAME": client.username,
@@ -598,6 +601,18 @@ class ConfigTests(unittest.TestCase):
                 capability_resolver=Resolver(value=False),
             )
 
+    def test_production_render_requires_complete_runtime_role_facts(self) -> None:
+        draft = actual_draft()
+        incomplete = dict(draft.role_values)
+        del incomplete["api"]
+        with self.assertRaisesRegex(ReleaseError, "CONFIG_ROLE_SNAPSHOT_MISSING"):
+            build_compose_render(
+                "services: {}\n",
+                replace(draft, role_values=incomplete),
+                renderer=FakeComposeAdapter({"services": {}}),
+                capability_resolver=Resolver(value=False),
+            )
+
     def test_render_role_expectations_projects_only_approved_target_fields(self) -> None:
         draft = actual_draft()
         base = dict(draft.values)
@@ -660,6 +675,7 @@ class ConfigTests(unittest.TestCase):
         target = dict(base)
         target["API_IMAGE"] = "synthetic/api:new"
         target["FE012_21_IMAGE_REVISION"] = replace(SOURCE, version_root="/synthetic/releases/v2-new").source_commit
+        target["OFFLINE_IMAGE_DIR"] = "/synthetic/releases/v2-new/offline-images"
         projected = project_generated_material_role_expectations(
             actual,
             base_values=base,

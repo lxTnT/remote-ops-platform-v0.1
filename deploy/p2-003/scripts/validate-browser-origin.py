@@ -57,7 +57,11 @@ def _trusted_parse_env():
             trusted_files,
             require_root=True,
         )
-    elif (source_root / ".git").exists() and (source_package / "config.py").is_file():
+    elif (
+        (source_package / "config.py").is_file()
+        and (source_root / "deploy/p2-003/scripts/validate-browser-origin.py").resolve(strict=True)
+        == Path(__file__).resolve(strict=True)
+    ):
         package = source_package
         manifest = None
         require_root = False

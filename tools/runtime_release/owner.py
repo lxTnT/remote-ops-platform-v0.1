@@ -863,7 +863,10 @@ class OwnerController:
             observed = _observation(self.adapter.observe())
             if (
                 not self._target_bytes_match(context, observed)
-                or observed.env_enabled is not context.target_enabled
+                or (
+                    context.state.env_path is None
+                    and observed.env_enabled is not context.target_enabled
+                )
                 or observed.db_enabled is not False
                 or observed.admission is not False
                 or observed.worker_state not in {"STOPPED", "NONE"}
@@ -1386,7 +1389,6 @@ class OwnerController:
             env_path=env_path,
             environment=environment,
             project=project,
-            high_lock_path=high_lock_path,
         )
         initial = ControlObservation(
             env_enabled=None,
@@ -1414,6 +1416,7 @@ class OwnerController:
             environment=environment,
             project=project,
             disable_receipt=receipt_payload,
+            high_lock_path=high_lock_path,
             disable_done=disable_done,
             env_restored=env_restored,
             enable_done=enable_done,
