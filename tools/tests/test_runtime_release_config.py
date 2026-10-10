@@ -14,7 +14,6 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 from runtime_release.config import (  # noqa: E402
-    ACTIVE_SELECTION_FILE,
     AUTHORITATIVE_KEY_NAMES,
     AUTHORITATIVE_KEY_SOURCE_ID,
     CONTROLLED_CAPABILITY_KEY,
@@ -33,7 +32,6 @@ from runtime_release.config import (  # noqa: E402
     parse_env,
     reconcile_config,
     render_env,
-    three_way_drift,
     validate_plan,
     validate_secret_role_isolation,
 )
@@ -424,7 +422,11 @@ class ConfigTests(unittest.TestCase):
             services[role] = {
                 "environment": environment,
                 "secrets": [item.compose_name for item in snapshot.secret_refs],
-                "volumes": list(snapshot.bind_refs),
+                "volumes": (
+                    [{"type": "volume", "source": "synthetic_guac-transfer", "target": "/transfer"}]
+                    if snapshot.bind_refs
+                    else []
+                ),
             }
         rendered = {"services": services}
         result = build_compose_render(

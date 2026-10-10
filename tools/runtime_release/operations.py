@@ -66,6 +66,7 @@ DEPLOYMENT_PHASES = (
 )
 _READ_ONLY = {"status", "logs", "plan"}
 _DRAIN_POLICIES = {"pve"}
+_COMPOSE_WAIT_TIMEOUT_SECONDS = "30"
 
 
 def _raise(code: str) -> None:
@@ -236,6 +237,9 @@ class FakeActionAdapter(FakeControlAdapter):
             str(root),
             "up",
             "-d",
+            "--wait",
+            "--wait-timeout",
+            _COMPOSE_WAIT_TIMEOUT_SECONDS,
             "--pull",
             "never",
             "--no-build",
@@ -419,6 +423,9 @@ class SubprocessActionAdapter:
             str(root / "docker-compose.yml"),
             "up",
             "-d",
+            "--wait",
+            "--wait-timeout",
+            _COMPOSE_WAIT_TIMEOUT_SECONDS,
             "--pull",
             "never",
             "--no-build",
@@ -441,7 +448,7 @@ class SubprocessActionAdapter:
         return (
             ActionOutcome("PASS", "SERVICES_APPLIED")
             if completed.returncode == 0
-            else ActionOutcome("FAIL", "SERVICES_APPLY_FAILED")
+            else ActionOutcome("UNKNOWN", "SERVICE_ACTION_UNKNOWN")
         )
 
     def logs(self, services: Sequence[str], *, root: Path, project: str) -> list[str]:
@@ -1010,6 +1017,7 @@ class OperationEngine:
             if (
                 after_disable.db_enabled is not False
                 or after_disable.admission is not False
+                or after_disable.inflight is not False
                 or after_disable.worker_state not in {"STOPPED", "NONE"}
             ):
                 return self._unknown(context, "CONTROL_DRAIN_UNCONFIRMED")
@@ -1039,11 +1047,12 @@ class OperationEngine:
             context.pop("resume_action", None)
         context["phase"] = "FILES_PUBLISHED"
         self._write_journal(context)
-        if plan.services:
+        services = self._services_for_state(plan.services, admission_before)
+        if services:
             with high.control(self.control_lock_path):
                 result = _outcome(
                     self.adapter.up(
-                        plan.services,
+                        services,
                         root=Path(plan.version_root),
                         project=plan.project,
                     )
@@ -1070,14 +1079,21 @@ class OperationEngine:
                 )
             observed = self._with_admission(_observe(self.adapter.observe()))
             if (
-                observed.db_enabled is not True
+                observed.env_enabled is not True
+                or observed.db_enabled is not True
                 or observed.admission is not True
+                or observed.inflight is not False
                 or observed.worker_state not in {"RUNNING", "ENABLED"}
             ):
                 return self._unknown(context, "CONTROL_ENABLE_UNCONFIRMED")
         else:
             observed = self._with_admission(_observe(self.adapter.observe()))
-            if observed.db_enabled is not False or observed.admission is not False:
+            if (
+                observed.db_enabled is not False
+                or observed.admission is not False
+                or observed.inflight is not False
+                or observed.worker_state not in {"STOPPED", "NONE"}
+            ):
                 return self._unknown(context, "CONTROL_OFF_STATE_CHANGED")
         context["phase"] = "FEATURES_RESTORED"
         context["external_effects_confirmed"] = True
@@ -1113,15 +1129,18 @@ class OperationEngine:
             if (
                 after_disable.db_enabled is not False
                 or after_disable.admission is not False
+                or after_disable.inflight is not False
+                or after_disable.worker_state not in {"STOPPED", "NONE"}
             ):
                 return self._unknown(context, "CONTROL_DRAIN_UNCONFIRMED")
         context["phase"] = "OLD_DRAINED"
         self._write_journal(context)
-        if plan.services:
+        services = self._services_for_state(plan.services, admission_before)
+        if services:
             with high.control(self.control_lock_path):
                 result = _outcome(
                     self.adapter.up(
-                        plan.services,
+                        services,
                         root=Path(plan.version_root),
                         project=plan.project,
                     )
@@ -1158,11 +1177,22 @@ class OperationEngine:
                     "UNKNOWN" if _outcome(result).status == "UNKNOWN" else "FAILED",
                 )
             observed = self._with_admission(_observe(self.adapter.observe()))
-            if observed.db_enabled is not True or observed.admission is not True:
+            if (
+                observed.env_enabled is not True
+                or observed.db_enabled is not True
+                or observed.admission is not True
+                or observed.inflight is not False
+                or observed.worker_state not in {"RUNNING", "ENABLED"}
+            ):
                 return self._unknown(context, "CONTROL_ENABLE_UNCONFIRMED")
         else:
             observed = self._with_admission(_observe(self.adapter.observe()))
-            if observed.db_enabled is not False or observed.admission is not False:
+            if (
+                observed.db_enabled is not False
+                or observed.admission is not False
+                or observed.inflight is not False
+                or observed.worker_state not in {"STOPPED", "NONE"}
+            ):
                 return self._unknown(context, "CONTROL_OFF_STATE_CHANGED")
         context["phase"] = "FEATURES_RESTORED"
         context["external_effects_confirmed"] = True
@@ -1379,10 +1409,24 @@ class OperationEngine:
             self.journal_dir.glob("*.json") if self.journal_dir.exists() else ()
         ):
             try:
+                journal_id = str(uuid.UUID(path.stem))
+            except ValueError:
+                # Immutable plan/revision artifacts share the private journal
+                # directory but are not live operation journals.
+                continue
+            try:
                 payload = self._read_journal(path)
             except OperationError:
-                continue
-            if payload.get("operation_id") == exclude:
+                # A real operation journal that cannot be read is unsafe to
+                # ignore: block new actions until the caller resolves it.
+                _raise("OPERATION_IN_PROGRESS")
+            operation_id = payload.get("operation_id")
+            try:
+                if str(uuid.UUID(str(operation_id))) != journal_id:
+                    raise ValueError
+            except (ValueError, TypeError):
+                _raise("OPERATION_IN_PROGRESS")
+            if operation_id == exclude:
                 continue
             if payload.get("status") not in {"COMMITTED", "COMPLETE", "PASS"}:
                 _raise("OPERATION_IN_PROGRESS")
@@ -1418,9 +1462,31 @@ class OperationEngine:
             self.journal_dir.glob("*.json") if self.journal_dir.exists() else ()
         ):
             try:
+                journal_id = str(uuid.UUID(path.stem))
+            except ValueError:
+                continue
+            try:
                 value = self._read_journal(path)
             except OperationError:
-                continue
+                # Keep a safe identity/status projection for diagnostics; do
+                # not expose parser errors or the unreadable bytes.
+                value = {
+                    "operation_id": journal_id,
+                    "status": "UNKNOWN",
+                    "phase": "UNKNOWN",
+                    "kind": "unknown",
+                }
+            operation_id = value.get("operation_id")
+            try:
+                if str(uuid.UUID(str(operation_id))) != journal_id:
+                    raise ValueError
+            except (ValueError, TypeError):
+                value = {
+                    "operation_id": journal_id,
+                    "status": "UNKNOWN",
+                    "phase": "UNKNOWN",
+                    "kind": "unknown",
+                }
             if latest is None or str(value.get("operation_id")) > str(
                 latest.get("operation_id")
             ):
@@ -1436,10 +1502,33 @@ class OperationEngine:
             return False
         before = context.get("admission_before")
         if before is True:
-            return observed.db_enabled is True and observed.admission is True
+            return (
+                observed.env_enabled is True
+                and observed.db_enabled is True
+                and observed.admission is True
+                and observed.worker_state in {"RUNNING", "ENABLED"}
+                and observed.inflight is False
+            )
         if before is False:
-            return observed.db_enabled is False and observed.admission is False
+            return (
+                observed.db_enabled is False
+                and observed.admission is False
+                and observed.worker_state in {"STOPPED", "NONE"}
+                and observed.inflight is False
+            )
         return True
+
+    def _services_for_state(
+        self, services: Sequence[str], admission_before: bool | None
+    ) -> tuple[str, ...]:
+        """Keep an OFF controlled worker stopped during config/deploy effects."""
+        if admission_before is not False:
+            return tuple(services)
+        return tuple(
+            service
+            for service in services
+            if service != "proxmox-refresh-worker"
+        )
 
     def _observation_dict(self, observed: ControlObservation | None) -> dict[str, Any]:
         if observed is None:

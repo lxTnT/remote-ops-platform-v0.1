@@ -2,20 +2,58 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LAYOUT_HELPER="$SCRIPT_DIR/runtime-layout.py"
-layout_value() {
-  python3 - "$1" "$2" <<'PY'
-import json
-import sys
-value = json.loads(sys.argv[2]).get(sys.argv[1])
-if value is None:
-    raise SystemExit(1)
-print(value)
+layout_bootstrap_python=/usr/bin/python3
+if [[ ! -x "$layout_bootstrap_python" ]]; then layout_bootstrap_python=/usr/local/bin/python3; fi
+if [[ ! -x "$layout_bootstrap_python" ]]; then echo 'RUNTIME_LAYOUT_ERROR=BOOTSTRAP_UNAVAILABLE' >&2; exit 1; fi
+"$layout_bootstrap_python" -I -B - "$SCRIPT_DIR" <<'PY'
+import hashlib, os, re, stat, sys
+from pathlib import Path
+def fail(code): print(f"RUNTIME_LAYOUT_ERROR={code}", file=sys.stderr); raise SystemExit(1)
+scripts = Path(sys.argv[1]); runtime = scripts.parent
+legacy = runtime.name == "p2-003" and runtime.parent.name == "deploy"
+package = runtime.parent.parent if legacy else runtime
+common_rel = "deploy/p2-003/scripts/layout_common.sh" if legacy else "scripts/layout_common.sh"
+helper_rel = "deploy/p2-003/scripts/runtime-layout.py" if legacy else "scripts/runtime-layout.py"
+if scripts != (package / "deploy/p2-003/scripts" if legacy else package / "scripts"): fail("LAYOUT_PARENT_INVALID")
+def directory(path):
+    try: info = path.lstat()
+    except OSError: fail("HELPER_TRUST_INVALID")
+    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode): fail("HELPER_TRUST_INVALID")
+    if os.name == "posix" and info.st_uid != 0: fail("HELPER_OWNER_INVALID")
+    if stat.S_IMODE(info.st_mode) & 0o022: fail("HELPER_PERMISSIONS_INVALID")
+def regular(path, executable=False):
+    try: info = path.lstat()
+    except OSError: fail("HELPER_TRUST_INVALID")
+    if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_nlink != 1: fail("HELPER_TRUST_INVALID")
+    if os.name == "posix" and info.st_uid != 0: fail("HELPER_OWNER_INVALID")
+    mode = stat.S_IMODE(info.st_mode)
+    if executable and mode != 0o755 or not executable and mode & 0o022: fail("HELPER_PERMISSIONS_INVALID")
+directory(package)
+if legacy: directory(package / "deploy"); directory(runtime)
+directory(scripts)
+manifest = package / "MANIFEST-SHA256.txt"; common = package / common_rel; helper = package / helper_rel
+regular(manifest); regular(common, executable=True); regular(helper, executable=True)
+try: text = manifest.read_bytes().decode("ascii")
+except (OSError, UnicodeDecodeError): fail("MANIFEST_INVALID")
+if "\r" in text: fail("MANIFEST_INVALID")
+entries = {}
+for line in text.splitlines():
+    if not line: continue
+    match = re.fullmatch(r"([0-9a-f]{64})  ([^/].*)", line)
+    if match is None: fail("MANIFEST_INVALID")
+    digest, relative = match.groups(); parts = relative.split("/")
+    if relative in entries or relative == "MANIFEST-SHA256.txt" or any(part in {"", ".", ".."} for part in parts): fail("MANIFEST_INVALID")
+    entries[relative] = digest
+for relative, path in ((common_rel, common), (helper_rel, helper)):
+    expected = entries.get(relative)
+    if expected is None: fail("MANIFEST_HASH_MISMATCH")
+    try: actual = hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError: fail("HELPER_TRUST_INVALID")
+    if actual != expected: fail("MANIFEST_HASH_MISMATCH")
 PY
-}
-current_layout_json="$(python3 "$LAYOUT_HELPER" --allow-legacy "$SCRIPT_DIR")" || exit 1
-CURRENT_PACKAGE_ROOT="$(layout_value root "$current_layout_json")" || exit 1
-ROOT_DIR="$(layout_value runtime_root "$current_layout_json")" || exit 1
+source "$SCRIPT_DIR/layout_common.sh" || exit 1
+CURRENT_PACKAGE_ROOT="$LAYOUT_PACKAGE_ROOT"
+ROOT_DIR="$LAYOUT_RUNTIME_ROOT"
 cd "$ROOT_DIR"
 LEGACY_R2_SOURCE_COMMIT='1c7833258a9f8a0c96380de3b0ccf28e18a87c6e'
 
@@ -72,9 +110,9 @@ previous_package_input="${1:-${PREVIOUS_PACKAGE_DIR:-}}"
 [[ -n "$previous_package_input" ]] || fail
 [[ "$#" -le 1 ]] || fail
 
-previous_layout_json="$(python3 "$LAYOUT_HELPER" --allow-legacy "$previous_package_input")" || fail
-previous_package_dir="$(layout_value root "$previous_layout_json")" || fail
-previous_root="$(layout_value runtime_root "$previous_layout_json")" || fail
+previous_layout_json="$(layout_resolve_json "$previous_package_input")" || fail
+previous_package_dir="$(layout_value_from root "$previous_layout_json")" || fail
+previous_root="$(layout_value_from runtime_root "$previous_layout_json")" || fail
 current_package_dir="$CURRENT_PACKAGE_ROOT"
 [[ "$previous_package_dir" != "$current_package_dir" ]] || fail
 current_parent_dir="$(realpath -e "$current_package_dir/..")" || fail

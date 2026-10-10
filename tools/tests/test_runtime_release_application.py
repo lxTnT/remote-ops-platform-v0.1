@@ -169,6 +169,7 @@ class RuntimeApplicationTests(unittest.TestCase):
                 "synthetic",
                 version,
                 adapter=FakeActionAdapter(),
+                renderer=object(),
                 material_verifier=resolve_layout,
             )
             source = SimpleNamespace(source_commit="a" * 40)
@@ -228,6 +229,7 @@ class RuntimeApplicationTests(unittest.TestCase):
                 "synthetic",
                 version,
                 adapter=FakeActionAdapter(),
+                renderer=object(),
                 material_verifier=resolve_layout,
             )
             source = SimpleNamespace(source_commit="a" * 40)

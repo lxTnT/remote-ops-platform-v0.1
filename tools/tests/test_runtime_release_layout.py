@@ -16,7 +16,7 @@ BASH_EXECUTABLE = shutil.which("bash") or next(
     None,
 )
 
-from runtime_release.layout import LayoutError, resolve_layout
+from runtime_release.layout import LayoutError, resolve_layout  # noqa: E402
 
 
 class LayoutResolutionTests(unittest.TestCase):
@@ -84,6 +84,60 @@ class LayoutResolutionTests(unittest.TestCase):
             self.assertEqual(Path(document["root"]), root)
             self.assertEqual(document["source_commit"], source)
 
+    def test_installed_helper_does_not_import_adjacent_tools_module(self):
+        with tempfile.TemporaryDirectory() as name:
+            checkout = Path(name) / "checkout"
+            root = checkout / "release" / "v2"
+            scripts = root / "scripts"
+            scripts.mkdir(parents=True)
+            source = "1" * 40
+            helper_source = Path(__file__).parents[2] / "deploy" / "p2-003" / "scripts" / "runtime-layout.py"
+            helper = scripts / "runtime-layout.py"
+            helper.write_bytes(helper_source.read_bytes())
+            version = (json.dumps({
+                "schema_version": 2,
+                "product_version": "v2.0.0-rc.1",
+                "layout": "flat-v2",
+                "source_commit": source,
+            }, sort_keys=True) + "\n").encode()
+            source_bytes = (source + "\n").encode("ascii")
+            (root / "VERSION.json").write_bytes(version)
+            (root / "SOURCE-COMMIT.txt").write_bytes(source_bytes)
+            rows = {
+                "VERSION.json": version,
+                "SOURCE-COMMIT.txt": source_bytes,
+                "scripts/runtime-layout.py": helper.read_bytes(),
+            }
+            (root / "MANIFEST-SHA256.txt").write_bytes(
+                "".join(
+                    f"{hashlib.sha256(payload).hexdigest()}  {relative}\n"
+                    for relative, payload in sorted(rows.items())
+                ).encode("ascii")
+            )
+            malicious = checkout / "tools" / "runtime_release"
+            malicious.mkdir(parents=True)
+            (malicious / "__init__.py").write_text("\n", encoding="ascii")
+            marker = Path(name) / "imported.marker"
+            (malicious / "layout.py").write_text(
+                "import os\nfrom pathlib import Path\n"
+                "Path(os.environ['LAYOUT_IMPORT_MARKER']).write_text('imported')\n"
+                "raise RuntimeError('malicious adjacent module imported')\n",
+                encoding="ascii",
+            )
+            environment = os.environ.copy()
+            environment["LAYOUT_IMPORT_MARKER"] = str(marker)
+            result = subprocess.run(
+                [sys.executable, str(helper), str(root), "--expected-source", source],
+                cwd=checkout,
+                env=environment,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["kind"], "flat-v2")
+            self.assertFalse(marker.exists(), result.stderr)
+
     def test_legacy_requires_explicit_opt_in_and_keeps_package_root(self):
         with tempfile.TemporaryDirectory() as name:
             package = Path(name) / "legacy"
@@ -123,7 +177,10 @@ class LayoutResolutionTests(unittest.TestCase):
             scripts.mkdir(parents=True)
             repository_scripts = Path(__file__).parents[2] / "deploy" / "p2-003" / "scripts"
             for filename in ("runtime-layout.py", "layout_common.sh"):
-                (scripts / filename).write_bytes((repository_scripts / filename).read_bytes())
+                destination = scripts / filename
+                destination.write_bytes((repository_scripts / filename).read_bytes())
+                if filename == "runtime-layout.py":
+                    destination.chmod(0o755)
             source = "e" * 40
             (package / "VERSION.json").write_bytes((json.dumps({
                 "schema_version": 2,
@@ -159,10 +216,10 @@ class LayoutResolutionTests(unittest.TestCase):
         def run_consumer(package: Path, runtime_root: Path, *, flat: bool) -> None:
             script_root = runtime_root / "scripts"
             script_root.mkdir(parents=True, exist_ok=True)
-            for name in ("runtime-layout.py", "validate-extension-jar.sh", "bind-extension-jar.sh"):
+            for name in ("runtime-layout.py", "layout_common.sh", "validate-extension-jar.sh", "bind-extension-jar.sh"):
                 destination = script_root / name
                 shutil.copy2(scripts_source / name, destination)
-                if name.endswith(".sh"):
+                if name.endswith(".sh") or name == "runtime-layout.py":
                     destination.chmod(0o755)
             extensions = package / "extensions"
             jar = extensions / "remote-ops-guacamole.jar"
@@ -186,8 +243,8 @@ class LayoutResolutionTests(unittest.TestCase):
                 (package / "MANIFEST-SHA256.txt").write_text("\n".join(entries) + "\n", encoding="ascii")
             else:
                 entries = []
-                for path in sorted((package / "extensions").rglob("*")):
-                    if path.is_file():
+                for path in sorted(package.rglob("*")):
+                    if path.is_file() and path.name not in {"MANIFEST-SHA256.txt", ".env", "docker-compose.yml"}:
                         entries.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(package).as_posix()}")
                 (package / "MANIFEST-SHA256.txt").write_text("\n".join(entries) + "\n", encoding="ascii")
             env_file = runtime_root / ".env"
@@ -225,10 +282,31 @@ class LayoutResolutionTests(unittest.TestCase):
             fake_child = scripts / "fe012-21-contract-preflight.sh"
             fake_child.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$PWD\" > \"$H_PROBE_LOG\"\nexit 0\n", encoding="utf-8")
             fake_child.chmod(0o755)
+            validator = scripts / "validate-image-provenance.sh"
+            validator.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="ascii")
+            validator.chmod(0o755)
             (runtime_root / ".env").write_text("SYNTHETIC=1\n", encoding="ascii")
             (runtime_root / "docker-compose.yml").write_text("services: {}\n", encoding="ascii")
+            source = "b" * 40
+            (runtime_root / "provenance.txt").write_text("source_commit=" + source + "\n", encoding="ascii")
+            (runtime_root / "Dockerfile.app").write_text('ENTRYPOINT ["/usr/local/bin/remote-ops-app-entrypoint"]\n', encoding="ascii")
+            (runtime_root / "Dockerfile.gateway").write_text('ENTRYPOINT ["/usr/local/bin/remote-ops-gateway-entrypoint"]\n', encoding="ascii")
+            (scripts / "app-entrypoint.sh").write_text("#!/usr/bin/env bash\nfe012-21-contract-preflight\n", encoding="ascii")
+            (scripts / "gateway-entrypoint.sh").write_text("#!/usr/bin/env bash\nfe012-21-contract-preflight\n", encoding="ascii")
+            offline = runtime_root / "offline-images"
+            offline.mkdir(parents=True)
+            (offline / "MANIFEST.json").write_text("[]\n", encoding="ascii")
+            (offline / "SOURCE-COMMIT.txt").write_text(source + "\n", encoding="ascii")
+            (runtime_root / ".env").write_text(
+                "SYNTHETIC=1\n"
+                "FE012_21_IMAGE_REVISION=" + source + "\n"
+                "FE012_21_PACKAGE_PROVENANCE_FILE=provenance.txt\n"
+                "FE012_21_HOST_BACKEND_DATABASE_URL=mysql://synthetic\n"
+                "FE012_21_HOST_GATEWAY_DATABASE_URL=mysql://synthetic\n"
+                "FE012_21_EVENT_CAPABILITIES=v1,receipt,manual_hold\n",
+                encoding="ascii",
+            )
             if flat:
-                source = "b" * 40
                 (package / "VERSION.json").write_text(json.dumps({
                     "schema_version": 2,
                     "layout": "flat-v2",
@@ -239,6 +317,12 @@ class LayoutResolutionTests(unittest.TestCase):
                 rows = []
                 for path in sorted(package.rglob("*")):
                     if path.is_file() and path.name != "MANIFEST-SHA256.txt" and path.name != ".env":
+                        rows.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(package).as_posix()}")
+                (package / "MANIFEST-SHA256.txt").write_text("\n".join(rows) + "\n", encoding="ascii")
+            else:
+                rows = []
+                for path in sorted(package.rglob("*")):
+                    if path.is_file() and path.name not in {"MANIFEST-SHA256.txt", ".env", "docker-compose.yml"}:
                         rows.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(package).as_posix()}")
                 (package / "MANIFEST-SHA256.txt").write_text("\n".join(rows) + "\n", encoding="ascii")
             fake_bin = package.parent / f"{package.name}-fake-bin"
@@ -253,7 +337,7 @@ class LayoutResolutionTests(unittest.TestCase):
             result = subprocess.run(["bash", str(scripts / "ubuntu-preflight.sh")], cwd=runtime_root, env=environment, check=False, capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertTrue(log.is_file(), result.stderr)
-            self.assertEqual(log.read_text(encoding="utf-8").strip(), str(runtime_root))
+            self.assertEqual(log.read_text(encoding="utf-8").splitlines(), [str(runtime_root)])
             return log
 
         with tempfile.TemporaryDirectory() as name:
@@ -276,7 +360,14 @@ class LayoutResolutionTests(unittest.TestCase):
             "gateway-worker": ["gateway", ["python", "-m", "app.worker"]],
         }
 
-        def run_contract(package: Path, runtime_root: Path, *, flat: bool, corrupt_helper: bool = False) -> subprocess.CompletedProcess[str]:
+        def run_contract(
+            package: Path,
+            runtime_root: Path,
+            *,
+            flat: bool,
+            corrupt_helper: bool = False,
+            corrupt_common: bool = False,
+        ) -> subprocess.CompletedProcess[str]:
             scripts = runtime_root / "scripts"
             scripts.mkdir(parents=True, exist_ok=True)
             for name in ("runtime-layout.py", "layout_common.sh", "fe012-21-contract-preflight.sh"):
@@ -346,8 +437,16 @@ class LayoutResolutionTests(unittest.TestCase):
                     if path.is_file() and path.name not in {"MANIFEST-SHA256.txt", ".env", "docker-compose.yml"}:
                         rows.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(package).as_posix()}")
                 (package / "MANIFEST-SHA256.txt").write_text("\n".join(rows) + "\n", encoding="ascii")
+            else:
+                rows = []
+                for path in sorted(package.rglob("*")):
+                    if path.is_file() and path.name not in {"MANIFEST-SHA256.txt", ".env", "docker-compose.yml"}:
+                        rows.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(package).as_posix()}")
+                (package / "MANIFEST-SHA256.txt").write_text("\n".join(rows) + "\n", encoding="ascii")
             if corrupt_helper:
                 (scripts / "runtime-layout.py").write_bytes(b"# corrupted helper\n")
+            if corrupt_common:
+                (scripts / "layout_common.sh").write_bytes(b"echo corrupted-common\n")
             environment = os.environ.copy()
             environment.update({
                 "PATH": f"{fake_bin}:{environment.get('PATH', '')}",
@@ -378,6 +477,13 @@ class LayoutResolutionTests(unittest.TestCase):
             damaged_result = run_contract(damaged, damaged, flat=True, corrupt_helper=True)
             self.assertNotEqual(damaged_result.returncode, 0)
             self.assertIn("MANIFEST_HASH_MISMATCH", damaged_result.stderr)
+            damaged_common = base / "damaged-common"
+            damaged_common_result = run_contract(damaged_common, damaged_common, flat=True, corrupt_common=True)
+            self.assertNotEqual(damaged_common_result.returncode, 0)
+            self.assertIn("MANIFEST_HASH_MISMATCH", damaged_common_result.stderr)
+            self.assertNotIn("corrupted-common", damaged_common_result.stderr)
+            self.assertFalse((base / "damaged-common-docker.log").exists())
+            self.assertFalse((base / "damaged-common-validator.log").exists())
             legacy = base / "legacy"
             legacy_result = run_contract(legacy, legacy / "deploy" / "p2-003", flat=False)
             self.assertNotEqual(legacy_result.returncode, 0)

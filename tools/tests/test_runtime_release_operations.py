@@ -5,6 +5,7 @@ import os
 import tempfile
 import unittest
 import sys
+import uuid
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,6 +14,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 from runtime_release.operations import (  # noqa: E402
+    ControlObservation,
     FakeActionAdapter,
     LegacySubprocessActionAdapter,
     OperationEngine,
@@ -50,6 +52,41 @@ class OperationTests(unittest.TestCase):
             with self.assertRaisesRegex(OperationError, "VERSION_ROOT_INVALID"):
                 engine.plan_config(target_revision="r2")
 
+    def test_private_plan_artifact_does_not_block_operation_gate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            engine = self._engine(root)
+            engine.journal_dir.mkdir(parents=True)
+            artifact = engine.journal_dir / "config-plan.json"
+            artifact.write_text(json.dumps({"status": "PLANNED", "plan_id": "synthetic"}), encoding="utf-8")
+            artifact.chmod(0o600)
+            plan = engine.plan_config(
+                target_revision="r2",
+                version_root=str(root / "v1"),
+                source_commit="a" * 40,
+            )
+            self.assertEqual(plan.target_revision, "r2")
+
+    def test_corrupt_uuid_journal_blocks_new_operation_and_has_safe_status_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            engine = self._engine(root)
+            engine.journal_dir.mkdir(parents=True)
+            operation_id = str(uuid.uuid4())
+            corrupt = engine.journal_dir / f"{operation_id}.json"
+            corrupt.write_bytes(b"not-json\n")
+            corrupt.chmod(0o600)
+            with self.assertRaisesRegex(OperationError, "OPERATION_IN_PROGRESS"):
+                engine.plan_config(
+                    target_revision="r2",
+                    version_root=str(root / "v1"),
+                    source_commit="a" * 40,
+                )
+            status = engine.status()
+            self.assertEqual(status["journal"]["operation_id"], operation_id)
+            self.assertEqual(status["journal"]["status"], "UNKNOWN")
+            self.assertEqual(status["journal"]["phase"], "UNKNOWN")
+
     def test_config_apply_captures_real_admission_and_restores_original_on(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -73,6 +110,74 @@ class OperationTests(unittest.TestCase):
             self.assertEqual(result.status, "COMMITTED")
             self.assertNotIn("enable", adapter.calls)
             self.assertFalse(adapter.db_enabled)
+
+    def test_config_off_state_does_not_start_controlled_worker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adapter = FakeActionAdapter(db_enabled=False, env_enabled=False)
+            engine = self._engine(root, adapter)
+            plan = engine.plan_config(
+                target_revision="r2",
+                version_root=str(root / "v1"),
+                source_commit="a" * 40,
+                services=("proxmox-refresh-worker", "api"),
+                need_drain=("pve",),
+            )
+            result = engine.apply(plan)
+            self.assertEqual(result.status, "COMMITTED")
+            self.assertNotIn("enable", adapter.calls)
+            self.assertEqual(adapter.service_argv[-1], "api")
+            self.assertNotIn("proxmox-refresh-worker", adapter.service_argv)
+            self.assertEqual(adapter.worker_state, "STOPPED")
+
+    def test_on_state_worker_proof_failure_blocks_pointer_publication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            class BadWorkerObservationAdapter(FakeActionAdapter):
+                def observe(self):
+                    observed = super().observe()
+                    if self.db_enabled:
+                        return ControlObservation(
+                            env_enabled=observed.env_enabled,
+                            db_enabled=observed.db_enabled,
+                            worker_state="UNKNOWN",
+                            admission=observed.admission,
+                            inflight=observed.inflight,
+                        )
+                    return observed
+
+            class Store:
+                def __init__(self):
+                    self.published = []
+
+                def read_revision(self, revision):
+                    return type("Revision", (), {"revision": revision})()
+
+                def publish(self, *, base_revision, revision):
+                    self.published.append((base_revision, revision.revision))
+
+            adapter = BadWorkerObservationAdapter(db_enabled=True, env_enabled=True)
+            store = Store()
+            engine = OperationEngine(
+                root=root,
+                environment="test",
+                project="synthetic",
+                adapter=adapter,
+                high_lock_path=root / "high.lock",
+                control_lock_path=root / "control.lock",
+                revision_store=store,
+            )
+            plan = engine.plan_config(
+                target_revision="r2",
+                version_root=str(root / "v1"),
+                source_commit="a" * 40,
+                need_drain=("pve",),
+            )
+            result = engine.apply(plan)
+            self.assertEqual(result.status, "UNKNOWN")
+            self.assertEqual(store.published, [])
+            self.assertEqual(adapter.calls.count("enable"), 1)
 
     def test_unconnected_config_apply_preserves_existing_on_without_pve_observation(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -350,6 +455,50 @@ class OperationTests(unittest.TestCase):
             self.assertTrue(journal["effect_completed"])
             self.assertEqual(journal["effect_receipt"], {"effect_completed": True, "receipt_id": "retry-receipt"})
 
+    def test_metadata_retry_rejects_unknown_worker_effect_fact(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adapter = FakeActionAdapter(db_enabled=True, env_enabled=True)
+
+            class Store:
+                def __init__(self):
+                    self.published = []
+
+                def read_revision(self, revision):
+                    return type("Revision", (), {"revision": revision})()
+
+                def publish(self, *, base_revision, revision):
+                    self.published.append((base_revision, revision.revision))
+
+            store = Store()
+            engine = OperationEngine(
+                root=root,
+                environment="test",
+                project="synthetic",
+                adapter=adapter,
+                high_lock_path=root / "high.lock",
+                control_lock_path=root / "control.lock",
+                revision_store=store,
+                completion_publisher=lambda _plan: {
+                    "status": "UNKNOWN",
+                    "code": "OWNER_RECEIPT_UNKNOWN",
+                },
+            )
+            plan = engine.plan_config(
+                target_revision="r2",
+                version_root=str(root / "v1"),
+                source_commit="a" * 40,
+                need_drain=("pve",),
+            )
+            first = engine.apply(plan)
+            self.assertEqual(first.status, "FINALIZATION_PENDING")
+            adapter.worker_state = "UNKNOWN"
+            resumed = engine.resume(first.operation_id)
+            self.assertEqual(resumed.status, "UNKNOWN")
+            self.assertEqual(store.published, [])
+            self.assertEqual(adapter.calls.count("disable"), 1)
+            self.assertEqual(adapter.calls.count("enable"), 1)
+
     def test_unknown_external_action_is_never_replayed_by_resume(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -380,6 +529,9 @@ class OperationTests(unittest.TestCase):
             argv = adapter.service_argv
             self.assertIn("--no-deps", argv)
             self.assertIn("--no-build", argv)
+            self.assertIn("--wait", argv)
+            self.assertIn("--wait-timeout", argv)
+            self.assertIn("30", argv)
             self.assertIn("--pull", argv)
             self.assertIn("never", argv)
             self.assertNotIn("--remove-orphans", argv)
@@ -442,6 +594,34 @@ class OperationTests(unittest.TestCase):
             self.assertNotIn("enable", target.calls)
             self.assertIn("observe", target.calls)
 
+    def test_deployment_off_state_does_not_start_controlled_worker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old = FakeActionAdapter(db_enabled=False, env_enabled=False)
+            target = FakeActionAdapter(db_enabled=False, env_enabled=False)
+            engine = OperationEngine(
+                root=root,
+                environment="test",
+                project="synthetic",
+                adapter=old,
+                high_lock_path=root / "high.lock",
+                control_lock_path=root / "control.lock",
+                target_adapter_factory=lambda _plan: target,
+            )
+            plan = engine.plan_deployment(
+                version_root=str(root / "v2"),
+                source_commit="a" * 40,
+                services=("proxmox-refresh-worker", "api"),
+                need_drain=("pve",),
+                target_revision="r2",
+            )
+            result = engine.apply(plan)
+            self.assertEqual(result.status, "COMPLETE")
+            self.assertEqual(old.service_argv[-1], "api")
+            self.assertNotIn("proxmox-refresh-worker", old.service_argv)
+            self.assertNotIn("enable", old.calls)
+            self.assertNotIn("enable", target.calls)
+
     def test_deployment_unknown_target_control_is_not_replayed_on_resume(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -478,6 +658,26 @@ class OperationTests(unittest.TestCase):
 
 
 class SubprocessAdapterTests(unittest.TestCase):
+    def test_up_uses_fixed_wait_readiness_and_unknown_on_nonzero(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adapter = SubprocessActionAdapter(
+                root=root,
+                project="synthetic",
+                control_script=root / "proxmox-refresh-control.sh",
+            )
+            completed = type("Completed", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+            with patch("runtime_release.operations.subprocess.run", return_value=completed):
+                ready = adapter.up(("api",), root=root, project="synthetic")
+            self.assertEqual(ready.status, "PASS")
+            self.assertIn("--wait", adapter.last_argv)
+            self.assertEqual(adapter.last_argv[adapter.last_argv.index("--wait-timeout") + 1], "30")
+            failed = type("Completed", (), {"returncode": 1, "stdout": "", "stderr": "unsafe"})()
+            with patch("runtime_release.operations.subprocess.run", return_value=failed):
+                uncertain = adapter.up(("api",), root=root, project="synthetic")
+            self.assertEqual(uncertain.status, "UNKNOWN")
+            self.assertEqual(uncertain.code, "SERVICE_ACTION_UNKNOWN")
+
     def test_observation_uses_safe_structured_projection_and_never_raw_stderr(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

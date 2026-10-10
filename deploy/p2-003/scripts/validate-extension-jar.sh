@@ -5,21 +5,58 @@ set -euo pipefail
 # directory. This script intentionally emits no path, environment content or
 # secret; callers provide the fixed failure context.
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LAYOUT_HELPER="$ROOT_DIR/runtime-layout.py"
-[[ -r "$LAYOUT_HELPER" ]] || exit 1
-layout_json="$(python3 "$LAYOUT_HELPER" --allow-legacy "$ROOT_DIR")" || exit 1
-layout_value() {
-  python3 - "$layout_json" "$1" <<'PY'
-import json
-import sys
-value = json.loads(sys.argv[1]).get(sys.argv[2])
-if value is None:
-    raise SystemExit(1)
-print(value)
+layout_bootstrap_python=/usr/bin/python3
+if [[ ! -x "$layout_bootstrap_python" ]]; then layout_bootstrap_python=/usr/local/bin/python3; fi
+if [[ ! -x "$layout_bootstrap_python" ]]; then echo 'RUNTIME_LAYOUT_ERROR=BOOTSTRAP_UNAVAILABLE' >&2; exit 1; fi
+"$layout_bootstrap_python" -I -B - "$ROOT_DIR" <<'PY'
+import hashlib, os, re, stat, sys
+from pathlib import Path
+def fail(code): print(f"RUNTIME_LAYOUT_ERROR={code}", file=sys.stderr); raise SystemExit(1)
+scripts = Path(sys.argv[1]); runtime = scripts.parent
+legacy = runtime.name == "p2-003" and runtime.parent.name == "deploy"
+package = runtime.parent.parent if legacy else runtime
+common_rel = "deploy/p2-003/scripts/layout_common.sh" if legacy else "scripts/layout_common.sh"
+helper_rel = "deploy/p2-003/scripts/runtime-layout.py" if legacy else "scripts/runtime-layout.py"
+if scripts != (package / "deploy/p2-003/scripts" if legacy else package / "scripts"): fail("LAYOUT_PARENT_INVALID")
+def directory(path):
+    try: info = path.lstat()
+    except OSError: fail("HELPER_TRUST_INVALID")
+    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode): fail("HELPER_TRUST_INVALID")
+    if os.name == "posix" and info.st_uid != 0: fail("HELPER_OWNER_INVALID")
+    if stat.S_IMODE(info.st_mode) & 0o022: fail("HELPER_PERMISSIONS_INVALID")
+def regular(path, executable=False):
+    try: info = path.lstat()
+    except OSError: fail("HELPER_TRUST_INVALID")
+    if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_nlink != 1: fail("HELPER_TRUST_INVALID")
+    if os.name == "posix" and info.st_uid != 0: fail("HELPER_OWNER_INVALID")
+    mode = stat.S_IMODE(info.st_mode)
+    if executable and mode != 0o755 or not executable and mode & 0o022: fail("HELPER_PERMISSIONS_INVALID")
+directory(package)
+if legacy: directory(package / "deploy"); directory(runtime)
+directory(scripts)
+manifest = package / "MANIFEST-SHA256.txt"; common = package / common_rel; helper = package / helper_rel
+regular(manifest); regular(common, executable=True); regular(helper, executable=True)
+try: text = manifest.read_bytes().decode("ascii")
+except (OSError, UnicodeDecodeError): fail("MANIFEST_INVALID")
+if "\r" in text: fail("MANIFEST_INVALID")
+entries = {}
+for line in text.splitlines():
+    if not line: continue
+    match = re.fullmatch(r"([0-9a-f]{64})  ([^/].*)", line)
+    if match is None: fail("MANIFEST_INVALID")
+    digest, relative = match.groups(); parts = relative.split("/")
+    if relative in entries or relative == "MANIFEST-SHA256.txt" or any(part in {"", ".", ".."} for part in parts): fail("MANIFEST_INVALID")
+    entries[relative] = digest
+for relative, path in ((common_rel, common), (helper_rel, helper)):
+    expected = entries.get(relative)
+    if expected is None: fail("MANIFEST_HASH_MISMATCH")
+    try: actual = hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError: fail("HELPER_TRUST_INVALID")
+    if actual != expected: fail("MANIFEST_HASH_MISMATCH")
 PY
-}
-PACKAGE_ROOT="$(layout_value root)" || exit 1
-RUNTIME_ROOT="$(layout_value runtime_root)" || exit 1
+source "$ROOT_DIR/layout_common.sh" || exit 1
+PACKAGE_ROOT="$LAYOUT_PACKAGE_ROOT"
+RUNTIME_ROOT="$LAYOUT_RUNTIME_ROOT"
 ENV_FILE="$RUNTIME_ROOT/.env"
 EXPECTED_JAR="$PACKAGE_ROOT/extensions/remote-ops-guacamole.jar"
 EXPECTED_SIDECAR="$PACKAGE_ROOT/extensions/remote-ops-guacamole.jar.sha256"

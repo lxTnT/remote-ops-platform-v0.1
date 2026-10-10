@@ -1011,9 +1011,57 @@ def validate_secret_role_isolation(compose_json: Mapping[str, Any]) -> None:
                 raise _error("SECRET_ROLE_VIOLATION")
 
 
+def _bind_reference_matches(
+    reference: str,
+    volumes: Any,
+    *,
+    project_directory: str | None,
+) -> bool:
+    parts = reference.split(":")
+    if len(parts) < 2:
+        return False
+    expected_source, expected_target = parts[0], parts[1]
+    expected_mode = parts[2] if len(parts) > 2 else "rw"
+    if expected_mode not in {"ro", "rw"}:
+        return False
+    if not isinstance(volumes, list):
+        return False
+    for item in volumes:
+        if isinstance(item, str):
+            if item == reference:
+                return True
+            continue
+        if not isinstance(item, Mapping):
+            continue
+        if str(item.get("target", "")) != expected_target:
+            continue
+        actual_source = str(item.get("source", ""))
+        if expected_source.startswith(".") or expected_source.startswith("/"):
+            if project_directory is None:
+                return False
+            expected_path = os.path.normpath(
+                expected_source
+                if os.path.isabs(expected_source)
+                else os.path.join(project_directory, expected_source)
+            )
+            source_matches = os.path.normpath(actual_source) == expected_path
+        else:
+            source_matches = (
+                actual_source == expected_source
+                or actual_source.endswith("_" + expected_source)
+            )
+        read_only = bool(item.get("read_only", False))
+        mode_matches = (expected_mode == "ro") == read_only
+        if source_matches and mode_matches:
+            return True
+    return False
+
+
 def _validate_role_render_projection(
     compose_json: Mapping[str, Any],
     role_values: Mapping[str, RoleSnapshot],
+    *,
+    project_directory: str | None = None,
 ) -> None:
     services = compose_json.get("services")
     if not isinstance(services, Mapping):
@@ -1052,8 +1100,14 @@ def _validate_role_render_projection(
                 or environment.get(user_key) != client.username
             ):
                 raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
-        serialized = json.dumps(service, sort_keys=True, ensure_ascii=False)
-        if any(bind not in serialized for bind in snapshot.bind_refs):
+        if any(
+            not _bind_reference_matches(
+                bind,
+                service.get("volumes", []),
+                project_directory=project_directory,
+            )
+            for bind in snapshot.bind_refs
+        ):
             raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
 
 
@@ -1824,10 +1878,13 @@ def build_compose_render(
     render_role_values = role_values
     if render_role_values is None and isinstance(values, (ConfigRevision, ConfigDraft)):
         render_role_values = values.role_values
+    render_source = source
+    if render_source is None and isinstance(values, (ConfigRevision, ConfigDraft)):
+        render_source = values.source
     env_text = render_env(
         values,
         schema=schema,
-        source=source,
+        source=render_source,
         environment=environment,
         config_revision=config_revision,
         capability_resolver=capability_resolver,
@@ -1836,10 +1893,14 @@ def build_compose_render(
     rendered = renderer.render_json(
         compose_text,
         parse_env(env_text, schema=schema),
-        project_directory=source.version_root if source is not None else None,
+        project_directory=render_source.version_root if render_source is not None else None,
     )
     validate_secret_role_isolation(rendered)
-    _validate_role_render_projection(rendered, render_role_values or {})
+    _validate_role_render_projection(
+        rendered,
+        render_role_values or {},
+        project_directory=render_source.version_root if render_source is not None else None,
+    )
     return RenderedConfiguration(
         compose_text=compose_text,
         env_text=env_text,

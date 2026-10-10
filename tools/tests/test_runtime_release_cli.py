@@ -246,8 +246,9 @@ class CliTests(unittest.TestCase):
                     good.stdout,
                     good.stdout + good.stderr,
                 )
+                self.assertNotIn("CODE: CONTROL_LOCK_LOST\n", good.stdout, good.stdout + good.stderr)
                 self.assertIn("CONTROL_CODE: NOT_ATTEMPTED", good.stdout)
-                journal.chown(1234, 1234)
+                os.chown(journal, 1234, 1234)
                 untrusted = call(held.fd)
                 self.assertTrue(
                     any(
@@ -259,7 +260,7 @@ class CliTests(unittest.TestCase):
                     ),
                     untrusted.stdout,
                 )
-                journal.chown(0, 0)
+                os.chown(journal, 0, 0)
             other = root / "other.lock"
             with other.open("w+") as stream:
                 other.chmod(0o600)

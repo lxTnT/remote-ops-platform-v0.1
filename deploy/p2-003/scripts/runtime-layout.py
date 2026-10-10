@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Print the verified V2 runtime layout for shell consumers.
 
-The installed copy is self-contained because a release directory does not
-carry the development ``tools`` tree.  During source-tree tests it delegates
-to the canonical ``tools.runtime_release.layout`` implementation so the two
-copies are checked through the same interface.
+This installed helper is deliberately self-contained.  It never imports
+adjacent development code, because a release directory must resolve paths
+from its own verified bytes only.
 """
 
 from __future__ import annotations
@@ -12,11 +11,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import re
 import stat
 import sys
 from pathlib import Path
+from typing import NoReturn
 
 
 def _error(code: str) -> "NoReturn":
@@ -189,30 +188,6 @@ def main() -> int:
     parser.add_argument("--expected-version")
     args = parser.parse_args()
     try:
-        repository = Path(__file__).resolve().parents[3]
-        tools_path = repository / "tools"
-        if tools_path.is_dir() and str(tools_path) not in sys.path:
-            sys.path.insert(0, str(tools_path))
-        from runtime_release.layout import resolve_layout
-
-        layout = resolve_layout(
-            args.path,
-            allow_legacy=args.allow_legacy,
-            expected_source=args.expected_source,
-            expected_version=args.expected_version,
-        )
-        result = {
-            "kind": layout.kind,
-            "root": str(layout.root),
-            "runtime_root": str(layout.runtime_root),
-            "script_root": str(layout.script_root),
-            "version": layout.version,
-            "source_commit": layout.source_commit,
-            "manifest": str(layout.manifest_path) if layout.is_flat else None,
-            "version_path": str(layout.version_path) if layout.is_flat else None,
-            "manifest_path": str(layout.manifest_path) if layout.is_flat else None,
-        }
-    except (ImportError, AttributeError):
         result = resolve(
             args.path,
             allow_legacy=args.allow_legacy,

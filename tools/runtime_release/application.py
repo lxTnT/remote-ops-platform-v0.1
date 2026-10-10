@@ -430,11 +430,14 @@ class RuntimeApplication:
         active = raw.get("active_deployment")
         journal = raw.get("journal")
         actual = raw.get("actual", {})
+        current_projection = _plain(current) if current is not None else None
+        if current is not None:
+            current_projection["source_commit"] = self.store.read_revision(current.revision).source.source_commit
         return {
             "status": "OK",
             "environment": self.environment,
             "version_root": str(self.version_root),
-            "current_config": _plain(current) if current is not None else None,
+            "current_config": current_projection,
             "active_deployment": _redact_projection(active)
             if isinstance(active, Mapping)
             else None,
