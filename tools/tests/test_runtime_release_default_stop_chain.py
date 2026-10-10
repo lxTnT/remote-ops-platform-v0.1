@@ -41,6 +41,7 @@ class DefaultStopChainLinuxTests(unittest.TestCase):
         scripts={file:sha256(file.read_bytes()) for file in (root/'scripts').glob('*') if file.is_file()}
         self._install_external_stop_replies(facts,conditional)
         app=RuntimeApplication(registry_root=facts['registry'],environment='synthetic',version_root=root)
+        app._ensure_runtime()
         engine=app.engine;adapter=app.adapter
         operation=str(uuid.uuid4())
         plan=SimpleNamespace(operation_id=operation,environment='synthetic',project=facts['payload']['window']['project'],
