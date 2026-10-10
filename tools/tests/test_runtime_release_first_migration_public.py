@@ -68,7 +68,7 @@ class FirstMigrationPublicTests(unittest.TestCase):
             'gateway-db': {'cid': 'b'*64, 'network': 'synthetic-gateway', 'network_id': 'd'*64, 'host': '192.0.2.20', 'port':3306}}
         self.make_h_clients()
         self.payload['host_runtime'] = {'python': str(Path(sys.executable).resolve()),
-                                       'path': [str(self.bins), '/usr/local/bin', '/usr/bin', '/bin']}
+                                       'path': [str(self.bins), '/usr/local/bin', '/usr/bin']}
         self.write_input()
         parent = self
         class External:
