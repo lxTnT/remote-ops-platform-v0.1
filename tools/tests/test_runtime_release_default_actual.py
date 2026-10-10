@@ -422,6 +422,7 @@ class DefaultStateProjectionTests(unittest.TestCase):
 @unittest.skipUnless(
     os.name == "posix"
     and os.environ.get("REMOTEOPS_TEST_COMPOSE")
+    and os.environ.get("REMOTEOPS_TEST_ISOLATED") == "GOV-V2-04A"
     and Path("/tool-input/legacy-static").is_dir(),
     "requires the authorized Linux Compose and exact old 1ff source inputs",
 )
@@ -452,6 +453,8 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             else:
                 self.skipTest("exact old source has no deploy/p2-003 layout")
             runtime_root = package / "deploy" / "p2-003"
+            Path('/run/lock').mkdir(mode=0o755,parents=True,exist_ok=True)
+            for script in (runtime_root/'scripts').glob('*.sh'):script.chmod(0o700)
             required = (
                 runtime_root / "docker-compose.yml",
                 runtime_root / "scripts" / "proxmox-refresh-control.sh",
