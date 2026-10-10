@@ -14,7 +14,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).parents[1]))
 from runtime_release.core import ReleaseError
 from runtime_release.legacy import validate_container, verify_legacy_source, load_actual_binding
-from runtime_release.config import import_actual
+from runtime_release.config import import_actual, effective_container_commands, RUNTIME_ROLE_NAMES
 
 
 IMAGE_ID = 'sha256:' + 'a' * 64
@@ -92,6 +92,116 @@ class JointCommandOracleTests(unittest.TestCase):
             with self.subTest(index=index), self.assertRaises(ReleaseError):
                 validate_container(row, role='frontend', project='synthetic', service=bad_service,
                                    rendered={'networks': {}, 'volumes': {}, 'secrets': {}}, image=bad_image, cid=CID)
+
+
+class CommandArgumentCompatibilityTests(unittest.TestCase):
+    """Direct C-C01 semantics; no Compose/daemon/SQL/platform execution."""
+
+    def case(self, declared, image_ep=None, image_cmd=None):
+        row, service, image = vector('frontend', 'missing', 'missing')
+        service.update(copy.deepcopy(declared))
+        image['Config'].update(Entrypoint=copy.deepcopy(image_ep), Cmd=copy.deepcopy(image_cmd))
+        return row, service, image
+
+    def check_object(self, row, service, image):
+        validate_container(row, role='frontend', project='synthetic', service=service,
+                           rendered={'networks':{}, 'volumes':{}, 'secrets':{}}, image=image, cid=CID)
+
+    def test_empty_arguments_preserved_after_effective_program(self):
+        cases = [
+            ({'command':['/bin/true','']}, None, None, None, ['/bin/true','']),
+            ({'entrypoint':['/bin/true','']}, None, ['/image-default'], ['/bin/true',''], None),
+            ({'entrypoint':['/bin/true'], 'command':['','tail']}, None, None, ['/bin/true'], ['', 'tail']),
+            ({'entrypoint':[], 'command':None}, ['/image',''], ['/bin/true','','tail'], [], ['/bin/true','','tail']),
+            ({}, ['/bin/true',''], ['', 'tail'], ['/bin/true',''], ['', 'tail']),
+            ({'entrypoint':['/bin/true','','tail'], 'command':[]}, None, ['/image-default'], ['/bin/true','','tail'], []),
+        ]
+        for declared, image_ep, image_cmd, expected_ep, expected_cmd in cases:
+            with self.subTest(declared=declared, image_ep=image_ep):
+                row, service, image = self.case(declared, image_ep, image_cmd)
+                before = copy.deepcopy((service, image))
+                self.assertEqual(effective_container_commands(service, image['Config']), (expected_ep, expected_cmd))
+                row['Config'].update(Entrypoint=expected_ep, Cmd=expected_cmd)
+                self.check_object(row, service, image)
+                self.assertEqual((service, image), before)
+
+    def test_missing_extra_or_reordered_empty_arguments_rejected(self):
+        for field in ('command', 'entrypoint'):
+            row, service, image = self.case({field:['/bin/true','','tail']})
+            row['Config'].update(Entrypoint=service.get('entrypoint'), Cmd=service.get('command'))
+            self.check_object(row, service, image)
+            for changed in (['/bin/true','tail'], ['/bin/true','','','tail'], ['/bin/true','tail','']):
+                actual = copy.deepcopy(row)
+                actual['Config']['Cmd' if field == 'command' else 'Entrypoint'] = changed
+                with self.subTest(field=field, actual=changed), self.assertRaisesRegex(ReleaseError, 'LEGACY_OBJECT_CONFIG_INVALID'):
+                    self.check_object(actual, service, image)
+
+    def test_effective_program_slot_must_be_usable(self):
+        cases = [({}, None, None), ({'command':['']}, None, None),
+                 ({'entrypoint':[], 'command':['','/bin/true']}, None, None),
+                 ({'entrypoint':['','arg'], 'command':['/bin/true']}, None, None),
+                 ({'command':['/bin/true']}, [''], None)]
+        for declared, image_ep, image_cmd in cases:
+            row, service, image = self.case(declared, image_ep, image_cmd)
+            with self.subTest(declared=declared, image_ep=image_ep), self.assertRaisesRegex(ReleaseError, 'ROLE_COMMAND_EMPTY'):
+                self.check_object(row, service, image)
+
+    def modern(self, row, service, image):
+        """Real modern consumer/helper; surrounding inherited gates supplied.
+
+        Only fixed normalized facts/process replies are injected. No real
+        material, Secret, H, Compose, Docker or business endpoint is accessed.
+        """
+        from types import SimpleNamespace
+        from runtime_release.operations import SubprocessActionAdapter
+        rendered = {'services':{role:copy.deepcopy(service) for role in RUNTIME_ROLE_NAMES},
+                    'secrets':{}, 'volumes':{}, 'networks':{}}
+        selected = {'role':'frontend'}
+        def external(argv, **kwargs):
+            if argv[1:3] == ['image', 'inspect']:
+                value = image['Id'] if '--format' in argv else json.dumps([image])
+            elif argv[1] == 'ps':
+                selected['role'] = next(arg.split('=',2)[2] for arg in argv if arg.startswith('label=com.docker.compose.service='))
+                value = CID
+            elif argv[1] == 'inspect':
+                value = json.dumps({'id':CID, 'image':row['Image'], 'state':'running', 'health':'none',
+                    'project':'synthetic', 'service':selected['role']}) if '--format' in argv else json.dumps([row])
+            else:
+                role = kwargs['env']['FE012_21_HOST_ROLE']
+                value = f'FE012_21_PREFLIGHT=PASS MODE=SERVICE SCOPE=HOST_SCHEMA ROLE={role}\n'
+            return SimpleNamespace(returncode=0, stdout=value if kwargs.get('text') else value.encode(), stderr='')
+        def read(path, **kwargs):
+            return json.dumps([{'image':service['image'], 'image_id':IMAGE_ID}]).encode() if Path(path).name == 'MANIFEST.json' else b'fixture'
+        adapter = SubprocessActionAdapter(root=Path.cwd(), project='synthetic', control_script=Path.cwd()/'synthetic-control')
+        plan = SimpleNamespace(version_root=str(Path.cwd()), source_commit='a'*40, project='synthetic')
+        with (patch('runtime_release.material.verify_release'),
+              patch('runtime_release.config.parse_env', return_value={}),
+              patch('runtime_release.config.SubprocessComposeRenderer.render_json', return_value=rendered),
+              patch('runtime_release.operations.read_ordinary', side_effect=read),
+              patch('runtime_release.operations.subprocess.run', side_effect=external)):
+            return adapter.validate_deployment(plan, 'after')
+
+    def test_modern_consumer_preserves_and_compares_empty_arguments(self):
+        for field in ('command', 'entrypoint'):
+            row, service, image = self.case({field:['/bin/true','','tail']})
+            row['Config'].update(Entrypoint=service.get('entrypoint'), Cmd=service.get('command'))
+            self.assertEqual(self.modern(row, service, image).status, 'PASS')
+            for changed in (['/bin/true','tail'], ['/bin/true','','','tail'], ['/bin/true','tail','']):
+                actual = copy.deepcopy(row)
+                actual['Config']['Cmd' if field == 'command' else 'Entrypoint'] = changed
+                with self.subTest(field=field, actual=changed):
+                    self.assertEqual(self.modern(actual, service, image).code, 'DEPLOY_OBJECT_CONFIG_UNVERIFIED')
+            bad_image = copy.deepcopy(image)
+            bad_image['Id'] = 'sha256:'+'c'*64
+            self.assertNotEqual(self.modern(row, service, bad_image).status, 'PASS')
+
+    def test_modern_consumer_rejects_unusable_program_and_unknown_type(self):
+        for declared in ({'command':['']}, {'entrypoint':['','arg'], 'command':['/bin/true']},
+                         {'command':['/bin/true', 4]}):
+            row, service, image = self.case(declared)
+            row['Config'].update(Entrypoint=service.get('entrypoint'), Cmd=service.get('command'))
+            with self.subTest(declared=declared):
+                self.assertEqual(self.modern(row, service, image).code, 'DEPLOYMENT_VALIDATION_UNKNOWN')
 
 
 class PreflightModeImportTests(unittest.TestCase):

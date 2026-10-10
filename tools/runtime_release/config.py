@@ -3190,7 +3190,7 @@ def effective_container_commands(
     def vector(value: Any) -> list[str] | None:
         if value is None:
             return None
-        if not isinstance(value, list) or any(not isinstance(item, str) or not item for item in value):
+        if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
             raise _error("ROLE_COMMAND_TYPE_INVALID")
         return list(value)
 
@@ -3204,7 +3204,8 @@ def effective_container_commands(
         if declared_entrypoint
         else declared_command if declared_command else image_command
     )
-    if not entrypoint and not command:
+    program = entrypoint if entrypoint else command
+    if not program or not program[0]:
         raise _error("ROLE_COMMAND_EMPTY")
     return entrypoint, command
 
