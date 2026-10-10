@@ -1,5 +1,6 @@
 """PM-approved local rename keeps AST and generated argv equivalent."""
 import ast
+import hashlib
 import copy
 import subprocess
 import shutil
@@ -19,8 +20,10 @@ class SecretFileNameTests(unittest.TestCase):
     def test_original_scanner_still_refuses_synthetic_literal_credential(self):
         with tempfile.TemporaryDirectory() as temporary:
             archive=Path(temporary)/'synthetic-canary.zip'
+            payload=b'PASSWORD = "synthetic-canary-not-a-real-credential"\n'
             with zipfile.ZipFile(archive,'w') as output:
-                output.writestr('README.md','PASSWORD = "synthetic-canary-not-a-real-credential"\n')
+                output.writestr('README.md',payload)
+                output.writestr('MANIFEST-SHA256.txt',hashlib.sha256(payload).hexdigest()+'  README.md\n')
             validator=Path(__file__).parents[2]/'tools/validate-delivery-package.ps1'
             result=subprocess.run(['pwsh','-NoLogo','-NoProfile','-File',str(validator),'-ZipPath',str(archive)],
                 capture_output=True,text=True,encoding='utf-8',errors='replace')
