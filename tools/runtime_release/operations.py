@@ -510,19 +510,75 @@ class LegacySubprocessActionAdapter(SubprocessActionAdapter):
         control_script: str | os.PathLike[str],
         admission_reader: Callable[[Mapping[str, str]], bool | None] | None = None,
         worker_projection: Callable[[Path, str], str | None] | None = None,
+        maintenance_window_validator: Callable[[HeldLock, Path], bool] | None = None,
         docker: str = "docker",
+        host_path: Sequence[str] | None = None,
     ):
         super().__init__(
-            root=root, project=project, control_script=control_script, docker=docker
+            root=root,
+            project=project,
+            control_script=control_script,
+            docker=docker,
+            host_path=host_path,
         )
         self.admission_reader = admission_reader
         self.worker_projection = worker_projection or self._docker_worker_projection
+        self.maintenance_window_validator = maintenance_window_validator
+
+    def _legacy_mutation_allowed(
+        self, parent_lock: HeldLock, journal_path: Path
+    ) -> bool:
+        validator = self.maintenance_window_validator
+        if not callable(validator):
+            return False
+        try:
+            return validator(parent_lock, journal_path) is True
+        except Exception:
+            return False
+
+    def disable(self, *, reason: str, **_kwargs: Any) -> ActionOutcome:
+        parent_lock = _kwargs.get("parent_lock")
+        journal_path = _kwargs.get("journal_path")
+        if (
+            not isinstance(parent_lock, HeldLock)
+            or not (
+                parent_lock.active
+                and parent_lock.kind == "high"
+                and parent_lock.order == 1
+            )
+            or not isinstance(journal_path, Path)
+        ):
+            return ActionOutcome("FAIL", "LEGACY_PARENT_LOCK_REQUIRED")
+        if not self._legacy_mutation_allowed(parent_lock, journal_path):
+            return ActionOutcome("FAIL", "LEGACY_WINDOW_REQUIRED")
+        # The immutable root never receives V2 parent-fd arguments.  The
+        # caller's high mutex/window validation is the only migration seam.
+        return super().disable(reason=reason)
+
+    def enable(self, *, reason: str, **_kwargs: Any) -> ActionOutcome:
+        parent_lock = _kwargs.get("parent_lock")
+        journal_path = _kwargs.get("journal_path")
+        if (
+            not isinstance(parent_lock, HeldLock)
+            or not (
+                parent_lock.active
+                and parent_lock.kind == "high"
+                and parent_lock.order == 1
+            )
+            or not isinstance(journal_path, Path)
+        ):
+            return ActionOutcome("FAIL", "LEGACY_PARENT_LOCK_REQUIRED")
+        if not self._legacy_mutation_allowed(parent_lock, journal_path):
+            return ActionOutcome("FAIL", "LEGACY_WINDOW_REQUIRED")
+        return super().enable(reason=reason)
 
     def observe(self) -> ControlObservation:
         outcome = self._control("status", reason="STATUS")
         if outcome.status != "PASS":
             return ControlObservation(None, None, None, None, True)
         fields = outcome.fields
+        if fields.get("RESULT") != "PASS" or fields.get("CODE") != "STATUS_OK":
+            return ControlObservation(None, None, None, None, True)
         fence = fields.get("FENCE_STATE")
         db_enabled = {"CONFIRMED_TRUE": True, "CONFIRMED_FALSE": False}.get(fence)
         if db_enabled is None:
@@ -1525,9 +1581,7 @@ class OperationEngine:
         if admission_before is not False:
             return tuple(services)
         return tuple(
-            service
-            for service in services
-            if service != "proxmox-refresh-worker"
+            service for service in services if service != "proxmox-refresh-worker"
         )
 
     def _observation_dict(self, observed: ControlObservation | None) -> dict[str, Any]:

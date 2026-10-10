@@ -13,6 +13,7 @@ import re
 import shutil
 import stat
 import uuid
+from datetime import datetime, timezone
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -33,6 +34,7 @@ from .config import (
     validate_plan,
 )
 from .material import verify_release
+from .layout import resolve_layout
 from .core import (
     ReleaseError,
     atomic_write,
@@ -46,6 +48,7 @@ from .operations import (
     ActionOutcome,
     OperationEngine,
     OperationPlan,
+    LegacySubprocessActionAdapter,
     SubprocessActionAdapter,
 )
 from .owner import (
@@ -74,6 +77,9 @@ _COMMANDS = {
     "pve restore-off",
 }
 _HEX40 = re.compile(r"[0-9a-f]{40}\Z")
+LEGACY_WINDOW_FILE = "legacy-maintenance-window.json"
+LEGACY_ACCEPTANCE_FILE = "legacy-acceptance.json"
+LEGACY_SOURCE_COMMIT = "1ff539a5d7bf2404860ec3a9ddf094932f763e8a"
 
 
 def _fail(code: str) -> None:
@@ -208,10 +214,9 @@ class _OwnedCapabilityResolver:
             _fail("CAPABILITY_INPUT_IDENTITY_MISMATCH")
         snapshot = self.loader(self.snapshot_path)
         try:
+            actual_raw = read_ordinary(self.env_path, expected_uid=0, private=True)
             actual_values = parse_env(
-                read_ordinary(self.env_path, expected_uid=0, private=True).decode(
-                    "utf-8"
-                ),
+                actual_raw.decode("utf-8"),
                 schema=None,
                 allow_unknown=True,
             )
@@ -221,13 +226,21 @@ class _OwnedCapabilityResolver:
             actual_value = raw_value == "true"
         except (KeyError, UnicodeError, ReleaseError):
             _fail("CAPABILITY_OBSERVATION_UNAVAILABLE")
+        current = self.store.current()
+        if current is None:
+            _fail("CAPABILITY_OBSERVATION_STALE")
+        try:
+            current_revision = self.store.read_revision(current.revision)
+        except ReleaseError:
+            _fail("CAPABILITY_OBSERVATION_STALE")
         if (
             snapshot.key != CONTROLLED_CAPABILITY_KEY
-            or snapshot.version_root != version_root
-            or snapshot.source_commit != source_commit
             or actual_value != snapshot.value
-            or self.store.current() is None
-            or self.store.current().revision != snapshot.config_revision
+            or current.revision != snapshot.config_revision
+            or current_revision.source.version_root != snapshot.version_root
+            or current_revision.source.source_commit != snapshot.source_commit
+            or not Path(version_root).is_absolute()
+            or not _HEX40.fullmatch(source_commit)
             or snapshot.accepted is not True
             or snapshot.owner_uid != 0
             or snapshot.trusted is not True
@@ -283,6 +296,8 @@ class RuntimeApplication:
         self.snapshot_loader = snapshot_loader
         self.material_verifier = material_verifier or verify_release
         self._complete_material_required = material_verifier is None
+        self._selected_legacy_layout = None
+        self._control_legacy_layout = None
         self.version_root = self._select_version_root(version_root)
         self.renderer = renderer
         self.adapter = adapter
@@ -291,7 +306,7 @@ class RuntimeApplication:
         self.resolver = _OwnedCapabilityResolver(
             environment=environment,
             snapshot_path=snapshot_path,
-            env_path=self.version_root / ".env",
+            env_path=self._baseline_env_path(),
             store=self.store,
             loader=snapshot_loader,
         )
@@ -309,6 +324,26 @@ class RuntimeApplication:
                 revision_store=self.store,
                 active_store=self.store,
             )
+
+    def _baseline_env_path(self) -> Path:
+        current = self.store.current()
+        if current is not None:
+            revision = self.store.read_revision(current.revision)
+            candidate = Path(revision.source.version_root)
+            if (candidate / ".env").is_file():
+                return candidate / ".env"
+            legacy_candidate = candidate / "deploy" / "p2-003" / ".env"
+            if legacy_candidate.is_file():
+                return legacy_candidate
+        active = self.store.read_active_selection()
+        if isinstance(active, Mapping) and isinstance(active.get("version_root"), str):
+            candidate = Path(str(active["version_root"]))
+            if (candidate / ".env").is_file():
+                return candidate / ".env"
+            legacy_candidate = candidate / "deploy" / "p2-003" / ".env"
+            if legacy_candidate.is_file():
+                return legacy_candidate
+        return self.version_root / ".env"
 
     def _trusted_environment_root(self, path: Path) -> Path:
         if not path.is_absolute() or path.is_symlink() or not path.is_dir():
@@ -352,8 +387,22 @@ class RuntimeApplication:
     def _select_version_root(self, requested: Path | None) -> Path:
         if requested is not None:
             root = _trusted_directory(Path(requested))
-            layout = self.material_verifier(root)
-            return layout.root
+            if (root / "VERSION.json").exists() or (
+                (root / "scripts").is_dir()
+                and not (root.name == "p2-003" and root.parent.name == "deploy")
+            ):
+                return self.material_verifier(root).layout.root
+            legacy_root = (
+                root
+                if root.name == "p2-003" and root.parent.name == "deploy"
+                else root / "deploy" / "p2-003"
+            )
+            if legacy_root.name == "p2-003" and legacy_root.is_dir():
+                legacy = self._accepted_legacy_layout(legacy_root)
+                self._selected_legacy_layout = legacy
+                self._complete_material_required = False
+                return legacy.runtime_root
+            return self.material_verifier(root).layout.root
         active = self.store.read_active_selection()
         if not isinstance(active, Mapping):
             _fail("VERSION_ROOT_UNAVAILABLE")
@@ -361,17 +410,110 @@ class RuntimeApplication:
         if not isinstance(value, str):
             _fail("VERSION_ROOT_UNAVAILABLE")
         root = _trusted_directory(Path(value))
-        layout = self.material_verifier(root)
-        return layout.root
+        if (root / "VERSION.json").exists() or (
+            (root / "scripts").is_dir()
+            and not (root.name == "p2-003" and root.parent.name == "deploy")
+        ):
+            return self.material_verifier(root).layout.root
+        legacy_root = (
+            root
+            if root.name == "p2-003" and root.parent.name == "deploy"
+            else root / "deploy" / "p2-003"
+        )
+        if legacy_root.is_dir():
+            legacy = self._accepted_legacy_layout(legacy_root)
+            self._selected_legacy_layout = legacy
+            self._complete_material_required = False
+            return legacy.runtime_root
+        return self.material_verifier(root).layout.root
 
-    def _build_adapter(
-        self, root: Path | None = None
-    ) -> tuple[SubprocessActionAdapter, str]:
+    def _accepted_legacy_layout(self, runtime_root: Path):
+        layout = resolve_layout(runtime_root, allow_legacy=True)
+        if layout.source_commit != LEGACY_SOURCE_COMMIT:
+            _fail("LEGACY_SOURCE_UNACCEPTED")
+        _trusted_directory(layout.root)
+        _trusted_directory(layout.runtime_root)
+        manifest = _trusted_file(
+            layout.root / "MANIFEST-SHA256.txt", code="LEGACY_MANIFEST_INVALID"
+        )
+        manifest_raw = read_ordinary(manifest)
+        declared: dict[str, str] = {}
+        for line in manifest_raw.decode("ascii").splitlines():
+            match = re.fullmatch(r"([0-9a-f]{64})  ([^/].*)", line)
+            if match is None or match.group(2) in declared:
+                _fail("LEGACY_MANIFEST_INVALID")
+            relative = match.group(2)
+            relative_path = Path(relative)
+            if (
+                relative_path.is_absolute()
+                or "\\" in relative
+                or relative_path.as_posix() != relative
+                or any(part in {"", ".", ".."} for part in relative_path.parts)
+            ):
+                _fail("LEGACY_MANIFEST_PATH_INVALID")
+            declared[relative] = match.group(1)
+        required = {
+            "deploy/p2-003/docker-compose.yml",
+            "deploy/p2-003/scripts/proxmox-refresh-control.sh",
+            "deploy/p2-003/scripts/proxmox-refresh-env.py",
+            "deploy/p2-003/scripts/runtime-env.sh",
+        }
+        if not required <= set(declared):
+            _fail("LEGACY_MANIFEST_INVALID")
+        for relative, expected in declared.items():
+            path = layout.root / relative
+            trusted = _trusted_file(path, code="LEGACY_MANIFEST_INVALID")
+            if sha256(read_ordinary(trusted)) != expected:
+                _fail("LEGACY_MANIFEST_HASH_MISMATCH")
+        record = read_private_json(
+            self.registry_root / LEGACY_ACCEPTANCE_FILE, expected_uid=0
+        )
+        if (
+            not isinstance(record, Mapping)
+            or record.get("status") != "ACCEPTED"
+            or record.get("source_commit") != LEGACY_SOURCE_COMMIT
+            or record.get("version_root")
+            not in {str(layout.root), str(layout.runtime_root)}
+            or record.get("manifest_sha256") != sha256(manifest_raw)
+        ):
+            _fail("LEGACY_SOURCE_UNACCEPTED")
+        return layout
+
+    def _control_root(self) -> tuple[Path, Any | None]:
+        active = self.store.read_active_selection()
+        candidate = (
+            Path(str(active["version_root"]))
+            if isinstance(active, Mapping)
+            and isinstance(active.get("version_root"), str)
+            else self.version_root
+        )
+        if candidate.name == "p2-003" and candidate.parent.name == "deploy":
+            return candidate, self._accepted_legacy_layout(candidate)
+        if (candidate / "deploy" / "p2-003").is_dir() and not (
+            (candidate / "VERSION.json").exists()
+        ):
+            runtime = candidate / "deploy" / "p2-003"
+            return runtime, self._accepted_legacy_layout(runtime)
+        if (
+            self._selected_legacy_layout is not None
+            and candidate.resolve() == self.version_root.resolve()
+        ):
+            return candidate, self._selected_legacy_layout
+        return candidate, None
+
+    def _build_adapter(self, root: Path | None = None) -> tuple[ActionAdapter, str]:
+        legacy = None
         if root is None:
-            active = self.store.read_active_selection()
-            root = Path(active["version_root"]) if active else self.version_root
+            root, legacy = self._control_root()
+        elif (
+            self._selected_legacy_layout is not None
+            and Path(self._selected_legacy_layout.runtime_root).resolve()
+            == root.resolve()
+        ):
+            legacy = self._selected_legacy_layout
         root = _trusted_directory(root)
-        self.material_verifier(root)
+        if legacy is None or Path(legacy.runtime_root).resolve() != root.resolve():
+            self.material_verifier(root).layout
         descriptor_path = _trusted_file(
             self.registry_root / "host-runtime.json",
             code="HOST_RUNTIME_DESCRIPTOR_MISSING",
@@ -410,12 +552,130 @@ class RuntimeApplication:
             root / "scripts" / "proxmox-refresh-control.sh",
             code="CONTROL_SCRIPT_INVALID",
         )
+        if legacy is not None and Path(legacy.runtime_root).resolve() == root.resolve():
+            self._control_legacy_layout = legacy
+            return LegacySubprocessActionAdapter(
+                root=root,
+                project=project,
+                control_script=script,
+                host_path=host_path,
+                admission_reader=self._legacy_admission_reader,
+                maintenance_window_validator=lambda lock, journal: (
+                    self._legacy_window_allowed(root, lock, journal)
+                ),
+            ), project
         return SubprocessActionAdapter(
             root=root,
             project=project,
             control_script=script,
             host_path=host_path,
         ), project
+
+    def _legacy_admission_reader(self, fields: Mapping[str, str]) -> bool | None:
+        if fields.get("RESULT") != "PASS" or fields.get("CODE") != "STATUS_OK":
+            return None
+        return {
+            "CONFIRMED_TRUE": True,
+            "CONFIRMED_FALSE": False,
+        }.get(fields.get("FENCE_STATE"))
+
+    def _legacy_window_allowed(
+        self, root: Path, parent_lock: Any, journal_path: Path
+    ) -> bool:
+        legacy = self._control_legacy_layout or self._selected_legacy_layout
+        if legacy is None or legacy.source_commit is None:
+            return False
+        if not (
+            getattr(parent_lock, "active", False)
+            and getattr(parent_lock, "kind", None) == "high"
+            and getattr(parent_lock, "order", None) == 1
+        ):
+            return False
+        bound_roots = {str(Path(root).resolve()), str(Path(legacy.root).resolve())}
+        current = self.store.current()
+        if current is None:
+            return False
+        try:
+            revision = self.store.read_revision(current.revision)
+            if (
+                revision.source.source_commit != legacy.source_commit
+                or str(Path(revision.source.version_root).resolve()) not in bound_roots
+            ):
+                return False
+            active = self.store.read_active_selection()
+            if isinstance(active, Mapping) and (
+                active.get("source_commit") != legacy.source_commit
+                or str(Path(str(active.get("version_root", ""))).resolve())
+                not in bound_roots
+            ):
+                return False
+            record = read_private_json(
+                self.registry_root / LEGACY_WINDOW_FILE, expected_uid=0
+            )
+            journal = read_private_json(journal_path, expected_uid=0)
+        except (OSError, ReleaseError, ValueError, TypeError):
+            return False
+        if not isinstance(record, Mapping) or not isinstance(journal, Mapping):
+            return False
+        try:
+            opens = datetime.fromisoformat(
+                str(record.get("opens_at")).replace("Z", "+00:00")
+            )
+            expires = datetime.fromisoformat(
+                str(record.get("expires_at")).replace("Z", "+00:00")
+            )
+        except (TypeError, ValueError):
+            return False
+        plan = journal.get("plan") if isinstance(journal, Mapping) else None
+        project = (
+            plan.get("project") if isinstance(plan, Mapping) else journal.get("project")
+        )
+        kind = (
+            plan.get("kind", journal.get("kind"))
+            if isinstance(plan, Mapping)
+            else journal.get("kind")
+        )
+        if kind == "deploy" and isinstance(plan, Mapping):
+            metadata = plan.get("metadata")
+            if not isinstance(metadata, Mapping):
+                return False
+            source = metadata.get("previous_source_commit")
+            version_root = metadata.get("previous_version_root")
+            target_source = plan.get("source_commit")
+            target_root = plan.get("version_root")
+        elif kind == "pve":
+            if journal.get("action") not in {"enable", "disable"}:
+                return False
+            source = legacy.source_commit
+            version_root = str(root)
+            target_source = source
+            target_root = version_root
+        elif kind == "config" and isinstance(plan, Mapping):
+            source = plan.get("source_commit")
+            version_root = plan.get("version_root")
+            target_source = source
+            target_root = version_root
+        else:
+            return False
+        return (
+            isinstance(record, Mapping)
+            and record.get("status") == "APPROVED"
+            and record.get("contract") == "GOV04"
+            and record.get("exclusive") is True
+            and record.get("environment") == self.environment
+            and str(Path(str(record.get("version_root", ""))).resolve()) in bound_roots
+            and record.get("source_commit") == legacy.source_commit
+            and record.get("operation_id") == journal.get("operation_id")
+            and record.get("project") == project
+            and source == legacy.source_commit
+            and str(Path(str(version_root)).resolve()) in bound_roots
+            and record.get("target_source_commit") == target_source
+            and str(Path(str(record.get("target_version_root", ""))).resolve())
+            == str(Path(str(target_root)).resolve())
+            and opens.tzinfo is not None
+            and expires.tzinfo is not None
+            and opens <= datetime.now(timezone.utc) < expires
+        )
 
     def _target_adapter(self, plan: OperationPlan) -> ActionAdapter:
         if self._injected_adapter is not None:
@@ -524,9 +784,19 @@ class RuntimeApplication:
 
         draft = import_actual(actual, environment=self.environment, source=source)
         if self._complete_material_required:
-            material = self.material_verifier(
-                self.version_root, expected_source=source.source_commit
+            material = self.material_verifier(self.version_root)
+            layout = material.layout
+            target_source = SourceIdentity(
+                version_root=str(self.version_root),
+                source_commit=str(layout.source_commit),
+                material_digest=sha256(canonical_bytes(material.version_record)),
             )
+            if (
+                source.version_root != target_source.version_root
+                or source.source_commit != target_source.source_commit
+            ):
+                self._assert_accepted_baseline_source(source)
+            draft = replace(draft, source=target_source)
             generated = self._material_config_fields(
                 material.version_record, self.version_root
             )
@@ -561,6 +831,23 @@ class RuntimeApplication:
         path = self.store.revisions / f"{revision}.json"
         _write_private_json(path, result.to_mapping())
         return {"status": "IMPORTED", "revision": revision, "output_path": str(path)}
+
+    def _assert_accepted_baseline_source(self, source: SourceIdentity) -> None:
+        current = self.store.current()
+        if current is None:
+            _fail("CONFIG_SOURCE_IDENTITY_UNKNOWN")
+        revision = self.store.read_revision(current.revision)
+        if (
+            revision.source.version_root != source.version_root
+            or revision.source.source_commit != source.source_commit
+        ):
+            _fail("CONFIG_SOURCE_IDENTITY_UNACCEPTED")
+        active = self.store.read_active_selection()
+        if isinstance(active, Mapping) and (
+            active.get("version_root") != source.version_root
+            or active.get("source_commit") != source.source_commit
+        ):
+            _fail("CONFIG_SOURCE_IDENTITY_UNACCEPTED")
 
     def configplan(
         self,
@@ -1296,7 +1583,7 @@ class RuntimeApplication:
         if current is None or current.revision != snapshot.config_revision:
             _fail("CONTROL_BASELINE_INVALID")
         env_path = _trusted_file(
-            Path(request.get("env_path", self.version_root / ".env")),
+            Path(request.get("env_path", self._baseline_env_path())),
             code="CONFIG_SOURCE_INVALID",
         )
         raw = read_ordinary(env_path, expected_uid=0, private=True)

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 from runtime_release.cli import main
@@ -31,6 +32,88 @@ class Recorder:
 
 
 class CliTests(unittest.TestCase):
+    @unittest.skipUnless(
+        os.name == "posix", "embedded original control runtime requires POSIX"
+    )
+    def test_original_observation_maps_worker_health_to_bounded_enum(self):
+        source = (
+            (
+                Path(__file__).parents[2]
+                / "deploy/p2-003/scripts/proxmox-refresh-control.sh"
+            )
+            .read_text(encoding="utf-8")
+            .replace("\r\n", "\n")
+        )
+        marker = 'python3 - "$ROOT_DIR" "$BASHPID" "$BASH_SOURCE" "$@" <<\'PY\'\n'
+        program = (
+            source.split(marker, 1)[1]
+            .split("\nPY\n", 1)[0]
+            .split("\ntry:\n    if os.geteuid() != 0:", 1)[0]
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            namespace: dict[str, object] = {}
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "wrapper",
+                    str(root),
+                    "123",
+                    str(root / "scripts/proxmox-refresh-control.sh"),
+                    "observation",
+                ],
+            ):
+                exec(compile(program, "observation-wrapper", "exec"), namespace)
+
+            namespace["load_identity"] = lambda: None
+            namespace["load_env_helper"] = lambda: type(
+                "EnvHelper",
+                (),
+                {
+                    "snapshot": lambda _self, _path: {"raw": b"synthetic"},
+                    "enabled_value": lambda _self, _raw: True,
+                },
+            )()
+            namespace["gate_state"] = lambda: "CLEAR"
+
+            def admin_command(action, **_kwargs):
+                if action == "status":
+                    return (
+                        0,
+                        None,
+                        {
+                            "RESULT": "PASS",
+                            "CODE": "STATUS_OK",
+                            "FENCE_STATE": "CONFIRMED_FALSE",
+                            "ENABLED": "true",
+                        },
+                    )
+                return (
+                    0,
+                    None,
+                    {
+                        "RESULT": "PASS",
+                        "CODE": "DRAIN_SNAPSHOT_OK",
+                        "DRAIN_STATE": "CONFIRMED",
+                    },
+                )
+
+            namespace["admin_command"] = admin_command
+            for worker_state, healthy, expected in (
+                ("ENABLED", True, "RUNNING"),
+                ("ENABLED", False, "UNKNOWN"),
+                ("STOPPED", False, "STOPPED"),
+                ("DISABLED", True, "UNKNOWN"),
+            ):
+                namespace["worker_env_state"] = worker_state
+                namespace["worker_healthy"] = healthy
+                namespace["enumerate_worker"] = lambda: True
+                namespace["run_observation"]()
+                self.assertEqual(
+                    namespace["observation_values"]["worker_state"], expected
+                )
+
     def test_status_dispatch_is_explicit_readonly_request(self):
         Recorder.calls = []
         out = io.StringIO()

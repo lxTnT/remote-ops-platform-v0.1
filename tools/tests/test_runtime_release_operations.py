@@ -21,9 +21,12 @@ from runtime_release.operations import (  # noqa: E402
     OperationError,
     SubprocessActionAdapter,
 )
+from runtime_release.locks import HeldLock  # noqa: E402
 
 
-@unittest.skipUnless(os.name == "posix", "journal durability gate requires POSIX directory fsync")
+@unittest.skipUnless(
+    os.name == "posix", "journal durability gate requires POSIX directory fsync"
+)
 class OperationTests(unittest.TestCase):
     def _engine(self, root: Path, adapter: FakeActionAdapter | None = None):
         return OperationEngine(
@@ -58,7 +61,10 @@ class OperationTests(unittest.TestCase):
             engine = self._engine(root)
             engine.journal_dir.mkdir(parents=True)
             artifact = engine.journal_dir / "config-plan.json"
-            artifact.write_text(json.dumps({"status": "PLANNED", "plan_id": "synthetic"}), encoding="utf-8")
+            artifact.write_text(
+                json.dumps({"status": "PLANNED", "plan_id": "synthetic"}),
+                encoding="utf-8",
+            )
             artifact.chmod(0o600)
             plan = engine.plan_config(
                 target_revision="r2",
@@ -67,7 +73,9 @@ class OperationTests(unittest.TestCase):
             )
             self.assertEqual(plan.target_revision, "r2")
 
-    def test_corrupt_uuid_journal_blocks_new_operation_and_has_safe_status_identity(self):
+    def test_corrupt_uuid_journal_blocks_new_operation_and_has_safe_status_identity(
+        self,
+    ):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             engine = self._engine(root)
@@ -92,7 +100,12 @@ class OperationTests(unittest.TestCase):
             root = Path(directory)
             adapter = FakeActionAdapter(db_enabled=True, env_enabled=True)
             engine = self._engine(root, adapter)
-            plan = engine.plan_config(target_revision="r2", version_root=str(root / "v1"), source_commit="a" * 40, need_drain=("pve",))
+            plan = engine.plan_config(
+                target_revision="r2",
+                version_root=str(root / "v1"),
+                source_commit="a" * 40,
+                need_drain=("pve",),
+            )
             result = engine.apply(plan)
             self.assertEqual(result.status, "COMMITTED")
             self.assertIn("observe", adapter.calls)
@@ -105,7 +118,12 @@ class OperationTests(unittest.TestCase):
             root = Path(directory)
             adapter = FakeActionAdapter(db_enabled=False, env_enabled=False)
             engine = self._engine(root, adapter)
-            plan = engine.plan_config(target_revision="r2", version_root=str(root / "v1"), source_commit="a" * 40, need_drain=("pve",))
+            plan = engine.plan_config(
+                target_revision="r2",
+                version_root=str(root / "v1"),
+                source_commit="a" * 40,
+                need_drain=("pve",),
+            )
             result = engine.apply(plan)
             self.assertEqual(result.status, "COMMITTED")
             self.assertNotIn("enable", adapter.calls)
@@ -179,7 +197,9 @@ class OperationTests(unittest.TestCase):
             self.assertEqual(store.published, [])
             self.assertEqual(adapter.calls.count("enable"), 1)
 
-    def test_unconnected_config_apply_preserves_existing_on_without_pve_observation(self):
+    def test_unconnected_config_apply_preserves_existing_on_without_pve_observation(
+        self,
+    ):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             adapter = FakeActionAdapter(db_enabled=True, env_enabled=True)
@@ -221,7 +241,10 @@ class OperationTests(unittest.TestCase):
                 del plan
                 phases.append(phase)
                 if phase == "stage":
-                    return {"status": "PASS", "fields": {"staged": True, "published": False}}
+                    return {
+                        "status": "PASS",
+                        "fields": {"staged": True, "published": False},
+                    }
                 return {"status": "PASS", "fields": {"staged": True, "published": True}}
 
             engine = OperationEngine(
@@ -272,7 +295,10 @@ class OperationTests(unittest.TestCase):
                 high_lock_path=root / "high.lock",
                 control_lock_path=root / "control.lock",
                 revision_store=store,
-                completion_publisher=lambda _plan: {"status": "UNKNOWN", "code": "OWNER_RECEIPT_UNKNOWN"},
+                completion_publisher=lambda _plan: {
+                    "status": "UNKNOWN",
+                    "code": "OWNER_RECEIPT_UNKNOWN",
+                },
             )
             plan = engine.plan_config(
                 target_revision="r2",
@@ -305,7 +331,10 @@ class OperationTests(unittest.TestCase):
             def publish(_plan, phase):
                 publish_phases.append(phase)
                 if phase == "stage":
-                    return {"status": "PASS", "fields": {"staged": True, "published": False}}
+                    return {
+                        "status": "PASS",
+                        "fields": {"staged": True, "published": False},
+                    }
                 if publish_phases.count("publish") == 1:
                     return {"status": "UNKNOWN", "code": "FILES_PUBLISH_UNKNOWN"}
                 return {"status": "PASS", "fields": {"staged": True, "published": True}}
@@ -339,7 +368,10 @@ class OperationTests(unittest.TestCase):
             journal = json.loads(Path(first.journal_path).read_text(encoding="utf-8"))
             self.assertFalse(journal["external_effects_confirmed"])
             self.assertFalse(journal["effect_completed"])
-            self.assertIsNone(journal["effect_receipt"], "receipt must not be fabricated on held effects")
+            self.assertIsNone(
+                journal["effect_receipt"],
+                "receipt must not be fabricated on held effects",
+            )
 
             held = engine.resume(first.operation_id)
             self.assertEqual(held.status, "UNKNOWN")
@@ -377,7 +409,10 @@ class OperationTests(unittest.TestCase):
                 completion_publisher=lambda _plan: {
                     "status": "PASS",
                     "code": "OWNER_RECEIPT_ACCEPTED",
-                    "fields": {"effect_completed": True, "receipt_id": "synthetic-receipt"},
+                    "fields": {
+                        "effect_completed": True,
+                        "receipt_id": "synthetic-receipt",
+                    },
                 },
             )
             plan = engine.plan_config(
@@ -390,9 +425,14 @@ class OperationTests(unittest.TestCase):
             self.assertEqual(store.published, [("", "r2")])
             journal = json.loads(Path(result.journal_path).read_text(encoding="utf-8"))
             self.assertTrue(journal["effect_completed"])
-            self.assertEqual(journal["effect_receipt"], {"effect_completed": True, "receipt_id": "synthetic-receipt"})
+            self.assertEqual(
+                journal["effect_receipt"],
+                {"effect_completed": True, "receipt_id": "synthetic-receipt"},
+            )
 
-    def test_completion_receipt_failure_retries_metadata_only_after_effects_confirmed(self):
+    def test_completion_receipt_failure_retries_metadata_only_after_effects_confirmed(
+        self,
+    ):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             adapter = FakeActionAdapter(db_enabled=False, env_enabled=False)
@@ -449,11 +489,16 @@ class OperationTests(unittest.TestCase):
             resumed = engine.resume(first.operation_id)
             self.assertEqual(resumed.status, "COMMITTED")
             self.assertEqual(completion_calls, ["complete", "complete"])
-            self.assertEqual(adapter.calls, ["up"], "resume must not replay external service actions")
+            self.assertEqual(
+                adapter.calls, ["up"], "resume must not replay external service actions"
+            )
             self.assertEqual(store.published, [("", "r2")])
             journal = json.loads(Path(first.journal_path).read_text(encoding="utf-8"))
             self.assertTrue(journal["effect_completed"])
-            self.assertEqual(journal["effect_receipt"], {"effect_completed": True, "receipt_id": "retry-receipt"})
+            self.assertEqual(
+                journal["effect_receipt"],
+                {"effect_completed": True, "receipt_id": "retry-receipt"},
+            )
 
     def test_metadata_retry_rejects_unknown_worker_effect_fact(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -505,7 +550,12 @@ class OperationTests(unittest.TestCase):
             adapter = FakeActionAdapter(db_enabled=True, env_enabled=True)
             adapter.fail_unknown_on = "disable"
             engine = self._engine(root, adapter)
-            plan = engine.plan_config(target_revision="r2", version_root=str(root / "v1"), source_commit="a" * 40, need_drain=("pve",))
+            plan = engine.plan_config(
+                target_revision="r2",
+                version_root=str(root / "v1"),
+                source_commit="a" * 40,
+                need_drain=("pve",),
+            )
             result = engine.apply(plan)
             self.assertEqual(result.status, "UNKNOWN")
             calls = list(adapter.calls)
@@ -666,14 +716,24 @@ class SubprocessAdapterTests(unittest.TestCase):
                 project="synthetic",
                 control_script=root / "proxmox-refresh-control.sh",
             )
-            completed = type("Completed", (), {"returncode": 0, "stdout": "", "stderr": ""})()
-            with patch("runtime_release.operations.subprocess.run", return_value=completed):
+            completed = type(
+                "Completed", (), {"returncode": 0, "stdout": "", "stderr": ""}
+            )()
+            with patch(
+                "runtime_release.operations.subprocess.run", return_value=completed
+            ):
                 ready = adapter.up(("api",), root=root, project="synthetic")
             self.assertEqual(ready.status, "PASS")
             self.assertIn("--wait", adapter.last_argv)
-            self.assertEqual(adapter.last_argv[adapter.last_argv.index("--wait-timeout") + 1], "30")
-            failed = type("Completed", (), {"returncode": 1, "stdout": "", "stderr": "unsafe"})()
-            with patch("runtime_release.operations.subprocess.run", return_value=failed):
+            self.assertEqual(
+                adapter.last_argv[adapter.last_argv.index("--wait-timeout") + 1], "30"
+            )
+            failed = type(
+                "Completed", (), {"returncode": 1, "stdout": "", "stderr": "unsafe"}
+            )()
+            with patch(
+                "runtime_release.operations.subprocess.run", return_value=failed
+            ):
                 uncertain = adapter.up(("api",), root=root, project="synthetic")
             self.assertEqual(uncertain.status, "UNKNOWN")
             self.assertEqual(uncertain.code, "SERVICE_ACTION_UNKNOWN")
@@ -701,7 +761,9 @@ class SubprocessAdapterTests(unittest.TestCase):
                     "stderr": "secret.invalid token=must-not-leak\n",
                 },
             )()
-            with patch("runtime_release.operations.subprocess.run", return_value=completed):
+            with patch(
+                "runtime_release.operations.subprocess.run", return_value=completed
+            ):
                 observed = adapter.observe()
             self.assertEqual(observed.admission, False)
             self.assertEqual(observed.worker_state, "STOPPED")
@@ -709,7 +771,9 @@ class SubprocessAdapterTests(unittest.TestCase):
             outcome = adapter.disable(reason="MAINTENANCE_DISABLE")
             self.assertNotIn("secret.invalid", outcome.detail)
 
-    def test_legacy_adapter_requires_original_admission_reader_and_does_not_cache_pass(self):
+    def test_legacy_adapter_requires_original_admission_reader_and_does_not_cache_pass(
+        self,
+    ):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             output = (
@@ -717,7 +781,9 @@ class SubprocessAdapterTests(unittest.TestCase):
                 "FENCE_STATE: CONFIRMED_FALSE\nDRAIN_STATE: NOT_ATTEMPTED\n"
                 "RESIDUAL_PRESENT: false\n"
             )
-            completed = type("Completed", (), {"returncode": 0, "stdout": output, "stderr": ""})()
+            completed = type(
+                "Completed", (), {"returncode": 0, "stdout": output, "stderr": ""}
+            )()
             adapter = LegacySubprocessActionAdapter(
                 root=root,
                 project="synthetic",
@@ -725,21 +791,72 @@ class SubprocessAdapterTests(unittest.TestCase):
                 admission_reader=lambda fields: False,
                 worker_projection=lambda _root, _project: "STOPPED",
             )
-            with patch("runtime_release.operations.subprocess.run", return_value=completed), patch(
-                "runtime_release.operations.read_ordinary",
-                return_value=b"APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=false\n",
+            with (
+                patch(
+                    "runtime_release.operations.subprocess.run", return_value=completed
+                ),
+                patch(
+                    "runtime_release.operations.read_ordinary",
+                    return_value=b"APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=false\n",
+                ),
             ):
                 observed = adapter.observe()
             self.assertFalse(observed.db_enabled)
             self.assertFalse(observed.admission)
             self.assertEqual(observed.worker_state, "STOPPED")
             adapter.admission_reader = None
-            with patch("runtime_release.operations.subprocess.run", return_value=completed), patch(
-                "runtime_release.operations.read_ordinary",
-                return_value=b"APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=false\n",
+            with (
+                patch(
+                    "runtime_release.operations.subprocess.run", return_value=completed
+                ),
+                patch(
+                    "runtime_release.operations.read_ordinary",
+                    return_value=b"APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=false\n",
+                ),
             ):
                 unknown = adapter.observe()
             self.assertIsNone(unknown.admission)
+
+    def test_legacy_mutation_requires_window_and_never_sends_v2_parent_fd(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adapter = LegacySubprocessActionAdapter(
+                root=root,
+                project="synthetic",
+                control_script=root / "legacy-control.sh",
+            )
+            parent_lock = HeldLock(root / "high.lock", 0, "high", 1)
+            with patch("runtime_release.operations.subprocess.run") as run:
+                rejected = adapter.disable(
+                    reason="MAINTENANCE_DISABLE",
+                    parent_lock=parent_lock,
+                    journal_path=root / "journal.json",
+                )
+            self.assertEqual(rejected.status, "FAIL")
+            self.assertEqual(rejected.code, "LEGACY_WINDOW_REQUIRED")
+            run.assert_not_called()
+
+            completed = type(
+                "Completed",
+                (),
+                {
+                    "returncode": 0,
+                    "stdout": "RESULT: PASS\nCODE: STATUS_OK\n",
+                    "stderr": "",
+                },
+            )()
+            adapter.maintenance_window_validator = lambda _lock, _journal: True
+            with patch(
+                "runtime_release.operations.subprocess.run", return_value=completed
+            ) as run:
+                allowed = adapter.disable(
+                    reason="MAINTENANCE_DISABLE",
+                    parent_lock=parent_lock,
+                    journal_path=root / "journal.json",
+                )
+            self.assertEqual(allowed.status, "PASS")
+            argv = run.call_args.args[0]
+            self.assertNotIn("--parent-fd", argv)
 
 
 if __name__ == "__main__":

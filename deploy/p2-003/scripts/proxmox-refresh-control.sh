@@ -1479,10 +1479,16 @@ def run_observation() -> None:
     drain_value = drain.get("DRAIN_STATE")
     admission = {"CONFIRMED": False, "BLOCKED": True}.get(drain_value)
     gate = gate_state()
+    if worker_known and worker_env_state == "ENABLED" and worker_healthy:
+        worker_projection = "RUNNING"
+    elif worker_known and worker_env_state == "STOPPED":
+        worker_projection = "STOPPED"
+    else:
+        worker_projection = "UNKNOWN"
     observation_values = {
         "env_enabled": helper.enabled_value(env_snapshot["raw"]),
         "db_enabled": status.get("ENABLED") == "true",
-        "worker_state": worker_env_state if worker_known else "UNKNOWN",
+        "worker_state": worker_projection,
         "admission": admission,
         "inflight": None if gate == "MALFORMED" else gate == "PRESENT",
     }

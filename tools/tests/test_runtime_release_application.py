@@ -5,6 +5,7 @@ import unittest
 import sys
 import hashlib
 import json
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 from pathlib import Path
@@ -13,14 +14,207 @@ TOOLS = Path(__file__).parents[1]
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
-from runtime_release.application import RuntimeApplication  # noqa: E402
+from runtime_release.application import (  # noqa: E402
+    RuntimeApplication,
+    _OwnedCapabilityResolver,
+)
+from runtime_release.config import CONTROLLED_CAPABILITY_KEY  # noqa: E402
 from runtime_release.operations import FakeActionAdapter  # noqa: E402
 from runtime_release.operations import OperationPlan  # noqa: E402
 from runtime_release.core import ReleaseError  # noqa: E402
 from runtime_release.layout import resolve_layout  # noqa: E402
+from runtime_release.owner import OwnedCapabilitySnapshot  # noqa: E402
+
+
+def _layout_result(
+    root: Path, *, expected_source: str | None = None
+) -> SimpleNamespace:
+    layout = resolve_layout(root, expected_source=expected_source)
+    return SimpleNamespace(
+        root=layout.root, layout=layout, version_record=layout.version_record
+    )
 
 
 class RuntimeApplicationTests(unittest.TestCase):
+    def test_owned_capability_resolver_validates_old_baseline_for_new_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old_root = root / "old-root"
+            new_root = root / "new-root"
+            env_path = root / ".env"
+            raw = f"{CONTROLLED_CAPABILITY_KEY}=true\nORDINARY=old\n".encode("ascii")
+            env_path.write_bytes(raw)
+            env_path.chmod(0o600)
+            snapshot = OwnedCapabilitySnapshot(
+                key=CONTROLLED_CAPABILITY_KEY,
+                value=True,
+                raw=raw,
+                version_root=str(old_root),
+                source_commit="a" * 40,
+                config_revision="r1",
+                trusted=True,
+                completed=True,
+                producer="initial_import",
+                accepted=True,
+                owner_uid=0,
+            )
+            store = SimpleNamespace(
+                current=lambda: SimpleNamespace(revision="r1"),
+                read_revision=lambda _revision: SimpleNamespace(
+                    source=SimpleNamespace(
+                        version_root=str(old_root), source_commit="a" * 40
+                    )
+                ),
+            )
+            resolver = _OwnedCapabilityResolver(
+                environment="synthetic",
+                snapshot_path=root / "owner.json",
+                env_path=env_path,
+                store=store,
+                loader=lambda _path: snapshot,
+            )
+            with patch("runtime_release.application.read_ordinary", return_value=raw):
+                observation = resolver.resolve(
+                    environment="synthetic",
+                    version_root=str(new_root),
+                    source_commit="b" * 40,
+                    config_revision="r2",
+                )
+            self.assertTrue(observation.value)
+            self.assertEqual(observation.source_commit, "b" * 40)
+            self.assertEqual(observation.config_revision, "r2")
+
+            drifted = f"{CONTROLLED_CAPABILITY_KEY}=true\nORDINARY=drifted\n".encode(
+                "ascii"
+            )
+            env_path.write_bytes(drifted)
+            with patch(
+                "runtime_release.application.read_ordinary", return_value=drifted
+            ):
+                inherited = resolver.resolve(
+                    environment="synthetic",
+                    version_root=str(new_root),
+                    source_commit="b" * 40,
+                    config_revision="r2",
+                )
+            self.assertTrue(inherited.value)
+
+            cap_changed = (
+                f"{CONTROLLED_CAPABILITY_KEY}=false\nORDINARY=drifted\n".encode("ascii")
+            )
+            env_path.write_bytes(cap_changed)
+            with (
+                patch(
+                    "runtime_release.application.read_ordinary",
+                    return_value=cap_changed,
+                ),
+                self.assertRaisesRegex(ReleaseError, "CAPABILITY_OBSERVATION_STALE"),
+            ):
+                resolver.resolve(
+                    environment="synthetic",
+                    version_root=str(new_root),
+                    source_commit="b" * 40,
+                    config_revision="r2",
+                )
+
+    def test_legacy_window_requires_bound_operation_and_finite_expiry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            registry, version = self._fixture(root)
+            app = RuntimeApplication(
+                registry,
+                "synthetic",
+                version,
+                adapter=FakeActionAdapter(),
+                material_verifier=_layout_result,
+            )
+            legacy = SimpleNamespace(
+                root=version,
+                runtime_root=version,
+                source_commit="a" * 40,
+            )
+            app._control_legacy_layout = legacy
+            app.store = SimpleNamespace(
+                current=lambda: SimpleNamespace(revision="r1"),
+                read_revision=lambda _revision: SimpleNamespace(
+                    source=SimpleNamespace(
+                        version_root=str(version), source_commit="a" * 40
+                    )
+                ),
+                read_active_selection=lambda: {
+                    "version_root": str(version),
+                    "source_commit": "a" * 40,
+                },
+            )
+            operation_id = "11111111-1111-1111-1111-111111111111"
+            journal = root / "journal.json"
+            journal.write_text(
+                json.dumps(
+                    {
+                        "operation_id": operation_id,
+                        "kind": "deploy",
+                        "plan": {
+                            "kind": "deploy",
+                            "project": "synthetic",
+                            "version_root": str(version),
+                            "source_commit": "a" * 40,
+                            "metadata": {
+                                "previous_version_root": str(version),
+                                "previous_source_commit": "a" * 40,
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            journal.chmod(0o600)
+            now = datetime.now(timezone.utc)
+            window = registry / "synthetic" / "legacy-maintenance-window.json"
+            window.write_text(
+                json.dumps(
+                    {
+                        "status": "APPROVED",
+                        "contract": "GOV04",
+                        "exclusive": True,
+                        "environment": "synthetic",
+                        "version_root": str(version),
+                        "source_commit": "a" * 40,
+                        "operation_id": operation_id,
+                        "project": "synthetic",
+                        "target_version_root": str(version),
+                        "target_source_commit": "a" * 40,
+                        "opens_at": (now - timedelta(minutes=1)).isoformat(),
+                        "expires_at": (now + timedelta(minutes=1)).isoformat(),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            window.chmod(0o600)
+            lock = SimpleNamespace(active=True, kind="high", order=1)
+            self.assertTrue(window.is_file())
+            self.assertEqual(app.registry_root, registry / "synthetic")
+            record_payload = json.loads(window.read_text(encoding="utf-8"))
+            journal_payload = json.loads(journal.read_text(encoding="utf-8"))
+            with patch(
+                "runtime_release.application.read_private_json",
+                side_effect=lambda path, **_kwargs: (
+                    journal_payload if Path(path) == journal else record_payload
+                ),
+            ):
+                self.assertTrue(app._legacy_window_allowed(version, lock, journal))
+            expired = json.loads(window.read_text(encoding="utf-8"))
+            expired["expires_at"] = (now - timedelta(seconds=1)).isoformat()
+            window.write_text(json.dumps(expired), encoding="utf-8")
+            window.chmod(0o600)
+            record_payload = expired
+            with patch(
+                "runtime_release.application.read_private_json",
+                side_effect=lambda path, **_kwargs: (
+                    journal_payload if Path(path) == journal else record_payload
+                ),
+            ):
+                self.assertFalse(app._legacy_window_allowed(version, lock, journal))
+
     def _fixture(self, root: Path) -> tuple[Path, Path]:
         base = root / "registry"
         registry = base / "synthetic"
@@ -83,7 +277,7 @@ class RuntimeApplicationTests(unittest.TestCase):
                 "synthetic",
                 version,
                 adapter=adapter,
-                material_verifier=resolve_layout,
+                material_verifier=_layout_result,
             )
             status = app.execute({"command": "status"})
             self.assertEqual(status["version_root"], str(version))
@@ -98,6 +292,26 @@ class RuntimeApplicationTests(unittest.TestCase):
                 adapter=FakeActionAdapter(),
             )
 
+    def test_damaged_flat_root_does_not_fallback_to_nested_legacy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            registry, version = self._fixture(root)
+            nested = version / "deploy" / "p2-003"
+            nested.mkdir(parents=True)
+            (nested / "scripts").mkdir()
+
+            def broken_material(_root):
+                raise ReleaseError("MATERIAL_MANIFEST_INVALID")
+
+            with self.assertRaisesRegex(ReleaseError, "MATERIAL_MANIFEST_INVALID"):
+                RuntimeApplication(
+                    registry,
+                    "synthetic",
+                    version,
+                    adapter=FakeActionAdapter(),
+                    material_verifier=broken_material,
+                )
+
     def test_execute_rejects_unknown_command(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -107,7 +321,7 @@ class RuntimeApplicationTests(unittest.TestCase):
                 "synthetic",
                 version,
                 adapter=FakeActionAdapter(),
-                material_verifier=resolve_layout,
+                material_verifier=_layout_result,
             )
             with self.assertRaisesRegex(ReleaseError, "COMMAND_INVALID"):
                 app.execute({"command": "unknown"})
@@ -150,7 +364,7 @@ class RuntimeApplicationTests(unittest.TestCase):
                 "synthetic",
                 version,
                 adapter=adapter,
-                material_verifier=resolve_layout,
+                material_verifier=_layout_result,
             )
             app.store = SimpleNamespace(current=lambda: SimpleNamespace(revision="r1"))
             result = app.execute({"command": "pve restore-off"})
@@ -170,7 +384,7 @@ class RuntimeApplicationTests(unittest.TestCase):
                 version,
                 adapter=FakeActionAdapter(),
                 renderer=object(),
-                material_verifier=resolve_layout,
+                material_verifier=_layout_result,
             )
             source = SimpleNamespace(source_commit="a" * 40)
             revision = SimpleNamespace(revision="r2", source=source, role_values={})
@@ -204,7 +418,7 @@ class RuntimeApplicationTests(unittest.TestCase):
                 "synthetic",
                 version,
                 adapter=FakeActionAdapter(),
-                material_verifier=resolve_layout,
+                material_verifier=_layout_result,
             )
             second.store = SimpleNamespace(read_revision=lambda _revision: revision)
             with patch(
@@ -230,7 +444,7 @@ class RuntimeApplicationTests(unittest.TestCase):
                 version,
                 adapter=FakeActionAdapter(),
                 renderer=object(),
-                material_verifier=resolve_layout,
+                material_verifier=_layout_result,
             )
             source = SimpleNamespace(source_commit="a" * 40)
             revision = SimpleNamespace(revision="r2", source=source, role_values={})
@@ -278,7 +492,7 @@ class RuntimeApplicationTests(unittest.TestCase):
                 "synthetic",
                 version,
                 adapter=FakeActionAdapter(),
-                material_verifier=resolve_layout,
+                material_verifier=_layout_result,
             )
             second.store = SimpleNamespace(read_revision=lambda _revision: revision)
             resumed = second._publish_config_files(plan, "publish")
