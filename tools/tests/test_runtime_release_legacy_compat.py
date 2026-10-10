@@ -183,6 +183,22 @@ class GeneratedComposeApprovalTests(unittest.TestCase):
         with self.assertRaises(ReleaseError):
             verify_legacy_source(f.runtime_root, generated_compose=actual.get('generated_compose'))
 
+    def test_generated_approval_scope_must_match_request_and_static_source(self):
+        f = self.fixture
+        original = f._approval
+        for field, wrong in [('operation_id','22222222-2222-2222-2222-222222222222'),
+                             ('environment','unapproved'), ('project','other'),
+                             ('source_commit','a'*40), ('version_root',str(f.package.parent)),
+                             ('manifest_sha256','f'*64), ('relative_path','other.yml')]:
+            def invalid(field=field, wrong=wrong):
+                value = original()
+                value['generated_compose'][field] = wrong
+                return value
+            f._approval = invalid
+            f._write_approval()
+            with self.subTest(field=field), self.assertRaises(ReleaseError):
+                load_actual_binding(f.payload, f.layout, f.approval_root)
+
 
 @unittest.skipUnless(os.name == 'posix' and os.environ.get('REMOTEOPS_TEST_ISOLATED') == 'GOV-V2-04C'
                      and os.environ.get('REMOTEOPS_TEST_COMPOSE')
@@ -232,7 +248,7 @@ class FullDefaultCompatibilityLinuxTests(unittest.TestCase):
             original_write = legacy.atomic_write
             def crash_after_acceptance(path, data, **kwargs):
                 original_write(path, data, **kwargs)
-                if Path(path).name == 'legacy-acceptance.json':
+                if Path(path).name == interruption_target:
                     raise OSError('synthetic process interruption')
             with patch.object(legacy, 'atomic_write', side_effect=crash_after_acceptance):
                 self.assertEqual(main(args, stdout=out, stderr=err), 1)
@@ -253,9 +269,11 @@ class FullDefaultCompatibilityLinuxTests(unittest.TestCase):
             out.seek(0);out.truncate();out.write(resumed.stdout)
             err.seek(0);err.truncate();err.write(resumed.stderr)
             return resumed.returncode
-        default_actual.FullDefaultReaderLinuxTests()._run_full(
-            compatibility_structure=True, registration_runner=partial,
-            continuation=self._fresh_consumers)
+        for interruption_target in ('active-deployment.json', 'legacy-acceptance.json'):
+            with self.subTest(interruption_target=interruption_target):
+                default_actual.FullDefaultReaderLinuxTests()._run_full(
+                    compatibility_structure=True, registration_runner=partial,
+                    continuation=self._fresh_consumers)
 
     def test_default_register_rejects_unapproved_sources_and_role_drift(self):
         import test_runtime_release_default_actual as default_actual

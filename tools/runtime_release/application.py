@@ -891,6 +891,15 @@ class RuntimeApplication:
                 if legacy_root.name != 'p2-003':
                     legacy_root = legacy_root / 'deploy/p2-003'
                 legacy_layout = self._accepted_legacy_layout(legacy_root)
+                # The accepted actual Guac bind can live outside the control
+                # root. Only this fixed script may be projected, and only
+                # when actual, immutable 1ff and target bytes agree.
+                actual_entrypoint = _trusted_file(Path(draft.values['GUACAMOLE_ENTRYPOINT_HOST_PATH']))
+                original_entrypoint = _trusted_file(legacy_layout.script_root / 'guacamole-entrypoint.sh')
+                target_entrypoint = _trusted_file(self.version_root / 'scripts/guacamole-entrypoint.sh')
+                if not (read_ordinary(actual_entrypoint) == read_ordinary(original_entrypoint)
+                        == read_ordinary(target_entrypoint)):
+                    _fail('LEGACY_GUAC_ENTRYPOINT_DRIFT')
                 projection_source = replace(source, version_root=str(legacy_layout.runtime_root))
                 from .config import SECRET_BINDINGS
                 # Preserve physical Secret references across the root change.
@@ -1467,6 +1476,7 @@ class RuntimeApplication:
             "FE012_21_IMAGE_REVISION": str(version["source_commit"]),
             "GUACAMOLE_EXTENSION_JAR_HOST_PATH": str(root / version["jar"]["path"]),
             "GUACAMOLE_EXTENSION_JAR_SHA256": str(version["jar"]["sha256"]),
+            "GUACAMOLE_ENTRYPOINT_HOST_PATH": str(root / 'scripts/guacamole-entrypoint.sh'),
             "OFFLINE_IMAGE_DIR": "offline-images",
             'FE012_21_PACKAGE_PROVENANCE_FILE': str(root / 'offline-images/PACKAGE-PROVENANCE.txt'),
         }
