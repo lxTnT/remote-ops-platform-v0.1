@@ -1238,7 +1238,10 @@ class RuntimeApplication:
                 atomic_write(path, data, mode=0o600, expected=expected, replace=True)
             except ReleaseError:
                 try:
-                    if path.exists() and path.read_bytes() == data:
+                    if (
+                        path.exists()
+                        and read_ordinary(path, expected_uid=0, private=True) == data
+                    ):
                         metadata[key] = True
                         atomic_write(
                             metadata_path,
@@ -1246,7 +1249,7 @@ class RuntimeApplication:
                             mode=0o600,
                             replace=True,
                         )
-                except OSError:
+                except (OSError, ReleaseError):
                     pass
                 return False
             if not path.exists() or path.read_bytes() != data:

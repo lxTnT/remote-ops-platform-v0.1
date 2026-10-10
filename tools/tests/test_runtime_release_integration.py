@@ -20,6 +20,7 @@ for entry in (str(TOOLS), str(TESTS)):
 
 from runtime_release.application import RuntimeApplication  # noqa: E402
 from runtime_release import application as application_module  # noqa: E402
+from runtime_release import material as material_module  # noqa: E402
 from runtime_release.cli import main  # noqa: E402
 from runtime_release.config import (  # noqa: E402
     CurrentConfigStore,
@@ -112,37 +113,12 @@ class RuntimeReleaseIntegrationTests(unittest.TestCase):
         )
         target_compose.write_bytes(source_compose.read_bytes())
 
-        source_entries: list[tuple[Path, Path]] = []
-        for directory, prefix in (
-            (material.source_root / "deploy/p2-003/scripts", "deploy/p2-003/scripts"),
-            (material.source_root / "deploy/p2-003/nginx", "deploy/p2-003/nginx"),
-            (
-                material.source_root / "backend/alembic/versions",
-                "backend/alembic/versions",
-            ),
-            (
-                material.source_root / "gateway/alembic/versions",
-                "gateway/alembic/versions",
-            ),
-            (material.source_root / "tools/runtime_release", "tools/runtime_release"),
-        ):
-            for path in sorted(directory.rglob("*")):
-                if path.is_file():
-                    source_entries.append(
-                        (Path(prefix) / path.relative_to(directory), path)
-                    )
-        for name in (
-            "docker-compose.yml",
-            ".env.example",
-            "Dockerfile.app",
-            "Dockerfile.gateway",
-        ):
-            source_entries.append(
-                (
-                    Path("deploy/p2-003") / name,
-                    material.source_root / "deploy/p2-003" / name,
-                )
+        source_entries = [
+            (Path(relative), path)
+            for relative, path in material_module._source_consumed_paths(
+                material.source_root
             )
+        ]
         source_manifest = "".join(
             f"{sha256(path.read_bytes()).hexdigest()}  {relative.as_posix()}\n"
             for relative, path in sorted(source_entries)
