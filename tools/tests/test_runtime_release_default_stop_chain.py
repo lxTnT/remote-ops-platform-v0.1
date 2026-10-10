@@ -63,7 +63,9 @@ class DefaultStopChainLinuxTests(unittest.TestCase):
             engine._write_journal(context);runtime.before_action()
             disabled=adapter.disable(reason='MAINTENANCE_DISABLE',parent_lock=high,
                 journal_path=engine.journal_dir/(operation+'.json'))
-            self.assertEqual(disabled.status,'PASS',disabled.fields)
+            trace = root.parent.parent.parent / 'docker-trace.jsonl'
+            self.assertEqual(disabled.status,'PASS',{'fields':disabled.fields,
+                'last_process_calls':trace.read_text().splitlines()[-4:] if trace.exists() else []})
             self.assertEqual(disabled.fields['CODE'],'DISABLE_DRAIN_CONFIRMED')
             old=sample['objects']['proxmox-refresh-worker'];stopped=runtime._row(old['id'])
             self.assertEqual(container_identity(stopped),old)
