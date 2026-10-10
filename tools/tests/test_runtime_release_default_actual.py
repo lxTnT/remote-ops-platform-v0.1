@@ -653,6 +653,10 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                 observed.worker_state,
                 "RUNNING" if mode == "ON" else "NONE" if mode == "NONE" else "STOPPED",
             )
+            for role in ('backend','gateway'):
+                gate=subprocess.run([str(runtime_root/'scripts/fe012-21-contract-preflight.sh'),'SERVICE','--host-preflight'],
+                    env=probe._h_env(role),capture_output=True,text=True,timeout=90)
+                self.assertEqual(gate.returncode,0,gate.stdout+gate.stderr)
             sample = reader.sample(payload, layout)
             self.assertEqual(sample["values"]["APP_MYSQL_DATABASE"], actual_values["APP_MYSQL_DATABASE"])
             self.assertEqual(
