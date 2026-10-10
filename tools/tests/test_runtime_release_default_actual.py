@@ -440,6 +440,7 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
         mode: str = "ON",
         same: bool = False,
         failure: str | None = None,
+        continuation=None,
     ) -> None:
         with tempfile.TemporaryDirectory(prefix="remoteops-default-reader-") as name:
             root = Path(name)
@@ -555,11 +556,15 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                 canonical_bytes(
                     {
                         "compose": compose,
+                        "protocol_path": str(protocol_path),
                         "worker_id": ids["proxmox-refresh-worker"] or "",
                         "rows": rows,
                         "images": images,
                         "networks": networks,
                         "status": self._status_output(ids["proxmox-refresh-worker"], mode=mode),
+                        "inspect": self._inspect_outputs(mode),
+                        "apply": self._apply_outputs(mode),
+                        "settle": '{"mode":"SETTLED_ONLY","claim_lease_seconds":30}\n',
                         "guac": "guacamole_synthetic\tcolumns\n",
                     }
                 )
@@ -622,7 +627,7 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                     input_path.write_bytes(canonical_bytes(payload))
                 elif failure == "modewrong":
                     approval_path.chmod(0o644)
-                elif failure in {'source_swapped','paused','multiple','query_failed'}:
+                elif failure in {'source_swapped','paused','restarting','multiple','query_failed'}:
                     protocol=json.loads(protocol_path.read_bytes())
                     if failure=='source_swapped':
                         protocol['rows'][ids['api']]['Config']['Labels'].update({
@@ -630,6 +635,8 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                             'com.docker.compose.project.config_files':str(runtime_root/'docker-compose.yml')})
                     elif failure=='paused':
                         protocol['rows'][ids['api']]['State'].update(Status='paused',Paused=True)
+                    elif failure=='restarting':
+                        protocol['rows'][ids['api']]['State'].update(Status='restarting',Restarting=True)
                     elif failure=='multiple':
                         duplicate=copy.deepcopy(protocol['rows'][ids['proxmox-refresh-worker']])
                         duplicate['Id']='f'*64;protocol['rows'][duplicate['Id']]=duplicate
@@ -651,7 +658,8 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                 expected={'missing':'VERSION_ROOT_INVALID','source_changed':'LEGACY_ACTUAL_SOURCE_DRIFT',
                           'stale':'LEGACY_ACTUAL_APPROVAL_INVALID','modewrong':'UNSAFE_PRIVATE_MODE',
                           'source_swapped':'LEGACY_ACTUAL_CREATION_SOURCE_DRIFT',
-                          'paused':'LEGACY_OBJECT_STATE_INVALID','multiple':'LEGACY_OBJECT_IDENTITY_INVALID',
+                          'paused':'LEGACY_OBJECT_STATE_INVALID','restarting':'LEGACY_OBJECT_STATE_INVALID',
+                          'multiple':'LEGACY_OBJECT_IDENTITY_INVALID',
                           'query_failed':'LEGACY_EXTERNAL_READ_UNKNOWN'}
                 self.assertEqual(json.loads(err.getvalue())['code'],expected[failure])
                 self.assertFalse((registry / "synthetic" / "config" / "current.json").exists())
@@ -677,6 +685,7 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                     env=probe._h_env(role),capture_output=True,text=True,timeout=90)
                 self.assertEqual(gate.returncode,0,gate.stdout+gate.stderr)
             control_before=(runtime_root/'.env').read_bytes()
+            protected_before={path:sha256(path.read_bytes()) for path in (runtime_root/'scripts').glob('*') if path.is_file()}
             sample = reader.sample(payload, layout)
             self.assertEqual(sample["values"]["APP_MYSQL_DATABASE"], actual_values["APP_MYSQL_DATABASE"])
             self.assertEqual(
@@ -708,11 +717,16 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             owned=json.loads((registry/'synthetic/owner/current.json').read_bytes())
             self.assertEqual(bytes.fromhex(owned['raw_hex']),control_before)
             self.assertEqual((runtime_root/'.env').read_bytes(),control_before)
+            self.assertTrue(all(sha256(path.read_bytes())==digest for path,digest in protected_before.items()))
             self.assertEqual(sample['control_env_sha256'],sha256(control_before))
             self.assertEqual(len({binding['source'] for binding in json.loads(
                 (approval_root/f'{APPROVAL}.json').read_bytes())['roles'].values()}),2)
             print(json.dumps({'default_register':mode,'same':same,'roles':len(sample['objects']),
                 'control_bytes_preserved':True,'source_count':2,'collector_replaced':False}))
+            if continuation is not None:
+                continuation({'root':root,'package':package,'runtime_root':runtime_root,
+                    'registry':registry,'host_bin':host_bin,'protocol_path':protocol_path,
+                    'payload':payload,'sample':sample,'probe':probe,'ids':ids})
 
     def test_default_reader_sample_and_cli_register_on(self) -> None:
         self._run_full(mode="ON", same=False)
@@ -746,6 +760,9 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
 
     def test_default_register_rejects_paused_role(self) -> None:
         self._run_full(failure='paused')
+
+    def test_default_register_rejects_restarting_role(self) -> None:
+        self._run_full(failure='restarting')
 
     def test_default_register_rejects_multiple_worker_objects(self) -> None:
         self._run_full(failure='multiple')
@@ -840,7 +857,12 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             f"p=json.loads(open({str(protocol_path)!r},encoding='utf-8').read())\n"
             "if a[:1]==['compose']:\n"
             " if 'ps' in a: out(p['worker_id']); raise SystemExit(0)\n"
-            " if 'run' in a: out(p['status']); raise SystemExit(0)\n"
+            " if 'run' in a:\n"
+            "  if 'scheduler' in a: out(p['settle']); raise SystemExit(0)\n"
+            "  if 'status' in a: out(p['status']); raise SystemExit(0)\n"
+            "  if 'inspect' in a:\n"
+            "   mode=a[a.index('--mode')+1] if '--mode' in a else 'schema'; out(p['inspect'][mode]); raise SystemExit(0)\n"
+            "  action='enable' if 'enable' in a else 'disable' if 'disable' in a else 'status'; out(p['apply'].get(action,p['status'])); raise SystemExit(0)\n"
             " out(''); raise SystemExit(0)\n"
             "if a[:2]==['image','inspect']:\n"
             " image=a[-1]; item=p['images'][image]\n"
@@ -855,6 +877,14 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             " if 'id' in a and '-u' in a: out('0'); raise SystemExit(0)\n"
             " if any('exec mysql' in value for value in a): out(p['guac']); raise SystemExit(0)\n"
             " out(''); raise SystemExit(0)\n"
+            "if a[:1]==['stop']:\n"
+            " for cid in a[1:]:\n"
+            "  if cid.startswith('--'): continue\n"
+            "  if cid in p['rows']:\n"
+            "   p['rows'][cid]['State'].update(Status='exited',Running=False,Pid=0,ExitCode=0)\n"
+            "   for network in p['rows'][cid].get('NetworkSettings',{}).get('Networks',{}).values(): network.update(NetworkID='',IPAddress='',Gateway='',EndpointID='')\n"
+            " with open(p['protocol_path'],'w',encoding='utf-8') as stream: json.dump(p,stream)\n"
+            " raise SystemExit(0)\n"
             "if a[:1]==['ps']:\n"
             " if p.get('query_failed'): raise SystemExit(1)\n"
             " service=next((value.split('=',2)[2] for value in a if value.startswith('label=com.docker.compose.service=')),None)\n"
@@ -1021,6 +1051,24 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             "PENDING_DEADLINE_AGE_SECONDS: NONE", "LAST_CONTROL_RESULT: NONE",
             "LAST_CONTROL_REASON: NONE", "",
         ])
+
+    @staticmethod
+    def _inspect_outputs(mode: str) -> dict[str, str]:
+        enabled = mode == "ON"
+        fence = "CONFIRMED_TRUE" if enabled else "CONFIRMED_FALSE"
+        return {
+            "schema": "RESULT: PASS\nCODE: CONTROL_SCHEMA_OK\nFENCE_STATE: UNKNOWN\nDRAIN_STATE: NOT_ATTEMPTED\n",
+            "preflight": f"RESULT: PASS\nCODE: ACTIVATION_PREFLIGHT_OK\nFENCE_STATE: {fence}\nDRAIN_STATE: NOT_ATTEMPTED\n",
+            "fence": f"RESULT: PASS\nCODE: FENCE_READ_OK\nFENCE_STATE: {fence}\nDRAIN_STATE: NOT_ATTEMPTED\n",
+            "drain": "RESULT: PASS\nCODE: DRAIN_SNAPSHOT_OK\nFENCE_STATE: CONFIRMED_FALSE\nDRAIN_STATE: CONFIRMED\n",
+        }
+
+    @staticmethod
+    def _apply_outputs(mode: str) -> dict[str, str]:
+        return {
+            "disable": "RESULT: PASS\nCODE: CONTROL_CHANGED\nFENCE_STATE: CONFIRMED_FALSE\nDRAIN_STATE: NOT_ATTEMPTED\n",
+            "enable": "RESULT: PASS\nCODE: CONTROL_CHANGED\nFENCE_STATE: CONFIRMED_TRUE\nDRAIN_STATE: NOT_ATTEMPTED\n",
+        }
 
     @staticmethod
     def _reader_payload(package, runtime_root, actual_root, values, values_path, approval_root, host_bin, ids):
