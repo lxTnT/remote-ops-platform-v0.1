@@ -1018,7 +1018,12 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             "  out(item['Id'] if '{{.Id}}' in fmt else item['Config']['Labels'].get('org.opencontainers.image.revision',''))\n"
             " else: out(json.dumps([item]))\n"
             " raise SystemExit(0)\n"
-            "if a[:1]==['inspect']:\n out(json.dumps([p['rows'][a[1]]])); raise SystemExit(0)\n"
+            "if a[:1]==['inspect']:\n"
+            " row=p['rows'][a[-1]]\n"
+            " if '--format' in a:\n"
+            "  s=row['State'];labels=row['Config']['Labels'];out(json.dumps({'id':row['Id'],'image':row['Image'],'running':s['Running'],'paused':s['Paused'],'restarting':s['Restarting'],'pid':s['Pid'],'health':s.get('Health',{}).get('Status','none'),'project':labels['com.docker.compose.project'],'service':labels['com.docker.compose.service']}))\n"
+            " else: out(json.dumps([row]))\n"
+            " raise SystemExit(0)\n"
             "if a[:2]==['network','inspect']:\n out(json.dumps([p['networks'][a[2]]])); raise SystemExit(0)\n"
             "if a[:2]==['volume','inspect']:\n out(a[-1] if '--format' in a else json.dumps([{'Name':a[2]}])); raise SystemExit(0)\n"
             "if a[:1]==['exec']:\n"
@@ -1074,9 +1079,7 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                 return None, ["/opt/guacamole/bin/entrypoint.sh"]
             if role == "guacd":
                 return None, ["/opt/guacamole/bin/guacd"]
-            if role == "proxmox-refresh-worker":
-                return None, ["/usr/local/bin/proxmox-refresh-worker"]
-            if role in {"api", "sync-worker", "revoke-worker"}:
+            if role in {"api", "sync-worker", "revoke-worker", "proxmox-refresh-worker"}:
                 return None, ["/usr/local/bin/remote-ops-api"]
             if role in {"gateway", "gateway-worker"}:
                 return None, ["/usr/local/bin/remote-ops-gateway"]
@@ -1160,7 +1163,8 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                 "State": {"Status": status, "Running": running, "Pid": 12 if running else 0,
                           "Paused": False, "Restarting": False,
                           "StartedAt": "2026-10-11T00:00:00Z" if running else "0001-01-01T00:00:00Z",
-                          "ExitCode": 0, "OOMKilled": False, "Health": {"Status": "healthy" if running else ""}},
+                          "ExitCode": 0, "OOMKilled": False,
+                          "Health": {"Status": "healthy" if running else ""} if service.get('healthcheck') else {}},
                 "Mounts": mounts, "NetworkSettings": {"Networks": network_rows},
                 "HostConfig": {"PortBindings": ports},
             }

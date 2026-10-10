@@ -375,6 +375,33 @@ class FullDefaultCompatibilityLinuxTests(unittest.TestCase):
             host_path=(str(facts['host_bin']), '/usr/local/bin', '/usr/bin'))
         checked = target_adapter.validate_deployment(plan, 'before')
         self.assertEqual(checked.status, 'PASS', checked)
+        import test_runtime_release_default_actual as default_actual
+        from runtime_release.config import parse_env
+        rows, images, networks, ids = default_actual.FullDefaultReaderLinuxTests._external_objects(
+            runtime.rendered(), target, parse_env((target/'.env').read_text()), target,
+            compatibility_structure=True)
+        changed_rows = {}
+        for row in rows.values():
+            row['Id'] = '9' + row['Id'][1:]
+            row['Config']['Labels']['org.opencontainers.image.revision'] = plan.source_commit
+            changed_rows[row['Id']] = row
+        for image in images.values():
+            image['Config']['Labels']['org.opencontainers.image.revision'] = plan.source_commit
+        protocol.update(rows=changed_rows, images=images, networks=networks)
+        facts['protocol_path'].write_bytes(canonical_bytes(protocol))
+        for role in facts['sample']['objects']:
+            self.assertIn(runtime._service(role)['Id'], changed_rows)
+        after = target_adapter.validate_deployment(plan, 'after')
+        self.assertEqual(after.status, 'PASS', after)
+        protocol = json.loads(facts['protocol_path'].read_bytes())
+        frontend = next(row for row in protocol['rows'].values()
+                        if row['Config']['Labels']['com.docker.compose.service'] == 'frontend')
+        frontend['Config']['Cmd'].append('--unapproved')
+        facts['protocol_path'].write_bytes(canonical_bytes(protocol))
+        with self.assertRaisesRegex(ReleaseError, 'LEGACY_OBJECT_CONFIG_INVALID'):
+            runtime._service('frontend')
+        self.assertEqual(target_adapter.validate_deployment(plan, 'after').code,
+                         'DEPLOY_OBJECT_CONFIG_UNVERIFIED')
 
 
 if __name__ == '__main__':
