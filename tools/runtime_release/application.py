@@ -877,6 +877,7 @@ class RuntimeApplication:
                 material.version_record, self.version_root
             )
             projection_source = source
+            reference_fields = {}
             if source.source_commit == LEGACY_SOURCE_COMMIT:
                 # Registration keeps the immutable package identity. Compose
                 # relative binds were actually resolved under deploy/p2-003;
@@ -886,14 +887,23 @@ class RuntimeApplication:
                     legacy_root = legacy_root / 'deploy/p2-003'
                 legacy_layout = self._accepted_legacy_layout(legacy_root)
                 projection_source = replace(source, version_root=str(legacy_layout.runtime_root))
+                from .config import SECRET_BINDINGS
+                # Preserve physical Secret references across the root change.
+                # A relative old reference denotes the verified legacy runtime
+                # directory; retaining its spelling at the new root changes it.
+                for binding in SECRET_BINDINGS:
+                    value=draft.values.get(binding.source_key)
+                    if isinstance(value,str) and value and not os.path.isabs(value):
+                        reference_fields[binding.source_key]=os.path.normpath(
+                            os.path.join(str(legacy_layout.runtime_root),value))
             planned_roles = project_generated_material_role_expectations(
                 draft.role_values, base_values=draft.values,
-                target_values={**draft.values, **generated},
+                target_values={**draft.values, **reference_fields, **generated},
                 base_source=projection_source, target_source=target_source,
             )
             draft = replace(
                 draft,
-                values={**draft.values, **generated},
+                values={**draft.values, **reference_fields, **generated},
                 field_sources={
                     **draft.field_sources,
                     **{key: "version" for key in generated},
