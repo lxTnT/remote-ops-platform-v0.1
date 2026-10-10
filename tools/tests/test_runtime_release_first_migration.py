@@ -234,9 +234,13 @@ class FiniteStageTests(unittest.TestCase):
         self.trace = []
         self.hold = None
         self.bad_gate = False
+        self.expired_window = False
         parent = self
         objects = {role: {'id': format(index + 1, '064x')} for index, role in enumerate(legacy.MIGRATION_ROLES)}
         class External:
+            def before_action(self):
+                if parent.expired_window:
+                    raise ReleaseError('LEGACY_WINDOW_INVALID')
             def admit(self, plan):
                 parent.trace.append('admitted')
                 return {'objects': objects, 'guac_schema_sha256': 'e'*64}
@@ -359,3 +363,28 @@ class FiniteStageTests(unittest.TestCase):
         self.assertEqual(self.engine.resume(self.plan.operation_id).status, 'COMPLETE')
         self.assertEqual(self.trace.count('data-recreated'), 1)
         self.assertEqual(self.old.calls.count('disable'), 1)
+
+    def test_unissued_effect_after_intent_interruption_can_continue_same_uuid(self):
+        write = self.engine._write_journal
+        interrupted = {'once':False}
+        def stop_after_intent(context):
+            write(context)
+            if (not interrupted['once'] and context.get('migration_effects', {}).get('disable', {}).get('state') == 'NOT_ISSUED'):
+                interrupted['once']=True
+                raise ReleaseError('TEST_INTENT_INTERRUPTED')
+        with patch.object(self.engine,'_write_journal',side_effect=stop_after_intent):
+            result=self.engine.apply(self.plan)
+        self.assertEqual(result.status,'UNKNOWN')
+        self.assertNotIn('disable',self.old.calls)
+        self.assertEqual(self.engine.resume(self.plan.operation_id).status,'COMPLETE')
+        self.assertEqual(self.old.calls.count('disable'),1)
+
+    def test_expired_window_keeps_effect_not_issued_and_maintenance_pending(self):
+        self.expired_window=True
+        result=self.engine.apply(self.plan)
+        self.assertEqual(result.status,'UNKNOWN')
+        self.assertNotIn('disable',self.old.calls)
+        journal=json.loads(Path(result.journal_path).read_bytes())
+        self.assertEqual(journal['migration_effects']['disable']['state'],'NOT_ISSUED')
+        self.expired_window=False
+        self.assertEqual(self.engine.resume(self.plan.operation_id).status,'COMPLETE')

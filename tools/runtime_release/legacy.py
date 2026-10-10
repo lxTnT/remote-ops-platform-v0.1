@@ -623,7 +623,7 @@ class FirstMigration:
         context.update(migration_phase=phase, phase=phase, status='IN_PROGRESS', detail='')
         self.engine._write_journal(context)
 
-    def _effect(self, context, high, name, intent, action, confirm):
+    def _effect(self, context, high, name, intent, action, confirm, before_action=None):
         effects = context.setdefault('migration_effects', {})
         effect = effects.get(name)
         if effect is None:
@@ -635,6 +635,9 @@ class FirstMigration:
         if effect['state'] == 'CONFIRMED':
             return effect['receipt']
         if effect['state'] == 'NOT_ISSUED':
+            if before_action is not None:
+                high.assert_valid()
+                before_action()
             effect['state'] = 'ISSUED'
             self.engine._write_journal(context)
             high.assert_valid()
@@ -682,7 +685,7 @@ class FirstMigration:
             if phase == 'ADMITTED':
                 self._effect(context, high, 'disable', context['original_observation'],
                     lambda: engine._control_call('disable', high, engine._journal_path(plan.operation_id)),
-                    lambda intent: external.confirm_control(False))
+                    lambda intent: external.confirm_control(False), getattr(external, 'before_action', None))
                 self._stage(context, 'OLD_DRAINED')
                 phase = 'OLD_DRAINED'
             if phase == 'OLD_DRAINED':
@@ -690,10 +693,12 @@ class FirstMigration:
                 def stop():
                     with high.control(engine.control_lock_path):
                         return external.stop_writers(intent)
-                self._effect(context, high, 'stop-writers', intent, stop, external.confirm_stopped)
+                self._effect(context, high, 'stop-writers', intent, stop, external.confirm_stopped,
+                             getattr(external, 'before_action', None))
                 self._stage(context, 'WRITERS_STOPPED')
                 phase = 'WRITERS_STOPPED'
             if phase == 'WRITERS_STOPPED':
+                external.assert_writers_stopped(context['migration_baseline'])
                 intent = {'objects': {role: context['migration_baseline']['objects'][role] for role in DATA_ROLES},
                           'version_root': plan.version_root, 'source_commit': plan.source_commit,
                           'env_sha256': plan.metadata['target_env_sha256'],
@@ -701,7 +706,8 @@ class FirstMigration:
                 def recreate():
                     with high.control(engine.control_lock_path):
                         return external.recreate_data(plan, intent)
-                data = self._effect(context, high, 'recreate-data', intent, recreate, external.confirm_data)
+                data = self._effect(context, high, 'recreate-data', intent, recreate, external.confirm_data,
+                                    getattr(external, 'before_action', None))
                 baseline_databases = context['migration_baseline'].get('databases')
                 if baseline_databases is not None and data.get('databases') != baseline_databases:
                     fail('LEGACY_DATABASE_IDENTITY_CHANGED')
@@ -738,7 +744,8 @@ class FirstMigration:
                 def start():
                     with high.control(engine.control_lock_path):
                         return engine.adapter.up(WRITERS, root=Path(plan.version_root), project=plan.project)
-                self._effect(context, high, 'start-writers', intent, start, external.confirm_writers)
+                self._effect(context, high, 'start-writers', intent, start, external.confirm_writers,
+                             getattr(external, 'before_action', None))
                 self._stage(context, 'SERVICES_SWITCHED')
                 phase = 'SERVICES_SWITCHED'
             if phase in {'SERVICES_SWITCHED', 'TARGET_VERIFIED', 'ACTIVE_SELECTED', 'FEATURES_RESTORED'}:
@@ -771,7 +778,7 @@ class FirstMigration:
                     self._effect(context, high, 'enable', {'root': plan.version_root, 'source': plan.source_commit,
                         'revision': plan.target_revision},
                         lambda: engine._control_call('enable', high, engine._journal_path(plan.operation_id)),
-                        lambda intent: external.confirm_control(True))
+                        lambda intent: external.confirm_control(True), getattr(external, 'before_action', None))
                 elif external.confirm_control(False) is None:
                     fail('CONTROL_OFF_STATE_CHANGED')
                 context['external_effects_confirmed'] = True
@@ -780,7 +787,7 @@ class FirstMigration:
             if phase == 'FEATURES_RESTORED':
                 if engine._complete_effects(context, plan):
                     engine._publish_revision(context, allow_retry=True)
-        except (ReleaseError, OSError, ValueError, KeyError, TypeError) as exc:
+        except (ReleaseError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
             engine._unknown(context, exc.code if isinstance(exc, ReleaseError) else 'LEGACY_MIGRATION_UNKNOWN')
 
 
@@ -801,6 +808,14 @@ class MigrationRuntime:
                 read_ordinary(self.root / 'docker-compose.yml', private=True).decode('utf-8'),
                 self.values, project_directory=str(self.root))
         return self._rendered
+
+    def before_action(self):
+        plan = self.plan
+        window = read_private_json(self.registry / 'legacy-maintenance-window.json')
+        validate_window(window, environment=plan.environment, operation_id=plan.operation_id,
+                        project=plan.project, root=plan.metadata['previous_version_root'])
+        if window.get('target_source_commit') != plan.source_commit or window.get('target_version_root') != plan.version_root:
+            fail('LEGACY_WINDOW_INVALID')
 
     def admit(self, plan):
         from .material import verify_release

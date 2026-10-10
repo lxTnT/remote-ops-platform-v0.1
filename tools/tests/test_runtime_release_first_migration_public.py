@@ -186,7 +186,17 @@ class FirstMigrationPublicTests(unittest.TestCase):
         self.command('config','import','--snapshot',str(self.snapshot),'--revision','prepared')
         self.command('config','prepare','--target-revision','prepared')
         self.plan_file = self.root / 'plan.json'
-        self.command('deploy','plan','--profile','legacy-migrate','--target-revision','prepared','--output',str(self.plan_file))
+        static_before = {path.relative_to(self.target).as_posix(): (sha256(path.read_bytes()),legacy.file_identity(path))
+                         for path in self.target.rglob('*') if path.is_file()}
+        installed = subprocess.run([str(self.target/'scripts/remoteops'), '--registry-root',str(self.registry),
+            '--environment','synthetic','--version-directory',str(self.target), 'deploy','plan',
+            '--profile','legacy-migrate','--target-revision','prepared','--output',str(self.plan_file)],
+            capture_output=True,timeout=30,env={'HOME':str(self.root),'PYTHONDONTWRITEBYTECODE':'1'})
+        self.assertEqual(installed.returncode,0,installed.stdout.decode()+installed.stderr.decode())
+        self.assertEqual(json.loads(installed.stdout)['status'],'PLANNED')
+        static_after = {path.relative_to(self.target).as_posix(): (sha256(path.read_bytes()),legacy.file_identity(path))
+                        for path in self.target.rglob('*') if path.is_file()}
+        self.assertEqual(static_after,static_before)
         self.original_plan = self.plan_file.read_bytes()
         self.original_configured = (self.target / 'config/CONFIGURED.json').read_bytes()
 
@@ -316,7 +326,7 @@ class FirstMigrationPublicTests(unittest.TestCase):
             return write(path,*args,**kwargs)
         with patch('runtime_release.application.atomic_write',side_effect=fail_owner):
             pending=self.command('deploy','apply','--plan',str(self.plan_file))
-        self.assertEqual(pending['status'],'UNKNOWN')
+        self.assertEqual(pending['status'],'FINALIZATION_PENDING')
         counts=(self.old_adapter.calls.count('disable'),self.old_adapter.calls.count('up'),self.new_adapter.calls.count('enable'))
         resumed=self.command('deploy','resume','--operation-id',pending['operation_id'])
         self.assertEqual(resumed['status'],'COMPLETE',self.gate_results)
