@@ -572,6 +572,15 @@ class ConfigTests(unittest.TestCase):
             capability_resolver=Resolver(value=False),
         )
         self.assertEqual(result.role_values["api"].database_client.database, "app_actual")
+        services["api"]["secrets"].append("api_tls_cert")
+        with self.assertRaisesRegex(ReleaseError, "CONFIG_ROLE_REFERENCE_UNEXPRESSED"):
+            build_compose_render(
+                "services: {}\n",
+                draft,
+                renderer=FakeComposeAdapter(rendered),
+                capability_resolver=Resolver(value=False),
+            )
+        services["api"]["secrets"].pop()
         approved_values = dict(draft.values)
         approved_values["APP_MYSQL_DATABASE"] = "app_next"
         approved_roles = render_role_expectations(

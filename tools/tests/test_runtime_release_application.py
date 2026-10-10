@@ -392,7 +392,8 @@ class RuntimeApplicationTests(unittest.TestCase):
                 material_verifier=_layout_result,
             )
             source = SimpleNamespace(source_commit="a" * 40)
-            revision = SimpleNamespace(revision="r2", source=source, role_values={}, values={})
+            from test_runtime_release_config import actual_values
+            revision = SimpleNamespace(revision="r2", source=source, role_values={}, values=actual_values())
             app.store = SimpleNamespace(read_revision=lambda _revision: revision)
             plan = OperationPlan(
                 operation_id="11111111-1111-1111-1111-111111111111",
@@ -452,7 +453,8 @@ class RuntimeApplicationTests(unittest.TestCase):
                 material_verifier=_layout_result,
             )
             source = SimpleNamespace(source_commit="a" * 40)
-            revision = SimpleNamespace(revision="r2", source=source, role_values={}, values={})
+            from test_runtime_release_config import actual_values
+            revision = SimpleNamespace(revision="r2", source=source, role_values={}, values=actual_values())
             app.store = SimpleNamespace(read_revision=lambda _revision: revision)
             plan = OperationPlan(
                 operation_id="22222222-2222-2222-2222-222222222222",

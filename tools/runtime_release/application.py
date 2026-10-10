@@ -325,7 +325,7 @@ class RuntimeApplication:
             configured_project = environment
             if (self.version_root / '.env').is_file():
                 configured_project = parse_env(read_ordinary(self.version_root / '.env', private=True).decode('utf-8'),
-                                               schema=DEFAULT_SCHEMA)['COMPOSE_PROJECT_NAME']
+                                               schema=None, allow_unknown=True)['COMPOSE_PROJECT_NAME']
             self._init_runtime(adapter, project=configured_project)
         else:
             self.engine = OperationEngine(
@@ -1991,6 +1991,7 @@ class RuntimeApplication:
                 return ActionOutcome('UNKNOWN', 'CONTROL_COMPLETION_UNVERIFIED')
             owner = self.registry_root / 'owner'
             owner.mkdir(mode=0o700, exist_ok=True)
+            _trusted_directory(owner)
             payload = {'key': CONTROLLED_CAPABILITY_KEY, 'value': capability == 'true', 'raw_hex': raw.hex(),
                        'raw_sha256': sha256(raw), 'version_root': revision.source.version_root,
                        'source_commit': revision.source.source_commit, 'config_revision': current.revision,

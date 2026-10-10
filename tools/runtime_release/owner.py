@@ -24,6 +24,7 @@ from .core import (
     ReleaseError,
     atomic_write as _core_atomic_write,
     read_private_json,
+    read_ordinary,
     sha256 as _core_sha256,
 )
 from .config import CONTROLLED_CAPABILITY_KEY
@@ -108,9 +109,9 @@ def _read_file(path: Path) -> tuple[bytes, os.stat_result]:
     ):
         _raise("CONTROL_ENV_CHANGED", "controlled environment file is not root-private")
     try:
-        raw = path.read_bytes()
+        raw = read_ordinary(path, expected_uid=0, private=True)
         after = os.lstat(path)
-    except OSError as exc:
+    except (OSError, ReleaseError) as exc:
         _raise("CONTROL_ENV_CHANGED", "controlled environment file cannot be read")
         raise AssertionError from exc
     before_signature = (
@@ -1594,7 +1595,10 @@ def _read_trusted_private_json(path: Path) -> Any:
                 not stat.S_ISDIR(info.st_mode)
                 or stat.S_ISLNK(info.st_mode)
                 or info.st_uid != 0
-                or (stat.S_IMODE(info.st_mode) & 0o022 and not stat.S_ISVTX(info.st_mode))
+                or (
+                    stat.S_IMODE(info.st_mode) & 0o022
+                    and not (stat.S_IMODE(info.st_mode) & stat.S_ISVTX)
+                )
             ):
                 raise ReleaseError("UNSAFE_FILE")
     return read_private_json(path, expected_uid=0)

@@ -1740,11 +1740,17 @@ def _iter_secret_names(value: Any) -> Iterable[str]:
             yield str(name)
 
 
+def _default_secret_target(compose_name: str) -> str:
+    # Compose's service-secret target is the filename under /run/secrets;
+    # short syntax defaults that filename to the source name.
+    return compose_name
+
+
 def _iter_secret_specs(value: Any) -> Iterable[tuple[str, str | None]]:
     if isinstance(value, list):
         for item in value:
             if isinstance(item, str):
-                yield item, None
+                yield item, _default_secret_target(item)
             elif isinstance(item, Mapping) and isinstance(item.get("source"), str):
                 target = item.get("target")
                 yield item["source"], str(target) if target is not None else None
@@ -2011,20 +2017,25 @@ def _validate_role_render_projection(
             for source, target in _iter_secret_specs(service.get("secrets", []))
         }
         expected_secrets = {item.compose_name for item in snapshot.secret_refs}
-        if not expected_secrets <= set(service_secrets):
+        if set(service_secrets) != expected_secrets:
+            raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+        if not set(service_secrets) <= set(snapshot.allowed_secrets):
             raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
         for secret in snapshot.secret_refs:
-            if secret.target and service_secrets.get(secret.compose_name) not in {
-                None,
-                secret.target,
-            }:
+            expected_target = secret.target or _default_secret_target(secret.compose_name)
+            actual_target = service_secrets.get(secret.compose_name)
+            if actual_target is None or actual_target != expected_target:
                 raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
         raw_environment = service.get("environment", {})
         if isinstance(raw_environment, list):
+            if any(
+                not isinstance(item, str) or "=" not in item
+                for item in raw_environment
+            ):
+                raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
             environment = {
                 item.split("=", 1)[0]: item.split("=", 1)[1]
                 for item in raw_environment
-                if isinstance(item, str) and "=" in item
             }
         elif isinstance(raw_environment, Mapping):
             environment = {
@@ -2032,6 +2043,8 @@ def _validate_role_render_projection(
             }
         else:
             environment = {}
+        if set(environment) != set(snapshot.environment):
+            raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
         for key, expected in snapshot.environment.items():
             if key not in environment:
                 raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
@@ -2040,7 +2053,9 @@ def _validate_role_render_projection(
             # through the validated resolver, so role evidence recorded at
             # import time may legitimately differ from this target value.
             if key == CONTROLLED_CAPABILITY_KEY and env_values is not None:
-                expected = env_values.get(key, expected)
+                if key not in env_values:
+                    raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+                expected = env_values[key]
             actual_value = decode_compose_serialized_value(environment[key])
             spec = DEFAULT_SCHEMA.field(key)
             if spec is not None and spec.value_type == "json":

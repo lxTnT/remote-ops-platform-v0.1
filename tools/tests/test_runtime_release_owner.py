@@ -23,6 +23,7 @@ from runtime_release.owner import (  # noqa: E402
     OwnedCapabilitySnapshot,
     OwnerController,
     SourceVerification,
+    _read_trusted_private_json,
     load_owned_snapshot,
 )
 from runtime_release.locks import HeldLock, HighMutex  # noqa: E402
@@ -623,6 +624,26 @@ class OwnerControllerTests(unittest.TestCase):
             }
             with self.assertRaisesRegex(Exception, "CONTROL_STATE_UNKNOWN"):
                 controller.restore(payload, final_state="off")
+
+    @unittest.skipUnless(os.name == "posix", "trusted journal parent chain is POSIX-only")
+    def test_trusted_journal_allows_sticky_tmp_but_rejects_writable_parent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trusted = root / "journal.json"
+            trusted.write_text(json.dumps({"operation_id": "synthetic"}))
+            trusted.chmod(0o600)
+            self.assertEqual(
+                _read_trusted_private_json(trusted)["operation_id"], "synthetic"
+            )
+
+            untrusted_dir = root / "untrusted"
+            untrusted_dir.mkdir(mode=0o777)
+            untrusted_dir.chmod(0o777)
+            untrusted = untrusted_dir / "journal.json"
+            untrusted.write_text(json.dumps({"operation_id": "synthetic"}))
+            untrusted.chmod(0o600)
+            with self.assertRaisesRegex(Exception, "UNSAFE_FILE"):
+                _read_trusted_private_json(untrusted)
 
     @unittest.skipUnless(os.name == "posix", "root-owned private snapshot gate is POSIX-only")
     def test_snapshot_loader_requires_root_owned_private_provenance_record(self):
