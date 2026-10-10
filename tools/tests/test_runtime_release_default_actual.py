@@ -484,6 +484,21 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                 exclude_generated_compose=compatibility_structure,
             )
             if compatibility_structure:
+                # The deployed generated file adds this finite consumer key;
+                # keep original tracked 1ff static/script bytes unchanged.
+                compose_path = runtime_root / 'docker-compose.yml'
+                lines = compose_path.read_text().splitlines(keepends=True)
+                role = None
+                result = []
+                for line in lines:
+                    if line.startswith('  ') and not line.startswith('   ') and line.rstrip().endswith(':'):
+                        role = line.strip()[:-1]
+                    result.append(line)
+                    if line.strip() == 'environment:' and role in {
+                        'api','gateway','gateway-worker','proxmox-refresh-worker','revoke-worker','sync-worker'}:
+                        result.append('      FE012_21_PREFLIGHT_MODE: SERVICE\n')
+                compose_path.write_text(''.join(result))
+            if compatibility_structure:
                 manifest_lines = (package / "MANIFEST-SHA256.txt").read_text(
                     encoding="ascii"
                 ).splitlines()

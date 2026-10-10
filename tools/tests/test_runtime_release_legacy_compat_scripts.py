@@ -158,6 +158,19 @@ class LegacyScriptArgvTests(unittest.TestCase):
             ):
                 legacy_script_argv(self.script, argument)
 
+    def test_replaced_interpreter_bytes_rejected_after_adapter_binding(self) -> None:
+        from runtime_release import application
+        adapter = self._adapter()
+        replacement = self.root / 'replacement-bash'
+        replacement.write_bytes(b'#!/bin/sh\nexit 0\n')
+        replacement.chmod(0o700)
+        trusted = application._trusted_file
+        def swap(path, **kwargs):
+            return replacement if Path(path) == Path('/usr/bin/bash') else trusted(path, **kwargs)
+        with patch.object(application, '_trusted_file', side_effect=swap):
+            with self.assertRaisesRegex(ReleaseError, 'LEGACY_BASH_DRIFT'):
+                adapter._control_argv('status', 'STATUS')
+
     def test_expected_digest_binds_the_original_script_bytes(self) -> None:
         digest = hashlib.sha256(self.script.read_bytes()).hexdigest()
         self.assertEqual(legacy_script_argv(self.script, "status", expected_sha256=digest)[0], "/usr/bin/bash")

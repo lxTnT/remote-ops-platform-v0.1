@@ -589,7 +589,9 @@ class LegacyRuntimeReader:
             fail('LEGACY_MANIFEST_INVALID')
         for role in ('backend','gateway'):
             from .operations import legacy_script_argv
-            gate = self.run(legacy_script_argv(h,'SERVICE','--host-preflight'), timeout=90, env=adapter._h_env(role))
+            gate = self.run(legacy_script_argv(h,'SERVICE','--host-preflight',
+                expected_sha256=required_line.split('  ', 1)[0],
+                expected_bash_sha256=adapter._legacy_bash_digest), timeout=90, env=adapter._h_env(role))
             if ('FE012_21_PREFLIGHT=PASS MODE=SERVICE SCOPE=HOST_SCHEMA ROLE='+role).encode() not in gate.splitlines():
                 fail('LEGACY_ORIGINAL_GATE_UNVERIFIED')
         if read_ordinary(layout.runtime_root/'.env',private=True)!=control_raw:

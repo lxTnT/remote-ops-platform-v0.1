@@ -593,13 +593,17 @@ class SubprocessActionAdapter:
                 'FE012_21_HOST_ROLE': role}
 
 
-def legacy_script_argv(script: Path, *arguments: str, expected_sha256: str | None = None) -> list[str]:
+def legacy_script_argv(script: Path, *arguments: str, expected_sha256: str | None = None,
+                       expected_bash_sha256: str | None = None) -> list[str]:
     """Fixed ordinary bash reads trusted legacy scripts without chmod/eval."""
     from .application import _trusted_file
     import hashlib
     interpreter = _trusted_file(Path('/usr/bin/bash'), code='LEGACY_BASH_UNTRUSTED')
     if not interpreter.stat().st_mode & 0o111:
         _raise('LEGACY_BASH_UNTRUSTED')
+    if (expected_bash_sha256 is not None
+            and hashlib.sha256(read_ordinary(interpreter)).hexdigest() != expected_bash_sha256):
+        _raise('LEGACY_BASH_DRIFT')
     script = _trusted_file(Path(script), code='LEGACY_SCRIPT_UNTRUSTED')
     raw = read_ordinary(script)
     if expected_sha256 is not None and hashlib.sha256(raw).hexdigest() != expected_sha256:
@@ -644,6 +648,8 @@ class LegacySubprocessActionAdapter(SubprocessActionAdapter):
         self.worker_projection = worker_projection or self._docker_worker_projection
         self.maintenance_window_validator = maintenance_window_validator
         from .application import _trusted_file
+        self._legacy_bash_digest = __import__('hashlib').sha256(read_ordinary(
+            _trusted_file(Path('/usr/bin/bash'), code='LEGACY_BASH_UNTRUSTED'))).hexdigest()
         self._legacy_script_digest = (
             __import__('hashlib').sha256(read_ordinary(_trusted_file(self.control_script))).hexdigest()
             if self.control_script.is_file() else None
@@ -653,7 +659,8 @@ class LegacySubprocessActionAdapter(SubprocessActionAdapter):
         if action not in {'status', 'disable', 'enable'}:
             _raise('CONTROL_ACTION_INVALID')
         return legacy_script_argv(self.control_script, action, *([] if action == 'status' else ['--reason', reason]),
-                                  expected_sha256=self._legacy_script_digest)
+                                  expected_sha256=self._legacy_script_digest,
+                                  expected_bash_sha256=self._legacy_bash_digest)
 
     def _legacy_mutation_allowed(
         self, parent_lock: HeldLock, journal_path: Path
