@@ -769,7 +769,7 @@ class LegacySubprocessActionAdapter(SubprocessActionAdapter):
                     and state.get('Health',{}).get('Status')=='healthy'):return 'RUNNING'
             if (state.get('Status') in {'created','exited'} and state.get('Running') is False
                     and type(state.get('Pid')) is int and state['Pid']==0):return 'STOPPED'
-        except (OSError,ValueError,KeyError,TypeError,subprocess.TimeoutExpired):
+        except (OSError,ValueError,KeyError,TypeError,IndexError,AttributeError,subprocess.TimeoutExpired):
             return None
         return None
 

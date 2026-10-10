@@ -78,6 +78,8 @@ class DefaultStateTests(unittest.TestCase):
             lambda value:value['Config']['Labels'].update({'com.docker.compose.service':'api'}),
             lambda value:value['Config'].update(Cmd=['sh','-c','sleep 10']),
             lambda value:value['Config'].update(Env=[]),
+            lambda value:value['Config'].update(Env=['APP_PROXMOX_BACKGROUND_REFRESH_ENABLED']),
+            lambda value:value.update(State=[]),
             lambda value:value['Config'].update(Env=['APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=true',
                                                    'APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=false']))
         for change in changes:
