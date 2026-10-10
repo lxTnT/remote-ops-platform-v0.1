@@ -281,6 +281,16 @@ class FiniteStageTests(unittest.TestCase):
         def resolver(plan, context, high):
             high.assert_valid()
             self.trace.append('config-resolved')
+            revision=self.engine.revision_store.read_revision(plan.target_revision)
+            context['derivation']={'status':'PUBLISHED','prepared_revision':plan.target_revision,
+                'target_revision':plan.target_revision,'plan_sha256':sha256(canonical_bytes(plan.as_dict())),
+                'revision_fingerprint':revision.fingerprint,
+                'locations':{role:{'cid':format(index+1,'064x'),'network_id':'c'*64,
+                    'network':'synthetic','host':'127.0.0.1','port':3306} for index,role in enumerate(legacy.HOST_FIELDS)},
+                'env_sha256':plan.metadata['target_env_sha256'],'compose_sha256':plan.metadata['target_compose_sha256'],
+                'files':{name:{'target_identity':legacy.file_identity(self.root/'target'/name),
+                    'target_sha256':sha256((self.root/'target'/name).read_bytes())} for name in ('.env','docker-compose.yml')}}
+            self.engine._write_journal(context)
         self.engine = OperationEngine(root=self.root / 'target', environment='synthetic', project='synthetic',
             adapter=self.old, journal_dir=self.root / 'registry/journal',
             high_lock_path=self.root / 'high.lock', control_lock_path=self.root / 'low.lock',
@@ -307,6 +317,13 @@ class FiniteStageTests(unittest.TestCase):
         store.bootstrap(old)
         store._write_immutable_revision(target)
         self.engine.revision_store = self.engine.active_store = store
+        target_root=self.root/'target'
+        target_root.mkdir(mode=0o700,exist_ok=True)
+        (target_root/'.env').write_bytes(actual_env_text().encode());(target_root/'.env').chmod(0o600)
+        (target_root/'docker-compose.yml').write_bytes(b'services: {}\n');(target_root/'docker-compose.yml').chmod(0o600)
+        self.plan=replace(self.plan,metadata={**self.plan.metadata,
+            'target_env_sha256':sha256((target_root/'.env').read_bytes()),
+            'target_compose_sha256':sha256((target_root/'docker-compose.yml').read_bytes())})
 
     def test_gate_order_on_and_off_and_original_intent(self):
         for original_on in (True, False):

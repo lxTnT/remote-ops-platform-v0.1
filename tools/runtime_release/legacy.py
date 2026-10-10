@@ -606,6 +606,27 @@ def resolve_config(app, plan, context, high):
     return effective_plan(context, app.store)
 
 
+def assert_migration_files(context, plan, *, before_control=False):
+    receipt = context.get('derivation')
+    if receipt is None or receipt.get('status') != 'PUBLISHED':
+        fail('LEGACY_EFFECTIVE_TARGET_INVALID')
+    for name, expected in receipt['files'].items():
+        path = Path(plan.version_root) / name
+        if sha256(read_ordinary(path, private=True)) != expected['target_sha256']:
+            fail('LEGACY_DERIVATION_EXTERNAL_DRIFT')
+        identity = expected['target_identity']
+        enable = context.get('migration_effects', {}).get('enable', {})
+        if name == '.env' and enable.get('state') == 'CONFIRMED':
+            identity = enable.get('receipt', {}).get('env_identity', identity)
+        # An issued UNKNOWN original enable may have atomically persisted the
+        # same true bytes. Its same-object control readback pins that inode;
+        # no mutation is replayed to obtain the proof.
+        if name == '.env' and not before_control and enable.get('state') in {'ISSUED', 'UNKNOWN'}:
+            continue
+        if file_identity(path) != identity:
+            fail('LEGACY_DERIVATION_EXTERNAL_DRIFT')
+
+
 class FirstMigration:
     """Fixed stages. Each external mutation has a durable intent and readback.
 
@@ -675,6 +696,10 @@ class FirstMigration:
                 return
             external = self._external(plan)
             phase = context.get('migration_phase', 'PREPARED')
+            if phase in {'CONFIG_RESOLVED','DATABASE_GATES_PASS','SERVICES_SWITCHED','TARGET_VERIFIED',
+                         'ACTIVE_SELECTED','FEATURES_RESTORED'}:
+                assert_migration_files(context, plan, before_control=phase in {
+                    'CONFIG_RESOLVED','DATABASE_GATES_PASS','SERVICES_SWITCHED','TARGET_VERIFIED'})
             if phase == 'PREPARED':
                 receipt = external.admit(original)
                 observed = observation_value(engine.adapter.observe())
@@ -899,6 +924,8 @@ class MigrationRuntime:
             return None
         if observed['db_enabled'] is not enabled or observed['admission'] is not enabled:
             return None
+        observed.update(env_identity=file_identity(self.root / '.env'),
+                        env_sha256=sha256(read_ordinary(self.root / '.env', private=True)))
         return observed
 
     def stop_writers(self, intent):

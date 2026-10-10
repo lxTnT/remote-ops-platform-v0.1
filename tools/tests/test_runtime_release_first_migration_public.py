@@ -331,3 +331,57 @@ class FirstMigrationPublicTests(unittest.TestCase):
         resumed=self.command('deploy','resume','--operation-id',pending['operation_id'])
         self.assertEqual(resumed['status'],'COMPLETE',self.gate_results)
         self.assertEqual((self.old_adapter.calls.count('disable'),self.old_adapter.calls.count('up'),self.new_adapter.calls.count('enable')),counts)
+
+    def test_public_resolved_bytes_drift_is_rejected_before_writer(self):
+        self.prepare()
+        self.gate_bad=True
+        pending=self.command('deploy','apply','--plan',str(self.plan_file))
+        self.assertEqual(pending['status'],'UNKNOWN')
+        with (self.target/'.env').open('ab') as stream:
+            stream.write(b'OTHER=external\n')
+        self.gate_bad=False
+        result=self.command('deploy','resume','--operation-id',pending['operation_id'])
+        self.assertEqual(result['status'],'UNKNOWN')
+        self.assertNotIn('writers-started',self.trace)
+        journal=json.loads((self.app.registry_root/'journal'/(pending['operation_id']+'.json')).read_bytes())
+        self.assertEqual(journal['detail'],'LEGACY_DERIVATION_EXTERNAL_DRIFT')
+
+    def test_derived_journal_reaches_original_root_parent_fd_and_image_boundary(self):
+        self.prepare()
+        self.gate_bad=True
+        pending=self.command('deploy','apply','--plan',str(self.plan_file))
+        self.assertEqual(pending['status'],'UNKNOWN')
+        journal_path=self.app.registry_root/'journal'/(pending['operation_id']+'.json')
+        journal=json.loads(journal_path.read_bytes())
+        # Original root requires the product's actual high mutex path. This
+        # disposable process uses that real FD, unchanged source and parser;
+        # only its external Docker child is redirected to a bounded rejection.
+        from runtime_release.locks import HighMutex, DEFAULT_HIGH_LOCK_PATH
+        journal.update(high_lock_path=str(DEFAULT_HIGH_LOCK_PATH),phase='ACTIVE_SELECTED',status='IN_PROGRESS')
+        journal_path.write_bytes(canonical_bytes(journal));journal_path.chmod(0o600)
+        trace=self.root/'root-child-trace.jsonl'
+        child=self.bins/'root-docker-boundary'
+        python=str(Path(sys.executable).resolve())
+        child.write_text(f'#!{python}\nimport sys,json\nfrom pathlib import Path\n'
+            + f'with Path({str(trace)!r}).open("a") as stream:stream.write(json.dumps(sys.argv[1:])+"\\n")\n'
+            + 'raise SystemExit(42)\n')
+        child.chmod(0o755)
+        original=self.target/'scripts/proxmox-refresh-control.sh'
+        driver=self.root/'root-parent-fd-boundary.py'
+        driver.write_text('import os,re,subprocess,sys,fcntl\nfrom pathlib import Path\n'
+            + f'original=Path({str(original)!r});root=Path({str(self.target)!r});docker={str(child)!r}\n'
+            + 'real=subprocess.Popen\ndef effect(argv,*args,**kwargs):\n if argv[0]=="docker":argv=[docker,*argv[1:]]\n return real(argv,*args,**kwargs)\nsubprocess.Popen=effect\n'
+            + 'code=re.findall(r"<<\'PY\'\\n(.*?)\\nPY",original.read_text(),re.S)[-1]\n'
+            + 'lock=Path("/run/lock/remote-ops-p2-003-proxmox-refresh-control.lock")\nfd=os.open(lock,os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)\nos.dup2(fd,9)\nfcntl.flock(9,fcntl.LOCK_EX|fcntl.LOCK_NB)\n'
+            + f'sys.argv=[str(original),str(root),str(os.getpid()),str(original),"enable","--reason","ACTIVATION_BEGIN","--parent-fd",sys.argv[1],"--parent-journal",{str(journal_path)!r}]\n'
+            + 'exec(compile(code,str(original),"exec"),{"__name__":"__main__"})\n')
+        with HighMutex(DEFAULT_HIGH_LOCK_PATH) as high:
+            result=subprocess.run([python,'-I','-B',str(driver),str(high.fd)],
+                pass_fds=(high.fd,),capture_output=True,timeout=30,
+                env={'PATH':'/usr/local/bin:/usr/bin','HOME':str(self.root),'LANG':'C.UTF-8'})
+        self.assertNotEqual(result.returncode,0)
+        self.assertTrue(trace.exists(),result.stdout.decode()+result.stderr.decode())
+        rows=[json.loads(line) for line in trace.read_text().splitlines()]
+        self.assertTrue(any(row[:2]==['image','inspect'] for row in rows),rows)
+        self.assertNotIn(b'PARENT_JOIN_UNTRUSTED',result.stdout+result.stderr)
+        self.assertNotIn(b'CONTROL_PRECONDITION_CHANGED',result.stdout+result.stderr)
