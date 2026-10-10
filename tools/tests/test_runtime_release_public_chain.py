@@ -563,11 +563,12 @@ class PublicProductionChainTests(unittest.TestCase):
         # Input parsing, locks, source/relative guard and phase code are intact.
         driver = self.root/'root-effect-boundary.py'
         original = self.target/'scripts/proxmox-refresh-control.sh'
-        driver.write_text('import os,re,subprocess,sys\nfrom pathlib import Path\n'+
+        driver.write_text('import os,re,subprocess,sys,fcntl\nfrom pathlib import Path\n'+
             f'original=Path({str(original)!r})\nroot=Path({str(self.target)!r})\n'+
             f'docker={str(docker)!r}\nreal=subprocess.Popen\n'+
             'def effect(argv,*args,**kwargs):\n if argv[0]=="docker":argv=[docker,*argv[1:]]\n return real(argv,*args,**kwargs)\n'+
             'subprocess.Popen=effect\ncode=re.findall(r"<<\'PY\'\\n(.*?)\\nPY",original.read_text(),re.S)[-1]\n'+
+            'lock=Path("/run/lock/remote-ops-p2-003-proxmox-refresh-control.lock")\nlock.parent.mkdir(parents=True,exist_ok=True)\nfd=os.open(lock,os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)\nos.dup2(fd,9)\nfcntl.flock(9,fcntl.LOCK_EX|fcntl.LOCK_NB)\n'+
             'sys.argv=[str(original),str(root),str(os.getpid()),str(original),"observation"]\n'+
             'exec(compile(code,str(original),"exec"),{"__name__":"__main__"})\n')
         root_result = subprocess.run([python,'-I','-B',str(driver)], cwd=self.target,
