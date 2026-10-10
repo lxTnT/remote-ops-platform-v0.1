@@ -649,7 +649,7 @@ class LegacySubprocessActionAdapter(SubprocessActionAdapter):
         self.maintenance_window_validator = maintenance_window_validator
         from .application import _trusted_file
         self._legacy_bash_digest = __import__('hashlib').sha256(read_ordinary(
-            _trusted_file(Path('/usr/bin/bash'), code='LEGACY_BASH_UNTRUSTED'))).hexdigest()
+            _trusted_file(Path('/usr/bin/bash'), code='LEGACY_BASH_UNTRUSTED'))).hexdigest() if self.control_script.is_file() else None
         self._legacy_script_digest = (
             __import__('hashlib').sha256(read_ordinary(_trusted_file(self.control_script))).hexdigest()
             if self.control_script.is_file() else None

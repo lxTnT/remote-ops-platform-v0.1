@@ -2958,6 +2958,50 @@ def _require_complete_runtime_role_facts(
         raise _error("CONFIG_ROLE_SNAPSHOT_MISSING")
 
 
+def _service_preflight_compose(compose_text: str, roles: Mapping[str, RoleSnapshot]) -> str:
+    """Preserve the fixed SERVICE consumer key in generated target YAML.
+
+    Only the known template's service/environment mapping shape is accepted;
+    this is not a general YAML rewrite or a caller-defined override facility.
+    """
+    requested = {role for role, snapshot in roles.items()
+                 if 'FE012_21_PREFLIGHT_MODE' in snapshot.environment}
+    for role in requested:
+        if role not in SERVICE_PREFLIGHT_ROLES or roles[role].environment['FE012_21_PREFLIGHT_MODE'] != 'SERVICE':
+            raise _error('CONFIG_PREFLIGHT_MODE_INVALID')
+    if not requested:
+        return compose_text
+    lines = compose_text.splitlines(keepends=True)
+    result = []
+    current = None
+    in_services = False
+    inserted = set()
+    for index, line in enumerate(lines):
+        if line and not line[0].isspace() and not line.startswith('#'):
+            in_services = line.strip() == 'services:'
+            current = None
+        match = re.fullmatch(r'  ([a-z0-9-]+):\s*\n?', line) if in_services else None
+        if match:
+            current = match[1]
+        result.append(line)
+        if current in requested and re.fullmatch(r'    environment:\s*\n?', line):
+            if current in inserted:
+                raise _error('CONFIG_PREFLIGHT_RENDER_INVALID')
+            end = index + 1
+            while end < len(lines) and (lines[end].startswith('      ') or not lines[end].strip()):
+                end += 1
+            existing = [item for item in lines[index+1:end] if re.match(r'      FE012_21_PREFLIGHT_MODE:', item)]
+            if existing:
+                if len(existing) != 1 or existing[0].strip() != 'FE012_21_PREFLIGHT_MODE: SERVICE':
+                    raise _error('CONFIG_PREFLIGHT_RENDER_INVALID')
+            else:
+                result.append('      FE012_21_PREFLIGHT_MODE: SERVICE\n')
+            inserted.add(current)
+    if inserted != requested:
+        raise _error('CONFIG_PREFLIGHT_RENDER_INVALID')
+    return ''.join(result)
+
+
 def build_compose_render(
     compose_text: str,
     values: Mapping[str, Any],
@@ -2976,6 +3020,7 @@ def build_compose_render(
         render_role_values = values.role_values
     if schema is not None:
         _require_complete_runtime_role_facts(render_role_values)
+    compose_text = _service_preflight_compose(compose_text, render_role_values or {})
     render_source = source
     if render_source is None and isinstance(values, (ConfigRevision, ConfigDraft)):
         render_source = values.source

@@ -771,11 +771,19 @@ class SubprocessAdapterTests(unittest.TestCase):
             outcome = adapter.disable(reason="MAINTENANCE_DISABLE")
             self.assertNotIn("secret.invalid", outcome.detail)
 
+    @unittest.skipUnless(os.name == 'posix' and Path('/usr/bin/bash').is_file(),
+                         'fixed legacy Bash trust requires POSIX')
     def test_legacy_adapter_requires_original_admission_reader_and_does_not_cache_pass(
         self,
     ):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            (root / 'legacy-control.sh').write_bytes(b'#!/bin/bash\nexit 0\n')
+            (root / 'legacy-control.sh').chmod(0o600)
+            from runtime_release.core import read_ordinary as original_read
+            def read_control_env(path, **kwargs):
+                return (b'APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=false\n'
+                        if Path(path).name == '.env' else original_read(path, **kwargs))
             output = (
                 "RESULT: PASS\nCODE: STATUS_OK\nCONTROL_CODE: NOT_ATTEMPTED\n"
                 "FENCE_STATE: CONFIRMED_FALSE\nDRAIN_STATE: NOT_ATTEMPTED\n"
@@ -797,7 +805,7 @@ class SubprocessAdapterTests(unittest.TestCase):
                 ),
                 patch(
                     "runtime_release.operations.read_ordinary",
-                    return_value=b"APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=false\n",
+                    side_effect=read_control_env,
                 ),
             ):
                 observed = adapter.observe()
@@ -811,15 +819,19 @@ class SubprocessAdapterTests(unittest.TestCase):
                 ),
                 patch(
                     "runtime_release.operations.read_ordinary",
-                    return_value=b"APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=false\n",
+                    side_effect=read_control_env,
                 ),
             ):
                 unknown = adapter.observe()
             self.assertIsNone(unknown.admission)
 
+    @unittest.skipUnless(os.name == 'posix' and Path('/usr/bin/bash').is_file(),
+                         'fixed legacy Bash trust requires POSIX')
     def test_legacy_mutation_requires_window_and_never_sends_v2_parent_fd(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            (root / 'legacy-control.sh').write_bytes(b'#!/bin/bash\nexit 0\n')
+            (root / 'legacy-control.sh').chmod(0o600)
             adapter = LegacySubprocessActionAdapter(
                 root=root,
                 project="synthetic",
