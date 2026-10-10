@@ -487,6 +487,12 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                     standard_values.get("APP_MYSQL_USER", "app") + "_actual"
                 )
                 actual_values["APP_DB_PASSWORD_FILE"] = "runtime/secrets/actual-app-db"
+            # Original H uses its separately configured actual host clients.
+            for field,database,host in (
+                ('FE012_21_HOST_BACKEND_DATABASE_URL','APP_MYSQL_DATABASE','192.0.2.10'),
+                ('FE012_21_HOST_GATEWAY_DATABASE_URL','GATEWAY_MYSQL_DATABASE','192.0.2.20')):
+                url='mysql+pymysql://synthetic:synthetic@'+host+':3306/'+actual_values[database]
+                standard_values[field]=url;actual_values[field]=url
             self._write_env(runtime_root, standard_values)
 
             actual_root = root / "actual-source"
@@ -719,6 +725,9 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             self.assertEqual((runtime_root/'.env').read_bytes(),control_before)
             self.assertTrue(all(sha256(path.read_bytes())==digest for path,digest in protected_before.items()))
             self.assertEqual(sample['control_env_sha256'],sha256(control_before))
+            sql_rows=[json.loads(line) for line in sql_trace.read_text().splitlines()]
+            self.assertTrue(any(row['role']=='backend' and row['url'].endswith('/'+actual_values['APP_MYSQL_DATABASE'])
+                for row in sql_rows))
             self.assertEqual(len({binding['source'] for binding in json.loads(
                 (approval_root/f'{APPROVAL}.json').read_bytes())['roles'].values()}),2)
             print(json.dumps({'default_register':mode,'same':same,'roles':len(sample['objects']),
