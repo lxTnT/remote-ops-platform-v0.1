@@ -945,7 +945,7 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             service.get("image")
             for service in rendered.get("services", {}).values()
             if isinstance(service, dict) and isinstance(service.get("image"), str)
-        })
+        } | {'nginx:1.27-alpine'})
         entries = [
             {
                 "image": image,
