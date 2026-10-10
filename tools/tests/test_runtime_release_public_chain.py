@@ -49,6 +49,8 @@ class PublicProductionChainTests(unittest.TestCase):
         encoded = (json.dumps(entries, indent=2)+'\n').encode()
         manifest_path.write_bytes(encoded)
         (fixture.native/'MANIFEST.sha256').write_text(hashlib.sha256(encoded).hexdigest()+'  MANIFEST.json\n')
+        from runtime_release_native_fixture import install_native_receipts
+        install_native_receipts(fixture)
         result = prepare_release(fixture.native, output_root=self.target,
             source_commit=SOURCE, version='v2.0.0-rc.1', source_root=fixture.source_root,
             change_notes='Synthetic private material.\n')

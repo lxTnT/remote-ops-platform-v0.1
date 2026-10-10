@@ -297,7 +297,7 @@ class FullDefaultCompatibilityLinuxTests(unittest.TestCase):
         from runtime_release.core import canonical_bytes, sha256
         from runtime_release.legacy import MigrationRuntime, LEGACY_SOURCE
         material = materials.MaterialTests()
-        material.setUp()
+        material.setUp(migration_heads=('20261003_0024', '0003_fe01221_event_contract'))
         self.addCleanup(material.doCleanups)
         protocol = json.loads(facts['protocol_path'].read_bytes())
         # Official shared tags represent the same immutable image in both
@@ -305,9 +305,12 @@ class FullDefaultCompatibilityLinuxTests(unittest.TestCase):
         manifest_path = material.native / 'MANIFEST.json'
         manifest = json.loads(manifest_path.read_bytes())
         for item in manifest:
+            item.update(build_mode='online' if item['image'].startswith('remote-ops/') else 'official',
+                        repo_digest=item['image']+'@sha256:'+'3'*64,
+                        baseline_image_id='', baseline_original_revision='', baseline_reference='')
             if item['image'] in protocol['images']:
                 item['image_id'] = protocol['images'][item['image']]['Id']
-        manifest_path.write_bytes(canonical_bytes(manifest))
+        manifest_path.write_bytes((json.dumps(manifest, indent=2)+'\n').encode())
         (material.native/'MANIFEST.sha256').write_bytes(
             (sha256(manifest_path.read_bytes())+'  MANIFEST.json\n').encode())
         from runtime_release_native_fixture import install_native_receipts
@@ -358,7 +361,8 @@ class FullDefaultCompatibilityLinuxTests(unittest.TestCase):
                 self.assertEqual(protocol['images'][item['image']]['Id'], item['image_id'])
                 continue
             protocol['images'][item['image']] = {'Id':item['image_id'], 'Config':{
-                'Entrypoint':None, 'Cmd':['synthetic-target'], 'Env':[], 'Labels':{}}}
+                'Entrypoint':None, 'Cmd':['synthetic-target'], 'Env':[],
+                'Labels':{'org.opencontainers.image.revision':plan.source_commit}}}
         facts['protocol_path'].write_bytes(canonical_bytes(protocol))
         runtime = MigrationRuntime(adapter, plan, registry)
         admitted = runtime.admit(plan)

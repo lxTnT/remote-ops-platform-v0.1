@@ -42,7 +42,7 @@ IMAGES = (
 
 
 class MaterialTests(unittest.TestCase):
-    def setUp(self):
+    def setUp(self, *, migration_heads=None):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -52,10 +52,12 @@ class MaterialTests(unittest.TestCase):
         (self.source_root / "backend" / "alembic" / "versions").mkdir(parents=True)
         (self.source_root / "gateway" / "alembic" / "versions").mkdir(parents=True)
         (self.source_root / "backend" / "alembic" / "versions" / "001_backend.py").write_bytes(
-            b'revision: str = "backend-head"\ndown_revision: str | None = None\n'
+            ('revision: str = '+repr((migration_heads or ('backend-head','gateway-head'))[0])+
+             '\ndown_revision: str | None = None\n').encode()
         )
         (self.source_root / "gateway" / "alembic" / "versions" / "001_gateway.py").write_bytes(
-            b'revision: str = "gateway-head"\ndown_revision: str | None = None\n'
+            ('revision: str = '+repr((migration_heads or ('backend-head','gateway-head'))[1])+
+             '\ndown_revision: str | None = None\n').encode()
         )
         (self.source_root / "tools" / "runtime_release").mkdir(parents=True)
         (self.source_root / "tools" / "runtime_release" / "__init__.py").write_bytes(b"# frozen runtime package\n")
