@@ -1021,7 +1021,7 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             "if a[:1]==['inspect']:\n"
             " row=p['rows'][a[-1]]\n"
             " if '--format' in a:\n"
-            "  s=row['State'];labels=row['Config']['Labels'];out(json.dumps({'id':row['Id'],'image':row['Image'],'running':s['Running'],'paused':s['Paused'],'restarting':s['Restarting'],'pid':s['Pid'],'health':s.get('Health',{}).get('Status','none'),'project':labels['com.docker.compose.project'],'service':labels['com.docker.compose.service']}))\n"
+            "  s=row['State'];labels=row['Config']['Labels'];out(json.dumps({'id':row['Id'],'image':row['Image'],'state':s['Status'],'running':s['Running'],'paused':s['Paused'],'restarting':s['Restarting'],'pid':s['Pid'],'health':s.get('Health',{}).get('Status','none'),'project':labels['com.docker.compose.project'],'service':labels['com.docker.compose.service']}))\n"
             " else: out(json.dumps([row]))\n"
             " raise SystemExit(0)\n"
             "if a[:2]==['network','inspect']:\n out(json.dumps([p['networks'][a[2]]])); raise SystemExit(0)\n"
