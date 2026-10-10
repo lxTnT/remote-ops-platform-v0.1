@@ -508,7 +508,7 @@ class PublicProductionChainTests(unittest.TestCase):
             f"#!{python}\n"
             + "import json,subprocess,sys\nfrom pathlib import Path\n"
             + f"trace=Path({str(trace)!r})\nargs=sys.argv[1:]\n"
-            + f'if args and args[0]=="compose" and "config" in args:\n raise SystemExit(subprocess.run([{os.environ["REMOTEOPS_TEST_COMPOSE"]!r},*args]).returncode)\n'
+            + f'if args and args[0]=="compose" and ("config" in args or "version" in args):\n raise SystemExit(subprocess.run([{os.environ["REMOTEOPS_TEST_COMPOSE"]!r},*args]).returncode)\n'
             + 'if args[:2]==["image","inspect"]:\n with trace.open("a") as f:f.write(json.dumps({"boundary":"image-inspect"})+"\\n")\n raise SystemExit(42)\nraise SystemExit(64)\n'
         )
         sql = bins / "python3"

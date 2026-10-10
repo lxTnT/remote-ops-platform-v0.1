@@ -177,7 +177,7 @@ class LegacyFactoryTests(unittest.TestCase):
         )
         (target / ".env").chmod(0o600)
         new_adapter = app._target_adapter(
-            type("Plan", (), {"version_root": str(target), "project": project})()
+            type("Plan", (), {"version_root": str(target), "project": project, "target_revision": "r1"})()
         )
         self.assertIsInstance(new_adapter, SubprocessActionAdapter)
         self.assertNotIsInstance(new_adapter, LegacySubprocessActionAdapter)

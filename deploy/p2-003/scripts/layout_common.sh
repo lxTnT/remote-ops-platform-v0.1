@@ -126,11 +126,12 @@ LAYOUT_ENV_FILE="$LAYOUT_RUNTIME_ROOT/.env"
 LAYOUT_COMPOSE_FILE="$LAYOUT_RUNTIME_ROOT/docker-compose.yml"
 LAYOUT_IMAGE_DIR="$LAYOUT_RUNTIME_ROOT/offline-images"
 layout_env_value_file() {
-  "$layout_bootstrap_python" -I -B - "$1" "$2" "$LAYOUT_SCRIPT_ROOT/runtime_release" <<'PY'
+  "$layout_bootstrap_python" -I -B - "$1" "$2" "$LAYOUT_SCRIPT_ROOT/runtime_release" "$LAYOUT_PACKAGE_ROOT" <<'PY'
 import hashlib
 import os
 import stat
 import sys
+import types
 from pathlib import Path
 
 env_path = Path(sys.argv[1])
@@ -146,21 +147,32 @@ try:
         or stat.S_IMODE(metadata.st_mode) & 0o022
     ):
         raise ValueError
-    validator = runtime_package.parent / 'validate-browser-origin.py'
-    manifest = runtime_package.parent.parent / 'MANIFEST-SHA256.txt'
+    package_root = Path(sys.argv[4])
+    manifest = package_root / 'MANIFEST-SHA256.txt'
     declared = dict(line.split('  ', 1)[::-1] for line in manifest.read_text(encoding='ascii').splitlines())
-    info = validator.lstat()
-    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-            or info.st_uid != 0 or info.st_mode & 0o022):
-        raise ValueError
-    fd = os.open(validator, os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(fd, 'rb') as stream:
-        payload = stream.read()
-    if hashlib.sha256(payload).hexdigest() != declared.get('scripts/validate-browser-origin.py'):
-        raise ValueError
-    namespace = {'__name__': 'trusted_environment_codec', '__file__': str(validator)}
-    exec(compile(payload, str(validator), 'exec', dont_inherit=True), namespace)
-    parse_env = namespace['_trusted_parse_env']()
+    sources = []
+    for stem in ('__init__', 'core', 'config'):
+        path = runtime_package / (stem + '.py')
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != 0 or info.st_mode & 0o022):
+            raise ValueError
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, 'rb') as stream:
+            payload = stream.read()
+        if hashlib.sha256(payload).hexdigest() != declared.get(path.relative_to(package_root).as_posix()):
+            raise ValueError
+        sources.append((stem, path, payload))
+    for stem, path, payload in sources:
+        name = 'runtime_release' if stem == '__init__' else 'runtime_release.' + stem
+        module = types.ModuleType(name)
+        module.__file__ = str(path)
+        module.__package__ = 'runtime_release'
+        if stem == '__init__':
+            module.__path__ = []
+        sys.modules[name] = module
+        exec(compile(payload, str(path), 'exec', dont_inherit=True), module.__dict__)
+    parse_env = sys.modules['runtime_release.config'].parse_env
     read_ordinary = sys.modules['runtime_release.core'].read_ordinary
 
     values = parse_env(
