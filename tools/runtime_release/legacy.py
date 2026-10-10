@@ -1,0 +1,1006 @@
+"""One-time legacy registration and finite first-migration protocol.
+
+All targets are pinned before publication. External readers/actions are the
+only injectable seams; registry files, locking and recovery are shared by CLI
+and production consumers.
+"""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from dataclasses import replace
+from urllib.parse import urlsplit, urlunsplit
+import ipaddress
+import os
+import stat
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping
+
+from .core import ReleaseError, atomic_write, canonical_bytes, read_ordinary, read_private_json, sha256
+from .config import (ActualConfigSnapshot, ConfigRevision, SourceIdentity, import_actual,
+                     parse_env, CONTROLLED_CAPABILITY_KEY, CONFIG_SCHEMA_VERSION, RUNTIME_ROLE_NAMES)
+from .layout import resolve_layout
+from .locks import HighMutex, DEFAULT_HIGH_LOCK_PATH, DEFAULT_CONTROL_LOCK_PATH
+
+LEGACY_SOURCE = '1ff539a5d7bf2404860ec3a9ddf094932f763e8a'
+WRITERS = ('frontend', 'api', 'sync-worker', 'revoke-worker', 'gateway',
+           'gateway-worker', 'guacamole')
+DATA_ROLES = ('app-mysql', 'gateway-db', 'guac-db', 'guacd')
+MIGRATION_ROLES = (*DATA_ROLES, *WRITERS, 'proxmox-refresh-worker')
+
+
+def fail(code: str) -> None:
+    raise ReleaseError(code)
+
+
+def operation_uuid(value: str) -> str:
+    try:
+        if str(uuid.UUID(value)) != value:
+            raise ValueError
+    except (ValueError, TypeError, AttributeError):
+        fail('OPERATION_ID_INVALID')
+    return value
+
+
+def registration_journals(root: Path):
+    directory = root / 'journal'
+    if directory.exists():
+        from .application import _trusted_directory
+        _trusted_directory(directory)
+        for path in sorted(directory.glob('*.json')):
+            value = read_private_json(path)
+            if value.get('kind') == 'legacy-register':
+                yield path, value
+
+
+def assert_registration_ready(root: Path) -> None:
+    for _, journal in registration_journals(root):
+        if journal.get('status') != 'COMMITTED':
+            fail('LEGACY_REGISTRATION_PENDING')
+
+
+def verify_legacy_source(runtime: Path):
+    from .application import _trusted_directory, _trusted_file
+    layout = resolve_layout(runtime, allow_legacy=True, expected_source=LEGACY_SOURCE)
+    _trusted_directory(layout.root)
+    _trusted_directory(layout.runtime_root)
+    raw = read_ordinary(_trusted_file(layout.root / 'MANIFEST-SHA256.txt'))
+    declared = {}
+    for line in raw.decode('ascii').splitlines():
+        match = re.fullmatch(r'([0-9a-f]{64})  ([^/].*)', line)
+        if match is None or match[2] in declared:
+            fail('LEGACY_MANIFEST_INVALID')
+        relative = match[2]
+        path = Path(relative)
+        if (path.is_absolute() or '\\' in relative or path.as_posix() != relative
+                or any(part in {'', '.', '..'} for part in path.parts)):
+            fail('LEGACY_MANIFEST_PATH_INVALID')
+        declared[relative] = match[1]
+    required = {'SOURCE-COMMIT.txt', 'deploy/p2-003/docker-compose.yml',
+                'deploy/p2-003/scripts/proxmox-refresh-control.sh',
+                'deploy/p2-003/scripts/proxmox-refresh-env.py',
+                'deploy/p2-003/scripts/runtime-env.sh'}
+    if not required <= declared.keys():
+        fail('LEGACY_MANIFEST_INVALID')
+    for relative, digest in declared.items():
+        if sha256(read_ordinary(_trusted_file(layout.root / relative))) != digest:
+            fail('LEGACY_MANIFEST_HASH_MISMATCH')
+    return layout, sha256(raw)
+
+
+def validate_window(value: Mapping[str, Any], *, environment: str, operation_id: str,
+                    project: str, root: str) -> None:
+    try:
+        opens = datetime.fromisoformat(value['opens_at'].replace('Z', '+00:00'))
+        expires = datetime.fromisoformat(value['expires_at'].replace('Z', '+00:00'))
+        valid = (value['status'] == 'APPROVED' and value['contract'] == 'GOV04'
+                 and value['exclusive'] is True and value['environment'] == environment
+                 and value['operation_id'] == operation_id and value['project'] == project
+                 and value['source_commit'] == LEGACY_SOURCE and value['version_root'] == root
+                 and opens.tzinfo is not None and expires.tzinfo is not None
+                 and opens <= datetime.now(timezone.utc) < expires)
+    except (KeyError, AttributeError, TypeError, ValueError):
+        valid = False
+    if not valid:
+        fail('LEGACY_WINDOW_INVALID')
+
+
+def observation_value(observed) -> dict[str, Any]:
+    value = dict(observed) if isinstance(observed, Mapping) else dict(observed.__dict__)
+    if (type(value.get('env_enabled')) is not bool or type(value.get('db_enabled')) is not bool
+            or value.get('admission') is not value['db_enabled'] or value.get('inflight') is not False
+            or value.get('protection', False) is not False
+            or (value['db_enabled'] and (value['env_enabled'] is not True
+                or value.get('worker_state') not in {'RUNNING', 'ENABLED'}))
+            or (not value['db_enabled'] and value.get('worker_state') not in {'STOPPED', 'NONE'})):
+        fail('LEGACY_CONTROL_UNVERIFIED')
+    return {key: value[key] for key in ('env_enabled', 'db_enabled', 'admission', 'inflight', 'worker_state')}
+
+
+class LegacyRegistration:
+    def __init__(self, registry_root: Path, environment: str, *, collector=None,
+                 high_lock_path=DEFAULT_HIGH_LOCK_PATH, control_lock_path=DEFAULT_CONTROL_LOCK_PATH):
+        from .application import _trusted_directory
+        base = _trusted_directory(Path(registry_root))
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,62}', environment):
+            fail('ENVIRONMENT_INVALID')
+        self.root = base / environment
+        self.environment = environment
+        self.collector = collector
+        self.high_lock_path = high_lock_path
+        self.control_lock_path = control_lock_path
+        if self.root.exists():
+            _trusted_directory(self.root)
+            if os.name == 'posix' and stat.S_IMODE(self.root.lstat().st_mode) != 0o700:
+                fail('REGISTRY_ENVIRONMENT_INVALID')
+
+    def register(self, input_path: Path, operation_id: str):
+        operation_uuid(operation_id)
+        from .application import _trusted_file, _trusted_directory
+        input_raw = read_ordinary(_trusted_file(input_path), private=True)
+        payload = json.loads(input_raw)
+        with HighMutex(self.high_lock_path) as high:
+            high.assert_valid()
+            self.root.mkdir(mode=0o700, exist_ok=True)
+            _trusted_directory(self.root)
+            path = self.root / 'journal' / (operation_id + '.json')
+            if path.exists():
+                journal = read_private_json(path)
+                if journal.get('kind') != 'legacy-register' or journal.get('input_sha256') != sha256(input_raw):
+                    fail('LEGACY_REGISTRATION_CONFLICT')
+                return self._resume(journal, high)
+            self._assert_empty()
+            journal = self._targets(payload, input_raw, input_path, operation_id, high)
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            atomic_write(path, canonical_bytes(journal), replace=False)
+            return self._resume(journal, high)
+
+    def resume(self, operation_id: str):
+        operation_uuid(operation_id)
+        with HighMutex(self.high_lock_path) as high:
+            high.assert_valid()
+            journal = read_private_json(self.root / 'journal' / (operation_id + '.json'))
+            if journal.get('kind') != 'legacy-register' or journal.get('operation_id') != operation_id:
+                fail('LEGACY_REGISTRATION_CONFLICT')
+            return self._resume(journal, high)
+
+    def _assert_empty(self):
+        for _, value in registration_journals(self.root):
+            fail('LEGACY_REGISTRATION_CONFLICT' if value.get('status') == 'COMMITTED' else 'OPERATION_PENDING')
+        permitted = {'host-runtime.json', 'journal'}
+        if any(path.name not in permitted for path in self.root.iterdir()):
+            fail('LEGACY_REGISTRY_NOT_EMPTY')
+        directory = self.root / 'journal'
+        if directory.exists() and any(directory.iterdir()):
+            fail('OPERATION_PENDING')
+
+    def _sample(self, payload, layout, high):
+        collector = self.collector
+        if collector is None:
+            collector = LegacyRuntimeReader(payload, layout)
+        if getattr(collector, 'child_acquires_control_lock', False):
+            high.assert_valid()
+            sample = collector.sample(payload, layout)
+        else:
+            with high.control(self.control_lock_path):
+                high.assert_valid()
+                sample = collector.sample(payload, layout)
+        sample = dict(sample)
+        sample['observation'] = observation_value(sample['observation'])
+        if (set(sample['role_values']) != set(RUNTIME_ROLE_NAMES)
+                or not re.fullmatch(r'[0-9a-f]{64}', sample.get('guac_schema_sha256', ''))):
+            fail('LEGACY_SNAPSHOT_UNVERIFIED')
+        return sample
+
+    def _targets(self, payload, input_raw, input_path, operation_id, high):
+        if (payload.get('operation_id') != operation_id or payload.get('environment') != self.environment
+                or payload.get('source_commit') != LEGACY_SOURCE or payload.get('task') != 'GOV-V2-04A'):
+            fail('LEGACY_INPUT_IDENTITY_INVALID')
+        root = Path(payload['version_root'])
+        layout, digest = verify_legacy_source(root / 'deploy/p2-003' if root.name != 'p2-003' else root)
+        if payload.get('manifest_sha256') != digest:
+            fail('LEGACY_MANIFEST_HASH_MISMATCH')
+        env_raw = read_ordinary(layout.runtime_root / '.env', private=True)
+        values = parse_env(env_raw.decode('utf-8'))
+        project = values['COMPOSE_PROJECT_NAME']
+        validate_window(payload['window'], environment=self.environment, operation_id=operation_id,
+                        project=project, root=str(layout.root))
+        sample = self._sample(payload, layout, high)
+        if (sample['observation']['env_enabled'] is not (values[CONTROLLED_CAPABILITY_KEY] == 'true')
+                or dict(sample['values']) != values):
+            fail('LEGACY_SNAPSHOT_UNVERIFIED')
+        source = SourceIdentity(str(layout.root), LEGACY_SOURCE, digest)
+        revision = ConfigRevision.from_draft('legacy-' + operation_id,
+            import_actual(ActualConfigSnapshot(self.environment, source, values,
+                          sample['role_values']), environment=self.environment, source=source))
+        owned = {'key': CONTROLLED_CAPABILITY_KEY, 'value': values[CONTROLLED_CAPABILITY_KEY] == 'true',
+                 'raw_hex': env_raw.hex(), 'raw_sha256': sha256(env_raw),
+                 'version_root': str(layout.root), 'source_commit': LEGACY_SOURCE,
+                 'config_revision': revision.revision, 'trusted': True, 'completed': True,
+                 'producer': 'initial_import', 'accepted': True, 'owner_uid': 0, 'operation_id': operation_id}
+        targets = {
+            'config/revisions/' + revision.revision + '.json': revision.to_mapping(),
+            'legacy-acceptance.json': {'status': 'ACCEPTED', 'source_commit': LEGACY_SOURCE,
+                'version_root': str(layout.root), 'manifest_sha256': digest, 'operation_id': operation_id,
+                'guac_schema_sha256': sample['guac_schema_sha256'], 'sample': sample},
+            'owner/owned-' + operation_id + '.json': owned, 'owner/current.json': owned,
+            'active-deployment.json': {'environment_ref': self.environment, 'project': project,
+                'version_root': str(layout.root), 'source_commit': LEGACY_SOURCE,
+                'config_revision_at_selection': revision.revision, 'operation_id': operation_id},
+            'config/current.json': {'schema_version': CONFIG_SCHEMA_VERSION, 'environment': self.environment,
+                                    'revision': revision.revision, 'config_digest': revision.config_digest}}
+        if 'host_runtime' in payload:
+            from .application import _trusted_file, _trusted_directory
+            descriptor = payload['host_runtime']
+            _trusted_file(Path(descriptor['python']))
+            if not isinstance(descriptor.get('path'), list) or not descriptor['path']:
+                fail('HOST_RUNTIME_DESCRIPTOR_INVALID')
+            for directory in descriptor['path']:
+                _trusted_directory(Path(directory))
+            targets['host-runtime.json'] = descriptor
+        # Actual store paths are part of the existing contract.
+        from .config import CurrentConfigStore
+        store = CurrentConfigStore(self.root, environment=self.environment)
+        targets[str(store.pointer_path.relative_to(self.root))] = targets.pop('config/current.json')
+        targets[str(store.active_selection_path.relative_to(self.root))] = targets.pop('active-deployment.json')
+        revision_target = targets.pop('config/revisions/' + revision.revision + '.json')
+        targets[str((store.revisions / (revision.revision + '.json')).relative_to(self.root))] = revision_target
+        return {'kind': 'legacy-register', 'operation_id': operation_id, 'environment': self.environment,
+                'project': project, 'status': 'REGISTERING', 'phase': 'REGISTERING',
+                'input_path': str(input_path), 'input_sha256': sha256(input_raw), 'input_identity': file_identity(input_path),
+                'version_root': str(layout.root), 'manifest_sha256': digest,
+                'env_sha256': sha256(env_raw), 'env_identity': file_identity(layout.runtime_root / '.env'),
+                'sample': sample, 'targets': targets, 'pointer_target': str(store.pointer_path.relative_to(self.root))}
+
+    def _resume(self, journal, high):
+        from .application import _trusted_directory
+        if journal.get('environment') != self.environment:
+            fail('LEGACY_REGISTRATION_CONFLICT')
+        path = Path(journal['input_path'])
+        raw = read_ordinary(path, private=True)
+        if sha256(raw) != journal['input_sha256'] or file_identity(path) != journal['input_identity']:
+            fail('LEGACY_REGISTRATION_INPUT_DRIFT')
+        payload = json.loads(raw)
+        layout, digest = verify_legacy_source(Path(journal['version_root']) / 'deploy/p2-003')
+        validate_window(payload['window'], environment=self.environment, operation_id=journal['operation_id'],
+                        project=journal['project'], root=journal['version_root'])
+        env = layout.runtime_root / '.env'
+        if (digest != journal['manifest_sha256'] or sha256(read_ordinary(env, private=True)) != journal['env_sha256']
+                or file_identity(env) != journal['env_identity'] or self._sample(payload, layout, high) != journal['sample']):
+            fail('LEGACY_REGISTRATION_EXTERNAL_DRIFT')
+        pointer = journal['pointer_target']
+        targets = journal['targets']
+        for relative in (*sorted(key for key in targets if key != pointer), pointer):
+            high.assert_valid()
+            destination = self.root / relative
+            if not destination.is_relative_to(self.root) or '..' in destination.parts:
+                fail('LEGACY_REGISTRATION_TARGET_INVALID')
+            data = canonical_bytes(targets[relative])
+            destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _trusted_directory(destination.parent)
+            if destination.exists():
+                if read_ordinary(destination, private=True) != data:
+                    fail('LEGACY_REGISTRATION_EXTERNAL_DRIFT')
+                recorded = journal.get('published_identities', {}).get(relative)
+                if recorded is not None and file_identity(destination) != recorded:
+                    fail('LEGACY_REGISTRATION_EXTERNAL_DRIFT')
+            elif journal['status'] == 'COMMITTED':
+                fail('LEGACY_REGISTRATION_EXTERNAL_DRIFT')
+            else:
+                atomic_write(destination, data, replace=False)
+            if journal['status'] != 'COMMITTED':
+                journal.setdefault('published_identities', {})[relative] = file_identity(destination)
+                high.assert_valid()
+                atomic_write(self.root / 'journal' / (journal['operation_id'] + '.json'), canonical_bytes(journal))
+        if journal['status'] == 'COMMITTED':
+            return {'status': 'REGISTERED', 'phase': 'REGISTERED', 'operation_id': journal['operation_id']}
+        journal['status'] = 'COMMITTED'
+        journal['phase'] = 'REGISTERED'
+        high.assert_valid()
+        atomic_write(self.root / 'journal' / (journal['operation_id'] + '.json'), canonical_bytes(journal))
+        return {'status': 'REGISTERED', 'phase': 'REGISTERED', 'operation_id': journal['operation_id']}
+
+
+def file_identity(path: Path) -> dict[str, int]:
+    info = path.lstat()
+    return {key: getattr(info, 'st_' + key) for key in ('dev', 'ino', 'nlink', 'size', 'mtime_ns', 'uid', 'gid', 'mode')}
+
+
+class LegacyRuntimeReader:
+    """Read-only external snapshot reader; no registry or legacy mutation."""
+    child_acquires_control_lock = True
+    def __init__(self, payload, layout):
+        self.payload, self.layout = payload, layout
+        from .application import _trusted_directory, _trusted_file
+        descriptor = payload['host_runtime']
+        if (not isinstance(descriptor.get('path'), list) or not descriptor['path']
+                or not isinstance(descriptor.get('python'), str)):
+            fail('HOST_RUNTIME_DESCRIPTOR_INVALID')
+        _trusted_file(Path(descriptor['python']))
+        for directory in descriptor['path']:
+            _trusted_directory(Path(directory))
+        self.host_path = descriptor['path']
+        self.env = {'PATH': __import__('os').pathsep.join(self.host_path), 'HOME': '/root', 'LANG': 'C.UTF-8'}
+
+    def run(self, argv, *, timeout=30):
+        try:
+            result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
+                                    env=self.env, timeout=timeout, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            fail('LEGACY_EXTERNAL_READ_UNKNOWN')
+        if result.returncode != 0:
+            fail('LEGACY_EXTERNAL_READ_UNKNOWN')
+        return result.stdout
+
+    def sample(self, payload, layout):
+        from .operations import LegacySubprocessActionAdapter
+        from .config import SubprocessComposeRenderer, synthetic_role_snapshots_from_compose
+        values = parse_env(read_ordinary(layout.runtime_root / '.env', private=True).decode('utf-8'))
+        project = values['COMPOSE_PROJECT_NAME']
+        adapter = LegacySubprocessActionAdapter(root=layout.runtime_root, project=project,
+            control_script=layout.script_root / 'proxmox-refresh-control.sh', host_path=self.host_path,
+            admission_reader=lambda fields: {'CONFIRMED_TRUE': True, 'CONFIRMED_FALSE': False}.get(
+                fields.get('FENCE_STATE')) if fields.get('RESULT') == 'PASS' and fields.get('CODE') == 'STATUS_OK' else None)
+        observed = adapter.observe()
+        rendered = SubprocessComposeRenderer(command_path=self.host_path).render_json(
+            read_ordinary(layout.runtime_root / 'docker-compose.yml').decode('utf-8'), values,
+            project_directory=str(layout.runtime_root))
+        roles = synthetic_role_snapshots_from_compose(rendered, values)
+        ids = payload.get('container_ids', {})
+        if set(ids) != set(RUNTIME_ROLE_NAMES):
+            fail('LEGACY_OBJECT_IDENTITY_INVALID')
+        objects = {}
+        for role in RUNTIME_ROLE_NAMES:
+            cid = ids[role]
+            if not isinstance(cid, str) or not re.fullmatch(r'[0-9a-f]{64}', cid):
+                fail('LEGACY_OBJECT_IDENTITY_INVALID')
+            rows = json.loads(self.run(['docker', 'inspect', cid]))
+            if len(rows) != 1:
+                fail('LEGACY_OBJECT_IDENTITY_INVALID')
+            row = rows[0]
+            service = rendered['services'][role]
+            image = json.loads(self.run(['docker', 'image', 'inspect', service['image']]))[0]
+            validate_container(row, role=role, project=project, service=service,
+                               rendered=rendered, image=image, cid=cid)
+            if role in {'api', 'sync-worker', 'revoke-worker', 'proxmox-refresh-worker',
+                        'gateway', 'gateway-worker', 'frontend'}:
+                if (image.get('Config', {}).get('Labels') or {}).get('org.opencontainers.image.revision') != LEGACY_SOURCE:
+                    fail('LEGACY_OBJECT_SOURCE_INVALID')
+            if role == 'proxmox-refresh-worker':
+                expected_running = observed.db_enabled
+            else:
+                expected_running = True
+            if row['State'].get('Running') is not expected_running:
+                fail('LEGACY_OBJECT_STATE_INVALID')
+            objects[role] = container_identity(row)
+        guac = guac_fingerprint(self, ids['guac-db'], values)
+        return {'values': values, 'role_values': {name: value.to_mapping() for name, value in roles.items()
+                if name in RUNTIME_ROLE_NAMES}, 'observation': observation_value(observed),
+                'objects': objects, 'guac_schema_sha256': guac}
+
+
+def container_identity(row):
+    return {'id': row['Id'], 'image_id': row['Image'],
+            'project': row['Config']['Labels']['com.docker.compose.project'],
+            'service': row['Config']['Labels']['com.docker.compose.service'],
+            'mounts': sorted(({'type': item['Type'], 'source': item.get('Name') if item['Type'] == 'volume' else item['Source'],
+                              'target': item['Destination'], 'rw': item['RW']} for item in row['Mounts']),
+                             key=lambda item: item['target']),
+            'networks': {name: {'id': value['NetworkID'], 'ip': value['IPAddress']}
+                         for name, value in sorted(row['NetworkSettings']['Networks'].items())}}
+
+
+def validate_container(row, *, role, project, service, rendered, image, cid):
+    config = row.get('Config', {})
+    labels = config.get('Labels') or {}
+    if (row.get('Id') != cid or row.get('Image') != image.get('Id')
+            or labels.get('com.docker.compose.project') != project
+            or labels.get('com.docker.compose.service') != role
+            or config.get('Image') != service['image']):
+        fail('LEGACY_OBJECT_IDENTITY_INVALID')
+    image_config = image.get('Config') or {}
+    expected_env = dict(item.split('=', 1) for item in image_config.get('Env') or [])
+    expected_env.update({name: str(value) for name, value in service.get('environment', {}).items()})
+    env_rows = config.get('Env') or []
+    actual_env = dict(item.split('=', 1) for item in env_rows)
+    if len(actual_env) != len(env_rows) or actual_env != expected_env:
+        fail('LEGACY_OBJECT_CONFIG_INVALID')
+    if (config.get('Cmd') != service.get('command', image_config.get('Cmd'))
+            or config.get('Entrypoint') != service.get('entrypoint', image_config.get('Entrypoint'))
+            or (config.get('User') or '') != (service.get('user', image_config.get('User')) or '')):
+        fail('LEGACY_OBJECT_CONFIG_INVALID')
+    networks = {rendered['networks'][name]['name'] for name in service.get('networks', {})}
+    if set(row['NetworkSettings']['Networks']) != networks:
+        fail('LEGACY_OBJECT_CONFIG_INVALID')
+    expected_mounts = {}
+    for item in service.get('volumes', []):
+        name = rendered['volumes'][item['source']]['name'] if item['type'] == 'volume' else item['source']
+        expected_mounts[item['target']] = (item['type'], name, not item.get('read_only', False))
+    for item in service.get('secrets', []):
+        name = item['source'] if isinstance(item, Mapping) else item
+        target = item.get('target', name) if isinstance(item, Mapping) else name
+        if not target.startswith('/'):
+            target = '/run/secrets/' + target
+        expected_mounts[target] = ('bind', rendered['secrets'][name]['file'], False)
+    actual_mounts = {item['Destination']: (item['Type'], item.get('Name') if item['Type'] == 'volume' else item['Source'], item['RW'])
+                     for item in row['Mounts']}
+    if actual_mounts != expected_mounts:
+        fail('LEGACY_OBJECT_CONFIG_INVALID')
+    expected_ports = {}
+    for item in service.get('ports', []):
+        key = str(item['target']) + '/' + item.get('protocol', 'tcp')
+        expected_ports.setdefault(key, []).append({'HostIp': item.get('host_ip', ''), 'HostPort': str(item['published'])})
+    actual_ports = row.get('HostConfig', {}).get('PortBindings') or {}
+    if actual_ports != expected_ports:
+        fail('LEGACY_OBJECT_CONFIG_INVALID')
+
+
+def guac_fingerprint(reader, cid: str, values: Mapping[str, str]) -> str:
+    if not re.fullmatch(r'[0-9a-f]{64}', cid):
+        fail('LEGACY_OBJECT_IDENTITY_INVALID')
+    # Original mysql client, read-only schema projection. Secret expansion is
+    # entirely inside the controlled container; it never enters argv/output.
+    query = ("SELECT TABLE_NAME,COLUMN_NAME,ORDINAL_POSITION,COLUMN_TYPE,IS_NULLABLE,COALESCE(COLUMN_DEFAULT,'<NULL>'),EXTRA "
+             "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() ORDER BY TABLE_NAME,ORDINAL_POSITION;"
+             "SELECT TABLE_NAME,INDEX_NAME,NON_UNIQUE,SEQ_IN_INDEX,COLUMN_NAME,COALESCE(SUB_PART,0),INDEX_TYPE "
+             "FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() ORDER BY TABLE_NAME,INDEX_NAME,SEQ_IN_INDEX;"
+             "SELECT VERSION();")
+    raw = reader.run(['docker', 'exec', cid, 'sh', '-c',
+        'export MYSQL_PWD="$(cat /run/secrets/guac_db_password)"; exec mysql --protocol=TCP --host=127.0.0.1 --batch --skip-column-names "$@"',
+        'remoteops-guac-read', '--user=' + values['GUACAMOLE_MYSQL_USER'],
+        '--database=' + values['GUACAMOLE_MYSQL_DATABASE'], '--execute=' + query], timeout=60)
+    if not raw or b'guacamole_' not in raw:
+        fail('LEGACY_GUAC_SCHEMA_UNVERIFIED')
+    return sha256(raw)
+
+
+HOST_FIELDS = {'app-mysql': 'FE012_21_HOST_BACKEND_DATABASE_URL', 'gateway-db': 'FE012_21_HOST_GATEWAY_DATABASE_URL'}
+
+
+def relocated_values(revision: ConfigRevision, locations: Mapping[str, Any]):
+    values = dict(revision.values)
+    if set(locations) != set(HOST_FIELDS):
+        fail('LEGACY_LOCATION_INVALID')
+    for role, field in HOST_FIELDS.items():
+        location = locations[role]
+        if (not re.fullmatch(r'[0-9a-f]{64}', location.get('cid', ''))
+                or not re.fullmatch(r'[0-9a-f]{64}', location.get('network_id', ''))
+                or not location.get('network') or location.get('port') != 3306):
+            fail('LEGACY_LOCATION_INVALID')
+        try:
+            host = str(ipaddress.ip_address(location['host']))
+            old = urlsplit(values[field])
+            if old.port != 3306 or not old.hostname or not old.scheme or not old.path:
+                raise ValueError
+        except (KeyError, ValueError, TypeError):
+            fail('LEGACY_LOCATION_INVALID')
+        credentials = old.netloc.rsplit('@', 1)[0] + '@' if '@' in old.netloc else ''
+        netloc = credentials + ('[' + host + ']' if ':' in host else host) + ':3306'
+        values[field] = urlunsplit((old.scheme, netloc, old.path, old.query, old.fragment))
+    return values
+
+
+def effective_plan(context: Mapping[str, Any], store):
+    from .operations import OperationPlan
+    plan = OperationPlan.from_value(context['plan'])
+    receipt = context.get('derivation')
+    if receipt is None:
+        return plan
+    if (plan.metadata.get('profile') != 'legacy-migrate' or store is None
+            or receipt.get('plan_sha256') != sha256(canonical_bytes(plan.as_dict()))
+            or receipt.get('prepared_revision') != plan.target_revision):
+        fail('LEGACY_EFFECTIVE_TARGET_INVALID')
+    prepared = store.read_revision(plan.target_revision)
+    target = store.read_revision(receipt['target_revision'])
+    expected_values = relocated_values(prepared, receipt['locations'])
+    if (target.source != prepared.source or target.environment != prepared.environment
+            or dict(target.values) != expected_values or target.role_values != prepared.role_values
+            or target.capability_rules != prepared.capability_rules
+            or target.fingerprint != receipt.get('revision_fingerprint')
+            or (target.revision != prepared.revision and target.parent_revision != prepared.revision)):
+        fail('LEGACY_EFFECTIVE_TARGET_INVALID')
+    return replace(plan, target_revision=target.revision,
+                   metadata={**plan.metadata, 'target_env_sha256': receipt['env_sha256'],
+                             'target_compose_sha256': receipt['compose_sha256']})
+
+
+def resolve_config(app, plan, context, high):
+    from .application import _trusted_directory
+    from .config import CapabilityObservation, build_compose_render
+    from .core import fsync_directory
+    if (plan.metadata.get('profile') != 'legacy-migrate' or context.get('migration_phase') != 'DATA_READY'
+            or app.engine._held_high is not high):
+        fail('LEGACY_CONFIG_PHASE_INVALID')
+    high.assert_valid()
+    root = _trusted_directory(Path(plan.version_root))
+    prepared = app.store.read_revision(plan.target_revision)
+    receipt = context.get('derivation')
+    stage = app.registry_root / 'journal' / plan.operation_id / 'legacy-files'
+    if receipt is None:
+        before_env = read_ordinary(root / '.env', private=True)
+        before_compose = read_ordinary(root / 'docker-compose.yml', private=True)
+        if (sha256(before_env) != plan.metadata['target_env_sha256']
+                or sha256(before_compose) != plan.metadata['target_compose_sha256']):
+            fail('LEGACY_PREPARED_FILES_DRIFT')
+        locations = context['data_receipt']['locations']
+        values = relocated_values(prepared, locations)
+        target = prepared if values == dict(prepared.values) else ConfigRevision.from_values(
+            'legacy-location-' + plan.operation_id, prepared.environment, prepared.source, values,
+            parent_revision=prepared.revision, role_values=prepared.role_values,
+            capability_rules=prepared.capability_rules)
+        enabled = parse_env(before_env.decode('utf-8'))[CONTROLLED_CAPABILITY_KEY] == 'true'
+        class PreparedCapability:
+            def resolve(self, **request):
+                return CapabilityObservation(CONTROLLED_CAPABILITY_KEY, enabled, 'inherit_active', True,
+                    request['source_commit'], request['config_revision'])
+        app._ensure_renderer()
+        rendered = build_compose_render(read_ordinary(root / 'templates/docker-compose.yml').decode('utf-8'),
+            target, renderer=app.renderer, capability_resolver=PreparedCapability())
+        env_data = rendered.env_text.encode('utf-8')
+        compose_data = rendered.compose_text.encode('utf-8')
+        # Unchanged locations reuse the exact preparation bytes and revision.
+        if target.revision == prepared.revision:
+            env_data, compose_data = before_env, before_compose
+        app.store.revisions.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _trusted_directory(app.store.revisions)
+        app.store._write_immutable_revision(target)
+        stage.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _trusted_directory(stage)
+        files = {}
+        for name, data, before in (('.env', env_data, before_env),
+                                    ('docker-compose.yml', compose_data, before_compose)):
+            staged = stage / name
+            if staged.exists():
+                if read_ordinary(staged, private=True) != data:
+                    fail('LEGACY_DERIVATION_STAGE_DRIFT')
+            else:
+                atomic_write(staged, data, replace=False)
+            candidate = stage / (name + '.publish')
+            if candidate.exists():
+                if read_ordinary(candidate, private=True) != data:
+                    fail('LEGACY_DERIVATION_STAGE_DRIFT')
+            else:
+                atomic_write(candidate, data, replace=False)
+            files[name] = {'before_sha256': sha256(before), 'before_identity': file_identity(root / name),
+                           'target_sha256': sha256(data), 'target_identity': file_identity(candidate) if before != data else file_identity(root / name)}
+        receipt = {'operation_id': plan.operation_id, 'plan_sha256': sha256(canonical_bytes(plan.as_dict())),
+                   'prepared_revision': prepared.revision, 'target_revision': target.revision,
+                   'revision_fingerprint': target.fingerprint, 'locations': locations,
+                   'env_sha256': sha256(env_data), 'compose_sha256': sha256(compose_data),
+                   'files': files, 'status': 'STAGED'}
+        context['derivation'] = receipt
+        app.engine._write_journal(context)
+    effective_plan(context, app.store)
+    for name, expected in receipt['files'].items():
+        high.assert_valid()
+        destination = root / name
+        staged = stage / name
+        data = read_ordinary(staged, private=True)
+        if sha256(data) != expected['target_sha256']:
+            fail('LEGACY_DERIVATION_STAGE_DRIFT')
+        raw = read_ordinary(destination, private=True)
+        identity = file_identity(destination)
+        if identity == expected['target_identity'] and sha256(raw) == expected['target_sha256']:
+            continue
+        if identity != expected['before_identity'] or sha256(raw) != expected['before_sha256']:
+            fail('LEGACY_DERIVATION_EXTERNAL_DRIFT')
+        if expected['before_sha256'] == expected['target_sha256']:
+            # No byte change: retain the original inode, not a cosmetic rewrite.
+            continue
+        candidate = stage / (name + '.publish')
+        if file_identity(candidate) != expected['target_identity'] or read_ordinary(candidate, private=True) != data:
+            fail('LEGACY_DERIVATION_STAGE_DRIFT')
+        high.assert_valid()
+        if file_identity(destination) != expected['before_identity']:
+            fail('LEGACY_DERIVATION_EXTERNAL_DRIFT')
+        os.replace(candidate, destination)
+        fsync_directory(destination.parent)
+        if file_identity(destination) != expected['target_identity'] or read_ordinary(destination, private=True) != data:
+            fail('LEGACY_DERIVATION_EXTERNAL_DRIFT')
+    receipt['status'] = 'PUBLISHED'
+    app.engine._write_journal(context)
+    return effective_plan(context, app.store)
+
+
+class FirstMigration:
+    """Fixed stages. Each external mutation has a durable intent and readback.
+
+    An issued/UNKNOWN effect is observed on resume; it is never sent again.
+    Confirmed effects advance the same UUID into its unissued next step.
+    """
+    def __init__(self, engine):
+        self.engine = engine
+
+    def _external(self, plan):
+        adapter = self.engine.adapter
+        return getattr(adapter, 'migration_runtime', None) or MigrationRuntime(adapter, plan, self.engine.journal_dir.parent)
+
+    def _stage(self, context, phase):
+        context.update(migration_phase=phase, phase=phase, status='IN_PROGRESS', detail='')
+        self.engine._write_journal(context)
+
+    def _effect(self, context, high, name, intent, action, confirm):
+        effects = context.setdefault('migration_effects', {})
+        effect = effects.get(name)
+        if effect is None:
+            effect = {'state': 'NOT_ISSUED', 'intent': intent}
+            effects[name] = effect
+            self.engine._write_journal(context)
+        elif effect['intent'] != intent:
+            fail('LEGACY_EFFECT_IDENTITY_CHANGED')
+        if effect['state'] == 'CONFIRMED':
+            return effect['receipt']
+        if effect['state'] == 'NOT_ISSUED':
+            effect['state'] = 'ISSUED'
+            self.engine._write_journal(context)
+            high.assert_valid()
+            try:
+                outcome = action()
+                effect['returned'] = {'status': getattr(outcome, 'status', 'UNKNOWN'),
+                                      'code': getattr(outcome, 'code', '')}
+            except Exception:
+                effect['returned'] = {'status': 'UNKNOWN', 'code': 'LEGACY_EXTERNAL_ACTION_UNKNOWN'}
+            self.engine._write_journal(context)
+        high.assert_valid()
+        receipt = confirm(effect['intent'])
+        if receipt is None:
+            effect['state'] = 'UNKNOWN'
+            self.engine._write_journal(context)
+            fail('LEGACY_EXTERNAL_EFFECT_UNKNOWN')
+        effect.update(state='CONFIRMED', receipt=receipt)
+        self.engine._write_journal(context)
+        return receipt
+
+    def run(self, context, high):
+        engine = self.engine
+        try:
+            plan = engine._context_plan(context)
+            from .operations import OperationPlan
+            original = OperationPlan.from_value(context['plan'])
+            engine._validate_plan(original)
+            if (original.services != MIGRATION_ROLES or original.need_drain != ('pve',)
+                    or original.final_state != 'preserve' or original.metadata.get('previous_source_commit') != LEGACY_SOURCE):
+                fail('LEGACY_MIGRATION_PLAN_INVALID')
+            if context.get('status') == 'COMPLETE':
+                engine._bind_target(context)
+                if engine.effect_verifier is not None and engine.effect_verifier(plan).status != 'PASS':
+                    fail('EFFECT_READBACK_UNKNOWN')
+                return
+            external = self._external(plan)
+            phase = context.get('migration_phase', 'PREPARED')
+            if phase == 'PREPARED':
+                receipt = external.admit(original)
+                observed = observation_value(engine.adapter.observe())
+                context.update(original_observation=observed, admission_before=observed['admission'],
+                               migration_baseline=receipt)
+                self._stage(context, 'ADMITTED')
+                phase = 'ADMITTED'
+            if phase == 'ADMITTED':
+                self._effect(context, high, 'disable', context['original_observation'],
+                    lambda: engine._control_call('disable', high, engine._journal_path(plan.operation_id)),
+                    lambda intent: external.confirm_control(False))
+                self._stage(context, 'OLD_DRAINED')
+                phase = 'OLD_DRAINED'
+            if phase == 'OLD_DRAINED':
+                intent = {role: context['migration_baseline']['objects'][role] for role in WRITERS}
+                def stop():
+                    with high.control(engine.control_lock_path):
+                        return external.stop_writers(intent)
+                self._effect(context, high, 'stop-writers', intent, stop, external.confirm_stopped)
+                self._stage(context, 'WRITERS_STOPPED')
+                phase = 'WRITERS_STOPPED'
+            if phase == 'WRITERS_STOPPED':
+                intent = {'objects': {role: context['migration_baseline']['objects'][role] for role in DATA_ROLES},
+                          'version_root': plan.version_root, 'source_commit': plan.source_commit,
+                          'env_sha256': plan.metadata['target_env_sha256'],
+                          'compose_sha256': plan.metadata['target_compose_sha256']}
+                def recreate():
+                    with high.control(engine.control_lock_path):
+                        return external.recreate_data(plan, intent)
+                data = self._effect(context, high, 'recreate-data', intent, recreate, external.confirm_data)
+                context['data_receipt'] = data
+                self._stage(context, 'DATA_READY')
+                phase = 'DATA_READY'
+            if phase == 'DATA_READY':
+                if engine.migration_resolver is None:
+                    fail('LEGACY_CONFIG_RESOLVER_UNAVAILABLE')
+                external.assert_data(context['data_receipt'])
+                engine.migration_resolver(original, context, high)
+                plan = engine._context_plan(context)
+                external = self._external(plan)
+                self._stage(context, 'CONFIG_RESOLVED')
+                phase = 'CONFIG_RESOLVED'
+            if phase == 'CONFIG_RESOLVED':
+                external.assert_data(context['data_receipt'])
+                receipt = external.database_gates(plan, context['data_receipt'], context['migration_baseline'])
+                if not all(receipt.get(key) is True for key in ('backend_h', 'gateway_h', 'guac_auth', 'guac_schema')):
+                    fail('LEGACY_DATABASE_GATES_FAILED')
+                external.assert_data(context['data_receipt'])
+                external.assert_writers_stopped(context['migration_baseline'])
+                context['database_gate_receipt'] = receipt
+                self._stage(context, 'DATABASE_GATES_PASS')
+                phase = 'DATABASE_GATES_PASS'
+            if phase == 'DATABASE_GATES_PASS':
+                external.assert_data(context['data_receipt'])
+                if context.get('migration_effects', {}).get('start-writers', {}).get('state') in {None, 'NOT_ISSUED'}:
+                    external.assert_writers_stopped(context['migration_baseline'])
+                intent = {'roles': list(WRITERS), 'version_root': plan.version_root,
+                          'source_commit': plan.source_commit, 'revision': plan.target_revision,
+                          'env_sha256': plan.metadata['target_env_sha256'],
+                          'compose_sha256': plan.metadata['target_compose_sha256']}
+                def start():
+                    with high.control(engine.control_lock_path):
+                        return engine.adapter.up(WRITERS, root=Path(plan.version_root), project=plan.project)
+                self._effect(context, high, 'start-writers', intent, start, external.confirm_writers)
+                self._stage(context, 'SERVICES_SWITCHED')
+                phase = 'SERVICES_SWITCHED'
+            if phase in {'SERVICES_SWITCHED', 'TARGET_VERIFIED', 'ACTIVE_SELECTED', 'FEATURES_RESTORED'}:
+                engine._bind_target(context)
+                plan = engine._context_plan(context)
+                external = self._external(plan)
+            if phase == 'SERVICES_SWITCHED':
+                validation = engine.adapter.validate_deployment(plan, 'after')
+                if validation.status != 'PASS' or not all(validation.fields.get(key) is True for key in
+                        ('source_verified', 'images_verified', 'schema_verified', 'dependencies_verified', 'healthy')):
+                    fail('LEGACY_TARGET_UNVERIFIED')
+                external.assert_data(context['data_receipt'])
+                context['activation_receipt'] = dict(validation.fields)
+                self._stage(context, 'TARGET_VERIFIED')
+                phase = 'TARGET_VERIFIED'
+            if phase == 'TARGET_VERIFIED':
+                if not context['admission_before']:
+                    if external.confirm_control(False) is None:
+                        fail('CONTROL_OFF_STATE_CHANGED')
+                    context['external_effects_confirmed'] = True
+                    if not engine._complete_effects(context, plan):
+                        return
+                engine._publish_active(context, allow_retry=True)
+                if not context.get('active_published'):
+                    return
+                self._stage(context, 'ACTIVE_SELECTED')
+                phase = 'ACTIVE_SELECTED'
+            if phase == 'ACTIVE_SELECTED':
+                if context['admission_before']:
+                    self._effect(context, high, 'enable', {'root': plan.version_root, 'source': plan.source_commit,
+                        'revision': plan.target_revision},
+                        lambda: engine._control_call('enable', high, engine._journal_path(plan.operation_id)),
+                        lambda intent: external.confirm_control(True))
+                elif external.confirm_control(False) is None:
+                    fail('CONTROL_OFF_STATE_CHANGED')
+                context['external_effects_confirmed'] = True
+                self._stage(context, 'FEATURES_RESTORED')
+                phase = 'FEATURES_RESTORED'
+            if phase == 'FEATURES_RESTORED':
+                if engine._complete_effects(context, plan):
+                    engine._publish_revision(context, allow_retry=True)
+        except (ReleaseError, OSError, ValueError, KeyError, TypeError) as exc:
+            engine._unknown(context, exc.code if isinstance(exc, ReleaseError) else 'LEGACY_MIGRATION_UNKNOWN')
+
+
+class MigrationRuntime:
+    """Concrete Docker and original H/mysql consumers for the finite stages."""
+    def __init__(self, adapter, plan, registry):
+        self.adapter, self.plan, self.registry = adapter, plan, registry
+        self.reader = LegacyRuntimeReader.__new__(LegacyRuntimeReader)
+        self.reader.env = adapter._env()
+        self.root = Path(plan.version_root)
+        self.values = parse_env(read_ordinary(self.root / '.env', private=True).decode('utf-8'))
+        self._rendered = None
+
+    def rendered(self):
+        if self._rendered is None:
+            from .config import SubprocessComposeRenderer
+            self._rendered = SubprocessComposeRenderer(command_path=self.adapter.host_path).render_json(
+                read_ordinary(self.root / 'docker-compose.yml', private=True).decode('utf-8'),
+                self.values, project_directory=str(self.root))
+        return self._rendered
+
+    def admit(self, plan):
+        from .material import verify_release
+        verify_release(self.root, expected_source=plan.source_commit)
+        if (sha256(read_ordinary(self.root / '.env', private=True)) != plan.metadata['target_env_sha256']
+                or sha256(read_ordinary(self.root / 'docker-compose.yml', private=True)) != plan.metadata['target_compose_sha256']):
+            fail('DEPLOY_PLAN_STALE')
+        assert_registration_ready(self.registry)
+        record = read_private_json(self.registry / 'legacy-acceptance.json')
+        if record.get('status') != 'ACCEPTED' or record.get('source_commit') != LEGACY_SOURCE:
+            fail('LEGACY_SOURCE_UNACCEPTED')
+        window = read_private_json(self.registry / 'legacy-maintenance-window.json')
+        validate_window(window, environment=plan.environment, operation_id=plan.operation_id,
+                        project=plan.project, root=plan.metadata['previous_version_root'])
+        if window.get('target_source_commit') != plan.source_commit or window.get('target_version_root') != plan.version_root:
+            fail('LEGACY_WINDOW_INVALID')
+        registration = read_private_json(self.registry / 'journal' / (record['operation_id'] + '.json'))
+        payload = read_private_json(Path(registration['input_path']))
+        layout, digest = verify_legacy_source(Path(record['version_root']) / 'deploy/p2-003')
+        if digest != record['manifest_sha256']:
+            fail('LEGACY_MANIFEST_HASH_MISMATCH')
+        sample = LegacyRuntimeReader(payload, layout).sample(payload, layout)
+        if (sample['guac_schema_sha256'] != record['guac_schema_sha256']
+                or sample['objects'] != record['sample']['objects']
+                or sample['role_values'] != record['sample']['role_values']):
+            fail('LEGACY_BASELINE_CHANGED')
+        # Configured target roles, physical existing resources and loaded image
+        # identity are checked now. H is deliberately deferred until data ready.
+        rendered = self.rendered()
+        for name, volume in rendered.get('volumes', {}).items():
+            result = json.loads(self.reader.run(['docker', 'volume', 'inspect', volume['name']]))
+            if len(result) != 1 or result[0]['Name'] != volume['name']:
+                fail('LEGACY_PHYSICAL_RESOURCE_INVALID')
+        for network in rendered.get('networks', {}).values():
+            result = json.loads(self.reader.run(['docker', 'network', 'inspect', network['name']]))
+            if len(result) != 1 or result[0]['Name'] != network['name']:
+                fail('LEGACY_PHYSICAL_RESOURCE_INVALID')
+        from .application import _trusted_file
+        for secret in rendered.get('secrets', {}).values():
+            read_ordinary(_trusted_file(Path(secret['file'])), private=True)
+        manifest = json.loads(read_ordinary(self.root / 'offline-images/MANIFEST.json'))
+        for item in manifest:
+            image = json.loads(self.reader.run(['docker', 'image', 'inspect', item['image']]))[0]
+            if image['Id'] != item['image_id']:
+                fail('LEGACY_TARGET_IMAGE_INVALID')
+        # DB existence is proven by read-only original clients, with no schema
+        # initializer, migration job or privilege mutation.
+        sample['databases'] = {role: self._database_identity(role, sample['objects'][role]['id'])
+                               for role in ('app-mysql', 'gateway-db')}
+        return sample
+
+    def _row(self, cid):
+        if not re.fullmatch(r'[0-9a-f]{64}', cid):
+            fail('LEGACY_OBJECT_IDENTITY_INVALID')
+        rows = json.loads(self.reader.run(['docker', 'inspect', cid]))
+        if len(rows) != 1 or rows[0].get('Id') != cid:
+            fail('LEGACY_OBJECT_IDENTITY_INVALID')
+        return rows[0]
+
+    def _service(self, role):
+        raw = self.reader.run(['docker', 'ps', '-aq', '--no-trunc', '--filter',
+            'label=com.docker.compose.project=' + self.plan.project, '--filter',
+            'label=com.docker.compose.service=' + role]).decode('ascii').splitlines()
+        if len(raw) != 1 or not re.fullmatch(r'[0-9a-f]{64}', raw[0]):
+            fail('LEGACY_OBJECT_IDENTITY_INVALID')
+        row = self._row(raw[0])
+        service = self.rendered()['services'][role]
+        image = json.loads(self.reader.run(['docker', 'image', 'inspect', service['image']]))[0]
+        validate_container(row, role=role, project=self.plan.project, service=service,
+                           rendered=self.rendered(), image=image, cid=raw[0])
+        labels = row['Config']['Labels']
+        if (labels.get('com.docker.compose.project.working_dir') != str(self.root)
+                or labels.get('com.docker.compose.project.config_files') != str(self.root / 'docker-compose.yml')):
+            fail('LEGACY_CREATION_SOURCE_INVALID')
+        return row
+
+    def confirm_control(self, enabled):
+        try:
+            observed = observation_value(self.adapter.observe())
+        except ReleaseError:
+            return None
+        if observed['db_enabled'] is not enabled or observed['admission'] is not enabled:
+            return None
+        return observed
+
+    def stop_writers(self, intent):
+        from .owner import ActionOutcome
+        for role, identity in intent.items():
+            row = self._row(identity['id'])
+            if container_identity(row) != identity:
+                fail('LEGACY_EFFECT_IDENTITY_CHANGED')
+        self.reader.run(['docker', 'stop', '--time', '60', *[intent[role]['id'] for role in WRITERS]], timeout=480)
+        return ActionOutcome('PASS', 'LEGACY_WRITERS_STOPPED')
+
+    def confirm_stopped(self, intent):
+        receipts = {}
+        try:
+            for role, identity in intent.items():
+                row = self._row(identity['id'])
+                if container_identity(row) != identity or row['State']['Running'] is not False:
+                    return None
+                exit_code = row['State'].get('ExitCode')
+                if exit_code != 0:
+                    # Nonzero/137 is retained as a condition requiring an
+                    # explicit later PM receipt, never labeled graceful.
+                    return None
+                receipts[role] = {'id': identity['id'], 'exit_code': exit_code, 'normal_exit': True}
+        except (ReleaseError, ValueError, KeyError, TypeError):
+            return None
+        return receipts
+
+    def assert_writers_stopped(self, baseline):
+        for role in WRITERS:
+            row = self._row(baseline['objects'][role]['id'])
+            if row['State']['Running'] is not False or container_identity(row) != baseline['objects'][role]:
+                fail('LEGACY_WRITER_STATE_CHANGED')
+
+    def _database_identity(self, role, cid):
+        if role not in {'app-mysql', 'gateway-db'}:
+            fail('LEGACY_DATABASE_ROLE_INVALID')
+        prefix = 'APP' if role == 'app-mysql' else 'GATEWAY'
+        secret = 'app_db_password' if role == 'app-mysql' else 'gateway_db_password'
+        raw = self.reader.run(['docker', 'exec', cid, 'sh', '-c',
+            'export MYSQL_PWD="$(cat /run/secrets/' + secret + ')"; exec mysql --protocol=TCP --host=127.0.0.1 --batch --skip-column-names "$@"',
+            'remoteops-db-read', '--user=' + self.values[prefix + '_MYSQL_USER'],
+            '--database=' + self.values[prefix + '_MYSQL_DATABASE'],
+            '--execute=SELECT DATABASE(),@@server_uuid;SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE();'], timeout=60)
+        rows = raw.decode('utf-8').splitlines()
+        if len(rows) != 2 or not rows[1].isdigit() or int(rows[1]) < 1:
+            fail('LEGACY_DATABASE_IDENTITY_INVALID')
+        return sha256(raw)
+
+    def recreate_data(self, plan, intent):
+        from .owner import ActionOutcome
+        # Verify actual old objects/physical resources immediately before up.
+        for role, identity in intent['objects'].items():
+            if container_identity(self._row(identity['id'])) != identity:
+                fail('LEGACY_EFFECT_IDENTITY_CHANGED')
+        self.reader.run(['docker', 'compose', '--project-name', plan.project,
+            '--project-directory', plan.version_root, '--env-file', str(self.root / '.env'),
+            '-f', str(self.root / 'docker-compose.yml'), 'up', '-d', '--wait', '--wait-timeout', '120',
+            '--force-recreate', '--pull', 'never', '--no-build', '--no-deps', *DATA_ROLES], timeout=180)
+        return ActionOutcome('PASS', 'LEGACY_DATA_RECREATED')
+
+    def confirm_data(self, intent):
+        objects, locations, databases = {}, {}, {}
+        try:
+            for role in DATA_ROLES:
+                row = self._service(role)
+                state = row['State']
+                if (state.get('Running') is not True or row['Id'] == intent['objects'][role]['id']
+                        or (role != 'guacd' and state.get('Health', {}).get('Status') != 'healthy')):
+                    return None
+                identity = container_identity(row)
+                previous = intent['objects'][role]
+                if (identity['mounts'] != previous['mounts']
+                        or {key: item['id'] for key, item in identity['networks'].items()}
+                        != {key: item['id'] for key, item in previous['networks'].items()}):
+                    return None
+                objects[role] = identity
+                if role in HOST_FIELDS:
+                    networks = row['NetworkSettings']['Networks']
+                    service_networks = self.rendered()['services'][role]['networks']
+                    if len(service_networks) != 1:
+                        return None
+                    network = self.rendered()['networks'][next(iter(service_networks))]['name']
+                    connection = networks[network]
+                    locations[role] = {'cid': row['Id'], 'network': network,
+                        'network_id': connection['NetworkID'], 'host': connection['IPAddress'], 'port': 3306}
+                    databases[role] = self._database_identity(role, row['Id'])
+            return {'objects': objects, 'locations': locations, 'databases': databases}
+        except (ReleaseError, ValueError, TypeError, KeyError):
+            return None
+
+    def assert_data(self, receipt):
+        for role, identity in receipt['objects'].items():
+            row = self._service(role)
+            if container_identity(row) != identity or row['State'].get('Running') is not True:
+                fail('LEGACY_DATA_IDENTITY_CHANGED')
+            if role in HOST_FIELDS and self._database_identity(role, row['Id']) != receipt['databases'][role]:
+                fail('LEGACY_DATABASE_IDENTITY_INVALID')
+
+    def database_gates(self, plan, data, baseline):
+        gates = {}
+        for role in ('backend', 'gateway'):
+            gate = subprocess.run([str(self.root / 'scripts/fe012-21-contract-preflight.sh'), 'SERVICE', '--host-preflight'],
+                cwd=self.root, env=self.adapter._h_env(role), stdin=subprocess.DEVNULL,
+                capture_output=True, timeout=90, check=False)
+            gates[role + '_h'] = (gate.returncode == 0 and
+                ('FE012_21_PREFLIGHT=PASS MODE=SERVICE SCOPE=HOST_SCHEMA ROLE=' + role).encode() in gate.stdout.splitlines())
+        fingerprint = guac_fingerprint(self.reader, data['objects']['guac-db']['id'], self.values)
+        gates.update(guac_auth=True, guac_schema=fingerprint == baseline['guac_schema_sha256'])
+        return gates
+
+    def confirm_writers(self, intent):
+        try:
+            objects = {}
+            for role in WRITERS:
+                row = self._service(role)
+                if (row['State'].get('Running') is not True
+                        or (self.rendered()['services'][role].get('healthcheck')
+                            and row['State'].get('Health', {}).get('Status') != 'healthy')):
+                    return None
+                objects[role] = container_identity(row)
+            return objects
+        except (ReleaseError, ValueError, TypeError, KeyError):
+            return None

@@ -50,6 +50,11 @@ def _parser() -> argparse.ArgumentParser:
     importer = config.add_parser("import")
     importer.add_argument("--snapshot", required=True)
     importer.add_argument("--revision", required=True)
+    legacy = commands.add_parser('legacy').add_subparsers(
+        dest='action', required=True, parser_class=_Parser)
+    register = legacy.add_parser('register')
+    register.add_argument('--input', required=True)
+    register.add_argument('--operation-id', required=True)
     preparation = config.add_parser('prepare')
     preparation.add_argument('--target-revision', required=True)
     preparation.add_argument('--operation-id')
@@ -71,7 +76,8 @@ def _parser() -> argparse.ArgumentParser:
     )
     plan = deploy.add_parser("plan")
     plan.add_argument("--target-revision", required=True)
-    plan.add_argument("--services", nargs="+", required=True)
+    plan.add_argument("--services", nargs="+", default=[])
+    plan.add_argument('--profile', choices=['ordinary', 'legacy-migrate'], default='ordinary')
     plan.add_argument("--output", required=True)
     apply = deploy.add_parser("apply")
     apply.add_argument("--plan", required=True)
@@ -198,18 +204,21 @@ def main(
                 from .application import RuntimeApplication
 
                 application_factory = RuntimeApplication
-            application = application_factory(
-                registry_root=args.registry_root,
-                environment=args.environment,
-                version_root=args.version_directory,
-            )
             values = vars(args).copy()
             family = values.pop("family")
             action = values.pop("action", None)
             for key in ["registry_root", "environment", "version_directory"]:
                 values.pop(key, None)
             request = {"command": family + (" " + action if action else ""), **values}
-            payload = _public(dict(application.execute(request)))
+            bootstrap = getattr(application_factory, 'bootstrap_request', None)
+            result = bootstrap(registry_root=args.registry_root, environment=args.environment,
+                               request=request) if bootstrap else None
+            if result is None:
+                application = application_factory(
+                    registry_root=args.registry_root, environment=args.environment,
+                    version_root=args.version_directory)
+                result = application.execute(request)
+            payload = _public(dict(result))
         print(json.dumps(payload, sort_keys=True), file=stdout)
         return 0
     except _InputError:

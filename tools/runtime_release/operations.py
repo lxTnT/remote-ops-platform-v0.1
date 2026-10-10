@@ -776,6 +776,7 @@ class OperationEngine:
         input_validator: Callable[[OperationPlan], Any] | None = None,
         target_adapter_factory: Callable[[OperationPlan], ActionAdapter] | None = None,
         owner_controller: OwnerController | None = None,
+        migration_resolver: Callable[..., Any] | None = None,
     ):
         self.root = Path(root).resolve()
         self.environment = environment
@@ -806,11 +807,12 @@ class OperationEngine:
         self.input_validator = input_validator
         self.target_adapter_factory = target_adapter_factory
         self.owner_controller = owner_controller
+        self.migration_resolver = migration_resolver
         self._held_high: HeldLock | None = None
         self._bound_target: dict[str, str] | None = None
 
     def _bind_target(self, context: dict[str, Any]) -> None:
-        plan = OperationPlan.from_value(context['plan'])
+        plan = self._context_plan(context)
         target = {'operation_id': plan.operation_id, 'version_root': plan.version_root,
                   'source_commit': plan.source_commit, 'project': plan.project}
         if context.get('observation_target', target) != target:
@@ -830,6 +832,10 @@ class OperationEngine:
                 'source_commit': plan.source_commit, 'project': plan.project}:
             _raise('TARGET_ADAPTER_IDENTITY_INVALID')
         return self.adapter
+
+    def _context_plan(self, context: Mapping[str, Any]) -> OperationPlan:
+        from .legacy import effective_plan
+        return effective_plan(context, self.revision_store)
 
     @contextmanager
     def _operation_lock(self):
@@ -957,7 +963,11 @@ class OperationEngine:
             if plan.kind == "config":
                 self._apply_config(context, high)
             elif plan.kind == "deploy":
-                self._apply_deployment(context, high)
+                if plan.metadata.get('profile') == 'legacy-migrate':
+                    from .legacy import FirstMigration
+                    FirstMigration(self).run(context, high)
+                else:
+                    self._apply_deployment(context, high)
             else:
                 _raise("OPERATION_KIND_INVALID")
         return self._result(context)
@@ -988,6 +998,10 @@ class OperationEngine:
         if context.get("operation_id") != operation_id:
             _raise("OPERATION_ID_MISMATCH")
         status = context.get("status")
+        if context.get('plan', {}).get('metadata', {}).get('profile') == 'legacy-migrate':
+            from .legacy import FirstMigration
+            FirstMigration(self).run(context, high)
+            return self._result(context)
         if context.get('operation') == 'owner-restore':
             if self.owner_controller is None:
                 _raise('OWNER_CONTROLLER_UNAVAILABLE')
@@ -1521,7 +1535,7 @@ class OperationEngine:
             context["detail"] = "EFFECT_COMPLETION_RECEIPT_REQUIRED"
             self._write_journal(context)
             return
-        plan = OperationPlan.from_value(context["plan"])
+        plan = self._context_plan(context)
         if self.effect_verifier is not None:
             evidence = _outcome(self.effect_verifier(plan))
             if evidence.status != 'PASS':
@@ -1568,7 +1582,7 @@ class OperationEngine:
         self, context: dict[str, Any], *, allow_retry: bool = False
     ) -> None:
         self._assert_operation_lock()
-        plan = OperationPlan.from_value(context["plan"])
+        plan = self._context_plan(context)
         if self.active_store is None:
             return
         if allow_retry and context.get('effect_completed') and self.effect_verifier is not None:

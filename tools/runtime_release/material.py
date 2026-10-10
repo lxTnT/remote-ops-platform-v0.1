@@ -64,6 +64,7 @@ _RUNTIME_RELEASE_FILES = tuple(
         "owner",
         "operations",
         "application",
+        "legacy",
         "cli",
     )
 )

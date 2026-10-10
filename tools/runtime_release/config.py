@@ -3209,6 +3209,8 @@ class CurrentConfigStore:
         return self.revisions / f"{revision}.json"
 
     def read_current(self) -> CurrentConfigState | None:
+        from .legacy import assert_registration_ready
+        assert_registration_ready(self.root)
         if not self.pointer_path.exists():
             return None
         raw = self._reader(
@@ -3240,6 +3242,8 @@ class CurrentConfigStore:
         return self.read_current()
 
     def read_revision(self, revision: str) -> ConfigRevision:
+        from .legacy import assert_registration_ready
+        assert_registration_ready(self.root)
         path = self._revision_path(revision)
         raw = self._reader(path, expected_uid=self.expected_uid, private=True)
         try:
@@ -3256,6 +3260,8 @@ class CurrentConfigStore:
         return result
 
     def read_active_selection(self) -> dict[str, Any] | None:
+        from .legacy import assert_registration_ready
+        assert_registration_ready(self.root)
         if not self.active_selection_path.exists():
             return None
         raw = self._reader(

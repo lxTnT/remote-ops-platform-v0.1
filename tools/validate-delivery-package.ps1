@@ -252,6 +252,7 @@ function Assert-FlatV2Package {
         'scripts/runtime_release/owner.py',
         'scripts/runtime_release/operations.py',
         'scripts/runtime_release/application.py',
+        'scripts/runtime_release/legacy.py',
         'scripts/runtime_release/cli.py',
         'templates/docker-compose.yml',
         'templates/.env.example',

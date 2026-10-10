@@ -42,7 +42,7 @@ try:
         if path.is_absolute() or '..' in path.parts or name in manifest:reject()
         manifest[name]=digest
     dependencies=['scripts/remoteops','scripts/runtime-layout.py','scripts/layout_common.sh']
-    dependencies += ['scripts/runtime_release/'+name+'.py' for name in ['__init__','core','layout','material','config','locks','owner','operations','application','cli']]
+    dependencies += ['scripts/runtime_release/'+name+'.py' for name in ['__init__','core','layout','material','config','locks','owner','operations','application','legacy','cli']]
     sources={}
     for name in dependencies:
         payload=ordinary(root/name)

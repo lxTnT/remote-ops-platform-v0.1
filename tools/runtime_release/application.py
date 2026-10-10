@@ -283,6 +283,40 @@ class _OwnedCapabilityResolver:
 class RuntimeApplication:
     """Finite production command facade used by the thin CLI."""
 
+    @classmethod
+    def bootstrap_request(cls, *, registry_root, environment, request, collector=None,
+                          high_lock_path=None, control_lock_path=None):
+        from .legacy import LegacyRegistration, registration_journals
+        command = request.get('command')
+        root = _trusted_directory(Path(registry_root))
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,62}', environment):
+            _fail('ENVIRONMENT_INVALID')
+        environment_root = root / environment
+        registration = command == 'legacy register'
+        journal = None
+        if environment_root.exists():
+            _trusted_directory(environment_root)
+            journals = list(registration_journals(environment_root))
+            if command == 'deploy resume':
+                journal = next((value for _, value in journals
+                                if value.get('operation_id') == request.get('operation_id')), None)
+            if command == 'status':
+                pending = next((value for _, value in journals if value.get('status') != 'COMMITTED'), None)
+                if pending is not None:
+                    return {'status': 'REGISTERING', 'journal': {
+                        key: pending[key] for key in ('kind', 'phase', 'status', 'operation_id')}}
+        if not registration and journal is None:
+            return None
+        options = {'collector': collector}
+        if high_lock_path is not None:
+            options['high_lock_path'] = high_lock_path
+        if control_lock_path is not None:
+            options['control_lock_path'] = control_lock_path
+        bootstrap = LegacyRegistration(root, environment, **options)
+        if registration:
+            return bootstrap.register(Path(request['input']), request['operation_id'])
+        return bootstrap.resume(request['operation_id'])
+
     def __init__(
         self,
         registry_root: Path,
@@ -301,6 +335,8 @@ class RuntimeApplication:
             _fail("ENVIRONMENT_INVALID")
         self.environment = environment
         self.registry_root = self._trusted_environment_root(base_root / environment)
+        from .legacy import assert_registration_ready
+        assert_registration_ready(self.registry_root)
         self.store = CurrentConfigStore(self.registry_root, environment=environment)
         self.snapshot_loader = snapshot_loader
         self.material_verifier = material_verifier or verify_release
@@ -401,6 +437,7 @@ class RuntimeApplication:
             input_validator=self._validate_operation_inputs,
             target_adapter_factory=self._target_adapter,
             owner_controller=self.owner_controller,
+            migration_resolver=self._resolve_migration_config,
         )
         self._runtime_ready = True
 
@@ -531,6 +568,8 @@ class RuntimeApplication:
         legacy = None
         if root is None:
             root, legacy = self._control_root()
+        elif root.name == 'p2-003' and root.parent.name == 'deploy':
+            legacy = self._accepted_legacy_layout(root)
         elif (
             self._selected_legacy_layout is not None
             and Path(self._selected_legacy_layout.runtime_root).resolve()
@@ -1002,6 +1041,7 @@ class RuntimeApplication:
         need_drain: Sequence[str] = ("pve",),
         version_root: Path | None = None,
         output: Path | None = None,
+        profile: str = 'ordinary',
     ) -> Mapping[str, Any]:
         revision = self.store.read_revision(target_revision)
         root = (
@@ -1030,6 +1070,16 @@ class RuntimeApplication:
         if current is None and parse_env(env_raw.decode('utf-8'), schema=DEFAULT_SCHEMA).get(CONTROLLED_CAPABILITY_KEY) != 'false':
             _fail('CONFIG_INITIAL_CAPABILITY_INVALID')
         active = self.store.read_active_selection()
+        if profile == 'legacy-migrate':
+            from .legacy import MIGRATION_ROLES, LEGACY_SOURCE
+            if (current is None or not active or active.get('source_commit') != LEGACY_SOURCE
+                    or self.store.read_revision(current.revision).source.source_commit != LEGACY_SOURCE
+                    or (services and set(services) != set(MIGRATION_ROLES))):
+                _fail('LEGACY_MIGRATION_PLAN_INVALID')
+            self._accepted_legacy_layout(Path(str(active['version_root'])) / 'deploy/p2-003')
+            services = MIGRATION_ROLES
+        elif profile != 'ordinary':
+            _fail('DEPLOY_PROFILE_INVALID')
         if not services:
             services = ('app-mysql', 'api', 'frontend', 'sync-worker', 'revoke-worker',
                         'gateway-db', 'gateway', 'gateway-worker', 'guac-db', 'guacd', 'guacamole')
@@ -1044,6 +1094,7 @@ class RuntimeApplication:
             need_drain=need_drain if current else (),
             base_revision=current.revision if current else '',
             metadata={
+                'profile': profile,
                 "previous_version_root": active.get("version_root")
                 if active
                 else str(root),
@@ -1291,6 +1342,7 @@ class RuntimeApplication:
                 if request.get("version_root")
                 else None,
                 output=Path(str(request["output"])),
+                profile=str(request.get('profile', 'ordinary')),
             )
         if command == "deploy apply":
             return self.apply({"plan": str(request["plan"])})
@@ -1519,6 +1571,10 @@ class RuntimeApplication:
         self.renderer = SubprocessComposeRenderer(
             executable=executable, command_path=paths
         )
+
+    def _resolve_migration_config(self, plan, context, high):
+        from .legacy import resolve_config
+        return resolve_config(self, plan, context, high)
 
     def _publish_config_files(self, plan: OperationPlan, phase: str) -> ActionOutcome:
         config_payload = plan.metadata.get("config_plan")
