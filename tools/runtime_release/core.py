@@ -53,9 +53,15 @@ def read_ordinary(
     current = path.lstat()
 
     def identity(s):
-        return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_mode)
+        # Windows path stat exposes creation time through st_ctime while
+        # descriptor stat can expose change time. Birth time is consistent
+        # across both APIs; descriptor change time is also checked below.
+        timestamp = getattr(s, 'st_birthtime_ns', s.st_ctime_ns) if os.name == 'nt' else s.st_ctime_ns
+        return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, timestamp,
+                s.st_mode, s.st_uid, s.st_gid, s.st_nlink)
 
-    if identity(before) != identity(after) or identity(after) != identity(current):
+    if (identity(before) != identity(after) or identity(after) != identity(current)
+            or opened.st_ctime_ns != after.st_ctime_ns):
         raise ReleaseError("INPUT_CHANGED")
     return data
 

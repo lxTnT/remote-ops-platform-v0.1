@@ -135,7 +135,12 @@ def actual_env_text(control: str = "true") -> str:
 
 def role_snapshots(actual: bool = False) -> dict[str, RoleSnapshot]:
     raw = {
-        "app-mysql": {},
+        "app-mysql": {
+            "environment": {
+                "MYSQL_DATABASE": "app_actual",
+                "MYSQL_USER": "app_user",
+            }
+        },
         "api": {
             "environment": {
                 "APP_DATABASE_HOST": "app-mysql",
@@ -150,10 +155,20 @@ def role_snapshots(actual: bool = False) -> dict[str, RoleSnapshot]:
         "revoke-worker": {"APP_DATABASE_NAME": "app_actual", "APP_DATABASE_USER": "app_user"},
         "proxmox-refresh-worker": {"APP_DATABASE_NAME": "app_actual", "APP_DATABASE_USER": "app_user"},
         "frontend": {},
-        "gateway-db": {},
+        "gateway-db": {
+            "environment": {
+                "MYSQL_DATABASE": "gateway_actual",
+                "MYSQL_USER": "gateway_user",
+            }
+        },
         "gateway": {"GATEWAY_DATABASE_NAME": "gateway_actual", "GATEWAY_DATABASE_USER": "gateway_user"},
         "gateway-worker": {"GATEWAY_DATABASE_NAME": "gateway_actual", "GATEWAY_DATABASE_USER": "gateway_user"},
-        "guac-db": {},
+        "guac-db": {
+            "environment": {
+                "MYSQL_DATABASE": "guac_actual",
+                "MYSQL_USER": "guac_user",
+            }
+        },
         "guacd": {"environment": {"LOG_LEVEL": "info"}},
         "guacamole": {"MYSQL_DATABASE": "guac_actual", "MYSQL_USERNAME": "guac_user"},
     }
@@ -557,6 +572,48 @@ class ConfigTests(unittest.TestCase):
             capability_resolver=Resolver(value=False),
         )
         self.assertEqual(result.role_values["api"].database_client.database, "app_actual")
+        approved_values = dict(draft.values)
+        approved_values["APP_MYSQL_DATABASE"] = "app_next"
+        approved_roles = render_role_expectations(
+            draft.role_values,
+            base_values=draft.values,
+            target_values=approved_values,
+            approved_fields=("APP_MYSQL_DATABASE",),
+        )
+        approved_draft = replace(
+            draft,
+            values=approved_values,
+            role_values=approved_roles,
+        )
+        with self.assertRaisesRegex(ReleaseError, "CONFIG_ROLE_REFERENCE_UNEXPRESSED"):
+            build_compose_render(
+                "services: {}\n",
+                approved_draft,
+                renderer=FakeComposeAdapter(rendered),
+                capability_resolver=Resolver(value=False),
+            )
+        for role in (
+            "api",
+            "sync-worker",
+            "revoke-worker",
+            "proxmox-refresh-worker",
+        ):
+            services[role]["environment"]["APP_DATABASE_NAME"] = "app_next"
+        services["app-mysql"]["environment"]["MYSQL_DATABASE"] = "app_next"
+        build_compose_render(
+            "services: {}\n",
+            approved_draft,
+            renderer=FakeComposeAdapter(rendered),
+            capability_resolver=Resolver(value=False),
+        )
+        for role in (
+            "api",
+            "sync-worker",
+            "revoke-worker",
+            "proxmox-refresh-worker",
+        ):
+            services[role]["environment"]["APP_DATABASE_NAME"] = "app_actual"
+        services["app-mysql"]["environment"]["MYSQL_DATABASE"] = "app_actual"
         services["api"]["volumes"][0]["type"] = "bind"
         with self.assertRaisesRegex(ReleaseError, "CONFIG_ROLE_REFERENCE_UNEXPRESSED"):
             build_compose_render(
@@ -680,9 +737,50 @@ class ConfigTests(unittest.TestCase):
             expectations["api"].environment["APP_DATABASE_NAME"],
             "app_next",
         )
+        self.assertEqual(expectations["api"].database_client.database, "app_next")
+        self.assertEqual(
+            expectations["app-mysql"].environment["MYSQL_DATABASE"],
+            "app_next",
+        )
         self.assertEqual(
             expectations["gateway"].environment["GATEWAY_DATABASE_NAME"],
             "gateway_actual",
+        )
+        db_target = dict(base)
+        db_target.update(
+            {
+                "GATEWAY_MYSQL_DATABASE": "gateway_next",
+                "GATEWAY_MYSQL_USER": "gateway_user_next",
+                "GUACAMOLE_MYSQL_DATABASE": "guac_next",
+                "GUACAMOLE_MYSQL_USER": "guac_user_next",
+            }
+        )
+        db_expectations = render_role_expectations(
+            draft.role_values,
+            base_values=base,
+            target_values=db_target,
+            approved_fields=(
+                "GATEWAY_MYSQL_DATABASE",
+                "GATEWAY_MYSQL_USER",
+                "GUACAMOLE_MYSQL_DATABASE",
+                "GUACAMOLE_MYSQL_USER",
+            ),
+        )
+        self.assertEqual(
+            db_expectations["gateway"].database_client.database,
+            "gateway_next",
+        )
+        self.assertEqual(
+            db_expectations["gateway-db"].environment["MYSQL_USER"],
+            "gateway_user_next",
+        )
+        self.assertEqual(
+            db_expectations["guacamole"].database_client.username,
+            "guac_user_next",
+        )
+        self.assertEqual(
+            db_expectations["guac-db"].environment["MYSQL_DATABASE"],
+            "guac_next",
         )
         target["APP_CORS_ORIGINS"] = '["https://wrong"]'
         with self.assertRaisesRegex(ReleaseError, "CONFIG_PLAN_FIELD_UNAUTHORIZED"):

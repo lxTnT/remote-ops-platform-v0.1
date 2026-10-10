@@ -1770,13 +1770,59 @@ def validate_secret_role_isolation(compose_json: Mapping[str, Any]) -> None:
                 raise _error("SECRET_ROLE_VIOLATION")
 
 
-_ROLE_DATABASE_PROJECTIONS = {
-    "APP_MYSQL_DATABASE": "APP_DATABASE_NAME",
-    "APP_MYSQL_USER": "APP_DATABASE_USER",
-    "GATEWAY_MYSQL_DATABASE": "GATEWAY_DATABASE_NAME",
-    "GATEWAY_MYSQL_USER": "GATEWAY_DATABASE_USER",
-    "GUACAMOLE_MYSQL_DATABASE": "MYSQL_DATABASE",
-    "GUACAMOLE_MYSQL_USER": "MYSQL_USERNAME",
+_ROLE_DATABASE_TARGETS = {
+    **{
+        role: (
+            "APP_MYSQL_DATABASE",
+            "APP_MYSQL_USER",
+            "APP_DATABASE_NAME",
+            "APP_DATABASE_USER",
+        )
+        for role in (
+            *APP_DATABASE_CLIENTS,
+            *APP_DATABASE_INIT_CLIENTS,
+            "p2-003e-readiness-gate",
+        )
+    },
+    "app-mysql": (
+        "APP_MYSQL_DATABASE",
+        "APP_MYSQL_USER",
+        "MYSQL_DATABASE",
+        "MYSQL_USER",
+    ),
+    **{
+        role: (
+            "GATEWAY_MYSQL_DATABASE",
+            "GATEWAY_MYSQL_USER",
+            "GATEWAY_DATABASE_NAME",
+            "GATEWAY_DATABASE_USER",
+        )
+        for role in (*GATEWAY_DATABASE_CLIENTS, *GATEWAY_DATABASE_INIT_CLIENTS)
+    },
+    "gateway-db": (
+        "GATEWAY_MYSQL_DATABASE",
+        "GATEWAY_MYSQL_USER",
+        "MYSQL_DATABASE",
+        "MYSQL_USER",
+    ),
+    "guacamole": (
+        "GUACAMOLE_MYSQL_DATABASE",
+        "GUACAMOLE_MYSQL_USER",
+        "MYSQL_DATABASE",
+        "MYSQL_USERNAME",
+    ),
+    "guac-db": (
+        "GUACAMOLE_MYSQL_DATABASE",
+        "GUACAMOLE_MYSQL_USER",
+        "MYSQL_DATABASE",
+        "MYSQL_USER",
+    ),
+    "guac-db-init": (
+        "GUACAMOLE_MYSQL_DATABASE",
+        "GUACAMOLE_MYSQL_USER",
+        "MYSQL_DATABASE",
+        "MYSQL_USERNAME",
+    ),
 }
 
 
@@ -1809,12 +1855,40 @@ def render_role_expectations(
     if changed - approved:
         raise _error("CONFIG_PLAN_FIELD_UNAUTHORIZED")
     expectations = dict(actual_roles)
+    target_clients = {item.client: item for item in map_database_clients(target)}
+    for role, projection in _ROLE_DATABASE_TARGETS.items():
+        snapshot = expectations.get(role)
+        if snapshot is None:
+            continue
+        database_key, user_key, database_env_key, user_env_key = projection
+        environment = dict(snapshot.environment)
+        changed_role_database = False
+        if database_key in changed and database_env_key in environment:
+            environment[database_env_key] = target[database_key]
+            changed_role_database = True
+        if user_key in changed and user_env_key in environment:
+            environment[user_env_key] = target[user_key]
+            changed_role_database = True
+        updated = snapshot
+        if changed_role_database:
+            updated = replace(updated, environment=environment)
+        if snapshot.database_client is not None and role in target_clients:
+            updated = replace(updated, database_client=target_clients[role])
+        expectations[role] = updated
     for key in changed:
-        role_key = _ROLE_DATABASE_PROJECTIONS.get(key, key)
+        if key in {
+            "APP_MYSQL_DATABASE",
+            "APP_MYSQL_USER",
+            "GATEWAY_MYSQL_DATABASE",
+            "GATEWAY_MYSQL_USER",
+            "GUACAMOLE_MYSQL_DATABASE",
+            "GUACAMOLE_MYSQL_USER",
+        }:
+            continue
         for role, snapshot in tuple(expectations.items()):
-            if role_key in snapshot.environment:
+            if key in snapshot.environment:
                 environment = dict(snapshot.environment)
-                environment[role_key] = target[key]
+                environment[key] = target[key]
                 expectations[role] = replace(snapshot, environment=environment)
     for role, override in (role_overrides or {}).items():
         current = expectations.get(role)

@@ -423,6 +423,46 @@ class MaterialTests(unittest.TestCase):
         self.assertNotEqual(host.returncode, 0)
         self.assertIn("COMPOSE_RENDER_UNAVAILABLE", host.stderr)
 
+    @unittest.skipUnless(shutil.which("pwsh"), "PowerShell package validator is required")
+    def test_offline_validator_rejects_missing_entry_and_manifest_row(self):
+        package = self.root / "validator-package"
+        with patch("runtime_release.material.fsync_directory"):
+            prepare_release(
+                self.native,
+                output_root=package,
+                source_commit=SOURCE,
+                version="v2.0.0-rc.1",
+                source_root=self.source_root,
+                change_notes="validator negative\n",
+            )
+        missing = package / "scripts" / "remoteops"
+        missing.unlink()
+        manifest = package / "MANIFEST-SHA256.txt"
+        manifest.write_bytes(
+            b"\n".join(
+                line
+                for line in manifest.read_bytes().splitlines()
+                if not line.endswith(b"  scripts/remoteops")
+            )
+            + b"\n"
+        )
+        archive = self.root / "missing-entry.zip"
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as stream:
+            for path in sorted(package.rglob("*")):
+                if path.is_file():
+                    stream.write(path, path.relative_to(package).as_posix())
+        validator = Path(__file__).parents[2] / "tools" / "validate-delivery-package.ps1"
+        result = subprocess.run(
+            ["pwsh", "-NoLogo", "-NoProfile", "-File", str(validator), "-ZipPath", str(archive)],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("scripts/remoteops", (result.stdout or "") + (result.stderr or ""))
+
     def test_archive_parser_accepts_git_directories_and_tracks_only_files(self):
         archive_path = self.root / "directories.tar"
         with tarfile.open(archive_path, "w:") as archive:

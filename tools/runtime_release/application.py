@@ -28,6 +28,7 @@ from .config import (
     DEFAULT_SCHEMA,
     SourceIdentity,
     RoleSnapshot,
+    map_database_clients,
     SubprocessComposeRenderer,
     build_compose_render,
     create_plan,
@@ -321,7 +322,11 @@ class RuntimeApplication:
         self.owner_controller: OwnerController | None = None
         self._runtime_ready = False
         if adapter is not None:
-            self._init_runtime(adapter, project=environment)
+            configured_project = environment
+            if (self.version_root / '.env').is_file():
+                configured_project = parse_env(read_ordinary(self.version_root / '.env', private=True).decode('utf-8'),
+                                               schema=DEFAULT_SCHEMA)['COMPOSE_PROJECT_NAME']
+            self._init_runtime(adapter, project=configured_project)
         else:
             self.engine = OperationEngine(
                 root=self.version_root,
@@ -1921,6 +1926,9 @@ class RuntimeApplication:
             rendered = json.loads(raw)
             roles = {name: RoleSnapshot.from_mapping(name, item)
                      for name, item in rendered['role_values'].items()}
+            clients = {client.client: client for client in map_database_clients(revision.values)}
+            roles = {name: role.with_database_client(clients[name]) if name in clients else role
+                     for name, role in roles.items()}
             if accepted is not None and accepted != roles:
                 _fail('CONFIG_ROLE_PROVENANCE_INVALID')
             accepted = roles

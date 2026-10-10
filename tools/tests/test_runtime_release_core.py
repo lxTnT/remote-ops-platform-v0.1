@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
@@ -12,10 +13,28 @@ from runtime_release.core import (
     atomic_write,
     canonical_bytes,
     read_private_json,
+    read_ordinary,
 )
 
 
 class CoreTests(unittest.TestCase):
+    def test_ordinary_read_compares_consistent_path_and_descriptor_metadata(self):
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name)/'ordinary'
+            path.write_bytes(b'first')
+            path.write_bytes(b'changed')
+            self.assertEqual(read_ordinary(path, expected_uid=None), b'changed')
+            info = path.stat()
+            attrs = {key: getattr(info, key) for key in (
+                'st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns',
+                'st_mode', 'st_uid', 'st_gid', 'st_nlink')}
+            if hasattr(info, 'st_birthtime_ns'):
+                attrs['st_birthtime_ns'] = info.st_birthtime_ns
+            changed = SimpleNamespace(**{**attrs, 'st_ctime_ns': attrs['st_ctime_ns'] + 1})
+            with patch('runtime_release.core.os.fstat', side_effect=[SimpleNamespace(**attrs), changed]):
+                with self.assertRaisesRegex(ReleaseError, 'INPUT_CHANGED'):
+                    read_ordinary(path, expected_uid=None)
+
     def test_error_contains_only_fixed_code(self):
         with self.assertRaises(ValueError):
             ReleaseError("secret=private")

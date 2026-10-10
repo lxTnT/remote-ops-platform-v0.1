@@ -1316,6 +1316,7 @@ class OwnerController:
             "action": "restore-" + context.final_state,
             "environment": context.environment,
             "project": context.project,
+            "source_manifest_sha256": context.source_manifest_sha256,
             "high_lock_path": context.high_lock_path
             or str(
                 context.parent_lock.path
@@ -1362,8 +1363,8 @@ class OwnerController:
     def _load_context(self, operation_id: str) -> _OperationContext | None:
         path = self.journal_dir / f"{operation_id}.json"
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, OSError, UnicodeError, ValueError, TypeError):
+            payload = _read_trusted_private_json(path)
+        except (FileNotFoundError, OSError, UnicodeError, ValueError, TypeError, ReleaseError):
             return None
         if not isinstance(payload, dict):
             return None
@@ -1577,6 +1578,26 @@ class OwnerController:
             admission_before=context.initial.admission,
             detail=context.detail,
         )
+
+
+def _read_trusted_private_json(path: Path) -> Any:
+    """Read a root-owned private journal through the safe core reader."""
+    path = Path(path)
+    if os.name == "posix":
+        if not path.is_absolute():
+            raise ReleaseError("UNSAFE_FILE")
+        current = Path(path.anchor)
+        for part in path.parts[1:-1]:
+            current = current / part
+            info = os.lstat(current)
+            if (
+                not stat.S_ISDIR(info.st_mode)
+                or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != 0
+                or (stat.S_IMODE(info.st_mode) & 0o022 and not stat.S_ISVTX(info.st_mode))
+            ):
+                raise ReleaseError("UNSAFE_FILE")
+    return read_private_json(path, expected_uid=0)
 
 
 def _write_json(path: Path, payload: Mapping[str, Any]) -> None:

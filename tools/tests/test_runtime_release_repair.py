@@ -19,6 +19,30 @@ from runtime_release.cli import main  # noqa: E402
 
 
 class RepairCounterexampleTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'posix', 'real replaced inode gate requires POSIX')
+    def test_replaced_high_lock_cannot_publish_activation_metadata(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            high_path = root/'high.lock'
+            class ReplacedLock(FakeActionAdapter):
+                def validate_deployment(self, plan, phase):
+                    result = super().validate_deployment(plan, phase)
+                    if phase == 'after':
+                        high_path.unlink()
+                        high_path.write_bytes(b'')
+                        high_path.chmod(0o600)
+                    return result
+            active = []
+            engine = OperationEngine(root=root, environment='synthetic', project='synthetic',
+                adapter=ReplacedLock(db_enabled=False, env_enabled=False),
+                high_lock_path=high_path, control_lock_path=root/'control.lock',
+                active_store=SimpleNamespace(write_active_selection=lambda value: active.append(value)))
+            plan = engine.plan_deployment(target_revision='r1', version_root=str(root), source_commit='a'*40,
+                                          services=('api',), need_drain=())
+            with self.assertRaisesRegex(ReleaseError, 'LOCK_IDENTITY_CHANGED'):
+                engine.apply(plan)
+            self.assertEqual(active, [])
+
     @unittest.skipUnless(os.name == 'posix', 'real root-owned material readback requires POSIX')
     def test_production_deployment_adapter_consumes_actual_role_schema_and_image_receipts(self):
         from runtime_release.operations import SubprocessActionAdapter, OperationPlan

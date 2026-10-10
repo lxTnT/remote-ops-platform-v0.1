@@ -267,11 +267,7 @@ function Assert-FlatV2Package {
         ($actualRoles -join "`n") -cne ($expectedMaterials -join "`n")) {
         throw 'flat-v2 VERSION static material closure is invalid'
     }
-    foreach ($required in @(
-        'RELEASE-NOTES.md',
-        'templates/.env.example',
-        'offline-images/PACKAGE-PROVENANCE.txt'
-    )) {
+    foreach ($required in @('RELEASE-NOTES.md', 'templates/.env.example', 'offline-images/PACKAGE-PROVENANCE.txt') + $expectedMaterials) {
         if (@($PackageFiles | Where-Object { $_.Relative -ceq $required }).Count -ne 1) {
             throw "flat-v2 package is missing $required"
         }

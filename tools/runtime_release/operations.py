@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
@@ -799,6 +800,22 @@ class OperationEngine:
         self.input_validator = input_validator
         self.target_adapter_factory = target_adapter_factory
         self.owner_controller = owner_controller
+        self._held_high: HeldLock | None = None
+
+    @contextmanager
+    def _operation_lock(self):
+        with HighMutex(self.high_lock_path) as high:
+            self._held_high = high
+            try:
+                high.assert_valid()
+                yield high
+            finally:
+                self._held_high = None
+
+    def _assert_operation_lock(self) -> None:
+        if self._held_high is None:
+            _raise('OPERATION_LOCK_REQUIRED')
+        self._held_high.assert_valid()
 
     def plan_config(
         self,
@@ -894,7 +911,7 @@ class OperationEngine:
     def apply(self, plan: OperationPlan | Mapping[str, Any]) -> OperationResult:
         plan = OperationPlan.from_value(plan)
         self._validate_plan(plan)
-        with HighMutex(self.high_lock_path) as high:
+        with self._operation_lock() as high:
             high.assert_valid()
             path = self._journal_path(plan.operation_id)
             if path.exists() or path.is_symlink():
@@ -931,7 +948,7 @@ class OperationEngine:
         return self.apply(candidate)
 
     def resume(self, operation_id: str) -> OperationResult:
-        with HighMutex(self.high_lock_path) as high:
+        with self._operation_lock() as high:
             high.assert_valid()
             self._assert_no_pending(exclude=operation_id)
             return self._resume_locked(operation_id, high)
@@ -1092,7 +1109,7 @@ class OperationEngine:
             'version_root': str(self.adapter.root) if isinstance(self.adapter, SubprocessActionAdapter) else str(self.root),
             "high_lock_path": str(self.high_lock_path),
         }
-        with HighMutex(self.high_lock_path) as high:
+        with self._operation_lock() as high:
             high.assert_valid()
             self._assert_no_pending()
             if self.control_context_provider is not None:
@@ -1154,7 +1171,7 @@ class OperationEngine:
             _raise("OWNER_CONTROLLER_UNAVAILABLE")
         operation_id = str(uuid.uuid4())
         journal_path = self.owner_controller.journal_dir / f"{operation_id}.json"
-        with HighMutex(self.high_lock_path) as high:
+        with self._operation_lock() as high:
             high.assert_valid()
             self._assert_no_pending()
             if getattr(
@@ -1430,6 +1447,7 @@ class OperationEngine:
             self._publish_revision(context)
 
     def _complete_effects(self, context: dict[str, Any], plan: OperationPlan) -> bool:
+        self._assert_operation_lock()
         if context.get("effect_completed") is True:
             return True
         if self.completion_publisher is None:
@@ -1458,6 +1476,7 @@ class OperationEngine:
     def _publish_revision(
         self, context: dict[str, Any], *, allow_retry: bool = False
     ) -> None:
+        self._assert_operation_lock()
         if context.get('status') == 'UNKNOWN':
             return
         if context.get('kind') == 'deploy' and self.active_store is not None and context.get('active_published') is not True:
@@ -1517,6 +1536,7 @@ class OperationEngine:
     def _publish_active(
         self, context: dict[str, Any], *, allow_retry: bool = False
     ) -> None:
+        self._assert_operation_lock()
         plan = OperationPlan.from_value(context["plan"])
         if self.active_store is None:
             return
@@ -1694,6 +1714,7 @@ class OperationEngine:
         return self.journal_dir / f"{operation_id}.json"
 
     def _write_journal(self, payload: Mapping[str, Any]) -> None:
+        self._assert_operation_lock()
         path = self._journal_path(str(payload["operation_id"]))
         self.journal_dir.mkdir(parents=True, exist_ok=True)
         raw = canonical_bytes(dict(payload))

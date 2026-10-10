@@ -348,6 +348,10 @@ class OwnerControllerTests(unittest.TestCase):
                     journal_path=root / "journal" / f"{operation_id}.json",
                 )
             self.assertEqual(first.status, "FINALIZATION_PENDING")
+            persisted = json.loads(
+                (root / "journal" / f"{operation_id}.json").read_text()
+            )
+            self.assertEqual(persisted["source_manifest_sha256"], "b" * 64)
             counts = (adapter.calls.count("disable"), adapter.calls.count("enable"))
 
             missing_proof_controller = OwnerController(
