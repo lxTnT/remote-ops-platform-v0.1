@@ -875,10 +875,20 @@ class RuntimeApplication:
             generated = self._material_config_fields(
                 material.version_record, self.version_root
             )
+            projection_source = source
+            if source.source_commit == LEGACY_SOURCE_COMMIT:
+                # Registration keeps the immutable package identity. Compose
+                # relative binds were actually resolved under deploy/p2-003;
+                # use that verified runtime root only for path projection.
+                legacy_root = Path(source.version_root)
+                if legacy_root.name != 'p2-003':
+                    legacy_root = legacy_root / 'deploy/p2-003'
+                legacy_layout = self._accepted_legacy_layout(legacy_root)
+                projection_source = replace(source, version_root=str(legacy_layout.runtime_root))
             planned_roles = project_generated_material_role_expectations(
                 draft.role_values, base_values=draft.values,
                 target_values={**draft.values, **generated},
-                base_source=source, target_source=target_source,
+                base_source=projection_source, target_source=target_source,
             )
             draft = replace(
                 draft,
