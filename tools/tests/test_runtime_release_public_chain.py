@@ -558,8 +558,21 @@ class PublicProductionChainTests(unittest.TestCase):
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("TEST_DB_BOUNDARY", result.stderr)
-        outcome = adapter._control("observe", reason="STATUS")
-        self.assertNotEqual(outcome.status, "PASS")
+        # Original root fixes its subprocess PATH. Execute its exact embedded
+        # bytes with only the external Docker Popen boundary redirected.
+        # Input parsing, locks, source/relative guard and phase code are intact.
+        driver = self.root/'root-effect-boundary.py'
+        original = self.target/'scripts/proxmox-refresh-control.sh'
+        driver.write_text('import os,re,subprocess,sys\nfrom pathlib import Path\n'+
+            f'original=Path({str(original)!r})\nroot=Path({str(self.target)!r})\n'+
+            f'docker={str(docker)!r}\nreal=subprocess.Popen\n'+
+            'def effect(argv,*args,**kwargs):\n if argv[0]=="docker":argv=[docker,*argv[1:]]\n return real(argv,*args,**kwargs)\n'+
+            'subprocess.Popen=effect\ncode=re.findall(r"<<\'PY\'\\n(.*?)\\nPY",original.read_text(),re.S)[-1]\n'+
+            'sys.argv=[str(original),str(root),str(os.getpid()),str(original),"observation"]\n'+
+            'exec(compile(code,str(original),"exec"),{"__name__":"__main__"})\n')
+        root_result = subprocess.run([python,'-I','-B',str(driver)], cwd=self.target,
+                                     env=adapter._env(), capture_output=True, text=True)
+        self.assertNotEqual(root_result.returncode, 0)
         rows = [json.loads(row) for row in trace.read_text().splitlines()]
         self.assertEqual(
             [row["role"] for row in rows if row["boundary"] == "database"],
@@ -573,7 +586,7 @@ class PublicProductionChainTests(unittest.TestCase):
                 if row["boundary"] == "database"
             )
         )
-        self.assertTrue(any(row["boundary"] == "image-inspect" for row in rows))
+        self.assertTrue(any(row["boundary"] == "image-inspect" for row in rows), root_result.stdout+root_result.stderr)
         self.assertEqual(
             parse_env((self.target / ".env").read_text())["OFFLINE_IMAGE_DIR"],
             "offline-images",
