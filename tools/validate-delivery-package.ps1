@@ -206,7 +206,9 @@ function Assert-FlatV2Package {
     if ($version.schema_version -ne 2 -or $version.layout -cne 'flat-v2' -or
         [string]$version.product_version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$' -or
         [string]$version.source_commit -notmatch '^[0-9a-f]{40}$' -or
-        [string]$version.source_manifest_digest -notmatch '^[0-9a-f]{64}$') {
+        [string]$version.source_manifest_digest -notmatch '^[0-9a-f]{64}$' -or
+        [string]$version.source_tree_digest -notmatch '^[0-9a-f]{64}$' -or
+        [string]$version.source_archive_digest -notmatch '^[0-9a-f]{64}$') {
         throw 'flat-v2 VERSION.json contract is invalid'
     }
     $sourceFiles = @($PackageFiles | Where-Object { $_.Relative -eq 'SOURCE-COMMIT.txt' })

@@ -46,6 +46,7 @@ class LockTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            journal.chmod(0o600)
             with HighMutex(lock) as held:
                 joined = verify_parent_join(
                     held.fd,

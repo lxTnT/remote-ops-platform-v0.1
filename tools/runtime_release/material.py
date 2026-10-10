@@ -256,7 +256,7 @@ def _load_native(native_result: Mapping[str, Any] | str | os.PathLike[str]) -> t
     if status and status not in _ACCEPTED_NATIVE_STATES:
         _fail("NATIVE_RESULT_FAILED")
     if isinstance(phases, Mapping):
-        required = ("JAR", "IMAGES", "EXPORT_VALIDATE")
+        required = ("SOURCE", "JAR", "IMAGES", "EXPORT_VALIDATE")
         for phase in required:
             value = phases.get(phase)
             if not isinstance(value, Mapping):
@@ -305,12 +305,27 @@ def _native_jar_receipt(record: Mapping[str, Any]) -> Mapping[str, Any]:
     return {}
 
 
+def _native_source_receipt(record: Mapping[str, Any]) -> Mapping[str, Any]:
+    phases = record.get("phase_results")
+    if isinstance(phases, Mapping) and isinstance(phases.get("SOURCE"), Mapping):
+        source = phases["SOURCE"].get("source")
+        if isinstance(source, Mapping):
+            return source
+    source = record.get("source")
+    return source if isinstance(source, Mapping) else {}
+
+
 def _validate_native(record: Mapping[str, Any], output: Path, expected_source: str) -> dict[str, Any]:
     if not _SHA.fullmatch(expected_source):
         _fail("SOURCE_COMMIT_INVALID")
     record_source = record.get("source_commit")
     if record_source is not None and record_source != expected_source:
         _fail("NATIVE_RESULT_SOURCE_MISMATCH")
+    source_receipt = _native_source_receipt(record)
+    source_digest = source_receipt.get("source_digest")
+    archive_digest = source_receipt.get("archive_digest")
+    if not isinstance(source_digest, str) or not _HEX64.fullmatch(source_digest) or not isinstance(archive_digest, str) or not _HEX64.fullmatch(archive_digest):
+        _fail("NATIVE_SOURCE_RECEIPT_MISSING")
     source_file = output / "SOURCE-COMMIT.txt"
     if not source_file.is_file() or _ordinary(source_file).decode("ascii", "strict").strip() != expected_source:
         _fail("NATIVE_SOURCE_MISMATCH")
@@ -441,6 +456,8 @@ def _validate_native(record: Mapping[str, Any], output: Path, expected_source: s
         "jar_path": jar_path,
         "jar_sha256": jar_hash,
         "validation_path": validation_path if validation_path.is_file() else None,
+        "source_digest": source_digest,
+        "archive_digest": archive_digest,
     }
 
 
@@ -553,7 +570,7 @@ def _source_manifest_rows(source_root: Path) -> dict[str, str]:
     return {relative: sha256(_ordinary(path)) for relative, path in _source_consumed_paths(source_root)}
 
 
-def _verify_source_binding(source_root: Path, source_commit: str) -> str:
+def _verify_source_binding(source_root: Path, source_commit: str, source_digest: str, archive_digest: str) -> str:
     """Bind source bytes to a clean Git HEAD or a frozen source marker."""
     if (source_root / ".git").exists():
         try:
@@ -740,6 +757,9 @@ def verify_release(
     source_manifest_digest = record.get("source_manifest_digest")
     if not isinstance(source_manifest_digest, str) or not _HEX64.fullmatch(source_manifest_digest):
         _fail("VERSION_SOURCE_MANIFEST_DIGEST_INVALID")
+    for field, code in (("source_tree_digest", "VERSION_SOURCE_TREE_DIGEST_INVALID"), ("source_archive_digest", "VERSION_SOURCE_ARCHIVE_DIGEST_INVALID")):
+        if not isinstance(record.get(field), str) or not _HEX64.fullmatch(record[field]):
+            _fail(code)
     tag = str(record.get("image_tag", record.get("native_image_tag", "")))
     if not _TAG.fullmatch(tag):
         _fail("VERSION_NATIVE_TAG_INVALID")
@@ -795,7 +815,7 @@ def prepare_release(
     source_root_path = Path(source_root) if source_root is not None else None
     if source_root_path is None:
         _fail("DB_SCHEMA_CONTRACT_SOURCE_MISSING")
-    source_manifest_digest = _verify_source_binding(source_root_path, source_commit)
+    source_manifest_digest = _verify_source_binding(source_root_path, source_commit, native["source_digest"], native["archive_digest"])
     db_schema_contract = _derive_db_schema_contract(source_root_path)
     static = _static_sources(source_root_path, None)
     for target, (source, payload, _executable) in static.items():
@@ -817,6 +837,8 @@ def prepare_release(
         "native_run_id": native["run_id"],
         "native_input_digest": input_digest,
         "source_manifest_digest": source_manifest_digest,
+        "source_tree_digest": native["source_digest"],
+        "source_archive_digest": native["archive_digest"],
         "image_tag": native["tag"],
         "image_manifest": {"path": "offline-images/MANIFEST.json", "sha256": native["manifest_sha256"], "count": 8},
         "jar": {"path": "extensions/remote-ops-guacamole.jar", "sha256": native["jar_sha256"], "source_commit": source_commit},
@@ -913,20 +935,30 @@ def _rename_no_replace(source: Path, target: Path) -> None:
     """Atomically publish a directory without replacing an existing target."""
     if os.name == "posix":
         try:
-            libc = ctypes.CDLL(None, use_errno=True)
-            renameat2 = getattr(libc, "renameat2")
-            renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-            renameat2.restype = ctypes.c_int
-            result = renameat2(-100, os.fsencode(source), -100, os.fsencode(target), 1)
-            if result == 0:
+            if _renameat2_noreplace(source, target):
                 return
-            error = ctypes.get_errno()
-            if error == errno.EEXIST:
-                _fail("TARGET_EXISTS")
-            raise OSError(error, os.strerror(error))
-        except AttributeError:
-            pass
+        except OSError as exc:
+            if exc.errno not in {errno.ENOSYS, errno.EINVAL, errno.ENOTSUP}:
+                raise
     os.rename(source, target)
+
+
+def _renameat2_noreplace(source: Path, target: Path) -> bool:
+    """Return false only when the host lacks renameat2."""
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        renameat2 = getattr(libc, "renameat2")
+    except AttributeError:
+        return False
+    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    renameat2.restype = ctypes.c_int
+    result = renameat2(-100, os.fsencode(source), -100, os.fsencode(target), 1)
+    if result == 0:
+        return True
+    error = ctypes.get_errno()
+    if error == errno.EEXIST:
+        _fail("TARGET_EXISTS")
+    raise OSError(error, os.strerror(error))
 
 
 __all__ = ["ReleaseError", "ReleaseResult", "prepare_release", "verify_release"]

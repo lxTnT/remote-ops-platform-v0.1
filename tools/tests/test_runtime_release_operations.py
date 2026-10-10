@@ -151,7 +151,7 @@ class OperationTests(unittest.TestCase):
             calls = list(adapter.calls)
             resumed = engine.resume(result.operation_id)
             self.assertEqual(resumed.status, "UNKNOWN")
-            self.assertEqual(adapter.calls, calls + ["observe"])
+            self.assertEqual(adapter.calls, calls + ["observe", "admission"])
 
     def test_service_update_uses_fixed_safe_compose_arguments(self):
         with tempfile.TemporaryDirectory() as directory:

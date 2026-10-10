@@ -1,0 +1,136 @@
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import sys
+from dataclasses import replace
+from pathlib import Path
+import unittest
+
+
+TOOLS = Path(__file__).parents[1]
+TESTS = Path(__file__).parent
+ROOT = TOOLS.parent
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+if str(TESTS) not in sys.path:
+    sys.path.insert(0, str(TESTS))
+
+from runtime_release.config import (  # noqa: E402
+    CONTROLLED_CAPABILITY_KEY,
+    SubprocessComposeRenderer,
+    build_compose_render,
+    import_actual,
+)
+from test_runtime_release_config import (  # noqa: E402
+    SOURCE,
+    actual_env_text,
+    role_snapshots,
+)
+
+
+class ComposeReadbackGateTests(unittest.TestCase):
+    def test_real_compose_config_readback_uses_full_actual_fixture(self) -> None:
+        executable = os.environ.get("REMOTEOPS_TEST_COMPOSE")
+        if not executable:
+            self.skipTest(
+                "PENDING resource: REMOTEOPS_TEST_COMPOSE approved existing Compose CLI binary is unset"
+            )
+        if not Path(executable).is_file():
+            self.skipTest(
+                "PENDING resource: REMOTEOPS_TEST_COMPOSE approved existing Compose CLI binary is unavailable"
+            )
+
+        compose_path = ROOT / "deploy" / "p2-003" / "docker-compose.yml"
+        compose_text = compose_path.read_text(encoding="utf-8")
+        fixture_text = actual_env_text()
+        draft = import_actual(
+            fixture_text,
+            environment="synthetic",
+            source=SOURCE,
+            role_values=role_snapshots(),
+        )
+        values = dict(draft.values)
+        values["APP_CORS_ORIGINS"] = '["$(printf no-shell)", "O\'Reilly$literal"]'
+        rendered_input = replace(draft, values=values)
+
+        result_false = build_compose_render(
+            compose_text,
+            rendered_input,
+            renderer=SubprocessComposeRenderer(executable=executable),
+            capability_resolver=_Resolver(False),
+        )
+        result_true = build_compose_render(
+            compose_text,
+            rendered_input,
+            renderer=SubprocessComposeRenderer(executable=executable),
+            capability_resolver=_Resolver(True),
+        )
+        self.assertEqual(len(fixture_text.splitlines()), 113)
+        self.assertEqual(
+            result_false.compose_json["services"]["api"]["environment"]["APP_DATABASE_NAME"],
+            "app_actual",
+        )
+        self.assertEqual(
+            result_false.compose_json["services"]["gateway"]["environment"]["GATEWAY_DATABASE_USER"],
+            "gateway_user",
+        )
+        self.assertEqual(
+            result_false.compose_json["services"]["guacamole"]["environment"]["MYSQL_DATABASE"],
+            "guac_actual",
+        )
+        self.assertEqual(
+            result_false.compose_json["services"]["api"]["environment"]["APP_CORS_ORIGINS"],
+            '["$(printf no-shell)", "O\'Reilly$literal"]',
+        )
+        self.assertIn(
+            Path(values["GUACAMOLE_ENTRYPOINT_HOST_PATH"]).name,
+            json.dumps(result_false.compose_json["services"]["guacamole"]["volumes"], sort_keys=True),
+        )
+        self.assertNotIn(CONTROLLED_CAPABILITY_KEY, rendered_input.values)
+        self.assertEqual(
+            result_false.compose_json["services"]["proxmox-refresh-worker"]["environment"][CONTROLLED_CAPABILITY_KEY],
+            "false",
+        )
+        self.assertEqual(
+            result_true.compose_json["services"]["proxmox-refresh-worker"]["environment"][CONTROLLED_CAPABILITY_KEY],
+            "true",
+        )
+
+        parser_path = ROOT / "deploy" / "p2-003" / "scripts" / "proxmox-refresh-env.py"
+        spec = importlib.util.spec_from_file_location("synthetic_proxmox_refresh_env", parser_path)
+        if spec is None or spec.loader is None:
+            self.fail("unable to load original proxmox-refresh-env.py parser")
+        parser = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(parser)
+        self.assertTrue(parser.enabled_value(b"APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=true\n"))
+        self.assertFalse(parser.enabled_value(b"APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=false\n"))
+        self.assertIn(
+            "APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=false",
+            result_false.env_text,
+        )
+        self.assertIn("APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=true", result_true.env_text)
+        self.assertFalse(parser.enabled_value(result_false.env_text.encode("utf-8")))
+        self.assertTrue(parser.enabled_value(result_true.env_text.encode("utf-8")))
+
+
+class _Resolver:
+    def __init__(self, value: bool) -> None:
+        self.value = value
+
+    def resolve(self, *, environment, version_root, source_commit, config_revision):
+        from runtime_release.config import CapabilityObservation
+
+        return CapabilityObservation(
+            key=CONTROLLED_CAPABILITY_KEY,
+            value=self.value,
+            resolver="inherit_active",
+            validated=True,
+            source_commit=source_commit,
+            config_revision=config_revision,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

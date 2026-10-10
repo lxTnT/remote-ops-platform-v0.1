@@ -1,7 +1,11 @@
 import io
 import json
+import hashlib
+import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -47,5 +51,28 @@ class CliTests(unittest.TestCase):
         self.assertEqual(p.returncode,0,p.stderr)
         self.assertIn('release',p.stdout)
         self.assertIn('config',p.stdout)
+
+    @unittest.skipUnless(os.name=='posix','actual installed Bash bootstrap requires Linux gate')
+    def test_installed_bootstrap_checks_dependencies_before_import(self):
+        repo=Path(__file__).parents[2]
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);scripts=root/'scripts';package=scripts/'runtime_release';package.mkdir(parents=True)
+            for name in ['remoteops','runtime-layout.py','layout_common.sh']:
+                shutil.copyfile(repo/'deploy/p2-003/scripts'/name,scripts/name)
+            for source in (repo/'tools/runtime_release').glob('*.py'):
+                shutil.copyfile(source,package/source.name)
+            (root/'VERSION.json').write_text('{"schema_version":2,"layout":"flat-v2"}')
+            files=[p for p in root.rglob('*') if p.is_file()]
+            for p in files:p.chmod(0o644)
+            (root/'MANIFEST-SHA256.txt').write_text(''.join(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.relative_to(root).as_posix()+'\n' for p in sorted(files)))
+            good=subprocess.run(['/bin/bash',str(scripts/'remoteops'),'--help'],capture_output=True,text=True)
+            self.assertEqual(good.returncode,0,good.stderr)
+            marker=root/'should-not-exist'
+            (package/'cli.py').write_text('from pathlib import Path\nPath('+repr(str(marker))+').write_text("wrong")\nprint("synthetic-secret-marker")\n')
+            bad=subprocess.run(['/bin/bash',str(scripts/'remoteops'),'--help'],capture_output=True,text=True)
+            self.assertNotEqual(bad.returncode,0)
+            self.assertFalse(marker.exists())
+            self.assertNotIn('synthetic-secret-marker',bad.stdout+bad.stderr)
+            self.assertIn('BOOTSTRAP_INPUT_INVALID',bad.stderr)
 
 if __name__=='__main__':unittest.main()

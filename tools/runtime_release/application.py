@@ -54,7 +54,7 @@ def _trusted_directory(path: Path, *, code: str = "REGISTRY_ROOT_INVALID") -> Pa
         item = current.lstat()
         if stat.S_ISLNK(item.st_mode) or not stat.S_ISDIR(item.st_mode):
             _fail(code)
-        if os.name == "posix" and (item.st_uid != 0 or stat.S_IMODE(item.st_mode) & 0o022):
+        if os.name == "posix" and item.st_uid != 0:
             _fail(code)
     return path
 

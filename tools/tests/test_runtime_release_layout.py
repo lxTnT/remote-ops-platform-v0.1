@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
@@ -143,6 +144,70 @@ class LayoutResolutionTests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(probe.returncode, 0, probe.stderr)
+
+    @unittest.skipUnless(shutil.which("bash") and os.name == "posix", "Bash/POSIX Linux gate required")
+    def test_flat_and_explicit_legacy_jar_consumers_execute(self):
+        scripts_source = Path(__file__).parents[2] / "deploy" / "p2-003" / "scripts"
+        source = "a" * 40
+
+        def make_jar(path: Path) -> str:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("META-INF/MANIFEST.MF", f"Manifest-Version: 1.0\nRemoteOps-Source-Commit: {source}\n")
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+
+        def run_consumer(package: Path, runtime_root: Path, *, flat: bool) -> None:
+            script_root = runtime_root / "scripts"
+            script_root.mkdir(parents=True, exist_ok=True)
+            for name in ("runtime-layout.py", "validate-extension-jar.sh", "bind-extension-jar.sh"):
+                destination = script_root / name
+                shutil.copy2(scripts_source / name, destination)
+                if name.endswith(".sh"):
+                    destination.chmod(0o755)
+            extensions = package / "extensions"
+            jar = extensions / "remote-ops-guacamole.jar"
+            jar_hash = make_jar(jar)
+            (extensions / "remote-ops-guacamole.jar.sha256").write_text(
+                f"{jar_hash}  remote-ops-guacamole.jar\n", encoding="ascii"
+            )
+            if flat:
+                version = {
+                    "schema_version": 2,
+                    "layout": "flat-v2",
+                    "product_version": "v2.0.0-rc.1",
+                    "source_commit": source,
+                }
+                (package / "VERSION.json").write_text(json.dumps(version, sort_keys=True) + "\n", encoding="utf-8")
+                (package / "SOURCE-COMMIT.txt").write_text(source + "\n", encoding="ascii")
+                entries = []
+                for path in sorted(package.rglob("*")):
+                    if path.is_file() and path.name != "MANIFEST-SHA256.txt":
+                        entries.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(package).as_posix()}")
+                (package / "MANIFEST-SHA256.txt").write_text("\n".join(entries) + "\n", encoding="ascii")
+            else:
+                entries = []
+                for path in sorted((package / "extensions").rglob("*")):
+                    if path.is_file():
+                        entries.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(package).as_posix()}")
+                (package / "MANIFEST-SHA256.txt").write_text("\n".join(entries) + "\n", encoding="ascii")
+            env_file = runtime_root / ".env"
+            env_file.write_text(
+                f"GUACAMOLE_EXTENSION_JAR_HOST_PATH=extensions/remote-ops-guacamole.jar\n"
+                f"GUACAMOLE_EXTENSION_JAR_SHA256={jar_hash}\n",
+                encoding="ascii",
+            )
+            validate = subprocess.run(["bash", str(script_root / "validate-extension-jar.sh")], cwd=runtime_root, check=False, capture_output=True, text=True)
+            self.assertEqual(validate.returncode, 0, validate.stderr)
+            bind = subprocess.run(["bash", str(script_root / "bind-extension-jar.sh")], cwd=runtime_root, check=False, capture_output=True, text=True)
+            self.assertEqual(bind.returncode, 0, bind.stderr)
+            self.assertIn(str(jar.resolve()), env_file.read_text(encoding="ascii"))
+
+        with tempfile.TemporaryDirectory() as name:
+            base = Path(name)
+            flat = base / "flat"
+            run_consumer(flat, flat, flat=True)
+            legacy = base / "legacy"
+            run_consumer(legacy, legacy / "deploy" / "p2-003", flat=False)
 
 
 if __name__ == "__main__":

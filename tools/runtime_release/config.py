@@ -1520,28 +1520,55 @@ class ComposeRenderer(Protocol):
 class SubprocessComposeRenderer:
     """Real Compose seam; tests should use a fake renderer instead."""
 
-    def __init__(self, executable: str = "docker", *, timeout: int = 30) -> None:
+    def __init__(
+        self,
+        executable: str = "docker",
+        *,
+        timeout: int = 30,
+        profiles: Sequence[str] = (),
+    ) -> None:
         self.executable = executable
         self.timeout = timeout
+        self.profiles = tuple(profiles)
 
     def render_json(self, compose_text: str, env: dict[str, str]) -> dict[str, Any]:
         with tempfile.TemporaryDirectory(prefix="remoteops-compose-") as directory:
             root = Path(directory)
             compose_path = root / "docker-compose.yml"
             env_path = root / ".env"
+            home_path = root / "home"
+            docker_config_path = root / "docker-config"
+            home_path.mkdir()
+            docker_config_path.mkdir()
             compose_path.write_text(compose_text, encoding="utf-8", newline="\n")
-            env_path.write_text(render_env(env, schema=None), encoding="utf-8", newline="\n")
+            env_path.write_text(_render_env_text(env), encoding="utf-8", newline="\n")
             command = [
                 self.executable,
                 "compose",
+                "--project-directory",
+                str(root),
                 "--env-file",
                 str(env_path),
                 "-f",
                 str(compose_path),
-                "config",
-                "--format",
-                "json",
             ]
+            for profile in self.profiles:
+                command.extend(("--profile", profile))
+            command.extend(
+                [
+                    "config",
+                    "--format",
+                    "json",
+                ]
+            )
+            process_env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": str(home_path),
+                "DOCKER_CONFIG": str(docker_config_path),
+            }
+            for key in ("DOCKER_HOST", "DOCKER_CONTEXT"):
+                if os.environ.get(key):
+                    process_env[key] = os.environ[key]
             completed = subprocess.run(
                 command,
                 cwd=root,
@@ -1549,6 +1576,7 @@ class SubprocessComposeRenderer:
                 capture_output=True,
                 text=True,
                 timeout=self.timeout,
+                env=process_env,
             )
             if completed.returncode != 0:
                 raise _error("COMPOSE_RENDER_FAILED")
@@ -1713,9 +1741,17 @@ def render_env(
         if config_revision is not None and observation.config_revision != config_revision:
             raise _error("CAPABILITY_OBSERVATION_STALE")
         normalized[CONTROLLED_CAPABILITY_KEY] = "true" if observation.value else "false"
-    return "".join(
-        f"{name}={_quote_env(normalized[name])}\n" for name in sorted(normalized)
-    )
+    return _render_env_text(normalized)
+
+
+def _render_env_text(values: Mapping[str, Any]) -> str:
+    lines: list[str] = []
+    for name in sorted(values):
+        value = values[name]
+        bare_control = name == CONTROLLED_CAPABILITY_KEY and str(value) in {"true", "false"}
+        encoded = str(value) if bare_control else _quote_env(value)
+        lines.append(f"{name}={encoded}\n")
+    return "".join(lines)
 
 
 @dataclass(frozen=True)

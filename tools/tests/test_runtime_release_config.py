@@ -264,7 +264,7 @@ class ConfigTests(unittest.TestCase):
             config_revision="base",
             capability_resolver=resolver,
         )
-        self.assertIn("APP_PROXMOX_BACKGROUND_REFRESH_ENABLED='false'", rendered)
+        self.assertIn("APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=false", rendered)
         self.assertEqual(len(resolver.calls), 1)
         revision = ConfigRevision.from_draft("r-render", draft)
         revision_rendered = render_env(
@@ -272,7 +272,7 @@ class ConfigTests(unittest.TestCase):
             capability_resolver=Resolver(value=True),
         )
         self.assertIn("APP_MYSQL_DATABASE='app_actual'", revision_rendered)
-        self.assertIn("APP_PROXMOX_BACKGROUND_REFRESH_ENABLED='true'", revision_rendered)
+        self.assertIn("APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=true", revision_rendered)
         stale = Resolver(value=False, stale_revision="old")
         with self.assertRaisesRegex(ReleaseError, "CAPABILITY_OBSERVATION_STALE"):
             render_env(

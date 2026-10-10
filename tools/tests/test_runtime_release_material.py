@@ -117,8 +117,10 @@ class MaterialTests(unittest.TestCase):
             "input_digest": "b" * 64,
             "output_directory": str(self.native),
             "phase_results": {
-                key: {"state": "COMPLETE"}
+                "SOURCE": {"state": "COMPLETE", "source": {"source_digest": "c" * 64, "archive_digest": "d" * 64}},
+                **{key: {"state": "COMPLETE"}
                 for key in ("JAR", "IMAGES", "EXPORT_VALIDATE", "PUBLISH")
+                },
             },
             "artifacts": [
                 {"kind": "image", "image": IMAGES[0], "source_commit": SOURCE},
@@ -229,7 +231,8 @@ class MaterialTests(unittest.TestCase):
 
     def test_rename_unknown_preserves_private_stage(self):
         target = self.root / "releases" / "unknown-rename"
-        with patch("runtime_release.material.os.rename", side_effect=OSError("rename")):
+        rename_seam = "runtime_release.material._renameat2_noreplace" if os.name == "posix" else "runtime_release.material.os.rename"
+        with patch(rename_seam, side_effect=OSError("rename")):
             with self.assertRaisesRegex(ReleaseError, "PUBLICATION_UNKNOWN"):
                 prepare_release(self.native, output_root=target, source_commit=SOURCE,
                                 version="v2.0.0-rc.1", source_root=self.source_root,
