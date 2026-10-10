@@ -7,6 +7,7 @@ import importlib
 import json
 import os
 import sys
+import subprocess
 import unittest
 import uuid
 from datetime import datetime,timezone
@@ -64,7 +65,13 @@ class DefaultStopChainLinuxTests(unittest.TestCase):
             disabled=adapter.disable(reason='MAINTENANCE_DISABLE',parent_lock=high,
                 journal_path=engine.journal_dir/(operation+'.json'))
             trace = root.parent.parent.parent / 'docker-trace.jsonl'
+            diagnostic = {}
+            if disabled.status != 'PASS' and trace.exists():
+                last_call = json.loads(trace.read_text().splitlines()[-1])
+                probe = subprocess.run(['docker', *last_call], env=adapter._env(), capture_output=True, text=True)
+                diagnostic = {'exit':probe.returncode,'stdout':probe.stdout,'stderr':probe.stderr}
             self.assertEqual(disabled.status,'PASS',{'fields':disabled.fields,
+                'synthetic_inspect_reply':diagnostic,
                 'last_process_calls':trace.read_text().splitlines()[-4:] if trace.exists() else []})
             self.assertEqual(disabled.fields['CODE'],'DISABLE_DRAIN_CONFIRMED')
             old=sample['objects']['proxmox-refresh-worker'];stopped=runtime._row(old['id'])
