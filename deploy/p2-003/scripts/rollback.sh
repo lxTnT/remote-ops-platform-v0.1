@@ -73,10 +73,7 @@ command -v realpath >/dev/null 2>&1 || fail
 command -v sha256sum >/dev/null 2>&1 || fail
 
 env_value() {
-  local key="$1" value
-  value="$(awk -F= -v key="$key" '$1 == key {sub(/^[^=]*=/, ""); print; exit}' .env)"
-  value="${value%$'\r'}"
-  printf '%s' "$value"
+  layout_env_value "$1"
 }
 
 # Rollback uses the same current-package host validator before it can stop or

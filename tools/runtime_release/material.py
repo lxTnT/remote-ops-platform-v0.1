@@ -103,6 +103,19 @@ _DEPLOY_STATIC_FILES = (
     "deploy/p2-003/nginx/remote-ops-p2-003.conf.template",
 )
 _FIXED_SOURCE_FILES = _RUNTIME_RELEASE_FILES + _DEPLOY_SCRIPT_FILES + _DEPLOY_STATIC_FILES
+_FIXED_STATIC_MATERIALS = tuple(
+    [
+        *(f"scripts/{Path(relative).name}" for relative in _DEPLOY_SCRIPT_FILES),
+        *(f"scripts/runtime_release/{Path(relative).name}" for relative in _RUNTIME_RELEASE_FILES),
+        "templates/docker-compose.yml",
+        "templates/.env.example",
+        "Dockerfile.app",
+        "Dockerfile.gateway",
+        "nginx/README.md",
+        "nginx/remote-ops-p2-003-http.conf.template",
+        "nginx/remote-ops-p2-003.conf.template",
+    ]
+)
 
 
 def _fail(code: str) -> None:
@@ -1118,6 +1131,7 @@ def _verify_image_set(layout: Layout, expected_source: str, expected_tag: str) -
         "MANIFEST.sha256",
         "ARCHIVES.sha256",
         "SOURCE-COMMIT.txt",
+        "PACKAGE-PROVENANCE.txt",
     }:
         _fail("MATERIAL_IMAGES_EXTRA_FILE")
     source = (
@@ -1125,6 +1139,9 @@ def _verify_image_set(layout: Layout, expected_source: str, expected_tag: str) -
     )
     if source != expected_source:
         _fail("MATERIAL_IMAGES_SOURCE_MISMATCH")
+    provenance = _text_bytes(_ordinary(image_root / "PACKAGE-PROVENANCE.txt"))
+    if provenance != f"source_commit={expected_source}\n".encode("ascii"):
+        _fail("MATERIAL_PROVENANCE_INVALID")
     if _parse_sha_line(
         _ordinary(image_root / "MANIFEST.sha256"),
         "MANIFEST.json",
@@ -1283,6 +1300,11 @@ def verify_release(
         )
     ):
         _fail("VERSION_DB_SCHEMA_CONTRACT_INVALID")
+    expected_materials = sorted(_FIXED_STATIC_MATERIALS)
+    roles = record.get("static_material_roles")
+    materials = record.get("static_materials")
+    if roles != expected_materials or materials != expected_materials:
+        _fail("VERSION_STATIC_MATERIALS_INVALID")
     _verify_image_set(layout, layout.source_commit, tag)
     jar_hash, validation = _verify_jar(layout, layout.source_commit)
     jar_record = record.get("jar", record.get("jar_summary", {}))
@@ -1291,6 +1313,30 @@ def verify_release(
         jar_hash,
     }:
         _fail("MATERIAL_JAR_HASH_MISMATCH")
+    image_manifest = _read_json(layout.root / "offline-images" / "MANIFEST.json")
+    archive_names = {
+        str(item["archive"])
+        for item in image_manifest
+        if isinstance(item, Mapping) and isinstance(item.get("archive"), str)
+    }
+    expected_manifest = {
+        "VERSION.json",
+        "RELEASE-NOTES.md",
+        "SOURCE-COMMIT.txt",
+        *expected_materials,
+        "offline-images/MANIFEST.json",
+        "offline-images/MANIFEST.sha256",
+        "offline-images/ARCHIVES.sha256",
+        "offline-images/SOURCE-COMMIT.txt",
+        "offline-images/PACKAGE-PROVENANCE.txt",
+        "extensions/remote-ops-guacamole.jar",
+        "extensions/remote-ops-guacamole.jar.sha256",
+        *(f"offline-images/{name}" for name in archive_names),
+    }
+    if validation is not None:
+        expected_manifest.add("extensions/remote-ops-guacamole.jar.validation.json")
+    if set(layout.manifest) != expected_manifest:
+        _fail("MATERIAL_MANIFEST_SET_MISMATCH")
     for relative in layout.manifest:
         path = layout.root / relative
         if relative.endswith(
@@ -1433,6 +1479,11 @@ def prepare_release(
                 text=True,
                 executable=False,
             )
+        _write_file(
+            image_root / "PACKAGE-PROVENANCE.txt",
+            f"source_commit={source_commit}\n".encode("ascii"),
+            0o644,
+        )
         for archive in native["archives"]:
             _copy_file(
                 native_root / archive,

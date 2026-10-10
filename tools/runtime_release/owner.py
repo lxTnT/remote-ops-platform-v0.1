@@ -15,6 +15,7 @@ import re
 import stat
 import tempfile
 import uuid
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Protocol
@@ -102,20 +103,39 @@ def _read_file(path: Path) -> tuple[bytes, os.stat_result]:
         or item.st_nlink != 1
     ):
         _raise("CONTROL_ENV_CHANGED", "controlled environment file is not regular")
-    if os.name == "posix" and stat.S_IMODE(item.st_mode) & 0o077:
-        _raise("CONTROL_ENV_CHANGED", "controlled environment file is not private")
+    if os.name == "posix" and (
+        item.st_uid != 0 or stat.S_IMODE(item.st_mode) != 0o600
+    ):
+        _raise("CONTROL_ENV_CHANGED", "controlled environment file is not root-private")
     try:
         raw = path.read_bytes()
         after = os.lstat(path)
     except OSError as exc:
         _raise("CONTROL_ENV_CHANGED", "controlled environment file cannot be read")
         raise AssertionError from exc
-    if (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns) != (
+    before_signature = (
+        item.st_dev,
+        item.st_ino,
+        item.st_uid,
+        item.st_gid,
+        item.st_mode,
+        item.st_nlink,
+        item.st_size,
+        item.st_mtime_ns,
+        item.st_ctime_ns,
+    )
+    after_signature = (
         after.st_dev,
         after.st_ino,
+        after.st_uid,
+        after.st_gid,
+        after.st_mode,
+        after.st_nlink,
         after.st_size,
         after.st_mtime_ns,
-    ):
+        after.st_ctime_ns,
+    )
+    if before_signature != after_signature:
         _raise(
             "CONTROL_ENV_CHANGED", "controlled environment file changed while reading"
         )
@@ -225,6 +245,8 @@ class CapabilityState:
     inflight: bool = False
     env_path: Path | None = None
     current_sha256: str = ""
+    environment: str = ""
+    project: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.baseline, OwnedCapabilitySnapshot):
@@ -253,6 +275,8 @@ class ActionOutcome:
 
 
 class ControlAdapter(Protocol):
+    child_acquires_control_lock: bool
+
     def observe(self) -> ControlObservation | Mapping[str, Any]: ...
 
     def disable(self, *, reason: str) -> ActionOutcome | Mapping[str, Any] | None: ...
@@ -260,6 +284,12 @@ class ControlAdapter(Protocol):
     def enable(self, *, reason: str) -> ActionOutcome | Mapping[str, Any] | None: ...
 
     def set_env_bytes(self, raw: bytes) -> None: ...
+
+
+class ControlLockFactory(Protocol):
+    """Acquire the original control lock for the narrow file-recovery step."""
+
+    def __call__(self, parent_lock: HeldLock) -> AbstractContextManager[HeldLock]: ...
 
 
 def _observation(value: ControlObservation | Mapping[str, Any]) -> ControlObservation:
@@ -280,13 +310,21 @@ def _outcome(value: ActionOutcome | Mapping[str, Any] | None) -> ActionOutcome:
     if isinstance(value, ActionOutcome):
         return value
     status = str(value.get("status", value.get("result", "UNKNOWN"))).upper()
+    raw_fields = value.get("fields", {})
+    fields = (
+        {str(key): str(item) for key, item in raw_fields.items()}
+        if isinstance(raw_fields, Mapping)
+        else {}
+    )
     return ActionOutcome(
-        status, str(value.get("code", "")), str(value.get("detail", ""))
+        status, str(value.get("code", "")), str(value.get("detail", "")), fields
     )
 
 
 class FakeControlAdapter:
     """Disposable adapter used by local tests; it records real call order."""
+
+    child_acquires_control_lock = False
 
     def __init__(
         self,
@@ -301,6 +339,7 @@ class FakeControlAdapter:
         self.worker_state = worker_state or ("RUNNING" if db_enabled else "STOPPED")
         self.admission = db_enabled if admission is None else admission
         self.calls: list[str] = []
+        self.reasons: list[tuple[str, str]] = []
         self.fail_unknown_on: str | None = None
         self.fail_publication = False
 
@@ -315,8 +354,8 @@ class FakeControlAdapter:
         )
 
     def disable(self, *, reason: str) -> ActionOutcome:
-        del reason
         self.calls.append("disable")
+        self.reasons.append(("disable", reason))
         if self.fail_unknown_on == "disable":
             return ActionOutcome("UNKNOWN", "CONTROL_COMMIT_UNKNOWN")
         self.db_enabled = False
@@ -325,10 +364,12 @@ class FakeControlAdapter:
         return ActionOutcome("PASS", "CONTROL_CHANGED")
 
     def enable(self, *, reason: str) -> ActionOutcome:
-        del reason
         self.calls.append("enable")
+        self.reasons.append(("enable", reason))
         if self.fail_unknown_on == "enable":
             return ActionOutcome("UNKNOWN", "CONTROL_COMMIT_UNKNOWN")
+        # The original enable owns the capability write on the ON route.
+        self.env_enabled = True
         self.db_enabled = True
         self.worker_state = "RUNNING"
         self.admission = True
@@ -358,13 +399,26 @@ class _OperationContext:
     final_state: str
     target_enabled: bool
     initial: ControlObservation
+    before_raw: bytes
+    target_raw: bytes
     before_sha256: str
     target_sha256: str
+    before_mode: int | None = None
+    before_uid: int | None = None
+    before_gid: int | None = None
+    target_mode: int | None = None
+    target_uid: int | None = None
+    target_gid: int | None = None
+    environment: str = ""
+    project: str = ""
     disable_done: bool = False
     env_restored: bool = False
     enable_done: bool = False
     status: str = "IN_PROGRESS"
     phase: str = "PREPARED"
+    detail: str = ""
+    disable_receipt: Mapping[str, str] = field(default_factory=dict)
+    high_lock_path: str = ""
     owner_published: bool = False
     parent_lock: HeldLock | None = None
     journal_path: Path | None = None
@@ -380,6 +434,9 @@ class OwnerController:
         journal_dir: str | os.PathLike[str],
         owner_dir: str | os.PathLike[str],
         snapshot_loader: Any | None = None,
+        environment: str | None = None,
+        project: str | None = None,
+        control_lock_factory: ControlLockFactory | None = None,
     ):
         self.adapter = adapter
         self.journal_dir = Path(journal_dir)
@@ -387,6 +444,9 @@ class OwnerController:
         self._contexts: dict[str, _OperationContext] = {}
         self.fail_publication = False
         self.snapshot_loader = snapshot_loader or load_owned_snapshot
+        self.environment = environment or ""
+        self.project = project or ""
+        self.control_lock_factory = control_lock_factory
 
     def load_snapshot(self, path: str | os.PathLike[str]) -> OwnedCapabilitySnapshot:
         return self.snapshot_loader(path)
@@ -413,6 +473,8 @@ class OwnerController:
         operation_id: str | None = None,
         parent_lock: HeldLock | None = None,
         journal_path: str | os.PathLike[str] | None = None,
+        environment: str | None = None,
+        project: str | None = None,
     ) -> OwnerResult:
         state = self._coerce_state(state)
         if final_state not in _VALID_FINAL_STATES:
@@ -423,6 +485,8 @@ class OwnerController:
             operation_id=operation_id,
             parent_lock=parent_lock,
             journal_path=Path(journal_path) if journal_path is not None else None,
+            environment=environment,
+            project=project,
         )
         self._contexts[context.operation_id] = context
         self._write_journal(context)
@@ -432,13 +496,26 @@ class OwnerController:
             raise
         return self._result(context)
 
-    def resume(self, operation_id: str) -> OwnerResult:
+    def resume(
+        self,
+        operation_id: str,
+        *,
+        parent_lock: HeldLock | None = None,
+    ) -> OwnerResult:
+        self._validate_operation_id(operation_id)
         context = self._contexts.get(operation_id)
         if context is None:
             context = self._load_context(operation_id)
             if context is None:
                 _raise("CONTROL_OPERATION_NOT_FOUND", "owner operation is not known")
             self._contexts[operation_id] = context
+        if parent_lock is not None:
+            self._assert_parent_high(parent_lock)
+            if context.high_lock_path and context.high_lock_path != str(parent_lock.path):
+                _raise("CONTROL_PARENT_JOURNAL_INVALID", "parent high lock identity changed")
+            # A fresh context receives the live parent only for this call.  No
+            # descriptor or fake fd is serialized in the owner journal.
+            context.parent_lock = parent_lock
         # Resume is deliberately observational after an unknown external action
         # or a completed control action whose owner metadata was not published.
         observed = _observation(self.adapter.observe())
@@ -447,12 +524,33 @@ class OwnerController:
             self._write_journal(context)
             return self._result(context, observed)
         if context.status == "FINALIZATION_PENDING":
-            if not self._matches_final(context, observed):
+            if not self._matches_final_facts(context, observed):
                 context.status = "UNKNOWN"
                 context.phase = "UNKNOWN"
                 self._write_journal(context)
                 return self._result(context, observed)
-            self._publish_owner(context)
+            if self.adapter.child_acquires_control_lock:
+                if parent_lock is None:
+                    _raise(
+                        "CONTROL_LOCK_REQUIRED",
+                        "production owner resume requires parent high lock",
+                    )
+                self._resume_finalize_under_control_lock(context, observed, parent_lock)
+            else:
+                try:
+                    self._assert_resume_metadata(context, observed)
+                except ReleaseError as error:
+                    if error.code in {
+                        "CONTROL_OWNER_EFFECT_DRIFT",
+                        "CONTROL_OWNER_IDENTITY_CHANGED",
+                    }:
+                        context.status = "UNKNOWN"
+                        context.phase = "UNKNOWN"
+                        context.detail = error.code
+                        self._write_journal(context)
+                        return self._result(context, observed)
+                    raise
+                self._publish_owner(context)
             return self._result(context, observed)
         if context.status == "COMMITTED":
             return self._result(context, observed)
@@ -462,7 +560,67 @@ class OwnerController:
         )
         raise AssertionError
 
+    @staticmethod
+    def _assert_parent_high(parent_lock: HeldLock) -> None:
+        if not (
+            isinstance(parent_lock, HeldLock)
+            and parent_lock.active
+            and parent_lock.kind == "high"
+            and parent_lock.order == 1
+        ):
+            _raise("CONTROL_PARENT_JOURNAL_INVALID", "parent high lock is invalid")
+        try:
+            parent_lock.assert_valid()
+        except ReleaseError:
+            raise
+        except Exception as exc:
+            _raise("CONTROL_PARENT_JOURNAL_INVALID", "parent high lock is invalid")
+            raise AssertionError from exc
+
+    def _resume_finalize_under_control_lock(
+        self,
+        context: _OperationContext,
+        observed: ControlObservation,
+        parent_lock: HeldLock,
+    ) -> None:
+        factory = self.control_lock_factory
+        if factory is None:
+            _raise("CONTROL_LOCK_REQUIRED", "owner resume requires original lock")
+        try:
+            with factory(parent_lock) as control_lock:
+                if not (
+                    isinstance(control_lock, HeldLock)
+                    and control_lock.active
+                    and control_lock.kind == "control"
+                    and control_lock.order == 2
+                ):
+                    _raise(
+                        "CONTROL_LOCK_REQUIRED",
+                        "original control lock identity is invalid",
+                    )
+                control_lock.assert_valid()
+                try:
+                    self._assert_resume_metadata(context, observed)
+                except ReleaseError as error:
+                    if error.code in {
+                        "CONTROL_OWNER_EFFECT_DRIFT",
+                        "CONTROL_OWNER_IDENTITY_CHANGED",
+                    }:
+                        context.status = "UNKNOWN"
+                        context.phase = "UNKNOWN"
+                        context.detail = error.code
+                        self._write_journal(context)
+                        return
+                    raise
+                self._publish_owner(context)
+        except ReleaseError:
+            raise
+        except Exception as exc:
+            _raise("CONTROL_LOCK_REQUIRED", "original control lock unavailable")
+            raise AssertionError from exc
+
     def status(self, operation_id: str) -> OwnerResult:
+        self._validate_operation_id(operation_id)
         context = self._contexts.get(operation_id) or self._load_context(operation_id)
         if context is None:
             _raise("CONTROL_OPERATION_NOT_FOUND", "owner operation is not known")
@@ -474,6 +632,13 @@ class OwnerController:
         if isinstance(value, CapabilityState):
             return value
         payload = dict(value)
+        environment = payload.get("environment", "")
+        project = payload.get("project", "")
+        if type(environment) is not str or type(project) is not str:
+            _raise("CONTROL_PARENT_JOURNAL_INVALID", "operation identity is invalid")
+        inflight = payload.get("inflight", False)
+        if type(inflight) is not bool:
+            _raise("CONTROL_STATE_UNKNOWN", "inflight state is not boolean")
         return CapabilityState(
             current_env=payload.get("current_env", b""),
             baseline=payload.get("baseline", {}),
@@ -483,9 +648,21 @@ class OwnerController:
             db_enabled=payload.get("db_enabled", payload.get("db")),
             worker_state=payload.get("worker_state", payload.get("worker", "STOPPED")),
             admission=payload.get("admission"),
-            inflight=bool(payload.get("inflight", False)),
+            inflight=inflight,
             env_path=Path(payload["env_path"]) if payload.get("env_path") else None,
+            environment=environment,
+            project=project,
         )
+
+    @staticmethod
+    def _validate_operation_id(operation_id: str) -> None:
+        if type(operation_id) is not str:
+            _raise("CONTROL_OPERATION_ID_INVALID", "operation id must be a UUID")
+        try:
+            if str(uuid.UUID(operation_id)) != operation_id:
+                raise ValueError
+        except ValueError:
+            _raise("CONTROL_OPERATION_ID_INVALID", "operation id must be a UUID")
 
     def _prepare(
         self,
@@ -495,8 +672,17 @@ class OwnerController:
         operation_id: str | None,
         parent_lock: HeldLock | None,
         journal_path: Path | None,
+        environment: str | None,
+        project: str | None,
     ) -> _OperationContext:
         self._validate_state(state)
+        if parent_lock is not None and not (
+            isinstance(parent_lock, HeldLock)
+            and parent_lock.active
+            and parent_lock.kind == "high"
+            and parent_lock.order == 1
+        ):
+            _raise("CONTROL_PARENT_JOURNAL_INVALID", "parent high lock is invalid")
         if state.inflight is not False:
             _raise(
                 "CONTROL_OPERATION_IN_PROGRESS",
@@ -530,14 +716,61 @@ class OwnerController:
         except ValueError:
             _raise("CONTROL_OPERATION_ID_INVALID", "operation id must be a UUID")
         target_raw = _replace_capability(state.current_env, target_enabled)
+        before_raw = state.current_env
+        before_mode: int | None = None
+        before_uid: int | None = None
+        before_gid: int | None = None
+        if state.env_path is not None:
+            if not state.env_path.is_absolute():
+                _raise("CONTROL_ENV_CHANGED", "controlled environment path is not absolute")
+            actual, metadata = _read_file(state.env_path)
+            if actual != before_raw:
+                _raise("CONTROL_INPUT_CHANGED", "environment file drifted before restore")
+            before_mode = stat.S_IMODE(metadata.st_mode)
+            before_uid = metadata.st_uid
+            before_gid = metadata.st_gid
+        effective_environment = environment or state.environment or self.environment
+        effective_project = project or state.project or self.project
+        if type(effective_environment) is not str or type(effective_project) is not str:
+            _raise("CONTROL_PARENT_JOURNAL_INVALID", "operation identity is invalid")
+        if parent_lock is not None and (
+            not effective_environment or not effective_project
+        ):
+            _raise(
+                "CONTROL_PARENT_JOURNAL_INVALID",
+                "parent-bound owner operation requires environment and project",
+            )
+        if effective_environment and not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", effective_environment
+        ):
+            _raise("CONTROL_PARENT_JOURNAL_INVALID", "environment identity is invalid")
+        if effective_project and not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", effective_project
+        ):
+            _raise("CONTROL_PARENT_JOURNAL_INVALID", "project identity is invalid")
         return _OperationContext(
             operation_id=operation,
             state=state,
             final_state=final_state,
             target_enabled=target_enabled,
             initial=initial,
-            before_sha256=_digest(state.current_env),
+            before_raw=before_raw,
+            target_raw=target_raw,
+            before_sha256=_digest(before_raw),
             target_sha256=_digest(target_raw),
+            before_mode=before_mode,
+            before_uid=before_uid,
+            before_gid=before_gid,
+            target_mode=before_mode,
+            target_uid=before_uid,
+            target_gid=before_gid,
+            environment=effective_environment,
+            project=effective_project,
+            high_lock_path=str(
+                parent_lock.path
+                if parent_lock is not None
+                else Path("/run/lock/remote-ops-v2-operations.lock")
+            ),
             parent_lock=parent_lock,
             journal_path=journal_path,
         )
@@ -586,9 +819,11 @@ class OwnerController:
             self._disable_and_verify(context)
             if context.status != "IN_PROGRESS":
                 return
-        if not context.env_restored:
-            self._restore_bytes(context)
-        target_on = context.final_state == "preserve" and bool(initial.admission)
+        target_on = (
+            context.final_state == "preserve"
+            and context.target_enabled
+            and bool(initial.admission)
+        )
         if target_on:
             if (
                 context.target_enabled
@@ -616,10 +851,20 @@ class OwnerController:
                     context.phase = "UNKNOWN"
                     self._write_journal(context)
                     return
+            # The original enable owns the ON write.  Do not run the narrow
+            # file restore after it; only the verified observation is carried
+            # into the owner completion record.
+            context.env_restored = True
         else:
+            if not context.env_restored:
+                self._restore_bytes(context)
+                if context.status != "IN_PROGRESS":
+                    return
             observed = _observation(self.adapter.observe())
             if (
-                observed.db_enabled is not False
+                not self._target_bytes_match(context, observed)
+                or observed.env_enabled is not context.target_enabled
+                or observed.db_enabled is not False
                 or observed.admission is not False
                 or observed.worker_state not in {"STOPPED", "NONE"}
                 or observed.inflight is not False
@@ -641,7 +886,21 @@ class OwnerController:
         if context.parent_lock is not None:
             kwargs["parent_lock"] = context.parent_lock
             kwargs["journal_path"] = context.journal_path
-        outcome = _outcome(self.adapter.disable(reason="V2_OWNER_RESTORE", **kwargs))
+        outcome = _outcome(
+            self.adapter.disable(reason="MAINTENANCE_DISABLE", **kwargs)
+        )
+        receipt = {
+            key: outcome.fields[key]
+            for key in (
+                "CONTROL_CODE",
+                "FENCE_STATE",
+                "DRAIN_STATE",
+                "RESIDUAL_PRESENT",
+            )
+            if key in outcome.fields
+        }
+        context.disable_receipt = receipt
+        self._write_journal(context)
         if outcome.status not in {"PASS", "SUCCESS", "OK"}:
             context.status = "UNKNOWN" if outcome.status == "UNKNOWN" else "FAILED"
             context.phase = context.status
@@ -652,6 +911,16 @@ class OwnerController:
                 outcome.code or "CONTROL_DISABLE_FAILED",
                 outcome.detail or "disable failed",
             )
+        if self.adapter.child_acquires_control_lock and (
+            receipt.get("FENCE_STATE") != "CONFIRMED_FALSE"
+            or receipt.get("DRAIN_STATE") != "CONFIRMED"
+            or receipt.get("RESIDUAL_PRESENT") != "false"
+        ):
+            context.status = "UNKNOWN"
+            context.phase = "UNKNOWN"
+            context.detail = "CONTROL_DRAIN_UNCONFIRMED"
+            self._write_journal(context)
+            return
         observed = _observation(self.adapter.observe())
         if (
             observed.db_enabled is not False
@@ -668,7 +937,7 @@ class OwnerController:
         self._write_journal(context)
 
     def _restore_bytes(self, context: _OperationContext) -> None:
-        target = _replace_capability(context.state.current_env, context.target_enabled)
+        target = context.target_raw
         if _without_capability(target) != _without_capability(
             context.state.baseline.raw
         ):
@@ -676,25 +945,75 @@ class OwnerController:
                 "CONTROL_INPUT_CHANGED",
                 "capability restore would change non-capability bytes",
             )
-        if context.state.env_path is not None:
-            actual, info = _read_file(context.state.env_path)
-            if actual != context.state.current_env:
-                _raise(
-                    "CONTROL_INPUT_CHANGED", "environment file drifted before restore"
+
+        def publish() -> None:
+            if context.state.env_path is not None:
+                actual, info = _read_file(context.state.env_path)
+                if actual != context.state.current_env:
+                    _raise(
+                        "CONTROL_INPUT_CHANGED", "environment file drifted before restore"
+                    )
+                # Persist this operation's exact before bytes and metadata before
+                # replacing the file.  A fresh resume must never derive a new
+                # baseline from whatever happens to be on disk later.
+                context.before_raw = actual
+                context.before_sha256 = _digest(actual)
+                context.before_mode = stat.S_IMODE(info.st_mode)
+                context.before_uid = info.st_uid
+                context.before_gid = info.st_gid
+                context.target_mode = context.before_mode
+                context.target_uid = context.before_uid
+                context.target_gid = context.before_gid
+                self._write_journal(context)
+                _atomic_file_write(
+                    context.state.env_path, target, info, expected=actual
                 )
-            _atomic_file_write(context.state.env_path, target, info, expected=actual)
-        setter = getattr(self.adapter, "set_env_bytes", None)
-        if setter is None and context.state.env_path is None:
-            _raise(
-                "CONTROL_ENV_RESTORE_FAILED",
-                "control adapter cannot restore capability bytes",
-            )
-        if setter is not None:
-            try:
-                setter(target)
-            except Exception as exc:
-                _raise("CONTROL_ENV_RESTORE_FAILED", "capability restore failed")
-                raise AssertionError from exc
+            if context.state.env_path is None:
+                try:
+                    self.adapter.set_env_bytes(target)
+                except Exception as exc:
+                    _raise("CONTROL_ENV_RESTORE_FAILED", "capability restore failed")
+                    raise AssertionError from exc
+
+        child_owns_lock = self.adapter.child_acquires_control_lock
+        try:
+            if child_owns_lock and context.parent_lock is not None:
+                factory = self.control_lock_factory
+                if factory is None:
+                    _raise("CONTROL_LOCK_REQUIRED", "OFF restore requires original lock")
+                try:
+                    with factory(context.parent_lock) as control_lock:
+                        if not (
+                            isinstance(control_lock, HeldLock)
+                            and control_lock.active
+                            and control_lock.kind == "control"
+                            and control_lock.order == 2
+                        ):
+                            _raise(
+                                "CONTROL_LOCK_REQUIRED",
+                                "original control lock identity is invalid",
+                            )
+                        publish()
+                except ReleaseError:
+                    raise
+                except Exception as exc:
+                    _raise("CONTROL_LOCK_REQUIRED", "original control lock unavailable")
+                    raise AssertionError from exc
+            else:
+                publish()
+        except ReleaseError as error:
+            if error.code == "PUBLICATION_UNKNOWN":
+                context.status = "UNKNOWN"
+                context.phase = "UNKNOWN"
+                context.detail = error.code
+                self._write_journal(context)
+                return
+            if error.code == "PRIVATE_WRITE_FAILED":
+                context.status = "FAILED"
+                context.phase = "FAILED"
+                context.detail = error.code
+                self._write_journal(context)
+            raise
         context.env_restored = True
         context.phase = "CAPABILITY_RESTORED"
         self._write_journal(context)
@@ -706,7 +1025,7 @@ class OwnerController:
         if context.parent_lock is not None:
             kwargs["parent_lock"] = context.parent_lock
             kwargs["journal_path"] = context.journal_path
-        outcome = _outcome(self.adapter.enable(reason="V2_OWNER_RESTORE", **kwargs))
+        outcome = _outcome(self.adapter.enable(reason="ACTIVATION_BEGIN", **kwargs))
         if outcome.status not in {"PASS", "SUCCESS", "OK"}:
             context.status = "UNKNOWN" if outcome.status == "UNKNOWN" else "FAILED"
             context.phase = context.status
@@ -721,6 +1040,7 @@ class OwnerController:
         if (
             observed.db_enabled is not True
             or observed.env_enabled is not True
+            or not self._target_bytes_match(context, observed)
             or observed.worker_state not in {"RUNNING", "ENABLED"}
             or observed.admission is not True
             or observed.inflight is not False
@@ -734,6 +1054,13 @@ class OwnerController:
         self._write_journal(context)
 
     def _matches_final(
+        self, context: _OperationContext, observed: ControlObservation
+    ) -> bool:
+        if not self._matches_final_facts(context, observed):
+            return False
+        return self._target_bytes_match(context, observed)
+
+    def _matches_final_facts(
         self, context: _OperationContext, observed: ControlObservation
     ) -> bool:
         if observed.inflight is not False:
@@ -757,23 +1084,79 @@ class OwnerController:
             and observed.worker_state in {"STOPPED", "NONE"}
         )
 
+    def _assert_resume_metadata(
+        self, context: _OperationContext, observed: ControlObservation
+    ) -> None:
+        """Recheck durable owner inputs while the caller holds the low lock."""
+        try:
+            if not self._matches_final(context, observed):
+                _raise("CONTROL_OWNER_EFFECT_DRIFT", "owner target facts changed")
+            if (
+                not context.state.version_root
+                or not context.state.source_commit
+                or not context.state.config_revision
+                or context.state.baseline.version_root != context.state.version_root
+                or context.state.baseline.source_commit != context.state.source_commit
+                or context.state.baseline.config_revision != context.state.config_revision
+            ):
+                _raise("CONTROL_OWNER_IDENTITY_CHANGED", "owner source identity changed")
+            if (
+                _digest(context.before_raw) != context.before_sha256
+                or _digest(context.target_raw) != context.target_sha256
+                or _without_capability(context.before_raw)
+                != _without_capability(context.target_raw)
+            ):
+                _raise("CONTROL_OWNER_EFFECT_DRIFT", "owner target bytes changed")
+            if context.disable_done and self.adapter.child_acquires_control_lock:
+                if (
+                    context.disable_receipt.get("FENCE_STATE") != "CONFIRMED_FALSE"
+                    or context.disable_receipt.get("DRAIN_STATE") != "CONFIRMED"
+                    or context.disable_receipt.get("RESIDUAL_PRESENT") != "false"
+                ):
+                    _raise("CONTROL_OWNER_EFFECT_DRIFT", "disable receipt is unconfirmed")
+        except ReleaseError:
+            raise
+
+    def _target_bytes_match(
+        self, context: _OperationContext, observed: ControlObservation
+    ) -> bool:
+        """Prove the persisted target bytes before metadata-only completion."""
+        path = context.state.env_path
+        if path is None:
+            # Disposable adapters have no file seam.  Production state always
+            # supplies env_path; the observation remains the only typed fact
+            # available to these local adapters.
+            return observed.env_enabled is context.target_enabled
+        try:
+            actual, metadata = _read_file(path)
+        except ReleaseError:
+            return False
+        if actual != context.target_raw or _digest(actual) != context.target_sha256:
+            return False
+        for expected, actual_value in (
+            (context.target_mode, stat.S_IMODE(metadata.st_mode)),
+            (context.target_uid, metadata.st_uid),
+            (context.target_gid, metadata.st_gid),
+        ):
+            if expected is not None and expected != actual_value:
+                return False
+        return True
+
     def _publish_owner(self, context: _OperationContext) -> None:
         if context.owner_published:
             context.status = "COMMITTED"
             context.phase = "COMMITTED"
             self._write_journal(context)
             return
-        if self.fail_publication or getattr(self.adapter, "fail_publication", False):
+        if self.fail_publication:
             context.status = "FINALIZATION_PENDING"
             context.phase = "FINALIZATION_PENDING"
             self._write_journal(context)
             return
-        self.owner_dir.mkdir(parents=True, exist_ok=True)
-        self.journal_dir.mkdir(parents=True, exist_ok=True)
+        _ensure_private_directory(self.owner_dir)
+        _ensure_private_directory(self.journal_dir)
         try:
-            target_raw = _replace_capability(
-                context.state.current_env, context.target_enabled
-            )
+            target_raw = context.target_raw
         except ReleaseError:
             context.status = "FINALIZATION_PENDING"
             context.phase = "FINALIZATION_PENDING"
@@ -788,9 +1171,13 @@ class OwnerController:
             "version_root": context.state.version_root,
             "source_commit": context.state.source_commit,
             "config_revision": context.state.config_revision,
+            "revision": context.state.config_revision,
+            "environment": context.environment,
+            "project": context.project,
             "before_sha256": context.before_sha256,
             "target_sha256": context.target_sha256,
             "raw_hex": target_raw.hex(),
+            "raw_sha256": context.target_sha256,
             "producer": "owner_restore",
             "accepted": True,
             "owner_uid": 0,
@@ -812,29 +1199,45 @@ class OwnerController:
         self._write_journal(context)
 
     def _write_journal(self, context: _OperationContext) -> None:
-        self.journal_dir.mkdir(parents=True, exist_ok=True)
+        _ensure_private_directory(self.journal_dir)
         payload = {
             "version": 1,
             "operation_id": context.operation_id,
             "operation": "owner-restore",
-            "high_lock_path": str(
+            "kind": "owner",
+            "action": "restore-" + context.final_state,
+            "environment": context.environment,
+            "project": context.project,
+            "high_lock_path": context.high_lock_path
+            or str(
                 context.parent_lock.path
                 if context.parent_lock is not None
                 else Path("/run/lock/remote-ops-v2-operations.lock")
             ),
             "status": context.status,
             "phase": context.phase,
+            "detail": context.detail,
             "final_state": context.final_state,
             "target_enabled": context.target_enabled,
             "version_root": context.state.version_root,
             "source_commit": context.state.source_commit,
             "config_revision": context.state.config_revision,
+            "revision": context.state.config_revision,
+            "before_raw_hex": context.before_raw.hex(),
+            "target_raw_hex": context.target_raw.hex(),
             "before_sha256": context.before_sha256,
             "target_sha256": context.target_sha256,
+            "before_mode": context.before_mode,
+            "before_uid": context.before_uid,
+            "before_gid": context.before_gid,
+            "target_mode": context.target_mode,
+            "target_uid": context.target_uid,
+            "target_gid": context.target_gid,
             "admission_before": context.initial.admission,
             "disable_done": context.disable_done,
             "env_restored": context.env_restored,
             "enable_done": context.enable_done,
+            "disable_receipt": dict(context.disable_receipt),
             "owner_published": context.owner_published,
             "env_path": str(context.state.env_path)
             if context.state.env_path is not None
@@ -848,25 +1251,114 @@ class OwnerController:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (FileNotFoundError, OSError, UnicodeError, ValueError, TypeError):
             return None
+        if not isinstance(payload, dict):
+            return None
         if (
             payload.get("operation_id") != operation_id
             or payload.get("operation") != "owner-restore"
+            or payload.get("kind") != "owner"
         ):
             return None
         target_enabled = payload.get("target_enabled")
-        if type(target_enabled) is not bool:
+        final_state = payload.get("final_state")
+        if type(target_enabled) is not bool or final_state not in _VALID_FINAL_STATES:
             return None
+
+        def raw_field(name: str) -> bytes | None:
+            encoded = payload.get(name)
+            if type(encoded) is not str or not encoded:
+                return None
+            try:
+                raw = bytes.fromhex(encoded)
+            except ValueError:
+                return None
+            return raw or None
+
+        before_raw = raw_field("before_raw_hex")
+        target_raw = raw_field("target_raw_hex")
+        before_sha256 = payload.get("before_sha256")
+        target_sha256 = payload.get("target_sha256")
+        if (
+            before_raw is None
+            or target_raw is None
+            or type(before_sha256) is not str
+            or type(target_sha256) is not str
+            or _digest(before_raw) != before_sha256
+            or _digest(target_raw) != target_sha256
+        ):
+            return None
+        try:
+            _parse_capability(before_raw)
+            if _parse_capability(target_raw)[2] is not target_enabled:
+                return None
+        except ReleaseError:
+            return None
+        version_root = payload.get("version_root")
+        source_commit = payload.get("source_commit")
+        config_revision = payload.get("config_revision")
+        revision = payload.get("revision")
+        if not all(
+            type(item) is str and bool(item)
+            for item in (version_root, source_commit, config_revision, revision)
+        ):
+            return None
+        if revision != config_revision:
+            return None
+        environment = payload.get("environment", "")
+        project = payload.get("project", "")
+        high_lock_path = payload.get("high_lock_path")
+        if type(environment) is not str or type(project) is not str:
+            return None
+        if type(high_lock_path) is not str or (
+            os.name == "posix" and not Path(high_lock_path).is_absolute()
+        ):
+            return None
+        if environment and not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", environment
+        ):
+            return None
+        if project and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", project):
+            return None
+        admission_before = payload.get("admission_before")
+        if admission_before is not None and type(admission_before) is not bool:
+            return None
+
+        def exact_bool(name: str, default: bool = False) -> bool | None:
+            value = payload.get(name, default)
+            return value if type(value) is bool else None
+
+        disable_done = exact_bool("disable_done")
+        env_restored = exact_bool("env_restored")
+        enable_done = exact_bool("enable_done")
+        owner_published = exact_bool("owner_published")
+        if None in {disable_done, env_restored, enable_done, owner_published}:
+            return None
+
+        receipt_payload = payload.get("disable_receipt", {})
+        if not isinstance(receipt_payload, dict) or any(
+            type(key) is not str
+            or key
+            not in {"CONTROL_CODE", "FENCE_STATE", "DRAIN_STATE", "RESIDUAL_PRESENT"}
+            or type(value) is not str
+            for key, value in receipt_payload.items()
+        ):
+            return None
+
+        def optional_int(name: str) -> int | None:
+            value = payload.get(name)
+            return value if type(value) is int else None
+
         # Resume after an external action or a publication failure is metadata
-        # only.  The original raw bytes are deliberately not reconstructed
-        # from JSON; hashes and the observed runtime facts are sufficient for
-        # the finalization check.
+        # only.  The original target bytes and the operation's before bytes
+        # are read from the private journal; current disk bytes are never made
+        # into a new baseline.
         baseline = OwnedCapabilitySnapshot(
             key=CONTROL_CAPABILITY_KEY,
             value=target_enabled,
-            raw=b"",
-            version_root=str(payload.get("version_root", "")),
-            source_commit=str(payload.get("source_commit", "")),
-            config_revision=str(payload.get("config_revision", "")),
+            raw=target_raw,
+            version_root=version_root,
+            source_commit=source_commit,
+            config_revision=config_revision,
             trusted=True,
             completed=True,
             producer="owner_restore",
@@ -874,6 +1366,8 @@ class OwnerController:
             owner_uid=0,
         )
         env_path = Path(str(payload["env_path"])) if payload.get("env_path") else None
+        if env_path is not None and not env_path.is_absolute():
+            return None
         current_env = b""
         if env_path is not None:
             try:
@@ -883,35 +1377,51 @@ class OwnerController:
         state = CapabilityState(
             current_env=current_env,
             baseline=baseline,
-            version_root=str(payload.get("version_root", "")),
-            source_commit=str(payload.get("source_commit", "")),
-            config_revision=str(payload.get("config_revision", "")),
+            version_root=version_root,
+            source_commit=source_commit,
+            config_revision=config_revision,
             db_enabled=None,
             worker_state=None,
-            admission=payload.get("admission_before"),
+            admission=admission_before,
             env_path=env_path,
+            environment=environment,
+            project=project,
+            high_lock_path=high_lock_path,
         )
         initial = ControlObservation(
             env_enabled=None,
             db_enabled=None,
             worker_state=None,
-            admission=payload.get("admission_before"),
+            admission=admission_before,
             inflight=False,
         )
         return _OperationContext(
             operation_id=operation_id,
             state=state,
-            final_state=str(payload.get("final_state", "preserve")),
+            final_state=final_state,
             target_enabled=target_enabled,
             initial=initial,
-            before_sha256=str(payload.get("before_sha256", "")),
-            target_sha256=str(payload.get("target_sha256", "")),
-            disable_done=bool(payload.get("disable_done", False)),
-            env_restored=bool(payload.get("env_restored", False)),
-            enable_done=bool(payload.get("enable_done", False)),
+            before_raw=before_raw,
+            target_raw=target_raw,
+            before_sha256=before_sha256,
+            target_sha256=target_sha256,
+            before_mode=optional_int("before_mode"),
+            before_uid=optional_int("before_uid"),
+            before_gid=optional_int("before_gid"),
+            target_mode=optional_int("target_mode"),
+            target_uid=optional_int("target_uid"),
+            target_gid=optional_int("target_gid"),
+            environment=environment,
+            project=project,
+            disable_receipt=receipt_payload,
+            disable_done=disable_done,
+            env_restored=env_restored,
+            enable_done=enable_done,
             status=str(payload.get("status", "UNKNOWN")),
             phase=str(payload.get("phase", "UNKNOWN")),
-            owner_published=bool(payload.get("owner_published", False)),
+            detail=str(payload.get("detail", "")),
+            owner_published=owner_published,
+            journal_path=path,
         )
 
     def _result(
@@ -926,11 +1436,12 @@ class OwnerController:
             db_enabled=observed.db_enabled,
             owner_published=context.owner_published,
             admission_before=context.initial.admission,
+            detail=context.detail,
         )
 
 
 def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_private_directory(path.parent)
     if path.exists():
         try:
             info = os.lstat(path)
@@ -968,10 +1479,22 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
             pass
 
 
+def _ensure_private_directory(path: Path) -> None:
+    path.mkdir(parents=True, mode=0o700, exist_ok=True)
+    info = os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        raise OSError("unsafe metadata directory")
+    if os.name == "posix" and (
+        info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o700
+    ):
+        raise OSError("unsafe metadata directory")
+
+
 __all__ = [
     "ActionOutcome",
     "CapabilityState",
     "ControlAdapter",
+    "ControlLockFactory",
     "ControlObservation",
     "CONTROL_CAPABILITY_KEY",
     "FakeControlAdapter",

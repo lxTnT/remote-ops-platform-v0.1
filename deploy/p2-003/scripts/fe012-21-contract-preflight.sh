@@ -81,10 +81,7 @@ if (( host_only )); then
   [[ -r "$compose_file" && -r "$compose_env" ]] \
     || { echo "FE012_21_PREFLIGHT=FAIL REASON=COMPOSE_PACKAGE_INPUT_MISSING" >&2; exit 1; }
   env_value() {
-    local key="$1" value
-    value="$(awk -F= -v key="$key" '$1 == key {sub(/^[^=]*=/, ""); print; exit}' "$compose_env")"
-    value="${value%$'\r'}"
-    printf '%s' "$value"
+    layout_env_value_file "$compose_env" "$1"
   }
   package_capabilities="$(env_value FE012_21_EVENT_CAPABILITIES)"
   package_capabilities="${package_capabilities:-v1,receipt,manual_hold}"

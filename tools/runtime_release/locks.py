@@ -66,34 +66,88 @@ def _file_identity(path: Path) -> tuple[int, int, int, int, int, int]:
     mode = stat.S_IMODE(info.st_mode)
     if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
         raise ParentJoinError("lock path is not a regular file")
-    if os.name == "posix" and (mode & 0o077 or info.st_nlink != 1):
+    if os.name == "posix" and (mode != 0o600 or info.st_uid != 0 or info.st_nlink != 1):
         raise ParentJoinError("lock path permissions are unsafe")
     return (info.st_dev, info.st_ino, info.st_uid, info.st_gid, mode, info.st_nlink)
 
 
 def _open_lock(path: Path) -> int:
-    if not path.is_absolute():
+    if not path.is_absolute() or '..' in path.parts:
         raise LockError("LOCK_PATH_INVALID")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    parent_fd = _trusted_parent(path.parent, create=True)
     flags = os.O_RDWR | os.O_CREAT
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     try:
-        fd = os.open(path, flags, 0o600)
+        fd = os.open(path.name, flags, 0o600, dir_fd=parent_fd) if parent_fd is not None else os.open(path, flags, 0o600)
     except OSError as exc:
         raise LockError("LOCK_OPEN_FAILED") from exc
+    finally:
+        if parent_fd is not None:
+            os.close(parent_fd)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
             raise LockError("LOCK_PATH_INVALID")
         if os.name == "posix" and (
-            stat.S_IMODE(info.st_mode) & 0o077 or info.st_nlink != 1
+            stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != 0 or info.st_nlink != 1
         ):
             raise LockError("LOCK_PATH_UNSAFE")
+        _validate_fd_path(path, fd)
         return fd
     except BaseException:
         os.close(fd)
         raise
+
+
+def _trusted_parent(path: Path, *, create: bool = False) -> int | None:
+    """Open the root-owned parent through NOFOLLOW directory descriptors."""
+    if os.name != 'posix':
+        path.mkdir(parents=True, exist_ok=True)
+        return None
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open('/', flags)
+    try:
+        root_info = os.fstat(fd)
+        if root_info.st_uid != 0 or root_info.st_mode & 0o022:
+            raise LockError('LOCK_PATH_UNSAFE')
+        for part in path.parts[1:]:
+            if part in {'.', '..'}:
+                raise LockError('LOCK_PATH_UNSAFE')
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                os.mkdir(part, 0o700, dir_fd=fd)
+                child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            info = os.fstat(fd)
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0
+                    or info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
+                raise LockError('LOCK_PATH_UNSAFE')
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _validate_fd_path(path: Path, fd: int) -> None:
+    parent = _trusted_parent(path.parent)
+    try:
+        info = os.stat(path.name, dir_fd=parent, follow_symlinks=False) if parent is not None else os.lstat(path)
+        opened = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino)):
+            raise LockError('LOCK_IDENTITY_CHANGED')
+        if os.name == 'posix' and (info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600):
+            raise LockError('LOCK_PATH_UNSAFE')
+    except OSError as exc:
+        raise LockError('LOCK_IDENTITY_CHANGED') from exc
+    finally:
+        if parent is not None:
+            os.close(parent)
 
 
 def _try_lock(fd: int) -> None:
@@ -164,13 +218,20 @@ class HeldLock:
     def control(self, path: str | os.PathLike[str]) -> "HeldLock":
         if self._released or self.kind != "high" or self.order != 1:
             raise LockOrderError()
+        self.assert_valid()
         return _acquire(Path(path), "control", 2)
+
+    def assert_valid(self) -> None:
+        if self._released:
+            raise LockError('LOCK_IDENTITY_CHANGED')
+        _validate_fd_path(self.path, self.fd)
 
 
 def _acquire(path: Path, kind: str, order: int) -> HeldLock:
     fd = _open_lock(path)
     try:
         _try_lock(fd)
+        _validate_fd_path(path, fd)
     except BaseException:
         os.close(fd)
         raise
@@ -229,18 +290,39 @@ class ControlMutex:
 
 
 def _trusted_journal(path: Path, operation_id: str) -> dict[str, Any]:
+    fd = None
+    parent = None
     try:
-        info = os.lstat(path)
+        if not path.is_absolute() or '..' in path.parts:
+            raise ParentJoinError()
+        parent = _trusted_parent(path.parent)
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+        fd = os.open(path.name, flags, dir_fd=parent) if parent is not None else os.open(path, flags)
+        info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
             raise ParentJoinError("operation journal is not a regular file")
-        if stat.S_IMODE(info.st_mode) & 0o077 or info.st_nlink != 1:
+        if stat.S_IMODE(info.st_mode) & 0o077 or info.st_nlink != 1 or os.name == 'posix' and info.st_uid != 0:
             raise ParentJoinError("operation journal permissions are unsafe")
-        raw = path.read_bytes()
+        if info.st_size > 1024 * 1024:
+            raise ParentJoinError()
+        with os.fdopen(os.dup(fd), 'rb') as stream:
+            raw = stream.read(1024 * 1024 + 1)
+        current = os.stat(path.name, dir_fd=parent, follow_symlinks=False) if parent is not None else os.lstat(path)
+        after = os.fstat(fd)
+        if not os.path.samestat(info, current) or any(
+                getattr(after, key) != getattr(info, key) for key in
+                ('st_size', 'st_mtime_ns', 'st_ctime_ns', 'st_uid', 'st_gid', 'st_mode', 'st_nlink')):
+            raise ParentJoinError()
         payload = json.loads(raw.decode("utf-8"))
     except ParentJoinError:
         raise
     except (OSError, UnicodeError, ValueError, TypeError) as exc:
         raise ParentJoinError("operation journal is unreadable") from exc
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if parent is not None:
+            os.close(parent)
     if not isinstance(payload, dict):
         raise ParentJoinError("operation journal is not an object")
     if payload.get("operation_id") != operation_id:
@@ -286,6 +368,10 @@ def verify_parent_join(
         raise ParentJoinError("inherited lock fd is unavailable") from exc
     lock = Path(lock_path)
     _file_identity(lock)
+    try:
+        _validate_fd_path(lock, fd)
+    except LockError as exc:
+        raise ParentJoinError() from exc
     if os.name == "posix":
         pid = os.getpid() if parent_pid is None else parent_pid
         if pid not in {os.getpid(), os.getppid()}:

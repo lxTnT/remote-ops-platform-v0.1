@@ -87,10 +87,7 @@ bash "$ROOT_DIR/scripts/validate-extension-jar.sh" \
   || fail "current package Guacamole extension JAR validation failed"
 
 env_value() {
-  local key="$1" value
-  value="$(awk -F= -v key="$key" '$1 == key {sub(/^[^=]*=/, ""); print; exit}' "$ROOT_DIR/.env")"
-  value="${value%$'\r'}"
-  printf '%s' "$value"
+  layout_env_value "$1"
 }
 
 resolve_path() {

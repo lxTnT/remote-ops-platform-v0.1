@@ -61,7 +61,7 @@ cd "$ROOT_DIR"
 
 fail() { echo 'RESULT: FAIL'; echo "REASON: $*"; exit 1; }
 env_value() {
-  awk -F= -v target="$1" '$0 !~ /^[[:space:]]*#/ && $1 == target { sub(/^[^=]*=/, ""); print; exit }' "$ROOT_DIR/.env"
+  layout_env_value "$1"
 }
 
 [[ -r "$ROOT_DIR/.env" ]] || fail '.env is missing or unreadable'

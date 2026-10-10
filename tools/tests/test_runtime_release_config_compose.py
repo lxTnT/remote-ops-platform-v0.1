@@ -20,15 +20,18 @@ if str(TESTS) not in sys.path:
 
 from runtime_release.config import (  # noqa: E402
     CONTROLLED_CAPABILITY_KEY,
+    DEFAULT_SCHEMA,
     SubprocessComposeRenderer,
     build_compose_render,
     decode_compose_serialized_value,
     import_actual,
+    parse_env,
+    render_role_expectations,
+    synthetic_role_snapshots_from_compose,
 )
 from test_runtime_release_config import (  # noqa: E402
     SOURCE,
     actual_env_text,
-    role_snapshots,
 )
 
 
@@ -49,37 +52,58 @@ class ComposeReadbackGateTests(unittest.TestCase):
         fixture_text = actual_env_text()
         with TemporaryDirectory(prefix="remoteops-version-") as project_root:
             source = replace(SOURCE, version_root=project_root)
+            baseline_env = parse_env(fixture_text, schema=DEFAULT_SCHEMA)
+            baseline_renderer = SubprocessComposeRenderer(executable=executable)
+            baseline_json = baseline_renderer.render_json(
+                compose_text,
+                baseline_env,
+                project_directory=project_root,
+            )
+            baseline_roles = synthetic_role_snapshots_from_compose(
+                baseline_json,
+                baseline_env,
+            )
             draft = import_actual(
                 fixture_text,
                 environment="synthetic",
                 source=source,
-                role_values=role_snapshots(),
+                role_values=baseline_roles,
             )
             values = dict(draft.values)
             values["APP_CORS_ORIGINS"] = (
                 '["$(printf no-shell)", "O\'Reilly$literal", "$$literal"]'
             )
             rendered_input = replace(draft, values=values)
+            role_expectations = render_role_expectations(
+                baseline_roles,
+                base_values=draft.values,
+                target_values=values,
+                approved_fields=("APP_CORS_ORIGINS",),
+            )
 
             result_false = build_compose_render(
                 compose_text,
                 rendered_input,
                 renderer=SubprocessComposeRenderer(executable=executable),
                 capability_resolver=_Resolver(False),
+                role_expectations=role_expectations,
             )
             result_true = build_compose_render(
                 compose_text,
                 rendered_input,
                 renderer=SubprocessComposeRenderer(executable=executable),
                 capability_resolver=_Resolver(True),
+                role_expectations=role_expectations,
             )
             result_false_repeat = build_compose_render(
                 compose_text,
                 rendered_input,
                 renderer=SubprocessComposeRenderer(executable=executable),
                 capability_resolver=_Resolver(False),
+                role_expectations=role_expectations,
             )
             self.assertEqual(len(fixture_text.splitlines()), 113)
+            self.assertEqual(len(baseline_roles), 12)
             self.assertEqual(result_false.compose_text, compose_text)
             self.assertEqual(result_true.compose_text, compose_text)
             self.assertEqual(
@@ -149,6 +173,45 @@ class ComposeReadbackGateTests(unittest.TestCase):
                 ][CONTROLLED_CAPABILITY_KEY],
                 "true",
             )
+            for label, mutate in (
+                (
+                    "environment",
+                    lambda model: model["services"]["api"]["environment"].__setitem__(
+                        "APP_CORS_ORIGINS", "[\"wrong\"]"
+                    ),
+                ),
+                (
+                    "secret-target",
+                    lambda model: model["services"]["api"]["secrets"][0].__setitem__(
+                        "target", "wrong-target"
+                    ),
+                ),
+                (
+                    "secret-source",
+                    lambda model: model["secrets"]["app_db_password"].__setitem__(
+                        "file", "/wrong/source"
+                    ),
+                ),
+                (
+                    "command",
+                    lambda model: model["services"]["api"].__setitem__(
+                        "command", ["wrong-command"]
+                    ),
+                ),
+                (
+                    "network",
+                    lambda model: model["services"]["api"]["networks"].pop("app-db", None),
+                ),
+            ):
+                with self.subTest(label=label):
+                    with self.assertRaisesRegex(Exception, "CONFIG_ROLE_REFERENCE_UNEXPRESSED"):
+                        build_compose_render(
+                            compose_text,
+                            rendered_input,
+                            renderer=TamperingRenderer(executable, mutate),
+                            capability_resolver=_Resolver(False),
+                            role_expectations=role_expectations,
+                        )
 
         parser_path = ROOT / "deploy" / "p2-003" / "scripts" / "proxmox-refresh-env.py"
         spec = importlib.util.spec_from_file_location(
@@ -173,6 +236,20 @@ class ComposeReadbackGateTests(unittest.TestCase):
         )
         self.assertFalse(parser.enabled_value(result_false.env_text.encode("utf-8")))
         self.assertTrue(parser.enabled_value(result_true.env_text.encode("utf-8")))
+
+class TamperingRenderer:
+    def __init__(self, executable: str, mutate) -> None:
+        self.renderer = SubprocessComposeRenderer(executable=executable)
+        self.mutate = mutate
+
+    def render_json(self, compose_text, env, *, project_directory=None):
+        model = self.renderer.render_json(
+            compose_text,
+            env,
+            project_directory=project_directory,
+        )
+        self.mutate(model)
+        return model
 
 
 class _Resolver:

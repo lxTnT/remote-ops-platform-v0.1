@@ -218,22 +218,68 @@ function Assert-FlatV2Package {
     if ($null -eq $version.required_db_schemas -or @($version.required_db_schemas).Count -lt 1) {
         throw 'flat-v2 VERSION.json is missing derived DB schema contract'
     }
-    foreach ($required in @(
-        'RELEASE-NOTES.md',
+    $expectedMaterials = @(
+        'scripts/remoteops',
         'scripts/runtime-layout.py',
         'scripts/layout_common.sh',
+        'scripts/app-entrypoint.sh',
+        'scripts/gateway-entrypoint.sh',
+        'scripts/guacamole-entrypoint.sh',
+        'scripts/runtime-env.sh',
         'scripts/ubuntu-preflight.sh',
         'scripts/ubuntu-deploy.sh',
         'scripts/ubuntu-validate.sh',
         'scripts/fe012-21-contract-preflight.sh',
-        'scripts/verify-guacamole-catalog-binding.sh',
         'scripts/p2-003e-precheck.sh',
         'scripts/p2-003e-record-readiness.sh',
-        'templates/.env.example'
+        'scripts/proxmox-refresh-control.sh',
+        'scripts/proxmox-refresh-env.py',
+        'scripts/verify-guacamole-catalog-binding.sh',
+        'scripts/validate-extension-jar.sh',
+        'scripts/bind-extension-jar.sh',
+        'scripts/rollback.sh',
+        'scripts/validate-image-provenance.sh',
+        'scripts/validate-network-policy.py',
+        'scripts/validate-browser-origin.py',
+        'scripts/validate-nginx-browser.py',
+        'scripts/validate-egress-evidence.sh',
+        'scripts/runtime_release/__init__.py',
+        'scripts/runtime_release/core.py',
+        'scripts/runtime_release/layout.py',
+        'scripts/runtime_release/material.py',
+        'scripts/runtime_release/config.py',
+        'scripts/runtime_release/locks.py',
+        'scripts/runtime_release/owner.py',
+        'scripts/runtime_release/operations.py',
+        'scripts/runtime_release/application.py',
+        'scripts/runtime_release/cli.py',
+        'templates/docker-compose.yml',
+        'templates/.env.example',
+        'Dockerfile.app',
+        'Dockerfile.gateway',
+        'nginx/README.md',
+        'nginx/remote-ops-p2-003-http.conf.template',
+        'nginx/remote-ops-p2-003.conf.template'
+    ) | Sort-Object
+    $actualMaterials = @($version.static_materials | ForEach-Object { [string]$_ } | Sort-Object)
+    $actualRoles = @($version.static_material_roles | ForEach-Object { [string]$_ } | Sort-Object)
+    if (($actualMaterials -join "`n") -cne ($expectedMaterials -join "`n") -or
+        ($actualRoles -join "`n") -cne ($expectedMaterials -join "`n")) {
+        throw 'flat-v2 VERSION static material closure is invalid'
+    }
+    foreach ($required in @(
+        'RELEASE-NOTES.md',
+        'templates/.env.example',
+        'offline-images/PACKAGE-PROVENANCE.txt'
     )) {
         if (@($PackageFiles | Where-Object { $_.Relative -ceq $required }).Count -ne 1) {
             throw "flat-v2 package is missing $required"
         }
+    }
+    $provenance = @($PackageFiles | Where-Object { $_.Relative -ceq 'offline-images/PACKAGE-PROVENANCE.txt' })
+    $expectedProvenance = "source_commit=$([string]$version.source_commit)`n"
+    if ($provenance.Count -ne 1 -or [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($provenance[0].File.FullName)) -cne $expectedProvenance) {
+        throw 'flat-v2 package provenance is invalid'
     }
     $manifestFiles = @($PackageFiles | Where-Object { $_.Relative -eq 'offline-images/MANIFEST.json' })
     if ($manifestFiles.Count -ne 1) { throw 'flat-v2 image Manifest is missing' }

@@ -3,8 +3,12 @@ from __future__ import annotations
 import tempfile
 import unittest
 import json
+import hashlib
 import sys
 import os
+import shutil
+import subprocess
+from contextlib import contextmanager
 from pathlib import Path
 
 TOOLS = Path(__file__).parents[1]
@@ -12,6 +16,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 from runtime_release.owner import (  # noqa: E402
+    ActionOutcome,
     CONTROL_CAPABILITY_KEY,
     CapabilityState,
     FakeControlAdapter,
@@ -19,6 +24,9 @@ from runtime_release.owner import (  # noqa: E402
     OwnerController,
     load_owned_snapshot,
 )
+from runtime_release.locks import HeldLock, HighMutex  # noqa: E402
+from runtime_release.locks import DEFAULT_HIGH_LOCK_PATH  # noqa: E402
+from runtime_release.operations import SubprocessActionAdapter  # noqa: E402
 
 
 def _env(enabled: bool, suffix: bytes = b"OTHER=value\n") -> bytes:
@@ -59,6 +67,8 @@ class OwnerControllerTests(unittest.TestCase):
         *,
         worker: str = "worker-1",
         admission: bool | None = True,
+        environment: str = "test",
+        project: str = "test-project",
     ) -> CapabilityState:
         baseline_snapshot = _snapshot(baseline)
         return CapabilityState(
@@ -72,6 +82,8 @@ class OwnerControllerTests(unittest.TestCase):
             worker_state=worker,
             admission=admission,
             inflight=False,
+            environment=environment,
+            project=project,
         )
 
     def test_adopt_is_explicitly_rejected_without_side_effect(self):
@@ -92,6 +104,363 @@ class OwnerControllerTests(unittest.TestCase):
             self.assertLess(adapter.calls.index("disable"), adapter.calls.index("enable"))
             self.assertTrue(adapter.env_enabled)
             self.assertTrue(adapter.db_enabled)
+            self.assertEqual(
+                adapter.reasons,
+                [("disable", "MAINTENANCE_DISABLE"), ("enable", "ACTIVATION_BEGIN")],
+            )
+
+    def test_on_route_leaves_capability_write_to_original_enable(self):
+        class RecordingAdapter(FakeControlAdapter):
+            def __init__(self):
+                super().__init__(db_enabled=True, env_enabled=False)
+                self.setter_calls = 0
+
+            def set_env_bytes(self, raw: bytes) -> None:
+                self.setter_calls += 1
+                super().set_env_bytes(raw)
+
+        with tempfile.TemporaryDirectory() as directory:
+            adapter = RecordingAdapter()
+            controller = self._controller(adapter, Path(directory))
+            result = controller.restore(
+                self._state(True, False, True), final_state="preserve"
+            )
+            self.assertEqual(result.status, "COMMITTED")
+            self.assertEqual(adapter.setter_calls, 0)
+            self.assertEqual(adapter.reasons[-1], ("enable", "ACTIVATION_BEGIN"))
+
+            journal = json.loads(
+                (Path(directory) / "journal" / f"{result.operation_id}.json").read_text()
+            )
+            self.assertEqual(journal["kind"], "owner")
+            self.assertEqual(journal["action"], "restore-preserve")
+            self.assertEqual(journal["environment"], "test")
+            self.assertEqual(journal["project"], "test-project")
+            self.assertEqual(journal["revision"], "r1")
+            self.assertRegex(journal["target_sha256"], r"^[0-9a-f]{64}$")
+            self.assertTrue(journal["target_raw_hex"])
+
+    def test_off_child_adapter_requires_explicit_control_lock_factory(self):
+        class ChildAdapter(FakeControlAdapter):
+            child_acquires_control_lock = True
+
+            def disable(self, *, reason: str, **_kwargs):
+                outcome = super().disable(reason=reason)
+                return type(outcome)(
+                    outcome.status,
+                    outcome.code,
+                    outcome.detail,
+                    {
+                        "FENCE_STATE": "CONFIRMED_FALSE",
+                        "DRAIN_STATE": "CONFIRMED",
+                        "RESIDUAL_PRESENT": "false",
+                    },
+                )
+
+        with tempfile.TemporaryDirectory() as directory:
+            adapter = ChildAdapter(db_enabled=True, env_enabled=True)
+            controller = self._controller(adapter, Path(directory))
+            parent = HeldLock(Path(directory) / "high", -1, "high", 1)
+            with self.assertRaisesRegex(Exception, "CONTROL_LOCK_REQUIRED"):
+                controller.restore(
+                    self._state(False, True, True),
+                    final_state="off",
+                    parent_lock=parent,
+                    journal_path=Path(directory) / "journal" / "pending.json",
+                )
+            self.assertNotIn("enable", adapter.calls)
+
+    @unittest.skipUnless(os.name == "posix", "real owner file publication is POSIX-only")
+    def test_off_recovery_uses_typed_control_lock_and_preserves_before_bytes(self):
+        class ChildAdapter(FakeControlAdapter):
+            child_acquires_control_lock = True
+
+            def disable(self, *, reason: str, **_kwargs):
+                outcome = super().disable(reason=reason)
+                return type(outcome)(
+                    outcome.status,
+                    outcome.code,
+                    outcome.detail,
+                    {
+                        "FENCE_STATE": "CONFIRMED_FALSE",
+                        "DRAIN_STATE": "CONFIRMED",
+                        "RESIDUAL_PRESENT": "false",
+                    },
+                )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env_path = root / "env"
+            env_path.write_bytes(_env(True))
+            env_path.chmod(0o600)
+            adapter = ChildAdapter(db_enabled=True, env_enabled=True)
+            entered: list[str] = []
+
+            @contextmanager
+            def control_factory(_parent):
+                from runtime_release.locks import HeldLock
+
+                entered.append("control")
+                yield HeldLock(root / "control", -1, "control", 2)
+
+            controller = OwnerController(
+                adapter=adapter,
+                journal_dir=root / "journal",
+                owner_dir=root / "owner",
+                control_lock_factory=control_factory,
+            )
+            state = self._state(False, True, True)
+            state.env_path = env_path
+            result = controller.restore(
+                state,
+                final_state="off",
+                parent_lock=HeldLock(root / "high", -1, "high", 1),
+                journal_path=root / "journal" / "pending.json",
+            )
+            self.assertEqual(result.status, "COMMITTED")
+            self.assertEqual(entered, ["control"])
+            self.assertEqual(env_path.read_bytes(), _env(False))
+            self.assertNotIn("enable", adapter.calls)
+            journal = json.loads(
+                (root / "journal" / f"{result.operation_id}.json").read_text()
+            )
+            self.assertEqual(bytes.fromhex(journal["before_raw_hex"]), _env(True))
+            self.assertEqual(bytes.fromhex(journal["target_raw_hex"]), _env(False))
+            self.assertEqual(journal["disable_receipt"]["FENCE_STATE"], "CONFIRMED_FALSE")
+            self.assertEqual(journal["disable_receipt"]["DRAIN_STATE"], "CONFIRMED")
+
+    @unittest.skipUnless(os.name == "posix", "real owner file publication is POSIX-only")
+    def test_fresh_resume_rejects_other_byte_drift_without_new_owner_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env_path = root / "env"
+            env_path.write_bytes(_env(False))
+            env_path.chmod(0o600)
+            adapter = FakeControlAdapter(db_enabled=False, env_enabled=False)
+            controller = self._controller(adapter, root)
+            controller.fail_publication = True
+            state = self._state(True, False, False)
+            state.env_path = env_path
+            first = controller.restore(state, final_state="preserve")
+            self.assertEqual(first.status, "FINALIZATION_PENDING")
+
+            env_path.write_bytes(_env(True, b"OTHER=drifted\n"))
+            env_path.chmod(0o600)
+            resumed = self._controller(adapter, root).resume(first.operation_id)
+            self.assertEqual(resumed.status, "UNKNOWN")
+            self.assertFalse((root / "owner" / "current.json").exists())
+
+    @unittest.skipUnless(os.name == "posix", "real parent/high-control resume is POSIX-only")
+    def test_resume_parent_high_rechecks_under_low_without_observing_under_low(self):
+        class ChildAdapter(FakeControlAdapter):
+            child_acquires_control_lock = True
+
+            def __init__(self):
+                super().__init__(db_enabled=False, env_enabled=False)
+                self.low_active = False
+
+            def observe(self):
+                if self.low_active:
+                    raise AssertionError("observation must not reacquire control lock")
+                return super().observe()
+
+            def disable(self, *, reason: str, **_kwargs):
+                outcome = super().disable(reason=reason)
+                return ActionOutcome(
+                    outcome.status,
+                    outcome.code,
+                    outcome.detail,
+                    {
+                        "FENCE_STATE": "CONFIRMED_FALSE",
+                        "DRAIN_STATE": "CONFIRMED",
+                        "RESIDUAL_PRESENT": "false",
+                    },
+                )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env_path = root / "env"
+            env_path.write_bytes(_env(False))
+            env_path.chmod(0o600)
+            high_path = root / "high.lock"
+            control_path = root / "control.lock"
+            operation_id = "11111111-1111-1111-1111-111111111111"
+            adapter = ChildAdapter()
+            low_intervals: list[bool] = []
+
+            @contextmanager
+            def control_factory(parent):
+                with parent.control(control_path) as low:
+                    adapter.low_active = True
+                    low_intervals.append(True)
+                    try:
+                        yield low
+                    finally:
+                        low_intervals.append(False)
+                        adapter.low_active = False
+
+            state = self._state(True, False, False)
+            state.env_path = env_path
+            first_controller = OwnerController(
+                adapter=adapter,
+                journal_dir=root / "journal",
+                owner_dir=root / "owner",
+                control_lock_factory=control_factory,
+            )
+            first_controller.fail_publication = True
+            with HighMutex(high_path) as high:
+                first = first_controller.restore(
+                    state,
+                    final_state="preserve",
+                    operation_id=operation_id,
+                    parent_lock=high,
+                    journal_path=root / "journal" / f"{operation_id}.json",
+                )
+            self.assertEqual(first.status, "FINALIZATION_PENDING")
+            counts = (adapter.calls.count("disable"), adapter.calls.count("enable"))
+
+            second_controller = OwnerController(
+                adapter=adapter,
+                journal_dir=root / "journal",
+                owner_dir=root / "owner",
+                control_lock_factory=control_factory,
+            )
+            with HighMutex(high_path) as high:
+                resumed = second_controller.resume(operation_id, parent_lock=high)
+            self.assertEqual(resumed.status, "COMMITTED")
+            self.assertEqual(
+                (adapter.calls.count("disable"), adapter.calls.count("enable")),
+                counts,
+            )
+            self.assertEqual(low_intervals, [True, False, True, False])
+            self.assertTrue((root / "owner" / "current.json").exists())
+
+    @unittest.skipUnless(
+        os.name == "posix" and os.environ.get("REMOTEOPS_TEST_ISOLATED") == "GOV-V2-02",
+        "standalone root mutation gate requires the approved isolated Linux run",
+    )
+    def test_current_root_rejects_standalone_mutation_before_external_action(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scripts = root / "scripts"
+            scripts.mkdir(mode=0o755)
+            script = scripts / "proxmox-refresh-control.sh"
+            source = (
+                Path(__file__).parents[2]
+                / "deploy/p2-003/scripts/proxmox-refresh-control.sh"
+            )
+            shutil.copyfile(source, script)
+            script.chmod(0o755)
+            for name, contents in (
+                (".env", "COMPOSE_PROJECT_NAME=synthetic\n"),
+                ("docker-compose.yml", "services: {}\n"),
+            ):
+                path = root / name
+                path.write_text(contents)
+                path.chmod(0o600)
+            result = subprocess.run(
+                ["/bin/bash", str(script), "enable", "--reason", "ACTIVATION_BEGIN"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("CODE: PARENT_JOIN_UNTRUSTED", result.stdout)
+
+    @unittest.skipUnless(
+        os.name == "posix"
+        and os.geteuid() == 0
+        and os.environ.get("REMOTEOPS_TEST_ISOLATED") == "GOV-V2-02",
+        "production root FD gate requires the approved isolated Linux run",
+    )
+    def test_production_adapter_parent_join_reaches_root_input_gate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scripts = root / "scripts"
+            offline = root / "offline-images"
+            scripts.mkdir(mode=0o755)
+            offline.mkdir(mode=0o700)
+            source = (
+                Path(__file__).parents[2]
+                / "deploy/p2-003/scripts/proxmox-refresh-control.sh"
+            )
+            script = scripts / "proxmox-refresh-control.sh"
+            shutil.copyfile(source, script)
+            script.chmod(0o755)
+            source_commit = "a" * 40
+            (offline / "SOURCE-COMMIT.txt").write_text(
+                source_commit + "\n", encoding="ascii"
+            )
+            (offline / "SOURCE-COMMIT.txt").chmod(0o600)
+            env_raw = (
+                b"COMPOSE_PROJECT_NAME=synthetic\n"
+                + b"APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=false\n"
+                + b"FE012_21_IMAGE_REVISION="
+                + source_commit.encode("ascii")
+                + b"\n"
+            )
+            env_path = root / ".env"
+            env_path.write_bytes(env_raw)
+            env_path.chmod(0o600)
+            compose = root / "docker-compose.yml"
+            compose.write_text("services: {}\n", encoding="ascii")
+            compose.chmod(0o600)
+
+            operation_id = "22222222-2222-2222-2222-222222222222"
+            digest = hashlib.sha256(env_raw).hexdigest()
+            journal = root / f"{operation_id}.json"
+            journal.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "operation_id": operation_id,
+                        "operation": "owner-restore",
+                        "kind": "owner",
+                        "action": "restore-off",
+                        "status": "IN_PROGRESS",
+                        "phase": "DISABLE_STARTED",
+                        "high_lock_path": str(DEFAULT_HIGH_LOCK_PATH),
+                        "environment": "synthetic",
+                        "project": "synthetic",
+                        "version_root": str(root),
+                        "source_commit": source_commit,
+                        "config_revision": "r1",
+                        "revision": "r1",
+                        "target_enabled": False,
+                        "before_sha256": digest,
+                        "target_sha256": digest,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            journal.chmod(0o600)
+
+            adapter = SubprocessActionAdapter(
+                root=root,
+                project="synthetic",
+                control_script=script,
+            )
+            with HighMutex(DEFAULT_HIGH_LOCK_PATH) as high:
+                outcome = adapter.disable(
+                    reason="MAINTENANCE_DISABLE",
+                    parent_lock=high,
+                    journal_path=journal,
+                )
+            self.assertIn("--parent-fd", adapter.last_argv)
+            self.assertIn("--parent-journal", adapter.last_argv)
+            self.assertIn("MAINTENANCE_DISABLE", adapter.last_argv)
+            self.assertNotEqual(outcome.code, "PARENT_JOIN_UNTRUSTED")
+            self.assertNotEqual(outcome.code, "CONTROL_REQUEST_INVALID")
+            self.assertNotEqual(outcome.code, "CONTROL_LOCK_LOST")
+            self.assertNotEqual(outcome.code, "CONTROL_PRECONDITION_CHANGED")
+
+            standalone = SubprocessActionAdapter(
+                root=root,
+                project="synthetic",
+                control_script=script,
+            )
+            rejected = standalone.disable(reason="MAINTENANCE_DISABLE")
+            self.assertEqual(rejected.code, "PARENT_JOIN_UNTRUSTED")
 
     def test_restore_preserve_off_restores_bytes_without_enable(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -176,6 +545,36 @@ class OwnerControllerTests(unittest.TestCase):
                     "raw": _env(False),
                 }
             )
+
+    def test_state_mapping_rejects_string_inflight(self):
+        with tempfile.TemporaryDirectory() as directory:
+            controller = self._controller(FakeControlAdapter(), Path(directory))
+            state = self._state(False, False, False)
+            payload = {
+                "current_env": state.current_env,
+                "baseline": {
+                    "key": state.baseline.key,
+                    "value": state.baseline.value,
+                    "raw": state.baseline.raw,
+                    "version_root": state.baseline.version_root,
+                    "source_commit": state.baseline.source_commit,
+                    "config_revision": state.baseline.config_revision,
+                    "trusted": True,
+                    "completed": True,
+                    "producer": "initial_import",
+                    "accepted": True,
+                    "owner_uid": 0,
+                },
+                "version_root": state.version_root,
+                "source_commit": state.source_commit,
+                "config_revision": state.config_revision,
+                "db_enabled": False,
+                "inflight": "false",
+                "environment": "test",
+                "project": "test-project",
+            }
+            with self.assertRaisesRegex(Exception, "CONTROL_STATE_UNKNOWN"):
+                controller.restore(payload, final_state="off")
 
     @unittest.skipUnless(os.name == "posix", "root-owned private snapshot gate is POSIX-only")
     def test_snapshot_loader_requires_root_owned_private_provenance_record(self):

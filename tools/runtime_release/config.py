@@ -897,12 +897,119 @@ class SecretReference:
 
 
 @dataclass(frozen=True)
+class PortReference:
+    target: int
+    published: int | None = None
+    host_ip: str | None = None
+    protocol: str = "tcp"
+
+    @classmethod
+    def from_value(cls, value: str | Mapping[str, Any]) -> "PortReference":
+        if isinstance(value, Mapping):
+            try:
+                return cls(
+                    target=int(value["target"]),
+                    published=int(value["published"]) if value.get("published") is not None else None,
+                    host_ip=str(value["host_ip"]) if value.get("host_ip") is not None else None,
+                    protocol=str(value.get("protocol", "tcp")),
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                raise _error("ROLE_PORT_INVALID") from exc
+        if not isinstance(value, str):
+            raise _error("ROLE_PORT_INVALID")
+        parts = value.split(":")
+        try:
+            if len(parts) == 1:
+                return cls(target=int(parts[0]))
+            if len(parts) == 2:
+                return cls(target=int(parts[1]), published=int(parts[0]))
+            if len(parts) >= 3:
+                return cls(target=int(parts[-1]), published=int(parts[-2]), host_ip=parts[-3] or None)
+        except ValueError as exc:
+            raise _error("ROLE_PORT_INVALID") from exc
+        raise _error("ROLE_PORT_INVALID")
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "target": self.target,
+            "published": self.published,
+            "host_ip": self.host_ip,
+            "protocol": self.protocol,
+        }
+
+
+@dataclass(frozen=True)
+class VolumeReference:
+    source: str
+    target: str
+    read_only: bool = False
+    type: str = "volume"
+
+    @classmethod
+    def from_value(cls, value: str | Mapping[str, Any]) -> "VolumeReference":
+        if isinstance(value, Mapping):
+            source = value.get("source")
+            target = value.get("target")
+            if not isinstance(source, str) or not isinstance(target, str):
+                raise _error("ROLE_VOLUME_INVALID")
+            return cls(
+                source=source,
+                target=target,
+                read_only=bool(value.get("read_only", False)),
+                type=str(value.get("type", "volume")),
+            )
+        if not isinstance(value, str):
+            raise _error("ROLE_VOLUME_INVALID")
+        parts = value.split(":")
+        if len(parts) < 2:
+            raise _error("ROLE_VOLUME_INVALID")
+        return cls(parts[0], parts[1], len(parts) > 2 and parts[2] == "ro")
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "target": self.target,
+            "read_only": self.read_only,
+            "type": self.type,
+        }
+
+
+@dataclass(frozen=True)
+class NetworkReference:
+    name: str
+    attributes: Mapping[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_value(cls, value: str | Mapping[str, Any]) -> "NetworkReference":
+        if isinstance(value, str):
+            return cls(value)
+        if not isinstance(value, Mapping):
+            raise _error("ROLE_NETWORK_INVALID")
+        name = value.get("name") or value.get("network")
+        if not isinstance(name, str):
+            raise _error("ROLE_NETWORK_INVALID")
+        attributes = {
+            str(key): item for key, item in value.items() if key not in {"name", "network"}
+        }
+        return cls(name, attributes)
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {"name": self.name, **dict(sorted(self.attributes.items()))}
+
+
+@dataclass(frozen=True)
 class RoleSnapshot:
     role: str
     environment: Mapping[str, str]
+    image: str | None = None
     secret_refs: tuple[SecretReference, ...] = ()
     allowed_secrets: tuple[str, ...] = ()
     bind_refs: tuple[str, ...] = ()
+    command: tuple[str, ...] = ()
+    user: str | None = None
+    ports: tuple[PortReference, ...] = ()
+    networks: tuple[NetworkReference, ...] = ()
+    volumes: tuple[VolumeReference, ...] = ()
     database_client: DatabaseClient | None = None
     fact_scope: str = "actual"
 
@@ -913,6 +1020,12 @@ class RoleSnapshot:
         fact_scope = value.get("fact_scope", "actual")
         if fact_scope != "actual":
             raise _error("ROLE_FACT_SCOPE_INVALID")
+        required_semantics = ("command", "user", "ports", "networks", "volumes")
+        if any(key not in value for key in required_semantics):
+            raise _error("ROLE_SEMANTIC_FIELD_MISSING")
+        image = value.get("image")
+        if image is not None and not isinstance(image, str):
+            raise _error("ROLE_IMAGE_INVALID")
         nested = value.get("environment")
         if nested is None:
             reserved = {
@@ -921,6 +1034,12 @@ class RoleSnapshot:
                 "bind_refs",
                 "database_client",
                 "fact_scope",
+                "command",
+                "user",
+                "ports",
+                "networks",
+                "volumes",
+                "image",
             }
             nested = {key: item for key, item in value.items() if key not in reserved}
         if not isinstance(nested, Mapping):
@@ -954,17 +1073,57 @@ class RoleSnapshot:
             raise _error("SECRET_ROLE_VIOLATION")
         if any(item.compose_name not in allowed_secrets for item in secret_refs):
             raise _error("SECRET_ROLE_VIOLATION")
-        raw_binds = value.get("bind_refs", ())
+        raw_command = value.get("command")
+        if isinstance(raw_command, str):
+            command = (raw_command,)
+        elif isinstance(raw_command, (list, tuple)) and all(
+            isinstance(item, str) for item in raw_command
+        ):
+            command = tuple(raw_command)
+        else:
+            raise _error("ROLE_COMMAND_INVALID")
+        raw_ports = value.get("ports")
+        if not isinstance(raw_ports, (list, tuple)):
+            raise _error("ROLE_PORT_INVALID")
+        ports = tuple(PortReference.from_value(item) for item in raw_ports)
+        raw_networks = value.get("networks")
+        if isinstance(raw_networks, Mapping):
+            raw_networks = [
+                {"name": name, **(attrs if isinstance(attrs, Mapping) else {})}
+                for name, attrs in raw_networks.items()
+            ]
+        if not isinstance(raw_networks, (list, tuple)):
+            raise _error("ROLE_NETWORK_INVALID")
+        networks = tuple(NetworkReference.from_value(item) for item in raw_networks)
+        raw_volumes = value.get("volumes")
+        if not isinstance(raw_volumes, (list, tuple)):
+            raise _error("ROLE_VOLUME_INVALID")
+        volumes = tuple(VolumeReference.from_value(item) for item in raw_volumes)
+        raw_binds = value.get("bind_refs")
+        if raw_binds is None:
+            raw_binds = tuple(
+                f"{item.source}:{item.target}:{'ro' if item.read_only else 'rw'}"
+                for item in volumes
+            )
         if not isinstance(raw_binds, (list, tuple)) or any(
             not isinstance(item, str) for item in raw_binds
         ):
             raise _error("ROLE_SNAPSHOT_INVALID")
+        user = value.get("user")
+        if user is not None and not isinstance(user, str):
+            raise _error("ROLE_USER_INVALID")
         return cls(
             role,
             environment,
+            image,
             secret_refs,
             allowed_secrets,
             tuple(raw_binds),
+            command,
+            user,
+            ports,
+            networks,
+            volumes,
             None,
             fact_scope,
         )
@@ -976,14 +1135,321 @@ class RoleSnapshot:
         return {
             "role": self.role,
             "environment": dict(sorted(self.environment.items())),
+            "image": self.image,
             "secret_refs": [item.to_mapping() for item in self.secret_refs],
             "allowed_secrets": list(self.allowed_secrets),
             "bind_refs": list(self.bind_refs),
+            "command": list(self.command),
+            "user": self.user,
+            "ports": [item.to_mapping() for item in self.ports],
+            "networks": [item.to_mapping() for item in self.networks],
+            "volumes": [item.to_mapping() for item in self.volumes],
             "database_client": self.database_client.to_mapping()
             if self.database_client
             else None,
             "fact_scope": self.fact_scope,
         }
+
+
+RUNTIME_ROLE_NAMES: tuple[str, ...] = (
+    "app-mysql",
+    "api",
+    "frontend",
+    "sync-worker",
+    "revoke-worker",
+    "proxmox-refresh-worker",
+    "gateway-db",
+    "gateway",
+    "gateway-worker",
+    "guac-db",
+    "guacd",
+    "guacamole",
+)
+KNOWN_ROLE_NAMES = frozenset(
+    {
+        *RUNTIME_ROLE_NAMES,
+        "app-migrate",
+        "admin-cli",
+        "p2-003e-readiness",
+        "p2-003e-readiness-gate",
+        "p2-003e-empty-mysql",
+        "p2-003e-empty-validator",
+        "gateway-migrate",
+        "guac-schema",
+        "guac-db-init",
+    }
+)
+
+
+def synthetic_role_snapshots_from_compose(
+    compose_json: Mapping[str, Any],
+    values: Mapping[str, Any],
+    *,
+    required_roles: Sequence[str] = RUNTIME_ROLE_NAMES,
+) -> dict[str, RoleSnapshot]:
+    """Build complete actual role facts from a real rendered Compose model."""
+    services = compose_json.get("services")
+    if not isinstance(services, Mapping):
+        raise _error("COMPOSE_READBACK_INVALID")
+    unknown = set(services) - KNOWN_ROLE_NAMES
+    if unknown:
+        raise _error("CONFIG_ROLE_UNKNOWN")
+    missing = set(required_roles) - set(services)
+    if missing:
+        raise _error("CONFIG_ROLE_SNAPSHOT_MISSING")
+    clients = {item.client: item for item in map_database_clients(values)}
+    snapshots: dict[str, RoleSnapshot] = {}
+    for role in required_roles:
+        service = services[role]
+        if not isinstance(service, Mapping):
+            raise _error("ROLE_SNAPSHOT_INVALID")
+        raw_environment = service.get("environment", {})
+        if isinstance(raw_environment, list):
+            environment = {
+                item.split("=", 1)[0]: decode_compose_serialized_value(item.split("=", 1)[1])
+                for item in raw_environment
+                if isinstance(item, str) and "=" in item
+            }
+        elif isinstance(raw_environment, Mapping):
+            environment = {
+                str(key): decode_compose_serialized_value(str(item))
+                for key, item in raw_environment.items()
+            }
+        else:
+            raise _error("ROLE_SNAPSHOT_INVALID")
+        secret_refs = tuple(
+            SecretReference.from_value(role, item)
+            for item in _iter_secret_names_with_specs(service.get("secrets", []))
+        )
+        raw_command = service.get("command")
+        command = (
+            tuple(raw_command)
+            if isinstance(raw_command, list)
+            else ((raw_command,) if isinstance(raw_command, str) else ())
+        )
+        raw_networks = service.get("networks", {})
+        if isinstance(raw_networks, Mapping):
+            raw_networks = [
+                {"name": name, **(attrs if isinstance(attrs, Mapping) else {})}
+                for name, attrs in raw_networks.items()
+            ]
+        ports = tuple(PortReference.from_value(item) for item in service.get("ports", []))
+        networks = tuple(NetworkReference.from_value(item) for item in (raw_networks or []))
+        volumes = tuple(VolumeReference.from_value(item) for item in service.get("volumes", []))
+        bind_refs = tuple(
+            f"{item.source}:{item.target}:{'ro' if item.read_only else 'rw'}"
+            for item in volumes
+        )
+        image = service.get("image")
+        if image is not None and not isinstance(image, str):
+            raise _error("ROLE_IMAGE_INVALID")
+        snapshots[role] = RoleSnapshot(
+            role=role,
+            environment=environment,
+            image=image,
+            secret_refs=secret_refs,
+            allowed_secrets=tuple(
+                sorted(name for name, binding in _SECRET_BY_NAME.items() if role in binding.allowed_roles)
+            ),
+            bind_refs=bind_refs,
+            command=command,
+            user=str(service["user"]) if service.get("user") is not None else None,
+            ports=ports,
+            networks=networks,
+            volumes=volumes,
+            database_client=clients.get(role),
+            fact_scope="actual",
+        )
+    return snapshots
+
+
+def _iter_secret_names_with_specs(value: Any) -> Iterable[str | Mapping[str, Any]]:
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, str):
+                yield item
+            elif isinstance(item, Mapping) and isinstance(item.get("source"), str):
+                yield {
+                    "compose_name": item["source"],
+                    "target": item.get("target", ""),
+                }
+    elif isinstance(value, Mapping):
+        for name, item in value.items():
+            yield {"compose_name": str(name), "target": item.get("target", "") if isinstance(item, Mapping) else ""}
+
+
+MATERIAL_ROLE_IMAGE_PROJECTIONS = {
+    "API_IMAGE": frozenset(
+        {
+            # These are all services in the fixed P2-003 template which
+            # consume API_IMAGE.  The three acceptance helpers are known
+            # auxiliary roles; they are intentionally listed here so a
+            # complete snapshot can project them when present without
+            # treating their absence as a missing runtime fact.
+            "app-migrate",
+            "api",
+            "sync-worker",
+            "admin-cli",
+            "p2-003e-readiness",
+            "p2-003e-readiness-gate",
+            "p2-003e-empty-validator",
+            "revoke-worker",
+            "proxmox-refresh-worker",
+        }
+    ),
+    "GATEWAY_IMAGE": frozenset({"gateway-migrate", "gateway", "gateway-worker"}),
+    "FRONTEND_IMAGE": frozenset({"frontend"}),
+}
+
+# The role snapshot seam requires the twelve always-present runtime services.
+# The remaining image consumers are fixed, known Compose helpers.  A helper
+# snapshot may omit those services when its profile was not part of the real
+# readback, but an omitted runtime service must remain a hard failure.  This
+# explicit split prevents a broad "missing role is okay" fallback from
+# weakening actual-role coverage.
+MATERIAL_REQUIRED_IMAGE_ROLES = frozenset(
+    {
+        *RUNTIME_ROLE_NAMES,
+    }
+).intersection(
+    set().union(*MATERIAL_ROLE_IMAGE_PROJECTIONS.values())
+)
+MATERIAL_KNOWN_AUXILIARY_IMAGE_ROLES = frozenset(
+    set().union(*MATERIAL_ROLE_IMAGE_PROJECTIONS.values())
+) - MATERIAL_REQUIRED_IMAGE_ROLES
+
+
+def _material_source_path(value: str, source_root: str) -> str:
+    """Resolve a material path against its source identity root."""
+    return os.path.normpath(
+        value if os.path.isabs(value) else os.path.join(source_root, value)
+    )
+
+
+def _material_target_path(
+    value: str,
+    *,
+    base_source: SourceIdentity,
+    target_source: SourceIdentity,
+) -> str:
+    """Resolve a target path, rebasing an old absolute root when necessary.
+
+    Material records from an imported snapshot may contain an absolute path
+    rooted at the accepted source while the target revision keeps that same
+    path field unchanged.  A source-root change must still move the bind to
+    the target tree.  Explicit paths outside the old root remain explicit.
+    """
+    target_path = _material_source_path(value, target_source.version_root)
+    if base_source.version_root == target_source.version_root or not os.path.isabs(value):
+        return target_path
+    base_root = os.path.normpath(base_source.version_root)
+    try:
+        relative = os.path.relpath(os.path.normpath(value), base_root)
+    except ValueError:
+        return target_path
+    if relative == os.pardir or relative.startswith(os.pardir + os.sep):
+        return target_path
+    return os.path.normpath(os.path.join(target_source.version_root, relative))
+
+MATERIAL_ROLE_PATH_FIELDS = frozenset(
+    {
+        "GUACAMOLE_ENTRYPOINT_HOST_PATH",
+        "GUACAMOLE_EXTENSION_JAR_HOST_PATH",
+    }
+)
+
+
+def project_generated_material_role_expectations(
+    actual_roles: Mapping[str, RoleSnapshot],
+    *,
+    base_values: Mapping[str, Any],
+    target_values: Mapping[str, Any],
+    base_source: SourceIdentity,
+    target_source: SourceIdentity,
+    schema: ConfigSchema = DEFAULT_SCHEMA,
+) -> dict[str, RoleSnapshot]:
+    """Project only fixed material-generated fields onto actual role facts."""
+    base = schema.normalize(base_values)
+    target = schema.normalize(target_values)
+    changed = {key for key in set(base) | set(target) if str(base.get(key)) != str(target.get(key))}
+    allowed = set(MATERIAL_ROLE_IMAGE_PROJECTIONS) | MATERIAL_ROLE_PATH_FIELDS | {
+        "FE012_21_IMAGE_REVISION",
+        "FE012_21_PACKAGE_PROVENANCE_FILE",
+        "GUACAMOLE_EXTENSION_JAR_HOST_PATH",
+        "GUACAMOLE_EXTENSION_JAR_SHA256",
+    }
+    if any(key in changed and key not in allowed for key in GENERATED_KEYS):
+        raise _error("CONFIG_PLAN_FIELD_UNSUPPORTED")
+    if "FE012_21_IMAGE_REVISION" in target and target["FE012_21_IMAGE_REVISION"] != target_source.source_commit:
+        raise _error("CONFIG_INPUT_IDENTITY_MISMATCH")
+    if base_source.version_root == target_source.version_root and base_source.source_commit != target_source.source_commit:
+        raise _error("CONFIG_INPUT_IDENTITY_MISMATCH")
+    result = dict(actual_roles)
+    for key, roles in MATERIAL_ROLE_IMAGE_PROJECTIONS.items():
+        if key not in changed:
+            continue
+        image = target.get(key)
+        if not image:
+            raise _error("CONFIG_GENERATED_VALUE_MISSING")
+        for role in roles:
+            snapshot = result.get(role)
+            if snapshot is None:
+                if role in MATERIAL_KNOWN_AUXILIARY_IMAGE_ROLES:
+                    # Profiled/readiness helpers are optional in the
+                    # twelve-role actual snapshot.  If present, however,
+                    # they are projected and validated exactly like runtime
+                    # roles.
+                    continue
+                raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+            if snapshot.image is None:
+                raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+            result[role] = replace(snapshot, image=image)
+    for path_field, target_value in target.items():
+        if path_field not in MATERIAL_ROLE_PATH_FIELDS:
+            continue
+        if path_field not in target or (
+            path_field not in changed
+            and base_source.version_root == target_source.version_root
+        ):
+            continue
+        base_value = base.get(path_field)
+        if not isinstance(base_value, str) or not isinstance(target_value, str):
+            raise _error("CONFIG_GENERATED_VALUE_MISSING")
+        base_path = _material_source_path(base_value, base_source.version_root)
+        target_path = _material_target_path(
+            target_value,
+            base_source=base_source,
+            target_source=target_source,
+        )
+        matched = False
+        updated: dict[str, RoleSnapshot] = {}
+        for role, snapshot in result.items():
+            volumes = tuple(
+                replace(volume, source=target_path)
+                if os.path.normpath(
+                    _material_source_path(volume.source, base_source.version_root)
+                ) == base_path
+                else volume
+                for volume in snapshot.volumes
+            )
+            if volumes != snapshot.volumes:
+                matched = True
+                updated[role] = replace(
+                    snapshot,
+                    volumes=volumes,
+                    bind_refs=tuple(
+                        f"{item.source}:{item.target}:{'ro' if item.read_only else 'rw'}"
+                        for item in volumes
+                    ),
+                )
+            else:
+                updated[role] = snapshot
+        if not matched and path_field in changed:
+            raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+        if not matched:
+            continue
+        result = updated
+    return result
 
 
 def _iter_secret_names(value: Any) -> Iterable[str]:
@@ -998,6 +1464,23 @@ def _iter_secret_names(value: Any) -> Iterable[str]:
             yield str(name)
 
 
+def _iter_secret_specs(value: Any) -> Iterable[tuple[str, str | None]]:
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, str):
+                yield item, None
+            elif isinstance(item, Mapping) and isinstance(item.get("source"), str):
+                target = item.get("target")
+                yield item["source"], str(target) if target is not None else None
+    elif isinstance(value, Mapping):
+        for name, item in value.items():
+            if isinstance(item, Mapping):
+                target = item.get("target")
+                yield str(name), str(target) if target is not None else None
+            else:
+                yield str(name), None
+
+
 def validate_secret_role_isolation(compose_json: Mapping[str, Any]) -> None:
     services = compose_json.get("services")
     if not isinstance(services, Mapping):
@@ -1009,6 +1492,75 @@ def validate_secret_role_isolation(compose_json: Mapping[str, Any]) -> None:
             binding = _SECRET_BY_NAME.get(secret_name)
             if binding is None or role not in binding.allowed_roles:
                 raise _error("SECRET_ROLE_VIOLATION")
+
+
+_ROLE_DATABASE_PROJECTIONS = {
+    "APP_MYSQL_DATABASE": "APP_DATABASE_NAME",
+    "APP_MYSQL_USER": "APP_DATABASE_USER",
+    "GATEWAY_MYSQL_DATABASE": "GATEWAY_DATABASE_NAME",
+    "GATEWAY_MYSQL_USER": "GATEWAY_DATABASE_USER",
+    "GUACAMOLE_MYSQL_DATABASE": "MYSQL_DATABASE",
+    "GUACAMOLE_MYSQL_USER": "MYSQL_USERNAME",
+}
+
+
+def render_role_expectations(
+    actual_roles: Mapping[str, RoleSnapshot],
+    *,
+    base_values: Mapping[str, Any],
+    target_values: Mapping[str, Any],
+    approved_fields: Sequence[str],
+    role_overrides: Mapping[str, RoleSnapshot] | None = None,
+    schema: ConfigSchema = DEFAULT_SCHEMA,
+) -> dict[str, RoleSnapshot]:
+    """Project an approved target onto complete actual role facts."""
+    base = _normalize_observed_values(base_values, schema=schema)
+    target = _normalize_observed_values(target_values, schema=schema)
+    approved = set(approved_fields)
+    changed = {
+        key
+        for key in set(base) | set(target)
+        if str(base.get(key)) != str(target.get(key))
+    }
+    unsupported = {
+        key
+        for key in changed
+        if schema.field(key) is None
+        or schema.field(key).ownership in {"generated", "controlled_capability"}
+    }
+    if unsupported:
+        raise _error("CONFIG_PLAN_FIELD_UNSUPPORTED")
+    if changed - approved:
+        raise _error("CONFIG_PLAN_FIELD_UNAUTHORIZED")
+    expectations = dict(actual_roles)
+    for key in changed:
+        role_key = _ROLE_DATABASE_PROJECTIONS.get(key, key)
+        for role, snapshot in tuple(expectations.items()):
+            if role_key in snapshot.environment:
+                environment = dict(snapshot.environment)
+                environment[role_key] = target[key]
+                expectations[role] = replace(snapshot, environment=environment)
+    for role, override in (role_overrides or {}).items():
+        current = expectations.get(role)
+        if current is None:
+            raise _error("CONFIG_ROLE_UNKNOWN")
+        if current.environment != override.environment and f"role.{role}.environment" not in approved:
+            raise _error("CONFIG_PLAN_FIELD_UNAUTHORIZED")
+        if current.command != override.command and f"role.{role}.command" not in approved:
+            raise _error("CONFIG_PLAN_FIELD_UNAUTHORIZED")
+        if current.user != override.user and f"role.{role}.user" not in approved:
+            raise _error("CONFIG_PLAN_FIELD_UNAUTHORIZED")
+        if current.ports != override.ports and f"role.{role}.ports" not in approved:
+            raise _error("CONFIG_PLAN_FIELD_UNAUTHORIZED")
+        if current.networks != override.networks and f"role.{role}.networks" not in approved:
+            raise _error("CONFIG_PLAN_FIELD_UNAUTHORIZED")
+        if current.volumes != override.volumes and f"role.{role}.volumes" not in approved:
+            raise _error("CONFIG_PLAN_FIELD_UNAUTHORIZED")
+        if current.secret_refs != override.secret_refs or current.allowed_secrets != override.allowed_secrets:
+            if f"role.{role}.secret_refs" not in approved:
+                raise _error("CONFIG_PLAN_FIELD_UNAUTHORIZED")
+        expectations[role] = override
+    return expectations
 
 
 def _bind_reference_matches(
@@ -1062,18 +1614,32 @@ def _validate_role_render_projection(
     role_values: Mapping[str, RoleSnapshot],
     *,
     project_directory: str | None = None,
+    env_values: Mapping[str, str] | None = None,
 ) -> None:
     services = compose_json.get("services")
     if not isinstance(services, Mapping):
         raise _error("COMPOSE_READBACK_INVALID")
+    if set(services) - KNOWN_ROLE_NAMES:
+        raise _error("CONFIG_ROLE_UNKNOWN")
     for role, snapshot in role_values.items():
         service = services.get(role)
         if not isinstance(service, Mapping):
             raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
-        service_secrets = set(_iter_secret_names(service.get("secrets", [])))
-        expected_secrets = {item.compose_name for item in snapshot.secret_refs}
-        if not expected_secrets <= service_secrets:
+        if snapshot.image is not None and service.get("image") != snapshot.image:
             raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+        service_secrets = {
+            source: target
+            for source, target in _iter_secret_specs(service.get("secrets", []))
+        }
+        expected_secrets = {item.compose_name for item in snapshot.secret_refs}
+        if not expected_secrets <= set(service_secrets):
+            raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+        for secret in snapshot.secret_refs:
+            if secret.target and service_secrets.get(secret.compose_name) not in {
+                None,
+                secret.target,
+            }:
+                raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
         raw_environment = service.get("environment", {})
         if isinstance(raw_environment, list):
             environment = {
@@ -1087,6 +1653,60 @@ def _validate_role_render_projection(
             }
         else:
             environment = {}
+        for key, expected in snapshot.environment.items():
+            if key not in environment:
+                raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+            # The capability value is deliberately absent from writable
+            # revisions.  A real render resolves its inherit_active rule
+            # through the validated resolver, so role evidence recorded at
+            # import time may legitimately differ from this target value.
+            if key == CONTROLLED_CAPABILITY_KEY and env_values is not None:
+                expected = env_values.get(key, expected)
+            actual_value = decode_compose_serialized_value(environment[key])
+            spec = DEFAULT_SCHEMA.field(key)
+            if spec is not None and spec.value_type == "json":
+                try:
+                    if json.loads(actual_value) != json.loads(expected):
+                        raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+                except (TypeError, ValueError) as exc:
+                    raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED") from exc
+            elif actual_value != expected:
+                raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+        actual_command = service.get("command")
+        if isinstance(actual_command, str):
+            actual_command = (actual_command,)
+        elif isinstance(actual_command, list):
+            actual_command = tuple(str(item) for item in actual_command)
+        elif actual_command is None:
+            actual_command = ()
+        if tuple(actual_command) != snapshot.command:
+            raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+        if snapshot.user is not None and str(service.get("user", "")) != snapshot.user:
+            raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+        actual_ports = tuple(
+            PortReference.from_value(item) for item in service.get("ports", [])
+        )
+        if actual_ports != snapshot.ports:
+            raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+        actual_networks = service.get("networks", {})
+        if isinstance(actual_networks, Mapping):
+            actual_networks = [
+                {"name": name, **(attrs if isinstance(attrs, Mapping) else {})}
+                for name, attrs in actual_networks.items()
+            ]
+        actual_network_refs = tuple(
+            NetworkReference.from_value(item) for item in (actual_networks or [])
+        )
+        actual_network_map = {
+            item.name: item.attributes for item in actual_network_refs
+        }
+        for expected_network in snapshot.networks:
+            actual_attributes = actual_network_map.get(expected_network.name)
+            if actual_attributes is None or any(
+                actual_attributes.get(key) != value
+                for key, value in expected_network.attributes.items()
+            ):
+                raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
         client = snapshot.database_client
         if client is not None:
             if client.database_role == "app":
@@ -1100,15 +1720,40 @@ def _validate_role_render_projection(
                 or environment.get(user_key) != client.username
             ):
                 raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+        expected_binds = list(snapshot.bind_refs)
+        expected_binds.extend(
+            f"{item.source}:{item.target}:{'ro' if item.read_only else 'rw'}"
+            for item in snapshot.volumes
+        )
         if any(
             not _bind_reference_matches(
                 bind,
                 service.get("volumes", []),
                 project_directory=project_directory,
             )
-            for bind in snapshot.bind_refs
+            for bind in expected_binds
         ):
             raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+        if env_values is not None:
+            top_secrets = compose_json.get("secrets", {})
+            if not isinstance(top_secrets, Mapping):
+                raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+            for secret in snapshot.secret_refs:
+                definition = top_secrets.get(secret.compose_name)
+                if not isinstance(definition, Mapping):
+                    raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+                source_key = secret.source_key
+                expected_source = env_values.get(source_key)
+                actual_source = definition.get("file")
+                if expected_source is None or not isinstance(actual_source, str):
+                    raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+                expected_path = (
+                    expected_source
+                    if project_directory is None or os.path.isabs(expected_source)
+                    else os.path.join(project_directory, expected_source)
+                )
+                if os.path.normpath(actual_source) != os.path.normpath(expected_path):
+                    raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
 
 
 @dataclass(frozen=True)
@@ -1874,8 +2519,9 @@ def build_compose_render(
     config_revision: str | None = None,
     capability_resolver: CapabilityResolver | None = None,
     role_values: Mapping[str, RoleSnapshot] | None = None,
+    role_expectations: Mapping[str, RoleSnapshot] | None = None,
 ) -> RenderedConfiguration:
-    render_role_values = role_values
+    render_role_values = role_expectations or role_values
     if render_role_values is None and isinstance(values, (ConfigRevision, ConfigDraft)):
         render_role_values = values.role_values
     render_source = source
@@ -1900,6 +2546,7 @@ def build_compose_render(
         rendered,
         render_role_values or {},
         project_directory=render_source.version_root if render_source is not None else None,
+        env_values=parse_env(env_text, schema=schema),
     )
     return RenderedConfiguration(
         compose_text=compose_text,
@@ -2331,14 +2978,18 @@ __all__ = [
     "ReleaseError",
     "ReconcileResult",
     "RevisionStore",
+    "NetworkReference",
+    "PortReference",
     "SECRET_BINDINGS",
     "SecretBinding",
     "SourceIdentity",
     "RenderedConfiguration",
     "RoleSnapshot",
+    "RUNTIME_ROLE_NAMES",
     "SecretReference",
     "SubprocessComposeRenderer",
     "TEMPLATE_KEYS",
+    "VolumeReference",
     "build_compose_render",
     "create_plan",
     "decode_compose_serialized_value",
@@ -2348,6 +2999,9 @@ __all__ = [
     "parse_env",
     "reconcile_config",
     "render_env",
+    "render_role_expectations",
+    "project_generated_material_role_expectations",
+    "synthetic_role_snapshots_from_compose",
     "three_way_drift",
     "validate_plan",
     "validate_role_database_snapshot",

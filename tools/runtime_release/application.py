@@ -21,19 +21,24 @@ from typing import Any, Callable, Mapping, Sequence
 from .config import (
     ActualConfigSnapshot,
     CONTROLLED_CAPABILITY_KEY,
+    CapabilityObservation,
     ConfigPlan,
     ConfigRevision,
     CurrentConfigStore,
     DEFAULT_SCHEMA,
     SourceIdentity,
+    RoleSnapshot,
     SubprocessComposeRenderer,
     build_compose_render,
     create_plan,
     parse_env,
     reconcile_config,
+    render_role_expectations,
+    project_generated_material_role_expectations,
     validate_plan,
 )
 from .material import verify_release
+from .locks import HighMutex
 from .layout import resolve_layout
 from .core import (
     ReleaseError,
@@ -56,6 +61,7 @@ from .owner import (
     ControlObservation,
     OwnedCapabilitySnapshot,
     OwnerController,
+    OwnerResult,
     load_owned_snapshot,
 )
 
@@ -64,6 +70,7 @@ _COMMANDS = {
     "status",
     "logs",
     "config import",
+    "config prepare",
     "config plan",
     "config apply",
     "config reconcile",
@@ -362,6 +369,9 @@ class RuntimeApplication:
             journal_dir=self.registry_root / "journal",
             owner_dir=self.registry_root / "owner",
             snapshot_loader=self.snapshot_loader,
+            environment=self.environment,
+            project=project,
+            control_lock_factory=lambda held: held.control(self.engine.control_lock_path),
         )
         self.engine = OperationEngine(
             root=self.version_root,
@@ -373,6 +383,10 @@ class RuntimeApplication:
             active_store=self.store,
             file_publisher=self._publish_config_files,
             completion_publisher=self._publish_completion,
+            effect_verifier=self._verify_completion,
+            control_completion_publisher=self._publish_control_completion,
+            control_context_provider=self._control_context,
+            input_validator=self._validate_operation_inputs,
             target_adapter_factory=self._target_adapter,
             owner_controller=self.owner_controller,
         )
@@ -753,7 +767,10 @@ class RuntimeApplication:
             return _redact_projection(result.__dict__)
         if action not in {"status", "enable", "disable"}:
             _fail("PVE_ACTION_INVALID")
-        return _redact_projection(self.engine.pve(action))
+        result = self.engine.pve(action)
+        if isinstance(result, (ActionOutcome, ControlObservation)):
+            return _redact_projection(result.__dict__)
+        return _redact_projection(result.as_dict())
 
     def config_import(self, *, snapshot: Path, revision: str) -> Mapping[str, Any]:
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", revision):
@@ -800,20 +817,11 @@ class RuntimeApplication:
             generated = self._material_config_fields(
                 material.version_record, self.version_root
             )
-            planned_roles = {}
-            for role, snapshot in draft.role_values.items():
-                refs = []
-                for reference in snapshot.bind_refs:
-                    parts = reference.split(":")
-                    if (
-                        len(parts) in {2, 3}
-                        and parts[1]
-                        == "/etc/guacamole/extensions/remote-ops-guacamole.jar"
-                    ):
-                        parts[0] = generated["GUACAMOLE_EXTENSION_JAR_HOST_PATH"]
-                        reference = ":".join(parts)
-                    refs.append(reference)
-                planned_roles[role] = replace(snapshot, bind_refs=tuple(refs))
+            planned_roles = project_generated_material_role_expectations(
+                draft.role_values, base_values=draft.values,
+                target_values={**draft.values, **generated},
+                base_source=source, target_source=target_source,
+            )
             draft = replace(
                 draft,
                 values={**draft.values, **generated},
@@ -882,6 +890,91 @@ class RuntimeApplication:
             }
         return result
 
+    def config_prepare(self, *, target_revision: str, operation_id: str | None = None) -> Mapping[str, Any]:
+        """Configure a new material target without changing the committed pointer."""
+        revision = self.store.read_revision(target_revision)
+        self._validate_target_layout(revision, self.version_root)
+        active = self.store.read_active_selection()
+        if active and Path(str(active.get('version_root', ''))).resolve() == self.version_root.resolve():
+            _fail('CONFIG_PREPARE_ACTIVE_TARGET')
+        operation_id = operation_id or str(uuid.uuid4())
+        try:
+            if str(uuid.UUID(operation_id)) != operation_id:
+                raise ValueError
+        except (ValueError, TypeError, AttributeError):
+            _fail('OPERATION_ID_INVALID')
+        self._ensure_renderer()
+        stage = self.registry_root / 'preparations' / operation_id
+        metadata_path = stage / 'metadata.json'
+        configured_path = self.version_root / 'config' / 'CONFIGURED.json'
+        with HighMutex(self.engine.high_lock_path) as high:
+            high.assert_valid()
+            self.engine._assert_no_pending()
+            active = self.store.read_active_selection()
+            if active and Path(str(active.get('version_root', ''))).resolve() == self.version_root.resolve():
+                _fail('CONFIG_PREPARE_ACTIVE_TARGET')
+            current = self.store.current()
+            base_revision = current.revision if current else None
+            if active and current is None:
+                _fail('CONFIG_CURRENT_MISSING')
+            if metadata_path.exists():
+                metadata = read_private_json(metadata_path)
+                if (metadata.get('target_revision') != target_revision
+                        or metadata.get('source_commit') != revision.source.source_commit
+                        or metadata.get('version_root') != str(self.version_root)
+                        or metadata.get('base_revision') != base_revision):
+                    _fail('CONFIG_PREPARE_STALE')
+                env_data = read_ordinary(stage / '.env', private=True)
+                compose_data = read_ordinary(stage / 'docker-compose.yml', private=True)
+            else:
+                if configured_path.exists() or (self.version_root / '.env').exists() or (self.version_root / 'docker-compose.yml').exists():
+                    _fail('CONFIG_PREPARE_TARGET_EXISTS')
+                source = revision.source
+                if current is None and not active:
+                    class InitialCapability:
+                        def resolve(self, **request):
+                            return CapabilityObservation(key=CONTROLLED_CAPABILITY_KEY, value=False,
+                                resolver='inherit_active', validated=True, source_commit=request['source_commit'],
+                                config_revision=request['config_revision'])
+                    resolver = InitialCapability()
+                else:
+                    resolver = self.resolver
+                template = read_ordinary(self.version_root / 'templates/docker-compose.yml').decode('utf-8')
+                rendered = build_compose_render(template, revision, renderer=self.renderer, capability_resolver=resolver)
+                env_data = rendered.env_text.encode('utf-8')
+                compose_data = rendered.compose_text.encode('utf-8')
+                stage.mkdir(mode=0o700, parents=True, exist_ok=False)
+                atomic_write(stage / '.env', env_data, replace=False)
+                atomic_write(stage / 'docker-compose.yml', compose_data, replace=False)
+                metadata = {'operation_id': operation_id, 'status': 'STAGED', 'base_revision': base_revision,
+                            'target_revision': target_revision, 'source_commit': source.source_commit,
+                            'version_root': str(self.version_root), 'revision_fingerprint': revision.fingerprint,
+                            'env_sha256': sha256(env_data), 'compose_sha256': sha256(compose_data),
+                            'render_sha256': rendered.compose_fingerprint}
+                atomic_write(metadata_path, canonical_bytes(metadata), replace=False)
+            if (metadata.get('revision_fingerprint') != revision.fingerprint
+                    or sha256(env_data) != metadata.get('env_sha256')
+                    or sha256(compose_data) != metadata.get('compose_sha256')):
+                _fail('CONFIG_PREPARE_STALE')
+            for path, data in ((self.version_root / '.env', env_data),
+                               (self.version_root / 'docker-compose.yml', compose_data)):
+                high.assert_valid()
+                if path.exists():
+                    if read_ordinary(path, private=True) != data:
+                        _fail('CONFIG_PREPARE_EXTERNAL_DRIFT')
+                else:
+                    atomic_write(path, data, replace=False)
+            record = {**metadata, 'status': 'CONFIGURED'}
+            configured_path.parent.mkdir(mode=0o700, exist_ok=True)
+            if configured_path.exists():
+                if read_private_json(configured_path) != record:
+                    _fail('CONFIG_PREPARE_EXTERNAL_DRIFT')
+            else:
+                atomic_write(configured_path, canonical_bytes(record), replace=False)
+            atomic_write(metadata_path, canonical_bytes(record))
+        return {'status': 'CONFIGURED', 'operation_id': operation_id, 'revision': target_revision,
+                'version_root': str(self.version_root), 'source_commit': revision.source.source_commit}
+
     def deployplan(
         self,
         *,
@@ -899,30 +992,43 @@ class RuntimeApplication:
         )
         self._validate_target_layout(revision, root)
         current = self.store.current()
-        if current is None:
-            _fail("CONFIG_CURRENT_MISSING")
         env_raw = read_ordinary(root / ".env", private=True)
         actual = parse_env(env_raw.decode("utf-8"), schema=DEFAULT_SCHEMA)
         actual.pop(CONTROLLED_CAPABILITY_KEY, None)
         if actual != dict(revision.values):
             _fail("CONFIG_TARGET_NOT_CONFIGURED")
         compose_raw = read_ordinary(root / "docker-compose.yml", private=True)
+        configured = read_private_json(root / 'config' / 'CONFIGURED.json')
+        if (configured.get('status') != 'CONFIGURED'
+                or configured.get('target_revision') != revision.revision
+                or configured.get('source_commit') != revision.source.source_commit
+                or configured.get('version_root') != str(root)
+                or configured.get('revision_fingerprint') != revision.fingerprint
+                or configured.get('env_sha256') != sha256(env_raw)
+                or configured.get('compose_sha256') != sha256(compose_raw)
+                or configured.get('base_revision') != (current.revision if current else None)):
+            _fail('CONFIG_TARGET_NOT_CONFIGURED')
+        if current is None and parse_env(env_raw.decode('utf-8'), schema=DEFAULT_SCHEMA).get(CONTROLLED_CAPABILITY_KEY) != 'false':
+            _fail('CONFIG_INITIAL_CAPABILITY_INVALID')
         active = self.store.read_active_selection()
+        if not services:
+            services = ('app-mysql', 'api', 'frontend', 'sync-worker', 'revoke-worker',
+                        'gateway-db', 'gateway', 'gateway-worker', 'guac-db', 'guacd', 'guacamole')
+            if parse_env(env_raw.decode('utf-8'), schema=DEFAULT_SCHEMA).get(CONTROLLED_CAPABILITY_KEY) == 'true':
+                services = (*services, 'proxmox-refresh-worker')
         plan = self.engine.plan_deployment(
             target_revision=revision.revision,
             version_root=str(root),
             source_commit=revision.source.source_commit,
             project=self._project_for_revision(revision),
             services=services,
-            need_drain=need_drain,
-            base_revision=current.revision,
+            need_drain=need_drain if current else (),
+            base_revision=current.revision if current else '',
             metadata={
                 "previous_version_root": active.get("version_root")
                 if active
                 else str(root),
-                "previous_source_commit": self.store.read_revision(
-                    current.revision
-                ).source.source_commit,
+                "previous_source_commit": self.store.read_revision(current.revision).source.source_commit if current else revision.source.source_commit,
                 "target_env_sha256": sha256(env_raw),
                 "target_compose_sha256": sha256(compose_raw),
             },
@@ -1068,8 +1174,7 @@ class RuntimeApplication:
                     self._validate_target_layout(revision, root)
                     current = self.store.current()
                     if (
-                        current is None
-                        or current.revision != operation_plan.base_revision
+                        (current.revision if current else '') != operation_plan.base_revision
                         or self._project_for_revision(revision)
                         != operation_plan.project
                         or sha256(read_ordinary(root / ".env", private=True))
@@ -1114,7 +1219,8 @@ class RuntimeApplication:
 
     def resume(self, operation_id: str) -> Mapping[str, Any]:
         self._ensure_runtime()
-        return _redact_projection(self.engine.resume(operation_id).as_dict())
+        result = self.engine.resume(operation_id)
+        return _redact_projection(result.__dict__ if isinstance(result, OwnerResult) else result.as_dict())
 
     def execute(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         command = request.get("command")
@@ -1131,6 +1237,9 @@ class RuntimeApplication:
                 snapshot=Path(str(request["snapshot"])),
                 revision=str(request["revision"]),
             )
+        if command == 'config prepare':
+            return self.config_prepare(target_revision=str(request['target_revision']),
+                                       operation_id=request.get('operation_id'))
         if command == "config plan":
             return self.configplan(
                 base_revision=str(request["base_revision"]),
@@ -1262,6 +1371,7 @@ class RuntimeApplication:
             "GUACAMOLE_EXTENSION_JAR_HOST_PATH": str(root / version["jar"]["path"]),
             "GUACAMOLE_EXTENSION_JAR_SHA256": str(version["jar"]["sha256"]),
             "OFFLINE_IMAGE_DIR": str(root / "offline-images"),
+            'FE012_21_PACKAGE_PROVENANCE_FILE': str(root / 'offline-images/PACKAGE-PROVENANCE.txt'),
         }
 
     def _actual_config_values(
@@ -1303,7 +1413,7 @@ class RuntimeApplication:
             base.environment,
             base.source,
             actual_values,
-            role_values=base.role_values,
+            role_values=self._roles_for_revision(base),
             capability_rules=base.capability_rules,
         )
         before = build_compose_render(
@@ -1313,7 +1423,10 @@ class RuntimeApplication:
             capability_resolver=self.resolver,
         )
         after = build_compose_render(
-            template, target, renderer=self.renderer, capability_resolver=self.resolver
+            template, target, renderer=self.renderer, capability_resolver=self.resolver,
+            role_expectations=render_role_expectations(self._roles_for_revision(base),
+                base_values=base.values, target_values=target.values,
+                approved_fields=config_plan.allowed_fields),
         )
         services_before = before.compose_json.get("services", {})
         services_after = after.compose_json.get("services", {})
@@ -1410,7 +1523,12 @@ class RuntimeApplication:
                 environment=self.environment,
                 config_revision=revision.revision,
                 capability_resolver=self.resolver,
-                role_values=revision.role_values,
+                role_expectations=render_role_expectations(
+                    self._roles_for_revision(self.store.read_revision(plan.base_revision)),
+                    base_values=self.store.read_revision(plan.base_revision).values,
+                    target_values=revision.values,
+                    approved_fields=plan.metadata['config_plan']['allowed_fields'],
+                ),
             )
             stage_dir.mkdir(parents=True, exist_ok=True)
             stage_dir.chmod(0o700)
@@ -1601,6 +1719,8 @@ class RuntimeApplication:
             admission=observed.admission,
             inflight=observed.inflight,
             env_path=env_path,
+            environment=self.environment,
+            project=self.engine.project,
         )
 
     def _publish_completion(self, plan: OperationPlan) -> ActionOutcome:
@@ -1616,6 +1736,17 @@ class RuntimeApplication:
         compose_raw = read_ordinary(
             root / "docker-compose.yml", expected_uid=0, private=True
         )
+        if plan.kind == 'deploy' and sha256(compose_raw) != plan.metadata.get('target_compose_sha256'):
+            return ActionOutcome('UNKNOWN', 'EFFECT_FILES_READBACK_MISMATCH')
+        control_observation = None
+        if plan.kind == 'deploy' or 'pve' in plan.need_drain:
+            observed = self.adapter.observe()
+            if (observed.env_enabled is not (capability == 'true') or observed.inflight is not False
+                    or type(observed.db_enabled) is not bool or observed.admission is not observed.db_enabled
+                    or observed.db_enabled and observed.worker_state not in {'RUNNING', 'ENABLED'}
+                    or not observed.db_enabled and observed.worker_state not in {'STOPPED', 'NONE'}):
+                return ActionOutcome('UNKNOWN', 'EFFECT_CONTROL_UNVERIFIED')
+            control_observation = dict(observed.__dict__)
         if plan.kind == "config":
             staged = read_private_json(
                 self.registry_root
@@ -1631,7 +1762,7 @@ class RuntimeApplication:
             ):
                 return ActionOutcome("UNKNOWN", "EFFECT_FILES_READBACK_MISMATCH")
         current = self.store.current()
-        if current is None or current.revision not in {
+        if (current.revision if current else '') not in {
             plan.base_revision,
             plan.target_revision,
         }:
@@ -1673,6 +1804,9 @@ class RuntimeApplication:
             "env_sha256": sha256(env_raw),
             "compose_sha256": sha256(compose_raw),
             "status": "EFFECTS_CONFIRMED",
+            'env_identity': self._effect_identity(root / '.env'),
+            'compose_identity': self._effect_identity(root / 'docker-compose.yml'),
+            'control_observation': control_observation,
         }
         receipt_raw = canonical_bytes(receipt)
         if receipt_path.exists():
@@ -1683,6 +1817,162 @@ class RuntimeApplication:
         return ActionOutcome(
             "PASS", "EFFECTS_CONFIRMED", fields={"effect_completed": True}
         )
+
+    @staticmethod
+    def _effect_identity(path: Path) -> Mapping[str, int]:
+        item = path.lstat()
+        return {key: getattr(item, key) for key in
+                ('st_dev', 'st_ino', 'st_uid', 'st_gid', 'st_mode', 'st_nlink', 'st_size', 'st_mtime_ns')}
+
+    def _verify_completion(self, plan: OperationPlan) -> ActionOutcome:
+        try:
+            receipt = read_private_json(self.registry_root / 'journal' / plan.operation_id / 'effects.json')
+            root = Path(plan.version_root)
+            if (receipt.get('operation_id') != plan.operation_id or receipt.get('target_revision') != plan.target_revision
+                    or receipt.get('source_commit') != plan.source_commit or receipt.get('version_root') != str(root)):
+                return ActionOutcome('UNKNOWN', 'EFFECT_RECEIPT_IDENTITY_INVALID')
+            for name, key in (('.env', 'env'), ('docker-compose.yml', 'compose')):
+                path = _trusted_file(root / name)
+                if (sha256(read_ordinary(path, private=True)) != receipt.get(key + '_sha256')
+                        or self._effect_identity(path) != receipt.get(key + '_identity')):
+                    return ActionOutcome('UNKNOWN', 'EFFECT_EXTERNAL_DRIFT')
+            self._validate_target_layout(self.store.read_revision(plan.target_revision), root)
+            if receipt.get('control_observation') is not None:
+                if dict(self.adapter.observe().__dict__) != receipt['control_observation']:
+                    return ActionOutcome('UNKNOWN', 'EFFECT_CONTROL_DRIFT')
+            if plan.kind == 'deploy':
+                verified = self.adapter.validate_deployment(plan, 'after')
+                if verified.status != 'PASS' or not all(verified.fields.get(key) is True for key in
+                        ('source_verified', 'images_verified', 'schema_verified', 'dependencies_verified', 'healthy')):
+                    return ActionOutcome('UNKNOWN', 'EFFECT_DEPLOYMENT_DRIFT')
+            return ActionOutcome('PASS', 'EFFECTS_REVERIFIED')
+        except (OSError, ReleaseError, ValueError, TypeError):
+            return ActionOutcome('UNKNOWN', 'EFFECT_READBACK_UNKNOWN')
+
+    def _control_context(self) -> Mapping[str, Any]:
+        current = self.store.current()
+        if current is None:
+            _fail('CONTROL_REVISION_UNKNOWN')
+        revision = self.store.read_revision(current.revision)
+        root = _trusted_directory(Path(revision.source.version_root))
+        if root != self.version_root or self._project_for_revision(revision) != self.engine.project:
+            _fail('CONTROL_SOURCE_IDENTITY_INVALID')
+        self._validate_target_layout(revision, root)
+        return {'version_root': str(root), 'source_commit': revision.source.source_commit,
+                'config_revision': current.revision, 'revision_fingerprint': revision.fingerprint}
+
+    def _roles_for_revision(self, revision: ConfigRevision) -> Mapping[str, RoleSnapshot]:
+        """Use a completed approved projection without rewriting its input revision."""
+        accepted = None
+        for path in (self.registry_root / 'journal').glob('*.json'):
+            try:
+                if str(uuid.UUID(path.stem)) != path.stem:
+                    continue
+            except ValueError:
+                continue
+            journal = read_private_json(path)
+            plan = journal.get('plan', {})
+            if (journal.get('status') != 'COMMITTED' or plan.get('kind') != 'config'
+                    or plan.get('target_revision') != revision.revision):
+                continue
+            if (journal.get('effect_completed') is not True
+                    or plan.get('source_commit') != revision.source.source_commit
+                    or plan.get('version_root') != revision.source.version_root):
+                _fail('CONFIG_ROLE_PROVENANCE_INVALID')
+            stage = self.registry_root / 'journal' / path.stem / 'files'
+            metadata = read_private_json(stage / 'metadata.json')
+            raw = read_ordinary(stage / 'compose-render.json', private=True)
+            if (metadata.get('status') != 'PUBLISHED' or sha256(raw) != metadata.get('render_sha256')
+                    or metadata.get('target_revision') != revision.revision):
+                _fail('CONFIG_ROLE_PROVENANCE_INVALID')
+            import json
+            rendered = json.loads(raw)
+            roles = {name: RoleSnapshot.from_mapping(name, item)
+                     for name, item in rendered['role_values'].items()}
+            if accepted is not None and accepted != roles:
+                _fail('CONFIG_ROLE_PROVENANCE_INVALID')
+            accepted = roles
+        return accepted if accepted is not None else revision.role_values
+
+    def _validate_operation_inputs(self, plan: OperationPlan) -> ActionOutcome:
+        try:
+            revision = self.store.read_revision(plan.target_revision)
+            root = _trusted_directory(Path(plan.version_root))
+            self._validate_target_layout(revision, root)
+            current = self.store.current()
+            if (current.revision if current else '') != plan.base_revision:
+                return ActionOutcome('UNKNOWN', 'OPERATION_INPUT_STALE')
+            if plan.kind == 'config':
+                self._config_plan_from_mapping(plan.metadata['config_plan'])
+            else:
+                configured = read_private_json(root / 'config' / 'CONFIGURED.json')
+                if (configured.get('target_revision') != plan.target_revision
+                        or configured.get('revision_fingerprint') != revision.fingerprint
+                        or sha256(read_ordinary(root / '.env', private=True)) != plan.metadata.get('target_env_sha256')
+                        or sha256(read_ordinary(root / 'docker-compose.yml', private=True)) != plan.metadata.get('target_compose_sha256')):
+                    return ActionOutcome('UNKNOWN', 'DEPLOY_PLAN_STALE')
+            return ActionOutcome('PASS', 'OPERATION_INPUT_VERIFIED')
+        except (ReleaseError, KeyError, ValueError, TypeError, OSError):
+            return ActionOutcome('UNKNOWN', 'OPERATION_INPUT_STALE')
+
+    def _publish_control_completion(self, context: Mapping[str, Any], *, parent_lock) -> ActionOutcome:
+        try:
+            current = self.store.current()
+            if current is None:
+                return ActionOutcome('UNKNOWN', 'CONTROL_REVISION_UNKNOWN')
+            revision = self.store.read_revision(current.revision)
+            if (context.get('config_revision') != current.revision
+                    or context.get('revision_fingerprint') != revision.fingerprint
+                    or context.get('source_commit') != revision.source.source_commit
+                    or context.get('version_root') != revision.source.version_root):
+                return ActionOutcome('UNKNOWN', 'CONTROL_SOURCE_IDENTITY_INVALID')
+            root = _trusted_directory(Path(str(context['version_root'])))
+            self._validate_target_layout(revision, root)
+            raw = read_ordinary(root / '.env', private=True)
+            target = bytes.fromhex(str(context['target_env_hex']))
+            if (raw != target or sha256(raw) != context.get('target_env_sha256')
+                    or self._effect_identity(root / '.env') != context.get('target_env_identity')):
+                return ActionOutcome('UNKNOWN', 'CONTROL_COMPLETION_DRIFT')
+            if isinstance(self.adapter, SubprocessActionAdapter):
+                expected = 'ENABLE_CONFIRMED' if context['action'] == 'enable' else 'DISABLE_DRAIN_CONFIRMED'
+                receipt = context.get('control_receipt', {})
+                if context.get('control_code') != expected or receipt.get('RESULT') != 'PASS':
+                    return ActionOutcome('UNKNOWN', 'CONTROL_RECEIPT_UNVERIFIED')
+            values = parse_env(raw.decode('utf-8'), schema=None, allow_unknown=True)
+            before = parse_env(bytes.fromhex(str(context['before_env_hex'])).decode('utf-8'), schema=None, allow_unknown=True)
+            capability = values.pop(CONTROLLED_CAPABILITY_KEY, None)
+            before.pop(CONTROLLED_CAPABILITY_KEY, None)
+            if values != before or capability not in {'true', 'false'}:
+                return ActionOutcome('UNKNOWN', 'CONTROL_COMPLETION_DRIFT')
+            observed = self.adapter.observe()
+            if (observed.inflight is not False or observed.db_enabled is not (context['action'] == 'enable')
+                    or context['action'] == 'enable' and (capability != 'true' or observed.worker_state != 'RUNNING')
+                    or context['action'] == 'disable' and observed.worker_state not in {'STOPPED', 'NONE'}):
+                return ActionOutcome('UNKNOWN', 'CONTROL_COMPLETION_UNVERIFIED')
+            owner = self.registry_root / 'owner'
+            owner.mkdir(mode=0o700, exist_ok=True)
+            payload = {'key': CONTROLLED_CAPABILITY_KEY, 'value': capability == 'true', 'raw_hex': raw.hex(),
+                       'raw_sha256': sha256(raw), 'version_root': revision.source.version_root,
+                       'source_commit': revision.source.source_commit, 'config_revision': current.revision,
+                       'trusted': True, 'completed': True, 'producer': 'control_complete', 'accepted': True,
+                       'owner_uid': 0, 'operation_id': context['operation_id']}
+            with parent_lock.control(self.engine.control_lock_path) as low:
+                low.assert_valid()
+                if (read_ordinary(root / '.env', private=True) != target
+                        or self._effect_identity(root / '.env') != context['target_env_identity']
+                        or self.store.current().revision != current.revision):
+                    return ActionOutcome('UNKNOWN', 'CONTROL_COMPLETION_DRIFT')
+                path = owner / ('owned-' + str(context['operation_id']) + '.json')
+                encoded = canonical_bytes(payload)
+                if path.exists():
+                    if read_ordinary(path, private=True) != encoded:
+                        return ActionOutcome('UNKNOWN', 'CONTROL_COMPLETION_DRIFT')
+                else:
+                    atomic_write(path, encoded, replace=False)
+                atomic_write(owner / 'current.json', encoded)
+            return ActionOutcome('PASS', 'CONTROL_SOURCE_REGISTERED')
+        except (OSError, KeyError, ValueError, TypeError, ReleaseError):
+            return ActionOutcome('UNKNOWN', 'CONTROL_COMPLETION_UNKNOWN')
 
 
 __all__ = ["RuntimeApplication"]

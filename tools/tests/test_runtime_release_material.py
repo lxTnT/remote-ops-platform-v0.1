@@ -174,6 +174,9 @@ class MaterialTests(unittest.TestCase):
         )
         self.assertTrue((output / "offline-images" / "image-0.tar").is_file())
         self.assertTrue((output / "extensions" / "remote-ops-guacamole.jar").is_file())
+        provenance = output / "offline-images" / "PACKAGE-PROVENANCE.txt"
+        self.assertEqual(provenance.read_bytes(), f"source_commit={SOURCE}\n".encode("ascii"))
+        self.assertIn("offline-images/PACKAGE-PROVENANCE.txt", result.manifest)
         self.assertTrue((output / "scripts" / "runtime_release" / "material.py").is_file())
         for relative in (
             "scripts/remoteops",
@@ -303,6 +306,109 @@ class MaterialTests(unittest.TestCase):
         (target / "scripts" / "extra.sh").write_bytes(b"#!/bin/sh\n")
         with self.assertRaisesRegex(ReleaseError, "MANIFEST_EXTRA_FILE"):
             verify_release(target, expected_source=SOURCE, expected_version="v2.0.0-rc.1")
+
+    def test_required_entry_and_manifest_removal_is_rejected(self):
+        target = self.root / "releases" / "missing-required"
+        with patch("runtime_release.material.fsync_directory"):
+            prepare_release(
+                self.native,
+                output_root=target,
+                source_commit=SOURCE,
+                version="v2.0.0-rc.1",
+                source_root=self.source_root,
+                change_notes="notes\n",
+            )
+        missing = target / "scripts" / "runtime_release" / "cli.py"
+        missing.unlink()
+        manifest = target / "MANIFEST-SHA256.txt"
+        manifest.write_bytes(
+            b"\n".join(
+                line
+                for line in manifest.read_bytes().splitlines()
+                if not line.endswith(b"  scripts/runtime_release/cli.py")
+            )
+            + b"\n"
+        )
+        with self.assertRaises(ReleaseError):
+            verify_release(target, expected_source=SOURCE, expected_version="v2.0.0-rc.1")
+
+    @unittest.skipUnless(shutil.which("bash") and os.name == "posix", "Bash/POSIX Linux gate required")
+    def test_material_generated_env_reaches_real_jar_and_fe012_consumers(self):
+        from runtime_release.config import render_env
+
+        output = self.root / "releases" / "consumer-chain"
+        with patch("runtime_release.material.fsync_directory"):
+            prepare_release(
+                self.native,
+                output_root=output,
+                source_commit=SOURCE,
+                version="v2.0.0-rc.1",
+                source_root=self.source_root,
+                change_notes="consumer chain\n",
+            )
+        jar_hash = json.loads((self.native / "result.json").read_text())[
+            "artifacts"
+        ][1]["sha256"]
+        env_text = render_env(
+            {
+                "COMPOSE_PROJECT_NAME": "quoted $ project",
+                "APP_CORS_ORIGINS": '["https://dollar-$/", "https://quoted.example/"]',
+                "GUACAMOLE_EXTENSION_JAR_HOST_PATH": "extensions/remote-ops-guacamole.jar",
+                "GUACAMOLE_EXTENSION_JAR_SHA256": jar_hash,
+                "FE012_21_IMAGE_REVISION": SOURCE,
+                "FE012_21_PACKAGE_PROVENANCE_FILE": "offline-images/PACKAGE-PROVENANCE.txt",
+                "FE012_21_EVENT_CAPABILITIES": "v1,receipt,manual_hold",
+            },
+            schema=None,
+        )
+        (output / ".env").write_bytes(env_text.encode("utf-8"))
+        probe = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f"source '{output / 'scripts/layout_common.sh'}'; printf '<%s>|<%s>\\n' \"$(layout_env_value COMPOSE_PROJECT_NAME)\" \"$(layout_env_value APP_CORS_ORIGINS)\"",
+            ],
+            cwd=output,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertEqual(
+            probe.stdout,
+            '<quoted $ project>|<["https://dollar-$/", "https://quoted.example/"]>\n',
+        )
+        jar = subprocess.run(
+            ["bash", str(output / "scripts/validate-extension-jar.sh")],
+            cwd=output,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(jar.returncode, 0, jar.stderr)
+        fake_bin = self.root / "fake-bin"
+        fake_bin.mkdir()
+        docker = fake_bin / "docker"
+        docker.write_text("#!/usr/bin/env bash\nexit 42\n", encoding="ascii")
+        docker.chmod(0o755)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "PATH": f"{fake_bin}:{environment.get('PATH', '')}",
+                "FE012_21_HOST_ROLE": "backend",
+                "FE012_21_HOST_DATABASE_URL": "mysql://synthetic",
+            }
+        )
+        host = subprocess.run(
+            ["bash", str(output / "scripts/fe012-21-contract-preflight.sh"), "SERVICE", "--host-preflight"],
+            cwd=output,
+            env=environment,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(host.returncode, 0)
+        self.assertIn("COMPOSE_RENDER_UNAVAILABLE", host.stderr)
 
     def test_archive_parser_accepts_git_directories_and_tracks_only_files(self):
         archive_path = self.root / "directories.tar"

@@ -67,14 +67,7 @@ fail() {
 }
 
 env_value() {
-  local key="$1"
-  awk -F= -v target="$key" '
-    $0 !~ /^[[:space:]]*#/ && $1 == target {
-      sub(/^[^=]*=/, "")
-      print
-      exit
-    }
-  ' "$ENV_FILE"
+  layout_env_value_file "$ENV_FILE" "$1"
 }
 
 resolve_path() {

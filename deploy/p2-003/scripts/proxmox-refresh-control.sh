@@ -131,6 +131,7 @@ codes = {
     "CONTROL_ENV_RESTORE_FAILED",
     "CONTROL_HOST_RUNTIME_INVALID", "CONTROL_HOST_PREFLIGHT_FAILED",
     "CONTROL_HOST_SCHEMA_VALIDATOR_UNAVAILABLE",
+    "PARENT_JOIN_UNTRUSTED",
 }
 result = "FAIL"
 code = "CONTROL_PRECONDITION_CHANGED"
@@ -217,6 +218,11 @@ def assert_lock() -> None:
 def assert_parent_join() -> None:
     """Require a kernel-visible inherited high-level lock and journal."""
     if parent_lock_fd is None:
+        # The current V2 root is not a standalone mutation authority.  The
+        # immutable legacy entrypoint has its own historical window; this
+        # root only mutates as a child of a live high-level operation.
+        if action in {"enable", "disable"}:
+            raise RuntimeError("PARENT_JOIN_UNTRUSTED")
         return
     if parent_journal_path is None or parent_lock_fd < 0:
         raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
@@ -284,8 +290,10 @@ def assert_parent_join() -> None:
             )
             or payload.get("phase") in {"COMPLETE", "COMMITTED"}
             or payload.get("status") not in {"IN_PROGRESS", "UNKNOWN", "FINALIZATION_PENDING"}
-            or payload.get("kind") not in {None, "config", "deploy", "pve"}
+            or payload.get("kind") not in {None, "config", "deploy", "pve", "owner"}
         ):
+            raise OSError
+        if parent_journal_path.name != payload["operation_id"] + ".json":
             raise OSError
         bound = payload.get("high_lock_path")
         if bound != str(high_lock_path) or not os.path.samestat(os.stat(high_lock_path), inherited):
@@ -326,19 +334,31 @@ def assert_parent_join() -> None:
             if payload.get("action") not in {"enable", "disable"}:
                 raise OSError
         elif payload.get("operation") == "owner-restore":
+            if kind != "owner":
+                raise OSError
+            project = payload.get("project")
+            action_name = payload.get("action")
             version_root = payload.get("version_root")
             source = payload.get("source_commit")
             config_revision = payload.get("config_revision")
             if (
-                not isinstance(version_root, str)
+                not isinstance(project, str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", project)
+                or action_name not in {"restore-preserve", "restore-off"}
+                or not isinstance(version_root, str)
                 or not os.path.isabs(version_root)
                 or os.path.normpath(version_root) != os.path.normpath(str(root))
                 or not isinstance(source, str)
                 or not re.fullmatch(r"[0-9a-f]{40}", source)
                 or not isinstance(config_revision, str)
                 or not re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", config_revision)
+                or payload.get("revision") != config_revision
                 or type(payload.get("target_enabled")) is not bool
+                or not re.fullmatch(r"[0-9a-f]{64}", str(payload.get("before_sha256", "")))
+                or not re.fullmatch(r"[0-9a-f]{64}", str(payload.get("target_sha256", "")))
             ):
+                raise OSError
+            if project != (env_value("COMPOSE_PROJECT_NAME") or "remote-ops-p2-003"):
                 raise OSError
         else:
             raise OSError
@@ -1892,6 +1912,10 @@ except Exception:
 finally:
     try:
         assert_lock()
+    except RuntimeError as error:
+        candidate = str(error)
+        set_code(candidate if candidate in codes else "CONTROL_LOCK_LOST")
+        result = "FAIL"
     except Exception:
         set_code("CONTROL_LOCK_LOST")
         result = "FAIL"

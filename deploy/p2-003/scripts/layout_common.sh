@@ -125,3 +125,40 @@ LAYOUT_SCRIPT_ROOT="$(layout_value script_root)" || return 1 2>/dev/null || exit
 LAYOUT_ENV_FILE="$LAYOUT_RUNTIME_ROOT/.env"
 LAYOUT_COMPOSE_FILE="$LAYOUT_RUNTIME_ROOT/docker-compose.yml"
 LAYOUT_IMAGE_DIR="$LAYOUT_RUNTIME_ROOT/offline-images"
+layout_env_value_file() {
+  "$layout_bootstrap_python" -I -B - "$1" "$2" "$LAYOUT_SCRIPT_ROOT/runtime_release" <<'PY'
+import os
+import stat
+import sys
+from pathlib import Path
+
+env_path = Path(sys.argv[1])
+key = sys.argv[2]
+runtime_package = Path(sys.argv[3])
+try:
+    metadata = env_path.lstat()
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or stat.S_ISLNK(metadata.st_mode)
+        or metadata.st_nlink != 1
+        or (os.name == "posix" and metadata.st_uid != 0)
+        or stat.S_IMODE(metadata.st_mode) & 0o022
+    ):
+        raise ValueError
+    sys.path.insert(0, str(runtime_package.parent))
+    from runtime_release.config import parse_env
+    from runtime_release.core import read_ordinary
+
+    values = parse_env(
+        read_ordinary(env_path, expected_uid=0).decode("utf-8"),
+        schema=None,
+    )
+except Exception:
+    raise SystemExit(2)
+if key in values:
+    print(values[key], end="")
+PY
+}
+layout_env_value() {
+  layout_env_value_file "$LAYOUT_ENV_FILE" "$1"
+}

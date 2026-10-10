@@ -20,6 +20,13 @@ from runtime_release.layout import LayoutError, resolve_layout  # noqa: E402
 
 
 class LayoutResolutionTests(unittest.TestCase):
+    def _copy_runtime_package(self, scripts: Path) -> None:
+        source = Path(__file__).parents[2] / "tools" / "runtime_release"
+        destination = scripts / "runtime_release"
+        destination.mkdir(parents=True, exist_ok=True)
+        for path in sorted(source.glob("*.py")):
+            shutil.copy2(path, destination / path.name)
+
     def _manifest(self, root: Path, source: str, version: str) -> None:
         files = {
             "VERSION.json": (json.dumps(
@@ -203,6 +210,180 @@ class LayoutResolutionTests(unittest.TestCase):
             self.assertEqual(probe.returncode, 0, probe.stderr)
 
     @unittest.skipUnless(shutil.which("bash") and os.name == "posix", "Bash/POSIX Linux gate required")
+    def test_layout_common_env_codec_decodes_quotes_and_rejects_duplicates(self):
+        with tempfile.TemporaryDirectory() as name:
+            package = Path(name) / "v2"
+            scripts = package / "scripts"
+            scripts.mkdir(parents=True)
+            repository_scripts = Path(__file__).parents[2] / "deploy" / "p2-003" / "scripts"
+            for filename in ("runtime-layout.py", "layout_common.sh"):
+                destination = scripts / filename
+                destination.write_bytes((repository_scripts / filename).read_bytes())
+                destination.chmod(0o755 if filename == "runtime-layout.py" else 0o644)
+            self._copy_runtime_package(scripts)
+            source = "e" * 40
+            version = (json.dumps({
+                "schema_version": 2,
+                "layout": "flat-v2",
+                "product_version": "v2.0.0-rc.1",
+                "source_commit": source,
+            }, sort_keys=True) + "\n").encode()
+            (package / "VERSION.json").write_bytes(version)
+            (package / "SOURCE-COMMIT.txt").write_bytes((source + "\n").encode())
+            env = package / ".env"
+            env.write_bytes(
+                b"COMPOSE_PROJECT_NAME='quoted # project'\n"
+                b"APP_LOG_LEVEL=\"dollar $ and \\\"quote\\\"\"\n"
+            )
+            rows = []
+            for path in sorted(package.rglob("*")):
+                if path.is_file() and path.name not in {"MANIFEST-SHA256.txt", ".env"}:
+                    rows.append(
+                        f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(package).as_posix()}"
+                    )
+            (package / "MANIFEST-SHA256.txt").write_bytes(("\n".join(rows) + "\n").encode("ascii"))
+            probe = subprocess.run(
+                [
+                    BASH_EXECUTABLE,
+                    "-c",
+                    f"source '{scripts / 'layout_common.sh'}'; printf '<%s>|<%s>' \"$(layout_env_value COMPOSE_PROJECT_NAME)\" \"$(layout_env_value APP_LOG_LEVEL)\"",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+            self.assertEqual(probe.stdout, '<quoted # project>|<dollar $ and "quote">')
+            env.write_bytes(env.read_bytes() + b"APP_LOG_LEVEL=duplicate\n")
+            duplicate = subprocess.run(
+                [BASH_EXECUTABLE, "-c", f"source '{scripts / 'layout_common.sh'}'; layout_env_value APP_LOG_LEVEL"],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(duplicate.returncode, 0)
+
+    def test_browser_origin_validator_uses_shared_codec_and_rejects_invalid_values(self):
+        from runtime_release.config import render_env
+
+        validator = Path(__file__).parents[2] / "deploy" / "p2-003" / "scripts" / "validate-browser-origin.py"
+
+        def run(values: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            env_path = Path(tempfile.mkdtemp()) / ".env"
+            env_path.write_text(render_env(values, schema=None), encoding="utf-8", newline="\n")
+            return subprocess.run(
+                [sys.executable, str(validator), str(env_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+
+        valid = {
+            "BROWSER_TRANSPORT_MODE": "http",
+            "BROWSER_NGINX_TEMPLATE": "remote-ops-p2-003-http.conf.template",
+            "BROWSER_NGINX_CONFIG_FILE": "/etc/nginx/remote-ops.conf",
+            "APP_CORS_ORIGINS": '["http://quoted-$-origin.test"]',
+            "GATEWAY_BROWSER_ALLOWED_ORIGINS": '["http://quoted-$-origin.test"]',
+            "GATEWAY_GUACAMOLE_BROWSER_ORIGIN": "http://quoted-$-origin.test",
+        }
+        self.assertEqual(run(valid).returncode, 0)
+        invalid_scheme = dict(valid)
+        invalid_scheme["APP_CORS_ORIGINS"] = '["https://quoted-$-origin.test"]'
+        self.assertNotEqual(run(invalid_scheme).returncode, 0)
+        invalid_json = dict(valid)
+        invalid_json["APP_CORS_ORIGINS"] = "not-json"
+        self.assertNotEqual(run(invalid_json).returncode, 0)
+        with tempfile.TemporaryDirectory() as directory:
+            legacy = Path(directory) / ".env"
+            legacy.write_text(
+                "BROWSER_TRANSPORT_MODE=http\n"
+                "BROWSER_NGINX_TEMPLATE=remote-ops-p2-003-http.conf.template\n"
+                "BROWSER_NGINX_CONFIG_FILE=/etc/nginx/remote-ops.conf\n"
+                "APP_CORS_ORIGINS=[\"http://legacy-origin.test\"]\n"
+                "GATEWAY_BROWSER_ALLOWED_ORIGINS=[\"http://legacy-origin.test\"]\n"
+                "GATEWAY_GUACAMOLE_BROWSER_ORIGIN=http://legacy-origin.test\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            legacy_result = subprocess.run(
+                [sys.executable, str(validator), str(legacy)],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(legacy_result.returncode, 0, legacy_result.stderr)
+
+    def test_browser_validator_codec_closure_rejects_corruption_and_ignores_cache_neighbors(self):
+        with tempfile.TemporaryDirectory() as name:
+            checkout = Path(name) / "checkout"
+            package = checkout / "release" / "v2"
+            scripts = package / "scripts"
+            scripts.mkdir(parents=True)
+            validator_source = Path(__file__).parents[2] / "deploy" / "p2-003" / "scripts" / "validate-browser-origin.py"
+            validator = scripts / "validate-browser-origin.py"
+            validator.write_bytes(validator_source.read_bytes())
+            runtime_source = Path(__file__).parents[2] / "tools" / "runtime_release"
+            runtime_package = scripts / "runtime_release"
+            runtime_package.mkdir()
+            for name_part in ("__init__.py", "core.py", "config.py"):
+                shutil.copy2(runtime_source / name_part, runtime_package / name_part)
+            for path in (validator, runtime_package / "__init__.py", runtime_package / "core.py", runtime_package / "config.py"):
+                path.chmod(0o755 if path == validator else 0o644)
+            rows = {}
+            for path in (validator, runtime_package / "__init__.py", runtime_package / "core.py", runtime_package / "config.py"):
+                rows[path.relative_to(package).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+            (package / "MANIFEST-SHA256.txt").write_bytes(
+                "".join(f"{digest}  {relative}\n" for relative, digest in sorted(rows.items())).encode("ascii")
+            )
+            env = package / ".env"
+            env.write_text(
+                "BROWSER_TRANSPORT_MODE=http\n"
+                "BROWSER_NGINX_TEMPLATE=remote-ops-p2-003-http.conf.template\n"
+                "BROWSER_NGINX_CONFIG_FILE=/etc/nginx/remote-ops.conf\n"
+                "APP_CORS_ORIGINS=[\"http://neighbor.test\"]\n"
+                "GATEWAY_BROWSER_ALLOWED_ORIGINS=[\"http://neighbor.test\"]\n"
+                "GATEWAY_GUACAMOLE_BROWSER_ORIGIN=http://neighbor.test\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            adjacent = checkout / "tools" / "runtime_release"
+            adjacent.mkdir(parents=True)
+            marker = Path(name) / "adjacent-imported.marker"
+            (adjacent / "__init__.py").write_text("\n", encoding="ascii")
+            (adjacent / "config.py").write_text(
+                "from pathlib import Path\n"
+                f"Path({str(marker)!r}).write_text('imported')\n"
+                "raise RuntimeError('adjacent module imported')\n",
+                encoding="ascii",
+            )
+            cache = runtime_package / "__pycache__"
+            cache.mkdir()
+            (cache / "config.cpython-314.pyc").write_bytes(b"malicious cache payload")
+
+            def run_validator() -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [sys.executable, str(validator), str(env)],
+                    cwd=checkout,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+
+            valid = run_validator()
+            self.assertEqual(valid.returncode, 0, valid.stderr)
+            self.assertFalse(marker.exists())
+            original_config = (runtime_package / "config.py").read_bytes()
+            (runtime_package / "config.py").write_bytes(b"raise RuntimeError('corrupt')\n")
+            corrupt = run_validator()
+            self.assertNotEqual(corrupt.returncode, 0)
+            self.assertFalse(marker.exists())
+            (runtime_package / "config.py").write_bytes(original_config)
+            (runtime_package / "core.py").unlink()
+            missing = run_validator()
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertFalse(marker.exists())
+
+    @unittest.skipUnless(shutil.which("bash") and os.name == "posix", "Bash/POSIX Linux gate required")
     def test_flat_and_explicit_legacy_jar_consumers_execute(self):
         scripts_source = Path(__file__).parents[2] / "deploy" / "p2-003" / "scripts"
         source = "a" * 40
@@ -221,6 +402,7 @@ class LayoutResolutionTests(unittest.TestCase):
                 shutil.copy2(scripts_source / name, destination)
                 if name.endswith(".sh") or name == "runtime-layout.py":
                     destination.chmod(0o755)
+            self._copy_runtime_package(script_root)
             extensions = package / "extensions"
             jar = extensions / "remote-ops-guacamole.jar"
             jar_hash = make_jar(jar)
@@ -278,6 +460,7 @@ class LayoutResolutionTests(unittest.TestCase):
                 destination = scripts / name
                 shutil.copy2(scripts_source / name, destination)
                 destination.chmod(0o755)
+            self._copy_runtime_package(scripts)
             log = package / "h-root.log"
             fake_child = scripts / "fe012-21-contract-preflight.sh"
             fake_child.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$PWD\" > \"$H_PROBE_LOG\"\nexit 0\n", encoding="utf-8")
@@ -374,6 +557,7 @@ class LayoutResolutionTests(unittest.TestCase):
                 destination = scripts / name
                 shutil.copy2(scripts_source / name, destination)
                 destination.chmod(0o755)
+            self._copy_runtime_package(scripts)
             validator_log = package.parent / (package.name + "-validator.log")
             (scripts / "validate-image-provenance.sh").write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$PWD\" > \"$FAKE_VALIDATOR_LOG\"\nexit 0\n", encoding="ascii")
             (scripts / "validate-image-provenance.sh").chmod(0o755)

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -24,6 +26,9 @@ from runtime_release.config import (  # noqa: E402
     ReleaseError,
     RenderedConfiguration,
     RoleSnapshot,
+    RUNTIME_ROLE_NAMES,
+    SecretReference,
+    VolumeReference,
     SourceIdentity,
     build_compose_render,
     create_plan,
@@ -32,6 +37,9 @@ from runtime_release.config import (  # noqa: E402
     parse_env,
     reconcile_config,
     render_env,
+    render_role_expectations,
+    project_generated_material_role_expectations,
+    synthetic_role_snapshots_from_compose,
     validate_plan,
     validate_secret_role_isolation,
 )
@@ -125,7 +133,7 @@ def actual_env_text(control: str = "true") -> str:
     return "".join(f"{key}={values[key]}\n" for key in sorted(values))
 
 
-def role_snapshots() -> dict[str, RoleSnapshot]:
+def role_snapshots(actual: bool = False) -> dict[str, RoleSnapshot]:
     raw = {
         "api": {
             "environment": {
@@ -144,6 +152,56 @@ def role_snapshots() -> dict[str, RoleSnapshot]:
         "gateway-worker": {"GATEWAY_DATABASE_NAME": "gateway_actual", "GATEWAY_DATABASE_USER": "gateway_user"},
         "guacamole": {"MYSQL_DATABASE": "guac_actual", "MYSQL_USERNAME": "guac_user"},
     }
+    if actual:
+        raw["api"].update(
+            command=["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8443"],
+            ports=["127.0.0.1:8010:8443"],
+            networks=["app-db", "remote-ops-control", "api-ingress", "proxmox-egress"],
+            volumes=["guac-transfer:/transfer:rw"],
+        )
+        raw["sync-worker"].update(
+            command=["python", "-m", "app.tasks.feishu_sync_scheduler"],
+            networks=["app-db", "feishu-egress"],
+            volumes=[],
+        )
+        raw["revoke-worker"].update(
+            command=["remote-ops-guacamole-revoke-worker"],
+            networks=["app-db", "remote-ops-control", "proxmox-egress"],
+            volumes=["guac-transfer:/transfer:rw"],
+        )
+        raw["proxmox-refresh-worker"].update(
+            command=["python", "-m", "app.tasks.proxmox_refresh_scheduler"],
+            networks=["app-db", "proxmox-egress"],
+            volumes=[],
+        )
+        raw["gateway"].update(
+            command=["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8443"],
+            ports=["127.0.0.1:8090:8443"],
+            networks=["gateway-db", "remote-ops-control", "guac-extension-control", "gateway-ingress"],
+            volumes=[],
+        )
+        raw["gateway-worker"].update(
+            command=["python", "-m", "app.worker"],
+            networks=["gateway-db", "remote-ops-control"],
+            volumes=[],
+        )
+        raw["guacamole"].update(
+            command=[],
+            user="0:0",
+            ports=["127.0.0.1:8180:8080"],
+            networks=["guac-backend", "operator-ingress", "guac-extension-control"],
+            volumes=[
+                "./scripts/guacamole-entrypoint.sh:/run/remote-ops/guacamole-entrypoint.sh:ro",
+                "../../extensions/remote-ops-guacamole.jar:/etc/guacamole/extensions/remote-ops-guacamole.jar:ro",
+                "guac-transfer:/transfer:ro",
+            ],
+        )
+    for value in raw.values():
+        value.setdefault("command", [])
+        value.setdefault("user", None)
+        value.setdefault("ports", [])
+        value.setdefault("networks", [])
+        value.setdefault("volumes", value.get("bind_refs", []))
     return {role: RoleSnapshot.from_mapping(role, value) for role, value in raw.items()}
 
 
@@ -241,7 +299,17 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(draft.role_values["api"].fact_scope, "actual")
         role_values["api"] = RoleSnapshot.from_mapping(
             "api",
-            {"APP_DATABASE_NAME": "standard_wrong", "APP_DATABASE_USER": "app_user"},
+            {
+                "environment": {
+                    "APP_DATABASE_NAME": "standard_wrong",
+                    "APP_DATABASE_USER": "app_user",
+                },
+                "command": [],
+                "user": None,
+                "ports": [],
+                "networks": [],
+                "volumes": [],
+            },
         )
         with self.assertRaisesRegex(ReleaseError, "CONFIG_DATABASE_MAPPING_MISMATCH"):
             import_actual(actual_env_text(), environment="synthetic", source=SOURCE, role_values=role_values)
@@ -404,21 +472,22 @@ class ConfigTests(unittest.TestCase):
             client = snapshot.database_client
             if client is None:
                 continue
+            environment = dict(snapshot.environment)
             if client.database_role == "app":
-                environment = {
+                environment.update({
                     "APP_DATABASE_NAME": client.database,
                     "APP_DATABASE_USER": client.username,
-                }
+                })
             elif client.database_role == "gateway":
-                environment = {
+                environment.update({
                     "GATEWAY_DATABASE_NAME": client.database,
                     "GATEWAY_DATABASE_USER": client.username,
-                }
+                })
             else:
-                environment = {
+                environment.update({
                     "MYSQL_DATABASE": client.database,
                     "MYSQL_USERNAME": client.username,
-                }
+                })
             services[role] = {
                 "environment": environment,
                 "secrets": [item.compose_name for item in snapshot.secret_refs],
@@ -428,7 +497,13 @@ class ConfigTests(unittest.TestCase):
                     else []
                 ),
             }
-        rendered = {"services": services}
+        secret_sources = {}
+        for snapshot in draft.role_values.values():
+            for secret in snapshot.secret_refs:
+                secret_sources[secret.compose_name] = {
+                    "file": str(Path(SOURCE.version_root) / draft.values[secret.source_key])
+                }
+        rendered = {"services": services, "secrets": secret_sources}
         result = build_compose_render(
             "services: {}\n",
             draft,
@@ -436,14 +511,315 @@ class ConfigTests(unittest.TestCase):
             capability_resolver=Resolver(value=False),
         )
         self.assertEqual(result.role_values["api"].database_client.database, "app_actual")
+        controlled_roles = dict(draft.role_values)
+        controlled_roles["proxmox-refresh-worker"] = replace(
+            controlled_roles["proxmox-refresh-worker"],
+            environment={
+                **controlled_roles["proxmox-refresh-worker"].environment,
+                CONTROLLED_CAPABILITY_KEY: "true",
+            },
+        )
+        services["proxmox-refresh-worker"]["environment"][
+            CONTROLLED_CAPABILITY_KEY
+        ] = "false"
+        controlled_draft = replace(draft, role_values=controlled_roles)
+        build_compose_render(
+            "services: {}\n",
+            controlled_draft,
+            renderer=FakeComposeAdapter(rendered),
+            capability_resolver=Resolver(value=False),
+        )
+        services["proxmox-refresh-worker"]["environment"][
+            CONTROLLED_CAPABILITY_KEY
+        ] = "true"
+        build_compose_render(
+            "services: {}\n",
+            controlled_draft,
+            renderer=FakeComposeAdapter(rendered),
+            capability_resolver=Resolver(value=True),
+        )
+        with self.assertRaisesRegex(ReleaseError, "CONFIG_ROLE_UNKNOWN"):
+            build_compose_render(
+                "services: {}\n",
+                draft,
+                renderer=FakeComposeAdapter(
+                    {
+                        "services": {**services, "unknown-rendered-role": {}},
+                        "secrets": secret_sources,
+                    }
+                ),
+                capability_resolver=Resolver(value=False),
+            )
+        ordinary_roles = dict(draft.role_values)
+        ordinary_roles["api"] = replace(
+            ordinary_roles["api"],
+            environment={**ordinary_roles["api"].environment, "APP_LOG_LEVEL": "debug"},
+        )
+        services["api"]["environment"]["APP_LOG_LEVEL"] = "info"
+        with self.assertRaisesRegex(ReleaseError, "CONFIG_ROLE_REFERENCE_UNEXPRESSED"):
+            build_compose_render(
+                "services: {}\n",
+                replace(draft, role_values=ordinary_roles),
+                renderer=FakeComposeAdapter(rendered),
+                capability_resolver=Resolver(value=False),
+            )
+        target_roles = dict(draft.role_values)
+        target_roles["api"] = replace(
+            target_roles["api"],
+            secret_refs=(
+                SecretReference("app_db_password", "APP_DB_PASSWORD_FILE", "wrong-target"),
+            ),
+        )
+        services["api"]["secrets"] = [
+            {"source": "app_db_password", "target": "actual-target"}
+        ]
+        with self.assertRaisesRegex(ReleaseError, "CONFIG_ROLE_REFERENCE_UNEXPRESSED"):
+            build_compose_render(
+                "services: {}\n",
+                replace(draft, role_values=target_roles),
+                renderer=FakeComposeAdapter(rendered),
+                capability_resolver=Resolver(value=False),
+            )
+        services["api"]["secrets"] = ["app_db_password", "app_gateway_key"]
+        secret_sources["app_db_password"]["file"] = "/wrong/top-level/source"
+        with self.assertRaisesRegex(ReleaseError, "CONFIG_ROLE_REFERENCE_UNEXPRESSED"):
+            build_compose_render(
+                "services: {}\n",
+                draft,
+                renderer=FakeComposeAdapter(rendered),
+                capability_resolver=Resolver(value=False),
+            )
         services["api"]["environment"]["APP_DATABASE_NAME"] = "wrong"
         with self.assertRaisesRegex(ReleaseError, "CONFIG_ROLE_REFERENCE_UNEXPRESSED"):
             build_compose_render(
                 "services: {}\n",
                 draft,
-                renderer=FakeComposeAdapter({"services": services}),
+                renderer=FakeComposeAdapter({"services": services, "secrets": secret_sources}),
                 capability_resolver=Resolver(value=False),
             )
+
+    def test_render_role_expectations_projects_only_approved_target_fields(self) -> None:
+        draft = actual_draft()
+        base = dict(draft.values)
+        target = dict(base)
+        target["APP_MYSQL_DATABASE"] = "app_next"
+        expectations = render_role_expectations(
+            draft.role_values,
+            base_values=base,
+            target_values=target,
+            approved_fields=("APP_MYSQL_DATABASE",),
+        )
+        self.assertEqual(
+            expectations["api"].environment["APP_DATABASE_NAME"],
+            "app_next",
+        )
+        self.assertEqual(
+            expectations["gateway"].environment["GATEWAY_DATABASE_NAME"],
+            "gateway_actual",
+        )
+        target["APP_CORS_ORIGINS"] = '["https://wrong"]'
+        with self.assertRaisesRegex(ReleaseError, "CONFIG_PLAN_FIELD_UNAUTHORIZED"):
+            render_role_expectations(
+                draft.role_values,
+                base_values=base,
+                target_values=target,
+                approved_fields=("APP_MYSQL_DATABASE",),
+            )
+
+    def test_complete_compose_snapshot_rejects_unknown_service_and_preserves_twelve_roles(self) -> None:
+        services = {
+            role: {
+                "environment": {},
+                "secrets": [],
+                "command": [],
+                "ports": [],
+                "networks": {},
+                "volumes": [],
+                "image": "synthetic/image:actual",
+            }
+            for role in RUNTIME_ROLE_NAMES
+        }
+        snapshots = synthetic_role_snapshots_from_compose(
+            {"services": services},
+            values(),
+        )
+        self.assertEqual(set(snapshots), set(RUNTIME_ROLE_NAMES))
+        with self.assertRaisesRegex(ReleaseError, "CONFIG_ROLE_UNKNOWN"):
+            synthetic_role_snapshots_from_compose(
+                {"services": {**services, "unknown-role": services["api"]}},
+                values(),
+            )
+
+    def test_generated_material_projection_is_explicit_and_fixed(self) -> None:
+        draft = actual_draft()
+        actual = {
+            role: replace(snapshot, image="synthetic/old:actual")
+            for role, snapshot in draft.role_values.items()
+        }
+        base = dict(draft.values)
+        target = dict(base)
+        target["API_IMAGE"] = "synthetic/api:new"
+        target["FE012_21_IMAGE_REVISION"] = replace(SOURCE, version_root="/synthetic/releases/v2-new").source_commit
+        projected = project_generated_material_role_expectations(
+            actual,
+            base_values=base,
+            target_values=target,
+            base_source=SOURCE,
+            target_source=replace(SOURCE, version_root="/synthetic/releases/v2-new"),
+        )
+        self.assertEqual(projected["api"].image, "synthetic/api:new")
+        target["BROWSER_NGINX_TEMPLATE"] = "wrong-generated-change"
+        with self.assertRaisesRegex(ReleaseError, "CONFIG_PLAN_FIELD_UNSUPPORTED"):
+            project_generated_material_role_expectations(
+                actual,
+                base_values=base,
+                target_values=target,
+                base_source=SOURCE,
+                target_source=replace(SOURCE, version_root="/synthetic/releases/v2-new"),
+            )
+
+    def test_generated_image_projection_distinguishes_runtime_and_known_auxiliary_roles(self) -> None:
+        draft = actual_draft()
+        actual = {
+            role: replace(snapshot, image="synthetic/old:actual")
+            for role, snapshot in draft.role_values.items()
+        }
+        actual["frontend"] = RoleSnapshot.from_mapping(
+            "frontend",
+            {
+                "environment": {},
+                "image": "synthetic/old:actual",
+                "command": [],
+                "user": None,
+                "ports": [],
+                "networks": [],
+                "volumes": [],
+            },
+        )
+        target = dict(draft.values)
+        target.update(
+            {
+                "API_IMAGE": "synthetic/api:new",
+                "GATEWAY_IMAGE": "synthetic/gateway:new",
+                "FRONTEND_IMAGE": "synthetic/frontend:new",
+                "FE012_21_IMAGE_REVISION": SOURCE.source_commit,
+            }
+        )
+        projected = project_generated_material_role_expectations(
+            actual,
+            base_values=draft.values,
+            target_values=target,
+            base_source=SOURCE,
+            target_source=SOURCE,
+        )
+        self.assertEqual(projected["api"].image, "synthetic/api:new")
+        self.assertEqual(projected["gateway"].image, "synthetic/gateway:new")
+        self.assertEqual(projected["frontend"].image, "synthetic/frontend:new")
+
+        missing_runtime = dict(actual)
+        del missing_runtime["api"]
+        with self.assertRaisesRegex(ReleaseError, "CONFIG_ROLE_REFERENCE_UNEXPRESSED"):
+            project_generated_material_role_expectations(
+                missing_runtime,
+                base_values=draft.values,
+                target_values=target,
+                base_source=SOURCE,
+                target_source=SOURCE,
+            )
+
+        # Known profiled helpers may be absent from the fixed twelve-role
+        # actual snapshot. When present, their image is still projected.
+        auxiliary = RoleSnapshot.from_mapping(
+            "app-migrate",
+            {
+                "environment": {},
+                "image": "synthetic/old:actual",
+                "command": [],
+                "user": None,
+                "ports": [],
+                "networks": [],
+                "volumes": [],
+            },
+        )
+        projected = project_generated_material_role_expectations(
+            {**actual, "app-migrate": auxiliary},
+            base_values=draft.values,
+            target_values=target,
+            base_source=SOURCE,
+            target_source=SOURCE,
+        )
+        self.assertEqual(projected["app-migrate"].image, "synthetic/api:new")
+
+    def test_generated_material_projection_rebinds_relative_jar_volume(self) -> None:
+        draft = actual_draft()
+        old_root = "/synthetic/releases/v2"
+        new_root = "/synthetic/releases/v2-new"
+        old_relative = "../../extensions/remote-ops-guacamole.jar"
+        roles = dict(draft.role_values)
+        roles["guacamole"] = replace(
+            roles["guacamole"],
+            volumes=(
+                VolumeReference(
+                    old_relative,
+                    "/etc/guacamole/extensions/remote-ops-guacamole.jar",
+                    True,
+                ),
+            ),
+            bind_refs=(
+                f"{old_relative}:/etc/guacamole/extensions/remote-ops-guacamole.jar:ro",
+            ),
+        )
+        base = dict(draft.values)
+        target = dict(base)
+        target["GUACAMOLE_EXTENSION_JAR_HOST_PATH"] = old_relative
+        target["FE012_21_IMAGE_REVISION"] = replace(
+            SOURCE, version_root=new_root
+        ).source_commit
+        projected = project_generated_material_role_expectations(
+            roles,
+            base_values=base,
+            target_values=target,
+            base_source=replace(SOURCE, version_root=old_root),
+            target_source=replace(SOURCE, version_root=new_root),
+        )
+        self.assertEqual(
+            projected["guacamole"].volumes[0].source,
+            os.path.normpath(os.path.join(new_root, old_relative)),
+        )
+
+    def test_generated_material_projection_rebinds_unchanged_absolute_path(self) -> None:
+        draft = actual_draft()
+        old_root = str((Path.cwd() / "synthetic-releases-v2").resolve())
+        new_root = str((Path.cwd() / "synthetic-releases-v2-new").resolve())
+        old_absolute = os.path.join(old_root, "extensions/remote-ops-guacamole.jar")
+        roles = dict(draft.role_values)
+        roles["guacamole"] = replace(
+            roles["guacamole"],
+            volumes=(
+                VolumeReference(
+                    old_absolute,
+                    "/etc/guacamole/extensions/remote-ops-guacamole.jar",
+                    True,
+                ),
+            ),
+            bind_refs=(
+                f"{old_absolute}:/etc/guacamole/extensions/remote-ops-guacamole.jar:ro",
+            ),
+        )
+        base = dict(draft.values)
+        base["GUACAMOLE_EXTENSION_JAR_HOST_PATH"] = old_absolute
+        base["FE012_21_IMAGE_REVISION"] = SOURCE.source_commit
+        projected = project_generated_material_role_expectations(
+            roles,
+            base_values=base,
+            target_values=base,
+            base_source=replace(SOURCE, version_root=old_root),
+            target_source=replace(SOURCE, version_root=new_root),
+        )
+        self.assertEqual(
+            projected["guacamole"].volumes[0].source,
+            os.path.normpath(os.path.join(new_root, "extensions/remote-ops-guacamole.jar")),
+        )
 
     def test_control_field_adopt_is_rejected_but_ordinary_adopt_and_restore_work(self) -> None:
         base = values()

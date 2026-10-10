@@ -56,58 +56,7 @@ source "$SCRIPT_DIR/layout_common.sh"
 ROOT_DIR="$LAYOUT_RUNTIME_ROOT"
 cd "$ROOT_DIR"
 env_value() {
-  local key="$1"
-  python3 - "$ROOT_DIR" "$key" <<'PY'
-import os, stat, sys
-root, key = sys.argv[1:]
-directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-def check_directory(info):
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0:
-        raise ValueError
-    if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
-        raise ValueError
-def open_directory(path):
-    fd = os.open("/", directory_flags)
-    check_directory(os.fstat(fd))
-    try:
-        for part in path.strip("/").split("/"):
-            if not part:
-                continue
-            child = os.open(part, directory_flags, dir_fd=fd)
-            check_directory(os.fstat(child))
-            os.close(fd)
-            fd = child
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
-parent = open_directory(os.path.dirname(os.path.join(root, ".env")))
-try:
-    fd = os.open(".env", os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent)
-finally:
-    os.close(parent)
-try:
-    info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1 or info.st_mode & 0o022:
-        raise ValueError
-    chunks = []
-    while True:
-        chunk = os.read(fd, 65536)
-        if not chunk:
-            break
-        chunks.append(chunk)
-finally:
-    os.close(fd)
-matches = [
-    line.partition("=")[2]
-    for line in b"".join(chunks).decode("utf-8").splitlines()
-    if line and not line.lstrip().startswith("#") and line.partition("=")[0] == key
-]
-if len(matches) > 1:
-    raise SystemExit(2)
-if matches:
-    print(matches[0])
-PY
+  layout_env_value "$1"
 }
 project_name="$(env_value COMPOSE_PROJECT_NAME)"
 project_name="${project_name:-remote-ops-p2-003}"

@@ -121,6 +121,8 @@ class ActionAdapter(Protocol):
 
     def logs(self, services: Sequence[str], *, root: Path, project: str) -> Any: ...
 
+    def validate_deployment(self, plan: 'OperationPlan', phase: str) -> ActionOutcome: ...
+
 
 @dataclass(frozen=True)
 class OperationPlan:
@@ -256,6 +258,13 @@ class FakeActionAdapter(FakeControlAdapter):
         result = tuple(services)
         self.logs_calls.append(result)
         return []
+
+
+    def validate_deployment(self, plan: OperationPlan, phase: str) -> ActionOutcome:
+        self.calls.append('validate_' + phase)
+        return ActionOutcome('PASS', 'INJECTED_DEPLOYMENT_VERIFIED', fields={
+            'source_verified': True, 'images_verified': True, 'schema_verified': True,
+            'dependencies_verified': True, 'healthy': True})
 
 
 class SubprocessActionAdapter:
@@ -492,6 +501,80 @@ class SubprocessActionAdapter:
         )
 
 
+    def validate_deployment(self, plan: OperationPlan, phase: str) -> ActionOutcome:
+        from .material import verify_release
+        from .config import parse_env, SubprocessComposeRenderer, RUNTIME_ROLE_NAMES
+        root = Path(plan.version_root)
+        try:
+            verify_release(root, expected_source=plan.source_commit)
+            values = parse_env(read_ordinary(root / '.env', private=True).decode('utf-8'))
+            rendered = SubprocessComposeRenderer(self.docker, command_path=self.host_path).render_json(
+                read_ordinary(root / 'docker-compose.yml', private=True).decode('utf-8'),
+                values, project_directory=str(root))
+            if not set(RUNTIME_ROLE_NAMES) <= set(rendered.get('services', {})):
+                return ActionOutcome('UNKNOWN', 'DEPLOY_ROLE_DEPENDENCY_UNVERIFIED')
+            manifest = json.loads(read_ordinary(root / 'offline-images/MANIFEST.json'))
+            expected_images = {row['image']: row['image_id'] for row in manifest}
+            for image, image_id in expected_images.items():
+                loaded = subprocess.run([self.docker, 'image', 'inspect', '--format', '{{.Id}}', image],
+                    env=self._env(), capture_output=True, text=True, timeout=20)
+                if loaded.returncode != 0 or loaded.stdout.strip() != image_id:
+                    return ActionOutcome('UNKNOWN', 'DEPLOY_IMAGE_IDENTITY_UNVERIFIED')
+            for secret in rendered.get('secrets', {}).values():
+                path = Path(secret.get('file', ''))
+                info = path.lstat()
+                if (not path.is_absolute() or path.is_symlink() or not path.is_file()
+                        or info.st_uid != 0 or info.st_nlink != 1 or info.st_mode & 0o077):
+                    return ActionOutcome('UNKNOWN', 'DEPLOY_SECRET_DEPENDENCY_UNVERIFIED')
+            # Existing physical volumes must be present; this interface never
+            # creates an empty replacement DB volume during migration.
+            for volume in rendered.get('volumes', {}).values():
+                name = volume.get('name')
+                if not isinstance(name, str) or not name:
+                    return ActionOutcome('UNKNOWN', 'DEPLOY_DEPENDENCY_UNVERIFIED')
+                checked = subprocess.run([self.docker, 'volume', 'inspect', '--format', '{{.Name}}', name],
+                    env=self._env(), capture_output=True, text=True, timeout=20)
+                if checked.returncode != 0 or checked.stdout.strip() != name:
+                    return ActionOutcome('UNKNOWN', 'DEPLOY_DEPENDENCY_UNVERIFIED')
+            h = root / 'scripts/fe012-21-contract-preflight.sh'
+            for role in ('backend', 'gateway'):
+                gate = subprocess.run([str(h), 'SERVICE', '--host-preflight'],
+                    cwd=root, env={**self._env(), 'FE012_21_HOST_ROLE': role}, capture_output=True, timeout=90)
+                lines = gate.stdout.decode('utf-8').splitlines()
+                if (gate.returncode != 0
+                        or f'FE012_21_PREFLIGHT=PASS MODE=SERVICE SCOPE=HOST_SCHEMA ROLE={role}' not in lines):
+                    return ActionOutcome('UNKNOWN', 'DEPLOY_SCHEMA_UNVERIFIED')
+            if phase == 'after':
+                template = ('{"id":"{{.Id}}","image":"{{.Image}}","state":"{{.State.Status}}",'
+                            '"health":"{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}",'
+                            '"project":"{{index .Config.Labels "com.docker.compose.project"}}",'
+                            '"service":"{{index .Config.Labels "com.docker.compose.service"}}"}')
+                for service in RUNTIME_ROLE_NAMES:
+                    if service == 'proxmox-refresh-worker':
+                        continue
+                    ids = subprocess.run([self.docker, 'ps', '-aq', '--no-trunc', '--filter',
+                        'label=com.docker.compose.project=' + plan.project, '--filter',
+                        'label=com.docker.compose.service=' + service], env=self._env(),
+                        capture_output=True, text=True, timeout=20)
+                    rows = ids.stdout.splitlines()
+                    if ids.returncode != 0 or len(rows) != 1 or not re.fullmatch(r'[0-9a-f]{64}', rows[0]):
+                        return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_IDENTITY_UNVERIFIED')
+                    inspect = subprocess.run([self.docker, 'inspect', '--format', template, rows[0]],
+                        env=self._env(), capture_output=True, text=True, timeout=20)
+                    state = json.loads(inspect.stdout)
+                    image = rendered['services'][service]['image']
+                    if (inspect.returncode != 0 or state['id'] != rows[0] or state['image'] != expected_images.get(image)
+                            or state['state'] != 'running'
+                            or state['health'] != ('healthy' if rendered['services'][service].get('healthcheck') else 'none')
+                            or state['project'] != plan.project or state['service'] != service):
+                        return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_IDENTITY_UNVERIFIED')
+            return ActionOutcome('PASS', 'DEPLOYMENT_VERIFIED', fields={
+                'source_verified': True, 'images_verified': True, 'schema_verified': True,
+                'dependencies_verified': True, 'healthy': True})
+        except (OSError, ValueError, KeyError, TypeError, ReleaseError, subprocess.TimeoutExpired):
+            return ActionOutcome('UNKNOWN', 'DEPLOYMENT_VALIDATION_UNKNOWN')
+
+
 class LegacySubprocessActionAdapter(SubprocessActionAdapter):
     """Explicit adapter for immutable 1ff roots without V2 observation.
 
@@ -680,6 +763,10 @@ class OperationEngine:
         active_store: CurrentConfigStore | None = None,
         file_publisher: Callable[[OperationPlan, str], Any] | None = None,
         completion_publisher: Callable[[OperationPlan], Any] | None = None,
+        effect_verifier: Callable[[OperationPlan], Any] | None = None,
+        control_completion_publisher: Callable[[Mapping[str, Any]], Any] | None = None,
+        control_context_provider: Callable[[], Mapping[str, Any]] | None = None,
+        input_validator: Callable[[OperationPlan], Any] | None = None,
         target_adapter_factory: Callable[[OperationPlan], ActionAdapter] | None = None,
         owner_controller: OwnerController | None = None,
     ):
@@ -706,6 +793,10 @@ class OperationEngine:
         self.active_store = active_store
         self.file_publisher = file_publisher
         self.completion_publisher = completion_publisher
+        self.effect_verifier = effect_verifier
+        self.control_completion_publisher = control_completion_publisher
+        self.control_context_provider = control_context_provider
+        self.input_validator = input_validator
         self.target_adapter_factory = target_adapter_factory
         self.owner_controller = owner_controller
 
@@ -803,11 +894,20 @@ class OperationEngine:
     def apply(self, plan: OperationPlan | Mapping[str, Any]) -> OperationResult:
         plan = OperationPlan.from_value(plan)
         self._validate_plan(plan)
-        self._assert_no_pending(exclude=plan.operation_id)
-        self.journal_dir.mkdir(parents=True, exist_ok=True)
-        context = self._initial_context(plan)
-        self._write_journal(context)
         with HighMutex(self.high_lock_path) as high:
+            high.assert_valid()
+            path = self._journal_path(plan.operation_id)
+            if path.exists() or path.is_symlink():
+                _raise('OPERATION_ALREADY_CLAIMED')
+            self._assert_no_pending()
+            self.journal_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            context = self._initial_context(plan)
+            atomic_write(path, canonical_bytes(context), mode=0o600, replace=False)
+            if self.input_validator is not None:
+                evidence = _outcome(self.input_validator(plan))
+                if evidence.status != 'PASS':
+                    self._unknown(context, evidence.code or 'OPERATION_INPUT_STALE')
+                    return self._result(context)
             if plan.kind == "config":
                 self._apply_config(context, high)
             elif plan.kind == "deploy":
@@ -831,11 +931,23 @@ class OperationEngine:
         return self.apply(candidate)
 
     def resume(self, operation_id: str) -> OperationResult:
+        with HighMutex(self.high_lock_path) as high:
+            high.assert_valid()
+            self._assert_no_pending(exclude=operation_id)
+            return self._resume_locked(operation_id, high)
+
+    def _resume_locked(self, operation_id: str, high: HeldLock) -> OperationResult:
         path = self._journal_path(operation_id)
         context = self._read_journal(path)
         if context.get("operation_id") != operation_id:
             _raise("OPERATION_ID_MISMATCH")
         status = context.get("status")
+        if context.get('operation') == 'owner-restore':
+            if self.owner_controller is None:
+                _raise('OWNER_CONTROLLER_UNAVAILABLE')
+            return self.owner_controller.resume(operation_id, parent_lock=high)
+        if context.get('kind') == 'pve':
+            return self._resume_control(context, high)
         if status == "UNKNOWN":
             if (
                 context.get("resume_action") == "files_publish"
@@ -843,9 +955,8 @@ class OperationEngine:
             ):
                 plan = OperationPlan.from_value(context["plan"])
                 try:
-                    with HighMutex(self.high_lock_path) as high:
-                        with high.control(self.control_lock_path):
-                            published = self.file_publisher(plan, "publish")
+                    with high.control(self.control_lock_path):
+                        published = self.file_publisher(plan, "publish")
                 except Exception:
                     published = None
                 evidence = _outcome(published)
@@ -967,7 +1078,6 @@ class OperationEngine:
             return self.adapter.observe()
         if action not in {"disable", "enable"}:
             _raise("PVE_ACTION_INVALID")
-        self._assert_no_pending()
         operation_id = str(uuid.uuid4())
         journal = self._journal_path(operation_id)
         context: dict[str, Any] = {
@@ -978,20 +1088,63 @@ class OperationEngine:
             "status": "IN_PROGRESS",
             "phase": "PREPARED",
             "action": action,
+            'project': self.project,
+            'version_root': str(self.adapter.root) if isinstance(self.adapter, SubprocessActionAdapter) else str(self.root),
             "high_lock_path": str(self.high_lock_path),
         }
-        self._write_journal(context)
         with HighMutex(self.high_lock_path) as high:
+            high.assert_valid()
+            self._assert_no_pending()
+            if self.control_context_provider is not None:
+                context.update(self.control_context_provider())
+            root = Path(context['version_root'])
+            if self.control_completion_publisher is not None:
+                context['before_env_hex'] = read_ordinary(root / '.env', private=True).hex()
+            self.journal_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            atomic_write(journal, canonical_bytes(context), replace=False)
             result = self._control_call(action, high, journal)
-        outcome = _outcome(result)
-        context["status"] = (
-            "PASS" if outcome.status in {"PASS", "SUCCESS", "OK"} else outcome.status
-        )
-        context["phase"] = (
-            "COMPLETE" if context["status"] == "PASS" else context["status"]
-        )
-        self._write_journal(context)
-        return outcome
+            outcome = _outcome(result)
+            context['control_receipt'] = dict(outcome.fields)
+            context['control_code'] = outcome.code
+            if outcome.status == 'PASS':
+                if self.control_completion_publisher is not None:
+                    after = read_ordinary(root / '.env', private=True)
+                    context['target_env_hex'] = after.hex()
+                    context['target_env_sha256'] = __import__('hashlib').sha256(after).hexdigest()
+                    info = (root / '.env').lstat()
+                    context['target_env_identity'] = {key: getattr(info, key) for key in
+                        ('st_dev', 'st_ino', 'st_uid', 'st_gid', 'st_mode', 'st_nlink', 'st_size', 'st_mtime_ns')}
+                    context['status'] = 'FINALIZATION_PENDING'
+                    context['phase'] = 'CONTROL_EFFECT_CONFIRMED'
+                    self._write_journal(context)
+                    try:
+                        evidence = _outcome(self.control_completion_publisher(context, parent_lock=high))
+                    except Exception:
+                        evidence = ActionOutcome('UNKNOWN', 'CONTROL_COMPLETION_UNKNOWN')
+                    if evidence.status != 'PASS':
+                        return self._result(context)
+                context['status'] = 'PASS'
+                context['phase'] = 'COMPLETE'
+            else:
+                context['status'] = outcome.status
+                context['phase'] = outcome.status
+            self._write_journal(context)
+            return outcome
+
+    def _resume_control(self, context: dict[str, Any], high: HeldLock) -> OperationResult:
+        if context.get('status') == 'FINALIZATION_PENDING' and self.control_completion_publisher is not None:
+            high.assert_valid()
+            try:
+                evidence = _outcome(self.control_completion_publisher(context, parent_lock=high))
+            except Exception:
+                evidence = ActionOutcome('UNKNOWN', 'CONTROL_COMPLETION_UNKNOWN')
+            if evidence.status == 'PASS':
+                context['status'] = 'PASS'
+                context['phase'] = 'COMPLETE'
+            elif evidence.status == 'UNKNOWN':
+                self._unknown(context, evidence.code or 'CONTROL_COMPLETION_UNKNOWN')
+            self._write_journal(context)
+        return self._result(context)
 
     def pve_status(self) -> Any:
         return self.pve("status")
@@ -1002,6 +1155,8 @@ class OperationEngine:
         operation_id = str(uuid.uuid4())
         journal_path = self.owner_controller.journal_dir / f"{operation_id}.json"
         with HighMutex(self.high_lock_path) as high:
+            high.assert_valid()
+            self._assert_no_pending()
             if getattr(
                 self.owner_controller.adapter, "child_acquires_control_lock", False
             ):
@@ -1012,12 +1167,10 @@ class OperationEngine:
                     parent_lock=high,
                     journal_path=journal_path,
                 )
-            with high.control(self.control_lock_path):
-                return self.owner_controller.restore(
-                    state,
-                    final_state=final_state,
-                    operation_id=operation_id,
-                )
+            return self.owner_controller.restore(
+                state, final_state=final_state, operation_id=operation_id,
+                parent_lock=high, journal_path=journal_path,
+            )
 
     def _apply_config(self, context: dict[str, Any], high: HeldLock) -> None:
         plan = OperationPlan.from_value(context["plan"])
@@ -1161,6 +1314,12 @@ class OperationEngine:
         plan = OperationPlan.from_value(context["plan"])
         context["phase"] = "MAINTENANCE"
         self._write_journal(context)
+        validation = _outcome(self.adapter.validate_deployment(plan, 'before'))
+        if validation.status != 'PASS' or not all(validation.fields.get(key) is True for key in
+                ('source_verified', 'schema_verified', 'dependencies_verified')):
+            return self._unknown(context, validation.code or 'DEPLOY_PRECONDITION_UNVERIFIED')
+        context['precondition_receipt'] = dict(validation.fields)
+        self._write_journal(context)
         admission_before: bool | None = None
         if "pve" in plan.need_drain:
             observed = self._with_admission(_observe(self.adapter.observe()))
@@ -1209,6 +1368,20 @@ class OperationEngine:
                 )
         context["phase"] = "SERVICES_SWITCHED"
         self._write_journal(context)
+        validation = _outcome(self.adapter.validate_deployment(plan, 'after'))
+        if validation.status != 'PASS' or not all(validation.fields.get(key) is True for key in
+                ('source_verified', 'images_verified', 'schema_verified', 'dependencies_verified', 'healthy')):
+            return self._unknown(context, validation.code or 'DEPLOY_EFFECT_UNVERIFIED')
+        context['activation_receipt'] = dict(validation.fields)
+        self._write_journal(context)
+        if not admission_before:
+            observed = self._with_admission(_observe(self.adapter.observe()))
+            if (observed.db_enabled is not False or observed.admission is not False
+                    or observed.inflight is not False or observed.worker_state not in {'STOPPED', 'NONE'}):
+                return self._unknown(context, 'CONTROL_OFF_STATE_CHANGED')
+            context['external_effects_confirmed'] = True
+            if not self._complete_effects(context, plan):
+                return
         self._publish_active(context)
         if context.get("status") in {"UNKNOWN", "FINALIZATION_PENDING"}:
             return
@@ -1285,6 +1458,13 @@ class OperationEngine:
     def _publish_revision(
         self, context: dict[str, Any], *, allow_retry: bool = False
     ) -> None:
+        if context.get('status') == 'UNKNOWN':
+            return
+        if context.get('kind') == 'deploy' and self.active_store is not None and context.get('active_published') is not True:
+            context['status'] = 'FINALIZATION_PENDING'
+            context['phase'] = 'FINALIZATION_PENDING'
+            self._write_journal(context)
+            return
         if context.get("effect_completed") is not True:
             context["status"] = "FINALIZATION_PENDING"
             context["phase"] = "FINALIZATION_PENDING"
@@ -1292,6 +1472,11 @@ class OperationEngine:
             self._write_journal(context)
             return
         plan = OperationPlan.from_value(context["plan"])
+        if self.effect_verifier is not None:
+            evidence = _outcome(self.effect_verifier(plan))
+            if evidence.status != 'PASS':
+                self._unknown(context, evidence.code or 'EFFECT_READBACK_UNKNOWN')
+                return
         if (
             context.get("phase")
             in {"POINTER_PUBLISHED", "COMMITTED", "CONFIG_COMMITTED", "COMPLETE"}
@@ -1335,6 +1520,16 @@ class OperationEngine:
         plan = OperationPlan.from_value(context["plan"])
         if self.active_store is None:
             return
+        if allow_retry and context.get('effect_completed') and self.effect_verifier is not None:
+            evidence = _outcome(self.effect_verifier(plan))
+            if evidence.status != 'PASS':
+                self._unknown(context, evidence.code or 'EFFECT_READBACK_UNKNOWN')
+                return
+        elif not context.get('activation_receipt') or not all(
+                context['activation_receipt'].get(key) is True for key in
+                ('source_verified', 'images_verified', 'schema_verified', 'dependencies_verified', 'healthy')):
+            self._unknown(context, 'DEPLOY_ACTIVATION_RECEIPT_REQUIRED')
+            return
         try:
             self.active_store.write_active_selection(
                 {
@@ -1347,6 +1542,8 @@ class OperationEngine:
                     "operation_id": plan.operation_id,
                 }
             )
+            context['active_published'] = True
+            self._write_journal(context)
         except ReleaseError:
             context["status"] = "FINALIZATION_PENDING"
             context["phase"] = "FINALIZATION_PENDING"
@@ -1357,6 +1554,7 @@ class OperationEngine:
             self._write_journal(context)
 
     def _control_call(self, action: str, high: HeldLock, journal_path: Path) -> Any:
+        high.assert_valid()
         kwargs = {"parent_lock": high, "journal_path": journal_path}
         reason = "MAINTENANCE_DISABLE" if action == "disable" else "ACTIVATION_BEGIN"
         if getattr(self.adapter, "child_acquires_control_lock", False):
@@ -1489,8 +1687,9 @@ class OperationEngine:
 
     def _journal_path(self, operation_id: str) -> Path:
         try:
-            uuid.UUID(operation_id)
-        except ValueError:
+            if str(uuid.UUID(operation_id)) != operation_id:
+                raise ValueError
+        except (ValueError, TypeError, AttributeError):
             _raise("OPERATION_ID_INVALID")
         return self.journal_dir / f"{operation_id}.json"
 
@@ -1505,7 +1704,7 @@ class OperationEngine:
 
     def _read_journal(self, path: Path) -> dict[str, Any]:
         try:
-            payload = read_private_json(path, expected_uid=None)
+            payload = read_private_json(path, expected_uid=0 if os.name == 'posix' else None)
         except ReleaseError as exc:
             raise OperationError(exc.code) from exc
         if not isinstance(payload, dict):

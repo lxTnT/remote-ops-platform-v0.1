@@ -104,10 +104,7 @@ pass() { echo "RESULT: PASS"; echo "ACTION: preflight"; }
 [[ -f docker-compose.yml ]] || fail "docker-compose.yml is missing"
 
 env_value() {
-  local key="$1" value
-  value="$(awk -F= -v key="$key" '$1 == key {sub(/^[^=]*=/, ""); print; exit}' .env)"
-  value="${value%$'\r'}"
-  printf '%s' "$value"
+  layout_env_value "$1"
 }
 
 # The host check is deliberately supplied with both primary DB URLs and the
