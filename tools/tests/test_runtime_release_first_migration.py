@@ -244,6 +244,23 @@ class FiniteStageTests(unittest.TestCase):
             def admit(self, plan):
                 parent.trace.append('admitted')
                 return {'objects': objects, 'guac_schema_sha256': 'e'*64}
+            def stage_worker(self,plan,intent,low):
+                low.assert_valid()
+                parent.trace.append('worker-created')
+                parent.worker={'object':{'id':'9'*64},'state':'created','never_started':True,
+                    'source_commit':plan.source_commit,'version_root':plan.version_root,'revision':plan.target_revision}
+                return ActionOutcome('PASS')
+            def confirm_worker(self,intent,low):
+                low.assert_valid()
+                return None if parent.hold=='stage-worker' else parent.worker
+            def assert_staged_worker(self,receipt,low):
+                low.assert_valid()
+                if receipt!=parent.worker:raise ReleaseError('TEST_WORKER_DRIFT')
+            def final_worker(self,staged,enabled):
+                return {**staged,'state':'running' if enabled else 'created','never_started':not enabled}
+            def assert_final_worker(self,receipt,enabled):
+                if receipt['state']!=('running' if enabled else 'created'):
+                    raise ReleaseError('TEST_WORKER_DRIFT')
             def confirm_control(self, enabled):
                 adapter = parent.new if enabled or 'writers-started' in parent.trace else parent.old
                 if parent.hold == ('enable' if enabled else 'disable'):
@@ -349,7 +366,7 @@ class FiniteStageTests(unittest.TestCase):
                 self.assertEqual(journal['plan'], self.plan.as_dict())
 
     def test_unknown_every_external_stage_is_observed_without_replay(self):
-        for action in ('disable', 'stop-writers', 'recreate-data', 'start-writers', 'enable'):
+        for action in ('disable', 'stop-writers', 'recreate-data', 'stage-worker', 'start-writers', 'enable'):
             with self.subTest(action=action):
                 self.setUp()
                 self.hold = action
@@ -363,6 +380,7 @@ class FiniteStageTests(unittest.TestCase):
                 self.assertEqual(self.trace.count('writers-stopped'), before.count('writers-stopped'))
                 self.assertEqual(self.trace.count('data-recreated'), before.count('data-recreated'))
                 self.assertEqual(self.trace.count('writers-started'), before.count('writers-started'))
+                self.assertEqual(self.trace.count('worker-created'), before.count('worker-created'))
                 self.assertEqual(self.old.calls.count('disable'), old_disable_count)
                 self.assertEqual(self.new.calls.count('enable'), new_enable_count)
                 self.hold = None

@@ -777,6 +777,7 @@ class OperationEngine:
         target_adapter_factory: Callable[[OperationPlan], ActionAdapter] | None = None,
         owner_controller: OwnerController | None = None,
         migration_resolver: Callable[..., Any] | None = None,
+        migration_validator: Callable[..., Any] | None = None,
     ):
         self.root = Path(root).resolve()
         self.environment = environment
@@ -808,6 +809,7 @@ class OperationEngine:
         self.target_adapter_factory = target_adapter_factory
         self.owner_controller = owner_controller
         self.migration_resolver = migration_resolver
+        self.migration_validator = migration_validator
         self._held_high: HeldLock | None = None
         self._bound_target: dict[str, str] | None = None
 

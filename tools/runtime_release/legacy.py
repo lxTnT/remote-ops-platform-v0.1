@@ -326,10 +326,10 @@ class LegacyRuntimeReader:
         self.host_path = descriptor['path']
         self.env = {'PATH': __import__('os').pathsep.join(self.host_path), 'HOME': '/root', 'LANG': 'C.UTF-8'}
 
-    def run(self, argv, *, timeout=30):
+    def run(self, argv, *, timeout=30, env=None):
         try:
             result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
-                                    env=self.env, timeout=timeout, check=False)
+                                    env=self.env if env is None else env, timeout=timeout, check=False)
         except (OSError, subprocess.TimeoutExpired):
             fail('LEGACY_EXTERNAL_READ_UNKNOWN')
         if result.returncode != 0:
@@ -356,6 +356,16 @@ class LegacyRuntimeReader:
         objects = {}
         for role in RUNTIME_ROLE_NAMES:
             cid = ids[role]
+            if (role == 'proxmox-refresh-worker' and cid is None
+                    and observed.worker_state == 'NONE' and observed.db_enabled is False
+                    and observed.admission is False):
+                absent = self.run(['docker','ps','-aq','--no-trunc','--filter',
+                    'label=com.docker.compose.project='+project,'--filter',
+                    'label=com.docker.compose.service='+role])
+                if absent.strip():
+                    fail('LEGACY_OBJECT_IDENTITY_INVALID')
+                objects[role] = {'id':None,'project':project,'service':role,'absent':True}
+                continue
             if not isinstance(cid, str) or not re.fullmatch(r'[0-9a-f]{64}', cid):
                 fail('LEGACY_OBJECT_IDENTITY_INVALID')
             rows = json.loads(self.run(['docker', 'inspect', cid]))
@@ -378,6 +388,20 @@ class LegacyRuntimeReader:
                 fail('LEGACY_OBJECT_STATE_INVALID')
             objects[role] = container_identity(row)
         guac = guac_fingerprint(self, ids['guac-db'], values)
+        from .application import _trusted_file
+        for secret in rendered.get('secrets', {}).values():
+            read_ordinary(_trusted_file(Path(secret['file'])),private=True)
+        # The original gates must be resolved before initial acceptance. Their
+        # source must be part of this fixed legacy manifest, never a nearby H.
+        h = layout.script_root / 'fe012-21-contract-preflight.sh'
+        relative = h.relative_to(layout.root).as_posix()
+        required_line = sha256(read_ordinary(_trusted_file(h))) + '  ' + relative
+        if required_line not in read_ordinary(layout.root/'MANIFEST-SHA256.txt').decode('ascii').splitlines():
+            fail('LEGACY_MANIFEST_INVALID')
+        for role in ('backend','gateway'):
+            gate = self.run([str(h),'SERVICE','--host-preflight'], timeout=90, env=adapter._h_env(role))
+            if ('FE012_21_PREFLIGHT=PASS MODE=SERVICE SCOPE=HOST_SCHEMA ROLE='+role).encode() not in gate.splitlines():
+                fail('LEGACY_ORIGINAL_GATE_UNVERIFIED')
         return {'values': values, 'role_values': {name: value.to_mapping() for name, value in roles.items()
                 if name in RUNTIME_ROLE_NAMES}, 'observation': observation_value(observed),
                 'objects': objects, 'guac_schema_sha256': guac}
@@ -395,6 +419,7 @@ def container_identity(row):
 
 
 def validate_container(row, *, role, project, service, rendered, image, cid):
+    from .config import decode_compose_serialized_value
     config = row.get('Config', {})
     labels = config.get('Labels') or {}
     if (row.get('Id') != cid or row.get('Image') != image.get('Id')
@@ -404,7 +429,7 @@ def validate_container(row, *, role, project, service, rendered, image, cid):
         fail('LEGACY_OBJECT_IDENTITY_INVALID')
     image_config = image.get('Config') or {}
     expected_env = dict(item.split('=', 1) for item in image_config.get('Env') or [])
-    expected_env.update({name: str(value) for name, value in service.get('environment', {}).items()})
+    expected_env.update({name: decode_compose_serialized_value(str(value)) for name, value in service.get('environment', {}).items()})
     env_rows = config.get('Env') or []
     actual_env = dict(item.split('=', 1) for item in env_rows)
     if len(actual_env) != len(env_rows) or actual_env != expected_env:
@@ -686,6 +711,8 @@ class FirstMigration:
             from .operations import OperationPlan
             original = OperationPlan.from_value(context['plan'])
             engine._validate_plan(original)
+            if engine.migration_validator is not None:
+                engine.migration_validator(plan)
             if (original.services != MIGRATION_ROLES or original.need_drain != ('pve',)
                     or original.final_state != 'preserve' or original.metadata.get('previous_source_commit') != LEGACY_SOURCE):
                 fail('LEGACY_MIGRATION_PLAN_INVALID')
@@ -696,10 +723,10 @@ class FirstMigration:
                 return
             external = self._external(plan)
             phase = context.get('migration_phase', 'PREPARED')
-            if phase in {'CONFIG_RESOLVED','DATABASE_GATES_PASS','SERVICES_SWITCHED','TARGET_VERIFIED',
+            if phase in {'CONFIG_RESOLVED','DATABASE_GATES_PASS','WORKER_STAGED','SERVICES_SWITCHED','TARGET_VERIFIED',
                          'ACTIVE_SELECTED','FEATURES_RESTORED'}:
                 assert_migration_files(context, plan, before_control=phase in {
-                    'CONFIG_RESOLVED','DATABASE_GATES_PASS','SERVICES_SWITCHED','TARGET_VERIFIED'})
+                    'CONFIG_RESOLVED','DATABASE_GATES_PASS','WORKER_STAGED','SERVICES_SWITCHED','TARGET_VERIFIED'})
             if phase == 'PREPARED':
                 receipt = external.admit(original)
                 observed = observation_value(engine.adapter.observe())
@@ -760,6 +787,27 @@ class FirstMigration:
                 phase = 'DATABASE_GATES_PASS'
             if phase == 'DATABASE_GATES_PASS':
                 external.assert_data(context['data_receipt'])
+                external.assert_writers_stopped(context['migration_baseline'])
+                intent = {'previous':context['migration_baseline']['objects']['proxmox-refresh-worker'],
+                    'version_root':plan.version_root,'source_commit':plan.source_commit,'project':plan.project,
+                    'revision':plan.target_revision,'env_sha256':plan.metadata['target_env_sha256'],
+                    'compose_sha256':plan.metadata['target_compose_sha256'],
+                    'data_receipt':context['data_receipt'],'control_lock_path':str(engine.control_lock_path)}
+                def stage_worker():
+                    with high.control(engine.control_lock_path) as low:
+                        return external.stage_worker(plan,intent,low)
+                def confirm_worker(saved):
+                    with high.control(engine.control_lock_path) as low:
+                        return external.confirm_worker(saved,low)
+                staged = self._effect(context,high,'stage-worker',intent,stage_worker,confirm_worker,
+                                      getattr(external,'before_action',None))
+                context['worker_staged_receipt']=staged
+                self._stage(context,'WORKER_STAGED')
+                phase='WORKER_STAGED'
+            if phase == 'WORKER_STAGED':
+                external.assert_data(context['data_receipt'])
+                with high.control(engine.control_lock_path) as low:
+                    external.assert_staged_worker(context['worker_staged_receipt'],low)
                 if context.get('migration_effects', {}).get('start-writers', {}).get('state') in {None, 'NOT_ISSUED'}:
                     external.assert_writers_stopped(context['migration_baseline'])
                 intent = {'roles': list(WRITERS), 'version_root': plan.version_root,
@@ -783,6 +831,8 @@ class FirstMigration:
                         ('source_verified', 'images_verified', 'schema_verified', 'dependencies_verified', 'healthy')):
                     fail('LEGACY_TARGET_UNVERIFIED')
                 external.assert_data(context['data_receipt'])
+                with high.control(engine.control_lock_path) as low:
+                    external.assert_staged_worker(context['worker_staged_receipt'],low)
                 context['activation_receipt'] = dict(validation.fields)
                 self._stage(context, 'TARGET_VERIFIED')
                 phase = 'TARGET_VERIFIED'
@@ -791,6 +841,8 @@ class FirstMigration:
                     if external.confirm_control(False) is None:
                         fail('CONTROL_OFF_STATE_CHANGED')
                     context['external_effects_confirmed'] = True
+                    context['worker_final_receipt']=external.final_worker(context['worker_staged_receipt'],False)
+                    engine._write_journal(context)
                     if not engine._complete_effects(context, plan):
                         return
                 engine._publish_active(context, allow_retry=True)
@@ -807,9 +859,12 @@ class FirstMigration:
                 elif external.confirm_control(False) is None:
                     fail('CONTROL_OFF_STATE_CHANGED')
                 context['external_effects_confirmed'] = True
+                context['worker_final_receipt']=external.final_worker(context['worker_staged_receipt'],
+                                                                      context['admission_before'])
                 self._stage(context, 'FEATURES_RESTORED')
                 phase = 'FEATURES_RESTORED'
             if phase == 'FEATURES_RESTORED':
+                external.assert_final_worker(context['worker_final_receipt'],context['admission_before'])
                 if engine._complete_effects(context, plan):
                     engine._publish_revision(context, allow_retry=True)
         except (ReleaseError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
@@ -909,6 +964,10 @@ class MigrationRuntime:
         row = self._row(raw[0])
         service = self.rendered()['services'][role]
         image = json.loads(self.reader.run(['docker', 'image', 'inspect', service['image']]))[0]
+        expected={item['image']:item['image_id'] for item in
+                  json.loads(read_ordinary(self.root/'offline-images/MANIFEST.json'))}
+        if image['Id']!=expected.get(service['image']):
+            fail('LEGACY_TARGET_IMAGE_INVALID')
         validate_container(row, role=role, project=self.plan.project, service=service,
                            rendered=self.rendered(), image=image, cid=raw[0])
         labels = row['Config']['Labels']
@@ -1050,3 +1109,146 @@ class MigrationRuntime:
             return objects
         except (ReleaseError, ValueError, TypeError, KeyError):
             return None
+
+    def _require_low(self, low, expected_path=None):
+        from .locks import HeldLock
+        if (not isinstance(low,HeldLock) or not low.active or low.kind!='control' or low.order!=2
+                or (expected_path is not None and str(low.path)!=expected_path)):
+            fail('CONTROL_LOCK_REQUIRED')
+        low.assert_valid()
+
+    def _control_off_under_low(self, low, data):
+        self._require_low(low)
+        self.assert_data(data)
+        # Same disabled/drained facts as control.py drain_snapshot, using the
+        # original mysql read-only client. Expired well-formed owner claims are
+        # preserved. No full root command can reacquire/unlock this held low FD.
+        cid=data['objects']['app-mysql']['id']
+        pending=('pending_instance_id','pending_generation','pending_owner_hash',
+                 'pending_binding_revision','pending_binding_hash','pending_deadline')
+        query=("SELECT enabled,time_block,"
+            "IF(owner_hash IS NULL AND claim_until IS NULL,1,IF(owner_hash REGEXP '^[0-9a-f]{64}$' AND claim_until IS NOT NULL AND claim_until<=UTC_TIMESTAMP(6),1,0)),"
+            "IF("+' AND '.join(name+' IS NULL' for name in pending)+",1,0),"
+            "IF(circuit_until IS NULL OR circuit_until<=UTC_TIMESTAMP(6),1,0) FROM proxmox_refresh_control WHERE id=1;")
+        raw=self.reader.run(['docker','exec',cid,'sh','-c',
+            'export MYSQL_PWD="$(cat /run/secrets/app_db_password)"; exec mysql --protocol=TCP --host=127.0.0.1 --batch --skip-column-names "$@"',
+            'remoteops-control-read','--user='+self.values['APP_MYSQL_USER'],
+            '--database='+self.values['APP_MYSQL_DATABASE'],'--execute='+query],timeout=30)
+        if raw.strip()!=b'0\t0\t1\t1\t1':
+            fail('LEGACY_CONTROL_DRAIN_UNCONFIRMED')
+        gate=Path('/var/lib/remote-ops/proxmox-refresh-control/inflight.json')
+        from .application import _trusted_directory
+        for directory in (gate.parent.parent,gate.parent):
+            if directory.exists():_trusted_directory(directory)
+        if gate.exists() or gate.is_symlink():
+            fail('LEGACY_CONTROL_INFLIGHT')
+        low.assert_valid()
+        return {'db_enabled':False,'admission':False,'inflight':False,'drain_confirmed':True}
+
+    def _worker_ids(self):
+        raw=self.reader.run(['docker','ps','-aq','--no-trunc','--filter',
+            'label=com.docker.compose.project='+self.plan.project,'--filter',
+            'label=com.docker.compose.service=proxmox-refresh-worker']).decode('ascii').splitlines()
+        if any(not re.fullmatch(r'[0-9a-f]{64}',value) for value in raw) or len(raw)>1:
+            fail('LEGACY_WORKER_IDENTITY_INVALID')
+        return raw
+
+    def stage_worker(self, plan, intent, low):
+        from .owner import ActionOutcome
+        self._require_low(low,intent['control_lock_path'])
+        self.before_action()
+        self._control_off_under_low(low,intent['data_receipt'])
+        ids=self._worker_ids()
+        previous=intent['previous']
+        if previous.get('absent') is True:
+            if ids:fail('LEGACY_WORKER_IDENTITY_INVALID')
+        else:
+            if ids!=[previous['id']]:fail('LEGACY_WORKER_IDENTITY_INVALID')
+            row=self._row(previous['id'])
+            state=row['State']
+            if (container_identity(row)!=previous or state.get('Status') not in {'created','exited'}
+                    or state.get('Running') is not False or state.get('Pid')!=0
+                    or state.get('Paused',False) is not False or state.get('Restarting',False) is not False):
+                fail('LEGACY_WORKER_NOT_STOPPED')
+        if (sha256(read_ordinary(self.root/'.env',private=True))!=intent['env_sha256']
+                or sha256(read_ordinary(self.root/'docker-compose.yml',private=True))!=intent['compose_sha256']):
+            fail('LEGACY_DERIVATION_EXTERNAL_DRIFT')
+        low.assert_valid()
+        # up --no-start is the bounded create/recreate form. --no-deps prevents
+        # touching the data/other writer roles, even when Compose knows depends_on.
+        self.reader.run(['docker','compose','--project-name',plan.project,'--project-directory',plan.version_root,
+            '--env-file',str(self.root/'.env'),'-f',str(self.root/'docker-compose.yml'),
+            'up','--no-start','--force-recreate','--no-deps','--no-build','--pull','never',
+            'proxmox-refresh-worker'],timeout=120)
+        low.assert_valid()
+        return ActionOutcome('PASS','LEGACY_WORKER_CREATED')
+
+    def _worker_receipt(self, row, *, created):
+        state=row['State']
+        if (row['Config']['Labels'].get('org.opencontainers.image.revision')!=self.plan.source_commit
+                or state.get('Paused',False) is not False or state.get('Restarting',False) is not False):
+            fail('LEGACY_WORKER_IDENTITY_INVALID')
+        if created:
+            if (state.get('Status')!='created' or state.get('Running') is not False
+                    or type(state.get('Pid')) is not int or state['Pid']!=0
+                    or not str(state.get('StartedAt','')).startswith('0001-01-01T00:00:00')
+                    or row.get('RestartCount')!=0):
+                fail('LEGACY_WORKER_NOT_UNSTARTED')
+        elif (state.get('Status')!='running' or state.get('Running') is not True
+                or type(state.get('Pid')) is not int or state['Pid']<=0
+                or state.get('Health',{}).get('Status')!='healthy'):
+            fail('LEGACY_WORKER_RUNNING_UNVERIFIED')
+        networks={}
+        for name in row['NetworkSettings']['Networks']:
+            physical=json.loads(self.reader.run(['docker','network','inspect',name]))
+            if len(physical)!=1 or physical[0]['Name']!=name:
+                fail('LEGACY_PHYSICAL_RESOURCE_INVALID')
+            networks[name]=physical[0]['Id']
+        return {'object':container_identity(row),'physical_networks':networks,
+                'source_commit':self.plan.source_commit,'version_root':self.plan.version_root,
+                'revision':self.plan.target_revision,'state':state['Status'],'running':state['Running'],
+                'pid':state['Pid'],'started_at':state['StartedAt'],'restart_count':row.get('RestartCount'),
+                'never_started':created}
+
+    def confirm_worker(self, intent, low):
+        try:
+            self._require_low(low,intent['control_lock_path'])
+            control=self._control_off_under_low(low,intent['data_receipt'])
+            row=self._service('proxmox-refresh-worker')
+            receipt=self._worker_receipt(row,created=True)
+            previous=intent['previous']
+            if not previous.get('absent'):
+                if row['Id']==previous['id']:return None
+                old=self.reader.run(['docker','ps','-aq','--no-trunc','--filter','id='+previous['id']]).strip()
+                if old:return None
+                if (receipt['object']['mounts']!=previous['mounts'] or receipt['physical_networks']!=
+                        {name:value['id'] for name,value in previous['networks'].items()}):
+                    return None
+            receipt.update(previous=previous,control=control,data_receipt=intent['data_receipt'])
+            low.assert_valid()
+            return receipt
+        except (ReleaseError,ValueError,TypeError,KeyError):
+            return None
+
+    def assert_staged_worker(self, receipt, low):
+        self._require_low(low)
+        self._control_off_under_low(low,receipt['data_receipt'])
+        current=self._worker_receipt(self._service('proxmox-refresh-worker'),created=True)
+        if any(current[key]!=receipt[key] for key in current):
+            fail('LEGACY_STAGED_WORKER_DRIFT')
+
+    def final_worker(self, staged, enabled):
+        current=self._worker_receipt(self._service('proxmox-refresh-worker'),created=not enabled)
+        if current['physical_networks']!=staged['physical_networks'] or current['object']['mounts']!=staged['object']['mounts']:
+            fail('LEGACY_FINAL_WORKER_DRIFT')
+        if not enabled and current['object']!=staged['object']:
+            fail('LEGACY_FINAL_WORKER_DRIFT')
+        if enabled and current['object']['id']!=staged['object']['id']:
+            if self.reader.run(['docker','ps','-aq','--no-trunc','--filter','id='+staged['object']['id']]).strip():
+                fail('LEGACY_EXTRA_WORKER_OBJECT')
+        return current
+
+    def assert_final_worker(self, receipt, enabled):
+        current=self._worker_receipt(self._service('proxmox-refresh-worker'),created=not enabled)
+        if current!=receipt:
+            fail('LEGACY_FINAL_WORKER_DRIFT')

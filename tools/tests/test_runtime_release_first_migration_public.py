@@ -23,6 +23,7 @@ from runtime_release.material import prepare_release
 from runtime_release import legacy
 from test_runtime_release_first_migration import RegistrationTests
 import test_runtime_release_material as materials
+from test_runtime_release_worker_fixture import WorkerDaemon
 
 
 @unittest.skipUnless(os.name == 'posix' and os.environ.get('REMOTEOPS_TEST_COMPOSE'),
@@ -64,6 +65,20 @@ class FirstMigrationPublicTests(unittest.TestCase):
         self.data_changed = False
         self.old_adapter = FakeActionAdapter(db_enabled=True, env_enabled=True)
         self.new_adapter = FakeActionAdapter(db_enabled=False, env_enabled=True)
+        self.worker=WorkerDaemon(self,actual)
+        self.sample['objects']['proxmox-refresh-worker']=legacy.container_identity(self.worker.rows[self.worker.old_cid])
+        disable=self.old_adapter.disable
+        def stop_original_worker(**kwargs):
+            result=disable(**kwargs)
+            self.worker.stopped()
+            return result
+        self.old_adapter.disable=stop_original_worker
+        enable=self.new_adapter.enable
+        def enable_original_worker(**kwargs):
+            result=enable(**kwargs)
+            if result.status=='PASS':self.worker.final_enable()
+            return result
+        self.new_adapter.enable=enable_original_worker
         self.locations = {
             'app-mysql': {'cid': 'a'*64, 'network': 'synthetic-app', 'network_id': 'c'*64, 'host': '192.0.2.10', 'port':3306},
             'gateway-db': {'cid': 'b'*64, 'network': 'synthetic-gateway', 'network_id': 'd'*64, 'host': '192.0.2.20', 'port':3306}}
@@ -73,6 +88,26 @@ class FirstMigrationPublicTests(unittest.TestCase):
         self.write_input()
         parent = self
         class External:
+            def stage_worker(self,plan,intent,low):
+                parent.trace.append('worker-stage-issued')
+                parent.worker.runtime(plan).stage_worker(plan,intent,low)
+                parent.trace.append('worker-created')
+                return ActionOutcome('PASS')
+            def confirm_worker(self,intent,low):
+                if parent.hold=='worker-unconfirmed':return None
+                from runtime_release.operations import OperationPlan
+                plan=legacy.effective_plan(json.loads((parent.app.registry_root/'journal'/(parent.operation_plan_id+'.json')).read_bytes()),parent.app.store)
+                return parent.worker.runtime(plan).confirm_worker(intent,low)
+            def assert_staged_worker(self,receipt,low):
+                from runtime_release.operations import OperationPlan
+                plan=legacy.effective_plan(json.loads((parent.app.registry_root/'journal'/(parent.operation_plan_id+'.json')).read_bytes()),parent.app.store)
+                return parent.worker.runtime(plan).assert_staged_worker(receipt,low)
+            def final_worker(self,staged,enabled):
+                plan=legacy.effective_plan(json.loads((parent.app.registry_root/'journal'/(parent.operation_plan_id+'.json')).read_bytes()),parent.app.store)
+                return parent.worker.runtime(plan).final_worker(staged,enabled)
+            def assert_final_worker(self,receipt,enabled):
+                plan=legacy.effective_plan(json.loads((parent.app.registry_root/'journal'/(parent.operation_plan_id+'.json')).read_bytes()),parent.app.store)
+                return parent.worker.runtime(plan).assert_final_worker(receipt,enabled)
             def admit(self, plan):
                 parent.trace.append('admitted')
                 return parent.sample
@@ -198,6 +233,12 @@ class FirstMigrationPublicTests(unittest.TestCase):
                         for path in self.target.rglob('*') if path.is_file()}
         self.assertEqual(static_after,static_before)
         self.original_plan = self.plan_file.read_bytes()
+        plan=json.loads(self.original_plan)['operation_plan']
+        self.operation_plan_id=plan['operation_id']
+        window={**self.payload['window'],'operation_id':plan['operation_id'],
+                'target_source_commit':plan['source_commit'],'target_version_root':plan['version_root']}
+        path=self.registry/'synthetic/legacy-maintenance-window.json'
+        path.write_bytes(canonical_bytes(window));path.chmod(0o600)
         self.original_configured = (self.target / 'config/CONFIGURED.json').read_bytes()
 
     def command(self, *args, expect=0):
@@ -219,12 +260,18 @@ class FirstMigrationPublicTests(unittest.TestCase):
         self.assertEqual(owned['config_revision'],effective)
         effects = json.loads((self.app.registry_root/'journal'/result['operation_id']/'effects.json').read_bytes())
         self.assertEqual(effects['target_revision'],effective)
+        self.assertEqual(effects['worker_staged_receipt']['state'],'created')
+        self.assertTrue(effects['worker_staged_receipt']['never_started'])
+        self.assertEqual(effects['worker_final_receipt']['state'],'running')
+        self.assertNotEqual(effects['worker_staged_receipt']['object']['id'],effects['worker_final_receipt']['object']['id'])
         self.assertEqual(self.plan_file.read_bytes(),self.original_plan)
         self.assertEqual((self.target/'config/CONFIGURED.json').read_bytes(),self.original_configured)
         rows = [json.loads(line) for line in self.sql_trace.read_text().splitlines()]
         self.assertTrue(any('192.0.2.10' in row['url'] for row in rows if row['role']=='backend'))
         self.assertTrue(any('192.0.2.20' in row['url'] for row in rows if row['role']=='gateway'))
         self.assertLess(self.trace.index('guac-schema'),self.trace.index('writers-started'))
+        self.assertLess(self.trace.index('guac-schema'),self.trace.index('worker-stage-issued'))
+        self.assertLess(self.trace.index('worker-created'),self.trace.index('writers-started'))
         print(json.dumps({'public_chain':'derived-on','operation_id':result['operation_id'],
                           'effective_revision':effective,'trace':self.trace,'H':self.gate_results}))
 
@@ -251,6 +298,8 @@ class FirstMigrationPublicTests(unittest.TestCase):
         self.assertEqual(self.app.store.current().revision,'prepared')
         self.assertEqual((self.target/'.env').read_bytes(),before)
         self.assertEqual(legacy.file_identity(self.target/'.env'),identity)
+        self.assertEqual(next(iter(self.worker.rows.values()))['State']['Status'],'created')
+        self.assertNotIn('enable',self.new_adapter.calls)
 
     def test_public_double_file_interruption_fresh_resume_uses_same_effective_target(self):
         self.prepare()
@@ -373,7 +422,7 @@ class FirstMigrationPublicTests(unittest.TestCase):
             + 'real=subprocess.Popen\ndef effect(argv,*args,**kwargs):\n if argv[0]=="docker":argv=[docker,*argv[1:]]\n return real(argv,*args,**kwargs)\nsubprocess.Popen=effect\n'
             + 'code=re.findall(r"<<\'PY\'\\n(.*?)\\nPY",original.read_text(),re.S)[-1]\n'
             + 'lock=Path("/run/lock/remote-ops-p2-003-proxmox-refresh-control.lock")\nfd=os.open(lock,os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)\nos.dup2(fd,9)\nfcntl.flock(9,fcntl.LOCK_EX|fcntl.LOCK_NB)\n'
-            + f'sys.argv=[str(original),str(root),str(os.getpid()),str(original),"enable","--reason","ACTIVATION_BEGIN","--parent-fd",sys.argv[1],"--parent-journal",{str(journal_path)!r}]\n'
+            + f'sys.argv=[str(original),str(root),str(os.getppid()),str(original),"enable","--reason","ACTIVATION_BEGIN","--parent-fd",sys.argv[1],"--parent-journal",{str(journal_path)!r}]\n'
             + 'exec(compile(code,str(original),"exec"),{"__name__":"__main__"})\n')
         with HighMutex(DEFAULT_HIGH_LOCK_PATH) as high:
             result=subprocess.run([python,'-I','-B',str(driver),str(high.fd)],

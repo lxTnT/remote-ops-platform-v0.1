@@ -438,6 +438,7 @@ class RuntimeApplication:
             target_adapter_factory=self._target_adapter,
             owner_controller=self.owner_controller,
             migration_resolver=self._resolve_migration_config,
+            migration_validator=self._validate_migration_target,
         )
         self._runtime_ready = True
 
@@ -1586,6 +1587,15 @@ class RuntimeApplication:
         from .legacy import resolve_config
         return resolve_config(self, plan, context, high)
 
+    def _validate_migration_target(self, plan):
+        revision=self.store.read_revision(plan.target_revision)
+        root=_trusted_directory(Path(plan.version_root))
+        self._validate_target_layout(revision,root)
+        material=self.material_verifier(root,expected_source=plan.source_commit)
+        generated=self._material_config_fields(material.version_record,root)
+        if any(revision.values.get(name)!=value for name,value in generated.items()):
+            _fail('CONFIG_GENERATED_MATERIAL_MISMATCH')
+
     def _publish_config_files(self, plan: OperationPlan, phase: str) -> ActionOutcome:
         config_payload = plan.metadata.get("config_plan")
         if not isinstance(config_payload, Mapping):
@@ -1898,6 +1908,15 @@ class RuntimeApplication:
             'compose_identity': self._effect_identity(root / 'docker-compose.yml'),
             'control_observation': control_observation,
         }
+        if plan.metadata.get('profile')=='legacy-migrate':
+            from .legacy import effective_plan
+            context=read_private_json(self.registry_root/'journal'/(plan.operation_id+'.json'))
+            if (effective_plan(context,self.store).as_dict()!=plan.as_dict()
+                    or not isinstance(context.get('worker_staged_receipt'),Mapping)
+                    or not isinstance(context.get('worker_final_receipt'),Mapping)):
+                return ActionOutcome('UNKNOWN','LEGACY_WORKER_RECEIPT_REQUIRED')
+            receipt['worker_staged_receipt']=context['worker_staged_receipt']
+            receipt['worker_final_receipt']=context['worker_final_receipt']
         receipt_raw = canonical_bytes(receipt)
         if receipt_path.exists():
             if read_ordinary(receipt_path, private=True) != receipt_raw:
@@ -1935,6 +1954,16 @@ class RuntimeApplication:
                 if verified.status != 'PASS' or not all(verified.fields.get(key) is True for key in
                         ('source_verified', 'images_verified', 'schema_verified', 'dependencies_verified', 'healthy')):
                     return ActionOutcome('UNKNOWN', 'EFFECT_DEPLOYMENT_DRIFT')
+            if plan.metadata.get('profile')=='legacy-migrate':
+                from .legacy import effective_plan, MigrationRuntime
+                context=read_private_json(self.registry_root/'journal'/(plan.operation_id+'.json'))
+                if (effective_plan(context,self.store).as_dict()!=plan.as_dict()
+                        or receipt.get('worker_staged_receipt')!=context.get('worker_staged_receipt')
+                        or receipt.get('worker_final_receipt')!=context.get('worker_final_receipt')):
+                    return ActionOutcome('UNKNOWN','LEGACY_WORKER_RECEIPT_DRIFT')
+                adapter=self.engine.effect_adapter(plan)
+                external=getattr(adapter,'migration_runtime',None) or MigrationRuntime(adapter,plan,self.registry_root)
+                external.assert_final_worker(receipt['worker_final_receipt'],context['admission_before'])
             return ActionOutcome('PASS', 'EFFECTS_REVERIFIED')
         except (OSError, ReleaseError, ValueError, TypeError):
             return ActionOutcome('UNKNOWN', 'EFFECT_READBACK_UNKNOWN')
