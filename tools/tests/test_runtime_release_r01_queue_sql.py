@@ -92,7 +92,8 @@ class RealQueueSQLConsumerTests(unittest.TestCase):
                     context.update(kind='deploy',status='UNKNOWN',phase='UNKNOWN',migration_phase='OLD_DRAINED',
                         high_lock_path=str(engine.high_lock_path))
                     context['migration_effects']['stop-writers']['intent']=fixture.intent
-                    engine._write_journal(context)
+                    with engine._operation_lock() as high:
+                        engine._write_journal(context)
                     persisted=legacy.read_private_json(engine.journal_dir/(fixture.op+'.json'))
                     runtime.operation_context=persisted
                     def forbidden():raise AssertionError('queue readback replayed native stop/start')
