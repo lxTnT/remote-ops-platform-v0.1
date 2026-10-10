@@ -132,9 +132,9 @@ def save():
 if a[:1]==['stop']:
  import time
  from datetime import datetime,timedelta,timezone
- started=datetime.now(timezone.utc);p['stop_calls'].append(a);writer=a[3]=='60'
+ started=datetime.now(timezone.utc);p['stop_calls'].append(a);writer=a[2]=='60'
  if writer and p['conditional']:time.sleep(61)
- for cid in a[4:]:
+ for cid in a[3:]:
   row=p['rows'][cid];role=row['Config']['Labels']['com.docker.compose.service']
   row['State'].update(Status='exited',Running=False,Pid=0,Paused=False,Restarting=False,
    ExitCode=137 if (not writer or p['conditional'] and role in ('gateway-worker','revoke-worker','sync-worker')) else 0,
@@ -153,7 +153,9 @@ if a[:1]==['exec'] and 'remoteops-conditional-recheck' in a:
  raise SystemExit(0)
 '''.replace('PROTOCOL',repr(str(path)))
         marker="if a[:1]==['compose']:\n";code=code.replace(marker,extension+'\n'+marker)
-        old=" if 'run' in a: out(p['status']); raise SystemExit(0)\n"
+        start=code.index(" if 'run' in a:\n")
+        end=code.index(" out(''); raise SystemExit(0)\n",start)
+        old=code[start:end]
         new=r''' if 'run' in a:
   if '--settle-only' in a: out(json.dumps({'mode':'SETTLED_ONLY','claim_lease_seconds':30}));raise SystemExit(0)
   if a[-1]=='status':out(p['status']);raise SystemExit(0)
