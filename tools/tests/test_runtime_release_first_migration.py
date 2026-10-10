@@ -22,6 +22,12 @@ from test_runtime_release_config import actual_env_text, actual_values, role_sna
 
 
 class BootstrapDispatchTests(unittest.TestCase):
+    def test_ordinary_deploy_retains_required_service_selection(self):
+        out,err=io.StringIO(),io.StringIO()
+        code=main(['--environment','synthetic','deploy','plan','--target-revision','r1',
+                   '--output','/synthetic/plan.json'],stdout=out,stderr=err)
+        self.assertEqual(code,2)
+        self.assertEqual(json.loads(err.getvalue())['code'],'CLI_INPUT_INVALID')
     def test_register_dispatches_before_unavailable_runtime_constructor(self):
         class Factory:
             @classmethod

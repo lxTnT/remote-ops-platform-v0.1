@@ -180,6 +180,9 @@ def main(
     stderr = stderr or sys.stderr
     try:
         args = _parser().parse_args(argv)
+        if (args.family=='deploy' and args.action=='plan'
+                and args.profile=='ordinary' and not args.services):
+            raise _InputError()
         if args.family == "release":
             from .material import prepare_release
 
