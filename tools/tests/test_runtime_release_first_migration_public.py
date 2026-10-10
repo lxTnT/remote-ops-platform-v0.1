@@ -426,8 +426,9 @@ class FirstMigrationPublicTests(unittest.TestCase):
         trace=self.root/'root-child-trace.jsonl'
         child=self.bins/'root-docker-boundary'
         python=str(Path(sys.executable).resolve())
-        child.write_text(f'#!{python}\nimport sys,json\nfrom pathlib import Path\n'
+        child.write_text(f'#!{python}\nimport sys,json,subprocess\nfrom pathlib import Path\n'
             + f'with Path({str(trace)!r}).open("a") as stream:stream.write(json.dumps(sys.argv[1:])+"\\n")\n'
+            + f'if sys.argv[1:2]==["compose"] and ("config" in sys.argv or "version" in sys.argv):\n raise SystemExit(subprocess.run([{os.environ["REMOTEOPS_TEST_COMPOSE"]!r},*sys.argv[1:]]).returncode)\n'
             + 'raise SystemExit(42)\n')
         child.chmod(0o755)
         original=self.target/'scripts/proxmox-refresh-control.sh'

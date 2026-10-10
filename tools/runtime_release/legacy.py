@@ -1133,7 +1133,7 @@ class MigrationRuntime:
         pending=('pending_instance_id','pending_generation','pending_owner_hash',
                  'pending_binding_revision','pending_binding_hash','pending_deadline')
         query=("SELECT enabled,time_block,"
-            "IF(owner_hash IS NULL AND claim_until IS NULL,1,IF(owner_hash REGEXP '^[0-9a-f]{64}$' AND claim_until IS NOT NULL AND claim_until<=UTC_TIMESTAMP(6),1,0)),"
+            "IF(owner_hash IS NULL AND claim_until IS NULL,1,IF(REGEXP_LIKE(owner_hash,'^[0-9a-f]{64}$','c') AND claim_until IS NOT NULL AND claim_until<=UTC_TIMESTAMP(6),1,0)),"
             "IF("+' AND '.join(name+' IS NULL' for name in pending)+",1,0),"
             "IF(circuit_until IS NULL OR circuit_until<=UTC_TIMESTAMP(6),1,0) FROM proxmox_refresh_control WHERE id=1;")
         raw=self.reader.run(['docker','exec',cid,'sh','-c',
