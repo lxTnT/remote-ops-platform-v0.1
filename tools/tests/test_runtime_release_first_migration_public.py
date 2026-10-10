@@ -58,6 +58,7 @@ class FirstMigrationPublicTests(unittest.TestCase):
         self.sample['objects'] = {role: {'id': format(index+1,'064x')} for index, role in enumerate(legacy.MIGRATION_ROLES)}
         self.trace = []
         self.gate_bad = False
+        self.guac_bad = False
         self.location_change = True
         self.hold = None
         self.data_changed = False
@@ -115,7 +116,13 @@ class FirstMigrationPublicTests(unittest.TestCase):
                         'stdout':result.stdout.decode(),'stderr':result.stderr.decode()})
                     gates[role+'_h'] = result.returncode == 0 and (
                         'FE012_21_PREFLIGHT=PASS MODE=SERVICE SCOPE=HOST_SCHEMA ROLE='+role).encode() in result.stdout.splitlines()
-                gates.update(guac_auth=True,guac_schema=True)
+                class GuacReader:
+                    def run(self, argv, *, timeout):
+                        parent.guac_argv.append(argv)
+                        return b'guacamole_synthetic\tchanged\n' if parent.guac_bad else b'guacamole_synthetic\tcolumns\n'
+                fingerprint = legacy.guac_fingerprint(GuacReader(), 'f'*64,
+                                                       parse_env((parent.target/'.env').read_text()))
+                gates.update(guac_auth=True,guac_schema=fingerprint == parent.sample['guac_schema_sha256'])
                 return gates
             def confirm_writers(self, intent):
                 return None if parent.hold == 'start-writers' else {'objects':intent}
@@ -139,6 +146,8 @@ class FirstMigrationPublicTests(unittest.TestCase):
                 parent.app = self
         self.factory = Factory
         self.gate_results = []
+        self.guac_argv = []
+        self.sample['guac_schema_sha256'] = sha256(b'guacamole_synthetic\tcolumns\n')
 
     write_input = RegistrationTests.write_input
     register = RegistrationTests.register
@@ -232,3 +241,83 @@ class FirstMigrationPublicTests(unittest.TestCase):
         self.assertEqual(self.app.store.current().revision,'prepared')
         self.assertEqual((self.target/'.env').read_bytes(),before)
         self.assertEqual(legacy.file_identity(self.target/'.env'),identity)
+
+    def test_public_double_file_interruption_fresh_resume_uses_same_effective_target(self):
+        self.prepare()
+        original_replace = legacy.os.replace
+        def interrupted(source, destination):
+            if Path(destination) == self.target/'docker-compose.yml':
+                raise ReleaseError('TEST_SECOND_FILE_INTERRUPTED')
+            return original_replace(source,destination)
+        # Compose template bytes often remain unchanged when only HOST values
+        # change. Interrupt the durable journal after the new env inode lands;
+        # this exercises the real two-file receipt's partial publication.
+        original_fsync = __import__('runtime_release.core',fromlist=['fsync_directory']).fsync_directory
+        held = {'fired':False}
+        def fail_after_env(directory):
+            if Path(directory) == self.target and not held['fired']:
+                held['fired']=True
+                raise ReleaseError('TEST_ENV_DURABILITY_UNKNOWN')
+            return original_fsync(directory)
+        with patch('runtime_release.core.fsync_directory',side_effect=fail_after_env):
+            pending = self.command('deploy','apply','--plan',str(self.plan_file))
+        self.assertTrue(held['fired'])
+        self.assertEqual(pending['status'],'UNKNOWN')
+        self.assertNotIn('writers-started',self.trace)
+        env_identity = legacy.file_identity(self.target/'.env')
+        resumed = self.command('deploy','resume','--operation-id',pending['operation_id'])
+        self.assertEqual(resumed['status'],'COMPLETE',self.gate_results)
+        self.assertEqual(legacy.file_identity(self.target/'.env'),env_identity)
+        self.assertEqual(self.trace.count('data-recreated'),1)
+        self.assertEqual(self.old_adapter.calls.count('disable'),1)
+
+    def test_public_partial_publication_same_bytes_new_inode_is_rejected(self):
+        self.prepare()
+        original_fsync = __import__('runtime_release.core',fromlist=['fsync_directory']).fsync_directory
+        held = {'fired':False}
+        def fail_after_env(directory):
+            if Path(directory)==self.target and not held['fired']:
+                held['fired']=True
+                raise ReleaseError('TEST_ENV_DURABILITY_UNKNOWN')
+            return original_fsync(directory)
+        with patch('runtime_release.core.fsync_directory',side_effect=fail_after_env):
+            pending = self.command('deploy','apply','--plan',str(self.plan_file))
+        path = self.target/'.env'
+        replacement = self.target/'replacement-private'
+        replacement.write_bytes(path.read_bytes());replacement.chmod(0o600)
+        os.replace(replacement,path)
+        result = self.command('deploy','resume','--operation-id',pending['operation_id'])
+        self.assertEqual(result['status'],'UNKNOWN')
+        self.assertNotIn('writers-started',self.trace)
+        journal = json.loads((self.app.registry_root/'journal'/(pending['operation_id']+'.json')).read_bytes())
+        self.assertEqual(journal['detail'],'LEGACY_DERIVATION_EXTERNAL_DRIFT')
+
+    def test_public_guac_fingerprint_or_data_drift_prevents_writer(self):
+        self.prepare(original_on=False)
+        self.guac_bad = True
+        pending = self.command('deploy','apply','--plan',str(self.plan_file))
+        self.assertEqual(pending['status'],'UNKNOWN')
+        self.assertNotIn('writers-started',self.trace)
+        self.assertTrue(self.guac_argv)
+        self.assertIn('--database='+self.sample['values']['GUACAMOLE_MYSQL_DATABASE'],self.guac_argv[-1])
+        self.guac_bad=False
+        self.data_changed=True
+        still = self.command('deploy','resume','--operation-id',pending['operation_id'])
+        self.assertEqual(still['status'],'UNKNOWN')
+        self.assertNotIn('writers-started',self.trace)
+
+    def test_public_owner_metadata_failure_fresh_resume_does_not_replay_actions(self):
+        self.prepare()
+        from runtime_release import application
+        write = application.atomic_write
+        def fail_owner(path,*args,**kwargs):
+            if Path(path)==self.app.registry_root/'owner/current.json':
+                raise ReleaseError('TEST_OWNER_PUBLICATION_UNKNOWN')
+            return write(path,*args,**kwargs)
+        with patch('runtime_release.application.atomic_write',side_effect=fail_owner):
+            pending=self.command('deploy','apply','--plan',str(self.plan_file))
+        self.assertEqual(pending['status'],'UNKNOWN')
+        counts=(self.old_adapter.calls.count('disable'),self.old_adapter.calls.count('up'),self.new_adapter.calls.count('enable'))
+        resumed=self.command('deploy','resume','--operation-id',pending['operation_id'])
+        self.assertEqual(resumed['status'],'COMPLETE',self.gate_results)
+        self.assertEqual((self.old_adapter.calls.count('disable'),self.old_adapter.calls.count('up'),self.new_adapter.calls.count('enable')),counts)
