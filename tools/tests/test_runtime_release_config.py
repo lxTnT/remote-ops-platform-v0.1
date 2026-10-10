@@ -381,6 +381,12 @@ class ConfigTests(unittest.TestCase):
                 role_values=roles,
             )
 
+    def test_typed_secret_references_reject_duplicate_sources(self) -> None:
+        value = role_snapshots()["api"].to_mapping()
+        value["secret_refs"] = ["app_db_password", "app_db_password"]
+        with self.assertRaisesRegex(ReleaseError, "SECRET_REFERENCE_INVALID"):
+            RoleSnapshot.from_mapping("api", value)
+
     def test_controlled_capability_uses_validated_resolver(self) -> None:
         draft = import_actual(
             actual_env_text(),
@@ -572,6 +578,19 @@ class ConfigTests(unittest.TestCase):
             capability_resolver=Resolver(value=False),
         )
         self.assertEqual(result.role_values["api"].database_client.database, "app_actual")
+        services["api"]["secrets"] = [
+            {"source": "app_db_password", "target": "unauthorized-target"},
+            "app_db_password",
+            "app_gateway_key",
+        ]
+        with self.assertRaisesRegex(ReleaseError, "CONFIG_ROLE_REFERENCE_UNEXPRESSED"):
+            build_compose_render(
+                "services: {}\n",
+                draft,
+                renderer=FakeComposeAdapter(rendered),
+                capability_resolver=Resolver(value=False),
+            )
+        services["api"]["secrets"] = ["app_db_password", "app_gateway_key"]
         services["api"]["secrets"].append("api_tls_cert")
         with self.assertRaisesRegex(ReleaseError, "CONFIG_ROLE_REFERENCE_UNEXPRESSED"):
             build_compose_render(

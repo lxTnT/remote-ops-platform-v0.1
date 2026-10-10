@@ -157,6 +157,7 @@ class PublicProductionChainTests(unittest.TestCase):
         self.assertTrue(observation.value)
         self.command('pve', 'disable')
         self.assertEqual(parse_env((self.target / '.env').read_text())[CONTROLLED_CAPABILITY_KEY], 'true')
+        owned_capability = parse_env((self.target / '.env').read_text())[CONTROLLED_CAPABILITY_KEY]
         self.assertFalse(self.adapter.db_enabled)
         self.app.owner_controller.fail_publication = True
         pending = self.command('pve', 'restore-off')
@@ -166,7 +167,11 @@ class PublicProductionChainTests(unittest.TestCase):
         resumed = self.command('deploy', 'resume', '--operation-id', pending['operation_id'])
         self.assertEqual(resumed['status'], 'COMMITTED')
         self.assertEqual((self.adapter.calls.count('disable'), self.adapter.calls.count('enable')), counts)
-        self.assertEqual(parse_env((self.target / '.env').read_text())[CONTROLLED_CAPABILITY_KEY], 'false')
+        # R1 restore-off keeps the verified owned capability (true here),
+        # while DB admission and the worker remain OFF.
+        self.assertEqual(parse_env((self.target / '.env').read_text())[CONTROLLED_CAPABILITY_KEY], owned_capability)
+        self.assertFalse(self.adapter.db_enabled)
+        self.assertEqual(self.adapter.worker_state, 'STOPPED')
 
     def test_public_control_metadata_resume_rejects_external_bytes(self):
         self.deploy()

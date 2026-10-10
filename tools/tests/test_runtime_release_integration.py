@@ -77,7 +77,7 @@ class FakeRenderer:
                     volume['source'] = os.path.normpath(os.path.join(project_directory, volume['source']))
             if snapshot.secret_refs:
                 service["secrets"] = [
-                    {'source': item.compose_name, 'target': item.target} for item in snapshot.secret_refs
+                    {'source': item.compose_name, 'target': item.target or item.compose_name} for item in snapshot.secret_refs
                 ]
                 for item in snapshot.secret_refs:
                     source = env[item.source_key]

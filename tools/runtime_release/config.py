@@ -1326,6 +1326,8 @@ class RoleSnapshot:
         secret_refs = tuple(
             SecretReference.from_value(role, item) for item in raw_secrets
         )
+        if len({item.compose_name for item in secret_refs}) != len(secret_refs):
+            raise _error("SECRET_REFERENCE_INVALID")
         raw_allowed = value.get("allowed_secrets")
         if raw_allowed is None:
             raw_allowed = tuple(
@@ -1496,6 +1498,8 @@ def synthetic_role_snapshots_from_compose(
             SecretReference.from_value(role, item)
             for item in _iter_secret_names_with_specs(service.get("secrets", []))
         )
+        if len({item.compose_name for item in secret_refs}) != len(secret_refs):
+            raise _error("SECRET_REFERENCE_INVALID")
         raw_command = service.get("command")
         command = (
             tuple(raw_command)
@@ -2012,10 +2016,10 @@ def _validate_role_render_projection(
             raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
         if snapshot.image is not None and service.get("image") != snapshot.image:
             raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
-        service_secrets = {
-            source: target
-            for source, target in _iter_secret_specs(service.get("secrets", []))
-        }
+        secret_specs = tuple(_iter_secret_specs(service.get("secrets", [])))
+        if len({source for source, _target in secret_specs}) != len(secret_specs):
+            raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+        service_secrets = dict(secret_specs)
         expected_secrets = {item.compose_name for item in snapshot.secret_refs}
         if set(service_secrets) != expected_secrets:
             raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")

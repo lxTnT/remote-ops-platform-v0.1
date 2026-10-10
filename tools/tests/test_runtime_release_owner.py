@@ -311,17 +311,18 @@ class OwnerControllerTests(unittest.TestCase):
             control_path = root / "control.lock"
             operation_id = "11111111-1111-1111-1111-111111111111"
             adapter = ChildAdapter()
-            low_intervals: list[bool] = []
+            phase = "restore"
+            low_intervals: list[str] = []
 
             @contextmanager
             def control_factory(parent):
                 with parent.control(control_path) as low:
                     adapter.low_active = True
-                    low_intervals.append(True)
+                    low_intervals.append(f"{phase}:enter")
                     try:
                         yield low
                     finally:
-                        low_intervals.append(False)
+                        low_intervals.append(f"{phase}:exit")
                         adapter.low_active = False
 
             state = self._state(True, False, False)
@@ -355,6 +356,7 @@ class OwnerControllerTests(unittest.TestCase):
             self.assertEqual(persisted["source_manifest_sha256"], "b" * 64)
             counts = (adapter.calls.count("disable"), adapter.calls.count("enable"))
 
+            phase = "missing-proof-rejection"
             missing_proof_controller = OwnerController(
                 adapter=adapter,
                 journal_dir=root / "journal",
@@ -367,6 +369,7 @@ class OwnerControllerTests(unittest.TestCase):
                 ):
                     missing_proof_controller.resume(operation_id, parent_lock=high)
 
+            phase = "fresh-finalization"
             second_controller = OwnerController(
                 adapter=adapter,
                 journal_dir=root / "journal",
@@ -381,7 +384,17 @@ class OwnerControllerTests(unittest.TestCase):
                 (adapter.calls.count("disable"), adapter.calls.count("enable")),
                 counts,
             )
-            self.assertEqual(low_intervals, [True, False, True, False])
+            self.assertEqual(
+                low_intervals,
+                [
+                    "restore:enter",
+                    "restore:exit",
+                    "missing-proof-rejection:enter",
+                    "missing-proof-rejection:exit",
+                    "fresh-finalization:enter",
+                    "fresh-finalization:exit",
+                ],
+            )
             self.assertTrue((root / "owner" / "current.json").exists())
 
     @unittest.skipUnless(
