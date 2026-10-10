@@ -238,7 +238,7 @@ class FullDefaultCompatibilityLinuxTests(unittest.TestCase):
                 self.assertEqual(main(args, stdout=out, stderr=err), 1)
             registry = facts['registry'] / 'synthetic'
             self.assertFalse(CurrentConfigStore(registry, environment='synthetic').pointer_path.exists())
-            with self.assertRaisesRegex(ReleaseError, 'OPERATION_PENDING'):
+            with self.assertRaisesRegex(ReleaseError, 'LEGACY_REGISTRATION_PENDING'):
                 RuntimeApplication(facts['registry'], 'synthetic')
             compose = facts['runtime_root'] / 'docker-compose.yml'
             raw, metadata = compose.read_bytes(), compose.stat()
@@ -263,6 +263,68 @@ class FullDefaultCompatibilityLinuxTests(unittest.TestCase):
             with self.subTest(failure=failure):
                 default_actual.FullDefaultReaderLinuxTests()._run_full(
                     compatibility_structure=True, failure=failure)
+
+    def test_registered_baseline_real_target_import_prepare_and_migration_admit(self):
+        import test_runtime_release_default_actual as default_actual
+        default_actual.FullDefaultReaderLinuxTests()._run_full(
+            compatibility_structure=True, continuation=self._target_admit)
+
+    def _target_admit(self, facts):
+        import uuid
+        from types import SimpleNamespace
+        import test_runtime_release_material as materials
+        from runtime_release.application import RuntimeApplication
+        from runtime_release.material import prepare_release
+        from runtime_release.config import SubprocessComposeRenderer, validate_rendered_runtime_secrets
+        from runtime_release.core import canonical_bytes, sha256
+        from runtime_release.legacy import MigrationRuntime, LEGACY_SOURCE
+        material = materials.MaterialTests()
+        material.setUp()
+        self.addCleanup(material.doCleanups)
+        target = material.root / 'target'
+        prepare_release(material.native, output_root=target, source_commit=materials.SOURCE,
+                        version='v0.11.0-rc.3', source_root=material.source_root,
+                        change_notes='Synthetic compatibility source gate.\n')
+        registry = facts['registry'] / 'synthetic'
+        record = json.loads((registry / 'legacy-acceptance.json').read_bytes())
+        snapshot = facts['root'] / 'actual-snapshot.json'
+        snapshot.write_bytes(canonical_bytes({'environment':'synthetic',
+            'source':{'version_root':str(facts['package']), 'source_commit':LEGACY_SOURCE,
+                      'material_digest':record['manifest_sha256']},
+            'values':facts['sample']['values'], 'role_values':facts['sample']['role_values']}))
+        snapshot.chmod(0o600)
+        renderer = SubprocessComposeRenderer(os.environ['REMOTEOPS_TEST_COMPOSE'])
+        app = RuntimeApplication(facts['registry'], 'synthetic', target, renderer=renderer)
+        app.config_import(snapshot=snapshot, revision='compat-target')
+        revision = app.store.read_revision('compat-target')
+        for role in PreflightModeImportTests.roles:
+            self.assertEqual(revision.role_values[role].environment['FE012_21_PREFLIGHT_MODE'], 'SERVICE')
+        self.assertNotEqual(revision.values['GUACAMOLE_ENTRYPOINT_HOST_PATH'],
+                            facts['sample']['values']['GUACAMOLE_ENTRYPOINT_HOST_PATH'])
+        self.assertEqual(Path(facts['sample']['values']['GUACAMOLE_ENTRYPOINT_HOST_PATH']).read_bytes(),
+                         Path(revision.values['GUACAMOLE_ENTRYPOINT_HOST_PATH']).read_bytes())
+        app.config_prepare(target_revision='compat-target')
+        adapter, project = app._build_adapter()
+        operation = str(uuid.uuid4())
+        plan = SimpleNamespace(operation_id=operation, environment='synthetic', project=project,
+            source_commit=materials.SOURCE, version_root=str(target), metadata={
+                'previous_version_root':str(facts['package']), 'previous_source_commit':LEGACY_SOURCE,
+                'target_env_sha256':sha256((target/'.env').read_bytes()),
+                'target_compose_sha256':sha256((target/'docker-compose.yml').read_bytes())})
+        window = {**facts['payload']['window'], 'operation_id':operation,
+                  'target_source_commit':plan.source_commit, 'target_version_root':plan.version_root}
+        window_path = registry / 'legacy-maintenance-window.json'
+        window_path.write_bytes(canonical_bytes(window));window_path.chmod(0o600)
+        protocol = json.loads(facts['protocol_path'].read_bytes())
+        for item in json.loads((target/'offline-images/MANIFEST.json').read_bytes()):
+            protocol['images'][item['image']] = {'Id':item['image_id'], 'Config':{
+                'Entrypoint':None, 'Cmd':['synthetic-target'], 'Env':[], 'Labels':{}}}
+        facts['protocol_path'].write_bytes(canonical_bytes(protocol))
+        runtime = MigrationRuntime(adapter, plan, registry)
+        admitted = runtime.admit(plan)
+        self.assertEqual(set(admitted['objects']), set(facts['sample']['objects']))
+        self.assertEqual(set(admitted['databases']), {'app-mysql', 'gateway-db'})
+        validate_rendered_runtime_secrets(runtime.rendered())
 
 
 if __name__ == '__main__':

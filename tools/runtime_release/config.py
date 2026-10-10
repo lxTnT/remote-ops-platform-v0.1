@@ -1,7 +1,7 @@
 """Typed configuration, render and revision primitives for GOV-V2-02.
 
-The module owns the configuration seam only.  It does not read a real
-environment, talk to Docker/MySQL, or perform a control action.  Callers hand
+The module owns the configuration seam and bounded runtime Secret checks.
+It does not sample an environment, talk to Docker/MySQL, or perform a control action. Callers hand
 it an actual snapshot and, when Compose readback is needed, an adapter.  That
 keeps the behaviour useful in a local fixture while leaving the real process
 and capability seams to the parent and operations workers.

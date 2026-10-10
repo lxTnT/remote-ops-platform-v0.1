@@ -583,6 +583,8 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                     and actual_rendered["services"][role].get("command") is None
                 ]
                 self.assertEqual(set(null_inherit_roles), {'frontend', 'guacd'})
+                self.assertEqual(sum(service.get('entrypoint') is None for role, service
+                    in actual_rendered['services'].items() if role in RUNTIME_ROLE_NAMES), 11)
                 guacamole_service = actual_rendered["services"]["guacamole"]
                 self.assertEqual(
                     guacamole_service.get("entrypoint"),
@@ -687,7 +689,8 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                 if failure == "missing":
                     approval_path.unlink()
                 elif failure == "source_changed":
-                    with (actual_root / ".env").open("ab") as stream:
+                    source_env = (source_roots['app-group5'] if compatibility_structure else actual_root) / '.env'
+                    with source_env.open("ab") as stream:
                         stream.write(b"APP_ACTUAL_DRIFT=true\n")
                 elif failure == "stale":
                     approval = json.loads(approval_path.read_bytes())
@@ -1002,9 +1005,10 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             " raise SystemExit(0)\n"
             "if a[:1]==['inspect']:\n out(json.dumps([p['rows'][a[1]]])); raise SystemExit(0)\n"
             "if a[:2]==['network','inspect']:\n out(json.dumps([p['networks'][a[2]]])); raise SystemExit(0)\n"
+            "if a[:2]==['volume','inspect']:\n out(json.dumps([{'Name':a[2]}])); raise SystemExit(0)\n"
             "if a[:1]==['exec']:\n"
             " if 'id' in a and '-u' in a: out('0'); raise SystemExit(0)\n"
-            " if any('exec mysql' in value for value in a): out(p['guac']); raise SystemExit(0)\n"
+            " if any('exec mysql' in value for value in a): out('synthetic\\tserver-uuid\\n1\\n' if any('SELECT DATABASE()' in value for value in a) else p['guac']); raise SystemExit(0)\n"
             " out(''); raise SystemExit(0)\n"
             "if a[:1]==['stop']:\n"
             " for cid in a[1:]:\n"
