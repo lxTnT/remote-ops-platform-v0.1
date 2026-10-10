@@ -2,8 +2,11 @@ import hashlib
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
+import tarfile
 import unittest
 import zipfile
 from pathlib import Path
@@ -12,7 +15,15 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
 from runtime_release.layout import LayoutError, resolve_layout
-from runtime_release.material import ReleaseError, prepare_release, verify_release
+from runtime_release.material import (
+    ReleaseError,
+    _archive_modes_and_files,
+    _resolve_source_context,
+    _source_tree_digest,
+    _verify_source_binding,
+    prepare_release,
+    verify_release,
+)
 
 
 SOURCE = "a" * 40
@@ -77,8 +88,24 @@ class MaterialTests(unittest.TestCase):
             source_entries.append((Path("deploy/p2-003") / name, self.source_root / "deploy/p2-003" / name))
         source_manifest = []
         for relative, path in sorted(source_entries):
-            source_manifest.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {relative.as_posix()}")
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            source_manifest.append(f"{digest}  {relative.as_posix()}")
         (self.source_root / "SOURCE-MANIFEST-SHA256.txt").write_bytes(("\n".join(source_manifest) + "\n").encode("ascii"))
+        self.source_archive = self.root / "source.tar"
+        source_modes = {relative.as_posix(): 0o644 for relative, _path in source_entries}
+        with tarfile.open(self.source_archive, "w:") as archive:
+            for relative, path in source_entries:
+                payload = path.read_bytes()
+                info = tarfile.TarInfo(relative.as_posix())
+                info.mode = 0o644
+                info.size = len(payload)
+                archive.addfile(info, io.BytesIO(payload))
+        self.source_digest = _source_tree_digest(
+            self.source_root,
+            tuple(sorted(source_modes)),
+            source_modes,
+        )
+        self.archive_digest = hashlib.sha256(self.source_archive.read_bytes()).hexdigest()
         self.native = self.root / "native"
         self.native.mkdir()
         rows = []
@@ -117,7 +144,7 @@ class MaterialTests(unittest.TestCase):
             "input_digest": "b" * 64,
             "output_directory": str(self.native),
             "phase_results": {
-                "SOURCE": {"state": "COMPLETE", "source": {"source_digest": "c" * 64, "archive_digest": "d" * 64}},
+                "SOURCE": {"state": "COMPLETE", "source": {"context": str(self.source_root), "archive": str(self.source_archive), "source_digest": self.source_digest, "archive_digest": self.archive_digest}},
                 **{key: {"state": "COMPLETE"}
                 for key in ("JAR", "IMAGES", "EXPORT_VALIDATE", "PUBLISH")
                 },
@@ -190,7 +217,7 @@ class MaterialTests(unittest.TestCase):
     def test_source_marker_unchanged_but_consumed_bytes_changed_is_rejected(self):
         path = self.source_root / "deploy/p2-003/scripts/ubuntu-validate.sh"
         path.write_bytes(b"#!/bin/sh\nchanged\n")
-        with self.assertRaisesRegex(ReleaseError, "SOURCE_MANIFEST_SET_MISMATCH"):
+        with self.assertRaisesRegex(ReleaseError, "SOURCE_TREE_RECEIPT_MISMATCH"):
             prepare_release(self.native, output_root=self.root / "source-bytes-mismatch", source_commit=SOURCE,
                             version="v2.0.0-rc.1", source_root=self.source_root,
                             change_notes="notes\n")
@@ -214,7 +241,7 @@ class MaterialTests(unittest.TestCase):
                 line = f"{hashlib.sha256(changed.read_bytes()).hexdigest()}  deploy/p2-003/scripts/ubuntu-validate.sh"
             rows.append(line)
         manifest_path.write_bytes(("\n".join(rows) + "\n").encode("ascii"))
-        with self.assertRaisesRegex(ReleaseError, "MATERIAL_CRLF"):
+        with self.assertRaisesRegex(ReleaseError, "SOURCE_TREE_RECEIPT_MISMATCH"):
             prepare_release(self.native, output_root=self.root / "crlf", source_commit=SOURCE,
                             version="v2.0.0-rc.1", source_root=self.source_root,
                             change_notes="notes\n")
@@ -249,6 +276,209 @@ class MaterialTests(unittest.TestCase):
         (target / "scripts" / "extra.sh").write_bytes(b"#!/bin/sh\n")
         with self.assertRaisesRegex(ReleaseError, "MANIFEST_EXTRA_FILE"):
             verify_release(target, expected_source=SOURCE, expected_version="v2.0.0-rc.1")
+
+    def test_archive_parser_accepts_git_directories_and_tracks_only_files(self):
+        archive_path = self.root / "directories.tar"
+        with tarfile.open(archive_path, "w:") as archive:
+            directory = tarfile.TarInfo("deploy/")
+            directory.type = tarfile.DIRTYPE
+            directory.mode = 0o755
+            archive.addfile(directory)
+            nested = tarfile.TarInfo("deploy/scripts/")
+            nested.type = tarfile.DIRTYPE
+            nested.mode = 0o755
+            archive.addfile(nested)
+            payload = b"#!/bin/sh\nexit 0\n"
+            script = tarfile.TarInfo("deploy/scripts/check.sh")
+            script.mode = 0o755
+            script.size = len(payload)
+            archive.addfile(script, io.BytesIO(payload))
+        modes, tracked = _archive_modes_and_files(archive_path)
+        self.assertEqual(modes, {"deploy/scripts/check.sh": 0o755})
+        self.assertEqual(tracked, ("deploy/scripts/check.sh",))
+
+    def test_archive_parser_rejects_duplicate_conflict_and_symlink_parent(self):
+        duplicate = self.root / "duplicate.tar"
+        with tarfile.open(duplicate, "w:") as archive:
+            for _ in range(2):
+                directory = tarfile.TarInfo("deploy/")
+                directory.type = tarfile.DIRTYPE
+                directory.mode = 0o755
+                archive.addfile(directory)
+        with self.assertRaisesRegex(ReleaseError, "SOURCE_ARCHIVE_DUPLICATE"):
+            _archive_modes_and_files(duplicate)
+
+        conflict = self.root / "conflict.tar"
+        with tarfile.open(conflict, "w:") as archive:
+            payload = b"file\n"
+            parent = tarfile.TarInfo("deploy")
+            parent.mode = 0o644
+            parent.size = len(payload)
+            archive.addfile(parent, io.BytesIO(payload))
+            child = tarfile.TarInfo("deploy/check.sh")
+            child.mode = 0o755
+            child.size = len(payload)
+            archive.addfile(child, io.BytesIO(payload))
+        with self.assertRaisesRegex(ReleaseError, "SOURCE_ARCHIVE_UNSAFE"):
+            _archive_modes_and_files(conflict)
+
+        symlink_parent = self.root / "symlink-parent.tar"
+        with tarfile.open(symlink_parent, "w:") as archive:
+            link = tarfile.TarInfo("deploy")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "outside"
+            archive.addfile(link)
+            payload = b"file\n"
+            child = tarfile.TarInfo("deploy/check.sh")
+            child.mode = 0o755
+            child.size = len(payload)
+            archive.addfile(child, io.BytesIO(payload))
+        with self.assertRaisesRegex(ReleaseError, "SOURCE_ARCHIVE_UNSAFE"):
+            _archive_modes_and_files(symlink_parent)
+
+    @unittest.skipUnless(shutil.which("git"), "git is required for the archive binding regression")
+    def test_archive_parser_consumes_real_git_archive_directories(self):
+        archive_path = self.root / "real-git.tar"
+        repository = Path(__file__).parents[2]
+        subprocess.run(
+            ["git", "-C", str(repository), "archive", "--format=tar", f"--output={archive_path}", "HEAD"],
+            check=True,
+            capture_output=True,
+        )
+        with tarfile.open(archive_path, "r:") as stream:
+            self.assertTrue(any(member.isdir() for member in stream.getmembers()))
+        modes, tracked = _archive_modes_and_files(archive_path)
+        self.assertTrue(tracked)
+        self.assertEqual(set(modes), set(tracked))
+        context = self.root / "real-git-context"
+        context.mkdir()
+        with tarfile.open(archive_path, "r:") as stream:
+            for member in stream.getmembers():
+                relative = member.name.rstrip("/")
+                if not relative:
+                    continue
+                target = context.joinpath(*relative.split("/"))
+                if member.isdir():
+                    target.mkdir(mode=0o755, parents=True, exist_ok=True)
+                    target.chmod(0o755)
+                    continue
+                target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                source = stream.extractfile(member)
+                self.assertIsNotNone(source)
+                target.write_bytes(source.read())
+                target.chmod(modes[relative])
+        digest = _source_tree_digest(context, tracked, modes)
+        self.assertRegex(digest, r"^[0-9a-f]{64}$")
+
+    def test_source_context_accepts_frozen_source_root_and_nested_context(self):
+        frozen_root = self.root / "frozen"
+        context = frozen_root / "context"
+        context.mkdir(parents=True)
+        receipt = {"context": str(context)}
+        self.assertEqual(_resolve_source_context(frozen_root, receipt), context)
+        self.assertEqual(_resolve_source_context(context, receipt), context)
+        outside = self.root / "outside"
+        outside.mkdir()
+        with self.assertRaisesRegex(ReleaseError, "SOURCE_CONTEXT_MISMATCH"):
+            _resolve_source_context(frozen_root, {"context": str(outside)})
+
+    def test_nested_source_context_drives_material_static_and_schema_inputs(self):
+        frozen_root = self.root / "frozen"
+        context = frozen_root / "context"
+        shutil.copytree(self.source_root, context)
+        record = json.loads((self.native / "result.json").read_text(encoding="utf-8"))
+        record["phase_results"]["SOURCE"]["source"]["context"] = str(context)
+        (self.native / "result.json").write_bytes(json.dumps(record).encode("utf-8"))
+        output = self.root / "releases" / "nested-context"
+        with patch("runtime_release.material.fsync_directory"):
+            result = prepare_release(
+                self.native,
+                output_root=output,
+                source_commit=SOURCE,
+                version="v2.0.0-rc.1",
+                source_root=frozen_root,
+                change_notes="nested context\n",
+            )
+        self.assertEqual(result.status, "MATERIAL_READY")
+        self.assertTrue((output / "scripts" / "ubuntu-validate.sh").is_file())
+        self.assertTrue((output / "scripts" / "runtime_release" / "material.py").is_file())
+
+    def _git_source_fixture(self):
+        repository = self.root / "git-source"
+        for relative, payload in {
+            "deploy/p2-003/scripts/ubuntu-validate.sh": b"#!/bin/sh\nexit 0\n",
+            "deploy/p2-003/nginx/site.conf.template": b"server {}\n",
+            "deploy/p2-003/docker-compose.yml": b"services: {}\n",
+            "deploy/p2-003/.env.example": b"EXAMPLE=value\n",
+            "deploy/p2-003/Dockerfile.app": b"FROM scratch\n",
+            "deploy/p2-003/Dockerfile.gateway": b"FROM scratch\n",
+            "tools/runtime_release/material.py": b"# material\n",
+            "backend/alembic/versions/001_backend.py": b'revision = "backend-head"\ndown_revision = None\n',
+            "gateway/alembic/versions/001_gateway.py": b'revision = "gateway-head"\ndown_revision = None\n',
+        }.items():
+            path = repository / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload)
+        subprocess.run(["git", "init", "-q"], cwd=repository, check=True, capture_output=True)
+        subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=repository, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repository, check=True)
+        subprocess.run(["git", "config", "user.name", "Runtime Release Test"], cwd=repository, check=True)
+        subprocess.run(["git", "add", "."], cwd=repository, check=True)
+        subprocess.run(["git", "commit", "-qm", "source fixture"], cwd=repository, check=True)
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=repository, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        archive_path = self.root / "git-source.tar"
+        subprocess.run(
+            ["git", "archive", "--format=tar", f"--output={archive_path}", commit],
+            cwd=repository,
+            check=True,
+            capture_output=True,
+        )
+        modes, tracked = _archive_modes_and_files(archive_path)
+        context = self.root / "git-source-context"
+        context.mkdir()
+        with tarfile.open(archive_path, "r:") as stream:
+            for member in stream.getmembers():
+                relative = member.name.rstrip("/")
+                if not relative:
+                    continue
+                target = context.joinpath(*relative.split("/"))
+                if member.isdir():
+                    target.mkdir(mode=0o755, parents=True, exist_ok=True)
+                    target.chmod(0o755)
+                    continue
+                target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                source = stream.extractfile(member)
+                self.assertIsNotNone(source)
+                target.write_bytes(source.read())
+                target.chmod(modes[relative])
+        source_digest = _source_tree_digest(context, tracked, modes)
+        archive_digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+        return repository, commit, source_digest, archive_digest
+
+    @unittest.skipUnless(shutil.which("git"), "git is required for the archive binding regression")
+    def test_git_archive_binds_clean_worktree_consumed_bytes(self):
+        repository, commit, source_digest, archive_digest = self._git_source_fixture()
+        manifest_digest = _verify_source_binding(repository, commit, source_digest, archive_digest, {})
+        self.assertRegex(manifest_digest, r"^[0-9a-f]{64}$")
+
+    @unittest.skipUnless(shutil.which("git"), "git is required for the archive binding regression")
+    def test_git_clean_status_cannot_hide_consumed_byte_change(self):
+        repository, commit, source_digest, archive_digest = self._git_source_fixture()
+        changed = repository / "deploy/p2-003/scripts/ubuntu-validate.sh"
+        changed.write_bytes(b"#!/bin/sh\nsmuggled\n")
+        real_run = subprocess.run
+
+        def hide_worktree_change(command, *args, **kwargs):
+            command_parts = [str(value) for value in command]
+            if command_parts[:4] == ["git", "-C", str(repository), "status"]:
+                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+            return real_run(command, *args, **kwargs)
+
+        with patch("runtime_release.material.subprocess.run", side_effect=hide_worktree_change):
+            with self.assertRaisesRegex(ReleaseError, "SOURCE_TREE_RECEIPT_MISMATCH"):
+                _verify_source_binding(repository, commit, source_digest, archive_digest, {})
 
 
 if __name__ == "__main__":

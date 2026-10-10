@@ -34,7 +34,12 @@ _ASSIGNMENT = re.compile(
     rb"^(?P<prefix>[ \t]*(?:export[ \t]+)?APP_PROXMOX_BACKGROUND_REFRESH_ENABLED[ \t]*=[ \t]*)(?P<value>true|false|'true'|'false'|\"true\"|\"false\")(?P<tail>[ \t]*(?:#.*)?(?:\r\n|\n)?)$"
 )
 _VALID_FINAL_STATES = {"preserve", "off"}
-_VALID_PRODUCERS = {"initial_import", "config_apply", "control_complete", "owner_restore"}
+_VALID_PRODUCERS = {
+    "initial_import",
+    "config_apply",
+    "control_complete",
+    "owner_restore",
+}
 
 
 def _digest(raw: bytes) -> str:
@@ -91,7 +96,11 @@ def _read_file(path: Path) -> tuple[bytes, os.stat_result]:
     except OSError as exc:
         _raise("CONTROL_ENV_CHANGED", "controlled environment file is unavailable")
         raise AssertionError from exc
-    if not stat.S_ISREG(item.st_mode) or stat.S_ISLNK(item.st_mode) or item.st_nlink != 1:
+    if (
+        not stat.S_ISREG(item.st_mode)
+        or stat.S_ISLNK(item.st_mode)
+        or item.st_nlink != 1
+    ):
         _raise("CONTROL_ENV_CHANGED", "controlled environment file is not regular")
     if os.name == "posix" and stat.S_IMODE(item.st_mode) & 0o077:
         _raise("CONTROL_ENV_CHANGED", "controlled environment file is not private")
@@ -107,11 +116,15 @@ def _read_file(path: Path) -> tuple[bytes, os.stat_result]:
         after.st_size,
         after.st_mtime_ns,
     ):
-        _raise("CONTROL_ENV_CHANGED", "controlled environment file changed while reading")
+        _raise(
+            "CONTROL_ENV_CHANGED", "controlled environment file changed while reading"
+        )
     return raw, after
 
 
-def _atomic_file_write(path: Path, raw: bytes, source: os.stat_result, *, expected: bytes) -> None:
+def _atomic_file_write(
+    path: Path, raw: bytes, source: os.stat_result, *, expected: bytes
+) -> None:
     _core_atomic_write(
         path,
         raw,
@@ -162,7 +175,10 @@ class OwnedCapabilitySnapshot:
             or type(accepted) is not bool
             or type(owner_uid) is not int
         ):
-            _raise("CONTROL_BASELINE_INVALID", "owned snapshot provenance types are invalid")
+            _raise(
+                "CONTROL_BASELINE_INVALID",
+                "owned snapshot provenance types are invalid",
+            )
         return cls(
             key=key,
             value=current_value,
@@ -264,7 +280,9 @@ def _outcome(value: ActionOutcome | Mapping[str, Any] | None) -> ActionOutcome:
     if isinstance(value, ActionOutcome):
         return value
     status = str(value.get("status", value.get("result", "UNKNOWN"))).upper()
-    return ActionOutcome(status, str(value.get("code", "")), str(value.get("detail", "")))
+    return ActionOutcome(
+        status, str(value.get("code", "")), str(value.get("detail", ""))
+    )
 
 
 class FakeControlAdapter:
@@ -374,10 +392,14 @@ class OwnerController:
         return self.snapshot_loader(path)
 
     def adopt(self, _state: CapabilityState | Mapping[str, Any]) -> OwnerResult:
-        _raise("CONTROL_FIELD_ADOPT_UNSUPPORTED", "controlled capability cannot be adopted")
+        _raise(
+            "CONTROL_FIELD_ADOPT_UNSUPPORTED", "controlled capability cannot be adopted"
+        )
         raise AssertionError
 
-    def restore_preserve(self, state: CapabilityState | Mapping[str, Any]) -> OwnerResult:
+    def restore_preserve(
+        self, state: CapabilityState | Mapping[str, Any]
+    ) -> OwnerResult:
         return self.restore(state, final_state="preserve")
 
     def restore_off(self, state: CapabilityState | Mapping[str, Any]) -> OwnerResult:
@@ -434,7 +456,10 @@ class OwnerController:
             return self._result(context, observed)
         if context.status == "COMMITTED":
             return self._result(context, observed)
-        _raise("CONTROL_OPERATION_IN_PROGRESS", "owner operation cannot be resumed from its active process")
+        _raise(
+            "CONTROL_OPERATION_IN_PROGRESS",
+            "owner operation cannot be resumed from its active process",
+        )
         raise AssertionError
 
     def status(self, operation_id: str) -> OwnerResult:
@@ -443,7 +468,9 @@ class OwnerController:
             _raise("CONTROL_OPERATION_NOT_FOUND", "owner operation is not known")
         return self._result(context, _observation(self.adapter.observe()))
 
-    def _coerce_state(self, value: CapabilityState | Mapping[str, Any]) -> CapabilityState:
+    def _coerce_state(
+        self, value: CapabilityState | Mapping[str, Any]
+    ) -> CapabilityState:
         if isinstance(value, CapabilityState):
             return value
         payload = dict(value)
@@ -471,16 +498,31 @@ class OwnerController:
     ) -> _OperationContext:
         self._validate_state(state)
         if state.inflight is not False:
-            _raise("CONTROL_OPERATION_IN_PROGRESS", "an original control operation is still inflight")
+            _raise(
+                "CONTROL_OPERATION_IN_PROGRESS",
+                "an original control operation is still inflight",
+            )
         initial = _observation(self.adapter.observe())
-        if initial.inflight is not False or initial.db_enabled is None or initial.admission is None:
+        if (
+            initial.inflight is not False
+            or initial.db_enabled is None
+            or initial.admission is None
+        ):
             _raise("CONTROL_STATE_UNKNOWN", "database or admission state is unknown")
         if initial.worker_state in {None, "UNKNOWN"}:
             _raise("CONTROL_WORKER_IDENTITY_UNKNOWN", "worker identity is unknown")
         baseline = state.baseline.value
         _current_index, _current_line, current = _parse_capability(state.current_env)
-        if baseline is False and current is True and initial.db_enabled is True and final_state == "preserve":
-            _raise("CONTROL_BASELINE_CONFLICT", "preserve cannot reconcile false baseline with live ON state")
+        if (
+            baseline is False
+            and current is True
+            and initial.db_enabled is True
+            and final_state == "preserve"
+        ):
+            _raise(
+                "CONTROL_BASELINE_CONFLICT",
+                "preserve cannot reconcile false baseline with live ON state",
+            )
         target_enabled = baseline
         operation = operation_id or str(uuid.uuid4())
         try:
@@ -514,11 +556,19 @@ class OwnerController:
             or baseline.config_revision != state.config_revision
             or baseline.raw_sha256 != _digest(baseline.raw)
         ):
-            _raise("CONTROL_BASELINE_INVALID", "owned capability snapshot is not trusted for this input")
+            _raise(
+                "CONTROL_BASELINE_INVALID",
+                "owned capability snapshot is not trusted for this input",
+            )
         _index, _line, current = _parse_capability(state.current_env)
-        _baseline_index, _baseline_line, baseline_value = _parse_capability(baseline.raw)
+        _baseline_index, _baseline_line, baseline_value = _parse_capability(
+            baseline.raw
+        )
         if baseline_value != baseline.value:
-            _raise("CONTROL_BASELINE_INVALID", "owned snapshot value does not match its bytes")
+            _raise(
+                "CONTROL_BASELINE_INVALID",
+                "owned snapshot value does not match its bytes",
+            )
         if _without_capability(state.current_env) != _without_capability(baseline.raw):
             _raise("CONTROL_INPUT_CHANGED", "non-capability bytes drifted")
         if state.db_enabled is not None and type(state.db_enabled) is not bool:
@@ -540,9 +590,16 @@ class OwnerController:
             self._restore_bytes(context)
         target_on = context.final_state == "preserve" and bool(initial.admission)
         if target_on:
-            if context.target_enabled and current_value is False and not context.enable_done:
+            if (
+                context.target_enabled
+                and current_value is False
+                and not context.enable_done
+            ):
                 if not context.disable_done and bool(initial.db_enabled):
-                    _raise("CONTROL_PRECONDITION_CHANGED", "enable would bypass the disable fence")
+                    _raise(
+                        "CONTROL_PRECONDITION_CHANGED",
+                        "enable would bypass the disable fence",
+                    )
                 self._enable_and_verify(context)
                 if context.status != "IN_PROGRESS":
                     return
@@ -591,7 +648,10 @@ class OwnerController:
             self._write_journal(context)
             if context.status == "UNKNOWN":
                 return
-            _raise(outcome.code or "CONTROL_DISABLE_FAILED", outcome.detail or "disable failed")
+            _raise(
+                outcome.code or "CONTROL_DISABLE_FAILED",
+                outcome.detail or "disable failed",
+            )
         observed = _observation(self.adapter.observe())
         if (
             observed.db_enabled is not False
@@ -609,16 +669,26 @@ class OwnerController:
 
     def _restore_bytes(self, context: _OperationContext) -> None:
         target = _replace_capability(context.state.current_env, context.target_enabled)
-        if _without_capability(target) != _without_capability(context.state.baseline.raw):
-            _raise("CONTROL_INPUT_CHANGED", "capability restore would change non-capability bytes")
+        if _without_capability(target) != _without_capability(
+            context.state.baseline.raw
+        ):
+            _raise(
+                "CONTROL_INPUT_CHANGED",
+                "capability restore would change non-capability bytes",
+            )
         if context.state.env_path is not None:
             actual, info = _read_file(context.state.env_path)
             if actual != context.state.current_env:
-                _raise("CONTROL_INPUT_CHANGED", "environment file drifted before restore")
+                _raise(
+                    "CONTROL_INPUT_CHANGED", "environment file drifted before restore"
+                )
             _atomic_file_write(context.state.env_path, target, info, expected=actual)
         setter = getattr(self.adapter, "set_env_bytes", None)
         if setter is None and context.state.env_path is None:
-            _raise("CONTROL_ENV_RESTORE_FAILED", "control adapter cannot restore capability bytes")
+            _raise(
+                "CONTROL_ENV_RESTORE_FAILED",
+                "control adapter cannot restore capability bytes",
+            )
         if setter is not None:
             try:
                 setter(target)
@@ -643,7 +713,10 @@ class OwnerController:
             self._write_journal(context)
             if context.status == "UNKNOWN":
                 return
-            _raise(outcome.code or "CONTROL_ENABLE_FAILED", outcome.detail or "enable failed")
+            _raise(
+                outcome.code or "CONTROL_ENABLE_FAILED",
+                outcome.detail or "enable failed",
+            )
         observed = _observation(self.adapter.observe())
         if (
             observed.db_enabled is not True
@@ -660,11 +733,17 @@ class OwnerController:
         context.phase = "FEATURES_RESTORED"
         self._write_journal(context)
 
-    def _matches_final(self, context: _OperationContext, observed: ControlObservation) -> bool:
+    def _matches_final(
+        self, context: _OperationContext, observed: ControlObservation
+    ) -> bool:
         if observed.inflight is not False:
             return False
         if context.final_state == "off":
-            return observed.db_enabled is False and observed.admission is False and observed.worker_state in {"STOPPED", "NONE"}
+            return (
+                observed.db_enabled is False
+                and observed.admission is False
+                and observed.worker_state in {"STOPPED", "NONE"}
+            )
         if context.initial.admission:
             return (
                 observed.db_enabled is True
@@ -672,7 +751,11 @@ class OwnerController:
                 and observed.admission is True
                 and observed.worker_state in {"RUNNING", "ENABLED"}
             )
-        return observed.db_enabled is False and observed.admission is False and observed.worker_state in {"STOPPED", "NONE"}
+        return (
+            observed.db_enabled is False
+            and observed.admission is False
+            and observed.worker_state in {"STOPPED", "NONE"}
+        )
 
     def _publish_owner(self, context: _OperationContext) -> None:
         if context.owner_published:
@@ -687,6 +770,16 @@ class OwnerController:
             return
         self.owner_dir.mkdir(parents=True, exist_ok=True)
         self.journal_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            target_raw = _replace_capability(
+                context.state.current_env, context.target_enabled
+            )
+        except ReleaseError:
+            context.status = "FINALIZATION_PENDING"
+            context.phase = "FINALIZATION_PENDING"
+            context.detail = "CONTROL_ENV_BYTES_REQUIRED_FOR_FINALIZATION"
+            self._write_journal(context)
+            return
         payload = {
             "version": 1,
             "operation_id": context.operation_id,
@@ -697,6 +790,12 @@ class OwnerController:
             "config_revision": context.state.config_revision,
             "before_sha256": context.before_sha256,
             "target_sha256": context.target_sha256,
+            "raw_hex": target_raw.hex(),
+            "producer": "owner_restore",
+            "accepted": True,
+            "owner_uid": 0,
+            "trusted": True,
+            "completed": True,
             "status": "COMMITTED",
         }
         try:
@@ -718,6 +817,11 @@ class OwnerController:
             "version": 1,
             "operation_id": context.operation_id,
             "operation": "owner-restore",
+            "high_lock_path": str(
+                context.parent_lock.path
+                if context.parent_lock is not None
+                else Path("/run/lock/remote-ops-v2-operations.lock")
+            ),
             "status": context.status,
             "phase": context.phase,
             "final_state": context.final_state,
@@ -732,6 +836,9 @@ class OwnerController:
             "env_restored": context.env_restored,
             "enable_done": context.enable_done,
             "owner_published": context.owner_published,
+            "env_path": str(context.state.env_path)
+            if context.state.env_path is not None
+            else None,
         }
         _write_json(self.journal_dir / f"{context.operation_id}.json", payload)
 
@@ -741,7 +848,10 @@ class OwnerController:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (FileNotFoundError, OSError, UnicodeError, ValueError, TypeError):
             return None
-        if payload.get("operation_id") != operation_id or payload.get("operation") != "owner-restore":
+        if (
+            payload.get("operation_id") != operation_id
+            or payload.get("operation") != "owner-restore"
+        ):
             return None
         target_enabled = payload.get("target_enabled")
         if type(target_enabled) is not bool:
@@ -763,8 +873,15 @@ class OwnerController:
             accepted=True,
             owner_uid=0,
         )
+        env_path = Path(str(payload["env_path"])) if payload.get("env_path") else None
+        current_env = b""
+        if env_path is not None:
+            try:
+                current_env, _ = _read_file(env_path)
+            except ReleaseError:
+                current_env = b""
         state = CapabilityState(
-            current_env=b"",
+            current_env=current_env,
             baseline=baseline,
             version_root=str(payload.get("version_root", "")),
             source_commit=str(payload.get("source_commit", "")),
@@ -772,6 +889,7 @@ class OwnerController:
             db_enabled=None,
             worker_state=None,
             admission=payload.get("admission_before"),
+            env_path=env_path,
         )
         initial = ControlObservation(
             env_enabled=None,
@@ -796,7 +914,9 @@ class OwnerController:
             owner_published=bool(payload.get("owner_published", False)),
         )
 
-    def _result(self, context: _OperationContext, observed: ControlObservation | None = None) -> OwnerResult:
+    def _result(
+        self, context: _OperationContext, observed: ControlObservation | None = None
+    ) -> OwnerResult:
         observed = observed or _observation(self.adapter.observe())
         return OwnerResult(
             operation_id=context.operation_id,
@@ -818,7 +938,9 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
                 raise OSError("unsafe existing metadata path")
         except OSError:
             raise
-    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    raw = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     temporary_path = Path(temporary)
     try:
@@ -829,7 +951,9 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
             os.fsync(stream.fileno())
         os.replace(temporary_path, path)
         try:
-            directory_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            directory_fd = os.open(
+                path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            )
         except OSError:
             directory_fd = -1
         if directory_fd >= 0:

@@ -69,7 +69,13 @@ class FakeComposeAdapter:
         self.rendered = rendered
         self.calls: list[tuple[str, dict[str, str]]] = []
 
-    def render_json(self, compose_text: str, env: dict[str, str]) -> dict[str, Any]:
+    def render_json(
+        self,
+        compose_text: str,
+        env: dict[str, str],
+        *,
+        project_directory: str | None = None,
+    ) -> dict[str, Any]:
         self.calls.append((compose_text, dict(env)))
         return self.rendered
 
@@ -372,6 +378,9 @@ class ConfigTests(unittest.TestCase):
                             "gateway_tls_key",
                         ]
                     },
+                    "gateway-migrate": {
+                        "secrets": ["gateway_db_password", "gateway_key", "control_key", "event_key"]
+                    },
                     "gateway-worker": {
                         "secrets": [
                             "gateway_db_password",
@@ -491,6 +500,46 @@ class ConfigTests(unittest.TestCase):
             role_values=base.role_values,
             capability_rules=base.capability_rules,
         )
+
+    def test_plan_rejects_unallowed_and_generated_target_differences(self) -> None:
+        base = revision("base")
+        target = revision("target", APP_LOG_LEVEL="DEBUG", APP_CORS_ORIGINS='["https://synthetic"]')
+        with self.assertRaisesRegex(ReleaseError, "CONFIG_PLAN_FIELD_UNAUTHORIZED"):
+            create_plan(base, target, allowed_fields=("APP_LOG_LEVEL",))
+        generated = revision("generated", API_IMAGE="synthetic/api:changed")
+        with self.assertRaisesRegex(ReleaseError, "CONFIG_PLAN_FIELD_UNSUPPORTED"):
+            create_plan(base, generated, allowed_fields=("API_IMAGE",))
+
+    def test_plan_binds_observed_ordinary_drift_and_rejects_second_external_drift(self) -> None:
+        base = revision("base")
+        observed = dict(base.values)
+        observed["APP_LOG_LEVEL"] = "DEBUG"
+        target = revision("target", APP_LOG_LEVEL="DEBUG")
+        plan = create_plan(
+            base,
+            target,
+            current_values=observed,
+            allowed_fields=("APP_LOG_LEVEL",),
+        )
+        self.assertNotEqual(plan.current_fingerprint, base.content_fingerprint)
+        validate_plan(
+            plan,
+            current_revision="base",
+            current_values=observed,
+            source=SOURCE,
+            role_values=base.role_values,
+            capability_rules=base.capability_rules,
+        )
+        observed["APP_LOG_LEVEL"] = "WARNING"
+        with self.assertRaisesRegex(ReleaseError, "CONFIG_PLAN_STALE"):
+            validate_plan(
+                plan,
+                current_revision="base",
+                current_values=observed,
+                source=SOURCE,
+                role_values=base.role_values,
+                capability_rules=base.capability_rules,
+            )
 
     def test_current_config_publish_is_cas_and_does_not_rewrite_active_selection(self) -> None:
         with TemporaryDirectory() as directory:

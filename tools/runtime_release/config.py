@@ -6,6 +6,7 @@ it an actual snapshot and, when Compose readback is needed, an adapter.  That
 keeps the behaviour useful in a local fixture while leaving the real process
 and capability seams to the parent and operations workers.
 """
+
 from __future__ import annotations
 
 import json
@@ -33,7 +34,9 @@ CURRENT_CONFIG_FILE = "current-config.json"
 ACTIVE_SELECTION_FILE = "active-deployment.json"
 REVISION_DIRECTORY = "revisions"
 AUTHORITATIVE_KEY_SOURCE_ID = "GOV_V2_01_CACHED_ENV_01"
-AUTHORITATIVE_KEY_SOURCE_SHA256 = "9367e7ff20d4e47437849916208c17b965dee2b17f1dc9c582ed47e170f98834"
+AUTHORITATIVE_KEY_SOURCE_SHA256 = (
+    "9367e7ff20d4e47437849916208c17b965dee2b17f1dc9c582ed47e170f98834"
+)
 
 
 # This is the complete key set present in the V0.2 P2-003 template.  The six
@@ -221,7 +224,17 @@ INTEGER_KEYS = frozenset(
         *CONSUMER_ONLY_KEYS,
     )
     if key.endswith(
-        ("_SECONDS", "_MILLIS", "_PORT", "_SIZE", "_ATTEMPTS", "_RETRIES", "_CONCURRENCY", "_BYTES", "_GID")
+        (
+            "_SECONDS",
+            "_MILLIS",
+            "_PORT",
+            "_SIZE",
+            "_ATTEMPTS",
+            "_RETRIES",
+            "_CONCURRENCY",
+            "_BYTES",
+            "_GID",
+        )
     )
     and not key.endswith("_RATIO")
 )
@@ -271,7 +284,9 @@ class FieldSpec:
         elif value is None:
             text = ""
         elif self.value_type == "json" and not isinstance(value, str):
-            text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            text = json.dumps(
+                value, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            )
         else:
             text = str(value)
         if self.value_type == "bool":
@@ -296,7 +311,9 @@ class FieldSpec:
                 parsed = json.loads(text)
             except (TypeError, ValueError) as exc:
                 raise _error("CONFIG_INVALID_VALUE") from exc
-            return json.dumps(parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            return json.dumps(
+                parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            )
         if "\x00" in text or "\r" in text or "\n" in text:
             raise _error("CONFIG_INVALID_VALUE")
         return text
@@ -316,11 +333,14 @@ class ConfigSchema:
     def authoritative_coverage_complete(self) -> bool:
         return (
             not self.unresolved_authoritative_names
-            and len(set(self.authoritative_key_names)) == len(self.authoritative_key_names)
+            and len(set(self.authoritative_key_names))
+            == len(self.authoritative_key_names)
             and len(self.authoritative_key_names) == self.authoritative_expected_count
         )
 
-    def validate_keys(self, values: Mapping[str, Any], *, allow_unknown: bool = False) -> None:
+    def validate_keys(
+        self, values: Mapping[str, Any], *, allow_unknown: bool = False
+    ) -> None:
         unknown = sorted(set(values) - set(self.fields))
         if unknown and not allow_unknown:
             raise _error("CONFIG_UNKNOWN_KEY")
@@ -436,7 +456,9 @@ def _schema_for_names(names: Iterable[str]) -> ConfigSchema:
     )
 
 
-DEFAULT_SCHEMA = _schema_for_names((*TEMPLATE_KEYS, *CONSUMER_ONLY_KEYS, *AUTHORITATIVE_KEY_NAMES))
+DEFAULT_SCHEMA = _schema_for_names(
+    (*TEMPLATE_KEYS, *CONSUMER_ONLY_KEYS, *AUTHORITATIVE_KEY_NAMES)
+)
 
 
 @dataclass(frozen=True)
@@ -499,8 +521,7 @@ class CapabilityResolver(Protocol):
         version_root: str,
         source_commit: str,
         config_revision: str | None,
-    ) -> CapabilityObservation:
-        ...
+    ) -> CapabilityObservation: ...
 
 
 @dataclass(frozen=True)
@@ -541,9 +562,7 @@ GATEWAY_DATABASE_CLIENTS: tuple[str, ...] = (
     "gateway-worker",
 )
 GATEWAY_DATABASE_INIT_CLIENTS: tuple[str, ...] = ("gateway-migrate",)
-GUAC_DATABASE_CLIENTS: tuple[str, ...] = (
-    "guacamole",
-)
+GUAC_DATABASE_CLIENTS: tuple[str, ...] = ("guacamole",)
 GUAC_DATABASE_INIT_CLIENTS: tuple[str, ...] = ("guac-db-init",)
 
 ROLE_LOCAL_DATABASE_KEYS = frozenset(
@@ -582,7 +601,9 @@ def map_database_clients(values: Mapping[str, Any]) -> tuple[DatabaseClient, ...
         )
         for client in APP_DATABASE_CLIENTS
     ]
-    if normalized.get("GATEWAY_MYSQL_DATABASE") and normalized.get("GATEWAY_MYSQL_USER"):
+    if normalized.get("GATEWAY_MYSQL_DATABASE") and normalized.get(
+        "GATEWAY_MYSQL_USER"
+    ):
         clients.extend(
             DatabaseClient(
                 client=client,
@@ -595,7 +616,9 @@ def map_database_clients(values: Mapping[str, Any]) -> tuple[DatabaseClient, ...
             )
             for client in GATEWAY_DATABASE_CLIENTS
         )
-    if normalized.get("GUACAMOLE_MYSQL_DATABASE") and normalized.get("GUACAMOLE_MYSQL_USER"):
+    if normalized.get("GUACAMOLE_MYSQL_DATABASE") and normalized.get(
+        "GUACAMOLE_MYSQL_USER"
+    ):
         clients.extend(
             DatabaseClient(
                 client=client,
@@ -628,7 +651,9 @@ def map_all_database_clients(values: Mapping[str, Any]) -> tuple[DatabaseClient,
             )
             for client in APP_DATABASE_INIT_CLIENTS
         )
-    if normalized.get("GATEWAY_MYSQL_DATABASE") and normalized.get("GATEWAY_MYSQL_USER"):
+    if normalized.get("GATEWAY_MYSQL_DATABASE") and normalized.get(
+        "GATEWAY_MYSQL_USER"
+    ):
         runtime.extend(
             DatabaseClient(
                 client=client,
@@ -641,7 +666,9 @@ def map_all_database_clients(values: Mapping[str, Any]) -> tuple[DatabaseClient,
             )
             for client in GATEWAY_DATABASE_INIT_CLIENTS
         )
-    if normalized.get("GUACAMOLE_MYSQL_DATABASE") and normalized.get("GUACAMOLE_MYSQL_USER"):
+    if normalized.get("GUACAMOLE_MYSQL_DATABASE") and normalized.get(
+        "GUACAMOLE_MYSQL_USER"
+    ):
         runtime.extend(
             DatabaseClient(
                 client=client,
@@ -666,17 +693,26 @@ def validate_role_database_snapshot(
     """Check actual role-local DB fields against the central three-DB mapping."""
     normalized = schema.normalize(values, allow_unknown=True)
     clients = {item.client: item for item in map_database_clients(normalized)}
-    app_roles = set((*APP_DATABASE_CLIENTS, *APP_DATABASE_INIT_CLIENTS, "p2-003e-readiness-gate"))
+    app_roles = set(
+        (*APP_DATABASE_CLIENTS, *APP_DATABASE_INIT_CLIENTS, "p2-003e-readiness-gate")
+    )
     gateway_roles = set((*GATEWAY_DATABASE_CLIENTS, *GATEWAY_DATABASE_INIT_CLIENTS))
     guac_roles = set((*GUAC_DATABASE_CLIENTS, *GUAC_DATABASE_INIT_CLIENTS))
-    required_roles = set(APP_DATABASE_CLIENTS) | set(GATEWAY_DATABASE_CLIENTS) | set(GUAC_DATABASE_CLIENTS)
+    required_roles = (
+        set(APP_DATABASE_CLIENTS)
+        | set(GATEWAY_DATABASE_CLIENTS)
+        | set(GUAC_DATABASE_CLIENTS)
+    )
     if not required_roles <= set(role_values):
         raise _error("CONFIG_ROLE_SNAPSHOT_MISSING")
     for role, snapshot in role_values.items():
         raw = snapshot.environment
         if role in app_roles:
             name_key, user_key = "APP_DATABASE_NAME", "APP_DATABASE_USER"
-            expected_name, expected_user = normalized.get("APP_MYSQL_DATABASE"), normalized.get("APP_MYSQL_USER")
+            expected_name, expected_user = (
+                normalized.get("APP_MYSQL_DATABASE"),
+                normalized.get("APP_MYSQL_USER"),
+            )
             host_keys, expected_host = ("APP_DATABASE_HOST",), "app-mysql"
             port_keys, expected_port = ("APP_DATABASE_PORT",), "3306"
         elif role in gateway_roles:
@@ -738,22 +774,54 @@ SECRET_BINDINGS: tuple[SecretBinding, ...] = (
         frozenset({"app-mysql", "p2-003e-empty-mysql"}),
     ),
     SecretBinding(
-        "gateway_db_password", "GATEWAY_DB_PASSWORD_FILE", frozenset({"gateway-db", *GATEWAY_DATABASE_CLIENTS})
+        "gateway_db_password",
+        "GATEWAY_DB_PASSWORD_FILE",
+        frozenset(
+            {"gateway-db", *GATEWAY_DATABASE_CLIENTS, *GATEWAY_DATABASE_INIT_CLIENTS}
+        ),
     ),
-    SecretBinding("gateway_db_root_password", "GATEWAY_DB_ROOT_PASSWORD_FILE", frozenset({"gateway-db"})),
+    SecretBinding(
+        "gateway_db_root_password",
+        "GATEWAY_DB_ROOT_PASSWORD_FILE",
+        frozenset({"gateway-db"}),
+    ),
     SecretBinding(
         "guac_db_password",
         "GUAC_DB_PASSWORD_FILE",
         frozenset({"guac-db-init", "guac-db", "guacamole"}),
     ),
-    SecretBinding("guac_db_root_password", "GUAC_DB_ROOT_PASSWORD_FILE", frozenset({"guac-db"})),
-    SecretBinding("app_gateway_key", "APP_GATEWAY_KEY_FILE", frozenset({"api", "revoke-worker"})),
-    SecretBinding("gateway_key", "APP_GATEWAY_KEY_FILE", frozenset({"gateway-migrate", "gateway", "gateway-worker"})),
-    SecretBinding("app_control_key", "APP_CONTROL_KEY_FILE", frozenset({"api", "revoke-worker"})),
-    SecretBinding("control_key", "APP_CONTROL_KEY_FILE", frozenset({"gateway-migrate", "gateway", "gateway-worker"})),
-    SecretBinding("app_event_key", "APP_EVENT_KEY_FILE", frozenset({"api", "revoke-worker"})),
-    SecretBinding("event_key", "APP_EVENT_KEY_FILE", frozenset({"gateway-migrate", "gateway", "gateway-worker"})),
-    SecretBinding("extension_key", "GATEWAY_EXTENSION_KEY_FILE", frozenset({"gateway", "guacamole"})),
+    SecretBinding(
+        "guac_db_root_password", "GUAC_DB_ROOT_PASSWORD_FILE", frozenset({"guac-db"})
+    ),
+    SecretBinding(
+        "app_gateway_key", "APP_GATEWAY_KEY_FILE", frozenset({"api", "revoke-worker"})
+    ),
+    SecretBinding(
+        "gateway_key",
+        "APP_GATEWAY_KEY_FILE",
+        frozenset({"gateway-migrate", "gateway", "gateway-worker"}),
+    ),
+    SecretBinding(
+        "app_control_key", "APP_CONTROL_KEY_FILE", frozenset({"api", "revoke-worker"})
+    ),
+    SecretBinding(
+        "control_key",
+        "APP_CONTROL_KEY_FILE",
+        frozenset({"gateway-migrate", "gateway", "gateway-worker"}),
+    ),
+    SecretBinding(
+        "app_event_key", "APP_EVENT_KEY_FILE", frozenset({"api", "revoke-worker"})
+    ),
+    SecretBinding(
+        "event_key",
+        "APP_EVENT_KEY_FILE",
+        frozenset({"gateway-migrate", "gateway", "gateway-worker"}),
+    ),
+    SecretBinding(
+        "extension_key",
+        "GATEWAY_EXTENSION_KEY_FILE",
+        frozenset({"gateway", "guacamole"}),
+    ),
     SecretBinding(
         "proxmox_api_token",
         "PROXMOX_API_TOKEN_FILE",
@@ -764,8 +832,14 @@ SECRET_BINDINGS: tuple[SecretBinding, ...] = (
         "PROXMOX_CA_CERT_HOST_PATH",
         frozenset({"api", "revoke-worker", "proxmox-refresh-worker"}),
     ),
-    SecretBinding("api_tls_ca", "API_TLS_CA_FILE", frozenset({"gateway", "gateway-worker"})),
-    SecretBinding("gateway_tls_ca", "GATEWAY_TLS_CA_FILE", frozenset({"api", "revoke-worker", "guacamole"})),
+    SecretBinding(
+        "api_tls_ca", "API_TLS_CA_FILE", frozenset({"gateway", "gateway-worker"})
+    ),
+    SecretBinding(
+        "gateway_tls_ca",
+        "GATEWAY_TLS_CA_FILE",
+        frozenset({"api", "revoke-worker", "guacamole"}),
+    ),
     SecretBinding("api_tls_cert", "API_TLS_CERT_FILE", frozenset({"api"})),
     SecretBinding("api_tls_key", "API_TLS_KEY_FILE", frozenset({"api"})),
     SecretBinding("gateway_tls_cert", "GATEWAY_TLS_CERT_FILE", frozenset({"gateway"})),
@@ -775,8 +849,14 @@ SECRET_BINDINGS: tuple[SecretBinding, ...] = (
         "GUACAMOLE_CONNECTION_CATALOG_HOST_PATH",
         frozenset({"p2-003e-readiness", "p2-003e-readiness-gate", "guacamole"}),
     ),
-    SecretBinding("feishu_app_secret", "APP_FEISHU_APP_SECRET_FILE", frozenset({"sync-worker"})),
-    SecretBinding("feishu_base_app_token", "APP_FEISHU_BASE_APP_TOKEN_FILE", frozenset({"sync-worker"})),
+    SecretBinding(
+        "feishu_app_secret", "APP_FEISHU_APP_SECRET_FILE", frozenset({"sync-worker"})
+    ),
+    SecretBinding(
+        "feishu_base_app_token",
+        "APP_FEISHU_BASE_APP_TOKEN_FILE",
+        frozenset({"sync-worker"}),
+    ),
 )
 _SECRET_BY_NAME = {binding.compose_name: binding for binding in SECRET_BINDINGS}
 
@@ -835,7 +915,13 @@ class RoleSnapshot:
             raise _error("ROLE_FACT_SCOPE_INVALID")
         nested = value.get("environment")
         if nested is None:
-            reserved = {"secret_refs", "allowed_secrets", "bind_refs", "database_client", "fact_scope"}
+            reserved = {
+                "secret_refs",
+                "allowed_secrets",
+                "bind_refs",
+                "database_client",
+                "fact_scope",
+            }
             nested = {key: item for key, item in value.items() if key not in reserved}
         if not isinstance(nested, Mapping):
             raise _error("ROLE_SNAPSHOT_INVALID")
@@ -843,7 +929,9 @@ class RoleSnapshot:
         raw_secrets = value.get("secret_refs", ())
         if not isinstance(raw_secrets, (list, tuple)):
             raise _error("ROLE_SNAPSHOT_INVALID")
-        secret_refs = tuple(SecretReference.from_value(role, item) for item in raw_secrets)
+        secret_refs = tuple(
+            SecretReference.from_value(role, item) for item in raw_secrets
+        )
         raw_allowed = value.get("allowed_secrets")
         if raw_allowed is None:
             raw_allowed = tuple(
@@ -853,20 +941,33 @@ class RoleSnapshot:
                     if role in binding.allowed_roles
                 )
             )
-        if not isinstance(raw_allowed, (list, tuple)) or any(not isinstance(item, str) for item in raw_allowed):
+        if not isinstance(raw_allowed, (list, tuple)) or any(
+            not isinstance(item, str) for item in raw_allowed
+        ):
             raise _error("ROLE_SNAPSHOT_INVALID")
         allowed_secrets = tuple(sorted(set(raw_allowed)))
         if any(
-            name not in _SECRET_BY_NAME or role not in _SECRET_BY_NAME[name].allowed_roles
+            name not in _SECRET_BY_NAME
+            or role not in _SECRET_BY_NAME[name].allowed_roles
             for name in allowed_secrets
         ):
             raise _error("SECRET_ROLE_VIOLATION")
         if any(item.compose_name not in allowed_secrets for item in secret_refs):
             raise _error("SECRET_ROLE_VIOLATION")
         raw_binds = value.get("bind_refs", ())
-        if not isinstance(raw_binds, (list, tuple)) or any(not isinstance(item, str) for item in raw_binds):
+        if not isinstance(raw_binds, (list, tuple)) or any(
+            not isinstance(item, str) for item in raw_binds
+        ):
             raise _error("ROLE_SNAPSHOT_INVALID")
-        return cls(role, environment, secret_refs, allowed_secrets, tuple(raw_binds), None, fact_scope)
+        return cls(
+            role,
+            environment,
+            secret_refs,
+            allowed_secrets,
+            tuple(raw_binds),
+            None,
+            fact_scope,
+        )
 
     def with_database_client(self, client: DatabaseClient) -> "RoleSnapshot":
         return replace(self, database_client=client)
@@ -878,7 +979,9 @@ class RoleSnapshot:
             "secret_refs": [item.to_mapping() for item in self.secret_refs],
             "allowed_secrets": list(self.allowed_secrets),
             "bind_refs": list(self.bind_refs),
-            "database_client": self.database_client.to_mapping() if self.database_client else None,
+            "database_client": self.database_client.to_mapping()
+            if self.database_client
+            else None,
             "fact_scope": self.fact_scope,
         }
 
@@ -931,7 +1034,9 @@ def _validate_role_render_projection(
                 if isinstance(item, str) and "=" in item
             }
         elif isinstance(raw_environment, Mapping):
-            environment = {str(key): str(value) for key, value in raw_environment.items()}
+            environment = {
+                str(key): str(value) for key, value in raw_environment.items()
+            }
         else:
             environment = {}
         client = snapshot.database_client
@@ -942,7 +1047,10 @@ def _validate_role_render_projection(
                 name_key, user_key = "GATEWAY_DATABASE_NAME", "GATEWAY_DATABASE_USER"
             else:
                 name_key, user_key = "MYSQL_DATABASE", "MYSQL_USERNAME"
-            if environment.get(name_key) != client.database or environment.get(user_key) != client.username:
+            if (
+                environment.get(name_key) != client.database
+                or environment.get(user_key) != client.username
+            ):
                 raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
         serialized = json.dumps(service, sort_keys=True, ensure_ascii=False)
         if any(bind not in serialized for bind in snapshot.bind_refs):
@@ -958,7 +1066,9 @@ class ConfigDraft:
     database_clients: tuple[DatabaseClient, ...]
     role_values: Mapping[str, RoleSnapshot] = field(default_factory=dict)
     capability_rules: Mapping[str, CapabilityRule] = field(default_factory=dict)
-    actual_capability_facts: Mapping[str, bool] = field(default_factory=dict, repr=False, compare=False)
+    actual_capability_facts: Mapping[str, bool] = field(
+        default_factory=dict, repr=False, compare=False
+    )
     sampled_at: str | None = None
 
     @property
@@ -976,13 +1086,16 @@ class ConfigDraft:
             "source": self.source.to_mapping(),
             "values": dict(sorted(self.values.items())),
             "field_sources": dict(sorted(self.field_sources.items())),
-            "database_clients": [client.to_mapping() for client in self.database_clients],
+            "database_clients": [
+                client.to_mapping() for client in self.database_clients
+            ],
             "role_values": {
                 role: role_values.to_mapping()
                 for role, role_values in sorted(self.role_values.items())
             },
             "capability_rules": {
-                key: rule.to_mapping() for key, rule in sorted(self.capability_rules.items())
+                key: rule.to_mapping()
+                for key, rule in sorted(self.capability_rules.items())
             },
             **({"sampled_at": self.sampled_at} if self.sampled_at else {}),
         }
@@ -995,7 +1108,9 @@ class ActualConfigSnapshot:
     environment: str
     source: SourceIdentity
     values: Mapping[str, Any]
-    role_values: Mapping[str, RoleSnapshot | Mapping[str, Any]] = field(default_factory=dict)
+    role_values: Mapping[str, RoleSnapshot | Mapping[str, Any]] = field(
+        default_factory=dict
+    )
     sampled_at: str | None = None
 
 
@@ -1017,7 +1132,11 @@ def import_actual(
         if sampled_at is None:
             sampled_at = values_or_text.sampled_at
         values_or_text = values_or_text.values
-    values = parse_env(values_or_text, schema=schema) if isinstance(values_or_text, str) else values_or_text
+    values = (
+        parse_env(values_or_text, schema=schema)
+        if isinstance(values_or_text, str)
+        else values_or_text
+    )
     normalized_all = schema.normalize(values)
     if require_complete:
         missing = sorted(set(schema.authoritative_key_names) - set(normalized_all))
@@ -1028,21 +1147,25 @@ def import_actual(
         raise _error("CAPABILITY_RULE_REQUIRED")
     capability_facts = {CONTROLLED_CAPABILITY_KEY: control_value == "true"}
     normalized = {
-        key: value for key, value in normalized_all.items() if key != CONTROLLED_CAPABILITY_KEY
+        key: value
+        for key, value in normalized_all.items()
+        if key != CONTROLLED_CAPABILITY_KEY
     }
-    field_sources = {
-        name: "actual" for name in normalized
-    }
+    field_sources = {name: "actual" for name in normalized}
     field_sources[CONTROLLED_CAPABILITY_KEY] = "inherit_active"
     raw_roles = role_values or {}
     roles = {
-        role: item if isinstance(item, RoleSnapshot) else RoleSnapshot.from_mapping(role, item)
+        role: item
+        if isinstance(item, RoleSnapshot)
+        else RoleSnapshot.from_mapping(role, item)
         for role, item in raw_roles.items()
     }
     clients = map_database_clients(normalized)
     by_role = {item.client: item for item in clients}
     roles = {
-        role: snapshot.with_database_client(by_role[role]) if role in by_role else snapshot
+        role: snapshot.with_database_client(by_role[role])
+        if role in by_role
+        else snapshot
         for role, snapshot in roles.items()
     }
     validate_role_database_snapshot(normalized, roles, schema=schema)
@@ -1094,16 +1217,16 @@ class ConfigRevision:
         clients = map_database_clients(normalized)
         by_role = {item.client: item for item in clients}
         snapshots = {
-            role: snapshot.with_database_client(by_role[role]) if role in by_role else snapshot
+            role: snapshot.with_database_client(by_role[role])
+            if role in by_role
+            else snapshot
             for role, snapshot in role_values.items()
         }
         validate_role_database_snapshot(normalized, snapshots, schema=schema)
         rules = dict(capability_rules or {})
-        if (
-            set(rules) != {CONTROLLED_CAPABILITY_KEY}
-            or rules.get(CONTROLLED_CAPABILITY_KEY)
-            != CapabilityRule(CONTROLLED_CAPABILITY_KEY)
-        ):
+        if set(rules) != {CONTROLLED_CAPABILITY_KEY} or rules.get(
+            CONTROLLED_CAPABILITY_KEY
+        ) != CapabilityRule(CONTROLLED_CAPABILITY_KEY):
             raise _error("CAPABILITY_RULE_REQUIRED")
         body = {
             "schema_version": CONFIG_SCHEMA_VERSION,
@@ -1129,7 +1252,9 @@ class ConfigRevision:
         )
 
     @classmethod
-    def from_draft(cls, revision: str, draft: ConfigDraft, *, parent_revision: str | None = None) -> "ConfigRevision":
+    def from_draft(
+        cls, revision: str, draft: ConfigDraft, *, parent_revision: str | None = None
+    ) -> "ConfigRevision":
         return cls.from_values(
             revision,
             draft.environment,
@@ -1141,12 +1266,16 @@ class ConfigRevision:
         )
 
     @classmethod
-    def from_mapping(cls, value: Mapping[str, Any], *, schema: ConfigSchema = DEFAULT_SCHEMA) -> "ConfigRevision":
+    def from_mapping(
+        cls, value: Mapping[str, Any], *, schema: ConfigSchema = DEFAULT_SCHEMA
+    ) -> "ConfigRevision":
         try:
             if value.get("schema_version") != CONFIG_SCHEMA_VERSION:
                 raise ValueError("unsupported revision schema")
             source_value = value["source"]
-            if not isinstance(source_value, Mapping) or not isinstance(value.get("values"), Mapping):
+            if not isinstance(source_value, Mapping) or not isinstance(
+                value.get("values"), Mapping
+            ):
                 raise TypeError("revision source and values must be mappings")
             raw_roles = value.get("role_values")
             raw_rules = value.get("capability_rules")
@@ -1154,15 +1283,17 @@ class ConfigRevision:
                 raise TypeError("revision role values and rules must be mappings")
             role_values = {
                 str(role): (
-                    item if isinstance(item, RoleSnapshot) else RoleSnapshot.from_mapping(str(role), item)
+                    item
+                    if isinstance(item, RoleSnapshot)
+                    else RoleSnapshot.from_mapping(str(role), item)
                 )
                 for role, item in raw_roles.items()
             }
             capability_rules = {
                 str(key): (
-                    item if isinstance(item, CapabilityRule) else CapabilityRule(
-                        str(item["key"]), str(item["resolver"])
-                    )
+                    item
+                    if isinstance(item, CapabilityRule)
+                    else CapabilityRule(str(item["key"]), str(item["resolver"]))
                 )
                 for key, item in raw_rules.items()
             }
@@ -1196,12 +1327,18 @@ class ConfigRevision:
             "config_digest": self.config_digest,
             "values": dict(sorted(self.values.items())),
             "role_values": {
-                key: value.to_mapping() for key, value in sorted(self.role_values.items())
+                key: value.to_mapping()
+                for key, value in sorted(self.role_values.items())
             },
             "capability_rules": {
-                key: value.to_mapping() for key, value in sorted(self.capability_rules.items())
+                key: value.to_mapping()
+                for key, value in sorted(self.capability_rules.items())
             },
-            **({"parent_revision": self.parent_revision} if self.parent_revision else {}),
+            **(
+                {"parent_revision": self.parent_revision}
+                if self.parent_revision
+                else {}
+            ),
         }
 
     @property
@@ -1217,10 +1354,12 @@ class ConfigRevision:
             "source": self.source.to_mapping(),
             "values": dict(sorted(self.values.items())),
             "role_values": {
-                key: value.to_mapping() for key, value in sorted(self.role_values.items())
+                key: value.to_mapping()
+                for key, value in sorted(self.role_values.items())
             },
             "capability_rules": {
-                key: value.to_mapping() for key, value in sorted(self.capability_rules.items())
+                key: value.to_mapping()
+                for key, value in sorted(self.capability_rules.items())
             },
         }
         return sha256(canonical_bytes(body))
@@ -1250,14 +1389,15 @@ class DriftReport:
         return bool(self.entries)
 
     def to_mapping(self) -> dict[str, Any]:
-        encode = lambda entry: {
-            "key": entry.key,
-            "ownership": entry.ownership,
-            "base": entry.base,
-            "current": entry.current,
-            "target": entry.target,
-            "kind": entry.kind,
-        }
+        def encode(entry):
+            return {
+                "key": entry.key,
+                "ownership": entry.ownership,
+                "base": entry.base,
+                "current": entry.current,
+                "target": entry.target,
+                "kind": entry.kind,
+            }
         return {
             "entries": [encode(entry) for entry in self.entries],
             "ordinary": [encode(entry) for entry in self.ordinary],
@@ -1299,7 +1439,9 @@ def three_way_drift(
             kind = "external_change"
         else:
             kind = "conflict"
-        entry = DriftEntry(key, ownership, base_value, current_value, target_value, kind)
+        entry = DriftEntry(
+            key, ownership, base_value, current_value, target_value, kind
+        )
         entries.append(entry)
         if spec is None:
             unknown.append(entry)
@@ -1347,7 +1489,9 @@ def reconcile_config(
     if action not in {"adopt", "restore"}:
         raise _error("CONFIG_RECONCILE_ACTION_INVALID")
     report = three_way_drift(base, current, target, schema=schema)
-    selected = set(fields) if fields is not None else {entry.key for entry in report.entries}
+    selected = (
+        set(fields) if fields is not None else {entry.key for entry in report.entries}
+    )
     known = {entry.key for entry in report.entries}
     if not selected <= known:
         raise _error("CONFIG_UNKNOWN_KEY")
@@ -1413,11 +1557,24 @@ class ConfigPlan:
         }
 
 
+def _normalize_observed_values(
+    values: Mapping[str, Any],
+    *,
+    schema: ConfigSchema,
+) -> dict[str, str]:
+    normalized = schema.normalize(values)
+    control = normalized.pop(CONTROLLED_CAPABILITY_KEY, None)
+    if control is not None and control not in {"true", "false"}:
+        raise _error("CONFIG_INVALID_VALUE")
+    return normalized
+
+
 def create_plan(
     base: ConfigRevision,
     target: ConfigRevision,
     *,
     allowed_fields: Sequence[str],
+    current_values: Mapping[str, Any] | None = None,
     plan_id: str | None = None,
     schema: ConfigSchema = DEFAULT_SCHEMA,
 ) -> ConfigPlan:
@@ -1426,13 +1583,53 @@ def create_plan(
         raise _error("CONFIG_UNKNOWN_KEY")
     if base.environment != target.environment or base.source != target.source:
         raise _error("CONFIG_INPUT_IDENTITY_MISMATCH")
+    if (
+        base.role_values.keys() != target.role_values.keys()
+        or {key: value.to_mapping() for key, value in base.role_values.items()}
+        != {key: value.to_mapping() for key, value in target.role_values.items()}
+        or base.capability_rules != target.capability_rules
+    ):
+        raise _error("CONFIG_ROLE_IDENTITY_MISMATCH")
+    observed_values = _normalize_observed_values(
+        base.values if current_values is None else current_values,
+        schema=schema,
+    )
+    observed = ConfigRevision.from_values(
+        base.revision,
+        base.environment,
+        base.source,
+        observed_values,
+        role_values=base.role_values,
+        capability_rules=base.capability_rules,
+        schema=schema,
+    )
+    changed_fields = {
+        key
+        for left, right in (
+            (base.values, target.values),
+            (observed.values, target.values),
+        )
+        for key in set(left) | set(right)
+        if str(left.get(key)) != str(right.get(key))
+    }
+    unsupported = {
+        key
+        for key in changed_fields
+        if schema.field(key) is None
+        or schema.field(key).ownership in {"generated", "controlled_capability"}
+    }
+    if unsupported:
+        raise _error("CONFIG_PLAN_FIELD_UNSUPPORTED")
+    unauthorized = changed_fields - set(fields)
+    if unauthorized:
+        raise _error("CONFIG_PLAN_FIELD_UNAUTHORIZED")
     body = {
         "environment": base.environment,
         "base_revision": base.revision,
         "target_revision": target.revision,
         "source": base.source.to_mapping(),
         "allowed_fields": fields,
-        "current_fingerprint": base.content_fingerprint,
+        "current_fingerprint": observed.content_fingerprint,
         "target_fingerprint": target.content_fingerprint,
     }
     return ConfigPlan(
@@ -1442,7 +1639,7 @@ def create_plan(
         target_revision=target.revision,
         source=base.source,
         allowed_fields=fields,
-        current_fingerprint=base.content_fingerprint,
+        current_fingerprint=observed.content_fingerprint,
         target_fingerprint=target.content_fingerprint,
         plan_fingerprint=sha256(canonical_bytes(body)),
     )
@@ -1469,11 +1666,13 @@ def validate_plan(
         != CapabilityRule(CONTROLLED_CAPABILITY_KEY)
     ):
         raise _error("CONFIG_ROLE_SNAPSHOT_MISSING")
-    normalized = schema.normalize(current_values)
+    normalized = _normalize_observed_values(current_values, schema=schema)
     clients = map_database_clients(normalized)
     by_role = {item.client: item for item in clients}
     snapshots = {
-        role: snapshot.with_database_client(by_role[role]) if role in by_role else snapshot
+        role: snapshot.with_database_client(by_role[role])
+        if role in by_role
+        else snapshot
         for role, snapshot in role_values.items()
     }
     validate_role_database_snapshot(normalized, snapshots, schema=schema)
@@ -1495,6 +1694,7 @@ def validate_plan(
 
 @dataclass(frozen=True)
 class RenderedConfiguration:
+    compose_text: str
     env_text: str
     compose_json: Mapping[str, Any]
     env_fingerprint: str
@@ -1504,18 +1704,25 @@ class RenderedConfiguration:
     def to_mapping(self) -> dict[str, Any]:
         return {
             "schema_version": CONFIG_SCHEMA_VERSION,
+            "compose_text": self.compose_text,
             "env_fingerprint": self.env_fingerprint,
             "compose_fingerprint": self.compose_fingerprint,
             "compose": self.compose_json,
             "role_values": {
-                key: value.to_mapping() for key, value in sorted(self.role_values.items())
+                key: value.to_mapping()
+                for key, value in sorted(self.role_values.items())
             },
         }
 
 
 class ComposeRenderer(Protocol):
-    def render_json(self, compose_text: str, env: dict[str, str]) -> dict[str, Any]:
-        ...
+    def render_json(
+        self,
+        compose_text: str,
+        env: dict[str, str],
+        *,
+        project_directory: str | None = None,
+    ) -> dict[str, Any]: ...
 
 
 class SubprocessComposeRenderer:
@@ -1527,14 +1734,28 @@ class SubprocessComposeRenderer:
         *,
         timeout: int = 30,
         profiles: Sequence[str] = (),
+        command_path: Sequence[str] = ("/usr/local/bin", "/usr/bin", "/bin"),
     ) -> None:
         self.executable = executable
         self.timeout = timeout
         self.profiles = tuple(profiles)
+        self.command_path = tuple(command_path)
 
-    def render_json(self, compose_text: str, env: dict[str, str]) -> dict[str, Any]:
+    def render_json(
+        self,
+        compose_text: str,
+        env: dict[str, str],
+        *,
+        project_directory: str | None = None,
+    ) -> dict[str, Any]:
         with tempfile.TemporaryDirectory(prefix="remoteops-compose-") as directory:
             root = Path(directory)
+            if project_directory is None:
+                project_root = root
+            else:
+                project_root = Path(project_directory)
+                if not project_root.is_absolute() or not project_root.is_dir():
+                    raise _error("COMPOSE_PROJECT_DIRECTORY_INVALID")
             compose_path = root / "docker-compose.yml"
             env_path = root / ".env"
             home_path = root / "home"
@@ -1547,7 +1768,7 @@ class SubprocessComposeRenderer:
                 self.executable,
                 "compose",
                 "--project-directory",
-                str(root),
+                str(project_root),
                 "--env-file",
                 str(env_path),
                 "-f",
@@ -1563,13 +1784,11 @@ class SubprocessComposeRenderer:
                 ]
             )
             process_env = {
-                "PATH": os.environ.get("PATH", ""),
+                "PATH": os.pathsep.join(self.command_path),
                 "HOME": str(home_path),
                 "DOCKER_CONFIG": str(docker_config_path),
+                "DOCKER_HOST": "unix:///tmp/nonexistent-test-daemon.sock",
             }
-            for key in ("DOCKER_HOST", "DOCKER_CONTEXT"):
-                if os.environ.get(key):
-                    process_env[key] = os.environ[key]
             completed = subprocess.run(
                 command,
                 cwd=root,
@@ -1614,10 +1833,15 @@ def build_compose_render(
         capability_resolver=capability_resolver,
         role_values=render_role_values,
     )
-    rendered = renderer.render_json(compose_text, parse_env(env_text, schema=schema))
+    rendered = renderer.render_json(
+        compose_text,
+        parse_env(env_text, schema=schema),
+        project_directory=source.version_root if source is not None else None,
+    )
     validate_secret_role_isolation(rendered)
     _validate_role_render_projection(rendered, render_role_values or {})
     return RenderedConfiguration(
+        compose_text=compose_text,
         env_text=env_text,
         compose_json=rendered,
         env_fingerprint=sha256(env_text.encode("utf-8")),
@@ -1714,7 +1938,11 @@ def render_env(
         values = values.values
     if CONTROLLED_CAPABILITY_KEY in values:
         raise _error("CONTROL_FIELD_STATIC_VALUE_FORBIDDEN")
-    normalized = schema.normalize(values) if schema is not None else {str(k): str(v) for k, v in values.items()}
+    normalized = (
+        schema.normalize(values)
+        if schema is not None
+        else {str(k): str(v) for k, v in values.items()}
+    )
     if schema is not None and CONTROLLED_CAPABILITY_KEY in schema.fields:
         rule = (capability_rules or {}).get(CONTROLLED_CAPABILITY_KEY)
         if rule != CapabilityRule(CONTROLLED_CAPABILITY_KEY):
@@ -1723,7 +1951,9 @@ def render_env(
             validate_role_database_snapshot(normalized, role_values, schema=schema)
         if source is None or not environment:
             raise _error("CAPABILITY_RESOLVER_REQUIRED")
-        if capability_resolver is None or not isinstance(capability_resolver, CapabilityResolver):
+        if capability_resolver is None or not isinstance(
+            capability_resolver, CapabilityResolver
+        ):
             raise _error("CAPABILITY_RESOLVER_REQUIRED")
         observation = capability_resolver.resolve(
             environment=environment,
@@ -1739,7 +1969,10 @@ def render_env(
             or observation.source_commit != source.source_commit
         ):
             raise _error("CAPABILITY_OBSERVATION_UNVALIDATED")
-        if config_revision is not None and observation.config_revision != config_revision:
+        if (
+            config_revision is not None
+            and observation.config_revision != config_revision
+        ):
             raise _error("CAPABILITY_OBSERVATION_STALE")
         normalized[CONTROLLED_CAPABILITY_KEY] = "true" if observation.value else "false"
     return _render_env_text(normalized)
@@ -1749,7 +1982,10 @@ def _render_env_text(values: Mapping[str, Any]) -> str:
     lines: list[str] = []
     for name in sorted(values):
         value = values[name]
-        bare_control = name == CONTROLLED_CAPABILITY_KEY and str(value) in {"true", "false"}
+        bare_control = name == CONTROLLED_CAPABILITY_KEY and str(value) in {
+            "true",
+            "false",
+        }
         encoded = str(value) if bare_control else _quote_env(value)
         lines.append(f"{name}={encoded}\n")
     return "".join(lines)
@@ -1774,17 +2010,15 @@ class CurrentConfigState:
 class RevisionStore(Protocol):
     """Small seam consumed by operation finalization and status."""
 
-    def current(self) -> CurrentConfigState | None:
-        ...
+    def current(self) -> CurrentConfigState | None: ...
 
-    def read_current(self) -> CurrentConfigState | None:
-        ...
+    def read_current(self) -> CurrentConfigState | None: ...
 
-    def publish(self, *, base_revision: str, revision: ConfigRevision) -> CurrentConfigState:
-        ...
+    def publish(
+        self, *, base_revision: str, revision: ConfigRevision
+    ) -> CurrentConfigState: ...
 
-    def read_revision(self, revision: str) -> ConfigRevision:
-        ...
+    def read_revision(self, revision: str) -> ConfigRevision: ...
 
 
 class CurrentConfigStore:
@@ -1825,7 +2059,9 @@ class CurrentConfigStore:
     def read_current(self) -> CurrentConfigState | None:
         if not self.pointer_path.exists():
             return None
-        raw = self._reader(self.pointer_path, expected_uid=self.expected_uid, private=True)
+        raw = self._reader(
+            self.pointer_path, expected_uid=self.expected_uid, private=True
+        )
         try:
             pointer = json.loads(raw)
         except (UnicodeError, ValueError) as exc:
@@ -1870,7 +2106,9 @@ class CurrentConfigStore:
     def read_active_selection(self) -> dict[str, Any] | None:
         if not self.active_selection_path.exists():
             return None
-        raw = self._reader(self.active_selection_path, expected_uid=self.expected_uid, private=True)
+        raw = self._reader(
+            self.active_selection_path, expected_uid=self.expected_uid, private=True
+        )
         try:
             value = json.loads(raw)
         except (UnicodeError, ValueError) as exc:
@@ -1932,7 +2170,9 @@ class CurrentConfigStore:
             return
         self._writer(path, payload, mode=0o600, replace=False)
 
-    def publish(self, *, base_revision: str, revision: ConfigRevision) -> CurrentConfigState:
+    def publish(
+        self, *, base_revision: str, revision: ConfigRevision
+    ) -> CurrentConfigState:
         if revision.environment != self.environment:
             raise _error("CURRENT_CONFIG_IDENTITY_MISMATCH")
         current = self.read_current()
@@ -1966,7 +2206,9 @@ class CurrentConfigStore:
                     "config_digest": current.config_digest,
                 }
             )
-        self._writer(self.pointer_path, canonical_bytes(pointer), mode=0o600, expected=expected)
+        self._writer(
+            self.pointer_path, canonical_bytes(pointer), mode=0o600, expected=expected
+        )
         readback = self.read_current()
         if (
             readback is None

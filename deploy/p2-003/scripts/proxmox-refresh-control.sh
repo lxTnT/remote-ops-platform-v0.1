@@ -4,6 +4,7 @@ umask 077
 
 ROOT_DIR="$(cd "$(dirname "$BASH_SOURCE")/.." && pwd -P)"
 LOCK_PATH="/run/lock/remote-ops-p2-003-proxmox-refresh-control.lock"
+HIGH_LOCK_PATH="/run/lock/remote-ops-v2-operations.lock"
 
 fixed_failure() {
   printf 'RESULT: FAIL\nCODE: %s\nCONTROL_CODE: NOT_ATTEMPTED\nFENCE_STATE: UNKNOWN\nDRAIN_STATE: NOT_ATTEMPTED\nRESIDUAL_PRESENT: false\n' "$1"
@@ -97,6 +98,7 @@ bash_pid = int(sys.argv[2])
 script_path = Path(sys.argv[3])
 arguments = sys.argv[4:]
 lock_path = Path("/run/lock/remote-ops-p2-003-proxmox-refresh-control.lock")
+high_lock_path = Path("/run/lock/remote-ops-v2-operations.lock")
 parent_lock_fd: int | None = None
 parent_journal_path: Path | None = None
 gate_parent = Path("/var/lib/remote-ops")
@@ -219,12 +221,42 @@ def assert_parent_join() -> None:
     if parent_journal_path is None or parent_lock_fd < 0:
         raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
     try:
+        def trusted_parent_chain(path: Path) -> None:
+            if not path.is_absolute():
+                raise OSError
+            current = Path(path.anchor)
+            for part in path.parts[1:]:
+                current = current / part
+                item = os.lstat(current)
+                if not stat.S_ISDIR(item.st_mode) or stat.S_ISLNK(item.st_mode) or item.st_uid != 0:
+                    raise OSError
+                mode = stat.S_IMODE(item.st_mode)
+                if mode & 0o022 and not mode & stat.S_ISVTX:
+                    raise OSError
+
         if bash_pid != os.getppid():
+            raise OSError
+        high_item = os.lstat(high_lock_path)
+        if (
+            not stat.S_ISREG(high_item.st_mode)
+            or stat.S_ISLNK(high_item.st_mode)
+            or high_item.st_uid != 0
+            or stat.S_IMODE(high_item.st_mode) != 0o600
+            or high_item.st_nlink != 1
+        ):
             raise OSError
         lock_item = os.fstat(parent_lock_fd)
         inherited = os.stat(f"/proc/{bash_pid}/fd/{parent_lock_fd}")
         fdinfo = Path(f"/proc/{bash_pid}/fdinfo/{parent_lock_fd}").read_text(encoding="ascii")
-        if (lock_item.st_dev, lock_item.st_ino) != (inherited.st_dev, inherited.st_ino):
+        if (
+            not stat.S_ISREG(lock_item.st_mode)
+            or stat.S_ISLNK(lock_item.st_mode)
+            or lock_item.st_uid != 0
+            or stat.S_IMODE(lock_item.st_mode) != 0o600
+            or lock_item.st_nlink != 1
+            or (lock_item.st_dev, lock_item.st_ino) != (high_item.st_dev, high_item.st_ino)
+            or (inherited.st_dev, inherited.st_ino) != (high_item.st_dev, high_item.st_ino)
+        ):
             raise OSError
         if not re.search(
             r"^lock:\s+[0-9]+:\s+FLOCK\s+ADVISORY\s+WRITE(?:\s|$)",
@@ -232,10 +264,12 @@ def assert_parent_join() -> None:
             re.MULTILINE,
         ):
             raise OSError
+        trusted_parent_chain(parent_journal_path.parent)
         journal_item = os.lstat(parent_journal_path)
         if (
             not stat.S_ISREG(journal_item.st_mode)
             or stat.S_ISLNK(journal_item.st_mode)
+            or journal_item.st_uid != 0
             or journal_item.st_nlink != 1
             or stat.S_IMODE(journal_item.st_mode) != 0o600
         ):
@@ -250,11 +284,71 @@ def assert_parent_join() -> None:
             )
             or payload.get("phase") in {"COMPLETE", "COMMITTED"}
             or payload.get("status") not in {"IN_PROGRESS", "UNKNOWN", "FINALIZATION_PENDING"}
+            or payload.get("kind") not in {None, "config", "deploy", "pve"}
         ):
             raise OSError
         bound = payload.get("high_lock_path")
-        if bound and not os.path.samestat(os.stat(bound), inherited):
+        if bound != str(high_lock_path) or not os.path.samestat(os.stat(high_lock_path), inherited):
             raise OSError
+        environment = payload.get("environment")
+        if not isinstance(environment, str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", environment
+        ):
+            raise OSError
+        kind = payload.get("kind")
+        if kind in {"config", "deploy"}:
+            plan = payload.get("plan")
+            if not isinstance(plan, dict) or plan.get("kind") != kind:
+                raise OSError
+            project = plan.get("project")
+            version_root = plan.get("version_root")
+            source = plan.get("source_commit")
+            target = plan.get("target_revision")
+            if kind == "deploy" and action == "disable":
+                metadata = plan.get("metadata")
+                if not isinstance(metadata, dict):
+                    raise OSError
+                version_root = metadata.get("previous_version_root")
+                source = metadata.get("previous_source_commit")
+            if (
+                not isinstance(project, str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", project)
+                or not isinstance(version_root, str)
+                or not os.path.isabs(version_root)
+                or os.path.normpath(version_root) != os.path.normpath(str(root))
+                or not isinstance(source, str)
+                or not re.fullmatch(r"[0-9a-f]{40}", source)
+                or not isinstance(target, str)
+                or not re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", target)
+            ):
+                raise OSError
+        elif kind == "pve":
+            if payload.get("action") not in {"enable", "disable"}:
+                raise OSError
+        elif payload.get("operation") == "owner-restore":
+            version_root = payload.get("version_root")
+            source = payload.get("source_commit")
+            config_revision = payload.get("config_revision")
+            if (
+                not isinstance(version_root, str)
+                or not os.path.isabs(version_root)
+                or os.path.normpath(version_root) != os.path.normpath(str(root))
+                or not isinstance(source, str)
+                or not re.fullmatch(r"[0-9a-f]{40}", source)
+                or not isinstance(config_revision, str)
+                or not re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", config_revision)
+                or type(payload.get("target_enabled")) is not bool
+            ):
+                raise OSError
+        else:
+            raise OSError
+        if kind != "pve":
+            source_path = root / "SOURCE-COMMIT.txt"
+            if not source_path.is_file():
+                source_path = root / "offline-images" / "SOURCE-COMMIT.txt"
+            source_raw, _source_item = read_trusted_path(source_path)
+            if source_raw.decode("ascii").strip() != source:
+                raise OSError
     except (OSError, UnicodeError, ValueError, TypeError, json.JSONDecodeError):
         raise RuntimeError("CONTROL_PRECONDITION_CHANGED") from None
 

@@ -1,7 +1,9 @@
 """One finite command surface. Runtime effects live in RuntimeApplication."""
+
 from __future__ import annotations
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -19,68 +21,209 @@ class _Parser(argparse.ArgumentParser):
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser=_Parser(prog='remoteops',description='Fixed version material, configuration and runtime actions')
-    parser.add_argument('--registry-root',type=Path,default=Path('/etc/remote-ops/environments'))
-    parser.add_argument('--environment')
-    parser.add_argument('--version-directory',type=Path)
-    commands=parser.add_subparsers(dest='family',required=True,parser_class=_Parser)
-    release=commands.add_parser('release').add_subparsers(dest='action',required=True,parser_class=_Parser)
-    prepare=release.add_parser('prepare')
-    for key in ['native-result','source-root','source-commit','output-root','version','notes']:
-        prepare.add_argument('--'+key,required=True)
-    config=commands.add_parser('config').add_subparsers(dest='action',required=True,parser_class=_Parser)
-    importer=config.add_parser('import');importer.add_argument('--snapshot',required=True);importer.add_argument('--revision',required=True)
-    plan=config.add_parser('plan');plan.add_argument('--base-revision',required=True);plan.add_argument('--target-revision',required=True);plan.add_argument('--fields',nargs='+',required=True);plan.add_argument('--output',required=True)
-    apply=config.add_parser('apply');apply.add_argument('--plan',required=True)
-    reconcile=config.add_parser('reconcile');reconcile.add_argument('--action-choice',choices=['adopt','restore'],required=True);reconcile.add_argument('--fields',nargs='+',required=True);reconcile.add_argument('--target-revision',required=True)
-    deploy=commands.add_parser('deploy').add_subparsers(dest='action',required=True,parser_class=_Parser)
-    plan=deploy.add_parser('plan');plan.add_argument('--target-revision',required=True);plan.add_argument('--services',nargs='+',required=True);plan.add_argument('--output',required=True)
-    apply=deploy.add_parser('apply');apply.add_argument('--plan',required=True)
-    resume=deploy.add_parser('resume');resume.add_argument('--operation-id',required=True)
-    commands.add_parser('status')
-    logs=commands.add_parser('logs');logs.add_argument('--services',nargs='*',default=[])
-    pve=commands.add_parser('pve').add_subparsers(dest='action',required=True,parser_class=_Parser)
-    for action in ['status','enable','disable','restore-preserve','restore-off']:
+    parser = _Parser(
+        prog="remoteops",
+        description="Fixed version material, configuration and runtime actions",
+    )
+    parser.add_argument(
+        "--registry-root", type=Path, default=Path("/etc/remote-ops/environments")
+    )
+    parser.add_argument("--environment")
+    parser.add_argument("--version-directory", type=Path)
+    commands = parser.add_subparsers(dest="family", required=True, parser_class=_Parser)
+    release = commands.add_parser("release").add_subparsers(
+        dest="action", required=True, parser_class=_Parser
+    )
+    prepare = release.add_parser("prepare")
+    for key in [
+        "native-result",
+        "source-root",
+        "source-commit",
+        "output-root",
+        "version",
+        "notes",
+    ]:
+        prepare.add_argument("--" + key, required=True)
+    config = commands.add_parser("config").add_subparsers(
+        dest="action", required=True, parser_class=_Parser
+    )
+    importer = config.add_parser("import")
+    importer.add_argument("--snapshot", required=True)
+    importer.add_argument("--revision", required=True)
+    plan = config.add_parser("plan")
+    plan.add_argument("--base-revision", required=True)
+    plan.add_argument("--target-revision", required=True)
+    plan.add_argument("--fields", nargs="+", required=True)
+    plan.add_argument("--output", required=True)
+    apply = config.add_parser("apply")
+    apply.add_argument("--plan", required=True)
+    reconcile = config.add_parser("reconcile")
+    reconcile.add_argument(
+        "--action-choice", choices=["adopt", "restore"], required=True
+    )
+    reconcile.add_argument("--fields", nargs="+", required=True)
+    reconcile.add_argument("--target-revision", required=True)
+    deploy = commands.add_parser("deploy").add_subparsers(
+        dest="action", required=True, parser_class=_Parser
+    )
+    plan = deploy.add_parser("plan")
+    plan.add_argument("--target-revision", required=True)
+    plan.add_argument("--services", nargs="+", required=True)
+    plan.add_argument("--output", required=True)
+    apply = deploy.add_parser("apply")
+    apply.add_argument("--plan", required=True)
+    resume = deploy.add_parser("resume")
+    resume.add_argument("--operation-id", required=True)
+    commands.add_parser("status")
+    logs = commands.add_parser("logs")
+    logs.add_argument("--services", nargs="*", default=[])
+    pve = commands.add_parser("pve").add_subparsers(
+        dest="action", required=True, parser_class=_Parser
+    )
+    for action in ["status", "enable", "disable", "restore-preserve", "restore-off"]:
         pve.add_parser(action)
     return parser
 
 
-def _public(value: dict[str,Any]) -> dict[str,Any]:
+def _public(value: dict[str, Any]) -> dict[str, Any]:
     # Plans/configuration themselves are private files. Only fixed operational
     # identity and outcome fields leave the facade; raw logs and env never do.
-    keys={'status','code','phase','operation_id','plan_id','environment','source_commit','version','version_root','project','revision','last_committed_revision','config_revision_at_selection','affected_services','output_path','admission','env_enabled','worker_state','inflight','log_lines_examined','reason_counts'}
-    return {key:item for key,item in value.items() if key in keys}
+    keys = {
+        "status",
+        "code",
+        "phase",
+        "operation_id",
+        "plan_id",
+        "environment",
+        "source_commit",
+        "version",
+        "version_root",
+        "project",
+        "revision",
+        "last_committed_revision",
+        "config_revision_at_selection",
+        "affected_services",
+        "output_path",
+        "admission",
+        "env_enabled",
+        "worker_state",
+        "inflight",
+        "log_lines_examined",
+        "reason_counts",
+    }
+    result = {
+        key: item
+        for key, item in value.items()
+        if key in keys and isinstance(item, (str, int, bool, type(None)))
+    }
+    services = value.get("affected_services")
+    if isinstance(services, (list, tuple)) and all(
+        isinstance(item, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", item)
+        for item in services
+    ):
+        result["affected_services"] = list(services)
+    reasons = value.get("reason_counts")
+    if isinstance(reasons, dict):
+        result["reason_counts"] = {
+            key: item
+            for key, item in reasons.items()
+            if isinstance(key, str)
+            and re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}", key)
+            and type(item) is int
+            and item >= 0
+        }
+    sections = {
+        "actual": {
+            "env_enabled",
+            "db_enabled",
+            "worker_state",
+            "admission",
+            "inflight",
+        },
+        "current_config": {"revision", "environment", "source_commit"},
+        "active_deployment": {
+            "version_root",
+            "source_commit",
+            "config_revision_at_selection",
+            "operation_id",
+        },
+        "journal": {"status", "phase", "operation_id", "target_revision", "kind"},
+    }
+    for name, allowed in sections.items():
+        section = value.get(name)
+        if isinstance(section, dict):
+            result[name] = {
+                key: item
+                for key, item in section.items()
+                if key in allowed and isinstance(item, (str, int, bool, type(None)))
+            }
+    return result
 
 
-def main(argv: list[str] | None=None, *, application_factory: Any=None, stdout: Any=None, stderr: Any=None) -> int:
-    stdout=stdout or sys.stdout;stderr=stderr or sys.stderr
+def main(
+    argv: list[str] | None = None,
+    *,
+    application_factory: Any = None,
+    stdout: Any = None,
+    stderr: Any = None,
+) -> int:
+    stdout = stdout or sys.stdout
+    stderr = stderr or sys.stderr
     try:
-        args=_parser().parse_args(argv)
-        if args.family=='release':
+        args = _parser().parse_args(argv)
+        if args.family == "release":
             from .material import prepare_release
-            result=prepare_release(args.native_result,output_root=args.output_root,source_commit=args.source_commit,version=args.version,source_root=args.source_root,change_notes=Path(args.notes))
-            payload={'status':result.status,'version':args.version,'version_root':str(result.root),'source_commit':args.source_commit}
+
+            result = prepare_release(
+                args.native_result,
+                output_root=args.output_root,
+                source_commit=args.source_commit,
+                version=args.version,
+                source_root=args.source_root,
+                change_notes=Path(args.notes),
+            )
+            payload = {
+                "status": result.status,
+                "version": args.version,
+                "version_root": str(result.root),
+                "source_commit": args.source_commit,
+            }
         else:
             if not args.environment:
                 raise _InputError()
             if application_factory is None:
                 from .application import RuntimeApplication
-                application_factory=RuntimeApplication
-            application=application_factory(registry_root=args.registry_root,environment=args.environment,version_root=args.version_directory)
-            values=vars(args).copy();family=values.pop('family');action=values.pop('action',None)
-            for key in ['registry_root','environment','version_directory']:values.pop(key,None)
-            request={'command':family+(' '+action if action else ''),**values}
-            payload=_public(dict(application.execute(request)))
-        print(json.dumps(payload,sort_keys=True),file=stdout)
+
+                application_factory = RuntimeApplication
+            application = application_factory(
+                registry_root=args.registry_root,
+                environment=args.environment,
+                version_root=args.version_directory,
+            )
+            values = vars(args).copy()
+            family = values.pop("family")
+            action = values.pop("action", None)
+            for key in ["registry_root", "environment", "version_directory"]:
+                values.pop(key, None)
+            request = {"command": family + (" " + action if action else ""), **values}
+            payload = _public(dict(application.execute(request)))
+        print(json.dumps(payload, sort_keys=True), file=stdout)
         return 0
     except _InputError:
-        print(json.dumps({'status':'FAIL','code':'CLI_INPUT_INVALID'}),file=stderr);return 2
+        print(json.dumps({"status": "FAIL", "code": "CLI_INPUT_INVALID"}), file=stderr)
+        return 2
     except ReleaseError as exc:
-        print(json.dumps({'status':'FAIL','code':exc.code}),file=stderr);return 1
+        print(json.dumps({"status": "FAIL", "code": exc.code}), file=stderr)
+        return 1
     except SystemExit as exc:
         return int(exc.code or 0)
     except Exception:
-        print(json.dumps({'status':'FAIL','code':'OPERATION_INTERNAL_ERROR'}),file=stderr);return 1
+        print(
+            json.dumps({"status": "FAIL", "code": "OPERATION_INTERNAL_ERROR"}),
+            file=stderr,
+        )
+        return 1
 
 
-if __name__=='__main__':raise SystemExit(main())
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -145,13 +145,19 @@ class OwnerControllerTests(unittest.TestCase):
             self.assertEqual(resumed.status, "COMMITTED")
             self.assertEqual(adapter.calls, before + ["observe"])
 
+    @unittest.skipUnless(os.name == "posix", "cross-process durable owner resume is POSIX-only")
     def test_pending_owner_finalization_can_resume_from_journal_only(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             adapter = FakeControlAdapter(db_enabled=False, env_enabled=False)
             first_controller = self._controller(adapter, root)
             first_controller.fail_publication = True
-            first = first_controller.restore(self._state(True, False, False), final_state="preserve")
+            env_path = root / "env"
+            env_path.write_bytes(_env(False))
+            env_path.chmod(0o600)
+            state = self._state(True, False, False)
+            state.env_path = env_path
+            first = first_controller.restore(state, final_state="preserve")
             second_controller = self._controller(adapter, root)
             resumed = second_controller.resume(first.operation_id)
             self.assertEqual(resumed.status, "COMMITTED")

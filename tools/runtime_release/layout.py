@@ -37,7 +37,11 @@ def _is_regular(path: Path) -> bool:
         info = path.lstat()
     except OSError:
         return False
-    return stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode) and info.st_nlink == 1
+    return (
+        stat.S_ISREG(info.st_mode)
+        and not stat.S_ISLNK(info.st_mode)
+        and info.st_nlink == 1
+    )
 
 
 def _is_directory(path: Path) -> bool:
@@ -205,7 +209,9 @@ class Layout:
 
     def path(self, relative: str | os.PathLike[str]) -> Path:
         candidate = Path(relative)
-        if candidate.is_absolute() or candidate.as_posix() != str(relative).replace("\\", "/"):
+        if candidate.is_absolute() or candidate.as_posix() != str(relative).replace(
+            "\\", "/"
+        ):
             _fail("LAYOUT_PATH_INVALID")
         if any(part in {"", ".", ".."} for part in candidate.parts):
             _fail("LAYOUT_PATH_INVALID")
@@ -303,15 +309,30 @@ def resolve_layout(
             _fail("LEGACY_LAYOUT_NOT_ALLOWED")
         return _resolve_legacy(root, expected_source=expected_source)
     root = _safe_existing(root, directory=True)
-    flat_markers = (root / "scripts", root / "VERSION.json", root / "MANIFEST-SHA256.txt")
-    if not all(_is_directory(flat_markers[0]) if marker == flat_markers[0] else _is_regular(marker) for marker in flat_markers):
+    flat_markers = (
+        root / "scripts",
+        root / "VERSION.json",
+        root / "MANIFEST-SHA256.txt",
+    )
+    if not all(
+        _is_directory(flat_markers[0])
+        if marker == flat_markers[0]
+        else _is_regular(marker)
+        for marker in flat_markers
+    ):
         # A directory that looks like a package but is incomplete should fail
         # as a flat layout; it must not silently become a legacy path.
-        if (root / "scripts").exists() or (root / "VERSION.json").exists() or (root / "MANIFEST-SHA256.txt").exists():
+        if (
+            (root / "scripts").exists()
+            or (root / "VERSION.json").exists()
+            or (root / "MANIFEST-SHA256.txt").exists()
+        ):
             _fail("LAYOUT_INCOMPLETE")
         _fail("LAYOUT_NOT_FOUND")
     manifest, version_record, source = _validate_manifest(root)
-    actual_version = str(version_record.get("product_version", version_record.get("version", "")))
+    actual_version = str(
+        version_record.get("product_version", version_record.get("version", ""))
+    )
     if expected_source is not None:
         if not _SHA.fullmatch(expected_source) or source != expected_source:
             _fail("SOURCE_COMMIT_MISMATCH")

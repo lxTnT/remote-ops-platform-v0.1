@@ -17,9 +17,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
 
-from .core import ReleaseError, atomic_write, canonical_bytes, read_ordinary, read_private_json
+from .core import (
+    ReleaseError,
+    atomic_write,
+    canonical_bytes,
+    read_ordinary,
+    read_private_json,
+)
 from .config import ConfigPlan, CurrentConfigStore, RevisionStore
-from .locks import HeldLock, HighMutex
+from .locks import (
+    DEFAULT_CONTROL_LOCK_PATH,
+    DEFAULT_HIGH_LOCK_PATH,
+    HeldLock,
+    HighMutex,
+)
 from .owner import (
     ActionOutcome,
     ControlObservation,
@@ -55,8 +66,6 @@ DEPLOYMENT_PHASES = (
 )
 _READ_ONLY = {"status", "logs", "plan"}
 _DRAIN_POLICIES = {"pve"}
-DEFAULT_HIGH_LOCK_PATH = Path("/run/lock/remote-ops-v2-operations.lock")
-DEFAULT_CONTROL_LOCK_PATH = Path("/run/lock/remote-ops-p2-003-proxmox-refresh-control.lock")
 
 
 def _raise(code: str) -> None:
@@ -97,11 +106,17 @@ class ActionAdapter(Protocol):
 
     def read_admission(self) -> bool | None: ...
 
-    def disable(self, *, reason: str, **kwargs: Any) -> ActionOutcome | Mapping[str, Any] | None: ...
+    def disable(
+        self, *, reason: str, **kwargs: Any
+    ) -> ActionOutcome | Mapping[str, Any] | None: ...
 
-    def enable(self, *, reason: str, **kwargs: Any) -> ActionOutcome | Mapping[str, Any] | None: ...
+    def enable(
+        self, *, reason: str, **kwargs: Any
+    ) -> ActionOutcome | Mapping[str, Any] | None: ...
 
-    def up(self, services: Sequence[str], *, root: Path, project: str) -> ActionOutcome | Mapping[str, Any] | None: ...
+    def up(
+        self, services: Sequence[str], *, root: Path, project: str
+    ) -> ActionOutcome | Mapping[str, Any] | None: ...
 
     def logs(self, services: Sequence[str], *, root: Path, project: str) -> Any: ...
 
@@ -257,11 +272,25 @@ class SubprocessActionAdapter:
         self.project = project
         self.control_script = Path(control_script).resolve()
         self.docker = docker
-        self.host_path = tuple(host_path or ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"))
+        self.host_path = tuple(
+            host_path
+            or (
+                "/usr/local/sbin",
+                "/usr/local/bin",
+                "/usr/sbin",
+                "/usr/bin",
+                "/sbin",
+                "/bin",
+            )
+        )
         self.last_argv: list[str] = []
 
     def _env(self) -> dict[str, str]:
-        return {"PATH": os.pathsep.join(self.host_path), "HOME": "/root", "LANG": "C.UTF-8"}
+        return {
+            "PATH": os.pathsep.join(self.host_path),
+            "HOME": "/root",
+            "LANG": "C.UTF-8",
+        }
 
     def _control(
         self,
@@ -271,9 +300,11 @@ class SubprocessActionAdapter:
         parent_lock: HeldLock | None = None,
         journal_path: Path | None = None,
     ) -> ActionOutcome:
-        argv = [str(self.control_script), action] if action in {"status", "observation"} else [
-            str(self.control_script), action, "--reason", reason
-        ]
+        argv = (
+            [str(self.control_script), action]
+            if action in {"status", "observation"}
+            else [str(self.control_script), action, "--reason", reason]
+        )
         pass_fds: tuple[int, ...] = ()
         if parent_lock is not None:
             argv.extend(["--parent-fd", str(parent_lock.fd)])
@@ -302,8 +333,15 @@ class SubprocessActionAdapter:
             if separator:
                 fields[key.strip()] = value.strip()
         result = fields.get("RESULT", "FAIL")
-        status = "PASS" if completed.returncode == 0 and result == "PASS" else (
-            "UNKNOWN" if fields.get("CODE") in {"CONTROL_COMMIT_UNKNOWN", "CONTROL_OPERATION_UNKNOWN"} else "FAIL"
+        status = (
+            "PASS"
+            if completed.returncode == 0 and result == "PASS"
+            else (
+                "UNKNOWN"
+                if fields.get("CODE")
+                in {"CONTROL_COMMIT_UNKNOWN", "CONTROL_OPERATION_UNKNOWN"}
+                else "FAIL"
+            )
         )
         outcome = ActionOutcome(
             status,
@@ -325,12 +363,22 @@ class SubprocessActionAdapter:
         except (TypeError, ValueError, json.JSONDecodeError):
             return ControlObservation(None, None, None, None, True)
         if not isinstance(fields, dict) or set(fields) != {
-            "env_enabled", "db_enabled", "worker_state", "admission", "inflight"
+            "env_enabled",
+            "db_enabled",
+            "worker_state",
+            "admission",
+            "inflight",
         }:
             return ControlObservation(None, None, None, None, True)
-        if any(value is not None and type(value) is not bool for value in (
-            fields["env_enabled"], fields["db_enabled"], fields["admission"], fields["inflight"]
-        )):
+        if any(
+            value is not None and type(value) is not bool
+            for value in (
+                fields["env_enabled"],
+                fields["db_enabled"],
+                fields["admission"],
+                fields["inflight"],
+            )
+        ):
             return ControlObservation(None, None, None, None, True)
         worker_state = fields["worker_state"]
         if worker_state not in {"UNKNOWN", "NONE", "STOPPED", "RUNNING", "ENABLED"}:
@@ -354,7 +402,9 @@ class SubprocessActionAdapter:
         return self.observe().admission
 
     def up(self, services: Sequence[str], *, root: Path, project: str) -> ActionOutcome:
-        if not services or any(not service or service.startswith("-") for service in services):
+        if not services or any(
+            not service or service.startswith("-") for service in services
+        ):
             return ActionOutcome("FAIL", "SERVICE_TARGET_INVALID")
         argv = [
             self.docker,
@@ -388,7 +438,11 @@ class SubprocessActionAdapter:
             )
         except OSError:
             return ActionOutcome("UNKNOWN", "SERVICE_ACTION_UNKNOWN")
-        return ActionOutcome("PASS", "SERVICES_APPLIED") if completed.returncode == 0 else ActionOutcome("FAIL", "SERVICES_APPLY_FAILED")
+        return (
+            ActionOutcome("PASS", "SERVICES_APPLIED")
+            if completed.returncode == 0
+            else ActionOutcome("FAIL", "SERVICES_APPLY_FAILED")
+        )
 
     def logs(self, services: Sequence[str], *, root: Path, project: str) -> list[str]:
         argv = [
@@ -421,10 +475,14 @@ class SubprocessActionAdapter:
             )
         except OSError:
             return []
-        return [
-            "LOGS_READ",
-            f"LINES={len((completed.stdout or '').splitlines())}",
-        ] if completed.returncode == 0 else ["LOGS_READ_FAILED"]
+        return (
+            [
+                "LOGS_READ",
+                f"LINES={len((completed.stdout or '').splitlines())}",
+            ]
+            if completed.returncode == 0
+            else ["LOGS_READ_FAILED"]
+        )
 
 
 class LegacySubprocessActionAdapter(SubprocessActionAdapter):
@@ -447,7 +505,9 @@ class LegacySubprocessActionAdapter(SubprocessActionAdapter):
         worker_projection: Callable[[Path, str], str | None] | None = None,
         docker: str = "docker",
     ):
-        super().__init__(root=root, project=project, control_script=control_script, docker=docker)
+        super().__init__(
+            root=root, project=project, control_script=control_script, docker=docker
+        )
         self.admission_reader = admission_reader
         self.worker_projection = worker_projection or self._docker_worker_projection
 
@@ -556,18 +616,34 @@ class OperationEngine:
         revision_store: RevisionStore | None = None,
         active_store: CurrentConfigStore | None = None,
         file_publisher: Callable[[OperationPlan, str], Any] | None = None,
+        completion_publisher: Callable[[OperationPlan], Any] | None = None,
+        target_adapter_factory: Callable[[OperationPlan], ActionAdapter] | None = None,
         owner_controller: OwnerController | None = None,
     ):
         self.root = Path(root).resolve()
         self.environment = environment
         self.project = self._validate_project(project)
         self.adapter = adapter
-        self.journal_dir = Path(journal_dir) if journal_dir is not None else self.root / ".runtime-release" / "journal"
-        self.high_lock_path = Path(high_lock_path) if high_lock_path is not None else DEFAULT_HIGH_LOCK_PATH
-        self.control_lock_path = Path(control_lock_path) if control_lock_path is not None else DEFAULT_CONTROL_LOCK_PATH
+        self.journal_dir = (
+            Path(journal_dir)
+            if journal_dir is not None
+            else self.root / ".runtime-release" / "journal"
+        )
+        self.high_lock_path = (
+            Path(high_lock_path)
+            if high_lock_path is not None
+            else DEFAULT_HIGH_LOCK_PATH
+        )
+        self.control_lock_path = (
+            Path(control_lock_path)
+            if control_lock_path is not None
+            else DEFAULT_CONTROL_LOCK_PATH
+        )
         self.revision_store = revision_store
         self.active_store = active_store
         self.file_publisher = file_publisher
+        self.completion_publisher = completion_publisher
+        self.target_adapter_factory = target_adapter_factory
         self.owner_controller = owner_controller
 
     def plan_config(
@@ -607,7 +683,9 @@ class OperationEngine:
             kind="config",
             environment=self.environment,
             project=self._validate_project(project or self.project),
-            target_revision=self._required_identity(str(target_revision), "target revision"),
+            target_revision=self._required_identity(
+                str(target_revision), "target revision"
+            ),
             version_root=version_root,
             source_commit=source_commit,
             services=self._normalize_services(services),
@@ -681,7 +759,9 @@ class OperationEngine:
             _raise("OPERATION_KIND_INVALID")
         return self.apply(candidate)
 
-    def apply_deployment(self, plan: OperationPlan | Mapping[str, Any]) -> OperationResult:
+    def apply_deployment(
+        self, plan: OperationPlan | Mapping[str, Any]
+    ) -> OperationResult:
         candidate = OperationPlan.from_value(plan)
         if candidate.kind != "deploy":
             _raise("OPERATION_KIND_INVALID")
@@ -694,7 +774,10 @@ class OperationEngine:
             _raise("OPERATION_ID_MISMATCH")
         status = context.get("status")
         if status == "UNKNOWN":
-            if context.get("resume_action") == "files_publish" and self.file_publisher is not None:
+            if (
+                context.get("resume_action") == "files_publish"
+                and self.file_publisher is not None
+            ):
                 plan = OperationPlan.from_value(context["plan"])
                 try:
                     with HighMutex(self.high_lock_path) as high:
@@ -703,29 +786,63 @@ class OperationEngine:
                 except Exception:
                     published = None
                 evidence = _outcome(published)
-                if evidence.status in {"PASS", "SUCCESS", "OK"} and evidence.fields.get("published") is True:
+                if (
+                    evidence.status in {"PASS", "SUCCESS", "OK"}
+                    and evidence.fields.get("published") is True
+                ):
                     context.pop("resume_action", None)
                     context["phase"] = "FILES_PUBLISHED"
                     context["status"] = "IN_PROGRESS"
                     if not plan.need_drain and not plan.services:
                         context["phase"] = "FEATURES_RESTORED"
+                        context["external_effects_confirmed"] = True
                         self._write_journal(context)
-                        self._publish_revision(context)
+                        if self._complete_effects(context, plan):
+                            self._publish_revision(context)
                     else:
-                        context["status"] = "FINALIZATION_PENDING"
+                        context["status"] = "UNKNOWN"
+                        context["phase"] = "UNKNOWN"
                         context["detail"] = "FILES_PUBLISHED_NEEDS_CONTINUATION"
                         self._write_journal(context)
                     return self._result(context)
+            if context.get("external_effects_confirmed") is True and not context.get(
+                "effect_completed"
+            ):
+                plan = OperationPlan.from_value(context["plan"])
+                if self._complete_effects(context, plan):
+                    if plan.kind == "config":
+                        self._publish_revision(context, allow_retry=True)
+                    else:
+                        self._publish_active(context, allow_retry=True)
+                        self._publish_revision(context, allow_retry=True)
+                return self._result(context)
             observed = self._with_admission(_observe(self.adapter.observe()))
             return self._result(context, observed=observed)
         if status == "FINALIZATION_PENDING":
             # Only metadata finalization may be retried.  No control or Compose
             # action is replayed after an effect has become uncertain.
             requires_pve = "pve" in context.get("need_drain", ())
-            observed = self._with_admission(_observe(self.adapter.observe())) if requires_pve else None
+            observed = (
+                self._with_admission(_observe(self.adapter.observe()))
+                if requires_pve
+                else None
+            )
             if requires_pve and not self._metadata_effects_match(context, observed):
                 context["status"] = "UNKNOWN"
                 context["phase"] = "UNKNOWN"
+                self._write_journal(context)
+                return self._result(context, observed=observed)
+            if not context.get("effect_completed"):
+                if context.get("external_effects_confirmed") is True:
+                    plan = OperationPlan.from_value(context["plan"])
+                    if self._complete_effects(context, plan):
+                        if plan.kind == "config":
+                            self._publish_revision(context, allow_retry=True)
+                        else:
+                            self._publish_active(context, allow_retry=True)
+                            self._publish_revision(context, allow_retry=True)
+                    return self._result(context, observed=observed)
+                context["detail"] = "EFFECT_COMPLETION_RECEIPT_REQUIRED"
                 self._write_journal(context)
                 return self._result(context, observed=observed)
             if context.get("kind") == "config":
@@ -735,13 +852,17 @@ class OperationEngine:
                 self._publish_revision(context, allow_retry=True)
             return self._result(context, observed=observed)
         if status in {"COMMITTED", "COMPLETE"}:
-            return self._result(context, observed=self._with_admission(_observe(self.adapter.observe())))
+            return self._result(
+                context, observed=self._with_admission(_observe(self.adapter.observe()))
+            )
         # An in-progress journal has no process lease in this bounded API.  Do
         # not guess which external step completed; make it an explicit hold.
         context["status"] = "UNKNOWN"
         context["phase"] = "UNKNOWN"
         self._write_journal(context)
-        return self._result(context, observed=self._with_admission(_observe(self.adapter.observe())))
+        return self._result(
+            context, observed=self._with_admission(_observe(self.adapter.observe()))
+        )
 
     def resume_operation(self, operation_id: str) -> OperationResult:
         return self.resume(operation_id)
@@ -749,8 +870,14 @@ class OperationEngine:
     def status(self) -> dict[str, Any]:
         journal = self._latest_journal()
         observed = self._with_admission(_observe(self.adapter.observe()))
-        current = self.revision_store.current() if self.revision_store is not None else None
-        active = self.active_store.read_active_selection() if self.active_store is not None else None
+        current = (
+            self.revision_store.current() if self.revision_store is not None else None
+        )
+        active = (
+            self.active_store.read_active_selection()
+            if self.active_store is not None
+            else None
+        )
         return {
             "environment": self.environment,
             "last_committed_revision": current,
@@ -794,8 +921,12 @@ class OperationEngine:
         with HighMutex(self.high_lock_path) as high:
             result = self._control_call(action, high, journal)
         outcome = _outcome(result)
-        context["status"] = "PASS" if outcome.status in {"PASS", "SUCCESS", "OK"} else outcome.status
-        context["phase"] = "COMPLETE" if context["status"] == "PASS" else context["status"]
+        context["status"] = (
+            "PASS" if outcome.status in {"PASS", "SUCCESS", "OK"} else outcome.status
+        )
+        context["phase"] = (
+            "COMPLETE" if context["status"] == "PASS" else context["status"]
+        )
         self._write_journal(context)
         return outcome
 
@@ -808,7 +939,9 @@ class OperationEngine:
         operation_id = str(uuid.uuid4())
         journal_path = self.owner_controller.journal_dir / f"{operation_id}.json"
         with HighMutex(self.high_lock_path) as high:
-            if getattr(self.owner_controller.adapter, "child_acquires_control_lock", False):
+            if getattr(
+                self.owner_controller.adapter, "child_acquires_control_lock", False
+            ):
                 return self.owner_controller.restore(
                     state,
                     final_state=final_state,
@@ -843,21 +976,42 @@ class OperationEngine:
             if staged is None:
                 return self._unknown(context, "FILES_STAGE_EVIDENCE_MISSING")
             evidence = _outcome(staged)
-            if evidence.status not in {"PASS", "SUCCESS", "OK"} or evidence.fields.get("staged") is not True:
-                return self._record_outcome(context, evidence, "UNKNOWN" if evidence.status == "UNKNOWN" else "FAILED")
+            if (
+                evidence.status not in {"PASS", "SUCCESS", "OK"}
+                or evidence.fields.get("staged") is not True
+            ):
+                return self._record_outcome(
+                    context,
+                    evidence,
+                    "UNKNOWN" if evidence.status == "UNKNOWN" else "FAILED",
+                )
         admission_before: bool | None = None
         if "pve" in plan.need_drain:
             observed = self._with_admission(_observe(self.adapter.observe()))
-            if observed.admission is None or observed.db_enabled is None or observed.inflight is not False:
+            if (
+                observed.admission is None
+                or observed.db_enabled is None
+                or observed.inflight is not False
+            ):
                 return self._unknown(context, "CONTROL_STATE_UNKNOWN")
             admission_before = observed.admission
             context["admission_before"] = admission_before
             context["observed_before"] = self._observation_dict(observed)
-            result = self._control_call("disable", high, self._journal_path(plan.operation_id))
+            result = self._control_call(
+                "disable", high, self._journal_path(plan.operation_id)
+            )
             if _outcome(result).status not in {"PASS", "SUCCESS", "OK"}:
-                return self._record_outcome(context, result, "UNKNOWN" if _outcome(result).status == "UNKNOWN" else "FAILED")
+                return self._record_outcome(
+                    context,
+                    result,
+                    "UNKNOWN" if _outcome(result).status == "UNKNOWN" else "FAILED",
+                )
             after_disable = self._with_admission(_observe(self.adapter.observe()))
-            if after_disable.db_enabled is not False or after_disable.admission is not False or after_disable.worker_state not in {"STOPPED", "NONE"}:
+            if (
+                after_disable.db_enabled is not False
+                or after_disable.admission is not False
+                or after_disable.worker_state not in {"STOPPED", "NONE"}
+            ):
                 return self._unknown(context, "CONTROL_DRAIN_UNCONFIRMED")
         context["phase"] = "QUIESCED"
         context["admission_before"] = admission_before
@@ -874,35 +1028,62 @@ class OperationEngine:
                 return self._unknown(context, "FILES_PUBLISH_EVIDENCE_MISSING")
             evidence = _outcome(published)
             if evidence.status not in {"PASS", "SUCCESS", "OK"} or not (
-                evidence.fields.get("staged") is True and evidence.fields.get("published") is True
+                evidence.fields.get("staged") is True
+                and evidence.fields.get("published") is True
             ):
-                return self._record_outcome(context, evidence, "UNKNOWN" if evidence.status == "UNKNOWN" else "FAILED")
+                return self._record_outcome(
+                    context,
+                    evidence,
+                    "UNKNOWN" if evidence.status == "UNKNOWN" else "FAILED",
+                )
             context.pop("resume_action", None)
         context["phase"] = "FILES_PUBLISHED"
         self._write_journal(context)
         if plan.services:
             with high.control(self.control_lock_path):
-                result = _outcome(self.adapter.up(plan.services, root=Path(plan.version_root), project=plan.project))
+                result = _outcome(
+                    self.adapter.up(
+                        plan.services,
+                        root=Path(plan.version_root),
+                        project=plan.project,
+                    )
+                )
             if result.status not in {"PASS", "SUCCESS", "OK"}:
-                return self._record_outcome(context, result, "UNKNOWN" if result.status == "UNKNOWN" else "FAILED")
+                return self._record_outcome(
+                    context,
+                    result,
+                    "UNKNOWN" if result.status == "UNKNOWN" else "FAILED",
+                )
         context["phase"] = "SERVICES_APPLIED"
         self._write_journal(context)
         if "pve" not in plan.need_drain:
             context["pve_effect"] = "UNCHANGED_NO_DRAIN"
         elif admission_before:
-            result = self._control_call("enable", high, self._journal_path(plan.operation_id))
+            result = self._control_call(
+                "enable", high, self._journal_path(plan.operation_id)
+            )
             if _outcome(result).status not in {"PASS", "SUCCESS", "OK"}:
-                return self._record_outcome(context, result, "UNKNOWN" if _outcome(result).status == "UNKNOWN" else "FAILED")
+                return self._record_outcome(
+                    context,
+                    result,
+                    "UNKNOWN" if _outcome(result).status == "UNKNOWN" else "FAILED",
+                )
             observed = self._with_admission(_observe(self.adapter.observe()))
-            if observed.db_enabled is not True or observed.admission is not True or observed.worker_state not in {"RUNNING", "ENABLED"}:
+            if (
+                observed.db_enabled is not True
+                or observed.admission is not True
+                or observed.worker_state not in {"RUNNING", "ENABLED"}
+            ):
                 return self._unknown(context, "CONTROL_ENABLE_UNCONFIRMED")
         else:
             observed = self._with_admission(_observe(self.adapter.observe()))
             if observed.db_enabled is not False or observed.admission is not False:
                 return self._unknown(context, "CONTROL_OFF_STATE_CHANGED")
         context["phase"] = "FEATURES_RESTORED"
+        context["external_effects_confirmed"] = True
         self._write_journal(context)
-        self._publish_revision(context)
+        if self._complete_effects(context, plan):
+            self._publish_revision(context)
 
     def _apply_deployment(self, context: dict[str, Any], high: HeldLock) -> None:
         plan = OperationPlan.from_value(context["plan"])
@@ -911,23 +1092,46 @@ class OperationEngine:
         admission_before: bool | None = None
         if "pve" in plan.need_drain:
             observed = self._with_admission(_observe(self.adapter.observe()))
-            if observed.admission is None or observed.db_enabled is None or observed.inflight is not False:
+            if (
+                observed.admission is None
+                or observed.db_enabled is None
+                or observed.inflight is not False
+            ):
                 return self._unknown(context, "CONTROL_STATE_UNKNOWN")
             admission_before = observed.admission
             context["admission_before"] = admission_before
-            result = self._control_call("disable", high, self._journal_path(plan.operation_id))
+            result = self._control_call(
+                "disable", high, self._journal_path(plan.operation_id)
+            )
             if _outcome(result).status not in {"PASS", "SUCCESS", "OK"}:
-                return self._record_outcome(context, result, "UNKNOWN" if _outcome(result).status == "UNKNOWN" else "FAILED")
+                return self._record_outcome(
+                    context,
+                    result,
+                    "UNKNOWN" if _outcome(result).status == "UNKNOWN" else "FAILED",
+                )
             after_disable = self._with_admission(_observe(self.adapter.observe()))
-            if after_disable.db_enabled is not False or after_disable.admission is not False:
+            if (
+                after_disable.db_enabled is not False
+                or after_disable.admission is not False
+            ):
                 return self._unknown(context, "CONTROL_DRAIN_UNCONFIRMED")
         context["phase"] = "OLD_DRAINED"
         self._write_journal(context)
         if plan.services:
             with high.control(self.control_lock_path):
-                result = _outcome(self.adapter.up(plan.services, root=Path(plan.version_root), project=plan.project))
+                result = _outcome(
+                    self.adapter.up(
+                        plan.services,
+                        root=Path(plan.version_root),
+                        project=plan.project,
+                    )
+                )
             if result.status not in {"PASS", "SUCCESS", "OK"}:
-                return self._record_outcome(context, result, "UNKNOWN" if result.status == "UNKNOWN" else "FAILED")
+                return self._record_outcome(
+                    context,
+                    result,
+                    "UNKNOWN" if result.status == "UNKNOWN" else "FAILED",
+                )
         context["phase"] = "SERVICES_SWITCHED"
         self._write_journal(context)
         self._publish_active(context)
@@ -935,10 +1139,24 @@ class OperationEngine:
             return
         context["phase"] = "ACTIVE_SELECTED"
         self._write_journal(context)
+        if self.target_adapter_factory is not None:
+            try:
+                target_adapter = self.target_adapter_factory(plan)
+            except Exception:
+                return self._unknown(context, "TARGET_ADAPTER_UNKNOWN")
+            if target_adapter is None:
+                return self._unknown(context, "TARGET_ADAPTER_UNKNOWN")
+            self.adapter = target_adapter
         if admission_before:
-            result = self._control_call("enable", high, self._journal_path(plan.operation_id))
+            result = self._control_call(
+                "enable", high, self._journal_path(plan.operation_id)
+            )
             if _outcome(result).status not in {"PASS", "SUCCESS", "OK"}:
-                return self._record_outcome(context, result, "UNKNOWN" if _outcome(result).status == "UNKNOWN" else "FAILED")
+                return self._record_outcome(
+                    context,
+                    result,
+                    "UNKNOWN" if _outcome(result).status == "UNKNOWN" else "FAILED",
+                )
             observed = self._with_admission(_observe(self.adapter.observe()))
             if observed.db_enabled is not True or observed.admission is not True:
                 return self._unknown(context, "CONTROL_ENABLE_UNCONFIRMED")
@@ -947,12 +1165,52 @@ class OperationEngine:
             if observed.db_enabled is not False or observed.admission is not False:
                 return self._unknown(context, "CONTROL_OFF_STATE_CHANGED")
         context["phase"] = "FEATURES_RESTORED"
+        context["external_effects_confirmed"] = True
         self._write_journal(context)
-        self._publish_revision(context)
+        if self._complete_effects(context, plan):
+            self._publish_revision(context)
 
-    def _publish_revision(self, context: dict[str, Any], *, allow_retry: bool = False) -> None:
+    def _complete_effects(self, context: dict[str, Any], plan: OperationPlan) -> bool:
+        if context.get("effect_completed") is True:
+            return True
+        if self.completion_publisher is None:
+            receipt = ActionOutcome(
+                "PASS", "EFFECTS_COMPLETE", fields={"effect_completed": True}
+            )
+        else:
+            try:
+                receipt = _outcome(self.completion_publisher(plan))
+            except Exception:
+                receipt = ActionOutcome("UNKNOWN", "EFFECT_COMPLETION_UNKNOWN")
+        if (
+            receipt.status not in {"PASS", "SUCCESS", "OK"}
+            or receipt.fields.get("effect_completed") is not True
+        ):
+            context["status"] = "FINALIZATION_PENDING"
+            context["phase"] = "FINALIZATION_PENDING"
+            context["detail"] = receipt.code or "EFFECT_COMPLETION_RECEIPT_REQUIRED"
+            self._write_journal(context)
+            return False
+        context["effect_completed"] = True
+        context["effect_receipt"] = dict(receipt.fields)
+        self._write_journal(context)
+        return True
+
+    def _publish_revision(
+        self, context: dict[str, Any], *, allow_retry: bool = False
+    ) -> None:
+        if context.get("effect_completed") is not True:
+            context["status"] = "FINALIZATION_PENDING"
+            context["phase"] = "FINALIZATION_PENDING"
+            context["detail"] = "EFFECT_COMPLETION_RECEIPT_REQUIRED"
+            self._write_journal(context)
+            return
         plan = OperationPlan.from_value(context["plan"])
-        if context.get("phase") in {"POINTER_PUBLISHED", "COMMITTED", "CONFIG_COMMITTED", "COMPLETE"} and not allow_retry:
+        if (
+            context.get("phase")
+            in {"POINTER_PUBLISHED", "COMMITTED", "CONFIG_COMMITTED", "COMPLETE"}
+            and not allow_retry
+        ):
             return
         try:
             if self.revision_store is not None:
@@ -985,7 +1243,9 @@ class OperationEngine:
             context["status"] = "COMPLETE"
         self._write_journal(context)
 
-    def _publish_active(self, context: dict[str, Any], *, allow_retry: bool = False) -> None:
+    def _publish_active(
+        self, context: dict[str, Any], *, allow_retry: bool = False
+    ) -> None:
         plan = OperationPlan.from_value(context["plan"])
         if self.active_store is None:
             return
@@ -1031,7 +1291,9 @@ class OperationEngine:
         context["detail"] = detail
         self._write_journal(context)
 
-    def _result(self, context: Mapping[str, Any], *, observed: ControlObservation | None = None) -> OperationResult:
+    def _result(
+        self, context: Mapping[str, Any], *, observed: ControlObservation | None = None
+    ) -> OperationResult:
         return OperationResult(
             operation_id=str(context["operation_id"]),
             status=str(context.get("status", "UNKNOWN")),
@@ -1042,7 +1304,9 @@ class OperationEngine:
             detail=str(context.get("detail", "")),
             values={
                 "target_revision": context.get("target_revision", ""),
-                "actual": self._observation_dict(observed) if observed is not None else {},
+                "actual": self._observation_dict(observed)
+                if observed is not None
+                else {},
             },
         )
 
@@ -1058,6 +1322,9 @@ class OperationEngine:
             "plan": plan.as_dict(),
             "target_revision": plan.target_revision,
             "need_drain": list(plan.need_drain),
+            "external_effects_confirmed": False,
+            "effect_completed": False,
+            "effect_receipt": None,
             "admission_before": None,
             "detail": "",
         }
@@ -1085,7 +1352,9 @@ class OperationEngine:
 
     def _normalize_services(self, values: Iterable[str]) -> tuple[str, ...]:
         services = tuple(str(value) for value in values)
-        if any(not value or value.startswith("-") or "/" in value for value in services):
+        if any(
+            not value or value.startswith("-") or "/" in value for value in services
+        ):
             _raise("SERVICE_TARGET_INVALID")
         return tuple(dict.fromkeys(services))
 
@@ -1106,7 +1375,9 @@ class OperationEngine:
         return project
 
     def _assert_no_pending(self, *, exclude: str | None = None) -> None:
-        for path in self.journal_dir.glob("*.json") if self.journal_dir.exists() else ():
+        for path in (
+            self.journal_dir.glob("*.json") if self.journal_dir.exists() else ()
+        ):
             try:
                 payload = self._read_journal(path)
             except OperationError:
@@ -1143,16 +1414,22 @@ class OperationEngine:
 
     def _latest_journal(self) -> dict[str, Any] | None:
         latest: dict[str, Any] | None = None
-        for path in self.journal_dir.glob("*.json") if self.journal_dir.exists() else ():
+        for path in (
+            self.journal_dir.glob("*.json") if self.journal_dir.exists() else ()
+        ):
             try:
                 value = self._read_journal(path)
             except OperationError:
                 continue
-            if latest is None or str(value.get("operation_id")) > str(latest.get("operation_id")):
+            if latest is None or str(value.get("operation_id")) > str(
+                latest.get("operation_id")
+            ):
                 latest = value
         return latest
 
-    def _metadata_effects_match(self, context: Mapping[str, Any], observed: ControlObservation | None) -> bool:
+    def _metadata_effects_match(
+        self, context: Mapping[str, Any], observed: ControlObservation | None
+    ) -> bool:
         if "pve" not in context.get("need_drain", ()):
             return True
         if observed is None:

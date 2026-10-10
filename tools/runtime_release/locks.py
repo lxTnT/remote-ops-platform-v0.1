@@ -20,6 +20,12 @@ from typing import Any
 from .core import ReleaseError
 
 
+DEFAULT_HIGH_LOCK_PATH = Path("/run/lock/remote-ops-v2-operations.lock")
+DEFAULT_CONTROL_LOCK_PATH = Path(
+    "/run/lock/remote-ops-p2-003-proxmox-refresh-control.lock"
+)
+
+
 class LockError(ReleaseError):
     """Base error for lock and trusted-join failures."""
 
@@ -80,7 +86,9 @@ def _open_lock(path: Path) -> int:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
             raise LockError("LOCK_PATH_INVALID")
-        if os.name == "posix" and (stat.S_IMODE(info.st_mode) & 0o077 or info.st_nlink != 1):
+        if os.name == "posix" and (
+            stat.S_IMODE(info.st_mode) & 0o077 or info.st_nlink != 1
+        ):
             raise LockError("LOCK_PATH_UNSAFE")
         return fd
     except BaseException:
@@ -335,6 +343,8 @@ def join_parent_operation(
 __all__ = [
     "ControlLock",
     "ControlMutex",
+    "DEFAULT_CONTROL_LOCK_PATH",
+    "DEFAULT_HIGH_LOCK_PATH",
     "HeldLock",
     "HighLevelMutex",
     "HighMutex",

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -139,6 +140,216 @@ class OperationTests(unittest.TestCase):
             self.assertEqual(phases, ["stage", "publish"])
             self.assertNotIn("disable", adapter.calls)
 
+    def test_completion_receipt_failure_holds_pointer_publication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adapter = FakeActionAdapter(db_enabled=False, env_enabled=False)
+
+            class Store:
+                def __init__(self):
+                    self.published = []
+
+                def read_revision(self, revision):
+                    return type("Revision", (), {"revision": revision})()
+
+                def publish(self, *, base_revision, revision):
+                    self.published.append((base_revision, revision.revision))
+
+                def current(self):
+                    return None
+
+            store = Store()
+            engine = OperationEngine(
+                root=root,
+                environment="test",
+                project="synthetic",
+                adapter=adapter,
+                high_lock_path=root / "high.lock",
+                control_lock_path=root / "control.lock",
+                revision_store=store,
+                completion_publisher=lambda _plan: {"status": "UNKNOWN", "code": "OWNER_RECEIPT_UNKNOWN"},
+            )
+            plan = engine.plan_config(
+                target_revision="r2",
+                version_root=str(root / "v1"),
+                source_commit="a" * 40,
+                need_drain=(),
+            )
+            result = engine.apply(plan)
+            self.assertEqual(result.status, "FINALIZATION_PENDING")
+            self.assertEqual(store.published, [])
+
+    def test_unknown_file_publish_resume_holds_before_services_and_pointer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adapter = FakeActionAdapter(db_enabled=False, env_enabled=False)
+            publish_phases: list[str] = []
+
+            class Store:
+                def __init__(self):
+                    self.published = []
+
+                def read_revision(self, revision):
+                    return type("Revision", (), {"revision": revision})()
+
+                def publish(self, *, base_revision, revision):
+                    self.published.append((base_revision, revision.revision))
+
+            store = Store()
+
+            def publish(_plan, phase):
+                publish_phases.append(phase)
+                if phase == "stage":
+                    return {"status": "PASS", "fields": {"staged": True, "published": False}}
+                if publish_phases.count("publish") == 1:
+                    return {"status": "UNKNOWN", "code": "FILES_PUBLISH_UNKNOWN"}
+                return {"status": "PASS", "fields": {"staged": True, "published": True}}
+
+            engine = OperationEngine(
+                root=root,
+                environment="test",
+                project="synthetic",
+                adapter=adapter,
+                high_lock_path=root / "high.lock",
+                control_lock_path=root / "control.lock",
+                revision_store=store,
+                file_publisher=publish,
+            )
+            plan = engine.plan_config(
+                target_revision="r2",
+                base_revision="r1",
+                version_root=str(root / "v1"),
+                source_commit="a" * 40,
+                services=("api",),
+            )
+
+            first = engine.apply(plan)
+            self.assertEqual(first.status, "UNKNOWN")
+            self.assertEqual(adapter.calls, [])
+            resumed = engine.resume(first.operation_id)
+            self.assertEqual(resumed.status, "UNKNOWN")
+            self.assertEqual(resumed.detail, "FILES_PUBLISHED_NEEDS_CONTINUATION")
+            self.assertEqual(adapter.calls, [])
+            self.assertEqual(store.published, [])
+            journal = json.loads(Path(first.journal_path).read_text(encoding="utf-8"))
+            self.assertFalse(journal["external_effects_confirmed"])
+            self.assertFalse(journal["effect_completed"])
+            self.assertIsNone(journal["effect_receipt"], "receipt must not be fabricated on held effects")
+
+            held = engine.resume(first.operation_id)
+            self.assertEqual(held.status, "UNKNOWN")
+            self.assertEqual(held.detail, "FILES_PUBLISHED_NEEDS_CONTINUATION")
+            self.assertEqual(publish_phases, ["stage", "publish", "publish"])
+            self.assertNotIn("disable", adapter.calls)
+            self.assertNotIn("enable", adapter.calls)
+            self.assertNotIn("up", adapter.calls)
+            self.assertEqual(store.published, [])
+
+    def test_completion_receipt_is_persisted_before_pointer_publication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adapter = FakeActionAdapter(db_enabled=False, env_enabled=False)
+
+            class Store:
+                def __init__(self):
+                    self.published = []
+
+                def read_revision(self, revision):
+                    return type("Revision", (), {"revision": revision})()
+
+                def publish(self, *, base_revision, revision):
+                    self.published.append((base_revision, revision.revision))
+
+            store = Store()
+            engine = OperationEngine(
+                root=root,
+                environment="test",
+                project="synthetic",
+                adapter=adapter,
+                high_lock_path=root / "high.lock",
+                control_lock_path=root / "control.lock",
+                revision_store=store,
+                completion_publisher=lambda _plan: {
+                    "status": "PASS",
+                    "code": "OWNER_RECEIPT_ACCEPTED",
+                    "fields": {"effect_completed": True, "receipt_id": "synthetic-receipt"},
+                },
+            )
+            plan = engine.plan_config(
+                target_revision="r2",
+                version_root=str(root / "v1"),
+                source_commit="a" * 40,
+            )
+            result = engine.apply(plan)
+            self.assertEqual(result.status, "COMMITTED")
+            self.assertEqual(store.published, [("", "r2")])
+            journal = json.loads(Path(result.journal_path).read_text(encoding="utf-8"))
+            self.assertTrue(journal["effect_completed"])
+            self.assertEqual(journal["effect_receipt"], {"effect_completed": True, "receipt_id": "synthetic-receipt"})
+
+    def test_completion_receipt_failure_retries_metadata_only_after_effects_confirmed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adapter = FakeActionAdapter(db_enabled=False, env_enabled=False)
+            completion_calls: list[str] = []
+
+            class Store:
+                def __init__(self):
+                    self.published = []
+
+                def read_revision(self, revision):
+                    return type("Revision", (), {"revision": revision})()
+
+                def publish(self, *, base_revision, revision):
+                    self.published.append((base_revision, revision.revision))
+
+            def complete(_plan):
+                completion_calls.append("complete")
+                if len(completion_calls) == 1:
+                    return {"status": "UNKNOWN", "code": "OWNER_RECEIPT_UNKNOWN"}
+                return {
+                    "status": "PASS",
+                    "code": "OWNER_RECEIPT_ACCEPTED",
+                    "fields": {"effect_completed": True, "receipt_id": "retry-receipt"},
+                }
+
+            store = Store()
+            engine = OperationEngine(
+                root=root,
+                environment="test",
+                project="synthetic",
+                adapter=adapter,
+                high_lock_path=root / "high.lock",
+                control_lock_path=root / "control.lock",
+                revision_store=store,
+                completion_publisher=complete,
+            )
+            plan = engine.plan_config(
+                target_revision="r2",
+                version_root=str(root / "v1"),
+                source_commit="a" * 40,
+                services=("api",),
+            )
+
+            first = engine.apply(plan)
+            self.assertEqual(first.status, "FINALIZATION_PENDING")
+            self.assertEqual(completion_calls, ["complete"])
+            self.assertEqual(adapter.calls, ["up"])
+            journal = json.loads(Path(first.journal_path).read_text(encoding="utf-8"))
+            self.assertTrue(journal["external_effects_confirmed"])
+            self.assertFalse(journal["effect_completed"])
+            self.assertIsNone(journal["effect_receipt"])
+            self.assertEqual(store.published, [])
+
+            resumed = engine.resume(first.operation_id)
+            self.assertEqual(resumed.status, "COMMITTED")
+            self.assertEqual(completion_calls, ["complete", "complete"])
+            self.assertEqual(adapter.calls, ["up"], "resume must not replay external service actions")
+            self.assertEqual(store.published, [("", "r2")])
+            journal = json.loads(Path(first.journal_path).read_text(encoding="utf-8"))
+            self.assertTrue(journal["effect_completed"])
+            self.assertEqual(journal["effect_receipt"], {"effect_completed": True, "receipt_id": "retry-receipt"})
+
     def test_unknown_external_action_is_never_replayed_by_resume(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -172,6 +383,98 @@ class OperationTests(unittest.TestCase):
             self.assertIn("--pull", argv)
             self.assertIn("never", argv)
             self.assertNotIn("--remove-orphans", argv)
+
+    def test_deployment_switches_control_to_target_adapter_after_active_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old = FakeActionAdapter(db_enabled=True, env_enabled=True)
+            target = FakeActionAdapter(db_enabled=False, env_enabled=True)
+            engine = OperationEngine(
+                root=root,
+                environment="test",
+                project="synthetic",
+                adapter=old,
+                high_lock_path=root / "high.lock",
+                control_lock_path=root / "control.lock",
+                target_adapter_factory=lambda _plan: target,
+            )
+            plan = engine.plan_deployment(
+                version_root=str(root / "v2"),
+                source_commit="a" * 40,
+                services=("api",),
+                need_drain=("pve",),
+                target_revision="r2",
+            )
+            result = engine.apply(plan)
+            self.assertEqual(result.status, "COMPLETE")
+            self.assertIn("disable", old.calls)
+            self.assertIn("up", old.calls)
+            self.assertNotIn("enable", old.calls)
+            self.assertIn("enable", target.calls)
+            self.assertIn("observe", target.calls)
+            self.assertNotIn("disable", target.calls)
+
+    def test_deployment_off_target_does_not_enable_target_adapter(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old = FakeActionAdapter(db_enabled=False, env_enabled=False)
+            target = FakeActionAdapter(db_enabled=False, env_enabled=False)
+            engine = OperationEngine(
+                root=root,
+                environment="test",
+                project="synthetic",
+                adapter=old,
+                high_lock_path=root / "high.lock",
+                control_lock_path=root / "control.lock",
+                target_adapter_factory=lambda _plan: target,
+            )
+            plan = engine.plan_deployment(
+                version_root=str(root / "v2"),
+                source_commit="a" * 40,
+                services=("api",),
+                need_drain=("pve",),
+                target_revision="r2",
+            )
+            result = engine.apply(plan)
+            self.assertEqual(result.status, "COMPLETE")
+            self.assertIn("disable", old.calls)
+            self.assertNotIn("enable", old.calls)
+            self.assertNotIn("enable", target.calls)
+            self.assertIn("observe", target.calls)
+
+    def test_deployment_unknown_target_control_is_not_replayed_on_resume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old = FakeActionAdapter(db_enabled=True, env_enabled=True)
+            target = FakeActionAdapter(db_enabled=False, env_enabled=True)
+            target.fail_unknown_on = "enable"
+            engine = OperationEngine(
+                root=root,
+                environment="test",
+                project="synthetic",
+                adapter=old,
+                high_lock_path=root / "high.lock",
+                control_lock_path=root / "control.lock",
+                target_adapter_factory=lambda _plan: target,
+            )
+            plan = engine.plan_deployment(
+                version_root=str(root / "v2"),
+                source_commit="a" * 40,
+                services=("api",),
+                need_drain=("pve",),
+                target_revision="r2",
+            )
+            result = engine.apply(plan)
+            self.assertEqual(result.status, "UNKNOWN")
+            old_calls = list(old.calls)
+            target_calls = list(target.calls)
+            resumed = engine.resume(result.operation_id)
+            self.assertEqual(resumed.status, "UNKNOWN")
+            self.assertEqual(old.calls, old_calls)
+            self.assertEqual(target.calls, target_calls + ["observe", "admission"])
+            self.assertEqual(target.calls.count("enable"), 1)
+            self.assertEqual(old.calls.count("disable"), 1)
+            self.assertEqual(old.calls.count("up"), 1)
 
 
 class SubprocessAdapterTests(unittest.TestCase):

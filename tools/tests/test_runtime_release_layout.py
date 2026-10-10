@@ -210,6 +210,179 @@ class LayoutResolutionTests(unittest.TestCase):
             legacy = base / "legacy"
             run_consumer(legacy, legacy / "deploy" / "p2-003", flat=False)
 
+    @unittest.skipUnless(shutil.which("bash") and os.name == "posix", "Bash/POSIX Linux gate required")
+    def test_ubuntu_preflight_flat_and_legacy_real_root_probe_with_fake_child(self):
+        scripts_source = Path(__file__).parents[2] / "deploy" / "p2-003" / "scripts"
+
+        def run_h(package: Path, runtime_root: Path, *, flat: bool) -> Path:
+            scripts = runtime_root / "scripts"
+            scripts.mkdir(parents=True, exist_ok=True)
+            for name in ("runtime-layout.py", "layout_common.sh", "ubuntu-preflight.sh"):
+                destination = scripts / name
+                shutil.copy2(scripts_source / name, destination)
+                destination.chmod(0o755)
+            log = package / "h-root.log"
+            fake_child = scripts / "fe012-21-contract-preflight.sh"
+            fake_child.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$PWD\" > \"$H_PROBE_LOG\"\nexit 0\n", encoding="utf-8")
+            fake_child.chmod(0o755)
+            (runtime_root / ".env").write_text("SYNTHETIC=1\n", encoding="ascii")
+            (runtime_root / "docker-compose.yml").write_text("services: {}\n", encoding="ascii")
+            if flat:
+                source = "b" * 40
+                (package / "VERSION.json").write_text(json.dumps({
+                    "schema_version": 2,
+                    "layout": "flat-v2",
+                    "product_version": "v2.0.0-rc.1",
+                    "source_commit": source,
+                }, sort_keys=True) + "\n", encoding="utf-8")
+                (package / "SOURCE-COMMIT.txt").write_text(source + "\n", encoding="ascii")
+                rows = []
+                for path in sorted(package.rglob("*")):
+                    if path.is_file() and path.name != "MANIFEST-SHA256.txt" and path.name != ".env":
+                        rows.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(package).as_posix()}")
+                (package / "MANIFEST-SHA256.txt").write_text("\n".join(rows) + "\n", encoding="ascii")
+            fake_bin = package.parent / f"{package.name}-fake-bin"
+            fake_bin.mkdir()
+            for command in ("docker", "openssl", "curl", "ss", "nginx"):
+                tool = fake_bin / command
+                tool.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="ascii")
+                tool.chmod(0o755)
+            environment = os.environ.copy()
+            environment["PATH"] = f"{fake_bin}:{environment.get('PATH', '')}"
+            environment["H_PROBE_LOG"] = str(log)
+            result = subprocess.run(["bash", str(scripts / "ubuntu-preflight.sh")], cwd=runtime_root, env=environment, check=False, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue(log.is_file(), result.stderr)
+            self.assertEqual(log.read_text(encoding="utf-8").strip(), str(runtime_root))
+            return log
+
+        with tempfile.TemporaryDirectory() as name:
+            base = Path(name)
+            run_h(base / "flat", base / "flat", flat=True)
+            run_h(base / "legacy", base / "legacy" / "deploy" / "p2-003", flat=False)
+
+    @unittest.skipUnless(shutil.which("bash") and os.name == "posix", "Bash/POSIX Linux gate required")
+    def test_fe01221_contract_preflight_flat_and_legacy_material_paths(self):
+        scripts_source = Path(__file__).parents[2] / "deploy" / "p2-003" / "scripts"
+        source = "c" * 40
+        commands = {
+            "app-migrate": ["api", ["alembic", "upgrade", "head"]],
+            "api": ["api", ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8443"]],
+            "revoke-worker": ["api", ["remote-ops-guacamole-revoke-worker"]],
+            "sync-worker": ["api", ["python", "-m", "app.tasks.feishu_sync_scheduler"]],
+            "proxmox-refresh-worker": ["api", ["python", "-m", "app.tasks.proxmox_refresh_scheduler"]],
+            "gateway-migrate": ["gateway", ["alembic", "upgrade", "head"]],
+            "gateway": ["gateway", ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8443"]],
+            "gateway-worker": ["gateway", ["python", "-m", "app.worker"]],
+        }
+
+        def run_contract(package: Path, runtime_root: Path, *, flat: bool, corrupt_helper: bool = False) -> subprocess.CompletedProcess[str]:
+            scripts = runtime_root / "scripts"
+            scripts.mkdir(parents=True, exist_ok=True)
+            for name in ("runtime-layout.py", "layout_common.sh", "fe012-21-contract-preflight.sh"):
+                destination = scripts / name
+                shutil.copy2(scripts_source / name, destination)
+                destination.chmod(0o755)
+            validator_log = package.parent / (package.name + "-validator.log")
+            (scripts / "validate-image-provenance.sh").write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$PWD\" > \"$FAKE_VALIDATOR_LOG\"\nexit 0\n", encoding="ascii")
+            (scripts / "validate-image-provenance.sh").chmod(0o755)
+            (scripts / "app-entrypoint.sh").write_text("#!/usr/bin/env bash\nfe012-21-contract-preflight\n", encoding="ascii")
+            (scripts / "gateway-entrypoint.sh").write_text("#!/usr/bin/env bash\nfe012-21-contract-preflight\n", encoding="ascii")
+            (runtime_root / "Dockerfile.app").write_text('ENTRYPOINT ["/usr/local/bin/remote-ops-app-entrypoint"]\n', encoding="ascii")
+            (runtime_root / "Dockerfile.gateway").write_text('ENTRYPOINT ["/usr/local/bin/remote-ops-gateway-entrypoint"]\n', encoding="ascii")
+            image_dir = runtime_root / "offline-images"
+            image_dir.mkdir(parents=True, exist_ok=True)
+            manifest = [
+                {"image": "remote-ops/api:" + source, "source_commit": source, "image_id": "sha256:" + "1" * 64},
+                {"image": "remote-ops/gateway:" + source, "source_commit": source, "image_id": "sha256:" + "2" * 64},
+            ]
+            (image_dir / "MANIFEST.json").write_text(json.dumps(manifest) + "\n", encoding="utf-8")
+            (image_dir / "SOURCE-COMMIT.txt").write_text(source + "\n", encoding="ascii")
+            (runtime_root / "docker-compose.yml").write_text("services: {}\n", encoding="ascii")
+            (runtime_root / ".env").write_text(
+                "FE012_21_IMAGE_REVISION=" + source + "\n"
+                "FE012_21_PACKAGE_PROVENANCE_FILE=provenance.txt\n"
+                "FE012_21_HOST_BACKEND_DATABASE_URL=mysql://synthetic\n"
+                "FE012_21_HOST_GATEWAY_DATABASE_URL=mysql://synthetic\n"
+                "FE012_21_EVENT_CAPABILITIES=v1,receipt,manual_hold\n",
+                encoding="ascii",
+            )
+            (runtime_root / "provenance.txt").write_text("source_commit=" + source + "\n", encoding="ascii")
+            compose_services = {}
+            for name, (family, command) in commands.items():
+                compose_services[name] = {
+                    "image": "remote-ops/api:" + source if family == "api" else "remote-ops/gateway:" + source,
+                    "command": command,
+                    "environment": {
+                        "EVENT_CONTRACT_VERSION": "v1",
+                        "FE012_21_EVENT_CONTRACT_VERSION": "v1",
+                        "FE012_21_EVENT_CAPABILITIES": "v1,receipt,manual_hold",
+                    },
+                }
+            compose_json = package.parent / (package.name + "-compose.json")
+            compose_json.write_text(json.dumps({"services": compose_services}), encoding="utf-8")
+            fake_bin = package.parent / (package.name + "-fake-bin")
+            fake_bin.mkdir()
+            fake_log = package.parent / (package.name + "-docker.log")
+            docker = fake_bin / "docker"
+            docker.write_text(
+                "#!/usr/bin/env bash\n"
+                "printf '%s\\n' \"$*\" >> \"$FAKE_DOCKER_LOG\"\n"
+                "case \"$*\" in *version*) echo 'Docker Compose version v2.40.3' ;; *'config --format json'*) cat \"$FAKE_COMPOSE_JSON\" ;; esac\n"
+                "exit 0\n",
+                encoding="ascii",
+            )
+            docker.chmod(0o755)
+            if flat:
+                (package / "VERSION.json").write_text(json.dumps({
+                    "schema_version": 2,
+                    "layout": "flat-v2",
+                    "product_version": "v2.0.0-rc.1",
+                    "source_commit": source,
+                }, sort_keys=True) + "\n", encoding="utf-8")
+                (package / "SOURCE-COMMIT.txt").write_text(source + "\n", encoding="ascii")
+                rows = []
+                for path in sorted(package.rglob("*")):
+                    if path.is_file() and path.name not in {"MANIFEST-SHA256.txt", ".env", "docker-compose.yml"}:
+                        rows.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(package).as_posix()}")
+                (package / "MANIFEST-SHA256.txt").write_text("\n".join(rows) + "\n", encoding="ascii")
+            if corrupt_helper:
+                (scripts / "runtime-layout.py").write_bytes(b"# corrupted helper\n")
+            environment = os.environ.copy()
+            environment.update({
+                "PATH": f"{fake_bin}:{environment.get('PATH', '')}",
+                "FAKE_DOCKER_LOG": str(fake_log),
+                "FAKE_COMPOSE_JSON": str(compose_json),
+                "FAKE_VALIDATOR_LOG": str(validator_log),
+                "EVENT_CONTRACT_VERSION": "v1",
+                "FE012_21_EVENT_CONTRACT_VERSION": "v1",
+                "FE012_21_EVENT_CAPABILITIES": "v1,receipt,manual_hold",
+                "FE012_21_IMAGE_REVISION": source,
+                "FE012_21_HOST_ROLE": "backend",
+                "FE012_21_HOST_DATABASE_URL": "mysql://synthetic",
+            })
+            result = subprocess.run(["bash", str(scripts / "fe012-21-contract-preflight.sh"), "SERVICE", "--host-preflight"], cwd=runtime_root, env=environment, check=False, capture_output=True, text=True)
+            if not corrupt_helper:
+                self.assertTrue(validator_log.is_file(), result.stderr)
+                self.assertEqual(validator_log.read_text(encoding="utf-8").strip(), str(runtime_root))
+            return result
+
+        with tempfile.TemporaryDirectory() as name:
+            base = Path(name)
+            flat = base / "flat"
+            result = run_contract(flat, flat, flat=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue((base / "flat-docker.log").is_file())
+            self.assertIn("config --format json", (base / "flat-docker.log").read_text(encoding="utf-8"))
+            damaged = base / "damaged"
+            damaged_result = run_contract(damaged, damaged, flat=True, corrupt_helper=True)
+            self.assertNotEqual(damaged_result.returncode, 0)
+            self.assertIn("MANIFEST_HASH_MISMATCH", damaged_result.stderr)
+            legacy = base / "legacy"
+            legacy_result = run_contract(legacy, legacy / "deploy" / "p2-003", flat=False)
+            self.assertNotEqual(legacy_result.returncode, 0)
+            self.assertIn("config --format json", (base / "legacy-docker.log").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

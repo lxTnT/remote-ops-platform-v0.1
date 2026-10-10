@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import stat
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -20,23 +22,55 @@ from .config import (
     ConfigPlan,
     ConfigRevision,
     CurrentConfigStore,
+    DEFAULT_SCHEMA,
     SourceIdentity,
     SubprocessComposeRenderer,
     build_compose_render,
     create_plan,
+    parse_env,
     reconcile_config,
     validate_plan,
 )
-from .layout import resolve_layout
-from .core import ReleaseError, atomic_write, canonical_bytes, read_ordinary, read_private_json, sha256
-from .operations import ActionAdapter, ActionOutcome, OperationEngine, OperationPlan, SubprocessActionAdapter
-from .owner import CapabilityState, ControlObservation, OwnedCapabilitySnapshot, OwnerController, load_owned_snapshot
+from .material import verify_release
+from .core import (
+    ReleaseError,
+    atomic_write,
+    canonical_bytes,
+    read_ordinary,
+    read_private_json,
+    sha256,
+)
+from .operations import (
+    ActionAdapter,
+    ActionOutcome,
+    OperationEngine,
+    OperationPlan,
+    SubprocessActionAdapter,
+)
+from .owner import (
+    CapabilityState,
+    ControlObservation,
+    OwnedCapabilitySnapshot,
+    OwnerController,
+    load_owned_snapshot,
+)
 
 
 _COMMANDS = {
-    "status", "logs", "config import", "config plan", "config apply",
-    "config reconcile", "deploy plan", "deploy apply", "deploy resume",
-    "pve status", "pve enable", "pve disable", "pve restore-preserve", "pve restore-off",
+    "status",
+    "logs",
+    "config import",
+    "config plan",
+    "config apply",
+    "config reconcile",
+    "deploy plan",
+    "deploy apply",
+    "deploy resume",
+    "pve status",
+    "pve enable",
+    "pve disable",
+    "pve restore-preserve",
+    "pve restore-off",
 }
 _HEX40 = re.compile(r"[0-9a-f]{40}\Z")
 
@@ -54,7 +88,11 @@ def _trusted_directory(path: Path, *, code: str = "REGISTRY_ROOT_INVALID") -> Pa
         item = current.lstat()
         if stat.S_ISLNK(item.st_mode) or not stat.S_ISDIR(item.st_mode):
             _fail(code)
-        if os.name == "posix" and item.st_uid != 0:
+        if os.name == "posix" and (
+            item.st_uid != 0
+            or stat.S_IMODE(item.st_mode) & 0o022
+            and not stat.S_IMODE(item.st_mode) & stat.S_ISVTX
+        ):
             _fail(code)
     return path
 
@@ -65,6 +103,8 @@ def _trusted_file(path: Path, *, code: str = "VERSION_ROOT_INVALID") -> Path:
     _trusted_directory(path.parent, code=code)
     item = path.lstat()
     if not stat.S_ISREG(item.st_mode) or item.st_nlink != 1:
+        _fail(code)
+    if os.name == "posix" and (item.st_uid != 0 or item.st_mode & 0o022):
         _fail(code)
     return path
 
@@ -88,7 +128,10 @@ def _redact_projection(value: Any) -> Any:
         result: dict[str, Any] = {}
         for key, item in value.items():
             name = str(key).upper()
-            if any(token in name for token in ("PASSWORD", "SECRET", "TOKEN", "PRIVATE_KEY")):
+            if any(
+                token in name
+                for token in ("PASSWORD", "SECRET", "TOKEN", "PRIVATE_KEY")
+            ):
                 result[str(key)] = "REDACTED"
             else:
                 result[str(key)] = _redact_projection(item)
@@ -142,10 +185,14 @@ class _OwnedCapabilityResolver:
         *,
         environment: str,
         snapshot_path: Path,
+        env_path: Path,
+        store: CurrentConfigStore,
         loader: Callable[[str | os.PathLike[str]], OwnedCapabilitySnapshot],
     ):
         self.environment = environment
         self.snapshot_path = snapshot_path
+        self.env_path = env_path
+        self.store = store
         self.loader = loader
 
     def resolve(
@@ -159,13 +206,43 @@ class _OwnedCapabilityResolver:
         if environment != self.environment:
             _fail("CAPABILITY_INPUT_IDENTITY_MISMATCH")
         snapshot = self.loader(self.snapshot_path)
+        try:
+            actual_values = parse_env(
+                read_ordinary(self.env_path, expected_uid=0, private=True).decode(
+                    "utf-8"
+                ),
+                schema=None,
+                allow_unknown=True,
+            )
+            raw_value = actual_values[CONTROLLED_CAPABILITY_KEY]
+            if raw_value not in {"true", "false"}:
+                _fail("CAPABILITY_OBSERVATION_UNAVAILABLE")
+            actual_value = raw_value == "true"
+        except (KeyError, UnicodeError, ReleaseError):
+            _fail("CAPABILITY_OBSERVATION_UNAVAILABLE")
         if (
             snapshot.key != CONTROLLED_CAPABILITY_KEY
             or snapshot.version_root != version_root
             or snapshot.source_commit != source_commit
-            or config_revision is not None and snapshot.config_revision != config_revision
+            or actual_value != snapshot.value
+            or self.store.current() is None
+            or self.store.current().revision != snapshot.config_revision
             or snapshot.accepted is not True
             or snapshot.owner_uid != 0
+            or snapshot.trusted is not True
+            or snapshot.completed is not True
+            or snapshot.producer
+            not in {
+                "initial_import",
+                "config_apply",
+                "control_complete",
+                "owner_restore",
+            }
+            or snapshot.raw_sha256 != sha256(snapshot.raw)
+            or parse_env(
+                snapshot.raw.decode("utf-8"), schema=None, allow_unknown=True
+            ).get(CONTROLLED_CAPABILITY_KEY)
+            != raw_value
         ):
             _fail("CAPABILITY_OBSERVATION_STALE")
         from .config import CapabilityObservation
@@ -191,7 +268,10 @@ class RuntimeApplication:
         *,
         renderer: Any | None = None,
         adapter: ActionAdapter | None = None,
-        snapshot_loader: Callable[[str | os.PathLike[str]], OwnedCapabilitySnapshot] = load_owned_snapshot,
+        snapshot_loader: Callable[
+            [str | os.PathLike[str]], OwnedCapabilitySnapshot
+        ] = load_owned_snapshot,
+        material_verifier: Callable[..., Any] | None = None,
     ) -> None:
         base_root = _trusted_directory(Path(registry_root))
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", environment):
@@ -200,13 +280,17 @@ class RuntimeApplication:
         self.registry_root = self._trusted_environment_root(base_root / environment)
         self.store = CurrentConfigStore(self.registry_root, environment=environment)
         self.snapshot_loader = snapshot_loader
+        self.material_verifier = material_verifier or verify_release
         self.version_root = self._select_version_root(version_root)
-        self.renderer = renderer or SubprocessComposeRenderer()
+        self.renderer = renderer
         self.adapter = adapter
+        self._injected_adapter = adapter
         snapshot_path = self.registry_root / "owner" / "current.json"
         self.resolver = _OwnedCapabilityResolver(
             environment=environment,
             snapshot_path=snapshot_path,
+            env_path=self.version_root / ".env",
+            store=self.store,
             loader=snapshot_loader,
         )
         self.owner_controller: OwnerController | None = None
@@ -228,7 +312,9 @@ class RuntimeApplication:
         if not path.is_absolute() or path.is_symlink() or not path.is_dir():
             _fail("REGISTRY_ENVIRONMENT_INVALID")
         item = path.lstat()
-        if os.name == "posix" and (item.st_uid != 0 or stat.S_IMODE(item.st_mode) != 0o700):
+        if os.name == "posix" and (
+            item.st_uid != 0 or stat.S_IMODE(item.st_mode) != 0o700
+        ):
             _fail("REGISTRY_ENVIRONMENT_INVALID")
         return _trusted_directory(path, code="REGISTRY_ENVIRONMENT_INVALID")
 
@@ -249,6 +335,8 @@ class RuntimeApplication:
             revision_store=self.store,
             active_store=self.store,
             file_publisher=self._publish_config_files,
+            completion_publisher=self._publish_completion,
+            target_adapter_factory=self._target_adapter,
             owner_controller=self.owner_controller,
         )
         self._runtime_ready = True
@@ -262,12 +350,7 @@ class RuntimeApplication:
     def _select_version_root(self, requested: Path | None) -> Path:
         if requested is not None:
             root = _trusted_directory(Path(requested))
-            layout = resolve_layout(root, allow_legacy=False)
-            current = self.store.current()
-            if current is not None:
-                revision = self.store.read_revision(current.revision)
-                if layout.source_commit != revision.source.source_commit:
-                    _fail("SOURCE_COMMIT_MISMATCH")
+            layout = self.material_verifier(root)
             return layout.root
         active = self.store.read_active_selection()
         if not isinstance(active, Mapping):
@@ -276,10 +359,17 @@ class RuntimeApplication:
         if not isinstance(value, str):
             _fail("VERSION_ROOT_UNAVAILABLE")
         root = _trusted_directory(Path(value))
-        layout = resolve_layout(root, allow_legacy=False)
+        layout = self.material_verifier(root)
         return layout.root
 
-    def _build_adapter(self) -> tuple[SubprocessActionAdapter, str]:
+    def _build_adapter(
+        self, root: Path | None = None
+    ) -> tuple[SubprocessActionAdapter, str]:
+        if root is None:
+            active = self.store.read_active_selection()
+            root = Path(active["version_root"]) if active else self.version_root
+        root = _trusted_directory(root)
+        self.material_verifier(root)
         descriptor_path = _trusted_file(
             self.registry_root / "host-runtime.json",
             code="HOST_RUNTIME_DESCRIPTOR_MISSING",
@@ -294,13 +384,16 @@ class RuntimeApplication:
             or not Path(host_python).is_absolute()
             or not isinstance(host_path, list)
             or not host_path
-            or any(not isinstance(item, str) or not Path(item).is_absolute() for item in host_path)
+            or any(
+                not isinstance(item, str) or not Path(item).is_absolute()
+                for item in host_path
+            )
         ):
             _fail("HOST_RUNTIME_DESCRIPTOR_INVALID")
         _trusted_file(Path(host_python), code="HOST_RUNTIME_INVALID")
         for item in host_path:
             _trusted_directory(Path(item))
-        env_path = _trusted_file(self.version_root / ".env", code="CONFIG_SOURCE_INVALID")
+        env_path = _trusted_file(root / ".env", code="CONFIG_SOURCE_INVALID")
         from .config import parse_env
 
         values = parse_env(
@@ -312,27 +405,77 @@ class RuntimeApplication:
         if not project or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", project):
             _fail("COMPOSE_PROJECT_INVALID")
         script = _trusted_file(
-            self.version_root / "scripts" / "proxmox-refresh-control.sh",
+            root / "scripts" / "proxmox-refresh-control.sh",
             code="CONTROL_SCRIPT_INVALID",
         )
         return SubprocessActionAdapter(
-            root=self.version_root,
+            root=root,
             project=project,
             control_script=script,
             host_path=host_path,
         ), project
 
+    def _target_adapter(self, plan: OperationPlan) -> ActionAdapter:
+        if self._injected_adapter is not None:
+            return self._injected_adapter
+        adapter, project = self._build_adapter(Path(plan.version_root))
+        if project != plan.project:
+            _fail("COMPOSE_PROJECT_INVALID")
+        return adapter
+
     def status(self) -> Mapping[str, Any]:
         self._ensure_runtime()
-        result = dict(self.engine.status())
-        result["version_root"] = str(self.version_root)
-        return _redact_projection(result)
+        raw = self.engine.status()
+        current = raw.get("last_committed_revision")
+        active = raw.get("active_deployment")
+        journal = raw.get("journal")
+        actual = raw.get("actual", {})
+        return {
+            "status": "OK",
+            "environment": self.environment,
+            "version_root": str(self.version_root),
+            "current_config": _plain(current) if current is not None else None,
+            "active_deployment": _redact_projection(active)
+            if isinstance(active, Mapping)
+            else None,
+            "journal": {
+                key: journal.get(key)
+                for key in ("operation_id", "status", "phase", "kind")
+                if isinstance(journal, Mapping) and key in journal
+            },
+            "actual": {
+                key: actual.get(key)
+                for key in (
+                    "env_enabled",
+                    "db_enabled",
+                    "worker_state",
+                    "admission",
+                    "inflight",
+                )
+                if key in actual
+            },
+        }
 
     def logs(self, services: Sequence[str] = ()) -> Mapping[str, Any]:
         self._ensure_runtime()
-        return {"services": list(services), "logs": self.engine.logs(services)}
+        lines = self.engine.logs(services)
+        reasons: dict[str, int] = {}
+        line_count = 0
+        for line in lines:
+            if isinstance(line, str) and re.fullmatch(r"LINES=[0-9]+", line):
+                line_count = int(line.split("=", 1)[1])
+            elif line in {"LOGS_READ", "LOGS_READ_FAILED"}:
+                reasons[line] = reasons.get(line, 0) + 1
+        return {
+            "status": "FAIL" if "LOGS_READ_FAILED" in reasons else "OK",
+            "affected_services": list(services),
+            "log_lines_examined": line_count,
+            "reason_counts": reasons,
+        }
 
-    def pve(self, action: str = "status", *, request: Mapping[str, Any] | None = None) -> Any:
+    def pve(
+        self, action: str = "status", *, request: Mapping[str, Any] | None = None
+    ) -> Any:
         self._ensure_runtime()
         if action in {"restore-preserve", "restore-off"}:
             state = self._owner_state(request or {})
@@ -346,6 +489,8 @@ class RuntimeApplication:
         return _redact_projection(self.engine.pve(action))
 
     def config_import(self, *, snapshot: Path, revision: str) -> Mapping[str, Any]:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", revision):
+            _fail("CONFIG_REVISION_INVALID")
         snapshot = _trusted_file(snapshot, code="CONFIG_SNAPSHOT_INVALID")
         payload = read_private_json(snapshot, expected_uid=0)
         if not isinstance(payload, Mapping):
@@ -372,6 +517,7 @@ class RuntimeApplication:
 
         draft = import_actual(actual, environment=self.environment, source=source)
         result = ConfigRevision.from_draft(revision, draft)
+        self._validate_target_layout(result, self.version_root)
         if self.store.revisions.exists() and self.store.revisions.is_symlink():
             _fail("CONFIG_REVISION_PATH_INVALID")
         self.store.revisions.mkdir(mode=0o700, exist_ok=True)
@@ -395,22 +541,21 @@ class RuntimeApplication:
             allowed_fields=allowed_fields,
             plan_id=plan_id,
         )
-        operation_plan = self.engine.plan_config(
-            config_plan=config_plan,
-            need_drain=need_drain,
-            project=self._project_for_revision(self.store.read_revision(config_plan.target_revision)),
-            metadata={
-                "requires_file_publish": True,
-                "config_plan": config_plan.to_mapping(),
-            },
+        self._validate_target_layout(
+            self.store.read_revision(config_plan.target_revision), self.version_root
         )
+        operation_plan = self._operation_config_plan(config_plan)
         result = {
             "config_plan": config_plan.to_mapping(),
             "operation_plan": operation_plan.as_dict(),
         }
         if output is not None:
             _write_private_json(output, result)
-            return {"status": "PLANNED", "plan_id": config_plan.plan_id, "output_path": str(output)}
+            return {
+                "status": "PLANNED",
+                "plan_id": config_plan.plan_id,
+                "output_path": str(output),
+            }
         return result
 
     def deployplan(
@@ -423,7 +568,22 @@ class RuntimeApplication:
         output: Path | None = None,
     ) -> Mapping[str, Any]:
         revision = self.store.read_revision(target_revision)
-        root = self._select_version_root(version_root) if version_root else self.version_root
+        root = (
+            self._select_version_root(version_root)
+            if version_root
+            else self.version_root
+        )
+        self._validate_target_layout(revision, root)
+        current = self.store.current()
+        if current is None:
+            _fail("CONFIG_CURRENT_MISSING")
+        env_raw = read_ordinary(root / ".env", private=True)
+        actual = parse_env(env_raw.decode("utf-8"), schema=DEFAULT_SCHEMA)
+        actual.pop(CONTROLLED_CAPABILITY_KEY, None)
+        if actual != dict(revision.values):
+            _fail("CONFIG_TARGET_NOT_CONFIGURED")
+        compose_raw = read_ordinary(root / "docker-compose.yml", private=True)
+        active = self.store.read_active_selection()
         plan = self.engine.plan_deployment(
             target_revision=revision.revision,
             version_root=str(root),
@@ -431,11 +591,26 @@ class RuntimeApplication:
             project=self._project_for_revision(revision),
             services=services,
             need_drain=need_drain,
+            base_revision=current.revision,
+            metadata={
+                "previous_version_root": active.get("version_root")
+                if active
+                else str(root),
+                "previous_source_commit": self.store.read_revision(
+                    current.revision
+                ).source.source_commit,
+                "target_env_sha256": sha256(env_raw),
+                "target_compose_sha256": sha256(compose_raw),
+            },
         )
         result = {"operation_plan": plan.as_dict()}
         if output is not None:
             _write_private_json(output, result)
-            return {"status": "PLANNED", "operation_id": plan.operation_id, "output_path": str(output)}
+            return {
+                "status": "PLANNED",
+                "operation_id": plan.operation_id,
+                "output_path": str(output),
+            }
         return result
 
     def reconcile(
@@ -446,6 +621,7 @@ class RuntimeApplication:
         target: Mapping[str, Any],
         action: str,
         fields: Sequence[str] | None = None,
+        target_revision_id: str | None = None,
     ) -> Mapping[str, Any]:
         result = reconcile_config(
             base,
@@ -454,16 +630,67 @@ class RuntimeApplication:
             action=action,
             fields=fields,
         )
-        return _redact_projection(
-            {
-                "values": result.values,
-                "adopted": result.adopted,
-                "restored": result.restored,
-                "entries": [entry.__dict__ for entry in result.report.entries],
-            }
+        current_store = self.store.current()
+        if current_store is None:
+            _fail("CONFIG_CURRENT_MISSING")
+        current_revision = self.store.read_revision(current_store.revision)
+        target_revision = (
+            self.store.read_revision(target_revision_id) if target_revision_id else None
         )
+        revision = None
+        if target_revision is not None and action in {"adopt", "restore"}:
+            revision_id = "reconcile-" + uuid.uuid4().hex
+            revision = ConfigRevision.from_values(
+                revision_id,
+                self.environment,
+                current_revision.source,
+                result.values,
+                parent_revision=current_revision.revision,
+                role_values=current_revision.role_values,
+                capability_rules=current_revision.capability_rules,
+            )
+            self.store.revisions.mkdir(mode=0o700, exist_ok=True)
+            _write_private_json(
+                self.store.revisions / f"{revision_id}.json", revision.to_mapping()
+            )
+            config_plan = create_plan(
+                current_revision,
+                revision,
+                allowed_fields=fields or (),
+                current_values=current,
+            )
+            output = (
+                self.registry_root
+                / "journal"
+                / f"reconcile-{config_plan.plan_id}"
+                / "plan.json"
+            )
+            output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            operation_plan = self._operation_config_plan(config_plan)
+            _write_private_json(
+                output,
+                {
+                    "config_plan": config_plan.to_mapping(),
+                    "operation_plan": operation_plan.as_dict(),
+                },
+            )
+            return {
+                "status": "RECONCILED",
+                "revision": revision.revision,
+                "plan_id": config_plan.plan_id,
+                "output_path": str(output),
+                "adopted": list(result.adopted),
+                "restored": list(result.restored),
+            }
+        return {
+            "status": "RECONCILED",
+            "adopted": list(result.adopted),
+            "restored": list(result.restored),
+        }
 
-    def apply(self, plan: Mapping[str, Any] | OperationPlan | ConfigPlan) -> Mapping[str, Any]:
+    def apply(
+        self, plan: Mapping[str, Any] | OperationPlan | ConfigPlan
+    ) -> Mapping[str, Any]:
         self._ensure_runtime()
         if isinstance(plan, Mapping) and isinstance(plan.get("plan"), str):
             plan_path = Path(str(plan["plan"]))
@@ -475,37 +702,90 @@ class RuntimeApplication:
         if isinstance(plan, ConfigPlan):
             operation_plan = self.engine.plan_config(
                 config_plan=plan,
-                project=self._project_for_revision(self.store.read_revision(plan.target_revision)),
-                metadata={"requires_file_publish": True, "config_plan": plan.to_mapping()},
+                project=self._project_for_revision(
+                    self.store.read_revision(plan.target_revision)
+                ),
+                metadata={
+                    "requires_file_publish": True,
+                    "config_plan": plan.to_mapping(),
+                },
             )
         elif isinstance(plan, OperationPlan):
             operation_plan = plan
         else:
-            operation_value = plan.get("operation_plan") if isinstance(plan, Mapping) else None
+            operation_value = (
+                plan.get("operation_plan") if isinstance(plan, Mapping) else None
+            )
             if isinstance(operation_value, Mapping):
                 operation_plan = OperationPlan.from_value(operation_value)
-                config_value = plan.get("config_plan") if isinstance(plan, Mapping) else None
+                config_value = (
+                    plan.get("config_plan") if isinstance(plan, Mapping) else None
+                )
                 if operation_plan.kind == "config":
                     if not isinstance(config_value, Mapping):
                         _fail("CONFIG_PLAN_MISSING")
                     config_plan = self._config_plan_from_mapping(config_value)
                     metadata_plan = operation_plan.metadata.get("config_plan")
-                    if not isinstance(metadata_plan, Mapping) or metadata_plan.get("plan_fingerprint") != config_plan.plan_fingerprint:
+                    if (
+                        not isinstance(metadata_plan, Mapping)
+                        or metadata_plan.get("plan_fingerprint")
+                        != config_plan.plan_fingerprint
+                    ):
                         _fail("CONFIG_PLAN_STALE")
-                    if operation_plan.version_root != config_plan.source.version_root or operation_plan.source_commit != config_plan.source.source_commit:
+                    if (
+                        operation_plan.version_root != config_plan.source.version_root
+                        or operation_plan.source_commit
+                        != config_plan.source.source_commit
+                    ):
                         _fail("CONFIG_PLAN_IDENTITY_MISMATCH")
                 elif operation_plan.kind == "deploy":
-                    self._select_version_root(Path(operation_plan.version_root))
+                    root = self._select_version_root(Path(operation_plan.version_root))
+                    revision = self.store.read_revision(operation_plan.target_revision)
+                    self._validate_target_layout(revision, root)
+                    current = self.store.current()
+                    if (
+                        current is None
+                        or current.revision != operation_plan.base_revision
+                        or self._project_for_revision(revision)
+                        != operation_plan.project
+                        or sha256(read_ordinary(root / ".env", private=True))
+                        != operation_plan.metadata.get("target_env_sha256")
+                        or sha256(
+                            read_ordinary(root / "docker-compose.yml", private=True)
+                        )
+                        != operation_plan.metadata.get("target_compose_sha256")
+                    ):
+                        _fail("DEPLOY_PLAN_STALE")
             else:
-                config_value = plan.get("config_plan") if isinstance(plan, Mapping) else None
+                config_value = (
+                    plan.get("config_plan") if isinstance(plan, Mapping) else None
+                )
                 if not isinstance(config_value, Mapping):
                     _fail("PLAN_INVALID")
                 config_plan = self._config_plan_from_mapping(config_value)
                 operation_plan = self.engine.plan_config(
                     config_plan=config_plan,
-                    project=self._project_for_revision(self.store.read_revision(config_plan.target_revision)),
-                    metadata={"requires_file_publish": True, "config_plan": config_plan.to_mapping()},
+                    project=self._project_for_revision(
+                        self.store.read_revision(config_plan.target_revision)
+                    ),
+                    metadata={
+                        "requires_file_publish": True,
+                        "config_plan": config_plan.to_mapping(),
+                    },
                 )
+        if operation_plan.kind == "config":
+            config_value = operation_plan.metadata.get("config_plan")
+            if not isinstance(config_value, Mapping):
+                _fail("CONFIG_PLAN_MISSING")
+            config_plan = self._config_plan_from_mapping(config_value)
+            expected = self._operation_config_plan(config_plan)
+            if (
+                operation_plan.services != expected.services
+                or operation_plan.need_drain != expected.need_drain
+                or operation_plan.project != expected.project
+                or operation_plan.metadata != expected.metadata
+            ):
+                _fail("CONFIG_PLAN_STALE")
         return _redact_projection(self.engine.apply(operation_plan).as_dict())
 
     def resume(self, operation_id: str) -> Mapping[str, Any]:
@@ -544,17 +824,20 @@ class RuntimeApplication:
             target_revision = self.store.read_revision(str(request["target_revision"]))
             return self.reconcile(
                 base=current_revision.values,
-                current=current_revision.values,
+                current=self._actual_config_values(current_revision),
                 target=target_revision.values,
                 action=str(request["action_choice"]),
                 fields=tuple(request.get("fields", ())),
+                target_revision_id=target_revision.revision,
             )
         if command == "deploy plan":
             return self.deployplan(
                 target_revision=str(request["target_revision"]),
                 services=tuple(request.get("services", ())),
                 need_drain=tuple(request.get("need_drain", ("pve",))),
-                version_root=Path(request["version_root"]) if request.get("version_root") else None,
+                version_root=Path(request["version_root"])
+                if request.get("version_root")
+                else None,
                 output=Path(str(request["output"])),
             )
         if command == "deploy apply":
@@ -574,6 +857,7 @@ class RuntimeApplication:
     ) -> ConfigPlan:
         base = self.store.read_revision(base_revision)
         target = self.store.read_revision(target_revision)
+        self._validate_target_layout(target, self.version_root)
         current = self.store.current()
         if current is None:
             _fail("CONFIG_CURRENT_MISSING")
@@ -581,7 +865,7 @@ class RuntimeApplication:
         validate_plan(
             plan,
             current_revision=current.revision,
-            current_values=base.values,
+            current_values=self._actual_config_values(base),
             source=base.source,
             role_values=base.role_values,
             capability_rules=base.capability_rules,
@@ -589,21 +873,168 @@ class RuntimeApplication:
         return plan
 
     def _config_plan_from_mapping(self, value: Mapping[str, Any]) -> ConfigPlan:
-        plan = self._make_config_plan(
-            base_revision=str(value["base_revision"]),
-            target_revision=str(value["target_revision"]),
+        base = self.store.read_revision(str(value["base_revision"]))
+        target = self.store.read_revision(str(value["target_revision"]))
+        self._validate_target_layout(target, self.version_root)
+        actual = self._actual_config_values(base)
+        plan = create_plan(
+            base,
+            target,
             allowed_fields=tuple(value.get("allowed_fields", ())),
             plan_id=str(value["plan_id"]),
+            current_values=actual,
         )
         if plan.plan_fingerprint != value.get("plan_fingerprint"):
             _fail("CONFIG_PLAN_STALE")
+        current = self.store.current()
+        if current is None:
+            _fail("CONFIG_CURRENT_MISSING")
+        validate_plan(
+            plan,
+            current_revision=current.revision,
+            current_values=actual,
+            source=base.source,
+            role_values=base.role_values,
+            capability_rules=base.capability_rules,
+        )
         return plan
 
     def _project_for_revision(self, revision: ConfigRevision) -> str:
         value = revision.values.get("COMPOSE_PROJECT_NAME")
-        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", value):
+        if not isinstance(value, str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", value
+        ):
             _fail("COMPOSE_PROJECT_INVALID")
         return value
+
+    def _validate_target_layout(self, revision: ConfigRevision, root: Path) -> None:
+        material = self.material_verifier(
+            root, expected_source=revision.source.source_commit
+        )
+        layout = material.layout
+        if layout.source_commit != revision.source.source_commit:
+            _fail("SOURCE_COMMIT_MISMATCH")
+        if (
+            Path(revision.source.version_root).is_absolute()
+            and Path(revision.source.version_root).resolve() != root.resolve()
+        ):
+            _fail("VERSION_ROOT_IDENTITY_MISMATCH")
+
+    def _actual_config_values(
+        self, current_revision: ConfigRevision
+    ) -> Mapping[str, str]:
+        env_path = _trusted_file(
+            self.version_root / ".env", code="CONFIG_SOURCE_INVALID"
+        )
+        actual = parse_env(
+            read_ordinary(env_path, expected_uid=0, private=True).decode("utf-8"),
+            schema=DEFAULT_SCHEMA,
+        )
+        actual.pop(CONTROLLED_CAPABILITY_KEY, None)
+        return actual
+
+    def _fields_need_pve(self, fields: Sequence[str]) -> bool:
+        prefixes = (
+            "APP_PROXMOX_",
+            "PROXMOX_",
+            "APP_DB_",
+            "APP_MYSQL_",
+            "APP_DATABASE_",
+            "APP_RUNTIME_DB_",
+            "APP_CONTROL_",
+            "PROXMOX_API_TOKEN",
+        )
+        return any(str(field).startswith(prefixes) for field in fields)
+
+    def _operation_config_plan(self, config_plan: ConfigPlan) -> OperationPlan:
+        self._ensure_renderer()
+        base = self.store.read_revision(config_plan.base_revision)
+        target = self.store.read_revision(config_plan.target_revision)
+        template = read_ordinary(
+            self.version_root / "templates" / "docker-compose.yml", expected_uid=0
+        ).decode("utf-8")
+        actual_values = self._actual_config_values(base)
+        observed = ConfigRevision.from_values(
+            base.revision,
+            base.environment,
+            base.source,
+            actual_values,
+            role_values=base.role_values,
+            capability_rules=base.capability_rules,
+        )
+        before = build_compose_render(
+            template,
+            observed,
+            renderer=self.renderer,
+            capability_resolver=self.resolver,
+        )
+        after = build_compose_render(
+            template, target, renderer=self.renderer, capability_resolver=self.resolver
+        )
+        services_before = before.compose_json.get("services", {})
+        services_after = after.compose_json.get("services", {})
+        services = tuple(
+            sorted(
+                role
+                for role in set(services_before) | set(services_after)
+                if services_before.get(role) != services_after.get(role)
+                and services_after.get(role, {}).get("restart") != "no"
+            )
+        )
+        need_drain = (
+            ("pve",)
+            if (
+                "proxmox-refresh-worker" in services
+                or self._fields_need_pve(config_plan.allowed_fields)
+            )
+            else ()
+        )
+        return self.engine.plan_config(
+            config_plan=config_plan,
+            services=services,
+            need_drain=need_drain,
+            project=self._project_for_revision(target),
+            metadata={
+                "requires_file_publish": True,
+                "config_plan": config_plan.to_mapping(),
+                "before_env_sha256": sha256(
+                    read_ordinary(
+                        self.version_root / ".env", expected_uid=0, private=True
+                    )
+                ),
+                "before_compose_sha256": sha256(
+                    read_ordinary(
+                        self.version_root / "docker-compose.yml", expected_uid=0
+                    )
+                ),
+                "target_compose_fingerprint": after.compose_fingerprint,
+            },
+        )
+
+    def _ensure_renderer(self) -> None:
+        if self.renderer is not None:
+            return
+        descriptor = read_private_json(
+            self.registry_root / "host-runtime.json", expected_uid=0
+        )
+        if not isinstance(descriptor, Mapping):
+            _fail("HOST_RUNTIME_DESCRIPTOR_INVALID")
+        paths = descriptor.get("path")
+        if (
+            not isinstance(paths, list)
+            or not paths
+            or any(not isinstance(p, str) for p in paths)
+        ):
+            _fail("HOST_RUNTIME_DESCRIPTOR_INVALID")
+        for path in paths:
+            _trusted_directory(Path(path), code="HOST_RUNTIME_INVALID")
+        executable = shutil.which("docker", path=os.pathsep.join(paths))
+        if executable is None:
+            _fail("COMPOSE_RENDERER_UNAVAILABLE")
+        _trusted_file(Path(executable), code="HOST_RUNTIME_INVALID")
+        self.renderer = SubprocessComposeRenderer(
+            executable=executable, command_path=paths
+        )
 
     def _publish_config_files(self, plan: OperationPlan, phase: str) -> ActionOutcome:
         config_payload = plan.metadata.get("config_plan")
@@ -615,7 +1046,12 @@ class RuntimeApplication:
         stage_dir = self.registry_root / "journal" / plan.operation_id / "files"
         metadata_path = stage_dir / "metadata.json"
         if phase == "stage":
-            compose_text = read_ordinary(compose_path, expected_uid=0, private=False).decode("utf-8")
+            self._ensure_renderer()
+            compose_text = read_ordinary(
+                self.version_root / "templates" / "docker-compose.yml",
+                expected_uid=0,
+                private=False,
+            ).decode("utf-8")
             rendered = build_compose_render(
                 compose_text,
                 revision,
@@ -631,7 +1067,7 @@ class RuntimeApplication:
             env_stage = stage_dir / ".env"
             compose_stage = stage_dir / "docker-compose.yml"
             render_stage = stage_dir / "compose-render.json"
-            compose_bytes = canonical_bytes(rendered.compose_json)
+            compose_bytes = rendered.compose_text.encode("utf-8")
             for path, data in (
                 (env_stage, rendered.env_text.encode("utf-8")),
                 (compose_stage, compose_bytes),
@@ -643,7 +1079,9 @@ class RuntimeApplication:
                 else:
                     atomic_write(path, data, mode=0o600, replace=False)
             before_env = env_path.read_bytes() if env_path.exists() else None
-            before_compose = compose_path.read_bytes() if compose_path.exists() else None
+            before_compose = (
+                compose_path.read_bytes() if compose_path.exists() else None
+            )
             metadata = {
                 "version": 1,
                 "operation_id": plan.operation_id,
@@ -656,17 +1094,28 @@ class RuntimeApplication:
                 "env_sha256": sha256(env_stage.read_bytes()),
                 "compose_sha256": sha256(compose_stage.read_bytes()),
                 "render_sha256": sha256(render_stage.read_bytes()),
-                "before_env_sha256": sha256(before_env) if before_env is not None else None,
-                "before_compose_sha256": sha256(before_compose) if before_compose is not None else None,
+                "before_env_sha256": sha256(before_env)
+                if before_env is not None
+                else None,
+                "before_compose_sha256": sha256(before_compose)
+                if before_compose is not None
+                else None,
                 "status": "STAGED",
                 "env_published": False,
                 "compose_published": False,
             }
-            atomic_write(metadata_path, canonical_bytes(metadata), mode=0o600, replace=True)
+            atomic_write(
+                metadata_path, canonical_bytes(metadata), mode=0o600, replace=True
+            )
             return ActionOutcome(
                 "PASS",
                 "FILES_STAGED",
-                fields={"staged": True, "published": False, "env_sha256": metadata["env_sha256"], "compose_sha256": metadata["compose_sha256"]},
+                fields={
+                    "staged": True,
+                    "published": False,
+                    "env_sha256": metadata["env_sha256"],
+                    "compose_sha256": metadata["compose_sha256"],
+                },
             )
         if phase != "publish":
             return ActionOutcome("FAIL", "FILES_PHASE_INVALID")
@@ -687,16 +1136,24 @@ class RuntimeApplication:
         compose_stage = Path(str(metadata["compose_stage"]))
         expected_stage = self.registry_root / "journal" / plan.operation_id / "files"
         render_stage = Path(str(metadata["render_stage"]))
-        if env_stage.parent != expected_stage or compose_stage.parent != expected_stage or render_stage.parent != expected_stage:
+        if (
+            env_stage.parent != expected_stage
+            or compose_stage.parent != expected_stage
+            or render_stage.parent != expected_stage
+        ):
             return ActionOutcome("UNKNOWN", "FILES_STAGE_PATH_INVALID")
         staged_env = read_ordinary(env_stage, expected_uid=0, private=True)
         staged_compose = read_ordinary(compose_stage, expected_uid=0, private=True)
-        if sha256(staged_env) != metadata.get("env_sha256") or sha256(staged_compose) != metadata.get("compose_sha256"):
+        if sha256(staged_env) != metadata.get("env_sha256") or sha256(
+            staged_compose
+        ) != metadata.get("compose_sha256"):
             return ActionOutcome("UNKNOWN", "FILES_STAGE_HASH_MISMATCH")
         current_env = env_path.read_bytes() if env_path.exists() else None
         current_compose = compose_path.read_bytes() if compose_path.exists() else None
         current_env_sha = sha256(current_env) if current_env is not None else None
-        current_compose_sha = sha256(current_compose) if current_compose is not None else None
+        current_compose_sha = (
+            sha256(current_compose) if current_compose is not None else None
+        )
         if metadata.get("env_published"):
             if current_env_sha != metadata.get("env_sha256"):
                 return ActionOutcome("UNKNOWN", "FILES_EXTERNAL_DRIFT")
@@ -711,26 +1168,39 @@ class RuntimeApplication:
         metadata["status"] = "PUBLISHING"
         atomic_write(metadata_path, canonical_bytes(metadata), mode=0o600, replace=True)
 
-        def publish_one(path: Path, data: bytes, expected: bytes | None, key: str) -> bool:
+        def publish_one(
+            path: Path, data: bytes, expected: bytes | None, key: str
+        ) -> bool:
             try:
                 atomic_write(path, data, mode=0o600, expected=expected, replace=True)
             except ReleaseError:
                 try:
                     if path.exists() and path.read_bytes() == data:
                         metadata[key] = True
-                        atomic_write(metadata_path, canonical_bytes(metadata), mode=0o600, replace=True)
+                        atomic_write(
+                            metadata_path,
+                            canonical_bytes(metadata),
+                            mode=0o600,
+                            replace=True,
+                        )
                 except OSError:
                     pass
                 return False
             if not path.exists() or path.read_bytes() != data:
                 return False
             metadata[key] = True
-            atomic_write(metadata_path, canonical_bytes(metadata), mode=0o600, replace=True)
+            atomic_write(
+                metadata_path, canonical_bytes(metadata), mode=0o600, replace=True
+            )
             return True
 
-        if not metadata.get("env_published") and not publish_one(env_path, staged_env, current_env, "env_published"):
+        if not metadata.get("env_published") and not publish_one(
+            env_path, staged_env, current_env, "env_published"
+        ):
             return ActionOutcome("UNKNOWN", "FILES_ENV_PUBLICATION_UNKNOWN")
-        if not metadata.get("compose_published") and not publish_one(compose_path, staged_compose, current_compose, "compose_published"):
+        if not metadata.get("compose_published") and not publish_one(
+            compose_path, staged_compose, current_compose, "compose_published"
+        ):
             return ActionOutcome("UNKNOWN", "FILES_COMPOSE_PUBLICATION_UNKNOWN")
         metadata["status"] = "PUBLISHED"
         atomic_write(metadata_path, canonical_bytes(metadata), mode=0o600, replace=True)
@@ -747,8 +1217,13 @@ class RuntimeApplication:
 
     def _owner_state(self, request: Mapping[str, Any]) -> CapabilityState:
         self._ensure_runtime()
-        snapshot_path = request.get("snapshot_path")
-        if not isinstance(snapshot_path, str) or not Path(snapshot_path).is_absolute():
+        snapshot_path = request.get(
+            "snapshot_path", self.registry_root / "owner" / "current.json"
+        )
+        if (
+            not isinstance(snapshot_path, (str, os.PathLike))
+            or not Path(snapshot_path).is_absolute()
+        ):
             _fail("CONTROL_BASELINE_PATH_INVALID")
         snapshot = self.owner_controller.load_snapshot(snapshot_path)
         current = self.store.current()
@@ -773,6 +1248,87 @@ class RuntimeApplication:
             admission=observed.admission,
             inflight=observed.inflight,
             env_path=env_path,
+        )
+
+    def _publish_completion(self, plan: OperationPlan) -> ActionOutcome:
+        """Publish owned provenance only after the engine confirmed all effects."""
+        revision = self.store.read_revision(plan.target_revision)
+        root = _trusted_directory(Path(plan.version_root))
+        self._validate_target_layout(revision, root)
+        env_raw = read_ordinary(root / ".env", expected_uid=0, private=True)
+        values = parse_env(env_raw.decode("utf-8"), schema=DEFAULT_SCHEMA)
+        capability = values.pop(CONTROLLED_CAPABILITY_KEY, None)
+        if capability not in {"true", "false"} or values != dict(revision.values):
+            return ActionOutcome("UNKNOWN", "EFFECT_CONFIG_READBACK_MISMATCH")
+        compose_raw = read_ordinary(
+            root / "docker-compose.yml", expected_uid=0, private=True
+        )
+        if plan.kind == "config":
+            staged = read_private_json(
+                self.registry_root
+                / "journal"
+                / plan.operation_id
+                / "files"
+                / "metadata.json"
+            )
+            if (
+                staged.get("status") != "PUBLISHED"
+                or staged.get("env_sha256") != sha256(env_raw)
+                or staged.get("compose_sha256") != sha256(compose_raw)
+            ):
+                return ActionOutcome("UNKNOWN", "EFFECT_FILES_READBACK_MISMATCH")
+        current = self.store.current()
+        if current is None or current.revision not in {
+            plan.base_revision,
+            plan.target_revision,
+        }:
+            return ActionOutcome("UNKNOWN", "EFFECT_REVISION_CONFLICT")
+        owner_dir = self.registry_root / "owner"
+        owner_dir.mkdir(mode=0o700, exist_ok=True)
+        _trusted_directory(owner_dir)
+        payload = {
+            "key": CONTROLLED_CAPABILITY_KEY,
+            "value": capability == "true",
+            "raw_hex": env_raw.hex(),
+            "raw_sha256": sha256(env_raw),
+            "version_root": str(root),
+            "source_commit": plan.source_commit,
+            "config_revision": plan.target_revision,
+            "trusted": True,
+            "completed": True,
+            "producer": "config_apply",
+            "accepted": True,
+            "owner_uid": 0,
+            "operation_id": plan.operation_id,
+        }
+        raw = canonical_bytes(payload)
+        owned_path = owner_dir / f"owned-{plan.operation_id}.json"
+        if owned_path.exists():
+            if read_ordinary(owned_path, private=True) != raw:
+                return ActionOutcome("UNKNOWN", "EFFECT_OWNER_RECEIPT_MISMATCH")
+        else:
+            atomic_write(owned_path, raw, mode=0o600, replace=False)
+        atomic_write(owner_dir / "current.json", raw, mode=0o600)
+        receipt_path = (
+            self.registry_root / "journal" / plan.operation_id / "effects.json"
+        )
+        receipt = {
+            "operation_id": plan.operation_id,
+            "source_commit": plan.source_commit,
+            "target_revision": plan.target_revision,
+            "version_root": str(root),
+            "env_sha256": sha256(env_raw),
+            "compose_sha256": sha256(compose_raw),
+            "status": "EFFECTS_CONFIRMED",
+        }
+        receipt_raw = canonical_bytes(receipt)
+        if receipt_path.exists():
+            if read_ordinary(receipt_path, private=True) != receipt_raw:
+                return ActionOutcome("UNKNOWN", "EFFECT_RECEIPT_MISMATCH")
+        else:
+            atomic_write(receipt_path, receipt_raw, mode=0o600, replace=False)
+        return ActionOutcome(
+            "PASS", "EFFECTS_CONFIRMED", fields={"effect_completed": True}
         )
 
 

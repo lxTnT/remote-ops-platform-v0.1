@@ -6,6 +6,7 @@ import os
 import sys
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 
@@ -45,58 +46,82 @@ class ComposeReadbackGateTests(unittest.TestCase):
         compose_path = ROOT / "deploy" / "p2-003" / "docker-compose.yml"
         compose_text = compose_path.read_text(encoding="utf-8")
         fixture_text = actual_env_text()
-        draft = import_actual(
-            fixture_text,
-            environment="synthetic",
-            source=SOURCE,
-            role_values=role_snapshots(),
-        )
-        values = dict(draft.values)
-        values["APP_CORS_ORIGINS"] = '["$(printf no-shell)", "O\'Reilly$literal"]'
-        rendered_input = replace(draft, values=values)
+        with TemporaryDirectory(prefix="remoteops-version-") as project_root:
+            source = replace(SOURCE, version_root=project_root)
+            draft = import_actual(
+                fixture_text,
+                environment="synthetic",
+                source=source,
+                role_values=role_snapshots(),
+            )
+            values = dict(draft.values)
+            values["APP_CORS_ORIGINS"] = '["$(printf no-shell)", "O\'Reilly$literal"]'
+            rendered_input = replace(draft, values=values)
 
-        result_false = build_compose_render(
-            compose_text,
-            rendered_input,
-            renderer=SubprocessComposeRenderer(executable=executable),
-            capability_resolver=_Resolver(False),
-        )
-        result_true = build_compose_render(
-            compose_text,
-            rendered_input,
-            renderer=SubprocessComposeRenderer(executable=executable),
-            capability_resolver=_Resolver(True),
-        )
-        self.assertEqual(len(fixture_text.splitlines()), 113)
-        self.assertEqual(
-            result_false.compose_json["services"]["api"]["environment"]["APP_DATABASE_NAME"],
-            "app_actual",
-        )
-        self.assertEqual(
-            result_false.compose_json["services"]["gateway"]["environment"]["GATEWAY_DATABASE_USER"],
-            "gateway_user",
-        )
-        self.assertEqual(
-            result_false.compose_json["services"]["guacamole"]["environment"]["MYSQL_DATABASE"],
-            "guac_actual",
-        )
-        self.assertEqual(
-            result_false.compose_json["services"]["api"]["environment"]["APP_CORS_ORIGINS"],
-            '["$(printf no-shell)", "O\'Reilly$literal"]',
-        )
-        self.assertIn(
-            Path(values["GUACAMOLE_ENTRYPOINT_HOST_PATH"]).name,
-            json.dumps(result_false.compose_json["services"]["guacamole"]["volumes"], sort_keys=True),
-        )
-        self.assertNotIn(CONTROLLED_CAPABILITY_KEY, rendered_input.values)
-        self.assertEqual(
-            result_false.compose_json["services"]["proxmox-refresh-worker"]["environment"][CONTROLLED_CAPABILITY_KEY],
-            "false",
-        )
-        self.assertEqual(
-            result_true.compose_json["services"]["proxmox-refresh-worker"]["environment"][CONTROLLED_CAPABILITY_KEY],
-            "true",
-        )
+            result_false = build_compose_render(
+                compose_text,
+                rendered_input,
+                renderer=SubprocessComposeRenderer(executable=executable),
+                capability_resolver=_Resolver(False),
+            )
+            result_true = build_compose_render(
+                compose_text,
+                rendered_input,
+                renderer=SubprocessComposeRenderer(executable=executable),
+                capability_resolver=_Resolver(True),
+            )
+            result_false_repeat = build_compose_render(
+                compose_text,
+                rendered_input,
+                renderer=SubprocessComposeRenderer(executable=executable),
+                capability_resolver=_Resolver(False),
+            )
+            self.assertEqual(len(fixture_text.splitlines()), 113)
+            self.assertEqual(result_false.compose_text, compose_text)
+            self.assertEqual(result_true.compose_text, compose_text)
+            self.assertEqual(result_false.compose_fingerprint, result_false_repeat.compose_fingerprint)
+            self.assertIn(
+                "${APP_PROXMOX_BACKGROUND_REFRESH_ENABLED:-false}",
+                result_false.compose_text,
+            )
+            self.assertIn("$", result_false.compose_text)
+            self.assertEqual(
+                result_false.compose_json["services"]["api"]["environment"]["APP_DATABASE_NAME"],
+                "app_actual",
+            )
+            self.assertEqual(
+                result_false.compose_json["services"]["gateway"]["environment"]["GATEWAY_DATABASE_USER"],
+                "gateway_user",
+            )
+            self.assertEqual(
+                result_false.compose_json["services"]["guacamole"]["environment"]["MYSQL_DATABASE"],
+                "guac_actual",
+            )
+            self.assertEqual(
+                result_false.compose_json["services"]["api"]["environment"]["APP_CORS_ORIGINS"],
+                '["$(printf no-shell)", "O\'Reilly$literal"]',
+            )
+            self.assertEqual(
+                result_true.compose_json["services"]["api"]["environment"]["APP_CORS_ORIGINS"],
+                result_false.compose_json["services"]["api"]["environment"]["APP_CORS_ORIGINS"],
+            )
+            self.assertIn(
+                Path(values["GUACAMOLE_ENTRYPOINT_HOST_PATH"]).name,
+                json.dumps(result_false.compose_json["services"]["guacamole"]["volumes"], sort_keys=True),
+            )
+            self.assertIn(
+                project_root,
+                json.dumps(result_false.compose_json["services"]["guacamole"]["volumes"], sort_keys=True),
+            )
+            self.assertNotIn(CONTROLLED_CAPABILITY_KEY, rendered_input.values)
+            self.assertEqual(
+                result_false.compose_json["services"]["proxmox-refresh-worker"]["environment"][CONTROLLED_CAPABILITY_KEY],
+                "false",
+            )
+            self.assertEqual(
+                result_true.compose_json["services"]["proxmox-refresh-worker"]["environment"][CONTROLLED_CAPABILITY_KEY],
+                "true",
+            )
 
         parser_path = ROOT / "deploy" / "p2-003" / "scripts" / "proxmox-refresh-env.py"
         spec = importlib.util.spec_from_file_location("synthetic_proxmox_refresh_env", parser_path)
