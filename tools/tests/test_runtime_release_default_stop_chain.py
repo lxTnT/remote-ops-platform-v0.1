@@ -7,7 +7,6 @@ import importlib
 import json
 import os
 import sys
-import subprocess
 import unittest
 import uuid
 from datetime import datetime,timezone
@@ -41,16 +40,6 @@ class DefaultStopChainLinuxTests(unittest.TestCase):
         before_env=(root/'.env').read_bytes()
         scripts={file:sha256(file.read_bytes()) for file in (root/'scripts').glob('*') if file.is_file()}
         self._install_external_stop_replies(facts,conditional)
-        python = facts['host_bin'] / 'python3'
-        exception_trace = facts['root'] / 'original-exceptions.jsonl'
-        text = python.read_text()
-        marker = " exec(compile(code,'<original-host-python>','exec'),{'__name__':'__main__'})"
-        instrument = (" import json\n def exception_event(frame,event,arg):\n"
-            "  if event=='exception' and frame.f_code.co_filename=='<original-host-python>':\n"
-            f"   with open({str(exception_trace)!r},'a') as f: f.write(json.dumps({{'function':frame.f_code.co_name,'line':frame.f_lineno,'type':type(arg[1]).__name__}})+'\\n')\n"
-            "  return exception_event\n sys.settrace(exception_event)\n" + marker)
-        self.assertIn(marker, text)
-        python.write_text(text.replace(marker, instrument))
         app=RuntimeApplication(registry_root=facts['registry'],environment='synthetic',version_root=root)
         app._ensure_runtime()
         engine=app.engine;adapter=app.adapter
@@ -74,16 +63,7 @@ class DefaultStopChainLinuxTests(unittest.TestCase):
             engine._write_journal(context);runtime.before_action()
             disabled=adapter.disable(reason='MAINTENANCE_DISABLE',parent_lock=high,
                 journal_path=engine.journal_dir/(operation+'.json'))
-            trace = root.parent.parent.parent / 'docker-trace.jsonl'
-            diagnostic = {}
-            if disabled.status != 'PASS' and trace.exists():
-                last_call = json.loads(trace.read_text().splitlines()[-1])
-                probe = subprocess.run(['docker', *last_call], env=adapter._env(), capture_output=True, text=True)
-                diagnostic = {'exit':probe.returncode,'stdout':probe.stdout,'stderr':probe.stderr}
-            self.assertEqual(disabled.status,'PASS',{'fields':disabled.fields,
-                'synthetic_inspect_reply':diagnostic,
-                'exception_locations':exception_trace.read_text().splitlines()[-5:] if exception_trace.exists() else [],
-                'last_process_calls':trace.read_text().splitlines()[-4:] if trace.exists() else []})
+            self.assertEqual(disabled.status,'PASS',disabled.fields)
             self.assertEqual(disabled.fields['CODE'],'DISABLE_DRAIN_CONFIRMED')
             old=sample['objects']['proxmox-refresh-worker'];stopped=runtime._row(old['id'])
             self.assertEqual(container_identity(stopped),old)
