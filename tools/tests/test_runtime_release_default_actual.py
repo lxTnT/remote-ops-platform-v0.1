@@ -1020,7 +1020,7 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             " raise SystemExit(0)\n"
             "if a[:1]==['inspect']:\n out(json.dumps([p['rows'][a[1]]])); raise SystemExit(0)\n"
             "if a[:2]==['network','inspect']:\n out(json.dumps([p['networks'][a[2]]])); raise SystemExit(0)\n"
-            "if a[:2]==['volume','inspect']:\n out(json.dumps([{'Name':a[2]}])); raise SystemExit(0)\n"
+            "if a[:2]==['volume','inspect']:\n out(a[-1] if '--format' in a else json.dumps([{'Name':a[2]}])); raise SystemExit(0)\n"
             "if a[:1]==['exec']:\n"
             " if 'id' in a and '-u' in a: out('0'); raise SystemExit(0)\n"
             " if any('exec mysql' in value for value in a): out('synthetic\\tserver-uuid\\n1\\n' if any('SELECT DATABASE()' in value for value in a) else p['guac']); raise SystemExit(0)\n"

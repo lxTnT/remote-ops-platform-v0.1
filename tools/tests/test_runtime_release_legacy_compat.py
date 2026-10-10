@@ -365,6 +365,12 @@ class FullDefaultCompatibilityLinuxTests(unittest.TestCase):
         self.assertEqual(set(admitted['objects']), set(facts['sample']['objects']))
         self.assertEqual(set(admitted['databases']), {'app-mysql', 'gateway-db'})
         validate_rendered_runtime_secrets(runtime.rendered())
+        from runtime_release.operations import SubprocessActionAdapter
+        target_adapter = SubprocessActionAdapter(root=target, project=project,
+            control_script=target/'scripts/proxmox-refresh-control.sh',
+            host_path=(str(facts['host_bin']), '/usr/local/bin', '/usr/bin'))
+        checked = target_adapter.validate_deployment(plan, 'before')
+        self.assertEqual(checked.status, 'PASS', checked)
 
 
 if __name__ == '__main__':
