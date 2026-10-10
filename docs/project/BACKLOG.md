@@ -1,5 +1,17 @@
 # 项目待办
 
+## 2026-10-11：rc.2集成与冻结准备
+
+| 事项 | 状态与边界 | 依据 |
+| --- | --- | --- |
+| 侧车兼容/R-B01 | 接受3747ebf，Spec/Standards PASS；原schema1及正式来源字段一致性成立 | [接收报告](../reports/GOV-V2-04B-侧车兼容源码接收-20261011.md) |
+| rc.1 | BUILD_COMPLETE/ASSEMBLY_BLOCKED历史，不改标签/物料，TEST_ONLY不交付 | [rc.1说明](../releases/v0.11.0-rc.1.md) |
+| rc.2 | 当前仅集成/VM源码ff同步、安全clean-Git源视图与只读输入；下一冻结卡才授权一次完整native和装配 | [rc.2说明](../releases/v0.11.0-rc.2.md) |
+| 公司迁移与既有项 | load/config/registry/DB/服务尚未执行；GOV04A/R01结论继承，DEF-014及恢复/发布限制保持 | [当前状态](STATUS.md) |
+
+保以下历史待办原文，不将旧SOURCE和当时PENDING改标新候选结果。
+
+
 ## 2026-10-11：GOV-V2-04A源码接受与候选准备
 
 | 事项 | 状态与边界 | 依据 |

@@ -1,5 +1,14 @@
 # 项目状态
 
+## 2026-10-11：侧车兼容接受与rc.2准备
+
+接受源码 `3747ebfcbf33de79080de5e654b351afc6bb4ad9`，独立Spec/Standards PASS，R-B01 CLOSED、新增0。真实native schema1侧车消费、正式run/input摘要到VERSION一致性及两个局部Secret文件名改名成立；producer、业务/schema、迁移/队列/core与PS规则保持。见[源码接收](../reports/GOV-V2-04B-侧车兼容源码接收-20261011.md)。
+
+rc.1保留固定b947、一次完整native及正式装配阻断历史，镜像/回执/失败输入不变；tool95cf/input b947的TEST_ONLY全链MATERIAL_READY不是修复候选。新[v0.11.0-rc.2](../releases/v0.11.0-rc.2.md)仅登记接受源码修复，最终SOURCE/新物料身份待本次集成冻结和下一完整native。构建与装配共同使用同一安全clean-Git源视图，不chmod原owner库、不补native marker。
+
+本次仅主线文档、普通推送、受控VM源码同步和只读输入准备。公司load/config/registry/DB/服务迁移尚未执行，原运行1ff结果仅继承；DEF-014/恢复/发布/医院试用边界保持。以下正文仍为原时点记录。
+
+
 ## 2026-10-11：GOV-V2-04A源码接受与v0.11.0-rc.1准备
 
 固定源码 `a4723f64e99ea3425a0a9390a41c14a52aad3d74` 已由PM接收，独立Spec/Standards PASS，首次迁移入口全部源码阻断关闭。默认actual多来源登记、数据库门禁先于writer、停止态PVE统一及正常/条件停止同UUID接续已验证；R01真实MySQL8.4.11单列表126子场景与相邻四项按实际范围接收。见[源码接收](../reports/GOV-V2-04A-首次迁移入口源码接收-20261011.md)。

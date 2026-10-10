@@ -1,5 +1,15 @@
 # 产品变更日志
 
+## v0.11.0-rc.2（修复候选登记，2026-10-11）
+
+- 沿rc.1目录/配置/统一运维及首次迁移功能基线；新增实际native schema1侧车兼容，以同run COMPLETE/发布/cleanup/源与JAR/export回执证明成功，不要求producer从未写出的status。
+- 正式run_id/input_digest唯一权威，所有别名/公开可选参数必须一致，VERSION不被矛盾provenance覆盖；两个Secret文件名局部变量准确命名，原argv/SQL/文件引用及PS敏感规则不变。
+- 接受源码3747ebf，独立Spec/Standards PASS。业务与Backend0024/Gateway0003不变；0.x运维路径变化仍沿rc.1说明。最终冻结SOURCE与新镜像/JAR/Manifest PENDING，完整native待新卡。
+- rc.1实际完整构建/装配阻断作为历史保留，不重标二进制；此前TEST_ONLY成功仅消费者诊断，不移至正式根、不作rc.2物料。公司load/配置/迁移未执行，T2复用不启用。
+
+见[rc.2说明](docs/releases/v0.11.0-rc.2.md)、[侧车接收](docs/reports/GOV-V2-04B-侧车兼容源码接收-20261011.md)。以下rc.1/Unreleased段落保原时点内容与身份。
+
+
 ## v0.11.0-rc.1（开发候选登记，2026-10-11）
 
 主题：版本目录、集中配置与统一运维入口，以及首次迁移适配。GOV-V2-02与GOV-V2-04A工具源码已接受；首次迁移入口接受源码a4723f64，最终候选由最后冻结集成提交及新物料Manifest绑定。
