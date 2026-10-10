@@ -526,15 +526,19 @@ def _validate_native(
         }
         if artifact_tags and artifact_tags != {tag}:
             _fail("NATIVE_RESULT_TAG_MISMATCH")
-    run_id = record.get("native_run_id", record.get("run_id"))
+    run_id = record.get("run_id")
     if not isinstance(run_id, str) or not run_id:
         _fail("NATIVE_RUN_ID_MISSING")
-    input_digest = record.get(
-        "native_input_digest",
-        record.get("input_digest", record.get("input_snapshot_digest")),
-    )
+    input_digest = record.get("input_digest")
     if not isinstance(input_digest, str) or not _HEX64.fullmatch(input_digest):
         _fail("NATIVE_INPUT_DIGEST_INVALID")
+    for alias, canonical, code in (
+        ("native_run_id", run_id, "NATIVE_RUN_ID_MISMATCH"),
+        ("native_input_digest", input_digest, "NATIVE_INPUT_DIGEST_MISMATCH"),
+        ("input_snapshot_digest", input_digest, "NATIVE_INPUT_DIGEST_MISMATCH"),
+    ):
+        if alias in record and (type(record[alias]) is not str or record[alias] != canonical):
+            _fail(code)
     allowed_root_entries = {
         "MANIFEST.json",
         "MANIFEST.sha256",
@@ -1477,8 +1481,6 @@ def prepare_release(
             _fail("STATIC_SOURCE_MISSING")
     notes = _material_bytes(change_notes)
     input_digest = native["input_digest"]
-    if native_input_digest is not None:
-        input_digest = native_input_digest
     roles = sorted(static)
     version_record: dict[str, Any] = {
         "schema_version": 2,

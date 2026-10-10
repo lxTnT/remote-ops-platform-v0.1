@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).parents[1]))
-from runtime_release.material import _validate_native,ReleaseError
+from runtime_release.material import _validate_native,prepare_release,verify_release,ReleaseError
 from runtime_release.core import canonical_bytes
 import test_runtime_release_material as existing
 from runtime_release_native_fixture import install_native_receipts
@@ -18,6 +18,72 @@ class NativeSidecarTests(unittest.TestCase):
         self.fixture.record_source=existing.SOURCE
         self.record=install_native_receipts(self.fixture)
         self.sidecar=self.fixture.native/'jar/validation.json'
+
+    def prepare(self,name,record=None,**options):
+        if record is not None:
+            (self.fixture.native/'result.json').write_bytes(canonical_bytes(record))
+        with patch('runtime_release.material.fsync_directory'):
+            return prepare_release(self.fixture.native,output_root=self.fixture.root/name,
+                source_commit=existing.SOURCE,version='v2.0.0-rc.1',source_root=self.fixture.source_root,
+                change_notes='synthetic provenance regression\n',**options)
+
+    def assert_unpublished(self,name):
+        self.assertFalse((self.fixture.root/name).exists())
+        self.assertFalse(list(self.fixture.root.glob('.'+name+'*')))
+
+    def test_public_prepare_rejects_conflicting_run_alias_before_publication(self):
+        record=copy.deepcopy(self.record);record['native_run_id']='2'*32
+        with self.assertRaisesRegex(ReleaseError,'NATIVE_RUN_ID_MISMATCH'):
+            self.prepare('run-conflict',record)
+        self.assert_unpublished('run-conflict')
+
+    def test_public_prepare_rejects_conflicting_input_alias_before_publication(self):
+        record=copy.deepcopy(self.record);record['native_input_digest']='b'*64
+        with self.assertRaisesRegex(ReleaseError,'NATIVE_INPUT_DIGEST_MISMATCH'):
+            self.prepare('digest-conflict',record)
+        self.assert_unpublished('digest-conflict')
+
+    def test_all_aliases_require_exact_string_type_and_value(self):
+        for alias,canonical in (('native_run_id','run_id'),('native_input_digest','input_digest'),
+                                ('input_snapshot_digest','input_digest')):
+            conflicting='2'*32 if canonical=='run_id' else 'b'*64
+            for index,invalid in enumerate((None,True,123,[],{},'wrong',conflicting)):
+                with self.subTest(alias=alias,invalid=invalid):
+                    record=copy.deepcopy(self.record);record[alias]=invalid
+                    name='invalid-'+alias+'-'+str(index)
+                    with self.assertRaises(ReleaseError):self.prepare(name,record)
+                    self.assert_unpublished(name)
+
+    def test_normal_and_consistent_aliases_publish_canonical_VERSION(self):
+        for aliases in (False,True):
+            with self.subTest(aliases=aliases):
+                record=copy.deepcopy(self.record)
+                if aliases:
+                    record.update(native_run_id=record['run_id'],native_input_digest=record['input_digest'],
+                                  input_snapshot_digest=record['input_digest'])
+                options={'native_run_id':record['run_id'],'native_input_digest':record['input_digest']} if aliases else {}
+                result=self.prepare('normal-'+str(aliases),record,**options)
+                verified=verify_release(result.root,expected_source=existing.SOURCE,expected_version='v2.0.0-rc.1')
+                self.assertEqual(verified.status,'MATERIAL_READY')
+                self.assertEqual(verified.version_record['native_run_id'],record['run_id'])
+                self.assertEqual(verified.version_record['native_input_digest'],hashlib.sha256(
+                    canonical_bytes(record['input_snapshot'])).hexdigest())
+
+    def test_public_optional_parameters_compare_to_canonical_fields(self):
+        result=self.prepare('consistent-options',native_run_id=self.record['run_id'],
+                            native_input_digest=self.record['input_digest'])
+        verified=verify_release(result.root,expected_source=existing.SOURCE,expected_version='v2.0.0-rc.1')
+        self.assertEqual(verified.version_record['native_run_id'],self.record['run_id'])
+        self.assertEqual(verified.version_record['native_input_digest'],self.record['input_digest'])
+        for options in ({'native_run_id':'2'*32},{'native_input_digest':'b'*64}):
+            with self.subTest(options=options):
+                with self.assertRaises(ReleaseError):self.prepare('bad-options',**options)
+                self.assert_unpublished('bad-options')
+        # Matching a malicious alias does not override the formal value.
+        record=copy.deepcopy(self.record);record.update(native_run_id='2'*32,native_input_digest='b'*64)
+        with self.assertRaises(ReleaseError):self.prepare('alias-options',record,
+            native_run_id=record['native_run_id'],native_input_digest=record['native_input_digest'])
+        self.assert_unpublished('alias-options')
 
     def test_actual_stage_jar_serialization_is_consumed(self):
         validation=json.loads(self.sidecar.read_bytes())
