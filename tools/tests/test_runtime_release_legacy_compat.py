@@ -387,7 +387,7 @@ class FullDefaultCompatibilityLinuxTests(unittest.TestCase):
             changed_rows[row['Id']] = row
         for image in images.values():
             image['Config']['Labels']['org.opencontainers.image.revision'] = plan.source_commit
-        protocol.update(rows=changed_rows, images=images, networks=networks)
+        protocol.update(rows=changed_rows, images={**protocol['images'], **images}, networks=networks)
         facts['protocol_path'].write_bytes(canonical_bytes(protocol))
         for role in facts['sample']['objects']:
             self.assertIn(runtime._service(role)['Id'], changed_rows)
