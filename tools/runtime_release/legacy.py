@@ -213,7 +213,8 @@ class LegacyRegistration:
         sample = self._sample(payload, layout, high)
         if (sample['observation']['env_enabled'] is not (values[CONTROLLED_CAPABILITY_KEY] == 'true')
                 or sample['values'].get(CONTROLLED_CAPABILITY_KEY)!=values[CONTROLLED_CAPABILITY_KEY]
-                or sample['values'].get('COMPOSE_PROJECT_NAME')!=project):
+                or sample['values'].get('COMPOSE_PROJECT_NAME')!=project
+                or sample.get('control_env_sha256',sha256(env_raw))!=sha256(env_raw)):
             fail('LEGACY_SNAPSHOT_UNVERIFIED')
         source = SourceIdentity(str(layout.root), LEGACY_SOURCE, digest)
         revision = ConfigRevision.from_draft('legacy-' + operation_id,
@@ -406,7 +407,8 @@ class LegacyRuntimeReader:
     def sample(self, payload, layout):
         from .operations import LegacySubprocessActionAdapter
         from .config import SubprocessComposeRenderer, synthetic_role_snapshots_from_compose
-        values = parse_env(read_ordinary(layout.runtime_root / '.env', private=True).decode('utf-8'))
+        control_raw=read_ordinary(layout.runtime_root / '.env', private=True)
+        values = parse_env(control_raw.decode('utf-8'))
         project = values['COMPOSE_PROJECT_NAME']
         adapter = LegacySubprocessActionAdapter(root=layout.runtime_root, project=project,
             control_script=layout.script_root / 'proxmox-refresh-control.sh', host_path=self.host_path,
@@ -496,11 +498,13 @@ class LegacyRuntimeReader:
             gate = self.run([str(h),'SERVICE','--host-preflight'], timeout=90, env=adapter._h_env(role))
             if ('FE012_21_PREFLIGHT=PASS MODE=SERVICE SCOPE=HOST_SCHEMA ROLE='+role).encode() not in gate.splitlines():
                 fail('LEGACY_ORIGINAL_GATE_UNVERIFIED')
+        if read_ordinary(layout.runtime_root/'.env',private=True)!=control_raw:
+            fail('LEGACY_CONTROL_ENV_DRIFT')
         return {'values': actual_values, 'role_values': {name: value.to_mapping() for name, value in roles.items()
                 if name in RUNTIME_ROLE_NAMES}, 'observation': observation_value(observed),
                 'objects': objects, 'guac_schema_sha256': guac,'actual_binding':actual['receipt'],
                 'runtime_observations':observations,
-                'control_env_sha256':sha256(read_ordinary(layout.runtime_root/'.env',private=True))}
+                'control_env_sha256':sha256(control_raw)}
 
 
 def container_identity(row):

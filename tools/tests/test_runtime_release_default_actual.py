@@ -622,6 +622,19 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                     input_path.write_bytes(canonical_bytes(payload))
                 elif failure == "modewrong":
                     approval_path.chmod(0o644)
+                elif failure in {'source_swapped','paused','multiple','query_failed'}:
+                    protocol=json.loads(protocol_path.read_bytes())
+                    if failure=='source_swapped':
+                        protocol['rows'][ids['api']]['Config']['Labels'].update({
+                            'com.docker.compose.project.working_dir':str(runtime_root),
+                            'com.docker.compose.project.config_files':str(runtime_root/'docker-compose.yml')})
+                    elif failure=='paused':
+                        protocol['rows'][ids['api']]['State'].update(Status='paused',Paused=True)
+                    elif failure=='multiple':
+                        duplicate=copy.deepcopy(protocol['rows'][ids['proxmox-refresh-worker']])
+                        duplicate['Id']='f'*64;protocol['rows'][duplicate['Id']]=duplicate
+                    else:protocol['query_failed']=True
+                    protocol_path.write_bytes(canonical_bytes(protocol))
                 else:
                     raise AssertionError(f"unknown failure case {failure}")
                 out, err = __import__("io").StringIO(), __import__("io").StringIO()
@@ -635,6 +648,12 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                     stderr=err,
                 )
                 self.assertNotEqual(result, 0, out.getvalue() + err.getvalue())
+                expected={'missing':'VERSION_ROOT_INVALID','source_changed':'LEGACY_ACTUAL_SOURCE_DRIFT',
+                          'stale':'LEGACY_ACTUAL_APPROVAL_INVALID','modewrong':'UNSAFE_PRIVATE_MODE',
+                          'source_swapped':'LEGACY_ACTUAL_CREATION_SOURCE_DRIFT',
+                          'paused':'LEGACY_OBJECT_STATE_INVALID','multiple':'LEGACY_OBJECT_IDENTITY_INVALID',
+                          'query_failed':'LEGACY_EXTERNAL_READ_UNKNOWN'}
+                self.assertEqual(json.loads(err.getvalue())['code'],expected[failure])
                 self.assertFalse((registry / "synthetic" / "config" / "current.json").exists())
                 return
 
@@ -657,6 +676,7 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                 gate=subprocess.run([str(runtime_root/'scripts/fe012-21-contract-preflight.sh'),'SERVICE','--host-preflight'],
                     env=probe._h_env(role),capture_output=True,text=True,timeout=90)
                 self.assertEqual(gate.returncode,0,gate.stdout+gate.stderr)
+            control_before=(runtime_root/'.env').read_bytes()
             sample = reader.sample(payload, layout)
             self.assertEqual(sample["values"]["APP_MYSQL_DATABASE"], actual_values["APP_MYSQL_DATABASE"])
             self.assertEqual(
@@ -685,6 +705,14 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             )
             self.assertEqual(result, 0, out.getvalue() + err.getvalue())
             self.assertEqual(json.loads(out.getvalue())["status"], "REGISTERED")
+            owned=json.loads((registry/'synthetic/owner/current.json').read_bytes())
+            self.assertEqual(bytes.fromhex(owned['raw_hex']),control_before)
+            self.assertEqual((runtime_root/'.env').read_bytes(),control_before)
+            self.assertEqual(sample['control_env_sha256'],sha256(control_before))
+            self.assertEqual(len({binding['source'] for binding in json.loads(
+                (approval_root/f'{APPROVAL}.json').read_bytes())['roles'].values()}),2)
+            print(json.dumps({'default_register':mode,'same':same,'roles':len(sample['objects']),
+                'control_bytes_preserved':True,'source_count':2,'collector_replaced':False}))
 
     def test_default_reader_sample_and_cli_register_on(self) -> None:
         self._run_full(mode="ON", same=False)
@@ -712,6 +740,18 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
 
     def test_default_register_rejects_wrong_approval_mode(self) -> None:
         self._run_full(failure="modewrong")
+
+    def test_default_register_rejects_actual_creation_source_swap(self) -> None:
+        self._run_full(failure='source_swapped')
+
+    def test_default_register_rejects_paused_role(self) -> None:
+        self._run_full(failure='paused')
+
+    def test_default_register_rejects_multiple_worker_objects(self) -> None:
+        self._run_full(failure='multiple')
+
+    def test_default_register_rejects_failed_all_state_query(self) -> None:
+        self._run_full(failure='query_failed')
 
     @staticmethod
     def _write_env(root: Path, values: dict[str, str]) -> None:
@@ -795,7 +835,7 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             f"trace={str(trace_path)!r}\n"
             "if trace:\n"
             " with open(trace,'a',encoding='utf-8') as stream: stream.write(json.dumps(a)+'\\n')\n"
-            "def out(value=''): print(value,end='' if str(value).endswith('\\n') else '\\n')\n"
+            "def out(value=''): print(value,end='' if not value or str(value).endswith('\\n') else '\\n')\n"
             f"if a[:1]==['compose'] and ('config' in a or 'version' in a): raise SystemExit(subprocess.run([{os.environ.get('REMOTEOPS_TEST_COMPOSE','docker-compose')!r},*a]).returncode)\n"
             f"p=json.loads(open({str(protocol_path)!r},encoding='utf-8').read())\n"
             "if a[:1]==['compose']:\n"
@@ -816,6 +856,7 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             " if any('exec mysql' in value for value in a): out(p['guac']); raise SystemExit(0)\n"
             " out(''); raise SystemExit(0)\n"
             "if a[:1]==['ps']:\n"
+            " if p.get('query_failed'): raise SystemExit(1)\n"
             " service=next((value.split('=',2)[2] for value in a if value.startswith('label=com.docker.compose.service=')),None)\n"
             " ids=[row['Id'] for row in p['rows'].values() if service is None or row.get('Config',{}).get('Labels',{}).get('com.docker.compose.service')==service]\n"
             " out('\\n'.join(ids)+('\\n' if ids else '')); raise SystemExit(0)\n"
