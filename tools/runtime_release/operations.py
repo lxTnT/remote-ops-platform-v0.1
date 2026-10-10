@@ -306,6 +306,10 @@ class SubprocessActionAdapter:
             "LANG": "C.UTF-8",
         }
 
+    def _control_argv(self, action: str, reason: str) -> list[str]:
+        return ([str(self.control_script), action] if action in {'status', 'observation'}
+                else [str(self.control_script), action, '--reason', reason])
+
     def _control(
         self,
         action: str,
@@ -314,11 +318,7 @@ class SubprocessActionAdapter:
         parent_lock: HeldLock | None = None,
         journal_path: Path | None = None,
     ) -> ActionOutcome:
-        argv = (
-            [str(self.control_script), action]
-            if action in {"status", "observation"}
-            else [str(self.control_script), action, "--reason", reason]
-        )
+        argv = self._control_argv(action, reason)
         pass_fds: tuple[int, ...] = ()
         if parent_lock is not None:
             argv.extend(["--parent-fd", str(parent_lock.fd)])
@@ -521,12 +521,8 @@ class SubprocessActionAdapter:
                     env=self._env(), capture_output=True, text=True, timeout=20)
                 if loaded.returncode != 0 or loaded.stdout.strip() != image_id:
                     return ActionOutcome('UNKNOWN', 'DEPLOY_IMAGE_IDENTITY_UNVERIFIED')
-            for secret in rendered.get('secrets', {}).values():
-                path = Path(secret.get('file', ''))
-                info = path.lstat()
-                if (not path.is_absolute() or path.is_symlink() or not path.is_file()
-                        or info.st_uid != 0 or info.st_nlink != 1 or info.st_mode & 0o077):
-                    return ActionOutcome('UNKNOWN', 'DEPLOY_SECRET_DEPENDENCY_UNVERIFIED')
+            from .config import validate_rendered_runtime_secrets
+            validate_rendered_runtime_secrets(rendered)
             # Existing physical volumes must be present; this interface never
             # creates an empty replacement DB volume during migration.
             for volume in rendered.get('volumes', {}).values():
@@ -569,6 +565,21 @@ class SubprocessActionAdapter:
                             or state['health'] != ('healthy' if rendered['services'][service].get('healthcheck') else 'none')
                             or state['project'] != plan.project or state['service'] != service):
                         return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_IDENTITY_UNVERIFIED')
+                    from .config import effective_container_commands
+                    raw_object = subprocess.run([self.docker, 'inspect', rows[0]], env=self._env(),
+                                                capture_output=True, text=True, timeout=20)
+                    raw_image = subprocess.run([self.docker, 'image', 'inspect', image], env=self._env(),
+                                               capture_output=True, text=True, timeout=20)
+                    if raw_object.returncode != 0 or raw_image.returncode != 0:
+                        return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_IDENTITY_UNVERIFIED')
+                    object_rows, image_rows = json.loads(raw_object.stdout), json.loads(raw_image.stdout)
+                    if (len(object_rows) != 1 or len(image_rows) != 1
+                            or object_rows[0]['Id'] != rows[0] or image_rows[0]['Id'] != expected_images[image]):
+                        return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_IDENTITY_UNVERIFIED')
+                    ep, cmd = effective_container_commands(rendered['services'][service], image_rows[0].get('Config') or {})
+                    if (object_rows[0]['Config'].get('Entrypoint') != ep
+                            or object_rows[0]['Config'].get('Cmd') != cmd):
+                        return ActionOutcome('UNKNOWN', 'DEPLOY_OBJECT_CONFIG_UNVERIFIED')
             return ActionOutcome('PASS', 'DEPLOYMENT_VERIFIED', fields={
                 'source_verified': True, 'images_verified': True, 'schema_verified': True,
                 'dependencies_verified': True, 'healthy': True})
@@ -580,6 +591,22 @@ class SubprocessActionAdapter:
             _raise('DEPLOY_SCHEMA_ROLE_INVALID')
         return {**self._env(), 'FE012_21_EVENT_CONTRACT_VERSION': 'v1',
                 'FE012_21_HOST_ROLE': role}
+
+
+def legacy_script_argv(script: Path, *arguments: str, expected_sha256: str | None = None) -> list[str]:
+    """Fixed ordinary bash reads trusted legacy scripts without chmod/eval."""
+    from .application import _trusted_file
+    import hashlib
+    interpreter = _trusted_file(Path('/usr/bin/bash'), code='LEGACY_BASH_UNTRUSTED')
+    if not interpreter.stat().st_mode & 0o111:
+        _raise('LEGACY_BASH_UNTRUSTED')
+    script = _trusted_file(Path(script), code='LEGACY_SCRIPT_UNTRUSTED')
+    raw = read_ordinary(script)
+    if expected_sha256 is not None and hashlib.sha256(raw).hexdigest() != expected_sha256:
+        _raise('LEGACY_SCRIPT_DRIFT')
+    if any(not isinstance(argument, str) or '\0' in argument for argument in arguments):
+        _raise('LEGACY_SCRIPT_ARGUMENT_INVALID')
+    return [str(interpreter), str(script), *arguments]
 
 
 class LegacySubprocessActionAdapter(SubprocessActionAdapter):
@@ -604,6 +631,8 @@ class LegacySubprocessActionAdapter(SubprocessActionAdapter):
         docker: str = "docker",
         host_path: Sequence[str] | None = None,
     ):
+        if Path(control_script).is_symlink():
+            _raise('LEGACY_SCRIPT_UNTRUSTED')
         super().__init__(
             root=root,
             project=project,
@@ -614,6 +643,17 @@ class LegacySubprocessActionAdapter(SubprocessActionAdapter):
         self.admission_reader = admission_reader
         self.worker_projection = worker_projection or self._docker_worker_projection
         self.maintenance_window_validator = maintenance_window_validator
+        from .application import _trusted_file
+        self._legacy_script_digest = (
+            __import__('hashlib').sha256(read_ordinary(_trusted_file(self.control_script))).hexdigest()
+            if self.control_script.is_file() else None
+        )
+
+    def _control_argv(self, action: str, reason: str) -> list[str]:
+        if action not in {'status', 'disable', 'enable'}:
+            _raise('CONTROL_ACTION_INVALID')
+        return legacy_script_argv(self.control_script, action, *([] if action == 'status' else ['--reason', reason]),
+                                  expected_sha256=self._legacy_script_digest)
 
     def _legacy_mutation_allowed(
         self, parent_lock: HeldLock, journal_path: Path

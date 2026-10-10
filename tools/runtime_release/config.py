@@ -12,6 +12,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import ssl
+import stat
 import subprocess
 import tempfile
 import uuid
@@ -814,6 +816,13 @@ ROLE_ENVIRONMENT_KEYS = {
 }
 
 
+SERVICE_PREFLIGHT_ROLES = frozenset(
+    {'api', 'gateway', 'gateway-worker', 'proxmox-refresh-worker', 'revoke-worker', 'sync-worker'}
+)
+for _service_role in SERVICE_PREFLIGHT_ROLES:
+    ROLE_ENVIRONMENT_KEYS[_service_role] = ROLE_ENVIRONMENT_KEYS[_service_role] | {'FE012_21_PREFLIGHT_MODE'}
+
+
 def map_database_clients(values: Mapping[str, Any]) -> tuple[DatabaseClient, ...]:
     normalized = DEFAULT_SCHEMA.normalize(values, allow_unknown=True)
     required = ("APP_MYSQL_DATABASE", "APP_MYSQL_USER")
@@ -937,6 +946,10 @@ def validate_role_database_snapshot(
         raise _error("CONFIG_ROLE_SNAPSHOT_MISSING")
     for role, snapshot in role_values.items():
         raw = snapshot.environment
+        if 'FE012_21_PREFLIGHT_MODE' in raw and (
+            role not in SERVICE_PREFLIGHT_ROLES or raw['FE012_21_PREFLIGHT_MODE'] != 'SERVICE'
+        ):
+            raise _error('CONFIG_PREFLIGHT_MODE_INVALID')
         if role in DATABASE_INFRASTRUCTURE_ROLES:
             database_key, user_key = DATABASE_INFRASTRUCTURE_ROLES[role]
             unknown = set(raw) - ROLE_ENVIRONMENT_KEYS[role]
@@ -3058,6 +3071,97 @@ def parse_env(
 def _quote_env(value: Any) -> str:
     text = str(value)
     return "'" + text.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def validate_runtime_ca_bundle(data: bytes) -> None:
+    """Validate only CERTIFICATE blocks; no file access or network probe."""
+    blocks = re.findall(
+        rb'-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----', data
+    )
+    if not blocks or re.sub(
+        rb'-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----', b'', data
+    ).strip():
+        raise _error('RUNTIME_CA_BUNDLE_INVALID')
+    try:
+        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cadata=data.decode('ascii'))
+    except (ssl.SSLError, UnicodeError, ValueError):
+        raise _error('RUNTIME_CA_BUNDLE_INVALID') from None
+
+
+def read_runtime_secret(path: Path, *, logical_name: str, role: str, target: str) -> bytes:
+    """One fixed CA use may be public; every other reference stays private."""
+    from .application import _trusted_file
+    is_ca = logical_name == 'proxmox_ca_bundle.crt'
+    if is_ca and (role not in {'api', 'proxmox-refresh-worker', 'revoke-worker'}
+                  or target != '/run/secrets/proxmox_ca_bundle.crt'):
+        raise _error('RUNTIME_CA_CONTEXT_INVALID')
+    path = _trusted_file(Path(path), code='RUNTIME_SECRET_FILE_INVALID')
+    if not is_ca:
+        return read_ordinary(path, private=True)
+    metadata = path.lstat()
+    if os.name == 'posix' and (
+        metadata.st_uid != 0 or metadata.st_nlink != 1
+        or metadata.st_mode & (0o022 | 0o111) or not metadata.st_mode & 0o400
+    ):
+        raise _error('RUNTIME_CA_PERMISSIONS_INVALID')
+    data = read_ordinary(path)
+    validate_runtime_ca_bundle(data)
+    return data
+
+
+def validate_rendered_runtime_secrets(rendered: Mapping[str, Any]) -> None:
+    """Supply real logical role/target context at every rendered consumer."""
+    definitions = rendered.get('secrets', {})
+    used = set()
+    for role, service in rendered.get('services', {}).items():
+        for name, target in _iter_secret_specs(service.get('secrets', [])):
+            if name not in definitions or not isinstance(definitions[name], Mapping):
+                raise _error('RUNTIME_SECRET_REFERENCE_INVALID')
+            location = target or name
+            if not location.startswith('/'):
+                location = '/run/secrets/' + location
+            read_runtime_secret(Path(definitions[name]['file']), logical_name=name,
+                                role=role, target=location)
+            used.add(name)
+    for name, definition in definitions.items():
+        if name in used:
+            continue
+        if name == 'proxmox_ca_bundle.crt':
+            raise _error('RUNTIME_CA_CONTEXT_INVALID')
+        read_runtime_secret(Path(definition['file']), logical_name=name, role='', target='')
+
+
+def effective_container_commands(
+    service: Mapping[str, Any], image_config: Mapping[str, Any]
+) -> tuple[list[str] | None, list[str] | None]:
+    """Joint command contract for Compose 2.40.3 / daemon 29.1.3.
+
+    Consume normalized arrays only. Keep null and empty values distinct;
+    declaring an entrypoint suppresses image CMD only when it is nonempty.
+    """
+    if not isinstance(service, Mapping) or not isinstance(image_config, Mapping):
+        raise _error("ROLE_COMMAND_TYPE_INVALID")
+
+    def vector(value: Any) -> list[str] | None:
+        if value is None:
+            return None
+        if not isinstance(value, list) or any(not isinstance(item, str) or not item for item in value):
+            raise _error("ROLE_COMMAND_TYPE_INVALID")
+        return list(value)
+
+    image_entrypoint = vector(image_config.get("Entrypoint"))
+    image_command = vector(image_config.get("Cmd"))
+    declared_entrypoint = vector(service.get("entrypoint"))
+    declared_command = vector(service.get("command"))
+    entrypoint = image_entrypoint if declared_entrypoint is None else declared_entrypoint
+    command = (
+        declared_command
+        if declared_entrypoint
+        else declared_command if declared_command else image_command
+    )
+    if not entrypoint and not command:
+        raise _error("ROLE_COMMAND_EMPTY")
+    return entrypoint, command
 
 
 def decode_compose_serialized_value(value: str) -> str:

@@ -522,7 +522,8 @@ class RuntimeApplication:
             "deploy/p2-003/scripts/proxmox-refresh-env.py",
             "deploy/p2-003/scripts/runtime-env.sh",
         }
-        if not required <= set(declared):
+        missing = required - set(declared)
+        if missing and missing != {'deploy/p2-003/docker-compose.yml'}:
             _fail("LEGACY_MANIFEST_INVALID")
         for relative, expected in declared.items():
             path = layout.root / relative
@@ -541,7 +542,11 @@ class RuntimeApplication:
             or record.get("manifest_sha256") != sha256(manifest_raw)
         ):
             _fail("LEGACY_SOURCE_UNACCEPTED")
-        return layout
+        from .legacy import verify_legacy_source, accepted_generated_compose
+        verified, _ = verify_legacy_source(
+            runtime_root, generated_compose=accepted_generated_compose(self.registry_root, record)
+        )
+        return verified
 
     def _control_root(self) -> tuple[Path, Any | None]:
         active = self.store.read_active_selection()

@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from urllib.parse import urlsplit, urlunsplit
 import ipaddress
 import os
@@ -62,7 +62,44 @@ def assert_registration_ready(root: Path) -> None:
             fail('LEGACY_REGISTRATION_PENDING')
 
 
-def verify_legacy_source(runtime: Path):
+GENERATED_COMPOSE_RELATIVE = 'deploy/p2-003/docker-compose.yml'
+
+
+@dataclass(frozen=True)
+class GeneratedComposeBinding:
+    """Produced only after private approval or committed journal validation."""
+    record: Mapping[str, Any]
+
+    def to_mapping(self):
+        return dict(self.record)
+
+
+def _verify_generated_compose(binding, layout, manifest_digest):
+    from .application import _trusted_file
+    if not isinstance(binding, GeneratedComposeBinding):
+        fail('LEGACY_GENERATED_COMPOSE_APPROVAL_REQUIRED')
+    value = binding.record
+    if (value.get('contract') != 'GOV-V2-04C-GENERATED-COMPOSE-v1'
+            or value.get('relative_path') != GENERATED_COMPOSE_RELATIVE
+            or value.get('source_commit') != LEGACY_SOURCE
+            or value.get('version_root') != str(layout.root)
+            or value.get('manifest_sha256') != manifest_digest):
+        fail('LEGACY_GENERATED_COMPOSE_BINDING_INVALID')
+    descriptor = value.get('file')
+    expected = layout.root / GENERATED_COMPOSE_RELATIVE
+    if (not isinstance(descriptor, Mapping) or descriptor.get('path') != str(expected)
+            or descriptor.get('resolve_root') != str(layout.runtime_root)):
+        fail('LEGACY_GENERATED_COMPOSE_BINDING_INVALID')
+    raw = read_ordinary(_trusted_file(expected))
+    if sha256(raw) != descriptor.get('sha256') or file_identity(expected) != descriptor.get('identity'):
+        fail('LEGACY_GENERATED_COMPOSE_DRIFT')
+    project = parse_env(read_ordinary(layout.runtime_root / '.env', private=True).decode('utf-8'),
+                        schema=None, allow_unknown=True).get('COMPOSE_PROJECT_NAME')
+    if project != value.get('project'):
+        fail('LEGACY_GENERATED_COMPOSE_BINDING_INVALID')
+
+
+def verify_legacy_source(runtime: Path, *, generated_compose=None):
     from .application import _trusted_directory, _trusted_file
     layout = resolve_layout(runtime, allow_legacy=True, expected_source=LEGACY_SOURCE)
     _trusted_directory(layout.root)
@@ -83,12 +120,30 @@ def verify_legacy_source(runtime: Path):
                 'deploy/p2-003/scripts/proxmox-refresh-control.sh',
                 'deploy/p2-003/scripts/proxmox-refresh-env.py',
                 'deploy/p2-003/scripts/runtime-env.sh'}
-    if not required <= declared.keys():
+    missing = required - declared.keys()
+    if missing == {GENERATED_COMPOSE_RELATIVE}:
+        _verify_generated_compose(generated_compose, layout, sha256(raw))
+    elif missing:
         fail('LEGACY_MANIFEST_INVALID')
     for relative, digest in declared.items():
         if sha256(read_ordinary(_trusted_file(layout.root / relative))) != digest:
             fail('LEGACY_MANIFEST_HASH_MISMATCH')
     return layout, sha256(raw)
+
+
+def accepted_generated_compose(registry, record):
+    """An unpublished acceptance record never grants a generated-file exception."""
+    value = record.get('generated_compose')
+    if value is None:
+        return None
+    assert_registration_ready(registry)
+    operation = operation_uuid(record.get('operation_id'))
+    journal = read_private_json(registry / 'journal' / (operation + '.json'))
+    if (journal.get('kind') != 'legacy-register' or journal.get('status') != 'COMMITTED'
+            or journal.get('operation_id') != operation
+            or journal.get('targets', {}).get('legacy-acceptance.json') != record):
+        fail('LEGACY_SOURCE_UNACCEPTED')
+    return GeneratedComposeBinding(value)
 
 
 def validate_window(value: Mapping[str, Any], *, environment: str, operation_id: str,
@@ -202,7 +257,13 @@ class LegacyRegistration:
                 or payload.get('source_commit') != LEGACY_SOURCE or payload.get('task') != 'GOV-V2-04A'):
             fail('LEGACY_INPUT_IDENTITY_INVALID')
         root = Path(payload['version_root'])
-        layout, digest = verify_legacy_source(root / 'deploy/p2-003' if root.name != 'p2-003' else root)
+        runtime = root / 'deploy/p2-003' if root.name != 'p2-003' else root
+        preliminary = resolve_layout(runtime, allow_legacy=True, expected_source=LEGACY_SOURCE)
+        actual = (load_actual_binding(payload, preliminary, self.root.parent/'actual-approvals'/self.environment)
+                  if self.collector is None or GENERATED_COMPOSE_RELATIVE not in
+                  read_ordinary(preliminary.root/'MANIFEST-SHA256.txt').decode('ascii') else None)
+        generated = actual.get('generated_compose') if actual else None
+        layout, digest = verify_legacy_source(runtime, generated_compose=generated)
         if payload.get('manifest_sha256') != digest:
             fail('LEGACY_MANIFEST_HASH_MISMATCH')
         env_raw = read_ordinary(layout.runtime_root / '.env', private=True)
@@ -229,7 +290,8 @@ class LegacyRegistration:
             'config/revisions/' + revision.revision + '.json': revision.to_mapping(),
             'legacy-acceptance.json': {'status': 'ACCEPTED', 'source_commit': LEGACY_SOURCE,
                 'version_root': str(layout.root), 'manifest_sha256': digest, 'operation_id': operation_id,
-                'guac_schema_sha256': sample['guac_schema_sha256'], 'sample': sample},
+                'guac_schema_sha256': sample['guac_schema_sha256'], 'sample': sample,
+                **({'generated_compose': generated.to_mapping()} if generated else {})},
             'owner/owned-' + operation_id + '.json': owned, 'owner/current.json': owned,
             'active-deployment.json': {'environment_ref': self.environment, 'project': project,
                 'version_root': str(layout.root), 'source_commit': LEGACY_SOURCE,
@@ -257,7 +319,8 @@ class LegacyRegistration:
                 'input_path': str(input_path), 'input_sha256': sha256(input_raw), 'input_identity': file_identity(input_path),
                 'version_root': str(layout.root), 'manifest_sha256': digest,
                 'env_sha256': sha256(env_raw), 'env_identity': file_identity(layout.runtime_root / '.env'),
-                'sample': sample, 'targets': targets, 'pointer_target': str(store.pointer_path.relative_to(self.root))}
+                'sample': sample, 'targets': targets, 'pointer_target': str(store.pointer_path.relative_to(self.root)),
+                **({'generated_compose': generated.to_mapping()} if generated else {})}
 
     def _resume(self, journal, high):
         from .application import _trusted_directory
@@ -268,7 +331,14 @@ class LegacyRegistration:
         if sha256(raw) != journal['input_sha256'] or file_identity(path) != journal['input_identity']:
             fail('LEGACY_REGISTRATION_INPUT_DRIFT')
         payload = json.loads(raw)
-        layout, digest = verify_legacy_source(Path(journal['version_root']) / 'deploy/p2-003')
+        preliminary = resolve_layout(Path(journal['version_root']) / 'deploy/p2-003', allow_legacy=True,
+                                     expected_source=LEGACY_SOURCE)
+        actual = (load_actual_binding(payload, preliminary, self.root.parent/'actual-approvals'/self.environment)
+                  if journal.get('generated_compose') else None)
+        generated = actual.get('generated_compose') if actual else None
+        if (generated.to_mapping() if generated else None) != journal.get('generated_compose'):
+            fail('LEGACY_GENERATED_COMPOSE_DRIFT')
+        layout, digest = verify_legacy_source(preliminary.runtime_root, generated_compose=generated)
         validate_window(payload['window'], environment=self.environment, operation_id=journal['operation_id'],
                         project=journal['project'], root=journal['version_root'])
         env = layout.runtime_root / '.env'
@@ -371,7 +441,20 @@ def load_actual_binding(payload,layout,approval_root):
             fail('LEGACY_ACTUAL_ROLE_BINDING_INVALID')
         sources[name]={'values':source_values,'compose_text':compose_raw.decode('utf-8'),'resolve_root':root,
                        'compose_path':binding['compose']['path']}
-    return {'values':values,'roles':roles,'sources':sources,
+    generated = approval.get('generated_compose')
+    proof = None
+    if generated is not None:
+        if (not isinstance(generated, Mapping)
+                or generated.get('operation_id') != payload['operation_id']
+                or generated.get('environment') != payload['environment']
+                or generated.get('project') != payload['window']['project']
+                or generated.get('project') != values['COMPOSE_PROJECT_NAME']
+                or generated.get('manifest_sha256') != payload.get('manifest_sha256')):
+            fail('LEGACY_GENERATED_COMPOSE_BINDING_INVALID')
+        proof = GeneratedComposeBinding(dict(generated))
+        _verify_generated_compose(proof, layout,
+                                  sha256(read_ordinary(_trusted_file(layout.root/'MANIFEST-SHA256.txt'))))
+    return {'values':values,'roles':roles,'sources':sources,'generated_compose':proof,
             'receipt':{'approval_id':identifier,'approval_sha256':sha256(raw),
                 'source_bindings_sha256':sha256(canonical_bytes(approval['sources'])),
                 'values_sha256':sha256(values_raw),'sampled_at':approval['sampled_at']}}
@@ -407,6 +490,8 @@ class LegacyRuntimeReader:
     def sample(self, payload, layout):
         from .operations import LegacySubprocessActionAdapter
         from .config import SubprocessComposeRenderer, synthetic_role_snapshots_from_compose
+        actual=load_actual_binding(payload,layout,self.approval_root)
+        verify_legacy_source(layout.runtime_root, generated_compose=actual.get('generated_compose'))
         control_raw=read_ordinary(layout.runtime_root / '.env', private=True)
         values = parse_env(control_raw.decode('utf-8'))
         project = values['COMPOSE_PROJECT_NAME']
@@ -415,7 +500,6 @@ class LegacyRuntimeReader:
             admission_reader=lambda fields: {'CONFIRMED_TRUE': True, 'CONFIRMED_FALSE': False}.get(
                 fields.get('FENCE_STATE')) if fields.get('RESULT') == 'PASS' and fields.get('CODE') == 'STATUS_OK' else None)
         observed = adapter.observe()
-        actual=load_actual_binding(payload,layout,self.approval_root)
         actual_values=dict(actual['values'])
         if (actual_values.get(CONTROLLED_CAPABILITY_KEY,values[CONTROLLED_CAPABILITY_KEY])!=values[CONTROLLED_CAPABILITY_KEY]
                 or actual_values.get('COMPOSE_PROJECT_NAME')!=project):fail('LEGACY_ACTUAL_CONTROL_CONFLICT')
@@ -430,7 +514,7 @@ class LegacyRuntimeReader:
         ids = payload.get('container_ids', {})
         if set(ids) != set(RUNTIME_ROLE_NAMES):
             fail('LEGACY_OBJECT_IDENTITY_INVALID')
-        objects = {};observations={}
+        objects = {};observations={};command_facts={}
         for role in RUNTIME_ROLE_NAMES:
             role_binding=actual['roles'][role]
             rendered=renders[role_binding['source']]
@@ -465,6 +549,15 @@ class LegacyRuntimeReader:
             image = json.loads(self.run(['docker', 'image', 'inspect', service['image']]))[0]
             validate_container(row, role=role, project=project, service=service,
                                rendered=rendered, image=image, cid=cid)
+            from .config import effective_container_commands
+            effective_ep, effective_cmd = effective_container_commands(service, image.get('Config') or {})
+            command_facts[role] = {
+                'image_id': image['Id'], 'entrypoint_present': 'entrypoint' in service,
+                'command_present': 'command' in service,
+                'declared_entrypoint': service.get('entrypoint'), 'declared_command': service.get('command'),
+                'effective_entrypoint': effective_ep, 'effective_command': effective_cmd,
+                'platform_contract': 'compose-2.40.3-daemon-29.1.3',
+            }
             if role in {'api', 'sync-worker', 'revoke-worker', 'proxmox-refresh-worker',
                         'gateway', 'gateway-worker', 'frontend'}:
                 if (image.get('Config', {}).get('Labels') or {}).get('org.opencontainers.image.revision') != LEGACY_SOURCE:
@@ -484,9 +577,9 @@ class LegacyRuntimeReader:
             observations[role]=runtime_observation(row)
         guac = guac_fingerprint(self, ids['guac-db'], actual_values)
         from .application import _trusted_file
+        from .config import validate_rendered_runtime_secrets
         for rendered in renders.values():
-            for secret in rendered.get('secrets', {}).values():
-                read_ordinary(_trusted_file(Path(secret['file'])),private=True)
+            validate_rendered_runtime_secrets(rendered)
         # The original gates must be resolved before initial acceptance. Their
         # source must be part of this fixed legacy manifest, never a nearby H.
         h = layout.script_root / 'fe012-21-contract-preflight.sh'
@@ -495,7 +588,8 @@ class LegacyRuntimeReader:
         if required_line not in read_ordinary(layout.root/'MANIFEST-SHA256.txt').decode('ascii').splitlines():
             fail('LEGACY_MANIFEST_INVALID')
         for role in ('backend','gateway'):
-            gate = self.run([str(h),'SERVICE','--host-preflight'], timeout=90, env=adapter._h_env(role))
+            from .operations import legacy_script_argv
+            gate = self.run(legacy_script_argv(h,'SERVICE','--host-preflight'), timeout=90, env=adapter._h_env(role))
             if ('FE012_21_PREFLIGHT=PASS MODE=SERVICE SCOPE=HOST_SCHEMA ROLE='+role).encode() not in gate.splitlines():
                 fail('LEGACY_ORIGINAL_GATE_UNVERIFIED')
         if read_ordinary(layout.runtime_root/'.env',private=True)!=control_raw:
@@ -503,7 +597,7 @@ class LegacyRuntimeReader:
         return {'values': actual_values, 'role_values': {name: value.to_mapping() for name, value in roles.items()
                 if name in RUNTIME_ROLE_NAMES}, 'observation': observation_value(observed),
                 'objects': objects, 'guac_schema_sha256': guac,'actual_binding':actual['receipt'],
-                'runtime_observations':observations,
+                'runtime_observations':observations,'command_facts':command_facts,
                 'control_env_sha256':sha256(control_raw)}
 
 
@@ -550,7 +644,7 @@ def stopped_state(row):
 
 
 def validate_container(row, *, role, project, service, rendered, image, cid):
-    from .config import decode_compose_serialized_value
+    from .config import decode_compose_serialized_value, effective_container_commands
     config = row.get('Config', {})
     labels = config.get('Labels') or {}
     if (row.get('Id') != cid or row.get('Image') != image.get('Id')
@@ -565,8 +659,9 @@ def validate_container(row, *, role, project, service, rendered, image, cid):
     actual_env = dict(item.split('=', 1) for item in env_rows)
     if len(actual_env) != len(env_rows) or actual_env != expected_env:
         fail('LEGACY_OBJECT_CONFIG_INVALID')
-    if (config.get('Cmd') != service.get('command', image_config.get('Cmd'))
-            or config.get('Entrypoint') != service.get('entrypoint', image_config.get('Entrypoint'))
+    expected_entrypoint, expected_command = effective_container_commands(service, image_config)
+    if (config.get('Cmd') != expected_command
+            or config.get('Entrypoint') != expected_entrypoint
             or (config.get('User') or '') != (service.get('user', image_config.get('User')) or '')):
         fail('LEGACY_OBJECT_CONFIG_INVALID')
     networks = {rendered['networks'][name]['name'] for name in service.get('networks', {})}
@@ -1063,7 +1158,8 @@ class MigrationRuntime:
             fail('LEGACY_WINDOW_INVALID')
         registration = read_private_json(self.registry / 'journal' / (record['operation_id'] + '.json'))
         payload = read_private_json(Path(registration['input_path']))
-        layout, digest = verify_legacy_source(Path(record['version_root']) / 'deploy/p2-003')
+        layout, digest = verify_legacy_source(Path(record['version_root']) / 'deploy/p2-003',
+                                            generated_compose=accepted_generated_compose(self.registry, record))
         if digest != record['manifest_sha256']:
             fail('LEGACY_MANIFEST_HASH_MISMATCH')
         sample = LegacyRuntimeReader(payload, layout,
@@ -1083,9 +1179,8 @@ class MigrationRuntime:
             result = json.loads(self.reader.run(['docker', 'network', 'inspect', network['name']]))
             if len(result) != 1 or result[0]['Name'] != network['name']:
                 fail('LEGACY_PHYSICAL_RESOURCE_INVALID')
-        from .application import _trusted_file
-        for secret in rendered.get('secrets', {}).values():
-            read_ordinary(_trusted_file(Path(secret['file'])), private=True)
+        from .config import validate_rendered_runtime_secrets
+        validate_rendered_runtime_secrets(rendered)
         manifest = json.loads(read_ordinary(self.root / 'offline-images/MANIFEST.json'))
         for item in manifest:
             image = json.loads(self.reader.run(['docker', 'image', 'inspect', item['image']]))[0]

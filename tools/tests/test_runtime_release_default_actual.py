@@ -441,7 +441,20 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
         same: bool = False,
         failure: str | None = None,
         continuation=None,
+        compatibility_structure: bool = False,
     ) -> None:
+        required_scope = "GOV-V2-04C" if compatibility_structure else "GOV-V2-04A"
+        if (
+            os.name != "posix"
+            or os.environ.get("REMOTEOPS_TEST_ISOLATED") != required_scope
+            or not os.environ.get("REMOTEOPS_TEST_COMPOSE")
+            or not Path("/tool-input/legacy-static").is_dir()
+        ):
+            self.skipTest(
+                "full default compatibility chain requires authorized fixed-commit "
+                + required_scope
+                + " Linux inputs"
+            )
         with tempfile.TemporaryDirectory(prefix="remoteops-default-reader-") as name:
             root = Path(name)
             package = root / "old"
@@ -455,7 +468,8 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                 self.skipTest("exact old source has no deploy/p2-003 layout")
             runtime_root = package / "deploy" / "p2-003"
             Path('/run/lock').mkdir(mode=0o755,parents=True,exist_ok=True)
-            for script in (runtime_root/'scripts').glob('*.sh'):script.chmod(0o700)
+            for script in (runtime_root/'scripts').glob('*.sh'):
+                script.chmod(0o600 if compatibility_structure else 0o700)
             required = (
                 runtime_root / "docker-compose.yml",
                 runtime_root / "scripts" / "proxmox-refresh-control.sh",
@@ -463,7 +477,20 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             )
             if not all(path.is_file() for path in required):
                 self.skipTest("exact old source lacks required immutable reader inputs")
-            self._write_synthetic_legacy_metadata(package, runtime_root)
+            self._write_synthetic_legacy_metadata(
+                package,
+                runtime_root,
+                exclude_generated_compose=compatibility_structure,
+            )
+            if compatibility_structure:
+                manifest_lines = (package / "MANIFEST-SHA256.txt").read_text(
+                    encoding="ascii"
+                ).splitlines()
+                self.assertEqual(len(manifest_lines), 102)
+                self.assertNotIn(
+                    "deploy/p2-003/docker-compose.yml",
+                    "\n".join(manifest_lines),
+                )
 
             if (runtime_root / ".env").is_file():
                 standard_values = parse_env(
@@ -508,6 +535,20 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             self._write_env(actual_root, actual_values)
             self._ensure_rendered_inputs(actual_root, actual_values)
             self._ensure_rendered_inputs(runtime_root, standard_values)
+            source_roots = (
+                self._prepare_compatibility_sources(root, actual_root, actual_values)
+                if compatibility_structure
+                else {"actual": actual_root}
+            )
+            if compatibility_structure:
+                self.assertEqual(
+                    set(source_roots),
+                    {"pve-canonical", "app-group5", "web-group2", "data-group4"},
+                )
+                control_compose = runtime_root / "docker-compose.yml"
+                guac_compose = source_roots["data-group4"] / "docker-compose.yml"
+                self.assertNotEqual(control_compose, guac_compose)
+                self.assertEqual(control_compose.read_bytes(), guac_compose.read_bytes())
 
             host_bin = root / "host-bin"
             host_bin.mkdir(mode=0o700)
@@ -532,6 +573,21 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                 actual_values,
                 project_directory=str(actual_root),
             )
+            if compatibility_structure:
+                null_inherit_roles = [
+                    role
+                    for role in RUNTIME_ROLE_NAMES
+                    if role != "guacamole"
+                    and actual_rendered["services"][role].get("entrypoint") is None
+                    and actual_rendered["services"][role].get("command") is None
+                ]
+                self.assertEqual(len(null_inherit_roles), 11)
+                guacamole_service = actual_rendered["services"]["guacamole"]
+                self.assertEqual(
+                    guacamole_service.get("entrypoint"),
+                    ["/bin/bash", "/run/remote-ops/guacamole-entrypoint.sh"],
+                )
+                self.assertIsNone(guacamole_service.get("command"))
             synthetic_role_snapshots_from_compose(
                 actual_rendered,
                 actual_values,
@@ -552,8 +608,15 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                 actual_values,
                 package,
                 mode=mode,
-                role_roots={role: (runtime_root if role == "frontend" else actual_root)
-                            for role in RUNTIME_ROLE_NAMES},
+                role_roots=(
+                    self._compatibility_role_roots(source_roots)
+                    if compatibility_structure
+                    else {
+                        role: (runtime_root if role == "frontend" else actual_root)
+                        for role in RUNTIME_ROLE_NAMES
+                    }
+                ),
+                compatibility_structure=compatibility_structure,
             )
             if mode == "NONE":
                 ids["proxmox-refresh-worker"] = None
@@ -611,6 +674,8 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                 values_path,
                 approval_root,
                 standard_roles={"frontend"},
+                compatibility_structure=compatibility_structure,
+                source_roots=source_roots,
             )
             input_path = root / "register-input.json"
             input_path.write_bytes(canonical_bytes(payload))
@@ -687,7 +752,11 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                 "RUNNING" if mode == "ON" else "NONE" if mode == "NONE" else "STOPPED",
             )
             for role in ('backend','gateway'):
-                gate=subprocess.run([str(runtime_root/'scripts/fe012-21-contract-preflight.sh'),'SERVICE','--host-preflight'],
+                gate_argv = [str(runtime_root/'scripts/fe012-21-contract-preflight.sh'),'SERVICE','--host-preflight']
+                if compatibility_structure:
+                    from runtime_release.operations import legacy_script_argv
+                    gate_argv = legacy_script_argv(Path(gate_argv[0]), *gate_argv[1:])
+                gate=subprocess.run(gate_argv,
                     env=probe._h_env(role),capture_output=True,text=True,timeout=90)
                 self.assertEqual(gate.returncode,0,gate.stdout+gate.stderr)
             control_before=(runtime_root/'.env').read_bytes()
@@ -731,7 +800,11 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             self.assertEqual(len({binding['source'] for binding in json.loads(
                 (approval_root/f'{APPROVAL}.json').read_bytes())['roles'].values()}),2)
             print(json.dumps({'default_register':mode,'same':same,'roles':len(sample['objects']),
-                'control_bytes_preserved':True,'source_count':2,'collector_replaced':False}))
+                'control_bytes_preserved':True,
+                'source_count':4 if compatibility_structure else 2,
+                'generated_compose_bound':compatibility_structure,
+                'host_python_is_test_wrapper':True,
+                'collector_replaced':False}))
             if continuation is not None:
                 continuation({'root':root,'package':package,'runtime_root':runtime_root,
                     'registry':registry,'host_bin':host_bin,'protocol_path':protocol_path,
@@ -780,6 +853,45 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
         self._run_full(failure='query_failed')
 
     @staticmethod
+    def _compatibility_role_sources() -> dict[str, str]:
+        """Keep the four approved actual source groups explicit and auditable."""
+        return {
+            "proxmox-refresh-worker": "pve-canonical",
+            "app-mysql": "app-group5",
+            "api": "app-group5",
+            "sync-worker": "app-group5",
+            "revoke-worker": "app-group5",
+            "gateway-worker": "app-group5",
+            "frontend": "web-group2",
+            "gateway": "web-group2",
+            "gateway-db": "data-group4",
+            "guac-db": "data-group4",
+            "guacd": "data-group4",
+            "guacamole": "data-group4",
+        }
+
+    @classmethod
+    def _prepare_compatibility_sources(
+        cls, root: Path, actual_root: Path, values: dict[str, str]
+    ) -> dict[str, Path]:
+        source_root = root / "actual-sources"
+        source_root.mkdir(mode=0o700)
+        result: dict[str, Path] = {}
+        for name in ("pve-canonical", "app-group5", "web-group2", "data-group4"):
+            destination = source_root / name
+            shutil.copytree(actual_root, destination)
+            cls._ensure_rendered_inputs(destination, dict(values))
+            result[name] = destination
+        return result
+
+    @classmethod
+    def _compatibility_role_roots(
+        cls, source_roots: dict[str, Path]
+    ) -> dict[str, Path]:
+        role_sources = cls._compatibility_role_sources()
+        return {role: source_roots[source] for role, source in role_sources.items()}
+
+    @staticmethod
     def _write_env(root: Path, values: dict[str, str]) -> None:
         path = root / ".env"
         path.write_text(
@@ -808,6 +920,8 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
 
     @staticmethod
     def _ensure_rendered_inputs(root: Path, values: dict[str, str]) -> None:
+        from test_runtime_release_legacy_compat_ca import SYNTHETIC_CA_BUNDLE
+
         for key, value in values.items():
             if not isinstance(value, str) or not (
                 key.endswith("_FILE")
@@ -822,7 +936,11 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             path = root / candidate
             if path.suffix in {".crt", ".key", ".properties", ".env", ".txt", ".json"} or key.endswith(("_FILE","_PATH")):
                 path.parent.mkdir(parents=True, exist_ok=True)
-                if not path.exists():
+                is_proxmox_ca = key == "PROXMOX_CA_CERT_HOST_PATH" or path.name == "proxmox_ca_bundle.crt"
+                if is_proxmox_ca:
+                    path.write_bytes(SYNTHETIC_CA_BUNDLE)
+                    path.chmod(0o644)
+                elif not path.exists():
                     path.write_bytes(b"synthetic-reader-input\n")
                     path.chmod(0o600)
 
@@ -913,6 +1031,7 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
         *,
         mode: str = "ON",
         role_roots: dict[str, Path] | None = None,
+        compatibility_structure: bool = False,
     ):
         from runtime_release.config import decode_compose_serialized_value
 
@@ -927,9 +1046,45 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                 if isinstance(item, dict) and isinstance(item.get("image"), str):
                     image_ids[item["image"]] = item.get("image_id")
 
+        def image_defaults(role: str) -> tuple[list[str] | None, list[str] | None]:
+            if role == "frontend":
+                return ["/docker-entrypoint.sh"], ["nginx", "-g", "daemon off;"]
+            if role == "guacamole":
+                return None, ["/opt/guacamole/bin/entrypoint.sh"]
+            if role == "guacd":
+                return None, ["/opt/guacamole/bin/guacd"]
+            if role == "proxmox-refresh-worker":
+                return None, ["/usr/local/bin/proxmox-refresh-worker"]
+            if role in {"api", "sync-worker", "revoke-worker"}:
+                return None, ["/usr/local/bin/remote-ops-api"]
+            if role in {"gateway", "gateway-worker"}:
+                return None, ["/usr/local/bin/remote-ops-gateway"]
+            return None, ["/usr/local/bin/synthetic-db"]
+
+        def effective_commands(role: str, service: dict) -> tuple[list[str] | None, list[str] | None]:
+            image_entrypoint, image_command = image_defaults(role)
+            declared_entrypoint = service.get("entrypoint")
+            declared_command = service.get("command")
+            if declared_entrypoint is None:
+                entrypoint = image_entrypoint
+                command = declared_command if declared_command else image_command
+            elif declared_entrypoint == []:
+                entrypoint = []
+                command = declared_command if declared_command else image_command
+            else:
+                entrypoint = declared_entrypoint
+                command = None if declared_command is None else declared_command
+            return entrypoint, command
+
         def row(role: str, service: dict) -> dict:
             image = service["image"]
             image_id = image_ids.get(image) or "sha256:" + sha256(image.encode())
+            if compatibility_structure:
+                expected_entrypoint, expected_command = effective_commands(role, service)
+                image_entrypoint, image_command = image_defaults(role)
+            else:
+                expected_entrypoint, expected_command = service.get("entrypoint"), service.get("command")
+                image_entrypoint, image_command = None, service.get("command")
             source_root = (role_roots or {}).get(role, root)
             labels = {
                 "com.docker.compose.project": values["COMPOSE_PROJECT_NAME"],
@@ -978,8 +1133,8 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             status = "running" if running else "created" if mode == "OFF_CREATED" else "exited"
             row = {
                 "Id": ids[role], "Image": image_id, "RestartCount": 0,
-                "Config": {"Image": image, "Labels": labels, "Cmd": service.get("command"),
-                           "Entrypoint": service.get("entrypoint"), "User": service.get("user") or "",
+                "Config": {"Image": image, "Labels": labels, "Cmd": expected_command,
+                           "Entrypoint": expected_entrypoint, "User": service.get("user") or "",
                            "Env": env},
                 "State": {"Status": status, "Running": running, "Pid": 12 if running else 0,
                           "Paused": False, "Restarting": False,
@@ -988,7 +1143,11 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                 "Mounts": mounts, "NetworkSettings": {"Networks": network_rows},
                 "HostConfig": {"PortBindings": ports},
             }
-            return row, {"Id": image_id, "Config": {"Env": [], "Labels": labels}}
+            return row, {"Id": image_id, "Config": {"Env": [], "Labels": labels,
+                                                       "Entrypoint": image_entrypoint,
+                                                       "Cmd": image_command,
+                                                       "User": service.get("user") or "",
+                                                       "Volumes": None}}
 
         rows, images = {}, {}
         for role, service in rendered["services"].items():
@@ -1000,7 +1159,12 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
         return rows, images, networks, ids
 
     @staticmethod
-    def _write_synthetic_legacy_metadata(package: Path, runtime_root: Path) -> None:
+    def _write_synthetic_legacy_metadata(
+        package: Path,
+        runtime_root: Path,
+        *,
+        exclude_generated_compose: bool = False,
+    ) -> None:
         """Bind copied exact deploy bytes to a minimal test-only legacy package."""
         source_marker = package / "SOURCE-COMMIT.txt"
         source_marker.write_text(LEGACY_SOURCE + "\n", encoding="ascii")
@@ -1008,6 +1172,8 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
         entries = [(source_marker.relative_to(package).as_posix(), source_marker)]
         for path in sorted(runtime_root.rglob("*")):
             if not path.is_file() or path.name == ".env":
+                continue
+            if exclude_generated_compose and path == runtime_root / "docker-compose.yml":
                 continue
             entries.append((path.relative_to(package).as_posix(), path))
         manifest = package / "MANIFEST-SHA256.txt"
@@ -1105,11 +1271,59 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
         approval_root,
         *,
         standard_roles: set[str] = frozenset(),
+        compatibility_structure: bool = False,
+        source_roots: dict[str, Path] | None = None,
     ):
         def descriptor(path, root, private):
             return {"path": str(path), "resolve_root": str(root), "sha256": sha256(path.read_bytes()),
                     "identity": file_identity(path)}
         now = datetime.now(timezone.utc)
+        if compatibility_structure:
+            if source_roots is None:
+                raise AssertionError("compatibility source roots are required")
+            role_sources = FullDefaultReaderLinuxTests._compatibility_role_sources()
+            sources = {
+                name: {
+                    "env": descriptor(source / ".env", source, True),
+                    "compose": descriptor(source / "docker-compose.yml", source, False),
+                }
+                for name, source in source_roots.items()
+            }
+            generated_compose = {
+                "contract": "GOV-V2-04C-GENERATED-COMPOSE-v1",
+                "operation_id": payload["operation_id"],
+                "environment": payload["environment"],
+                "project": payload["window"]["project"],
+                "source_commit": LEGACY_SOURCE,
+                "version_root": payload["version_root"],
+                "manifest_sha256": payload["manifest_sha256"],
+                "relative_path": "deploy/p2-003/docker-compose.yml",
+                "file": descriptor(
+                    Path(payload["version_root"]) / "deploy" / "p2-003" / "docker-compose.yml",
+                    Path(payload["version_root"]) / "deploy" / "p2-003",
+                    False,
+                ),
+            }
+            roles = {
+                role: {"source": role_sources[role], "cid": cid}
+                for role, cid in payload["container_ids"].items()
+            }
+        else:
+            roles = {
+                role: {"source": "standard" if role in standard_roles else "actual", "cid": cid}
+                for role, cid in payload["container_ids"].items()
+            }
+            sources = {
+                "actual": {
+                    "env": descriptor(actual_root / ".env", actual_root, True),
+                    "compose": descriptor(actual_root / "docker-compose.yml", actual_root, False),
+                },
+                "standard": {
+                    "env": descriptor(standard_root / ".env", standard_root, True),
+                    "compose": descriptor(standard_root / "docker-compose.yml", standard_root, False),
+                },
+            }
+            generated_compose = None
         approval = {
             "contract": "GOV-V2-04A-ACTUAL-v1", "status": "APPROVED", "approved_by": "PM",
             "pm_task_ref": "GOV-V2-04A-默认读取与停止事实集中修复-20261010", "decision_ref": "repair-a01-a04",
@@ -1117,17 +1331,11 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             "version_root": payload["version_root"], "sampled_at": (now - timedelta(seconds=10)).isoformat(),
             "expires_at": (now + timedelta(minutes=30)).isoformat(),
             "values": descriptor(values_path, actual_root, True),
-            "roles": {
-                role: {"source": "standard" if role in standard_roles else "actual", "cid": cid}
-                for role, cid in payload["container_ids"].items()
-            },
-            "sources": {
-                "actual": {"env": descriptor(actual_root / ".env", actual_root, True),
-                            "compose": descriptor(actual_root / "docker-compose.yml", actual_root, False)},
-                "standard": {"env": descriptor(standard_root / ".env", standard_root, True),
-                              "compose": descriptor(standard_root / "docker-compose.yml", standard_root, False)},
-            },
+            "roles": roles,
+            "sources": sources,
         }
+        if generated_compose is not None:
+            approval["generated_compose"] = generated_compose
         request = {key: value for key, value in payload.items() if key != "actual_binding"}
         approval["request_sha256"] = sha256(canonical_bytes(request))
         raw = canonical_bytes(approval)
