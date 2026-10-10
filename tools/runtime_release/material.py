@@ -413,6 +413,79 @@ def _native_source_receipt(record: Mapping[str, Any]) -> Mapping[str, Any]:
     return source if isinstance(source, Mapping) else {}
 
 
+def _validate_native_jar_sidecar(record, validation, raw, output, jar_path, jar_hash, expected_source, rows):
+    """Consume NativeCandidateBuilder schema1, bound to its completed graph."""
+    def require(value):
+        if not value:
+            _fail("NATIVE_JAR_VALIDATION_INVALID")
+
+    require(isinstance(validation, dict) and set(validation) == {
+        "schema_version", "source_commit", "sha256", "source_receipt"})
+    require(type(validation["schema_version"]) is int and validation["schema_version"] == 1)
+    require(validation["source_commit"] == expected_source and validation["sha256"] == jar_hash)
+    receipt = validation["source_receipt"]
+    fields = {"image", "image_id", "path", "sha256", "reports", "surefire_tests",
+              "surefire_skipped", "source_path", "validation_path", "jar_sha256_path"}
+    require(isinstance(receipt, dict) and set(receipt) == fields)
+    require(isinstance(receipt["image"], str) and bool(receipt["image"])
+            and isinstance(receipt["image_id"], str) and _IMAGE_ID.fullmatch(receipt["image_id"]))
+    for name in ("reports", "surefire_tests", "surefire_skipped"):
+        require(type(receipt[name]) is int and receipt[name] >= 0)
+    require(receipt["reports"] > 0 and receipt["surefire_tests"] > 0
+            and receipt["surefire_skipped"] <= receipt["surefire_tests"])
+    relative = jar_path.relative_to(output).as_posix()
+    require(receipt["path"] == relative and receipt["sha256"] == jar_hash
+            and receipt["validation_path"] == "jar/validation.json"
+            and receipt["jar_sha256_path"] == "jar/JAR.sha256")
+    source_path = receipt["source_path"]
+    require(isinstance(source_path, str) and bool(source_path) and "\\" not in source_path
+            and not Path(source_path).is_absolute() and Path(source_path).as_posix() == source_path
+            and not any(part in {".", ".."} for part in source_path.split("/")))
+    require({"schema_version", "source_commit", "status", "cleanup_state", "publication_state",
+             "output_published", "primary_failure", "input_snapshot", "input_digest", "run_id",
+             "phase_results", "artifacts"} <= set(record))
+    require(record["source_commit"] == expected_source
+            and type(record.get("schema_version")) is int and record["schema_version"] == 1
+            and record.get("status") == "COMPLETE" and record.get("cleanup_state") == "COMPLETE"
+            and record.get("publication_state") == "published" and record.get("output_published") is True
+            and record.get("primary_failure") is None)
+    run = record.get("run_id")
+    require(isinstance(run, str) and re.fullmatch(r"[0-9a-f]{32}", run))
+    snapshot = record.get("input_snapshot")
+    require(isinstance(snapshot, dict) and snapshot.get("source_commit") == expected_source
+            and sha256(canonical_bytes(snapshot)) == record.get("input_digest"))
+    phases = record.get("phase_results")
+    require(isinstance(phases, dict))
+    for name in ("SOURCE", "JAR", "IMAGES", "EXPORT_VALIDATE", "PUBLISH"):
+        require(isinstance(phases.get(name), dict) and phases[name].get("state") == "COMPLETE")
+    require(phases["PUBLISH"].get("output") == str(output))
+    original = phases["JAR"].get("artifact")
+    require(isinstance(original, dict))
+    for name in ("image", "image_id", "sha256", "reports", "surefire_tests", "surefire_skipped"):
+        require(type(original.get(name)) is type(receipt[name]) and original[name] == receipt[name])
+    require(isinstance(original.get("path"), str)
+            and original["path"].replace("\\", "/").endswith("/" + source_path))
+    require(any(part.endswith(".native-run-" + run)
+                for part in original["path"].replace("\\", "/").split("/")))
+    exported = phases["EXPORT_VALIDATE"]
+    expected_export = {"path": relative, "sha256": jar_hash, "validation": validation}
+    require(exported.get("jar") == expected_export and exported.get("manifest") == rows)
+    hashes = exported.get("public_file_hashes")
+    require(isinstance(hashes, dict))
+    for name in ("MANIFEST.json", "MANIFEST.sha256", "ARCHIVES.sha256", "SOURCE-COMMIT.txt",
+                 relative, "jar/JAR.sha256", "jar/validation.json"):
+        payload = raw if name == "jar/validation.json" else _ordinary(output / name)
+        require(hashes.get(name) == sha256(payload))
+    artifacts = record.get("artifacts")
+    require(isinstance(artifacts, list))
+    published = [item for item in artifacts if isinstance(item, dict) and item.get("kind") == "jar"]
+    export_rows = [item for item in artifacts if isinstance(item, dict) and item.get("kind") == "jar-export"]
+    require(len(published) == 1 and len(export_rows) == 1)
+    require(published[0].get("published") is True
+            and {key: value for key, value in published[0].items() if key not in {"kind", "published"}} == receipt)
+    require({key: value for key, value in export_rows[0].items() if key != "kind"} == expected_export)
+
+
 def _validate_native(
     record: Mapping[str, Any], output: Path, expected_source: str
 ) -> dict[str, Any]:
@@ -603,17 +676,12 @@ def _validate_native(
     except (OSError, zipfile.BadZipFile, UnicodeDecodeError):
         _fail("NATIVE_JAR_INVALID")
     validation_path = jar_path.parent / "validation.json"
-    if validation_path.is_file():
-        validation = _read_json(validation_path)
-        if (
-            not isinstance(validation, dict)
-            or str(validation.get("status", "")).upper() not in _ACCEPTED_NATIVE_STATES
-        ):
-            _fail("NATIVE_JAR_VALIDATION_INVALID")
-        if validation.get("source_commit") not in {None, expected_source}:
-            _fail("NATIVE_JAR_SOURCE_MISMATCH")
-        if validation.get("sha256") not in {None, jar_hash}:
-            _fail("NATIVE_JAR_HASH_MISMATCH")
+    if not validation_path.is_file():
+        _fail("NATIVE_JAR_VALIDATION_INVALID")
+    validation_raw = _ordinary(validation_path)
+    validation = _read_json(validation_path)
+    _validate_native_jar_sidecar(record, validation, validation_raw, output, jar_path,
+                                jar_hash, expected_source, rows)
     return {
         "run_id": run_id,
         "input_digest": input_digest,

@@ -79,7 +79,7 @@ class MaterialTests(unittest.TestCase):
             source = repository / relative
             destination = self.source_root / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_bytes(source.read_bytes())
+            destination.write_bytes(source.read_bytes().replace(b"\r\n", b"\n"))
         source_entries = []
         source_entries.extend((Path(relative), path) for relative, path in _source_consumed_paths(self.source_root))
         source_manifest = []
@@ -131,9 +131,6 @@ class MaterialTests(unittest.TestCase):
             archive.writestr("guac-manifest.json", "{}")
         jar_hash = hashlib.sha256(jar.read_bytes()).hexdigest()
         (jar.parent / "JAR.sha256").write_bytes(f"{jar_hash}  {jar.name}\n".encode("ascii"))
-        (jar.parent / "validation.json").write_bytes((
-            json.dumps({"status": "PASS", "source_commit": SOURCE, "sha256": jar_hash}) + "\n"
-        ).encode())
         (self.native / "result.json").write_bytes(json.dumps({
             "run_id": "native-run-1",
             "source_commit": SOURCE,
@@ -150,6 +147,9 @@ class MaterialTests(unittest.TestCase):
                 {"kind": "jar-export", "path": "jar/remote-ops-guacamole-extension-0.1.0.jar", "sha256": jar_hash, "source_commit": SOURCE},
             ],
         }).encode())
+        from runtime_release_native_fixture import install_native_receipts
+        self.record_source = SOURCE
+        install_native_receipts(self)
     def test_prepare_and_verify_returns_material_ready(self):
         output = self.root / "releases" / "v2-candidate-1"
         with patch("runtime_release.material.fsync_directory"):
