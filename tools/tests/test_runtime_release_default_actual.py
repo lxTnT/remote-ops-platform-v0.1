@@ -809,7 +809,7 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             "if a[:2]==['network','inspect']:\n out(json.dumps([p['networks'][a[2]]])); raise SystemExit(0)\n"
             "if a[:1]==['exec']:\n"
             " if 'id' in a and '-u' in a: out('0'); raise SystemExit(0)\n"
-            " if 'mysql' in a: out(p['guac']); raise SystemExit(0)\n"
+            " if any('exec mysql' in value for value in a): out(p['guac']); raise SystemExit(0)\n"
             " out(''); raise SystemExit(0)\n"
             "if a[:1]==['ps']:\n"
             " service=next((value.split('=',2)[2] for value in a if value.startswith('label=com.docker.compose.service=')),None)\n"
