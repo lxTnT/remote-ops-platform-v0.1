@@ -2,6 +2,9 @@
 import ast
 import copy
 import subprocess
+import shutil
+import tempfile
+import zipfile
 import sys
 import unittest
 from pathlib import Path
@@ -12,6 +15,18 @@ import test_runtime_release_actual_repair as fixture_module
 
 
 class SecretFileNameTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('pwsh'),'requires original PowerShell scanner')
+    def test_original_scanner_still_refuses_synthetic_literal_credential(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            archive=Path(temporary)/'synthetic-canary.zip'
+            with zipfile.ZipFile(archive,'w') as output:
+                output.writestr('README.md','PASSWORD = "synthetic-canary-not-a-real-credential"\n')
+            validator=Path(__file__).parents[2]/'tools/validate-delivery-package.ps1'
+            result=subprocess.run(['pwsh','-NoLogo','-NoProfile','-File',str(validator),'-ZipPath',str(archive)],
+                capture_output=True,text=True,encoding='utf-8',errors='replace')
+            self.assertNotEqual(result.returncode,0)
+            self.assertIn('Delivery ZIP contains sensitive file or content',result.stdout+result.stderr)
+
     def test_only_two_locals_are_renamed_and_generated_argv_is_identical(self):
         repo=Path(__file__).parents[2]
         baseline=subprocess.check_output(['git','show','b947ecda473d222ac04420fcd8ce50564630a11b:tools/runtime_release/legacy.py'],cwd=repo)
