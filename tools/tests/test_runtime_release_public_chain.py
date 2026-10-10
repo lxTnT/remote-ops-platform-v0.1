@@ -37,6 +37,18 @@ class PublicProductionChainTests(unittest.TestCase):
         self.addCleanup(fixture.doCleanups)
         self.root = fixture.root
         self.target = self.root / 'target'
+        # The original H consumer requires the native exporter fields and
+        # line-oriented canonical JSON; no provenance guard is substituted.
+        import hashlib
+        manifest_path = fixture.native / 'MANIFEST.json'
+        entries = json.loads(manifest_path.read_bytes())
+        for entry in entries:
+            entry.update(build_mode='online' if entry['image'].startswith('remote-ops/') else 'official',
+                         repo_digest=entry['image']+'@sha256:'+'3'*64,
+                         baseline_image_id='', baseline_original_revision='', baseline_reference='')
+        encoded = (json.dumps(entries, indent=2)+'\n').encode()
+        manifest_path.write_bytes(encoded)
+        (fixture.native/'MANIFEST.sha256').write_text(hashlib.sha256(encoded).hexdigest()+'  MANIFEST.json\n')
         result = prepare_release(fixture.native, output_root=self.target,
             source_commit=SOURCE, version='v2.0.0-rc.1', source_root=fixture.source_root,
             change_notes='Synthetic private material.\n')
@@ -485,6 +497,9 @@ class PublicProductionChainTests(unittest.TestCase):
                     )
                 )
                 self.assertEqual(self.app.store.current().revision, "r2")
+                print(json.dumps({'chain': 'distinct-target-stages', 'initial_on': initial_on,
+                    'old_source': SOURCE, 'target_source': 'b'*40, 'events': trace,
+                    'control_counts_before_resume': counts, 'resume_status': resumed['status']}))
                 del self.runtime_binding
 
     def test_generated_configuration_reaches_original_h_and_root_effect_boundaries(
@@ -562,6 +577,8 @@ class PublicProductionChainTests(unittest.TestCase):
             parse_env((self.target / ".env").read_text())["OFFLINE_IMAGE_DIR"],
             "offline-images",
         )
+        print(json.dumps({'chain': 'generated-original-consumers', 'source': SOURCE,
+                          'root': str(self.target), 'boundaries': rows}))
 
 
 if __name__ == "__main__":
