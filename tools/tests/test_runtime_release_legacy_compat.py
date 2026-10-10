@@ -299,6 +299,19 @@ class FullDefaultCompatibilityLinuxTests(unittest.TestCase):
         material = materials.MaterialTests()
         material.setUp()
         self.addCleanup(material.doCleanups)
+        protocol = json.loads(facts['protocol_path'].read_bytes())
+        # Official shared tags represent the same immutable image in both
+        # materials. A candidate cannot assign a second ID to that same tag.
+        manifest_path = material.native / 'MANIFEST.json'
+        manifest = json.loads(manifest_path.read_bytes())
+        for item in manifest:
+            if item['image'] in protocol['images']:
+                item['image_id'] = protocol['images'][item['image']]['Id']
+        manifest_path.write_bytes(canonical_bytes(manifest))
+        (material.native/'MANIFEST.sha256').write_bytes(
+            (sha256(manifest_path.read_bytes())+'  MANIFEST.json\n').encode())
+        from runtime_release_native_fixture import install_native_receipts
+        install_native_receipts(material)
         target = material.root / 'target'
         prepare_release(material.native, output_root=target, source_commit=materials.SOURCE,
                         version='v0.11.0-rc.3', source_root=material.source_root,
@@ -313,6 +326,12 @@ class FullDefaultCompatibilityLinuxTests(unittest.TestCase):
         snapshot.chmod(0o600)
         renderer = SubprocessComposeRenderer(os.environ['REMOTEOPS_TEST_COMPOSE'])
         app = RuntimeApplication(facts['registry'], 'synthetic', target, renderer=renderer)
+        actual_entrypoint = Path(facts['sample']['values']['GUACAMOLE_ENTRYPOINT_HOST_PATH'])
+        old_bytes = actual_entrypoint.read_bytes()
+        actual_entrypoint.write_bytes(old_bytes + b'\n# wrong actual source\n')
+        with self.assertRaisesRegex(ReleaseError, 'LEGACY_GUAC_ENTRYPOINT_DRIFT'):
+            app.config_import(snapshot=snapshot, revision='rejected-entrypoint')
+        actual_entrypoint.write_bytes(old_bytes)
         app.config_import(snapshot=snapshot, revision='compat-target')
         revision = app.store.read_revision('compat-target')
         for role in PreflightModeImportTests.roles:
@@ -335,6 +354,9 @@ class FullDefaultCompatibilityLinuxTests(unittest.TestCase):
         window_path.write_bytes(canonical_bytes(window));window_path.chmod(0o600)
         protocol = json.loads(facts['protocol_path'].read_bytes())
         for item in json.loads((target/'offline-images/MANIFEST.json').read_bytes()):
+            if item['image'] in protocol['images']:
+                self.assertEqual(protocol['images'][item['image']]['Id'], item['image_id'])
+                continue
             protocol['images'][item['image']] = {'Id':item['image_id'], 'Config':{
                 'Entrypoint':None, 'Cmd':['synthetic-target'], 'Env':[], 'Labels':{}}}
         facts['protocol_path'].write_bytes(canonical_bytes(protocol))
