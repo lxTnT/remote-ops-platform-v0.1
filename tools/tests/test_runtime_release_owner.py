@@ -7,6 +7,8 @@ import hashlib
 import sys
 import os
 import runpy
+import importlib.util
+from dataclasses import replace
 import shutil
 import subprocess
 from contextlib import contextmanager
@@ -493,22 +495,58 @@ class OwnerControllerTests(unittest.TestCase):
                 source_commit + "\n", encoding="ascii"
             )
             (offline / "SOURCE-COMMIT.txt").chmod(0o600)
-            from runtime_release.config import render_env
+            from runtime_release.config import (
+                CapabilityObservation,
+                SourceIdentity,
+                render_env,
+            )
 
-            env_raw = render_env(
+            fixture_spec = importlib.util.spec_from_file_location(
+                "_runtime_release_config_fixtures",
+                Path(__file__).with_name("test_runtime_release_config.py"),
+            )
+            self.assertIsNotNone(fixture_spec)
+            self.assertIsNotNone(fixture_spec.loader)
+            fixture_module = importlib.util.module_from_spec(fixture_spec)
+            fixture_spec.loader.exec_module(fixture_module)
+            draft = fixture_module.actual_draft()
+            values = dict(draft.values)
+            values.update(
                 {
                     "COMPOSE_PROJECT_NAME": "synthetic",
                     "API_IMAGE": "remote-ops/api:test",
                     "APP_PROXMOX_API_BASE_URL": "https://synthetic.invalid/$json",
-                    "APP_PROXMOX_BACKGROUND_REFRESH_ENABLED": "false",
                     "FE012_21_IMAGE_REVISION": source_commit,
                     "OFFLINE_IMAGE_DIR": "offline-images",
                     "APP_CORS_ORIGINS": '["https://dollar-$/", "https://quoted.example/"]',
                     "APP_GATEWAY_KEY_FILE": "keys/o'neil\\\\key",
-                    "EMPTY_VALUE": "",
-                    "COMMENT_VALUE": "value # literal",
-                },
-                schema=None,
+                }
+            )
+            draft = replace(
+                draft,
+                source=SourceIdentity(
+                    version_root=str(root),
+                    source_commit=source_commit,
+                    material_digest="b" * 64,
+                ),
+                values=values,
+            )
+
+            class FalseCapabilityResolver:
+                def resolve(self, **kwargs):
+                    return CapabilityObservation(
+                        key="APP_PROXMOX_BACKGROUND_REFRESH_ENABLED",
+                        value=False,
+                        resolver="inherit_active",
+                        validated=True,
+                        source_commit=kwargs["source_commit"],
+                        config_revision=kwargs.get("config_revision"),
+                    )
+
+            env_raw = render_env(
+                draft,
+                config_revision="r1",
+                capability_resolver=FalseCapabilityResolver(),
             ).encode("utf-8")
             env_path = root / ".env"
             env_path.write_bytes(env_raw)
