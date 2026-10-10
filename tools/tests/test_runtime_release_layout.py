@@ -191,8 +191,9 @@ class LayoutResolutionTests(unittest.TestCase):
                         entries.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(package).as_posix()}")
                 (package / "MANIFEST-SHA256.txt").write_text("\n".join(entries) + "\n", encoding="ascii")
             env_file = runtime_root / ".env"
+            configured_jar = "extensions/remote-ops-guacamole.jar" if flat else "../../extensions/remote-ops-guacamole.jar"
             env_file.write_text(
-                f"GUACAMOLE_EXTENSION_JAR_HOST_PATH=extensions/remote-ops-guacamole.jar\n"
+                f"GUACAMOLE_EXTENSION_JAR_HOST_PATH={configured_jar}\n"
                 f"GUACAMOLE_EXTENSION_JAR_SHA256={jar_hash}\n",
                 encoding="ascii",
             )

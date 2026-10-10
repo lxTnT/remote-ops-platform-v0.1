@@ -9,6 +9,7 @@ and capability seams to the parent and operations workers.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import tempfile
