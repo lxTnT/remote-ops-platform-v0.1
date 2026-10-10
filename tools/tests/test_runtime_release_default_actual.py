@@ -487,6 +487,13 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
 
             actual_root = root / "actual-source"
             shutil.copytree(runtime_root, actual_root)
+            # Shared approved physical paths survive a different Compose root.
+            from runtime_release.config import SECRET_BINDINGS,MATERIAL_ROLE_PATH_FIELDS
+            for values in (standard_values,actual_values):
+                for key in {item.source_key for item in SECRET_BINDINGS}|MATERIAL_ROLE_PATH_FIELDS:
+                    value=values.get(key)
+                    if value and not Path(value).is_absolute():values[key]=str(actual_root/value)
+            self._write_env(runtime_root,standard_values)
             self._make_renderable_values(actual_root, actual_values)
             self._write_env(actual_root, actual_values)
             self._ensure_rendered_inputs(actual_root, actual_values)
@@ -634,9 +641,10 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                 project=actual_values["COMPOSE_PROJECT_NAME"],
                 control_script=runtime_root / "scripts" / "proxmox-refresh-control.sh",
                 host_path=(str(host_bin), "/usr/local/bin", "/usr/bin"),
+                admission_reader=lambda fields:{'CONFIRMED_TRUE':True,'CONFIRMED_FALSE':False}.get(fields.get('FENCE_STATE')),
             )
             observed = probe.observe()
-            self.assertEqual(observed.db_enabled, mode == "ON")
+            self.assertEqual(observed.db_enabled, mode == "ON",probe._control('status',reason='STATUS').fields)
             self.assertEqual(observed.admission, mode == "ON")
             self.assertEqual(
                 observed.worker_state,
@@ -738,8 +746,6 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             ):
                 continue
             candidate = Path(value)
-            if candidate.is_absolute():
-                continue
             path = root / candidate
             if path.suffix in {".crt", ".key", ".properties", ".env", ".txt", ".json"} or key.endswith(("_FILE","_PATH")):
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -837,8 +843,7 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
         def row(role: str, service: dict) -> dict:
             image = service["image"]
             image_id = image_ids.get(image) or "sha256:" + sha256(image.encode())
-            role_roots = role_roots or {}
-            source_root = role_roots.get(role, root)
+            source_root = (role_roots or {}).get(role, root)
             labels = {
                 "com.docker.compose.project": values["COMPOSE_PROJECT_NAME"],
                 "com.docker.compose.service": role,
