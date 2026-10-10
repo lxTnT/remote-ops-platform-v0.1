@@ -157,6 +157,7 @@ class RuntimeSecretCompatibilityTests(unittest.TestCase):
     def test_ca_rejects_group_writable_parent_chain(self) -> None:
         parent = self.root / "group-writable"
         parent.mkdir(mode=0o770)
+        parent.chmod(0o770)  # Exercise metadata independently of runner umask.
         path = self._write(SYNTHETIC_CA_BUNDLE, path=parent / CA_LOGICAL_NAME)
         self._assert_rejected(path)
 
