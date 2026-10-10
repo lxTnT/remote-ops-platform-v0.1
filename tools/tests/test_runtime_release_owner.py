@@ -6,6 +6,7 @@ import json
 import hashlib
 import sys
 import os
+import runpy
 import shutil
 import subprocess
 from contextlib import contextmanager
@@ -429,6 +430,38 @@ class OwnerControllerTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("CODE: PARENT_JOIN_UNTRUSTED", result.stdout)
 
+    def test_root_helper_parser_matches_runtime_codec_on_generated_and_invalid_env(self):
+        from runtime_release.config import parse_env, render_env
+
+        helper = runpy.run_path(
+            str(
+                Path(__file__).parents[2]
+                / "deploy/p2-003/scripts/proxmox-refresh-env.py"
+            )
+        )
+        helper_parse = helper["parse_env"]
+        generated = render_env(
+            {
+                "COMPOSE_PROJECT_NAME": "quoted $ project",
+                "APP_CORS_ORIGINS": '["https://dollar-$/", "https://quoted.example/"]',
+                "APP_GATEWAY_KEY_FILE": "keys/o'neil\\\\key",
+                "EMPTY_VALUE": "",
+                "COMMENT_VALUE": "value # literal",
+            },
+            schema=None,
+        )
+        self.assertEqual(helper_parse(generated), parse_env(generated, schema=None))
+        for invalid in (
+            "A=one\nA=two\n",
+            "A='unterminated\n",
+            'A="unterminated\n',
+            "A bad\n",
+        ):
+            with self.assertRaises(Exception):
+                parse_env(invalid, schema=None)
+            with self.assertRaises(RuntimeError):
+                helper_parse(invalid)
+
     @unittest.skipUnless(
         os.name == "posix"
         and os.geteuid() == 0
@@ -446,27 +479,73 @@ class OwnerControllerTests(unittest.TestCase):
                 Path(__file__).parents[2]
                 / "deploy/p2-003/scripts/proxmox-refresh-control.sh"
             )
+            helper_source = (
+                Path(__file__).parents[2]
+                / "deploy/p2-003/scripts/proxmox-refresh-env.py"
+            )
             script = scripts / "proxmox-refresh-control.sh"
             shutil.copyfile(source, script)
             script.chmod(0o755)
+            shutil.copyfile(helper_source, scripts / "proxmox-refresh-env.py")
+            (scripts / "proxmox-refresh-env.py").chmod(0o600)
             source_commit = "a" * 40
             (offline / "SOURCE-COMMIT.txt").write_text(
                 source_commit + "\n", encoding="ascii"
             )
             (offline / "SOURCE-COMMIT.txt").chmod(0o600)
-            env_raw = (
-                b"COMPOSE_PROJECT_NAME=synthetic\n"
-                + b"APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=false\n"
-                + b"FE012_21_IMAGE_REVISION="
-                + source_commit.encode("ascii")
-                + b"\n"
-            )
+            from runtime_release.config import render_env
+
+            env_raw = render_env(
+                {
+                    "COMPOSE_PROJECT_NAME": "synthetic",
+                    "API_IMAGE": "remote-ops/api:test",
+                    "APP_PROXMOX_API_BASE_URL": "https://synthetic.invalid/$json",
+                    "APP_PROXMOX_BACKGROUND_REFRESH_ENABLED": "false",
+                    "FE012_21_IMAGE_REVISION": source_commit,
+                    "OFFLINE_IMAGE_DIR": "offline-images",
+                    "APP_CORS_ORIGINS": '["https://dollar-$/", "https://quoted.example/"]',
+                    "APP_GATEWAY_KEY_FILE": "keys/o'neil\\\\key",
+                    "EMPTY_VALUE": "",
+                    "COMMENT_VALUE": "value # literal",
+                },
+                schema=None,
+            ).encode("utf-8")
             env_path = root / ".env"
             env_path.write_bytes(env_raw)
             env_path.chmod(0o600)
             compose = root / "docker-compose.yml"
-            compose.write_text("services: {}\n", encoding="ascii")
+            compose.write_text(
+                "services:\n"
+                "  api:\n"
+                "    image: ${API_IMAGE:?set API_IMAGE}\n"
+                "  admin-cli:\n"
+                "    image: ${API_IMAGE:?set API_IMAGE}\n",
+                encoding="ascii",
+            )
             compose.chmod(0o600)
+            manifest = offline / "MANIFEST.json"
+            manifest.write_text(
+                json.dumps(
+                    [
+                        {
+                            "image": "remote-ops/api:test",
+                            "image_id": "sha256:" + "a" * 64,
+                            "source_commit": source_commit,
+                        }
+                    ]
+                ),
+                encoding="ascii",
+            )
+            manifest.chmod(0o600)
+            for relative in (
+                "scripts/runtime-env.sh",
+                "scripts/ubuntu-deploy.sh",
+                "scripts/ubuntu-preflight.sh",
+                "scripts/validate-network-policy.py",
+            ):
+                path = root / relative
+                path.write_text("# synthetic trusted input\n", encoding="ascii")
+                path.chmod(0o600)
 
             operation_id = "22222222-2222-2222-2222-222222222222"
             digest = hashlib.sha256(env_raw).hexdigest()
@@ -515,6 +594,17 @@ class OwnerControllerTests(unittest.TestCase):
             self.assertNotEqual(outcome.code, "CONTROL_REQUEST_INVALID")
             self.assertNotEqual(outcome.code, "CONTROL_LOCK_LOST")
             self.assertNotEqual(outcome.code, "CONTROL_PRECONDITION_CHANGED")
+
+            duplicate_env = env_raw + b"COMPOSE_PROJECT_NAME='other'\n"
+            env_path.write_bytes(duplicate_env)
+            env_path.chmod(0o600)
+            with HighMutex(DEFAULT_HIGH_LOCK_PATH) as high:
+                duplicate = adapter.disable(
+                    reason="MAINTENANCE_DISABLE",
+                    parent_lock=high,
+                    journal_path=journal,
+                )
+            self.assertEqual(duplicate.code, "CONTROL_INPUT_CHANGED")
 
             standalone = SubprocessActionAdapter(
                 root=root,

@@ -15,6 +15,54 @@ VALUE = re.compile(
     rb"(?P<value>true|false|'true'|'false'|\"true\"|\"false\")(?P<tail>[ \t]*(?:#.*)?(?:\r\n|\n)?)$"
 )
 
+_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _parse_env_value(raw):
+    value = raw.strip()
+    if not value:
+        return ""
+    if value.startswith("'"):
+        if len(value) < 2 or not value.endswith("'"):
+            raise RuntimeError("CONTROL_INPUT_CHANGED")
+        return value[1:-1].replace("\\'", "'").replace("\\\\", "\\")
+    if value.startswith('"'):
+        if len(value) < 2 or not value.endswith('"'):
+            raise RuntimeError("CONTROL_INPUT_CHANGED")
+        body = value[1:-1]
+        result = []
+        escaped = False
+        for char in body:
+            if escaped:
+                result.append({"n": "\n", "r": "\r", "t": "\t"}.get(char, char))
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            else:
+                result.append(char)
+        if escaped:
+            raise RuntimeError("CONTROL_INPUT_CHANGED")
+        return "".join(result)
+    comment = re.search(r"\s+#", value)
+    return value[: comment.start()].rstrip() if comment else value
+
+
+def parse_env(text):
+    """Parse the fixed literal .env grammar used by runtime_release.config."""
+    values = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s?(.*)$", line)
+        if not match or not _ENV_NAME.fullmatch(match.group(1)):
+            raise RuntimeError("CONTROL_INPUT_CHANGED")
+        name, raw = match.groups()
+        if name in values:
+            raise RuntimeError("CONTROL_INPUT_CHANGED")
+        values[name] = _parse_env_value(raw)
+    return values
+
 
 def _key(raw):
     matches = []

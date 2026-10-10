@@ -639,14 +639,27 @@ def read_trusted_input(relative: str) -> tuple[bytes, os.stat_result]:
 
 def env_value(key: str) -> str:
     contents, _metadata = read_trusted_input(".env")
-    matches = [
-        line.partition("=")[2]
-        for line in contents.decode("utf-8").splitlines()
-        if line and not line.lstrip().startswith("#") and line.partition("=")[0] == key
-    ]
-    if len(matches) > 1:
-        raise RuntimeError("CONTROL_IMAGE_IDENTITY_INVALID")
-    return matches[0] if matches else ""
+    helper_raw, _helper_metadata = read_trusted_input("scripts/proxmox-refresh-env.py")
+    module = types.ModuleType("remote_ops_control_env_parser")
+    try:
+        exec(
+            compile(
+                helper_raw,
+                str(root / "scripts/proxmox-refresh-env.py"),
+                "exec",
+            ),
+            module.__dict__,
+        )
+        parser = module.__dict__["parse_env"]
+        values = parser(contents.decode("utf-8"))
+    except (KeyError, TypeError, UnicodeError, RuntimeError, ValueError):
+        raise RuntimeError("CONTROL_INPUT_CHANGED") from None
+    if not isinstance(values, dict) or any(
+        not isinstance(name, str) or not isinstance(value, str)
+        for name, value in values.items()
+    ):
+        raise RuntimeError("CONTROL_INPUT_CHANGED")
+    return values.get(key, "")
 
 
 def collect_inputs() -> dict[str, dict[str, object]]:
