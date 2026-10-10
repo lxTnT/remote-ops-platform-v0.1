@@ -256,6 +256,9 @@ class FullDefaultCompatibilityLinuxTests(unittest.TestCase):
             self.assertFalse(CurrentConfigStore(registry, environment='synthetic').pointer_path.exists())
             with self.assertRaisesRegex(ReleaseError, 'LEGACY_REGISTRATION_PENDING'):
                 RuntimeApplication(facts['registry'], 'synthetic')
+            with self.assertRaisesRegex(ReleaseError, 'LEGACY_REGISTRATION_PENDING'):
+                RuntimeApplication(facts['registry'], 'synthetic',
+                                   facts['runtime_root'].parent / 'formal-target')
             compose = facts['runtime_root'] / 'docker-compose.yml'
             raw, metadata = compose.read_bytes(), compose.stat()
             compose.write_bytes(raw + b'\n# unapproved partial drift\n')
@@ -286,6 +289,14 @@ class FullDefaultCompatibilityLinuxTests(unittest.TestCase):
         import test_runtime_release_default_actual as default_actual
         default_actual.FullDefaultReaderLinuxTests()._run_full(
             compatibility_structure=True, continuation=self._target_admit)
+
+    def test_original_disable_and_same_uuid_unknown_stop_resume(self):
+        import test_runtime_release_default_actual as default_actual
+        import test_runtime_release_default_stop_chain as stop_chain
+        continuation = stop_chain.DefaultStopChainLinuxTests()
+        default_actual.FullDefaultReaderLinuxTests()._run_full(
+            compatibility_structure=True,
+            continuation=lambda facts: continuation._continue(facts, False))
 
     def _target_admit(self, facts):
         import uuid
