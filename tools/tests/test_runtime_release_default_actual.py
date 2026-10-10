@@ -581,7 +581,7 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                     and actual_rendered["services"][role].get("entrypoint") is None
                     and actual_rendered["services"][role].get("command") is None
                 ]
-                self.assertEqual(len(null_inherit_roles), 11)
+                self.assertEqual(set(null_inherit_roles), {'frontend', 'guacd'})
                 guacamole_service = actual_rendered["services"]["guacamole"]
                 self.assertEqual(
                     guacamole_service.get("entrypoint"),
