@@ -15,10 +15,12 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
 from runtime_release.material import (
+    _FIXED_SOURCE_FILES,
     ReleaseError,
     _archive_modes_and_files,
     _resolve_source_context,
     _source_tree_digest,
+    _source_consumed_paths,
     _verify_source_binding,
     prepare_release,
     verify_release,
@@ -72,19 +74,14 @@ class MaterialTests(unittest.TestCase):
             path = self.source_root / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(payload)
+        repository = Path(__file__).parents[2]
+        for relative in _FIXED_SOURCE_FILES:
+            source = repository / relative
+            destination = self.source_root / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(source.read_bytes())
         source_entries = []
-        for directory, prefix in (
-            (self.source_root / "deploy/p2-003/scripts", "deploy/p2-003/scripts"),
-            (self.source_root / "deploy/p2-003/nginx", "deploy/p2-003/nginx"),
-            (self.source_root / "backend/alembic/versions", "backend/alembic/versions"),
-            (self.source_root / "gateway/alembic/versions", "gateway/alembic/versions"),
-            (self.source_root / "tools/runtime_release", "tools/runtime_release"),
-        ):
-            for path in sorted(directory.rglob("*")):
-                if path.is_file():
-                    source_entries.append((Path(prefix) / path.relative_to(directory), path))
-        for name in ("docker-compose.yml", ".env.example", "Dockerfile.app", "Dockerfile.gateway"):
-            source_entries.append((Path("deploy/p2-003") / name, self.source_root / "deploy/p2-003" / name))
+        source_entries.extend((Path(relative), path) for relative, path in _source_consumed_paths(self.source_root))
         source_manifest = []
         for relative, path in sorted(source_entries):
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -178,6 +175,15 @@ class MaterialTests(unittest.TestCase):
         self.assertTrue((output / "offline-images" / "image-0.tar").is_file())
         self.assertTrue((output / "extensions" / "remote-ops-guacamole.jar").is_file())
         self.assertTrue((output / "scripts" / "runtime_release" / "material.py").is_file())
+        for relative in (
+            "scripts/remoteops",
+            "scripts/runtime-layout.py",
+            "scripts/layout_common.sh",
+            "scripts/runtime_release/cli.py",
+            "scripts/app-entrypoint.sh",
+            "scripts/guacamole-entrypoint.sh",
+        ):
+            self.assertTrue((output / relative).is_file(), relative)
         verified = verify_release(output, expected_source=SOURCE, expected_version="v2.0.0-rc.1")
         self.assertEqual(verified.status, "MATERIAL_READY")
 
@@ -212,6 +218,28 @@ class MaterialTests(unittest.TestCase):
             prepare_release(self.native, output_root=self.root / "jar-mismatch", source_commit=SOURCE,
                             version="v2.0.0-rc.1", source_root=self.source_root,
                             change_notes="notes\n")
+
+    def test_fixed_runtime_closure_missing_entry_is_rejected(self):
+        for relative in (
+            "tools/runtime_release/cli.py",
+            "deploy/p2-003/scripts/layout_common.sh",
+            "deploy/p2-003/scripts/guacamole-entrypoint.sh",
+        ):
+            path = self.source_root / relative
+            payload = path.read_bytes()
+            path.unlink()
+            try:
+                with self.assertRaises(ReleaseError):
+                    prepare_release(
+                        self.native,
+                        output_root=self.root / ("missing-" + Path(relative).stem),
+                        source_commit=SOURCE,
+                        version="v2.0.0-rc.1",
+                        source_root=self.source_root,
+                        change_notes="notes\n",
+                    )
+            finally:
+                path.write_bytes(payload)
 
     def test_source_marker_unchanged_but_consumed_bytes_changed_is_rejected(self):
         path = self.source_root / "deploy/p2-003/scripts/ubuntu-validate.sh"
@@ -418,6 +446,12 @@ class MaterialTests(unittest.TestCase):
             path = repository / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(payload)
+        repository_source = Path(__file__).parents[2]
+        for relative in _FIXED_SOURCE_FILES:
+            source = repository_source / relative
+            destination = repository / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(source.read_bytes())
         subprocess.run(["git", "init", "-q"], cwd=repository, check=True, capture_output=True)
         subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=repository, check=True)
         subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repository, check=True)

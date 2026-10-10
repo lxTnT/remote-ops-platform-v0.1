@@ -22,6 +22,7 @@ from runtime_release.config import (  # noqa: E402
     CONTROLLED_CAPABILITY_KEY,
     SubprocessComposeRenderer,
     build_compose_render,
+    decode_compose_serialized_value,
     import_actual,
 )
 from test_runtime_release_config import (  # noqa: E402
@@ -55,7 +56,9 @@ class ComposeReadbackGateTests(unittest.TestCase):
                 role_values=role_snapshots(),
             )
             values = dict(draft.values)
-            values["APP_CORS_ORIGINS"] = '["$(printf no-shell)", "O\'Reilly$literal"]'
+            values["APP_CORS_ORIGINS"] = (
+                '["$(printf no-shell)", "O\'Reilly$literal", "$$literal"]'
+            )
             rendered_input = replace(draft, values=values)
 
             result_false = build_compose_render(
@@ -79,63 +82,95 @@ class ComposeReadbackGateTests(unittest.TestCase):
             self.assertEqual(len(fixture_text.splitlines()), 113)
             self.assertEqual(result_false.compose_text, compose_text)
             self.assertEqual(result_true.compose_text, compose_text)
-            self.assertEqual(result_false.compose_fingerprint, result_false_repeat.compose_fingerprint)
+            self.assertEqual(
+                result_false.compose_fingerprint,
+                result_false_repeat.compose_fingerprint,
+            )
             self.assertIn(
                 "${APP_PROXMOX_BACKGROUND_REFRESH_ENABLED:-false}",
                 result_false.compose_text,
             )
             self.assertIn("$", result_false.compose_text)
             self.assertEqual(
-                result_false.compose_json["services"]["api"]["environment"]["APP_DATABASE_NAME"],
+                result_false.compose_json["services"]["api"]["environment"][
+                    "APP_DATABASE_NAME"
+                ],
                 "app_actual",
             )
             self.assertEqual(
-                result_false.compose_json["services"]["gateway"]["environment"]["GATEWAY_DATABASE_USER"],
+                result_false.compose_json["services"]["gateway"]["environment"][
+                    "GATEWAY_DATABASE_USER"
+                ],
                 "gateway_user",
             )
             self.assertEqual(
-                result_false.compose_json["services"]["guacamole"]["environment"]["MYSQL_DATABASE"],
+                result_false.compose_json["services"]["guacamole"]["environment"][
+                    "MYSQL_DATABASE"
+                ],
                 "guac_actual",
             )
+            serialized_origins = result_false.compose_json["services"]["api"][
+                "environment"
+            ]["APP_CORS_ORIGINS"]
             self.assertEqual(
-                result_false.compose_json["services"]["api"]["environment"]["APP_CORS_ORIGINS"],
-                '["$(printf no-shell)", "O\'Reilly$literal"]',
+                json.loads(decode_compose_serialized_value(serialized_origins)),
+                json.loads(values["APP_CORS_ORIGINS"]),
             )
             self.assertEqual(
-                result_true.compose_json["services"]["api"]["environment"]["APP_CORS_ORIGINS"],
-                result_false.compose_json["services"]["api"]["environment"]["APP_CORS_ORIGINS"],
+                result_true.compose_json["services"]["api"]["environment"][
+                    "APP_CORS_ORIGINS"
+                ],
+                serialized_origins,
             )
             self.assertIn(
                 Path(values["GUACAMOLE_ENTRYPOINT_HOST_PATH"]).name,
-                json.dumps(result_false.compose_json["services"]["guacamole"]["volumes"], sort_keys=True),
+                json.dumps(
+                    result_false.compose_json["services"]["guacamole"]["volumes"],
+                    sort_keys=True,
+                ),
             )
             self.assertIn(
                 project_root,
-                json.dumps(result_false.compose_json["services"]["guacamole"]["volumes"], sort_keys=True),
+                json.dumps(
+                    result_false.compose_json["services"]["guacamole"]["volumes"],
+                    sort_keys=True,
+                ),
             )
             self.assertNotIn(CONTROLLED_CAPABILITY_KEY, rendered_input.values)
             self.assertEqual(
-                result_false.compose_json["services"]["proxmox-refresh-worker"]["environment"][CONTROLLED_CAPABILITY_KEY],
+                result_false.compose_json["services"]["proxmox-refresh-worker"][
+                    "environment"
+                ][CONTROLLED_CAPABILITY_KEY],
                 "false",
             )
             self.assertEqual(
-                result_true.compose_json["services"]["proxmox-refresh-worker"]["environment"][CONTROLLED_CAPABILITY_KEY],
+                result_true.compose_json["services"]["proxmox-refresh-worker"][
+                    "environment"
+                ][CONTROLLED_CAPABILITY_KEY],
                 "true",
             )
 
         parser_path = ROOT / "deploy" / "p2-003" / "scripts" / "proxmox-refresh-env.py"
-        spec = importlib.util.spec_from_file_location("synthetic_proxmox_refresh_env", parser_path)
+        spec = importlib.util.spec_from_file_location(
+            "synthetic_proxmox_refresh_env", parser_path
+        )
         if spec is None or spec.loader is None:
             self.fail("unable to load original proxmox-refresh-env.py parser")
         parser = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(parser)
-        self.assertTrue(parser.enabled_value(b"APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=true\n"))
-        self.assertFalse(parser.enabled_value(b"APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=false\n"))
+        self.assertTrue(
+            parser.enabled_value(b"APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=true\n")
+        )
+        self.assertFalse(
+            parser.enabled_value(b"APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=false\n")
+        )
         self.assertIn(
             "APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=false",
             result_false.env_text,
         )
-        self.assertIn("APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=true", result_true.env_text)
+        self.assertIn(
+            "APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=true", result_true.env_text
+        )
         self.assertFalse(parser.enabled_value(result_false.env_text.encode("utf-8")))
         self.assertTrue(parser.enabled_value(result_true.env_text.encode("utf-8")))
 

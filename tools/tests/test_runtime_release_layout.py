@@ -461,7 +461,7 @@ class LayoutResolutionTests(unittest.TestCase):
                 "FE012_21_HOST_DATABASE_URL": "mysql://synthetic",
             })
             result = subprocess.run(["bash", str(scripts / "fe012-21-contract-preflight.sh"), "SERVICE", "--host-preflight"], cwd=runtime_root, env=environment, check=False, capture_output=True, text=True)
-            if not corrupt_helper:
+            if not corrupt_helper and not corrupt_common:
                 self.assertTrue(validator_log.is_file(), result.stderr)
                 self.assertEqual(validator_log.read_text(encoding="utf-8").strip(), str(runtime_root))
             return result

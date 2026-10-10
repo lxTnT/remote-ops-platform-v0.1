@@ -52,6 +52,57 @@ _STATIC_RESERVED = {
 }
 _DYNAMIC_FILES = {".env", "docker-compose.yml"}
 _DYNAMIC_DIRS = {"config", "journal", "private", ".runtime", ".material"}
+_RUNTIME_RELEASE_FILES = tuple(
+    f"tools/runtime_release/{name}.py"
+    for name in (
+        "__init__",
+        "core",
+        "layout",
+        "material",
+        "config",
+        "locks",
+        "owner",
+        "operations",
+        "application",
+        "cli",
+    )
+)
+_DEPLOY_SCRIPT_FILES = (
+    "deploy/p2-003/scripts/remoteops",
+    "deploy/p2-003/scripts/runtime-layout.py",
+    "deploy/p2-003/scripts/layout_common.sh",
+    "deploy/p2-003/scripts/app-entrypoint.sh",
+    "deploy/p2-003/scripts/gateway-entrypoint.sh",
+    "deploy/p2-003/scripts/guacamole-entrypoint.sh",
+    "deploy/p2-003/scripts/runtime-env.sh",
+    "deploy/p2-003/scripts/ubuntu-preflight.sh",
+    "deploy/p2-003/scripts/ubuntu-deploy.sh",
+    "deploy/p2-003/scripts/ubuntu-validate.sh",
+    "deploy/p2-003/scripts/fe012-21-contract-preflight.sh",
+    "deploy/p2-003/scripts/p2-003e-precheck.sh",
+    "deploy/p2-003/scripts/p2-003e-record-readiness.sh",
+    "deploy/p2-003/scripts/proxmox-refresh-control.sh",
+    "deploy/p2-003/scripts/proxmox-refresh-env.py",
+    "deploy/p2-003/scripts/verify-guacamole-catalog-binding.sh",
+    "deploy/p2-003/scripts/validate-extension-jar.sh",
+    "deploy/p2-003/scripts/bind-extension-jar.sh",
+    "deploy/p2-003/scripts/rollback.sh",
+    "deploy/p2-003/scripts/validate-image-provenance.sh",
+    "deploy/p2-003/scripts/validate-network-policy.py",
+    "deploy/p2-003/scripts/validate-browser-origin.py",
+    "deploy/p2-003/scripts/validate-nginx-browser.py",
+    "deploy/p2-003/scripts/validate-egress-evidence.sh",
+)
+_DEPLOY_STATIC_FILES = (
+    "deploy/p2-003/docker-compose.yml",
+    "deploy/p2-003/.env.example",
+    "deploy/p2-003/Dockerfile.app",
+    "deploy/p2-003/Dockerfile.gateway",
+    "deploy/p2-003/nginx/README.md",
+    "deploy/p2-003/nginx/remote-ops-p2-003-http.conf.template",
+    "deploy/p2-003/nginx/remote-ops-p2-003.conf.template",
+)
+_FIXED_SOURCE_FILES = _RUNTIME_RELEASE_FILES + _DEPLOY_SCRIPT_FILES + _DEPLOY_STATIC_FILES
 
 
 def _fail(code: str) -> None:
@@ -605,44 +656,39 @@ def _static_sources(
     scripts = deploy / "scripts"
     if not scripts.is_dir():
         _fail("STATIC_SOURCE_MISSING")
-    for path in sorted(scripts.rglob("*")):
-        if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
-            result[(Path("scripts") / path.relative_to(scripts)).as_posix()] = (
-                path,
-                None,
-                path.suffix in {".sh", ".py"},
-            )
-    runtime_package = source_root / "tools" / "runtime_release"
-    if not runtime_package.is_dir() or runtime_package.is_symlink():
-        _fail("STATIC_SOURCE_MISSING")
-    for path in sorted(runtime_package.glob("*.py")):
-        if path.is_file() and not path.is_symlink():
-            result[(Path("scripts/runtime_release") / path.name).as_posix()] = (
-                path,
-                None,
-                True,
-            )
-    nginx = deploy / "nginx"
-    if nginx.is_dir():
-        for path in sorted(nginx.rglob("*")):
-            if path.is_file():
-                result[(Path("nginx") / path.relative_to(nginx)).as_posix()] = (
-                    path,
-                    None,
-                    False,
-                )
-    for name in (
-        "docker-compose.yml",
-        ".env.example",
-        "Dockerfile.app",
-        "Dockerfile.gateway",
-    ):
-        path = deploy / name
-        if path.is_file():
-            if name in {"Dockerfile.app", "Dockerfile.gateway"}:
-                result[name] = (path, None, False)
-            else:
-                result[(Path("templates") / name).as_posix()] = (path, None, False)
+    for relative in _DEPLOY_SCRIPT_FILES:
+        path = source_root / relative
+        if not path.is_file() or path.is_symlink():
+            _fail("STATIC_SOURCE_MISSING")
+        script_relative = Path(relative).relative_to("deploy/p2-003/scripts")
+        result[(Path("scripts") / script_relative).as_posix()] = (
+            path,
+            None,
+            path.suffix in {".sh", ".py"} or path.name == "remoteops",
+        )
+    for relative in _RUNTIME_RELEASE_FILES:
+        path = source_root / relative
+        if not path.is_file() or path.is_symlink():
+            _fail("STATIC_SOURCE_MISSING")
+        result[(Path("scripts/runtime_release") / Path(relative).name).as_posix()] = (
+            path,
+            None,
+            True,
+        )
+    for relative in _DEPLOY_STATIC_FILES:
+        path = source_root / relative
+        if not path.is_file() or path.is_symlink():
+            _fail("STATIC_SOURCE_MISSING")
+        relative_path = Path(relative)
+        if relative_path.parts[-2:] == ("p2-003", "docker-compose.yml"):
+            target = Path("templates/docker-compose.yml")
+        elif relative_path.parts[-2:] == ("p2-003", ".env.example"):
+            target = Path("templates/.env.example")
+        elif relative_path.name in {"Dockerfile.app", "Dockerfile.gateway"}:
+            target = Path(relative_path.name)
+        else:
+            target = Path("nginx") / relative_path.relative_to("deploy/p2-003/nginx")
+        result[target.as_posix()] = (path, None, False)
     if not result:
         _fail("STATIC_SOURCE_MISSING")
     return result
@@ -691,11 +737,12 @@ def _derive_db_schema_contract(source_root: Path) -> list[dict[str, Any]]:
 
 def _source_consumed_paths(source_root: Path) -> list[tuple[str, Path]]:
     entries: list[tuple[str, Path]] = []
-    deploy = source_root / "deploy" / "p2-003"
+    for relative in _FIXED_SOURCE_FILES:
+        path = source_root / relative
+        if not path.is_file() or path.is_symlink():
+            _fail("SOURCE_MANIFEST_INPUT_MISSING")
+        entries.append((relative, path))
     for directory, prefix in (
-        (deploy / "scripts", "deploy/p2-003/scripts"),
-        (deploy / "nginx", "deploy/p2-003/nginx"),
-        (source_root / "tools" / "runtime_release", "tools/runtime_release"),
         (source_root / "backend" / "alembic" / "versions", "backend/alembic/versions"),
         (source_root / "gateway" / "alembic" / "versions", "gateway/alembic/versions"),
     ):
@@ -710,16 +757,6 @@ def _source_consumed_paths(source_root: Path) -> list[tuple[str, Path]]:
                 entries.append(
                     ((Path(prefix) / path.relative_to(directory)).as_posix(), path)
                 )
-    for name in (
-        "docker-compose.yml",
-        ".env.example",
-        "Dockerfile.app",
-        "Dockerfile.gateway",
-    ):
-        path = deploy / name
-        if not path.is_file() or path.is_symlink():
-            _fail("SOURCE_MANIFEST_INPUT_MISSING")
-        entries.append(((Path("deploy/p2-003") / name).as_posix(), path))
     return entries
 
 

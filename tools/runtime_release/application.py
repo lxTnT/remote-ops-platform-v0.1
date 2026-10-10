@@ -13,6 +13,7 @@ import re
 import shutil
 import stat
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -281,6 +282,7 @@ class RuntimeApplication:
         self.store = CurrentConfigStore(self.registry_root, environment=environment)
         self.snapshot_loader = snapshot_loader
         self.material_verifier = material_verifier or verify_release
+        self._complete_material_required = material_verifier is None
         self.version_root = self._select_version_root(version_root)
         self.renderer = renderer
         self.adapter = adapter
@@ -432,7 +434,9 @@ class RuntimeApplication:
         actual = raw.get("actual", {})
         current_projection = _plain(current) if current is not None else None
         if current is not None:
-            current_projection["source_commit"] = self.store.read_revision(current.revision).source.source_commit
+            current_projection["source_commit"] = self.store.read_revision(
+                current.revision
+            ).source.source_commit
         return {
             "status": "OK",
             "environment": self.environment,
@@ -519,6 +523,36 @@ class RuntimeApplication:
         from .config import import_actual
 
         draft = import_actual(actual, environment=self.environment, source=source)
+        if self._complete_material_required:
+            material = self.material_verifier(
+                self.version_root, expected_source=source.source_commit
+            )
+            generated = self._material_config_fields(
+                material.version_record, self.version_root
+            )
+            planned_roles = {}
+            for role, snapshot in draft.role_values.items():
+                refs = []
+                for reference in snapshot.bind_refs:
+                    parts = reference.split(":")
+                    if (
+                        len(parts) in {2, 3}
+                        and parts[1]
+                        == "/etc/guacamole/extensions/remote-ops-guacamole.jar"
+                    ):
+                        parts[0] = generated["GUACAMOLE_EXTENSION_JAR_HOST_PATH"]
+                        reference = ":".join(parts)
+                    refs.append(reference)
+                planned_roles[role] = replace(snapshot, bind_refs=tuple(refs))
+            draft = replace(
+                draft,
+                values={**draft.values, **generated},
+                field_sources={
+                    **draft.field_sources,
+                    **{key: "version" for key in generated},
+                },
+                role_values=planned_roles,
+            )
         result = ConfigRevision.from_draft(revision, draft)
         self._validate_target_layout(result, self.version_root)
         if self.store.revisions.exists() and self.store.revisions.is_symlink():
@@ -922,6 +956,26 @@ class RuntimeApplication:
             and Path(revision.source.version_root).resolve() != root.resolve()
         ):
             _fail("VERSION_ROOT_IDENTITY_MISMATCH")
+        if self._complete_material_required:
+            generated = self._material_config_fields(material.version_record, root)
+            if any(
+                revision.values.get(key) != value for key, value in generated.items()
+            ):
+                _fail("CONFIG_GENERATED_MATERIAL_MISMATCH")
+
+    def _material_config_fields(
+        self, version: Mapping[str, Any], root: Path
+    ) -> Mapping[str, str]:
+        tag = version["image_tag"]
+        return {
+            "API_IMAGE": f"remote-ops/api:{tag}",
+            "GATEWAY_IMAGE": f"remote-ops/gateway:{tag}",
+            "FRONTEND_IMAGE": f"remote-ops/frontend:{tag}",
+            "FE012_21_IMAGE_REVISION": str(version["source_commit"]),
+            "GUACAMOLE_EXTENSION_JAR_HOST_PATH": str(root / version["jar"]["path"]),
+            "GUACAMOLE_EXTENSION_JAR_SHA256": str(version["jar"]["sha256"]),
+            "OFFLINE_IMAGE_DIR": str(root / "offline-images"),
+        }
 
     def _actual_config_values(
         self, current_revision: ConfigRevision
@@ -988,7 +1042,13 @@ class RuntimeApplication:
             ("pve",)
             if (
                 "proxmox-refresh-worker" in services
-                or self._fields_need_pve(config_plan.allowed_fields)
+                or self._fields_need_pve(
+                    tuple(
+                        key
+                        for key in set(actual_values) | set(target.values)
+                        if actual_values.get(key) != target.values.get(key)
+                    )
+                )
             )
             else ()
         )

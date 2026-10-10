@@ -1974,6 +1974,11 @@ def _quote_env(value: Any) -> str:
     return "'" + text.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
+def decode_compose_serialized_value(value: str) -> str:
+    """Decode Compose config's ``$$`` literal-dollar serialization."""
+    return value.replace("$$", "$")
+
+
 def render_env(
     values: Mapping[str, Any] | ConfigRevision | ConfigDraft,
     *,
@@ -2336,6 +2341,7 @@ __all__ = [
     "TEMPLATE_KEYS",
     "build_compose_render",
     "create_plan",
+    "decode_compose_serialized_value",
     "import_actual",
     "map_database_clients",
     "map_all_database_clients",

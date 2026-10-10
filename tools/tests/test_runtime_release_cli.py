@@ -200,6 +200,13 @@ class CliTests(unittest.TestCase):
             )
             shutil.copyfile(source, script)
             script.chmod(0o755)
+            for filename, content in (
+                (".env", "COMPOSE_PROJECT_NAME=synthetic\n"),
+                ("docker-compose.yml", "services: {}\n"),
+            ):
+                path = root / filename
+                path.write_text(content)
+                path.chmod(0o600)
             operation_id = "11111111-1111-1111-1111-111111111111"
             journal = root / (operation_id + ".json")
             journal.write_text(
@@ -246,7 +253,9 @@ class CliTests(unittest.TestCase):
                     good.stdout,
                     good.stdout + good.stderr,
                 )
-                self.assertNotIn("CODE: CONTROL_LOCK_LOST\n", good.stdout, good.stdout + good.stderr)
+                self.assertNotIn(
+                    "CODE: CONTROL_LOCK_LOST\n", good.stdout, good.stdout + good.stderr
+                )
                 self.assertIn("CONTROL_CODE: NOT_ATTEMPTED", good.stdout)
                 os.chown(journal, 1234, 1234)
                 untrusted = call(held.fd)

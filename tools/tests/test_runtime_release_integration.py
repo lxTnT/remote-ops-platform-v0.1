@@ -23,13 +23,20 @@ from runtime_release import application as application_module  # noqa: E402
 from runtime_release.cli import main  # noqa: E402
 from runtime_release.config import (  # noqa: E402
     CurrentConfigStore,
+    parse_env,
     SourceIdentity,
     SubprocessComposeRenderer,
 )
 from runtime_release.layout import resolve_layout  # noqa: E402
 from runtime_release.material import prepare_release, verify_release  # noqa: E402
 from runtime_release.operations import FakeActionAdapter  # noqa: E402
-from test_runtime_release_config import actual_env_text, actual_values, role_snapshots  # noqa: E402
+from test_runtime_release_config import (  # noqa: E402
+    Resolver,
+    actual_env_text,
+    actual_values,
+    render_env,
+    role_snapshots,
+)
 import test_runtime_release_material as material_tests  # noqa: E402
 
 
@@ -308,7 +315,7 @@ class RuntimeReleaseIntegrationTests(unittest.TestCase):
             self.assertTrue(status["actual"]["env_enabled"])
             logs = self._run(base, version, "logs", "--services", "api")
             self.assertEqual(logs["status"], "OK")
-            self.assertEqual(logs["services"], ["api"])
+            self.assertEqual(logs["affected_services"], ["api"])
             self.assertEqual(logs["log_lines_examined"], 0)
             self.assertEqual(logs["reason_counts"], {})
             owner = base / "synthetic" / "owner"
@@ -432,6 +439,20 @@ class RuntimeReleaseIntegrationTests(unittest.TestCase):
         snapshot = registry / "snapshot.json"
         self._snapshot(snapshot, source, actual_values(), "r1")
 
+        class RecordingComposeRenderer(SubprocessComposeRenderer):
+            renders: list[dict[str, object]] = []
+
+            def render_json(self, compose_text, env, *, project_directory=None):
+                rendered = super().render_json(
+                    compose_text,
+                    env,
+                    project_directory=project_directory,
+                )
+                type(self).renders.append(rendered)
+                return rendered
+
+        RecordingComposeRenderer.renders = []
+
         class ComposeApplication(RuntimeApplication):
             last_adapter: FakeActionAdapter | None = None
 
@@ -442,7 +463,7 @@ class RuntimeReleaseIntegrationTests(unittest.TestCase):
                     registry_root,
                     environment,
                     version_root,
-                    renderer=SubprocessComposeRenderer(executable=compose_executable),
+                    renderer=RecordingComposeRenderer(executable=compose_executable),
                     adapter=adapter,
                 )
 
@@ -470,7 +491,24 @@ class RuntimeReleaseIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(imported["status"], "IMPORTED")
         store = CurrentConfigStore(registry, environment="synthetic")
-        store.bootstrap(store.read_revision("r1"))
+        r1 = store.read_revision("r1")
+        generated_env = render_env(r1, capability_resolver=Resolver(value=True))
+        output_env.write_bytes(generated_env.encode("utf-8"))
+        output_env.chmod(0o600)
+        store.bootstrap(r1)
+        self.assertEqual(r1.values["API_IMAGE"], "remote-ops/api:v2.0.0-rc.1")
+        self.assertEqual(r1.values["GATEWAY_IMAGE"], "remote-ops/gateway:v2.0.0-rc.1")
+        self.assertEqual(r1.values["FRONTEND_IMAGE"], "remote-ops/frontend:v2.0.0-rc.1")
+        self.assertEqual(r1.values["FE012_21_IMAGE_REVISION"], "a" * 40)
+        self.assertEqual(
+            r1.values["GUACAMOLE_EXTENSION_JAR_HOST_PATH"],
+            str(output / "extensions" / "remote-ops-guacamole.jar"),
+        )
+        self.assertEqual(
+            r1.values["GUACAMOLE_EXTENSION_JAR_SHA256"],
+            result.version_record["jar"]["sha256"],
+        )
+        self.assertEqual(r1.values["OFFLINE_IMAGE_DIR"], str(output / "offline-images"))
         owner_payload = {
             "key": "APP_PROXMOX_BACKGROUND_REFRESH_ENABLED",
             "value": True,
@@ -514,7 +552,26 @@ class RuntimeReleaseIntegrationTests(unittest.TestCase):
         self.assertNotIn("disable", ComposeApplication.last_adapter.calls)
         self.assertNotIn("enable", ComposeApplication.last_adapter.calls)
         self.assertNotIn("observe", ComposeApplication.last_adapter.calls)
-        self.assertEqual(ComposeApplication.last_adapter.service_argv[-1], "api")
+        self.assertGreaterEqual(len(RecordingComposeRenderer.renders), 2)
+        before = RecordingComposeRenderer.renders[0].get("services", {})
+        after = RecordingComposeRenderer.renders[1].get("services", {})
+        self.assertIsInstance(before, dict)
+        self.assertIsInstance(after, dict)
+        expected_services = {
+            name
+            for name in set(before) | set(after)
+            if before.get(name) != after.get(name)
+            and after.get(name, {}).get("restart") != "no"
+        }
+        service_start = ComposeApplication.last_adapter.service_argv.index("--no-deps") + 1
+        actual_services = set(ComposeApplication.last_adapter.service_argv[service_start:])
+        self.assertEqual(actual_services, expected_services)
+        self.assertIn("api", actual_services)
+        self.assertIn("sync-worker", actual_services)
+        self.assertNotIn(
+            "app-migrate", actual_services,
+            "restart=no jobs must remain excluded from service startup",
+        )
 
     def test_cli_reconcile_adopt_restore_and_stale_plan_use_disk_facts(self):
         with TemporaryDirectory() as directory:
@@ -724,6 +781,8 @@ class RuntimeReleaseIntegrationTests(unittest.TestCase):
                 "--output",
                 str(plan_file),
             )
+            plan_payload = json.loads(plan_file.read_text(encoding="utf-8"))
+            self.assertEqual(plan_payload["operation_plan"]["services"], [])
 
             original_atomic_write = application_module.atomic_write
             fault = {"remaining": True}
@@ -746,7 +805,12 @@ class RuntimeReleaseIntegrationTests(unittest.TestCase):
                 )
             self.assertEqual(failed["status"], "UNKNOWN")
             operation_id = str(failed["operation_id"])
-            self.assertIn(b"API_BIND_PORT=8011", (version / ".env").read_bytes())
+            published_values = parse_env(
+                (version / ".env").read_text(encoding="utf-8"),
+                schema=None,
+                allow_unknown=True,
+            )
+            self.assertEqual(published_values["API_BIND_PORT"], "8011")
             self.assertEqual(
                 (version / "docker-compose.yml").read_bytes(), b"services: {}\n"
             )
