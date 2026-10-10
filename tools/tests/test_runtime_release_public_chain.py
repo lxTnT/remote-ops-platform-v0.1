@@ -45,7 +45,7 @@ class PublicProductionChainTests(unittest.TestCase):
         self.renderer = SubprocessComposeRenderer(os.environ['REMOTEOPS_TEST_COMPOSE'])
         self.adapter = FakeActionAdapter(db_enabled=False, env_enabled=False)
         self.app = RuntimeApplication(self.registry, 'synthetic', self.target,
-                                     adapter=self.adapter, renderer=self.renderer)
+                                     adapter=self.adapter)
         values = parse_env(actual_env_text())
         values.update(self.app._material_config_fields(result.version_record, self.target))
         values[CONTROLLED_CAPABILITY_KEY] = 'false'
@@ -61,9 +61,21 @@ class PublicProductionChainTests(unittest.TestCase):
 
     def command(self, *args, expect=0):
         out, err = io.StringIO(), io.StringIO()
+        # Host-runtime is an explicit trusted input. Runtime env, Compose,
+        # revision and current pointer are produced only by the public facade.
+        descriptor = self.app.registry_root / 'host-runtime.json'
+        if self.app.registry_root.exists() and not descriptor.exists():
+            descriptor.write_text(json.dumps({'python': str(Path(sys.executable).resolve()),
+                'path': [str(Path(os.environ['REMOTEOPS_TEST_COMPOSE']).parent), '/usr/local/bin', '/usr/bin']}))
+            descriptor.chmod(0o600)
+        def fresh_application(**kwargs):
+            fail_owner = self.app.owner_controller.fail_publication
+            self.app = RuntimeApplication(**kwargs, adapter=self.adapter)
+            self.app.owner_controller.fail_publication = fail_owner
+            return self.app
         code = main(['--registry-root', str(self.registry), '--environment', 'synthetic',
                      '--version-directory', str(self.target), *args],
-                    application_factory=lambda **kwargs: self.app, stdout=out, stderr=err)
+                    application_factory=fresh_application, stdout=out, stderr=err)
         self.assertEqual(code, expect, out.getvalue() + err.getvalue())
         return json.loads((out.getvalue() or err.getvalue()).strip())
 
@@ -218,7 +230,7 @@ class PublicProductionChainTests(unittest.TestCase):
                         version='v2.0.0-rc.2', source_root=fixture.source_root, change_notes='Next synthetic.\n')
         self.target = new_root
         self.app = RuntimeApplication(self.registry, 'synthetic', new_root,
-                                     adapter=self.adapter, renderer=self.renderer)
+                                     adapter=self.adapter)
         self.command('config', 'import', '--snapshot', str(self.snapshot), '--revision', 'r2')
         self.command('config', 'prepare', '--target-revision', 'r2')
         self.assertEqual(parse_env((new_root / '.env').read_text())[CONTROLLED_CAPABILITY_KEY], 'true')
@@ -232,7 +244,7 @@ class PublicProductionChainTests(unittest.TestCase):
         self.prepare()
         plan = self.root / 'deploy-plan.json'
         self.command('deploy', 'plan', '--target-revision', 'r1', '--services', 'api', '--output', str(plan))
-        with patch.object(self.app.store, 'write_active_selection', side_effect=ReleaseError('PUBLICATION_UNKNOWN')):
+        with patch('runtime_release.config.CurrentConfigStore.write_active_selection', side_effect=ReleaseError('PUBLICATION_UNKNOWN')):
             pending = self.command('deploy', 'apply', '--plan', str(plan))
         self.assertEqual(pending['status'], 'FINALIZATION_PENDING')
         self.assertIsNone(self.app.store.current())

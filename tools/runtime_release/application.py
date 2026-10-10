@@ -1422,7 +1422,9 @@ class RuntimeApplication:
             base.environment,
             base.source,
             actual_values,
-            role_values=self._roles_for_revision(base),
+            role_values=render_role_expectations(self._roles_for_revision(base),
+                base_values=base.values, target_values=actual_values,
+                approved_fields=config_plan.allowed_fields),
             capability_rules=base.capability_rules,
         )
         before = build_compose_render(
@@ -1806,6 +1808,8 @@ class RuntimeApplication:
         receipt_path = (
             self.registry_root / "journal" / plan.operation_id / "effects.json"
         )
+        receipt_path.parent.mkdir(mode=0o700, exist_ok=True)
+        _trusted_directory(receipt_path.parent)
         receipt = {
             "operation_id": plan.operation_id,
             "source_commit": plan.source_commit,

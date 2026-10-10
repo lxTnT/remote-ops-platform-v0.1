@@ -350,6 +350,18 @@ class OwnerControllerTests(unittest.TestCase):
             self.assertEqual(first.status, "FINALIZATION_PENDING")
             counts = (adapter.calls.count("disable"), adapter.calls.count("enable"))
 
+            missing_proof_controller = OwnerController(
+                adapter=adapter,
+                journal_dir=root / "journal",
+                owner_dir=root / "owner",
+                control_lock_factory=control_factory,
+            )
+            with HighMutex(high_path) as high:
+                with self.assertRaisesRegex(
+                    Exception, "CONTROL_SOURCE_VERIFICATION_REQUIRED"
+                ):
+                    missing_proof_controller.resume(operation_id, parent_lock=high)
+
             second_controller = OwnerController(
                 adapter=adapter,
                 journal_dir=root / "journal",

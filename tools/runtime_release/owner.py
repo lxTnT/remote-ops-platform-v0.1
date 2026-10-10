@@ -578,6 +578,7 @@ class OwnerController:
                     if error.code in {
                         "CONTROL_OWNER_EFFECT_DRIFT",
                         "CONTROL_OWNER_IDENTITY_CHANGED",
+                        "CONTROL_SOURCE_VERIFICATION_FAILED",
                     }:
                         context.status = "UNKNOWN"
                         context.phase = "UNKNOWN"
@@ -640,6 +641,7 @@ class OwnerController:
                     if error.code in {
                         "CONTROL_OWNER_EFFECT_DRIFT",
                         "CONTROL_OWNER_IDENTITY_CHANGED",
+                        "CONTROL_SOURCE_VERIFICATION_FAILED",
                     }:
                         context.status = "UNKNOWN"
                         context.phase = "UNKNOWN"
