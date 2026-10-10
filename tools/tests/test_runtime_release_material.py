@@ -346,6 +346,12 @@ class MaterialTests(unittest.TestCase):
                 source_root=self.source_root,
                 change_notes="consumer chain\n",
             )
+        # The material phase owns the immutable template.  FE012-21 consumes
+        # the runtime configuration produced by the later config phase; this
+        # test supplies a complete synthetic runtime input at that boundary.
+        (output / "docker-compose.yml").write_bytes(
+            (output / "templates" / "docker-compose.yml").read_bytes()
+        )
         jar_hash = json.loads((self.native / "result.json").read_text())[
             "artifacts"
         ][1]["sha256"]

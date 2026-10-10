@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -87,13 +88,19 @@ class LegacyFactoryTests(unittest.TestCase):
         source = SourceIdentity(
             str(package), LEGACY_SOURCE_COMMIT, hashlib.sha256(manifest).hexdigest()
         )
+        roles = role_snapshots(actual=True)
+        for role in ('api', 'sync-worker', 'revoke-worker', 'proxmox-refresh-worker'):
+            roles[role] = replace(roles[role], image=actual_values()['API_IMAGE'])
+        for role in ('gateway', 'gateway-worker'):
+            roles[role] = replace(roles[role], image=actual_values()['GATEWAY_IMAGE'])
+        roles['frontend'] = replace(roles['frontend'], image=actual_values()['FRONTEND_IMAGE'])
         initial = ConfigRevision.from_draft(
             "r0",
             import_actual(
                 actual_values(),
                 environment="synthetic",
                 source=source,
-                role_values=role_snapshots(),
+                role_values=roles,
             ),
         )
         store = CurrentConfigStore(registry, environment="synthetic")
@@ -158,7 +165,7 @@ class LegacyFactoryTests(unittest.TestCase):
                 "environment": "synthetic",
                 "source": source.to_mapping(),
                 "values": actual_values(),
-                "role_values": {k: v.to_mapping() for k, v in role_snapshots().items()},
+                "role_values": {k: v.to_mapping() for k, v in roles.items()},
             },
         )
         app.config_import(snapshot=snapshot, revision="r1")

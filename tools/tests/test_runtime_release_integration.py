@@ -58,7 +58,7 @@ class FakeRenderer:
         *,
         project_directory: str | None = None,
     ) -> dict[str, object]:
-        del compose_text, project_directory
+        del compose_text
         services: dict[str, object] = {}
         secrets = {}
         for role, snapshot in _integration_roles().items():
@@ -72,12 +72,18 @@ class FakeRenderer:
                 'volumes': [item.to_mapping() for item in snapshot.volumes]}
             if snapshot.image:
                 service['image'] = snapshot.image
+            for volume in service['volumes']:
+                if volume.get('type') == 'bind' and project_directory and not os.path.isabs(volume['source']):
+                    volume['source'] = os.path.normpath(os.path.join(project_directory, volume['source']))
             if snapshot.secret_refs:
                 service["secrets"] = [
                     {'source': item.compose_name, 'target': item.target} for item in snapshot.secret_refs
                 ]
                 for item in snapshot.secret_refs:
-                    secrets[item.compose_name] = {'file': env[item.source_key]}
+                    source = env[item.source_key]
+                    if project_directory and not os.path.isabs(source):
+                        source = os.path.join(project_directory, source)
+                    secrets[item.compose_name] = {'file': source}
             if snapshot.bind_refs and not snapshot.volumes:
                 service["volumes"] = list(snapshot.bind_refs)
             services[role] = service

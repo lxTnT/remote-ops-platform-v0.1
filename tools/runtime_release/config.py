@@ -606,6 +606,213 @@ DATABASE_INFRASTRUCTURE_LOCAL_KEYS = frozenset(
     }
 )
 
+# Complete role environment keys copied from the fixed P2-003 Compose
+# service declarations.  Interpolated values are sourced from DEFAULT_SCHEMA
+# (or the resolver for the controlled capability); literal and secret-file
+# paths are role-local facts and remain in the RoleSnapshot.  Keeping this
+# per-role allowlist preserves the actual environment while rejecting a
+# producer key that is not expressed by the fixed template/consumer set.
+ROLE_ENVIRONMENT_KEYS = {
+    "app-mysql": DATABASE_INFRASTRUCTURE_LOCAL_KEYS,
+    "api": frozenset(
+        {
+            "APP_API_TLS_CERT_FILE",
+            "APP_API_TLS_KEY_FILE",
+            "APP_BROWSER_TRANSPORT_MODE",
+            "APP_CORS_ORIGINS",
+            "APP_DATABASE_HOST",
+            "APP_DATABASE_NAME",
+            "APP_DATABASE_PORT",
+            "APP_DATABASE_USER",
+            "APP_ENVIRONMENT",
+            "APP_FEISHU_OAUTH_ENABLED",
+            "APP_FILE_TRANSFER_DIRECTORY_GID",
+            "APP_FILE_TRANSFER_DIRECTORY_ROOT",
+            "APP_FILE_TRANSFER_ENABLED",
+            "APP_FILE_TRANSFER_HOST_MIN_FREE_BYTES",
+            "APP_FILE_TRANSFER_OUTBOX_LEASE_SECONDS",
+            "APP_FILE_TRANSFER_OUTBOX_MAX_ATTEMPTS",
+            "APP_FILE_TRANSFER_OUTBOX_RETRY_SECONDS",
+            "APP_FILE_TRANSFER_RELEASE_WAIT_SECONDS",
+            "APP_FILE_TRANSFER_VOLUME_LIMIT_RATIO",
+            "APP_GUACAMOLE_DISCONNECT_ALERT_SECONDS",
+            "APP_GUACAMOLE_GATEWAY_CA_CERT_FILE",
+            "APP_GUACAMOLE_GATEWAY_URL",
+            "APP_LOCAL_PASSWORD_ENABLED",
+            "APP_LOG_LEVEL",
+            "APP_P2_003E_ACCEPTANCE_GATE_TTL_SECONDS",
+            "APP_P2_003E_ACCEPTANCE_UI_ENABLED",
+            "APP_PROXMOX_API_BASE_URL",
+            "APP_PROXMOX_CA_CERT_FILE",
+            "APP_PROXMOX_REFRESH_BUDGET_SECONDS",
+            "APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS",
+            "APP_PROXMOX_TIMEOUT_SECONDS",
+            "EVENT_CONTRACT_VERSION",
+            "FE012_21_EVENT_CAPABILITIES",
+            "FE012_21_EVENT_CONTRACT_VERSION",
+        }
+    ),
+    "frontend": frozenset(),
+    "sync-worker": frozenset(
+        {
+            "APP_BROWSER_TRANSPORT_MODE",
+            "APP_CORS_ORIGINS",
+            "APP_DATABASE_HOST",
+            "APP_DATABASE_NAME",
+            "APP_DATABASE_PORT",
+            "APP_DATABASE_USER",
+            "APP_ENVIRONMENT",
+            "APP_FEISHU_API_BASE_URL",
+            "APP_FEISHU_APP_ID",
+            "APP_FEISHU_APP_SECRET_FILE",
+            "APP_FEISHU_BASE_APP_TOKEN_FILE",
+            "APP_FEISHU_BASE_FIELD_MAPPING",
+            "APP_FEISHU_BASE_TABLE_ID",
+            "APP_FEISHU_BASE_VIEW_ID",
+            "APP_FEISHU_SYNC_INTERVAL_SECONDS",
+            "APP_FEISHU_SYNC_MAX_RETRIES",
+            "APP_FEISHU_SYNC_PAGE_SIZE",
+            "APP_FEISHU_SYNC_TIMEOUT_SECONDS",
+            "EVENT_CONTRACT_VERSION",
+            "FE012_21_EVENT_CAPABILITIES",
+            "FE012_21_EVENT_CONTRACT_VERSION",
+        }
+    ),
+    "revoke-worker": frozenset(
+        {
+            "APP_BROWSER_TRANSPORT_MODE",
+            "APP_CORS_ORIGINS",
+            "APP_DATABASE_HOST",
+            "APP_DATABASE_NAME",
+            "APP_DATABASE_PORT",
+            "APP_DATABASE_USER",
+            "APP_ENVIRONMENT",
+            "APP_FILE_TRANSFER_DIRECTORY_GID",
+            "APP_FILE_TRANSFER_DIRECTORY_ROOT",
+            "APP_FILE_TRANSFER_ENABLED",
+            "APP_FILE_TRANSFER_HOST_MIN_FREE_BYTES",
+            "APP_FILE_TRANSFER_OUTBOX_LEASE_SECONDS",
+            "APP_FILE_TRANSFER_OUTBOX_MAX_ATTEMPTS",
+            "APP_FILE_TRANSFER_OUTBOX_RETRY_SECONDS",
+            "APP_FILE_TRANSFER_RELEASE_WAIT_SECONDS",
+            "APP_FILE_TRANSFER_VOLUME_LIMIT_RATIO",
+            "APP_GUACAMOLE_DISCONNECT_ALERT_SECONDS",
+            "APP_GUACAMOLE_GATEWAY_CA_CERT_FILE",
+            "APP_GUACAMOLE_GATEWAY_URL",
+            "APP_GUACAMOLE_REVOKE_LEASE_SECONDS",
+            "APP_GUACAMOLE_REVOKE_MAX_ATTEMPTS",
+            "APP_GUACAMOLE_REVOKE_RETRY_SECONDS",
+            "APP_PROXMOX_API_BASE_URL",
+            "APP_PROXMOX_CA_CERT_FILE",
+            "APP_PROXMOX_REFRESH_BUDGET_SECONDS",
+            "APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS",
+            "APP_PROXMOX_TIMEOUT_SECONDS",
+            "APP_WORKSPACE_DISCONNECT_GRACE_SECONDS",
+            "APP_WORKSPACE_EXPIRY_SCAN_BATCH_SIZE",
+            "APP_WORKSPACE_EXPIRY_SCAN_INTERVAL_SECONDS",
+            "APP_WORKSPACE_RELEASE_FINALIZE_BATCH_SIZE",
+            "EVENT_CONTRACT_VERSION",
+            "FE012_21_EVENT_CAPABILITIES",
+            "FE012_21_EVENT_CONTRACT_VERSION",
+        }
+    ),
+    "proxmox-refresh-worker": frozenset(
+        {
+            "APP_DATABASE_HOST",
+            "APP_DATABASE_NAME",
+            "APP_DATABASE_PORT",
+            "APP_DATABASE_USER",
+            "APP_PROXMOX_API_BASE_URL",
+            "APP_PROXMOX_BACKGROUND_REFRESH_BACKOFF_BASE_SECONDS",
+            "APP_PROXMOX_BACKGROUND_REFRESH_BACKOFF_MAX_SECONDS",
+            "APP_PROXMOX_BACKGROUND_REFRESH_BATCH_SIZE",
+            "APP_PROXMOX_BACKGROUND_REFRESH_CLAIM_LEASE_SECONDS",
+            "APP_PROXMOX_BACKGROUND_REFRESH_CONCURRENCY",
+            CONTROLLED_CAPABILITY_KEY,
+            "APP_PROXMOX_BACKGROUND_REFRESH_FAILURE_JITTER_RATIO",
+            "APP_PROXMOX_BACKGROUND_REFRESH_INTERVAL_SECONDS",
+            "APP_PROXMOX_BACKGROUND_REFRESH_LEAD_SECONDS",
+            "APP_PROXMOX_BACKGROUND_REFRESH_MIN_START_GAP_SECONDS",
+            "APP_PROXMOX_BACKGROUND_REFRESH_REQUEST_TIMEOUT_SECONDS",
+            "APP_PROXMOX_BACKGROUND_REFRESH_ROUND_BUDGET_SECONDS",
+            "APP_PROXMOX_BACKGROUND_REFRESH_SUCCESS_JITTER_SECONDS",
+            "APP_PROXMOX_BACKGROUND_REFRESH_TARGET_SECONDS",
+            "APP_PROXMOX_CA_CERT_FILE",
+            "APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS",
+            "EVENT_CONTRACT_VERSION",
+            "FE012_21_EVENT_CAPABILITIES",
+            "FE012_21_EVENT_CONTRACT_VERSION",
+        }
+    ),
+    "gateway-db": DATABASE_INFRASTRUCTURE_LOCAL_KEYS,
+    "gateway": frozenset(
+        {
+            "EVENT_CONTRACT_VERSION",
+            "FE012_21_EVENT_CAPABILITIES",
+            "FE012_21_EVENT_CONTRACT_VERSION",
+            "GATEWAY_API_BASE_URL",
+            "GATEWAY_BROWSER_ALLOWED_ORIGINS",
+            "GATEWAY_BROWSER_SESSION_REAP_GRACE_SECONDS",
+            "GATEWAY_BROWSER_SESSION_REAP_INTERVAL_SECONDS",
+            "GATEWAY_BROWSER_TICKET_TTL_SECONDS",
+            "GATEWAY_BROWSER_TRANSPORT_MODE",
+            "GATEWAY_DATABASE_HOST",
+            "GATEWAY_DATABASE_NAME",
+            "GATEWAY_DATABASE_PORT",
+            "GATEWAY_DATABASE_USER",
+            "GATEWAY_ENVIRONMENT",
+            "GATEWAY_GUACAMOLE_BROWSER_ORIGIN",
+            "GATEWAY_HANDOFF_ALLOWED_PATHS",
+            "GATEWAY_LAUNCH_TTL_SECONDS",
+            "GATEWAY_LOG_LEVEL",
+            "GATEWAY_TLS_CERT_FILE",
+            "GATEWAY_TLS_KEY_FILE",
+        }
+    ),
+    "gateway-worker": frozenset(
+        {
+            "EVENT_CONTRACT_VERSION",
+            "FE012_21_EVENT_CAPABILITIES",
+            "FE012_21_EVENT_CONTRACT_VERSION",
+            "GATEWAY_API_BASE_URL",
+            "GATEWAY_BROWSER_ALLOWED_ORIGINS",
+            "GATEWAY_BROWSER_SESSION_REAP_GRACE_SECONDS",
+            "GATEWAY_BROWSER_SESSION_REAP_INTERVAL_SECONDS",
+            "GATEWAY_BROWSER_TICKET_TTL_SECONDS",
+            "GATEWAY_BROWSER_TRANSPORT_MODE",
+            "GATEWAY_DATABASE_HOST",
+            "GATEWAY_DATABASE_NAME",
+            "GATEWAY_DATABASE_PORT",
+            "GATEWAY_DATABASE_USER",
+            "GATEWAY_ENVIRONMENT",
+            "GATEWAY_GUACAMOLE_BROWSER_ORIGIN",
+            "GATEWAY_HANDOFF_ALLOWED_PATHS",
+            "GATEWAY_LAUNCH_TTL_SECONDS",
+        }
+    ),
+    "guac-db": DATABASE_INFRASTRUCTURE_LOCAL_KEYS,
+    "guacd": frozenset({"LOG_LEVEL"}),
+    "guacamole": frozenset(
+        {
+            "GUACD_HOSTNAME",
+            "MYSQL_DATABASE",
+            "MYSQL_HOSTNAME",
+            "MYSQL_PASSWORD_FILE",
+            "MYSQL_USERNAME",
+            "REMOTE_OPS_CONNECTION_CATALOG_FILE",
+            "REMOTE_OPS_EXTENSION_KEY_FILE",
+            "REMOTE_OPS_GATEWAY_CA_FILE",
+            "REMOTE_OPS_GATEWAY_URL",
+            "REMOTE_OPS_SESSION_COOKIE_NAME",
+            "REMOTE_OPS_SESSION_STATUS_POLL_MILLIS",
+            "REMOTE_OPS_TICKET_COOKIE_NAME",
+            "REMOTE_OPS_TRANSFER_GID",
+            "REMOTE_OPS_TRANSFER_STATUS_POLL_MILLIS",
+            "WEBAPP_CONTEXT",
+        }
+    ),
+}
+
 
 def map_database_clients(values: Mapping[str, Any]) -> tuple[DatabaseClient, ...]:
     normalized = DEFAULT_SCHEMA.normalize(values, allow_unknown=True)
@@ -732,7 +939,7 @@ def validate_role_database_snapshot(
         raw = snapshot.environment
         if role in DATABASE_INFRASTRUCTURE_ROLES:
             database_key, user_key = DATABASE_INFRASTRUCTURE_ROLES[role]
-            unknown = set(raw) - DATABASE_INFRASTRUCTURE_LOCAL_KEYS - set(schema.fields)
+            unknown = set(raw) - ROLE_ENVIRONMENT_KEYS[role]
             if unknown:
                 raise _error("CONFIG_UNKNOWN_ROLE_KEY")
             expected_name = normalized.get(database_key)
@@ -743,7 +950,7 @@ def validate_role_database_snapshot(
                 raise _error("CONFIG_DATABASE_MAPPING_MISMATCH")
             continue
         if role in NON_DATABASE_RUNTIME_ROLE_KEYS:
-            unknown = set(raw) - NON_DATABASE_RUNTIME_ROLE_KEYS[role] - set(schema.fields)
+            unknown = set(raw) - ROLE_ENVIRONMENT_KEYS[role]
             if unknown:
                 raise _error("CONFIG_UNKNOWN_ROLE_KEY")
             continue
@@ -769,7 +976,12 @@ def validate_role_database_snapshot(
             port_keys, expected_port = (), "3306"
         else:
             raise _error("CONFIG_ROLE_UNKNOWN")
-        unknown = set(raw) - ROLE_LOCAL_DATABASE_KEYS - set(schema.fields)
+        role_keys = ROLE_ENVIRONMENT_KEYS.get(role)
+        unknown = (
+            set(raw) - role_keys
+            if role_keys is not None
+            else set(raw) - ROLE_LOCAL_DATABASE_KEYS - set(schema.fields)
+        )
         if unknown:
             raise _error("CONFIG_UNKNOWN_ROLE_KEY")
         actual = dict(raw)
@@ -1003,7 +1215,30 @@ class VolumeReference:
         parts = value.split(":")
         if len(parts) < 2:
             raise _error("ROLE_VOLUME_INVALID")
-        return cls(parts[0], parts[1], len(parts) > 2 and parts[2] == "ro")
+        if (
+            len(parts) >= 3
+            and len(parts[0]) == 1
+            and parts[0].isalpha()
+            and parts[1].startswith(("/", "\\"))
+        ):
+            source = f"{parts[0]}:{parts[1]}"
+            target = parts[2]
+            mode = parts[3] if len(parts) > 3 else "rw"
+        else:
+            source = parts[0]
+            target = parts[1]
+            mode = parts[2] if len(parts) > 2 else "rw"
+        source_is_path = (
+            os.path.isabs(source)
+            or source.startswith(("./", "../", ".\\", "..\\", "/", "\\"))
+            or bool(re.match(r"^[A-Za-z]:[\\/]", source))
+        )
+        return cls(
+            source,
+            target,
+            mode == "ro",
+            "bind" if source_is_path else "volume",
+        )
 
     def to_mapping(self) -> dict[str, Any]:
         return {
@@ -1650,6 +1885,35 @@ def _bind_reference_matches(
     return False
 
 
+def _volume_reference_matches(
+    expected: VolumeReference,
+    actual: VolumeReference,
+    *,
+    project_directory: str | None,
+) -> bool:
+    """Compare the typed volume tuple without losing Compose path semantics."""
+    if (
+        expected.type != actual.type
+        or expected.target != actual.target
+        or expected.read_only != actual.read_only
+    ):
+        return False
+    if expected.type == "bind":
+        if project_directory is None and not os.path.isabs(expected.source):
+            return False
+        expected_source = (
+            expected.source
+            if os.path.isabs(expected.source)
+            else os.path.join(project_directory or "", expected.source)
+        )
+        return os.path.normpath(expected_source) == os.path.normpath(actual.source)
+    if expected.type == "volume":
+        return actual.source == expected.source or actual.source.endswith(
+            "_" + expected.source
+        )
+    return expected.source == actual.source
+
+
 def _validate_role_render_projection(
     compose_json: Mapping[str, Any],
     role_values: Mapping[str, RoleSnapshot],
@@ -1747,6 +2011,29 @@ def _validate_role_render_projection(
                 actual_attributes.get(key) != value
                 for key, value in expected_network.attributes.items()
             ):
+                raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+        raw_volumes = service.get("volumes", [])
+        if not isinstance(raw_volumes, list):
+            raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+        try:
+            actual_volumes = tuple(
+                VolumeReference.from_value(item) for item in raw_volumes
+            )
+        except ReleaseError as exc:
+            raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED") from exc
+        if len(actual_volumes) != len(snapshot.volumes):
+            raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+        unmatched = list(actual_volumes)
+        for expected_volume in snapshot.volumes:
+            for index, actual_volume in enumerate(unmatched):
+                if _volume_reference_matches(
+                    expected_volume,
+                    actual_volume,
+                    project_directory=project_directory,
+                ):
+                    del unmatched[index]
+                    break
+            else:
                 raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
         client = snapshot.database_client
         if client is not None:

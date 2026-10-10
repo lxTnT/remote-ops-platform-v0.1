@@ -271,6 +271,32 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ReleaseError, "CONFIG_UNKNOWN_KEY"):
             parse_env("NO_SUCH_KEY=value\n", schema=DEFAULT_SCHEMA)
 
+    def test_volume_string_inference_preserves_bind_and_named_volume_types(self) -> None:
+        self.assertEqual(
+            VolumeReference.from_value(
+                "./scripts/guacamole-entrypoint.sh:/run/entrypoint.sh:ro"
+            ).type,
+            "bind",
+        )
+        self.assertEqual(
+            VolumeReference.from_value(
+                "../../extensions/remote-ops-guacamole.jar:/etc/guacamole/extensions/remote-ops-guacamole.jar:ro"
+            ).type,
+            "bind",
+        )
+        self.assertEqual(
+            VolumeReference.from_value(
+                r"C:\\releases\\v2\\entrypoint.sh:/run/entrypoint.sh:ro"
+            ).type,
+            "bind",
+        )
+        self.assertEqual(
+            VolumeReference.from_value(
+                "guac-transfer:/transfer:rw"
+            ).type,
+            "volume",
+        )
+
     def test_import_maps_seven_application_clients_without_standard_fallback(self) -> None:
         with self.assertRaisesRegex(ReleaseError, "CONFIG_ROLE_SNAPSHOT_MISSING"):
             import_actual(actual_env_text(), environment="synthetic", source=SOURCE, role_values={})
@@ -322,6 +348,23 @@ class ConfigTests(unittest.TestCase):
         del missing["APP_MYSQL_DATABASE"]
         with self.assertRaisesRegex(ReleaseError, "CONFIG_DATABASE_MAPPING_INCOMPLETE"):
             map_database_clients(missing)
+
+    def test_complete_role_environment_allowlist_rejects_unexpressed_key(self) -> None:
+        roles = role_snapshots()
+        roles["api"] = replace(
+            roles["api"],
+            environment={
+                **roles["api"].environment,
+                "UNDECLARED_ROLE_ENVIRONMENT": "value",
+            },
+        )
+        with self.assertRaisesRegex(ReleaseError, "CONFIG_UNKNOWN_ROLE_KEY"):
+            import_actual(
+                actual_env_text(),
+                environment="synthetic",
+                source=SOURCE,
+                role_values=roles,
+            )
 
     def test_controlled_capability_uses_validated_resolver(self) -> None:
         draft = import_actual(
@@ -514,6 +557,15 @@ class ConfigTests(unittest.TestCase):
             capability_resolver=Resolver(value=False),
         )
         self.assertEqual(result.role_values["api"].database_client.database, "app_actual")
+        services["api"]["volumes"][0]["type"] = "bind"
+        with self.assertRaisesRegex(ReleaseError, "CONFIG_ROLE_REFERENCE_UNEXPRESSED"):
+            build_compose_render(
+                "services: {}\n",
+                draft,
+                renderer=FakeComposeAdapter(rendered),
+                capability_resolver=Resolver(value=False),
+            )
+        services["api"]["volumes"][0]["type"] = "volume"
         controlled_roles = dict(draft.role_values)
         controlled_roles["proxmox-refresh-worker"] = replace(
             controlled_roles["proxmox-refresh-worker"],

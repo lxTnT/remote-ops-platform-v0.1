@@ -62,6 +62,7 @@ from .owner import (
     OwnedCapabilitySnapshot,
     OwnerController,
     OwnerResult,
+    SourceVerification,
     load_owned_snapshot,
 )
 
@@ -377,6 +378,7 @@ class RuntimeApplication:
             environment=self.environment,
             project=project,
             control_lock_factory=lambda held: held.control(self.engine.control_lock_path),
+            source_verifier=self._verify_owner_source,
         )
         self.engine = OperationEngine(
             root=self.version_root,
@@ -1728,6 +1730,7 @@ class RuntimeApplication:
             env_path=env_path,
             environment=self.environment,
             project=self.engine.project,
+            source_manifest_sha256=sha256(read_ordinary(Path(snapshot.version_root) / 'MANIFEST-SHA256.txt')),
         )
 
     def _publish_completion(self, plan: OperationPlan) -> ActionOutcome:
@@ -1867,6 +1870,24 @@ class RuntimeApplication:
         self._validate_target_layout(revision, root)
         return {'version_root': str(root), 'source_commit': revision.source.source_commit,
                 'config_revision': current.revision, 'revision_fingerprint': revision.fingerprint}
+
+    def _verify_owner_source(self, state: CapabilityState) -> SourceVerification:
+        root = _trusted_directory(Path(state.version_root))
+        current = self.store.current()
+        if current is None or current.revision != state.config_revision:
+            _fail('CONTROL_OWNER_IDENTITY_CHANGED')
+        revision = self.store.read_revision(current.revision)
+        if self._complete_material_required:
+            if (revision.source.version_root != state.version_root
+                    or revision.source.source_commit != state.source_commit):
+                _fail('CONTROL_OWNER_IDENTITY_CHANGED')
+        legacy = self._control_legacy_layout
+        if legacy is not None and Path(legacy.root) == root:
+            layout = resolve_layout(root, allow_legacy=True, expected_source=state.source_commit)
+        else:
+            layout = self.material_verifier(root, expected_source=state.source_commit).layout
+        return SourceVerification(version_root=str(root), source_commit=layout.source_commit,
+                                  manifest_sha256=sha256(read_ordinary(root / 'MANIFEST-SHA256.txt')))
 
     def _roles_for_revision(self, revision: ConfigRevision) -> Mapping[str, RoleSnapshot]:
         """Use a completed approved projection without rewriting its input revision."""

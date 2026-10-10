@@ -142,6 +142,20 @@ def _read_file(path: Path) -> tuple[bytes, os.stat_result]:
     return raw, after
 
 
+def _file_identity(metadata: os.stat_result) -> tuple[int, ...]:
+    """Return the target identity pinned across metadata-only resume."""
+    return (
+        metadata.st_dev,
+        metadata.st_ino,
+        metadata.st_nlink,
+        metadata.st_size,
+        metadata.st_mtime_ns,
+        metadata.st_uid,
+        metadata.st_gid,
+        stat.S_IMODE(metadata.st_mode),
+    )
+
+
 def _atomic_file_write(
     path: Path, raw: bytes, source: os.stat_result, *, expected: bytes
 ) -> None:
@@ -247,6 +261,7 @@ class CapabilityState:
     current_sha256: str = ""
     environment: str = ""
     project: str = ""
+    source_manifest_sha256: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.baseline, OwnedCapabilitySnapshot):
@@ -264,6 +279,15 @@ class ControlObservation:
     worker_state: str | None
     admission: bool | None
     inflight: bool | None = False
+
+
+@dataclass(frozen=True)
+class SourceVerification:
+    """Read-only proof of the selected runtime source material."""
+
+    version_root: str
+    source_commit: str
+    manifest_sha256: str
 
 
 @dataclass(frozen=True)
@@ -290,6 +314,12 @@ class ControlLockFactory(Protocol):
     """Acquire the original control lock for the narrow file-recovery step."""
 
     def __call__(self, parent_lock: HeldLock) -> AbstractContextManager[HeldLock]: ...
+
+
+class SourceVerifier(Protocol):
+    """Verify source bytes without invoking the control adapter or root action."""
+
+    def __call__(self, state: CapabilityState) -> SourceVerification: ...
 
 
 def _observation(value: ControlObservation | Mapping[str, Any]) -> ControlObservation:
@@ -406,11 +436,14 @@ class _OperationContext:
     before_mode: int | None = None
     before_uid: int | None = None
     before_gid: int | None = None
+    before_identity: tuple[int, ...] | None = None
     target_mode: int | None = None
     target_uid: int | None = None
     target_gid: int | None = None
+    target_identity: tuple[int, ...] | None = None
     environment: str = ""
     project: str = ""
+    source_manifest_sha256: str = ""
     disable_done: bool = False
     env_restored: bool = False
     enable_done: bool = False
@@ -437,6 +470,7 @@ class OwnerController:
         environment: str | None = None,
         project: str | None = None,
         control_lock_factory: ControlLockFactory | None = None,
+        source_verifier: SourceVerifier | None = None,
     ):
         self.adapter = adapter
         self.journal_dir = Path(journal_dir)
@@ -447,6 +481,7 @@ class OwnerController:
         self.environment = environment or ""
         self.project = project or ""
         self.control_lock_factory = control_lock_factory
+        self.source_verifier = source_verifier
 
     def load_snapshot(self, path: str | os.PathLike[str]) -> OwnedCapabilitySnapshot:
         return self.snapshot_loader(path)
@@ -634,8 +669,11 @@ class OwnerController:
         payload = dict(value)
         environment = payload.get("environment", "")
         project = payload.get("project", "")
+        source_manifest_sha256 = payload.get("source_manifest_sha256", "")
         if type(environment) is not str or type(project) is not str:
             _raise("CONTROL_PARENT_JOURNAL_INVALID", "operation identity is invalid")
+        if type(source_manifest_sha256) is not str:
+            _raise("CONTROL_OWNER_IDENTITY_CHANGED", "source manifest identity is invalid")
         inflight = payload.get("inflight", False)
         if type(inflight) is not bool:
             _raise("CONTROL_STATE_UNKNOWN", "inflight state is not boolean")
@@ -652,6 +690,7 @@ class OwnerController:
             env_path=Path(payload["env_path"]) if payload.get("env_path") else None,
             environment=environment,
             project=project,
+            source_manifest_sha256=source_manifest_sha256,
         )
 
     @staticmethod
@@ -720,6 +759,7 @@ class OwnerController:
         before_mode: int | None = None
         before_uid: int | None = None
         before_gid: int | None = None
+        before_identity: tuple[int, ...] | None = None
         if state.env_path is not None:
             if not state.env_path.is_absolute():
                 _raise("CONTROL_ENV_CHANGED", "controlled environment path is not absolute")
@@ -729,10 +769,15 @@ class OwnerController:
             before_mode = stat.S_IMODE(metadata.st_mode)
             before_uid = metadata.st_uid
             before_gid = metadata.st_gid
+            before_identity = _file_identity(metadata)
         effective_environment = environment or state.environment or self.environment
         effective_project = project or state.project or self.project
         if type(effective_environment) is not str or type(effective_project) is not str:
             _raise("CONTROL_PARENT_JOURNAL_INVALID", "operation identity is invalid")
+        if state.source_manifest_sha256 and not re.fullmatch(
+            r"[0-9a-f]{64}", state.source_manifest_sha256
+        ):
+            _raise("CONTROL_OWNER_IDENTITY_CHANGED", "source manifest identity is invalid")
         if parent_lock is not None and (
             not effective_environment or not effective_project
         ):
@@ -761,11 +806,13 @@ class OwnerController:
             before_mode=before_mode,
             before_uid=before_uid,
             before_gid=before_gid,
+            before_identity=before_identity,
             target_mode=before_mode,
             target_uid=before_uid,
             target_gid=before_gid,
             environment=effective_environment,
             project=effective_project,
+            source_manifest_sha256=state.source_manifest_sha256,
             high_lock_path=str(
                 parent_lock.path
                 if parent_lock is not None
@@ -971,6 +1018,13 @@ class OwnerController:
                 _atomic_file_write(
                     context.state.env_path, target, info, expected=actual
                 )
+                published, target_info = _read_file(context.state.env_path)
+                if published != target:
+                    _raise("CONTROL_INPUT_CHANGED", "published owner bytes changed")
+                context.target_mode = stat.S_IMODE(target_info.st_mode)
+                context.target_uid = target_info.st_uid
+                context.target_gid = target_info.st_gid
+                context.target_identity = _file_identity(target_info)
             if context.state.env_path is None:
                 try:
                     self.adapter.set_env_bytes(target)
@@ -1092,6 +1146,46 @@ class OwnerController:
     ) -> None:
         """Recheck durable owner inputs while the caller holds the low lock."""
         try:
+            if self.adapter.child_acquires_control_lock:
+                if context.target_identity is None:
+                    _raise(
+                        "CONTROL_OWNER_IDENTITY_CHANGED",
+                        "target file identity is not persisted",
+                    )
+                verifier = self.source_verifier
+                if verifier is None or not context.source_manifest_sha256:
+                    _raise(
+                        "CONTROL_SOURCE_VERIFICATION_REQUIRED",
+                        "source material proof is required for owner resume",
+                    )
+                verification = verifier(context.state)
+                if not isinstance(verification, SourceVerification):
+                    _raise(
+                        "CONTROL_SOURCE_VERIFICATION_FAILED",
+                        "source verifier returned an invalid proof",
+                    )
+                if (
+                    type(verification.version_root) is not str
+                    or type(verification.source_commit) is not str
+                    or type(verification.manifest_sha256) is not str
+                    or not verification.version_root
+                    or not re.fullmatch(r"[0-9a-f]{40}", verification.source_commit)
+                    or not re.fullmatch(r"[0-9a-f]{64}", verification.manifest_sha256)
+                ):
+                    _raise(
+                        "CONTROL_SOURCE_VERIFICATION_FAILED",
+                        "source verifier returned an invalid identity",
+                    )
+                if (
+                    Path(verification.version_root).resolve()
+                    != Path(context.state.version_root).resolve()
+                    or verification.source_commit != context.state.source_commit
+                    or verification.manifest_sha256 != context.source_manifest_sha256
+                ):
+                    _raise(
+                        "CONTROL_SOURCE_VERIFICATION_FAILED",
+                        "source material identity changed",
+                    )
             if not self._matches_final(context, observed):
                 _raise("CONTROL_OWNER_EFFECT_DRIFT", "owner target facts changed")
             if (
@@ -1136,6 +1230,14 @@ class OwnerController:
             return False
         if actual != context.target_raw or _digest(actual) != context.target_sha256:
             return False
+        current_identity = _file_identity(metadata)
+        if (
+            context.target_identity is not None
+            and current_identity != context.target_identity
+        ):
+            return False
+        if context.target_identity is None:
+            context.target_identity = current_identity
         for expected, actual_value in (
             (context.target_mode, stat.S_IMODE(metadata.st_mode)),
             (context.target_uid, metadata.st_uid),
@@ -1177,6 +1279,7 @@ class OwnerController:
             "revision": context.state.config_revision,
             "environment": context.environment,
             "project": context.project,
+            "source_manifest_sha256": context.source_manifest_sha256,
             "before_sha256": context.before_sha256,
             "target_sha256": context.target_sha256,
             "raw_hex": target_raw.hex(),
@@ -1233,9 +1336,15 @@ class OwnerController:
             "before_mode": context.before_mode,
             "before_uid": context.before_uid,
             "before_gid": context.before_gid,
+            "before_identity": list(context.before_identity)
+            if context.before_identity is not None
+            else None,
             "target_mode": context.target_mode,
             "target_uid": context.target_uid,
             "target_gid": context.target_gid,
+            "target_identity": list(context.target_identity)
+            if context.target_identity is not None
+            else None,
             "admission_before": context.initial.admission,
             "disable_done": context.disable_done,
             "env_restored": context.env_restored,
@@ -1310,7 +1419,13 @@ class OwnerController:
         environment = payload.get("environment", "")
         project = payload.get("project", "")
         high_lock_path = payload.get("high_lock_path")
+        source_manifest_sha256 = payload.get("source_manifest_sha256", "")
         if type(environment) is not str or type(project) is not str:
+            return None
+        if type(source_manifest_sha256) is not str or (
+            source_manifest_sha256
+            and not re.fullmatch(r"[0-9a-f]{64}", source_manifest_sha256)
+        ):
             return None
         if type(high_lock_path) is not str or (
             os.name == "posix" and not Path(high_lock_path).is_absolute()
@@ -1351,6 +1466,21 @@ class OwnerController:
             value = payload.get(name)
             return value if type(value) is int else None
 
+        def optional_identity(name: str) -> tuple[int, ...] | None:
+            value = payload.get(name)
+            if value is None:
+                return None
+            if (
+                not isinstance(value, list)
+                or len(value) != 8
+                or any(type(item) is not int for item in value)
+            ):
+                return None
+            return tuple(value)
+
+        before_identity = optional_identity("before_identity")
+        target_identity = optional_identity("target_identity")
+
         # Resume after an external action or a publication failure is metadata
         # only.  The original target bytes and the operation's before bytes
         # are read from the private journal; current disk bytes are never made
@@ -1389,6 +1519,7 @@ class OwnerController:
             env_path=env_path,
             environment=environment,
             project=project,
+            source_manifest_sha256=source_manifest_sha256,
         )
         initial = ControlObservation(
             env_enabled=None,
@@ -1410,11 +1541,14 @@ class OwnerController:
             before_mode=optional_int("before_mode"),
             before_uid=optional_int("before_uid"),
             before_gid=optional_int("before_gid"),
+            before_identity=before_identity,
             target_mode=optional_int("target_mode"),
             target_uid=optional_int("target_uid"),
             target_gid=optional_int("target_gid"),
+            target_identity=target_identity,
             environment=environment,
             project=project,
+            source_manifest_sha256=source_manifest_sha256,
             disable_receipt=receipt_payload,
             high_lock_path=high_lock_path,
             disable_done=disable_done,
@@ -1504,5 +1638,7 @@ __all__ = [
     "OwnedCapabilitySnapshot",
     "OwnerController",
     "OwnerResult",
+    "SourceVerification",
+    "SourceVerifier",
     "load_owned_snapshot",
 ]

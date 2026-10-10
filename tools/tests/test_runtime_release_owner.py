@@ -22,6 +22,7 @@ from runtime_release.owner import (  # noqa: E402
     FakeControlAdapter,
     OwnedCapabilitySnapshot,
     OwnerController,
+    SourceVerification,
     load_owned_snapshot,
 )
 from runtime_release.locks import HeldLock, HighMutex  # noqa: E402
@@ -250,6 +251,29 @@ class OwnerControllerTests(unittest.TestCase):
             self.assertEqual(resumed.status, "UNKNOWN")
             self.assertFalse((root / "owner" / "current.json").exists())
 
+    @unittest.skipUnless(os.name == "posix", "real file identity gate is POSIX-only")
+    def test_fresh_resume_rejects_same_bytes_on_replaced_target_inode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env_path = root / "env"
+            env_path.write_bytes(_env(False))
+            env_path.chmod(0o600)
+            adapter = FakeControlAdapter(db_enabled=False, env_enabled=False)
+            controller = self._controller(adapter, root)
+            controller.fail_publication = True
+            state = self._state(True, False, False)
+            state.env_path = env_path
+            first = controller.restore(state, final_state="preserve")
+            self.assertEqual(first.status, "FINALIZATION_PENDING")
+
+            replacement = root / "env.replacement"
+            replacement.write_bytes(_env(True))
+            replacement.chmod(0o600)
+            os.replace(replacement, env_path)
+            resumed = self._controller(adapter, root).resume(first.operation_id)
+            self.assertEqual(resumed.status, "UNKNOWN")
+            self.assertFalse((root / "owner" / "current.json").exists())
+
     @unittest.skipUnless(os.name == "posix", "real parent/high-control resume is POSIX-only")
     def test_resume_parent_high_rechecks_under_low_without_observing_under_low(self):
         class ChildAdapter(FakeControlAdapter):
@@ -301,11 +325,18 @@ class OwnerControllerTests(unittest.TestCase):
 
             state = self._state(True, False, False)
             state.env_path = env_path
+            state.source_manifest_sha256 = "b" * 64
+            verification = SourceVerification(
+                version_root=state.version_root,
+                source_commit=state.source_commit,
+                manifest_sha256=state.source_manifest_sha256,
+            )
             first_controller = OwnerController(
                 adapter=adapter,
                 journal_dir=root / "journal",
                 owner_dir=root / "owner",
                 control_lock_factory=control_factory,
+                source_verifier=lambda _state: verification,
             )
             first_controller.fail_publication = True
             with HighMutex(high_path) as high:
@@ -324,6 +355,7 @@ class OwnerControllerTests(unittest.TestCase):
                 journal_dir=root / "journal",
                 owner_dir=root / "owner",
                 control_lock_factory=control_factory,
+                source_verifier=lambda _state: verification,
             )
             with HighMutex(high_path) as high:
                 resumed = second_controller.resume(operation_id, parent_lock=high)
