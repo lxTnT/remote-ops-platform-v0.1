@@ -1,0 +1,252 @@
+import hashlib
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).parents[1]))
+
+from runtime_release.layout import LayoutError, resolve_layout
+from runtime_release.material import ReleaseError, prepare_release, verify_release
+
+
+SOURCE = "a" * 40
+TAG = "v2-candidate-1"
+IMAGES = (
+    f"remote-ops/api:{TAG}",
+    f"remote-ops/gateway:{TAG}",
+    f"remote-ops/frontend:{TAG}",
+    "mysql:8.4",
+    "mysql:8.0",
+    "guacamole/guacamole:1.6.0",
+    "guacamole/guacd:1.6.0",
+    "nginx:1.27-alpine",
+)
+
+
+class MaterialTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.source_root = self.root / "source"
+        (self.source_root / "deploy" / "p2-003" / "scripts").mkdir(parents=True)
+        (self.source_root / "deploy" / "p2-003" / "nginx").mkdir(parents=True)
+        (self.source_root / "backend" / "alembic" / "versions").mkdir(parents=True)
+        (self.source_root / "gateway" / "alembic" / "versions").mkdir(parents=True)
+        (self.source_root / "backend" / "alembic" / "versions" / "001_backend.py").write_bytes(
+            b'revision: str = "backend-head"\ndown_revision: str | None = None\n'
+        )
+        (self.source_root / "gateway" / "alembic" / "versions" / "001_gateway.py").write_bytes(
+            b'revision: str = "gateway-head"\ndown_revision: str | None = None\n'
+        )
+        (self.source_root / "tools" / "runtime_release").mkdir(parents=True)
+        (self.source_root / "tools" / "runtime_release" / "__init__.py").write_bytes(b"# frozen runtime package\n")
+        (self.source_root / "tools" / "runtime_release" / "layout.py").write_bytes(b"# frozen layout\n")
+        (self.source_root / "tools" / "runtime_release" / "material.py").write_bytes(b"# frozen material\n")
+        (self.source_root / "SOURCE-COMMIT.txt").write_bytes((SOURCE + "\n").encode("ascii"))
+        for relative, payload in {
+            "deploy/p2-003/scripts/ubuntu-validate.sh": b"#!/usr/bin/env bash\nexit 0\n",
+            "deploy/p2-003/scripts/validate-extension-jar.sh": b"#!/usr/bin/env bash\nexit 0\n",
+            "deploy/p2-003/nginx/site.conf.template": b"server { listen 80; }\n",
+            "deploy/p2-003/docker-compose.yml": b"services: {}\n",
+            "deploy/p2-003/.env.example": b"EXAMPLE=value\n",
+            "deploy/p2-003/Dockerfile.app": b"FROM scratch\n",
+            "deploy/p2-003/Dockerfile.gateway": b"FROM scratch\n",
+        }.items():
+            path = self.source_root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload)
+        source_entries = []
+        for directory, prefix in (
+            (self.source_root / "deploy/p2-003/scripts", "deploy/p2-003/scripts"),
+            (self.source_root / "deploy/p2-003/nginx", "deploy/p2-003/nginx"),
+            (self.source_root / "backend/alembic/versions", "backend/alembic/versions"),
+            (self.source_root / "gateway/alembic/versions", "gateway/alembic/versions"),
+            (self.source_root / "tools/runtime_release", "tools/runtime_release"),
+        ):
+            for path in sorted(directory.rglob("*")):
+                if path.is_file():
+                    source_entries.append((Path(prefix) / path.relative_to(directory), path))
+        for name in ("docker-compose.yml", ".env.example", "Dockerfile.app", "Dockerfile.gateway"):
+            source_entries.append((Path("deploy/p2-003") / name, self.source_root / "deploy/p2-003" / name))
+        source_manifest = []
+        for relative, path in sorted(source_entries):
+            source_manifest.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {relative.as_posix()}")
+        (self.source_root / "SOURCE-MANIFEST-SHA256.txt").write_bytes(("\n".join(source_manifest) + "\n").encode("ascii"))
+        self.native = self.root / "native"
+        self.native.mkdir()
+        rows = []
+        for index, image in enumerate(IMAGES):
+            archive = f"image-{index}.tar"
+            payload = (f"archive-{index}\n").encode()
+            (self.native / archive).write_bytes(payload)
+            rows.append({
+                "image": image,
+                "image_id": "sha256:" + str(index + 1) * 64,
+                "platform": "linux/amd64",
+                "source_commit": SOURCE,
+                "archive": archive,
+                "sha256": hashlib.sha256(payload).hexdigest(),
+            })
+        (self.native / "MANIFEST.json").write_bytes((json.dumps(rows) + "\n").encode())
+        manifest_hash = hashlib.sha256((self.native / "MANIFEST.json").read_bytes()).hexdigest()
+        (self.native / "MANIFEST.sha256").write_bytes(f"{manifest_hash}  MANIFEST.json\n".encode("ascii"))
+        (self.native / "ARCHIVES.sha256").write_bytes(
+            "".join(f"{row['sha256']}  {row['archive']}\n" for row in rows).encode("ascii")
+        )
+        (self.native / "SOURCE-COMMIT.txt").write_bytes((SOURCE + "\n").encode("ascii"))
+        jar = self.native / "jar" / "remote-ops-guacamole-extension-0.1.0.jar"
+        jar.parent.mkdir()
+        with zipfile.ZipFile(jar, "w") as archive:
+            archive.writestr("META-INF/MANIFEST.MF", f"Manifest-Version: 1.0\nRemoteOps-Source-Commit: {SOURCE}\n")
+            archive.writestr("guac-manifest.json", "{}")
+        jar_hash = hashlib.sha256(jar.read_bytes()).hexdigest()
+        (jar.parent / "JAR.sha256").write_bytes(f"{jar_hash}  {jar.name}\n".encode("ascii"))
+        (jar.parent / "validation.json").write_bytes((
+            json.dumps({"status": "PASS", "source_commit": SOURCE, "sha256": jar_hash}) + "\n"
+        ).encode())
+        (self.native / "result.json").write_bytes(json.dumps({
+            "run_id": "native-run-1",
+            "source_commit": SOURCE,
+            "input_digest": "b" * 64,
+            "output_directory": str(self.native),
+            "phase_results": {
+                key: {"state": "COMPLETE"}
+                for key in ("JAR", "IMAGES", "EXPORT_VALIDATE", "PUBLISH")
+            },
+            "artifacts": [
+                {"kind": "image", "image": IMAGES[0], "source_commit": SOURCE},
+                {"kind": "jar-export", "path": "jar/remote-ops-guacamole-extension-0.1.0.jar", "sha256": jar_hash, "source_commit": SOURCE},
+            ],
+        }).encode())
+    def test_prepare_and_verify_returns_material_ready(self):
+        output = self.root / "releases" / "v2-candidate-1"
+        with patch("runtime_release.material.fsync_directory"):
+            result = prepare_release(
+                self.native,
+                output_root=output,
+                source_commit=SOURCE,
+                version="v2.0.0-rc.1",
+                source_root=self.source_root,
+                change_notes="Initial V2 material.\n",
+            )
+        self.assertEqual(result.status, "MATERIAL_READY")
+        self.assertFalse(result.get("configured", False))
+        self.assertEqual(result.root, output)
+        self.assertRegex(result.version_record["source_manifest_digest"], r"^[0-9a-f]{64}$")
+        self.assertEqual(
+            result.version_record["required_db_schemas"],
+            [
+                {"service": "backend", "migration_path": "backend/alembic/versions", "heads": ["backend-head"]},
+                {"service": "gateway", "migration_path": "gateway/alembic/versions", "heads": ["gateway-head"]},
+            ],
+        )
+        self.assertTrue((output / "offline-images" / "image-0.tar").is_file())
+        self.assertTrue((output / "extensions" / "remote-ops-guacamole.jar").is_file())
+        self.assertTrue((output / "scripts" / "runtime_release" / "material.py").is_file())
+        verified = verify_release(output, expected_source=SOURCE, expected_version="v2.0.0-rc.1")
+        self.assertEqual(verified.status, "MATERIAL_READY")
+
+    def test_native_unknown_and_wrong_source_are_fail_closed(self):
+        unknown = json.loads((self.native / "result.json").read_text())
+        unknown["status"] = "UNKNOWN"
+        (self.native / "result.json").write_bytes(json.dumps(unknown).encode())
+        with self.assertRaisesRegex(ReleaseError, "NATIVE_RESULT_UNKNOWN"):
+            prepare_release(self.native, output_root=self.root / "unknown", source_commit=SOURCE,
+                            version="v2.0.0-rc.1", source_root=self.source_root,
+                            change_notes="notes\n")
+
+    def test_native_extra_archive_is_rejected(self):
+        (self.native / "unlisted.tar").write_bytes(b"extra")
+        with self.assertRaisesRegex(ReleaseError, "NATIVE_EXTRA_FILE"):
+            prepare_release(self.native, output_root=self.root / "extra-native", source_commit=SOURCE,
+                            version="v2.0.0-rc.1", source_root=self.source_root,
+                            change_notes="notes\n")
+
+    def test_native_result_source_and_jar_receipt_mismatch_are_rejected(self):
+        result = json.loads((self.native / "result.json").read_text(encoding="utf-8"))
+        result["source_commit"] = "b" * 40
+        (self.native / "result.json").write_bytes(json.dumps(result).encode())
+        with self.assertRaisesRegex(ReleaseError, "NATIVE_RESULT_SOURCE_MISMATCH"):
+            prepare_release(self.native, output_root=self.root / "source-mismatch", source_commit=SOURCE,
+                            version="v2.0.0-rc.1", source_root=self.source_root,
+                            change_notes="notes\n")
+        result["source_commit"] = SOURCE
+        result["jar"] = {"sha256": "f" * 64, "source_commit": SOURCE}
+        (self.native / "result.json").write_bytes(json.dumps(result).encode())
+        with self.assertRaisesRegex(ReleaseError, "NATIVE_RESULT_JAR_MISMATCH"):
+            prepare_release(self.native, output_root=self.root / "jar-mismatch", source_commit=SOURCE,
+                            version="v2.0.0-rc.1", source_root=self.source_root,
+                            change_notes="notes\n")
+
+    def test_source_marker_unchanged_but_consumed_bytes_changed_is_rejected(self):
+        path = self.source_root / "deploy/p2-003/scripts/ubuntu-validate.sh"
+        path.write_bytes(b"#!/bin/sh\nchanged\n")
+        with self.assertRaisesRegex(ReleaseError, "SOURCE_MANIFEST_SET_MISMATCH"):
+            prepare_release(self.native, output_root=self.root / "source-bytes-mismatch", source_commit=SOURCE,
+                            version="v2.0.0-rc.1", source_root=self.source_root,
+                            change_notes="notes\n")
+
+    def test_crlf_and_existing_output_never_overwrite(self):
+        target = self.root / "releases" / "v2-candidate-1"
+        target.mkdir(parents=True)
+        marker = target / "marker"
+        marker.write_bytes(b"keep")
+        with self.assertRaisesRegex(ReleaseError, "TARGET_EXISTS"):
+            prepare_release(self.native, output_root=target, source_commit=SOURCE,
+                            version="v2.0.0-rc.1", source_root=self.source_root,
+                            change_notes="notes\n")
+        self.assertEqual(marker.read_bytes(), b"keep")
+        changed = self.source_root / "deploy/p2-003/scripts/ubuntu-validate.sh"
+        changed.write_bytes(b"#!/bin/sh\r\n")
+        manifest_path = self.source_root / "SOURCE-MANIFEST-SHA256.txt"
+        rows = []
+        for line in manifest_path.read_text(encoding="ascii").splitlines():
+            if line.endswith("  deploy/p2-003/scripts/ubuntu-validate.sh"):
+                line = f"{hashlib.sha256(changed.read_bytes()).hexdigest()}  deploy/p2-003/scripts/ubuntu-validate.sh"
+            rows.append(line)
+        manifest_path.write_bytes(("\n".join(rows) + "\n").encode("ascii"))
+        with self.assertRaisesRegex(ReleaseError, "MATERIAL_CRLF"):
+            prepare_release(self.native, output_root=self.root / "crlf", source_commit=SOURCE,
+                            version="v2.0.0-rc.1", source_root=self.source_root,
+                            change_notes="notes\n")
+
+    def test_fsync_unknown_preserves_published_target(self):
+        target = self.root / "releases" / "unknown-fsync"
+        with patch("runtime_release.material.fsync_directory", side_effect=OSError("fsync")):
+            with self.assertRaisesRegex(ReleaseError, "PUBLICATION_UNKNOWN"):
+                prepare_release(self.native, output_root=target, source_commit=SOURCE,
+                                version="v2.0.0-rc.1", source_root=self.source_root,
+                                change_notes="notes\n")
+        self.assertTrue(target.is_dir())
+        self.assertTrue((target / "VERSION.json").is_file())
+
+    def test_rename_unknown_preserves_private_stage(self):
+        target = self.root / "releases" / "unknown-rename"
+        with patch("runtime_release.material.os.rename", side_effect=OSError("rename")):
+            with self.assertRaisesRegex(ReleaseError, "PUBLICATION_UNKNOWN"):
+                prepare_release(self.native, output_root=target, source_commit=SOURCE,
+                                version="v2.0.0-rc.1", source_root=self.source_root,
+                                change_notes="notes\n")
+        self.assertFalse(target.exists())
+        self.assertTrue(list(target.parent.glob(f".{target.name}.material-stage-*")))
+
+    def test_manifest_extra_file_is_rejected_after_prepare(self):
+        target = self.root / "releases" / "extra"
+        with patch("runtime_release.material.fsync_directory"):
+            prepare_release(self.native, output_root=target, source_commit=SOURCE,
+                            version="v2.0.0-rc.1", source_root=self.source_root,
+                            change_notes="notes\n")
+        (target / "scripts" / "extra.sh").write_bytes(b"#!/bin/sh\n")
+        with self.assertRaisesRegex(ReleaseError, "MANIFEST_EXTRA_FILE"):
+            verify_release(target, expected_source=SOURCE, expected_version="v2.0.0-rc.1")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,2009 @@
+"""Typed configuration, render and revision primitives for GOV-V2-02.
+
+The module owns the configuration seam only.  It does not read a real
+environment, talk to Docker/MySQL, or perform a control action.  Callers hand
+it an actual snapshot and, when Compose readback is needed, an adapter.  That
+keeps the behaviour useful in a local fixture while leaving the real process
+and capability seams to the parent and operations workers.
+"""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import tempfile
+import uuid
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Protocol, Sequence, runtime_checkable
+
+from .core import (
+    ReleaseError,
+    atomic_write,
+    canonical_bytes,
+    read_ordinary,
+    sha256,
+)
+
+
+CONTROLLED_CAPABILITY_KEY = "APP_PROXMOX_BACKGROUND_REFRESH_ENABLED"
+CONFIG_SCHEMA_VERSION = 2
+CURRENT_CONFIG_FILE = "current-config.json"
+ACTIVE_SELECTION_FILE = "active-deployment.json"
+REVISION_DIRECTORY = "revisions"
+AUTHORITATIVE_KEY_SOURCE_ID = "GOV_V2_01_CACHED_ENV_01"
+AUTHORITATIVE_KEY_SOURCE_SHA256 = "9367e7ff20d4e47437849916208c17b965dee2b17f1dc9c582ed47e170f98834"
+
+
+# This is the complete key set present in the V0.2 P2-003 template.  The six
+# recovered names absent from that template are added to the authoritative set
+# below.  The consumer-only additions are kept in the schema as read/reference
+# fields so actual role consumers remain visible without being counted as part
+# of the original 113-name environment inventory.
+TEMPLATE_KEYS: tuple[str, ...] = (
+    "COMPOSE_PROJECT_NAME",
+    "API_IMAGE",
+    "GATEWAY_IMAGE",
+    "FRONTEND_IMAGE",
+    "FE012_21_IMAGE_REVISION",
+    "FE012_21_PACKAGE_PROVENANCE_FILE",
+    "FE012_21_HOST_BACKEND_DATABASE_URL",
+    "FE012_21_HOST_GATEWAY_DATABASE_URL",
+    "FE012_21_EVENT_CAPABILITIES",
+    "APP_MYSQL_DATABASE",
+    "APP_MYSQL_USER",
+    "APP_DB_PASSWORD_FILE",
+    "APP_DB_ROOT_PASSWORD_FILE",
+    "GATEWAY_MYSQL_DATABASE",
+    "GATEWAY_MYSQL_USER",
+    "GATEWAY_DB_PASSWORD_FILE",
+    "GATEWAY_DB_ROOT_PASSWORD_FILE",
+    "GUACAMOLE_MYSQL_DATABASE",
+    "GUACAMOLE_MYSQL_USER",
+    "GUAC_DB_PASSWORD_FILE",
+    "GUAC_DB_ROOT_PASSWORD_FILE",
+    "APP_GATEWAY_KEY_FILE",
+    "APP_CONTROL_KEY_FILE",
+    "APP_EVENT_KEY_FILE",
+    "GATEWAY_EXTENSION_KEY_FILE",
+    "API_TLS_CERT_FILE",
+    "API_TLS_KEY_FILE",
+    "GATEWAY_TLS_CERT_FILE",
+    "GATEWAY_TLS_KEY_FILE",
+    "API_TLS_CA_FILE",
+    "GATEWAY_TLS_CA_FILE",
+    "PROXMOX_CA_CERT_HOST_PATH",
+    "PROXMOX_API_TOKEN_FILE",
+    "APP_PROXMOX_API_BASE_URL",
+    "APP_PROXMOX_TIMEOUT_SECONDS",
+    "APP_PROXMOX_REFRESH_BUDGET_SECONDS",
+    "APP_PROXMOX_SNAPSHOT_MAX_AGE_SECONDS",
+    CONTROLLED_CAPABILITY_KEY,
+    "APP_PROXMOX_BACKGROUND_REFRESH_TARGET_SECONDS",
+    "APP_PROXMOX_BACKGROUND_REFRESH_LEAD_SECONDS",
+    "APP_PROXMOX_BACKGROUND_REFRESH_INTERVAL_SECONDS",
+    "APP_PROXMOX_BACKGROUND_REFRESH_BATCH_SIZE",
+    "APP_PROXMOX_BACKGROUND_REFRESH_ROUND_BUDGET_SECONDS",
+    "APP_PROXMOX_BACKGROUND_REFRESH_REQUEST_TIMEOUT_SECONDS",
+    "APP_PROXMOX_BACKGROUND_REFRESH_CONCURRENCY",
+    "APP_PROXMOX_BACKGROUND_REFRESH_MIN_START_GAP_SECONDS",
+    "APP_PROXMOX_BACKGROUND_REFRESH_CLAIM_LEASE_SECONDS",
+    "APP_PROXMOX_BACKGROUND_REFRESH_BACKOFF_BASE_SECONDS",
+    "APP_PROXMOX_BACKGROUND_REFRESH_BACKOFF_MAX_SECONDS",
+    "APP_PROXMOX_BACKGROUND_REFRESH_SUCCESS_JITTER_SECONDS",
+    "APP_PROXMOX_BACKGROUND_REFRESH_FAILURE_JITTER_RATIO",
+    "GUACAMOLE_EXTENSION_JAR_HOST_PATH",
+    "GUACAMOLE_EXTENSION_JAR_SHA256",
+    "GUACAMOLE_ENTRYPOINT_HOST_PATH",
+    "GUACAMOLE_CONNECTION_CATALOG_HOST_PATH",
+    "BROWSER_TRANSPORT_MODE",
+    "BROWSER_NGINX_TEMPLATE",
+    "BROWSER_NGINX_CONFIG_FILE",
+    "GATEWAY_BROWSER_ALLOWED_ORIGINS",
+    "GATEWAY_HANDOFF_ALLOWED_PATHS",
+    "GATEWAY_GUACAMOLE_BROWSER_ORIGIN",
+    "GATEWAY_LAUNCH_TTL_SECONDS",
+    "GATEWAY_BROWSER_TICKET_TTL_SECONDS",
+    "GATEWAY_BROWSER_SESSION_REAP_GRACE_SECONDS",
+    "GATEWAY_BROWSER_SESSION_REAP_INTERVAL_SECONDS",
+    "APP_CORS_ORIGINS",
+    "APP_P2_003E_ACCEPTANCE_UI_ENABLED",
+    "APP_P2_003E_ACCEPTANCE_GATE_TTL_SECONDS",
+    "API_BIND_PORT",
+    "GATEWAY_BIND_PORT",
+    "GUACAMOLE_BIND_PORT",
+    "GUACAMOLE_SESSION_STATUS_POLL_MILLIS",
+    "GUACAMOLE_TRANSFER_STATUS_POLL_MILLIS",
+    "APP_GUACAMOLE_DISCONNECT_ALERT_SECONDS",
+    "APP_GUACAMOLE_REVOKE_MAX_ATTEMPTS",
+    "APP_GUACAMOLE_REVOKE_RETRY_SECONDS",
+    "APP_GUACAMOLE_REVOKE_LEASE_SECONDS",
+    "APP_WORKSPACE_DISCONNECT_GRACE_SECONDS",
+    "APP_WORKSPACE_EXPIRY_SCAN_INTERVAL_SECONDS",
+    "APP_WORKSPACE_EXPIRY_SCAN_BATCH_SIZE",
+    "APP_WORKSPACE_RELEASE_FINALIZE_BATCH_SIZE",
+    "APP_FILE_TRANSFER_ENABLED",
+    "APP_FILE_TRANSFER_VOLUME_LIMIT_RATIO",
+    "APP_FILE_TRANSFER_HOST_MIN_FREE_BYTES",
+    "APP_FILE_TRANSFER_DIRECTORY_GID",
+    "APP_FILE_TRANSFER_OUTBOX_RETRY_SECONDS",
+    "APP_FILE_TRANSFER_OUTBOX_LEASE_SECONDS",
+    "APP_FILE_TRANSFER_OUTBOX_MAX_ATTEMPTS",
+    "APP_FILE_TRANSFER_RELEASE_WAIT_SECONDS",
+    "FRONTEND_BIND_PORT",
+    "P2_003_INGRESS_EGRESS_EVIDENCE_FILE",
+    "P2_003_FEISHU_EGRESS_EVIDENCE_FILE",
+    "P2_003_RDP_EGRESS_EVIDENCE_FILE",
+    "P2_003_PROXMOX_EGRESS_EVIDENCE_FILE",
+    "P2_003E_FIXTURE_FILE",
+    "APP_FEISHU_APP_ID",
+    "APP_FEISHU_API_BASE_URL",
+    "APP_FEISHU_BASE_APP_TOKEN_FILE",
+    "APP_FEISHU_APP_SECRET_FILE",
+    "APP_FEISHU_BASE_TABLE_ID",
+    "APP_FEISHU_BASE_VIEW_ID",
+    "APP_FEISHU_BASE_FIELD_MAPPING",
+    "APP_FEISHU_SYNC_PAGE_SIZE",
+    "APP_FEISHU_SYNC_TIMEOUT_SECONDS",
+    "APP_FEISHU_SYNC_MAX_RETRIES",
+    "APP_FEISHU_SYNC_INTERVAL_SECONDS",
+    "APP_FEISHU_OAUTH_ENABLED",
+)
+
+
+# Names observed in the actual Compose/scripts consumer set but absent from
+# the old .env.example.  They are intentionally explicit instead of being
+# silently generated from a shell scan at runtime.
+CONSUMER_ONLY_KEYS: tuple[str, ...] = (
+    "APP_ENVIRONMENT",
+    "APP_LOCAL_PASSWORD_ENABLED",
+    "APP_LOG_LEVEL",
+    "APP_MYSQL_VOLUME_NAME",
+    "GATEWAY_LOG_LEVEL",
+    "GATEWAY_MYSQL_VOLUME_NAME",
+    "GUAC_MYSQL_VOLUME_NAME",
+    "GUAC_SCHEMA_VOLUME_NAME",
+    "GUAC_TRANSFER_VOLUME_NAME",
+    "APP_PROXMOX_API_TOKEN",
+    "APP_RUNTIME_DB_PASSWORD_FILE",
+    "FE012_21_EVENT_CONTRACT_VERSION",
+    "FE012_21_HOST_DATABASE_URL",
+    "FE012_21_HOST_ROLE",
+    "FE012_21_PREFLIGHT_MODE",
+    "REMOTE_OPS_CONNECTION_CATALOG_FILE",
+    "REMOTE_OPS_TRANSFER_GID",
+)
+
+AUTHORITATIVE_KEY_NAMES: tuple[str, ...] = tuple(
+    sorted(
+        {
+            *TEMPLATE_KEYS,
+            "APP_MYSQL_VOLUME_NAME",
+            "GATEWAY_MYSQL_VOLUME_NAME",
+            "GUAC_MYSQL_VOLUME_NAME",
+            "GUAC_SCHEMA_VOLUME_NAME",
+            "GUAC_TRANSFER_VOLUME_NAME",
+            "OFFLINE_IMAGE_DIR",
+        }
+    )
+)
+
+
+GENERATED_KEYS = frozenset(
+    {
+        "API_IMAGE",
+        "GATEWAY_IMAGE",
+        "FRONTEND_IMAGE",
+        "FE012_21_IMAGE_REVISION",
+        "FE012_21_PACKAGE_PROVENANCE_FILE",
+        "GUACAMOLE_EXTENSION_JAR_HOST_PATH",
+        "GUACAMOLE_EXTENSION_JAR_SHA256",
+        "BROWSER_NGINX_TEMPLATE",
+        "BROWSER_NGINX_CONFIG_FILE",
+        "APP_PROXMOX_API_TOKEN",
+        "APP_RUNTIME_DB_PASSWORD_FILE",
+        "FE012_21_EVENT_CONTRACT_VERSION",
+        "FE012_21_HOST_DATABASE_URL",
+        "FE012_21_HOST_ROLE",
+        "FE012_21_PREFLIGHT_MODE",
+        "REMOTE_OPS_CONNECTION_CATALOG_FILE",
+        "REMOTE_OPS_TRANSFER_GID",
+        "OFFLINE_IMAGE_DIR",
+    }
+)
+
+
+INTEGER_KEYS = frozenset(
+    key
+    for key in (
+        *TEMPLATE_KEYS,
+        *CONSUMER_ONLY_KEYS,
+    )
+    if key.endswith(
+        ("_SECONDS", "_MILLIS", "_PORT", "_SIZE", "_ATTEMPTS", "_RETRIES", "_CONCURRENCY", "_BYTES", "_GID")
+    )
+    and not key.endswith("_RATIO")
+)
+FLOAT_KEYS = frozenset(
+    {
+        "APP_FILE_TRANSFER_VOLUME_LIMIT_RATIO",
+        "APP_PROXMOX_BACKGROUND_REFRESH_FAILURE_JITTER_RATIO",
+    }
+)
+BOOL_KEYS = frozenset(
+    {
+        CONTROLLED_CAPABILITY_KEY,
+        "APP_FILE_TRANSFER_ENABLED",
+        "APP_P2_003E_ACCEPTANCE_UI_ENABLED",
+        "APP_FEISHU_OAUTH_ENABLED",
+        "APP_LOCAL_PASSWORD_ENABLED",
+    }
+)
+JSON_KEYS = frozenset(
+    {
+        "APP_CORS_ORIGINS",
+        "GATEWAY_BROWSER_ALLOWED_ORIGINS",
+        "GATEWAY_HANDOFF_ALLOWED_PATHS",
+        "APP_FEISHU_BASE_FIELD_MAPPING",
+    }
+)
+SECRET_REF_KEYS = frozenset(
+    key
+    for key in (*TEMPLATE_KEYS, *CONSUMER_ONLY_KEYS)
+    if key.endswith("_FILE") or key.endswith("_TOKEN") or key.endswith("_SECRET")
+)
+
+
+@dataclass(frozen=True)
+class FieldSpec:
+    name: str
+    ownership: str
+    value_type: str = "string"
+    roles: tuple[str, ...] = ()
+    secret_ref: bool = False
+    writable: bool = True
+    source: str = "template"
+
+    def normalize(self, value: Any) -> str:
+        if isinstance(value, bool):
+            text = "true" if value else "false"
+        elif value is None:
+            text = ""
+        elif self.value_type == "json" and not isinstance(value, str):
+            text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        else:
+            text = str(value)
+        if self.value_type == "bool":
+            lowered = text.strip().lower()
+            if lowered not in {"true", "false"}:
+                raise _error("CONFIG_INVALID_VALUE")
+            return lowered
+        if self.value_type == "int":
+            if not re.fullmatch(r"[0-9]+", text.strip()):
+                raise _error("CONFIG_INVALID_VALUE")
+            return str(int(text.strip()))
+        if self.value_type == "float":
+            try:
+                number = float(text.strip())
+            except ValueError as exc:
+                raise _error("CONFIG_INVALID_VALUE") from exc
+            if number != number or number in {float("inf"), float("-inf")}:
+                raise _error("CONFIG_INVALID_VALUE")
+            return format(number, ".15g")
+        if self.value_type == "json":
+            try:
+                parsed = json.loads(text)
+            except (TypeError, ValueError) as exc:
+                raise _error("CONFIG_INVALID_VALUE") from exc
+            return json.dumps(parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        if "\x00" in text or "\r" in text or "\n" in text:
+            raise _error("CONFIG_INVALID_VALUE")
+        return text
+
+
+@dataclass(frozen=True)
+class ConfigSchema:
+    fields: Mapping[str, FieldSpec]
+    authoritative_expected_count: int = 113
+    authoritative_key_names: tuple[str, ...] = AUTHORITATIVE_KEY_NAMES
+    unresolved_authoritative_names: tuple[str, ...] = ()
+
+    def field(self, name: str) -> FieldSpec | None:
+        return self.fields.get(name)
+
+    @property
+    def authoritative_coverage_complete(self) -> bool:
+        return (
+            not self.unresolved_authoritative_names
+            and len(set(self.authoritative_key_names)) == len(self.authoritative_key_names)
+            and len(self.authoritative_key_names) == self.authoritative_expected_count
+        )
+
+    def validate_keys(self, values: Mapping[str, Any], *, allow_unknown: bool = False) -> None:
+        unknown = sorted(set(values) - set(self.fields))
+        if unknown and not allow_unknown:
+            raise _error("CONFIG_UNKNOWN_KEY")
+
+    def normalize(
+        self,
+        values: Mapping[str, Any],
+        *,
+        allow_unknown: bool = False,
+        include_defaults: bool = False,
+    ) -> dict[str, str]:
+        self.validate_keys(values, allow_unknown=allow_unknown)
+        normalized: dict[str, str] = {}
+        if include_defaults:
+            normalized.update(self.example_values())
+        for name, value in values.items():
+            spec = self.fields.get(name)
+            if spec is None:
+                if allow_unknown:
+                    normalized[name] = str(value)
+                continue
+            normalized[name] = spec.normalize(value)
+        return normalized
+
+    def example_values(self) -> dict[str, str]:
+        result: dict[str, str] = {}
+        for name, spec in self.fields.items():
+            if spec.value_type == "bool":
+                value: Any = False
+            elif spec.value_type == "int":
+                value = 0
+            elif spec.value_type == "float":
+                value = 0.0
+            elif spec.value_type == "json":
+                value = {} if "MAPPING" in name else []
+            elif spec.secret_ref:
+                value = f"./runtime/secrets/{name.lower()}"
+            elif name.endswith("_URL"):
+                value = "https://synthetic.invalid/"
+            elif name.endswith("_IMAGE"):
+                value = f"synthetic/{name.lower()}:test"
+            elif name.endswith("_SHA256"):
+                value = "0" * 64
+            elif name == "COMPOSE_PROJECT_NAME":
+                value = "remote-ops-synthetic"
+            else:
+                value = f"synthetic-{name.lower()}"
+            result[name] = spec.normalize(value)
+        return result
+
+    @classmethod
+    def from_sources(cls, env_text: str, compose_text: str = "") -> "ConfigSchema":
+        parsed = parse_env(env_text, schema=None)
+        names = set(parsed)
+        names.update(
+            match.group(1)
+            for match in re.finditer(r"\$\{([A-Z][A-Z0-9_]*)", compose_text)
+        )
+        names.update(CONSUMER_ONLY_KEYS)
+        return _schema_for_names(names)
+
+    @classmethod
+    def from_authoritative_names(
+        cls,
+        names: Iterable[str],
+        *,
+        consumer_names: Iterable[str] = CONSUMER_ONLY_KEYS,
+    ) -> "ConfigSchema":
+        authoritative = tuple(sorted(str(name) for name in names))
+        if len(set(authoritative)) != len(authoritative):
+            raise _error("CONFIG_DUPLICATE_KEY")
+        schema = _schema_for_names((*authoritative, *consumer_names))
+        return ConfigSchema(
+            fields=schema.fields,
+            authoritative_expected_count=len(authoritative),
+            authoritative_key_names=authoritative,
+            unresolved_authoritative_names=tuple(
+                sorted(set(authoritative) - set(schema.fields))
+            ),
+        )
+
+
+def _schema_for_names(names: Iterable[str]) -> ConfigSchema:
+    fields: dict[str, FieldSpec] = {}
+    for name in sorted(set(names)):
+        if name in GENERATED_KEYS:
+            ownership = "generated"
+        elif name == CONTROLLED_CAPABILITY_KEY:
+            ownership = "controlled_capability"
+        else:
+            ownership = "environment"
+        value_type = "string"
+        if name in BOOL_KEYS:
+            value_type = "bool"
+        elif name in INTEGER_KEYS:
+            value_type = "int"
+        elif name in FLOAT_KEYS:
+            value_type = "float"
+        elif name in JSON_KEYS:
+            value_type = "json"
+        fields[name] = FieldSpec(
+            name=name,
+            ownership=ownership,
+            value_type=value_type,
+            secret_ref=name in SECRET_REF_KEYS,
+            source="template" if name in TEMPLATE_KEYS else "consumer",
+        )
+    unresolved = tuple(sorted(set(AUTHORITATIVE_KEY_NAMES) - set(names)))
+    return ConfigSchema(
+        fields,
+        authoritative_key_names=AUTHORITATIVE_KEY_NAMES,
+        unresolved_authoritative_names=unresolved,
+    )
+
+
+DEFAULT_SCHEMA = _schema_for_names((*TEMPLATE_KEYS, *CONSUMER_ONLY_KEYS, *AUTHORITATIVE_KEY_NAMES))
+
+
+@dataclass(frozen=True)
+class SourceIdentity:
+    version_root: str
+    source_commit: str
+    material_digest: str | None = None
+
+    def to_mapping(self) -> dict[str, str]:
+        result = {
+            "version_root": self.version_root,
+            "source_commit": self.source_commit,
+        }
+        if self.material_digest:
+            result["material_digest"] = self.material_digest
+        return result
+
+
+@dataclass(frozen=True)
+class CapabilityObservation:
+    key: str
+    value: bool
+    resolver: str
+    validated: bool
+    source_commit: str
+    config_revision: str | None = None
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "key": self.key,
+            "value": self.value,
+            "resolver": self.resolver,
+            "validated": self.validated,
+            "source_commit": self.source_commit,
+            "config_revision": self.config_revision,
+        }
+
+
+@dataclass(frozen=True)
+class CapabilityRule:
+    key: str
+    resolver: str = "inherit_active"
+
+    def __post_init__(self) -> None:
+        if self.key != CONTROLLED_CAPABILITY_KEY or self.resolver != "inherit_active":
+            raise _error("CAPABILITY_RULE_INVALID")
+
+    def to_mapping(self) -> dict[str, str]:
+        return {"key": self.key, "resolver": self.resolver}
+
+
+@runtime_checkable
+class CapabilityResolver(Protocol):
+    """Read and validate an owned capability; it intentionally has no setter."""
+
+    def resolve(
+        self,
+        *,
+        environment: str,
+        version_root: str,
+        source_commit: str,
+        config_revision: str | None,
+    ) -> CapabilityObservation:
+        ...
+
+
+@dataclass(frozen=True)
+class DatabaseClient:
+    client: str
+    database_role: str
+    host: str
+    port: int
+    database: str
+    username: str
+    password_ref: str
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "client": self.client,
+            "database_role": self.database_role,
+            "host": self.host,
+            "port": self.port,
+            "database": self.database,
+            "username": self.username,
+            "password_ref": self.password_ref,
+        }
+
+
+APP_DATABASE_CLIENTS: tuple[str, ...] = (
+    "api",
+    "sync-worker",
+    "revoke-worker",
+    "proxmox-refresh-worker",
+)
+APP_DATABASE_INIT_CLIENTS: tuple[str, ...] = (
+    "app-migrate",
+    "admin-cli",
+    "p2-003e-readiness",
+)
+GATEWAY_DATABASE_CLIENTS: tuple[str, ...] = (
+    "gateway",
+    "gateway-worker",
+)
+GATEWAY_DATABASE_INIT_CLIENTS: tuple[str, ...] = ("gateway-migrate",)
+GUAC_DATABASE_CLIENTS: tuple[str, ...] = (
+    "guacamole",
+)
+GUAC_DATABASE_INIT_CLIENTS: tuple[str, ...] = ("guac-db-init",)
+
+ROLE_LOCAL_DATABASE_KEYS = frozenset(
+    {
+        "APP_DATABASE_HOST",
+        "APP_DATABASE_PORT",
+        "APP_DATABASE_NAME",
+        "APP_DATABASE_USER",
+        "GATEWAY_DATABASE_HOST",
+        "GATEWAY_DATABASE_PORT",
+        "GATEWAY_DATABASE_NAME",
+        "GATEWAY_DATABASE_USER",
+        "MYSQL_DATABASE",
+        "MYSQL_USER",
+        "MYSQL_USERNAME",
+        "MYSQL_HOST",
+        "MYSQL_HOSTNAME",
+    }
+)
+
+
+def map_database_clients(values: Mapping[str, Any]) -> tuple[DatabaseClient, ...]:
+    normalized = DEFAULT_SCHEMA.normalize(values, allow_unknown=True)
+    required = ("APP_MYSQL_DATABASE", "APP_MYSQL_USER")
+    if any(not normalized.get(key) for key in required):
+        raise _error("CONFIG_DATABASE_MAPPING_INCOMPLETE")
+    clients = [
+        DatabaseClient(
+            client=client,
+            database_role="app",
+            host="app-mysql",
+            port=3306,
+            database=normalized["APP_MYSQL_DATABASE"],
+            username=normalized["APP_MYSQL_USER"],
+            password_ref="APP_DB_PASSWORD_FILE",
+        )
+        for client in APP_DATABASE_CLIENTS
+    ]
+    if normalized.get("GATEWAY_MYSQL_DATABASE") and normalized.get("GATEWAY_MYSQL_USER"):
+        clients.extend(
+            DatabaseClient(
+                client=client,
+                database_role="gateway",
+                host="gateway-db",
+                port=3306,
+                database=normalized["GATEWAY_MYSQL_DATABASE"],
+                username=normalized["GATEWAY_MYSQL_USER"],
+                password_ref="GATEWAY_DB_PASSWORD_FILE",
+            )
+            for client in GATEWAY_DATABASE_CLIENTS
+        )
+    if normalized.get("GUACAMOLE_MYSQL_DATABASE") and normalized.get("GUACAMOLE_MYSQL_USER"):
+        clients.extend(
+            DatabaseClient(
+                client=client,
+                database_role="guacamole",
+                host="guac-db",
+                port=3306,
+                database=normalized["GUACAMOLE_MYSQL_DATABASE"],
+                username=normalized["GUACAMOLE_MYSQL_USER"],
+                password_ref="GUAC_DB_PASSWORD_FILE",
+            )
+            for client in GUAC_DATABASE_CLIENTS
+        )
+    return tuple(clients)
+
+
+def map_all_database_clients(values: Mapping[str, Any]) -> tuple[DatabaseClient, ...]:
+    """Return runtime clients plus their explicitly named migration/readiness roles."""
+    runtime = list(map_database_clients(values))
+    normalized = DEFAULT_SCHEMA.normalize(values, allow_unknown=True)
+    if normalized.get("APP_MYSQL_DATABASE") and normalized.get("APP_MYSQL_USER"):
+        runtime.extend(
+            DatabaseClient(
+                client=client,
+                database_role="app",
+                host="app-mysql",
+                port=3306,
+                database=normalized["APP_MYSQL_DATABASE"],
+                username=normalized["APP_MYSQL_USER"],
+                password_ref="APP_DB_PASSWORD_FILE",
+            )
+            for client in APP_DATABASE_INIT_CLIENTS
+        )
+    if normalized.get("GATEWAY_MYSQL_DATABASE") and normalized.get("GATEWAY_MYSQL_USER"):
+        runtime.extend(
+            DatabaseClient(
+                client=client,
+                database_role="gateway",
+                host="gateway-db",
+                port=3306,
+                database=normalized["GATEWAY_MYSQL_DATABASE"],
+                username=normalized["GATEWAY_MYSQL_USER"],
+                password_ref="GATEWAY_DB_PASSWORD_FILE",
+            )
+            for client in GATEWAY_DATABASE_INIT_CLIENTS
+        )
+    if normalized.get("GUACAMOLE_MYSQL_DATABASE") and normalized.get("GUACAMOLE_MYSQL_USER"):
+        runtime.extend(
+            DatabaseClient(
+                client=client,
+                database_role="guacamole",
+                host="guac-db",
+                port=3306,
+                database=normalized["GUACAMOLE_MYSQL_DATABASE"],
+                username=normalized["GUACAMOLE_MYSQL_USER"],
+                password_ref="GUAC_DB_PASSWORD_FILE",
+            )
+            for client in GUAC_DATABASE_INIT_CLIENTS
+        )
+    return tuple(runtime)
+
+
+def validate_role_database_snapshot(
+    values: Mapping[str, Any],
+    role_values: Mapping[str, RoleSnapshot],
+    *,
+    schema: ConfigSchema = DEFAULT_SCHEMA,
+) -> None:
+    """Check actual role-local DB fields against the central three-DB mapping."""
+    normalized = schema.normalize(values, allow_unknown=True)
+    clients = {item.client: item for item in map_database_clients(normalized)}
+    app_roles = set((*APP_DATABASE_CLIENTS, *APP_DATABASE_INIT_CLIENTS, "p2-003e-readiness-gate"))
+    gateway_roles = set((*GATEWAY_DATABASE_CLIENTS, *GATEWAY_DATABASE_INIT_CLIENTS))
+    guac_roles = set((*GUAC_DATABASE_CLIENTS, *GUAC_DATABASE_INIT_CLIENTS))
+    required_roles = set(APP_DATABASE_CLIENTS) | set(GATEWAY_DATABASE_CLIENTS) | set(GUAC_DATABASE_CLIENTS)
+    if not required_roles <= set(role_values):
+        raise _error("CONFIG_ROLE_SNAPSHOT_MISSING")
+    for role, snapshot in role_values.items():
+        raw = snapshot.environment
+        if role in app_roles:
+            name_key, user_key = "APP_DATABASE_NAME", "APP_DATABASE_USER"
+            expected_name, expected_user = normalized.get("APP_MYSQL_DATABASE"), normalized.get("APP_MYSQL_USER")
+            host_keys, expected_host = ("APP_DATABASE_HOST",), "app-mysql"
+            port_keys, expected_port = ("APP_DATABASE_PORT",), "3306"
+        elif role in gateway_roles:
+            name_key, user_key = "GATEWAY_DATABASE_NAME", "GATEWAY_DATABASE_USER"
+            expected_name = normalized.get("GATEWAY_MYSQL_DATABASE")
+            expected_user = normalized.get("GATEWAY_MYSQL_USER")
+            host_keys, expected_host = ("GATEWAY_DATABASE_HOST",), "gateway-db"
+            port_keys, expected_port = ("GATEWAY_DATABASE_PORT",), "3306"
+        elif role in guac_roles:
+            name_key, user_key = "MYSQL_DATABASE", "MYSQL_USERNAME"
+            expected_name = normalized.get("GUACAMOLE_MYSQL_DATABASE")
+            expected_user = normalized.get("GUACAMOLE_MYSQL_USER")
+            host_keys, expected_host = ("MYSQL_HOST", "MYSQL_HOSTNAME"), "guac-db"
+            port_keys, expected_port = (), "3306"
+        else:
+            raise _error("CONFIG_ROLE_UNKNOWN")
+        unknown = set(raw) - ROLE_LOCAL_DATABASE_KEYS - set(schema.fields)
+        if unknown:
+            raise _error("CONFIG_UNKNOWN_ROLE_KEY")
+        actual = dict(raw)
+        if name_key in actual and actual[name_key] != expected_name:
+            raise _error("CONFIG_DATABASE_MAPPING_MISMATCH")
+        if user_key in actual and actual[user_key] != expected_user:
+            raise _error("CONFIG_DATABASE_MAPPING_MISMATCH")
+        if any(actual.get(key) not in {None, expected_host} for key in host_keys):
+            raise _error("CONFIG_DATABASE_MAPPING_MISMATCH")
+        if any(actual.get(key) not in {None, expected_port} for key in port_keys):
+            raise _error("CONFIG_DATABASE_MAPPING_MISMATCH")
+        if role in clients and snapshot.database_client != clients[role]:
+            raise _error("CONFIG_DATABASE_MAPPING_MISMATCH")
+
+
+@dataclass(frozen=True)
+class SecretBinding:
+    compose_name: str
+    source_key: str
+    allowed_roles: frozenset[str]
+    target: str = ""
+
+
+SECRET_BINDINGS: tuple[SecretBinding, ...] = (
+    SecretBinding(
+        "app_db_password",
+        "APP_DB_PASSWORD_FILE",
+        frozenset(
+            (
+                *APP_DATABASE_CLIENTS,
+                *APP_DATABASE_INIT_CLIENTS,
+                "p2-003e-readiness-gate",
+                "p2-003e-empty-mysql",
+                "p2-003e-empty-validator",
+                "app-mysql",
+            )
+        ),
+    ),
+    SecretBinding(
+        "app_db_root_password",
+        "APP_DB_ROOT_PASSWORD_FILE",
+        frozenset({"app-mysql", "p2-003e-empty-mysql"}),
+    ),
+    SecretBinding(
+        "gateway_db_password", "GATEWAY_DB_PASSWORD_FILE", frozenset({"gateway-db", *GATEWAY_DATABASE_CLIENTS})
+    ),
+    SecretBinding("gateway_db_root_password", "GATEWAY_DB_ROOT_PASSWORD_FILE", frozenset({"gateway-db"})),
+    SecretBinding(
+        "guac_db_password",
+        "GUAC_DB_PASSWORD_FILE",
+        frozenset({"guac-db-init", "guac-db", "guacamole"}),
+    ),
+    SecretBinding("guac_db_root_password", "GUAC_DB_ROOT_PASSWORD_FILE", frozenset({"guac-db"})),
+    SecretBinding("app_gateway_key", "APP_GATEWAY_KEY_FILE", frozenset({"api", "revoke-worker"})),
+    SecretBinding("gateway_key", "APP_GATEWAY_KEY_FILE", frozenset({"gateway-migrate", "gateway", "gateway-worker"})),
+    SecretBinding("app_control_key", "APP_CONTROL_KEY_FILE", frozenset({"api", "revoke-worker"})),
+    SecretBinding("control_key", "APP_CONTROL_KEY_FILE", frozenset({"gateway-migrate", "gateway", "gateway-worker"})),
+    SecretBinding("app_event_key", "APP_EVENT_KEY_FILE", frozenset({"api", "revoke-worker"})),
+    SecretBinding("event_key", "APP_EVENT_KEY_FILE", frozenset({"gateway-migrate", "gateway", "gateway-worker"})),
+    SecretBinding("extension_key", "GATEWAY_EXTENSION_KEY_FILE", frozenset({"gateway", "guacamole"})),
+    SecretBinding(
+        "proxmox_api_token",
+        "PROXMOX_API_TOKEN_FILE",
+        frozenset({"api", "revoke-worker", "proxmox-refresh-worker"}),
+    ),
+    SecretBinding(
+        "proxmox_ca_bundle.crt",
+        "PROXMOX_CA_CERT_HOST_PATH",
+        frozenset({"api", "revoke-worker", "proxmox-refresh-worker"}),
+    ),
+    SecretBinding("api_tls_ca", "API_TLS_CA_FILE", frozenset({"gateway", "gateway-worker"})),
+    SecretBinding("gateway_tls_ca", "GATEWAY_TLS_CA_FILE", frozenset({"api", "revoke-worker", "guacamole"})),
+    SecretBinding("api_tls_cert", "API_TLS_CERT_FILE", frozenset({"api"})),
+    SecretBinding("api_tls_key", "API_TLS_KEY_FILE", frozenset({"api"})),
+    SecretBinding("gateway_tls_cert", "GATEWAY_TLS_CERT_FILE", frozenset({"gateway"})),
+    SecretBinding("gateway_tls_key", "GATEWAY_TLS_KEY_FILE", frozenset({"gateway"})),
+    SecretBinding(
+        "guac_connection_catalog",
+        "GUACAMOLE_CONNECTION_CATALOG_HOST_PATH",
+        frozenset({"p2-003e-readiness", "p2-003e-readiness-gate", "guacamole"}),
+    ),
+    SecretBinding("feishu_app_secret", "APP_FEISHU_APP_SECRET_FILE", frozenset({"sync-worker"})),
+    SecretBinding("feishu_base_app_token", "APP_FEISHU_BASE_APP_TOKEN_FILE", frozenset({"sync-worker"})),
+)
+_SECRET_BY_NAME = {binding.compose_name: binding for binding in SECRET_BINDINGS}
+
+
+@dataclass(frozen=True)
+class SecretReference:
+    compose_name: str
+    source_key: str
+    target: str = ""
+
+    @classmethod
+    def from_value(cls, role: str, value: str | Mapping[str, Any]) -> "SecretReference":
+        if isinstance(value, str):
+            binding = _SECRET_BY_NAME.get(value)
+            if binding is None or role not in binding.allowed_roles:
+                raise _error("SECRET_ROLE_VIOLATION")
+            return cls(binding.compose_name, binding.source_key, binding.target)
+        if not isinstance(value, Mapping):
+            raise _error("SECRET_REFERENCE_INVALID")
+        compose_name = value.get("compose_name") or value.get("name")
+        if not isinstance(compose_name, str):
+            raise _error("SECRET_REFERENCE_INVALID")
+        binding = _SECRET_BY_NAME.get(compose_name)
+        if binding is None or role not in binding.allowed_roles:
+            raise _error("SECRET_ROLE_VIOLATION")
+        source_key = value.get("source_key", binding.source_key)
+        target = value.get("target", binding.target)
+        if source_key != binding.source_key or not isinstance(target, str):
+            raise _error("SECRET_REFERENCE_INVALID")
+        return cls(compose_name, source_key, target)
+
+    def to_mapping(self) -> dict[str, str]:
+        return {
+            "compose_name": self.compose_name,
+            "source_key": self.source_key,
+            "target": self.target,
+        }
+
+
+@dataclass(frozen=True)
+class RoleSnapshot:
+    role: str
+    environment: Mapping[str, str]
+    secret_refs: tuple[SecretReference, ...] = ()
+    allowed_secrets: tuple[str, ...] = ()
+    bind_refs: tuple[str, ...] = ()
+    database_client: DatabaseClient | None = None
+    fact_scope: str = "actual"
+
+    @classmethod
+    def from_mapping(cls, role: str, value: Mapping[str, Any]) -> "RoleSnapshot":
+        if not isinstance(value, Mapping):
+            raise _error("ROLE_SNAPSHOT_INVALID")
+        fact_scope = value.get("fact_scope", "actual")
+        if fact_scope != "actual":
+            raise _error("ROLE_FACT_SCOPE_INVALID")
+        nested = value.get("environment")
+        if nested is None:
+            reserved = {"secret_refs", "allowed_secrets", "bind_refs", "database_client", "fact_scope"}
+            nested = {key: item for key, item in value.items() if key not in reserved}
+        if not isinstance(nested, Mapping):
+            raise _error("ROLE_SNAPSHOT_INVALID")
+        environment = {str(key): str(item) for key, item in nested.items()}
+        raw_secrets = value.get("secret_refs", ())
+        if not isinstance(raw_secrets, (list, tuple)):
+            raise _error("ROLE_SNAPSHOT_INVALID")
+        secret_refs = tuple(SecretReference.from_value(role, item) for item in raw_secrets)
+        raw_allowed = value.get("allowed_secrets")
+        if raw_allowed is None:
+            raw_allowed = tuple(
+                sorted(
+                    name
+                    for name, binding in _SECRET_BY_NAME.items()
+                    if role in binding.allowed_roles
+                )
+            )
+        if not isinstance(raw_allowed, (list, tuple)) or any(not isinstance(item, str) for item in raw_allowed):
+            raise _error("ROLE_SNAPSHOT_INVALID")
+        allowed_secrets = tuple(sorted(set(raw_allowed)))
+        if any(
+            name not in _SECRET_BY_NAME or role not in _SECRET_BY_NAME[name].allowed_roles
+            for name in allowed_secrets
+        ):
+            raise _error("SECRET_ROLE_VIOLATION")
+        if any(item.compose_name not in allowed_secrets for item in secret_refs):
+            raise _error("SECRET_ROLE_VIOLATION")
+        raw_binds = value.get("bind_refs", ())
+        if not isinstance(raw_binds, (list, tuple)) or any(not isinstance(item, str) for item in raw_binds):
+            raise _error("ROLE_SNAPSHOT_INVALID")
+        return cls(role, environment, secret_refs, allowed_secrets, tuple(raw_binds), None, fact_scope)
+
+    def with_database_client(self, client: DatabaseClient) -> "RoleSnapshot":
+        return replace(self, database_client=client)
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "role": self.role,
+            "environment": dict(sorted(self.environment.items())),
+            "secret_refs": [item.to_mapping() for item in self.secret_refs],
+            "allowed_secrets": list(self.allowed_secrets),
+            "bind_refs": list(self.bind_refs),
+            "database_client": self.database_client.to_mapping() if self.database_client else None,
+            "fact_scope": self.fact_scope,
+        }
+
+
+def _iter_secret_names(value: Any) -> Iterable[str]:
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, str):
+                yield item
+            elif isinstance(item, Mapping) and isinstance(item.get("source"), str):
+                yield str(item["source"])
+    elif isinstance(value, Mapping):
+        for name in value:
+            yield str(name)
+
+
+def validate_secret_role_isolation(compose_json: Mapping[str, Any]) -> None:
+    services = compose_json.get("services")
+    if not isinstance(services, Mapping):
+        raise _error("COMPOSE_READBACK_INVALID")
+    for role, service in services.items():
+        if not isinstance(service, Mapping):
+            continue
+        for secret_name in _iter_secret_names(service.get("secrets", [])):
+            binding = _SECRET_BY_NAME.get(secret_name)
+            if binding is None or role not in binding.allowed_roles:
+                raise _error("SECRET_ROLE_VIOLATION")
+
+
+def _validate_role_render_projection(
+    compose_json: Mapping[str, Any],
+    role_values: Mapping[str, RoleSnapshot],
+) -> None:
+    services = compose_json.get("services")
+    if not isinstance(services, Mapping):
+        raise _error("COMPOSE_READBACK_INVALID")
+    for role, snapshot in role_values.items():
+        service = services.get(role)
+        if not isinstance(service, Mapping):
+            raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+        service_secrets = set(_iter_secret_names(service.get("secrets", [])))
+        expected_secrets = {item.compose_name for item in snapshot.secret_refs}
+        if not expected_secrets <= service_secrets:
+            raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+        raw_environment = service.get("environment", {})
+        if isinstance(raw_environment, list):
+            environment = {
+                item.split("=", 1)[0]: item.split("=", 1)[1]
+                for item in raw_environment
+                if isinstance(item, str) and "=" in item
+            }
+        elif isinstance(raw_environment, Mapping):
+            environment = {str(key): str(value) for key, value in raw_environment.items()}
+        else:
+            environment = {}
+        client = snapshot.database_client
+        if client is not None:
+            if client.database_role == "app":
+                name_key, user_key = "APP_DATABASE_NAME", "APP_DATABASE_USER"
+            elif client.database_role == "gateway":
+                name_key, user_key = "GATEWAY_DATABASE_NAME", "GATEWAY_DATABASE_USER"
+            else:
+                name_key, user_key = "MYSQL_DATABASE", "MYSQL_USERNAME"
+            if environment.get(name_key) != client.database or environment.get(user_key) != client.username:
+                raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+        serialized = json.dumps(service, sort_keys=True, ensure_ascii=False)
+        if any(bind not in serialized for bind in snapshot.bind_refs):
+            raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+
+
+@dataclass(frozen=True)
+class ConfigDraft:
+    environment: str
+    source: SourceIdentity
+    values: Mapping[str, str]
+    field_sources: Mapping[str, str]
+    database_clients: tuple[DatabaseClient, ...]
+    role_values: Mapping[str, RoleSnapshot] = field(default_factory=dict)
+    capability_rules: Mapping[str, CapabilityRule] = field(default_factory=dict)
+    actual_capability_facts: Mapping[str, bool] = field(default_factory=dict, repr=False, compare=False)
+    sampled_at: str | None = None
+
+    @property
+    def fingerprint(self) -> str:
+        return sha256(canonical_bytes(self.to_mapping()))
+
+    def private_capability_evidence(self) -> dict[str, bool]:
+        """Return raw actual capability facts for owner-only evidence handling."""
+        return dict(self.actual_capability_facts)
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "schema_version": CONFIG_SCHEMA_VERSION,
+            "environment": self.environment,
+            "source": self.source.to_mapping(),
+            "values": dict(sorted(self.values.items())),
+            "field_sources": dict(sorted(self.field_sources.items())),
+            "database_clients": [client.to_mapping() for client in self.database_clients],
+            "role_values": {
+                role: role_values.to_mapping()
+                for role, role_values in sorted(self.role_values.items())
+            },
+            "capability_rules": {
+                key: rule.to_mapping() for key, rule in sorted(self.capability_rules.items())
+            },
+            **({"sampled_at": self.sampled_at} if self.sampled_at else {}),
+        }
+
+
+@dataclass(frozen=True)
+class ActualConfigSnapshot:
+    """Synthetic or caller-collected actual input; values remain reference-only."""
+
+    environment: str
+    source: SourceIdentity
+    values: Mapping[str, Any]
+    role_values: Mapping[str, RoleSnapshot | Mapping[str, Any]] = field(default_factory=dict)
+    sampled_at: str | None = None
+
+
+def import_actual(
+    values_or_text: Mapping[str, Any] | str | ActualConfigSnapshot,
+    *,
+    environment: str,
+    source: SourceIdentity,
+    schema: ConfigSchema = DEFAULT_SCHEMA,
+    role_values: Mapping[str, RoleSnapshot | Mapping[str, Any]] | None = None,
+    sampled_at: str | None = None,
+    require_complete: bool = True,
+) -> ConfigDraft:
+    if isinstance(values_or_text, ActualConfigSnapshot):
+        if values_or_text.environment != environment or values_or_text.source != source:
+            raise _error("CONFIG_INPUT_IDENTITY_MISMATCH")
+        if role_values is None:
+            role_values = values_or_text.role_values
+        if sampled_at is None:
+            sampled_at = values_or_text.sampled_at
+        values_or_text = values_or_text.values
+    values = parse_env(values_or_text, schema=schema) if isinstance(values_or_text, str) else values_or_text
+    normalized_all = schema.normalize(values)
+    if require_complete:
+        missing = sorted(set(schema.authoritative_key_names) - set(normalized_all))
+        if missing:
+            raise _error("CONFIG_MISSING_KEY")
+    control_value = normalized_all.get(CONTROLLED_CAPABILITY_KEY)
+    if control_value is None:
+        raise _error("CAPABILITY_RULE_REQUIRED")
+    capability_facts = {CONTROLLED_CAPABILITY_KEY: control_value == "true"}
+    normalized = {
+        key: value for key, value in normalized_all.items() if key != CONTROLLED_CAPABILITY_KEY
+    }
+    field_sources = {
+        name: "actual" for name in normalized
+    }
+    field_sources[CONTROLLED_CAPABILITY_KEY] = "inherit_active"
+    raw_roles = role_values or {}
+    roles = {
+        role: item if isinstance(item, RoleSnapshot) else RoleSnapshot.from_mapping(role, item)
+        for role, item in raw_roles.items()
+    }
+    clients = map_database_clients(normalized)
+    by_role = {item.client: item for item in clients}
+    roles = {
+        role: snapshot.with_database_client(by_role[role]) if role in by_role else snapshot
+        for role, snapshot in roles.items()
+    }
+    validate_role_database_snapshot(normalized, roles, schema=schema)
+    return ConfigDraft(
+        environment=environment,
+        source=source,
+        values=normalized,
+        field_sources=field_sources,
+        database_clients=clients,
+        role_values=roles,
+        capability_rules={
+            CONTROLLED_CAPABILITY_KEY: CapabilityRule(CONTROLLED_CAPABILITY_KEY)
+        },
+        actual_capability_facts=capability_facts,
+        sampled_at=sampled_at,
+    )
+
+
+@dataclass(frozen=True)
+class ConfigRevision:
+    revision: str
+    environment: str
+    source: SourceIdentity
+    values: Mapping[str, str]
+    config_digest: str
+    schema_version: int = CONFIG_SCHEMA_VERSION
+    parent_revision: str | None = None
+    role_values: Mapping[str, RoleSnapshot] = field(default_factory=dict)
+    capability_rules: Mapping[str, CapabilityRule] = field(default_factory=dict)
+
+    @classmethod
+    def from_values(
+        cls,
+        revision: str,
+        environment: str,
+        source: SourceIdentity,
+        values: Mapping[str, Any],
+        *,
+        parent_revision: str | None = None,
+        role_values: Mapping[str, RoleSnapshot] | None = None,
+        capability_rules: Mapping[str, CapabilityRule] | None = None,
+        schema: ConfigSchema = DEFAULT_SCHEMA,
+    ) -> "ConfigRevision":
+        if CONTROLLED_CAPABILITY_KEY in values:
+            raise _error("CONTROL_FIELD_STATIC_VALUE_FORBIDDEN")
+        normalized = schema.normalize(values)
+        if not role_values:
+            raise _error("CONFIG_ROLE_SNAPSHOT_MISSING")
+        clients = map_database_clients(normalized)
+        by_role = {item.client: item for item in clients}
+        snapshots = {
+            role: snapshot.with_database_client(by_role[role]) if role in by_role else snapshot
+            for role, snapshot in role_values.items()
+        }
+        validate_role_database_snapshot(normalized, snapshots, schema=schema)
+        rules = dict(capability_rules or {})
+        if (
+            set(rules) != {CONTROLLED_CAPABILITY_KEY}
+            or rules.get(CONTROLLED_CAPABILITY_KEY)
+            != CapabilityRule(CONTROLLED_CAPABILITY_KEY)
+        ):
+            raise _error("CAPABILITY_RULE_REQUIRED")
+        body = {
+            "schema_version": CONFIG_SCHEMA_VERSION,
+            "environment": environment,
+            "source": source.to_mapping(),
+            "values": dict(sorted(normalized.items())),
+            "role_values": {
+                key: value.to_mapping() for key, value in sorted(snapshots.items())
+            },
+            "capability_rules": {
+                key: value.to_mapping() for key, value in sorted(rules.items())
+            },
+        }
+        return cls(
+            revision=revision,
+            environment=environment,
+            source=source,
+            values=normalized,
+            config_digest=sha256(canonical_bytes(body)),
+            parent_revision=parent_revision,
+            role_values=snapshots,
+            capability_rules=rules,
+        )
+
+    @classmethod
+    def from_draft(cls, revision: str, draft: ConfigDraft, *, parent_revision: str | None = None) -> "ConfigRevision":
+        return cls.from_values(
+            revision,
+            draft.environment,
+            draft.source,
+            draft.values,
+            parent_revision=parent_revision,
+            role_values=draft.role_values,
+            capability_rules=draft.capability_rules,
+        )
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any], *, schema: ConfigSchema = DEFAULT_SCHEMA) -> "ConfigRevision":
+        try:
+            if value.get("schema_version") != CONFIG_SCHEMA_VERSION:
+                raise ValueError("unsupported revision schema")
+            source_value = value["source"]
+            if not isinstance(source_value, Mapping) or not isinstance(value.get("values"), Mapping):
+                raise TypeError("revision source and values must be mappings")
+            raw_roles = value.get("role_values")
+            raw_rules = value.get("capability_rules")
+            if not isinstance(raw_roles, Mapping) or not isinstance(raw_rules, Mapping):
+                raise TypeError("revision role values and rules must be mappings")
+            role_values = {
+                str(role): (
+                    item if isinstance(item, RoleSnapshot) else RoleSnapshot.from_mapping(str(role), item)
+                )
+                for role, item in raw_roles.items()
+            }
+            capability_rules = {
+                str(key): (
+                    item if isinstance(item, CapabilityRule) else CapabilityRule(
+                        str(item["key"]), str(item["resolver"])
+                    )
+                )
+                for key, item in raw_rules.items()
+            }
+            source = SourceIdentity(
+                version_root=str(source_value["version_root"]),
+                source_commit=str(source_value["source_commit"]),
+                material_digest=source_value.get("material_digest"),
+            )
+            result = cls.from_values(
+                str(value["revision"]),
+                str(value["environment"]),
+                source,
+                value["values"],
+                parent_revision=value.get("parent_revision"),
+                role_values=role_values,
+                capability_rules=capability_rules,
+                schema=schema,
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise _error("CONFIG_REVISION_INVALID") from exc
+        if result.config_digest != value.get("config_digest"):
+            raise _error("CONFIG_REVISION_INVALID")
+        return result
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "revision": self.revision,
+            "environment": self.environment,
+            "source": self.source.to_mapping(),
+            "config_digest": self.config_digest,
+            "values": dict(sorted(self.values.items())),
+            "role_values": {
+                key: value.to_mapping() for key, value in sorted(self.role_values.items())
+            },
+            "capability_rules": {
+                key: value.to_mapping() for key, value in sorted(self.capability_rules.items())
+            },
+            **({"parent_revision": self.parent_revision} if self.parent_revision else {}),
+        }
+
+    @property
+    def fingerprint(self) -> str:
+        return sha256(canonical_bytes(self.to_mapping()))
+
+    @property
+    def content_fingerprint(self) -> str:
+        """Fingerprint of the immutable config content, excluding its label."""
+        body = {
+            "schema_version": self.schema_version,
+            "environment": self.environment,
+            "source": self.source.to_mapping(),
+            "values": dict(sorted(self.values.items())),
+            "role_values": {
+                key: value.to_mapping() for key, value in sorted(self.role_values.items())
+            },
+            "capability_rules": {
+                key: value.to_mapping() for key, value in sorted(self.capability_rules.items())
+            },
+        }
+        return sha256(canonical_bytes(body))
+
+
+@dataclass(frozen=True)
+class DriftEntry:
+    key: str
+    ownership: str
+    base: str | None
+    current: str | None
+    target: str | None
+    kind: str
+
+
+@dataclass(frozen=True)
+class DriftReport:
+    entries: tuple[DriftEntry, ...]
+    ordinary: tuple[DriftEntry, ...]
+    generated: tuple[DriftEntry, ...]
+    controlled: tuple[DriftEntry, ...]
+    unknown: tuple[DriftEntry, ...]
+    unchanged: tuple[str, ...]
+
+    @property
+    def has_drift(self) -> bool:
+        return bool(self.entries)
+
+    def to_mapping(self) -> dict[str, Any]:
+        encode = lambda entry: {
+            "key": entry.key,
+            "ownership": entry.ownership,
+            "base": entry.base,
+            "current": entry.current,
+            "target": entry.target,
+            "kind": entry.kind,
+        }
+        return {
+            "entries": [encode(entry) for entry in self.entries],
+            "ordinary": [encode(entry) for entry in self.ordinary],
+            "generated": [encode(entry) for entry in self.generated],
+            "controlled": [encode(entry) for entry in self.controlled],
+            "unknown": [encode(entry) for entry in self.unknown],
+            "unchanged": list(self.unchanged),
+        }
+
+
+def three_way_drift(
+    base: Mapping[str, Any],
+    current: Mapping[str, Any],
+    target: Mapping[str, Any],
+    *,
+    schema: ConfigSchema = DEFAULT_SCHEMA,
+) -> DriftReport:
+    keys = set(base) | set(current) | set(target)
+    entries: list[DriftEntry] = []
+    ordinary: list[DriftEntry] = []
+    generated: list[DriftEntry] = []
+    controlled: list[DriftEntry] = []
+    unknown: list[DriftEntry] = []
+    unchanged: list[str] = []
+    for key in sorted(keys):
+        base_value = None if key not in base else str(base[key])
+        current_value = None if key not in current else str(current[key])
+        target_value = None if key not in target else str(target[key])
+        if current_value == base_value and target_value == base_value:
+            unchanged.append(key)
+            continue
+        spec = schema.field(key)
+        ownership = spec.ownership if spec else "unknown"
+        if current_value == target_value:
+            kind = "planned" if current_value != base_value else "unchanged"
+        elif current_value == base_value:
+            kind = "target_change"
+        elif target_value == base_value:
+            kind = "external_change"
+        else:
+            kind = "conflict"
+        entry = DriftEntry(key, ownership, base_value, current_value, target_value, kind)
+        entries.append(entry)
+        if spec is None:
+            unknown.append(entry)
+        elif ownership == "controlled_capability":
+            controlled.append(entry)
+        elif ownership == "generated":
+            generated.append(entry)
+        else:
+            ordinary.append(entry)
+    return DriftReport(
+        entries=tuple(entries),
+        ordinary=tuple(ordinary),
+        generated=tuple(generated),
+        controlled=tuple(controlled),
+        unknown=tuple(unknown),
+        unchanged=tuple(unchanged),
+    )
+
+
+@dataclass(frozen=True)
+class ReconcileResult:
+    values: Mapping[str, str]
+    adopted: tuple[str, ...]
+    restored: tuple[str, ...]
+    report: DriftReport
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "values": dict(sorted(self.values.items())),
+            "adopted": list(self.adopted),
+            "restored": list(self.restored),
+            "report": self.report.to_mapping(),
+        }
+
+
+def reconcile_config(
+    base: Mapping[str, Any],
+    current: Mapping[str, Any],
+    target: Mapping[str, Any],
+    *,
+    action: str,
+    fields: Sequence[str] | None = None,
+    schema: ConfigSchema = DEFAULT_SCHEMA,
+) -> ReconcileResult:
+    if action not in {"adopt", "restore"}:
+        raise _error("CONFIG_RECONCILE_ACTION_INVALID")
+    report = three_way_drift(base, current, target, schema=schema)
+    selected = set(fields) if fields is not None else {entry.key for entry in report.entries}
+    known = {entry.key for entry in report.entries}
+    if not selected <= known:
+        raise _error("CONFIG_UNKNOWN_KEY")
+    selected_entries = [entry for entry in report.entries if entry.key in selected]
+    if any(entry.ownership == "unknown" for entry in selected_entries):
+        raise _error("CONFIG_UNKNOWN_KEY")
+    if any(entry.ownership == "controlled_capability" for entry in selected_entries):
+        raise _error(
+            "CONTROL_FIELD_ADOPT_UNSUPPORTED"
+            if action == "adopt"
+            else "CONTROL_FIELD_RESTORE_UNSUPPORTED"
+        )
+    if any(entry.ownership == "generated" for entry in selected_entries):
+        raise _error("GENERATED_FIELD_RECONCILE_UNSUPPORTED")
+    output = {key: str(value) for key, value in target.items()}
+    adopted: list[str] = []
+    restored: list[str] = []
+    for entry in selected_entries:
+        if action == "adopt":
+            if entry.current is None:
+                output.pop(entry.key, None)
+            else:
+                output[entry.key] = entry.current
+            adopted.append(entry.key)
+        else:
+            if entry.base is None:
+                output.pop(entry.key, None)
+            else:
+                output[entry.key] = entry.base
+            restored.append(entry.key)
+    return ReconcileResult(
+        values=schema.normalize(output),
+        adopted=tuple(adopted),
+        restored=tuple(restored),
+        report=report,
+    )
+
+
+@dataclass(frozen=True)
+class ConfigPlan:
+    plan_id: str
+    environment: str
+    base_revision: str
+    target_revision: str
+    source: SourceIdentity
+    allowed_fields: tuple[str, ...]
+    current_fingerprint: str
+    target_fingerprint: str
+    plan_fingerprint: str
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "schema_version": CONFIG_SCHEMA_VERSION,
+            "plan_id": self.plan_id,
+            "environment": self.environment,
+            "base_revision": self.base_revision,
+            "target_revision": self.target_revision,
+            "source": self.source.to_mapping(),
+            "allowed_fields": list(self.allowed_fields),
+            "current_fingerprint": self.current_fingerprint,
+            "target_fingerprint": self.target_fingerprint,
+            "plan_fingerprint": self.plan_fingerprint,
+        }
+
+
+def create_plan(
+    base: ConfigRevision,
+    target: ConfigRevision,
+    *,
+    allowed_fields: Sequence[str],
+    plan_id: str | None = None,
+    schema: ConfigSchema = DEFAULT_SCHEMA,
+) -> ConfigPlan:
+    fields = tuple(sorted(set(allowed_fields)))
+    if any(schema.field(name) is None for name in fields):
+        raise _error("CONFIG_UNKNOWN_KEY")
+    if base.environment != target.environment or base.source != target.source:
+        raise _error("CONFIG_INPUT_IDENTITY_MISMATCH")
+    body = {
+        "environment": base.environment,
+        "base_revision": base.revision,
+        "target_revision": target.revision,
+        "source": base.source.to_mapping(),
+        "allowed_fields": fields,
+        "current_fingerprint": base.content_fingerprint,
+        "target_fingerprint": target.content_fingerprint,
+    }
+    return ConfigPlan(
+        plan_id=plan_id or uuid.uuid4().hex,
+        environment=base.environment,
+        base_revision=base.revision,
+        target_revision=target.revision,
+        source=base.source,
+        allowed_fields=fields,
+        current_fingerprint=base.content_fingerprint,
+        target_fingerprint=target.content_fingerprint,
+        plan_fingerprint=sha256(canonical_bytes(body)),
+    )
+
+
+def validate_plan(
+    plan: ConfigPlan,
+    *,
+    current_revision: str,
+    current_values: Mapping[str, Any],
+    source: SourceIdentity,
+    role_values: Mapping[str, RoleSnapshot],
+    capability_rules: Mapping[str, CapabilityRule],
+    schema: ConfigSchema = DEFAULT_SCHEMA,
+) -> None:
+    if current_revision != plan.base_revision:
+        raise _error("CONFIG_PLAN_STALE")
+    if source != plan.source:
+        raise _error("CONFIG_INPUT_IDENTITY_MISMATCH")
+    if (
+        not role_values
+        or set(capability_rules) != {CONTROLLED_CAPABILITY_KEY}
+        or capability_rules.get(CONTROLLED_CAPABILITY_KEY)
+        != CapabilityRule(CONTROLLED_CAPABILITY_KEY)
+    ):
+        raise _error("CONFIG_ROLE_SNAPSHOT_MISSING")
+    normalized = schema.normalize(current_values)
+    clients = map_database_clients(normalized)
+    by_role = {item.client: item for item in clients}
+    snapshots = {
+        role: snapshot.with_database_client(by_role[role]) if role in by_role else snapshot
+        for role, snapshot in role_values.items()
+    }
+    validate_role_database_snapshot(normalized, snapshots, schema=schema)
+    body = {
+        "schema_version": CONFIG_SCHEMA_VERSION,
+        "environment": plan.environment,
+        "source": source.to_mapping(),
+        "values": dict(sorted(normalized.items())),
+        "role_values": {
+            key: value.to_mapping() for key, value in sorted(snapshots.items())
+        },
+        "capability_rules": {
+            key: value.to_mapping() for key, value in sorted(capability_rules.items())
+        },
+    }
+    if sha256(canonical_bytes(body)) != plan.current_fingerprint:
+        raise _error("CONFIG_PLAN_STALE")
+
+
+@dataclass(frozen=True)
+class RenderedConfiguration:
+    env_text: str
+    compose_json: Mapping[str, Any]
+    env_fingerprint: str
+    compose_fingerprint: str
+    role_values: Mapping[str, RoleSnapshot] = field(default_factory=dict)
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "schema_version": CONFIG_SCHEMA_VERSION,
+            "env_fingerprint": self.env_fingerprint,
+            "compose_fingerprint": self.compose_fingerprint,
+            "compose": self.compose_json,
+            "role_values": {
+                key: value.to_mapping() for key, value in sorted(self.role_values.items())
+            },
+        }
+
+
+class ComposeRenderer(Protocol):
+    def render_json(self, compose_text: str, env: dict[str, str]) -> dict[str, Any]:
+        ...
+
+
+class SubprocessComposeRenderer:
+    """Real Compose seam; tests should use a fake renderer instead."""
+
+    def __init__(self, executable: str = "docker", *, timeout: int = 30) -> None:
+        self.executable = executable
+        self.timeout = timeout
+
+    def render_json(self, compose_text: str, env: dict[str, str]) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory(prefix="remoteops-compose-") as directory:
+            root = Path(directory)
+            compose_path = root / "docker-compose.yml"
+            env_path = root / ".env"
+            compose_path.write_text(compose_text, encoding="utf-8", newline="\n")
+            env_path.write_text(render_env(env, schema=None), encoding="utf-8", newline="\n")
+            command = [
+                self.executable,
+                "compose",
+                "--env-file",
+                str(env_path),
+                "-f",
+                str(compose_path),
+                "config",
+                "--format",
+                "json",
+            ]
+            completed = subprocess.run(
+                command,
+                cwd=root,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout,
+            )
+            if completed.returncode != 0:
+                raise _error("COMPOSE_RENDER_FAILED")
+            try:
+                rendered = json.loads(completed.stdout)
+            except (TypeError, ValueError) as exc:
+                raise _error("COMPOSE_READBACK_INVALID") from exc
+            if not isinstance(rendered, dict):
+                raise _error("COMPOSE_READBACK_INVALID")
+            return rendered
+
+
+def build_compose_render(
+    compose_text: str,
+    values: Mapping[str, Any],
+    *,
+    renderer: ComposeRenderer,
+    schema: ConfigSchema = DEFAULT_SCHEMA,
+    source: SourceIdentity | None = None,
+    environment: str = "",
+    config_revision: str | None = None,
+    capability_resolver: CapabilityResolver | None = None,
+    role_values: Mapping[str, RoleSnapshot] | None = None,
+) -> RenderedConfiguration:
+    render_role_values = role_values
+    if render_role_values is None and isinstance(values, (ConfigRevision, ConfigDraft)):
+        render_role_values = values.role_values
+    env_text = render_env(
+        values,
+        schema=schema,
+        source=source,
+        environment=environment,
+        config_revision=config_revision,
+        capability_resolver=capability_resolver,
+        role_values=render_role_values,
+    )
+    rendered = renderer.render_json(compose_text, parse_env(env_text, schema=schema))
+    validate_secret_role_isolation(rendered)
+    _validate_role_render_projection(rendered, render_role_values or {})
+    return RenderedConfiguration(
+        env_text=env_text,
+        compose_json=rendered,
+        env_fingerprint=sha256(env_text.encode("utf-8")),
+        compose_fingerprint=sha256(canonical_bytes(rendered)),
+        role_values=dict(render_role_values or {}),
+    )
+
+
+def _parse_env_value(raw: str) -> str:
+    value = raw.strip()
+    if not value:
+        return ""
+    if value.startswith("'"):
+        if len(value) < 2 or not value.endswith("'"):
+            raise _error("ENV_INVALID_SYNTAX")
+        return value[1:-1].replace("\\'", "'").replace("\\\\", "\\")
+    if value.startswith('"'):
+        if len(value) < 2 or not value.endswith('"'):
+            raise _error("ENV_INVALID_SYNTAX")
+        body = value[1:-1]
+        result: list[str] = []
+        escaped = False
+        for char in body:
+            if escaped:
+                result.append({"n": "\n", "r": "\r", "t": "\t"}.get(char, char))
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            else:
+                result.append(char)
+        if escaped:
+            raise _error("ENV_INVALID_SYNTAX")
+        return "".join(result)
+    comment = re.search(r"\s+#", value)
+    return value[: comment.start()].rstrip() if comment else value
+
+
+def parse_env(
+    text_or_path: str | Path,
+    *,
+    schema: ConfigSchema | None = DEFAULT_SCHEMA,
+    allow_unknown: bool = False,
+) -> dict[str, str]:
+    if isinstance(text_or_path, Path):
+        text = text_or_path.read_text(encoding="utf-8")
+    else:
+        text = text_or_path
+    values: dict[str, str] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s?(.*)$", line)
+        if not match:
+            raise _error("ENV_INVALID_SYNTAX")
+        name, raw = match.groups()
+        if name in values:
+            raise _error("ENV_DUPLICATE_KEY")
+        if schema is not None and schema.field(name) is None and not allow_unknown:
+            raise _error("CONFIG_UNKNOWN_KEY")
+        values[name] = _parse_env_value(raw)
+    if schema is not None:
+        values = schema.normalize(values, allow_unknown=allow_unknown)
+    return values
+
+
+def _quote_env(value: Any) -> str:
+    text = str(value)
+    return "'" + text.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def render_env(
+    values: Mapping[str, Any] | ConfigRevision | ConfigDraft,
+    *,
+    schema: ConfigSchema | None = DEFAULT_SCHEMA,
+    source: SourceIdentity | None = None,
+    environment: str = "",
+    config_revision: str | None = None,
+    capability_resolver: CapabilityResolver | None = None,
+    capability_rules: Mapping[str, CapabilityRule] | None = None,
+    role_values: Mapping[str, RoleSnapshot] | None = None,
+) -> str:
+    if isinstance(values, (ConfigRevision, ConfigDraft)):
+        if capability_rules is None:
+            capability_rules = values.capability_rules
+        if role_values is None:
+            role_values = values.role_values
+        if source is None:
+            source = values.source
+        if not environment:
+            environment = values.environment
+        if config_revision is None and isinstance(values, ConfigRevision):
+            config_revision = values.revision
+        values = values.values
+    if CONTROLLED_CAPABILITY_KEY in values:
+        raise _error("CONTROL_FIELD_STATIC_VALUE_FORBIDDEN")
+    normalized = schema.normalize(values) if schema is not None else {str(k): str(v) for k, v in values.items()}
+    if schema is not None and CONTROLLED_CAPABILITY_KEY in schema.fields:
+        rule = (capability_rules or {}).get(CONTROLLED_CAPABILITY_KEY)
+        if rule != CapabilityRule(CONTROLLED_CAPABILITY_KEY):
+            raise _error("CAPABILITY_RULE_REQUIRED")
+        if role_values:
+            validate_role_database_snapshot(normalized, role_values, schema=schema)
+        if source is None or not environment:
+            raise _error("CAPABILITY_RESOLVER_REQUIRED")
+        if capability_resolver is None or not isinstance(capability_resolver, CapabilityResolver):
+            raise _error("CAPABILITY_RESOLVER_REQUIRED")
+        observation = capability_resolver.resolve(
+            environment=environment,
+            version_root=source.version_root,
+            source_commit=source.source_commit,
+            config_revision=config_revision,
+        )
+        if (
+            not isinstance(observation, CapabilityObservation)
+            or observation.key != CONTROLLED_CAPABILITY_KEY
+            or observation.resolver != "inherit_active"
+            or not observation.validated
+            or observation.source_commit != source.source_commit
+        ):
+            raise _error("CAPABILITY_OBSERVATION_UNVALIDATED")
+        if config_revision is not None and observation.config_revision != config_revision:
+            raise _error("CAPABILITY_OBSERVATION_STALE")
+        normalized[CONTROLLED_CAPABILITY_KEY] = "true" if observation.value else "false"
+    return "".join(
+        f"{name}={_quote_env(normalized[name])}\n" for name in sorted(normalized)
+    )
+
+
+@dataclass(frozen=True)
+class CurrentConfigState:
+    environment: str
+    revision: str
+    config_digest: str
+    pointer_digest: str
+
+    def as_mapping(self) -> dict[str, str]:
+        return {
+            "environment": self.environment,
+            "revision": self.revision,
+            "config_digest": self.config_digest,
+            "pointer_digest": self.pointer_digest,
+        }
+
+
+class RevisionStore(Protocol):
+    """Small seam consumed by operation finalization and status."""
+
+    def current(self) -> CurrentConfigState | None:
+        ...
+
+    def read_current(self) -> CurrentConfigState | None:
+        ...
+
+    def publish(self, *, base_revision: str, revision: ConfigRevision) -> CurrentConfigState:
+        ...
+
+    def read_revision(self, revision: str) -> ConfigRevision:
+        ...
+
+
+class CurrentConfigStore:
+    """Immutable revisions plus one CAS current pointer.
+
+    ``active-deployment.json`` is read and written only by its own explicit
+    method.  Publishing current-config never changes the historical active
+    selection field, so operations can observe base/target/third revisions
+    during finalization without rewriting deployment history.
+    """
+
+    def __init__(
+        self,
+        root: Path,
+        *,
+        environment: str,
+        reader: Any | None = None,
+        writer: Any | None = None,
+        expected_uid: int | None = 0,
+    ) -> None:
+        self.root = Path(root)
+        self.environment = environment
+        self.expected_uid = expected_uid
+        # Production defaults are the shared secure primitives.  Tests may
+        # inject a reader/writer to model Windows where directory durability
+        # is unavailable; that seam never changes the production default.
+        self._reader = reader or read_ordinary
+        self._writer = writer or atomic_write
+        self.revisions = self.root / REVISION_DIRECTORY
+        self.pointer_path = self.root / CURRENT_CONFIG_FILE
+        self.active_selection_path = self.root / ACTIVE_SELECTION_FILE
+
+    def _revision_path(self, revision: str) -> Path:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", revision):
+            raise _error("CONFIG_REVISION_INVALID")
+        return self.revisions / f"{revision}.json"
+
+    def read_current(self) -> CurrentConfigState | None:
+        if not self.pointer_path.exists():
+            return None
+        raw = self._reader(self.pointer_path, expected_uid=self.expected_uid, private=True)
+        try:
+            pointer = json.loads(raw)
+        except (UnicodeError, ValueError) as exc:
+            raise _error("CURRENT_CONFIG_INVALID") from exc
+        if not isinstance(pointer, Mapping):
+            raise _error("CURRENT_CONFIG_INVALID")
+        if pointer.get("schema_version") != CONFIG_SCHEMA_VERSION:
+            raise _error("CURRENT_CONFIG_INVALID")
+        if pointer.get("environment") != self.environment:
+            raise _error("CURRENT_CONFIG_IDENTITY_MISMATCH")
+        revision = pointer.get("revision")
+        digest = pointer.get("config_digest")
+        if not isinstance(revision, str) or not isinstance(digest, str):
+            raise _error("CURRENT_CONFIG_INVALID")
+        return CurrentConfigState(
+            environment=self.environment,
+            revision=revision,
+            config_digest=digest,
+            pointer_digest=sha256(raw),
+        )
+
+    def current(self) -> CurrentConfigState | None:
+        """Compatibility name used by the operation status seam."""
+        return self.read_current()
+
+    def read_revision(self, revision: str) -> ConfigRevision:
+        path = self._revision_path(revision)
+        raw = self._reader(path, expected_uid=self.expected_uid, private=True)
+        try:
+            data = json.loads(raw)
+            result = ConfigRevision.from_mapping(data)
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise _error("CONFIG_REVISION_INVALID") from exc
+        if (
+            data.get("schema_version") != CONFIG_SCHEMA_VERSION
+            or result.config_digest != data.get("config_digest")
+            or result.environment != self.environment
+        ):
+            raise _error("CONFIG_REVISION_INVALID")
+        return result
+
+    def read_active_selection(self) -> dict[str, Any] | None:
+        if not self.active_selection_path.exists():
+            return None
+        raw = self._reader(self.active_selection_path, expected_uid=self.expected_uid, private=True)
+        try:
+            value = json.loads(raw)
+        except (UnicodeError, ValueError) as exc:
+            raise _error("ACTIVE_SELECTION_INVALID") from exc
+        if not isinstance(value, dict):
+            raise _error("ACTIVE_SELECTION_INVALID")
+        return value
+
+    def readback(
+        self,
+        *,
+        base_revision: str,
+        target_revision: str,
+        third_revision: str | None = None,
+    ) -> dict[str, Any]:
+        """Read the CAS pointer and named immutable revisions without writes."""
+        names = [base_revision, target_revision]
+        if third_revision is not None:
+            names.append(third_revision)
+        revisions: dict[str, ConfigRevision] = {}
+        for name in dict.fromkeys(names):
+            revisions[name] = self.read_revision(name)
+        return {
+            "current": self.read_current(),
+            "active_selection": self.read_active_selection(),
+            "revisions": revisions,
+        }
+
+    def write_active_selection(self, value: Mapping[str, Any]) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        payload = canonical_bytes(dict(value))
+        self._writer(self.active_selection_path, payload, mode=0o600)
+
+    def bootstrap(self, revision: ConfigRevision) -> CurrentConfigState:
+        if revision.environment != self.environment:
+            raise _error("CURRENT_CONFIG_IDENTITY_MISMATCH")
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.revisions.mkdir(parents=True, exist_ok=True)
+        self._write_immutable_revision(revision)
+        pointer = {
+            "schema_version": CONFIG_SCHEMA_VERSION,
+            "environment": self.environment,
+            "revision": revision.revision,
+            "config_digest": revision.config_digest,
+        }
+        self._writer(self.pointer_path, canonical_bytes(pointer), mode=0o600)
+        current = self.read_current()
+        if current is None or current.revision != revision.revision:
+            raise _error("CURRENT_CONFIG_PUBLISH_UNKNOWN")
+        return current
+
+    def _write_immutable_revision(self, revision: ConfigRevision) -> None:
+        path = self._revision_path(revision.revision)
+        payload = canonical_bytes(revision.to_mapping())
+        if path.exists():
+            existing = self._reader(path, expected_uid=self.expected_uid, private=True)
+            if existing != payload:
+                raise _error("CONFIG_REVISION_IMMUTABLE")
+            return
+        self._writer(path, payload, mode=0o600, replace=False)
+
+    def publish(self, *, base_revision: str, revision: ConfigRevision) -> CurrentConfigState:
+        if revision.environment != self.environment:
+            raise _error("CURRENT_CONFIG_IDENTITY_MISMATCH")
+        current = self.read_current()
+        if current is None:
+            if base_revision:
+                raise _error("CURRENT_CONFIG_BASE_MISMATCH")
+        elif current.revision == revision.revision:
+            if current.config_digest != revision.config_digest:
+                raise _error("CONFIG_REVISION_IMMUTABLE")
+            stored = self.read_revision(revision.revision)
+            if stored.config_digest != revision.config_digest:
+                raise _error("CONFIG_REVISION_IMMUTABLE")
+            return current
+        elif current.revision != base_revision:
+            raise _error("CURRENT_CONFIG_EXTERNAL_DRIFT")
+        self.revisions.mkdir(parents=True, exist_ok=True)
+        self._write_immutable_revision(revision)
+        pointer = {
+            "schema_version": CONFIG_SCHEMA_VERSION,
+            "environment": self.environment,
+            "revision": revision.revision,
+            "config_digest": revision.config_digest,
+        }
+        expected = None
+        if current is not None:
+            expected = canonical_bytes(
+                {
+                    "schema_version": CONFIG_SCHEMA_VERSION,
+                    "environment": self.environment,
+                    "revision": current.revision,
+                    "config_digest": current.config_digest,
+                }
+            )
+        self._writer(self.pointer_path, canonical_bytes(pointer), mode=0o600, expected=expected)
+        readback = self.read_current()
+        if (
+            readback is None
+            or readback.revision != revision.revision
+            or readback.config_digest != revision.config_digest
+        ):
+            raise _error("CURRENT_CONFIG_PUBLISH_UNKNOWN")
+        return readback
+
+    def force_pointer_for_test(self, revision: ConfigRevision) -> None:
+        """Synthetic-only hook used to model a third revision in unit tests."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.revisions.mkdir(parents=True, exist_ok=True)
+        self._write_immutable_revision(revision)
+        pointer = {
+            "schema_version": CONFIG_SCHEMA_VERSION,
+            "environment": self.environment,
+            "revision": revision.revision,
+            "config_digest": revision.config_digest,
+        }
+        self._writer(self.pointer_path, canonical_bytes(pointer), mode=0o600)
+
+
+def _error(code: str) -> ReleaseError:
+    return ReleaseError(code)
+
+
+__all__ = [
+    "ACTIVE_SELECTION_FILE",
+    "APP_DATABASE_CLIENTS",
+    "APP_DATABASE_INIT_CLIENTS",
+    "ActualConfigSnapshot",
+    "AUTHORITATIVE_KEY_NAMES",
+    "AUTHORITATIVE_KEY_SOURCE_ID",
+    "AUTHORITATIVE_KEY_SOURCE_SHA256",
+    "CapabilityObservation",
+    "CapabilityRule",
+    "CapabilityResolver",
+    "ConfigDraft",
+    "ConfigPlan",
+    "ConfigRevision",
+    "ConfigSchema",
+    "ComposeRenderer",
+    "CONSUMER_ONLY_KEYS",
+    "CONTROLLED_CAPABILITY_KEY",
+    "CURRENT_CONFIG_FILE",
+    "CurrentConfigState",
+    "CurrentConfigStore",
+    "DEFAULT_SCHEMA",
+    "DatabaseClient",
+    "DriftEntry",
+    "DriftReport",
+    "FieldSpec",
+    "ReleaseError",
+    "ReconcileResult",
+    "RevisionStore",
+    "SECRET_BINDINGS",
+    "SecretBinding",
+    "SourceIdentity",
+    "RenderedConfiguration",
+    "RoleSnapshot",
+    "SecretReference",
+    "SubprocessComposeRenderer",
+    "TEMPLATE_KEYS",
+    "build_compose_render",
+    "create_plan",
+    "import_actual",
+    "map_database_clients",
+    "map_all_database_clients",
+    "parse_env",
+    "reconcile_config",
+    "render_env",
+    "three_way_drift",
+    "validate_plan",
+    "validate_role_database_snapshot",
+    "validate_secret_role_isolation",
+]

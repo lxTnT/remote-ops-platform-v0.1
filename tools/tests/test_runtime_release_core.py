@@ -1,0 +1,71 @@
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).parents[1]))
+from runtime_release.core import ReleaseError, atomic_write, canonical_bytes, read_private_json
+
+
+class CoreTests(unittest.TestCase):
+    def test_error_contains_only_fixed_code(self):
+        with self.assertRaises(ValueError):
+            ReleaseError('secret=private')
+        self.assertEqual(str(ReleaseError('INPUT_CHANGED')), 'INPUT_CHANGED')
+
+    def test_private_read_rejects_symlink(self):
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name);target=root/'target';target.write_text('{}');target.chmod(0o600)
+            try:(root/'link').symlink_to(target)
+            except OSError:self.skipTest('symlink creation unavailable locally; Linux gate required')
+            with self.assertRaisesRegex(ReleaseError,'UNSAFE_FILE'):
+                read_private_json(root/'link',expected_uid=os.getuid() if hasattr(os,'getuid') else None)
+
+    def test_canonical_serialization_is_deterministic(self):
+        self.assertEqual(canonical_bytes({'b':2,'a':1}),b'{"a":1,"b":2}\n')
+
+    def test_atomic_compare_rejects_external_change(self):
+        with tempfile.TemporaryDirectory() as name:
+            p=Path(name)/'value';p.write_bytes(b'external')
+            with self.assertRaisesRegex(ReleaseError,'INPUT_CHANGED'):
+                atomic_write(p,b'target',expected=b'base')
+            self.assertEqual(p.read_bytes(),b'external')
+
+    @unittest.skipUnless(os.name=='posix','real directory fsync requires Linux gate')
+    def test_atomic_private_publication_and_no_replace(self):
+        with tempfile.TemporaryDirectory() as name:
+            p=Path(name)/'value';atomic_write(p,b'{"revision":1}',replace=False)
+            self.assertEqual(json.loads(p.read_bytes()),{'revision':1})
+            self.assertEqual(p.stat().st_mode & 0o777,0o600)
+            with self.assertRaisesRegex(ReleaseError,'TARGET_EXISTS'):
+                atomic_write(p,b'replacement',replace=False)
+            self.assertEqual(json.loads(p.read_bytes()),{'revision':1})
+
+    @unittest.skipUnless(os.name=='posix','real directory fsync requires Linux gate')
+    def test_unknown_publication_retains_effect_and_never_rolls_back(self):
+        with tempfile.TemporaryDirectory() as name:
+            p=Path(name)/'value'
+            with patch('runtime_release.core.fsync_directory',side_effect=OSError('injected')):
+                with self.assertRaisesRegex(ReleaseError,'PUBLICATION_UNKNOWN'):
+                    atomic_write(p,b'target')
+            self.assertEqual(p.read_bytes(),b'target')
+
+    @unittest.skipUnless(os.name=='posix','real no-replace publication requires Linux gate')
+    def test_no_replace_unlink_failure_after_link_is_unknown(self):
+        with tempfile.TemporaryDirectory() as name:
+            p=Path(name)/'value';original=Path.unlink;failed=False
+            def unlink(path,*args,**kwargs):
+                nonlocal failed
+                if path.name.endswith('.stage') and not failed:
+                    failed=True
+                    raise OSError('injected stage removal failure')
+                return original(path,*args,**kwargs)
+            with patch.object(Path,'unlink',unlink):
+                with self.assertRaisesRegex(ReleaseError,'PUBLICATION_UNKNOWN'):
+                    atomic_write(p,b'target',replace=False)
+            self.assertEqual(p.read_bytes(),b'target')
+
+if __name__=='__main__':unittest.main()

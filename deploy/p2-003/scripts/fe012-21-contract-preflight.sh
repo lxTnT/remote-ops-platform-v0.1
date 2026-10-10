@@ -5,7 +5,9 @@ set -euo pipefail
 # FORWARD_MIGRATION run in the image; --host-preflight is an independent,
 # read-only validator and must prove the primary schema before Compose acts.
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-package_root="$(cd "$script_dir/.." && pwd)"
+source "$script_dir/layout_common.sh"
+script_dir="$LAYOUT_SCRIPT_ROOT"
+package_root="$LAYOUT_RUNTIME_ROOT"
 mode="${1:-SERVICE}"
 host_only=0
 [[ "${2:-}" == "--host-preflight" ]] && host_only=1
@@ -77,7 +79,7 @@ if (( host_only )); then
 
   image_dir="$(env_value OFFLINE_IMAGE_DIR)"
   if [[ -z "$image_dir" ]]; then
-    image_dir="$package_root/offline-images"
+    image_dir="$LAYOUT_IMAGE_DIR"
   elif [[ "$image_dir" != /* ]]; then
     image_dir="$package_root/$image_dir"
   fi

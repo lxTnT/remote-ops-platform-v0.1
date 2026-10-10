@@ -7,7 +7,9 @@ set -euo pipefail
 # from Docker's actual container/network metadata, not only from Compose YAML.
 # It must be run from the exact P2-003D delivery directory on Ubuntu.
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/layout_common.sh"
+ROOT_DIR="$LAYOUT_RUNTIME_ROOT"
 cd "$ROOT_DIR"
 
 fail() {
@@ -16,7 +18,7 @@ fail() {
   exit 1
 }
 
-image_dir="${OFFLINE_IMAGE_DIR:-$ROOT_DIR/offline-images}"
+image_dir="${OFFLINE_IMAGE_DIR:-$LAYOUT_IMAGE_DIR}"
 manifest="$image_dir/MANIFEST.json"
 source_commit="$(tr -d '[:space:]' < "$image_dir/SOURCE-COMMIT.txt")"
 bash "$ROOT_DIR/scripts/validate-image-provenance.sh" loaded "$manifest" "$source_commit" \

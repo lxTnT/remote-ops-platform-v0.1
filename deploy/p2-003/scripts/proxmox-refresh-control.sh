@@ -97,6 +97,8 @@ bash_pid = int(sys.argv[2])
 script_path = Path(sys.argv[3])
 arguments = sys.argv[4:]
 lock_path = Path("/run/lock/remote-ops-p2-003-proxmox-refresh-control.lock")
+parent_lock_fd: int | None = None
+parent_journal_path: Path | None = None
 gate_parent = Path("/var/lib/remote-ops")
 gate_dir = gate_parent / "proxmox-refresh-control"
 gate_file = gate_dir / "inflight.json"
@@ -160,6 +162,7 @@ output_sequence = 0
 proof_sequence = 0
 captures: list[Path] = []
 lock_held = True
+observation_values: dict[str, object] = {}
 
 
 def set_code(candidate: str) -> None:
@@ -206,6 +209,54 @@ def assert_lock() -> None:
     except OSError:
         set_code("CONTROL_LOCK_LOST")
         raise RuntimeError("CONTROL_LOCK_LOST") from None
+    assert_parent_join()
+
+
+def assert_parent_join() -> None:
+    """Require a kernel-visible inherited high-level lock and journal."""
+    if parent_lock_fd is None:
+        return
+    if parent_journal_path is None or parent_lock_fd < 0:
+        raise RuntimeError("CONTROL_PRECONDITION_CHANGED")
+    try:
+        if bash_pid != os.getppid():
+            raise OSError
+        lock_item = os.fstat(parent_lock_fd)
+        inherited = os.stat(f"/proc/{bash_pid}/fd/{parent_lock_fd}")
+        fdinfo = Path(f"/proc/{bash_pid}/fdinfo/{parent_lock_fd}").read_text(encoding="ascii")
+        if (lock_item.st_dev, lock_item.st_ino) != (inherited.st_dev, inherited.st_ino):
+            raise OSError
+        if not re.search(
+            r"^lock:\s+[0-9]+:\s+FLOCK\s+ADVISORY\s+WRITE(?:\s|$)",
+            fdinfo,
+            re.MULTILINE,
+        ):
+            raise OSError
+        journal_item = os.lstat(parent_journal_path)
+        if (
+            not stat.S_ISREG(journal_item.st_mode)
+            or stat.S_ISLNK(journal_item.st_mode)
+            or journal_item.st_nlink != 1
+            or stat.S_IMODE(journal_item.st_mode) != 0o600
+        ):
+            raise OSError
+        payload = json.loads(parent_journal_path.read_text(encoding="utf-8"))
+        if (
+            not isinstance(payload, dict)
+            or not isinstance(payload.get("operation_id"), str)
+            or not re.fullmatch(
+                r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                payload["operation_id"],
+            )
+            or payload.get("phase") in {"COMPLETE", "COMMITTED"}
+            or payload.get("status") not in {"IN_PROGRESS", "UNKNOWN", "FINALIZATION_PENDING"}
+        ):
+            raise OSError
+        bound = payload.get("high_lock_path")
+        if bound and not os.path.samestat(os.stat(bound), inherited):
+            raise OSError
+    except (OSError, UnicodeError, ValueError, TypeError, json.JSONDecodeError):
+        raise RuntimeError("CONTROL_PRECONDITION_CHANGED") from None
 
 
 def new_capture() -> Path:
@@ -1311,6 +1362,41 @@ def run_status() -> None:
     result = "PASS"
 
 
+def run_observation() -> None:
+    """Emit a bounded, non-secret observation for V2 drain decisions."""
+    global fence_state, code, result, observation_values, action
+    load_identity()
+    original_action = action
+    action = "status"
+    try:
+        rc, _, status = admin_command("status")
+        if rc != 0 or status.get("RESULT") != "PASS" or status.get("CODE") != "STATUS_OK":
+            raise RuntimeError(status.get("CODE", "CONTROL_STATE_UNAVAILABLE"))
+        drain_rc, _, drain = admin_command(
+            "inspect", phase="OBSERVATION", previous="NONE", preflight_ok=False, mode="drain"
+        )
+    finally:
+        action = original_action
+    if drain_rc != 0 or drain.get("RESULT") != "PASS" or drain.get("CODE") != "DRAIN_SNAPSHOT_OK":
+        raise RuntimeError(drain.get("CODE", "CONTROL_STATE_UNAVAILABLE"))
+    helper = load_env_helper()
+    env_snapshot = helper.snapshot(root / ".env")
+    worker_known = enumerate_worker()
+    drain_value = drain.get("DRAIN_STATE")
+    admission = {"CONFIRMED": False, "BLOCKED": True}.get(drain_value)
+    gate = gate_state()
+    observation_values = {
+        "env_enabled": helper.enabled_value(env_snapshot["raw"]),
+        "db_enabled": status.get("ENABLED") == "true",
+        "worker_state": worker_env_state if worker_known else "UNKNOWN",
+        "admission": admission,
+        "inflight": None if gate == "MALFORMED" else gate == "PRESENT",
+    }
+    fence_state = status.get("FENCE_STATE", "UNKNOWN")
+    set_code("STATUS_OK")
+    result = "PASS"
+
+
 def run_enable() -> None:
     global worker_id, worker_env_state, worker_valid, control_code, fence_state
     global residual_present, drain_state, result, env_change, enable_owned_worker
@@ -1633,7 +1719,10 @@ try:
     if arguments[0] == "status" and len(arguments) == 1:
         action, reason = "status", ""
         deadline = time.monotonic() + 15
-    elif arguments[0] in {"enable", "disable"} and len(arguments) == 3 and arguments[1] == "--reason":
+    elif arguments[0] == "observation" and len(arguments) == 1:
+        action, reason = "observation", ""
+        deadline = time.monotonic() + 30
+    elif arguments[0] in {"enable", "disable"} and len(arguments) >= 3 and arguments[1] == "--reason":
         action, reason = arguments[0], arguments[2]
         deadline = time.monotonic() + 180
         allowed = {"ACTIVATION_BEGIN"} if action == "enable" else {
@@ -1641,8 +1730,20 @@ try:
         }
         if reason not in allowed:
             raise RuntimeError("CONTROL_REQUEST_INVALID")
+        tail = arguments[3:]
+        if tail:
+            if len(tail) != 4 or tail[0] != "--parent-fd" or tail[2] != "--parent-journal":
+                raise RuntimeError("CONTROL_REQUEST_INVALID")
+            try:
+                parent_lock_fd = int(tail[1])
+            except (TypeError, ValueError):
+                raise RuntimeError("CONTROL_REQUEST_INVALID") from None
+            parent_journal_path = Path(tail[3])
+            if parent_lock_fd < 0 or not parent_journal_path.is_absolute():
+                raise RuntimeError("CONTROL_REQUEST_INVALID")
     else:
         raise RuntimeError("CONTROL_REQUEST_INVALID")
+    assert_parent_join()
     fds = os.stat(lock_path), os.stat(f"/proc/{bash_pid}/fd/9")
     if (fds[0].st_dev, fds[0].st_ino) != (fds[1].st_dev, fds[1].st_ino):
         raise RuntimeError("CONTROL_LOCK_LOST")
@@ -1672,6 +1773,9 @@ try:
     if action == "status":
         initialize_inputs()
         run_status()
+    elif action == "observation":
+        initialize_inputs()
+        run_observation()
     else:
         initialize_inputs()
         if action == "enable":
@@ -1713,5 +1817,10 @@ finally:
     print(f"FENCE_STATE: {fence_state}")
     print(f"DRAIN_STATE: {drain_state}")
     print(f"RESIDUAL_PRESENT: {str(residual_present).lower()}")
+    if action == "observation" and observation_values:
+        print(
+            "OBSERVATION: "
+            + json.dumps(observation_values, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+        )
 sys.exit(0 if result == "PASS" else 1)
 PY

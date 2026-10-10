@@ -42,6 +42,33 @@ def enabled_value(raw):
     return _key(raw)[3]["value"].strip(b"'\"") == b"true"
 
 
+def restore_owned_bytes(raw, trusted):
+    """Restore the fixed owned capability while preserving current bytes.
+
+    ``trusted`` is a complete, previously accepted snapshot.  This helper is
+    intentionally narrower than a setter: it accepts no caller-selected key
+    and it rejects any non-capability drift before producing replacement bytes.
+    The legacy ``enabled_bytes`` path remains true-only for the original root
+    control contract.
+    """
+    current_lines, current_index, current_start, current_match = _key(raw)
+    trusted_lines, trusted_index, _trusted_start, trusted_match = _key(trusted)
+    current_non_key = b"".join(
+        line for index, line in enumerate(current_lines) if index != current_index
+    )
+    trusted_non_key = b"".join(
+        line for index, line in enumerate(trusted_lines) if index != trusted_index
+    )
+    if current_non_key != trusted_non_key:
+        raise RuntimeError("CONTROL_INPUT_CHANGED")
+    current_lines[current_index] = (
+        current_lines[current_index][:current_start]
+        + trusted_match["value"]
+        + current_match["tail"]
+    )
+    return b"".join(current_lines)
+
+
 def file_identity(info):
     return (
         info.st_dev,

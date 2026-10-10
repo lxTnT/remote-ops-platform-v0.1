@@ -1,7 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LAYOUT_HELPER="$SCRIPT_DIR/runtime-layout.py"
+layout_value() {
+  python3 - "$1" "$2" <<'PY'
+import json
+import sys
+value = json.loads(sys.argv[2]).get(sys.argv[1])
+if value is None:
+    raise SystemExit(1)
+print(value)
+PY
+}
+current_layout_json="$(python3 "$LAYOUT_HELPER" --allow-legacy "$SCRIPT_DIR")" || exit 1
+CURRENT_PACKAGE_ROOT="$(layout_value root "$current_layout_json")" || exit 1
+ROOT_DIR="$(layout_value runtime_root "$current_layout_json")" || exit 1
 cd "$ROOT_DIR"
 LEGACY_R2_SOURCE_COMMIT='1c7833258a9f8a0c96380de3b0ccf28e18a87c6e'
 
@@ -58,8 +72,10 @@ previous_package_input="${1:-${PREVIOUS_PACKAGE_DIR:-}}"
 [[ -n "$previous_package_input" ]] || fail
 [[ "$#" -le 1 ]] || fail
 
-previous_package_dir="$(cd "$previous_package_input" 2>/dev/null && pwd -P)" || fail
-current_package_dir="$(realpath -e "$ROOT_DIR/../..")" || fail
+previous_layout_json="$(python3 "$LAYOUT_HELPER" --allow-legacy "$previous_package_input")" || fail
+previous_package_dir="$(layout_value root "$previous_layout_json")" || fail
+previous_root="$(layout_value runtime_root "$previous_layout_json")" || fail
+current_package_dir="$CURRENT_PACKAGE_ROOT"
 [[ "$previous_package_dir" != "$current_package_dir" ]] || fail
 current_parent_dir="$(realpath -e "$current_package_dir/..")" || fail
 previous_parent_dir="$(realpath -e "$previous_package_dir/..")" || fail
@@ -71,7 +87,7 @@ current_manifest="$current_package_dir/MANIFEST-SHA256.txt"
 [[ -f "$current_manifest" && -r "$current_manifest" ]] || fail
 current_binder_sha="$(sha256sum "$current_binder" | awk '{print $1}')" || fail
 manifest_binder_sha="$(awk '
-  $2 == "deploy/p2-003/scripts/bind-extension-jar.sh" {
+  $2 == "scripts/bind-extension-jar.sh" || $2 == "deploy/p2-003/scripts/bind-extension-jar.sh" {
     count++
     print $1
   }
@@ -151,8 +167,6 @@ else
   [[ "$approved_manifest_sha" =~ ^[0-9a-fA-F]{64}$ ]] || fail
 fi
 
-previous_root="$previous_package_dir/deploy/p2-003"
-[[ -d "$previous_root" ]] || fail
 [[ -f "$previous_root/scripts/ubuntu-deploy.sh" ]] || fail
 previous_env="$previous_root/.env"
 previous_source="$previous_package_dir/SOURCE-COMMIT.txt"

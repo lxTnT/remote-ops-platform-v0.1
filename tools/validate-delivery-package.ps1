@@ -193,6 +193,60 @@ function Assert-ApprovedRollbackSnapshot {
     return $document
 }
 
+function Assert-FlatV2Package {
+    param(
+        [object[]]$PackageFiles,
+        [string]$Root,
+        [string]$Repository
+    )
+    $versionFile = @($PackageFiles | Where-Object { $_.Relative -eq 'VERSION.json' })
+    if ($versionFile.Count -ne 1) { throw 'flat-v2 package must contain exactly one VERSION.json' }
+    try { $version = Get-Content -Raw -LiteralPath $versionFile[0].File.FullName | ConvertFrom-Json }
+    catch { throw 'flat-v2 VERSION.json is invalid' }
+    if ($version.schema_version -ne 2 -or $version.layout -cne 'flat-v2' -or
+        [string]$version.product_version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$' -or
+        [string]$version.source_commit -notmatch '^[0-9a-f]{40}$' -or
+        [string]$version.source_manifest_digest -notmatch '^[0-9a-f]{64}$') {
+        throw 'flat-v2 VERSION.json contract is invalid'
+    }
+    $sourceFiles = @($PackageFiles | Where-Object { $_.Relative -eq 'SOURCE-COMMIT.txt' })
+    if ($sourceFiles.Count -ne 1 -or (Get-Content -Raw -LiteralPath $sourceFiles[0].File.FullName).Trim() -cne [string]$version.source_commit) {
+        throw 'flat-v2 SOURCE-COMMIT binding is invalid'
+    }
+    if ($null -eq $version.required_db_schemas -or @($version.required_db_schemas).Count -lt 1) {
+        throw 'flat-v2 VERSION.json is missing derived DB schema contract'
+    }
+    foreach ($required in @(
+        'RELEASE-NOTES.md',
+        'scripts/runtime-layout.py',
+        'scripts/layout_common.sh',
+        'scripts/ubuntu-preflight.sh',
+        'scripts/ubuntu-deploy.sh',
+        'scripts/ubuntu-validate.sh',
+        'scripts/fe012-21-contract-preflight.sh',
+        'scripts/verify-guacamole-catalog-binding.sh',
+        'scripts/p2-003e-precheck.sh',
+        'scripts/p2-003e-record-readiness.sh',
+        'templates/.env.example'
+    )) {
+        if (@($PackageFiles | Where-Object { $_.Relative -ceq $required }).Count -ne 1) {
+            throw "flat-v2 package is missing $required"
+        }
+    }
+    $manifestFiles = @($PackageFiles | Where-Object { $_.Relative -eq 'offline-images/MANIFEST.json' })
+    if ($manifestFiles.Count -ne 1) { throw 'flat-v2 image Manifest is missing' }
+    $imageManifest = Get-Content -Raw -LiteralPath $manifestFiles[0].File.FullName | ConvertFrom-Json
+    Assert-P2ImageManifest -Entries @($imageManifest) -SourceCommit ([string]$version.source_commit) `
+        -ArchiveRoot $manifestFiles[0].File.DirectoryName -GitRepository $Repository
+    $jar = @($PackageFiles | Where-Object { $_.Relative -eq 'extensions/remote-ops-guacamole.jar' })
+    $sidecar = @($PackageFiles | Where-Object { $_.Relative -eq 'extensions/remote-ops-guacamole.jar.sha256' })
+    if ($jar.Count -ne 1 -or $sidecar.Count -ne 1) { throw 'flat-v2 extension JAR material is incomplete' }
+    $declared = ((Get-Content -Raw -LiteralPath $sidecar[0].File.FullName).Trim() -split '\s+')[0].ToLowerInvariant()
+    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $jar[0].File.FullName).Hash.ToLowerInvariant()
+    if ($declared -ne $actual) { throw 'flat-v2 extension JAR checksum mismatch' }
+    Assert-ExtensionJarSourceCommit -JarPath $jar[0].File.FullName -SourceCommit ([string]$version.source_commit)
+}
+
 try {
     Expand-Archive -LiteralPath $zip -DestinationPath $tmp
     $textFiles = @(Get-ChildItem -LiteralPath $tmp -Recurse -File | Where-Object {
@@ -223,6 +277,17 @@ try {
     $packageFiles = Get-PackageFiles -Root $tmp
     Assert-PackageManifestSha -PackageFiles $packageFiles
     Assert-NoSensitivePackageContent -PackageFiles $packageFiles
+
+    $flatV2Version = @($packageFiles | Where-Object { $_.Relative -eq 'VERSION.json' })
+    if ($flatV2Version.Count -eq 1) {
+        Assert-FlatV2Package -PackageFiles $packageFiles -Root $tmp -Repository $repoRoot
+        Write-Output 'RESULT: PASS'
+        Write-Output 'LAYOUT=flat-v2'
+        Write-Output 'MATERIAL_STATUS=MATERIAL_READY'
+        Write-Output 'CRLF_DEPLOYMENT_TEXT_FILE_COUNT=0'
+        Write-Output 'NESTED_ZIP_COUNT=0'
+        return
+    }
 
     $readmeFiles = @($packageFiles | Where-Object { $_.Relative -eq 'P2-003-DELIVERY-README.md' })
     if ($readmeFiles.Count -ne 1) { throw 'Delivery ZIP must contain exactly one delivery README' }

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/layout_common.sh"
+ROOT_DIR="$LAYOUT_RUNTIME_ROOT"
 cd "$ROOT_DIR"
 env_value() {
   local key="$1"
@@ -630,7 +632,7 @@ run_empty_database_probe() {
 
 load_images() {
   load_deploy_identity
-  local image_dir="${OFFLINE_IMAGE_DIR:-$ROOT_DIR/offline-images}"
+  local image_dir="${OFFLINE_IMAGE_DIR:-$LAYOUT_IMAGE_DIR}"
   [[ -d "$image_dir" ]] || fail "offline image directory is missing"
   shopt -s nullglob
   local archives=("$image_dir"/*.tar)

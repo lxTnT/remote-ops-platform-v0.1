@@ -1,0 +1,534 @@
+from __future__ import annotations
+
+import json
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+from unittest.mock import patch
+
+
+TOOLS = Path(__file__).parents[1]
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+
+from runtime_release.config import (  # noqa: E402
+    ACTIVE_SELECTION_FILE,
+    AUTHORITATIVE_KEY_NAMES,
+    AUTHORITATIVE_KEY_SOURCE_ID,
+    CONTROLLED_CAPABILITY_KEY,
+    ConfigRevision,
+    CapabilityObservation,
+    CurrentConfigStore,
+    DEFAULT_SCHEMA,
+    ReleaseError,
+    RenderedConfiguration,
+    RoleSnapshot,
+    SourceIdentity,
+    build_compose_render,
+    create_plan,
+    import_actual,
+    map_database_clients,
+    parse_env,
+    reconcile_config,
+    render_env,
+    three_way_drift,
+    validate_plan,
+    validate_secret_role_isolation,
+)
+
+
+SOURCE = SourceIdentity(
+    version_root="/synthetic/releases/v2",
+    source_commit="a" * 40,
+    material_digest="b" * 64,
+)
+
+
+class Resolver:
+    def __init__(self, value: bool = True, stale_revision: str | None = None) -> None:
+        self.value = value
+        self.stale_revision = stale_revision
+        self.calls: list[dict[str, Any]] = []
+
+    def resolve(self, **kwargs: Any) -> CapabilityObservation:
+        self.calls.append(kwargs)
+        return CapabilityObservation(
+            key=CONTROLLED_CAPABILITY_KEY,
+            value=self.value,
+            resolver="inherit_active",
+            validated=True,
+            source_commit=kwargs["source_commit"],
+            config_revision=self.stale_revision if self.stale_revision is not None else kwargs.get("config_revision"),
+        )
+
+
+class FakeComposeAdapter:
+    def __init__(self, rendered: dict[str, Any]) -> None:
+        self.rendered = rendered
+        self.calls: list[tuple[str, dict[str, str]]] = []
+
+    def render_json(self, compose_text: str, env: dict[str, str]) -> dict[str, Any]:
+        self.calls.append((compose_text, dict(env)))
+        return self.rendered
+
+
+def values() -> dict[str, str]:
+    result = DEFAULT_SCHEMA.example_values()
+    result.update(
+        {
+            "COMPOSE_PROJECT_NAME": "synthetic",
+            "APP_MYSQL_DATABASE": "app_actual",
+            "APP_MYSQL_USER": "app_user",
+            "GATEWAY_MYSQL_DATABASE": "gateway_actual",
+            "GATEWAY_MYSQL_USER": "gateway_user",
+            "GUACAMOLE_MYSQL_DATABASE": "guac_actual",
+            "GUACAMOLE_MYSQL_USER": "guac_user",
+            "APP_CORS_ORIGINS": '["http://literal$origin"]',
+            "APP_PROXMOX_API_BASE_URL": "https://pve.example.invalid/api2/json",
+        }
+    )
+    return result
+
+
+def actual_values() -> dict[str, str]:
+    template = Path(__file__).parents[2] / "deploy" / "p2-003" / ".env.example"
+    result = parse_env(template, schema=DEFAULT_SCHEMA)
+    result.update(
+        {
+            "APP_MYSQL_VOLUME_NAME": "synthetic-app-volume",
+            "GATEWAY_MYSQL_VOLUME_NAME": "synthetic-gateway-volume",
+            "GUAC_MYSQL_VOLUME_NAME": "synthetic-guac-volume",
+            "GUAC_SCHEMA_VOLUME_NAME": "synthetic-schema-volume",
+            "GUAC_TRANSFER_VOLUME_NAME": "synthetic-transfer-volume",
+            "OFFLINE_IMAGE_DIR": "/synthetic/offline-images",
+            "APP_MYSQL_DATABASE": "app_actual",
+            "APP_MYSQL_USER": "app_user",
+            "GATEWAY_MYSQL_DATABASE": "gateway_actual",
+            "GATEWAY_MYSQL_USER": "gateway_user",
+            "GUACAMOLE_MYSQL_DATABASE": "guac_actual",
+            "GUACAMOLE_MYSQL_USER": "guac_user",
+            CONTROLLED_CAPABILITY_KEY: "true",
+        }
+    )
+    return result
+
+
+def actual_env_text(control: str = "true") -> str:
+    values = actual_values()
+    values[CONTROLLED_CAPABILITY_KEY] = control
+    return "".join(f"{key}={values[key]}\n" for key in sorted(values))
+
+
+def role_snapshots() -> dict[str, RoleSnapshot]:
+    raw = {
+        "api": {
+            "environment": {
+                "APP_DATABASE_HOST": "app-mysql",
+                "APP_DATABASE_PORT": "3306",
+                "APP_DATABASE_NAME": "app_actual",
+                "APP_DATABASE_USER": "app_user",
+            },
+            "secret_refs": ["app_db_password", "app_gateway_key"],
+            "bind_refs": ["guac-transfer:/transfer:rw"],
+        },
+        "sync-worker": {"APP_DATABASE_NAME": "app_actual", "APP_DATABASE_USER": "app_user"},
+        "revoke-worker": {"APP_DATABASE_NAME": "app_actual", "APP_DATABASE_USER": "app_user"},
+        "proxmox-refresh-worker": {"APP_DATABASE_NAME": "app_actual", "APP_DATABASE_USER": "app_user"},
+        "gateway": {"GATEWAY_DATABASE_NAME": "gateway_actual", "GATEWAY_DATABASE_USER": "gateway_user"},
+        "gateway-worker": {"GATEWAY_DATABASE_NAME": "gateway_actual", "GATEWAY_DATABASE_USER": "gateway_user"},
+        "guacamole": {"MYSQL_DATABASE": "guac_actual", "MYSQL_USERNAME": "guac_user"},
+    }
+    return {role: RoleSnapshot.from_mapping(role, value) for role, value in raw.items()}
+
+
+def actual_draft():
+    return import_actual(
+        actual_env_text(),
+        environment="synthetic",
+        source=SOURCE,
+        role_values=role_snapshots(),
+    )
+
+
+def revision(revision_id: str, **updates: str) -> ConfigRevision:
+    draft = actual_draft()
+    static_values = dict(draft.values)
+    static_values.update(updates)
+    return ConfigRevision.from_values(
+        revision_id,
+        draft.environment,
+        draft.source,
+        static_values,
+        role_values=draft.role_values,
+        capability_rules=draft.capability_rules,
+    )
+
+
+class ConfigTests(unittest.TestCase):
+    def test_schema_owns_template_and_actual_consumer_keys(self) -> None:
+        self.assertGreaterEqual(len(DEFAULT_SCHEMA.fields), 107)
+        self.assertEqual(len(AUTHORITATIVE_KEY_NAMES), 113)
+        self.assertEqual(AUTHORITATIVE_KEY_SOURCE_ID, "GOV_V2_01_CACHED_ENV_01")
+        self.assertTrue(DEFAULT_SCHEMA.authoritative_coverage_complete)
+        self.assertTrue(
+            DEFAULT_SCHEMA.from_authoritative_names(AUTHORITATIVE_KEY_NAMES)
+            .authoritative_coverage_complete
+        )
+        self.assertEqual(
+            DEFAULT_SCHEMA.field(CONTROLLED_CAPABILITY_KEY).ownership,
+            "controlled_capability",
+        )
+        self.assertEqual(DEFAULT_SCHEMA.field("API_IMAGE").ownership, "generated")
+        for key in (
+            "APP_ENVIRONMENT",
+            "APP_LOG_LEVEL",
+            "APP_LOCAL_PASSWORD_ENABLED",
+            "APP_MYSQL_VOLUME_NAME",
+            "GATEWAY_MYSQL_VOLUME_NAME",
+        ):
+            self.assertIsNotNone(DEFAULT_SCHEMA.field(key))
+
+    def test_env_roundtrip_is_literal_and_rejects_duplicate_or_unknown(self) -> None:
+        source = "A='literal$one'\nB=\"quote\\\" and $two\"\nC='back\\\\slash\\'quote'\n"
+        parsed = parse_env(source, schema=None)
+        self.assertEqual(
+            parsed,
+            {"A": "literal$one", "B": 'quote" and $two', "C": "back\\slash'quote"},
+        )
+        rendered = render_env(parsed, schema=None)
+        self.assertEqual(parse_env(rendered, schema=None), parsed)
+        with self.assertRaisesRegex(ReleaseError, "ENV_DUPLICATE_KEY"):
+            parse_env("A=one\nA=two\n", schema=None)
+        with self.assertRaisesRegex(ReleaseError, "CONFIG_UNKNOWN_KEY"):
+            parse_env("NO_SUCH_KEY=value\n", schema=DEFAULT_SCHEMA)
+
+    def test_import_maps_seven_application_clients_without_standard_fallback(self) -> None:
+        with self.assertRaisesRegex(ReleaseError, "CONFIG_ROLE_SNAPSHOT_MISSING"):
+            import_actual(actual_env_text(), environment="synthetic", source=SOURCE, role_values={})
+        role_values = role_snapshots()
+        draft = import_actual(
+            actual_env_text(),
+            environment="synthetic",
+            source=SOURCE,
+            role_values=role_values,
+        )
+        clients = map_database_clients(draft.values)
+        self.assertEqual(len(clients), 7)
+        self.assertEqual(
+            {client.client for client in clients},
+            {
+                "api",
+                "sync-worker",
+                "revoke-worker",
+                "proxmox-refresh-worker",
+                "gateway",
+                "gateway-worker",
+                "guacamole",
+            },
+        )
+        self.assertEqual(
+            {client.database for client in clients},
+            {"app_actual", "gateway_actual", "guac_actual"},
+        )
+        self.assertEqual(draft.role_values["api"].environment["APP_DATABASE_NAME"], "app_actual")
+        self.assertIn("app_db_password", draft.role_values["api"].allowed_secrets)
+        self.assertEqual(draft.role_values["api"].fact_scope, "actual")
+        role_values["api"] = RoleSnapshot.from_mapping(
+            "api",
+            {"APP_DATABASE_NAME": "standard_wrong", "APP_DATABASE_USER": "app_user"},
+        )
+        with self.assertRaisesRegex(ReleaseError, "CONFIG_DATABASE_MAPPING_MISMATCH"):
+            import_actual(actual_env_text(), environment="synthetic", source=SOURCE, role_values=role_values)
+        missing = dict(draft.values)
+        del missing["APP_MYSQL_DATABASE"]
+        with self.assertRaisesRegex(ReleaseError, "CONFIG_DATABASE_MAPPING_INCOMPLETE"):
+            map_database_clients(missing)
+
+    def test_controlled_capability_uses_validated_resolver(self) -> None:
+        draft = import_actual(
+            actual_env_text(),
+            environment="synthetic",
+            source=SOURCE,
+            role_values=role_snapshots(),
+        )
+        with self.assertRaisesRegex(ReleaseError, "CAPABILITY_RESOLVER_REQUIRED"):
+            render_env(draft, schema=DEFAULT_SCHEMA, source=SOURCE)
+        resolver = Resolver(value=False)
+        rendered = render_env(
+            draft,
+            schema=DEFAULT_SCHEMA,
+            source=SOURCE,
+            environment="synthetic",
+            config_revision="base",
+            capability_resolver=resolver,
+        )
+        self.assertIn("APP_PROXMOX_BACKGROUND_REFRESH_ENABLED='false'", rendered)
+        self.assertEqual(len(resolver.calls), 1)
+        revision = ConfigRevision.from_draft("r-render", draft)
+        revision_rendered = render_env(
+            revision,
+            capability_resolver=Resolver(value=True),
+        )
+        self.assertIn("APP_MYSQL_DATABASE='app_actual'", revision_rendered)
+        self.assertIn("APP_PROXMOX_BACKGROUND_REFRESH_ENABLED='true'", revision_rendered)
+        stale = Resolver(value=False, stale_revision="old")
+        with self.assertRaisesRegex(ReleaseError, "CAPABILITY_OBSERVATION_STALE"):
+            render_env(
+                draft,
+                schema=DEFAULT_SCHEMA,
+                source=SOURCE,
+                environment="synthetic",
+                config_revision="target",
+                capability_resolver=stale,
+            )
+
+    def test_actual_control_bool_becomes_private_fact_and_static_revision_rule(self) -> None:
+        draft_true = actual_draft()
+        self.assertTrue(draft_true.actual_capability_facts[CONTROLLED_CAPABILITY_KEY])
+        self.assertNotIn(CONTROLLED_CAPABILITY_KEY, draft_true.values)
+        self.assertNotIn(CONTROLLED_CAPABILITY_KEY, draft_true.to_mapping()["values"])
+        self.assertNotIn("actual_capability_facts", draft_true.to_mapping())
+        draft_false_values = actual_env_text(control="false")
+        draft_false = import_actual(
+            draft_false_values,
+            environment="synthetic",
+            source=SOURCE,
+            role_values=role_snapshots(),
+        )
+        self.assertFalse(draft_false.actual_capability_facts[CONTROLLED_CAPABILITY_KEY])
+        self.assertEqual(
+            draft_false.capability_rules[CONTROLLED_CAPABILITY_KEY].resolver,
+            "inherit_active",
+        )
+        with self.assertRaisesRegex(ReleaseError, "CONTROL_FIELD_STATIC_VALUE_FORBIDDEN"):
+            ConfigRevision.from_values(
+                "bad",
+                "synthetic",
+                SOURCE,
+                {**draft_true.values, CONTROLLED_CAPABILITY_KEY: "true"},
+                role_values=draft_true.role_values,
+                capability_rules=draft_true.capability_rules,
+            )
+
+    def test_compose_readback_and_secret_role_isolation(self) -> None:
+        compose = {
+            "services": {
+                "api": {"secrets": ["app_db_password", "app_gateway_key"]},
+                "gateway": {"secrets": ["gateway_key", "extension_key"]},
+                "guacamole": {"secrets": ["extension_key"]},
+            }
+        }
+        adapter = FakeComposeAdapter(compose)
+        compose_values = values()
+        compose_values["APP_LOG_LEVEL"] = "O'Reilly$literal"
+        compose_values.pop(CONTROLLED_CAPABILITY_KEY)
+        result = build_compose_render(
+            "services: {}\n",
+            compose_values,
+            renderer=adapter,
+            schema=None,
+        )
+        self.assertEqual(result.compose_json, compose)
+        self.assertIsInstance(result, RenderedConfiguration)
+        self.assertEqual(len(adapter.calls), 1)
+        self.assertEqual(adapter.calls[0][1]["APP_CORS_ORIGINS"], '["http://literal$origin"]')
+        self.assertEqual(adapter.calls[0][1]["APP_LOG_LEVEL"], "O'Reilly$literal")
+        validate_secret_role_isolation(compose)
+        compose["services"]["gateway"]["secrets"].append("app_db_password")
+        with self.assertRaisesRegex(ReleaseError, "SECRET_ROLE_VIOLATION"):
+            validate_secret_role_isolation(compose)
+
+    def test_known_compose_role_secret_projection_is_isolated(self) -> None:
+        validate_secret_role_isolation(
+            {
+                "services": {
+                    "app-mysql": {"secrets": ["app_db_password", "app_db_root_password"]},
+                    "app-migrate": {"secrets": ["app_db_password"]},
+                    "api": {
+                        "secrets": [
+                            "app_db_password",
+                            "app_gateway_key",
+                            "app_control_key",
+                            "app_event_key",
+                            "proxmox_api_token",
+                            "proxmox_ca_bundle.crt",
+                            "gateway_tls_ca",
+                            "api_tls_cert",
+                            "api_tls_key",
+                        ]
+                    },
+                    "sync-worker": {"secrets": ["app_db_password", "feishu_app_secret", "feishu_base_app_token"]},
+                    "gateway": {
+                        "secrets": [
+                            "gateway_db_password",
+                            "gateway_key",
+                            "control_key",
+                            "event_key",
+                            "extension_key",
+                            "api_tls_ca",
+                            "gateway_tls_cert",
+                            "gateway_tls_key",
+                        ]
+                    },
+                    "gateway-worker": {
+                        "secrets": [
+                            "gateway_db_password",
+                            "gateway_key",
+                            "control_key",
+                            "event_key",
+                            "api_tls_ca",
+                        ]
+                    },
+                    "guac-db": {"secrets": ["guac_db_password", "guac_db_root_password"]},
+                    "guac-db-init": {"secrets": ["guac_db_password"]},
+                    "guacamole": {
+                        "secrets": ["guac_db_password", "extension_key", "gateway_tls_ca", "guac_connection_catalog"]
+                    },
+                }
+            }
+        )
+
+    def test_actual_role_refs_must_be_expressed_by_compose_readback(self) -> None:
+        draft = actual_draft()
+        services: dict[str, dict[str, Any]] = {}
+        for role, snapshot in draft.role_values.items():
+            client = snapshot.database_client
+            if client is None:
+                continue
+            if client.database_role == "app":
+                environment = {
+                    "APP_DATABASE_NAME": client.database,
+                    "APP_DATABASE_USER": client.username,
+                }
+            elif client.database_role == "gateway":
+                environment = {
+                    "GATEWAY_DATABASE_NAME": client.database,
+                    "GATEWAY_DATABASE_USER": client.username,
+                }
+            else:
+                environment = {
+                    "MYSQL_DATABASE": client.database,
+                    "MYSQL_USERNAME": client.username,
+                }
+            services[role] = {
+                "environment": environment,
+                "secrets": [item.compose_name for item in snapshot.secret_refs],
+                "volumes": list(snapshot.bind_refs),
+            }
+        rendered = {"services": services}
+        result = build_compose_render(
+            "services: {}\n",
+            draft,
+            renderer=FakeComposeAdapter(rendered),
+            capability_resolver=Resolver(value=False),
+        )
+        self.assertEqual(result.role_values["api"].database_client.database, "app_actual")
+        services["api"]["environment"]["APP_DATABASE_NAME"] = "wrong"
+        with self.assertRaisesRegex(ReleaseError, "CONFIG_ROLE_REFERENCE_UNEXPRESSED"):
+            build_compose_render(
+                "services: {}\n",
+                draft,
+                renderer=FakeComposeAdapter({"services": services}),
+                capability_resolver=Resolver(value=False),
+            )
+
+    def test_control_field_adopt_is_rejected_but_ordinary_adopt_and_restore_work(self) -> None:
+        base = values()
+        current = dict(base)
+        current[CONTROLLED_CAPABILITY_KEY] = "true"
+        current["APP_LOG_LEVEL"] = "DEBUG"
+        target = dict(base)
+        with self.assertRaisesRegex(ReleaseError, "CONTROL_FIELD_ADOPT_UNSUPPORTED"):
+            reconcile_config(base, current, target, action="adopt")
+        with self.assertRaisesRegex(ReleaseError, "CONTROL_FIELD_RESTORE_UNSUPPORTED"):
+            reconcile_config(base, current, target, action="restore")
+        adopted = reconcile_config(
+            base,
+            current,
+            target,
+            action="adopt",
+            fields=("APP_LOG_LEVEL",),
+        )
+        self.assertEqual(adopted.values["APP_LOG_LEVEL"], "DEBUG")
+        restored = reconcile_config(
+            base,
+            current,
+            target,
+            action="restore",
+            fields=("APP_LOG_LEVEL",),
+        )
+        self.assertEqual(restored.values["APP_LOG_LEVEL"], base["APP_LOG_LEVEL"])
+
+    def test_generated_field_reconcile_is_rejected(self) -> None:
+        base = values()
+        current = dict(base)
+        current["API_IMAGE"] = "synthetic/api_image:changed"
+        with self.assertRaisesRegex(ReleaseError, "GENERATED_FIELD_RECONCILE_UNSUPPORTED"):
+            reconcile_config(base, current, base, action="adopt")
+
+    def test_stale_plan_fingerprint_is_rejected(self) -> None:
+        base = revision("base")
+        target = revision("target", APP_LOG_LEVEL="DEBUG")
+        plan = create_plan(base, target, allowed_fields=("APP_LOG_LEVEL",))
+        changed = dict(base.values)
+        changed["APP_LOG_LEVEL"] = "WARNING"
+        with self.assertRaisesRegex(ReleaseError, "CONFIG_PLAN_STALE"):
+            validate_plan(
+                plan,
+                current_revision="base",
+                current_values=changed,
+                source=SOURCE,
+                role_values=base.role_values,
+                capability_rules=base.capability_rules,
+            )
+        validate_plan(
+            plan,
+            current_revision="base",
+            current_values=base.values,
+            source=SOURCE,
+            role_values=base.role_values,
+            capability_rules=base.capability_rules,
+        )
+
+    def test_current_config_publish_is_cas_and_does_not_rewrite_active_selection(self) -> None:
+        with TemporaryDirectory() as directory:
+            store = CurrentConfigStore(
+                Path(directory),
+                environment="synthetic",
+                reader=lambda path, **_: Path(path).read_bytes(),
+            )
+            base = revision("base")
+            target = revision("target", APP_LOG_LEVEL="DEBUG")
+            with patch("runtime_release.core.fsync_directory"):
+                store.bootstrap(base)
+            active = {"environment_ref": "synthetic", "config_revision_at_selection": "legacy"}
+            with patch("runtime_release.core.fsync_directory"):
+                store.write_active_selection(active)
+                store.publish(base_revision="base", revision=target)
+            self.assertEqual(store.read_current().revision, "target")
+            self.assertEqual(store.read_active_selection(), active)
+            loaded = store.read_revision("target")
+            self.assertEqual(loaded.role_values["api"].environment["APP_DATABASE_NAME"], "app_actual")
+            self.assertNotIn(CONTROLLED_CAPABILITY_KEY, loaded.values)
+            third = revision("third", APP_LOG_LEVEL="ERROR")
+            with patch("runtime_release.core.fsync_directory"):
+                store.force_pointer_for_test(third)
+            with self.assertRaisesRegex(ReleaseError, "CURRENT_CONFIG_EXTERNAL_DRIFT"):
+                store.publish(base_revision="base", revision=target)
+
+    def test_revision_serialization_never_contains_secret_content(self) -> None:
+        draft = actual_draft()
+        revision = ConfigRevision.from_draft("r1", draft)
+        raw = json.dumps(revision.to_mapping(), sort_keys=True)
+        self.assertNotIn("actual-secret", raw)
+        self.assertNotIn(CONTROLLED_CAPABILITY_KEY, revision.values)
+        self.assertEqual(
+            revision.capability_rules[CONTROLLED_CAPABILITY_KEY].resolver,
+            "inherit_active",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

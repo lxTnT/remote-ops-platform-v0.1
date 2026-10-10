@@ -1,0 +1,1218 @@
+"""Bounded V2 operations and deployment journals.
+
+This module owns the orchestration seam.  It does not know the business
+database or a product specific schema.  A small action adapter supplies the
+real PVE control and Compose observations; tests use the same interface with a
+temporary fake adapter.  Read-only actions never invoke a mutating command.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
+
+from .core import ReleaseError, atomic_write, canonical_bytes, read_ordinary, read_private_json
+from .config import ConfigPlan, CurrentConfigStore, RevisionStore
+from .locks import HeldLock, HighMutex
+from .owner import (
+    ActionOutcome,
+    ControlObservation,
+    FakeControlAdapter,
+    OwnerController,
+    OwnerResult,
+)
+
+
+class OperationError(ReleaseError):
+    pass
+
+
+CONFIG_PHASES = (
+    "PREPARED",
+    "FILES_STAGED",
+    "QUIESCED",
+    "FILES_PUBLISHED",
+    "SERVICES_APPLIED",
+    "FEATURES_RESTORED",
+    "POINTER_PUBLISHED",
+    "COMMITTED",
+)
+DEPLOYMENT_PHASES = (
+    "PREPARED",
+    "MAINTENANCE",
+    "OLD_DRAINED",
+    "SERVICES_SWITCHED",
+    "ACTIVE_SELECTED",
+    "FEATURES_RESTORED",
+    "CONFIG_COMMITTED",
+    "COMPLETE",
+)
+_READ_ONLY = {"status", "logs", "plan"}
+_DRAIN_POLICIES = {"pve"}
+DEFAULT_HIGH_LOCK_PATH = Path("/run/lock/remote-ops-v2-operations.lock")
+DEFAULT_CONTROL_LOCK_PATH = Path("/run/lock/remote-ops-p2-003-proxmox-refresh-control.lock")
+
+
+def _raise(code: str) -> None:
+    raise OperationError(code)
+
+
+def _outcome(value: ActionOutcome | Mapping[str, Any] | None) -> ActionOutcome:
+    if value is None:
+        return ActionOutcome("PASS")
+    if isinstance(value, ActionOutcome):
+        return value
+    return ActionOutcome(
+        str(value.get("status", value.get("result", "UNKNOWN"))).upper(),
+        str(value.get("code", "")),
+        str(value.get("detail", "")),
+        value.get("fields", {}) if isinstance(value.get("fields", {}), Mapping) else {},
+    )
+
+
+def _observe(value: ControlObservation | Mapping[str, Any]) -> ControlObservation:
+    if isinstance(value, ControlObservation):
+        return value
+    return ControlObservation(
+        env_enabled=value.get("env_enabled", value.get("env")),
+        db_enabled=value.get("db_enabled", value.get("db")),
+        worker_state=value.get("worker_state", value.get("worker")),
+        admission=value.get("admission"),
+        inflight=value.get("inflight", False),
+    )
+
+
+class ActionAdapter(Protocol):
+    """Small seam for original PVE control and precise Compose operations."""
+
+    child_acquires_control_lock: bool
+
+    def observe(self) -> ControlObservation | Mapping[str, Any]: ...
+
+    def read_admission(self) -> bool | None: ...
+
+    def disable(self, *, reason: str, **kwargs: Any) -> ActionOutcome | Mapping[str, Any] | None: ...
+
+    def enable(self, *, reason: str, **kwargs: Any) -> ActionOutcome | Mapping[str, Any] | None: ...
+
+    def up(self, services: Sequence[str], *, root: Path, project: str) -> ActionOutcome | Mapping[str, Any] | None: ...
+
+    def logs(self, services: Sequence[str], *, root: Path, project: str) -> Any: ...
+
+
+@dataclass(frozen=True)
+class OperationPlan:
+    operation_id: str
+    kind: str
+    environment: str
+    project: str
+    target_revision: str
+    version_root: str = ""
+    source_commit: str = ""
+    services: tuple[str, ...] = ()
+    need_drain: tuple[str, ...] = ()
+    base_revision: str = ""
+    active_revision: str = ""
+    final_state: str = "preserve"
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "operation_id": self.operation_id,
+            "kind": self.kind,
+            "environment": self.environment,
+            "project": self.project,
+            "target_revision": self.target_revision,
+            "version_root": self.version_root,
+            "source_commit": self.source_commit,
+            "services": list(self.services),
+            "need_drain": list(self.need_drain),
+            "base_revision": self.base_revision,
+            "active_revision": self.active_revision,
+            "final_state": self.final_state,
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_value(cls, value: "OperationPlan | Mapping[str, Any]") -> "OperationPlan":
+        if isinstance(value, OperationPlan):
+            return value
+        payload = dict(value)
+        return cls(
+            operation_id=str(payload["operation_id"]),
+            kind=str(payload["kind"]),
+            environment=str(payload["environment"]),
+            project=str(payload.get("project", payload["environment"])),
+            target_revision=str(payload["target_revision"]),
+            version_root=str(payload.get("version_root", "")),
+            source_commit=str(payload.get("source_commit", "")),
+            services=tuple(str(item) for item in payload.get("services", ())),
+            need_drain=tuple(str(item) for item in payload.get("need_drain", ())),
+            base_revision=str(payload.get("base_revision", "")),
+            active_revision=str(payload.get("active_revision", "")),
+            final_state=str(payload.get("final_state", "preserve")),
+            metadata=dict(payload.get("metadata", {})),
+        )
+
+
+@dataclass
+class OperationResult:
+    operation_id: str
+    status: str
+    phase: str
+    kind: str
+    journal_path: str
+    admission_before: bool | None = None
+    detail: str = ""
+    values: dict[str, Any] = field(default_factory=dict)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "operation_id": self.operation_id,
+            "status": self.status,
+            "phase": self.phase,
+            "kind": self.kind,
+            "journal_path": self.journal_path,
+            "admission_before": self.admission_before,
+            "detail": self.detail,
+            **self.values,
+        }
+
+    def __getitem__(self, key: str) -> Any:
+        return self.as_dict()[key]
+
+
+class FakeActionAdapter(FakeControlAdapter):
+    """Local action adapter; all observations and calls are explicit."""
+
+    child_acquires_control_lock = False
+
+    def __init__(self, **kwargs: Any):
+        super().__init__(**kwargs)
+        self.service_argv: list[str] = []
+        self.fail_unknown_on_service = False
+        self.logs_calls: list[tuple[str, ...]] = []
+
+    def disable(self, *, reason: str, **_kwargs: Any) -> ActionOutcome:
+        return super().disable(reason=reason)
+
+    def enable(self, *, reason: str, **_kwargs: Any) -> ActionOutcome:
+        return super().enable(reason=reason)
+
+    def read_admission(self) -> bool | None:
+        self.calls.append("admission")
+        return self.admission
+
+    def up(self, services: Sequence[str], *, root: Path, project: str) -> ActionOutcome:
+        self.calls.append("up")
+        self.service_argv = [
+            "docker",
+            "compose",
+            "--project-name",
+            project,
+            "--project-directory",
+            str(root),
+            "up",
+            "-d",
+            "--pull",
+            "never",
+            "--no-build",
+            "--no-deps",
+            *services,
+        ]
+        if self.fail_unknown_on_service:
+            return ActionOutcome("UNKNOWN", "SERVICE_ACTION_UNKNOWN")
+        return ActionOutcome("PASS", "SERVICES_APPLIED")
+
+    def logs(self, services: Sequence[str], *, root: Path, project: str) -> list[str]:
+        del root, project
+        self.calls.append("logs")
+        result = tuple(services)
+        self.logs_calls.append(result)
+        return []
+
+
+class SubprocessActionAdapter:
+    """Production adapter with fixed argv and no inherited operator PATH."""
+
+    child_acquires_control_lock = True
+
+    def __init__(
+        self,
+        *,
+        root: str | os.PathLike[str],
+        project: str,
+        control_script: str | os.PathLike[str],
+        docker: str = "docker",
+        host_path: Sequence[str] | None = None,
+    ):
+        self.root = Path(root).resolve()
+        self.project = project
+        self.control_script = Path(control_script).resolve()
+        self.docker = docker
+        self.host_path = tuple(host_path or ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"))
+        self.last_argv: list[str] = []
+
+    def _env(self) -> dict[str, str]:
+        return {"PATH": os.pathsep.join(self.host_path), "HOME": "/root", "LANG": "C.UTF-8"}
+
+    def _control(
+        self,
+        action: str,
+        *,
+        reason: str,
+        parent_lock: HeldLock | None = None,
+        journal_path: Path | None = None,
+    ) -> ActionOutcome:
+        argv = [str(self.control_script), action] if action in {"status", "observation"} else [
+            str(self.control_script), action, "--reason", reason
+        ]
+        pass_fds: tuple[int, ...] = ()
+        if parent_lock is not None:
+            argv.extend(["--parent-fd", str(parent_lock.fd)])
+            if journal_path is None:
+                _raise("PARENT_JOIN_UNTRUSTED")
+            argv.extend(["--parent-journal", str(journal_path)])
+            pass_fds = (parent_lock.fd,)
+        self.last_argv = argv
+        kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "env": self._env(),
+            "check": False,
+            "text": True,
+        }
+        if os.name == "posix":
+            kwargs["pass_fds"] = pass_fds
+        try:
+            completed = subprocess.run(argv, **kwargs)
+        except OSError:
+            return ActionOutcome("UNKNOWN", "CONTROL_EXECUTION_UNKNOWN")
+        fields: dict[str, str] = {}
+        for line in (completed.stdout or "").splitlines():
+            key, separator, value = line.partition(":")
+            if separator:
+                fields[key.strip()] = value.strip()
+        result = fields.get("RESULT", "FAIL")
+        status = "PASS" if completed.returncode == 0 and result == "PASS" else (
+            "UNKNOWN" if fields.get("CODE") in {"CONTROL_COMMIT_UNKNOWN", "CONTROL_OPERATION_UNKNOWN"} else "FAIL"
+        )
+        outcome = ActionOutcome(
+            status,
+            fields.get("CODE", "CONTROL_STATE_UNAVAILABLE"),
+            "CONTROL_COMMAND_FAILED" if completed.returncode != 0 else "",
+            fields,
+        )
+        return outcome
+
+    def observe(self) -> ControlObservation:
+        outcome = self._control("observation", reason="STATUS")
+        if outcome.status != "PASS":
+            return ControlObservation(None, None, None, None, True)
+        raw = outcome.fields.get("OBSERVATION")
+        if not isinstance(raw, str):
+            return ControlObservation(None, None, None, None, True)
+        try:
+            fields = json.loads(raw)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return ControlObservation(None, None, None, None, True)
+        if not isinstance(fields, dict) or set(fields) != {
+            "env_enabled", "db_enabled", "worker_state", "admission", "inflight"
+        }:
+            return ControlObservation(None, None, None, None, True)
+        if any(value is not None and type(value) is not bool for value in (
+            fields["env_enabled"], fields["db_enabled"], fields["admission"], fields["inflight"]
+        )):
+            return ControlObservation(None, None, None, None, True)
+        worker_state = fields["worker_state"]
+        if worker_state not in {"UNKNOWN", "NONE", "STOPPED", "RUNNING", "ENABLED"}:
+            return ControlObservation(None, None, None, None, True)
+        return ControlObservation(
+            env_enabled=fields["env_enabled"],
+            db_enabled=fields["db_enabled"],
+            worker_state=worker_state,
+            admission=fields["admission"],
+            inflight=fields["inflight"],
+        )
+
+    def disable(self, *, reason: str, **kwargs: Any) -> ActionOutcome:
+        return self._control("disable", reason=reason, **kwargs)
+
+    def enable(self, *, reason: str, **kwargs: Any) -> ActionOutcome:
+        return self._control("enable", reason=reason, **kwargs)
+
+    def read_admission(self) -> bool | None:
+        """Return only an admission observation supplied by the control path."""
+        return self.observe().admission
+
+    def up(self, services: Sequence[str], *, root: Path, project: str) -> ActionOutcome:
+        if not services or any(not service or service.startswith("-") for service in services):
+            return ActionOutcome("FAIL", "SERVICE_TARGET_INVALID")
+        argv = [
+            self.docker,
+            "compose",
+            "--project-name",
+            project,
+            "--project-directory",
+            str(root),
+            "--env-file",
+            str(root / ".env"),
+            "-f",
+            str(root / "docker-compose.yml"),
+            "up",
+            "-d",
+            "--pull",
+            "never",
+            "--no-build",
+            "--no-deps",
+            *services,
+        ]
+        self.last_argv = argv
+        try:
+            completed = subprocess.run(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=self._env(),
+                check=False,
+                text=True,
+            )
+        except OSError:
+            return ActionOutcome("UNKNOWN", "SERVICE_ACTION_UNKNOWN")
+        return ActionOutcome("PASS", "SERVICES_APPLIED") if completed.returncode == 0 else ActionOutcome("FAIL", "SERVICES_APPLY_FAILED")
+
+    def logs(self, services: Sequence[str], *, root: Path, project: str) -> list[str]:
+        argv = [
+            self.docker,
+            "compose",
+            "--project-name",
+            project,
+            "--project-directory",
+            str(root),
+            "--env-file",
+            str(root / ".env"),
+            "-f",
+            str(root / "docker-compose.yml"),
+            "logs",
+            "--no-color",
+            "--tail",
+            "100",
+            *services,
+        ]
+        self.last_argv = argv
+        try:
+            completed = subprocess.run(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=self._env(),
+                check=False,
+                text=True,
+            )
+        except OSError:
+            return []
+        return [
+            "LOGS_READ",
+            f"LINES={len((completed.stdout or '').splitlines())}",
+        ] if completed.returncode == 0 else ["LOGS_READ_FAILED"]
+
+
+class LegacySubprocessActionAdapter(SubprocessActionAdapter):
+    """Explicit adapter for immutable 1ff roots without V2 observation.
+
+    The legacy root is read through its original six-field status contract.
+    Admission must come from a caller supplied original-protocol reader; an
+    absent reader leaves admission UNKNOWN.  Environment and worker facts are
+    independently read and validated, so a successful legacy status command
+    cannot be turned into a cached V2 PASS.
+    """
+
+    def __init__(
+        self,
+        *,
+        root: str | os.PathLike[str],
+        project: str,
+        control_script: str | os.PathLike[str],
+        admission_reader: Callable[[Mapping[str, str]], bool | None] | None = None,
+        worker_projection: Callable[[Path, str], str | None] | None = None,
+        docker: str = "docker",
+    ):
+        super().__init__(root=root, project=project, control_script=control_script, docker=docker)
+        self.admission_reader = admission_reader
+        self.worker_projection = worker_projection or self._docker_worker_projection
+
+    def observe(self) -> ControlObservation:
+        outcome = self._control("status", reason="STATUS")
+        if outcome.status != "PASS":
+            return ControlObservation(None, None, None, None, True)
+        fields = outcome.fields
+        fence = fields.get("FENCE_STATE")
+        db_enabled = {"CONFIRMED_TRUE": True, "CONFIRMED_FALSE": False}.get(fence)
+        if db_enabled is None:
+            return ControlObservation(None, None, None, None, True)
+        env_enabled = self._legacy_env_enabled()
+        try:
+            worker_state = self.worker_projection(self.root, self.project)
+        except Exception:
+            worker_state = None
+        admission = None
+        if self.admission_reader is not None:
+            try:
+                admission = self.admission_reader(fields)
+            except Exception:
+                admission = None
+        residual = fields.get("RESIDUAL_PRESENT")
+        inflight = {"true": True, "false": False}.get(residual)
+        return ControlObservation(
+            env_enabled=env_enabled,
+            db_enabled=db_enabled,
+            worker_state=worker_state,
+            admission=admission,
+            inflight=inflight,
+        )
+
+    def _legacy_env_enabled(self) -> bool | None:
+        try:
+            raw = read_ordinary(self.root / ".env", expected_uid=0, private=True)
+        except ReleaseError:
+            return None
+        matches = []
+        pattern = re.compile(
+            rb"^[ \t]*(?:export[ \t]+)?APP_PROXMOX_BACKGROUND_REFRESH_ENABLED[ \t]*=[ \t]*(true|false|'true'|'false'|\"true\"|\"false\")[ \t]*(?:#.*)?(?:\r?\n|$)"
+        )
+        for line in raw.splitlines(keepends=True):
+            match = pattern.fullmatch(line)
+            if match is not None:
+                matches.append(match.group(1).strip(b"'\""))
+        if len(matches) != 1 or matches[0] not in {b"true", b"false"}:
+            return None
+        return matches[0] == b"true"
+
+    def _docker_worker_projection(self, root: Path, project: str) -> str | None:
+        del root
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", project):
+            return None
+        argv = [
+            self.docker,
+            "ps",
+            "--no-trunc",
+            "--filter",
+            f"label=com.docker.compose.project={project}",
+            "--filter",
+            "label=com.docker.compose.service=proxmox-refresh-worker",
+            "--format",
+            "{{.ID}}|{{.State}}",
+        ]
+        try:
+            result = subprocess.run(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=self._env(),
+                check=False,
+                text=True,
+            )
+        except OSError:
+            return None
+        if result.returncode != 0:
+            return None
+        rows = [line for line in (result.stdout or "").splitlines() if line]
+        if len(rows) != 1:
+            return None
+        identity, state = rows[0].split("|", 1) if "|" in rows[0] else ("", "")
+        if not re.fullmatch(r"[0-9a-f]{64}", identity):
+            return None
+        if state == "running":
+            return "RUNNING"
+        if state in {"created", "exited", "dead", "paused", "restarting"}:
+            return "STOPPED"
+        return None
+
+
+class OperationEngine:
+    """Plan, apply, resume and inspect bounded runtime operations."""
+
+    def __init__(
+        self,
+        *,
+        root: str | os.PathLike[str],
+        environment: str,
+        project: str,
+        adapter: ActionAdapter,
+        journal_dir: str | os.PathLike[str] | None = None,
+        high_lock_path: str | os.PathLike[str] | None = None,
+        control_lock_path: str | os.PathLike[str] | None = None,
+        revision_store: RevisionStore | None = None,
+        active_store: CurrentConfigStore | None = None,
+        file_publisher: Callable[[OperationPlan, str], Any] | None = None,
+        owner_controller: OwnerController | None = None,
+    ):
+        self.root = Path(root).resolve()
+        self.environment = environment
+        self.project = self._validate_project(project)
+        self.adapter = adapter
+        self.journal_dir = Path(journal_dir) if journal_dir is not None else self.root / ".runtime-release" / "journal"
+        self.high_lock_path = Path(high_lock_path) if high_lock_path is not None else DEFAULT_HIGH_LOCK_PATH
+        self.control_lock_path = Path(control_lock_path) if control_lock_path is not None else DEFAULT_CONTROL_LOCK_PATH
+        self.revision_store = revision_store
+        self.active_store = active_store
+        self.file_publisher = file_publisher
+        self.owner_controller = owner_controller
+
+    def plan_config(
+        self,
+        *,
+        target_revision: str | ConfigPlan = "",
+        config_plan: ConfigPlan | None = None,
+        need_drain: Iterable[str] = (),
+        version_root: str = "",
+        source_commit: str = "",
+        services: Iterable[str] = (),
+        base_revision: str = "",
+        final_state: str = "preserve",
+        metadata: Mapping[str, Any] | None = None,
+        project: str | None = None,
+    ) -> OperationPlan:
+        if config_plan is not None:
+            if target_revision != config_plan.target_revision and target_revision != "":
+                _raise("CONFIG_PLAN_IDENTITY_MISMATCH")
+            target_revision = config_plan.target_revision
+            base_revision = config_plan.base_revision
+            version_root = config_plan.source.version_root
+            source_commit = config_plan.source.source_commit
+        elif isinstance(target_revision, ConfigPlan):
+            config_plan = target_revision
+            target_revision = config_plan.target_revision
+            base_revision = config_plan.base_revision
+            version_root = config_plan.source.version_root
+            source_commit = config_plan.source.source_commit
+        drains = self._normalize_drain(need_drain)
+        self._assert_no_pending()
+        if metadata and metadata.get("controlled_field_drift"):
+            _raise("CONTROL_FIELD_ADOPT_UNSUPPORTED")
+        self._validate_runtime_identity(version_root, source_commit)
+        return OperationPlan(
+            operation_id=str(uuid.uuid4()),
+            kind="config",
+            environment=self.environment,
+            project=self._validate_project(project or self.project),
+            target_revision=self._required_identity(str(target_revision), "target revision"),
+            version_root=version_root,
+            source_commit=source_commit,
+            services=self._normalize_services(services),
+            need_drain=drains,
+            base_revision=base_revision,
+            final_state=final_state,
+            metadata=dict(metadata or {}),
+        )
+
+    def plan_deployment(
+        self,
+        *,
+        target_revision: str,
+        version_root: str,
+        source_commit: str = "",
+        services: Iterable[str] = (),
+        need_drain: Iterable[str] = ("pve",),
+        base_revision: str = "",
+        final_state: str = "preserve",
+        metadata: Mapping[str, Any] | None = None,
+        project: str | None = None,
+    ) -> OperationPlan:
+        drains = self._normalize_drain(need_drain)
+        self._assert_no_pending()
+        if not version_root or not Path(version_root).is_absolute():
+            _raise("VERSION_ROOT_INVALID")
+        self._validate_runtime_identity(version_root, source_commit)
+        return OperationPlan(
+            operation_id=str(uuid.uuid4()),
+            kind="deploy",
+            environment=self.environment,
+            project=self._validate_project(project or self.project),
+            target_revision=self._required_identity(target_revision, "target revision"),
+            version_root=version_root,
+            source_commit=source_commit,
+            services=self._normalize_services(services),
+            need_drain=drains,
+            base_revision=base_revision,
+            final_state=final_state,
+            metadata=dict(metadata or {}),
+        )
+
+    def plan(self, **kwargs: Any) -> OperationPlan:
+        kind = kwargs.pop("kind", kwargs.pop("operation", "config"))
+        if kind == "deploy":
+            return self.plan_deployment(**kwargs)
+        if kind == "config":
+            return self.plan_config(**kwargs)
+        _raise("OPERATION_KIND_INVALID")
+        raise AssertionError
+
+    def apply(self, plan: OperationPlan | Mapping[str, Any]) -> OperationResult:
+        plan = OperationPlan.from_value(plan)
+        self._validate_plan(plan)
+        self._assert_no_pending(exclude=plan.operation_id)
+        self.journal_dir.mkdir(parents=True, exist_ok=True)
+        context = self._initial_context(plan)
+        self._write_journal(context)
+        with HighMutex(self.high_lock_path) as high:
+            if plan.kind == "config":
+                self._apply_config(context, high)
+            elif plan.kind == "deploy":
+                self._apply_deployment(context, high)
+            else:
+                _raise("OPERATION_KIND_INVALID")
+        return self._result(context)
+
+    def apply_config(self, plan: OperationPlan | Mapping[str, Any]) -> OperationResult:
+        candidate = OperationPlan.from_value(plan)
+        if candidate.kind != "config":
+            _raise("OPERATION_KIND_INVALID")
+        return self.apply(candidate)
+
+    def apply_deployment(self, plan: OperationPlan | Mapping[str, Any]) -> OperationResult:
+        candidate = OperationPlan.from_value(plan)
+        if candidate.kind != "deploy":
+            _raise("OPERATION_KIND_INVALID")
+        return self.apply(candidate)
+
+    def resume(self, operation_id: str) -> OperationResult:
+        path = self._journal_path(operation_id)
+        context = self._read_journal(path)
+        if context.get("operation_id") != operation_id:
+            _raise("OPERATION_ID_MISMATCH")
+        status = context.get("status")
+        if status == "UNKNOWN":
+            if context.get("resume_action") == "files_publish" and self.file_publisher is not None:
+                plan = OperationPlan.from_value(context["plan"])
+                try:
+                    with HighMutex(self.high_lock_path) as high:
+                        with high.control(self.control_lock_path):
+                            published = self.file_publisher(plan, "publish")
+                except Exception:
+                    published = None
+                evidence = _outcome(published)
+                if evidence.status in {"PASS", "SUCCESS", "OK"} and evidence.fields.get("published") is True:
+                    context.pop("resume_action", None)
+                    context["phase"] = "FILES_PUBLISHED"
+                    context["status"] = "IN_PROGRESS"
+                    if not plan.need_drain and not plan.services:
+                        context["phase"] = "FEATURES_RESTORED"
+                        self._write_journal(context)
+                        self._publish_revision(context)
+                    else:
+                        context["status"] = "FINALIZATION_PENDING"
+                        context["detail"] = "FILES_PUBLISHED_NEEDS_CONTINUATION"
+                        self._write_journal(context)
+                    return self._result(context)
+            observed = self._with_admission(_observe(self.adapter.observe()))
+            return self._result(context, observed=observed)
+        if status == "FINALIZATION_PENDING":
+            # Only metadata finalization may be retried.  No control or Compose
+            # action is replayed after an effect has become uncertain.
+            requires_pve = "pve" in context.get("need_drain", ())
+            observed = self._with_admission(_observe(self.adapter.observe())) if requires_pve else None
+            if requires_pve and not self._metadata_effects_match(context, observed):
+                context["status"] = "UNKNOWN"
+                context["phase"] = "UNKNOWN"
+                self._write_journal(context)
+                return self._result(context, observed=observed)
+            if context.get("kind") == "config":
+                self._publish_revision(context, allow_retry=True)
+            else:
+                self._publish_active(context, allow_retry=True)
+                self._publish_revision(context, allow_retry=True)
+            return self._result(context, observed=observed)
+        if status in {"COMMITTED", "COMPLETE"}:
+            return self._result(context, observed=self._with_admission(_observe(self.adapter.observe())))
+        # An in-progress journal has no process lease in this bounded API.  Do
+        # not guess which external step completed; make it an explicit hold.
+        context["status"] = "UNKNOWN"
+        context["phase"] = "UNKNOWN"
+        self._write_journal(context)
+        return self._result(context, observed=self._with_admission(_observe(self.adapter.observe())))
+
+    def resume_operation(self, operation_id: str) -> OperationResult:
+        return self.resume(operation_id)
+
+    def status(self) -> dict[str, Any]:
+        journal = self._latest_journal()
+        observed = self._with_admission(_observe(self.adapter.observe()))
+        current = self.revision_store.current() if self.revision_store is not None else None
+        active = self.active_store.read_active_selection() if self.active_store is not None else None
+        return {
+            "environment": self.environment,
+            "last_committed_revision": current,
+            "active_deployment": active,
+            "journal": journal,
+            "actual": {
+                "env_enabled": observed.env_enabled,
+                "db_enabled": observed.db_enabled,
+                "worker_state": observed.worker_state,
+                "admission": observed.admission,
+                "inflight": observed.inflight,
+            },
+        }
+
+    def operation_status(self) -> dict[str, Any]:
+        return self.status()
+
+    def logs(self, services: Iterable[str] = ()) -> Any:
+        services_tuple = self._normalize_services(services)
+        return self.adapter.logs(services_tuple, root=self.root, project=self.project)
+
+    def pve(self, action: str = "status") -> Any:
+        if action == "status":
+            return self.adapter.observe()
+        if action not in {"disable", "enable"}:
+            _raise("PVE_ACTION_INVALID")
+        self._assert_no_pending()
+        operation_id = str(uuid.uuid4())
+        journal = self._journal_path(operation_id)
+        context: dict[str, Any] = {
+            "version": 1,
+            "operation_id": operation_id,
+            "kind": "pve",
+            "environment": self.environment,
+            "status": "IN_PROGRESS",
+            "phase": "PREPARED",
+            "action": action,
+            "high_lock_path": str(self.high_lock_path),
+        }
+        self._write_journal(context)
+        with HighMutex(self.high_lock_path) as high:
+            result = self._control_call(action, high, journal)
+        outcome = _outcome(result)
+        context["status"] = "PASS" if outcome.status in {"PASS", "SUCCESS", "OK"} else outcome.status
+        context["phase"] = "COMPLETE" if context["status"] == "PASS" else context["status"]
+        self._write_journal(context)
+        return outcome
+
+    def pve_status(self) -> Any:
+        return self.pve("status")
+
+    def owner_restore(self, state: Any, *, final_state: str) -> OwnerResult:
+        if self.owner_controller is None:
+            _raise("OWNER_CONTROLLER_UNAVAILABLE")
+        operation_id = str(uuid.uuid4())
+        journal_path = self.owner_controller.journal_dir / f"{operation_id}.json"
+        with HighMutex(self.high_lock_path) as high:
+            if getattr(self.owner_controller.adapter, "child_acquires_control_lock", False):
+                return self.owner_controller.restore(
+                    state,
+                    final_state=final_state,
+                    operation_id=operation_id,
+                    parent_lock=high,
+                    journal_path=journal_path,
+                )
+            with high.control(self.control_lock_path):
+                return self.owner_controller.restore(
+                    state,
+                    final_state=final_state,
+                    operation_id=operation_id,
+                )
+
+    def _apply_config(self, context: dict[str, Any], high: HeldLock) -> None:
+        plan = OperationPlan.from_value(context["plan"])
+        context["phase"] = "FILES_STAGED"
+        self._write_journal(context)
+        requires_file_io = bool(
+            plan.metadata.get(
+                "requires_file_publish",
+                bool(plan.base_revision and plan.base_revision != plan.target_revision),
+            )
+        )
+        if requires_file_io and self.file_publisher is None:
+            return self._unknown(context, "FILES_PUBLISHER_REQUIRED")
+        if self.file_publisher is not None and requires_file_io:
+            try:
+                staged = self.file_publisher(plan, "stage")
+            except Exception:
+                return self._unknown(context, "FILES_STAGE_UNKNOWN")
+            if staged is None:
+                return self._unknown(context, "FILES_STAGE_EVIDENCE_MISSING")
+            evidence = _outcome(staged)
+            if evidence.status not in {"PASS", "SUCCESS", "OK"} or evidence.fields.get("staged") is not True:
+                return self._record_outcome(context, evidence, "UNKNOWN" if evidence.status == "UNKNOWN" else "FAILED")
+        admission_before: bool | None = None
+        if "pve" in plan.need_drain:
+            observed = self._with_admission(_observe(self.adapter.observe()))
+            if observed.admission is None or observed.db_enabled is None or observed.inflight is not False:
+                return self._unknown(context, "CONTROL_STATE_UNKNOWN")
+            admission_before = observed.admission
+            context["admission_before"] = admission_before
+            context["observed_before"] = self._observation_dict(observed)
+            result = self._control_call("disable", high, self._journal_path(plan.operation_id))
+            if _outcome(result).status not in {"PASS", "SUCCESS", "OK"}:
+                return self._record_outcome(context, result, "UNKNOWN" if _outcome(result).status == "UNKNOWN" else "FAILED")
+            after_disable = self._with_admission(_observe(self.adapter.observe()))
+            if after_disable.db_enabled is not False or after_disable.admission is not False or after_disable.worker_state not in {"STOPPED", "NONE"}:
+                return self._unknown(context, "CONTROL_DRAIN_UNCONFIRMED")
+        context["phase"] = "QUIESCED"
+        context["admission_before"] = admission_before
+        self._write_journal(context)
+        if self.file_publisher is not None and requires_file_io:
+            context["resume_action"] = "files_publish"
+            self._write_journal(context)
+            try:
+                with high.control(self.control_lock_path):
+                    published = self.file_publisher(plan, "publish")
+            except Exception:
+                return self._unknown(context, "FILES_PUBLISH_UNKNOWN")
+            if published is None:
+                return self._unknown(context, "FILES_PUBLISH_EVIDENCE_MISSING")
+            evidence = _outcome(published)
+            if evidence.status not in {"PASS", "SUCCESS", "OK"} or not (
+                evidence.fields.get("staged") is True and evidence.fields.get("published") is True
+            ):
+                return self._record_outcome(context, evidence, "UNKNOWN" if evidence.status == "UNKNOWN" else "FAILED")
+            context.pop("resume_action", None)
+        context["phase"] = "FILES_PUBLISHED"
+        self._write_journal(context)
+        if plan.services:
+            with high.control(self.control_lock_path):
+                result = _outcome(self.adapter.up(plan.services, root=Path(plan.version_root), project=plan.project))
+            if result.status not in {"PASS", "SUCCESS", "OK"}:
+                return self._record_outcome(context, result, "UNKNOWN" if result.status == "UNKNOWN" else "FAILED")
+        context["phase"] = "SERVICES_APPLIED"
+        self._write_journal(context)
+        if "pve" not in plan.need_drain:
+            context["pve_effect"] = "UNCHANGED_NO_DRAIN"
+        elif admission_before:
+            result = self._control_call("enable", high, self._journal_path(plan.operation_id))
+            if _outcome(result).status not in {"PASS", "SUCCESS", "OK"}:
+                return self._record_outcome(context, result, "UNKNOWN" if _outcome(result).status == "UNKNOWN" else "FAILED")
+            observed = self._with_admission(_observe(self.adapter.observe()))
+            if observed.db_enabled is not True or observed.admission is not True or observed.worker_state not in {"RUNNING", "ENABLED"}:
+                return self._unknown(context, "CONTROL_ENABLE_UNCONFIRMED")
+        else:
+            observed = self._with_admission(_observe(self.adapter.observe()))
+            if observed.db_enabled is not False or observed.admission is not False:
+                return self._unknown(context, "CONTROL_OFF_STATE_CHANGED")
+        context["phase"] = "FEATURES_RESTORED"
+        self._write_journal(context)
+        self._publish_revision(context)
+
+    def _apply_deployment(self, context: dict[str, Any], high: HeldLock) -> None:
+        plan = OperationPlan.from_value(context["plan"])
+        context["phase"] = "MAINTENANCE"
+        self._write_journal(context)
+        admission_before: bool | None = None
+        if "pve" in plan.need_drain:
+            observed = self._with_admission(_observe(self.adapter.observe()))
+            if observed.admission is None or observed.db_enabled is None or observed.inflight is not False:
+                return self._unknown(context, "CONTROL_STATE_UNKNOWN")
+            admission_before = observed.admission
+            context["admission_before"] = admission_before
+            result = self._control_call("disable", high, self._journal_path(plan.operation_id))
+            if _outcome(result).status not in {"PASS", "SUCCESS", "OK"}:
+                return self._record_outcome(context, result, "UNKNOWN" if _outcome(result).status == "UNKNOWN" else "FAILED")
+            after_disable = self._with_admission(_observe(self.adapter.observe()))
+            if after_disable.db_enabled is not False or after_disable.admission is not False:
+                return self._unknown(context, "CONTROL_DRAIN_UNCONFIRMED")
+        context["phase"] = "OLD_DRAINED"
+        self._write_journal(context)
+        if plan.services:
+            with high.control(self.control_lock_path):
+                result = _outcome(self.adapter.up(plan.services, root=Path(plan.version_root), project=plan.project))
+            if result.status not in {"PASS", "SUCCESS", "OK"}:
+                return self._record_outcome(context, result, "UNKNOWN" if result.status == "UNKNOWN" else "FAILED")
+        context["phase"] = "SERVICES_SWITCHED"
+        self._write_journal(context)
+        self._publish_active(context)
+        if context.get("status") in {"UNKNOWN", "FINALIZATION_PENDING"}:
+            return
+        context["phase"] = "ACTIVE_SELECTED"
+        self._write_journal(context)
+        if admission_before:
+            result = self._control_call("enable", high, self._journal_path(plan.operation_id))
+            if _outcome(result).status not in {"PASS", "SUCCESS", "OK"}:
+                return self._record_outcome(context, result, "UNKNOWN" if _outcome(result).status == "UNKNOWN" else "FAILED")
+            observed = self._with_admission(_observe(self.adapter.observe()))
+            if observed.db_enabled is not True or observed.admission is not True:
+                return self._unknown(context, "CONTROL_ENABLE_UNCONFIRMED")
+        else:
+            observed = self._with_admission(_observe(self.adapter.observe()))
+            if observed.db_enabled is not False or observed.admission is not False:
+                return self._unknown(context, "CONTROL_OFF_STATE_CHANGED")
+        context["phase"] = "FEATURES_RESTORED"
+        self._write_journal(context)
+        self._publish_revision(context)
+
+    def _publish_revision(self, context: dict[str, Any], *, allow_retry: bool = False) -> None:
+        plan = OperationPlan.from_value(context["plan"])
+        if context.get("phase") in {"POINTER_PUBLISHED", "COMMITTED", "CONFIG_COMMITTED", "COMPLETE"} and not allow_retry:
+            return
+        try:
+            if self.revision_store is not None:
+                revision = self.revision_store.read_revision(plan.target_revision)
+                self.revision_store.publish(
+                    base_revision=plan.base_revision,
+                    revision=revision,
+                )
+        except ReleaseError:
+            context["status"] = "FINALIZATION_PENDING"
+            context["phase"] = "FINALIZATION_PENDING"
+            self._write_journal(context)
+            return
+        except Exception:
+            context["status"] = "FINALIZATION_PENDING"
+            context["phase"] = "FINALIZATION_PENDING"
+            self._write_journal(context)
+            return
+        if plan.kind == "config":
+            context["phase"] = "POINTER_PUBLISHED"
+            context["status"] = "IN_PROGRESS"
+            self._write_journal(context)
+            context["phase"] = "COMMITTED"
+            context["status"] = "COMMITTED"
+        else:
+            context["phase"] = "CONFIG_COMMITTED"
+            context["status"] = "IN_PROGRESS"
+            self._write_journal(context)
+            context["phase"] = "COMPLETE"
+            context["status"] = "COMPLETE"
+        self._write_journal(context)
+
+    def _publish_active(self, context: dict[str, Any], *, allow_retry: bool = False) -> None:
+        plan = OperationPlan.from_value(context["plan"])
+        if self.active_store is None:
+            return
+        try:
+            self.active_store.write_active_selection(
+                {
+                    "environment_ref": self.environment,
+                    "project": plan.project,
+                    "version_root": plan.version_root,
+                    "source_commit": plan.source_commit,
+                    "config_revision_at_selection": plan.target_revision,
+                    "previous_version_root": plan.metadata.get("previous_version_root"),
+                    "operation_id": plan.operation_id,
+                }
+            )
+        except ReleaseError:
+            context["status"] = "FINALIZATION_PENDING"
+            context["phase"] = "FINALIZATION_PENDING"
+            self._write_journal(context)
+        except Exception:
+            context["status"] = "FINALIZATION_PENDING"
+            context["phase"] = "FINALIZATION_PENDING"
+            self._write_journal(context)
+
+    def _control_call(self, action: str, high: HeldLock, journal_path: Path) -> Any:
+        kwargs = {"parent_lock": high, "journal_path": journal_path}
+        reason = "MAINTENANCE_DISABLE" if action == "disable" else "ACTIVATION_BEGIN"
+        if getattr(self.adapter, "child_acquires_control_lock", False):
+            return getattr(self.adapter, action)(reason=reason, **kwargs)
+        with high.control(self.control_lock_path):
+            return getattr(self.adapter, action)(reason=reason)
+
+    def _record_outcome(self, context: dict[str, Any], value: Any, status: str) -> None:
+        outcome = _outcome(value)
+        context["status"] = status
+        context["phase"] = status
+        context["detail"] = outcome.code or outcome.detail
+        self._write_journal(context)
+
+    def _unknown(self, context: dict[str, Any], detail: str) -> None:
+        context["status"] = "UNKNOWN"
+        context["phase"] = "UNKNOWN"
+        context["detail"] = detail
+        self._write_journal(context)
+
+    def _result(self, context: Mapping[str, Any], *, observed: ControlObservation | None = None) -> OperationResult:
+        return OperationResult(
+            operation_id=str(context["operation_id"]),
+            status=str(context.get("status", "UNKNOWN")),
+            phase=str(context.get("phase", "UNKNOWN")),
+            kind=str(context.get("kind", "unknown")),
+            journal_path=str(self._journal_path(str(context["operation_id"]))),
+            admission_before=context.get("admission_before"),
+            detail=str(context.get("detail", "")),
+            values={
+                "target_revision": context.get("target_revision", ""),
+                "actual": self._observation_dict(observed) if observed is not None else {},
+            },
+        )
+
+    def _initial_context(self, plan: OperationPlan) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "operation_id": plan.operation_id,
+            "kind": plan.kind,
+            "environment": plan.environment,
+            "status": "IN_PROGRESS",
+            "phase": "PREPARED",
+            "high_lock_path": str(self.high_lock_path),
+            "plan": plan.as_dict(),
+            "target_revision": plan.target_revision,
+            "need_drain": list(plan.need_drain),
+            "admission_before": None,
+            "detail": "",
+        }
+
+    def _validate_plan(self, plan: OperationPlan) -> None:
+        if plan.environment != self.environment:
+            _raise("ENVIRONMENT_MISMATCH")
+        if plan.kind not in {"config", "deploy"}:
+            _raise("OPERATION_KIND_INVALID")
+        self._normalize_drain(plan.need_drain)
+        self._normalize_services(plan.services)
+        self._validate_runtime_identity(plan.version_root, plan.source_commit)
+        if plan.final_state not in {"preserve", "off"}:
+            _raise("CONTROL_FINAL_STATE_INVALID")
+        try:
+            uuid.UUID(plan.operation_id)
+        except ValueError:
+            _raise("OPERATION_ID_INVALID")
+
+    def _normalize_drain(self, values: Iterable[str]) -> tuple[str, ...]:
+        drains = tuple(str(value) for value in values)
+        if any(value not in _DRAIN_POLICIES for value in drains):
+            _raise("DRAIN_POLICY_UNKNOWN")
+        return tuple(dict.fromkeys(drains))
+
+    def _normalize_services(self, values: Iterable[str]) -> tuple[str, ...]:
+        services = tuple(str(value) for value in values)
+        if any(not value or value.startswith("-") or "/" in value for value in services):
+            _raise("SERVICE_TARGET_INVALID")
+        return tuple(dict.fromkeys(services))
+
+    def _required_identity(self, value: str, _label: str) -> str:
+        if not value or any(char.isspace() for char in value):
+            _raise("REVISION_INVALID")
+        return value
+
+    def _validate_runtime_identity(self, version_root: str, source_commit: str) -> None:
+        if not version_root or not Path(version_root).is_absolute():
+            _raise("VERSION_ROOT_INVALID")
+        if not re.fullmatch(r"[0-9a-f]{40}", source_commit):
+            _raise("SOURCE_COMMIT_INVALID")
+
+    def _validate_project(self, project: str) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", project):
+            _raise("COMPOSE_PROJECT_INVALID")
+        return project
+
+    def _assert_no_pending(self, *, exclude: str | None = None) -> None:
+        for path in self.journal_dir.glob("*.json") if self.journal_dir.exists() else ():
+            try:
+                payload = self._read_journal(path)
+            except OperationError:
+                continue
+            if payload.get("operation_id") == exclude:
+                continue
+            if payload.get("status") not in {"COMMITTED", "COMPLETE", "PASS"}:
+                _raise("OPERATION_IN_PROGRESS")
+
+    def _journal_path(self, operation_id: str) -> Path:
+        try:
+            uuid.UUID(operation_id)
+        except ValueError:
+            _raise("OPERATION_ID_INVALID")
+        return self.journal_dir / f"{operation_id}.json"
+
+    def _write_journal(self, payload: Mapping[str, Any]) -> None:
+        path = self._journal_path(str(payload["operation_id"]))
+        self.journal_dir.mkdir(parents=True, exist_ok=True)
+        raw = canonical_bytes(dict(payload))
+        try:
+            atomic_write(path, raw, mode=0o600, replace=True)
+        except ReleaseError:
+            raise
+
+    def _read_journal(self, path: Path) -> dict[str, Any]:
+        try:
+            payload = read_private_json(path, expected_uid=None)
+        except ReleaseError as exc:
+            raise OperationError(exc.code) from exc
+        if not isinstance(payload, dict):
+            _raise("INVALID_JOURNAL")
+        return dict(payload)
+
+    def _latest_journal(self) -> dict[str, Any] | None:
+        latest: dict[str, Any] | None = None
+        for path in self.journal_dir.glob("*.json") if self.journal_dir.exists() else ():
+            try:
+                value = self._read_journal(path)
+            except OperationError:
+                continue
+            if latest is None or str(value.get("operation_id")) > str(latest.get("operation_id")):
+                latest = value
+        return latest
+
+    def _metadata_effects_match(self, context: Mapping[str, Any], observed: ControlObservation | None) -> bool:
+        if "pve" not in context.get("need_drain", ()):
+            return True
+        if observed is None:
+            return False
+        before = context.get("admission_before")
+        if before is True:
+            return observed.db_enabled is True and observed.admission is True
+        if before is False:
+            return observed.db_enabled is False and observed.admission is False
+        return True
+
+    def _observation_dict(self, observed: ControlObservation | None) -> dict[str, Any]:
+        if observed is None:
+            return {}
+        return {
+            "env_enabled": observed.env_enabled,
+            "db_enabled": observed.db_enabled,
+            "worker_state": observed.worker_state,
+            "admission": observed.admission,
+            "inflight": observed.inflight,
+        }
+
+    def _with_admission(self, observed: ControlObservation) -> ControlObservation:
+        reader = getattr(self.adapter, "read_admission", None)
+        if not callable(reader):
+            return observed
+        admission = reader()
+        return ControlObservation(
+            env_enabled=observed.env_enabled,
+            db_enabled=observed.db_enabled,
+            worker_state=observed.worker_state,
+            admission=admission,
+            inflight=observed.inflight,
+        )
+
+
+# Names used by the parent integration and by older task drafts.
+Operations = OperationEngine
+OperationManager = OperationEngine
+RealActionAdapter = SubprocessActionAdapter
+LegacyActionAdapter = LegacySubprocessActionAdapter
+
+
+__all__ = [
+    "ActionAdapter",
+    "ActionOutcome",
+    "CONFIG_PHASES",
+    "DEFAULT_CONTROL_LOCK_PATH",
+    "DEFAULT_HIGH_LOCK_PATH",
+    "DEPLOYMENT_PHASES",
+    "FakeActionAdapter",
+    "ControlObservation",
+    "LegacyActionAdapter",
+    "LegacySubprocessActionAdapter",
+    "OperationEngine",
+    "OperationError",
+    "OperationManager",
+    "OperationPlan",
+    "OperationResult",
+    "Operations",
+    "RealActionAdapter",
+    "SubprocessActionAdapter",
+]

@@ -4,7 +4,8 @@ set -euo pipefail
 # Bind the extension from this package only. The command is idempotent and
 # rewrites exactly one non-secret .env key; it never prints .env or any path
 # outside the current package.
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LAYOUT_HELPER="$ROOT_DIR/runtime-layout.py"
 LEGACY_R2_SOURCE_COMMIT='1c7833258a9f8a0c96380de3b0ccf28e18a87c6e'
 
 fail() {
@@ -13,8 +14,21 @@ fail() {
   exit 1
 }
 
-CURRENT_PACKAGE_ROOT="$(realpath -e "$ROOT_DIR/../..")" || fail
+layout_json="$(python3 "$LAYOUT_HELPER" --allow-legacy "$ROOT_DIR")" || fail
+layout_value() {
+  python3 - "$1" "$2" <<'PY'
+import json
+import sys
+value = json.loads(sys.argv[2]).get(sys.argv[1])
+if value is None:
+    raise SystemExit(1)
+print(value)
+PY
+}
+CURRENT_PACKAGE_ROOT="$(layout_value root "$layout_json")" || fail
+CURRENT_RUNTIME_ROOT="$(layout_value runtime_root "$layout_json")" || fail
 PACKAGE_ROOT="$CURRENT_PACKAGE_ROOT"
+RUNTIME_ROOT="$CURRENT_RUNTIME_ROOT"
 EXPECTED_SOURCE_COMMIT=''
 if [[ "$#" -ne 0 ]]; then
   if [[ "$#" -eq 2 && "$1" == '--legacy-r2' ]]; then
@@ -26,17 +40,19 @@ if [[ "$#" -ne 0 ]]; then
   else
     fail
   fi
-  PACKAGE_ROOT="$(cd "$package_input" 2>/dev/null && pwd -P)" || fail
+  previous_layout_json="$(python3 "$LAYOUT_HELPER" --allow-legacy "$package_input")" || fail
+  PACKAGE_ROOT="$(layout_value root "$previous_layout_json")" || fail
+  RUNTIME_ROOT="$(layout_value runtime_root "$previous_layout_json")" || fail
   [[ "$PACKAGE_ROOT" != "$CURRENT_PACKAGE_ROOT" ]] || fail
   current_parent_dir="$(realpath -e "$CURRENT_PACKAGE_ROOT/..")" || fail
   previous_parent_dir="$(realpath -e "$PACKAGE_ROOT/..")" || fail
   [[ "$previous_parent_dir" == "$current_parent_dir" ]] || fail
 fi
-[[ -d "$PACKAGE_ROOT/deploy/p2-003" ]] || fail
+[[ -d "$RUNTIME_ROOT/scripts" ]] || fail
 EXPECTED_JAR="$PACKAGE_ROOT/extensions/remote-ops-guacamole.jar"
 EXPECTED_SIDECAR="$PACKAGE_ROOT/extensions/remote-ops-guacamole.jar.sha256"
 EXPECTED_MANIFEST="$PACKAGE_ROOT/MANIFEST-SHA256.txt"
-ENV_FILE="$PACKAGE_ROOT/deploy/p2-003/.env"
+ENV_FILE="$RUNTIME_ROOT/.env"
 
 [[ -f "$ENV_FILE" && -r "$ENV_FILE" && -w "$ENV_FILE" ]] || fail
 [[ -f "$EXPECTED_JAR" && -r "$EXPECTED_JAR" ]] || fail
@@ -97,7 +113,7 @@ if [[ -n "$EXPECTED_SOURCE_COMMIT" ]]; then
   [[ "$sidecar_file_sha" == "$manifest_sidecar_sha" ]] || fail
 fi
 
-tmp_env="$(mktemp "$ROOT_DIR/.env.bind.XXXXXX")" || fail
+tmp_env="$(mktemp "$ENV_FILE.bind.XXXXXX")" || fail
 cleanup() { rm -f -- "$tmp_env"; }
 trap cleanup EXIT
 env_mode="$(stat -c '%a' "$ENV_FILE")" || fail

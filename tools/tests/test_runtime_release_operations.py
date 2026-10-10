@@ -1,0 +1,243 @@
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+TOOLS = Path(__file__).parents[1]
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+
+from runtime_release.operations import (  # noqa: E402
+    FakeActionAdapter,
+    LegacySubprocessActionAdapter,
+    OperationEngine,
+    OperationError,
+    SubprocessActionAdapter,
+)
+
+
+@unittest.skipUnless(os.name == "posix", "journal durability gate requires POSIX directory fsync")
+class OperationTests(unittest.TestCase):
+    def _engine(self, root: Path, adapter: FakeActionAdapter | None = None):
+        return OperationEngine(
+            root=root,
+            environment="test",
+            project="synthetic",
+            adapter=adapter or FakeActionAdapter(),
+            high_lock_path=root / "high.lock",
+            control_lock_path=root / "control.lock",
+        )
+
+    def test_plan_is_read_only_and_rejects_unknown_drain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            engine = self._engine(root)
+            with self.assertRaisesRegex(OperationError, "DRAIN_POLICY_UNKNOWN"):
+                engine.plan_config(
+                    target_revision="r2",
+                    need_drain=("mystery",),
+                )
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_plan_rejects_missing_runtime_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            engine = self._engine(Path(directory))
+            with self.assertRaisesRegex(OperationError, "VERSION_ROOT_INVALID"):
+                engine.plan_config(target_revision="r2")
+
+    def test_config_apply_captures_real_admission_and_restores_original_on(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adapter = FakeActionAdapter(db_enabled=True, env_enabled=True)
+            engine = self._engine(root, adapter)
+            plan = engine.plan_config(target_revision="r2", version_root=str(root / "v1"), source_commit="a" * 40, need_drain=("pve",))
+            result = engine.apply(plan)
+            self.assertEqual(result.status, "COMMITTED")
+            self.assertIn("observe", adapter.calls)
+            self.assertEqual(adapter.calls.count("disable"), 1)
+            self.assertEqual(adapter.calls.count("enable"), 1)
+            self.assertTrue(result.admission_before)
+
+    def test_config_apply_from_off_does_not_enable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adapter = FakeActionAdapter(db_enabled=False, env_enabled=False)
+            engine = self._engine(root, adapter)
+            plan = engine.plan_config(target_revision="r2", version_root=str(root / "v1"), source_commit="a" * 40, need_drain=("pve",))
+            result = engine.apply(plan)
+            self.assertEqual(result.status, "COMMITTED")
+            self.assertNotIn("enable", adapter.calls)
+            self.assertFalse(adapter.db_enabled)
+
+    def test_unconnected_config_apply_preserves_existing_on_without_pve_observation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adapter = FakeActionAdapter(db_enabled=True, env_enabled=True)
+            engine = self._engine(root, adapter)
+            plan = engine.plan_config(
+                target_revision="r2",
+                version_root=str(root / "v1"),
+                source_commit="a" * 40,
+                need_drain=(),
+            )
+            result = engine.apply(plan)
+            self.assertEqual(result.status, "COMMITTED")
+            self.assertNotIn("disable", adapter.calls)
+            self.assertNotIn("enable", adapter.calls)
+
+    def test_real_config_diff_requires_paired_file_publication_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adapter = FakeActionAdapter(db_enabled=True, env_enabled=True)
+            engine = self._engine(root, adapter)
+            plan = engine.plan_config(
+                target_revision="r2",
+                base_revision="r1",
+                version_root=str(root / "v1"),
+                source_commit="a" * 40,
+                need_drain=(),
+            )
+            result = engine.apply(plan)
+            self.assertEqual(result.status, "UNKNOWN")
+            self.assertNotIn("disable", adapter.calls)
+
+    def test_real_config_diff_calls_stage_then_publish_after_quiesce(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adapter = FakeActionAdapter(db_enabled=True, env_enabled=True)
+            phases: list[str] = []
+
+            def publish(plan, phase):
+                del plan
+                phases.append(phase)
+                if phase == "stage":
+                    return {"status": "PASS", "fields": {"staged": True, "published": False}}
+                return {"status": "PASS", "fields": {"staged": True, "published": True}}
+
+            engine = OperationEngine(
+                root=root,
+                environment="test",
+                project="synthetic",
+                adapter=adapter,
+                high_lock_path=root / "high.lock",
+                control_lock_path=root / "control.lock",
+                file_publisher=publish,
+            )
+            plan = engine.plan_config(
+                target_revision="r2",
+                base_revision="r1",
+                version_root=str(root / "v1"),
+                source_commit="a" * 40,
+                need_drain=(),
+            )
+            result = engine.apply(plan)
+            self.assertEqual(result.status, "COMMITTED")
+            self.assertEqual(phases, ["stage", "publish"])
+            self.assertNotIn("disable", adapter.calls)
+
+    def test_unknown_external_action_is_never_replayed_by_resume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adapter = FakeActionAdapter(db_enabled=True, env_enabled=True)
+            adapter.fail_unknown_on = "disable"
+            engine = self._engine(root, adapter)
+            plan = engine.plan_config(target_revision="r2", version_root=str(root / "v1"), source_commit="a" * 40, need_drain=("pve",))
+            result = engine.apply(plan)
+            self.assertEqual(result.status, "UNKNOWN")
+            calls = list(adapter.calls)
+            resumed = engine.resume(result.operation_id)
+            self.assertEqual(resumed.status, "UNKNOWN")
+            self.assertEqual(adapter.calls, calls + ["observe"])
+
+    def test_service_update_uses_fixed_safe_compose_arguments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adapter = FakeActionAdapter(db_enabled=False, env_enabled=False)
+            engine = self._engine(root, adapter)
+            plan = engine.plan_deployment(
+                version_root=str(root / "v2"),
+                source_commit="a" * 40,
+                services=("api", "worker"),
+                target_revision="r2",
+            )
+            result = engine.apply(plan)
+            self.assertEqual(result.status, "COMPLETE")
+            argv = adapter.service_argv
+            self.assertIn("--no-deps", argv)
+            self.assertIn("--no-build", argv)
+            self.assertIn("--pull", argv)
+            self.assertIn("never", argv)
+            self.assertNotIn("--remove-orphans", argv)
+
+
+class SubprocessAdapterTests(unittest.TestCase):
+    def test_observation_uses_safe_structured_projection_and_never_raw_stderr(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adapter = SubprocessActionAdapter(
+                root=root,
+                project="synthetic",
+                control_script=root / "proxmox-refresh-control.sh",
+            )
+            completed = type(
+                "Completed",
+                (),
+                {
+                    "returncode": 0,
+                    "stdout": (
+                        "RESULT: PASS\nCODE: STATUS_OK\nCONTROL_CODE: NOT_ATTEMPTED\n"
+                        "FENCE_STATE: CONFIRMED_FALSE\nDRAIN_STATE: CONFIRMED\n"
+                        "RESIDUAL_PRESENT: false\n"
+                        'OBSERVATION: {"admission":false,"db_enabled":false,'
+                        '"env_enabled":true,"inflight":false,"worker_state":"STOPPED"}\n'
+                    ),
+                    "stderr": "secret.invalid token=must-not-leak\n",
+                },
+            )()
+            with patch("runtime_release.operations.subprocess.run", return_value=completed):
+                observed = adapter.observe()
+            self.assertEqual(observed.admission, False)
+            self.assertEqual(observed.worker_state, "STOPPED")
+            self.assertEqual(adapter.last_argv[-1], "observation")
+            outcome = adapter.disable(reason="MAINTENANCE_DISABLE")
+            self.assertNotIn("secret.invalid", outcome.detail)
+
+    def test_legacy_adapter_requires_original_admission_reader_and_does_not_cache_pass(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = (
+                "RESULT: PASS\nCODE: STATUS_OK\nCONTROL_CODE: NOT_ATTEMPTED\n"
+                "FENCE_STATE: CONFIRMED_FALSE\nDRAIN_STATE: NOT_ATTEMPTED\n"
+                "RESIDUAL_PRESENT: false\n"
+            )
+            completed = type("Completed", (), {"returncode": 0, "stdout": output, "stderr": ""})()
+            adapter = LegacySubprocessActionAdapter(
+                root=root,
+                project="synthetic",
+                control_script=root / "legacy-control.sh",
+                admission_reader=lambda fields: False,
+                worker_projection=lambda _root, _project: "STOPPED",
+            )
+            with patch("runtime_release.operations.subprocess.run", return_value=completed), patch(
+                "runtime_release.operations.read_ordinary",
+                return_value=b"APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=false\n",
+            ):
+                observed = adapter.observe()
+            self.assertFalse(observed.db_enabled)
+            self.assertFalse(observed.admission)
+            self.assertEqual(observed.worker_state, "STOPPED")
+            adapter.admission_reader = None
+            with patch("runtime_release.operations.subprocess.run", return_value=completed), patch(
+                "runtime_release.operations.read_ordinary",
+                return_value=b"APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=false\n",
+            ):
+                unknown = adapter.observe()
+            self.assertIsNone(unknown.admission)
+
+
+if __name__ == "__main__":
+    unittest.main()

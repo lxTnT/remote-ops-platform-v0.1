@@ -1,0 +1,932 @@
+"""Material assembly and verification for a V2 flat release directory.
+
+This module owns only static material.  It never loads an image, starts a
+Compose project, reads a secret, or writes a runtime configuration.  The
+published result is therefore ``MATERIAL_READY`` and remains distinct from
+the configuration worker's ``CONFIGURED`` state.
+"""
+
+from __future__ import annotations
+
+import json
+import ctypes
+import errno
+import os
+import re
+import stat
+import subprocess
+import uuid
+import zipfile
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .core import ReleaseError, canonical_bytes, fsync_directory, read_ordinary, sha256
+from .layout import Layout, resolve_layout
+
+
+_SHA = re.compile(r"[0-9a-f]{40}\Z")
+_HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+_TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_PRODUCT_VERSION = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+\Z")
+_IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}\Z")
+_ACCEPTED_NATIVE_STATES = {"PASS", "SUCCESS", "SUCCEEDED", "COMPLETE", "COMPLETED"}
+_UNKNOWN_NATIVE_STATES = {"UNKNOWN", "RUNNING", "PENDING", "IN_PROGRESS", "INCOMPLETE"}
+_IMAGE_SUFFIXES = ("api", "gateway", "frontend")
+_OFFICIAL_IMAGES = (
+    "mysql:8.4",
+    "mysql:8.0",
+    "guacamole/guacamole:1.6.0",
+    "guacamole/guacd:1.6.0",
+    "nginx:1.27-alpine",
+)
+_STATIC_RESERVED = {
+    "VERSION.json",
+    "RELEASE-NOTES.md",
+    "MANIFEST-SHA256.txt",
+    "SOURCE-COMMIT.txt",
+}
+_DYNAMIC_FILES = {".env", "docker-compose.yml"}
+_DYNAMIC_DIRS = {"config", "journal", "private", ".runtime", ".material"}
+
+
+def _fail(code: str) -> None:
+    raise ReleaseError(code)
+
+
+def _path(value: str | os.PathLike[str]) -> Path:
+    return Path(value)
+
+
+def _assert_source_chain(path: Path) -> None:
+    current = path
+    while current != current.parent:
+        try:
+            if stat.S_ISLNK(current.lstat().st_mode):
+                _fail("MATERIAL_SOURCE_SYMLINK")
+        except OSError:
+            _fail("MATERIAL_SOURCE_MISSING")
+        current = current.parent
+
+
+def _ordinary(path: Path) -> bytes:
+    _assert_source_chain(path)
+    # NTFS updates ``st_ctime_ns`` on a first read for some files created by
+    # the local test harness.  The shared core intentionally treats that as a
+    # Linux identity change.  Keep the same no-symlink/nlink/size/mtime checks
+    # for Windows-local preparation; the authoritative fsync and POSIX gate
+    # remains the isolated Linux validation.
+    if os.name == "nt":
+        try:
+            before = path.lstat()
+            if not stat.S_ISREG(before.st_mode) or stat.S_ISLNK(before.st_mode) or before.st_nlink != 1:
+                _fail("UNSAFE_FILE")
+            fd = os.open(path, os.O_RDONLY)
+            with os.fdopen(fd, "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+                    _fail("INPUT_CHANGED")
+                payload = stream.read()
+                after = os.fstat(stream.fileno())
+            current = path.lstat()
+            identity = lambda value: (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_mode)
+            if identity(before) != identity(after) or identity(after) != identity(current):
+                _fail("INPUT_CHANGED")
+            return payload
+        except ReleaseError:
+            raise
+        except OSError:
+            _fail("MATERIAL_SOURCE_READ_FAILED")
+    try:
+        return read_ordinary(path, expected_uid=None)
+    except ReleaseError:
+        raise
+    except OSError:
+        _fail("MATERIAL_SOURCE_READ_FAILED")
+    raise AssertionError  # pragma: no cover
+
+
+def _text_bytes(payload: bytes, *, code: str = "MATERIAL_CRLF") -> bytes:
+    if b"\r" in payload:
+        _fail(code)
+    try:
+        payload.decode("utf-8")
+    except UnicodeDecodeError:
+        _fail("MATERIAL_ENCODING_INVALID")
+    return payload
+
+
+def _valid_relative(value: str) -> str:
+    path = Path(value)
+    if not value or path.is_absolute() or path.as_posix() != value:
+        _fail("MATERIAL_PATH_INVALID")
+    if any(part in {"", ".", ".."} for part in path.parts):
+        _fail("MATERIAL_PATH_INVALID")
+    return value
+
+
+def _assert_safe_dir(path: Path, *, create: bool = False, mode: int = 0o755) -> None:
+    if path.exists():
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            _fail("MATERIAL_PATH_UNSAFE")
+        return
+    if not create:
+        _fail("MATERIAL_PATH_MISSING")
+    parent = path.parent
+    if parent != path:
+        _assert_safe_dir(parent, create=True, mode=mode)
+    try:
+        path.mkdir(mode=mode, exist_ok=False)
+    except FileExistsError:
+        _assert_safe_dir(path, create=False, mode=mode)
+    except OSError:
+        _fail("MATERIAL_STAGE_FAILED")
+
+
+def _file_mode(source: Path, *, executable: bool | None = None) -> int:
+    try:
+        mode = stat.S_IMODE(source.lstat().st_mode)
+    except OSError:
+        _fail("MATERIAL_SOURCE_READ_FAILED")
+    if os.name == "posix" and mode & 0o022:
+        _fail("MATERIAL_SOURCE_PERMISSIONS")
+    if executable is None:
+        executable = bool(mode & stat.S_IXUSR)
+    return 0o755 if executable else 0o644
+
+
+def _write_file(path: Path, payload: bytes, mode: int) -> None:
+    parent = path.parent
+    _assert_safe_dir(parent, create=True, mode=0o755)
+    if path.exists() or path.is_symlink():
+        _fail("MATERIAL_STAGE_COLLISION")
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            if hasattr(os, "fchmod"):
+                os.fchmod(stream.fileno(), mode)
+            else:  # pragma: no cover - Windows fallback
+                path.chmod(mode)
+            os.fsync(stream.fileno())
+    except ReleaseError:
+        raise
+    except OSError:
+        _fail("MATERIAL_STAGE_FAILED")
+
+
+def _copy_file(source: Path, destination: Path, *, text: bool = False, executable: bool | None = None) -> None:
+    payload = _ordinary(source)
+    if text:
+        _text_bytes(payload)
+    _write_file(destination, payload, _file_mode(source, executable=executable))
+
+
+def _parse_sha_line(payload: bytes, expected_name: str, code: str) -> str:
+    _text_bytes(payload)
+    lines = [line for line in payload.decode("utf-8").splitlines() if line]
+    if len(lines) != 1:
+        _fail(code)
+    match = re.fullmatch(r"([0-9a-fA-F]{64})  ([^\r\n]+)", lines[0])
+    if match is None or match.group(2) != expected_name:
+        _fail(code)
+    return match.group(1).lower()
+
+
+def _read_json(path: Path) -> Any:
+    raw = _ordinary(path)
+    _text_bytes(raw)
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        _fail("MATERIAL_JSON_INVALID")
+
+
+def _native_path(record: Mapping[str, Any], output: Path) -> Path:
+    for key in ("output_directory", "output_dir", "root", "path"):
+        value = record.get(key)
+        if isinstance(value, (str, os.PathLike)):
+            candidate = Path(value)
+            if candidate.is_file() and candidate.name == "result.json":
+                return candidate.parent
+            return candidate
+    return output
+
+
+def _load_native(native_result: Mapping[str, Any] | str | os.PathLike[str]) -> tuple[dict[str, Any], Path]:
+    if isinstance(native_result, Mapping):
+        record = dict(native_result)
+        nested = record.get("result")
+        if isinstance(nested, Mapping):
+            record = {**dict(nested), **record}
+        output = _native_path(record, Path.cwd())
+    else:
+        supplied = Path(native_result)
+        if supplied.is_file() and supplied.name == "result.json":
+            output = supplied.parent
+        elif supplied.is_dir():
+            output = supplied
+        else:
+            _fail("NATIVE_RESULT_MISSING")
+        record = {}
+        result_path = output / "result.json"
+        if result_path.is_file():
+            value = _read_json(result_path)
+            if not isinstance(value, dict):
+                _fail("NATIVE_RESULT_INVALID")
+            record = value
+    if not output.is_absolute():
+        output = Path.cwd() / output
+    _assert_source_chain(output)
+    if not output.is_dir() or output.is_symlink():
+        _fail("NATIVE_RESULT_MISSING")
+    status = str(record.get("status", record.get("result", ""))).upper()
+    phases = record.get("phase_results")
+    # NativeCandidateBuilder writes a receipt journal rather than a separate
+    # status field.  A complete phase graph is the producer's success result.
+    if not status and isinstance(phases, Mapping):
+        status = "COMPLETE"
+    if not status:
+        _fail("NATIVE_RESULT_INVALID")
+    if status in _UNKNOWN_NATIVE_STATES:
+        _fail("NATIVE_RESULT_UNKNOWN")
+    if status and status not in _ACCEPTED_NATIVE_STATES:
+        _fail("NATIVE_RESULT_FAILED")
+    if isinstance(phases, Mapping):
+        required = ("JAR", "IMAGES", "EXPORT_VALIDATE")
+        for phase in required:
+            value = phases.get(phase)
+            if not isinstance(value, Mapping):
+                _fail("NATIVE_RESULT_INCOMPLETE")
+            state = str(value.get("state", "")).upper()
+            if state in _UNKNOWN_NATIVE_STATES:
+                _fail("NATIVE_RESULT_UNKNOWN")
+            if state not in _ACCEPTED_NATIVE_STATES:
+                _fail("NATIVE_RESULT_INCOMPLETE")
+        publish = phases.get("PUBLISH")
+        if isinstance(publish, Mapping):
+            publish_state = str(publish.get("state", "")).upper()
+            if publish_state in _UNKNOWN_NATIVE_STATES:
+                _fail("NATIVE_RESULT_UNKNOWN")
+            if publish_state and publish_state not in _ACCEPTED_NATIVE_STATES:
+                _fail("NATIVE_RESULT_INCOMPLETE")
+    return record, output
+
+
+def _native_image_tag(record: Mapping[str, Any]) -> str | None:
+    explicit = record.get("image_tag", record.get("tag"))
+    if isinstance(explicit, str) and explicit:
+        return explicit
+    artifacts = record.get("artifacts")
+    if not isinstance(artifacts, list):
+        return None
+    tags: set[str] = set()
+    for item in artifacts:
+        if not isinstance(item, Mapping) or item.get("kind") not in {"image", "image-archive"}:
+            continue
+        image = item.get("image")
+        if isinstance(image, str) and image.startswith("remote-ops/api:"):
+            tags.add(image.split(":", 1)[1])
+    return tags.pop() if len(tags) == 1 else None
+
+
+def _native_jar_receipt(record: Mapping[str, Any]) -> Mapping[str, Any]:
+    direct = record.get("jar")
+    if isinstance(direct, Mapping):
+        return direct
+    artifacts = record.get("artifacts")
+    if isinstance(artifacts, list):
+        for item in artifacts:
+            if isinstance(item, Mapping) and item.get("kind") in {"jar", "jar-export"}:
+                return item
+    return {}
+
+
+def _validate_native(record: Mapping[str, Any], output: Path, expected_source: str) -> dict[str, Any]:
+    if not _SHA.fullmatch(expected_source):
+        _fail("SOURCE_COMMIT_INVALID")
+    record_source = record.get("source_commit")
+    if record_source is not None and record_source != expected_source:
+        _fail("NATIVE_RESULT_SOURCE_MISMATCH")
+    source_file = output / "SOURCE-COMMIT.txt"
+    if not source_file.is_file() or _ordinary(source_file).decode("ascii", "strict").strip() != expected_source:
+        _fail("NATIVE_SOURCE_MISMATCH")
+    tag = _native_image_tag(record)
+    if not isinstance(tag, str) or not _TAG.fullmatch(tag):
+        _fail("NATIVE_TAG_INVALID")
+    artifacts = record.get("artifacts")
+    if isinstance(artifacts, list):
+        artifact_tags = {
+            item["image"].split(":", 1)[1]
+            for item in artifacts
+            if isinstance(item, Mapping)
+            and item.get("kind") in {"image", "image-archive"}
+            and isinstance(item.get("image"), str)
+            and item["image"].startswith("remote-ops/")
+            and ":" in item["image"]
+        }
+        if artifact_tags and artifact_tags != {tag}:
+            _fail("NATIVE_RESULT_TAG_MISMATCH")
+    run_id = record.get("native_run_id", record.get("run_id"))
+    if not isinstance(run_id, str) or not run_id:
+        _fail("NATIVE_RUN_ID_MISSING")
+    input_digest = record.get("native_input_digest", record.get("input_digest", record.get("input_snapshot_digest")))
+    if not isinstance(input_digest, str) or not _HEX64.fullmatch(input_digest):
+        _fail("NATIVE_INPUT_DIGEST_INVALID")
+    allowed_root_entries = {"MANIFEST.json", "MANIFEST.sha256", "ARCHIVES.sha256", "SOURCE-COMMIT.txt", "result.json"}
+    for entry in output.iterdir():
+        if entry.is_symlink() or (entry.is_file() and entry.name not in allowed_root_entries and entry.suffix != ".tar") or (entry.is_dir() and entry.name != "jar"):
+            _fail("NATIVE_EXTRA_FILE")
+    manifest_path = output / "MANIFEST.json"
+    manifest_raw = _ordinary(manifest_path) if manifest_path.is_file() else b""
+    _text_bytes(manifest_raw)
+    try:
+        rows = json.loads(manifest_raw)
+    except (TypeError, ValueError):
+        _fail("NATIVE_MANIFEST_INVALID")
+    if not isinstance(rows, list) or len(rows) != 8 or any(not isinstance(row, dict) for row in rows):
+        _fail("NATIVE_MANIFEST_INVALID")
+    expected_images = {*(f"remote-ops/{name}:{tag}" for name in _IMAGE_SUFFIXES), *_OFFICIAL_IMAGES}
+    actual_images = {str(row.get("image", "")) for row in rows}
+    if actual_images != expected_images:
+        _fail("NATIVE_MANIFEST_INVALID")
+    archives: set[str] = set()
+    for row in rows:
+        image = str(row.get("image", ""))
+        row_source = str(row.get("source_commit", ""))
+        if row_source != expected_source or row.get("platform") != "linux/amd64":
+            _fail("NATIVE_SOURCE_MISMATCH")
+        image_id = str(row.get("image_id", ""))
+        if not _IMAGE_ID.fullmatch(image_id):
+            _fail("NATIVE_IMAGE_ID_INVALID")
+        archive_name = str(row.get("archive", ""))
+        if not archive_name or Path(archive_name).name != archive_name or not archive_name.endswith(".tar"):
+            _fail("NATIVE_ARCHIVE_INVALID")
+        if archive_name in archives:
+            _fail("NATIVE_ARCHIVE_INVALID")
+        archives.add(archive_name)
+        archive_path = output / archive_name
+        if not archive_path.is_file() or archive_path.is_symlink():
+            _fail("NATIVE_ARCHIVE_MISSING")
+        expected_hash = str(row.get("sha256", "")).lower()
+        if not _HEX64.fullmatch(expected_hash) or sha256(_ordinary(archive_path)) != expected_hash:
+            _fail("NATIVE_ARCHIVE_HASH_MISMATCH")
+    actual_archives = {entry.name for entry in output.iterdir() if entry.is_file() and entry.suffix == ".tar"}
+    if actual_archives != archives:
+        _fail("NATIVE_EXTRA_FILE")
+    if _parse_sha_line(_ordinary(output / "MANIFEST.sha256"), "MANIFEST.json", "NATIVE_MANIFEST_HASH_INVALID") != sha256(manifest_raw):
+        _fail("NATIVE_MANIFEST_HASH_MISMATCH")
+    archive_lines = _text_bytes(_ordinary(output / "ARCHIVES.sha256")).decode("utf-8").splitlines()
+    expected_archive_lines = [f"{row['sha256']}  {row['archive']}" for row in rows]
+    if archive_lines != expected_archive_lines:
+        _fail("NATIVE_ARCHIVE_HASH_INVALID")
+
+    jar_record = _native_jar_receipt(record)
+    jar_value = jar_record.get("path") if isinstance(jar_record, Mapping) else None
+    jar_path = Path(jar_value) if isinstance(jar_value, (str, os.PathLike)) else output / "jar" / "remote-ops-guacamole-extension-0.1.0.jar"
+    if not jar_path.is_absolute():
+        jar_path = output / jar_path
+    if not jar_path.is_file() or jar_path.is_symlink():
+        _fail("NATIVE_JAR_MISSING")
+    jar_root = jar_path.parent
+    for entry in jar_root.iterdir():
+        if entry.is_symlink() or (entry.is_file() and entry.name not in {jar_path.name, "JAR.sha256", "validation.json"}) or entry.is_dir():
+            _fail("NATIVE_EXTRA_FILE")
+    jar_raw = _ordinary(jar_path)
+    jar_hash = sha256(jar_raw)
+    if isinstance(jar_record, Mapping):
+        if jar_record.get("source_commit") not in {None, expected_source}:
+            _fail("NATIVE_RESULT_JAR_MISMATCH")
+        if jar_record.get("sha256") not in {None, jar_hash}:
+            _fail("NATIVE_RESULT_JAR_MISMATCH")
+    for key in ("jar_sha256", "extension_jar_sha256"):
+        if record.get(key) not in {None, jar_hash}:
+            _fail("NATIVE_RESULT_JAR_MISMATCH")
+    sidecar = jar_path.parent / "JAR.sha256"
+    if _parse_sha_line(_ordinary(sidecar), jar_path.name, "NATIVE_JAR_HASH_INVALID") != jar_hash:
+        _fail("NATIVE_JAR_HASH_MISMATCH")
+    try:
+        with zipfile.ZipFile(jar_path) as archive:
+            names = archive.namelist()
+            manifest_names = [name for name in names if name.lower() == "meta-inf/manifest.mf"]
+            if len(manifest_names) != 1:
+                _fail("NATIVE_JAR_INVALID")
+            jar_manifest = archive.read(manifest_names[0]).decode("utf-8")
+            if re.findall(r"(?im)^RemoteOps-Source-Commit:\s*([0-9a-f]{40})\s*$", jar_manifest) != [expected_source]:
+                _fail("NATIVE_JAR_SOURCE_MISMATCH")
+    except ReleaseError:
+        raise
+    except (OSError, zipfile.BadZipFile, UnicodeDecodeError):
+        _fail("NATIVE_JAR_INVALID")
+    validation_path = jar_path.parent / "validation.json"
+    if validation_path.is_file():
+        validation = _read_json(validation_path)
+        if not isinstance(validation, dict) or str(validation.get("status", "")).upper() not in _ACCEPTED_NATIVE_STATES:
+            _fail("NATIVE_JAR_VALIDATION_INVALID")
+        if validation.get("source_commit") not in {None, expected_source}:
+            _fail("NATIVE_JAR_SOURCE_MISMATCH")
+        if validation.get("sha256") not in {None, jar_hash}:
+            _fail("NATIVE_JAR_HASH_MISMATCH")
+    return {
+        "run_id": run_id,
+        "input_digest": input_digest,
+        "tag": tag,
+        "source_commit": expected_source,
+        "manifest_sha256": sha256(manifest_raw),
+        "manifest_rows": rows,
+        "archives": tuple(sorted(archives)),
+        "jar_path": jar_path,
+        "jar_sha256": jar_hash,
+        "validation_path": validation_path if validation_path.is_file() else None,
+    }
+
+
+def _static_sources(source_root: Path | None, supplied: Mapping[str, Any] | None) -> dict[str, tuple[Path | None, bytes | None, bool]]:
+    result: dict[str, tuple[Path | None, bytes | None, bool]] = {}
+    if supplied is not None:
+        if not isinstance(supplied, Mapping):
+            _fail("STATIC_SET_INVALID")
+        for target, source in supplied.items():
+            target = _valid_relative(str(target))
+            if target in _STATIC_RESERVED or target in {"MANIFEST-SHA256.txt"}:
+                _fail("STATIC_SET_INVALID")
+            if not (target.startswith("scripts/") or target.startswith("templates/") or target.startswith("nginx/") or target in {"Dockerfile.app", "Dockerfile.gateway"}):
+                _fail("STATIC_SET_EXTRA")
+            if isinstance(source, (bytes, bytearray)):
+                result[target] = (None, bytes(source), target.endswith((".sh", ".py", ".ps1", ".psm1")))
+            else:
+                result[target] = (Path(source), None, target.endswith((".sh", ".py", ".ps1", ".psm1")))
+        return result
+    if source_root is None:
+        _fail("STATIC_SOURCE_ROOT_MISSING")
+    deploy = source_root / "deploy" / "p2-003"
+    if not deploy.is_dir():
+        _fail("STATIC_SOURCE_ROOT_MISSING")
+    scripts = deploy / "scripts"
+    if not scripts.is_dir():
+        _fail("STATIC_SOURCE_MISSING")
+    for path in sorted(scripts.rglob("*")):
+        if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
+            result[(Path("scripts") / path.relative_to(scripts)).as_posix()] = (path, None, path.suffix in {".sh", ".py"})
+    runtime_package = source_root / "tools" / "runtime_release"
+    if not runtime_package.is_dir() or runtime_package.is_symlink():
+        _fail("STATIC_SOURCE_MISSING")
+    for path in sorted(runtime_package.glob("*.py")):
+        if path.is_file() and not path.is_symlink():
+            result[(Path("scripts/runtime_release") / path.name).as_posix()] = (path, None, True)
+    nginx = deploy / "nginx"
+    if nginx.is_dir():
+        for path in sorted(nginx.rglob("*")):
+            if path.is_file():
+                result[(Path("nginx") / path.relative_to(nginx)).as_posix()] = (path, None, False)
+    for name in ("docker-compose.yml", ".env.example", "Dockerfile.app", "Dockerfile.gateway"):
+        path = deploy / name
+        if path.is_file():
+            if name in {"Dockerfile.app", "Dockerfile.gateway"}:
+                result[name] = (path, None, False)
+            else:
+                result[(Path("templates") / name).as_posix()] = (path, None, False)
+    if not result:
+        _fail("STATIC_SOURCE_MISSING")
+    return result
+
+
+def _derive_db_schema_contract(source_root: Path) -> list[dict[str, Any]]:
+    """Derive migration heads from the fixed source tree.
+
+    The release caller may not hand-write or silently replace this identity.
+    Both application and Gateway migration directories are part of the V2
+    source contract; their heads are computed from revision/down-revision
+    edges in the fixed commit.
+    """
+    contract: list[dict[str, Any]] = []
+    for service, relative in (("backend", "backend/alembic/versions"), ("gateway", "gateway/alembic/versions")):
+        directory = source_root / relative
+        if not directory.is_dir() or directory.is_symlink():
+            _fail("DB_SCHEMA_CONTRACT_MISSING")
+        revisions: set[str] = set()
+        predecessors: set[str] = set()
+        for path in sorted(directory.glob("*.py")):
+            text = _ordinary(path).decode("utf-8")
+            revision_match = re.search(r"(?m)^revision(?:\s*:\s*[^=]+)?\s*=\s*['\"]([^'\"]+)['\"]", text)
+            if revision_match is None:
+                continue
+            revision = revision_match.group(1)
+            revisions.add(revision)
+            down_match = re.search(r"(?m)^down_revision(?:\s*:\s*[^=]+)?\s*=\s*(['\"])([^'\"]+)\1", text)
+            if down_match is not None:
+                predecessors.add(down_match.group(2))
+        heads = sorted(revisions - predecessors)
+        if not heads:
+            _fail("DB_SCHEMA_CONTRACT_INVALID")
+        contract.append({"service": service, "migration_path": relative, "heads": heads})
+    return contract
+
+
+def _source_consumed_paths(source_root: Path) -> list[tuple[str, Path]]:
+    entries: list[tuple[str, Path]] = []
+    deploy = source_root / "deploy" / "p2-003"
+    for directory, prefix in (
+        (deploy / "scripts", "deploy/p2-003/scripts"),
+        (deploy / "nginx", "deploy/p2-003/nginx"),
+        (source_root / "tools" / "runtime_release", "tools/runtime_release"),
+        (source_root / "backend" / "alembic" / "versions", "backend/alembic/versions"),
+        (source_root / "gateway" / "alembic" / "versions", "gateway/alembic/versions"),
+    ):
+        if not directory.is_dir() or directory.is_symlink():
+            _fail("SOURCE_MANIFEST_INPUT_MISSING")
+        for path in sorted(directory.rglob("*")):
+            if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
+                entries.append(((Path(prefix) / path.relative_to(directory)).as_posix(), path))
+    for name in ("docker-compose.yml", ".env.example", "Dockerfile.app", "Dockerfile.gateway"):
+        path = deploy / name
+        if not path.is_file() or path.is_symlink():
+            _fail("SOURCE_MANIFEST_INPUT_MISSING")
+        entries.append(((Path("deploy/p2-003") / name).as_posix(), path))
+    return entries
+
+
+def _source_manifest_rows(source_root: Path) -> dict[str, str]:
+    return {relative: sha256(_ordinary(path)) for relative, path in _source_consumed_paths(source_root)}
+
+
+def _verify_source_binding(source_root: Path, source_commit: str) -> str:
+    """Bind source bytes to a clean Git HEAD or a frozen source marker."""
+    if (source_root / ".git").exists():
+        try:
+            head = subprocess.run(
+                ["git", "-C", str(source_root), "rev-parse", "HEAD"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            status = subprocess.run(
+                ["git", "-C", str(source_root), "status", "--porcelain", "--untracked-files=all"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError):
+            _fail("SOURCE_ROOT_BINDING_UNAVAILABLE")
+        if head.returncode != 0 or head.stdout.strip().lower() != source_commit:
+            _fail("SOURCE_ROOT_COMMIT_MISMATCH")
+        if status.returncode != 0:
+            _fail("SOURCE_ROOT_BINDING_UNAVAILABLE")
+        if status.stdout.strip():
+            _fail("SOURCE_ROOT_DIRTY")
+        return sha256(canonical_bytes(_source_manifest_rows(source_root)))
+    marker = source_root / "SOURCE-COMMIT.txt"
+    if not marker.is_file() or _text_bytes(_ordinary(marker), code="SOURCE_ROOT_MARKER_CRLF").decode("ascii", "strict").strip() != source_commit:
+        _fail("SOURCE_ROOT_BINDING_MISSING")
+    manifest = source_root / "SOURCE-MANIFEST-SHA256.txt"
+    if not manifest.is_file():
+        _fail("SOURCE_MANIFEST_MISSING")
+    declared: dict[str, str] = {}
+    for line in _text_bytes(_ordinary(manifest), code="SOURCE_MANIFEST_CRLF").decode("ascii").splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  ([^/].*)", line)
+        if match is None or match.group(2) in declared:
+            _fail("SOURCE_MANIFEST_INVALID")
+        declared[match.group(2)] = match.group(1)
+    expected = _source_manifest_rows(source_root)
+    if declared != expected:
+        _fail("SOURCE_MANIFEST_SET_MISMATCH")
+    return sha256(canonical_bytes(expected))
+
+
+def _material_bytes(value: str | bytes | os.PathLike[str], *, code: str = "MATERIAL_CRLF") -> bytes:
+    if isinstance(value, bytes):
+        payload = value
+    elif isinstance(value, str):
+        payload = value.encode("utf-8")
+    else:
+        payload = _ordinary(Path(value))
+    return _text_bytes(payload, code=code)
+
+
+def _manifest_bytes(root: Path) -> bytes:
+    rows: dict[str, str] = {}
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        relative = path.relative_to(root).as_posix()
+        if relative == "MANIFEST-SHA256.txt" or relative in _DYNAMIC_FILES or relative.split("/", 1)[0] in _DYNAMIC_DIRS:
+            continue
+        rows[relative] = sha256(_ordinary(path))
+    lines = [f"{rows[relative]}  {relative}" for relative in sorted(rows, key=lambda value: value.casefold())]
+    return ("\n".join(lines) + "\n").encode("ascii")
+
+
+def _verify_image_set(layout: Layout, expected_source: str, expected_tag: str) -> None:
+    image_root = layout.root / "offline-images"
+    if not image_root.is_dir():
+        _fail("MATERIAL_IMAGES_MISSING")
+    manifest = _read_json(image_root / "MANIFEST.json")
+    if not isinstance(manifest, list) or len(manifest) != 8:
+        _fail("MATERIAL_IMAGES_INVALID")
+    expected = {*(f"remote-ops/{name}:{expected_tag}" for name in _IMAGE_SUFFIXES), *_OFFICIAL_IMAGES}
+    if {str(row.get("image", "")) for row in manifest if isinstance(row, dict)} != expected:
+        _fail("MATERIAL_IMAGES_INVALID")
+    archives: set[str] = set()
+    for row in manifest:
+        if not isinstance(row, dict) or row.get("source_commit") != expected_source or row.get("platform") != "linux/amd64":
+            _fail("MATERIAL_IMAGES_INVALID")
+        archive = str(row.get("archive", ""))
+        if archive in archives or Path(archive).name != archive:
+            _fail("MATERIAL_IMAGES_INVALID")
+        archives.add(archive)
+        path = image_root / archive
+        if not path.is_file() or path.is_symlink() or sha256(_ordinary(path)) != str(row.get("sha256", "")).lower():
+            _fail("MATERIAL_IMAGES_INVALID")
+    if set(path.name for path in image_root.iterdir() if path.is_file()) != archives | {"MANIFEST.json", "MANIFEST.sha256", "ARCHIVES.sha256", "SOURCE-COMMIT.txt"}:
+        _fail("MATERIAL_IMAGES_EXTRA_FILE")
+    source = _text_bytes(_ordinary(image_root / "SOURCE-COMMIT.txt")).decode("utf-8").strip()
+    if source != expected_source:
+        _fail("MATERIAL_IMAGES_SOURCE_MISMATCH")
+    if _parse_sha_line(_ordinary(image_root / "MANIFEST.sha256"), "MANIFEST.json", "MATERIAL_IMAGES_INVALID") != sha256(_ordinary(image_root / "MANIFEST.json")):
+        _fail("MATERIAL_IMAGES_INVALID")
+
+
+def _verify_jar(layout: Layout, expected_source: str) -> tuple[str, Path | None]:
+    extensions = layout.root / "extensions"
+    jar = extensions / "remote-ops-guacamole.jar"
+    sidecar = extensions / "remote-ops-guacamole.jar.sha256"
+    if not jar.is_file() or jar.is_symlink() or not sidecar.is_file():
+        _fail("MATERIAL_JAR_MISSING")
+    jar_hash = sha256(_ordinary(jar))
+    if _parse_sha_line(_ordinary(sidecar), jar.name, "MATERIAL_JAR_INVALID") != jar_hash:
+        _fail("MATERIAL_JAR_HASH_MISMATCH")
+    try:
+        with zipfile.ZipFile(jar) as archive:
+            names = [name for name in archive.namelist() if name.lower() == "meta-inf/manifest.mf"]
+            if len(names) != 1:
+                _fail("MATERIAL_JAR_INVALID")
+            manifest = archive.read(names[0]).decode("utf-8")
+            if re.findall(r"(?im)^RemoteOps-Source-Commit:\s*([0-9a-f]{40})\s*$", manifest) != [expected_source]:
+                _fail("MATERIAL_JAR_SOURCE_MISMATCH")
+    except ReleaseError:
+        raise
+    except (OSError, zipfile.BadZipFile, UnicodeDecodeError):
+        _fail("MATERIAL_JAR_INVALID")
+    validation = extensions / "remote-ops-guacamole.jar.validation.json"
+    if validation.exists():
+        value = _read_json(validation)
+        if not isinstance(value, dict) or value.get("source_commit") not in {None, expected_source}:
+            _fail("MATERIAL_JAR_VALIDATION_INVALID")
+    return jar_hash, validation if validation.exists() else None
+
+
+@dataclass(frozen=True)
+class ReleaseResult(Mapping[str, Any]):
+    status: str
+    root: Path
+    layout: Layout
+    version_record: Mapping[str, Any]
+    manifest: Mapping[str, str]
+    configured: bool = False
+
+    @property
+    def version(self) -> str | None:
+        return self.version_record.get("product_version")
+
+    @property
+    def state(self) -> str:
+        return self.status
+
+    def __getitem__(self, key: str) -> Any:
+        values = {
+            "status": self.status,
+            "state": self.status,
+            "root": self.root,
+            "layout": self.layout,
+            "version": self.version_record.get("product_version"),
+            "version_record": self.version_record,
+            "manifest": self.manifest,
+            "configured": self.configured,
+        }
+        if key not in values:
+            raise KeyError(key)
+        return values[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(("status", "state", "root", "layout", "version", "version_record", "manifest", "configured"))
+
+    def __len__(self) -> int:
+        return 8
+
+
+def verify_release(
+    root: str | os.PathLike[str],
+    *,
+    expected_source: str | None = None,
+    expected_version: str | None = None,
+) -> ReleaseResult:
+    layout = resolve_layout(root, expected_source=expected_source, expected_version=expected_version)
+    if layout.source_commit is None:
+        _fail("SOURCE_COMMIT_MISSING")
+    record = layout.version_record
+    if record.get("schema_version") != 2 or record.get("layout") != "flat-v2":
+        _fail("VERSION_INVALID")
+    native_run_id = record.get("native_run_id")
+    native_input_digest = record.get("native_input_digest")
+    if not isinstance(native_run_id, str) or not native_run_id:
+        _fail("VERSION_NATIVE_RUN_ID_INVALID")
+    if not isinstance(native_input_digest, str) or not _HEX64.fullmatch(native_input_digest):
+        _fail("VERSION_NATIVE_INPUT_DIGEST_INVALID")
+    source_manifest_digest = record.get("source_manifest_digest")
+    if not isinstance(source_manifest_digest, str) or not _HEX64.fullmatch(source_manifest_digest):
+        _fail("VERSION_SOURCE_MANIFEST_DIGEST_INVALID")
+    tag = str(record.get("image_tag", record.get("native_image_tag", "")))
+    if not _TAG.fullmatch(tag):
+        _fail("VERSION_NATIVE_TAG_INVALID")
+    image_summary = record.get("image_manifest")
+    if not isinstance(image_summary, Mapping) or image_summary.get("path") != "offline-images/MANIFEST.json" or image_summary.get("count") != 8:
+        _fail("VERSION_IMAGE_SUMMARY_INVALID")
+    schema_contract = record.get("required_db_schemas")
+    if not isinstance(schema_contract, list) or not schema_contract or any(
+        not isinstance(item, Mapping)
+        or not isinstance(item.get("service"), str)
+        or not isinstance(item.get("migration_path"), str)
+        or not isinstance(item.get("heads"), list)
+        or not item.get("heads")
+        for item in schema_contract
+    ):
+        _fail("VERSION_DB_SCHEMA_CONTRACT_INVALID")
+    _verify_image_set(layout, layout.source_commit, tag)
+    jar_hash, validation = _verify_jar(layout, layout.source_commit)
+    jar_record = record.get("jar", record.get("jar_summary", {}))
+    if isinstance(jar_record, Mapping) and jar_record.get("sha256") not in {None, jar_hash}:
+        _fail("MATERIAL_JAR_HASH_MISMATCH")
+    for relative in layout.manifest:
+        path = layout.root / relative
+        if relative.endswith((".sh", ".py", ".ps1", ".psm1", ".yml", ".yaml", ".json", ".md", ".template", ".txt")):
+            _text_bytes(_ordinary(path))
+        mode = stat.S_IMODE(path.lstat().st_mode)
+        if os.name == "posix" and mode & 0o022:
+            _fail("MATERIAL_PERMISSIONS_INVALID")
+    return ReleaseResult("MATERIAL_READY", layout.root, layout, record, layout.manifest)
+
+
+def prepare_release(
+    native_result: Mapping[str, Any] | str | os.PathLike[str],
+    *,
+    output_root: str | os.PathLike[str],
+    source_commit: str,
+    version: str,
+    source_root: str | os.PathLike[str] | None = None,
+    change_notes: str | bytes | os.PathLike[str],
+    native_run_id: str | None = None,
+    native_input_digest: str | None = None,
+) -> ReleaseResult:
+    if not _SHA.fullmatch(source_commit):
+        _fail("SOURCE_COMMIT_INVALID")
+    if not isinstance(version, str) or not _PRODUCT_VERSION.fullmatch(version):
+        _fail("VERSION_INVALID")
+    record, native_root = _load_native(native_result)
+    native = _validate_native(record, native_root, source_commit)
+    if native_run_id is not None and native_run_id != native["run_id"]:
+        _fail("NATIVE_RUN_ID_MISMATCH")
+    if native_input_digest is not None and native_input_digest != native["input_digest"]:
+        _fail("NATIVE_INPUT_DIGEST_MISMATCH")
+    source_root_path = Path(source_root) if source_root is not None else None
+    if source_root_path is None:
+        _fail("DB_SCHEMA_CONTRACT_SOURCE_MISSING")
+    source_manifest_digest = _verify_source_binding(source_root_path, source_commit)
+    db_schema_contract = _derive_db_schema_contract(source_root_path)
+    static = _static_sources(source_root_path, None)
+    for target, (source, payload, _executable) in static.items():
+        if source is not None and (not source.is_file() or source.is_symlink()):
+            _fail("STATIC_SOURCE_MISSING")
+        if payload is None and source is None:
+            _fail("STATIC_SOURCE_MISSING")
+    notes = _material_bytes(change_notes)
+    input_digest = native["input_digest"]
+    if native_input_digest is not None:
+        input_digest = native_input_digest
+    roles = sorted(static)
+    version_record: dict[str, Any] = {
+        "schema_version": 2,
+        "product_version": version,
+        "version": version,
+        "layout": "flat-v2",
+        "source_commit": source_commit,
+        "native_run_id": native["run_id"],
+        "native_input_digest": input_digest,
+        "source_manifest_digest": source_manifest_digest,
+        "image_tag": native["tag"],
+        "image_manifest": {"path": "offline-images/MANIFEST.json", "sha256": native["manifest_sha256"], "count": 8},
+        "jar": {"path": "extensions/remote-ops-guacamole.jar", "sha256": native["jar_sha256"], "source_commit": source_commit},
+        "config_schema_version": 2,
+        "required_db_schemas": db_schema_contract,
+        "static_material_roles": roles,
+        "static_materials": sorted(static),
+    }
+    parent = Path(output_root).parent
+    target = Path(output_root)
+    if not target.is_absolute():
+        target = Path.cwd() / target
+    if target.exists() or target.is_symlink():
+        _fail("TARGET_EXISTS")
+    _assert_safe_dir(parent, create=True, mode=0o755)
+    stage = parent / f".{target.name}.material-stage-{uuid.uuid4().hex}"
+    _assert_safe_dir(stage, create=True, mode=0o700)
+    try:
+        _write_file(stage / "VERSION.json", canonical_bytes(version_record), 0o644)
+        _write_file(stage / "RELEASE-NOTES.md", notes, 0o644)
+        _write_file(stage / "SOURCE-COMMIT.txt", (source_commit + "\n").encode("ascii"), 0o644)
+        for target_name, (source, payload, executable) in static.items():
+            if payload is None:
+                assert source is not None
+                _copy_file(source, stage / target_name, text=True, executable=executable)
+            else:
+                _write_file(stage / target_name, _text_bytes(payload), 0o755 if executable else 0o644)
+        image_root = stage / "offline-images"
+        _assert_safe_dir(image_root, create=True, mode=0o755)
+        for relative in ("MANIFEST.json", "MANIFEST.sha256", "ARCHIVES.sha256", "SOURCE-COMMIT.txt"):
+            _copy_file(native_root / relative, image_root / relative, text=True, executable=False)
+        for archive in native["archives"]:
+            _copy_file(native_root / archive, image_root / archive, text=False, executable=False)
+        extension_root = stage / "extensions"
+        _assert_safe_dir(extension_root, create=True, mode=0o755)
+        _copy_file(native["jar_path"], extension_root / "remote-ops-guacamole.jar", text=False, executable=False)
+        _write_file(
+            extension_root / "remote-ops-guacamole.jar.sha256",
+            f"{native['jar_sha256']}  remote-ops-guacamole.jar\n".encode("ascii"),
+            0o644,
+        )
+        if native["validation_path"] is not None:
+            _copy_file(native["validation_path"], extension_root / "remote-ops-guacamole.jar.validation.json", text=True, executable=False)
+        manifest_payload = _manifest_bytes(stage)
+        _write_file(stage / "MANIFEST-SHA256.txt", manifest_payload, 0o644)
+        verify_release(stage, expected_source=source_commit, expected_version=version)
+        try:
+            stage.chmod(0o755)
+        except OSError:
+            _fail("MATERIAL_STAGE_FAILED")
+        if target.exists() or target.is_symlink():
+            _fail("TARGET_EXISTS")
+        try:
+            _rename_no_replace(stage, target)
+        except ReleaseError:
+            raise
+        except OSError:
+            _fail("PUBLICATION_UNKNOWN")
+        try:
+            fsync_directory(parent)
+        except OSError:
+            _fail("PUBLICATION_UNKNOWN")
+    except ReleaseError as exc:
+        if exc.code != "PUBLICATION_UNKNOWN" and stage.exists():
+            _remove_tree(stage)
+        raise
+    except OSError:
+        if stage.exists():
+            _remove_tree(stage)
+        _fail("MATERIAL_STAGE_FAILED")
+    return verify_release(target, expected_source=source_commit, expected_version=version)
+
+
+def _remove_tree(path: Path) -> None:
+    # This cleanup is restricted to the private stage created above.  It is
+    # never used for a target release directory or an input path.
+    if not path.exists() or path.is_symlink():
+        return
+    for child in sorted(path.rglob("*"), key=lambda item: len(item.parts), reverse=True):
+        try:
+            if child.is_symlink() or child.is_file():
+                child.unlink()
+            elif child.is_dir():
+                child.rmdir()
+        except OSError:
+            pass
+    try:
+        path.rmdir()
+    except OSError:
+        pass
+
+
+def _rename_no_replace(source: Path, target: Path) -> None:
+    """Atomically publish a directory without replacing an existing target."""
+    if os.name == "posix":
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            renameat2 = getattr(libc, "renameat2")
+            renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            renameat2.restype = ctypes.c_int
+            result = renameat2(-100, os.fsencode(source), -100, os.fsencode(target), 1)
+            if result == 0:
+                return
+            error = ctypes.get_errno()
+            if error == errno.EEXIST:
+                _fail("TARGET_EXISTS")
+            raise OSError(error, os.strerror(error))
+        except AttributeError:
+            pass
+    os.rename(source, target)
+
+
+__all__ = ["ReleaseError", "ReleaseResult", "prepare_release", "verify_release"]

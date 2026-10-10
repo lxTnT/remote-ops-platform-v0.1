@@ -3,7 +3,9 @@
 # checks pass.  This wrapper never queries business tables itself.
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/layout_common.sh"
+ROOT_DIR="$LAYOUT_RUNTIME_ROOT"
 cd "$ROOT_DIR"
 
 fail() { echo 'RESULT: FAIL'; echo "REASON: $*"; exit 1; }

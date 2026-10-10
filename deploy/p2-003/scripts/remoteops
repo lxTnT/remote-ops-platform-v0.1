@@ -1,0 +1,50 @@
+#!/bin/bash
+set -euo pipefail
+# The fixed system interpreter bootstraps the stdlib-only command selector.
+# Registered host-runtime identity is supplied to child original control by the
+# application; no operator PATH is inherited into those actions.
+export PYTHONDONTWRITEBYTECODE=1
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+bootstrap_python=/usr/bin/python3
+if [[ ! -x "$bootstrap_python" ]]; then
+  bootstrap_python=/usr/local/bin/python3
+fi
+[[ -x "$bootstrap_python" ]] || { echo '{"status":"FAIL","code":"BOOTSTRAP_PYTHON_UNAVAILABLE"}' >&2; exit 1; }
+exec "$bootstrap_python" -I -B - "$script_dir" "$@" <<'PY'
+import hashlib
+import json
+import stat
+import sys
+from pathlib import Path
+scripts=Path(sys.argv.pop(1))
+root=scripts.parent
+def reject():
+    print('{"status":"FAIL","code":"BOOTSTRAP_INPUT_INVALID"}',file=sys.stderr)
+    raise SystemExit(1)
+def ordinary(path):
+    try:metadata=path.lstat()
+    except OSError:reject()
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink!=1 or metadata.st_uid!=0 or metadata.st_mode&0o022:reject()
+    return path.read_bytes()
+try:
+    if scripts.is_symlink() or root.is_symlink():reject()
+    for directory in [root,scripts,scripts/'runtime_release']:
+        info=directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022:reject()
+    version=json.loads(ordinary(root/'VERSION.json'))
+    if version.get('schema_version')!=2 or version.get('layout')!='flat-v2':reject()
+    manifest={}
+    for line in ordinary(root/'MANIFEST-SHA256.txt').decode('utf-8').splitlines():
+        digest,name=line.split('  ',1)
+        path=Path(name)
+        if path.is_absolute() or '..' in path.parts or name in manifest:reject()
+        manifest[name]=digest
+    dependencies=['scripts/remoteops','scripts/runtime-layout.py','scripts/layout_common.sh']
+    dependencies += ['scripts/runtime_release/'+name+'.py' for name in ['__init__','core','layout','material','config','locks','owner','operations','application','cli']]
+    for name in dependencies:
+        if name not in manifest or hashlib.sha256(ordinary(root/name)).hexdigest()!=manifest[name]:reject()
+except (OSError,ValueError,UnicodeError,KeyError):reject()
+sys.path.insert(0,str(scripts))
+from runtime_release.cli import main
+raise SystemExit(main())
+PY

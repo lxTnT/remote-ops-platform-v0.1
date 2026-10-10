@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/layout_common.sh"
+ROOT_DIR="$LAYOUT_RUNTIME_ROOT"
 cd "$ROOT_DIR"
 
 fail() { echo "RESULT: FAIL"; echo "REASON: $*"; exit 1; }
@@ -182,7 +184,7 @@ COMPOSE=(docker compose --project-directory "$ROOT_DIR" --env-file "$ROOT_DIR/.e
 "${COMPOSE[@]}" config --quiet || fail "Compose configuration is invalid"
 compose_config="$("${COMPOSE[@]}" config)" || fail "Compose configuration cannot be rendered"
 
-image_dir="${OFFLINE_IMAGE_DIR:-$ROOT_DIR/offline-images}"
+image_dir="${OFFLINE_IMAGE_DIR:-$LAYOUT_IMAGE_DIR}"
 manifest="$image_dir/MANIFEST.json"
 manifest_sha="$image_dir/MANIFEST.sha256"
 archives_sha="$image_dir/ARCHIVES.sha256"

@@ -4,8 +4,23 @@ set -euo pipefail
 # Validate that the runtime extension belongs to this unpacked delivery
 # directory. This script intentionally emits no path, environment content or
 # secret; callers provide the fixed failure context.
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PACKAGE_ROOT="$(realpath -e "$ROOT_DIR/../..")"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LAYOUT_HELPER="$ROOT_DIR/runtime-layout.py"
+[[ -r "$LAYOUT_HELPER" ]] || exit 1
+layout_json="$(python3 "$LAYOUT_HELPER" --allow-legacy "$ROOT_DIR")" || exit 1
+layout_value() {
+  python3 - "$layout_json" "$1" <<'PY'
+import json
+import sys
+value = json.loads(sys.argv[1]).get(sys.argv[2])
+if value is None:
+    raise SystemExit(1)
+print(value)
+PY
+}
+PACKAGE_ROOT="$(layout_value root)" || exit 1
+RUNTIME_ROOT="$(layout_value runtime_root)" || exit 1
+ENV_FILE="$RUNTIME_ROOT/.env"
 EXPECTED_JAR="$PACKAGE_ROOT/extensions/remote-ops-guacamole.jar"
 EXPECTED_SIDECAR="$PACKAGE_ROOT/extensions/remote-ops-guacamole.jar.sha256"
 EXPECTED_MANIFEST="$PACKAGE_ROOT/MANIFEST-SHA256.txt"
@@ -22,7 +37,7 @@ env_value() {
       print
       exit
     }
-  ' "$ROOT_DIR/.env"
+  ' "$ENV_FILE"
 }
 
 resolve_path() {
@@ -30,11 +45,11 @@ resolve_path() {
   if [[ "$value" = /* ]]; then
     printf '%s' "$value"
   else
-    printf '%s/%s' "$ROOT_DIR" "$value"
+    printf '%s/%s' "$RUNTIME_ROOT" "$value"
   fi
 }
 
-[[ -r "$ROOT_DIR/.env" ]] || fail
+[[ -r "$ENV_FILE" ]] || fail
 [[ -f "$EXPECTED_JAR" && -r "$EXPECTED_JAR" ]] || fail
 [[ -f "$EXPECTED_SIDECAR" && -r "$EXPECTED_SIDECAR" ]] || fail
 [[ -f "$EXPECTED_MANIFEST" && -r "$EXPECTED_MANIFEST" ]] || fail
