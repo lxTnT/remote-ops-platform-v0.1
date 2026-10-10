@@ -181,7 +181,8 @@ class LegacyRegistration:
     def _sample(self, payload, layout, high):
         collector = self.collector
         if collector is None:
-            collector = LegacyRuntimeReader(payload, layout)
+            collector = LegacyRuntimeReader(payload, layout,
+                approval_root=self.root.parent/'actual-approvals'/self.environment)
         if getattr(collector, 'child_acquires_control_lock', False):
             high.assert_valid()
             sample = collector.sample(payload, layout)
@@ -211,11 +212,12 @@ class LegacyRegistration:
                         project=project, root=str(layout.root))
         sample = self._sample(payload, layout, high)
         if (sample['observation']['env_enabled'] is not (values[CONTROLLED_CAPABILITY_KEY] == 'true')
-                or dict(sample['values']) != values):
+                or sample['values'].get(CONTROLLED_CAPABILITY_KEY)!=values[CONTROLLED_CAPABILITY_KEY]
+                or sample['values'].get('COMPOSE_PROJECT_NAME')!=project):
             fail('LEGACY_SNAPSHOT_UNVERIFIED')
         source = SourceIdentity(str(layout.root), LEGACY_SOURCE, digest)
         revision = ConfigRevision.from_draft('legacy-' + operation_id,
-            import_actual(ActualConfigSnapshot(self.environment, source, values,
+            import_actual(ActualConfigSnapshot(self.environment, source, sample['values'],
                           sample['role_values']), environment=self.environment, source=source))
         owned = {'key': CONTROLLED_CAPABILITY_KEY, 'value': values[CONTROLLED_CAPABILITY_KEY] == 'true',
                  'raw_hex': env_raw.hex(), 'raw_sha256': sha256(env_raw),
@@ -310,11 +312,76 @@ def file_identity(path: Path) -> dict[str, int]:
     return {key: getattr(info, 'st_' + key) for key in ('dev', 'ino', 'nlink', 'size', 'mtime_ns', 'uid', 'gid', 'mode')}
 
 
+def load_actual_binding(payload,layout,approval_root):
+    """PM-provisioned private approval, bound sources, never standard fallback."""
+    from .application import _trusted_directory,_trusted_file
+    selector=payload.get('actual_binding')
+    if not isinstance(selector,Mapping) or approval_root is None:
+        fail('LEGACY_ACTUAL_APPROVAL_REQUIRED')
+    identifier=operation_uuid(selector.get('approval_id'))
+    directory=_trusted_directory(Path(approval_root))
+    path=_trusted_file(directory/(identifier+'.json'))
+    raw=read_ordinary(path,private=True)
+    if sha256(raw)!=selector.get('approval_sha256'):fail('LEGACY_ACTUAL_APPROVAL_DRIFT')
+    approval=read_private_json(path)
+    request={key:value for key,value in payload.items() if key!='actual_binding'}
+    try:
+        sampled=datetime.fromisoformat(approval['sampled_at'].replace('Z','+00:00'))
+        expires=datetime.fromisoformat(approval['expires_at'].replace('Z','+00:00'))
+        opens=datetime.fromisoformat(payload['window']['opens_at'].replace('Z','+00:00'))
+        window_end=datetime.fromisoformat(payload['window']['expires_at'].replace('Z','+00:00'))
+        valid=(approval['contract']=='GOV-V2-04A-ACTUAL-v1' and approval['status']=='APPROVED'
+            and approval['approved_by']=='PM' and bool(approval['pm_task_ref']) and bool(approval['decision_ref'])
+            and approval['operation_id']==payload['operation_id'] and approval['environment']==payload['environment']
+            and approval['source_commit']==LEGACY_SOURCE and approval['version_root']==str(layout.root)
+            and approval['request_sha256']==sha256(canonical_bytes(request))
+            and sampled.tzinfo is not None and expires.tzinfo is not None
+            and opens<=sampled<=datetime.now(timezone.utc)<expires<=window_end)
+    except (KeyError,ValueError,TypeError,AttributeError):valid=False
+    if not valid:fail('LEGACY_ACTUAL_APPROVAL_INVALID')
+    def read_binding(binding,private):
+        root=_trusted_directory(Path(binding['resolve_root']))
+        file=_trusted_file(Path(binding['path']))
+        data=read_ordinary(file,private=private)
+        if sha256(data)!=binding.get('sha256') or file_identity(file)!=binding.get('identity'):
+            fail('LEGACY_ACTUAL_SOURCE_DRIFT')
+        return data,str(root)
+    values_raw,values_root=read_binding(approval['values'],True)
+    value_document=read_private_json(Path(approval['values']['path']))
+    if canonical_bytes(value_document)!=values_raw:fail('LEGACY_ACTUAL_SOURCE_INVALID')
+    values=dict(value_document['values'])
+    from .config import SECRET_BINDINGS,MATERIAL_ROLE_PATH_FIELDS
+    for name in {binding.source_key for binding in SECRET_BINDINGS}|MATERIAL_ROLE_PATH_FIELDS:
+        value=values.get(name)
+        if isinstance(value,str) and value and not os.path.isabs(value):
+            values[name]=os.path.normpath(os.path.join(values_root,value))
+    roles=approval['roles'];sources={}
+    if set(roles)!=set(RUNTIME_ROLE_NAMES):fail('LEGACY_ACTUAL_ROLE_BINDING_INVALID')
+    for role,binding in roles.items():
+        if binding.get('cid')!=payload['container_ids'][role]:fail('LEGACY_ACTUAL_ROLE_BINDING_INVALID')
+    if set(approval['sources'])!={binding['source'] for binding in roles.values()}:
+        fail('LEGACY_ACTUAL_ROLE_BINDING_INVALID')
+    for name,binding in approval['sources'].items():
+        env_raw,root=read_binding(binding['env'],True)
+        compose_raw,compose_root=read_binding(binding['compose'],False)
+        if root!=compose_root:fail('LEGACY_ACTUAL_SOURCE_INVALID')
+        source_values=parse_env(env_raw.decode('utf-8'))
+        if source_values['COMPOSE_PROJECT_NAME']!=values['COMPOSE_PROJECT_NAME']:
+            fail('LEGACY_ACTUAL_ROLE_BINDING_INVALID')
+        sources[name]={'values':source_values,'compose_text':compose_raw.decode('utf-8'),'resolve_root':root,
+                       'compose_path':binding['compose']['path']}
+    return {'values':values,'roles':roles,'sources':sources,
+            'receipt':{'approval_id':identifier,'approval_sha256':sha256(raw),
+                'source_bindings_sha256':sha256(canonical_bytes(approval['sources'])),
+                'values_sha256':sha256(values_raw),'sampled_at':approval['sampled_at']}}
+
+
 class LegacyRuntimeReader:
     """Read-only external snapshot reader; no registry or legacy mutation."""
     child_acquires_control_lock = True
-    def __init__(self, payload, layout):
+    def __init__(self, payload, layout, *, approval_root=None):
         self.payload, self.layout = payload, layout
+        self.approval_root=approval_root
         from .application import _trusted_directory, _trusted_file
         descriptor = payload['host_runtime']
         if (not isinstance(descriptor.get('path'), list) or not descriptor['path']
@@ -346,16 +413,31 @@ class LegacyRuntimeReader:
             admission_reader=lambda fields: {'CONFIRMED_TRUE': True, 'CONFIRMED_FALSE': False}.get(
                 fields.get('FENCE_STATE')) if fields.get('RESULT') == 'PASS' and fields.get('CODE') == 'STATUS_OK' else None)
         observed = adapter.observe()
-        rendered = SubprocessComposeRenderer(command_path=self.host_path).render_json(
-            read_ordinary(layout.runtime_root / 'docker-compose.yml').decode('utf-8'), values,
-            project_directory=str(layout.runtime_root))
-        roles = synthetic_role_snapshots_from_compose(rendered, values)
+        actual=load_actual_binding(payload,layout,self.approval_root)
+        actual_values=dict(actual['values'])
+        if (actual_values.get(CONTROLLED_CAPABILITY_KEY,values[CONTROLLED_CAPABILITY_KEY])!=values[CONTROLLED_CAPABILITY_KEY]
+                or actual_values.get('COMPOSE_PROJECT_NAME')!=project):fail('LEGACY_ACTUAL_CONTROL_CONFLICT')
+        actual_values[CONTROLLED_CAPABILITY_KEY]=values[CONTROLLED_CAPABILITY_KEY]
+        renders={};roles={}
+        for name,source in actual['sources'].items():
+            rendered=SubprocessComposeRenderer(command_path=self.host_path).render_json(
+                source['compose_text'],source['values'],project_directory=source['resolve_root'])
+            selected=tuple(role for role,binding in actual['roles'].items() if binding['source']==name)
+            snapshots=synthetic_role_snapshots_from_compose(rendered,actual_values,required_roles=selected)
+            roles.update(snapshots);renders[name]=rendered
         ids = payload.get('container_ids', {})
         if set(ids) != set(RUNTIME_ROLE_NAMES):
             fail('LEGACY_OBJECT_IDENTITY_INVALID')
-        objects = {}
+        objects = {};observations={}
         for role in RUNTIME_ROLE_NAMES:
+            role_binding=actual['roles'][role]
+            rendered=renders[role_binding['source']]
             cid = ids[role]
+            queried=self.run(['docker','ps','-aq','--no-trunc','--filter',
+                'label=com.docker.compose.project='+project,'--filter','label=com.docker.compose.service='+role]).decode('ascii').splitlines()
+            if cid is None:
+                if queried:fail('LEGACY_OBJECT_IDENTITY_INVALID')
+            elif queried!=[cid]:fail('LEGACY_OBJECT_IDENTITY_INVALID')
             if (role == 'proxmox-refresh-worker' and cid is None
                     and observed.worker_state == 'NONE' and observed.db_enabled is False
                     and observed.admission is False):
@@ -371,7 +453,12 @@ class LegacyRuntimeReader:
             rows = json.loads(self.run(['docker', 'inspect', cid]))
             if len(rows) != 1:
                 fail('LEGACY_OBJECT_IDENTITY_INVALID')
-            row = rows[0]
+            row = bind_physical_networks(self,rows[0])
+            source=actual['sources'][role_binding['source']]
+            labels=row.get('Config',{}).get('Labels') or {}
+            if (labels.get('com.docker.compose.project.working_dir')!=source['resolve_root']
+                    or labels.get('com.docker.compose.project.config_files')!=source['compose_path']):
+                fail('LEGACY_ACTUAL_CREATION_SOURCE_DRIFT')
             service = rendered['services'][role]
             image = json.loads(self.run(['docker', 'image', 'inspect', service['image']]))[0]
             validate_container(row, role=role, project=project, service=service,
@@ -384,13 +471,20 @@ class LegacyRuntimeReader:
                 expected_running = observed.db_enabled
             else:
                 expected_running = True
-            if row['State'].get('Running') is not expected_running:
+            state=row['State']
+            if (state.get('Paused',False) is not False or state.get('Restarting',False) is not False
+                    or (expected_running and (state.get('Status')!='running' or state.get('Running') is not True
+                        or type(state.get('Pid')) is not int or state['Pid']<=0
+                        or (service.get('healthcheck') and state.get('Health',{}).get('Status')!='healthy')))
+                    or (not expected_running and not stopped_state(row))):
                 fail('LEGACY_OBJECT_STATE_INVALID')
             objects[role] = container_identity(row)
-        guac = guac_fingerprint(self, ids['guac-db'], values)
+            observations[role]=runtime_observation(row)
+        guac = guac_fingerprint(self, ids['guac-db'], actual_values)
         from .application import _trusted_file
-        for secret in rendered.get('secrets', {}).values():
-            read_ordinary(_trusted_file(Path(secret['file'])),private=True)
+        for rendered in renders.values():
+            for secret in rendered.get('secrets', {}).values():
+                read_ordinary(_trusted_file(Path(secret['file'])),private=True)
         # The original gates must be resolved before initial acceptance. Their
         # source must be part of this fixed legacy manifest, never a nearby H.
         h = layout.script_root / 'fe012-21-contract-preflight.sh'
@@ -402,9 +496,11 @@ class LegacyRuntimeReader:
             gate = self.run([str(h),'SERVICE','--host-preflight'], timeout=90, env=adapter._h_env(role))
             if ('FE012_21_PREFLIGHT=PASS MODE=SERVICE SCOPE=HOST_SCHEMA ROLE='+role).encode() not in gate.splitlines():
                 fail('LEGACY_ORIGINAL_GATE_UNVERIFIED')
-        return {'values': values, 'role_values': {name: value.to_mapping() for name, value in roles.items()
+        return {'values': actual_values, 'role_values': {name: value.to_mapping() for name, value in roles.items()
                 if name in RUNTIME_ROLE_NAMES}, 'observation': observation_value(observed),
-                'objects': objects, 'guac_schema_sha256': guac}
+                'objects': objects, 'guac_schema_sha256': guac,'actual_binding':actual['receipt'],
+                'runtime_observations':observations,
+                'control_env_sha256':sha256(read_ordinary(layout.runtime_root/'.env',private=True))}
 
 
 def container_identity(row):
@@ -414,8 +510,39 @@ def container_identity(row):
             'mounts': sorted(({'type': item['Type'], 'source': item.get('Name') if item['Type'] == 'volume' else item['Source'],
                               'target': item['Destination'], 'rw': item['RW']} for item in row['Mounts']),
                              key=lambda item: item['target']),
-            'networks': {name: {'id': value['NetworkID'], 'ip': value['IPAddress']}
+            'source_commit':(row['Config'].get('Labels') or {}).get('org.opencontainers.image.revision'),
+            'config_sha256':sha256(canonical_bytes({key:row['Config'].get(key) for key in
+                ('Image','Env','Cmd','Entrypoint','User','Labels')})),
+            'ports_sha256':sha256(canonical_bytes(row.get('HostConfig',{}).get('PortBindings') or {})),
+            'networks': {name: {'id': row.get('_physical_networks',{}).get(name,value.get('NetworkID',''))}
                          for name, value in sorted(row['NetworkSettings']['Networks'].items())}}
+
+
+def runtime_observation(row):
+    return {'state':dict(row['State']),'networks':{
+        name:{key:value.get(key) for key in ('IPAddress','GlobalIPv6Address','Gateway','IPv6Gateway','EndpointID')}
+        for name,value in row['NetworkSettings']['Networks'].items()}}
+
+
+def bind_physical_networks(reader,row):
+    physical={}
+    for name in row['NetworkSettings']['Networks']:
+        values=json.loads(reader.run(['docker','network','inspect',name]))
+        if (not isinstance(values,list) or len(values)!=1 or values[0].get('Name')!=name
+                or not re.fullmatch(r'[0-9a-f]{64}',values[0].get('Id',''))):
+            fail('LEGACY_PHYSICAL_RESOURCE_INVALID')
+        observed=row['NetworkSettings']['Networks'][name].get('NetworkID')
+        if observed and observed!=values[0]['Id']:fail('LEGACY_PHYSICAL_RESOURCE_INVALID')
+        physical[name]=values[0]['Id']
+    row['_physical_networks']=physical
+    return row
+
+
+def stopped_state(row):
+    state=row['State']
+    return (state.get('Status') in {'created','exited'} and state.get('Running') is False
+            and type(state.get('Pid')) is int and state['Pid']==0
+            and state.get('Paused',False) is False and state.get('Restarting',False) is False)
 
 
 def validate_container(row, *, role, project, service, rendered, image, cid):
@@ -663,7 +790,9 @@ class FirstMigration:
 
     def _external(self, plan):
         adapter = self.engine.adapter
-        return getattr(adapter, 'migration_runtime', None) or MigrationRuntime(adapter, plan, self.engine.journal_dir.parent)
+        external=getattr(adapter, 'migration_runtime', None) or MigrationRuntime(adapter, plan, self.engine.journal_dir.parent)
+        external.operation_context=self._context
+        return external
 
     def _stage(self, context, phase):
         context.update(migration_phase=phase, phase=phase, status='IN_PROGRESS', detail='')
@@ -678,7 +807,7 @@ class FirstMigration:
             self.engine._write_journal(context)
         elif effect['intent'] != intent:
             fail('LEGACY_EFFECT_IDENTITY_CHANGED')
-        if effect['state'] == 'CONFIRMED':
+        if effect['state'] in {'CONFIRMED','CONDITIONAL_CONFIRMED'}:
             return effect['receipt']
         if effect['state'] == 'NOT_ISSUED':
             if before_action is not None:
@@ -688,6 +817,7 @@ class FirstMigration:
                     effect['precondition_receipt']=dict(precondition)
                     self.engine._write_journal(context)
             effect['state'] = 'ISSUED'
+            effect['issued_at']=datetime.now(timezone.utc).isoformat()
             self.engine._write_journal(context)
             high.assert_valid()
             try:
@@ -696,19 +826,28 @@ class FirstMigration:
                                       'code': getattr(outcome, 'code', '')}
             except Exception:
                 effect['returned'] = {'status': 'UNKNOWN', 'code': 'LEGACY_EXTERNAL_ACTION_UNKNOWN'}
+            effect['returned_at']=datetime.now(timezone.utc).isoformat()
             self.engine._write_journal(context)
         high.assert_valid()
         receipt = confirm(effect['intent'])
         if receipt is None:
             effect['state'] = 'UNKNOWN'
             self.engine._write_journal(context)
+            if name=='stop-writers':
+                directory=self.engine.journal_dir/context['operation_id']
+                directory.mkdir(mode=0o700,exist_ok=True)
+                snapshot=directory/'UNKNOWN-stop-writers.json'
+                if not snapshot.exists():atomic_write(snapshot,canonical_bytes({**context,'status':'UNKNOWN',
+                    'phase':'UNKNOWN','detail':'LEGACY_EXTERNAL_EFFECT_UNKNOWN'}),replace=False)
             fail('LEGACY_EXTERNAL_EFFECT_UNKNOWN')
-        effect.update(state='CONFIRMED', receipt=receipt)
+        conditional=any(isinstance(value,Mapping) and value.get('conditional_accepted') is True for value in receipt.values())
+        effect.update(state='CONDITIONAL_CONFIRMED' if conditional else 'CONFIRMED', receipt=receipt)
         self.engine._write_journal(context)
         return receipt
 
     def run(self, context, high):
         engine = self.engine
+        self._context=context
         try:
             plan = engine._context_plan(context)
             from .operations import OperationPlan
@@ -923,7 +1062,8 @@ class MigrationRuntime:
         layout, digest = verify_legacy_source(Path(record['version_root']) / 'deploy/p2-003')
         if digest != record['manifest_sha256']:
             fail('LEGACY_MANIFEST_HASH_MISMATCH')
-        sample = LegacyRuntimeReader(payload, layout).sample(payload, layout)
+        sample = LegacyRuntimeReader(payload, layout,
+            approval_root=self.registry.parent/'actual-approvals'/plan.environment).sample(payload, layout)
         if (sample['guac_schema_sha256'] != record['guac_schema_sha256']
                 or sample['objects'] != record['sample']['objects']
                 or sample['role_values'] != record['sample']['role_values']):
@@ -959,7 +1099,7 @@ class MigrationRuntime:
         rows = json.loads(self.reader.run(['docker', 'inspect', cid]))
         if len(rows) != 1 or rows[0].get('Id') != cid:
             fail('LEGACY_OBJECT_IDENTITY_INVALID')
-        return rows[0]
+        return bind_physical_networks(self.reader,rows[0])
 
     def _service(self, role):
         raw = self.reader.run(['docker', 'ps', '-aq', '--no-trunc', '--filter',
@@ -1007,22 +1147,132 @@ class MigrationRuntime:
         try:
             for role, identity in intent.items():
                 row = self._row(identity['id'])
-                if container_identity(row) != identity or row['State']['Running'] is not False:
+                if container_identity(row) != identity or not stopped_state(row):
                     return None
                 exit_code = row['State'].get('ExitCode')
                 if exit_code != 0:
-                    # Nonzero/137 is retained as a condition requiring an
-                    # explicit later PM receipt, never labeled graceful.
-                    return None
+                    conditional=self._conditional_stop_receipt(role,identity,row,intent)
+                    if conditional is None:return None
+                    receipts[role]=conditional
+                    continue
                 receipts[role] = {'id': identity['id'], 'exit_code': exit_code, 'normal_exit': True}
         except (ReleaseError, ValueError, KeyError, TypeError):
             return None
         return receipts
 
+    def _conditional_stop_receipt(self,role,identity,row,intent):
+        if role not in {'gateway-worker','revoke-worker','sync-worker'}:return None
+        state=row['State']
+        if (not stopped_state(row) or state.get('Status')!='exited' or state.get('ExitCode')!=137
+                or state.get('OOMKilled') is not False):return None
+        context=getattr(self,'operation_context',None)
+        if not isinstance(context,Mapping):return None
+        effect=context.get('migration_effects',{}).get('stop-writers',{})
+        path=self.registry/'conditional-stop-approvals'/self.plan.operation_id/(role+'.json')
+        if not path.exists():return None
+        from .application import _trusted_directory,_trusted_file
+        _trusted_directory(path.parent);_trusted_file(path)
+        receipt=read_private_json(path)
+        required={'maintenance_active':True,'idle_before':True,'queues_idle_before':True,'sync_idle_before':True,
+            'pve_off':True,'native_stop_finished':True,'transactions_finished':True,'sync_running_zero':True,
+            'revoke_inflight_zero':True,'undelivered_outbox_zero':True,'schema_head_unchanged':True,
+            'unknown_stop_exec':False,'active_business':False}
+        try:
+            requested=datetime.fromisoformat(receipt['request_at'].replace('Z','+00:00'))
+            finished=datetime.fromisoformat(receipt['finished_at'].replace('Z','+00:00'))
+            issued=datetime.fromisoformat(effect['issued_at'].replace('Z','+00:00'))
+            expires=datetime.fromisoformat(receipt['expires_at'].replace('Z','+00:00'))
+            valid=(receipt['contract']=='DEF-014' and receipt['type']=='IDLE_WORKER_FORCED_STOP_CONFIRMED'
+                and receipt['approved_by']=='PM' and bool(receipt['pm_task_ref']) and bool(receipt['decision_ref'])
+                and receipt['operation_id']==self.plan.operation_id and receipt['effect']=='stop-writers'
+                and receipt['role']==role and receipt['cid']==identity['id']
+                and receipt['source_commit']==identity['source_commit']
+                and receipt['stop_intent_sha256']==sha256(canonical_bytes(intent))
+                and receipt['native_argv']==['docker','stop','--time','60',*[intent[name]['id'] for name in WRITERS]]
+                and receipt['pid1_command']==row['Config']['Cmd'] and receipt['facts']==required
+                and all(type(receipt['facts'][key]) is bool for key in required)
+                and receipt['exit_code']==137 and receipt['oom_killed'] is False
+                and requested.tzinfo is not None and finished.tzinfo is not None
+                and issued<=requested<=finished<=datetime.now(timezone.utc)<expires)
+        except (KeyError,TypeError,ValueError,AttributeError):valid=False
+        if not valid:return None
+        required_evidence={'events','pid1','transactions','queues','schema','maintenance','current_conditions'}
+        bindings=receipt.get('evidence',{})
+        if set(bindings)!=required_evidence:return None
+        evidence={}
+        for name,binding in bindings.items():
+            file=_trusted_file(Path(binding['path']))
+            raw=read_ordinary(file,private=True)
+            if sha256(raw)!=binding.get('sha256') or file_identity(file)!=binding.get('identity'):return None
+            evidence[name]=read_private_json(file)
+        events=evidence['events']
+        try:
+            sig15=datetime.fromisoformat(events['sig15_at'].replace('Z','+00:00'))
+            sig9=datetime.fromisoformat(events['sig9_at'].replace('Z','+00:00'))
+            valid=(events['cid']==identity['id'] and events['signals']==[15,9] and events['grace_seconds']==60
+                and requested<=sig15<sig9<=finished and 60<=(sig9-sig15).total_seconds()<=65
+                and evidence['pid1']['cid']==identity['id'] and evidence['pid1']['command']==row['Config']['Cmd']
+                and evidence['pid1']['pid']==1 and evidence['pid1']['observed_before_stop'] is True
+                and evidence['transactions']['unfinished_application_transactions']==0
+                and evidence['transactions']['measurement']=='APPLICATION_TRANSACTION_BOUNDARY'
+                and evidence['queues']['sync_running']==0 and evidence['queues']['revoke_inflight']==0
+                and evidence['queues']['undelivered_outbox']==0 and evidence['schema']['unchanged'] is True
+                and evidence['maintenance']['active'] is True and evidence['maintenance']['pve_off'] is True
+                and evidence['current_conditions']['operation_id']==self.plan.operation_id
+                and evidence['current_conditions']['active_business'] is False
+                and evidence['current_conditions']['unknown_stop_exec'] is False
+                and evidence['current_conditions']['unfinished_application_transactions']==0
+                and evidence['current_conditions']['sync_running']==0
+                and evidence['current_conditions']['revoke_inflight']==0
+                and evidence['current_conditions']['undelivered_outbox']==0)
+        except (KeyError,ValueError,TypeError,AttributeError):valid=False
+        if not valid:return None
+        rechecked=self._conditional_current_conditions(context)
+        if rechecked is None:return None
+        return {'id':identity['id'],'exit_code':137,'normal_exit':False,'graceful':False,
+            'conditional_accepted':True,'type':'IDLE_WORKER_FORCED_STOP_CONFIRMED','defect_status':'OPEN',
+            'pm_receipt_sha256':sha256(read_ordinary(path,private=True)),'current_recheck':rechecked}
+
+    def _conditional_current_conditions(self,context):
+        # An approval cannot extend the migration's exclusive maintenance window.
+        self.before_action()
+        objects=context['migration_baseline']['objects']
+        gate=Path('/var/lib/remote-ops/proxmox-refresh-control/inflight.json')
+        if gate.exists() or gate.is_symlink():return None
+        queries={
+            'app-mysql':("SELECT COUNT(*) FROM information_schema.innodb_trx;"
+                "SELECT COUNT(*) FROM sync_runs WHERE status='RUNNING';"
+                "SELECT COUNT(*) FROM guacamole_revoke_outbox WHERE status='IN_FLIGHT';"
+                "SELECT COUNT(*) FROM guacamole_revoke_outbox WHERE status<>'DELIVERED';"
+                "SELECT COUNT(*) FROM file_transfer_outbox WHERE status<>'DELIVERED';"
+                "SELECT COUNT(*) FROM remote_sessions WHERE disconnected_at IS NULL;"
+                "SELECT enabled,time_block,IF(pending_instance_id IS NULL,0,1) FROM proxmox_refresh_control WHERE id=1;"
+                "SELECT version_num FROM alembic_version;"),
+            'gateway-db':("SELECT COUNT(*) FROM information_schema.innodb_trx;"
+                "SELECT COUNT(*) FROM gateway_event_outbox WHERE status<>'DELIVERED';"
+                "SELECT version_num FROM alembic_version;")}
+        hashes={}
+        for role,query in queries.items():
+            cid=objects[role]['id'];row=self._row(cid)
+            if container_identity(row)!=objects[role]:return None
+            prefix='APP' if role=='app-mysql' else 'GATEWAY'
+            secret='app_db_root_password' if role=='app-mysql' else 'gateway_db_root_password'
+            raw=self.reader.run(['docker','exec',cid,'sh','-c',
+                'export MYSQL_PWD="$(cat /run/secrets/'+secret+')"; exec mysql --protocol=TCP --host=127.0.0.1 --batch --skip-column-names "$@"',
+                'remoteops-conditional-recheck','--user=root','--database='+self.values[prefix+'_MYSQL_DATABASE'],
+                '--execute='+query],timeout=60)
+            expected=([b'0']*6+[b'0\t0\t0',b'20261003_0024'] if role=='app-mysql'
+                      else [b'0',b'0',b'0003_fe01221_event_contract'])
+            if raw.splitlines()!=expected:return None
+            hashes[role]=sha256(raw)
+        return {'application_transaction_boundary':True,'queues_idle':True,'pve_off':True,
+                'schema_heads_unchanged':True,'observation_sha256':hashes,
+                'checked_at':datetime.now(timezone.utc).isoformat()}
+
     def assert_writers_stopped(self, baseline):
         for role in WRITERS:
             row = self._row(baseline['objects'][role]['id'])
-            if row['State']['Running'] is not False or container_identity(row) != baseline['objects'][role]:
+            if not stopped_state(row) or container_identity(row) != baseline['objects'][role]:
                 fail('LEGACY_WRITER_STATE_CHANGED')
 
     def _database_identity(self, role, cid):

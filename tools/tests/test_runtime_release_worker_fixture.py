@@ -51,6 +51,8 @@ class WorkerDaemon:
     def stopped(self):
         if self.old_cid in self.rows:
             self.rows[self.old_cid]['State'].update(Status='exited',Running=False,Pid=0,ExitCode=137)
+            for network in self.rows[self.old_cid]['NetworkSettings']['Networks'].values():
+                network.update(NetworkID='',IPAddress='',Gateway='',EndpointID='')
 
     def runtime(self, plan):
         parent=self.parent

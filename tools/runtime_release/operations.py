@@ -718,13 +718,14 @@ class LegacySubprocessActionAdapter(SubprocessActionAdapter):
         argv = [
             self.docker,
             "ps",
+            "-a",
             "--no-trunc",
             "--filter",
             f"label=com.docker.compose.project={project}",
             "--filter",
             "label=com.docker.compose.service=proxmox-refresh-worker",
             "--format",
-            "{{.ID}}|{{.State}}",
+            "{{.ID}}",
         ]
         try:
             result = subprocess.run(
@@ -741,15 +742,35 @@ class LegacySubprocessActionAdapter(SubprocessActionAdapter):
         if result.returncode != 0:
             return None
         rows = [line for line in (result.stdout or "").splitlines() if line]
+        if not rows:
+            return 'NONE'
         if len(rows) != 1:
             return None
-        identity, state = rows[0].split("|", 1) if "|" in rows[0] else ("", "")
+        identity = rows[0]
         if not re.fullmatch(r"[0-9a-f]{64}", identity):
             return None
-        if state == "running":
-            return "RUNNING"
-        if state in {"created", "exited", "dead", "paused", "restarting"}:
-            return "STOPPED"
+        try:
+            inspected=subprocess.run([self.docker,'inspect',identity],stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=self._env(),check=False,text=True,timeout=20)
+            values=json.loads(inspected.stdout)
+            if inspected.returncode!=0 or not isinstance(values,list) or len(values)!=1:return None
+            item=values[0];config=item['Config'];state=item['State'];labels=config.get('Labels') or {}
+            env=[value.split('=',1)[1] for value in config.get('Env',[])
+                 if value.split('=',1)[0]=='APP_PROXMOX_BACKGROUND_REFRESH_ENABLED']
+            if (item['Id']!=identity or not re.fullmatch(r'sha256:[0-9a-f]{64}',item['Image'])
+                    or labels.get('com.docker.compose.project')!=project
+                    or labels.get('com.docker.compose.service')!='proxmox-refresh-worker'
+                    or labels.get('org.opencontainers.image.revision')!='1ff539a5d7bf2404860ec3a9ddf094932f763e8a'
+                    or config.get('Cmd')!=['python','-m','app.tasks.proxmox_refresh_scheduler']
+                    or len(env)!=1 or env[0] not in {'true','false'}
+                    or state.get('Paused',False) is not False or state.get('Restarting',False) is not False):return None
+            if (state.get('Status')=='running' and state.get('Running') is True
+                    and type(state.get('Pid')) is int and state['Pid']>0
+                    and state.get('Health',{}).get('Status')=='healthy'):return 'RUNNING'
+            if (state.get('Status') in {'created','exited'} and state.get('Running') is False
+                    and type(state.get('Pid')) is int and state['Pid']==0):return 'STOPPED'
+        except (OSError,ValueError,KeyError,TypeError,subprocess.TimeoutExpired):
+            return None
         return None
 
 

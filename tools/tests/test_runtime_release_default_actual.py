@@ -1,0 +1,895 @@
+"""Default actual approval and full-state reader seam tests.
+
+The binding tests execute the production approval reader against real private
+temporary files.  State tests inject only the external process replies used by
+the production Docker projection; they do not replace ``LegacyRuntimeReader``
+or a collector.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from subprocess import CompletedProcess
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).parents[1]))
+
+from runtime_release.config import (  # noqa: E402
+    CONTROLLED_CAPABILITY_KEY,
+    RUNTIME_ROLE_NAMES,
+    parse_env,
+    SubprocessComposeRenderer,
+    synthetic_role_snapshots_from_compose,
+)
+from runtime_release.core import (  # noqa: E402
+    ReleaseError,
+    canonical_bytes,
+    sha256,
+)
+from runtime_release.legacy import (  # noqa: E402
+    LEGACY_SOURCE,
+    LegacyRuntimeReader,
+    file_identity,
+    load_actual_binding,
+)
+from runtime_release.operations import LegacySubprocessActionAdapter  # noqa: E402
+from runtime_release.layout import resolve_layout  # noqa: E402
+from runtime_release.cli import main  # noqa: E402
+
+
+OPERATION = "11111111-1111-1111-1111-111111111111"
+APPROVAL = "22222222-2222-2222-2222-222222222222"
+WORKER_CID = "a" * 64
+IMAGE_ID = "sha256:" + "b" * 64
+NETWORK_ID = "c" * 64
+
+
+class ApprovalFixture:
+    def __init__(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.package = self.root / "old"
+        self.runtime_root = self.package / "deploy" / "p2-003"
+        self.script_root = self.runtime_root / "scripts"
+        self.runtime_root.mkdir(parents=True)
+        self.script_root.mkdir()
+        self.approval_root = self.root / "registry" / "actual-approvals" / "synthetic"
+        self.approval_root.mkdir(parents=True, mode=0o700)
+        self.standard_root = self.root / "standard-source"
+        self.actual_root = self.root / "actual-source"
+        self.standard_root.mkdir(mode=0o700)
+        self.actual_root.mkdir(mode=0o700)
+        self.values_root = self.root / "actual-values"
+        self.values_root.mkdir(mode=0o700)
+        self.layout = SimpleNamespace(
+            root=self.package,
+            runtime_root=self.runtime_root,
+            script_root=self.script_root,
+        )
+        self._write_private(
+            self.runtime_root / ".env",
+            b"COMPOSE_PROJECT_NAME=synthetic\n"
+            b"APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=true\n",
+        )
+        self._write_source(self.standard_root, "standard_db", "standard-secret")
+        self._write_source(self.actual_root, "actual_db", "actual-secret")
+        self.standard_values = {
+            "COMPOSE_PROJECT_NAME": "synthetic",
+            CONTROLLED_CAPABILITY_KEY: "true",
+            "APP_MYSQL_DATABASE": "standard_db",
+            "APP_MYSQL_USER": "standard_user",
+            "APP_DB_PASSWORD_FILE": "standard-secret",
+        }
+        self.actual_values = {
+            **self.standard_values,
+            "APP_MYSQL_DATABASE": "actual_db",
+            "APP_MYSQL_USER": "actual_user",
+            "APP_DB_PASSWORD_FILE": "actual-secret",
+            "ACTUAL_ROLE_MARKER": "actual-role-binding",
+        }
+        self.values_path = self.values_root / "values.json"
+        self._write_values()
+        self.host_bin = self.root / "host-bin"
+        self.host_bin.mkdir(mode=0o700)
+        self.host_python = self.host_bin / "python3"
+        self._write_private(self.host_python, b"#!/bin/sh\nexit 0\n")
+        self.host_python.chmod(0o700)
+        self.payload = self._build_payload()
+        self._write_approval()
+
+    def _write_private(self, path: Path, data: bytes) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        path.chmod(0o600)
+
+    def _write_source(self, root: Path, database: str, secret: str) -> None:
+        self._write_private(
+            root / ".env",
+            (
+                "COMPOSE_PROJECT_NAME=synthetic\n"
+                "APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=true\n"
+                f"APP_MYSQL_DATABASE={database}\n"
+                f"APP_DB_PASSWORD_FILE={secret}\n"
+            ).encode(),
+        )
+        compose = b"services:\n  app-mysql:\n    image: synthetic/app\n"
+        compose_path = root / "docker-compose.yml"
+        compose_path.write_bytes(compose)
+        compose_path.chmod(0o644)
+
+    def _write_values(self) -> None:
+        self._write_private(self.values_path, canonical_bytes({"values": self.actual_values}))
+
+    def _descriptor(self, path: Path, *, resolve_root: Path, private: bool) -> dict:
+        return {
+            "path": str(path),
+            "resolve_root": str(resolve_root),
+            "sha256": sha256(path.read_bytes()),
+            "identity": file_identity(path),
+        }
+
+    def _source_descriptor(self, root: Path) -> dict:
+        return {
+            "env": self._descriptor(root / ".env", resolve_root=root, private=True),
+            "compose": self._descriptor(
+                root / "docker-compose.yml", resolve_root=root, private=False
+            ),
+        }
+
+    def _build_payload(self) -> dict:
+        now = datetime.now(timezone.utc)
+        roles = {
+            role: {
+                "source": "actual" if role in {"app-mysql", "api"} else "standard",
+                "cid": format(index + 1, "064x"),
+            }
+            for index, role in enumerate(RUNTIME_ROLE_NAMES)
+        }
+        return {
+            "task": "GOV-V2-04A",
+            "operation_id": OPERATION,
+            "environment": "synthetic",
+            "source_commit": LEGACY_SOURCE,
+            "version_root": str(self.package),
+            "host_runtime": {
+                "python": str(self.host_python),
+                "path": [str(self.host_bin)],
+            },
+            "container_ids": {role: binding["cid"] for role, binding in roles.items()},
+            "window": {
+                "status": "APPROVED",
+                "contract": "GOV04",
+                "exclusive": True,
+                "operation_id": OPERATION,
+                "environment": "synthetic",
+                "project": "synthetic",
+                "source_commit": LEGACY_SOURCE,
+                "version_root": str(self.package),
+                "opens_at": (now - timedelta(minutes=1)).isoformat(),
+                "expires_at": (now + timedelta(hours=1)).isoformat(),
+            },
+            "actual_binding": {"approval_id": APPROVAL, "approval_sha256": ""},
+        }
+
+    def _approval(self) -> dict:
+        now = datetime.now(timezone.utc)
+        return {
+            "contract": "GOV-V2-04A-ACTUAL-v1",
+            "status": "APPROVED",
+            "approved_by": "PM",
+            "pm_task_ref": "GOV-V2-04A-默认读取与停止事实集中修复-20261010",
+            "decision_ref": "repair-a01-a04",
+            "operation_id": OPERATION,
+            "environment": "synthetic",
+            "source_commit": LEGACY_SOURCE,
+            "version_root": str(self.package),
+            "request_sha256": "",
+            "sampled_at": (now - timedelta(seconds=10)).isoformat(),
+            "expires_at": (now + timedelta(minutes=30)).isoformat(),
+            "values": self._descriptor(
+                self.values_path, resolve_root=self.values_root, private=True
+            ),
+            "roles": {
+                role: {
+                    "source": "actual" if role in {"app-mysql", "api"} else "standard",
+                    "cid": self.payload["container_ids"][role],
+                }
+                for role in RUNTIME_ROLE_NAMES
+            },
+            "sources": {
+                "standard": self._source_descriptor(self.standard_root),
+                "actual": self._source_descriptor(self.actual_root),
+            },
+        }
+
+    def _write_approval(self, approval: dict | None = None) -> None:
+        approval = approval or self._approval()
+        request = {key: value for key, value in self.payload.items() if key != "actual_binding"}
+        approval["request_sha256"] = sha256(canonical_bytes(request))
+        raw = canonical_bytes(approval)
+        self._write_private(self.approval_root / f"{APPROVAL}.json", raw)
+        self.payload["actual_binding"]["approval_sha256"] = sha256(raw)
+
+    def rewrite_approval(self, mutate) -> None:
+        approval = json.loads((self.approval_root / f"{APPROVAL}.json").read_bytes())
+        mutate(approval)
+        self._write_approval(approval)
+
+    def close(self) -> None:
+        self.temp.cleanup()
+
+
+class ActualBindingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fixture = ApprovalFixture()
+        self.addCleanup(self.fixture.close)
+
+    def test_approved_actual_binding_is_default_reader_input_and_preserves_control_axis(self) -> None:
+        reader = LegacyRuntimeReader(
+            self.fixture.payload,
+            self.fixture.layout,
+            approval_root=self.fixture.approval_root,
+        )
+        self.assertEqual(reader.approval_root, self.fixture.approval_root)
+        binding = load_actual_binding(
+            self.fixture.payload, self.fixture.layout, reader.approval_root
+        )
+        self.assertEqual(binding["values"]["COMPOSE_PROJECT_NAME"], "synthetic")
+        self.assertEqual(
+            binding["values"]["APP_MYSQL_DATABASE"], "actual_db"
+        )
+        self.assertNotEqual(
+            binding["values"]["APP_MYSQL_DATABASE"],
+            self.fixture.standard_values["APP_MYSQL_DATABASE"],
+        )
+        self.assertEqual(
+            binding["values"][CONTROLLED_CAPABILITY_KEY], "true"
+        )
+        self.assertEqual(set(binding["roles"]), set(RUNTIME_ROLE_NAMES))
+        self.assertEqual(set(binding["sources"]), {"standard", "actual"})
+        self.assertNotEqual(
+            binding["sources"]["standard"]["resolve_root"],
+            binding["sources"]["actual"]["resolve_root"],
+        )
+        self.assertEqual(binding["receipt"]["approval_id"], APPROVAL)
+
+    def test_standard_binding_values_and_approved_actual_differences_are_distinct(self) -> None:
+        binding = load_actual_binding(
+            self.fixture.payload, self.fixture.layout, self.fixture.approval_root
+        )
+        standard_source_values = parse_env(
+            (self.fixture.standard_root / ".env").read_bytes().decode("utf-8")
+        )
+        self.assertEqual(
+            standard_source_values["APP_MYSQL_DATABASE"], "standard_db"
+        )
+        self.assertEqual(binding["values"]["APP_MYSQL_DATABASE"], "actual_db")
+        self.assertEqual(
+            binding["sources"]["actual"]["values"]["APP_MYSQL_DATABASE"],
+            "actual_db",
+        )
+
+    def test_unapproved_request_drift_is_rejected(self) -> None:
+        payload = copy.deepcopy(self.fixture.payload)
+        payload["environment"] = "other"
+        with self.assertRaisesRegex(ReleaseError, "LEGACY_ACTUAL_APPROVAL_INVALID"):
+            load_actual_binding(payload, self.fixture.layout, self.fixture.approval_root)
+
+    def test_approval_selector_digest_and_source_replacement_are_rejected(self) -> None:
+        payload = copy.deepcopy(self.fixture.payload)
+        payload["actual_binding"]["approval_sha256"] = "0" * 64
+        with self.assertRaisesRegex(ReleaseError, "LEGACY_ACTUAL_APPROVAL_DRIFT"):
+            load_actual_binding(payload, self.fixture.layout, self.fixture.approval_root)
+
+        self.fixture.actual_root.joinpath(".env").write_bytes(
+            b"COMPOSE_PROJECT_NAME=synthetic\nAPP_PROXMOX_BACKGROUND_REFRESH_ENABLED=true\n"
+        )
+        with self.assertRaisesRegex(ReleaseError, "LEGACY_ACTUAL_SOURCE_DRIFT"):
+            load_actual_binding(self.fixture.payload, self.fixture.layout, self.fixture.approval_root)
+
+    def test_stale_approval_and_cross_source_root_are_rejected(self) -> None:
+        self.fixture.rewrite_approval(
+            lambda approval: approval.update(
+                {
+                    "sampled_at": "2020-01-01T00:00:00+00:00",
+                    "expires_at": "2020-01-01T00:01:00+00:00",
+                }
+            )
+        )
+        with self.assertRaisesRegex(ReleaseError, "LEGACY_ACTUAL_APPROVAL_INVALID"):
+            load_actual_binding(self.fixture.payload, self.fixture.layout, self.fixture.approval_root)
+
+        self.fixture = ApprovalFixture()
+        self.addCleanup(self.fixture.close)
+        self.fixture.rewrite_approval(
+            lambda approval: approval["sources"]["actual"]["compose"].update(
+                {"resolve_root": str(self.fixture.standard_root)}
+            )
+        )
+        with self.assertRaisesRegex(ReleaseError, "LEGACY_ACTUAL_SOURCE_INVALID"):
+            load_actual_binding(self.fixture.payload, self.fixture.layout, self.fixture.approval_root)
+
+    @unittest.skipUnless(os.name == "posix", "private-mode gate requires POSIX")
+    def test_approval_permissions_are_private(self) -> None:
+        path = self.fixture.approval_root / f"{APPROVAL}.json"
+        path.chmod(0o644)
+        with self.assertRaisesRegex(ReleaseError, "UNSAFE_PRIVATE_MODE"):
+            load_actual_binding(self.fixture.payload, self.fixture.layout, self.fixture.approval_root)
+
+    def test_values_inode_replacement_is_rejected(self) -> None:
+        replacement = self.fixture.values_root / "replacement.json"
+        replacement.write_bytes(self.fixture.values_path.read_bytes())
+        replacement.chmod(0o600)
+        os.replace(replacement, self.fixture.values_path)
+        with self.assertRaisesRegex(ReleaseError, "LEGACY_ACTUAL_SOURCE_DRIFT"):
+            load_actual_binding(self.fixture.payload, self.fixture.layout, self.fixture.approval_root)
+
+
+class DefaultStateProjectionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.control = self.root / "proxmox-refresh-control.sh"
+        self.control.write_text("#!/bin/sh\n", encoding="utf-8")
+        self.control.chmod(0o755)
+        self.adapter = LegacySubprocessActionAdapter(
+            root=self.root,
+            project="synthetic",
+            control_script=self.control,
+        )
+        self.addCleanup(self.temp.cleanup)
+
+    @staticmethod
+    def _row(state: str, *, paused: bool = False, restarting: bool = False) -> dict:
+        running = state == "running"
+        return {
+            "Id": WORKER_CID,
+            "Image": IMAGE_ID,
+            "Config": {
+                "Image": "synthetic/worker:old",
+                "Labels": {
+                    "com.docker.compose.project": "synthetic",
+                    "com.docker.compose.service": "proxmox-refresh-worker",
+                    "org.opencontainers.image.revision": LEGACY_SOURCE,
+                },
+                "Cmd": ["python", "-m", "app.tasks.proxmox_refresh_scheduler"],
+                "Env": ["APP_PROXMOX_BACKGROUND_REFRESH_ENABLED=true"],
+            },
+            "State": {
+                "Status": state,
+                "Running": running,
+                "Paused": paused,
+                "Restarting": restarting,
+                "Pid": 12 if running else 0,
+                "Health": {"Status": "healthy"},
+            },
+        }
+
+    def _project(self, state: str, *, multiple: bool = False, failed: bool = False):
+        calls = []
+        row = self._row(
+            state,
+            paused=state == "paused",
+            restarting=state == "restarting",
+        )
+
+        def external(argv, **kwargs):
+            del kwargs
+            calls.append(argv)
+            if argv[1] == "ps":
+                if failed:
+                    return CompletedProcess(argv, 1, stdout="", stderr="")
+                output = "" if state == "NONE" else WORKER_CID + "\n"
+                if multiple:
+                    output += "d" * 64 + "\n"
+                return CompletedProcess(argv, 0, stdout=output, stderr="")
+            return CompletedProcess(argv, 0, stdout=json.dumps([row]), stderr="")
+
+        with patch("runtime_release.operations.subprocess.run", side_effect=external):
+            return self.adapter._docker_worker_projection(self.root, "synthetic"), calls
+
+    def test_default_projection_distinguishes_all_worker_states_and_query_failures(self) -> None:
+        expected = {
+            "running": "RUNNING",
+            "exited": "STOPPED",
+            "created": "STOPPED",
+            "NONE": "NONE",
+            "paused": None,
+            "restarting": None,
+            "dead": None,
+        }
+        for state, value in expected.items():
+            with self.subTest(state=state):
+                projection, calls = self._project(state)
+                self.assertEqual(projection, value)
+                self.assertIn("-a", calls[0])
+                self.assertIn("--no-trunc", calls[0])
+        self.assertIsNone(self._project("exited", multiple=True)[0])
+        self.assertIsNone(self._project("exited", failed=True)[0])
+
+
+@unittest.skipUnless(
+    os.name == "posix"
+    and os.environ.get("REMOTEOPS_TEST_COMPOSE")
+    and Path("/tool-input/legacy-static").is_dir(),
+    "requires the authorized Linux Compose and exact old 1ff source inputs",
+)
+class FullDefaultReaderLinuxTests(unittest.TestCase):
+    """Run the default reader and normal register path with real consumers.
+
+    Docker answers are supplied at the external process seam.  The original
+    control and H scripts remain the executed source; the python wrapper only
+    supplies the existing SQLAlchemy fixture when those scripts read SQL.
+    """
+
+    def test_default_reader_sample_and_cli_register_without_collector(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="remoteops-default-reader-") as name:
+            root = Path(name)
+            package = root / "old"
+            source = Path("/tool-input/legacy-static")
+            if (source / "deploy" / "p2-003").is_dir():
+                shutil.copytree(source, package)
+            elif source.name == "p2-003":
+                (package / "deploy").mkdir(parents=True)
+                shutil.copytree(source, package / "deploy" / "p2-003")
+            else:
+                self.skipTest("exact old source has no deploy/p2-003 layout")
+            runtime_root = package / "deploy" / "p2-003"
+            required = (
+                runtime_root / "docker-compose.yml",
+                runtime_root / "scripts" / "proxmox-refresh-control.sh",
+                runtime_root / "scripts" / "fe012-21-contract-preflight.sh",
+            )
+            if not all(path.is_file() for path in required):
+                self.skipTest("exact old source lacks required immutable reader inputs")
+            self._write_synthetic_legacy_metadata(package, runtime_root)
+
+            if (runtime_root / ".env").is_file():
+                standard_values = parse_env(
+                    (runtime_root / ".env").read_text(encoding="utf-8")
+                )
+            else:
+                from test_runtime_release_config import actual_values
+
+                standard_values = actual_values()
+            standard_values = self._make_renderable_values(runtime_root, standard_values)
+            standard_values["OFFLINE_IMAGE_DIR"] = "offline-images"
+            standard_values.update(FE012_21_IMAGE_REVISION=LEGACY_SOURCE,
+                API_IMAGE='remote-ops/api:synthetic',GATEWAY_IMAGE='remote-ops/gateway:synthetic',
+                FRONTEND_IMAGE='remote-ops/frontend:synthetic')
+            actual_values = dict(standard_values)
+            actual_values["APP_MYSQL_DATABASE"] = (
+                standard_values.get("APP_MYSQL_DATABASE", "app") + "_actual"
+            )
+            actual_values["APP_MYSQL_USER"] = (
+                standard_values.get("APP_MYSQL_USER", "app") + "_actual"
+            )
+            actual_values["APP_DB_PASSWORD_FILE"] = "runtime/secrets/actual-app-db"
+            self._write_env(runtime_root, standard_values)
+
+            actual_root = root / "actual-source"
+            shutil.copytree(runtime_root, actual_root)
+            self._make_renderable_values(actual_root, actual_values)
+            self._write_env(actual_root, actual_values)
+            self._ensure_rendered_inputs(actual_root, actual_values)
+            self._ensure_rendered_inputs(runtime_root, standard_values)
+
+            host_bin = root / "host-bin"
+            host_bin.mkdir(mode=0o700)
+            sql_config = root / "sql-config.json"
+            sql_trace = root / "sql-trace.jsonl"
+            sql_config.write_bytes(canonical_bytes({'trace':str(sql_trace)}))
+            self._write_host_wrappers(
+                host_bin,
+                sql_config=sql_config,
+                sql_fixture=Path(__file__).with_name("test_runtime_release_sql_fixture.py"),
+                protocol_path=root / "docker-protocol.json",
+            )
+
+            compose = os.environ["REMOTEOPS_TEST_COMPOSE"]
+            renderer = SubprocessComposeRenderer(
+                executable=str(host_bin / "docker"),
+                command_path=(str(host_bin), "/usr/local/bin", "/usr/bin"),
+            )
+            actual_rendered = renderer.render_json(
+                (actual_root / "docker-compose.yml").read_text(encoding="utf-8"),
+                actual_values,
+                project_directory=str(actual_root),
+            )
+            synthetic_role_snapshots_from_compose(
+                actual_rendered,
+                actual_values,
+                required_roles=RUNTIME_ROLE_NAMES,
+            )
+            self._write_synthetic_image_manifest(package, actual_rendered)
+            shutil.copytree(package/'offline-images',runtime_root/'offline-images',dirs_exist_ok=True)
+            provenance=runtime_root/standard_values['FE012_21_PACKAGE_PROVENANCE_FILE']
+            provenance.write_text('source_commit='+LEGACY_SOURCE+'\n',encoding='ascii')
+
+            rows, images, networks, ids = self._external_objects(
+                actual_rendered,
+                actual_root,
+                actual_values,
+                package,
+            )
+            protocol_path = root / "docker-protocol.json"
+            protocol_path.write_bytes(
+                canonical_bytes(
+                    {
+                        "compose": compose,
+                        "worker_id": ids["proxmox-refresh-worker"],
+                        "rows": rows,
+                        "images": images,
+                        "networks": networks,
+                        "status": self._status_output(ids["proxmox-refresh-worker"]),
+                        "guac": "guacamole_synthetic\tcolumns\n",
+                    }
+                )
+            )
+            self._write_host_wrappers(
+                host_bin,
+                sql_config=sql_config,
+                sql_fixture=Path(__file__).with_name("test_runtime_release_sql_fixture.py"),
+                protocol_path=protocol_path,
+            )
+
+            layout = resolve_layout(
+                runtime_root,
+                allow_legacy=True,
+                expected_source=LEGACY_SOURCE,
+            )
+            registry = root / "registry"
+            approval_root = registry / "actual-approvals" / "synthetic"
+            approval_root.mkdir(parents=True, mode=0o700)
+            values_path = root / "actual-values.json"
+            values_path.write_bytes(canonical_bytes({"values": actual_values}))
+            values_path.chmod(0o600)
+            payload = self._reader_payload(
+                package,
+                runtime_root,
+                actual_root,
+                actual_values,
+                values_path,
+                approval_root,
+                host_bin,
+                ids,
+            )
+            self._write_actual_approval(payload, actual_root, values_path, approval_root)
+            input_path = root / "register-input.json"
+            input_path.write_bytes(canonical_bytes(payload))
+            input_path.chmod(0o600)
+
+            reader = LegacyRuntimeReader(payload, layout, approval_root=approval_root)
+            sample = reader.sample(payload, layout)
+            self.assertEqual(sample["values"]["APP_MYSQL_DATABASE"], actual_values["APP_MYSQL_DATABASE"])
+            self.assertEqual(sample["observation"]["worker_state"], "RUNNING")
+            self.assertEqual(set(sample["role_values"]), set(RUNTIME_ROLE_NAMES))
+            self.assertEqual(set(sample["objects"]), set(RUNTIME_ROLE_NAMES))
+
+            out, err = __import__("io").StringIO(), __import__("io").StringIO()
+            result = main(
+                [
+                    "--registry-root",
+                    str(registry),
+                    "--environment",
+                    "synthetic",
+                    "legacy",
+                    "register",
+                    "--input",
+                    str(input_path),
+                    "--operation-id",
+                    payload["operation_id"],
+                ],
+                stdout=out,
+                stderr=err,
+            )
+            self.assertEqual(result, 0, out.getvalue() + err.getvalue())
+            self.assertEqual(json.loads(out.getvalue())["status"], "REGISTERED")
+
+    @staticmethod
+    def _write_env(root: Path, values: dict[str, str]) -> None:
+        path = root / ".env"
+        path.write_text(
+            "".join(f"{key}={values[key]}\n" for key in sorted(values)),
+            encoding="utf-8",
+        )
+        path.chmod(0o600)
+
+    @staticmethod
+    def _make_renderable_values(root: Path, values: dict[str, str]) -> dict[str, str]:
+        values = dict(values)
+        for key, value in list(values.items()):
+            if not isinstance(value, str) or not (
+                key.endswith("_FILE")
+                or key.endswith("_PATH")
+                or key.endswith("_HOST_PATH")
+                or "HOST_PATH" in key
+                or "CATALOG" in key
+                or key.endswith("_EVIDENCE_FILE")
+            ):
+                continue
+            candidate = Path(value)
+            if candidate.is_absolute():
+                values[key] = f"runtime/generated/{key.lower()}"
+        return values
+
+    @staticmethod
+    def _ensure_rendered_inputs(root: Path, values: dict[str, str]) -> None:
+        for key, value in values.items():
+            if not isinstance(value, str) or not (
+                key.endswith("_FILE")
+                or key.endswith("_PATH")
+                or key.endswith("_HOST_PATH")
+                or "HOST_PATH" in key
+                or "CATALOG" in key
+                or key.endswith("_EVIDENCE_FILE")
+            ):
+                continue
+            candidate = Path(value)
+            if candidate.is_absolute():
+                continue
+            path = root / candidate
+            if path.suffix in {".crt", ".key", ".properties", ".env", ".txt", ".json"} or key.endswith(("_FILE","_PATH")):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if not path.exists():
+                    path.write_bytes(b"synthetic-reader-input\n")
+                    path.chmod(0o600)
+
+    @staticmethod
+    def _write_host_wrappers(
+        host_bin: Path,
+        *,
+        sql_config: Path,
+        sql_fixture: Path,
+        protocol_path: Path,
+    ) -> None:
+        real_python = sys.executable
+        python = host_bin / "python3"
+        python.write_text(
+            f"#!{real_python}\n"
+            "import runpy, subprocess, sys\n"
+            "code=sys.stdin.read()\n"
+            "sys.argv=sys.argv[1:]\n"
+            f"if 'from sqlalchemy import' in code:\n runpy.run_path({str(sql_fixture)!r})['install']({str(sql_config)!r})\n exec(compile(code,'<original-h>','exec'),{{'__name__':'__main__'}})\n"
+            "else:\n"
+            f" real_popen=subprocess.Popen\n docker={str(host_bin / 'docker')!r}\n"
+            " def redirect(argv,*args,**kwargs):\n"
+            "  if isinstance(argv,(list,tuple)) and argv and str(argv[0])=='docker': argv=[docker,*argv[1:]]\n"
+            "  return real_popen(argv,*args,**kwargs)\n"
+            " subprocess.Popen=redirect\n"
+            " exec(compile(code,'<original-host-python>','exec'),{'__name__':'__main__'})\n",
+            encoding="utf-8",
+        )
+        python.chmod(0o700)
+        docker = host_bin / "docker"
+        docker.write_text(
+            f"#!{real_python}\n"
+            "import json, subprocess, sys\n"
+            "a=sys.argv[1:]\n"
+            "def out(value=''): print(value,end='' if str(value).endswith('\\n') else '\\n')\n"
+            f"if a[:1]==['compose'] and ('config' in a or 'version' in a): raise SystemExit(subprocess.run([{os.environ.get('REMOTEOPS_TEST_COMPOSE','docker-compose')!r},*a]).returncode)\n"
+            f"p=json.loads(open({str(protocol_path)!r},encoding='utf-8').read())\n"
+            "if a[:1]==['compose']:\n"
+            " if 'ps' in a: out(p['worker_id']); raise SystemExit(0)\n"
+            " if 'run' in a: out(p['status']); raise SystemExit(0)\n"
+            " out(''); raise SystemExit(0)\n"
+            "if a[:2]==['image','inspect']:\n"
+            " image=a[-1]; item=p['images'][image]\n"
+            " if '--format' in a:\n"
+            "  fmt=a[a.index('--format')+1]\n"
+            "  out(item['Id'] if '{{.Id}}' in fmt else item['Config']['Labels'].get('org.opencontainers.image.revision',''))\n"
+            " else: out(json.dumps([item]))\n"
+            " raise SystemExit(0)\n"
+            "if a[:1]==['inspect']:\n out(json.dumps([p['rows'][a[1]]])); raise SystemExit(0)\n"
+            "if a[:2]==['network','inspect']:\n out(json.dumps([p['networks'][a[2]]])); raise SystemExit(0)\n"
+            "if a[:1]==['exec']:\n"
+            " if 'id' in a and '-u' in a: out('0'); raise SystemExit(0)\n"
+            " if 'mysql' in a: out(p['guac']); raise SystemExit(0)\n"
+            " out(''); raise SystemExit(0)\n"
+            "if a[:1]==['ps']:\n"
+            " service=next((value.split('=',2)[2] for value in a if value.startswith('label=com.docker.compose.service=')),None)\n"
+            " ids=[row['Id'] for row in p['rows'].values() if service is None or row.get('Config',{}).get('Labels',{}).get('com.docker.compose.service')==service]\n"
+            " out('\\n'.join(ids)+('\\n' if ids else '')); raise SystemExit(0)\n"
+            "raise SystemExit(0)\n",
+            encoding="utf-8",
+        )
+        docker.chmod(0o700)
+
+    @staticmethod
+    def _external_objects(
+        rendered: dict,
+        root: Path,
+        values: dict[str, str],
+        package: Path,
+    ):
+        from runtime_release.config import decode_compose_serialized_value
+
+        ids = {role: format(index + 1, "064x") for index, role in enumerate(RUNTIME_ROLE_NAMES)}
+        networks = {}
+        for item in rendered["networks"].values():
+            networks[item["name"]] = {"Name": item["name"], "Id": sha256(item["name"].encode())}
+        manifest = package / "offline-images" / "MANIFEST.json"
+        image_ids = {}
+        if manifest.is_file():
+            for item in json.loads(manifest.read_bytes()):
+                if isinstance(item, dict) and isinstance(item.get("image"), str):
+                    image_ids[item["image"]] = item.get("image_id")
+
+        def row(role: str, service: dict) -> dict:
+            image = service["image"]
+            image_id = image_ids.get(image) or "sha256:" + sha256(image.encode())
+            labels = {
+                "com.docker.compose.project": values["COMPOSE_PROJECT_NAME"],
+                "com.docker.compose.service": role,
+                "org.opencontainers.image.revision": LEGACY_SOURCE,
+                "com.docker.compose.project.working_dir": str(root),
+                "com.docker.compose.project.config_files": str(root / "docker-compose.yml"),
+            }
+            environment = service.get("environment", {})
+            if isinstance(environment, dict):
+                env = [f"{key}={decode_compose_serialized_value(str(value))}" for key, value in environment.items()]
+            else:
+                env = list(environment or [])
+            mounts = []
+            for item in service.get("volumes", []):
+                name = item["source"]
+                if item.get("type") == "volume":
+                    name = rendered["volumes"][name]["name"]
+                mounts.append({"Type": item.get("type", "bind"), "Name": name, "Source": name,
+                               "Destination": item["target"], "RW": not item.get("read_only", False)})
+            for item in service.get("secrets", []):
+                name = item["source"] if isinstance(item, dict) else item
+                target = item.get("target", name) if isinstance(item, dict) else name
+                if not target.startswith("/"):
+                    target = "/run/secrets/" + target
+                mounts.append({"Type": "bind", "Source": rendered["secrets"][name]["file"],
+                               "Destination": target, "RW": False})
+            service_networks = service.get("networks", {})
+            if isinstance(service_networks, list):
+                service_networks = {name: {} for name in service_networks}
+            network_rows = {
+                rendered["networks"][name]["name"]: {
+                    "NetworkID": networks[rendered["networks"][name]["name"]]["Id"],
+                    "IPAddress": f"192.0.2.{10 + list(RUNTIME_ROLE_NAMES).index(role)}",
+                }
+                for name in service_networks
+            }
+            ports = {}
+            for item in service.get("ports", []):
+                key = f"{item['target']}/{item.get('protocol', 'tcp')}"
+                ports.setdefault(key, []).append({"HostIp": item.get("host_ip", ""),
+                                                   "HostPort": str(item["published"])})
+            row = {
+                "Id": ids[role], "Image": image_id, "RestartCount": 0,
+                "Config": {"Image": image, "Labels": labels, "Cmd": service.get("command"),
+                           "Entrypoint": service.get("entrypoint"), "User": service.get("user") or "",
+                           "Env": env},
+                "State": {"Status": "running", "Running": True, "Pid": 12,
+                          "Paused": False, "Restarting": False, "StartedAt": "2026-10-11T00:00:00Z",
+                          "ExitCode": 0, "OOMKilled": False, "Health": {"Status": "healthy"}},
+                "Mounts": mounts, "NetworkSettings": {"Networks": network_rows},
+                "HostConfig": {"PortBindings": ports},
+            }
+            return row, {"Id": image_id, "Config": {"Env": [], "Labels": labels}}
+
+        rows, images = {}, {}
+        for role, service in rendered["services"].items():
+            if role in RUNTIME_ROLE_NAMES:
+                rows[ids[role]], image = row(role, service)
+                images[service["image"]] = image
+        return rows, images, networks, ids
+
+    @staticmethod
+    def _write_synthetic_legacy_metadata(package: Path, runtime_root: Path) -> None:
+        """Bind copied exact deploy bytes to a minimal test-only legacy package."""
+        source_marker = package / "SOURCE-COMMIT.txt"
+        source_marker.write_text(LEGACY_SOURCE + "\n", encoding="ascii")
+        source_marker.chmod(0o644)
+        entries = [(source_marker.relative_to(package).as_posix(), source_marker)]
+        for path in sorted(runtime_root.rglob("*")):
+            if not path.is_file() or path.name == ".env":
+                continue
+            entries.append((path.relative_to(package).as_posix(), path))
+        manifest = package / "MANIFEST-SHA256.txt"
+        manifest.write_text(
+            "".join(f"{sha256(path.read_bytes())}  {relative}\n" for relative, path in entries),
+            encoding="ascii",
+        )
+        manifest.chmod(0o644)
+
+    @staticmethod
+    def _write_synthetic_image_manifest(package: Path, rendered: dict) -> None:
+        offline = package / "offline-images"
+        offline.mkdir(parents=True, exist_ok=True)
+        images = sorted({
+            service.get("image")
+            for service in rendered.get("services", {}).values()
+            if isinstance(service, dict) and isinstance(service.get("image"), str)
+        })
+        entries = [
+            {
+                "image": image,
+                "image_id": "sha256:" + sha256(image.encode("utf-8")),
+                "platform": "linux/amd64",
+                "source_commit": LEGACY_SOURCE,
+                "archive": image.replace("/", "_").replace(":", "_") + ".tar",
+                "sha256":'d'*64,"repo_digest":image+'@sha256:'+'e'*64,
+                "build_mode":'online' if image.startswith('remote-ops/') else 'official',
+                "baseline_image_id":"","baseline_original_revision":"","baseline_reference":"",
+            }
+            for image in images
+        ]
+        manifest = (json.dumps(entries,indent=2)+'\n').encode()
+        (offline / "MANIFEST.json").write_bytes(manifest)
+        (offline / "MANIFEST.sha256").write_text(
+            f"{sha256(manifest)}  MANIFEST.json\n", encoding="ascii"
+        )
+        (offline / "SOURCE-COMMIT.txt").write_text(LEGACY_SOURCE + "\n", encoding="ascii")
+
+    @staticmethod
+    def _status_output(worker_id: str) -> str:
+        return "\n".join([
+            "RESULT: PASS", "CODE: STATUS_OK", "FENCE_STATE: CONFIRMED_TRUE",
+            "DRAIN_STATE: NOT_ATTEMPTED", "SCHEMA_OK: true", "DB_TIME_OK: true",
+            "ENABLED: true", "TIME_BLOCK: false", "OWNER_PRESENT: false",
+            "CLAIM_ACTIVE: false", "PENDING_PRESENT: false", "CIRCUIT_ACTIVE: false",
+            "CONSECUTIVE_FAILURES: 0", "HEARTBEAT_AGE_SECONDS: NONE",
+            "PENDING_DEADLINE_AGE_SECONDS: NONE", "LAST_CONTROL_RESULT: NONE",
+            "LAST_CONTROL_REASON: NONE", "",
+        ])
+
+    @staticmethod
+    def _reader_payload(package, runtime_root, actual_root, values, values_path, approval_root, host_bin, ids):
+        now = datetime.now(timezone.utc)
+        return {
+            "task": "GOV-V2-04A", "operation_id": OPERATION, "environment": "synthetic",
+            "source_commit": LEGACY_SOURCE, "version_root": str(package),
+            "manifest_sha256": sha256((package / "MANIFEST-SHA256.txt").read_bytes()),
+            "container_ids": ids, "host_runtime": {"python": str(host_bin / "python3"), "path": [str(host_bin), "/usr/local/bin", "/usr/bin"]},
+            "window": {"status": "APPROVED", "contract": "GOV04", "exclusive": True,
+                       "operation_id": OPERATION, "environment": "synthetic",
+                       "project": values["COMPOSE_PROJECT_NAME"],
+                       "source_commit": LEGACY_SOURCE, "version_root": str(package),
+                       "opens_at": (now - timedelta(minutes=1)).isoformat(),
+                       "expires_at": (now + timedelta(hours=1)).isoformat()},
+            "actual_binding": {"approval_id": APPROVAL, "approval_sha256": ""},
+        }
+
+    @staticmethod
+    def _write_actual_approval(payload, actual_root, values_path, approval_root):
+        def descriptor(path, root, private):
+            return {"path": str(path), "resolve_root": str(root), "sha256": sha256(path.read_bytes()),
+                    "identity": file_identity(path)}
+        now = datetime.now(timezone.utc)
+        approval = {
+            "contract": "GOV-V2-04A-ACTUAL-v1", "status": "APPROVED", "approved_by": "PM",
+            "pm_task_ref": "GOV-V2-04A-默认读取与停止事实集中修复-20261010", "decision_ref": "repair-a01-a04",
+            "operation_id": OPERATION, "environment": "synthetic", "source_commit": LEGACY_SOURCE,
+            "version_root": payload["version_root"], "sampled_at": (now - timedelta(seconds=10)).isoformat(),
+            "expires_at": (now + timedelta(minutes=30)).isoformat(),
+            "values": descriptor(values_path, actual_root, True),
+            "roles": {role: {"source": "actual", "cid": cid} for role, cid in payload["container_ids"].items()},
+            "sources": {"actual": {"env": descriptor(actual_root / ".env", actual_root, True),
+                                    "compose": descriptor(actual_root / "docker-compose.yml", actual_root, False)}},
+        }
+        request = {key: value for key, value in payload.items() if key != "actual_binding"}
+        approval["request_sha256"] = sha256(canonical_bytes(request))
+        raw = canonical_bytes(approval)
+        path = approval_root / f"{APPROVAL}.json"
+        path.write_bytes(raw); path.chmod(0o600)
+        payload["actual_binding"]["approval_sha256"] = sha256(raw)
+
+
+if __name__ == "__main__":
+    unittest.main()
