@@ -441,6 +441,7 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
         same: bool = False,
         failure: str | None = None,
         continuation=None,
+        registration_runner=None,
         compatibility_structure: bool = False,
     ) -> None:
         required_scope = "GOV-V2-04C" if compatibility_structure else "GOV-V2-04A"
@@ -771,8 +772,7 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             self.assertEqual(set(sample["objects"]), set(RUNTIME_ROLE_NAMES))
 
             out, err = __import__("io").StringIO(), __import__("io").StringIO()
-            result = main(
-                [
+            registration_args = [
                     "--registry-root",
                     str(registry),
                     "--environment",
@@ -783,10 +783,11 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                     str(input_path),
                     "--operation-id",
                     payload["operation_id"],
-                ],
-                stdout=out,
-                stderr=err,
-            )
+                ]
+            result = (main(registration_args, stdout=out, stderr=err)
+                      if registration_runner is None else registration_runner(
+                          registration_args, out, err, {'registry':registry,
+                          'runtime_root':runtime_root,'payload':payload}))
             self.assertEqual(result, 0, out.getvalue() + err.getvalue())
             self.assertEqual(json.loads(out.getvalue())["status"], "REGISTERED")
             owned=json.loads((registry/'synthetic/owner/current.json').read_bytes())

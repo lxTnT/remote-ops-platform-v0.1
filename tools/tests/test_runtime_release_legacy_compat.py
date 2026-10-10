@@ -6,7 +6,10 @@ from dataclasses import replace
 import os
 from pathlib import Path
 import sys
+import json
+import subprocess
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 from runtime_release.core import ReleaseError
@@ -189,7 +192,77 @@ class FullDefaultCompatibilityLinuxTests(unittest.TestCase):
     def test_default_reader_register_acceptance_and_fresh_consumers(self):
         import test_runtime_release_default_actual as default_actual
         fixture = default_actual.FullDefaultReaderLinuxTests()
-        fixture._run_full(compatibility_structure=True)
+        fixture._run_full(compatibility_structure=True, continuation=self._fresh_consumers)
+
+    @staticmethod
+    def _fresh_cli(args):
+        program = "import sys;sys.path.insert(0," + repr(str(Path(__file__).parents[1])) + ");from runtime_release.cli import main;raise SystemExit(main())"
+        return subprocess.run([sys.executable, '-I', '-B', '-c', program, *args],
+                              capture_output=True, text=True, timeout=120)
+
+    def _fresh_consumers(self, facts):
+        from runtime_release.application import RuntimeApplication
+        from runtime_release.legacy import LegacyRegistration, accepted_generated_compose
+        from runtime_release.core import read_private_json
+        registry = facts['registry'] / 'synthetic'
+        record = read_private_json(registry / 'legacy-acceptance.json')
+        self.assertIsNotNone(accepted_generated_compose(registry, record))
+        result = LegacyRegistration(facts['registry'], 'synthetic').resume(facts['payload']['operation_id'])
+        self.assertEqual(result['status'], 'REGISTERED')
+        app = RuntimeApplication(facts['registry'], 'synthetic')
+        self.assertEqual(app.version_root, facts['runtime_root'])
+        self.assertEqual(app.status()['status'], 'OK')
+        fresh = self._fresh_cli(['--registry-root', str(facts['registry']),
+                                 '--environment', 'synthetic', 'status'])
+        self.assertEqual(fresh.returncode, 0, fresh.stdout + fresh.stderr)
+        self.assertEqual(json.loads(fresh.stdout)['status'], 'OK')
+        generated = facts['runtime_root'] / 'docker-compose.yml'
+        original = generated.read_bytes()
+        generated.write_bytes(original + b'\n# unapproved drift\n')
+        with self.assertRaises(ReleaseError):
+            RuntimeApplication(facts['registry'], 'synthetic')
+
+    def test_partial_registration_pending_then_same_uuid_fresh_resume(self):
+        import test_runtime_release_default_actual as default_actual
+        from runtime_release import legacy
+        from runtime_release.application import RuntimeApplication
+        from runtime_release.cli import main
+        from runtime_release.config import CurrentConfigStore
+        def partial(args, out, err, facts):
+            original_write = legacy.atomic_write
+            def crash_after_acceptance(path, data, **kwargs):
+                original_write(path, data, **kwargs)
+                if Path(path).name == 'legacy-acceptance.json':
+                    raise OSError('synthetic process interruption')
+            with patch.object(legacy, 'atomic_write', side_effect=crash_after_acceptance):
+                self.assertEqual(main(args, stdout=out, stderr=err), 1)
+            registry = facts['registry'] / 'synthetic'
+            self.assertFalse(CurrentConfigStore(registry, environment='synthetic').pointer_path.exists())
+            with self.assertRaisesRegex(ReleaseError, 'OPERATION_PENDING'):
+                RuntimeApplication(facts['registry'], 'synthetic')
+            compose = facts['runtime_root'] / 'docker-compose.yml'
+            raw, metadata = compose.read_bytes(), compose.stat()
+            compose.write_bytes(raw + b'\n# unapproved partial drift\n')
+            changed = self._fresh_cli(args)
+            self.assertNotEqual(changed.returncode, 0)
+            self.assertIn('LEGACY_GENERATED_COMPOSE_DRIFT', changed.stderr)
+            compose.write_bytes(raw)
+            os.utime(compose, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+            resumed = self._fresh_cli(args)
+            self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+            out.seek(0);out.truncate();out.write(resumed.stdout)
+            err.seek(0);err.truncate();err.write(resumed.stderr)
+            return resumed.returncode
+        default_actual.FullDefaultReaderLinuxTests()._run_full(
+            compatibility_structure=True, registration_runner=partial,
+            continuation=self._fresh_consumers)
+
+    def test_default_register_rejects_unapproved_sources_and_role_drift(self):
+        import test_runtime_release_default_actual as default_actual
+        for failure in ('missing', 'source_changed', 'stale', 'modewrong', 'source_swapped'):
+            with self.subTest(failure=failure):
+                default_actual.FullDefaultReaderLinuxTests()._run_full(
+                    compatibility_structure=True, failure=failure)
 
 
 if __name__ == '__main__':
