@@ -472,9 +472,10 @@ class RuntimeReleaseIntegrationTests(unittest.TestCase):
         output_env.write_bytes(generated_env.encode("utf-8"))
         output_env.chmod(0o600)
         store.bootstrap(r1)
-        self.assertEqual(r1.values["API_IMAGE"], "remote-ops/api:v2.0.0-rc.1")
-        self.assertEqual(r1.values["GATEWAY_IMAGE"], "remote-ops/gateway:v2.0.0-rc.1")
-        self.assertEqual(r1.values["FRONTEND_IMAGE"], "remote-ops/frontend:v2.0.0-rc.1")
+        native_tag = result.version_record["image_tag"]
+        self.assertEqual(r1.values["API_IMAGE"], f"remote-ops/api:{native_tag}")
+        self.assertEqual(r1.values["GATEWAY_IMAGE"], f"remote-ops/gateway:{native_tag}")
+        self.assertEqual(r1.values["FRONTEND_IMAGE"], f"remote-ops/frontend:{native_tag}")
         self.assertEqual(r1.values["FE012_21_IMAGE_REVISION"], "a" * 40)
         self.assertEqual(
             r1.values["GUACAMOLE_EXTENSION_JAR_HOST_PATH"],
