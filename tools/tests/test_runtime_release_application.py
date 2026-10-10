@@ -366,7 +366,12 @@ class RuntimeApplicationTests(unittest.TestCase):
                 adapter=adapter,
                 material_verifier=_layout_result,
             )
-            app.store = SimpleNamespace(current=lambda: SimpleNamespace(revision="r1"))
+            app.store = SimpleNamespace(
+                current=lambda: SimpleNamespace(revision="r1"),
+                read_revision=lambda revision: SimpleNamespace(
+                    source=SimpleNamespace(version_root=str(version))
+                ),
+            )
             result = app.execute({"command": "pve restore-off"})
             self.assertEqual(result["status"], "COMMITTED")
             self.assertNotIn("enable", adapter.calls)
