@@ -1262,9 +1262,9 @@ class MigrationRuntime:
             cid=objects[role]['id'];row=self._row(cid)
             if container_identity(row)!=objects[role]:return None
             prefix='APP' if role=='app-mysql' else 'GATEWAY'
-            secret='app_db_root_password' if role=='app-mysql' else 'gateway_db_root_password'
+            secret_file_name='app_db_root_password' if role=='app-mysql' else 'gateway_db_root_password'
             raw=self.reader.run(['docker','exec',cid,'sh','-c',
-                'export MYSQL_PWD="$(cat /run/secrets/'+secret+')"; exec mysql --protocol=TCP --host=127.0.0.1 --batch --skip-column-names "$@"',
+                'export MYSQL_PWD="$(cat /run/secrets/'+secret_file_name+')"; exec mysql --protocol=TCP --host=127.0.0.1 --batch --skip-column-names "$@"',
                 'remoteops-conditional-recheck','--user=root','--database='+self.values[prefix+'_MYSQL_DATABASE'],
                 '--execute='+query],timeout=60)
             expected=([b'0']*6+[b'0\t0\t0',b'20261003_0024'] if role=='app-mysql'
@@ -1285,9 +1285,9 @@ class MigrationRuntime:
         if role not in {'app-mysql', 'gateway-db'}:
             fail('LEGACY_DATABASE_ROLE_INVALID')
         prefix = 'APP' if role == 'app-mysql' else 'GATEWAY'
-        secret = 'app_db_password' if role == 'app-mysql' else 'gateway_db_password'
+        secret_file_name = 'app_db_password' if role == 'app-mysql' else 'gateway_db_password'
         raw = self.reader.run(['docker', 'exec', cid, 'sh', '-c',
-            'export MYSQL_PWD="$(cat /run/secrets/' + secret + ')"; exec mysql --protocol=TCP --host=127.0.0.1 --batch --skip-column-names "$@"',
+            'export MYSQL_PWD="$(cat /run/secrets/' + secret_file_name + ')"; exec mysql --protocol=TCP --host=127.0.0.1 --batch --skip-column-names "$@"',
             'remoteops-db-read', '--user=' + self.values[prefix + '_MYSQL_USER'],
             '--database=' + self.values[prefix + '_MYSQL_DATABASE'],
             '--execute=SELECT DATABASE(),@@server_uuid;SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE();'], timeout=60)
