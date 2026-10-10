@@ -1247,13 +1247,13 @@ class MigrationRuntime:
             'app-mysql':("SELECT COUNT(*) FROM information_schema.innodb_trx;"
                 "SELECT COUNT(*) FROM sync_runs WHERE status='RUNNING';"
                 "SELECT COUNT(*) FROM guacamole_revoke_outbox WHERE status='IN_FLIGHT';"
-                "SELECT COUNT(*) FROM guacamole_revoke_outbox WHERE status<>'DELIVERED';"
-                "SELECT COUNT(*) FROM file_transfer_outbox WHERE status<>'DELIVERED';"
+                "SELECT COUNT(*) FROM guacamole_revoke_outbox WHERE NOT (CAST(status AS BINARY) <=> CAST('SUCCEEDED' AS BINARY));"
+                "SELECT COUNT(*) FROM file_transfer_outbox WHERE NOT (CAST(status AS BINARY) <=> CAST('DELIVERED' AS BINARY));"
                 "SELECT COUNT(*) FROM remote_sessions WHERE disconnected_at IS NULL;"
                 "SELECT enabled,time_block,IF(pending_instance_id IS NULL,0,1) FROM proxmox_refresh_control WHERE id=1;"
                 "SELECT version_num FROM alembic_version;"),
             'gateway-db':("SELECT COUNT(*) FROM information_schema.innodb_trx;"
-                "SELECT COUNT(*) FROM gateway_event_outbox WHERE status<>'DELIVERED';"
+                "SELECT COUNT(*) FROM gateway_event_outbox WHERE NOT (CAST(status AS BINARY) <=> CAST('DELIVERED' AS BINARY));"
                 "SELECT version_num FROM alembic_version;")}
         hashes={}
         for role,query in queries.items():
