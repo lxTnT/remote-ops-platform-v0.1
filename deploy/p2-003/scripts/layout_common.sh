@@ -127,6 +127,7 @@ LAYOUT_COMPOSE_FILE="$LAYOUT_RUNTIME_ROOT/docker-compose.yml"
 LAYOUT_IMAGE_DIR="$LAYOUT_RUNTIME_ROOT/offline-images"
 layout_env_value_file() {
   "$layout_bootstrap_python" -I -B - "$1" "$2" "$LAYOUT_SCRIPT_ROOT/runtime_release" <<'PY'
+import hashlib
 import os
 import stat
 import sys
@@ -145,9 +146,22 @@ try:
         or stat.S_IMODE(metadata.st_mode) & 0o022
     ):
         raise ValueError
-    sys.path.insert(0, str(runtime_package.parent))
-    from runtime_release.config import parse_env
-    from runtime_release.core import read_ordinary
+    validator = runtime_package.parent / 'validate-browser-origin.py'
+    manifest = runtime_package.parent.parent / 'MANIFEST-SHA256.txt'
+    declared = dict(line.split('  ', 1)[::-1] for line in manifest.read_text(encoding='ascii').splitlines())
+    info = validator.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_uid != 0 or info.st_mode & 0o022):
+        raise ValueError
+    fd = os.open(validator, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, 'rb') as stream:
+        payload = stream.read()
+    if hashlib.sha256(payload).hexdigest() != declared.get('scripts/validate-browser-origin.py'):
+        raise ValueError
+    namespace = {'__name__': 'trusted_environment_codec', '__file__': str(validator)}
+    exec(compile(payload, str(validator), 'exec', dont_inherit=True), namespace)
+    parse_env = namespace['_trusted_parse_env']()
+    read_ordinary = sys.modules['runtime_release.core'].read_ordinary
 
     values = parse_env(
         read_ordinary(env_path, expected_uid=0).decode("utf-8"),

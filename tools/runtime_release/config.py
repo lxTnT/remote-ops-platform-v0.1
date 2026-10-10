@@ -2079,7 +2079,7 @@ def _validate_role_render_projection(
             actual_command = ()
         if tuple(actual_command) != snapshot.command:
             raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
-        if snapshot.user is not None and str(service.get("user", "")) != snapshot.user:
+        if (service.get('user') or None) != (snapshot.user or None):
             raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
         actual_ports = tuple(
             PortReference.from_value(item) for item in service.get("ports", [])
@@ -2098,13 +2098,16 @@ def _validate_role_render_projection(
         actual_network_map = {
             item.name: item.attributes for item in actual_network_refs
         }
-        for expected_network in snapshot.networks:
-            actual_attributes = actual_network_map.get(expected_network.name)
-            if actual_attributes is None or any(
-                actual_attributes.get(key) != value
-                for key, value in expected_network.attributes.items()
-            ):
-                raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
+        defaults = {'aliases': [], 'link_local_ips': [], 'priority': 0, 'gw_priority': 0,
+                    'ipv4_address': None, 'ipv6_address': None, 'interface_name': None,
+                    'mac_address': None, 'driver_opts': {}}
+        def explicit_attributes(attrs):
+            return {key: value for key, value in attrs.items()
+                    if key not in defaults or value != defaults[key]}
+        expected_network_map = {item.name: explicit_attributes(item.attributes) for item in snapshot.networks}
+        if (len(actual_network_map) != len(actual_network_refs)
+                or {name: explicit_attributes(attrs) for name, attrs in actual_network_map.items()} != expected_network_map):
+            raise _error('CONFIG_ROLE_REFERENCE_UNEXPRESSED')
         raw_volumes = service.get("volumes", [])
         if not isinstance(raw_volumes, list):
             raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")

@@ -704,11 +704,16 @@ class RuntimeApplication:
         )
 
     def _target_adapter(self, plan: OperationPlan) -> ActionAdapter:
+        self._validate_target_layout(self.store.read_revision(plan.target_revision), Path(plan.version_root))
         if self._injected_adapter is not None:
-            return self._injected_adapter
-        adapter, project = self._build_adapter(Path(plan.version_root))
-        if project != plan.project:
-            _fail("COMPOSE_PROJECT_INVALID")
+            adapter = self._injected_adapter
+        else:
+            adapter, project = self._build_adapter(Path(plan.version_root))
+            if project != plan.project:
+                _fail("COMPOSE_PROJECT_INVALID")
+        self.adapter = adapter
+        if self.owner_controller is not None:
+            self.owner_controller.adapter = adapter
         return adapter
 
     def status(self) -> Mapping[str, Any]:
@@ -1384,7 +1389,7 @@ class RuntimeApplication:
             "FE012_21_IMAGE_REVISION": str(version["source_commit"]),
             "GUACAMOLE_EXTENSION_JAR_HOST_PATH": str(root / version["jar"]["path"]),
             "GUACAMOLE_EXTENSION_JAR_SHA256": str(version["jar"]["sha256"]),
-            "OFFLINE_IMAGE_DIR": str(root / "offline-images"),
+            "OFFLINE_IMAGE_DIR": "offline-images",
             'FE012_21_PACKAGE_PROVENANCE_FILE': str(root / 'offline-images/PACKAGE-PROVENANCE.txt'),
         }
 
@@ -1757,7 +1762,7 @@ class RuntimeApplication:
             return ActionOutcome('UNKNOWN', 'EFFECT_FILES_READBACK_MISMATCH')
         control_observation = None
         if plan.kind == 'deploy' or 'pve' in plan.need_drain:
-            observed = self.adapter.observe()
+            observed = self.engine.effect_adapter(plan).observe()
             if (observed.env_enabled is not (capability == 'true') or observed.inflight is not False
                     or type(observed.db_enabled) is not bool or observed.admission is not observed.db_enabled
                     or observed.db_enabled and observed.worker_state not in {'RUNNING', 'ENABLED'}
@@ -1857,10 +1862,10 @@ class RuntimeApplication:
                     return ActionOutcome('UNKNOWN', 'EFFECT_EXTERNAL_DRIFT')
             self._validate_target_layout(self.store.read_revision(plan.target_revision), root)
             if receipt.get('control_observation') is not None:
-                if dict(self.adapter.observe().__dict__) != receipt['control_observation']:
+                if dict(self.engine.effect_adapter(plan).observe().__dict__) != receipt['control_observation']:
                     return ActionOutcome('UNKNOWN', 'EFFECT_CONTROL_DRIFT')
             if plan.kind == 'deploy':
-                verified = self.adapter.validate_deployment(plan, 'after')
+                verified = self.engine.effect_adapter(plan).validate_deployment(plan, 'after')
                 if verified.status != 'PASS' or not all(verified.fields.get(key) is True for key in
                         ('source_verified', 'images_verified', 'schema_verified', 'dependencies_verified', 'healthy')):
                     return ActionOutcome('UNKNOWN', 'EFFECT_DEPLOYMENT_DRIFT')

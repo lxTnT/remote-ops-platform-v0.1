@@ -79,11 +79,12 @@ def _trusted_parse_env():
     for name in tuple(sys.modules):
         if name == "runtime_release" or name.startswith("runtime_release."):
             del sys.modules[name]
+    verified = _verify_codec_files(package, manifest, trusted_files, require_root=require_root)
     package_module = _load_source_module(
-        "runtime_release", package / "__init__.py", package_dir=package
+        "runtime_release", package / "__init__.py", verified[package / '__init__.py'], package_dir=package
     )
-    core_module = _load_source_module("runtime_release.core", package / "core.py")
-    module = _load_source_module("runtime_release.config", package / "config.py")
+    core_module = _load_source_module("runtime_release.core", package / "core.py", verified[package / 'core.py'])
+    module = _load_source_module("runtime_release.config", package / "config.py", verified[package / 'config.py'])
     _assert_loaded_file(package_module, package / "__init__.py")
     _assert_loaded_file(core_module, package / "core.py")
     _assert_loaded_file(module, package / "config.py")
@@ -142,10 +143,11 @@ def _verify_codec_files(
     files: dict[str, Path],
     *,
     require_root: bool,
-) -> None:
+) -> dict[Path, bytes]:
     _trusted_directory(package, require_root=require_root)
     _trusted_directory(package.parent, require_root=require_root)
     _trusted_directory(package.parent.parent, require_root=require_root)
+    verified = {}
     if manifest is not None:
         _trusted_directory(manifest.parent, require_root=require_root)
         manifest_bytes = _ordinary_file(manifest, require_root=require_root)
@@ -166,14 +168,17 @@ def _verify_codec_files(
             declared[relative] = match.group(1)
         for relative, path in files.items():
             expected = declared.get(relative)
-            if expected is None or hashlib.sha256(_ordinary_file(path, require_root=require_root)).hexdigest() != expected:
+            payload = _ordinary_file(path, require_root=require_root)
+            if expected is None or hashlib.sha256(payload).hexdigest() != expected:
                 raise ValueError("trusted codec manifest hash is invalid")
+            verified[path] = payload
     else:
         for path in files.values():
-            _ordinary_file(path, require_root=require_root)
+            verified[path] = _ordinary_file(path, require_root=require_root)
+    return verified
 
 
-def _load_source_module(name: str, path: Path, *, package_dir: Path | None = None):
+def _load_source_module(name: str, path: Path, payload: bytes, *, package_dir: Path | None = None):
     spec = importlib.util.spec_from_file_location(
         name,
         path,
@@ -184,7 +189,9 @@ def _load_source_module(name: str, path: Path, *, package_dir: Path | None = Non
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
     try:
-        spec.loader.exec_module(module)
+        if package_dir is not None:
+            module.__path__ = []
+        exec(compile(payload, str(path), 'exec', dont_inherit=True), module.__dict__)
     except BaseException:
         sys.modules.pop(name, None)
         raise

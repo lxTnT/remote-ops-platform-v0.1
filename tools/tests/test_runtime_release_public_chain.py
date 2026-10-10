@@ -6,6 +6,7 @@ binary; no current pointer or runtime file is seeded by this fixture.
 import io
 import json
 import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -72,9 +73,12 @@ class PublicProductionChainTests(unittest.TestCase):
             fail_owner = self.app.owner_controller.fail_publication
             self.app = RuntimeApplication(**kwargs, adapter=self.adapter)
             self.app.owner_controller.fail_publication = fail_owner
+            if hasattr(self, 'runtime_binding'):
+                self.runtime_binding(self.app)
             return self.app
         code = main(['--registry-root', str(self.registry), '--environment', 'synthetic',
-                     '--version-directory', str(self.target), *args],
+                     *([] if getattr(self, 'resume_without_version', False) and args[:2] == ('deploy', 'resume')
+                       else ['--version-directory', str(self.target)]), *args],
                     application_factory=fresh_application, stdout=out, stderr=err)
         self.assertEqual(code, expect, out.getvalue() + err.getvalue())
         return json.loads((out.getvalue() or err.getvalue()).strip())
@@ -292,5 +296,273 @@ class PublicProductionChainTests(unittest.TestCase):
             self.assertEqual(parse_env((self.target / '.env').read_text())['APP_LOG_LEVEL'], level)
 
 
-if __name__ == '__main__':
+    def test_distinct_target_on_off_and_fresh_metadata_resume(self):
+        for initial_on in (False, True):
+            with self.subTest(initial_on=initial_on):
+                if initial_on:
+                    self.tearDown()
+                    self.setUp()
+                self.deploy()
+                if initial_on:
+                    with self.enable_with_original_env_producer():
+                        self.command("pve", "enable")
+                old_root = self.target
+                values = parse_env((old_root / ".env").read_text())
+                actual = self.renderer.render_json(
+                    (old_root / "templates/docker-compose.yml").read_text(),
+                    values,
+                    project_directory=str(old_root),
+                )
+                roles = synthetic_role_snapshots_from_compose(actual, values)
+                self.snapshot.write_text(
+                    json.dumps(
+                        {
+                            "environment": "synthetic",
+                            "source": {
+                                "version_root": str(old_root),
+                                "source_commit": SOURCE,
+                            },
+                            "values": values,
+                            "role_values": {
+                                name: role.to_mapping() for name, role in roles.items()
+                            },
+                        }
+                    )
+                )
+                fixture = material_fixture.MaterialTests()
+                with patch.object(material_fixture, "SOURCE", "b" * 40):
+                    fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                target = fixture.root / "next"
+                prepare_release(
+                    fixture.native,
+                    output_root=target,
+                    source_commit="b" * 40,
+                    version="v2.0.0-rc.2",
+                    source_root=fixture.source_root,
+                    change_notes="Synthetic distinct target.\n",
+                )
+                world = {"root": old_root, "source": SOURCE, "on": initial_on}
+                trace = []
+                from runtime_release.operations import ControlObservation, ActionOutcome
+                from runtime_release.core import atomic_write
+
+                class BoundAdapter(FakeActionAdapter):
+                    def __init__(self, root, source):
+                        super().__init__(db_enabled=initial_on, env_enabled=initial_on)
+                        self.root, self.source = root, source
+
+                    def observe(self):
+                        trace.append(("observe", str(self.root), self.source))
+                        if world["root"] != self.root or world["source"] != self.source:
+                            return ControlObservation(None, None, None, None, True)
+                        cap = (
+                            parse_env((self.root / ".env").read_text())[
+                                CONTROLLED_CAPABILITY_KEY
+                            ]
+                            == "true"
+                        )
+                        return ControlObservation(
+                            cap,
+                            world["on"],
+                            "RUNNING" if world["on"] else "STOPPED",
+                            world["on"],
+                            False,
+                        )
+
+                    def read_admission(self):
+                        return self.observe().admission
+
+                    def disable(self, **kwargs):
+                        self.calls.append("disable")
+                        world["on"] = False
+                        return ActionOutcome("PASS", "DISABLE_DRAIN_CONFIRMED")
+
+                    def up(self, services, *, root, project):
+                        self.calls.append("up")
+                        world.update(root=root, source="b" * 40)
+                        trace.append(("switch", str(root), "b" * 40))
+                        return ActionOutcome("PASS", "SERVICES_APPLIED")
+
+                    def enable(self, **kwargs):
+                        self.calls.append("enable")
+                        world["on"] = True
+                        import importlib.util
+
+                        spec = importlib.util.spec_from_file_location(
+                            "trusted_env_effect",
+                            self.root / "scripts/proxmox-refresh-env.py",
+                        )
+                        helper = importlib.util.module_from_spec(spec)
+                        spec.loader.exec_module(helper)
+                        raw = (self.root / ".env").read_bytes()
+                        atomic_write(
+                            self.root / ".env", helper.enabled_bytes(raw), expected=raw
+                        )
+                        return ActionOutcome("PASS", "ENABLE_CONFIRMED")
+
+                old, new = (
+                    BoundAdapter(old_root, SOURCE),
+                    BoundAdapter(target, "b" * 40),
+                )
+                self.adapter = old
+                self.target = target
+
+                def bind(app):
+                    app._injected_adapter = None
+                    app._build_adapter = lambda root: (
+                        (new, values["COMPOSE_PROJECT_NAME"])
+                        if root == target
+                        else (old, values["COMPOSE_PROJECT_NAME"])
+                    )
+
+                self.runtime_binding = bind
+                self.command(
+                    "config",
+                    "import",
+                    "--snapshot",
+                    str(self.snapshot),
+                    "--revision",
+                    "r2",
+                )
+                self.command("config", "prepare", "--target-revision", "r2")
+                plan = self.root / "distinct-plan.json"
+                self.command(
+                    "deploy",
+                    "plan",
+                    "--target-revision",
+                    "r2",
+                    "--services",
+                    "api",
+                    "--output",
+                    str(plan),
+                )
+                from runtime_release import application
+
+                write = application.atomic_write
+
+                def fail_metadata(path, *args, **kwargs):
+                    if Path(path) == self.app.registry_root / "owner/current.json":
+                        raise ReleaseError("PUBLICATION_UNKNOWN")
+                    return write(path, *args, **kwargs)
+
+                with patch(
+                    "runtime_release.application.atomic_write",
+                    side_effect=fail_metadata,
+                ):
+                    pending = self.command("deploy", "apply", "--plan", str(plan))
+                self.assertEqual(pending["status"], "FINALIZATION_PENDING")
+                counts = (
+                    old.calls.count("up"),
+                    old.calls.count("disable"),
+                    new.calls.count("enable"),
+                )
+                self.assertEqual(new.calls.count("enable"), int(initial_on))
+                self.assertIs(self.app.adapter, new)
+                self.resume_without_version = True
+                resumed = self.command(
+                    "deploy", "resume", "--operation-id", pending["operation_id"]
+                )
+                self.assertEqual(resumed["status"], "COMPLETE")
+                self.assertIs(self.app.engine.adapter, new)
+                self.assertIs(self.app.adapter, new)
+                self.assertEqual(
+                    counts,
+                    (
+                        old.calls.count("up"),
+                        old.calls.count("disable"),
+                        new.calls.count("enable"),
+                    ),
+                )
+                switched = next(
+                    index for index, row in enumerate(trace) if row[0] == "switch"
+                )
+                self.assertTrue(
+                    all(
+                        row[1] == str(target)
+                        for row in trace[switched + 1 :]
+                        if row[0] == "observe"
+                    )
+                )
+                self.assertEqual(self.app.store.current().revision, "r2")
+                del self.runtime_binding
+
+    def test_generated_configuration_reaches_original_h_and_root_effect_boundaries(
+        self,
+    ):
+        snapshot = json.loads(self.snapshot.read_text())
+        for role in ("BACKEND", "GATEWAY"):
+            snapshot["values"][f"FE012_21_HOST_{role}_DATABASE_URL"] = (
+                f"mysql://synthetic.invalid/{role.lower()}"
+            )
+        self.snapshot.write_text(json.dumps(snapshot))
+        self.prepare()
+        from runtime_release.operations import SubprocessActionAdapter
+
+        bins = self.root / "effect-bin"
+        bins.mkdir(mode=0o700)
+        trace = self.root / "boundary.jsonl"
+        python = str(Path(sys.executable).resolve())
+        docker = bins / "docker"
+        docker.write_text(
+            f"#!{python}\n"
+            + "import json,subprocess,sys\nfrom pathlib import Path\n"
+            + f"trace=Path({str(trace)!r})\nargs=sys.argv[1:]\n"
+            + f'if args and args[0]=="compose" and "config" in args:\n raise SystemExit(subprocess.run([{os.environ["REMOTEOPS_TEST_COMPOSE"]!r},*args]).returncode)\n'
+            + 'if args[:2]==["image","inspect"]:\n with trace.open("a") as f:f.write(json.dumps({"boundary":"image-inspect"})+"\\n")\n raise SystemExit(42)\nraise SystemExit(64)\n'
+        )
+        sql = bins / "python3"
+        sql.write_text(
+            f"#!{python}\n"
+            + "import json,os,subprocess,sys\nfrom pathlib import Path\ncode=sys.stdin.read()\n"
+            + f'if "from sqlalchemy import" in code:\n with Path({str(trace)!r}).open("a") as f:f.write(json.dumps({{"boundary":"database","role":os.environ.get("FE012_21_HOST_ROLE"),"url":os.environ.get("FE012_21_HOST_DATABASE_URL"),"v1":os.environ.get("FE012_21_EVENT_CONTRACT_VERSION")}})+"\\n")\n print("FE012_21_PREFLIGHT=FAIL REASON=TEST_DB_BOUNDARY",file=sys.stderr)\n raise SystemExit(42)\n'
+            + f'raise SystemExit(subprocess.run([{python!r},"-"],input=code,text=True).returncode)\n'
+        )
+        docker.chmod(0o755)
+        sql.chmod(0o755)
+        paths = [str(bins), "/usr/local/bin", "/usr/bin"]
+        adapter = SubprocessActionAdapter(
+            root=self.target,
+            project=snapshot["values"]["COMPOSE_PROJECT_NAME"],
+            control_script=self.target / "scripts/proxmox-refresh-control.sh",
+            host_path=paths,
+        )
+        for role in ("backend", "gateway"):
+            result = subprocess.run(
+                [
+                    "/bin/bash",
+                    str(self.target / "scripts/fe012-21-contract-preflight.sh"),
+                    "SERVICE",
+                    "--host-preflight",
+                ],
+                cwd=self.target,
+                env=adapter._h_env(role),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("TEST_DB_BOUNDARY", result.stderr)
+        outcome = adapter._control("observe", reason="STATUS")
+        self.assertNotEqual(outcome.status, "PASS")
+        rows = [json.loads(row) for row in trace.read_text().splitlines()]
+        self.assertEqual(
+            [row["role"] for row in rows if row["boundary"] == "database"],
+            ["backend", "gateway"],
+        )
+        self.assertTrue(
+            all(
+                row["v1"] == "v1"
+                and row["url"] == f"mysql://synthetic.invalid/{row['role']}"
+                for row in rows
+                if row["boundary"] == "database"
+            )
+        )
+        self.assertTrue(any(row["boundary"] == "image-inspect" for row in rows))
+        self.assertEqual(
+            parse_env((self.target / ".env").read_text())["OFFLINE_IMAGE_DIR"],
+            "offline-images",
+        )
+
+
+if __name__ == "__main__":
     unittest.main()

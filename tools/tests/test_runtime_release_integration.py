@@ -512,7 +512,7 @@ class RuntimeReleaseIntegrationTests(unittest.TestCase):
             r1.values["GUACAMOLE_EXTENSION_JAR_SHA256"],
             result.version_record["jar"]["sha256"],
         )
-        self.assertEqual(r1.values["OFFLINE_IMAGE_DIR"], str(output / "offline-images"))
+        self.assertEqual(r1.values["OFFLINE_IMAGE_DIR"], "offline-images")
         owner_payload = {
             "key": "APP_PROXMOX_BACKGROUND_REFRESH_ENABLED",
             "value": True,

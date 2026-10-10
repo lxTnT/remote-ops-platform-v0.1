@@ -540,7 +540,7 @@ class SubprocessActionAdapter:
             h = root / 'scripts/fe012-21-contract-preflight.sh'
             for role in ('backend', 'gateway'):
                 gate = subprocess.run([str(h), 'SERVICE', '--host-preflight'],
-                    cwd=root, env={**self._env(), 'FE012_21_HOST_ROLE': role}, capture_output=True, timeout=90)
+                    cwd=root, env=self._h_env(role), capture_output=True, timeout=90)
                 lines = gate.stdout.decode('utf-8').splitlines()
                 if (gate.returncode != 0
                         or f'FE012_21_PREFLIGHT=PASS MODE=SERVICE SCOPE=HOST_SCHEMA ROLE={role}' not in lines):
@@ -574,6 +574,12 @@ class SubprocessActionAdapter:
                 'dependencies_verified': True, 'healthy': True})
         except (OSError, ValueError, KeyError, TypeError, ReleaseError, subprocess.TimeoutExpired):
             return ActionOutcome('UNKNOWN', 'DEPLOYMENT_VALIDATION_UNKNOWN')
+
+    def _h_env(self, role: str) -> dict[str, str]:
+        if role not in {'backend', 'gateway'}:
+            _raise('DEPLOY_SCHEMA_ROLE_INVALID')
+        return {**self._env(), 'FE012_21_EVENT_CONTRACT_VERSION': 'v1',
+                'FE012_21_HOST_ROLE': role}
 
 
 class LegacySubprocessActionAdapter(SubprocessActionAdapter):
@@ -801,6 +807,29 @@ class OperationEngine:
         self.target_adapter_factory = target_adapter_factory
         self.owner_controller = owner_controller
         self._held_high: HeldLock | None = None
+        self._bound_target: dict[str, str] | None = None
+
+    def _bind_target(self, context: dict[str, Any]) -> None:
+        plan = OperationPlan.from_value(context['plan'])
+        target = {'operation_id': plan.operation_id, 'version_root': plan.version_root,
+                  'source_commit': plan.source_commit, 'project': plan.project}
+        if context.get('observation_target', target) != target:
+            _raise('TARGET_ADAPTER_IDENTITY_INVALID')
+        if 'observation_target' not in context:
+            context['observation_target'] = target
+            self._write_journal(context)
+        adapter = self.target_adapter_factory(plan) if self.target_adapter_factory else self.adapter
+        if adapter is None:
+            _raise('TARGET_ADAPTER_UNKNOWN')
+        self.adapter = adapter
+        self._bound_target = target
+
+    def effect_adapter(self, plan: OperationPlan) -> ActionAdapter:
+        if plan.kind == 'deploy' and self._bound_target != {
+                'operation_id': plan.operation_id, 'version_root': plan.version_root,
+                'source_commit': plan.source_commit, 'project': plan.project}:
+            _raise('TARGET_ADAPTER_IDENTITY_INVALID')
+        return self.adapter
 
     @contextmanager
     def _operation_lock(self):
@@ -965,6 +994,12 @@ class OperationEngine:
             return self.owner_controller.resume(operation_id, parent_lock=high)
         if context.get('kind') == 'pve':
             return self._resume_control(context, high)
+        if context.get('kind') == 'deploy' and context.get('observation_target'):
+            try:
+                self._bind_target(context)
+            except (ReleaseError, OSError, ValueError):
+                self._unknown(context, 'TARGET_ADAPTER_UNKNOWN')
+                return self._result(context)
         if status == "UNKNOWN":
             if (
                 context.get("resume_action") == "files_publish"
@@ -1385,6 +1420,10 @@ class OperationEngine:
                 )
         context["phase"] = "SERVICES_SWITCHED"
         self._write_journal(context)
+        try:
+            self._bind_target(context)
+        except (ReleaseError, OSError, ValueError):
+            return self._unknown(context, 'TARGET_ADAPTER_UNKNOWN')
         validation = _outcome(self.adapter.validate_deployment(plan, 'after'))
         if validation.status != 'PASS' or not all(validation.fields.get(key) is True for key in
                 ('source_verified', 'images_verified', 'schema_verified', 'dependencies_verified', 'healthy')):
@@ -1404,14 +1443,6 @@ class OperationEngine:
             return
         context["phase"] = "ACTIVE_SELECTED"
         self._write_journal(context)
-        if self.target_adapter_factory is not None:
-            try:
-                target_adapter = self.target_adapter_factory(plan)
-            except Exception:
-                return self._unknown(context, "TARGET_ADAPTER_UNKNOWN")
-            if target_adapter is None:
-                return self._unknown(context, "TARGET_ADAPTER_UNKNOWN")
-            self.adapter = target_adapter
         if admission_before:
             result = self._control_call(
                 "enable", high, self._journal_path(plan.operation_id)

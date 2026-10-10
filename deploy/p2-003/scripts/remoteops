@@ -12,6 +12,8 @@ fi
 [[ -x "$bootstrap_python" ]] || { echo '{"status":"FAIL","code":"BOOTSTRAP_PYTHON_UNAVAILABLE"}' >&2; exit 1; }
 exec "$bootstrap_python" -I -B - "$script_dir" "$@" <<'PY'
 import hashlib
+import importlib.abc
+import importlib.util
 import json
 import stat
 import sys
@@ -41,10 +43,28 @@ try:
         manifest[name]=digest
     dependencies=['scripts/remoteops','scripts/runtime-layout.py','scripts/layout_common.sh']
     dependencies += ['scripts/runtime_release/'+name+'.py' for name in ['__init__','core','layout','material','config','locks','owner','operations','application','cli']]
+    sources={}
     for name in dependencies:
-        if name not in manifest or hashlib.sha256(ordinary(root/name)).hexdigest()!=manifest[name]:reject()
+        payload=ordinary(root/name)
+        if name not in manifest or hashlib.sha256(payload).hexdigest()!=manifest[name]:reject()
+        if name.startswith('scripts/runtime_release/'):
+            stem=Path(name).stem
+            module='runtime_release' if stem=='__init__' else 'runtime_release.'+stem
+            sources[module]=(root/name,payload)
 except (OSError,ValueError,UnicodeError,KeyError):reject()
-sys.path.insert(0,str(scripts))
+class VerifiedLoader(importlib.abc.Loader):
+    def create_module(self,spec):return None
+    def exec_module(self,module):
+        path,payload=sources[module.__name__]
+        module.__file__=str(path)
+        if module.__name__=='runtime_release':module.__path__=[]
+        exec(compile(payload,str(path),'exec',dont_inherit=True),module.__dict__)
+class VerifiedFinder(importlib.abc.MetaPathFinder):
+    def find_spec(self,fullname,path=None,target=None):
+        if fullname=='runtime_release' or fullname.startswith('runtime_release.'):
+            if fullname not in sources:raise ImportError('unregistered runtime dependency')
+            return importlib.util.spec_from_loader(fullname,VerifiedLoader(),is_package=fullname=='runtime_release')
+sys.meta_path.insert(0,VerifiedFinder())
 from runtime_release.cli import main
 raise SystemExit(main())
 PY
