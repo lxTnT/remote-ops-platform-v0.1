@@ -433,7 +433,13 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
     supplies the existing SQLAlchemy fixture when those scripts read SQL.
     """
 
-    def test_default_reader_sample_and_cli_register_without_collector(self) -> None:
+    def _run_full(
+        self,
+        *,
+        mode: str = "ON",
+        same: bool = False,
+        failure: str | None = None,
+    ) -> None:
         with tempfile.TemporaryDirectory(prefix="remoteops-default-reader-") as name:
             root = Path(name)
             package = root / "old"
@@ -469,13 +475,14 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                 API_IMAGE='remote-ops/api:synthetic',GATEWAY_IMAGE='remote-ops/gateway:synthetic',
                 FRONTEND_IMAGE='remote-ops/frontend:synthetic')
             actual_values = dict(standard_values)
-            actual_values["APP_MYSQL_DATABASE"] = (
-                standard_values.get("APP_MYSQL_DATABASE", "app") + "_actual"
-            )
-            actual_values["APP_MYSQL_USER"] = (
-                standard_values.get("APP_MYSQL_USER", "app") + "_actual"
-            )
-            actual_values["APP_DB_PASSWORD_FILE"] = "runtime/secrets/actual-app-db"
+            if not same:
+                actual_values["APP_MYSQL_DATABASE"] = (
+                    standard_values.get("APP_MYSQL_DATABASE", "app") + "_actual"
+                )
+                actual_values["APP_MYSQL_USER"] = (
+                    standard_values.get("APP_MYSQL_USER", "app") + "_actual"
+                )
+                actual_values["APP_DB_PASSWORD_FILE"] = "runtime/secrets/actual-app-db"
             self._write_env(runtime_root, standard_values)
 
             actual_root = root / "actual-source"
@@ -495,6 +502,7 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                 sql_config=sql_config,
                 sql_fixture=Path(__file__).with_name("test_runtime_release_sql_fixture.py"),
                 protocol_path=root / "docker-protocol.json",
+                trace_path=root / "docker-trace.jsonl",
             )
 
             compose = os.environ["REMOTEOPS_TEST_COMPOSE"]
@@ -514,7 +522,11 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             )
             self._write_synthetic_image_manifest(package, actual_rendered)
             shutil.copytree(package/'offline-images',runtime_root/'offline-images',dirs_exist_ok=True)
-            provenance=runtime_root/standard_values['FE012_21_PACKAGE_PROVENANCE_FILE']
+            provenance_value = Path(standard_values['FE012_21_PACKAGE_PROVENANCE_FILE'])
+            provenance = provenance_value if provenance_value.is_absolute() else runtime_root / provenance_value
+            if provenance.is_absolute() and not provenance.is_relative_to(root):
+                provenance = root / "runtime-results" / "FE012-21-PROVENANCE.txt"
+            provenance.parent.mkdir(parents=True, exist_ok=True)
             provenance.write_text('source_commit='+LEGACY_SOURCE+'\n',encoding='ascii')
 
             rows, images, networks, ids = self._external_objects(
@@ -522,17 +534,22 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                 actual_root,
                 actual_values,
                 package,
+                mode=mode,
+                role_roots={role: (runtime_root if role == "frontend" else actual_root)
+                            for role in RUNTIME_ROLE_NAMES},
             )
+            if mode == "NONE":
+                ids["proxmox-refresh-worker"] = None
             protocol_path = root / "docker-protocol.json"
             protocol_path.write_bytes(
                 canonical_bytes(
                     {
                         "compose": compose,
-                        "worker_id": ids["proxmox-refresh-worker"],
+                        "worker_id": ids["proxmox-refresh-worker"] or "",
                         "rows": rows,
                         "images": images,
                         "networks": networks,
-                        "status": self._status_output(ids["proxmox-refresh-worker"]),
+                        "status": self._status_output(ids["proxmox-refresh-worker"], mode=mode),
                         "guac": "guacamole_synthetic\tcolumns\n",
                     }
                 )
@@ -542,6 +559,7 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                 sql_config=sql_config,
                 sql_fixture=Path(__file__).with_name("test_runtime_release_sql_fixture.py"),
                 protocol_path=protocol_path,
+                trace_path=root / "docker-trace.jsonl",
             )
 
             layout = resolve_layout(
@@ -565,15 +583,71 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                 host_bin,
                 ids,
             )
-            self._write_actual_approval(payload, actual_root, values_path, approval_root)
+            self._write_actual_approval(
+                payload,
+                actual_root,
+                runtime_root,
+                values_path,
+                approval_root,
+                standard_roles={"frontend"},
+            )
             input_path = root / "register-input.json"
             input_path.write_bytes(canonical_bytes(payload))
             input_path.chmod(0o600)
 
+            if failure is not None:
+                approval_path = approval_root / f"{APPROVAL}.json"
+                if failure == "missing":
+                    approval_path.unlink()
+                elif failure == "source_changed":
+                    with (actual_root / ".env").open("ab") as stream:
+                        stream.write(b"APP_ACTUAL_DRIFT=true\n")
+                elif failure == "stale":
+                    approval = json.loads(approval_path.read_bytes())
+                    approval["expires_at"] = "2020-01-01T00:01:00+00:00"
+                    raw = canonical_bytes(approval)
+                    approval_path.write_bytes(raw)
+                    approval_path.chmod(0o600)
+                    payload["actual_binding"]["approval_sha256"] = sha256(raw)
+                    input_path.write_bytes(canonical_bytes(payload))
+                elif failure == "modewrong":
+                    approval_path.chmod(0o644)
+                else:
+                    raise AssertionError(f"unknown failure case {failure}")
+                out, err = __import__("io").StringIO(), __import__("io").StringIO()
+                result = main(
+                    [
+                        "--registry-root", str(registry), "--environment", "synthetic",
+                        "legacy", "register", "--input", str(input_path),
+                        "--operation-id", payload["operation_id"],
+                    ],
+                    stdout=out,
+                    stderr=err,
+                )
+                self.assertNotEqual(result, 0, out.getvalue() + err.getvalue())
+                self.assertFalse((registry / "synthetic" / "config" / "current.json").exists())
+                return
+
             reader = LegacyRuntimeReader(payload, layout, approval_root=approval_root)
+            probe = LegacySubprocessActionAdapter(
+                root=runtime_root,
+                project=actual_values["COMPOSE_PROJECT_NAME"],
+                control_script=runtime_root / "scripts" / "proxmox-refresh-control.sh",
+                host_path=(str(host_bin), "/usr/local/bin", "/usr/bin"),
+            )
+            observed = probe.observe()
+            self.assertEqual(observed.db_enabled, mode == "ON")
+            self.assertEqual(observed.admission, mode == "ON")
+            self.assertEqual(
+                observed.worker_state,
+                "RUNNING" if mode == "ON" else "NONE" if mode == "NONE" else "STOPPED",
+            )
             sample = reader.sample(payload, layout)
             self.assertEqual(sample["values"]["APP_MYSQL_DATABASE"], actual_values["APP_MYSQL_DATABASE"])
-            self.assertEqual(sample["observation"]["worker_state"], "RUNNING")
+            self.assertEqual(
+                sample["observation"]["worker_state"],
+                "RUNNING" if mode == "ON" else "NONE" if mode == "NONE" else "STOPPED",
+            )
             self.assertEqual(set(sample["role_values"]), set(RUNTIME_ROLE_NAMES))
             self.assertEqual(set(sample["objects"]), set(RUNTIME_ROLE_NAMES))
 
@@ -596,6 +670,33 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             )
             self.assertEqual(result, 0, out.getvalue() + err.getvalue())
             self.assertEqual(json.loads(out.getvalue())["status"], "REGISTERED")
+
+    def test_default_reader_sample_and_cli_register_on(self) -> None:
+        self._run_full(mode="ON", same=False)
+
+    def test_default_reader_sample_and_cli_register_standard_same(self) -> None:
+        self._run_full(mode="ON", same=True)
+
+    def test_default_reader_sample_and_cli_register_off_exited(self) -> None:
+        self._run_full(mode="OFF_EXITED", same=False)
+
+    def test_default_reader_sample_and_cli_register_off_created(self) -> None:
+        self._run_full(mode="OFF_CREATED", same=False)
+
+    def test_default_reader_sample_and_cli_register_none(self) -> None:
+        self._run_full(mode="NONE", same=False)
+
+    def test_default_register_rejects_missing_approval(self) -> None:
+        self._run_full(failure="missing")
+
+    def test_default_register_rejects_source_replacement(self) -> None:
+        self._run_full(failure="source_changed")
+
+    def test_default_register_rejects_stale_approval(self) -> None:
+        self._run_full(failure="stale")
+
+    def test_default_register_rejects_wrong_approval_mode(self) -> None:
+        self._run_full(failure="modewrong")
 
     @staticmethod
     def _write_env(root: Path, values: dict[str, str]) -> None:
@@ -653,6 +754,7 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
         sql_config: Path,
         sql_fixture: Path,
         protocol_path: Path,
+        trace_path: Path | None = None,
     ) -> None:
         real_python = sys.executable
         python = host_bin / "python3"
@@ -677,6 +779,9 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             f"#!{real_python}\n"
             "import json, subprocess, sys\n"
             "a=sys.argv[1:]\n"
+            f"trace={str(trace_path)!r}\n"
+            "if trace:\n"
+            " with open(trace,'a',encoding='utf-8') as stream: stream.write(json.dumps(a)+'\\n')\n"
             "def out(value=''): print(value,end='' if str(value).endswith('\\n') else '\\n')\n"
             f"if a[:1]==['compose'] and ('config' in a or 'version' in a): raise SystemExit(subprocess.run([{os.environ.get('REMOTEOPS_TEST_COMPOSE','docker-compose')!r},*a]).returncode)\n"
             f"p=json.loads(open({str(protocol_path)!r},encoding='utf-8').read())\n"
@@ -712,6 +817,9 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
         root: Path,
         values: dict[str, str],
         package: Path,
+        *,
+        mode: str = "ON",
+        role_roots: dict[str, Path] | None = None,
     ):
         from runtime_release.config import decode_compose_serialized_value
 
@@ -729,12 +837,14 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
         def row(role: str, service: dict) -> dict:
             image = service["image"]
             image_id = image_ids.get(image) or "sha256:" + sha256(image.encode())
+            role_roots = role_roots or {}
+            source_root = role_roots.get(role, root)
             labels = {
                 "com.docker.compose.project": values["COMPOSE_PROJECT_NAME"],
                 "com.docker.compose.service": role,
                 "org.opencontainers.image.revision": LEGACY_SOURCE,
-                "com.docker.compose.project.working_dir": str(root),
-                "com.docker.compose.project.config_files": str(root / "docker-compose.yml"),
+                "com.docker.compose.project.working_dir": str(source_root),
+                "com.docker.compose.project.config_files": str(source_root / "docker-compose.yml"),
             }
             environment = service.get("environment", {})
             if isinstance(environment, dict):
@@ -758,10 +868,13 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             service_networks = service.get("networks", {})
             if isinstance(service_networks, list):
                 service_networks = {name: {} for name in service_networks}
+            worker = role == "proxmox-refresh-worker"
+            absent = worker and mode == "NONE"
+            running = not absent and (not worker or mode == "ON")
             network_rows = {
                 rendered["networks"][name]["name"]: {
                     "NetworkID": networks[rendered["networks"][name]["name"]]["Id"],
-                    "IPAddress": f"192.0.2.{10 + list(RUNTIME_ROLE_NAMES).index(role)}",
+                    "IPAddress": f"192.0.2.{10 + list(RUNTIME_ROLE_NAMES).index(role)}" if running else "",
                 }
                 for name in service_networks
             }
@@ -770,14 +883,16 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
                 key = f"{item['target']}/{item.get('protocol', 'tcp')}"
                 ports.setdefault(key, []).append({"HostIp": item.get("host_ip", ""),
                                                    "HostPort": str(item["published"])})
+            status = "running" if running else "created" if mode == "OFF_CREATED" else "exited"
             row = {
                 "Id": ids[role], "Image": image_id, "RestartCount": 0,
                 "Config": {"Image": image, "Labels": labels, "Cmd": service.get("command"),
                            "Entrypoint": service.get("entrypoint"), "User": service.get("user") or "",
                            "Env": env},
-                "State": {"Status": "running", "Running": True, "Pid": 12,
-                          "Paused": False, "Restarting": False, "StartedAt": "2026-10-11T00:00:00Z",
-                          "ExitCode": 0, "OOMKilled": False, "Health": {"Status": "healthy"}},
+                "State": {"Status": status, "Running": running, "Pid": 12 if running else 0,
+                          "Paused": False, "Restarting": False,
+                          "StartedAt": "2026-10-11T00:00:00Z" if running else "0001-01-01T00:00:00Z",
+                          "ExitCode": 0, "OOMKilled": False, "Health": {"Status": "healthy" if running else ""}},
                 "Mounts": mounts, "NetworkSettings": {"Networks": network_rows},
                 "HostConfig": {"PortBindings": ports},
             }
@@ -786,6 +901,8 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
         rows, images = {}, {}
         for role, service in rendered["services"].items():
             if role in RUNTIME_ROLE_NAMES:
+                if mode == "NONE" and role == "proxmox-refresh-worker":
+                    continue
                 rows[ids[role]], image = row(role, service)
                 images[service["image"]] = image
         return rows, images, networks, ids
@@ -838,11 +955,14 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
         (offline / "SOURCE-COMMIT.txt").write_text(LEGACY_SOURCE + "\n", encoding="ascii")
 
     @staticmethod
-    def _status_output(worker_id: str) -> str:
+    def _status_output(worker_id: str, *, mode: str = "ON") -> str:
+        enabled = mode == "ON"
+        worker_state = "RUNNING" if enabled else "NONE" if mode == "NONE" else "STOPPED"
         return "\n".join([
-            "RESULT: PASS", "CODE: STATUS_OK", "FENCE_STATE: CONFIRMED_TRUE",
+            "RESULT: PASS", "CODE: STATUS_OK",
+            "FENCE_STATE: CONFIRMED_TRUE" if enabled else "FENCE_STATE: CONFIRMED_FALSE",
             "DRAIN_STATE: NOT_ATTEMPTED", "SCHEMA_OK: true", "DB_TIME_OK: true",
-            "ENABLED: true", "TIME_BLOCK: false", "OWNER_PRESENT: false",
+            f"ENABLED: {'true' if enabled else 'false'}", "TIME_BLOCK: false", "OWNER_PRESENT: false",
             "CLAIM_ACTIVE: false", "PENDING_PRESENT: false", "CIRCUIT_ACTIVE: false",
             "CONSECUTIVE_FAILURES: 0", "HEARTBEAT_AGE_SECONDS: NONE",
             "PENDING_DEADLINE_AGE_SECONDS: NONE", "LAST_CONTROL_RESULT: NONE",
@@ -867,7 +987,15 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
         }
 
     @staticmethod
-    def _write_actual_approval(payload, actual_root, values_path, approval_root):
+    def _write_actual_approval(
+        payload,
+        actual_root,
+        standard_root,
+        values_path,
+        approval_root,
+        *,
+        standard_roles: set[str] = frozenset(),
+    ):
         def descriptor(path, root, private):
             return {"path": str(path), "resolve_root": str(root), "sha256": sha256(path.read_bytes()),
                     "identity": file_identity(path)}
@@ -879,9 +1007,16 @@ class FullDefaultReaderLinuxTests(unittest.TestCase):
             "version_root": payload["version_root"], "sampled_at": (now - timedelta(seconds=10)).isoformat(),
             "expires_at": (now + timedelta(minutes=30)).isoformat(),
             "values": descriptor(values_path, actual_root, True),
-            "roles": {role: {"source": "actual", "cid": cid} for role, cid in payload["container_ids"].items()},
-            "sources": {"actual": {"env": descriptor(actual_root / ".env", actual_root, True),
-                                    "compose": descriptor(actual_root / "docker-compose.yml", actual_root, False)}},
+            "roles": {
+                role: {"source": "standard" if role in standard_roles else "actual", "cid": cid}
+                for role, cid in payload["container_ids"].items()
+            },
+            "sources": {
+                "actual": {"env": descriptor(actual_root / ".env", actual_root, True),
+                            "compose": descriptor(actual_root / "docker-compose.yml", actual_root, False)},
+                "standard": {"env": descriptor(standard_root / ".env", standard_root, True),
+                              "compose": descriptor(standard_root / "docker-compose.yml", standard_root, False)},
+            },
         }
         request = {key: value for key, value in payload.items() if key != "actual_binding"}
         approval["request_sha256"] = sha256(canonical_bytes(request))
