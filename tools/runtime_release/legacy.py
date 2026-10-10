@@ -154,6 +154,7 @@ class LegacyRegistration:
                 return self._resume(journal, high)
             self._assert_empty()
             journal = self._targets(payload, input_raw, input_path, operation_id, high)
+            high.assert_valid()
             path.parent.mkdir(mode=0o700, exist_ok=True)
             atomic_write(path, canonical_bytes(journal), replace=False)
             return self._resume(journal, high)
@@ -701,6 +702,9 @@ class FirstMigration:
                     with high.control(engine.control_lock_path):
                         return external.recreate_data(plan, intent)
                 data = self._effect(context, high, 'recreate-data', intent, recreate, external.confirm_data)
+                baseline_databases = context['migration_baseline'].get('databases')
+                if baseline_databases is not None and data.get('databases') != baseline_databases:
+                    fail('LEGACY_DATABASE_IDENTITY_CHANGED')
                 context['data_receipt'] = data
                 self._stage(context, 'DATA_READY')
                 phase = 'DATA_READY'

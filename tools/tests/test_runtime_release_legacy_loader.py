@@ -141,6 +141,16 @@ class LegacyLoaderClosureTests(unittest.TestCase):
             legacy.write_text(safe, encoding="utf-8")
             legacy.chmod(0o644)
             os.utime(legacy, ns=(stat_result.st_atime_ns, stat_result.st_mtime_ns))
+            manifest = root / "MANIFEST-SHA256.txt"
+            rows = []
+            for line in manifest.read_text(encoding="utf-8").splitlines(True):
+                if line.endswith("  scripts/runtime_release/legacy.py\n"):
+                    line = (
+                        f"{hashlib.sha256(safe.encode('utf-8')).hexdigest()}  "
+                        "scripts/runtime_release/legacy.py\n"
+                    )
+                rows.append(line)
+            manifest.write_text("".join(rows), encoding="utf-8")
 
             result = self._run(root)
             self.assertEqual(result.returncode, 0, result.stderr)
