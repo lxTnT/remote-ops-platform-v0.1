@@ -244,6 +244,9 @@ class FiniteStageTests(unittest.TestCase):
             def admit(self, plan):
                 parent.trace.append('admitted')
                 return {'objects': objects, 'guac_schema_sha256': 'e'*64}
+            def validate_stage_worker(self,plan,intent,low):
+                low.assert_valid()
+                return {'control_off':True}
             def stage_worker(self,plan,intent,low):
                 low.assert_valid()
                 parent.trace.append('worker-created')

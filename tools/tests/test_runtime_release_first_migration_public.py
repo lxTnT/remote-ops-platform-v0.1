@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import subprocess
+import shlex
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -88,6 +89,8 @@ class FirstMigrationPublicTests(unittest.TestCase):
         self.write_input()
         parent = self
         class External:
+            def validate_stage_worker(self,plan,intent,low):
+                return parent.worker.runtime(plan).validate_stage_worker(plan,intent,low)
             def stage_worker(self,plan,intent,low):
                 parent.trace.append('worker-stage-issued')
                 parent.worker.runtime(plan).stage_worker(plan,intent,low)
@@ -247,7 +250,14 @@ class FirstMigrationPublicTests(unittest.TestCase):
                      '--version-directory',str(self.target),*args], application_factory=self.factory,
                     stdout=out,stderr=err)
         self.assertEqual(code,expect,out.getvalue()+err.getvalue())
-        return json.loads(out.getvalue() or err.getvalue())
+        value=json.loads(out.getvalue() or err.getvalue())
+        if value.get('status') in {'UNKNOWN','FINALIZATION_PENDING'} and value.get('operation_id'):
+            path=self.registry/'synthetic/journal'/(value['operation_id']+'.json')
+            if path.exists():
+                journal=json.loads(path.read_bytes())
+                print(json.dumps({'test_pending_phase':journal.get('migration_phase'),
+                                  'detail':journal.get('detail'),'trace':self.trace}))
+        return value
 
     def test_public_derived_target_h_and_on_off_current_active_owned_effects(self):
         self.prepare()
@@ -421,11 +431,12 @@ class FirstMigrationPublicTests(unittest.TestCase):
             + f'original=Path({str(original)!r});root=Path({str(self.target)!r});docker={str(child)!r}\n'
             + 'real=subprocess.Popen\ndef effect(argv,*args,**kwargs):\n if argv[0]=="docker":argv=[docker,*argv[1:]]\n return real(argv,*args,**kwargs)\nsubprocess.Popen=effect\n'
             + 'code=re.findall(r"<<\'PY\'\\n(.*?)\\nPY",original.read_text(),re.S)[-1]\n'
-            + 'lock=Path("/run/lock/remote-ops-p2-003-proxmox-refresh-control.lock")\nfd=os.open(lock,os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)\nos.dup2(fd,9)\nfcntl.flock(9,fcntl.LOCK_EX|fcntl.LOCK_NB)\n'
             + f'sys.argv=[str(original),str(root),str(os.getppid()),str(original),"enable","--reason","ACTIVATION_BEGIN","--parent-fd",sys.argv[1],"--parent-journal",{str(journal_path)!r}]\n'
             + 'exec(compile(code,str(original),"exec"),{"__name__":"__main__"})\n')
         with HighMutex(DEFAULT_HIGH_LOCK_PATH) as high:
-            result=subprocess.run([python,'-I','-B',str(driver),str(high.fd)],
+            shell=('umask 077; exec 9<>/run/lock/remote-ops-p2-003-proxmox-refresh-control.lock; '
+                   'flock -n 9 || exit 71; '+shlex.quote(python)+' -I -B '+shlex.quote(str(driver))+' '+str(high.fd))
+            result=subprocess.run(['/bin/bash','-c',shell],
                 pass_fds=(high.fd,),capture_output=True,timeout=30,
                 env={'PATH':'/usr/local/bin:/usr/bin','HOME':str(self.root),'LANG':'C.UTF-8'})
         self.assertNotEqual(result.returncode,0)

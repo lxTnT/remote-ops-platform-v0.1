@@ -683,7 +683,10 @@ class FirstMigration:
         if effect['state'] == 'NOT_ISSUED':
             if before_action is not None:
                 high.assert_valid()
-                before_action()
+                precondition=before_action()
+                if isinstance(precondition,Mapping):
+                    effect['precondition_receipt']=dict(precondition)
+                    self.engine._write_journal(context)
             effect['state'] = 'ISSUED'
             self.engine._write_journal(context)
             high.assert_valid()
@@ -799,8 +802,11 @@ class FirstMigration:
                 def confirm_worker(saved):
                     with high.control(engine.control_lock_path) as low:
                         return external.confirm_worker(saved,low)
+                def worker_precondition():
+                    with high.control(engine.control_lock_path) as low:
+                        return external.validate_stage_worker(plan,intent,low)
                 staged = self._effect(context,high,'stage-worker',intent,stage_worker,confirm_worker,
-                                      getattr(external,'before_action',None))
+                                      worker_precondition)
                 context['worker_staged_receipt']=staged
                 self._stage(context,'WORKER_STAGED')
                 phase='WORKER_STAGED'
@@ -1153,13 +1159,13 @@ class MigrationRuntime:
             fail('LEGACY_WORKER_IDENTITY_INVALID')
         return raw
 
-    def stage_worker(self, plan, intent, low):
-        from .owner import ActionOutcome
+    def validate_stage_worker(self, plan, intent, low):
         self._require_low(low,intent['control_lock_path'])
         self.before_action()
         self._control_off_under_low(low,intent['data_receipt'])
         ids=self._worker_ids()
         previous=intent['previous']
+        stop_receipt={'id':None,'state':'NONE','running':False,'pid':0}
         if previous.get('absent') is True:
             if ids:fail('LEGACY_WORKER_IDENTITY_INVALID')
         else:
@@ -1170,10 +1176,19 @@ class MigrationRuntime:
                     or state.get('Running') is not False or state.get('Pid')!=0
                     or state.get('Paused',False) is not False or state.get('Restarting',False) is not False):
                 fail('LEGACY_WORKER_NOT_STOPPED')
+            stop_receipt={'id':row['Id'],'state':state['Status'],'running':state['Running'],
+                          'pid':state['Pid'],'exit_code':state.get('ExitCode'),
+                          'normal_exit':state.get('ExitCode')==0,
+                          'conditional_stop':state.get('ExitCode')==137}
         if (sha256(read_ordinary(self.root/'.env',private=True))!=intent['env_sha256']
                 or sha256(read_ordinary(self.root/'docker-compose.yml',private=True))!=intent['compose_sha256']):
             fail('LEGACY_DERIVATION_EXTERNAL_DRIFT')
         low.assert_valid()
+        return {'old_stop':stop_receipt,'control_off':True,'target_verified':True}
+
+    def stage_worker(self, plan, intent, low):
+        from .owner import ActionOutcome
+        self.validate_stage_worker(plan,intent,low)
         # up --no-start is the bounded create/recreate form. --no-deps prevents
         # touching the data/other writer roles, even when Compose knows depends_on.
         self.reader.run(['docker','compose','--project-name',plan.project,'--project-directory',plan.version_root,
