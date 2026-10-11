@@ -8,6 +8,7 @@ result projections together.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -170,6 +171,52 @@ def _legacy_guac_projection_base_values(
         if content_file_identity(_trusted_file(path).lstat()) != identity:
             _fail('INPUT_CHANGED')
     return {**base_values, 'GUACAMOLE_ENTRYPOINT_HOST_PATH': actual}
+
+
+def _legacy_target_role_expectations(
+    *, actual_roles: Mapping[str, RoleSnapshot], base_values: Mapping[str, Any],
+    target_values: Mapping[str, Any], legacy_layout: Any, verified_material: Any,
+) -> dict[str, RoleSnapshot]:
+    """D-115's two finite target adjustments; preserve all observed role facts."""
+    from urllib.parse import urlsplit
+    from .material import verified_guacamole_image
+    if not legacy_layout.is_legacy or legacy_layout.source_commit != LEGACY_SOURCE_COMMIT:
+        _fail('LEGACY_SOURCE_UNACCEPTED')
+    row = verified_guacamole_image(verified_material)
+    guac = actual_roles.get('guacamole')
+    if guac is None or guac.image not in {row['image'], row['image_id']}:
+        _fail('LEGACY_GUAC_IMAGE_UNEXPRESSED')
+    worker = actual_roles.get('sync-worker')
+    api = actual_roles.get('api')
+    key = 'APP_CORS_ORIGINS'
+    if (worker is None or api is None
+            or worker.command != ('python', '-m', 'app.tasks.feishu_sync_scheduler')
+            or worker.ports or key not in worker.environment or key not in api.environment):
+        _fail('LEGACY_SYNC_CORS_PRECONDITION_INVALID')
+    try:
+        approved = json.loads(base_values[key])
+        api_value = json.loads(api.environment[key])
+        target_value = json.loads(target_values[key])
+        if (not isinstance(approved, list) or len(approved) != 1
+                or not isinstance(approved[0], str) or approved != api_value or approved != target_value):
+            _fail('LEGACY_SYNC_CORS_PRECONDITION_INVALID')
+        text = approved[0]
+        origin = urlsplit(text)
+        if (text != text.strip() or any(c in text for c in ('\x00', '\r', '\n', '\t'))
+                or origin.scheme not in {'http', 'https'} or not origin.hostname
+                or origin.username or origin.password or origin.path not in ('', '/')
+                or origin.query or origin.fragment or origin.port is not None and not 1 <= origin.port <= 65535):
+            _fail('LEGACY_SYNC_CORS_PRECONDITION_INVALID')
+        if str(base_values.get('APP_ENVIRONMENT', '')).startswith('controlled'):
+            if origin.scheme != base_values.get('APP_BROWSER_TRANSPORT_MODE'):
+                _fail('LEGACY_SYNC_CORS_PRECONDITION_INVALID')
+    except (KeyError, TypeError, ValueError):
+        _fail('LEGACY_SYNC_CORS_PRECONDITION_INVALID')
+    return {
+        **actual_roles,
+        'guacamole': replace(guac, image=row['image']),
+        'sync-worker': replace(worker, environment={**worker.environment, key: base_values[key]}),
+    }
 
 
 def _plain(value: Any) -> Any:
@@ -930,6 +977,7 @@ class RuntimeApplication:
             )
             projection_source = source
             projection_base_values = draft.values
+            projection_roles = draft.role_values
             reference_fields = {}
             if source.source_commit == LEGACY_SOURCE_COMMIT:
                 # Registration keeps the immutable package identity. Compose
@@ -946,6 +994,11 @@ class RuntimeApplication:
                     actual_roles=draft.role_values, base_values=draft.values,
                     legacy_layout=legacy_layout, target_root=self.version_root,
                 )
+                projection_roles = _legacy_target_role_expectations(
+                    actual_roles=draft.role_values, base_values=draft.values,
+                    target_values={**draft.values, **generated},
+                    legacy_layout=legacy_layout, verified_material=material,
+                )
                 projection_source = replace(source, version_root=str(legacy_layout.runtime_root))
                 from .config import SECRET_BINDINGS
                 # Preserve physical Secret references across the root change.
@@ -957,7 +1010,7 @@ class RuntimeApplication:
                         reference_fields[binding.source_key]=os.path.normpath(
                             os.path.join(str(legacy_layout.runtime_root),value))
             planned_roles = project_generated_material_role_expectations(
-                draft.role_values, base_values=projection_base_values,
+                projection_roles, base_values=projection_base_values,
                 target_values={**draft.values, **reference_fields, **generated},
                 base_source=projection_source, target_source=target_source,
             )

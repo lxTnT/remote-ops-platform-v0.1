@@ -2081,6 +2081,13 @@ def _validate_role_render_projection(
                         raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
                 except (TypeError, ValueError) as exc:
                     raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED") from exc
+            elif spec is not None and spec.value_type == "float":
+                # Validate with the existing finite-value rule, then compare
+                # parsed values; .15g normalization may lose distinguishing bits.
+                spec.normalize(actual_value)
+                spec.normalize(expected)
+                if float(actual_value.strip()) != float(expected.strip()):
+                    raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
             elif actual_value != expected:
                 raise _error("CONFIG_ROLE_REFERENCE_UNEXPRESSED")
         actual_command = service.get("command")

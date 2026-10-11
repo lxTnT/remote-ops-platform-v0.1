@@ -4,7 +4,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 sys.path[:0]=[str(Path(__file__).parents[1]),str(Path(__file__).parent)]
-from runtime_release import application,config,core
+from runtime_release import application,config,core,material
 from runtime_release.layout import resolve_layout
 import test_runtime_release_application as application_tests
 from test_runtime_release_config import actual_values,role_snapshots
@@ -33,18 +33,24 @@ class GuacProjectionTests(unittest.TestCase):
         self.layout=resolve_layout(self.runtime,allow_legacy=True,expected_source=application.LEGACY_SOURCE_COMMIT)
         self.values=actual_values();self.values[FIELD]=str(self.approved);self.values['GUACAMOLE_EXTENSION_JAR_HOST_PATH']=str(self.oldjar)
         self.values['FE012_21_IMAGE_REVISION']=application.LEGACY_SOURCE_COMMIT
+        self.values['APP_CORS_ORIGINS']='["https://synthetic.example.invalid"]'
         self.roles=role_snapshots(actual=True)
         for role in self.roles:
             key='API_IMAGE' if role in {'api','sync-worker','revoke-worker','proxmox-refresh-worker'} else 'GATEWAY_IMAGE' if role in {'gateway','gateway-worker'} else 'FRONTEND_IMAGE' if role=='frontend' else None
             self.roles[role]=replace(self.roles[role],image=self.values[key] if key else 'synthetic/db:fixed')
-        self.roles['guacamole']=replace(self.roles['guacamole'],volumes=(config.VolumeReference(str(self.observed),TARGET,True,'bind'),config.VolumeReference(str(self.oldjar),JAR_TARGET,True,'bind')),bind_refs=())
+        self.roles['guacamole']=replace(self.roles['guacamole'],image='guacamole/guacamole:1.6.0',volumes=(config.VolumeReference(str(self.observed),TARGET,True,'bind'),config.VolumeReference(str(self.oldjar),JAR_TARGET,True,'bind')),bind_refs=())
+        for role in ('api','sync-worker'):
+            self.roles[role]=replace(self.roles[role],environment={**self.roles[role].environment,'APP_CORS_ORIGINS':self.values['APP_CORS_ORIGINS']})
         source=config.SourceIdentity(str(self.package),application.LEGACY_SOURCE_COMMIT,core.sha256((self.package/'MANIFEST-SHA256.txt').read_bytes()))
         draft=config.import_actual(self.values,environment='synthetic',source=source,role_values=self.roles)
         self.baseline=config.ConfigRevision.from_draft('accepted',draft)
         self.snapshot=self.root/'snapshot.json';self.write(self.snapshot,core.canonical_bytes({'environment':'synthetic','source':source.to_mapping(),'values':self.values,'role_values':{k:v.to_mapping() for k,v in self.roles.items()}}))
         version=json.loads((self.target/'VERSION.json').read_bytes());version.update(image_tag='synthetic-next',jar={'path':'extensions/remote-ops-guacamole.jar','sha256':core.sha256(self.newjar.read_bytes())})
+        image_archive=self.target/'offline-images/guac-image.tar';self.write(image_archive,b'synthetic fixed official archive')
+        image_manifest=self.target/'offline-images/MANIFEST.json';self.write(image_manifest,core.canonical_bytes([{'image':'guacamole/guacamole:1.6.0','image_id':'sha256:'+'6'*64,'source_commit':'a'*40,'archive':image_archive.name,'sha256':core.sha256(image_archive.read_bytes())}]))
+        version['image_manifest']={'path':'offline-images/MANIFEST.json','sha256':core.sha256(image_manifest.read_bytes()),'count':8}
         self.write(self.target/'VERSION.json',core.canonical_bytes(version))
-        material_files=[self.target/'SOURCE-COMMIT.txt',self.target/'VERSION.json',self.target/'scripts/marker.txt',self.target/'templates/docker-compose.yml',self.new,self.newjar]
+        material_files=[self.target/'SOURCE-COMMIT.txt',self.target/'VERSION.json',self.target/'scripts/marker.txt',self.target/'templates/docker-compose.yml',self.new,self.newjar,image_manifest,image_archive]
         self.write(self.target/'MANIFEST-SHA256.txt',''.join(core.sha256(p.read_bytes())+'  '+p.relative_to(self.target).as_posix()+'\n' for p in sorted(material_files)).encode())
         self.target_source=config.SourceIdentity(str(self.target),'a'*40)
         self.target_values={**self.values,**application.RuntimeApplication._material_config_fields(None,version,self.target)}
@@ -53,7 +59,10 @@ class GuacProjectionTests(unittest.TestCase):
         store=config.CurrentConfigStore(self.registry,environment='synthetic');store.bootstrap(self.baseline)
         self.write(self.registry/'legacy-acceptance.json',core.canonical_bytes({'status':'ACCEPTED','source_commit':application.LEGACY_SOURCE_COMMIT,'version_root':str(self.package),'manifest_sha256':source.material_digest}))
         self.write(self.registry/'journal/11111111-1111-1111-1111-111111111111.json',core.canonical_bytes({'kind':'legacy-register','status':'COMMITTED'}))
-        self.app=application.RuntimeApplication(base,'synthetic',self.target,material_verifier=application_tests._layout_result)
+        def verified_prefix(root,**kwargs):
+            result=application_tests._layout_result(root,**kwargs)
+            return material.ReleaseResult('MATERIAL_READY',result.root,result.layout,result.version_record,result.layout.manifest)
+        self.app=application.RuntimeApplication(base,'synthetic',self.target,material_verifier=verified_prefix)
         # Existing material-prefix seam verifies real synthetic layout manifest;
         # the affected import/projection/baseline/legacy gates execute normally.
         self.app._complete_material_required=True

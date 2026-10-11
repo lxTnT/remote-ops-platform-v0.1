@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .core import ReleaseError, canonical_bytes, fsync_directory, read_ordinary, sha256
+from .core import ReleaseError, canonical_bytes, file_identity, fsync_directory, read_ordinary, sha256
 from .layout import Layout, resolve_layout
 
 
@@ -1312,6 +1312,55 @@ class ReleaseResult(Mapping[str, Any]):
 
     def __len__(self) -> int:
         return 8
+
+
+def verified_guacamole_image(verified: ReleaseResult) -> Mapping[str, Any]:
+    """Re-read the one official row through an already verified material binding."""
+    from .application import _trusted_file
+    import hashlib
+    root = verified.layout.root
+    source = verified.layout.source_commit
+    if (verified.status != 'MATERIAL_READY' or verified.root != root
+            or verified.version_record.get('source_commit') != source):
+        _fail('MATERIAL_GUAC_BINDING_INVALID')
+    relative = 'offline-images/MANIFEST.json'
+    path = _trusted_file(root / relative)
+    expected = file_identity(path.lstat())
+    raw = read_ordinary(path, expected_identity=expected)
+    if (sha256(raw) != verified.manifest.get(relative)
+            or sha256(raw) != verified.version_record.get('image_manifest', {}).get('sha256')):
+        _fail('MATERIAL_GUAC_BINDING_INVALID')
+    rows = json.loads(raw)
+    selected = [row for row in rows if isinstance(row, dict)
+                and row.get('image') == 'guacamole/guacamole:1.6.0']
+    if len(selected) != 1:
+        _fail('MATERIAL_GUAC_BINDING_INVALID')
+    row = selected[0]
+    if row.get('source_commit') != source or not _IMAGE_ID.fullmatch(str(row.get('image_id', ''))):
+        _fail('MATERIAL_GUAC_BINDING_INVALID')
+    archive_name = row.get('archive')
+    if not isinstance(archive_name, str) or Path(archive_name).name != archive_name:
+        _fail('MATERIAL_GUAC_BINDING_INVALID')
+    archive_relative = 'offline-images/' + archive_name
+    if verified.manifest.get(archive_relative) != row.get('sha256'):
+        _fail('MATERIAL_GUAC_BINDING_INVALID')
+    archive = _trusted_file(root / archive_relative)
+    identity = file_identity(archive.lstat())
+    fd = os.open(archive, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    try:
+        if file_identity(os.fstat(fd)) != identity:
+            _fail('INPUT_CHANGED')
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, 'rb') as stream:
+        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        after = file_identity(os.fstat(stream.fileno()))
+    if digest != row['sha256'] or after != identity or file_identity(archive.lstat()) != identity:
+        _fail('MATERIAL_GUAC_BINDING_INVALID')
+    if file_identity(_trusted_file(path).lstat()) != expected:
+        _fail('INPUT_CHANGED')
+    return dict(row)
 
 
 def verify_release(
