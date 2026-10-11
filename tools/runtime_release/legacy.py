@@ -181,8 +181,18 @@ def registration_sample_projection(sample):
     if 'runtime_observations' not in sample:
         return projected  # Older injected collectors retain their strict comparison.
     observations = sample['runtime_observations']
-    if not isinstance(observations, Mapping) or set(observations) != set(RUNTIME_ROLE_NAMES):
+    if not isinstance(observations, Mapping):
         fail('LEGACY_REGISTRATION_EXTERNAL_DRIFT')
+    if set(observations) != set(RUNTIME_ROLE_NAMES):
+        worker = sample.get('objects', {})
+        worker = worker.get('proxmox-refresh-worker') if isinstance(worker, Mapping) else None
+        control = sample.get('observation')
+        if (set(observations) != set(RUNTIME_ROLE_NAMES) - {'proxmox-refresh-worker'}
+                or not isinstance(worker, Mapping) or worker.get('absent') is not True
+                or 'id' not in worker or worker['id'] is not None
+                or not isinstance(control, Mapping) or control.get('worker_state') != 'NONE'
+                or control.get('db_enabled') is not False or control.get('admission') is not False):
+            fail('LEGACY_REGISTRATION_EXTERNAL_DRIFT')
     projected['runtime_observations'] = {}
     for role, observation in observations.items():
         if (not isinstance(observation, Mapping)

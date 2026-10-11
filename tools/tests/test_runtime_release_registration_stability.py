@@ -248,6 +248,97 @@ class RegistrationStabilityTests(unittest.TestCase):
         with self.assertRaisesRegex(core.ReleaseError, 'LEGACY_REGISTRATION_EXTERNAL_DRIFT'):
             self.resume()
 
+    def absent_worker(self, sample):
+        role = 'proxmox-refresh-worker'
+        sample['runtime_observations'].pop(role, None)
+        sample['objects'][role] = {
+            'id': None, 'project': sample['values']['COMPOSE_PROJECT_NAME'],
+            'service': role, 'absent': True}
+        sample['observation'].update(worker_state='NONE', db_enabled=False, admission=False)
+
+    def test_legal_absent_worker_register_resume_and_rolling_log(self):
+        # Exact producer absence shape; env_enabled remains true by design.
+        for sample in (self.first, self.fresh):
+            self.absent_worker(sample)
+        self.assertTrue(self.first['observation']['env_enabled'])
+        self.assertEqual(len(self.first['runtime_observations']), 11)
+        first_bytes = core.canonical_bytes(self.first)
+        self.assertEqual(self.register()['status'], 'REGISTERED')
+        self.assertEqual(self.calls, 2)
+        self.change_log()
+        self.absent_worker(self.fresh)
+        fresh_bytes = core.canonical_bytes(self.fresh)
+        self.assertEqual(self.resume()['status'], 'REGISTERED')
+        self.assertEqual(self.calls, 3)
+        self.assertEqual(core.canonical_bytes(self.first), first_bytes)
+        self.assertEqual(core.canonical_bytes(self.fresh), fresh_bytes)
+        self.assertEqual(core.read_private_json(self.journal_path)['sample'], self.first)
+
+    def test_missing_observation_requires_exact_absence_proof(self):
+        for sample in (self.first, self.fresh):
+            self.absent_worker(sample)
+        self.register()
+        valid = copy.deepcopy(self.first)
+        role = 'proxmox-refresh-worker'
+        changes = [
+            (('objects', role, 'absent'), None),
+            (('objects', role, 'absent'), False),
+            (('objects', role, 'id'), 'f' * 64),
+            (('objects', role), {}),
+            (('observation', 'worker_state'), 'STOPPED'),
+            (('observation', 'db_enabled'), True),
+            (('observation', 'admission'), True),
+        ]
+        before_journal = self.journal_path.read_bytes()
+        for path, value in changes:
+            with self.subTest(path=path, value=value):
+                self.fresh = copy.deepcopy(valid)
+                current = self.fresh
+                for key in path[:-1]:
+                    current = current[key]
+                if value is None:
+                    del current[path[-1]]
+                else:
+                    current[path[-1]] = value
+                with self.assertRaisesRegex(core.ReleaseError, 'LEGACY_REGISTRATION_EXTERNAL_DRIFT'):
+                    legacy.registration_sample_projection(self.fresh)
+                # Invalid control combinations may be refused by the existing
+                # observation gate before the new comparison; either must reject.
+                with self.assertRaises(core.ReleaseError):
+                    self.resume()
+                self.assertEqual(self.journal_path.read_bytes(), before_journal)
+        for change in ('missing-other', 'extra', 'missing-id', 'missing-object'):
+            with self.subTest(change=change):
+                self.fresh = copy.deepcopy(valid)
+                if change == 'missing-other':
+                    del self.fresh['runtime_observations']['api']
+                elif change == 'extra':
+                    self.fresh['runtime_observations']['unknown'] = copy.deepcopy(
+                        self.fresh['runtime_observations']['api'])
+                elif change == 'missing-id':
+                    del self.fresh['objects'][role]['id']
+                else:
+                    del self.fresh['objects'][role]
+                with self.assertRaisesRegex(core.ReleaseError, 'LEGACY_REGISTRATION_EXTERNAL_DRIFT'):
+                    self.resume()
+
+    def test_absent_worker_presence_changes_remain_strict(self):
+        for sample in (self.first, self.fresh):
+            self.absent_worker(sample)
+        self.register()
+        self.fresh['runtime_observations']['proxmox-refresh-worker'] = legacy.runtime_observation(
+            self.rows['proxmox-refresh-worker'])
+        with self.assertRaisesRegex(core.ReleaseError, 'LEGACY_REGISTRATION_EXTERNAL_DRIFT'):
+            self.resume()
+        # Both snapshots individually qualify, but observation presence differs.
+        saved = core.read_private_json(self.journal_path)
+        saved['sample']['runtime_observations']['proxmox-refresh-worker'] = copy.deepcopy(
+            self.fresh['runtime_observations']['proxmox-refresh-worker'])
+        self.journal_path.write_bytes(core.canonical_bytes(saved))
+        self.absent_worker(self.fresh)
+        with self.assertRaisesRegex(core.ReleaseError, 'LEGACY_REGISTRATION_EXTERNAL_DRIFT'):
+            self.resume()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
