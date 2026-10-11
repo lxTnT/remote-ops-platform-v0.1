@@ -45,6 +45,7 @@ from .core import (
     ReleaseError,
     atomic_write,
     canonical_bytes,
+    file_identity as content_file_identity,
     read_ordinary,
     read_private_json,
     sha256,
@@ -123,6 +124,52 @@ def _trusted_file(path: Path, *, code: str = "VERSION_ROOT_INVALID") -> Path:
     if os.name == "posix" and (item.st_uid != 0 or item.st_mode & 0o022):
         _fail(code)
     return path
+
+
+def _legacy_guac_projection_base_values(
+    *, actual_roles: Mapping[str, RoleSnapshot], base_values: Mapping[str, Any],
+    legacy_layout: Any, target_root: Path,
+) -> dict[str, Any]:
+    """Prove the one legacy static-script use before changing its match basis.
+
+    Callers must first verify the legacy 1ff layout and target material. The
+    returned dictionary is temporary; actual values and mount facts are kept.
+    """
+    if not legacy_layout.is_legacy or legacy_layout.source_commit != LEGACY_SOURCE_COMMIT:
+        _fail('LEGACY_SOURCE_UNACCEPTED')
+    role = actual_roles.get('guacamole')
+    target = '/run/remote-ops/guacamole-entrypoint.sh'
+    slots = [volume for volume in role.volumes if volume.target == target] if role else []
+    if len(slots) != 1 or slots[0].type != 'bind' or slots[0].read_only is not True:
+        _fail('LEGACY_GUAC_ENTRYPOINT_BIND_INVALID')
+    actual = slots[0].source
+    if not isinstance(actual, str) or not Path(actual).is_absolute():
+        _fail('LEGACY_GUAC_ENTRYPOINT_BIND_INVALID')
+    from .config import _material_source_path
+    actual_normalized = _material_source_path(actual, str(legacy_layout.runtime_root))
+    references = sum(
+        _material_source_path(volume.source, str(legacy_layout.runtime_root)) == actual_normalized
+        for snapshot in actual_roles.values() for volume in snapshot.volumes
+    )
+    if references != 1:
+        _fail('LEGACY_GUAC_ENTRYPOINT_AMBIGUOUS')
+    approved = base_values.get('GUACAMOLE_ENTRYPOINT_HOST_PATH')
+    if not isinstance(approved, str) or not Path(approved).is_absolute():
+        _fail('LEGACY_GUAC_ENTRYPOINT_BIND_INVALID')
+    paths = (
+        Path(actual), Path(approved),
+        legacy_layout.script_root / 'guacamole-entrypoint.sh',
+        Path(target_root) / 'scripts/guacamole-entrypoint.sh',
+    )
+    expected = [content_file_identity(_trusted_file(path).lstat()) for path in paths]
+    contents = [read_ordinary(path, expected_identity=identity)
+                for path, identity in zip(paths, expected)]
+    if any(data != contents[0] for data in contents[1:]):
+        _fail('LEGACY_GUAC_ENTRYPOINT_DRIFT')
+    for path, identity in zip(paths, expected):
+        if content_file_identity(_trusted_file(path).lstat()) != identity:
+            _fail('INPUT_CHANGED')
+    return {**base_values, 'GUACAMOLE_ENTRYPOINT_HOST_PATH': actual}
 
 
 def _plain(value: Any) -> Any:
@@ -882,6 +929,7 @@ class RuntimeApplication:
                 material.version_record, self.version_root
             )
             projection_source = source
+            projection_base_values = draft.values
             reference_fields = {}
             if source.source_commit == LEGACY_SOURCE_COMMIT:
                 # Registration keeps the immutable package identity. Compose
@@ -894,12 +942,10 @@ class RuntimeApplication:
                 # The accepted actual Guac bind can live outside the control
                 # root. Only this fixed script may be projected, and only
                 # when actual, immutable 1ff and target bytes agree.
-                actual_entrypoint = _trusted_file(Path(draft.values['GUACAMOLE_ENTRYPOINT_HOST_PATH']))
-                original_entrypoint = _trusted_file(legacy_layout.script_root / 'guacamole-entrypoint.sh')
-                target_entrypoint = _trusted_file(self.version_root / 'scripts/guacamole-entrypoint.sh')
-                if not (read_ordinary(actual_entrypoint) == read_ordinary(original_entrypoint)
-                        == read_ordinary(target_entrypoint)):
-                    _fail('LEGACY_GUAC_ENTRYPOINT_DRIFT')
+                projection_base_values = _legacy_guac_projection_base_values(
+                    actual_roles=draft.role_values, base_values=draft.values,
+                    legacy_layout=legacy_layout, target_root=self.version_root,
+                )
                 projection_source = replace(source, version_root=str(legacy_layout.runtime_root))
                 from .config import SECRET_BINDINGS
                 # Preserve physical Secret references across the root change.
@@ -911,7 +957,7 @@ class RuntimeApplication:
                         reference_fields[binding.source_key]=os.path.normpath(
                             os.path.join(str(legacy_layout.runtime_root),value))
             planned_roles = project_generated_material_role_expectations(
-                draft.role_values, base_values=draft.values,
+                draft.role_values, base_values=projection_base_values,
                 target_values={**draft.values, **reference_fields, **generated},
                 base_source=projection_source, target_source=target_source,
             )
