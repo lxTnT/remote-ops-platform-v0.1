@@ -30,10 +30,32 @@ def canonical_bytes(value: Any) -> bytes:
         + "\n"
     ).encode("utf-8")
 
+FILE_IDENTITY_FIELDS = frozenset({
+    'dev', 'ino', 'uid', 'gid', 'mode', 'nlink', 'mtime_ns', 'ctime_ns',
+})
+
+
+def file_identity(info: os.stat_result) -> dict[str, int]:
+    """Stable entity metadata shared by path and the actual content FD."""
+    timestamp = getattr(info, 'st_birthtime_ns', info.st_ctime_ns) if os.name == 'nt' else info.st_ctime_ns
+    return {
+        **{key: getattr(info, 'st_' + key) for key in FILE_IDENTITY_FIELDS - {'ctime_ns'}},
+        'ctime_ns': timestamp,
+    }
+
+
+def validate_file_identity(value: Any) -> dict[str, int]:
+    if (type(value) is not dict or set(value) != FILE_IDENTITY_FIELDS
+            or any(type(item) is not int or item < 0 for item in value.values())):
+        raise ReleaseError('EXPECTED_IDENTITY_INVALID')
+    return dict(value)
+
 
 def read_ordinary(
-    path: Path, *, expected_uid: int | None = 0, private: bool = False
+    path: Path, *, expected_uid: int | None = 0, private: bool = False,
+    expected_identity: dict[str, int] | None = None
 ) -> bytes:
+    expected_identity = validate_file_identity(expected_identity) if expected_identity is not None else None
     path = Path(path)
     before = path.lstat()
     if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
@@ -44,6 +66,13 @@ def read_ordinary(
         if private and stat.S_IMODE(before.st_mode) != 0o600:
             raise ReleaseError("UNSAFE_PRIVATE_MODE")
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    if expected_identity is not None:
+        try:
+            if file_identity(os.fstat(fd)) != expected_identity:
+                raise ReleaseError('INPUT_CHANGED')
+        except BaseException:
+            os.close(fd)
+            raise
     with os.fdopen(fd, "rb") as stream:
         opened = os.fstat(stream.fileno())
         if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
@@ -63,6 +92,9 @@ def read_ordinary(
     if (identity(before) != identity(after) or identity(after) != identity(current)
             or opened.st_ctime_ns != after.st_ctime_ns):
         raise ReleaseError("INPUT_CHANGED")
+    if expected_identity is not None and (
+            file_identity(after) != expected_identity or file_identity(current) != expected_identity):
+        raise ReleaseError('INPUT_CHANGED')
     return data
 
 

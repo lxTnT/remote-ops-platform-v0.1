@@ -250,6 +250,7 @@ class LegacyRegistration:
         if (set(sample['role_values']) != set(RUNTIME_ROLE_NAMES)
                 or not re.fullmatch(r'[0-9a-f]{64}', sample.get('guac_schema_sha256', ''))):
             fail('LEGACY_SNAPSHOT_UNVERIFIED')
+        validate_secret_file_bindings(sample.get('secret_file_bindings'))
         return sample
 
     def _targets(self, payload, input_raw, input_path, operation_id, high):
@@ -342,8 +343,11 @@ class LegacyRegistration:
         validate_window(payload['window'], environment=self.environment, operation_id=journal['operation_id'],
                         project=journal['project'], root=journal['version_root'])
         env = layout.runtime_root / '.env'
-        if (digest != journal['manifest_sha256'] or sha256(read_ordinary(env, private=True)) != journal['env_sha256']
-                or file_identity(env) != journal['env_identity'] or self._sample(payload, layout, high) != journal['sample']):
+        accepted_bindings=validate_secret_file_bindings(journal.get('sample',{}).get('secret_file_bindings'))
+        fresh_sample=self._sample(payload,layout,high)
+        if (fresh_sample['secret_file_bindings']!=accepted_bindings
+                or digest != journal['manifest_sha256'] or sha256(read_ordinary(env, private=True)) != journal['env_sha256']
+                or file_identity(env) != journal['env_identity'] or fresh_sample != journal['sample']):
             fail('LEGACY_REGISTRATION_EXTERNAL_DRIFT')
         pointer = journal['pointer_target']
         targets = journal['targets']
@@ -381,6 +385,106 @@ class LegacyRegistration:
 def file_identity(path: Path) -> dict[str, int]:
     info = path.lstat()
     return {key: getattr(info, 'st_' + key) for key in ('dev', 'ino', 'nlink', 'size', 'mtime_ns', 'uid', 'gid', 'mode')}
+
+def validate_secret_file_bindings(value):
+    """Require a typed stable private receipt; fresh sample proves its full set."""
+    from .core import validate_file_identity
+    from .config import SECRET_BINDINGS
+    definitions={binding.compose_name:binding for binding in SECRET_BINDINGS}
+    if (not isinstance(value,Mapping) or set(value)!={'version','roles','bindings'}
+            or type(value['version']) is not int or value['version']!=1
+            or not isinstance(value['roles'],Mapping) or set(value['roles'])!=set(RUNTIME_ROLE_NAMES)
+            or any(not isinstance(source,str) or not source for source in value['roles'].values())
+            or not isinstance(value['bindings'],list) or not value['bindings']):
+        fail('LEGACY_SECRET_BINDINGS_INVALID')
+    seen=set()
+    fields={'source','role','logical','source_key','target','approved_path','source_path','relation','approved_identity','source_identity'}
+    for row in value['bindings']:
+        if not isinstance(row,Mapping) or set(row)!=fields:fail('LEGACY_SECRET_BINDINGS_INVALID')
+        if any(not isinstance(row[field],str) or not row[field] for field in fields-{'approved_identity','source_identity'}):
+            fail('LEGACY_SECRET_BINDINGS_INVALID')
+        role=row['role'];logical=row['logical'];binding=definitions.get(logical)
+        if (binding is None or role not in value['roles'] or role not in binding.allowed_roles
+                or row['source']!=value['roles'][role] or row['source_key']!=binding.source_key
+                or row['target']!=(binding.target or '/run/secrets/'+logical)
+                or row['relation'] not in {'SAME_FILE','TRUSTED_COPY_EQUAL'}):
+            fail('LEGACY_SECRET_BINDINGS_INVALID')
+        key=(role,row['target'])
+        if key in seen:fail('LEGACY_SECRET_BINDINGS_INVALID')
+        seen.add(key)
+        for field in ('approved_path','source_path'):
+            if not isinstance(row[field],str) or not Path(row[field]).is_absolute():fail('LEGACY_SECRET_BINDINGS_INVALID')
+        for field in ('approved_identity','source_identity'):validate_file_identity(row[field])
+        if row['relation']=='SAME_FILE' and row['approved_identity']!=row['source_identity']:fail('LEGACY_SECRET_BINDINGS_INVALID')
+    return value
+
+def read_secret_file_bindings(actual,renders):
+    """Read selected approved uses while retaining original lexical mounts.
+
+    The caller supplies load_actual_binding's verified approval context.
+    Aliases are metadata only. Independent copies must both be trusted and
+    each content FD is bound before reading; no content or digest is retained.
+    """
+    from .application import _trusted_file
+    from .core import file_identity as fd_identity
+    from .config import SECRET_BINDINGS,_iter_secret_specs,read_runtime_secret
+    definitions={binding.compose_name:binding for binding in SECRET_BINDINGS}
+    roles=actual['roles'];sources=actual['sources'];rows=[]
+    if (not isinstance(roles,Mapping) or not isinstance(sources,Mapping)
+            or set(roles)!=set(RUNTIME_ROLE_NAMES) or set(renders)!=set(sources)
+            or any(not isinstance(item,Mapping) or not isinstance(item.get('source'),str) for item in roles.values())
+            or {item['source'] for item in roles.values()}!=set(sources)):
+        fail('LEGACY_SECRET_BINDINGS_INVALID')
+    def metadata(path,logical,role,target):
+        _trusted_file(path,code='RUNTIME_SECRET_FILE_INVALID');info=path.lstat()
+        if logical=='proxmox_ca_bundle.crt':
+            if role not in {'api','proxmox-refresh-worker','revoke-worker'} or target!='/run/secrets/proxmox_ca_bundle.crt':fail('RUNTIME_CA_CONTEXT_INVALID')
+            if info.st_mode&(0o022|0o111) or not info.st_mode&0o400:fail('RUNTIME_CA_PERMISSIONS_INVALID')
+        elif os.name=='posix' and stat.S_IMODE(info.st_mode)!=0o600:fail('UNSAFE_PRIVATE_MODE')
+        return fd_identity(info)
+    for role in sorted(roles):
+        source_name=roles[role]['source']
+        if source_name not in renders:fail('LEGACY_SECRET_BINDINGS_INVALID')
+        render=renders[source_name];service=render.get('services',{}).get(role)
+        if not isinstance(service,Mapping):fail('LEGACY_SECRET_BINDINGS_INVALID')
+        seen_names=set();seen_targets=set()
+        specs=service.get('secrets',[])
+        if not isinstance(specs,list) or any(not isinstance(item,str) and (
+                not isinstance(item,Mapping) or not isinstance(item.get('source'),str)
+                or ('target' in item and not isinstance(item['target'],str))) for item in specs):
+            fail('LEGACY_SECRET_USE_INVALID')
+        for logical,target in _iter_secret_specs(specs):
+            binding=definitions.get(logical)
+            if binding is None or role not in binding.allowed_roles:fail('LEGACY_SECRET_USE_INVALID')
+            target=target or logical
+            if not target.startswith('/'):target='/run/secrets/'+target
+            if target!=(binding.target or '/run/secrets/'+logical) or logical in seen_names or target in seen_targets:fail('LEGACY_SECRET_USE_INVALID')
+            seen_names.add(logical);seen_targets.add(target)
+            definition=render.get('secrets',{}).get(logical)
+            value=actual['values'].get(binding.source_key)
+            if (not isinstance(definition,Mapping) or not isinstance(definition.get('file'),str)
+                    or not isinstance(value,str) or not value):fail('LEGACY_SECRET_BINDINGS_INVALID')
+            approved=Path(value);old=Path(definition['file'])
+            if not approved.is_absolute() or not old.is_absolute():fail('LEGACY_SECRET_BINDINGS_INVALID')
+            approved_identity=metadata(approved,logical,role,target)
+            try:canonical=old.resolve(strict=True);old_identity=fd_identity(old.stat())
+            except (OSError,RuntimeError):fail('LEGACY_SECRET_SOURCE_INVALID')
+            same=canonical==approved.resolve(strict=True) and old_identity==approved_identity
+            if same:
+                relation='SAME_FILE'
+                read_runtime_secret(approved,logical_name=logical,role=role,target=target,expected_identity=approved_identity)
+                if old.resolve(strict=True)!=canonical or fd_identity(old.stat())!=old_identity or fd_identity(approved.lstat())!=approved_identity:fail('LEGACY_SECRET_SOURCE_DRIFT')
+            else:
+                relation='TRUSTED_COPY_EQUAL'
+                source_identity=metadata(old,logical,role,target)
+                first=read_runtime_secret(approved,logical_name=logical,role=role,target=target,expected_identity=approved_identity)
+                second=read_runtime_secret(old,logical_name=logical,role=role,target=target,expected_identity=source_identity)
+                equal=first==second;del first,second
+                if not equal:fail('LEGACY_SECRET_COPY_DIFFERS')
+                if fd_identity(approved.lstat())!=approved_identity or fd_identity(old.lstat())!=source_identity:fail('LEGACY_SECRET_SOURCE_DRIFT')
+                old_identity=source_identity
+            rows.append({'source':source_name,'role':role,'logical':logical,'source_key':binding.source_key,'target':target,'approved_path':value,'source_path':definition['file'],'relation':relation,'approved_identity':approved_identity,'source_identity':old_identity})
+    return validate_secret_file_bindings({'version':1,'roles':{role:roles[role]['source'] for role in sorted(roles)},'bindings':rows})
 
 
 def load_actual_binding(payload,layout,approval_root):
@@ -577,9 +681,7 @@ class LegacyRuntimeReader:
             observations[role]=runtime_observation(row)
         guac = guac_fingerprint(self, ids['guac-db'], actual_values)
         from .application import _trusted_file
-        from .config import validate_rendered_runtime_secrets
-        for rendered in renders.values():
-            validate_rendered_runtime_secrets(rendered)
+        secret_file_bindings=read_secret_file_bindings(actual,renders)
         # The original gates must be resolved before initial acceptance. Their
         # source must be part of this fixed legacy manifest, never a nearby H.
         h = layout.script_root / 'fe012-21-contract-preflight.sh'
@@ -600,7 +702,7 @@ class LegacyRuntimeReader:
                 if name in RUNTIME_ROLE_NAMES}, 'observation': observation_value(observed),
                 'objects': objects, 'guac_schema_sha256': guac,'actual_binding':actual['receipt'],
                 'runtime_observations':observations,'command_facts':command_facts,
-                'control_env_sha256':sha256(control_raw)}
+                'control_env_sha256':sha256(control_raw),'secret_file_bindings':secret_file_bindings}
 
 
 def container_identity(row):
@@ -1166,7 +1268,9 @@ class MigrationRuntime:
             fail('LEGACY_MANIFEST_HASH_MISMATCH')
         sample = LegacyRuntimeReader(payload, layout,
             approval_root=self.registry.parent/'actual-approvals'/plan.environment).sample(payload, layout)
-        if (sample['guac_schema_sha256'] != record['guac_schema_sha256']
+        accepted_bindings=validate_secret_file_bindings(record.get('sample',{}).get('secret_file_bindings'))
+        if (validate_secret_file_bindings(sample.get('secret_file_bindings'))!=accepted_bindings
+                or sample['guac_schema_sha256'] != record['guac_schema_sha256']
                 or sample['objects'] != record['sample']['objects']
                 or sample['role_values'] != record['sample']['role_values']):
             fail('LEGACY_BASELINE_CHANGED')

@@ -15,9 +15,55 @@ from runtime_release.core import (
     read_private_json,
     read_ordinary,
 )
+from runtime_release import core
 
 
 class CoreTests(unittest.TestCase):
+    @unittest.skipUnless(os.name=='posix','real NOFOLLOW descriptor swap requires Linux')
+    def test_outer_a_inner_b_outer_a_rejected_before_read_and_fd_closed(self):
+        with tempfile.TemporaryDirectory() as name:
+            p=Path(name)/'a';other=Path(name)/'b';p.write_bytes(b'approved-a');other.write_bytes(b'unapproved-b')
+            expected=core.file_identity(p.stat());opened=[];original=core.os.open
+            def swap(path,*args,**kw):
+                fd=original(other,*args,**kw);opened.append(fd);return fd
+            with patch.object(core.os,'open',side_effect=swap),patch.object(core.os,'fdopen') as content:
+                with self.assertRaisesRegex(ReleaseError,'INPUT_CHANGED'):
+                    read_ordinary(p,expected_uid=None,expected_identity=expected)
+                content.assert_not_called()
+            with self.assertRaises(OSError):os.fstat(opened[0])
+            self.assertEqual(read_ordinary(p,expected_uid=None),b'approved-a')
+
+    def test_expected_identity_rejects_same_fd_mutation_during_read(self):
+        with tempfile.TemporaryDirectory() as name:
+            path=Path(name)/'value';path.write_bytes(b'synthetic');expected=core.file_identity(path.stat())
+            original=core.os.fdopen
+            class MutatingStream:
+                def __init__(self,fd,mode):self.stream=original(fd,mode)
+                def __enter__(self):return self
+                def __exit__(self,*args):self.stream.close()
+                def fileno(self):return self.stream.fileno()
+                def read(self):
+                    value=self.stream.read();path.write_bytes(b'same-fd-changed');return value
+            with patch.object(core.os,'fdopen',side_effect=MutatingStream),self.assertRaisesRegex(ReleaseError,'INPUT_CHANGED'):
+                read_ordinary(path,expected_uid=None,expected_identity=expected)
+
+    def test_expected_fd_identity_rejects_before_content_read(self):
+        with tempfile.TemporaryDirectory() as name:
+            path=Path(name)/'expected';path.write_bytes(b'synthetic')
+            expected=core.file_identity(path.stat())
+            changed={key:getattr(path.stat(),key) for key in ('st_dev','st_ino','st_uid','st_gid','st_mode','st_nlink','st_mtime_ns','st_ctime_ns','st_size')}
+            changed['st_ino']+=1
+            with patch('runtime_release.core.os.fstat',return_value=SimpleNamespace(**changed)),patch('runtime_release.core.os.fdopen') as opened:
+                with self.assertRaisesRegex(ReleaseError,'INPUT_CHANGED'):
+                    read_ordinary(path,expected_uid=None,expected_identity=expected)
+                opened.assert_not_called()
+    def test_expected_identity_fields_and_types_are_strict(self):
+        with tempfile.TemporaryDirectory() as name:
+            p=Path(name)/'value';p.write_bytes(b'synthetic');expected=core.file_identity(p.stat())
+            for invalid in ({}, {**expected,'extra':1},{**expected,'ino':True},{**expected,'ino':'1'}):
+                with self.subTest(identity=invalid),self.assertRaisesRegex(ReleaseError,'EXPECTED_IDENTITY_INVALID'):
+                    read_ordinary(p,expected_uid=None,expected_identity=invalid)
+            self.assertEqual(read_ordinary(p,expected_uid=None,expected_identity=expected),b'synthetic')
     def test_ordinary_read_compares_consistent_path_and_descriptor_metadata(self):
         with tempfile.TemporaryDirectory() as name:
             path = Path(name)/'ordinary'

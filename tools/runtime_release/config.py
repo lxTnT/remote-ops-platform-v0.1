@@ -3133,7 +3133,8 @@ def validate_runtime_ca_bundle(data: bytes) -> None:
         raise _error('RUNTIME_CA_BUNDLE_INVALID') from None
 
 
-def read_runtime_secret(path: Path, *, logical_name: str, role: str, target: str) -> bytes:
+def read_runtime_secret(path: Path, *, logical_name: str, role: str, target: str,
+                        expected_identity: dict[str, int] | None = None) -> bytes:
     """One fixed CA use may be public; every other reference stays private."""
     from .application import _trusted_file
     is_ca = logical_name == 'proxmox_ca_bundle.crt'
@@ -3142,14 +3143,14 @@ def read_runtime_secret(path: Path, *, logical_name: str, role: str, target: str
         raise _error('RUNTIME_CA_CONTEXT_INVALID')
     path = _trusted_file(Path(path), code='RUNTIME_SECRET_FILE_INVALID')
     if not is_ca:
-        return read_ordinary(path, private=True)
+        return read_ordinary(path, private=True, expected_identity=expected_identity)
     metadata = path.lstat()
     if os.name == 'posix' and (
         metadata.st_uid != 0 or metadata.st_nlink != 1
         or metadata.st_mode & (0o022 | 0o111) or not metadata.st_mode & 0o400
     ):
         raise _error('RUNTIME_CA_PERMISSIONS_INVALID')
-    data = read_ordinary(path)
+    data = read_ordinary(path, expected_identity=expected_identity)
     validate_runtime_ca_bundle(data)
     return data
 

@@ -105,6 +105,11 @@ class RegistrationTests(unittest.TestCase):
                        'guac_schema_sha256': 'e' * 64, 'objects': {},
                        'observation': {'env_enabled': True, 'db_enabled': True, 'admission': True,
                                        'worker_state': 'RUNNING', 'inflight': False}}
+        password=self.root/'synthetic-password';password.write_bytes(b'synthetic-only');password.chmod(0o600)
+        secret_actual={'values':{'APP_DB_PASSWORD_FILE':str(password)},'roles':{role:{'source':'synthetic'} for role in RUNTIME_ROLE_NAMES},'sources':{'synthetic':{}}}
+        secret_render={'services':{role:{'secrets':[]} for role in RUNTIME_ROLE_NAMES},'secrets':{'app_db_password':{'file':str(password)}}}
+        secret_render['services']['api']['secrets']=['app_db_password']
+        self.sample['secret_file_bindings']=legacy.read_secret_file_bindings(secret_actual,{'synthetic':secret_render})
         self.operation = '11111111-1111-1111-1111-111111111111'
         now = datetime.now(timezone.utc)
         self.payload = {'task': 'GOV-V2-04A', 'operation_id': self.operation, 'environment': 'synthetic',
