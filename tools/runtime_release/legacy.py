@@ -175,6 +175,31 @@ def observation_value(observed) -> dict[str, Any]:
     return {key: value[key] for key in ('env_enabled', 'db_enabled', 'admission', 'inflight', 'worker_state')}
 
 
+def registration_sample_projection(sample):
+    """Compare current facts while retaining raw health history in the journal."""
+    projected = dict(sample)
+    if 'runtime_observations' not in sample:
+        return projected  # Older injected collectors retain their strict comparison.
+    observations = sample['runtime_observations']
+    if not isinstance(observations, Mapping) or set(observations) != set(RUNTIME_ROLE_NAMES):
+        fail('LEGACY_REGISTRATION_EXTERNAL_DRIFT')
+    projected['runtime_observations'] = {}
+    for role, observation in observations.items():
+        if (not isinstance(observation, Mapping)
+                or not isinstance(observation.get('state'), Mapping)
+                or not isinstance(observation.get('networks'), Mapping)):
+            fail('LEGACY_REGISTRATION_EXTERNAL_DRIFT')
+        state = dict(observation['state'])
+        if 'Health' in state:
+            health = state['Health']
+            if (not isinstance(health, Mapping) or not isinstance(health.get('Status'), str)
+                    or type(health.get('FailingStreak')) is not int or health['FailingStreak'] < 0):
+                fail('LEGACY_REGISTRATION_EXTERNAL_DRIFT')
+            state['Health'] = {key: value for key, value in health.items() if key != 'Log'}
+        projected['runtime_observations'][role] = {**observation, 'state': state}
+    return projected
+
+
 class LegacyRegistration:
     def __init__(self, registry_root: Path, environment: str, *, collector=None,
                  high_lock_path=DEFAULT_HIGH_LOCK_PATH, control_lock_path=DEFAULT_CONTROL_LOCK_PATH):
@@ -347,7 +372,8 @@ class LegacyRegistration:
         fresh_sample=self._sample(payload,layout,high)
         if (fresh_sample['secret_file_bindings']!=accepted_bindings
                 or digest != journal['manifest_sha256'] or sha256(read_ordinary(env, private=True)) != journal['env_sha256']
-                or file_identity(env) != journal['env_identity'] or fresh_sample != journal['sample']):
+                or file_identity(env) != journal['env_identity']
+                or registration_sample_projection(fresh_sample) != registration_sample_projection(journal['sample'])):
             fail('LEGACY_REGISTRATION_EXTERNAL_DRIFT')
         pointer = journal['pointer_target']
         targets = journal['targets']
