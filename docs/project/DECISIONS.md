@@ -1,5 +1,14 @@
 # 项目决策记录
 
+## 2026-10-12：GOV-V2-04C冻结决策
+
+| 决策 | 已冻结语义与边界 | 权威合同 |
+| --- | --- | --- |
+| D-115 / 首次迁移角色读回归一 | 声明float按有限解析值精确比较，不用epsilon；仅Guac完整ID等已验材料唯一官方行ID时转换目标ref；legacy sync-worker仅在固定后台命令/无端口、批准单origin等API/target条件下临时对齐CORS。这是目标调整，旧worker值不宣称等价；API、其它角色、modern和实际环境不改 | [集中修复卡](../tasks/GOV-V2-04C-角色读回差异集中修复-20261011.md)、[源码接收](../reports/GOV-V2-04C-D115源码接收-20261012.md) |
+| D-116 / 登记比较与健康诊断分离 | raw Health.Log留在sample/journal/acceptance，比较副本只剔该历史；当前Health.Status/FailingStreak、State顶层退出/运行身份、Secret/源/网络/其它未知事实仍严格，second sample和发布顺序保持。唯一可缺观测是原producer已证明absent/id=None且NONE/db=false/admission=false的PVE worker，不加env_enabled=false限制；presence变化拒绝 | [登记修复卡](../tasks/GOV-V2-04C-登记健康日志比较修复-20261012.md)、[最终源码接收](../reports/GOV-V2-04C-D116源码接收-20261012.md) |
+
+两项产品已接受至08e60基线；目标预览真实结果与默认读取分项来源不同，独立分项核对及后续正式登记/迁移仍分列。决策不授权通用字段忽略、任意tag等价、全局CORS变更或新业务执行。
+
 ## FE-014技术验收检查点：2026-10-08
 
 固定生产源码79c7c767c32a48e60afdeb967890d815cc92f032、兼容基线b7d9da62e3785bac9e68c5509db51592657db856的受控合成开发验收已接受：控制闭环/同CID/新CID持久性、A0同0024读写与原停用、真实认证/API/页面及精确收尾。测试资产和本文档收口不改变受测生产字节，也不把已有79c物料重新标为收口HEAD。真实PVE、业务部署、全部故障/正式恢复演练与发布不随之通过；飞书同步回读单独登记。

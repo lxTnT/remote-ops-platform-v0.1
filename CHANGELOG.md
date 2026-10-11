@@ -1,5 +1,15 @@
 # 产品变更日志
 
+## v0.11.0-rc.3（PREPARING，2026-10-12）
+
+- 继承rc.2版本目录、集中配置与统一运维能力；补齐旧环境的批准来源/生成Compose绑定、固定Bash与SERVICE消费、实际命令继承及受信Secret实体关系，保留原配置/身份和现代严格门禁。
+- 修复旧Guac静态入口与目标脚本的有限投影；D-115增加声明float有限精确比较、Guac完整ID到已验官方引用转换，以及仅legacy后台sync-worker的单字段目标CORS归一，不改API或真实旧配置。
+- D-116保留健康探针历史原件，在登记比较中仅剔Health.Log；当前健康、顶层运行/退出状态和其它事实仍严格。原producer合法缺席worker的11观测受精确证明约束，第二次采样和恢复流程保持。
+- 接受代码08e60，独立Spec/Standards通过；真实默认读取使用1b86，保存样本目标预览使用dbda/e94c，两分项已独立接收，保来源和动作边界，不签08新SOURCE单次全链。D-116未在公司实际登记。
+- 最终冻结SOURCE、完整新native/八镜像/JAR/Manifest、load/配置/登记/迁移均PENDING。业务及Backend0024/Gateway0003不变；rc.1失败、rc.2/9eb静态材料和旧1ff运行保原身份，不重标旧候选或启用T2。
+
+见[rc.3说明](docs/releases/v0.11.0-rc.3.md)、[当前状态](docs/project/STATUS.md)及[D115](docs/reports/GOV-V2-04C-D115源码接收-20261012.md)/[D116接收](docs/reports/GOV-V2-04C-D116源码接收-20261012.md)。
+
 ## v0.11.0-rc.2（修复候选登记，2026-10-11）
 
 - 沿rc.1目录/配置/统一运维及首次迁移功能基线；新增实际native schema1侧车兼容，以同run COMPLETE/发布/cleanup/源与JAR/export回执证明成功，不要求producer从未写出的status。

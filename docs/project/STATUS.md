@@ -1,5 +1,15 @@
 # 项目状态
 
+## 2026-10-12：GOV-V2-04C源码接收与rc.3集成准备
+
+已接受产品代码基线 `08e60b46dcecb89314a2c3f69a0efc74c5db7a0f`，包含旧环境兼容、G7受信Secret实体消费、Guac静态入口投影、D-115目标角色归一及D-116登记稳定比较。见[兼容接收](../reports/GOV-V2-04C-旧环境兼容源码接收-20261011.md)、[G7源码接收](../reports/GOV-V2-04C-G7固定源码接收-20261011.md)、[D115接收](../reports/GOV-V2-04C-D115源码接收-20261012.md)、[D116接收](../reports/GOV-V2-04C-D116源码接收-20261012.md)。源码独立双轴通过；D116只经本机合成登记/恢复验证，尚无公司正式登记。
+
+真实读取分项分别绑定各自来源：2026-10-11默认读取使用sample producer1b86/run24e516，default/G7 43用途、原status/Guac/H及scanner按[原分项接收](../reports/GOV-V2-04C-G7现场读取分项接收-20261011.md)保留，其末端失败不改为整轮PASS；2026-10-12目标预览按[新执行卡](../tasks/GOV-V2-04C-D115目标预览执行-20261012.md)使用dbda/e94c、newrun5de49，保存前一分项样本，真实TARGET_PREVIEW_READY/唯一Compose1/严格目标Secret及回读通过。[独立两分项接收](../reports/GOV-V2-04C-提交前分项验收总接收-20261012.md)成立，本范围无具体缺证；18个默认/G7节点未变，dbda→08的application/config/material逐blob同，按来源继承，不签08e60一次新现场全链或阶段完成。
+
+[v0.11.0-rc.3](../releases/v0.11.0-rc.3.md)登记PREPARING。只读核本机main/origin与远端main仍9eb，且为08e60祖先，rc.3本地/远端tag未占、GitHub Release列表为空。本轮仅独立候选文档准备，无提交、main移动、推送或VM操作；最终冻结SOURCE及GitHub/VM源码同步PENDING，在提交后外部绑定，文档不自嵌未来提交。
+
+现有运行版本沿用2026-10-09部署接收的旧1ff；后续只读分项按各自窗口记录，PVE/ADMIN业务观察保原日期。rc.2/9eb为已验静态材料，供目标预览验证，不等于已load、配置、COMMITTED登记或迁移。rc.3完整native/物料、实际load、配置/登记/迁移与发布均PENDING；恢复未演练但不作为本次开发直接升级前置，DEF-014及医院试用限制保持。以下各旧日期段落保留原时点结论。
+
 ## 2026-10-11：侧车兼容接受与rc.2准备
 
 接受源码 `3747ebfcbf33de79080de5e654b351afc6bb4ad9`，独立Spec/Standards PASS，R-B01 CLOSED、新增0。真实native schema1侧车消费、正式run/input摘要到VERSION一致性及两个局部Secret文件名改名成立；producer、业务/schema、迁移/队列/core与PS规则保持。见[源码接收](../reports/GOV-V2-04B-侧车兼容源码接收-20261011.md)。
