@@ -122,5 +122,33 @@ class LegacyRoleReadbackTests(unittest.TestCase):
         with patch.object(application,'_legacy_target_role_expectations',wraps=application._legacy_target_role_expectations) as shared:
             self.assertEqual(f.app.config_import(snapshot=f.snapshot,revision='modern-no-normalize')['status'],'IMPORTED');shared.assert_not_called()
         result=f.app.store.read_revision('modern-no-normalize');self.assertEqual(result.role_values['guacamole'].image,IMAGE_ID);self.assertEqual(result.role_values['sync-worker'].environment[CORS],OLD_WORKER)
+    def set_uniform_origin(self,origin):
+        value=json.dumps([origin]);self.base[CORS]=value;self.target_values[CORS]=value
+        self.roles['api']=replace(self.roles['api'],environment={**self.roles['api'].environment,CORS:value})
+    def test_c01_real_helper_rejects_empty_userinfo_and_bad_hostname(self):
+        for origin in ('https://@approved.example.invalid','https://bad host.example.invalid'):
+            self.set_uniform_origin(origin)
+            with self.subTest(origin=origin),self.assertRaisesRegex(core.ReleaseError,'LEGACY_SYNC_CORS_PRECONDITION_INVALID'):self.normalized()
+    def test_c01_real_public_rejects_both_without_new_revision(self):
+        f=self.fixture;baseline=f.app.store.revisions/'accepted.json';before=baseline.read_bytes()
+        f.app.material_verifier=lambda root,**kw:self.verified
+        for index,origin in enumerate(('https://@approved.example.invalid','https://bad host.example.invalid')):
+            self.set_uniform_origin(origin);payload=json.loads(f.snapshot.read_bytes());payload['values']=self.base;payload['role_values']={k:v.to_mapping() for k,v in self.roles.items()};f.write(f.snapshot,core.canonical_bytes(payload))
+            revision='reject-c01-'+str(index)
+            with self.subTest(origin=origin):
+                with self.assertRaisesRegex(core.ReleaseError,'LEGACY_SYNC_CORS_PRECONDITION_INVALID'):f.app.config_import(snapshot=f.snapshot,revision=revision)
+                self.assertFalse((f.app.store.revisions/(revision+'.json')).exists());self.assertEqual(baseline.read_bytes(),before)
+    def test_c01_valid_DNS_IP_and_adjacent_origin_guards(self):
+        for origin in ('https://approved.example.invalid','https://127.0.0.1:8443','https://[2001:db8::1]:8443'):
+            self.set_uniform_origin(origin);result=self.normalized()
+            self.assertEqual(json.loads(result['sync-worker'].environment[CORS]),[origin])
+        for origin in ('https://:@approved.example.invalid','https://bad\x01host.example.invalid','https://bad\x7fhost.example.invalid','https://bad\u00a0host.example.invalid','https://bad\thost.example.invalid','https://approved.example.invalid/path','https://approved.example.invalid?query=1','https://approved.example.invalid#fragment','https://approved.example.invalid:0'):
+            self.set_uniform_origin(origin)
+            with self.subTest(origin=origin),self.assertRaisesRegex(core.ReleaseError,'LEGACY_SYNC_CORS_PRECONDITION_INVALID'):self.normalized()
+    def test_c01_real_public_valid_origin_control(self):
+        self.set_uniform_origin('https://approved.example.invalid');f=self.fixture;payload=json.loads(f.snapshot.read_bytes());payload['values']=self.base;payload['role_values']={k:v.to_mapping() for k,v in self.roles.items()};f.write(f.snapshot,core.canonical_bytes(payload))
+        f.app.material_verifier=lambda root,**kw:self.verified
+        self.assertEqual(f.app.config_import(snapshot=f.snapshot,revision='valid-c01')['status'],'IMPORTED')
+        self.assertTrue((f.app.store.revisions/'valid-c01.json').is_file())
 
 if __name__=='__main__':unittest.main(verbosity=2)

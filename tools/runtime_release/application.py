@@ -202,9 +202,9 @@ def _legacy_target_role_expectations(
             _fail('LEGACY_SYNC_CORS_PRECONDITION_INVALID')
         text = approved[0]
         origin = urlsplit(text)
-        if (text != text.strip() or any(c in text for c in ('\x00', '\r', '\n', '\t'))
+        if (text != text.strip() or any(c.isspace() or ord(c) < 32 or 127 <= ord(c) <= 159 for c in text)
                 or origin.scheme not in {'http', 'https'} or not origin.hostname
-                or origin.username or origin.password or origin.path not in ('', '/')
+                or origin.username is not None or origin.password is not None or origin.path not in ('', '/')
                 or origin.query or origin.fragment or origin.port is not None and not 1 <= origin.port <= 65535):
             _fail('LEGACY_SYNC_CORS_PRECONDITION_INVALID')
         if str(base_values.get('APP_ENVIRONMENT', '')).startswith('controlled'):
