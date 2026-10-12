@@ -1,0 +1,7 @@
+# GOV-V2-04H SIGTERM回执语义补充
+
+2026-10-12，PM。原67b05dd0集中卡保持。PM已回读历史七writer诊断8297 bytes / e3723ae20e4e364ab527954d7de9f67ad36edd832543e8a51d4fc14d27d1f386及23项851381f5逐同：三个历史动作均Guacamole143非OOM，其余六角色与原接受集一致；1ff事件raw未本机保全的限度保留，不新远端取证。
+
+Guacamole新增确认路径回执保原exit_code=143、signal=15、termination或type为SIGTERM_EXIT_CONFIRMED；normal_exit=false表示未走原exit0路径，可用expected_sigterm=true明确这是已确认预期信号终止。不得输出graceful=true或以此证明应用事务清理完成。此路径不标DEF-014或其conditional_accepted，满足原卡本操作完整事件/身份/native条件后由生产consumer确认，不需手工PM条件批准。
+
+前端原信号3后exit0与其它原0路径保持；三worker137独立条件批准保持。UNKNOWN fresh同UUID只核已发生停止，不重新stop。该补充明确原卡回执字段语义，不增加代码路径或公司权限。

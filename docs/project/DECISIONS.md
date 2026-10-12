@@ -1,5 +1,13 @@
 # 项目决策记录
 
+## 2026-10-12：D-117 首次迁移停止与登记时效
+
+| 决策 | 冻结语义与当前状态 | 权威合同与接收 |
+| --- | --- | --- |
+| D-117 / 精确停止及持久登记证明 | Guacamole本操作143仅在native PASS、精确intent/CID/窗口和原生SIG15/die/确停/非OOM、回检成立时单独确认，normal_exit=false，不借DEF-014或证明事务已清。迁移admit在完整COMMITTED/input/approval/acceptance链和新有效维护授权下复用历史来源，仍fresh默认采样；普通loader/register/未完成resume时效保持。源码617fe已双轴接收，现场迁移仍待 | [集中卡](../tasks/GOV-V2-04H-迁移停止与登记时效集中修正-20261012.md)、[路径补充](../tasks/GOV-V2-04H-说明文档路径补充-20261012.md)、[SIGTERM语义](../tasks/GOV-V2-04H-SIGTERM回执语义补充-20261012.md)、[隔离Linux卡](../tasks/GOV-V2-04H-隔离Linux定向验证授权-20261012.md)、[源码接收](../reports/GOV-V2-04H-D117源码接收-20261012.md) |
+
+旧登记和rc.3/a022保原件，修正进入新rc.4材料，不热补旧材料、不重登记。最终SOURCE由冻结记录和材料SOURCE-COMMIT/VERSION绑定，不回填版本说明自身未来SHA。实际维护、idle/事务/队列、原ON/OFF和UNKNOWN停诊断仍依新具体卡，源码接收不授权业务动作。
+
 ## 2026-10-12：GOV-V2-04C冻结决策
 
 | 决策 | 已冻结语义与边界 | 权威合同 |

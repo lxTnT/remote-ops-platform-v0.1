@@ -1,5 +1,13 @@
 # 产品变更日志
 
+## v0.11.0-rc.4（PREPARING，2026-10-12）
+
+- D-117仅对本操作有精确native/事件/身份/非OOM证明的Guacamole SIGTERM/143确认，保原退出码与normal_exit=false；UNKNOWN同UUID不重stop，业务闲置/事务门禁独立。
+- 完整COMMITTED登记证明与新的有效迁移维护授权分离，仍重新默认采样；旧批准/input不续写、不重新登记，普通register及未完成登记时效保持。
+- 已接受开发源码617fe，独立Spec/Standards PASS；Windows/隔离Linux与合成边界见[接收报告](docs/reports/GOV-V2-04H-D117源码接收-20261012.md)。新冻结SOURCE以冻结记录和材料SOURCE-COMMIT/VERSION绑定，新native/物料/配置/真实迁移PENDING；业务仍旧1ff，rc.3和未执行a022计划保留。
+
+见[rc.4说明](docs/releases/v0.11.0-rc.4.md)。以下旧候选条目保原历史时点。
+
 ## v0.11.0-rc.3（PREPARING，2026-10-12）
 
 - 继承rc.2版本目录、集中配置与统一运维能力；补齐旧环境的批准来源/生成Compose绑定、固定Bash与SERVICE消费、实际命令继承及受信Secret实体关系，保留原配置/身份和现代严格门禁。

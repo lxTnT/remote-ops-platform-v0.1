@@ -1,6 +1,16 @@
 # 项目状态
 
-## 2026-10-12：GOV-V2-04C源码接收与rc.3集成准备
+## 当前：2026-10-12 正式登记接收与D-117源码收口
+
+[04F正式登记与配置](../reports/GOV-V2-04F-正式登记与配置接收-20261012.md)已接收：F/rc.3真实REGISTERED/COMMITTED、target import/prepare为CONFIGURED，原current/active/owned仍旧1ff，未迁移。旧approval/input、rc.3材料/配置及未执行a022计划保留，不重新登记或修改历史批准。
+
+[04H/D-117源码617fe](../reports/GOV-V2-04H-D117源码接收-20261012.md)独立Spec PASS / Standards PASS、新增源码阻断0；精确Guac SIGTERM/143和完整登记证明/新维护授权分离均在新代码，普通登记时效与真实fresh采样保持。开发Windows37方法/1平台skip/76子例、隔离Linux28方法/0skip；独立本机9方法/37子例。外部daemon/SQL合成，公开组合止于下一数据阶段缺合成新对象的UNKNOWN，不签完整COMPLETE。首tmpfs详细trace丢失、旧1ff190项raw/739项CRLF表示LF归一及本机hash核对限度按报告保持。
+
+[rc.4](../releases/v0.11.0-rc.4.md)现为文档集成候选PREPARING；最终冻结SOURCE由提交结果及材料SOURCE-COMMIT/VERSION绑定，新native/物料/load、target配置/new plan和新维护窗口下真实迁移仍PENDING。公司业务依最后已验证事实仍1ff；GOV04未完成，DEF-014及恢复/医院试用/正式发布边界保持。本段未执行公司操作或新增现场验收。
+
+以下rc.3冻结前及更早章节保原时点；其中“尚未正式登记”等状态不是当前结论。
+
+## 历史：2026-10-12 GOV-V2-04C源码接收与rc.3冻结前准备
 
 已接受产品代码基线 `08e60b46dcecb89314a2c3f69a0efc74c5db7a0f`，包含旧环境兼容、G7受信Secret实体消费、Guac静态入口投影、D-115目标角色归一及D-116登记稳定比较。见[兼容接收](../reports/GOV-V2-04C-旧环境兼容源码接收-20261011.md)、[G7源码接收](../reports/GOV-V2-04C-G7固定源码接收-20261011.md)、[D115接收](../reports/GOV-V2-04C-D115源码接收-20261012.md)、[D116接收](../reports/GOV-V2-04C-D116源码接收-20261012.md)。源码独立双轴通过；D116只经本机合成登记/恢复验证，尚无公司正式登记。
 

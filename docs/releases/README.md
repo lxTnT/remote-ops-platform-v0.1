@@ -1,5 +1,14 @@
 # 版本与部署索引
 
+## 2026-10-12 rc.4文档集成候选
+
+| 版本/范围 | 当前身份与状态 | 依据 |
+| --- | --- | --- |
+| [v0.11.0-rc.4](v0.11.0-rc.4.md) | PREPARING；已接收开发源码617fe，最终SOURCE由冻结记录/SOURCE-COMMIT/VERSION绑定；新物料/加载/配置/迁移PENDING | [D-117源码接收](../reports/GOV-V2-04H-D117源码接收-20261012.md) |
+| rc.3/F正式登记与配置 | REGISTERED/COMMITTED及CONFIGURED已接收，a022计划未apply；旧current/active/owned仍1ff | [04F接收](../reports/GOV-V2-04F-正式登记与配置接收-20261012.md) |
+
+旧批准/input及rc.3材料保原件，新候选复用正式登记，不热补rc.3或再次register。以下rc.3冻结前及更早条目保持其历史时点，不作为当前未登记的描述。
+
 ## 2026-10-12 rc.3准备与当前来源分层
 
 | 版本/范围 | 当前身份与状态 | 依据 |
