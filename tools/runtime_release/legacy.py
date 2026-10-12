@@ -1933,7 +1933,7 @@ class MigrationRuntime:
         return ActionOutcome('PASS', 'LEGACY_DATA_RECREATED')
 
     def confirm_data(self, intent):
-        objects, locations, databases = {}, {}, {}
+        objects, locations, databases, handoffs = {}, {}, {}, []
         try:
             for role in DATA_ROLES:
                 row = self._service(role)
@@ -1943,10 +1943,11 @@ class MigrationRuntime:
                     return None
                 identity = container_identity(row)
                 previous = intent['objects'][role]
-                if (identity['mounts'] != previous['mounts']
-                        or {key: item['id'] for key, item in identity['networks'].items()}
+                verified=self._old_target_mount_handoff(role,previous['mounts'],identity['mounts'])
+                if ({key: item['id'] for key, item in identity['networks'].items()}
                         != {key: item['id'] for key, item in previous['networks'].items()}):
                     return None
+                handoffs.extend(verified)
                 objects[role] = identity
                 if role in HOST_FIELDS:
                     networks = row['NetworkSettings']['Networks']
@@ -1958,7 +1959,8 @@ class MigrationRuntime:
                     locations[role] = {'cid': row['Id'], 'network': network,
                         'network_id': connection['NetworkID'], 'host': connection['IPAddress'], 'port': 3306}
                     databases[role] = self._database_identity(role, row['Id'])
-            return {'objects': objects, 'locations': locations, 'databases': databases}
+            return {'objects': objects, 'locations': locations, 'databases': databases,
+                    **({'secret_handoffs':handoffs} if handoffs else {})}
         except (ReleaseError, ValueError, TypeError, KeyError):
             return None
 
@@ -1969,6 +1971,87 @@ class MigrationRuntime:
                 fail('LEGACY_DATA_IDENTITY_CHANGED')
             if role in HOST_FIELDS and self._database_identity(role, row['Id']) != receipt['databases'][role]:
                 fail('LEGACY_DATABASE_IDENTITY_INVALID')
+
+    def _old_target_mount_handoff(self,role,previous,current):
+        """Only an admitted G7 use may change its readonly Secret bind source."""
+        from .application import _trusted_directory,_trusted_file
+        from .core import file_identity as fd_identity
+        from .config import read_runtime_secret
+        from .locks import HeldLock
+        def indexed(values):
+            if not isinstance(values,list):fail('LEGACY_MOUNT_HANDOFF_INVALID')
+            result={}
+            for value in values:
+                if (not isinstance(value,Mapping) or set(value)!={'type','source','target','rw'}
+                        or value['type'] not in {'bind','volume','tmpfs'}
+                        or not isinstance(value['source'],str) or value['type']!='tmpfs' and not value['source']
+                        or not isinstance(value['target'],str) or not value['target'].startswith('/')
+                        or type(value['rw']) is not bool or value['target'] in result):
+                    fail('LEGACY_MOUNT_HANDOFF_INVALID')
+                result[value['target']]=value
+            return result
+        old,new=indexed(previous),indexed(current)
+        if set(old)!=set(new):fail('LEGACY_MOUNT_HANDOFF_INVALID')
+        changed=[target for target in old if old[target]!=new[target]]
+        if not changed:return []
+        context=self.operation_context;high=self.operation_high
+        if (os.name=='posix' and not isinstance(high,HeldLock) or high.kind!='high' or high.order!=1 or not high.active
+                or str(high.path)!=context['high_lock_path']):fail('LEGACY_MOUNT_HANDOFF_PARENT_INVALID')
+        high.assert_valid();_trusted_directory(self.registry)
+        journal=read_private_json(_trusted_file(self.registry/'journal'/(self.plan.operation_id+'.json')))
+        if (context['operation_id']!=self.plan.operation_id or journal['operation_id']!=self.plan.operation_id
+                or journal['high_lock_path']!=str(high.path) or journal['plan']!=context['plan']
+                or journal['migration_baseline']!=context['migration_baseline']
+                or previous!=context['migration_baseline']['objects'][role]['mounts']):
+            fail('LEGACY_MOUNT_HANDOFF_BASELINE_DRIFT')
+        baseline=validate_secret_file_bindings(context['migration_baseline']['secret_file_bindings'])
+        acceptance_path=_trusted_file(self.registry/'legacy-acceptance.json');accepted=read_private_json(acceptance_path)
+        registration=read_private_json(_trusted_file(self.registry/'journal'/(operation_uuid(accepted['operation_id'])+'.json')))
+        if (accepted.get('status')!='ACCEPTED' or accepted.get('source_commit')!=LEGACY_SOURCE
+                or accepted.get('version_root')!=self.plan.metadata['previous_version_root']
+                or registration.get('kind')!='legacy-register' or registration.get('status')!='COMMITTED'
+                or registration.get('operation_id')!=accepted['operation_id']
+                or registration.get('version_root')!=accepted['version_root']
+                or registration.get('phase')!='REGISTERED' or registration.get('environment')!=self.plan.environment
+                or registration.get('project')!=self.plan.project
+                or accepted['sample']!=registration['sample']
+                or accepted!=registration['targets']['legacy-acceptance.json']
+                or read_ordinary(acceptance_path,private=True)!=canonical_bytes(accepted)
+                or file_identity(acceptance_path)!=registration['published_identities']['legacy-acceptance.json']
+                or baseline!=validate_secret_file_bindings(accepted['sample']['secret_file_bindings'])):
+            fail('LEGACY_MOUNT_HANDOFF_REGISTRATION_INVALID')
+        verified=[]
+        for target in changed:
+            before,after=old[target],new[target]
+            uses=[item for item in baseline['bindings'] if item['role']==role and item['target']==target]
+            if (len(uses)!=1 or before['type']!='bind' or after['type']!='bind'
+                    or before['rw'] is not False or after['rw'] is not False):
+                fail('LEGACY_MOUNT_HANDOFF_USE_INVALID')
+            use=uses[0]
+            # Path() removes only the producer's lexical '.'/separator form;
+            # it does not follow symlinks or equate arbitrary mount sources.
+            if (str(Path(before['source']))!=str(Path(use['source_path']))
+                    or str(Path(after['source']))!=str(Path(use['approved_path']))
+                    or self.values.get(use['source_key'])!=use['approved_path']):
+                fail('LEGACY_MOUNT_HANDOFF_SOURCE_INVALID')
+            approved=Path(use['approved_path']);source=Path(use['source_path'])
+            kwargs={'logical_name':use['logical'],'role':role,'target':target}
+            if use['relation']=='SAME_FILE':
+                canonical=source.resolve(strict=True)
+                if (canonical!=approved.resolve(strict=True) or fd_identity(source.stat())!=use['source_identity']):
+                    fail('LEGACY_SECRET_SOURCE_DRIFT')
+                value=read_runtime_secret(approved,expected_identity=use['approved_identity'],**kwargs);del value
+                if (source.resolve(strict=True)!=canonical or fd_identity(source.stat())!=use['source_identity']):
+                    fail('LEGACY_SECRET_SOURCE_DRIFT')
+            else:
+                first=read_runtime_secret(approved,expected_identity=use['approved_identity'],**kwargs)
+                second=read_runtime_secret(source,expected_identity=use['source_identity'],**kwargs)
+                equal=first==second;del first,second
+                if not equal:fail('LEGACY_SECRET_COPY_DIFFERS')
+                if fd_identity(source.lstat())!=use['source_identity']:fail('LEGACY_SECRET_SOURCE_DRIFT')
+            if fd_identity(approved.lstat())!=use['approved_identity']:fail('LEGACY_SECRET_SOURCE_DRIFT')
+            high.assert_valid();verified.append(dict(use))
+        return verified
 
     def database_gates(self, plan, data, baseline):
         gates = {}
@@ -2116,9 +2199,11 @@ class MigrationRuntime:
                 if row['Id']==previous['id']:return None
                 old=self.reader.run(['docker','ps','-aq','--no-trunc','--filter','id='+previous['id']]).strip()
                 if old:return None
-                if (receipt['object']['mounts']!=previous['mounts'] or receipt['physical_networks']!=
+                handoffs=self._old_target_mount_handoff('proxmox-refresh-worker',previous['mounts'],receipt['object']['mounts'])
+                if (receipt['physical_networks']!=
                         {name:value['id'] for name,value in previous['networks'].items()}):
                     return None
+                if handoffs:receipt['secret_handoffs']=handoffs
             receipt.update(previous=previous,control=control,data_receipt=intent['data_receipt'])
             low.assert_valid()
             return receipt
